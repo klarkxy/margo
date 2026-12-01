@@ -1,0 +1,179 @@
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/store"
+)
+
+type modelTarget struct {
+	index int
+	label string
+}
+
+var listToolModels = func(ctx context.Context, cfg store.Config) ([]llm.MagpieModel, error) {
+	providers, err := llm.ProvidersForConfig(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	return llm.ListMagpieModels(ctx, providers[0])
+}
+
+func resolveModelTarget(ctx context.Context, cfg *store.Config, value string) (modelTarget, error) {
+	if value == "" {
+		return modelTarget{index: -1, label: "global default"}, nil
+	}
+	isPath := value == "." || pathExists(value)
+	if strings.Contains(value, "/") && !isPath {
+		if _, _, ok := splitRepoName(value); !ok {
+			return modelTarget{}, fmt.Errorf("--repo value %q is not owner/repo", value)
+		}
+		for i := range cfg.Repos {
+			if strings.EqualFold(cfg.Repos[i].Name, value) {
+				return modelTarget{index: i, label: "repo " + cfg.Repos[i].Name}, nil
+			}
+		}
+		cfg.Repos = append(cfg.Repos, store.RepoConfig{Name: value})
+		return modelTarget{index: len(cfg.Repos) - 1, label: "repo " + value}, nil
+	}
+	if !isPath {
+		return modelTarget{}, fmt.Errorf("--repo value %q is neither an existing path nor owner/repo", value)
+	}
+	top, err := gitTopLevel(ctx, value)
+	if err != nil {
+		return modelTarget{}, err
+	}
+	top = filepath.Clean(top)
+	for i := range cfg.Repos {
+		if cfg.Repos[i].Path != "" && sameRepoPath(cfg.Repos[i].Path, top) {
+			label := cfg.Repos[i].Name
+			if label == "" {
+				label = cfg.Repos[i].Path
+			}
+			return modelTarget{index: i, label: "repo " + label}, nil
+		}
+	}
+	remotes, err := gitRemoteEntries(ctx, top)
+	if err != nil {
+		return modelTarget{}, err
+	}
+	name := ""
+	for _, remote := range remotes {
+		if owner, repo, ok := gh.ParseRemote(remote.URL); ok {
+			name = owner + "/" + repo
+			break
+		}
+	}
+	cfg.Repos = append(cfg.Repos, store.RepoConfig{Path: top, Name: name})
+	label := name
+	if label == "" {
+		label = top
+	}
+	return modelTarget{index: len(cfg.Repos) - 1, label: "repo " + label}, nil
+}
+
+func saveModelSelection(cfg store.Config, target modelTarget, model string) error {
+	if target.index >= 0 {
+		cfg.Repos[target.index].Model = model
+	} else {
+		cfg.Model = model
+	}
+	if err := store.SaveConfig(cfg); err != nil {
+		return err
+	}
+	configPath, err := store.ConfigPath()
+	if err != nil {
+		configPath = "config.json"
+	}
+	if target.index >= 0 {
+		fmt.Printf("model saved: %s (%s in %s)\n", model, target.label, configPath)
+	} else {
+		fmt.Printf("default model saved: %s (global default in %s)\n", model, configPath)
+	}
+	return nil
+}
+
+func runModels(args []string) int {
+	fs := flag.NewFlagSet("models", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	setFlag := fs.String("set", "", "model id to save without prompting")
+	repoFlag := fs.String("repo", "", "owner/repo or repository path to configure")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	cfg, err := store.LoadConfig()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	models, err := listToolModels(ctx, cfg)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	if len(models) == 0 {
+		fmt.Fprintln(os.Stderr, "no tool-capable models found")
+		return 1
+	}
+	target, err := resolveModelTarget(ctx, &cfg, *repoFlag)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	if *setFlag != "" {
+		found := false
+		for _, model := range models {
+			if model.ID == *setFlag {
+				found = true
+				break
+			}
+		}
+		if !found {
+			fmt.Fprintf(os.Stderr, "model %q is not in the listed tool-capable models\n", *setFlag)
+			return 2
+		}
+		if err := saveModelSelection(cfg, target, *setFlag); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		return 0
+	}
+	interactive := false
+	if info, err := os.Stdin.Stat(); err == nil && info.Mode()&os.ModeCharDevice != 0 {
+		interactive = true
+	}
+	for i, m := range models {
+		fmt.Printf("%2d. %s", i+1, m.ID)
+		if m.ContextWindow != 0 {
+			fmt.Printf(" (context %d)", m.ContextWindow)
+		}
+		fmt.Println()
+	}
+	if !interactive {
+		return 0
+	}
+	fmt.Print("Select a model number (empty to keep current): ")
+	var choice int
+	if _, err := fmt.Scanln(&choice); err != nil {
+		return 0
+	}
+	if choice < 1 || choice > len(models) {
+		fmt.Fprintln(os.Stderr, "invalid selection")
+		return 2
+	}
+	if err := saveModelSelection(cfg, target, models[choice-1].ID); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	return 0
+}

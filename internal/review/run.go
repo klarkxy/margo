@@ -2,6 +2,7 @@ package review
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"sync"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/klarkxy/margo/internal/plan"
 	"github.com/klarkxy/margo/internal/sink"
 	"github.com/klarkxy/margo/internal/source"
+	"github.com/klarkxy/margo/internal/structured"
 	"github.com/klarkxy/margo/internal/tools"
 )
 
@@ -21,70 +23,73 @@ type Options struct {
 	Model         string
 	Effort        string
 	Language      string
-	VerifyMode    string
+	Plan          string
 	Concurrency   int
 	ContextWindow int
+	IdleTimeout   time.Duration
+	Timeout       time.Duration
 	Artifacts     *Artifacts
 }
 
 type Failure struct {
-	Agent string   `json:"agent"`
-	Group int      `json:"group"`
-	Files []string `json:"files"`
-	Error string   `json:"error"`
+	Agent     string   `json:"agent"`
+	Group     int      `json:"group"`
+	Direction string   `json:"direction,omitempty"`
+	Files     []string `json:"files"`
+	Error     string   `json:"error"`
 }
 
 type AgentReport struct {
-	Name     string      `json:"name"`
-	Kind     string      `json:"kind"`
-	Group    int         `json:"group"`
-	Files    []string    `json:"files"`
-	Stats    agent.Stats `json:"stats"`
-	Findings int         `json:"findings,omitempty"`
-	Verdicts int         `json:"verdicts,omitempty"`
-	Failed   bool        `json:"failed"`
-	Error    string      `json:"error,omitempty"`
+	Name      string      `json:"name"`
+	Kind      string      `json:"kind"`
+	Group     int         `json:"group"`
+	Direction string      `json:"direction,omitempty"`
+	Files     []string    `json:"files"`
+	Stats     agent.Stats `json:"stats"`
+	Findings  int         `json:"findings,omitempty"`
+	Failed    bool        `json:"failed"`
+	Error     string      `json:"error,omitempty"`
 }
 
 type Result struct {
-	Findings     []finding.Finding
-	Candidates   []finding.Candidate
-	Verdicts     []finding.Verdict
-	Unverified   []finding.Candidate
-	Failures     []Failure
-	Agents       []AgentReport
-	Excluded     []sink.ExcludedFile
-	Usage        llm.Usage
-	UsageByAgent map[string]llm.Usage
-	LogDir       string
-	Duration     time.Duration
+	Findings             []finding.Finding
+	Candidates           []finding.Candidate
+	Failures             []Failure
+	Agents               []AgentReport
+	Excluded             []sink.ExcludedFile
+	Usage                llm.Usage
+	UsageByAgent         map[string]llm.Usage
+	LogDir               string
+	Duration             time.Duration
+	IncompleteDirections []string
 }
 
 type reviewerOutcome struct {
 	group      int
+	direction  string
 	candidates []finding.Candidate
-	transcript []llm.Message
 	usage      llm.Usage
 	err        error
 }
 
-type verdictOutcome struct {
-	group    int
-	verdicts []finding.Verdict
-	usage    llm.Usage
-	err      error
-}
-
 func Run(ctx context.Context, opts Options) (Result, error) {
 	started := time.Now()
+	if opts.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, opts.Timeout)
+		defer cancel()
+	}
+	if opts.IdleTimeout == 0 {
+		opts.IdleTimeout = 120 * time.Second
+	}
 	if opts.Language == "" {
 		opts.Language = "zh"
 	}
-	if opts.VerifyMode == "" {
-		opts.VerifyMode = "independent"
+	if opts.Plan == "" {
+		opts.Plan = "survey"
 	}
-	if opts.VerifyMode != "independent" && opts.VerifyMode != "fork" {
-		return Result{}, fmt.Errorf("unknown verify mode %q", opts.VerifyMode)
+	if opts.Plan != "survey" && opts.Plan != "groups" {
+		return Result{}, fmt.Errorf("unknown plan %q", opts.Plan)
 	}
 	if opts.Concurrency <= 0 {
 		opts.Concurrency = 3
@@ -132,20 +137,48 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	if len(groups) == 0 {
 		empty := []finding.Finding{}
 		_ = artifacts.WriteJSON("candidates.json", []finding.Candidate{})
-		_ = artifacts.WriteJSON("verdicts.json", []finding.Verdict{})
 		_ = artifacts.WriteJSON("findings.json", empty)
 		result.Findings = empty
 		finalize()
 		return result, nil
 	}
-	reviewers, reviewerFailures, reviewerAgents, err := runReviewers(ctx, opts, common, groups, toolset, artifacts, addUsage)
-	result.Failures = append(result.Failures, reviewerFailures...)
-	result.Agents = append(result.Agents, reviewerAgents...)
-	for _, failure := range reviewerFailures {
-		for _, path := range failure.Files {
-			result.Excluded = append(result.Excluded, sink.ExcludedFile{Path: path, Reason: "agent failed"})
+	var reviewers []reviewerOutcome
+	var reviewerFailures []Failure
+	var reviewerAgents []AgentReport
+	fallbackToGroups := opts.Plan != "survey" || !common.FullDiff
+	if !fallbackToGroups {
+		surveyRes, surveyReport, err := runSurvey(ctx, opts, common, toolset, artifacts, addUsage)
+		result.Agents = append(result.Agents, surveyReport)
+		if err != nil {
+			result.Failures = append(result.Failures, Failure{Agent: "survey", Error: err.Error()})
+			fallbackToGroups = true
+		} else {
+			directions, plannerReport, err := runPlanner(ctx, opts, common, surveyRes, toolset, artifacts, addUsage)
+			result.Agents = append(result.Agents, plannerReport)
+			if err != nil {
+				result.Failures = append(result.Failures, Failure{Agent: "planner", Error: err.Error()})
+				fallbackToGroups = true
+			} else {
+				reviewers, reviewerFailures, reviewerAgents, err = runDirectionReviewers(ctx, opts, common, directions, surveyRes, toolset, artifacts, addUsage)
+			}
 		}
 	}
+	if fallbackToGroups {
+		reviewers, reviewerFailures, reviewerAgents, err = runReviewers(ctx, opts, common, groups, toolset, artifacts, addUsage)
+		for _, failure := range reviewerFailures {
+			for _, path := range failure.Files {
+				result.Excluded = append(result.Excluded, sink.ExcludedFile{Path: path, Reason: "agent failed"})
+			}
+		}
+	} else {
+		for _, failure := range reviewerFailures {
+			if failure.Direction != "" {
+				result.IncompleteDirections = append(result.IncompleteDirections, failure.Direction)
+			}
+		}
+	}
+	result.Failures = append(result.Failures, reviewerFailures...)
+	result.Agents = append(result.Agents, reviewerAgents...)
 	if err != nil {
 		_ = artifacts.WriteJSON("failures.json", result.Failures)
 		_ = artifacts.WriteJSON("agents.json", result.Agents)
@@ -167,46 +200,17 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		}
 	}
 	_ = artifacts.WriteJSON("candidates.json", candidates)
-	verdicts, verifierFailures, verifierAgents := runVerification(ctx, opts, common, groups, reviewers, candidates, toolset, artifacts, addUsage)
-	result.Failures = append(result.Failures, verifierFailures...)
-	result.Agents = append(result.Agents, verifierAgents...)
-	if ctx.Err() != nil {
-		_ = artifacts.WriteJSON("verdicts.json", verdicts)
-		_ = artifacts.WriteJSON("failures.json", result.Failures)
-		_ = artifacts.WriteJSON("agents.json", result.Agents)
-		return result, ctx.Err()
-	}
-	_ = artifacts.WriteJSON("verdicts.json", verdicts)
-	byID := map[string]finding.Verdict{}
-	for _, v := range verdicts {
-		byID[v.ID] = v
-	}
-	var confirmed []finding.Finding
+	var anchored []finding.Finding
 	for _, c := range candidates {
-		v, ok := byID[c.ID]
-		if !ok {
-			v = finding.Verdict{ID: c.ID, Verdict: "unverified", Reason: "verifier did not submit an accepted verdict"}
-			verdicts = append(verdicts, v)
-			result.Unverified = append(result.Unverified, c)
-			continue
-		}
-		if v.Verdict != "confirmed" {
-			continue
-		}
-		if v.Severity != "" {
-			c.Severity = v.Severity
-		}
 		f := finding.CandidateToFinding(c)
 		finding.Anchor(&f, opts.Input.Diff)
-		confirmed = append(confirmed, f)
+		anchored = append(anchored, f)
 	}
-	result.Findings = finding.Dedupe(confirmed)
+	result.Findings = finding.Dedupe(anchored)
 	for i := range result.Findings {
 		finding.Anchor(&result.Findings[i], opts.Input.Diff)
 	}
 	result.Candidates = candidates
-	result.Verdicts = verdicts
-	_ = artifacts.WriteJSON("verdicts.json", verdicts)
 	_ = artifacts.WriteJSON("findings.json", result.Findings)
 	_ = artifacts.WriteJSON("failures.json", result.Failures)
 	_ = artifacts.WriteJSON("agents.json", result.Agents)
@@ -220,6 +224,199 @@ func initialParts(common CommonPrompts, task string) []llm.Part {
 		{Kind: llm.PartText, Text: common.Change, Cache: true},
 		{Kind: llm.PartText, Text: task},
 	}
+}
+
+func jsonFinish(schema json.RawMessage, logger agent.Logger) func(string) (json.RawMessage, error) {
+	return func(text string) (json.RawMessage, error) {
+		raw, repaired, err := structured.Parse(text, schema)
+		if repaired && logger != nil {
+			logger.Log("repaired_output", map[string]any{"original": text, "repaired": raw})
+		}
+		if err != nil {
+			return raw, err
+		}
+		return raw, nil
+	}
+}
+
+func directionsFinish(logger agent.Logger) func(string) (json.RawMessage, error) {
+	base := jsonFinish(directionsSchema(), logger)
+	return func(text string) (json.RawMessage, error) {
+		raw, err := base(text)
+		if err != nil {
+			return raw, err
+		}
+		directions, err := decodeDirections(raw)
+		if err != nil {
+			return raw, err
+		}
+		if len(directions) < 2 || len(directions) > 5 {
+			return raw, fmt.Errorf("directions must have 2 to 5 entries, got %d", len(directions))
+		}
+		return raw, nil
+	}
+}
+
+func decodeDirections(raw json.RawMessage) ([]Direction, error) {
+	var payload struct {
+		Directions []Direction `json:"directions"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return nil, err
+	}
+	return payload.Directions, nil
+}
+
+func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset []agent.Tool, artifacts *Artifacts, addUsage func(string, llm.Usage)) (agent.Result, AgentReport, error) {
+	report := AgentReport{Name: "survey", Kind: "survey"}
+	logger, err := artifacts.Logger("survey")
+	if err != nil {
+		report.Failed = true
+		report.Error = err.Error()
+		return agent.Result{}, report, err
+	}
+	contextWindow := opts.ContextWindow
+	if contextWindow > 0 {
+		contextWindow /= 2
+	}
+	cfg := agent.RunConfig{
+		Model:         opts.Model,
+		Effort:        opts.Effort,
+		System:        common.System,
+		Tools:         toolset,
+		MaxTurns:      60,
+		ContextWindow: contextWindow,
+		IdleTimeout:   opts.IdleTimeout,
+		Logger:        logger,
+	}
+	res, err := agent.Run(ctx, opts.Client, cfg, initialParts(common, SurveyTask(opts.Language)))
+	report.Stats = res.Stats
+	addUsage("survey", res.Usage)
+	if err != nil {
+		report.Failed = true
+		report.Stats.Failed = true
+		report.Error = err.Error()
+	}
+	return res, report, err
+}
+
+func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey agent.Result, toolset []agent.Tool, artifacts *Artifacts, addUsage func(string, llm.Usage)) ([]Direction, AgentReport, error) {
+	report := AgentReport{Name: "planner", Kind: "planner"}
+	logger, err := artifacts.Logger("planner")
+	if err != nil {
+		report.Failed = true
+		report.Error = err.Error()
+		return nil, report, err
+	}
+	cfg := agent.RunConfig{
+		Model:         opts.Model,
+		Effort:        opts.Effort,
+		System:        common.System,
+		Tools:         toolset,
+		MaxTurns:      5,
+		ContextWindow: opts.ContextWindow,
+		IdleTimeout:   opts.IdleTimeout,
+		Logger:        logger,
+		History:       survey.Messages,
+		Finish:        directionsFinish(logger),
+	}
+	res, err := agent.Run(ctx, opts.Client, cfg, []llm.Part{{Kind: llm.PartText, Text: PlanTask(opts.Language)}})
+	report.Stats = res.Stats
+	addUsage("planner", res.Usage)
+	if err != nil {
+		report.Failed = true
+		report.Stats.Failed = true
+		report.Error = err.Error()
+		return nil, report, err
+	}
+	directions, err := decodeDirections(res.Raw)
+	if err != nil {
+		report.Failed = true
+		report.Stats.Failed = true
+		report.Error = err.Error()
+		return nil, report, err
+	}
+	return directions, report, nil
+}
+
+func runDirectionReviewers(ctx context.Context, opts Options, common CommonPrompts, directions []Direction, survey agent.Result, toolset []agent.Tool, artifacts *Artifacts, addUsage func(string, llm.Usage)) ([]reviewerOutcome, []Failure, []AgentReport, error) {
+	outcomes := make([]reviewerOutcome, len(directions))
+	failures := make([]Failure, len(directions))
+	reports := make([]AgentReport, len(directions))
+	sem := make(chan struct{}, opts.Concurrency)
+	var wg sync.WaitGroup
+	for i, direction := range directions {
+		i, direction := i, direction
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			k := i + 1
+			directionLabel := fmt.Sprintf("%d. %s", k, direction.Name)
+			name := fmt.Sprintf("reviewer-d%d", k)
+			outcomes[i].group = k
+			outcomes[i].direction = directionLabel
+			reports[i] = AgentReport{Name: name, Kind: "reviewer", Group: k, Direction: directionLabel}
+			fail := func(err error) {
+				reports[i].Failed = true
+				reports[i].Stats.Failed = true
+				reports[i].Error = err.Error()
+				failures[i] = Failure{Agent: name, Group: k, Direction: directionLabel, Error: err.Error()}
+			}
+			logger, err := artifacts.Logger(name)
+			if err != nil {
+				fail(err)
+				return
+			}
+			cfg := agent.RunConfig{
+				Model:         opts.Model,
+				Effort:        opts.Effort,
+				System:        common.System,
+				Tools:         toolset,
+				Finish:        jsonFinish(findingsSchema(), logger),
+				MaxTurns:      60,
+				ContextWindow: opts.ContextWindow,
+				IdleTimeout:   opts.IdleTimeout,
+				Logger:        logger,
+				History:       survey.Messages,
+			}
+			initial := []llm.Part{{Kind: llm.PartText, Text: DirectionTask(directions, k, opts.Language)}}
+			res, err := agent.Run(ctx, opts.Client, cfg, initial)
+			reports[i].Stats = res.Stats
+			outcomes[i].usage = res.Usage
+			addUsage(name, res.Usage)
+			if err != nil {
+				fail(fmt.Errorf("direction %d: %w", k, err))
+				return
+			}
+			found, err := finding.DecodeFindings(res.Raw)
+			if err != nil {
+				fail(fmt.Errorf("direction %d returned invalid findings JSON: %w", k, err))
+				return
+			}
+			for j := range found {
+				found[j].Group = k
+			}
+			reports[i].Findings = len(found)
+			outcomes[i].candidates = found
+		}()
+	}
+	wg.Wait()
+	var compactFailures []Failure
+	var compactReports []AgentReport
+	failed := 0
+	for i := range outcomes {
+		if failures[i].Agent != "" {
+			failed++
+			compactFailures = append(compactFailures, failures[i])
+		}
+		compactReports = append(compactReports, reports[i])
+	}
+	if failed == len(directions) {
+		return outcomes, compactFailures, compactReports, fmt.Errorf("every reviewer failed")
+	}
+	return outcomes, compactFailures, compactReports, nil
 }
 
 func runReviewers(ctx context.Context, opts Options, common CommonPrompts, groups []plan.Group, toolset []agent.Tool, artifacts *Artifacts, addUsage func(string, llm.Usage)) ([]reviewerOutcome, []Failure, []AgentReport, error) {
@@ -254,11 +451,10 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 			Effort:          opts.Effort,
 			System:          common.System,
 			Tools:           toolset,
-			Terminal:        "submit_findings",
+			Finish:          jsonFinish(findingsSchema(), logger),
 			MaxTurns:        60,
 			ContextWindow:   opts.ContextWindow,
-			Timeout:         15 * time.Minute,
-			IdleTimeout:     120 * time.Second,
+			IdleTimeout:     opts.IdleTimeout,
 			Logger:          logger,
 			OnFirstResponse: firstResponse,
 		}
@@ -280,7 +476,6 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 		}
 		reports[i].Findings = len(found)
 		outcomes[i].candidates = found
-		outcomes[i].transcript = res.Messages
 	}
 	var warmOnce sync.Once
 	warmDone := make(chan struct{})
@@ -309,135 +504,4 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 		return outcomes, compactFailures, compactReports, fmt.Errorf("every reviewer failed")
 	}
 	return outcomes, compactFailures, compactReports, nil
-}
-
-func runVerification(ctx context.Context, opts Options, common CommonPrompts, groups []plan.Group, reviewers []reviewerOutcome, candidates []finding.Candidate, toolset []agent.Tool, artifacts *Artifacts, addUsage func(string, llm.Usage)) ([]finding.Verdict, []Failure, []AgentReport) {
-	byGroup := map[int][]finding.Candidate{}
-	for _, c := range candidates {
-		byGroup[c.Group] = append(byGroup[c.Group], c)
-	}
-	type job struct {
-		reviewer   reviewerOutcome
-		candidates []finding.Candidate
-	}
-	var jobs []job
-	for _, reviewer := range reviewers {
-		groupCandidates := byGroup[reviewer.group]
-		if len(groupCandidates) > 0 {
-			jobs = append(jobs, job{reviewer: reviewer, candidates: append([]finding.Candidate(nil), groupCandidates...)})
-		}
-	}
-	outcomes := make([]verdictOutcome, len(jobs))
-	failures := make([]Failure, len(jobs))
-	reports := make([]AgentReport, len(jobs))
-	sem := make(chan struct{}, opts.Concurrency)
-	var wg sync.WaitGroup
-	for i, jb := range jobs {
-		i, jb := i, jb
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			group := jb.reviewer.group
-			files := groupFiles(groups, group)
-			loggerName := fmt.Sprintf("verifier-g%d", group)
-			kind := "verifier"
-			if opts.VerifyMode == "fork" {
-				loggerName = fmt.Sprintf("reviewer-g%d", group)
-				kind = "fork-verifier"
-			}
-			reports[i] = AgentReport{Name: loggerName, Kind: kind, Group: group, Files: files}
-			fail := func(err error) {
-				reports[i].Failed = true
-				reports[i].Stats.Failed = true
-				reports[i].Error = err.Error()
-				failures[i] = Failure{Agent: loggerName, Group: group, Files: files, Error: err.Error()}
-			}
-			var task string
-			var err error
-			var history []llm.Message
-			if opts.VerifyMode == "fork" {
-				task, err = ForkVerifyTask(jb.candidates, opts.Language)
-				history = jb.reviewer.transcript
-			} else {
-				task, err = VerifyTask(jb.candidates, opts.Language)
-			}
-			if err != nil {
-				fail(err)
-				return
-			}
-			logger, err := artifacts.Logger(loggerName)
-			if err != nil {
-				fail(err)
-				return
-			}
-			cfg := agent.RunConfig{
-				Model:         opts.Model,
-				Effort:        opts.Effort,
-				System:        common.System,
-				Tools:         toolset,
-				Terminal:      "submit_verdicts",
-				MaxTurns:      30,
-				ContextWindow: opts.ContextWindow,
-				Timeout:       15 * time.Minute,
-				IdleTimeout:   120 * time.Second,
-				Logger:        logger,
-				History:       history,
-			}
-			initial := initialParts(common, task)
-			if opts.VerifyMode == "fork" {
-				initial = []llm.Part{{Kind: llm.PartText, Text: task}}
-			}
-			res, err := agent.Run(ctx, opts.Client, cfg, initial)
-			reports[i].Stats = res.Stats
-			outcomes[i].usage = res.Usage
-			addUsage(loggerName, res.Usage)
-			if err != nil {
-				fail(fmt.Errorf("verifier group %d: %w", group, err))
-				return
-			}
-			verdicts, err := finding.DecodeVerdicts(res.Raw)
-			if err != nil {
-				fail(fmt.Errorf("verifier group %d submitted invalid verdict JSON: %w", group, err))
-				return
-			}
-			allowed := map[string]bool{}
-			for _, c := range jb.candidates {
-				allowed[c.ID] = true
-			}
-			var accepted []finding.Verdict
-			for _, v := range verdicts {
-				if !allowed[v.ID] {
-					logger.Log("ignored_verdict", map[string]any{"id": v.ID, "reason": "candidate does not belong to this verifier group"})
-					continue
-				}
-				accepted = append(accepted, v)
-			}
-			reports[i].Verdicts = len(accepted)
-			outcomes[i].verdicts = accepted
-			outcomes[i].group = group
-		}()
-	}
-	wg.Wait()
-	var all []finding.Verdict
-	var compactFailures []Failure
-	var compactReports []AgentReport
-	for i := range outcomes {
-		all = append(all, outcomes[i].verdicts...)
-		if failures[i].Agent != "" {
-			compactFailures = append(compactFailures, failures[i])
-		}
-		compactReports = append(compactReports, reports[i])
-	}
-	return all, compactFailures, compactReports
-}
-
-func groupFiles(groups []plan.Group, index int) []string {
-	for _, group := range groups {
-		if group.Index == index {
-			return group.Paths()
-		}
-	}
-	return nil
 }

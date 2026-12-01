@@ -182,3 +182,22 @@ func TestDraftPreviewContainsExactBodyCommentsAndSkipped(t *testing.T) {
 		t.Fatalf("non-inline finding rendered as an inline comment:\n%s", preview)
 	}
 }
+
+func TestGitHubReviewIncompleteDirectionsLabels(t *testing.T) {
+	for _, tc := range []struct {
+		language string
+		heading  string
+	}{
+		{language: "zh", heading: "## 未完整审查的方向"},
+		{language: "en", heading: "## Incomplete directions"},
+	} {
+		d := githubDraft(tc.language)
+		d.IncompleteDirections = []string{"1. data flow", "2. error paths"}
+		body, _, _, _ := GitHubReview(d, nil)
+		for _, part := range []string{tc.heading, "- 1. data flow", "- 2. error paths"} {
+			if !strings.Contains(body, part) {
+				t.Errorf("%s body missing %q:\n%s", tc.language, part, body)
+			}
+		}
+	}
+}

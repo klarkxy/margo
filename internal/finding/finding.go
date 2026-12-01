@@ -64,13 +64,6 @@ type Candidate struct {
 	Group     int      `json:"-"`
 }
 
-type Verdict struct {
-	ID       string   `json:"id"`
-	Verdict  string   `json:"verdict"`
-	Severity Severity `json:"severity,omitempty"`
-	Reason   string   `json:"reason"`
-}
-
 func NormalizeTitle(s string) string {
 	return strings.Join(strings.Fields(strings.ToLower(s)), " ")
 }
@@ -215,14 +208,4 @@ func DecodeFindings(raw json.RawMessage) ([]Candidate, error) {
 		return nil, err
 	}
 	return payload.Findings, nil
-}
-
-func DecodeVerdicts(raw json.RawMessage) ([]Verdict, error) {
-	var payload struct {
-		Verdicts []Verdict `json:"verdicts"`
-	}
-	if err := json.Unmarshal(raw, &payload); err != nil {
-		return nil, err
-	}
-	return payload.Verdicts, nil
 }

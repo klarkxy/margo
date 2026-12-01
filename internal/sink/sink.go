@@ -11,12 +11,12 @@ import (
 )
 
 type Metadata struct {
-	Model    string         `json:"model"`
-	Effort   string         `json:"effort,omitempty"`
-	Verify   string         `json:"verify"`
-	Usage    llm.Usage      `json:"usage"`
-	Excluded []ExcludedFile `json:"excluded,omitempty"`
-	LogDir   string         `json:"log_dir,omitempty"`
+	Model                string         `json:"model"`
+	Effort               string         `json:"effort,omitempty"`
+	Usage                llm.Usage      `json:"usage"`
+	Excluded             []ExcludedFile `json:"excluded,omitempty"`
+	IncompleteDirections []string       `json:"incomplete_directions,omitempty"`
+	LogDir               string         `json:"log_dir,omitempty"`
 }
 
 type ExcludedFile struct {
@@ -44,30 +44,37 @@ func SortFindings(findings []finding.Finding) {
 	})
 }
 
-func Terminal(findings []finding.Finding, verbose bool) string {
+func Terminal(findings []finding.Finding, verbose bool, incompleteDirections ...string) string {
 	SortFindings(findings)
-	if len(findings) == 0 {
-		return "No findings.\n"
-	}
 	var b strings.Builder
-	for _, f := range findings {
-		fmt.Fprintf(&b, "[%s/%s] %s:%d", f.Kind, f.Severity, f.Path, f.StartLine)
-		if f.EndLine != f.StartLine {
-			fmt.Fprintf(&b, "-%d", f.EndLine)
+	if len(findings) == 0 {
+		b.WriteString("No findings.\n")
+	} else {
+		for _, f := range findings {
+			fmt.Fprintf(&b, "[%s/%s] %s:%d", f.Kind, f.Severity, f.Path, f.StartLine)
+			if f.EndLine != f.StartLine {
+				fmt.Fprintf(&b, "-%d", f.EndLine)
+			}
+			fmt.Fprintf(&b, " %s\n", f.Title)
+			fmt.Fprintf(&b, "  %s\n", f.Scenario)
+			if verbose {
+				for _, ev := range f.Evidence {
+					fmt.Fprintf(&b, "  evidence: %s:%d-%d %s\n", ev.Path, ev.StartLine, ev.EndLine, ev.Note)
+				}
+				if f.Example != "" {
+					fmt.Fprintf(&b, "  example: %s\n", f.Example)
+				}
+				if f.Fix != "" {
+					fmt.Fprintf(&b, "  fix: %s\n", f.Fix)
+				}
+				fmt.Fprintf(&b, "  inline: %v\n", f.Inline)
+			}
 		}
-		fmt.Fprintf(&b, " %s\n", f.Title)
-		fmt.Fprintf(&b, "  %s\n", f.Scenario)
-		if verbose {
-			for _, ev := range f.Evidence {
-				fmt.Fprintf(&b, "  evidence: %s:%d-%d %s\n", ev.Path, ev.StartLine, ev.EndLine, ev.Note)
-			}
-			if f.Example != "" {
-				fmt.Fprintf(&b, "  example: %s\n", f.Example)
-			}
-			if f.Fix != "" {
-				fmt.Fprintf(&b, "  fix: %s\n", f.Fix)
-			}
-			fmt.Fprintf(&b, "  inline: %v\n", f.Inline)
+	}
+	if len(incompleteDirections) > 0 {
+		b.WriteString("Incomplete directions:\n")
+		for _, direction := range incompleteDirections {
+			fmt.Fprintf(&b, "- %s\n", direction)
 		}
 	}
 	return b.String()
@@ -77,7 +84,7 @@ func Markdown(findings []finding.Finding, meta Metadata) string {
 	SortFindings(findings)
 	var b strings.Builder
 	b.WriteString("# Margo review\n\n")
-	fmt.Fprintf(&b, "Model: `%s`  \nVerify: `%s`  \n", meta.Model, meta.Verify)
+	fmt.Fprintf(&b, "Model: `%s`  \n", meta.Model)
 	if len(findings) == 0 {
 		b.WriteString("\nNo findings.\n")
 	} else {
@@ -101,6 +108,12 @@ func Markdown(findings []finding.Finding, meta Metadata) string {
 			if f.Fix != "" {
 				fmt.Fprintf(&b, "\nFix: %s\n", f.Fix)
 			}
+		}
+	}
+	if len(meta.IncompleteDirections) > 0 {
+		b.WriteString("\n## Incomplete directions\n\n")
+		for _, d := range meta.IncompleteDirections {
+			fmt.Fprintf(&b, "- %s\n", d)
 		}
 	}
 	if len(meta.Excluded) > 0 {

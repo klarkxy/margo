@@ -69,13 +69,11 @@ func matchingRemote(ctx context.Context, dir, owner, repo string) (string, error
 
 func resolveRepoDir(ctx context.Context, cfg store.Config, owner, repo string) (string, error) {
 	name := owner + "/" + repo
-	for _, entry := range cfg.Repos {
-		if strings.EqualFold(entry.Name, name) {
-			if entry.Path == "" {
-				return "", fmt.Errorf("config.json repos entry for %s has an empty path", name)
-			}
-			return entry.Path, nil
+	if entry := findRepoEntryByName(cfg, owner, repo); entry != nil {
+		if entry.Path == "" {
+			return "", fmt.Errorf("config.json repos entry for %s has an empty path", name)
 		}
+		return entry.Path, nil
 	}
 	cwd, err := os.Getwd()
 	if err == nil {
@@ -92,12 +90,13 @@ func runPR(args []string) int {
 	verbose := fs.Bool("v", false, "verbose output")
 	modelFlag := fs.String("model", "", "model id")
 	effortFlag := fs.String("effort", "", "reasoning effort")
-	verifyFlag := fs.String("verify", "", "verification mode: independent or fork")
-	if err := fs.Parse(interspersedFlagArgs(args, map[string]bool{"model": true, "effort": true, "verify": true})); err != nil {
+	planFlag := fs.String("plan", "", "planning mode: survey or groups")
+	timeoutFlag := fs.String("timeout", "", "whole review timeout")
+	if err := fs.Parse(interspersedFlagArgs(args, map[string]bool{"model": true, "effort": true, "plan": true, "timeout": true})); err != nil {
 		return 2
 	}
 	if fs.NArg() != 1 {
-		fmt.Fprintln(os.Stderr, "usage: margo pr <owner/repo#N | PR URL> [--model ID] [--effort LEVEL] [--verify independent|fork] [-v]")
+		fmt.Fprintln(os.Stderr, "usage: margo pr <owner/repo#N | PR URL> [--model ID] [--effort LEVEL] [--plan survey|groups] [--timeout DURATION] [-v]")
 		return 2
 	}
 	owner, repo, number, err := gh.ParseRef(fs.Arg(0))
@@ -110,11 +109,13 @@ func runPR(args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	reviewOpts, err := resolveReviewOptions(cfg, *modelFlag, *effortFlag, *verifyFlag)
+	repoEntry := findRepoEntryByName(cfg, owner, repo)
+	settings, err := store.ResolveRun(cfg, repoEntry, store.RunFlags{Model: *modelFlag, Effort: *effortFlag, Timeout: *timeoutFlag})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
 	}
+	reviewOpts := reviewOptions{Model: settings.Model, Effort: settings.Effort, Plan: resolvePlan(cfg.Plan, *planFlag), ModelSource: settings.ModelSource, IdleTimeout: settings.IdleTimeout, Timeout: settings.Timeout}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	repoDir, err := resolveRepoDir(ctx, cfg, owner, repo)
@@ -142,6 +143,18 @@ func runPR(args []string) int {
 		return 1
 	}
 	prRef := &source.PRRef{Owner: owner, Repo: repo, Number: number, Title: pr.Title, Body: pr.Body, Author: pr.Author}
+	for _, issueNumber := range gh.IssueRefs(pr.Body, owner, repo, number) {
+		issue, err := ghClient.GetIssue(ctx, owner, repo, issueNumber)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "warning: could not fetch linked issue #%d: %v\n", issueNumber, err)
+			continue
+		}
+		linked := source.LinkedIssue{Number: issue.Number, Title: issue.Title, State: issue.State, Author: issue.Author, Body: issue.Body}
+		for _, comment := range issue.Comments {
+			linked.Comments = append(linked.Comments, source.IssueComment{Author: comment.Author, Body: comment.Body})
+		}
+		prRef.Issues = append(prRef.Issues, linked)
+	}
 	input, cleanup, err := source.PreparePR(ctx, source.PROptions{RepoDir: repoDir, Remote: remote, PR: prRef, HeadSHA: pr.HeadSHA, BaseSHA: pr.BaseSHA})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -161,20 +174,21 @@ func runPR(args []string) int {
 		excluded = append(excluded, store.DraftExcluded{Path: item.Path, Reason: item.Reason})
 	}
 	draft := store.Draft{
-		Owner:    owner,
-		Repo:     repo,
-		Number:   number,
-		Title:    pr.Title,
-		HTMLURL:  pr.HTMLURL,
-		BaseSHA:  input.Base,
-		HeadSHA:  input.Head,
-		Model:    reviewOpts.Model,
-		Effort:   reviewOpts.Effort,
-		Verify:   reviewOpts.Verify,
-		Language: cfg.Language,
-		Findings: result.Findings,
-		Excluded: excluded,
-		LogDir:   result.LogDir,
+		Owner:                owner,
+		Repo:                 repo,
+		Number:               number,
+		Title:                pr.Title,
+		HTMLURL:              pr.HTMLURL,
+		BaseSHA:              input.Base,
+		HeadSHA:              input.Head,
+		Model:                reviewOpts.Model,
+		Effort:               reviewOpts.Effort,
+		Plan:                 reviewOpts.Plan,
+		Language:             cfg.Language,
+		Findings:             result.Findings,
+		Excluded:             excluded,
+		LogDir:               result.LogDir,
+		IncompleteDirections: result.IncompleteDirections,
 	}
 	if err := store.SaveDraft(&draft); err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -184,6 +198,7 @@ func runPR(args []string) int {
 	fmt.Print(sink.DraftPreview(draft, nil))
 	fmt.Printf("\nPost with: margo post %s\n", draft.ID)
 	printExcluded(result.Excluded)
+	printIncompleteDirections(result.IncompleteDirections)
 	printFailures(result)
 	if *verbose {
 		printVerboseReview(result)

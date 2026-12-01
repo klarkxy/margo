@@ -12,32 +12,35 @@ import (
 )
 
 type githubLabels struct {
-	example       string
-	fix           string
-	evidence      string
-	nonInline     string
-	notReviewed   string
-	summaryFormat string
+	example              string
+	fix                  string
+	evidence             string
+	nonInline            string
+	notReviewed          string
+	incompleteDirections string
+	summaryFormat        string
 }
 
 func labelsFor(language string) githubLabels {
 	if language == "zh" {
 		return githubLabels{
-			example:       "示例",
-			fix:           "修复方向",
-			evidence:      "证据",
-			nonInline:     "未能挂到改动行上的意见",
-			notReviewed:   "未审查的文件",
-			summaryFormat: "Margo 审查 %s：%d 条意见，其中 %d 条为行内评论。",
+			example:              "示例",
+			fix:                  "修复方向",
+			evidence:             "证据",
+			nonInline:            "未能挂到改动行上的意见",
+			notReviewed:          "未审查的文件",
+			incompleteDirections: "未完整审查的方向",
+			summaryFormat:        "Margo 审查 %s：%d 条意见，其中 %d 条为行内评论。",
 		}
 	}
 	return githubLabels{
-		example:       "Example",
-		fix:           "Fix",
-		evidence:      "Evidence",
-		nonInline:     "Findings not attachable to changed lines",
-		notReviewed:   "Files not reviewed",
-		summaryFormat: "Margo review of %s: %d findings, %d inline comments.",
+		example:              "Example",
+		fix:                  "Fix",
+		evidence:             "Evidence",
+		nonInline:            "Findings not attachable to changed lines",
+		notReviewed:          "Files not reviewed",
+		incompleteDirections: "Incomplete directions",
+		summaryFormat:        "Margo review of %s: %d findings, %d inline comments.",
 	}
 }
 
@@ -147,6 +150,14 @@ func GitHubReview(d store.Draft, drop map[string]bool) (body string, comments []
 			parts = append(parts, renderGitHubFinding(f, labels))
 		}
 		sections = append(sections, "## "+labels.nonInline+"\n\n"+strings.Join(parts, "\n\n"))
+	}
+	if len(d.IncompleteDirections) > 0 {
+		var incomplete strings.Builder
+		fmt.Fprintf(&incomplete, "## %s\n", labels.incompleteDirections)
+		for _, item := range d.IncompleteDirections {
+			fmt.Fprintf(&incomplete, "\n- %s", item)
+		}
+		sections = append(sections, incomplete.String())
 	}
 	if len(d.Excluded) > 0 {
 		excluded := append([]store.DraftExcluded(nil), d.Excluded...)

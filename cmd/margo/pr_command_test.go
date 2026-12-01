@@ -70,8 +70,8 @@ func TestResolveRepoDirPrefersConfigThenCwdRemote(t *testing.T) {
 }
 
 func TestInterspersedFlagArgs(t *testing.T) {
-	got := interspersedFlagArgs([]string{"owner/repo#1", "--model", "x", "-v", "--effort=high", "--verify", "fork"}, map[string]bool{"model": true, "effort": true, "verify": true})
-	want := []string{"--model", "x", "-v", "--effort=high", "--verify", "fork", "owner/repo#1"}
+	got := interspersedFlagArgs([]string{"owner/repo#1", "--model", "x", "-v", "--effort=high", "--plan", "survey", "--timeout", "30m"}, map[string]bool{"model": true, "effort": true, "plan": true, "timeout": true})
+	want := []string{"--model", "x", "-v", "--effort=high", "--plan", "survey", "--timeout", "30m", "owner/repo#1"}
 	if len(got) != len(want) {
 		t.Fatalf("got %q", got)
 	}

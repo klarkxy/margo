@@ -2,6 +2,7 @@ package store
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -13,21 +14,21 @@ func TestDraftSaveLoadListAndDelete(t *testing.T) {
 	defer restore()
 	created := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	first := Draft{
-		Owner:     "Owner",
-		Repo:      "MyRepo",
-		Number:    3,
-		Title:     "title",
-		HTMLURL:   "https://github.com/Owner/MyRepo/pull/3",
-		BaseSHA:   "base-sha",
-		HeadSHA:   "abcdef1234567890",
-		Model:     "model",
-		Effort:    "high",
-		Verify:    "independent",
-		Language:  "zh",
-		CreatedAt: created,
-		Findings:  []finding.Finding{{ID: "f1", Kind: finding.KindBug, Path: "x.go", StartLine: 1, EndLine: 1, Title: "bug"}},
-		Excluded:  []DraftExcluded{{Path: "go.sum", Reason: "lockfile"}},
-		LogDir:    "logs",
+		Owner:                "Owner",
+		Repo:                 "MyRepo",
+		Number:               3,
+		Title:                "title",
+		HTMLURL:              "https://github.com/Owner/MyRepo/pull/3",
+		BaseSHA:              "base-sha",
+		HeadSHA:              "abcdef1234567890",
+		Model:                "model",
+		Effort:               "high",
+		Language:             "zh",
+		CreatedAt:            created,
+		Findings:             []finding.Finding{{ID: "f1", Kind: finding.KindBug, Path: "x.go", StartLine: 1, EndLine: 1, Title: "bug"}},
+		Excluded:             []DraftExcluded{{Path: "go.sum", Reason: "lockfile"}},
+		LogDir:               "logs",
+		IncompleteDirections: []string{"1. data flow", "2. error paths"},
 	}
 	if err := SaveDraft(&first); err != nil {
 		t.Fatal(err)
@@ -48,7 +49,7 @@ func TestDraftSaveLoadListAndDelete(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if loaded.Title != "title" || len(loaded.Findings) != 1 || loaded.Findings[0].ID != "f1" || loaded.Excluded[0].Path != "go.sum" {
+	if loaded.Title != "title" || len(loaded.Findings) != 1 || loaded.Findings[0].ID != "f1" || loaded.Excluded[0].Path != "go.sum" || len(loaded.IncompleteDirections) != 2 || loaded.IncompleteDirections[0] != "1. data flow" {
 		t.Fatalf("bad loaded draft: %#v", loaded)
 	}
 	list, err := ListDrafts()
@@ -97,5 +98,29 @@ func TestDraftIDsRejectPathTraversal(t *testing.T) {
 		if err := SaveDraft(&d); err == nil {
 			t.Errorf("SaveDraft(%q) accepted invalid id", id)
 		}
+	}
+}
+
+func TestLoadDraftIgnoresLegacyVerifyField(t *testing.T) {
+	restore := SetCacheDirForTest(t.TempDir())
+	defer restore()
+	cache, err := CacheDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(cache, "drafts")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	data := []byte(`{"id":"legacy","owner":"o","repo":"r","number":1,"title":"legacy","head_sha":"abcdef1","model":"model","verify":"independent","language":"zh","created_at":"2026-01-02T03:04:05Z","findings":[]}` + "\n")
+	if err := os.WriteFile(filepath.Join(dir, "legacy.json"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	draft, err := LoadDraft("legacy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if draft.ID != "legacy" || draft.Title != "legacy" || draft.Model != "model" {
+		t.Fatalf("bad legacy draft: %#v", draft)
 	}
 }

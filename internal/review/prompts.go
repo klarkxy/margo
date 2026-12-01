@@ -1,14 +1,12 @@
 package review
 
 import (
-	"encoding/json"
 	"fmt"
 	pathpkg "path"
 	"sort"
 	"strings"
 
 	"github.com/klarkxy/margo/internal/diff"
-	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/plan"
 	"github.com/klarkxy/margo/internal/source"
 	"github.com/klarkxy/margo/prompts"
@@ -82,7 +80,27 @@ func renderPullRequest(pr *source.PRRef) string {
 	} else if runes := []rune(body); len(runes) > prDescriptionRunes {
 		body = string(runes[:prDescriptionRunes]) + "\n\n[description truncated]"
 	}
-	return fmt.Sprintf("## Pull request\n\nTitle: %s\nAuthor: %s\n\nDescription:\n\n%s", pr.Title, pr.Author, body)
+	out := fmt.Sprintf("## Pull request\n\nTitle: %s\nAuthor: %s\n\nDescription:\n\n%s", pr.Title, pr.Author, body)
+	if len(pr.Issues) > 0 {
+		out += "\n\n## Linked issues"
+		for _, issue := range pr.Issues {
+			issueBody := issue.Body
+			if strings.TrimSpace(issueBody) == "" {
+				issueBody = "(empty)"
+			} else if runes := []rune(issueBody); len(runes) > prDescriptionRunes {
+				issueBody = string(runes[:prDescriptionRunes]) + "\n\n[issue truncated]"
+			}
+			out += fmt.Sprintf("\n\n### #%d: %s (%s, by %s)\n\n%s", issue.Number, issue.Title, issue.State, issue.Author, issueBody)
+			for _, comment := range issue.Comments {
+				commentBody := comment.Body
+				if runes := []rune(commentBody); len(runes) > 2000 {
+					commentBody = string(runes[:2000]) + "\n\n[comment truncated]"
+				}
+				out += fmt.Sprintf("\n\n#### Comment by %s\n\n%s", comment.Author, commentBody)
+			}
+		}
+	}
+	return out
 }
 
 func renderRuleFiles(input *source.ReviewInput) string {
@@ -198,6 +216,37 @@ func splitPath(p string) []string {
 	return strings.Split(strings.Trim(p, "/"), "/")
 }
 
+func SurveyTask(language string) string {
+	return render(template("task-survey.md"), map[string]string{"LANGUAGE": languageName(language)})
+}
+
+func PlanTask(language string) string {
+	return render(template("task-plan.md"), map[string]string{"LANGUAGE": languageName(language)})
+}
+
+func directionList(directions []Direction) string {
+	var lines []string
+	for i, d := range directions {
+		lines = append(lines, fmt.Sprintf("%d. %s: %s", i+1, d.Name, d.Focus))
+		for _, q := range d.Questions {
+			lines = append(lines, "   - "+q)
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+func DirectionTask(directions []Direction, index int, language string) string {
+	d := directions[index-1]
+	return render(template("task-direction.md"), map[string]string{
+		"DIRECTION_INDEX": fmt.Sprint(index),
+		"DIRECTION_COUNT": fmt.Sprint(len(directions)),
+		"DIRECTION_NAME":  d.Name,
+		"DIRECTIONS":      directionList(directions),
+		"FINDINGS_FORMAT": strings.TrimSpace(template("format-findings.md")),
+		"LANGUAGE":        languageName(language),
+	})
+}
+
 func manifest(set *diff.Set) string {
 	var lines []string
 	for _, f := range set.Reviewed() {
@@ -233,35 +282,10 @@ func ReviewTask(group plan.Group, count int, fullInL2 bool, language string) str
 		groupDiff = "\nDiff for your group:\n\n" + group.Diff() + "\n"
 	}
 	return render(template("task-review.md"), map[string]string{
-		"GROUP_INDEX": fmt.Sprint(group.Index),
-		"GROUP_COUNT": fmt.Sprint(count),
-		"GROUP_FILES": strings.Join(fileLines, "\n"),
-		"GROUP_DIFF":  groupDiff,
+		"GROUP_INDEX":     fmt.Sprint(group.Index),
+		"GROUP_COUNT":     fmt.Sprint(count),
+		"GROUP_FILES":     strings.Join(fileLines, "\n"),
+		"GROUP_DIFF":      groupDiff,
+		"FINDINGS_FORMAT": strings.TrimSpace(template("format-findings.md")),
 	})
-}
-
-func VerifyTask(candidates []finding.Candidate, language string) (string, error) {
-	data, err := json.MarshalIndent(candidates, "", "  ")
-	if err != nil {
-		return "", err
-	}
-	return render(template("task-verify.md"), map[string]string{"CANDIDATES": string(data), "LANGUAGE": languageName(language)}), nil
-}
-
-func ForkVerifyTask(candidates []finding.Candidate, language string) (string, error) {
-	type shortCandidate struct {
-		ID        string `json:"id"`
-		Title     string `json:"title"`
-		Path      string `json:"path"`
-		StartLine int    `json:"start_line"`
-	}
-	short := make([]shortCandidate, 0, len(candidates))
-	for _, c := range candidates {
-		short = append(short, shortCandidate{ID: c.ID, Title: c.Title, Path: c.Path, StartLine: c.StartLine})
-	}
-	data, err := json.MarshalIndent(short, "", "  ")
-	if err != nil {
-		return "", err
-	}
-	return render(template("task-fork-verify.md"), map[string]string{"CANDIDATES": string(data), "LANGUAGE": languageName(language)}), nil
 }

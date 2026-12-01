@@ -1,0 +1,70 @@
+package review
+
+import "encoding/json"
+
+func findingsSchema() json.RawMessage {
+	return json.RawMessage(`{
+  "type": "object",
+  "required": ["findings"],
+  "properties": {
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["kind", "severity", "path", "start_line", "end_line", "title", "scenario", "evidence"],
+        "properties": {
+          "kind": { "enum": ["bug", "security"] },
+          "severity": { "enum": ["high", "low"] },
+          "path": { "type": "string" },
+          "start_line": { "type": "integer", "minimum": 1 },
+          "end_line": { "type": "integer", "minimum": 1 },
+          "title": { "type": "string" },
+          "scenario": { "type": "string" },
+          "evidence": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["path", "start_line", "end_line", "note"],
+              "properties": {
+                "path": { "type": "string" },
+                "start_line": { "type": "integer" },
+                "end_line": { "type": "integer" },
+                "note": { "type": "string" }
+              }
+            }
+          },
+          "example": { "type": "string" },
+          "fix": { "type": "string" }
+        }
+      }
+    }
+  }
+}`)
+}
+
+type Direction struct {
+	Name      string   `json:"name"`
+	Focus     string   `json:"focus"`
+	Questions []string `json:"questions"`
+}
+
+func directionsSchema() json.RawMessage {
+	return json.RawMessage(`{
+  "type": "object",
+  "required": ["directions"],
+  "properties": {
+    "directions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "focus", "questions"],
+        "properties": {
+          "name": { "type": "string" },
+          "focus": { "type": "string" },
+          "questions": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    }
+  }
+}`)
+}

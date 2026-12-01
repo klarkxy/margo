@@ -6,11 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
 
 	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/structured"
 )
 
 type Tool interface {
@@ -29,12 +31,11 @@ type RunConfig struct {
 	Effort          string
 	System          string
 	Tools           []Tool
-	Terminal        string
+	Finish          func(text string) (json.RawMessage, error)
 	MaxTurns        int
 	MaxTokens       int
 	ContextWindow   int
 	ToolOutputCap   int
-	Timeout         time.Duration
 	IdleTimeout     time.Duration
 	History         []llm.Message
 	Logger          Logger
@@ -48,13 +49,13 @@ type Logger interface {
 type Stats struct {
 	Turns              int            `json:"turns"`
 	ToolCalls          map[string]int `json:"tool_calls"`
-	Submissions        int            `json:"submissions"`
 	LimitReminderFired bool           `json:"limit_reminder_fired"`
-	TextReminderFired  bool           `json:"text_reminder_fired"`
+	FormatRetries      int            `json:"format_retries"`
 	Failed             bool           `json:"failed"`
 }
 
 type Result struct {
+	Text     string
 	Raw      json.RawMessage
 	Usage    llm.Usage
 	Messages []llm.Message
@@ -68,10 +69,11 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 	if cfg.ToolOutputCap == 0 {
 		cfg.ToolOutputCap = 20000
 	}
-	if cfg.Timeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, cfg.Timeout)
-		defer cancel()
+	start := time.Now()
+	deadline, hasDeadline := ctx.Deadline()
+	totalTime := time.Duration(0)
+	if hasDeadline {
+		totalTime = deadline.Sub(start)
 	}
 	messages := append([]llm.Message(nil), cfg.History...)
 	logged := len(messages)
@@ -89,19 +91,15 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		st.ToolCalls = calls
 		return st
 	}
-	textReminderUsed := false
 	limitReminderUsed := false
 	limitReminderActive := false
-	terminalTool := findTool(cfg.Tools, cfg.Terminal)
-	if terminalTool == nil {
-		return Result{}, fmt.Errorf("terminal tool %q is not defined", cfg.Terminal)
-	}
+	var slowest time.Duration
 	for turn := 1; ; turn++ {
 		if turn > cfg.MaxTurns {
-			return Result{Usage: totalUsage, Messages: messages, Stats: resultStats()}, fmt.Errorf("agent reached turn limit without calling %s", cfg.Terminal)
+			return Result{Usage: totalUsage, Messages: messages, Stats: resultStats()}, fmt.Errorf("agent reached turn limit without a final reply")
 		}
 		if cfg.MaxTokens > 0 && totalUsage.Total() >= cfg.MaxTokens && !limitReminderActive {
-			return Result{Usage: totalUsage, Messages: messages, Stats: resultStats()}, fmt.Errorf("agent reached token limit without calling %s", cfg.Terminal)
+			return Result{Usage: totalUsage, Messages: messages, Stats: resultStats()}, fmt.Errorf("agent reached token limit without a final reply")
 		}
 		req := llm.Request{
 			Model:       cfg.Model,
@@ -114,7 +112,11 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		log(cfg.Logger, "request", map[string]any{"turn": turn, "new_messages": messages[logged:], "usage": totalUsage})
 		logged = len(messages)
 		stats.Turns = turn
+		reqStart := time.Now()
 		events, err := callWithRetries(ctx, client, req)
+		if elapsed := time.Since(reqStart); elapsed > slowest {
+			slowest = elapsed
+		}
 		if err != nil {
 			return Result{Usage: totalUsage, Messages: messages, Stats: resultStats()}, err
 		}
@@ -122,7 +124,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			cfg.OnFirstResponse()
 			cfg.OnFirstResponse = nil
 		}
-		assistant, usage := assembleAssistant(events)
+		assistant, usage, stopReason := assembleAssistant(events)
 		totalUsage.Add(usage)
 		lastPromptTokens := usage.UncachedInput + usage.CacheRead + usage.CacheWrite
 		log(cfg.Logger, "stream_result", map[string]any{"turn": turn, "assistant": assistant, "usage": usage})
@@ -132,54 +134,55 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		}
 		calls := toolUses(assistant)
 		if len(calls) == 0 {
-			if textReminderUsed {
-				return Result{Usage: totalUsage, Messages: messages, Stats: resultStats()}, fmt.Errorf("model replied with plain text twice without calling %s", cfg.Terminal)
+			text := strings.TrimSpace(assistantText(assistant))
+			log(cfg.Logger, "final", map[string]any{"turn": turn, "text": text})
+			var raw json.RawMessage
+			var finishErr error
+			var feedback string
+			switch {
+			case truncatedStop(stopReason):
+				finishErr = errors.New("final reply was cut off at the output length limit")
+				if cfg.Finish == nil {
+					feedback = "Your final reply was cut off at the output length limit. Reply again with the complete text, written more briefly so it fits."
+				} else {
+					feedback = "Your final reply was cut off at the output length limit. Reply again with the complete JSON, and keep the text fields short so it fits."
+				}
+			case text == "":
+				finishErr = errors.New("final reply was empty")
+				feedback = "Your reply was empty. Give your final reply as your task describes."
+			case cfg.Finish != nil:
+				raw, finishErr = cfg.Finish(text)
+				if finishErr != nil {
+					feedback = fmt.Sprintf("Your final reply could not be used: %v. Reply again with only the JSON, in the format your task asks for.", finishErr)
+				}
 			}
-			textReminderUsed = true
-			stats.TextReminderFired = true
-			messages = append(messages, llm.TextMessage("user", fmt.Sprintf("Call %s now to finish. Plain text replies are not read.", cfg.Terminal)))
+			if finishErr == nil {
+				return Result{Text: text, Raw: append(json.RawMessage(nil), raw...), Usage: totalUsage, Messages: messages, Stats: resultStats()}, nil
+			}
+			if stats.FormatRetries >= 2 {
+				return Result{Usage: totalUsage, Messages: messages, Stats: resultStats()}, fmt.Errorf("final reply unusable after 2 retries: %v", finishErr)
+			}
+			stats.FormatRetries++
+			messages = append(messages, llm.TextMessage("user", feedback))
 			continue
 		}
 		for _, call := range calls {
 			stats.ToolCalls[call.Name]++
-		}
-		terminal, terminalIndex := findTerminalCall(calls, cfg.Terminal)
-		if terminal != nil {
-			if err := validateAgainstSchema(terminal.Args, terminalTool.Schema()); err != nil {
-				results := make([]llm.Part, len(calls))
-				for i, call := range calls {
-					content := fmt.Sprintf("invalid %s arguments: %v", cfg.Terminal, err)
-					if i != terminalIndex {
-						content = "not executed because the terminal call arguments were invalid"
-					}
-					results[i] = toolResultPart(*call, content, true)
-				}
-				messages = append(messages, llm.Message{Role: "user", Parts: results})
-				continue
-			}
-			resultParts := make([]llm.Part, len(calls))
-			for i, call := range calls {
-				content := `{"status":"submitted"}`
-				if i != terminalIndex {
-					content = "not executed because the terminal call ended the task"
-				}
-				resultParts[i] = toolResultPart(*call, content, false)
-			}
-			messages = append(messages, llm.Message{Role: "user", Parts: resultParts})
-			log(cfg.Logger, "terminal", map[string]any{"turn": turn, "arguments": json.RawMessage(terminal.Args)})
-			stats.Submissions++
-			return Result{Raw: append(json.RawMessage(nil), terminal.Args...), Usage: totalUsage, Messages: messages, Stats: resultStats()}, nil
 		}
 		results := executeCalls(ctx, cfg, calls)
 		messages = append(messages, llm.Message{Role: "user", Parts: results})
 		turnsLeft := cfg.MaxTurns - turn
 		tokenNear := cfg.MaxTokens > 0 && float64(totalUsage.Total()) >= 0.9*float64(cfg.MaxTokens)
 		contextNear := cfg.ContextWindow > 0 && float64(lastPromptTokens) >= 0.9*float64(cfg.ContextWindow)
-		if !limitReminderUsed && (turnsLeft <= 2 || tokenNear || contextNear) {
+		timeNear := false
+		if hasDeadline {
+			timeNear = time.Until(deadline) <= max(totalTime/5, 2*slowest)
+		}
+		if !limitReminderUsed && (turnsLeft <= 2 || tokenNear || contextNear || timeNear) {
 			limitReminderUsed = true
 			stats.LimitReminderFired = true
 			limitReminderActive = true
-			messages = append(messages, llm.TextMessage("user", fmt.Sprintf("You are close to the limit for this task. Stop investigating and call %s now with what you have.", cfg.Terminal)))
+			messages = append(messages, llm.TextMessage("user", "You are close to the limit for this task. Stop investigating and give your final reply now, in the format your task asks for."))
 		}
 	}
 }
@@ -211,15 +214,6 @@ func toolUses(m llm.Message) []*llm.ToolUse {
 	return out
 }
 
-func findTerminalCall(calls []*llm.ToolUse, terminal string) (*llm.ToolUse, int) {
-	for i, call := range calls {
-		if call.Name == terminal {
-			return call, i
-		}
-	}
-	return nil, -1
-}
-
 func executeCalls(ctx context.Context, cfg RunConfig, calls []*llm.ToolUse) []llm.Part {
 	results := make([]llm.Part, len(calls))
 	var wg sync.WaitGroup
@@ -236,10 +230,6 @@ func executeCalls(ctx context.Context, cfg RunConfig, calls []*llm.ToolUse) []ll
 }
 
 func executeOne(ctx context.Context, cfg RunConfig, call *llm.ToolUse) (part llm.Part) {
-	terminalNames := map[string]bool{"submit_findings": true, "submit_verdicts": true}
-	if terminalNames[call.Name] && call.Name != cfg.Terminal {
-		return toolResultPart(*call, fmt.Sprintf("This task must finish with %s; %s is not available in this task.", cfg.Terminal, call.Name), true)
-	}
 	tool := findTool(cfg.Tools, call.Name)
 	if tool == nil {
 		return toolResultPart(*call, "unknown tool: "+call.Name, true)
@@ -249,7 +239,7 @@ func executeOne(ctx context.Context, cfg RunConfig, call *llm.ToolUse) (part llm
 			part = toolResultPart(*call, fmt.Sprintf("tool panic: %v", r), true)
 		}
 	}()
-	if err := validateAgainstSchema(call.Args, tool.Schema()); err != nil {
+	if err := structured.Validate(call.Args, tool.Schema()); err != nil {
 		return toolResultPart(*call, fmt.Sprintf("invalid arguments: %v", err), true)
 	}
 	out, err := tool.Call(ctx, call.Args)
@@ -317,13 +307,18 @@ func retryable(err error) bool {
 	if errors.As(err, &httpErr) {
 		return httpErr.Retryable()
 	}
+	var idle *llm.StreamIdleError
+	if errors.As(err, &idle) {
+		return true
+	}
 	var closed *llm.StreamClosedError
 	return errors.As(err, &closed)
 }
 
-func assembleAssistant(events []llm.Event) (llm.Message, llm.Usage) {
+func assembleAssistant(events []llm.Event) (llm.Message, llm.Usage, string) {
 	msg := llm.Message{Role: "assistant"}
 	var usage llm.Usage
+	var stopReason string
 	toolIndex := map[int]int{}
 	reasoningIndex := map[int]int{}
 	for _, ev := range events {
@@ -400,6 +395,8 @@ func assembleAssistant(events []llm.Event) (llm.Message, llm.Usage) {
 			if ev.Usage != nil {
 				usage.Add(*ev.Usage)
 			}
+		case llm.EventDone:
+			stopReason = ev.StopReason
 		}
 	}
 	for i := range msg.Parts {
@@ -407,7 +404,25 @@ func assembleAssistant(events []llm.Event) (llm.Message, llm.Usage) {
 			msg.Parts[i].ToolUse.Args = json.RawMessage(`{}`)
 		}
 	}
-	return msg, usage
+	return msg, usage, stopReason
+}
+
+func assistantText(msg llm.Message) string {
+	var b strings.Builder
+	for _, part := range msg.Parts {
+		if part.Kind == llm.PartText {
+			b.WriteString(part.Text)
+		}
+	}
+	return b.String()
+}
+
+func truncatedStop(stopReason string) bool {
+	switch stopReason {
+	case "length", "max_tokens", "incomplete":
+		return true
+	}
+	return false
 }
 
 func log(logger Logger, kind string, value any) {

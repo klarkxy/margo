@@ -4,7 +4,7 @@ Margo has notes.
 
 [English](../README.md)
 
-Margo 是一个本地优先的 diff 代码审查 agent。它用只读仓库工具审查未提交改动、两个提交之间的区间或 GitHub pull request，再用第二轮 agent 验证候选发现，并输出终端文本、JSON、Markdown 或 review 草稿。
+Margo 是一个本地优先的 diff 代码审查 agent。它用只读仓库工具审查未提交改动、两个提交之间的区间或 GitHub pull request，报告的发现不经过误报过滤，并输出终端文本、JSON、Markdown 或 review 草稿。
 
 状态：早期开发。本地审查、GitHub PR 草稿和确认后发布已经实现；watch 模式和托盘尚未实现。
 
@@ -35,22 +35,57 @@ margo review --base <revision> [--head <revision>]
 ```sh
 margo review --json
 margo review --md
-margo review -v --model klarkxy/deepseek-v4.1-flash --effort low --verify independent
+margo review -v --model klarkxy/deepseek-v4.1-flash --effort low --plan survey --timeout 45m
 ```
 
-`--verify` 可填 `independent`（默认）或 `fork`。不写子命令时，`margo` 等同于 `margo review`。
+`--plan` 可填 `survey`（默认，先调研再按方向分叉审查）或 `groups`（按文件分组审查）。发现不经过验证过滤；是否误报由用户或替用户工作的 agent 判断。不写子命令时，`margo` 等同于 `margo review`。
 
-列出本地模型供应商可见且支持工具调用的模型：
+列出本地模型供应商可见且支持工具调用的模型，或不经过交互直接保存选择：
 
 ```sh
 margo models
+margo models --set klarkxy/deepseek-v4.1-flash
+margo models --set klarkxy/swe-2.1 --repo owner/repo
+margo models --repo .
 ```
+
+`--set` 只接受工具调用模型列表中列出的 ID。`--repo` 把目标改为某个仓库条目而不是全局默认值。`owner/repo` 按条目 name 大小写不敏感匹配，不存在时创建；`.` 或其他已存在的路径解析到 git top-level 后按 path 匹配，不存在时创建，并尽可能用第一个 GitHub remote 作为 name。交互选择保存到同一个目标。
 
 检测某个模型适用哪种流式协议：
 
 ```sh
 margo doctor [model]
 ```
+
+## 审查配置
+
+`--timeout` 是整次审查的 wall-clock 上限。`idle_timeout` 是模型流的无数据空闲上限；SSE 注释 keepalive 会重置这个空闲计时。模型、推理强度和超时配置位于 `os.UserConfigDir()/margo/config.json`：
+
+```json
+{
+  "model": "klarkxy/deepseek-v4.1-flash",
+  "effort": "high",
+  "idle_timeout": "2m",
+  "timeout": "45m",
+  "models": {
+    "klarkxy/grok-4.6": { "effort": "high", "idle_timeout": "5m" }
+  },
+  "repos": [
+    { "name": "owner/repo", "path": "/path/to/local/clone", "model": "klarkxy/swe-2.1", "effort": "low" }
+  ]
+}
+```
+
+选择优先级：
+
+- model：`--model` > 匹配仓库条目的 `model` > 顶层 `model`
+- effort：`--effort` > 匹配仓库条目的 `effort` > `models[model].effort` > 顶层 `effort`
+- idle timeout：`models[model].idle_timeout` > 顶层 `idle_timeout` > 2 分钟
+- timeout：`--timeout` > 顶层 `timeout` > 无上限
+
+`models` 的键使用最终选中模型的写法，无论它来自 flag、仓库条目还是顶层配置。运行前 Margo 会在 stderr 打印 `model: <id> (<source>)`，source 是 `flag`、`repo <name-or-path>` 或 `config`。
+
+`margo pr` 使用 `name` 与 pull request 的 `owner/repo` 大小写不敏感相等的仓库条目。`margo review` 先把 git top-level 路径与仓库条目的 path 匹配，找不到时再用仓库的 git remotes 匹配条目的 name。模型、推理强度和超时设置都不会从被审查仓库读取；仓库路径和 remotes 只用于在 `config.json` 中找到对应条目。
 
 ## GitHub pull request 审查
 

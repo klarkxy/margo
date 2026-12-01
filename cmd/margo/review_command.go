@@ -19,31 +19,27 @@ import (
 )
 
 type reviewOptions struct {
-	Model  string
-	Effort string
-	Verify string
+	Model       string
+	Effort      string
+	Plan        string
+	ModelSource string
+	IdleTimeout time.Duration
+	Timeout     time.Duration
 }
 
-func resolveReviewOptions(cfg store.Config, modelFlag, effortFlag, verifyFlag string) (reviewOptions, error) {
-	model := firstNonEmpty(modelFlag, cfg.Model)
-	if model == "" {
-		return reviewOptions{}, fmt.Errorf("no model configured; run margo models or pass --model")
+func resolvePlan(configPlan, flagPlan string) string {
+	plan := configPlan
+	if flagPlan != "" {
+		plan = flagPlan
 	}
-	effort := cfg.Effort
-	if effortFlag != "" {
-		effort = effortFlag
+	if plan == "" {
+		plan = "survey"
 	}
-	verify := cfg.Verify
-	if verifyFlag != "" {
-		verify = verifyFlag
-	}
-	if verify == "" {
-		verify = "independent"
-	}
-	return reviewOptions{Model: model, Effort: effort, Verify: verify}, nil
+	return plan
 }
 
 func executeReview(ctx context.Context, cfg store.Config, opts reviewOptions, input *source.ReviewInput) (review.Result, error) {
+	fmt.Fprintf(os.Stderr, "model: %s (%s)\n", opts.Model, opts.ModelSource)
 	resolved, err := llm.ClientForModel(ctx, cfg, opts.Model)
 	if err != nil {
 		return review.Result{}, err
@@ -54,9 +50,11 @@ func executeReview(ctx context.Context, cfg store.Config, opts reviewOptions, in
 		Model:         resolved.Model,
 		Effort:        opts.Effort,
 		Language:      cfg.Language,
-		VerifyMode:    opts.Verify,
+		Plan:          opts.Plan,
 		Concurrency:   cfg.Concurrency,
 		ContextWindow: resolved.ContextWindow,
+		IdleTimeout:   opts.IdleTimeout,
+		Timeout:       opts.Timeout,
 	})
 }
 
@@ -71,6 +69,16 @@ func printExcluded(excluded []sink.ExcludedFile) {
 		} else {
 			fmt.Printf("- %s: %s\n", f.Path, f.Reason)
 		}
+	}
+}
+
+func printIncompleteDirections(directions []string) {
+	if len(directions) == 0 {
+		return
+	}
+	fmt.Println("Incomplete directions:")
+	for _, d := range directions {
+		fmt.Printf("- %s\n", d)
 	}
 }
 
@@ -96,7 +104,8 @@ func runReview(args []string) int {
 	verbose := fs.Bool("v", false, "verbose output")
 	modelFlag := fs.String("model", "", "model id")
 	effortFlag := fs.String("effort", "", "reasoning effort")
-	verifyFlag := fs.String("verify", "", "verification mode: independent or fork")
+	planFlag := fs.String("plan", "", "planning mode: survey or groups")
+	timeoutFlag := fs.String("timeout", "", "whole review timeout")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -109,13 +118,24 @@ func runReview(args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	reviewOpts, err := resolveReviewOptions(cfg, *modelFlag, *effortFlag, *verifyFlag)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	cwd, err := os.Getwd()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	repoEntry, err := matchRepoEntryForReview(ctx, cfg, cwd)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	settings, err := store.ResolveRun(cfg, repoEntry, store.RunFlags{Model: *modelFlag, Effort: *effortFlag, Timeout: *timeoutFlag})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+	reviewOpts := reviewOptions{Model: settings.Model, Effort: settings.Effort, Plan: resolvePlan(cfg.Plan, *planFlag), ModelSource: settings.ModelSource, IdleTimeout: settings.IdleTimeout, Timeout: settings.Timeout}
 	input, cleanup, err := source.Prepare(ctx, source.Options{Base: *base, Head: *head})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -130,7 +150,7 @@ func runReview(args []string) int {
 		}
 		return 1
 	}
-	meta := sink.Metadata{Model: reviewOpts.Model, Effort: reviewOpts.Effort, Verify: reviewOpts.Verify, Usage: result.Usage, Excluded: result.Excluded, LogDir: result.LogDir}
+	meta := sink.Metadata{Model: reviewOpts.Model, Effort: reviewOpts.Effort, Usage: result.Usage, Excluded: result.Excluded, IncompleteDirections: result.IncompleteDirections, LogDir: result.LogDir}
 	switch {
 	case *asJSON:
 		payload := struct {
@@ -146,7 +166,7 @@ func runReview(args []string) int {
 	case *asMarkdown:
 		fmt.Print(sink.Markdown(result.Findings, meta))
 	default:
-		fmt.Print(sink.Terminal(result.Findings, *verbose))
+		fmt.Print(sink.Terminal(result.Findings, *verbose, result.IncompleteDirections...))
 		printExcluded(result.Excluded)
 	}
 	printFailures(result)

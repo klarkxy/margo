@@ -18,9 +18,11 @@ type ProviderConfig struct {
 }
 
 type RepoConfig struct {
-	Name  string `json:"name"`
-	Path  string `json:"path"`
-	Watch bool   `json:"watch"`
+	Name   string `json:"name"`
+	Path   string `json:"path"`
+	Watch  bool   `json:"watch"`
+	Model  string `json:"model,omitempty"`
+	Effort string `json:"effort,omitempty"`
 }
 
 type WatchConfig struct {
@@ -28,23 +30,54 @@ type WatchConfig struct {
 	Who      string `json:"who"`
 }
 
+type ModelSettings struct {
+	Effort      string `json:"effort,omitempty"`
+	IdleTimeout string `json:"idle_timeout,omitempty"`
+}
+
 type Config struct {
-	Model       string           `json:"model"`
-	Effort      string           `json:"effort"`
-	Language    string           `json:"language"`
-	Concurrency int              `json:"concurrency"`
-	Verify      string           `json:"verify"`
-	Providers   []ProviderConfig `json:"providers,omitempty"`
-	Repos       []RepoConfig     `json:"repos,omitempty"`
-	Watch       WatchConfig      `json:"watch,omitempty"`
+	Model       string                   `json:"model"`
+	Effort      string                   `json:"effort"`
+	Language    string                   `json:"language"`
+	Concurrency int                      `json:"concurrency"`
+	Plan        string                   `json:"plan"`
+	IdleTimeout string                   `json:"idle_timeout,omitempty"`
+	Timeout     string                   `json:"timeout,omitempty"`
+	Models      map[string]ModelSettings `json:"models,omitempty"`
+	Providers   []ProviderConfig         `json:"providers,omitempty"`
+	Repos       []RepoConfig             `json:"repos,omitempty"`
+	Watch       WatchConfig              `json:"watch,omitempty"`
 }
 
 func ConfigDir() (string, error) {
+	testConfigDir.RLock()
+	override := testConfigDir.dir
+	testConfigDir.RUnlock()
+	if override != "" {
+		return override, nil
+	}
 	dir, err := os.UserConfigDir()
 	if err != nil {
 		return "", err
 	}
 	return filepath.Join(dir, "margo"), nil
+}
+
+var testConfigDir struct {
+	sync.RWMutex
+	dir string
+}
+
+func SetConfigDirForTest(dir string) func() {
+	testConfigDir.Lock()
+	previous := testConfigDir.dir
+	testConfigDir.dir = dir
+	testConfigDir.Unlock()
+	return func() {
+		testConfigDir.Lock()
+		testConfigDir.dir = previous
+		testConfigDir.Unlock()
+	}
 }
 
 var testCacheDir struct {
@@ -87,7 +120,7 @@ func ConfigPath() (string, error) {
 }
 
 func DefaultConfig() Config {
-	return Config{Effort: "", Language: "zh", Concurrency: 3, Verify: "independent"}
+	return Config{Effort: "", Language: "zh", Concurrency: 3, Plan: "survey"}
 }
 
 func LoadConfig() (Config, error) {
@@ -112,8 +145,8 @@ func LoadConfig() (Config, error) {
 	if cfg.Concurrency == 0 {
 		cfg.Concurrency = 3
 	}
-	if cfg.Verify == "" {
-		cfg.Verify = "independent"
+	if cfg.Plan == "" {
+		cfg.Plan = "survey"
 	}
 	return cfg, nil
 }

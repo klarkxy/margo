@@ -90,7 +90,6 @@ func savePostTestDraft(t *testing.T, findings []finding.Finding) store.Draft {
 		HeadSHA:   strings.Repeat("a", 40),
 		BaseSHA:   strings.Repeat("c", 40),
 		Model:     "model",
-		Verify:    "independent",
 		Language:  "en",
 		CreatedAt: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC),
 		Findings:  findings,

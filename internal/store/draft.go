@@ -26,23 +26,24 @@ type PostRecord struct {
 }
 
 type Draft struct {
-	ID        string            `json:"id"`
-	Owner     string            `json:"owner"`
-	Repo      string            `json:"repo"`
-	Number    int               `json:"number"`
-	Title     string            `json:"title"`
-	HTMLURL   string            `json:"html_url"`
-	BaseSHA   string            `json:"base_sha"`
-	HeadSHA   string            `json:"head_sha"`
-	Model     string            `json:"model"`
-	Effort    string            `json:"effort"`
-	Verify    string            `json:"verify"`
-	Language  string            `json:"language"`
-	CreatedAt time.Time         `json:"created_at"`
-	Findings  []finding.Finding `json:"findings"`
-	Excluded  []DraftExcluded   `json:"excluded,omitempty"`
-	LogDir    string            `json:"log_dir,omitempty"`
-	Posted    *PostRecord       `json:"posted,omitempty"`
+	ID                   string            `json:"id"`
+	Owner                string            `json:"owner"`
+	Repo                 string            `json:"repo"`
+	Number               int               `json:"number"`
+	Title                string            `json:"title"`
+	HTMLURL              string            `json:"html_url"`
+	BaseSHA              string            `json:"base_sha"`
+	HeadSHA              string            `json:"head_sha"`
+	Model                string            `json:"model"`
+	Effort               string            `json:"effort"`
+	Plan                 string            `json:"plan"`
+	Language             string            `json:"language"`
+	CreatedAt            time.Time         `json:"created_at"`
+	Findings             []finding.Finding `json:"findings"`
+	Excluded             []DraftExcluded   `json:"excluded,omitempty"`
+	LogDir               string            `json:"log_dir,omitempty"`
+	IncompleteDirections []string          `json:"incomplete_directions,omitempty"`
+	Posted               *PostRecord       `json:"posted,omitempty"`
 }
 
 func draftsDir() (string, error) {

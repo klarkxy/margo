@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"iter"
 	"strings"
 	"testing"
@@ -13,6 +14,8 @@ import (
 
 type fakeStreamer struct {
 	responses [][]llm.Event
+	errs      []error
+	delays    []time.Duration
 	requests  []llm.Request
 }
 
@@ -23,7 +26,29 @@ func (f *fakeStreamer) Stream(ctx context.Context, req llm.Request) iter.Seq2[ll
 		idx = len(f.responses) - 1
 	}
 	events := f.responses[idx]
+	var streamErr error
+	if idx < len(f.errs) {
+		streamErr = f.errs[idx]
+	}
+	var delay time.Duration
+	if idx < len(f.delays) {
+		delay = f.delays[idx]
+	}
 	return func(yield func(llm.Event, error) bool) {
+		if delay > 0 {
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				yield(llm.Event{}, ctx.Err())
+				return
+			case <-timer.C:
+			}
+		}
+		if streamErr != nil {
+			yield(llm.Event{}, streamErr)
+			return
+		}
 		for _, ev := range events {
 			if !yield(ev, nil) {
 				return
@@ -45,16 +70,16 @@ func (t testTool) Call(ctx context.Context, args json.RawMessage) (string, error
 	return t.out, nil
 }
 
-func terminalTool() Tool {
-	return testTool{name: "submit_findings", schema: `{"type":"object","required":["findings"],"properties":{"findings":{"type":"array"}}}`}
-}
-
-func verdictTool() Tool {
-	return testTool{name: "submit_verdicts", schema: `{"type":"object","required":["verdicts"],"properties":{"verdicts":{"type":"array"}}}`}
-}
-
 func readTool() Tool {
 	return testTool{name: "read_file", schema: `{"type":"object","required":["path"],"properties":{"path":{"type":"string"}}}`, out: "file text"}
+}
+
+func textEvents(text, stop string) []llm.Event {
+	return []llm.Event{
+		{Kind: llm.EventTextDelta, Text: text},
+		{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 10, Output: 2}},
+		{Kind: llm.EventDone, StopReason: stop},
+	}
 }
 
 func toolEvents(name, args string) []llm.Event {
@@ -62,103 +87,161 @@ func toolEvents(name, args string) []llm.Event {
 		{Kind: llm.EventToolCallStart, ToolCall: &llm.ToolCallDelta{Index: 0, ID: "call-1", Name: name}},
 		{Kind: llm.EventToolCallArgsDelta, ToolCall: &llm.ToolCallDelta{Index: 0, Args: args}},
 		{Kind: llm.EventToolCallEnd, ToolCall: &llm.ToolCallDelta{Index: 0}},
+		{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 10, Output: 2}},
 		{Kind: llm.EventDone, StopReason: "tool_use"},
 	}
 }
 
-func runCfg(streamer *fakeStreamer, maxTurns int) RunConfig {
+func runCfg() RunConfig {
 	return RunConfig{
 		Model:    "fake",
 		System:   "system",
-		Tools:    []Tool{readTool(), terminalTool(), verdictTool()},
-		Terminal: "submit_findings",
-		MaxTurns: maxTurns,
-		Timeout:  time.Second,
+		Tools:    []Tool{readTool()},
+		MaxTurns: 5,
 	}
 }
 
-func TestTerminalCallEndsRun(t *testing.T) {
-	streamer := &fakeStreamer{responses: [][]llm.Event{toolEvents("submit_findings", `{"findings":[]}`)}}
-	res, err := Run(context.Background(), streamer, runCfg(streamer, 5), []llm.Part{{Kind: llm.PartText, Text: "task"}})
+func lastUserText(t *testing.T, req llm.Request) string {
+	t.Helper()
+	last := req.Messages[len(req.Messages)-1]
+	if last.Role != "user" {
+		t.Fatalf("last message role %q", last.Role)
+	}
+	var text strings.Builder
+	for _, part := range last.Parts {
+		if part.Kind == llm.PartText {
+			text.WriteString(part.Text)
+		}
+	}
+	return text.String()
+}
+
+func TestFreeTextFinish(t *testing.T) {
+	streamer := &fakeStreamer{responses: [][]llm.Event{textEvents("survey text", "stop")}}
+	res, err := Run(context.Background(), streamer, runCfg(), []llm.Part{{Kind: llm.PartText, Text: "task"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Text != "survey text" || len(res.Raw) != 0 {
+		t.Fatalf("text=%q raw=%s", res.Text, res.Raw)
+	}
+}
+
+func TestFinishSuccess(t *testing.T) {
+	streamer := &fakeStreamer{responses: [][]llm.Event{textEvents(`{"findings":[]}`, "stop")}}
+	cfg := runCfg()
+	cfg.Finish = func(text string) (json.RawMessage, error) {
+		return json.RawMessage(text), nil
+	}
+	res, err := Run(context.Background(), streamer, cfg, []llm.Part{{Kind: llm.PartText, Text: "task"}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if string(res.Raw) != `{"findings":[]}` {
-		t.Fatalf("unexpected raw result %s", res.Raw)
-	}
-	if len(streamer.requests) != 1 {
-		t.Fatalf("got %d requests", len(streamer.requests))
+		t.Fatalf("raw %s", res.Raw)
 	}
 }
 
-func TestTextOnlyReminderThenFailure(t *testing.T) {
-	textOnly := []llm.Event{{Kind: llm.EventTextDelta, Text: "hello"}, {Kind: llm.EventDone, StopReason: "stop"}}
-	streamer := &fakeStreamer{responses: [][]llm.Event{textOnly, textOnly}}
-	_, err := Run(context.Background(), streamer, runCfg(streamer, 5), []llm.Part{{Kind: llm.PartText, Text: "task"}})
-	if err == nil || !strings.Contains(err.Error(), "plain text twice") {
+func TestParseErrorThenSuccess(t *testing.T) {
+	streamer := &fakeStreamer{responses: [][]llm.Event{textEvents("not json", "stop"), textEvents(`{"findings":[]}`, "stop")}}
+	cfg := runCfg()
+	cfg.Finish = func(text string) (json.RawMessage, error) {
+		if text == "not json" {
+			return nil, errors.New("bad json")
+		}
+		return json.RawMessage(text), nil
+	}
+	res, err := Run(context.Background(), streamer, cfg, []llm.Part{{Kind: llm.PartText, Text: "task"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Stats.FormatRetries != 1 {
+		t.Fatalf("format retries %d", res.Stats.FormatRetries)
+	}
+	got := lastUserText(t, streamer.requests[1])
+	want := "Your final reply could not be used: bad json. Reply again with only the JSON, in the format your task asks for."
+	if got != want {
+		t.Fatalf("feedback %q want %q", got, want)
+	}
+}
+
+func TestThreeBadRepliesFail(t *testing.T) {
+	bad := textEvents("bad", "stop")
+	streamer := &fakeStreamer{responses: [][]llm.Event{bad, bad, bad}}
+	cfg := runCfg()
+	cfg.Finish = func(text string) (json.RawMessage, error) { return nil, errors.New("bad json") }
+	_, err := Run(context.Background(), streamer, cfg, []llm.Part{{Kind: llm.PartText, Text: "task"}})
+	if err == nil || !strings.Contains(err.Error(), "final reply unusable after 2 retries: bad json") {
 		t.Fatalf("unexpected error %v", err)
 	}
-	if len(streamer.requests) != 2 {
-		t.Fatalf("got %d requests", len(streamer.requests))
-	}
-	last := streamer.requests[1].Messages[len(streamer.requests[1].Messages)-1]
-	if last.Parts[0].Text != "Call submit_findings now to finish. Plain text replies are not read." {
-		t.Fatalf("missing exact reminder: %#v", last.Parts[0].Text)
+	if len(streamer.requests) != 3 {
+		t.Fatalf("requests %d", len(streamer.requests))
 	}
 }
 
-func TestWrongTerminalGetsExactToolError(t *testing.T) {
-	streamer := &fakeStreamer{responses: [][]llm.Event{
-		toolEvents("submit_verdicts", `{"verdicts":[]}`),
-		toolEvents("submit_findings", `{"findings":[]}`),
-	}}
-	_, err := Run(context.Background(), streamer, runCfg(streamer, 5), []llm.Part{{Kind: llm.PartText, Text: "task"}})
+func TestTruncatedReplyGetsTruncatedFeedback(t *testing.T) {
+	streamer := &fakeStreamer{responses: [][]llm.Event{textEvents(`{"findings"`, "length"), textEvents(`{"findings":[]}`, "stop")}}
+	finishCalls := 0
+	cfg := runCfg()
+	cfg.Finish = func(text string) (json.RawMessage, error) {
+		finishCalls++
+		return json.RawMessage(text), nil
+	}
+	_, err := Run(context.Background(), streamer, cfg, []llm.Part{{Kind: llm.PartText, Text: "task"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	messages := streamer.requests[1].Messages
-	var found bool
-	for _, m := range messages {
-		for _, p := range m.Parts {
-			if p.ToolResult != nil && strings.Contains(p.ToolResult.Content, "This task must finish with submit_findings; submit_verdicts is not available in this task.") {
-				found = true
-			}
-		}
+	if finishCalls != 1 {
+		t.Fatalf("finish calls %d", finishCalls)
 	}
-	if !found {
-		t.Fatal("wrong-terminal error not returned to model")
+	got := lastUserText(t, streamer.requests[1])
+	if got != "Your final reply was cut off at the output length limit. Reply again with the complete JSON, and keep the text fields short so it fits." {
+		t.Fatalf("feedback %q", got)
 	}
 }
 
-func TestInvalidTerminalArgsAreReturnedAsToolError(t *testing.T) {
-	streamer := &fakeStreamer{responses: [][]llm.Event{
-		toolEvents("submit_findings", `{}`),
-		toolEvents("submit_findings", `{"findings":[]}`),
-	}}
-	_, err := Run(context.Background(), streamer, runCfg(streamer, 5), []llm.Part{{Kind: llm.PartText, Text: "task"}})
+func TestTruncatedFreeTextReplyGetsTextFeedback(t *testing.T) {
+	streamer := &fakeStreamer{responses: [][]llm.Event{textEvents("survey cut", "max_tokens"), textEvents("short survey", "stop")}}
+	_, err := Run(context.Background(), streamer, runCfg(), []llm.Part{{Kind: llm.PartText, Text: "task"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	messages := streamer.requests[1].Messages
-	var found bool
-	for _, m := range messages {
-		for _, p := range m.Parts {
-			if p.ToolResult != nil && strings.Contains(p.ToolResult.Content, "invalid submit_findings arguments") && strings.Contains(p.ToolResult.Content, "$.findings is required") {
-				found = true
-			}
-		}
+	got := lastUserText(t, streamer.requests[1])
+	if got != "Your final reply was cut off at the output length limit. Reply again with the complete text, written more briefly so it fits." {
+		t.Fatalf("feedback %q", got)
 	}
-	if !found {
-		t.Fatal("invalid terminal arguments error not returned to model")
+}
+
+func TestEmptyReplyGetsEmptyFeedback(t *testing.T) {
+	streamer := &fakeStreamer{responses: [][]llm.Event{textEvents("   ", "stop"), textEvents("done", "stop")}}
+	_, err := Run(context.Background(), streamer, runCfg(), []llm.Part{{Kind: llm.PartText, Text: "task"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := lastUserText(t, streamer.requests[1])
+	if got != "Your reply was empty. Give your final reply as your task describes." {
+		t.Fatalf("feedback %q", got)
+	}
+}
+
+func TestToolCallTurnsStillLoop(t *testing.T) {
+	streamer := &fakeStreamer{responses: [][]llm.Event{toolEvents("read_file", `{"path":"x"}`), textEvents("done", "stop")}}
+	res, err := Run(context.Background(), streamer, runCfg(), []llm.Part{{Kind: llm.PartText, Text: "task"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Stats.ToolCalls["read_file"] != 1 || res.Text != "done" {
+		t.Fatalf("stats %#v text %q", res.Stats, res.Text)
 	}
 }
 
 func TestTurnLimitAndNearLimitReminder(t *testing.T) {
 	readCall := toolEvents("read_file", `{"path":"x"}`)
 	streamer := &fakeStreamer{responses: [][]llm.Event{readCall, readCall, readCall}}
-	cfg := runCfg(streamer, 2)
+	cfg := runCfg()
+	cfg.MaxTurns = 2
 	_, err := Run(context.Background(), streamer, cfg, []llm.Part{{Kind: llm.PartText, Text: "task"}})
-	if err == nil || !strings.Contains(err.Error(), "turn limit") {
+	if err == nil || !strings.Contains(err.Error(), "agent reached turn limit without a final reply") {
 		t.Fatalf("unexpected error %v", err)
 	}
 	count := 0
@@ -173,6 +256,72 @@ func TestTurnLimitAndNearLimitReminder(t *testing.T) {
 	}
 	if count != 1 {
 		t.Fatalf("near-limit reminder count %d", count)
+	}
+}
+
+func TestTimeReminderFiresBeforeTimeout(t *testing.T) {
+	streamer := &fakeStreamer{
+		responses: [][]llm.Event{toolEvents("read_file", `{"path":"x"}`), textEvents("done", "stop")},
+		delays:    []time.Duration{400 * time.Millisecond},
+	}
+	cfg := runCfg()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	res, err := Run(ctx, streamer, cfg, []llm.Part{{Kind: llm.PartText, Text: "task"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Stats.LimitReminderFired {
+		t.Fatal("time-based limit reminder did not fire")
+	}
+	got := lastUserText(t, streamer.requests[1])
+	if !strings.Contains(got, "give your final reply now") {
+		t.Fatalf("reminder %q", got)
+	}
+}
+
+func TestNoTimeReminderWhenFarFromTimeout(t *testing.T) {
+	streamer := &fakeStreamer{responses: [][]llm.Event{toolEvents("read_file", `{"path":"x"}`), textEvents("done", "stop")}}
+	cfg := runCfg()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	res, err := Run(ctx, streamer, cfg, []llm.Part{{Kind: llm.PartText, Text: "task"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Stats.LimitReminderFired {
+		t.Fatal("limit reminder fired far from timeout")
+	}
+}
+
+func TestNoTimeReminderWithoutDeadline(t *testing.T) {
+	streamer := &fakeStreamer{
+		responses: [][]llm.Event{toolEvents("read_file", `{"path":"x"}`), textEvents("done", "stop")},
+		delays:    []time.Duration{20 * time.Millisecond},
+	}
+	res, err := Run(context.Background(), streamer, runCfg(), []llm.Part{{Kind: llm.PartText, Text: "task"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Stats.LimitReminderFired {
+		t.Fatal("limit reminder fired without a context deadline")
+	}
+}
+
+func TestIdleStreamErrorIsRetried(t *testing.T) {
+	streamer := &fakeStreamer{
+		responses: [][]llm.Event{nil, textEvents("done", "stop")},
+		errs:      []error{&llm.StreamIdleError{Idle: 50 * time.Millisecond}},
+	}
+	cfg := runCfg()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := Run(ctx, streamer, cfg, []llm.Part{{Kind: llm.PartText, Text: "task"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(streamer.requests) != 2 {
+		t.Fatalf("got %d requests", len(streamer.requests))
 	}
 }
 

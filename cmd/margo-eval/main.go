@@ -25,6 +25,13 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
+type CasePR struct {
+	Title  string
+	Body   string
+	Author string
+	Issues []source.LinkedIssue
+}
+
 type Case struct {
 	Name        string     `json:"name"`
 	Description string     `json:"description"`
@@ -32,7 +39,9 @@ type Case struct {
 	Base        string     `json:"base"`
 	Head        string     `json:"head"`
 	Expected    []Expected `json:"expected"`
+	KnownFalse  []Expected `json:"known_false"`
 	Setup       []string   `json:"setup"`
+	PR          *CasePR    `json:"pr"`
 }
 
 type Expected struct {
@@ -51,7 +60,7 @@ func main() {
 
 func run(args []string) int {
 	if len(args) < 2 || args[0] != "run" {
-		fmt.Fprint(os.Stderr, "usage: margo-eval run <case.json> [--model M] [--effort E] [--verify independent|fork] [--out DIR]\n")
+		fmt.Fprint(os.Stderr, "usage: margo-eval run <case.json> [--model M] [--effort E] [--plan survey|groups] [--timeout DURATION] [--out DIR]\n")
 		return 2
 	}
 	casePath := args[1]
@@ -59,7 +68,8 @@ func run(args []string) int {
 	fs.SetOutput(os.Stderr)
 	modelFlag := fs.String("model", "", "model id")
 	effortFlag := fs.String("effort", "", "reasoning effort")
-	verifyFlag := fs.String("verify", "", "verification mode")
+	planFlag := fs.String("plan", "", "planning mode")
+	timeoutFlag := fs.String("timeout", "", "whole review timeout")
 	outFlag := fs.String("out", "", "output directory")
 	if err := fs.Parse(args[2:]); err != nil {
 		return 2
@@ -79,24 +89,19 @@ func run(args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	model := *modelFlag
-	if model == "" {
-		model = cfg.Model
-	}
-	if model == "" {
-		fmt.Fprintln(os.Stderr, "no model configured; pass --model")
+	settings, err := store.ResolveRun(cfg, nil, store.RunFlags{Model: *modelFlag, Effort: *effortFlag, Timeout: *timeoutFlag})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
 		return 2
 	}
-	effort := cfg.Effort
-	if *effortFlag != "" {
-		effort = *effortFlag
+	model := settings.Model
+	effort := settings.Effort
+	plan := cfg.Plan
+	if *planFlag != "" {
+		plan = *planFlag
 	}
-	verify := cfg.Verify
-	if *verifyFlag != "" {
-		verify = *verifyFlag
-	}
-	if verify == "" {
-		verify = "independent"
+	if plan == "" {
+		plan = "survey"
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -116,6 +121,9 @@ func run(args []string) int {
 		return 1
 	}
 	defer cleanup()
+	if evalCase.PR != nil {
+		input.PR = &source.PRRef{Title: evalCase.PR.Title, Body: evalCase.PR.Body, Author: evalCase.PR.Author, Issues: evalCase.PR.Issues}
+	}
 	started := time.Now()
 	result, err := review.Run(ctx, review.Options{
 		Input:         input,
@@ -123,21 +131,18 @@ func run(args []string) int {
 		Model:         resolved.Model,
 		Effort:        effort,
 		Language:      cfg.Language,
-		VerifyMode:    verify,
+		Plan:          plan,
 		Concurrency:   cfg.Concurrency,
 		ContextWindow: resolved.ContextWindow,
+		IdleTimeout:   settings.IdleTimeout,
+		Timeout:       settings.Timeout,
 	})
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		fmt.Fprintf(os.Stderr, "log artifacts: %s\n", result.LogDir)
-		return 1
-	}
 	duration := time.Since(started)
 	outDir := *outFlag
 	if outDir == "" {
-		cache, err := store.CacheDir()
-		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
+		cache, cacheErr := store.CacheDir()
+		if cacheErr != nil {
+			fmt.Fprintln(os.Stderr, cacheErr)
 			return 1
 		}
 		outDir = filepath.Join(cache, "eval", "runs", fmt.Sprintf("%s-%s-%s", time.Now().Format("20060102-150405"), sanitize(evalCase.Name), sanitize(model)))
@@ -146,9 +151,18 @@ func run(args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	report := buildReport(evalCase, model, effort, verify, duration, result)
+	report := buildReport(evalCase, model, effort, plan, duration, result)
+	if err != nil {
+		report.Error = err.Error()
+	}
 	if err := writeReports(outDir, report); err != nil {
 		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		fmt.Fprintf(os.Stderr, "log artifacts: %s\n", result.LogDir)
+		fmt.Fprintf(os.Stderr, "report: %s\n", outDir)
 		return 1
 	}
 	fmt.Printf("report: %s\nlog artifacts: %s\n", outDir, result.LogDir)
@@ -244,6 +258,18 @@ type MatchedActual struct {
 	EndLine   int    `json:"end_line"`
 }
 
+type KnownFalseHit struct {
+	KnownID   string `json:"known_id"`
+	ActualID  string `json:"actual_id"`
+	Title     string `json:"title"`
+	StartLine int    `json:"start_line"`
+	EndLine   int    `json:"end_line"`
+
+	knownPath      string
+	knownStartLine int
+	knownEndLine   int
+}
+
 type ExpectedReport struct {
 	Expected
 	Matched *MatchedActual `json:"matched"`
@@ -256,30 +282,26 @@ type UnmatchedActual struct {
 	DuplicateOf string `json:"duplicate_of,omitempty"`
 }
 
-type RejectedCandidate struct {
-	ID     string `json:"id"`
-	Title  string `json:"title"`
-	Reason string `json:"reason"`
-}
-
 type Report struct {
 	Case            string               `json:"case"`
 	Model           string               `json:"model"`
 	Effort          string               `json:"effort"`
-	Verify          string               `json:"verify"`
+	Plan            string               `json:"plan"`
+	Error           string               `json:"error,omitempty"`
 	Duration        string               `json:"duration"`
 	LogDir          string               `json:"log_dir"`
 	Expected        []ExpectedReport     `json:"expected"`
+	KnownFalseHits  []KnownFalseHit      `json:"known_false_hits"`
 	UnmatchedActual []UnmatchedActual    `json:"unmatched_actual"`
-	Rejected        []RejectedCandidate  `json:"rejected_candidates"`
 	Usage           llmUsage             `json:"usage"`
 	Agents          []review.AgentReport `json:"agents"`
 	Failures        []review.Failure     `json:"failures"`
-	Unverified      []finding.Candidate  `json:"unverified_candidates"`
 	CacheHitRate    float64              `json:"cache_hit_rate"`
 	AutoRecall      float64              `json:"auto_recall"`
 	MatchedExpected int                  `json:"matched_expected"`
 	TotalExpected   int                  `json:"total_expected"`
+	TotalActual     int                  `json:"total_actual"`
+	KnownFalseTotal int                  `json:"known_false_total"`
 }
 
 type llmUsage = struct {
@@ -298,8 +320,38 @@ func matches(actual finding.Finding, expected Expected) bool {
 	return actual.Path == expected.Path && rangesOverlap(actual.StartLine, actual.EndLine, expected.StartLine-10, expected.EndLine+10)
 }
 
-func buildReport(evalCase Case, model, effort, verify string, duration time.Duration, result review.Result) Report {
-	report := Report{Case: evalCase.Name, Model: model, Effort: effort, Verify: verify, Duration: duration.String(), LogDir: result.LogDir, TotalExpected: len(evalCase.Expected)}
+func matchesAny(actual finding.Finding, items []Expected) bool {
+	for _, item := range items {
+		if matches(actual, item) {
+			return true
+		}
+	}
+	return false
+}
+
+func knownFalseHit(actual finding.Finding, known Expected) KnownFalseHit {
+	return KnownFalseHit{
+		KnownID:        known.ID,
+		ActualID:       actual.ID,
+		Title:          actual.Title,
+		StartLine:      actual.StartLine,
+		EndLine:        actual.EndLine,
+		knownPath:      known.Path,
+		knownStartLine: known.StartLine,
+		knownEndLine:   known.EndLine,
+	}
+}
+
+func distinctKnownFalseHits(hits []KnownFalseHit) int {
+	seen := map[string]bool{}
+	for _, hit := range hits {
+		seen[hit.KnownID] = true
+	}
+	return len(seen)
+}
+
+func buildReport(evalCase Case, model, effort, plan string, duration time.Duration, result review.Result) Report {
+	report := Report{Case: evalCase.Name, Model: model, Effort: effort, Plan: plan, Duration: duration.String(), LogDir: result.LogDir, TotalExpected: len(evalCase.Expected), TotalActual: len(result.Findings), KnownFalseTotal: len(evalCase.KnownFalse)}
 	assigned := make([]bool, len(result.Findings))
 	for _, expected := range evalCase.Expected {
 		entry := ExpectedReport{Expected: expected, Status: "MISSED"}
@@ -342,27 +394,25 @@ func buildReport(evalCase Case, model, effort, verify string, duration time.Dura
 		if assigned[i] {
 			continue
 		}
+		if !matchesAny(actual, evalCase.Expected) {
+			knownHit := false
+			for _, known := range evalCase.KnownFalse {
+				if matches(actual, known) {
+					report.KnownFalseHits = append(report.KnownFalseHits, knownFalseHit(actual, known))
+					knownHit = true
+					break
+				}
+			}
+			if knownHit {
+				continue
+			}
+		}
 		u := UnmatchedActual{Finding: actual, Label: "", DuplicateOf: duplicate[i]}
 		report.UnmatchedActual = append(report.UnmatchedActual, u)
-	}
-	candidates := map[string]finding.Candidate{}
-	for _, c := range result.Candidates {
-		candidates[c.ID] = c
-	}
-	for _, v := range result.Verdicts {
-		if v.Verdict != "rejected" {
-			continue
-		}
-		title := v.ID
-		if c, ok := candidates[v.ID]; ok {
-			title = c.Title
-		}
-		report.Rejected = append(report.Rejected, RejectedCandidate{ID: v.ID, Title: title, Reason: v.Reason})
 	}
 	report.Usage = llmUsage(result.Usage)
 	report.Agents = result.Agents
 	report.Failures = result.Failures
-	report.Unverified = result.Unverified
 	report.CacheHitRate = result.Usage.CacheHitRate()
 	if len(evalCase.Expected) > 0 {
 		report.AutoRecall = float64(report.MatchedExpected) / float64(len(evalCase.Expected))
@@ -381,7 +431,11 @@ func writeReports(dir string, report Report) error {
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "# Eval report: %s\n\n", report.Case)
-	fmt.Fprintf(&b, "- model: `%s`\n- effort: `%s`\n- verify: `%s`\n- duration: %s\n- log artifacts: `%s`\n- auto recall: %d/%d (%.1f%%)\n- cache hit rate: %.1f%%\n\n", report.Model, report.Effort, report.Verify, report.Duration, report.LogDir, report.MatchedExpected, report.TotalExpected, report.AutoRecall*100, report.CacheHitRate*100)
+	fmt.Fprintf(&b, "- model: `%s`\n- effort: `%s`\n- plan: `%s`\n- duration: %s\n- log artifacts: `%s`\n- auto recall: %d/%d (%.1f%%)\n- actual findings: %d\n- known false positives hit: %d/%d\n- cache hit rate: %.1f%%\n", report.Model, report.Effort, report.Plan, report.Duration, report.LogDir, report.MatchedExpected, report.TotalExpected, report.AutoRecall*100, report.TotalActual, distinctKnownFalseHits(report.KnownFalseHits), report.KnownFalseTotal, report.CacheHitRate*100)
+	if report.Error != "" {
+		fmt.Fprintf(&b, "- error: %s\n", report.Error)
+	}
+	b.WriteString("\n")
 	b.WriteString("## Expected findings\n\n")
 	b.WriteString("| expected | expected lines | matched actual | actual lines | status |\n|---|---|---|---|---|\n")
 	for _, e := range report.Expected {
@@ -393,38 +447,30 @@ func writeReports(dir string, report Report) error {
 		}
 		fmt.Fprintf(&b, "| %s | %s:%d-%d | %s | %s | %s |\n", e.ID, e.Path, e.StartLine, e.EndLine, actual, lines, e.Status)
 	}
+	b.WriteString("\n## Known false positives reported\n\n")
+	b.WriteString("| known id | known lines | actual id | title | actual lines |\n|---|---|---|---|---|\n")
+	for _, hit := range report.KnownFalseHits {
+		fmt.Fprintf(&b, "| %s | %s:%d-%d | %s | %s | %d-%d |\n", hit.KnownID, hit.knownPath, hit.knownStartLine, hit.knownEndLine, hit.ActualID, escapeCell(hit.Title), hit.StartLine, hit.EndLine)
+	}
 	b.WriteString("\n## Unmatched actual findings\n\n")
 	b.WriteString("| id | title | scenario | path:lines | example | label |\n|---|---|---|---|---|---|\n")
 	for _, f := range report.UnmatchedActual {
 		fmt.Fprintf(&b, "| %s | %s | %s | %s:%d-%d | %s | |\n", f.ID, escapeCell(f.Title), escapeCell(f.Scenario), f.Path, f.StartLine, f.EndLine, escapeCell(f.Example))
 	}
 	b.WriteString("\n## Agents\n\n")
-	b.WriteString("| agent | kind | group | turns | tool calls | findings | verdicts | reminders | failed | error |\n|---|---|---|---|---|---|---|---|---|\n")
+	b.WriteString("| agent | kind | group | turns | tool calls | findings | reminders | failed | error |\n|---|---|---|---|---|---|---|---|---|\n")
 	for _, a := range report.Agents {
 		calls, _ := json.Marshal(a.Stats.ToolCalls)
 		reminders := ""
 		if a.Stats.LimitReminderFired {
 			reminders += "limit "
 		}
-		if a.Stats.TextReminderFired {
-			reminders += "text"
-		}
-		fmt.Fprintf(&b, "| %s | %s | %d | %d | %s | %d | %d | %s | %v | %s |\n", a.Name, a.Kind, a.Group, a.Stats.Turns, escapeCell(string(calls)), a.Findings, a.Verdicts, reminders, a.Failed, escapeCell(a.Error))
+		fmt.Fprintf(&b, "| %s | %s | %d | %d | %s | %d | %s | %v | %s |\n", a.Name, a.Kind, a.Group, a.Stats.Turns, escapeCell(string(calls)), a.Findings, reminders, a.Failed, escapeCell(a.Error))
 	}
 	b.WriteString("\n## Failures\n\n")
 	b.WriteString("| agent | group | files | error |\n|---|---|---|---|\n")
 	for _, f := range report.Failures {
 		fmt.Fprintf(&b, "| %s | %d | %s | %s |\n", f.Agent, f.Group, escapeCell(strings.Join(f.Files, ", ")), escapeCell(f.Error))
-	}
-	b.WriteString("\n## Unverified candidates\n\n")
-	b.WriteString("| id | title | path:lines |\n|---|---|---|\n")
-	for _, c := range report.Unverified {
-		fmt.Fprintf(&b, "| %s | %s | %s:%d-%d |\n", c.ID, escapeCell(c.Title), c.Path, c.StartLine, c.EndLine)
-	}
-	b.WriteString("\n## Rejected candidates\n\n")
-	b.WriteString("| id | title | verifier reason |\n|---|---|---|\n")
-	for _, r := range report.Rejected {
-		fmt.Fprintf(&b, "| %s | %s | %s |\n", r.ID, escapeCell(r.Title), escapeCell(r.Reason))
 	}
 	fmt.Fprintf(&b, "\n## Usage\n\n- uncached input: %d\n- cache read: %d\n- cache write: %d\n- output: %d\n- reasoning: %d\n- cache hit rate: %.1f%%\n", report.Usage.UncachedInput, report.Usage.CacheRead, report.Usage.CacheWrite, report.Usage.Output, report.Usage.Reasoning, report.CacheHitRate*100)
 	return os.WriteFile(filepath.Join(dir, "report.md"), []byte(b.String()), 0o600)

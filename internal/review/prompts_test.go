@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"github.com/klarkxy/margo/internal/diff"
-	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/plan"
 	"github.com/klarkxy/margo/internal/source"
 )
@@ -20,36 +19,32 @@ func testInput() *source.ReviewInput {
 	}
 }
 
-func TestReviewerAndVerifierPrefixesAreByteIdentical(t *testing.T) {
+func TestReviewerAndSurveyPrefixesAreByteIdentical(t *testing.T) {
 	input := testInput()
 	common := BuildCommon(input, "zh")
 	groups := plan.Groups(input.Diff.Reviewed(), plan.DefaultGroupDiffBudget)
 	reviewTask := ReviewTask(groups[0], len(groups), common.FullDiff, "zh")
-	verifyTask, err := VerifyTask([]finding.Candidate{{ID: "c1", Kind: finding.KindBug, Severity: finding.SeverityLow, Path: "x.go", StartLine: 1, EndLine: 1, Title: "t", Scenario: "s"}}, "zh")
-	if err != nil {
-		t.Fatal(err)
-	}
+	surveyTask := SurveyTask("zh")
 	reviewer := initialParts(common, reviewTask)
-	verifier := initialParts(common, verifyTask)
-	if len(reviewer) != 3 || len(verifier) != 3 {
-		t.Fatalf("unexpected first-message layout: %d/%d", len(reviewer), len(verifier))
+	survey := initialParts(common, surveyTask)
+	if len(reviewer) != 3 || len(survey) != 3 {
+		t.Fatalf("unexpected first-message layout: %d/%d", len(reviewer), len(survey))
 	}
 	for i := 0; i < 2; i++ {
-		if reviewer[i].Text != verifier[i].Text {
-			t.Fatalf("L%d differs between reviewer and verifier", i+1)
+		if reviewer[i].Text != survey[i].Text {
+			t.Fatalf("L%d differs between reviewer and survey", i+1)
 		}
 	}
-	if reviewer[2].Text == verifier[2].Text {
+	if reviewer[2].Text == survey[2].Text {
 		t.Fatal("L3 tasks should differ")
 	}
 	if !strings.Contains(common.System, "Simplified Chinese") || strings.Contains(common.System, "{{LANGUAGE}}") {
 		t.Fatal("system language placeholder was not rendered")
 	}
-	if strings.Contains(reviewTask, "{{") || strings.Contains(verifyTask, "{{") {
+	if strings.Contains(reviewTask, "{{") || strings.Contains(surveyTask, "{{") {
 		t.Fatal("task placeholder was not rendered")
 	}
 }
-
 func TestRuleFileAppliesToSpecialDirectories(t *testing.T) {
 	cases := map[string]string{
 		"AGENTS.md":                "/",
@@ -97,15 +92,12 @@ func TestPullRequestAppearsInL2AndPrefixesRemainIdentical(t *testing.T) {
 	}
 	groups := plan.Groups(input.Diff.Reviewed(), plan.DefaultGroupDiffBudget)
 	reviewTask := ReviewTask(groups[0], len(groups), common.FullDiff, "zh")
-	verifyTask, err := VerifyTask([]finding.Candidate{{ID: "c1", Kind: finding.KindBug, Path: "x.go", StartLine: 1, EndLine: 1, Title: "t", Scenario: "s"}}, "zh")
-	if err != nil {
-		t.Fatal(err)
-	}
+	surveyTask := SurveyTask("zh")
 	reviewer := initialParts(common, reviewTask)
-	verifier := initialParts(common, verifyTask)
+	survey := initialParts(common, surveyTask)
 	for i := 0; i < 2; i++ {
-		if reviewer[i].Text != verifier[i].Text {
-			t.Fatalf("L%d differs between reviewer and verifier", i+1)
+		if reviewer[i].Text != survey[i].Text {
+			t.Fatalf("L%d differs between reviewer and survey", i+1)
 		}
 	}
 }
@@ -120,5 +112,15 @@ func TestPullRequestDescriptionEmptyAndTruncated(t *testing.T) {
 	wantSuffix := strings.Repeat("a", 8000) + "\n\n[description truncated]"
 	if !strings.HasSuffix(got, wantSuffix) || strings.Contains(got, long) {
 		t.Fatalf("truncated description incorrect: suffix %q", got[len(got)-100:])
+	}
+}
+
+func TestLinkedIssuesRenderAndTruncate(t *testing.T) {
+	issue := source.LinkedIssue{Number: 2, Title: "bug", State: "open", Author: "bob", Body: strings.Repeat("b", 8001), Comments: []source.IssueComment{{Author: "c", Body: strings.Repeat("c", 2001)}}}
+	got := renderPullRequest(&source.PRRef{Title: "t", Author: "a", Body: "body", Issues: []source.LinkedIssue{issue}})
+	for _, part := range []string{"## Linked issues", "### #2: bug (open, by bob)", "[issue truncated]", "#### Comment by c", "[comment truncated]"} {
+		if !strings.Contains(got, part) {
+			t.Fatalf("missing %q in\n%s", part, got)
+		}
 	}
 }

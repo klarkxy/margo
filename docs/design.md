@@ -26,7 +26,7 @@ Margo 是项目的角色，名字即取自她。角色只用于品牌与界面�
 
 ```
 来源 (source)                     核心 (review)                               输出 (sink)
-未提交改动 / 区间 / PR   -->   ReviewInput  -->  分组 -> 审查 -> 验证 -> 定位 -> 去重  -->  终端 / JSON / Markdown / GitHub 草稿
+未提交改动 / 区间 / PR   -->   ReviewInput  -->  分组 -> 审查 -> 定位 -> 去重  -->  终端 / JSON / Markdown / GitHub 草稿
 ```
 
 触发方式只有两种：CLI 直接调用；`watch`（托盘后台或无界面）轮询到新提交后调用。两者调用的是同一个 `review.Run`。
@@ -52,7 +52,7 @@ prompts/            提示词，go:embed 打包
 eval/cases/         评测用例
 ```
 
-依赖：第一、二阶段只用标准库，git 和 GitHub 操作分别调用本机 `git` 与 HTTP API；第三阶段加入 `github.com/egoist/mygo`。
+依赖：git 和 GitHub 操作分别调用本机 `git` 与 HTTP API。合适的成熟第三方库直接使用，不重复实现；许可证须为 MIT、BSD、Apache-2.0 等宽松许可证，不使用 GPL 系，以保持与 SATA 兼容；固定的版本至少发布满 7 天。已使用的依赖：`github.com/kaptinlin/jsonrepair`（7.6 的 JSON 修复）。第三阶段加入 `github.com/egoist/mygo`。
 
 ## 3. 核心数据
 
@@ -70,8 +70,8 @@ type ReviewInput struct {
 	Prior   []finding.Finding // 增量复审时上一轮仍未关闭的发现
 }
 
-type Kind string     // "bug" | "security" | "investigate"
-type Severity string // "high" | "low"；investigate 固定为 "low"
+type Kind string     // reviewer 只能提交 "bug" | "security"；"investigate" 仅为兼容旧草稿保留
+type Severity string // "high" | "low"；旧草稿中的 investigate 固定为 "low"
 
 type Finding struct {
 	ID        string   // 指纹，见 7.5
@@ -90,7 +90,7 @@ type Finding struct {
 }
 ```
 
-不使用 0 到 100 的置信度打分，改用独立的验证一轮给出“成立 / 不成立”。参考：Claude Code 的 code-review 插件 README 写的是打分，但命令实际执行的是二元验证（见其仓库 PR #82794 的讨论）。
+不做置信度打分，也不设验证阶段：Margo 只负责审查并报告发现，是否误报由读者（作者或替作者工作的 agent）判断。
 
 ## 4. 来源（source）
 
@@ -215,8 +215,8 @@ type Event struct {
 ```
 
 - agent 循环消费事件，拼出完整的助手消息；CLI 的 `-v` 和托盘的进度显示也从这里订阅。
-- 超时改为空闲超时：超过一定时间没有收到任何数据才判定失败，推理时间长不会被误判为超时。整次运行的时间上限另由 `RunConfig.Timeout` 控制。
-- 流在中途断开时视为整次请求失败，按重试规则从头重发；不拼接半截响应。
+- 请求超时按空闲时间计算：超过配置的空闲时间没有收到任何 SSE 数据才判定失败，推理时间长不会被误判为超时。SSE 中以 `:` 开头的注释行是 keepalive，同样重置空闲计时，但不产生内部事件。整次审查的时间上限由外层 context 的 deadline 控制；agent 自身没有 wall-clock timeout。
+- 流在中途断开时视为整次请求失败，按重试规则从头重发；不拼接半截响应。空闲超时同样按重试规则从头重发。
 
 其他：
 
@@ -234,15 +234,16 @@ type Tool interface {
 }
 
 type RunConfig struct {
-	Model        string
-	Effort       string
-	System       string
-	Tools        []Tool
-	Terminal     string // 终止工具名，如 "submit_findings"
-	MaxTurns     int    // 默认 40
-	MaxTokens    int    // 整次运行累计 token 上限，取自 usage
-	ToolOutputCap int   // 单次工具输出字符上限，默认 20000
-	Timeout      time.Duration
+	Model         string
+	Effort        string
+	System        string
+	Tools         []Tool
+	Finish        func(text string) (json.RawMessage, error) // 校验并解析最终回复；nil 表示接受自由文本
+	MaxTurns      int    // 默认 40
+	MaxTokens     int    // 整次运行累计 token 上限，取自 usage
+	ContextWindow int    // 模型上下文窗口，用于临近上限提醒
+	ToolOutputCap int    // 单次工具输出字符上限，默认 20000
+	IdleTimeout   time.Duration
 }
 
 func Run(ctx context.Context, c *llm.Client, cfg RunConfig, user string) (json.RawMessage, Usage, error)
@@ -252,9 +253,9 @@ func Run(ctx context.Context, c *llm.Client, cfg RunConfig, user string) (json.R
 
 1. 发送消息与工具定义。模型返回工具调用时，同一轮内的多个调用并行执行，结果按顺序回填。
 2. 工具返回错误，或参数不合法，以文本形式交给模型处理，不终止运行；工具内部的 panic 被恢复，同样转成错误文本。
-3. 模型调用终止工具时，取它的参数作为结果并结束。
-4. 模型只回复文本、没有调用任何工具时，追加一次提醒，要求调用终止工具；再次如此则以失败结束。
-5. 达到轮数、token、时间或上下文窗口上限前，追加一条“立即提交”的提醒，给一轮机会收尾；仍未提交则以失败结束，并保留已有的工具记录便于排查。
+3. 模型只回复文本、没有调用任何工具时，这条回复就是最终回复；`Finish` 为 nil 时直接接受。
+4. `Finish` 非 nil 时解析并校验最终回复。回复为空、因输出长度截断或解析校验失败时，把对应错误追加给模型要求重新输出，最多重试 2 次，仍然失败则该 agent 失败。
+5. 达到轮数、token 或上下文窗口上限前，或整次审查的 context deadline 临近时，追加一条“立即提交”的提醒，给一轮机会收尾；仍未提交则以失败结束，并保留已有的工具记录便于排查。时间提醒只在 context 有 deadline 时启用：`Run` 开始时记录总时长 `total = deadline - start`，每个工具轮结束后，剩余时间不超过 `max(total/5, 最慢单轮耗时的两倍)` 就触发；没有 deadline 就不发时间提醒。agent 没有自己的 wall-clock timeout；运行由轮数、token/context 限制和模型流空闲超时约束，整次审查的 wall-clock 上限由外层 context 控制。
 6. 不做上下文压缩、会话持久化和扩展机制。
 
 缓存：system 提示和规则文件放在消息最前面且保持不变，方便上游的前缀缓存命中。
@@ -271,42 +272,42 @@ func Run(ctx context.Context, c *llm.Client, cfg RunConfig, user string) (json.R
 | `find_files(glob)` | `git ls-files --cached --others --exclude-standard -- ':(glob)<pattern>'` |
 | `git_log(path, max?)` | `git log --oneline -n <max> -- <path>` |
 | `blame(path, start_line, end_line)` | `git blame -L`，仅限 head 一侧 |
-| `submit_findings(findings)` | 终止工具，参数按第 8 节的 schema |
 
 ## 7. 流水线
 
 ```
 Source -> diff.Set -> plan.Groups
   -> 审查：每组运行一次审查 agent，得到候选发现（组间并发，默认 3）
-  -> 验证：每个候选单独运行一次验证 agent，判断成立或不成立，只保留成立的
   -> 定位：校验行号
   -> 去重：组内与组间合并，与上一轮比对
   -> 输出
 ```
 
+默认使用 7.6 的“先调研、再分叉审查”流水线；整份 diff 超出 L2 预算、调研或规划失败，以及 `--plan groups` 时，使用上面的按文件分组流水线。
+
 ### 7.0 提示词组装与缓存
 
-前缀缓存的规则很简单：请求的开头部分逐字节相同才能命中。一次审查里会有多个审查 agent、验证 agent，增量复审时还有复查 agent，而且每个 agent 每一轮都要重发完整记录。所以组装提示词时只看一件事：越稳定的内容越靠前，并且让所有 agent 共用尽可能长的开头。
+前缀缓存的规则很简单：请求的开头部分逐字节相同才能命中。一次审查里会有多个审查 agent，增量复审时还有复查 agent，而且每个 agent 每一轮都要重发完整记录。所以组装提示词时只看一件事：越稳定的内容越靠前，并且让所有 agent 共用尽可能长的开头。
 
 分层（从前到后）：
 
 | 层 | 内容 | 在什么范围内相同 |
 |---|---|---|
-| L0 工具 | 全部工具定义，包括所有角色的终止工具；顺序固定，schema 为嵌入的原始 JSON | 同一版本的 Margo 处处相同 |
+| L0 工具 | 全部只读工具定义；顺序固定，schema 为嵌入的原始 JSON | 同一版本的 Margo 处处相同 |
 | L0 system | 审查章程：总规则、严重程度标准、发现的写法、正反例、输出语言 | 同上；只随版本和 `language` 配置变化 |
 | L1 仓库 | 仓库在 base 一侧的全部规则文件，按路径排序 | 同一仓库的不同 PR、同一 PR 的多次推送 |
 | L2 本次审查 | PR 标题、正文、作者，文件清单，预算内的整份 PR diff（带行号） | 本次审查的所有 agent |
-| L3 任务 | 角色说明，加上本组负责的文件或待验证的候选 | 单个 agent |
+| L3 任务 | 角色说明和本 agent 的具体任务 | 单个 agent |
 | L4 对话 | agent 自己的记录，只追加 | 单个 agent 的各轮之间 |
 
 由此推出的几条规则：
 
-1. **角色差异只放在 L3。** 审查、验证、复查共用一份 system 提示和同一组工具，"你现在扮演什么角色、应该调用哪个终止工具"写在 L3。如果给验证 agent 换一份 system 提示，L0 之后的缓存就全部失效。agent 调用了不属于自己角色的终止工具时，循环把它当作错误返回给模型。
+1. **角色差异只放在 L3。** 调研、规划、审查和复查共用一份 system 提示和同一组只读工具，"你现在扮演什么角色、最终输出什么格式"写在 L3。如果给不同角色换一份 system 提示，L0 之后的缓存就全部失效。
 2. **整份 diff 放进 L2，不是只放本组的 diff。** 每个审查 agent 都能看到整个 PR，跨文件的问题更容易发现；L3 再说明"你负责第 k 组，其他组的问题只在影响本组时提及"。这份 diff 第一次之后都按缓存价格计费。超出预算时，L2 只放文件清单，各组的 diff 移到 L3。
 3. **规则文件取 base 一侧的全部文件，不按改动文件筛选。** 按改动文件筛选，换一个 PR 内容就变了；取全部，同一仓库的 PR 之间也能复用 L1。用 base 一侧还有一层安全上的考虑：PR 不能通过修改自己的 `AGENTS.md` 或 `REVIEW.md` 来影响对自己的审查，这些修改照常作为 diff 被审查。
 4. **前缀里不放会变的东西。** 不放时间戳、随机 ID、提交 SHA，也不放临时 worktree 的绝对路径；工具输出一律使用仓库相对路径。工具输出的排序和截断也必须确定，同样的调用得到逐字节相同的结果。
 5. **记录只追加。** 已经发出去的消息永远不改：不截短旧的工具结果，不重排，不做压缩。控制长度只靠两样东西：工具输出在产生时就截断，加上轮数上限。临近上限时的提醒同样追加在末尾。
-6. **一次审查内固定模型和推理强度。** 缓存按模型区分；Anthropic 修改 thinking 参数也会让消息部分的缓存失效。如果为了省钱给验证换一个便宜的模型，就要接受它不能复用审查阶段的缓存。这是一个需要用评测数据来权衡的配置项，默认不启用。
+6. **一次审查内固定模型和推理强度。** 缓存按模型区分；Anthropic 修改 thinking 参数也会让消息部分的缓存失效。
 7. **先预热，再并发。** 缓存要等第一个请求开始返回才能用，同时发出的多个相同前缀的请求会各自全额写入缓存。所以先只发第一组的第一个请求，收到响应后再按并发数发出其余请求。
 
 各协议的落地方式：
@@ -326,13 +327,6 @@ diff 的呈现方式：每行标出 head 一侧的行号，删除的行标出 ba
  122    return b
 ```
 
-需要用评测比较的两种验证方式：
-
-- **独立验证（默认）**：从共享的 L0 到 L2 开始，L3 只给出候选发现及其证据位置，由验证 agent 自己去读证据。偏差小，但会重复一部分探索。
-- **分叉验证**：直接接在审查 agent 的完整记录之后，追加"现在逐条尝试推翻你的发现"。整段探索都能命中缓存，成本很低，但同一个上下文容易确认自己的结论。
-
-两者都在 PR #19 用例上跑，比较精度和 token 用量后再决定默认值。
-
 正反例的来源：L0 里的例子不能取自评测用例，否则评测结果不可信。
 
 ### 7.1 审查提示的原则
@@ -349,9 +343,9 @@ diff 的呈现方式：每行标出 head 一侧的行号，删除的行标出 ba
 
 从 base 一侧收集全仓库的 `REVIEW.md`、`AGENTS.md`、`CLAUDE.md`（`git ls-tree` 加 pathspec），按路径排序后放进 L1，每个文件前标明它所在的目录，并说明"规则只适用于该目录及其子目录"。位于 `.agents/`、`.devin/`、`.github/` 这类子目录中的规则文件，视为属于其父目录。总大小设上限，超出时优先保留与改动文件距离最近的，同时在输出中列出被省略的文件。未提交模式下 base 就是 `HEAD`。
 
-### 7.3 验证
+### 7.3 不做验证
 
-验证 agent 拿到：单个候选发现、对应的 diff 片段，以及同一套只读工具。它的任务是尝试推翻这个发现：确认代码路径确实会执行，例子确实能触发。只输出 `confirmed` 或 `rejected` 加一句理由。被否决的发现写进调试日志，不出现在结果里。
+Margo 不设验证阶段，也不过滤误报；是否采信由读者（作者或替作者工作的 agent）判断。审查 agent 报告它发现的问题，包括触发条件未能完全确认的问题；未确认的条件必须写进 scenario，让读者能自己判断。
 
 ### 7.4 定位
 
@@ -363,9 +357,66 @@ diff 的呈现方式：每行标出 head 一侧的行号，删除的行标出 ba
 ### 7.5 去重与增量
 
 - 指纹：`sha1(kind + path + 规范化后的标题)`，再加行范围的邻近判断。同组内重复的直接合并，跨组的由一次轻量的模型判断确认后再合并。
-- 增量复审（第三阶段）：记录上次审到的 head SHA。新的 head 如果是它的后代，就只审 `上次 head..新 head` 的改动，但文件清单仍然给整个 PR；如果是 force push，则整体重审。上一轮仍未关闭的发现逐条交给验证 agent，在新的 head 上判断是否仍然成立，不成立的标记为 `resolved`。
+- 增量复审（第三阶段）：记录上次审到的 head SHA。新的 head 如果是它的后代，就只审 `上次 head..新 head` 的改动，但文件清单仍然给整个 PR；如果是 force push，则整体重审。上一轮仍未关闭的发现逐条交给复查 agent，在新的 head 上检查问题是否已经修复；复查判断的是修复状态，不是原发现是否为误报。已修复的标记为 `resolved`。
 
-## 8. submit_findings 的 schema
+### 7.6 先调研、再分叉审查
+
+动机：按文件分组时，每个审查 agent 都从零开始了解这次改动。2026-12-01 的 ds-bot 评测里，一次 6 组的审查共做了 419 次 `grep`、`read_file` 和 `find_files`，读过的 52 个文件中有 22 个被两个以上的 agent 重复读取。慢模型把 15 分钟的大部分花在这些重复的了解上，留给审查本身的时间不够，超时也主要出在这里。
+
+流程：
+
+```
+Source -> diff.Set（预算内）
+  A 调研：一个 agent 了解这次改动，以一段文字总结结束
+  ├─ B 规划：从 A 分叉，提出审查方向（JSON）
+  ├─ C/D/E 审查：B 结束后，每个方向从 A 分叉出一个审查 agent（并发，默认 3），提交发现（JSON）
+  -> 定位 -> 去重 -> 输出
+```
+
+A 调研：
+
+- 起点与其他 agent 相同，即 L0 到 L2，再加调研任务（L3）。可用的工具也相同。
+- 任务是弄清事实：改动想做什么，入口和调用方在哪里，数据怎样流动，相关的测试、文档和关联 issue 说了什么。
+- **调研不下结论。** 不判断某处是否有缺陷，也不判断某个行为是否有意为之。作者意图只能引用来源（PR 正文、issue、注释、测试）原文转述，不做推断。拿不准的点写成待查问题。即使调研理解有误，也只会影响审查从哪里查起，不会替审查定性。
+- 调研不提审查方向。最后一条回复不调用工具，内容是事实摘要和待查问题，这条回复即为结束。
+- 上下文预算：B 和各个审查都会继承 A 的完整记录，所以 A 把上下文窗口的一半当作自己的上限（复用 6.2 第 5 条的提醒机制）。轮数和时间上限与审查 agent 相同。
+
+B 规划：
+
+- 从 A 的完整记录分叉，追加规划任务：根据调研提出 2 到 5 个审查方向，每个方向包括名称、为什么要看、要查清的问题。方向由 B 根据这次改动提出，不使用固定的角度清单。
+- B 只做规划，不做调研：它的记录不会传给审查，查到的东西会浪费。轮数上限很小（例如 5），工具定义仍然保留，以保证 L0 不变。
+- B 跑在审查之前，同时完成了 A 记录的缓存预热。
+- 输出不合法、或方向数不在 2 到 5 之间时，回退到按文件分组的流水线。
+
+C/D/E 审查：
+
+- 每个方向的审查 agent 从 A 的完整记录分叉，不继承 B 的记录，末尾追加审查任务：B 给出的全部方向，以及“你负责第 k 个方向，其他方向由别人负责”。B 在规划时的推理可能带有初步判断，不应传给审查。
+- A 的记录对 B 和所有审查逐字节相同，整段都能命中缓存。B 已经完成预热，各审查直接按并发数发出。
+- 每个审查都能看到整份 diff，只是从各自的方向去审，所以不按文件做覆盖检查。
+- 调研记录里的事实可以直接使用，但它没有下的结论要审查自己去查。沿着本方向需要的继续调研，是审查的本职工作。
+- 某个审查失败时，在输出中列出未完成的方向；全部失败时整次审查失败，与现在的处理方式相同。
+
+结构化输出与结束方式：
+
+- agent 没有终止工具。agent 的最后一条回复不调用工具就算结束：A 输出文字，B 和审查输出 JSON。JSON 的 schema 写在各自的任务说明里，内容与第 8 节的 schema 相同。工具列表只有只读工具，所有角色共用。
+- 写文件、打印终端、发布到 GitHub 一直由程序完成，agent 只交回结果。这一点不变。
+- 回复不是合法 JSON 时，先用 `github.com/kaptinlin/jsonrepair`（MIT）修复，它能处理代码块包裹、前后的说明文字、末尾逗号、单引号、注释等常见问题。例外：回复因输出长度上限而停止（`StopReason` 表示截断）时不做修复，直接要求重新输出，避免把半截内容补成一份看似完整的结果。发生过修复的回复，原文和修复结果都记进日志。
+- 修复后再按 schema 校验。校验失败时，把错误追加给模型要求重新输出，最多重试 2 次，仍然失败则该 agent 失败。
+- 已知风险：模型在调查途中只回复文字、没有调用工具，会被当成结束。对 B 和审查，解析失败后会让它重来；对 A，可能导致调研提前结束，需要在评测中观察。
+
+关联 issue：
+
+- PR 模式下，从 PR 正文中解析同一仓库的 issue 引用（`#123`、`owner/repo#123`、issue URL），最多取 3 个，读取标题、状态、正文和前 5 条评论。正文的截断规则与 PR 正文相同，每条评论截断到 2000 字符。内容由 `internal/gh` 在准备阶段只读获取，放进 L2，并按 7.0 第 4 条保持确定。模型仍然没有网络工具。
+- issue 内容与 PR 正文一样，属于不可信数据，只作为了解意图的材料。
+- 评测用例可以在 case 文件里离线附上 issue 内容，评测运行不访问 GitHub。
+
+范围与回退：
+
+- 第一版只在整份 diff 能放进 L2 预算时走这条流水线；超出预算的改动仍使用按文件分组的流水线。
+- 默认使用这条流水线。CLI、配置与评测提供 `--plan survey|groups` 开关，保留按文件分组的流水线用于对比和回退。
+- 调研 A 失败时，整次审查回退到按文件分组的流水线，A 的失败照常记入失败列表。
+
+## 8. 最终回复 findings JSON 的 schema
 
 ```json
 {
@@ -378,7 +429,7 @@ diff 的呈现方式：每行标出 head 一侧的行号，删除的行标出 ba
         "type": "object",
         "required": ["kind", "severity", "path", "start_line", "end_line", "title", "scenario", "evidence"],
         "properties": {
-          "kind": { "enum": ["bug", "security", "investigate"] },
+          "kind": { "enum": ["bug", "security"] },
           "severity": { "enum": ["high", "low"] },
           "path": { "type": "string" },
           "start_line": { "type": "integer", "minimum": 1 },
@@ -407,7 +458,7 @@ diff 的呈现方式：每行标出 head 一侧的行号，删除的行标出 ba
 }
 ```
 
-没有发现时提交空数组，这是正常结果。
+reviewer 只能提交 `bug` 和 `security`；`investigate` 不再出现在模型可见的 schema 中，只为读取和展示旧草稿保留。没有发现时提交空数组，这是正常结果。
 
 ## 9. 输出与发布
 
@@ -419,9 +470,9 @@ diff 的呈现方式：每行标出 head 一侧的行号，删除的行标出 ba
 
 ### 9.2 GitHub 草稿与发布（第二阶段）
 
-- `margo pr` 只生成草稿，存进缓存目录 `drafts/<id>.json`，不会直接发布。草稿记录 PR 坐标、标题、URL、merge-base、head SHA、模型、推理强度、验证方式、语言、发现、未审查文件和日志目录。
+- `margo pr` 只生成草稿，存进缓存目录 `drafts/<id>.json`，不会直接发布。草稿记录 PR 坐标、标题、URL、merge-base、head SHA、模型、推理强度、语言、发现、未审查文件和日志目录。
 - `margo post <草稿 ID>` 才调用 `POST /repos/{o}/{r}/pulls/{n}/reviews`：`event` 固定为 `COMMENT`，`commit_id` 用审查时的 head SHA，总结写在 body，`Inline` 的发现作为 `comments`。终端交互环境下先打印完整预览并询问确认；非终端环境必须显式传 `--yes`。
-- 只发布 `bug` 和 `security` 发现。`investigate` 发现永不发布，只在本地预览中列为 not posted；这是精度优先策略，宁可漏报也不把不确定内容发给作者。
+- 只发布 `bug` 和 `security`；旧草稿中的 `investigate` 不发布。
 - 每条评论开头放隐藏元数据 `<!-- margo {"id":"...","kind":"..."} -->`，增量复审时用它找回线程，在原线程里回复“已解决”。
 - 发布前重新读取 PR：已经发布、没有可发布发现、PR 不处于 open、或 PR head 已经变化时拒绝发布；head 变化提示草稿已过期，需要重新生成。GitHub 返回错误时原样报告，不改写内容后自动重试。
 - GitHub token 依次从 `GH_TOKEN`、`GITHUB_TOKEN`、`gh auth token` 获取；`margo pr` 用它读取 PR 元数据，`margo post` 用它发布 review。token 只在 `internal/gh` 内使用，不会进入任何提示词、草稿、日志或工具输出。
@@ -430,14 +481,15 @@ diff 的呈现方式：每行标出 head 一侧的行号，删除的行标出 ba
 
 ```
 margo                          等同 margo review
-margo review [--base REV] [--head REV] [--json | --md] [-v] [--model ID] [--effort LEVEL] [--verify independent|fork]
-margo pr <owner/repo#N | PR URL> [-v] [--model ID] [--effort LEVEL] [--verify independent|fork]
+margo review [--base REV] [--head REV] [--json | --md] [-v] [--model ID] [--effort LEVEL] [--plan survey|groups] [--timeout DURATION]
+margo pr <owner/repo#N | PR URL> [-v] [--model ID] [--effort LEVEL] [--plan survey|groups] [--timeout DURATION]
 margo drafts [草稿 ID]          列出草稿，或查看单个草稿的完整发布预览
 margo post <草稿 ID> [--drop finding-id[,finding-id...]] [--yes]
 margo discard <草稿 ID>        丢弃草稿
 margo watch                    无界面轮询（第三阶段）
 margo tray                     托盘（第三阶段）
-margo models                   列出可用模型并设定默认模型
+margo models [--set ID] [--repo owner/repo|path]
+                               列出可用模型；交互或用 --set 设定全局或仓库模型
 margo doctor [模型]            检测各协议的 system 送达、流式工具调用与缓存，确定协议
 ```
 
@@ -447,18 +499,26 @@ margo doctor [模型]            检测各协议的 system 送达、流式工具
 
 ```json
 {
-  "model": "",
+  "model": "klarkxy/deepseek-v4.1-flash",
   "effort": "high",
   "language": "zh",
   "concurrency": 3,
+  "plan": "survey",
+  "idle_timeout": "2m",
+  "timeout": "45m",
+  "models": {
+    "klarkxy/grok-4.6": { "effort": "high", "idle_timeout": "5m" }
+  },
   "repos": [
-    { "name": "klarkxy/dsh-editor", "path": "H:\\Code\\dsh-editor", "watch": true }
+    { "name": "klarkxy/dsh-editor", "path": "H:\\Code\\dsh-editor", "watch": true, "model": "klarkxy/swe-2.1", "effort": "low" }
   ],
   "watch": { "interval": "2m", "who": "mine" }
 }
 ```
 
-`margo pr` 先在 `repos` 中查找 `name` 等于 `owner/repo`（大小写不敏感）的条目并使用其 `path`；找不到时检查当前目录的 git remotes，若其中一个匹配该 GitHub 仓库就把当前目录作为 clone。两者都不匹配时报错，要求把仓库加入 config.json 的 `repos`。确定目录后，使用该目录中第一个匹配该仓库的 remote 拉取 PR ref。
+选择规则：`model` 依次取 `--model`、`repos[]` 条目的 `model`、顶层 `model`；`effort` 依次取 `--effort`、`repos[]` 条目的 `effort`、`models[model].effort`、顶层 `effort`；`idle_timeout` 依次取 `models[model].idle_timeout`、顶层 `idle_timeout`、默认 2 分钟；`timeout` 依次取 `--timeout`、顶层 `timeout`、默认无上限。`models` 的键使用最终选中模型的写法，无论它来自 flag、仓库条目还是顶层配置。运行前 stderr 打印 `model: <id> (<source>)`，source 是 `flag`、`repo <name-or-path>` 或 `config`。
+
+`margo pr` 先在 `repos` 中查找 `name` 等于 `owner/repo`（大小写不敏感）的条目并使用其 `path`；找不到时检查当前目录的 git remotes，若其中一个匹配该 GitHub 仓库就把当前目录作为 clone。两者都不匹配时报错，要求把仓库加入 config.json 的 `repos`。确定目录后，使用该目录中第一个匹配该仓库的 remote 拉取 PR ref。`margo review` 先取当前仓库的 git top-level，优先匹配 `repos[].path`；没有路径匹配时，再用仓库的 git remotes 匹配 `repos[].name`。仓库本身不保存 Margo 运行设置；remote 和路径只用于在 config.json 中找到对应条目，绝不从被审查仓库读取模型、推理强度或超时设置。
 
 缓存目录 `os.UserCacheDir()/margo/` 下放 `worktrees/`、`drafts/`、`state/` 和 `logs/`。
 
@@ -486,7 +546,7 @@ margo doctor [模型]            检测各协议的 system 送达、流式工具
 
 | 阶段 | 内容 | 完成标准 |
 |---|---|---|
-| 1 | 未提交模式、区间模式、三种流式协议适配器、magpie 自动接入与 `margo doctor`、agent 循环、只读工具、按 7.0 组装提示词、审查 + 验证 + 定位 + 去重、本地输出、评测 | PR #19 用例能完整跑完，给出召回、精度和缓存命中率；单元测试覆盖 diff 解析、路径限制、行号定位、循环的终止与上限逻辑、各适配器的请求与响应转换，以及"同一次审查中各 agent 的 L0 到 L2 逐字节相同" |
+| 1 | 未提交模式、区间模式、三种流式协议适配器、magpie 自动接入与 `margo doctor`、agent 循环、只读工具、按 7.0 组装提示词、审查 + 定位 + 去重、本地输出、评测 | PR #19 用例能完整跑完，给出召回、精度和缓存命中率；单元测试覆盖 diff 解析、路径限制、行号定位、循环的终止与上限逻辑、各适配器的请求与响应转换，以及"同一次审查中各 agent 的 L0 到 L2 逐字节相同" |
 | 2 | `margo pr`、草稿、`margo post` | 在测试仓库的 PR 上发布一次 review，行内评论全部挂在正确的行上 |
 | 3 | `watch`、增量复审、MyGo 托盘 | 托盘能检测到新提交、生成草稿并发通知，确认后发布；再次 push 后能正确识别已解决的发现 |
 

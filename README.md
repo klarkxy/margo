@@ -4,7 +4,7 @@ Margo has notes.
 
 [简体中文](docs/README.zh-CN.md)
 
-Margo is a local-first code review agent for diffs. It reviews uncommitted changes, a committed range, or a GitHub pull request with read-only repository tools, verifies candidate findings with a second agent pass, and writes local terminal, JSON, Markdown, or review-draft output.
+Margo is a local-first code review agent for diffs. It reviews uncommitted changes, a committed range, or a GitHub pull request with read-only repository tools, reports findings without filtering them for false positives, and writes local terminal, JSON, Markdown, or review-draft output.
 
 Status: early development. Local review and GitHub PR drafts with confirmed posting are implemented; watch mode and the tray are not.
 
@@ -35,22 +35,57 @@ Choose output and execution options:
 ```sh
 margo review --json
 margo review --md
-margo review -v --model klarkxy/deepseek-v4.1-flash --effort low --verify independent
+margo review -v --model klarkxy/deepseek-v4.1-flash --effort low --plan survey --timeout 45m
 ```
 
-`--verify` accepts `independent` (the default) or `fork`. With no command, `margo` behaves like `margo review`.
+`--plan` accepts `survey` (the default: survey first, then fork into direction reviewers) or `groups` (file-group reviewers). Findings are not filtered by a verification pass; the user or an agent working for the user judges whether each one is a false positive. With no command, `margo` behaves like `margo review`.
 
-List tool-capable models visible through the local model provider:
+List tool-capable models visible through the local model provider, or save a selection without prompting:
 
 ```sh
 margo models
+margo models --set klarkxy/deepseek-v4.1-flash
+margo models --set klarkxy/swe-2.1 --repo owner/repo
+margo models --repo .
 ```
+
+`--set` accepts only an ID present in the tool-capable model list. `--repo` targets a repository entry instead of the global default. An `owner/repo` value is matched by entry name case-insensitively and created if needed; `.` or another existing path is resolved to the git top-level, matched by path, and created with the first GitHub remote as its name when possible. Interactive selection saves the same target.
 
 Check which streaming protocol works for a model:
 
 ```sh
 margo doctor [model]
 ```
+
+## Review configuration
+
+`--timeout` is a wall-clock limit for the whole review. `idle_timeout` is the model-stream inactivity limit; SSE comment keepalives reset that idle timer. Model, effort, and timeout settings live in `os.UserConfigDir()/margo/config.json`:
+
+```json
+{
+  "model": "klarkxy/deepseek-v4.1-flash",
+  "effort": "high",
+  "idle_timeout": "2m",
+  "timeout": "45m",
+  "models": {
+    "klarkxy/grok-4.6": { "effort": "high", "idle_timeout": "5m" }
+  },
+  "repos": [
+    { "name": "owner/repo", "path": "/path/to/local/clone", "model": "klarkxy/swe-2.1", "effort": "low" }
+  ]
+}
+```
+
+Selection precedence:
+
+- model: `--model` > the matched repo entry's `model` > top-level `model`
+- effort: `--effort` > the matched repo entry's `effort` > `models[model].effort` > top-level `effort`
+- idle timeout: `models[model].idle_timeout` > top-level `idle_timeout` > 2 minutes
+- timeout: `--timeout` > top-level `timeout` > no limit
+
+Keys in `models` use the final selected model spelling, whether the model came from a flag, a repo entry, or the top-level config. Before running, Margo prints `model: <id> (<source>)` to stderr, where source is `flag`, `repo <name-or-path>`, or `config`.
+
+For `margo pr`, the matched repo entry is the one whose `name` equals the pull request's `owner/repo` case-insensitively. For `margo review`, Margo first matches the git top-level path against repo entry paths, then falls back to matching entry names against the repository's git remotes. No model, effort, or timeout setting is read from the reviewed repository; its path and remotes are used only to find the entry in `config.json`.
 
 ## GitHub pull request reviews
 

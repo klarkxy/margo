@@ -2,11 +2,9 @@ package main
 
 import (
 	"context"
-	"flag"
 	"fmt"
 	"os"
 	"strings"
-	"time"
 
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/store"
@@ -50,12 +48,12 @@ func run(args []string) int {
 
 func usage() {
 	fmt.Fprint(os.Stderr, `Usage:
-  margo review [--base REV] [--head REV] [--json|--md] [-v] [--model ID] [--effort LEVEL] [--verify independent|fork]
-  margo pr <owner/repo#N | PR URL> [-v] [--model ID] [--effort LEVEL] [--verify independent|fork]
+  margo review [--base REV] [--head REV] [--json|--md] [-v] [--model ID] [--effort LEVEL] [--plan survey|groups] [--timeout DURATION]
+  margo pr <owner/repo#N | PR URL> [-v] [--model ID] [--effort LEVEL] [--plan survey|groups] [--timeout DURATION]
   margo drafts [draft ID]
   margo post <draft ID> [--drop finding-id[,finding-id...]] [--yes]
   margo discard <draft ID>
-  margo models
+  margo models [--set ID] [--repo owner/repo|path]
   margo doctor [model]
 
 With no command, margo review is implied.
@@ -88,72 +86,6 @@ func interspersedFlagArgs(args []string, valueFlags map[string]bool) []string {
 		positional = append(positional, arg)
 	}
 	return append(flags, positional...)
-}
-
-func firstNonEmpty(a, b string) string {
-	if a != "" {
-		return a
-	}
-	return b
-}
-
-func runModels(args []string) int {
-	fs := flag.NewFlagSet("models", flag.ContinueOnError)
-	fs.SetOutput(os.Stderr)
-	if err := fs.Parse(args); err != nil {
-		return 2
-	}
-	cfg, err := store.LoadConfig()
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	providers, err := llm.ProvidersForConfig(ctx, cfg)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
-	}
-	models, err := llm.ListMagpieModels(ctx, providers[0])
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
-	}
-	if len(models) == 0 {
-		fmt.Fprintln(os.Stderr, "no tool-capable models found")
-		return 1
-	}
-	interactive := false
-	if info, err := os.Stdin.Stat(); err == nil && info.Mode()&os.ModeCharDevice != 0 {
-		interactive = true
-	}
-	for i, m := range models {
-		fmt.Printf("%2d. %s", i+1, m.ID)
-		if m.ContextWindow != 0 {
-			fmt.Printf(" (context %d)", m.ContextWindow)
-		}
-		fmt.Println()
-	}
-	if !interactive {
-		return 0
-	}
-	fmt.Print("Select a model number (empty to keep current): ")
-	var choice int
-	if _, err := fmt.Scanln(&choice); err != nil {
-		return 0
-	}
-	if choice < 1 || choice > len(models) {
-		fmt.Fprintln(os.Stderr, "invalid selection")
-		return 2
-	}
-	cfg.Model = models[choice-1].ID
-	if err := store.SaveConfig(cfg); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
-	}
-	fmt.Printf("default model saved: %s\n", cfg.Model)
-	return 0
 }
 
 func runDoctor(args []string) int {
