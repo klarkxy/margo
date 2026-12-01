@@ -512,7 +512,7 @@ reviewer 只能提交 `bug` 和 `security`；`investigate` 不再出现在模型
 - `margo pr` 只生成草稿，不会直接发布。草稿记录 PR 坐标、标题、URL、merge-base、head SHA、模型、推理强度、语言、发现、未审查文件和日志目录；增量复审的草稿另记基线 head（`Since`）和复查结果。第三阶段起草稿存进 SQLite（见 11.2），首次打开数据库时一次性导入旧的 `drafts/*.json`，导入后把该目录改名为 `drafts.migrated`。
 - 草稿状态：`open`（待发布）、`posted`、`discarded`、`stale`（同一 PR 有了更新的草稿、PR head 已变化或 PR 已关闭）。
 - `margo post <草稿 ID>` 才调用 `POST /repos/{o}/{r}/pulls/{n}/reviews`：`event` 固定为 `COMMENT`，`commit_id` 用审查时的 head SHA，总结写在 body，`Inline` 的发现作为 `comments`。终端交互环境下先打印完整预览并询问确认；非终端环境必须显式传 `--yes`。托盘发布同样先显示完整预览、再确认。
-- 发布前先原子地领取草稿：`UPDATE drafts SET posting = 1 WHERE id = ? AND status = 'open' AND posting = 0`，影响 1 行才继续，结束后清除。CLI 与托盘同时发布同一草稿时只有一方成功。
+- 发布前先原子地领取草稿：`UPDATE drafts SET posting = 1, posting_at = ?, posting_token = ? WHERE id = ? AND status = 'open' AND (posting = 0 OR posting_at < now - 5min)`，影响 1 行才继续。领取期间每分钟续期一次，释放时只清除带自己 token 的领取。CLI 与托盘同时发布同一草稿时只有一方成功；进程崩溃留下的领取 5 分钟后失效，可以被重新领取或丢弃。GitHub 已创建 review 但本地记录写入失败时，不释放领取，错误信息中给出 review 地址。
 - 只发布 `bug` 和 `security`；旧草稿中的 `investigate` 不发布。
 - 每条评论开头放隐藏元数据 `<!-- margo {"id":"...","kind":"..."} -->`。发布成功后读回该 review 的评论（`GET /repos/{o}/{r}/pulls/{n}/reviews/{review_id}/comments`），解析元数据，把发现 ID 与 comment ID 的对应关系写进 `pr_findings`，增量复审时用它回复原线程（见 7.5）。
 - 发布前重新读取 PR：已经发布、没有可发布内容（新发现和"已解决"回复都没有）、PR 不处于 open、或 PR head 已经变化时拒绝发布；head 变化提示草稿已过期，需要重新生成。GitHub 返回错误时原样报告，不改写内容后自动重试。

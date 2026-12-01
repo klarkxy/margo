@@ -1,0 +1,63 @@
+package runner
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"time"
+
+	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/review"
+	"github.com/klarkxy/margo/internal/source"
+	"github.com/klarkxy/margo/internal/store"
+)
+
+type ReviewOptions struct {
+	Model       string
+	Effort      string
+	Plan        string
+	ModelSource string
+	IdleTimeout time.Duration
+	Timeout     time.Duration
+	Stderr      io.Writer
+	Progress    func(stage string)
+}
+
+func ResolvePlan(configPlan, flagPlan string) string {
+	plan := configPlan
+	if flagPlan != "" {
+		plan = flagPlan
+	}
+	if plan == "" {
+		plan = "survey"
+	}
+	return plan
+}
+
+func writerOrDiscard(w io.Writer) io.Writer {
+	if w == nil {
+		return io.Discard
+	}
+	return w
+}
+
+func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, input *source.ReviewInput) (review.Result, error) {
+	fmt.Fprintf(writerOrDiscard(opts.Stderr), "model: %s (%s)\n", opts.Model, opts.ModelSource)
+	resolved, err := llm.ClientForModel(ctx, cfg, opts.Model)
+	if err != nil {
+		return review.Result{}, err
+	}
+	return review.Run(ctx, review.Options{
+		Input:         input,
+		Client:        resolved.Client,
+		Model:         resolved.Model,
+		Effort:        opts.Effort,
+		Language:      cfg.Language,
+		Plan:          opts.Plan,
+		Concurrency:   cfg.Concurrency,
+		ContextWindow: resolved.ContextWindow,
+		IdleTimeout:   opts.IdleTimeout,
+		Timeout:       opts.Timeout,
+		Progress:      opts.Progress,
+	})
+}

@@ -90,7 +90,7 @@ func run(args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	settings, err := store.ResolveRun(cfg, nil, store.RunFlags{Model: *modelFlag, Effort: *effortFlag, Timeout: *timeoutFlag})
+	settings, err := store.ResolveRun(cfg, nil, nil, store.RunFlags{Model: *modelFlag, Effort: *effortFlag, Timeout: *timeoutFlag})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 2

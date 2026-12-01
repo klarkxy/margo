@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
@@ -21,21 +22,44 @@ func postableFindings(d store.Draft) int {
 	return count
 }
 
+func writeJSON(value any) error {
+	data, err := json.MarshalIndent(value, "", "  ")
+	if err != nil {
+		return err
+	}
+	fmt.Println(string(data))
+	return nil
+}
+
 func runDrafts(args []string) int {
 	fs := flag.NewFlagSet("drafts", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
-	if err := fs.Parse(args); err != nil {
+	asJSON := fs.Bool("json", false, "write JSON")
+	if err := fs.Parse(interspersedFlagArgs(args, map[string]bool{})); err != nil {
 		return 2
 	}
 	if fs.NArg() > 1 {
-		fmt.Fprintln(os.Stderr, "usage: margo drafts [draft ID]")
+		fmt.Fprintln(os.Stderr, "usage: margo drafts [draft ID] [--json]")
 		return 2
 	}
+	db, err := store.Open()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return exitCode(err)
+	}
+	defer db.Close()
 	if fs.NArg() == 1 {
-		draft, err := store.LoadDraft(fs.Arg(0))
+		draft, err := db.LoadDraft(fs.Arg(0))
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
-			return 1
+			return exitCode(err)
+		}
+		if *asJSON {
+			if err := writeJSON(draft); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return 1
+			}
+			return 0
 		}
 		var drop map[string]bool
 		if draft.Posted != nil && len(draft.Posted.Dropped) > 0 {
@@ -47,24 +71,34 @@ func runDrafts(args []string) int {
 		fmt.Print(sink.DraftPreview(draft, drop))
 		return 0
 	}
-	drafts, err := store.ListDrafts()
+	drafts, err := db.ListDrafts()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
+	}
+	if *asJSON {
+		if drafts == nil {
+			drafts = []store.Draft{}
+		}
+		if err := writeJSON(drafts); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		return 0
 	}
 	if len(drafts) == 0 {
 		fmt.Println("No drafts.")
 		return 0
 	}
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(w, "ID\tPR\tHEAD\tFINDINGS\tCREATED\tPOSTED")
+	fmt.Fprintln(w, "ID\tPR\tHEAD\tFINDINGS\tSTATUS\tCREATED\tPOSTED")
 	for _, d := range drafts {
 		posted := "-"
 		if d.Posted != nil && d.Posted.HTMLURL != "" {
 			posted = d.Posted.HTMLURL
 		}
-		fmt.Fprintf(w, "%s\t%s/%s#%d\t%s\t%d/%d\t%s\t%s\n",
-			d.ID, d.Owner, d.Repo, d.Number, shortDraftSHA(d.HeadSHA), len(d.Findings), postableFindings(d), d.CreatedAt.Format("2006-01-02 15:04"), posted)
+		fmt.Fprintf(w, "%s\t%s/%s#%d\t%s\t%d/%d\t%s\t%s\t%s\n",
+			d.ID, d.Owner, d.Repo, d.Number, shortDraftSHA(d.HeadSHA), len(d.Findings), postableFindings(d), d.Status, d.CreatedAt.Format("2006-01-02 15:04"), posted)
 	}
 	if err := w.Flush(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -90,9 +124,15 @@ func runDiscard(args []string) int {
 		fmt.Fprintln(os.Stderr, "usage: margo discard <draft ID>")
 		return 2
 	}
-	if err := store.DeleteDraft(fs.Arg(0)); err != nil {
+	db, err := store.Open()
+	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
-		return 1
+		return exitCode(err)
+	}
+	defer db.Close()
+	if err := db.DiscardDraft(fs.Arg(0)); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return exitCode(err)
 	}
 	fmt.Printf("Discarded draft: %s\n", fs.Arg(0))
 	return 0

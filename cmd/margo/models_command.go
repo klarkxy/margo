@@ -11,6 +11,7 @@ import (
 
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -33,7 +34,7 @@ func resolveModelTarget(ctx context.Context, cfg *store.Config, value string) (m
 	}
 	isPath := value == "." || pathExists(value)
 	if strings.Contains(value, "/") && !isPath {
-		if _, _, ok := splitRepoName(value); !ok {
+		if _, _, ok := runner.SplitRepoName(value); !ok {
 			return modelTarget{}, fmt.Errorf("--repo value %q is not owner/repo", value)
 		}
 		for i := range cfg.Repos {
@@ -47,13 +48,13 @@ func resolveModelTarget(ctx context.Context, cfg *store.Config, value string) (m
 	if !isPath {
 		return modelTarget{}, fmt.Errorf("--repo value %q is neither an existing path nor owner/repo", value)
 	}
-	top, err := gitTopLevel(ctx, value)
+	top, err := runner.GitTopLevel(ctx, value)
 	if err != nil {
 		return modelTarget{}, err
 	}
 	top = filepath.Clean(top)
 	for i := range cfg.Repos {
-		if cfg.Repos[i].Path != "" && sameRepoPath(cfg.Repos[i].Path, top) {
+		if cfg.Repos[i].Path != "" && runner.SameRepoPath(cfg.Repos[i].Path, top) {
 			label := cfg.Repos[i].Name
 			if label == "" {
 				label = cfg.Repos[i].Path
@@ -61,7 +62,7 @@ func resolveModelTarget(ctx context.Context, cfg *store.Config, value string) (m
 			return modelTarget{index: i, label: "repo " + label}, nil
 		}
 	}
-	remotes, err := gitRemoteEntries(ctx, top)
+	remotes, err := runner.GitRemoteEntries(ctx, top)
 	if err != nil {
 		return modelTarget{}, err
 	}

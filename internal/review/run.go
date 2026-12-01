@@ -28,6 +28,7 @@ type Options struct {
 	ContextWindow int
 	IdleTimeout   time.Duration
 	Timeout       time.Duration
+	Progress      func(stage string)
 	Artifacts     *Artifacts
 }
 
@@ -94,6 +95,15 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	if opts.Concurrency <= 0 {
 		opts.Concurrency = 3
 	}
+	var progressMu sync.Mutex
+	progress := func(stage string) {
+		if opts.Progress == nil {
+			return
+		}
+		progressMu.Lock()
+		defer progressMu.Unlock()
+		opts.Progress(stage)
+	}
 	artifacts := opts.Artifacts
 	var err error
 	if artifacts == nil {
@@ -147,24 +157,26 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	var reviewerAgents []AgentReport
 	fallbackToGroups := opts.Plan != "survey" || !common.FullDiff
 	if !fallbackToGroups {
+		progress("survey")
 		surveyRes, surveyReport, err := runSurvey(ctx, opts, common, toolset, artifacts, addUsage)
 		result.Agents = append(result.Agents, surveyReport)
 		if err != nil {
 			result.Failures = append(result.Failures, Failure{Agent: "survey", Error: err.Error()})
 			fallbackToGroups = true
 		} else {
+			progress("plan")
 			directions, plannerReport, err := runPlanner(ctx, opts, common, surveyRes, toolset, artifacts, addUsage)
 			result.Agents = append(result.Agents, plannerReport)
 			if err != nil {
 				result.Failures = append(result.Failures, Failure{Agent: "planner", Error: err.Error()})
 				fallbackToGroups = true
 			} else {
-				reviewers, reviewerFailures, reviewerAgents, err = runDirectionReviewers(ctx, opts, common, directions, surveyRes, toolset, artifacts, addUsage)
+				reviewers, reviewerFailures, reviewerAgents, err = runDirectionReviewers(ctx, opts, common, directions, surveyRes, toolset, artifacts, addUsage, progress)
 			}
 		}
 	}
 	if fallbackToGroups {
-		reviewers, reviewerFailures, reviewerAgents, err = runReviewers(ctx, opts, common, groups, toolset, artifacts, addUsage)
+		reviewers, reviewerFailures, reviewerAgents, err = runReviewers(ctx, opts, common, groups, toolset, artifacts, addUsage, progress)
 		for _, failure := range reviewerFailures {
 			for _, path := range failure.Files {
 				result.Excluded = append(result.Excluded, sink.ExcludedFile{Path: path, Reason: "agent failed"})
@@ -339,17 +351,27 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 	return directions, report, nil
 }
 
-func runDirectionReviewers(ctx context.Context, opts Options, common CommonPrompts, directions []Direction, survey agent.Result, toolset []agent.Tool, artifacts *Artifacts, addUsage func(string, llm.Usage)) ([]reviewerOutcome, []Failure, []AgentReport, error) {
+func runDirectionReviewers(ctx context.Context, opts Options, common CommonPrompts, directions []Direction, survey agent.Result, toolset []agent.Tool, artifacts *Artifacts, addUsage func(string, llm.Usage), progress func(string)) ([]reviewerOutcome, []Failure, []AgentReport, error) {
 	outcomes := make([]reviewerOutcome, len(directions))
 	failures := make([]Failure, len(directions))
 	reports := make([]AgentReport, len(directions))
 	sem := make(chan struct{}, opts.Concurrency)
 	var wg sync.WaitGroup
+	var progressMu sync.Mutex
+	done := 0
+	finished := func() {
+		progressMu.Lock()
+		defer progressMu.Unlock()
+		done++
+		progress(fmt.Sprintf("directions %d/%d", done, len(directions)))
+	}
+	progress(fmt.Sprintf("directions %d/%d", 0, len(directions)))
 	for i, direction := range directions {
 		i, direction := i, direction
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer finished()
 			sem <- struct{}{}
 			defer func() { <-sem }()
 			k := i + 1
@@ -419,14 +441,24 @@ func runDirectionReviewers(ctx context.Context, opts Options, common CommonPromp
 	return outcomes, compactFailures, compactReports, nil
 }
 
-func runReviewers(ctx context.Context, opts Options, common CommonPrompts, groups []plan.Group, toolset []agent.Tool, artifacts *Artifacts, addUsage func(string, llm.Usage)) ([]reviewerOutcome, []Failure, []AgentReport, error) {
+func runReviewers(ctx context.Context, opts Options, common CommonPrompts, groups []plan.Group, toolset []agent.Tool, artifacts *Artifacts, addUsage func(string, llm.Usage), progress func(string)) ([]reviewerOutcome, []Failure, []AgentReport, error) {
 	outcomes := make([]reviewerOutcome, len(groups))
 	failures := make([]Failure, len(groups))
 	reports := make([]AgentReport, len(groups))
 	sem := make(chan struct{}, opts.Concurrency)
 	var wg sync.WaitGroup
+	var progressMu sync.Mutex
+	done := 0
+	finished := func() {
+		progressMu.Lock()
+		defer progressMu.Unlock()
+		done++
+		progress(fmt.Sprintf("groups %d/%d", done, len(groups)))
+	}
+	progress(fmt.Sprintf("groups %d/%d", 0, len(groups)))
 	runOne := func(i int, firstResponse func()) {
 		defer wg.Done()
+		defer finished()
 		sem <- struct{}{}
 		defer func() { <-sem }()
 		group := groups[i]

@@ -149,7 +149,7 @@ func TestResolveRunPrecedence(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := ResolveRun(tc.cfg, tc.repo, tc.flags)
+			got, err := ResolveRun(tc.cfg, tc.repo, nil, tc.flags)
 			if tc.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 					t.Fatalf("error %v does not contain %q", err, tc.wantErr)
@@ -163,5 +163,55 @@ func TestResolveRunPrecedence(t *testing.T) {
 				t.Fatalf("got %#v want %#v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestResolveRunPersonPrecedence(t *testing.T) {
+	cfg := Config{
+		Model:  "config-model",
+		Effort: "config-effort",
+		Models: map[string]ModelSettings{
+			"person-model": {Effort: "model-effort"},
+			"repo-model":   {Effort: "model-effort"},
+		},
+		People: []PersonConfig{{Login: "Alice", Model: "person-model", Effort: "person-effort"}},
+	}
+	person := FindPerson(cfg, "alice")
+	if person == nil || person.Login != "Alice" {
+		t.Fatalf("FindPerson did not match case-insensitively: %#v", person)
+	}
+	got, err := ResolveRun(cfg, nil, person, RunFlags{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Model != "person-model" || got.ModelSource != "person Alice" || got.Effort != "person-effort" {
+		t.Fatalf("person settings %#v", got)
+	}
+	repo := &RepoConfig{Name: "owner/repo", Model: "repo-model", Effort: "repo-effort"}
+	got, err = ResolveRun(cfg, repo, person, RunFlags{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Model != "repo-model" || got.ModelSource != "repo owner/repo" || got.Effort != "repo-effort" {
+		t.Fatalf("repo did not beat person: %#v", got)
+	}
+	personNoEffort := &PersonConfig{Login: "alice", Model: "person-model"}
+	got, err = ResolveRun(cfg, nil, personNoEffort, RunFlags{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Effort != "model-effort" {
+		t.Fatalf("models[model] effort did not follow person effort: %#v", got)
+	}
+	cfg.Models = nil
+	got, err = ResolveRun(cfg, nil, personNoEffort, RunFlags{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Effort != "config-effort" {
+		t.Fatalf("top-level effort did not follow models effort: %#v", got)
+	}
+	if FindPerson(cfg, "missing") != nil {
+		t.Fatal("FindPerson matched missing login")
 	}
 }

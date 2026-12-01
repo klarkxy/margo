@@ -105,13 +105,16 @@ margo pr owner/repo#123 --model klarkxy/deepseek-v4.1-flash
 }
 ```
 
-如果没有匹配条目，Margo 会检查当前目录的 git remotes；其中一个指向该 GitHub 仓库时，就把当前目录作为本地 clone。命令会把 `refs/pull/<number>/head` 拉取到 `refs/margo/pull/<number>/head`，在临时 worktree 中按 merge-base 区间审查，并把草稿保存到 `os.UserCacheDir()/margo/drafts/`。它不会直接发布 review。
+如果没有匹配条目，Margo 会检查当前目录的 git remotes；其中一个指向该 GitHub 仓库时，就把当前目录作为本地 clone。命令会把 `refs/pull/<number>/head` 拉取到 `refs/margo/pull/<number>/head`，在临时 worktree 中按 merge-base 区间审查，并把草稿保存到 SQLite 数据库 `os.UserCacheDir()/margo/state/margo.db`。它不会直接发布 review。旧版本存在 `drafts/*.json` 中的草稿会在首次使用时导入，并移动到 `drafts.migrated/`。保存新草稿时，同一 pull request 尚未发布的旧草稿会被标为 `stale`。
 
-列出草稿，或查看一个草稿的完整发布预览：
+每次运行 `margo pr` 都会记录为一个任务，stderr 中打印 `Job: <id>`。加 `--json` 时，stdout 输出 `draft_id`、`job_id`、`findings`，以及与 `margo review --json` 相同的 `metadata`。
+
+列出草稿或查看一个草稿的完整发布预览，以及列出已记录的任务：
 
 ```sh
-margo drafts
-margo drafts <draft-id>
+margo drafts [--json]
+margo drafts <draft-id> [--json]
+margo jobs [job-id] [--json]
 ```
 
 检查预览后发布草稿：
@@ -120,17 +123,20 @@ margo drafts <draft-id>
 margo post <draft-id>
 margo post <draft-id> --drop <finding-id>[,<finding-id>...]
 margo post <draft-id> --yes
+margo post <draft-id> --yes --json
 ```
 
-标准输入是终端时，`margo post` 会询问确认；不是终端时必须传 `--yes`。已经发布过的草稿、drop 后没有可发布发现的草稿、已关闭的 pull request，以及 head SHA 已经变化的草稿都会被拒绝。发布成功时会创建一个 `event` 固定为 `COMMENT` 的 GitHub review：可挂到改动行上的发现成为行内评论，其他发布的发现进入 review 正文。
+标准输入是终端时，`margo post` 会询问确认；不是终端时必须传 `--yes`。`--json` 同样要求 `--yes`，输出 `review_id` 和 `html_url`。同一份草稿同一时间只能由一个进程发布。以下草稿会被拒绝发布：已经发布过的、不处于 open 状态的、drop 后没有可发布发现的、所属 pull request 已关闭的、head SHA 已经变化的；后两种情况会把草稿标为 `stale`。发布成功时会创建一个 `event` 固定为 `COMMENT` 的 GitHub review：可挂到改动行上的发现成为行内评论，其他发布的发现进入 review 正文。
 
 只有 `bug` 和 `security` 发现会被发布。`investigate` 发现永不发布，只在本地预览中显示为 not posted。
 
-丢弃草稿：
+丢弃草稿（草稿会保留，状态记为 `discarded`）：
 
 ```sh
 margo discard <draft-id>
 ```
+
+退出码：`0` 表示成功，不论有没有发现；`1` 表示运行失败；`2` 表示参数或配置错误；`3` 表示被拒绝或已取消，例如草稿已过期或已发布、确认时选择了不发布，或按了 Ctrl-C。
 
 ## GitHub 认证
 

@@ -19,7 +19,7 @@ type RunSettings struct {
 	Timeout     time.Duration
 }
 
-func ResolveRun(cfg Config, repo *RepoConfig, flags RunFlags) (RunSettings, error) {
+func ResolveRun(cfg Config, repo *RepoConfig, person *PersonConfig, flags RunFlags) (RunSettings, error) {
 	settings := RunSettings{}
 	switch {
 	case flags.Model != "":
@@ -32,6 +32,9 @@ func ResolveRun(cfg Config, repo *RepoConfig, flags RunFlags) (RunSettings, erro
 			label = repo.Path
 		}
 		settings.ModelSource = "repo " + label
+	case person != nil && person.Model != "":
+		settings.Model = person.Model
+		settings.ModelSource = "person " + person.Login
 	case cfg.Model != "":
 		settings.Model = cfg.Model
 		settings.ModelSource = "config"
@@ -43,7 +46,7 @@ func ResolveRun(cfg Config, repo *RepoConfig, flags RunFlags) (RunSettings, erro
 	if cfg.Models != nil {
 		modelSettings = cfg.Models[settings.Model]
 	}
-	settings.Effort = firstRunString(flags.Effort, repoEffort(repo), modelSettings.Effort, cfg.Effort)
+	settings.Effort = firstRunString(flags.Effort, repoEffort(repo), personEffort(person), modelSettings.Effort, cfg.Effort)
 
 	idleValue := cfg.IdleTimeout
 	idleField := "idle_timeout"
@@ -77,6 +80,13 @@ func repoEffort(repo *RepoConfig) string {
 		return ""
 	}
 	return repo.Effort
+}
+
+func personEffort(person *PersonConfig) string {
+	if person == nil {
+		return ""
+	}
+	return person.Effort
 }
 
 func firstRunString(values ...string) string {

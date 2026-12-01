@@ -1,6 +1,10 @@
 package main
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/klarkxy/margo/internal/runner"
+)
 
 func TestResolvePlan(t *testing.T) {
 	tests := []struct {
@@ -15,8 +19,8 @@ func TestResolvePlan(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := resolvePlan(tc.configPlan, tc.flagPlan); got != tc.want {
-				t.Fatalf("resolvePlan(%q, %q) = %q, want %q", tc.configPlan, tc.flagPlan, got, tc.want)
+			if got := runner.ResolvePlan(tc.configPlan, tc.flagPlan); got != tc.want {
+				t.Fatalf("runner.ResolvePlan(%q, %q) = %q, want %q", tc.configPlan, tc.flagPlan, got, tc.want)
 			}
 		})
 	}

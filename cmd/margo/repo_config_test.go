@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -29,7 +30,7 @@ func TestMatchRepoEntryForReviewPrefersPathOverRemote(t *testing.T) {
 		{Name: "owner/remoterepo"},
 		{Name: "owner/pathrepo", Path: repoDir},
 	}}
-	entry, err := matchRepoEntryForReview(context.Background(), cfg, subdir)
+	entry, err := runner.MatchRepoEntryForReview(context.Background(), cfg, subdir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,7 +42,7 @@ func TestMatchRepoEntryForReviewPrefersPathOverRemote(t *testing.T) {
 func TestMatchRepoEntryForReviewUsesRemoteName(t *testing.T) {
 	repoDir := initRepoWithRemote(t, "git@github.com:Owner/Repo.git")
 	cfg := store.Config{Repos: []store.RepoConfig{{Name: "OWNER/REPO"}}}
-	entry, err := matchRepoEntryForReview(context.Background(), cfg, repoDir)
+	entry, err := runner.MatchRepoEntryForReview(context.Background(), cfg, repoDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -53,7 +54,7 @@ func TestMatchRepoEntryForReviewUsesRemoteName(t *testing.T) {
 func TestMatchRepoEntryForReviewReturnsNilWithoutMatch(t *testing.T) {
 	repoDir := initRepoWithRemote(t, "https://github.com/Owner/Repo.git")
 	cfg := store.Config{Repos: []store.RepoConfig{{Name: "other/repo"}, {Path: filepath.Join(repoDir, "missing")}}}
-	entry, err := matchRepoEntryForReview(context.Background(), cfg, repoDir)
+	entry, err := runner.MatchRepoEntryForReview(context.Background(), cfg, repoDir)
 	if err != nil {
 		t.Fatal(err)
 	}

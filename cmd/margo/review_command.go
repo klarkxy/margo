@@ -11,52 +11,12 @@ import (
 	"time"
 
 	"github.com/klarkxy/margo/internal/finding"
-	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/review"
+	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/sink"
 	"github.com/klarkxy/margo/internal/source"
 	"github.com/klarkxy/margo/internal/store"
 )
-
-type reviewOptions struct {
-	Model       string
-	Effort      string
-	Plan        string
-	ModelSource string
-	IdleTimeout time.Duration
-	Timeout     time.Duration
-}
-
-func resolvePlan(configPlan, flagPlan string) string {
-	plan := configPlan
-	if flagPlan != "" {
-		plan = flagPlan
-	}
-	if plan == "" {
-		plan = "survey"
-	}
-	return plan
-}
-
-func executeReview(ctx context.Context, cfg store.Config, opts reviewOptions, input *source.ReviewInput) (review.Result, error) {
-	fmt.Fprintf(os.Stderr, "model: %s (%s)\n", opts.Model, opts.ModelSource)
-	resolved, err := llm.ClientForModel(ctx, cfg, opts.Model)
-	if err != nil {
-		return review.Result{}, err
-	}
-	return review.Run(ctx, review.Options{
-		Input:         input,
-		Client:        resolved.Client,
-		Model:         resolved.Model,
-		Effort:        opts.Effort,
-		Language:      cfg.Language,
-		Plan:          opts.Plan,
-		Concurrency:   cfg.Concurrency,
-		ContextWindow: resolved.ContextWindow,
-		IdleTimeout:   opts.IdleTimeout,
-		Timeout:       opts.Timeout,
-	})
-}
 
 func printExcluded(excluded []sink.ExcludedFile) {
 	if len(excluded) == 0 {
@@ -125,24 +85,24 @@ func runReview(args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	repoEntry, err := matchRepoEntryForReview(ctx, cfg, cwd)
+	repoEntry, err := runner.MatchRepoEntryForReview(ctx, cfg, cwd)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	settings, err := store.ResolveRun(cfg, repoEntry, store.RunFlags{Model: *modelFlag, Effort: *effortFlag, Timeout: *timeoutFlag})
+	settings, err := store.ResolveRun(cfg, repoEntry, nil, store.RunFlags{Model: *modelFlag, Effort: *effortFlag, Timeout: *timeoutFlag})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
 	}
-	reviewOpts := reviewOptions{Model: settings.Model, Effort: settings.Effort, Plan: resolvePlan(cfg.Plan, *planFlag), ModelSource: settings.ModelSource, IdleTimeout: settings.IdleTimeout, Timeout: settings.Timeout}
+	reviewOpts := runner.ReviewOptions{Model: settings.Model, Effort: settings.Effort, Plan: runner.ResolvePlan(cfg.Plan, *planFlag), ModelSource: settings.ModelSource, IdleTimeout: settings.IdleTimeout, Timeout: settings.Timeout, Stderr: os.Stderr}
 	input, cleanup, err := source.Prepare(ctx, source.Options{Base: *base, Head: *head})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
 	defer cleanup()
-	result, err := executeReview(ctx, cfg, reviewOpts, input)
+	result, err := runner.ExecuteReview(ctx, cfg, reviewOpts, input)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		if result.LogDir != "" {

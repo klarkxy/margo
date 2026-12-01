@@ -1,97 +1,74 @@
 package main
 
 import (
-	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"os"
-	"os/exec"
 	"os/signal"
-	"strings"
+	"sync"
 	"syscall"
+	"time"
 
+	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/gh"
-	"github.com/klarkxy/margo/internal/gitx"
+	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/sink"
-	"github.com/klarkxy/margo/internal/source"
 	"github.com/klarkxy/margo/internal/store"
 )
 
-type remoteEntry struct {
-	Name string
-	URL  string
+type jobTracker struct {
+	db     *store.DB
+	id     int64
+	stderr *os.File
+	once   sync.Once
 }
 
-func gitRemoteEntries(ctx context.Context, dir string) ([]remoteEntry, error) {
-	cmd, err := gitx.Command(ctx, dir, "config", "--get-regexp", `^remote\..*\.url$`)
-	if err != nil {
-		return nil, err
+func (t *jobTracker) update(u store.JobUpdate) {
+	if err := t.db.UpdateJob(t.id, u); err != nil {
+		t.once.Do(func() {
+			fmt.Fprintf(t.stderr, "warning: could not update job %d: %v\n", t.id, err)
+		})
 	}
-	out, err := cmd.Output()
-	if err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 && len(bytes.TrimSpace(exitErr.Stderr)) == 0 {
-			return nil, nil
-		}
-		message := err.Error()
-		if exitErr != nil {
-			if stderr := strings.TrimSpace(string(exitErr.Stderr)); stderr != "" {
-				message = stderr
+}
+
+func (t *jobTracker) Stage(stage string) {
+	t.update(store.JobUpdate{Stage: &stage})
+}
+
+func (t *jobTracker) Head(sha string) {
+	t.update(store.JobUpdate{HeadSHA: &sha})
+}
+
+func startJobHeartbeat(db *store.DB, id int64) func() {
+	done := make(chan struct{})
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				_ = db.HeartbeatJob(id)
+			case <-done:
+				return
 			}
 		}
-		return nil, fmt.Errorf("git config remote urls: %s", message)
+	}()
+	return func() {
+		close(done)
+		<-stopped
 	}
-	var remotes []remoteEntry
-	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-		if line == "" {
-			continue
-		}
-		key, value, ok := strings.Cut(line, " ")
-		if !ok {
-			continue
-		}
-		name := strings.TrimSuffix(strings.TrimPrefix(key, "remote."), ".url")
-		remotes = append(remotes, remoteEntry{Name: name, URL: value})
-	}
-	return remotes, nil
-}
-
-func matchingRemote(ctx context.Context, dir, owner, repo string) (string, error) {
-	remotes, err := gitRemoteEntries(ctx, dir)
-	if err != nil {
-		return "", err
-	}
-	for _, remote := range remotes {
-		if gh.MatchRemote(remote.URL, owner, repo) {
-			return remote.Name, nil
-		}
-	}
-	return "", fmt.Errorf("no git remote in %s points at github.com/%s/%s", dir, owner, repo)
-}
-
-func resolveRepoDir(ctx context.Context, cfg store.Config, owner, repo string) (string, error) {
-	name := owner + "/" + repo
-	if entry := findRepoEntryByName(cfg, owner, repo); entry != nil {
-		if entry.Path == "" {
-			return "", fmt.Errorf("config.json repos entry for %s has an empty path", name)
-		}
-		return entry.Path, nil
-	}
-	cwd, err := os.Getwd()
-	if err == nil {
-		if _, err := matchingRemote(ctx, cwd, owner, repo); err == nil {
-			return cwd, nil
-		}
-	}
-	return "", fmt.Errorf("no local clone for %s; add it to config.json repos or run margo pr from that clone", name)
 }
 
 func runPR(args []string) int {
 	fs := flag.NewFlagSet("pr", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	verbose := fs.Bool("v", false, "verbose output")
+	asJSON := fs.Bool("json", false, "write JSON")
 	modelFlag := fs.String("model", "", "model id")
 	effortFlag := fs.String("effort", "", "reasoning effort")
 	planFlag := fs.String("plan", "", "planning mode: survey or groups")
@@ -100,7 +77,7 @@ func runPR(args []string) int {
 		return 2
 	}
 	if fs.NArg() != 1 {
-		fmt.Fprintln(os.Stderr, "usage: margo pr <owner/repo#N | PR URL> [--model ID] [--effort LEVEL] [--plan survey|groups] [--timeout DURATION] [-v]")
+		fmt.Fprintln(os.Stderr, "usage: margo pr <owner/repo#N | PR URL> [--json] [--model ID] [--effort LEVEL] [--plan survey|groups] [--timeout DURATION] [-v]")
 		return 2
 	}
 	owner, repo, number, err := gh.ParseRef(fs.Arg(0))
@@ -113,99 +90,88 @@ func runPR(args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	repoEntry := findRepoEntryByName(cfg, owner, repo)
-	settings, err := store.ResolveRun(cfg, repoEntry, store.RunFlags{Model: *modelFlag, Effort: *effortFlag, Timeout: *timeoutFlag})
+	req := runner.PRRequest{Owner: owner, Repo: repo, Number: number, Model: *modelFlag, Effort: *effortFlag, Plan: *planFlag, Timeout: *timeoutFlag}
+	if err := runner.ValidatePRRequest(cfg, req); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return exitCode(err)
+	}
+	db, err := store.Open()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
-		return 2
+		return exitCode(err)
 	}
-	reviewOpts := reviewOptions{Model: settings.Model, Effort: settings.Effort, Plan: resolvePlan(cfg.Plan, *planFlag), ModelSource: settings.ModelSource, IdleTimeout: settings.IdleTimeout, Timeout: settings.Timeout}
+	defer db.Close()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	repoDir, err := resolveRepoDir(ctx, cfg, owner, repo)
+	jobID, err := db.StartDirectJob(owner+"/"+repo, number)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	remote, err := matchingRemote(ctx, repoDir, owner, repo)
+	fmt.Fprintf(os.Stderr, "Job: %d\n", jobID)
+	stopHeartbeat := startJobHeartbeat(db, jobID)
+	tracker := &jobTracker{db: db, id: jobID, stderr: os.Stderr}
+	result, err := runner.ReviewPR(ctx, runner.Deps{Config: cfg, DB: db, Tracker: tracker, Stderr: os.Stderr}, req)
 	if err != nil {
+		update := store.JobUpdate{}
+		if result.Model != "" {
+			update.Model = &result.Model
+		}
+		if result.ModelSource != "" {
+			update.ModelSource = &result.ModelSource
+		}
+		if result.Review.LogDir != "" {
+			update.LogDir = &result.Review.LogDir
+			fmt.Fprintln(os.Stderr, "log artifacts: "+result.Review.LogDir)
+		}
+		if update.Model != nil || update.ModelSource != nil || update.LogDir != nil {
+			tracker.update(update)
+		}
+		status := store.JobStatusError
+		if errors.Is(err, context.Canceled) {
+			status = store.JobStatusCanceled
+		}
+		if finishErr := db.FinishJob(jobID, status, err.Error()); finishErr != nil {
+			fmt.Fprintf(os.Stderr, "warning: could not finish job %d: %v\n", jobID, finishErr)
+		}
+		stopHeartbeat()
 		fmt.Fprintln(os.Stderr, err)
-		return 1
+		return exitCode(err)
 	}
-	ghClient, err := gh.NewClient(ctx)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
+	tracker.update(store.JobUpdate{
+		Model:       &result.Model,
+		ModelSource: &result.ModelSource,
+		DraftID:     &result.Draft.ID,
+		LogDir:      &result.Review.LogDir,
+	})
+	if err := db.FinishJob(jobID, store.JobStatusDone, ""); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: could not finish job %d: %v\n", jobID, err)
 	}
-	pr, err := ghClient.GetPR(ctx, owner, repo, number)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
-	}
-	if pr.State != "open" {
-		fmt.Fprintf(os.Stderr, "PR %s/%s#%d is %s; only open PRs can be reviewed\n", owner, repo, number, pr.State)
-		return 1
-	}
-	prRef := &source.PRRef{Owner: owner, Repo: repo, Number: number, Title: pr.Title, Body: pr.Body, Author: pr.Author}
-	for _, issueNumber := range gh.IssueRefs(pr.Body, owner, repo, number) {
-		issue, err := ghClient.GetIssue(ctx, owner, repo, issueNumber)
+	stopHeartbeat()
+	meta := sink.Metadata{Model: result.Model, Effort: result.Effort, Usage: result.Review.Usage, Excluded: result.Review.Excluded, IncompleteDirections: result.Review.IncompleteDirections, LogDir: result.Review.LogDir}
+	if *asJSON {
+		payload := struct {
+			DraftID  string            `json:"draft_id"`
+			JobID    int64             `json:"job_id"`
+			Findings []finding.Finding `json:"findings"`
+			Metadata sink.Metadata     `json:"metadata"`
+		}{DraftID: result.Draft.ID, JobID: jobID, Findings: result.Review.Findings, Metadata: meta}
+		data, err := json.MarshalIndent(payload, "", "  ")
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "warning: could not fetch linked issue #%d: %v\n", issueNumber, err)
-			continue
+			fmt.Fprintln(os.Stderr, err)
+			return 1
 		}
-		linked := source.LinkedIssue{Number: issue.Number, Title: issue.Title, State: issue.State, Author: issue.Author, Body: issue.Body}
-		for _, comment := range issue.Comments {
-			linked.Comments = append(linked.Comments, source.IssueComment{Author: comment.Author, Body: comment.Body})
-		}
-		prRef.Issues = append(prRef.Issues, linked)
+		fmt.Println(string(data))
+		return 0
 	}
-	input, cleanup, err := source.PreparePR(ctx, source.PROptions{RepoDir: repoDir, Remote: remote, PR: prRef, HeadSHA: pr.HeadSHA, BaseSHA: pr.BaseSHA})
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
-	}
-	defer cleanup()
-	result, err := executeReview(ctx, cfg, reviewOpts, input)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		if result.LogDir != "" {
-			fmt.Fprintf(os.Stderr, "log artifacts: %s\n", result.LogDir)
-		}
-		return 1
-	}
-	excluded := make([]store.DraftExcluded, 0, len(result.Excluded))
-	for _, item := range result.Excluded {
-		excluded = append(excluded, store.DraftExcluded{Path: item.Path, Reason: item.Reason})
-	}
-	draft := store.Draft{
-		Owner:                owner,
-		Repo:                 repo,
-		Number:               number,
-		Title:                pr.Title,
-		HTMLURL:              pr.HTMLURL,
-		BaseSHA:              input.Base,
-		HeadSHA:              input.Head,
-		Model:                reviewOpts.Model,
-		Effort:               reviewOpts.Effort,
-		Plan:                 reviewOpts.Plan,
-		Language:             cfg.Language,
-		Findings:             result.Findings,
-		Excluded:             excluded,
-		LogDir:               result.LogDir,
-		IncompleteDirections: result.IncompleteDirections,
-	}
-	if err := store.SaveDraft(&draft); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
-	}
-	fmt.Printf("Draft saved: %s\n\n", draft.ID)
-	fmt.Print(sink.DraftPreview(draft, nil))
-	fmt.Printf("\nPost with: margo post %s\n", draft.ID)
-	printExcluded(result.Excluded)
-	printIncompleteDirections(result.IncompleteDirections)
-	printFailures(result)
+	fmt.Printf("Draft saved: %s\n\n", result.Draft.ID)
+	fmt.Print(sink.DraftPreview(result.Draft, nil))
+	fmt.Printf("\nPost with: margo post %s\n", result.Draft.ID)
+	printExcluded(result.Review.Excluded)
+	printIncompleteDirections(result.Review.IncompleteDirections)
+	printFailures(result.Review)
 	if *verbose {
-		printVerboseReview(result)
+		printVerboseReview(result.Review)
 	}
 	return 0
 }

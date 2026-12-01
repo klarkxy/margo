@@ -1,0 +1,302 @@
+package store
+
+import (
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	sqlite "modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
+)
+
+const SchemaVersion = 2
+
+var ErrSchemaTooNew = errors.New("database schema is too new")
+
+type DB struct {
+	sql *sql.DB
+}
+
+func sqliteDSN(path string) string {
+	query := url.Values{}
+	query.Add("_pragma", "busy_timeout(5000)")
+	query.Add("_pragma", "journal_mode(WAL)")
+	query.Add("_pragma", "foreign_keys(1)")
+	query.Add("_txlock", "immediate")
+	slash := filepath.ToSlash(path)
+	if !strings.HasPrefix(slash, "/") {
+		slash = "/" + slash
+	}
+	u := url.URL{Scheme: "file", Path: slash, RawQuery: query.Encode()}
+	return u.String()
+}
+
+func Open() (*DB, error) {
+	cache, err := CacheDir()
+	if err != nil {
+		return nil, err
+	}
+	state := filepath.Join(cache, "state")
+	if err := os.MkdirAll(state, 0o700); err != nil {
+		return nil, err
+	}
+	dbPath := filepath.Join(state, "margo.db")
+	if _, err := os.Stat(dbPath); errors.Is(err, os.ErrNotExist) {
+		file, err := os.OpenFile(dbPath, os.O_CREATE|os.O_RDWR, 0o600)
+		if err != nil {
+			return nil, err
+		}
+		if err := file.Close(); err != nil {
+			return nil, err
+		}
+	} else if err != nil {
+		return nil, err
+	}
+	sqlDB, err := sql.Open("sqlite", sqliteDSN(dbPath))
+	if err != nil {
+		return nil, err
+	}
+	db := &DB{sql: sqlDB}
+	if err := db.migrate(); err != nil {
+		_ = sqlDB.Close()
+		return nil, err
+	}
+	if err := db.importLegacyDrafts(cache); err != nil {
+		_ = sqlDB.Close()
+		return nil, err
+	}
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		_ = os.Chmod(dbPath+suffix, 0o600)
+	}
+	return db, nil
+}
+
+func (db *DB) Close() error {
+	return db.sql.Close()
+}
+
+var migrations = []func(*sql.Tx) error{
+	migrateV1,
+	migrateV2,
+}
+
+func schemaVersionTx(tx *sql.Tx) (int, error) {
+	var version int
+	err := tx.QueryRow(`SELECT version FROM schema_version LIMIT 1`).Scan(&version)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return version, nil
+}
+
+func schemaVersionError(version int) error {
+	if version > SchemaVersion {
+		return fmt.Errorf("%w: database schema version %d is newer than supported version %d; upgrade margo / margo-tray", ErrSchemaTooNew, version, SchemaVersion)
+	}
+	if version < 0 {
+		return fmt.Errorf("invalid database schema version %d", version)
+	}
+	return nil
+}
+
+func sqliteBusy(err error) bool {
+	var sqliteErr *sqlite.Error
+	return errors.As(err, &sqliteErr) && sqliteErr.Code() == sqlite3.SQLITE_BUSY
+}
+
+func (db *DB) beginMigrationTx() (*sql.Tx, error) {
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		tx, err := db.sql.Begin()
+		if err == nil || !sqliteBusy(err) {
+			return tx, err
+		}
+		if time.Now().After(deadline) {
+			return nil, err
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func (db *DB) migrate() error {
+	for next := 1; next <= SchemaVersion; next++ {
+		if next > len(migrations) {
+			return fmt.Errorf("missing migration for schema version %d", next)
+		}
+		tx, err := db.beginMigrationTx()
+		if err != nil {
+			return fmt.Errorf("begin migration transaction for schema version %d: %w", next, err)
+		}
+		if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS schema_version(version INTEGER NOT NULL)`); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("create schema version table for migration %d: %w", next, err)
+		}
+		version, err := schemaVersionTx(tx)
+		if err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+		if err := schemaVersionError(version); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+		if version >= next {
+			if err := tx.Commit(); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := migrations[next-1](tx); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+		if _, err := tx.Exec(`DELETE FROM schema_version`); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO schema_version(version) VALUES (?)`, next); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func migrateV1(tx *sql.Tx) error {
+	statements := []string{
+		`CREATE TABLE drafts(
+			id TEXT PRIMARY KEY,
+			owner TEXT,
+			repo TEXT,
+			number INTEGER,
+			head_sha TEXT,
+			status TEXT NOT NULL,
+			posting INTEGER NOT NULL DEFAULT 0,
+			posting_at INTEGER,
+			created_at INTEGER NOT NULL,
+			data TEXT NOT NULL
+		)`,
+		`CREATE INDEX drafts_owner_repo_number ON drafts(owner, repo, number)`,
+		`CREATE TABLE jobs(
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			kind TEXT NOT NULL,
+			repo TEXT NOT NULL,
+			number INTEGER NOT NULL,
+			head_sha TEXT,
+			status TEXT NOT NULL,
+			stage TEXT,
+			attempts INTEGER NOT NULL DEFAULT 0,
+			not_before INTEGER,
+			cancel_requested INTEGER NOT NULL DEFAULT 0,
+			pid INTEGER,
+			heartbeat_at INTEGER,
+			model TEXT,
+			model_source TEXT,
+			error TEXT,
+			draft_id TEXT,
+			log_dir TEXT,
+			created_at INTEGER NOT NULL,
+			started_at INTEGER,
+			finished_at INTEGER
+		)`,
+		`CREATE UNIQUE INDEX jobs_active_service ON jobs(repo, number) WHERE kind != 'direct' AND status IN ('queued','running')`,
+	}
+	for _, statement := range statements {
+		if _, err := tx.Exec(statement); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func migrateV2(tx *sql.Tx) error {
+	_, err := tx.Exec(`ALTER TABLE drafts ADD COLUMN posting_token TEXT`)
+	return err
+}
+
+var renameDir = os.Rename
+
+func (db *DB) importLegacyDrafts(cache string) error {
+	dir := filepath.Join(cache, "drafts")
+	info, err := os.Stat(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return nil
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	migrated := filepath.Join(cache, "drafts.migrated")
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		path := filepath.Join(dir, entry.Name())
+		data, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		var draft Draft
+		if err := json.Unmarshal(data, &draft); err != nil {
+			continue
+		}
+		if draft.ID == "" {
+			draft.ID = strings.TrimSuffix(entry.Name(), ".json")
+		}
+		if validDraftID(draft.ID) != nil {
+			continue
+		}
+		normalizeDraftStatus(&draft)
+		if draft.CreatedAt.IsZero() {
+			if info, err := entry.Info(); err == nil {
+				draft.CreatedAt = info.ModTime()
+			} else {
+				draft.CreatedAt = time.Now()
+			}
+		}
+		canonical, err := json.Marshal(draft)
+		if err != nil {
+			continue
+		}
+		tx, err := db.sql.Begin()
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO drafts(id, owner, repo, number, head_sha, status, created_at, data) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(id) DO NOTHING`,
+			draft.ID, strings.ToLower(draft.Owner), strings.ToLower(draft.Repo), draft.Number, draft.HeadSHA, draft.Status, draft.CreatedAt.UnixMilli(), string(canonical)); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+		if err := os.MkdirAll(migrated, 0o755); err == nil {
+			_ = renameDir(path, filepath.Join(migrated, entry.Name()))
+		}
+	}
+	remaining, err := os.ReadDir(dir)
+	if err == nil && len(remaining) == 0 {
+		_ = os.Remove(dir)
+	}
+	return nil
+}

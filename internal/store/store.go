@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
@@ -23,6 +24,21 @@ type RepoConfig struct {
 	Watch  bool   `json:"watch"`
 	Model  string `json:"model,omitempty"`
 	Effort string `json:"effort,omitempty"`
+}
+
+type PersonConfig struct {
+	Login  string `json:"login"`
+	Model  string `json:"model,omitempty"`
+	Effort string `json:"effort,omitempty"`
+}
+
+func FindPerson(cfg Config, login string) *PersonConfig {
+	for i := range cfg.People {
+		if strings.EqualFold(cfg.People[i].Login, login) {
+			return &cfg.People[i]
+		}
+	}
+	return nil
 }
 
 type WatchConfig struct {
@@ -46,6 +62,7 @@ type Config struct {
 	Models      map[string]ModelSettings `json:"models,omitempty"`
 	Providers   []ProviderConfig         `json:"providers,omitempty"`
 	Repos       []RepoConfig             `json:"repos,omitempty"`
+	People      []PersonConfig           `json:"people,omitempty"`
 	Watch       WatchConfig              `json:"watch,omitempty"`
 }
 

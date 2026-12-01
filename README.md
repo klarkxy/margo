@@ -105,13 +105,16 @@ The argument can also be a pull request URL. Margo finds the local clone by firs
 }
 ```
 
-If there is no matching entry, Margo uses the current directory when one of its git remotes points at that GitHub repository. The command fetches `refs/pull/<number>/head` into `refs/margo/pull/<number>/head`, reviews the merge-base range in a temporary worktree, and saves a draft under `os.UserCacheDir()/margo/drafts/`. It never posts the review directly.
+If there is no matching entry, Margo uses the current directory when one of its git remotes points at that GitHub repository. The command fetches `refs/pull/<number>/head` into `refs/margo/pull/<number>/head`, reviews the merge-base range in a temporary worktree, and saves a draft in the SQLite database `os.UserCacheDir()/margo/state/margo.db`. It never posts the review directly. Drafts from older versions in `drafts/*.json` are imported on first use and moved to `drafts.migrated/`. Saving a new draft marks older unposted drafts of the same pull request `stale`.
 
-List drafts or show one draft's exact posting preview:
+Each `margo pr` run is recorded as a job; `Job: <id>` is printed to stderr. With `--json`, stdout carries `draft_id`, `job_id`, `findings`, and the same `metadata` as `margo review --json`.
+
+List drafts or show one draft's exact posting preview, and list recorded jobs:
 
 ```sh
-margo drafts
-margo drafts <draft-id>
+margo drafts [--json]
+margo drafts <draft-id> [--json]
+margo jobs [job-id] [--json]
 ```
 
 Post a draft after checking the preview:
@@ -120,17 +123,20 @@ Post a draft after checking the preview:
 margo post <draft-id>
 margo post <draft-id> --drop <finding-id>[,<finding-id>...]
 margo post <draft-id> --yes
+margo post <draft-id> --yes --json
 ```
 
-When standard input is a terminal, `margo post` asks for confirmation. When it is not a terminal, `--yes` is required. Posting refuses drafts that were already posted, drafts with no postable findings after drops, closed pull requests, and drafts whose pull request head SHA has changed. A successful post creates one GitHub review with `event` fixed to `COMMENT`: inline findings become line comments and other posted findings go into the review body.
+When standard input is a terminal, `margo post` asks for confirmation. When it is not a terminal, `--yes` is required; `--json` also requires `--yes` and prints `review_id` and `html_url`. A draft can be posted by only one process at a time. Posting refuses drafts that were already posted, drafts that are not open, drafts with no postable findings after drops, closed pull requests, and drafts whose pull request head SHA has changed; the last two mark the draft `stale`. A successful post creates one GitHub review with `event` fixed to `COMMENT`: inline findings become line comments and other posted findings go into the review body.
 
 Only `bug` and `security` findings are posted. `investigate` findings are never posted; they remain visible in the local preview as not posted.
 
-Discard a draft:
+Discard a draft (it is kept with status `discarded`):
 
 ```sh
 margo discard <draft-id>
 ```
+
+Exit codes: `0` success, with or without findings; `1` runtime failure; `2` invalid arguments or configuration; `3` refused or canceled (for example a stale or already posted draft, an aborted confirmation, or Ctrl-C).
 
 ## GitHub authentication
 

@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
 
 	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -29,6 +31,8 @@ func run(args []string) int {
 		return runPost(args[1:])
 	case "discard":
 		return runDiscard(args[1:])
+	case "jobs":
+		return runJobs(args[1:])
 	case "models":
 		return runModels(args[1:])
 	case "doctor":
@@ -49,15 +53,29 @@ func run(args []string) int {
 func usage() {
 	fmt.Fprint(os.Stderr, `Usage:
   margo review [--base REV] [--head REV] [--json|--md] [-v] [--model ID] [--effort LEVEL] [--plan survey|groups] [--timeout DURATION]
-  margo pr <owner/repo#N | PR URL> [-v] [--model ID] [--effort LEVEL] [--plan survey|groups] [--timeout DURATION]
-  margo drafts [draft ID]
-  margo post <draft ID> [--drop finding-id[,finding-id...]] [--yes]
+  margo pr <owner/repo#N | PR URL> [--json] [-v] [--model ID] [--effort LEVEL] [--plan survey|groups] [--timeout DURATION]
+  margo drafts [draft ID] [--json]
+  margo post <draft ID> [--drop finding-id[,finding-id...]] [--yes] [--json]
   margo discard <draft ID>
+  margo jobs [job ID] [--json]
   margo models [--set ID] [--repo owner/repo|path]
   margo doctor [model]
 
 With no command, margo review is implied.
 `)
+}
+
+func exitCode(err error) int {
+	if errors.Is(err, context.Canceled) {
+		return 3
+	}
+	if errors.Is(err, runner.ErrUsage) {
+		return 2
+	}
+	if errors.Is(err, runner.ErrRefused) || errors.Is(err, store.ErrDraftPosted) || errors.Is(err, store.ErrDraftBusy) || errors.Is(err, store.ErrDraftNotOpen) {
+		return 3
+	}
+	return 1
 }
 
 func interspersedFlagArgs(args []string, valueFlags map[string]bool) []string {
