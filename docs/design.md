@@ -11,16 +11,19 @@ Margo 是项目的角色，名字即取自她。角色只用于品牌与界面�
 目标：
 
 - 本地审查代码改动：默认审当前未提交改动，也可审两个提交之间的区间（`base...head`）。
-- 轮询 GitHub 上关注的 PR，发现新提交后生成审查草稿，人工确认后再以一次 review 发布，附行内评论。
-- 单个 Go 程序，CLI 与托盘共用同一个核心。
+- 轮询 GitHub 上关注的 PR，发现新提交后生成审查草稿，人工确认后再以一次 review 发布，附行内评论；再次 push 后做增量复审，在原线程里回复已解决的发现。
+- CLI 是主要入口，调用方多为 agent：本地命令一律同步执行、不依赖后台服务。后台服务 `margo serve` 负责队列与轮询；托盘 `margo-tray` 只是连接服务的可视化客户端。三者在同一个 Go 模块里，共用同一套核心包。
 - 支持三种常见模型协议（OpenAI Chat Completions、OpenAI Responses、Anthropic Messages），由用户配置；检测到本机 magpie 网关时自动接入并获取模型列表。
 
 非目标（本设计不做）：
 
 - 整仓审计（无 diff 的 full 模式）。它的切分、定位和提示词与 diff 审查完全不同，以后作为独立功能另行设计。
-- GitHub webhook、对外服务的网关模式。服务端审查直接在 GitHub Actions 里运行同一个 CLI。
+- GitHub webhook、对外服务的网关模式。`margo serve` 只监听本机回环地址，供本机的 CLI 与托盘使用；服务端审查直接在 GitHub Actions 里运行同一个 CLI。
 - 让 agent 修改代码、执行 bash 或运行测试。
 - 批准（APPROVE）或请求修改（REQUEST_CHANGES）。发布的 review 一律是 `COMMENT`。
+- 不经人工确认的自动发布。
+- 跨机器协调：不同机器（可能是不同的人）各自部署的 Margo 各自处理，不互相去重。
+- 暂不考虑：Docker 部署、团队审查请求（`requested_teams`）、以 bot 账号或 GitHub App 身份发布。目前只面向个人使用。
 
 ## 2. 总体结构
 
@@ -29,12 +32,19 @@ Margo 是项目的角色，名字即取自她。角色只用于品牌与界面�
 未提交改动 / 区间 / PR   -->   ReviewInput  -->  分组 -> 审查 -> 定位 -> 去重  -->  终端 / JSON / Markdown / GitHub 草稿
 ```
 
-触发方式只有两种：CLI 直接调用；`watch`（托盘后台或无界面）轮询到新提交后调用。两者调用的是同一个 `review.Run`。
+触发方式有三种，最终都通过 `internal/runner` 调用同一个 `review.Run`：
+
+1. 本地命令：`margo review`、`margo pr` 等在当前进程内同步执行，不经过服务，服务是否运行都不影响结果。
+2. 显式入队：`margo pr --queue`，或直接调用服务 API，由服务执行。
+3. 轮询：服务轮询到新提交后自动入队。
+
+优先级依次为本地命令、显式入队、轮询（规则见 11.3）。
 
 目录：
 
 ```
-cmd/margo/          CLI 入口，标准库 flag 实现子命令
+cmd/margo/          CLI 入口，标准库 flag 实现子命令；包括无界面的 margo serve
+cmd/margo-tray/     托盘与原生 UI（MyGo），服务 API 的客户端
 cmd/margo-eval/     评测入口
 internal/source/    从 git 构造 ReviewInput（worktree / range / pr）
 internal/diff/      解析 unified diff，得到文件、hunk 与可评论行集合
@@ -45,14 +55,19 @@ internal/tools/     只读工具
 internal/review/    流水线编排
 internal/finding/   Finding 类型、指纹、合并
 internal/sink/      终端、JSON、Markdown 输出
-internal/gh/        GitHub API：PR 列表、拉取 refs、发布 review
-internal/store/     配置、草稿与轮询状态
-internal/tray/      MyGo 托盘（第三阶段）
+internal/gh/        GitHub API：PR 列表、拉取 refs、发布 review、读取与回复评论线程
+internal/store/     配置；SQLite 中的草稿、任务、轮询状态与 PR 发现记录
+internal/runner/    一次完整的 PR 审查、复查与发布流程，CLI 与服务共用，只返回结果和错误、不打印
+internal/service/   服务：任务队列、worker、轮询调度、限额
+internal/api/       服务的本机 HTTP API 与 Go 客户端
+internal/tray/      托盘的视图与状态（第四阶段），可脱离窗口测试
 prompts/            提示词，go:embed 打包
 eval/cases/         评测用例
 ```
 
-依赖：git 和 GitHub 操作分别调用本机 `git` 与 HTTP API。合适的成熟第三方库直接使用，不重复实现；许可证须为 MIT、BSD、Apache-2.0 等宽松许可证，不使用 GPL 系，以保持与 SATA 兼容；固定的版本至少发布满 7 天。已使用的依赖：`github.com/kaptinlin/jsonrepair`（7.6 的 JSON 修复）。第三阶段加入 `github.com/egoist/mygo`。
+两个可执行文件按是否有 GUI 划分：`margo` 是 console 子系统，agent 能拿到 stdout 和退出码，也能在 CI 和无界面环境运行；`margo-tray` 用 `-H windowsgui` 构建，开机启动时不弹出控制台窗口，MyGo 及其依赖只进入这个可执行文件。两者不拆成独立模块，避免把 `internal/` 下的包变成公开 API。
+
+依赖：git 和 GitHub 操作分别调用本机 `git` 与 HTTP API。合适的成熟第三方库直接使用，不重复实现；许可证须为 MIT、BSD、Apache-2.0 等宽松许可证，不使用 GPL 系，以保持与 SATA 兼容；固定的版本至少发布满 7 天。已使用的依赖：`github.com/kaptinlin/jsonrepair`（7.6 的 JSON 修复）。第三阶段加入 `modernc.org/sqlite`（BSD-3，纯 Go，无 cgo）和 `github.com/gofrs/flock`（BSD-3，服务单实例锁）；第四阶段 `margo-tray` 加入 `github.com/egoist/mygo`（MIT）。
 
 ## 3. 核心数据
 
@@ -67,7 +82,10 @@ type ReviewInput struct {
 	Head    string   // head 提交 SHA；ModeWorktree 下为空，表示工作区
 	Diff    *diff.Set
 	PR      *PRRef   // 仅 ModePR：owner、repo、number、title、body、作者
-	Prior   []finding.Finding // 增量复审时上一轮仍未关闭的发现
+	Prior   []finding.Finding // 增量复审时已发布、仍未关闭的发现（见 7.5）
+	Since   string   // 增量复审时上次已发布 review 的 head SHA；为空表示全量
+	RulesBase string // 规则文件取自的提交；始终是 PR 的 merge-base，增量时也不取 Since（见 7.5）
+	Anchor  *diff.Set // 定位用的 diff；增量时为整个 PR 的 diff（merge-base..head），否则与 Diff 相同
 }
 
 type Kind string     // reviewer 只能提交 "bug" | "security"；"investigate" 仅为兼容旧草稿保留
@@ -107,7 +125,7 @@ type Finding struct {
 
 - `--base A --head B`，`--head` 默认为 `HEAD`。两者先解析成 SHA。
 - Base 取 `git merge-base A B`，diff 为 `git diff <merge-base> B`，与 GitHub PR 页面一致。
-- 区间模式只审已提交内容。为避免工作区的未提交改动混入，总是为 head 创建临时 worktree：`git worktree add --detach <cache>/worktrees/<sha> B`。审查结束后移除；若进程异常退出，下次启动时用 `git worktree prune` 和缓存目录清理残留。
+- 区间模式只审已提交内容。为避免工作区的未提交改动混入，总是为 head 创建临时 worktree：`git worktree add --detach <cache>/worktrees/<sha 前 12 位>-<纳秒时间戳> B`。路径中带时间戳，CLI 与服务同时审查同一个提交时不会冲突。审查结束后移除；若进程异常退出，下次启动时用 `git worktree prune` 和缓存目录清理残留。
 
 ### 4.3 PR
 
@@ -119,6 +137,15 @@ type Finding struct {
 
 - 排除二进制文件、`.gitattributes` 中标记为 `linguist-generated` 的文件（通过 `git check-attr`），以及常见 lockfile。被排除的文件只出现在文件列表里，不进入审查。
 - 单文件新增行数和整次审查的总行数设上限，超出时在输出中明确列出“未审查的文件”，不静默截断。
+
+### 4.5 git 调用加固
+
+PR head 是不可信内容，自动轮询时任何人开的 PR 都可能被检出。Margo 发起的所有 git 调用（`internal/source` 与 `internal/tools`）统一加：
+
+- `-c core.hooksPath=<缓存目录下的空目录>`：不运行任何 hook。2026-12-01 在本机 git 2.46 上实测：`git worktree add` 会运行 `post-checkout`，工作目录是新建的 PR worktree；相对路径的 `core.hooksPath` 按发起命令的主工作区解析，所以 PR 自带的 hook 不会被执行，但用户自己的 hook 会在 PR 代码里运行（例如在 `post-checkout` 中执行 `npm install`，就会运行 PR 中 `package.json` 的脚本）。
+- 环境变量 `GIT_LFS_SKIP_SMUDGE=1`：检出时不下载 LFS 对象；LFS 文件按二进制排除，不进入审查。
+
+filter、diff 和 merge driver 只能来自本地 git 配置，PR 内容无法定义命令，不另做处理。回归测试覆盖上面的实测场景。
 
 ## 5. diff 解析与分组
 
@@ -163,7 +190,7 @@ Gemini 协议暂不实现：Google 目前的政策不允许外部接入。适配
 }
 ```
 
-密钥只从环境变量读取（`api_key_env`），配置文件里不存明文；第三阶段托盘改用系统密钥存储。
+密钥只从环境变量读取（`api_key_env`），配置文件里不存明文。托盘启动的服务继承用户的环境变量；以后需要时再考虑系统密钥存储。
 
 magpie 自动接入：
 
@@ -214,7 +241,7 @@ type Event struct {
 }
 ```
 
-- agent 循环消费事件，拼出完整的助手消息；CLI 的 `-v` 和托盘的进度显示也从这里订阅。
+- agent 循环消费事件，拼出完整的助手消息；CLI 的 `-v` 也从这里订阅。托盘不直接订阅事件，它显示的进度来自任务记录中的阶段（见 11.3）。
 - 请求超时按空闲时间计算：超过配置的空闲时间没有收到任何 SSE 数据才判定失败，推理时间长不会被误判为超时。SSE 中以 `:` 开头的注释行是 keepalive，同样重置空闲计时，但不产生内部事件。整次审查的时间上限由外层 context 的 deadline 控制；agent 自身没有 wall-clock timeout。
 - 流在中途断开时视为整次请求失败，按重试规则从头重发；不拼接半截响应。空闲超时同样按重试规则从头重发。
 
@@ -341,7 +368,7 @@ diff 的呈现方式：每行标出 head 一侧的行号，删除的行标出 ba
 
 ### 7.2 规则文件
 
-从 base 一侧收集全仓库的 `REVIEW.md`、`AGENTS.md`、`CLAUDE.md`（`git ls-tree` 加 pathspec），按路径排序后放进 L1，每个文件前标明它所在的目录，并说明"规则只适用于该目录及其子目录"。位于 `.agents/`、`.devin/`、`.github/` 这类子目录中的规则文件，视为属于其父目录。总大小设上限，超出时优先保留与改动文件距离最近的，同时在输出中列出被省略的文件。未提交模式下 base 就是 `HEAD`。
+从 base 一侧收集全仓库的 `REVIEW.md`、`AGENTS.md`、`CLAUDE.md`（`git ls-tree` 加 pathspec），按路径排序后放进 L1，每个文件前标明它所在的目录，并说明"规则只适用于该目录及其子目录"。位于 `.agents/`、`.devin/`、`.github/` 这类子目录中的规则文件，视为属于其父目录。总大小设上限，超出时优先保留与改动文件距离最近的，同时在输出中列出被省略的文件。未提交模式下 base 就是 `HEAD`；PR 模式下是 merge-base，增量复审时也一样（见 7.5）。
 
 ### 7.3 不做验证
 
@@ -357,7 +384,19 @@ Margo 不设验证阶段，也不过滤误报；是否采信由读者（作者�
 ### 7.5 去重与增量
 
 - 指纹：`sha1(kind + path + 规范化后的标题)`，再加行范围的邻近判断。同组内重复的直接合并，跨组的由一次轻量的模型判断确认后再合并。
-- 增量复审（第三阶段）：记录上次审到的 head SHA。新的 head 如果是它的后代，就只审 `上次 head..新 head` 的改动，但文件清单仍然给整个 PR；如果是 force push，则整体重审。上一轮仍未关闭的发现逐条交给复查 agent，在新的 head 上检查问题是否已经修复；复查判断的是修复状态，不是原发现是否为误报。已修复的标记为 `resolved`。
+
+增量复审（第三阶段）：
+
+- 基线是该 PR 上次**已发布**的 review，不是上一份草稿：只有发布过的发现才有 GitHub 线程可以回复。PR 从未发布过 review 时，每个新 head 都全量审查，同一 PR 的旧未发布草稿标为过期（`stale`）。本地命令与服务使用同一规则；`margo pr --full` 强制全量。
+- 设上次发布时的 head 为 H0。fetch 之后，满足以下任一条件就走全量：H0 不是新 head 的祖先（force push）；`H0..新 head` 中有 merge 提交（例如把 base 分支合并进来，否则 `git diff H0 新head` 会混进 base 分支的改动）；PR 的 base 分支变了。
+- 增量时 `Diff` 为 `git diff H0 新head`，放进 L2；文件清单仍然给整个 PR。`read_base_file` 读的是 H0 一侧。
+- **规则文件仍取 PR 的 merge-base（`RulesBase`），不取 H0。** H0 属于 PR 自己的内容，取 H0 等于允许 PR 用早先的提交修改 `AGENTS.md` 来影响后续审查，违反 7.0 第 3 条。
+- **定位按整个 PR 的 diff（`Anchor`，merge-base..新 head）计算可评论行。** GitHub 只允许评论落在 PR 整体 diff 中的行；增量 diff 的上下文行不一定在其中。
+- 未关闭的发现：该 PR 已发布、状态不是 `resolved` 或 `dismissed` 的全部发现（跨多轮累积，记在 11.2 的 `pr_findings` 表中）。它们作为 `Prior` 一起交给**一个**复查 agent，不逐条各开一个。复查 agent 从调研 A 分叉（按文件分组的流水线中直接从 L0 到 L2 开始），任务模板 `prompts/task-recheck.md` 只出现在 L3，遵守 7.0 第 1 条。
+- 复查判断的是问题在新 head 上是否已修复，不判断原发现是否为误报。输出 `{"rechecks": [{"id", "status": "resolved" | "open" | "unclear", "note"}]}`；漏掉的 ID 按 `unclear` 处理。
+- 复查 agent 同时拿到每条发现的 GitHub 线程回复（最多 5 条，每条截断到 2000 字符），作为 L3 中的不可信材料：作者可能在线程里说明了理由或修复方式。
+- 新发现中与 `open`、`unclear` 或 `dismissed` 的旧发现指纹相同的，不再报告。`margo post --drop` 丢掉的发现记为 `dismissed`，以后不再报。
+- 发布：新发现照常作为一次 `COMMENT` review 发布；复查为 `resolved` 的发现，用 `POST /repos/{o}/{r}/pulls/{n}/comments/{comment_id}/replies` 在原线程回复"已在 <sha7> 解决"，附复查说明；原本不是行内评论的，写进本次 review 的 body。线程已被人手动 resolve 的不再回复（resolve 状态通过 GraphQL `reviewThreads.isResolved` 只读查询）。Margo 不调用 resolve。
 
 ### 7.6 先调研、再分叉审查
 
@@ -470,11 +509,13 @@ reviewer 只能提交 `bug` 和 `security`；`investigate` 不再出现在模型
 
 ### 9.2 GitHub 草稿与发布（第二阶段）
 
-- `margo pr` 只生成草稿，存进缓存目录 `drafts/<id>.json`，不会直接发布。草稿记录 PR 坐标、标题、URL、merge-base、head SHA、模型、推理强度、语言、发现、未审查文件和日志目录。
-- `margo post <草稿 ID>` 才调用 `POST /repos/{o}/{r}/pulls/{n}/reviews`：`event` 固定为 `COMMENT`，`commit_id` 用审查时的 head SHA，总结写在 body，`Inline` 的发现作为 `comments`。终端交互环境下先打印完整预览并询问确认；非终端环境必须显式传 `--yes`。
+- `margo pr` 只生成草稿，不会直接发布。草稿记录 PR 坐标、标题、URL、merge-base、head SHA、模型、推理强度、语言、发现、未审查文件和日志目录；增量复审的草稿另记基线 head（`Since`）和复查结果。第三阶段起草稿存进 SQLite（见 11.2），首次打开数据库时一次性导入旧的 `drafts/*.json`，导入后把该目录改名为 `drafts.migrated`。
+- 草稿状态：`open`（待发布）、`posted`、`discarded`、`stale`（同一 PR 有了更新的草稿、PR head 已变化或 PR 已关闭）。
+- `margo post <草稿 ID>` 才调用 `POST /repos/{o}/{r}/pulls/{n}/reviews`：`event` 固定为 `COMMENT`，`commit_id` 用审查时的 head SHA，总结写在 body，`Inline` 的发现作为 `comments`。终端交互环境下先打印完整预览并询问确认；非终端环境必须显式传 `--yes`。托盘发布同样先显示完整预览、再确认。
+- 发布前先原子地领取草稿：`UPDATE drafts SET posting = 1 WHERE id = ? AND status = 'open' AND posting = 0`，影响 1 行才继续，结束后清除。CLI 与托盘同时发布同一草稿时只有一方成功。
 - 只发布 `bug` 和 `security`；旧草稿中的 `investigate` 不发布。
-- 每条评论开头放隐藏元数据 `<!-- margo {"id":"...","kind":"..."} -->`，增量复审时用它找回线程，在原线程里回复“已解决”。
-- 发布前重新读取 PR：已经发布、没有可发布发现、PR 不处于 open、或 PR head 已经变化时拒绝发布；head 变化提示草稿已过期，需要重新生成。GitHub 返回错误时原样报告，不改写内容后自动重试。
+- 每条评论开头放隐藏元数据 `<!-- margo {"id":"...","kind":"..."} -->`。发布成功后读回该 review 的评论（`GET /repos/{o}/{r}/pulls/{n}/reviews/{review_id}/comments`），解析元数据，把发现 ID 与 comment ID 的对应关系写进 `pr_findings`，增量复审时用它回复原线程（见 7.5）。
+- 发布前重新读取 PR：已经发布、没有可发布内容（新发现和"已解决"回复都没有）、PR 不处于 open、或 PR head 已经变化时拒绝发布；head 变化提示草稿已过期，需要重新生成。GitHub 返回错误时原样报告，不改写内容后自动重试。
 - GitHub token 依次从 `GH_TOKEN`、`GITHUB_TOKEN`、`gh auth token` 获取；`margo pr` 用它读取 PR 元数据，`margo post` 用它发布 review。token 只在 `internal/gh` 内使用，不会进入任何提示词、草稿、日志或工具输出。
 
 ## 10. CLI 与配置
@@ -482,18 +523,40 @@ reviewer 只能提交 `bug` 和 `security`；`investigate` 不再出现在模型
 ```
 margo                          等同 margo review
 margo review [--base REV] [--head REV] [--json | --md] [-v] [--model ID] [--effort LEVEL] [--plan survey|groups] [--timeout DURATION]
-margo pr <owner/repo#N | PR URL> [-v] [--model ID] [--effort LEVEL] [--plan survey|groups] [--timeout DURATION]
-margo drafts [草稿 ID]          列出草稿，或查看单个草稿的完整发布预览
-margo post <草稿 ID> [--drop finding-id[,finding-id...]] [--yes]
+margo pr <owner/repo#N | PR URL> [--json] [--full] [--queue] [-v] [--model ID] [--effort LEVEL] [--plan survey|groups] [--timeout DURATION]
+margo drafts [草稿 ID] [--json] 列出草稿，或查看单个草稿的完整发布预览
+margo post <草稿 ID> [--drop finding-id[,finding-id...]] [--yes] [--json]
 margo discard <草稿 ID>        丢弃草稿
-margo watch                    无界面轮询（第三阶段）
-margo tray                     托盘（第三阶段）
+margo serve                    后台服务：队列、轮询与本机 API（第三阶段）
+margo jobs [任务 ID] [--json]   列出任务，或查看单个任务（第三阶段）
+margo jobs wait <任务 ID>      阻塞到任务结束，退出码反映结果
+margo jobs retry <任务 ID>     重试处于 error 的任务
+margo jobs discard <任务 ID>   丢弃任务及其未发布草稿
 margo models [--set ID] [--repo owner/repo|path]
                                列出可用模型；交互或用 --set 设定全局或仓库模型
 margo doctor [模型]            检测各协议的 system 送达、流式工具调用与缓存，确定协议
+margo-tray                     托盘与原生 UI（第四阶段），单独的可执行文件
 ```
 
 `--base` 和 `--head` 都不给时，审未提交改动；给了任何一个，就进入区间模式，只审已提交内容。
+
+本地命令一律在当前进程内同步执行，不经过服务：
+
+- `margo pr` 不带 `--queue` 时直接审查并保存草稿。它在 `jobs` 表登记一行 `kind = direct`，写入阶段、结果和日志路径，所以服务与托盘能看到它；登记不依赖服务是否运行。
+- `margo pr --queue` 通过 API 把任务交给服务，立即返回任务 ID；服务没有运行时报错退出，不偷偷写库。之后用 `margo jobs wait` 等待结果。
+- `margo review` 审本地改动，只能在本进程执行，不登记任务。
+- `margo jobs`、`drafts`、`post`、`discard` 直接读写本机 SQLite，不需要服务。
+
+`--json` 输出供 agent 使用：`margo pr --json` 输出草稿 ID、任务 ID、发现、复查结果和元数据，字段与 `margo review --json` 一致；`--queue --json` 只输出任务 ID。
+
+退出码：
+
+| 码 | 含义 |
+|---|---|
+| 0 | 成功，无论有没有发现 |
+| 1 | 运行失败：模型、git、GitHub 出错，或任务以 `error` 结束 |
+| 2 | 参数或配置错误 |
+| 3 | 被拒绝或已取消：发布被拒（草稿过期、已发布、PR 已关闭、没有可发布内容），任务被取消或丢弃 |
 
 配置文件位于 `os.UserConfigDir()/margo/config.json`：
 
@@ -512,22 +575,137 @@ margo doctor [模型]            检测各协议的 system 送达、流式工具
   "repos": [
     { "name": "klarkxy/dsh-editor", "path": "H:\\Code\\dsh-editor", "watch": true, "model": "klarkxy/swe-2.1", "effort": "low" }
   ],
-  "watch": { "interval": "2m", "who": "mine" }
+  "people": [
+    { "login": "someone", "model": "klarkxy/glm-5.3-flash", "effort": "low" }
+  ],
+  "watch": {
+    "interval": "2m",
+    "who": "mine",
+    "authors": ["OWNER", "MEMBER", "COLLABORATOR"],
+    "debounce": "3m",
+    "max_jobs": 1,
+    "job_timeout": "45m",
+    "limits": { "per_hour": 3, "per_day": 20 }
+  },
+  "logs": { "keep_days": 14 }
 }
 ```
 
-选择规则：`model` 依次取 `--model`、`repos[]` 条目的 `model`、顶层 `model`；`effort` 依次取 `--effort`、`repos[]` 条目的 `effort`、`models[model].effort`、顶层 `effort`；`idle_timeout` 依次取 `models[model].idle_timeout`、顶层 `idle_timeout`、默认 2 分钟；`timeout` 依次取 `--timeout`、顶层 `timeout`、默认无上限。`models` 的键使用最终选中模型的写法，无论它来自 flag、仓库条目还是顶层配置。运行前 stderr 打印 `model: <id> (<source>)`，source 是 `flag`、`repo <name-or-path>` 或 `config`。
+`people` 按 PR 作者的 GitHub 登录名匹配（大小写不敏感），只在 PR 审查中生效。`watch` 与 `logs` 各字段见第 11 节；表中的值就是默认值。
+
+选择规则：`model` 依次取 `--model`、`repos[]` 条目的 `model`、`people[]` 中 PR 作者条目的 `model`、顶层 `model`，仓库级与人员级都有时仓库级优先；`effort` 依次取 `--effort`、`repos[]` 条目的 `effort`、`people[]` 条目的 `effort`、`models[model].effort`、顶层 `effort`；`idle_timeout` 依次取 `models[model].idle_timeout`、顶层 `idle_timeout`、默认 2 分钟；`timeout` 依次取 `--timeout`、顶层 `timeout`、默认无上限。`models` 的键使用最终选中模型的写法，无论它来自 flag、仓库条目还是顶层配置。运行前 stderr 打印 `model: <id> (<source>)`，source 是 `flag`、`repo <name-or-path>`、`person <login>` 或 `config`。服务执行任务时在任务开始的那一刻按同一规则解析，并把结果记进任务记录。
 
 `margo pr` 先在 `repos` 中查找 `name` 等于 `owner/repo`（大小写不敏感）的条目并使用其 `path`；找不到时检查当前目录的 git remotes，若其中一个匹配该 GitHub 仓库就把当前目录作为 clone。两者都不匹配时报错，要求把仓库加入 config.json 的 `repos`。确定目录后，使用该目录中第一个匹配该仓库的 remote 拉取 PR ref。`margo review` 先取当前仓库的 git top-level，优先匹配 `repos[].path`；没有路径匹配时，再用仓库的 git remotes 匹配 `repos[].name`。仓库本身不保存 Margo 运行设置；remote 和路径只用于在 config.json 中找到对应条目，绝不从被审查仓库读取模型、推理强度或超时设置。
 
-缓存目录 `os.UserCacheDir()/margo/` 下放 `worktrees/`、`drafts/`、`state/` 和 `logs/`。
+缓存目录 `os.UserCacheDir()/margo/` 下放 `worktrees/`、`state/` 和 `logs/`。`state/` 中有 SQLite 数据库 `margo.db`、服务锁 `serve.lock`、服务连接信息 `serve.json`（见 11.5）、空的 `nohooks/` 目录（见 4.5），以及 `doctor.json`。第二阶段的 `drafts/` 导入后改名为 `drafts.migrated`。
 
-## 11. 轮询（第三阶段）
+## 11. 服务、队列与轮询（第三阶段）
 
-- 对每个 `watch` 为真的仓库，请求 `GET /repos/{o}/{r}/pulls?state=open`，并带上 ETag；返回 304 时不计入速率限制。
-- `who` 可取 `mine`（我创建的）、`requested`（请求我审查的）、`all`，默认 `mine`。草稿状态的 PR 跳过。
-- 发现新的 head SHA，就加入审查队列；生成草稿后发系统通知；用户在托盘里查看、删除个别发现，再点发布。
-- 只允许运行一个实例；托盘和 `watch` 共用同一份状态。
+### 11.1 进程与边界
+
+```
+margo（CLI，本地同步执行）──┐
+                             ├── state/margo.db（SQLite，WAL）
+margo serve（服务）─────────┘        ▲
+  ├─ 轮询 GitHub -> 入队              │
+  ├─ worker -> internal/runner        │
+  └─ 本机 HTTP API <── margo-tray（只通过 API 访问）
+                   <── margo pr --queue
+```
+
+- 同一台机器上，CLI 和服务共用同一个 SQLite 数据库（WAL 模式，`busy_timeout` 5 秒）：CLI 直接执行时写入自己的任务记录和草稿，服务读得到，托盘通过服务就能看到。
+- 只运行一个服务：启动时对 `state/serve.lock` 加锁（`gofrs/flock`，进程崩溃时由操作系统释放），拿不到锁就报错退出。
+- 托盘不直接打开数据库，所有读写都走 API；托盘和服务之间只有一个边界，以后服务换到别处运行也不用改托盘。
+- 数据库有 `schema_version` 表，只向前迁移。CLI 或服务打开的数据库版本比自己支持的新时，拒绝写入，并提示升级对应的程序。
+
+### 11.2 存储
+
+| 表 | 内容 |
+|---|---|
+| `drafts` | 9.2 中草稿的全部字段，以及 `status`、`posting`、`since`、`rechecks` |
+| `pr_findings` | `repo, number, finding_id, finding`（JSON）、`status`（`open` / `resolved` / `unclear` / `dismissed`）、`comment_id`、`posted_draft_id`、`last_checked_head`。增量复审的 `Prior` 和线程回复都依据这张表 |
+| `pulls` | 轮询看到的 PR：`repo, number, author, author_association, head_sha, head_seen_at, draft, tracked, eligible, state` |
+| `etags` | `repo, page, etag` |
+| `jobs` | `id, kind`（`direct` / `queued` / `watch`）`, repo, number, head_sha, status, stage, attempts, not_before, cancel_requested, pid, heartbeat_at, model, model_source, error, draft_id, log_dir`，以及创建、开始、结束时间 |
+
+`jobs` 在 `(repo, number)` 上建部分唯一索引，只覆盖 `kind` 不是 `direct`、且 `status` 为 `queued` 或 `running` 的行，所以每个 PR 同时最多只有一个服务任务。直接执行不受这个索引约束，见 11.3。
+
+### 11.3 任务
+
+状态：`queued`、`running`、`done`、`error`、`canceled`、`discarded`。`stage` 记录当前阶段（准备、调研、规划、方向 k/N、复查、保存），由 runner 的进度回调写入，CLI 和托盘据此显示进度。
+
+优先级与抢占：
+
+- 直接执行（`kind = direct`）最优先，不占 `max_jobs` 名额，也不计入限额。开始时，同一 PR 排队中的任务直接取消；正在运行的服务任务设 `cancel_requested = 1`，服务每隔几秒扫表，看到后取消其 context。服务永远不取消直接执行的任务。
+- 直接执行每 30 秒更新 `heartbeat_at`；服务发现 `running` 的直接任务心跳超过 2 分钟没更新，就把它标为 `error`（"进程已退出"）。
+- 显式入队（`queued`）和轮询入队（`watch`）由服务的 worker 执行，同时最多 `max_jobs` 个，显式入队排在前面。每个任务的 context 带 `job_timeout`，避免卡住整个队列。
+
+新 push：
+
+- 同一 PR 出现新 head 时，排队中的任务改成新 head；正在运行的任务取消，再按新 head 重新排队（轮询入队的还要等防抖期，见 11.4）。
+- 该 PR 处于 `error` 的任务和它产生的未发布草稿一并标为 `discarded`，新 head 照常自动入队，不需要人先处理旧错误。
+- 轮询入队前检查：同一 head 已经有 `open` 或 `posted` 状态的草稿，或者正在被直接执行，就不再入队，服务重启后也就不会重复审查。显式入队和直接执行是人或 agent 明确要求的，不做这项检查，包括托盘里的"重跑"。
+
+失败与重试：
+
+- 暂时性错误：网络错误、GitHub 或模型返回 429 和 5xx（模型请求先经过 6.1 自己的重试），以及模型流空闲超时。任务等待一段时间后重试，间隔依次为 1、2、4 分钟，最多 3 次，仍然失败就进入 `error`。
+- 其他错误（配置错误、git 错误、模型输出始终不合法、GitHub 401 或 404 等）直接进入 `error`。
+- `error` 需要人来处理：在托盘里，或用 `margo jobs retry` / `margo jobs discard`。托盘提供"全部重试"。处于 `error` 的任务不阻塞其他 PR 入队和执行。
+- 服务启动时，上次遗留的 `running` 服务任务重新排队，`attempts` 不变。
+
+限额：
+
+- 按 PR 数量计，不按 token：`limits.per_hour` 和 `limits.per_day` 是全局的滑动窗口，只统计轮询入队的任务。显式入队和直接执行不受限制，但显式入队仍然受 `max_jobs` 约束。
+- 超额的任务留在队列中，设 `not_before` 为窗口重新空出的时间，不丢弃。
+
+### 11.4 轮询
+
+- 每隔 `interval`，对每个 `watch` 为真的仓库请求 `GET /repos/{o}/{r}/pulls?state=open&per_page=100`，按 `Link` 翻页，每页带 `If-None-Match`；返回 304 时不计入速率限制。遵守 `X-RateLimit-Remaining`、`X-RateLimit-Reset` 与 `Retry-After`，在剩余配额接近零时推迟到重置时间。每轮开始前重新读取 `config.json`（按修改时间判断）。
+- 启动时用 `GET /user` 取当前用户的登录名，供 `who` 判断使用。
+- `who`：`mine`（作者是自己）、`requested`（自己在 `requested_reviewers` 中）、`all`。**PR 一旦符合条件，就设 `tracked = 1`，一直跟踪到关闭**：用户的 token 发布 review 后，GitHub 会把用户从 `requested_reviewers` 中移除，不这样做的话之后的 push 就检测不到了。
+- 草稿状态的 PR 跳过。`author_association` 不在 `authors` 列表中的 PR 不自动入队（`eligible = 0`），只在托盘中列出，由人手动触发。
+- 防抖：head 变化时记下 `head_seen_at`，head 稳定满 `debounce` 后才入队，避免作者连续 push 时每个提交都审一遍。
+- PR 关闭或合并时，取消它的任务，未发布草稿标为 `stale`，删除 `refs/margo/pull/<n>/head`。
+- 遇到 401 时重新获取一次 token（9.2 的顺序），仍然失败就按 11.3 处理。
+- 电脑唤醒或网络恢复后立即轮询一次；断网期间按 `interval` 继续尝试，同类错误只记一条日志。
+
+### 11.5 本机 API
+
+- 默认监听 `127.0.0.1` 上的随机端口。启动后把 `{addr, pid, version, token}` 写进 `state/serve.json`（权限 0600），客户端从这个文件发现服务；服务退出时删除该文件。
+- 每个请求必须带 `Authorization: Bearer <token>`，`Host` 必须是 `127.0.0.1:<port>` 或 `localhost:<port>`，防止 DNS rebinding。
+- 接口：
+
+| 方法与路径 | 作用 |
+|---|---|
+| `GET /api/status` | 版本、schema 版本、轮询是否暂停、各状态任务数、限额使用情况 |
+| `GET /api/jobs`、`GET /api/jobs/{id}` | 任务列表与详情，包括直接执行的任务 |
+| `POST /api/jobs` | 入队：`{"pr": "owner/repo#N", "model"?, "effort"?, "full"?}` |
+| `POST /api/jobs/{id}/retry`、`POST /api/jobs/{id}/discard` | 处理 `error` 任务 |
+| `GET /api/pulls` | 跟踪中的 PR，包括不满足 `authors` 条件、等待手动触发的 |
+| `GET /api/drafts`、`GET /api/drafts/{id}` | 草稿与完整发布预览 |
+| `POST /api/drafts/{id}/post` | 发布：`{"drop": [...], "confirm": true}`，`confirm` 必须为真 |
+| `POST /api/drafts/{id}/discard` | 丢弃草稿 |
+| `POST /api/watch/pause`、`POST /api/watch/resume` | 暂停与恢复轮询 |
+
+- API 只调用 runner 和 store，不包含审查逻辑。错误按 HTTP 状态码返回，正文为 `{"error": "..."}`。
+
+### 11.6 维护
+
+定时任务只有轮询，不另设调度器。以下清理在服务启动时和每个任务结束后执行，CLI 运行时也会顺带执行前两项：
+
+- `git worktree prune` 并清理 `worktrees/` 中的残留（现有逻辑）。
+- 删除已关闭 PR 的 `refs/margo/pull/<n>/head`。
+- `logs/` 只保留最近 `logs.keep_days` 天。日志里有代码和提示词，这同时也是隐私方面的考虑。
+- 已关闭 PR 的未发布草稿标为 `stale`；记录保留，不删除。
+
+### 11.7 托盘（第四阶段）
+
+- `margo-tray` 是单独的可执行文件，用 MyGo 的原生 UI（package `ui`，GPU 绘制，不需要 WebView），通过 11.5 的 API 访问服务。
+- 启动时，如果服务没有运行，就启动同目录或 `PATH` 中的 `margo serve`（独立进程，托盘退出后服务继续运行）。用 `App.RequestSingleInstanceLock` 保证只有一个托盘，再次启动时把已有的窗口调到前台。
+- 托盘图标显示状态（空闲、审查中、有待发布、有错误）。菜单包括：打开 Margo、暂停或恢复轮询、开机启动（`App.SetOpenAtLogin`）、退出托盘。
+- 通知使用角色口吻，如"Margo 对 #19 有 3 条意见"；点击打开对应草稿。任务进入 `error` 时也发通知。
+- 窗口左侧是仓库和 PR 列表（包括等待手动触发的），右侧是详情：任务与进度、草稿中的各条发现（可逐条丢弃，展开后查看证据、例子和修复方向）、复查结果；操作有发布（先显示完整预览再确认）、丢弃、重跑、手动触发。重跑和手动触发都是向队列插入一条任务。
+- 托盘不包含任何触发或审查逻辑。
 
 ## 12. 评测
 
@@ -539,16 +717,31 @@ margo doctor [模型]            检测各协议的 system 送达、流式工具
 - 指标：召回（命中了几条预期发现）和精度（其余发现中有几条成立，人工标注）。每次运行都记录模型、推理强度、token 用量、缓存命中率和耗时。
 - 开发、自检和评测默认使用 magpie 上的廉价模型：`klarkxy/deepseek-v4.1-flash`、`klarkxy/glm-5.3-flash`、`minimax-code/MiniMax-M3.1-Flash`（Anthropic 协议）、`klarkxy/swe-2.1`、`klarkxy/grok-4.6`。截至 2026-12-01，magpie 中没有 Haiku。贵的模型只在需要对比上限时手动指定。
 - 后续用例从实际使用中积累：发现有误报或漏报的 PR，就补进用例集。
+- 增量复审另需评测用例：同一 PR 的两个 head，加上第一轮已发布的发现，预期哪些应判为 `resolved`。
+
+### 12.1 GitHub 相关测试
+
+- 单元测试只用 httptest 模拟 GitHub，不访问真实 GitHub。服务的端到端测试同样可以用 httptest 搭一套完整的假 GitHub（PR 列表、新 head、发布、评论读回、线程回复），`gh.Client.BaseURL` 指向它。
+- 与时间有关的逻辑（防抖、退避、限额窗口、心跳）注入时钟，测试不依赖真实时间。
+- 真实 GitHub 的端到端测试只在设置了 `MARGO_E2E_REPO=klarkxy/dot-test` 时运行，只针对这个测试仓库。在这种模式下，`internal/gh` 遇到发往其他仓库的写请求一律直接报错。流程：
+  1. 开测试分支和 PR；
+  2. 审查并发布；
+  3. 再 push 一次修复，做增量复审，检查原线程里出现"已解决"的回复；
+  4. 关闭 PR，删除分支。
+- 测试使用 4.5 的 git 加固，并只用廉价模型。
 
 ## 13. 分阶段与完成标准
 
-当前状态：第一阶段和第二阶段的代码已经实现；第三阶段尚未实现。第二阶段的真实 GitHub 发布没有在开发或测试中执行，写入路径由 httptest 覆盖；是否达到“在测试仓库发布一次”的验收标准取决于一次显式的人工发布。
+当前状态：第一阶段和第二阶段的代码已经实现；第三、四阶段尚未实现。第二阶段的真实 GitHub 发布没有在开发或测试中执行，写入路径由 httptest 覆盖；"在测试仓库发布一次"的验收标准由 12.1 的 dot-test 端到端测试完成。
+
+第三阶段的实施顺序：4.5 的 git 加固（与自动化无关，最先做）；抽出 `internal/runner`，store 改用 SQLite 并导入旧草稿，原子领取发布，CLI 的 `--json` 和退出码，直接执行登记任务；`internal/gh` 的 PR 列表（ETag、翻页、限流）、`GET /user`、评论读回、线程回复与 resolve 状态查询；服务、队列、轮询、限额与 API；最后是增量复审。
 
 | 阶段 | 内容 | 完成标准 |
 |---|---|---|
 | 1 | 未提交模式、区间模式、三种流式协议适配器、magpie 自动接入与 `margo doctor`、agent 循环、只读工具、按 7.0 组装提示词、审查 + 定位 + 去重、本地输出、评测 | PR #19 用例能完整跑完，给出召回、精度和缓存命中率；单元测试覆盖 diff 解析、路径限制、行号定位、循环的终止与上限逻辑、各适配器的请求与响应转换，以及"同一次审查中各 agent 的 L0 到 L2 逐字节相同" |
 | 2 | `margo pr`、草稿、`margo post` | 在测试仓库的 PR 上发布一次 review，行内评论全部挂在正确的行上 |
-| 3 | `watch`、增量复审、MyGo 托盘 | 托盘能检测到新提交、生成草稿并发通知，确认后发布；再次 push 后能正确识别已解决的发现 |
+| 3 | git 加固、SQLite 存储、`internal/runner`、`margo serve`（队列、轮询、限额、本机 API）、`margo jobs`、增量复审 | 用 httptest 搭的假 GitHub 覆盖轮询、防抖、抢占、新 push 取消、`error` 与重试、限额；dot-test 端到端测试中，服务能检测到新提交并生成草稿，确认后发布；再次 push 后能正确识别已解决的发现，并在原线程回复 |
+| 4 | `margo-tray`（MyGo 原生 UI、托盘、通知） | 托盘能显示服务中的任务（包括 CLI 直接执行的），新草稿到达时发通知，在托盘里丢弃个别发现后确认发布 |
 
 ## 14. 工具链与仓库
 
@@ -557,7 +750,9 @@ margo doctor [模型]            检测各协议的 system 送达、流式工具
 - 仓库公开，地址 `github.com/klarkxy/margo`，Go 模块路径相同。
 - 许可证：复制 `klarkxy/sata-license` 的 `LICENSE-template.txt` 为 `LICENSE.txt`，版权行填 `2026 klarkxy(https://github.com/klarkxy)`，Project Url 填 `https://github.com/klarkxy/margo`，其余条款不改。
 - 根目录 `README.md` 用英文，中文版放在 `docs/README.zh-CN.md`，两者互相链接、内容对等。本设计稿暂时保持中文。
-- 托盘图标另行设计（第三阶段），不直接使用角色插画；可从角色最易辨认的元素（如棋盘格礼帽）提取剪影，保证 16px 下可辨认。
+- 依赖版本按 7 天规则固定，截至 2026-12-01：`modernc.org/sqlite` v1.63.0（2026-11-22 发布；v1.64.0 当天发布，暂不用），`github.com/gofrs/flock` v0.13.2（2026-11-08），`github.com/egoist/mygo` v0.10.0（2026-11-17，要求 Go 1.27.3 以上，与本仓库的工具链一致）。
+- `margo-tray` 在 Windows 上用 `-ldflags -H=windowsgui` 构建；只有原生 UI 窗口时不需要 WebView2，Linux 上需要 GTK 3，托盘图标还需要 `libayatana-appindicator3`。
+- 托盘图标另行设计（第四阶段），不直接使用角色插画；可从角色最易辨认的元素（如棋盘格礼帽）提取剪影，保证 16px 下可辨认。
 
 ## 15. 待确认
 
