@@ -625,7 +625,7 @@ margo serve（服务）─────────┘        ▲
 | `drafts` | 9.2 中草稿的全部字段，以及 `status`、`posting`、`since`、`rechecks` |
 | `pr_findings` | `repo, number, finding_id, finding`（JSON）、`status`（`open` / `resolved` / `unclear` / `dismissed`）、`comment_id`、`posted_draft_id`、`last_checked_head`。增量复审的 `Prior` 和线程回复都依据这张表 |
 | `pulls` | 轮询看到的 PR：`repo, number, author, author_association, head_sha, head_seen_at, draft, tracked, eligible, state` |
-| `etags` | `repo, page, etag` |
+| `etags` | `repo, cache（gh.PullsCache 的 JSON：每页的 ETag 与该页的 PR，304 时复用）` |
 | `jobs` | `id, kind`（`direct` / `queued` / `watch`）`, repo, number, head_sha, status, stage, attempts, not_before, cancel_requested, pid, heartbeat_at, model, model_source, error, draft_id, log_dir`，以及创建、开始、结束时间 |
 
 `jobs` 在 `(repo, number)` 上建部分唯一索引，只覆盖 `kind` 不是 `direct`、且 `status` 为 `queued` 或 `running` 的行，所以每个 PR 同时最多只有一个服务任务。直接执行不受这个索引约束，见 11.3。

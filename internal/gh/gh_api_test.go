@@ -1,0 +1,481 @@
+package gh
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"reflect"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func testClient(server *httptest.Server) *Client {
+	return &Client{BaseURL: server.URL, HTTP: server.Client()}
+}
+
+type rewriteHostTransport struct {
+	target *url.URL
+}
+
+func (t rewriteHostTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	req.URL.Scheme = t.target.Scheme
+	req.URL.Host = t.target.Host
+	return http.DefaultTransport.RoundTrip(req)
+}
+
+func realHostTestClient(t *testing.T, server *httptest.Server) *Client {
+	t.Helper()
+	target, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &Client{BaseURL: "https://api.github.com", HTTP: &http.Client{Transport: rewriteHostTransport{target: target}}}
+}
+
+func TestAPIErrorMetadata(t *testing.T) {
+	reset := time.Unix(1735689600, 0)
+	tests := []struct {
+		name      string
+		status    int
+		headers   map[string]string
+		wantTrans bool
+		wantRate  bool
+		wantRetry time.Duration
+		wantReset bool
+	}{
+		{name: "server error", status: 500, wantTrans: true},
+		{name: "too many requests", status: 429, headers: map[string]string{"Retry-After": "7"}, wantTrans: true, wantRate: true, wantRetry: 7 * time.Second},
+		{name: "primary rate limit", status: 403, headers: map[string]string{"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1735689600"}, wantTrans: true, wantRate: true, wantReset: true},
+		{name: "not found", status: 404},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				for k, v := range tc.headers {
+					w.Header().Set(k, v)
+				}
+				w.WriteHeader(tc.status)
+				fmt.Fprint(w, `{"message":"broken"}`)
+			}))
+			defer server.Close()
+			err := testClient(server).do(context.Background(), http.MethodGet, "/x", nil, nil)
+			var apiErr *APIError
+			if !errors.As(err, &apiErr) {
+				t.Fatalf("error %T %v", err, err)
+			}
+			if apiErr.Method != http.MethodGet || apiErr.Path != "/x" || apiErr.Status != tc.status || apiErr.Message != "broken" {
+				t.Fatalf("bad APIError %#v", apiErr)
+			}
+			if apiErr.Error() != fmt.Sprintf("GitHub GET /x: HTTP %d: broken", tc.status) {
+				t.Fatalf("error text %q", apiErr.Error())
+			}
+			if apiErr.Transient() != tc.wantTrans || apiErr.RateLimited != tc.wantRate || apiErr.RetryAfter != tc.wantRetry {
+				t.Fatalf("bad transient metadata %#v", apiErr)
+			}
+			if tc.wantReset && !apiErr.ResetAt.Equal(reset) {
+				t.Fatalf("reset %s", apiErr.ResetAt)
+			}
+		})
+	}
+}
+
+func TestRateLimitRecordsLastResponse(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-RateLimit-Remaining", "42")
+		w.Header().Set("X-RateLimit-Reset", "1735689600")
+		fmt.Fprint(w, `{"login":"alice"}`)
+	}))
+	defer server.Close()
+	client := testClient(server)
+	if _, err := client.CurrentUser(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	remaining, reset, ok := client.RateLimit()
+	if !ok || remaining != 42 || !reset.Equal(time.Unix(1735689600, 0)) {
+		t.Fatalf("rate limit %d %s %v", remaining, reset, ok)
+	}
+}
+
+func TestTokenRefreshRetriesOnceWithSameBody(t *testing.T) {
+	var calls atomic.Int32
+	var authorizations []string
+	var bodies []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		call := calls.Add(1)
+		data, _ := io.ReadAll(r.Body)
+		authorizations = append(authorizations, r.Header.Get("Authorization"))
+		bodies = append(bodies, string(data))
+		if call == 1 {
+			w.WriteHeader(http.StatusUnauthorized)
+			fmt.Fprint(w, `{"message":"bad credentials"}`)
+			return
+		}
+		fmt.Fprint(w, `{"ok":true}`)
+	}))
+	defer server.Close()
+	client := testClient(server)
+	client.Token = "old-token"
+	client.TokenFunc = func(context.Context) (string, error) { return "new-token", nil }
+	var out struct {
+		OK bool `json:"ok"`
+	}
+	if err := client.do(context.Background(), http.MethodPost, "/repos/o/r/thing", map[string]string{"body": "same"}, &out); err != nil {
+		t.Fatal(err)
+	}
+	if !out.OK || calls.Load() != 2 {
+		t.Fatalf("calls=%d out=%#v", calls.Load(), out)
+	}
+	if authorizations[0] != "Bearer old-token" || authorizations[1] != "Bearer new-token" {
+		t.Fatalf("auth headers %v", authorizations)
+	}
+	if len(bodies) != 2 || bodies[0] == "" || bodies[0] != bodies[1] {
+		t.Fatalf("bodies %q", bodies)
+	}
+}
+
+func TestTokenRefreshSameTokenDoesNotRetry(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusUnauthorized)
+		fmt.Fprint(w, `{"message":"bad credentials"}`)
+	}))
+	defer server.Close()
+	client := testClient(server)
+	client.Token = "same-token"
+	client.TokenFunc = func(context.Context) (string, error) { return "same-token", nil }
+	err := client.do(context.Background(), http.MethodGet, "/x", nil, nil)
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.Status != 401 {
+		t.Fatalf("error %T %v", err, err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("calls=%d", calls.Load())
+	}
+}
+
+func TestE2ERepoWriteGuard(t *testing.T) {
+	t.Setenv("MARGO_E2E_REPO", "o/allowed")
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		fmt.Fprint(w, `{}`)
+	}))
+	defer server.Close()
+	client := realHostTestClient(t, server)
+	err := client.do(context.Background(), http.MethodPost, "/repos/o/other/pulls/1/reviews", map[string]string{}, nil)
+	if err == nil || !strings.Contains(err.Error(), "refusing GitHub write to /repos/o/other/pulls/1/reviews") {
+		t.Fatalf("guard error %v", err)
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("server saw %d requests", calls.Load())
+	}
+	if err := client.do(context.Background(), http.MethodPost, "/repos/O/ALLOWED/pulls/1/reviews", map[string]string{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.do(context.Background(), http.MethodGet, "/repos/o/other/pulls/1", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.do(context.Background(), http.MethodPost, "/graphql", map[string]string{"query": "query{viewer{login}}"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 3 {
+		t.Fatalf("server saw %d requests", calls.Load())
+	}
+}
+
+func pullJSON(number int) string {
+	return fmt.Sprintf(`{"number":%d,"title":"pr%d","state":"open","html_url":"url","author_association":"MEMBER","draft":true,"updated_at":"2026-01-02T03:04:05Z","user":{"login":"alice"},"head":{"sha":"head"},"base":{"ref":"main"},"requested_reviewers":[{"login":"bob"},{"login":"carol"}]}`, number, number)
+}
+
+func TestListOpenPullsPaginationCacheAndFields(t *testing.T) {
+	var server *httptest.Server
+	var ifNone []string
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/o/r/pulls" {
+			http.NotFound(w, r)
+			return
+		}
+		ifNone = append(ifNone, r.Header.Get("If-None-Match"))
+		page := r.URL.Query().Get("page")
+		if page == "" {
+			w.Header().Set("ETag", "e1")
+			if r.Header.Get("If-None-Match") == "e1" {
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			w.Header().Set("Link", `<`+server.URL+`/repos/o/r/pulls?state=open&per_page=100&page=2>; rel="next"`)
+			fmt.Fprint(w, `[`+pullJSON(1)+`]`)
+			return
+		}
+		w.Header().Set("ETag", "e2")
+		if page == "2" && r.Header.Get("If-None-Match") == "e2" {
+			w.Header().Set("ETag", "e2-new")
+			fmt.Fprint(w, `[{"number":3,"title":"new","state":"open","user":{"login":"dave"},"head":{"sha":"h3"},"base":{"ref":"main"},"updated_at":"2026-01-03T00:00:00Z"}]`)
+			return
+		}
+		fmt.Fprint(w, `[{"number":2,"title":"second","state":"open","user":{"login":"bob"},"head":{"sha":"h2"},"base":{"ref":"main"},"updated_at":"2026-01-02T00:00:00Z"}]`)
+	}))
+	defer server.Close()
+	client := testClient(server)
+	pulls, cache, err := client.ListOpenPulls(context.Background(), "o", "r", PullsCache{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pulls) != 2 || cache.Version != 1 || len(cache.Pages) != 2 || cache.Pages[0].ETag != "e1" || cache.Pages[1].ETag != "e2" {
+		t.Fatalf("first result pulls=%#v cache=%#v", pulls, cache)
+	}
+	first := pulls[0]
+	if first.Number != 1 || first.Author != "alice" || first.AuthorAssociation != "MEMBER" || !first.Draft || first.HeadSHA != "head" || first.BaseRef != "main" || len(first.RequestedReviewers) != 2 || first.RequestedReviewers[1] != "carol" || first.UpdatedAt.IsZero() {
+		t.Fatalf("bad pull mapping %#v", first)
+	}
+	pulls, cache2, err := client.ListOpenPulls(context.Background(), "o", "r", cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pulls) != 2 || pulls[0].Number != 1 || pulls[1].Number != 3 {
+		t.Fatalf("merged pulls %#v", pulls)
+	}
+	if cache2.Version != 1 || len(cache2.Pages) != 2 || cache2.Pages[1].ETag != "e2-new" {
+		t.Fatalf("new cache %#v", cache2)
+	}
+	if len(ifNone) != 4 || ifNone[2] != "e1" || ifNone[3] != "e2" {
+		t.Fatalf("if-none-match %v", ifNone)
+	}
+}
+
+func TestListOpenPullsRejectsForeignNextHost(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Link", `<http://example.com/repos/o/r/pulls?page=2>; rel="next"`)
+		fmt.Fprint(w, `[]`)
+	}))
+	defer server.Close()
+	_, _, err := testClient(server).ListOpenPulls(context.Background(), "o", "r", PullsCache{})
+	if err == nil || !strings.Contains(err.Error(), "different host") {
+		t.Fatalf("error %v", err)
+	}
+}
+
+func TestPullCommentAPIs(t *testing.T) {
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/o/r/pulls/7/reviews/99/comments":
+			if r.URL.Query().Get("page") == "2" {
+				fmt.Fprint(w, `[{"id":2,"in_reply_to_id":1,"body":"reply","path":"x.go","line":8,"created_at":"2026-01-02T03:04:05Z","user":{"login":"bob"}}]`)
+				return
+			}
+			w.Header().Set("Link", `<`+server.URL+`/repos/o/r/pulls/7/reviews/99/comments?per_page=100&page=2>; rel="next"`)
+			fmt.Fprint(w, `[{"id":1,"body":"first","path":"x.go","line":3,"created_at":"2026-01-02T03:04:05Z","user":{"login":"alice"}}]`)
+		case "/repos/o/r/pulls/7/comments":
+			fmt.Fprint(w, `[{"id":3,"body":"pull","path":"y.go","line":9,"created_at":"2026-01-02T03:04:05Z","user":{"login":"carol"}}]`)
+		case "/repos/o/r/pulls/7/comments/3/replies":
+			if r.Method != http.MethodPost {
+				t.Errorf("method %s", r.Method)
+			}
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body["body"] != "reply body" {
+				t.Errorf("body %#v", body)
+			}
+			fmt.Fprint(w, `{"id":44}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	client := testClient(server)
+	comments, err := client.ListReviewComments(context.Background(), "o", "r", 7, 99)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(comments) != 2 || comments[0].Author != "alice" || comments[1].InReplyToID != 1 || comments[1].Line != 8 {
+		t.Fatalf("review comments %#v", comments)
+	}
+	comments, err = client.ListPullComments(context.Background(), "o", "r", 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(comments) != 1 || comments[0].ID != 3 || comments[0].Path != "y.go" {
+		t.Fatalf("pull comments %#v", comments)
+	}
+	id, err := client.ReplyToComment(context.Background(), "o", "r", 7, 3, "reply body")
+	if err != nil || id != 44 {
+		t.Fatalf("reply id=%d err=%v", id, err)
+	}
+}
+
+func TestThreadResolutionPaginationAndErrors(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		var payload struct {
+			Query     string         `json:"query"`
+			Variables map[string]any `json:"variables"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		if payload.Query != reviewThreadsQuery || payload.Variables["owner"] != "o" || payload.Variables["name"] != "r" || payload.Variables["number"] != float64(7) {
+			t.Errorf("bad graphql payload %#v", payload)
+		}
+		if _, ok := payload.Variables["after"]; !ok {
+			t.Errorf("after variable missing")
+		}
+		if payload.Variables["after"] == "cursor1" {
+			fmt.Fprint(w, `{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false,"endCursor":"cursor2"},"nodes":[{"isResolved":false,"comments":{"nodes":[{"databaseId":20}]}}]}}}}}`)
+			return
+		}
+		fmt.Fprint(w, `{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":true,"endCursor":"cursor1"},"nodes":[{"isResolved":true,"comments":{"nodes":[{"databaseId":10}]}}]}}}}}`)
+	}))
+	defer server.Close()
+	got, err := testClient(server).ThreadResolution(context.Background(), "o", "r", 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || !got[10] || got[20] || calls.Load() != 2 {
+		t.Fatalf("resolution %v calls=%d", got, calls.Load())
+	}
+
+	errServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"errors":[{"message":"first graphql error"},{"message":"second"}]}`)
+	}))
+	defer errServer.Close()
+	_, err = testClient(errServer).ThreadResolution(context.Background(), "o", "r", 7)
+	if err == nil || !strings.Contains(err.Error(), "first graphql error") {
+		t.Fatalf("graphql error %v", err)
+	}
+}
+
+func TestListOpenPullsErrorReturnsInputCache(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		fmt.Fprint(w, `{"message":"broken"}`)
+	}))
+	defer server.Close()
+	input := PullsCache{Version: 7, Pages: []PullsPage{{ETag: "old", Next: "next", Pulls: []Pull{{Number: 1, HeadSHA: "head"}}}}}
+	pulls, cache, err := testClient(server).ListOpenPulls(context.Background(), "o", "r", input)
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if pulls != nil || !reflect.DeepEqual(cache, input) {
+		t.Fatalf("pulls=%#v cache=%#v", pulls, cache)
+	}
+}
+
+func TestListOpenPullsSkipsInvalidCachedPageETag(t *testing.T) {
+	var ifNone string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ifNone = r.Header.Get("If-None-Match")
+		fmt.Fprint(w, `[]`)
+	}))
+	defer server.Close()
+	cache := PullsCache{Version: 1, Pages: []PullsPage{{ETag: "bad", Pulls: []Pull{{Number: 1, HeadSHA: ""}}}}}
+	_, _, err := testClient(server).ListOpenPulls(context.Background(), "o", "r", cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ifNone != "" {
+		t.Fatalf("invalid cache sent etag %q", ifNone)
+	}
+}
+
+func TestE2EGuardLoopbackBypassAndGraphQLMutationRefusal(t *testing.T) {
+	t.Setenv("MARGO_E2E_REPO", "o/allowed")
+	var loopbackCalls atomic.Int32
+	loopback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		loopbackCalls.Add(1)
+		fmt.Fprint(w, `{}`)
+	}))
+	defer loopback.Close()
+	if err := testClient(loopback).do(context.Background(), http.MethodPost, "/repos/o/other/pulls/1/reviews", map[string]string{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if loopbackCalls.Load() != 1 {
+		t.Fatalf("loopback calls %d", loopbackCalls.Load())
+	}
+
+	var realCalls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		realCalls.Add(1)
+		fmt.Fprint(w, `{}`)
+	}))
+	defer server.Close()
+	client := realHostTestClient(t, server)
+	err := client.do(context.Background(), http.MethodPost, "/graphql", map[string]string{"query": "mutation{addComment}"}, nil)
+	if err == nil || !strings.Contains(err.Error(), "refusing GitHub write to /graphql") {
+		t.Fatalf("mutation error %v", err)
+	}
+	if realCalls.Load() != 0 {
+		t.Fatalf("mutation reached server %d times", realCalls.Load())
+	}
+}
+
+func TestThreadResolutionPaginationStall(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":true,"endCursor":""},"nodes":[]}}}}}`)
+	}))
+	defer server.Close()
+	_, err := testClient(server).ThreadResolution(context.Background(), "o", "r", 7)
+	if err == nil || !strings.Contains(err.Error(), "pagination did not advance") {
+		t.Fatalf("error %v", err)
+	}
+}
+
+func TestRateLimitIgnoresNonCoreResource(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.Header().Set("X-RateLimit-Remaining", "42")
+			w.Header().Set("X-RateLimit-Reset", "1735689600")
+		} else {
+			w.Header().Set("X-RateLimit-Resource", "graphql")
+			w.Header().Set("X-RateLimit-Remaining", "1")
+			w.Header().Set("X-RateLimit-Reset", "1735689700")
+		}
+		fmt.Fprint(w, `{}`)
+	}))
+	defer server.Close()
+	client := testClient(server)
+	if err := client.do(context.Background(), http.MethodGet, "/x", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.do(context.Background(), http.MethodGet, "/graphql", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	remaining, reset, ok := client.RateLimit()
+	if !ok || remaining != 42 || !reset.Equal(time.Unix(1735689600, 0)) {
+		t.Fatalf("rate limit %d %s %v", remaining, reset, ok)
+	}
+}
+
+func TestIsTransient(t *testing.T) {
+	if IsTransient(nil) || IsTransient(context.Canceled) || IsTransient(context.DeadlineExceeded) {
+		t.Fatal("nil/context errors must not be transient")
+	}
+	if !IsTransient(&APIError{Status: 500}) || IsTransient(&APIError{Status: 404}) {
+		t.Fatal("APIError classification wrong")
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	server.Close()
+	err := testClient(server).do(context.Background(), http.MethodGet, "/x", nil, nil)
+	if err == nil || !IsTransient(err) {
+		t.Fatalf("network error %v", err)
+	}
+}
+
+func TestOversizedResponse(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write(make([]byte, (4<<20)+1))
+	}))
+	defer server.Close()
+	err := testClient(server).do(context.Background(), http.MethodGet, "/x", nil, nil)
+	if err == nil || !strings.Contains(err.Error(), "GitHub GET /x: response larger than 4 MiB") {
+		t.Fatalf("error %v", err)
+	}
+}

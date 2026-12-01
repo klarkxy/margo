@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,12 +14,38 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
 
 type Client struct {
-	BaseURL string
-	Token   string
-	HTTP    *http.Client
+	BaseURL   string
+	Token     string
+	HTTP      *http.Client
+	TokenFunc func(ctx context.Context) (string, error)
+
+	mu            sync.Mutex
+	rateRemaining int
+	rateReset     time.Time
+	rateOK        bool
+}
+
+type APIError struct {
+	Method      string
+	Path        string
+	Status      int
+	Message     string
+	RetryAfter  time.Duration
+	RateLimited bool
+	ResetAt     time.Time
+}
+
+func (e *APIError) Error() string {
+	return fmt.Sprintf("GitHub %s %s: HTTP %d: %s", e.Method, e.Path, e.Status, e.Message)
+}
+
+func (e *APIError) Transient() bool {
+	return e.Status >= 500 || e.RateLimited
 }
 
 type PR struct {
@@ -54,7 +81,7 @@ type ReviewResult struct {
 	HTMLURL string
 }
 
-func NewClient(ctx context.Context) (*Client, error) {
+func resolveToken(ctx context.Context) (string, error) {
 	token := strings.TrimSpace(os.Getenv("GH_TOKEN"))
 	if token == "" {
 		token = strings.TrimSpace(os.Getenv("GITHUB_TOKEN"))
@@ -66,9 +93,17 @@ func NewClient(ctx context.Context) (*Client, error) {
 		}
 	}
 	if token == "" {
-		return nil, fmt.Errorf("no GitHub token found; set GH_TOKEN or GITHUB_TOKEN, or authenticate gh")
+		return "", fmt.Errorf("no GitHub token found; set GH_TOKEN or GITHUB_TOKEN, or authenticate gh")
 	}
-	return &Client{BaseURL: "https://api.github.com", Token: token, HTTP: http.DefaultClient}, nil
+	return token, nil
+}
+
+func NewClient(ctx context.Context) (*Client, error) {
+	token, err := resolveToken(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &Client{BaseURL: "https://api.github.com", Token: token, HTTP: http.DefaultClient, TokenFunc: resolveToken}, nil
 }
 
 func (c *Client) httpClient() *http.Client {
@@ -78,59 +113,209 @@ func (c *Client) httpClient() *http.Client {
 	return http.DefaultClient
 }
 
-func (c *Client) do(ctx context.Context, method, path string, payload any, out any) error {
-	base := strings.TrimSuffix(c.BaseURL, "/")
-	if base == "" {
-		return fmt.Errorf("GitHub base URL is empty")
+func (c *Client) RateLimit() (remaining int, reset time.Time, ok bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.rateRemaining, c.rateReset, c.rateOK
+}
+
+func (c *Client) recordRateLimit(header http.Header) {
+	if resource := header.Get("X-RateLimit-Resource"); resource != "" && !strings.EqualFold(resource, "core") {
+		return
 	}
-	var body io.Reader
-	if payload != nil {
-		data, err := json.Marshal(payload)
+	remainingText := header.Get("X-RateLimit-Remaining")
+	if remainingText == "" {
+		return
+	}
+	remaining, err := strconv.Atoi(remainingText)
+	if err != nil {
+		return
+	}
+	var reset time.Time
+	if resetText := header.Get("X-RateLimit-Reset"); resetText != "" {
+		if unix, err := strconv.ParseInt(resetText, 10, 64); err == nil {
+			reset = time.Unix(unix, 0)
+		}
+	}
+	c.mu.Lock()
+	c.rateRemaining = remaining
+	c.rateReset = reset
+	c.rateOK = true
+	c.mu.Unlock()
+}
+
+func (c *Client) currentToken() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.Token
+}
+
+func (c *Client) setToken(token string) {
+	c.mu.Lock()
+	c.Token = token
+	c.mu.Unlock()
+}
+
+func (c *Client) requestURL(path string) (string, string, error) {
+	baseText := strings.TrimSuffix(c.BaseURL, "/")
+	if baseText == "" {
+		return "", "", fmt.Errorf("GitHub base URL is empty")
+	}
+	if strings.HasPrefix(path, "http://") || strings.HasPrefix(path, "https://") {
+		u, err := url.Parse(path)
 		if err != nil {
-			return err
+			return "", "", err
 		}
-		body = bytes.NewReader(data)
-	}
-	req, err := http.NewRequestWithContext(ctx, method, base+path, body)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
-	req.Header.Set("User-Agent", "margo")
-	if c.Token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.Token)
-	}
-	resp, err := c.httpClient().Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if err != nil {
-		return err
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		var apiError struct {
-			Message string          `json:"message"`
-			Errors  json.RawMessage `json:"errors"`
+		base, err := url.Parse(baseText)
+		if err != nil {
+			return "", "", err
 		}
-		message := ""
-		if err := json.Unmarshal(data, &apiError); err == nil {
-			if apiError.Message != "" {
-				message = apiError.Message
+		if !strings.EqualFold(u.Scheme, base.Scheme) || !strings.EqualFold(u.Host, base.Host) {
+			return "", "", fmt.Errorf("refusing GitHub pagination URL for a different host: %s", u.Redacted())
+		}
+		return path, u.EscapedPath(), nil
+	}
+	return baseText + path, path, nil
+}
+
+func loopbackHost(host string) bool {
+	return strings.EqualFold(host, "localhost") || host == "127.0.0.1" || host == "::1"
+}
+
+func checkWriteGuard(method, path string, body []byte, host string) error {
+	if method == http.MethodGet || method == http.MethodHead || loopbackHost(host) {
+		return nil
+	}
+	restricted := strings.TrimSpace(os.Getenv("MARGO_E2E_REPO"))
+	if restricted == "" {
+		return nil
+	}
+	if method == http.MethodPost && strings.EqualFold(path, "/graphql") {
+		var payload struct {
+			Query string `json:"query"`
+		}
+		if err := json.Unmarshal(body, &payload); err == nil && strings.HasPrefix(strings.TrimSpace(payload.Query), "query") {
+			return nil
+		}
+	} else {
+		prefix := "/repos/" + restricted + "/"
+		if strings.HasPrefix(strings.ToLower(path), strings.ToLower(prefix)) {
+			return nil
+		}
+	}
+	return fmt.Errorf("refusing GitHub write to %s: MARGO_E2E_REPO restricts writes to %s", path, restricted)
+}
+
+func parseAPIError(method, path string, status int, header http.Header, data []byte, token string) *APIError {
+	var payload struct {
+		Message string          `json:"message"`
+		Errors  json.RawMessage `json:"errors"`
+	}
+	message := ""
+	if err := json.Unmarshal(data, &payload); err == nil {
+		if payload.Message != "" {
+			message = payload.Message
+		}
+		if len(payload.Errors) > 0 && string(payload.Errors) != "null" {
+			message += ": " + string(payload.Errors)
+		}
+	}
+	if message == "" {
+		message = http.StatusText(status)
+	}
+	if token != "" {
+		message = strings.ReplaceAll(message, token, "[redacted]")
+	}
+	apiErr := &APIError{Method: method, Path: path, Status: status, Message: message}
+	if retryText := header.Get("Retry-After"); retryText != "" {
+		if seconds, err := strconv.Atoi(retryText); err == nil {
+			apiErr.RetryAfter = time.Duration(seconds) * time.Second
+		}
+	}
+	if resetText := header.Get("X-RateLimit-Reset"); resetText != "" {
+		if unix, err := strconv.ParseInt(resetText, 10, 64); err == nil {
+			apiErr.ResetAt = time.Unix(unix, 0)
+		}
+	}
+	apiErr.RateLimited = status == http.StatusTooManyRequests || (status == http.StatusForbidden && (header.Get("X-RateLimit-Remaining") == "0" || apiErr.RetryAfter > 0))
+	return apiErr
+}
+
+func (c *Client) doRaw(ctx context.Context, method, path string, payload any, headers map[string]string) (int, http.Header, []byte, error) {
+	fullURL, displayPath, err := c.requestURL(path)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	var body []byte
+	if payload != nil {
+		body, err = json.Marshal(payload)
+		if err != nil {
+			return 0, nil, nil, err
+		}
+	}
+	requestHost := ""
+	if parsed, err := url.Parse(fullURL); err == nil {
+		requestHost = parsed.Hostname()
+	}
+	if err := checkWriteGuard(method, displayPath, body, requestHost); err != nil {
+		return 0, nil, nil, err
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		token := c.currentToken()
+		var reader io.Reader
+		if payload != nil {
+			reader = bytes.NewReader(body)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, fullURL, reader)
+		if err != nil {
+			return 0, nil, nil, err
+		}
+		req.Header.Set("Accept", "application/vnd.github+json")
+		req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+		req.Header.Set("User-Agent", "margo")
+		for key, value := range headers {
+			req.Header.Set(key, value)
+		}
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		resp, err := c.httpClient().Do(req)
+		if err != nil {
+			return 0, nil, nil, err
+		}
+		data, readErr := io.ReadAll(io.LimitReader(resp.Body, (4<<20)+1))
+		header := resp.Header.Clone()
+		status := resp.StatusCode
+		_ = resp.Body.Close()
+		if readErr != nil {
+			return 0, nil, nil, readErr
+		}
+		if len(data) > 4<<20 {
+			return 0, nil, nil, fmt.Errorf("GitHub %s %s: response larger than 4 MiB", method, path)
+		}
+		c.recordRateLimit(header)
+		if status == http.StatusUnauthorized && attempt == 0 && c.TokenFunc != nil {
+			newToken, tokenErr := c.TokenFunc(ctx)
+			if tokenErr == nil {
+				newToken = strings.TrimSpace(newToken)
 			}
-			if len(apiError.Errors) > 0 && string(apiError.Errors) != "null" {
-				message += ": " + string(apiError.Errors)
+			if tokenErr == nil && newToken != "" && newToken != token {
+				c.setToken(newToken)
+				continue
 			}
 		}
-		if message == "" {
-			message = http.StatusText(resp.StatusCode)
-		}
-		if c.Token != "" {
-			message = strings.ReplaceAll(message, c.Token, "[redacted]")
-		}
-		return fmt.Errorf("GitHub %s %s: HTTP %d: %s", method, path, resp.StatusCode, message)
+		return status, header, data, nil
+	}
+	panic("unreachable")
+}
+
+func (c *Client) do(ctx context.Context, method, path string, payload any, out any) error {
+	status, header, data, err := c.doRaw(ctx, method, path, payload, nil)
+	if err != nil {
+		return err
+	}
+	if status < 200 || status >= 300 {
+		return parseAPIError(method, path, status, header, data, c.currentToken())
 	}
 	if out == nil {
 		return nil
@@ -295,6 +480,312 @@ type Issue struct {
 type IssueComment struct {
 	Author string
 	Body   string
+}
+
+type Pull struct {
+	Number             int       `json:"number"`
+	Title              string    `json:"title"`
+	Author             string    `json:"author"`
+	AuthorAssociation  string    `json:"author_association"`
+	State              string    `json:"state"`
+	HTMLURL            string    `json:"html_url"`
+	HeadSHA            string    `json:"head_sha"`
+	BaseRef            string    `json:"base_ref"`
+	Draft              bool      `json:"draft"`
+	RequestedReviewers []string  `json:"requested_reviewers,omitempty"`
+	UpdatedAt          time.Time `json:"updated_at"`
+}
+
+type PullsPage struct {
+	ETag  string `json:"etag"`
+	Next  string `json:"next,omitempty"`
+	Pulls []Pull `json:"pulls"`
+}
+
+type PullsCache struct {
+	Version int         `json:"version"`
+	Pages   []PullsPage `json:"pages"`
+}
+
+type pullPayload struct {
+	Number            int       `json:"number"`
+	Title             string    `json:"title"`
+	State             string    `json:"state"`
+	HTMLURL           string    `json:"html_url"`
+	AuthorAssociation string    `json:"author_association"`
+	Draft             bool      `json:"draft"`
+	UpdatedAt         time.Time `json:"updated_at"`
+	User              struct {
+		Login string `json:"login"`
+	} `json:"user"`
+	Head struct {
+		SHA string `json:"sha"`
+	} `json:"head"`
+	Base struct {
+		Ref string `json:"ref"`
+	} `json:"base"`
+	RequestedReviewers []struct {
+		Login string `json:"login"`
+	} `json:"requested_reviewers"`
+}
+
+func pullFromPayload(payload pullPayload) Pull {
+	pull := Pull{
+		Number:            payload.Number,
+		Title:             payload.Title,
+		Author:            payload.User.Login,
+		AuthorAssociation: payload.AuthorAssociation,
+		State:             payload.State,
+		HTMLURL:           payload.HTMLURL,
+		HeadSHA:           payload.Head.SHA,
+		BaseRef:           payload.Base.Ref,
+		Draft:             payload.Draft,
+		UpdatedAt:         payload.UpdatedAt,
+	}
+	for _, reviewer := range payload.RequestedReviewers {
+		pull.RequestedReviewers = append(pull.RequestedReviewers, reviewer.Login)
+	}
+	return pull
+}
+
+func linkNext(header http.Header) string {
+	for _, part := range strings.Split(header.Get("Link"), ",") {
+		sections := strings.Split(part, ";")
+		if len(sections) < 2 {
+			continue
+		}
+		target := strings.Trim(strings.TrimSpace(sections[0]), "<>")
+		for _, attribute := range sections[1:] {
+			if strings.TrimSpace(attribute) == `rel="next"` {
+				return target
+			}
+		}
+	}
+	return ""
+}
+
+// ListOpenPulls returns pulls and a cache that are valid only when err is nil.
+// On error the input cache is returned unchanged.
+func (c *Client) ListOpenPulls(ctx context.Context, owner, repo string, cache PullsCache) ([]Pull, PullsCache, error) {
+	inputCache := cache
+	if cache.Version != 1 {
+		cache = PullsCache{}
+	}
+	path := fmt.Sprintf("/repos/%s/%s/pulls?state=open&per_page=100", url.PathEscape(owner), url.PathEscape(repo))
+	var pulls []Pull
+	updated := PullsCache{Version: 1}
+	for pageIndex := 0; path != ""; pageIndex++ {
+		headers := map[string]string{}
+		var cached PullsPage
+		hasCache := false
+		if pageIndex < len(cache.Pages) {
+			candidate := cache.Pages[pageIndex]
+			valid := true
+			for _, pull := range candidate.Pulls {
+				if pull.Number == 0 || pull.HeadSHA == "" {
+					valid = false
+					break
+				}
+			}
+			if valid {
+				cached = candidate
+				hasCache = true
+				if cached.ETag != "" {
+					headers["If-None-Match"] = cached.ETag
+				}
+			}
+		}
+		status, header, data, err := c.doRaw(ctx, http.MethodGet, path, nil, headers)
+		if err != nil {
+			return nil, inputCache, err
+		}
+		page := PullsPage{}
+		next := linkNext(header)
+		switch {
+		case status == http.StatusNotModified && hasCache:
+			page.ETag = cached.ETag
+			if etag := header.Get("ETag"); etag != "" {
+				page.ETag = etag
+			}
+			page.Next = cached.Next
+			page.Pulls = append([]Pull(nil), cached.Pulls...)
+			next = cached.Next
+		case status >= 200 && status < 300:
+			var payload []pullPayload
+			if err := json.Unmarshal(data, &payload); err != nil {
+				return nil, inputCache, fmt.Errorf("decode GitHub response: %w", err)
+			}
+			page.ETag = header.Get("ETag")
+			page.Next = next
+			for _, item := range payload {
+				page.Pulls = append(page.Pulls, pullFromPayload(item))
+			}
+		case status == http.StatusNotModified:
+			return nil, inputCache, fmt.Errorf("GitHub returned 304 for uncached pulls page %d", pageIndex+1)
+		default:
+			return nil, inputCache, parseAPIError(http.MethodGet, path, status, header, data, c.currentToken())
+		}
+		pulls = append(pulls, page.Pulls...)
+		updated.Pages = append(updated.Pages, page)
+		path = next
+	}
+	return pulls, updated, nil
+}
+
+func (c *Client) CurrentUser(ctx context.Context) (string, error) {
+	var payload struct {
+		Login string `json:"login"`
+	}
+	if err := c.do(ctx, http.MethodGet, "/user", nil, &payload); err != nil {
+		return "", err
+	}
+	return payload.Login, nil
+}
+
+type PullComment struct {
+	ID          int64
+	InReplyToID int64
+	Author      string
+	Body        string
+	Path        string
+	Line        int
+	CreatedAt   time.Time
+}
+
+type pullCommentPayload struct {
+	ID          int64     `json:"id"`
+	InReplyToID int64     `json:"in_reply_to_id"`
+	Body        string    `json:"body"`
+	Path        string    `json:"path"`
+	Line        int       `json:"line"`
+	CreatedAt   time.Time `json:"created_at"`
+	User        struct {
+		Login string `json:"login"`
+	} `json:"user"`
+}
+
+func pullCommentFromPayload(payload pullCommentPayload) PullComment {
+	return PullComment{ID: payload.ID, InReplyToID: payload.InReplyToID, Author: payload.User.Login, Body: payload.Body, Path: payload.Path, Line: payload.Line, CreatedAt: payload.CreatedAt}
+}
+
+func (c *Client) listPullComments(ctx context.Context, path string) ([]PullComment, error) {
+	var comments []PullComment
+	for path != "" {
+		status, header, data, err := c.doRaw(ctx, http.MethodGet, path, nil, nil)
+		if err != nil {
+			return nil, err
+		}
+		if status < 200 || status >= 300 {
+			return nil, parseAPIError(http.MethodGet, path, status, header, data, c.currentToken())
+		}
+		var payload []pullCommentPayload
+		if err := json.Unmarshal(data, &payload); err != nil {
+			return nil, fmt.Errorf("decode GitHub response: %w", err)
+		}
+		for _, item := range payload {
+			comments = append(comments, pullCommentFromPayload(item))
+		}
+		path = linkNext(header)
+	}
+	return comments, nil
+}
+
+func (c *Client) ListReviewComments(ctx context.Context, owner, repo string, number int, reviewID int64) ([]PullComment, error) {
+	path := fmt.Sprintf("/repos/%s/%s/pulls/%d/reviews/%d/comments?per_page=100", url.PathEscape(owner), url.PathEscape(repo), number, reviewID)
+	return c.listPullComments(ctx, path)
+}
+
+func (c *Client) ListPullComments(ctx context.Context, owner, repo string, number int) ([]PullComment, error) {
+	path := fmt.Sprintf("/repos/%s/%s/pulls/%d/comments?per_page=100", url.PathEscape(owner), url.PathEscape(repo), number)
+	return c.listPullComments(ctx, path)
+}
+
+func (c *Client) ReplyToComment(ctx context.Context, owner, repo string, number int, commentID int64, body string) (int64, error) {
+	path := fmt.Sprintf("/repos/%s/%s/pulls/%d/comments/%d/replies", url.PathEscape(owner), url.PathEscape(repo), number, commentID)
+	payload := struct {
+		Body string `json:"body"`
+	}{Body: body}
+	var result struct {
+		ID int64 `json:"id"`
+	}
+	if err := c.do(ctx, http.MethodPost, path, payload, &result); err != nil {
+		return 0, err
+	}
+	return result.ID, nil
+}
+
+const reviewThreadsQuery = `query($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewThreads(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{isResolved comments(first:1){nodes{databaseId}}}}}}}`
+
+func (c *Client) ThreadResolution(ctx context.Context, owner, repo string, number int) (map[int64]bool, error) {
+	out := map[int64]bool{}
+	after := ""
+	for {
+		variables := map[string]any{"owner": owner, "name": repo, "number": number, "after": nil}
+		if after != "" {
+			variables["after"] = after
+		}
+		payload := struct {
+			Query     string         `json:"query"`
+			Variables map[string]any `json:"variables"`
+		}{Query: reviewThreadsQuery, Variables: variables}
+		var response struct {
+			Data struct {
+				Repository struct {
+					PullRequest struct {
+						ReviewThreads struct {
+							PageInfo struct {
+								HasNextPage bool   `json:"hasNextPage"`
+								EndCursor   string `json:"endCursor"`
+							} `json:"pageInfo"`
+							Nodes []struct {
+								IsResolved bool `json:"isResolved"`
+								Comments   struct {
+									Nodes []struct {
+										DatabaseID int64 `json:"databaseId"`
+									} `json:"nodes"`
+								} `json:"comments"`
+							} `json:"nodes"`
+						} `json:"reviewThreads"`
+					} `json:"pullRequest"`
+				} `json:"repository"`
+			} `json:"data"`
+			Errors []struct {
+				Message string `json:"message"`
+			} `json:"errors"`
+		}
+		if err := c.do(ctx, http.MethodPost, "/graphql", payload, &response); err != nil {
+			return nil, err
+		}
+		if len(response.Errors) > 0 {
+			return nil, fmt.Errorf("GitHub GraphQL: %s", response.Errors[0].Message)
+		}
+		threads := response.Data.Repository.PullRequest.ReviewThreads
+		for _, thread := range threads.Nodes {
+			if len(thread.Comments.Nodes) == 0 || thread.Comments.Nodes[0].DatabaseID == 0 {
+				continue
+			}
+			out[thread.Comments.Nodes[0].DatabaseID] = thread.IsResolved
+		}
+		if !threads.PageInfo.HasNextPage {
+			return out, nil
+		}
+		nextCursor := threads.PageInfo.EndCursor
+		if nextCursor == "" || nextCursor == after {
+			return nil, fmt.Errorf("GitHub GraphQL pagination did not advance")
+		}
+		after = nextCursor
+	}
+}
+
+func IsTransient(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.Transient()
+	}
+	return true
 }
 
 func ParseRef(s string) (owner, repo string, number int, err error) {
