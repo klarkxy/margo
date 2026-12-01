@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -204,6 +205,98 @@ func (c *Client) CreateReview(ctx context.Context, owner, repo string, number in
 	return ReviewResult{ID: result.ID, HTMLURL: result.HTMLURL}, nil
 }
 
+var issueRefPattern = regexp.MustCompile(`(?i)(?:https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/(?:issues|pull)/([0-9]+)\b|([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)#([0-9]+)\b|#([0-9]+)\b)`)
+
+func IssueRefs(body, owner, repo string, self int) []int {
+	matches := issueRefPattern.FindAllStringSubmatchIndex(body, -1)
+	seen := map[int]bool{}
+	var out []int
+	for _, m := range matches {
+		numberText := ""
+		sameRepo := false
+		switch {
+		case m[2] >= 0:
+			sameRepo = strings.EqualFold(body[m[2]:m[3]], owner) && strings.EqualFold(body[m[4]:m[5]], repo)
+			numberText = body[m[6]:m[7]]
+		case m[8] >= 0:
+			sameRepo = strings.EqualFold(body[m[8]:m[9]], owner) && strings.EqualFold(body[m[10]:m[11]], repo)
+			numberText = body[m[12]:m[13]]
+		case m[14] >= 0:
+			if m[0] > 0 {
+				prev := body[m[0]-1]
+				if prev >= 'a' && prev <= 'z' || prev >= 'A' && prev <= 'Z' || prev >= '0' && prev <= '9' || prev == '&' || prev == '/' {
+					continue
+				}
+			}
+			sameRepo = true
+			numberText = body[m[14]:m[15]]
+		}
+		if !sameRepo {
+			continue
+		}
+		n, err := parsePositiveInt(numberText)
+		if err != nil || n == self || seen[n] {
+			continue
+		}
+		seen[n] = true
+		out = append(out, n)
+		if len(out) == 3 {
+			break
+		}
+	}
+	return out
+}
+
+func (c *Client) GetIssue(ctx context.Context, owner, repo string, number int) (Issue, error) {
+	escapedOwner := url.PathEscape(owner)
+	escapedRepo := url.PathEscape(repo)
+	path := fmt.Sprintf("/repos/%s/%s/issues/%d", escapedOwner, escapedRepo, number)
+	var payload struct {
+		Number int    `json:"number"`
+		Title  string `json:"title"`
+		Body   string `json:"body"`
+		State  string `json:"state"`
+		User   struct {
+			Login string `json:"login"`
+		} `json:"user"`
+	}
+	if err := c.do(ctx, http.MethodGet, path, nil, &payload); err != nil {
+		return Issue{}, err
+	}
+	issue := Issue{Number: payload.Number, Title: payload.Title, Body: payload.Body, State: payload.State, Author: payload.User.Login}
+	var comments []struct {
+		Body string `json:"body"`
+		User struct {
+			Login string `json:"login"`
+		} `json:"user"`
+	}
+	commentsPath := fmt.Sprintf("/repos/%s/%s/issues/%d/comments?per_page=5", escapedOwner, escapedRepo, number)
+	if err := c.do(ctx, http.MethodGet, commentsPath, nil, &comments); err != nil {
+		return Issue{}, err
+	}
+	if len(comments) > 5 {
+		comments = comments[:5]
+	}
+	for _, comment := range comments {
+		issue.Comments = append(issue.Comments, IssueComment{Author: comment.User.Login, Body: comment.Body})
+	}
+	return issue, nil
+}
+
+type Issue struct {
+	Number   int
+	Title    string
+	State    string
+	Author   string
+	Body     string
+	Comments []IssueComment
+}
+
+type IssueComment struct {
+	Author string
+	Body   string
+}
+
 func ParseRef(s string) (owner, repo string, number int, err error) {
 	s = strings.TrimSpace(s)
 	if strings.HasPrefix(s, "https://") {
@@ -265,18 +358,23 @@ func parsePositiveInt(s string) (int, error) {
 	return n, nil
 }
 
-func MatchRemote(remoteURL, owner, repo string) bool {
+func ParseRemote(remoteURL string) (string, string, bool) {
 	remoteURL = strings.TrimSpace(remoteURL)
-	if matchedOwner, matchedRepo, ok := parseHTTPRemote(remoteURL); ok {
-		return strings.EqualFold(matchedOwner, owner) && strings.EqualFold(matchedRepo, repo)
+	if owner, repo, ok := parseHTTPRemote(remoteURL); ok {
+		return owner, repo, true
 	}
-	if matchedOwner, matchedRepo, ok := parseSCPRemote(remoteURL); ok {
-		return strings.EqualFold(matchedOwner, owner) && strings.EqualFold(matchedRepo, repo)
+	if owner, repo, ok := parseSCPRemote(remoteURL); ok {
+		return owner, repo, true
 	}
-	if matchedOwner, matchedRepo, ok := parseSSHRemote(remoteURL); ok {
-		return strings.EqualFold(matchedOwner, owner) && strings.EqualFold(matchedRepo, repo)
+	if owner, repo, ok := parseSSHRemote(remoteURL); ok {
+		return owner, repo, true
 	}
-	return false
+	return "", "", false
+}
+
+func MatchRemote(remoteURL, owner, repo string) bool {
+	matchedOwner, matchedRepo, ok := ParseRemote(remoteURL)
+	return ok && strings.EqualFold(matchedOwner, owner) && strings.EqualFold(matchedRepo, repo)
 }
 
 func parseHTTPRemote(raw string) (string, string, bool) {

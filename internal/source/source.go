@@ -23,6 +23,20 @@ const (
 	ModePR
 )
 
+type IssueComment struct {
+	Author string
+	Body   string
+}
+
+type LinkedIssue struct {
+	Number   int
+	Title    string
+	State    string
+	Author   string
+	Body     string
+	Comments []IssueComment
+}
+
 type PRRef struct {
 	Owner  string
 	Repo   string
@@ -30,6 +44,7 @@ type PRRef struct {
 	Title  string
 	Body   string
 	Author string
+	Issues []LinkedIssue
 }
 
 type RuleFile struct {

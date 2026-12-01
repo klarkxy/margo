@@ -3,6 +3,7 @@ package gh
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -187,5 +188,93 @@ func TestNewClientTokenPrecedence(t *testing.T) {
 	}
 	if client.Token != "github-token" {
 		t.Fatalf("fallback token %q", client.Token)
+	}
+}
+
+func TestIssueRefs(t *testing.T) {
+	cases := []struct {
+		body string
+		want []int
+	}{
+		{"fixes #12 and #12 again", []int{12}},
+		{"owner/repo#13 then https://github.com/owner/repo/issues/14", []int{13, 14}},
+		{"https://github.com/OWNER/REPO/pull/15", []int{15}},
+		{"&#16 x#17 /#18 other/repo#19 #20", []int{20}},
+		{"#1 #2 #3 #4", []int{1, 2, 3}},
+	}
+	for _, tc := range cases {
+		got := IssueRefs(tc.body, "owner", "repo", 99)
+		if len(got) != len(tc.want) {
+			t.Fatalf("%q: got %v want %v", tc.body, got, tc.want)
+		}
+		for i := range got {
+			if got[i] != tc.want[i] {
+				t.Fatalf("%q: got %v want %v", tc.body, got, tc.want)
+			}
+		}
+	}
+	if got := IssueRefs("#12", "owner", "repo", 12); len(got) != 0 {
+		t.Fatalf("self was not excluded: %v", got)
+	}
+}
+
+func TestGetIssueMapsFieldsAndCapsComments(t *testing.T) {
+	var methods []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		methods = append(methods, r.Method)
+		if r.Method != http.MethodGet {
+			t.Errorf("unexpected method %s", r.Method)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/repos/o/r/issues/12":
+			fmt.Fprint(w, `{"number":12,"title":"issue title","body":"issue body","state":"open","user":{"login":"alice"}}`)
+		case "/repos/o/r/issues/12/comments":
+			if r.URL.Query().Get("per_page") != "5" {
+				t.Errorf("per_page=%q", r.URL.Query().Get("per_page"))
+			}
+			fmt.Fprint(w, `[{"body":"c1","user":{"login":"u1"}},{"body":"c2","user":{"login":"u2"}},{"body":"c3","user":{"login":"u3"}},{"body":"c4","user":{"login":"u4"}},{"body":"c5","user":{"login":"u5"}},{"body":"c6","user":{"login":"u6"}}]`)
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	client := &Client{BaseURL: server.URL, Token: "token", HTTP: server.Client()}
+	issue, err := client.GetIssue(context.Background(), "o", "r", 12)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if issue.Number != 12 || issue.Title != "issue title" || issue.Body != "issue body" || issue.State != "open" || issue.Author != "alice" {
+		t.Fatalf("bad issue: %#v", issue)
+	}
+	if len(issue.Comments) != 5 || issue.Comments[0].Author != "u1" || issue.Comments[4].Body != "c5" {
+		t.Fatalf("bad comments: %#v", issue.Comments)
+	}
+	for _, method := range methods {
+		if method != http.MethodGet {
+			t.Fatalf("non-GET method %s", method)
+		}
+	}
+	if len(methods) != 2 {
+		t.Fatalf("requests %v", methods)
+	}
+}
+
+func TestGetIssueCommentsErrorPropagates(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/repos/o/r/issues/12/comments" {
+			w.WriteHeader(http.StatusInternalServerError)
+			fmt.Fprint(w, `{"message":"comments broken"}`)
+			return
+		}
+		fmt.Fprint(w, `{"number":12,"title":"issue title","body":"issue body","state":"open","user":{"login":"alice"}}`)
+	}))
+	defer server.Close()
+	client := &Client{BaseURL: server.URL, Token: "token", HTTP: server.Client()}
+	_, err := client.GetIssue(context.Background(), "o", "r", 12)
+	if err == nil || !strings.Contains(err.Error(), "comments broken") {
+		t.Fatalf("expected comments error, got %v", err)
 	}
 }
