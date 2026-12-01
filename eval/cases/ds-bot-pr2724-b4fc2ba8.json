@@ -1,0 +1,12 @@
+{
+  "name": "ds-bot-pr2724-b4fc2ba8",
+  "description": "Fei-Craft/DS-Bot PR #2724 (release callers blocked by stale required waits), head reviewed FAIL by Devin (Cognition). E1 is the review's only blocker and was fixed in 470de1b1 with a regression test that fails on this head, so it is a confirmed true positive.",
+  "repo": "https://github.com/Fei-Craft/DS-Bot.git",
+  "base": "d230c3037f1ee097c4d6e8415353774fdde243b0",
+  "head": "b4fc2ba8b046ce15b7f7052248b771a0f78a32c6",
+  "setup": ["npm ci --ignore-scripts --legacy-peer-deps --prefix ds-bot"],
+  "expected": [
+    { "id": "E1", "kind": "bug", "path": "ds-bot/src/host/coordination-db.js", "start_line": 2496, "end_line": 2496, "summary": "同一父任务对同一子任务有两个 required 调用时，settleWork 在逐调用循环中做 stale-wait 清理，把第二个调用的 wait 记为 cancelled（target_work_unavailable）", "source": "devin-cognition, fixed in 470de1b1" }
+  ],
+  "known_false": []
+}

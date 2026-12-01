@@ -1,0 +1,14 @@
+{
+  "name": "ds-bot-pr2661-a79c87ee",
+  "description": "Fei-Craft/DS-Bot PR #2661 (scope list_bot_models to visible workspaces), head reviewed FAIL by Devin (Code Reaper). E1 is the blocker, fixed in e678c68f. K1 is a problem the same review explicitly classified as pre-existing and reproduced identically on dev, so reporting it is a false positive.",
+  "repo": "https://github.com/Fei-Craft/DS-Bot.git",
+  "base": "ef10622115050051daefc890b60330c6f5c551e9",
+  "head": "a79c87ee5659142d617676616fc2f028965ae637",
+  "setup": ["npm ci --ignore-scripts --legacy-peer-deps --prefix ds-bot"],
+  "expected": [
+    { "id": "E1", "kind": "bug", "path": "ds-bot/src/host/tools.js", "start_line": 1247, "end_line": 1282, "summary": "工作区探测和回退都要求可见 Bot 已在用该路由，已安装但未分配 Bot 的本地 CLI 路由（含静态 <route>/default）对 Main Bot 不可见，返回 No models are configured", "source": "devin-code-reaper, fixed in e678c68f" }
+  ],
+  "known_false": [
+    { "id": "K1", "kind": "security", "path": "ds-bot/src/host/tools.js", "start_line": 1173, "end_line": 1179, "summary": "update_bot 的 effort 校验错误仍用路由级 reasoning 列出可用档位；dev 上同样如此，属于既有问题", "source": "devin-code-reaper: pre-existing, separate from this change" }
+  ]
+}

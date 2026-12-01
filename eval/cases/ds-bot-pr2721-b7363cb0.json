@@ -1,0 +1,10 @@
+{
+  "name": "ds-bot-pr2721-b7363cb0",
+  "description": "Fei-Craft/DS-Bot PR #2721 (consume task-report wakes when the parent reads them) final head, after Devin Review's two findings were fixed; reviewed PASS by Devin (Code Reaper) and merged. Precision case: no known defects.",
+  "repo": "https://github.com/Fei-Craft/DS-Bot.git",
+  "base": "d230c3037f1ee097c4d6e8415353774fdde243b0",
+  "head": "b7363cb078d7c916e198df7e71adf6c07f664d56",
+  "setup": ["npm ci --ignore-scripts --legacy-peer-deps --prefix ds-bot"],
+  "expected": [],
+  "known_false": []
+}

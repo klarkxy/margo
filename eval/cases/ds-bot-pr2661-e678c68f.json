@@ -1,0 +1,10 @@
+{
+  "name": "ds-bot-pr2661-e678c68f",
+  "description": "Fei-Craft/DS-Bot PR #2661 final head, reviewed PASS by Devin (Code Reaper) after Devin Review's four findings were fixed, then merged. Precision case: no known defects. The update_bot effort-validation path that lists route-wide levels for ACP routes is pre-existing on dev; a finding about it counts as a false positive.",
+  "repo": "https://github.com/Fei-Craft/DS-Bot.git",
+  "base": "ef10622115050051daefc890b60330c6f5c551e9",
+  "head": "e678c68f2423a4e43e6ca821512628a8cb5eaaa3",
+  "setup": ["npm ci --ignore-scripts --legacy-peer-deps --prefix ds-bot"],
+  "expected": [],
+  "known_false": []
+}

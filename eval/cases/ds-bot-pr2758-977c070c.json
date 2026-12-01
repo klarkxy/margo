@@ -1,0 +1,14 @@
+{
+  "name": "ds-bot-pr2758-977c070c",
+  "description": "Fei-Craft/DS-Bot PR #2758 (deliver replies to late background job and one-shot subagent notices), head where Devin Review posted two findings. E1 was fixed in 83240743 with regression tests. K1 was answered by the author as an intentional, pre-existing direct-chat IM contract pinned by existing tests in ds-bot/test/im.test.js, so reporting it is a false positive.",
+  "repo": "https://github.com/Fei-Craft/DS-Bot.git",
+  "base": "c53ed112fc3f6cee490ebe386be36205c3d6fa6a",
+  "head": "977c070c017275a0fa576b02b45381f409985624",
+  "setup": ["npm ci --ignore-scripts --legacy-peer-deps --prefix ds-bot"],
+  "expected": [
+    { "id": "E1", "kind": "bug", "path": "ds-bot/src/host/im/index.js", "start_line": 2783, "end_line": 2785, "summary": "/steer 后 detachAfter 在任务仍运行时发出的 tool-jobs 进度通知被当成完成通知，消耗掉作业的 IM 来源，真正的完成回复送不到 IM", "source": "devin-review, fixed in 83240743" }
+  ],
+  "known_false": [
+    { "id": "K1", "kind": "security", "path": "ds-bot/src/host/im/index.js", "start_line": 2660, "end_line": 2663, "summary": "迟到通知打开的轮次在 Desktop 输入加入后仍保留 IM 来源，IM 端会收到对 Desktop 输入的回复", "source": "devin-review; author: intentional existing contract, not introduced by this PR" }
+  ]
+}

@@ -1,0 +1,13 @@
+{
+  "name": "ds-bot-pr2705-efced870",
+  "description": "Fei-Craft/DS-Bot PR #2705 (dual-version forward compatibility for DSH 0.2.3), head where Devin Review posted two findings; both were fixed in bfb270d26 with the author's confirmation, so both are true positives.",
+  "repo": "https://github.com/Fei-Craft/DS-Bot.git",
+  "base": "dd984a6d488572ef5fc1135d477736f54a252ec2",
+  "head": "efced87084900f8b1115f7d36d0cfd0dea044ca3",
+  "setup": ["npm ci --ignore-scripts --legacy-peer-deps --prefix ds-bot"],
+  "expected": [
+    { "id": "E1", "kind": "bug", "path": "ds-bot/src/host/dsh-tools-compat.js", "start_line": 29, "end_line": 35, "summary": "DSH 0.2.3 未捕获替换后的 shell 定义时，resolveExecutionDefinition 回退到实时注册表，steerShellExecute 先执行了命令，DSH 之后才报 UNKNOWN_TOOL", "source": "devin-review, fixed in bfb270d26" },
+    { "id": "E2", "kind": "bug", "path": "ds-bot/web-search.js", "start_line": 737, "end_line": 737, "summary": "登出中断原生搜索时 endpoint 被记为 denied 冷却 30 分钟，重新登录后该 endpoint 仍被跳过", "source": "devin-review, fixed in bfb270d26" }
+  ],
+  "known_false": []
+}

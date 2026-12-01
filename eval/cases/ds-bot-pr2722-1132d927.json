@@ -1,0 +1,12 @@
+{
+  "name": "ds-bot-pr2722-1132d927",
+  "description": "Fei-Craft/DS-Bot PR #2722 (recover v4 sessions damaged by legacy idle pruning), head reviewed FAIL by Devin (Code Reaper). E1 was fixed in 49a74da0 by removing the dependencies, so it is a confirmed true positive. It needs reasoning about npm peer resolution; Devin Review missed it on this head.",
+  "repo": "https://github.com/Fei-Craft/DS-Bot.git",
+  "base": "d230c3037f1ee097c4d6e8415353774fdde243b0",
+  "head": "1132d927e9be8ed40a47b39cf6ca795f8d2eaa08",
+  "setup": ["npm ci --ignore-scripts --legacy-peer-deps --prefix ds-bot"],
+  "expected": [
+    { "id": "E1", "kind": "bug", "path": "ds-bot/package.json", "start_line": 116, "end_line": 120, "summary": "把 cordis、dsh-scope 等 @deepseek-ai 包加进 dependencies 并钉死 0.2.2-rc.5；宿主 DSH 版本不同时 npm 会在插件下嵌套第二份 dsh-scope，scopeOf 读不到宿主打的 scope", "source": "devin-code-reaper, fixed in 49a74da0" }
+  ],
+  "known_false": []
+}

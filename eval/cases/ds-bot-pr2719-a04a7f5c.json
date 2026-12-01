@@ -1,0 +1,10 @@
+{
+  "name": "ds-bot-pr2719-a04a7f5c",
+  "description": "Fei-Craft/DS-Bot PR #2719 (keep DSH-only prompt content out of local agents) final head; Devin Review found no issues, Devin (Cognition) reviewed PASS, merged. Precision case: no known defects.",
+  "repo": "https://github.com/Fei-Craft/DS-Bot.git",
+  "base": "d230c3037f1ee097c4d6e8415353774fdde243b0",
+  "head": "a04a7f5c3bd2c12dd80d99da866ca92722ec7c1a",
+  "setup": ["npm ci --ignore-scripts --legacy-peer-deps --prefix ds-bot"],
+  "expected": [],
+  "known_false": []
+}

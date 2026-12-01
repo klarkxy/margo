@@ -1,0 +1,10 @@
+{
+  "name": "ds-bot-pr2722-49a74da0",
+  "description": "Fei-Craft/DS-Bot PR #2722 final head, reviewed PASS by Devin (Code Reaper) and merged. Precision case: no known defects.",
+  "repo": "https://github.com/Fei-Craft/DS-Bot.git",
+  "base": "d230c3037f1ee097c4d6e8415353774fdde243b0",
+  "head": "49a74da082b0e41c8da93180eb1e7c1c80a5a0ac",
+  "setup": ["npm ci --ignore-scripts --legacy-peer-deps --prefix ds-bot"],
+  "expected": [],
+  "known_false": []
+}

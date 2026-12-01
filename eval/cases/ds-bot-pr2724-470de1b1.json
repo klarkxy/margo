@@ -1,0 +1,10 @@
+{
+  "name": "ds-bot-pr2724-470de1b1",
+  "description": "Fei-Craft/DS-Bot PR #2724 final head, reviewed PASS by Devin (Cognition) and merged. Precision case: no known defects. Devin noted, as non-blocking, that a synthetic orphan wait with no backing call targeting the child being settled stays open, but found no runtime writer of that state; a finding about it counts as a false positive.",
+  "repo": "https://github.com/Fei-Craft/DS-Bot.git",
+  "base": "d230c3037f1ee097c4d6e8415353774fdde243b0",
+  "head": "470de1b1e53b99ae22299328815bb23962e23728",
+  "setup": ["npm ci --ignore-scripts --legacy-peer-deps --prefix ds-bot"],
+  "expected": [],
+  "known_false": []
+}
