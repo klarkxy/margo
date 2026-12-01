@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/margo/internal/finding"
+	"github.com/klarkxy/margo/internal/gitx"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/source"
@@ -170,8 +171,10 @@ func run(args []string) int {
 }
 
 func git(ctx context.Context, dir string, args ...string) error {
-	cmd := exec.CommandContext(ctx, "git", args...)
-	cmd.Dir = dir
+	cmd, err := gitx.Command(ctx, dir, args...)
+	if err != nil {
+		return err
+	}
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("git %s: %s", strings.Join(args, " "), strings.TrimSpace(string(out)))
@@ -189,7 +192,10 @@ func prepareRepo(ctx context.Context, evalCase Case) (string, error) {
 		if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
 			return "", err
 		}
-		cmd := exec.CommandContext(ctx, "git", "clone", evalCase.Repo, dir)
+		cmd, err := gitx.Command(ctx, filepath.Dir(dir), "clone", evalCase.Repo, dir)
+		if err != nil {
+			return "", err
+		}
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			return "", fmt.Errorf("git clone: %s", strings.TrimSpace(string(out)))
@@ -197,8 +203,10 @@ func prepareRepo(ctx context.Context, evalCase Case) (string, error) {
 	}
 	missing := false
 	for _, sha := range []string{evalCase.Base, evalCase.Head} {
-		cmd := exec.CommandContext(ctx, "git", "cat-file", "-e", sha+"^{commit}")
-		cmd.Dir = dir
+		cmd, err := gitx.Command(ctx, dir, "cat-file", "-e", sha+"^{commit}")
+		if err != nil {
+			return "", err
+		}
 		if cmd.Run() != nil {
 			missing = true
 			break

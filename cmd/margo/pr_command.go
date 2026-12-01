@@ -13,6 +13,7 @@ import (
 	"syscall"
 
 	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/gitx"
 	"github.com/klarkxy/margo/internal/sink"
 	"github.com/klarkxy/margo/internal/source"
 	"github.com/klarkxy/margo/internal/store"
@@ -24,7 +25,10 @@ type remoteEntry struct {
 }
 
 func gitRemoteEntries(ctx context.Context, dir string) ([]remoteEntry, error) {
-	cmd := exec.CommandContext(ctx, "git", "-C", dir, "config", "--get-regexp", `^remote\..*\.url$`)
+	cmd, err := gitx.Command(ctx, dir, "config", "--get-regexp", `^remote\..*\.url$`)
+	if err != nil {
+		return nil, err
+	}
 	out, err := cmd.Output()
 	if err != nil {
 		var exitErr *exec.ExitError

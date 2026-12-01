@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/klarkxy/margo/internal/gitx"
 )
 
 type gitError struct {
@@ -19,13 +21,14 @@ type gitError struct {
 func (e *gitError) Error() string { return e.Output }
 
 func (env Env) git(ctx context.Context, dir string, args ...string) (string, error) {
-	all := []string{"-c", "core.quotepath=off", "-C", dir}
-	all = append(all, args...)
-	cmd := exec.CommandContext(ctx, "git", all...)
+	cmd, err := gitx.Command(ctx, dir, args...)
+	if err != nil {
+		return "", err
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	err := cmd.Run()
+	err = cmd.Run()
 	out := stdout.String()
 	if err != nil {
 		msg := strings.TrimSpace(stderr.String())

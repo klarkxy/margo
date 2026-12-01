@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/gitx"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -25,7 +26,10 @@ func findRepoEntryByName(cfg store.Config, owner, repo string) *store.RepoConfig
 }
 
 func gitTopLevel(ctx context.Context, dir string) (string, error) {
-	cmd := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", "--show-toplevel")
+	cmd, err := gitx.Command(ctx, dir, "rev-parse", "--show-toplevel")
+	if err != nil {
+		return "", err
+	}
 	out, err := cmd.Output()
 	if err != nil {
 		var exitErr *exec.ExitError

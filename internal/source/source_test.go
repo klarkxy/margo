@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/klarkxy/margo/internal/store"
 )
 
 func initRepo(t *testing.T) string {
@@ -263,5 +265,90 @@ func TestPreparePRFetchesMissingBaseSHA(t *testing.T) {
 		if f.Path == "base-only.txt" {
 			t.Fatalf("base-only file entered the PR diff: %#v", input.Diff)
 		}
+	}
+}
+
+func writePostCheckoutHook(t *testing.T, hookPath, marker string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(hookPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	quoted := "'" + strings.ReplaceAll(filepath.ToSlash(marker), "'", `'"'"'`) + "'"
+	script := "#!/bin/sh\nprintf '%s\n' fired > " + quoted + "\n"
+	if err := os.WriteFile(hookPath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(hookPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPrepareRangeDoesNotRunHooks(t *testing.T) {
+	tests := []struct {
+		name    string
+		install func(t *testing.T, repo, marker string)
+	}{
+		{
+			name: "dot-git-hooks",
+			install: func(t *testing.T, repo, marker string) {
+				writePostCheckoutHook(t, filepath.Join(repo, ".git", "hooks", "post-checkout"), marker)
+			},
+		},
+		{
+			name: "core-hooks-path",
+			install: func(t *testing.T, repo, marker string) {
+				hooksDir := t.TempDir()
+				writePostCheckoutHook(t, filepath.Join(hooksDir, "post-checkout"), marker)
+				runGit(t, repo, "config", "core.hooksPath", hooksDir)
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := initRepo(t)
+			writeFile(t, repo, "a.txt", "one\n")
+			runGit(t, repo, "add", ".")
+			runGit(t, repo, "commit", "-m", "base")
+			base := strings.TrimSpace(gitOutput(t, repo, "rev-parse", "HEAD"))
+			writeFile(t, repo, "a.txt", "one\ntwo\n")
+			runGit(t, repo, "add", ".")
+			runGit(t, repo, "commit", "-m", "head")
+
+			marker := filepath.Join(t.TempDir(), "hook-fired")
+			tc.install(t, repo, marker)
+
+			control := filepath.Join(t.TempDir(), "control-worktree")
+			cmd := exec.Command("git", "-C", repo, "worktree", "add", "--detach", control, "HEAD")
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("control git worktree add: %s", out)
+			}
+			if _, err := os.Stat(marker); err != nil {
+				if os.IsNotExist(err) {
+					t.Skipf("post-checkout hook did not fire in control: %v", err)
+				}
+				t.Fatalf("stat control marker: %v", err)
+			}
+			cmd = exec.Command("git", "-C", repo, "worktree", "remove", "--force", control)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("control git worktree remove: %s", out)
+			}
+			if err := os.Remove(marker); err != nil {
+				t.Fatal(err)
+			}
+
+			restore := store.SetCacheDirForTest(t.TempDir())
+			defer restore()
+			input, cleanup, err := Prepare(context.Background(), Options{RepoDir: repo, Base: base, Head: "HEAD"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if input.Mode != ModeRange {
+				t.Fatalf("bad mode: %#v", input)
+			}
+			cleanup()
+			if _, err := os.Stat(marker); !os.IsNotExist(err) {
+				t.Fatalf("post-checkout hook ran during hardened prepare: %v", err)
+			}
+		})
 	}
 }

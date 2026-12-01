@@ -5,13 +5,13 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/klarkxy/margo/internal/diff"
+	"github.com/klarkxy/margo/internal/gitx"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -80,9 +80,10 @@ type PROptions struct {
 const emptyTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
 func gitRun(ctx context.Context, dir string, args ...string) (string, error) {
-	all := []string{"-c", "core.quotepath=off", "-C", dir}
-	all = append(all, args...)
-	cmd := exec.CommandContext(ctx, "git", all...)
+	cmd, err := gitx.Command(ctx, dir, args...)
+	if err != nil {
+		return "", err
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
