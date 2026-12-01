@@ -151,3 +151,9 @@ func (e *StreamClosedError) Error() string {
 	}
 	return "model stream closed before completion: " + e.Err.Error()
 }
+
+type StreamIdleError struct{ Idle time.Duration }
+
+func (e *StreamIdleError) Error() string {
+	return fmt.Sprintf("model stream idle for %s", e.Idle)
+}

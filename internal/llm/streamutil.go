@@ -3,7 +3,6 @@ package llm
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net/http"
 	"time"
 )
@@ -20,7 +19,7 @@ func iterateSSE(ctx context.Context, resp *http.Response, idle time.Duration, do
 				yield(Event{}, ctx.Err())
 				return
 			case <-timer.C:
-				yield(Event{}, fmt.Errorf("model stream idle for %s", idle))
+				yield(Event{}, &StreamIdleError{Idle: idle})
 				return
 			case r, ok := <-ch:
 				if !ok {
@@ -36,6 +35,9 @@ func iterateSSE(ctx context.Context, resp *http.Response, idle time.Duration, do
 					}
 				}
 				timer.Reset(idle)
+				if r.Keepalive {
+					continue
+				}
 				if r.Err != nil {
 					yield(Event{}, &StreamClosedError{Err: r.Err})
 					return
