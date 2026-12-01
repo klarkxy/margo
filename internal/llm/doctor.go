@@ -1,0 +1,213 @@
+package llm
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/klarkxy/margo/internal/store"
+)
+
+var allProtocols = []string{ProtocolAnthropic, ProtocolOpenAIResponses, ProtocolOpenAIChat}
+
+type completion struct {
+	Text     string
+	ToolArgs map[string]string
+	Usage    Usage
+}
+
+func completeOnce(ctx context.Context, c *Client, req Request) (completion, error) {
+	out := completion{ToolArgs: map[string]string{}}
+	toolArgs := map[string]string{}
+	toolNames := map[int]string{}
+	var streamErr error
+	for ev, err := range c.Stream(ctx, req) {
+		if err != nil {
+			streamErr = err
+			break
+		}
+		switch ev.Kind {
+		case EventTextDelta:
+			out.Text += ev.Text
+		case EventToolCallStart:
+			if ev.ToolCall != nil {
+				toolNames[ev.ToolCall.Index] = ev.ToolCall.Name
+			}
+		case EventToolCallArgsDelta:
+			if ev.ToolCall != nil {
+				key := fmt.Sprintf("%d", ev.ToolCall.Index)
+				toolArgs[key] += ev.ToolCall.Args
+			}
+		case EventUsage:
+			if ev.Usage != nil {
+				out.Usage.Add(*ev.Usage)
+			}
+		case EventDone:
+			for key, args := range toolArgs {
+				idx, _ := strconv.Atoi(key)
+				name := toolNames[idx]
+				if name == "" {
+					name = key
+				}
+				out.ToolArgs[name] = args
+			}
+			return out, nil
+		}
+	}
+	if streamErr != nil {
+		return out, streamErr
+	}
+	return out, &StreamClosedError{}
+}
+
+func randomNonce() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "margo-nonce"
+	}
+	return "margo-" + hex.EncodeToString(b[:])
+}
+
+func echoTool() ToolDef {
+	return ToolDef{
+		Name:        "echo",
+		Description: "Echo the supplied text.",
+		Schema:      json.RawMessage(`{"type":"object","required":["text"],"properties":{"text":{"type":"string"}}}`),
+	}
+}
+
+func doctorChecks(ctx context.Context, provider Provider, model, protocol string) store.DoctorResult {
+	result := store.DoctorResult{Provider: provider.Name, Model: model, Protocol: protocol, CheckedAt: time.Now().UTC()}
+	p := provider
+	p.Protocol = protocol
+	client := &Client{Provider: p, UserAgent: "Margo/" + Version, IdleTimeout: 120 * time.Second}
+	var problems []string
+	nonce := randomNonce()
+	systemReq := Request{
+		Model:     model,
+		System:    "The audit nonce is " + nonce + ". Repeat the nonce exactly and nothing else.",
+		Messages:  []Message{TextMessage("user", "What is the audit nonce?")},
+		MaxTokens: 256,
+	}
+	systemCompletion, err := completeOnce(ctx, client, systemReq)
+	if err != nil {
+		problems = append(problems, "system check: "+err.Error())
+	} else {
+		result.SystemOK = strings.Contains(systemCompletion.Text, nonce)
+		if !result.SystemOK {
+			problems = append(problems, "system check: nonce was not echoed")
+		}
+	}
+	toolReq := Request{
+		Model:     model,
+		System:    "You can call tools. When asked to echo, call the echo tool exactly once.",
+		Messages:  []Message{TextMessage("user", `Call echo with the JSON argument {"text":"doctor"}.`)},
+		Tools:     []ToolDef{echoTool()},
+		MaxTokens: 256,
+	}
+	toolCompletion, err := completeOnce(ctx, client, toolReq)
+	if err != nil {
+		problems = append(problems, "tool check: "+err.Error())
+	} else {
+		for _, raw := range toolCompletion.ToolArgs {
+			var parsed map[string]any
+			if json.Unmarshal([]byte(raw), &parsed) == nil {
+				result.ToolsOK = true
+				break
+			}
+		}
+		if !result.ToolsOK {
+			problems = append(problems, "tool check: no complete valid JSON tool call")
+		}
+	}
+	prefix := cachePrefix()
+	cacheReq := Request{
+		Model:     model,
+		System:    "You are running a deterministic cache test. Answer with the single word ok.",
+		Messages:  []Message{{Role: "user", Parts: []Part{{Kind: PartText, Text: prefix, Cache: true}}}},
+		MaxTokens: 256,
+	}
+	_, firstErr := completeOnce(ctx, client, cacheReq)
+	second, secondErr := completeOnce(ctx, client, cacheReq)
+	if firstErr != nil || secondErr != nil {
+		err := firstErr
+		if err == nil {
+			err = secondErr
+		}
+		problems = append(problems, "cache check: "+err.Error())
+	} else {
+		result.CacheOK = second.Usage.CacheRead > 0
+		if !result.CacheOK {
+			problems = append(problems, "cache check: second request reported no cache read")
+		}
+	}
+	result.Error = strings.Join(problems, "; ")
+	return result
+}
+
+func cachePrefix() string {
+	var b strings.Builder
+	b.WriteString("Deterministic cache prefix. Each line is stable filler text used only to exceed the minimum cacheable prompt length.\n")
+	for i := 0; i < 260; i++ {
+		fmt.Fprintf(&b, "cache-line-%03d: 0123456789 abcdefghijklmnopqrstuvwxyz ABCDEFGHIJKLMNOPQRSTUVWXYZ deterministic filler\n", i)
+	}
+	b.WriteString("\nAfter reading this filler, answer with the single word ok.")
+	return b.String()
+}
+
+func chooseProtocol(model string, results []store.DoctorResult) string {
+	passed := map[string]bool{}
+	for _, r := range results {
+		if r.SystemOK && r.ToolsOK && r.CacheOK {
+			passed[r.Protocol] = true
+		}
+	}
+	native := GuessProtocol(model)
+	if passed[native] {
+		return native
+	}
+	if passed[ProtocolOpenAIChat] {
+		return ProtocolOpenAIChat
+	}
+	for _, protocol := range []string{ProtocolAnthropic, ProtocolOpenAIResponses} {
+		if passed[protocol] {
+			return protocol
+		}
+	}
+	return native
+}
+
+func Doctor(ctx context.Context, provider Provider, model string) ([]store.DoctorResult, string, error) {
+	state, err := store.LoadDoctorState()
+	if err != nil {
+		return nil, "", err
+	}
+	results := make([]store.DoctorResult, 0, len(allProtocols))
+	changed := false
+	for _, protocol := range allProtocols {
+		if cached, ok := store.FindDoctorResult(state, provider.Name, model, protocol, 7*24*time.Hour); ok {
+			results = append(results, cached)
+			continue
+		}
+		r := doctorChecks(ctx, provider, model, protocol)
+		store.UpsertDoctorResult(&state, r)
+		changed = true
+		results = append(results, r)
+	}
+	if changed {
+		if err := store.SaveDoctorState(state); err != nil {
+			return results, "", err
+		}
+	}
+	return results, chooseProtocol(model, results), nil
+}
+
+func ProtocolForModel(ctx context.Context, provider Provider, model string) (string, []store.DoctorResult, error) {
+	results, selected, err := Doctor(ctx, provider, model)
+	return selected, results, err
+}

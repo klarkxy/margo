@@ -1,0 +1,7 @@
+/margo
+/margo-eval
+*.exe
+*.test
+*.out
+/dist/
+/build/

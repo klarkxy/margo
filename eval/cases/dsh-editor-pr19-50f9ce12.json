@@ -1,0 +1,109 @@
+{
+  "name": "dsh-editor-pr19-50f9ce12",
+  "description": "klarkxy/dsh-editor PR #19 (MCP server manager settings UI), first commit. Expected findings come from Devin Review on this commit plus two extra issues raised by a Gemini review of the same commit; all bug findings were later fixed in the PR.",
+  "repo": "https://github.com/klarkxy/dsh-editor.git",
+  "base": "6ffad32bdbd0b3844da7caad39e8090ce333f08f",
+  "head": "50f9ce12fadc55a5970c5002389d1d0e42061189",
+  "setup": ["pnpm install --frozen-lockfile --ignore-scripts"],
+  "expected": [
+    {
+      "id": "D1",
+      "kind": "bug",
+      "path": "packages/dsh-editor-shell/src/client/settings-mcp-store.ts",
+      "start_line": 609,
+      "end_line": 609,
+      "summary": "编辑保存使用最新的 revision 而不是打开表单时的 revision，另一窗口已保存的修改会被旧草稿静默覆盖",
+      "source": "devin, gemini"
+    },
+    {
+      "id": "D2",
+      "kind": "bug",
+      "path": "packages/dsh-editor-shell/src/client/settings-mcp.tsx",
+      "start_line": 433,
+      "end_line": 434,
+      "summary": "启动参数用单行输入框，粘贴按行分隔的参数时换行被剥离，多个参数拼成一个",
+      "source": "devin, gemini"
+    },
+    {
+      "id": "D3",
+      "kind": "bug",
+      "path": "packages/dsh-editor-shell/src/client/settings-mcp-store.ts",
+      "start_line": 122,
+      "end_line": 124,
+      "summary": "参数解析在双引号内折叠反斜杠，Windows UNC 路径开头的两个反斜杠变成一个；以反斜杠结尾的带引号路径会吞掉闭合引号",
+      "source": "devin, gemini"
+    },
+    {
+      "id": "D4",
+      "kind": "bug",
+      "path": "packages/dsh-editor-shell/src/client/settings-mcp-store.ts",
+      "start_line": 331,
+      "end_line": 338,
+      "summary": "URL 先按 http(s) 前缀校验再检查凭据模板，整串使用凭据模板的地址无法保存",
+      "source": "devin, gemini"
+    },
+    {
+      "id": "D5",
+      "kind": "bug",
+      "path": "packages/dsh-editor-shell/src/model/settings.ts",
+      "start_line": 47,
+      "end_line": 47,
+      "summary": "插件分区判断未包含 mcp，从 MCP 服务页离开后再点插件入口会回到「已安装」",
+      "source": "devin, gemini"
+    },
+    {
+      "id": "D6",
+      "kind": "investigate",
+      "path": "packages/dsh-editor-shell/src/client/settings-mcp-store.ts",
+      "start_line": 610,
+      "end_line": 614,
+      "summary": "冲突判断使用错误码 settings-conflict，宿主实际返回 settings/conflict，测试夹具也用了错误的码，真实冲突走不到专用处理",
+      "source": "devin"
+    },
+    {
+      "id": "D7",
+      "kind": "investigate",
+      "path": "packages/dsh-editor-shell/src/client/settings-mcp.tsx",
+      "start_line": 614,
+      "end_line": 614,
+      "summary": "探测结果只按服务名缓存，编辑保存或启停后不清除，修改地址后仍显示旧地址的探测结果",
+      "source": "devin, gemini"
+    },
+    {
+      "id": "D8",
+      "kind": "investigate",
+      "path": "packages/dsh-editor-shell/src/client/settings-mcp-store.ts",
+      "start_line": 577,
+      "end_line": 583,
+      "summary": "connection/reset 早于旧的 watch 流结束到达时，旧流仍被视为活跃，随后结束时不会立即重连",
+      "source": "devin, gemini"
+    },
+    {
+      "id": "D9",
+      "kind": "security",
+      "path": "packages/dsh-editor-shell/src/client/settings-mcp.tsx",
+      "start_line": 122,
+      "end_line": 124,
+      "summary": "服务列表明文显示完整地址和启动参数，其中的令牌会被同屏查看者看到",
+      "source": "devin, gemini"
+    },
+    {
+      "id": "E1",
+      "kind": "bug",
+      "path": "packages/dsh-editor-shell/src/client/settings-mcp-store.ts",
+      "start_line": 256,
+      "end_line": 258,
+      "summary": "isValidHttpUrl 只匹配前缀，https:// 或 http:///mcp 这类没有主机名的地址也能通过校验",
+      "source": "gemini"
+    },
+    {
+      "id": "E2",
+      "kind": "bug",
+      "path": "packages/dsh-editor-shell/src/client/settings-mcp.tsx",
+      "start_line": 648,
+      "end_line": 650,
+      "summary": "行级忙闲状态用单个服务名记录，同时操作两个服务时后者覆盖前者，先完成的操作会提前清空另一个的加载状态",
+      "source": "gemini"
+    }
+  ]
+}

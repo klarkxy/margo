@@ -1,0 +1,16 @@
+{
+  "name": "ds-dot-pr120-950704aa",
+  "description": "klarkxy/ds-dot PR #120 (confine Dorothy's file reads to readable roots), first commit. Expected findings are Devin Review's findings on this commit; they have not been independently confirmed.",
+  "repo": "https://github.com/klarkxy/ds-dot.git",
+  "base": "8239f5ce38ae39eb82ef604749315594a943716a",
+  "head": "950704aab40e1fe378937c17f44c86fffb5b4709",
+  "setup": ["pnpm install --frozen-lockfile --ignore-scripts"],
+  "expected": [
+    { "id": "D1", "kind": "bug", "path": "src/service.ts", "start_line": 452, "end_line": 453, "summary": "使用自定义存储目录时，聊天附件无法读取", "source": "devin" },
+    { "id": "D2", "kind": "bug", "path": "src/path-inspect.ts", "start_line": 14, "end_line": 14, "summary": "工作区根目录中以两个点开头的文件名被误判为越界而拒绝", "source": "devin" },
+    { "id": "D3", "kind": "investigate", "path": "docs/reference.md", "start_line": 30, "end_line": 30, "summary": "文档仍宣称可以读取任意路径", "source": "devin" },
+    { "id": "D4", "kind": "security", "path": "src/read-guard.ts", "start_line": 170, "end_line": 172, "summary": "路径检查与实际读取的目标不一致，目录边界可被绕过", "source": "devin" },
+    { "id": "D5", "kind": "security", "path": "src/service.ts", "start_line": 448, "end_line": 448, "summary": "Dorothy 自行注册的工作区会立即获得读取权限", "source": "devin" },
+    { "id": "D6", "kind": "security", "path": "src/tools.ts", "start_line": 145, "end_line": 148, "summary": "目录搜索没有对匹配到的文件应用凭据限制", "source": "devin" }
+  ]
+}

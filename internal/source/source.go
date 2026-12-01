@@ -1,0 +1,349 @@
+package source
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/klarkxy/margo/internal/diff"
+	"github.com/klarkxy/margo/internal/store"
+)
+
+type Mode int
+
+const (
+	ModeWorktree Mode = iota
+	ModeRange
+	ModePR
+)
+
+type PRRef struct {
+	Owner  string
+	Repo   string
+	Number int
+	Title  string
+	Body   string
+	Author string
+}
+
+type RuleFile struct {
+	Path    string
+	Content string
+}
+
+type ReviewInput struct {
+	Mode    Mode
+	RepoDir string
+	MainDir string
+	Base    string
+	Head    string
+	Diff    *diff.Set
+	PR      *PRRef
+	Rules   []RuleFile
+}
+
+type Options struct {
+	RepoDir string
+	Base    string
+	Head    string
+}
+
+const emptyTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+func gitRun(ctx context.Context, dir string, args ...string) (string, error) {
+	all := []string{"-c", "core.quotepath=off", "-C", dir}
+	all = append(all, args...)
+	cmd := exec.CommandContext(ctx, "git", all...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = err.Error()
+		}
+		return stdout.String(), fmt.Errorf("git %s: %s", strings.Join(args, " "), msg)
+	}
+	return stdout.String(), nil
+}
+
+func resolveCommit(ctx context.Context, dir, rev string) (string, error) {
+	out, err := gitRun(ctx, dir, "rev-parse", "--verify", rev+"^{commit}")
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(out), nil
+}
+
+func headCommit(ctx context.Context, dir string) (string, bool) {
+	out, err := gitRun(ctx, dir, "rev-parse", "--verify", "HEAD^{commit}")
+	if err != nil {
+		return "", false
+	}
+	return strings.TrimSpace(out), true
+}
+
+func Prepare(ctx context.Context, opts Options) (*ReviewInput, func(), error) {
+	dir := opts.RepoDir
+	if dir == "" {
+		var err error
+		dir, err = os.Getwd()
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, nil, err
+	}
+	if _, err := gitRun(ctx, abs, "rev-parse", "--is-inside-work-tree"); err != nil {
+		return nil, nil, err
+	}
+	if opts.Base != "" || opts.Head != "" {
+		return prepareRange(ctx, abs, opts)
+	}
+	return prepareWorktree(ctx, abs)
+}
+
+func prepareWorktree(ctx context.Context, dir string) (*ReviewInput, func(), error) {
+	base := emptyTree
+	if head, ok := headCommit(ctx, dir); ok {
+		base = head
+	}
+	out, err := gitRun(ctx, dir, "diff", "--no-color", "--no-ext-diff", "--find-renames", "-U3", base)
+	if err != nil {
+		return nil, nil, err
+	}
+	set, err := diff.Parse([]byte(out))
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := addUntracked(ctx, dir, set); err != nil {
+		return nil, nil, err
+	}
+	set.Sort()
+	if err := applyExclusions(ctx, dir, set); err != nil {
+		return nil, nil, err
+	}
+	rules, err := loadRules(ctx, dir, base)
+	if err != nil {
+		return nil, nil, err
+	}
+	return &ReviewInput{Mode: ModeWorktree, RepoDir: dir, MainDir: dir, Base: base, Diff: set, Rules: rules}, func() {}, nil
+}
+
+func prepareRange(ctx context.Context, dir string, opts Options) (*ReviewInput, func(), error) {
+	if opts.Base == "" {
+		return nil, nil, fmt.Errorf("--base is required in range mode")
+	}
+	headRev := opts.Head
+	if headRev == "" {
+		headRev = "HEAD"
+	}
+	baseSHA, err := resolveCommit(ctx, dir, opts.Base)
+	if err != nil {
+		return nil, nil, err
+	}
+	headSHA, err := resolveCommit(ctx, dir, headRev)
+	if err != nil {
+		return nil, nil, err
+	}
+	mergeBase, err := gitRun(ctx, dir, "merge-base", baseSHA, headSHA)
+	if err != nil {
+		return nil, nil, err
+	}
+	mergeBase = strings.TrimSpace(mergeBase)
+	cache, err := store.CacheDir()
+	if err != nil {
+		return nil, nil, err
+	}
+	worktrees := filepath.Join(cache, "worktrees")
+	if err := os.MkdirAll(worktrees, 0o755); err != nil {
+		return nil, nil, err
+	}
+	_, _ = gitRun(ctx, dir, "worktree", "prune")
+	cleanStaleWorktrees(worktrees, 24*time.Hour)
+	path := filepath.Join(worktrees, fmt.Sprintf("%s-%d", headSHA[:12], time.Now().UnixNano()))
+	if _, err := gitRun(ctx, dir, "worktree", "add", "--detach", path, headSHA); err != nil {
+		return nil, nil, err
+	}
+	cleanup := func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_, _ = gitRun(ctx, dir, "worktree", "remove", "--force", path)
+		_, _ = gitRun(ctx, dir, "worktree", "prune")
+		_ = os.RemoveAll(path)
+	}
+	out, err := gitRun(ctx, dir, "diff", "--no-color", "--no-ext-diff", "--find-renames", "-U3", mergeBase, headSHA)
+	if err != nil {
+		cleanup()
+		return nil, nil, err
+	}
+	set, err := diff.Parse([]byte(out))
+	if err != nil {
+		cleanup()
+		return nil, nil, err
+	}
+	set.Sort()
+	if err := applyExclusions(ctx, dir, set); err != nil {
+		cleanup()
+		return nil, nil, err
+	}
+	rules, err := loadRules(ctx, dir, mergeBase)
+	if err != nil {
+		cleanup()
+		return nil, nil, err
+	}
+	return &ReviewInput{Mode: ModeRange, RepoDir: path, MainDir: dir, Base: mergeBase, Head: headSHA, Diff: set, Rules: rules}, cleanup, nil
+}
+
+func cleanStaleWorktrees(dir string, age time.Duration) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().Add(-age)
+	for _, entry := range entries {
+		info, err := entry.Info()
+		if err == nil && info.ModTime().Before(cutoff) {
+			_ = os.RemoveAll(filepath.Join(dir, entry.Name()))
+		}
+	}
+}
+
+func addUntracked(ctx context.Context, dir string, set *diff.Set) error {
+	out, err := gitRun(ctx, dir, "ls-files", "--others", "--exclude-standard", "-z")
+	if err != nil {
+		return err
+	}
+	if out == "" {
+		return nil
+	}
+	for _, p := range strings.Split(strings.TrimSuffix(out, "\x00"), "\x00") {
+		if p == "" {
+			continue
+		}
+		fullPath := filepath.Join(dir, filepath.FromSlash(p))
+		info, err := os.Stat(fullPath)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		if info.Size() > 1024*1024 {
+			set.Files = append(set.Files, &diff.File{Path: p, Status: diff.StatusAdded, ExcludedReason: "size limit"})
+			continue
+		}
+		data, err := os.ReadFile(fullPath)
+		if err != nil {
+			continue
+		}
+		set.Files = append(set.Files, diff.NewAddedFile(p, data))
+	}
+	return nil
+}
+
+var lockfiles = map[string]bool{
+	"package-lock.json": true,
+	"pnpm-lock.yaml":    true,
+	"yarn.lock":         true,
+	"bun.lock":          true,
+	"bun.lockb":         true,
+	"go.sum":            true,
+	"Cargo.lock":        true,
+	"poetry.lock":       true,
+	"uv.lock":           true,
+	"composer.lock":     true,
+	"Gemfile.lock":      true,
+}
+
+func applyExclusions(ctx context.Context, dir string, set *diff.Set) error {
+	generated, err := generatedAttrs(ctx, dir, set.Files)
+	if err != nil {
+		return err
+	}
+	total := 0
+	for _, f := range set.Files {
+		switch {
+		case f.Binary:
+			f.ExcludedReason = "binary"
+		case generated[f.Path] || f.Generated:
+			f.ExcludedReason = "generated"
+		case lockfiles[filepath.Base(filepath.FromSlash(f.Path))]:
+			f.ExcludedReason = "lockfile"
+		case f.Added > 3000:
+			f.ExcludedReason = "size limit"
+		case total+f.ChangedLines() > 20000:
+			f.ExcludedReason = "size limit"
+		}
+		if f.ExcludedReason == "" {
+			total += f.ChangedLines()
+		}
+	}
+	return nil
+}
+
+func generatedAttrs(ctx context.Context, dir string, files []*diff.File) (map[string]bool, error) {
+	out := map[string]bool{}
+	for start := 0; start < len(files); start += 50 {
+		end := start + 50
+		if end > len(files) {
+			end = len(files)
+		}
+		args := []string{"check-attr", "linguist-generated", "--"}
+		for _, f := range files[start:end] {
+			args = append(args, f.Path)
+		}
+		text, err := gitRun(ctx, dir, args...)
+		if err != nil {
+			return nil, err
+		}
+		for _, line := range strings.Split(strings.TrimSpace(text), "\n") {
+			if line == "" {
+				continue
+			}
+			parts := strings.Split(line, ": ")
+			if len(parts) < 3 {
+				continue
+			}
+			path := parts[0]
+			value := parts[len(parts)-1]
+			if value != "unspecified" && value != "unset" && value != "false" {
+				out[path] = true
+			}
+		}
+	}
+	return out, nil
+}
+
+func loadRules(ctx context.Context, dir, base string) ([]RuleFile, error) {
+	if base == "" || base == emptyTree {
+		return nil, nil
+	}
+	out, err := gitRun(ctx, dir, "ls-tree", "-r", "--name-only", base)
+	if err != nil {
+		return nil, err
+	}
+	var paths []string
+	for _, p := range strings.Split(out, "\n") {
+		p = strings.TrimSpace(p)
+		name := filepath.Base(filepath.FromSlash(p))
+		if name == "REVIEW.md" || name == "AGENTS.md" || name == "CLAUDE.md" {
+			paths = append(paths, p)
+		}
+	}
+	sort.Strings(paths)
+	rules := make([]RuleFile, 0, len(paths))
+	for _, p := range paths {
+		content, err := gitRun(ctx, dir, "show", base+":"+p)
+		if err != nil {
+			continue
+		}
+		rules = append(rules, RuleFile{Path: p, Content: content})
+	}
+	return rules, nil
+}

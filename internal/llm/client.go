@@ -1,0 +1,137 @@
+package llm
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"iter"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+)
+
+const (
+	ProtocolOpenAIChat      = "openai-chat"
+	ProtocolOpenAIResponses = "openai-responses"
+	ProtocolAnthropic       = "anthropic"
+)
+
+type Provider struct {
+	Name      string `json:"name"`
+	Protocol  string `json:"protocol,omitempty"`
+	BaseURL   string `json:"base_url"`
+	APIKeyEnv string `json:"api_key_env,omitempty"`
+	APIKey    string `json:"-"`
+}
+
+type Client struct {
+	Provider    Provider
+	HTTPClient  *http.Client
+	UserAgent   string
+	IdleTimeout time.Duration
+}
+
+func (c *Client) httpClient() *http.Client {
+	if c.HTTPClient != nil {
+		return c.HTTPClient
+	}
+	return http.DefaultClient
+}
+
+func (c *Client) idleTimeout(d time.Duration) time.Duration {
+	if d > 0 {
+		return d
+	}
+	if c.IdleTimeout > 0 {
+		return c.IdleTimeout
+	}
+	return 120 * time.Second
+}
+
+func endpoint(base, path string) string {
+	base = strings.TrimRight(base, "/")
+	if strings.HasSuffix(base, "/v1") && strings.HasPrefix(path, "/v1/") {
+		path = strings.TrimPrefix(path, "/v1")
+	}
+	return base + path
+}
+
+func (c *Client) newRequest(ctx context.Context, protocol string, payload any) (*http.Request, error) {
+	var path string
+	switch protocol {
+	case ProtocolOpenAIChat:
+		path = "/v1/chat/completions"
+	case ProtocolOpenAIResponses:
+		path = "/v1/responses"
+	case ProtocolAnthropic:
+		path = "/v1/messages"
+	default:
+		return nil, fmt.Errorf("unknown protocol %q", protocol)
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint(c.Provider.BaseURL, path), bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "text/event-stream")
+	if c.UserAgent != "" {
+		req.Header.Set("User-Agent", c.UserAgent)
+	}
+	key := c.Provider.APIKey
+	if key == "" && c.Provider.APIKeyEnv != "" {
+		key = strings.TrimSpace(os.Getenv(c.Provider.APIKeyEnv))
+	}
+	if key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
+		if protocol == ProtocolAnthropic {
+			req.Header.Set("x-api-key", key)
+		}
+	}
+	if protocol == ProtocolAnthropic {
+		req.Header.Set("anthropic-version", "2023-06-01")
+	}
+	return req, nil
+}
+
+func (c *Client) post(ctx context.Context, protocol string, payload any) (*http.Response, error) {
+	req, err := c.newRequest(ctx, protocol, payload)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.httpClient().Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+		return nil, &HTTPError{StatusCode: resp.StatusCode, Body: strings.TrimSpace(string(b))}
+	}
+	return resp, nil
+}
+
+func (c *Client) Stream(ctx context.Context, req Request) iter.Seq2[Event, error] {
+	protocol := c.Provider.Protocol
+	if protocol == "" {
+		protocol = ProtocolOpenAIChat
+	}
+	switch protocol {
+	case ProtocolOpenAIChat:
+		return c.streamOpenAIChat(ctx, req)
+	case ProtocolOpenAIResponses:
+		return c.streamOpenAIResponses(ctx, req)
+	case ProtocolAnthropic:
+		return c.streamAnthropic(ctx, req)
+	default:
+		return func(yield func(Event, error) bool) {
+			yield(Event{}, fmt.Errorf("unknown protocol %q", protocol))
+		}
+	}
+}

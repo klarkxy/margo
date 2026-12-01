@@ -1,0 +1,15 @@
+{
+  "name": "dsh-editor-pr18-ed6fc855",
+  "description": "klarkxy/dsh-editor PR #18 (mask recognized credentials in sent chat messages), first commit. Expected findings are Devin Review's findings on this commit; they have not been independently confirmed.",
+  "repo": "https://github.com/klarkxy/dsh-editor.git",
+  "base": "6ffad32bdbd0b3844da7caad39e8090ce333f08f",
+  "head": "ed6fc855ce7ed124e90094ffa9a18a9d9ca2b210",
+  "setup": ["pnpm install --frozen-lockfile --ignore-scripts"],
+  "expected": [
+    { "id": "D1", "kind": "bug", "path": "packages/dsh-editor-shell/src/client/chat-history.tsx", "start_line": 142, "end_line": 142, "summary": "排队等待发送的消息仍以明文显示其中的凭据", "source": "devin" },
+    { "id": "D2", "kind": "bug", "path": "packages/dsh-editor-shell/src/model/secret-mask.ts", "start_line": 503, "end_line": 511, "summary": "URL 协议为大写时，其中的密码不会被遮罩", "source": "devin" },
+    { "id": "D3", "kind": "bug", "path": "packages/dsh-editor-shell/src/model/secret-mask.ts", "start_line": 485, "end_line": 492, "summary": "正文只引用了私钥标题行时，也会把后续聊天正文整段遮住", "source": "devin" },
+    { "id": "D4", "kind": "investigate", "path": "packages/dsh-editor-shell/src/client/chat-secret-text.tsx", "start_line": 34, "end_line": 42, "summary": "凭据显隐按钮没有使用现有的图标按钮组件", "source": "devin" },
+    { "id": "D5", "kind": "investigate", "path": "packages/dsh-editor-shell/src/client/chat-secret-text.spec.tsx", "start_line": 84, "end_line": 90, "summary": "显隐测试没有覆盖实际聊天界面中的键盘操作", "source": "devin" }
+  ]
+}

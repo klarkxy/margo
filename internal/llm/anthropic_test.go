@@ -1,0 +1,151 @@
+package llm
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+)
+
+func TestAnthropicRequestAndStream(t *testing.T) {
+	var body map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/messages" {
+			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+		if r.Header.Get("anthropic-version") == "" {
+			t.Errorf("missing anthropic-version")
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		writeSSE(w, `{"type":"message_start","usage":{"input_tokens":11,"cache_read_input_tokens":40,"cache_creation_input_tokens":5}}`)
+		writeSSE(w, `{"type":"content_block_start","index":0,"content_block":{"type":"thinking"}}`)
+		writeSSE(w, `{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"think"}}`)
+		writeSSE(w, `{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig"}}`)
+		writeSSE(w, `{"type":"content_block_stop","index":0}`)
+		writeSSE(w, `{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"read_file"}}`)
+		writeSSE(w, `{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"path\":"}}`)
+		writeSSE(w, `{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"\"x\"}"}}`)
+		writeSSE(w, `{"type":"content_block_stop","index":1}`)
+		writeSSE(w, `{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":12}}`)
+		writeSSE(w, `{"type":"message_stop"}`)
+	}))
+	defer server.Close()
+	client := &Client{Provider: Provider{Name: "test", Protocol: ProtocolAnthropic, BaseURL: server.URL, APIKey: "test-key"}, IdleTimeout: time.Second}
+	req := Request{
+		Model:  "model",
+		System: "system",
+		Effort: "high",
+		Messages: []Message{{Role: "user", Parts: []Part{
+			{Kind: PartText, Text: "L1", Cache: true},
+			{Kind: PartText, Text: "L2", Cache: true},
+			{Kind: PartText, Text: "L3"},
+		}}},
+		Tools: []ToolDef{{Name: "read_file", Description: "read", Schema: json.RawMessage(`{"type":"object"}`)}},
+	}
+	events := collectEvents(t, client, req)
+	system := body["system"].([]any)
+	systemBlock := system[0].(map[string]any)
+	if systemBlock["cache_control"].(map[string]any)["type"] != "ephemeral" {
+		t.Fatalf("system cache breakpoint missing: %#v", systemBlock)
+	}
+	if body["thinking"].(map[string]any)["budget_tokens"].(float64) != 24576 {
+		t.Fatalf("wrong thinking budget: %#v", body["thinking"])
+	}
+	if body["max_tokens"].(float64) != 25600 {
+		t.Fatalf("high effort max_tokens was not raised above budget: %#v", body["max_tokens"])
+	}
+	messages := body["messages"].([]any)
+	blocks := messages[0].(map[string]any)["content"].([]any)
+	cacheCount := 0
+	for _, block := range blocks {
+		if block.(map[string]any)["cache_control"] != nil {
+			cacheCount++
+		}
+	}
+	if cacheCount != 3 {
+		t.Fatalf("expected L1/L2/last breakpoints in first message, got %d: %#v", cacheCount, blocks)
+	}
+	var reasoning *ReasoningBlock
+	var args string
+	var inputUsage, outputUsage bool
+	var done bool
+	for _, ev := range events {
+		switch ev.Kind {
+		case EventReasoningDelta:
+			if ev.Reasoning != nil && ev.Reasoning.Complete {
+				reasoning = ev.Reasoning
+			}
+		case EventToolCallArgsDelta:
+			args += ev.ToolCall.Args
+		case EventUsage:
+			if ev.Usage.UncachedInput == 11 && ev.Usage.CacheRead == 40 && ev.Usage.CacheWrite == 5 {
+				inputUsage = true
+			}
+			if ev.Usage.Output == 12 {
+				outputUsage = true
+			}
+		case EventDone:
+			done = true
+		}
+	}
+	if reasoning == nil || reasoning.Text != "think" || reasoning.Signature != "sig" {
+		t.Fatalf("reasoning block not assembled: %#v", reasoning)
+	}
+	if args != `{"path":"x"}` || !done || !inputUsage || !outputUsage {
+		t.Fatalf("bad stream args=%q done=%v input=%v output=%v", args, done, inputUsage, outputUsage)
+	}
+}
+
+func TestAnthropicReasoningRoundTripEncoding(t *testing.T) {
+	messages := anthropicMessages([]Message{{Role: "assistant", Parts: []Part{{Kind: PartReasoning, Reasoning: &ReasoningBlock{Protocol: ProtocolAnthropic, Text: "thinking text", Signature: "signature"}}}}})
+	blocks := messages[0].(map[string]any)["content"].([]any)
+	block := blocks[0].(map[string]any)
+	if block["type"] != "thinking" || block["thinking"] != "thinking text" || block["signature"] != "signature" {
+		t.Fatalf("thinking block not round-tripped: %#v", block)
+	}
+}
+
+func TestAnthropicRedactedThinkingAndEmptyMessages(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		writeSSE(w, `{"type":"content_block_start","index":0,"content_block":{"type":"redacted_thinking","data":"opaque"}}`)
+		writeSSE(w, `{"type":"content_block_stop","index":0}`)
+		writeSSE(w, `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}`)
+		writeSSE(w, `{"type":"message_stop"}`)
+	}))
+	defer server.Close()
+	client := &Client{Provider: Provider{Name: "test", Protocol: ProtocolAnthropic, BaseURL: server.URL}, IdleTimeout: time.Second}
+	events := collectEvents(t, client, Request{Model: "m", System: "s", Messages: []Message{TextMessage("user", "x")}})
+	var raw string
+	for _, ev := range events {
+		if ev.Reasoning != nil {
+			raw = string(ev.Reasoning.Raw)
+		}
+	}
+	if raw != `{"type":"redacted_thinking","data":"opaque"}` {
+		t.Fatalf("redacted raw %q", raw)
+	}
+	messages := anthropicMessages([]Message{{Role: "assistant", Parts: []Part{{Kind: PartText, Text: ""}}}, {Role: "user", Parts: []Part{{Kind: PartText, Text: "x"}}}})
+	if len(messages) != 1 {
+		t.Fatalf("empty message was not omitted: %#v", messages)
+	}
+}
+
+func TestAnthropicRedactedThinkingRoundTrip(t *testing.T) {
+	raw := json.RawMessage(`{"type":"redacted_thinking","data":"opaque"}`)
+	messages := anthropicMessages([]Message{{
+		Role: "assistant",
+		Parts: []Part{
+			{Kind: PartReasoning, Reasoning: &ReasoningBlock{Protocol: ProtocolAnthropic, Raw: raw}},
+			{Kind: PartText, Text: "answer"},
+		},
+	}})
+	blocks := messages[0].(map[string]any)["content"].([]any)
+	if blocks[0].(map[string]any)["type"] != "redacted_thinking" || blocks[0].(map[string]any)["data"] != "opaque" {
+		t.Fatalf("redacted block not round-tripped: %#v", blocks[0])
+	}
+}

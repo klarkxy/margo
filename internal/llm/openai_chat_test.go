@@ -1,0 +1,112 @@
+package llm
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+)
+
+func collectEvents(t *testing.T, client *Client, req Request) []Event {
+	t.Helper()
+	var events []Event
+	for ev, err := range client.Stream(context.Background(), req) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		events = append(events, ev)
+	}
+	return events
+}
+
+func TestOpenAIChatRequestAndStream(t *testing.T) {
+	var body map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+		if r.Header.Get("Authorization") != "Bearer test-key" {
+			t.Errorf("missing authorization")
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		writeSSE(w, `{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-1","type":"function","function":{"name":"read_file","arguments":"{\"path\":"}}]}}]}`)
+		writeSSE(w, `{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"x\"}"}}]}}]}`)
+		writeSSE(w, `{"choices":[{"finish_reason":"tool_calls"}]}`)
+		writeSSE(w, `{"usage":{"prompt_tokens":100,"completion_tokens":9,"prompt_tokens_details":{"cached_tokens":40},"completion_tokens_details":{"reasoning_tokens":3}}}`)
+		writeSSE(w, `[DONE]`)
+	}))
+	defer server.Close()
+	client := &Client{Provider: Provider{Name: "test", Protocol: ProtocolOpenAIChat, BaseURL: server.URL, APIKey: "test-key"}, IdleTimeout: time.Second}
+	req := Request{
+		Model:  "model",
+		System: "system",
+		Effort: "low",
+		Messages: []Message{
+			{Role: "user", Parts: []Part{{Kind: PartText, Text: "L1"}, {Kind: PartText, Text: "L2"}, {Kind: PartText, Text: "L3"}}},
+			{Role: "assistant", Parts: []Part{{Kind: PartReasoning, Reasoning: &ReasoningBlock{Protocol: ProtocolOpenAIChat, Text: "remembered reasoning"}}, {Kind: PartToolUse, ToolUse: &ToolUse{ID: "call-old", Name: "read_file", Args: json.RawMessage(`{"path":"old"}`)}}}},
+		},
+		Tools: []ToolDef{{Name: "read_file", Description: "read", Schema: json.RawMessage(`{"type":"object"}`)}},
+	}
+	events := collectEvents(t, client, req)
+	if body["stream"] != true {
+		t.Fatal("stream was not true")
+	}
+	if body["reasoning_effort"] != "low" {
+		t.Fatalf("missing reasoning_effort: %#v", body)
+	}
+	streamOptions := body["stream_options"].(map[string]any)
+	if streamOptions["include_usage"] != true {
+		t.Fatalf("missing include_usage: %#v", streamOptions)
+	}
+	messages := body["messages"].([]any)
+	user := messages[1].(map[string]any)
+	content := user["content"].([]any)
+	if len(content) != 3 || content[0].(map[string]any)["type"] != "text" {
+		t.Fatalf("user content is not a three-part text array: %#v", content)
+	}
+	assistant := messages[2].(map[string]any)
+	if assistant["reasoning_content"] != "remembered reasoning" {
+		t.Fatalf("reasoning was not round-tripped: %#v", assistant)
+	}
+	var args string
+	var usage *Usage
+	var done bool
+	var ended bool
+	for _, ev := range events {
+		switch ev.Kind {
+		case EventToolCallArgsDelta:
+			args += ev.ToolCall.Args
+		case EventToolCallEnd:
+			ended = true
+		case EventUsage:
+			usage = ev.Usage
+		case EventDone:
+			done = true
+		}
+	}
+	if args != `{"path":"x"}` || !ended || !done {
+		t.Fatalf("bad tool stream args=%q ended=%v done=%v", args, ended, done)
+	}
+	if usage == nil || usage.UncachedInput != 60 || usage.CacheRead != 40 || usage.Output != 9 || usage.Reasoning != 3 {
+		t.Fatalf("usage not normalized: %#v", usage)
+	}
+}
+
+func writeSSE(w http.ResponseWriter, data string) {
+	_, _ = w.Write([]byte("data: " + data + "\n\n"))
+	if f, ok := w.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func TestUsageTotalExcludesReasoning(t *testing.T) {
+	u := Usage{UncachedInput: 1, CacheRead: 2, CacheWrite: 4, Output: 8, Reasoning: 16}
+	if u.Total() != 15 {
+		t.Fatalf("total %d", u.Total())
+	}
+}

@@ -1,0 +1,392 @@
+package diff
+
+import (
+	"bytes"
+	"fmt"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+)
+
+type Status string
+
+const (
+	StatusAdded    Status = "added"
+	StatusDeleted  Status = "deleted"
+	StatusModified Status = "modified"
+	StatusRenamed  Status = "renamed"
+)
+
+type LineKind byte
+
+const (
+	LineContext LineKind = ' '
+	LineAdded   LineKind = '+'
+	LineRemoved LineKind = '-'
+)
+
+type Line struct {
+	Kind     LineKind
+	Text     string
+	HeadLine int
+	BaseLine int
+	NoEOL    bool
+}
+
+type Hunk struct {
+	BaseStart int
+	BaseCount int
+	HeadStart int
+	HeadCount int
+	Section   string
+	Lines     []Line
+}
+
+type File struct {
+	Path           string
+	OldPath        string
+	Status         Status
+	Added          int
+	Deleted        int
+	Binary         bool
+	Generated      bool
+	Lockfile       bool
+	ExcludedReason string
+	Hunks          []*Hunk
+}
+
+type Set struct {
+	Files []*File
+}
+
+var hunkHeader = regexp.MustCompile(`^@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@(.*)$`)
+
+func Parse(data []byte) (*Set, error) {
+	s := &Set{}
+	rawLines := bytes.Split(data, []byte{'\n'})
+	lines := make([]string, 0, len(rawLines))
+	for _, raw := range rawLines {
+		lines = append(lines, string(raw))
+	}
+	if len(lines) > 0 && lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+	for i := 0; i < len(lines); {
+		if !strings.HasPrefix(lines[i], "diff --git ") {
+			i++
+			continue
+		}
+		start := i
+		i++
+		for i < len(lines) && !strings.HasPrefix(lines[i], "diff --git ") {
+			i++
+		}
+		f, err := parseFile(lines[start:i])
+		if err != nil {
+			return nil, fmt.Errorf("parse diff section starting at line %d: %w", start+1, err)
+		}
+		if f != nil {
+			s.Files = append(s.Files, f)
+		}
+	}
+	return s, nil
+}
+
+func parseFile(lines []string) (*File, error) {
+	f := &File{Status: StatusModified}
+	var oldPath, newPath string
+	var inHunk bool
+	var h *Hunk
+	for _, line := range lines {
+		if strings.HasPrefix(line, "diff --git ") {
+			a, b := parseDiffGitPaths(line)
+			oldPath, newPath = a, b
+			continue
+		}
+		if strings.HasPrefix(line, "old mode ") || strings.HasPrefix(line, "new mode ") || strings.HasPrefix(line, "index ") || strings.HasPrefix(line, "similarity index ") || strings.HasPrefix(line, "dissimilarity index ") {
+			continue
+		}
+		if strings.HasPrefix(line, "new file mode ") {
+			f.Status = StatusAdded
+			continue
+		}
+		if strings.HasPrefix(line, "deleted file mode ") {
+			f.Status = StatusDeleted
+			continue
+		}
+		if strings.HasPrefix(line, "rename from ") {
+			f.OldPath = strings.TrimPrefix(line, "rename from ")
+			f.Status = StatusRenamed
+			continue
+		}
+		if strings.HasPrefix(line, "rename to ") {
+			f.Path = strings.TrimPrefix(line, "rename to ")
+			f.Status = StatusRenamed
+			continue
+		}
+		if strings.HasPrefix(line, "Binary files ") || strings.HasPrefix(line, "GIT binary patch") {
+			f.Binary = true
+			continue
+		}
+		if strings.HasPrefix(line, "--- ") {
+			p := strings.TrimPrefix(line, "--- ")
+			if p != "/dev/null" {
+				oldPath = stripDiffPrefix(p)
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "+++ ") {
+			p := strings.TrimPrefix(line, "+++ ")
+			if p != "/dev/null" {
+				newPath = stripDiffPrefix(p)
+			}
+			continue
+		}
+		if m := hunkHeader.FindStringSubmatch(line); m != nil {
+			h = &Hunk{
+				BaseStart: atoiDefault(m[1], 0),
+				BaseCount: atoiDefault(m[2], 1),
+				HeadStart: atoiDefault(m[3], 0),
+				HeadCount: atoiDefault(m[4], 1),
+				Section:   m[5],
+			}
+			f.Hunks = append(f.Hunks, h)
+			inHunk = true
+			continue
+		}
+		if !inHunk || h == nil {
+			continue
+		}
+		if line == `\ No newline at end of file` {
+			if len(h.Lines) > 0 {
+				h.Lines[len(h.Lines)-1].NoEOL = true
+			}
+			continue
+		}
+		if line == "" {
+			line = " "
+		}
+		kind := LineKind(line[0])
+		text := ""
+		if len(line) > 1 {
+			text = line[1:]
+		}
+		l := Line{Kind: kind, Text: text}
+		switch kind {
+		case LineContext:
+			h.Lines = append(h.Lines, l)
+		case LineAdded:
+			h.Lines = append(h.Lines, l)
+			f.Added++
+		case LineRemoved:
+			h.Lines = append(h.Lines, l)
+			f.Deleted++
+		default:
+			continue
+		}
+	}
+	assignLineNumbers(f)
+	if f.Path == "" {
+		if f.Status == StatusDeleted {
+			f.Path = oldPath
+		} else {
+			f.Path = newPath
+		}
+	}
+	if f.OldPath == "" && f.Status == StatusRenamed {
+		f.OldPath = oldPath
+	}
+	if f.Status == "" {
+		f.Status = StatusModified
+	}
+	return f, nil
+}
+
+func parseDiffGitPaths(line string) (string, string) {
+	rest := strings.TrimPrefix(line, "diff --git ")
+	parts := strings.Split(rest, " b/")
+	if len(parts) != 2 {
+		return "", ""
+	}
+	return stripDiffPrefix(parts[0]), stripDiffPrefix("b/" + parts[1])
+}
+
+func stripDiffPrefix(p string) string {
+	p = strings.Trim(p, "\"")
+	p = strings.TrimPrefix(p, "a/")
+	p = strings.TrimPrefix(p, "b/")
+	return p
+}
+
+func atoiDefault(s string, def int) int {
+	if s == "" {
+		return def
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		return def
+	}
+	return n
+}
+
+func assignLineNumbers(f *File) {
+	for _, h := range f.Hunks {
+		base, head := h.BaseStart, h.HeadStart
+		for i := range h.Lines {
+			l := &h.Lines[i]
+			switch l.Kind {
+			case LineContext:
+				l.BaseLine = base
+				l.HeadLine = head
+				base++
+				head++
+			case LineAdded:
+				l.HeadLine = head
+				head++
+			case LineRemoved:
+				l.BaseLine = base
+				base++
+			}
+		}
+	}
+}
+
+func (s *Set) Sort() {
+	sort.Slice(s.Files, func(i, j int) bool { return s.Files[i].Path < s.Files[j].Path })
+}
+
+func (s *Set) Reviewed() []*File {
+	var out []*File
+	for _, f := range s.Files {
+		if f.ExcludedReason == "" {
+			out = append(out, f)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+	return out
+}
+
+func (s *Set) Excluded() []*File {
+	var out []*File
+	for _, f := range s.Files {
+		if f.ExcludedReason != "" {
+			out = append(out, f)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+	return out
+}
+
+func (f *File) ChangedLines() int { return f.Added + f.Deleted }
+
+func (f *File) DisplayStatus() string {
+	if f.Status == StatusRenamed {
+		return "renamed from " + f.OldPath
+	}
+	return string(f.Status)
+}
+
+func (f *File) CommentableLines() map[int]bool {
+	m := map[int]bool{}
+	for _, h := range f.Hunks {
+		for _, l := range h.Lines {
+			if l.Kind == LineContext || l.Kind == LineAdded {
+				m[l.HeadLine] = true
+			}
+		}
+	}
+	return m
+}
+
+func IsBinaryData(data []byte) bool {
+	if len(data) > 8192 {
+		data = data[:8192]
+	}
+	return bytes.IndexByte(data, 0) >= 0
+}
+
+func NewAddedFile(path string, data []byte) *File {
+	f := &File{Path: path, Status: StatusAdded}
+	if IsBinaryData(data) {
+		f.Binary = true
+		return f
+	}
+	text := strings.ReplaceAll(string(data), "\r\n", "\n")
+	text = strings.TrimSuffix(text, "\n")
+	if text == "" {
+		return f
+	}
+	h := &Hunk{BaseStart: 0, BaseCount: 0, HeadStart: 1}
+	lines := strings.Split(text, "\n")
+	for i, line := range lines {
+		h.Lines = append(h.Lines, Line{Kind: LineAdded, Text: strings.TrimSuffix(line, "\r"), HeadLine: i + 1})
+		f.Added++
+	}
+	h.HeadCount = len(lines)
+	f.Hunks = append(f.Hunks, h)
+	return f
+}
+
+func NumberedFile(f *File, hunkIndexes []int) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "=== %s (%s, +%d -%d) ===\n", f.Path, f.DisplayStatus(), f.Added, f.Deleted)
+	if f.Status == StatusDeleted {
+		b.WriteString("(file deleted; read the old version with read_base_file)\n")
+		return b.String()
+	}
+	writeHunks := func(idx int) {
+		h := f.Hunks[idx]
+		if h.HeadCount == 0 {
+			fmt.Fprintf(&b, "@@ head after %d (deletion only) @@\n", h.HeadStart)
+		} else {
+			end := h.HeadStart + h.HeadCount - 1
+			fmt.Fprintf(&b, "@@ head %d-%d @@\n", h.HeadStart, end)
+		}
+		for _, l := range h.Lines {
+			switch l.Kind {
+			case LineContext:
+				fmt.Fprintf(&b, "%5d   %s\n", l.HeadLine, l.Text)
+			case LineAdded:
+				fmt.Fprintf(&b, "%5d + %s\n", l.HeadLine, l.Text)
+			case LineRemoved:
+				fmt.Fprintf(&b, "      - %s  [base %d]\n", l.Text, l.BaseLine)
+			}
+		}
+	}
+	if hunkIndexes == nil {
+		for i := range f.Hunks {
+			writeHunks(i)
+		}
+	} else {
+		for _, i := range hunkIndexes {
+			if i >= 0 && i < len(f.Hunks) {
+				writeHunks(i)
+			}
+		}
+	}
+	return b.String()
+}
+
+func Numbered(files []*File) string {
+	var b strings.Builder
+	for _, f := range files {
+		b.WriteString(NumberedFile(f, nil))
+		b.WriteByte('\n')
+	}
+	return strings.TrimSuffix(b.String(), "\n")
+}
+
+func NumberedItems(items []ItemRef) string {
+	var b strings.Builder
+	for _, item := range items {
+		b.WriteString(NumberedFile(item.File, item.Hunks))
+		b.WriteByte('\n')
+	}
+	return strings.TrimSuffix(b.String(), "\n")
+}
+
+type ItemRef struct {
+	File  *File
+	Hunks []int
+}

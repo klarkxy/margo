@@ -1,0 +1,89 @@
+package tools
+
+import (
+	"fmt"
+	"os"
+	pathpkg "path"
+	"path/filepath"
+	"strings"
+)
+
+func cleanRel(input string) (string, error) {
+	if input == "" {
+		return "", fmt.Errorf("path is required")
+	}
+	if strings.ContainsRune(input, 0) {
+		return "", fmt.Errorf("path contains a NUL byte")
+	}
+	slashed := strings.ReplaceAll(input, "\\", "/")
+	if filepath.IsAbs(input) || pathpkg.IsAbs(slashed) || len(slashed) > 1 && slashed[1] == ':' || strings.HasPrefix(slashed, "//") {
+		return "", fmt.Errorf("path must be relative to the repository")
+	}
+	clean := pathpkg.Clean(slashed)
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
+		return "", fmt.Errorf("path escapes the repository")
+	}
+	if deniedPath(clean) {
+		return "", fmt.Errorf("access to %s is denied", clean)
+	}
+	return clean, nil
+}
+
+func deniedPath(p string) bool {
+	p = strings.ToLower(strings.ReplaceAll(p, "\\", "/"))
+	for _, seg := range strings.Split(p, "/") {
+		if seg == ".git" || strings.HasPrefix(seg, ".env") || seg == ".npmrc" || seg == ".netrc" || strings.HasPrefix(seg, "id_rsa") {
+			return true
+		}
+		if strings.HasSuffix(seg, ".pem") || strings.HasSuffix(seg, ".key") {
+			return true
+		}
+	}
+	return false
+}
+
+func (env Env) secureJoin(root, input string) (string, string, error) {
+	rel, err := cleanRel(input)
+	if err != nil {
+		return "", "", err
+	}
+	rootAbs, err := filepath.Abs(root)
+	if err != nil {
+		return "", "", err
+	}
+	rootResolved, err := filepath.EvalSymlinks(rootAbs)
+	if err != nil {
+		rootResolved = rootAbs
+	}
+	candidate := filepath.Join(rootResolved, filepath.FromSlash(rel))
+	resolved, err := filepath.EvalSymlinks(candidate)
+	if err != nil {
+		parent := filepath.Dir(candidate)
+		resolvedParent, parentErr := filepath.EvalSymlinks(parent)
+		if parentErr == nil {
+			resolved = filepath.Join(resolvedParent, filepath.Base(candidate))
+		} else {
+			resolved = candidate
+		}
+	}
+	relToRoot, err := filepath.Rel(rootResolved, resolved)
+	if err != nil || relToRoot == ".." || strings.HasPrefix(relToRoot, ".."+string(filepath.Separator)) {
+		return "", "", fmt.Errorf("path escapes the repository")
+	}
+	return rel, resolved, nil
+}
+
+func dependencyPath(p string) bool {
+	p = strings.ToLower(strings.ReplaceAll(p, "\\", "/"))
+	for _, seg := range strings.Split(p, "/") {
+		if seg == "node_modules" || seg == "vendor" {
+			return true
+		}
+	}
+	return false
+}
+
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}

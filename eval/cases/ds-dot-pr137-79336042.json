@@ -1,0 +1,16 @@
+{
+  "name": "ds-dot-pr137-79336042",
+  "description": "klarkxy/ds-dot PR #137 (skip gitignored paths in delivery snapshots), first commit. Expected findings are Devin Review's findings on this commit; they have not been independently confirmed. D1-D3 sit within a few lines of each other, so automatic matching among them needs manual checking.",
+  "repo": "https://github.com/klarkxy/ds-dot.git",
+  "base": "d494fd39d6c23c8cb5b0c99ebc6d279b2652b823",
+  "head": "793360421b9665dafcf62b37203ff7ba9eb15ed8",
+  "setup": ["pnpm install --frozen-lockfile --ignore-scripts"],
+  "expected": [
+    { "id": "D1", "kind": "bug", "path": "src/service.ts", "start_line": 4714, "end_line": 4720, "summary": "后续基线把仍然存在的文件标记为已删除", "source": "devin" },
+    { "id": "D2", "kind": "bug", "path": "src/service.ts", "start_line": 4729, "end_line": 4729, "summary": "交付漏掉了 Git 忽略目录中被显式跟踪文件的删除", "source": "devin" },
+    { "id": "D3", "kind": "bug", "path": "src/service.ts", "start_line": 4720, "end_line": 4720, "summary": "首次构建生成的被忽略产物仍会阻断交付", "source": "devin" },
+    { "id": "D4", "kind": "investigate", "path": "src/snapshot-exclusions.spec.ts", "start_line": 395, "end_line": 398, "summary": "Git 回退测试在 Linux 上仍能找到 Git，覆盖不到回退路径", "source": "devin" },
+    { "id": "D5", "kind": "investigate", "path": "src/acceptance.ts", "start_line": 425, "end_line": 432, "summary": "验收逐文件检查排除项，复杂度仍为二次", "source": "devin" },
+    { "id": "D6", "kind": "investigate", "path": "docs/reference.md", "start_line": 30, "end_line": 30, "summary": "文档没有同步交付文件范围的变化", "source": "devin" }
+  ]
+}

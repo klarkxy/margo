@@ -1,0 +1,117 @@
+package sink
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+
+	"github.com/klarkxy/margo/internal/diff"
+	"github.com/klarkxy/margo/internal/finding"
+	"github.com/klarkxy/margo/internal/llm"
+)
+
+type Metadata struct {
+	Model    string         `json:"model"`
+	Effort   string         `json:"effort,omitempty"`
+	Verify   string         `json:"verify"`
+	Usage    llm.Usage      `json:"usage"`
+	Excluded []ExcludedFile `json:"excluded,omitempty"`
+	LogDir   string         `json:"log_dir,omitempty"`
+}
+
+type ExcludedFile struct {
+	Path   string `json:"path"`
+	Reason string `json:"reason"`
+}
+
+func ExcludedFiles(set *diff.Set) []ExcludedFile {
+	var out []ExcludedFile
+	for _, f := range set.Excluded() {
+		out = append(out, ExcludedFile{Path: f.Path, Reason: f.ExcludedReason})
+	}
+	return out
+}
+
+func SortFindings(findings []finding.Finding) {
+	sort.SliceStable(findings, func(i, j int) bool {
+		if findings[i].Severity != findings[j].Severity {
+			return findings[i].Severity == finding.SeverityHigh
+		}
+		if findings[i].Path != findings[j].Path {
+			return findings[i].Path < findings[j].Path
+		}
+		return findings[i].StartLine < findings[j].StartLine
+	})
+}
+
+func Terminal(findings []finding.Finding, verbose bool) string {
+	SortFindings(findings)
+	if len(findings) == 0 {
+		return "No findings.\n"
+	}
+	var b strings.Builder
+	for _, f := range findings {
+		fmt.Fprintf(&b, "[%s/%s] %s:%d", f.Kind, f.Severity, f.Path, f.StartLine)
+		if f.EndLine != f.StartLine {
+			fmt.Fprintf(&b, "-%d", f.EndLine)
+		}
+		fmt.Fprintf(&b, " %s\n", f.Title)
+		fmt.Fprintf(&b, "  %s\n", f.Scenario)
+		if verbose {
+			for _, ev := range f.Evidence {
+				fmt.Fprintf(&b, "  evidence: %s:%d-%d %s\n", ev.Path, ev.StartLine, ev.EndLine, ev.Note)
+			}
+			if f.Example != "" {
+				fmt.Fprintf(&b, "  example: %s\n", f.Example)
+			}
+			if f.Fix != "" {
+				fmt.Fprintf(&b, "  fix: %s\n", f.Fix)
+			}
+			fmt.Fprintf(&b, "  inline: %v\n", f.Inline)
+		}
+	}
+	return b.String()
+}
+
+func Markdown(findings []finding.Finding, meta Metadata) string {
+	SortFindings(findings)
+	var b strings.Builder
+	b.WriteString("# Margo review\n\n")
+	fmt.Fprintf(&b, "Model: `%s`  \nVerify: `%s`  \n", meta.Model, meta.Verify)
+	if len(findings) == 0 {
+		b.WriteString("\nNo findings.\n")
+	} else {
+		for _, f := range findings {
+			fmt.Fprintf(&b, "\n## [%s/%s] %s\n\n", f.Kind, f.Severity, f.Title)
+			fmt.Fprintf(&b, "`%s:%d", f.Path, f.StartLine)
+			if f.EndLine != f.StartLine {
+				fmt.Fprintf(&b, "-%d", f.EndLine)
+			}
+			b.WriteString("`\n\n")
+			fmt.Fprintf(&b, "%s\n", f.Scenario)
+			if len(f.Evidence) > 0 {
+				b.WriteString("\nEvidence:\n")
+				for _, ev := range f.Evidence {
+					fmt.Fprintf(&b, "- `%s:%d-%d` %s\n", ev.Path, ev.StartLine, ev.EndLine, ev.Note)
+				}
+			}
+			if f.Example != "" {
+				fmt.Fprintf(&b, "\nExample: %s\n", f.Example)
+			}
+			if f.Fix != "" {
+				fmt.Fprintf(&b, "\nFix: %s\n", f.Fix)
+			}
+		}
+	}
+	if len(meta.Excluded) > 0 {
+		b.WriteString("\n## Not reviewed\n\n")
+		for _, f := range meta.Excluded {
+			if f.Reason == "agent failed" {
+				fmt.Fprintf(&b, "Not reviewed (agent failed): `%s`\n", f.Path)
+			} else {
+				fmt.Fprintf(&b, "- `%s`: %s\n", f.Path, f.Reason)
+			}
+		}
+	}
+	return b.String()
+}

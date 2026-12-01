@@ -1,0 +1,229 @@
+package llm
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"iter"
+)
+
+func openAIChatPayload(req Request) map[string]any {
+	payload := map[string]any{
+		"model":    req.Model,
+		"stream":   true,
+		"messages": openAIChatMessages(req),
+		"stream_options": map[string]any{
+			"include_usage": true,
+		},
+	}
+	if len(req.Tools) > 0 {
+		tools := make([]any, 0, len(req.Tools))
+		for _, t := range req.Tools {
+			var schema any
+			_ = json.Unmarshal(t.Schema, &schema)
+			tools = append(tools, map[string]any{
+				"type": "function",
+				"function": map[string]any{
+					"name":        t.Name,
+					"description": t.Description,
+					"parameters":  schema,
+				},
+			})
+		}
+		payload["tools"] = tools
+	}
+	if req.Effort != "" {
+		payload["reasoning_effort"] = req.Effort
+	}
+	return payload
+}
+
+func textPartsContent(parts []Part) []any {
+	content := make([]any, 0, len(parts))
+	for _, p := range parts {
+		if p.Kind == PartText {
+			content = append(content, map[string]any{"type": "text", "text": p.Text})
+		}
+	}
+	return content
+}
+
+func openAIChatMessages(req Request) []any {
+	out := []any{map[string]any{"role": "system", "content": req.System}}
+	for _, m := range req.Messages {
+		if m.Role == "assistant" {
+			msg := map[string]any{"role": "assistant"}
+			var text string
+			var reasoning string
+			var calls []any
+			for _, p := range m.Parts {
+				switch p.Kind {
+				case PartText:
+					text += p.Text
+				case PartReasoning:
+					if p.Reasoning != nil && (p.Reasoning.Protocol == "" || p.Reasoning.Protocol == ProtocolOpenAIChat) {
+						reasoning += p.Reasoning.Text
+					}
+				case PartToolUse:
+					if p.ToolUse != nil {
+						args := "{}"
+						if len(p.ToolUse.Args) > 0 {
+							args = string(p.ToolUse.Args)
+						}
+						calls = append(calls, map[string]any{
+							"id":   p.ToolUse.ID,
+							"type": "function",
+							"function": map[string]any{
+								"name":      p.ToolUse.Name,
+								"arguments": args,
+							},
+						})
+					}
+				}
+			}
+			if text == "" {
+				msg["content"] = nil
+			} else {
+				msg["content"] = text
+			}
+			if reasoning != "" {
+				msg["reasoning_content"] = reasoning
+			}
+			if len(calls) > 0 {
+				msg["tool_calls"] = calls
+			}
+			out = append(out, msg)
+			continue
+		}
+		allText := true
+		for _, p := range m.Parts {
+			if p.Kind != PartText {
+				allText = false
+				break
+			}
+		}
+		if allText {
+			out = append(out, map[string]any{"role": "user", "content": textPartsContent(m.Parts)})
+			continue
+		}
+		for _, p := range m.Parts {
+			switch p.Kind {
+			case PartText:
+				out = append(out, map[string]any{"role": "user", "content": []any{map[string]any{"type": "text", "text": p.Text}}})
+			case PartToolResult:
+				if p.ToolResult != nil {
+					out = append(out, map[string]any{"role": "tool", "tool_call_id": p.ToolResult.ToolUseID, "content": p.ToolResult.Content})
+				}
+			}
+		}
+	}
+	return out
+}
+
+func (c *Client) streamOpenAIChat(ctx context.Context, req Request) iter.Seq2[Event, error] {
+	payload := openAIChatPayload(req)
+	resp, err := c.post(ctx, ProtocolOpenAIChat, payload)
+	if err != nil {
+		return func(yield func(Event, error) bool) { yield(Event{}, err) }
+	}
+	openCalls := map[int]bool{}
+	finishReason := ""
+	finished := false
+	return iterateSSE(ctx, resp, c.idleTimeout(req.IdleTimeout), func() bool { return finished }, func(msg sseMessage, yield func(Event, error) bool) bool {
+		if msg.Data == "" {
+			return true
+		}
+		if msg.Data == "[DONE]" {
+			finished = true
+			stop := finishReason
+			if stop == "" {
+				stop = "stop"
+			}
+			return yield(Event{Kind: EventDone, StopReason: stop}, nil)
+		}
+		var chunk struct {
+			Choices []struct {
+				Index int `json:"index"`
+				Delta struct {
+					Content          string `json:"content"`
+					ReasoningContent string `json:"reasoning_content"`
+					ToolCalls        []struct {
+						Index    int    `json:"index"`
+						ID       string `json:"id"`
+						Type     string `json:"type"`
+						Function struct {
+							Name      string `json:"name"`
+							Arguments string `json:"arguments"`
+						} `json:"function"`
+					} `json:"tool_calls"`
+				} `json:"delta"`
+				FinishReason string `json:"finish_reason"`
+			} `json:"choices"`
+			Usage *struct {
+				PromptTokens        int `json:"prompt_tokens"`
+				CompletionTokens    int `json:"completion_tokens"`
+				PromptTokensDetails struct {
+					CachedTokens int `json:"cached_tokens"`
+				} `json:"prompt_tokens_details"`
+				CompletionTokensDetails struct {
+					ReasoningTokens int `json:"reasoning_tokens"`
+				} `json:"completion_tokens_details"`
+			} `json:"usage"`
+		}
+		if err := json.Unmarshal([]byte(msg.Data), &chunk); err != nil {
+			return yield(Event{}, fmt.Errorf("decode openai chat stream event: %w", err))
+		}
+		for _, choice := range chunk.Choices {
+			if choice.Delta.Content != "" {
+				if !yield(Event{Kind: EventTextDelta, Text: choice.Delta.Content}, nil) {
+					return false
+				}
+			}
+			if choice.Delta.ReasoningContent != "" {
+				r := &ReasoningBlock{Protocol: ProtocolOpenAIChat, TextDelta: choice.Delta.ReasoningContent}
+				if !yield(Event{Kind: EventReasoningDelta, Text: choice.Delta.ReasoningContent, Reasoning: r}, nil) {
+					return false
+				}
+			}
+			for _, call := range choice.Delta.ToolCalls {
+				if !openCalls[call.Index] && (call.ID != "" || call.Function.Name != "") {
+					openCalls[call.Index] = true
+					if !yield(Event{Kind: EventToolCallStart, ToolCall: &ToolCallDelta{Index: call.Index, ID: call.ID, Name: call.Function.Name}}, nil) {
+						return false
+					}
+				}
+				if call.Function.Arguments != "" {
+					if !yield(Event{Kind: EventToolCallArgsDelta, ToolCall: &ToolCallDelta{Index: call.Index, Args: call.Function.Arguments}}, nil) {
+						return false
+					}
+				}
+			}
+			if choice.FinishReason != "" {
+				finishReason = choice.FinishReason
+				for idx := range openCalls {
+					delete(openCalls, idx)
+					if !yield(Event{Kind: EventToolCallEnd, ToolCall: &ToolCallDelta{Index: idx}}, nil) {
+						return false
+					}
+				}
+			}
+		}
+		if chunk.Usage != nil {
+			cached := chunk.Usage.PromptTokensDetails.CachedTokens
+			uncached := chunk.Usage.PromptTokens - cached
+			if uncached < 0 {
+				uncached = 0
+			}
+			u := &Usage{
+				UncachedInput: uncached,
+				CacheRead:     cached,
+				Output:        chunk.Usage.CompletionTokens,
+				Reasoning:     chunk.Usage.CompletionTokensDetails.ReasoningTokens,
+			}
+			if !yield(Event{Kind: EventUsage, Usage: u}, nil) {
+				return false
+			}
+		}
+		return true
+	})
+}

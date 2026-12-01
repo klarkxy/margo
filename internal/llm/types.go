@@ -1,0 +1,153 @@
+package llm
+
+import (
+	"encoding/json"
+	"fmt"
+	"time"
+)
+
+type Usage struct {
+	UncachedInput int `json:"uncached_input"`
+	CacheRead     int `json:"cache_read"`
+	CacheWrite    int `json:"cache_write"`
+	Output        int `json:"output"`
+	Reasoning     int `json:"reasoning"`
+}
+
+func (u *Usage) Add(o Usage) {
+	u.UncachedInput += o.UncachedInput
+	u.CacheRead += o.CacheRead
+	u.CacheWrite += o.CacheWrite
+	u.Output += o.Output
+	u.Reasoning += o.Reasoning
+}
+
+func (u Usage) Total() int {
+	return u.UncachedInput + u.CacheRead + u.CacheWrite + u.Output
+}
+
+func (u Usage) CacheHitRate() float64 {
+	den := u.UncachedInput + u.CacheRead + u.CacheWrite
+	if den == 0 {
+		return 0
+	}
+	return float64(u.CacheRead) / float64(den)
+}
+
+type ReasoningBlock struct {
+	Index            int             `json:"index,omitempty"`
+	Protocol         string          `json:"protocol,omitempty"`
+	Text             string          `json:"text,omitempty"`
+	Signature        string          `json:"signature,omitempty"`
+	EncryptedContent string          `json:"encrypted_content,omitempty"`
+	Raw              json.RawMessage `json:"raw,omitempty"`
+	TextDelta        string          `json:"-"`
+	SignatureDelta   string          `json:"-"`
+	Complete         bool            `json:"-"`
+}
+
+type ToolUse struct {
+	Index int             `json:"index,omitempty"`
+	ID    string          `json:"id"`
+	Name  string          `json:"name"`
+	Args  json.RawMessage `json:"args"`
+}
+
+type ToolResult struct {
+	ToolUseID string `json:"tool_use_id"`
+	Content   string `json:"content"`
+	IsError   bool   `json:"is_error,omitempty"`
+}
+
+type PartKind int
+
+const (
+	PartText PartKind = iota
+	PartToolUse
+	PartToolResult
+	PartReasoning
+)
+
+type Part struct {
+	Kind       PartKind        `json:"kind"`
+	Text       string          `json:"text,omitempty"`
+	ToolUse    *ToolUse        `json:"tool_use,omitempty"`
+	ToolResult *ToolResult     `json:"tool_result,omitempty"`
+	Reasoning  *ReasoningBlock `json:"reasoning,omitempty"`
+	Cache      bool            `json:"-"`
+}
+
+type Message struct {
+	Role  string `json:"role"`
+	Parts []Part `json:"parts"`
+}
+
+func TextMessage(role, text string) Message {
+	return Message{Role: role, Parts: []Part{{Kind: PartText, Text: text}}}
+}
+
+type ToolDef struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description"`
+	Schema      json.RawMessage `json:"schema"`
+}
+
+type Request struct {
+	Model       string
+	System      string
+	Messages    []Message
+	Tools       []ToolDef
+	Effort      string
+	MaxTokens   int
+	IdleTimeout time.Duration
+}
+
+type EventKind int
+
+const (
+	EventTextDelta EventKind = iota
+	EventReasoningDelta
+	EventToolCallStart
+	EventToolCallArgsDelta
+	EventToolCallEnd
+	EventUsage
+	EventDone
+)
+
+type ToolCallDelta struct {
+	Index int    `json:"index"`
+	ID    string `json:"id,omitempty"`
+	Name  string `json:"name,omitempty"`
+	Args  string `json:"args,omitempty"`
+}
+
+type Event struct {
+	Kind       EventKind       `json:"kind"`
+	Text       string          `json:"text,omitempty"`
+	Reasoning  *ReasoningBlock `json:"reasoning,omitempty"`
+	ToolCall   *ToolCallDelta  `json:"tool_call,omitempty"`
+	Usage      *Usage          `json:"usage,omitempty"`
+	StopReason string          `json:"stop_reason,omitempty"`
+}
+
+type HTTPError struct {
+	StatusCode int
+	Body       string
+}
+
+func (e *HTTPError) Error() string {
+	return fmt.Sprintf("model API returned HTTP %d: %s", e.StatusCode, e.Body)
+}
+
+func (e *HTTPError) Retryable() bool {
+	return e.StatusCode == 429 || e.StatusCode >= 500
+}
+
+type StreamClosedError struct{ Err error }
+
+func (e *StreamClosedError) Error() string {
+	if e.Err == nil {
+		return "model stream closed before completion"
+	}
+	return "model stream closed before completion: " + e.Err.Error()
+}

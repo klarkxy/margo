@@ -1,0 +1,269 @@
+package llm
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"iter"
+	"strings"
+)
+
+func effortBudget(effort string) int {
+	switch strings.ToLower(effort) {
+	case "low":
+		return 2048
+	case "medium":
+		return 8192
+	case "high":
+		return 24576
+	default:
+		return 0
+	}
+}
+
+func anthropicPayload(req Request) map[string]any {
+	maxTokens := req.MaxTokens
+	if maxTokens == 0 {
+		maxTokens = 16384
+	}
+	payload := map[string]any{
+		"model":      req.Model,
+		"max_tokens": maxTokens,
+		"stream":     true,
+		"system": []any{map[string]any{
+			"type":          "text",
+			"text":          req.System,
+			"cache_control": map[string]any{"type": "ephemeral"},
+		}},
+		"messages": anthropicMessages(req.Messages),
+	}
+	if len(req.Tools) > 0 {
+		tools := make([]any, 0, len(req.Tools))
+		for _, t := range req.Tools {
+			var schema any
+			_ = json.Unmarshal(t.Schema, &schema)
+			tools = append(tools, map[string]any{"name": t.Name, "description": t.Description, "input_schema": schema})
+		}
+		payload["tools"] = tools
+	}
+	if budget := effortBudget(req.Effort); budget > 0 {
+		payload["thinking"] = map[string]any{"type": "enabled", "budget_tokens": budget}
+		if maxTokens <= budget {
+			payload["max_tokens"] = budget + 1024
+		}
+	}
+	return payload
+}
+
+func anthropicMessages(messages []Message) []any {
+	out := make([]any, 0, len(messages))
+	var lastBlock map[string]any
+	for _, m := range messages {
+		blocks := make([]any, 0, len(m.Parts))
+		for _, p := range m.Parts {
+			switch p.Kind {
+			case PartText:
+				if p.Text == "" {
+					continue
+				}
+				b := map[string]any{"type": "text", "text": p.Text}
+				if p.Cache {
+					b["cache_control"] = map[string]any{"type": "ephemeral"}
+				}
+				blocks = append(blocks, b)
+				lastBlock = b
+			case PartToolUse:
+				if p.ToolUse == nil {
+					continue
+				}
+				input := any(map[string]any{})
+				if len(p.ToolUse.Args) > 0 {
+					var v any
+					if json.Unmarshal(p.ToolUse.Args, &v) == nil {
+						input = v
+					}
+				}
+				b := map[string]any{"type": "tool_use", "id": p.ToolUse.ID, "name": p.ToolUse.Name, "input": input}
+				blocks = append(blocks, b)
+				lastBlock = b
+			case PartToolResult:
+				if p.ToolResult == nil {
+					continue
+				}
+				b := map[string]any{"type": "tool_result", "tool_use_id": p.ToolResult.ToolUseID, "content": p.ToolResult.Content}
+				if p.ToolResult.IsError {
+					b["is_error"] = true
+				}
+				blocks = append(blocks, b)
+				lastBlock = b
+			case PartReasoning:
+				if p.Reasoning == nil || (p.Reasoning.Protocol != "" && p.Reasoning.Protocol != ProtocolAnthropic) {
+					continue
+				}
+				var b map[string]any
+				if len(p.Reasoning.Raw) > 0 && json.Unmarshal(p.Reasoning.Raw, &b) == nil {
+					// use the raw block verbatim
+				} else {
+					b = map[string]any{"type": "thinking", "thinking": p.Reasoning.Text, "signature": p.Reasoning.Signature}
+				}
+				blocks = append(blocks, b)
+				lastBlock = b
+			}
+		}
+		if len(blocks) == 0 {
+			continue
+		}
+		out = append(out, map[string]any{"role": m.Role, "content": blocks})
+	}
+	if lastBlock != nil {
+		lastBlock["cache_control"] = map[string]any{"type": "ephemeral"}
+	}
+	return out
+}
+
+type anthropicBlockState struct {
+	typeName  string
+	reasoning ReasoningBlock
+}
+
+func (c *Client) streamAnthropic(ctx context.Context, req Request) iter.Seq2[Event, error] {
+	payload := anthropicPayload(req)
+	resp, err := c.post(ctx, ProtocolAnthropic, payload)
+	if err != nil {
+		return func(yield func(Event, error) bool) { yield(Event{}, err) }
+	}
+	blocks := map[int]*anthropicBlockState{}
+	finished := false
+	inputUsageSent := false
+	return iterateSSE(ctx, resp, c.idleTimeout(req.IdleTimeout), func() bool { return finished }, func(msg sseMessage, yield func(Event, error) bool) bool {
+		if msg.Data == "" || msg.Data == "[DONE]" {
+			return true
+		}
+		var ev struct {
+			Type         string          `json:"type"`
+			Index        int             `json:"index"`
+			ContentBlock json.RawMessage `json:"content_block"`
+			Delta        json.RawMessage `json:"delta"`
+			Usage        struct {
+				InputTokens              int `json:"input_tokens"`
+				OutputTokens             int `json:"output_tokens"`
+				CacheReadInputTokens     int `json:"cache_read_input_tokens"`
+				CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
+				OutputTokensDetails      struct {
+					ThinkingTokens int `json:"thinking_tokens"`
+				} `json:"output_tokens_details"`
+			} `json:"usage"`
+			Error *struct {
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(msg.Data), &ev); err != nil {
+			return yield(Event{}, fmt.Errorf("decode anthropic stream event: %w", err))
+		}
+		if ev.Error != nil {
+			yield(Event{}, fmt.Errorf("anthropic stream error: %s", ev.Error.Message))
+			return false
+		}
+		switch ev.Type {
+		case "message_start":
+			if ev.Usage.InputTokens != 0 || ev.Usage.CacheReadInputTokens != 0 || ev.Usage.CacheCreationInputTokens != 0 {
+				inputUsageSent = true
+				u := &Usage{UncachedInput: ev.Usage.InputTokens, CacheRead: ev.Usage.CacheReadInputTokens, CacheWrite: ev.Usage.CacheCreationInputTokens}
+				if !yield(Event{Kind: EventUsage, Usage: u}, nil) {
+					return false
+				}
+			}
+		case "content_block_start":
+			var block struct {
+				Type string `json:"type"`
+				ID   string `json:"id"`
+				Name string `json:"name"`
+			}
+			_ = json.Unmarshal(ev.ContentBlock, &block)
+			st := &anthropicBlockState{typeName: block.Type}
+			if block.Type == "thinking" {
+				st.reasoning = ReasoningBlock{Index: ev.Index, Protocol: ProtocolAnthropic}
+			}
+			if block.Type == "redacted_thinking" {
+				r := &ReasoningBlock{Index: ev.Index, Protocol: ProtocolAnthropic, Raw: append([]byte(nil), ev.ContentBlock...), Complete: true}
+				return yield(Event{Kind: EventReasoningDelta, Reasoning: r}, nil)
+			}
+			blocks[ev.Index] = st
+			if block.Type == "tool_use" {
+				return yield(Event{Kind: EventToolCallStart, ToolCall: &ToolCallDelta{Index: ev.Index, ID: block.ID, Name: block.Name}}, nil)
+			}
+		case "content_block_delta":
+			var delta struct {
+				Type        string `json:"type"`
+				Text        string `json:"text"`
+				Thinking    string `json:"thinking"`
+				Signature   string `json:"signature"`
+				PartialJSON string `json:"partial_json"`
+			}
+			_ = json.Unmarshal(ev.Delta, &delta)
+			st := blocks[ev.Index]
+			switch delta.Type {
+			case "text_delta":
+				return yield(Event{Kind: EventTextDelta, Text: delta.Text}, nil)
+			case "thinking_delta":
+				if st != nil {
+					st.reasoning.Text += delta.Thinking
+				}
+				return yield(Event{Kind: EventReasoningDelta, Text: delta.Thinking, Reasoning: &ReasoningBlock{Index: ev.Index, Protocol: ProtocolAnthropic, TextDelta: delta.Thinking}}, nil)
+			case "signature_delta":
+				if st != nil {
+					st.reasoning.Signature += delta.Signature
+				}
+				return yield(Event{Kind: EventReasoningDelta, Reasoning: &ReasoningBlock{Index: ev.Index, Protocol: ProtocolAnthropic, SignatureDelta: delta.Signature}}, nil)
+			case "input_json_delta":
+				return yield(Event{Kind: EventToolCallArgsDelta, ToolCall: &ToolCallDelta{Index: ev.Index, Args: delta.PartialJSON}}, nil)
+			}
+		case "content_block_stop":
+			st := blocks[ev.Index]
+			if st == nil {
+				return true
+			}
+			delete(blocks, ev.Index)
+			if st.typeName == "tool_use" {
+				return yield(Event{Kind: EventToolCallEnd, ToolCall: &ToolCallDelta{Index: ev.Index}}, nil)
+			}
+			if st.typeName == "thinking" {
+				r := st.reasoning
+				r.Complete = true
+				return yield(Event{Kind: EventReasoningDelta, Reasoning: &r}, nil)
+			}
+		case "message_delta":
+			var delta struct {
+				StopReason string `json:"stop_reason"`
+			}
+			_ = json.Unmarshal(ev.Delta, &delta)
+			if !inputUsageSent && (ev.Usage.InputTokens != 0 || ev.Usage.CacheReadInputTokens != 0 || ev.Usage.CacheCreationInputTokens != 0) {
+				inputUsageSent = true
+				u := &Usage{UncachedInput: ev.Usage.InputTokens, CacheRead: ev.Usage.CacheReadInputTokens, CacheWrite: ev.Usage.CacheCreationInputTokens}
+				if !yield(Event{Kind: EventUsage, Usage: u}, nil) {
+					return false
+				}
+			}
+			if ev.Usage.OutputTokens != 0 || ev.Usage.OutputTokensDetails.ThinkingTokens != 0 {
+				if !yield(Event{Kind: EventUsage, Usage: &Usage{Output: ev.Usage.OutputTokens, Reasoning: ev.Usage.OutputTokensDetails.ThinkingTokens}}, nil) {
+					return false
+				}
+			}
+			if delta.StopReason != "" {
+				if !yield(Event{Kind: EventDone, StopReason: delta.StopReason}, nil) {
+					return false
+				}
+			}
+		case "message_stop":
+			finished = true
+		}
+		return true
+	})
+}
+
+func PromptCacheKey(system, repoContext string) string {
+	sum := sha256.Sum256([]byte(system + repoContext))
+	return hex.EncodeToString(sum[:])[:32]
+}
