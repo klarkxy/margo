@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 )
 
@@ -46,7 +47,30 @@ func ConfigDir() (string, error) {
 	return filepath.Join(dir, "margo"), nil
 }
 
+var testCacheDir struct {
+	sync.RWMutex
+	dir string
+}
+
+func SetCacheDirForTest(dir string) func() {
+	testCacheDir.Lock()
+	previous := testCacheDir.dir
+	testCacheDir.dir = dir
+	testCacheDir.Unlock()
+	return func() {
+		testCacheDir.Lock()
+		testCacheDir.dir = previous
+		testCacheDir.Unlock()
+	}
+}
+
 func CacheDir() (string, error) {
+	testCacheDir.RLock()
+	override := testCacheDir.dir
+	testCacheDir.RUnlock()
+	if override != "" {
+		return override, nil
+	}
 	dir, err := os.UserCacheDir()
 	if err != nil {
 		return "", err

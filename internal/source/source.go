@@ -54,6 +54,14 @@ type Options struct {
 	Head    string
 }
 
+type PROptions struct {
+	RepoDir string
+	Remote  string
+	PR      *PRRef
+	HeadSHA string
+	BaseSHA string
+}
+
 const emptyTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
 func gitRun(ctx context.Context, dir string, args ...string) (string, error) {
@@ -138,6 +146,57 @@ func prepareWorktree(ctx context.Context, dir string) (*ReviewInput, func(), err
 	return &ReviewInput{Mode: ModeWorktree, RepoDir: dir, MainDir: dir, Base: base, Diff: set, Rules: rules}, func() {}, nil
 }
 
+func PreparePR(ctx context.Context, opts PROptions) (*ReviewInput, func(), error) {
+	if opts.PR == nil || opts.PR.Number <= 0 {
+		return nil, nil, fmt.Errorf("PR metadata is required")
+	}
+	if opts.HeadSHA == "" || opts.BaseSHA == "" {
+		return nil, nil, fmt.Errorf("PR head and base SHAs are required")
+	}
+	dir := opts.RepoDir
+	if dir == "" {
+		var err error
+		dir, err = os.Getwd()
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, nil, err
+	}
+	if _, err := gitRun(ctx, abs, "rev-parse", "--is-inside-work-tree"); err != nil {
+		return nil, nil, err
+	}
+	remote := opts.Remote
+	if remote == "" {
+		remote = "origin"
+	}
+	headRef := fmt.Sprintf("refs/margo/pull/%d/head", opts.PR.Number)
+	fetchSpec := fmt.Sprintf("+refs/pull/%d/head:%s", opts.PR.Number, headRef)
+	if _, err := gitRun(ctx, abs, "fetch", "--no-tags", remote, fetchSpec); err != nil {
+		return nil, nil, err
+	}
+	fetchedHead, err := resolveCommit(ctx, abs, headRef)
+	if err != nil {
+		return nil, nil, fmt.Errorf("resolve fetched PR head: %w", err)
+	}
+	if !strings.EqualFold(fetchedHead, opts.HeadSHA) {
+		return nil, nil, fmt.Errorf("PR head changed while fetching; run again")
+	}
+	if !commitExists(ctx, abs, opts.BaseSHA) {
+		if _, err := gitRun(ctx, abs, "fetch", "--no-tags", remote, opts.BaseSHA); err != nil {
+			return nil, nil, err
+		}
+	}
+	return prepareCommittedRange(ctx, abs, opts.BaseSHA, opts.HeadSHA, ModePR, opts.PR)
+}
+
+func commitExists(ctx context.Context, dir, sha string) bool {
+	_, err := gitRun(ctx, dir, "cat-file", "-e", sha+"^{commit}")
+	return err == nil
+}
+
 func prepareRange(ctx context.Context, dir string, opts Options) (*ReviewInput, func(), error) {
 	if opts.Base == "" {
 		return nil, nil, fmt.Errorf("--base is required in range mode")
@@ -154,6 +213,10 @@ func prepareRange(ctx context.Context, dir string, opts Options) (*ReviewInput, 
 	if err != nil {
 		return nil, nil, err
 	}
+	return prepareCommittedRange(ctx, dir, baseSHA, headSHA, ModeRange, nil)
+}
+
+func prepareCommittedRange(ctx context.Context, dir, baseSHA, headSHA string, mode Mode, pr *PRRef) (*ReviewInput, func(), error) {
 	mergeBase, err := gitRun(ctx, dir, "merge-base", baseSHA, headSHA)
 	if err != nil {
 		return nil, nil, err
@@ -169,7 +232,11 @@ func prepareRange(ctx context.Context, dir string, opts Options) (*ReviewInput, 
 	}
 	_, _ = gitRun(ctx, dir, "worktree", "prune")
 	cleanStaleWorktrees(worktrees, 24*time.Hour)
-	path := filepath.Join(worktrees, fmt.Sprintf("%s-%d", headSHA[:12], time.Now().UnixNano()))
+	headLabel := headSHA
+	if len(headLabel) > 12 {
+		headLabel = headLabel[:12]
+	}
+	path := filepath.Join(worktrees, fmt.Sprintf("%s-%d", headLabel, time.Now().UnixNano()))
 	if _, err := gitRun(ctx, dir, "worktree", "add", "--detach", path, headSHA); err != nil {
 		return nil, nil, err
 	}
@@ -200,7 +267,12 @@ func prepareRange(ctx context.Context, dir string, opts Options) (*ReviewInput, 
 		cleanup()
 		return nil, nil, err
 	}
-	return &ReviewInput{Mode: ModeRange, RepoDir: path, MainDir: dir, Base: mergeBase, Head: headSHA, Diff: set, Rules: rules}, cleanup, nil
+	input := &ReviewInput{Mode: mode, RepoDir: path, MainDir: dir, Base: mergeBase, Head: headSHA, Diff: set, Rules: rules}
+	if pr != nil {
+		prCopy := *pr
+		input.PR = &prCopy
+	}
+	return input, cleanup, nil
 }
 
 func cleanStaleWorktrees(dir string, age time.Duration) {

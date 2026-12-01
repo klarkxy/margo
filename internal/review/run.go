@@ -201,6 +201,9 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		confirmed = append(confirmed, f)
 	}
 	result.Findings = finding.Dedupe(confirmed)
+	for i := range result.Findings {
+		finding.Anchor(&result.Findings[i], opts.Input.Diff)
+	}
 	result.Candidates = candidates
 	result.Verdicts = verdicts
 	_ = artifacts.WriteJSON("verdicts.json", verdicts)

@@ -119,28 +119,42 @@ func Anchor(f *Finding, set *diff.Set) {
 		f.Inline = false
 		return
 	}
-	commentable := file.CommentableLines()
-	in := 0
-	first, last := 0, 0
-	for line := f.StartLine; line <= f.EndLine; line++ {
-		if commentable[line] {
-			if first == 0 {
-				first = line
-			}
-			last = line
-			in++
+	var selected *diff.Hunk
+	firstCommentable := 0
+	for _, h := range file.Hunks {
+		first, _, count := commentableRange(h, f.StartLine, f.EndLine)
+		if count > 0 && (firstCommentable == 0 || first < firstCommentable) {
+			firstCommentable = first
+			selected = h
 		}
 	}
-	total := f.EndLine - f.StartLine + 1
-	switch {
-	case in == 0:
+	if selected == nil {
 		f.Inline = false
-	case in == total:
-		f.Inline = true
-	default:
-		f.StartLine, f.EndLine = first, last
-		f.Inline = true
+		return
 	}
+	first, last, _ := commentableRange(selected, f.StartLine, f.EndLine)
+	f.StartLine = first
+	f.EndLine = last
+	f.Inline = true
+}
+
+func commentableRange(h *diff.Hunk, start, end int) (first, last, count int) {
+	for _, line := range h.Lines {
+		if line.Kind != diff.LineContext && line.Kind != diff.LineAdded {
+			continue
+		}
+		if line.HeadLine < start || line.HeadLine > end {
+			continue
+		}
+		if count == 0 || line.HeadLine < first {
+			first = line.HeadLine
+		}
+		if line.HeadLine > last {
+			last = line.HeadLine
+		}
+		count++
+	}
+	return first, last, count
 }
 
 func overlaps(aStart, aEnd, bStart, bEnd int) bool {

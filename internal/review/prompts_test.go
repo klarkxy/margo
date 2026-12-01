@@ -81,3 +81,44 @@ func TestRenderIsSinglePass(t *testing.T) {
 		t.Fatalf("recursive substitution happened: %q", got)
 	}
 }
+
+func TestPullRequestAppearsInL2AndPrefixesRemainIdentical(t *testing.T) {
+	input := testInput()
+	input.Mode = source.ModePR
+	input.PR = &source.PRRef{Owner: "o", Repo: "r", Number: 7, Title: "Improve things", Body: "PR body", Author: "alice"}
+	common := BuildCommon(input, "zh")
+	for _, part := range []string{"## Pull request\n\nTitle: Improve things\nAuthor: alice\n\nDescription:\n\nPR body", "## Files changed", "## Diff"} {
+		if !strings.Contains(common.Change, part) {
+			t.Fatalf("L2 missing %q:\n%s", part, common.Change)
+		}
+	}
+	if strings.Contains(common.Change, "{{PULL_REQUEST}}") {
+		t.Fatal("pull request placeholder was not rendered")
+	}
+	groups := plan.Groups(input.Diff.Reviewed(), plan.DefaultGroupDiffBudget)
+	reviewTask := ReviewTask(groups[0], len(groups), common.FullDiff, "zh")
+	verifyTask, err := VerifyTask([]finding.Candidate{{ID: "c1", Kind: finding.KindBug, Path: "x.go", StartLine: 1, EndLine: 1, Title: "t", Scenario: "s"}}, "zh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reviewer := initialParts(common, reviewTask)
+	verifier := initialParts(common, verifyTask)
+	for i := 0; i < 2; i++ {
+		if reviewer[i].Text != verifier[i].Text {
+			t.Fatalf("L%d differs between reviewer and verifier", i+1)
+		}
+	}
+}
+
+func TestPullRequestDescriptionEmptyAndTruncated(t *testing.T) {
+	empty := renderPullRequest(&source.PRRef{Title: "t", Author: "a"})
+	if !strings.HasSuffix(empty, "Description:\n\n(empty)") {
+		t.Fatalf("empty description not rendered: %q", empty)
+	}
+	long := strings.Repeat("a", 8000) + "b"
+	got := renderPullRequest(&source.PRRef{Title: "t", Author: "a", Body: long})
+	wantSuffix := strings.Repeat("a", 8000) + "\n\n[description truncated]"
+	if !strings.HasSuffix(got, wantSuffix) || strings.Contains(got, long) {
+		t.Fatalf("truncated description incorrect: suffix %q", got[len(got)-100:])
+	}
+}

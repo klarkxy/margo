@@ -60,3 +60,34 @@ func TestDedupeMergesOverlappingSameKindAndPath(t *testing.T) {
 		t.Fatalf("bad merge: %#v", merged)
 	}
 }
+
+func TestAnchorShrinksRangeToFirstHunk(t *testing.T) {
+	set := &diff.Set{Files: []*diff.File{{
+		Path: "x.go",
+		Hunks: []*diff.Hunk{
+			{Lines: []diff.Line{
+				{Kind: diff.LineAdded, HeadLine: 11},
+				{Kind: diff.LineAdded, HeadLine: 12},
+			}},
+			{Lines: []diff.Line{
+				{Kind: diff.LineAdded, HeadLine: 20},
+				{Kind: diff.LineAdded, HeadLine: 21},
+			}},
+		},
+	}}}
+	spanning := Finding{Path: "x.go", StartLine: 11, EndLine: 21}
+	Anchor(&spanning, set)
+	if !spanning.Inline || spanning.StartLine != 11 || spanning.EndLine != 12 {
+		t.Fatalf("spanning range not shrunk to first hunk: %#v", spanning)
+	}
+	insideSecond := Finding{Path: "x.go", StartLine: 20, EndLine: 21}
+	Anchor(&insideSecond, set)
+	if !insideSecond.Inline || insideSecond.StartLine != 20 || insideSecond.EndLine != 21 {
+		t.Fatalf("range inside second hunk changed: %#v", insideSecond)
+	}
+	gap := Finding{Path: "x.go", StartLine: 15, EndLine: 16}
+	Anchor(&gap, set)
+	if gap.Inline {
+		t.Fatalf("gap range became inline: %#v", gap)
+	}
+}

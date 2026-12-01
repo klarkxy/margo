@@ -111,9 +111,9 @@ type Finding struct {
 
 ### 4.3 PR
 
-- 只处理配置里有本地 clone 的仓库（见 10）。
-- 通过 API 取 PR 的 base SHA 与 head SHA；`git fetch origin refs/pull/<n>/head` 拉取 head。
-- 之后与区间模式完全相同：base 一侧是 merge-base，同时带上 PR 标题、正文和作者。
+- 只处理配置里有本地 clone 的仓库（见 10）；如果当前目录本身的某个 remote 指向该 GitHub 仓库，也可以直接在当前目录运行。
+- 通过 API 取 PR 的 base SHA 与 head SHA；用 `git fetch --no-tags <remote> +refs/pull/<n>/head:refs/margo/pull/<n>/head` 拉取 head。拉取后该 ref 必须仍等于 API 返回的 head SHA，否则报错要求重新运行。
+- 如果 base SHA 不在本地，再按 SHA 单独 fetch。之后与区间模式完全相同：base 一侧是 merge-base，同时带上 PR 标题、正文和作者。
 
 ### 4.4 排除与上限
 
@@ -356,9 +356,9 @@ diff 的呈现方式：每行标出 head 一侧的行号，删除的行标出 ba
 ### 7.4 定位
 
 - 行范围全部落在可评论行内：`Inline = true`。
-- 部分落在范围外：收缩到落在 hunk 内的那部分行。
+- GitHub 要求多行评论的 start 和 end 位于同一个 hunk。跨 hunk 的范围先找到范围内第一条可评论行所在的 hunk，再收缩到该 hunk 内仍属于原范围的可评论行。
 - 完全不在 diff 内：`Inline = false`，只放进总结，不作为行内评论。
-- 发布前再校验一次，保证不会因为一条评论的行号错误而导致整个 review 被 GitHub 拒绝。
+- 去重合并可能再次扩大范围，所以合并后重新定位；存入草稿前的 Inline 范围都满足单 hunk 约束，避免因为一条评论的行号错误而导致整个 review 被 GitHub 拒绝。
 
 ### 7.5 去重与增量
 
@@ -419,20 +419,21 @@ diff 的呈现方式：每行标出 head 一侧的行号，删除的行标出 ba
 
 ### 9.2 GitHub 草稿与发布（第二阶段）
 
-- `margo pr` 只生成草稿，存进缓存目录，不会直接发布。
-- `margo post <草稿>`，或者托盘里点“发布”，才调用 `POST /repos/{o}/{r}/pulls/{n}/reviews`：`event` 固定为 `COMMENT`，`commit_id` 用审查时的 head SHA，总结写在 body，`Inline` 的发现作为 `comments`。
+- `margo pr` 只生成草稿，存进缓存目录 `drafts/<id>.json`，不会直接发布。草稿记录 PR 坐标、标题、URL、merge-base、head SHA、模型、推理强度、验证方式、语言、发现、未审查文件和日志目录。
+- `margo post <草稿 ID>` 才调用 `POST /repos/{o}/{r}/pulls/{n}/reviews`：`event` 固定为 `COMMENT`，`commit_id` 用审查时的 head SHA，总结写在 body，`Inline` 的发现作为 `comments`。终端交互环境下先打印完整预览并询问确认；非终端环境必须显式传 `--yes`。
+- 只发布 `bug` 和 `security` 发现。`investigate` 发现永不发布，只在本地预览中列为 not posted；这是精度优先策略，宁可漏报也不把不确定内容发给作者。
 - 每条评论开头放隐藏元数据 `<!-- margo {"id":"...","kind":"..."} -->`，增量复审时用它找回线程，在原线程里回复“已解决”。
-- 发布前如果 PR 的 head 已经变化，提示草稿已过期，需要重新生成。
-- GitHub token 只在发布和轮询时通过 `gh auth token` 获取，只在 `internal/gh` 内使用，不会进入任何提示词或工具输出。
+- 发布前重新读取 PR：已经发布、没有可发布发现、PR 不处于 open、或 PR head 已经变化时拒绝发布；head 变化提示草稿已过期，需要重新生成。GitHub 返回错误时原样报告，不改写内容后自动重试。
+- GitHub token 依次从 `GH_TOKEN`、`GITHUB_TOKEN`、`gh auth token` 获取；`margo pr` 用它读取 PR 元数据，`margo post` 用它发布 review。token 只在 `internal/gh` 内使用，不会进入任何提示词、草稿、日志或工具输出。
 
 ## 10. CLI 与配置
 
 ```
 margo                          等同 margo review
-margo review [--base REV] [--head REV] [--json | --md] [-v] [--model ID] [--effort LEVEL]
-margo pr <owner/repo#N | PR URL>   生成草稿（第二阶段）
-margo drafts                   列出草稿
-margo post <草稿 ID>           发布草稿
+margo review [--base REV] [--head REV] [--json | --md] [-v] [--model ID] [--effort LEVEL] [--verify independent|fork]
+margo pr <owner/repo#N | PR URL> [-v] [--model ID] [--effort LEVEL] [--verify independent|fork]
+margo drafts [草稿 ID]          列出草稿，或查看单个草稿的完整发布预览
+margo post <草稿 ID> [--drop finding-id[,finding-id...]] [--yes]
 margo discard <草稿 ID>        丢弃草稿
 margo watch                    无界面轮询（第三阶段）
 margo tray                     托盘（第三阶段）
@@ -457,6 +458,8 @@ margo doctor [模型]            检测各协议的 system 送达、流式工具
 }
 ```
 
+`margo pr` 先在 `repos` 中查找 `name` 等于 `owner/repo`（大小写不敏感）的条目并使用其 `path`；找不到时检查当前目录的 git remotes，若其中一个匹配该 GitHub 仓库就把当前目录作为 clone。两者都不匹配时报错，要求把仓库加入 config.json 的 `repos`。确定目录后，使用该目录中第一个匹配该仓库的 remote 拉取 PR ref。
+
 缓存目录 `os.UserCacheDir()/margo/` 下放 `worktrees/`、`drafts/`、`state/` 和 `logs/`。
 
 ## 11. 轮询（第三阶段）
@@ -479,6 +482,8 @@ margo doctor [模型]            检测各协议的 system 送达、流式工具
 
 ## 13. 分阶段与完成标准
 
+当前状态：第一阶段和第二阶段的代码已经实现；第三阶段尚未实现。第二阶段的真实 GitHub 发布没有在开发或测试中执行，写入路径由 httptest 覆盖；是否达到“在测试仓库发布一次”的验收标准取决于一次显式的人工发布。
+
 | 阶段 | 内容 | 完成标准 |
 |---|---|---|
 | 1 | 未提交模式、区间模式、三种流式协议适配器、magpie 自动接入与 `margo doctor`、agent 循环、只读工具、按 7.0 组装提示词、审查 + 验证 + 定位 + 去重、本地输出、评测 | PR #19 用例能完整跑完，给出召回、精度和缓存命中率；单元测试覆盖 diff 解析、路径限制、行号定位、循环的终止与上限逻辑、各适配器的请求与响应转换，以及"同一次审查中各 agent 的 L0 到 L2 逐字节相同" |
@@ -488,7 +493,7 @@ margo doctor [模型]            检测各协议的 system 送达、流式工具
 ## 14. 工具链与仓库
 
 - `go.mod` 写 `go 1.27` 和 `toolchain go1.27.4`（截至 2026-12-01 的最新稳定版）。本机 Go 是 1.22.5，但 `GOTOOLCHAIN=auto`，构建时会自动下载对应版本，不需要改系统安装。
-- 需要本机已安装 `git`（worktree 与 `:(glob)` pathspec 需要较新版本，本机是 2.46）；第二阶段起需要已登录的 `gh`。
+- 需要本机已安装 `git`（worktree 与 `:(glob)` pathspec 需要较新版本，本机是 2.46）；第二阶段起需要可用的 GitHub token，可以来自环境变量或已登录的 `gh`。
 - 仓库公开，地址 `github.com/klarkxy/margo`，Go 模块路径相同。
 - 许可证：复制 `klarkxy/sata-license` 的 `LICENSE-template.txt` 为 `LICENSE.txt`，版权行填 `2026 klarkxy(https://github.com/klarkxy)`，Project Url 填 `https://github.com/klarkxy/margo`，其余条款不改。
 - 根目录 `README.md` 用英文，中文版放在 `docs/README.zh-CN.md`，两者互相链接、内容对等。本设计稿暂时保持中文。

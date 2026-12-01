@@ -2,20 +2,13 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
-	"os/signal"
 	"strings"
-	"syscall"
 	"time"
 
-	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/llm"
-	"github.com/klarkxy/margo/internal/review"
-	"github.com/klarkxy/margo/internal/sink"
-	"github.com/klarkxy/margo/internal/source"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -30,6 +23,14 @@ func run(args []string) int {
 	switch args[0] {
 	case "review":
 		return runReview(args[1:])
+	case "pr":
+		return runPR(args[1:])
+	case "drafts":
+		return runDrafts(args[1:])
+	case "post":
+		return runPost(args[1:])
+	case "discard":
+		return runDiscard(args[1:])
 	case "models":
 		return runModels(args[1:])
 	case "doctor":
@@ -50,6 +51,10 @@ func run(args []string) int {
 func usage() {
 	fmt.Fprint(os.Stderr, `Usage:
   margo review [--base REV] [--head REV] [--json|--md] [-v] [--model ID] [--effort LEVEL] [--verify independent|fork]
+  margo pr <owner/repo#N | PR URL> [-v] [--model ID] [--effort LEVEL] [--verify independent|fork]
+  margo drafts [draft ID]
+  margo post <draft ID> [--drop finding-id[,finding-id...]] [--yes]
+  margo discard <draft ID>
   margo models
   margo doctor [model]
 
@@ -57,110 +62,32 @@ With no command, margo review is implied.
 `)
 }
 
-func runReview(args []string) int {
-	fs := flag.NewFlagSet("review", flag.ContinueOnError)
-	fs.SetOutput(os.Stderr)
-	base := fs.String("base", "", "base revision")
-	head := fs.String("head", "", "head revision")
-	asJSON := fs.Bool("json", false, "write JSON")
-	asMarkdown := fs.Bool("md", false, "write Markdown")
-	verbose := fs.Bool("v", false, "verbose output")
-	modelFlag := fs.String("model", "", "model id")
-	effortFlag := fs.String("effort", "", "reasoning effort")
-	verifyFlag := fs.String("verify", "", "verification mode: independent or fork")
-	if err := fs.Parse(args); err != nil {
-		return 2
-	}
-	if *asJSON && *asMarkdown {
-		fmt.Fprintln(os.Stderr, "--json and --md cannot be used together")
-		return 2
-	}
-	cfg, err := store.LoadConfig()
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
-	}
-	model := firstNonEmpty(*modelFlag, cfg.Model)
-	if model == "" {
-		fmt.Fprintln(os.Stderr, "no model configured; run margo models or pass --model")
-		return 2
-	}
-	effort := cfg.Effort
-	if *effortFlag != "" {
-		effort = *effortFlag
-	}
-	verify := cfg.Verify
-	if *verifyFlag != "" {
-		verify = *verifyFlag
-	}
-	if verify == "" {
-		verify = "independent"
-	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	resolved, err := llm.ClientForModel(ctx, cfg, model)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
-	}
-	input, cleanup, err := source.Prepare(ctx, source.Options{Base: *base, Head: *head})
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
-	}
-	defer cleanup()
-	result, err := review.Run(ctx, review.Options{
-		Input:         input,
-		Client:        resolved.Client,
-		Model:         resolved.Model,
-		Effort:        effort,
-		Language:      cfg.Language,
-		VerifyMode:    verify,
-		Concurrency:   cfg.Concurrency,
-		ContextWindow: resolved.ContextWindow,
-	})
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		fmt.Fprintf(os.Stderr, "log artifacts: %s\n", result.LogDir)
-		return 1
-	}
-	meta := sink.Metadata{Model: model, Effort: effort, Verify: verify, Usage: result.Usage, Excluded: result.Excluded, LogDir: result.LogDir}
-	switch {
-	case *asJSON:
-		payload := struct {
-			Findings []finding.Finding `json:"findings"`
-			Metadata sink.Metadata     `json:"metadata"`
-		}{Findings: result.Findings, Metadata: meta}
-		data, err := json.MarshalIndent(payload, "", "  ")
-		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			return 1
+func interspersedFlagArgs(args []string, valueFlags map[string]bool) []string {
+	flags := make([]string, 0, len(args))
+	positional := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			positional = append(positional, args[i+1:]...)
+			break
 		}
-		fmt.Println(string(data))
-	case *asMarkdown:
-		fmt.Print(sink.Markdown(result.Findings, meta))
-	default:
-		fmt.Print(sink.Terminal(result.Findings, *verbose))
-		if len(result.Excluded) > 0 {
-			fmt.Println("Not reviewed:")
-			for _, f := range result.Excluded {
-				if f.Reason == "agent failed" {
-					fmt.Printf("Not reviewed (agent failed): %s\n", f.Path)
-				} else {
-					fmt.Printf("- %s: %s\n", f.Path, f.Reason)
-				}
+		if len(arg) > 1 && strings.HasPrefix(arg, "-") {
+			flags = append(flags, arg)
+			name := strings.TrimLeft(arg, "-")
+			hasInlineValue := false
+			if eq := strings.IndexByte(name, '='); eq >= 0 {
+				name = name[:eq]
+				hasInlineValue = true
 			}
+			if !hasInlineValue && valueFlags[name] && i+1 < len(args) {
+				i++
+				flags = append(flags, args[i])
+			}
+			continue
 		}
+		positional = append(positional, arg)
 	}
-	for _, failure := range result.Failures {
-		fmt.Fprintf(os.Stderr, "%s failed for group %d: %s\n", failure.Agent, failure.Group, failure.Error)
-	}
-	if *verbose {
-		fmt.Printf("log artifacts: %s\n", result.LogDir)
-		fmt.Printf("usage: input=%d cache_read=%d cache_write=%d output=%d reasoning=%d cache_hit_rate=%.1f%% duration=%s\n",
-			result.Usage.UncachedInput, result.Usage.CacheRead, result.Usage.CacheWrite, result.Usage.Output, result.Usage.Reasoning, result.Usage.CacheHitRate()*100, result.Duration.Round(time.Millisecond))
-	}
-	return 0
+	return append(flags, positional...)
 }
 
 func firstNonEmpty(a, b string) string {

@@ -15,8 +15,9 @@ import (
 )
 
 const (
-	ruleFilesCap = 60000
-	fullDiffCap  = 150000
+	ruleFilesCap       = 60000
+	fullDiffCap        = 150000
+	prDescriptionRunes = 8000
 )
 
 type CommonPrompts struct {
@@ -64,11 +65,24 @@ func BuildCommon(input *source.ReviewInput, language string) CommonPrompts {
 	}
 	change := render(template("context-change.md"), map[string]string{
 		"CHANGE_DESCRIPTION": description,
-		"PULL_REQUEST":       "",
+		"PULL_REQUEST":       renderPullRequest(input.PR),
 		"MANIFEST":           manifest(input.Diff),
 		"DIFF":               diffText,
 	})
 	return CommonPrompts{System: system, Repository: repo, Change: change, FullDiff: fullInL2}
+}
+
+func renderPullRequest(pr *source.PRRef) string {
+	if pr == nil {
+		return ""
+	}
+	body := pr.Body
+	if strings.TrimSpace(body) == "" {
+		body = "(empty)"
+	} else if runes := []rune(body); len(runes) > prDescriptionRunes {
+		body = string(runes[:prDescriptionRunes]) + "\n\n[description truncated]"
+	}
+	return fmt.Sprintf("## Pull request\n\nTitle: %s\nAuthor: %s\n\nDescription:\n\n%s", pr.Title, pr.Author, body)
 }
 
 func renderRuleFiles(input *source.ReviewInput) string {

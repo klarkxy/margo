@@ -4,9 +4,9 @@ Margo has notes.
 
 [English](../README.md)
 
-Margo 是一个本地优先的 diff 代码审查 agent。它用只读仓库工具审查未提交改动或两个提交之间的区间，再用第二轮 agent 验证候选发现，并在本地输出终端文本、JSON 或 Markdown。
+Margo 是一个本地优先的 diff 代码审查 agent。它用只读仓库工具审查未提交改动、两个提交之间的区间或 GitHub pull request，再用第二轮 agent 验证候选发现，并输出终端文本、JSON、Markdown 或 review 草稿。
 
-状态：早期开发。第一阶段只支持本地审查；不会创建或发布 GitHub review。
+状态：早期开发。本地审查、GitHub PR 草稿和确认后发布已经实现；watch 模式和托盘尚未实现。
 
 ## 安装
 
@@ -51,6 +51,55 @@ margo models
 ```sh
 margo doctor [model]
 ```
+
+## GitHub pull request 审查
+
+为处于 open 状态的 pull request 创建本地草稿：
+
+```sh
+margo pr owner/repo#123 --model klarkxy/deepseek-v4.1-flash
+```
+
+参数也可以是 pull request URL。Margo 先在 `os.UserConfigDir()/margo/config.json` 的 `repos` 中查找 `name` 等于 `owner/repo` 的条目（大小写不敏感）：
+
+```json
+{
+  "repos": [
+    { "name": "owner/repo", "path": "/path/to/local/clone" }
+  ]
+}
+```
+
+如果没有匹配条目，Margo 会检查当前目录的 git remotes；其中一个指向该 GitHub 仓库时，就把当前目录作为本地 clone。命令会把 `refs/pull/<number>/head` 拉取到 `refs/margo/pull/<number>/head`，在临时 worktree 中按 merge-base 区间审查，并把草稿保存到 `os.UserCacheDir()/margo/drafts/`。它不会直接发布 review。
+
+列出草稿，或查看一个草稿的完整发布预览：
+
+```sh
+margo drafts
+margo drafts <draft-id>
+```
+
+检查预览后发布草稿：
+
+```sh
+margo post <draft-id>
+margo post <draft-id> --drop <finding-id>[,<finding-id>...]
+margo post <draft-id> --yes
+```
+
+标准输入是终端时，`margo post` 会询问确认；不是终端时必须传 `--yes`。已经发布过的草稿、drop 后没有可发布发现的草稿、已关闭的 pull request，以及 head SHA 已经变化的草稿都会被拒绝。发布成功时会创建一个 `event` 固定为 `COMMENT` 的 GitHub review：可挂到改动行上的发现成为行内评论，其他发布的发现进入 review 正文。
+
+只有 `bug` 和 `security` 发现会被发布。`investigate` 发现永不发布，只在本地预览中显示为 not posted。
+
+丢弃草稿：
+
+```sh
+margo discard <draft-id>
+```
+
+## GitHub 认证
+
+GitHub token 按以下顺序解析：`GH_TOKEN`、`GITHUB_TOKEN`、`gh auth token`。`margo pr` 用 token 读取 pull request 元数据，`margo post` 用它创建 review。token 只在 GitHub 客户端内部使用，不会写入提示词、草稿、日志或错误信息。
 
 ## 模型配置
 

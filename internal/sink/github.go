@@ -1,0 +1,214 @@
+package sink
+
+import (
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strings"
+
+	"github.com/klarkxy/margo/internal/finding"
+	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/store"
+)
+
+type githubLabels struct {
+	example       string
+	fix           string
+	evidence      string
+	nonInline     string
+	notReviewed   string
+	summaryFormat string
+}
+
+func labelsFor(language string) githubLabels {
+	if language == "zh" {
+		return githubLabels{
+			example:       "示例",
+			fix:           "修复方向",
+			evidence:      "证据",
+			nonInline:     "未能挂到改动行上的意见",
+			notReviewed:   "未审查的文件",
+			summaryFormat: "Margo 审查 %s：%d 条意见，其中 %d 条为行内评论。",
+		}
+	}
+	return githubLabels{
+		example:       "Example",
+		fix:           "Fix",
+		evidence:      "Evidence",
+		nonInline:     "Findings not attachable to changed lines",
+		notReviewed:   "Files not reviewed",
+		summaryFormat: "Margo review of %s: %d findings, %d inline comments.",
+	}
+}
+
+func shortSHA(sha string) string {
+	if len(sha) > 7 {
+		return sha[:7]
+	}
+	return sha
+}
+
+func sortedDraftFindings(in []finding.Finding) []finding.Finding {
+	out := append([]finding.Finding(nil), in...)
+	SortFindings(out)
+	return out
+}
+
+func findingMetadata(f finding.Finding) string {
+	data, err := json.Marshal(struct {
+		ID   string       `json:"id"`
+		Kind finding.Kind `json:"kind"`
+	}{ID: f.ID, Kind: f.Kind})
+	if err != nil {
+		return "{}"
+	}
+	return string(data)
+}
+
+func headMetadata(sha string) string {
+	data, err := json.Marshal(struct {
+		Head string `json:"head"`
+	}{Head: sha})
+	if err != nil {
+		return "{}"
+	}
+	return string(data)
+}
+
+func renderGitHubFinding(f finding.Finding, labels githubLabels) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "<!-- margo %s -->\n", findingMetadata(f))
+	fmt.Fprintf(&b, "**[%s/%s] %s**\n\n", f.Kind, f.Severity, f.Title)
+	b.WriteString(strings.TrimSpace(f.Scenario))
+	b.WriteByte('\n')
+	if f.Example != "" {
+		fmt.Fprintf(&b, "\n%s: %s\n", labels.example, f.Example)
+	}
+	if f.Fix != "" {
+		fmt.Fprintf(&b, "\n%s: %s\n", labels.fix, f.Fix)
+	}
+	fmt.Fprintf(&b, "\n<details><summary>%s</summary>\n\n", labels.evidence)
+	for _, ev := range f.Evidence {
+		fmt.Fprintf(&b, "- `%s:%d-%d` %s\n", ev.Path, ev.StartLine, ev.EndLine, ev.Note)
+	}
+	b.WriteString("</details>")
+	return b.String()
+}
+
+func skippedByDropOrKind(f finding.Finding, drop map[string]bool) bool {
+	if drop[f.ID] {
+		return true
+	}
+	return f.Kind != finding.KindBug && f.Kind != finding.KindSecurity
+}
+
+func postableInline(f finding.Finding) bool {
+	return f.Inline && f.Path != "" && f.StartLine >= 1 && f.EndLine >= f.StartLine
+}
+
+func GitHubReview(d store.Draft, drop map[string]bool) (body string, comments []gh.ReviewComment, posted, skipped []finding.Finding) {
+	labels := labelsFor(d.Language)
+	ordered := sortedDraftFindings(d.Findings)
+	for _, f := range ordered {
+		if skippedByDropOrKind(f, drop) {
+			skipped = append(skipped, f)
+			continue
+		}
+		posted = append(posted, f)
+	}
+	var nonInline []finding.Finding
+	inlineCount := 0
+	for _, f := range posted {
+		if !postableInline(f) {
+			nonInline = append(nonInline, f)
+			continue
+		}
+		inlineCount++
+		comment := gh.ReviewComment{
+			Path: f.Path,
+			Body: renderGitHubFinding(f, labels),
+			Line: f.EndLine,
+			Side: "RIGHT",
+		}
+		if f.StartLine < f.EndLine {
+			comment.StartLine = f.StartLine
+			comment.StartSide = "RIGHT"
+		}
+		comments = append(comments, comment)
+	}
+	if comments == nil {
+		comments = []gh.ReviewComment{}
+	}
+	summary := fmt.Sprintf(labels.summaryFormat, shortSHA(d.HeadSHA), len(posted), inlineCount)
+	sections := []string{fmt.Sprintf("<!-- margo %s -->\n%s", headMetadata(d.HeadSHA), summary)}
+	if len(nonInline) > 0 {
+		parts := make([]string, 0, len(nonInline))
+		for _, f := range nonInline {
+			parts = append(parts, renderGitHubFinding(f, labels))
+		}
+		sections = append(sections, "## "+labels.nonInline+"\n\n"+strings.Join(parts, "\n\n"))
+	}
+	if len(d.Excluded) > 0 {
+		excluded := append([]store.DraftExcluded(nil), d.Excluded...)
+		sort.SliceStable(excluded, func(i, j int) bool {
+			if excluded[i].Path != excluded[j].Path {
+				return excluded[i].Path < excluded[j].Path
+			}
+			return excluded[i].Reason < excluded[j].Reason
+		})
+		var files strings.Builder
+		fmt.Fprintf(&files, "## %s\n", labels.notReviewed)
+		for _, item := range excluded {
+			fmt.Fprintf(&files, "\n- `%s`: %s", item.Path, item.Reason)
+		}
+		sections = append(sections, files.String())
+	}
+	body = strings.Join(sections, "\n\n") + "\n"
+	return body, comments, posted, skipped
+}
+
+func skipReason(f finding.Finding, drop map[string]bool) string {
+	if drop[f.ID] {
+		return "dropped"
+	}
+	if f.Kind == finding.KindInvestigate {
+		return "investigate"
+	}
+	return "not postable"
+}
+
+func DraftPreview(d store.Draft, drop map[string]bool) string {
+	body, comments, posted, skipped := GitHubReview(d, drop)
+	var b strings.Builder
+	fmt.Fprintf(&b, "Target: %s/%s#%d (head %s)\n", d.Owner, d.Repo, d.Number, shortSHA(d.HeadSHA))
+	if d.HTMLURL != "" {
+		fmt.Fprintf(&b, "URL: %s\n", d.HTMLURL)
+	}
+	b.WriteString("\nReview body:\n\n")
+	b.WriteString(body)
+	b.WriteString("\nInline comments:\n")
+	if len(comments) == 0 {
+		b.WriteString("\n(none)\n")
+	} else {
+		commentIndex := 0
+		for _, f := range posted {
+			if !postableInline(f) {
+				continue
+			}
+			comment := comments[commentIndex]
+			commentIndex++
+			fmt.Fprintf(&b, "\n%s:%d-%d\n", f.Path, f.StartLine, f.EndLine)
+			b.WriteString(comment.Body)
+			b.WriteByte('\n')
+		}
+	}
+	b.WriteString("\nNot posted:\n")
+	if len(skipped) == 0 {
+		b.WriteString("(none)\n")
+	} else {
+		for _, f := range skipped {
+			fmt.Fprintf(&b, "- %s: %s\n", f.ID, skipReason(f, drop))
+		}
+	}
+	return b.String()
+}

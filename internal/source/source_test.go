@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -143,4 +144,124 @@ func TestLargeUntrackedFileExcludedBeforeReading(t *testing.T) {
 		}
 	}
 	t.Fatal("big untracked file missing")
+}
+
+func gitOutput(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("git %v: %v", args, err)
+	}
+	return string(out[:len(out)-1])
+}
+
+func cloneRepo(t *testing.T, origin string) string {
+	t.Helper()
+	parent := t.TempDir()
+	clone := filepath.Join(parent, "clone")
+	cmd := exec.Command("git", "clone", origin, clone)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git clone: %s", out)
+	}
+	return clone
+}
+
+func prFixture(t *testing.T) (clone, base, head string) {
+	t.Helper()
+	origin := initRepo(t)
+	writeFile(t, origin, "AGENTS.md", "base rules\n")
+	writeFile(t, origin, "a.txt", "one\n")
+	runGit(t, origin, "add", ".")
+	runGit(t, origin, "commit", "-m", "base")
+	base = gitOutput(t, origin, "rev-parse", "HEAD")
+	writeFile(t, origin, "a.txt", "one\ntwo\n")
+	runGit(t, origin, "add", ".")
+	runGit(t, origin, "commit", "-m", "head")
+	head = gitOutput(t, origin, "rev-parse", "HEAD")
+	runGit(t, origin, "update-ref", "refs/pull/1/head", head)
+	runGit(t, origin, "reset", "--hard", base)
+	return cloneRepo(t, origin), base, head
+}
+
+func TestPreparePRFetchesPullRefAndUsesRangeWorktree(t *testing.T) {
+	clone, base, head := prFixture(t)
+	pr := &PRRef{Owner: "o", Repo: "r", Number: 1, Title: "title", Body: "body", Author: "alice"}
+	input, cleanup, err := PreparePR(context.Background(), PROptions{RepoDir: clone, Remote: "origin", PR: pr, HeadSHA: head, BaseSHA: base})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if input.Mode != ModePR || input.MainDir != clone || input.RepoDir == clone {
+		t.Fatalf("bad PR input: %#v", input)
+	}
+	if input.Base != base || input.Head != head {
+		t.Fatalf("bad PR range: base=%s head=%s", input.Base, input.Head)
+	}
+	if input.PR == nil || input.PR.Title != "title" || input.PR.Author != "alice" || input.PR.Number != 1 {
+		t.Fatalf("PR metadata missing: %#v", input.PR)
+	}
+	if len(input.Diff.Reviewed()) != 1 || input.Diff.Reviewed()[0].Path != "a.txt" {
+		t.Fatalf("bad PR diff: %#v", input.Diff)
+	}
+	data, err := os.ReadFile(filepath.Join(input.RepoDir, "a.txt"))
+	if err != nil || strings.ReplaceAll(string(data), "\r\n", "\n") != "one\ntwo\n" {
+		t.Fatalf("temporary worktree does not contain PR head: %q %v", data, err)
+	}
+	worktree := input.RepoDir
+	cleanup()
+	if _, err := os.Stat(worktree); !os.IsNotExist(err) {
+		t.Fatalf("temporary worktree was not removed: %v", err)
+	}
+}
+
+func TestPreparePRRejectsChangedHead(t *testing.T) {
+	clone, base, head := prFixture(t)
+	pr := &PRRef{Owner: "o", Repo: "r", Number: 1}
+	_, cleanup, err := PreparePR(context.Background(), PROptions{RepoDir: clone, Remote: "origin", PR: pr, HeadSHA: base, BaseSHA: base})
+	if cleanup != nil {
+		cleanup()
+	}
+	if err == nil || !strings.Contains(err.Error(), "PR head changed while fetching; run again") {
+		t.Fatalf("expected changed-head error, got %v", err)
+	}
+	if head == base {
+		t.Fatal("fixture did not create distinct head")
+	}
+}
+
+func TestPreparePRFetchesMissingBaseSHA(t *testing.T) {
+	origin := initRepo(t)
+	writeFile(t, origin, "a.txt", "one\n")
+	runGit(t, origin, "add", ".")
+	runGit(t, origin, "commit", "-m", "base")
+	mergeBase := gitOutput(t, origin, "rev-parse", "HEAD")
+	writeFile(t, origin, "a.txt", "one\ntwo\n")
+	runGit(t, origin, "add", ".")
+	runGit(t, origin, "commit", "-m", "head")
+	head := gitOutput(t, origin, "rev-parse", "HEAD")
+	runGit(t, origin, "update-ref", "refs/pull/1/head", head)
+	runGit(t, origin, "reset", "--hard", mergeBase)
+	clone := cloneRepo(t, origin)
+	writeFile(t, origin, "base-only.txt", "base branch advanced\n")
+	runGit(t, origin, "add", ".")
+	runGit(t, origin, "commit", "-m", "base branch advanced")
+	base := gitOutput(t, origin, "rev-parse", "HEAD")
+	if exec.Command("git", "-C", clone, "cat-file", "-e", base+"^{commit}").Run() == nil {
+		t.Fatal("fixture unexpectedly already has base commit")
+	}
+	pr := &PRRef{Owner: "o", Repo: "r", Number: 1}
+	input, cleanup, err := PreparePR(context.Background(), PROptions{RepoDir: clone, Remote: "origin", PR: pr, HeadSHA: head, BaseSHA: base})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	if input.Base != mergeBase {
+		t.Fatalf("base %s is not merge-base %s", input.Base, mergeBase)
+	}
+	for _, f := range input.Diff.Files {
+		if f.Path == "base-only.txt" {
+			t.Fatalf("base-only file entered the PR diff: %#v", input.Diff)
+		}
+	}
 }
