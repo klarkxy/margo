@@ -1,7 +1,7 @@
 # Margo
 
 <p align="center">
-  <img src="docs/assets/margo.jpg" alt="Margo, drawn in crayon: a girl with purple eyes in a checkered top hat with flowers, smiling with her chin on her gloved hands" width="360">
+  <img src="docs/assets/margo.png" alt="Margo, drawn in crayon: a girl with purple eyes in a checkered top hat with flowers, smiling with her chin on her gloved hands" width="360">
 </p>
 
 <p align="center"><em>Margo has notes.</em></p>

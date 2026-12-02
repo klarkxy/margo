@@ -1,7 +1,7 @@
 # Margo
 
 <p align="center">
-  <img src="assets/margo.jpg" alt="蜡笔画的 Margo：戴着缀花棋盘格礼帽的紫瞳少女，双手戴着手套托着下巴微笑" width="360">
+  <img src="assets/margo.png" alt="蜡笔画的 Margo：戴着缀花棋盘格礼帽的紫瞳少女，双手戴着手套托着下巴微笑" width="360">
 </p>
 
 <p align="center"><em>Margo has notes.</em></p>
