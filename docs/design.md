@@ -49,7 +49,7 @@ cmd/margo-eval/     评测入口
 internal/source/    从 git 构造 ReviewInput（worktree / range / pr）
 internal/diff/      解析 unified diff，得到文件、hunk 与可评论行集合
 internal/plan/      把改动切成审查组
-internal/llm/       magpie 发现与 Chat Completions 客户端
+internal/llm/       多协议流式客户端、doctor 检测与 magpie 自动发现
 internal/agent/     极简 agent 循环
 internal/tools/     只读工具
 internal/review/    流水线编排
@@ -144,7 +144,7 @@ type Finding struct {
 
 PR head 是不可信内容，自动轮询时任何人开的 PR 都可能被检出。Margo 发起的所有 git 调用（`internal/source` 与 `internal/tools`）统一加：
 
-- `-c core.hooksPath=<缓存目录下的空目录>`：不运行任何 hook。2026-12-01 在本机 git 2.46 上实测：`git worktree add` 会运行 `post-checkout`，工作目录是新建的 PR worktree；相对路径的 `core.hooksPath` 按发起命令的主工作区解析，所以 PR 自带的 hook 不会被执行，但用户自己的 hook 会在 PR 代码里运行（例如在 `post-checkout` 中执行 `npm install`，就会运行 PR 中 `package.json` 的脚本）。
+- `-c core.hooksPath=<缓存目录下的空目录>`：不运行任何 hook。实测（git 2.46）：`git worktree add` 会运行 `post-checkout`，工作目录是新建的 PR worktree；相对路径的 `core.hooksPath` 按发起命令的主工作区解析，所以 PR 自带的 hook 不会被执行，但用户自己的 hook 会在 PR 代码里运行（例如在 `post-checkout` 中执行 `npm install`，就会运行 PR 中 `package.json` 的脚本）。
 - 环境变量 `GIT_LFS_SKIP_SMUDGE=1`：检出时不下载 LFS 对象；LFS 文件按二进制排除，不进入审查。
 
 filter、diff 和 merge driver 只能来自本地 git 配置，PR 内容无法定义命令，不另做处理。回归测试覆盖上面的实测场景。
@@ -208,17 +208,13 @@ magpie 自动接入：
 
 选择顺序：三项全部通过的协议中，优先原生协议，其次 `openai-chat`。
 
-2026-12-01 在本机 magpie 上实测（前缀约 4800 token，同一请求连发两次，均为流式）：
+协议实测结论（前缀约 4800 token，同一流式请求连发两次）：
 
-| 模型 | 协议 | 结果 |
-|---|---|---|
-| `klarkxy/deepseek-v4.1-flash` | `openai-chat` | 正常。第二次 `prompt_tokens_details.cached_tokens = 4736`；usage 在最后一个流式事件中，需要 `stream_options.include_usage` |
-| `klarkxy/deepseek-v4.1-flash` | `openai-responses` | 正常。第二次 `input_tokens_details.cached_tokens = 4736`；usage 在 `response.completed` 事件中 |
-| `klarkxy/deepseek-v4.1-flash` | `anthropic` | `system` 被整段丢弃（`input_tokens = 11`）；同样内容放进 user 消息则能送达 |
-| `klarkxy/minimax-m3.1-flash` | `anthropic` | `system` 同样被丢弃（`input_tokens = 213`）；流式工具调用正常 |
-| `minimax-code/MiniMax-M3.1-Flash` | `anthropic` | 正常。system 中的随机串被原样复述；第二次 `input_tokens = 16`、`cache_read_input_tokens = 4608`；流式工具调用参数是合法 JSON |
+- `openai-chat`：正常命中前缀缓存（`prompt_tokens_details.cached_tokens`）；usage 在最后一个流式事件返回，需要 `stream_options.include_usage`。
+- `openai-responses`：正常命中前缀缓存（`input_tokens_details.cached_tokens`）；usage 在 `response.completed` 事件返回。
+- `anthropic`：原生支持 Anthropic 协议的供应商可正常送达 `system`、完成流式工具调用并报告 `cache_read_input_tokens`；但部分中转网关在将其他后端转换到 `anthropic` 协议时会整段丢弃 `system`。
 
-结论：`anthropic` 协议在原生的 `minimax-code` 供应商上完全正常；system 丢失的问题只出现在 `klarkxy` 供应商的模型上，与模型无关。`margo doctor` 会把 `klarkxy/*` 判到 `openai-chat`，把 `minimax-code/*` 判到 `anthropic`。
+因此协议选择不能仅靠模型名猜测，需以 `margo doctor` 的三项检测结果为准：对支持原生的供应商选对应原生协议，对转换链路异常的供应商自动回落到 `openai-chat`。
 
 模型：
 
@@ -565,7 +561,7 @@ margo-tray                     托盘与原生 UI（第四阶段），单独的�
 
 ```json
 {
-  "model": "klarkxy/deepseek-v4.1-flash",
+  "model": "deepseek/deepseek-chat",
   "effort": "high",
   "language": "zh",
   "concurrency": 3,
@@ -573,13 +569,13 @@ margo-tray                     托盘与原生 UI（第四阶段），单独的�
   "idle_timeout": "2m",
   "timeout": "45m",
   "models": {
-    "klarkxy/grok-4.6": { "effort": "high", "idle_timeout": "5m" }
+    "anthropic/claude-sonnet-4": { "effort": "high", "idle_timeout": "5m" }
   },
   "repos": [
-    { "name": "klarkxy/dsh-editor", "path": "H:\\Code\\dsh-editor", "watch": true, "model": "klarkxy/swe-2.1", "effort": "low" }
+    { "name": "owner/repo", "path": "/path/to/local/clone", "watch": true, "model": "openai/gpt-5", "effort": "low" }
   ],
   "people": [
-    { "login": "someone", "model": "klarkxy/glm-5.3-flash", "effort": "low" }
+    { "login": "teammate", "model": "deepseek/deepseek-chat", "effort": "low" }
   ],
   "watch": {
     "interval": "2m",
@@ -728,7 +724,7 @@ margo serve（服务）─────────┘        ▲
 - 第一个用例：dsh-editor PR #19 在提交 `50f9ce12fadc55a5970c5002389d1d0e42061189` 上的状态，base 取它与目标分支的 merge-base。预期发现以 Devin Review 在该提交上报告的 9 条为基础，再对照该 PR 中 Gemini 审查的意见补充。已在后续提交中被修复的，都算作确认成立的问题。
 - 匹配规则：路径相同，且行范围重叠或相距不超过 10 行，就作为候选匹配，最终由人工确认。
 - 指标：召回（命中了几条预期发现）和精度（其余发现中有几条成立，人工标注）。每次运行都记录模型、推理强度、token 用量、缓存命中率和耗时。
-- 开发、自检和评测默认使用 magpie 上的廉价模型：`klarkxy/deepseek-v4.1-flash`、`klarkxy/glm-5.3-flash`、`minimax-code/MiniMax-M3.1-Flash`（Anthropic 协议）、`klarkxy/swe-2.1`、`klarkxy/grok-4.6`。截至 2026-12-01，magpie 中没有 Haiku。贵的模型只在需要对比上限时手动指定。
+- 开发、自检和评测默认使用低成本、支持工具调用的模型；高成本模型仅在需要对比上限时手动指定。
 - 后续用例从实际使用中积累：发现有误报或漏报的 PR，就补进用例集。
 - 增量复审另需评测用例：同一 PR 的两个 head，加上第一轮已发布的发现，预期哪些应判为 `resolved`。
 
@@ -736,7 +732,7 @@ margo serve（服务）─────────┘        ▲
 
 - 单元测试只用 httptest 模拟 GitHub，不访问真实 GitHub。服务的端到端测试同样可以用 httptest 搭一套完整的假 GitHub（PR 列表、新 head、发布、评论读回、线程回复），`gh.Client.BaseURL` 指向它。
 - 与时间有关的逻辑（防抖、退避、限额窗口、心跳）注入时钟，测试不依赖真实时间。
-- 真实 GitHub 的端到端测试只在设置了 `MARGO_E2E_REPO=klarkxy/dot-test` 时运行，只针对这个测试仓库。在这种模式下，`internal/gh` 遇到发往其他仓库的写请求一律直接报错。流程：
+- 真实 GitHub 的端到端测试只在设置了 `MARGO_E2E_REPO=<owner/test-repo>` 时运行，且仅允许写入该专用测试仓库。在这种模式下，`internal/gh` 遇到发往其他仓库的写请求一律直接报错。流程：
   1. 开测试分支和 PR；
   2. 审查并发布；
   3. 再 push 一次修复，做增量复审，检查原线程里出现"已解决"的回复；
@@ -745,7 +741,7 @@ margo serve（服务）─────────┘        ▲
 
 ## 13. 分阶段与完成标准
 
-当前状态：四个阶段的代码都已实现；托盘的 GUI 尚未在真实桌面上手动验收。2026-12-02 在 dot-test 上跑通了 12.1 的端到端测试（PR #6）：首次审查并发布、push 修复后增量复审判定已解决，并在原线程回复，覆盖了第二阶段"在测试仓库发布一次"和第三阶段增量复审的验收标准。服务自动检测新提交这一环由 httptest 覆盖，尚未在真实 GitHub 上运行。
+当前状态：四个阶段的代码均已实现；托盘 GUI 尚未在真实桌面上手动验收。已在专用测试仓库上跑通 12.1 的端到端测试（首次审查并发布、push 修复后增量复审判定已解决并在原线程回复），覆盖了第二阶段"在测试仓库发布一次"和第三阶段增量复审的验收标准。服务自动检测新提交这一环由 httptest 覆盖，尚未在真实 GitHub 上运行。
 
 第三阶段的实施顺序：4.5 的 git 加固（与自动化无关，最先做）；抽出 `internal/runner`，store 改用 SQLite 并导入旧草稿，原子领取发布，CLI 的 `--json` 和退出码，直接执行登记任务；`internal/gh` 的 PR 列表（ETag、翻页、限流）、`GET /user`、评论读回、线程回复与 resolve 状态查询；服务、队列、轮询、限额与 API；最后是增量复审。
 
@@ -753,13 +749,13 @@ margo serve（服务）─────────┘        ▲
 |---|---|---|
 | 1 | 未提交模式、区间模式、三种流式协议适配器、magpie 自动接入与 `margo doctor`、agent 循环、只读工具、按 7.0 组装提示词、审查 + 定位 + 去重、本地输出、评测 | PR #19 用例能完整跑完，给出召回、精度和缓存命中率；单元测试覆盖 diff 解析、路径限制、行号定位、循环的终止与上限逻辑、各适配器的请求与响应转换，以及"同一次审查中各 agent 的 L0 到 L2 逐字节相同" |
 | 2 | `margo pr`、草稿、`margo post` | 在测试仓库的 PR 上发布一次 review，行内评论全部挂在正确的行上 |
-| 3 | git 加固、SQLite 存储、`internal/runner`、`margo serve`（队列、轮询、限额、本机 API）、`margo jobs`、增量复审 | 用 httptest 搭的假 GitHub 覆盖轮询、防抖、抢占、新 push 取消、`error` 与重试、限额；dot-test 端到端测试中，服务能检测到新提交并生成草稿，确认后发布；再次 push 后能正确识别已解决的发现，并在原线程回复 |
+| 3 | git 加固、SQLite 存储、`internal/runner`、`margo serve`（队列、轮询、限额、本机 API）、`margo jobs`、增量复审 | 用 httptest 搭的假 GitHub 覆盖轮询、防抖、抢占、新 push 取消、`error` 与重试、限额；测试仓库端到端测试中，服务能检测到新提交并生成草稿，确认后发布；再次 push 后能正确识别已解决的发现，并在原线程回复 |
 | 4 | `margo-tray`（MyGo 原生 UI、托盘、通知） | 托盘能显示服务中的任务（包括 CLI 直接执行的），新草稿到达时发通知，在托盘里丢弃个别发现后确认发布 |
 
 ## 14. 工具链与仓库
 
-- `go.mod` 写 `go 1.27.3`（MyGo 的最低要求）和 `toolchain go1.27.4`（截至 2026-12-01 的最新稳定版）。本机 Go 是 1.22.5，但 `GOTOOLCHAIN=auto`，构建时会自动下载对应版本，不需要改系统安装。
-- 需要本机已安装 `git`（worktree 与 `:(glob)` pathspec 需要较新版本，本机是 2.46）；第二阶段起需要可用的 GitHub token，可以来自环境变量或已登录的 `gh`。
+- `go.mod` 指定 `go 1.27.3`（MyGo 的最低要求）和 `toolchain go1.27.4`（截至 2026-12-01 的最新稳定版）。在 `GOTOOLCHAIN=auto` 下，旧版 Go 构建时会自动下载对应工具链，无需手动升级系统安装。
+- 需要环境已安装较新版本的 `git`（支持 worktree 与 `:(glob)` pathspec）；第二阶段起需要可用的 GitHub token，可以来自环境变量或已登录的 `gh`。
 - 仓库公开，地址 `github.com/klarkxy/margo`，Go 模块路径相同。
 - 许可证：Apache-2.0，根目录 `LICENSE` 为官方全文，不做改动；版权声明 `Copyright 2026 klarkxy` 写在两份 README 的许可证一节。2026-12-02 由 SATA 2.1 改为 Apache-2.0，当时代码只有一位作者。
 - 根目录 `README.md` 用英文，中文版放在 `docs/README.zh-CN.md`，两者互相链接、内容对等。本设计稿暂时保持中文。
@@ -769,5 +765,5 @@ margo serve（服务）─────────┘        ▲
 
 ## 15. 待确认
 
-1. `openai-responses` 在原生 OpenAI 模型上、`anthropic` 在 Claude 上的表现尚未实测；本机这两类模型价格较高，留到需要时再测，`margo doctor` 上线后可以随时检测。
-2. `klarkxy` 供应商经 `anthropic` 协议会丢弃 system；它经 Gemini 协议的请求也返回 400（`model must be a nonempty string`）。问题出在 magpie 对该供应商的处理还是供应商本身，尚未确认，可另行反馈。
+1. `openai-responses` 在原生 OpenAI 模型上、`anthropic` 在原生 Claude 模型上的表现尚未实测；这两类模型调用成本较高，留待需要时用 `margo doctor` 验证。
+2. 部分第三方中转供应商在经由 `anthropic` 等转换协议转发时可能丢弃 `system` 消息，目前依靠 `margo doctor` 自动检测并规避。
