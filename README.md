@@ -1,12 +1,16 @@
 # Margo
 
-Margo has notes.
+<p align="center">
+  <img src="docs/assets/margo.jpg" alt="Margo, drawn in crayon: a girl with purple eyes in a checkered top hat with flowers, smiling with her chin on her gloved hands" width="360">
+</p>
+
+<p align="center"><em>Margo has notes.</em></p>
 
 [简体中文](docs/README.zh-CN.md)
 
 Margo is a local-first code review agent for diffs. It reviews uncommitted changes, a committed range, or a GitHub pull request with read-only repository tools, reports findings without filtering them for false positives, and writes local terminal, JSON, Markdown, or review-draft output.
 
-Status: early development. Local review and GitHub PR drafts with confirmed posting are implemented; watch mode and the tray are not.
+Status: early development. Local review, GitHub PR drafts with confirmed posting, the background service (queue, PR polling, retries), incremental re-review, and the tray are implemented; the tray has not yet been tested by hand on a real desktop.
 
 ## Install
 

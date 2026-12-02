@@ -1,12 +1,16 @@
 # Margo
 
-Margo has notes.
+<p align="center">
+  <img src="assets/margo.jpg" alt="蜡笔画的 Margo：戴着缀花棋盘格礼帽的紫瞳少女，双手戴着手套托着下巴微笑" width="360">
+</p>
+
+<p align="center"><em>Margo has notes.</em></p>
 
 [English](../README.md)
 
 Margo 是一个本地优先的 diff 代码审查 agent。它用只读仓库工具审查未提交改动、两个提交之间的区间或 GitHub pull request，报告的发现不经过误报过滤，并输出终端文本、JSON、Markdown 或 review 草稿。
 
-状态：早期开发。本地审查、GitHub PR 草稿和确认后发布已经实现；watch 模式和托盘尚未实现。
+状态：早期开发。本地审查、GitHub PR 草稿和确认后发布、后台服务（队列、PR 轮询、重试）、增量复审和托盘都已实现；托盘还没有在真实桌面上手动测试过。
 
 ## 安装
 
