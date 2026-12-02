@@ -66,7 +66,7 @@ eval/cases/         评测用例
 
 两个可执行文件按是否有 GUI 划分：`margo` 是 console 子系统，agent 能拿到 stdout 和退出码，也能在 CI 和无界面环境运行；`margo-tray` 用 `-H windowsgui` 构建，开机启动时不弹出控制台窗口，MyGo 及其依赖只进入这个可执行文件。`margo-tray` 还包含隐藏的 `margo-tray serve` 子命令，因此可以单文件分发；托盘 UI 仍只通过本机 API 与服务通信，服务在独立进程中运行。两者不拆成独立模块，避免把 `internal/` 下的包变成公开 API。
 
-依赖：git 和 GitHub 操作分别调用本机 `git` 与 HTTP API。合适的成熟第三方库直接使用，不重复实现；许可证须为 MIT、BSD、Apache-2.0 等宽松许可证，不使用 GPL 系，以保持与 Apache-2.0 兼容；固定的版本至少发布满 7 天。已使用的依赖：`github.com/kaptinlin/jsonrepair`（7.6 的 JSON 修复）。第三阶段加入 `modernc.org/sqlite`（BSD-3，纯 Go，无 cgo）和 `github.com/gofrs/flock`（BSD-3，服务单实例锁）；第四阶段 `margo-tray` 加入 `github.com/egoist/mygo`（MIT）。
+依赖：git 和 GitHub 操作分别调用本机 `git` 与 HTTP API。合适的成熟第三方库直接使用，不重复实现；许可证须为 MIT、BSD、Apache-2.0 等宽松许可证，不使用 GPL 系，以保持与 Apache-2.0 兼容；固定的版本至少发布满 7 天。已使用的依赖：`github.com/kaptinlin/jsonrepair`（7.6 的 JSON 修复）。第三阶段加入 `modernc.org/sqlite`（BSD-3，纯 Go，无 cgo）和 `github.com/gofrs/flock`（BSD-3，服务单实例锁）；第四阶段 `margo-tray` 加入 `github.com/egoist/mygo`（MIT）。Windows 资源使用 `github.com/tc-hib/go-winres` v0.3.3（0BSD）；它只是构建期工具，用 `go run ...@v0.3.3` 调用，不进入 `go.mod`。
 
 ## 3. 核心数据
 
@@ -769,3 +769,4 @@ margo serve（服务）─────────┘        ▲
 
 1. `openai-responses` 在原生 OpenAI 模型上、`anthropic` 在原生 Claude 模型上的表现尚未实测；这两类模型调用成本较高，留待需要时用 `margo doctor` 验证。
 2. 部分第三方中转供应商在经由 `anthropic` 等转换协议转发时可能丢弃 `system` 消息，目前依靠 `margo doctor` 自动检测并规避。
+- 两个 Windows exe 的文件图标来自角色插画 `docs/assets/margo.png`：先把透明背景居中补成 1024x1024 的 `cmd/margo-tray/winres/icon.png`（不裁剪、不拉伸），再生成 16、32、48、64、128、256px 的尺寸变体，由 go-winres 打包。`cmd/margo` 与 `cmd/margo-tray` 下的 `winres/winres.json` 还写入 0.1.0 版本信息和 manifest；生成的 `rsrc_windows_amd64.syso`、`rsrc_windows_arm64.syso` 提交进仓库，`go build` 自动嵌入。资源变更后在两个目录分别运行 `go run github.com/tc-hib/go-winres@v0.3.3 make --arch amd64,arm64` 重新生成。托盘里的 16px 状态图标仍按上文在代码中绘制，不使用这个文件图标。
