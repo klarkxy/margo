@@ -98,6 +98,13 @@ margo doctor [model]
     "anthropic/claude-sonnet-5-5": { "effort": "high", "idle_timeout": "5m" }
   },
   "watch": { "auto_post": false },
+  "labels": {
+    "approved": "review/approved",
+    "changes_requested": "review/changes-requested",
+    "needs_decision": "review/needs-decision",
+    "re_review": "review/re-review",
+    "reviewer": "reviewed-by/other"
+  },
   "repos": [
     {
       "name": "owner/repo",
@@ -119,6 +126,8 @@ margo doctor [model]
 `models` 下的键按最终选中的模型 ID 匹配，无论其来自命令行参数、仓库条目还是顶层配置。运行前，Margo 会在 stderr 输出 `model: <id> (<source>)`，其中 `<source>` 为 `flag`、`repo <name-or-path>` 或 `config`。
 
 `watch.auto_post` 默认为 `false`。为 `true` 时，服务执行的任务（显式入队和轮询审查）在成功后按与人工发布相同的路径自动发布草稿，不做额外的内容过滤；直接执行的 `margo pr` 不受影响。自动发布失败时，草稿保持 `open` 以供人工发布，错误会写入服务日志。
+
+上面 `labels` 中的取值是 DS-Bot 仓库的示例。该配置块为可选项，默认所有字段为空；全部为空时 Margo 不调用任何标签 API。发布成功后，Margo 会移除 PR 上已配置的 verdict 与重审标签（本次 verdict 对应的目标标签除外），再把仓库中已存在的目标标签和 reviewer 标签添加到 PR。Margo 绝不创建标签；标签 API 失败只会作为警告返回，不影响发布结果。
 
 执行 `margo pr` 时，Margo 匹配 `name` 与 PR 所在 `owner/repo` 相同的仓库条目（忽略大小写）。执行 `margo review` 时，先将当前仓库的 git 根目录与条目的 `path` 匹配，未命中再通过 git remotes 匹配 `name`。Margo 绝不从被审查仓库本身读取模型、推理强度或超时设置，仓库路径和 remote 仅用于定位 `config.json` 中的对应条目。
 
@@ -174,7 +183,9 @@ margo post <draft-id> --yes
 margo post <draft-id> --yes --json
 ```
 
-标准输入为终端时，`margo post` 会提示人工确认；非交互环境下必须显式传入 `--yes`。使用 `--json` 时同样需要 `--yes`，并输出 `review_id` 和 `html_url`。同一份草稿同一时间只允许一个进程发布。以下情况会拒绝发布：草稿已发布、状态不为 `open`、剔除后已无可发布内容、对应 PR 已关闭或 head SHA 已变更（后两种情况会将草稿标为 `stale`）。发布成功后会创建一条 `event` 固定为 `COMMENT` 的 GitHub review：可锚定到改动行的发现作为行内评论，其余发现写入 review 正文。
+标准输入为终端时，`margo post` 会提示人工确认；非交互环境下必须显式传入 `--yes`。使用 `--json` 时同样需要 `--yes`，并输出 `review_id` 和 `html_url`。同一份草稿同一时间只允许一个进程发布。以下情况会拒绝发布：草稿已发布、状态不为 `open`、对应 PR 已关闭或 head SHA 已变更（后两种情况会将草稿标为 `stale`）。发布成功后会创建一条 `event` 固定为 `COMMENT` 的 GitHub review：可锚定到改动行的发现作为行内评论，其余发现写入 review 正文。即使剔除后没有可发布发现、也没有已解决复查，草稿仍会发布为只有正文的 review，并作为下一轮增量审查的基线。
+
+review 正文以 Margo 的隐藏 head 元数据开始，随后是 `Review: <verdict>` 和 ``Reviewer: Margo (<model>) @ `<sha7>` ``（未记录模型时省略模型括号）。这两行固定为英文；其余各节使用配置语言。任一实际发布的新发现为 high，或任一 high 发现的复查结果仍为 `open` 时 verdict 是 `changes-requested`；否则存在未完整审查方向、文件因大小限制或 agent 失败而未审查，或任一 high 发现的复查结果为 `unclear` 时是 `needs-decision`；其余情况是 `approved`。`resolved` 复查和 low 发现的 `open` / `unclear` 复查不影响 verdict。low 新发现仍会发布，零新发现本身不妨碍 `approved`。
 
 只有 `bug` 和 `security` 类型的发现会被发布。旧草稿中的 `investigate` 发现永不发布，仅在本地预览中标注为不发布。
 

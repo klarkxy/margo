@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"iter"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -16,7 +17,9 @@ import (
 
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/review"
+	"github.com/klarkxy/margo/internal/sink"
 	"github.com/klarkxy/margo/internal/source"
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -69,6 +72,40 @@ func setupReviewPRRepo(t *testing.T) (localDir, baseSHA, headSHA string) {
 	runRunnerGit(t, local, "remote", "add", "origin", "https://github.com/o/r")
 	runRunnerGit(t, local, "config", "url."+filepath.ToSlash(remote)+".insteadOf", "https://github.com/o/r")
 	return local, baseSHA, headSHA
+}
+
+type runnerRouteStreamer struct {
+	handler func(req llm.Request) []llm.Event
+}
+
+func (s *runnerRouteStreamer) Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.Event, error] {
+	events := s.handler(req)
+	return func(yield func(llm.Event, error) bool) {
+		for _, ev := range events {
+			if !yield(ev, nil) {
+				return
+			}
+		}
+	}
+}
+
+func runnerTerminalEvents(args string) []llm.Event {
+	return []llm.Event{
+		{Kind: llm.EventTextDelta, Text: args},
+		{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 10, Output: 2}},
+		{Kind: llm.EventDone, StopReason: "stop"},
+	}
+}
+
+func runnerRequestText(req llm.Request) string {
+	var b strings.Builder
+	for _, message := range req.Messages {
+		for _, part := range message.Parts {
+			b.WriteString(part.Text)
+			b.WriteByte('\n')
+		}
+	}
+	return b.String()
 }
 
 func TestReviewPRReturnsPartialResultOnReviewError(t *testing.T) {
@@ -163,13 +200,19 @@ func TestReviewPRUsesPostedBaselineAndThreadReplies(t *testing.T) {
 	}
 	oldExecuteReview := executeReview
 	var gotInput source.ReviewInput
+	streamer := &runnerRouteStreamer{handler: func(req llm.Request) []llm.Event {
+		if strings.Contains(runnerRequestText(req), "rechecker") {
+			return runnerTerminalEvents(`{"rechecks":[{"id":"f1","status":"open","note":"still present"}]}`)
+		}
+		return runnerTerminalEvents(`{"findings":[]}`)
+	}}
 	executeReview = func(ctx context.Context, cfg store.Config, opts ReviewOptions, input *source.ReviewInput) (review.Result, error) {
 		gotInput = *input
-		return review.Result{}, nil
+		return review.Run(ctx, review.Options{Input: input, Client: streamer, Model: "fake", Plan: "groups", Language: cfg.Language})
 	}
 	defer func() { executeReview = oldExecuteReview }()
 	cfg := store.Config{Model: "fake", Repos: []store.RepoConfig{{Name: "o/r", Path: local}}}
-	_, err = ReviewPR(context.Background(), Deps{Config: cfg, DB: db, GitHub: &gh.Client{BaseURL: ts.URL, HTTP: ts.Client()}}, PRRequest{Owner: "o", Repo: "r", Number: 7})
+	prResult, err := ReviewPR(context.Background(), Deps{Config: cfg, DB: db, GitHub: &gh.Client{BaseURL: ts.URL, HTTP: ts.Client()}}, PRRequest{Owner: "o", Repo: "r", Number: 7})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -178,6 +221,15 @@ func TestReviewPRUsesPostedBaselineAndThreadReplies(t *testing.T) {
 	}
 	if len(gotInput.Known) != 1 || len(gotInput.Prior) != 1 {
 		t.Fatalf("known/prior %#v %#v", gotInput.Known, gotInput.Prior)
+	}
+	if gotInput.Prior[0].Finding.Severity != finding.SeverityHigh {
+		t.Fatalf("prior severity %q", gotInput.Prior[0].Finding.Severity)
+	}
+	if len(prResult.Draft.Rechecks) != 1 || prResult.Draft.Rechecks[0].Status != finding.RecheckOpen || prResult.Draft.Rechecks[0].Severity != finding.SeverityHigh {
+		t.Fatalf("rechecks %#v", prResult.Draft.Rechecks)
+	}
+	if verdict := sink.Verdict(prResult.Draft, nil); verdict != sink.VerdictChangesRequested {
+		t.Fatalf("verdict %q", verdict)
 	}
 	if len(gotInput.Prior[0].Replies) != 3 || !strings.Contains(gotInput.Prior[0].Replies[1].Body, "[reply truncated]") {
 		t.Fatalf("replies %#v", gotInput.Prior[0].Replies)

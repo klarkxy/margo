@@ -542,7 +542,7 @@ func TestRecheckRunsWhenDiffHasNoGroups(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(result.Rechecks) != 1 || result.Rechecks[0].Status != "resolved" || result.Rechecks[0].Title != priorFinding.Title {
+	if len(result.Rechecks) != 1 || result.Rechecks[0].Status != "resolved" || result.Rechecks[0].Title != priorFinding.Title || result.Rechecks[0].Severity != priorFinding.Severity {
 		t.Fatalf("rechecks %#v", result.Rechecks)
 	}
 	if len(result.Failures) != 0 {
@@ -571,7 +571,7 @@ func TestRecheckFailureMarksAllUnclear(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(result.Rechecks) != 1 || result.Rechecks[0].Status != "unclear" {
+	if len(result.Rechecks) != 1 || result.Rechecks[0].Status != "unclear" || result.Rechecks[0].Severity != finding.SeverityHigh {
 		t.Fatalf("rechecks %#v", result.Rechecks)
 	}
 	if len(result.Failures) == 0 || result.Failures[len(result.Failures)-1].Agent != "recheck" {

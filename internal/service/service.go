@@ -505,7 +505,7 @@ func (s *Service) startJob(parent context.Context, cfg store.Config, settings st
 				postCtx, postCancel := context.WithTimeout(parent, 2*time.Minute)
 				_, postErr := runner.Post(postCtx, runner.Deps{Config: cfg, DB: s.db, GitHub: s.github}, result.Draft.ID, nil, func(store.Draft, string) bool { return true })
 				postCancel()
-				if postErr != nil && !(errors.Is(postErr, runner.ErrRefused) && strings.Contains(postErr.Error(), "nothing to post")) {
+				if postErr != nil {
 					s.logf("auto-post %s#%d draft %s: %v", job.Repo, job.Number, result.Draft.ID, postErr)
 				}
 			}

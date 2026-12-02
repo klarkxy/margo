@@ -633,6 +633,57 @@ func (c *Client) ListOpenPulls(ctx context.Context, owner, repo string, cache Pu
 	return pulls, updated, nil
 }
 
+type labelPayload struct {
+	Name string `json:"name"`
+}
+
+func (c *Client) listLabels(ctx context.Context, path string) ([]string, error) {
+	var labels []string
+	for path != "" {
+		status, header, data, err := c.doRaw(ctx, http.MethodGet, path, nil, nil)
+		if err != nil {
+			return nil, err
+		}
+		if status < 200 || status >= 300 {
+			return nil, parseAPIError(http.MethodGet, path, status, header, data, c.currentToken())
+		}
+		var payload []labelPayload
+		if err := json.Unmarshal(data, &payload); err != nil {
+			return nil, fmt.Errorf("decode GitHub response: %w", err)
+		}
+		for _, item := range payload {
+			if item.Name != "" {
+				labels = append(labels, item.Name)
+			}
+		}
+		path = linkNext(header)
+	}
+	return labels, nil
+}
+
+func (c *Client) ListRepoLabels(ctx context.Context, owner, repo string) ([]string, error) {
+	path := fmt.Sprintf("/repos/%s/%s/labels?per_page=100", url.PathEscape(owner), url.PathEscape(repo))
+	return c.listLabels(ctx, path)
+}
+
+func (c *Client) ListIssueLabels(ctx context.Context, owner, repo string, number int) ([]string, error) {
+	path := fmt.Sprintf("/repos/%s/%s/issues/%d/labels?per_page=100", url.PathEscape(owner), url.PathEscape(repo), number)
+	return c.listLabels(ctx, path)
+}
+
+func (c *Client) AddIssueLabels(ctx context.Context, owner, repo string, number int, labels []string) error {
+	path := fmt.Sprintf("/repos/%s/%s/issues/%d/labels", url.PathEscape(owner), url.PathEscape(repo), number)
+	payload := struct {
+		Labels []string `json:"labels"`
+	}{Labels: labels}
+	return c.do(ctx, http.MethodPost, path, payload, nil)
+}
+
+func (c *Client) RemoveIssueLabel(ctx context.Context, owner, repo string, number int, label string) error {
+	path := fmt.Sprintf("/repos/%s/%s/issues/%d/labels/%s", url.PathEscape(owner), url.PathEscape(repo), number, url.PathEscape(label))
+	return c.do(ctx, http.MethodDelete, path, nil, nil)
+}
+
 func (c *Client) CurrentUser(ctx context.Context) (string, error) {
 	var payload struct {
 		Login string `json:"login"`

@@ -64,6 +64,11 @@ func runPostIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return exitCode(err)
 	}
 	defer db.Close()
+	cfg, err := store.LoadConfig()
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	client, err := newGitHubClient(ctx)
@@ -95,7 +100,7 @@ func runPostIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 		return true
 	}
-	result, err := runner.Post(ctx, runner.Deps{DB: db, GitHub: client, Stderr: stderr}, draftID, parseDropIDs(*dropFlag), confirm)
+	result, err := runner.Post(ctx, runner.Deps{Config: cfg, DB: db, GitHub: client, Stderr: stderr}, draftID, parseDropIDs(*dropFlag), confirm)
 	if err != nil {
 		if !(aborted && errors.Is(err, runner.ErrRefused)) {
 			fmt.Fprintln(stderr, err)

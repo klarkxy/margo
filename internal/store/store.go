@@ -59,6 +59,14 @@ type LogsConfig struct {
 	KeepDays int `json:"keep_days"`
 }
 
+type LabelsConfig struct {
+	Approved         string `json:"approved,omitempty"`
+	ChangesRequested string `json:"changes_requested,omitempty"`
+	NeedsDecision    string `json:"needs_decision,omitempty"`
+	ReReview         string `json:"re_review,omitempty"`
+	Reviewer         string `json:"reviewer,omitempty"`
+}
+
 type ModelSettings struct {
 	Effort      string `json:"effort,omitempty"`
 	IdleTimeout string `json:"idle_timeout,omitempty"`
@@ -78,6 +86,7 @@ type Config struct {
 	People      []PersonConfig           `json:"people,omitempty"`
 	Watch       WatchConfig              `json:"watch,omitempty"`
 	Logs        LogsConfig               `json:"logs,omitempty"`
+	Labels      LabelsConfig             `json:"labels,omitempty"`
 }
 
 func ConfigDir() (string, error) {

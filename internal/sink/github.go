@@ -51,6 +51,42 @@ func shortSHA(sha string) string {
 	return sha
 }
 
+const (
+	VerdictApproved         = "approved"
+	VerdictChangesRequested = "changes-requested"
+	VerdictNeedsDecision    = "needs-decision"
+)
+
+func Verdict(d store.Draft, drop map[string]bool) string {
+	for _, f := range d.Findings {
+		if skippedByDropOrKind(f, drop) {
+			continue
+		}
+		if f.Severity == finding.SeverityHigh {
+			return VerdictChangesRequested
+		}
+	}
+	for _, recheck := range d.Rechecks {
+		if recheck.Status == finding.RecheckOpen && recheck.Severity == finding.SeverityHigh {
+			return VerdictChangesRequested
+		}
+	}
+	if len(d.IncompleteDirections) > 0 {
+		return VerdictNeedsDecision
+	}
+	for _, item := range d.Excluded {
+		if item.Reason == "size limit" || item.Reason == "agent failed" {
+			return VerdictNeedsDecision
+		}
+	}
+	for _, recheck := range d.Rechecks {
+		if recheck.Status == finding.RecheckUnclear && recheck.Severity == finding.SeverityHigh {
+			return VerdictNeedsDecision
+		}
+	}
+	return VerdictApproved
+}
+
 func sortedDraftFindings(in []finding.Finding) []finding.Finding {
 	out := append([]finding.Finding(nil), in...)
 	SortFindings(out)
@@ -149,7 +185,13 @@ func GitHubReview(d store.Draft, drop map[string]bool, commentIDs map[string]int
 		}
 	}
 	summary := fmt.Sprintf(labels.summaryFormat, shortSHA(d.HeadSHA), len(posted), inlineCount, resolvedCount)
-	sections := []string{fmt.Sprintf("<!-- margo %s -->\n%s", headMetadata(d.HeadSHA), summary)}
+	reviewer := "Reviewer: Margo"
+	if d.Model != "" {
+		reviewer += " (" + d.Model + ")"
+	}
+	reviewer += " @ `" + shortSHA(d.HeadSHA) + "`"
+	header := fmt.Sprintf("<!-- margo %s -->\nReview: %s\n%s\n\n%s", headMetadata(d.HeadSHA), Verdict(d, drop), reviewer, summary)
+	sections := []string{header}
 	if len(nonInline) > 0 {
 		parts := make([]string, 0, len(nonInline))
 		for _, f := range nonInline {

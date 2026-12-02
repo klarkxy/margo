@@ -98,6 +98,13 @@ If no doctor result is cached for a model, Margo runs protocol checks automatica
     "anthropic/claude-sonnet-5-5": { "effort": "high", "idle_timeout": "5m" }
   },
   "watch": { "auto_post": false },
+  "labels": {
+    "approved": "review/approved",
+    "changes_requested": "review/changes-requested",
+    "needs_decision": "review/needs-decision",
+    "re_review": "review/re-review",
+    "reviewer": "reviewed-by/other"
+  },
   "repos": [
     {
       "name": "owner/repo",
@@ -119,6 +126,8 @@ Selection precedence:
 Keys under `models` match the final selected model ID, whether it came from a flag, a repo entry, or the top-level config. Before running, Margo prints `model: <id> (<source>)` to stderr, where `<source>` is `flag`, `repo <name-or-path>`, or `config`.
 
 `watch.auto_post` defaults to `false`. When it is `true`, successful service jobs (queued and polled reviews) post their drafts through the same path as manual posting, without additional content filtering; direct `margo pr` runs are unchanged. If automatic posting fails, the draft remains open for manual posting and the failure is written to the service log.
+
+The `labels` values shown above are the DS-Bot convention as an example. The block is optional and empty by default; when all fields are empty Margo makes no label API calls. After a successful post, Margo removes the configured verdict and re-review labels except the current verdict's label, then adds the verdict and reviewer labels that already exist in the repository. It never creates labels, and label API failures become warnings rather than posting failures.
 
 For `margo pr`, Margo matches the repo entry whose `name` equals the pull request's `owner/repo` (case-insensitively). For `margo review`, Margo first matches the git top-level path against repo entry paths, then falls back to matching entry names against the repository's git remotes. No model, effort, or timeout setting is ever read from the reviewed repository; its path and remotes are used only to locate the matching entry in `config.json`.
 
@@ -174,7 +183,9 @@ margo post <draft-id> --yes
 margo post <draft-id> --yes --json
 ```
 
-When standard input is a terminal, `margo post` prompts for confirmation. In non-interactive environments, `--yes` is required; `--json` also requires `--yes` and outputs `review_id` and `html_url`. A draft can only be posted by one process at a time. Posting refuses drafts that were already posted, drafts that are not `open`, drafts with no postable content left after drops, closed pull requests, and drafts whose pull request head SHA has changed (the last two mark the draft `stale`). A successful post creates a single GitHub review with `event` fixed to `COMMENT`: attachable findings become inline comments and remaining findings go into the review body.
+When standard input is a terminal, `margo post` prompts for confirmation. In non-interactive environments, `--yes` is required; `--json` also requires `--yes` and outputs `review_id` and `html_url`. A draft can only be posted by one process at a time. Posting refuses drafts that were already posted, drafts that are not `open`, closed pull requests, and drafts whose pull request head SHA has changed (the last two mark the draft `stale`). A successful post creates a single GitHub review with `event` fixed to `COMMENT`: attachable findings become inline comments and remaining findings go into the review body. Even a draft with zero postable findings and zero resolved rechecks is posted as a body-only review, which becomes the baseline for the next incremental review.
+
+The review body starts with Margo's hidden head metadata, then `Review: <verdict>` and ``Reviewer: Margo (<model>) @ `<sha7>` `` (the model parentheses are omitted when no model is recorded). These two header lines are always English; the remaining sections use the configured language. The verdict is `changes-requested` when any posted new finding is high severity or any high-severity recheck remains `open`; otherwise it is `needs-decision` when the review has incomplete directions, files excluded because of the size limit or an agent failure, or any high-severity recheck is `unclear`; otherwise it is `approved`. Resolved rechecks and low-severity `open`/`unclear` rechecks do not affect the verdict. Low-severity findings are still posted, and zero new findings do not by themselves prevent `approved`.
 
 Only `bug` and `security` findings are posted. Legacy `investigate` findings are never posted and appear in local previews as not posted.
 

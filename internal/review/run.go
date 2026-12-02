@@ -320,7 +320,7 @@ func runRecheck(ctx context.Context, opts Options, common CommonPrompts, toolset
 	finish := func(err error) {
 		for _, item := range prior {
 			f := item.Finding
-			out.rechecks = append(out.rechecks, finding.Recheck{ID: f.ID, Status: finding.RecheckUnclear, Kind: f.Kind, Title: f.Title, Path: f.Path, StartLine: f.StartLine, EndLine: f.EndLine})
+			out.rechecks = append(out.rechecks, finding.Recheck{ID: f.ID, Status: finding.RecheckUnclear, Kind: f.Kind, Severity: f.Severity, Title: f.Title, Path: f.Path, StartLine: f.StartLine, EndLine: f.EndLine})
 		}
 		if err != nil {
 			out.failure = &Failure{Agent: "recheck", Error: err.Error()}
@@ -363,6 +363,7 @@ func runRecheck(ctx context.Context, opts Options, common CommonPrompts, toolset
 			recheck = finding.Recheck{ID: f.ID, Status: finding.RecheckUnclear}
 		}
 		recheck.Kind = f.Kind
+		recheck.Severity = f.Severity
 		recheck.Title = f.Title
 		recheck.Path = f.Path
 		recheck.StartLine = f.StartLine

@@ -217,14 +217,15 @@ const (
 )
 
 type Recheck struct {
-	ID        string `json:"id"`
-	Status    string `json:"status"`
-	Note      string `json:"note,omitempty"`
-	Kind      Kind   `json:"kind"`
-	Title     string `json:"title"`
-	Path      string `json:"path"`
-	StartLine int    `json:"start_line"`
-	EndLine   int    `json:"end_line"`
+	ID        string   `json:"id"`
+	Status    string   `json:"status"`
+	Note      string   `json:"note,omitempty"`
+	Kind      Kind     `json:"kind"`
+	Severity  Severity `json:"severity,omitempty"`
+	Title     string   `json:"title"`
+	Path      string   `json:"path"`
+	StartLine int      `json:"start_line"`
+	EndLine   int      `json:"end_line"`
 }
 
 func FilterKnown(found, known []Finding) []Finding {

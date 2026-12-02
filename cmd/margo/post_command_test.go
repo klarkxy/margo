@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -22,6 +23,8 @@ func saveCLIClaimableDraft(t *testing.T) (*store.DB, store.Draft) {
 	t.Helper()
 	restore := store.SetCacheDirForTest(t.TempDir())
 	t.Cleanup(restore)
+	restoreConfig := store.SetConfigDirForTest(t.TempDir())
+	t.Cleanup(restoreConfig)
 	db, err := store.Open()
 	if err != nil {
 		t.Fatal(err)
@@ -128,6 +131,7 @@ func ExampleparseDropIDs() {
 
 func TestPostCommandPrintsAndReturnsWarnings(t *testing.T) {
 	head := strings.Repeat("a", 40)
+	labelAdds := make(chan string, 10)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
@@ -136,6 +140,19 @@ func TestPostCommandPrintsAndReturnsWarnings(t *testing.T) {
 		case r.Method == http.MethodPost && r.URL.Path == "/repos/o/r/pulls/7/reviews":
 			_, _ = w.Write([]byte(`{"id":123,"html_url":"https://example.test/review/123"}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7/reviews/123/comments":
+			_, _ = w.Write([]byte(`[]`))
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/labels":
+			_, _ = w.Write([]byte(`[{"name":"reviewed-by/other"}]`))
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/issues/7/labels":
+			_, _ = w.Write([]byte(`[]`))
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/o/r/issues/7/labels":
+			var payload struct {
+				Labels []string `json:"labels"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&payload)
+			for _, name := range payload.Labels {
+				labelAdds <- name
+			}
 			_, _ = w.Write([]byte(`[]`))
 		case r.Method == http.MethodPost && r.URL.Path == "/graphql":
 			_, _ = w.Write([]byte(`{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}`))
@@ -151,6 +168,13 @@ func TestPostCommandPrintsAndReturnsWarnings(t *testing.T) {
 		return &gh.Client{BaseURL: server.URL, HTTP: server.Client()}, nil
 	}
 	defer func() { newGitHubClient = oldNewClient }()
+	restoreConfig := store.SetConfigDirForTest(t.TempDir())
+	defer restoreConfig()
+	cfg := store.DefaultConfig()
+	cfg.Labels.Reviewer = "reviewed-by/other"
+	if err := store.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
 	for _, jsonMode := range []bool{false, true} {
 		func() {
 			restore := store.SetCacheDirForTest(t.TempDir())
@@ -176,6 +200,14 @@ func TestPostCommandPrintsAndReturnsWarnings(t *testing.T) {
 			code := runPostIO(args, strings.NewReader(""), &stdout, &stderr)
 			if code != 0 {
 				t.Fatalf("json=%v exit %d stderr %q", jsonMode, code, stderr.String())
+			}
+			select {
+			case name := <-labelAdds:
+				if name != "reviewed-by/other" {
+					t.Fatalf("added label %q", name)
+				}
+			default:
+				t.Fatal("reviewer label was not added")
 			}
 			if !strings.Contains(stderr.String(), "warning: could not reply") {
 				t.Fatalf("json=%v stderr %q", jsonMode, stderr.String())

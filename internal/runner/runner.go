@@ -323,19 +323,6 @@ func ValidateDropIDs(d store.Draft, drops []string) (map[string]bool, []string) 
 	return drop, unknown
 }
 
-func countPostableAfterDrops(d store.Draft, drop map[string]bool) int {
-	count := 0
-	for _, f := range d.Findings {
-		if drop[f.ID] {
-			continue
-		}
-		if f.Kind == finding.KindBug || f.Kind == finding.KindSecurity {
-			count++
-		}
-	}
-	return count
-}
-
 func claimPostError(id string, err error) error {
 	switch {
 	case errors.Is(err, store.ErrDraftPosted):
@@ -395,6 +382,86 @@ func commentIDsFor(db *store.DB, d store.Draft) map[string]int64 {
 	return out
 }
 
+func labelsConfigured(labels store.LabelsConfig) bool {
+	return labels.Approved != "" || labels.ChangesRequested != "" || labels.NeedsDecision != "" || labels.ReReview != "" || labels.Reviewer != ""
+}
+
+func configuredVerdictLabel(labels store.LabelsConfig, verdict string) string {
+	switch verdict {
+	case sink.VerdictApproved:
+		return labels.Approved
+	case sink.VerdictChangesRequested:
+		return labels.ChangesRequested
+	case sink.VerdictNeedsDecision:
+		return labels.NeedsDecision
+	default:
+		return ""
+	}
+}
+
+func syncReviewLabels(ctx context.Context, client *gh.Client, labels store.LabelsConfig, draft store.Draft, verdict string, warn func(string, ...any)) {
+	if !labelsConfigured(labels) {
+		return
+	}
+	repoLabels, err := client.ListRepoLabels(ctx, draft.Owner, draft.Repo)
+	if err != nil {
+		warn("could not list repository labels: %v", err)
+		return
+	}
+	currentLabels, err := client.ListIssueLabels(ctx, draft.Owner, draft.Repo, draft.Number)
+	if err != nil {
+		warn("could not list pull request labels: %v", err)
+		return
+	}
+	repoSet := map[string]bool{}
+	for _, name := range repoLabels {
+		repoSet[name] = true
+	}
+	currentSet := map[string]bool{}
+	for _, name := range currentLabels {
+		currentSet[name] = true
+	}
+	target := configuredVerdictLabel(labels, verdict)
+	managed := []string{labels.Approved, labels.ChangesRequested, labels.NeedsDecision, labels.ReReview}
+	removed := map[string]bool{}
+	for _, name := range managed {
+		if name == "" || name == target || removed[name] || !currentSet[name] {
+			continue
+		}
+		removed[name] = true
+		if err := client.RemoveIssueLabel(ctx, draft.Owner, draft.Repo, draft.Number, name); err != nil {
+			warn("could not remove label %q: %v", name, err)
+			continue
+		}
+		delete(currentSet, name)
+	}
+	var add []string
+	queued := map[string]bool{}
+	missingWarned := map[string]bool{}
+	addCandidate := func(name string) {
+		if name == "" || currentSet[name] || queued[name] {
+			return
+		}
+		if !repoSet[name] {
+			if !missingWarned[name] {
+				warn("label %q does not exist in %s/%s; skipped", name, draft.Owner, draft.Repo)
+				missingWarned[name] = true
+			}
+			return
+		}
+		queued[name] = true
+		add = append(add, name)
+	}
+	addCandidate(target)
+	addCandidate(labels.Reviewer)
+	if len(add) == 0 {
+		return
+	}
+	if err := client.AddIssueLabels(ctx, draft.Owner, draft.Repo, draft.Number, add); err != nil {
+		warn("could not add labels %q: %v", strings.Join(add, ", "), err)
+	}
+}
+
 func PreviewDraft(db *store.DB, d store.Draft, drop map[string]bool) string {
 	preview := sink.DraftPreview(d, drop, commentIDsFor(db, d))
 	if d.FullReason != "" {
@@ -425,15 +492,6 @@ func Post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 	drop, unknown := ValidateDropIDs(draft, drops)
 	if len(unknown) > 0 {
 		return PostResult{}, usageErrorf("unknown drop ids: %s", strings.Join(unknown, ", "))
-	}
-	resolvedCount := 0
-	for _, recheck := range draft.Rechecks {
-		if recheck.Status == finding.RecheckResolved {
-			resolvedCount++
-		}
-	}
-	if countPostableAfterDrops(draft, drop)+resolvedCount == 0 {
-		return PostResult{}, refusedErrorf("nothing to post")
 	}
 	client := d.GitHub
 	if client == nil {
@@ -490,6 +548,7 @@ func Post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 	warn := func(format string, args ...any) {
 		result.Warnings = append(result.Warnings, fmt.Sprintf(format, args...))
 	}
+	syncReviewLabels(ctx, client, d.Config.Labels, draft, sink.Verdict(draft, drop), warn)
 	postedCommentIDs := map[string]int64{}
 	reviewComments, err := client.ListReviewComments(ctx, draft.Owner, draft.Repo, draft.Number, posted.ID)
 	if err != nil {

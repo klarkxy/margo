@@ -391,10 +391,10 @@ Margo 不设验证阶段，也不过滤误报；是否采信由读者（作者�
 - **规则文件仍取 PR 的 merge-base（`MergeBase`），不取 H0。** H0 属于 PR 自己的内容，取 H0 等于允许 PR 用早先的提交修改 `AGENTS.md` 来影响后续审查，违反 7.0 第 3 条。
 - **定位按整个 PR 的 diff（`Anchor`，merge-base..新 head）计算可评论行。** GitHub 只允许评论落在 PR 整体 diff 中的行；增量 diff 的上下文行不一定在其中。
 - 未关闭的发现：该 PR 已发布、状态不是 `resolved` 或 `dismissed` 的全部发现（跨多轮累积，记在 11.2 的 `pr_findings` 表中）。它们作为 `Prior` 一起交给**一个**复查 agent，不逐条各开一个。复查 agent 从调研 A 分叉（按文件分组的流水线中直接从 L0 到 L2 开始），任务模板 `prompts/task-recheck.md` 只出现在 L3，遵守 7.0 第 1 条。
-- 复查判断的是问题在新 head 上是否已修复，不判断原发现是否为误报。输出 `{"rechecks": [{"id", "status": "resolved" | "open" | "unclear", "note"}]}`；漏掉的 ID 按 `unclear` 处理。
+- 复查判断的是问题在新 head 上是否已修复，不判断原发现是否为误报。输出 `{"rechecks": [{"id", "status": "resolved" | "open" | "unclear", "note"}]}`；漏掉的 ID 按 `unclear` 处理。保存复查结果时从原发现带入 severity 供发布 verdict 使用；旧草稿没有 severity 时按非 high 处理。
 - 复查 agent 同时拿到每条发现的 GitHub 线程回复（最多 5 条，每条截断到 2000 字符），作为 L3 中的不可信材料：作者可能在线程里说明了理由或修复方式。
 - 新发现中与 `open`、`unclear` 或 `dismissed` 的旧发现重复的，不再报告：指纹相同，或者类型与路径相同、行范围相距不超过 3 行（旧发现的行号是 H0 一侧的，只作近似比较）。`margo post --drop` 丢掉的发现记为 `dismissed`，以后不再报。
-- 发布：有新发现或有复查为 `resolved` 的发现时才发布，否则按"没有可发布内容"拒绝。新发现照常作为一次 `COMMENT` review 发布，body 的摘要里写出本次判定已解决的条数；没有新发现时也创建这次 review（只有 body），作为下一轮增量的基线。review 创建并记入草稿之后，复查为 `resolved` 的发现用 `POST /repos/{o}/{r}/pulls/{n}/comments/{comment_id}/replies` 在原线程回复"已在 <sha7> 解决"，附复查说明，回复开头带 `<!-- margo {"resolved":"<id>"} -->`，读取线程回复时据此排除 Margo 自己的回复；原本不是行内评论的（没有 comment ID），写进本次 review 的 body。线程已被人手动 resolve 的不再回复（resolve 状态通过 GraphQL `reviewThreads.isResolved` 只读查询；查询失败时照常回复）。单条回复失败不回滚，作为警告报告给调用方。Margo 不调用 resolve。
+- 发布：每次发布都创建一次 `COMMENT` review；即使剔除后没有新发现、也没有复查为 `resolved` 的发现，也创建只有 body 的 review，作为下一轮增量的基线。body 的摘要里写出本次判定已解决的条数。review 创建并记入草稿之后，复查为 `resolved` 的发现用 `POST /repos/{o}/{r}/pulls/{n}/comments/{comment_id}/replies` 在原线程回复"已在 <sha7> 解决"，附复查说明，回复开头带 `<!-- margo {"resolved":"<id>"} -->`，读取线程回复时据此排除 Margo 自己的回复；原本不是行内评论的（没有 comment ID），写进本次 review 的 body。线程已被人手动 resolve 的不再回复（resolve 状态通过 GraphQL `reviewThreads.isResolved` 只读查询；查询失败时照常回复）。单条回复失败不回滚，作为警告报告给调用方。Margo 不调用 resolve。
 
 ### 7.6 先调研、再分叉审查
 
@@ -510,10 +510,14 @@ reviewer 只能提交 `bug` 和 `security`；`investigate` 不再出现在模型
 - `margo pr` 只生成草稿，不会直接发布。草稿记录 PR 坐标、标题、URL、merge-base、head SHA、模型、推理强度、语言、发现、未审查文件和日志目录；增量复审的草稿另记基线 head（`Since`）和复查结果。第三阶段起草稿存进 SQLite（见 11.2），首次打开数据库时一次性导入旧的 `drafts/*.json`，导入后把该目录改名为 `drafts.migrated`。
 - 草稿状态：`open`（待发布）、`posted`、`discarded`、`stale`（同一 PR 有了更新的草稿、PR head 已变化或 PR 已关闭）。
 - `margo post <草稿 ID>` 才调用 `POST /repos/{o}/{r}/pulls/{n}/reviews`：`event` 固定为 `COMMENT`，`commit_id` 用审查时的 head SHA，总结写在 body，`Inline` 的发现作为 `comments`。终端交互环境下先打印完整预览并询问确认；非终端环境必须显式传 `--yes`。托盘发布同样先显示完整预览、再确认。`watch.auto_post` 为 true 时，服务执行的任务跳过这个人工确认步骤，但走同一个 `runner.Post` 路径；直接执行的 CLI 命令不自动发布。
+- review body 第一行仍是隐藏元数据 `<!-- margo {"head":"<sha>"} -->`；第二行是 `Review: approved|changes-requested|needs-decision`，第三行是 ``Reviewer: Margo (<model>) @ `<sha7>` ``，模型为空时省略 `(<model>)`。这两行按独立审查约定固定用英文，不随 `language` 翻译；后面的摘要和各节仍按草稿语言本地化。
+- verdict 按实际发布的新发现和复查结果计算（新发现剔除 `--drop` 和永不发布的 `investigate` 之后）：任一发布的新发现为 `high`，或任一复查结果仍为 `open` 的 high 发现存在时是 `changes-requested`；否则有未完整审查方向、有排除原因是 `size limit` / `agent failed` 的文件，或任一复查结果为 `unclear` 的 high 发现存在时是 `needs-decision`；其余情况是 `approved`。`resolved` 复查不影响 verdict，low 发现的 `open` / `unclear` 复查也不影响；零新发现本身不妨碍 `approved`，`binary`、`generated`、`lockfile` 排除不影响 verdict。
+- 零发现、零 resolved 复查的草稿也会发布：正文只有头部和摘要，`comments` 为空。这次 body-only review 同样记入草稿，作为下一轮增量复审的基线。
+- 顶层 `labels` 配置可让发布后的 PR 同步审查标签，默认全部为空且完全不调用标签 API。review 创建并写入本地发布记录后，Margo 用 `GET /repos/{o}/{r}/labels?per_page=100` 分页读取仓库标签，用 `GET /repos/{o}/{r}/issues/{n}/labels` 读取 PR 当前标签：对 PR 上已配置的 `approved`、`changes_requested`、`needs_decision` 与 `re_review` 标签，除本次 verdict 对应的目标标签外，用 `DELETE /repos/{o}/{r}/issues/{n}/labels/{url-escaped-name}` 移除；再把目标标签和 `reviewer` 标签中尚未存在的项用 `POST /repos/{o}/{r}/issues/{n}/labels`（`{"labels":[...]}`）加入 PR。只使用仓库中已存在的标签，绝不创建标签；配置的标签不存在或任一标签 API 失败时只写入发布警告，不影响发布结果。
 - 发布前先原子地领取草稿：`UPDATE drafts SET posting = 1, posting_at = ?, posting_token = ? WHERE id = ? AND status = 'open' AND (posting = 0 OR posting_at < now - 5min)`，影响 1 行才继续。领取期间每分钟续期一次，释放时只清除带自己 token 的领取。CLI 与托盘同时发布同一草稿时只有一方成功；进程崩溃留下的领取 5 分钟后失效，可以被重新领取或丢弃。GitHub 已创建 review 但本地记录写入失败时，不释放领取，错误信息中给出 review 地址。
 - 只发布 `bug` 和 `security`；旧草稿中的 `investigate` 不发布。
 - 每条评论开头放隐藏元数据 `<!-- margo {"id":"...","kind":"..."} -->`。发布成功后读回该 review 的评论（`GET /repos/{o}/{r}/pulls/{n}/reviews/{review_id}/comments`），解析元数据，把发现 ID 与 comment ID 的对应关系写进 `pr_findings`，增量复审时用它回复原线程（见 7.5）。
-- 发布前重新读取 PR：已经发布、没有可发布内容（新发现和"已解决"回复都没有）、PR 不处于 open、或 PR head 已经变化时拒绝发布；head 变化提示草稿已过期，需要重新生成。GitHub 返回错误时原样报告，不改写内容后自动重试。
+- 发布前重新读取 PR：已经发布、PR 不处于 open、或 PR head 已经变化时拒绝发布；head 变化提示草稿已过期，需要重新生成。GitHub 返回错误时原样报告，不改写内容后自动重试。
 - GitHub token 依次从 `GH_TOKEN`、`GITHUB_TOKEN`、`gh auth token` 获取；`margo pr` 用它读取 PR 元数据，`margo post` 用它发布 review。token 只在 `internal/gh` 内使用，不会进入任何提示词、草稿、日志或工具输出。
 
 ## 10. CLI 与配置
@@ -554,7 +558,7 @@ margo-tray                     托盘与原生 UI（第四阶段），单独的�
 | 0 | 成功，无论有没有发现 |
 | 1 | 运行失败：模型、git、GitHub 出错，或任务以 `error` 结束 |
 | 2 | 参数或配置错误 |
-| 3 | 被拒绝或已取消：发布被拒（草稿过期、已发布、PR 已关闭、没有可发布内容），任务被取消或丢弃 |
+| 3 | 被拒绝或已取消：发布被拒（草稿过期、已发布、PR 已关闭），任务被取消或丢弃 |
 
 配置文件位于 `os.UserConfigDir()/margo/config.json`：
 
@@ -586,11 +590,18 @@ margo-tray                     托盘与原生 UI（第四阶段），单独的�
     "auto_post": false,
     "limits": { "per_hour": 3, "per_day": 20 }
   },
+  "labels": {
+    "approved": "review/approved",
+    "changes_requested": "review/changes-requested",
+    "needs_decision": "review/needs-decision",
+    "re_review": "review/re-review",
+    "reviewer": "reviewed-by/other"
+  },
   "logs": { "keep_days": 14 }
 }
 ```
 
-`people` 按 PR 作者的 GitHub 登录名匹配（大小写不敏感），只在 PR 审查中生效。`watch` 与 `logs` 各字段见第 11 节；表中的值就是默认值。
+`people` 按 PR 作者的 GitHub 登录名匹配（大小写不敏感），只在 PR 审查中生效。`watch` 与 `logs` 各字段见第 11 节；除 `labels` 示例外，表中的值就是默认值。示例中的 `labels` 是 DS-Bot 仓库使用的取值；不写 `labels` 或字段全为空时不同步标签。
 
 选择规则：`model` 依次取 `--model`、`repos[]` 条目的 `model`、`people[]` 中 PR 作者条目的 `model`、顶层 `model`，仓库级与人员级都有时仓库级优先；`effort` 依次取 `--effort`、`repos[]` 条目的 `effort`、`people[]` 条目的 `effort`、`models[model].effort`、顶层 `effort`；`idle_timeout` 依次取 `models[model].idle_timeout`、顶层 `idle_timeout`、默认 2 分钟；`timeout` 依次取 `--timeout`、顶层 `timeout`、默认无上限。`models` 的键使用最终选中模型的写法，无论它来自 flag、仓库条目还是顶层配置。运行前 stderr 打印 `model: <id> (<source>)`，source 是 `flag`、`repo <name-or-path>`、`person <login>` 或 `config`。服务执行任务时在任务开始的那一刻按同一规则解析，并把结果记进任务记录。
 
@@ -639,7 +650,7 @@ margo serve（服务）─────────┘        ▲
 - 直接执行（`kind = direct`）最优先，不占 `max_jobs` 名额，也不计入限额。开始时，同一 PR 排队中的任务直接取消；正在运行的服务任务设 `cancel_requested = 1`，服务每隔几秒扫表，看到后取消其 context。服务永远不取消直接执行的任务。
 - 直接执行每 30 秒更新 `heartbeat_at`；服务发现 `running` 的直接任务心跳超过 2 分钟没更新，就把它标为 `error`（"进程已退出"）。
 - 显式入队（`queued`）和轮询入队（`watch`）由服务的 worker 执行，同时最多 `max_jobs` 个，显式入队排在前面。每个任务的 context 带 `job_timeout`，避免卡住整个队列。
-- `watch.auto_post` 为 true 时，服务任务成功生成草稿后先按 9.2 的同一条 `runner.Post` 路径自动发布，再把任务标为 `done`；不做额外的内容检查或严重程度过滤，所有可发布内容都会发布。发布失败不影响任务结果，草稿保持 `open` 并释放领取，错误写入服务日志，仍可由人在托盘或用 `margo post` 发布；没有可发布内容时不记日志。直接执行（`kind = direct`）不自动发布。
+- `watch.auto_post` 为 true 时，服务任务成功生成草稿后先按 9.2 的同一条 `runner.Post` 路径自动发布，再把任务标为 `done`；不做额外的内容检查或严重程度过滤，零发现草稿也会发布为 body-only review。发布失败不影响任务结果，草稿保持 `open` 并释放领取，错误写入服务日志，仍可由人在托盘或用 `margo post` 发布。直接执行（`kind = direct`）不自动发布。
 
 新 push：
 
@@ -763,10 +774,10 @@ margo serve（服务）─────────┘        ▲
 - 根目录 `README.md` 用英文，中文版放在 `docs/README.zh-CN.md`，两者互相链接、内容对等。本设计稿暂时保持中文。
 - 依赖版本按 7 天规则固定，截至 2026-12-01：`modernc.org/sqlite` v1.63.0（2026-11-22 发布；v1.64.0 当天发布，暂不用），`github.com/gofrs/flock` v0.13.2（2026-11-08），`github.com/egoist/mygo` v0.10.0（2026-11-17，要求 Go 1.27.3 以上，与本仓库的工具链一致）。
 - `margo-tray` 在 Windows 上用 `-ldflags -H=windowsgui` 构建；只有原生 UI 窗口时不需要 WebView2，Linux 上需要 GTK 3，托盘图标还需要 `libayatana-appindicator3`。
+- 两个 Windows exe 的文件图标来自角色插画 `docs/assets/margo.png`：先把透明背景居中补成 1024x1024 的 `cmd/margo-tray/winres/icon.png`（不裁剪、不拉伸），再生成 16、32、48、64、128、256px 的尺寸变体，由 go-winres 打包。`cmd/margo` 与 `cmd/margo-tray` 下的 `winres/winres.json` 还写入 0.1.0 版本信息和 manifest；生成的 `rsrc_windows_amd64.syso`、`rsrc_windows_arm64.syso` 提交进仓库，`go build` 自动嵌入。资源变更后在两个目录分别运行 `go run github.com/tc-hib/go-winres@v0.3.3 make --arch amd64,arm64` 重新生成。托盘里的 16px 状态图标仍按上文在代码中绘制，不使用这个文件图标。
 - 托盘图标另行设计（第四阶段），不直接使用角色插画；可从角色最易辨认的元素（如棋盘格礼帽）提取剪影，保证 16px 下可辨认。
 
 ## 15. 待确认
 
 1. `openai-responses` 在原生 OpenAI 模型上、`anthropic` 在原生 Claude 模型上的表现尚未实测；这两类模型调用成本较高，留待需要时用 `margo doctor` 验证。
 2. 部分第三方中转供应商在经由 `anthropic` 等转换协议转发时可能丢弃 `system` 消息，目前依靠 `margo doctor` 自动检测并规避。
-- 两个 Windows exe 的文件图标来自角色插画 `docs/assets/margo.png`：先把透明背景居中补成 1024x1024 的 `cmd/margo-tray/winres/icon.png`（不裁剪、不拉伸），再生成 16、32、48、64、128、256px 的尺寸变体，由 go-winres 打包。`cmd/margo` 与 `cmd/margo-tray` 下的 `winres/winres.json` 还写入 0.1.0 版本信息和 manifest；生成的 `rsrc_windows_amd64.syso`、`rsrc_windows_arm64.syso` 提交进仓库，`go build` 自动嵌入。资源变更后在两个目录分别运行 `go run github.com/tc-hib/go-winres@v0.3.3 make --arch amd64,arm64` 重新生成。托盘里的 16px 状态图标仍按上文在代码中绘制，不使用这个文件图标。

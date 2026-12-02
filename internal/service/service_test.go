@@ -643,20 +643,20 @@ func TestWorkerAutoPostFailureLeavesDraftOpenUnclaimedAndLogs(t *testing.T) {
 	}
 }
 
-func TestWorkerAutoPostNothingPostableStaysSilent(t *testing.T) {
+func TestWorkerAutoPostNothingPostableStillPosts(t *testing.T) {
 	f, jobID, draft, logs := setupAutoPostWorkerTest(t, true, nil)
 	if err := f.svc.WorkOnce(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, func() bool { j, _ := f.db.GetJob(jobID); return j.Status == store.JobStatusDone })
-	if got := f.reviewPosts.Load(); got != 0 {
+	if got := f.reviewPosts.Load(); got != 1 {
 		t.Fatalf("CreateReview calls %d", got)
 	}
 	loaded, err := f.db.LoadDraft(draft.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if loaded.Status != store.DraftOpen {
+	if loaded.Status != store.DraftPosted {
 		t.Fatalf("draft status %q", loaded.Status)
 	}
 	select {

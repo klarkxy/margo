@@ -235,3 +235,94 @@ finding`) {
 		t.Fatal("finding metadata treated as resolved reply")
 	}
 }
+
+func verdictTestFinding(id string, kind finding.Kind, severity finding.Severity) finding.Finding {
+	return finding.Finding{ID: id, Kind: kind, Severity: severity, Path: "x.go", StartLine: 1, EndLine: 1, Title: id, Inline: true}
+}
+
+func TestVerdictRules(t *testing.T) {
+	high := verdictTestFinding("high", finding.KindBug, finding.SeverityHigh)
+	low := verdictTestFinding("low", finding.KindBug, finding.SeverityLow)
+	investigateHigh := verdictTestFinding("investigate", finding.KindInvestigate, finding.SeverityHigh)
+	recheck := func(status string, severity finding.Severity) finding.Recheck {
+		return finding.Recheck{ID: "old", Status: status, Severity: severity, Kind: finding.KindBug, Title: "old"}
+	}
+	tests := []struct {
+		name   string
+		draft  store.Draft
+		drop   map[string]bool
+		expect string
+	}{
+		{name: "high", draft: store.Draft{Findings: []finding.Finding{high}}, expect: VerdictChangesRequested},
+		{name: "low only", draft: store.Draft{Findings: []finding.Finding{low}}, expect: VerdictApproved},
+		{name: "zero findings", draft: store.Draft{}, expect: VerdictApproved},
+		{name: "incomplete directions", draft: store.Draft{IncompleteDirections: []string{"1. data flow"}}, expect: VerdictNeedsDecision},
+		{name: "size limit exclusion", draft: store.Draft{Excluded: []store.DraftExcluded{{Path: "big.go", Reason: "size limit"}}}, expect: VerdictNeedsDecision},
+		{name: "agent failed exclusion", draft: store.Draft{Excluded: []store.DraftExcluded{{Path: "x.go", Reason: "agent failed"}}}, expect: VerdictNeedsDecision},
+		{name: "lockfile exclusion only", draft: store.Draft{Excluded: []store.DraftExcluded{{Path: "go.sum", Reason: "lockfile"}}}, expect: VerdictApproved},
+		{name: "binary and generated exclusions only", draft: store.Draft{Excluded: []store.DraftExcluded{{Path: "a.bin", Reason: "binary"}, {Path: "gen.go", Reason: "generated"}}}, expect: VerdictApproved},
+		{name: "high beats incomplete", draft: store.Draft{Findings: []finding.Finding{high}, IncompleteDirections: []string{"1. data flow"}}, expect: VerdictChangesRequested},
+		{name: "dropped high", draft: store.Draft{Findings: []finding.Finding{high, low}}, drop: map[string]bool{"high": true}, expect: VerdictApproved},
+		{name: "investigate high not posted", draft: store.Draft{Findings: []finding.Finding{investigateHigh}}, expect: VerdictApproved},
+		{name: "open high recheck", draft: store.Draft{Rechecks: []finding.Recheck{recheck(finding.RecheckOpen, finding.SeverityHigh)}}, expect: VerdictChangesRequested},
+		{name: "unclear high recheck", draft: store.Draft{Rechecks: []finding.Recheck{recheck(finding.RecheckUnclear, finding.SeverityHigh)}}, expect: VerdictNeedsDecision},
+		{name: "open low recheck", draft: store.Draft{Rechecks: []finding.Recheck{recheck(finding.RecheckOpen, finding.SeverityLow)}}, expect: VerdictApproved},
+		{name: "unclear low recheck", draft: store.Draft{Rechecks: []finding.Recheck{recheck(finding.RecheckUnclear, finding.SeverityLow)}}, expect: VerdictApproved},
+		{name: "resolved high recheck", draft: store.Draft{Rechecks: []finding.Recheck{recheck(finding.RecheckResolved, finding.SeverityHigh)}}, expect: VerdictApproved},
+		{name: "open empty severity recheck", draft: store.Draft{Rechecks: []finding.Recheck{recheck(finding.RecheckOpen, "")}}, expect: VerdictApproved},
+		{name: "open high recheck beats incomplete", draft: store.Draft{Rechecks: []finding.Recheck{recheck(finding.RecheckOpen, finding.SeverityHigh)}, IncompleteDirections: []string{"1. data flow"}}, expect: VerdictChangesRequested},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := Verdict(tc.draft, tc.drop); got != tc.expect {
+				t.Fatalf("Verdict=%q want %q", got, tc.expect)
+			}
+		})
+	}
+}
+
+func TestGitHubReviewHeaderLines(t *testing.T) {
+	d := githubDraft("zh")
+	d.Model = "deepseek/deepseek-flash"
+	body, _, _, _ := GitHubReview(d, nil, nil)
+	lines := strings.Split(body, "\n")
+	want := []string{
+		`<!-- margo {"head":"abcdef1234567890"} -->`,
+		"Review: changes-requested",
+		"Reviewer: Margo (deepseek/deepseek-flash) @ `abcdef1`",
+		"",
+		"Margo 审查 abcdef1：4 条意见，其中 3 条为行内评论；0 条已解决。",
+	}
+	if len(lines) < len(want) {
+		t.Fatalf("body too short:\n%s", body)
+	}
+	for i, line := range want {
+		if lines[i] != line {
+			t.Fatalf("line %d = %q want %q\nbody:\n%s", i, lines[i], line, body)
+		}
+	}
+
+	d = githubDraft("en")
+	d.Model = ""
+	d.Findings = []finding.Finding{verdictTestFinding("low", finding.KindBug, finding.SeverityLow)}
+	d.Excluded = nil
+	body, comments, _, _ := GitHubReview(d, nil, nil)
+	lines = strings.Split(body, "\n")
+	if lines[1] != "Review: approved" || lines[2] != "Reviewer: Margo @ `abcdef1`" {
+		t.Fatalf("header lines:\n%s", strings.Join(lines[:5], "\n"))
+	}
+	if len(comments) != 1 {
+		t.Fatalf("low finding was not posted as a comment: %#v", comments)
+	}
+}
+
+func TestGitHubReviewZeroFindingsHasApprovedBody(t *testing.T) {
+	d := store.Draft{HeadSHA: "abcdef1234567890", Model: "model", Language: "zh"}
+	body, comments, posted, skipped := GitHubReview(d, nil, nil)
+	if len(comments) != 0 || len(posted) != 0 || len(skipped) != 0 {
+		t.Fatalf("comments=%d posted=%d skipped=%d", len(comments), len(posted), len(skipped))
+	}
+	if !strings.Contains(body, "\nReview: approved\nReviewer: Margo (model) @ `abcdef1`\n\nMargo 审查 abcdef1：0 条意见") {
+		t.Fatalf("body missing approved header:\n%s", body)
+	}
+}

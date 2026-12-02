@@ -28,6 +28,16 @@ type postTestServer struct {
 	reviewComments     int
 	failReviewComments bool
 	failReplies        bool
+	repoLabels         []string
+	issueLabels        []string
+	repoLabelRequests  int
+	issueLabelRequests int
+	removedLabels      []string
+	addedLabels        []string
+	failRepoLabels     bool
+	failIssueLabels    bool
+	failRemoveLabels   bool
+	failAddLabels      bool
 }
 
 func newPostTestServer(t *testing.T, headSHA, state string) *postTestServer {
@@ -93,6 +103,65 @@ func newPostTestServer(t *testing.T, headSHA, state string) *postTestServer {
 			ts.replyBody = payload.Body
 			ts.mu.Unlock()
 			_, _ = w.Write([]byte(`{"id":88}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/labels":
+			ts.mu.Lock()
+			ts.repoLabelRequests++
+			fail := ts.failRepoLabels
+			names := append([]string(nil), ts.repoLabels...)
+			ts.mu.Unlock()
+			if fail {
+				http.Error(w, "repo labels failed", http.StatusInternalServerError)
+				return
+			}
+			writeLabelNames(w, names)
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/issues/7/labels":
+			ts.mu.Lock()
+			ts.issueLabelRequests++
+			fail := ts.failIssueLabels
+			names := append([]string(nil), ts.issueLabels...)
+			ts.mu.Unlock()
+			if fail {
+				http.Error(w, "issue labels failed", http.StatusInternalServerError)
+				return
+			}
+			writeLabelNames(w, names)
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/repos/o/r/issues/7/labels/"):
+			name := strings.TrimPrefix(r.URL.Path, "/repos/o/r/issues/7/labels/")
+			ts.mu.Lock()
+			fail := ts.failRemoveLabels
+			if !fail {
+				ts.removedLabels = append(ts.removedLabels, name)
+				kept := ts.issueLabels[:0]
+				for _, item := range ts.issueLabels {
+					if item != name {
+						kept = append(kept, item)
+					}
+				}
+				ts.issueLabels = kept
+			}
+			ts.mu.Unlock()
+			if fail {
+				http.Error(w, "remove failed", http.StatusInternalServerError)
+				return
+			}
+			_, _ = w.Write([]byte(`[]`))
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/o/r/issues/7/labels":
+			var payload struct {
+				Labels []string `json:"labels"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&payload)
+			ts.mu.Lock()
+			fail := ts.failAddLabels
+			if !fail {
+				ts.addedLabels = append(ts.addedLabels, payload.Labels...)
+				ts.issueLabels = append(ts.issueLabels, payload.Labels...)
+			}
+			ts.mu.Unlock()
+			if fail {
+				http.Error(w, "add failed", http.StatusInternalServerError)
+				return
+			}
+			writeLabelNames(w, payload.Labels)
 		default:
 			http.NotFound(w, r)
 		}
@@ -101,10 +170,26 @@ func newPostTestServer(t *testing.T, headSHA, state string) *postTestServer {
 	return ts
 }
 
+func writeLabelNames(w http.ResponseWriter, names []string) {
+	w.Header().Set("Content-Type", "application/json")
+	items := make([]map[string]string, 0, len(names))
+	for _, name := range names {
+		items = append(items, map[string]string{"name": name})
+	}
+	data, _ := json.Marshal(items)
+	_, _ = w.Write(data)
+}
+
 func (ts *postTestServer) counts() (gets, posts int) {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
 	return ts.gets, ts.posts
+}
+
+func (ts *postTestServer) labelCounts() (repoGets, issueGets int, removed, added []string) {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	return ts.repoLabelRequests, ts.issueLabelRequests, append([]string(nil), ts.removedLabels...), append([]string(nil), ts.addedLabels...)
 }
 
 func (ts *postTestServer) requestPayload() []byte {
@@ -225,7 +310,6 @@ func TestPostRefusalsAndUsageErrors(t *testing.T) {
 	}{
 		{name: "stale head", head: strings.Repeat("b", 40), state: "open", confirm: confirmYes, wantErr: ErrRefused, wantText: "draft is stale; run margo pr again"},
 		{name: "already posted", head: strings.Repeat("a", 40), state: "open", posted: true, confirm: confirmYes, wantErr: ErrRefused, wantText: "already been posted"},
-		{name: "nothing to post", head: strings.Repeat("a", 40), state: "open", drops: []string{"f1"}, confirm: confirmYes, wantErr: ErrRefused, wantText: "nothing to post"},
 		{name: "unknown drop id", head: strings.Repeat("a", 40), state: "open", drops: []string{"missing"}, confirm: confirmYes, wantErr: ErrUsage, wantText: "unknown drop ids: missing"},
 		{name: "closed PR", head: strings.Repeat("a", 40), state: "closed", confirm: confirmYes, wantErr: ErrRefused, wantText: "only open PRs"},
 		{name: "confirm false", head: strings.Repeat("a", 40), state: "open", confirm: func(store.Draft, string) bool { return false }, wantErr: ErrRefused, wantText: "post aborted"},
@@ -397,5 +481,175 @@ func TestPostReplyFailureReturnsWarning(t *testing.T) {
 	}
 	if len(result.Warnings) == 0 || !strings.Contains(strings.Join(result.Warnings, " "), "could not reply") {
 		t.Fatalf("warnings %#v", result.Warnings)
+	}
+}
+
+func TestPostZeroFindingsPostsBodyOnlyApprovedReview(t *testing.T) {
+	head := strings.Repeat("a", 40)
+	ts := newPostTestServer(t, head, "open")
+	db := openPostTestDB(t)
+	d := savePostTestDraft(t, db, nil)
+	result, err := Post(context.Background(), postDeps(db, ts), d.ID, nil, confirmYes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Warnings) != 0 {
+		t.Fatalf("warnings %#v", result.Warnings)
+	}
+	var payload struct {
+		Body     string `json:"body"`
+		Comments []struct {
+			Path string `json:"path"`
+		} `json:"comments"`
+	}
+	if err := json.Unmarshal(ts.requestPayload(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if len(payload.Comments) != 0 {
+		t.Fatalf("unexpected comments %#v", payload.Comments)
+	}
+	for _, part := range []string{"Review: approved", "Reviewer: Margo (model) @ `aaaaaaa`", "0 findings"} {
+		if !strings.Contains(payload.Body, part) {
+			t.Fatalf("body missing %q:\n%s", part, payload.Body)
+		}
+	}
+	loaded, err := db.LoadDraft(d.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Status != store.DraftPosted {
+		t.Fatalf("draft status %q", loaded.Status)
+	}
+}
+
+func TestPostDropOnlyFindingStillPostsBodyOnlyReview(t *testing.T) {
+	head := strings.Repeat("a", 40)
+	ts := newPostTestServer(t, head, "open")
+	db := openPostTestDB(t)
+	d := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
+	_, err := Post(context.Background(), postDeps(db, ts), d.ID, []string{"f1"}, confirmYes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload struct {
+		Body     string `json:"body"`
+		Comments []struct {
+			Path string `json:"path"`
+		} `json:"comments"`
+	}
+	if err := json.Unmarshal(ts.requestPayload(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if len(payload.Comments) != 0 || !strings.Contains(payload.Body, "Review: approved") {
+		t.Fatalf("body-only approved review not posted:\n%s\ncomments %#v", payload.Body, payload.Comments)
+	}
+}
+
+func TestPostLabelsUnconfiguredMakesNoLabelRequests(t *testing.T) {
+	head := strings.Repeat("a", 40)
+	ts := newPostTestServer(t, head, "open")
+	db := openPostTestDB(t)
+	d := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
+	if _, err := Post(context.Background(), postDeps(db, ts), d.ID, nil, confirmYes); err != nil {
+		t.Fatal(err)
+	}
+	repoGets, issueGets, removed, added := ts.labelCounts()
+	if repoGets != 0 || issueGets != 0 || len(removed) != 0 || len(added) != 0 {
+		t.Fatalf("label requests repo=%d issue=%d removed=%v added=%v", repoGets, issueGets, removed, added)
+	}
+}
+
+func testLabelsConfig() store.LabelsConfig {
+	return store.LabelsConfig{
+		Approved:         "review/approved",
+		ChangesRequested: "review/changes-requested",
+		NeedsDecision:    "review/needs-decision",
+		ReReview:         "review/re-review",
+		Reviewer:         "reviewed-by/other",
+	}
+}
+
+func allTestRepoLabels() []string {
+	return []string{"review/approved", "review/changes-requested", "review/needs-decision", "review/re-review", "reviewed-by/other", "unrelated"}
+}
+
+func TestPostConfiguredLabelsRemovesStaleAndAddsTargetAndReviewer(t *testing.T) {
+	head := strings.Repeat("a", 40)
+	ts := newPostTestServer(t, head, "open")
+	ts.repoLabels = allTestRepoLabels()
+	ts.issueLabels = []string{"review/re-review", "review/approved", "unrelated"}
+	db := openPostTestDB(t)
+	d := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
+	deps := postDeps(db, ts)
+	deps.Config.Labels = testLabelsConfig()
+	result, err := Post(context.Background(), deps, d.ID, nil, confirmYes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Warnings) != 0 {
+		t.Fatalf("warnings %#v", result.Warnings)
+	}
+	repoGets, issueGets, removed, added := ts.labelCounts()
+	if repoGets != 1 || issueGets != 1 {
+		t.Fatalf("label fetches repo=%d issue=%d", repoGets, issueGets)
+	}
+	if strings.Join(removed, ",") != "review/approved,review/re-review" {
+		t.Fatalf("removed %v", removed)
+	}
+	if strings.Join(added, ",") != "review/changes-requested,reviewed-by/other" {
+		t.Fatalf("added %v", added)
+	}
+	loaded, err := db.LoadDraft(d.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Status != store.DraftPosted {
+		t.Fatalf("draft status %q", loaded.Status)
+	}
+}
+
+func TestPostSkipsConfiguredLabelMissingFromRepoWithWarning(t *testing.T) {
+	head := strings.Repeat("a", 40)
+	ts := newPostTestServer(t, head, "open")
+	ts.repoLabels = []string{"review/approved", "review/needs-decision", "review/re-review", "reviewed-by/other"}
+	db := openPostTestDB(t)
+	d := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
+	deps := postDeps(db, ts)
+	deps.Config.Labels = testLabelsConfig()
+	result, err := Post(context.Background(), deps, d.ID, nil, confirmYes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(result.Warnings, "\n")
+	if !strings.Contains(joined, `label "review/changes-requested" does not exist in o/r; skipped`) {
+		t.Fatalf("warnings %#v", result.Warnings)
+	}
+	_, _, _, added := ts.labelCounts()
+	if strings.Join(added, ",") != "reviewed-by/other" {
+		t.Fatalf("added %v", added)
+	}
+}
+
+func TestPostLabelAPIErrorIsWarningAndDraftStillPosted(t *testing.T) {
+	head := strings.Repeat("a", 40)
+	ts := newPostTestServer(t, head, "open")
+	ts.failRepoLabels = true
+	db := openPostTestDB(t)
+	d := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
+	deps := postDeps(db, ts)
+	deps.Config.Labels = testLabelsConfig()
+	result, err := Post(context.Background(), deps, d.ID, nil, confirmYes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Warnings) == 0 || !strings.Contains(strings.Join(result.Warnings, "\n"), "could not list repository labels") {
+		t.Fatalf("warnings %#v", result.Warnings)
+	}
+	loaded, err := db.LoadDraft(d.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Status != store.DraftPosted {
+		t.Fatalf("draft status %q", loaded.Status)
 	}
 }

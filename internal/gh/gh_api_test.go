@@ -498,3 +498,85 @@ func TestIsTransientClassification(t *testing.T) {
 		t.Fatal("404 transient")
 	}
 }
+
+func TestLabelMethodsAndPagination(t *testing.T) {
+	var server *httptest.Server
+	var added []string
+	var removedEscapedPath string
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/labels" && r.URL.Query().Get("page") == "":
+			w.Header().Set("Link", `<`+server.URL+`/repos/o/r/labels?per_page=100&page=2>; rel="next"`)
+			fmt.Fprint(w, `[{"name":"review/approved"}]`)
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/labels" && r.URL.Query().Get("page") == "2":
+			fmt.Fprint(w, `[{"name":"review/changes-requested"}]`)
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/issues/7/labels":
+			fmt.Fprint(w, `[{"name":"review/re-review"}]`)
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/o/r/issues/7/labels":
+			var payload struct {
+				Labels []string `json:"labels"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Errorf("decode add labels: %v", err)
+			}
+			added = payload.Labels
+			fmt.Fprint(w, `[]`)
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/repos/o/r/issues/7/labels/"):
+			removedEscapedPath = r.URL.EscapedPath()
+			fmt.Fprint(w, `[]`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	client := testClient(server)
+	repoLabels, err := client.ListRepoLabels(context.Background(), "o", "r")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(repoLabels, ",") != "review/approved,review/changes-requested" {
+		t.Fatalf("repo labels %v", repoLabels)
+	}
+	issueLabels, err := client.ListIssueLabels(context.Background(), "o", "r", 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(issueLabels, ",") != "review/re-review" {
+		t.Fatalf("issue labels %v", issueLabels)
+	}
+	if err := client.AddIssueLabels(context.Background(), "o", "r", 7, []string{"review/approved", "reviewed-by/other"}); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(added, ",") != "review/approved,reviewed-by/other" {
+		t.Fatalf("added %v", added)
+	}
+	if err := client.RemoveIssueLabel(context.Background(), "o", "r", 7, "review/approved"); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasSuffix(removedEscapedPath, "review%2Fapproved") {
+		t.Fatalf("remove path %q", removedEscapedPath)
+	}
+}
+
+func TestE2ERepoWriteGuardRejectsLabelWrite(t *testing.T) {
+	t.Setenv("MARGO_E2E_REPO", "o/allowed")
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		fmt.Fprint(w, `{}`)
+	}))
+	defer server.Close()
+	client := realHostTestClient(t, server)
+	err := client.AddIssueLabels(context.Background(), "o", "other", 7, []string{"review/approved"})
+	if err == nil || !strings.Contains(err.Error(), "refusing GitHub write to /repos/o/other/issues/7/labels") {
+		t.Fatalf("add guard error %v", err)
+	}
+	err = client.RemoveIssueLabel(context.Background(), "o", "other", 7, "review/approved")
+	if err == nil || !strings.Contains(err.Error(), "refusing GitHub write to /repos/o/other/issues/7/labels/") {
+		t.Fatalf("remove guard error %v", err)
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("server saw %d requests", calls.Load())
+	}
+}
