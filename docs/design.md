@@ -82,10 +82,12 @@ type ReviewInput struct {
 	Head    string   // head 提交 SHA；ModeWorktree 下为空，表示工作区
 	Diff    *diff.Set
 	PR      *PRRef   // 仅 ModePR：owner、repo、number、title、body、作者
-	Prior   []finding.Finding // 增量复审时已发布、仍未关闭的发现（见 7.5）
+	MergeBase string // PR 或区间的 merge-base；非增量时等于 Base。规则文件始终从这里读取，增量时也不取 Since（见 7.5）
+	Rules   []RuleFile // 从 MergeBase 读取的规则文件
+	Prior   []PriorFinding // 增量复审时已发布、状态为 open 或 unclear 的发现，附线程回复（见 7.5）
+	Known   []finding.Finding // 用于去重的旧发现：open、unclear 和 dismissed
 	Since   string   // 增量复审时上次已发布 review 的 head SHA；为空表示全量
-	RulesBase string // 规则文件取自的提交；始终是 PR 的 merge-base，增量时也不取 Since（见 7.5）
-	Anchor  *diff.Set // 定位用的 diff；增量时为整个 PR 的 diff（merge-base..head），否则与 Diff 相同
+	Anchor  *diff.Set // 定位用的 diff；增量时为整个 PR 的 diff（merge-base..head），否则为 nil，表示与 Diff 相同
 }
 
 type Kind string     // reviewer 只能提交 "bug" | "security"；"investigate" 仅为兼容旧草稿保留
@@ -388,15 +390,16 @@ Margo 不设验证阶段，也不过滤误报；是否采信由读者（作者�
 增量复审（第三阶段）：
 
 - 基线是该 PR 上次**已发布**的 review，不是上一份草稿：只有发布过的发现才有 GitHub 线程可以回复。PR 从未发布过 review 时，每个新 head 都全量审查，同一 PR 的旧未发布草稿标为过期（`stale`）。本地命令与服务使用同一规则；`margo pr --full` 强制全量。
-- 设上次发布时的 head 为 H0。fetch 之后，满足以下任一条件就走全量：H0 不是新 head 的祖先（force push）；`H0..新 head` 中有 merge 提交（例如把 base 分支合并进来，否则 `git diff H0 新head` 会混进 base 分支的改动）；PR 的 base 分支变了。
-- 增量时 `Diff` 为 `git diff H0 新head`，放进 L2；文件清单仍然给整个 PR。`read_base_file` 读的是 H0 一侧。
-- **规则文件仍取 PR 的 merge-base（`RulesBase`），不取 H0。** H0 属于 PR 自己的内容，取 H0 等于允许 PR 用早先的提交修改 `AGENTS.md` 来影响后续审查，违反 7.0 第 3 条。
+- 设上次发布时的 head 为 H0。fetch 之后，满足以下任一条件就走全量：H0 在本地不存在且按 SHA 也拉取不到；H0 不是新 head 的祖先（force push）；`H0..新 head` 中有 merge 提交（例如把 base 分支合并进来，否则 `git diff H0 新head` 会混进 base 分支的改动）；新的 merge-base 与上次发布的草稿记录的 merge-base 不同（base 分支变了或被 rebase）。H0 就是新 head 时（没有新提交，人或 agent 显式要求再审一次）走全量，但仍按下面的规则对旧发现去重，不运行复查。走全量的原因写进 stderr 和任务日志。
+- 增量时 `Diff` 为 `git diff H0 新head`，放进 L2；文件清单仍然给整个 PR。`ReviewInput.Base` 设为 H0，所以 `read_base_file` 读的是 H0 一侧；草稿记录的 base 仍是 PR 的 merge-base（`ReviewInput.MergeBase`）。
+- L2 末尾列出该 PR 已报告过、状态为 `open`、`unclear` 或 `dismissed` 的发现（类型、严重程度、路径、行号、标题，不含 SHA），告诉审查 agent 不要重复报告；同一次审查的所有 agent 看到的这一段逐字节相同，符合 7.0。
+- **规则文件仍取 PR 的 merge-base（`MergeBase`），不取 H0。** H0 属于 PR 自己的内容，取 H0 等于允许 PR 用早先的提交修改 `AGENTS.md` 来影响后续审查，违反 7.0 第 3 条。
 - **定位按整个 PR 的 diff（`Anchor`，merge-base..新 head）计算可评论行。** GitHub 只允许评论落在 PR 整体 diff 中的行；增量 diff 的上下文行不一定在其中。
 - 未关闭的发现：该 PR 已发布、状态不是 `resolved` 或 `dismissed` 的全部发现（跨多轮累积，记在 11.2 的 `pr_findings` 表中）。它们作为 `Prior` 一起交给**一个**复查 agent，不逐条各开一个。复查 agent 从调研 A 分叉（按文件分组的流水线中直接从 L0 到 L2 开始），任务模板 `prompts/task-recheck.md` 只出现在 L3，遵守 7.0 第 1 条。
 - 复查判断的是问题在新 head 上是否已修复，不判断原发现是否为误报。输出 `{"rechecks": [{"id", "status": "resolved" | "open" | "unclear", "note"}]}`；漏掉的 ID 按 `unclear` 处理。
 - 复查 agent 同时拿到每条发现的 GitHub 线程回复（最多 5 条，每条截断到 2000 字符），作为 L3 中的不可信材料：作者可能在线程里说明了理由或修复方式。
-- 新发现中与 `open`、`unclear` 或 `dismissed` 的旧发现指纹相同的，不再报告。`margo post --drop` 丢掉的发现记为 `dismissed`，以后不再报。
-- 发布：新发现照常作为一次 `COMMENT` review 发布；复查为 `resolved` 的发现，用 `POST /repos/{o}/{r}/pulls/{n}/comments/{comment_id}/replies` 在原线程回复"已在 <sha7> 解决"，附复查说明；原本不是行内评论的，写进本次 review 的 body。线程已被人手动 resolve 的不再回复（resolve 状态通过 GraphQL `reviewThreads.isResolved` 只读查询）。Margo 不调用 resolve。
+- 新发现中与 `open`、`unclear` 或 `dismissed` 的旧发现重复的，不再报告：指纹相同，或者类型与路径相同、行范围相距不超过 3 行（旧发现的行号是 H0 一侧的，只作近似比较）。`margo post --drop` 丢掉的发现记为 `dismissed`，以后不再报。
+- 发布：有新发现或有复查为 `resolved` 的发现时才发布，否则按"没有可发布内容"拒绝。新发现照常作为一次 `COMMENT` review 发布，body 的摘要里写出本次判定已解决的条数；没有新发现时也创建这次 review（只有 body），作为下一轮增量的基线。review 创建并记入草稿之后，复查为 `resolved` 的发现用 `POST /repos/{o}/{r}/pulls/{n}/comments/{comment_id}/replies` 在原线程回复"已在 <sha7> 解决"，附复查说明，回复开头带 `<!-- margo {"resolved":"<id>"} -->`，读取线程回复时据此排除 Margo 自己的回复；原本不是行内评论的（没有 comment ID），写进本次 review 的 body。线程已被人手动 resolve 的不再回复（resolve 状态通过 GraphQL `reviewThreads.isResolved` 只读查询；查询失败时照常回复）。单条回复失败不回滚，作为警告报告给调用方。Margo 不调用 resolve。
 
 ### 7.6 先调研、再分叉审查
 
@@ -734,7 +737,7 @@ margo serve（服务）─────────┘        ▲
 
 ## 13. 分阶段与完成标准
 
-当前状态：第一阶段和第二阶段的代码已经实现；第三、四阶段尚未实现。第二阶段的真实 GitHub 发布没有在开发或测试中执行，写入路径由 httptest 覆盖；"在测试仓库发布一次"的验收标准由 12.1 的 dot-test 端到端测试完成。
+当前状态：第一到第三阶段的代码已经实现，第四阶段（托盘）尚未实现。2026-12-02 在 dot-test 上跑通了 12.1 的端到端测试（PR #6）：首次审查并发布、push 修复后增量复审判定已解决，并在原线程回复，覆盖了第二阶段"在测试仓库发布一次"和第三阶段增量复审的验收标准。服务自动检测新提交这一环由 httptest 覆盖，尚未在真实 GitHub 上运行。
 
 第三阶段的实施顺序：4.5 的 git 加固（与自动化无关，最先做）；抽出 `internal/runner`，store 改用 SQLite 并导入旧草稿，原子领取发布，CLI 的 `--json` 和退出码，直接执行登记任务；`internal/gh` 的 PR 列表（ETag、翻页、限流）、`GET /user`、评论读回、线程回复与 resolve 状态查询；服务、队列、轮询、限额与 API；最后是增量复审。
 

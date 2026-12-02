@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sort"
 	"strings"
 	"time"
 
@@ -37,6 +38,7 @@ type PRRequest struct {
 	Effort  string
 	Plan    string
 	Timeout string
+	Full    bool
 }
 
 type PRResult struct {
@@ -50,6 +52,7 @@ type PRResult struct {
 type PostResult struct {
 	ReviewID int64
 	HTMLURL  string
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 var ErrRefused = errors.New("refused")
@@ -125,6 +128,66 @@ func ReviewPR(ctx context.Context, d Deps, req PRRequest) (PRResult, error) {
 	if pr.State != "open" {
 		return out, refusedErrorf("PR %s/%s#%d is %s; only open PRs can be reviewed", req.Owner, req.Repo, req.Number, pr.State)
 	}
+	repoKey := strings.ToLower(req.Owner + "/" + req.Repo)
+	rows, err := d.DB.PRFindings(repoKey, req.Number)
+	if err != nil {
+		return out, err
+	}
+	var known []finding.Finding
+	var priorRows []store.PRFinding
+	for _, row := range rows {
+		switch row.Status {
+		case store.PRFindingOpen, store.PRFindingUnclear, store.PRFindingDismissed:
+			known = append(known, row.Finding)
+		}
+		if row.Status == store.PRFindingOpen || row.Status == store.PRFindingUnclear {
+			priorRows = append(priorRows, row)
+		}
+	}
+	var baseline store.Draft
+	baselineOK := false
+	baseline, baselineOK, err = d.DB.LatestPostedDraft(req.Owner, req.Repo, req.Number)
+	if err != nil {
+		return out, err
+	}
+	var priors []source.PriorFinding
+	if len(priorRows) > 0 {
+		comments, err := client.ListPullComments(ctx, req.Owner, req.Repo, req.Number)
+		if err != nil {
+			fmt.Fprintf(stderr, "warning: could not read pull comments: %v\n", err)
+		}
+		for _, row := range priorRows {
+			prior := source.PriorFinding{Finding: row.Finding}
+			if row.CommentID != 0 {
+				type timedReply struct {
+					reply source.ThreadReply
+					at    time.Time
+				}
+				var timed []timedReply
+				for _, comment := range comments {
+					if comment.InReplyToID != row.CommentID || sink.IsResolvedReply(comment.Body) {
+						continue
+					}
+					timed = append(timed, timedReply{reply: source.ThreadReply{Author: comment.Author, Body: comment.Body}, at: comment.CreatedAt})
+				}
+				sort.SliceStable(timed, func(i, j int) bool { return timed[i].at.Before(timed[j].at) })
+				if len(timed) > 5 {
+					timed = timed[len(timed)-5:]
+				}
+				replies := make([]source.ThreadReply, 0, len(timed))
+				for _, item := range timed {
+					replies = append(replies, item.reply)
+				}
+				for i := range replies {
+					if runes := []rune(replies[i].Body); len(runes) > 2000 {
+						replies[i].Body = string(runes[:2000]) + "\n\n[reply truncated]"
+					}
+				}
+				prior.Replies = replies
+			}
+			priors = append(priors, prior)
+		}
+	}
 	repoEntry := FindRepoEntryByName(d.Config, req.Owner, req.Repo)
 	person := store.FindPerson(d.Config, pr.Author)
 	settings, err := store.ResolveRun(d.Config, repoEntry, person, store.RunFlags{Model: req.Model, Effort: req.Effort, Timeout: req.Timeout})
@@ -151,11 +214,28 @@ func ReviewPR(ctx context.Context, d Deps, req PRRequest) (PRResult, error) {
 	if d.Tracker != nil {
 		d.Tracker.Stage("prepare")
 	}
-	input, cleanup, err := source.PreparePR(ctx, source.PROptions{RepoDir: repoDir, Remote: remote, PR: prRef, HeadSHA: pr.HeadSHA, BaseSHA: pr.BaseSHA})
+	input, cleanup, err := source.PreparePR(ctx, source.PROptions{RepoDir: repoDir, Remote: remote, PR: prRef, HeadSHA: pr.HeadSHA, BaseSHA: pr.BaseSHA, Since: func() string {
+		if baselineOK && !req.Full {
+			return baseline.HeadSHA
+		}
+		return ""
+	}(), SinceMergeBase: func() string {
+		if baselineOK && !req.Full {
+			return baseline.BaseSHA
+		}
+		return ""
+	}()})
 	if err != nil {
 		return out, err
 	}
 	defer cleanup()
+	input.Known = known
+	if baselineOK && !strings.EqualFold(pr.HeadSHA, baseline.HeadSHA) {
+		input.Prior = priors
+	}
+	if baselineOK && input.FullReason != "" {
+		fmt.Fprintf(stderr, "full review: %s\n", input.FullReason)
+	}
 	var progress func(string)
 	if d.Tracker != nil {
 		progress = d.Tracker.Stage
@@ -184,7 +264,7 @@ func ReviewPR(ctx context.Context, d Deps, req PRRequest) (PRResult, error) {
 		Number:               req.Number,
 		Title:                pr.Title,
 		HTMLURL:              pr.HTMLURL,
-		BaseSHA:              input.Base,
+		BaseSHA:              input.MergeBase,
 		HeadSHA:              input.Head,
 		Model:                settings.Model,
 		Effort:               settings.Effort,
@@ -194,6 +274,9 @@ func ReviewPR(ctx context.Context, d Deps, req PRRequest) (PRResult, error) {
 		Excluded:             excluded,
 		LogDir:               result.LogDir,
 		IncompleteDirections: result.IncompleteDirections,
+		Since:                input.Since,
+		FullReason:           input.FullReason,
+		Rechecks:             result.Rechecks,
 	}
 	out.Draft = draft
 	if d.Tracker != nil {
@@ -295,6 +378,31 @@ func startClaimRenewal(db *store.DB, id, token string) func() {
 	}
 }
 
+func commentIDsFor(db *store.DB, d store.Draft) map[string]int64 {
+	out := map[string]int64{}
+	if db == nil {
+		return out
+	}
+	rows, err := db.PRFindings(strings.ToLower(d.Owner+"/"+d.Repo), d.Number)
+	if err != nil {
+		return out
+	}
+	for _, row := range rows {
+		if row.CommentID != 0 {
+			out[row.Finding.ID] = row.CommentID
+		}
+	}
+	return out
+}
+
+func PreviewDraft(db *store.DB, d store.Draft, drop map[string]bool) string {
+	preview := sink.DraftPreview(d, drop, commentIDsFor(db, d))
+	if d.FullReason != "" {
+		return "Full review: " + d.FullReason + "\n" + preview
+	}
+	return preview
+}
+
 func Post(ctx context.Context, d Deps, draftID string, drops []string, confirm func(draft store.Draft, preview string) bool) (PostResult, error) {
 	if d.DB == nil {
 		return PostResult{}, fmt.Errorf("runner DB is nil")
@@ -318,7 +426,13 @@ func Post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 	if len(unknown) > 0 {
 		return PostResult{}, usageErrorf("unknown drop ids: %s", strings.Join(unknown, ", "))
 	}
-	if countPostableAfterDrops(draft, drop) == 0 {
+	resolvedCount := 0
+	for _, recheck := range draft.Rechecks {
+		if recheck.Status == finding.RecheckResolved {
+			resolvedCount++
+		}
+	}
+	if countPostableAfterDrops(draft, drop)+resolvedCount == 0 {
 		return PostResult{}, refusedErrorf("nothing to post")
 	}
 	client := d.GitHub
@@ -341,11 +455,12 @@ func Post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 		_ = d.DB.MarkDraftStale(draftID)
 		return PostResult{}, refusedErrorf("draft is stale; run margo pr again")
 	}
-	preview := sink.DraftPreview(draft, drop)
+	commentIDs := commentIDsFor(d.DB, draft)
+	preview := sink.DraftPreview(draft, drop, commentIDs)
 	if !confirm(draft, preview) {
 		return PostResult{}, refusedErrorf("post aborted")
 	}
-	body, comments, _, _ := sink.GitHubReview(draft, drop)
+	body, comments, postedFindings, skippedFindings := sink.GitHubReview(draft, drop, commentIDs)
 	posted, err := client.CreateReview(ctx, draft.Owner, draft.Repo, draft.Number, gh.ReviewRequest{CommitID: draft.HeadSHA, Body: body, Comments: comments})
 	if err != nil {
 		return PostResult{}, err
@@ -371,5 +486,63 @@ func Post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 		return PostResult{}, fmt.Errorf("review was posted at %s, but saving the draft record failed: %w", posted.HTMLURL, markErr)
 	}
 	releaseClaim = false
-	return PostResult{ReviewID: posted.ID, HTMLURL: posted.HTMLURL}, nil
+	result := PostResult{ReviewID: posted.ID, HTMLURL: posted.HTMLURL}
+	warn := func(format string, args ...any) {
+		result.Warnings = append(result.Warnings, fmt.Sprintf(format, args...))
+	}
+	postedCommentIDs := map[string]int64{}
+	reviewComments, err := client.ListReviewComments(ctx, draft.Owner, draft.Repo, draft.Number, posted.ID)
+	if err != nil {
+		warn("could not read posted review comments: %v", err)
+	} else {
+		for _, comment := range reviewComments {
+			if id, ok := sink.ParseFindingMetadata(comment.Body); ok {
+				postedCommentIDs[id] = comment.ID
+			}
+		}
+	}
+	entries := make([]store.PRFinding, 0, len(postedFindings)+len(skippedFindings))
+	for _, f := range postedFindings {
+		entries = append(entries, store.PRFinding{Repo: strings.ToLower(draft.Owner + "/" + draft.Repo), Number: draft.Number, Finding: f, Status: store.PRFindingOpen, CommentID: postedCommentIDs[f.ID], PostedDraftID: draft.ID, LastCheckedHead: draft.HeadSHA})
+	}
+	for _, f := range skippedFindings {
+		if drop[f.ID] {
+			entries = append(entries, store.PRFinding{Repo: strings.ToLower(draft.Owner + "/" + draft.Repo), Number: draft.Number, Finding: f, Status: store.PRFindingDismissed, PostedDraftID: draft.ID, LastCheckedHead: draft.HeadSHA})
+		}
+	}
+	if len(entries) > 0 {
+		if err := d.DB.UpsertPRFindings(entries); err != nil {
+			warn("could not record posted findings: %v", err)
+		}
+	}
+	for _, recheck := range draft.Rechecks {
+		if err := d.DB.SetPRFindingStatus(strings.ToLower(draft.Owner+"/"+draft.Repo), draft.Number, recheck.ID, recheck.Status, draft.HeadSHA); err != nil {
+			warn("could not update finding %s: %v", recheck.ID, err)
+		}
+	}
+	resolvedThreads := map[int64]bool{}
+	needResolution := false
+	for _, recheck := range draft.Rechecks {
+		if recheck.Status == finding.RecheckResolved && commentIDs[recheck.ID] != 0 {
+			needResolution = true
+		}
+	}
+	if needResolution {
+		resolvedThreads, err = client.ThreadResolution(ctx, draft.Owner, draft.Repo, draft.Number)
+		if err != nil {
+			warn("could not read thread resolution state: %v", err)
+			resolvedThreads = map[int64]bool{}
+		}
+	}
+	for _, recheck := range draft.Rechecks {
+		commentID := commentIDs[recheck.ID]
+		if recheck.Status != finding.RecheckResolved || commentID == 0 || resolvedThreads[commentID] {
+			continue
+		}
+		body := sink.ResolvedReply(draft.Language, recheck.ID, draft.HeadSHA, recheck.Note)
+		if _, err := client.ReplyToComment(ctx, draft.Owner, draft.Repo, draft.Number, commentID, body); err != nil {
+			warn("could not reply to finding %s: %v", recheck.ID, err)
+		}
+	}
+	return result, nil
 }

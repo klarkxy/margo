@@ -192,7 +192,7 @@ func TestPollerNewHeadAndHandledHeads(t *testing.T) {
 
 func TestPollerBlocksDraftAndDirectHead(t *testing.T) {
 	f := newFixture(t, "mine")
-	direct, err := f.db.StartDirectJob("o/r", 1)
+	direct, err := f.db.StartDirectJob("o/r", 1, "")
 	if err != nil {
 		t.Fatal(err)
 	}

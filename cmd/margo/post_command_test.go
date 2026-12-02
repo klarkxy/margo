@@ -6,11 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/klarkxy/margo/internal/finding"
+	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -121,4 +124,65 @@ func TestPRInvalidRunOptionsDoNotStartDirectJob(t *testing.T) {
 func ExampleparseDropIDs() {
 	fmt.Println(parseDropIDs("f1, f2,,f1"))
 	// Output: [f1 f2]
+}
+
+func TestPostCommandPrintsAndReturnsWarnings(t *testing.T) {
+	head := strings.Repeat("a", 40)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7":
+			fmt.Fprintf(w, `{"number":7,"title":"title","body":"body","state":"open","html_url":"https://example.test/o/r/pull/7","user":{"login":"alice"},"head":{"sha":%q},"base":{"sha":"cccc"}}`, head)
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/o/r/pulls/7/reviews":
+			_, _ = w.Write([]byte(`{"id":123,"html_url":"https://example.test/review/123"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7/reviews/123/comments":
+			_, _ = w.Write([]byte(`[]`))
+		case r.Method == http.MethodPost && r.URL.Path == "/graphql":
+			_, _ = w.Write([]byte(`{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}`))
+		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/repos/o/r/pulls/7/comments/"):
+			http.Error(w, "reply failed", http.StatusInternalServerError)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	oldNewClient := newGitHubClient
+	newGitHubClient = func(context.Context) (*gh.Client, error) {
+		return &gh.Client{BaseURL: server.URL, HTTP: server.Client()}, nil
+	}
+	defer func() { newGitHubClient = oldNewClient }()
+	for _, jsonMode := range []bool{false, true} {
+		func() {
+			restore := store.SetCacheDirForTest(t.TempDir())
+			defer restore()
+			db, err := store.Open()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			d := store.Draft{Owner: "o", Repo: "r", Number: 7, HeadSHA: head, BaseSHA: "cccc", CreatedAt: time.Now(), Findings: []finding.Finding{}, Rechecks: []finding.Recheck{{ID: "old", Status: finding.RecheckResolved, Title: "old", Path: "x.go"}}}
+			if err := db.SaveDraft(&d); err != nil {
+				t.Fatal(err)
+			}
+			old := finding.Finding{ID: "old", Kind: finding.KindBug, Path: "x.go", StartLine: 1, EndLine: 1, Title: "old"}
+			if err := db.UpsertPRFindings([]store.PRFinding{{Repo: "o/r", Number: 7, Finding: old, Status: store.PRFindingOpen, CommentID: 42}}); err != nil {
+				t.Fatal(err)
+			}
+			args := []string{d.ID, "--yes"}
+			if jsonMode {
+				args = append(args, "--json")
+			}
+			var stdout, stderr bytes.Buffer
+			code := runPostIO(args, strings.NewReader(""), &stdout, &stderr)
+			if code != 0 {
+				t.Fatalf("json=%v exit %d stderr %q", jsonMode, code, stderr.String())
+			}
+			if !strings.Contains(stderr.String(), "warning: could not reply") {
+				t.Fatalf("json=%v stderr %q", jsonMode, stderr.String())
+			}
+			if jsonMode && !strings.Contains(stdout.String(), `"warnings":["could not reply`) {
+				t.Fatalf("json stdout %q", stdout.String())
+			}
+		}()
+	}
 }

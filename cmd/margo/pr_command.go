@@ -76,11 +76,12 @@ func runPR(args []string) int {
 	planFlag := fs.String("plan", "", "planning mode: survey or groups")
 	timeoutFlag := fs.String("timeout", "", "whole review timeout")
 	queue := fs.Bool("queue", false, "queue review in margo serve")
+	full := fs.Bool("full", false, "force a full review")
 	if err := fs.Parse(interspersedFlagArgs(args, map[string]bool{"model": true, "effort": true, "plan": true, "timeout": true})); err != nil {
 		return 2
 	}
 	if fs.NArg() != 1 {
-		fmt.Fprintln(os.Stderr, "usage: margo pr <owner/repo#N | PR URL> [--json] [--model ID] [--effort LEVEL] [--plan survey|groups] [--timeout DURATION] [-v]")
+		fmt.Fprintln(os.Stderr, "usage: margo pr <owner/repo#N | PR URL> [--json] [--model ID] [--effort LEVEL] [--plan survey|groups] [--timeout DURATION] [--full] [--queue] [-v]")
 		return 2
 	}
 	owner, repo, number, err := gh.ParseRef(fs.Arg(0))
@@ -93,7 +94,7 @@ func runPR(args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	req := runner.PRRequest{Owner: owner, Repo: repo, Number: number, Model: *modelFlag, Effort: *effortFlag, Plan: *planFlag, Timeout: *timeoutFlag}
+	req := runner.PRRequest{Owner: owner, Repo: repo, Number: number, Model: *modelFlag, Effort: *effortFlag, Plan: *planFlag, Timeout: *timeoutFlag, Full: *full}
 	if err := runner.ValidatePRRequest(cfg, req); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return exitCode(err)
@@ -105,7 +106,7 @@ func runPR(args []string) int {
 			return 1
 		}
 		ctx := context.Background()
-		id, err := client.EnqueueJob(ctx, owner+"/"+repo+"#"+strconv.Itoa(number), *modelFlag, *effortFlag, *planFlag, *timeoutFlag)
+		id, err := client.EnqueueJob(ctx, owner+"/"+repo+"#"+strconv.Itoa(number), *modelFlag, *effortFlag, *planFlag, *timeoutFlag, *full)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			var apiErr *api.Error
@@ -137,7 +138,8 @@ func runPR(args []string) int {
 	defer db.Close()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	jobID, err := db.StartDirectJob(owner+"/"+repo, number)
+	requestJSON, _ := json.Marshal(map[string]any{"model": *modelFlag, "effort": *effortFlag, "plan": *planFlag, "timeout": *timeoutFlag, "full": *full})
+	jobID, err := db.StartDirectJob(owner+"/"+repo, number, string(requestJSON))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
@@ -185,11 +187,14 @@ func runPR(args []string) int {
 	meta := sink.Metadata{Model: result.Model, Effort: result.Effort, Usage: result.Review.Usage, Excluded: result.Review.Excluded, IncompleteDirections: result.Review.IncompleteDirections, LogDir: result.Review.LogDir}
 	if *asJSON {
 		payload := struct {
-			DraftID  string            `json:"draft_id"`
-			JobID    int64             `json:"job_id"`
-			Findings []finding.Finding `json:"findings"`
-			Metadata sink.Metadata     `json:"metadata"`
-		}{DraftID: result.Draft.ID, JobID: jobID, Findings: result.Review.Findings, Metadata: meta}
+			DraftID    string            `json:"draft_id"`
+			JobID      int64             `json:"job_id"`
+			Findings   []finding.Finding `json:"findings"`
+			Metadata   sink.Metadata     `json:"metadata"`
+			Since      string            `json:"since,omitempty"`
+			FullReason string            `json:"full_reason,omitempty"`
+			Rechecks   []finding.Recheck `json:"rechecks,omitempty"`
+		}{DraftID: result.Draft.ID, JobID: jobID, Findings: result.Review.Findings, Metadata: meta, Since: result.Draft.Since, FullReason: result.Draft.FullReason, Rechecks: result.Review.Rechecks}
 		data, err := json.MarshalIndent(payload, "", "  ")
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -199,7 +204,13 @@ func runPR(args []string) int {
 		return 0
 	}
 	fmt.Printf("Draft saved: %s\n\n", result.Draft.ID)
-	fmt.Print(sink.DraftPreview(result.Draft, nil))
+	fmt.Print(runner.PreviewDraft(db, result.Draft, nil))
+	if len(result.Review.Rechecks) > 0 {
+		fmt.Println("\nRechecks:")
+		for _, recheck := range result.Review.Rechecks {
+			fmt.Printf("- %s %s: %s %s\n", recheck.Status, recheck.ID, recheck.Title, recheck.Note)
+		}
+	}
 	fmt.Printf("\nPost with: margo post %s\n", result.Draft.ID)
 	printExcluded(result.Review.Excluded)
 	printIncompleteDirections(result.Review.IncompleteDirections)

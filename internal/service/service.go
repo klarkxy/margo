@@ -476,11 +476,12 @@ func (s *Service) startJob(parent context.Context, cfg store.Config, settings st
 			Effort  string `json:"effort"`
 			Plan    string `json:"plan"`
 			Timeout string `json:"timeout"`
+			Full    bool   `json:"full"`
 		}{}
 		if job.Request != "" {
 			_ = json.Unmarshal([]byte(job.Request), &request)
 		}
-		result, err := s.review(jobCtx, runner.Deps{Config: cfg, DB: s.db, GitHub: s.github, Tracker: jobTracker{db: s.db, job: job.ID}}, runner.PRRequest{Owner: owner, Repo: repoName, Number: job.Number, Model: request.Model, Effort: request.Effort, Plan: request.Plan, Timeout: request.Timeout})
+		result, err := s.review(jobCtx, runner.Deps{Config: cfg, DB: s.db, GitHub: s.github, Tracker: jobTracker{db: s.db, job: job.ID}}, runner.PRRequest{Owner: owner, Repo: repoName, Number: job.Number, Model: request.Model, Effort: request.Effort, Plan: request.Plan, Timeout: request.Timeout, Full: request.Full})
 		update := store.JobUpdate{}
 		if result.Model != "" {
 			update.Model = &result.Model

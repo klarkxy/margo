@@ -348,3 +348,57 @@ func TestSaveDraftPreservesExistingPostedRecord(t *testing.T) {
 		t.Fatalf("posted record not preserved: %#v", loaded)
 	}
 }
+
+func TestOpenUpgradesV3DatabaseToV4(t *testing.T) {
+	restore := SetCacheDirForTest(t.TempDir())
+	defer restore()
+	cache, err := CacheDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := filepath.Join(cache, "state")
+	if err := os.MkdirAll(state, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := sql.Open("sqlite", sqliteDSN(filepath.Join(state, "margo.db")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`CREATE TABLE schema_version(version INTEGER NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := raw.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, migrate := range []func(*sql.Tx) error{migrateV1, migrateV2, migrateV3} {
+		if err := migrate(tx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := tx.Exec(`INSERT INTO schema_version(version) VALUES (3)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var version int
+	if err := db.sql.QueryRow(`SELECT version FROM schema_version`).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if version != SchemaVersion {
+		t.Fatalf("version %d", version)
+	}
+	var table string
+	if err := db.sql.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name='pr_findings'`).Scan(&table); err != nil || table != "pr_findings" {
+		t.Fatalf("pr_findings missing: %q %v", table, err)
+	}
+}

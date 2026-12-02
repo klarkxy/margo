@@ -8,7 +8,7 @@ import (
 	"text/tabwriter"
 
 	"github.com/klarkxy/margo/internal/finding"
-	"github.com/klarkxy/margo/internal/sink"
+	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -68,7 +68,7 @@ func runDrafts(args []string) int {
 				drop[id] = true
 			}
 		}
-		fmt.Print(sink.DraftPreview(draft, drop))
+		fmt.Print(runner.PreviewDraft(db, draft, drop))
 		return 0
 	}
 	drafts, err := db.ListDrafts()

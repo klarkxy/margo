@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/margo/internal/diff"
+	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/source"
 )
@@ -503,5 +504,177 @@ func TestEveryReviewerFailedWrapsModelError(t *testing.T) {
 	var httpErr *llm.HTTPError
 	if !errors.As(err, &httpErr) || httpErr.StatusCode != 503 {
 		t.Fatalf("wrapped err %v", err)
+	}
+}
+
+type routeStreamer struct {
+	handler func(req llm.Request) []llm.Event
+}
+
+func (s *routeStreamer) Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.Event, error] {
+	events := s.handler(req)
+	return func(yield func(llm.Event, error) bool) {
+		for _, ev := range events {
+			if !yield(ev, nil) {
+				return
+			}
+		}
+	}
+}
+
+func TestRecheckRunsWhenDiffHasNoGroups(t *testing.T) {
+	dir := t.TempDir()
+	cmd := exec.Command("git", "init")
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init: %s", out)
+	}
+	priorFinding := findingForTest("f1")
+	input := &source.ReviewInput{Mode: source.ModeWorktree, RepoDir: dir, MainDir: dir, Base: "base", Diff: &diff.Set{}, Prior: []source.PriorFinding{{Finding: priorFinding}}}
+	streamer := &routeStreamer{handler: func(req llm.Request) []llm.Event {
+		text := req.Messages[len(req.Messages)-1].Parts[len(req.Messages[len(req.Messages)-1].Parts)-1].Text
+		if !strings.Contains(text, "rechecker") {
+			t.Errorf("unexpected agent prompt %.100s", text)
+		}
+		return terminalEvents("submit_rechecks", `{"rechecks":[{"id":"f1","status":"resolved","note":"fixed"}]}`)
+	}}
+	result, err := Run(context.Background(), Options{Input: input, Client: streamer, Model: "fake", Plan: "groups"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Rechecks) != 1 || result.Rechecks[0].Status != "resolved" || result.Rechecks[0].Title != priorFinding.Title {
+		t.Fatalf("rechecks %#v", result.Rechecks)
+	}
+	if len(result.Failures) != 0 {
+		t.Fatalf("failures %#v", result.Failures)
+	}
+}
+
+func findingForTest(id string) finding.Finding {
+	return finding.Finding{ID: id, Kind: finding.KindBug, Severity: finding.SeverityHigh, Path: "x.go", StartLine: 1, EndLine: 1, Title: "title", Scenario: "scenario"}
+}
+
+type errorStreamer struct{ err error }
+
+func (s *errorStreamer) Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.Event, error] {
+	return func(yield func(llm.Event, error) bool) { yield(llm.Event{}, s.err) }
+}
+
+func TestRecheckFailureMarksAllUnclear(t *testing.T) {
+	dir := t.TempDir()
+	cmd := exec.Command("git", "init")
+	cmd.Dir = dir
+	_ = cmd.Run()
+	input := &source.ReviewInput{Mode: source.ModeWorktree, RepoDir: dir, MainDir: dir, Base: "base", Diff: &diff.Set{}, Prior: []source.PriorFinding{{Finding: findingForTest("f1")}}}
+	streamer := &errorStreamer{err: errors.New("boom")}
+	result, err := Run(context.Background(), Options{Input: input, Client: streamer, Model: "fake", Plan: "groups"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Rechecks) != 1 || result.Rechecks[0].Status != "unclear" {
+		t.Fatalf("rechecks %#v", result.Rechecks)
+	}
+	if len(result.Failures) == 0 || result.Failures[len(result.Failures)-1].Agent != "recheck" {
+		t.Fatalf("failures %#v", result.Failures)
+	}
+}
+
+func TestKnownFindingsFilterAfterReview(t *testing.T) {
+	dir := t.TempDir()
+	cmd := exec.Command("git", "init")
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%s", out)
+	}
+	file := &diff.File{Path: "x.go", Status: diff.StatusModified, Added: 1, Hunks: []*diff.Hunk{{HeadStart: 1, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, Text: "x", HeadLine: 1}}}}}
+	known := findingForTest("old")
+	known.StartLine = 1
+	known.EndLine = 1
+	input := &source.ReviewInput{Mode: source.ModeWorktree, RepoDir: dir, MainDir: dir, Base: "base", Diff: &diff.Set{Files: []*diff.File{file}}, Known: []finding.Finding{known}}
+	args := `{"findings":[{"kind":"bug","severity":"low","path":"x.go","start_line":1,"end_line":1,"title":"title","scenario":"scenario","evidence":[{"path":"x.go","start_line":1,"end_line":1,"note":"note"}]}]}`
+	streamer := &sequenceStreamer{responses: [][]llm.Event{terminalEvents("submit_findings", args)}}
+	result, err := Run(context.Background(), Options{Input: input, Client: streamer, Model: "fake", Plan: "groups"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Findings) != 0 {
+		t.Fatalf("known finding not filtered: %#v", result.Findings)
+	}
+}
+
+func TestDuplicateFindingIDsGetSuffixes(t *testing.T) {
+	dir := t.TempDir()
+	cmd := exec.Command("git", "init")
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init: %s", out)
+	}
+	file := &diff.File{Path: "x.go", Status: diff.StatusModified, Added: 20}
+	hunk := &diff.Hunk{HeadStart: 1, HeadCount: 20}
+	for i := 1; i <= 20; i++ {
+		hunk.Lines = append(hunk.Lines, diff.Line{Kind: diff.LineAdded, Text: "x", HeadLine: i})
+	}
+	file.Hunks = []*diff.Hunk{hunk}
+	input := &source.ReviewInput{Mode: source.ModeWorktree, RepoDir: dir, MainDir: dir, Base: "base", Diff: &diff.Set{Files: []*diff.File{file}}}
+	args := `{"findings":[
+		{"kind":"bug","severity":"low","path":"x.go","start_line":1,"end_line":2,"title":"same title","scenario":"one","evidence":[{"path":"x.go","start_line":1,"end_line":2,"note":"one"}]},
+		{"kind":"bug","severity":"low","path":"x.go","start_line":10,"end_line":11,"title":"same title","scenario":"two","evidence":[{"path":"x.go","start_line":10,"end_line":11,"note":"two"}]}
+	]}`
+	streamer := &sequenceStreamer{responses: [][]llm.Event{terminalEvents("submit_findings", args)}}
+	result, err := Run(context.Background(), Options{Input: input, Client: streamer, Model: "fake", Plan: "groups"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Findings) != 2 {
+		t.Fatalf("findings %#v", result.Findings)
+	}
+	if result.Findings[0].ID == result.Findings[1].ID || !strings.HasSuffix(result.Findings[1].ID, "-2") {
+		t.Fatalf("duplicate IDs not suffixed: %#v", result.Findings)
+	}
+}
+
+type blockingRecheckStreamer struct{}
+
+func (s *blockingRecheckStreamer) Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.Event, error] {
+	isRecheck := false
+	if len(req.Messages) > 0 && len(req.Messages[len(req.Messages)-1].Parts) > 0 {
+		isRecheck = strings.Contains(req.Messages[len(req.Messages)-1].Parts[len(req.Messages[len(req.Messages)-1].Parts)-1].Text, "rechecker")
+	}
+	return func(yield func(llm.Event, error) bool) {
+		if isRecheck {
+			<-ctx.Done()
+			yield(llm.Event{}, ctx.Err())
+			return
+		}
+		yield(llm.Event{}, errors.New("reviewer failed"))
+	}
+}
+
+func TestReviewerFailureCancelsRecheck(t *testing.T) {
+	dir := t.TempDir()
+	cmd := exec.Command("git", "init")
+	cmd.Dir = dir
+	_ = cmd.Run()
+	file := &diff.File{Path: "x.go", Status: diff.StatusModified, Added: 1, Hunks: []*diff.Hunk{{HeadStart: 1, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, Text: "x", HeadLine: 1}}}}}
+	input := &source.ReviewInput{Mode: source.ModeWorktree, RepoDir: dir, MainDir: dir, Base: "base", Diff: &diff.Set{Files: []*diff.File{file}}, Prior: []source.PriorFinding{{Finding: findingForTest("f1")}}}
+	started := time.Now()
+	_, err := Run(context.Background(), Options{Input: input, Client: &blockingRecheckStreamer{}, Model: "fake", Plan: "groups"})
+	if err == nil || !strings.Contains(err.Error(), "every reviewer failed") {
+		t.Fatalf("err %v", err)
+	}
+	if elapsed := time.Since(started); elapsed > 2*time.Second {
+		t.Fatalf("recheck was not canceled promptly: %s", elapsed)
+	}
+}
+
+func TestAnchorExcludedFilesAreReportedInIncrementalReview(t *testing.T) {
+	anchorFile := &diff.File{Path: "package-lock.json", ExcludedReason: "lockfile"}
+	input := &source.ReviewInput{Mode: source.ModeWorktree, RepoDir: t.TempDir(), MainDir: t.TempDir(), Base: "base", Diff: &diff.Set{}, Anchor: &diff.Set{Files: []*diff.File{anchorFile}}}
+	result, err := Run(context.Background(), Options{Input: input, Client: &sequenceStreamer{responses: [][]llm.Event{terminalEvents("submit_findings", `{"findings":[]}`)}}, Model: "fake", Plan: "groups"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Excluded) != 1 || result.Excluded[0].Path != "package-lock.json" {
+		t.Fatalf("excluded %#v", result.Excluded)
 	}
 }

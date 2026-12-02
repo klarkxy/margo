@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/klarkxy/margo/internal/diff"
+	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/plan"
 	"github.com/klarkxy/margo/internal/source"
 )
@@ -21,19 +22,26 @@ func testInput() *source.ReviewInput {
 
 func TestReviewerAndSurveyPrefixesAreByteIdentical(t *testing.T) {
 	input := testInput()
+	known := finding.Finding{ID: "known", Kind: finding.KindBug, Severity: finding.SeverityHigh, Path: "x.go", StartLine: 1, EndLine: 1, Title: "known"}
+	input.Known = []finding.Finding{known}
+	input.Prior = []source.PriorFinding{{Finding: known, Replies: []source.ThreadReply{{Author: "alice", Body: "maybe fixed"}}}}
 	common := BuildCommon(input, "zh")
 	groups := plan.Groups(input.Diff.Reviewed(), plan.DefaultGroupDiffBudget)
 	reviewTask := ReviewTask(groups[0], len(groups), common.FullDiff, "zh")
 	surveyTask := SurveyTask("zh")
 	reviewer := initialParts(common, reviewTask)
 	survey := initialParts(common, surveyTask)
-	if len(reviewer) != 3 || len(survey) != 3 {
-		t.Fatalf("unexpected first-message layout: %d/%d", len(reviewer), len(survey))
+	recheck := initialParts(common, RecheckTask(input.Prior, "zh"))
+	if len(reviewer) != 3 || len(survey) != 3 || len(recheck) != 3 {
+		t.Fatalf("unexpected first-message layout: %d/%d/%d", len(reviewer), len(survey), len(recheck))
 	}
 	for i := 0; i < 2; i++ {
-		if reviewer[i].Text != survey[i].Text {
-			t.Fatalf("L%d differs between reviewer and survey", i+1)
+		if reviewer[i].Text != survey[i].Text || reviewer[i].Text != recheck[i].Text {
+			t.Fatalf("L%d differs between reviewer, survey, and recheck", i+1)
 		}
+	}
+	if !strings.Contains(common.Change, "## Findings already reported") {
+		t.Fatal("known findings missing from L2")
 	}
 	if reviewer[2].Text == survey[2].Text {
 		t.Fatal("L3 tasks should differ")

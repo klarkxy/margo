@@ -18,11 +18,16 @@ import (
 )
 
 type postTestServer struct {
-	server  *httptest.Server
-	mu      sync.Mutex
-	gets    int
-	posts   int
-	payload []byte
+	server             *httptest.Server
+	mu                 sync.Mutex
+	gets               int
+	posts              int
+	payload            []byte
+	replyBody          string
+	replyPosts         int
+	reviewComments     int
+	failReviewComments bool
+	failReplies        bool
 }
 
 func newPostTestServer(t *testing.T, headSHA, state string) *postTestServer {
@@ -57,6 +62,37 @@ func newPostTestServer(t *testing.T, headSHA, state string) *postTestServer {
 			ts.mu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"id":123,"html_url":"https://example.test/review/123"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7/reviews/123/comments":
+			ts.mu.Lock()
+			ts.reviewComments++
+			fail := ts.failReviewComments
+			ts.mu.Unlock()
+			if fail {
+				http.Error(w, "readback failed", http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[{"id":501,"body":"<!-- margo {\"id\":\"f1\",\"kind\":\"bug\"} -->\nbody","user":{"login":"margo"}}]`))
+		case r.Method == http.MethodPost && r.URL.Path == "/graphql":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}`))
+		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/repos/o/r/pulls/7/comments/"):
+			ts.mu.Lock()
+			fail := ts.failReplies
+			ts.mu.Unlock()
+			if fail {
+				http.Error(w, "reply failed", http.StatusInternalServerError)
+				return
+			}
+			var payload struct {
+				Body string `json:"body"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&payload)
+			ts.mu.Lock()
+			ts.replyPosts++
+			ts.replyBody = payload.Body
+			ts.mu.Unlock()
+			_, _ = w.Write([]byte(`{"id":88}`))
 		default:
 			http.NotFound(w, r)
 		}
@@ -239,5 +275,127 @@ func TestPostConfirmFalseReleasesDraft(t *testing.T) {
 	}
 	if _, _, err := db.ClaimDraft(d.ID); err != nil {
 		t.Fatalf("draft was not released: %v", err)
+	}
+}
+
+func TestPostWritesPRFindingsAndRepliesResolved(t *testing.T) {
+	head := strings.Repeat("a", 40)
+	ts := newPostTestServer(t, head, "open")
+	db := openPostTestDB(t)
+	f := postTestFinding()
+	d := store.Draft{Owner: "o", Repo: "r", Number: 7, Title: "title", HTMLURL: "https://example.test/o/r/pull/7", HeadSHA: head, BaseSHA: strings.Repeat("c", 40), Model: "model", Language: "en", CreatedAt: time.Now(), Findings: []finding.Finding{f}, Rechecks: []finding.Recheck{{ID: "old", Status: finding.RecheckResolved, Title: "old", Path: "x.go", Note: "fixed"}}}
+	if err := db.SaveDraft(&d); err != nil {
+		t.Fatal(err)
+	}
+	old := postTestFinding()
+	old.ID = "old"
+	if err := db.UpsertPRFindings([]store.PRFinding{{Repo: "o/r", Number: 7, Finding: old, Status: store.PRFindingOpen, CommentID: 42}}); err != nil {
+		t.Fatal(err)
+	}
+	result, err := Post(context.Background(), postDeps(db, ts), d.ID, nil, confirmYes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Warnings) != 0 {
+		t.Fatalf("warnings %#v", result.Warnings)
+	}
+	rows, err := db.PRFindings("o/r", 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := map[string]store.PRFinding{}
+	for _, row := range rows {
+		byID[row.Finding.ID] = row
+	}
+	if byID["f1"].CommentID != 501 || byID["f1"].Status != store.PRFindingOpen || byID["f1"].PostedDraftID != d.ID {
+		t.Fatalf("new row %#v", byID["f1"])
+	}
+	if byID["old"].Status != store.PRFindingResolved || byID["old"].LastCheckedHead != head {
+		t.Fatalf("old row %#v", byID["old"])
+	}
+	ts.mu.Lock()
+	reply := ts.replyBody
+	replies := ts.replyPosts
+	ts.mu.Unlock()
+	if replies != 1 || !strings.HasPrefix(reply, `<!-- margo {"resolved":"old"} -->`) || !strings.Contains(reply, "aaaaaaa") {
+		t.Fatalf("reply %d %q", replies, reply)
+	}
+}
+
+func TestPostReadBackFailureDoesNotReuseOldCommentID(t *testing.T) {
+	head := strings.Repeat("a", 40)
+	ts := newPostTestServer(t, head, "open")
+	ts.failReviewComments = true
+	db := openPostTestDB(t)
+	d := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
+	f := postTestFinding()
+	if err := db.UpsertPRFindings([]store.PRFinding{{Repo: "o/r", Number: 7, Finding: f, Status: store.PRFindingOpen, CommentID: 42}}); err != nil {
+		t.Fatal(err)
+	}
+	result, err := Post(context.Background(), postDeps(db, ts), d.ID, nil, confirmYes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Warnings) == 0 {
+		t.Fatal("expected readback warning")
+	}
+	rows, err := db.PRFindings("o/r", 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0].CommentID != 0 {
+		t.Fatalf("comment id fell back to old thread: %#v", rows)
+	}
+}
+
+func TestPostResolvedWithoutCommentIDGoesInBody(t *testing.T) {
+	head := strings.Repeat("a", 40)
+	ts := newPostTestServer(t, head, "open")
+	db := openPostTestDB(t)
+	d := store.Draft{Owner: "o", Repo: "r", Number: 7, Title: "title", HTMLURL: "https://example.test/o/r/pull/7", HeadSHA: head, BaseSHA: strings.Repeat("c", 40), Model: "model", Language: "en", CreatedAt: time.Now(), Findings: []finding.Finding{}, Rechecks: []finding.Recheck{{ID: "old", Status: finding.RecheckResolved, Title: "old title", Path: "x.go", Note: "fixed"}}}
+	if err := db.SaveDraft(&d); err != nil {
+		t.Fatal(err)
+	}
+	_, err := Post(context.Background(), postDeps(db, ts), d.ID, nil, confirmYes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload struct {
+		Body string `json:"body"`
+	}
+	if err := json.Unmarshal(ts.requestPayload(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(payload.Body, "## Resolved") || !strings.Contains(payload.Body, "old title") {
+		t.Fatalf("resolved missing from body:\n%s", payload.Body)
+	}
+	ts.mu.Lock()
+	replies := ts.replyPosts
+	ts.mu.Unlock()
+	if replies != 0 {
+		t.Fatalf("unexpected replies %d", replies)
+	}
+}
+
+func TestPostReplyFailureReturnsWarning(t *testing.T) {
+	head := strings.Repeat("a", 40)
+	ts := newPostTestServer(t, head, "open")
+	ts.failReplies = true
+	db := openPostTestDB(t)
+	d := store.Draft{Owner: "o", Repo: "r", Number: 7, Title: "title", HTMLURL: "https://example.test/o/r/pull/7", HeadSHA: head, BaseSHA: strings.Repeat("c", 40), Model: "model", Language: "en", CreatedAt: time.Now(), Findings: []finding.Finding{}, Rechecks: []finding.Recheck{{ID: "old", Status: finding.RecheckResolved, Title: "old", Path: "x.go", Note: "fixed"}}}
+	if err := db.SaveDraft(&d); err != nil {
+		t.Fatal(err)
+	}
+	old := postTestFinding()
+	old.ID = "old"
+	if err := db.UpsertPRFindings([]store.PRFinding{{Repo: "o/r", Number: 7, Finding: old, Status: store.PRFindingOpen, CommentID: 42}}); err != nil {
+		t.Fatal(err)
+	}
+	result, err := Post(context.Background(), postDeps(db, ts), d.ID, nil, confirmYes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Warnings) == 0 || !strings.Contains(strings.Join(result.Warnings, " "), "could not reply") {
+		t.Fatalf("warnings %#v", result.Warnings)
 	}
 }

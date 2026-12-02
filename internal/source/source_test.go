@@ -352,3 +352,108 @@ func TestPrepareRangeDoesNotRunHooks(t *testing.T) {
 		})
 	}
 }
+
+func preparePRForTest(t *testing.T, clone, base, head, since, sinceMB string) (*ReviewInput, func()) {
+	t.Helper()
+	pr := &PRRef{Owner: "o", Repo: "r", Number: 1}
+	input, cleanup, err := PreparePR(context.Background(), PROptions{RepoDir: clone, Remote: "origin", PR: pr, HeadSHA: head, BaseSHA: base, Since: since, SinceMergeBase: sinceMB})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return input, cleanup
+}
+
+func TestPreparePRIncrementalLinearCommit(t *testing.T) {
+	clone, base, h0 := prFixture(t)
+	pr := &PRRef{Owner: "o", Repo: "r", Number: 1}
+	input, cleanup, err := PreparePR(context.Background(), PROptions{RepoDir: clone, Remote: "origin", PR: pr, HeadSHA: h0, BaseSHA: base})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mergeBase := input.MergeBase
+	cleanup()
+	// Advance the pull ref by one linear commit in the origin repository.
+	origin := strings.TrimSpace(gitOutput(t, clone, "config", "--get", "remote.origin.url"))
+	runGit(t, origin, "checkout", h0)
+	writeFile(t, origin, "b.txt", "new\n")
+	runGit(t, origin, "add", ".")
+	runGit(t, origin, "commit", "-m", "incremental")
+	head := gitOutput(t, origin, "rev-parse", "HEAD")
+	runGit(t, origin, "update-ref", "refs/pull/1/head", head)
+	input, cleanup = preparePRForTest(t, clone, base, head, h0, mergeBase)
+	defer cleanup()
+	if input.Since != h0 || input.Base != h0 || input.MergeBase != mergeBase || input.Anchor == nil {
+		t.Fatalf("incremental input %#v", input)
+	}
+	if len(input.Diff.Files) != 1 || input.Diff.Files[0].Path != "b.txt" {
+		t.Fatalf("incremental diff %#v", input.Diff.Files)
+	}
+	if len(input.Anchor.Files) != 2 {
+		t.Fatalf("anchor diff %#v", input.Anchor.Files)
+	}
+}
+
+func TestPreparePRIncrementalFallbacks(t *testing.T) {
+	clone, base, head := prFixture(t)
+	input, cleanup := preparePRForTest(t, clone, base, head, head, "")
+	if input.FullReason != "no new commits since the last published review" {
+		t.Fatalf("same head reason %q", input.FullReason)
+	}
+	cleanup()
+	input, cleanup = preparePRForTest(t, clone, base, head, base, "wrong-merge-base")
+	if input.FullReason != "merge base changed since the last published review" {
+		t.Fatalf("bad merge-base reason %q", input.FullReason)
+	}
+	cleanup()
+}
+
+func TestPreparePRIncrementalForcePushFallback(t *testing.T) {
+	clone, base, h0 := prFixture(t)
+	pr := &PRRef{Owner: "o", Repo: "r", Number: 1}
+	input, cleanup, err := PreparePR(context.Background(), PROptions{RepoDir: clone, Remote: "origin", PR: pr, HeadSHA: h0, BaseSHA: base})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mergeBase := input.MergeBase
+	cleanup()
+	origin := strings.TrimSpace(gitOutput(t, clone, "config", "--get", "remote.origin.url"))
+	// The origin is still at base here. Committing a divergent replacement head makes h0 a non-ancestor.
+	writeFile(t, origin, "force.txt", "force pushed\n")
+	runGit(t, origin, "add", ".")
+	runGit(t, origin, "commit", "-m", "replacement head")
+	head := gitOutput(t, origin, "rev-parse", "HEAD")
+	runGit(t, origin, "update-ref", "refs/pull/1/head", head)
+	input, cleanup = preparePRForTest(t, clone, base, head, h0, mergeBase)
+	defer cleanup()
+	if input.FullReason != "last reviewed head is not an ancestor (force push)" || input.Since != "" {
+		t.Fatalf("force push fallback reason=%q since=%q", input.FullReason, input.Since)
+	}
+}
+
+func TestPreparePRIncrementalMergeCommitFallback(t *testing.T) {
+	clone, base, h0 := prFixture(t)
+	pr := &PRRef{Owner: "o", Repo: "r", Number: 1}
+	input, cleanup, err := PreparePR(context.Background(), PROptions{RepoDir: clone, Remote: "origin", PR: pr, HeadSHA: h0, BaseSHA: base})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mergeBase := input.MergeBase
+	cleanup()
+	origin := strings.TrimSpace(gitOutput(t, clone, "config", "--get", "remote.origin.url"))
+	runGit(t, origin, "checkout", "-b", "margo-side", h0)
+	writeFile(t, origin, "side.txt", "side\n")
+	runGit(t, origin, "add", ".")
+	runGit(t, origin, "commit", "-m", "side branch")
+	runGit(t, origin, "checkout", h0)
+	writeFile(t, origin, "mainline.txt", "mainline\n")
+	runGit(t, origin, "add", ".")
+	runGit(t, origin, "commit", "-m", "mainline")
+	runGit(t, origin, "merge", "--no-ff", "margo-side", "-m", "merge side")
+	head := gitOutput(t, origin, "rev-parse", "HEAD")
+	runGit(t, origin, "update-ref", "refs/pull/1/head", head)
+	input, cleanup = preparePRForTest(t, clone, base, head, h0, mergeBase)
+	defer cleanup()
+	if input.FullReason != "merge commits since the last published review" || input.Since != "" {
+		t.Fatalf("merge fallback reason=%q since=%q", input.FullReason, input.Since)
+	}
+}

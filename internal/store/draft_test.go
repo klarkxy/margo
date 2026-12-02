@@ -340,7 +340,7 @@ func TestStartDirectJobPreemptsServiceJobs(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			directID, err := db.StartDirectJob("Owner/Repo", 7)
+			directID, err := db.StartDirectJob("Owner/Repo", 7, `{"model":"m","full":true}`)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -358,7 +358,7 @@ func TestStartDirectJobPreemptsServiceJobs(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if direct.Kind != JobKindDirect || direct.Status != JobStatusRunning || direct.PID != os.Getpid() || direct.HeartbeatAt == nil || direct.StartedAt == nil {
+			if direct.Kind != JobKindDirect || direct.Status != JobStatusRunning || direct.PID != os.Getpid() || direct.HeartbeatAt == nil || direct.StartedAt == nil || direct.Request != `{"model":"m","full":true}` {
 				t.Fatalf("direct job %#v", direct)
 			}
 			stage := "prepare"

@@ -31,6 +31,8 @@ func stdinIsTerminal(stdin io.Reader) bool {
 	return err == nil && info.Mode()&os.ModeCharDevice != 0
 }
 
+var newGitHubClient = gh.NewClient
+
 func runPost(args []string) int {
 	return runPostIO(args, os.Stdin, os.Stdout, os.Stderr)
 }
@@ -64,7 +66,7 @@ func runPostIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	defer db.Close()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	client, err := gh.NewClient(ctx)
+	client, err := newGitHubClient(ctx)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -100,8 +102,11 @@ func runPostIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 		return exitCode(err)
 	}
+	for _, warning := range result.Warnings {
+		fmt.Fprintln(stderr, "warning: "+warning)
+	}
 	if *asJSON {
-		data, err := json.Marshal(map[string]any{"review_id": result.ReviewID, "html_url": result.HTMLURL})
+		data, err := json.Marshal(map[string]any{"review_id": result.ReviewID, "html_url": result.HTMLURL, "warnings": result.Warnings})
 		if err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1

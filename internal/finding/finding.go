@@ -209,3 +209,40 @@ func DecodeFindings(raw json.RawMessage) ([]Candidate, error) {
 	}
 	return payload.Findings, nil
 }
+
+const (
+	RecheckResolved = "resolved"
+	RecheckOpen     = "open"
+	RecheckUnclear  = "unclear"
+)
+
+type Recheck struct {
+	ID        string `json:"id"`
+	Status    string `json:"status"`
+	Note      string `json:"note,omitempty"`
+	Kind      Kind   `json:"kind"`
+	Title     string `json:"title"`
+	Path      string `json:"path"`
+	StartLine int    `json:"start_line"`
+	EndLine   int    `json:"end_line"`
+}
+
+func FilterKnown(found, known []Finding) []Finding {
+	if len(known) == 0 {
+		return found
+	}
+	out := found[:0]
+	for _, a := range found {
+		duplicate := false
+		for _, b := range known {
+			if a.ID == b.ID || (a.Kind == b.Kind && a.Path == b.Path && a.StartLine <= b.EndLine+3 && b.StartLine <= a.EndLine+3) {
+				duplicate = true
+				break
+			}
+		}
+		if !duplicate {
+			out = append(out, a)
+		}
+	}
+	return out
+}

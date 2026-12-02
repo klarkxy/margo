@@ -115,7 +115,7 @@ func TestRetryDiscardRecoverAndExpiry(t *testing.T) {
 	if job.Status != JobStatusDiscarded {
 		t.Fatalf("discarded %#v", job)
 	}
-	direct, err := db.StartDirectJob("owner/repo", 7)
+	direct, err := db.StartDirectJob("owner/repo", 7, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -243,7 +243,7 @@ func TestRequeueAndRecoverSupersedeConflictingQueued(t *testing.T) {
 
 func TestRetryDirectBecomesQueuedAndExplicitResetsBackoff(t *testing.T) {
 	db, _ := openTestDB(t)
-	id, err := db.StartDirectJob("owner/repo", 7)
+	id, err := db.StartDirectJob("owner/repo", 7, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -274,7 +274,7 @@ func TestRetryDirectBecomesQueuedAndExplicitResetsBackoff(t *testing.T) {
 
 func TestHeadHandledEmptyActiveHead(t *testing.T) {
 	db, _ := openTestDB(t)
-	if _, err := db.StartDirectJob("owner/repo", 7); err != nil {
+	if _, err := db.StartDirectJob("owner/repo", 7, ""); err != nil {
 		t.Fatal(err)
 	}
 	if !db.HeadHandled("owner/repo", 7, "abc") {

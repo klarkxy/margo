@@ -60,6 +60,9 @@ type Draft struct {
 	LogDir               string            `json:"log_dir,omitempty"`
 	IncompleteDirections []string          `json:"incomplete_directions,omitempty"`
 	Posted               *PostRecord       `json:"posted,omitempty"`
+	Since                string            `json:"since,omitempty"`
+	FullReason           string            `json:"full_reason,omitempty"`
+	Rechecks             []finding.Recheck `json:"rechecks,omitempty"`
 }
 
 func validDraftID(id string) error {

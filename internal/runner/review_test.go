@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -11,7 +12,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/source"
@@ -102,5 +105,106 @@ func TestReviewPRReturnsPartialResultOnReviewError(t *testing.T) {
 	}
 	if result.Model != "fake" || result.ModelSource != "config" {
 		t.Fatalf("partial model fields %#v", result)
+	}
+}
+
+func TestReviewPRUsesPostedBaselineAndThreadReplies(t *testing.T) {
+	local, baseSHA, headSHA := setupReviewPRRepo(t)
+	longReply := strings.Repeat("x", 2005)
+	extraReplies := false
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7":
+			fmt.Fprintf(w, `{"number":7,"title":"title","body":"body","state":"open","draft":false,"html_url":"https://example.test/o/r/pull/7","user":{"login":"alice"},"head":{"sha":%q},"base":{"sha":%q,"ref":"main"}}`, headSHA, baseSHA)
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7/comments":
+			if extraReplies {
+				bodies := []string{"<!-- margo {\"resolved\":\"old\"} -->" + "\n" + "resolved", "<!-- margo note", "first", "second", "third", "fourth", "fifth", "sixth"}
+				comments := make([]map[string]any, 0, len(bodies))
+				for i, body := range bodies {
+					comments = append(comments, map[string]any{
+						"id": 10 + i, "in_reply_to_id": 42, "body": body,
+						"created_at": time.Date(2026, 1, 1, 0, i, 0, 0, time.UTC),
+						"user":       map[string]any{"login": "alice"},
+					})
+				}
+				data, _ := json.Marshal(comments)
+				_, _ = w.Write(data)
+				return
+			}
+			fmt.Fprintf(w, `[
+			  {"id":10,"in_reply_to_id":42,"body":%q,"user":{"login":"margo"},"created_at":"2025-12-31T23:59:00Z"},
+			  {"id":11,"in_reply_to_id":42,"body":%q,"user":{"login":"margo"},"created_at":"2026-01-01T00:00:00Z"},
+			  {"id":12,"in_reply_to_id":42,"body":%q,"user":{"login":"alice"},"created_at":"2026-01-01T00:01:00Z"},
+			  {"id":13,"in_reply_to_id":42,"body":"second","user":{"login":"bob"},"created_at":"2026-01-01T00:02:00Z"}
+			]`, "<!-- margo {\"resolved\":\"old\"} -->\nresolved", "<!-- margo note", longReply)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+	restore := store.SetCacheDirForTest(t.TempDir())
+	defer restore()
+	db, err := store.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	prior := store.PRFinding{Repo: "o/r", Number: 7, Finding: postTestFinding(), Status: store.PRFindingOpen, CommentID: 42, PostedDraftID: "old", LastCheckedHead: baseSHA}
+	if err := db.UpsertPRFindings([]store.PRFinding{prior}); err != nil {
+		t.Fatal(err)
+	}
+	baseDraft := store.Draft{Owner: "o", Repo: "r", Number: 7, HeadSHA: baseSHA, BaseSHA: baseSHA, Model: "fake", Language: "en", Findings: []finding.Finding{}}
+	if err := db.SaveDraft(&baseDraft); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.MarkDraftPosted(baseDraft.ID, store.PostRecord{ReviewID: 1, PostedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	oldExecuteReview := executeReview
+	var gotInput source.ReviewInput
+	executeReview = func(ctx context.Context, cfg store.Config, opts ReviewOptions, input *source.ReviewInput) (review.Result, error) {
+		gotInput = *input
+		return review.Result{}, nil
+	}
+	defer func() { executeReview = oldExecuteReview }()
+	cfg := store.Config{Model: "fake", Repos: []store.RepoConfig{{Name: "o/r", Path: local}}}
+	_, err = ReviewPR(context.Background(), Deps{Config: cfg, DB: db, GitHub: &gh.Client{BaseURL: ts.URL, HTTP: ts.Client()}}, PRRequest{Owner: "o", Repo: "r", Number: 7})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotInput.Since != baseSHA || gotInput.Base != baseSHA || gotInput.Anchor == nil {
+		t.Fatalf("incremental input %#v", gotInput)
+	}
+	if len(gotInput.Known) != 1 || len(gotInput.Prior) != 1 {
+		t.Fatalf("known/prior %#v %#v", gotInput.Known, gotInput.Prior)
+	}
+	if len(gotInput.Prior[0].Replies) != 3 || !strings.Contains(gotInput.Prior[0].Replies[1].Body, "[reply truncated]") {
+		t.Fatalf("replies %#v", gotInput.Prior[0].Replies)
+	}
+
+	extraReplies = true
+	_, err = ReviewPR(context.Background(), Deps{Config: cfg, DB: db, GitHub: &gh.Client{BaseURL: ts.URL, HTTP: ts.Client()}}, PRRequest{Owner: "o", Repo: "r", Number: 7, Full: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotInput.Since != "" {
+		t.Fatalf("full passed since %q", gotInput.Since)
+	}
+	if len(gotInput.Prior) == 0 {
+		t.Fatal("full review did not recheck prior findings")
+	}
+	if len(gotInput.Prior[0].Replies) != 5 || gotInput.Prior[0].Replies[0].Body != "second" || gotInput.Prior[0].Replies[4].Body != "sixth" {
+		t.Fatalf("replies were not limited to the latest five: %#v", gotInput.Prior[0].Replies)
+	}
+}
+
+func TestPreviewDraftIncludesFullReason(t *testing.T) {
+	db := openPostTestDB(t)
+	d := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
+	d.FullReason = "merge commits since the last published review"
+	preview := PreviewDraft(db, d, nil)
+	if !strings.HasPrefix(preview, "Full review: merge commits since the last published review\n") {
+		t.Fatalf("preview missing full reason:\n%s", preview)
 	}
 }

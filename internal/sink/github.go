@@ -30,7 +30,7 @@ func labelsFor(language string) githubLabels {
 			nonInline:            "未能挂到改动行上的意见",
 			notReviewed:          "未审查的文件",
 			incompleteDirections: "未完整审查的方向",
-			summaryFormat:        "Margo 审查 %s：%d 条意见，其中 %d 条为行内评论。",
+			summaryFormat:        "Margo 审查 %s：%d 条意见，其中 %d 条为行内评论；%d 条已解决。",
 		}
 	}
 	return githubLabels{
@@ -40,7 +40,7 @@ func labelsFor(language string) githubLabels {
 		nonInline:            "Findings not attachable to changed lines",
 		notReviewed:          "Files not reviewed",
 		incompleteDirections: "Incomplete directions",
-		summaryFormat:        "Margo review of %s: %d findings, %d inline comments.",
+		summaryFormat:        "Margo review of %s: %d findings, %d inline comments; %d resolved.",
 	}
 }
 
@@ -109,7 +109,7 @@ func postableInline(f finding.Finding) bool {
 	return f.Inline && f.Path != "" && f.StartLine >= 1 && f.EndLine >= f.StartLine
 }
 
-func GitHubReview(d store.Draft, drop map[string]bool) (body string, comments []gh.ReviewComment, posted, skipped []finding.Finding) {
+func GitHubReview(d store.Draft, drop map[string]bool, commentIDs map[string]int64) (body string, comments []gh.ReviewComment, posted, skipped []finding.Finding) {
 	labels := labelsFor(d.Language)
 	ordered := sortedDraftFindings(d.Findings)
 	for _, f := range ordered {
@@ -142,7 +142,13 @@ func GitHubReview(d store.Draft, drop map[string]bool) (body string, comments []
 	if comments == nil {
 		comments = []gh.ReviewComment{}
 	}
-	summary := fmt.Sprintf(labels.summaryFormat, shortSHA(d.HeadSHA), len(posted), inlineCount)
+	resolvedCount := 0
+	for _, recheck := range d.Rechecks {
+		if recheck.Status == finding.RecheckResolved {
+			resolvedCount++
+		}
+	}
+	summary := fmt.Sprintf(labels.summaryFormat, shortSHA(d.HeadSHA), len(posted), inlineCount, resolvedCount)
 	sections := []string{fmt.Sprintf("<!-- margo %s -->\n%s", headMetadata(d.HeadSHA), summary)}
 	if len(nonInline) > 0 {
 		parts := make([]string, 0, len(nonInline))
@@ -150,6 +156,19 @@ func GitHubReview(d store.Draft, drop map[string]bool) (body string, comments []
 			parts = append(parts, renderGitHubFinding(f, labels))
 		}
 		sections = append(sections, "## "+labels.nonInline+"\n\n"+strings.Join(parts, "\n\n"))
+	}
+	var resolvedBody []string
+	for _, recheck := range d.Rechecks {
+		if recheck.Status == finding.RecheckResolved && commentIDs[recheck.ID] == 0 {
+			resolvedBody = append(resolvedBody, fmt.Sprintf("- **%s** (`%s`): %s", recheck.Title, recheck.Path, recheck.Note))
+		}
+	}
+	if len(resolvedBody) > 0 {
+		title := "Resolved"
+		if d.Language == "zh" {
+			title = "已解决"
+		}
+		sections = append(sections, "## "+title+"\n\n"+strings.Join(resolvedBody, "\n"))
 	}
 	if len(d.IncompleteDirections) > 0 {
 		var incomplete strings.Builder
@@ -188,8 +207,8 @@ func skipReason(f finding.Finding, drop map[string]bool) string {
 	return "not postable"
 }
 
-func DraftPreview(d store.Draft, drop map[string]bool) string {
-	body, comments, posted, skipped := GitHubReview(d, drop)
+func DraftPreview(d store.Draft, drop map[string]bool, commentIDs map[string]int64) string {
+	body, comments, posted, skipped := GitHubReview(d, drop, commentIDs)
 	var b strings.Builder
 	fmt.Fprintf(&b, "Target: %s/%s#%d (head %s)\n", d.Owner, d.Repo, d.Number, shortSHA(d.HeadSHA))
 	if d.HTMLURL != "" {
@@ -213,6 +232,19 @@ func DraftPreview(d store.Draft, drop map[string]bool) string {
 			b.WriteByte('\n')
 		}
 	}
+	if len(d.Rechecks) > 0 {
+		b.WriteString("\nThread replies:\n")
+		anyReplies := false
+		for _, recheck := range d.Rechecks {
+			if recheck.Status == finding.RecheckResolved && commentIDs[recheck.ID] != 0 {
+				fmt.Fprintf(&b, "- %s: %s\n", recheck.ID, recheck.Title)
+				anyReplies = true
+			}
+		}
+		if !anyReplies {
+			b.WriteString("(none)\n")
+		}
+	}
 	b.WriteString("\nNot posted:\n")
 	if len(skipped) == 0 {
 		b.WriteString("(none)\n")
@@ -222,4 +254,50 @@ func DraftPreview(d store.Draft, drop map[string]bool) string {
 		}
 	}
 	return b.String()
+}
+
+func ParseFindingMetadata(body string) (string, bool) {
+	line, _, _ := strings.Cut(body, "\n")
+	line = strings.TrimSpace(line)
+	if !strings.HasPrefix(line, "<!-- margo ") || !strings.HasSuffix(line, " -->") {
+		return "", false
+	}
+	payload := strings.TrimSuffix(strings.TrimPrefix(line, "<!-- margo "), " -->")
+	var meta struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal([]byte(payload), &meta); err != nil || meta.ID == "" {
+		return "", false
+	}
+	return meta.ID, true
+}
+
+func IsResolvedReply(body string) bool {
+	line, _, _ := strings.Cut(body, "\n")
+	line = strings.TrimSpace(line)
+	if !strings.HasPrefix(line, "<!-- margo ") || !strings.HasSuffix(line, " -->") {
+		return false
+	}
+	payload := strings.TrimSuffix(strings.TrimPrefix(line, "<!-- margo "), " -->")
+	var meta struct {
+		Resolved *string `json:"resolved"`
+	}
+	if err := json.Unmarshal([]byte(payload), &meta); err != nil {
+		return false
+	}
+	return meta.Resolved != nil
+}
+
+func ResolvedReply(language, findingID, headSHA, note string) string {
+	data, _ := json.Marshal(struct {
+		Resolved string `json:"resolved"`
+	}{Resolved: findingID})
+	sentence := "Resolved in `" + shortSHA(headSHA) + "`."
+	if language == "zh" {
+		sentence = "已在 `" + shortSHA(headSHA) + "` 解决。"
+	}
+	if note != "" {
+		sentence += " " + note
+	}
+	return "<!-- margo " + string(data) + " -->\n" + sentence
 }

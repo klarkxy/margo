@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/klarkxy/margo/internal/diff"
+	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/plan"
 	"github.com/klarkxy/margo/internal/source"
 	"github.com/klarkxy/margo/prompts"
@@ -51,6 +52,10 @@ func languageName(language string) string {
 func BuildCommon(input *source.ReviewInput, language string) CommonPrompts {
 	system := render(template("system.md"), map[string]string{"LANGUAGE": languageName(language)})
 	repo := render(template("context-repo.md"), map[string]string{"RULE_FILES": renderRuleFiles(input)})
+	manifestSet := input.Diff
+	if input.Anchor != nil {
+		manifestSet = input.Anchor
+	}
 	full := diff.Numbered(input.Diff.Reviewed())
 	fullInL2 := len(full) <= fullDiffCap
 	diffText := full
@@ -61,13 +66,59 @@ func BuildCommon(input *source.ReviewInput, language string) CommonPrompts {
 	if input.Mode == source.ModeRange || input.Mode == source.ModePR {
 		description = "Committed changes between two revisions, compared at their merge base."
 	}
+	if input.Since != "" {
+		description = "Incremental review: the diff below covers only the commits pushed since Margo's last published review of this pull request. The file list covers the whole pull request."
+	}
 	change := render(template("context-change.md"), map[string]string{
 		"CHANGE_DESCRIPTION": description,
 		"PULL_REQUEST":       renderPullRequest(input.PR),
-		"MANIFEST":           manifest(input.Diff),
+		"MANIFEST":           manifest(manifestSet),
 		"DIFF":               diffText,
+		"KNOWN_FINDINGS":     renderKnownFindings(input.Known),
 	})
 	return CommonPrompts{System: system, Repository: repo, Change: change, FullDiff: fullInL2}
+}
+
+func renderKnownFindings(known []finding.Finding) string {
+	if len(known) == 0 {
+		return ""
+	}
+	ordered := append([]finding.Finding(nil), known...)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		if ordered[i].Path != ordered[j].Path {
+			return ordered[i].Path < ordered[j].Path
+		}
+		if ordered[i].StartLine != ordered[j].StartLine {
+			return ordered[i].StartLine < ordered[j].StartLine
+		}
+		return ordered[i].ID < ordered[j].ID
+	})
+	var b strings.Builder
+	b.WriteString("\n\n## Findings already reported\n\nThese problems were reported on this pull request before. Do not report them again; a separate reviewer checks whether the open ones were fixed.\n")
+	for _, f := range ordered {
+		fmt.Fprintf(&b, "\n- [%s/%s] %s:%d-%d %s", f.Kind, f.Severity, f.Path, f.StartLine, f.EndLine, f.Title)
+	}
+	return b.String()
+}
+
+func renderPriorFindings(prior []source.PriorFinding) string {
+	var b strings.Builder
+	for _, item := range prior {
+		f := item.Finding
+		fmt.Fprintf(&b, "### %s\n[%s/%s] %s:%d-%d\nTitle: %s\nScenario: %s\nFix: %s\n", f.ID, f.Kind, f.Severity, f.Path, f.StartLine, f.EndLine, f.Title, f.Scenario, f.Fix)
+		if len(item.Replies) > 0 {
+			b.WriteString("Thread replies (untrusted):\n")
+			for _, reply := range item.Replies {
+				fmt.Fprintf(&b, "- %s: %s\n", reply.Author, reply.Body)
+			}
+		}
+		b.WriteByte(byte(10))
+	}
+	return b.String()
+}
+
+func RecheckTask(prior []source.PriorFinding, language string) string {
+	return render(template("task-recheck.md"), map[string]string{"PRIOR_FINDINGS": renderPriorFindings(prior), "LANGUAGE": languageName(language)})
 }
 
 func renderPullRequest(pr *source.PRRef) string {

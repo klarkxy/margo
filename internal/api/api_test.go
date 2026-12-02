@@ -117,7 +117,7 @@ func TestEnqueueAndClientError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := client.EnqueueJob(context.Background(), "bad", "", "", "", ""); err == nil {
+	if _, err := client.EnqueueJob(context.Background(), "bad", "", "", "", "", false); err == nil {
 		t.Fatal("client accepted invalid")
 	} else {
 		var apiErr *Error

@@ -1,0 +1,113 @@
+package store
+
+import (
+	"database/sql"
+	"encoding/json"
+	"strings"
+	"time"
+
+	"github.com/klarkxy/margo/internal/finding"
+)
+
+const (
+	PRFindingOpen      = "open"
+	PRFindingResolved  = "resolved"
+	PRFindingUnclear   = "unclear"
+	PRFindingDismissed = "dismissed"
+)
+
+type PRFinding struct {
+	Repo            string          `json:"repo"`
+	Number          int             `json:"number"`
+	Finding         finding.Finding `json:"finding"`
+	Status          string          `json:"status"`
+	CommentID       int64           `json:"comment_id,omitempty"`
+	PostedDraftID   string          `json:"posted_draft_id,omitempty"`
+	LastCheckedHead string          `json:"last_checked_head,omitempty"`
+}
+
+func scanPRFinding(row interface{ Scan(dest ...any) error }) (PRFinding, error) {
+	var out PRFinding
+	var data, status, draft, head sql.NullString
+	var comment sql.NullInt64
+	err := row.Scan(&out.Repo, &out.Number, &out.Finding.ID, &data, &status, &comment, &draft, &head)
+	if err != nil {
+		return PRFinding{}, err
+	}
+	if err := json.Unmarshal([]byte(nullStringValue(data)), &out.Finding); err != nil {
+		return PRFinding{}, err
+	}
+	out.Status = nullStringValue(status)
+	out.CommentID = comment.Int64
+	out.PostedDraftID = nullStringValue(draft)
+	out.LastCheckedHead = nullStringValue(head)
+	return out, nil
+}
+
+func (db *DB) PRFindings(repo string, number int) ([]PRFinding, error) {
+	rows, err := db.sql.Query(`SELECT repo, number, finding_id, finding, status, comment_id, posted_draft_id, last_checked_head FROM pr_findings WHERE repo = ? AND number = ? ORDER BY finding_id`, strings.ToLower(repo), number)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []PRFinding{}
+	for rows.Next() {
+		row, err := scanPRFinding(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, row)
+	}
+	return out, rows.Err()
+}
+
+// UpsertPRFindings inserts or replaces finding records; comment_id is always overwritten.
+func (db *DB) UpsertPRFindings(entries []PRFinding) error {
+	tx, err := db.sql.Begin()
+	if err != nil {
+		return err
+	}
+	now := time.Now().UnixMilli()
+	for _, entry := range entries {
+		data, err := json.Marshal(entry.Finding)
+		if err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+		_, err = tx.Exec(`INSERT INTO pr_findings(repo, number, finding_id, finding, status, comment_id, posted_draft_id, last_checked_head, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(repo, number, finding_id) DO UPDATE SET finding=excluded.finding, status=excluded.status,
+			comment_id=excluded.comment_id,
+			posted_draft_id=excluded.posted_draft_id, last_checked_head=excluded.last_checked_head, updated_at=excluded.updated_at`,
+			strings.ToLower(entry.Repo), entry.Number, entry.Finding.ID, string(data), entry.Status, entry.CommentID, entry.PostedDraftID, entry.LastCheckedHead, now)
+		if err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (db *DB) SetPRFindingStatus(repo string, number int, findingID, status, head string) error {
+	_, err := db.sql.Exec(`UPDATE pr_findings SET status = ?, last_checked_head = ?, updated_at = ? WHERE repo = ? AND number = ? AND finding_id = ?`, status, head, time.Now().UnixMilli(), strings.ToLower(repo), number, findingID)
+	return err
+}
+
+func (db *DB) LatestPostedDraft(owner, repo string, number int) (Draft, bool, error) {
+	drafts, err := db.ListDrafts()
+	if err != nil {
+		return Draft{}, false, err
+	}
+	var best Draft
+	found := false
+	for _, draft := range drafts {
+		if !strings.EqualFold(draft.Owner, owner) || !strings.EqualFold(draft.Repo, repo) || draft.Number != number || draft.Status != DraftPosted || draft.Posted == nil {
+			continue
+		}
+		if !found || draft.Posted.PostedAt.After(best.Posted.PostedAt) {
+			best = draft
+			found = true
+		}
+	}
+	return best, found, nil
+}

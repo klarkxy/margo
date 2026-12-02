@@ -114,7 +114,7 @@ func scanJob(row interface{ Scan(dest ...any) error }) (Job, error) {
 	return job, nil
 }
 
-func (db *DB) StartDirectJob(repo string, number int) (int64, error) {
+func (db *DB) StartDirectJob(repo string, number int, request string) (int64, error) {
 	now := time.Now().UnixMilli()
 	repo = strings.ToLower(repo)
 	tx, err := db.sql.Begin()
@@ -135,8 +135,8 @@ func (db *DB) StartDirectJob(repo string, number int) (int64, error) {
 		repo, number, JobKindDirect, JobStatusRunning); err != nil {
 		return 0, err
 	}
-	result, err := tx.Exec(`INSERT INTO jobs(kind, repo, number, status, pid, heartbeat_at, created_at, started_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		JobKindDirect, repo, number, JobStatusRunning, os.Getpid(), now, now, now)
+	result, err := tx.Exec(`INSERT INTO jobs(kind, repo, number, status, pid, heartbeat_at, created_at, started_at, request) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		JobKindDirect, repo, number, JobStatusRunning, os.Getpid(), now, now, now, request)
 	if err != nil {
 		return 0, err
 	}

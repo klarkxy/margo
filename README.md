@@ -93,6 +93,7 @@ Create a local draft for an open pull request:
 
 ```sh
 margo pr owner/repo#123 --model klarkxy/deepseek-v4.1-flash
+margo pr owner/repo#123 --full
 ```
 
 The argument can also be a pull request URL. Margo finds the local clone by first looking for a `repos` entry in `os.UserConfigDir()/margo/config.json` whose `name` is `owner/repo` (case-insensitive):
@@ -106,6 +107,8 @@ The argument can also be a pull request URL. Margo finds the local clone by firs
 ```
 
 If there is no matching entry, Margo uses the current directory when one of its git remotes points at that GitHub repository. The command fetches `refs/pull/<number>/head` into `refs/margo/pull/<number>/head`, reviews the merge-base range in a temporary worktree, and saves a draft in the SQLite database `os.UserCacheDir()/margo/state/margo.db`. It never posts the review directly. Drafts from older versions in `drafts/*.json` are imported on first use and moved to `drafts.migrated/`. Saving a new draft marks older unposted drafts of the same pull request `stale`.
+
+After a review is posted, later `margo pr` runs for the same pull request are incremental when the new head is a linear descendant of the previously reviewed head: reviewers see only the new commits, while the file list and line anchoring still cover the whole pull request. Previously published findings are not reported again; Margo rechecks the open ones and replies in the original thread when they are fixed. Force pushes, merge commits, a changed merge base, or `--full` force a complete review. Draft JSON output includes `since` and `rechecks` when incremental information is present.
 
 Each `margo pr` run is recorded as a job; `Job: <id>` is printed to stderr. With `--json`, stdout carries `draft_id`, `job_id`, `findings`, and the same `metadata` as `margo review --json`.
 

@@ -22,7 +22,6 @@ import (
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/runner"
-	"github.com/klarkxy/margo/internal/sink"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -116,6 +115,7 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 			Effort  string `json:"effort"`
 			Plan    string `json:"plan"`
 			Timeout string `json:"timeout"`
+			Full    bool   `json:"full"`
 		}
 		if !decode(w, r, &body) {
 			return
@@ -130,12 +130,12 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 			writeError(w, err)
 			return
 		}
-		req := runner.PRRequest{Owner: owner, Repo: repo, Number: number, Model: body.Model, Effort: body.Effort, Plan: body.Plan, Timeout: body.Timeout}
+		req := runner.PRRequest{Owner: owner, Repo: repo, Number: number, Model: body.Model, Effort: body.Effort, Plan: body.Plan, Timeout: body.Timeout, Full: body.Full}
 		if err := runner.ValidatePRRequest(config, req); err != nil {
 			writeError(w, err)
 			return
 		}
-		request, _ := json.Marshal(map[string]string{"model": body.Model, "effort": body.Effort, "plan": body.Plan, "timeout": body.Timeout})
+		request, _ := json.Marshal(map[string]any{"model": body.Model, "effort": body.Effort, "plan": body.Plan, "timeout": body.Timeout, "full": body.Full})
 		id, err := db.EnqueueJob(store.JobKindQueued, owner+"/"+repo, number, "", string(request))
 		if err != nil {
 			writeError(w, err)
@@ -185,7 +185,7 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 			writeError(w, err)
 			return
 		}
-		writeJSON(w, 200, map[string]any{"draft": draft, "preview": sink.DraftPreview(draft, nil)})
+		writeJSON(w, 200, map[string]any{"draft": draft, "preview": runner.PreviewDraft(db, draft, nil)})
 	})
 	h.mux.HandleFunc("POST /api/drafts/{id}/post", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
@@ -424,11 +424,11 @@ func (c *Client) Status(ctx context.Context) (map[string]any, error) {
 	return out, c.do(ctx, "GET", "/api/status", nil, &out)
 }
 
-func (c *Client) EnqueueJob(ctx context.Context, pr, model, effort, plan, timeout string) (int64, error) {
+func (c *Client) EnqueueJob(ctx context.Context, pr, model, effort, plan, timeout string, full bool) (int64, error) {
 	var out struct {
 		JobID int64 `json:"job_id"`
 	}
-	err := c.do(ctx, "POST", "/api/jobs", map[string]string{"pr": pr, "model": model, "effort": effort, "plan": plan, "timeout": timeout}, &out)
+	err := c.do(ctx, "POST", "/api/jobs", map[string]any{"pr": pr, "model": model, "effort": effort, "plan": plan, "timeout": timeout, "full": full}, &out)
 	return out.JobID, err
 }
 

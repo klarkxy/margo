@@ -87,7 +87,7 @@ func githubDraft(language string) store.Draft {
 
 func TestGitHubReviewChineseLabelsAndCommentFields(t *testing.T) {
 	d := githubDraft("zh")
-	body, comments, posted, skipped := GitHubReview(d, map[string]bool{"fdropped": true})
+	body, comments, posted, skipped := GitHubReview(d, map[string]bool{"fdropped": true}, nil)
 	if len(posted) != 3 || len(skipped) != 2 {
 		t.Fatalf("posted=%d skipped=%d", len(posted), len(skipped))
 	}
@@ -116,7 +116,7 @@ func TestGitHubReviewChineseLabelsAndCommentFields(t *testing.T) {
 	}
 	for _, part := range []string{
 		`<!-- margo {"head":"abcdef1234567890"} -->`,
-		"Margo 审查 abcdef1：3 条意见，其中 2 条为行内评论。",
+		"Margo 审查 abcdef1：3 条意见，其中 2 条为行内评论；0 条已解决。",
 		"## 未能挂到改动行上的意见",
 		`<!-- margo {"id":"fbody","kind":"bug"} -->`,
 		"## 未审查的文件",
@@ -134,9 +134,9 @@ func TestGitHubReviewChineseLabelsAndCommentFields(t *testing.T) {
 func TestGitHubReviewEnglishLabels(t *testing.T) {
 	d := githubDraft("en")
 	d.Excluded = nil
-	body, _, _, _ := GitHubReview(d, nil)
+	body, _, _, _ := GitHubReview(d, nil, nil)
 	for _, part := range []string{
-		"Margo review of abcdef1: 4 findings, 3 inline comments.",
+		"Margo review of abcdef1: 4 findings, 3 inline comments; 0 resolved.",
 		"## Findings not attachable to changed lines",
 	} {
 		if !strings.Contains(body, part) {
@@ -146,11 +146,11 @@ func TestGitHubReviewEnglishLabels(t *testing.T) {
 	if strings.Contains(body, "Files not reviewed") {
 		t.Fatalf("empty exclusion list rendered:\n%s", body)
 	}
-	body, _, _, skipped := GitHubReview(d, map[string]bool{"fdropped": true})
+	body, _, _, skipped := GitHubReview(d, map[string]bool{"fdropped": true}, nil)
 	if len(skipped) != 2 {
 		t.Fatalf("skipped=%d", len(skipped))
 	}
-	if !strings.Contains(body, "Margo review of abcdef1: 3 findings, 2 inline comments.") {
+	if !strings.Contains(body, "Margo review of abcdef1: 3 findings, 2 inline comments; 0 resolved.") {
 		t.Fatalf("summary did not count only posted findings:\n%s", body)
 	}
 }
@@ -158,8 +158,8 @@ func TestGitHubReviewEnglishLabels(t *testing.T) {
 func TestDraftPreviewContainsExactBodyCommentsAndSkipped(t *testing.T) {
 	d := githubDraft("zh")
 	drop := map[string]bool{"fdropped": true}
-	body, _, _, _ := GitHubReview(d, drop)
-	preview := DraftPreview(d, drop)
+	body, _, _, _ := GitHubReview(d, drop, nil)
+	preview := DraftPreview(d, drop, nil)
 	for _, part := range []string{
 		"Target: owner/repo#7 (head abcdef1)",
 		"URL: https://github.com/owner/repo/pull/7",
@@ -193,11 +193,45 @@ func TestGitHubReviewIncompleteDirectionsLabels(t *testing.T) {
 	} {
 		d := githubDraft(tc.language)
 		d.IncompleteDirections = []string{"1. data flow", "2. error paths"}
-		body, _, _, _ := GitHubReview(d, nil)
+		body, _, _, _ := GitHubReview(d, nil, nil)
 		for _, part := range []string{tc.heading, "- 1. data flow", "- 2. error paths"} {
 			if !strings.Contains(body, part) {
 				t.Errorf("%s body missing %q:\n%s", tc.language, part, body)
 			}
 		}
+	}
+}
+
+func TestResolvedSinkHelpers(t *testing.T) {
+	draft := store.Draft{Language: "en", HeadSHA: "1234567890", Rechecks: []finding.Recheck{{ID: "r1", Status: finding.RecheckResolved, Title: "Fixed bug", Path: "a.go", Note: "now guarded"}}}
+	body, comments, _, _ := GitHubReview(draft, nil, nil)
+	if len(comments) != 0 || !strings.Contains(body, "## Resolved") || !strings.Contains(body, "Fixed bug") || !strings.Contains(body, "1 resolved") {
+		t.Fatalf("body %q comments %#v", body, comments)
+	}
+	body, _, _, _ = GitHubReview(draft, nil, map[string]int64{"r1": 42})
+	if strings.Contains(body, "## Resolved") {
+		t.Fatal("thread reply duplicated in body")
+	}
+	id, ok := ParseFindingMetadata("<!-- margo {\"id\":\"f1\",\"kind\":\"bug\"} -->\nbody")
+	if !ok || id != "f1" {
+		t.Fatalf("metadata %q %v", id, ok)
+	}
+	reply := ResolvedReply("en", "f1", "1234567890", "note")
+	if !strings.HasPrefix(reply, "<!-- margo {\"resolved\":\"f1\"} -->") || !strings.Contains(reply, "1234567") || !strings.Contains(reply, "note") {
+		t.Fatalf("reply %q", reply)
+	}
+}
+
+func TestIsResolvedReply(t *testing.T) {
+	if !IsResolvedReply(ResolvedReply("en", "f1", "1234567890", "note")) {
+		t.Fatal("resolved reply not recognized")
+	}
+	if IsResolvedReply(`<!-- margo human note
+looks machine-ish`) {
+		t.Fatal("human prefix treated as resolved reply")
+	}
+	if IsResolvedReply(`<!-- margo {"id":"f1"} -->
+finding`) {
+		t.Fatal("finding metadata treated as resolved reply")
 	}
 }

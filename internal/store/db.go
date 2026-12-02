@@ -15,7 +15,7 @@ import (
 	sqlite3 "modernc.org/sqlite/lib"
 )
 
-const SchemaVersion = 3
+const SchemaVersion = 4
 
 var ErrSchemaTooNew = errors.New("database schema is too new")
 
@@ -85,6 +85,7 @@ var migrations = []func(*sql.Tx) error{
 	migrateV1,
 	migrateV2,
 	migrateV3,
+	migrateV4,
 }
 
 func schemaVersionTx(tx *sql.Tx) (int, error) {
@@ -257,6 +258,22 @@ func migrateV3(tx *sql.Tx) error {
 		}
 	}
 	return nil
+}
+
+func migrateV4(tx *sql.Tx) error {
+	_, err := tx.Exec(`CREATE TABLE pr_findings(
+		repo TEXT NOT NULL,
+		number INTEGER NOT NULL,
+		finding_id TEXT NOT NULL,
+		finding TEXT NOT NULL,
+		status TEXT NOT NULL,
+		comment_id INTEGER,
+		posted_draft_id TEXT,
+		last_checked_head TEXT,
+		updated_at INTEGER NOT NULL,
+		PRIMARY KEY(repo, number, finding_id)
+	)`)
+	return err
 }
 
 var renameDir = os.Rename

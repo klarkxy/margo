@@ -64,6 +64,7 @@ type Result struct {
 	LogDir               string
 	Duration             time.Duration
 	IncompleteDirections []string
+	Rechecks             []finding.Recheck
 }
 
 type reviewerOutcome struct {
@@ -126,7 +127,24 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		usageByAgent[name] = u
 		usageMu.Unlock()
 	}
-	result := Result{LogDir: artifacts.Dir, Excluded: sink.ExcludedFiles(opts.Input.Diff)}
+	excludedSet := opts.Input.Diff
+	if opts.Input.Anchor != nil {
+		excludedSet = opts.Input.Anchor
+	}
+	result := Result{LogDir: artifacts.Dir, Excluded: sink.ExcludedFiles(excludedSet)}
+	recheckCh := make(chan recheckOutcome, 1)
+	recheckStarted := false
+	recheckCtx, cancelRecheck := context.WithCancel(ctx)
+	defer cancelRecheck()
+	startRecheck := func(history []llm.Message) {
+		if len(opts.Input.Prior) == 0 || recheckStarted {
+			return
+		}
+		recheckStarted = true
+		go func() {
+			recheckCh <- runRecheck(recheckCtx, opts, common, toolset, artifacts, addUsage, history, progress)
+		}()
+	}
 	var finalizeOnce sync.Once
 	finalize := func() {
 		finalizeOnce.Do(func() {
@@ -145,7 +163,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		})
 	}
 	defer finalize()
-	if len(groups) == 0 {
+	if len(groups) == 0 && len(opts.Input.Prior) == 0 {
 		empty := []finding.Finding{}
 		_ = artifacts.WriteJSON("candidates.json", []finding.Candidate{})
 		_ = artifacts.WriteJSON("findings.json", empty)
@@ -157,7 +175,9 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	var reviewerFailures []Failure
 	var reviewerAgents []AgentReport
 	fallbackToGroups := opts.Plan != "survey" || !common.FullDiff
-	if !fallbackToGroups {
+	if len(groups) == 0 {
+		startRecheck(nil)
+	} else if !fallbackToGroups {
 		progress("survey")
 		surveyRes, surveyReport, err := runSurvey(ctx, opts, common, toolset, artifacts, addUsage)
 		result.Agents = append(result.Agents, surveyReport)
@@ -165,6 +185,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 			result.Failures = append(result.Failures, Failure{Agent: "survey", Error: err.Error()})
 			fallbackToGroups = true
 		} else {
+			startRecheck(surveyRes.Messages)
 			progress("plan")
 			directions, plannerReport, err := runPlanner(ctx, opts, common, surveyRes, toolset, artifacts, addUsage)
 			result.Agents = append(result.Agents, plannerReport)
@@ -176,8 +197,8 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 			}
 		}
 	}
-	if fallbackToGroups {
-		reviewers, reviewerFailures, reviewerAgents, err = runReviewers(ctx, opts, common, groups, toolset, artifacts, addUsage, progress)
+	if fallbackToGroups && len(groups) > 0 {
+		reviewers, reviewerFailures, reviewerAgents, err = runReviewers(ctx, opts, common, groups, toolset, artifacts, addUsage, progress, func() { startRecheck(nil) })
 		for _, failure := range reviewerFailures {
 			for _, path := range failure.Files {
 				result.Excluded = append(result.Excluded, sink.ExcludedFile{Path: path, Reason: "agent failed"})
@@ -193,6 +214,17 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	result.Failures = append(result.Failures, reviewerFailures...)
 	result.Agents = append(result.Agents, reviewerAgents...)
 	if err != nil {
+		cancelRecheck()
+	}
+	if recheckStarted {
+		recheck := <-recheckCh
+		result.Rechecks = recheck.rechecks
+		result.Agents = append(result.Agents, recheck.report)
+		if recheck.failure != nil {
+			result.Failures = append(result.Failures, *recheck.failure)
+		}
+	}
+	if err != nil {
 		_ = artifacts.WriteJSON("failures.json", result.Failures)
 		_ = artifacts.WriteJSON("agents.json", result.Agents)
 		return result, err
@@ -201,6 +233,10 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		_ = artifacts.WriteJSON("failures.json", result.Failures)
 		_ = artifacts.WriteJSON("agents.json", result.Agents)
 		return result, ctx.Err()
+	}
+	anchorSet := opts.Input.Diff
+	if opts.Input.Anchor != nil {
+		anchorSet = opts.Input.Anchor
 	}
 	var candidates []finding.Candidate
 	nextID := 1
@@ -216,19 +252,125 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	var anchored []finding.Finding
 	for _, c := range candidates {
 		f := finding.CandidateToFinding(c)
-		finding.Anchor(&f, opts.Input.Diff)
+		finding.Anchor(&f, anchorSet)
 		anchored = append(anchored, f)
 	}
-	result.Findings = finding.Dedupe(anchored)
+	result.Findings = finding.FilterKnown(finding.Dedupe(anchored), opts.Input.Known)
+	uniquifyFindingIDs(result.Findings)
 	for i := range result.Findings {
-		finding.Anchor(&result.Findings[i], opts.Input.Diff)
+		finding.Anchor(&result.Findings[i], anchorSet)
 	}
 	result.Candidates = candidates
+	_ = artifacts.WriteJSON("rechecks.json", result.Rechecks)
 	_ = artifacts.WriteJSON("findings.json", result.Findings)
 	_ = artifacts.WriteJSON("failures.json", result.Failures)
 	_ = artifacts.WriteJSON("agents.json", result.Agents)
 	finalize()
 	return result, nil
+}
+
+func uniquifyFindingIDs(findings []finding.Finding) {
+	sink.SortFindings(findings)
+	used := map[string]bool{}
+	counts := map[string]int{}
+	for i := range findings {
+		base := findings[i].ID
+		counts[base]++
+		id := base
+		if counts[base] > 1 {
+			id = fmt.Sprintf("%s-%d", base, counts[base])
+		}
+		for used[id] {
+			counts[base]++
+			id = fmt.Sprintf("%s-%d", base, counts[base])
+		}
+		used[id] = true
+		findings[i].ID = id
+	}
+}
+
+type recheckOutcome struct {
+	rechecks []finding.Recheck
+	failure  *Failure
+	report   AgentReport
+}
+
+func decodeRechecks(raw json.RawMessage) []struct {
+	ID     string `json:"id"`
+	Status string `json:"status"`
+	Note   string `json:"note"`
+} {
+	var payload struct {
+		Rechecks []struct {
+			ID     string `json:"id"`
+			Status string `json:"status"`
+			Note   string `json:"note"`
+		} `json:"rechecks"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return nil
+	}
+	return payload.Rechecks
+}
+
+func runRecheck(ctx context.Context, opts Options, common CommonPrompts, toolset []agent.Tool, artifacts *Artifacts, addUsage func(string, llm.Usage), history []llm.Message, progress func(string)) recheckOutcome {
+	report := AgentReport{Name: "recheck", Kind: "recheck"}
+	out := recheckOutcome{report: report}
+	prior := opts.Input.Prior
+	finish := func(err error) {
+		for _, item := range prior {
+			f := item.Finding
+			out.rechecks = append(out.rechecks, finding.Recheck{ID: f.ID, Status: finding.RecheckUnclear, Kind: f.Kind, Title: f.Title, Path: f.Path, StartLine: f.StartLine, EndLine: f.EndLine})
+		}
+		if err != nil {
+			out.failure = &Failure{Agent: "recheck", Error: err.Error()}
+			report.Failed = true
+			report.Stats.Failed = true
+			report.Error = err.Error()
+		}
+		out.report = report
+	}
+	progress("recheck")
+	logger, err := artifacts.Logger("recheck")
+	if err != nil {
+		finish(err)
+		return out
+	}
+	cfg := agent.RunConfig{Model: opts.Model, Effort: opts.Effort, System: common.System, Tools: toolset, Finish: jsonFinish(rechecksSchema(), logger), MaxTurns: 60, ContextWindow: opts.ContextWindow, IdleTimeout: opts.IdleTimeout, Logger: logger, History: history}
+	initial := initialParts(common, RecheckTask(prior, opts.Language))
+	if history != nil {
+		initial = []llm.Part{{Kind: llm.PartText, Text: RecheckTask(prior, opts.Language)}}
+	}
+	res, err := agent.Run(ctx, opts.Client, cfg, initial)
+	report.Stats = res.Stats
+	addUsage("recheck", res.Usage)
+	if err != nil {
+		finish(err)
+		return out
+	}
+	byID := map[string]finding.Recheck{}
+	for _, raw := range decodeRechecks(res.Raw) {
+		status := raw.Status
+		if status != finding.RecheckResolved && status != finding.RecheckOpen && status != finding.RecheckUnclear {
+			status = finding.RecheckUnclear
+		}
+		byID[raw.ID] = finding.Recheck{ID: raw.ID, Status: status, Note: raw.Note}
+	}
+	for _, item := range prior {
+		f := item.Finding
+		recheck, ok := byID[f.ID]
+		if !ok {
+			recheck = finding.Recheck{ID: f.ID, Status: finding.RecheckUnclear}
+		}
+		recheck.Kind = f.Kind
+		recheck.Title = f.Title
+		recheck.Path = f.Path
+		recheck.StartLine = f.StartLine
+		recheck.EndLine = f.EndLine
+		out.rechecks = append(out.rechecks, recheck)
+	}
+	out.report = report
+	return out
 }
 
 func initialParts(common CommonPrompts, task string) []llm.Part {
@@ -444,7 +586,7 @@ func runDirectionReviewers(ctx context.Context, opts Options, common CommonPromp
 	return outcomes, compactFailures, compactReports, nil
 }
 
-func runReviewers(ctx context.Context, opts Options, common CommonPrompts, groups []plan.Group, toolset []agent.Tool, artifacts *Artifacts, addUsage func(string, llm.Usage), progress func(string)) ([]reviewerOutcome, []Failure, []AgentReport, error) {
+func runReviewers(ctx context.Context, opts Options, common CommonPrompts, groups []plan.Group, toolset []agent.Tool, artifacts *Artifacts, addUsage func(string, llm.Usage), progress func(string), afterWarm func()) ([]reviewerOutcome, []Failure, []AgentReport, error) {
 	outcomes := make([]reviewerOutcome, len(groups))
 	failures := make([]Failure, len(groups))
 	errs := make([]error, len(groups))
@@ -522,6 +664,9 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 		warmOnce.Do(func() { close(warmDone) })
 	}()
 	<-warmDone
+	if afterWarm != nil {
+		afterWarm()
+	}
 	for i := 1; i < len(groups); i++ {
 		wg.Add(1)
 		go runOne(i, nil)

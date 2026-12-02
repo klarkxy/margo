@@ -68,3 +68,24 @@ func directionsSchema() json.RawMessage {
   }
 }`)
 }
+
+func rechecksSchema() json.RawMessage {
+	return json.RawMessage(`{
+  "type": "object",
+  "required": ["rechecks"],
+  "properties": {
+    "rechecks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "status"],
+        "properties": {
+          "id": { "type": "string" },
+          "status": { "enum": ["resolved", "open", "unclear"] },
+          "note": { "type": "string" }
+        }
+      }
+    }
+  }
+}`)
+}

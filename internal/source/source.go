@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/margo/internal/diff"
+	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/gitx"
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -52,15 +53,31 @@ type RuleFile struct {
 	Content string
 }
 
+type ThreadReply struct {
+	Author string
+	Body   string
+}
+
+type PriorFinding struct {
+	Finding finding.Finding
+	Replies []ThreadReply
+}
+
 type ReviewInput struct {
-	Mode    Mode
-	RepoDir string
-	MainDir string
-	Base    string
-	Head    string
-	Diff    *diff.Set
-	PR      *PRRef
-	Rules   []RuleFile
+	Mode       Mode
+	RepoDir    string
+	MainDir    string
+	Base       string
+	Head       string
+	Diff       *diff.Set
+	PR         *PRRef
+	Rules      []RuleFile
+	MergeBase  string
+	Prior      []PriorFinding
+	Known      []finding.Finding
+	Since      string
+	Anchor     *diff.Set
+	FullReason string
 }
 
 type Options struct {
@@ -70,11 +87,13 @@ type Options struct {
 }
 
 type PROptions struct {
-	RepoDir string
-	Remote  string
-	PR      *PRRef
-	HeadSHA string
-	BaseSHA string
+	RepoDir        string
+	Remote         string
+	PR             *PRRef
+	Since          string
+	SinceMergeBase string
+	HeadSHA        string
+	BaseSHA        string
 }
 
 const emptyTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
@@ -159,7 +178,7 @@ func prepareWorktree(ctx context.Context, dir string) (*ReviewInput, func(), err
 	if err != nil {
 		return nil, nil, err
 	}
-	return &ReviewInput{Mode: ModeWorktree, RepoDir: dir, MainDir: dir, Base: base, Diff: set, Rules: rules}, func() {}, nil
+	return &ReviewInput{Mode: ModeWorktree, RepoDir: dir, MainDir: dir, Base: base, MergeBase: base, Diff: set, Rules: rules}, func() {}, nil
 }
 
 func PreparePR(ctx context.Context, opts PROptions) (*ReviewInput, func(), error) {
@@ -205,7 +224,61 @@ func PreparePR(ctx context.Context, opts PROptions) (*ReviewInput, func(), error
 			return nil, nil, err
 		}
 	}
-	return prepareCommittedRange(ctx, abs, opts.BaseSHA, opts.HeadSHA, ModePR, opts.PR)
+	input, cleanup, err := prepareCommittedRange(ctx, abs, opts.BaseSHA, opts.HeadSHA, ModePR, opts.PR)
+	if err != nil || opts.Since == "" {
+		return input, cleanup, err
+	}
+	reason := ""
+	switch {
+	case strings.EqualFold(opts.Since, opts.HeadSHA):
+		reason = "no new commits since the last published review"
+	case !commitExists(ctx, abs, opts.Since):
+		if _, fetchErr := gitRun(ctx, abs, "fetch", "--no-tags", remote, opts.Since); fetchErr != nil || !commitExists(ctx, abs, opts.Since) {
+			reason = "last reviewed head is not available"
+		}
+	}
+	if reason == "" && opts.SinceMergeBase != "" && !strings.EqualFold(opts.SinceMergeBase, input.MergeBase) {
+		reason = "merge base changed since the last published review"
+	}
+	if reason == "" {
+		if _, err := gitRun(ctx, abs, "merge-base", "--is-ancestor", opts.Since, opts.HeadSHA); err != nil {
+			reason = "last reviewed head is not an ancestor (force push)"
+		}
+	}
+	if reason == "" {
+		merges, err := gitRun(ctx, abs, "rev-list", "--merges", opts.Since+".."+opts.HeadSHA)
+		if err != nil {
+			cleanup()
+			return nil, nil, err
+		}
+		if strings.TrimSpace(merges) != "" {
+			reason = "merge commits since the last published review"
+		}
+	}
+	if reason != "" {
+		input.FullReason = reason
+		return input, cleanup, nil
+	}
+	out, err := gitRun(ctx, abs, "diff", "--no-color", "--no-ext-diff", "--find-renames", "-U3", opts.Since, opts.HeadSHA)
+	if err != nil {
+		cleanup()
+		return nil, nil, err
+	}
+	set, err := diff.Parse([]byte(out))
+	if err != nil {
+		cleanup()
+		return nil, nil, err
+	}
+	set.Sort()
+	if err := applyExclusions(ctx, abs, set); err != nil {
+		cleanup()
+		return nil, nil, err
+	}
+	input.Anchor = input.Diff
+	input.Diff = set
+	input.Base = opts.Since
+	input.Since = opts.Since
+	return input, cleanup, nil
 }
 
 func commitExists(ctx context.Context, dir, sha string) bool {
@@ -292,7 +365,7 @@ func prepareCommittedRange(ctx context.Context, dir, baseSHA, headSHA string, mo
 		cleanup()
 		return nil, nil, err
 	}
-	input := &ReviewInput{Mode: mode, RepoDir: path, MainDir: dir, Base: mergeBase, Head: headSHA, Diff: set, Rules: rules}
+	input := &ReviewInput{Mode: mode, RepoDir: path, MainDir: dir, Base: mergeBase, MergeBase: mergeBase, Head: headSHA, Diff: set, Rules: rules}
 	if pr != nil {
 		prCopy := *pr
 		input.PR = &prCopy

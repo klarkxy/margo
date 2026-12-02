@@ -93,6 +93,7 @@ margo doctor [model]
 
 ```sh
 margo pr owner/repo#123 --model klarkxy/deepseek-v4.1-flash
+margo pr owner/repo#123 --full
 ```
 
 参数也可以是 pull request URL。Margo 先在 `os.UserConfigDir()/margo/config.json` 的 `repos` 中查找 `name` 等于 `owner/repo` 的条目（大小写不敏感）：
@@ -106,6 +107,8 @@ margo pr owner/repo#123 --model klarkxy/deepseek-v4.1-flash
 ```
 
 如果没有匹配条目，Margo 会检查当前目录的 git remotes；其中一个指向该 GitHub 仓库时，就把当前目录作为本地 clone。命令会把 `refs/pull/<number>/head` 拉取到 `refs/margo/pull/<number>/head`，在临时 worktree 中按 merge-base 区间审查，并把草稿保存到 SQLite 数据库 `os.UserCacheDir()/margo/state/margo.db`。它不会直接发布 review。旧版本存在 `drafts/*.json` 中的草稿会在首次使用时导入，并移动到 `drafts.migrated/`。保存新草稿时，同一 pull request 尚未发布的旧草稿会被标为 `stale`。
+
+某个 pull request 的审查发布后，之后对同一 PR 运行 `margo pr` 时，如果新 head 是上次已审查 head 的线性后代，Margo 会做增量复审：审查者只看到新增提交，但文件清单和行定位仍覆盖整个 PR。已发布过的发现不会重复报告；Margo 会复查尚未关闭的发现，并在确认修复后回复原讨论线程。force push、合并提交、merge-base 变化或传入 `--full` 时会强制完整复审。存在增量信息时，JSON 输出包含 `since` 和 `rechecks`。
 
 每次运行 `margo pr` 都会记录为一个任务，stderr 中打印 `Job: <id>`。加 `--json` 时，stdout 输出 `draft_id`、`job_id`、`findings`，以及与 `margo review --json` 相同的 `metadata`。
 
