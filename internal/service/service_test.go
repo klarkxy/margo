@@ -1,0 +1,510 @@
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/runner"
+	"github.com/klarkxy/margo/internal/store"
+)
+
+type fixture struct {
+	db     *store.DB
+	svc    *Service
+	now    *time.Time
+	pulls  atomic.Value
+	count  atomic.Int32
+	server *httptest.Server
+}
+
+func prJSON(number int, author, association, sha string, draft bool, reviewers ...string) string {
+	objs := make([]map[string]string, len(reviewers))
+	for i, reviewer := range reviewers {
+		objs[i] = map[string]string{"login": reviewer}
+	}
+	r, _ := json.Marshal(objs)
+	return fmt.Sprintf(`{"number":%d,"title":"t","state":"open","user":{"login":%q},"author_association":%q,"html_url":"u","head":{"sha":%q},"base":{"ref":"main"},"draft":%v,"requested_reviewers":%s,"updated_at":"2026-01-01T00:00:00Z"}`, number, author, association, sha, draft, r)
+}
+
+func newFixture(t *testing.T, who string) *fixture {
+	t.Helper()
+	cleanup := store.SetCacheDirForTest(t.TempDir())
+	t.Cleanup(cleanup)
+	db, err := store.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	f := &fixture{db: db}
+	f.pulls.Store("[]")
+	f.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.count.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/user":
+			fmt.Fprint(w, `{"login":"me"}`)
+		case "/repos/o/r/pulls":
+			fmt.Fprint(w, f.pulls.Load().(string))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(f.server.Close)
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	f.now = &now
+	cfg := store.Config{Model: "m", Repos: []store.RepoConfig{{Name: "o/r", Watch: true}}}
+	cfg.Watch.Who = who
+	client := &gh.Client{BaseURL: f.server.URL, Token: "t", HTTP: f.server.Client()}
+	f.svc = New(Options{DB: db, GitHub: client, Now: func() time.Time { return *f.now }, LoadConfig: func() (store.Config, error) { return cfg, nil }, Review: func(context.Context, runner.Deps, runner.PRRequest) (runner.PRResult, error) {
+		return runner.PRResult{}, nil
+	}, WorkerTick: time.Millisecond})
+	return f
+}
+
+func (f *fixture) advance(d time.Duration) { *f.now = f.now.Add(d) }
+func (f *fixture) poll(t *testing.T) {
+	t.Helper()
+	if err := f.svc.PollOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPollerTrackingEligibilityDebounce(t *testing.T) {
+	for _, tc := range []struct {
+		who, body         string
+		tracked, eligible bool
+	}{
+		{"mine", "[" + prJSON(1, "me", "OWNER", "aaa", false) + "]", true, true},
+		{"requested", "[" + prJSON(1, "other", "MEMBER", "aaa", false, "me") + "]", true, true},
+		{"all", "[" + prJSON(1, "other", "MEMBER", "aaa", false) + "]", true, true},
+		{"mine", "[" + prJSON(1, "other", "CONTRIBUTOR", "aaa", false) + "]", false, false},
+	} {
+		t.Run(tc.who+tc.body[:20], func(t *testing.T) {
+			f := newFixture(t, tc.who)
+			f.pulls.Store(tc.body)
+			f.poll(t)
+			pull, err := f.db.GetPull("o/r", 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if pull.Tracked != tc.tracked || pull.Eligible != tc.eligible {
+				t.Fatalf("pull %#v", pull)
+			}
+			jobs, _ := f.db.ListJobs(0)
+			if len(jobs) != 0 {
+				t.Fatalf("job before debounce %#v", jobs)
+			}
+			f.advance(4 * time.Minute)
+			f.poll(t)
+			jobs, _ = f.db.ListJobs(0)
+			want := 0
+			if tc.eligible {
+				want = 1
+			}
+			if len(jobs) != want {
+				t.Fatalf("jobs %#v", jobs)
+			}
+		})
+	}
+}
+
+func TestPollerStickyRequestedDraftAndClosed(t *testing.T) {
+	f := newFixture(t, "requested")
+	f.pulls.Store("[" + prJSON(1, "other", "MEMBER", "aaa", false, "me") + "," + prJSON(2, "other", "MEMBER", "bbb", true, "me") + "]")
+	f.poll(t)
+	f.advance(4 * time.Minute)
+	f.poll(t)
+	f.pulls.Store("[" + prJSON(1, "other", "MEMBER", "aaa", false) + "]")
+	f.poll(t)
+	pull, _ := f.db.GetPull("o/r", 1)
+	if !pull.Tracked {
+		t.Fatal("requested tracking not sticky")
+	}
+	jobs, _ := f.db.ListJobs(0)
+	if len(jobs) != 1 || jobs[0].Number != 1 {
+		t.Fatalf("draft or sticky jobs %#v", jobs)
+	}
+	draft := store.Draft{ID: "d1", Owner: "o", Repo: "r", Number: 1, HeadSHA: "aaa", Status: store.DraftOpen, CreatedAt: *f.now}
+	if err := f.db.SaveDraft(&draft); err != nil {
+		t.Fatal(err)
+	}
+	f.pulls.Store("[]")
+	f.poll(t)
+	pull, _ = f.db.GetPull("o/r", 1)
+	job, _ := f.db.GetJob(jobs[0].ID)
+	draft, _ = f.db.LoadDraft("d1")
+	if pull.State != "closed" || job.Status != store.JobStatusCanceled || draft.Status != store.DraftStale {
+		t.Fatalf("closed pull=%#v job=%#v draft=%s", pull, job, draft.Status)
+	}
+}
+
+func TestPollerNewHeadAndHandledHeads(t *testing.T) {
+	f := newFixture(t, "mine")
+	f.pulls.Store("[" + prJSON(1, "me", "OWNER", "aaa", false) + "]")
+	f.poll(t)
+	f.advance(4 * time.Minute)
+	f.poll(t)
+	jobs, _ := f.db.ListJobs(0)
+	if len(jobs) != 1 {
+		t.Fatalf("jobs %#v", jobs)
+	}
+	id := jobs[0].ID
+	f.pulls.Store("[" + prJSON(1, "me", "OWNER", "bbb", false) + "]")
+	f.poll(t)
+	job, _ := f.db.GetJob(id)
+	jobs, _ = f.db.ListJobs(0)
+	if len(jobs) != 1 || job.HeadSHA != "bbb" || job.NotBefore == nil || job.NotBefore.Sub(*f.now) != 3*time.Minute {
+		t.Fatalf("updated job %#v all %#v", job, jobs)
+	}
+	// Reusing an already-errored or discarded head is a regression risk and must not enqueue.
+	if err := f.db.FinishJob(id, store.JobStatusError, "x"); err != nil {
+		t.Fatal(err)
+	}
+	f.advance(4 * time.Minute)
+	f.poll(t)
+	jobs, _ = f.db.ListJobs(0)
+	if len(jobs) != 1 {
+		t.Fatalf("errored head reenqueued %#v", jobs)
+	}
+	// A newer head discards the old error and becomes eligible after debounce.
+	f.pulls.Store("[" + prJSON(1, "me", "OWNER", "ccc", false) + "]")
+	f.poll(t)
+	job, _ = f.db.GetJob(id)
+	if job.Status != store.JobStatusDiscarded {
+		t.Fatalf("old error %#v", job)
+	}
+	f.advance(4 * time.Minute)
+	f.poll(t)
+	jobs, _ = f.db.ListJobs(0)
+	if len(jobs) != 2 || jobs[0].HeadSHA != "ccc" || jobs[0].Status != store.JobStatusQueued {
+		t.Fatalf("new head jobs %#v", jobs)
+	}
+}
+
+func TestPollerBlocksDraftAndDirectHead(t *testing.T) {
+	f := newFixture(t, "mine")
+	direct, err := f.db.StartDirectJob("o/r", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.UpdateJob(direct, store.JobUpdate{HeadSHA: ptr("aaa")}); err != nil {
+		t.Fatal(err)
+	}
+	f.pulls.Store("[" + prJSON(1, "me", "OWNER", "aaa", false) + "]")
+	f.poll(t)
+	f.advance(4 * time.Minute)
+	f.poll(t)
+	jobs, _ := f.db.ListJobs(0)
+	if len(jobs) != 1 || jobs[0].Kind != store.JobKindDirect {
+		t.Fatalf("direct head jobs %#v", jobs)
+	}
+}
+
+func ptr(s string) *string { return &s }
+
+func waitFor(t *testing.T, f func() bool) {
+	t.Helper()
+	for i := 0; i < 200; i++ {
+		if f() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("condition not reached")
+}
+
+func TestWorkerPriorityLimitsTimeoutAndRetries(t *testing.T) {
+	f := newFixture(t, "mine")
+	now := *f.now
+	watch, _ := f.db.EnqueueJob(store.JobKindWatch, "o/r", 1, "a", "")
+	queued, _ := f.db.EnqueueJob(store.JobKindQueued, "o/r", 2, "b", "")
+	var calls atomic.Int32
+	f.svc.review = func(context.Context, runner.Deps, runner.PRRequest) (runner.PRResult, error) {
+		calls.Add(1)
+		return runner.PRResult{}, nil
+	}
+	if err := f.svc.WorkOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { return calls.Load() == 1 })
+	job, _ := f.db.GetJob(queued)
+	if job.Status != store.JobStatusDone {
+		t.Fatalf("priority job %#v", job)
+	}
+	watchJob, _ := f.db.GetJob(watch)
+	if watchJob.Status != store.JobStatusQueued {
+		t.Fatalf("max_jobs not respected %#v", watchJob)
+	}
+	// Limits block watch but explicit jobs still run.
+	if err := f.svc.WorkOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { j, _ := f.db.GetJob(watch); return j.Status == store.JobStatusDone })
+	for i := 0; i < 3; i++ {
+		if _, err := f.db.EnqueueJob(store.JobKindWatch, "o/r", 10+i, "x", ""); err != nil {
+			t.Fatal(err)
+		}
+		j, _, _ := f.db.ClaimNextJob(now, true)
+		_ = j
+	}
+	// Timeout is a permanent job error and is not retried.
+	cfg := store.Config{Model: "m"}
+	cfg.Watch.JobTimeout = "20ms"
+	f.svc.loadConfig = func() (store.Config, error) { return cfg, nil }
+	id, _ := f.db.EnqueueJob(store.JobKindQueued, "o/r", 5, "z", "")
+	f.svc.review = func(ctx context.Context, d runner.Deps, r runner.PRRequest) (runner.PRResult, error) {
+		<-ctx.Done()
+		return runner.PRResult{}, ctx.Err()
+	}
+	if err := f.svc.WorkOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { j, _ := f.db.GetJob(id); return j.Status == store.JobStatusError })
+	job, _ = f.db.GetJob(id)
+	if job.Attempts != 0 || len(job.Error) < 10 || job.Error[:3] != "job" {
+		t.Fatalf("timeout job %#v", job)
+	}
+}
+
+func TestWorkerTransientBackoff(t *testing.T) {
+	f := newFixture(t, "mine")
+	id, _ := f.db.EnqueueJob(store.JobKindQueued, "o/r", 1, "a", "")
+	f.svc.review = func(context.Context, runner.Deps, runner.PRRequest) (runner.PRResult, error) {
+		return runner.PRResult{}, &llm.HTTPError{StatusCode: 503}
+	}
+	for attempt, delay := range []time.Duration{time.Minute, 2 * time.Minute, 4 * time.Minute} {
+		if err := f.svc.WorkOnce(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, func() bool { j, _ := f.db.GetJob(id); return j.Status == store.JobStatusQueued })
+		job, _ := f.db.GetJob(id)
+		if job.Attempts != attempt+1 || job.NotBefore == nil || job.NotBefore.Sub(*f.now) != delay {
+			t.Fatalf("attempt %d job %#v", attempt, job)
+		}
+		*f.now = job.NotBefore.Add(time.Millisecond)
+	}
+	if err := f.svc.WorkOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { j, _ := f.db.GetJob(id); return j.Status == store.JobStatusError })
+}
+
+func TestTickTriggersDuePoll(t *testing.T) {
+	f := newFixture(t, "mine")
+	f.pulls.Store("[" + prJSON(1, "me", "OWNER", "aaa", false) + "]")
+	f.advance(3 * time.Minute)
+	f.svc.Tick(context.Background())
+	waitFor(t, func() bool { _, err := f.db.GetPull("o/r", 1); return err == nil })
+}
+
+func TestWorkerCancelRestartQueuedAndStop(t *testing.T) {
+	for _, kind := range []string{store.JobKindQueued, store.JobKindWatch} {
+		t.Run(kind, func(t *testing.T) {
+			f := newFixture(t, "mine")
+			id, _ := f.db.EnqueueJob(kind, "o/r", 1, "a", `{"model":"m"}`)
+			started := make(chan struct{})
+			f.svc.review = func(ctx context.Context, d runner.Deps, r runner.PRRequest) (runner.PRResult, error) {
+				close(started)
+				<-ctx.Done()
+				return runner.PRResult{}, ctx.Err()
+			}
+			if err := f.svc.WorkOnce(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			<-started
+			if err := f.db.RequestCancel("o/r", 1, store.CancelRestart); err != nil {
+				t.Fatal(err)
+			}
+			f.svc.Tick(context.Background())
+			if kind == store.JobKindQueued {
+				waitFor(t, func() bool { jobs, _ := f.db.ListJobs(0); return len(jobs) == 2 })
+			} else {
+				waitFor(t, func() bool { j, _ := f.db.GetJob(id); return j.Status == store.JobStatusCanceled })
+			}
+			jobs, _ := f.db.ListJobs(0)
+			if kind == store.JobKindQueued {
+				if len(jobs) != 2 || jobs[0].Status != store.JobStatusQueued || jobs[0].Request != `{"model":"m"}` {
+					t.Fatalf("jobs %#v", jobs)
+				}
+			} else if len(jobs) != 1 {
+				t.Fatalf("watch requeued %#v", jobs)
+			}
+		})
+	}
+	// CancelStop never requeues.
+	f := newFixture(t, "mine")
+	id, _ := f.db.EnqueueJob(store.JobKindQueued, "o/r", 1, "a", "")
+	started := make(chan struct{})
+	f.svc.review = func(ctx context.Context, d runner.Deps, r runner.PRRequest) (runner.PRResult, error) {
+		close(started)
+		<-ctx.Done()
+		return runner.PRResult{}, ctx.Err()
+	}
+	_ = f.svc.WorkOnce(context.Background())
+	<-started
+	_ = f.db.RequestCancel("o/r", 1, store.CancelStop)
+	f.svc.Tick(context.Background())
+	waitFor(t, func() bool { j, _ := f.db.GetJob(id); return j.Status == store.JobStatusCanceled })
+	jobs, _ := f.db.ListJobs(0)
+	if len(jobs) != 1 {
+		t.Fatalf("stop requeued %#v", jobs)
+	}
+}
+
+func TestWorkerWatchRestartPollsAgain(t *testing.T) {
+	f := newFixture(t, "mine")
+	f.pulls.Store("[" + prJSON(1, "me", "OWNER", "aaa", false) + "]")
+	f.poll(t)
+	f.advance(4 * time.Minute)
+	f.poll(t)
+	jobs, _ := f.db.ListJobs(0)
+	id := jobs[0].ID
+	started := make(chan struct{})
+	f.svc.review = func(ctx context.Context, d runner.Deps, r runner.PRRequest) (runner.PRResult, error) {
+		close(started)
+		<-ctx.Done()
+		return runner.PRResult{}, ctx.Err()
+	}
+	_ = f.svc.WorkOnce(context.Background())
+	<-started
+	f.pulls.Store("[" + prJSON(1, "me", "OWNER", "bbb", false) + "]")
+	f.poll(t)
+	if got := f.db.CancelRequested(id); got != store.CancelRestart {
+		t.Fatalf("cancel %d", got)
+	}
+	f.svc.Tick(context.Background())
+	waitFor(t, func() bool { j, _ := f.db.GetJob(id); return j.Status == store.JobStatusCanceled })
+	f.advance(4 * time.Minute)
+	f.poll(t)
+	jobs, _ = f.db.ListJobs(0)
+	if len(jobs) != 2 || jobs[0].HeadSHA != "bbb" || jobs[0].Status != store.JobStatusQueued {
+		t.Fatalf("jobs %#v", jobs)
+	}
+}
+
+func TestWorkerLimitsAndShutdownRecovery(t *testing.T) {
+	f := newFixture(t, "mine")
+	cfg := store.Config{Model: "m"}
+	cfg.Watch.Limits.PerHour = 1
+	cfg.Watch.Limits.PerDay = 20
+	f.svc.loadConfig = func() (store.Config, error) { return cfg, nil }
+	w1, _ := f.db.EnqueueJob(store.JobKindWatch, "o/r", 1, "a", "")
+	w2, _ := f.db.EnqueueJob(store.JobKindWatch, "o/r", 2, "a", "")
+	f.svc.review = func(context.Context, runner.Deps, runner.PRRequest) (runner.PRResult, error) {
+		return runner.PRResult{}, nil
+	}
+	_ = f.svc.WorkOnce(context.Background())
+	waitFor(t, func() bool { j, _ := f.db.GetJob(w1); return j.Status == store.JobStatusDone })
+	q, _ := f.db.EnqueueJob(store.JobKindQueued, "o/r", 3, "a", "")
+	_ = f.svc.WorkOnce(context.Background())
+	waitFor(t, func() bool { j, _ := f.db.GetJob(q); return j.Status == store.JobStatusDone })
+	_ = f.svc.WorkOnce(context.Background())
+	if j, _ := f.db.GetJob(w2); j.Status != store.JobStatusQueued {
+		t.Fatalf("limited watch %#v", j)
+	}
+	f.advance(time.Hour + time.Minute)
+	_ = f.svc.WorkOnce(context.Background())
+	waitFor(t, func() bool { j, _ := f.db.GetJob(w2); return j.Status == store.JobStatusDone })
+	// Shutdown requeues running work with attempts unchanged and cancel cleared.
+	id, _ := f.db.EnqueueJob(store.JobKindQueued, "o/r", 9, "a", "")
+	f.svc.review = func(ctx context.Context, d runner.Deps, r runner.PRRequest) (runner.PRResult, error) {
+		<-ctx.Done()
+		return runner.PRResult{}, ctx.Err()
+	}
+	parent, cancel := context.WithCancel(context.Background())
+	_ = f.svc.WorkOnce(parent)
+	waitFor(t, func() bool { j, _ := f.db.GetJob(id); return j.Status == store.JobStatusRunning })
+	cancel()
+	waitFor(t, func() bool { j, _ := f.db.GetJob(id); return j.Status == store.JobStatusQueued })
+	j, _ := f.db.GetJob(id)
+	if j.Attempts != 0 || j.CancelRequested != 0 {
+		t.Fatalf("requeued %#v", j)
+	}
+}
+
+func TestRunRecoversRunningServiceJobs(t *testing.T) {
+	f := newFixture(t, "mine")
+	id, _ := f.db.EnqueueJob(store.JobKindWatch, "o/r", 1, "a", "")
+	job, ok, err := f.db.ClaimNextJob(*f.now, true)
+	if err != nil || !ok || job.ID != id {
+		t.Fatalf("claim %v %v", ok, err)
+	}
+	f.svc.review = func(ctx context.Context, d runner.Deps, r runner.PRRequest) (runner.PRResult, error) {
+		<-ctx.Done()
+		return runner.PRResult{}, ctx.Err()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- f.svc.Run(ctx) }()
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	job, _ = f.db.GetJob(id)
+	if job.Status != store.JobStatusQueued {
+		t.Fatalf("recovered %#v", job)
+	}
+}
+
+func TestTransientJoinedReviewerFailure(t *testing.T) {
+	err := fmt.Errorf("every reviewer failed: %w", errors.Join(&llm.HTTPError{StatusCode: 503}))
+	if !transient(err) {
+		t.Fatal("joined 503 not transient")
+	}
+	if transient(fmt.Errorf("every reviewer failed: %w", errors.Join(errors.New("bad output")))) {
+		t.Fatal("plain joined error transient")
+	}
+}
+
+func TestWorkerPerDayLimit(t *testing.T) {
+	f := newFixture(t, "mine")
+	cfg := store.Config{Model: "m"}
+	cfg.Watch.Limits.PerHour = 99
+	cfg.Watch.Limits.PerDay = 1
+	f.svc.loadConfig = func() (store.Config, error) { return cfg, nil }
+	w1, _ := f.db.EnqueueJob(store.JobKindWatch, "o/r", 1, "a", "")
+	w2, _ := f.db.EnqueueJob(store.JobKindWatch, "o/r", 2, "a", "")
+	f.svc.review = func(context.Context, runner.Deps, runner.PRRequest) (runner.PRResult, error) {
+		return runner.PRResult{}, nil
+	}
+	_ = f.svc.WorkOnce(context.Background())
+	waitFor(t, func() bool { j, _ := f.db.GetJob(w1); return j.Status == store.JobStatusDone })
+	_ = f.svc.WorkOnce(context.Background())
+	if j, _ := f.db.GetJob(w2); j.Status != store.JobStatusQueued {
+		t.Fatalf("daily limited %#v", j)
+	}
+	f.advance(25 * time.Hour)
+	_ = f.svc.WorkOnce(context.Background())
+	waitFor(t, func() bool { j, _ := f.db.GetJob(w2); return j.Status == store.JobStatusDone })
+}
+
+func TestWorkerPassesRequestTimeout(t *testing.T) {
+	f := newFixture(t, "mine")
+	id, _ := f.db.EnqueueJob(store.JobKindQueued, "o/r", 1, "a", `{"timeout":"10m"}`)
+	seen := make(chan string, 1)
+	f.svc.review = func(ctx context.Context, d runner.Deps, r runner.PRRequest) (runner.PRResult, error) {
+		seen <- r.Timeout
+		return runner.PRResult{}, nil
+	}
+	if err := f.svc.WorkOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-seen:
+		if got != "10m" {
+			t.Fatalf("timeout %q", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("review not called")
+	}
+	waitFor(t, func() bool { j, _ := f.db.GetJob(id); return j.Status == store.JobStatusDone })
+}

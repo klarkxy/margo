@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"strconv"
 	"sync"
 	"syscall"
 	"time"
 
+	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/runner"
@@ -73,6 +75,7 @@ func runPR(args []string) int {
 	effortFlag := fs.String("effort", "", "reasoning effort")
 	planFlag := fs.String("plan", "", "planning mode: survey or groups")
 	timeoutFlag := fs.String("timeout", "", "whole review timeout")
+	queue := fs.Bool("queue", false, "queue review in margo serve")
 	if err := fs.Parse(interspersedFlagArgs(args, map[string]bool{"model": true, "effort": true, "plan": true, "timeout": true})); err != nil {
 		return 2
 	}
@@ -94,6 +97,37 @@ func runPR(args []string) int {
 	if err := runner.ValidatePRRequest(cfg, req); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return exitCode(err)
+	}
+	if *queue {
+		client, err := api.Discover()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "margo serve is not running; start it or run without --queue")
+			return 1
+		}
+		ctx := context.Background()
+		id, err := client.EnqueueJob(ctx, owner+"/"+repo+"#"+strconv.Itoa(number), *modelFlag, *effortFlag, *planFlag, *timeoutFlag)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			var apiErr *api.Error
+			if errors.As(err, &apiErr) {
+				switch apiErr.Status {
+				case 400:
+					return 2
+				case 409:
+					return 3
+				}
+			}
+			return 1
+		}
+		if *asJSON {
+			if err := writeJSON(map[string]int64{"job_id": id}); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return 1
+			}
+		} else {
+			fmt.Printf("Queued job %d\n", id)
+		}
+		return 0
 	}
 	db, err := store.Open()
 	if err != nil {

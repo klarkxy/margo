@@ -6,11 +6,15 @@ import (
 	"os"
 	"strconv"
 	"text/tabwriter"
+	"time"
 
 	"github.com/klarkxy/margo/internal/store"
 )
 
 func runJobs(args []string) int {
+	if len(args) > 0 && (args[0] == "wait" || args[0] == "retry" || args[0] == "discard") {
+		return runJobsAction(args[0], args[1:])
+	}
 	fs := flag.NewFlagSet("jobs", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	asJSON := fs.Bool("json", false, "write JSON")
@@ -106,4 +110,75 @@ func emptyDash(s string) string {
 		return "-"
 	}
 	return s
+}
+
+func jobTerminalExit(status string) (int, bool) {
+	switch status {
+	case store.JobStatusDone:
+		return 0, true
+	case store.JobStatusError:
+		return 1, true
+	case store.JobStatusCanceled, store.JobStatusDiscarded:
+		return 3, true
+	}
+	return 0, false
+}
+
+func runJobsAction(action string, args []string) int {
+	fs := flag.NewFlagSet("jobs "+action, flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	asJSON := fs.Bool("json", false, "write JSON")
+	if err := fs.Parse(interspersedFlagArgs(args, map[string]bool{})); err != nil {
+		return 2
+	}
+	if fs.NArg() != 1 {
+		fmt.Fprintf(os.Stderr, "usage: margo jobs %s <job ID> [--json]\n", action)
+		return 2
+	}
+	id, err := strconv.ParseInt(fs.Arg(0), 10, 64)
+	if err != nil || id <= 0 {
+		fmt.Fprintf(os.Stderr, "invalid job id %q\n", fs.Arg(0))
+		return 2
+	}
+	db, err := store.Open()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return exitCode(err)
+	}
+	defer db.Close()
+	switch action {
+	case "retry":
+		if err := db.RetryJob(id); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return exitCode(err)
+		}
+		fmt.Printf("Retried job %d\n", id)
+		return 0
+	case "discard":
+		if err := db.DiscardJob(id); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return exitCode(err)
+		}
+		fmt.Printf("Discarded job %d\n", id)
+		return 0
+	}
+	for {
+		job, err := db.GetJob(id)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return exitCode(err)
+		}
+		if code, terminal := jobTerminalExit(job.Status); terminal {
+			if *asJSON {
+				if err := writeJSON(job); err != nil {
+					fmt.Fprintln(os.Stderr, err)
+					return 1
+				}
+			} else {
+				fmt.Printf("Job %d %s\n", id, job.Status)
+			}
+			return code
+		}
+		time.Sleep(2 * time.Second)
+	}
 }

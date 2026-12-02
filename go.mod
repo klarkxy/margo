@@ -5,6 +5,7 @@ go 1.27
 toolchain go1.27.4
 
 require (
+	github.com/gofrs/flock v0.13.2
 	github.com/kaptinlin/jsonrepair v0.4.10
 	modernc.org/sqlite v1.63.0
 )

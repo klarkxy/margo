@@ -21,10 +21,11 @@ const (
 )
 
 var (
-	ErrDraftNotFound = errors.New("draft not found")
-	ErrDraftPosted   = errors.New("draft already posted")
-	ErrDraftNotOpen  = errors.New("draft is not open")
-	ErrDraftBusy     = errors.New("draft is being posted")
+	ErrInvalidDraftID = errors.New("invalid draft id")
+	ErrDraftNotFound  = errors.New("draft not found")
+	ErrDraftPosted    = errors.New("draft already posted")
+	ErrDraftNotOpen   = errors.New("draft is not open")
+	ErrDraftBusy      = errors.New("draft is being posted")
 )
 
 type DraftExcluded struct {
@@ -63,7 +64,7 @@ type Draft struct {
 
 func validDraftID(id string) error {
 	if id == "" || strings.ContainsAny(id, `/\`) || strings.Contains(id, "..") {
-		return fmt.Errorf("invalid draft id %q", id)
+		return fmt.Errorf("%w %q", ErrInvalidDraftID, id)
 	}
 	return nil
 }

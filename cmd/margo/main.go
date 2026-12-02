@@ -25,6 +25,8 @@ func run(args []string) int {
 		return runReview(args[1:])
 	case "pr":
 		return runPR(args[1:])
+	case "serve":
+		return runServe(args[1:])
 	case "drafts":
 		return runDrafts(args[1:])
 	case "post":
@@ -53,11 +55,15 @@ func run(args []string) int {
 func usage() {
 	fmt.Fprint(os.Stderr, `Usage:
   margo review [--base REV] [--head REV] [--json|--md] [-v] [--model ID] [--effort LEVEL] [--plan survey|groups] [--timeout DURATION]
-  margo pr <owner/repo#N | PR URL> [--json] [-v] [--model ID] [--effort LEVEL] [--plan survey|groups] [--timeout DURATION]
+  margo pr <owner/repo#N | PR URL> [--queue] [--json] [-v] [--model ID] [--effort LEVEL] [--plan survey|groups] [--timeout DURATION]
   margo drafts [draft ID] [--json]
   margo post <draft ID> [--drop finding-id[,finding-id...]] [--yes] [--json]
   margo discard <draft ID>
   margo jobs [job ID] [--json]
+  margo jobs wait <job ID> [--json]
+  margo jobs retry <job ID>
+  margo jobs discard <job ID>
+  margo serve
   margo models [--set ID] [--repo owner/repo|path]
   margo doctor [model]
 
@@ -69,10 +75,10 @@ func exitCode(err error) int {
 	if errors.Is(err, context.Canceled) {
 		return 3
 	}
-	if errors.Is(err, runner.ErrUsage) {
+	if errors.Is(err, runner.ErrUsage) || errors.Is(err, store.ErrInvalidDraftID) {
 		return 2
 	}
-	if errors.Is(err, runner.ErrRefused) || errors.Is(err, store.ErrDraftPosted) || errors.Is(err, store.ErrDraftBusy) || errors.Is(err, store.ErrDraftNotOpen) {
+	if errors.Is(err, runner.ErrRefused) || errors.Is(err, store.ErrJobNotRetryable) || errors.Is(err, store.ErrJobNotDiscardable) || errors.Is(err, store.ErrDraftPosted) || errors.Is(err, store.ErrDraftBusy) || errors.Is(err, store.ErrDraftNotOpen) {
 		return 3
 	}
 	return 1

@@ -115,6 +115,16 @@ List drafts or show one draft's exact posting preview, and list recorded jobs:
 margo drafts [--json]
 margo drafts <draft-id> [--json]
 margo jobs [job-id] [--json]
+margo jobs wait <job-id> [--json]
+margo jobs retry <job-id>
+margo jobs discard <job-id>
+```
+
+Run the local service to poll watched repositories and execute queued reviews. Queue a pull request instead of reviewing it in the foreground with `--queue`:
+
+```sh
+margo serve
+margo pr owner/repo#123 --queue [--json]
 ```
 
 Post a draft after checking the preview:

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -781,11 +782,15 @@ func IsTransient(err error) bool {
 	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
+	if errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
 	var apiErr *APIError
 	if errors.As(err, &apiErr) {
 		return apiErr.Transient()
 	}
-	return true
+	var netErr net.Error
+	return errors.As(err, &netErr)
 }
 
 func ParseRef(s string) (owner, repo string, number int, err error) {

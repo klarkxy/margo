@@ -82,3 +82,13 @@ func TestInterspersedFlagArgs(t *testing.T) {
 		}
 	}
 }
+
+func TestPRQueueWithoutService(t *testing.T) {
+	cleanup := store.SetCacheDirForTest(t.TempDir())
+	defer cleanup()
+	restoreConfig := store.SetConfigDirForTest(t.TempDir())
+	defer restoreConfig()
+	if code := run([]string{"pr", "owner/repo#1", "--queue", "--model", "m"}); code != 1 {
+		t.Fatalf("exit = %d", code)
+	}
+}

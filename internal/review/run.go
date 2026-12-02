@@ -3,6 +3,7 @@ package review
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -354,6 +355,7 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 func runDirectionReviewers(ctx context.Context, opts Options, common CommonPrompts, directions []Direction, survey agent.Result, toolset []agent.Tool, artifacts *Artifacts, addUsage func(string, llm.Usage), progress func(string)) ([]reviewerOutcome, []Failure, []AgentReport, error) {
 	outcomes := make([]reviewerOutcome, len(directions))
 	failures := make([]Failure, len(directions))
+	errs := make([]error, len(directions))
 	reports := make([]AgentReport, len(directions))
 	sem := make(chan struct{}, opts.Concurrency)
 	var wg sync.WaitGroup
@@ -385,6 +387,7 @@ func runDirectionReviewers(ctx context.Context, opts Options, common CommonPromp
 				reports[i].Stats.Failed = true
 				reports[i].Error = err.Error()
 				failures[i] = Failure{Agent: name, Group: k, Direction: directionLabel, Error: err.Error()}
+				errs[i] = err
 			}
 			logger, err := artifacts.Logger(name)
 			if err != nil {
@@ -436,7 +439,7 @@ func runDirectionReviewers(ctx context.Context, opts Options, common CommonPromp
 		compactReports = append(compactReports, reports[i])
 	}
 	if failed == len(directions) {
-		return outcomes, compactFailures, compactReports, fmt.Errorf("every reviewer failed")
+		return outcomes, compactFailures, compactReports, fmt.Errorf("every reviewer failed: %w", errors.Join(errs...))
 	}
 	return outcomes, compactFailures, compactReports, nil
 }
@@ -444,6 +447,7 @@ func runDirectionReviewers(ctx context.Context, opts Options, common CommonPromp
 func runReviewers(ctx context.Context, opts Options, common CommonPrompts, groups []plan.Group, toolset []agent.Tool, artifacts *Artifacts, addUsage func(string, llm.Usage), progress func(string)) ([]reviewerOutcome, []Failure, []AgentReport, error) {
 	outcomes := make([]reviewerOutcome, len(groups))
 	failures := make([]Failure, len(groups))
+	errs := make([]error, len(groups))
 	reports := make([]AgentReport, len(groups))
 	sem := make(chan struct{}, opts.Concurrency)
 	var wg sync.WaitGroup
@@ -471,6 +475,7 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 			reports[i].Stats.Failed = true
 			reports[i].Error = err.Error()
 			failures[i] = Failure{Agent: name, Group: group.Index, Files: files, Error: err.Error()}
+			errs[i] = err
 		}
 		logger, err := artifacts.Logger(name)
 		if err != nil {
@@ -533,7 +538,7 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 		compactReports = append(compactReports, reports[i])
 	}
 	if failed == len(groups) {
-		return outcomes, compactFailures, compactReports, fmt.Errorf("every reviewer failed")
+		return outcomes, compactFailures, compactReports, fmt.Errorf("every reviewer failed: %w", errors.Join(errs...))
 	}
 	return outcomes, compactFailures, compactReports, nil
 }

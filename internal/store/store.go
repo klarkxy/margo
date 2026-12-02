@@ -42,8 +42,20 @@ func FindPerson(cfg Config, login string) *PersonConfig {
 }
 
 type WatchConfig struct {
-	Interval string `json:"interval"`
-	Who      string `json:"who"`
+	Interval   string   `json:"interval"`
+	Who        string   `json:"who"`
+	Authors    []string `json:"authors"`
+	Debounce   string   `json:"debounce"`
+	MaxJobs    int      `json:"max_jobs"`
+	JobTimeout string   `json:"job_timeout"`
+	Limits     struct {
+		PerHour int `json:"per_hour"`
+		PerDay  int `json:"per_day"`
+	} `json:"limits"`
+}
+
+type LogsConfig struct {
+	KeepDays int `json:"keep_days"`
 }
 
 type ModelSettings struct {
@@ -64,6 +76,7 @@ type Config struct {
 	Repos       []RepoConfig             `json:"repos,omitempty"`
 	People      []PersonConfig           `json:"people,omitempty"`
 	Watch       WatchConfig              `json:"watch,omitempty"`
+	Logs        LogsConfig               `json:"logs,omitempty"`
 }
 
 func ConfigDir() (string, error) {

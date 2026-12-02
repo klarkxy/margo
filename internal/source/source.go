@@ -232,6 +232,16 @@ func prepareRange(ctx context.Context, dir string, opts Options) (*ReviewInput, 
 	return prepareCommittedRange(ctx, dir, baseSHA, headSHA, ModeRange, nil)
 }
 
+// PruneWorktrees prunes git worktree metadata and removes stale margo worktrees.
+func PruneWorktrees(ctx context.Context, repoDir string) {
+	cache, err := store.CacheDir()
+	if err != nil {
+		return
+	}
+	_, _ = gitRun(ctx, repoDir, "worktree", "prune")
+	cleanStaleWorktrees(filepath.Join(cache, "worktrees"), 24*time.Hour)
+}
+
 func prepareCommittedRange(ctx context.Context, dir, baseSHA, headSHA string, mode Mode, pr *PRRef) (*ReviewInput, func(), error) {
 	mergeBase, err := gitRun(ctx, dir, "merge-base", baseSHA, headSHA)
 	if err != nil {
@@ -246,8 +256,7 @@ func prepareCommittedRange(ctx context.Context, dir, baseSHA, headSHA string, mo
 	if err := os.MkdirAll(worktrees, 0o755); err != nil {
 		return nil, nil, err
 	}
-	_, _ = gitRun(ctx, dir, "worktree", "prune")
-	cleanStaleWorktrees(worktrees, 24*time.Hour)
+	PruneWorktrees(ctx, dir)
 	headLabel := headSHA
 	if len(headLabel) > 12 {
 		headLabel = headLabel[:12]

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -477,5 +478,23 @@ func TestOversizedResponse(t *testing.T) {
 	err := testClient(server).do(context.Background(), http.MethodGet, "/x", nil, nil)
 	if err == nil || !strings.Contains(err.Error(), "GitHub GET /x: response larger than 4 MiB") {
 		t.Fatalf("error %v", err)
+	}
+}
+
+func TestIsTransientClassification(t *testing.T) {
+	if IsTransient(errors.New("plain")) {
+		t.Fatal("plain error transient")
+	}
+	if !IsTransient(&net.OpError{Op: "dial", Err: errors.New("down")}) {
+		t.Fatal("network error not transient")
+	}
+	if !IsTransient(fmt.Errorf("wrap: %w", &APIError{Status: 503})) {
+		t.Fatal("wrapped 503 not transient")
+	}
+	if !IsTransient(fmt.Errorf("wrap: %w", io.ErrUnexpectedEOF)) {
+		t.Fatal("unexpected EOF not transient")
+	}
+	if IsTransient(fmt.Errorf("wrap: %w", &APIError{Status: 404})) {
+		t.Fatal("404 transient")
 	}
 }

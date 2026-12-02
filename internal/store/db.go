@@ -15,7 +15,7 @@ import (
 	sqlite3 "modernc.org/sqlite/lib"
 )
 
-const SchemaVersion = 2
+const SchemaVersion = 3
 
 var ErrSchemaTooNew = errors.New("database schema is too new")
 
@@ -84,6 +84,7 @@ func (db *DB) Close() error {
 var migrations = []func(*sql.Tx) error{
 	migrateV1,
 	migrateV2,
+	migrateV3,
 }
 
 func schemaVersionTx(tx *sql.Tx) (int, error) {
@@ -224,6 +225,38 @@ func migrateV1(tx *sql.Tx) error {
 func migrateV2(tx *sql.Tx) error {
 	_, err := tx.Exec(`ALTER TABLE drafts ADD COLUMN posting_token TEXT`)
 	return err
+}
+
+func migrateV3(tx *sql.Tx) error {
+	statements := []string{
+		`CREATE TABLE pulls(
+			repo TEXT NOT NULL,
+			number INTEGER NOT NULL,
+			title TEXT,
+			author TEXT,
+			author_association TEXT,
+			html_url TEXT,
+			head_sha TEXT,
+			head_seen_at INTEGER,
+			draft INTEGER,
+			tracked INTEGER NOT NULL DEFAULT 0,
+			eligible INTEGER NOT NULL DEFAULT 0,
+			state TEXT NOT NULL,
+			updated_at INTEGER,
+			PRIMARY KEY(repo, number)
+		)`,
+		`CREATE TABLE etags(repo TEXT PRIMARY KEY, cache TEXT NOT NULL)`,
+		`CREATE TABLE service_state(key TEXT PRIMARY KEY, value TEXT NOT NULL)`,
+		`ALTER TABLE jobs ADD COLUMN request TEXT`,
+		`DROP INDEX jobs_active_service`,
+		`CREATE UNIQUE INDEX jobs_queued_service ON jobs(repo, number) WHERE kind != 'direct' AND status = 'queued'`,
+	}
+	for _, statement := range statements {
+		if _, err := tx.Exec(statement); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 var renameDir = os.Rename

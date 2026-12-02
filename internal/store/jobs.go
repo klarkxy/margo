@@ -34,7 +34,7 @@ type Job struct {
 	Stage           string     `json:"stage,omitempty"`
 	Attempts        int        `json:"attempts"`
 	NotBefore       *time.Time `json:"not_before,omitempty"`
-	CancelRequested bool       `json:"cancel_requested"`
+	CancelRequested int        `json:"cancel_requested"`
 	PID             int        `json:"pid,omitempty"`
 	HeartbeatAt     *time.Time `json:"heartbeat_at,omitempty"`
 	Model           string     `json:"model,omitempty"`
@@ -45,6 +45,7 @@ type Job struct {
 	CreatedAt       time.Time  `json:"created_at"`
 	StartedAt       *time.Time `json:"started_at,omitempty"`
 	FinishedAt      *time.Time `json:"finished_at,omitempty"`
+	Request         string     `json:"request,omitempty"`
 }
 
 type JobUpdate struct {
@@ -75,7 +76,12 @@ func nullStringValue(ns sql.NullString) string {
 	return ns.String
 }
 
-const jobColumns = `id, kind, repo, number, head_sha, status, stage, attempts, not_before, cancel_requested, pid, heartbeat_at, model, model_source, error, draft_id, log_dir, created_at, started_at, finished_at`
+const (
+	CancelStop    = 1
+	CancelRestart = 2
+)
+
+const jobColumns = `id, kind, repo, number, head_sha, status, stage, attempts, not_before, cancel_requested, pid, heartbeat_at, model, model_source, error, draft_id, log_dir, created_at, started_at, finished_at, request`
 
 func scanJob(row interface{ Scan(dest ...any) error }) (Job, error) {
 	var job Job
@@ -83,7 +89,8 @@ func scanJob(row interface{ Scan(dest ...any) error }) (Job, error) {
 	var notBefore, heartbeatAt, startedAt, finishedAt sql.NullInt64
 	var cancelRequested, pid sql.NullInt64
 	var createdAt int64
-	err := row.Scan(&job.ID, &job.Kind, &job.Repo, &job.Number, &headSHA, &job.Status, &stage, &job.Attempts, &notBefore, &cancelRequested, &pid, &heartbeatAt, &model, &modelSource, &errText, &draftID, &logDir, &createdAt, &startedAt, &finishedAt)
+	var request sql.NullString
+	err := row.Scan(&job.ID, &job.Kind, &job.Repo, &job.Number, &headSHA, &job.Status, &stage, &job.Attempts, &notBefore, &cancelRequested, &pid, &heartbeatAt, &model, &modelSource, &errText, &draftID, &logDir, &createdAt, &startedAt, &finishedAt, &request)
 	if err != nil {
 		return Job{}, err
 	}
@@ -95,7 +102,7 @@ func scanJob(row interface{ Scan(dest ...any) error }) (Job, error) {
 	job.DraftID = nullStringValue(draftID)
 	job.LogDir = nullStringValue(logDir)
 	job.NotBefore = optionalTime(notBefore)
-	job.CancelRequested = cancelRequested.Valid && cancelRequested.Int64 != 0
+	job.CancelRequested = int(cancelRequested.Int64)
 	if pid.Valid {
 		job.PID = int(pid.Int64)
 	}
@@ -103,6 +110,7 @@ func scanJob(row interface{ Scan(dest ...any) error }) (Job, error) {
 	job.CreatedAt = timeFromMilli(createdAt)
 	job.StartedAt = optionalTime(startedAt)
 	job.FinishedAt = optionalTime(finishedAt)
+	job.Request = nullStringValue(request)
 	return job, nil
 }
 
@@ -210,7 +218,7 @@ func (db *DB) FinishJob(id int64, status, errText string) error {
 func (db *DB) GetJob(id int64) (Job, error) {
 	job, err := scanJob(db.sql.QueryRow(`SELECT `+jobColumns+` FROM jobs WHERE id = ?`, id))
 	if errors.Is(err, sql.ErrNoRows) {
-		return Job{}, fmt.Errorf("job %d not found", id)
+		return Job{}, fmt.Errorf("%w: %d", ErrJobNotFound, id)
 	}
 	return job, err
 }

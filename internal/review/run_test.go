@@ -462,3 +462,46 @@ func TestExplicitGroupsPlanSkipsSurvey(t *testing.T) {
 		t.Fatalf("groups agents missing: %#v", result.Agents)
 	}
 }
+
+type http503ReviewerStreamer struct{}
+
+func (s *http503ReviewerStreamer) Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.Event, error] {
+	reviewer := false
+	if len(req.Messages) > 0 && len(req.Messages[0].Parts) > 0 {
+		reviewer = strings.Contains(req.Messages[0].Parts[len(req.Messages[0].Parts)-1].Text, "review group")
+	}
+	return func(yield func(llm.Event, error) bool) {
+		if reviewer {
+			yield(llm.Event{}, &llm.HTTPError{StatusCode: 503})
+			return
+		}
+		for _, ev := range terminalEvents("submit_findings", `{"findings":[]}`) {
+			if !yield(ev, nil) {
+				return
+			}
+		}
+	}
+}
+
+func TestEveryReviewerFailedWrapsModelError(t *testing.T) {
+	dir := t.TempDir()
+	cmd := exec.Command("git", "init")
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init: %s", out)
+	}
+	f := &diff.File{Path: "a.go", Status: diff.StatusModified, Added: 1, Hunks: []*diff.Hunk{{HeadStart: 1, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, Text: "x", HeadLine: 1}}}}}
+	input := &source.ReviewInput{Mode: source.ModeWorktree, RepoDir: dir, MainDir: dir, Base: "base", Diff: &diff.Set{Files: []*diff.File{f}}}
+	artifacts, err := NewArtifacts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = Run(context.Background(), Options{Input: input, Client: &http503ReviewerStreamer{}, Model: "fake", Plan: "groups", Artifacts: artifacts})
+	if err == nil || !strings.HasPrefix(err.Error(), "every reviewer failed") {
+		t.Fatalf("err %v", err)
+	}
+	var httpErr *llm.HTTPError
+	if !errors.As(err, &httpErr) || httpErr.StatusCode != 503 {
+		t.Fatalf("wrapped err %v", err)
+	}
+}

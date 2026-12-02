@@ -115,6 +115,16 @@ margo pr owner/repo#123 --model klarkxy/deepseek-v4.1-flash
 margo drafts [--json]
 margo drafts <draft-id> [--json]
 margo jobs [job-id] [--json]
+margo jobs wait <job-id> [--json]
+margo jobs retry <job-id>
+margo jobs discard <job-id>
+```
+
+运行本机服务以轮询启用 watch 的仓库并执行队列中的审查；`--queue` 会把 pull request 交给服务，而不是在前台审查：
+
+```sh
+margo serve
+margo pr owner/repo#123 --queue [--json]
 ```
 
 检查预览后发布草稿：

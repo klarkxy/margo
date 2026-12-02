@@ -348,7 +348,7 @@ func TestStartDirectJobPreemptsServiceJobs(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if service.Status != tc.wantStatus || service.CancelRequested != tc.wantCancel {
+			if service.Status != tc.wantStatus || (service.CancelRequested != 0) != tc.wantCancel {
 				t.Fatalf("service job %#v", service)
 			}
 			if tc.status == JobStatusQueued && (service.Error != "superseded by a direct run" || service.FinishedAt == nil) {
@@ -399,8 +399,11 @@ func TestJobsActiveServicePartialUniqueIndex(t *testing.T) {
 	if err := insert(JobKindWatch, JobStatusQueued); err != nil {
 		t.Fatal(err)
 	}
-	if err := insert(JobKindQueued, JobStatusRunning); err == nil {
-		t.Fatal("second active service job was not rejected")
+	if err := insert(JobKindQueued, JobStatusRunning); err != nil {
+		t.Fatalf("running service job rejected by queued-only index: %v", err)
+	}
+	if err := insert(JobKindQueued, JobStatusQueued); err == nil {
+		t.Fatal("second queued service job was not rejected")
 	}
 	if err := insert(JobKindDirect, JobStatusRunning); err != nil {
 		t.Fatalf("direct job rejected by partial index: %v", err)

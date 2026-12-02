@@ -111,3 +111,79 @@ func parseRunDuration(value, field string) (time.Duration, error) {
 	}
 	return d, nil
 }
+
+type WatchSettings struct {
+	Interval   time.Duration
+	Who        string
+	Authors    []string
+	Debounce   time.Duration
+	MaxJobs    int
+	JobTimeout time.Duration
+	PerHour    int
+	PerDay     int
+	KeepDays   int
+}
+
+func ResolveWatch(cfg Config) (WatchSettings, error) {
+	settings := WatchSettings{
+		Interval:   2 * time.Minute,
+		Who:        "mine",
+		Authors:    []string{"OWNER", "MEMBER", "COLLABORATOR"},
+		Debounce:   3 * time.Minute,
+		MaxJobs:    1,
+		JobTimeout: 45 * time.Minute,
+		PerHour:    3,
+		PerDay:     20,
+		KeepDays:   14,
+	}
+	var err error
+	if cfg.Watch.Interval != "" {
+		if settings.Interval, err = parseRunDuration(cfg.Watch.Interval, "watch.interval"); err != nil || settings.Interval <= 0 {
+			return settings, fmt.Errorf("invalid watch.interval %q", cfg.Watch.Interval)
+		}
+	}
+	if cfg.Watch.Who != "" {
+		settings.Who = cfg.Watch.Who
+	}
+	if settings.Who != "mine" && settings.Who != "requested" && settings.Who != "all" {
+		return settings, fmt.Errorf("invalid watch.who %q", settings.Who)
+	}
+	if len(cfg.Watch.Authors) > 0 {
+		settings.Authors = append([]string(nil), cfg.Watch.Authors...)
+	}
+	if cfg.Watch.Debounce != "" {
+		if settings.Debounce, err = parseRunDuration(cfg.Watch.Debounce, "watch.debounce"); err != nil {
+			return settings, err
+		}
+	}
+	if cfg.Watch.MaxJobs != 0 {
+		if cfg.Watch.MaxJobs < 0 {
+			return settings, fmt.Errorf("invalid watch.max_jobs %d", cfg.Watch.MaxJobs)
+		}
+		settings.MaxJobs = cfg.Watch.MaxJobs
+	}
+	if cfg.Watch.JobTimeout != "" {
+		if settings.JobTimeout, err = parseRunDuration(cfg.Watch.JobTimeout, "watch.job_timeout"); err != nil || settings.JobTimeout <= 0 {
+			return settings, fmt.Errorf("invalid watch.job_timeout %q", cfg.Watch.JobTimeout)
+		}
+	}
+	if cfg.Watch.Limits.PerHour != 0 {
+		if cfg.Watch.Limits.PerHour < 0 {
+			return settings, fmt.Errorf("invalid watch.limits.per_hour %d", cfg.Watch.Limits.PerHour)
+		}
+		settings.PerHour = cfg.Watch.Limits.PerHour
+	}
+	if cfg.Watch.Limits.PerDay != 0 {
+		if cfg.Watch.Limits.PerDay < 0 {
+			return settings, fmt.Errorf("invalid watch.limits.per_day %d", cfg.Watch.Limits.PerDay)
+		}
+		settings.PerDay = cfg.Watch.Limits.PerDay
+	}
+	if cfg.Logs.KeepDays != 0 {
+		if cfg.Logs.KeepDays < 0 {
+			return settings, fmt.Errorf("invalid logs.keep_days %d", cfg.Logs.KeepDays)
+		}
+		settings.KeepDays = cfg.Logs.KeepDays
+	}
+	return settings, nil
+}

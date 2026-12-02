@@ -624,11 +624,12 @@ margo serve（服务）─────────┘        ▲
 |---|---|
 | `drafts` | 9.2 中草稿的全部字段，以及 `status`、`posting`、`since`、`rechecks` |
 | `pr_findings` | `repo, number, finding_id, finding`（JSON）、`status`（`open` / `resolved` / `unclear` / `dismissed`）、`comment_id`、`posted_draft_id`、`last_checked_head`。增量复审的 `Prior` 和线程回复都依据这张表 |
-| `pulls` | 轮询看到的 PR：`repo, number, author, author_association, head_sha, head_seen_at, draft, tracked, eligible, state` |
+| `pulls` | 轮询看到的 PR：`repo, number, title, author, author_association, html_url, head_sha, head_seen_at, draft, tracked, eligible, state, updated_at` |
 | `etags` | `repo, cache（gh.PullsCache 的 JSON：每页的 ETag 与该页的 PR，304 时复用）` |
-| `jobs` | `id, kind`（`direct` / `queued` / `watch`）`, repo, number, head_sha, status, stage, attempts, not_before, cancel_requested, pid, heartbeat_at, model, model_source, error, draft_id, log_dir`，以及创建、开始、结束时间 |
+| `jobs` | `id, kind`（`direct` / `queued` / `watch`）`, repo, number, head_sha, status, stage, attempts, not_before, cancel_requested`（0 / 1 取消 / 2 重排）`, pid, heartbeat_at, model, model_source, error, draft_id, log_dir, request`（显式入队的 `model`、`effort`、`plan`、`timeout`，JSON），以及创建、开始、结束时间 |
+| `service_state` | 服务的键值状态，目前只有轮询是否暂停 |
 
-`jobs` 在 `(repo, number)` 上建部分唯一索引，只覆盖 `kind` 不是 `direct`、且 `status` 为 `queued` 或 `running` 的行，所以每个 PR 同时最多只有一个服务任务。直接执行不受这个索引约束，见 11.3。
+`jobs` 在 `(repo, number)` 上建部分唯一索引，只覆盖 `kind` 不是 `direct`、且 `status` 为 `queued` 的行，所以每个 PR 同时最多只有一个排队中的服务任务；正在运行的服务任务唯一性由领取任务的查询保证。直接执行不受这个索引约束，见 11.3。
 
 ### 11.3 任务
 
@@ -642,7 +643,8 @@ margo serve（服务）─────────┘        ▲
 
 新 push：
 
-- 同一 PR 出现新 head 时，排队中的任务改成新 head；正在运行的任务取消，再按新 head 重新排队（轮询入队的还要等防抖期，见 11.4）。
+- 同一 PR 出现新 head 时，排队中的任务改成新 head（轮询入队的任务把 `not_before` 推到防抖期结束）；正在运行的任务设 `cancel_requested = 2`（重排），取消后显式入队的任务立即按原参数重新排队，轮询入队的任务结束为 `canceled`，等防抖期过后由轮询重新入队（见 11.4）。`cancel_requested = 1` 是单纯取消（直接执行抢占、PR 关闭），不重排。
+- 轮询对同一个 head 只入队一次：该 head 已有 `queued`、`running`、`done`、`error` 或 `discarded` 的任务（任何 kind）时不再入队，`error` 和人工丢弃因此不会被下一轮轮询绕过。
 - 该 PR 处于 `error` 的任务和它产生的未发布草稿一并标为 `discarded`，新 head 照常自动入队，不需要人先处理旧错误。
 - 轮询入队前检查：同一 head 已经有 `open` 或 `posted` 状态的草稿，或者正在被直接执行，就不再入队，服务重启后也就不会重复审查。显式入队和直接执行是人或 agent 明确要求的，不做这项检查，包括托盘里的"重跑"。
 
@@ -656,7 +658,7 @@ margo serve（服务）─────────┘        ▲
 限额：
 
 - 按 PR 数量计，不按 token：`limits.per_hour` 和 `limits.per_day` 是全局的滑动窗口，只统计轮询入队的任务。显式入队和直接执行不受限制，但显式入队仍然受 `max_jobs` 约束。
-- 超额的任务留在队列中，设 `not_before` 为窗口重新空出的时间，不丢弃。
+- 超额的轮询任务留在队列中暂不领取，窗口空出后再执行，不丢弃。
 
 ### 11.4 轮询
 
@@ -681,7 +683,7 @@ margo serve（服务）─────────┘        ▲
 | `GET /api/jobs`、`GET /api/jobs/{id}` | 任务列表与详情，包括直接执行的任务 |
 | `POST /api/jobs` | 入队：`{"pr": "owner/repo#N", "model"?, "effort"?, "full"?}` |
 | `POST /api/jobs/{id}/retry`、`POST /api/jobs/{id}/discard` | 处理 `error` 任务 |
-| `GET /api/pulls` | 跟踪中的 PR，包括不满足 `authors` 条件、等待手动触发的 |
+| `GET /api/pulls` | 跟踪中且仍 open 的 PR，包括不满足 `authors` 条件、等待手动触发的 |
 | `GET /api/drafts`、`GET /api/drafts/{id}` | 草稿与完整发布预览 |
 | `POST /api/drafts/{id}/post` | 发布：`{"drop": [...], "confirm": true}`，`confirm` 必须为真 |
 | `POST /api/drafts/{id}/discard` | 丢弃草稿 |

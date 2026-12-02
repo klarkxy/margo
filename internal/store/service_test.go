@@ -1,0 +1,283 @@
+package store
+
+import (
+	"errors"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestResolveWatchDefaultsAndValidation(t *testing.T) {
+	settings, err := ResolveWatch(Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if settings.Interval != 2*time.Minute || settings.Who != "mine" || settings.Debounce != 3*time.Minute || settings.MaxJobs != 1 || settings.JobTimeout != 45*time.Minute || settings.PerHour != 3 || settings.PerDay != 20 || settings.KeepDays != 14 {
+		t.Fatalf("defaults %#v", settings)
+	}
+	if len(settings.Authors) != 3 || settings.Authors[0] != "OWNER" {
+		t.Fatalf("authors %#v", settings.Authors)
+	}
+	bad := Config{}
+	bad.Watch.Who = "everyone"
+	if _, err := ResolveWatch(bad); err == nil {
+		t.Fatal("invalid who accepted")
+	}
+	bad = Config{}
+	bad.Watch.Interval = "never"
+	if _, err := ResolveWatch(bad); err == nil {
+		t.Fatal("invalid interval accepted")
+	}
+}
+
+func TestPullCacheAndPauseStore(t *testing.T) {
+	db, _ := openTestDB(t)
+	now := time.Now()
+	pull := Pull{Repo: "OWNER/Repo", Number: 7, Title: "t", Author: "me", AuthorAssociation: "OWNER", HeadSHA: "abc", HeadSeenAt: &now, Tracked: true, Eligible: true, State: "open", UpdatedAt: &now}
+	if err := db.UpsertPull(pull); err != nil {
+		t.Fatal(err)
+	}
+	got, err := db.GetPull("owner/repo", 7)
+	if err != nil || got.Repo != "owner/repo" || !got.Tracked || !got.Eligible || got.HeadSHA != "abc" {
+		t.Fatalf("pull %#v err %v", got, err)
+	}
+	if len(db.TrackedPulls("owner/repo")) != 1 || len(db.ListPulls()) != 1 {
+		t.Fatal("pull lists")
+	}
+	if err := db.SavePullsCache("owner/repo", `{"version":1}`); err != nil {
+		t.Fatal(err)
+	}
+	cache, err := db.GetPullsCache("owner/repo")
+	if err != nil || cache != `{"version":1}` {
+		t.Fatalf("cache %q %v", cache, err)
+	}
+	if db.Paused() {
+		t.Fatal("paused default")
+	}
+	if err := db.SetPaused(true); err != nil || !db.Paused() {
+		t.Fatal("pause")
+	}
+}
+
+func TestServiceJobQueueMethods(t *testing.T) {
+	db, _ := openTestDB(t)
+	now := time.Now()
+	id1, err := db.EnqueueJob(JobKindWatch, "owner/repo", 7, "aaa", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id2, err := db.EnqueueJob(JobKindQueued, "owner/repo", 7, "bbb", `{"model":"m"}`)
+	if err != nil || id2 != id1 {
+		t.Fatalf("reuse ids %d %d err %v", id1, id2, err)
+	}
+	job, err := db.GetJob(id1)
+	if err != nil || job.Kind != JobKindQueued || job.HeadSHA != "bbb" || job.Request == "" {
+		t.Fatalf("merged job %#v", job)
+	}
+	claimed, ok, err := db.ClaimNextJob(now, true)
+	if err != nil || !ok || claimed.ID != id1 {
+		t.Fatalf("claim %#v %v %v", claimed, ok, err)
+	}
+	if err := db.RequestCancel("owner/repo", 7, CancelStop); err != nil || db.CancelRequested(id1) != CancelStop {
+		t.Fatal("cancel request")
+	}
+	if _, err := db.RequeueJob(id1, nil, 2, "retry"); err != nil {
+		t.Fatal(err)
+	}
+	job, _ = db.GetJob(id1)
+	if job.Status != JobStatusQueued || job.Attempts != 2 || job.Error != "retry" {
+		t.Fatalf("requeued %#v", job)
+	}
+}
+
+func TestRetryDiscardRecoverAndExpiry(t *testing.T) {
+	db, _ := openTestDB(t)
+	id, _ := db.EnqueueJob(JobKindWatch, "owner/repo", 7, "aaa", "")
+	if err := db.RetryJob(id); !errors.Is(err, ErrJobNotRetryable) {
+		t.Fatalf("retry queued err %v", err)
+	}
+	job, _, _ := db.ClaimNextJob(time.Now(), true)
+	if job.ID != id {
+		t.Fatal("claim")
+	}
+	if err := db.RecoverRunningServiceJobs(); err != nil {
+		t.Fatal(err)
+	}
+	job, _ = db.GetJob(id)
+	if job.Status != JobStatusQueued {
+		t.Fatalf("recovered %#v", job)
+	}
+	if err := db.DiscardJob(id); err != nil {
+		t.Fatal(err)
+	}
+	job, _ = db.GetJob(id)
+	if job.Status != JobStatusDiscarded {
+		t.Fatalf("discarded %#v", job)
+	}
+	direct, err := db.StartDirectJob("owner/repo", 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-3 * time.Minute).UnixMilli()
+	if _, err := db.sql.Exec(`UPDATE jobs SET heartbeat_at = ? WHERE id = ?`, old, direct); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.ExpireDirectJobs(time.Now().Add(-2 * time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	job, _ = db.GetJob(direct)
+	if job.Status != JobStatusError || job.Error != "process exited" {
+		t.Fatalf("expired %#v", job)
+	}
+	if err := db.RetryJob(direct); err != nil {
+		t.Fatal(err)
+	}
+	job, _ = db.GetJob(direct)
+	if job.Status != JobStatusQueued || job.Attempts != 0 || job.Error != "" {
+		t.Fatalf("retried %#v", job)
+	}
+}
+
+func TestServiceStoreReworkMethods(t *testing.T) {
+	db, _ := openTestDB(t)
+	id, err := db.EnqueueJob(JobKindQueued, "owner/repo", 7, "aaa", `{"model":"m"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := db.EnqueueJob(JobKindWatch, "owner/repo", 7, "bbb", "")
+	if err != nil || again != id {
+		t.Fatalf("merge %d %v", again, err)
+	}
+	job, _ := db.GetJob(id)
+	if job.Kind != JobKindQueued || job.HeadSHA != "bbb" || job.Request != `{"model":"m"}` {
+		t.Fatalf("merged %#v", job)
+	}
+	notBefore := time.Now().Add(3 * time.Minute).UTC().Truncate(time.Millisecond)
+	if err := db.SetQueuedNotBefore("owner/repo", 7, notBefore); err != nil {
+		t.Fatal(err)
+	}
+	job, _ = db.GetJob(id)
+	// watch-kind rows only are delayed; this explicit row must remain immediate.
+	if job.NotBefore != nil {
+		t.Fatalf("explicit job delayed %#v", job)
+	}
+	if !db.HeadHandled("owner/repo", 7, "BBB") {
+		t.Fatal("HeadHandled queued")
+	}
+	if err := db.CancelQueuedJobs("owner/repo", 7); err != nil {
+		t.Fatal(err)
+	}
+	job, _ = db.GetJob(id)
+	if job.Status != JobStatusCanceled {
+		t.Fatalf("canceled %#v", job)
+	}
+	if db.HeadHandled("owner/repo", 7, "bbb") {
+		t.Fatal("canceled counts as handled")
+	}
+	errID, err := db.EnqueueJob(JobKindWatch, "owner/repo", 8, "aaa", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.FinishJob(errID, JobStatusError, "x"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.EnqueueJob(JobKindWatch, "owner/repo", 8, "aaa", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.RetryJob(errID); !errors.Is(err, ErrJobNotRetryable) || !strings.Contains(err.Error(), "queued service job") {
+		t.Fatalf("retry conflict %v", err)
+	}
+}
+
+func TestUpdateQueuedHead(t *testing.T) {
+	db, _ := openTestDB(t)
+	id, _ := db.EnqueueJob(JobKindWatch, "owner/repo", 7, "aaa", "")
+	if err := db.UpdateQueuedHead("owner/repo", 7, "bbb"); err != nil {
+		t.Fatal(err)
+	}
+	job, _ := db.GetJob(id)
+	if job.HeadSHA != "bbb" {
+		t.Fatalf("head %#v", job)
+	}
+}
+
+func TestRequeueAndRecoverSupersedeConflictingQueued(t *testing.T) {
+	db, _ := openTestDB(t)
+	runningID, _ := db.EnqueueJob(JobKindWatch, "owner/repo", 7, "a", "")
+	job, ok, err := db.ClaimNextJob(time.Now(), true)
+	if err != nil || !ok || job.ID != runningID {
+		t.Fatalf("claim %v %v", ok, err)
+	}
+	queuedID, err := db.EnqueueJob(JobKindWatch, "owner/repo", 7, "b", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.RecoverRunningServiceJobs(); err != nil {
+		t.Fatal(err)
+	}
+	running, _ := db.GetJob(runningID)
+	queued, _ := db.GetJob(queuedID)
+	if running.Status != JobStatusCanceled || running.Error != "superseded by job "+strconv.FormatInt(queuedID, 10) || queued.Status != JobStatusQueued {
+		t.Fatalf("running %#v queued %#v", running, queued)
+	}
+	if err := db.FinishJob(queuedID, JobStatusDone, ""); err != nil {
+		t.Fatal(err)
+	}
+	// RequeueJob follows the same rule.
+	runningID, _ = db.EnqueueJob(JobKindWatch, "owner/repo", 8, "a", "")
+	job, ok, _ = db.ClaimNextJob(time.Now(), true)
+	if !ok {
+		t.Fatal("claim second")
+	}
+	queuedID, _ = db.EnqueueJob(JobKindWatch, "owner/repo", 8, "b", "")
+	superseded, err := db.RequeueJob(job.ID, nil, 1, "x")
+	if err != nil || !superseded {
+		t.Fatalf("requeue %v %v", superseded, err)
+	}
+	running, _ = db.GetJob(runningID)
+	if running.Status != JobStatusCanceled {
+		t.Fatalf("requeue conflict %#v", running)
+	}
+}
+
+func TestRetryDirectBecomesQueuedAndExplicitResetsBackoff(t *testing.T) {
+	db, _ := openTestDB(t)
+	id, err := db.StartDirectJob("owner/repo", 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.FinishJob(id, JobStatusError, "x"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.RetryJob(id); err != nil {
+		t.Fatal(err)
+	}
+	job, _ := db.GetJob(id)
+	if job.Kind != JobKindQueued || job.Status != JobStatusQueued || job.CancelRequested != 0 {
+		t.Fatalf("retried direct %#v", job)
+	}
+	// Explicit enqueue clears watch debounce/backoff state on the merged row.
+	id2, _ := db.EnqueueJob(JobKindWatch, "owner/repo", 8, "a", "")
+	future := time.Now().Add(time.Hour)
+	if _, err := db.sql.Exec(`UPDATE jobs SET not_before = ?, attempts = 2 WHERE id = ?`, future.UnixMilli(), id2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.EnqueueJob(JobKindQueued, "owner/repo", 8, "b", `{"model":"m"}`); err != nil {
+		t.Fatal(err)
+	}
+	job, _ = db.GetJob(id2)
+	if job.Kind != JobKindQueued || job.NotBefore != nil || job.Attempts != 0 {
+		t.Fatalf("explicit merge %#v", job)
+	}
+}
+
+func TestHeadHandledEmptyActiveHead(t *testing.T) {
+	db, _ := openTestDB(t)
+	if _, err := db.StartDirectJob("owner/repo", 7); err != nil {
+		t.Fatal(err)
+	}
+	if !db.HeadHandled("owner/repo", 7, "abc") {
+		t.Fatal("empty running direct head not handled")
+	}
+}
