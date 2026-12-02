@@ -151,6 +151,22 @@ margo discard <draft-id>
 
 退出码：`0` 表示成功，不论有没有发现；`1` 表示运行失败；`2` 表示参数或配置错误；`3` 表示被拒绝或已取消，例如草稿已过期或已发布、确认时选择了不发布，或按了 Ctrl-C。
 
+## 托盘应用
+
+`margo-tray` 是可选的原生桌面托盘界面。它只通过本机 `margo serve` API 工作；服务未运行时会自动启动服务，用通知提示待发布草稿和失败任务，并可以检查、丢弃、发布、重试或手动触发审查。关闭窗口只会隐藏窗口；退出托盘请使用托盘菜单中的退出项。托盘退出后服务仍继续运行。
+
+在 Windows 上构建为 GUI 可执行文件：
+
+```sh
+go build -ldflags -H=windowsgui -o margo-tray.exe ./cmd/margo-tray
+```
+
+在其他桌面平台上不使用 Windows 专用参数构建：
+
+```sh
+go build ./cmd/margo-tray
+```
+
 ## GitHub 认证
 
 GitHub token 按以下顺序解析：`GH_TOKEN`、`GITHUB_TOKEN`、`gh auth token`。`margo pr` 用 token 读取 pull request 元数据，`margo post` 用它创建 review。token 只在 GitHub 客户端内部使用，不会写入提示词、草稿、日志或错误信息。

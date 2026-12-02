@@ -306,7 +306,7 @@ func ParseDropIDs(text string) []string {
 	return out
 }
 
-func validateDropIDs(d store.Draft, drops []string) (map[string]bool, []string) {
+func ValidateDropIDs(d store.Draft, drops []string) (map[string]bool, []string) {
 	valid := map[string]bool{}
 	for _, f := range d.Findings {
 		valid[f.ID] = true
@@ -422,7 +422,7 @@ func Post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 	if confirm == nil {
 		return PostResult{}, fmt.Errorf("confirm callback is nil")
 	}
-	drop, unknown := validateDropIDs(draft, drops)
+	drop, unknown := ValidateDropIDs(draft, drops)
 	if len(unknown) > 0 {
 		return PostResult{}, usageErrorf("unknown drop ids: %s", strings.Join(unknown, ", "))
 	}

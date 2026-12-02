@@ -682,12 +682,12 @@ margo serve（服务）─────────┘        ▲
 
 | 方法与路径 | 作用 |
 |---|---|
-| `GET /api/status` | 版本、schema 版本、轮询是否暂停、各状态任务数、限额使用情况 |
+| `GET /api/status` | 版本、schema 版本、轮询是否暂停、界面语言（配置的 `language`）、各状态任务数、限额使用情况 |
 | `GET /api/jobs`、`GET /api/jobs/{id}` | 任务列表与详情，包括直接执行的任务 |
 | `POST /api/jobs` | 入队：`{"pr": "owner/repo#N", "model"?, "effort"?, "full"?}` |
 | `POST /api/jobs/{id}/retry`、`POST /api/jobs/{id}/discard` | 处理 `error` 任务 |
 | `GET /api/pulls` | 跟踪中且仍 open 的 PR，包括不满足 `authors` 条件、等待手动触发的 |
-| `GET /api/drafts`、`GET /api/drafts/{id}` | 草稿与完整发布预览 |
+| `GET /api/drafts`、`GET /api/drafts/{id}` | 草稿与完整发布预览；`?drop=a,b` 时预览按丢弃这些发现后的结果生成 |
 | `POST /api/drafts/{id}/post` | 发布：`{"drop": [...], "confirm": true}`，`confirm` 必须为真 |
 | `POST /api/drafts/{id}/discard` | 丢弃草稿 |
 | `POST /api/watch/pause`、`POST /api/watch/resume` | 暂停与恢复轮询 |
@@ -711,6 +711,14 @@ margo serve（服务）─────────┘        ▲
 - 通知使用角色口吻，如"Margo 对 #19 有 3 条意见"；点击打开对应草稿。任务进入 `error` 时也发通知。
 - 窗口左侧是仓库和 PR 列表（包括等待手动触发的），右侧是详情：任务与进度、草稿中的各条发现（可逐条丢弃，展开后查看证据、例子和修复方向）、复查结果；操作有发布（先显示完整预览再确认）、丢弃、重跑、手动触发。重跑和手动触发都是向队列插入一条任务。
 - 托盘不包含任何触发或审查逻辑。
+- 实现细节：
+  - 代码分两处：`cmd/margo-tray` 只负责 MyGo 的应用生命周期、托盘、菜单、窗口和通知；`internal/tray` 放状态模型（定时从 API 拉取快照、计算通知、分组）和视图函数，视图用 `ui.Render` 在没有窗口的情况下测试。
+  - 托盘每 3 秒拉取一次 `/api/status`、`/api/jobs`、`/api/pulls`、`/api/drafts`。首次拉取只建立基线，不为已有的草稿或错误发通知。
+  - 自动启动服务时，在 Windows 上用 `CREATE_NO_WINDOW` 启动 `margo serve`，避免 GUI 程序拉起控制台窗口；服务的 stdout 和 stderr 追加写入 `state/serve.log`。启动后最多等 10 秒，直到 `serve.json` 可以连通。
+  - 界面语言跟随配置的 `language`，由 `/api/status` 返回（托盘不读配置文件）。
+  - 发布前的预览带上丢弃的发现：`GET /api/drafts/{id}?drop=a,b`。
+  - 正式图标设计完成前，托盘图标在代码里绘制：礼帽剪影，右下角用颜色圆点表示状态。
+  - 关闭窗口只是隐藏，托盘继续运行；"退出托盘"不停止服务。
 
 ## 12. 评测
 
@@ -737,7 +745,7 @@ margo serve（服务）─────────┘        ▲
 
 ## 13. 分阶段与完成标准
 
-当前状态：第一到第三阶段的代码已经实现，第四阶段（托盘）尚未实现。2026-12-02 在 dot-test 上跑通了 12.1 的端到端测试（PR #6）：首次审查并发布、push 修复后增量复审判定已解决，并在原线程回复，覆盖了第二阶段"在测试仓库发布一次"和第三阶段增量复审的验收标准。服务自动检测新提交这一环由 httptest 覆盖，尚未在真实 GitHub 上运行。
+当前状态：四个阶段的代码都已实现；托盘的 GUI 尚未在真实桌面上手动验收。2026-12-02 在 dot-test 上跑通了 12.1 的端到端测试（PR #6）：首次审查并发布、push 修复后增量复审判定已解决，并在原线程回复，覆盖了第二阶段"在测试仓库发布一次"和第三阶段增量复审的验收标准。服务自动检测新提交这一环由 httptest 覆盖，尚未在真实 GitHub 上运行。
 
 第三阶段的实施顺序：4.5 的 git 加固（与自动化无关，最先做）；抽出 `internal/runner`，store 改用 SQLite 并导入旧草稿，原子领取发布，CLI 的 `--json` 和退出码，直接执行登记任务；`internal/gh` 的 PR 列表（ETag、翻页、限流）、`GET /user`、评论读回、线程回复与 resolve 状态查询；服务、队列、轮询、限额与 API；最后是增量复审。
 
@@ -750,7 +758,7 @@ margo serve（服务）─────────┘        ▲
 
 ## 14. 工具链与仓库
 
-- `go.mod` 写 `go 1.27` 和 `toolchain go1.27.4`（截至 2026-12-01 的最新稳定版）。本机 Go 是 1.22.5，但 `GOTOOLCHAIN=auto`，构建时会自动下载对应版本，不需要改系统安装。
+- `go.mod` 写 `go 1.27.3`（MyGo 的最低要求）和 `toolchain go1.27.4`（截至 2026-12-01 的最新稳定版）。本机 Go 是 1.22.5，但 `GOTOOLCHAIN=auto`，构建时会自动下载对应版本，不需要改系统安装。
 - 需要本机已安装 `git`（worktree 与 `:(glob)` pathspec 需要较新版本，本机是 2.46）；第二阶段起需要可用的 GitHub token，可以来自环境变量或已登录的 `gh`。
 - 仓库公开，地址 `github.com/klarkxy/margo`，Go 模块路径相同。
 - 许可证：复制 `klarkxy/sata-license` 的 `LICENSE-template.txt` 为 `LICENSE.txt`，版权行填 `2026 klarkxy(https://github.com/klarkxy)`，Project Url 填 `https://github.com/klarkxy/margo`，其余条款不改。

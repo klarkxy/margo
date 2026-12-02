@@ -289,6 +289,10 @@ func (s *Service) pollRepo(ctx context.Context, cfg store.Config, settings store
 			s.logRepoError(repo, err)
 			continue
 		}
+		if err := s.db.DiscardErrorJobs(repo, stored.Number); err != nil {
+			s.logRepoError(repo, err)
+			continue
+		}
 		if err := s.db.MarkPRDraftsStale(owner, repoName, stored.Number); err != nil {
 			s.logRepoError(repo, err)
 			continue

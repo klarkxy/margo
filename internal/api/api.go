@@ -12,6 +12,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -79,14 +80,23 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 			}
 		}
 		settings := store.WatchSettings{PerHour: 3, PerDay: 20}
+		language := "zh"
 		if cfg != nil {
 			if config, err := cfg(); err == nil {
+				if config.Language != "" {
+					language = config.Language
+				}
 				if resolved, err := store.ResolveWatch(config); err == nil {
 					settings = resolved
 				}
 			}
 		}
-		writeJSON(w, 200, map[string]any{"version": llm.Version, "schema_version": store.SchemaVersion, "paused": db.Paused(), "jobs": counts, "watch": map[string]int{"hour": watchHour, "hour_limit": settings.PerHour, "day": watchDay, "day_limit": settings.PerDay}})
+		status := Status{Version: llm.Version, SchemaVersion: store.SchemaVersion, Paused: db.Paused(), Language: language, Jobs: counts}
+		status.Watch.Hour = watchHour
+		status.Watch.HourLimit = settings.PerHour
+		status.Watch.Day = watchDay
+		status.Watch.DayLimit = settings.PerDay
+		writeJSON(w, 200, status)
 	})
 	h.mux.HandleFunc("GET /api/jobs", func(w http.ResponseWriter, r *http.Request) {
 		jobs, err := db.ListJobs(0)
@@ -185,7 +195,13 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 			writeError(w, err)
 			return
 		}
-		writeJSON(w, 200, map[string]any{"draft": draft, "preview": runner.PreviewDraft(db, draft, nil)})
+		dropIDs := runner.ParseDropIDs(r.URL.Query().Get("drop"))
+		drop, unknown := runner.ValidateDropIDs(draft, dropIDs)
+		if len(unknown) > 0 {
+			writeError(w, fmt.Errorf("%w: unknown drop ids: %s", runner.ErrUsage, strings.Join(unknown, ", ")))
+			return
+		}
+		writeJSON(w, 200, map[string]any{"draft": draft, "preview": runner.PreviewDraft(db, draft, drop)})
 	})
 	h.mux.HandleFunc("POST /api/drafts/{id}/post", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
@@ -348,6 +364,20 @@ type Error struct {
 
 func (e *Error) Error() string { return e.Message }
 
+type Status struct {
+	Version       string         `json:"version"`
+	SchemaVersion int            `json:"schema_version"`
+	Paused        bool           `json:"paused"`
+	Language      string         `json:"language"`
+	Jobs          map[string]int `json:"jobs"`
+	Watch         struct {
+		Hour      int `json:"hour"`
+		HourLimit int `json:"hour_limit"`
+		Day       int `json:"day"`
+		DayLimit  int `json:"day_limit"`
+	} `json:"watch"`
+}
+
 type Client struct {
 	base  string
 	token string
@@ -419,8 +449,8 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any) err
 	return nil
 }
 
-func (c *Client) Status(ctx context.Context) (map[string]any, error) {
-	var out map[string]any
+func (c *Client) Status(ctx context.Context) (Status, error) {
+	var out Status
 	return out, c.do(ctx, "GET", "/api/status", nil, &out)
 }
 
@@ -469,11 +499,19 @@ func (c *Client) Drafts(ctx context.Context) ([]store.Draft, error) {
 }
 
 func (c *Client) Draft(ctx context.Context, id string) (store.Draft, string, error) {
+	return c.DraftPreview(ctx, id, nil)
+}
+
+func (c *Client) DraftPreview(ctx context.Context, id string, drop []string) (store.Draft, string, error) {
 	var out struct {
 		Draft   store.Draft `json:"draft"`
 		Preview string      `json:"preview"`
 	}
-	err := c.do(ctx, "GET", "/api/drafts/"+id, nil, &out)
+	path := "/api/drafts/" + id
+	if len(drop) > 0 {
+		path += "?drop=" + url.QueryEscape(strings.Join(drop, ","))
+	}
+	err := c.do(ctx, "GET", path, nil, &out)
 	return out.Draft, out.Preview, err
 }
 

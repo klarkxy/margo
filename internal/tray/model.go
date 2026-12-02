@@ -1,0 +1,614 @@
+package tray
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/finding"
+	"github.com/klarkxy/margo/internal/runner"
+	"github.com/klarkxy/margo/internal/store"
+)
+
+type Client interface {
+	Status(ctx context.Context) (api.Status, error)
+	Jobs(ctx context.Context) ([]store.Job, error)
+	Pulls(ctx context.Context) ([]store.Pull, error)
+	Drafts(ctx context.Context) ([]store.Draft, error)
+	DraftPreview(ctx context.Context, id string, drop []string) (store.Draft, string, error)
+	EnqueueJob(ctx context.Context, pr, model, effort, plan, timeout string, full bool) (int64, error)
+	RetryJob(ctx context.Context, id int64) error
+	DiscardJob(ctx context.Context, id int64) error
+	PostDraft(ctx context.Context, id string, drop []string) (runner.PostResult, error)
+	DiscardDraft(ctx context.Context, id string) error
+	Pause(ctx context.Context) error
+	Resume(ctx context.Context) error
+}
+
+type Event interface{ trayEvent() }
+
+type EventDraftReady struct {
+	Repo     string
+	Number   int
+	DraftID  string
+	Findings int
+	JobID    int64
+}
+
+type EventJobError struct {
+	Repo   string
+	Number int
+	JobID  int64
+	Error  string
+}
+
+func (EventDraftReady) trayEvent() {}
+func (EventJobError) trayEvent()   {}
+
+type notifyKey struct {
+	jobID int64
+	kind  string
+}
+
+func relevantError(job store.Job) bool {
+	return job.Status == store.JobStatusError && (job.FinishedAt == nil || time.Since(*job.FinishedAt) < 7*24*time.Hour)
+}
+
+type State int
+
+const (
+	StateOffline State = iota
+	StateIdle
+	StateBusy
+	StatePending
+	StateError
+)
+
+type Badge string
+
+const (
+	BadgeNone    Badge = ""
+	BadgeRunning Badge = "running"
+	BadgeQueued  Badge = "queued"
+	BadgePending Badge = "pending"
+	BadgeError   Badge = "error"
+	BadgeManual  Badge = "manual"
+)
+
+type PRItem struct {
+	Repo     string
+	Number   int
+	Title    string
+	Author   string
+	HTMLURL  string
+	Eligible bool
+	Tracked  bool
+	Badge    Badge
+	Jobs     []store.Job
+	Draft    store.Draft
+	HasDraft bool
+}
+
+type RepoGroup struct {
+	Repo  string
+	Items []PRItem
+}
+
+type Model struct {
+	mu           sync.Mutex
+	client       Client
+	Redraw       func()
+	StartService func()
+	Quit         func()
+	status       api.Status
+	jobs         []store.Job
+	pulls        []store.Pull
+	drafts       []store.Draft
+	lastErr      error
+	actionErr    error
+	online       bool
+	ready        bool
+
+	notified map[notifyKey]bool
+
+	SelectedRepo   string
+	SelectedNumber int
+	drops          map[string]map[string]bool
+	expanded       map[string]bool
+
+	confirmOpen         bool
+	confirmDraftID      string
+	confirmRepo         string
+	confirmNumber       int
+	confirmPreview      string
+	postWarnings        []string
+	postWarningsDraftID string
+	postWarningsRepo    string
+	postWarningsNumber  int
+}
+
+func NewModel(client Client) *Model {
+	return &Model{client: client, notified: map[notifyKey]bool{}, drops: map[string]map[string]bool{}, expanded: map[string]bool{}}
+}
+
+func (m *Model) Run(action func(context.Context) error) {
+	go func() {
+		m.mu.Lock()
+		m.actionErr = nil
+		m.mu.Unlock()
+		if action != nil {
+			_ = action(context.Background())
+		}
+		_, _ = m.Refresh(context.Background())
+		if m.Redraw != nil {
+			m.Redraw()
+		}
+	}()
+}
+
+func terminal(status string) bool {
+	switch status {
+	case store.JobStatusDone, store.JobStatusError, store.JobStatusCanceled, store.JobStatusDiscarded:
+		return true
+	}
+	return false
+}
+
+func countPostable(findings []finding.Finding) int {
+	count := 0
+	for _, f := range findings {
+		if f.Kind == finding.KindBug || f.Kind == finding.KindSecurity {
+			count++
+		}
+	}
+	return count
+}
+
+func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
+	status, err := m.client.Status(ctx)
+	if err != nil {
+		m.setOffline(err)
+		return nil, err
+	}
+	jobs, err := m.client.Jobs(ctx)
+	if err != nil {
+		m.setOffline(err)
+		return nil, err
+	}
+	pulls, err := m.client.Pulls(ctx)
+	if err != nil {
+		m.setOffline(err)
+		return nil, err
+	}
+	drafts, err := m.client.Drafts(ctx)
+	if err != nil {
+		m.setOffline(err)
+		return nil, err
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var events []Event
+	if m.ready {
+		oldJobs := map[int64]store.Job{}
+		for _, job := range m.jobs {
+			oldJobs[job.ID] = job
+		}
+		openDrafts := map[string]store.Draft{}
+		for _, draft := range drafts {
+			if draft.Status == store.DraftOpen {
+				openDrafts[draft.ID] = draft
+			}
+		}
+		for _, job := range jobs {
+			draftKey := notifyKey{jobID: job.ID, kind: "draft"}
+			errorKey := notifyKey{jobID: job.ID, kind: "error"}
+			if job.Status == store.JobStatusQueued || job.Status == store.JobStatusRunning {
+				delete(m.notified, draftKey)
+				delete(m.notified, errorKey)
+			}
+			old, seen := oldJobs[job.ID]
+			newlyTerminal := terminal(job.Status) && (!seen || old.Status != job.Status)
+			if newlyTerminal && job.Status == store.JobStatusDone && job.DraftID != "" && !m.notified[draftKey] {
+				if draft, ok := openDrafts[job.DraftID]; ok {
+					events = append(events, EventDraftReady{Repo: job.Repo, Number: job.Number, DraftID: job.DraftID, Findings: countPostable(draft.Findings), JobID: job.ID})
+					m.notified[draftKey] = true
+				}
+			}
+			if newlyTerminal && job.Status == store.JobStatusError && !m.notified[errorKey] {
+				events = append(events, EventJobError{Repo: job.Repo, Number: job.Number, JobID: job.ID, Error: job.Error})
+				m.notified[errorKey] = true
+			}
+		}
+	}
+	m.status = status
+	m.jobs = append([]store.Job(nil), jobs...)
+	m.pulls = append([]store.Pull(nil), pulls...)
+	m.drafts = append([]store.Draft(nil), drafts...)
+	m.lastErr = nil
+	m.online = true
+	m.ready = true
+	return events, nil
+}
+
+func (m *Model) setOffline(err error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.online = false
+	m.lastErr = err
+}
+
+func (m *Model) Snapshot() (api.Status, []store.Job, []store.Pull, []store.Draft, error, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.status, append([]store.Job(nil), m.jobs...), append([]store.Pull(nil), m.pulls...), append([]store.Draft(nil), m.drafts...), m.lastErr, m.online
+}
+
+func (m *Model) TrayState() State {
+	_, jobs, _, drafts, _, online := m.Snapshot()
+	if !online {
+		return StateOffline
+	}
+	for _, job := range jobs {
+		if relevantError(job) {
+			return StateError
+		}
+	}
+	for _, draft := range drafts {
+		if draft.Status == store.DraftOpen {
+			return StatePending
+		}
+	}
+	for _, job := range jobs {
+		if job.Status == store.JobStatusRunning || job.Status == store.JobStatusQueued {
+			return StateBusy
+		}
+	}
+	return StateIdle
+}
+
+func (m *Model) Tooltip() string {
+	_, jobs, _, drafts, _, online := m.Snapshot()
+	if !online {
+		return m.Text("tipOffline")
+	}
+	var running, queued, pending, errorsCount int
+	for _, job := range jobs {
+		if job.Status == store.JobStatusRunning {
+			running++
+		}
+		if job.Status == store.JobStatusQueued {
+			queued++
+		}
+		if relevantError(job) {
+			errorsCount++
+		}
+	}
+	for _, draft := range drafts {
+		if draft.Status == store.DraftOpen {
+			pending++
+		}
+	}
+	return fmt.Sprintf(m.Text("tipCounts"), running, queued, pending, errorsCount)
+}
+
+func (m *Model) Groups() []RepoGroup {
+	_, jobs, pulls, drafts, _, _ := m.Snapshot()
+	items := map[string]*PRItem{}
+	key := func(repo string, number int) string { return strings.ToLower(repo) + "#" + fmt.Sprint(number) }
+	ensure := func(repo string, number int) *PRItem {
+		k := key(repo, number)
+		if items[k] == nil {
+			items[k] = &PRItem{Repo: strings.ToLower(repo), Number: number, Eligible: true}
+		}
+		return items[k]
+	}
+	for _, pull := range pulls {
+		if !pull.Tracked || pull.State != "open" {
+			continue
+		}
+		item := ensure(pull.Repo, pull.Number)
+		item.Title = pull.Title
+		item.Author = pull.Author
+		item.HTMLURL = pull.HTMLURL
+		item.Eligible = pull.Eligible
+		item.Tracked = true
+	}
+	for _, job := range jobs {
+		include := job.Status == store.JobStatusQueued || job.Status == store.JobStatusRunning || relevantError(job)
+		item := items[key(job.Repo, job.Number)]
+		if item == nil && include {
+			item = ensure(job.Repo, job.Number)
+		}
+		if item != nil {
+			item.Jobs = append(item.Jobs, job)
+		}
+	}
+	for _, draft := range drafts {
+		if draft.Status != store.DraftOpen {
+			continue
+		}
+		item := ensure(draft.Owner+"/"+draft.Repo, draft.Number)
+		if !item.HasDraft || draft.CreatedAt.After(item.Draft.CreatedAt) {
+			item.Draft = draft
+			item.HasDraft = true
+		}
+		if item.Title == "" {
+			item.Title = draft.Title
+		}
+		if item.HTMLURL == "" {
+			item.HTMLURL = draft.HTMLURL
+		}
+	}
+	groups := map[string][]PRItem{}
+	for _, item := range items {
+		sort.Slice(item.Jobs, func(i, j int) bool { return item.Jobs[i].ID > item.Jobs[j].ID })
+		item.Badge = badgeFor(*item)
+		groups[item.Repo] = append(groups[item.Repo], *item)
+	}
+	out := make([]RepoGroup, 0, len(groups))
+	for repo, list := range groups {
+		sort.Slice(list, func(i, j int) bool {
+			ri, rj := badgeRank(list[i].Badge), badgeRank(list[j].Badge)
+			if ri != rj {
+				return ri < rj
+			}
+			return list[i].Number > list[j].Number
+		})
+		out = append(out, RepoGroup{Repo: repo, Items: list})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		ri, rj := groupRank(out[i]), groupRank(out[j])
+		if ri != rj {
+			return ri < rj
+		}
+		return out[i].Repo < out[j].Repo
+	})
+	return out
+}
+
+func badgeRank(b Badge) int {
+	switch b {
+	case BadgeError:
+		return 0
+	case BadgePending:
+		return 1
+	case BadgeRunning:
+		return 2
+	case BadgeQueued:
+		return 3
+	case BadgeManual:
+		return 4
+	}
+	return 5
+}
+
+func groupRank(g RepoGroup) int {
+	best := 99
+	for _, item := range g.Items {
+		if r := badgeRank(item.Badge); r < best {
+			best = r
+		}
+	}
+	return best
+}
+
+func badgeFor(item PRItem) Badge {
+	for _, job := range item.Jobs {
+		if relevantError(job) {
+			return BadgeError
+		}
+	}
+	if item.HasDraft {
+		return BadgePending
+	}
+	for _, job := range item.Jobs {
+		if job.Status == store.JobStatusRunning {
+			return BadgeRunning
+		}
+	}
+	for _, job := range item.Jobs {
+		if job.Status == store.JobStatusQueued {
+			return BadgeQueued
+		}
+	}
+	if !item.Eligible && len(item.Jobs) == 0 {
+		return BadgeManual
+	}
+	return BadgeNone
+}
+
+func (m *Model) Select(repo string, number int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.SelectedRepo = strings.ToLower(repo)
+	m.SelectedNumber = number
+}
+
+func (m *Model) Selection() (string, int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.SelectedRepo, m.SelectedNumber
+}
+
+func (m *Model) SetDropped(draftID, findingID string, dropped bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.drops[draftID] == nil {
+		m.drops[draftID] = map[string]bool{}
+	}
+	if dropped {
+		m.drops[draftID][findingID] = true
+	} else {
+		delete(m.drops[draftID], findingID)
+	}
+}
+
+func (m *Model) DropList(draftID string) []string {
+	m.mu.Lock()
+	ids := make([]string, 0, len(m.drops[draftID]))
+	for id, dropped := range m.drops[draftID] {
+		if dropped {
+			ids = append(ids, id)
+		}
+	}
+	m.mu.Unlock()
+	sort.Strings(ids)
+	return ids
+}
+
+func (m *Model) IsExpanded(id string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.expanded[id]
+}
+
+func (m *Model) SetExpanded(id string, open bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.expanded[id] = open
+}
+
+func (m *Model) beginAction() {
+	m.mu.Lock()
+	m.actionErr = nil
+	m.mu.Unlock()
+}
+
+func (m *Model) record(err error) error {
+	if err != nil {
+		m.mu.Lock()
+		m.actionErr = err
+		m.mu.Unlock()
+	}
+	return err
+}
+
+func (m *Model) ActionError() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.actionErr
+}
+
+func (m *Model) Enqueue(ctx context.Context, repo string, number int) error {
+	m.beginAction()
+	_, err := m.client.EnqueueJob(ctx, repo+"#"+fmt.Sprint(number), "", "", "", "", false)
+	return m.record(err)
+}
+
+func (m *Model) RetryJob(ctx context.Context, id int64) error {
+	m.beginAction()
+	return m.record(m.client.RetryJob(ctx, id))
+}
+
+func (m *Model) DiscardJob(ctx context.Context, id int64) error {
+	m.beginAction()
+	return m.record(m.client.DiscardJob(ctx, id))
+}
+
+func (m *Model) DiscardDraft(ctx context.Context, id string) error {
+	m.beginAction()
+	return m.record(m.client.DiscardDraft(ctx, id))
+}
+
+func (m *Model) Pause(ctx context.Context) error {
+	m.beginAction()
+	return m.record(m.client.Pause(ctx))
+}
+
+func (m *Model) Resume(ctx context.Context) error {
+	m.beginAction()
+	return m.record(m.client.Resume(ctx))
+}
+
+func (m *Model) RetryAll(ctx context.Context) error {
+	m.beginAction()
+	_, jobs, _, _, _, _ := m.Snapshot()
+	var errs []error
+	for _, job := range jobs {
+		if job.Status != store.JobStatusError {
+			continue
+		}
+		if err := m.client.RetryJob(ctx, job.ID); err != nil {
+			errs = append(errs, fmt.Errorf("job %d: %w", job.ID, err))
+		}
+	}
+	err := errors.Join(errs...)
+	return m.record(err)
+}
+
+func (m *Model) PreparePublish(ctx context.Context, draftID string) error {
+	m.beginAction()
+	drop := m.DropList(draftID)
+	previewDraft, preview, err := m.client.DraftPreview(ctx, draftID, drop)
+	if err != nil {
+		return m.record(err)
+	}
+	m.mu.Lock()
+	m.confirmOpen = true
+	m.postWarnings = nil
+	m.postWarningsDraftID = ""
+	m.confirmDraftID = draftID
+	m.confirmRepo = strings.ToLower(previewDraft.Owner + "/" + previewDraft.Repo)
+	m.confirmNumber = previewDraft.Number
+	m.confirmPreview = preview
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *Model) ConfirmState() (bool, string, string, []string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.confirmOpen, m.confirmDraftID, m.confirmPreview, append([]string(nil), m.postWarnings...)
+}
+
+func (m *Model) WarningsForPR(repo string, number int) []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.postWarnings) == 0 || m.postWarningsRepo != strings.ToLower(repo) || m.postWarningsNumber != number {
+		return nil
+	}
+	return append([]string(nil), m.postWarnings...)
+}
+
+func (m *Model) CancelPublish() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.confirmOpen = false
+	m.confirmDraftID = ""
+	m.confirmPreview = ""
+}
+
+func (m *Model) ConfirmPublish(ctx context.Context) error {
+	m.beginAction()
+	m.mu.Lock()
+	if !m.confirmOpen || m.confirmDraftID == "" {
+		m.mu.Unlock()
+		return fmt.Errorf("publish was not confirmed")
+	}
+	draftID := m.confirmDraftID
+	warningRepo := m.confirmRepo
+	warningNumber := m.confirmNumber
+	m.mu.Unlock()
+	drop := m.DropList(draftID)
+	result, err := m.client.PostDraft(ctx, draftID, drop)
+	if err != nil {
+		return m.record(err)
+	}
+	m.mu.Lock()
+	m.postWarnings = append([]string(nil), result.Warnings...)
+	m.postWarningsDraftID = draftID
+	m.postWarningsRepo = warningRepo
+	m.postWarningsNumber = warningNumber
+	m.confirmOpen = false
+	m.confirmDraftID = ""
+	m.confirmPreview = ""
+	delete(m.drops, draftID)
+	m.mu.Unlock()
+	return nil
+}

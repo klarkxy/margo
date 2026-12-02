@@ -508,3 +508,26 @@ func TestWorkerPassesRequestTimeout(t *testing.T) {
 	}
 	waitFor(t, func() bool { j, _ := f.db.GetJob(id); return j.Status == store.JobStatusDone })
 }
+
+func TestClosedPRDiscardsErrorServiceJobs(t *testing.T) {
+	f := newFixture(t, "mine")
+	f.pulls.Store("[" + prJSON(1, "me", "OWNER", "aaa", false) + "]")
+	f.poll(t)
+	id, err := f.db.EnqueueJob(store.JobKindWatch, "o/r", 1, "aaa", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.FinishJob(id, store.JobStatusError, "boom"); err != nil {
+		t.Fatal(err)
+	}
+	f.pulls.Store("[]")
+	f.poll(t)
+	job, err := f.db.GetJob(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pull, _ := f.db.GetPull("o/r", 1)
+	if job.Status != store.JobStatusDiscarded || pull.State != "closed" {
+		t.Fatalf("job=%#v pull=%#v", job, pull)
+	}
+}

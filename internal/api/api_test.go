@@ -14,17 +14,19 @@ import (
 	"testing"
 	"time"
 
+	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/store"
 )
 
 type apiFixture struct {
-	db     *store.DB
-	addr   string
-	token  string
-	state  string
-	cancel context.CancelFunc
-	stop   func()
+	db       *store.DB
+	language string
+	addr     string
+	token    string
+	state    string
+	cancel   context.CancelFunc
+	stop     func()
 }
 
 func newAPIFixture(t *testing.T) *apiFixture {
@@ -36,10 +38,11 @@ func newAPIFixture(t *testing.T) *apiFixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.Close() })
+	f := &apiFixture{db: db}
 	var requests int
 	ghServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { requests++; http.NotFound(w, r) }))
 	t.Cleanup(ghServer.Close)
-	cfg := func() (store.Config, error) { return store.Config{Model: "m"}, nil }
+	cfg := func() (store.Config, error) { return store.Config{Model: "m", Language: f.language}, nil }
 	h := NewServer(db, &gh.Client{BaseURL: ghServer.URL, HTTP: ghServer.Client()}, cfg)
 	state := t.TempDir()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -55,7 +58,7 @@ func newAPIFixture(t *testing.T) *apiFixture {
 	if err := json.Unmarshal(data, &info); err != nil {
 		t.Fatal(err)
 	}
-	f := &apiFixture{db: db, addr: addr, token: info.Token, state: state, cancel: cancel, stop: stop}
+	f.addr, f.token, f.state, f.cancel, f.stop = addr, info.Token, state, cancel, stop
 	t.Cleanup(func() { cancel(); time.Sleep(20 * time.Millisecond) })
 	_ = requests
 	return f
@@ -68,7 +71,7 @@ func (f *apiFixture) request(t *testing.T, method, path, token, host, body strin
 	if token != "" {
 		req.Header.Set("Authorization", token)
 	}
-	h := NewServer(f.db, &gh.Client{}, func() (store.Config, error) { return store.Config{Model: "m"}, nil })
+	h := NewServer(f.db, &gh.Client{}, func() (store.Config, error) { return store.Config{Model: "m", Language: f.language}, nil })
 	h.token = f.token
 	h.addr = f.addr
 	w := httptest.NewRecorder()
@@ -162,4 +165,63 @@ func TestPostRequiresConfirmAndServeFileLifecycle(t *testing.T) {
 func ExampleError_Error() {
 	fmt.Println((&Error{Status: 409, Message: "busy"}).Error())
 	// Output: busy
+}
+
+func TestStatusLanguageAndDraftDropPreview(t *testing.T) {
+	f := newAPIFixture(t)
+	f.language = "en"
+	w := f.request(t, "GET", "/api/status", "Bearer "+f.token, f.addr, "")
+	if w.Code != 200 {
+		t.Fatalf("status %d", w.Code)
+	}
+	var status Status
+	if err := json.Unmarshal(w.Body.Bytes(), &status); err != nil {
+		t.Fatal(err)
+	}
+	if status.Language != "en" || status.SchemaVersion != store.SchemaVersion {
+		t.Fatalf("status %#v", status)
+	}
+	d := store.Draft{ID: "draft-drop", Owner: "o", Repo: "r", Number: 7, HeadSHA: "h", Model: "m", Language: "en", Findings: []finding.Finding{{ID: "keep", Kind: finding.KindBug, Title: "keep", Path: "a.go", StartLine: 1, EndLine: 1, Inline: true}, {ID: "drop", Kind: finding.KindBug, Title: "drop", Path: "a.go", StartLine: 2, EndLine: 2, Inline: true}}}
+	if err := f.db.SaveDraft(&d); err != nil {
+		t.Fatal(err)
+	}
+	w = f.request(t, "GET", "/api/drafts/draft-drop?drop=drop", "Bearer "+f.token, f.addr, "")
+	if w.Code != 200 {
+		t.Fatalf("preview %d %s", w.Code, w.Body.String())
+	}
+	var response struct {
+		Preview string `json:"preview"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	notPosted := response.Preview[strings.Index(response.Preview, "Not posted:"):]
+	if !strings.Contains(notPosted, "- drop: dropped") {
+		t.Fatalf("drop preview %s", response.Preview)
+	}
+	inlineSection := response.Preview[strings.Index(response.Preview, "Inline comments:"):strings.Index(response.Preview, "Not posted:")]
+	if strings.Contains(inlineSection, `<!-- margo {"id":"drop"}`) {
+		t.Fatalf("dropped inline comment still present %s", response.Preview)
+	}
+	f.language = ""
+	w = f.request(t, "GET", "/api/status", "Bearer "+f.token, f.addr, "")
+	if err := json.Unmarshal(w.Body.Bytes(), &status); err != nil {
+		t.Fatal(err)
+	}
+	if status.Language != "zh" {
+		t.Fatalf("fallback language %#v", status)
+	}
+	f.language = "en"
+	w = f.request(t, "GET", "/api/drafts/draft-drop?drop=missing", "Bearer "+f.token, f.addr, "")
+	if w.Code != 400 {
+		t.Fatalf("unknown drop %d", w.Code)
+	}
+	client, err := DiscoverIn(f.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, preview, err := client.DraftPreview(context.Background(), "draft-drop", []string{"drop"})
+	if err != nil || preview == "" {
+		t.Fatalf("client preview %q %v", preview, err)
+	}
 }

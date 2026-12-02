@@ -151,6 +151,22 @@ margo discard <draft-id>
 
 Exit codes: `0` success, with or without findings; `1` runtime failure; `2` invalid arguments or configuration; `3` refused or canceled (for example a stale or already posted draft, an aborted confirmation, or Ctrl-C).
 
+## Tray application
+
+`margo-tray` is the optional native desktop tray UI. It talks to the local `margo serve` API, starts the service automatically when it is not running, shows review-ready drafts and job failures as notifications, and lets you inspect, drop, publish, retry, or trigger reviews. Closing the window only hides it; use the tray menu's quit item to exit the tray. The service keeps running when the tray exits.
+
+Build it on Windows as a GUI executable:
+
+```sh
+go build -ldflags -H=windowsgui -o margo-tray.exe ./cmd/margo-tray
+```
+
+On other desktops, build it without the Windows-specific flag:
+
+```sh
+go build ./cmd/margo-tray
+```
+
 ## GitHub authentication
 
 GitHub tokens are resolved in this order: `GH_TOKEN`, `GITHUB_TOKEN`, then `gh auth token`. `margo pr` uses the token to read pull request metadata, and `margo post` uses it to create the review. The token is used only inside the GitHub client and is not written to prompts, drafts, logs, or error messages.

@@ -1,0 +1,274 @@
+package tray
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"image/png"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/finding"
+	"github.com/klarkxy/margo/internal/runner"
+	"github.com/klarkxy/margo/internal/store"
+)
+
+type fakeClient struct {
+	status       api.Status
+	jobs         []store.Job
+	pulls        []store.Pull
+	drafts       []store.Draft
+	statusErr    error
+	previewDrops []string
+	postDrops    []string
+	postCalls    int
+	retried      []int64
+	retryErrs    map[int64]error
+	postErr      error
+}
+
+func (f *fakeClient) Status(context.Context) (api.Status, error) { return f.status, f.statusErr }
+func (f *fakeClient) Jobs(context.Context) ([]store.Job, error) {
+	return append([]store.Job(nil), f.jobs...), nil
+}
+func (f *fakeClient) Pulls(context.Context) ([]store.Pull, error) {
+	return append([]store.Pull(nil), f.pulls...), nil
+}
+func (f *fakeClient) Drafts(context.Context) ([]store.Draft, error) {
+	return append([]store.Draft(nil), f.drafts...), nil
+}
+func (f *fakeClient) DraftPreview(_ context.Context, id string, drop []string) (store.Draft, string, error) {
+	f.previewDrops = append([]string(nil), drop...)
+	for _, d := range f.drafts {
+		if d.ID == id {
+			return d, "preview", nil
+		}
+	}
+	return store.Draft{ID: id}, "preview", nil
+}
+func (f *fakeClient) EnqueueJob(context.Context, string, string, string, string, string, bool) (int64, error) {
+	return 1, nil
+}
+func (f *fakeClient) RetryJob(_ context.Context, id int64) error {
+	f.retried = append(f.retried, id)
+	return f.retryErrs[id]
+}
+func (f *fakeClient) DiscardJob(context.Context, int64) error { return nil }
+func (f *fakeClient) PostDraft(_ context.Context, id string, drop []string) (runner.PostResult, error) {
+	f.postCalls++
+	f.postDrops = append([]string(nil), drop...)
+	return runner.PostResult{Warnings: []string{"warn"}}, f.postErr
+}
+func (f *fakeClient) DiscardDraft(context.Context, string) error { return nil }
+func (f *fakeClient) Pause(context.Context) error                { return nil }
+func (f *fakeClient) Resume(context.Context) error               { return nil }
+
+func draft(id string) store.Draft {
+	return store.Draft{ID: id, Owner: "o", Repo: "r", Number: 7, Title: "t", Status: store.DraftOpen, CreatedAt: time.Now(), Findings: []finding.Finding{{ID: "b", Kind: finding.KindBug, Title: "bug"}, {ID: "s", Kind: finding.KindSecurity, Title: "sec"}, {ID: "i", Kind: finding.KindInvestigate, Title: "invest"}}}
+}
+
+func TestRefreshEventsAndOffline(t *testing.T) {
+	f := &fakeClient{status: api.Status{Language: "zh"}, jobs: []store.Job{{ID: 1, Repo: "o/r", Number: 7, Status: store.JobStatusRunning}}}
+	m := NewModel(f)
+	events, err := m.Refresh(context.Background())
+	if err != nil || len(events) != 0 {
+		t.Fatalf("first %#v %v", events, err)
+	}
+	f.jobs[0].Status = store.JobStatusDone
+	f.jobs[0].DraftID = "d1"
+	f.drafts = []store.Draft{draft("d1")}
+	events, err = m.Refresh(context.Background())
+	if err != nil || len(events) != 1 {
+		t.Fatalf("second %#v %v", events, err)
+	}
+	ready, ok := events[0].(EventDraftReady)
+	if !ok || ready.Findings != 2 || ready.DraftID != "d1" {
+		t.Fatalf("ready %#v", events[0])
+	}
+	events, _ = m.Refresh(context.Background())
+	if len(events) != 0 {
+		t.Fatalf("repeated %#v", events)
+	}
+
+	f.jobs = []store.Job{{ID: 2, Repo: "o/r", Number: 7, Status: store.JobStatusRunning}}
+	m = NewModel(f)
+	_, _ = m.Refresh(context.Background())
+	f.jobs[0].Status = store.JobStatusError
+	f.jobs[0].Error = "boom\nmore"
+	events, _ = m.Refresh(context.Background())
+	if len(events) != 1 {
+		t.Fatalf("error events %#v", events)
+	}
+	jerr, ok := events[0].(EventJobError)
+	if !ok || jerr.JobID != 2 || jerr.Error != "boom\nmore" {
+		t.Fatalf("error %#v", events[0])
+	}
+
+	f.statusErr = errors.New("down")
+	_, err = m.Refresh(context.Background())
+	if err == nil || m.TrayState() != StateOffline {
+		t.Fatalf("offline %v state %v", err, m.TrayState())
+	}
+}
+
+func TestTrayStatePriorityGroupsAndRetryAll(t *testing.T) {
+	f := &fakeClient{status: api.Status{Language: "zh"}, retryErrs: map[int64]error{3: errors.New("no")}}
+	m := NewModel(f)
+	if err := f.statusErr; err != nil {
+		t.Fatal(err)
+	}
+	f.jobs = []store.Job{{ID: 1, Repo: "z/z", Number: 2, Status: store.JobStatusRunning}, {ID: 2, Repo: "o/r", Number: 7, Status: store.JobStatusError}, {ID: 3, Repo: "o/r", Number: 8, Status: store.JobStatusError}}
+	f.drafts = []store.Draft{draft("d1")}
+	f.pulls = []store.Pull{{Repo: "o/r", Number: 7, Title: "tracked", Tracked: true, State: "open", Eligible: true}, {Repo: "m/m", Number: 1, Title: "manual", Tracked: true, State: "open", Eligible: false}}
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.TrayState(); got != StateError {
+		t.Fatalf("state %v", got)
+	}
+	groups := m.Groups()
+	if len(groups) != 3 || groups[0].Repo != "o/r" {
+		t.Fatalf("groups %#v", groups)
+	}
+	var manual, direct PRItem
+	for _, g := range groups {
+		for _, it := range g.Items {
+			if it.Repo == "m/m" {
+				manual = it
+			}
+			if it.Repo == "z/z" {
+				direct = it
+			}
+		}
+	}
+	if manual.Badge != BadgeManual || direct.Badge != BadgeRunning {
+		t.Fatalf("badges %#v %#v", manual, direct)
+	}
+	var seven PRItem
+	for _, it := range groups[0].Items {
+		if it.Number == 7 {
+			seven = it
+		}
+	}
+	if seven.Badge != BadgeError || !seven.HasDraft {
+		t.Fatalf("seven %#v", seven)
+	}
+	err := m.RetryAll(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "job 3") || len(f.retried) != 2 {
+		t.Fatalf("retry all %v %#v", err, f.retried)
+	}
+
+	f.jobs = []store.Job{{ID: 1, Repo: "o/r", Number: 7, Status: store.JobStatusRunning}}
+	f.drafts = []store.Draft{draft("d1")}
+	m = NewModel(f)
+	_, _ = m.Refresh(context.Background())
+	if m.TrayState() != StatePending {
+		t.Fatalf("pending precedence %v", m.TrayState())
+	}
+	f.drafts = nil
+	m = NewModel(f)
+	_, _ = m.Refresh(context.Background())
+	if m.TrayState() != StateBusy {
+		t.Fatalf("busy %v", m.TrayState())
+	}
+	f.jobs = nil
+	m = NewModel(f)
+	_, _ = m.Refresh(context.Background())
+	if m.TrayState() != StateIdle {
+		t.Fatalf("idle %v", m.TrayState())
+	}
+}
+
+func TestPublishFlowUsesConfirmedDrops(t *testing.T) {
+	d := draft("d1")
+	f := &fakeClient{status: api.Status{Language: "zh"}, drafts: []store.Draft{d}}
+	m := NewModel(f)
+	m.SetDropped("d1", "s", true)
+	m.SetDropped("d1", "b", true)
+	if err := m.ConfirmPublish(context.Background()); err == nil {
+		t.Fatal("unconfirmed publish")
+	}
+	if f.postCalls != 0 {
+		t.Fatal("post before confirm")
+	}
+	if err := m.PreparePublish(context.Background(), "d1"); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"b", "s"}
+	if !reflect.DeepEqual(f.previewDrops, want) {
+		t.Fatalf("preview drops %#v", f.previewDrops)
+	}
+	if err := m.ConfirmPublish(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if f.postCalls != 1 || !reflect.DeepEqual(f.postDrops, want) {
+		t.Fatalf("post %#v %#v", f.postCalls, f.postDrops)
+	}
+	if got := m.DropList("d1"); len(got) != 0 {
+		t.Fatalf("drops not cleared %#v", got)
+	}
+	open, _, _, warnings := m.ConfirmState()
+	if open || len(warnings) != 1 {
+		t.Fatalf("state %v %#v", open, warnings)
+	}
+}
+
+func TestStringsNotificationsAndIcon(t *testing.T) {
+	if len(stringTable["zh"]) != len(stringTable["en"]) {
+		t.Fatal("string key count differs")
+	}
+	for key := range stringTable["zh"] {
+		if stringTable["en"][key] == "" {
+			t.Fatalf("missing en %s", key)
+		}
+	}
+	for key := range stringTable["en"] {
+		if stringTable["zh"][key] == "" {
+			t.Fatalf("missing zh %s", key)
+		}
+	}
+	title, body, id := NotificationText("zh", EventDraftReady{Repo: "o/r", Number: 7, DraftID: "d", Findings: 2})
+	if title != "Margo" || body != "Margo 对 o/r#7 有 2 条意见" || id != "draft:d" {
+		t.Fatalf("zh %q %q %q", title, body, id)
+	}
+	_, body, _ = NotificationText("en", EventDraftReady{Repo: "o/r", Number: 7, Findings: 2})
+	if body != "Margo has 2 comments on o/r#7" {
+		t.Fatalf("en %q", body)
+	}
+	_, body, _ = NotificationText("zh", EventDraftReady{Repo: "o/r", Number: 7, Findings: 0})
+	if body != "Margo 看过 o/r#7 了，没有意见" {
+		t.Fatalf("zero %q", body)
+	}
+	_, body, id = NotificationText("en", EventJobError{Repo: "o/r", Number: 7, JobID: 4, Error: "first\nsecond"})
+	if body != "Margo could not review o/r#7: first" || id != "job:4" {
+		t.Fatalf("error %q %q", body, id)
+	}
+	for _, state := range []State{StateIdle, StateBusy, StatePending, StateError, StateOffline} {
+		img, err := png.Decode(bytes.NewReader(StatusIcon(state, false)))
+		if err != nil || img.Bounds().Dx() != 32 || img.Bounds().Dy() != 32 {
+			t.Fatalf("icon %v %v", state, err)
+		}
+	}
+}
+
+func TestViewRenderStates(t *testing.T) {
+	d := draft("d1")
+	d.Rechecks = []finding.Recheck{{ID: "b", Status: finding.RecheckResolved, Title: "bug", Note: "fixed"}}
+	f := &fakeClient{status: api.Status{Language: "zh", Version: "v"}, drafts: []store.Draft{d}, pulls: []store.Pull{{Repo: "o/r", Number: 7, Title: "t", Tracked: true, State: "open", Eligible: true}}}
+	m := NewModel(f)
+	_ = ui.Render(m.View, 900, 600, 1)
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	m.Select("o/r", 7)
+	_ = ui.Render(m.View, 900, 600, 1)
+	m.SetDropped("d1", "b", true)
+	if err := m.PreparePublish(context.Background(), "d1"); err != nil {
+		t.Fatal(err)
+	}
+	_ = ui.Render(m.View, 900, 600, 1)
+}

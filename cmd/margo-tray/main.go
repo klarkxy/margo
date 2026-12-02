@@ -1,0 +1,359 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"log"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"sync"
+	"time"
+
+	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/ui"
+	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/runner"
+	"github.com/klarkxy/margo/internal/store"
+	trayapp "github.com/klarkxy/margo/internal/tray"
+)
+
+type clientHolder struct {
+	mu sync.RWMutex
+	c  *api.Client
+}
+
+func (h *clientHolder) set(c *api.Client) { h.mu.Lock(); h.c = c; h.mu.Unlock() }
+func (h *clientHolder) get() (*api.Client, error) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if h.c == nil {
+		return nil, api.ErrNotRunning
+	}
+	return h.c, nil
+}
+func (h *clientHolder) Status(ctx context.Context) (api.Status, error) {
+	c, e := h.get()
+	if e != nil {
+		return api.Status{}, e
+	}
+	return c.Status(ctx)
+}
+func (h *clientHolder) Jobs(ctx context.Context) ([]store.Job, error) {
+	c, e := h.get()
+	if e != nil {
+		return nil, e
+	}
+	return c.Jobs(ctx)
+}
+func (h *clientHolder) Pulls(ctx context.Context) ([]store.Pull, error) {
+	c, e := h.get()
+	if e != nil {
+		return nil, e
+	}
+	return c.Pulls(ctx)
+}
+func (h *clientHolder) Drafts(ctx context.Context) ([]store.Draft, error) {
+	c, e := h.get()
+	if e != nil {
+		return nil, e
+	}
+	return c.Drafts(ctx)
+}
+func (h *clientHolder) DraftPreview(ctx context.Context, id string, drop []string) (store.Draft, string, error) {
+	c, e := h.get()
+	if e != nil {
+		return store.Draft{}, "", e
+	}
+	return c.DraftPreview(ctx, id, drop)
+}
+func (h *clientHolder) EnqueueJob(ctx context.Context, pr, m, ef, p, t string, full bool) (int64, error) {
+	c, e := h.get()
+	if e != nil {
+		return 0, e
+	}
+	return c.EnqueueJob(ctx, pr, m, ef, p, t, full)
+}
+func (h *clientHolder) RetryJob(ctx context.Context, id int64) error {
+	c, e := h.get()
+	if e != nil {
+		return e
+	}
+	return c.RetryJob(ctx, id)
+}
+func (h *clientHolder) DiscardJob(ctx context.Context, id int64) error {
+	c, e := h.get()
+	if e != nil {
+		return e
+	}
+	return c.DiscardJob(ctx, id)
+}
+func (h *clientHolder) PostDraft(ctx context.Context, id string, drop []string) (runner.PostResult, error) {
+	c, e := h.get()
+	if e != nil {
+		return runner.PostResult{}, e
+	}
+	return c.PostDraft(ctx, id, drop)
+}
+func (h *clientHolder) DiscardDraft(ctx context.Context, id string) error {
+	c, e := h.get()
+	if e != nil {
+		return e
+	}
+	return c.DiscardDraft(ctx, id)
+}
+func (h *clientHolder) Pause(ctx context.Context) error {
+	c, e := h.get()
+	if e != nil {
+		return e
+	}
+	return c.Pause(ctx)
+}
+func (h *clientHolder) Resume(ctx context.Context) error {
+	c, e := h.get()
+	if e != nil {
+		return e
+	}
+	return c.Resume(ctx)
+}
+
+func serviceExecutable() (string, error) {
+	exe, err := os.Executable()
+	if err == nil {
+		name := "margo"
+		if runtime.GOOS == "windows" {
+			name += ".exe"
+		}
+		candidate := filepath.Join(filepath.Dir(exe), name)
+		if st, statErr := os.Stat(candidate); statErr == nil && !st.IsDir() {
+			return candidate, nil
+		}
+	}
+	return exec.LookPath("margo")
+}
+
+func spawnService() error {
+	exe, err := serviceExecutable()
+	if err != nil {
+		return err
+	}
+	cache, err := store.CacheDir()
+	if err != nil {
+		return err
+	}
+	state := filepath.Join(cache, "state")
+	if err := os.MkdirAll(state, 0o700); err != nil {
+		return err
+	}
+	logFile, err := os.OpenFile(filepath.Join(state, "serve.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return err
+	}
+	defer logFile.Close()
+	cmd := exec.Command(exe, "serve")
+	cmd.Stdout = logFile
+	cmd.Stderr = logFile
+	configureServiceProcess(cmd)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	return cmd.Process.Release()
+}
+
+func discoverOrStart(ctx context.Context) (*api.Client, error) {
+	client, err := api.Discover()
+	if err == nil || !errors.Is(err, api.ErrNotRunning) {
+		return client, err
+	}
+	if err := spawnService(); err != nil {
+		return nil, err
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		client, err = api.Discover()
+		if err == nil {
+			return client, nil
+		}
+		if time.Now().After(deadline) {
+			return nil, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+}
+
+type notifyTarget struct {
+	repo   string
+	number int
+}
+
+func main() {
+	log.SetFlags(0)
+	app := mygo.App
+	app.SetName("Margo")
+	if !app.RequestSingleInstanceLock() {
+		return
+	}
+	holder := &clientHolder{}
+	model := trayapp.NewModel(holder)
+	pollCtx, stopPoll := context.WithCancel(context.Background())
+	wakePoll := make(chan struct{}, 1)
+	triggerPoll := func() {
+		select {
+		case wakePoll <- struct{}{}:
+		default:
+		}
+	}
+	model.Quit = app.Quit
+	var win *mygo.Window
+	var trayIcon *mygo.Tray
+	var targetsMu sync.Mutex
+	targets := map[string]notifyTarget{}
+	quitting := false
+	showWindow := func() {
+		if win != nil {
+			win.Show()
+			win.Focus()
+		}
+	}
+	app.OnSecondInstance(func([]string, string) { showWindow() })
+	app.OnWindowAllClosed(func() {})
+	app.OnBeforeQuit(func(*mygo.QuitEvent) { quitting = true; stopPoll() })
+	app.OnNotificationClick(func(id string) {
+		targetsMu.Lock()
+		target, ok := targets[id]
+		targetsMu.Unlock()
+		if ok {
+			model.Select(target.repo, target.number)
+		}
+		showWindow()
+	})
+	app.WhenReady(func() {
+		win = mygo.NewWindow(mygo.WindowOptions{Title: "Margo", Width: 1100, Height: 720, Hidden: true, Content: ui.View(model.View)})
+		model.Redraw = win.Invalidate
+		win.OnClose(func(e *mygo.CloseEvent) {
+			if !quitting {
+				e.PreventDefault()
+				win.Hide()
+			}
+		})
+		makeMenu := func() *mygo.Menu {
+			status, _, _, _, _, online := model.Snapshot()
+			pauseLabel := model.Text("pause")
+			if status.Paused {
+				pauseLabel = model.Text("resume")
+			}
+			return mygo.NewMenu([]*mygo.MenuItem{
+				{Label: model.Text("openMargo"), Click: func(*mygo.MenuItem, *mygo.Window) { showWindow() }},
+				{Label: pauseLabel, Disabled: !online, Click: func(*mygo.MenuItem, *mygo.Window) {
+					model.Run(func(ctx context.Context) error {
+						if status.Paused {
+							return model.Resume(ctx)
+						}
+						return model.Pause(ctx)
+					})
+				}},
+				{Label: model.Text("openAtLogin"), Type: mygo.MenuItemCheckbox, Checked: app.OpenAtLogin(), Click: func(item *mygo.MenuItem, _ *mygo.Window) { _ = app.SetOpenAtLogin(item.IsChecked()) }},
+				mygo.Separator(),
+				{Label: model.Text("quitTray"), Click: func(*mygo.MenuItem, *mygo.Window) { app.Quit() }},
+			})
+		}
+		menu := makeMenu()
+		var err error
+		trayIcon, err = mygo.NewTray(mygo.TrayOptions{ID: "margo", Icon: trayapp.StatusIcon(trayapp.StateOffline, false), IconIsTemplate: false, ToolTip: model.Text("tipOffline")})
+		if err != nil {
+			log.Println("tray:", err)
+			showWindow()
+		}
+		if trayIcon != nil {
+			trayIcon.OnAppearanceChange(func() { updateTray(trayIcon, model) })
+			updateTray(trayIcon, model)
+			if runtime.GOOS == "linux" {
+				trayIcon.SetMenu(menu)
+			} else {
+				trayIcon.OnClick(showWindow)
+				trayIcon.OnRightClick(func() { trayIcon.SetMenu(makeMenu()); defer trayIcon.SetMenu(nil); trayIcon.PopUpMenu() })
+			}
+		}
+		startService := func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			client, err := discoverOrStart(ctx)
+			if err == nil {
+				holder.set(client)
+			}
+			if err == nil {
+				triggerPoll()
+			}
+			if win != nil {
+				win.Invalidate()
+			}
+			if trayIcon != nil {
+				updateTray(trayIcon, model)
+			}
+		}
+		model.StartService = startService
+		go startService()
+		go func() {
+			ticker := time.NewTicker(3 * time.Second)
+			defer ticker.Stop()
+			refresh := func() {
+				events, refreshErr := model.Refresh(pollCtx)
+				if refreshErr != nil && pollCtx.Err() == nil {
+					if client, err := api.Discover(); err == nil {
+						holder.set(client)
+						events, _ = model.Refresh(pollCtx)
+					}
+				}
+				if pollCtx.Err() != nil {
+					return
+				}
+				language := model.Language()
+				for _, event := range events {
+					title, body, id := trayapp.NotificationText(language, event)
+					targetsMu.Lock()
+					switch e := event.(type) {
+					case trayapp.EventDraftReady:
+						targets[id] = notifyTarget{e.Repo, e.Number}
+					case trayapp.EventJobError:
+						targets[id] = notifyTarget{e.Repo, e.Number}
+					}
+					targetsMu.Unlock()
+					_ = mygo.NewNotification(mygo.NotificationOptions{ID: id, Title: title, Body: body}).Show()
+				}
+				if trayIcon != nil {
+					updateTray(trayIcon, model)
+					if runtime.GOOS == "linux" {
+						trayIcon.SetMenu(makeMenu())
+					}
+				}
+				if win != nil {
+					win.Invalidate()
+				}
+			}
+			for {
+				select {
+				case <-pollCtx.Done():
+					return
+				case <-ticker.C:
+					refresh()
+				case <-wakePoll:
+					refresh()
+				}
+			}
+		}()
+	})
+	if err := app.Run(); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func updateTray(t *mygo.Tray, model *trayapp.Model) {
+	state := model.TrayState()
+	_ = t.SetIcon(trayapp.StatusIcon(state, t.Dark()), false)
+	t.SetToolTip(model.Tooltip())
+}

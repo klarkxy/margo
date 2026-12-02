@@ -464,6 +464,11 @@ func (db *DB) CancelQueuedJobs(repo string, number int) error {
 	return err
 }
 
+func (db *DB) DiscardErrorJobs(repo string, number int) error {
+	_, err := db.sql.Exec(`UPDATE jobs SET status = ?, finished_at = ? WHERE repo = ? AND number = ? AND kind != ? AND status = ?`, JobStatusDiscarded, time.Now().UnixMilli(), strings.ToLower(repo), number, JobKindDirect, JobStatusError)
+	return err
+}
+
 func (db *DB) HeadHandled(repo string, number int, head string) bool {
 	var count int
 	if err := db.sql.QueryRow(`SELECT COUNT(1) FROM jobs WHERE repo = ? AND number = ? AND ((lower(COALESCE(head_sha, '')) = lower(?) AND status IN (?, ?, ?, ?, ?)) OR (COALESCE(head_sha, '') = '' AND status IN (?, ?)))`, strings.ToLower(repo), number, head, JobStatusQueued, JobStatusRunning, JobStatusDone, JobStatusError, JobStatusDiscarded, JobStatusQueued, JobStatusRunning).Scan(&count); err != nil {
