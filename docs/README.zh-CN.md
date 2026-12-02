@@ -181,4 +181,4 @@ Margo 会先探测 `127.0.0.1` 上的本地 magpie 网关（默认端口 `3425`�
 
 ## 许可证
 
-Margo 按 Star And Thank Author License (SATA) 2.1 发布。见 [LICENSE.txt](../LICENSE.txt)。
+Copyright 2026 klarkxy。Margo 按 Apache License 2.0 发布，见 [LICENSE](../LICENSE)。

@@ -181,4 +181,4 @@ If no doctor result exists for a model, Margo runs the protocol checks automatic
 
 ## License
 
-Margo is distributed under the Star And Thank Author License (SATA) 2.1. See [LICENSE.txt](LICENSE.txt).
+Copyright 2026 klarkxy. Margo is licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE).

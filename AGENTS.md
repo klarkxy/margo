@@ -1,7 +1,7 @@
 # Margo: instructions for coding agents
 
 - Design: `docs/design.md` is authoritative. Read it before changing behavior.
-- Go: `go.mod` pins `toolchain go1.27.4`; with `GOTOOLCHAIN=auto` an older local Go downloads it automatically. Use well-maintained third-party libraries where they fit instead of reimplementing them. Licenses must be permissive (MIT, BSD, Apache-2.0 or similar; no GPL or AGPL) to stay compatible with SATA, and pinned versions must have been published at least 7 days earlier.
+- Go: `go.mod` pins `toolchain go1.27.4`; with `GOTOOLCHAIN=auto` an older local Go downloads it automatically. Use well-maintained third-party libraries where they fit instead of reimplementing them. Licenses must be permissive (MIT, BSD, Apache-2.0 or similar; no GPL or AGPL) to stay compatible with Margo's Apache-2.0 license, and pinned versions must have been published at least 7 days earlier.
 - Checks: `gofmt -l cmd internal prompts`, `go vet ./...`, `go test ./...`.
 - Prompts live in `prompts/*.md` and are embedded; templates are rendered single-pass. Keep L0 (tools + `system.md`), L1 (`context-repo.md`) and L2 (`context-change.md`) byte-identical across all agents of one review; role differences go only in the task templates. See design section 7.0.
 - Eval: `go run ./cmd/margo-eval run eval/cases/<case>.json --model <id>`. Cases clone into the user cache dir and run their `setup` commands there. Auto-matching is only a hint; findings are judged manually.

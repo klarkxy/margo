@@ -2,7 +2,7 @@
 
 > Margo has notes.
 
-状态：草案，待确认后开工。仓库公开，许可证为 SATA 2.1（见 14）。
+状态：四个阶段均已实现（见 13）。仓库公开，许可证为 Apache-2.0（见 14）。
 
 Margo 是项目的角色，名字即取自她。角色只用于品牌与界面：README、托盘、通知采用她的口吻（如"Margo 对 #19 有 3 条意见"）。发布到 GitHub 的评论保持中性、专业的写法，提示词中也不加入人设。
 
@@ -67,7 +67,7 @@ eval/cases/         评测用例
 
 两个可执行文件按是否有 GUI 划分：`margo` 是 console 子系统，agent 能拿到 stdout 和退出码，也能在 CI 和无界面环境运行；`margo-tray` 用 `-H windowsgui` 构建，开机启动时不弹出控制台窗口，MyGo 及其依赖只进入这个可执行文件。两者不拆成独立模块，避免把 `internal/` 下的包变成公开 API。
 
-依赖：git 和 GitHub 操作分别调用本机 `git` 与 HTTP API。合适的成熟第三方库直接使用，不重复实现；许可证须为 MIT、BSD、Apache-2.0 等宽松许可证，不使用 GPL 系，以保持与 SATA 兼容；固定的版本至少发布满 7 天。已使用的依赖：`github.com/kaptinlin/jsonrepair`（7.6 的 JSON 修复）。第三阶段加入 `modernc.org/sqlite`（BSD-3，纯 Go，无 cgo）和 `github.com/gofrs/flock`（BSD-3，服务单实例锁）；第四阶段 `margo-tray` 加入 `github.com/egoist/mygo`（MIT）。
+依赖：git 和 GitHub 操作分别调用本机 `git` 与 HTTP API。合适的成熟第三方库直接使用，不重复实现；许可证须为 MIT、BSD、Apache-2.0 等宽松许可证，不使用 GPL 系，以保持与 Apache-2.0 兼容；固定的版本至少发布满 7 天。已使用的依赖：`github.com/kaptinlin/jsonrepair`（7.6 的 JSON 修复）。第三阶段加入 `modernc.org/sqlite`（BSD-3，纯 Go，无 cgo）和 `github.com/gofrs/flock`（BSD-3，服务单实例锁）；第四阶段 `margo-tray` 加入 `github.com/egoist/mygo`（MIT）。
 
 ## 3. 核心数据
 
@@ -761,7 +761,7 @@ margo serve（服务）─────────┘        ▲
 - `go.mod` 写 `go 1.27.3`（MyGo 的最低要求）和 `toolchain go1.27.4`（截至 2026-12-01 的最新稳定版）。本机 Go 是 1.22.5，但 `GOTOOLCHAIN=auto`，构建时会自动下载对应版本，不需要改系统安装。
 - 需要本机已安装 `git`（worktree 与 `:(glob)` pathspec 需要较新版本，本机是 2.46）；第二阶段起需要可用的 GitHub token，可以来自环境变量或已登录的 `gh`。
 - 仓库公开，地址 `github.com/klarkxy/margo`，Go 模块路径相同。
-- 许可证：复制 `klarkxy/sata-license` 的 `LICENSE-template.txt` 为 `LICENSE.txt`，版权行填 `2026 klarkxy(https://github.com/klarkxy)`，Project Url 填 `https://github.com/klarkxy/margo`，其余条款不改。
+- 许可证：Apache-2.0，根目录 `LICENSE` 为官方全文，不做改动；版权声明 `Copyright 2026 klarkxy` 写在两份 README 的许可证一节。2026-12-02 由 SATA 2.1 改为 Apache-2.0，当时代码只有一位作者。
 - 根目录 `README.md` 用英文，中文版放在 `docs/README.zh-CN.md`，两者互相链接、内容对等。本设计稿暂时保持中文。
 - 依赖版本按 7 天规则固定，截至 2026-12-01：`modernc.org/sqlite` v1.63.0（2026-11-22 发布；v1.64.0 当天发布，暂不用），`github.com/gofrs/flock` v0.13.2（2026-11-08），`github.com/egoist/mygo` v0.10.0（2026-11-17，要求 Go 1.27.3 以上，与本仓库的工具链一致）。
 - `margo-tray` 在 Windows 上用 `-ldflags -H=windowsgui` 构建；只有原生 UI 窗口时不需要 WebView2，Linux 上需要 GTK 3，托盘图标还需要 `libayatana-appindicator3`。
