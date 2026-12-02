@@ -561,7 +561,7 @@ margo-tray                     托盘与原生 UI（第四阶段），单独的�
 
 ```json
 {
-  "model": "deepseek/deepseek-chat",
+  "model": "deepseek/deepseek-flash",
   "effort": "high",
   "language": "zh",
   "concurrency": 3,
@@ -569,13 +569,13 @@ margo-tray                     托盘与原生 UI（第四阶段），单独的�
   "idle_timeout": "2m",
   "timeout": "45m",
   "models": {
-    "anthropic/claude-sonnet-4": { "effort": "high", "idle_timeout": "5m" }
+    "anthropic/claude-sonnet-5-5": { "effort": "high", "idle_timeout": "5m" }
   },
   "repos": [
-    { "name": "owner/repo", "path": "/path/to/local/clone", "watch": true, "model": "openai/gpt-5", "effort": "low" }
+    { "name": "owner/repo", "path": "/path/to/local/clone", "watch": true, "model": "openai/gpt-6.2-astra", "effort": "low" }
   ],
   "people": [
-    { "login": "teammate", "model": "deepseek/deepseek-chat", "effort": "low" }
+    { "login": "teammate", "model": "deepseek/deepseek-flash", "effort": "low" }
   ],
   "watch": {
     "interval": "2m",

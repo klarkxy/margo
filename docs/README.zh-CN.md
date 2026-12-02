@@ -41,7 +41,7 @@ margo review --base <revision> [--head <revision>]
 ```sh
 margo review --json
 margo review --md
-margo review -v --model deepseek/deepseek-chat --effort low --plan survey --timeout 45m
+margo review -v --model deepseek/deepseek-flash --effort low --plan survey --timeout 45m
 ```
 
 `--plan` 支持 `survey`（默认：先调研改动，再按方向分叉审查）和 `groups`（按文件分组审查）。Margo 不设验证过滤阶段，是否属于误报由读者或调用 Margo 的 agent 自行判断。
@@ -50,8 +50,8 @@ margo review -v --model deepseek/deepseek-chat --effort low --plan survey --time
 
 ```sh
 margo models
-margo models --set deepseek/deepseek-chat
-margo models --set openai/gpt-5 --repo owner/repo
+margo models --set deepseek/deepseek-flash
+margo models --set openai/gpt-6.2-astra --repo owner/repo
 margo models --repo .
 ```
 
@@ -90,18 +90,18 @@ margo doctor [model]
 
 ```json
 {
-  "model": "deepseek/deepseek-chat",
+  "model": "deepseek/deepseek-flash",
   "effort": "high",
   "idle_timeout": "2m",
   "timeout": "45m",
   "models": {
-    "anthropic/claude-sonnet-4": { "effort": "high", "idle_timeout": "5m" }
+    "anthropic/claude-sonnet-5-5": { "effort": "high", "idle_timeout": "5m" }
   },
   "repos": [
     {
       "name": "owner/repo",
       "path": "/path/to/local/clone",
-      "model": "openai/gpt-5",
+      "model": "openai/gpt-6.2-astra",
       "effort": "low"
     }
   ]
@@ -124,7 +124,7 @@ margo doctor [model]
 为处于 open 状态的 pull request 生成本地审查草稿：
 
 ```sh
-margo pr owner/repo#123 --model deepseek/deepseek-chat
+margo pr owner/repo#123 --model deepseek/deepseek-flash
 margo pr owner/repo#123 --full
 ```
 

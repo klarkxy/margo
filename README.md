@@ -41,7 +41,7 @@ Choose output format and execution options:
 ```sh
 margo review --json
 margo review --md
-margo review -v --model deepseek/deepseek-chat --effort low --plan survey --timeout 45m
+margo review -v --model deepseek/deepseek-flash --effort low --plan survey --timeout 45m
 ```
 
 `--plan` accepts `survey` (the default: survey the change first, then fork into direction reviewers) or `groups` (file-group reviewers). Margo does not run a verification pass to suppress findings; whether a finding is a false positive is left to the reader or the agent invoking Margo.
@@ -50,8 +50,8 @@ List tool-capable models available from your configured providers, or save a sel
 
 ```sh
 margo models
-margo models --set deepseek/deepseek-chat
-margo models --set openai/gpt-5 --repo owner/repo
+margo models --set deepseek/deepseek-flash
+margo models --set openai/gpt-6.2-astra --repo owner/repo
 margo models --repo .
 ```
 
@@ -90,18 +90,18 @@ If no doctor result is cached for a model, Margo runs protocol checks automatica
 
 ```json
 {
-  "model": "deepseek/deepseek-chat",
+  "model": "deepseek/deepseek-flash",
   "effort": "high",
   "idle_timeout": "2m",
   "timeout": "45m",
   "models": {
-    "anthropic/claude-sonnet-4": { "effort": "high", "idle_timeout": "5m" }
+    "anthropic/claude-sonnet-5-5": { "effort": "high", "idle_timeout": "5m" }
   },
   "repos": [
     {
       "name": "owner/repo",
       "path": "/path/to/local/clone",
-      "model": "openai/gpt-5",
+      "model": "openai/gpt-6.2-astra",
       "effort": "low"
     }
   ]
@@ -124,7 +124,7 @@ For `margo pr`, Margo matches the repo entry whose `name` equals the pull reques
 Create a local review draft for an open pull request:
 
 ```sh
-margo pr owner/repo#123 --model deepseek/deepseek-chat
+margo pr owner/repo#123 --model deepseek/deepseek-flash
 margo pr owner/repo#123 --full
 ```
 
