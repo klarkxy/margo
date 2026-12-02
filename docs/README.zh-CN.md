@@ -97,6 +97,7 @@ margo doctor [model]
   "models": {
     "anthropic/claude-sonnet-5-5": { "effort": "high", "idle_timeout": "5m" }
   },
+  "watch": { "auto_post": false },
   "repos": [
     {
       "name": "owner/repo",
@@ -116,6 +117,8 @@ margo doctor [model]
 - `timeout`：`--timeout` > 顶层 `timeout` > 无上限
 
 `models` 下的键按最终选中的模型 ID 匹配，无论其来自命令行参数、仓库条目还是顶层配置。运行前，Margo 会在 stderr 输出 `model: <id> (<source>)`，其中 `<source>` 为 `flag`、`repo <name-or-path>` 或 `config`。
+
+`watch.auto_post` 默认为 `false`。为 `true` 时，服务执行的任务（显式入队和轮询审查）在成功后按与人工发布相同的路径自动发布草稿，不做额外的内容过滤；直接执行的 `margo pr` 不受影响。自动发布失败时，草稿保持 `open` 以供人工发布，错误会写入服务日志。
 
 执行 `margo pr` 时，Margo 匹配 `name` 与 PR 所在 `owner/repo` 相同的仓库条目（忽略大小写）。执行 `margo review` 时，先将当前仓库的 git 根目录与条目的 `path` 匹配，未命中再通过 git remotes 匹配 `name`。Margo 绝不从被审查仓库本身读取模型、推理强度或超时设置，仓库路径和 remote 仅用于定位 `config.json` 中的对应条目。
 
@@ -138,7 +141,7 @@ margo pr owner/repo#123 --full
 }
 ```
 
-如果未找到匹配条目且当前目录的某个 git remote 指向该 GitHub 仓库，Margo 会直接使用当前目录作为本地 clone。命令会将 `refs/pull/<number>/head` 拉取到 `refs/margo/pull/<number>/head`，在临时 worktree 中审查 merge-base 区间，并将草稿保存到 SQLite 数据库 `os.UserCacheDir()/margo/state/margo.db`，不会自动发布。旧版本的 `drafts/*.json` 草稿会在首次使用时自动导入并迁移至 `drafts.migrated/`。保存新草稿时，同一 PR 尚未发布的旧草稿会被标记为 `stale`。
+如果未找到匹配条目且当前目录的某个 git remote 指向该 GitHub 仓库，Margo 会直接使用当前目录作为本地 clone。命令会将 `refs/pull/<number>/head` 拉取到 `refs/margo/pull/<number>/head`，在临时 worktree 中审查 merge-base 区间，并将草稿保存到 SQLite 数据库 `os.UserCacheDir()/margo/state/margo.db`，直接执行时不会自动发布。旧版本的 `drafts/*.json` 草稿会在首次使用时自动导入并迁移至 `drafts.migrated/`。保存新草稿时，同一 PR 尚未发布的旧草稿会被标记为 `stale`。
 
 当某个 PR 已经发布过审查后，后续再对其运行 `margo pr` 时，只要新 head 是上次已审查 head 的线性后代，Margo 会自动执行增量复审：审查者仅查看新增提交，但文件清单与行号定位仍覆盖整个 PR。已发布过的发现不会重复报告；Margo 会复查尚未关闭的发现，并在确认修复后回复原讨论线程。若发生 force push、存在合并提交、merge-base 变化或指定了 `--full`，则会强制完整复审。存在增量信息时，JSON 输出会包含 `since` 和 `rechecks`。
 
@@ -190,7 +193,7 @@ margo discard <draft-id>
 
 ## 桌面托盘
 
-`margo-tray` 是可选的原生桌面托盘应用。它仅通过本地 `margo serve` API 通信，服务未运行时会自动拉起，通过系统通知提醒待发布草稿和失败任务，并支持检查、剔除、发布、重试或手动触发审查。关闭窗口只会将其隐藏，如需退出托盘请使用托盘菜单中的退出项；托盘退出后后台服务仍会继续运行。
+`margo-tray` 是可选的原生桌面托盘应用。`margo-tray.exe` 可独立使用：双击后会通过隐藏的 `margo-tray serve` 子命令在独立进程中启动自己的后台服务，托盘用途无需 `margo.exe`。托盘 UI 仅通过本地服务 API 通信，通过系统通知提醒待发布草稿和失败任务，并支持检查、剔除、发布、重试或手动触发审查。关闭窗口只会将其隐藏，如需退出托盘请使用托盘菜单中的退出项；托盘退出后后台服务仍会继续运行。命令行使用仍需要 `margo.exe`。
 
 在 Windows 上构建为 GUI 可执行文件：
 

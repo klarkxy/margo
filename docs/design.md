@@ -11,7 +11,7 @@ Margo 是项目的角色，名字即取自她。角色只用于品牌与界面�
 目标：
 
 - 本地审查代码改动：默认审当前未提交改动，也可审两个提交之间的区间（`base...head`）。
-- 轮询 GitHub 上关注的 PR，发现新提交后生成审查草稿，人工确认后再以一次 review 发布，附行内评论；再次 push 后做增量复审，在原线程里回复已解决的发现。
+- 轮询 GitHub 上关注的 PR，发现新提交后生成审查草稿，默认人工确认后再以一次附行内评论的 review 发布；`watch.auto_post` 为 true 时由服务自动发布；再次 push 后做增量复审，在原线程里回复已解决的发现。
 - CLI 是主要入口，调用方多为 agent：本地命令一律同步执行、不依赖后台服务。后台服务 `margo serve` 负责队列与轮询；托盘 `margo-tray` 只是连接服务的可视化客户端。三者在同一个 Go 模块里，共用同一套核心包。
 - 支持三种常见模型协议（OpenAI Chat Completions、OpenAI Responses、Anthropic Messages），由用户配置；检测到本机 magpie 网关时自动接入并获取模型列表。
 
@@ -21,7 +21,6 @@ Margo 是项目的角色，名字即取自她。角色只用于品牌与界面�
 - GitHub webhook、对外服务的网关模式。`margo serve` 只监听本机回环地址，供本机的 CLI 与托盘使用；服务端审查直接在 GitHub Actions 里运行同一个 CLI。
 - 让 agent 修改代码、执行 bash 或运行测试。
 - 批准（APPROVE）或请求修改（REQUEST_CHANGES）。发布的 review 一律是 `COMMENT`。
-- 不经人工确认的自动发布。
 - 跨机器协调：不同机器（可能是不同的人）各自部署的 Margo 各自处理，不互相去重。
 - 暂不考虑：Docker 部署、团队审查请求（`requested_teams`）、以 bot 账号或 GitHub App 身份发布。目前只面向个人使用。
 
@@ -44,7 +43,7 @@ Margo 是项目的角色，名字即取自她。角色只用于品牌与界面�
 
 ```
 cmd/margo/          CLI 入口，标准库 flag 实现子命令；包括无界面的 margo serve
-cmd/margo-tray/     托盘与原生 UI（MyGo），服务 API 的客户端
+cmd/margo-tray/     托盘与原生 UI（MyGo），服务 API 的客户端；含隐藏的 margo-tray serve 子命令
 cmd/margo-eval/     评测入口
 internal/source/    从 git 构造 ReviewInput（worktree / range / pr）
 internal/diff/      解析 unified diff，得到文件、hunk 与可评论行集合
@@ -65,7 +64,7 @@ prompts/            提示词，go:embed 打包
 eval/cases/         评测用例
 ```
 
-两个可执行文件按是否有 GUI 划分：`margo` 是 console 子系统，agent 能拿到 stdout 和退出码，也能在 CI 和无界面环境运行；`margo-tray` 用 `-H windowsgui` 构建，开机启动时不弹出控制台窗口，MyGo 及其依赖只进入这个可执行文件。两者不拆成独立模块，避免把 `internal/` 下的包变成公开 API。
+两个可执行文件按是否有 GUI 划分：`margo` 是 console 子系统，agent 能拿到 stdout 和退出码，也能在 CI 和无界面环境运行；`margo-tray` 用 `-H windowsgui` 构建，开机启动时不弹出控制台窗口，MyGo 及其依赖只进入这个可执行文件。`margo-tray` 还包含隐藏的 `margo-tray serve` 子命令，因此可以单文件分发；托盘 UI 仍只通过本机 API 与服务通信，服务在独立进程中运行。两者不拆成独立模块，避免把 `internal/` 下的包变成公开 API。
 
 依赖：git 和 GitHub 操作分别调用本机 `git` 与 HTTP API。合适的成熟第三方库直接使用，不重复实现；许可证须为 MIT、BSD、Apache-2.0 等宽松许可证，不使用 GPL 系，以保持与 Apache-2.0 兼容；固定的版本至少发布满 7 天。已使用的依赖：`github.com/kaptinlin/jsonrepair`（7.6 的 JSON 修复）。第三阶段加入 `modernc.org/sqlite`（BSD-3，纯 Go，无 cgo）和 `github.com/gofrs/flock`（BSD-3，服务单实例锁）；第四阶段 `margo-tray` 加入 `github.com/egoist/mygo`（MIT）。
 
@@ -510,7 +509,7 @@ reviewer 只能提交 `bug` 和 `security`；`investigate` 不再出现在模型
 
 - `margo pr` 只生成草稿，不会直接发布。草稿记录 PR 坐标、标题、URL、merge-base、head SHA、模型、推理强度、语言、发现、未审查文件和日志目录；增量复审的草稿另记基线 head（`Since`）和复查结果。第三阶段起草稿存进 SQLite（见 11.2），首次打开数据库时一次性导入旧的 `drafts/*.json`，导入后把该目录改名为 `drafts.migrated`。
 - 草稿状态：`open`（待发布）、`posted`、`discarded`、`stale`（同一 PR 有了更新的草稿、PR head 已变化或 PR 已关闭）。
-- `margo post <草稿 ID>` 才调用 `POST /repos/{o}/{r}/pulls/{n}/reviews`：`event` 固定为 `COMMENT`，`commit_id` 用审查时的 head SHA，总结写在 body，`Inline` 的发现作为 `comments`。终端交互环境下先打印完整预览并询问确认；非终端环境必须显式传 `--yes`。托盘发布同样先显示完整预览、再确认。
+- `margo post <草稿 ID>` 才调用 `POST /repos/{o}/{r}/pulls/{n}/reviews`：`event` 固定为 `COMMENT`，`commit_id` 用审查时的 head SHA，总结写在 body，`Inline` 的发现作为 `comments`。终端交互环境下先打印完整预览并询问确认；非终端环境必须显式传 `--yes`。托盘发布同样先显示完整预览、再确认。`watch.auto_post` 为 true 时，服务执行的任务跳过这个人工确认步骤，但走同一个 `runner.Post` 路径；直接执行的 CLI 命令不自动发布。
 - 发布前先原子地领取草稿：`UPDATE drafts SET posting = 1, posting_at = ?, posting_token = ? WHERE id = ? AND status = 'open' AND (posting = 0 OR posting_at < now - 5min)`，影响 1 行才继续。领取期间每分钟续期一次，释放时只清除带自己 token 的领取。CLI 与托盘同时发布同一草稿时只有一方成功；进程崩溃留下的领取 5 分钟后失效，可以被重新领取或丢弃。GitHub 已创建 review 但本地记录写入失败时，不释放领取，错误信息中给出 review 地址。
 - 只发布 `bug` 和 `security`；旧草稿中的 `investigate` 不发布。
 - 每条评论开头放隐藏元数据 `<!-- margo {"id":"...","kind":"..."} -->`。发布成功后读回该 review 的评论（`GET /repos/{o}/{r}/pulls/{n}/reviews/{review_id}/comments`），解析元数据，把发现 ID 与 comment ID 的对应关系写进 `pr_findings`，增量复审时用它回复原线程（见 7.5）。
@@ -584,6 +583,7 @@ margo-tray                     托盘与原生 UI（第四阶段），单独的�
     "debounce": "3m",
     "max_jobs": 1,
     "job_timeout": "45m",
+    "auto_post": false,
     "limits": { "per_hour": 3, "per_day": 20 }
   },
   "logs": { "keep_days": 14 }
@@ -639,6 +639,7 @@ margo serve（服务）─────────┘        ▲
 - 直接执行（`kind = direct`）最优先，不占 `max_jobs` 名额，也不计入限额。开始时，同一 PR 排队中的任务直接取消；正在运行的服务任务设 `cancel_requested = 1`，服务每隔几秒扫表，看到后取消其 context。服务永远不取消直接执行的任务。
 - 直接执行每 30 秒更新 `heartbeat_at`；服务发现 `running` 的直接任务心跳超过 2 分钟没更新，就把它标为 `error`（"进程已退出"）。
 - 显式入队（`queued`）和轮询入队（`watch`）由服务的 worker 执行，同时最多 `max_jobs` 个，显式入队排在前面。每个任务的 context 带 `job_timeout`，避免卡住整个队列。
+- `watch.auto_post` 为 true 时，服务任务成功生成草稿后先按 9.2 的同一条 `runner.Post` 路径自动发布，再把任务标为 `done`；不做额外的内容检查或严重程度过滤，所有可发布内容都会发布。发布失败不影响任务结果，草稿保持 `open` 并释放领取，错误写入服务日志，仍可由人在托盘或用 `margo post` 发布；没有可发布内容时不记日志。直接执行（`kind = direct`）不自动发布。
 
 新 push：
 
@@ -667,6 +668,7 @@ margo serve（服务）─────────┘        ▲
 - 草稿状态的 PR 跳过。`author_association` 不在 `authors` 列表中的 PR 不自动入队（`eligible = 0`），只在托盘中列出，由人手动触发。
 - 防抖：head 变化时记下 `head_seen_at`，head 稳定满 `debounce` 后才入队，避免作者连续 push 时每个提交都审一遍。
 - PR 关闭或合并时，取消它的任务，未发布草稿标为 `stale`，删除 `refs/margo/pull/<n>/head`。
+- `auto_post` 默认 false；为 true 时，轮询入队与显式入队的服务任务在审查成功后自动发布草稿，规则见 11.3。
 - 遇到 401 时重新获取一次 token（9.2 的顺序），仍然失败就按 11.3 处理。
 - 电脑唤醒或网络恢复后立即轮询一次；断网期间按 `interval` 继续尝试，同类错误只记一条日志。
 
@@ -702,15 +704,15 @@ margo serve（服务）─────────┘        ▲
 ### 11.7 托盘（第四阶段）
 
 - `margo-tray` 是单独的可执行文件，用 MyGo 的原生 UI（package `ui`，GPU 绘制，不需要 WebView），通过 11.5 的 API 访问服务。
-- 启动时，如果服务没有运行，就启动同目录或 `PATH` 中的 `margo serve`（独立进程，托盘退出后服务继续运行）。用 `App.RequestSingleInstanceLock` 保证只有一个托盘，再次启动时把已有的窗口调到前台。
+- 启动时，如果服务没有运行，就将自身以 `margo-tray serve` 作为独立进程启动（托盘退出后服务继续运行）。用 `App.RequestSingleInstanceLock` 保证只有一个托盘，再次启动时把已有的窗口调到前台。
 - 托盘图标显示状态（空闲、审查中、有待发布、有错误）。菜单包括：打开 Margo、暂停或恢复轮询、开机启动（`App.SetOpenAtLogin`）、退出托盘。
-- 通知使用角色口吻，如"Margo 对 #19 有 3 条意见"；点击打开对应草稿。任务进入 `error` 时也发通知。
+- 通知使用角色口吻，如"Margo 对 #19 有 3 条意见"；点击打开对应草稿。自动发布成功时改为通知已发布的意见数；任务进入 `error` 时也发通知。
 - 窗口左侧是仓库和 PR 列表（包括等待手动触发的），右侧是详情：任务与进度、草稿中的各条发现（可逐条丢弃，展开后查看证据、例子和修复方向）、复查结果；操作有发布（先显示完整预览再确认）、丢弃、重跑、手动触发。重跑和手动触发都是向队列插入一条任务。
-- 托盘不包含任何触发或审查逻辑。
+- 托盘 UI 进程不包含任何触发或审查逻辑；服务代码虽然位于同一可执行文件中，但只在独立的 serve 进程中运行。
 - 实现细节：
   - 代码分两处：`cmd/margo-tray` 只负责 MyGo 的应用生命周期、托盘、菜单、窗口和通知；`internal/tray` 放状态模型（定时从 API 拉取快照、计算通知、分组）和视图函数，视图用 `ui.Render` 在没有窗口的情况下测试。
   - 托盘每 3 秒拉取一次 `/api/status`、`/api/jobs`、`/api/pulls`、`/api/drafts`。首次拉取只建立基线，不为已有的草稿或错误发通知。
-  - 自动启动服务时，在 Windows 上用 `CREATE_NO_WINDOW` 启动 `margo serve`，避免 GUI 程序拉起控制台窗口；服务的 stdout 和 stderr 追加写入 `state/serve.log`。启动后最多等 10 秒，直到 `serve.json` 可以连通。
+  - 自动启动服务时，在 Windows 上用 `CREATE_NO_WINDOW` 启动 `margo-tray serve`，避免 GUI 程序拉起控制台窗口；服务的 stdout 和 stderr 追加写入 `state/serve.log`。启动后最多等 10 秒，直到 `serve.json` 可以连通。
   - 界面语言跟随配置的 `language`，由 `/api/status` 返回（托盘不读配置文件）。
   - 发布前的预览带上丢弃的发现：`GET /api/drafts/{id}?drop=a,b`。
   - 正式图标设计完成前，托盘图标在代码里绘制：礼帽剪影，右下角用颜色圆点表示状态。

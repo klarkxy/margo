@@ -97,6 +97,7 @@ If no doctor result is cached for a model, Margo runs protocol checks automatica
   "models": {
     "anthropic/claude-sonnet-5-5": { "effort": "high", "idle_timeout": "5m" }
   },
+  "watch": { "auto_post": false },
   "repos": [
     {
       "name": "owner/repo",
@@ -116,6 +117,8 @@ Selection precedence:
 - `timeout`: `--timeout` > top-level `timeout` > no limit
 
 Keys under `models` match the final selected model ID, whether it came from a flag, a repo entry, or the top-level config. Before running, Margo prints `model: <id> (<source>)` to stderr, where `<source>` is `flag`, `repo <name-or-path>`, or `config`.
+
+`watch.auto_post` defaults to `false`. When it is `true`, successful service jobs (queued and polled reviews) post their drafts through the same path as manual posting, without additional content filtering; direct `margo pr` runs are unchanged. If automatic posting fails, the draft remains open for manual posting and the failure is written to the service log.
 
 For `margo pr`, Margo matches the repo entry whose `name` equals the pull request's `owner/repo` (case-insensitively). For `margo review`, Margo first matches the git top-level path against repo entry paths, then falls back to matching entry names against the repository's git remotes. No model, effort, or timeout setting is ever read from the reviewed repository; its path and remotes are used only to locate the matching entry in `config.json`.
 
@@ -138,7 +141,7 @@ The argument can also be a pull request URL. Margo locates the local clone by lo
 }
 ```
 
-If no entry matches, Margo uses the current directory when one of its git remotes points to that GitHub repository. The command fetches `refs/pull/<number>/head` into `refs/margo/pull/<number>/head`, reviews the merge-base range in a temporary worktree, and saves a draft to the SQLite database at `os.UserCacheDir()/margo/state/margo.db`. It never posts a review automatically. Legacy drafts in `drafts/*.json` are imported on first use and moved to `drafts.migrated/`. Saving a new draft marks older unposted drafts for the same pull request as `stale`.
+If no entry matches, Margo uses the current directory when one of its git remotes points to that GitHub repository. The command fetches `refs/pull/<number>/head` into `refs/margo/pull/<number>/head`, reviews the merge-base range in a temporary worktree, and saves a draft to the SQLite database at `os.UserCacheDir()/margo/state/margo.db`. A direct `margo pr` run never posts a review automatically. Legacy drafts in `drafts/*.json` are imported on first use and moved to `drafts.migrated/`. Saving a new draft marks older unposted drafts for the same pull request as `stale`.
 
 After a review has been posted, subsequent `margo pr` runs for the same pull request perform an incremental re-review whenever the new head is a linear descendant of the previously reviewed head: reviewers see only the new commits, while the file list and line anchoring still cover the full pull request. Previously published findings are not reported again; Margo rechecks open ones and replies in the original thread once they are fixed. Force pushes, merge commits, a changed merge base, or `--full` trigger a full review. When incremental data is present, JSON output includes `since` and `rechecks`.
 
@@ -190,7 +193,7 @@ Exit codes:
 
 ## Desktop tray
 
-`margo-tray` is an optional native desktop tray application. It communicates exclusively with the local `margo serve` API, starts the service automatically if it is not running, sends notifications for review-ready drafts and failed jobs, and lets you inspect, drop, post, retry, or manually trigger reviews. Closing the window hides it; use the tray menu's quit action to exit the tray. The background service continues running after the tray exits.
+`margo-tray` is an optional native desktop tray application. `margo-tray.exe` is self-contained: double-clicking it starts its own background service in a separate process through the hidden `margo-tray serve` subcommand, so tray use does not require `margo.exe`. The tray UI communicates exclusively with the local service API, sends notifications for review-ready drafts and failed jobs, and lets you inspect, drop, post, retry, or manually trigger reviews. Closing the window hides it; use the tray menu's quit action to exit the tray. The background service continues running after the tray exits. `margo.exe` is still required for command-line use.
 
 Build as a GUI executable on Windows:
 

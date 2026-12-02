@@ -40,6 +40,14 @@ type EventDraftReady struct {
 	JobID    int64
 }
 
+type EventDraftPosted struct {
+	Repo     string
+	Number   int
+	DraftID  string
+	Findings int
+	JobID    int64
+}
+
 type EventJobError struct {
 	Repo   string
 	Number int
@@ -47,8 +55,9 @@ type EventJobError struct {
 	Error  string
 }
 
-func (EventDraftReady) trayEvent() {}
-func (EventJobError) trayEvent()   {}
+func (EventDraftReady) trayEvent()  {}
+func (EventDraftPosted) trayEvent() {}
+func (EventJobError) trayEvent()    {}
 
 type notifyKey struct {
 	jobID int64
@@ -101,6 +110,7 @@ type RepoGroup struct {
 
 type Model struct {
 	mu           sync.Mutex
+	refreshMu    sync.Mutex
 	client       Client
 	Redraw       func()
 	StartService func()
@@ -170,6 +180,8 @@ func countPostable(findings []finding.Finding) int {
 }
 
 func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
+	m.refreshMu.Lock()
+	defer m.refreshMu.Unlock()
 	status, err := m.client.Status(ctx)
 	if err != nil {
 		m.setOffline(err)
@@ -192,39 +204,71 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 	}
 
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	ready := m.ready
+	oldJobs := map[int64]store.Job{}
+	for _, job := range m.jobs {
+		oldJobs[job.ID] = job
+	}
+	notified := make(map[notifyKey]bool, len(m.notified))
+	for key, value := range m.notified {
+		notified[key] = value
+	}
+	m.mu.Unlock()
+
+	openDrafts := map[string]store.Draft{}
+	for _, draft := range drafts {
+		if draft.Status == store.DraftOpen {
+			openDrafts[draft.ID] = draft
+		}
+	}
+	type postedCandidate struct {
+		job store.Job
+		key notifyKey
+	}
 	var events []Event
-	if m.ready {
-		oldJobs := map[int64]store.Job{}
-		for _, job := range m.jobs {
-			oldJobs[job.ID] = job
-		}
-		openDrafts := map[string]store.Draft{}
-		for _, draft := range drafts {
-			if draft.Status == store.DraftOpen {
-				openDrafts[draft.ID] = draft
-			}
-		}
+	var clearKeys []notifyKey
+	var markKeys []notifyKey
+	var postedCandidates []postedCandidate
+	if ready {
 		for _, job := range jobs {
 			draftKey := notifyKey{jobID: job.ID, kind: "draft"}
+			postedKey := notifyKey{jobID: job.ID, kind: "posted"}
 			errorKey := notifyKey{jobID: job.ID, kind: "error"}
 			if job.Status == store.JobStatusQueued || job.Status == store.JobStatusRunning {
-				delete(m.notified, draftKey)
-				delete(m.notified, errorKey)
+				clearKeys = append(clearKeys, draftKey, postedKey, errorKey)
 			}
 			old, seen := oldJobs[job.ID]
 			newlyTerminal := terminal(job.Status) && (!seen || old.Status != job.Status)
-			if newlyTerminal && job.Status == store.JobStatusDone && job.DraftID != "" && !m.notified[draftKey] {
-				if draft, ok := openDrafts[job.DraftID]; ok {
+			if newlyTerminal && job.Status == store.JobStatusDone && job.DraftID != "" {
+				if draft, ok := openDrafts[job.DraftID]; ok && !notified[draftKey] {
 					events = append(events, EventDraftReady{Repo: job.Repo, Number: job.Number, DraftID: job.DraftID, Findings: countPostable(draft.Findings), JobID: job.ID})
-					m.notified[draftKey] = true
+					markKeys = append(markKeys, draftKey)
+				} else if !ok && !notified[postedKey] {
+					postedCandidates = append(postedCandidates, postedCandidate{job: job, key: postedKey})
 				}
 			}
-			if newlyTerminal && job.Status == store.JobStatusError && !m.notified[errorKey] {
+			if newlyTerminal && job.Status == store.JobStatusError && !notified[errorKey] {
 				events = append(events, EventJobError{Repo: job.Repo, Number: job.Number, JobID: job.ID, Error: job.Error})
-				m.notified[errorKey] = true
+				markKeys = append(markKeys, errorKey)
 			}
 		}
+	}
+	for _, candidate := range postedCandidates {
+		draft, _, err := m.client.DraftPreview(ctx, candidate.job.DraftID, nil)
+		if err != nil || draft.Status != store.DraftPosted {
+			continue
+		}
+		events = append(events, EventDraftPosted{Repo: candidate.job.Repo, Number: candidate.job.Number, DraftID: candidate.job.DraftID, Findings: countPostable(draft.Findings), JobID: candidate.job.ID})
+		markKeys = append(markKeys, candidate.key)
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, key := range clearKeys {
+		delete(m.notified, key)
+	}
+	for _, key := range markKeys {
+		m.notified[key] = true
 	}
 	m.status = status
 	m.jobs = append([]store.Job(nil), jobs...)

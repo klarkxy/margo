@@ -41,6 +41,9 @@ var stringTable = map[string]map[string]string{
 		"draftReady0":    "Margo 看过 %s 了，没有意见",
 		"draftReady1":    "Margo 对 %s 有 1 条意见",
 		"draftReady":     "Margo 对 %s 有 %d 条意见",
+		"draftPosted0":   "Margo 已在 %s 发布复查结果，没有新意见",
+		"draftPosted1":   "Margo 已在 %s 发布了 1 条意见",
+		"draftPosted":    "Margo 已在 %s 发布了 %d 条意见",
 		"jobError":       "Margo 审查 %s 失败：%s",
 	},
 	"en": {
@@ -78,6 +81,9 @@ var stringTable = map[string]map[string]string{
 		"draftReady0":    "Margo reviewed %s and has no comments",
 		"draftReady1":    "Margo has 1 comment on %s",
 		"draftReady":     "Margo has %d comments on %s",
+		"draftPosted0":   "Margo posted a review on %s with no new comments",
+		"draftPosted1":   "Margo posted 1 comment on %s",
+		"draftPosted":    "Margo posted %d comments on %s",
 		"jobError":       "Margo could not review %s: %s",
 	},
 }
@@ -126,6 +132,20 @@ func NotificationText(language string, event Event) (title, body, id string) {
 			}
 		} else {
 			body = fmt.Sprintf(table["draftReady"], ref, event.Findings)
+		}
+		return "Margo", body, "draft:" + event.DraftID
+	case EventDraftPosted:
+		ref := prRef(event.Repo, event.Number)
+		if event.Findings == 0 {
+			body = fmt.Sprintf(table["draftPosted0"], ref)
+		} else if language == "en" {
+			if event.Findings == 1 {
+				body = fmt.Sprintf(table["draftPosted1"], ref)
+			} else {
+				body = fmt.Sprintf(table["draftPosted"], event.Findings, ref)
+			}
+		} else {
+			body = fmt.Sprintf(table["draftPosted"], ref, event.Findings)
 		}
 		return "Margo", body, "draft:" + event.DraftID
 	case EventJobError:

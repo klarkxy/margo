@@ -3,18 +3,22 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/runner"
+	"github.com/klarkxy/margo/internal/serve"
 	"github.com/klarkxy/margo/internal/store"
 	trayapp "github.com/klarkxy/margo/internal/tray"
 )
@@ -118,23 +122,8 @@ func (h *clientHolder) Resume(ctx context.Context) error {
 	return c.Resume(ctx)
 }
 
-func serviceExecutable() (string, error) {
-	exe, err := os.Executable()
-	if err == nil {
-		name := "margo"
-		if runtime.GOOS == "windows" {
-			name += ".exe"
-		}
-		candidate := filepath.Join(filepath.Dir(exe), name)
-		if st, statErr := os.Stat(candidate); statErr == nil && !st.IsDir() {
-			return candidate, nil
-		}
-	}
-	return exec.LookPath("margo")
-}
-
 func spawnService() error {
-	exe, err := serviceExecutable()
+	exe, err := os.Executable()
 	if err != nil {
 		return err
 	}
@@ -191,7 +180,24 @@ type notifyTarget struct {
 	number int
 }
 
+func runTrayServe(args []string) int {
+	if len(args) != 0 {
+		fmt.Fprintln(os.Stderr, "usage: margo-tray serve")
+		return 2
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := serve.Run(ctx, os.Stderr); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	return 0
+}
+
 func main() {
+	if len(os.Args) >= 2 && os.Args[1] == "serve" {
+		os.Exit(runTrayServe(os.Args[2:]))
+	}
 	log.SetFlags(0)
 	app := mygo.App
 	app.SetName("Margo")
@@ -318,6 +324,8 @@ func main() {
 					targetsMu.Lock()
 					switch e := event.(type) {
 					case trayapp.EventDraftReady:
+						targets[id] = notifyTarget{e.Repo, e.Number}
+					case trayapp.EventDraftPosted:
 						targets[id] = notifyTarget{e.Repo, e.Number}
 					case trayapp.EventJobError:
 						targets[id] = notifyTarget{e.Repo, e.Number}

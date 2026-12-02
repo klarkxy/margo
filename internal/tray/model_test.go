@@ -24,6 +24,7 @@ type fakeClient struct {
 	drafts       []store.Draft
 	statusErr    error
 	previewDrops []string
+	previewIDs   []string
 	postDrops    []string
 	postCalls    int
 	retried      []int64
@@ -42,6 +43,7 @@ func (f *fakeClient) Drafts(context.Context) ([]store.Draft, error) {
 	return append([]store.Draft(nil), f.drafts...), nil
 }
 func (f *fakeClient) DraftPreview(_ context.Context, id string, drop []string) (store.Draft, string, error) {
+	f.previewIDs = append(f.previewIDs, id)
 	f.previewDrops = append([]string(nil), drop...)
 	for _, d := range f.drafts {
 		if d.ID == id {
@@ -112,6 +114,37 @@ func TestRefreshEventsAndOffline(t *testing.T) {
 	_, err = m.Refresh(context.Background())
 	if err == nil || m.TrayState() != StateOffline {
 		t.Fatalf("offline %v state %v", err, m.TrayState())
+	}
+}
+
+func TestRefreshPostedDraftEvent(t *testing.T) {
+	posted := draft("d1")
+	posted.Status = store.DraftPosted
+	f := &fakeClient{status: api.Status{Language: "zh"}, jobs: []store.Job{{ID: 1, Repo: "o/r", Number: 7, Status: store.JobStatusRunning}}}
+	m := NewModel(f)
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	f.jobs[0].Status = store.JobStatusDone
+	f.jobs[0].DraftID = "d1"
+	f.drafts = []store.Draft{posted}
+	events, err := m.Refresh(context.Background())
+	if err != nil || len(events) != 1 {
+		t.Fatalf("posted events %#v %v", events, err)
+	}
+	postedEvent, ok := events[0].(EventDraftPosted)
+	if !ok || postedEvent.Findings != 2 || postedEvent.DraftID != "d1" || postedEvent.JobID != 1 {
+		t.Fatalf("posted event %#v", events[0])
+	}
+	if len(f.previewIDs) != 1 || f.previewIDs[0] != "d1" {
+		t.Fatalf("preview ids %#v", f.previewIDs)
+	}
+	events, err = m.Refresh(context.Background())
+	if err != nil || len(events) != 0 {
+		t.Fatalf("repeated posted events %#v %v", events, err)
+	}
+	if len(f.previewIDs) != 1 {
+		t.Fatalf("repeated preview ids %#v", f.previewIDs)
 	}
 }
 
@@ -242,6 +275,18 @@ func TestStringsNotificationsAndIcon(t *testing.T) {
 	_, body, _ = NotificationText("zh", EventDraftReady{Repo: "o/r", Number: 7, Findings: 0})
 	if body != "Margo 看过 o/r#7 了，没有意见" {
 		t.Fatalf("zero %q", body)
+	}
+	_, body, id = NotificationText("zh", EventDraftPosted{Repo: "o/r", Number: 7, DraftID: "d", Findings: 2})
+	if body != "Margo 已在 o/r#7 发布了 2 条意见" || id != "draft:d" {
+		t.Fatalf("posted zh %q %q", body, id)
+	}
+	_, body, _ = NotificationText("en", EventDraftPosted{Repo: "o/r", Number: 7, DraftID: "d", Findings: 1})
+	if body != "Margo posted 1 comment on o/r#7" {
+		t.Fatalf("posted en one %q", body)
+	}
+	_, body, _ = NotificationText("en", EventDraftPosted{Repo: "o/r", Number: 7, DraftID: "d", Findings: 0})
+	if body != "Margo posted a review on o/r#7 with no new comments" {
+		t.Fatalf("posted en zero %q", body)
 	}
 	_, body, id = NotificationText("en", EventJobError{Repo: "o/r", Number: 7, JobID: 4, Error: "first\nsecond"})
 	if body != "Margo could not review o/r#7: first" || id != "job:4" {

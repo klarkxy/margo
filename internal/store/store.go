@@ -48,6 +48,7 @@ type WatchConfig struct {
 	Debounce   string   `json:"debounce"`
 	MaxJobs    int      `json:"max_jobs"`
 	JobTimeout string   `json:"job_timeout"`
+	AutoPost   bool     `json:"auto_post"`
 	Limits     struct {
 		PerHour int `json:"per_hour"`
 		PerDay  int `json:"per_day"`
