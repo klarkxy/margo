@@ -40,15 +40,16 @@ type Service struct {
 	logf       func(format string, args ...any)
 	workerTick time.Duration
 
-	mu          sync.Mutex
-	running     map[int64]context.CancelFunc
-	user        string
-	repoErr     map[string]string
-	discovered  map[string][]gh.Repo
-	discoveryAt map[string]time.Time
-	lastPoll    time.Time
-	polling     bool
-	wg          sync.WaitGroup
+	mu                     sync.Mutex
+	running                map[int64]context.CancelFunc
+	user                   string
+	repoErr                map[string]string
+	discovered             map[string][]gh.Repo
+	discoveryAt            map[string]time.Time
+	discoveryAuthoritative map[string]bool
+	lastPoll               time.Time
+	polling                bool
+	wg                     sync.WaitGroup
 }
 
 func New(opts Options) *Service {
@@ -67,7 +68,7 @@ func New(opts Options) *Service {
 	if opts.WorkerTick <= 0 {
 		opts.WorkerTick = 2 * time.Second
 	}
-	return &Service{db: opts.DB, github: opts.GitHub, loadConfig: opts.LoadConfig, review: opts.Review, now: opts.Now, logf: opts.Logf, workerTick: opts.WorkerTick, running: map[int64]context.CancelFunc{}, repoErr: map[string]string{}, discovered: map[string][]gh.Repo{}, discoveryAt: map[string]time.Time{}}
+	return &Service{db: opts.DB, github: opts.GitHub, loadConfig: opts.LoadConfig, review: opts.Review, now: opts.Now, logf: opts.Logf, workerTick: opts.WorkerTick, running: map[int64]context.CancelFunc{}, repoErr: map[string]string{}, discovered: map[string][]gh.Repo{}, discoveryAt: map[string]time.Time{}, discoveryAuthoritative: map[string]bool{}}
 }
 
 func (s *Service) settings() (store.Config, store.WatchSettings, error) {
@@ -356,7 +357,7 @@ func (s *Service) refreshDiscoveredRepos(ctx context.Context, cfg store.Config) 
 		if !due {
 			continue
 		}
-		repos, err := s.github.ListOwnerRepos(ctx, owner)
+		repos, authoritative, err := s.github.ListOwnerRepos(ctx, owner)
 		if err != nil {
 			s.logOnce("discover "+owner, err)
 			continue
@@ -371,6 +372,7 @@ func (s *Service) refreshDiscoveredRepos(ctx context.Context, cfg store.Config) 
 		s.mu.Lock()
 		s.discoveryAt[key] = s.now()
 		s.discovered[key] = kept
+		s.discoveryAuthoritative[key] = authoritative
 		s.mu.Unlock()
 	}
 }
@@ -459,7 +461,10 @@ func (s *Service) reconcileVanishedRepos(ctx context.Context, repos []store.Repo
 	// An owner listed in watch.owners whose discovery has never succeeded
 	// (typically right after a restart while the network is still down) is
 	// unknown territory: its repos might still exist, so their pulls must not
-	// be closed. Owners not configured at all are always known.
+	// be closed. The same applies to owners whose listing is inherently
+	// partial - another user's private repositories never appear in it, so
+	// absence from the list does not mean a repository vanished. Owners not
+	// configured at all are always known.
 	knownOwner := map[string]bool{}
 	configuredOwners := map[string]bool{}
 	for _, owner := range watchedOwners(cfg) {
@@ -467,7 +472,7 @@ func (s *Service) reconcileVanishedRepos(ctx context.Context, repos []store.Repo
 	}
 	s.mu.Lock()
 	for owner := range configuredOwners {
-		if _, ok := s.discovered[owner]; ok {
+		if _, ok := s.discovered[owner]; ok && s.discoveryAuthoritative[owner] {
 			knownOwner[owner] = true
 		}
 	}

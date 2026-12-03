@@ -52,26 +52,43 @@ func credentialEnv(ctx context.Context, cache, dir string) []string {
 		return nil
 	}
 	env := []string{"GIT_TERMINAL_PROMPT=0"}
+	// An empty credential.helper resets the helper list, so a missing token
+	// can never make git fall back to whatever account the machine-wide
+	// helper happens to hold; private repositories then fail fast instead
+	// of silently using a different identity than the API client.
 	if token := resolveCloneToken(ctx); token != "" {
 		env = append(env,
-			"GIT_CONFIG_COUNT=1",
+			"GIT_CONFIG_COUNT=2",
 			"GIT_CONFIG_KEY_0=http.https://github.com/.extraheader",
 			"GIT_CONFIG_VALUE_0=AUTHORIZATION: basic "+base64.StdEncoding.EncodeToString([]byte("x-access-token:"+token)),
+			"GIT_CONFIG_KEY_1=credential.helper",
+			"GIT_CONFIG_VALUE_1=",
+		)
+	} else {
+		env = append(env,
+			"GIT_CONFIG_COUNT=1",
+			"GIT_CONFIG_KEY_0=credential.helper",
+			"GIT_CONFIG_VALUE_0=",
 		)
 	}
 	return env
 }
+
+// githubUser is frozen at startup so git credentials and the API client
+// resolve the same identity even if config.json is edited or unreadable
+// later; github.user is documented as requiring a restart.
+var githubUser string
+
+// SetGitHubUser freezes the github.user value used for clone credentials.
+// It must be called once at startup after loading the configuration.
+func SetGitHubUser(user string) { githubUser = strings.TrimSpace(user) }
 
 // resolveCloneToken mirrors the API client's token chain: with github.user
 // configured the token comes only from that gh account, otherwise GH_TOKEN,
 // GITHUB_TOKEN and the active gh account are tried in order. It is a
 // variable so tests can stub it.
 var resolveCloneToken = func(ctx context.Context) string {
-	user := ""
-	if cfg, err := store.LoadConfig(); err == nil {
-		user = strings.TrimSpace(cfg.GitHub.User)
-	}
-	if user != "" {
+	if user := githubUser; user != "" {
 		cmd := exec.CommandContext(ctx, "gh", "auth", "token", "--hostname", "github.com", "--user", user)
 		proc.HideWindow(cmd)
 		if out, err := cmd.Output(); err == nil {

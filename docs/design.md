@@ -520,7 +520,7 @@ reviewer 只能提交 `bug` 和 `security`；`investigate` 不再出现在模型
 - 只发布 `bug` 和 `security`；旧草稿中的 `investigate` 不发布。
 - 每条评论开头放隐藏元数据 `<!-- margo {"id":"...","kind":"..."} -->`。GitHub 评论在加粗标题前用彩色灯标出严重程度（critical 红色 🔴、high 橙色 🟠、medium 黄色 🟡、low 绿色 🟢、info 蓝色 🔵），security 发现在标题后追加 `· security`。发布成功后读回该 review 的评论（`GET /repos/{o}/{r}/pulls/{n}/reviews/{review_id}/comments`），解析元数据，把发现 ID 与 comment ID 的对应关系写进 `pr_findings`，增量复审时用它回复原线程（见 7.5）。
 - 发布前重新读取 PR：已经发布、PR 不处于 open、或 PR head 已经变化时拒绝发布；head 变化提示草稿已过期，需要重新生成。GitHub 返回错误时原样报告，不改写内容后自动重试。
-- 未配置 `github.user` 时，GitHub token 依次从 `GH_TOKEN`、`GITHUB_TOKEN`、`gh auth token` 获取。配置 `github.user` 后，token 只来自 `gh auth token --hostname github.com --user <user>`，忽略环境变量和 gh 当前账号；首次写请求前先用 `GET /user` 验证登录名（缓存结果），不匹配时拒绝一切写请求，服务启动也立即验证并记录 `GitHub identity: <login>`。`github.user` 只在服务启动时读取，修改后需要重启服务才生效。注意 `watch.who` 的比较基准是 token 对应的账号：配置 `github.user` 后 `who=mine` 匹配的不是用户本人而是 bot 账号，通常要改成 `requested` 或 `all`；服务启动检测到这种组合会打印警告。`margo pr` 用 token 读取 PR 元数据，`margo post` 用它发布 review。token 只在 `internal/gh` 内使用，不会进入任何提示词、草稿、日志或工具输出。
+- 未配置 `github.user` 时，GitHub token 依次从 `GH_TOKEN`、`GITHUB_TOKEN`、`gh auth token` 获取。配置 `github.user` 后，token 只来自 `gh auth token --hostname github.com --user <user>`，忽略环境变量和 gh 当前账号；首次写请求前先用 `GET /user` 验证登录名（缓存结果），不匹配时拒绝一切写请求，服务启动也立即验证并记录 `GitHub identity: <login>`。`github.user` 只在服务启动时读取，修改后需要重启服务才生效。注意 `watch.who` 的比较基准是 token 对应的账号：配置 `github.user` 后 `who=mine` 匹配的不是用户本人而是 bot 账号，通常要改成 `requested` 或 `all`；服务启动检测到这种组合会打印警告。`margo pr` 用 token 读取 PR 元数据，`margo post` 用它发布 review。token 只在 `internal/gh` 与缓存克隆 git 进程的注入环境中使用，不会进入任何提示词、草稿、日志、命令行参数、`.git/config` 或工具输出。
 
 ## 10. CLI 与配置
 

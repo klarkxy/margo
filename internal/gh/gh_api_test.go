@@ -674,7 +674,7 @@ func TestListOwnerReposPagination(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	repos, err := testClient(server).ListOwnerRepos(context.Background(), "o")
+	repos, _, err := testClient(server).ListOwnerRepos(context.Background(), "o")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -704,15 +704,18 @@ func TestListOwnerReposEndpointSelection(t *testing.T) {
 	ctx := context.Background()
 
 	paths = nil
-	if _, err := c.ListOwnerRepos(ctx, "me"); err != nil {
+	if _, _, err := c.ListOwnerRepos(ctx, "me"); err != nil {
 		t.Fatal(err)
 	}
 	if len(paths) == 0 || paths[len(paths)-1] != "/user/repos" {
 		t.Errorf("own account: got %v, want final /user/repos", paths)
 	}
+	if _, authoritative, err := c.ListOwnerRepos(ctx, "me"); err != nil || !authoritative {
+		t.Errorf("own account must be authoritative: %v %v", authoritative, err)
+	}
 
 	paths = nil
-	if _, err := c.ListOwnerRepos(ctx, "someorg"); err != nil {
+	if _, _, err := c.ListOwnerRepos(ctx, "someorg"); err != nil {
 		t.Fatal(err)
 	}
 	if len(paths) == 0 || paths[len(paths)-1] != "/orgs/someorg/repos" {
@@ -720,11 +723,15 @@ func TestListOwnerReposEndpointSelection(t *testing.T) {
 	}
 
 	paths = nil
-	if _, err := c.ListOwnerRepos(ctx, "other"); err != nil {
+	_, authoritative, err := c.ListOwnerRepos(ctx, "other")
+	if err != nil {
 		t.Fatal(err)
 	}
 	if len(paths) == 0 || paths[len(paths)-1] != "/users/other/repos" {
 		t.Errorf("other user: got %v, want final /users/other/repos", paths)
+	}
+	if authoritative {
+		t.Error("another user's public-only listing must not be authoritative")
 	}
 }
 
@@ -743,7 +750,7 @@ func TestListOwnerReposProbeFailureIsFatal(t *testing.T) {
 	}))
 	defer server.Close()
 	c := testClient(server)
-	if _, err := c.ListOwnerRepos(context.Background(), "flaky"); err == nil {
+	if _, _, err := c.ListOwnerRepos(context.Background(), "flaky"); err == nil {
 		t.Fatal("probe failure must fail the listing instead of using the public endpoint")
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/klarkxy/margo/internal/gitx"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/store"
@@ -17,6 +18,9 @@ func main() {
 }
 
 func run(args []string) int {
+	if cfg, err := store.LoadConfig(); err == nil {
+		gitx.SetGitHubUser(cfg.GitHub.User)
+	}
 	if len(args) == 0 {
 		return runReview(args)
 	}

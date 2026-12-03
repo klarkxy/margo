@@ -771,9 +771,10 @@ func TestReconcileVanishedReposGuardsUnknownDiscovery(t *testing.T) {
 		t.Fatalf("unknown discovery must not close pulls, state=%s", pull.State)
 	}
 
-	// Discovery succeeded and the repo is absent: the pull closes.
+	// Authoritative discovery succeeded and the repo is absent: the pull closes.
 	f.svc.mu.Lock()
 	f.svc.discovered["o"] = []gh.Repo{}
+	f.svc.discoveryAuthoritative["o"] = true
 	f.svc.mu.Unlock()
 	f.svc.reconcileVanishedRepos(context.Background(), []store.RepoConfig{{Name: "o/r", Watch: true}}, cfg)
 	pull, err = f.db.GetPull("o/vanished", 9)
@@ -782,5 +783,28 @@ func TestReconcileVanishedReposGuardsUnknownDiscovery(t *testing.T) {
 	}
 	if pull.State != "closed" {
 		t.Fatalf("vanished repo pull should close, state=%s", pull.State)
+	}
+}
+
+func TestReconcileSkipsNonAuthoritativeDiscovery(t *testing.T) {
+	f := newFixture(t, "all")
+	if err := f.db.UpsertPull(store.Pull{Repo: "o/vanished", Number: 9, State: "open", HeadSHA: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := store.Config{Repos: []store.RepoConfig{{Name: "o/r", Watch: true}}}
+	cfg.Watch.Owners = []string{"o"}
+	// Discovery succeeded but is partial (public-only listing of another
+	// user): the missing repo must not be treated as vanished.
+	f.svc.mu.Lock()
+	f.svc.discovered["o"] = []gh.Repo{}
+	f.svc.discoveryAuthoritative["o"] = false
+	f.svc.mu.Unlock()
+	f.svc.reconcileVanishedRepos(context.Background(), []store.RepoConfig{{Name: "o/r", Watch: true}}, cfg)
+	pull, err := f.db.GetPull("o/vanished", 9)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pull.State != "open" {
+		t.Fatalf("partial discovery must not close pulls, state=%s", pull.State)
 	}
 }

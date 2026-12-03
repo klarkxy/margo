@@ -13,6 +13,7 @@ import (
 	"github.com/gofrs/flock"
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/gitx"
 	"github.com/klarkxy/margo/internal/service"
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -47,6 +48,7 @@ func Run(ctx context.Context, logw io.Writer) error {
 		fmt.Fprintf(logw, "could not load config.json, starting without identity constraints; the error is reported again each poll until fixed: %v\n", err)
 		cfg = store.Config{}
 	}
+	gitx.SetGitHubUser(cfg.GitHub.User)
 	github, err := gh.NewClientFor(ctx, cfg.GitHub.User)
 	if err != nil {
 		return err

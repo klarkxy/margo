@@ -30,6 +30,7 @@ type Client struct {
 
 	identityMu       sync.Mutex
 	verifiedLogin    string
+	verifiedToken    string
 	identityVerified bool
 
 	mu            sync.Mutex
@@ -146,11 +147,17 @@ func (c *Client) VerifyIdentity(ctx context.Context) (string, error) {
 	if c.User == "" {
 		return c.CurrentUser(ctx)
 	}
+	// The lock must not be held across the GET /user call: a 401 inside it
+	// swaps the token and takes the same mutex to invalidate this cache,
+	// and sync.Mutex is not reentrant. Concurrent verifications may both
+	// hit the network, which is harmless.
 	c.identityMu.Lock()
-	defer c.identityMu.Unlock()
-	if c.identityVerified {
-		return c.verifiedLogin, nil
+	if c.identityVerified && c.verifiedToken == c.currentToken() {
+		login := c.verifiedLogin
+		c.identityMu.Unlock()
+		return login, nil
 	}
+	c.identityMu.Unlock()
 	login, err := c.CurrentUser(ctx)
 	if err != nil {
 		return "", err
@@ -158,8 +165,11 @@ func (c *Client) VerifyIdentity(ctx context.Context) (string, error) {
 	if !strings.EqualFold(login, c.User) {
 		return "", fmt.Errorf("GitHub identity is %q, but github.user is %q; refusing to write as the wrong account", login, c.User)
 	}
+	c.identityMu.Lock()
 	c.verifiedLogin = login
+	c.verifiedToken = c.currentToken()
 	c.identityVerified = true
+	c.identityMu.Unlock()
 	return login, nil
 }
 
@@ -276,7 +286,9 @@ func graphQLWrites(query string) bool {
 		c := query[i]
 		switch {
 		case c == '#':
-			for i < len(query) && query[i] != '\n' {
+			// GraphQL line terminators are LF, CR and CRLF; a comment ends
+			// at any of them, so a lone CR must not swallow the rest.
+			for i < len(query) && query[i] != '\n' && query[i] != '\r' {
 				i++
 			}
 		case c == '"':
@@ -393,13 +405,16 @@ func (c *Client) doRaw(ctx context.Context, method, path string, payload any, he
 	if parsed, err := url.Parse(fullURL); err == nil {
 		requestHost = parsed.Hostname()
 	}
-	if err := c.verifyWriteIdentity(ctx, method, displayPath, body); err != nil {
-		return 0, nil, nil, err
-	}
 	if err := checkWriteGuard(method, displayPath, body, requestHost); err != nil {
 		return 0, nil, nil, err
 	}
 	for attempt := 0; attempt < 2; attempt++ {
+		// Verify inside the retry loop: a 401 may swap the token, and the
+		// retried write must be checked against the new account, not the
+		// identity the old token was verified as.
+		if err := c.verifyWriteIdentity(ctx, method, displayPath, body); err != nil {
+			return 0, nil, nil, err
+		}
 		token := c.currentToken()
 		var reader io.Reader
 		if payload != nil {
@@ -446,6 +461,7 @@ func (c *Client) doRaw(ctx context.Context, method, path string, payload any, he
 				c.identityMu.Lock()
 				c.identityVerified = false
 				c.verifiedLogin = ""
+				c.verifiedToken = ""
 				c.identityMu.Unlock()
 				continue
 			}
@@ -845,40 +861,48 @@ type Repo struct {
 // see. Probe failures are fatal: falling back to the public endpoint would
 // silently drop private repositories, and the incomplete list would then
 // close their open pulls and stale their drafts downstream.
-func (c *Client) ownerReposPath(ctx context.Context, owner string) (string, error) {
+func (c *Client) ownerReposPath(ctx context.Context, owner string) (string, bool, error) {
 	escaped := url.PathEscape(owner)
 	login, err := c.CurrentUser(ctx)
 	if err != nil {
-		return "", fmt.Errorf("probe token identity before listing %q repositories: %w", owner, err)
+		return "", false, fmt.Errorf("probe token identity before listing %q repositories: %w", owner, err)
 	}
 	if strings.EqualFold(login, owner) {
-		return "/user/repos?type=owner&per_page=100", nil
+		return "/user/repos?type=owner&per_page=100", true, nil
 	}
 	var payload struct {
 		Type string `json:"type"`
 	}
 	if err := c.do(ctx, http.MethodGet, "/users/"+escaped, nil, &payload); err != nil {
-		return "", fmt.Errorf("probe owner type of %q: %w", owner, err)
+		return "", false, fmt.Errorf("probe owner type of %q: %w", owner, err)
 	}
 	if payload.Type == "Organization" {
-		return fmt.Sprintf("/orgs/%s/repos?type=all&per_page=100", escaped), nil
+		return fmt.Sprintf("/orgs/%s/repos?type=all&per_page=100", escaped), true, nil
 	}
-	return fmt.Sprintf("/users/%s/repos?type=owner&per_page=100", escaped), nil
+	// Another user's listing only contains their public repositories;
+	// private ones shared with the token cannot appear, so the result is
+	// inherently partial and must not drive reconciliation.
+	return fmt.Sprintf("/users/%s/repos?type=owner&per_page=100", escaped), false, nil
 }
 
-func (c *Client) ListOwnerRepos(ctx context.Context, owner string) ([]Repo, error) {
-	path, err := c.ownerReposPath(ctx, owner)
+// ListOwnerRepos returns the repositories of an owner and whether the
+// listing is authoritative: for the token owner and for organizations it
+// includes every visible private repository, but for other users it only
+// covers public ones. A non-authoritative listing must never be used to
+// decide that a repository vanished.
+func (c *Client) ListOwnerRepos(ctx context.Context, owner string) ([]Repo, bool, error) {
+	path, authoritative, err := c.ownerReposPath(ctx, owner)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	var repos []Repo
 	for path != "" {
 		status, header, data, err := c.doRaw(ctx, http.MethodGet, path, nil, nil)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if status < 200 || status >= 300 {
-			return nil, parseAPIError(http.MethodGet, path, status, header, data, c.currentToken())
+			return nil, false, parseAPIError(http.MethodGet, path, status, header, data, c.currentToken())
 		}
 		var payload []struct {
 			Name     string `json:"name"`
@@ -889,14 +913,14 @@ func (c *Client) ListOwnerRepos(ctx context.Context, owner string) ([]Repo, erro
 			Private  bool   `json:"private"`
 		}
 		if err := json.Unmarshal(data, &payload); err != nil {
-			return nil, fmt.Errorf("decode GitHub response: %w", err)
+			return nil, false, fmt.Errorf("decode GitHub response: %w", err)
 		}
 		for _, item := range payload {
 			repos = append(repos, Repo{Name: item.Name, FullName: item.FullName, Fork: item.Fork, Archived: item.Archived, Disabled: item.Disabled, Private: item.Private})
 		}
 		path = linkNext(header)
 	}
-	return repos, nil
+	return repos, authoritative, nil
 }
 
 func (c *Client) CurrentUser(ctx context.Context) (string, error) {
