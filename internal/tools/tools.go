@@ -48,11 +48,16 @@ func All(env Env) []agent.Tool {
 	// The tools a script calls are built with the script budget, so their own
 	// header and continuation footer describe exactly what the script sees.
 	inner := build(Env{RepoDir: env.RepoDir, MainDir: env.MainDir, Base: env.Base, Worktree: env.Worktree, OutputCap: scriptOutputCap})
-	return append(tools, ptc.New(inner, ptc.Options{InnerOutputCap: scriptOutputCap}))
+	return append(tools, ptc.New(inner, ptc.Options{InnerOutputCap: scriptOutputCap, ResultCap: scriptResultCap}))
 }
 
 // scriptOutputCap is the output budget of one tool call made from a script.
 const scriptOutputCap = 4000
+
+// scriptResultCap is the budget of the text a script returns. It stays below
+// the 20000 byte cap the agent applies to every tool result, so a result made
+// of multi-byte characters is not cut again by the agent.
+const scriptResultCap = 5000
 
 func build(env Env) []agent.Tool {
 	return []agent.Tool{

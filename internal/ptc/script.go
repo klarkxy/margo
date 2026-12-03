@@ -115,9 +115,10 @@ func (r *run) predeclared() starlark.StringDict {
 	}
 	pred["call_tool"] = r.callToolBuiltin()
 	pred["emit"] = r.emitBuiltin()
-	pred["print"] = r.printBuiltin()
-	pred["str"] = guardedFormat("str")
-	pred["repr"] = guardedFormat("repr")
+	pred["print"] = guardedBuiltin("print")
+	pred["str"] = guardedBuiltin("str")
+	pred["repr"] = guardedBuiltin("repr")
+	pred["fail"] = guardedBuiltin("fail")
 	pred["json"] = guardedJSON()
 	return pred
 }

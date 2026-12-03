@@ -305,7 +305,7 @@ func Run(ctx context.Context, c *llm.Client, cfg RunConfig, user string) (json.R
 | `git_log(path, max?)` | `git log --oneline -n <max> -- <path>` |
 | `blame(path, start_line, end_line)` | `git blame -L`，仅限 head 一侧 |
 | `file_stats(path, start_line?, end_line?)` | 报告文件的行数、字符数、字节数与最长行；给了行范围时再逐行给出字符数。用来替代用正则数字符 |
-| `run_script(code, description?)` | 在一次模型轮次内执行模型写的 Starlark 脚本：每个只读工具是一个接受单个 dict 的函数，脚本用 `emit(text)` 交回结果。没有文件、网络、进程、时钟和随机源，不能 `load`，只预声明 `json`；循环只有 `for`。上限为内层调用 100 次、单次内层输出 4000 字符、结果 8000 字符、30 秒、100 万步，超限和脚本错误都以结果文本交回，不算工具错误。脚本内层的工具实例按 4000 字符排版，区间说明和续读提示由工具自己产生，PTC 不再从中间截断；内层参数在调用前按工具的 JSON schema 校验类型。格式化或编码一个值之前先检查嵌套深度（64 层）与自引用，深度超限或成环同样以结果文本交回，避免 Starlark 自身的递归把 Go 栈打满。内层调用逐条写进 agent 日志（`script_call`），整段脚本记一条 `script` |
+| `run_script(code, description?)` | 在一次模型轮次内执行模型写的 Starlark 脚本：每个只读工具是一个接受单个 dict 的函数，脚本用 `emit(text)` 交回结果。没有文件、网络、进程、时钟和随机源，不能 `load`，只预声明 `json`；循环只有 `for`。上限为内层调用 100 次、单次内层输出 4000 字符、结果 5000 字符（低于 agent 对工具结果的 20000 字节上限，多字节文本不会被再截一次）、30 秒、100 万步，超限和脚本错误都以结果文本交回，不算工具错误。脚本内层的工具实例按 4000 字符排版，区间说明和续读提示由工具自己产生，PTC 不再从中间截断；内层参数在调用前按工具的 JSON schema 校验类型。格式化或编码一个值之前先检查嵌套深度（64 层）与自引用，深度超限或成环同样以结果文本交回，避免 Starlark 自身的递归把 Go 栈打满。内层调用逐条写进 agent 日志（`script_call`），整段脚本记一条 `script` |
 
 ## 7. 流水线
 

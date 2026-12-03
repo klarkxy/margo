@@ -45,6 +45,9 @@ func checkValue(value starlark.Value) error {
 				}
 			}
 		case starlark.Tuple:
+			if budget--; budget < 0 {
+				return fmt.Errorf("value holds more than %d containers", maxValueNodes)
+			}
 			for _, item := range t {
 				if err := walk(item, depth+1); err != nil {
 					return err
@@ -71,6 +74,24 @@ func checkValue(value starlark.Value) error {
 		return nil
 	}
 	return walk(value, 0)
+}
+
+// checkArgs verifies every positional and keyword argument of a call, so a
+// value passed by keyword is checked like a positional one.
+func checkArgs(args starlark.Tuple, kwargs []starlark.Tuple) error {
+	for _, arg := range args {
+		if err := checkValue(arg); err != nil {
+			return err
+		}
+	}
+	for _, kv := range kwargs {
+		if len(kv) == 2 {
+			if err := checkValue(kv[1]); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // safeString formats a value for a log record or an error message without
@@ -129,16 +150,17 @@ func guardedJSON() starlark.Value {
 	}
 	guardValue := func(name string) *starlark.Builtin {
 		return starlark.NewBuiltin(name, func(thread *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
-			if len(args) > 0 {
-				if err := checkValue(args[0]); err != nil {
-					return nil, fmt.Errorf("json.%s: %v", name, err)
-				}
+			if err := checkArgs(args, kwargs); err != nil {
+				return nil, fmt.Errorf("json.%s: %v", name, err)
 			}
 			return call(thread, name, args, kwargs)
 		})
 	}
 	guardText := func(name string) *starlark.Builtin {
 		return starlark.NewBuiltin(name, func(thread *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
+			if err := checkArgs(args, kwargs); err != nil {
+				return nil, fmt.Errorf("json.%s: %v", name, err)
+			}
 			if len(args) > 0 {
 				if text, ok := starlark.AsString(args[0]); ok {
 					if err := checkJSONDepth(text); err != nil {
@@ -160,36 +182,17 @@ func guardedJSON() starlark.Value {
 	}
 }
 
-// guardedFormat returns str or repr with a depth check in front of the
-// library implementation.
-func guardedFormat(name string) *starlark.Builtin {
+// guardedBuiltin returns a predeclared function with a depth and cycle check
+// in front of the library implementation, so its semantics stay exactly the
+// library's. It is used for str, repr, print and fail.
+func guardedBuiltin(name string) *starlark.Builtin {
 	return starlark.NewBuiltin(name, func(thread *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
-		for _, arg := range args {
-			if err := checkValue(arg); err != nil {
-				return nil, fmt.Errorf("%s: %v", name, err)
-			}
+		if err := checkArgs(args, kwargs); err != nil {
+			return nil, fmt.Errorf("%s: %v", name, err)
 		}
 		fn, ok := starlark.Universe[name]
 		if !ok {
 			return nil, fmt.Errorf("%s is not available", name)
-		}
-		return starlark.Call(thread, fn, args, kwargs)
-	})
-}
-
-// printBuiltin returns print with a depth check in front of the library
-// implementation. The thread's print handler appends the text to the result,
-// the same way emit does.
-func (r *run) printBuiltin() *starlark.Builtin {
-	return starlark.NewBuiltin("print", func(thread *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
-		for _, arg := range args {
-			if err := checkValue(arg); err != nil {
-				return nil, fmt.Errorf("print: %v", err)
-			}
-		}
-		fn, ok := starlark.Universe["print"]
-		if !ok {
-			return nil, fmt.Errorf("print is not available")
 		}
 		return starlark.Call(thread, fn, args, kwargs)
 	})
