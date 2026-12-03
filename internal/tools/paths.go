@@ -29,6 +29,65 @@ func cleanRel(input string) (string, error) {
 	return clean, nil
 }
 
+// repoRelative turns an absolute path that points inside the repository into
+// a repository-relative path. It reports whether the conversion happened.
+func (env Env) repoRelative(input string) (string, bool) {
+	slashed := strings.ReplaceAll(input, "\\", "/")
+	if !filepath.IsAbs(input) && !pathpkg.IsAbs(slashed) {
+		return input, false
+	}
+	if env.RepoDir == "" {
+		return input, false
+	}
+	rootAbs, err := filepath.Abs(env.RepoDir)
+	if err != nil {
+		return input, false
+	}
+	root, err := filepath.EvalSymlinks(rootAbs)
+	if err != nil {
+		root = rootAbs
+	}
+	candidate := input
+	if !filepath.IsAbs(input) {
+		candidate = filepath.FromSlash(slashed)
+	}
+	resolved, err := filepath.EvalSymlinks(candidate)
+	if err != nil {
+		resolved = candidate
+	}
+	rel, err := filepath.Rel(root, resolved)
+	if err != nil {
+		return input, false
+	}
+	rel = filepath.ToSlash(rel)
+	if rel == "." || rel == ".." || strings.HasPrefix(rel, "../") || pathpkg.IsAbs(rel) {
+		return input, false
+	}
+	return rel, true
+}
+
+// cleanPath normalizes a path argument. An absolute path inside the repository
+// becomes repository-relative and every other path goes through cleanRel, so
+// a path outside the repository is still rejected.
+func (env Env) cleanPath(input string) (string, string, error) {
+	if input == "" {
+		return "", "", fmt.Errorf("path is required")
+	}
+	if strings.ContainsRune(input, 0) {
+		return "", "", fmt.Errorf("path contains a NUL byte")
+	}
+	if rel, ok := env.repoRelative(input); ok {
+		clean, err := cleanRel(rel)
+		if err != nil {
+			return "", "", err
+		}
+		note := fmt.Sprintf("[adjusted: path %s -> %s]", env.sanitize(input), clean)
+		return clean, note, nil
+	}
+	clean, err := cleanRel(input)
+	return clean, "", err
+}
+
 func deniedPath(p string) bool {
 	p = strings.ToLower(strings.ReplaceAll(p, "\\", "/"))
 	for _, seg := range strings.Split(p, "/") {
