@@ -160,26 +160,36 @@ func cachePrefix() string {
 	return b.String()
 }
 
-func chooseProtocol(model string, results []store.DoctorResult) string {
-	passed := map[string]bool{}
-	for _, r := range results {
-		if r.SystemOK && r.ToolsOK && r.CacheOK {
-			passed[r.Protocol] = true
+func protocolPreference(model string) []string {
+	candidates := []string{GuessProtocol(model), ProtocolOpenAIResponses, ProtocolAnthropic, ProtocolOpenAIChat}
+	out := make([]string, 0, len(candidates))
+	seen := map[string]bool{}
+	for _, protocol := range candidates {
+		if !seen[protocol] {
+			seen[protocol] = true
+			out = append(out, protocol)
 		}
 	}
-	native := GuessProtocol(model)
-	if passed[native] {
-		return native
+	return out
+}
+
+func chooseProtocol(model string, results []store.DoctorResult) string {
+	byProtocol := map[string]store.DoctorResult{}
+	for _, r := range results {
+		byProtocol[r.Protocol] = r
 	}
-	if passed[ProtocolOpenAIChat] {
-		return ProtocolOpenAIChat
-	}
-	for _, protocol := range []string{ProtocolAnthropic, ProtocolOpenAIResponses} {
-		if passed[protocol] {
+	preference := protocolPreference(model)
+	for _, protocol := range preference {
+		if r, ok := byProtocol[protocol]; ok && r.SystemOK && r.ToolsOK && r.CacheOK {
 			return protocol
 		}
 	}
-	return native
+	for _, protocol := range preference {
+		if r, ok := byProtocol[protocol]; ok && r.ToolsOK && r.CacheOK {
+			return protocol
+		}
+	}
+	return GuessProtocol(model)
 }
 
 func Doctor(ctx context.Context, provider Provider, model string) ([]store.DoctorResult, string, error) {

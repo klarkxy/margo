@@ -197,7 +197,7 @@ magpie 自动接入：
 
 - 没有显式配置供应商时，检测本机 magpie。只读 `~/.config/magpie/settings.json`（Windows 为用户目录下同一路径；设置了 `XDG_CONFIG_HOME` 时用 `$XDG_CONFIG_HOME/magpie`）中的 `port`，缺省为 3425；请求 `GET /api/hello`，确认返回的 `name` 是 `magpie`。绝不写这个文件。
 - 检测到后，自动添加名为 `magpie` 的供应商，Key 用 `magpie-margo`，调用量记在 `margo` 名下；`User-Agent: Margo/<版本>`。
-- magpie 支持这三种协议，并能互相转换，但不同供应商在转换链路上的表现不一样（见下方实测）。Margo 按模型选择协议：先粗略猜测（id 含 `claude` 或 `minimax` 用 `anthropic`，含 `gpt` 或以 `o` 加数字开头用 `openai-responses`，其余用 `openai-chat`），再以 `margo doctor` 的检测结果为准；用户也可以按模型手动指定。
+- magpie 支持这三种协议，并能互相转换，但不同供应商在转换链路上的表现不一样（见下方实测）。Margo 按模型选择协议：magpie 模型优先按 `GET /v1/models` 返回的 `native_endpoints` 选择，Anthropic 系列有 `/v1/messages` 时用 `anthropic`，否则依次选择 `openai-responses`、`anthropic`、`openai-chat`；命中后不跑 doctor。没有该字段（如路由组）或非 magpie 供应商时按 doctor 结果选择。猜测规则是 id 含 `claude` 或 `minimax` 时用 `anthropic`，其余用 `openai-responses`；用户也可以按模型手动指定。
 
 `margo doctor [模型]`：对每个协议发送少量廉价请求，检查三件事，结果缓存在状态目录，模型或供应商变化时重新检测：
 
@@ -205,7 +205,9 @@ magpie 自动接入：
 2. 流式工具调用是否完整：要求调用一个回显工具，校验参数能拼接成合法 JSON。
 3. 缓存是否生效：用同一段超过最小缓存长度的前缀连发两次，看第二次是否报告缓存读取。
 
-选择顺序：三项全部通过的协议中，优先原生协议，其次 `openai-chat`。
+手动运行时即使模型已有 `native_endpoints` 也仍然逐项检测，并在输出中注明实际审查协议来自该字段。
+
+选择顺序：猜测的原生协议、`openai-responses`、`anthropic`、`openai-chat`（去重）。优先选择三项全部通过的协议；都不全过时，容许 system 检测失败，但要求工具调用与缓存通过；仍没有符合条件的协议时使用猜测结果。部分模型（例如 grok-4.7）会把复述随机串的 system 检测当成注入而拒绝，因此需要这种容忍。
 
 协议实测结论（前缀约 4800 token，同一流式请求连发两次）：
 
@@ -213,7 +215,7 @@ magpie 自动接入：
 - `openai-responses`：正常命中前缀缓存（`input_tokens_details.cached_tokens`）；usage 在 `response.completed` 事件返回。
 - `anthropic`：原生支持 Anthropic 协议的供应商可正常送达 `system`、完成流式工具调用并报告 `cache_read_input_tokens`；但部分中转网关在将其他后端转换到 `anthropic` 协议时会整段丢弃 `system`。
 
-因此协议选择不能仅靠模型名猜测，需以 `margo doctor` 的三项检测结果为准：对支持原生的供应商选对应原生协议，对转换链路异常的供应商自动回落到 `openai-chat`。
+因此协议选择不能仅靠模型名猜测；magpie 宣告原生端点时直接使用端点信息，否则以 `margo doctor` 的检测结果按上述顺序选择，优先保留能完整使用工具与缓存的协议。
 
 模型：
 

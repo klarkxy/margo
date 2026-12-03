@@ -62,9 +62,10 @@ func DetectMagpie(ctx context.Context) (Provider, bool) {
 }
 
 type MagpieModel struct {
-	ID            string `json:"id"`
-	ToolCall      bool   `json:"tool_call"`
-	ContextWindow int    `json:"context_window"`
+	ID              string   `json:"id"`
+	ToolCall        bool     `json:"tool_call"`
+	ContextWindow   int      `json:"context_window"`
+	NativeEndpoints []string `json:"native_endpoints"`
 }
 
 func ListMagpieModels(ctx context.Context, provider Provider) ([]MagpieModel, error) {
@@ -115,17 +116,45 @@ func ResolveModel(model string, providers []Provider) (Provider, string, error) 
 	return providers[0], model, nil
 }
 
+func hasEndpoint(endpoints []string, want string) bool {
+	for _, endpoint := range endpoints {
+		if endpoint == want {
+			return true
+		}
+	}
+	return false
+}
+
+func nativeProtocol(model string, endpoints []string) string {
+	if len(endpoints) == 0 {
+		return ""
+	}
+	if GuessProtocol(model) == ProtocolAnthropic && hasEndpoint(endpoints, "/v1/messages") {
+		return ProtocolAnthropic
+	}
+	for _, candidate := range []struct {
+		endpoint string
+		protocol string
+	}{
+		{"/v1/responses", ProtocolOpenAIResponses},
+		{"/v1/messages", ProtocolAnthropic},
+		{"/v1/chat/completions", ProtocolOpenAIChat},
+	} {
+		if hasEndpoint(endpoints, candidate.endpoint) {
+			return candidate.protocol
+		}
+	}
+	return ""
+}
+
+func NativeProtocol(model string, endpoints []string) string {
+	return nativeProtocol(model, endpoints)
+}
+
 func GuessProtocol(model string) string {
 	lower := strings.ToLower(model)
-	base := lower
-	if idx := strings.LastIndexByte(base, '/'); idx >= 0 {
-		base = base[idx+1:]
-	}
 	if strings.Contains(lower, "claude") || strings.Contains(lower, "minimax") {
 		return ProtocolAnthropic
 	}
-	if strings.Contains(lower, "gpt") || len(base) > 1 && base[0] == 'o' && base[1] >= '0' && base[1] <= '9' {
-		return ProtocolOpenAIResponses
-	}
-	return ProtocolOpenAIChat
+	return ProtocolOpenAIResponses
 }

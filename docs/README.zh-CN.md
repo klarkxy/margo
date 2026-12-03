@@ -82,7 +82,7 @@ margo doctor [model]
 
 如果未显式配置供应商，Margo 会自动探测 `127.0.0.1` 上的本地 `magpie` 网关（默认端口 `3425`，或从 magpie 设置文件只读读取的 `port`）。检测到后使用网关 key `magpie-margo`，并可通过 `margo models` 列出可用模型。
 
-如果某个模型尚无缓存的协议检测结果，Margo 会在开始审查前自动运行 `doctor` 检测。
+对于在 magpie 中宣告 `native_endpoints` 的模型，Margo 按这些端点直接选择协议，不运行 doctor；其他模型如果没有缓存的协议检测结果，会在开始审查前自动运行 `doctor` 检测。
 
 ## 审查配置
 

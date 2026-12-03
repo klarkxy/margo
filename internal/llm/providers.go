@@ -40,22 +40,28 @@ func ClientForModel(ctx context.Context, cfg store.Config, model string) (*Resol
 	if err != nil {
 		return nil, err
 	}
-	protocol, results, err := ProtocolForModel(ctx, provider, modelID)
-	if err != nil {
-		return nil, err
-	}
-	provider.Protocol = protocol
-	client := &Client{Provider: provider, UserAgent: "Margo/" + Version, IdleTimeout: 120 * time.Second}
+	protocol := ""
 	contextWindow := 0
 	if provider.Name == "magpie" {
 		if models, err := ListMagpieModels(ctx, provider); err == nil {
 			for _, item := range models {
 				if item.ID == modelID {
+					protocol = nativeProtocol(modelID, item.NativeEndpoints)
 					contextWindow = item.ContextWindow
 					break
 				}
 			}
 		}
 	}
+	var results []store.DoctorResult
+	if protocol == "" {
+		var err error
+		protocol, results, err = ProtocolForModel(ctx, provider, modelID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	provider.Protocol = protocol
+	client := &Client{Provider: provider, UserAgent: "Margo/" + Version, IdleTimeout: 120 * time.Second}
 	return &ResolvedModel{Client: client, Provider: provider, Model: modelID, Protocol: protocol, Doctor: results, ContextWindow: contextWindow}, nil
 }
