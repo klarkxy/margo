@@ -37,6 +37,10 @@ type Client struct {
 	rateRemaining int
 	rateReset     time.Time
 	rateOK        bool
+
+	affiliatedMu sync.Mutex
+	affiliated   []Repo
+	affiliatedAt time.Time
 }
 
 type APIError struct {
@@ -158,16 +162,24 @@ func (c *Client) VerifyIdentity(ctx context.Context) (string, error) {
 		return login, nil
 	}
 	c.identityMu.Unlock()
+	// Bind the login to the token the verification actually used: if a
+	// concurrent 401 swaps the token while GET /user is in flight, the
+	// response may describe either account, so the result must not be
+	// cached against whatever token happens to be current afterwards.
+	before := c.currentToken()
 	login, err := c.CurrentUser(ctx)
 	if err != nil {
 		return "", err
+	}
+	if c.currentToken() != before {
+		return "", fmt.Errorf("GitHub token changed while verifying identity; try again")
 	}
 	if !strings.EqualFold(login, c.User) {
 		return "", fmt.Errorf("GitHub identity is %q, but github.user is %q; refusing to write as the wrong account", login, c.User)
 	}
 	c.identityMu.Lock()
 	c.verifiedLogin = login
-	c.verifiedToken = c.currentToken()
+	c.verifiedToken = before
 	c.identityVerified = true
 	c.identityMu.Unlock()
 	return login, nil
@@ -891,65 +903,97 @@ type Repo struct {
 // see. Probe failures are fatal: falling back to the public endpoint would
 // silently drop private repositories, and the incomplete list would then
 // close their open pulls and stale their drafts downstream.
-func (c *Client) ownerReposPath(ctx context.Context, owner string) (string, bool, error) {
+func (c *Client) ownerReposPath(ctx context.Context, owner string) (string, error) {
 	escaped := url.PathEscape(owner)
 	login, err := c.CurrentUser(ctx)
 	if err != nil {
-		return "", false, fmt.Errorf("probe token identity before listing %q repositories: %w", owner, err)
+		return "", fmt.Errorf("probe token identity before listing %q repositories: %w", owner, err)
 	}
 	if strings.EqualFold(login, owner) {
-		return "/user/repos?type=owner&per_page=100", true, nil
+		return "/user/repos?type=owner&per_page=100", nil
 	}
 	var payload struct {
 		Type string `json:"type"`
 	}
 	if err := c.do(ctx, http.MethodGet, "/users/"+escaped, nil, &payload); err != nil {
-		return "", false, fmt.Errorf("probe owner type of %q: %w", owner, err)
+		return "", fmt.Errorf("probe owner type of %q: %w", owner, err)
 	}
 	if payload.Type == "Organization" {
-		// /orgs/{org}/repos only lists every visible private repository
-		// when the token owner is a member; outside collaborators may see
-		// just the repos they collaborate on, or a partial view, so the
-		// listing is authoritative for members only.
-		authoritative := false
-		var membership struct {
-			State string `json:"state"`
-		}
-		err := c.do(ctx, http.MethodGet, "/user/memberships/orgs/"+escaped, nil, &membership)
-		if err == nil {
-			authoritative = strings.EqualFold(membership.State, "active")
-		} else {
-			var apiErr *APIError
-			if !errors.As(err, &apiErr) || apiErr.Status != http.StatusNotFound {
-				return "", false, fmt.Errorf("probe org membership of %q: %w", owner, err)
-			}
-		}
-		return fmt.Sprintf("/orgs/%s/repos?type=all&per_page=100", escaped), authoritative, nil
+		return fmt.Sprintf("/orgs/%s/repos?type=all&per_page=100", escaped), nil
 	}
-	// Another user's listing only contains their public repositories;
-	// private ones shared with the token cannot appear, so the result is
-	// inherently partial and must not drive reconciliation.
-	return fmt.Sprintf("/users/%s/repos?type=owner&per_page=100", escaped), false, nil
+	return fmt.Sprintf("/users/%s/repos?type=owner&per_page=100", escaped), nil
 }
 
-// ListOwnerRepos returns the repositories of an owner and whether the
-// listing is authoritative: for the token owner and for organizations it
-// includes every visible private repository, but for other users it only
-// covers public ones. A non-authoritative listing must never be used to
-// decide that a repository vanished.
+// ListOwnerRepos returns the repositories of an owner visible to the
+// token. The result unions two listings: the owner-type endpoint, which
+// covers public repositories whether or not the token is affiliated with
+// them, and /user/repos filtered to the owner, which by definition covers
+// every private repository the token can access. Anything visible is either
+// public or affiliated, so the union is always authoritative: a repository
+// missing from it is inaccessible or gone, and callers may use that to
+// decide it vanished.
 func (c *Client) ListOwnerRepos(ctx context.Context, owner string) ([]Repo, bool, error) {
-	path, authoritative, err := c.ownerReposPath(ctx, owner)
+	path, err := c.ownerReposPath(ctx, owner)
 	if err != nil {
 		return nil, false, err
 	}
+	publicList, err := c.listReposAt(ctx, path)
+	if err != nil {
+		return nil, false, err
+	}
+	affiliated, err := c.affiliatedRepos(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	seen := map[string]bool{}
+	var repos []Repo
+	prefix := strings.ToLower(owner) + "/"
+	for _, list := range [][]Repo{publicList, affiliated} {
+		for _, repo := range list {
+			key := strings.ToLower(repo.FullName)
+			if !strings.HasPrefix(key, prefix) || seen[key] {
+				continue
+			}
+			seen[key] = true
+			repos = append(repos, repo)
+		}
+	}
+	return repos, true, nil
+}
+
+// affiliatedRepos lists every repository the token owns, collaborates on or
+// accesses through organization membership. The answer is the same no
+// matter which owner is being discovered, so it is cached briefly: one
+// refresh cycle with several owners must not paginate the whole account
+// once per owner.
+func (c *Client) affiliatedRepos(ctx context.Context) ([]Repo, error) {
+	c.affiliatedMu.Lock()
+	cached := c.affiliated
+	cachedAt := c.affiliatedAt
+	c.affiliatedMu.Unlock()
+	if cached != nil && time.Since(cachedAt) < 5*time.Minute {
+		return cached, nil
+	}
+	repos, err := c.listReposAt(ctx, "/user/repos?affiliation=owner,collaborator,organization_member&per_page=100")
+	if err != nil {
+		return nil, err
+	}
+	c.affiliatedMu.Lock()
+	c.affiliated = repos
+	c.affiliatedAt = time.Now()
+	c.affiliatedMu.Unlock()
+	return repos, nil
+}
+
+func (c *Client) listReposAt(ctx context.Context, path string) ([]Repo, error) {
 	var repos []Repo
 	for path != "" {
 		status, header, data, err := c.doRaw(ctx, http.MethodGet, path, nil, nil)
 		if err != nil {
-			return nil, false, err
+			return nil, err
 		}
 		if status < 200 || status >= 300 {
-			return nil, false, parseAPIError(http.MethodGet, path, status, header, data, c.currentToken())
+			return nil, parseAPIError(http.MethodGet, path, status, header, data, c.currentToken())
 		}
 		var payload []struct {
 			Name     string `json:"name"`
@@ -960,14 +1004,14 @@ func (c *Client) ListOwnerRepos(ctx context.Context, owner string) ([]Repo, bool
 			Private  bool   `json:"private"`
 		}
 		if err := json.Unmarshal(data, &payload); err != nil {
-			return nil, false, fmt.Errorf("decode GitHub response: %w", err)
+			return nil, fmt.Errorf("decode GitHub response: %w", err)
 		}
 		for _, item := range payload {
 			repos = append(repos, Repo{Name: item.Name, FullName: item.FullName, Fork: item.Fork, Archived: item.Archived, Disabled: item.Disabled, Private: item.Private})
 		}
 		path = linkNext(header)
 	}
-	return repos, authoritative, nil
+	return repos, nil
 }
 
 func (c *Client) CurrentUser(ctx context.Context) (string, error) {

@@ -685,6 +685,8 @@ func TestOwnerDiscoveryPaginationFilteringRefreshAndFallback(t *testing.T) {
 			fmt.Fprint(w, `{"login":"me"}`)
 		case "/users/o":
 			fmt.Fprint(w, `{"type":"User"}`)
+		case "/user/repos":
+			fmt.Fprint(w, `[{"name":"affiliated-priv","full_name":"o/affiliated-priv","private":true}]`)
 		case "/users/o/repos":
 			discoveryCalls.Add(1)
 			if failDiscovery.Load() {

@@ -88,16 +88,17 @@ func SetGitHubUser(user string) {
 }
 
 // cloneUser returns the frozen user; when startup never froze one (its
-// first config read failed), it retries the read so a
-// transiently broken config.json does not split the git and API identities.
+// first config read failed), the first successful read here freezes it for
+// the rest of the process, so a transiently broken or edited config.json
+// cannot split or switch the git and API identities mid-process.
 func cloneUser() string {
 	if githubUserSet {
 		return githubUser
 	}
 	if cfg, err := store.LoadConfig(); err == nil {
-		return strings.TrimSpace(cfg.GitHub.User)
+		SetGitHubUser(cfg.GitHub.User)
 	}
-	return ""
+	return githubUser
 }
 
 // resolveCloneToken mirrors the API client's token chain: with github.user

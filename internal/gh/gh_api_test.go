@@ -659,6 +659,8 @@ func TestListOwnerReposPagination(t *testing.T) {
 			fmt.Fprint(w, `{"login":"someoneelse"}`)
 		case "/users/o":
 			fmt.Fprint(w, `{"type":"User"}`)
+		case "/user/repos":
+			fmt.Fprint(w, `[]`)
 		case "/users/o/repos":
 			if r.URL.Query().Get("type") != "owner" || r.URL.Query().Get("per_page") != "100" {
 				t.Errorf("unexpected query %s", r.URL.RawQuery)
@@ -693,8 +695,6 @@ func TestListOwnerReposEndpointSelection(t *testing.T) {
 			fmt.Fprint(w, `{"login":"me"}`)
 		case r.URL.Path == "/users/someorg":
 			fmt.Fprint(w, `{"type":"Organization"}`)
-		case r.URL.Path == "/user/memberships/orgs/someorg":
-			fmt.Fprint(w, `{"state":"active"}`)
 		case r.URL.Path == "/users/other":
 			fmt.Fprint(w, `{"type":"User"}`)
 		default:
@@ -705,36 +705,35 @@ func TestListOwnerReposEndpointSelection(t *testing.T) {
 	c := testClient(server)
 	ctx := context.Background()
 
-	paths = nil
-	if _, _, err := c.ListOwnerRepos(ctx, "me"); err != nil {
-		t.Fatal(err)
+	contains := func(xs []string, want string) bool {
+		for _, x := range xs {
+			if x == want {
+				return true
+			}
+		}
+		return false
 	}
-	if len(paths) == 0 || paths[len(paths)-1] != "/user/repos" {
-		t.Errorf("own account: got %v, want final /user/repos", paths)
+	check := func(owner, wantPath string) {
+		t.Helper()
+		paths = nil
+		c.affiliated = nil
+		_, authoritative, err := c.ListOwnerRepos(ctx, owner)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !contains(paths, wantPath) {
+			t.Errorf("%s: got %v, want %s among them", owner, paths, wantPath)
+		}
+		if !contains(paths, "/user/repos") {
+			t.Errorf("%s: union listing must include /user/repos, got %v", owner, paths)
+		}
+		if !authoritative {
+			t.Errorf("%s: union listing is always authoritative", owner)
+		}
 	}
-	if _, authoritative, err := c.ListOwnerRepos(ctx, "me"); err != nil || !authoritative {
-		t.Errorf("own account must be authoritative: %v %v", authoritative, err)
-	}
-
-	paths = nil
-	if _, _, err := c.ListOwnerRepos(ctx, "someorg"); err != nil {
-		t.Fatal(err)
-	}
-	if len(paths) == 0 || paths[len(paths)-1] != "/orgs/someorg/repos" {
-		t.Errorf("org: got %v, want final /orgs/someorg/repos", paths)
-	}
-
-	paths = nil
-	_, authoritative, err := c.ListOwnerRepos(ctx, "other")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(paths) == 0 || paths[len(paths)-1] != "/users/other/repos" {
-		t.Errorf("other user: got %v, want final /users/other/repos", paths)
-	}
-	if authoritative {
-		t.Error("another user's public-only listing must not be authoritative")
-	}
+	check("me", "/user/repos")
+	check("someorg", "/orgs/someorg/repos")
+	check("other", "/users/other/repos")
 }
 
 func TestListOwnerReposProbeFailureIsFatal(t *testing.T) {
