@@ -5,8 +5,16 @@ package main
 import (
 	"os/exec"
 	"syscall"
+
+	"github.com/klarkxy/margo/internal/proc"
 )
 
+const createNewProcessGroup = 0x00000200
+
 func configureServiceProcess(cmd *exec.Cmd) {
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000 | 0x00000200}
+	proc.HideWindow(cmd)
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	cmd.SysProcAttr.CreationFlags |= createNewProcessGroup
 }

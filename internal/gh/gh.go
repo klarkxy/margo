@@ -17,6 +17,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/klarkxy/margo/internal/proc"
 )
 
 type Client struct {
@@ -89,6 +91,7 @@ func resolveToken(ctx context.Context) (string, error) {
 	}
 	if token == "" {
 		cmd := exec.CommandContext(ctx, "gh", "auth", "token")
+		proc.HideWindow(cmd)
 		if out, err := cmd.Output(); err == nil {
 			token = strings.TrimSpace(string(out))
 		}
