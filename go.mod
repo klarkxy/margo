@@ -8,6 +8,7 @@ require (
 	github.com/egoist/mygo v0.10.0
 	github.com/gofrs/flock v0.13.2
 	github.com/kaptinlin/jsonrepair v0.4.10
+	go.starlark.net v0.0.0-20261021141710-4f4267fb140d
 	modernc.org/sqlite v1.63.0
 )
 
