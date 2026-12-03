@@ -80,10 +80,7 @@ func FindRepoEntryByName(cfg store.Config, owner, repo string) *store.RepoConfig
 
 func ResolveRepoDir(ctx context.Context, cfg store.Config, owner, repo string) (string, error) {
 	name := owner + "/" + repo
-	if entry := FindRepoEntryByName(cfg, owner, repo); entry != nil {
-		if entry.Path == "" {
-			return "", fmt.Errorf("config.json repos entry for %s has an empty path", name)
-		}
+	if entry := FindRepoEntryByName(cfg, owner, repo); entry != nil && strings.TrimSpace(entry.Path) != "" {
 		return entry.Path, nil
 	}
 	cwd, err := os.Getwd()

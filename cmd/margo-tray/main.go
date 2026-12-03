@@ -121,6 +121,27 @@ func (h *clientHolder) Resume(ctx context.Context) error {
 	}
 	return c.Resume(ctx)
 }
+func (h *clientHolder) Config(ctx context.Context) (api.ConfigSnapshot, error) {
+	c, e := h.get()
+	if e != nil {
+		return api.ConfigSnapshot{}, e
+	}
+	return c.Config(ctx)
+}
+func (h *clientHolder) SaveConfig(ctx context.Context, cfg store.Config) (api.ConfigSnapshot, error) {
+	c, e := h.get()
+	if e != nil {
+		return api.ConfigSnapshot{}, e
+	}
+	return c.SaveConfig(ctx, cfg)
+}
+func (h *clientHolder) Metrics(ctx context.Context) (api.Metrics, error) {
+	c, e := h.get()
+	if e != nil {
+		return api.Metrics{}, e
+	}
+	return c.Metrics(ctx)
+}
 
 func spawnService() error {
 	exe, err := os.Executable()
@@ -234,12 +255,15 @@ func main() {
 		target, ok := targets[id]
 		targetsMu.Unlock()
 		if ok {
-			model.Select(target.repo, target.number)
+			model.JumpToPR(target.repo, target.number)
+			if win != nil {
+				win.Invalidate()
+			}
 		}
 		showWindow()
 	})
 	app.WhenReady(func() {
-		win = mygo.NewWindow(mygo.WindowOptions{Title: "Margo", Width: 1100, Height: 720, Hidden: true, Content: ui.View(model.View)})
+		win = mygo.NewWindow(mygo.WindowOptions{Title: "Margo", Width: 1180, Height: 760, Hidden: true, Content: ui.View(model.View)})
 		model.Redraw = win.Invalidate
 		win.OnClose(func(e *mygo.CloseEvent) {
 			if !quitting {
