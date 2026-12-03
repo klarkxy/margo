@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -65,6 +66,13 @@ func repairRange(start, end *int) (int, int, []string) {
 	}
 	if start == nil {
 		s = 1
+	}
+	if end != nil && e < 0 {
+		// A negative end_line names no line of the file. The end of the range
+		// becomes the start line, so that the read does not fall through to
+		// the end of the file.
+		notes = append(notes, adjust("end_line", e, s))
+		e = s
 	}
 	if end != nil && e > 0 && e < s {
 		notes = append(notes, adjust("start_line", s, e))
@@ -371,7 +379,7 @@ func (env Env) gitLog(ctx context.Context, raw json.RawMessage) (string, error) 
 			max = *a.Max
 		}
 	}
-	out, err := env.git(ctx, env.RepoDir, "log", "--oneline", "-n", fmt.Sprint(max), "--", rel)
+	out, err := env.git(ctx, env.RepoDir, "log", "--oneline", "--no-color", "-n", fmt.Sprint(max), "--", rel)
 	if err != nil {
 		return "", err
 	}
@@ -393,6 +401,27 @@ func (env Env) blame(ctx context.Context, raw json.RawMessage) (string, error) {
 	}
 	start, end, rangeNotes := repairRange(a.StartLine, a.EndLine)
 	notes = append(notes, rangeNotes...)
+	// The range of a blame must name lines that exist. An end_line of 0
+	// means "to the end of the file", which git does not accept as a line
+	// number, so the range is clamped to the lines of the file.
+	content, _, readErr := env.readHeadFile(rel)
+	if readErr != nil {
+		return "", fmt.Errorf("blame %s: %s", rel, env.sanitize(readErr.Error()))
+	}
+	total := len(splitLines(content))
+	if total == 0 {
+		return "", fmt.Errorf("blame %s: the file has no lines", rel)
+	}
+	if start > total {
+		notes = append(notes, adjust("start_line", start, total))
+		start = total
+	}
+	if end <= 0 {
+		end = total
+	} else if end > total {
+		notes = append(notes, adjust("end_line", end, total))
+		end = total
+	}
 	out, err := env.git(ctx, env.RepoDir, "blame", "-L", fmt.Sprintf("%d,%d", start, end), "--", rel)
 	if err != nil {
 		return "", err
@@ -517,7 +546,9 @@ func (env Env) grep(ctx context.Context, raw json.RawMessage) (string, error) {
 	if o.glob != "" && dependencyGlob(o.glob) {
 		return env.grepDependencyFiles(o, notes)
 	}
-	args := []string{"grep", "-n", "-E"}
+	// The colour of git must not reach the output: a repository that turns
+	// the colour on would otherwise put escape codes into every match.
+	args := []string{"-c", "color.ui=false", "-c", "color.grep=false", "grep", "--no-color", "-n", "-E"}
 	if o.ignoreCase {
 		args = append(args, "-i")
 	}
@@ -545,6 +576,7 @@ func (env Env) grep(ctx context.Context, raw json.RawMessage) (string, error) {
 		}
 		out = ""
 	}
+	out = stripColor(out)
 	switch o.mode {
 	case "files":
 		files := splitLines(out)
@@ -579,10 +611,23 @@ func (env Env) knownPaths(ctx context.Context, glob string) map[string]bool {
 	return known
 }
 
+// ansiColor matches the escape sequences of the colour codes that git can
+// write into its output.
+var ansiColor = regexp.MustCompile("\x1b\\[[0-9;]*[a-zA-Z]")
+
+// stripColor removes the colour codes from the output of git. The bytes of a
+// tool result must not depend on the colour setting of the repository.
+func stripColor(s string) string {
+	if !strings.ContainsRune(s, '\x1b') {
+		return s
+	}
+	return ansiColor.ReplaceAllString(s, "")
+}
+
 // parseGrepCounts splits the "path:count" lines of a count-mode search.
 func parseGrepCounts(out string) []pathCount {
 	var counts []pathCount
-	for _, line := range splitLines(out) {
+	for _, line := range splitLines(stripColor(out)) {
 		idx := strings.LastIndexByte(line, ':')
 		if idx < 0 {
 			continue
@@ -603,7 +648,7 @@ func parseGrepCounts(out string) []pathCount {
 func parseGrepContent(out string, known map[string]bool) ([]grepEntry, bool) {
 	var entries []grepEntry
 	ambiguous := false
-	for _, raw := range splitLines(out) {
+	for _, raw := range splitLines(stripColor(out)) {
 		if raw == "--" {
 			continue
 		}
@@ -659,7 +704,9 @@ func parseGrepLine(raw string, known map[string]bool) (grepEntry, bool, bool) {
 }
 
 // buildGrepUnits groups the entries of a content-mode search into one unit per
-// match. The units are ordered by path and by line number.
+// match. The units are ordered by path and by line number. Every context line
+// joins the match whose window holds it and that lies closest to it, so that
+// the lines of a file keep their order and no line is left behind.
 func buildGrepUnits(entries []grepEntry, contextLines int) []grepUnit {
 	sort.SliceStable(entries, func(i, j int) bool {
 		a, b := entries[i], entries[j]
@@ -688,21 +735,19 @@ func buildGrepUnits(entries []grepEntry, contextLines int) []grepUnit {
 				pathUnits = append(pathUnits, grepUnit{path: path, line: e.line, entries: []grepEntry{e}})
 			}
 		}
-		first := 0
+		matchLines := make([]int, 0, len(pathUnits))
+		for _, u := range pathUnits {
+			matchLines = append(matchLines, u.line)
+		}
 		for _, e := range group {
 			if e.match {
 				continue
 			}
-			for first < len(pathUnits) && pathUnits[first].line < e.line-contextLines {
-				first++
+			i := closestMatch(matchLines, e.line, contextLines)
+			if i < 0 {
+				continue
 			}
-			for i := first; i < len(pathUnits); i++ {
-				if pathUnits[i].line > e.line+contextLines {
-					break
-				}
-				pathUnits[i].entries = append(pathUnits[i].entries, e)
-				break
-			}
+			pathUnits[i].entries = append(pathUnits[i].entries, e)
 		}
 		for i := range pathUnits {
 			sort.SliceStable(pathUnits[i].entries, func(x, y int) bool {
@@ -718,9 +763,65 @@ func buildGrepUnits(entries []grepEntry, contextLines int) []grepUnit {
 	return units
 }
 
+// closestMatch returns the index of the match whose window holds a context
+// line and that lies closest to it. A line that no window holds returns -1.
+// The closest match keeps the lines of a file in ascending order: a context
+// line above a later match joins that later match and never the earlier one.
+func closestMatch(matchLines []int, line, contextLines int) int {
+	best := -1
+	bestDist := 0
+	idx := sort.SearchInts(matchLines, line)
+	for _, i := range []int{idx - 1, idx} {
+		if i < 0 || i >= len(matchLines) {
+			continue
+		}
+		dist := matchLines[i] - line
+		if dist < 0 {
+			dist = -dist
+		}
+		if dist > contextLines {
+			continue
+		}
+		if best < 0 || dist < bestDist {
+			best, bestDist = i, dist
+		}
+	}
+	return best
+}
+
+// fitItems returns how many of the items of a page fit into the limit. The
+// header and the hint are rendered for the number of items on the page.
+func fitItems(sizes []int, head string, header func(int) string, hint func(int) string, limit int) int {
+	prefix := make([]int, len(sizes)+1)
+	for i, size := range sizes {
+		prefix[i+1] = prefix[i] + size
+	}
+	for shown := len(sizes); shown > 0; shown-- {
+		size := len(head) + len(header(shown)) + 1 + len(hint(shown)) + prefix[shown]
+		if size <= limit {
+			return shown
+		}
+	}
+	return 0
+}
+
+// grepContentHeader renders the header of a content-mode search.
+func grepContentHeader(total, files, shown, offset int) string {
+	return fmt.Sprintf("Found %d matches in %d files (showing %d, offset %d)", total, files, shown, offset)
+}
+
+// grepContentHint renders the continuation hint of a content-mode search.
+func grepContentHint(offset, end, total int) string {
+	if end >= total {
+		return ""
+	}
+	return fmt.Sprintf("Showing matches %d-%d of %d. Use offset=%d to continue.\n", offset+1, end, total, end)
+}
+
 // renderGrepContent renders a content-mode search. The header reports the
 // totals, the body lists the matches with their context lines and the last
-// line points at the next page.
+// line points at the next page. A page that has matches left always shows at
+// least one of them, even when a single match does not fit into the limit.
 func renderGrepContent(o grepOptions, units []grepUnit, notes []string, limit int) string {
 	total := len(units)
 	files := map[string]bool{}
@@ -731,24 +832,72 @@ func renderGrepContent(o grepOptions, units []grepUnit, notes []string, limit in
 	if offset > total {
 		offset = total
 	}
-	header, body, hint := "", "", ""
-	for count := o.maxResults; count >= 0; count-- {
-		end := offset + count
-		if end > total {
-			end = total
-		}
-		page := units[offset:end]
-		body = renderGrepUnits(page)
-		header = fmt.Sprintf("Found %d matches in %d files (showing %d, offset %d)", total, len(files), len(page), offset)
-		hint = ""
-		if len(page) > 0 && end < total {
-			hint = fmt.Sprintf("Showing matches %d-%d of %d. Use offset=%d to continue.\n", offset+1, end, total, end)
-		}
-		if len(notesText(notes))+len(header)+1+len(body)+len(hint) <= limit {
-			break
-		}
+	head := notesText(notes)
+	page := units[offset:]
+	if len(page) > o.maxResults {
+		page = page[:o.maxResults]
 	}
-	return notesText(notes) + header + "\n" + body + hint
+	sizes := make([]int, len(page))
+	for i := range page {
+		sizes[i] = len(renderGrepUnits(page[i : i+1]))
+	}
+	shown := fitItems(sizes, head,
+		func(n int) string { return grepContentHeader(total, len(files), n, offset) },
+		func(n int) string { return grepContentHint(offset, offset+n, total) },
+		limit)
+	if shown == 0 && len(page) > 0 {
+		// Not even one match fits into the page. The match itself is shown,
+		// cut to the limit, and the note says how to continue after it.
+		u := page[0]
+		header := grepContentHeader(total, len(files), 1, offset)
+		hint := grepContentHint(offset, offset+1, total)
+		note := fmt.Sprintf("[note: the match at %s:%d does not fit into one page; read the file to see it", u.path, u.line)
+		if offset+1 < total {
+			note += fmt.Sprintf(" and use offset=%d to continue after it", offset+1)
+		}
+		note += "]\n"
+		room := limit - len(head) - len(header) - 1 - len(hint) - len(note)
+		return head + header + "\n" + renderGrepMatch(u, room) + note + hint
+	}
+	header := grepContentHeader(total, len(files), shown, offset)
+	hint := grepContentHint(offset, offset+shown, total)
+	return head + header + "\n" + renderGrepUnits(page[:shown]) + hint
+}
+
+// renderGrepMatch renders the match of a unit. The text of the match is cut
+// so that the line stays inside the budget.
+func renderGrepMatch(u grepUnit, budget int) string {
+	for _, e := range u.entries {
+		if !e.match {
+			continue
+		}
+		prefix := fmt.Sprintf("%s:%d:", e.path, e.line)
+		if len(prefix)+1 > budget {
+			return cutText(prefix, budget)
+		}
+		room := budget - len(prefix) - 1
+		return prefix + cutText(e.text, room) + "\n"
+	}
+	return ""
+}
+
+// cutText cuts text to at most budget bytes and marks the cut.
+func cutText(text string, budget int) string {
+	if budget <= 0 {
+		return ""
+	}
+	if len(text) <= budget {
+		return text
+	}
+	const mark = "... (truncated)"
+	end := budget - len(mark)
+	if end < 0 {
+		end = 0
+	}
+	for end > 0 && !utf8.ValidString(text[:end]) {
+		end--
+	}
+	return text[:end] + mark
 }
 
 // renderGrepUnits renders the entries of one page of a content-mode search.
@@ -766,38 +915,67 @@ func renderGrepUnits(page []grepUnit) string {
 	return b.String()
 }
 
-// renderGrepFiles renders a files-mode search.
+// grepFilesHeader renders the header of a files-mode search.
+func grepFilesHeader(total, shown, offset int) string {
+	return fmt.Sprintf("Found %d files (showing %d, offset %d)", total, shown, offset)
+}
+
+// grepFilesHint renders the continuation hint of a files-mode search.
+func grepFilesHint(offset, end, total int) string {
+	if end >= total {
+		return ""
+	}
+	return fmt.Sprintf("Showing files %d-%d of %d. Use offset=%d to continue.\n", offset+1, end, total, end)
+}
+
+// renderGrepFiles renders a files-mode search. A page that has files left
+// always shows at least one of them.
 func renderGrepFiles(o grepOptions, files []string, notes []string, limit int) string {
 	total := len(files)
 	offset := o.offset
 	if offset > total {
 		offset = total
 	}
-	header, body, hint := "", "", ""
-	for count := o.maxResults; count >= 0; count-- {
-		end := offset + count
-		if end > total {
-			end = total
-		}
-		page := files[offset:end]
-		var b strings.Builder
-		for _, p := range page {
-			b.WriteString(p + "\n")
-		}
-		body = b.String()
-		header = fmt.Sprintf("Found %d files (showing %d, offset %d)", total, len(page), offset)
-		hint = ""
-		if len(page) > 0 && end < total {
-			hint = fmt.Sprintf("Showing files %d-%d of %d. Use offset=%d to continue.\n", offset+1, end, total, end)
-		}
-		if len(notesText(notes))+len(header)+1+len(body)+len(hint) <= limit {
-			break
-		}
+	head := notesText(notes)
+	page := files[offset:]
+	if len(page) > o.maxResults {
+		page = page[:o.maxResults]
 	}
-	return notesText(notes) + header + "\n" + body + hint
+	sizes := make([]int, len(page))
+	for i, p := range page {
+		sizes[i] = len(p) + 1
+	}
+	shown := fitItems(sizes, head,
+		func(n int) string { return grepFilesHeader(total, n, offset) },
+		func(n int) string { return grepFilesHint(offset, offset+n, total) },
+		limit)
+	if shown == 0 && len(page) > 0 {
+		shown = 1
+	}
+	header := grepFilesHeader(total, shown, offset)
+	hint := grepFilesHint(offset, offset+shown, total)
+	var b strings.Builder
+	for _, p := range page[:shown] {
+		b.WriteString(p + "\n")
+	}
+	return head + header + "\n" + b.String() + hint
 }
 
-// renderGrepCount renders a count-mode search.
+// grepCountHeader renders the header of a count-mode search.
+func grepCountHeader(total, files, shown, offset int) string {
+	return fmt.Sprintf("Found %d matches in %d files (showing %d files, offset %d)", total, files, shown, offset)
+}
+
+// grepCountHint renders the continuation hint of a count-mode search.
+func grepCountHint(offset, end, total int) string {
+	if end >= total {
+		return ""
+	}
+	return fmt.Sprintf("Showing files %d-%d of %d. Use offset=%d to continue.\n", offset+1, end, total, end)
+}
+
+// renderGrepCount renders a count-mode search. A page that has files left
+// always shows at least one of them.
 func renderGrepCount(o grepOptions, counts []pathCount, notes []string, limit int) string {
 	total := 0
 	for _, c := range counts {
@@ -807,26 +985,27 @@ func renderGrepCount(o grepOptions, counts []pathCount, notes []string, limit in
 	if offset > len(counts) {
 		offset = len(counts)
 	}
-	header, body, hint := "", "", ""
-	for count := o.maxResults; count >= 0; count-- {
-		end := offset + count
-		if end > len(counts) {
-			end = len(counts)
-		}
-		page := counts[offset:end]
-		var b strings.Builder
-		for _, c := range page {
-			fmt.Fprintf(&b, "%s:%d\n", c.path, c.count)
-		}
-		body = b.String()
-		header = fmt.Sprintf("Found %d matches in %d files (showing %d files, offset %d)", total, len(counts), len(page), offset)
-		hint = ""
-		if len(page) > 0 && end < len(counts) {
-			hint = fmt.Sprintf("Showing files %d-%d of %d. Use offset=%d to continue.\n", offset+1, end, len(counts), end)
-		}
-		if len(notesText(notes))+len(header)+1+len(body)+len(hint) <= limit {
-			break
-		}
+	head := notesText(notes)
+	page := counts[offset:]
+	if len(page) > o.maxResults {
+		page = page[:o.maxResults]
 	}
-	return notesText(notes) + header + "\n" + body + hint
+	sizes := make([]int, len(page))
+	for i, c := range page {
+		sizes[i] = len(fmt.Sprintf("%s:%d\n", c.path, c.count))
+	}
+	shown := fitItems(sizes, head,
+		func(n int) string { return grepCountHeader(total, len(counts), n, offset) },
+		func(n int) string { return grepCountHint(offset, offset+n, len(counts)) },
+		limit)
+	if shown == 0 && len(page) > 0 {
+		shown = 1
+	}
+	header := grepCountHeader(total, len(counts), shown, offset)
+	hint := grepCountHint(offset, offset+shown, len(counts))
+	var b strings.Builder
+	for _, c := range page[:shown] {
+		fmt.Fprintf(&b, "%s:%d\n", c.path, c.count)
+	}
+	return head + header + "\n" + b.String() + hint
 }

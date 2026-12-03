@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -672,6 +673,288 @@ func TestDependencyGrepSupportsEveryParameter(t *testing.T) {
 	}
 	if !strings.HasPrefix(paged, "Found 1 matches in 1 files (showing 0, offset 1)\n") {
 		t.Fatalf("unexpected paged header %q", paged)
+	}
+}
+
+// linkDir creates a link to a directory. Windows needs a junction for a link
+// that no privilege is needed for.
+func linkDir(target, link string) error {
+	if err := os.Symlink(target, link); err == nil {
+		return nil
+	}
+	if runtime.GOOS != "windows" {
+		return fmt.Errorf("cannot create a symlink")
+	}
+	out, err := exec.Command("cmd", "/c", "mklink", "/J", link, target).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("%v: %s", err, out)
+	}
+	return nil
+}
+
+// grepLineNumbers lists the line numbers of the search output of one file.
+func grepLineNumbers(t *testing.T, out, path string) []int {
+	t.Helper()
+	var got []int
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		if !strings.HasPrefix(line, path) {
+			continue
+		}
+		rest := line[len(path):]
+		if rest == "" || (rest[0] != ':' && rest[0] != '-') {
+			continue
+		}
+		rest = rest[1:]
+		end := 0
+		for end < len(rest) && rest[end] >= '0' && rest[end] <= '9' {
+			end++
+		}
+		n, err := strconv.Atoi(rest[:end])
+		if err != nil {
+			t.Fatalf("unexpected line %q", line)
+		}
+		got = append(got, n)
+	}
+	return got
+}
+
+func TestGrepIgnoresGitColour(t *testing.T) {
+	coloured := "\x1b[35mf.txt\x1b[m\x1b[36m:\x1b[m\x1b[32m1\x1b[m\x1b[36m:\x1b[m\x1b[1;31mneedle\x1b[m here\n" +
+		"\x1b[35mf.txt\x1b[m\x1b[36m-\x1b[m\x1b[32m2\x1b[m\x1b[36m-\x1b[msecond\n"
+	entries, ambiguous := parseGrepContent(coloured, nil)
+	if ambiguous {
+		t.Fatalf("coloured output was read as ambiguous")
+	}
+	if len(entries) != 2 {
+		t.Fatalf("got %d entries %+v", len(entries), entries)
+	}
+	if entries[0].path != "f.txt" || entries[0].line != 1 || !entries[0].match || entries[0].text != "needle here" {
+		t.Fatalf("unexpected match %+v", entries[0])
+	}
+	if entries[1].path != "f.txt" || entries[1].line != 2 || entries[1].match || entries[1].text != "second" {
+		t.Fatalf("unexpected context line %+v", entries[1])
+	}
+	counts := parseGrepCounts("\x1b[35mf.txt\x1b[m\x1b[36m:\x1b[m2\n")
+	if len(counts) != 1 || counts[0].path != "f.txt" || counts[0].count != 2 {
+		t.Fatalf("unexpected counts %+v", counts)
+	}
+	dir := initRepo(t)
+	writeFile(t, dir, "a.txt", "alpha\nbeta needle\ngamma\n")
+	gitRun(t, dir, "add", "-A")
+	gitRun(t, dir, "commit", "-m", "initial")
+	gitRun(t, dir, "config", "color.ui", "always")
+	gitRun(t, dir, "config", "color.grep", "always")
+	env := Env{RepoDir: dir, MainDir: dir, Worktree: true}
+	out, err := env.grep(context.Background(), json.RawMessage(`{"pattern":"needle"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "a.txt:2:beta needle") {
+		t.Fatalf("match missing %q", out)
+	}
+	if strings.ContainsRune(out, '\x1b') {
+		t.Fatalf("colour code leaked %q", out)
+	}
+	countsOut, err := env.grep(context.Background(), json.RawMessage(`{"pattern":"needle","mode":"count"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(countsOut, "a.txt:1") {
+		t.Fatalf("count missing %q", countsOut)
+	}
+}
+
+func TestGrepKeepsAdjacentMatchesInOrder(t *testing.T) {
+	dir := initRepo(t)
+	lines := []string{"one", "two", "needle three", "needle four", "five", "six", "seven"}
+	writeFile(t, dir, "f.txt", strings.Join(lines, "\n")+"\n")
+	gitRun(t, dir, "add", "-A")
+	gitRun(t, dir, "commit", "-m", "initial")
+	env := Env{RepoDir: dir, MainDir: dir, Worktree: true}
+	out, err := env.grep(context.Background(), json.RawMessage(`{"pattern":"needle","context":2}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "Found 2 matches in 1 files (showing 2, offset 0)") {
+		t.Fatalf("unexpected header %q", out)
+	}
+	got := grepLineNumbers(t, out, "f.txt")
+	want := []int{1, 2, 3, 4, 5, 6}
+	if len(got) != len(want) {
+		t.Fatalf("got lines %v want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("got lines %v want %v", got, want)
+		}
+	}
+}
+
+func TestGrepKeepsAMatchThatDoesNotFit(t *testing.T) {
+	dir := initRepo(t)
+	writeFile(t, dir, "f.txt", "needle "+strings.Repeat("x", 30000)+"\nordinary needle\n")
+	gitRun(t, dir, "add", "-A")
+	gitRun(t, dir, "commit", "-m", "initial")
+	env := Env{RepoDir: dir, MainDir: dir, Worktree: true}
+	out, err := env.grep(context.Background(), json.RawMessage(`{"pattern":"needle"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out) > env.cap() {
+		t.Fatalf("the result is longer than the cap: %d", len(out))
+	}
+	if strings.Contains(out, "showing 0") {
+		t.Fatalf("the page is empty %q", out)
+	}
+	if !strings.Contains(out, "f.txt:1:") {
+		t.Fatalf("the match is missing %q", out)
+	}
+	if !strings.Contains(out, "[note: the match at f.txt:1 does not fit into one page") {
+		t.Fatalf("the note is missing %q", out)
+	}
+	if !strings.Contains(out, "Use offset=1 to continue.") {
+		t.Fatalf("the continuation hint is missing %q", out)
+	}
+}
+
+func TestRepoRelativeResolvesTheTarget(t *testing.T) {
+	dir := initRepo(t)
+	writeFile(t, dir, "ok.txt", "one\n")
+	gitRun(t, dir, "add", "-A")
+	gitRun(t, dir, "commit", "-m", "initial")
+	parent := t.TempDir()
+	alias := filepath.Join(parent, "alias")
+	if err := linkDir(dir, alias); err != nil {
+		t.Skipf("cannot create a link: %v", err)
+	}
+	env := Env{RepoDir: dir, MainDir: dir, Worktree: true}
+	for _, name := range []string{"ok.txt", "missing.txt"} {
+		rel, ok := env.repoRelative(filepath.Join(alias, name))
+		if !ok || rel != name {
+			t.Fatalf("%s: got %q %v", name, rel, ok)
+		}
+	}
+	if rel, ok := env.repoRelative(filepath.Join(parent, "outside.txt")); ok {
+		t.Fatalf("a path outside the repository was accepted: %q", rel)
+	}
+}
+
+func TestRepoRelativeIgnoresTheCaseOfAName(t *testing.T) {
+	parent := t.TempDir()
+	repo := filepath.Join(parent, "RepoCase")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	upper := filepath.Join(parent, strings.ToUpper("RepoCase"))
+	caseInsensitive := false
+	if _, err := os.Stat(upper); err == nil {
+		caseInsensitive = true
+	}
+	env := Env{RepoDir: repo, MainDir: repo, Worktree: true}
+	rel, ok := env.repoRelative(filepath.Join(upper, "ok.txt"))
+	if caseInsensitive {
+		if !ok || rel != "ok.txt" {
+			t.Fatalf("a path inside the repository was rejected: %q %v", rel, ok)
+		}
+		return
+	}
+	if ok {
+		t.Fatalf("a path outside the repository was accepted: %q", rel)
+	}
+}
+
+func TestAdjustedPathKeepsTheAbsolutePathOut(t *testing.T) {
+	dir := initRepo(t)
+	writeFile(t, dir, "ok.txt", "one\ntwo\n")
+	writeFile(t, dir, "sub/keep.txt", "x\n")
+	gitRun(t, dir, "add", "-A")
+	gitRun(t, dir, "commit", "-m", "initial")
+	env := Env{RepoDir: dir, MainDir: dir, Worktree: true}
+	parent := t.TempDir()
+	spellings := []string{
+		filepath.Join(dir, "ok.txt"),
+		filepath.Join(dir, "sub", "..", "ok.txt"),
+	}
+	alias := filepath.Join(parent, "alias")
+	if linkDir(dir, alias) == nil {
+		spellings = append(spellings, filepath.Join(alias, "ok.txt"))
+	}
+	for _, spelling := range spellings {
+		out, err := env.readFile(context.Background(), json.RawMessage(fmt.Sprintf(`{"path":%q}`, spelling)))
+		if err != nil {
+			t.Fatalf("%s: %v", spelling, err)
+		}
+		if !strings.HasPrefix(out, "[adjusted: path -> ok.txt]\n") {
+			t.Fatalf("%s: unexpected note %q", spelling, out)
+		}
+		for _, secret := range []string{dir, parent, filepath.VolumeName(dir)} {
+			if secret == "" {
+				continue
+			}
+			if strings.Contains(out, secret) {
+				t.Fatalf("%s: an absolute path leaked %q", spelling, out)
+			}
+		}
+	}
+}
+
+func TestNegativeEndLineIsClamped(t *testing.T) {
+	dir := initRepo(t)
+	writeFile(t, dir, "ok.txt", "one\ntwo\nthree\nfour\nfive\n")
+	gitRun(t, dir, "add", "-A")
+	gitRun(t, dir, "commit", "-m", "initial")
+	env := Env{RepoDir: dir, MainDir: dir, Worktree: true}
+	out, err := env.readFile(context.Background(), json.RawMessage(`{"path":"ok.txt","start_line":3,"end_line":-2}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(out, "[adjusted: end_line -2 -> 3]\n") {
+		t.Fatalf("missing repair note %q", out)
+	}
+	if !strings.Contains(out, "ok.txt (lines 3-3 of 5)") {
+		t.Fatalf("unexpected header %q", out)
+	}
+	if strings.Contains(out, "four") || strings.Contains(out, "five") {
+		t.Fatalf("the read ran to the end of the file %q", out)
+	}
+	stats, err := env.fileStats(context.Background(), json.RawMessage(`{"path":"ok.txt","start_line":3,"end_line":-2}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(stats, "[adjusted: end_line -2 -> 3]\n") {
+		t.Fatalf("missing repair note %q", stats)
+	}
+	if !strings.HasSuffix(stats, "3:5\n") {
+		t.Fatalf("unexpected per-line counts %q", stats)
+	}
+}
+
+func TestBlameAcceptsAnOpenEndedRange(t *testing.T) {
+	dir := initRepo(t)
+	writeFile(t, dir, "ok.txt", "one\ntwo\nthree\n")
+	gitRun(t, dir, "add", "-A")
+	gitRun(t, dir, "commit", "-m", "initial")
+	env := Env{RepoDir: dir, MainDir: dir, Worktree: true}
+	out, err := env.blame(context.Background(), json.RawMessage(`{"path":"ok.txt","start_line":1,"end_line":0}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "one") || !strings.Contains(out, "three") {
+		t.Fatalf("the whole file was not blamed %q", out)
+	}
+	out, err = env.blame(context.Background(), json.RawMessage(`{"path":"ok.txt","start_line":1,"end_line":99}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(out, "[adjusted: end_line 99 -> 3]\n") {
+		t.Fatalf("missing repair note %q", out)
+	}
+	out, err = env.blame(context.Background(), json.RawMessage(`{"path":"ok.txt","start_line":99,"end_line":99}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(out, "[adjusted: start_line 99 -> 3]\n") {
+		t.Fatalf("missing repair note %q", out)
 	}
 }
 
