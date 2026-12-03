@@ -23,6 +23,26 @@ func testSet() *diff.Set {
 	}}}
 }
 
+func TestSeverityRank(t *testing.T) {
+	tests := []struct {
+		severity Severity
+		want     int
+	}{
+		{SeverityCritical, 5},
+		{SeverityHigh, 4},
+		{SeverityMedium, 3},
+		{SeverityLow, 2},
+		{SeverityInfo, 1},
+		{"", 0},
+		{Severity("unknown"), 0},
+	}
+	for _, tc := range tests {
+		if got := tc.severity.Rank(); got != tc.want {
+			t.Errorf("Severity(%q).Rank()=%d want %d", tc.severity, got, tc.want)
+		}
+	}
+}
+
 func TestAnchorInsidePartialAndOutside(t *testing.T) {
 	set := testSet()
 	inside := Finding{Path: "x.go", StartLine: 11, EndLine: 12}
@@ -58,6 +78,51 @@ func TestDedupeMergesOverlappingSameKindAndPath(t *testing.T) {
 	}
 	if merged.Severity != SeverityHigh || merged.StartLine != 10 || merged.EndLine != 14 || len(merged.Evidence) != 2 {
 		t.Fatalf("bad merge: %#v", merged)
+	}
+}
+
+func TestDedupeKeepsHighestSeverity(t *testing.T) {
+	tests := []struct {
+		name   string
+		first  Severity
+		second Severity
+		want   Severity
+	}{
+		{name: "medium then critical", first: SeverityMedium, second: SeverityCritical, want: SeverityCritical},
+		{name: "critical then medium", first: SeverityCritical, second: SeverityMedium, want: SeverityCritical},
+		{name: "info then low", first: SeverityInfo, second: SeverityLow, want: SeverityLow},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			a := Finding{Kind: KindBug, Severity: tc.first, Path: "x.go", StartLine: 10, EndLine: 12, Title: "a"}
+			b := Finding{Kind: KindBug, Severity: tc.second, Path: "x.go", StartLine: 12, EndLine: 14, Title: "b"}
+			out := Dedupe([]Finding{a, b})
+			if len(out) != 1 {
+				t.Fatalf("got %d findings", len(out))
+			}
+			if out[0].Severity != tc.want {
+				t.Fatalf("merged severity %q want %q", out[0].Severity, tc.want)
+			}
+		})
+	}
+}
+
+func TestDedupeSortsBySeverityRank(t *testing.T) {
+	out := Dedupe([]Finding{
+		{Kind: KindBug, Severity: SeverityLow, Path: "x.go", StartLine: 30, EndLine: 30},
+		{Kind: KindBug, Severity: SeverityCritical, Path: "x.go", StartLine: 1, EndLine: 1},
+		{Kind: KindBug, Severity: SeverityInfo, Path: "x.go", StartLine: 40, EndLine: 40},
+		{Kind: KindBug, Severity: SeverityHigh, Path: "x.go", StartLine: 10, EndLine: 10},
+		{Kind: KindBug, Severity: SeverityMedium, Path: "x.go", StartLine: 20, EndLine: 20},
+	})
+	want := []Severity{SeverityCritical, SeverityHigh, SeverityMedium, SeverityLow, SeverityInfo}
+	if len(out) != len(want) {
+		t.Fatalf("got %d findings", len(out))
+	}
+	for i, severity := range want {
+		if out[i].Severity != severity {
+			t.Fatalf("out[%d].Severity=%q want %q (full order %#v)", i, out[i].Severity, severity, out)
+		}
 	}
 }
 

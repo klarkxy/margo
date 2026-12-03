@@ -22,9 +22,29 @@ const (
 type Severity string
 
 const (
-	SeverityHigh Severity = "high"
-	SeverityLow  Severity = "low"
+	SeverityCritical Severity = "critical"
+	SeverityHigh     Severity = "high"
+	SeverityMedium   Severity = "medium"
+	SeverityLow      Severity = "low"
+	SeverityInfo     Severity = "info"
 )
+
+func (s Severity) Rank() int {
+	switch s {
+	case SeverityCritical:
+		return 5
+	case SeverityHigh:
+		return 4
+	case SeverityMedium:
+		return 3
+	case SeverityLow:
+		return 2
+	case SeverityInfo:
+		return 1
+	default:
+		return 0
+	}
+}
 
 type Ref struct {
 	Path      string `json:"path"`
@@ -160,8 +180,8 @@ func Dedupe(in []Finding) []Finding {
 		merged := false
 		for i := range out {
 			if out[i].Kind == f.Kind && out[i].Path == f.Path && overlaps(out[i].StartLine, out[i].EndLine, f.StartLine, f.EndLine) {
-				if f.Severity == SeverityHigh {
-					out[i].Severity = SeverityHigh
+				if f.Severity.Rank() > out[i].Severity.Rank() {
+					out[i].Severity = f.Severity
 				}
 				out[i].StartLine = min(out[i].StartLine, f.StartLine)
 				out[i].EndLine = max(out[i].EndLine, f.EndLine)
@@ -176,8 +196,8 @@ func Dedupe(in []Finding) []Finding {
 		}
 	}
 	sort.SliceStable(out, func(i, j int) bool {
-		if out[i].Severity != out[j].Severity {
-			return out[i].Severity == SeverityHigh
+		if out[i].Severity.Rank() != out[j].Severity.Rank() {
+			return out[i].Severity.Rank() > out[j].Severity.Rank()
 		}
 		if out[i].Path != out[j].Path {
 			return out[i].Path < out[j].Path

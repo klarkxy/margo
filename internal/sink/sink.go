@@ -34,8 +34,8 @@ func ExcludedFiles(set *diff.Set) []ExcludedFile {
 
 func SortFindings(findings []finding.Finding) {
 	sort.SliceStable(findings, func(i, j int) bool {
-		if findings[i].Severity != findings[j].Severity {
-			return findings[i].Severity == finding.SeverityHigh
+		if findings[i].Severity.Rank() != findings[j].Severity.Rank() {
+			return findings[i].Severity.Rank() > findings[j].Severity.Rank()
 		}
 		if findings[i].Path != findings[j].Path {
 			return findings[i].Path < findings[j].Path
