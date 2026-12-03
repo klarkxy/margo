@@ -109,6 +109,7 @@ func resolveToken(ctx context.Context) (string, error) {
 
 var ghAuthToken = func(ctx context.Context, user string) (string, error) {
 	cmd := exec.CommandContext(ctx, "gh", "auth", "token", "--hostname", "github.com", "--user", user)
+	proc.HideWindow(cmd)
 	out, err := cmd.Output()
 	if err != nil {
 		return "", err
@@ -255,21 +256,75 @@ func writeRequest(method, path string, body []byte) bool {
 			Query string `json:"query"`
 		}
 		if err := json.Unmarshal(body, &payload); err == nil {
-			query := strings.TrimSpace(payload.Query)
-			for strings.HasPrefix(query, "#") {
-				_, rest, ok := strings.Cut(query, "\n")
-				if !ok {
-					query = ""
-					break
-				}
-				query = strings.TrimSpace(rest)
-			}
-			if !strings.HasPrefix(query, "mutation") {
-				return false
-			}
+			return graphQLWrites(payload.Query)
 		}
 	}
 	return true
+}
+
+// graphQLWrites reports whether a GraphQL document can mutate. Only the
+// mutation operation type writes, but operations may appear in any order
+// and a document may open with fragment definitions, so a prefix check is
+// not enough. Comments and string literals are stripped before scanning so
+// the word "mutation" inside them cannot trigger a false positive; a query
+// merely containing a field called "mutation" is misclassified as a write,
+// which is safe because the write path only adds an identity check.
+func graphQLWrites(query string) bool {
+	var b strings.Builder
+	i := 0
+	for i < len(query) {
+		c := query[i]
+		switch {
+		case c == '#':
+			for i < len(query) && query[i] != '\n' {
+				i++
+			}
+		case c == '"':
+			if strings.HasPrefix(query[i:], `"""`) {
+				end := strings.Index(query[i+3:], `"""`)
+				if end < 0 {
+					i = len(query)
+				} else {
+					i += 3 + end + 3
+				}
+			} else {
+				i++
+				for i < len(query) && query[i] != '"' {
+					if query[i] == '\\' {
+						i++
+					}
+					i++
+				}
+				if i < len(query) {
+					i++
+				}
+			}
+			b.WriteByte(' ')
+		default:
+			b.WriteByte(c)
+			i++
+		}
+	}
+	stripped := b.String()
+	for i := 0; i < len(stripped); {
+		j := strings.Index(stripped[i:], "mutation")
+		if j < 0 {
+			return false
+		}
+		start := i + j
+		end := start + len("mutation")
+		before := start == 0 || !graphQLIdentChar(stripped[start-1])
+		after := end >= len(stripped) || !graphQLIdentChar(stripped[end])
+		if before && after {
+			return true
+		}
+		i = end
+	}
+	return false
+}
+
+func graphQLIdentChar(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_'
 }
 
 func checkWriteGuard(method, path string, body []byte, host string) error {
@@ -385,6 +440,13 @@ func (c *Client) doRaw(ctx context.Context, method, path string, payload any, he
 			}
 			if tokenErr == nil && newToken != "" && newToken != token {
 				c.setToken(newToken)
+				// The refreshed token may belong to a different account, so
+				// the verified identity no longer binds to the token in use
+				// and writes must re-verify against GET /user.
+				c.identityMu.Lock()
+				c.identityVerified = false
+				c.verifiedLogin = ""
+				c.identityMu.Unlock()
 				continue
 			}
 		}
@@ -780,23 +842,35 @@ type Repo struct {
 // /users/{owner}/repos only returns public repositories, so organizations go
 // through /orgs/{owner}/repos and the token owner's own account through
 // /user/repos, both of which include the private repositories the token can
-// see. Lookup failures fall back to the public endpoint.
-func (c *Client) ownerReposPath(ctx context.Context, owner string) string {
+// see. Probe failures are fatal: falling back to the public endpoint would
+// silently drop private repositories, and the incomplete list would then
+// close their open pulls and stale their drafts downstream.
+func (c *Client) ownerReposPath(ctx context.Context, owner string) (string, error) {
 	escaped := url.PathEscape(owner)
-	if login, err := c.CurrentUser(ctx); err == nil && strings.EqualFold(login, owner) {
-		return "/user/repos?type=owner&per_page=100"
+	login, err := c.CurrentUser(ctx)
+	if err != nil {
+		return "", fmt.Errorf("probe token identity before listing %q repositories: %w", owner, err)
+	}
+	if strings.EqualFold(login, owner) {
+		return "/user/repos?type=owner&per_page=100", nil
 	}
 	var payload struct {
 		Type string `json:"type"`
 	}
-	if err := c.do(ctx, http.MethodGet, "/users/"+escaped, nil, &payload); err == nil && payload.Type == "Organization" {
-		return fmt.Sprintf("/orgs/%s/repos?type=all&per_page=100", escaped)
+	if err := c.do(ctx, http.MethodGet, "/users/"+escaped, nil, &payload); err != nil {
+		return "", fmt.Errorf("probe owner type of %q: %w", owner, err)
 	}
-	return fmt.Sprintf("/users/%s/repos?type=owner&per_page=100", escaped)
+	if payload.Type == "Organization" {
+		return fmt.Sprintf("/orgs/%s/repos?type=all&per_page=100", escaped), nil
+	}
+	return fmt.Sprintf("/users/%s/repos?type=owner&per_page=100", escaped), nil
 }
 
 func (c *Client) ListOwnerRepos(ctx context.Context, owner string) ([]Repo, error) {
-	path := c.ownerReposPath(ctx, owner)
+	path, err := c.ownerReposPath(ctx, owner)
+	if err != nil {
+		return nil, err
+	}
 	var repos []Repo
 	for path != "" {
 		status, header, data, err := c.doRaw(ctx, http.MethodGet, path, nil, nil)

@@ -338,3 +338,27 @@ func TestWriteRequestGraphQL(t *testing.T) {
 		t.Error("GET must never be a write")
 	}
 }
+
+func TestWriteRequestGraphQLFragmentMutation(t *testing.T) {
+	body := func(q string) []byte {
+		b, _ := json.Marshal(map[string]string{"query": q})
+		return b
+	}
+	cases := []struct {
+		name  string
+		query string
+		write bool
+	}{
+		{"fragment then mutation", "fragment F on X { id }\nmutation { x }", true},
+		{"fragment only", "fragment F on X { id }\nquery { viewer { login } }", false},
+		{"mutation no space brace", "mutation{x}", true},
+		{"mutation in string", "query { search(query: \"mutation\") { totalCount } }", false},
+		{"mutation in comment", "# mutation\nquery { x }", false},
+		{"mutationlike field", "query { mutationCount }", false},
+	}
+	for _, tc := range cases {
+		if got := writeRequest(http.MethodPost, "/graphql", body(tc.query)); got != tc.write {
+			t.Errorf("%s: writeRequest=%v want %v", tc.name, got, tc.write)
+		}
+	}
+}

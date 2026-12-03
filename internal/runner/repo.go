@@ -3,7 +3,6 @@ package runner
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"os"
@@ -82,22 +81,6 @@ func FindRepoEntryByName(cfg store.Config, owner, repo string) *store.RepoConfig
 
 var repoCloneURL = func(owner, repo string) string {
 	return "https://github.com/" + owner + "/" + repo + ".git"
-}
-
-// githubTokenForClone resolves a GitHub token for HTTPS clones through the
-// gh CLI, so private discovered repositories clone without an interactive
-// credential prompt. It is a variable so tests can stub it.
-var githubTokenForClone = func(ctx context.Context) string {
-	cmd := exec.CommandContext(ctx, "gh", "auth", "token")
-	out, err := cmd.Output()
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(out))
-}
-
-func basicAuth(token string) string {
-	return base64.StdEncoding.EncodeToString([]byte("x-access-token:" + token))
 }
 
 func watchOwnerConfigured(cfg store.Config, owner string) bool {
@@ -198,14 +181,6 @@ func ensureCachedRepoClone(ctx context.Context, owner, repo string) (string, err
 	if err != nil {
 		_ = os.RemoveAll(tmp)
 		return "", err
-	}
-	cmd.Env = append(cmd.Env, "GIT_TERMINAL_PROMPT=0")
-	if token := githubTokenForClone(ctx); token != "" {
-		cmd.Env = append(cmd.Env,
-			"GIT_CONFIG_COUNT=1",
-			"GIT_CONFIG_KEY_0=http.https://github.com/.extraheader",
-			"GIT_CONFIG_VALUE_0=AUTHORIZATION: basic "+basicAuth(token),
-		)
 	}
 	out, err := cmd.CombinedOutput()
 	if err != nil {

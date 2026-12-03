@@ -655,6 +655,10 @@ func TestListOwnerReposPagination(t *testing.T) {
 	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
+		case "/user":
+			fmt.Fprint(w, `{"login":"someoneelse"}`)
+		case "/users/o":
+			fmt.Fprint(w, `{"type":"User"}`)
 		case "/users/o/repos":
 			if r.URL.Query().Get("type") != "owner" || r.URL.Query().Get("per_page") != "100" {
 				t.Errorf("unexpected query %s", r.URL.RawQuery)
@@ -721,5 +725,25 @@ func TestListOwnerReposEndpointSelection(t *testing.T) {
 	}
 	if len(paths) == 0 || paths[len(paths)-1] != "/users/other/repos" {
 		t.Errorf("other user: got %v, want final /users/other/repos", paths)
+	}
+}
+
+func TestListOwnerReposProbeFailureIsFatal(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/user" {
+			fmt.Fprint(w, `{"login":"me"}`)
+			return
+		}
+		if r.URL.Path == "/users/flaky" {
+			http.Error(w, "bad gateway", http.StatusBadGateway)
+			return
+		}
+		fmt.Fprint(w, `[]`)
+	}))
+	defer server.Close()
+	c := testClient(server)
+	if _, err := c.ListOwnerRepos(context.Background(), "flaky"); err == nil {
+		t.Fatal("probe failure must fail the listing instead of using the public endpoint")
 	}
 }

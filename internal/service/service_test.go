@@ -683,6 +683,8 @@ func TestOwnerDiscoveryPaginationFilteringRefreshAndFallback(t *testing.T) {
 		switch r.URL.Path {
 		case "/user":
 			fmt.Fprint(w, `{"login":"me"}`)
+		case "/users/o":
+			fmt.Fprint(w, `{"type":"User"}`)
 		case "/users/o/repos":
 			discoveryCalls.Add(1)
 			if failDiscovery.Load() {
