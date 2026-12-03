@@ -1,6 +1,7 @@
 package llm
 
 import (
+	"fmt"
 	"context"
 	"errors"
 	"net"
@@ -403,5 +404,51 @@ func TestListMagpieModelsParentDeadlineStaysDeadline(t *testing.T) {
 	}
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("parent deadline must surface as context.DeadlineExceeded, got %v", err)
+	}
+}
+
+func TestListModelsAttemptTimeoutRespectsCallerBudget(t *testing.T) {
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-release
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"data":[]}`)
+	}))
+	defer server.Close()
+	provider := Provider{BaseURL: server.URL, APIKey: "k"}
+
+	// A caller with a generous deadline must not be cut at the fixed cap.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := listMagpieModelsOnce(ctx, provider)
+		done <- err
+	}()
+	time.Sleep(100 * time.Millisecond)
+	close(release)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("response within caller budget must be accepted: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("request did not finish")
+	}
+
+	// Without a caller deadline the fixed cap still applies.
+	server2mu := make(chan struct{})
+	server2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-server2mu
+	}))
+	defer server2.Close()
+	defer close(server2mu)
+	short := listModelsTimeout
+	listModelsTimeout = 100 * time.Millisecond
+	defer func() { listModelsTimeout = short }()
+	if _, err := listMagpieModelsOnce(context.Background(), Provider{BaseURL: server2.URL, APIKey: "k"}); err == nil {
+		t.Fatal("expected the fixed cap to fire without a caller deadline")
+	} else if _, ok := err.(listModelsTimeoutError); !ok {
+		t.Fatalf("want listModelsTimeoutError, got %T %v", err, err)
 	}
 }

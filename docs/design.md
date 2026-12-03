@@ -198,7 +198,7 @@ magpie 自动接入：
 - 没有显式配置供应商时，检测本机 magpie。只读 `~/.config/magpie/settings.json`（Windows 为用户目录下同一路径；设置了 `XDG_CONFIG_HOME` 时用 `$XDG_CONFIG_HOME/magpie`）中的 `port`，缺省为 3425；请求 `GET /api/hello`，确认返回的 `name` 是 `magpie`。绝不写这个文件。
 - 检测到后，自动添加名为 `magpie` 的供应商，Key 用 `magpie-margo`，调用量记在 `margo` 名下；`User-Agent: Margo/<版本>`。
 - magpie 支持这三种协议，并能互相转换，但不同供应商在转换链路上的表现不一样（见下方实测）。Margo 按模型选择协议：供应商配置中显式写了 `protocol` 时直接使用，不做检测。否则 magpie 模型按 `GET /v1/models` 返回的 `native_endpoints` 选择，Anthropic 系列有 `/v1/messages` 时用 `anthropic`，否则依次选择 `openai-responses`、`anthropic`、`openai-chat`；命中后不跑 doctor。没有该字段（如路由组）或非 magpie 供应商时按 doctor 结果选择。猜测规则是 id 含 `claude` 或 `minimax` 时用 `anthropic`，其余用 `openai-responses`。
-- `GET /v1/models` 单次尝试上限 15 秒，失败后隔 1 秒重试一次；调用方 context 的截止时间更早时以调用方为准（`--timeout` 与服务任务超时在客户端组装前就已生效）。重试后仍失败时不当成"没有 `native_endpoints`"静默继续：显式配置了 `protocol` 时审查继续，但 `context_window` 未知并输出警告；未配置时直接报错，不退跑 doctor——列表都不可用的网关已严重降级，且此时得出的探测结果一旦缓存会污染之后 7 天的协议选择。
+- `GET /v1/models` 失败后隔 1 秒重试一次；单次尝试的上限默认 15 秒，但调用方 context 带有更长的 deadline 时用足调用方预算——在调用方截止之前返回的响应不会被丢弃；调用方截止时间更早时以调用方为准（`--timeout` 与服务任务超时在客户端组装前就已生效）。重试后仍失败时不当成"没有 `native_endpoints`"静默继续：显式配置了 `protocol` 时审查继续，但 `context_window` 未知并输出警告；未配置时直接报错，不退跑 doctor——列表都不可用的网关已严重降级，且此时得出的探测结果一旦缓存会污染之后 7 天的协议选择。
 
 `margo doctor [模型]`：对每个协议发送少量廉价请求，检查三件事，结果缓存在状态目录，模型或供应商变化时重新检测。若所有协议都是零分（三项检查全部失败），说明大概率是网关本身不可达，什么都没探测到，这些结果不写入缓存，以便网关恢复后自动重测：
 

@@ -109,8 +109,22 @@ func (e listModelsTimeoutError) Error() string {
 func (e listModelsTimeoutError) Timeout() bool   { return true }
 func (e listModelsTimeoutError) Temporary() bool { return true }
 
+// attemptTimeout caps one listing attempt. Callers with their own deadline
+// keep their whole budget: a response arriving after the fixed cap but
+// before the caller's deadline must not be thrown away. Without a caller
+// deadline the fixed cap applies so a hung gateway cannot block forever.
+func attemptTimeout(ctx context.Context) time.Duration {
+	if deadline, ok := ctx.Deadline(); ok {
+		if remaining := time.Until(deadline); remaining > listModelsTimeout {
+			return remaining
+		}
+	}
+	return listModelsTimeout
+}
+
 func listMagpieModelsOnce(ctx context.Context, provider Provider) ([]MagpieModel, error) {
-	child, cancel := context.WithTimeout(ctx, listModelsTimeout)
+	timeout := attemptTimeout(ctx)
+	child, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(child, http.MethodGet, endpoint(provider.BaseURL, "/v1/models"), nil)
 	if err != nil {
@@ -123,7 +137,7 @@ func listMagpieModelsOnce(ctx context.Context, provider Provider) ([]MagpieModel
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
-			return nil, listModelsTimeoutError{listModelsTimeout}
+			return nil, listModelsTimeoutError{timeout}
 		}
 		return nil, err
 	}
@@ -136,7 +150,7 @@ func listMagpieModelsOnce(ctx context.Context, provider Provider) ([]MagpieModel
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
 		if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
-			return nil, listModelsTimeoutError{listModelsTimeout}
+			return nil, listModelsTimeoutError{timeout}
 		}
 		return nil, err
 	}
