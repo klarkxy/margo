@@ -22,3 +22,15 @@ func TestFilterKnown(t *testing.T) {
 		})
 	}
 }
+
+func TestFilterKnownMatchesSuffixedInstanceID(t *testing.T) {
+	known := []Finding{{ID: "abc123-2", Kind: KindBug, Path: "x.go", StartLine: 10, EndLine: 12}}
+	far := Finding{ID: "abc123", Kind: KindBug, Path: "x.go", StartLine: 20, EndLine: 21}
+	if got := FilterKnown([]Finding{far}, known); len(got) != 0 {
+		t.Fatalf("same base fingerprint with a suffix was not treated as known: %#v", got)
+	}
+	other := Finding{ID: "def456", Kind: KindBug, Path: "x.go", StartLine: 20, EndLine: 21}
+	if got := FilterKnown([]Finding{other}, known); len(got) != 1 {
+		t.Fatalf("different fingerprint was filtered: %#v", got)
+	}
+}

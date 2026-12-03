@@ -678,3 +678,36 @@ func TestAnchorExcludedFilesAreReportedInIncrementalReview(t *testing.T) {
 		t.Fatalf("excluded %#v", result.Excluded)
 	}
 }
+
+func TestUniquifyFindingIDsAssignsSuffixesInLineOrder(t *testing.T) {
+	findings := []finding.Finding{
+		{ID: "abc123def456", Kind: finding.KindBug, Severity: finding.SeverityCritical, Path: "x.go", StartLine: 80, EndLine: 82, Title: "same"},
+		{ID: "abc123def456", Kind: finding.KindBug, Severity: finding.SeverityLow, Path: "x.go", StartLine: 10, EndLine: 11, Title: "same"},
+		{ID: "abc123def456", Kind: finding.KindBug, Severity: finding.SeverityMedium, Path: "x.go", StartLine: 40, EndLine: 41, Title: "same"},
+	}
+	uniquifyFindingIDs(findings)
+	byLine := map[int]string{}
+	for _, f := range findings {
+		byLine[f.StartLine] = f.ID
+	}
+	if byLine[10] != "abc123def456" {
+		t.Fatalf("earliest line did not keep the bare fingerprint: %q", byLine[10])
+	}
+	if byLine[40] != "abc123def456-2" {
+		t.Fatalf("middle line suffix: %q", byLine[40])
+	}
+	if byLine[80] != "abc123def456-3" {
+		t.Fatalf("latest line suffix: %q", byLine[80])
+	}
+}
+
+func TestUniquifyFindingIDsLeavesUniqueIDsAlone(t *testing.T) {
+	findings := []finding.Finding{
+		{ID: "abc123def456", Kind: finding.KindBug, Severity: finding.SeverityLow, Path: "x.go", StartLine: 10, EndLine: 11},
+		{ID: "fedcba654321", Kind: finding.KindBug, Severity: finding.SeverityLow, Path: "x.go", StartLine: 20, EndLine: 21},
+	}
+	uniquifyFindingIDs(findings)
+	if findings[0].ID != "abc123def456" || findings[1].ID != "fedcba654321" {
+		t.Fatalf("unique IDs were suffixed: %#v", findings)
+	}
+}

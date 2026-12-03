@@ -181,7 +181,12 @@ func Dedupe(in []Finding) []Finding {
 		for i := range out {
 			if out[i].Kind == f.Kind && out[i].Path == f.Path && overlaps(out[i].StartLine, out[i].EndLine, f.StartLine, f.EndLine) {
 				if f.Severity.Rank() > out[i].Severity.Rank() {
+					out[i].ID = f.ID
 					out[i].Severity = f.Severity
+					out[i].Title = f.Title
+					out[i].Scenario = f.Scenario
+					out[i].Example = f.Example
+					out[i].Fix = f.Fix
 				}
 				out[i].StartLine = min(out[i].StartLine, f.StartLine)
 				out[i].EndLine = max(out[i].EndLine, f.EndLine)
@@ -248,6 +253,22 @@ type Recheck struct {
 	EndLine   int      `json:"end_line"`
 }
 
+// BaseID strips the trailing "-N" instance suffix added when several findings
+// in one review share the same fingerprint. Fingerprints themselves are hex
+// and never contain a dash, so the suffix is unambiguous.
+func BaseID(id string) string {
+	i := strings.LastIndexByte(id, '-')
+	if i < 0 || i == len(id)-1 {
+		return id
+	}
+	for _, c := range id[i+1:] {
+		if c < '0' || c > '9' {
+			return id
+		}
+	}
+	return id[:i]
+}
+
 func FilterKnown(found, known []Finding) []Finding {
 	if len(known) == 0 {
 		return found
@@ -256,7 +277,7 @@ func FilterKnown(found, known []Finding) []Finding {
 	for _, a := range found {
 		duplicate := false
 		for _, b := range known {
-			if a.ID == b.ID || (a.Kind == b.Kind && a.Path == b.Path && a.StartLine <= b.EndLine+3 && b.StartLine <= a.EndLine+3) {
+			if BaseID(a.ID) == BaseID(b.ID) || (a.Kind == b.Kind && a.Path == b.Path && a.StartLine <= b.EndLine+3 && b.StartLine <= a.EndLine+3) {
 				duplicate = true
 				break
 			}

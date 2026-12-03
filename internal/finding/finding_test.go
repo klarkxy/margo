@@ -156,3 +156,62 @@ func TestAnchorShrinksRangeToFirstHunk(t *testing.T) {
 		t.Fatalf("gap range became inline: %#v", gap)
 	}
 }
+
+func TestDedupeAdoptsHigherSeverityContent(t *testing.T) {
+	lighter := Finding{
+		Kind: KindBug, Severity: SeverityMedium, Path: "x.go", StartLine: 10, EndLine: 12,
+		ID: Fingerprint(KindBug, "x.go", "extra log line"), Title: "extra log line", Scenario: "logs too much",
+	}
+	heavier := Finding{
+		Kind: KindBug, Severity: SeverityCritical, Path: "x.go", StartLine: 12, EndLine: 14,
+		ID: Fingerprint(KindBug, "x.go", "data loss on write failure"), Title: "data loss on write failure",
+		Scenario: "writes silently drop user data", Example: "write fails", Fix: "check the error",
+	}
+	out := Dedupe([]Finding{lighter, heavier})
+	if len(out) != 1 {
+		t.Fatalf("got %d findings", len(out))
+	}
+	merged := out[0]
+	if merged.Title != heavier.Title || merged.Scenario != heavier.Scenario || merged.Example != heavier.Example || merged.Fix != heavier.Fix {
+		t.Fatalf("merged content not adopted from the higher severity finding: %#v", merged)
+	}
+	if merged.ID != heavier.ID {
+		t.Fatalf("merged ID %q, want fingerprint of the adopted title %q", merged.ID, heavier.ID)
+	}
+	if merged.StartLine != 10 || merged.EndLine != 14 {
+		t.Fatalf("merged range %d-%d, want union 10-14", merged.StartLine, merged.EndLine)
+	}
+}
+
+func TestDedupeKeepsFirstContentWhenSeverityIsNotHigher(t *testing.T) {
+	heavier := Finding{
+		Kind: KindBug, Severity: SeverityCritical, Path: "x.go", StartLine: 10, EndLine: 12,
+		ID: Fingerprint(KindBug, "x.go", "heavy"), Title: "heavy",
+	}
+	lighter := Finding{
+		Kind: KindBug, Severity: SeverityMedium, Path: "x.go", StartLine: 12, EndLine: 14,
+		ID: Fingerprint(KindBug, "x.go", "light"), Title: "light",
+	}
+	out := Dedupe([]Finding{heavier, lighter})
+	if len(out) != 1 {
+		t.Fatalf("got %d findings", len(out))
+	}
+	if out[0].Title != "heavy" || out[0].ID != heavier.ID {
+		t.Fatalf("merged content changed without a higher rank: %#v", out[0])
+	}
+}
+
+func TestBaseID(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{"0123456789ab", "0123456789ab"},
+		{"0123456789ab-2", "0123456789ab"},
+		{"0123456789ab-12", "0123456789ab"},
+		{"0123456789ab-", "0123456789ab-"},
+		{"0123456789ab-2a", "0123456789ab-2a"},
+		{"", ""},
+	} {
+		if got := BaseID(tc.in); got != tc.want {
+			t.Errorf("BaseID(%q)=%q want %q", tc.in, got, tc.want)
+		}
+	}
+}
