@@ -294,7 +294,7 @@ func Run(ctx context.Context, c *llm.Client, cfg RunConfig, user string) (json.R
 
 所有路径都相对于 RepoDir：先 `Clean`，拒绝 `..`，解析符号链接后再次确认仍在根目录内；仓库内的绝对路径转成相对路径，仓库外的绝对路径拒绝。拒绝读取 `.git/`、`.env*`，以及常见的密钥与凭据文件。没有网络工具，没有 bash。
 
-参数尽量修复而不是报错：`start_line` 小于 1 取 1，`end_line` 小于 `start_line` 时交换，`max_results`、`context`、`offset` 越界时取边界，未知 `mode` 回落到 `content`，仓库内的绝对路径转成相对路径；发生修复时在输出首行用 `[adjusted: …]` 说明。路径越出仓库根目录仍然拒绝。所有工具的输出必须确定：同样的参数得到逐字节相同的结果，排序和截断都固定。
+参数尽量修复而不是报错：`start_line` 小于 1 取 1，`end_line` 小于 `start_line` 时交换、为负数时取 `start_line`，`max_results`、`context`、`offset` 越界时取边界，未知 `mode` 回落到 `content`，仓库内的绝对路径转成相对路径；发生修复时在输出首行用 `[adjusted: …]` 说明，并且不把原始绝对路径写进输出。路径越出仓库根目录仍然拒绝。所有工具的输出必须确定：同样的参数得到逐字节相同的结果，排序和截断都固定。
 
 | 工具 | 说明 |
 |---|---|
