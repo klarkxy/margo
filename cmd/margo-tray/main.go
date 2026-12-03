@@ -256,6 +256,9 @@ func main() {
 		targetsMu.Unlock()
 		if ok {
 			model.JumpToPR(target.repo, target.number)
+			if win != nil {
+				win.Invalidate()
+			}
 		}
 		showWindow()
 	})

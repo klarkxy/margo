@@ -124,6 +124,10 @@ type Model struct {
 	pulls        []store.Pull
 	drafts       []store.Draft
 	configSnap   api.ConfigSnapshot
+	configReady  bool
+	pendingCfg   *api.ConfigSnapshot
+	pendingForce bool
+	cfgSavedKey  string
 	metrics      api.Metrics
 	lastErr      error
 	actionErr    error
@@ -149,9 +153,10 @@ type Model struct {
 	enqueueEffort string
 	enqueueFull   bool
 
-	cfgLoaded   bool
+	// UI-thread-only config editor state (never mutated by background goroutines).
+	cfgFormInit bool
 	cfgDirty    bool
-	cfgSavedMsg string
+	cfgBase     store.Config
 	cfgForm     configForm
 
 	confirmOpen         bool
@@ -307,10 +312,9 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 	m.drafts = append([]store.Draft(nil), drafts...)
 	if cfgErr == nil {
 		m.configSnap = cfgSnap
-		if !m.cfgLoaded {
-			m.cfgForm = newConfigForm(cfgSnap.Config)
-			m.cfgLoaded = true
-		}
+		m.configReady = true
+		snapCopy := cfgSnap
+		m.pendingCfg = &snapCopy
 	}
 	if metricsErr == nil {
 		m.metrics = metrics
@@ -739,7 +743,7 @@ type configForm struct {
 var (
 	effortValues = []string{"", "low", "medium", "high"}
 	langValues   = []string{"zh", "ja", "en"}
-	planValues   = []string{"survey", "fixed"}
+	planValues   = []string{"survey", "groups"}
 	whoValues    = []string{"mine", "requested", "all"}
 )
 
@@ -810,7 +814,7 @@ func parseOptInt(s, field string) (int, error) {
 	return n, nil
 }
 
-func (f configForm) toConfig() (store.Config, error) {
+func (f configForm) toConfig(base store.Config) (store.Config, error) {
 	concurrency, err := parseOptInt(f.Concurrency, "concurrency")
 	if err != nil {
 		return store.Config{}, err
@@ -838,19 +842,23 @@ func (f configForm) toConfig() (store.Config, error) {
 			authors = append(authors, part)
 		}
 	}
-	cfg := store.Config{
-		Model:       strings.TrimSpace(f.Model),
-		Effort:      effortValues[max(0, min(f.EffortIdx, len(effortValues)-1))],
-		Language:    langValues[max(0, min(f.LangIdx, len(langValues)-1))],
-		Plan:        planValues[max(0, min(f.PlanIdx, len(planValues)-1))],
-		Concurrency: concurrency,
-		IdleTimeout: strings.TrimSpace(f.IdleTimeout),
-		Timeout:     strings.TrimSpace(f.Timeout),
-		Models:      f.Models,
-		Providers:   append([]store.ProviderConfig(nil), f.Providers...),
-		Repos:       append([]store.RepoConfig(nil), f.Repos...),
-		People:      append([]store.PersonConfig(nil), f.People...),
+	cfg := base
+	cfg.Model = strings.TrimSpace(f.Model)
+	cfg.Effort = effortValues[max(0, min(f.EffortIdx, len(effortValues)-1))]
+	cfg.Language = langValues[max(0, min(f.LangIdx, len(langValues)-1))]
+	cfg.Plan = planValues[max(0, min(f.PlanIdx, len(planValues)-1))]
+	cfg.Concurrency = concurrency
+	cfg.IdleTimeout = strings.TrimSpace(f.IdleTimeout)
+	cfg.Timeout = strings.TrimSpace(f.Timeout)
+	if len(f.Models) > 0 {
+		cfg.Models = make(map[string]store.ModelSettings, len(f.Models))
+		for k, v := range f.Models {
+			cfg.Models[k] = v
+		}
 	}
+	cfg.Providers = append([]store.ProviderConfig(nil), f.Providers...)
+	cfg.Repos = append([]store.RepoConfig(nil), f.Repos...)
+	cfg.People = append([]store.PersonConfig(nil), f.People...)
 	cfg.Watch.Interval = strings.TrimSpace(f.WatchInterval)
 	cfg.Watch.Who = whoValues[max(0, min(f.WatchWhoIdx, len(whoValues)-1))]
 	cfg.Watch.Authors = authors
@@ -877,9 +885,24 @@ func (m *Model) ConfigAndMetrics() (api.ConfigSnapshot, api.Metrics) {
 	return m.configSnap, m.metrics
 }
 
+func (m *Model) ActivePage() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.activePage
+}
+
+func (m *Model) SetActivePage(page int) {
+	m.mu.Lock()
+	m.activePage = page
+	m.mu.Unlock()
+}
+
 func (m *Model) JumpToPR(repo string, number int) {
 	m.Select(repo, number)
-	m.activePage = 1
+	m.SetActivePage(1)
+	if m.Redraw != nil {
+		m.Redraw()
+	}
 }
 
 func (m *Model) EnqueueCustom(ctx context.Context, pr, model, effort string, full bool) error {
@@ -888,27 +911,47 @@ func (m *Model) EnqueueCustom(ctx context.Context, pr, model, effort string, ful
 	return m.record(err)
 }
 
-func (m *Model) SaveConfigForm(ctx context.Context) error {
-	m.beginAction()
+func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 	m.mu.Lock()
-	form := m.cfgForm
-	m.cfgSavedMsg = ""
+	ready = m.configReady
+	pending := m.pendingCfg
+	force := m.pendingForce
+	savedKey = m.cfgSavedKey
+	m.pendingCfg = nil
+	m.pendingForce = false
 	m.mu.Unlock()
 
-	cfg, err := form.toConfig()
-	if err != nil {
-		return m.record(err)
+	if pending != nil && (!m.cfgFormInit || !m.cfgDirty || force) {
+		m.cfgBase = pending.Config
+		m.cfgForm = newConfigForm(pending.Config)
+		m.cfgFormInit = true
+		if force {
+			m.cfgDirty = false
+		}
 	}
+	return ready, savedKey
+}
+
+func (m *Model) clearSavedKey() {
+	m.mu.Lock()
+	m.cfgSavedKey = ""
+	m.mu.Unlock()
+}
+
+func (m *Model) SaveConfig(ctx context.Context, cfg store.Config) error {
+	m.beginAction()
+	m.clearSavedKey()
 	snap, err := m.client.SaveConfig(ctx, cfg)
 	if err != nil {
 		return m.record(err)
 	}
 	m.mu.Lock()
 	m.configSnap = snap
-	m.cfgForm = newConfigForm(snap.Config)
-	m.cfgLoaded = true
-	m.cfgDirty = false
-	m.cfgSavedMsg = m.Text("configSaved")
+	m.configReady = true
+	snapCopy := snap
+	m.pendingCfg = &snapCopy
+	m.pendingForce = true
+	m.cfgSavedKey = "configSaved"
 	m.mu.Unlock()
 	return nil
 }
@@ -921,10 +964,11 @@ func (m *Model) ReloadConfig(ctx context.Context) error {
 	}
 	m.mu.Lock()
 	m.configSnap = snap
-	m.cfgForm = newConfigForm(snap.Config)
-	m.cfgLoaded = true
-	m.cfgDirty = false
-	m.cfgSavedMsg = ""
+	m.configReady = true
+	snapCopy := snap
+	m.pendingCfg = &snapCopy
+	m.pendingForce = true
+	m.cfgSavedKey = ""
 	m.mu.Unlock()
 	return nil
 }

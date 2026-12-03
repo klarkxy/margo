@@ -389,14 +389,20 @@ func TestViewFilterSearchAndExpandedStates(t *testing.T) {
 	for _, mode := range []int{1, 2} {
 		m.themeMode = mode
 		for page := 0; page < 5; page++ {
-			m.activePage = page
+			m.SetActivePage(page)
 			_ = ui.Render(m.View, 1180, 760, 1)
 		}
 	}
 	m.themeMode = 0
-	m.activePage = 1
+	m.SetActivePage(1)
 
-	// Exercise filter tabs and search query
+	// Exercise filter tabs, full repo#N search, and sidebar clamping
+	m.sidebarWidth = 180
+	_ = ui.Render(m.View, 1180, 760, 1)
+	if m.sidebarWidth != 240 {
+		t.Fatalf("expected sidebarWidth clamped to 240, got %v", m.sidebarWidth)
+	}
+
 	for tab := 0; tab < 4; tab++ {
 		m.filterTab = tab
 		_ = ui.Render(m.View, 1180, 760, 1)
@@ -404,6 +410,41 @@ func TestViewFilterSearchAndExpandedStates(t *testing.T) {
 	m.filterTab = 0
 	m.searchQuery = "nonexistent-pr"
 	_ = ui.Render(m.View, 1180, 760, 1)
+	m.searchQuery = "o/r#7"
+	if got := m.filteredGroups(m.Groups()); len(got) != 1 || len(got[0].Items) != 1 {
+		t.Fatalf("expected o/r#7 search match, got %#v", got)
+	}
 	m.searchQuery = "Refactor"
 	_ = ui.Render(m.View, 1180, 760, 1)
+}
+
+func TestSaveConfigNoDeadlockAndSync(t *testing.T) {
+	f := &fakeClient{status: api.Status{Language: "zh"}}
+	m := NewModel(f)
+	// Rendering settings before Refresh must not mark configReady.
+	m.SetActivePage(3)
+	_ = ui.Render(m.View, 1180, 760, 1)
+	if ready, _ := m.syncConfigFormUI(); ready {
+		t.Fatal("config should not be ready before Refresh")
+	}
+
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	ready, _ := m.syncConfigFormUI()
+	if !ready {
+		t.Fatal("config should be ready after Refresh")
+	}
+	cfg, err := m.cfgForm.toConfig(m.cfgBase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Plan = "groups"
+	if err := m.SaveConfig(context.Background(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	_, savedKey := m.syncConfigFormUI()
+	if savedKey != "configSaved" || m.cfgForm.PlanIdx != 1 {
+		t.Fatalf("unexpected post-save state: savedKey=%q planIdx=%d", savedKey, m.cfgForm.PlanIdx)
+	}
 }

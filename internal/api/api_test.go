@@ -242,16 +242,18 @@ func TestConfigAndMetricsEndpoints(t *testing.T) {
 	next := store.DefaultConfig()
 	next.Model = "claude-sonnet"
 	next.Effort = "high"
-	next.Language = "en"
+	next.Language = "ja"
+	next.Plan = "groups"
 	next.Concurrency = 4
 	next.Watch.AutoPost = true
 	next.Watch.Limits.PerHour = 8
 	next.Watch.Limits.PerDay = 50
+	next.Repos = []store.RepoConfig{{Name: "o/r", Path: "/tmp/r", Watch: true}}
 	if _, err := client.SaveConfig(context.Background(), next); err != nil {
 		t.Fatalf("save config %v", err)
 	}
 	loaded, err := store.LoadConfig()
-	if err != nil || loaded.Model != "claude-sonnet" || !loaded.Watch.AutoPost || loaded.Watch.Limits.PerHour != 8 {
+	if err != nil || loaded.Model != "claude-sonnet" || loaded.Plan != "groups" || loaded.Language != "ja" || !loaded.Watch.AutoPost || loaded.Watch.Limits.PerHour != 8 {
 		t.Fatalf("loaded config %#v %v", loaded, err)
 	}
 
@@ -259,6 +261,21 @@ func TestConfigAndMetricsEndpoints(t *testing.T) {
 	bad.Language = "fr"
 	if _, err := client.SaveConfig(context.Background(), bad); err == nil {
 		t.Fatal("expected validation error for bad language")
+	}
+	badPlan := next
+	badPlan.Plan = "fixed"
+	if _, err := client.SaveConfig(context.Background(), badPlan); err == nil {
+		t.Fatal("expected validation error for fixed plan")
+	}
+	badRepo := next
+	badRepo.Repos = []store.RepoConfig{{Name: "o/r", Path: "", Watch: true}}
+	if _, err := client.SaveConfig(context.Background(), badRepo); err == nil {
+		t.Fatal("expected validation error for watched repo without path")
+	}
+
+	// Enqueue a queued job (not yet run) — must not inflate ByModel/ByRepo runs.
+	if _, err := f.db.EnqueueJob(store.JobKindQueued, "z/queued", 99, "", ""); err != nil {
+		t.Fatal(err)
 	}
 
 	logDir := t.TempDir()
@@ -282,7 +299,7 @@ func TestConfigAndMetricsEndpoints(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if metrics.TotalJobs != 1 || metrics.DoneJobs != 1 || metrics.Usage.CacheRead != 3000 || metrics.Usage.Output != 400 || len(metrics.ByModel) != 1 {
+	if metrics.TotalJobs != 2 || metrics.DoneJobs != 1 || metrics.QueuedJobs != 1 || metrics.Usage.CacheRead != 3000 || metrics.Usage.Output != 400 || len(metrics.ByModel) != 1 || len(metrics.ByRepo) != 1 {
 		t.Fatalf("metrics %#v", metrics)
 	}
 }

@@ -6,7 +6,6 @@ import (
 	"strings"
 
 	"github.com/egoist/mygo/ui"
-	"github.com/egoist/mygo/ui/markdown"
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/store"
@@ -55,7 +54,7 @@ func (m *Model) filteredGroups(groups []RepoGroup) []RepoGroup {
 	for _, group := range groups {
 		var items []PRItem
 		for _, item := range group.Items {
-			if !matchesTab(item.Badge, tab) {
+			if !matchesTab(item, tab) {
 				continue
 			}
 			if query != "" && !matchesQuery(item, query) {
@@ -70,14 +69,24 @@ func (m *Model) filteredGroups(groups []RepoGroup) []RepoGroup {
 	return out
 }
 
-func matchesTab(b Badge, tab int) bool {
+func matchesTab(item PRItem, tab int) bool {
 	switch tab {
 	case 1:
-		return b == BadgePending
+		return item.HasDraft
 	case 2:
-		return b == BadgeRunning || b == BadgeQueued
+		for _, j := range item.Jobs {
+			if j.Status == store.JobStatusRunning || j.Status == store.JobStatusQueued {
+				return true
+			}
+		}
+		return false
 	case 3:
-		return b == BadgeError
+		for _, j := range item.Jobs {
+			if relevantError(j) {
+				return true
+			}
+		}
+		return false
 	default:
 		return true
 	}
@@ -93,6 +102,10 @@ func matchesQuery(item PRItem, q string) bool {
 	if strings.Contains(strings.ToLower(item.Author), q) {
 		return true
 	}
+	fullRef := strings.ToLower(fmt.Sprintf("%s#%d", item.Repo, item.Number))
+	if strings.Contains(fullRef, q) {
+		return true
+	}
 	numStr := fmt.Sprintf("#%d", item.Number)
 	return strings.Contains(numStr, q) || strings.Contains(fmt.Sprint(item.Number), q)
 }
@@ -100,8 +113,10 @@ func matchesQuery(item PRItem, q string) bool {
 func (m *Model) View(c *ui.Context) {
 	status, jobs, _, drafts, lastErr, online := m.Snapshot()
 	allGroups := m.Groups()
-	if m.sidebarWidth < 240 {
+	if m.sidebarWidth <= 0 {
 		m.sidebarWidth = 340
+	} else if m.sidebarWidth < 240 {
+		m.sidebarWidth = 240
 	}
 
 	// Follow OS appearance by default; allow explicit Light/Dark override in Settings.
@@ -119,20 +134,21 @@ func (m *Model) View(c *ui.Context) {
 			m.topBar(c, status, online)
 			m.tickerBar(c, status, jobs, drafts, online, lastErr)
 			m.navBar(c, jobs, drafts)
-			switch m.activePage {
+			switch m.ActivePage() {
 			case 0:
 				m.overviewPage(c, status, jobs, drafts, online)
 			case 2:
-				m.queuePage(c, status, jobs)
+				m.queuePage(c, status, jobs, allGroups)
 			case 3:
 				m.settingsPage(c)
 			case 4:
 				m.usagePage(c)
 			default:
+				var filtered []RepoGroup
 				ui.Split(c, &m.sidebarWidth, func() {
-					m.sidebar(c, allGroups)
+					filtered = m.sidebar(c, allGroups)
 				}, func() {
-					m.detail(c, allGroups)
+					m.detail(c, filtered)
 				}).Grow(1)
 			}
 			m.publishDialog(c)
@@ -370,14 +386,13 @@ func (m *Model) tickerMetric(c *ui.Context, label string, count int, highlight u
 	})
 }
 
-func (m *Model) sidebar(c *ui.Context, allGroups []RepoGroup) {
+func (m *Model) sidebar(c *ui.Context, allGroups []RepoGroup) []RepoGroup {
 	pal := neoPal(c)
 	totalPRs := 0
 	for _, g := range allGroups {
 		totalPRs += len(g.Items)
 	}
-	filtered := m.filteredGroups(allGroups)
-	selRepo, selNum := m.Selection()
+	var filtered []RepoGroup
 
 	ui.Column(c).
 		Fill().
@@ -408,6 +423,9 @@ func (m *Model) sidebar(c *ui.Context, allGroups []RepoGroup) {
 			m.searchBox(c)
 			m.filterTabs(c)
 
+			filtered = m.filteredGroups(allGroups)
+			selRepo, selNum := m.Selection()
+
 			if len(allGroups) == 0 {
 				m.sidebarEmpty(c, m.Text("empty"))
 				return
@@ -433,6 +451,7 @@ func (m *Model) sidebar(c *ui.Context, allGroups []RepoGroup) {
 				})
 			})
 		})
+	return filtered
 }
 
 func (m *Model) searchBox(c *ui.Context) {
@@ -623,6 +642,9 @@ func (m *Model) sidebarItemCard(c *ui.Context, item PRItem, selected bool) {
 
 	if row.Clicked() {
 		m.Select(item.Repo, item.Number)
+		if m.Redraw != nil {
+			m.Redraw()
+		}
 	}
 }
 
@@ -718,7 +740,7 @@ func (m *Model) heroPRCard(c *ui.Context, item PRItem) {
 					neoWindowDots(c)
 					ui.Spacer(c)
 					neoHighlightPill(c, fmt.Sprintf("%s#%d", strings.ToUpper(item.Repo), item.Number))
-					if item.HTMLURL != "" {
+					if strings.HasPrefix(item.HTMLURL, "https://") || strings.HasPrefix(item.HTMLURL, "http://") {
 						ui.Link(c, m.Text("openGitHub"), item.HTMLURL).
 							PaddingX(8).
 							PaddingY(3).
@@ -1210,7 +1232,7 @@ func (m *Model) publishDialog(c *ui.Context) {
 					Radius(2).
 					Children(func() {
 						ui.Box(c).Padding(16).Children(func() {
-							markdown.View(c, preview, nil)
+							ui.Text(c, preview).FontSize(12.5).LineHeight(1.45).TextColor(pal.Text)
 						})
 					})
 

@@ -22,7 +22,8 @@ type githubLabels struct {
 }
 
 func labelsFor(language string) githubLabels {
-	if language == "zh" {
+	switch language {
+	case "zh":
 		return githubLabels{
 			example:              "示例",
 			fix:                  "修复方向",
@@ -32,15 +33,26 @@ func labelsFor(language string) githubLabels {
 			incompleteDirections: "未完整审查的方向",
 			summaryFormat:        "Margo 审查 %s：%d 条意见，其中 %d 条为行内评论；%d 条已解决。",
 		}
-	}
-	return githubLabels{
-		example:              "Example",
-		fix:                  "Fix",
-		evidence:             "Evidence",
-		nonInline:            "Findings not attachable to changed lines",
-		notReviewed:          "Files not reviewed",
-		incompleteDirections: "Incomplete directions",
-		summaryFormat:        "Margo review of %s: %d findings, %d inline comments; %d resolved.",
+	case "ja":
+		return githubLabels{
+			example:              "例",
+			fix:                  "修正方針",
+			evidence:             "根拠",
+			nonInline:            "変更行に紐づけできなかった指摘",
+			notReviewed:          "未レビューのファイル",
+			incompleteDirections: "未完了のレビュー方向",
+			summaryFormat:        "Margo による %s のレビュー：%d 件の指摘（うちインライン %d 件）、%d 件解決済み。",
+		}
+	default:
+		return githubLabels{
+			example:              "Example",
+			fix:                  "Fix",
+			evidence:             "Evidence",
+			nonInline:            "Findings not attachable to changed lines",
+			notReviewed:          "Files not reviewed",
+			incompleteDirections: "Incomplete directions",
+			summaryFormat:        "Margo review of %s: %d findings, %d inline comments; %d resolved.",
+		}
 	}
 }
 

@@ -65,7 +65,8 @@ func (m *Model) navBar(c *ui.Context, jobs []store.Job, drafts []store.Draft) {
 		{m.Text("navUsage"), 0, neoYellow},
 	}
 
-	tabs := ui.TabsBase(c, &m.activePage, len(items))
+	activePage := m.ActivePage()
+	tabs := ui.TabsBase(c, &activePage, len(items))
 	tabs.List.
 		FillWidth().
 		Background(pal.CanvasDim).
@@ -78,7 +79,7 @@ func (m *Model) navBar(c *ui.Context, jobs []store.Job, drafts []store.Draft) {
 		Shrink(0).
 		Children(func() {
 			for i, it := range items {
-				active := m.activePage == i
+				active := activePage == i
 				tab := tabs.Tab(i).
 					PaddingX(14).
 					PaddingY(6).
@@ -123,6 +124,9 @@ func (m *Model) navBar(c *ui.Context, jobs []store.Job, drafts []store.Draft) {
 				})
 			}
 		})
+	if activePage != m.ActivePage() {
+		m.SetActivePage(activePage)
+	}
 }
 
 // --- PAGE 0: OVERVIEW ---
@@ -151,7 +155,7 @@ func (m *Model) overviewPage(c *ui.Context, status api.Status, jobs []store.Job,
 		}
 	}
 
-	ui.Scroll(c).Fill().Background(pal.Canvas).Children(func() {
+	ui.Scroll(c).Fill().Grow(1).Background(pal.Canvas).Children(func() {
 		ui.Column(c).Key("page:overview").Padding(20).Gap(16).Transition(neoPanelTransition).Children(func() {
 			ui.Column(c).
 				FillWidth().
@@ -196,10 +200,10 @@ func (m *Model) overviewPage(c *ui.Context, status api.Status, jobs []store.Job,
 						neoSticker(c, fmt.Sprintf("REPOS: %d", len(cfgSnap.Config.Repos)), pal.CanvasDim, pal.Text, -1)
 						ui.Spacer(c)
 						if neoButton(c, m.Text("navSettings"), variantWhite).Clicked() {
-							m.activePage = 3
+							m.SetActivePage(3)
 						}
 						if neoButton(c, m.Text("navReviews")+" ->", variantYellow).Clicked() {
-							m.activePage = 1
+							m.SetActivePage(1)
 						}
 					})
 				})
@@ -210,14 +214,14 @@ func (m *Model) overviewPage(c *ui.Context, status api.Status, jobs []store.Job,
 					fmt.Sprintf("%d / %d", len(runningJobs), queuedCount),
 					fmt.Sprintf("%s: %d", m.Text("qMaxJobs"), ws.MaxJobs),
 					neoBlue,
-					func() { m.activePage = 2 },
+					func() { m.SetActivePage(2) },
 				)
 				neoKPICard(c,
 					m.Text("ovPendingDraft"),
 					fmt.Sprint(len(openDrafts)),
 					m.Text("navReviews"),
 					neoYellow,
-					func() { m.activePage = 1 },
+					func() { m.SetActivePage(1) },
 				)
 				neoKPICard(c,
 					m.Text("ovErrors"),
@@ -226,7 +230,7 @@ func (m *Model) overviewPage(c *ui.Context, status api.Status, jobs []store.Job,
 					neoCoral,
 					func() {
 						m.queueFilter = 3
-						m.activePage = 2
+						m.SetActivePage(2)
 					},
 				)
 				neoKPICard(c,
@@ -234,7 +238,7 @@ func (m *Model) overviewPage(c *ui.Context, status api.Status, jobs []store.Job,
 					formatTokens(metrics.Usage.Total()),
 					fmt.Sprintf("%s %s", m.Text("ovCacheHit"), formatPercent(metrics.CacheHitRate)),
 					neoMint,
-					func() { m.activePage = 4 },
+					func() { m.SetActivePage(4) },
 				)
 			})
 
@@ -324,7 +328,17 @@ func (m *Model) overviewPage(c *ui.Context, status api.Status, jobs []store.Job,
 					Gap(10).
 					Children(func() {
 						neoSectionHeading(c, m.Text("ovDoctorHealth"), neoMint)
-						if len(metrics.Doctor) == 0 {
+						if metrics.DoctorError != "" {
+							ui.Box(c).
+								FillWidth().
+								Padding(12).
+								Radius(2).
+								Background(neoCoral).
+								Border(1.5, pal.Border).
+								Children(func() {
+									ui.Text(c, firstLine(metrics.DoctorError)).FontSize(12).Bold().TextColor(neoPureWhite)
+								})
+						} else if len(metrics.Doctor) == 0 {
 							ui.Box(c).
 								FillWidth().
 								Padding(14).
@@ -380,10 +394,17 @@ func doctorPill(c *ui.Context, label string, ok bool) {
 
 // --- PAGE 2: QUEUE & HARD LIMITS ---
 
-func (m *Model) queuePage(c *ui.Context, status api.Status, jobs []store.Job) {
+func (m *Model) queuePage(c *ui.Context, status api.Status, jobs []store.Job, allGroups []RepoGroup) {
 	pal := neoPal(c)
 	cfgSnap, _ := m.ConfigAndMetrics()
 	ws, _ := store.ResolveWatch(cfgSnap.Config)
+
+	reviewable := map[string]bool{}
+	for _, g := range allGroups {
+		for _, it := range g.Items {
+			reviewable[strings.ToLower(it.Repo)+"#"+fmt.Sprint(it.Number)] = true
+		}
+	}
 
 	running := 0
 	for _, j := range jobs {
@@ -392,7 +413,7 @@ func (m *Model) queuePage(c *ui.Context, status api.Status, jobs []store.Job) {
 		}
 	}
 
-	ui.Scroll(c).Fill().Background(pal.Canvas).Children(func() {
+	ui.Scroll(c).Fill().Grow(1).Background(pal.Canvas).Children(func() {
 		ui.Column(c).Key("page:queue").Padding(20).Gap(16).Transition(neoPanelTransition).Children(func() {
 			ui.Column(c).
 				FillWidth().
@@ -473,11 +494,12 @@ func (m *Model) queuePage(c *ui.Context, status api.Status, jobs []store.Job) {
 
 					shown := 0
 					for _, job := range jobs {
-						if !matchesQueueFilter(job.Status, m.queueFilter) {
+						if !matchesQueueFilter(job, m.queueFilter) {
 							continue
 						}
 						shown++
-						m.queueJobCard(c, job)
+						canInspect := reviewable[strings.ToLower(job.Repo)+"#"+fmt.Sprint(job.Number)]
+						m.queueJobCard(c, job, canInspect)
 					}
 					if shown == 0 {
 						ui.Box(c).
@@ -496,16 +518,16 @@ func (m *Model) queuePage(c *ui.Context, status api.Status, jobs []store.Job) {
 	})
 }
 
-func matchesQueueFilter(status string, filter int) bool {
+func matchesQueueFilter(job store.Job, filter int) bool {
 	switch filter {
 	case 1:
-		return status == store.JobStatusRunning
+		return job.Status == store.JobStatusRunning
 	case 2:
-		return status == store.JobStatusQueued
+		return job.Status == store.JobStatusQueued
 	case 3:
-		return status == store.JobStatusError
+		return relevantError(job)
 	case 4:
-		return status == store.JobStatusDone
+		return job.Status == store.JobStatusDone
 	default:
 		return true
 	}
@@ -562,7 +584,7 @@ func limitChip(c *ui.Context, k, v string) {
 		})
 }
 
-func (m *Model) queueJobCard(c *ui.Context, job store.Job) {
+func (m *Model) queueJobCard(c *ui.Context, job store.Job, canInspect bool) {
 	pal := neoPal(c)
 	statusBg, statusFg := pal.CanvasDim, pal.Text
 	switch job.Status {
@@ -619,7 +641,7 @@ func (m *Model) queueJobCard(c *ui.Context, job store.Job) {
 					ui.Text(c, durText).FontSize(11.5).Bold().TextColor(pal.Muted).NoWrap()
 				}
 				ui.Spacer(c)
-				if job.Repo != "" && job.Number > 0 {
+				if canInspect {
 					if neoButtonSmall(c, m.Text("qInspectPR"), variantWhite).Clicked() {
 						m.JumpToPR(job.Repo, job.Number)
 					}
@@ -648,22 +670,40 @@ func (m *Model) queueJobCard(c *ui.Context, job store.Job) {
 func (m *Model) settingsPage(c *ui.Context) {
 	pal := neoPal(c)
 	cfgSnap, _ := m.ConfigAndMetrics()
-	m.mu.Lock()
-	if !m.cfgLoaded {
-		m.cfgForm = newConfigForm(cfgSnap.Config)
-		m.cfgLoaded = true
+	ready, savedKey := m.syncConfigFormUI()
+	savedMsg := ""
+	if savedKey != "" {
+		savedMsg = m.Text(savedKey)
 	}
-	savedMsg := m.cfgSavedMsg
 	dirty := m.cfgDirty
-	m.mu.Unlock()
 
 	markDirty := func() {
 		m.cfgDirty = true
-		m.cfgSavedMsg = ""
+		m.clearSavedKey()
 	}
 
-	ui.Scroll(c).Fill().Background(pal.Canvas).Children(func() {
+	ui.Scroll(c).Fill().Grow(1).Background(pal.Canvas).Children(func() {
 		ui.Column(c).Key("page:settings").Padding(20).Gap(16).Transition(neoPanelTransition).Children(func() {
+			if !ready {
+				ui.Column(c).
+					FillWidth().
+					Padding(28).
+					Radius(2).
+					Background(pal.Surface).
+					Border(2.5, pal.Border).
+					Shadow(5, 5, 0, 0, pal.Shadow).
+					Center().
+					Gap(12).
+					Children(func() {
+						ui.Spinner(c).Size(20, 20).TextColor(pal.Text)
+						ui.Text(c, m.Text("cfgLoading")).FontSize(14).Bold().TextColor(pal.Text)
+						if neoButton(c, m.Text("cfgReload"), variantYellow).Clicked() {
+							m.Run(m.ReloadConfig)
+						}
+					})
+				return
+			}
+
 			ui.Row(c).
 				FillWidth().
 				Padding(14).
@@ -688,7 +728,12 @@ func (m *Model) settingsPage(c *ui.Context) {
 						m.Run(m.ReloadConfig)
 					}
 					if neoButtonStyled(c, m.Text("cfgSave"), variantYellow, 18, 8, 13.5).Clicked() {
-						m.Run(m.SaveConfigForm)
+						cfg, err := m.cfgForm.toConfig(m.cfgBase)
+						if err != nil {
+							_ = m.record(err)
+						} else {
+							m.Run(func(ctx context.Context) error { return m.SaveConfig(ctx, cfg) })
+						}
 					}
 				})
 
@@ -759,7 +804,7 @@ func (m *Model) settingsPage(c *ui.Context) {
 						ui.Column(c).Gap(4).Children(func() {
 							ui.Text(c, m.Text("cfgPlan")).FontSize(11.5).Bold().TextColor(pal.Text)
 							prev := m.cfgForm.PlanIdx
-							neoSegmented(c, &m.cfgForm.PlanIdx, []string{"survey", "fixed"}, "cfg-plan")
+							neoSegmented(c, &m.cfgForm.PlanIdx, []string{"survey", "groups"}, "cfg-plan")
 							if m.cfgForm.PlanIdx != prev {
 								markDirty()
 							}
@@ -899,15 +944,22 @@ func (m *Model) settingsPage(c *ui.Context) {
 					ui.Row(c).FillWidth().Gap(10).AlignItems(ui.End).Wrap().Children(func() {
 						neoField(c, m.Text("cfgRepoName"), &m.cfgForm.NewRepoName, "owner/repo")
 						neoField(c, m.Text("cfgRepoPath"), &m.cfgForm.NewRepoPath, "C:/code/repo")
-						if neoButton(c, "+ "+m.Text("cfgAddRepo"), variantYellow).Clicked() && (strings.TrimSpace(m.cfgForm.NewRepoName) != "" || strings.TrimSpace(m.cfgForm.NewRepoPath) != "") {
-							m.cfgForm.Repos = append(m.cfgForm.Repos, store.RepoConfig{
-								Name:  strings.TrimSpace(m.cfgForm.NewRepoName),
-								Path:  strings.TrimSpace(m.cfgForm.NewRepoPath),
-								Watch: m.cfgForm.NewRepoWatch,
-							})
-							m.cfgForm.NewRepoName = ""
-							m.cfgForm.NewRepoPath = ""
-							markDirty()
+						if neoButton(c, "+ "+m.Text("cfgAddRepo"), variantYellow).Clicked() {
+							rName := strings.TrimSpace(m.cfgForm.NewRepoName)
+							rPath := strings.TrimSpace(m.cfgForm.NewRepoPath)
+							owner, repoPart, ok := strings.Cut(rName, "/")
+							if ok && owner != "" && repoPart != "" && !strings.Contains(repoPart, "/") && rPath != "" {
+								m.cfgForm.Repos = append(m.cfgForm.Repos, store.RepoConfig{
+									Name:  rName,
+									Path:  rPath,
+									Watch: m.cfgForm.NewRepoWatch,
+								})
+								m.cfgForm.NewRepoName = ""
+								m.cfgForm.NewRepoPath = ""
+								markDirty()
+							} else {
+								_ = m.record(fmt.Errorf("repo requires owner/repo and local path"))
+							}
 						}
 					})
 				})
@@ -1021,7 +1073,7 @@ func (m *Model) usagePage(c *ui.Context) {
 		speedText = fmt.Sprintf("%.1f tok/s", metrics.AvgTokSec)
 	}
 
-	ui.Scroll(c).Fill().Background(pal.Canvas).Children(func() {
+	ui.Scroll(c).Fill().Grow(1).Background(pal.Canvas).Children(func() {
 		ui.Column(c).Key("page:usage").Padding(20).Gap(16).Transition(neoPanelTransition).Children(func() {
 			ui.Row(c).FillWidth().Gap(14).Wrap().Children(func() {
 				neoKPICard(c,
@@ -1079,11 +1131,15 @@ func (m *Model) usagePage(c *ui.Context) {
 				Gap(12).
 				Children(func() {
 					neoSectionHeading(c, m.Text("uComposition"), neoYellow)
+					nonReasonOut := metrics.Usage.Output - metrics.Usage.Reasoning
+					if nonReasonOut < 0 {
+						nonReasonOut = 0
+					}
 					segs := []neoSegment{
 						{m.Text("uCacheRead"), float64(metrics.Usage.CacheRead), neoMint},
 						{m.Text("uCacheWrite"), float64(metrics.Usage.CacheWrite), neoPink},
 						{m.Text("uUncachedIn"), float64(metrics.Usage.UncachedInput), neoYellow},
-						{m.Text("uOutput"), float64(metrics.Usage.Output), neoBlue},
+						{m.Text("uOutput"), float64(nonReasonOut), neoBlue},
 						{m.Text("uReasoning"), float64(metrics.Usage.Reasoning), neoCoral},
 					}
 					neoStackedBar(c, segs)

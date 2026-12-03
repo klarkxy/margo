@@ -263,6 +263,7 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 		writeJSON(w, 200, ConfigSnapshot{Config: config, Path: path})
 	})
 	h.mux.HandleFunc("PUT /api/config", func(w http.ResponseWriter, r *http.Request) {
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 		var next store.Config
 		if !decode(w, r, &next) {
 			return
@@ -284,8 +285,8 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 			writeError(w, err)
 			return
 		}
-		doc, _ := store.LoadDoctorState()
-		writeJSON(w, 200, buildMetrics(jobs, doc.Results))
+		doc, docErr := store.LoadDoctorState()
+		writeJSON(w, 200, buildMetrics(jobs, doc.Results, docErr))
 	})
 	return h
 }
@@ -622,6 +623,7 @@ type Metrics struct {
 	ByRepo         []RepoMetrics        `json:"by_repo"`
 	Recent         []RunMetric          `json:"recent"`
 	Doctor         []store.DoctorResult `json:"doctor"`
+	DoctorError    string               `json:"doctor_error,omitempty"`
 }
 
 func (c *Client) Config(ctx context.Context) (ConfigSnapshot, error) {
@@ -649,8 +651,23 @@ func validateConfig(cfg store.Config) error {
 	if cfg.Effort != "" && cfg.Effort != "low" && cfg.Effort != "medium" && cfg.Effort != "high" {
 		return fmt.Errorf("invalid effort %q (must be low, medium, or high)", cfg.Effort)
 	}
-	if cfg.Plan != "" && cfg.Plan != "survey" && cfg.Plan != "fixed" {
-		return fmt.Errorf("invalid plan %q (must be survey or fixed)", cfg.Plan)
+	if cfg.Plan != "" && cfg.Plan != "survey" && cfg.Plan != "groups" {
+		return fmt.Errorf("invalid plan %q (must be survey or groups)", cfg.Plan)
+	}
+	for _, repo := range cfg.Repos {
+		name := strings.TrimSpace(repo.Name)
+		path := strings.TrimSpace(repo.Path)
+		if repo.Watch {
+			owner, rname, ok := strings.Cut(name, "/")
+			if !ok || owner == "" || rname == "" || strings.Contains(rname, "/") {
+				return fmt.Errorf("watched repo %q must use owner/repo format", repo.Name)
+			}
+			if path == "" {
+				return fmt.Errorf("watched repo %q requires a local path", name)
+			}
+		} else if name != "" && path == "" {
+			return fmt.Errorf("repo %q requires a local path", name)
+		}
 	}
 	if cfg.IdleTimeout != "" {
 		if d, err := time.ParseDuration(cfg.IdleTimeout); err != nil || d < 0 {
@@ -688,10 +705,13 @@ func readJobUsage(logDir string) (llm.Usage, bool) {
 	return uf.Total, true
 }
 
-func buildMetrics(jobs []store.Job, doctor []store.DoctorResult) Metrics {
+func buildMetrics(jobs []store.Job, doctor []store.DoctorResult, docErr error) Metrics {
 	m := Metrics{
 		TotalJobs: len(jobs),
 		Doctor:    append([]store.DoctorResult(nil), doctor...),
+	}
+	if docErr != nil {
+		m.DoctorError = docErr.Error()
 	}
 	type modelAcc struct {
 		runs, errs int
@@ -743,48 +763,51 @@ func buildMetrics(jobs []store.Job, doctor []store.DoctorResult) Metrics {
 			tokSecN++
 		}
 
-		modelName := job.Model
-		if modelName == "" {
-			modelName = "(default)"
-		}
-		ma := models[modelName]
-		if ma == nil {
-			ma = &modelAcc{}
-			models[modelName] = ma
-		}
-		ma.runs++
-		if job.Status == store.JobStatusError {
-			ma.errs++
-		}
-		if hasUsage {
-			ma.usage.Add(usage)
-		}
-		if dur > 0 {
-			ma.durSum += dur
-			ma.durN++
-		}
-		if tokSec > 0 {
-			ma.tokSecSum += tokSec
-			ma.tokSecN++
-		}
-
-		repoName := job.Repo
-		if repoName != "" {
-			ra := repos[repoName]
-			if ra == nil {
-				ra = &repoAcc{}
-				repos[repoName] = ra
+		ran := job.Status == store.JobStatusDone || job.Status == store.JobStatusError || hasUsage
+		if ran {
+			modelName := job.Model
+			if modelName == "" {
+				modelName = "(default)"
 			}
-			ra.runs++
+			ma := models[modelName]
+			if ma == nil {
+				ma = &modelAcc{}
+				models[modelName] = ma
+			}
+			ma.runs++
 			if job.Status == store.JobStatusError {
-				ra.errs++
+				ma.errs++
 			}
 			if hasUsage {
-				ra.usage.Add(usage)
+				ma.usage.Add(usage)
 			}
 			if dur > 0 {
-				ra.durSum += dur
-				ra.durN++
+				ma.durSum += dur
+				ma.durN++
+			}
+			if tokSec > 0 {
+				ma.tokSecSum += tokSec
+				ma.tokSecN++
+			}
+
+			repoName := job.Repo
+			if repoName != "" {
+				ra := repos[repoName]
+				if ra == nil {
+					ra = &repoAcc{}
+					repos[repoName] = ra
+				}
+				ra.runs++
+				if job.Status == store.JobStatusError {
+					ra.errs++
+				}
+				if hasUsage {
+					ra.usage.Add(usage)
+				}
+				if dur > 0 {
+					ra.durSum += dur
+					ra.durN++
+				}
 			}
 		}
 
@@ -833,7 +856,10 @@ func buildMetrics(jobs []store.Job, doctor []store.DoctorResult) Metrics {
 		if ti != tj {
 			return ti > tj
 		}
-		return m.ByModel[i].Runs > m.ByModel[j].Runs
+		if m.ByModel[i].Runs != m.ByModel[j].Runs {
+			return m.ByModel[i].Runs > m.ByModel[j].Runs
+		}
+		return m.ByModel[i].Model < m.ByModel[j].Model
 	})
 
 	for name, acc := range repos {
@@ -853,7 +879,10 @@ func buildMetrics(jobs []store.Job, doctor []store.DoctorResult) Metrics {
 		if ti != tj {
 			return ti > tj
 		}
-		return m.ByRepo[i].Runs > m.ByRepo[j].Runs
+		if m.ByRepo[i].Runs != m.ByRepo[j].Runs {
+			return m.ByRepo[i].Runs > m.ByRepo[j].Runs
+		}
+		return m.ByRepo[i].Repo < m.ByRepo[j].Repo
 	})
 
 	return m

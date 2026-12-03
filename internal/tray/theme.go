@@ -457,10 +457,12 @@ func neoSwitch(c *ui.Context, on *bool, label string) ui.Element {
 	return sw
 }
 
-// neoField renders a labelled Neo-Brutalist text input box.
+// neoField renders a labelled Neo-Brutalist text input box and returns the
+// inner TextInputBase element so callers can check Changed() accurately.
 func neoField(c *ui.Context, label string, value *string, placeholder string) ui.Element {
 	pal := neoPal(c)
-	return ui.Column(c).Grow(1).MinWidth(140).Gap(4).Children(func() {
+	var input ui.Element
+	ui.Column(c).Grow(1).MinWidth(140).Gap(4).Children(func() {
 		if label != "" {
 			ui.Text(c, label).FontSize(11.5).Bold().TextColor(pal.Text)
 		}
@@ -474,13 +476,14 @@ func neoField(c *ui.Context, label string, value *string, placeholder string) ui
 			Shadow(2.5, 2.5, 0, 0, pal.Shadow).
 			AlignItems(ui.Center).
 			Children(func() {
-				ui.TextInputBase(c, value).
+				input = ui.TextInputBase(c, value).
 					Grow(1).
 					Placeholder(placeholder).
 					FontSize(12.5).
 					TextColor(pal.Text)
 			})
 	})
+	return input
 }
 
 // neoSegmented renders a Neo-Brutalist segmented control with sliding Match highlight.
@@ -667,6 +670,7 @@ func neoBarChart(c *ui.Context, items []neoBarItem, maxVal float64, height float
 		Border(2, pal.Border).
 		Gap(6).
 		AlignItems(ui.End).
+		Clip().
 		Children(func() {
 			availH := height - 42
 			if availH < 40 {
@@ -680,7 +684,7 @@ func neoBarChart(c *ui.Context, items []neoBarItem, maxVal float64, height float
 				if frac > 1 {
 					frac = 1
 				}
-				col := ui.Column(c).Key(it.Key).Grow(1).AlignItems(ui.Center).Gap(4)
+				col := ui.Column(c).Key(it.Key).Grow(1).MinWidth(0).AlignItems(ui.Center).Gap(4)
 				if it.Tooltip != "" {
 					col.Tooltip(it.Tooltip)
 				}
@@ -693,7 +697,7 @@ func neoBarChart(c *ui.Context, items []neoBarItem, maxVal float64, height float
 						Background(it.Color).
 						Border(2, pal.Border).
 						Shadow(2, 2, 0, 0, pal.Shadow)
-					ui.Text(c, it.Label).FontSize(10).Bold().TextColor(pal.Muted).NoWrap()
+					ui.Text(c, it.Label).FontSize(10).Bold().TextColor(pal.Muted).MaxLines(1).Ellipsis("")
 				})
 			}
 		})
