@@ -693,6 +693,8 @@ func TestListOwnerReposEndpointSelection(t *testing.T) {
 			fmt.Fprint(w, `{"login":"me"}`)
 		case r.URL.Path == "/users/someorg":
 			fmt.Fprint(w, `{"type":"Organization"}`)
+		case r.URL.Path == "/user/memberships/orgs/someorg":
+			fmt.Fprint(w, `{"state":"active"}`)
 		case r.URL.Path == "/users/other":
 			fmt.Fprint(w, `{"type":"User"}`)
 		default:

@@ -415,7 +415,37 @@ func (c *Client) doRaw(ctx context.Context, method, path string, payload any, he
 		if err := c.verifyWriteIdentity(ctx, method, displayPath, body); err != nil {
 			return 0, nil, nil, err
 		}
-		token := c.currentToken()
+		// The token sent must be the token the identity was verified
+		// against: a concurrent 401 in another request may have swapped
+		// the token after verification. Re-reading and comparing keeps
+		// the invariant; a mismatch forces re-verification, bounded so a
+		// pathological token-flapping setup cannot spin forever.
+		token := ""
+		if writeRequest(method, displayPath, body) && c.User != "" {
+			for verify := 0; verify < 3; verify++ {
+				token = c.currentToken()
+				c.identityMu.Lock()
+				bound := c.identityVerified && c.verifiedToken == token
+				c.identityMu.Unlock()
+				if bound {
+					break
+				}
+				c.identityMu.Lock()
+				c.identityVerified = false
+				c.identityMu.Unlock()
+				if _, err := c.VerifyIdentity(ctx); err != nil {
+					return 0, nil, nil, err
+				}
+			}
+			c.identityMu.Lock()
+			bound := c.identityVerified && c.verifiedToken == token
+			c.identityMu.Unlock()
+			if !bound {
+				return 0, nil, nil, fmt.Errorf("GitHub identity for the current token keeps changing; refusing to write")
+			}
+		} else {
+			token = c.currentToken()
+		}
 		var reader io.Reader
 		if payload != nil {
 			reader = bytes.NewReader(body)
@@ -877,7 +907,24 @@ func (c *Client) ownerReposPath(ctx context.Context, owner string) (string, bool
 		return "", false, fmt.Errorf("probe owner type of %q: %w", owner, err)
 	}
 	if payload.Type == "Organization" {
-		return fmt.Sprintf("/orgs/%s/repos?type=all&per_page=100", escaped), true, nil
+		// /orgs/{org}/repos only lists every visible private repository
+		// when the token owner is a member; outside collaborators may see
+		// just the repos they collaborate on, or a partial view, so the
+		// listing is authoritative for members only.
+		authoritative := false
+		var membership struct {
+			State string `json:"state"`
+		}
+		err := c.do(ctx, http.MethodGet, "/user/memberships/orgs/"+escaped, nil, &membership)
+		if err == nil {
+			authoritative = strings.EqualFold(membership.State, "active")
+		} else {
+			var apiErr *APIError
+			if !errors.As(err, &apiErr) || apiErr.Status != http.StatusNotFound {
+				return "", false, fmt.Errorf("probe org membership of %q: %w", owner, err)
+			}
+		}
+		return fmt.Sprintf("/orgs/%s/repos?type=all&per_page=100", escaped), authoritative, nil
 	}
 	// Another user's listing only contains their public repositories;
 	// private ones shared with the token cannot appear, so the result is

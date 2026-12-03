@@ -78,17 +78,34 @@ func credentialEnv(ctx context.Context, cache, dir string) []string {
 // resolve the same identity even if config.json is edited or unreadable
 // later; github.user is documented as requiring a restart.
 var githubUser string
+var githubUserSet bool
 
 // SetGitHubUser freezes the github.user value used for clone credentials.
 // It must be called once at startup after loading the configuration.
-func SetGitHubUser(user string) { githubUser = strings.TrimSpace(user) }
+func SetGitHubUser(user string) {
+	githubUser = strings.TrimSpace(user)
+	githubUserSet = true
+}
+
+// cloneUser returns the frozen user; when startup never froze one (its
+// first config read failed), it retries the read so a
+// transiently broken config.json does not split the git and API identities.
+func cloneUser() string {
+	if githubUserSet {
+		return githubUser
+	}
+	if cfg, err := store.LoadConfig(); err == nil {
+		return strings.TrimSpace(cfg.GitHub.User)
+	}
+	return ""
+}
 
 // resolveCloneToken mirrors the API client's token chain: with github.user
 // configured the token comes only from that gh account, otherwise GH_TOKEN,
 // GITHUB_TOKEN and the active gh account are tried in order. It is a
 // variable so tests can stub it.
 var resolveCloneToken = func(ctx context.Context) string {
-	if user := githubUser; user != "" {
+	if user := cloneUser(); user != "" {
 		cmd := exec.CommandContext(ctx, "gh", "auth", "token", "--hostname", "github.com", "--user", user)
 		proc.HideWindow(cmd)
 		if out, err := cmd.Output(); err == nil {
