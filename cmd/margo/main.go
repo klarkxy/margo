@@ -139,7 +139,10 @@ func runDoctor(args []string) int {
 	}
 	native := ""
 	if provider.Name == "magpie" {
-		if models, err := llm.ListMagpieModels(ctx, provider); err == nil {
+		models, err := llm.ListMagpieModels(ctx, provider)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "warning: could not list magpie models: %v\n", err)
+		} else {
 			for _, item := range models {
 				if item.ID == modelID {
 					native = llm.NativeProtocol(modelID, item.NativeEndpoints)

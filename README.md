@@ -82,7 +82,7 @@ Configure model providers in `os.UserConfigDir()/margo/config.json`. Margo suppo
 
 If no providers are explicitly configured, Margo also checks for a local `magpie` gateway on `127.0.0.1` (default port `3425`, or the `port` value read from magpie's settings). When detected, it uses the gateway key `magpie-margo` and lists gateway models via `margo models`.
 
-For magpie models that advertise `native_endpoints`, Margo chooses the protocol from those endpoints without running doctor; otherwise, if no doctor result is cached for a model, Margo runs protocol checks automatically before starting a review.
+A provider with `protocol` set in the configuration is used as-is without probing. Otherwise, for magpie models that advertise `native_endpoints`, Margo chooses the protocol from those endpoints without running doctor; otherwise, if no doctor result is cached for a model, Margo runs protocol checks automatically before starting a review.
 
 ## Review configuration
 

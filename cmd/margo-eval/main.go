@@ -116,6 +116,9 @@ func run(args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
+	for _, warning := range resolved.Warnings {
+		fmt.Fprintf(os.Stderr, "warning: %s\n", warning)
+	}
 	input, cleanup, err := source.Prepare(ctx, source.Options{RepoDir: repoDir, Base: evalCase.Base, Head: evalCase.Head})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)

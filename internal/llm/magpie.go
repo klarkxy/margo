@@ -68,8 +68,35 @@ type MagpieModel struct {
 	NativeEndpoints []string `json:"native_endpoints"`
 }
 
+var listModelsTimeout = 15 * time.Second
+var listModelsRetryBackoff = time.Second
+
 func ListMagpieModels(ctx context.Context, provider Provider) ([]MagpieModel, error) {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		if attempt > 0 {
+			timer := time.NewTimer(listModelsRetryBackoff)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, ctx.Err()
+			case <-timer.C:
+			}
+		}
+		models, err := listMagpieModelsOnce(ctx, provider)
+		if err == nil {
+			return models, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
+
+func listMagpieModelsOnce(ctx context.Context, provider Provider) ([]MagpieModel, error) {
+	ctx, cancel := context.WithTimeout(ctx, listModelsTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint(provider.BaseURL, "/v1/models"), nil)
 	if err != nil {

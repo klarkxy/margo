@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -227,5 +228,108 @@ func TestClientForModelExplicitProtocolKeepsMagpieContextWindow(t *testing.T) {
 	}
 	if got := postCalls.Load(); got != 0 {
 		t.Fatalf("doctor probes hit server %d times", got)
+	}
+}
+
+func TestClientForModelFailsWhenMagpieListUnavailable(t *testing.T) {
+	restore := store.SetCacheDirForTest(t.TempDir())
+	t.Cleanup(restore)
+	defer func() { listModelsRetryBackoff = time.Second }()
+	listModelsRetryBackoff = time.Millisecond
+	var postCalls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			postCalls.Add(1)
+		}
+		http.Error(w, "gateway broken", http.StatusInternalServerError)
+	}))
+	defer server.Close()
+	cfg := store.Config{Providers: []store.ProviderConfig{{Name: "magpie", BaseURL: server.URL}}}
+	_, err := ClientForModel(context.Background(), cfg, "magpie/devin/swe-2-1")
+	if err == nil {
+		t.Fatal("expected error when the magpie model list is unavailable")
+	}
+	if got := postCalls.Load(); got != 0 {
+		t.Fatalf("doctor probes hit server %d times despite the list failure", got)
+	}
+}
+
+func TestClientForModelWarnsWhenMagpieListUnavailableWithProtocol(t *testing.T) {
+	restore := store.SetCacheDirForTest(t.TempDir())
+	t.Cleanup(restore)
+	defer func() { listModelsRetryBackoff = time.Second }()
+	listModelsRetryBackoff = time.Millisecond
+	var postCalls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			postCalls.Add(1)
+		}
+		http.Error(w, "gateway broken", http.StatusInternalServerError)
+	}))
+	defer server.Close()
+	cfg := store.Config{Providers: []store.ProviderConfig{{Name: "magpie", Protocol: ProtocolOpenAIChat, BaseURL: server.URL}}}
+	resolved, err := ClientForModel(context.Background(), cfg, "magpie/devin/swe-2-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resolved.Protocol != ProtocolOpenAIChat {
+		t.Fatalf("protocol %q, want explicit %q", resolved.Protocol, ProtocolOpenAIChat)
+	}
+	if len(resolved.Warnings) == 0 {
+		t.Fatal("expected a warning about the unavailable model list")
+	}
+	if resolved.ContextWindow != 0 {
+		t.Fatalf("context window %d, want 0", resolved.ContextWindow)
+	}
+	if got := postCalls.Load(); got != 0 {
+		t.Fatalf("doctor probes hit server %d times", got)
+	}
+}
+
+func TestListMagpieModelsRetriesOnce(t *testing.T) {
+	defer func() { listModelsRetryBackoff = time.Second }()
+	listModelsRetryBackoff = time.Millisecond
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			http.Error(w, "transient", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"m","tool_call":true}]}`))
+	}))
+	defer server.Close()
+	models, err := ListMagpieModels(context.Background(), Provider{Name: "magpie", BaseURL: server.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(models) != 1 {
+		t.Fatalf("models %#v", models)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("/v1/models was called %d times, want 2", got)
+	}
+}
+
+func TestListMagpieModelsGivesUpAfterRetry(t *testing.T) {
+	defer func() {
+		listModelsTimeout = 15 * time.Second
+		listModelsRetryBackoff = time.Second
+	}()
+	listModelsTimeout = 50 * time.Millisecond
+	listModelsRetryBackoff = time.Millisecond
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		time.Sleep(300 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[]}`))
+	}))
+	defer server.Close()
+	if _, err := ListMagpieModels(context.Background(), Provider{Name: "magpie", BaseURL: server.URL}); err == nil {
+		t.Fatal("expected timeout error")
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("/v1/models was called %d times, want 2", got)
 	}
 }
