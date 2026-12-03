@@ -452,3 +452,22 @@ func TestListModelsAttemptTimeoutRespectsCallerBudget(t *testing.T) {
 		t.Fatalf("want listModelsTimeoutError, got %T %v", err, err)
 	}
 }
+
+func TestListModelsAttemptCapAppliesDespiteGenerousCallerDeadline(t *testing.T) {
+	defer func() { listModelsAttemptCap = 2 * time.Minute }()
+	listModelsAttemptCap = 100 * time.Millisecond
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-release
+	}))
+	defer server.Close()
+	defer close(release)
+	// The caller's budget is generous, but the attempt must still be cut at
+	// the cap; a regression to "use the full caller budget" hangs here.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_, err := listMagpieModelsOnce(ctx, Provider{BaseURL: server.URL, APIKey: "k"})
+	if _, ok := err.(listModelsTimeoutError); !ok {
+		t.Fatalf("want listModelsTimeoutError despite generous caller deadline, got %T %v", err, err)
+	}
+}
