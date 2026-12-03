@@ -199,7 +199,7 @@ magpie 自动接入：
 - 检测到后，自动添加名为 `magpie` 的供应商，Key 用 `magpie-margo`，调用量记在 `margo` 名下；`User-Agent: Margo/<版本>`。
 - magpie 支持这三种协议，并能互相转换，但不同供应商在转换链路上的表现不一样（见下方实测）。Margo 按模型选择协议：magpie 模型优先按 `GET /v1/models` 返回的 `native_endpoints` 选择，Anthropic 系列有 `/v1/messages` 时用 `anthropic`，否则依次选择 `openai-responses`、`anthropic`、`openai-chat`；命中后不跑 doctor。没有该字段（如路由组）或非 magpie 供应商时按 doctor 结果选择。猜测规则是 id 含 `claude` 或 `minimax` 时用 `anthropic`，其余用 `openai-responses`；用户也可以按模型手动指定。
 
-`margo doctor [模型]`：对每个协议发送少量廉价请求，检查三件事，结果缓存在状态目录，模型或供应商变化时重新检测：
+`margo doctor [模型]`：对每个协议发送少量廉价请求，检查三件事，结果缓存在状态目录，模型或供应商变化时重新检测。若所有协议都是零分（三项检查全部失败），说明大概率是网关本身不可达，什么都没探测到，这些结果不写入缓存，以便网关恢复后自动重测：
 
 1. system 是否送达：在 system 中放一个随机串，要求模型原样复述。
 2. 流式工具调用是否完整：要求调用一个回显工具，校验参数能拼接成合法 JSON。
@@ -603,6 +603,8 @@ margo-tray                     托盘与原生 UI（第四阶段），单独的�
 }
 ```
 
+`concurrency` 只限制按文件分组流水线的组间并发；先调研、再分叉审查的方向审查始终全部并行。
+
 `people` 按 PR 作者的 GitHub 登录名匹配（大小写不敏感），只在 PR 审查中生效。`watch` 与 `logs` 各字段见第 11 节；除 `labels` 示例外，表中的值就是默认值。示例中的 `labels` 是 DS-Bot 仓库使用的取值；不写 `labels` 或字段全为空时不同步标签。
 
 选择规则：`model` 依次取 `--model`、`repos[]` 条目的 `model`、`people[]` 中 PR 作者条目的 `model`、顶层 `model`，仓库级与人员级都有时仓库级优先；`effort` 依次取 `--effort`、`repos[]` 条目的 `effort`、`people[]` 条目的 `effort`、`models[model].effort`、顶层 `effort`；`idle_timeout` 依次取 `models[model].idle_timeout`、顶层 `idle_timeout`、默认 2 分钟；`timeout` 依次取 `--timeout`、顶层 `timeout`、默认无上限。`models` 的键使用最终选中模型的写法，无论它来自 flag、仓库条目还是顶层配置。运行前 stderr 打印 `model: <id> (<source>)`，source 是 `flag`、`repo <name-or-path>`、`person <login>` 或 `config`。服务执行任务时在任务开始的那一刻按同一规则解析，并把结果记进任务记录。
@@ -675,8 +677,7 @@ margo serve（服务）─────────┘        ▲
 
 ### 11.4 轮询
 
-- `watch.owners` 中的每个 owner 在服务启动时和之后最多每小时发现一次：`GET /users/{owner}/repos?type=owner&per_page=100`，按 `Link` 翻页；跳过 fork、archived、disabled 仓库。发现失败只按同类错误记一次日志，并继续用上次成功的列表。有效 watch 集合是显式 `repos[]`（`watch=true`）与发现仓库的并集，大小写不敏感去重，显式条目的 path/model/effort 优先。
-- 每隔 `interval`，对有效 watch 集合中的每个仓库请求 `GET /repos/{o}/{r}/pulls?state=open&per_page=100`，按 `Link` 翻页，每页带 `If-None-Match`；返回 304 时不计入速率限制。遵守 `X-RateLimit-Remaining`、`X-RateLimit-Reset` 与 `Retry-After`，在剩余配额接近零时推迟到重置时间。每轮开始前重新读取 `config.json`（按修改时间判断）。
+- 每隔 `interval`，对每个 `watch` 为真的仓库请求 `GET /repos/{o}/{r}/pulls?state=open&per_page=100`，按 `Link` 翻页，每页带 `If-None-Match`；返回 304 时不计入速率限制。遵守 `X-RateLimit-Remaining`、`X-RateLimit-Reset` 与 `Retry-After`，在剩余配额接近零时推迟到重置时间。每轮开始前重新读取 `config.json`（按修改时间判断）。
 - 启动时用 `GET /user` 取当前用户的登录名，供 `who` 判断使用。
 - `who`：`mine`（作者是自己）、`requested`（自己在 `requested_reviewers` 中）、`all`。**PR 一旦符合条件，就设 `tracked = 1`，一直跟踪到关闭**：用户的 token 发布 review 后，GitHub 会把用户从 `requested_reviewers` 中移除，不这样做的话之后的 push 就检测不到了。
 - 草稿状态的 PR 跳过。`author_association` 不在 `authors` 列表中的 PR 不自动入队（`eligible = 0`），只在托盘中列出，由人手动触发。

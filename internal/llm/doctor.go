@@ -225,8 +225,17 @@ func Doctor(ctx context.Context, provider Provider, model string) ([]store.Docto
 		results = append(results, r)
 	}
 	if changed {
-		if err := store.SaveDoctorState(state); err != nil {
-			return results, "", err
+		anySuccess := false
+		for _, r := range results {
+			if doctorScore(r) > 0 {
+				anySuccess = true
+				break
+			}
+		}
+		if anySuccess {
+			if err := store.SaveDoctorState(state); err != nil {
+				return results, "", err
+			}
 		}
 	}
 	return results, chooseProtocol(model, results), nil

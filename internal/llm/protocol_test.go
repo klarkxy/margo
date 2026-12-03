@@ -199,3 +199,33 @@ func TestClientForModelKeepsExplicitProtocol(t *testing.T) {
 		t.Fatalf("probes hit server %d times", got)
 	}
 }
+
+func TestClientForModelExplicitProtocolKeepsMagpieContextWindow(t *testing.T) {
+	restore := store.SetCacheDirForTest(t.TempDir())
+	t.Cleanup(restore)
+	var postCalls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			postCalls.Add(1)
+			http.Error(w, "unexpected doctor probe", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"klarkxy/grok-4.6","tool_call":true,"context_window":500000,"native_endpoints":["/v1/responses"]}]}`))
+	}))
+	defer server.Close()
+	cfg := store.Config{Providers: []store.ProviderConfig{{Name: "magpie", Protocol: ProtocolOpenAIChat, BaseURL: server.URL}}}
+	resolved, err := ClientForModel(context.Background(), cfg, "magpie/klarkxy/grok-4.6")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resolved.Protocol != ProtocolOpenAIChat {
+		t.Fatalf("protocol %q, want explicit %q", resolved.Protocol, ProtocolOpenAIChat)
+	}
+	if resolved.ContextWindow != 500000 {
+		t.Fatalf("context window %d", resolved.ContextWindow)
+	}
+	if got := postCalls.Load(); got != 0 {
+		t.Fatalf("doctor probes hit server %d times", got)
+	}
+}

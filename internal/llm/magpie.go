@@ -69,6 +69,8 @@ type MagpieModel struct {
 }
 
 func ListMagpieModels(ctx context.Context, provider Provider) ([]MagpieModel, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint(provider.BaseURL, "/v1/models"), nil)
 	if err != nil {
 		return nil, err
