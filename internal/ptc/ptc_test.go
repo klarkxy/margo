@@ -537,6 +537,132 @@ emit(out)
 	}
 }
 
+func TestSelfReferentialListIsReportedAsAnError(t *testing.T) {
+	grep := &fakeTool{name: "grep", schema: grepSchema, out: "hit"}
+	tool := New([]agent.Tool{grep}, Options{})
+
+	code := `
+items = []
+items.append(items)
+emit(grep({"pattern": "x", "glob": items}))
+`
+	got := call(t, context.Background(), tool, code)
+	if !strings.HasPrefix(got, "error: ") {
+		t.Fatalf("result = %q, want an error result", got)
+	}
+	if !strings.Contains(got, "cycle") {
+		t.Fatalf("result = %q, want it to report the cycle", got)
+	}
+	if grep.calls() != 0 {
+		t.Fatalf("calls = %d, want 0", grep.calls())
+	}
+}
+
+func TestSelfReferentialDictIsReportedAsAnError(t *testing.T) {
+	grep := &fakeTool{name: "grep", schema: grepSchema, out: "hit"}
+	tool := New([]agent.Tool{grep}, Options{})
+
+	code := `
+args = {}
+args["self"] = args
+emit(grep({"pattern": "x", "glob": args}))
+`
+	got := call(t, context.Background(), tool, code)
+	if !strings.HasPrefix(got, "error: ") {
+		t.Fatalf("result = %q, want an error result", got)
+	}
+	if !strings.Contains(got, "cycle") {
+		t.Fatalf("result = %q, want it to report the cycle", got)
+	}
+	if grep.calls() != 0 {
+		t.Fatalf("calls = %d, want 0", grep.calls())
+	}
+}
+
+func TestDeeplyNestedListIsReportedAsAnError(t *testing.T) {
+	grep := &fakeTool{name: "grep", schema: grepSchema, out: "hit"}
+	tool := New([]agent.Tool{grep}, Options{})
+
+	code := `
+deep = []
+for i in range(100):
+    deep = [deep]
+emit(grep({"pattern": "x", "glob": deep}))
+`
+	got := call(t, context.Background(), tool, code)
+	if !strings.HasPrefix(got, "error: ") {
+		t.Fatalf("result = %q, want an error result", got)
+	}
+	if !strings.Contains(got, "nests deeper than") {
+		t.Fatalf("result = %q, want it to report the nesting depth", got)
+	}
+	if grep.calls() != 0 {
+		t.Fatalf("calls = %d, want 0", grep.calls())
+	}
+}
+
+func TestResultCapBoundsTheAccumulatedOutput(t *testing.T) {
+	tool := New(nil, Options{ResultCap: 100})
+
+	code := `
+for i in range(500):
+    emit("x" * 1000)
+`
+	got := call(t, context.Background(), tool, code)
+	if len(got) > 200 {
+		t.Fatalf("result length = %d, want the result bounded by the cap", len(got))
+	}
+	if !strings.Contains(got, "truncated") {
+		t.Fatalf("result = %q, want it to say it was truncated", got)
+	}
+}
+
+func TestInnerOutputCapCutsOnALineBoundary(t *testing.T) {
+	body := "Found 3 matches in 1 files (showing 3, offset 0)\n" +
+		"a.go:1:hit\nb.go:2:hit\nc.go:3:hit\n" +
+		"Showing matches 1-3 of 9. Use offset=3 to continue.\n"
+	long := &fakeTool{name: "grep", schema: grepSchema, out: body}
+	tool := New([]agent.Tool{long}, Options{InnerOutputCap: 60})
+
+	got := call(t, context.Background(), tool, `emit(grep({"pattern": "x"}))`)
+	kept, _, found := strings.Cut(got, "\n[output truncated")
+	if !found {
+		t.Fatalf("result = %q, want a truncation note", got)
+	}
+	if !strings.HasPrefix(body, kept) {
+		t.Fatalf("kept text = %q, want a prefix of the tool output", kept)
+	}
+	if strings.Contains(kept, "b.go:2:hit") {
+		t.Fatalf("kept text = %q, want the cut on a line boundary", kept)
+	}
+	if strings.Contains(got, "Use offset=") {
+		t.Fatalf("result = %q, want the continuation footer to be gone", got)
+	}
+	if !strings.Contains(got, "continuation hint") {
+		t.Fatalf("result = %q, want it to mention the continuation hint", got)
+	}
+}
+
+func TestResultCapCountsCharacters(t *testing.T) {
+	tool := New(nil, Options{ResultCap: 10})
+	code := `emit("` + strings.Repeat("\u00e9", 11) + `")`
+	got := call(t, context.Background(), tool, code)
+	want := strings.Repeat("\u00e9", 10) + "\n[output truncated to 10 chars]"
+	if got != want {
+		t.Fatalf("result = %q, want %q", got, want)
+	}
+}
+
+func TestInnerOutputCapCountsCharacters(t *testing.T) {
+	long := &fakeTool{name: "grep", schema: grepSchema, out: strings.Repeat("\u00e9", 100)}
+	tool := New([]agent.Tool{long}, Options{InnerOutputCap: 20})
+	got := call(t, context.Background(), tool, `emit(grep({"pattern": "x"}))`)
+	want := strings.Repeat("\u00e9", 20) + "\n[output truncated to 20 chars]"
+	if got != want {
+		t.Fatalf("result = %q, want %q", got, want)
+	}
+}
+
 var errFake = errFakeType{}
 
 type errFakeType struct{}

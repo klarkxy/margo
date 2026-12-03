@@ -19,13 +19,20 @@ import (
 	"github.com/klarkxy/margo/internal/agent"
 )
 
+// maxEncodeDepth is the deepest nesting the argument encoder accepts. A
+// deeper value is an error, so the encoder cannot run out of stack.
+const maxEncodeDepth = 64
+
 // run holds the state of one script execution.
 type run struct {
 	tool   *scriptTool
 	ctx    context.Context
 	thread *starlark.Thread
 	logger agent.Logger
-	chunks []string
+	buf    strings.Builder
+	kept   int
+	chunks int
+	cut    bool
 	calls  int
 	errMsg string
 }
@@ -37,8 +44,8 @@ func (r *run) exec(code string) (result string) {
 		if rec := recover(); rec != nil {
 			r.errMsg = fmt.Sprintf("panic: %v", rec)
 			parts := []string{"script error: " + r.errMsg}
-			if len(r.chunks) > 0 {
-				parts = append(parts, strings.Join(r.chunks, "\n"))
+			if r.chunks > 0 {
+				parts = append(parts, r.resultText())
 			}
 			result = truncate(strings.Join(parts, "\n"), r.tool.opts.ResultCap)
 		}
@@ -51,7 +58,7 @@ func (r *run) exec(code string) (result string) {
 	thread := &starlark.Thread{
 		Name: ToolName,
 		Print: func(_ *starlark.Thread, msg string) {
-			r.chunks = append(r.chunks, msg)
+			r.addChunk(msg)
 		},
 	}
 	thread.SetMaxExecutionSteps(r.tool.opts.MaxSteps)
@@ -160,7 +167,7 @@ func (r *run) emitBuiltin() *starlark.Builtin {
 		if err := starlark.UnpackArgs(b.Name(), args, kwargs, "text", &text); err != nil {
 			return nil, err
 		}
-		r.chunks = append(r.chunks, text)
+		r.addChunk(text)
 		return starlark.None, nil
 	})
 }
@@ -191,7 +198,7 @@ func (r *run) invoke(tool agent.Tool, dict *starlark.Dict) (string, error) {
 			text += "\n" + out
 		}
 	}
-	text = truncate(text, r.tool.opts.InnerOutputCap)
+	text = cutInner(text, r.tool.opts.InnerOutputCap)
 	r.logCall(tool.Name(), string(args), text, errMsg)
 	return text, nil
 }
@@ -269,6 +276,17 @@ func (r *run) encodeArgs(tool agent.Tool, dict *starlark.Dict) (json.RawMessage,
 
 // encodeValue converts a Starlark value to JSON.
 func encodeValue(value starlark.Value) ([]byte, error) {
+	return encodeValueAt(value, 0, map[starlark.Value]bool{})
+}
+
+// encodeValueAt encodes one value. The path holds the containers that are
+// being encoded, so a value that contains itself is caught, and the depth
+// keeps the recursion bounded. Both are reported as errors, so a
+// self-referential value never overflows the stack.
+func encodeValueAt(value starlark.Value, depth int, path map[starlark.Value]bool) ([]byte, error) {
+	if depth > maxEncodeDepth {
+		return nil, fmt.Errorf("value nests deeper than %d levels", maxEncodeDepth)
+	}
 	switch v := value.(type) {
 	case starlark.NoneType:
 		return []byte("null"), nil
@@ -288,10 +306,20 @@ func encodeValue(value starlark.Value) ([]byte, error) {
 		}
 		return json.Marshal(f)
 	case *starlark.List:
-		return encodeList(v.Elements())
+		if path[v] {
+			return nil, errors.New("value contains a cycle")
+		}
+		path[v] = true
+		defer delete(path, v)
+		return encodeList(v.Elements(), depth, path)
 	case starlark.Tuple:
-		return encodeList(slices.Values(v))
+		return encodeList(slices.Values(v), depth, path)
 	case *starlark.Dict:
+		if path[v] {
+			return nil, errors.New("value contains a cycle")
+		}
+		path[v] = true
+		defer delete(path, v)
 		var b strings.Builder
 		b.WriteByte('{')
 		for i, item := range v.Items() {
@@ -299,7 +327,7 @@ func encodeValue(value starlark.Value) ([]byte, error) {
 			if !ok {
 				return nil, errors.New("object names must be strings")
 			}
-			encoded, err := encodeValue(item[1])
+			encoded, err := encodeValueAt(item[1], depth+1, path)
 			if err != nil {
 				return nil, err
 			}
@@ -322,7 +350,7 @@ func encodeValue(value starlark.Value) ([]byte, error) {
 }
 
 // encodeList converts a list of Starlark values to a JSON array.
-func encodeList(items iter.Seq[starlark.Value]) ([]byte, error) {
+func encodeList(items iter.Seq[starlark.Value], depth int, path map[starlark.Value]bool) ([]byte, error) {
 	var b strings.Builder
 	b.WriteByte('[')
 	first := true
@@ -331,7 +359,7 @@ func encodeList(items iter.Seq[starlark.Value]) ([]byte, error) {
 			b.WriteByte(',')
 		}
 		first = false
-		encoded, err := encodeValue(item)
+		encoded, err := encodeValueAt(item, depth+1, path)
 		if err != nil {
 			return nil, err
 		}
@@ -343,10 +371,10 @@ func encodeList(items iter.Seq[starlark.Value]) ([]byte, error) {
 
 // success returns the result of a script that ran to the end.
 func (r *run) success() string {
-	if len(r.chunks) == 0 {
+	if r.chunks == 0 {
 		return "(script emitted nothing; call emit(text) to return text)"
 	}
-	return truncate(strings.Join(r.chunks, "\n"), r.tool.opts.ResultCap)
+	return r.resultText()
 }
 
 // failure returns the result of a script that failed.
@@ -356,10 +384,53 @@ func (r *run) failure(err error) string {
 	if trace := backtrace(err); trace != "" {
 		parts = append(parts, trace)
 	}
-	if len(r.chunks) > 0 {
-		parts = append(parts, strings.Join(r.chunks, "\n"))
+	head := strings.Join(parts, "\n")
+	if r.chunks == 0 {
+		return truncate(head, r.tool.opts.ResultCap)
 	}
-	return truncate(strings.Join(parts, "\n"), r.tool.opts.ResultCap)
+	return truncate(head+"\n"+r.resultText(), r.tool.opts.ResultCap)
+}
+
+// addChunk appends one chunk of script output to the result. The buffer
+// never grows past the result cap, so a script that emits a lot of text
+// stays inside the memory budget; the cut is remembered and reported with
+// the result.
+func (r *run) addChunk(text string) {
+	limit := r.tool.opts.ResultCap
+	if limit <= 0 {
+		limit = defaultResultCap
+	}
+	r.chunks++
+	if r.cut {
+		return
+	}
+	room := limit - r.kept
+	if r.chunks > 1 {
+		room-- // the separator between two chunks
+	}
+	if room < 0 {
+		room = 0
+	}
+	kept := cutRunes(text, room)
+	if r.chunks > 1 && r.kept < limit {
+		r.buf.WriteByte('\n')
+		r.kept++
+	}
+	r.buf.WriteString(kept)
+	r.kept += utf8.RuneCountInString(kept)
+	if len(kept) < len(text) {
+		r.cut = true
+	}
+}
+
+// resultText returns the accumulated output, with the note that says the
+// result was cut when content was dropped.
+func (r *run) resultText() string {
+	text := r.buf.String()
+	if r.cut {
+		text += fmt.Sprintf("\n[output truncated to %d chars]", r.kept)
+	}
+	return text
 }
 
 // backtrace renders the Starlark call stack of a failed script.
@@ -379,16 +450,58 @@ func backtrace(err error) string {
 	return b.String()
 }
 
-// truncate cuts text to the limit and marks the cut.
+// truncate cuts text to the limit and marks the cut. The limit counts
+// characters, so multi-byte text keeps the number of characters that was
+// asked for.
 func truncate(text string, limit int) string {
-	if limit <= 0 || len(text) <= limit {
+	if limit <= 0 || utf8.RuneCountInString(text) <= limit {
 		return text
 	}
-	end := limit
-	for end > 0 && !utf8.ValidString(text[:end]) {
-		end--
+	return cutRunes(text, limit) + fmt.Sprintf("\n[output truncated to %d chars]", limit)
+}
+
+// cutInner cuts a tool result to the cap. The cut lands on a line boundary,
+// so no line is half shown, and the note says the visible text is a prefix,
+// because the tool's own continuation hint may be gone and the header may
+// count more content than is shown.
+func cutInner(text string, limit int) string {
+	if limit <= 0 || utf8.RuneCountInString(text) <= limit {
+		return text
 	}
-	return text[:end] + fmt.Sprintf("\n[output truncated to %d chars]", end)
+	cut := cutRunes(text, limit)
+	if idx := strings.LastIndexByte(cut, '\n'); idx >= 0 {
+		cut = cut[:idx]
+	}
+	note := fmt.Sprintf("[output truncated to %d chars]", utf8.RuneCountInString(cut))
+	if describesMore(text) {
+		note += "\n[the visible text is a prefix of the tool output: the tool's own continuation hint may have been removed, and any count in the header above describes more content than is shown here]"
+	}
+	return cut + "\n" + note
+}
+
+// describesMore reports whether a tool output counts its content or offers a
+// continuation, which means the visible text is only a part of it.
+func describesMore(text string) bool {
+	lower := strings.ToLower(text)
+	return strings.Contains(lower, "showing ") ||
+		strings.Contains(lower, "to continue") ||
+		strings.Contains(lower, "use offset=") ||
+		strings.Contains(lower, "use start_line=")
+}
+
+// cutRunes returns the first n characters of text.
+func cutRunes(text string, n int) string {
+	if n <= 0 {
+		return ""
+	}
+	count := 0
+	for i := range text {
+		if count == n {
+			return text[:i]
+		}
+		count++
+	}
+	return text
 }
 
 // boundPayload cuts a logged payload to the log cap.
