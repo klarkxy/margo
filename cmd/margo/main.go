@@ -137,12 +137,36 @@ func runDoctor(args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
+	native := ""
+	if provider.Name == "magpie" {
+		models, err := llm.ListMagpieModels(ctx, provider)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "warning: could not list magpie models: %v\n", err)
+		} else {
+			for _, item := range models {
+				if item.ID == modelID {
+					native = llm.NativeProtocol(modelID, item.NativeEndpoints)
+					break
+				}
+			}
+		}
+	}
 	results, selected, err := llm.Doctor(ctx, provider, modelID)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	fmt.Printf("model: %s\nprovider: %s\nselected protocol: %s\n", modelID, provider.Name, selected)
+	effective, source := selected, "doctor probing"
+	if native != "" {
+		effective, source = native, "magpie native_endpoints"
+	}
+	if provider.Protocol != "" {
+		effective, source = provider.Protocol, "configured protocol"
+	}
+	fmt.Printf("model: %s\nprovider: %s\nselected protocol: %s (%s)\n", modelID, provider.Name, effective, source)
+	if effective != selected {
+		fmt.Printf("doctor probing would choose: %s\n", selected)
+	}
 	for _, r := range results {
 		fmt.Printf("%s: system=%v tools=%v cache=%v", r.Protocol, r.SystemOK, r.ToolsOK, r.CacheOK)
 		if r.Error != "" {

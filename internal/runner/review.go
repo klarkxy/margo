@@ -42,10 +42,18 @@ func writerOrDiscard(w io.Writer) io.Writer {
 }
 
 func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, input *source.ReviewInput) (review.Result, error) {
+	if opts.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, opts.Timeout)
+		defer cancel()
+	}
 	fmt.Fprintf(writerOrDiscard(opts.Stderr), "model: %s (%s)\n", opts.Model, opts.ModelSource)
 	resolved, err := llm.ClientForModel(ctx, cfg, opts.Model)
 	if err != nil {
 		return review.Result{}, err
+	}
+	for _, warning := range resolved.Warnings {
+		fmt.Fprintf(writerOrDiscard(opts.Stderr), "warning: %s\n", warning)
 	}
 	return review.Run(ctx, review.Options{
 		Input:         input,

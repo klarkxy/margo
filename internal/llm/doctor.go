@@ -160,26 +160,51 @@ func cachePrefix() string {
 	return b.String()
 }
 
+func protocolPreference(model string) []string {
+	candidates := []string{GuessProtocol(model), ProtocolOpenAIResponses, ProtocolAnthropic, ProtocolOpenAIChat}
+	out := make([]string, 0, len(candidates))
+	seen := map[string]bool{}
+	for _, protocol := range candidates {
+		if !seen[protocol] {
+			seen[protocol] = true
+			out = append(out, protocol)
+		}
+	}
+	return out
+}
+
+func doctorScore(r store.DoctorResult) int {
+	score := 0
+	if r.ToolsOK {
+		score += 4
+	}
+	if r.SystemOK {
+		score += 2
+	}
+	if r.CacheOK {
+		score += 1
+	}
+	return score
+}
+
 func chooseProtocol(model string, results []store.DoctorResult) string {
-	passed := map[string]bool{}
-	for _, r := range results {
-		if r.SystemOK && r.ToolsOK && r.CacheOK {
-			passed[r.Protocol] = true
+	best := ""
+	bestScore := -1
+	for _, protocol := range protocolPreference(model) {
+		for _, r := range results {
+			if r.Protocol != protocol {
+				continue
+			}
+			if score := doctorScore(r); score > bestScore {
+				bestScore = score
+				best = protocol
+			}
 		}
 	}
-	native := GuessProtocol(model)
-	if passed[native] {
-		return native
+	if best == "" {
+		return GuessProtocol(model)
 	}
-	if passed[ProtocolOpenAIChat] {
-		return ProtocolOpenAIChat
-	}
-	for _, protocol := range []string{ProtocolAnthropic, ProtocolOpenAIResponses} {
-		if passed[protocol] {
-			return protocol
-		}
-	}
-	return native
+	return best
 }
 
 func Doctor(ctx context.Context, provider Provider, model string) ([]store.DoctorResult, string, error) {
@@ -200,8 +225,17 @@ func Doctor(ctx context.Context, provider Provider, model string) ([]store.Docto
 		results = append(results, r)
 	}
 	if changed {
-		if err := store.SaveDoctorState(state); err != nil {
-			return results, "", err
+		anySuccess := false
+		for _, r := range results {
+			if doctorScore(r) > 0 {
+				anySuccess = true
+				break
+			}
+		}
+		if anySuccess {
+			if err := store.SaveDoctorState(state); err != nil {
+				return results, "", err
+			}
 		}
 	}
 	return results, chooseProtocol(model, results), nil

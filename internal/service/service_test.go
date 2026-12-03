@@ -250,10 +250,9 @@ func TestWorkerPriorityLimitsTimeoutAndRetries(t *testing.T) {
 	if err := f.svc.WorkOnce(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, func() bool { return calls.Load() == 1 })
-	job, _ := f.db.GetJob(queued)
-	if job.Status != store.JobStatusDone {
-		t.Fatalf("priority job %#v", job)
+	waitFor(t, func() bool { j, _ := f.db.GetJob(queued); return j.Status == store.JobStatusDone })
+	if calls.Load() != 1 {
+		t.Fatalf("review calls %d, want 1", calls.Load())
 	}
 	watchJob, _ := f.db.GetJob(watch)
 	if watchJob.Status != store.JobStatusQueued {
@@ -284,7 +283,7 @@ func TestWorkerPriorityLimitsTimeoutAndRetries(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, func() bool { j, _ := f.db.GetJob(id); return j.Status == store.JobStatusError })
-	job, _ = f.db.GetJob(id)
+	job, _ := f.db.GetJob(id)
 	if job.Attempts != 0 || len(job.Error) < 10 || job.Error[:3] != "job" {
 		t.Fatalf("timeout job %#v", job)
 	}
