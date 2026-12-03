@@ -275,31 +275,81 @@ func SurveyTask(language string) string {
 	return render(template("task-survey.md"), map[string]string{"LANGUAGE": languageName(language)})
 }
 
-func PlanTask(language string) string {
-	return render(template("task-plan.md"), map[string]string{"LANGUAGE": languageName(language)})
+func PlanTask(input *source.ReviewInput, language string) string {
+	return render(template("task-plan.md"), map[string]string{
+		"LANGUAGE":     languageName(language),
+		"CHANGE_SCALE": changeScale(input),
+	})
 }
 
-func directionList(directions []Direction) string {
-	var lines []string
-	for i, d := range directions {
-		lines = append(lines, fmt.Sprintf("%d. %s: %s", i+1, d.Name, d.Focus))
-		for _, q := range d.Questions {
-			lines = append(lines, "   - "+q)
+// changeScale describes the size of the change under review, so the planner can
+// size the number of directions against it.
+func changeScale(input *source.ReviewInput) string {
+	files, added, deleted := 0, 0, 0
+	if input != nil && input.Diff != nil {
+		for _, f := range input.Diff.Reviewed() {
+			files++
+			added += f.Added
+			deleted += f.Deleted
 		}
 	}
-	return strings.Join(lines, "\n")
+	return fmt.Sprintf("%d %s changed, %d %s added, %d %s deleted", files, plural(files, "file"), added, plural(added, "line"), deleted, plural(deleted, "line"))
 }
 
+func plural(n int, word string) string {
+	if n == 1 {
+		return word
+	}
+	return word + "s"
+}
+
+// DirectionTask gives one reviewer its own direction in full and only the
+// titles of the other directions.
 func DirectionTask(directions []Direction, index int, language string) string {
 	d := directions[index-1]
-	return render(template("task-direction.md"), map[string]string{
-		"DIRECTION_INDEX": fmt.Sprint(index),
-		"DIRECTION_COUNT": fmt.Sprint(len(directions)),
-		"DIRECTION_NAME":  d.Name,
-		"DIRECTIONS":      directionList(directions),
-		"FINDINGS_FORMAT": strings.TrimSpace(template("format-findings.md")),
-		"LANGUAGE":        languageName(language),
+	task := render(template("task-direction.md"), map[string]string{
+		"DIRECTION_INDEX":     fmt.Sprint(index),
+		"DIRECTION_COUNT":     fmt.Sprint(len(directions)),
+		"DIRECTION_NAME":      d.Name,
+		"DIRECTION_FOCUS":     d.Focus,
+		"DIRECTION_QUESTIONS": directionQuestions(d),
+		"OTHER_DIRECTIONS":    otherDirections(directions, index),
+		"FINDINGS_FORMAT":     strings.TrimSpace(template("format-findings.md")),
+		"LANGUAGE":            languageName(language),
 	})
+	return collapseBlankLines(task)
+}
+
+func directionQuestions(d Direction) string {
+	if len(d.Questions) == 0 {
+		return ""
+	}
+	lines := make([]string, 0, len(d.Questions))
+	for _, q := range d.Questions {
+		lines = append(lines, "- "+q)
+	}
+	return "Questions to answer:\n" + strings.Join(lines, "\n")
+}
+
+func otherDirections(directions []Direction, index int) string {
+	var lines []string
+	for i, d := range directions {
+		if i+1 == index {
+			continue
+		}
+		lines = append(lines, fmt.Sprintf("%d. Other direction: %s", i+1, d.Name))
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	return "Other directions, each handled by another reviewer:\n\n" + strings.Join(lines, "\n")
+}
+
+func collapseBlankLines(text string) string {
+	for strings.Contains(text, "\n\n\n") {
+		text = strings.ReplaceAll(text, "\n\n\n", "\n\n")
+	}
+	return text
 }
 
 func manifest(set *diff.Set) string {
