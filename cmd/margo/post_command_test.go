@@ -164,13 +164,16 @@ func TestPostCommandPrintsAndReturnsWarnings(t *testing.T) {
 	}))
 	defer server.Close()
 	oldNewClient := newGitHubClient
-	newGitHubClient = func(context.Context) (*gh.Client, error) {
+	var clientUsers []string
+	newGitHubClient = func(_ context.Context, user string) (*gh.Client, error) {
+		clientUsers = append(clientUsers, user)
 		return &gh.Client{BaseURL: server.URL, HTTP: server.Client()}, nil
 	}
 	defer func() { newGitHubClient = oldNewClient }()
 	restoreConfig := store.SetConfigDirForTest(t.TempDir())
 	defer restoreConfig()
 	cfg := store.DefaultConfig()
+	cfg.GitHub.User = "margorita114514"
 	cfg.Labels.Reviewer = "reviewed-by/other"
 	if err := store.SaveConfig(cfg); err != nil {
 		t.Fatal(err)
@@ -216,5 +219,8 @@ func TestPostCommandPrintsAndReturnsWarnings(t *testing.T) {
 				t.Fatalf("json stdout %q", stdout.String())
 			}
 		}()
+	}
+	if len(clientUsers) != 2 || clientUsers[0] != "margorita114514" || clientUsers[1] != "margorita114514" {
+		t.Fatalf("client users %v", clientUsers)
 	}
 }

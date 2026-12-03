@@ -26,11 +26,22 @@ type Client struct {
 	Token     string
 	HTTP      *http.Client
 	TokenFunc func(ctx context.Context) (string, error)
+	User      string
+
+	identityMu       sync.Mutex
+	verifiedLogin    string
+	verifiedToken    string
+	identityVerified bool
 
 	mu            sync.Mutex
 	rateRemaining int
 	rateReset     time.Time
 	rateOK        bool
+
+	affiliatedMu sync.Mutex
+	affiliated   []Repo
+	affiliatedAt time.Time
+	affiliatedTk string
 }
 
 type APIError struct {
@@ -102,19 +113,118 @@ func resolveToken(ctx context.Context) (string, error) {
 	return token, nil
 }
 
-func NewClient(ctx context.Context) (*Client, error) {
-	token, err := resolveToken(ctx)
+var ghAuthToken = func(ctx context.Context, user string) (string, error) {
+	cmd := exec.CommandContext(ctx, "gh", "auth", "token", "--hostname", "github.com", "--user", user)
+	proc.HideWindow(cmd)
+	out, err := cmd.Output()
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+func resolveTokenForUser(ctx context.Context, user string) (string, error) {
+	token, err := ghAuthToken(ctx, user)
+	if err != nil || token == "" {
+		return "", fmt.Errorf("no GitHub token for gh user %q; run gh auth login for that account", user)
+	}
+	return token, nil
+}
+
+// noRedirectClient refuses to follow redirects: GitHub answers requests
+// for renamed users, organizations and repositories with a 301 to the new
+// name, and silently following it would return data about a different
+// resource than the one asked for. Discovery would then filter the renamed
+// owner's listing down to empty and treat still-existing repositories as
+// vanished. Failing the request is safe: discovery keeps the previous
+// snapshot until the configured owner name is updated.
+var noRedirectClient = &http.Client{
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
+
+func NewClientFor(ctx context.Context, user string) (*Client, error) {
+	user = strings.TrimSpace(user)
+	resolve := resolveToken
+	if user != "" {
+		resolve = func(ctx context.Context) (string, error) { return resolveTokenForUser(ctx, user) }
+	}
+	token, err := resolve(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return &Client{BaseURL: "https://api.github.com", Token: token, HTTP: http.DefaultClient, TokenFunc: resolveToken}, nil
+	return &Client{BaseURL: "https://api.github.com", Token: token, HTTP: noRedirectClient, TokenFunc: resolve, User: user}, nil
+}
+
+func NewClient(ctx context.Context) (*Client, error) {
+	return NewClientFor(ctx, "")
+}
+
+func (c *Client) VerifyIdentity(ctx context.Context) (string, error) {
+	if c.User == "" {
+		return c.CurrentUser(ctx)
+	}
+	// The lock must not be held across the GET /user call: a 401 inside it
+	// swaps the token and takes the same mutex to invalidate this cache,
+	// and sync.Mutex is not reentrant. Concurrent verifications may both
+	// hit the network, which is harmless.
+	c.identityMu.Lock()
+	if c.identityVerified && c.verifiedToken == c.currentToken() {
+		login := c.verifiedLogin
+		c.identityMu.Unlock()
+		return login, nil
+	}
+	c.identityMu.Unlock()
+	// Bind the login to the token the verification actually used. The
+	// token can change in flight in two ways: a concurrent request swaps
+	// it, or this very GET /user answers 401 and doRaw itself swaps the
+	// token before retrying. Either way the response cannot be trusted
+	// to describe the originally captured token, so verify again against
+	// the now-current token. The loop converges because a token swap
+	// after a 401 is stable; the bound only guards a pathological
+	// TokenFunc that keeps changing the token on every call.
+	var login string
+	var err error
+	verifiedWith := ""
+	for attempt := 0; ; attempt++ {
+		before := c.currentToken()
+		login, err = c.CurrentUser(ctx)
+		if err != nil {
+			return "", err
+		}
+		if c.currentToken() == before {
+			verifiedWith = before
+			break
+		}
+		if attempt >= 2 {
+			return "", fmt.Errorf("GitHub token keeps changing during identity verification; refusing to bind the login to an unknown token")
+		}
+	}
+	if !strings.EqualFold(login, c.User) {
+		return "", fmt.Errorf("GitHub identity is %q, but github.user is %q; refusing to write as the wrong account", login, c.User)
+	}
+	c.identityMu.Lock()
+	c.verifiedLogin = login
+	c.verifiedToken = verifiedWith
+	c.identityVerified = true
+	c.identityMu.Unlock()
+	return login, nil
+}
+
+func (c *Client) verifyWriteIdentity(ctx context.Context, method, path string, body []byte) error {
+	if c.User == "" || !writeRequest(method, path, body) {
+		return nil
+	}
+	_, err := c.VerifyIdentity(ctx)
+	return err
 }
 
 func (c *Client) httpClient() *http.Client {
 	if c.HTTP != nil {
 		return c.HTTP
 	}
-	return http.DefaultClient
+	return noRedirectClient
 }
 
 func (c *Client) RateLimit() (remaining int, reset time.Time, ok bool) {
@@ -186,26 +296,99 @@ func loopbackHost(host string) bool {
 	return strings.EqualFold(host, "localhost") || host == "127.0.0.1" || host == "::1"
 }
 
+func writeRequest(method, path string, body []byte) bool {
+	if method == http.MethodGet || method == http.MethodHead {
+		return false
+	}
+	if method == http.MethodPost && strings.EqualFold(path, "/graphql") {
+		var payload struct {
+			Query string `json:"query"`
+		}
+		if err := json.Unmarshal(body, &payload); err == nil {
+			return graphQLWrites(payload.Query)
+		}
+	}
+	return true
+}
+
+// graphQLWrites reports whether a GraphQL document can mutate. Only the
+// mutation operation type writes, but operations may appear in any order
+// and a document may open with fragment definitions, so a prefix check is
+// not enough. Comments and string literals are stripped before scanning so
+// the word "mutation" inside them cannot trigger a false positive; a query
+// merely containing a field called "mutation" is misclassified as a write,
+// which is safe because the write path only adds an identity check.
+func graphQLWrites(query string) bool {
+	var b strings.Builder
+	i := 0
+	for i < len(query) {
+		c := query[i]
+		switch {
+		case c == '#':
+			// GraphQL line terminators are LF, CR and CRLF; a comment ends
+			// at any of them, so a lone CR must not swallow the rest.
+			for i < len(query) && query[i] != '\n' && query[i] != '\r' {
+				i++
+			}
+		case c == '"':
+			if strings.HasPrefix(query[i:], `"""`) {
+				end := strings.Index(query[i+3:], `"""`)
+				if end < 0 {
+					i = len(query)
+				} else {
+					i += 3 + end + 3
+				}
+			} else {
+				i++
+				for i < len(query) && query[i] != '"' {
+					if query[i] == '\\' {
+						i++
+					}
+					i++
+				}
+				if i < len(query) {
+					i++
+				}
+			}
+			b.WriteByte(' ')
+		default:
+			b.WriteByte(c)
+			i++
+		}
+	}
+	stripped := b.String()
+	for i := 0; i < len(stripped); {
+		j := strings.Index(stripped[i:], "mutation")
+		if j < 0 {
+			return false
+		}
+		start := i + j
+		end := start + len("mutation")
+		before := start == 0 || !graphQLIdentChar(stripped[start-1])
+		after := end >= len(stripped) || !graphQLIdentChar(stripped[end])
+		if before && after {
+			return true
+		}
+		i = end
+	}
+	return false
+}
+
+func graphQLIdentChar(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_'
+}
+
 func checkWriteGuard(method, path string, body []byte, host string) error {
-	if method == http.MethodGet || method == http.MethodHead || loopbackHost(host) {
+	if !writeRequest(method, path, body) || loopbackHost(host) {
 		return nil
 	}
 	restricted := strings.TrimSpace(os.Getenv("MARGO_E2E_REPO"))
 	if restricted == "" {
 		return nil
 	}
-	if method == http.MethodPost && strings.EqualFold(path, "/graphql") {
-		var payload struct {
-			Query string `json:"query"`
-		}
-		if err := json.Unmarshal(body, &payload); err == nil && strings.HasPrefix(strings.TrimSpace(payload.Query), "query") {
-			return nil
-		}
-	} else {
-		prefix := "/repos/" + restricted + "/"
-		if strings.HasPrefix(strings.ToLower(path), strings.ToLower(prefix)) {
-			return nil
-		}
+	prefix := "/repos/" + restricted + "/"
+	if strings.HasPrefix(strings.ToLower(path), strings.ToLower(prefix)) {
+		return nil
 	}
 	return fmt.Errorf("refusing GitHub write to %s: MARGO_E2E_REPO restricts writes to %s", path, restricted)
 }
@@ -265,7 +448,43 @@ func (c *Client) doRaw(ctx context.Context, method, path string, payload any, he
 		return 0, nil, nil, err
 	}
 	for attempt := 0; attempt < 2; attempt++ {
-		token := c.currentToken()
+		// Verify inside the retry loop: a 401 may swap the token, and the
+		// retried write must be checked against the new account, not the
+		// identity the old token was verified as.
+		if err := c.verifyWriteIdentity(ctx, method, displayPath, body); err != nil {
+			return 0, nil, nil, err
+		}
+		// The token sent must be the token the identity was verified
+		// against: a concurrent 401 in another request may have swapped
+		// the token after verification. Re-reading and comparing keeps
+		// the invariant; a mismatch forces re-verification, bounded so a
+		// pathological token-flapping setup cannot spin forever.
+		token := ""
+		if writeRequest(method, displayPath, body) && c.User != "" {
+			for verify := 0; verify < 3; verify++ {
+				token = c.currentToken()
+				c.identityMu.Lock()
+				bound := c.identityVerified && c.verifiedToken == token
+				c.identityMu.Unlock()
+				if bound {
+					break
+				}
+				c.identityMu.Lock()
+				c.identityVerified = false
+				c.identityMu.Unlock()
+				if _, err := c.VerifyIdentity(ctx); err != nil {
+					return 0, nil, nil, err
+				}
+			}
+			c.identityMu.Lock()
+			bound := c.identityVerified && c.verifiedToken == token
+			c.identityMu.Unlock()
+			if !bound {
+				return 0, nil, nil, fmt.Errorf("GitHub identity for the current token keeps changing; refusing to write")
+			}
+		} else {
+			token = c.currentToken()
+		}
 		var reader io.Reader
 		if payload != nil {
 			reader = bytes.NewReader(body)
@@ -305,6 +524,14 @@ func (c *Client) doRaw(ctx context.Context, method, path string, payload any, he
 			}
 			if tokenErr == nil && newToken != "" && newToken != token {
 				c.setToken(newToken)
+				// The refreshed token may belong to a different account, so
+				// the verified identity no longer binds to the token in use
+				// and writes must re-verify against GET /user.
+				c.identityMu.Lock()
+				c.identityVerified = false
+				c.verifiedLogin = ""
+				c.verifiedToken = ""
+				c.identityMu.Unlock()
 				continue
 			}
 		}
@@ -685,6 +912,145 @@ func (c *Client) AddIssueLabels(ctx context.Context, owner, repo string, number 
 func (c *Client) RemoveIssueLabel(ctx context.Context, owner, repo string, number int, label string) error {
 	path := fmt.Sprintf("/repos/%s/%s/issues/%d/labels/%s", url.PathEscape(owner), url.PathEscape(repo), number, url.PathEscape(label))
 	return c.do(ctx, http.MethodDelete, path, nil, nil)
+}
+
+type Repo struct {
+	Name     string
+	FullName string
+	Fork     bool
+	Archived bool
+	Disabled bool
+	Private  bool
+}
+
+// ownerReposPath picks the repository listing endpoint for an owner.
+// /users/{owner}/repos only returns public repositories, so organizations go
+// through /orgs/{owner}/repos and the token owner's own account through
+// /user/repos, both of which include the private repositories the token can
+// see. Probe failures are fatal: falling back to the public endpoint would
+// silently drop private repositories, and the incomplete list would then
+// close their open pulls and stale their drafts downstream.
+func (c *Client) ownerReposPath(ctx context.Context, owner string) (string, error) {
+	escaped := url.PathEscape(owner)
+	login, err := c.CurrentUser(ctx)
+	if err != nil {
+		return "", fmt.Errorf("probe token identity before listing %q repositories: %w", owner, err)
+	}
+	if strings.EqualFold(login, owner) {
+		return "/user/repos?type=owner&per_page=100", nil
+	}
+	var payload struct {
+		Type string `json:"type"`
+	}
+	if err := c.do(ctx, http.MethodGet, "/users/"+escaped, nil, &payload); err != nil {
+		return "", fmt.Errorf("probe owner type of %q: %w", owner, err)
+	}
+	if payload.Type == "Organization" {
+		return fmt.Sprintf("/orgs/%s/repos?type=all&per_page=100", escaped), nil
+	}
+	return fmt.Sprintf("/users/%s/repos?type=owner&per_page=100", escaped), nil
+}
+
+// ListOwnerRepos returns the repositories of an owner visible to the
+// token. The result unions two listings: the owner-type endpoint, which
+// covers public repositories whether or not the token is affiliated with
+// them, and /user/repos filtered to the owner, which by definition covers
+// every private repository the token can access. Anything visible is either
+// public or affiliated, so the union is always authoritative: a repository
+// missing from it is inaccessible or gone, and callers may use that to
+// decide it vanished.
+func (c *Client) ListOwnerRepos(ctx context.Context, owner string) ([]Repo, bool, error) {
+	path, err := c.ownerReposPath(ctx, owner)
+	if err != nil {
+		return nil, false, err
+	}
+	publicList, err := c.listReposAt(ctx, path)
+	if err != nil {
+		return nil, false, err
+	}
+	affiliated, err := c.affiliatedRepos(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	seen := map[string]bool{}
+	var repos []Repo
+	prefix := strings.ToLower(owner) + "/"
+	for _, list := range [][]Repo{publicList, affiliated} {
+		for _, repo := range list {
+			key := strings.ToLower(repo.FullName)
+			if !strings.HasPrefix(key, prefix) || seen[key] {
+				continue
+			}
+			seen[key] = true
+			repos = append(repos, repo)
+		}
+	}
+	return repos, true, nil
+}
+
+// affiliatedRepos lists every repository the token owns, collaborates on or
+// accesses through organization membership. The answer is the same no
+// matter which owner is being discovered, so it is cached briefly: one
+// refresh cycle with several owners must not paginate the whole account
+// once per owner.
+func (c *Client) affiliatedRepos(ctx context.Context) ([]Repo, error) {
+	token := c.currentToken()
+	c.affiliatedMu.Lock()
+	cached := c.affiliated
+	cachedAt := c.affiliatedAt
+	cachedToken := c.affiliatedTk
+	c.affiliatedMu.Unlock()
+	// The cached listing describes what ONE token can see. After a 401
+	// swap the new token may see a different set of private repositories,
+	// so a cache entry produced by another token must not decide that a
+	// repository vanished.
+	if cached != nil && cachedToken == token && time.Since(cachedAt) < 5*time.Minute {
+		return cached, nil
+	}
+	repos, err := c.listReposAt(ctx, "/user/repos?affiliation=owner,collaborator,organization_member&per_page=100")
+	if err != nil {
+		return nil, err
+	}
+	if repos == nil {
+		// an empty JSON array unmarshals to a nil slice, which would read
+		// as a cache miss forever
+		repos = []Repo{}
+	}
+	c.affiliatedMu.Lock()
+	c.affiliated = repos
+	c.affiliatedAt = time.Now()
+	c.affiliatedTk = c.currentToken()
+	c.affiliatedMu.Unlock()
+	return repos, nil
+}
+
+func (c *Client) listReposAt(ctx context.Context, path string) ([]Repo, error) {
+	var repos []Repo
+	for path != "" {
+		status, header, data, err := c.doRaw(ctx, http.MethodGet, path, nil, nil)
+		if err != nil {
+			return nil, err
+		}
+		if status < 200 || status >= 300 {
+			return nil, parseAPIError(http.MethodGet, path, status, header, data, c.currentToken())
+		}
+		var payload []struct {
+			Name     string `json:"name"`
+			FullName string `json:"full_name"`
+			Fork     bool   `json:"fork"`
+			Archived bool   `json:"archived"`
+			Disabled bool   `json:"disabled"`
+			Private  bool   `json:"private"`
+		}
+		if err := json.Unmarshal(data, &payload); err != nil {
+			return nil, fmt.Errorf("decode GitHub response: %w", err)
+		}
+		for _, item := range payload {
+			repos = append(repos, Repo{Name: item.Name, FullName: item.FullName, Fork: item.Fork, Archived: item.Archived, Disabled: item.Disabled, Private: item.Private})
+		}
+		path = linkNext(header)
+	}
+	return repos, nil
 }
 
 func (c *Client) CurrentUser(ctx context.Context) (string, error) {
