@@ -41,7 +41,7 @@ const (
 	limitResultCap        = 20000
 	defaultTimeout        = 30 * time.Second
 	limitTimeout          = 120 * time.Second
-	defaultMaxSteps       = 5000000
+	defaultMaxSteps       = 1000000
 	logPayloadCap         = 8000
 )
 

@@ -12,7 +12,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	starlarkjson "go.starlark.net/lib/json"
 	"go.starlark.net/starlark"
 	"go.starlark.net/syntax"
 
@@ -115,7 +114,10 @@ func (r *run) predeclared() starlark.StringDict {
 	}
 	pred["call_tool"] = r.callToolBuiltin()
 	pred["emit"] = r.emitBuiltin()
-	pred["json"] = starlarkjson.Module
+	pred["print"] = r.printBuiltin()
+	pred["str"] = guardedFormat("str")
+	pred["repr"] = guardedFormat("repr")
+	pred["json"] = guardedJSON()
 	return pred
 }
 
@@ -185,7 +187,7 @@ func (r *run) invoke(tool agent.Tool, dict *starlark.Dict) (string, error) {
 	args, err := r.encodeArgs(tool, dict)
 	if err != nil {
 		text := "error: " + err.Error()
-		r.logCall(tool.Name(), dict.String(), text, err.Error())
+		r.logCall(tool.Name(), safeString(dict), text, err.Error())
 		return text, nil
 	}
 	out, callErr := r.callTool(tool, args)
