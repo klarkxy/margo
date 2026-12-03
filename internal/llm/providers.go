@@ -29,6 +29,7 @@ type ResolvedModel struct {
 	Protocol      string
 	Doctor        []store.DoctorResult
 	ContextWindow int
+	Warnings      []string
 }
 
 func ClientForModel(ctx context.Context, cfg store.Config, model string) (*ResolvedModel, error) {
@@ -40,22 +41,37 @@ func ClientForModel(ctx context.Context, cfg store.Config, model string) (*Resol
 	if err != nil {
 		return nil, err
 	}
-	protocol, results, err := ProtocolForModel(ctx, provider, modelID)
-	if err != nil {
-		return nil, err
-	}
-	provider.Protocol = protocol
-	client := &Client{Provider: provider, UserAgent: "Margo/" + Version, IdleTimeout: 120 * time.Second}
+	protocol := provider.Protocol
 	contextWindow := 0
+	var warnings []string
 	if provider.Name == "magpie" {
-		if models, err := ListMagpieModels(ctx, provider); err == nil {
+		models, err := ListMagpieModels(ctx, provider)
+		if err != nil {
+			if protocol == "" {
+				return nil, fmt.Errorf("magpie model list unavailable: %w (set the provider protocol explicitly to bypass)", err)
+			}
+			warnings = append(warnings, fmt.Sprintf("magpie model list unavailable: %v; context window unknown", err))
+		} else {
 			for _, item := range models {
 				if item.ID == modelID {
+					if protocol == "" {
+						protocol = nativeProtocol(modelID, item.NativeEndpoints)
+					}
 					contextWindow = item.ContextWindow
 					break
 				}
 			}
 		}
 	}
-	return &ResolvedModel{Client: client, Provider: provider, Model: modelID, Protocol: protocol, Doctor: results, ContextWindow: contextWindow}, nil
+	var results []store.DoctorResult
+	if protocol == "" {
+		var err error
+		protocol, results, err = ProtocolForModel(ctx, provider, modelID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	provider.Protocol = protocol
+	client := &Client{Provider: provider, UserAgent: "Margo/" + Version, IdleTimeout: 120 * time.Second}
+	return &ResolvedModel{Client: client, Provider: provider, Model: modelID, Protocol: protocol, Doctor: results, ContextWindow: contextWindow, Warnings: warnings}, nil
 }

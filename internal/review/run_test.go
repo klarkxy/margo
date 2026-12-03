@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"iter"
 	"os"
 	"os/exec"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/klarkxy/margo/internal/agent"
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/llm"
@@ -257,6 +259,70 @@ func TestSurveyPipelineAndForkedPrefixes(t *testing.T) {
 		}
 	}
 	_ = planTask
+}
+
+type parallelDirectionStreamer struct {
+	mu         sync.Mutex
+	want       int
+	started    int
+	allStarted chan struct{}
+}
+
+func newParallelDirectionStreamer(want int) *parallelDirectionStreamer {
+	return &parallelDirectionStreamer{want: want, allStarted: make(chan struct{})}
+}
+
+func (s *parallelDirectionStreamer) Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.Event, error] {
+	s.mu.Lock()
+	s.started++
+	if s.started == s.want {
+		close(s.allStarted)
+	}
+	s.mu.Unlock()
+	return func(yield func(llm.Event, error) bool) {
+		select {
+		case <-s.allStarted:
+		case <-ctx.Done():
+			yield(llm.Event{}, ctx.Err())
+			return
+		}
+		for _, ev := range terminalEvents("", `{"findings":[]}`) {
+			if !yield(ev, nil) {
+				return
+			}
+		}
+	}
+}
+
+func (s *parallelDirectionStreamer) startedCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.started
+}
+
+func TestDirectionReviewersIgnoreConcurrency(t *testing.T) {
+	directions := make([]Direction, 5)
+	for i := range directions {
+		directions[i] = Direction{Name: fmt.Sprintf("direction %d", i+1), Focus: "focus", Questions: []string{"question"}}
+	}
+	streamer := newParallelDirectionStreamer(len(directions))
+	artifacts, err := NewArtifacts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer artifacts.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, failures, _, err := runDirectionReviewers(ctx, Options{Client: streamer, Model: "fake", Concurrency: 1}, CommonPrompts{}, directions, agent.Result{}, nil, artifacts, func(string, llm.Usage) {}, func(string) {})
+	if err != nil {
+		t.Fatalf("%v failures=%v", err, failures)
+	}
+	if len(failures) != 0 {
+		t.Fatalf("failures %#v", failures)
+	}
+	if got := streamer.startedCount(); got != len(directions) {
+		t.Fatalf("started %d direction requests, want %d", got, len(directions))
+	}
 }
 
 func TestSurveyPlannerInvalidFallsBackToGroups(t *testing.T) {

@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -610,6 +611,34 @@ func backoff(attempts int) time.Duration {
 	}
 }
 
+// logLineWriter forwards lines written to a job's stderr into the service
+// log, so warnings that CLI runs print to the terminal are not lost for
+// service jobs.
+type logLineWriter struct {
+	logf func(format string, args ...any)
+	tag  string
+	mu   sync.Mutex
+	buf  []byte
+}
+
+func (w *logLineWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.buf = append(w.buf, p...)
+	for {
+		i := bytes.IndexByte(w.buf, '\n')
+		if i < 0 {
+			break
+		}
+		line := strings.TrimSpace(string(w.buf[:i]))
+		w.buf = w.buf[i+1:]
+		if line != "" {
+			w.logf("%s: %s", w.tag, line)
+		}
+	}
+	return len(p), nil
+}
+
 func (s *Service) startJob(parent context.Context, cfg store.Config, settings store.WatchSettings, job store.Job) {
 	jobCtx, cancel := context.WithTimeout(parent, settings.JobTimeout)
 	s.mu.Lock()
@@ -654,7 +683,7 @@ func (s *Service) startJob(parent context.Context, cfg store.Config, settings st
 		if job.Request != "" {
 			_ = json.Unmarshal([]byte(job.Request), &request)
 		}
-		result, err := s.review(jobCtx, runner.Deps{Config: cfg, DB: s.db, GitHub: s.github, Tracker: jobTracker{db: s.db, job: job.ID}}, runner.PRRequest{Owner: owner, Repo: repoName, Number: job.Number, Model: request.Model, Effort: request.Effort, Plan: request.Plan, Timeout: request.Timeout, Full: request.Full})
+		result, err := s.review(jobCtx, runner.Deps{Config: cfg, DB: s.db, GitHub: s.github, Tracker: jobTracker{db: s.db, job: job.ID}, Stderr: &logLineWriter{logf: s.logf, tag: fmt.Sprintf("job %d", job.ID)}}, runner.PRRequest{Owner: owner, Repo: repoName, Number: job.Number, Model: request.Model, Effort: request.Effort, Plan: request.Plan, Timeout: request.Timeout, Full: request.Full})
 		update := store.JobUpdate{}
 		if result.Model != "" {
 			update.Model = &result.Model
