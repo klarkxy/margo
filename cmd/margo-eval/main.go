@@ -106,6 +106,11 @@ func run(args []string) int {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if settings.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, settings.Timeout)
+		defer cancel()
+	}
 	repoDir, err := prepareRepo(ctx, evalCase)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -115,6 +120,9 @@ func run(args []string) int {
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
+	}
+	for _, warning := range resolved.Warnings {
+		fmt.Fprintf(os.Stderr, "warning: %s\n", warning)
 	}
 	input, cleanup, err := source.Prepare(ctx, source.Options{RepoDir: repoDir, Base: evalCase.Base, Head: evalCase.Head})
 	if err != nil {
