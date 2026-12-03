@@ -19,7 +19,7 @@ Margo 是项目的角色，名字即取自她。角色只用于品牌与界面�
 
 - 整仓审计（无 diff 的 full 模式）。它的切分、定位和提示词与 diff 审查完全不同，以后作为独立功能另行设计。
 - GitHub webhook、对外服务的网关模式。`margo serve` 只监听本机回环地址，供本机的 CLI 与托盘使用；服务端审查直接在 GitHub Actions 里运行同一个 CLI。
-- 让 agent 修改代码、执行 bash 或运行测试。
+- 让 agent 修改代码、执行 bash 或运行测试。唯一的例外是 6.3 的 `run_script`：模型写的 Starlark 脚本只能调用同一组只读工具，没有文件、网络、进程、时钟和随机源。
 - 批准（APPROVE）或请求修改（REQUEST_CHANGES）。发布的 review 一律是 `COMMENT`。
 - 跨机器协调：不同机器（可能是不同的人）各自部署的 Margo 各自处理，不互相去重。
 - 暂不考虑：Docker 部署、团队审查请求（`requested_teams`）、以 GitHub App 身份发布。目前只面向个人使用；可以用 `github.user` 指定一个普通 bot 用户账号发布。
@@ -51,6 +51,7 @@ internal/plan/      把改动切成审查组
 internal/llm/       多协议流式客户端、doctor 检测与 magpie 自动发现
 internal/agent/     极简 agent 循环
 internal/tools/     只读工具
+internal/ptc/       Starlark 脚本工具（run_script），只触达只读工具
 internal/review/    流水线编排
 internal/finding/   Finding 类型、指纹、合并
 internal/sink/      终端、JSON、Markdown 输出
@@ -66,7 +67,7 @@ eval/cases/         评测用例
 
 两个可执行文件按是否有 GUI 划分：`margo` 是 console 子系统，agent 能拿到 stdout 和退出码，也能在 CI 和无界面环境运行；`margo-tray` 用 `-H windowsgui` 构建，开机启动时不弹出控制台窗口，MyGo 及其依赖只进入这个可执行文件。`margo-tray` 还包含隐藏的 `margo-tray serve` 子命令，因此可以单文件分发；托盘 UI 仍只通过本机 API 与服务通信，服务在独立进程中运行。两者不拆成独立模块，避免把 `internal/` 下的包变成公开 API。
 
-依赖：git 和 GitHub 操作分别调用本机 `git` 与 HTTP API。合适的成熟第三方库直接使用，不重复实现；许可证须为 MIT、BSD、Apache-2.0 等宽松许可证，不使用 GPL 系，以保持与 Apache-2.0 兼容；固定的版本至少发布满 7 天。已使用的依赖：`github.com/kaptinlin/jsonrepair`（7.6 的 JSON 修复）。第三阶段加入 `modernc.org/sqlite`（BSD-3，纯 Go，无 cgo）和 `github.com/gofrs/flock`（BSD-3，服务单实例锁）；第四阶段 `margo-tray` 加入 `github.com/egoist/mygo`（MIT）。Windows 资源使用 `github.com/tc-hib/go-winres` v0.3.3（0BSD）；它只是构建期工具，用 `go run ...@v0.3.3` 调用，不进入 `go.mod`。
+依赖：git 和 GitHub 操作分别调用本机 `git` 与 HTTP API。合适的成熟第三方库直接使用，不重复实现；许可证须为 MIT、BSD、Apache-2.0 等宽松许可证，不使用 GPL 系，以保持与 Apache-2.0 兼容；固定的版本至少发布满 7 天。已使用的依赖：`github.com/kaptinlin/jsonrepair`（7.6 的 JSON 修复）。第三阶段加入 `modernc.org/sqlite`（BSD-3，纯 Go，无 cgo）和 `github.com/gofrs/flock`（BSD-3，服务单实例锁）；第四阶段 `margo-tray` 加入 `github.com/egoist/mygo`（MIT）；`run_script` 的 Starlark 运行时用 `go.starlark.net`（BSD-3）。Windows 资源使用 `github.com/tc-hib/go-winres` v0.3.3（0BSD）；它只是构建期工具，用 `go run ...@v0.3.3` 调用，不进入 `go.mod`。
 
 ## 3. 核心数据
 
@@ -293,14 +294,18 @@ func Run(ctx context.Context, c *llm.Client, cfg RunConfig, user string) (json.R
 
 所有路径都相对于 RepoDir：先 `Clean`，拒绝绝对路径和 `..`，解析符号链接后再次确认仍在根目录内。拒绝读取 `.git/`、`.env*`，以及常见的密钥与凭据文件。没有网络工具，没有 bash。
 
+参数尽量修复而不是报错：`start_line` 小于 1 取 1，`end_line` 小于 `start_line` 时交换，`max_results`、`context`、`offset` 越界时取边界，未知 `mode` 回落到 `content`，仓库内的绝对路径转成相对路径；发生修复时在输出首行用 `[adjusted: …]` 说明。路径越出仓库根目录仍然拒绝。所有工具的输出必须确定：同样的参数得到逐字节相同的结果，排序和截断都固定。
+
 | 工具 | 说明 |
 |---|---|
-| `read_file(path, start_line?, end_line?)` | 返回带行号的内容，默认最多 2000 行，超出则提示分段读取。被 gitignore 的 `node_modules/`、`vendor/` 等依赖目录在临时 worktree 里不存在，此时改从 MainDir 读取，并在输出中注明来源 |
-| `read_base_file(path, start_line?, end_line?)` | 读 base 一侧的版本（`git show <base>:<path>`），用于对比改动前的行为 |
-| `grep(pattern, glob?, max_results?)` | `git grep -n -E`；未提交模式加 `--untracked` |
+| `read_file(path, start_line?, end_line?)` | 返回带行号的内容，首行说明路径与实际显示的区间（`path (lines A-B of N)`），默认最多 2000 行，被截断时末尾给出续读的 `start_line`，单行超过 2000 字符会截断。被 gitignore 的 `node_modules/`、`vendor/` 等依赖目录在临时 worktree 里不存在，此时改从 MainDir 读取，并在输出中注明来源 |
+| `read_base_file(path, start_line?, end_line?)` | 读 base 一侧的版本（`git show <base>:<path>`），用于对比改动前的行为，输出格式同上 |
+| `grep(pattern, glob?, max_results?, context?, ignore_case?, mode?, offset?)` | `git grep -n -E`；未提交模式加 `--untracked`。`context` 取匹配行前后若干行（0–10），`ignore_case` 忽略大小写，`mode` 为 `content`（默认）、`files` 或 `count`，`offset` 配合 `max_results` 分页。首行报告总数与本页范围，被截断时给出下一页的 `offset`。结果按（路径、行号）排序 |
 | `find_files(glob)` | `git ls-files --cached --others --exclude-standard -- ':(glob)<pattern>'` |
 | `git_log(path, max?)` | `git log --oneline -n <max> -- <path>` |
 | `blame(path, start_line, end_line)` | `git blame -L`，仅限 head 一侧 |
+| `file_stats(path, start_line?, end_line?)` | 报告文件的行数、字符数、字节数与最长行；给了行范围时再逐行给出字符数。用来替代用正则数字符 |
+| `run_script(code, description?)` | 在一次模型轮次内执行模型写的 Starlark 脚本：每个只读工具是一个接受单个 dict 的函数，脚本用 `emit(text)` 交回结果。没有文件、网络、进程、时钟和随机源，不能 `load`，只预声明 `json`；循环只有 `for`。上限为内层调用 100 次、单次内层输出 4000 字符、结果 8000 字符、30 秒、500 万步，超限和脚本错误都以结果文本交回，不算工具错误。内层调用逐条写进 agent 日志（`script_call`），整段脚本记一条 `script` |
 
 ## 7. 流水线
 
@@ -425,15 +430,15 @@ A 调研：
 
 B 规划：
 
-- 从 A 的完整记录分叉，追加规划任务：根据调研提出 2 到 5 个审查方向，每个方向包括名称、为什么要看、要查清的问题。方向由 B 根据这次改动提出，不使用固定的角度清单。
+- 从 A 的完整记录分叉，追加规划任务：根据调研自行决定审查方向的数量，每个方向包括名称、为什么要看、要查清的问题。方向由 B 根据这次改动提出，不使用固定的角度清单。方向是可证伪的风险假设（什么条件下会出问题），不是文件清单；改动小或风险单一时 1 个方向就够，两个方向不查同一件事，也不为凑数加方向。规划任务里带上改动规模（改动文件数、增删行数）供 B 判断。方向数只设 1 到 12 的硬边界，12 是失控保护而不是规划目标。
 - B 只做规划，不做调研：它的记录不会传给审查，查到的东西会浪费。轮数上限很小（例如 5），工具定义仍然保留，以保证 L0 不变。
 - B 跑在审查之前，同时完成了 A 记录的缓存预热。
-- 输出不合法、或方向数不在 2 到 5 之间时，回退到按文件分组的流水线。
+- 输出不合法、或方向数为 0 或超过 12 时，回退到按文件分组的流水线。
 
 C/D/E 审查：
 
-- 每个方向的审查 agent 从 A 的完整记录分叉，不继承 B 的记录，末尾追加审查任务：B 给出的全部方向，以及“你负责第 k 个方向，其他方向由别人负责”。B 在规划时的推理可能带有初步判断，不应传给审查。
-- A 的记录对 B 和所有审查逐字节相同，整段都能命中缓存。B 已经完成预热，各审查同时发出：方向最多 5 个，全部并行可以保证都在缓存有效期内命中 A 的前缀。
+- 每个方向的审查 agent 从 A 的完整记录分叉，不继承 B 的记录，末尾追加审查任务：第 k 个方向的名称、focus 和全部问题，其他方向只列标题。B 在规划时的推理可能带有初步判断，不应传给审查；其他方向的问题也不传，避免互相干扰。
+- A 的记录对 B 和所有审查逐字节相同，整段都能命中缓存。B 已经完成预热，各审查同时发出：方向最多 12 个，全部并行可以保证都在缓存有效期内命中 A 的前缀。
 - 每个审查都能看到整份 diff，只是从各自的方向去审，所以不按文件做覆盖检查。
 - 调研记录里的事实可以直接使用，但它没有下的结论要审查自己去查。沿着本方向需要的继续调研，是审查的本职工作。
 - 某个审查失败时，在输出中列出未完成的方向；全部失败时整次审查失败，与现在的处理方式相同。

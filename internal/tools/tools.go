@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 
 	"github.com/klarkxy/margo/internal/agent"
+	"github.com/klarkxy/margo/internal/ptc"
 )
 
 type Env struct {
@@ -43,7 +44,7 @@ func All(env Env) []agent.Tool {
 	if env.OutputCap == 0 {
 		env.OutputCap = 20000
 	}
-	return []agent.Tool{
+	tools := []agent.Tool{
 		simpleTool{"read_file", "Read a file from the head version of the repository. The first line names the path and the window that is shown, the body keeps numbered lines. Optional start_line and end_line select a range: a range without start_line starts at line 1 and an end_line of 0 or none reads to the end of the file. Without a range the first 2000 lines are returned. Lines longer than 2000 characters are cut.", rangeSchema(), env.readFile},
 		simpleTool{"read_base_file", "Read a file as it was in the base version, before the change. The first line names the path and the window that is shown, the body keeps numbered lines. Optional start_line and end_line select a range: a range without start_line starts at line 1 and an end_line of 0 or none reads to the end of the file. Without a range the first 2000 lines are returned.", rangeSchema(), env.readBaseFile},
 		simpleTool{"grep", "Search files in the head version with an extended regular expression. Optional context adds that many lines around every match (0 by default, 10 at most), ignore_case matches case-insensitively, mode selects content (default), files or count, offset skips the first results and max_results caps one page (100 by default, 500 at most). Optionally restrict to files matching a glob such as src/**/*.ts. Searches tracked files, or installed dependencies when the glob passes through a node_modules/ or vendor/ directory.", grepSchema(), env.grep},
@@ -52,6 +53,7 @@ func All(env Env) []agent.Tool {
 		simpleTool{"blame", "Show which commit last changed each line in a range of the head version.", blameSchema(), env.blame},
 		simpleTool{"file_stats", "Report the size of a file. Use this tool instead of counting characters with a regular expression. The result is \"path: N lines, C characters, B bytes, longest line L chars\"; with a line range the character count of every line of that range follows as \"line:chars\". Characters and bytes cover the whole file including the line endings.", statsSchema(), env.fileStats},
 	}
+	return append(tools, ptc.New(tools, ptc.Options{}))
 }
 
 func rangeSchema() json.RawMessage {
