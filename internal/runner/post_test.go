@@ -508,7 +508,7 @@ func TestPostZeroFindingsPostsBodyOnlyApprovedReview(t *testing.T) {
 	if len(payload.Comments) != 0 {
 		t.Fatalf("unexpected comments %#v", payload.Comments)
 	}
-	for _, part := range []string{"Review: approved", "Reviewer: Margo (model) @ `aaaaaaa`", "0 findings"} {
+	for _, part := range []string{"Review: approved", "Reviewer: [Margo](https://github.com/klarkxy/margo) (model) @ `aaaaaaa`", "0 findings"} {
 		if !strings.Contains(payload.Body, part) {
 			t.Fatalf("body missing %q:\n%s", part, payload.Body)
 		}

@@ -2,7 +2,7 @@
   "findings": [
     {
       "kind": "bug | security",
-      "severity": "high | low",
+      "severity": "critical | high | medium | low | info",
       "path": "path/to/file",
       "start_line": 1,
       "end_line": 1,

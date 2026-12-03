@@ -14,7 +14,7 @@ func findingsSchema() json.RawMessage {
         "required": ["kind", "severity", "path", "start_line", "end_line", "title", "scenario", "evidence"],
         "properties": {
           "kind": { "enum": ["bug", "security"] },
-          "severity": { "enum": ["high", "low"] },
+          "severity": { "enum": ["critical", "high", "medium", "low", "info"] },
           "path": { "type": "string" },
           "start_line": { "type": "integer", "minimum": 1 },
           "end_line": { "type": "integer", "minimum": 1 },

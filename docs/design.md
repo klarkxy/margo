@@ -90,7 +90,7 @@ type ReviewInput struct {
 }
 
 type Kind string     // reviewer 只能提交 "bug" | "security"；"investigate" 仅为兼容旧草稿保留
-type Severity string // "high" | "low"；旧草稿中的 investigate 固定为 "low"
+type Severity string // "critical" | "high" | "medium" | "low" | "info"；旧草稿中的 investigate 固定为 "low"
 
 type Finding struct {
 	ID        string   // 指纹，见 7.5
@@ -108,6 +108,8 @@ type Finding struct {
 	Inline    bool     // 行号落在可评论行内，可作为行内评论
 }
 ```
+
+严重程度从高到低：`critical` 是数据丢失或静默损坏、秘密暴露或可利用的安全漏洞，或普通输入下主路径的崩溃或中断；`high` 是主要功能对普通输入失败或产生错误结果，但不造成数据丢失；`medium` 是在现实但较少见的条件（如并发、特定配置或错误路径）下的错误行为，或用户会注意到但可以恢复的失败；`low` 是仅限边缘情况的错误行为，或影响较小且有简单变通方法；`info` 是真实但可忽略的缺陷，例如文档或注释与代码矛盾、误导性消息，或测试不再检查它声称的内容。
 
 不做置信度打分，也不设验证阶段：Margo 只负责审查并报告发现，是否误报由读者（作者或替作者工作的 agent）判断。
 
@@ -380,7 +382,7 @@ Margo 不设验证阶段，也不过滤误报；是否采信由读者（作者�
 
 ### 7.5 去重与增量
 
-- 指纹：`sha1(kind + path + 规范化后的标题)`，再加行范围的邻近判断。同组内重复的直接合并，跨组的由一次轻量的模型判断确认后再合并。
+- 指纹：`sha1(kind + path + 规范化后的标题)`，再加行范围的邻近判断。同组内重复的直接合并，跨组的由一次轻量的模型判断确认后再合并。类型与路径相同且行范围重叠的合并成一条：行范围和 evidence 取并集，严重程度取最高；当后合并进来的那条严重程度更高时，标题、scenario、example、fix 和指纹一并采用它的，避免红灯评论配着已被覆盖的较轻发现的文字。一次审查内多条发现指纹相同（同标题的多处实例）时，按行号顺序给第二条起追加 `-2`、`-3` 等实例后缀；后缀只用于区分同轮实例和跟踪线程，严重程度高低的排序只决定展示顺序。
 
 增量复审（第三阶段）：
 
@@ -391,9 +393,9 @@ Margo 不设验证阶段，也不过滤误报；是否采信由读者（作者�
 - **规则文件仍取 PR 的 merge-base（`MergeBase`），不取 H0。** H0 属于 PR 自己的内容，取 H0 等于允许 PR 用早先的提交修改 `AGENTS.md` 来影响后续审查，违反 7.0 第 3 条。
 - **定位按整个 PR 的 diff（`Anchor`，merge-base..新 head）计算可评论行。** GitHub 只允许评论落在 PR 整体 diff 中的行；增量 diff 的上下文行不一定在其中。
 - 未关闭的发现：该 PR 已发布、状态不是 `resolved` 或 `dismissed` 的全部发现（跨多轮累积，记在 11.2 的 `pr_findings` 表中）。它们作为 `Prior` 一起交给**一个**复查 agent，不逐条各开一个。复查 agent 从调研 A 分叉（按文件分组的流水线中直接从 L0 到 L2 开始），任务模板 `prompts/task-recheck.md` 只出现在 L3，遵守 7.0 第 1 条。
-- 复查判断的是问题在新 head 上是否已修复，不判断原发现是否为误报。输出 `{"rechecks": [{"id", "status": "resolved" | "open" | "unclear", "note"}]}`；漏掉的 ID 按 `unclear` 处理。保存复查结果时从原发现带入 severity 供发布 verdict 使用；旧草稿没有 severity 时按非 high 处理。
+- 复查判断的是问题在新 head 上是否已修复，不判断原发现是否为误报。输出 `{"rechecks": [{"id", "status": "resolved" | "open" | "unclear", "note"}]}`；漏掉的 ID 按 `unclear` 处理。保存复查结果时从原发现带入 severity 供发布 verdict 使用；旧草稿没有 severity 时按低于 high 处理。
 - 复查 agent 同时拿到每条发现的 GitHub 线程回复（最多 5 条，每条截断到 2000 字符），作为 L3 中的不可信材料：作者可能在线程里说明了理由或修复方式。
-- 新发现中与 `open`、`unclear` 或 `dismissed` 的旧发现重复的，不再报告：指纹相同，或者类型与路径相同、行范围相距不超过 3 行（旧发现的行号是 H0 一侧的，只作近似比较）。`margo post --drop` 丢掉的发现记为 `dismissed`，以后不再报。
+- 新发现中与 `open`、`unclear` 或 `dismissed` 的旧发现重复的，不再报告：指纹相同（比较前去掉实例后缀 `-N`，否则较高档那条被解决后，存成 `指纹-2` 的实例会再以无后缀指纹重报一次），或者类型与路径相同、行范围相距不超过 3 行（旧发现的行号是 H0 一侧的，只作近似比较）。`margo post --drop` 丢掉的发现记为 `dismissed`，以后不再报。
 - 发布：每次发布都创建一次 `COMMENT` review；即使剔除后没有新发现、也没有复查为 `resolved` 的发现，也创建只有 body 的 review，作为下一轮增量的基线。body 的摘要里写出本次判定已解决的条数。review 创建并记入草稿之后，复查为 `resolved` 的发现用 `POST /repos/{o}/{r}/pulls/{n}/comments/{comment_id}/replies` 在原线程回复"已在 <sha7> 解决"，附复查说明，回复开头带 `<!-- margo {"resolved":"<id>"} -->`，读取线程回复时据此排除 Margo 自己的回复；原本不是行内评论的（没有 comment ID），写进本次 review 的 body。线程已被人手动 resolve 的不再回复（resolve 状态通过 GraphQL `reviewThreads.isResolved` 只读查询；查询失败时照常回复）。单条回复失败不回滚，作为警告报告给调用方。Margo 不调用 resolve。
 
 ### 7.6 先调研、再分叉审查
@@ -467,7 +469,7 @@ C/D/E 审查：
         "required": ["kind", "severity", "path", "start_line", "end_line", "title", "scenario", "evidence"],
         "properties": {
           "kind": { "enum": ["bug", "security"] },
-          "severity": { "enum": ["high", "low"] },
+          "severity": { "enum": ["critical", "high", "medium", "low", "info"] },
           "path": { "type": "string" },
           "start_line": { "type": "integer", "minimum": 1 },
           "end_line": { "type": "integer", "minimum": 1 },
@@ -510,13 +512,13 @@ reviewer 只能提交 `bug` 和 `security`；`investigate` 不再出现在模型
 - `margo pr` 只生成草稿，不会直接发布。草稿记录 PR 坐标、标题、URL、merge-base、head SHA、模型、推理强度、语言、发现、未审查文件和日志目录；增量复审的草稿另记基线 head（`Since`）和复查结果。第三阶段起草稿存进 SQLite（见 11.2），首次打开数据库时一次性导入旧的 `drafts/*.json`，导入后把该目录改名为 `drafts.migrated`。
 - 草稿状态：`open`（待发布）、`posted`、`discarded`、`stale`（同一 PR 有了更新的草稿、PR head 已变化或 PR 已关闭）。
 - `margo post <草稿 ID>` 才调用 `POST /repos/{o}/{r}/pulls/{n}/reviews`：`event` 固定为 `COMMENT`，`commit_id` 用审查时的 head SHA，总结写在 body，`Inline` 的发现作为 `comments`。终端交互环境下先打印完整预览并询问确认；非终端环境必须显式传 `--yes`。托盘发布同样先显示完整预览、再确认。`watch.auto_post` 为 true 时，服务执行的任务跳过这个人工确认步骤，但走同一个 `runner.Post` 路径；直接执行的 CLI 命令不自动发布。
-- review body 第一行仍是隐藏元数据 `<!-- margo {"head":"<sha>"} -->`；第二行是 `Review: approved|changes-requested|needs-decision`，第三行是 ``Reviewer: Margo (<model>) @ `<sha7>` ``，模型为空时省略 `(<model>)`。这两行按独立审查约定固定用英文，不随 `language` 翻译；后面的摘要和各节仍按草稿语言本地化。
-- verdict 按实际发布的新发现和复查结果计算（新发现剔除 `--drop` 和永不发布的 `investigate` 之后）：任一发布的新发现为 `high`，或任一复查结果仍为 `open` 的 high 发现存在时是 `changes-requested`；否则有未完整审查方向、有排除原因是 `size limit` / `agent failed` 的文件，或任一复查结果为 `unclear` 的 high 发现存在时是 `needs-decision`；其余情况是 `approved`。`resolved` 复查不影响 verdict，low 发现的 `open` / `unclear` 复查也不影响；零新发现本身不妨碍 `approved`，`binary`、`generated`、`lockfile` 排除不影响 verdict。
+- review body 第一行仍是隐藏元数据 `<!-- margo {"head":"<sha>"} -->`；第二行是 `Review: approved|changes-requested|needs-decision`，第三行是 ``Reviewer: [Margo](https://github.com/klarkxy/margo) (<model>, effort <level>) @ `<sha7>` ``，其中 Margo 是指向 https://github.com/klarkxy/margo 的 Markdown 链接；括号内以逗号分隔模型名（去掉提供商前缀，即最后一个 `/` 之后的部分）和推理强度 `effort <level>`，未记录的项省略，两者都未记录时省略整个括号。这两行按独立审查约定固定用英文，不随 `language` 翻译；后面的摘要和各节仍按草稿语言本地化。
+- verdict 按实际发布的新发现和复查结果计算（新发现剔除 `--drop` 和永不发布的 `investigate` 之后）：任一发布的新发现为 `critical` 或 `high`，或任一复查结果仍为 `open` 的 critical/high 发现存在时是 `changes-requested`；否则有未完整审查方向、有排除原因是 `size limit` / `agent failed` 的文件，或任一复查结果为 `unclear` 的 critical/high 发现存在时是 `needs-decision`；其余情况是 `approved`。`resolved` 复查不影响 verdict，medium 及以下发现的 `open` / `unclear` 复查也不影响；零新发现本身不妨碍 `approved`，`binary`、`generated`、`lockfile` 排除不影响 verdict。
 - 零发现、零 resolved 复查的草稿也会发布：正文只有头部和摘要，`comments` 为空。这次 body-only review 同样记入草稿，作为下一轮增量复审的基线。
 - 顶层 `labels` 配置可让发布后的 PR 同步审查标签，默认全部为空且完全不调用标签 API。review 创建并写入本地发布记录后，Margo 用 `GET /repos/{o}/{r}/labels?per_page=100` 分页读取仓库标签，用 `GET /repos/{o}/{r}/issues/{n}/labels` 读取 PR 当前标签：对 PR 上已配置的 `approved`、`changes_requested`、`needs_decision` 与 `re_review` 标签，除本次 verdict 对应的目标标签外，用 `DELETE /repos/{o}/{r}/issues/{n}/labels/{url-escaped-name}` 移除；再把目标标签和 `reviewer` 标签中尚未存在的项用 `POST /repos/{o}/{r}/issues/{n}/labels`（`{"labels":[...]}`）加入 PR。只使用仓库中已存在的标签，绝不创建标签；配置的标签不存在或任一标签 API 失败时只写入发布警告，不影响发布结果。
 - 发布前先原子地领取草稿：`UPDATE drafts SET posting = 1, posting_at = ?, posting_token = ? WHERE id = ? AND status = 'open' AND (posting = 0 OR posting_at < now - 5min)`，影响 1 行才继续。领取期间每分钟续期一次，释放时只清除带自己 token 的领取。CLI 与托盘同时发布同一草稿时只有一方成功；进程崩溃留下的领取 5 分钟后失效，可以被重新领取或丢弃。GitHub 已创建 review 但本地记录写入失败时，不释放领取，错误信息中给出 review 地址。
 - 只发布 `bug` 和 `security`；旧草稿中的 `investigate` 不发布。
-- 每条评论开头放隐藏元数据 `<!-- margo {"id":"...","kind":"..."} -->`。发布成功后读回该 review 的评论（`GET /repos/{o}/{r}/pulls/{n}/reviews/{review_id}/comments`），解析元数据，把发现 ID 与 comment ID 的对应关系写进 `pr_findings`，增量复审时用它回复原线程（见 7.5）。
+- 每条评论开头放隐藏元数据 `<!-- margo {"id":"...","kind":"..."} -->`。GitHub 评论在加粗标题前用彩色灯标出严重程度（critical 红色 🔴、high 橙色 🟠、medium 黄色 🟡、low 绿色 🟢、info 蓝色 🔵），security 发现在标题后追加 `· security`。发布成功后读回该 review 的评论（`GET /repos/{o}/{r}/pulls/{n}/reviews/{review_id}/comments`），解析元数据，把发现 ID 与 comment ID 的对应关系写进 `pr_findings`，增量复审时用它回复原线程（见 7.5）。
 - 发布前重新读取 PR：已经发布、PR 不处于 open、或 PR head 已经变化时拒绝发布；head 变化提示草稿已过期，需要重新生成。GitHub 返回错误时原样报告，不改写内容后自动重试。
 - GitHub token 依次从 `GH_TOKEN`、`GITHUB_TOKEN`、`gh auth token` 获取；`margo pr` 用它读取 PR 元数据，`margo post` 用它发布 review。token 只在 `internal/gh` 内使用，不会进入任何提示词、草稿、日志或工具输出。
 

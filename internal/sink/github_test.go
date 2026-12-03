@@ -104,7 +104,7 @@ func TestGitHubReviewChineseLabelsAndCommentFields(t *testing.T) {
 	}
 	for _, part := range []string{
 		`<!-- margo {"id":"fmulti","kind":"bug"} -->`,
-		"**[bug/high] multi-line bug**",
+		"🟠 **multi-line bug**",
 		"示例: multi-line example",
 		"修复方向: multi-line fix",
 		"<details><summary>证据</summary>",
@@ -152,6 +152,33 @@ func TestGitHubReviewEnglishLabels(t *testing.T) {
 	}
 	if !strings.Contains(body, "Margo review of abcdef1: 3 findings, 2 inline comments; 0 resolved.") {
 		t.Fatalf("summary did not count only posted findings:\n%s", body)
+	}
+}
+
+func TestRenderGitHubFindingSeverityLights(t *testing.T) {
+	labels := labelsFor("en")
+	tests := []struct {
+		name     string
+		severity finding.Severity
+		kind     finding.Kind
+		want     string
+	}{
+		{name: "critical", severity: finding.SeverityCritical, kind: finding.KindBug, want: "🔴 **title**"},
+		{name: "high", severity: finding.SeverityHigh, kind: finding.KindBug, want: "🟠 **title**"},
+		{name: "medium", severity: finding.SeverityMedium, kind: finding.KindBug, want: "🟡 **title**"},
+		{name: "low", severity: finding.SeverityLow, kind: finding.KindBug, want: "🟢 **title**"},
+		{name: "info", severity: finding.SeverityInfo, kind: finding.KindBug, want: "🔵 **title**"},
+		{name: "empty", severity: "", kind: finding.KindBug, want: "**title**"},
+		{name: "security suffix", severity: finding.SeverityMedium, kind: finding.KindSecurity, want: "🟡 **title** · security"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rendered := renderGitHubFinding(finding.Finding{ID: "f1", Kind: tc.kind, Severity: tc.severity, Title: "title", Scenario: "scenario"}, labels)
+			lines := strings.Split(rendered, "\n")
+			if len(lines) < 2 || lines[1] != tc.want {
+				t.Fatalf("title line %q want %q:\n%s", lines[1], tc.want, rendered)
+			}
+		})
 	}
 }
 
@@ -254,6 +281,8 @@ func TestVerdictRules(t *testing.T) {
 		expect string
 	}{
 		{name: "high", draft: store.Draft{Findings: []finding.Finding{high}}, expect: VerdictChangesRequested},
+		{name: "posted critical", draft: store.Draft{Findings: []finding.Finding{verdictTestFinding("critical", finding.KindBug, finding.SeverityCritical)}}, expect: VerdictChangesRequested},
+		{name: "posted medium", draft: store.Draft{Findings: []finding.Finding{verdictTestFinding("medium", finding.KindBug, finding.SeverityMedium)}}, expect: VerdictApproved},
 		{name: "low only", draft: store.Draft{Findings: []finding.Finding{low}}, expect: VerdictApproved},
 		{name: "zero findings", draft: store.Draft{}, expect: VerdictApproved},
 		{name: "incomplete directions", draft: store.Draft{IncompleteDirections: []string{"1. data flow"}}, expect: VerdictNeedsDecision},
@@ -265,8 +294,11 @@ func TestVerdictRules(t *testing.T) {
 		{name: "dropped high", draft: store.Draft{Findings: []finding.Finding{high, low}}, drop: map[string]bool{"high": true}, expect: VerdictApproved},
 		{name: "investigate high not posted", draft: store.Draft{Findings: []finding.Finding{investigateHigh}}, expect: VerdictApproved},
 		{name: "open high recheck", draft: store.Draft{Rechecks: []finding.Recheck{recheck(finding.RecheckOpen, finding.SeverityHigh)}}, expect: VerdictChangesRequested},
+		{name: "open critical recheck", draft: store.Draft{Rechecks: []finding.Recheck{recheck(finding.RecheckOpen, finding.SeverityCritical)}}, expect: VerdictChangesRequested},
 		{name: "unclear high recheck", draft: store.Draft{Rechecks: []finding.Recheck{recheck(finding.RecheckUnclear, finding.SeverityHigh)}}, expect: VerdictNeedsDecision},
+		{name: "unclear critical recheck", draft: store.Draft{Rechecks: []finding.Recheck{recheck(finding.RecheckUnclear, finding.SeverityCritical)}}, expect: VerdictNeedsDecision},
 		{name: "open low recheck", draft: store.Draft{Rechecks: []finding.Recheck{recheck(finding.RecheckOpen, finding.SeverityLow)}}, expect: VerdictApproved},
+		{name: "open medium recheck", draft: store.Draft{Rechecks: []finding.Recheck{recheck(finding.RecheckOpen, finding.SeverityMedium)}}, expect: VerdictApproved},
 		{name: "unclear low recheck", draft: store.Draft{Rechecks: []finding.Recheck{recheck(finding.RecheckUnclear, finding.SeverityLow)}}, expect: VerdictApproved},
 		{name: "resolved high recheck", draft: store.Draft{Rechecks: []finding.Recheck{recheck(finding.RecheckResolved, finding.SeverityHigh)}}, expect: VerdictApproved},
 		{name: "open empty severity recheck", draft: store.Draft{Rechecks: []finding.Recheck{recheck(finding.RecheckOpen, "")}}, expect: VerdictApproved},
@@ -284,12 +316,13 @@ func TestVerdictRules(t *testing.T) {
 func TestGitHubReviewHeaderLines(t *testing.T) {
 	d := githubDraft("zh")
 	d.Model = "deepseek/deepseek-flash"
+	d.Effort = "max"
 	body, _, _, _ := GitHubReview(d, nil, nil)
 	lines := strings.Split(body, "\n")
 	want := []string{
 		`<!-- margo {"head":"abcdef1234567890"} -->`,
 		"Review: changes-requested",
-		"Reviewer: Margo (deepseek/deepseek-flash) @ `abcdef1`",
+		"Reviewer: [Margo](https://github.com/klarkxy/margo) (deepseek-flash, effort max) @ `abcdef1`",
 		"",
 		"Margo 审查 abcdef1：4 条意见，其中 3 条为行内评论；0 条已解决。",
 	}
@@ -308,11 +341,18 @@ func TestGitHubReviewHeaderLines(t *testing.T) {
 	d.Excluded = nil
 	body, comments, _, _ := GitHubReview(d, nil, nil)
 	lines = strings.Split(body, "\n")
-	if lines[1] != "Review: approved" || lines[2] != "Reviewer: Margo @ `abcdef1`" {
+	if lines[1] != "Review: approved" || lines[2] != "Reviewer: [Margo](https://github.com/klarkxy/margo) @ `abcdef1`" {
 		t.Fatalf("header lines:\n%s", strings.Join(lines[:5], "\n"))
 	}
 	if len(comments) != 1 {
 		t.Fatalf("low finding was not posted as a comment: %#v", comments)
+	}
+
+	d.Effort = "high"
+	body, _, _, _ = GitHubReview(d, nil, nil)
+	lines = strings.Split(body, "\n")
+	if lines[2] != "Reviewer: [Margo](https://github.com/klarkxy/margo) (effort high) @ `abcdef1`" {
+		t.Fatalf("effort-only header line:\n%s", strings.Join(lines[:5], "\n"))
 	}
 }
 
@@ -322,7 +362,7 @@ func TestGitHubReviewZeroFindingsHasApprovedBody(t *testing.T) {
 	if len(comments) != 0 || len(posted) != 0 || len(skipped) != 0 {
 		t.Fatalf("comments=%d posted=%d skipped=%d", len(comments), len(posted), len(skipped))
 	}
-	if !strings.Contains(body, "\nReview: approved\nReviewer: Margo (model) @ `abcdef1`\n\nMargo 审查 abcdef1：0 条意见") {
+	if !strings.Contains(body, "\nReview: approved\nReviewer: [Margo](https://github.com/klarkxy/margo) (model) @ `abcdef1`\n\nMargo 审查 abcdef1：0 条意见") {
 		t.Fatalf("body missing approved header:\n%s", body)
 	}
 }

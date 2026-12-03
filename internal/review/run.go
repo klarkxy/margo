@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"sync"
 	"time"
 
@@ -271,21 +272,23 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 
 func uniquifyFindingIDs(findings []finding.Finding) {
 	sink.SortFindings(findings)
-	used := map[string]bool{}
-	counts := map[string]int{}
+	groups := map[string][]int{}
 	for i := range findings {
-		base := findings[i].ID
-		counts[base]++
-		id := base
-		if counts[base] > 1 {
-			id = fmt.Sprintf("%s-%d", base, counts[base])
+		groups[findings[i].ID] = append(groups[findings[i].ID], i)
+	}
+	for base, idxs := range groups {
+		if len(idxs) == 1 {
+			continue
 		}
-		for used[id] {
-			counts[base]++
-			id = fmt.Sprintf("%s-%d", base, counts[base])
+		sort.SliceStable(idxs, func(a, b int) bool {
+			if findings[idxs[a]].StartLine != findings[idxs[b]].StartLine {
+				return findings[idxs[a]].StartLine < findings[idxs[b]].StartLine
+			}
+			return findings[idxs[a]].EndLine < findings[idxs[b]].EndLine
+		})
+		for n, fi := range idxs[1:] {
+			findings[fi].ID = fmt.Sprintf("%s-%d", base, n+2)
 		}
-		used[id] = true
-		findings[i].ID = id
 	}
 }
 

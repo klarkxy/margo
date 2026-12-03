@@ -185,7 +185,7 @@ margo post <draft-id> --yes --json
 
 标准输入为终端时，`margo post` 会提示人工确认；非交互环境下必须显式传入 `--yes`。使用 `--json` 时同样需要 `--yes`，并输出 `review_id` 和 `html_url`。同一份草稿同一时间只允许一个进程发布。以下情况会拒绝发布：草稿已发布、状态不为 `open`、对应 PR 已关闭或 head SHA 已变更（后两种情况会将草稿标为 `stale`）。发布成功后会创建一条 `event` 固定为 `COMMENT` 的 GitHub review：可锚定到改动行的发现作为行内评论，其余发现写入 review 正文。即使剔除后没有可发布发现、也没有已解决复查，草稿仍会发布为只有正文的 review，并作为下一轮增量审查的基线。
 
-review 正文以 Margo 的隐藏 head 元数据开始，随后是 `Review: <verdict>` 和 ``Reviewer: Margo (<model>) @ `<sha7>` ``（未记录模型时省略模型括号）。这两行固定为英文；其余各节使用配置语言。任一实际发布的新发现为 high，或任一 high 发现的复查结果仍为 `open` 时 verdict 是 `changes-requested`；否则存在未完整审查方向、文件因大小限制或 agent 失败而未审查，或任一 high 发现的复查结果为 `unclear` 时是 `needs-decision`；其余情况是 `approved`。`resolved` 复查和 low 发现的 `open` / `unclear` 复查不影响 verdict。low 新发现仍会发布，零新发现本身不妨碍 `approved`。
+review 正文以 Margo 的隐藏 head 元数据开始，随后是 `Review: <verdict>` 和 ``Reviewer: [Margo](https://github.com/klarkxy/margo) (<model>, effort <level>) @ `<sha7>` ``。该行中的 Margo 是指向 https://github.com/klarkxy/margo 的 Markdown 链接；括号内以逗号分隔去掉提供商前缀（最后一个 `/` 之后的部分）的模型名和 `effort <level>` 形式的推理强度，未记录的项省略，两者都未记录时省略整个括号。这两行固定为英文；其余各节使用配置语言。任一实际发布的新发现为 critical 或 high，或任一 critical/high 发现的复查结果仍为 `open` 时 verdict 是 `changes-requested`；否则存在未完整审查方向、文件因大小限制或 agent 失败而未审查，或任一 critical/high 发现的复查结果为 `unclear` 时是 `needs-decision`；其余情况是 `approved`。`resolved` 复查和 medium 及以下发现的 `open` / `unclear` 复查不影响 verdict。medium 及以下新发现仍会发布，零新发现本身不妨碍 `approved`。
 
 只有 `bug` 和 `security` 类型的发现会被发布。旧草稿中的 `investigate` 发现永不发布，仅在本地预览中标注为不发布。
 

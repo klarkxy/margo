@@ -63,6 +63,8 @@ func shortSHA(sha string) string {
 	return sha
 }
 
+const margoRepoURL = "https://github.com/klarkxy/margo"
+
 const (
 	VerdictApproved         = "approved"
 	VerdictChangesRequested = "changes-requested"
@@ -74,12 +76,12 @@ func Verdict(d store.Draft, drop map[string]bool) string {
 		if skippedByDropOrKind(f, drop) {
 			continue
 		}
-		if f.Severity == finding.SeverityHigh {
+		if f.Severity.Rank() >= finding.SeverityHigh.Rank() {
 			return VerdictChangesRequested
 		}
 	}
 	for _, recheck := range d.Rechecks {
-		if recheck.Status == finding.RecheckOpen && recheck.Severity == finding.SeverityHigh {
+		if recheck.Status == finding.RecheckOpen && recheck.Severity.Rank() >= finding.SeverityHigh.Rank() {
 			return VerdictChangesRequested
 		}
 	}
@@ -92,7 +94,7 @@ func Verdict(d store.Draft, drop map[string]bool) string {
 		}
 	}
 	for _, recheck := range d.Rechecks {
-		if recheck.Status == finding.RecheckUnclear && recheck.Severity == finding.SeverityHigh {
+		if recheck.Status == finding.RecheckUnclear && recheck.Severity.Rank() >= finding.SeverityHigh.Rank() {
 			return VerdictNeedsDecision
 		}
 	}
@@ -126,10 +128,35 @@ func headMetadata(sha string) string {
 	return string(data)
 }
 
+func severityLight(severity finding.Severity) string {
+	switch severity {
+	case finding.SeverityCritical:
+		return "🔴"
+	case finding.SeverityHigh:
+		return "🟠"
+	case finding.SeverityMedium:
+		return "🟡"
+	case finding.SeverityLow:
+		return "🟢"
+	case finding.SeverityInfo:
+		return "🔵"
+	default:
+		return ""
+	}
+}
+
 func renderGitHubFinding(f finding.Finding, labels githubLabels) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "<!-- margo %s -->\n", findingMetadata(f))
-	fmt.Fprintf(&b, "**[%s/%s] %s**\n\n", f.Kind, f.Severity, f.Title)
+	if light := severityLight(f.Severity); light != "" {
+		fmt.Fprintf(&b, "%s **%s**", light, f.Title)
+	} else {
+		fmt.Fprintf(&b, "**%s**", f.Title)
+	}
+	if f.Kind == finding.KindSecurity {
+		b.WriteString(" · security")
+	}
+	b.WriteString("\n\n")
 	b.WriteString(strings.TrimSpace(f.Scenario))
 	b.WriteByte('\n')
 	if f.Example != "" {
@@ -197,9 +224,16 @@ func GitHubReview(d store.Draft, drop map[string]bool, commentIDs map[string]int
 		}
 	}
 	summary := fmt.Sprintf(labels.summaryFormat, shortSHA(d.HeadSHA), len(posted), inlineCount, resolvedCount)
-	reviewer := "Reviewer: Margo"
+	reviewer := "Reviewer: [Margo](" + margoRepoURL + ")"
+	var model []string
 	if d.Model != "" {
-		reviewer += " (" + d.Model + ")"
+		model = append(model, d.Model[strings.LastIndex(d.Model, "/")+1:])
+	}
+	if d.Effort != "" {
+		model = append(model, "effort "+d.Effort)
+	}
+	if len(model) > 0 {
+		reviewer += " (" + strings.Join(model, ", ") + ")"
 	}
 	reviewer += " @ `" + shortSHA(d.HeadSHA) + "`"
 	header := fmt.Sprintf("<!-- margo %s -->\nReview: %s\n%s\n\n%s", headMetadata(d.HeadSHA), Verdict(d, drop), reviewer, summary)
