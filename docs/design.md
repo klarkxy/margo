@@ -406,7 +406,7 @@ Margo 不设验证阶段，也不过滤误报；是否采信由读者（作者�
 Source -> diff.Set（预算内）
   A 调研：一个 agent 了解这次改动，以一段文字总结结束
   ├─ B 规划：从 A 分叉，提出审查方向（JSON）
-  ├─ C/D/E 审查：B 结束后，每个方向从 A 分叉出一个审查 agent（并发，默认 3），提交发现（JSON）
+  ├─ C/D/E 审查：B 结束后，每个方向从 A 分叉出一个审查 agent（所有方向同时运行，不受 concurrency 限制），提交发现（JSON）
   -> 定位 -> 去重 -> 输出
 ```
 
@@ -428,7 +428,7 @@ B 规划：
 C/D/E 审查：
 
 - 每个方向的审查 agent 从 A 的完整记录分叉，不继承 B 的记录，末尾追加审查任务：B 给出的全部方向，以及“你负责第 k 个方向，其他方向由别人负责”。B 在规划时的推理可能带有初步判断，不应传给审查。
-- A 的记录对 B 和所有审查逐字节相同，整段都能命中缓存。B 已经完成预热，各审查直接按并发数发出。
+- A 的记录对 B 和所有审查逐字节相同，整段都能命中缓存。B 已经完成预热，各审查同时发出：方向最多 5 个，全部并行可以保证都在缓存有效期内命中 A 的前缀。
 - 每个审查都能看到整份 diff，只是从各自的方向去审，所以不按文件做覆盖检查。
 - 调研记录里的事实可以直接使用，但它没有下的结论要审查自己去查。沿着本方向需要的继续调研，是审查的本职工作。
 - 某个审查失败时，在输出中列出未完成的方向；全部失败时整次审查失败，与现在的处理方式相同。
@@ -673,7 +673,8 @@ margo serve（服务）─────────┘        ▲
 
 ### 11.4 轮询
 
-- 每隔 `interval`，对每个 `watch` 为真的仓库请求 `GET /repos/{o}/{r}/pulls?state=open&per_page=100`，按 `Link` 翻页，每页带 `If-None-Match`；返回 304 时不计入速率限制。遵守 `X-RateLimit-Remaining`、`X-RateLimit-Reset` 与 `Retry-After`，在剩余配额接近零时推迟到重置时间。每轮开始前重新读取 `config.json`（按修改时间判断）。
+- `watch.owners` 中的每个 owner 在服务启动时和之后最多每小时发现一次：`GET /users/{owner}/repos?type=owner&per_page=100`，按 `Link` 翻页；跳过 fork、archived、disabled 仓库。发现失败只按同类错误记一次日志，并继续用上次成功的列表。有效 watch 集合是显式 `repos[]`（`watch=true`）与发现仓库的并集，大小写不敏感去重，显式条目的 path/model/effort 优先。
+- 每隔 `interval`，对有效 watch 集合中的每个仓库请求 `GET /repos/{o}/{r}/pulls?state=open&per_page=100`，按 `Link` 翻页，每页带 `If-None-Match`；返回 304 时不计入速率限制。遵守 `X-RateLimit-Remaining`、`X-RateLimit-Reset` 与 `Retry-After`，在剩余配额接近零时推迟到重置时间。每轮开始前重新读取 `config.json`（按修改时间判断）。
 - 启动时用 `GET /user` 取当前用户的登录名，供 `who` 判断使用。
 - `who`：`mine`（作者是自己）、`requested`（自己在 `requested_reviewers` 中）、`all`。**PR 一旦符合条件，就设 `tracked = 1`，一直跟踪到关闭**：用户的 token 发布 review 后，GitHub 会把用户从 `requested_reviewers` 中移除，不这样做的话之后的 push 就检测不到了。
 - 草稿状态的 PR 跳过。`author_association` 不在 `authors` 列表中的 PR 不自动入队（`eligible = 0`），只在托盘中列出，由人手动触发。

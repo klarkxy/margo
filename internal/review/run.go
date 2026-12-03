@@ -500,7 +500,6 @@ func runDirectionReviewers(ctx context.Context, opts Options, common CommonPromp
 	failures := make([]Failure, len(directions))
 	errs := make([]error, len(directions))
 	reports := make([]AgentReport, len(directions))
-	sem := make(chan struct{}, opts.Concurrency)
 	var wg sync.WaitGroup
 	var progressMu sync.Mutex
 	done := 0
@@ -517,8 +516,6 @@ func runDirectionReviewers(ctx context.Context, opts Options, common CommonPromp
 		go func() {
 			defer wg.Done()
 			defer finished()
-			sem <- struct{}{}
-			defer func() { <-sem }()
 			k := i + 1
 			directionLabel := fmt.Sprintf("%d. %s", k, direction.Name)
 			name := fmt.Sprintf("reviewer-d%d", k)
