@@ -173,23 +173,38 @@ func protocolPreference(model string) []string {
 	return out
 }
 
+func doctorScore(r store.DoctorResult) int {
+	score := 0
+	if r.ToolsOK {
+		score += 4
+	}
+	if r.SystemOK {
+		score += 2
+	}
+	if r.CacheOK {
+		score += 1
+	}
+	return score
+}
+
 func chooseProtocol(model string, results []store.DoctorResult) string {
-	byProtocol := map[string]store.DoctorResult{}
-	for _, r := range results {
-		byProtocol[r.Protocol] = r
-	}
-	preference := protocolPreference(model)
-	for _, protocol := range preference {
-		if r, ok := byProtocol[protocol]; ok && r.SystemOK && r.ToolsOK && r.CacheOK {
-			return protocol
+	best := ""
+	bestScore := -1
+	for _, protocol := range protocolPreference(model) {
+		for _, r := range results {
+			if r.Protocol != protocol {
+				continue
+			}
+			if score := doctorScore(r); score > bestScore {
+				bestScore = score
+				best = protocol
+			}
 		}
 	}
-	for _, protocol := range preference {
-		if r, ok := byProtocol[protocol]; ok && r.ToolsOK && r.CacheOK {
-			return protocol
-		}
+	if best == "" {
+		return GuessProtocol(model)
 	}
-	return GuessProtocol(model)
+	return best
 }
 
 func Doctor(ctx context.Context, provider Provider, model string) ([]store.DoctorResult, string, error) {

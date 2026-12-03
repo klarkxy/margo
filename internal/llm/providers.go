@@ -40,13 +40,15 @@ func ClientForModel(ctx context.Context, cfg store.Config, model string) (*Resol
 	if err != nil {
 		return nil, err
 	}
-	protocol := ""
+	protocol := provider.Protocol
 	contextWindow := 0
 	if provider.Name == "magpie" {
 		if models, err := ListMagpieModels(ctx, provider); err == nil {
 			for _, item := range models {
 				if item.ID == modelID {
-					protocol = nativeProtocol(modelID, item.NativeEndpoints)
+					if protocol == "" {
+						protocol = nativeProtocol(modelID, item.NativeEndpoints)
+					}
 					contextWindow = item.ContextWindow
 					break
 				}

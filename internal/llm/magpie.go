@@ -74,8 +74,8 @@ func ListMagpieModels(ctx context.Context, provider Provider) ([]MagpieModel, er
 		return nil, err
 	}
 	req.Header.Set("User-Agent", "Margo/"+Version)
-	if provider.APIKey != "" {
-		req.Header.Set("Authorization", "Bearer "+provider.APIKey)
+	if key := apiKey(provider); key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {

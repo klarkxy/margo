@@ -130,3 +130,72 @@ func TestClientForModelMagpieNativeEndpointsSkipsDoctor(t *testing.T) {
 		t.Fatalf("/v1/models was called %d times", got)
 	}
 }
+
+func TestChooseProtocolChatOnlyVendorWithoutCache(t *testing.T) {
+	// Chat-only vendor: system and tools pass on chat, cache reports nothing anywhere.
+	// The fallback must stay on chat instead of jumping to the guessed responses endpoint.
+	results := []store.DoctorResult{
+		doctorResultForProtocol(ProtocolOpenAIResponses, false, false, false),
+		doctorResultForProtocol(ProtocolAnthropic, false, false, false),
+		doctorResultForProtocol(ProtocolOpenAIChat, true, true, false),
+	}
+	if got := chooseProtocol("vendor/code-model", results); got != ProtocolOpenAIChat {
+		t.Fatalf("chooseProtocol = %q, want %q", got, ProtocolOpenAIChat)
+	}
+}
+
+func TestChooseProtocolFullPassBeatsCacheless(t *testing.T) {
+	results := []store.DoctorResult{
+		doctorResultForProtocol(ProtocolOpenAIResponses, true, true, true),
+		doctorResultForProtocol(ProtocolAnthropic, false, false, false),
+		doctorResultForProtocol(ProtocolOpenAIChat, true, true, false),
+	}
+	if got := chooseProtocol("vendor/code-model", results); got != ProtocolOpenAIResponses {
+		t.Fatalf("chooseProtocol = %q, want %q", got, ProtocolOpenAIResponses)
+	}
+}
+
+func TestListMagpieModelsSendsEnvAPIKey(t *testing.T) {
+	t.Setenv("MARGO_TEST_MAGPIE_KEY", "test-key-123")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("Authorization"); got != "Bearer test-key-123" {
+			http.Error(w, "missing bearer "+got, http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"m","tool_call":true}]}`))
+	}))
+	defer server.Close()
+	models, err := ListMagpieModels(context.Background(), Provider{Name: "magpie", BaseURL: server.URL, APIKeyEnv: "MARGO_TEST_MAGPIE_KEY"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(models) != 1 {
+		t.Fatalf("models %#v", models)
+	}
+}
+
+func TestClientForModelKeepsExplicitProtocol(t *testing.T) {
+	restore := store.SetCacheDirForTest(t.TempDir())
+	t.Cleanup(restore)
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		http.Error(w, "unexpected request", http.StatusInternalServerError)
+	}))
+	defer server.Close()
+	cfg := store.Config{Providers: []store.ProviderConfig{{Name: "vendor", Protocol: ProtocolOpenAIChat, BaseURL: server.URL}}}
+	resolved, err := ClientForModel(context.Background(), cfg, "vendor/code-model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resolved.Protocol != ProtocolOpenAIChat || resolved.Provider.Protocol != ProtocolOpenAIChat {
+		t.Fatalf("protocol %q provider %q", resolved.Protocol, resolved.Provider.Protocol)
+	}
+	if resolved.Doctor != nil {
+		t.Fatalf("doctor results were populated: %#v", resolved.Doctor)
+	}
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("probes hit server %d times", got)
+	}
+}

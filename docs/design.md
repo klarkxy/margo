@@ -207,7 +207,7 @@ magpie 自动接入：
 
 手动运行时即使模型已有 `native_endpoints` 也仍然逐项检测，并在输出中注明实际审查协议来自该字段。
 
-选择顺序：猜测的原生协议、`openai-responses`、`anthropic`、`openai-chat`（去重）。优先选择三项全部通过的协议；都不全过时，容许 system 检测失败，但要求工具调用与缓存通过；仍没有符合条件的协议时使用猜测结果。部分模型（例如 grok-4.7）会把复述随机串的 system 检测当成注入而拒绝，因此需要这种容忍。
+选择方式：每个协议按检测结果打分，工具调用通过计 4 分、system 送达计 2 分、缓存命中计 1 分，取总分最高的协议；同分时按猜测的原生协议、`openai-responses`、`anthropic`、`openai-chat` 的顺序取前者；没有任何检测结果时使用猜测结果。工具调用权重最高，因为流式工具调用不完整时审查根本无法运行；system 权重高于缓存，因为 system 被丢弃会让审查行为偏离设计，而缓存只影响成本和速度。这样 system 与工具都通过但不上报缓存命中的供应商（例如只支持 chat 的供应商）仍然落在可用的协议上，而部分模型（例如 grok-4.7）把复述随机串的 system 检测当成注入而拒绝时，也能凭工具和缓存得分入选。供应商在配置中显式写了 `protocol` 时直接使用，不做检测。
 
 协议实测结论（前缀约 4800 token，同一流式请求连发两次）：
 
@@ -215,7 +215,7 @@ magpie 自动接入：
 - `openai-responses`：正常命中前缀缓存（`input_tokens_details.cached_tokens`）；usage 在 `response.completed` 事件返回。
 - `anthropic`：原生支持 Anthropic 协议的供应商可正常送达 `system`、完成流式工具调用并报告 `cache_read_input_tokens`；但部分中转网关在将其他后端转换到 `anthropic` 协议时会整段丢弃 `system`。
 
-因此协议选择不能仅靠模型名猜测；magpie 宣告原生端点时直接使用端点信息，否则以 `margo doctor` 的检测结果按上述顺序选择，优先保留能完整使用工具与缓存的协议。
+因此协议选择不能仅靠模型名猜测；magpie 宣告原生端点时直接使用端点信息，否则以 `margo doctor` 的检测结果按上述打分规则选择。
 
 模型：
 

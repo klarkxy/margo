@@ -51,6 +51,14 @@ func (c *Client) idleTimeout(d time.Duration) time.Duration {
 	return 120 * time.Second
 }
 
+func apiKey(p Provider) string {
+	key := p.APIKey
+	if key == "" && p.APIKeyEnv != "" {
+		key = strings.TrimSpace(os.Getenv(p.APIKeyEnv))
+	}
+	return key
+}
+
 func endpoint(base, path string) string {
 	base = strings.TrimRight(base, "/")
 	if strings.HasSuffix(base, "/v1") && strings.HasPrefix(path, "/v1/") {
@@ -84,11 +92,7 @@ func (c *Client) newRequest(ctx context.Context, protocol string, payload any) (
 	if c.UserAgent != "" {
 		req.Header.Set("User-Agent", c.UserAgent)
 	}
-	key := c.Provider.APIKey
-	if key == "" && c.Provider.APIKeyEnv != "" {
-		key = strings.TrimSpace(os.Getenv(c.Provider.APIKeyEnv))
-	}
-	if key != "" {
+	if key := apiKey(c.Provider); key != "" {
 		req.Header.Set("Authorization", "Bearer "+key)
 		if protocol == ProtocolAnthropic {
 			req.Header.Set("x-api-key", key)
