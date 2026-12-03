@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/gofrs/flock"
@@ -43,18 +44,22 @@ func Run(ctx context.Context, logw io.Writer) error {
 	defer db.Close()
 	cfg, err := store.LoadConfig()
 	if err != nil {
-		return err
+		fmt.Fprintf(logw, "could not load config.json, starting without identity constraints; the error is reported again each poll until fixed: %v\n", err)
+		cfg = store.Config{}
 	}
 	github, err := gh.NewClientFor(ctx, cfg.GitHub.User)
 	if err != nil {
 		return err
 	}
-	if cfg.GitHub.User != "" {
+	if strings.TrimSpace(cfg.GitHub.User) != "" {
 		login, err := github.VerifyIdentity(ctx)
 		if err != nil {
 			return err
 		}
 		fmt.Fprintf(logw, "GitHub identity: %s\n", login)
+		if cfg.Watch.Who == "" || cfg.Watch.Who == "mine" {
+			fmt.Fprintf(logw, "warning: github.user is %q, so watch.who=mine compares PR authors against the bot account and matches nothing; set watch.who to \"all\" or \"requested\" in config.json\n", cfg.GitHub.User)
+		}
 	}
 	svc := service.New(service.Options{DB: db, GitHub: github, LoadConfig: store.LoadConfig, Review: nil, Logf: func(format string, args ...any) {
 		fmt.Fprintf(logw, time.Now().Format("2006-01-02 15:04:05")+" "+format+"\n", args...)

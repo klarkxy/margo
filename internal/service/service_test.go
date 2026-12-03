@@ -747,3 +747,38 @@ func TestEffectiveWatchReposExplicitEntryWins(t *testing.T) {
 		t.Fatalf("discovered entry %#v", repos[1])
 	}
 }
+
+func TestReconcileVanishedReposGuardsUnknownDiscovery(t *testing.T) {
+	f := newFixture(t, "all")
+	upsert := func(repo string) {
+		if err := f.db.UpsertPull(store.Pull{Repo: repo, Number: 9, State: "open", HeadSHA: "x"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	upsert("o/vanished")
+	cfg := store.Config{Repos: []store.RepoConfig{{Name: "o/r", Watch: true}}}
+	cfg.Watch.Owners = []string{"o"}
+
+	// Owner discovery never succeeded: the pull must stay open.
+	f.svc.reconcileVanishedRepos(context.Background(), []store.RepoConfig{{Name: "o/r", Watch: true}}, cfg)
+	pull, err := f.db.GetPull("o/vanished", 9)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pull.State != "open" {
+		t.Fatalf("unknown discovery must not close pulls, state=%s", pull.State)
+	}
+
+	// Discovery succeeded and the repo is absent: the pull closes.
+	f.svc.mu.Lock()
+	f.svc.discovered["o"] = []gh.Repo{}
+	f.svc.mu.Unlock()
+	f.svc.reconcileVanishedRepos(context.Background(), []store.RepoConfig{{Name: "o/r", Watch: true}}, cfg)
+	pull, err = f.db.GetPull("o/vanished", 9)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pull.State != "closed" {
+		t.Fatalf("vanished repo pull should close, state=%s", pull.State)
+	}
+}

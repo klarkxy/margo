@@ -131,3 +131,38 @@ func TestResolveRepoDirFailedCloneLeavesNoDirAndNonOwnerErrors(t *testing.T) {
 		t.Fatalf("non-owner attempted clone; calls=%d", calls.Load())
 	}
 }
+
+func TestCachedRepoDirSanitizesReservedNames(t *testing.T) {
+	cleanup := store.SetCacheDirForTest(t.TempDir())
+	t.Cleanup(cleanup)
+	for _, name := range []string{"con", "nul", "aux", "com1", "lpt9", "CON"} {
+		dir, err := CachedRepoDir("owner", name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		base := filepath.Base(dir)
+		if !strings.HasPrefix(base, "_") {
+			t.Errorf("%s: base %q not prefixed", name, base)
+		}
+	}
+	dir, err := CachedRepoDir("owner", "repo.")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.HasSuffix(filepath.Base(dir), ".") {
+		t.Errorf("trailing dot survived: %q", filepath.Base(dir))
+	}
+}
+
+func TestValidGitHubNameRejectsTraversal(t *testing.T) {
+	for _, bad := range []string{"", ".", "..", "a/b", "a\b", "a b", "../x"} {
+		if validGitHubName(bad) {
+			t.Errorf("%q should be rejected", bad)
+		}
+	}
+	for _, good := range []string{"margo", "klarkxy", "a.b-c_d"} {
+		if !validGitHubName(good) {
+			t.Errorf("%q should be accepted", good)
+		}
+	}
+}

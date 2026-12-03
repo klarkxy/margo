@@ -283,31 +283,52 @@ func (s *Service) pollRepo(ctx context.Context, cfg store.Config, settings store
 		if stored.State != "open" || seen[stored.Number] {
 			continue
 		}
-		if err := s.db.RequestCancel(repo, stored.Number, store.CancelStop); err != nil {
-			s.logRepoError(repo, err)
-			continue
-		}
-		if err := s.db.CancelQueuedJobs(repo, stored.Number); err != nil {
-			s.logRepoError(repo, err)
-			continue
-		}
-		if err := s.db.DiscardErrorJobs(repo, stored.Number); err != nil {
-			s.logRepoError(repo, err)
-			continue
-		}
-		if err := s.db.MarkPRDraftsStale(owner, repoName, stored.Number); err != nil {
-			s.logRepoError(repo, err)
-			continue
-		}
-		stored.State = "closed"
-		_ = s.db.UpsertPull(stored)
-		if repoCfg.Path != "" {
-			if cmd, err := gitx.Command(ctx, repoCfg.Path, "update-ref", "-d", fmt.Sprintf("refs/margo/pull/%d/head", stored.Number)); err == nil {
-				_ = cmd.Run()
-			}
-		}
+		s.closePull(ctx, repo, owner, repoName, repoGitDir(repoCfg, owner, repoName), stored)
 	}
 	return nil
+}
+
+// repoGitDir locates the clone whose refs/margo/pull refs track a watched
+// repo: the configured checkout when there is one, otherwise the cached
+// discovery clone when it exists.
+func repoGitDir(repoCfg store.RepoConfig, owner, repoName string) string {
+	if strings.TrimSpace(repoCfg.Path) != "" {
+		return repoCfg.Path
+	}
+	cached, err := runner.CachedRepoDir(owner, repoName)
+	if err != nil {
+		return ""
+	}
+	if _, err := os.Stat(filepath.Join(cached, ".git")); err != nil {
+		return ""
+	}
+	return cached
+}
+
+func (s *Service) closePull(ctx context.Context, repo, owner, repoName, gitDir string, stored store.Pull) {
+	if err := s.db.RequestCancel(repo, stored.Number, store.CancelStop); err != nil {
+		s.logRepoError(repo, err)
+		return
+	}
+	if err := s.db.CancelQueuedJobs(repo, stored.Number); err != nil {
+		s.logRepoError(repo, err)
+		return
+	}
+	if err := s.db.DiscardErrorJobs(repo, stored.Number); err != nil {
+		s.logRepoError(repo, err)
+		return
+	}
+	if err := s.db.MarkPRDraftsStale(owner, repoName, stored.Number); err != nil {
+		s.logRepoError(repo, err)
+		return
+	}
+	stored.State = "closed"
+	_ = s.db.UpsertPull(stored)
+	if gitDir != "" {
+		if cmd, err := gitx.Command(ctx, gitDir, "update-ref", "-d", fmt.Sprintf("refs/margo/pull/%d/head", stored.Number)); err == nil {
+			_ = cmd.Run()
+		}
+	}
 }
 
 func watchedOwners(cfg store.Config) []string {
@@ -331,9 +352,6 @@ func (s *Service) refreshDiscoveredRepos(ctx context.Context, cfg store.Config) 
 		s.mu.Lock()
 		last := s.discoveryAt[key]
 		due := last.IsZero() || s.now().Sub(last) >= time.Hour
-		if due {
-			s.discoveryAt[key] = s.now()
-		}
 		s.mu.Unlock()
 		if !due {
 			continue
@@ -351,6 +369,7 @@ func (s *Service) refreshDiscoveredRepos(ctx context.Context, cfg store.Config) 
 			kept = append(kept, repo)
 		}
 		s.mu.Lock()
+		s.discoveryAt[key] = s.now()
 		s.discovered[key] = kept
 		s.mu.Unlock()
 	}
@@ -412,7 +431,8 @@ func (s *Service) PollOnce(ctx context.Context) error {
 		return err
 	}
 	s.refreshDiscoveredRepos(ctx, cfg)
-	for _, repoCfg := range s.effectiveWatchRepos(cfg) {
+	repos := s.effectiveWatchRepos(cfg)
+	for _, repoCfg := range repos {
 		if remaining, reset, ok := s.github.RateLimit(); ok && remaining < 10 && reset.After(s.now()) {
 			break
 		}
@@ -420,7 +440,62 @@ func (s *Service) PollOnce(ctx context.Context) error {
 			s.logRepoError(repoCfg.Name, err)
 		}
 	}
+	s.reconcileVanishedRepos(ctx, repos, cfg)
 	return nil
+}
+
+// reconcileVanishedRepos closes pulls whose repos are no longer watched, for
+// example after a rename, archival or deletion dropped them from discovery.
+// Without this their rows would stay open in the tray forever and re-enter
+// as duplicates under the new name.
+func (s *Service) reconcileVanishedRepos(ctx context.Context, repos []store.RepoConfig, cfg store.Config) {
+	watched := map[string]bool{}
+	byName := map[string]store.RepoConfig{}
+	for _, repoCfg := range repos {
+		key := strings.ToLower(repoCfg.Name)
+		watched[key] = true
+		byName[key] = repoCfg
+	}
+	// An owner listed in watch.owners whose discovery has never succeeded
+	// (typically right after a restart while the network is still down) is
+	// unknown territory: its repos might still exist, so their pulls must not
+	// be closed. Owners not configured at all are always known.
+	knownOwner := map[string]bool{}
+	configuredOwners := map[string]bool{}
+	for _, owner := range watchedOwners(cfg) {
+		configuredOwners[strings.ToLower(owner)] = true
+	}
+	s.mu.Lock()
+	for owner := range configuredOwners {
+		if _, ok := s.discovered[owner]; ok {
+			knownOwner[owner] = true
+		}
+	}
+	s.mu.Unlock()
+	vanished := map[string]bool{}
+	for _, pull := range s.db.ListPulls() {
+		if pull.State != "open" || watched[strings.ToLower(pull.Repo)] {
+			continue
+		}
+		owner, _, ok := splitRepo(strings.ToLower(pull.Repo))
+		if ok && configuredOwners[owner] && !knownOwner[owner] {
+			continue
+		}
+		vanished[strings.ToLower(pull.Repo)] = true
+	}
+	for repo := range vanished {
+		owner, repoName, ok := splitRepo(repo)
+		if !ok {
+			continue
+		}
+		gitDir := repoGitDir(byName[repo], owner, repoName)
+		for _, stored := range s.db.OpenPulls(repo) {
+			if stored.State != "open" {
+				continue
+			}
+			s.closePull(ctx, repo, owner, repoName, gitDir, stored)
+		}
+	}
 }
 
 type jobTracker struct {

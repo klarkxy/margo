@@ -3,6 +3,7 @@ package runner
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"os"
@@ -83,6 +84,22 @@ var repoCloneURL = func(owner, repo string) string {
 	return "https://github.com/" + owner + "/" + repo + ".git"
 }
 
+// githubTokenForClone resolves a GitHub token for HTTPS clones through the
+// gh CLI, so private discovered repositories clone without an interactive
+// credential prompt. It is a variable so tests can stub it.
+var githubTokenForClone = func(ctx context.Context) string {
+	cmd := exec.CommandContext(ctx, "gh", "auth", "token")
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func basicAuth(token string) string {
+	return base64.StdEncoding.EncodeToString([]byte("x-access-token:" + token))
+}
+
 func watchOwnerConfigured(cfg store.Config, owner string) bool {
 	for _, configured := range cfg.Watch.Owners {
 		if strings.EqualFold(strings.TrimSpace(configured), owner) {
@@ -92,12 +109,51 @@ func watchOwnerConfigured(cfg store.Config, owner string) bool {
 	return false
 }
 
-func cachedRepoDir(owner, repo string) (string, error) {
+// CachedRepoDir is the cache clone location for an owner/repo pair. The
+// path segments are sanitized so Windows reserved device names and trailing
+// dots cannot produce invalid or colliding directories.
+func CachedRepoDir(owner, repo string) (string, error) {
 	cache, err := store.CacheDir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(cache, "repos", strings.ToLower(owner), strings.ToLower(repo)), nil
+	return filepath.Join(cache, "repos", safePathSegment(owner), safePathSegment(repo)), nil
+}
+
+func cachedRepoDir(owner, repo string) (string, error) {
+	return CachedRepoDir(owner, repo)
+}
+
+var windowsReservedNames = map[string]bool{
+	"con": true, "prn": true, "aux": true, "nul": true,
+	"com1": true, "com2": true, "com3": true, "com4": true, "com5": true,
+	"com6": true, "com7": true, "com8": true, "com9": true,
+	"lpt1": true, "lpt2": true, "lpt3": true, "lpt4": true, "lpt5": true,
+	"lpt6": true, "lpt7": true, "lpt8": true, "lpt9": true,
+}
+
+func safePathSegment(name string) string {
+	lower := strings.ToLower(name)
+	if windowsReservedNames[lower] {
+		return "_" + lower
+	}
+	return strings.TrimRight(lower, ". ") + strings.Repeat("_", len(lower)-len(strings.TrimRight(lower, ". ")))
+}
+
+// validGitHubName reports whether s is a plausible GitHub owner or repo name:
+// ASCII alphanumerics, dot, underscore and hyphen only, never empty, "." or
+// "..". Inputs that fail this check must never reach the filesystem.
+func validGitHubName(s string) bool {
+	if s == "" || s == "." || s == ".." {
+		return false
+	}
+	for _, c := range s {
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '_' || c == '-' {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 func ensureCachedRepoClone(ctx context.Context, owner, repo string) (string, error) {
@@ -124,14 +180,32 @@ func ensureCachedRepoClone(ctx context.Context, owner, repo string) (string, err
 	if _, err := os.Stat(dir); err == nil {
 		return "", fmt.Errorf("cached repo path %s exists but is not a git clone", dir)
 	}
+	// Clean up residue of interrupted earlier clones while holding the lock.
+	if entries, err := os.ReadDir(parent); err == nil {
+		prefix := "." + strings.ToLower(repo) + ".clone-"
+		for _, entry := range entries {
+			if entry.IsDir() && strings.HasPrefix(entry.Name(), prefix) {
+				_ = os.RemoveAll(filepath.Join(parent, entry.Name()))
+			}
+		}
+	}
 	tmp, err := os.MkdirTemp(parent, "."+strings.ToLower(repo)+".clone-")
 	if err != nil {
 		return "", err
 	}
-	cmd, err := gitx.Command(ctx, parent, "clone", repoCloneURL(owner, repo), tmp)
+	args := []string{"clone", repoCloneURL(owner, repo), tmp}
+	cmd, err := gitx.Command(ctx, parent, args...)
 	if err != nil {
 		_ = os.RemoveAll(tmp)
 		return "", err
+	}
+	cmd.Env = append(cmd.Env, "GIT_TERMINAL_PROMPT=0")
+	if token := githubTokenForClone(ctx); token != "" {
+		cmd.Env = append(cmd.Env,
+			"GIT_CONFIG_COUNT=1",
+			"GIT_CONFIG_KEY_0=http.https://github.com/.extraheader",
+			"GIT_CONFIG_VALUE_0=AUTHORIZATION: basic "+basicAuth(token),
+		)
 	}
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -140,7 +214,7 @@ func ensureCachedRepoClone(ctx context.Context, owner, repo string) (string, err
 		if message == "" {
 			message = err.Error()
 		}
-		return "", fmt.Errorf("git clone %s/%s: %s", owner, repo, message)
+		return "", fmt.Errorf("git clone %s/%s: %s (credentials come from gh; run gh auth login or gh auth setup-git for private repositories)", owner, repo, message)
 	}
 	if err := os.Rename(tmp, dir); err != nil {
 		_ = os.RemoveAll(tmp)
@@ -150,6 +224,9 @@ func ensureCachedRepoClone(ctx context.Context, owner, repo string) (string, err
 }
 
 func ResolveRepoDir(ctx context.Context, cfg store.Config, owner, repo string) (string, error) {
+	if !validGitHubName(owner) || !validGitHubName(repo) {
+		return "", fmt.Errorf("invalid GitHub owner or repo name %q", owner+"/"+repo)
+	}
 	name := owner + "/" + repo
 	entry := FindRepoEntryByName(cfg, owner, repo)
 	if entry != nil && strings.TrimSpace(entry.Path) != "" {

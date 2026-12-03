@@ -678,3 +678,48 @@ func TestListOwnerReposPagination(t *testing.T) {
 		t.Fatalf("repos %#v", repos)
 	}
 }
+
+func TestListOwnerReposEndpointSelection(t *testing.T) {
+	var paths []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/user":
+			fmt.Fprint(w, `{"login":"me"}`)
+		case r.URL.Path == "/users/someorg":
+			fmt.Fprint(w, `{"type":"Organization"}`)
+		case r.URL.Path == "/users/other":
+			fmt.Fprint(w, `{"type":"User"}`)
+		default:
+			fmt.Fprint(w, `[]`)
+		}
+	}))
+	defer server.Close()
+	c := testClient(server)
+	ctx := context.Background()
+
+	paths = nil
+	if _, err := c.ListOwnerRepos(ctx, "me"); err != nil {
+		t.Fatal(err)
+	}
+	if len(paths) == 0 || paths[len(paths)-1] != "/user/repos" {
+		t.Errorf("own account: got %v, want final /user/repos", paths)
+	}
+
+	paths = nil
+	if _, err := c.ListOwnerRepos(ctx, "someorg"); err != nil {
+		t.Fatal(err)
+	}
+	if len(paths) == 0 || paths[len(paths)-1] != "/orgs/someorg/repos" {
+		t.Errorf("org: got %v, want final /orgs/someorg/repos", paths)
+	}
+
+	paths = nil
+	if _, err := c.ListOwnerRepos(ctx, "other"); err != nil {
+		t.Fatal(err)
+	}
+	if len(paths) == 0 || paths[len(paths)-1] != "/users/other/repos" {
+		t.Errorf("other user: got %v, want final /users/other/repos", paths)
+	}
+}

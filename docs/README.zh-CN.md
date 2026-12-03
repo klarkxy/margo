@@ -223,7 +223,7 @@ go build ./cmd/margo-tray
 
 ## GitHub 认证
 
-未配置 `github.user` 时，GitHub token 按以下顺序解析：`GH_TOKEN`、`GITHUB_TOKEN`、`gh auth token`。配置 `github.user` 后，token 只来自 `gh auth token --hostname github.com --user <user>`；首次写请求前 Margo 会用 `GET /user` 验证登录名，不匹配时拒绝写入，因此不会用错误账号发布 review。`margo pr` 用它读取 PR 元数据，`margo post` 用它发布 review。token 仅在 GitHub 客户端内部使用，绝不会写入提示词、草稿、日志或错误信息。
+未配置 `github.user` 时，GitHub token 按以下顺序解析：`GH_TOKEN`、`GITHUB_TOKEN`、`gh auth token`。配置 `github.user` 后，token 只来自 `gh auth token --hostname github.com --user <user>`；首次写请求前 Margo 会用 `GET /user` 验证登录名，不匹配时拒绝写入，因此不会用错误账号发布 review。`margo pr` 用它读取 PR 元数据，`margo post` 用它发布 review。token 仅在 GitHub 客户端内部使用，绝不会写入提示词、草稿、日志或错误信息。`github.user` 只在服务启动时读取，修改后需重启服务生效。注意 `watch.who` 的比较基准是 token 对应的账号：配置 `github.user` 后默认值 `mine` 匹配的是 bot 账号而非用户本人，应把 `who` 设为 `requested` 或 `all`（服务启动时检测到这种组合会打印警告）。
 
 ## 许可证
 

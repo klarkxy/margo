@@ -254,8 +254,19 @@ func writeRequest(method, path string, body []byte) bool {
 		var payload struct {
 			Query string `json:"query"`
 		}
-		if err := json.Unmarshal(body, &payload); err == nil && strings.HasPrefix(strings.TrimSpace(payload.Query), "query") {
-			return false
+		if err := json.Unmarshal(body, &payload); err == nil {
+			query := strings.TrimSpace(payload.Query)
+			for strings.HasPrefix(query, "#") {
+				_, rest, ok := strings.Cut(query, "\n")
+				if !ok {
+					query = ""
+					break
+				}
+				query = strings.TrimSpace(rest)
+			}
+			if !strings.HasPrefix(query, "mutation") {
+				return false
+			}
 		}
 	}
 	return true
@@ -765,8 +776,27 @@ type Repo struct {
 	Private  bool
 }
 
+// ownerReposPath picks the repository listing endpoint for an owner.
+// /users/{owner}/repos only returns public repositories, so organizations go
+// through /orgs/{owner}/repos and the token owner's own account through
+// /user/repos, both of which include the private repositories the token can
+// see. Lookup failures fall back to the public endpoint.
+func (c *Client) ownerReposPath(ctx context.Context, owner string) string {
+	escaped := url.PathEscape(owner)
+	if login, err := c.CurrentUser(ctx); err == nil && strings.EqualFold(login, owner) {
+		return "/user/repos?type=owner&per_page=100"
+	}
+	var payload struct {
+		Type string `json:"type"`
+	}
+	if err := c.do(ctx, http.MethodGet, "/users/"+escaped, nil, &payload); err == nil && payload.Type == "Organization" {
+		return fmt.Sprintf("/orgs/%s/repos?type=all&per_page=100", escaped)
+	}
+	return fmt.Sprintf("/users/%s/repos?type=owner&per_page=100", escaped)
+}
+
 func (c *Client) ListOwnerRepos(ctx context.Context, owner string) ([]Repo, error) {
-	path := fmt.Sprintf("/users/%s/repos?type=owner&per_page=100", url.PathEscape(owner))
+	path := c.ownerReposPath(ctx, owner)
 	var repos []Repo
 	for path != "" {
 		status, header, data, err := c.doRaw(ctx, http.MethodGet, path, nil, nil)

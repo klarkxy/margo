@@ -311,3 +311,30 @@ func TestNewClientForUserFailureNamesUser(t *testing.T) {
 		t.Fatalf("err %v", err)
 	}
 }
+
+func TestWriteRequestGraphQL(t *testing.T) {
+	body := func(q string) []byte {
+		b, _ := json.Marshal(map[string]string{"query": q})
+		return b
+	}
+	cases := []struct {
+		name  string
+		query string
+		write bool
+	}{
+		{"mutation", "mutation { addComment(input:{}) { clientMutationId } }", true},
+		{"query", "query { viewer { login } }", false},
+		{"shorthand", "{ viewer { login } }", false},
+		{"comment then query", "# read-only\nquery { viewer { login } }", false},
+		{"comment then mutation", "# write\nmutation { x }", true},
+		{"leading blank lines", "\n\n  query { viewer { login } }", false},
+	}
+	for _, tc := range cases {
+		if got := writeRequest(http.MethodPost, "/graphql", body(tc.query)); got != tc.write {
+			t.Errorf("%s: writeRequest=%v want %v", tc.name, got, tc.write)
+		}
+	}
+	if writeRequest(http.MethodGet, "/repos/o/r", nil) {
+		t.Error("GET must never be a write")
+	}
+}
