@@ -3,6 +3,7 @@ package llm
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -95,10 +96,23 @@ func ListMagpieModels(ctx context.Context, provider Provider) ([]MagpieModel, er
 	return nil, lastErr
 }
 
+// listModelsTimeoutError reports the per-attempt cap expiring while the
+// caller's context is still valid. It implements net.Error so the service
+// classifies it as transient, and deliberately does not unwrap to
+// context.DeadlineExceeded, which the service treats as the job's own
+// deadline and never retries.
+type listModelsTimeoutError struct{ timeout time.Duration }
+
+func (e listModelsTimeoutError) Error() string {
+	return fmt.Sprintf("list models: no response within %s", e.timeout)
+}
+func (e listModelsTimeoutError) Timeout() bool   { return true }
+func (e listModelsTimeoutError) Temporary() bool { return true }
+
 func listMagpieModelsOnce(ctx context.Context, provider Provider) ([]MagpieModel, error) {
-	ctx, cancel := context.WithTimeout(ctx, listModelsTimeout)
+	child, cancel := context.WithTimeout(ctx, listModelsTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint(provider.BaseURL, "/v1/models"), nil)
+	req, err := http.NewRequestWithContext(child, http.MethodGet, endpoint(provider.BaseURL, "/v1/models"), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -108,16 +122,22 @@ func listMagpieModelsOnce(ctx context.Context, provider Provider) ([]MagpieModel
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
+		if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+			return nil, listModelsTimeoutError{listModelsTimeout}
+		}
 		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("list models: HTTP %d", resp.StatusCode)
+		return nil, &HTTPError{StatusCode: resp.StatusCode, Body: "list models"}
 	}
 	var payload struct {
 		Data []MagpieModel `json:"data"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+			return nil, listModelsTimeoutError{listModelsTimeout}
+		}
 		return nil, err
 	}
 	out := payload.Data[:0]

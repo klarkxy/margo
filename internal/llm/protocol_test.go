@@ -2,6 +2,8 @@ package llm
 
 import (
 	"context"
+	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -331,5 +333,75 @@ func TestListMagpieModelsGivesUpAfterRetry(t *testing.T) {
 	}
 	if got := calls.Load(); got != 2 {
 		t.Fatalf("/v1/models was called %d times, want 2", got)
+	}
+}
+
+func TestListMagpieModelsHTTPErrorIsRetryable(t *testing.T) {
+	defer func() { listModelsRetryBackoff = time.Second }()
+	listModelsRetryBackoff = time.Millisecond
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "broken", http.StatusInternalServerError)
+	}))
+	defer server.Close()
+	_, err := ListMagpieModels(context.Background(), Provider{Name: "magpie", BaseURL: server.URL})
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	var httpErr *HTTPError
+	if !errors.As(err, &httpErr) {
+		t.Fatalf("error %T (%v) is not an HTTPError", err, err)
+	}
+	if !httpErr.Retryable() {
+		t.Fatalf("HTTP %d not retryable", httpErr.StatusCode)
+	}
+}
+
+func TestListMagpieModelsTimeoutErrorIsTransientNotDeadline(t *testing.T) {
+	defer func() {
+		listModelsTimeout = 15 * time.Second
+		listModelsRetryBackoff = time.Second
+	}()
+	listModelsTimeout = 50 * time.Millisecond
+	listModelsRetryBackoff = time.Millisecond
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(300 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[]}`))
+	}))
+	defer server.Close()
+	_, err := ListMagpieModels(context.Background(), Provider{Name: "magpie", BaseURL: server.URL})
+	if err == nil {
+		t.Fatal("expected timeout error")
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("per-attempt timeout must not unwrap to context.DeadlineExceeded: %v", err)
+	}
+	var netErr net.Error
+	if !errors.As(err, &netErr) || !netErr.Timeout() {
+		t.Fatalf("timeout error %T (%v) is not a net.Error timeout", err, err)
+	}
+}
+
+func TestListMagpieModelsParentDeadlineStaysDeadline(t *testing.T) {
+	defer func() {
+		listModelsTimeout = 15 * time.Second
+		listModelsRetryBackoff = time.Second
+	}()
+	listModelsTimeout = time.Second
+	listModelsRetryBackoff = time.Millisecond
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(300 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[]}`))
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	_, err := ListMagpieModels(ctx, Provider{Name: "magpie", BaseURL: server.URL})
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("parent deadline must surface as context.DeadlineExceeded, got %v", err)
 	}
 }
