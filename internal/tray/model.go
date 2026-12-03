@@ -861,7 +861,13 @@ func (f configForm) toConfig(base store.Config) (store.Config, error) {
 		}
 	}
 	cfg.Providers = append([]store.ProviderConfig(nil), f.Providers...)
-	cfg.Repos = append([]store.RepoConfig(nil), f.Repos...)
+	repos := make([]store.RepoConfig, len(f.Repos))
+	for i, r := range f.Repos {
+		r.Name = strings.TrimSpace(r.Name)
+		r.Path = strings.TrimSpace(r.Path)
+		repos[i] = r
+	}
+	cfg.Repos = repos
 	cfg.People = append([]store.PersonConfig(nil), f.People...)
 	cfg.Watch.Interval = strings.TrimSpace(f.WatchInterval)
 	cfg.Watch.Who = whoValues[max(0, min(f.WatchWhoIdx, len(whoValues)-1))]

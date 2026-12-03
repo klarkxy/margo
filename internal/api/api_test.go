@@ -249,14 +249,14 @@ func TestConfigAndMetricsEndpoints(t *testing.T) {
 	next.Watch.Limits.PerHour = 8
 	next.Watch.Limits.PerDay = 50
 	next.Repos = []store.RepoConfig{
-		{Name: "o/r", Path: "/tmp/r", Watch: true},
+		{Name: " o/r ", Path: " /tmp/r ", Watch: true},
 		{Name: "acme/widget", Path: "", Watch: false, Model: "claude-opus"},
 	}
 	if _, err := client.SaveConfig(context.Background(), next); err != nil {
 		t.Fatalf("save config %v", err)
 	}
 	loaded, err := store.LoadConfig()
-	if err != nil || loaded.Model != "claude-sonnet" || loaded.Plan != "groups" || loaded.Language != "ja" || !loaded.Watch.AutoPost || loaded.Watch.Limits.PerHour != 8 || len(loaded.Repos) != 2 || loaded.Repos[1].Model != "claude-opus" {
+	if err != nil || loaded.Model != "claude-sonnet" || loaded.Plan != "groups" || loaded.Language != "ja" || !loaded.Watch.AutoPost || loaded.Watch.Limits.PerHour != 8 || len(loaded.Repos) != 2 || loaded.Repos[0].Path != "/tmp/r" || loaded.Repos[0].Name != "o/r" || loaded.Repos[1].Model != "claude-opus" {
 		t.Fatalf("loaded config %#v %v", loaded, err)
 	}
 

@@ -268,6 +268,10 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 		if !decode(w, r, &next) {
 			return
 		}
+		for i := range next.Repos {
+			next.Repos[i].Name = strings.TrimSpace(next.Repos[i].Name)
+			next.Repos[i].Path = strings.TrimSpace(next.Repos[i].Path)
+		}
 		if err := validateConfig(next); err != nil {
 			writeJSON(w, 400, map[string]string{"error": err.Error()})
 			return
