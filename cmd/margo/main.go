@@ -153,9 +153,16 @@ func runDoctor(args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	fmt.Printf("model: %s\nprovider: %s\nselected protocol: %s\n", modelID, provider.Name, selected)
+	effective, source := selected, "doctor probing"
 	if native != "" {
-		fmt.Printf("protocol source: magpie native_endpoints (%s)\n", native)
+		effective, source = native, "magpie native_endpoints"
+	}
+	if provider.Protocol != "" {
+		effective, source = provider.Protocol, "configured protocol"
+	}
+	fmt.Printf("model: %s\nprovider: %s\nselected protocol: %s (%s)\n", modelID, provider.Name, effective, source)
+	if effective != selected {
+		fmt.Printf("doctor probing would choose: %s\n", selected)
 	}
 	for _, r := range results {
 		fmt.Printf("%s: system=%v tools=%v cache=%v", r.Protocol, r.SystemOK, r.ToolsOK, r.CacheOK)
