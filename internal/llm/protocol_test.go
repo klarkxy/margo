@@ -1,9 +1,9 @@
 package llm
 
 import (
-	"fmt"
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -316,10 +316,10 @@ func TestListMagpieModelsRetriesOnce(t *testing.T) {
 
 func TestListMagpieModelsGivesUpAfterRetry(t *testing.T) {
 	defer func() {
-		listModelsTimeout = 15 * time.Second
+		listModelsAttemptCap = 2 * time.Minute
 		listModelsRetryBackoff = time.Second
 	}()
-	listModelsTimeout = 50 * time.Millisecond
+	listModelsAttemptCap = 50 * time.Millisecond
 	listModelsRetryBackoff = time.Millisecond
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -359,10 +359,10 @@ func TestListMagpieModelsHTTPErrorIsRetryable(t *testing.T) {
 
 func TestListMagpieModelsTimeoutErrorIsTransientNotDeadline(t *testing.T) {
 	defer func() {
-		listModelsTimeout = 15 * time.Second
+		listModelsAttemptCap = 2 * time.Minute
 		listModelsRetryBackoff = time.Second
 	}()
-	listModelsTimeout = 50 * time.Millisecond
+	listModelsAttemptCap = 50 * time.Millisecond
 	listModelsRetryBackoff = time.Millisecond
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		time.Sleep(300 * time.Millisecond)
@@ -385,10 +385,10 @@ func TestListMagpieModelsTimeoutErrorIsTransientNotDeadline(t *testing.T) {
 
 func TestListMagpieModelsParentDeadlineStaysDeadline(t *testing.T) {
 	defer func() {
-		listModelsTimeout = 15 * time.Second
+		listModelsAttemptCap = 2 * time.Minute
 		listModelsRetryBackoff = time.Second
 	}()
-	listModelsTimeout = time.Second
+	listModelsAttemptCap = time.Second
 	listModelsRetryBackoff = time.Millisecond
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		time.Sleep(300 * time.Millisecond)
@@ -443,9 +443,9 @@ func TestListModelsAttemptTimeoutRespectsCallerBudget(t *testing.T) {
 	}))
 	defer server2.Close()
 	defer close(server2mu)
-	short := listModelsTimeout
-	listModelsTimeout = 100 * time.Millisecond
-	defer func() { listModelsTimeout = short }()
+	short := listModelsAttemptCap
+	listModelsAttemptCap = 100 * time.Millisecond
+	defer func() { listModelsAttemptCap = short }()
 	if _, err := listMagpieModelsOnce(context.Background(), Provider{BaseURL: server2.URL, APIKey: "k"}); err == nil {
 		t.Fatal("expected the fixed cap to fire without a caller deadline")
 	} else if _, ok := err.(listModelsTimeoutError); !ok {

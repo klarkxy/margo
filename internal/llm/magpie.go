@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -69,7 +70,6 @@ type MagpieModel struct {
 	NativeEndpoints []string `json:"native_endpoints"`
 }
 
-var listModelsTimeout = 15 * time.Second
 var listModelsRetryBackoff = time.Second
 
 func ListMagpieModels(ctx context.Context, provider Provider) ([]MagpieModel, error) {
@@ -109,17 +109,26 @@ func (e listModelsTimeoutError) Error() string {
 func (e listModelsTimeoutError) Timeout() bool   { return true }
 func (e listModelsTimeoutError) Temporary() bool { return true }
 
-// attemptTimeout caps one listing attempt. Callers with their own deadline
-// keep their whole budget: a response arriving after the fixed cap but
-// before the caller's deadline must not be thrown away. Without a caller
-// deadline the fixed cap applies so a hung gateway cannot block forever.
+// listModelsAttemptCap bounds one listing attempt even when the caller's
+// own deadline is further out. /v1/models is a small JSON listing: two
+// minutes covers very cold gateway startups, and a response taking longer
+// is indistinguishable from a hang. Bounding the attempt keeps a hung
+// gateway from consuming an entire service job timeout, so the failure
+// stays classified as transient and the job gets retried.
+var listModelsAttemptCap = 2 * time.Minute
+
+// attemptTimeout caps one listing attempt. The caller's deadline always
+// rules when it is tighter; otherwise the attempt may run up to
+// listModelsAttemptCap, so responses arriving well after the old fixed
+// 15 second cap but within a realistic gateway startup time are accepted.
 func attemptTimeout(ctx context.Context) time.Duration {
+	timeout := listModelsAttemptCap
 	if deadline, ok := ctx.Deadline(); ok {
-		if remaining := time.Until(deadline); remaining > listModelsTimeout {
-			return remaining
+		if remaining := time.Until(deadline); remaining < timeout {
+			timeout = remaining
 		}
 	}
-	return listModelsTimeout
+	return timeout
 }
 
 func listMagpieModelsOnce(ctx context.Context, provider Provider) ([]MagpieModel, error) {
@@ -143,7 +152,8 @@ func listMagpieModelsOnce(ctx context.Context, provider Provider) ([]MagpieModel
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, &HTTPError{StatusCode: resp.StatusCode, Body: "list models"}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return nil, &HTTPError{StatusCode: resp.StatusCode, Body: "list models: " + strings.TrimSpace(string(body))}
 	}
 	var payload struct {
 		Data []MagpieModel `json:"data"`
