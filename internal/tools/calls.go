@@ -383,7 +383,7 @@ func (env Env) gitLog(ctx context.Context, raw json.RawMessage) (string, error) 
 	if err != nil {
 		return "", err
 	}
-	return notesText(notes) + out, nil
+	return capOutput(notesText(notes)+out, env.cap()), nil
 }
 
 func (env Env) blame(ctx context.Context, raw json.RawMessage) (string, error) {
@@ -426,7 +426,7 @@ func (env Env) blame(ctx context.Context, raw json.RawMessage) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return notesText(notes) + out, nil
+	return capOutput(notesText(notes)+out, env.cap()), nil
 }
 
 // grepOptions are the resolved arguments of a search.

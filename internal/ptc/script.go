@@ -16,6 +16,7 @@ import (
 	"go.starlark.net/syntax"
 
 	"github.com/klarkxy/margo/internal/agent"
+	"github.com/klarkxy/margo/internal/structured"
 )
 
 // maxEncodeDepth is the deepest nesting the argument encoder accepts. A
@@ -273,7 +274,11 @@ func (r *run) encodeArgs(tool agent.Tool, dict *starlark.Dict) (json.RawMessage,
 		b.Write(value)
 	}
 	b.WriteByte('}')
-	return json.RawMessage(b.String()), nil
+	args := json.RawMessage(b.String())
+	if err := structured.Validate(args, tool.Schema()); err != nil {
+		return nil, fmt.Errorf("tool %s: %v", tool.Name(), err)
+	}
+	return args, nil
 }
 
 // encodeValue converts a Starlark value to JSON.
