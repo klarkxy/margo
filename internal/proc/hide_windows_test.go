@@ -8,7 +8,15 @@ import (
 	"testing"
 )
 
-func TestHideWindowNilSysProcAttr(t *testing.T) {
+func stubConsole(t *testing.T, owned bool) {
+	t.Helper()
+	original := hasConsole
+	hasConsole = func() bool { return owned }
+	t.Cleanup(func() { hasConsole = original })
+}
+
+func TestHideWindowWithoutConsole(t *testing.T) {
+	stubConsole(t, false)
 	cmd := exec.Command("git", "status")
 	HideWindow(cmd)
 	if cmd.SysProcAttr == nil {
@@ -22,7 +30,17 @@ func TestHideWindowNilSysProcAttr(t *testing.T) {
 	}
 }
 
+func TestHideWindowWithConsoleLeavesFlagsUntouched(t *testing.T) {
+	stubConsole(t, true)
+	cmd := exec.Command("git", "status")
+	HideWindow(cmd)
+	if cmd.SysProcAttr != nil {
+		t.Fatalf("SysProcAttr was modified despite the console: %#v", cmd.SysProcAttr)
+	}
+}
+
 func TestHideWindowPreservesExistingCreationFlags(t *testing.T) {
+	stubConsole(t, false)
 	const createNewProcessGroup = 0x00000200
 	cmd := exec.Command("git", "status")
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNewProcessGroup}
@@ -35,5 +53,19 @@ func TestHideWindowPreservesExistingCreationFlags(t *testing.T) {
 	}
 	if !cmd.SysProcAttr.HideWindow {
 		t.Fatal("HideWindow is false")
+	}
+}
+
+func TestHideWindowWithConsoleKeepsExistingFlags(t *testing.T) {
+	stubConsole(t, true)
+	const createNewProcessGroup = 0x00000200
+	cmd := exec.Command("git", "status")
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNewProcessGroup}
+	HideWindow(cmd)
+	if cmd.SysProcAttr.CreationFlags != createNewProcessGroup {
+		t.Fatalf("CreationFlags changed despite the console: %#x", cmd.SysProcAttr.CreationFlags)
+	}
+	if cmd.SysProcAttr.HideWindow {
+		t.Fatal("HideWindow was set despite the console")
 	}
 }
