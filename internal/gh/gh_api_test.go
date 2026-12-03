@@ -580,3 +580,265 @@ func TestE2ERepoWriteGuardRejectsLabelWrite(t *testing.T) {
 		t.Fatalf("server saw %d requests", calls.Load())
 	}
 }
+
+func TestWriteIdentityGuard(t *testing.T) {
+	var userCalls, writeCalls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/user":
+			userCalls.Add(1)
+			fmt.Fprint(w, `{"login":"margorita114514"}`)
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/o/r/pulls/7/reviews":
+			writeCalls.Add(1)
+			fmt.Fprint(w, `{"id":1,"html_url":"u"}`)
+		case r.Method == http.MethodGet && r.URL.Path == "/x":
+			fmt.Fprint(w, `{}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	client := testClient(server)
+	client.User = "MARGORITA114514"
+	if err := client.do(context.Background(), http.MethodGet, "/x", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if userCalls.Load() != 0 {
+		t.Fatalf("read verified identity")
+	}
+	for i := 0; i < 2; i++ {
+		if _, err := client.CreateReview(context.Background(), "o", "r", 7, ReviewRequest{CommitID: "a", Body: "b"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if userCalls.Load() != 1 || writeCalls.Load() != 2 {
+		t.Fatalf("user=%d writes=%d", userCalls.Load(), writeCalls.Load())
+	}
+}
+
+func TestWriteIdentityGuardMismatchRefusesWrite(t *testing.T) {
+	var writeCalls, graphqlCalls, userCalls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/user" {
+			userCalls.Add(1)
+			fmt.Fprint(w, `{"login":"klarkxy"}`)
+			return
+		}
+		if r.URL.Path == "/graphql" {
+			graphqlCalls.Add(1)
+			fmt.Fprint(w, `{}`)
+			return
+		}
+		writeCalls.Add(1)
+		fmt.Fprint(w, `{}`)
+	}))
+	defer server.Close()
+	client := testClient(server)
+	client.User = "margorita114514"
+	if err := client.do(context.Background(), http.MethodPost, "/graphql", map[string]string{"query": "query { viewer { login } }"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if graphqlCalls.Load() != 1 || userCalls.Load() != 0 {
+		t.Fatalf("GraphQL read was blocked or verified: graphql=%d user=%d", graphqlCalls.Load(), userCalls.Load())
+	}
+	_, err := client.CreateReview(context.Background(), "o", "r", 7, ReviewRequest{CommitID: "a", Body: "b"})
+	if err == nil || !strings.Contains(err.Error(), "refusing to write as the wrong account") {
+		t.Fatalf("err %v", err)
+	}
+	if writeCalls.Load() != 0 {
+		t.Fatalf("write reached server")
+	}
+}
+
+func TestListOwnerReposPagination(t *testing.T) {
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/user":
+			fmt.Fprint(w, `{"login":"someoneelse"}`)
+		case "/users/o":
+			fmt.Fprint(w, `{"type":"User"}`)
+		case "/user/repos":
+			fmt.Fprint(w, `[]`)
+		case "/users/o/repos":
+			if r.URL.Query().Get("type") != "owner" || r.URL.Query().Get("per_page") != "100" {
+				t.Errorf("unexpected query %s", r.URL.RawQuery)
+			}
+			if r.URL.Query().Get("page") == "2" {
+				fmt.Fprint(w, `[{"name":"b","full_name":"o/b","private":true}]`)
+				return
+			}
+			w.Header().Set("Link", `<`+server.URL+`/users/o/repos?type=owner&per_page=100&page=2>; rel="next"`)
+			fmt.Fprint(w, `[{"name":"a","full_name":"o/a","fork":true}]`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	repos, _, err := testClient(server).ListOwnerRepos(context.Background(), "o")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(repos) != 2 || repos[0].FullName != "o/a" || !repos[0].Fork || repos[1].FullName != "o/b" || !repos[1].Private {
+		t.Fatalf("repos %#v", repos)
+	}
+}
+
+func TestListOwnerReposEndpointSelection(t *testing.T) {
+	var paths []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/user":
+			fmt.Fprint(w, `{"login":"me"}`)
+		case r.URL.Path == "/users/someorg":
+			fmt.Fprint(w, `{"type":"Organization"}`)
+		case r.URL.Path == "/users/other":
+			fmt.Fprint(w, `{"type":"User"}`)
+		default:
+			fmt.Fprint(w, `[]`)
+		}
+	}))
+	defer server.Close()
+	c := testClient(server)
+	ctx := context.Background()
+
+	contains := func(xs []string, want string) bool {
+		for _, x := range xs {
+			if x == want {
+				return true
+			}
+		}
+		return false
+	}
+	check := func(owner, wantPath string) {
+		t.Helper()
+		paths = nil
+		c.affiliated = nil
+		_, authoritative, err := c.ListOwnerRepos(ctx, owner)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !contains(paths, wantPath) {
+			t.Errorf("%s: got %v, want %s among them", owner, paths, wantPath)
+		}
+		if !contains(paths, "/user/repos") {
+			t.Errorf("%s: union listing must include /user/repos, got %v", owner, paths)
+		}
+		if !authoritative {
+			t.Errorf("%s: union listing is always authoritative", owner)
+		}
+	}
+	check("me", "/user/repos")
+	check("someorg", "/orgs/someorg/repos")
+	check("other", "/users/other/repos")
+}
+
+func TestListOwnerReposProbeFailureIsFatal(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/user" {
+			fmt.Fprint(w, `{"login":"me"}`)
+			return
+		}
+		if r.URL.Path == "/users/flaky" {
+			http.Error(w, "bad gateway", http.StatusBadGateway)
+			return
+		}
+		fmt.Fprint(w, `[]`)
+	}))
+	defer server.Close()
+	c := testClient(server)
+	if _, _, err := c.ListOwnerRepos(context.Background(), "flaky"); err == nil {
+		t.Fatal("probe failure must fail the listing instead of using the public endpoint")
+	}
+}
+
+func TestVerifyIdentityRetriesAfterSelfRefresh401(t *testing.T) {
+	// GET /user itself may answer 401; doRaw then swaps the token and
+	// retries successfully. The verification must converge on the new
+	// token instead of giving up because the token changed in flight.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Header.Get("Authorization") {
+		case "Bearer new-token":
+			fmt.Fprint(w, `{"login":"me"}`)
+		default:
+			w.WriteHeader(http.StatusUnauthorized)
+			fmt.Fprint(w, `{"message":"bad credentials"}`)
+		}
+	}))
+	defer server.Close()
+	c := testClient(server)
+	c.User = "me"
+	c.Token = "old-token"
+	c.TokenFunc = func(ctx context.Context) (string, error) { return "new-token", nil }
+	login, err := c.VerifyIdentity(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if login != "me" {
+		t.Fatalf("login=%q", login)
+	}
+	c.identityMu.Lock()
+	defer c.identityMu.Unlock()
+	if !c.identityVerified || c.verifiedToken != "new-token" {
+		t.Errorf("verified=%v token=%q, want bound to new-token", c.identityVerified, c.verifiedToken)
+	}
+}
+
+func TestListOwnerReposRefusesRedirects(t *testing.T) {
+	// A renamed owner answers 301 to the new login. Following it would
+	// return repositories of a different owner, which the prefix filter
+	// then reads as "everything vanished". The request must fail instead.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/user" {
+			fmt.Fprint(w, `{"login":"someoneelse"}`)
+			return
+		}
+		http.Redirect(w, r, "/renamed-target", http.StatusMovedPermanently)
+	}))
+	defer server.Close()
+	u, _ := url.Parse(server.URL)
+	c := &Client{BaseURL: "https://api.github.com", HTTP: &http.Client{
+		Transport:     rewriteHostTransport{target: u},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error { return http.ErrUseLastResponse },
+	}}
+	_, _, err := c.ListOwnerRepos(context.Background(), "oldname")
+	if err == nil {
+		t.Fatal("redirected listing must fail, not silently produce an empty authoritative result")
+	}
+}
+
+func TestAffiliatedCacheDiesWithTokenSwap(t *testing.T) {
+	var calls int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/user/repos" {
+			calls++
+		}
+		fmt.Fprint(w, `[]`)
+	}))
+	defer server.Close()
+	token := "token-a"
+	c := testClient(server)
+	c.TokenFunc = func(ctx context.Context) (string, error) { return token, nil }
+	c.Token = token
+	ctx := context.Background()
+	if _, err := c.affiliatedRepos(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.affiliatedRepos(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 {
+		t.Fatalf("cache hit expected, calls=%d", calls)
+	}
+	c.setToken("token-b")
+	if _, err := c.affiliatedRepos(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 2 {
+		t.Fatalf("token swap must invalidate the affiliated cache, calls=%d", calls)
+	}
+}

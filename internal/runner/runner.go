@@ -113,7 +113,7 @@ func ReviewPR(ctx context.Context, d Deps, req PRRequest) (PRResult, error) {
 	}
 	client := d.GitHub
 	if client == nil {
-		client, err = gh.NewClient(ctx)
+		client, err = gh.NewClientFor(ctx, d.Config.GitHub.User)
 		if err != nil {
 			return out, err
 		}
@@ -496,7 +496,7 @@ func Post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 	client := d.GitHub
 	if client == nil {
 		var err error
-		client, err = gh.NewClient(ctx)
+		client, err = gh.NewClientFor(ctx, d.Config.GitHub.User)
 		if err != nil {
 			return PostResult{}, err
 		}

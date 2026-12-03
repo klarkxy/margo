@@ -97,7 +97,8 @@ A provider with `protocol` set in the configuration is used as-is without probin
   "models": {
     "anthropic/claude-sonnet-5-5": { "effort": "high", "idle_timeout": "5m" }
   },
-  "watch": { "auto_post": false },
+  "github": { "user": "margorita114514" },
+  "watch": { "auto_post": false, "owners": ["klarkxy"] },
   "labels": {
     "approved": "review/approved",
     "changes_requested": "review/changes-requested",
@@ -128,6 +129,8 @@ Keys under `models` match the final selected model ID, whether it came from a fl
 `watch.auto_post` defaults to `false`. When it is `true`, successful service jobs (queued and polled reviews) post their drafts through the same path as manual posting, without additional content filtering; direct `margo pr` runs are unchanged. If automatic posting fails, the draft remains open for manual posting and the failure is written to the service log.
 
 The `labels` values shown above are the DS-Bot convention as an example. The block is optional and empty by default; when all fields are empty Margo makes no label API calls. After a successful post, Margo removes the configured verdict and re-review labels except the current verdict's label, then adds the verdict and reviewer labels that already exist in the repository. It never creates labels, and label API failures become warnings rather than posting failures.
+
+`watch.owners` enables owner-wide discovery for the service: at most once per hour per owner Margo lists the owner's repositories, skips forks, archived and disabled repositories, and watches them together with explicit `repos[]` entries. Explicit entries keep their path/model/effort settings. Discovered repositories without a configured path are cloned lazily under the Margo cache in `repos/<owner>/<repo>` when a job first needs them; `margo pr` uses the same fallback for owners in `watch.owners`.
 
 For `margo pr`, Margo matches the repo entry whose `name` equals the pull request's `owner/repo` (case-insensitively). For `margo review`, Margo first matches the git top-level path against repo entry paths, then falls back to matching entry names against the repository's git remotes. No model, effort, or timeout setting is ever read from the reviewed repository; its path and remotes are used only to locate the matching entry in `config.json`.
 
@@ -220,7 +223,7 @@ go build ./cmd/margo-tray
 
 ## GitHub authentication
 
-GitHub tokens are resolved in order: `GH_TOKEN`, `GITHUB_TOKEN`, then `gh auth token`. `margo pr` uses the token to read pull request metadata and `margo post` uses it to publish reviews. The token stays strictly inside the GitHub client and is never written to prompts, drafts, logs, or error messages.
+When `github.user` is empty, GitHub tokens are resolved in order: `GH_TOKEN`, `GITHUB_TOKEN`, then `gh auth token`. When `github.user` is set, the token comes only from `gh auth token --hostname github.com --user <user>`; before the first write Margo verifies `GET /user` and refuses to write if the login does not match, so reviews cannot be posted under the wrong account. `margo pr` uses the token to read pull request metadata and `margo post` uses it to publish reviews. The token stays strictly inside the GitHub client and is never written to prompts, drafts, logs, command lines, `.git/config`, or error messages; for cached clones it is injected into git subprocess environments only. `github.user` is read once at service startup; changes need a service restart. Note that `watch.who` compares PR authors against the token account: with `github.user` set, the default `who` of `mine` matches the bot account, not you, so set `who` to `requested` or `all` (the service warns at startup about this combination).
 
 ## License
 
