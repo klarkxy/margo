@@ -76,6 +76,10 @@ func (r *run) exec(code string) (result string) {
 		}
 	}()
 
+	if hint := pythonismHint(code); hint != "" {
+		return r.failure(errors.New(hint))
+	}
+
 	_, err := starlark.ExecFileOptions(fileOptions(), thread, ToolName, code, r.predeclared())
 	if err != nil {
 		return r.failure(err)
