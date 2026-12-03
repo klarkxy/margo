@@ -447,4 +447,17 @@ func TestSaveConfigNoDeadlockAndSync(t *testing.T) {
 	if savedKey != "configSaved" || m.cfgForm.PlanIdx != 1 {
 		t.Fatalf("unexpected post-save state: savedKey=%q planIdx=%d", savedKey, m.cfgForm.PlanIdx)
 	}
+
+	// Non-forced background Refresh must preserve in-progress NewRepo/NewProv/NewPerson inputs.
+	m.cfgForm.NewRepoName = "acme/widget"
+	m.cfgForm.NewRepoPath = "/tmp/widget"
+	m.cfgForm.NewProvName = "openai"
+	m.cfgForm.NewPersonLogin = "octocat"
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = m.syncConfigFormUI()
+	if m.cfgForm.NewRepoName != "acme/widget" || m.cfgForm.NewRepoPath != "/tmp/widget" || m.cfgForm.NewProvName != "openai" || m.cfgForm.NewPersonLogin != "octocat" {
+		t.Fatalf("background refresh clobbered draft inputs: %#v", m.cfgForm)
+	}
 }

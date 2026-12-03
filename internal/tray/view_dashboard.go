@@ -921,10 +921,8 @@ func (m *Model) settingsPage(c *ui.Context) {
 							AlignItems(ui.Center).
 							Children(func() {
 								neoHighlightPill(c, orDefault(repo.Name, repo.Path))
-								if repo.Path != "" && repo.Name != "" {
-									ui.Text(c, repo.Path).FontSize(11.5).TextColor(pal.Muted).MaxLines(1).Ellipsis("...").Grow(1)
-								} else {
-									ui.Spacer(c)
+								if neoField(c, "", &repo.Path, m.Text("cfgRepoPath")).Changed() {
+									markDirty()
 								}
 								if repo.Model != "" {
 									ui.Text(c, repo.Model).FontSize(11.5).Bold().TextColor(pal.Text)
@@ -1131,16 +1129,17 @@ func (m *Model) usagePage(c *ui.Context) {
 				Gap(12).
 				Children(func() {
 					neoSectionHeading(c, m.Text("uComposition"), neoYellow)
-					nonReasonOut := metrics.Usage.Output - metrics.Usage.Reasoning
-					if nonReasonOut < 0 {
-						nonReasonOut = 0
+					reasonShown := min(metrics.Usage.Reasoning, metrics.Usage.Output)
+					if reasonShown < 0 {
+						reasonShown = 0
 					}
+					nonReasonOut := metrics.Usage.Output - reasonShown
 					segs := []neoSegment{
 						{m.Text("uCacheRead"), float64(metrics.Usage.CacheRead), neoMint},
 						{m.Text("uCacheWrite"), float64(metrics.Usage.CacheWrite), neoPink},
 						{m.Text("uUncachedIn"), float64(metrics.Usage.UncachedInput), neoYellow},
 						{m.Text("uOutput"), float64(nonReasonOut), neoBlue},
-						{m.Text("uReasoning"), float64(metrics.Usage.Reasoning), neoCoral},
+						{m.Text("uReasoning"), float64(reasonShown), neoCoral},
 					}
 					neoStackedBar(c, segs)
 					ui.Row(c).FillWidth().Gap(14).Wrap().Children(func() {

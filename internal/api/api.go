@@ -665,8 +665,6 @@ func validateConfig(cfg store.Config) error {
 			if path == "" {
 				return fmt.Errorf("watched repo %q requires a local path", name)
 			}
-		} else if name != "" && path == "" {
-			return fmt.Errorf("repo %q requires a local path", name)
 		}
 	}
 	if cfg.IdleTimeout != "" {

@@ -219,8 +219,11 @@ func GitHubReview(d store.Draft, drop map[string]bool, commentIDs map[string]int
 	}
 	if len(resolvedBody) > 0 {
 		title := "Resolved"
-		if d.Language == "zh" {
+		switch d.Language {
+		case "zh":
 			title = "已解决"
+		case "ja":
+			title = "解決済み"
 		}
 		sections = append(sections, "## "+title+"\n\n"+strings.Join(resolvedBody, "\n"))
 	}
@@ -347,8 +350,11 @@ func ResolvedReply(language, findingID, headSHA, note string) string {
 		Resolved string `json:"resolved"`
 	}{Resolved: findingID})
 	sentence := "Resolved in `" + shortSHA(headSHA) + "`."
-	if language == "zh" {
+	switch language {
+	case "zh":
 		sentence = "已在 `" + shortSHA(headSHA) + "` 解决。"
+	case "ja":
+		sentence = "`" + shortSHA(headSHA) + "` で解決済み。"
 	}
 	if note != "" {
 		sentence += " " + note

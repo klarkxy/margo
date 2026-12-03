@@ -125,6 +125,7 @@ type Model struct {
 	drafts       []store.Draft
 	configSnap   api.ConfigSnapshot
 	configReady  bool
+	cfgGen       uint64
 	pendingCfg   *api.ConfigSnapshot
 	pendingForce bool
 	cfgSavedKey  string
@@ -236,6 +237,9 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 		m.setOffline(err)
 		return nil, err
 	}
+	m.mu.Lock()
+	cfgGen := m.cfgGen
+	m.mu.Unlock()
 	cfgSnap, cfgErr := m.client.Config(ctx)
 	metrics, metricsErr := m.client.Metrics(ctx)
 
@@ -310,7 +314,7 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 	m.jobs = append([]store.Job(nil), jobs...)
 	m.pulls = append([]store.Pull(nil), pulls...)
 	m.drafts = append([]store.Draft(nil), drafts...)
-	if cfgErr == nil {
+	if cfgErr == nil && m.cfgGen == cfgGen && !m.pendingForce {
 		m.configSnap = cfgSnap
 		m.configReady = true
 		snapCopy := cfgSnap
@@ -922,8 +926,21 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 	m.mu.Unlock()
 
 	if pending != nil && (!m.cfgFormInit || !m.cfgDirty || force) {
+		prev := m.cfgForm
+		hadInit := m.cfgFormInit
 		m.cfgBase = pending.Config
 		m.cfgForm = newConfigForm(pending.Config)
+		if hadInit && !force {
+			m.cfgForm.NewRepoName = prev.NewRepoName
+			m.cfgForm.NewRepoPath = prev.NewRepoPath
+			m.cfgForm.NewRepoWatch = prev.NewRepoWatch
+			m.cfgForm.NewProvName = prev.NewProvName
+			m.cfgForm.NewProvProto = prev.NewProvProto
+			m.cfgForm.NewProvURL = prev.NewProvURL
+			m.cfgForm.NewProvKeyEnv = prev.NewProvKeyEnv
+			m.cfgForm.NewPersonLogin = prev.NewPersonLogin
+			m.cfgForm.NewPersonModel = prev.NewPersonModel
+		}
 		m.cfgFormInit = true
 		if force {
 			m.cfgDirty = false
@@ -946,6 +963,7 @@ func (m *Model) SaveConfig(ctx context.Context, cfg store.Config) error {
 		return m.record(err)
 	}
 	m.mu.Lock()
+	m.cfgGen++
 	m.configSnap = snap
 	m.configReady = true
 	snapCopy := snap
@@ -963,6 +981,7 @@ func (m *Model) ReloadConfig(ctx context.Context) error {
 		return m.record(err)
 	}
 	m.mu.Lock()
+	m.cfgGen++
 	m.configSnap = snap
 	m.configReady = true
 	snapCopy := snap
