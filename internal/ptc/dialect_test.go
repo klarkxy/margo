@@ -26,6 +26,13 @@ func TestPythonismHint(t *testing.T) {
 		{"keyword inside a string", "emit(\"the import statement is missing\")", ""},
 		{"identifier that starts with import", "imports = []\nemit(str(imports))", ""},
 		{"function definition", "def f(x):\n    return x\nemit(f(\"y\"))", ""},
+		{"import inside a triple quoted string", "text = \"\"\"\nimport os\nwhile True:\n    pass\n\"\"\"\nemit(text)", ""},
+		{"class inside a triple quoted string", "text = \"\"\"\nclass A:\n    pass\n\"\"\"\nemit(text)", ""},
+		{"python words inside a comment", "# import os\n# while True:\n# try:\n# class A:\nemit(\"x\")", ""},
+		{"f string inside a comment", "# f\"{x}\"\nemit(\"x\")", ""},
+		{"f string inside a string", "emit(\"the f\\\" prefix\")", ""},
+		{"real import after a string", "text = \"hello\"\nimport os\nemit(text)", "no import statement"},
+		{"real while after a comment", "# a comment\nwhile True:\n    pass", "no while loop"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
