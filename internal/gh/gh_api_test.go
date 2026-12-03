@@ -580,3 +580,101 @@ func TestE2ERepoWriteGuardRejectsLabelWrite(t *testing.T) {
 		t.Fatalf("server saw %d requests", calls.Load())
 	}
 }
+
+func TestWriteIdentityGuard(t *testing.T) {
+	var userCalls, writeCalls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/user":
+			userCalls.Add(1)
+			fmt.Fprint(w, `{"login":"margorita114514"}`)
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/o/r/pulls/7/reviews":
+			writeCalls.Add(1)
+			fmt.Fprint(w, `{"id":1,"html_url":"u"}`)
+		case r.Method == http.MethodGet && r.URL.Path == "/x":
+			fmt.Fprint(w, `{}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	client := testClient(server)
+	client.User = "MARGORITA114514"
+	if err := client.do(context.Background(), http.MethodGet, "/x", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if userCalls.Load() != 0 {
+		t.Fatalf("read verified identity")
+	}
+	for i := 0; i < 2; i++ {
+		if _, err := client.CreateReview(context.Background(), "o", "r", 7, ReviewRequest{CommitID: "a", Body: "b"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if userCalls.Load() != 1 || writeCalls.Load() != 2 {
+		t.Fatalf("user=%d writes=%d", userCalls.Load(), writeCalls.Load())
+	}
+}
+
+func TestWriteIdentityGuardMismatchRefusesWrite(t *testing.T) {
+	var writeCalls, graphqlCalls, userCalls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/user" {
+			userCalls.Add(1)
+			fmt.Fprint(w, `{"login":"klarkxy"}`)
+			return
+		}
+		if r.URL.Path == "/graphql" {
+			graphqlCalls.Add(1)
+			fmt.Fprint(w, `{}`)
+			return
+		}
+		writeCalls.Add(1)
+		fmt.Fprint(w, `{}`)
+	}))
+	defer server.Close()
+	client := testClient(server)
+	client.User = "margorita114514"
+	if err := client.do(context.Background(), http.MethodPost, "/graphql", map[string]string{"query": "query { viewer { login } }"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if graphqlCalls.Load() != 1 || userCalls.Load() != 0 {
+		t.Fatalf("GraphQL read was blocked or verified: graphql=%d user=%d", graphqlCalls.Load(), userCalls.Load())
+	}
+	_, err := client.CreateReview(context.Background(), "o", "r", 7, ReviewRequest{CommitID: "a", Body: "b"})
+	if err == nil || !strings.Contains(err.Error(), "refusing to write as the wrong account") {
+		t.Fatalf("err %v", err)
+	}
+	if writeCalls.Load() != 0 {
+		t.Fatalf("write reached server")
+	}
+}
+
+func TestListOwnerReposPagination(t *testing.T) {
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/users/o/repos":
+			if r.URL.Query().Get("type") != "owner" || r.URL.Query().Get("per_page") != "100" {
+				t.Errorf("unexpected query %s", r.URL.RawQuery)
+			}
+			if r.URL.Query().Get("page") == "2" {
+				fmt.Fprint(w, `[{"name":"b","full_name":"o/b","private":true}]`)
+				return
+			}
+			w.Header().Set("Link", `<`+server.URL+`/users/o/repos?type=owner&per_page=100&page=2>; rel="next"`)
+			fmt.Fprint(w, `[{"name":"a","full_name":"o/a","fork":true}]`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	repos, err := testClient(server).ListOwnerRepos(context.Background(), "o")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(repos) != 2 || repos[0].FullName != "o/a" || !repos[0].Fork || repos[1].FullName != "o/b" || !repos[1].Private {
+		t.Fatalf("repos %#v", repos)
+	}
+}

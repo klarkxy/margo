@@ -49,6 +49,7 @@ type WatchConfig struct {
 	MaxJobs    int      `json:"max_jobs"`
 	JobTimeout string   `json:"job_timeout"`
 	AutoPost   bool     `json:"auto_post"`
+	Owners     []string `json:"owners,omitempty"`
 	Limits     struct {
 		PerHour int `json:"per_hour"`
 		PerDay  int `json:"per_day"`
@@ -57,6 +58,10 @@ type WatchConfig struct {
 
 type LogsConfig struct {
 	KeepDays int `json:"keep_days"`
+}
+
+type GitHubConfig struct {
+	User string `json:"user,omitempty"`
 }
 
 type LabelsConfig struct {
@@ -87,6 +92,7 @@ type Config struct {
 	Watch       WatchConfig              `json:"watch,omitempty"`
 	Logs        LogsConfig               `json:"logs,omitempty"`
 	Labels      LabelsConfig             `json:"labels,omitempty"`
+	GitHub      GitHubConfig             `json:"github,omitempty"`
 }
 
 func ConfigDir() (string, error) {

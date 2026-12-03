@@ -97,7 +97,8 @@ margo doctor [model]
   "models": {
     "anthropic/claude-sonnet-5-5": { "effort": "high", "idle_timeout": "5m" }
   },
-  "watch": { "auto_post": false },
+  "github": { "user": "margorita114514" },
+  "watch": { "auto_post": false, "owners": ["klarkxy"] },
   "labels": {
     "approved": "review/approved",
     "changes_requested": "review/changes-requested",
@@ -128,6 +129,8 @@ margo doctor [model]
 `watch.auto_post` 默认为 `false`。为 `true` 时，服务执行的任务（显式入队和轮询审查）在成功后按与人工发布相同的路径自动发布草稿，不做额外的内容过滤；直接执行的 `margo pr` 不受影响。自动发布失败时，草稿保持 `open` 以供人工发布，错误会写入服务日志。
 
 上面 `labels` 中的取值是 DS-Bot 仓库的示例。该配置块为可选项，默认所有字段为空；全部为空时 Margo 不调用任何标签 API。发布成功后，Margo 会移除 PR 上已配置的 verdict 与重审标签（本次 verdict 对应的目标标签除外），再把仓库中已存在的目标标签和 reviewer 标签添加到 PR。Margo 绝不创建标签；标签 API 失败只会作为警告返回，不影响发布结果。
+
+`watch.owners` 让服务按 owner 发现仓库：每个 owner 最多每小时列一次仓库，跳过 fork、archived、disabled 仓库，并与显式 `repos[]` 一起 watch；显式条目的 path/model/effort 优先。没有配置 path 的发现仓库只在任务需要时按需克隆到缓存 `repos/<owner>/<repo>`；`margo pr` 对 `watch.owners` 中的 owner 也使用同样的回退。
 
 执行 `margo pr` 时，Margo 匹配 `name` 与 PR 所在 `owner/repo` 相同的仓库条目（忽略大小写）。执行 `margo review` 时，先将当前仓库的 git 根目录与条目的 `path` 匹配，未命中再通过 git remotes 匹配 `name`。Margo 绝不从被审查仓库本身读取模型、推理强度或超时设置，仓库路径和 remote 仅用于定位 `config.json` 中的对应条目。
 
@@ -220,7 +223,7 @@ go build ./cmd/margo-tray
 
 ## GitHub 认证
 
-GitHub token 按以下顺序解析：`GH_TOKEN`、`GITHUB_TOKEN`、`gh auth token`。`margo pr` 用它读取 PR 元数据，`margo post` 用它发布 review。token 仅在 GitHub 客户端内部使用，绝不会写入提示词、草稿、日志或错误信息。
+未配置 `github.user` 时，GitHub token 按以下顺序解析：`GH_TOKEN`、`GITHUB_TOKEN`、`gh auth token`。配置 `github.user` 后，token 只来自 `gh auth token --hostname github.com --user <user>`；首次写请求前 Margo 会用 `GET /user` 验证登录名，不匹配时拒绝写入，因此不会用错误账号发布 review。`margo pr` 用它读取 PR 元数据，`margo post` 用它发布 review。token 仅在 GitHub 客户端内部使用，绝不会写入提示词、草稿、日志或错误信息。
 
 ## 许可证
 

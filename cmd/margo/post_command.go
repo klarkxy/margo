@@ -31,7 +31,7 @@ func stdinIsTerminal(stdin io.Reader) bool {
 	return err == nil && info.Mode()&os.ModeCharDevice != 0
 }
 
-var newGitHubClient = gh.NewClient
+var newGitHubClient = gh.NewClientFor
 
 func runPost(args []string) int {
 	return runPostIO(args, os.Stdin, os.Stdout, os.Stderr)
@@ -71,7 +71,7 @@ func runPostIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	client, err := newGitHubClient(ctx)
+	client, err := newGitHubClient(ctx, cfg.GitHub.User)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1

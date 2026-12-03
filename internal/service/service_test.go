@@ -665,3 +665,85 @@ func TestWorkerAutoPostNothingPostableStillPosts(t *testing.T) {
 	default:
 	}
 }
+
+func TestOwnerDiscoveryPaginationFilteringRefreshAndFallback(t *testing.T) {
+	restore := store.SetCacheDirForTest(t.TempDir())
+	defer restore()
+	db, err := store.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	var discoveryCalls, pullCalls atomic.Int32
+	var failDiscovery atomic.Bool
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/user":
+			fmt.Fprint(w, `{"login":"me"}`)
+		case "/users/o/repos":
+			discoveryCalls.Add(1)
+			if failDiscovery.Load() {
+				http.Error(w, "discovery failed", http.StatusInternalServerError)
+				return
+			}
+			if r.URL.Query().Get("page") == "2" {
+				fmt.Fprint(w, `[{"name":"discovered","full_name":"o/discovered","private":true}]`)
+				return
+			}
+			w.Header().Set("Link", `<`+server.URL+`/users/o/repos?type=owner&per_page=100&page=2>; rel="next"`)
+			fmt.Fprint(w, `[{"name":"fork","full_name":"o/fork","fork":true},{"name":"archived","full_name":"o/archived","archived":true},{"name":"disabled","full_name":"o/disabled","disabled":true}]`)
+		case "/repos/o/discovered/pulls":
+			pullCalls.Add(1)
+			fmt.Fprint(w, `[`+prJSON(1, "me", "OWNER", "aaa", false)+`]`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	cfg := store.Config{Model: "m"}
+	cfg.Watch.Owners = []string{"o"}
+	svc := New(Options{DB: db, GitHub: &gh.Client{BaseURL: server.URL, HTTP: server.Client()}, Now: func() time.Time { return now }, LoadConfig: func() (store.Config, error) { return cfg, nil }})
+	if err := svc.PollOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if discoveryCalls.Load() != 2 || pullCalls.Load() != 1 {
+		t.Fatalf("discovery=%d pulls=%d", discoveryCalls.Load(), pullCalls.Load())
+	}
+	if _, err := db.GetPull("o/discovered", 1); err != nil {
+		t.Fatalf("discovered repo was not polled: %v", err)
+	}
+	if err := svc.PollOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if discoveryCalls.Load() != 2 {
+		t.Fatalf("discovery refreshed early: %d", discoveryCalls.Load())
+	}
+	now = now.Add(time.Hour + time.Second)
+	failDiscovery.Store(true)
+	if err := svc.PollOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if discoveryCalls.Load() != 3 || pullCalls.Load() != 3 {
+		t.Fatalf("failed discovery did not keep last repo list: discovery=%d pulls=%d", discoveryCalls.Load(), pullCalls.Load())
+	}
+}
+
+func TestEffectiveWatchReposExplicitEntryWins(t *testing.T) {
+	cfg := store.Config{Repos: []store.RepoConfig{{Name: "O/a", Path: "/configured", Model: "model-a"}}}
+	cfg.Watch.Owners = []string{"o"}
+	svc := New(Options{})
+	svc.discovered["o"] = []gh.Repo{{Name: "a", FullName: "o/a"}, {Name: "b", FullName: "o/b"}}
+	repos := svc.effectiveWatchRepos(cfg)
+	if len(repos) != 2 {
+		t.Fatalf("repos %#v", repos)
+	}
+	if repos[0].Name != "O/a" || repos[0].Path != "/configured" || repos[0].Model != "model-a" || !repos[0].Watch {
+		t.Fatalf("explicit entry did not win: %#v", repos[0])
+	}
+	if repos[1].Name != "o/b" || repos[1].Path != "" || !repos[1].Watch {
+		t.Fatalf("discovered entry %#v", repos[1])
+	}
+}

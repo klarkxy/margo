@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/gofrs/flock"
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/gitx"
 	"github.com/klarkxy/margo/internal/store"
@@ -78,9 +79,80 @@ func FindRepoEntryByName(cfg store.Config, owner, repo string) *store.RepoConfig
 	return nil
 }
 
+var repoCloneURL = func(owner, repo string) string {
+	return "https://github.com/" + owner + "/" + repo + ".git"
+}
+
+func watchOwnerConfigured(cfg store.Config, owner string) bool {
+	for _, configured := range cfg.Watch.Owners {
+		if strings.EqualFold(strings.TrimSpace(configured), owner) {
+			return true
+		}
+	}
+	return false
+}
+
+func cachedRepoDir(owner, repo string) (string, error) {
+	cache, err := store.CacheDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(cache, "repos", strings.ToLower(owner), strings.ToLower(repo)), nil
+}
+
+func ensureCachedRepoClone(ctx context.Context, owner, repo string) (string, error) {
+	dir, err := cachedRepoDir(owner, repo)
+	if err != nil {
+		return "", err
+	}
+	gitDir := filepath.Join(dir, ".git")
+	if _, err := os.Stat(gitDir); err == nil {
+		return dir, nil
+	}
+	parent := filepath.Dir(dir)
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		return "", err
+	}
+	lock := flock.New(dir + ".lock")
+	if err := lock.Lock(); err != nil {
+		return "", err
+	}
+	defer lock.Unlock()
+	if _, err := os.Stat(gitDir); err == nil {
+		return dir, nil
+	}
+	if _, err := os.Stat(dir); err == nil {
+		return "", fmt.Errorf("cached repo path %s exists but is not a git clone", dir)
+	}
+	tmp, err := os.MkdirTemp(parent, "."+strings.ToLower(repo)+".clone-")
+	if err != nil {
+		return "", err
+	}
+	cmd, err := gitx.Command(ctx, parent, "clone", repoCloneURL(owner, repo), tmp)
+	if err != nil {
+		_ = os.RemoveAll(tmp)
+		return "", err
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		_ = os.RemoveAll(tmp)
+		message := strings.TrimSpace(string(out))
+		if message == "" {
+			message = err.Error()
+		}
+		return "", fmt.Errorf("git clone %s/%s: %s", owner, repo, message)
+	}
+	if err := os.Rename(tmp, dir); err != nil {
+		_ = os.RemoveAll(tmp)
+		return "", err
+	}
+	return dir, nil
+}
+
 func ResolveRepoDir(ctx context.Context, cfg store.Config, owner, repo string) (string, error) {
 	name := owner + "/" + repo
-	if entry := FindRepoEntryByName(cfg, owner, repo); entry != nil && strings.TrimSpace(entry.Path) != "" {
+	entry := FindRepoEntryByName(cfg, owner, repo)
+	if entry != nil && strings.TrimSpace(entry.Path) != "" {
 		return entry.Path, nil
 	}
 	cwd, err := os.Getwd()
@@ -88,6 +160,12 @@ func ResolveRepoDir(ctx context.Context, cfg store.Config, owner, repo string) (
 		if _, err := MatchingRemote(ctx, cwd, owner, repo); err == nil {
 			return cwd, nil
 		}
+	}
+	if watchOwnerConfigured(cfg, owner) {
+		return ensureCachedRepoClone(ctx, owner, repo)
+	}
+	if entry != nil && strings.TrimSpace(entry.Path) == "" {
+		return "", fmt.Errorf("config.json repos entry for %s has an empty path", name)
 	}
 	return "", fmt.Errorf("no local clone for %s; add it to config.json repos or run margo pr from that clone", name)
 }

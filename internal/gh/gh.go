@@ -26,6 +26,11 @@ type Client struct {
 	Token     string
 	HTTP      *http.Client
 	TokenFunc func(ctx context.Context) (string, error)
+	User      string
+
+	identityMu       sync.Mutex
+	verifiedLogin    string
+	identityVerified bool
 
 	mu            sync.Mutex
 	rateRemaining int
@@ -102,12 +107,67 @@ func resolveToken(ctx context.Context) (string, error) {
 	return token, nil
 }
 
-func NewClient(ctx context.Context) (*Client, error) {
-	token, err := resolveToken(ctx)
+var ghAuthToken = func(ctx context.Context, user string) (string, error) {
+	cmd := exec.CommandContext(ctx, "gh", "auth", "token", "--hostname", "github.com", "--user", user)
+	out, err := cmd.Output()
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+func resolveTokenForUser(ctx context.Context, user string) (string, error) {
+	token, err := ghAuthToken(ctx, user)
+	if err != nil || token == "" {
+		return "", fmt.Errorf("no GitHub token for gh user %q; run gh auth login for that account", user)
+	}
+	return token, nil
+}
+
+func NewClientFor(ctx context.Context, user string) (*Client, error) {
+	user = strings.TrimSpace(user)
+	resolve := resolveToken
+	if user != "" {
+		resolve = func(ctx context.Context) (string, error) { return resolveTokenForUser(ctx, user) }
+	}
+	token, err := resolve(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return &Client{BaseURL: "https://api.github.com", Token: token, HTTP: http.DefaultClient, TokenFunc: resolveToken}, nil
+	return &Client{BaseURL: "https://api.github.com", Token: token, HTTP: http.DefaultClient, TokenFunc: resolve, User: user}, nil
+}
+
+func NewClient(ctx context.Context) (*Client, error) {
+	return NewClientFor(ctx, "")
+}
+
+func (c *Client) VerifyIdentity(ctx context.Context) (string, error) {
+	if c.User == "" {
+		return c.CurrentUser(ctx)
+	}
+	c.identityMu.Lock()
+	defer c.identityMu.Unlock()
+	if c.identityVerified {
+		return c.verifiedLogin, nil
+	}
+	login, err := c.CurrentUser(ctx)
+	if err != nil {
+		return "", err
+	}
+	if !strings.EqualFold(login, c.User) {
+		return "", fmt.Errorf("GitHub identity is %q, but github.user is %q; refusing to write as the wrong account", login, c.User)
+	}
+	c.verifiedLogin = login
+	c.identityVerified = true
+	return login, nil
+}
+
+func (c *Client) verifyWriteIdentity(ctx context.Context, method, path string, body []byte) error {
+	if c.User == "" || !writeRequest(method, path, body) {
+		return nil
+	}
+	_, err := c.VerifyIdentity(ctx)
+	return err
 }
 
 func (c *Client) httpClient() *http.Client {
@@ -186,26 +246,32 @@ func loopbackHost(host string) bool {
 	return strings.EqualFold(host, "localhost") || host == "127.0.0.1" || host == "::1"
 }
 
-func checkWriteGuard(method, path string, body []byte, host string) error {
-	if method == http.MethodGet || method == http.MethodHead || loopbackHost(host) {
-		return nil
-	}
-	restricted := strings.TrimSpace(os.Getenv("MARGO_E2E_REPO"))
-	if restricted == "" {
-		return nil
+func writeRequest(method, path string, body []byte) bool {
+	if method == http.MethodGet || method == http.MethodHead {
+		return false
 	}
 	if method == http.MethodPost && strings.EqualFold(path, "/graphql") {
 		var payload struct {
 			Query string `json:"query"`
 		}
 		if err := json.Unmarshal(body, &payload); err == nil && strings.HasPrefix(strings.TrimSpace(payload.Query), "query") {
-			return nil
+			return false
 		}
-	} else {
-		prefix := "/repos/" + restricted + "/"
-		if strings.HasPrefix(strings.ToLower(path), strings.ToLower(prefix)) {
-			return nil
-		}
+	}
+	return true
+}
+
+func checkWriteGuard(method, path string, body []byte, host string) error {
+	if !writeRequest(method, path, body) || loopbackHost(host) {
+		return nil
+	}
+	restricted := strings.TrimSpace(os.Getenv("MARGO_E2E_REPO"))
+	if restricted == "" {
+		return nil
+	}
+	prefix := "/repos/" + restricted + "/"
+	if strings.HasPrefix(strings.ToLower(path), strings.ToLower(prefix)) {
+		return nil
 	}
 	return fmt.Errorf("refusing GitHub write to %s: MARGO_E2E_REPO restricts writes to %s", path, restricted)
 }
@@ -260,6 +326,9 @@ func (c *Client) doRaw(ctx context.Context, method, path string, payload any, he
 	requestHost := ""
 	if parsed, err := url.Parse(fullURL); err == nil {
 		requestHost = parsed.Hostname()
+	}
+	if err := c.verifyWriteIdentity(ctx, method, displayPath, body); err != nil {
+		return 0, nil, nil, err
 	}
 	if err := checkWriteGuard(method, displayPath, body, requestHost); err != nil {
 		return 0, nil, nil, err
@@ -685,6 +754,45 @@ func (c *Client) AddIssueLabels(ctx context.Context, owner, repo string, number 
 func (c *Client) RemoveIssueLabel(ctx context.Context, owner, repo string, number int, label string) error {
 	path := fmt.Sprintf("/repos/%s/%s/issues/%d/labels/%s", url.PathEscape(owner), url.PathEscape(repo), number, url.PathEscape(label))
 	return c.do(ctx, http.MethodDelete, path, nil, nil)
+}
+
+type Repo struct {
+	Name     string
+	FullName string
+	Fork     bool
+	Archived bool
+	Disabled bool
+	Private  bool
+}
+
+func (c *Client) ListOwnerRepos(ctx context.Context, owner string) ([]Repo, error) {
+	path := fmt.Sprintf("/users/%s/repos?type=owner&per_page=100", url.PathEscape(owner))
+	var repos []Repo
+	for path != "" {
+		status, header, data, err := c.doRaw(ctx, http.MethodGet, path, nil, nil)
+		if err != nil {
+			return nil, err
+		}
+		if status < 200 || status >= 300 {
+			return nil, parseAPIError(http.MethodGet, path, status, header, data, c.currentToken())
+		}
+		var payload []struct {
+			Name     string `json:"name"`
+			FullName string `json:"full_name"`
+			Fork     bool   `json:"fork"`
+			Archived bool   `json:"archived"`
+			Disabled bool   `json:"disabled"`
+			Private  bool   `json:"private"`
+		}
+		if err := json.Unmarshal(data, &payload); err != nil {
+			return nil, fmt.Errorf("decode GitHub response: %w", err)
+		}
+		for _, item := range payload {
+			repos = append(repos, Repo{Name: item.Name, FullName: item.FullName, Fork: item.Fork, Archived: item.Archived, Disabled: item.Disabled, Private: item.Private})
+		}
+		path = linkNext(header)
+	}
+	return repos, nil
 }
 
 func (c *Client) CurrentUser(ctx context.Context) (string, error) {

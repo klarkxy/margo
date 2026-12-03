@@ -41,9 +41,20 @@ func Run(ctx context.Context, logw io.Writer) error {
 		return err
 	}
 	defer db.Close()
-	github, err := gh.NewClient(ctx)
+	cfg, err := store.LoadConfig()
 	if err != nil {
 		return err
+	}
+	github, err := gh.NewClientFor(ctx, cfg.GitHub.User)
+	if err != nil {
+		return err
+	}
+	if cfg.GitHub.User != "" {
+		login, err := github.VerifyIdentity(ctx)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(logw, "GitHub identity: %s\n", login)
 	}
 	svc := service.New(service.Options{DB: db, GitHub: github, LoadConfig: store.LoadConfig, Review: nil, Logf: func(format string, args ...any) {
 		fmt.Fprintf(logw, time.Now().Format("2006-01-02 15:04:05")+" "+format+"\n", args...)

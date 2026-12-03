@@ -40,13 +40,15 @@ type Service struct {
 	logf       func(format string, args ...any)
 	workerTick time.Duration
 
-	mu       sync.Mutex
-	running  map[int64]context.CancelFunc
-	user     string
-	repoErr  map[string]string
-	lastPoll time.Time
-	polling  bool
-	wg       sync.WaitGroup
+	mu          sync.Mutex
+	running     map[int64]context.CancelFunc
+	user        string
+	repoErr     map[string]string
+	discovered  map[string][]gh.Repo
+	discoveryAt map[string]time.Time
+	lastPoll    time.Time
+	polling     bool
+	wg          sync.WaitGroup
 }
 
 func New(opts Options) *Service {
@@ -65,7 +67,7 @@ func New(opts Options) *Service {
 	if opts.WorkerTick <= 0 {
 		opts.WorkerTick = 2 * time.Second
 	}
-	return &Service{db: opts.DB, github: opts.GitHub, loadConfig: opts.LoadConfig, review: opts.Review, now: opts.Now, logf: opts.Logf, workerTick: opts.WorkerTick, running: map[int64]context.CancelFunc{}, repoErr: map[string]string{}}
+	return &Service{db: opts.DB, github: opts.GitHub, loadConfig: opts.LoadConfig, review: opts.Review, now: opts.Now, logf: opts.Logf, workerTick: opts.WorkerTick, running: map[int64]context.CancelFunc{}, repoErr: map[string]string{}, discovered: map[string][]gh.Repo{}, discoveryAt: map[string]time.Time{}}
 }
 
 func (s *Service) settings() (store.Config, store.WatchSettings, error) {
@@ -308,6 +310,95 @@ func (s *Service) pollRepo(ctx context.Context, cfg store.Config, settings store
 	return nil
 }
 
+func watchedOwners(cfg store.Config) []string {
+	seen := map[string]bool{}
+	var owners []string
+	for _, raw := range cfg.Watch.Owners {
+		owner := strings.TrimSpace(raw)
+		key := strings.ToLower(owner)
+		if owner == "" || seen[key] {
+			continue
+		}
+		seen[key] = true
+		owners = append(owners, owner)
+	}
+	return owners
+}
+
+func (s *Service) refreshDiscoveredRepos(ctx context.Context, cfg store.Config) {
+	for _, owner := range watchedOwners(cfg) {
+		key := strings.ToLower(owner)
+		s.mu.Lock()
+		last := s.discoveryAt[key]
+		due := last.IsZero() || s.now().Sub(last) >= time.Hour
+		if due {
+			s.discoveryAt[key] = s.now()
+		}
+		s.mu.Unlock()
+		if !due {
+			continue
+		}
+		repos, err := s.github.ListOwnerRepos(ctx, owner)
+		if err != nil {
+			s.logOnce("discover "+owner, err)
+			continue
+		}
+		kept := make([]gh.Repo, 0, len(repos))
+		for _, repo := range repos {
+			if repo.Fork || repo.Archived || repo.Disabled {
+				continue
+			}
+			kept = append(kept, repo)
+		}
+		s.mu.Lock()
+		s.discovered[key] = kept
+		s.mu.Unlock()
+	}
+}
+
+func (s *Service) effectiveWatchRepos(cfg store.Config) []store.RepoConfig {
+	explicit := map[string]store.RepoConfig{}
+	out := make([]store.RepoConfig, 0, len(cfg.Repos))
+	seen := map[string]bool{}
+	for _, repo := range cfg.Repos {
+		key := strings.ToLower(repo.Name)
+		if repo.Name != "" {
+			explicit[key] = repo
+		}
+		if !repo.Watch || repo.Name == "" || seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, repo)
+	}
+	s.mu.Lock()
+	discovered := make(map[string][]gh.Repo, len(s.discovered))
+	for owner, repos := range s.discovered {
+		discovered[owner] = append([]gh.Repo(nil), repos...)
+	}
+	s.mu.Unlock()
+	for _, owner := range watchedOwners(cfg) {
+		for _, repo := range discovered[strings.ToLower(owner)] {
+			fullName := repo.FullName
+			if fullName == "" && repo.Name != "" {
+				fullName = owner + "/" + repo.Name
+			}
+			key := strings.ToLower(fullName)
+			if fullName == "" || seen[key] {
+				continue
+			}
+			seen[key] = true
+			entry := store.RepoConfig{Name: fullName, Watch: true}
+			if configured, ok := explicit[key]; ok {
+				entry = configured
+				entry.Watch = true
+			}
+			out = append(out, entry)
+		}
+	}
+	return out
+}
+
 func (s *Service) PollOnce(ctx context.Context) error {
 	cfg, settings, err := s.settings()
 	if err != nil {
@@ -320,10 +411,8 @@ func (s *Service) PollOnce(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	for _, repoCfg := range cfg.Repos {
-		if !repoCfg.Watch || repoCfg.Name == "" {
-			continue
-		}
+	s.refreshDiscoveredRepos(ctx, cfg)
+	for _, repoCfg := range s.effectiveWatchRepos(cfg) {
 		if remaining, reset, ok := s.github.RateLimit(); ok && remaining < 10 && reset.After(s.now()) {
 			break
 		}

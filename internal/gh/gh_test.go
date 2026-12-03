@@ -278,3 +278,36 @@ func TestGetIssueCommentsErrorPropagates(t *testing.T) {
 		t.Fatalf("expected comments error, got %v", err)
 	}
 }
+
+func TestNewClientForUserIgnoresEnvAndUsesUserToken(t *testing.T) {
+	t.Setenv("GH_TOKEN", "env-token")
+	t.Setenv("GITHUB_TOKEN", "env-token-2")
+	old := ghAuthToken
+	defer func() { ghAuthToken = old }()
+	var users []string
+	ghAuthToken = func(ctx context.Context, user string) (string, error) {
+		users = append(users, user)
+		return "bot-token", nil
+	}
+	client, err := NewClientFor(context.Background(), "margorita114514")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if client.Token != "bot-token" || len(users) != 1 || users[0] != "margorita114514" {
+		t.Fatalf("token=%q users=%v", client.Token, users)
+	}
+	token, err := client.TokenFunc(context.Background())
+	if err != nil || token != "bot-token" {
+		t.Fatalf("TokenFunc token=%q err=%v", token, err)
+	}
+}
+
+func TestNewClientForUserFailureNamesUser(t *testing.T) {
+	old := ghAuthToken
+	defer func() { ghAuthToken = old }()
+	ghAuthToken = func(context.Context, string) (string, error) { return "", fmt.Errorf("missing") }
+	_, err := NewClientFor(context.Background(), "margorita114514")
+	if err == nil || !strings.Contains(err.Error(), `gh user "margorita114514"`) || !strings.Contains(err.Error(), "gh auth login") {
+		t.Fatalf("err %v", err)
+	}
+}

@@ -22,7 +22,7 @@ Margo 是项目的角色，名字即取自她。角色只用于品牌与界面�
 - 让 agent 修改代码、执行 bash 或运行测试。
 - 批准（APPROVE）或请求修改（REQUEST_CHANGES）。发布的 review 一律是 `COMMENT`。
 - 跨机器协调：不同机器（可能是不同的人）各自部署的 Margo 各自处理，不互相去重。
-- 暂不考虑：Docker 部署、团队审查请求（`requested_teams`）、以 bot 账号或 GitHub App 身份发布。目前只面向个人使用。
+- 暂不考虑：Docker 部署、团队审查请求（`requested_teams`）、以 GitHub App 身份发布。目前只面向个人使用；可以用 `github.user` 指定一个普通 bot 用户账号发布。
 
 ## 2. 总体结构
 
@@ -520,7 +520,7 @@ reviewer 只能提交 `bug` 和 `security`；`investigate` 不再出现在模型
 - 只发布 `bug` 和 `security`；旧草稿中的 `investigate` 不发布。
 - 每条评论开头放隐藏元数据 `<!-- margo {"id":"...","kind":"..."} -->`。GitHub 评论在加粗标题前用彩色灯标出严重程度（critical 红色 🔴、high 橙色 🟠、medium 黄色 🟡、low 绿色 🟢、info 蓝色 🔵），security 发现在标题后追加 `· security`。发布成功后读回该 review 的评论（`GET /repos/{o}/{r}/pulls/{n}/reviews/{review_id}/comments`），解析元数据，把发现 ID 与 comment ID 的对应关系写进 `pr_findings`，增量复审时用它回复原线程（见 7.5）。
 - 发布前重新读取 PR：已经发布、PR 不处于 open、或 PR head 已经变化时拒绝发布；head 变化提示草稿已过期，需要重新生成。GitHub 返回错误时原样报告，不改写内容后自动重试。
-- GitHub token 依次从 `GH_TOKEN`、`GITHUB_TOKEN`、`gh auth token` 获取；`margo pr` 用它读取 PR 元数据，`margo post` 用它发布 review。token 只在 `internal/gh` 内使用，不会进入任何提示词、草稿、日志或工具输出。
+- 未配置 `github.user` 时，GitHub token 依次从 `GH_TOKEN`、`GITHUB_TOKEN`、`gh auth token` 获取。配置 `github.user` 后，token 只来自 `gh auth token --hostname github.com --user <user>`，忽略环境变量和 gh 当前账号；首次写请求前先用 `GET /user` 验证登录名（缓存结果），不匹配时拒绝一切写请求，服务启动也立即验证并记录 `GitHub identity: <login>`。`margo pr` 用 token 读取 PR 元数据，`margo post` 用它发布 review。token 只在 `internal/gh` 内使用，不会进入任何提示词、草稿、日志或工具输出。
 
 ## 10. CLI 与配置
 
@@ -582,7 +582,9 @@ margo-tray                     托盘与原生 UI（第四阶段），单独的�
   "people": [
     { "login": "teammate", "model": "deepseek/deepseek-flash", "effort": "low" }
   ],
+  "github": { "user": "margorita114514" },
   "watch": {
+    "owners": ["klarkxy"],
     "interval": "2m",
     "who": "mine",
     "authors": ["OWNER", "MEMBER", "COLLABORATOR"],
@@ -603,13 +605,13 @@ margo-tray                     托盘与原生 UI（第四阶段），单独的�
 }
 ```
 
-`people` 按 PR 作者的 GitHub 登录名匹配（大小写不敏感），只在 PR 审查中生效。`watch` 与 `logs` 各字段见第 11 节；除 `labels` 示例外，表中的值就是默认值。示例中的 `labels` 是 DS-Bot 仓库使用的取值；不写 `labels` 或字段全为空时不同步标签。
+`people` 按 PR 作者的 GitHub 登录名匹配（大小写不敏感），只在 PR 审查中生效。`github.user` 为空时不启用独立的身份约束；`watch.owners` 为空时不做 owner 级仓库发现。`watch` 与 `logs` 各字段见第 11 节；除 `github`、`watch.owners` 和 `labels` 示例外，表中的值就是默认值。示例中的 `labels` 是 DS-Bot 仓库使用的取值；不写 `labels` 或字段全为空时不同步标签。
 
 选择规则：`model` 依次取 `--model`、`repos[]` 条目的 `model`、`people[]` 中 PR 作者条目的 `model`、顶层 `model`，仓库级与人员级都有时仓库级优先；`effort` 依次取 `--effort`、`repos[]` 条目的 `effort`、`people[]` 条目的 `effort`、`models[model].effort`、顶层 `effort`；`idle_timeout` 依次取 `models[model].idle_timeout`、顶层 `idle_timeout`、默认 2 分钟；`timeout` 依次取 `--timeout`、顶层 `timeout`、默认无上限。`models` 的键使用最终选中模型的写法，无论它来自 flag、仓库条目还是顶层配置。运行前 stderr 打印 `model: <id> (<source>)`，source 是 `flag`、`repo <name-or-path>`、`person <login>` 或 `config`。服务执行任务时在任务开始的那一刻按同一规则解析，并把结果记进任务记录。
 
-`margo pr` 先在 `repos` 中查找 `name` 等于 `owner/repo`（大小写不敏感）的条目并使用其 `path`；找不到时检查当前目录的 git remotes，若其中一个匹配该 GitHub 仓库就把当前目录作为 clone。两者都不匹配时报错，要求把仓库加入 config.json 的 `repos`。确定目录后，使用该目录中第一个匹配该仓库的 remote 拉取 PR ref。`margo review` 先取当前仓库的 git top-level，优先匹配 `repos[].path`；没有路径匹配时，再用仓库的 git remotes 匹配 `repos[].name`。仓库本身不保存 Margo 运行设置；remote 和路径只用于在 config.json 中找到对应条目，绝不从被审查仓库读取模型、推理强度或超时设置。
+`margo pr` 先在 `repos` 中查找 `name` 等于 `owner/repo`（大小写不敏感）的条目并使用其 `path`；找不到时检查当前目录的 git remotes，若其中一个匹配该 GitHub 仓库就把当前目录作为 clone。两者都不匹配、且仓库 owner 在 `watch.owners` 中时，按需使用缓存 clone `<CacheDir>/repos/<owner>/<repo>`（小写）：不存在时用带 Margo git 加固的 `git clone https://github.com/<owner>/<repo>.git` 克隆到临时 sibling 目录，成功后 rename，并用 `<dir>.lock` 串行化；其他仓库仍报错，要求把仓库加入 config.json 的 `repos`。确定目录后，使用该目录中第一个匹配该仓库的 remote 拉取 PR ref。`margo review` 先取当前仓库的 git top-level，优先匹配 `repos[].path`；没有路径匹配时，再用仓库的 git remotes 匹配 `repos[].name`。仓库本身不保存 Margo 运行设置；remote 和路径只用于在 config.json 中找到对应条目，绝不从被审查仓库读取模型、推理强度或超时设置。
 
-缓存目录 `os.UserCacheDir()/margo/` 下放 `worktrees/`、`state/` 和 `logs/`。`state/` 中有 SQLite 数据库 `margo.db`、服务锁 `serve.lock`、服务连接信息 `serve.json`（见 11.5）、空的 `nohooks/` 目录（见 4.5），以及 `doctor.json`。第二阶段的 `drafts/` 导入后改名为 `drafts.migrated`。
+缓存目录 `os.UserCacheDir()/margo/` 下放 `worktrees/`、`state/`、`logs/` 和 `repos/`（owner 级发现仓库的按需 clone）。`state/` 中有 SQLite 数据库 `margo.db`、服务锁 `serve.lock`、服务连接信息 `serve.json`（见 11.5）、空的 `nohooks/` 目录（见 4.5），以及 `doctor.json`。第二阶段的 `drafts/` 导入后改名为 `drafts.migrated`。
 
 ## 11. 服务、队列与轮询（第三阶段）
 
@@ -675,7 +677,8 @@ margo serve（服务）─────────┘        ▲
 
 ### 11.4 轮询
 
-- 每隔 `interval`，对每个 `watch` 为真的仓库请求 `GET /repos/{o}/{r}/pulls?state=open&per_page=100`，按 `Link` 翻页，每页带 `If-None-Match`；返回 304 时不计入速率限制。遵守 `X-RateLimit-Remaining`、`X-RateLimit-Reset` 与 `Retry-After`，在剩余配额接近零时推迟到重置时间。每轮开始前重新读取 `config.json`（按修改时间判断）。
+- `watch.owners` 中的每个 owner 在服务启动时和之后最多每小时发现一次：`GET /users/{owner}/repos?type=owner&per_page=100`，按 `Link` 翻页；跳过 fork、archived、disabled 仓库。发现失败只按同类错误记一次日志，并继续用上次成功的列表。有效 watch 集合是显式 `repos[]`（`watch=true`）与发现仓库的并集，大小写不敏感去重，显式条目的 path/model/effort 优先。
+- 每隔 `interval`，对有效 watch 集合中的每个仓库请求 `GET /repos/{o}/{r}/pulls?state=open&per_page=100`，按 `Link` 翻页，每页带 `If-None-Match`；返回 304 时不计入速率限制。遵守 `X-RateLimit-Remaining`、`X-RateLimit-Reset` 与 `Retry-After`，在剩余配额接近零时推迟到重置时间。每轮开始前重新读取 `config.json`（按修改时间判断）。
 - 启动时用 `GET /user` 取当前用户的登录名，供 `who` 判断使用。
 - `who`：`mine`（作者是自己）、`requested`（自己在 `requested_reviewers` 中）、`all`。**PR 一旦符合条件，就设 `tracked = 1`，一直跟踪到关闭**：用户的 token 发布 review 后，GitHub 会把用户从 `requested_reviewers` 中移除，不这样做的话之后的 push 就检测不到了。
 - 草稿状态的 PR 跳过。`author_association` 不在 `authors` 列表中的 PR 不自动入队（`eligible = 0`），只在托盘中列出，由人手动触发。
