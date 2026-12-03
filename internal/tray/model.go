@@ -115,6 +115,7 @@ type RepoGroup struct {
 type Model struct {
 	mu           sync.Mutex
 	refreshMu    sync.Mutex
+	cfgOpMu      sync.Mutex
 	client       Client
 	Redraw       func()
 	StartService func()
@@ -314,7 +315,7 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 	m.jobs = append([]store.Job(nil), jobs...)
 	m.pulls = append([]store.Pull(nil), pulls...)
 	m.drafts = append([]store.Draft(nil), drafts...)
-	if cfgErr == nil && m.cfgGen == cfgGen && !m.pendingForce {
+	if cfgErr == nil && m.cfgGen == cfgGen {
 		m.configSnap = cfgSnap
 		m.configReady = true
 		snapCopy := cfgSnap
@@ -962,6 +963,8 @@ func (m *Model) clearSavedKey() {
 }
 
 func (m *Model) SaveConfig(ctx context.Context, cfg store.Config) error {
+	m.cfgOpMu.Lock()
+	defer m.cfgOpMu.Unlock()
 	m.beginAction()
 	m.clearSavedKey()
 	snap, err := m.client.SaveConfig(ctx, cfg)
@@ -981,6 +984,8 @@ func (m *Model) SaveConfig(ctx context.Context, cfg store.Config) error {
 }
 
 func (m *Model) ReloadConfig(ctx context.Context) error {
+	m.cfgOpMu.Lock()
+	defer m.cfgOpMu.Unlock()
 	m.beginAction()
 	snap, err := m.client.Config(ctx)
 	if err != nil {
