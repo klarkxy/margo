@@ -43,27 +43,89 @@ func (env Env) repoRelative(input string) (string, bool) {
 	if err != nil {
 		return input, false
 	}
-	root, err := filepath.EvalSymlinks(rootAbs)
-	if err != nil {
-		root = rootAbs
-	}
 	candidate := input
 	if !filepath.IsAbs(input) {
 		candidate = filepath.FromSlash(slashed)
 	}
-	resolved, err := filepath.EvalSymlinks(candidate)
-	if err != nil {
-		resolved = candidate
-	}
-	rel, err := filepath.Rel(root, resolved)
-	if err != nil {
-		return input, false
-	}
-	rel = filepath.ToSlash(rel)
-	if rel == "." || rel == ".." || strings.HasPrefix(rel, "../") || pathpkg.IsAbs(rel) {
+	rel, ok := relativeInside(rootAbs, candidate)
+	if !ok {
 		return input, false
 	}
 	return rel, true
+}
+
+// relativeInside returns the path of target relative to root when the target
+// lies inside the repository.
+//
+// The resolved paths are compared first, so that a link inside the
+// repository that points outside of it stays outside. The directories are
+// then compared by their identity, so that a repository that is reached
+// through a link, or with a name that differs in its case, still holds the
+// paths inside it.
+func relativeInside(root, target string) (string, bool) {
+	if rel, ok := relativeResolved(root, target); ok {
+		return rel, true
+	}
+	return relativeByIdentity(root, target)
+}
+
+// relativeResolved compares the resolved forms of the two paths.
+func relativeResolved(root, target string) (string, bool) {
+	rel, err := filepath.Rel(resolvePath(root), resolvePath(target))
+	if err != nil {
+		return "", false
+	}
+	rel = filepath.ToSlash(rel)
+	if rel == "." || rel == ".." || strings.HasPrefix(rel, "../") || pathpkg.IsAbs(rel) {
+		return "", false
+	}
+	return rel, true
+}
+
+// relativeByIdentity compares the directories of the two paths by their
+// identity. A path that reaches the repository through a link is inside it,
+// even when the file system does not resolve the link.
+func relativeByIdentity(root, target string) (string, bool) {
+	rootInfo, err := os.Stat(root)
+	if err != nil {
+		return "", false
+	}
+	dir := filepath.Dir(target)
+	rest := filepath.Base(target)
+	for {
+		if info, err := os.Stat(dir); err == nil && os.SameFile(info, rootInfo) {
+			return filepath.ToSlash(rest), true
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", false
+		}
+		rest = filepath.Join(filepath.Base(dir), rest)
+		dir = parent
+	}
+}
+
+// resolvePath resolves the longest existing prefix of a path and keeps the
+// rest of it. A path that does not exist is compared with the repository
+// through the part of it that does exist.
+func resolvePath(path string) string {
+	path = filepath.Clean(path)
+	rest := ""
+	for {
+		resolved, err := filepath.EvalSymlinks(path)
+		if err == nil {
+			if rest == "" {
+				return resolved
+			}
+			return filepath.Join(resolved, rest)
+		}
+		parent := filepath.Dir(path)
+		if parent == path {
+			return filepath.Join(path, rest)
+		}
+		rest = filepath.Join(filepath.Base(path), rest)
+		path = parent
+	}
 }
 
 // cleanPath normalizes a path argument. An absolute path inside the repository
@@ -81,7 +143,10 @@ func (env Env) cleanPath(input string) (string, string, error) {
 		if err != nil {
 			return "", "", err
 		}
-		note := fmt.Sprintf("[adjusted: path %s -> %s]", env.sanitize(input), clean)
+		// The original path is an absolute path of the machine and stays
+		// out of the result, so that the model never learns the layout of
+		// the file system.
+		note := fmt.Sprintf("[adjusted: path -> %s]", clean)
 		return clean, note, nil
 	}
 	clean, err := cleanRel(input)

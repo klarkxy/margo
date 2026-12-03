@@ -44,13 +44,29 @@ func (env Env) git(ctx context.Context, dir string, args ...string) (string, err
 	return out, nil
 }
 
+// sanitize replaces the paths of the machine that the result must not show.
 func (env Env) sanitize(s string) string {
 	for _, root := range []string{env.RepoDir, env.MainDir} {
 		if root == "" {
 			continue
 		}
-		s = strings.ReplaceAll(s, filepath.Clean(root), "[repo]")
-		s = strings.ReplaceAll(s, filepath.ToSlash(filepath.Clean(root)), "[repo]")
+		abs, err := filepath.Abs(root)
+		if err != nil {
+			abs = root
+		}
+		forms := []string{
+			filepath.Clean(root),
+			filepath.ToSlash(filepath.Clean(root)),
+			filepath.Clean(abs),
+			filepath.ToSlash(filepath.Clean(abs)),
+			resolvePath(abs),
+		}
+		for _, form := range forms {
+			if form == "" || form == "." {
+				continue
+			}
+			s = strings.ReplaceAll(s, form, "[repo]")
+		}
 	}
 	return s
 }
