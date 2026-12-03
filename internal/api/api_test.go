@@ -225,3 +225,64 @@ func TestStatusLanguageAndDraftDropPreview(t *testing.T) {
 		t.Fatalf("client preview %q %v", preview, err)
 	}
 }
+
+func TestConfigAndMetricsEndpoints(t *testing.T) {
+	cleanupCfg := store.SetConfigDirForTest(t.TempDir())
+	t.Cleanup(cleanupCfg)
+	f := newAPIFixture(t)
+	client, err := DiscoverIn(f.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := client.Config(context.Background())
+	if err != nil || snap.Config.Model != "m" {
+		t.Fatalf("get config %#v %v", snap, err)
+	}
+
+	next := store.DefaultConfig()
+	next.Model = "claude-sonnet"
+	next.Effort = "high"
+	next.Language = "en"
+	next.Concurrency = 4
+	next.Watch.AutoPost = true
+	next.Watch.Limits.PerHour = 8
+	next.Watch.Limits.PerDay = 50
+	if _, err := client.SaveConfig(context.Background(), next); err != nil {
+		t.Fatalf("save config %v", err)
+	}
+	loaded, err := store.LoadConfig()
+	if err != nil || loaded.Model != "claude-sonnet" || !loaded.Watch.AutoPost || loaded.Watch.Limits.PerHour != 8 {
+		t.Fatalf("loaded config %#v %v", loaded, err)
+	}
+
+	bad := next
+	bad.Language = "fr"
+	if _, err := client.SaveConfig(context.Background(), bad); err == nil {
+		t.Fatal("expected validation error for bad language")
+	}
+
+	logDir := t.TempDir()
+	usageJSON := `{"total":{"uncached_input":1000,"cache_read":3000,"cache_write":200,"output":400,"reasoning":100},"cache_hit_rate":0.714}`
+	if err := os.WriteFile(filepath.Join(logDir, "usage.json"), []byte(usageJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	jobID, err := f.db.StartDirectJob("o/r", 12, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	modelName := "claude-sonnet"
+	if err := f.db.UpdateJob(jobID, store.JobUpdate{Model: &modelName, LogDir: &logDir}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.FinishJob(jobID, store.JobStatusDone, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	metrics, err := client.Metrics(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if metrics.TotalJobs != 1 || metrics.DoneJobs != 1 || metrics.Usage.CacheRead != 3000 || metrics.Usage.Output != 400 || len(metrics.ByModel) != 1 {
+		t.Fatalf("metrics %#v", metrics)
+	}
+}

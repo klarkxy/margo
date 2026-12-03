@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -247,6 +248,44 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 			return
 		}
 		writeJSON(w, 200, map[string]bool{"ok": true})
+	})
+	h.mux.HandleFunc("GET /api/config", func(w http.ResponseWriter, r *http.Request) {
+		if cfg == nil {
+			writeJSON(w, 200, ConfigSnapshot{Config: store.DefaultConfig()})
+			return
+		}
+		config, err := cfg()
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		path, _ := store.ConfigPath()
+		writeJSON(w, 200, ConfigSnapshot{Config: config, Path: path})
+	})
+	h.mux.HandleFunc("PUT /api/config", func(w http.ResponseWriter, r *http.Request) {
+		var next store.Config
+		if !decode(w, r, &next) {
+			return
+		}
+		if err := validateConfig(next); err != nil {
+			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		if err := store.SaveConfig(next); err != nil {
+			writeError(w, err)
+			return
+		}
+		path, _ := store.ConfigPath()
+		writeJSON(w, 200, ConfigSnapshot{Config: next, Path: path})
+	})
+	h.mux.HandleFunc("GET /api/metrics", func(w http.ResponseWriter, r *http.Request) {
+		jobs, err := db.ListJobs(0)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		doc, _ := store.LoadDoctorState()
+		writeJSON(w, 200, buildMetrics(jobs, doc.Results))
 	})
 	return h
 }
@@ -531,4 +570,291 @@ func (c *Client) Pause(ctx context.Context) error {
 
 func (c *Client) Resume(ctx context.Context) error {
 	return c.do(ctx, "POST", "/api/watch/resume", map[string]bool{}, nil)
+}
+
+type ConfigSnapshot struct {
+	Config store.Config `json:"config"`
+	Path   string       `json:"path,omitempty"`
+}
+
+type RunMetric struct {
+	JobID        int64     `json:"job_id"`
+	Repo         string    `json:"repo"`
+	Number       int       `json:"number"`
+	Model        string    `json:"model,omitempty"`
+	Status       string    `json:"status"`
+	DurationSec  float64   `json:"duration_sec"`
+	Usage        llm.Usage `json:"usage"`
+	CacheHitRate float64   `json:"cache_hit_rate"`
+	OutputTokSec float64   `json:"output_tok_sec"`
+	CreatedAt    time.Time `json:"created_at"`
+}
+
+type ModelMetrics struct {
+	Model        string    `json:"model"`
+	Runs         int       `json:"runs"`
+	Errors       int       `json:"errors"`
+	Usage        llm.Usage `json:"usage"`
+	CacheHitRate float64   `json:"cache_hit_rate"`
+	AvgDuration  float64   `json:"avg_duration_sec"`
+	AvgTokSec    float64   `json:"avg_tok_sec"`
+}
+
+type RepoMetrics struct {
+	Repo        string    `json:"repo"`
+	Runs        int       `json:"runs"`
+	Errors      int       `json:"errors"`
+	Usage       llm.Usage `json:"usage"`
+	AvgDuration float64   `json:"avg_duration_sec"`
+}
+
+type Metrics struct {
+	TotalJobs      int                  `json:"total_jobs"`
+	DoneJobs       int                  `json:"done_jobs"`
+	ErrorJobs      int                  `json:"error_jobs"`
+	RunningJobs    int                  `json:"running_jobs"`
+	QueuedJobs     int                  `json:"queued_jobs"`
+	Usage          llm.Usage            `json:"usage"`
+	CacheHitRate   float64              `json:"cache_hit_rate"`
+	AvgDurationSec float64              `json:"avg_duration_sec"`
+	AvgTokSec      float64              `json:"avg_tok_sec"`
+	ByModel        []ModelMetrics       `json:"by_model"`
+	ByRepo         []RepoMetrics        `json:"by_repo"`
+	Recent         []RunMetric          `json:"recent"`
+	Doctor         []store.DoctorResult `json:"doctor"`
+}
+
+func (c *Client) Config(ctx context.Context) (ConfigSnapshot, error) {
+	var out ConfigSnapshot
+	return out, c.do(ctx, "GET", "/api/config", nil, &out)
+}
+
+func (c *Client) SaveConfig(ctx context.Context, cfg store.Config) (ConfigSnapshot, error) {
+	var out ConfigSnapshot
+	return out, c.do(ctx, "PUT", "/api/config", cfg, &out)
+}
+
+func (c *Client) Metrics(ctx context.Context) (Metrics, error) {
+	var out Metrics
+	return out, c.do(ctx, "GET", "/api/metrics", nil, &out)
+}
+
+func validateConfig(cfg store.Config) error {
+	if cfg.Language != "" && cfg.Language != "zh" && cfg.Language != "en" && cfg.Language != "ja" {
+		return fmt.Errorf("invalid language %q (must be zh, ja, or en)", cfg.Language)
+	}
+	if cfg.Concurrency < 0 {
+		return fmt.Errorf("invalid concurrency %d", cfg.Concurrency)
+	}
+	if cfg.Effort != "" && cfg.Effort != "low" && cfg.Effort != "medium" && cfg.Effort != "high" {
+		return fmt.Errorf("invalid effort %q (must be low, medium, or high)", cfg.Effort)
+	}
+	if cfg.Plan != "" && cfg.Plan != "survey" && cfg.Plan != "fixed" {
+		return fmt.Errorf("invalid plan %q (must be survey or fixed)", cfg.Plan)
+	}
+	if cfg.IdleTimeout != "" {
+		if d, err := time.ParseDuration(cfg.IdleTimeout); err != nil || d < 0 {
+			return fmt.Errorf("invalid idle_timeout %q", cfg.IdleTimeout)
+		}
+	}
+	if cfg.Timeout != "" {
+		if d, err := time.ParseDuration(cfg.Timeout); err != nil || d < 0 {
+			return fmt.Errorf("invalid timeout %q", cfg.Timeout)
+		}
+	}
+	if _, err := store.ResolveWatch(cfg); err != nil {
+		return err
+	}
+	return nil
+}
+
+type usageFile struct {
+	Total        llm.Usage `json:"total"`
+	CacheHitRate float64   `json:"cache_hit_rate"`
+}
+
+func readJobUsage(logDir string) (llm.Usage, bool) {
+	if logDir == "" {
+		return llm.Usage{}, false
+	}
+	data, err := os.ReadFile(filepath.Join(logDir, "usage.json"))
+	if err != nil {
+		return llm.Usage{}, false
+	}
+	var uf usageFile
+	if err := json.Unmarshal(data, &uf); err != nil {
+		return llm.Usage{}, false
+	}
+	return uf.Total, true
+}
+
+func buildMetrics(jobs []store.Job, doctor []store.DoctorResult) Metrics {
+	m := Metrics{
+		TotalJobs: len(jobs),
+		Doctor:    append([]store.DoctorResult(nil), doctor...),
+	}
+	type modelAcc struct {
+		runs, errs int
+		usage      llm.Usage
+		durSum     float64
+		durN       int
+		tokSecSum  float64
+		tokSecN    int
+	}
+	type repoAcc struct {
+		runs, errs int
+		usage      llm.Usage
+		durSum     float64
+		durN       int
+	}
+	models := map[string]*modelAcc{}
+	repos := map[string]*repoAcc{}
+
+	var durSum float64
+	var durN int
+	var tokSecSum float64
+	var tokSecN int
+
+	for _, job := range jobs {
+		switch job.Status {
+		case store.JobStatusDone:
+			m.DoneJobs++
+		case store.JobStatusError:
+			m.ErrorJobs++
+		case store.JobStatusRunning:
+			m.RunningJobs++
+		case store.JobStatusQueued:
+			m.QueuedJobs++
+		}
+		usage, hasUsage := readJobUsage(job.LogDir)
+		if hasUsage {
+			m.Usage.Add(usage)
+		}
+		var dur float64
+		if job.StartedAt != nil && job.FinishedAt != nil && job.FinishedAt.After(*job.StartedAt) {
+			dur = job.FinishedAt.Sub(*job.StartedAt).Seconds()
+			durSum += dur
+			durN++
+		}
+		var tokSec float64
+		if hasUsage && dur > 0 && usage.Output > 0 {
+			tokSec = float64(usage.Output) / dur
+			tokSecSum += tokSec
+			tokSecN++
+		}
+
+		modelName := job.Model
+		if modelName == "" {
+			modelName = "(default)"
+		}
+		ma := models[modelName]
+		if ma == nil {
+			ma = &modelAcc{}
+			models[modelName] = ma
+		}
+		ma.runs++
+		if job.Status == store.JobStatusError {
+			ma.errs++
+		}
+		if hasUsage {
+			ma.usage.Add(usage)
+		}
+		if dur > 0 {
+			ma.durSum += dur
+			ma.durN++
+		}
+		if tokSec > 0 {
+			ma.tokSecSum += tokSec
+			ma.tokSecN++
+		}
+
+		repoName := job.Repo
+		if repoName != "" {
+			ra := repos[repoName]
+			if ra == nil {
+				ra = &repoAcc{}
+				repos[repoName] = ra
+			}
+			ra.runs++
+			if job.Status == store.JobStatusError {
+				ra.errs++
+			}
+			if hasUsage {
+				ra.usage.Add(usage)
+			}
+			if dur > 0 {
+				ra.durSum += dur
+				ra.durN++
+			}
+		}
+
+		if (job.Status == store.JobStatusDone || job.Status == store.JobStatusError) && len(m.Recent) < 20 {
+			m.Recent = append(m.Recent, RunMetric{
+				JobID:        job.ID,
+				Repo:         job.Repo,
+				Number:       job.Number,
+				Model:        job.Model,
+				Status:       job.Status,
+				DurationSec:  dur,
+				Usage:        usage,
+				CacheHitRate: usage.CacheHitRate(),
+				OutputTokSec: tokSec,
+				CreatedAt:    job.CreatedAt,
+			})
+		}
+	}
+
+	m.CacheHitRate = m.Usage.CacheHitRate()
+	if durN > 0 {
+		m.AvgDurationSec = durSum / float64(durN)
+	}
+	if tokSecN > 0 {
+		m.AvgTokSec = tokSecSum / float64(tokSecN)
+	}
+
+	for name, acc := range models {
+		mm := ModelMetrics{
+			Model:        name,
+			Runs:         acc.runs,
+			Errors:       acc.errs,
+			Usage:        acc.usage,
+			CacheHitRate: acc.usage.CacheHitRate(),
+		}
+		if acc.durN > 0 {
+			mm.AvgDuration = acc.durSum / float64(acc.durN)
+		}
+		if acc.tokSecN > 0 {
+			mm.AvgTokSec = acc.tokSecSum / float64(acc.tokSecN)
+		}
+		m.ByModel = append(m.ByModel, mm)
+	}
+	sort.Slice(m.ByModel, func(i, j int) bool {
+		ti, tj := m.ByModel[i].Usage.Total(), m.ByModel[j].Usage.Total()
+		if ti != tj {
+			return ti > tj
+		}
+		return m.ByModel[i].Runs > m.ByModel[j].Runs
+	})
+
+	for name, acc := range repos {
+		rm := RepoMetrics{
+			Repo:   name,
+			Runs:   acc.runs,
+			Errors: acc.errs,
+			Usage:  acc.usage,
+		}
+		if acc.durN > 0 {
+			rm.AvgDuration = acc.durSum / float64(acc.durN)
+		}
+		m.ByRepo = append(m.ByRepo, rm)
+	}
+	sort.Slice(m.ByRepo, func(i, j int) bool {
+		ti, tj := m.ByRepo[i].Usage.Total(), m.ByRepo[j].Usage.Total()
+		if ti != tj {
+			return ti > tj
+		}
+		return m.ByRepo[i].Runs > m.ByRepo[j].Runs
+	})
+
+	return m
 }

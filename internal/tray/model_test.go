@@ -68,6 +68,15 @@ func (f *fakeClient) PostDraft(_ context.Context, id string, drop []string) (run
 func (f *fakeClient) DiscardDraft(context.Context, string) error { return nil }
 func (f *fakeClient) Pause(context.Context) error                { return nil }
 func (f *fakeClient) Resume(context.Context) error               { return nil }
+func (f *fakeClient) Config(context.Context) (api.ConfigSnapshot, error) {
+	return api.ConfigSnapshot{Config: store.DefaultConfig(), Path: "/tmp/margo/config.json"}, nil
+}
+func (f *fakeClient) SaveConfig(_ context.Context, cfg store.Config) (api.ConfigSnapshot, error) {
+	return api.ConfigSnapshot{Config: cfg, Path: "/tmp/margo/config.json"}, nil
+}
+func (f *fakeClient) Metrics(context.Context) (api.Metrics, error) {
+	return api.Metrics{}, nil
+}
 
 func draft(id string) store.Draft {
 	return store.Draft{ID: id, Owner: "o", Repo: "r", Number: 7, Title: "t", Status: store.DraftOpen, CreatedAt: time.Now(), Findings: []finding.Finding{{ID: "b", Kind: finding.KindBug, Title: "bug"}, {ID: "s", Kind: finding.KindSecurity, Title: "sec"}, {ID: "i", Kind: finding.KindInvestigate, Title: "invest"}}}
@@ -251,22 +260,30 @@ func TestPublishFlowUsesConfirmedDrops(t *testing.T) {
 }
 
 func TestStringsNotificationsAndIcon(t *testing.T) {
-	if len(stringTable["zh"]) != len(stringTable["en"]) {
-		t.Fatal("string key count differs")
-	}
-	for key := range stringTable["zh"] {
-		if stringTable["en"][key] == "" {
-			t.Fatalf("missing en %s", key)
+	langs := []string{"zh", "ja", "en"}
+	base := stringTable["zh"]
+	for _, lang := range langs {
+		tbl := stringTable[lang]
+		if len(tbl) != len(base) {
+			t.Fatalf("string key count differs for %s: %d vs %d", lang, len(tbl), len(base))
 		}
-	}
-	for key := range stringTable["en"] {
-		if stringTable["zh"][key] == "" {
-			t.Fatalf("missing zh %s", key)
+		for key := range base {
+			if tbl[key] == "" {
+				t.Fatalf("missing %s %s", lang, key)
+			}
 		}
 	}
 	title, body, id := NotificationText("zh", EventDraftReady{Repo: "o/r", Number: 7, DraftID: "d", Findings: 2})
 	if title != "Margo" || body != "Margo 对 o/r#7 有 2 条意见" || id != "draft:d" {
 		t.Fatalf("zh %q %q %q", title, body, id)
+	}
+	_, body, _ = NotificationText("ja", EventDraftReady{Repo: "o/r", Number: 7, DraftID: "d", Findings: 2})
+	if body != "Margo に o/r#7 へのコメントが 2 件あります" {
+		t.Fatalf("ja %q", body)
+	}
+	_, body, _ = NotificationText("ja", EventDraftPosted{Repo: "o/r", Number: 7, DraftID: "d", Findings: 1})
+	if body != "Margo が o/r#7 に 1 件のコメントを投稿しました" {
+		t.Fatalf("ja posted %q", body)
 	}
 	_, body, _ = NotificationText("en", EventDraftReady{Repo: "o/r", Number: 7, Findings: 2})
 	if body != "Margo has 2 comments on o/r#7" {
@@ -316,4 +333,77 @@ func TestViewRenderStates(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = ui.Render(m.View, 900, 600, 1)
+}
+
+func TestViewFilterSearchAndExpandedStates(t *testing.T) {
+	now := time.Now()
+	d := draft("d1")
+	d.FullReason = "base changed"
+	d.Findings[0].Path = "internal/tray/view.go"
+	d.Findings[0].StartLine = 10
+	d.Findings[0].EndLine = 25
+	d.Findings[0].Severity = finding.SeverityHigh
+	d.Findings[0].Scenario = "When user clicks publish twice"
+	d.Findings[0].Evidence = []finding.Ref{{Path: "internal/tray/view.go", StartLine: 12, EndLine: 18, Note: "missing guard"}}
+	d.Findings[0].Example = "if busy { return }"
+	d.Findings[0].Fix = "Disable button while publishing"
+	d.Rechecks = []finding.Recheck{{ID: "r1", Status: finding.RecheckResolved, Title: "race fixed", Note: "verified"}}
+
+	st := api.Status{
+		Language: "zh",
+		Version:  "v0.1.0",
+		Jobs:     map[string]int{store.JobStatusError: 1},
+	}
+	st.Watch.Hour = 3
+	st.Watch.HourLimit = 10
+	st.Watch.Day = 12
+	st.Watch.DayLimit = 40
+
+	f := &fakeClient{
+		status: st,
+		jobs: []store.Job{
+			{ID: 10, Repo: "o/r", Number: 7, Kind: "review", Status: store.JobStatusRunning, Stage: "agents", StartedAt: &now},
+			{ID: 11, Repo: "o/r", Number: 8, Kind: "review", Status: store.JobStatusError, Error: "rate limit exceeded", StartedAt: &now},
+		},
+		pulls: []store.Pull{
+			{Repo: "o/r", Number: 7, Title: "Refactor tray UI", Author: "alice", HTMLURL: "https://github.com/o/r/pull/7", Tracked: true, State: "open", Eligible: true},
+			{Repo: "o/r", Number: 8, Title: "Fix retry loop", Author: "bob", Tracked: true, State: "open", Eligible: true},
+			{Repo: "m/m", Number: 2, Title: "Manual PR", Author: "carol", Tracked: true, State: "open", Eligible: false},
+		},
+		drafts: []store.Draft{d},
+	}
+	m := NewModel(f)
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	m.Select("o/r", 7)
+	m.SetExpanded("b", true)
+	m.SetDropped("d1", "s", true)
+
+	img := ui.Render(m.View, 1180, 760, 1)
+	if img.Bounds().Dx() != 1180 || img.Bounds().Dy() != 760 {
+		t.Fatalf("unexpected render bounds %v", img.Bounds())
+	}
+
+	// Exercise all 5 dashboard pages in both Light and Dark mode
+	for _, mode := range []int{1, 2} {
+		m.themeMode = mode
+		for page := 0; page < 5; page++ {
+			m.activePage = page
+			_ = ui.Render(m.View, 1180, 760, 1)
+		}
+	}
+	m.themeMode = 0
+	m.activePage = 1
+
+	// Exercise filter tabs and search query
+	for tab := 0; tab < 4; tab++ {
+		m.filterTab = tab
+		_ = ui.Render(m.View, 1180, 760, 1)
+	}
+	m.filterTab = 0
+	m.searchQuery = "nonexistent-pr"
+	_ = ui.Render(m.View, 1180, 760, 1)
+	m.searchQuery = "Refactor"
+	_ = ui.Render(m.View, 1180, 760, 1)
 }

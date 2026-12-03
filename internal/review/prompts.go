@@ -43,10 +43,14 @@ func render(tpl string, values map[string]string) string {
 }
 
 func languageName(language string) string {
-	if language == "en" {
+	switch language {
+	case "en":
 		return "English"
+	case "ja":
+		return "Japanese"
+	default:
+		return "Simplified Chinese"
 	}
-	return "Simplified Chinese"
 }
 
 func BuildCommon(input *source.ReviewInput, language string) CommonPrompts {

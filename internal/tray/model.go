@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -28,6 +29,9 @@ type Client interface {
 	DiscardDraft(ctx context.Context, id string) error
 	Pause(ctx context.Context) error
 	Resume(ctx context.Context) error
+	Config(ctx context.Context) (api.ConfigSnapshot, error)
+	SaveConfig(ctx context.Context, cfg store.Config) (api.ConfigSnapshot, error)
+	Metrics(ctx context.Context) (api.Metrics, error)
 }
 
 type Event interface{ trayEvent() }
@@ -119,6 +123,8 @@ type Model struct {
 	jobs         []store.Job
 	pulls        []store.Pull
 	drafts       []store.Draft
+	configSnap   api.ConfigSnapshot
+	metrics      api.Metrics
 	lastErr      error
 	actionErr    error
 	online       bool
@@ -130,6 +136,23 @@ type Model struct {
 	SelectedNumber int
 	drops          map[string]map[string]bool
 	expanded       map[string]bool
+
+	activePage   int
+	themeMode    int // 0=system, 1=light, 2=dark
+	sidebarWidth float32
+	searchQuery  string
+	filterTab    int
+	queueFilter  int
+
+	enqueuePR     string
+	enqueueModel  string
+	enqueueEffort string
+	enqueueFull   bool
+
+	cfgLoaded   bool
+	cfgDirty    bool
+	cfgSavedMsg string
+	cfgForm     configForm
 
 	confirmOpen         bool
 	confirmDraftID      string
@@ -143,7 +166,13 @@ type Model struct {
 }
 
 func NewModel(client Client) *Model {
-	return &Model{client: client, notified: map[notifyKey]bool{}, drops: map[string]map[string]bool{}, expanded: map[string]bool{}}
+	return &Model{
+		client:       client,
+		notified:     map[notifyKey]bool{},
+		drops:        map[string]map[string]bool{},
+		expanded:     map[string]bool{},
+		sidebarWidth: 340,
+	}
 }
 
 func (m *Model) Run(action func(context.Context) error) {
@@ -202,6 +231,8 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 		m.setOffline(err)
 		return nil, err
 	}
+	cfgSnap, cfgErr := m.client.Config(ctx)
+	metrics, metricsErr := m.client.Metrics(ctx)
 
 	m.mu.Lock()
 	ready := m.ready
@@ -274,6 +305,16 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 	m.jobs = append([]store.Job(nil), jobs...)
 	m.pulls = append([]store.Pull(nil), pulls...)
 	m.drafts = append([]store.Draft(nil), drafts...)
+	if cfgErr == nil {
+		m.configSnap = cfgSnap
+		if !m.cfgLoaded {
+			m.cfgForm = newConfigForm(cfgSnap.Config)
+			m.cfgLoaded = true
+		}
+	}
+	if metricsErr == nil {
+		m.metrics = metrics
+	}
 	m.lastErr = nil
 	m.online = true
 	m.ready = true
@@ -653,6 +694,237 @@ func (m *Model) ConfirmPublish(ctx context.Context) error {
 	m.confirmDraftID = ""
 	m.confirmPreview = ""
 	delete(m.drops, draftID)
+	m.mu.Unlock()
+	return nil
+}
+
+type configForm struct {
+	Model          string
+	EffortIdx      int // 0=auto, 1=low, 2=medium, 3=high
+	LangIdx        int // 0=zh, 1=en
+	PlanIdx        int // 0=survey, 1=fixed
+	Concurrency    string
+	IdleTimeout    string
+	Timeout        string
+	WatchInterval  string
+	WatchWhoIdx    int // 0=mine, 1=requested, 2=all
+	WatchAuthors   string
+	WatchDebounce  string
+	WatchMaxJobs   string
+	WatchTimeout   string
+	WatchAutoPost  bool
+	LimitPerHour   string
+	LimitPerDay    string
+	LogsKeepDays   string
+	LabelApproved  string
+	LabelChanges   string
+	LabelDecision  string
+	LabelReReview  string
+	LabelReviewer  string
+	Repos          []store.RepoConfig
+	Providers      []store.ProviderConfig
+	People         []store.PersonConfig
+	Models         map[string]store.ModelSettings
+	NewRepoName    string
+	NewRepoPath    string
+	NewRepoWatch   bool
+	NewProvName    string
+	NewProvProto   string
+	NewProvURL     string
+	NewProvKeyEnv  string
+	NewPersonLogin string
+	NewPersonModel string
+}
+
+var (
+	effortValues = []string{"", "low", "medium", "high"}
+	langValues   = []string{"zh", "ja", "en"}
+	planValues   = []string{"survey", "fixed"}
+	whoValues    = []string{"mine", "requested", "all"}
+)
+
+func indexOfStr(list []string, val string) int {
+	for i, s := range list {
+		if s == val {
+			return i
+		}
+	}
+	return 0
+}
+
+func newConfigForm(cfg store.Config) configForm {
+	f := configForm{
+		Model:         cfg.Model,
+		EffortIdx:     indexOfStr(effortValues, cfg.Effort),
+		LangIdx:       indexOfStr(langValues, cfg.Language),
+		PlanIdx:       indexOfStr(planValues, cfg.Plan),
+		Concurrency:   intToStr(cfg.Concurrency),
+		IdleTimeout:   cfg.IdleTimeout,
+		Timeout:       cfg.Timeout,
+		WatchInterval: cfg.Watch.Interval,
+		WatchWhoIdx:   indexOfStr(whoValues, cfg.Watch.Who),
+		WatchAuthors:  strings.Join(cfg.Watch.Authors, ", "),
+		WatchDebounce: cfg.Watch.Debounce,
+		WatchMaxJobs:  intToStr(cfg.Watch.MaxJobs),
+		WatchTimeout:  cfg.Watch.JobTimeout,
+		WatchAutoPost: cfg.Watch.AutoPost,
+		LimitPerHour:  intToStr(cfg.Watch.Limits.PerHour),
+		LimitPerDay:   intToStr(cfg.Watch.Limits.PerDay),
+		LogsKeepDays:  intToStr(cfg.Logs.KeepDays),
+		LabelApproved: cfg.Labels.Approved,
+		LabelChanges:  cfg.Labels.ChangesRequested,
+		LabelDecision: cfg.Labels.NeedsDecision,
+		LabelReReview: cfg.Labels.ReReview,
+		LabelReviewer: cfg.Labels.Reviewer,
+		Repos:         append([]store.RepoConfig(nil), cfg.Repos...),
+		Providers:     append([]store.ProviderConfig(nil), cfg.Providers...),
+		People:        append([]store.PersonConfig(nil), cfg.People...),
+		NewRepoWatch:  true,
+		NewProvProto:  "openai-responses",
+	}
+	if len(cfg.Models) > 0 {
+		f.Models = make(map[string]store.ModelSettings, len(cfg.Models))
+		for k, v := range cfg.Models {
+			f.Models[k] = v
+		}
+	}
+	return f
+}
+
+func intToStr(n int) string {
+	if n == 0 {
+		return ""
+	}
+	return strconv.Itoa(n)
+}
+
+func parseOptInt(s, field string) (int, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0, nil
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		return 0, fmt.Errorf("invalid %s %q", field, s)
+	}
+	return n, nil
+}
+
+func (f configForm) toConfig() (store.Config, error) {
+	concurrency, err := parseOptInt(f.Concurrency, "concurrency")
+	if err != nil {
+		return store.Config{}, err
+	}
+	maxJobs, err := parseOptInt(f.WatchMaxJobs, "watch.max_jobs")
+	if err != nil {
+		return store.Config{}, err
+	}
+	perHour, err := parseOptInt(f.LimitPerHour, "watch.limits.per_hour")
+	if err != nil {
+		return store.Config{}, err
+	}
+	perDay, err := parseOptInt(f.LimitPerDay, "watch.limits.per_day")
+	if err != nil {
+		return store.Config{}, err
+	}
+	keepDays, err := parseOptInt(f.LogsKeepDays, "logs.keep_days")
+	if err != nil {
+		return store.Config{}, err
+	}
+	var authors []string
+	for _, part := range strings.Split(f.WatchAuthors, ",") {
+		part = strings.TrimSpace(part)
+		if part != "" {
+			authors = append(authors, part)
+		}
+	}
+	cfg := store.Config{
+		Model:       strings.TrimSpace(f.Model),
+		Effort:      effortValues[max(0, min(f.EffortIdx, len(effortValues)-1))],
+		Language:    langValues[max(0, min(f.LangIdx, len(langValues)-1))],
+		Plan:        planValues[max(0, min(f.PlanIdx, len(planValues)-1))],
+		Concurrency: concurrency,
+		IdleTimeout: strings.TrimSpace(f.IdleTimeout),
+		Timeout:     strings.TrimSpace(f.Timeout),
+		Models:      f.Models,
+		Providers:   append([]store.ProviderConfig(nil), f.Providers...),
+		Repos:       append([]store.RepoConfig(nil), f.Repos...),
+		People:      append([]store.PersonConfig(nil), f.People...),
+	}
+	cfg.Watch.Interval = strings.TrimSpace(f.WatchInterval)
+	cfg.Watch.Who = whoValues[max(0, min(f.WatchWhoIdx, len(whoValues)-1))]
+	cfg.Watch.Authors = authors
+	cfg.Watch.Debounce = strings.TrimSpace(f.WatchDebounce)
+	cfg.Watch.MaxJobs = maxJobs
+	cfg.Watch.JobTimeout = strings.TrimSpace(f.WatchTimeout)
+	cfg.Watch.AutoPost = f.WatchAutoPost
+	cfg.Watch.Limits.PerHour = perHour
+	cfg.Watch.Limits.PerDay = perDay
+	cfg.Logs.KeepDays = keepDays
+	cfg.Labels = store.LabelsConfig{
+		Approved:         strings.TrimSpace(f.LabelApproved),
+		ChangesRequested: strings.TrimSpace(f.LabelChanges),
+		NeedsDecision:    strings.TrimSpace(f.LabelDecision),
+		ReReview:         strings.TrimSpace(f.LabelReReview),
+		Reviewer:         strings.TrimSpace(f.LabelReviewer),
+	}
+	return cfg, nil
+}
+
+func (m *Model) ConfigAndMetrics() (api.ConfigSnapshot, api.Metrics) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.configSnap, m.metrics
+}
+
+func (m *Model) JumpToPR(repo string, number int) {
+	m.Select(repo, number)
+	m.activePage = 1
+}
+
+func (m *Model) EnqueueCustom(ctx context.Context, pr, model, effort string, full bool) error {
+	m.beginAction()
+	_, err := m.client.EnqueueJob(ctx, strings.TrimSpace(pr), strings.TrimSpace(model), strings.TrimSpace(effort), "", "", full)
+	return m.record(err)
+}
+
+func (m *Model) SaveConfigForm(ctx context.Context) error {
+	m.beginAction()
+	m.mu.Lock()
+	form := m.cfgForm
+	m.cfgSavedMsg = ""
+	m.mu.Unlock()
+
+	cfg, err := form.toConfig()
+	if err != nil {
+		return m.record(err)
+	}
+	snap, err := m.client.SaveConfig(ctx, cfg)
+	if err != nil {
+		return m.record(err)
+	}
+	m.mu.Lock()
+	m.configSnap = snap
+	m.cfgForm = newConfigForm(snap.Config)
+	m.cfgLoaded = true
+	m.cfgDirty = false
+	m.cfgSavedMsg = m.Text("configSaved")
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *Model) ReloadConfig(ctx context.Context) error {
+	m.beginAction()
+	snap, err := m.client.Config(ctx)
+	if err != nil {
+		return m.record(err)
+	}
+	m.mu.Lock()
+	m.configSnap = snap
+	m.cfgForm = newConfigForm(snap.Config)
+	m.cfgLoaded = true
+	m.cfgDirty = false
+	m.cfgSavedMsg = ""
 	m.mu.Unlock()
 	return nil
 }
