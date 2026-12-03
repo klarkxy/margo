@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -79,44 +78,22 @@ func splitLines(text string) []string {
 	return strings.Split(text, "\n")
 }
 
-func numberedRange(text string, start, end int) (string, error) {
-	if start < 1 || end < 1 {
-		return "", fmt.Errorf("start_line and end_line must be positive")
+// cutLines cuts text to at most budget bytes. The cut lands on a line
+// boundary so that a line never ends in the middle.
+func cutLines(text string, budget int) (string, bool) {
+	if budget <= 0 {
+		return "", text != ""
 	}
-	if end < start {
-		return "", fmt.Errorf("end_line must be greater than or equal to start_line")
+	if len(text) <= budget {
+		return text, false
 	}
-	lines := splitLines(text)
-	if len(lines) == 0 {
-		return "", nil
+	end := budget
+	for end > 0 && !utf8.ValidString(text[:end]) {
+		end--
 	}
-	if start > len(lines) {
-		return "", fmt.Errorf("start_line %d is beyond the end of the file (%d lines)", start, len(lines))
+	idx := strings.LastIndexByte(text[:end], '\n')
+	if idx < 0 {
+		return "", true
 	}
-	if end > len(lines) {
-		end = len(lines)
-	}
-	var b strings.Builder
-	for i := start; i <= end; i++ {
-		fmt.Fprintf(&b, "%5d  %s\n", i, lines[i-1])
-	}
-	return b.String(), nil
-}
-
-func numberedHead(text string, start, end int) (string, error) {
-	if start != 0 || end != 0 {
-		return numberedRange(text, start, end)
-	}
-	lines := splitLines(text)
-	if len(lines) > 2000 {
-		lines = lines[:2000]
-	}
-	var b strings.Builder
-	for i, line := range lines {
-		fmt.Fprintf(&b, "%5d  %s\n", i+1, line)
-	}
-	if len(splitLines(text)) > 2000 {
-		b.WriteString("[file continues; use start_line and end_line to read further]\n")
-	}
-	return b.String(), nil
+	return text[:idx+1], true
 }

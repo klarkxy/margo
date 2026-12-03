@@ -197,15 +197,19 @@ func (env Env) findDependencyFiles(glob string) (string, error) {
 	if res.hit {
 		b.WriteString(fmt.Sprintf("[stopped after %d entries]\n", walkEntryCap))
 	}
-	return capOutput(b.String(), env.OutputCap), nil
+	return capOutput(b.String(), env.cap()), nil
 }
 
-func (env Env) grepDependencyFiles(glob, pattern string, maxResults int) (string, error) {
+func (env Env) grepDependencyFiles(o grepOptions, notes []string) (string, error) {
+	pattern := o.pattern
+	if o.ignoreCase {
+		pattern = "(?i)" + pattern
+	}
 	re, err := regexp.Compile(pattern)
 	if err != nil {
 		return "", fmt.Errorf("invalid regular expression: %v", err)
 	}
-	res, err := env.dependencyFiles(glob)
+	res, err := env.dependencyFiles(o.glob)
 	if err != nil {
 		return "", err
 	}
@@ -213,7 +217,8 @@ func (env Env) grepDependencyFiles(glob, pattern string, maxResults int) (string
 	if res.main {
 		rootBase = env.MainDir
 	}
-	var lines []string
+	var entries []grepEntry
+	var counts []pathCount
 	for _, rel := range res.files {
 		full := filepath.Join(rootBase, filepath.FromSlash(rel))
 		f, err := os.Open(full)
@@ -222,34 +227,66 @@ func (env Env) grepDependencyFiles(glob, pattern string, maxResults int) (string
 		}
 		scanner := bufio.NewScanner(f)
 		scanner.Buffer(make([]byte, 4096), 1024*1024)
-		lineNo := 0
+		var lines []string
 		for scanner.Scan() {
-			lineNo++
-			text := scanner.Text()
-			if re.MatchString(text) {
-				lines = append(lines, fmt.Sprintf("%s:%d:%s", rel, lineNo, text))
-			}
+			lines = append(lines, scanner.Text())
 		}
 		_ = f.Close()
+		matched := make([]bool, len(lines))
+		count := 0
+		for i, text := range lines {
+			if re.MatchString(text) {
+				matched[i] = true
+				count++
+				entries = append(entries, grepEntry{path: rel, line: i + 1, text: text, match: true})
+			}
+		}
+		if count == 0 {
+			continue
+		}
+		counts = append(counts, pathCount{path: rel, count: count})
+		if o.context <= 0 {
+			continue
+		}
+		for i, text := range lines {
+			if matched[i] {
+				continue
+			}
+			if !nearMatch(matched, i, o.context) {
+				continue
+			}
+			entries = append(entries, grepEntry{path: rel, line: i + 1, text: text})
+		}
 	}
-	sort.Strings(lines)
-	truncated := false
-	if len(lines) > maxResults {
-		lines = lines[:maxResults]
-		truncated = true
-	}
-	var b strings.Builder
 	if res.main {
-		b.WriteString("[read from the main working tree]\n")
-	}
-	for _, line := range lines {
-		b.WriteString(line + "\n")
-	}
-	if truncated {
-		b.WriteString(fmt.Sprintf("[stopped after %d matches]\n", maxResults))
+		notes = append(notes, "[read from the main working tree]")
 	}
 	if res.hit {
-		b.WriteString(fmt.Sprintf("[stopped after %d entries]\n", walkEntryCap))
+		notes = append(notes, fmt.Sprintf("[stopped after %d entries]", walkEntryCap))
 	}
-	return capOutput(b.String(), env.OutputCap), nil
+	switch o.mode {
+	case "files":
+		files := make([]string, 0, len(counts))
+		for _, c := range counts {
+			files = append(files, c.path)
+		}
+		return renderGrepFiles(o, files, notes, env.cap()), nil
+	case "count":
+		return renderGrepCount(o, counts, notes, env.cap()), nil
+	default:
+		return renderGrepContent(o, buildGrepUnits(entries, o.context), notes, env.cap()), nil
+	}
+}
+
+// nearMatch reports whether a match sits within context lines of a line.
+func nearMatch(matched []bool, i, context int) bool {
+	for d := 1; d <= context; d++ {
+		if i-d >= 0 && matched[i-d] {
+			return true
+		}
+		if i+d < len(matched) && matched[i+d] {
+			return true
+		}
+	}
+	return false
 }
