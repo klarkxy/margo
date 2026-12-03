@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 
+	"github.com/klarkxy/margo/internal/proc"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -28,6 +29,7 @@ func Command(ctx context.Context, dir string, args ...string) (*exec.Cmd, error)
 	all := []string{"-c", "core.quotepath=off", "-c", "core.hooksPath=" + hooksDir, "-C", dir}
 	all = append(all, args...)
 	cmd := exec.CommandContext(ctx, "git", all...)
+	proc.HideWindow(cmd)
 	cmd.Env = append(os.Environ(), "GIT_LFS_SKIP_SMUDGE=1")
 	return cmd, nil
 }

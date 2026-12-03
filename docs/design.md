@@ -723,7 +723,7 @@ margo serve（服务）─────────┘        ▲
 - 实现细节：
   - 代码分两处：`cmd/margo-tray` 只负责 MyGo 的应用生命周期、托盘、菜单、窗口和通知；`internal/tray` 放状态模型（定时从 API 拉取快照、计算通知、分组）和视图函数，视图用 `ui.Render` 在没有窗口的情况下测试。
   - 托盘每 3 秒拉取一次 `/api/status`、`/api/jobs`、`/api/pulls`、`/api/drafts`。首次拉取只建立基线，不为已有的草稿或错误发通知。
-  - 自动启动服务时，在 Windows 上用 `CREATE_NO_WINDOW` 启动 `margo-tray serve`，避免 GUI 程序拉起控制台窗口；服务的 stdout 和 stderr 追加写入 `state/serve.log`。启动后最多等 10 秒，直到 `serve.json` 可以连通。
+  - 自动启动服务时，在 Windows 上用 `CREATE_NO_WINDOW` 启动 `margo-tray serve`，避免 GUI 程序拉起控制台窗口；服务的 stdout 和 stderr 追加写入 `state/serve.log`。启动后最多等 10 秒，直到 `serve.json` 可以连通。服务及 CLI 启动的 git、gh 等子进程在 Windows 上同样带 `CREATE_NO_WINDOW` 和隐藏窗口启动，因为 GUI 子系统的 `margo-tray serve` 没有可继承的控制台，否则每个子进程都会闪出控制台窗口。
   - 界面语言跟随配置的 `language`，由 `/api/status` 返回（托盘不读配置文件）。
   - 发布前的预览带上丢弃的发现：`GET /api/drafts/{id}?drop=a,b`。
   - 正式图标设计完成前，托盘图标在代码里绘制：礼帽剪影，右下角用颜色圆点表示状态。
