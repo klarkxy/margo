@@ -755,3 +755,90 @@ func TestListOwnerReposProbeFailureIsFatal(t *testing.T) {
 		t.Fatal("probe failure must fail the listing instead of using the public endpoint")
 	}
 }
+
+func TestVerifyIdentityRetriesAfterSelfRefresh401(t *testing.T) {
+	// GET /user itself may answer 401; doRaw then swaps the token and
+	// retries successfully. The verification must converge on the new
+	// token instead of giving up because the token changed in flight.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Header.Get("Authorization") {
+		case "Bearer new-token":
+			fmt.Fprint(w, `{"login":"me"}`)
+		default:
+			w.WriteHeader(http.StatusUnauthorized)
+			fmt.Fprint(w, `{"message":"bad credentials"}`)
+		}
+	}))
+	defer server.Close()
+	c := testClient(server)
+	c.User = "me"
+	c.Token = "old-token"
+	c.TokenFunc = func(ctx context.Context) (string, error) { return "new-token", nil }
+	login, err := c.VerifyIdentity(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if login != "me" {
+		t.Fatalf("login=%q", login)
+	}
+	c.identityMu.Lock()
+	defer c.identityMu.Unlock()
+	if !c.identityVerified || c.verifiedToken != "new-token" {
+		t.Errorf("verified=%v token=%q, want bound to new-token", c.identityVerified, c.verifiedToken)
+	}
+}
+
+func TestListOwnerReposRefusesRedirects(t *testing.T) {
+	// A renamed owner answers 301 to the new login. Following it would
+	// return repositories of a different owner, which the prefix filter
+	// then reads as "everything vanished". The request must fail instead.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/user" {
+			fmt.Fprint(w, `{"login":"someoneelse"}`)
+			return
+		}
+		http.Redirect(w, r, "/renamed-target", http.StatusMovedPermanently)
+	}))
+	defer server.Close()
+	u, _ := url.Parse(server.URL)
+	c := &Client{BaseURL: "https://api.github.com", HTTP: &http.Client{
+		Transport:     rewriteHostTransport{target: u},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error { return http.ErrUseLastResponse },
+	}}
+	_, _, err := c.ListOwnerRepos(context.Background(), "oldname")
+	if err == nil {
+		t.Fatal("redirected listing must fail, not silently produce an empty authoritative result")
+	}
+}
+
+func TestAffiliatedCacheDiesWithTokenSwap(t *testing.T) {
+	var calls int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/user/repos" {
+			calls++
+		}
+		fmt.Fprint(w, `[]`)
+	}))
+	defer server.Close()
+	token := "token-a"
+	c := testClient(server)
+	c.TokenFunc = func(ctx context.Context) (string, error) { return token, nil }
+	c.Token = token
+	ctx := context.Background()
+	if _, err := c.affiliatedRepos(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.affiliatedRepos(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 {
+		t.Fatalf("cache hit expected, calls=%d", calls)
+	}
+	c.setToken("token-b")
+	if _, err := c.affiliatedRepos(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 2 {
+		t.Fatalf("token swap must invalidate the affiliated cache, calls=%d", calls)
+	}
+}

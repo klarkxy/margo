@@ -41,6 +41,7 @@ type Client struct {
 	affiliatedMu sync.Mutex
 	affiliated   []Repo
 	affiliatedAt time.Time
+	affiliatedTk string
 }
 
 type APIError struct {
@@ -130,6 +131,19 @@ func resolveTokenForUser(ctx context.Context, user string) (string, error) {
 	return token, nil
 }
 
+// noRedirectClient refuses to follow redirects: GitHub answers requests
+// for renamed users, organizations and repositories with a 301 to the new
+// name, and silently following it would return data about a different
+// resource than the one asked for. Discovery would then filter the renamed
+// owner's listing down to empty and treat still-existing repositories as
+// vanished. Failing the request is safe: discovery keeps the previous
+// snapshot until the configured owner name is updated.
+var noRedirectClient = &http.Client{
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
+
 func NewClientFor(ctx context.Context, user string) (*Client, error) {
 	user = strings.TrimSpace(user)
 	resolve := resolveToken
@@ -140,7 +154,7 @@ func NewClientFor(ctx context.Context, user string) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Client{BaseURL: "https://api.github.com", Token: token, HTTP: http.DefaultClient, TokenFunc: resolve, User: user}, nil
+	return &Client{BaseURL: "https://api.github.com", Token: token, HTTP: noRedirectClient, TokenFunc: resolve, User: user}, nil
 }
 
 func NewClient(ctx context.Context) (*Client, error) {
@@ -162,24 +176,37 @@ func (c *Client) VerifyIdentity(ctx context.Context) (string, error) {
 		return login, nil
 	}
 	c.identityMu.Unlock()
-	// Bind the login to the token the verification actually used: if a
-	// concurrent 401 swaps the token while GET /user is in flight, the
-	// response may describe either account, so the result must not be
-	// cached against whatever token happens to be current afterwards.
-	before := c.currentToken()
-	login, err := c.CurrentUser(ctx)
-	if err != nil {
-		return "", err
-	}
-	if c.currentToken() != before {
-		return "", fmt.Errorf("GitHub token changed while verifying identity; try again")
+	// Bind the login to the token the verification actually used. The
+	// token can change in flight in two ways: a concurrent request swaps
+	// it, or this very GET /user answers 401 and doRaw itself swaps the
+	// token before retrying. Either way the response cannot be trusted
+	// to describe the originally captured token, so verify again against
+	// the now-current token. The loop converges because a token swap
+	// after a 401 is stable; the bound only guards a pathological
+	// TokenFunc that keeps changing the token on every call.
+	var login string
+	var err error
+	verifiedWith := ""
+	for attempt := 0; ; attempt++ {
+		before := c.currentToken()
+		login, err = c.CurrentUser(ctx)
+		if err != nil {
+			return "", err
+		}
+		if c.currentToken() == before {
+			verifiedWith = before
+			break
+		}
+		if attempt >= 2 {
+			return "", fmt.Errorf("GitHub token keeps changing during identity verification; refusing to bind the login to an unknown token")
+		}
 	}
 	if !strings.EqualFold(login, c.User) {
 		return "", fmt.Errorf("GitHub identity is %q, but github.user is %q; refusing to write as the wrong account", login, c.User)
 	}
 	c.identityMu.Lock()
 	c.verifiedLogin = login
-	c.verifiedToken = before
+	c.verifiedToken = verifiedWith
 	c.identityVerified = true
 	c.identityMu.Unlock()
 	return login, nil
@@ -197,7 +224,7 @@ func (c *Client) httpClient() *http.Client {
 	if c.HTTP != nil {
 		return c.HTTP
 	}
-	return http.DefaultClient
+	return noRedirectClient
 }
 
 func (c *Client) RateLimit() (remaining int, reset time.Time, ok bool) {
@@ -967,20 +994,32 @@ func (c *Client) ListOwnerRepos(ctx context.Context, owner string) ([]Repo, bool
 // refresh cycle with several owners must not paginate the whole account
 // once per owner.
 func (c *Client) affiliatedRepos(ctx context.Context) ([]Repo, error) {
+	token := c.currentToken()
 	c.affiliatedMu.Lock()
 	cached := c.affiliated
 	cachedAt := c.affiliatedAt
+	cachedToken := c.affiliatedTk
 	c.affiliatedMu.Unlock()
-	if cached != nil && time.Since(cachedAt) < 5*time.Minute {
+	// The cached listing describes what ONE token can see. After a 401
+	// swap the new token may see a different set of private repositories,
+	// so a cache entry produced by another token must not decide that a
+	// repository vanished.
+	if cached != nil && cachedToken == token && time.Since(cachedAt) < 5*time.Minute {
 		return cached, nil
 	}
 	repos, err := c.listReposAt(ctx, "/user/repos?affiliation=owner,collaborator,organization_member&per_page=100")
 	if err != nil {
 		return nil, err
 	}
+	if repos == nil {
+		// an empty JSON array unmarshals to a nil slice, which would read
+		// as a cache miss forever
+		repos = []Repo{}
+	}
 	c.affiliatedMu.Lock()
 	c.affiliated = repos
 	c.affiliatedAt = time.Now()
+	c.affiliatedTk = c.currentToken()
 	c.affiliatedMu.Unlock()
 	return repos, nil
 }
