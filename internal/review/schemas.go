@@ -55,6 +55,8 @@ func directionsSchema() json.RawMessage {
   "properties": {
     "directions": {
       "type": "array",
+      "minItems": 1,
+      "maxItems": 12,
       "items": {
         "type": "object",
         "required": ["name", "focus", "questions"],

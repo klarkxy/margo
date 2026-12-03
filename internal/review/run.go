@@ -398,6 +398,13 @@ func jsonFinish(schema json.RawMessage, logger agent.Logger) func(string) (json.
 	}
 }
 
+// The planner picks the number of directions. One direction is a valid plan;
+// the upper bound is a safety valve against a runaway plan, not a target.
+const (
+	minDirections = 1
+	maxDirections = 12
+)
+
 func directionsFinish(logger agent.Logger) func(string) (json.RawMessage, error) {
 	base := jsonFinish(directionsSchema(), logger)
 	return func(text string) (json.RawMessage, error) {
@@ -405,12 +412,8 @@ func directionsFinish(logger agent.Logger) func(string) (json.RawMessage, error)
 		if err != nil {
 			return raw, err
 		}
-		directions, err := decodeDirections(raw)
-		if err != nil {
+		if _, err := decodeDirections(raw); err != nil {
 			return raw, err
-		}
-		if len(directions) < 2 || len(directions) > 5 {
-			return raw, fmt.Errorf("directions must have 2 to 5 entries, got %d", len(directions))
 		}
 		return raw, nil
 	}
@@ -422,6 +425,9 @@ func decodeDirections(raw json.RawMessage) ([]Direction, error) {
 	}
 	if err := json.Unmarshal(raw, &payload); err != nil {
 		return nil, err
+	}
+	if len(payload.Directions) < minDirections || len(payload.Directions) > maxDirections {
+		return nil, fmt.Errorf("directions must have between %d and %d entries, got %d", minDirections, maxDirections, len(payload.Directions))
 	}
 	return payload.Directions, nil
 }
@@ -479,7 +485,7 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 		History:       survey.Messages,
 		Finish:        directionsFinish(logger),
 	}
-	res, err := agent.Run(ctx, opts.Client, cfg, []llm.Part{{Kind: llm.PartText, Text: PlanTask(opts.Language)}})
+	res, err := agent.Run(ctx, opts.Client, cfg, []llm.Part{{Kind: llm.PartText, Text: PlanTask(opts.Input, opts.Language)}})
 	report.Stats = res.Stats
 	addUsage("planner", res.Usage)
 	if err != nil {

@@ -777,3 +777,116 @@ func TestUniquifyFindingIDsLeavesUniqueIDsAlone(t *testing.T) {
 		t.Fatalf("unique IDs were suffixed: %#v", findings)
 	}
 }
+
+func directionsJSON(count int) string {
+	parts := make([]string, 0, count)
+	for i := 0; i < count; i++ {
+		parts = append(parts, fmt.Sprintf(`{"name":"d%d","focus":"focus","questions":["q"]}`, i+1))
+	}
+	return `{"directions":[` + strings.Join(parts, ",") + `]}`
+}
+
+func TestDirectionsAcceptOneDirection(t *testing.T) {
+	raw := directionsJSON(1)
+	directions, err := decodeDirections(json.RawMessage(raw))
+	if err != nil {
+		t.Fatalf("one direction rejected: %v", err)
+	}
+	if len(directions) != 1 || directions[0].Name != "d1" {
+		t.Fatalf("directions %#v", directions)
+	}
+	if _, err := directionsFinish(nil)(raw); err != nil {
+		t.Fatalf("finish rejected one direction: %v", err)
+	}
+}
+
+func TestDirectionsRejectEmptyPlan(t *testing.T) {
+	raw := `{"directions":[]}`
+	_, err := decodeDirections(json.RawMessage(raw))
+	if err == nil {
+		t.Fatal("empty plan accepted")
+	}
+	if !strings.Contains(err.Error(), "between 1 and 12") {
+		t.Fatalf("unclear error: %v", err)
+	}
+	if _, err := directionsFinish(nil)(raw); err == nil {
+		t.Fatal("finish accepted empty plan")
+	}
+}
+
+func TestDirectionsRejectTooManyDirections(t *testing.T) {
+	raw := directionsJSON(13)
+	_, err := decodeDirections(json.RawMessage(raw))
+	if err == nil {
+		t.Fatal("13 directions accepted")
+	}
+	if !strings.Contains(err.Error(), "between 1 and 12") {
+		t.Fatalf("unclear error: %v", err)
+	}
+	if _, err := directionsFinish(nil)(raw); err == nil {
+		t.Fatal("finish accepted 13 directions")
+	}
+}
+
+type singleDirectionStreamer struct {
+	mu       sync.Mutex
+	requests int
+}
+
+func (s *singleDirectionStreamer) Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.Event, error] {
+	s.mu.Lock()
+	s.requests++
+	s.mu.Unlock()
+	last := req.Messages[len(req.Messages)-1]
+	text := ""
+	for _, p := range last.Parts {
+		text += p.Text
+	}
+	out := `{"findings":[]}`
+	switch {
+	case strings.Contains(text, "plan the review"):
+		out = `{"directions":[{"name":"single risk","focus":"check the single risk","questions":["can it break?"]}]}`
+	case strings.Contains(text, "survey the change"):
+		out = "survey facts and open questions"
+	}
+	return func(yield func(llm.Event, error) bool) {
+		for _, ev := range terminalEvents("", out) {
+			if !yield(ev, nil) {
+				return
+			}
+		}
+	}
+}
+
+func TestSingleDirectionPlanRunsOneReviewer(t *testing.T) {
+	streamer := &singleDirectionStreamer{}
+	artifacts, err := NewArtifacts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := Run(context.Background(), Options{Input: surveyTestInput(t), Client: streamer, Model: "fake", Artifacts: artifacts})
+	if err != nil {
+		t.Fatalf("%v failures=%v agents=%v", err, result.Failures, result.Agents)
+	}
+	if len(result.Failures) != 0 {
+		t.Fatalf("failures %#v", result.Failures)
+	}
+	var planner, reviewer bool
+	for _, agentReport := range result.Agents {
+		if agentReport.Kind == "planner" {
+			planner = true
+			if agentReport.Failed {
+				t.Fatalf("planner failed: %#v", agentReport)
+			}
+		}
+		if agentReport.Name == "reviewer-d1" {
+			reviewer = true
+		}
+	}
+	if !planner || !reviewer {
+		t.Fatalf("agents %#v", result.Agents)
+	}
+	if streamer.requests != 3 {
+		t.Fatalf("requests %d", streamer.requests)
+	}
+}
