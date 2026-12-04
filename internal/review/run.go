@@ -180,7 +180,9 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		startRecheck(nil)
 	} else if !fallbackToGroups {
 		progress("survey")
-		surveyRes, surveyReport, err := runSurvey(ctx, opts, common, toolset, artifacts, addUsage)
+		var surveyRes agent.Result
+		var surveyReport AgentReport
+		surveyRes, surveyReport, err = runSurvey(ctx, opts, common, toolset, artifacts, addUsage)
 		result.Agents = append(result.Agents, surveyReport)
 		if err != nil {
 			result.Failures = append(result.Failures, Failure{Agent: "survey", Error: err.Error()})
@@ -188,7 +190,9 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		} else {
 			startRecheck(surveyRes.Messages)
 			progress("plan")
-			directions, plannerReport, err := runPlanner(ctx, opts, common, surveyRes, toolset, artifacts, addUsage)
+			var directions []Direction
+			var plannerReport AgentReport
+			directions, plannerReport, err = runPlanner(ctx, opts, common, surveyRes, toolset, artifacts, addUsage)
 			result.Agents = append(result.Agents, plannerReport)
 			if err != nil {
 				result.Failures = append(result.Failures, Failure{Agent: "planner", Error: err.Error()})

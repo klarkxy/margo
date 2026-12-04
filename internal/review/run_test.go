@@ -573,6 +573,50 @@ func TestEveryReviewerFailedWrapsModelError(t *testing.T) {
 	}
 }
 
+type surveyThenHTTP503DirectionStreamer struct{}
+
+func (s *surveyThenHTTP503DirectionStreamer) Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.Event, error] {
+	last := req.Messages[len(req.Messages)-1]
+	text := ""
+	for _, p := range last.Parts {
+		text += p.Text
+	}
+	return func(yield func(llm.Event, error) bool) {
+		switch {
+		case strings.Contains(text, "plan the review"):
+			out := `{"directions":[{"name":"single risk","focus":"check the single risk","questions":["can it break?"]}]}`
+			for _, ev := range terminalEvents("", out) {
+				if !yield(ev, nil) {
+					return
+				}
+			}
+		case strings.Contains(text, "review direction"):
+			yield(llm.Event{}, &llm.HTTPError{StatusCode: 503})
+		default:
+			for _, ev := range terminalEvents("", "survey facts and open questions") {
+				if !yield(ev, nil) {
+					return
+				}
+			}
+		}
+	}
+}
+
+func TestSurveyEveryReviewerFailedWrapsModelError(t *testing.T) {
+	artifacts, err := NewArtifacts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = Run(context.Background(), Options{Input: surveyTestInput(t), Client: &surveyThenHTTP503DirectionStreamer{}, Model: "fake", Plan: "survey", Artifacts: artifacts})
+	if err == nil || !strings.HasPrefix(err.Error(), "every reviewer failed") {
+		t.Fatalf("err %v", err)
+	}
+	var httpErr *llm.HTTPError
+	if !errors.As(err, &httpErr) || httpErr.StatusCode != 503 {
+		t.Fatalf("wrapped err %v", err)
+	}
+}
+
 type routeStreamer struct {
 	handler func(req llm.Request) []llm.Event
 }
