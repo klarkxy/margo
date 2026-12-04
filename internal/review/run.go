@@ -188,16 +188,19 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 			result.Failures = append(result.Failures, Failure{Agent: "survey", Error: err.Error()})
 			fallbackToGroups = true
 		} else {
-			startRecheck(surveyRes.Messages)
+			surveyRes.Messages = markLastPartCache(surveyRes.Messages)
 			progress("plan")
 			var directions []Direction
 			var plannerReport AgentReport
-			directions, plannerReport, err = runPlanner(ctx, opts, common, surveyRes, toolset, artifacts, addUsage)
+			directions, plannerReport, err = runPlanner(ctx, opts, common, surveyRes, toolset, artifacts, addUsage, func() {
+				startRecheck(surveyRes.Messages)
+			})
 			result.Agents = append(result.Agents, plannerReport)
 			if err != nil {
 				result.Failures = append(result.Failures, Failure{Agent: "planner", Error: err.Error()})
 				fallbackToGroups = true
 			} else {
+				startRecheck(surveyRes.Messages)
 				reviewers, reviewerFailures, reviewerAgents, err = runDirectionReviewers(ctx, opts, common, directions, surveyRes, toolset, artifacts, addUsage, progress)
 			}
 		}
@@ -383,10 +386,49 @@ func runRecheck(ctx context.Context, opts Options, common CommonPrompts, toolset
 
 func initialParts(common CommonPrompts, task string) []llm.Part {
 	return []llm.Part{
-		{Kind: llm.PartText, Text: common.Repository, Cache: true},
+		{Kind: llm.PartText, Text: common.Repository},
 		{Kind: llm.PartText, Text: common.Change, Cache: true},
 		{Kind: llm.PartText, Text: task},
 	}
+}
+
+// markLastPartCache returns a shallow copy of messages with Cache=true set on
+// the final cacheable part so forked child sessions (Planner, Direction
+// Reviewers, Recheck) share a dedicated Anthropic cache breakpoint at the end
+// of the Survey transcript without exceeding the 4-breakpoint ceiling.
+func markLastPartCache(messages []llm.Message) []llm.Message {
+	if len(messages) == 0 {
+		return messages
+	}
+	out := make([]llm.Message, len(messages))
+	copy(out, messages)
+	for i := len(out) - 1; i >= 0; i-- {
+		parts := out[i].Parts
+		for j := len(parts) - 1; j >= 0; j-- {
+			switch parts[j].Kind {
+			case llm.PartText:
+				if parts[j].Text == "" {
+					continue
+				}
+			case llm.PartToolUse:
+				if parts[j].ToolUse == nil {
+					continue
+				}
+			case llm.PartToolResult:
+				if parts[j].ToolResult == nil {
+					continue
+				}
+			default:
+				continue
+			}
+			cloned := make([]llm.Part, len(parts))
+			copy(cloned, parts)
+			cloned[j].Cache = true
+			out[i].Parts = cloned
+			return out
+		}
+	}
+	return out
 }
 
 func jsonFinish(schema json.RawMessage, logger agent.Logger) func(string) (json.RawMessage, error) {
@@ -469,7 +511,7 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 	return res, report, err
 }
 
-func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey agent.Result, toolset []agent.Tool, artifacts *Artifacts, addUsage func(string, llm.Usage)) ([]Direction, AgentReport, error) {
+func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey agent.Result, toolset []agent.Tool, artifacts *Artifacts, addUsage func(string, llm.Usage), onFirstResponse func()) ([]Direction, AgentReport, error) {
 	report := AgentReport{Name: "planner", Kind: "planner"}
 	logger, err := artifacts.Logger("planner")
 	if err != nil {
@@ -478,16 +520,17 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 		return nil, report, err
 	}
 	cfg := agent.RunConfig{
-		Model:         opts.Model,
-		Effort:        opts.Effort,
-		System:        common.System,
-		Tools:         toolset,
-		MaxTurns:      5,
-		ContextWindow: opts.ContextWindow,
-		IdleTimeout:   opts.IdleTimeout,
-		Logger:        logger,
-		History:       survey.Messages,
-		Finish:        directionsFinish(logger),
+		Model:           opts.Model,
+		Effort:          opts.Effort,
+		System:          common.System,
+		Tools:           toolset,
+		MaxTurns:        5,
+		ContextWindow:   opts.ContextWindow,
+		IdleTimeout:     opts.IdleTimeout,
+		Logger:          logger,
+		History:         survey.Messages,
+		OnFirstResponse: onFirstResponse,
+		Finish:          directionsFinish(logger),
 	}
 	res, err := agent.Run(ctx, opts.Client, cfg, []llm.Part{{Kind: llm.PartText, Text: PlanTask(opts.Input, opts.Language)}})
 	report.Stats = res.Stats
