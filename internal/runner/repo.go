@@ -172,22 +172,30 @@ func ensureCachedRepoClone(ctx context.Context, owner, repo string) (string, err
 			}
 		}
 	}
-	tmp, err := os.MkdirTemp(parent, "."+strings.ToLower(repo)+".clone-")
-	if err != nil {
-		return "", err
-	}
-	args := []string{"clone", repoCloneURL(owner, repo), tmp}
-	cmd, err := gitx.Command(ctx, parent, args...)
-	if err != nil {
-		_ = os.RemoveAll(tmp)
-		return "", err
-	}
-	out, err := cmd.CombinedOutput()
-	if err != nil {
+	var tmp string
+	for attempt := 0; attempt < 2; attempt++ {
+		tmp, err = os.MkdirTemp(parent, "."+strings.ToLower(repo)+".clone-")
+		if err != nil {
+			return "", err
+		}
+		args := []string{"clone", repoCloneURL(owner, repo), tmp}
+		cmd, cmdErr := gitx.Command(ctx, parent, args...)
+		if cmdErr != nil {
+			_ = os.RemoveAll(tmp)
+			return "", cmdErr
+		}
+		out, runErr := cmd.CombinedOutput()
+		if runErr == nil {
+			break
+		}
 		_ = os.RemoveAll(tmp)
 		message := strings.TrimSpace(string(out))
+		if attempt == 0 && ctx.Err() == nil && gitx.IsAuthFailure(message) {
+			gitx.InvalidateCloneTokenCache()
+			continue
+		}
 		if message == "" {
-			message = err.Error()
+			message = runErr.Error()
 		}
 		return "", fmt.Errorf("git clone %s/%s: %s (credentials come from gh; run gh auth login or gh auth setup-git for private repositories)", owner, repo, message)
 	}

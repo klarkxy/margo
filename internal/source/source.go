@@ -99,21 +99,30 @@ type PROptions struct {
 const emptyTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
 func gitRun(ctx context.Context, dir string, args ...string) (string, error) {
-	cmd, err := gitx.Command(ctx, dir, args...)
-	if err != nil {
-		return "", err
-	}
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
+	network := gitx.IsNetworkSubcommand(args)
+	for attempt := 0; attempt < 2; attempt++ {
+		cmd, err := gitx.Command(ctx, dir, args...)
+		if err != nil {
+			return "", err
+		}
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		err = cmd.Run()
+		if err == nil {
+			return stdout.String(), nil
+		}
 		msg := strings.TrimSpace(stderr.String())
+		if attempt == 0 && network && ctx.Err() == nil && gitx.IsAuthFailure(msg) {
+			gitx.InvalidateCloneTokenCache()
+			continue
+		}
 		if msg == "" {
 			msg = err.Error()
 		}
 		return stdout.String(), fmt.Errorf("git %s: %s", strings.Join(args, " "), msg)
 	}
-	return stdout.String(), nil
+	return "", fmt.Errorf("git %s: failed", strings.Join(args, " "))
 }
 
 func resolveCommit(ctx context.Context, dir, rev string) (string, error) {

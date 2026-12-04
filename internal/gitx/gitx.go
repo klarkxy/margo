@@ -42,10 +42,14 @@ func ensureHooksDir(hooksDir string) error {
 	return nil
 }
 
-// isNetworkGitSubcommand reports whether args invoke a git subcommand that may
+// IsNetworkSubcommand reports whether args invoke a git subcommand that may
 // talk to a remote over HTTPS and therefore requires cached-clone credentials.
 // Purely local commands (merge-base, ls-tree, show, diff, grep, blame, etc.)
 // skip credential resolution completely, avoiding repeated gh auth token spawns.
+func IsNetworkSubcommand(args []string) bool {
+	return isNetworkGitSubcommand(args)
+}
+
 func isNetworkGitSubcommand(args []string) bool {
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -64,10 +68,32 @@ func isNetworkGitSubcommand(args []string) bool {
 			continue
 		}
 		switch a {
-		case "clone", "fetch", "ls-remote", "pull", "push":
+		case "clone", "fetch", "fetch-pack", "ls-remote", "pull", "push", "submodule":
 			return true
 		default:
 			return false
+		}
+	}
+	return false
+}
+
+// IsAuthFailure reports whether git command output indicates an HTTP/credential
+// authentication failure that may be resolved by refreshing the cached token.
+func IsAuthFailure(output string) bool {
+	s := strings.ToLower(output)
+	for _, needle := range []string{
+		"authentication failed",
+		"invalid username or token",
+		"invalid username or password",
+		"could not read username",
+		"terminal prompts disabled",
+		"returned error: 401",
+		"returned error: 403",
+		"http 401",
+		"http 403",
+	} {
+		if strings.Contains(s, needle) {
+			return true
 		}
 	}
 	return false
@@ -172,40 +198,82 @@ func cloneUser() string {
 	return u
 }
 
+type tokenFlight struct {
+	gen  uint64
+	user string
+	done chan struct{}
+	tok  string
+}
+
 var (
-	cloneTokenTTL = 5 * time.Minute
-	cloneTokenMu  sync.Mutex
-	cloneTokenVal string
-	cloneTokenExp time.Time
+	cloneTokenTTL      = 5 * time.Minute
+	cloneTokenMu       sync.Mutex
+	cloneTokenVal      string
+	cloneTokenUser     string
+	cloneTokenExp      time.Time
+	cloneTokenGen      uint64
+	cloneTokenInFlight *tokenFlight
 )
 
-// InvalidateCloneTokenCache drops the cached clone token so the next network
-// git command resolves a fresh token (e.g. after auth failure or user change).
+// InvalidateCloneTokenCache drops the cached clone token and bumps the cache
+// generation so any in-flight resolution cannot write a stale token back.
 func InvalidateCloneTokenCache() {
 	cloneTokenMu.Lock()
+	cloneTokenGen++
 	cloneTokenVal = ""
+	cloneTokenUser = ""
 	cloneTokenExp = time.Time{}
+	cloneTokenInFlight = nil
 	cloneTokenMu.Unlock()
 }
 
 func cachedCloneToken(ctx context.Context) string {
+	user := cloneUser()
 	now := time.Now()
 	cloneTokenMu.Lock()
-	if cloneTokenVal != "" && now.Before(cloneTokenExp) {
+	if cloneTokenVal != "" && cloneTokenUser == user && now.Before(cloneTokenExp) {
 		tok := cloneTokenVal
 		cloneTokenMu.Unlock()
 		return tok
 	}
+	gen := cloneTokenGen
+	if f := cloneTokenInFlight; f != nil && f.gen == gen && f.user == user {
+		cloneTokenMu.Unlock()
+		select {
+		case <-f.done:
+			return f.tok
+		case <-ctx.Done():
+			return ""
+		}
+	}
+	f := &tokenFlight{gen: gen, user: user, done: make(chan struct{})}
+	cloneTokenInFlight = f
 	cloneTokenMu.Unlock()
 
-	tok := resolveCloneToken(ctx)
-	if tok != "" {
+	go func() {
+		resolveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		tok := resolveCloneToken(resolveCtx)
 		cloneTokenMu.Lock()
-		cloneTokenVal = tok
-		cloneTokenExp = time.Now().Add(cloneTokenTTL)
+		f.tok = tok
+		if cloneTokenInFlight == f {
+			cloneTokenInFlight = nil
+		}
+		if tok != "" && cloneTokenGen == gen {
+			cloneTokenVal = tok
+			cloneTokenUser = user
+			cloneTokenExp = time.Now().Add(cloneTokenTTL)
+		}
 		cloneTokenMu.Unlock()
+		close(f.done)
+	}()
+
+	select {
+	case <-f.done:
+		return f.tok
+	case <-ctx.Done():
+		return ""
 	}
-	return tok
 }
 
 // resolveCloneToken mirrors the API client's token chain: with github.user
