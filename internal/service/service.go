@@ -135,6 +135,9 @@ func (s *Service) endPoll() {
 
 // Tick performs one scheduling pass and starts a poll when interval has elapsed.
 func (s *Service) Tick(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
 	interval := 2 * time.Minute
 	if _, settings, err := s.settings(); err != nil {
 		s.logOnce("settings", err)
@@ -597,6 +600,9 @@ func (s *Service) cancelRequestedJobs() {
 }
 
 func (s *Service) WorkOnce(ctx context.Context) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	cfg, settings, err := s.settings()
 	if err != nil {
 		return err
@@ -730,22 +736,26 @@ func (s *Service) startJob(parent context.Context, cfg store.Config, settings st
 				}
 			}
 			_ = s.db.FinishJob(job.ID, store.JobStatusDone, "")
+			if parent.Err() == nil {
+				wakeAfterExit = true
+			}
 			return
 		}
 		cancelReason := s.db.CancelRequested(job.ID)
 		if cancelReason == store.CancelRestart {
 			_ = s.db.FinishJob(job.ID, store.JobStatusCanceled, err.Error())
 			if job.Kind == store.JobKindQueued {
-				_, _ = s.db.EnqueueJob(store.JobKindQueued, job.Repo, job.Number, "", job.Request)
+				_, _, _ = s.db.EnqueueRestartJob(store.JobKindQueued, job.Repo, job.Number, "", job.Request, nil)
 				wakeAfterExit = true
 			} else if job.Kind == store.JobKindWatch {
 				if pull, perr := s.db.GetPull(job.Repo, job.Number); perr == nil && pull.State == "open" && pull.Eligible && pull.HeadSHA != "" {
-					if _, eerr := s.db.EnqueueJob(store.JobKindWatch, job.Repo, job.Number, pull.HeadSHA, ""); eerr == nil {
-						if pull.HeadSeenAt != nil && settings.Debounce > 0 {
-							_ = s.db.SetQueuedNotBefore(job.Repo, job.Number, pull.HeadSeenAt.Add(settings.Debounce))
-						}
-						wakeAfterExit = true
+					var notBefore *time.Time
+					if pull.HeadSeenAt != nil && settings.Debounce > 0 {
+						nb := pull.HeadSeenAt.Add(settings.Debounce)
+						notBefore = &nb
 					}
+					_, _, _ = s.db.EnqueueRestartJob(store.JobKindWatch, job.Repo, job.Number, pull.HeadSHA, "", notBefore)
+					wakeAfterExit = true
 				}
 			}
 			return

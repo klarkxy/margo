@@ -271,6 +271,7 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 			writeError(w, err)
 			return
 		}
+		h.triggerWake()
 		writeJSON(w, 200, map[string]bool{"ok": true})
 	})
 	h.mux.HandleFunc("GET /api/config", func(w http.ResponseWriter, r *http.Request) {
@@ -809,7 +810,7 @@ func buildMetrics(jobs []store.Job, doctor []store.DoctorResult, docErr error) M
 		case store.JobStatusQueued:
 			m.QueuedJobs++
 		}
-		terminal := job.Status == store.JobStatusDone || job.Status == store.JobStatusError || job.Status == store.JobStatusCanceled
+		terminal := job.Status == store.JobStatusDone || job.Status == store.JobStatusError || job.Status == store.JobStatusCanceled || job.Status == store.JobStatusDiscarded
 		usage, hasUsage := readJobUsageCached(job.LogDir, terminal)
 		if hasUsage {
 			m.Usage.Add(usage)

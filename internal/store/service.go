@@ -300,6 +300,11 @@ func (db *DB) RequeueJob(id int64, notBefore *time.Time, attempts int, errText s
 }
 
 func (db *DB) RequestCancel(repo string, number int, reason int) error {
+	if reason == CancelRestart {
+		// Never downgrade a stronger CancelStop request into CancelRestart.
+		_, err := db.sql.Exec(`UPDATE jobs SET cancel_requested = ? WHERE repo = ? AND number = ? AND kind != ? AND status = ? AND cancel_requested != ?`, reason, strings.ToLower(repo), number, JobKindDirect, JobStatusRunning, CancelStop)
+		return err
+	}
 	_, err := db.sql.Exec(`UPDATE jobs SET cancel_requested = ? WHERE repo = ? AND number = ? AND kind != ? AND status = ?`, reason, strings.ToLower(repo), number, JobKindDirect, JobStatusRunning)
 	return err
 }
@@ -450,9 +455,52 @@ func (db *DB) ErrorJobs(repo string, number int) []Job {
 }
 
 func (db *DB) SetQueuedNotBefore(repo string, number int, notBefore time.Time) error {
-	ms := notBefore.UnixMilli()
-	_, err := db.sql.Exec(`UPDATE jobs SET not_before = ? WHERE repo = ? AND number = ? AND kind = ? AND status = ? AND (not_before IS NULL OR not_before < ?)`, ms, strings.ToLower(repo), number, JobKindWatch, JobStatusQueued, ms)
+	_, err := db.sql.Exec(`UPDATE jobs SET not_before = ? WHERE repo = ? AND number = ? AND kind = ? AND status = ?`, notBefore.UnixMilli(), strings.ToLower(repo), number, JobKindWatch, JobStatusQueued)
 	return err
+}
+
+// EnqueueRestartJob atomically re-enqueues a job after CancelRestart without
+// overwriting a newer queued service job and with notBefore set in the same
+// transaction so concurrent workers cannot claim a watch job before debounce.
+func (db *DB) EnqueueRestartJob(kind, repo string, number int, head, request string, notBefore *time.Time) (int64, bool, error) {
+	now := time.Now().UnixMilli()
+	repo = strings.ToLower(repo)
+	tx, err := db.sql.Begin()
+	if err != nil {
+		return 0, false, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+	var existingID int64
+	err = tx.QueryRow(`SELECT id FROM jobs WHERE repo = ? AND number = ? AND kind != ? AND status = ? LIMIT 1`, repo, number, JobKindDirect, JobStatusQueued).Scan(&existingID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return 0, false, err
+	}
+	if err == nil {
+		// A newer queued job already exists for this PR; do not overwrite it.
+		return existingID, false, nil
+	}
+	var nbMillis any
+	if notBefore != nil {
+		nbMillis = notBefore.UnixMilli()
+	}
+	result, err := tx.Exec(`INSERT INTO jobs(kind, repo, number, head_sha, status, request, not_before, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, kind, repo, number, head, JobStatusQueued, request, nbMillis, now)
+	if err != nil {
+		return 0, false, err
+	}
+	id, err := result.LastInsertId()
+	if err != nil {
+		return 0, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, false, err
+	}
+	committed = true
+	return id, true, nil
 }
 
 func (db *DB) UpdateQueuedHead(repo string, number int, head string) error {
