@@ -63,9 +63,6 @@ type Result struct {
 }
 
 func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part) (Result, error) {
-	if cfg.Logger != nil {
-		ctx = WithLogger(ctx, cfg.Logger)
-	}
 	if cfg.MaxTurns == 0 {
 		cfg.MaxTurns = 40
 	}

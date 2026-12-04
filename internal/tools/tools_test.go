@@ -139,7 +139,7 @@ func TestGitToolsUseRelativePaths(t *testing.T) {
 
 func TestToolOrderAndSchemas(t *testing.T) {
 	tools := All(Env{})
-	want := []string{"read_file", "read_base_file", "grep", "find_files", "git_log", "blame", "file_stats", "run_script"}
+	want := []string{"read_file", "read_base_file", "grep", "find_files", "git_log", "blame", "file_stats"}
 	if len(tools) != len(want) {
 		t.Fatalf("got %d tools", len(tools))
 	}
@@ -718,34 +718,16 @@ func grepLineNumbers(t *testing.T, out, path string) []int {
 	return got
 }
 
-func TestGrepIgnoresGitColour(t *testing.T) {
-	coloured := "\x1b[35mf.txt\x1b[m\x1b[36m:\x1b[m\x1b[32m1\x1b[m\x1b[36m:\x1b[m\x1b[1;31mneedle\x1b[m here\n" +
-		"\x1b[35mf.txt\x1b[m\x1b[36m-\x1b[m\x1b[32m2\x1b[m\x1b[36m-\x1b[msecond\n"
-	entries, ambiguous := parseGrepContent(coloured, nil)
-	if ambiguous {
-		t.Fatalf("coloured output was read as ambiguous")
-	}
-	if len(entries) != 2 {
-		t.Fatalf("got %d entries %+v", len(entries), entries)
-	}
-	if entries[0].path != "f.txt" || entries[0].line != 1 || !entries[0].match || entries[0].text != "needle here" {
-		t.Fatalf("unexpected match %+v", entries[0])
-	}
-	if entries[1].path != "f.txt" || entries[1].line != 2 || entries[1].match || entries[1].text != "second" {
-		t.Fatalf("unexpected context line %+v", entries[1])
-	}
-	counts := parseGrepCounts("\x1b[35mf.txt\x1b[m\x1b[36m:\x1b[m2\n")
-	if len(counts) != 1 || counts[0].path != "f.txt" || counts[0].count != 2 {
-		t.Fatalf("unexpected counts %+v", counts)
-	}
+func TestGrepIgnoresGitColourAndKeepsFileEscapes(t *testing.T) {
 	dir := initRepo(t)
 	writeFile(t, dir, "a.txt", "alpha\nbeta needle\ngamma\n")
+	writeFile(t, dir, "ansi.txt", "prefix \x1b[31mneedle\x1b[0m suffix\n")
 	gitRun(t, dir, "add", "-A")
 	gitRun(t, dir, "commit", "-m", "initial")
 	gitRun(t, dir, "config", "color.ui", "always")
 	gitRun(t, dir, "config", "color.grep", "always")
 	env := Env{RepoDir: dir, MainDir: dir, Worktree: true}
-	out, err := env.grep(context.Background(), json.RawMessage(`{"pattern":"needle"}`))
+	out, err := env.grep(context.Background(), json.RawMessage(`{"pattern":"needle","glob":"a.txt"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -755,11 +737,18 @@ func TestGrepIgnoresGitColour(t *testing.T) {
 	if strings.ContainsRune(out, '\x1b') {
 		t.Fatalf("colour code leaked %q", out)
 	}
+	ansiOut, err := env.grep(context.Background(), json.RawMessage(`{"pattern":"needle","glob":"ansi.txt"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(ansiOut, "ansi.txt:1:prefix \x1b[31mneedle\x1b[0m suffix\n") {
+		t.Fatalf("literal escape sequence was altered %q", ansiOut)
+	}
 	countsOut, err := env.grep(context.Background(), json.RawMessage(`{"pattern":"needle","mode":"count"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(countsOut, "a.txt:1") {
+	if !strings.Contains(countsOut, "a.txt:1") || !strings.Contains(countsOut, "ansi.txt:1") {
 		t.Fatalf("count missing %q", countsOut)
 	}
 }
@@ -975,5 +964,149 @@ func TestGrepResolvesPathsWithSeparators(t *testing.T) {
 	}
 	if !strings.Contains(out, "clock.txt:1:needle at 12:30:00 sharp") {
 		t.Fatalf("text with a separator was split wrong %q", out)
+	}
+}
+
+func TestReadStartLineOnlyCapsContinuationWindow(t *testing.T) {
+	dir := initRepo(t)
+	var b strings.Builder
+	for i := 1; i <= 4500; i++ {
+		fmt.Fprintf(&b, "line %d\n", i)
+	}
+	writeFile(t, dir, "big.txt", b.String())
+	gitRun(t, dir, "add", "-A")
+	gitRun(t, dir, "commit", "-m", "initial")
+	env := Env{RepoDir: dir, MainDir: dir, Worktree: true, OutputCap: 100000}
+	out, err := env.readFile(context.Background(), json.RawMessage(`{"path":"big.txt","start_line":2001}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(out, "big.txt (lines 2001-4000 of 4500)\n") {
+		t.Fatalf("unexpected header %q", strings.SplitN(out, "\n", 2)[0])
+	}
+	if !strings.HasSuffix(out, "Output capped. Showing lines 2001-4000 of 4500. Use start_line=4001 to continue.\n") {
+		t.Fatalf("unexpected footer %q", out[len(out)-120:])
+	}
+}
+
+func TestGrepSkipsDeniedPathsAndReportsBinaryMatches(t *testing.T) {
+	dir := initRepo(t)
+	writeFile(t, dir, ".env", "DB_PASSWORD=needle\nAPI_TOKEN=secret\n")
+	writeFile(t, dir, "my-2-secret.pem", "needle in key\n")
+	writeFile(t, dir, "my", "other\n")
+	writeFile(t, dir, "ok.txt", "safe needle\n")
+	writeFile(t, dir, "assets/logo.bin", "header\x00needle\n")
+	gitRun(t, dir, "add", "-f", ".env", "my-2-secret.pem", "my", "ok.txt", "assets/logo.bin")
+	gitRun(t, dir, "commit", "-m", "initial")
+	env := Env{RepoDir: dir, MainDir: dir, Worktree: true}
+	for _, mode := range []string{"content", "files", "count"} {
+		out, err := env.grep(context.Background(), json.RawMessage(fmt.Sprintf(`{"pattern":"needle","context":2,"mode":%q}`, mode)))
+		if err != nil {
+			t.Fatalf("%s: %v", mode, err)
+		}
+		if strings.Contains(out, ".env") || strings.Contains(out, "API_TOKEN") || strings.Contains(out, "secret.pem") {
+			t.Fatalf("%s leaked denied file: %q", mode, out)
+		}
+		if !strings.Contains(out, "assets/logo.bin") || !strings.Contains(out, "ok.txt") {
+			t.Fatalf("%s missed allowed match: %q", mode, out)
+		}
+	}
+}
+
+func TestRepoRootWithTrailingSlashIsRejected(t *testing.T) {
+	parent := t.TempDir()
+	repo := filepath.Join(parent, "myapp")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, repo, "myapp", "wrong file\n")
+	env := Env{RepoDir: repo, MainDir: repo, Worktree: true}
+	for _, candidate := range []string{repo + string(filepath.Separator), repo + "/"} {
+		if _, err := env.readFile(context.Background(), json.RawMessage(fmt.Sprintf(`{"path":%q}`, candidate))); err == nil {
+			t.Fatalf("repository root %q was accepted as a file path", candidate)
+		}
+	}
+	alias := filepath.Join(parent, "alias")
+	if linkDir(repo, alias) == nil {
+		aliasRoot := alias + string(filepath.Separator)
+		if _, err := env.readFile(context.Background(), json.RawMessage(fmt.Sprintf(`{"path":%q}`, aliasRoot))); err == nil {
+			t.Fatal("aliased repository root with trailing separator was accepted")
+		}
+	}
+}
+
+func TestSingleNewlineFileHasOneLine(t *testing.T) {
+	dir := initRepo(t)
+	writeFile(t, dir, "blank.txt", "\n")
+	gitRun(t, dir, "add", "-A")
+	gitRun(t, dir, "commit", "-m", "initial")
+	env := Env{RepoDir: dir, MainDir: dir, Worktree: true}
+	readOut, err := env.readFile(context.Background(), json.RawMessage(`{"path":"blank.txt"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(readOut, "blank.txt (lines 1-1 of 1)\n") {
+		t.Fatalf("unexpected read output %q", readOut)
+	}
+	blameOut, err := env.blame(context.Background(), json.RawMessage(`{"path":"blank.txt","start_line":1,"end_line":1}`))
+	if err != nil || blameOut == "" {
+		t.Fatalf("blame failed on single-newline file: %q %v", blameOut, err)
+	}
+}
+
+func TestGrepKeepsShortMatchAndTruncatesOversizeContext(t *testing.T) {
+	dir := initRepo(t)
+	content := "before\nneedle\n" + strings.Repeat("x", 30000) + "\nsecond needle\n"
+	writeFile(t, dir, "f.txt", content)
+	gitRun(t, dir, "add", "-A")
+	gitRun(t, dir, "commit", "-m", "initial")
+	env := Env{RepoDir: dir, MainDir: dir, Worktree: true, OutputCap: 2000}
+	out, err := env.grep(context.Background(), json.RawMessage(`{"pattern":"needle","context":1}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out) > env.cap() {
+		t.Fatalf("output exceeded cap: %d > %d", len(out), env.cap())
+	}
+	if !strings.Contains(out, "f.txt-1-before\n") || !strings.Contains(out, "f.txt:2:needle\n") {
+		t.Fatalf("short match or preceding context missing: %q", out)
+	}
+	if !strings.Contains(out, "[note: context around f.txt:2 truncated to fit one page") {
+		t.Fatalf("missing context truncation note: %q", out)
+	}
+	if !strings.Contains(out, "Use offset=1 to continue.") {
+		t.Fatalf("missing continuation hint: %q", out)
+	}
+}
+
+func TestGrepFilesAndCountCapOversizeSingleEntry(t *testing.T) {
+	opts := grepOptions{maxResults: 10, mode: "files"}
+	longPath := strings.Repeat("a", 5000) + ".go"
+	filesOut := renderGrepFiles(opts, []string{longPath, "b.go"}, nil, 400)
+	if len(filesOut) > 400 {
+		t.Fatalf("files output exceeded limit: %d", len(filesOut))
+	}
+	if !strings.Contains(filesOut, "Use offset=1 to continue.") {
+		t.Fatalf("files continuation hint missing: %q", filesOut)
+	}
+	opts.mode = "count"
+	countOut := renderGrepCount(opts, []pathCount{{path: longPath, count: 3}, {path: "b.go", count: 1}}, nil, 400)
+	if len(countOut) > 400 {
+		t.Fatalf("count output exceeded limit: %d", len(countOut))
+	}
+	if !strings.Contains(countOut, "Use offset=1 to continue.") {
+		t.Fatalf("count continuation hint missing: %q", countOut)
+	}
+}
+
+func TestCutLinesPreservesEarlierLinesAfterInvalidUTF8(t *testing.T) {
+	text := "bad\xffpath.bin: 5 lines\n1:3\n2:3\n3:3\n"
+	budget := len(text) - 2
+	out, cut := cutLines(text, budget)
+	if !cut {
+		t.Fatal("expected cutLines to report truncation")
+	}
+	if !strings.HasPrefix(out, "bad\xffpath.bin: 5 lines\n1:3\n") {
+		t.Fatalf("cutLines dropped earlier lines: %q", out)
 	}
 }

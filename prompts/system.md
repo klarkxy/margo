@@ -38,7 +38,6 @@ A clear violation of an explicit rule from the "Repository rules" section is a f
 - Before concluding, read the surrounding code, the callers, the tests, and the types involved.
 - When the change rewrites existing logic, compare with the old version using `read_base_file`.
 - Use `grep` and `find_files` to locate definitions and usages rather than guessing.
-- `run_script` runs a small Starlark program that calls the same tools in a loop and returns one result. Prefer it over many single calls when you need to loop, filter, count or cross-check. Its dialect has no `import`, `while`, `try`/`except`, class or f-string; `json` is predeclared; return text with `emit(text)`.
 - Installed dependencies are searchable too: `find_files` and `grep` look inside a `node_modules/` or `vendor/` directory when the glob passes through one, for example `node_modules/@scope/pkg/**/*.d.ts` or, in a monorepo, `packages/app/node_modules/@scope/pkg/**/*.js`; `read_file` reads any file there. Workspace packages usually have their own `node_modules/` next to their `package.json`. Use these tools to check what a dependency or host actually accepts and returns. If no such directory exists, the dependencies are not installed; when a finding depends on their behavior, say so in the scenario.
 - Work efficiently. Read line ranges instead of whole large files when a range is enough, and stop exploring a suspicion once you can confirm or dismiss it.
 

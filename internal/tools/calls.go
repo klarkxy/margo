@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -20,12 +19,15 @@ const (
 	// defaultContext and hardMaxContext bound the context lines of a search.
 	defaultContext = 0
 	hardMaxContext = 10
-	// defaultReadLines is how many lines a read returns without a range.
+	// defaultReadLines is how many lines a read returns without an end_line.
 	defaultReadLines = 2000
 	// maxLineChars is how many characters one line may contribute.
 	maxLineChars = 2000
 	// readFooterReserve keeps room for the continuation note of a read.
 	readFooterReserve = 128
+	// binaryMatchPrefix and binaryMatchSuffix frame git grep's binary notice.
+	binaryMatchPrefix = "Binary file "
+	binaryMatchSuffix = " matches"
 )
 
 // rangeArgs are the arguments of the tools that read a line range of a file.
@@ -49,8 +51,8 @@ func adjust(name string, from, to any) string {
 }
 
 // repairRange normalizes a line range. A start_line below 1 becomes 1 and an
-// end_line before start_line swaps the two. A missing or zero end_line means
-// "to the end of the file".
+// end_line before start_line swaps the two. A missing or zero end_line leaves
+// the upper bound open.
 func repairRange(start, end *int) (int, int, []string) {
 	var notes []string
 	s, e := 0, 0
@@ -86,18 +88,23 @@ func repairRange(start, end *int) (int, int, []string) {
 // reports whether the window was cut short by the default line limit.
 func readWindow(start, end int, given bool, total int) (int, int, bool, error) {
 	if total == 0 {
-		return 1, 0, false, nil
-	}
-	if !given {
-		if total > defaultReadLines {
-			return 1, defaultReadLines, true, nil
+		if given && start > 1 {
+			return 0, 0, false, fmt.Errorf("start_line %d is beyond the end of the file (0 lines)", start)
 		}
-		return 1, total, false, nil
+		return 1, 0, false, nil
 	}
 	if start > total {
 		return 0, 0, false, fmt.Errorf("start_line %d is beyond the end of the file (%d lines)", start, total)
 	}
-	if end <= 0 || end > total {
+	if end <= 0 {
+		span := total - start + 1
+		if span > defaultReadLines {
+			hi := start + defaultReadLines - 1
+			return start, hi, true, nil
+		}
+		return start, total, false, nil
+	}
+	if end > total {
 		end = total
 	}
 	return start, end, false, nil
@@ -105,17 +112,18 @@ func readWindow(start, end int, given bool, total int) (int, int, bool, error) {
 
 // clipLine cuts a line that is longer than the per-line limit.
 func clipLine(text string) string {
-	if utf8.RuneCountInString(text) <= maxLineChars {
+	if len(text) <= maxLineChars {
 		return text
 	}
-	runes := []rune(text)
-	return string(runes[:maxLineChars]) + fmt.Sprintf("... (line truncated to %d chars)", maxLineChars)
-}
-
-// readEntry is one numbered line of a read result.
-type readEntry struct {
-	no   int
-	text string
+	i := 0
+	for n := 0; n < maxLineChars && i < len(text); n++ {
+		_, size := utf8.DecodeRuneInString(text[i:])
+		i += size
+	}
+	if i >= len(text) {
+		return text
+	}
+	return text[:i] + fmt.Sprintf("... (line truncated to %d chars)", maxLineChars)
 }
 
 // renderRead builds the output of read_file and read_base_file.
@@ -123,7 +131,8 @@ type readEntry struct {
 // The first line names the path and the window that is shown, the body keeps
 // the numbered-line format and the last line reports either the end of the
 // file or the cut that stopped the output.
-func renderRead(prefix string, entries []readEntry, total int, limit int, atEOF bool, limited bool, notes []string, extra []string) string {
+func renderRead(prefix string, lines []string, lo, hi, limit int, atEOF, limited bool, notes, extra []string) string {
+	total := len(lines)
 	var out strings.Builder
 	out.WriteString(notesText(notes))
 	if total == 0 {
@@ -134,8 +143,8 @@ func renderRead(prefix string, entries []readEntry, total int, limit int, atEOF 
 		out.WriteString("(End of file - total 0 lines)\n")
 		return out.String()
 	}
-	first := entries[0].no
-	last := entries[len(entries)-1].no
+	first := lo
+	last := hi
 	header := fmt.Sprintf("%s (lines %d-%d of %d)", prefix, first, last, total)
 	used := out.Len() + len(header) + 1
 	for _, n := range extra {
@@ -144,9 +153,9 @@ func renderRead(prefix string, entries []readEntry, total int, limit int, atEOF 
 	var body strings.Builder
 	shown := 0
 	truncated := false
-	for i, e := range entries {
-		line := fmt.Sprintf("%5d  %s\n", e.no, e.text)
-		if i > 0 && used+len(line)+readFooterReserve > limit {
+	for no := lo; no <= hi; no++ {
+		line := fmt.Sprintf("%5d  %s\n", no, clipLine(lines[no-1]))
+		if shown > 0 && used+len(line)+readFooterReserve > limit {
 			truncated = true
 			break
 		}
@@ -156,7 +165,7 @@ func renderRead(prefix string, entries []readEntry, total int, limit int, atEOF 
 	}
 	if truncated {
 		limited = true
-		last = entries[shown-1].no
+		last = first + shown - 1
 	}
 	out.WriteString(fmt.Sprintf("%s (lines %d-%d of %d)\n", prefix, first, last, total))
 	for _, n := range extra {
@@ -201,19 +210,17 @@ func (env Env) readFile(ctx context.Context, raw json.RawMessage) (string, error
 	}
 	lines := splitLines(content)
 	total := len(lines)
-	lo, hi, limited, err := readWindow(start, end, a.StartLine != nil || a.EndLine != nil, total)
+	given := a.StartLine != nil || a.EndLine != nil
+	lo, hi, limited, err := readWindow(start, end, given, total)
 	if err != nil {
 		return "", err
-	}
-	entries := make([]readEntry, 0, hi-lo+1)
-	for i := lo; i <= hi; i++ {
-		entries = append(entries, readEntry{no: i, text: clipLine(lines[i-1])})
 	}
 	var extra []string
 	if fromMain {
 		extra = append(extra, "[read from the main working tree]")
 	}
-	return renderRead(rel, entries, total, env.cap(), hi >= total && !limited, limited, notes, extra), nil
+	atEOF := hi >= total && !limited
+	return renderRead(rel, lines, lo, hi, env.cap(), atEOF, limited, notes, extra), nil
 }
 
 func (env Env) readBaseFile(ctx context.Context, raw json.RawMessage) (string, error) {
@@ -244,15 +251,13 @@ func (env Env) readBaseFile(ctx context.Context, raw json.RawMessage) (string, e
 	}
 	lines := splitLines(out)
 	total := len(lines)
-	lo, hi, limited, err := readWindow(start, end, a.StartLine != nil || a.EndLine != nil, total)
+	given := a.StartLine != nil || a.EndLine != nil
+	lo, hi, limited, err := readWindow(start, end, given, total)
 	if err != nil {
 		return "", err
 	}
-	entries := make([]readEntry, 0, hi-lo+1)
-	for i := lo; i <= hi; i++ {
-		entries = append(entries, readEntry{no: i, text: clipLine(lines[i-1])})
-	}
-	return renderRead("base version of "+rel, entries, total, env.cap(), hi >= total && !limited, limited, notes, nil), nil
+	atEOF := hi >= total && !limited
+	return renderRead("base version of "+rel, lines, lo, hi, env.cap(), atEOF, limited, notes, nil), nil
 }
 
 // readHeadFile reads a file of the head version. It reports whether the
@@ -316,20 +321,39 @@ func (env Env) fileStats(ctx context.Context, raw json.RawMessage) (string, erro
 	if fromMain {
 		b.WriteString("[read from the main working tree]\n")
 	}
+	limit := env.cap()
 	if a.StartLine != nil || a.EndLine != nil {
-		lo, hi, _, err := readWindow(start, end, true, len(lines))
-		if err != nil {
-			return "", err
-		}
-		for i := lo; i <= hi; i++ {
-			b.WriteString(fmt.Sprintf("%d:%d\n", i, utf8.RuneCountInString(lines[i-1])))
+		if len(lines) == 0 {
+			if start > 1 {
+				return "", fmt.Errorf("start_line %d is beyond the end of the file (0 lines)", start)
+			}
+		} else {
+			if start > len(lines) {
+				return "", fmt.Errorf("start_line %d is beyond the end of the file (%d lines)", start, len(lines))
+			}
+			hi := end
+			if hi <= 0 || hi > len(lines) {
+				hi = len(lines)
+			}
+			for i := start; i <= hi; i++ {
+				b.WriteString(fmt.Sprintf("%d:%d\n", i, utf8.RuneCountInString(lines[i-1])))
+				if b.Len() > limit {
+					break
+				}
+			}
 		}
 	}
-	out, cut := cutLines(b.String(), env.cap())
-	if cut {
-		out += "[output truncated]\n"
+	text := b.String()
+	if len(text) <= limit {
+		return text, nil
 	}
-	return out, nil
+	const truncFooter = "[output truncated]\n"
+	room := limit - len(truncFooter)
+	if room <= 0 {
+		return truncFooter[:limit], nil
+	}
+	out, _ := cutLines(text, room)
+	return out + truncFooter, nil
 }
 
 func (env Env) findFiles(ctx context.Context, raw json.RawMessage) (string, error) {
@@ -576,21 +600,52 @@ func (env Env) grep(ctx context.Context, raw json.RawMessage) (string, error) {
 		}
 		out = ""
 	}
-	out = stripColor(out)
 	switch o.mode {
 	case "files":
-		files := splitLines(out)
+		files := filterAllowedPaths(splitLines(out))
 		sort.Strings(files)
 		return renderGrepFiles(o, files, notes, env.cap()), nil
 	case "count":
-		return renderGrepCount(o, parseGrepCounts(out), notes, env.cap()), nil
+		counts := filterAllowedCounts(parseGrepCounts(out))
+		return renderGrepCount(o, counts, notes, env.cap()), nil
 	default:
 		entries, ambiguous := parseGrepContent(out, nil)
 		if ambiguous {
 			entries, _ = parseGrepContent(out, env.knownPaths(ctx, o.glob))
 		}
+		entries = filterAllowedEntries(entries)
 		return renderGrepContent(o, buildGrepUnits(entries, o.context), notes, env.cap()), nil
 	}
+}
+
+func filterAllowedPaths(paths []string) []string {
+	var kept []string
+	for _, p := range paths {
+		if !deniedPath(p) {
+			kept = append(kept, p)
+		}
+	}
+	return kept
+}
+
+func filterAllowedCounts(counts []pathCount) []pathCount {
+	var kept []pathCount
+	for _, c := range counts {
+		if !deniedPath(c.path) {
+			kept = append(kept, c)
+		}
+	}
+	return kept
+}
+
+func filterAllowedEntries(entries []grepEntry) []grepEntry {
+	var kept []grepEntry
+	for _, e := range entries {
+		if !deniedPath(e.path) {
+			kept = append(kept, e)
+		}
+	}
+	return kept
 }
 
 // knownPaths lists the files a search covers. The list tells the parser where
@@ -611,23 +666,10 @@ func (env Env) knownPaths(ctx context.Context, glob string) map[string]bool {
 	return known
 }
 
-// ansiColor matches the escape sequences of the colour codes that git can
-// write into its output.
-var ansiColor = regexp.MustCompile("\x1b\\[[0-9;]*[a-zA-Z]")
-
-// stripColor removes the colour codes from the output of git. The bytes of a
-// tool result must not depend on the colour setting of the repository.
-func stripColor(s string) string {
-	if !strings.ContainsRune(s, '\x1b') {
-		return s
-	}
-	return ansiColor.ReplaceAllString(s, "")
-}
-
 // parseGrepCounts splits the "path:count" lines of a count-mode search.
 func parseGrepCounts(out string) []pathCount {
 	var counts []pathCount
-	for _, line := range splitLines(stripColor(out)) {
+	for _, line := range splitLines(out) {
 		idx := strings.LastIndexByte(line, ':')
 		if idx < 0 {
 			continue
@@ -643,13 +685,19 @@ func parseGrepCounts(out string) []pathCount {
 }
 
 // parseGrepContent splits the output of a content-mode search into entries. A
-// match line looks like "path:line:text" and a context line like
-// "path-line-text". It reports whether a line had more than one possible path.
+// match line looks like "path:line:text", a context line like "path-line-text"
+// and a binary match like "Binary file path matches". It reports whether a
+// line had more than one possible path.
 func parseGrepContent(out string, known map[string]bool) ([]grepEntry, bool) {
 	var entries []grepEntry
 	ambiguous := false
-	for _, raw := range splitLines(stripColor(out)) {
+	for _, raw := range splitLines(out) {
 		if raw == "--" {
+			continue
+		}
+		if e, ok, amb := parseBinaryGrepLine(raw, known); ok {
+			ambiguous = ambiguous || amb
+			entries = append(entries, e)
 			continue
 		}
 		e, ok, amb := parseGrepLine(raw, known)
@@ -660,6 +708,28 @@ func parseGrepContent(out string, known map[string]bool) ([]grepEntry, bool) {
 		entries = append(entries, e)
 	}
 	return entries, ambiguous
+}
+
+// parseBinaryGrepLine recognizes git grep's "Binary file <path> matches"
+// notice and distinguishes it from a text match on a file whose name starts
+// with "Binary file ".
+func parseBinaryGrepLine(raw string, known map[string]bool) (grepEntry, bool, bool) {
+	if !strings.HasPrefix(raw, binaryMatchPrefix) || !strings.HasSuffix(raw, binaryMatchSuffix) {
+		return grepEntry{}, false, false
+	}
+	end := len(raw) - len(binaryMatchSuffix)
+	if end <= len(binaryMatchPrefix) {
+		return grepEntry{}, false, false
+	}
+	binPath := raw[len(binaryMatchPrefix):end]
+	_, lineOK, _ := parseGrepLine(raw, known)
+	if known == nil {
+		return grepEntry{path: binPath, line: 1, text: "[binary file matches]", match: true}, true, lineOK
+	}
+	if known[binPath] {
+		return grepEntry{path: binPath, line: 1, text: "[binary file matches]", match: true}, true, false
+	}
+	return grepEntry{}, false, false
 }
 
 // parseGrepLine splits one line of search output. known holds the paths the
@@ -846,22 +916,76 @@ func renderGrepContent(o grepOptions, units []grepUnit, notes []string, limit in
 		func(n int) string { return grepContentHint(offset, offset+n, total) },
 		limit)
 	if shown == 0 && len(page) > 0 {
-		// Not even one match fits into the page. The match itself is shown,
-		// cut to the limit, and the note says how to continue after it.
 		u := page[0]
 		header := grepContentHeader(total, len(files), 1, offset)
 		hint := grepContentHint(offset, offset+1, total)
-		note := fmt.Sprintf("[note: the match at %s:%d does not fit into one page; read the file to see it", u.path, u.line)
-		if offset+1 < total {
-			note += fmt.Sprintf(" and use offset=%d to continue after it", offset+1)
-		}
-		note += "]\n"
-		room := limit - len(head) - len(header) - 1 - len(hint) - len(note)
-		return head + header + "\n" + renderGrepMatch(u, room) + note + hint
+		budget := limit - len(head) - len(header) - 1 - len(hint)
+		return head + header + "\n" + renderOversizeGrepUnit(u, offset, total, budget) + hint
 	}
 	header := grepContentHeader(total, len(files), shown, offset)
 	hint := grepContentHint(offset, offset+shown, total)
 	return head + header + "\n" + renderGrepUnits(page[:shown]) + hint
+}
+
+// renderOversizeGrepUnit renders a single match unit that could not fit on a
+// page in full. When the match line itself fits, it is kept intact and as much
+// surrounding context as fits is kept around it; only when the match line
+// itself exceeds the page budget is the match line cut.
+func renderOversizeGrepUnit(u grepUnit, offset, total, budget int) string {
+	ctxNote := fmt.Sprintf("[note: context around %s:%d truncated to fit one page; read the file for full context", u.path, u.line)
+	if offset+1 < total {
+		ctxNote += fmt.Sprintf(" and use offset=%d to continue after it", offset+1)
+	}
+	ctxNote += "]\n"
+
+	matchIdx := -1
+	var matchLine string
+	for i, e := range u.entries {
+		if e.match {
+			matchIdx = i
+			matchLine = fmt.Sprintf("%s:%d:%s\n", e.path, e.line, e.text)
+			break
+		}
+	}
+	avail := budget - len(ctxNote)
+	if len(u.entries) > 1 && matchIdx >= 0 && len(matchLine) <= avail {
+		rendered := make([]string, len(u.entries))
+		rendered[matchIdx] = matchLine
+		rem := avail - len(matchLine)
+		for d := 1; d < len(u.entries) && rem > 0; d++ {
+			for _, idx := range []int{matchIdx - d, matchIdx + d} {
+				if idx < 0 || idx >= len(u.entries) || rem <= 0 {
+					continue
+				}
+				ce := u.entries[idx]
+				full := fmt.Sprintf("%s-%d-%s\n", ce.path, ce.line, ce.text)
+				if len(full) <= rem {
+					rendered[idx] = full
+					rem -= len(full)
+					continue
+				}
+				prefix := fmt.Sprintf("%s-%d-", ce.path, ce.line)
+				textRoom := rem - len(prefix) - 1
+				if textRoom > 0 {
+					rendered[idx] = prefix + cutText(ce.text, textRoom) + "\n"
+				}
+				rem = 0
+			}
+		}
+		var b strings.Builder
+		for _, s := range rendered {
+			b.WriteString(s)
+		}
+		return b.String() + ctxNote
+	}
+
+	note := fmt.Sprintf("[note: the match at %s:%d does not fit into one page; read the file to see it", u.path, u.line)
+	if offset+1 < total {
+		note += fmt.Sprintf(" and use offset=%d to continue after it", offset+1)
+	}
+	note += "]\n"
+	room := budget - len(note)
+	return renderGrepMatch(u, room) + note
 }
 
 // renderGrepMatch renders the match of a unit. The text of the match is cut
@@ -890,13 +1014,11 @@ func cutText(text string, budget int) string {
 		return text
 	}
 	const mark = "... (truncated)"
-	end := budget - len(mark)
-	if end < 0 {
-		end = 0
+	if budget <= len(mark) {
+		return mark[:budget]
 	}
-	for end > 0 && !utf8.ValidString(text[:end]) {
-		end--
-	}
+	room := budget - len(mark)
+	end := trimIncompleteUTF8(text, room)
 	return text[:end] + mark
 }
 
@@ -950,7 +1072,13 @@ func renderGrepFiles(o grepOptions, files []string, notes []string, limit int) s
 		func(n int) string { return grepFilesHint(offset, offset+n, total) },
 		limit)
 	if shown == 0 && len(page) > 0 {
-		shown = 1
+		header := grepFilesHeader(total, 1, offset)
+		hint := grepFilesHint(offset, offset+1, total)
+		room := limit - len(head) - len(header) - 1 - len(hint) - 1
+		if room < 0 {
+			room = 0
+		}
+		return head + header + "\n" + cutText(page[0], room) + "\n" + hint
 	}
 	header := grepFilesHeader(total, shown, offset)
 	hint := grepFilesHint(offset, offset+shown, total)
@@ -999,7 +1127,20 @@ func renderGrepCount(o grepOptions, counts []pathCount, notes []string, limit in
 		func(n int) string { return grepCountHint(offset, offset+n, len(counts)) },
 		limit)
 	if shown == 0 && len(page) > 0 {
-		shown = 1
+		header := grepCountHeader(total, len(counts), 1, offset)
+		hint := grepCountHint(offset, offset+1, len(counts))
+		suffix := fmt.Sprintf(":%d\n", page[0].count)
+		avail := limit - len(head) - len(header) - 1 - len(hint)
+		if avail <= len(suffix) {
+			lineRoom := avail - 1
+			if lineRoom < 0 {
+				lineRoom = 0
+			}
+			full := fmt.Sprintf("%s:%d", page[0].path, page[0].count)
+			return head + header + "\n" + cutText(full, lineRoom) + "\n" + hint
+		}
+		room := avail - len(suffix)
+		return head + header + "\n" + cutText(page[0].path, room) + suffix + hint
 	}
 	header := grepCountHeader(total, len(counts), shown, offset)
 	hint := grepCountHint(offset, offset+shown, len(counts))

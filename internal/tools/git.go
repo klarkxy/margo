@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -23,6 +24,11 @@ func (env Env) git(ctx context.Context, dir string, args ...string) (string, err
 	cmd, err := gitx.Command(ctx, dir, args...)
 	if err != nil {
 		return "", err
+	}
+	if len(cmd.Env) == 0 {
+		cmd.Env = append(os.Environ(), "LC_ALL=C")
+	} else {
+		cmd.Env = append(cmd.Env, "LC_ALL=C")
 	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -78,24 +84,38 @@ func capOutput(s string, cap int) string {
 	if len(s) <= cap {
 		return s
 	}
-	end := cap
-	for end > 0 && !utf8.ValidString(s[:end]) {
-		end--
-	}
+	end := trimIncompleteUTF8(s, cap)
 	return s[:end] + "\n[output truncated]\n"
 }
 
 func splitLines(text string) []string {
-	text = strings.ReplaceAll(text, "\r\n", "\n")
-	text = strings.TrimSuffix(text, "\n")
 	if text == "" {
 		return nil
 	}
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	text = strings.TrimSuffix(text, "\n")
 	return strings.Split(text, "\n")
 }
 
+// trimIncompleteUTF8 backs end off a split multi-byte UTF-8 character at the
+// tail without scanning earlier bytes that may already be invalid UTF-8.
+func trimIncompleteUTF8(s string, end int) int {
+	if end <= 0 || end >= len(s) || utf8.RuneStart(s[end]) {
+		return end
+	}
+	start := end - 1
+	for start > 0 && end-start < utf8.UTFMax-1 && !utf8.RuneStart(s[start]) {
+		start--
+	}
+	r, size := utf8.DecodeRuneInString(s[start:])
+	if r != utf8.RuneError && start+size > end {
+		return start
+	}
+	return end
+}
+
 // cutLines cuts text to at most budget bytes. The cut lands on a line
-// boundary so that a line never ends in the middle.
+// boundary when one fits so that a line does not end in the middle.
 func cutLines(text string, budget int) (string, bool) {
 	if budget <= 0 {
 		return "", text != ""
@@ -103,13 +123,15 @@ func cutLines(text string, budget int) (string, bool) {
 	if len(text) <= budget {
 		return text, false
 	}
-	end := budget
-	for end > 0 && !utf8.ValidString(text[:end]) {
-		end--
-	}
+	end := trimIncompleteUTF8(text, budget)
 	idx := strings.LastIndexByte(text[:end], '\n')
 	if idx < 0 {
-		return "", true
+		if budget == 1 {
+			return "\n", true
+		}
+		lineBudget := budget - 1
+		end = trimIncompleteUTF8(text, lineBudget)
+		return text[:end] + "\n", true
 	}
 	return text[:idx+1], true
 }

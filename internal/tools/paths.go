@@ -63,6 +63,11 @@ func (env Env) repoRelative(input string) (string, bool) {
 // through a link, or with a name that differs in its case, still holds the
 // paths inside it.
 func relativeInside(root, target string) (string, bool) {
+	root = filepath.Clean(root)
+	target = filepath.Clean(target)
+	if resolvePath(root) == resolvePath(target) {
+		return "", false
+	}
 	if rel, ok := relativeResolved(root, target); ok {
 		return rel, true
 	}
@@ -86,11 +91,19 @@ func relativeResolved(root, target string) (string, bool) {
 // identity. A path that reaches the repository through a link is inside it,
 // even when the file system does not resolve the link.
 func relativeByIdentity(root, target string) (string, bool) {
+	root = filepath.Clean(root)
+	target = filepath.Clean(target)
 	rootInfo, err := os.Stat(root)
 	if err != nil {
 		return "", false
 	}
+	if info, err := os.Stat(target); err == nil && os.SameFile(info, rootInfo) {
+		return "", false
+	}
 	dir := filepath.Dir(target)
+	if dir == target {
+		return "", false
+	}
 	rest := filepath.Base(target)
 	for {
 		if info, err := os.Stat(dir); err == nil && os.SameFile(info, rootInfo) {
