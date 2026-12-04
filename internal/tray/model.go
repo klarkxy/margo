@@ -16,6 +16,17 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
+const (
+	PageWorkbench = 0
+	PageRepos     = 1
+	PageTelemetry = 2
+	PageConfig    = 3
+
+	ConfigSubModel   = 0
+	ConfigSubPolling = 1
+	ConfigSubUI      = 2
+)
+
 type Client interface {
 	Status(ctx context.Context) (api.Status, error)
 	Jobs(ctx context.Context) ([]store.Job, error)
@@ -144,16 +155,19 @@ type Model struct {
 	expanded       map[string]bool
 
 	activePage   int
-	themeMode    int // 0=system, 1=light, 2=dark
+	cfgSubPage   int
+	themeMode    int // 0=system, 1=light, 2=dark (Dohna Dark default)
 	sidebarWidth float32
 	searchQuery  string
 	filterTab    int
+	wbMode       int // 0=PR list, 1=All jobs queue
 	queueFilter  int
 
-	enqueuePR     string
-	enqueueModel  string
-	enqueueEffort string
-	enqueueFull   bool
+	enqueuePR      string
+	enqueueModel   string
+	enqueueEffort  string
+	enqueueFull    bool
+	enqueueAdvOpen bool
 
 	// UI-thread-only config editor state (never mutated by background goroutines).
 	cfgFormInit bool
@@ -178,7 +192,10 @@ func NewModel(client Client) *Model {
 		notified:     map[notifyKey]bool{},
 		drops:        map[string]map[string]bool{},
 		expanded:     map[string]bool{},
-		sidebarWidth: 340,
+		activePage:   PageWorkbench,
+		cfgSubPage:   ConfigSubModel,
+		themeMode:    2,
+		sidebarWidth: 350,
 	}
 }
 
@@ -710,14 +727,15 @@ func (m *Model) ConfirmPublish(ctx context.Context) error {
 type configForm struct {
 	Model          string
 	EffortIdx      int // 0=auto, 1=low, 2=medium, 3=high
-	LangIdx        int // 0=zh, 1=en
-	PlanIdx        int // 0=survey, 1=fixed
+	LangIdx        int // 0=zh, 1=ja, 2=en
+	PlanIdx        int // 0=survey, 1=groups
 	Concurrency    string
 	IdleTimeout    string
 	Timeout        string
 	WatchInterval  string
 	WatchWhoIdx    int // 0=mine, 1=requested, 2=all
 	WatchAuthors   string
+	WatchOwners    string
 	WatchDebounce  string
 	WatchMaxJobs   string
 	WatchTimeout   string
@@ -750,6 +768,7 @@ var (
 	langValues   = []string{"zh", "ja", "en"}
 	planValues   = []string{"survey", "groups"}
 	whoValues    = []string{"mine", "requested", "all"}
+	knownRoles   = []string{"OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR"}
 )
 
 func indexOfStr(list []string, val string) int {
@@ -761,7 +780,58 @@ func indexOfStr(list []string, val string) int {
 	return 0
 }
 
+func splitCSV(raw string) []string {
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
+}
+
+func toggleCSVRole(raw, role string) string {
+	list := splitCSV(raw)
+	target := strings.ToUpper(strings.TrimSpace(role))
+	var next []string
+	found := false
+	for _, item := range list {
+		if strings.EqualFold(item, target) {
+			found = true
+			continue
+		}
+		next = append(next, strings.ToUpper(item))
+	}
+	if !found {
+		next = append(next, target)
+	}
+	return strings.Join(next, ", ")
+}
+
+func hasCSVRole(raw, role string) bool {
+	for _, item := range splitCSV(raw) {
+		if strings.EqualFold(item, role) {
+			return true
+		}
+	}
+	return false
+}
+
+func stepNumericString(val string, delta, minVal, maxVal, fallback int) string {
+	cur, err := strconv.Atoi(strings.TrimSpace(val))
+	if err != nil || cur <= 0 {
+		cur = fallback
+	}
+	next := max(minVal, min(maxVal, cur+delta))
+	return strconv.Itoa(next)
+}
+
 func newConfigForm(cfg store.Config) configForm {
+	authors := cfg.Watch.Authors
+	if len(authors) == 0 {
+		authors = []string{"OWNER", "MEMBER", "COLLABORATOR"}
+	}
 	f := configForm{
 		Model:         cfg.Model,
 		EffortIdx:     indexOfStr(effortValues, cfg.Effort),
@@ -772,7 +842,8 @@ func newConfigForm(cfg store.Config) configForm {
 		Timeout:       cfg.Timeout,
 		WatchInterval: cfg.Watch.Interval,
 		WatchWhoIdx:   indexOfStr(whoValues, cfg.Watch.Who),
-		WatchAuthors:  strings.Join(cfg.Watch.Authors, ", "),
+		WatchAuthors:  strings.Join(authors, ", "),
+		WatchOwners:   strings.Join(cfg.Watch.Owners, ", "),
 		WatchDebounce: cfg.Watch.Debounce,
 		WatchMaxJobs:  intToStr(cfg.Watch.MaxJobs),
 		WatchTimeout:  cfg.Watch.JobTimeout,
@@ -840,13 +911,9 @@ func (f configForm) toConfig(base store.Config) (store.Config, error) {
 	if err != nil {
 		return store.Config{}, err
 	}
-	var authors []string
-	for _, part := range strings.Split(f.WatchAuthors, ",") {
-		part = strings.TrimSpace(part)
-		if part != "" {
-			authors = append(authors, part)
-		}
-	}
+	authors := splitCSV(f.WatchAuthors)
+	owners := splitCSV(f.WatchOwners)
+
 	cfg := base
 	cfg.Model = strings.TrimSpace(f.Model)
 	cfg.Effort = effortValues[max(0, min(f.EffortIdx, len(effortValues)-1))]
@@ -873,6 +940,7 @@ func (f configForm) toConfig(base store.Config) (store.Config, error) {
 	cfg.Watch.Interval = strings.TrimSpace(f.WatchInterval)
 	cfg.Watch.Who = whoValues[max(0, min(f.WatchWhoIdx, len(whoValues)-1))]
 	cfg.Watch.Authors = authors
+	cfg.Watch.Owners = owners
 	cfg.Watch.Debounce = strings.TrimSpace(f.WatchDebounce)
 	cfg.Watch.MaxJobs = maxJobs
 	cfg.Watch.JobTimeout = strings.TrimSpace(f.WatchTimeout)
@@ -904,13 +972,38 @@ func (m *Model) ActivePage() int {
 
 func (m *Model) SetActivePage(page int) {
 	m.mu.Lock()
-	m.activePage = page
+	m.activePage = max(PageWorkbench, min(PageConfig, page))
+	m.mu.Unlock()
+}
+
+func (m *Model) ConfigSubPage() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.cfgSubPage
+}
+
+func (m *Model) SetConfigSubPage(sub int) {
+	m.mu.Lock()
+	m.cfgSubPage = max(ConfigSubModel, min(ConfigSubUI, sub))
 	m.mu.Unlock()
 }
 
 func (m *Model) JumpToPR(repo string, number int) {
 	m.Select(repo, number)
-	m.SetActivePage(1)
+	m.mu.Lock()
+	m.activePage = PageWorkbench
+	m.wbMode = 0
+	m.mu.Unlock()
+	if m.Redraw != nil {
+		m.Redraw()
+	}
+}
+
+func (m *Model) JumpToLimits() {
+	m.mu.Lock()
+	m.activePage = PageConfig
+	m.cfgSubPage = ConfigSubPolling
+	m.mu.Unlock()
 	if m.Redraw != nil {
 		m.Redraw()
 	}

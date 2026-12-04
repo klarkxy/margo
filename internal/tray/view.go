@@ -114,12 +114,11 @@ func (m *Model) View(c *ui.Context) {
 	status, jobs, _, drafts, lastErr, online := m.Snapshot()
 	allGroups := m.Groups()
 	if m.sidebarWidth <= 0 {
-		m.sidebarWidth = 340
+		m.sidebarWidth = 350
 	} else if m.sidebarWidth < 240 {
 		m.sidebarWidth = 240
 	}
 
-	// Follow OS appearance by default; allow explicit Light/Dark override in Settings.
 	dark := c.Theme() != nil && c.Theme().Dark
 	switch m.themeMode {
 	case 1:
@@ -129,26 +128,41 @@ func (m *Model) View(c *ui.Context) {
 	}
 	pal := paletteFor(dark)
 
-	ui.Themed(c, neoTheme(dark)).Fill().Background(pal.Canvas).Children(func() {
+	ui.Themed(c, dohnaTheme(dark)).Fill().Background(pal.Canvas).Draw(func(p *ui.Painter, r ui.Rect) {
+		// Subtle Cyber-Pop halftone dot matrix in top-right corner
+		const step float32 = 14
+		maxW := min(float32(360), r.W*0.4)
+		maxH := min(float32(280), r.H*0.45)
+		startX := r.X + r.W - maxW
+		for dy := float32(12); dy < maxH; dy += step {
+			for dx := float32(12); dx < maxW; dx += step {
+				fade := (1 - dy/maxH) * (dx / maxW)
+				if fade <= 0.08 {
+					continue
+				}
+				x := startX + dx
+				y := r.Y + dy
+				p.Fill(ui.Rect{X: x, Y: y, W: 2.5, H: 2.5}, pal.HalftoneDot.Alpha(fade), 1.25)
+			}
+		}
+	}).Children(func() {
 		ui.Column(c).Fill().Children(func() {
 			m.topBar(c, status, online)
 			m.tickerBar(c, status, jobs, drafts, online, lastErr)
 			m.navBar(c, jobs, drafts)
 			switch m.ActivePage() {
-			case 0:
-				m.overviewPage(c, status, jobs, drafts, online)
-			case 2:
-				m.queuePage(c, status, jobs, allGroups)
-			case 3:
+			case PageRepos:
+				m.reposPage(c)
+			case PageTelemetry:
+				m.telemetryPage(c)
+			case PageConfig:
 				m.settingsPage(c)
-			case 4:
-				m.usagePage(c)
 			default:
 				var filtered []RepoGroup
 				ui.Split(c, &m.sidebarWidth, func() {
-					filtered = m.sidebar(c, allGroups)
+					filtered = m.sidebar(c, jobs, allGroups)
 				}, func() {
-					m.detail(c, filtered)
+					m.detail(c, jobs, allGroups, filtered)
 				}).Grow(1)
 			}
 			m.publishDialog(c)
@@ -157,62 +171,48 @@ func (m *Model) View(c *ui.Context) {
 }
 
 func (m *Model) topBar(c *ui.Context, status api.Status, online bool) {
-	pal := neoPal(c)
+	pal := dohnaPal(c)
 	ui.Row(c).
 		Background(pal.HeaderBg).
-		BorderWidth(0, 0, 2.5, 0).
+		BorderWidth(0, 0, 2, 0).
 		BorderColor(pal.HeaderBorder).
-		PaddingX(16).
-		PaddingY(10).
-		Gap(10).
+		PaddingX(18).
+		PaddingY(9).
+		Gap(12).
 		AlignItems(ui.Center).
 		Shrink(0).
 		Children(func() {
+			// Slanted Magenta 'M' emblem with Acid Yellow hard shadow
 			ui.Box(c).
-				Size(34, 34).
-				Radius(2).
-				Background(neoPink).
-				Border(2, pal.Border).
-				Shadow(3, 3, 0, 0, pal.Shadow).
+				Size(34, 32).
 				Center().
 				Shrink(0).
+				Draw(func(p *ui.Painter, r ui.Rect) {
+					drawSlantBox(p, r, 5, dohnaMagenta, ui.Transparent, 0, dohnaYellow, 3, 3)
+				}).
 				Children(func() {
-					ui.Text(c, "M").FontSize(18).Bold().TextColor(neoInk)
+					ui.Text(c, "M").FontSize(17).Bold().TextColor(dohnaPureWhite)
 				})
 
-			wordmarkBg := pal.Surface
-			wordmarkFg := pal.Text
-			if pal.Dark {
-				wordmarkBg = neoYellow
-				wordmarkFg = neoInk
-			}
-			ui.Row(c).
-				PaddingX(12).
-				PaddingY(5).
-				Radius(2).
-				Background(wordmarkBg).
-				Border(2, pal.Border).
-				Shadow(3, 3, 0, 0, pal.Shadow).
-				Gap(8).
-				AlignItems(ui.Center).
-				Shrink(0).
-				Children(func() {
-					ui.Text(c, "MARGO").FontSize(16).Bold().LetterSpacing(1.2).TextColor(wordmarkFg).NoWrap()
-					if online && status.Version != "" {
-						ui.Box(c).
-							PaddingX(5).
-							PaddingY(1).
-							Radius(2).
-							Background(pal.TagBg).
-							Children(func() {
-								ui.Text(c, status.Version).FontSize(10.5).Bold().TextColor(pal.TagText).NoWrap()
-							})
-					}
-				})
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
+				ui.Text(c, "MARGO").FontSize(18).Bold().LetterSpacing(1.4).TextColor(dohnaPureWhite).NoWrap()
+				if online && status.Version != "" {
+					ui.Box(c).
+						PaddingX(7).
+						PaddingY(2).
+						Shrink(0).
+						Draw(func(p *ui.Painter, r ui.Rect) {
+							drawSlantBox(p, r, 4, pal.TagBg, dohnaCyan.Alpha(0.45), 1, ui.Transparent, 0, 0)
+						}).
+						Children(func() {
+							ui.Text(c, status.Version).FontSize(10.5).Bold().TextColor(dohnaCyan).NoWrap()
+						})
+				}
+			})
 
 			if !online {
-				neoSticker(c, m.Text("serviceOffline"), neoCoral, neoPureWhite, -2)
-				if m.StartService != nil && neoButton(c, m.Text("startService"), variantPink).Clicked() {
+				dohnaSticker(c, m.Text("serviceOffline"), dohnaCoral, dohnaPureWhite, -1.5)
+				if m.StartService != nil && dohnaButtonSmall(c, m.Text("startService"), variantMagenta).Clicked() {
 					go m.StartService()
 				}
 			} else {
@@ -222,18 +222,18 @@ func (m *Model) topBar(c *ui.Context, status api.Status, online bool) {
 			ui.Spacer(c)
 
 			if status.Jobs[store.JobStatusError] > 0 {
-				if neoButton(c, m.Text("retryAll"), variantCoral).Clicked() {
+				if dohnaButtonSmall(c, m.Text("retryAll"), variantDanger).Clicked() {
 					m.Run(m.RetryAll)
 				}
 			}
 
 			pauseLabel := m.Text("pause")
-			pauseVariant := variantWhite
+			pauseVariant := variantConsole
 			if status.Paused {
 				pauseLabel = m.Text("resume")
-				pauseVariant = variantPink
+				pauseVariant = variantPrimary
 			}
-			if neoButton(c, pauseLabel, pauseVariant).Clicked() {
+			if dohnaButtonSmall(c, pauseLabel, pauseVariant).Clicked() {
 				m.Run(func(ctx context.Context) error {
 					if status.Paused {
 						return m.Resume(ctx)
@@ -242,57 +242,59 @@ func (m *Model) topBar(c *ui.Context, status api.Status, online bool) {
 				})
 			}
 
-			if m.Quit != nil && neoButton(c, m.Text("quitTray"), variantWhite).Clicked() {
+			if m.Quit != nil && dohnaButtonSmall(c, m.Text("quitTray"), variantConsole).Clicked() {
 				m.Quit()
 			}
 		})
 }
 
+// quotaBadge renders clickable slanted hourly & daily quota meters that jump directly
+// to Stage 04 (System Config -> Polling & Limits), eliminating a dedicated limits page.
 func (m *Model) quotaBadge(c *ui.Context, status api.Status) {
-	pal := neoPal(c)
-	ui.Row(c).
-		PaddingX(10).
-		PaddingY(5).
-		Radius(2).
-		Background(pal.Surface).
-		Border(2, pal.Border).
-		Shadow(3, 3, 0, 0, pal.Shadow).
-		Gap(10).
-		AlignItems(ui.Center).
-		Shrink(0).
-		Children(func() {
-			m.quotaMeter(c, m.Text("quotaHour"), status.Watch.Hour, status.Watch.HourLimit)
-			ui.Box(c).Size(2, 16).Background(pal.Border).Shrink(0)
-			m.quotaMeter(c, m.Text("quotaDay"), status.Watch.Day, status.Watch.DayLimit)
-		})
-}
-
-func (m *Model) quotaMeter(c *ui.Context, label string, used, limit int) {
-	pal := neoPal(c)
-	hi := float64(limit)
-	if hi <= 0 {
-		hi = 1
-	}
-	ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-		ui.Text(c, label).FontSize(11).Bold().TextColor(pal.Muted).NoWrap()
-		ui.Text(c, fmt.Sprintf("%d/%d", used, limit)).
-			FontSize(12).
-			Bold().
-			TextColor(pal.Text).
-			NoWrap().
-			ContentTransition(ui.ContentTransition{Numeric: true})
-		ui.Meter(c, float64(used), 0, hi, &ui.MeterLevels{
-			Warning:       hi * 0.75,
-			Critical:      hi * 0.92,
-			NormalColor:   neoMint,
-			WarningColor:  neoYellow,
-			CriticalColor: neoCoral,
-		}).Width(44).Height(8).Border(1.5, pal.Border).Radius(1).Background(pal.CanvasDim)
+	ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
+		m.quotaMeterButton(c, m.Text("quotaHour"), status.Watch.Hour, status.Watch.HourLimit, dohnaMagenta, dohnaYellow)
+		m.quotaMeterButton(c, m.Text("quotaDay"), status.Watch.Day, status.Watch.DayLimit, dohnaCyan, dohnaLime)
 	})
 }
 
+func (m *Model) quotaMeterButton(c *ui.Context, label string, used, limit int, colA, colB ui.Color) {
+	ratio := float32(0)
+	if limit > 0 {
+		ratio = float32(used) / float32(limit)
+	}
+	btn := ui.ButtonBase(c).
+		PaddingX(10).
+		PaddingY(4).
+		Gap(7).
+		AlignItems(ui.Center).
+		Cursor(ui.CursorPointer).
+		Shrink(0)
+	hovered := btn.Hovered()
+	bCol := ui.Hex("#FFFFFF").Alpha(0.14)
+	bg := ui.Hex("#FFFFFF").Alpha(0.04)
+	if hovered {
+		bCol = dohnaYellow
+		bg = dohnaYellow.Alpha(0.1)
+	}
+	btn.Draw(func(p *ui.Painter, r ui.Rect) {
+		drawSlantBox(p, r, 4, bg, bCol, 1, ui.Transparent, 0, 0)
+	}).Children(func() {
+		ui.Text(c, label).FontSize(11).Bold().TextColor(ui.Hex("#C2BDDB")).NoWrap()
+		dohnaSlantMeter(c, ratio, 58, 7, colA, colB)
+		ui.Text(c, fmt.Sprintf("%d/%d", used, limit)).
+			FontSize(11.5).
+			Bold().
+			TextColor(dohnaPureWhite).
+			NoWrap().
+			ContentTransition(ui.ContentTransition{Numeric: true})
+	})
+	if btn.Clicked() {
+		m.JumpToLimits()
+	}
+}
+
 func (m *Model) tickerBar(c *ui.Context, status api.Status, jobs []store.Job, drafts []store.Draft, online bool, lastErr error) {
-	pal := neoPal(c)
+	pal := dohnaPal(c)
 	var running, queued, pending, errCount int
 	for _, job := range jobs {
 		switch {
@@ -310,42 +312,44 @@ func (m *Model) tickerBar(c *ui.Context, status api.Status, jobs []store.Job, dr
 		}
 	}
 
-	dotColor := neoMint
+	dotColor := dohnaLime
 	statusText := m.Text("online")
 	pulse := online && !status.Paused
 	if !online {
-		dotColor = neoCoral
+		dotColor = dohnaCoral
 		statusText = m.Text("serviceOffline")
 		pulse = false
 	} else if status.Paused {
-		dotColor = neoYellow
+		dotColor = dohnaYellow
 		statusText = m.Text("paused")
 	} else if running > 0 {
-		dotColor = neoBlue
+		dotColor = dohnaCyan
 	}
 
 	ui.Row(c).
 		Background(pal.TickerBg).
-		PaddingX(16).
-		PaddingY(6).
-		Gap(10).
+		BorderWidth(0, 0, 1, 0).
+		BorderColor(ui.Hex("#FFFFFF").Alpha(0.08)).
+		PaddingX(18).
+		PaddingY(5).
+		Gap(11).
 		AlignItems(ui.Center).
 		Shrink(0).
 		Children(func() {
-			neoStatusDot(c, dotColor, pulse)
-			ui.Text(c, statusText).FontSize(11.5).Bold().LetterSpacing(0.8).TextColor(pal.TickerText).NoWrap()
+			dohnaStatusDot(c, dotColor, pulse)
+			ui.Text(c, statusText).FontSize(11.5).Bold().TextColor(dotColor).NoWrap()
 
-			neoStarIcon(c, 11, pal.TickerText)
-			m.tickerMetric(c, m.Text("running"), running, neoBlue)
+			dohnaStarIcon(c, 9, dohnaMagenta.Alpha(0.8))
+			m.tickerMetric(c, m.Text("running"), running, dohnaCyan)
 
-			neoStarIcon(c, 11, pal.TickerText)
-			m.tickerMetric(c, m.Text("queued"), queued, neoPink)
+			dohnaStarIcon(c, 9, dohnaMagenta.Alpha(0.8))
+			m.tickerMetric(c, m.Text("queued"), queued, dohnaMagenta)
 
-			neoStarIcon(c, 11, pal.TickerText)
-			m.tickerMetric(c, m.Text("pending"), pending, neoYellow)
+			dohnaStarIcon(c, 9, dohnaMagenta.Alpha(0.8))
+			m.tickerMetric(c, m.Text("pending"), pending, dohnaYellow)
 
-			neoStarIcon(c, 11, pal.TickerText)
-			m.tickerMetric(c, m.Text("error"), errCount, neoCoral)
+			dohnaStarIcon(c, 9, dohnaMagenta.Alpha(0.8))
+			m.tickerMetric(c, m.Text("error"), errCount, dohnaCoral)
 
 			ui.Spacer(c)
 
@@ -356,27 +360,18 @@ func (m *Model) tickerBar(c *ui.Context, status api.Status, jobs []store.Job, dr
 				errMsg = firstLine(lastErr.Error())
 			}
 			if errMsg != "" {
-				ui.Row(c).
-					PaddingX(8).
-					PaddingY(2).
-					Radius(2).
-					Background(neoCoral).
-					Border(1.5, neoPureWhite).
-					Shrink(1).
-					Children(func() {
-						ui.Text(c, errMsg).FontSize(11).Bold().TextColor(neoPureWhite).MaxLines(1).Ellipsis("...")
-					})
+				dohnaSticker(c, errMsg, dohnaCoral, dohnaPureWhite, 0)
 			}
 		})
 }
 
 func (m *Model) tickerMetric(c *ui.Context, label string, count int, highlight ui.Color) {
-	numColor := neoPureWhite
+	numColor := dohnaPureWhite
 	if count > 0 {
 		numColor = highlight
 	}
-	ui.Row(c).Gap(5).AlignItems(ui.Center).Shrink(0).Children(func() {
-		ui.Text(c, label).FontSize(11).Bold().LetterSpacing(0.5).TextColor(neoYellow).NoWrap()
+	ui.Row(c).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
+		ui.Text(c, label).FontSize(11).Bold().TextColor(ui.Hex("#B8B3D6")).NoWrap()
 		ui.Text(c, fmt.Sprint(count)).
 			FontSize(11.5).
 			Bold().
@@ -386,39 +381,36 @@ func (m *Model) tickerMetric(c *ui.Context, label string, count int, highlight u
 	})
 }
 
-func (m *Model) sidebar(c *ui.Context, allGroups []RepoGroup) []RepoGroup {
-	pal := neoPal(c)
-	totalPRs := 0
-	for _, g := range allGroups {
-		totalPRs += len(g.Items)
-	}
+// --- STAGE 01: UNIFIED REVIEW WORKBENCH (Enqueue + Queue + PR Inspector) ---
+
+func (m *Model) sidebar(c *ui.Context, jobs []store.Job, allGroups []RepoGroup) []RepoGroup {
+	pal := dohnaPal(c)
+	cfgSnap, _ := m.ConfigAndMetrics()
 	var filtered []RepoGroup
 
 	ui.Column(c).
 		Fill().
-		Background(pal.Canvas).
-		BorderWidth(0, 2, 0, 0).
+		BorderWidth(0, 1, 0, 0).
 		BorderColor(pal.Border).
 		Padding(14).
 		Gap(10).
 		Children(func() {
-			ui.Row(c).AlignItems(ui.Center).Gap(8).Shrink(0).Children(func() {
-				neoSectionHeading(c, m.Text("pull requests"), neoPink)
-				ui.Spacer(c)
-				ui.Box(c).
-					PaddingX(7).
-					PaddingY(2).
-					Radius(2).
-					Background(pal.TagBg).
-					Border(1.5, pal.Border).
-					Children(func() {
-						ui.Text(c, fmt.Sprint(totalPRs)).
-							FontSize(11.5).
-							Bold().
-							TextColor(pal.TagText).
-							ContentTransition(ui.ContentTransition{Numeric: true})
-					})
+			// Manual PR Enqueue Box merged directly at top of Workbench sidebar
+			m.sidebarEnqueueBox(c, cfgSnap.Config.Model)
+
+			// View switcher: PR Stream vs Raw Job Queue
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Shrink(0).Children(func() {
+				dohnaSegmented(c, &m.wbMode, []string{
+					m.Text("wbModePRs"),
+					m.Text("wbModeJobs"),
+				}, "wb-mode-switch")
 			})
+
+			if m.wbMode == 1 {
+				m.sidebarJobsQueue(c, jobs, allGroups)
+				filtered = allGroups
+				return
+			}
 
 			m.searchBox(c)
 			m.filterTabs(c)
@@ -436,11 +428,11 @@ func (m *Model) sidebar(c *ui.Context, allGroups []RepoGroup) []RepoGroup {
 			}
 
 			ui.Scroll(c).Grow(1).Children(func() {
-				ui.Column(c).Gap(10).Padding(0, 6, 8, 0).Children(func() {
+				ui.Column(c).Gap(8).Padding(0, 4, 8, 0).Children(func() {
 					for _, group := range filtered {
-						ui.Row(c).Gap(6).AlignItems(ui.Center).Padding(2, 0, 0, 0).Children(func() {
-							ui.Box(c).Size(8, 8).Background(pal.Border).Shrink(0)
-							ui.Text(c, group.Repo).FontSize(12).Bold().LetterSpacing(0.4).TextColor(pal.Text)
+						ui.Row(c).Gap(6).AlignItems(ui.Center).Padding(4, 0, 0, 0).Children(func() {
+							ui.Box(c).Size(10, 3).Background(dohnaCyan).Shrink(0)
+							ui.Text(c, group.Repo).FontSize(11.5).Bold().LetterSpacing(0.4).TextColor(pal.Muted)
 						})
 						for _, item := range group.Items {
 							item := item
@@ -454,38 +446,125 @@ func (m *Model) sidebar(c *ui.Context, allGroups []RepoGroup) []RepoGroup {
 	return filtered
 }
 
+func (m *Model) sidebarEnqueueBox(c *ui.Context, defaultModel string) {
+	pal := dohnaPal(c)
+	ui.Column(c).
+		FillWidth().
+		Padding(12).
+		Gap(8).
+		Shrink(0).
+		Draw(func(p *ui.Painter, r ui.Rect) {
+			drawChamferSurface(p, r, 10, pal.Surface, pal.Border, dohnaYellow, accentTop, 3, false, true, pal.StripeB)
+		}).
+		Children(func() {
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
+				ui.Text(c, m.Text("qEnqueueTitle")).FontSize(11.5).Bold().LetterSpacing(0.4).TextColor(pal.Muted)
+				ui.Spacer(c)
+				advBtn := ui.ButtonBase(c).PaddingX(6).PaddingY(2).Cursor(ui.CursorPointer).Children(func() {
+					col := pal.Dim
+					if m.enqueueAdvOpen {
+						col = dohnaCyan
+					}
+					ui.Text(c, m.Text("wbAdvanced")).FontSize(10.5).Bold().TextColor(col)
+				})
+				if advBtn.Clicked() {
+					m.enqueueAdvOpen = !m.enqueueAdvOpen
+				}
+			})
+
+			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+				ui.Row(c).
+					Grow(1).
+					PaddingX(10).
+					PaddingY(6).
+					Background(pal.InputBg).
+					Border(1, pal.BorderStrong).
+					Children(func() {
+						ui.TextInputBase(c, &m.enqueuePR).
+							Grow(1).
+							Placeholder(m.Text("qPRPlaceholder")).
+							FontSize(12.5).
+							TextColor(pal.Text)
+					})
+				if dohnaButtonSmall(c, m.Text("qEnqueueBtn"), variantPrimary).Clicked() && strings.TrimSpace(m.enqueuePR) != "" {
+					pr := m.enqueuePR
+					model := m.enqueueModel
+					effort := m.enqueueEffort
+					full := m.enqueueFull
+					m.enqueuePR = ""
+					m.Run(func(ctx context.Context) error {
+						return m.EnqueueCustom(ctx, pr, model, effort, full)
+					})
+				}
+			})
+
+			if m.enqueueAdvOpen {
+				ui.Column(c).FillWidth().Gap(6).Padding(4, 0, 0, 0).Children(func() {
+					dohnaField(c, m.Text("qModelOpt"), &m.enqueueModel, orDefault(defaultModel, "auto"))
+					dohnaField(c, m.Text("qEffortOpt"), &m.enqueueEffort, "low / medium / high")
+					dohnaSwitch(c, &m.enqueueFull, m.Text("qFullReview"))
+				})
+			}
+		})
+}
+
+func (m *Model) sidebarJobsQueue(c *ui.Context, jobs []store.Job, allGroups []RepoGroup) {
+	pal := dohnaPal(c)
+	reviewable := map[string]bool{}
+	for _, g := range allGroups {
+		for _, it := range g.Items {
+			reviewable[strings.ToLower(it.Repo)+"#"+fmt.Sprint(it.Number)] = true
+		}
+	}
+
+	dohnaSegmented(c, &m.queueFilter, []string{
+		m.Text("qAllJobs"),
+		m.Text("running"),
+		m.Text("queued"),
+		m.Text("error"),
+		m.Text("qDone"),
+	}, "wb-queue-filter")
+
+	ui.Scroll(c).Grow(1).Children(func() {
+		ui.Column(c).Gap(8).Padding(0, 4, 8, 0).Children(func() {
+			shown := 0
+			for _, job := range jobs {
+				if !matchesQueueFilter(job, m.queueFilter) {
+					continue
+				}
+				shown++
+				canInspect := reviewable[strings.ToLower(job.Repo)+"#"+fmt.Sprint(job.Number)]
+				m.queueJobCard(c, job, canInspect)
+			}
+			if shown == 0 {
+				m.sidebarEmpty(c, m.Text("qNoJobs"))
+			}
+			_ = pal
+		})
+	})
+}
+
 func (m *Model) searchBox(c *ui.Context) {
-	pal := neoPal(c)
+	pal := dohnaPal(c)
 	ui.Row(c).
 		FillWidth().
 		PaddingX(10).
 		PaddingY(6).
-		Radius(2).
-		Background(pal.Surface).
-		Border(2, pal.Border).
-		Shadow(3, 3, 0, 0, pal.Shadow).
 		AlignItems(ui.Center).
 		Gap(6).
 		Shrink(0).
+		Draw(func(p *ui.Painter, r ui.Rect) {
+			drawChamferSurface(p, r, 7, pal.InputBg, pal.BorderStrong, dohnaMagenta, accentLeft, 2.5, false, false, ui.Transparent)
+		}).
 		Children(func() {
-			ui.Text(c, "/").FontSize(13).Bold().TextColor(pal.Muted).Shrink(0)
+			ui.Text(c, "/").FontSize(12.5).Bold().TextColor(dohnaCyan).Shrink(0)
 			ui.TextInputBase(c, &m.searchQuery).
 				Grow(1).
 				Placeholder(m.Text("searchPR")).
 				FontSize(12.5).
 				TextColor(pal.Text)
 			if m.searchQuery != "" {
-				clearBtn := ui.ButtonBase(c).
-					PaddingX(5).
-					PaddingY(1).
-					Radius(2).
-					Background(pal.CanvasDim).
-					Border(1.5, pal.Border).
-					Cursor(ui.CursorPointer).
-					Children(func() {
-						ui.Text(c, "X").FontSize(10).Bold().TextColor(pal.Text)
-					})
-				if clearBtn.Clicked() {
+				if dohnaButtonStyled(c, "X", variantSecondary, 6, 1, 10).Clicked() {
 					m.searchQuery = ""
 				}
 			}
@@ -493,152 +572,109 @@ func (m *Model) searchBox(c *ui.Context) {
 }
 
 func (m *Model) filterTabs(c *ui.Context) {
-	pal := neoPal(c)
-	labels := []string{
+	dohnaSegmented(c, &m.filterTab, []string{
 		m.Text("filterAll"),
 		m.Text("filterPending"),
 		m.Text("filterActive"),
 		m.Text("filterError"),
-	}
-	tabs := ui.TabsBase(c, &m.filterTab, len(labels))
-	tabs.List.
-		FillWidth().
-		Gap(4).
-		Padding(3).
-		Radius(2).
-		Background(pal.Surface).
-		Border(2, pal.Border).
-		Shadow(3, 3, 0, 0, pal.Shadow).
-		Children(func() {
-			for i, lbl := range labels {
-				active := m.filterTab == i
-				tab := tabs.Tab(i).
-					Grow(1).
-					Center().
-					PaddingY(5).
-					PaddingX(4).
-					Radius(2).
-					Cursor(ui.CursorPointer)
-				fg := pal.Text
-				if active {
-					fg = neoInk
-					tab.Background(neoYellow).
-						Border(1.5, pal.Border).
-						Transition(ui.ElementTransition{
-							Match:     "sidebar-filter-active",
-							Colors:    true,
-							Animation: &ui.Snappy,
-						})
-				} else if tab.Hovered() {
-					tab.Background(pal.SurfaceHover)
-				}
-				tab.Children(func() {
-					ui.Text(c, lbl).FontSize(11.5).Bold().TextColor(fg).NoWrap()
-				})
-			}
-		})
+	}, "sidebar-filter-active")
 }
 
 func (m *Model) sidebarEmpty(c *ui.Context, msg string) {
-	pal := neoPal(c)
+	pal := dohnaPal(c)
 	ui.Column(c).
 		FillWidth().
 		Padding(18).
-		Radius(2).
-		Background(pal.Surface).
-		Border(2, pal.Border).
-		Shadow(4, 4, 0, 0, pal.Shadow).
 		Center().
 		Gap(6).
+		Draw(func(p *ui.Painter, r ui.Rect) {
+			drawChamferSurface(p, r, 10, pal.Surface, pal.Border, dohnaCyan, accentLeft, 3, false, false, ui.Transparent)
+		}).
 		Children(func() {
-			neoSticker(c, "EMPTY", pal.CanvasDim, pal.Text, -2)
-			ui.Text(c, msg).FontSize(13).Bold().TextColor(pal.Muted)
+			dohnaSticker(c, "IDLE", pal.InputBg, pal.Muted, -1.5)
+			ui.Text(c, msg).FontSize(12.5).Bold().TextColor(pal.Muted)
 		})
 }
 
 func (m *Model) sidebarItemCard(c *ui.Context, item PRItem, selected bool) {
-	pal := neoPal(c)
+	pal := dohnaPal(c)
 	key := fmt.Sprintf("pr:%s#%d", item.Repo, item.Number)
 	label := item.Title
 	if label == "" {
 		label = fmt.Sprintf("%s#%d", item.Repo, item.Number)
 	}
 
+	var errJobID int64
+	for _, j := range item.Jobs {
+		if relevantError(j) {
+			errJobID = j.ID
+			break
+		}
+	}
+
 	row := ui.ButtonBase(c).
 		Key(key).
 		FillWidth().
-		PaddingX(10).
-		PaddingY(9).
-		Radius(2).
-		Border(2, pal.Border).
+		Padding(10, 12, 10, 12).
 		Cursor(ui.CursorPointer).
-		Transition(neoCardTransition)
+		Transition(dohnaCardTransition)
 
 	hovered := row.Hovered()
-	pressed := row.Pressed()
-
 	bg := pal.Surface
-	titleFg := pal.Text
-	var dx, dy float32
-	var sx, sy float32 = 3.5, 3.5
+	borderCol := pal.Border
+	leftCol := pal.BorderStrong
+	if item.Badge == BadgePending {
+		leftCol = dohnaYellow
+	} else if item.Badge == BadgeRunning || item.Badge == BadgeQueued {
+		leftCol = dohnaCyan
+	} else if item.Badge == BadgeError {
+		leftCol = dohnaCoral
+	}
 	if selected {
-		bg = neoYellow
-		titleFg = neoInk
-		sx, sy = 4.5, 4.5
-		dx, dy = -1, -1
+		bg = pal.SurfaceHover
+		borderCol = dohnaMagenta
+		leftCol = dohnaYellow
 	} else if hovered {
 		bg = pal.SurfaceHover
-		sx, sy = 4.5, 4.5
-		dx, dy = -1, -1
-	}
-	if pressed {
-		dx, dy = 2, 2
-		sx, sy = 1, 1
+		borderCol = pal.BorderStrong
 	}
 
-	row.Background(bg).
-		Shadow(sx, sy, 0, 0, pal.Shadow).
-		AnimatePose(ui.Pose{X: dx, Y: dy}, ui.Snappy).
-		Children(func() {
-			ui.Column(c).FillWidth().Gap(5).Children(func() {
+	row.Draw(func(p *ui.Painter, r ui.Rect) {
+		drawChamferSurface(p, r, 9, bg, borderCol, leftCol, accentLeft, 4, false, false, ui.Transparent)
+	}).Children(func() {
+		ui.Column(c).FillWidth().Gap(6).Children(func() {
+			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, fmt.Sprintf("%s#%d", item.Repo, item.Number)).FontSize(11.5).Bold().TextColor(dohnaCyan).NoWrap()
+				ui.Spacer(c)
+				if text := badgeText(m, item.Badge); text != "" {
+					bBg, bFg := dohnaBadgeColors(pal, item.Badge)
+					dohnaSticker(c, text, bBg, bFg, 0)
+				}
+			})
+			ui.Text(c, label).
+				FontSize(13).
+				Bold().
+				TextColor(pal.Text).
+				MaxLines(2).
+				Ellipsis("...")
+			if errJobID > 0 {
 				ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-					ui.Box(c).
-						PaddingX(5).
-						PaddingY(1).
-						Radius(2).
-						Background(pal.TagBg).
-						Shrink(0).
-						Children(func() {
-							ui.Text(c, fmt.Sprintf("#%d", item.Number)).FontSize(11).Bold().TextColor(pal.TagText).NoWrap()
-						})
+					ui.Text(c, "ERROR").FontSize(10.5).Bold().TextColor(dohnaCoral)
 					ui.Spacer(c)
-					if text := badgeText(m, item.Badge); text != "" {
-						bBg, bFg := neoBadgeColors(pal, item.Badge)
-						ui.Row(c).
-							PaddingX(6).
-							PaddingY(2).
-							Radius(2).
-							Background(bBg).
-							Border(1.5, neoInk).
-							Gap(4).
-							AlignItems(ui.Center).
-							Shrink(0).
-							Children(func() {
-								if item.Badge == BadgeRunning {
-									ui.Spinner(c).Size(11, 11).TextColor(bFg)
-								}
-								ui.Text(c, text).FontSize(10.5).Bold().TextColor(bFg).NoWrap()
-							})
+					if dohnaButtonSmall(c, m.Text("retry"), variantPrimary).Clicked() {
+						id := errJobID
+						m.Run(func(ctx context.Context) error { return m.RetryJob(ctx, id) })
+					}
+					if dohnaButtonSmall(c, m.Text("discard"), variantDanger).Clicked() {
+						id := errJobID
+						m.Run(func(ctx context.Context) error { return m.DiscardJob(ctx, id) })
 					}
 				})
-				ui.Text(c, label).
-					FontSize(13).
-					Bold().
-					TextColor(titleFg).
-					MaxLines(2).
-					Ellipsis("...")
-			})
+			} else if item.HasDraft && len(item.Draft.Findings) > 0 {
+				ui.Text(c, fmt.Sprintf("%d FND", len(item.Draft.Findings))).FontSize(10.5).Bold().TextColor(pal.Dim)
+			}
 		})
+	})
 
 	if row.Clicked() {
 		m.Select(item.Repo, item.Number)
@@ -648,22 +684,35 @@ func (m *Model) sidebarItemCard(c *ui.Context, item PRItem, selected bool) {
 	}
 }
 
-func (m *Model) detail(c *ui.Context, allGroups []RepoGroup) {
-	pal := neoPal(c)
-	item, exact := selectedItem(m, allGroups)
+func (m *Model) detail(c *ui.Context, jobs []store.Job, allGroups, filtered []RepoGroup) {
+	pal := dohnaPal(c)
+	lookup := filtered
+	if len(lookup) == 0 {
+		lookup = allGroups
+	}
+	item, exact := selectedItem(m, lookup)
 	if !exact && item.Repo != "" {
 		m.Select(item.Repo, item.Number)
 	}
 
 	ui.Scroll(c).Fill().Background(pal.Canvas).Children(func() {
-		ui.Column(c).Padding(20).Gap(16).Children(func() {
+		ui.Column(c).Padding(20, 24, 28, 24).Gap(18).Children(func() {
+			dohnaPageHero(c, "STAGE 01 // WORKBENCH", m.Text("cfgWorkTitle"), "REVIEW", func() {
+				if item.HasDraft {
+					if dohnaButtonStyled(c, m.Text("publish")+" ->", variantPrimary, 18, 9, 13).Clicked() {
+						draftID := item.Draft.ID
+						m.Run(func(ctx context.Context) error { return m.PreparePublish(ctx, draftID) })
+					}
+				}
+			})
+
 			if item.Repo == "" {
-				m.detailEmptyHero(c)
+				m.detailEmptyHero(c, jobs)
 				return
 			}
 
 			key := fmt.Sprintf("detail:%s#%d", item.Repo, item.Number)
-			ui.Column(c).Key(key).Gap(16).Transition(neoPanelTransition).Children(func() {
+			ui.Column(c).Key(key).Gap(16).Transition(dohnaPanelTransition).Children(func() {
 				m.heroPRCard(c, item)
 				m.jobList(c, item)
 				if item.HasDraft {
@@ -675,132 +724,80 @@ func (m *Model) detail(c *ui.Context, allGroups []RepoGroup) {
 	})
 }
 
-func (m *Model) detailEmptyHero(c *ui.Context) {
-	pal := neoPal(c)
+func (m *Model) detailEmptyHero(c *ui.Context, jobs []store.Job) {
+	pal := dohnaPal(c)
 	ui.Column(c).
 		FillWidth().
-		Background(pal.Surface).
-		Border(2.5, pal.Border).
-		Shadow(6, 6, 0, 0, pal.Shadow).
-		Radius(2).
+		Padding(26).
+		Gap(12).
+		Draw(func(p *ui.Painter, r ui.Rect) {
+			drawChamferSurface(p, r, 16, pal.Surface, pal.Border, dohnaMagenta, accentTop, 3, false, true, pal.StripeA)
+		}).
 		Children(func() {
-			ui.Row(c).
-				FillWidth().
-				PaddingX(14).
-				PaddingY(10).
-				Background(pal.CanvasDim).
-				BorderWidth(0, 0, 2, 0).
-				BorderColor(pal.Border).
-				AlignItems(ui.Center).
-				Children(func() {
-					neoWindowDots(c)
-					ui.Spacer(c)
-					neoHighlightPill(c, "MARGO.LOCAL")
-				})
-			ui.Column(c).Padding(28).Gap(14).Children(func() {
-				ui.Row(c).Gap(10).Children(func() {
-					neoSticker(c, "READY", neoYellow, neoInk, -2.5)
-					neoSticker(c, "AUTO REVIEW", neoPink, neoInk, 1.5)
-					neoSticker(c, "MYGO NATIVE", neoBlue, neoInk, -1)
-				})
-				ui.Text(c, m.Text("empty")).FontSize(26).Bold().TextColor(pal.Text)
-				ui.Box(c).
-					PaddingX(12).
-					PaddingY(6).
-					Background(neoPink).
-					Border(2, pal.Border).
-					Shadow(4, 4, 0, 0, pal.Shadow).
-					AlignSelf(ui.Start).
-					Children(func() {
-						ui.Text(c, m.Text("selectPR")).FontSize(14).Bold().TextColor(neoInk)
-					})
+			ui.Row(c).Gap(8).Children(func() {
+				dohnaSticker(c, "READY", dohnaYellow, dohnaInk, -2)
+				dohnaSticker(c, "SURVEY", dohnaCyan, dohnaInk, 1)
 			})
+			ui.Text(c, m.Text("empty")).FontSize(22).Bold().TextColor(pal.Text)
+			if len(jobs) > 0 {
+				ui.Text(c, fmt.Sprintf("%s: %d", m.Text("jobs"), len(jobs))).FontSize(12.5).Bold().TextColor(pal.Muted)
+			}
 		})
 }
 
 func (m *Model) heroPRCard(c *ui.Context, item PRItem) {
-	pal := neoPal(c)
+	pal := dohnaPal(c)
 	ui.Column(c).
 		FillWidth().
-		Background(pal.Surface).
-		Border(2.5, pal.Border).
-		Shadow(6, 6, 0, 0, pal.Shadow).
-		Radius(2).
+		Padding(18, 20, 18, 20).
+		Gap(10).
+		Draw(func(p *ui.Painter, r ui.Rect) {
+			drawChamferSurface(p, r, 14, pal.Surface, pal.Border, dohnaMagenta, accentTop, 3, false, false, ui.Transparent)
+		}).
 		Children(func() {
-			ui.Row(c).
-				FillWidth().
-				PaddingX(14).
-				PaddingY(10).
-				Background(pal.CanvasDim).
-				BorderWidth(0, 0, 2, 0).
-				BorderColor(pal.Border).
-				AlignItems(ui.Center).
-				Gap(10).
-				Children(func() {
-					neoWindowDots(c)
-					ui.Spacer(c)
-					neoHighlightPill(c, fmt.Sprintf("%s#%d", strings.ToUpper(item.Repo), item.Number))
-					if strings.HasPrefix(item.HTMLURL, "https://") || strings.HasPrefix(item.HTMLURL, "http://") {
-						ui.Link(c, m.Text("openGitHub"), item.HTMLURL).
-							PaddingX(8).
-							PaddingY(3).
-							Radius(2).
-							Background(pal.Surface).
-							Border(1.5, pal.Border).
-							Shadow(2, 2, 0, 0, pal.Shadow).
-							FontSize(11.5).
-							Bold().
-							TextColor(pal.Text)
-					}
-				})
-
-			ui.Column(c).Padding(18).Gap(12).Children(func() {
-				ui.Row(c).Wrap().Gap(10).AlignItems(ui.Center).Children(func() {
-					if text := badgeText(m, item.Badge); text != "" {
-						bBg, bFg := neoBadgeColors(pal, item.Badge)
-						neoSticker(c, text, bBg, bFg, -2)
-					}
-					if item.Author != "" {
-						neoSticker(c, m.Text("author")+": "+item.Author, pal.CanvasDim, pal.Text, 1.2)
-					}
-					if item.HasDraft && item.Draft.FullReason != "" {
-						neoSticker(c, m.Text("fullReview"), neoPink, neoInk, -1)
-					}
-				})
-
-				title := item.Title
-				if title == "" {
-					title = fmt.Sprintf("%s#%d", item.Repo, item.Number)
+			ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, fmt.Sprintf("%s#%d", item.Repo, item.Number)).FontSize(13).Bold().TextColor(dohnaCyan)
+				if text := badgeText(m, item.Badge); text != "" {
+					bBg, bFg := dohnaBadgeColors(pal, item.Badge)
+					dohnaSticker(c, text, bBg, bFg, -1.5)
 				}
-				ui.Text(c, title).
-					FontSize(22).
-					Bold().
-					TextColor(pal.Text).
-					ContentTransition(ui.ContentTransition{Morph: true})
-
+				if item.Author != "" {
+					dohnaSticker(c, "@"+item.Author, pal.InputBg, pal.Muted, 0)
+				}
 				if item.HasDraft && item.Draft.FullReason != "" {
-					ui.Box(c).
-						PaddingX(10).
-						PaddingY(6).
-						Background(pal.CanvasDim).
-						Border(1.5, pal.Border).
-						Children(func() {
-							ui.Text(c, m.Text("fullReview")+": "+item.Draft.FullReason).FontSize(12.5).TextColor(pal.Text)
-						})
+					dohnaSticker(c, m.Text("fullReview"), dohnaMagenta, dohnaPureWhite, -1)
 				}
-
-				if !item.HasDraft {
-					ui.Row(c).Gap(10).Padding(4, 0, 0, 0).Children(func() {
-						if item.Badge == BadgeManual {
-							if neoButton(c, m.Text("manualTrigger"), variantYellow).Clicked() {
-								m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, item.Repo, item.Number) })
-							}
-						} else if neoButton(c, m.Text("rerun"), variantPink).Clicked() {
-							m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, item.Repo, item.Number) })
-						}
-					})
+				ui.Spacer(c)
+				if strings.HasPrefix(item.HTMLURL, "https://") || strings.HasPrefix(item.HTMLURL, "http://") {
+					ui.Link(c, m.Text("openGitHub")+" ->", item.HTMLURL).
+						PaddingX(9).
+						PaddingY(3).
+						Background(pal.InputBg).
+						Border(1, pal.BorderStrong).
+						FontSize(11.5).
+						Bold().
+						TextColor(dohnaCyan)
 				}
 			})
+
+			title := orDefault(item.Title, fmt.Sprintf("%s#%d", item.Repo, item.Number))
+			ui.Text(c, title).
+				FontSize(21).
+				Bold().
+				TextColor(pal.Text).
+				ContentTransition(ui.ContentTransition{Morph: true})
+
+			if !item.HasDraft {
+				ui.Row(c).Gap(10).Padding(4, 0, 0, 0).Children(func() {
+					if item.Badge == BadgeManual {
+						if dohnaButton(c, m.Text("manualTrigger")+" ->", variantPrimary).Clicked() {
+							m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, item.Repo, item.Number) })
+						}
+					} else if dohnaButton(c, m.Text("rerun"), variantMagenta).Clicked() {
+						m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, item.Repo, item.Number) })
+					}
+				})
+			}
 		})
 }
 
@@ -808,112 +805,70 @@ func (m *Model) jobList(c *ui.Context, item PRItem) {
 	if len(item.Jobs) == 0 {
 		return
 	}
-	pal := neoPal(c)
-	ui.Column(c).
-		FillWidth().
-		Background(pal.Surface).
-		Border(2, pal.Border).
-		Shadow(5, 5, 0, 0, pal.Shadow).
-		Radius(2).
-		Padding(16).
-		Gap(10).
-		Children(func() {
-			neoSectionHeading(c, m.Text("jobs"), neoBlue)
-			for _, job := range item.Jobs {
-				job := job
-				m.jobRow(c, job)
-			}
-		})
+	ui.Column(c).FillWidth().Gap(8).Children(func() {
+		for _, job := range item.Jobs {
+			job := job
+			m.jobRow(c, job)
+		}
+	})
 }
 
 func (m *Model) jobRow(c *ui.Context, job store.Job) {
-	pal := neoPal(c)
-	statusBg := pal.CanvasDim
-	statusFg := pal.Text
+	pal := dohnaPal(c)
+	accent := pal.BorderStrong
+	statusBg, statusFg := pal.InputBg, pal.Text
 	switch job.Status {
 	case store.JobStatusRunning:
-		statusBg, statusFg = neoBlue, neoInk
+		accent, statusBg, statusFg = dohnaCyan, dohnaCyan, dohnaInk
 	case store.JobStatusQueued:
-		statusBg, statusFg = neoPink, neoInk
+		accent, statusBg, statusFg = dohnaMagenta, dohnaMagenta, dohnaPureWhite
 	case store.JobStatusDone:
-		statusBg, statusFg = neoMint, neoInk
+		accent, statusBg, statusFg = dohnaLime, dohnaLime, dohnaInk
 	case store.JobStatusError:
-		statusBg, statusFg = neoCoral, neoPureWhite
+		accent, statusBg, statusFg = dohnaCoral, dohnaCoral, dohnaPureWhite
 	}
 
 	ui.Column(c).
 		Key(fmt.Sprintf("job:%d", job.ID)).
 		FillWidth().
-		Padding(10).
-		Radius(2).
-		Background(pal.CanvasDim).
-		Border(2, pal.Border).
+		Padding(10, 14, 10, 14).
 		Gap(6).
+		Draw(func(p *ui.Painter, r ui.Rect) {
+			drawChamferSurface(p, r, 8, pal.Surface, pal.Border, accent, accentLeft, 3.5, false, false, ui.Transparent)
+		}).
 		Children(func() {
 			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Box(c).
-					PaddingX(6).
-					PaddingY(2).
-					Radius(2).
-					Background(pal.TagBg).
-					Children(func() {
-						ui.Text(c, fmt.Sprintf("#%d", job.ID)).FontSize(11).Bold().TextColor(pal.TagText).NoWrap()
-					})
-
-				ui.Row(c).
-					PaddingX(7).
-					PaddingY(2).
-					Radius(2).
-					Background(statusBg).
-					Border(1.5, pal.Border).
-					Gap(5).
-					AlignItems(ui.Center).
-					Children(func() {
-						if job.Status == store.JobStatusRunning {
-							ui.Spinner(c).Size(11, 11).TextColor(statusFg)
-						}
-						ui.Text(c, strings.ToUpper(job.Status)).FontSize(11).Bold().TextColor(statusFg).NoWrap()
-					})
-
-				if job.Kind != "" {
-					ui.Text(c, job.Kind).FontSize(12.5).Bold().TextColor(pal.Text)
-				}
+				ui.Text(c, fmt.Sprintf("#%d", job.ID)).FontSize(11.5).Bold().TextColor(pal.Muted).NoWrap()
+				ui.Row(c).Gap(5).AlignItems(ui.Center).Children(func() {
+					if job.Status == store.JobStatusRunning {
+						ui.Spinner(c).Size(11, 11).TextColor(dohnaCyan)
+					}
+					dohnaSticker(c, strings.ToUpper(job.Status), statusBg, statusFg, 0)
+				})
 				if job.Stage != "" {
-					neoHighlightPill(c, job.Stage)
+					dohnaCodePill(c, job.Stage)
 				}
 				if job.StartedAt != nil {
-					ui.Text(c, job.StartedAt.Format("15:04:05")).FontSize(11.5).TextColor(pal.Muted).NoWrap()
+					ui.Text(c, job.StartedAt.Format("15:04:05")).FontSize(11).TextColor(pal.Dim).NoWrap()
 				}
-
 				ui.Spacer(c)
-
 				if job.Status == store.JobStatusError {
-					if neoButtonSmall(c, m.Text("retry"), variantYellow).Clicked() {
+					if dohnaButtonSmall(c, m.Text("retry"), variantPrimary).Clicked() {
 						m.Run(func(ctx context.Context) error { return m.RetryJob(ctx, job.ID) })
 					}
-					if neoButtonSmall(c, m.Text("discard"), variantCoral).Clicked() {
+					if dohnaButtonSmall(c, m.Text("discard"), variantDanger).Clicked() {
 						m.Run(func(ctx context.Context) error { return m.DiscardJob(ctx, job.ID) })
 					}
 				}
 			})
 
 			if job.Error != "" {
-				ui.Box(c).
-					FillWidth().
-					PaddingX(10).
-					PaddingY(6).
-					Radius(2).
-					Background(neoCoral).
-					Border(1.5, pal.Border).
-					Children(func() {
-						ui.Text(c, firstLine(job.Error)).FontSize(12).Bold().TextColor(neoPureWhite)
-					})
+				ui.Text(c, firstLine(job.Error)).FontSize(12).Bold().TextColor(dohnaCoral)
 			}
 		})
 }
 
 func (m *Model) draftView(c *ui.Context, item PRItem) {
-	pal := neoPal(c)
 	draft := item.Draft
 	droppedSet := map[string]bool{}
 	for _, id := range m.DropList(draft.ID) {
@@ -928,22 +883,9 @@ func (m *Model) draftView(c *ui.Context, item PRItem) {
 
 	ui.Column(c).FillWidth().Gap(12).Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
-			neoSectionHeading(c, fmt.Sprintf("%s #%d", m.Text("pending"), item.Number), neoYellow)
+			dohnaSectionHeader(c, "FND", fmt.Sprintf("%s #%d", m.Text("findings"), item.Number), false)
 			if len(draft.Findings) > 0 {
-				ui.Box(c).
-					PaddingX(8).
-					PaddingY(3).
-					Radius(2).
-					Background(neoPink).
-					Border(2, pal.Border).
-					Shadow(2.5, 2.5, 0, 0, pal.Shadow).
-					Children(func() {
-						ui.Text(c, fmt.Sprintf(m.Text("keptCount"), keptCount, len(draft.Findings))).
-							FontSize(11.5).
-							Bold().
-							TextColor(neoInk).
-							ContentTransition(ui.ContentTransition{Numeric: true})
-					})
+				dohnaStickerShadow(c, fmt.Sprintf(m.Text("keptCount"), keptCount, len(draft.Findings)), dohnaYellow, dohnaInk, dohnaMagenta, 0)
 			}
 		})
 
@@ -957,75 +899,74 @@ func (m *Model) draftView(c *ui.Context, item PRItem) {
 	})
 }
 
-func findingKindColors(kind finding.Kind) (bg, fg ui.Color) {
+func findingKindColors(kind finding.Kind) (bg, fg, bar ui.Color) {
 	switch kind {
 	case finding.KindBug, finding.KindSecurity:
-		return neoCoral, neoPureWhite
+		return dohnaMagenta, dohnaPureWhite, dohnaMagenta
 	case finding.KindInvestigate:
-		return neoBlue, neoInk
+		return dohnaCyan, dohnaInk, dohnaCyan
 	default:
-		return neoPink, neoInk
+		return dohnaCyan, dohnaInk, dohnaCyan
 	}
 }
 
 func (m *Model) findingCard(c *ui.Context, draftID string, f finding.Finding, kept bool) {
-	pal := neoPal(c)
+	pal := dohnaPal(c)
+	kBg, kFg, barCol := findingKindColors(f.Kind)
 	cardBg := pal.Surface
-	sx, sy := float32(4.5), float32(4.5)
 	if !kept {
 		cardBg = pal.CanvasDim
-		sx, sy = 2, 2
+		barCol = pal.Dim
 	}
 
 	ui.Column(c).
 		Key("finding:"+f.ID).
 		FillWidth().
-		Padding(14).
-		Radius(2).
-		Background(cardBg).
-		Border(2, pal.Border).
-		Shadow(sx, sy, 0, 0, pal.Shadow).
+		Padding(14, 16, 14, 16).
 		Gap(8).
-		Transition(neoShadowTransition).
+		Transition(dohnaShadowTransition).
+		Draw(func(p *ui.Painter, r ui.Rect) {
+			drawChamferSurface(p, r, 10, cardBg, pal.Border, barCol, accentLeft, 4, false, false, ui.Transparent)
+		}).
 		Children(func() {
-			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-				checked := kept
-				if neoCheckbox(c, &checked, f.Title).Changed() {
-					m.SetDropped(draftID, f.ID, !checked)
+			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
+				dohnaSticker(c, strings.ToUpper(string(f.Kind)), kBg, kFg, 0)
+				if f.Severity != "" {
+					dohnaSticker(c, strings.ToUpper(string(f.Severity)), dohnaYellow, dohnaInk, 0)
+				}
+				if f.Path != "" {
+					dohnaCodePill(c, fmt.Sprintf("%s:%d-%d", f.Path, f.StartLine, f.EndLine))
+				}
+				if !kept {
+					dohnaSticker(c, m.Text("droppedTag"), pal.TagBg, pal.Muted, -1.5)
 				}
 				ui.Spacer(c)
-				if !kept {
-					neoSticker(c, m.Text("droppedTag"), pal.TagBg, pal.TagText, -2)
-				}
-				kBg, kFg := findingKindColors(f.Kind)
-				neoSticker(c, strings.ToUpper(string(f.Kind)), kBg, kFg, 1.2)
-				if f.Severity != "" {
-					neoSticker(c, strings.ToUpper(string(f.Severity)), neoYellow, neoInk, -1)
+				checked := kept
+				if dohnaCheckbox(c, &checked, "").Changed() {
+					m.SetDropped(draftID, f.ID, !checked)
 				}
 			})
 
-			if f.Path != "" {
-				loc := fmt.Sprintf("%s:%d-%d", f.Path, f.StartLine, f.EndLine)
-				ui.Row(c).Children(func() {
-					neoHighlightPill(c, loc)
-				})
+			titleCol := pal.Text
+			if !kept {
+				titleCol = pal.Muted
 			}
+			ui.Text(c, f.Title).FontSize(14).Bold().TextColor(titleCol)
 
 			open := m.IsExpanded(f.ID)
 			cp := ui.CollapsibleBase(c, &open)
 			cp.Trigger.
 				AlignSelf(ui.Start).
 				AlignItems(ui.Center).
-				Gap(6).
+				Gap(5).
 				PaddingX(8).
-				PaddingY(4).
-				Radius(2).
-				Background(pal.CanvasDim).
-				Border(1.5, pal.Border).
+				PaddingY(3).
+				Background(pal.InputBg).
+				Border(1, pal.Border).
 				Cursor(ui.CursorPointer).
 				Children(func() {
-					neoChevron(c, 90*cp.Progress())
-					ui.Text(c, m.Text("details")).FontSize(12).Bold().TextColor(pal.Text)
+					dohnaChevron(c, 90*cp.Progress())
+					ui.Text(c, m.Text("details")).FontSize(11.5).Bold().TextColor(pal.Muted)
 				})
 
 			cp.Panel(func() {
@@ -1033,23 +974,19 @@ func (m *Model) findingCard(c *ui.Context, draftID string, f finding.Finding, ke
 					FillWidth().
 					Padding(12).
 					Margin(6, 0, 0, 0).
-					Radius(2).
 					Background(pal.CanvasDim).
-					Border(1.5, pal.Border).
+					Border(1, pal.Border).
 					Gap(8).
 					Children(func() {
 						if f.Scenario != "" {
-							m.findingDetailBlock(c, m.Text("scenario"), f.Scenario, neoYellow)
+							m.findingDetailBlock(c, m.Text("scenario"), f.Scenario, dohnaYellow)
 						}
 						if len(f.Evidence) > 0 {
-							ui.Column(c).FillWidth().Gap(5).Children(func() {
-								ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-									ui.Box(c).Size(7, 12).Background(neoBlue).Border(1.5, pal.Border).Shrink(0)
-									ui.Text(c, m.Text("evidence")).FontSize(11.5).Bold().TextColor(pal.Text)
-								})
+							ui.Column(c).FillWidth().Gap(4).Children(func() {
+								ui.Text(c, m.Text("evidence")).FontSize(11).Bold().TextColor(dohnaCyan)
 								for _, ev := range f.Evidence {
 									ui.Row(c).Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
-										neoHighlightPill(c, fmt.Sprintf("%s:%d-%d", ev.Path, ev.StartLine, ev.EndLine))
+										dohnaCodePill(c, fmt.Sprintf("%s:%d-%d", ev.Path, ev.StartLine, ev.EndLine))
 										if ev.Note != "" {
 											ui.Text(c, ev.Note).FontSize(12.5).TextColor(pal.Text)
 										}
@@ -1058,10 +995,10 @@ func (m *Model) findingCard(c *ui.Context, draftID string, f finding.Finding, ke
 							})
 						}
 						if f.Example != "" {
-							m.findingDetailBlock(c, m.Text("example"), f.Example, neoPink)
+							m.findingDetailBlock(c, m.Text("example"), f.Example, dohnaMagenta)
 						}
 						if f.Fix != "" {
-							m.findingDetailBlock(c, m.Text("fixDirection"), f.Fix, neoMint)
+							m.findingDetailBlock(c, m.Text("fixDirection"), f.Fix, dohnaLime)
 						}
 					})
 			}).FillWidth()
@@ -1073,79 +1010,48 @@ func (m *Model) findingCard(c *ui.Context, draftID string, f finding.Finding, ke
 }
 
 func (m *Model) findingDetailBlock(c *ui.Context, heading, body string, accent ui.Color) {
-	pal := neoPal(c)
-	ui.Column(c).FillWidth().Gap(4).Children(func() {
-		ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-			ui.Box(c).Size(7, 12).Background(accent).Border(1.5, pal.Border).Shrink(0)
-			ui.Text(c, heading).FontSize(11.5).Bold().TextColor(pal.Text)
-		})
-		ui.Box(c).
-			FillWidth().
-			PaddingX(10).
-			PaddingY(7).
-			Radius(2).
-			Background(pal.Surface).
-			Border(1.5, pal.Border).
-			Children(func() {
-				ui.Text(c, body).FontSize(12.5).LineHeight(1.45).TextColor(pal.Text)
-			})
+	pal := dohnaPal(c)
+	ui.Column(c).FillWidth().Gap(3).Children(func() {
+		ui.Text(c, heading).FontSize(11).Bold().TextColor(accent)
+		ui.Text(c, body).FontSize(12.5).LineHeight(1.45).TextColor(pal.Text)
 	})
 }
 
 func (m *Model) rechecksAndButtons(c *ui.Context, item PRItem) {
-	pal := neoPal(c)
+	pal := dohnaPal(c)
 	draft := item.Draft
 	if len(draft.Rechecks) > 0 {
 		ui.Column(c).
 			FillWidth().
 			Padding(14).
-			Radius(2).
-			Background(pal.Surface).
-			Border(2, pal.Border).
-			Shadow(4, 4, 0, 0, pal.Shadow).
 			Gap(8).
+			Draw(func(p *ui.Painter, r ui.Rect) {
+				drawChamferSurface(p, r, 10, pal.Surface, pal.Border, dohnaLime, accentLeft, 3.5, false, false, ui.Transparent)
+			}).
 			Children(func() {
-				neoSectionHeading(c, m.Text("rechecks"), neoMint)
+				ui.Text(c, m.Text("rechecks")).FontSize(12).Bold().TextColor(dohnaLime)
 				for _, recheck := range draft.Rechecks {
-					rcBg := neoMint
+					rcBg := dohnaLime
 					if recheck.Status != finding.RecheckResolved {
-						rcBg = neoYellow
+						rcBg = dohnaYellow
 					}
-					ui.Row(c).
-						FillWidth().
-						PaddingX(10).
-						PaddingY(6).
-						Radius(2).
-						Background(pal.CanvasDim).
-						Border(1.5, pal.Border).
-						Gap(8).
-						AlignItems(ui.Center).
-						Children(func() {
-							ui.Box(c).
-								PaddingX(6).
-								PaddingY(2).
-								Radius(2).
-								Background(rcBg).
-								Border(1.5, neoInk).
-								Shrink(0).
-								Children(func() {
-									ui.Text(c, strings.ToUpper(string(recheck.Status))).FontSize(10.5).Bold().TextColor(neoInk).NoWrap()
-								})
-							ui.Text(c, strings.TrimSpace(recheck.Title+" "+recheck.Note)).FontSize(12.5).TextColor(pal.Text)
-						})
+					ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+						dohnaSticker(c, strings.ToUpper(string(recheck.Status)), rcBg, dohnaInk, 0)
+						ui.Text(c, strings.TrimSpace(recheck.Title+" "+recheck.Note)).FontSize(12.5).TextColor(pal.Text)
+					})
 				}
 			})
 	}
 
 	ui.Row(c).FillWidth().Gap(12).Padding(4, 0, 0, 0).AlignItems(ui.Center).Children(func() {
-		if neoButtonStyled(c, m.Text("publish")+" ->", variantYellow, 20, 10, 14).Clicked() {
+		if dohnaButtonStyled(c, m.Text("publish")+" ->", variantPrimary, 20, 9, 13.5).Clicked() {
 			m.Run(func(ctx context.Context) error { return m.PreparePublish(ctx, draft.ID) })
 		}
-		if neoButtonStyled(c, m.Text("rerun"), variantPink, 16, 10, 13.5).Clicked() {
+		if dohnaButtonStyled(c, m.Text("rerun"), variantMagenta, 16, 9, 13).Clicked() {
 			m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, item.Repo, item.Number) })
 		}
 		ui.Spacer(c)
-		if neoButton(c, m.Text("discardDraft"), variantWhite).Clicked() {
+		if dohnaButton(c, m.Text("discardDraft"), variantDanger).Clicked() {
 			m.Run(func(ctx context.Context) error { return m.DiscardDraft(ctx, draft.ID) })
 		}
 	})
@@ -1156,28 +1062,18 @@ func (m *Model) warningsView(c *ui.Context, repo string, number int) {
 	if len(warnings) == 0 {
 		return
 	}
-	pal := neoPal(c)
+	pal := dohnaPal(c)
 	ui.Column(c).
 		FillWidth().
 		Padding(14).
-		Radius(2).
-		Background(neoCoral).
-		Border(2.5, pal.Border).
-		Shadow(5, 5, 0, 0, pal.Shadow).
 		Gap(6).
+		Draw(func(p *ui.Painter, r ui.Rect) {
+			drawChamferSurface(p, r, 10, pal.Surface, dohnaCoral, dohnaCoral, accentLeft, 4, false, false, ui.Transparent)
+		}).
 		Children(func() {
-			ui.Text(c, m.Text("warnings")).FontSize(14).Bold().TextColor(neoPureWhite)
+			ui.Text(c, m.Text("warnings")).FontSize(12.5).Bold().TextColor(dohnaCoral)
 			for _, warning := range warnings {
-				ui.Box(c).
-					FillWidth().
-					PaddingX(10).
-					PaddingY(6).
-					Radius(2).
-					Background(pal.Surface).
-					Border(1.5, pal.Border).
-					Children(func() {
-						ui.Text(c, warning).FontSize(12.5).Bold().TextColor(pal.Text)
-					})
+				ui.Text(c, warning).FontSize(12.5).TextColor(pal.Text)
 			}
 		})
 }
@@ -1187,49 +1083,39 @@ func (m *Model) publishDialog(c *ui.Context) {
 	if !open {
 		return
 	}
-	pal := neoPal(c)
+	pal := dohnaPal(c)
 	ui.DialogBase(c, &open, func(backdrop, panel ui.Element) {
-		backdrop.Background(neoInk.Alpha(0.62))
+		backdrop.Background(dohnaInk.Alpha(0.76))
 		panel.
 			Width(820).
 			Height(600).
-			Background(pal.Canvas).
-			Border(3, pal.Border).
-			Shadow(8, 8, 0, 0, pal.Shadow).
+			Background(pal.Surface).
+			Border(2, dohnaMagenta).
+			Shadow(6, 6, 0, 0, dohnaYellow).
 			Radius(2).
-			Transition(neoDialogTransition)
+			Transition(dohnaDialogTransition)
 
 		ui.Column(c).Fill().Children(func() {
 			ui.Row(c).
 				FillWidth().
-				PaddingX(16).
+				PaddingX(18).
 				PaddingY(12).
 				Background(pal.HeaderBg).
-				BorderWidth(0, 0, 2.5, 0).
-				BorderColor(pal.HeaderBorder).
+				BorderWidth(0, 0, 2, 0).
+				BorderColor(dohnaMagenta).
 				AlignItems(ui.Center).
 				Gap(10).
 				Shrink(0).
 				Children(func() {
-					neoWindowDots(c)
-					hdrFg := neoInk
-					if pal.Dark {
-						hdrFg = pal.Text
-					}
-					ui.Text(c, m.Text("confirmPublish")).FontSize(16).Bold().TextColor(hdrFg)
-					ui.Spacer(c)
-					neoSticker(c, "PREVIEW", neoPink, neoInk, 1.5)
+					dohnaSticker(c, m.Text("previewHint"), dohnaYellow, dohnaInk, -1.5)
+					ui.Text(c, m.Text("confirmPublish")).FontSize(16).Bold().TextColor(dohnaPureWhite)
 				})
 
 			ui.Column(c).Grow(1).Padding(16).Gap(12).Children(func() {
-				ui.Text(c, m.Text("previewHint")).FontSize(12.5).Bold().TextColor(pal.Muted)
-
 				ui.Scroll(c).
 					Grow(1).
-					Background(pal.Surface).
-					Border(2, pal.Border).
-					Shadow(4, 4, 0, 0, pal.Shadow).
-					Radius(2).
+					Background(pal.Canvas).
+					Border(1, pal.BorderStrong).
 					Children(func() {
 						ui.Box(c).Padding(16).Children(func() {
 							ui.Text(c, preview).FontSize(12.5).LineHeight(1.45).TextColor(pal.Text)
@@ -1237,24 +1123,15 @@ func (m *Model) publishDialog(c *ui.Context) {
 					})
 
 				if err := m.ActionError(); err != nil {
-					ui.Box(c).
-						FillWidth().
-						PaddingX(12).
-						PaddingY(8).
-						Radius(2).
-						Background(neoCoral).
-						Border(2, pal.Border).
-						Children(func() {
-							ui.Text(c, firstLine(err.Error())).FontSize(12.5).Bold().TextColor(neoPureWhite)
-						})
+					ui.Text(c, firstLine(err.Error())).FontSize(12.5).Bold().TextColor(dohnaCoral)
 				}
 
 				ui.Row(c).Gap(10).AlignItems(ui.Center).Shrink(0).Children(func() {
 					ui.Spacer(c)
-					if neoButton(c, m.Text("cancel"), variantWhite).Clicked() {
+					if dohnaButton(c, m.Text("cancel"), variantSecondary).Clicked() {
 						m.CancelPublish()
 					}
-					if neoButtonStyled(c, m.Text("confirmPublish")+" ->", variantYellow, 18, 8, 13.5).Clicked() {
+					if dohnaButtonStyled(c, m.Text("confirmPublish")+" ->", variantPrimary, 18, 8, 13.5).Clicked() {
 						m.Run(m.ConfirmPublish)
 					}
 				})

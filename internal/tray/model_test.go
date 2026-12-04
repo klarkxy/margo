@@ -13,6 +13,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/finding"
+	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -22,6 +23,9 @@ type fakeClient struct {
 	jobs         []store.Job
 	pulls        []store.Pull
 	drafts       []store.Draft
+	metrics      api.Metrics
+	cfg          store.Config
+	hasCfg       bool
 	statusErr    error
 	previewDrops []string
 	previewIDs   []string
@@ -69,13 +73,18 @@ func (f *fakeClient) DiscardDraft(context.Context, string) error { return nil }
 func (f *fakeClient) Pause(context.Context) error                { return nil }
 func (f *fakeClient) Resume(context.Context) error               { return nil }
 func (f *fakeClient) Config(context.Context) (api.ConfigSnapshot, error) {
+	if f.hasCfg {
+		return api.ConfigSnapshot{Config: f.cfg, Path: "/tmp/margo/config.json"}, nil
+	}
 	return api.ConfigSnapshot{Config: store.DefaultConfig(), Path: "/tmp/margo/config.json"}, nil
 }
 func (f *fakeClient) SaveConfig(_ context.Context, cfg store.Config) (api.ConfigSnapshot, error) {
+	f.cfg = cfg
+	f.hasCfg = true
 	return api.ConfigSnapshot{Config: cfg, Path: "/tmp/margo/config.json"}, nil
 }
 func (f *fakeClient) Metrics(context.Context) (api.Metrics, error) {
-	return api.Metrics{}, nil
+	return f.metrics, nil
 }
 
 func draft(id string) store.Draft {
@@ -335,7 +344,7 @@ func TestViewRenderStates(t *testing.T) {
 	_ = ui.Render(m.View, 900, 600, 1)
 }
 
-func TestViewFilterSearchAndExpandedStates(t *testing.T) {
+func TestViewFourStagePagesSubpagesAndThemes(t *testing.T) {
 	now := time.Now()
 	d := draft("d1")
 	d.FullReason = "base changed"
@@ -359,10 +368,18 @@ func TestViewFilterSearchAndExpandedStates(t *testing.T) {
 	st.Watch.Day = 12
 	st.Watch.DayLimit = 40
 
+	baseCfg := store.DefaultConfig()
+	baseCfg.Model = "auto/grok-4.7"
+	baseCfg.Repos = []store.RepoConfig{{Name: "o/r", Path: "/tmp/r", Watch: true}}
+	baseCfg.Providers = []store.ProviderConfig{{Name: "magpie", Protocol: "openai-responses", BaseURL: "http://127.0.0.1:3425/v1"}}
+	baseCfg.People = []store.PersonConfig{{Login: "alice", Model: "claude-sonnet-4"}}
+
 	f := &fakeClient{
 		status: st,
+		cfg:    baseCfg,
+		hasCfg: true,
 		jobs: []store.Job{
-			{ID: 10, Repo: "o/r", Number: 7, Kind: "review", Status: store.JobStatusRunning, Stage: "agents", StartedAt: &now},
+			{ID: 10, Repo: "o/r", Number: 7, Kind: "review", Status: store.JobStatusRunning, Stage: "survey", StartedAt: &now},
 			{ID: 11, Repo: "o/r", Number: 8, Kind: "review", Status: store.JobStatusError, Error: "rate limit exceeded", StartedAt: &now},
 		},
 		pulls: []store.Pull{
@@ -371,8 +388,23 @@ func TestViewFilterSearchAndExpandedStates(t *testing.T) {
 			{Repo: "m/m", Number: 2, Title: "Manual PR", Author: "carol", Tracked: true, State: "open", Eligible: false},
 		},
 		drafts: []store.Draft{d},
+		metrics: api.Metrics{
+			TotalJobs:      5,
+			DoneJobs:       4,
+			ErrorJobs:      1,
+			Usage:          llm.Usage{UncachedInput: 1200, CacheRead: 4800, Output: 600, Reasoning: 150},
+			CacheHitRate:   0.8,
+			AvgDurationSec: 38.5,
+			AvgTokSec:      64.2,
+			ByModel:        []api.ModelMetrics{{Model: "auto/grok-4.7", Runs: 4, Usage: llm.Usage{CacheRead: 4800, Output: 600}, CacheHitRate: 0.8}},
+			ByRepo:         []api.RepoMetrics{{Repo: "o/r", Runs: 4, Usage: llm.Usage{CacheRead: 4800, Output: 600}, AvgDuration: 38.5}},
+			Recent:         []api.RunMetric{{JobID: 9, Repo: "o/r", Number: 7, Model: "auto/grok-4.7", Status: store.JobStatusDone, DurationSec: 38.5, Usage: llm.Usage{CacheRead: 4800, Output: 600}}},
+		},
 	}
 	m := NewModel(f)
+	if m.ActivePage() != PageWorkbench {
+		t.Fatalf("expected default PageWorkbench, got %d", m.ActivePage())
+	}
 	if _, err := m.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -385,18 +417,43 @@ func TestViewFilterSearchAndExpandedStates(t *testing.T) {
 		t.Fatalf("unexpected render bounds %v", img.Bounds())
 	}
 
-	// Exercise all 5 dashboard pages in both Light and Dark mode
+	// Exercise all 4 main pages and all 3 config sub-pages in both Pop Light and Dohna Dark
 	for _, mode := range []int{1, 2} {
 		m.themeMode = mode
-		for page := 0; page < 5; page++ {
+		for page := PageWorkbench; page <= PageConfig; page++ {
 			m.SetActivePage(page)
-			_ = ui.Render(m.View, 1180, 760, 1)
+			if page == PageConfig {
+				for sub := ConfigSubModel; sub <= ConfigSubUI; sub++ {
+					m.SetConfigSubPage(sub)
+					_ = ui.Render(m.View, 1180, 760, 1)
+				}
+			} else {
+				_ = ui.Render(m.View, 1180, 760, 1)
+			}
 		}
 	}
-	m.themeMode = 0
-	m.SetActivePage(1)
 
-	// Exercise filter tabs, full repo#N search, and sidebar clamping
+	// Verify JumpToLimits & JumpToPR navigation shortcuts
+	m.JumpToLimits()
+	if m.ActivePage() != PageConfig || m.ConfigSubPage() != ConfigSubPolling {
+		t.Fatalf("JumpToLimits landed on page=%d sub=%d", m.ActivePage(), m.ConfigSubPage())
+	}
+	m.JumpToPR("o/r", 8)
+	if m.ActivePage() != PageWorkbench {
+		t.Fatalf("JumpToPR landed on page=%d", m.ActivePage())
+	}
+
+	// Exercise Workbench raw job queue mode & advanced enqueue panel
+	m.wbMode = 1
+	m.enqueueAdvOpen = true
+	for qf := 0; qf < 5; qf++ {
+		m.queueFilter = qf
+		_ = ui.Render(m.View, 1180, 760, 1)
+	}
+	m.wbMode = 0
+	m.enqueueAdvOpen = false
+
+	// Exercise sidebar clamping, PR filters, and search
 	m.sidebarWidth = 180
 	_ = ui.Render(m.View, 1180, 760, 1)
 	if m.sidebarWidth != 240 {
@@ -414,15 +471,15 @@ func TestViewFilterSearchAndExpandedStates(t *testing.T) {
 	if got := m.filteredGroups(m.Groups()); len(got) != 1 || len(got[0].Items) != 1 {
 		t.Fatalf("expected o/r#7 search match, got %#v", got)
 	}
-	m.searchQuery = "Refactor"
-	_ = ui.Render(m.View, 1180, 760, 1)
 }
 
 func TestSaveConfigNoDeadlockAndSync(t *testing.T) {
-	f := &fakeClient{status: api.Status{Language: "zh"}}
+	cfgInit := store.DefaultConfig()
+	cfgInit.Watch.Owners = []string{"klarkxy"}
+	f := &fakeClient{status: api.Status{Language: "zh"}, cfg: cfgInit, hasCfg: true}
 	m := NewModel(f)
-	// Rendering settings before Refresh must not mark configReady.
-	m.SetActivePage(3)
+	// Rendering settings or repos before Refresh must not mark configReady.
+	m.SetActivePage(PageConfig)
 	_ = ui.Render(m.View, 1180, 760, 1)
 	if ready, _ := m.syncConfigFormUI(); ready {
 		t.Fatal("config should not be ready before Refresh")
@@ -435,9 +492,16 @@ func TestSaveConfigNoDeadlockAndSync(t *testing.T) {
 	if !ready {
 		t.Fatal("config should be ready after Refresh")
 	}
+	m.cfgForm.WatchAuthors = toggleCSVRole(m.cfgForm.WatchAuthors, "CONTRIBUTOR")
+	if !hasCSVRole(m.cfgForm.WatchAuthors, "CONTRIBUTOR") {
+		t.Fatalf("expected CONTRIBUTOR toggled on: %q", m.cfgForm.WatchAuthors)
+	}
 	cfg, err := m.cfgForm.toConfig(m.cfgBase)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if len(cfg.Watch.Owners) != 1 || cfg.Watch.Owners[0] != "klarkxy" {
+		t.Fatalf("expected Watch.Owners preserved, got %#v", cfg.Watch.Owners)
 	}
 	cfg.Plan = "groups"
 	if err := m.SaveConfig(context.Background(), cfg); err != nil {
