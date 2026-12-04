@@ -486,9 +486,9 @@ func (db *DB) EnqueueRestartJob(kind, repo string, number int, head, request str
 			// Upgrade an existing watch placeholder to an explicit queued job so
 			// manual review parameters (model/full/etc.) and priority are preserved.
 			if head != "" {
-				_, err = tx.Exec(`UPDATE jobs SET kind = ?, head_sha = ?, request = ?, not_before = NULL, attempts = 0 WHERE id = ?`, JobKindQueued, head, request, existingID)
+				_, err = tx.Exec(`UPDATE jobs SET kind = ?, head_sha = ?, request = ?, not_before = NULL, attempts = 0, stage = NULL, model = NULL, model_source = NULL, error = NULL, draft_id = NULL, log_dir = NULL, started_at = NULL, finished_at = NULL, pid = NULL, heartbeat_at = NULL, cancel_requested = 0 WHERE id = ?`, JobKindQueued, head, request, existingID)
 			} else {
-				_, err = tx.Exec(`UPDATE jobs SET kind = ?, request = ?, not_before = NULL, attempts = 0 WHERE id = ?`, JobKindQueued, request, existingID)
+				_, err = tx.Exec(`UPDATE jobs SET kind = ?, request = ?, not_before = NULL, attempts = 0, stage = NULL, model = NULL, model_source = NULL, error = NULL, draft_id = NULL, log_dir = NULL, started_at = NULL, finished_at = NULL, pid = NULL, heartbeat_at = NULL, cancel_requested = 0 WHERE id = ?`, JobKindQueued, request, existingID)
 			}
 			if err != nil {
 				return 0, false, err
