@@ -30,6 +30,9 @@ func openAIResponsesPayload(req Request) map[string]any {
 			})
 		}
 		payload["tools"] = tools
+		if req.ToolChoice == ToolChoiceNone {
+			payload["tool_choice"] = "none"
+		}
 	}
 	if req.Effort != "" {
 		payload["reasoning"] = map[string]any{"effort": req.Effort}

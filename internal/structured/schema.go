@@ -61,6 +61,12 @@ func validateValue(value any, schema any, path string) error {
 			if !ok {
 				return fmt.Errorf("%s must be an array", path)
 			}
+			if minItems, ok := m["minItems"].(float64); ok && float64(len(arr)) < minItems {
+				return fmt.Errorf("%s must have at least %s items", path, trimNumber(minItems))
+			}
+			if maxItems, ok := m["maxItems"].(float64); ok && float64(len(arr)) > maxItems {
+				return fmt.Errorf("%s must have at most %s items", path, trimNumber(maxItems))
+			}
 			if items, ok := m["items"]; ok {
 				for i, item := range arr {
 					if err := validateValue(item, items, fmt.Sprintf("%s[%d]", path, i)); err != nil {

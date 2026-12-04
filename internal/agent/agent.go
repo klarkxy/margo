@@ -31,6 +31,7 @@ type RunConfig struct {
 	Effort          string
 	System          string
 	Tools           []Tool
+	ToolChoice      string
 	Finish          func(text string) (json.RawMessage, error)
 	MaxTurns        int
 	MaxTokens       int
@@ -101,11 +102,16 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		if cfg.MaxTokens > 0 && totalUsage.Total() >= cfg.MaxTokens && !limitReminderActive {
 			return Result{Usage: totalUsage, Messages: messages, Stats: resultStats()}, fmt.Errorf("agent reached token limit without a final reply")
 		}
+		turnToolChoice := cfg.ToolChoice
+		if limitReminderActive || stats.FormatRetries > 0 || (cfg.MaxTurns > 0 && turn == cfg.MaxTurns) {
+			turnToolChoice = llm.ToolChoiceNone
+		}
 		req := llm.Request{
 			Model:       cfg.Model,
 			System:      cfg.System,
 			Messages:    append([]llm.Message(nil), messages...),
 			Tools:       toolDefs(cfg.Tools),
+			ToolChoice:  turnToolChoice,
 			Effort:      cfg.Effort,
 			IdleTimeout: cfg.IdleTimeout,
 		}
@@ -113,17 +119,23 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		logged = len(messages)
 		stats.Turns = turn
 		reqStart := time.Now()
-		events, err := callWithRetries(ctx, client, req)
+		var firstRespOnce sync.Once
+		fireFirstResp := func() {
+			if cfg.OnFirstResponse != nil {
+				firstRespOnce.Do(func() {
+					cfg.OnFirstResponse()
+					cfg.OnFirstResponse = nil
+				})
+			}
+		}
+		events, err := callWithRetries(ctx, client, req, fireFirstResp)
 		if elapsed := time.Since(reqStart); elapsed > slowest {
 			slowest = elapsed
 		}
 		if err != nil {
 			return Result{Usage: totalUsage, Messages: messages, Stats: resultStats()}, err
 		}
-		if cfg.OnFirstResponse != nil {
-			cfg.OnFirstResponse()
-			cfg.OnFirstResponse = nil
-		}
+		fireFirstResp()
 		assistant, usage, stopReason := assembleAssistant(events)
 		totalUsage.Add(usage)
 		lastPromptTokens := usage.UncachedInput + usage.CacheRead + usage.CacheWrite
@@ -260,7 +272,7 @@ func toolResultPart(call llm.ToolUse, content string, isError bool) llm.Part {
 	return llm.Part{Kind: llm.PartToolResult, ToolResult: &llm.ToolResult{ToolUseID: call.ID, Content: content, IsError: isError}}
 }
 
-func callWithRetries(ctx context.Context, client Streamer, req llm.Request) ([]llm.Event, error) {
+func callWithRetries(ctx context.Context, client Streamer, req llm.Request, onFirstEvent func()) ([]llm.Event, error) {
 	var last error
 	for attempt := 0; attempt < 4; attempt++ {
 		if attempt > 0 {
@@ -271,7 +283,7 @@ func callWithRetries(ctx context.Context, client Streamer, req llm.Request) ([]l
 			case <-time.After(delay):
 			}
 		}
-		events, err := consumeStream(ctx, client, req)
+		events, err := consumeStream(ctx, client, req, onFirstEvent)
 		if err == nil {
 			return events, nil
 		}
@@ -283,13 +295,17 @@ func callWithRetries(ctx context.Context, client Streamer, req llm.Request) ([]l
 	return nil, last
 }
 
-func consumeStream(ctx context.Context, client Streamer, req llm.Request) ([]llm.Event, error) {
+func consumeStream(ctx context.Context, client Streamer, req llm.Request, onFirstEvent func()) ([]llm.Event, error) {
 	var events []llm.Event
 	var streamErr error
 	for ev, err := range client.Stream(ctx, req) {
 		if err != nil {
 			streamErr = err
 			break
+		}
+		if onFirstEvent != nil {
+			onFirstEvent()
+			onFirstEvent = nil
 		}
 		events = append(events, ev)
 		if ev.Kind == llm.EventDone {

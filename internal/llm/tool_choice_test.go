@@ -1,0 +1,50 @@
+package llm
+
+import (
+	"encoding/json"
+	"reflect"
+	"testing"
+)
+
+func TestToolChoiceNonePreservesToolsAcrossProtocols(t *testing.T) {
+	baseReq := Request{
+		Model:  "test-model",
+		System: "sys",
+		Tools: []ToolDef{{
+			Name:        "read_file",
+			Description: "read a file",
+			Schema:      json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"}}}`),
+		}},
+		Messages: []Message{TextMessage("user", "hi")},
+	}
+	noneReq := baseReq
+	noneReq.ToolChoice = ToolChoiceNone
+
+	// OpenAI Chat
+	c1, c2 := openAIChatPayload(baseReq), openAIChatPayload(noneReq)
+	if !reflect.DeepEqual(c1["tools"], c2["tools"]) {
+		t.Fatalf("openai chat tools changed when ToolChoice=none")
+	}
+	if c2["tool_choice"] != "none" {
+		t.Fatalf("expected openai chat tool_choice=none, got %v", c2["tool_choice"])
+	}
+
+	// OpenAI Responses
+	r1, r2 := openAIResponsesPayload(baseReq), openAIResponsesPayload(noneReq)
+	if !reflect.DeepEqual(r1["tools"], r2["tools"]) {
+		t.Fatalf("openai responses tools changed when ToolChoice=none")
+	}
+	if r2["tool_choice"] != "none" {
+		t.Fatalf("expected openai responses tool_choice=none, got %v", r2["tool_choice"])
+	}
+
+	// Anthropic
+	a1, a2 := anthropicPayload(baseReq), anthropicPayload(noneReq)
+	if !reflect.DeepEqual(a1["tools"], a2["tools"]) {
+		t.Fatalf("anthropic tools changed when ToolChoice=none")
+	}
+	tc, ok := a2["tool_choice"].(map[string]any)
+	if !ok || tc["type"] != "none" {
+		t.Fatalf("expected anthropic tool_choice={type:none}, got %#v", a2["tool_choice"])
+	}
+}
