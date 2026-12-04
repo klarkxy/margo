@@ -280,6 +280,7 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 			writeError(w, err)
 			return
 		}
+		llm.ResetMagpieCache()
 		path, _ := store.ConfigPath()
 		writeJSON(w, 200, ConfigSnapshot{Config: next, Path: path})
 	})

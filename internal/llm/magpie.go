@@ -52,15 +52,20 @@ type magpieDetectCacheEntry struct {
 
 var (
 	magpieCacheMu   sync.Mutex
+	magpieCacheGen  uint64
 	magpieModelsMap = map[magpieModelsCacheKey]magpieModelsCacheEntry{}
 	magpieModelsFly = map[magpieModelsCacheKey]*magpieModelsCall{}
 	magpieDetectMap = map[string]magpieDetectCacheEntry{}
 )
 
-// ResetMagpieCache clears in-process Magpie detection and model-list caches.
+// ResetMagpieCache clears in-process Magpie detection and model-list caches
+// and advances the cache generation so in-flight requests cannot write stale
+// snapshots back.
 func ResetMagpieCache() {
 	magpieCacheMu.Lock()
+	magpieCacheGen++
 	clear(magpieModelsMap)
+	clear(magpieModelsFly)
 	clear(magpieDetectMap)
 	magpieCacheMu.Unlock()
 }
@@ -84,6 +89,7 @@ func DetectMagpie(ctx context.Context) (Provider, bool) {
 		magpieCacheMu.Unlock()
 		return entry.provider, true
 	}
+	detectGen := magpieCacheGen
 	magpieCacheMu.Unlock()
 
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
@@ -109,7 +115,9 @@ func DetectMagpie(ctx context.Context) (Provider, bool) {
 	}
 	p := Provider{Name: "magpie", BaseURL: base, APIKey: "magpie-margo"}
 	magpieCacheMu.Lock()
-	magpieDetectMap[base] = magpieDetectCacheEntry{provider: p, expires: time.Now().Add(magpieCacheTTL)}
+	if magpieCacheGen == detectGen {
+		magpieDetectMap[base] = magpieDetectCacheEntry{provider: p, expires: time.Now().Add(magpieCacheTTL)}
+	}
 	magpieCacheMu.Unlock()
 	return p, true
 }
@@ -133,10 +141,11 @@ func cloneMagpieModels(src []MagpieModel) []MagpieModel {
 }
 
 func ListMagpieModels(ctx context.Context, provider Provider) ([]MagpieModel, error) {
-	return listMagpieModels(ctx, provider, false)
+	models, _, err := listMagpieModels(ctx, provider, false)
+	return models, err
 }
 
-func listMagpieModels(ctx context.Context, provider Provider, forceRefresh bool) ([]MagpieModel, error) {
+func listMagpieModels(ctx context.Context, provider Provider, forceRefresh bool) ([]MagpieModel, bool, error) {
 	key := magpieModelsCacheKey{
 		baseURL: strings.TrimRight(provider.BaseURL, "/"),
 		apiKey:  apiKey(provider),
@@ -147,42 +156,60 @@ func listMagpieModels(ctx context.Context, provider Provider, forceRefresh bool)
 		if entry, ok := magpieModelsMap[key]; ok && now.Before(entry.expires) {
 			models := cloneMagpieModels(entry.models)
 			magpieCacheMu.Unlock()
-			return models, nil
+			return models, true, nil
 		}
 	}
-	if call, ok := magpieModelsFly[key]; ok {
-		magpieCacheMu.Unlock()
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-call.done:
-			if call.err != nil {
-				return nil, call.err
+	if !forceRefresh {
+		if call, ok := magpieModelsFly[key]; ok {
+			magpieCacheMu.Unlock()
+			select {
+			case <-ctx.Done():
+				return nil, false, ctx.Err()
+			case <-call.done:
+				if call.err != nil {
+					return nil, false, call.err
+				}
+				return cloneMagpieModels(call.models), false, nil
 			}
-			return cloneMagpieModels(call.models), nil
 		}
 	}
+	gen := magpieCacheGen
 	call := &magpieModelsCall{done: make(chan struct{})}
 	magpieModelsFly[key] = call
 	magpieCacheMu.Unlock()
 
-	models, err := fetchMagpieModelsWithRetry(ctx, provider)
-	magpieCacheMu.Lock()
-	delete(magpieModelsFly, key)
-	if err == nil {
-		magpieModelsMap[key] = magpieModelsCacheEntry{
-			models:  cloneMagpieModels(models),
-			expires: time.Now().Add(magpieCacheTTL),
+	go func() {
+		// Decouple the shared in-flight request from the first caller's
+		// cancellation so aborting one review never poisons concurrent healthy
+		// callers awaiting the same /v1/models fetch.
+		reqCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		models, err := fetchMagpieModelsWithRetry(reqCtx, provider)
+		magpieCacheMu.Lock()
+		if magpieModelsFly[key] == call {
+			delete(magpieModelsFly, key)
 		}
+		if err == nil && magpieCacheGen == gen {
+			magpieModelsMap[key] = magpieModelsCacheEntry{
+				models:  cloneMagpieModels(models),
+				expires: time.Now().Add(magpieCacheTTL),
+			}
+		}
+		call.models = models
+		call.err = err
+		close(call.done)
+		magpieCacheMu.Unlock()
+	}()
+
+	select {
+	case <-ctx.Done():
+		return nil, false, ctx.Err()
+	case <-call.done:
+		if call.err != nil {
+			return nil, false, call.err
+		}
+		return cloneMagpieModels(call.models), false, nil
 	}
-	call.models = models
-	call.err = err
-	close(call.done)
-	magpieCacheMu.Unlock()
-	if err != nil {
-		return nil, err
-	}
-	return cloneMagpieModels(models), nil
 }
 
 func fetchMagpieModelsWithRetry(ctx context.Context, provider Provider) ([]MagpieModel, error) {

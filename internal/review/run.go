@@ -198,6 +198,10 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 			result.Agents = append(result.Agents, plannerReport)
 			if err != nil {
 				result.Failures = append(result.Failures, Failure{Agent: "planner", Error: err.Error()})
+				// Survey succeeded, so launch Recheck with Survey's history before
+				// falling back to grouped review (which would otherwise call
+				// startRecheck(nil) and discard Survey's tool transcript).
+				startRecheck(surveyRes.Messages)
 				fallbackToGroups = true
 			} else {
 				startRecheck(surveyRes.Messages)
@@ -386,6 +390,17 @@ func runRecheck(ctx context.Context, opts Options, common CommonPrompts, toolset
 
 func initialParts(common CommonPrompts, task string) []llm.Part {
 	return []llm.Part{
+		{Kind: llm.PartText, Text: common.Repository, Cache: true},
+		{Kind: llm.PartText, Text: common.Change, Cache: true},
+		{Kind: llm.PartText, Text: task},
+	}
+}
+
+// surveyInitialParts omits the L1 breakpoint so Survey and its forked child
+// sessions stay within Anthropic's 4-breakpoint ceiling (L0 + L2 + Survey tail
+// + rolling turn).
+func surveyInitialParts(common CommonPrompts, task string) []llm.Part {
+	return []llm.Part{
 		{Kind: llm.PartText, Text: common.Repository},
 		{Kind: llm.PartText, Text: common.Change, Cache: true},
 		{Kind: llm.PartText, Text: task},
@@ -500,7 +515,7 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 		IdleTimeout:   opts.IdleTimeout,
 		Logger:        logger,
 	}
-	res, err := agent.Run(ctx, opts.Client, cfg, initialParts(common, SurveyTask(opts.Language)))
+	res, err := agent.Run(ctx, opts.Client, cfg, surveyInitialParts(common, SurveyTask(opts.Language)))
 	report.Stats = res.Stats
 	addUsage("survey", res.Usage)
 	if err != nil {

@@ -45,13 +45,8 @@ func ClientForModel(ctx context.Context, cfg store.Config, model string) (*Resol
 	contextWindow := 0
 	var warnings []string
 	if provider.Name == "magpie" {
-		models, err := ListMagpieModels(ctx, provider)
-		if err != nil {
-			if protocol == "" {
-				return nil, fmt.Errorf("magpie model list unavailable: %w (set the provider protocol explicitly to bypass)", err)
-			}
-			warnings = append(warnings, fmt.Sprintf("magpie model list unavailable: %v; context window unknown", err))
-		} else {
+		models, fromCache, err := listMagpieModels(ctx, provider, false)
+		if err == nil {
 			found := false
 			for _, item := range models {
 				if item.ID == modelID {
@@ -63,8 +58,10 @@ func ClientForModel(ctx context.Context, cfg store.Config, model string) (*Resol
 					break
 				}
 			}
-			if !found {
-				if fresh, ferr := listMagpieModels(ctx, provider, true); ferr == nil {
+			if !found && fromCache {
+				var fresh []MagpieModel
+				fresh, _, err = listMagpieModels(ctx, provider, true)
+				if err == nil {
 					for _, item := range fresh {
 						if item.ID == modelID {
 							if protocol == "" {
@@ -76,6 +73,12 @@ func ClientForModel(ctx context.Context, cfg store.Config, model string) (*Resol
 					}
 				}
 			}
+		}
+		if err != nil {
+			if protocol == "" {
+				return nil, fmt.Errorf("magpie model list unavailable: %w (set the provider protocol explicitly to bypass)", err)
+			}
+			warnings = append(warnings, fmt.Sprintf("magpie model list unavailable: %v; context window unknown", err))
 		}
 	}
 	var results []store.DoctorResult
