@@ -11,8 +11,13 @@ import (
 )
 
 func TestRunReportsSurveyPipelineProgressStages(t *testing.T) {
-	file := &diff.File{Path: "x.go", Status: diff.StatusModified, Added: 1, Hunks: []*diff.Hunk{{HeadStart: 1, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, Text: "package x", HeadLine: 1}}}}}
-	input := &source.ReviewInput{Mode: source.ModeWorktree, RepoDir: ".", Base: "base", Diff: &diff.Set{Files: []*diff.File{file}}}
+	files := []*diff.File{
+		{Path: "x.go", Status: diff.StatusModified, Added: 1, Hunks: []*diff.Hunk{{HeadStart: 1, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, Text: "package x", HeadLine: 1}}}}},
+		{Path: "y.go", Status: diff.StatusModified, Added: 1, Hunks: []*diff.Hunk{{HeadStart: 1, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, Text: "package y", HeadLine: 1}}}}},
+		{Path: "z.go", Status: diff.StatusModified, Added: 1, Hunks: []*diff.Hunk{{HeadStart: 1, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, Text: "package z", HeadLine: 1}}}}},
+		{Path: "w.go", Status: diff.StatusModified, Added: 1, Hunks: []*diff.Hunk{{HeadStart: 1, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, Text: "package w", HeadLine: 1}}}}},
+	}
+	input := &source.ReviewInput{Mode: source.ModeWorktree, RepoDir: ".", Base: "base", Diff: &diff.Set{Files: files}}
 	streamer := &sequenceStreamer{responses: [][]llm.Event{
 		terminalEvents("", "repo survey"),
 		terminalEvents("submit_directions", `{"directions":[{"name":"correctness","focus":"focus","questions":["question"]},{"name":"security","focus":"focus","questions":["question"]}]}`),

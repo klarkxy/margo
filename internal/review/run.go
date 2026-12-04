@@ -175,7 +175,15 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	var reviewers []reviewerOutcome
 	var reviewerFailures []Failure
 	var reviewerAgents []AgentReport
-	fallbackToGroups := opts.Plan != "survey" || !common.FullDiff
+	fastPath := shouldUseFastPath(opts, common)
+	if fastPath && len(groups) > 1 {
+		var items []plan.Item
+		for _, g := range groups {
+			items = append(items, g.Items...)
+		}
+		groups = []plan.Group{{Index: 1, Items: items}}
+	}
+	fallbackToGroups := opts.Plan != "survey" || !common.FullDiff || fastPath
 	if len(groups) == 0 {
 		startRecheck(nil)
 	} else if !fallbackToGroups {
@@ -198,15 +206,17 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 			result.Agents = append(result.Agents, plannerReport)
 			if err != nil {
 				result.Failures = append(result.Failures, Failure{Agent: "planner", Error: err.Error()})
-				// Survey succeeded, so launch Recheck with Survey's history before
-				// falling back to grouped review (which would otherwise call
-				// startRecheck(nil) and discard Survey's tool transcript).
-				startRecheck(surveyRes.Messages)
-				fallbackToGroups = true
-			} else {
-				startRecheck(surveyRes.Messages)
-				reviewers, reviewerFailures, reviewerAgents, err = runDirectionReviewers(ctx, opts, common, directions, surveyRes, toolset, artifacts, addUsage, progress)
+				// Survey succeeded: preserve Survey's tool transcript and cache
+				// prefix by falling back to a single default direction instead of
+				// discarding surveyRes.Messages and restarting from scratch.
+				directions = []Direction{{
+					Name:      "Full Change Review",
+					Focus:     "Review all modified files, edge cases, and interactions introduced by this change.",
+					Questions: []string{"Are there any correctness, concurrency, resource-lifecycle, or security bugs in the changed code?"},
+				}}
 			}
+			startRecheck(surveyRes.Messages)
+			reviewers, reviewerFailures, reviewerAgents, err = runDirectionReviewers(ctx, opts, common, directions, surveyRes, toolset, artifacts, addUsage, progress)
 		}
 	}
 	if fallbackToGroups && len(groups) > 0 {
@@ -462,9 +472,33 @@ func jsonFinish(schema json.RawMessage, logger agent.Logger) func(string) (json.
 // The planner picks the number of directions. One direction is a valid plan;
 // the upper bound is a safety valve against a runaway plan, not a target.
 const (
-	minDirections = 1
-	maxDirections = 12
+	minDirections        = 1
+	maxDirections        = 12
+	fastPathMaxFiles     = 3
+	fastPathMaxLines     = 120
+	fastPathMaxDiffBytes = 12000
 )
+
+func shouldUseFastPath(opts Options, common CommonPrompts) bool {
+	if opts.Plan != "survey" || !common.FullDiff || common.DiffBytes > fastPathMaxDiffBytes {
+		return false
+	}
+	if opts.Input == nil || opts.Input.Diff == nil {
+		return false
+	}
+	reviewed := opts.Input.Diff.Reviewed()
+	if len(reviewed) == 0 || len(reviewed) > fastPathMaxFiles {
+		return false
+	}
+	totalLines := 0
+	for _, file := range reviewed {
+		totalLines += file.Added + file.Deleted
+		if totalLines > fastPathMaxLines {
+			return false
+		}
+	}
+	return true
+}
 
 func directionsFinish(logger agent.Logger) func(string) (json.RawMessage, error) {
 	base := jsonFinish(directionsSchema(), logger)
@@ -539,7 +573,8 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 		Effort:          opts.Effort,
 		System:          common.System,
 		Tools:           toolset,
-		MaxTurns:        5,
+		ToolChoice:      "none",
+		MaxTurns:        1,
 		ContextWindow:   opts.ContextWindow,
 		IdleTimeout:     opts.IdleTimeout,
 		Logger:          logger,
