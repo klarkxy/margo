@@ -39,8 +39,11 @@ func TestIsAuthFailure(t *testing.T) {
 	if !IsAuthFailure("remote: Invalid username or token.") {
 		t.Fatal("expected auth failure for Invalid username or token")
 	}
-	if !IsAuthFailure("The requested URL returned error: 403") {
-		t.Fatal("expected auth failure for 403")
+	if !IsAuthFailure("The requested URL returned error: 401") {
+		t.Fatal("expected auth failure for 401")
+	}
+	if IsAuthFailure("The requested URL returned error: 403") {
+		t.Fatal("generic 403 (e.g. SAML/permission) must not invalidate token")
 	}
 	if IsAuthFailure("fatal: couldn't find remote ref refs/pull/1/head") {
 		t.Fatal("unexpected auth failure for missing ref")
@@ -117,10 +120,11 @@ func TestCachedCloneTokenGenerationGuardsABA(t *testing.T) {
 	}
 
 	var wg sync.WaitGroup
+	var inFlightGot string
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		_ = cachedCloneToken(context.Background())
+		inFlightGot = cachedCloneToken(context.Background())
 	}()
 
 	<-started
@@ -128,6 +132,9 @@ func TestCachedCloneTokenGenerationGuardsABA(t *testing.T) {
 	close(release)
 	wg.Wait()
 
+	if inFlightGot != "fresh-user-b-token" {
+		t.Fatalf("in-flight caller got %q, want fresh-user-b-token after user switch", inFlightGot)
+	}
 	if got := cachedCloneToken(context.Background()); got != "fresh-user-b-token" {
 		t.Fatalf("after user switch got %q, want fresh-user-b-token", got)
 	}

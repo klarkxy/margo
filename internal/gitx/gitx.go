@@ -88,15 +88,29 @@ func IsAuthFailure(output string) bool {
 		"could not read username",
 		"terminal prompts disabled",
 		"returned error: 401",
-		"returned error: 403",
 		"http 401",
-		"http 403",
 	} {
 		if strings.Contains(s, needle) {
 			return true
 		}
 	}
 	return false
+}
+
+// IsCachedCloneDir reports whether dir lies inside Margo's managed cached-clone
+// tree (<CacheDir>/repos), where gitx injects cached GitHub credentials.
+func IsCachedCloneDir(dir string) bool {
+	cache, err := store.CacheDir()
+	if err != nil {
+		return false
+	}
+	return isCachedCloneDir(cache, dir)
+}
+
+func isCachedCloneDir(cache, dir string) bool {
+	repos := filepath.Join(cache, "repos")
+	rel, err := filepath.Rel(repos, dir)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
 }
 
 // Command returns a git command for dir with Margo's hardening (design 4.5).
@@ -127,9 +141,7 @@ func Command(ctx context.Context, dir string, args ...string) (*exec.Cmd, error)
 // Operations in regular working copies are untouched, so interactive CLI
 // use keeps git's normal credential prompting.
 func credentialEnv(ctx context.Context, cache, dir string, needsNetwork bool) []string {
-	repos := filepath.Join(cache, "repos")
-	rel, err := filepath.Rel(repos, dir)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+	if !isCachedCloneDir(cache, dir) {
 		return nil
 	}
 	env := []string{"GIT_TERMINAL_PROMPT=0"}
@@ -228,52 +240,57 @@ func InvalidateCloneTokenCache() {
 }
 
 func cachedCloneToken(ctx context.Context) string {
-	user := cloneUser()
-	now := time.Now()
-	cloneTokenMu.Lock()
-	if cloneTokenVal != "" && cloneTokenUser == user && now.Before(cloneTokenExp) {
-		tok := cloneTokenVal
+	for attempt := 0; attempt < 3; attempt++ {
+		// Call cloneUser() outside cloneTokenMu because its cold-start path
+		// calls SetGitHubUser -> InvalidateCloneTokenCache (which locks cloneTokenMu).
+		user := cloneUser()
+		cloneTokenMu.Lock()
+		gen := cloneTokenGen
+		now := time.Now()
+		if cloneTokenVal != "" && cloneTokenUser == user && now.Before(cloneTokenExp) {
+			tok := cloneTokenVal
+			cloneTokenMu.Unlock()
+			return tok
+		}
+		f := cloneTokenInFlight
+		if f == nil || f.gen != gen || f.user != user {
+			f = &tokenFlight{gen: gen, user: user, done: make(chan struct{})}
+			cloneTokenInFlight = f
+			go func(flight *tokenFlight) {
+				resolveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+				defer cancel()
+				tok := resolveCloneToken(resolveCtx)
+				actualUser := cloneUser()
+				cloneTokenMu.Lock()
+				flight.tok = tok
+				if cloneTokenInFlight == flight {
+					cloneTokenInFlight = nil
+				}
+				if tok != "" && cloneTokenGen == flight.gen && actualUser == flight.user {
+					cloneTokenVal = tok
+					cloneTokenUser = actualUser
+					cloneTokenExp = time.Now().Add(cloneTokenTTL)
+				}
+				cloneTokenMu.Unlock()
+				close(flight.done)
+			}(f)
+		}
 		cloneTokenMu.Unlock()
-		return tok
-	}
-	gen := cloneTokenGen
-	if f := cloneTokenInFlight; f != nil && f.gen == gen && f.user == user {
-		cloneTokenMu.Unlock()
+
 		select {
 		case <-f.done:
-			return f.tok
+			curUser := cloneUser()
+			cloneTokenMu.Lock()
+			stillValid := cloneTokenGen == f.gen && curUser == f.user
+			cloneTokenMu.Unlock()
+			if stillValid {
+				return f.tok
+			}
 		case <-ctx.Done():
 			return ""
 		}
 	}
-	f := &tokenFlight{gen: gen, user: user, done: make(chan struct{})}
-	cloneTokenInFlight = f
-	cloneTokenMu.Unlock()
-
-	go func() {
-		resolveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
-		defer cancel()
-		tok := resolveCloneToken(resolveCtx)
-		cloneTokenMu.Lock()
-		f.tok = tok
-		if cloneTokenInFlight == f {
-			cloneTokenInFlight = nil
-		}
-		if tok != "" && cloneTokenGen == gen {
-			cloneTokenVal = tok
-			cloneTokenUser = user
-			cloneTokenExp = time.Now().Add(cloneTokenTTL)
-		}
-		cloneTokenMu.Unlock()
-		close(f.done)
-	}()
-
-	select {
-	case <-f.done:
-		return f.tok
-	case <-ctx.Done():
-		return ""
-	}
+	return ""
 }
 
 // resolveCloneToken mirrors the API client's token chain: with github.user

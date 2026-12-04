@@ -99,7 +99,7 @@ type PROptions struct {
 const emptyTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
 func gitRun(ctx context.Context, dir string, args ...string) (string, error) {
-	network := gitx.IsNetworkSubcommand(args)
+	canRefreshToken := gitx.IsNetworkSubcommand(args) && gitx.IsCachedCloneDir(dir)
 	for attempt := 0; attempt < 2; attempt++ {
 		cmd, err := gitx.Command(ctx, dir, args...)
 		if err != nil {
@@ -113,7 +113,7 @@ func gitRun(ctx context.Context, dir string, args ...string) (string, error) {
 			return stdout.String(), nil
 		}
 		msg := strings.TrimSpace(stderr.String())
-		if attempt == 0 && network && ctx.Err() == nil && gitx.IsAuthFailure(msg) {
+		if attempt == 0 && canRefreshToken && ctx.Err() == nil && gitx.IsAuthFailure(msg) {
 			gitx.InvalidateCloneTokenCache()
 			continue
 		}
