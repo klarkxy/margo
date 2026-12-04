@@ -30,9 +30,29 @@ import (
 var ErrNotRunning = errors.New("margo serve is not running")
 
 type Handler struct {
-	mux   *http.ServeMux
-	token string
-	addr  string
+	mux    *http.ServeMux
+	token  string
+	addr   string
+	wakeMu sync.RWMutex
+	wakeFn func()
+}
+
+// SetWake registers a non-blocking callback invoked after API mutations
+// (enqueue, retry, resume) so the service worker wakes immediately instead of
+// waiting for the next worker tick.
+func (h *Handler) SetWake(fn func()) {
+	h.wakeMu.Lock()
+	h.wakeFn = fn
+	h.wakeMu.Unlock()
+}
+
+func (h *Handler) triggerWake() {
+	h.wakeMu.RLock()
+	fn := h.wakeFn
+	h.wakeMu.RUnlock()
+	if fn != nil {
+		fn()
+	}
 }
 
 func writeJSON(w http.ResponseWriter, status int, value any) {
@@ -147,11 +167,14 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 			return
 		}
 		request, _ := json.Marshal(map[string]any{"model": body.Model, "effort": body.Effort, "plan": body.Plan, "timeout": body.Timeout, "full": body.Full})
+		// Preempt any stale running service job for this PR so manual enqueue takes over promptly.
+		_ = db.RequestCancel(owner+"/"+repo, number, store.CancelStop)
 		id, err := db.EnqueueJob(store.JobKindQueued, owner+"/"+repo, number, "", string(request))
 		if err != nil {
 			writeError(w, err)
 			return
 		}
+		h.triggerWake()
 		writeJSON(w, 200, map[string]int64{"job_id": id})
 	})
 	h.mux.HandleFunc("POST /api/jobs/{id}/retry", func(w http.ResponseWriter, r *http.Request) {
@@ -160,6 +183,7 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 			writeError(w, err)
 			return
 		}
+		h.triggerWake()
 		writeJSON(w, 200, map[string]bool{"ok": true})
 	})
 	h.mux.HandleFunc("POST /api/jobs/{id}/discard", func(w http.ResponseWriter, r *http.Request) {
@@ -692,6 +716,43 @@ type usageFile struct {
 	CacheHitRate float64   `json:"cache_hit_rate"`
 }
 
+type cachedJobUsage struct {
+	usage llm.Usage
+	ok    bool
+}
+
+var (
+	jobUsageCacheMu sync.RWMutex
+	jobUsageCache   = map[string]cachedJobUsage{}
+)
+
+func resetJobUsageCache() {
+	jobUsageCacheMu.Lock()
+	clear(jobUsageCache)
+	jobUsageCacheMu.Unlock()
+}
+
+func readJobUsageCached(logDir string, terminal bool) (llm.Usage, bool) {
+	if logDir == "" {
+		return llm.Usage{}, false
+	}
+	if terminal {
+		jobUsageCacheMu.RLock()
+		if entry, hit := jobUsageCache[logDir]; hit {
+			jobUsageCacheMu.RUnlock()
+			return entry.usage, entry.ok
+		}
+		jobUsageCacheMu.RUnlock()
+	}
+	usage, ok := readJobUsage(logDir)
+	if terminal {
+		jobUsageCacheMu.Lock()
+		jobUsageCache[logDir] = cachedJobUsage{usage: usage, ok: ok}
+		jobUsageCacheMu.Unlock()
+	}
+	return usage, ok
+}
+
 func readJobUsage(logDir string) (llm.Usage, bool) {
 	if logDir == "" {
 		return llm.Usage{}, false
@@ -748,7 +809,8 @@ func buildMetrics(jobs []store.Job, doctor []store.DoctorResult, docErr error) M
 		case store.JobStatusQueued:
 			m.QueuedJobs++
 		}
-		usage, hasUsage := readJobUsage(job.LogDir)
+		terminal := job.Status == store.JobStatusDone || job.Status == store.JobStatusError || job.Status == store.JobStatusCanceled
+		usage, hasUsage := readJobUsageCached(job.LogDir, terminal)
 		if hasUsage {
 			m.Usage.Add(usage)
 		}
