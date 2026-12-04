@@ -476,11 +476,29 @@ func (db *DB) EnqueueRestartJob(kind, repo string, number int, head, request str
 		}
 	}()
 	var existingID int64
-	err = tx.QueryRow(`SELECT id FROM jobs WHERE repo = ? AND number = ? AND kind != ? AND status = ? LIMIT 1`, repo, number, JobKindDirect, JobStatusQueued).Scan(&existingID)
+	var existingKind string
+	err = tx.QueryRow(`SELECT id, kind FROM jobs WHERE repo = ? AND number = ? AND kind != ? AND status = ? LIMIT 1`, repo, number, JobKindDirect, JobStatusQueued).Scan(&existingID, &existingKind)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return 0, false, err
 	}
 	if err == nil {
+		if kind == JobKindQueued && existingKind == JobKindWatch {
+			// Upgrade an existing watch placeholder to an explicit queued job so
+			// manual review parameters (model/full/etc.) and priority are preserved.
+			if head != "" {
+				_, err = tx.Exec(`UPDATE jobs SET kind = ?, head_sha = ?, request = ?, not_before = NULL, attempts = 0 WHERE id = ?`, JobKindQueued, head, request, existingID)
+			} else {
+				_, err = tx.Exec(`UPDATE jobs SET kind = ?, request = ?, not_before = NULL, attempts = 0 WHERE id = ?`, JobKindQueued, request, existingID)
+			}
+			if err != nil {
+				return 0, false, err
+			}
+			if err := tx.Commit(); err != nil {
+				return 0, false, err
+			}
+			committed = true
+			return existingID, true, nil
+		}
 		// A newer queued job already exists for this PR; do not overwrite it.
 		return existingID, false, nil
 	}

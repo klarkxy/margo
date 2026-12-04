@@ -281,3 +281,38 @@ func TestHeadHandledEmptyActiveHead(t *testing.T) {
 		t.Fatal("empty running direct head not handled")
 	}
 }
+
+func TestEnqueueRestartJobUpgradesWatchAndPreservesExplicit(t *testing.T) {
+	db, _ := openTestDB(t)
+
+	// 1. Existing watch placeholder (with not_before and head_sha) gets upgraded by explicit restart.
+	nb := time.Now().Add(5 * time.Minute)
+	watchID, inserted, err := db.EnqueueRestartJob(JobKindWatch, "o/r", 1, "bbb", "", &nb)
+	if err != nil || !inserted {
+		t.Fatalf("seed watch job failed: id=%d inserted=%v err=%v", watchID, inserted, err)
+	}
+	id, updated, err := db.EnqueueRestartJob(JobKindQueued, "o/r", 1, "", `{"model":"custom","full":true}`, nil)
+	if err != nil || !updated || id != watchID {
+		t.Fatalf("upgrade watch->queued failed: id=%d updated=%v err=%v (want id=%d)", id, updated, err, watchID)
+	}
+	got, err := db.GetJob(watchID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Kind != JobKindQueued || got.Request != `{"model":"custom","full":true}` || got.NotBefore != nil || got.HeadSHA != "bbb" || got.Attempts != 0 {
+		t.Fatalf("unexpected upgraded job: %+v", got)
+	}
+
+	// 2. Subsequent explicit restart does NOT overwrite a newer explicit queued job's request.
+	id2, updated2, err := db.EnqueueRestartJob(JobKindQueued, "o/r", 1, "", `{"model":"older"}`, nil)
+	if err != nil || updated2 || id2 != watchID {
+		t.Fatalf("expected existing explicit queued job to be preserved: id=%d updated=%v err=%v", id2, updated2, err)
+	}
+	got2, err := db.GetJob(watchID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got2.Request != `{"model":"custom","full":true}` {
+		t.Fatalf("explicit queued request overwritten: got %q", got2.Request)
+	}
+}
