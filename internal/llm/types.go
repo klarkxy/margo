@@ -92,11 +92,17 @@ type ToolDef struct {
 	Schema      json.RawMessage `json:"schema"`
 }
 
+const (
+	ToolChoiceAuto = ""
+	ToolChoiceNone = "none"
+)
+
 type Request struct {
 	Model       string
 	System      string
 	Messages    []Message
 	Tools       []ToolDef
+	ToolChoice  string
 	Effort      string
 	MaxTokens   int
 	IdleTimeout time.Duration

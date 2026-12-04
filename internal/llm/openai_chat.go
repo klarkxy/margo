@@ -31,6 +31,9 @@ func openAIChatPayload(req Request) map[string]any {
 			})
 		}
 		payload["tools"] = tools
+		if req.ToolChoice == ToolChoiceNone {
+			payload["tool_choice"] = "none"
+		}
 	}
 	if req.Effort != "" {
 		payload["reasoning_effort"] = req.Effort

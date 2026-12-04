@@ -47,6 +47,9 @@ func anthropicPayload(req Request) map[string]any {
 			tools = append(tools, map[string]any{"name": t.Name, "description": t.Description, "input_schema": schema})
 		}
 		payload["tools"] = tools
+		if req.ToolChoice == ToolChoiceNone {
+			payload["tool_choice"] = map[string]any{"type": "none"}
+		}
 	}
 	if budget := effortBudget(req.Effort); budget > 0 {
 		payload["thinking"] = map[string]any{"type": "enabled", "budget_tokens": budget}
