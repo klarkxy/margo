@@ -19,7 +19,7 @@ Margo 是项目的角色，名字即取自她。角色只用于品牌与界面�
 
 - 整仓审计（无 diff 的 full 模式）。它的切分、定位和提示词与 diff 审查完全不同，以后作为独立功能另行设计。
 - GitHub webhook、对外服务的网关模式。`margo serve` 只监听本机回环地址，供本机的 CLI 与托盘使用；服务端审查直接在 GitHub Actions 里运行同一个 CLI。
-- 让 agent 修改代码、执行 bash 或运行测试。唯一的例外是 6.3 的 `run_script`：模型写的 Starlark 脚本只能调用同一组只读工具，没有文件、网络、进程、时钟和随机源。
+- 让 agent 修改代码、执行 bash 或运行测试。
 - 批准（APPROVE）或请求修改（REQUEST_CHANGES）。发布的 review 一律是 `COMMENT`。
 - 跨机器协调：不同机器（可能是不同的人）各自部署的 Margo 各自处理，不互相去重。
 - 暂不考虑：Docker 部署、团队审查请求（`requested_teams`）、以 GitHub App 身份发布。目前只面向个人使用；可以用 `github.user` 指定一个普通 bot 用户账号发布。
@@ -51,7 +51,6 @@ internal/plan/      把改动切成审查组
 internal/llm/       多协议流式客户端、doctor 检测与 magpie 自动发现
 internal/agent/     极简 agent 循环
 internal/tools/     只读工具
-internal/ptc/       Starlark 脚本工具（run_script），只触达只读工具
 internal/review/    流水线编排
 internal/finding/   Finding 类型、指纹、合并
 internal/sink/      终端、JSON、Markdown 输出
@@ -67,7 +66,7 @@ eval/cases/         评测用例
 
 两个可执行文件按是否有 GUI 划分：`margo` 是 console 子系统，agent 能拿到 stdout 和退出码，也能在 CI 和无界面环境运行；`margo-tray` 用 `-H windowsgui` 构建，开机启动时不弹出控制台窗口，MyGo 及其依赖只进入这个可执行文件。`margo-tray` 还包含隐藏的 `margo-tray serve` 子命令，因此可以单文件分发；托盘 UI 仍只通过本机 API 与服务通信，服务在独立进程中运行。两者不拆成独立模块，避免把 `internal/` 下的包变成公开 API。
 
-依赖：git 和 GitHub 操作分别调用本机 `git` 与 HTTP API。合适的成熟第三方库直接使用，不重复实现；许可证须为 MIT、BSD、Apache-2.0 等宽松许可证，不使用 GPL 系，以保持与 Apache-2.0 兼容；固定的版本至少发布满 7 天。已使用的依赖：`github.com/kaptinlin/jsonrepair`（7.6 的 JSON 修复）。第三阶段加入 `modernc.org/sqlite`（BSD-3，纯 Go，无 cgo）和 `github.com/gofrs/flock`（BSD-3，服务单实例锁）；第四阶段 `margo-tray` 加入 `github.com/egoist/mygo`（MIT）；`run_script` 的 Starlark 运行时用 `go.starlark.net`（BSD-3）。Windows 资源使用 `github.com/tc-hib/go-winres` v0.3.3（0BSD）；它只是构建期工具，用 `go run ...@v0.3.3` 调用，不进入 `go.mod`。
+依赖：git 和 GitHub 操作分别调用本机 `git` 与 HTTP API。合适的成熟第三方库直接使用，不重复实现；许可证须为 MIT、BSD、Apache-2.0 等宽松许可证，不使用 GPL 系，以保持与 Apache-2.0 兼容；固定的版本至少发布满 7 天。已使用的依赖：`github.com/kaptinlin/jsonrepair`（7.6 的 JSON 修复）。第三阶段加入 `modernc.org/sqlite`（BSD-3，纯 Go，无 cgo）和 `github.com/gofrs/flock`（BSD-3，服务单实例锁）；第四阶段 `margo-tray` 加入 `github.com/egoist/mygo`（MIT）。Windows 资源使用 `github.com/tc-hib/go-winres` v0.3.3（0BSD）；它只是构建期工具，用 `go run ...@v0.3.3` 调用，不进入 `go.mod`。
 
 ## 3. 核心数据
 
@@ -294,18 +293,17 @@ func Run(ctx context.Context, c *llm.Client, cfg RunConfig, user string) (json.R
 
 所有路径都相对于 RepoDir：先 `Clean`，拒绝 `..`，解析符号链接后再次确认仍在根目录内；仓库内的绝对路径转成相对路径，仓库外的绝对路径拒绝。拒绝读取 `.git/`、`.env*`，以及常见的密钥与凭据文件。没有网络工具，没有 bash。
 
-参数尽量修复而不是报错：`start_line` 小于 1 取 1，`end_line` 小于 `start_line` 时交换、为负数时取 `start_line`，`max_results`、`context`、`offset` 越界时取边界，未知 `mode` 回落到 `content`，仓库内的绝对路径转成相对路径；发生修复时在输出首行用 `[adjusted: …]` 说明，并且不把原始绝对路径写进输出。路径越出仓库根目录仍然拒绝。所有工具的输出必须确定：同样的参数得到逐字节相同的结果，排序和截断都固定。
+参数尽量修复而不是报错：`start_line` 小于 1 取 1，`end_line` 小于 `start_line` 时交换、为负数时取 `start_line`，`max_results` 小于 1 取默认值（100）、超过上限取上限（500），`context` 超出 0–10 取边界，`offset` 小于 0 取 0，`git_log` 的 `max` 小于 1 取默认值（20），未知 `mode` 回落到 `content`，仓库内的绝对路径转成相对路径；发生修复时在输出首行用 `[adjusted: …]` 说明，并且不把原始绝对路径写进输出。路径越出仓库根目录仍然拒绝。所有工具的输出必须确定：同样的参数得到逐字节相同的结果，排序和截断都固定。
 
 | 工具 | 说明 |
 |---|---|
-| `read_file(path, start_line?, end_line?)` | 返回带行号的内容，首行说明路径与实际显示的区间（`path (lines A-B of N)`），默认最多 2000 行，被截断时末尾给出续读的 `start_line`，单行超过 2000 字符会截断。被 gitignore 的 `node_modules/`、`vendor/` 等依赖目录在临时 worktree 里不存在，此时改从 MainDir 读取，并在输出中注明来源 |
-| `read_base_file(path, start_line?, end_line?)` | 读 base 一侧的版本（`git show <base>:<path>`），用于对比改动前的行为，输出格式同上 |
-| `grep(pattern, glob?, max_results?, context?, ignore_case?, mode?, offset?)` | `git grep -n -E`；未提交模式加 `--untracked`。`context` 取匹配行前后若干行（0–10），`ignore_case` 忽略大小写，`mode` 为 `content`（默认）、`files` 或 `count`，`offset` 配合 `max_results` 分页。首行报告总数与本页范围，被截断时给出下一页的 `offset`。结果按（路径、行号）排序 |
+| `read_file(path, start_line?, end_line?)` | 返回带行号的内容，首行说明路径与实际显示的区间（`path (lines A-B of N)`）；未指定 `end_line`（或为 0）时从 `start_line` 起最多返回 2000 行，被截断时末尾给出续读的 `start_line`，单行超过 2000 字符会截断。被 gitignore 的 `node_modules/`、`vendor/` 等依赖目录在临时 worktree 里不存在，此时改从 MainDir 读取，并在输出中注明来源 |
+| `read_base_file(path, start_line?, end_line?)` | 读 base 一侧的版本（`git show <base>:<path>`），用于对比改动前的行为，输出与截断规则同上 |
+| `grep(pattern, glob?, max_results?, context?, ignore_case?, mode?, offset?)` | `git grep -n -E`；未提交模式加 `--untracked`，同样跳过被拒绝读取的敏感路径。`context` 取匹配行前后若干行（0–10），`ignore_case` 忽略大小写，`mode` 为 `content`（默认）、`files` 或 `count`，`offset` 配合 `max_results` 分页。首行报告总数与本页范围，被截断时给出下一页的 `offset`。结果按（路径、行号）排序 |
 | `find_files(glob)` | `git ls-files --cached --others --exclude-standard -- ':(glob)<pattern>'` |
 | `git_log(path, max?)` | `git log --oneline -n <max> -- <path>` |
 | `blame(path, start_line, end_line)` | `git blame -L`，仅限 head 一侧 |
 | `file_stats(path, start_line?, end_line?)` | 报告文件的行数、字符数、字节数与最长行；给了行范围时再逐行给出字符数。用来替代用正则数字符 |
-| `run_script(code, description?)` | 在一次模型轮次内执行模型写的 Starlark 脚本：每个只读工具是一个接受单个 dict 的函数，脚本用 `emit(text)` 交回结果。没有文件、网络、进程、时钟和随机源，不能 `load`，只预声明 `json`；循环只有 `for`。上限为内层调用 100 次、单次内层输出 4000 字符、结果 5000 字符（低于 agent 对工具结果的 20000 字节上限，多字节文本不会被再截一次）、30 秒、100 万步，超限和脚本错误都以结果文本交回，不算工具错误。脚本内层的工具实例按 4000 字符排版，区间说明和续读提示由工具自己产生，PTC 不再从中间截断；内层参数在调用前按工具的 JSON schema 校验类型。格式化或编码一个值之前先检查嵌套深度（64 层）与自引用，深度超限或成环同样以结果文本交回，避免 Starlark 自身的递归把 Go 栈打满。内层调用逐条写进 agent 日志（`script_call`），整段脚本记一条 `script` |
 
 ## 7. 流水线
 
