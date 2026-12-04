@@ -1,12 +1,15 @@
 package source
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -507,13 +510,55 @@ func loadRules(ctx context.Context, dir, base string) ([]RuleFile, error) {
 		}
 	}
 	sort.Strings(paths)
+	if len(paths) == 0 {
+		return nil, nil
+	}
+	return batchReadBlobs(ctx, dir, base, paths), nil
+}
+
+func batchReadBlobs(ctx context.Context, dir, rev string, paths []string) []RuleFile {
+	cmd, err := gitx.Command(ctx, dir, "cat-file", "--batch")
+	if err != nil {
+		return nil
+	}
+	var stdin bytes.Buffer
+	for _, p := range paths {
+		stdin.WriteString(rev)
+		stdin.WriteByte(':')
+		stdin.WriteString(p)
+		stdin.WriteByte('\n')
+	}
+	cmd.Stdin = &stdin
+	var stdout bytes.Buffer
+	cmd.Stdout = &stdout
+	if err := cmd.Run(); err != nil {
+		return nil
+	}
+	r := bufio.NewReader(&stdout)
 	rules := make([]RuleFile, 0, len(paths))
 	for _, p := range paths {
-		content, err := gitRun(ctx, dir, "show", base+":"+p)
+		header, err := r.ReadString('\n')
 		if err != nil {
+			break
+		}
+		header = strings.TrimRight(header, "\r\n")
+		fields := strings.Fields(header)
+		if len(fields) < 3 || fields[1] == "missing" {
 			continue
 		}
-		rules = append(rules, RuleFile{Path: p, Content: content})
+		size, err := strconv.Atoi(fields[2])
+		if err != nil || size < 0 {
+			break
+		}
+		buf := make([]byte, size)
+		if _, err := io.ReadFull(r, buf); err != nil {
+			break
+		}
+		// Consume trailing LF after object payload.
+		_, _ = r.ReadByte()
+		if fields[1] == "blob" {
+			rules = append(rules, RuleFile{Path: p, Content: string(buf)})
+		}
 	}
-	return rules, nil
+	return rules
 }
