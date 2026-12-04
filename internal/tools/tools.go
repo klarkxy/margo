@@ -13,6 +13,7 @@ type Env struct {
 	Base      string
 	Worktree  bool
 	OutputCap int
+	cache     *fileReadCache
 }
 
 // cap is the size limit of one tool result.
@@ -42,6 +43,9 @@ func (t simpleTool) Call(ctx context.Context, args json.RawMessage) (string, err
 func All(env Env) []agent.Tool {
 	if env.OutputCap == 0 {
 		env.OutputCap = 20000
+	}
+	if env.cache == nil {
+		env.cache = newFileReadCache()
 	}
 	return []agent.Tool{
 		simpleTool{"read_file", "Read a file from the head version of the repository. The first line names the path and the window that is shown, the body keeps numbered lines. Optional start_line and end_line select a range: a range without start_line starts at line 1, and without end_line (or with end_line=0) returns at most 2000 lines starting at start_line. Lines longer than 2000 characters are cut.", rangeSchema(), env.readFile},

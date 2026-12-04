@@ -241,13 +241,18 @@ func (env Env) readBaseFile(ctx context.Context, raw json.RawMessage) (string, e
 	if env.Base == "" {
 		return "", fmt.Errorf("no base version is available")
 	}
-	out, err := env.git(ctx, env.RepoDir, "show", env.Base+":"+rel)
-	if err != nil {
-		var ge *gitError
-		if errors.As(err, &ge) {
-			return "", fmt.Errorf("read base %s: %s", rel, ge.Output)
+	out, ok := env.cache.getBase(rel)
+	if !ok {
+		var err error
+		out, err = env.git(ctx, env.RepoDir, "show", env.Base+":"+rel)
+		if err != nil {
+			var ge *gitError
+			if errors.As(err, &ge) {
+				return "", fmt.Errorf("read base %s: %s", rel, ge.Output)
+			}
+			return "", err
 		}
-		return "", err
+		env.cache.putBase(rel, out)
 	}
 	lines := splitLines(out)
 	total := len(lines)
@@ -263,6 +268,9 @@ func (env Env) readBaseFile(ctx context.Context, raw json.RawMessage) (string, e
 // readHeadFile reads a file of the head version. It reports whether the
 // content came from the main working tree.
 func (env Env) readHeadFile(rel string) (string, bool, error) {
+	if cached, ok := env.cache.getHead(rel); ok {
+		return cached.content, cached.fromMain, nil
+	}
 	_, path, err := env.secureJoin(env.RepoDir, rel)
 	if err != nil {
 		return "", false, err
@@ -279,7 +287,9 @@ func (env Env) readHeadFile(rel string) (string, bool, error) {
 	if err != nil {
 		return "", false, fmt.Errorf("read %s: %s", rel, env.sanitize(err.Error()))
 	}
-	return string(data), fromMain, nil
+	content := string(data)
+	env.cache.putHead(rel, cachedHeadFile{content: content, fromMain: fromMain})
+	return content, fromMain, nil
 }
 
 // fileStats reports the size of a file. It exists so that the model never has

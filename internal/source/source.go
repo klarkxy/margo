@@ -1,12 +1,15 @@
 package source
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -507,13 +510,86 @@ func loadRules(ctx context.Context, dir, base string) ([]RuleFile, error) {
 		}
 	}
 	sort.Strings(paths)
-	rules := make([]RuleFile, 0, len(paths))
-	for _, p := range paths {
-		content, err := gitRun(ctx, dir, "show", base+":"+p)
-		if err != nil {
+	if len(paths) == 0 {
+		return nil, nil
+	}
+	rules, consumed, err := batchReadBlobs(ctx, dir, base, paths)
+	if err == nil {
+		return rules, nil
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	// Preserve any complete records already parsed from cat-file stdout and fall
+	// back to per-file git show for the remaining paths so a single bad object
+	// cannot wipe out other repository rules.
+	for _, p := range paths[consumed:] {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		body, showErr := gitRun(ctx, dir, "show", base+":"+p)
+		if showErr != nil {
 			continue
 		}
-		rules = append(rules, RuleFile{Path: p, Content: content})
+		rules = append(rules, RuleFile{Path: p, Content: body})
 	}
 	return rules, nil
+}
+
+func batchReadBlobs(ctx context.Context, dir, rev string, paths []string) ([]RuleFile, int, error) {
+	cmd, err := gitx.Command(ctx, dir, "cat-file", "--batch")
+	if err != nil {
+		return nil, 0, err
+	}
+	var stdin bytes.Buffer
+	for _, p := range paths {
+		stdin.WriteString(rev)
+		stdin.WriteByte(':')
+		stdin.WriteString(p)
+		stdin.WriteByte('\n')
+	}
+	cmd.Stdin = &stdin
+	var stdout bytes.Buffer
+	cmd.Stdout = &stdout
+	runErr := cmd.Run()
+	rules, consumed, parseErr := parseBatchBlobs(&stdout, paths)
+	if runErr != nil {
+		return rules, consumed, runErr
+	}
+	return rules, consumed, parseErr
+}
+
+func parseBatchBlobs(rd io.Reader, paths []string) ([]RuleFile, int, error) {
+	r := bufio.NewReader(rd)
+	rules := make([]RuleFile, 0, len(paths))
+	for i, p := range paths {
+		header, err := r.ReadString('\n')
+		if err != nil {
+			return rules, i, fmt.Errorf("cat-file header for %s: %w", p, err)
+		}
+		header = strings.TrimRight(header, "\r\n")
+		if strings.HasSuffix(header, " missing") || strings.HasSuffix(header, " ambiguous") {
+			continue
+		}
+		fields := strings.Fields(header)
+		if len(fields) != 3 {
+			return rules, i, fmt.Errorf("unexpected cat-file header %q for %s", header, p)
+		}
+		size, err := strconv.Atoi(fields[2])
+		if err != nil || size < 0 {
+			return rules, i, fmt.Errorf("invalid cat-file size %q for %s", fields[2], p)
+		}
+		buf := make([]byte, size)
+		if _, err := io.ReadFull(r, buf); err != nil {
+			return rules, i, fmt.Errorf("short cat-file payload for %s: %w", p, err)
+		}
+		// Consume trailing LF after object payload.
+		if b, err := r.ReadByte(); err != nil || b != '\n' {
+			return rules, i, fmt.Errorf("missing cat-file trailing newline for %s", p)
+		}
+		if fields[1] == "blob" {
+			rules = append(rules, RuleFile{Path: p, Content: string(buf)})
+		}
+	}
+	return rules, len(paths), nil
 }
