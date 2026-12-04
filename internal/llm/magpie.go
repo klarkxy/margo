@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -26,6 +27,44 @@ func magpieSettingsPath() string {
 	return filepath.Join(home, ".config", "magpie", "settings.json")
 }
 
+var magpieCacheTTL = 5 * time.Minute
+
+type magpieModelsCacheKey struct {
+	baseURL string
+	apiKey  string
+}
+
+type magpieModelsCacheEntry struct {
+	models  []MagpieModel
+	expires time.Time
+}
+
+type magpieModelsCall struct {
+	done   chan struct{}
+	models []MagpieModel
+	err    error
+}
+
+type magpieDetectCacheEntry struct {
+	provider Provider
+	expires  time.Time
+}
+
+var (
+	magpieCacheMu   sync.Mutex
+	magpieModelsMap = map[magpieModelsCacheKey]magpieModelsCacheEntry{}
+	magpieModelsFly = map[magpieModelsCacheKey]*magpieModelsCall{}
+	magpieDetectMap = map[string]magpieDetectCacheEntry{}
+)
+
+// ResetMagpieCache clears in-process Magpie detection and model-list caches.
+func ResetMagpieCache() {
+	magpieCacheMu.Lock()
+	clear(magpieModelsMap)
+	clear(magpieDetectMap)
+	magpieCacheMu.Unlock()
+}
+
 func DetectMagpie(ctx context.Context) (Provider, bool) {
 	port := 3425
 	if path := magpieSettingsPath(); path != "" {
@@ -39,6 +78,14 @@ func DetectMagpie(ctx context.Context) (Provider, bool) {
 		}
 	}
 	base := fmt.Sprintf("http://127.0.0.1:%d", port)
+	now := time.Now()
+	magpieCacheMu.Lock()
+	if entry, ok := magpieDetectMap[base]; ok && now.Before(entry.expires) {
+		magpieCacheMu.Unlock()
+		return entry.provider, true
+	}
+	magpieCacheMu.Unlock()
+
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/hello", nil)
@@ -46,7 +93,7 @@ func DetectMagpie(ctx context.Context) (Provider, bool) {
 		return Provider{}, false
 	}
 	req.Header.Set("User-Agent", "Margo/"+Version)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := defaultHTTPClient.Do(req)
 	if err != nil {
 		return Provider{}, false
 	}
@@ -57,10 +104,14 @@ func DetectMagpie(ctx context.Context) (Provider, bool) {
 	var hello struct {
 		Name string `json:"name"`
 	}
-	if json.NewDecoder(resp.Body).Decode(&hello); err != nil || hello.Name != "magpie" {
+	if err := json.NewDecoder(resp.Body).Decode(&hello); err != nil || hello.Name != "magpie" {
 		return Provider{}, false
 	}
-	return Provider{Name: "magpie", BaseURL: base, APIKey: "magpie-margo"}, true
+	p := Provider{Name: "magpie", BaseURL: base, APIKey: "magpie-margo"}
+	magpieCacheMu.Lock()
+	magpieDetectMap[base] = magpieDetectCacheEntry{provider: p, expires: time.Now().Add(magpieCacheTTL)}
+	magpieCacheMu.Unlock()
+	return p, true
 }
 
 type MagpieModel struct {
@@ -72,7 +123,69 @@ type MagpieModel struct {
 
 var listModelsRetryBackoff = time.Second
 
+func cloneMagpieModels(src []MagpieModel) []MagpieModel {
+	out := make([]MagpieModel, len(src))
+	for i, m := range src {
+		m.NativeEndpoints = append([]string(nil), m.NativeEndpoints...)
+		out[i] = m
+	}
+	return out
+}
+
 func ListMagpieModels(ctx context.Context, provider Provider) ([]MagpieModel, error) {
+	return listMagpieModels(ctx, provider, false)
+}
+
+func listMagpieModels(ctx context.Context, provider Provider, forceRefresh bool) ([]MagpieModel, error) {
+	key := magpieModelsCacheKey{
+		baseURL: strings.TrimRight(provider.BaseURL, "/"),
+		apiKey:  apiKey(provider),
+	}
+	now := time.Now()
+	magpieCacheMu.Lock()
+	if !forceRefresh {
+		if entry, ok := magpieModelsMap[key]; ok && now.Before(entry.expires) {
+			models := cloneMagpieModels(entry.models)
+			magpieCacheMu.Unlock()
+			return models, nil
+		}
+	}
+	if call, ok := magpieModelsFly[key]; ok {
+		magpieCacheMu.Unlock()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-call.done:
+			if call.err != nil {
+				return nil, call.err
+			}
+			return cloneMagpieModels(call.models), nil
+		}
+	}
+	call := &magpieModelsCall{done: make(chan struct{})}
+	magpieModelsFly[key] = call
+	magpieCacheMu.Unlock()
+
+	models, err := fetchMagpieModelsWithRetry(ctx, provider)
+	magpieCacheMu.Lock()
+	delete(magpieModelsFly, key)
+	if err == nil {
+		magpieModelsMap[key] = magpieModelsCacheEntry{
+			models:  cloneMagpieModels(models),
+			expires: time.Now().Add(magpieCacheTTL),
+		}
+	}
+	call.models = models
+	call.err = err
+	close(call.done)
+	magpieCacheMu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return cloneMagpieModels(models), nil
+}
+
+func fetchMagpieModelsWithRetry(ctx context.Context, provider Provider) ([]MagpieModel, error) {
 	var lastErr error
 	for attempt := 0; attempt < 2; attempt++ {
 		if attempt > 0 {
@@ -143,7 +256,7 @@ func listMagpieModelsOnce(ctx context.Context, provider Provider) ([]MagpieModel
 	if key := apiKey(provider); key != "" {
 		req.Header.Set("Authorization", "Bearer "+key)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := defaultHTTPClient.Do(req)
 	if err != nil {
 		if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
 			return nil, listModelsTimeoutError{timeout}

@@ -42,9 +42,7 @@ func anthropicPayload(req Request) map[string]any {
 	if len(req.Tools) > 0 {
 		tools := make([]any, 0, len(req.Tools))
 		for _, t := range req.Tools {
-			var schema any
-			_ = json.Unmarshal(t.Schema, &schema)
-			tools = append(tools, map[string]any{"name": t.Name, "description": t.Description, "input_schema": schema})
+			tools = append(tools, map[string]any{"name": t.Name, "description": t.Description, "input_schema": rawSchema(t.Schema)})
 		}
 		payload["tools"] = tools
 	}
@@ -57,9 +55,15 @@ func anthropicPayload(req Request) map[string]any {
 	return payload
 }
 
+// Anthropic allows at most 4 cache_control breakpoints per request.
+// The system prompt consumes 1 breakpoint, leaving 3 for messages
+// (up to 2 explicit prefix/history breakpoints + 1 rolling tail breakpoint).
+const maxAnthropicMessageBreakpoints = 3
+
 func anthropicMessages(messages []Message) []any {
 	out := make([]any, 0, len(messages))
-	var lastBlock map[string]any
+	var lastCacheable map[string]any
+	var explicitCached []map[string]any
 	for _, m := range messages {
 		blocks := make([]any, 0, len(m.Parts))
 		for _, p := range m.Parts {
@@ -70,10 +74,10 @@ func anthropicMessages(messages []Message) []any {
 				}
 				b := map[string]any{"type": "text", "text": p.Text}
 				if p.Cache {
-					b["cache_control"] = map[string]any{"type": "ephemeral"}
+					explicitCached = append(explicitCached, b)
 				}
 				blocks = append(blocks, b)
-				lastBlock = b
+				lastCacheable = b
 			case PartToolUse:
 				if p.ToolUse == nil {
 					continue
@@ -86,8 +90,11 @@ func anthropicMessages(messages []Message) []any {
 					}
 				}
 				b := map[string]any{"type": "tool_use", "id": p.ToolUse.ID, "name": p.ToolUse.Name, "input": input}
+				if p.Cache {
+					explicitCached = append(explicitCached, b)
+				}
 				blocks = append(blocks, b)
-				lastBlock = b
+				lastCacheable = b
 			case PartToolResult:
 				if p.ToolResult == nil {
 					continue
@@ -96,8 +103,11 @@ func anthropicMessages(messages []Message) []any {
 				if p.ToolResult.IsError {
 					b["is_error"] = true
 				}
+				if p.Cache {
+					explicitCached = append(explicitCached, b)
+				}
 				blocks = append(blocks, b)
-				lastBlock = b
+				lastCacheable = b
 			case PartReasoning:
 				if p.Reasoning == nil || (p.Reasoning.Protocol != "" && p.Reasoning.Protocol != ProtocolAnthropic) {
 					continue
@@ -109,7 +119,6 @@ func anthropicMessages(messages []Message) []any {
 					b = map[string]any{"type": "thinking", "thinking": p.Reasoning.Text, "signature": p.Reasoning.Signature}
 				}
 				blocks = append(blocks, b)
-				lastBlock = b
 			}
 		}
 		if len(blocks) == 0 {
@@ -117,8 +126,19 @@ func anthropicMessages(messages []Message) []any {
 		}
 		out = append(out, map[string]any{"role": m.Role, "content": blocks})
 	}
-	if lastBlock != nil {
-		lastBlock["cache_control"] = map[string]any{"type": "ephemeral"}
+	// Reserve 1 message slot for lastCacheable; keep up to 2 most recent explicit breakpoints.
+	limit := maxAnthropicMessageBreakpoints
+	if lastCacheable != nil {
+		limit--
+	}
+	if len(explicitCached) > limit {
+		explicitCached = explicitCached[len(explicitCached)-limit:]
+	}
+	for _, b := range explicitCached {
+		b["cache_control"] = map[string]any{"type": "ephemeral"}
+	}
+	if lastCacheable != nil {
+		lastCacheable["cache_control"] = map[string]any{"type": "ephemeral"}
 	}
 	return out
 }

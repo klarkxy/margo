@@ -52,13 +52,28 @@ func ClientForModel(ctx context.Context, cfg store.Config, model string) (*Resol
 			}
 			warnings = append(warnings, fmt.Sprintf("magpie model list unavailable: %v; context window unknown", err))
 		} else {
+			found := false
 			for _, item := range models {
 				if item.ID == modelID {
 					if protocol == "" {
 						protocol = nativeProtocol(modelID, item.NativeEndpoints)
 					}
 					contextWindow = item.ContextWindow
+					found = true
 					break
+				}
+			}
+			if !found {
+				if fresh, ferr := listMagpieModels(ctx, provider, true); ferr == nil {
+					for _, item := range fresh {
+						if item.ID == modelID {
+							if protocol == "" {
+								protocol = nativeProtocol(modelID, item.NativeEndpoints)
+							}
+							contextWindow = item.ContextWindow
+							break
+						}
+					}
 				}
 			}
 		}

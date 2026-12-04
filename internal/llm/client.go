@@ -34,11 +34,40 @@ type Client struct {
 	IdleTimeout time.Duration
 }
 
+var defaultHTTPTransport = newSharedTransport()
+
+var defaultHTTPClient = &http.Client{Transport: defaultHTTPTransport}
+
+func newSharedTransport() *http.Transport {
+	base, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		return &http.Transport{
+			MaxIdleConns:        64,
+			MaxIdleConnsPerHost: 32,
+			IdleConnTimeout:     90 * time.Second,
+			ForceAttemptHTTP2:   true,
+		}
+	}
+	tr := base.Clone()
+	tr.MaxIdleConns = 64
+	tr.MaxIdleConnsPerHost = 32
+	tr.IdleConnTimeout = 90 * time.Second
+	return tr
+}
+
+func rawSchema(schema json.RawMessage) json.RawMessage {
+	trimmed := bytes.TrimSpace(schema)
+	if len(trimmed) == 0 {
+		return json.RawMessage("{}")
+	}
+	return trimmed
+}
+
 func (c *Client) httpClient() *http.Client {
 	if c.HTTPClient != nil {
 		return c.HTTPClient
 	}
-	return http.DefaultClient
+	return defaultHTTPClient
 }
 
 func (c *Client) idleTimeout(d time.Duration) time.Duration {
