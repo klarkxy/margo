@@ -277,6 +277,13 @@ func (s *Service) pollRepo(ctx context.Context, cfg store.Config, settings store
 				headSeen = *stored.HeadSeenAt
 			}
 		}
+		tracked := matchWho(settings.Who, me, ghPull) || (exists && stored.Tracked)
+		eligible := tracked && !ghPull.Draft && authorAllowed(settings.Authors, ghPull.AuthorAssociation)
+		updatedAt := ghPull.UpdatedAt
+		pull := store.Pull{Repo: repo, Number: ghPull.Number, Title: ghPull.Title, Author: ghPull.Author, AuthorAssociation: ghPull.AuthorAssociation, HTMLURL: ghPull.HTMLURL, HeadSHA: ghPull.HeadSHA, HeadSeenAt: &headSeen, Draft: ghPull.Draft, Tracked: tracked, Eligible: eligible, State: "open", UpdatedAt: &updatedAt}
+		if err := s.db.UpsertPull(pull); err != nil {
+			return err
+		}
 		if exists && headChanged {
 			_ = s.db.UpdateQueuedHead(repo, ghPull.Number, ghPull.HeadSHA)
 			_ = s.db.SetQueuedNotBefore(repo, ghPull.Number, now.Add(settings.Debounce))
@@ -285,13 +292,6 @@ func (s *Service) pollRepo(ctx context.Context, cfg store.Config, settings store
 			for _, job := range s.db.ErrorJobs(repo, ghPull.Number) {
 				_ = s.db.DiscardJob(job.ID)
 			}
-		}
-		tracked := matchWho(settings.Who, me, ghPull) || (exists && stored.Tracked)
-		eligible := tracked && !ghPull.Draft && authorAllowed(settings.Authors, ghPull.AuthorAssociation)
-		updatedAt := ghPull.UpdatedAt
-		pull := store.Pull{Repo: repo, Number: ghPull.Number, Title: ghPull.Title, Author: ghPull.Author, AuthorAssociation: ghPull.AuthorAssociation, HTMLURL: ghPull.HTMLURL, HeadSHA: ghPull.HeadSHA, HeadSeenAt: &headSeen, Draft: ghPull.Draft, Tracked: tracked, Eligible: eligible, State: "open", UpdatedAt: &updatedAt}
-		if err := s.db.UpsertPull(pull); err != nil {
-			return err
 		}
 		if eligible && now.Sub(headSeen) >= settings.Debounce && !s.db.HasDraftForHead(owner, repoName, ghPull.Number, ghPull.HeadSHA) && !s.db.HeadHandled(repo, ghPull.Number, ghPull.HeadSHA) {
 			if _, err := s.db.EnqueueJob(store.JobKindWatch, repo, ghPull.Number, ghPull.HeadSHA, ""); err == nil {
@@ -665,10 +665,14 @@ func (s *Service) startJob(parent context.Context, cfg store.Config, settings st
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
+		wakeAfterExit := false
 		defer func() {
 			s.mu.Lock()
 			delete(s.running, job.ID)
 			s.mu.Unlock()
+			if wakeAfterExit {
+				s.Wake()
+			}
 			s.cleanupLogs(settings.KeepDays)
 		}()
 		stopHeartbeat := make(chan struct{})
@@ -733,14 +737,14 @@ func (s *Service) startJob(parent context.Context, cfg store.Config, settings st
 			_ = s.db.FinishJob(job.ID, store.JobStatusCanceled, err.Error())
 			if job.Kind == store.JobKindQueued {
 				_, _ = s.db.EnqueueJob(store.JobKindQueued, job.Repo, job.Number, "", job.Request)
-				s.Wake()
+				wakeAfterExit = true
 			} else if job.Kind == store.JobKindWatch {
 				if pull, perr := s.db.GetPull(job.Repo, job.Number); perr == nil && pull.State == "open" && pull.Eligible && pull.HeadSHA != "" {
 					if _, eerr := s.db.EnqueueJob(store.JobKindWatch, job.Repo, job.Number, pull.HeadSHA, ""); eerr == nil {
 						if pull.HeadSeenAt != nil && settings.Debounce > 0 {
 							_ = s.db.SetQueuedNotBefore(job.Repo, job.Number, pull.HeadSeenAt.Add(settings.Debounce))
 						}
-						s.Wake()
+						wakeAfterExit = true
 					}
 				}
 			}
@@ -748,6 +752,7 @@ func (s *Service) startJob(parent context.Context, cfg store.Config, settings st
 		}
 		if cancelReason == store.CancelStop {
 			_ = s.db.FinishJob(job.ID, store.JobStatusCanceled, err.Error())
+			wakeAfterExit = true
 			return
 		}
 		if errors.Is(err, context.Canceled) && parent.Err() != nil {

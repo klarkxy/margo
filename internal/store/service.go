@@ -450,7 +450,8 @@ func (db *DB) ErrorJobs(repo string, number int) []Job {
 }
 
 func (db *DB) SetQueuedNotBefore(repo string, number int, notBefore time.Time) error {
-	_, err := db.sql.Exec(`UPDATE jobs SET not_before = ? WHERE repo = ? AND number = ? AND kind = ? AND status = ?`, notBefore.UnixMilli(), strings.ToLower(repo), number, JobKindWatch, JobStatusQueued)
+	ms := notBefore.UnixMilli()
+	_, err := db.sql.Exec(`UPDATE jobs SET not_before = ? WHERE repo = ? AND number = ? AND kind = ? AND status = ? AND (not_before IS NULL OR not_before < ?)`, ms, strings.ToLower(repo), number, JobKindWatch, JobStatusQueued, ms)
 	return err
 }
 
