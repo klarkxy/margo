@@ -360,7 +360,21 @@ func (m *Model) tickerBar(c *ui.Context, status api.Status, jobs []store.Job, dr
 				errMsg = firstLine(lastErr.Error())
 			}
 			if errMsg != "" {
-				dohnaSticker(c, errMsg, dohnaCoral, dohnaPureWhite, 0)
+				ui.Row(c).
+					Shrink(1).
+					MinWidth(0).
+					PaddingX(8).
+					PaddingY(2).
+					Background(dohnaCoral).
+					Children(func() {
+						ui.Text(c, errMsg).
+							FontSize(11).
+							Bold().
+							TextColor(dohnaPureWhite).
+							Shrink(1).
+							MaxLines(1).
+							Ellipsis("...")
+					})
 			}
 		})
 }
@@ -396,7 +410,7 @@ func (m *Model) sidebar(c *ui.Context, jobs []store.Job, allGroups []RepoGroup) 
 		Gap(10).
 		Children(func() {
 			// Manual PR Enqueue Box merged directly at top of Workbench sidebar
-			m.sidebarEnqueueBox(c, cfgSnap.Config.Model)
+			m.sidebarEnqueueBox(c, cfgSnap.Config, allGroups)
 
 			// View switcher: PR Stream vs Raw Job Queue
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Shrink(0).Children(func() {
@@ -446,8 +460,38 @@ func (m *Model) sidebar(c *ui.Context, jobs []store.Job, allGroups []RepoGroup) 
 	return filtered
 }
 
-func (m *Model) sidebarEnqueueBox(c *ui.Context, defaultModel string) {
+func (m *Model) enqueueModeParams() (effort string, full bool) {
+	switch m.enqueueModeIdx {
+	case 1:
+		return "high", true
+	case 2:
+		return "low", false
+	default:
+		return "", false
+	}
+}
+
+func (m *Model) sidebarEnqueueBox(c *ui.Context, cfg store.Config, allGroups []RepoGroup) {
 	pal := dohnaPal(c)
+	if m.selectedEnqRepo == "" && len(cfg.Repos) > 0 {
+		m.selectedEnqRepo = cfg.Repos[0].Name
+	}
+
+	var candidates []PRItem
+	for _, g := range allGroups {
+		for _, it := range g.Items {
+			if !it.HasDraft && len(it.Jobs) == 0 {
+				candidates = append(candidates, it)
+				if len(candidates) >= 3 {
+					break
+				}
+			}
+		}
+		if len(candidates) >= 3 {
+			break
+		}
+	}
+
 	ui.Column(c).
 		FillWidth().
 		Padding(12).
@@ -458,51 +502,96 @@ func (m *Model) sidebarEnqueueBox(c *ui.Context, defaultModel string) {
 		}).
 		Children(func() {
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-				ui.Text(c, m.Text("qEnqueueTitle")).FontSize(11.5).Bold().LetterSpacing(0.4).TextColor(pal.Muted)
+				ui.Text(c, m.Text("quickPickTitle")).FontSize(12).Bold().LetterSpacing(0.3).TextColor(pal.Muted)
 				ui.Spacer(c)
-				advBtn := ui.ButtonBase(c).PaddingX(6).PaddingY(2).Cursor(ui.CursorPointer).Children(func() {
-					col := pal.Dim
-					if m.enqueueAdvOpen {
-						col = dohnaCyan
-					}
-					ui.Text(c, m.Text("wbAdvanced")).FontSize(10.5).Bold().TextColor(col)
-				})
-				if advBtn.Clicked() {
+				toggleVariant := variantSecondary
+				if m.enqueueAdvOpen {
+					toggleVariant = variantCyan
+				}
+				if dohnaButtonStyled(c, m.Text("customLinkToggle"), toggleVariant, 8, 2.5, 10.5).Clicked() {
 					m.enqueueAdvOpen = !m.enqueueAdvOpen
 				}
 			})
 
-			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Row(c).
-					Grow(1).
-					PaddingX(10).
-					PaddingY(6).
-					Background(pal.InputBg).
-					Border(1, pal.BorderStrong).
-					Children(func() {
-						ui.TextInputBase(c, &m.enqueuePR).
-							Grow(1).
-							Placeholder(m.Text("qPRPlaceholder")).
-							FontSize(12.5).
-							TextColor(pal.Text)
-					})
-				if dohnaButtonSmall(c, m.Text("qEnqueueBtn"), variantPrimary).Clicked() && strings.TrimSpace(m.enqueuePR) != "" {
-					pr := m.enqueuePR
-					model := m.enqueueModel
-					effort := m.enqueueEffort
-					full := m.enqueueFull
-					m.enqueuePR = ""
-					m.Run(func(ctx context.Context) error {
-						return m.EnqueueCustom(ctx, pr, model, effort, full)
-					})
-				}
-			})
+			dohnaSegmented(c, &m.enqueueModeIdx, []string{
+				m.Text("modeSmart"),
+				m.Text("modeDeep"),
+				m.Text("modeFast"),
+			}, "wb-enq-mode")
 
-			if m.enqueueAdvOpen {
+			for _, cand := range candidates {
+				cand := cand
+				ui.Row(c).
+					FillWidth().
+					Padding(8, 10, 8, 10).
+					Background(pal.CanvasDim).
+					Border(1, pal.Border).
+					Gap(8).
+					AlignItems(ui.Center).
+					Children(func() {
+						ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+							ui.Text(c, fmt.Sprintf("%s#%d", cand.Repo, cand.Number)).FontSize(11).Bold().TextColor(dohnaCyan).NoWrap()
+							ui.Text(c, orDefault(cand.Title, fmt.Sprintf("#%d", cand.Number))).FontSize(12).Bold().TextColor(pal.Text).MaxLines(1).Ellipsis("...")
+						})
+						if dohnaButtonSmall(c, m.Text("quickEnqueueBtn"), variantPrimary).Clicked() {
+							ref := fmt.Sprintf("%s#%d", cand.Repo, cand.Number)
+							eff, full := m.enqueueModeParams()
+							m.Select(cand.Repo, cand.Number)
+							m.Run(func(ctx context.Context) error {
+								return m.EnqueueCustom(ctx, ref, "", eff, full)
+							})
+						}
+					})
+			}
+
+			if len(candidates) == 0 || m.enqueueAdvOpen {
 				ui.Column(c).FillWidth().Gap(6).Padding(4, 0, 0, 0).Children(func() {
-					dohnaField(c, m.Text("qModelOpt"), &m.enqueueModel, orDefault(defaultModel, "auto"))
-					dohnaField(c, m.Text("qEffortOpt"), &m.enqueueEffort, "low / medium / high")
-					dohnaSwitch(c, &m.enqueueFull, m.Text("qFullReview"))
+					if len(cfg.Repos) > 0 {
+						ui.Row(c).FillWidth().Wrap().Gap(5).Children(func() {
+							for _, r := range cfg.Repos {
+								rName := r.Name
+								if rName == "" {
+									continue
+								}
+								lbl := rName
+								if _, short, ok := strings.Cut(rName, "/"); ok && short != "" {
+									lbl = short
+								}
+								v := variantSecondary
+								if strings.EqualFold(m.selectedEnqRepo, rName) {
+									v = variantCyan
+								}
+								if dohnaButtonStyled(c, lbl, v, 8, 2.5, 10.5).Clicked() {
+									m.selectedEnqRepo = rName
+								}
+							}
+						})
+					}
+					ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+						ui.Row(c).
+							Grow(1).
+							PaddingX(10).
+							PaddingY(6).
+							Background(pal.InputBg).
+							Border(1, pal.BorderStrong).
+							Children(func() {
+								ui.TextInputBase(c, &m.enqueuePR).
+									Grow(1).
+									Placeholder("URL / #123").
+									FontSize(12.5).
+									TextColor(pal.Text)
+							})
+						if dohnaButtonSmall(c, m.Text("qEnqueueBtn"), variantPrimary).Clicked() {
+							ref := normalizePRRef(m.enqueuePR, m.selectedEnqRepo)
+							if strings.Contains(ref, "#") {
+								eff, full := m.enqueueModeParams()
+								m.enqueuePR = ""
+								m.Run(func(ctx context.Context) error {
+									return m.EnqueueCustom(ctx, ref, "", eff, full)
+								})
+							}
+						}
+					})
 				})
 			}
 		})
@@ -612,16 +701,6 @@ func (m *Model) sidebarItemCard(c *ui.Context, item PRItem, selected bool) {
 		}
 	}
 
-	row := ui.ButtonBase(c).
-		Key(key).
-		FillWidth().
-		Padding(10, 12, 10, 12).
-		Cursor(ui.CursorPointer).
-		Transition(dohnaCardTransition)
-
-	hovered := row.Hovered()
-	bg := pal.Surface
-	borderCol := pal.Border
 	leftCol := pal.BorderStrong
 	if item.Badge == BadgePending {
 		leftCol = dohnaYellow
@@ -630,33 +709,61 @@ func (m *Model) sidebarItemCard(c *ui.Context, item PRItem, selected bool) {
 	} else if item.Badge == BadgeError {
 		leftCol = dohnaCoral
 	}
-	if selected {
-		bg = pal.SurfaceHover
-		borderCol = dohnaMagenta
-		leftCol = dohnaYellow
-	} else if hovered {
-		bg = pal.SurfaceHover
-		borderCol = pal.BorderStrong
-	}
 
-	row.Draw(func(p *ui.Painter, r ui.Rect) {
-		drawChamferSurface(p, r, 9, bg, borderCol, leftCol, accentLeft, 4, false, false, ui.Transparent)
-	}).Children(func() {
-		ui.Column(c).FillWidth().Gap(6).Children(func() {
-			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, fmt.Sprintf("%s#%d", item.Repo, item.Number)).FontSize(11.5).Bold().TextColor(dohnaCyan).NoWrap()
-				ui.Spacer(c)
-				if text := badgeText(m, item.Badge); text != "" {
-					bBg, bFg := dohnaBadgeColors(pal, item.Badge)
-					dohnaSticker(c, text, bBg, bFg, 0)
-				}
+	var selectClicked bool
+	ui.Column(c).
+		Key(key).
+		FillWidth().
+		Padding(10, 12, 10, 12).
+		Gap(6).
+		Transition(dohnaCardTransition).
+		Draw(func(p *ui.Painter, r ui.Rect) {
+			bg := pal.Surface
+			borderCol := pal.Border
+			lc := leftCol
+			if selected {
+				bg = pal.SurfaceHover
+				borderCol = dohnaMagenta
+				lc = dohnaYellow
+			}
+			drawChamferSurface(p, r, 9, bg, borderCol, lc, accentLeft, 4, false, false, ui.Transparent)
+		}).
+		Children(func() {
+			selBtn := ui.ButtonBase(c).
+				FillWidth().
+				Cursor(ui.CursorPointer)
+			selBtn.Children(func() {
+				ui.Column(c).FillWidth().Gap(6).Children(func() {
+					ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+						ui.Text(c, fmt.Sprintf("%s#%d", item.Repo, item.Number)).
+							FontSize(11.5).
+							Bold().
+							TextColor(dohnaCyan).
+							Grow(1).
+							Shrink(1).
+							MinWidth(0).
+							MaxLines(1).
+							Ellipsis("...")
+						if text := badgeText(m, item.Badge); text != "" {
+							bBg, bFg := dohnaBadgeColors(pal, item.Badge)
+							dohnaSticker(c, text, bBg, bFg, 0)
+						}
+					})
+					ui.Text(c, label).
+						FontSize(13).
+						Bold().
+						TextColor(pal.Text).
+						MaxLines(2).
+						Ellipsis("...")
+					if errJobID == 0 && item.HasDraft && len(item.Draft.Findings) > 0 {
+						ui.Text(c, fmt.Sprintf(m.Text("keptCount"), len(item.Draft.Findings)-len(m.DropList(item.Draft.ID)), len(item.Draft.Findings))).FontSize(10.5).Bold().TextColor(pal.Dim)
+					}
+				})
 			})
-			ui.Text(c, label).
-				FontSize(13).
-				Bold().
-				TextColor(pal.Text).
-				MaxLines(2).
-				Ellipsis("...")
+			if selBtn.Clicked() {
+				selectClicked = true
+			}
+
 			if errJobID > 0 {
 				ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
 					ui.Text(c, "ERROR").FontSize(10.5).Bold().TextColor(dohnaCoral)
@@ -670,13 +777,10 @@ func (m *Model) sidebarItemCard(c *ui.Context, item PRItem, selected bool) {
 						m.Run(func(ctx context.Context) error { return m.DiscardJob(ctx, id) })
 					}
 				})
-			} else if item.HasDraft && len(item.Draft.Findings) > 0 {
-				ui.Text(c, fmt.Sprintf("%d FND", len(item.Draft.Findings))).FontSize(10.5).Bold().TextColor(pal.Dim)
 			}
 		})
-	})
 
-	if row.Clicked() {
+	if selectClicked {
 		m.Select(item.Repo, item.Number)
 		if m.Redraw != nil {
 			m.Redraw()
@@ -687,7 +791,7 @@ func (m *Model) sidebarItemCard(c *ui.Context, item PRItem, selected bool) {
 func (m *Model) detail(c *ui.Context, jobs []store.Job, allGroups, filtered []RepoGroup) {
 	pal := dohnaPal(c)
 	lookup := filtered
-	if len(lookup) == 0 {
+	if m.wbMode == 1 {
 		lookup = allGroups
 	}
 	item, exact := selectedItem(m, lookup)
@@ -697,7 +801,7 @@ func (m *Model) detail(c *ui.Context, jobs []store.Job, allGroups, filtered []Re
 
 	ui.Scroll(c).Fill().Background(pal.Canvas).Children(func() {
 		ui.Column(c).Padding(20, 24, 28, 24).Gap(18).Children(func() {
-			dohnaPageHero(c, "STAGE 01 // WORKBENCH", m.Text("cfgWorkTitle"), "REVIEW", func() {
+			dohnaPageHero(c, "01 // "+m.Text("navWorkbench"), m.Text("cfgWorkTitle"), "REVIEW", func() {
 				if item.HasDraft {
 					if dohnaButtonStyled(c, m.Text("publish")+" ->", variantPrimary, 18, 9, 13).Clicked() {
 						draftID := item.Draft.ID
@@ -707,7 +811,11 @@ func (m *Model) detail(c *ui.Context, jobs []store.Job, allGroups, filtered []Re
 			})
 
 			if item.Repo == "" {
-				m.detailEmptyHero(c, jobs)
+				emptyMsg := m.Text("empty")
+				if len(allGroups) > 0 {
+					emptyMsg = m.Text("noMatches")
+				}
+				m.detailEmptyHeroWithMsg(c, emptyMsg, jobs)
 				return
 			}
 
@@ -724,7 +832,7 @@ func (m *Model) detail(c *ui.Context, jobs []store.Job, allGroups, filtered []Re
 	})
 }
 
-func (m *Model) detailEmptyHero(c *ui.Context, jobs []store.Job) {
+func (m *Model) detailEmptyHeroWithMsg(c *ui.Context, msg string, jobs []store.Job) {
 	pal := dohnaPal(c)
 	ui.Column(c).
 		FillWidth().
@@ -738,7 +846,7 @@ func (m *Model) detailEmptyHero(c *ui.Context, jobs []store.Job) {
 				dohnaSticker(c, "READY", dohnaYellow, dohnaInk, -2)
 				dohnaSticker(c, "SURVEY", dohnaCyan, dohnaInk, 1)
 			})
-			ui.Text(c, m.Text("empty")).FontSize(22).Bold().TextColor(pal.Text)
+			ui.Text(c, msg).FontSize(22).Bold().TextColor(pal.Text)
 			if len(jobs) > 0 {
 				ui.Text(c, fmt.Sprintf("%s: %d", m.Text("jobs"), len(jobs))).FontSize(12.5).Bold().TextColor(pal.Muted)
 			}
@@ -766,6 +874,7 @@ func (m *Model) heroPRCard(c *ui.Context, item PRItem) {
 				}
 				if item.HasDraft && item.Draft.FullReason != "" {
 					dohnaSticker(c, m.Text("fullReview"), dohnaMagenta, dohnaPureWhite, -1)
+					ui.Text(c, item.Draft.FullReason).FontSize(12).Bold().TextColor(pal.Muted)
 				}
 				ui.Spacer(c)
 				if strings.HasPrefix(item.HTMLURL, "https://") || strings.HasPrefix(item.HTMLURL, "http://") {
@@ -882,10 +991,16 @@ func (m *Model) draftView(c *ui.Context, item PRItem) {
 	}
 
 	ui.Column(c).FillWidth().Gap(12).Children(func() {
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
-			dohnaSectionHeader(c, "FND", fmt.Sprintf("%s #%d", m.Text("findings"), item.Number), false)
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(8).Children(func() {
+			dohnaSectionHeader(c, fmt.Sprintf("#%d", item.Number), m.Text("findings"), false)
 			if len(draft.Findings) > 0 {
 				dohnaStickerShadow(c, fmt.Sprintf(m.Text("keptCount"), keptCount, len(draft.Findings)), dohnaYellow, dohnaInk, dohnaMagenta, 0)
+				if dohnaButtonSmall(c, m.Text("keepAll"), variantSecondary).Clicked() {
+					m.SetAllDroppedExceptBugs(draft.ID, draft.Findings, false)
+				}
+				if dohnaButtonSmall(c, m.Text("keepDefectsOnly"), variantCyan).Clicked() {
+					m.SetAllDroppedExceptBugs(draft.ID, draft.Findings, true)
+				}
 			}
 		})
 
@@ -929,21 +1044,24 @@ func (m *Model) findingCard(c *ui.Context, draftID string, f finding.Finding, ke
 			drawChamferSurface(p, r, 10, cardBg, pal.Border, barCol, accentLeft, 4, false, false, ui.Transparent)
 		}).
 		Children(func() {
+			kindLabel := m.Text("kindTip")
+			if f.Kind == finding.KindBug || f.Kind == finding.KindSecurity {
+				kindLabel = m.Text("kindDefect")
+			}
 			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
-				dohnaSticker(c, strings.ToUpper(string(f.Kind)), kBg, kFg, 0)
-				if f.Severity != "" {
-					dohnaSticker(c, strings.ToUpper(string(f.Severity)), dohnaYellow, dohnaInk, 0)
-				}
+				dohnaSticker(c, kindLabel, kBg, kFg, 0)
 				if f.Path != "" {
 					dohnaCodePill(c, fmt.Sprintf("%s:%d-%d", f.Path, f.StartLine, f.EndLine))
 				}
-				if !kept {
-					dohnaSticker(c, m.Text("droppedTag"), pal.TagBg, pal.Muted, -1.5)
-				}
 				ui.Spacer(c)
-				checked := kept
-				if dohnaCheckbox(c, &checked, "").Changed() {
-					m.SetDropped(draftID, f.ID, !checked)
+				keepLbl := m.Text("keepBtn")
+				keepVar := variantPrimary
+				if !kept {
+					keepLbl = m.Text("skippedBtn")
+					keepVar = variantSecondary
+				}
+				if dohnaButtonSmall(c, keepLbl, keepVar).Clicked() {
+					m.SetDropped(draftID, f.ID, kept)
 				}
 			})
 

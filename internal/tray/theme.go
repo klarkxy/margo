@@ -2,6 +2,7 @@ package tray
 
 import (
 	"math"
+	"strings"
 	"time"
 
 	"github.com/egoist/mygo/ui"
@@ -449,15 +450,19 @@ func dohnaSlantMeter(c *ui.Context, ratio float32, width, height float32, accent
 	pal := dohnaPal(c)
 	clamped := max(float32(0), min(float32(1), ratio))
 	return ui.Box(c).Size(width, height).Shrink(0).Draw(func(p *ui.Painter, r ui.Rect) {
-		slant := float32(4)
-		track := slantPath(r, slant)
+		s := min(float32(4), r.W*0.32)
+		track := slantPath(r, s)
 		p.FillPath(&track, pal.InputBg)
 		p.StrokePath(&track, 1, pal.BorderStrong)
-		if clamped > 0 {
-			fillW := max(slant+3, r.W*clamped)
-			fillW = min(r.W, fillW)
-			fr := ui.Rect{X: r.X, Y: r.Y, W: fillW, H: r.H}
-			fp := slantPath(fr, min(slant, fillW*0.4))
+		innerW := max(float32(0), r.W-s)
+		fillW := innerW * clamped
+		if fillW > 0 {
+			var fp ui.Path
+			fp.MoveTo(r.X+s, r.Y)
+			fp.LineTo(r.X+s+fillW, r.Y)
+			fp.LineTo(r.X+fillW, r.Y+r.H)
+			fp.LineTo(r.X, r.Y+r.H)
+			fp.Close()
 			col := accentA
 			if clamped > 0.75 {
 				col = accentB
@@ -525,53 +530,6 @@ func dohnaSectionHeader(c *ui.Context, num, title string, cyanVariant bool) {
 	})
 }
 
-// dohnaCheckbox builds a clean Cyber-Pop checkbox with animated neon tick.
-func dohnaCheckbox(c *ui.Context, checked *bool, label string) ui.Element {
-	pal := dohnaPal(c)
-	cb := ui.CheckboxBase(c, checked).
-		Gap(10).
-		AlignItems(ui.Center).
-		Cursor(ui.CursorPointer)
-	target := float32(0)
-	if *checked {
-		target = 1
-	}
-	prog := cb.AnimateTo("tick", target, ui.Snappy)
-	cb.Children(func() {
-		boxFill := pal.InputBg
-		borderCol := pal.BorderStrong
-		if *checked {
-			boxFill = dohnaYellow
-			borderCol = dohnaYellow
-		}
-		ui.Box(c).
-			Size(19, 19).
-			Shrink(0).
-			Draw(func(p *ui.Painter, r ui.Rect) {
-				drawSlantBox(p, r, 3, boxFill, borderCol, 1.5, dohnaMagenta, 2*prog, 2*prog)
-				if prog <= 0.02 {
-					return
-				}
-				var path ui.Path
-				x0, y0 := r.X+4.5, r.Y+9.8
-				x1, y1 := r.X+8.2, r.Y+13.8
-				x2, y2 := r.X+15.0, r.Y+5.2
-				if prog < 0.45 {
-					k := prog / 0.45
-					path.MoveTo(x0, y0).LineTo(x0+(x1-x0)*k, y0+(y1-y0)*k)
-				} else {
-					k := min(float32(1), (prog-0.45)/0.55)
-					path.MoveTo(x0, y0).LineTo(x1, y1).LineTo(x1+(x2-x1)*k, y1+(y2-y1)*k)
-				}
-				p.StrokePath(&path, 2.3, dohnaInk)
-			})
-		if label != "" {
-			ui.Text(c, label).FontSize(13.5).Bold().TextColor(pal.Text)
-		}
-	})
-	return cb
-}
-
 // dohnaChevron draws a clean disclosure arrow rotated by deg degrees.
 func dohnaChevron(c *ui.Context, deg float32) ui.Element {
 	pal := dohnaPal(c)
@@ -621,10 +579,15 @@ func dohnaSwitch(c *ui.Context, on *bool, label string) ui.Element {
 		trackBg := pal.InputBg
 		borderCol := pal.BorderStrong
 		thumbCol := dohnaPureWhite
+		thumbBorder := pal.BorderStrong
+		if !pal.Dark {
+			thumbCol = dohnaInk
+		}
 		if *on {
 			trackBg = dohnaLime
 			borderCol = dohnaLime
 			thumbCol = dohnaInk
+			thumbBorder = dohnaInk
 		}
 		ui.Box(c).
 			Size(48, 24).
@@ -638,6 +601,7 @@ func dohnaSwitch(c *ui.Context, on *bool, label string) ui.Element {
 				ty := r.Y + (r.H-thumbH)/2
 				tp := slantPath(ui.Rect{X: tx, Y: ty, W: thumbW, H: thumbH}, 3)
 				p.FillPath(&tp, thumbCol)
+				p.StrokePath(&tp, 1.2, thumbBorder)
 			})
 		if label != "" {
 			ui.Text(c, label).FontSize(13.5).Bold().TextColor(pal.Text)
@@ -671,47 +635,6 @@ func dohnaField(c *ui.Context, label string, value *string, placeholder string) 
 			})
 	})
 	return input
-}
-
-// dohnaDialField renders a big-number arcade metric input tile with optional -/+ steppers.
-func dohnaDialField(c *ui.Context, label string, value *string, placeholder string, onStep func(delta int)) bool {
-	pal := dohnaPal(c)
-	changed := false
-	ui.Column(c).
-		Grow(1).
-		MinWidth(145).
-		Padding(12, 14, 12, 14).
-		Gap(6).
-		Draw(func(p *ui.Painter, r ui.Rect) {
-			drawChamferSurface(p, r, 10, pal.Surface, pal.Border, pal.BorderStrong, accentTop, 2, false, false, ui.Transparent)
-		}).
-		Children(func() {
-			ui.Text(c, label).FontSize(11.5).Bold().LetterSpacing(0.3).TextColor(pal.Muted).NoWrap()
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-				in := ui.TextInputBase(c, value).
-					Grow(1).
-					Placeholder(placeholder).
-					FontSize(20).
-					Bold().
-					TextColor(pal.Text)
-				if in.Changed() {
-					changed = true
-				}
-				if onStep != nil {
-					ui.Row(c).Gap(4).Shrink(0).Children(func() {
-						if dohnaButtonStyled(c, "-", variantSecondary, 7, 2, 12).Clicked() {
-							onStep(-1)
-							changed = true
-						}
-						if dohnaButtonStyled(c, "+", variantSecondary, 7, 2, 12).Clicked() {
-							onStep(1)
-							changed = true
-						}
-					})
-				}
-			})
-		})
-	return changed
 }
 
 // dohnaSegmented renders slanted Dohna skill-bar pills (active = magenta + yellow shadow).
@@ -813,39 +736,44 @@ type dohnaSegment struct {
 // dohnaStackedBar renders a slanted proportional token composition bar.
 func dohnaStackedBar(c *ui.Context, segments []dohnaSegment) ui.Element {
 	pal := dohnaPal(c)
+	var active []dohnaSegment
 	total := 0.0
-	for _, s := range segments {
-		if s.Value > 0 {
-			total += s.Value
+	for _, seg := range segments {
+		if seg.Value > 0 {
+			active = append(active, seg)
+			total += seg.Value
 		}
 	}
 	return ui.Box(c).
 		FillWidth().
 		Height(16).
 		Draw(func(p *ui.Painter, r ui.Rect) {
-			slant := float32(6)
-			bgPath := slantPath(r, slant)
+			s := min(float32(6), r.W*0.32)
+			bgPath := slantPath(r, s)
 			p.FillPath(&bgPath, pal.InputBg)
-			p.StrokePath(&bgPath, 1, pal.BorderStrong)
-			if total <= 0 {
+			if total <= 0 || len(active) == 0 {
+				p.StrokePath(&bgPath, 1, pal.BorderStrong)
 				return
 			}
-			x := r.X
-			for i, s := range segments {
-				if s.Value <= 0 {
-					continue
+			innerW := max(float32(0), r.W-s)
+			u0 := float32(0)
+			for i, seg := range active {
+				u1 := u0 + innerW*float32(seg.Value/total)
+				if i == len(active)-1 || u1 > innerW {
+					u1 = innerW
 				}
-				w := r.W * float32(s.Value/total)
-				if i == len(segments)-1 {
-					w = r.X + r.W - x
+				if u1 > u0 {
+					var segP ui.Path
+					segP.MoveTo(r.X+s+u0, r.Y)
+					segP.LineTo(r.X+s+u1, r.Y)
+					segP.LineTo(r.X+u1, r.Y+r.H)
+					segP.LineTo(r.X+u0, r.Y+r.H)
+					segP.Close()
+					p.FillPath(&segP, seg.Color)
 				}
-				if w <= 1 {
-					continue
-				}
-				segP := slantPath(ui.Rect{X: x, Y: r.Y, W: w, H: r.H}, min(slant, w*0.35))
-				p.FillPath(&segP, s.Color)
-				x += w
+				u0 = u1
 			}
+			p.StrokePath(&bgPath, 1, pal.BorderStrong)
 		})
 }
 
@@ -902,4 +830,49 @@ func dohnaBarChart(c *ui.Context, items []dohnaBarItem, maxVal float64, height f
 				})
 			}
 		})
+}
+
+// dohnaChoiceTile renders a chamfered card with click-to-select slanted value pills.
+func dohnaChoiceTile(c *ui.Context, label string, value *string, fallback string, options [][2]string) bool {
+	pal := dohnaPal(c)
+	cur := strings.TrimSpace(*value)
+	if cur == "" {
+		cur = fallback
+	}
+	changed := false
+	ui.Column(c).
+		Grow(1).
+		MinWidth(210).
+		Padding(12, 14, 12, 14).
+		Gap(8).
+		Draw(func(p *ui.Painter, r ui.Rect) {
+			drawChamferSurface(p, r, 10, pal.Surface, pal.Border, pal.BorderStrong, accentTop, 2, false, false, ui.Transparent)
+		}).
+		Children(func() {
+			ui.Text(c, label).FontSize(12).Bold().LetterSpacing(0.3).TextColor(pal.Muted).NoWrap()
+			matched := false
+			for _, opt := range options {
+				if cur == opt[0] {
+					matched = true
+					break
+				}
+			}
+			ui.Row(c).FillWidth().Wrap().Gap(6).Children(func() {
+				for _, opt := range options {
+					optVal, optLbl := opt[0], opt[1]
+					variant := variantSecondary
+					if cur == optVal {
+						variant = variantMagenta
+					}
+					if dohnaButtonSmall(c, optLbl, variant).Clicked() && *value != optVal {
+						*value = optVal
+						changed = true
+					}
+				}
+				if !matched && cur != "" {
+					dohnaButtonSmall(c, cur, variantMagenta)
+				}
+			})
+		})
+	return changed
 }

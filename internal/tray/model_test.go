@@ -525,3 +525,51 @@ func TestSaveConfigNoDeadlockAndSync(t *testing.T) {
 		t.Fatalf("background refresh clobbered draft inputs: %#v", m.cfgForm)
 	}
 }
+
+func TestNormalizePRRefAndZeroTypingPresets(t *testing.T) {
+	if got := normalizePRRef("https://github.com/klarkxy/margo/pull/8?w=1", ""); got != "klarkxy/margo#8" {
+		t.Fatalf("unexpected URL parse %q", got)
+	}
+	if got := normalizePRRef("#114", "klarkxy/ds-dot"); got != "klarkxy/ds-dot#114" {
+		t.Fatalf("unexpected short PR ref %q", got)
+	}
+	if got := normalizePRRef("118", "klarkxy/ds-dot"); got != "klarkxy/ds-dot#118" {
+		t.Fatalf("unexpected numeric PR ref %q", got)
+	}
+
+	var form configForm
+	form.applyScenario("strict")
+	if form.Model != "claude-sonnet-4" || form.EffortIdx != 3 || form.Concurrency != "5" || form.Timeout != "45m" {
+		t.Fatalf("unexpected strict scenario preset %#v", form)
+	}
+	form.applyScenario("fast")
+	if form.Model != "auto/grok-4.7" || form.EffortIdx != 1 || form.Concurrency != "2" || form.Timeout != "10m" {
+		t.Fatalf("unexpected fast scenario preset %#v", form)
+	}
+
+	m := NewModel(&fakeClient{})
+	fnds := []finding.Finding{
+		{ID: "b1", Kind: finding.KindBug},
+		{ID: "n1", Kind: finding.KindInvestigate},
+	}
+	m.SetAllDroppedExceptBugs("d1", fnds, true)
+	drops := m.DropList("d1")
+	if len(drops) != 1 || drops[0] != "n1" {
+		t.Fatalf("expected only non-bug finding dropped, got %#v", drops)
+	}
+	m.SetAllDroppedExceptBugs("d1", fnds, false)
+	if len(m.DropList("d1")) != 0 {
+		t.Fatalf("expected all findings restored")
+	}
+
+	roles := allDisplayRoles("OWNER, CUSTOM_ROLE, FIRST_TIME_CONTRIBUTOR")
+	hasCustom := false
+	for _, r := range roles {
+		if r == "CUSTOM_ROLE" {
+			hasCustom = true
+		}
+	}
+	if !hasCustom || !hasCSVRole("OWNER, FIRST_TIME_CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR") {
+		t.Fatalf("expected allDisplayRoles to surface custom & extended GitHub roles: %#v", roles)
+	}
+}

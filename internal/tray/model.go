@@ -156,18 +156,25 @@ type Model struct {
 
 	activePage   int
 	cfgSubPage   int
-	themeMode    int // 0=system, 1=light, 2=dark (Dohna Dark default)
+	themeMode    int     // 0=system, 1=light, 2=dark (Dohna Dark default)
 	sidebarWidth float32
 	searchQuery  string
 	filterTab    int
-	wbMode       int // 0=PR list, 1=All jobs queue
+	wbMode       int     // 0=PR list, 1=All jobs queue
 	queueFilter  int
 
-	enqueuePR      string
-	enqueueModel   string
-	enqueueEffort  string
-	enqueueFull    bool
-	enqueueAdvOpen bool
+	enqueuePR        string
+	enqueueModel     string
+	enqueueEffort    string
+	enqueueFull      bool
+	enqueueAdvOpen   bool
+	enqueueModeIdx   int
+	selectedEnqRepo  string
+	manualRepoOpen   bool
+	customModelOpen  bool
+	customProvOpen   bool
+	customLabelOpen  bool
+	advRepoRulesOpen bool
 
 	// UI-thread-only config editor state (never mutated by background goroutines).
 	cfgFormInit bool
@@ -768,7 +775,7 @@ var (
 	langValues   = []string{"zh", "ja", "en"}
 	planValues   = []string{"survey", "groups"}
 	whoValues    = []string{"mine", "requested", "all"}
-	knownRoles   = []string{"OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR"}
+	knownRoles   = []string{"OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR", "FIRST_TIMER", "NONE"}
 )
 
 func indexOfStr(list []string, val string) int {
@@ -816,15 +823,6 @@ func hasCSVRole(raw, role string) bool {
 		}
 	}
 	return false
-}
-
-func stepNumericString(val string, delta, minVal, maxVal, fallback int) string {
-	cur, err := strconv.Atoi(strings.TrimSpace(val))
-	if err != nil || cur <= 0 {
-		cur = fallback
-	}
-	next := max(minVal, min(maxVal, cur+delta))
-	return strconv.Itoa(next)
 }
 
 func newConfigForm(cfg store.Config) configForm {
@@ -1094,4 +1092,98 @@ func (m *Model) ReloadConfig(ctx context.Context) error {
 	m.cfgSavedKey = ""
 	m.mu.Unlock()
 	return nil
+}
+
+func normalizePRRef(raw, defaultRepo string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	lower := strings.ToLower(s)
+	if idx := strings.Index(lower, "github.com/"); idx >= 0 {
+		rest := s[idx+len("github.com/"):]
+		parts := strings.Split(rest, "/")
+		if len(parts) >= 4 && strings.EqualFold(parts[2], "pull") {
+			numPart := parts[3]
+			if q := strings.IndexAny(numPart, "?#"); q >= 0 {
+				numPart = numPart[:q]
+			}
+			if _, err := strconv.Atoi(numPart); err == nil {
+				return parts[0] + "/" + parts[1] + "#" + numPart
+			}
+		}
+	}
+	numCandidate := strings.TrimPrefix(s, "#")
+	if _, err := strconv.Atoi(numCandidate); err == nil && strings.TrimSpace(defaultRepo) != "" {
+		return strings.TrimSpace(defaultRepo) + "#" + numCandidate
+	}
+	return s
+}
+
+func (m *Model) SetAllDroppedExceptBugs(draftID string, findings []finding.Finding, bugsOnly bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !bugsOnly {
+		delete(m.drops, draftID)
+		return
+	}
+	next := map[string]bool{}
+	for _, f := range findings {
+		if f.Kind != finding.KindBug && f.Kind != finding.KindSecurity {
+			next[f.ID] = true
+		}
+	}
+	m.drops[draftID] = next
+}
+
+func (f *configForm) applyScenario(preset string) {
+	switch preset {
+	case "fast":
+		f.Model = "auto/grok-4.7"
+		f.EffortIdx = 1 // low
+		f.PlanIdx = 0   // survey
+		f.Concurrency = "2"
+		f.Timeout = "10m"
+	case "strict":
+		f.Model = "claude-sonnet-4"
+		f.EffortIdx = 3 // high
+		f.PlanIdx = 0   // survey
+		f.Concurrency = "5"
+		f.Timeout = "45m"
+	default:
+		f.Model = "auto/grok-4.7"
+		f.EffortIdx = 3 // high
+		f.PlanIdx = 0   // survey
+		f.Concurrency = "3"
+		f.Timeout = "20m"
+	}
+}
+
+func (m *Model) autoSaveForm() {
+	m.cfgDirty = true
+	cfg, err := m.cfgForm.toConfig(m.cfgBase)
+	if err != nil {
+		_ = m.record(err)
+		return
+	}
+	m.cfgDirty = false
+	m.Run(func(ctx context.Context) error { return m.SaveConfig(ctx, cfg) })
+}
+
+func allDisplayRoles(raw string) []string {
+	out := make([]string, 0, len(knownRoles)+2)
+	seen := map[string]bool{}
+	for _, r := range knownRoles {
+		up := strings.ToUpper(r)
+		seen[up] = true
+		out = append(out, up)
+	}
+	for _, tok := range splitCSV(raw) {
+		up := strings.ToUpper(tok)
+		if !seen[up] {
+			seen[up] = true
+			out = append(out, up)
+		}
+	}
+	return out
 }
