@@ -19,14 +19,12 @@ func openAIChatPayload(req Request) map[string]any {
 	if len(req.Tools) > 0 {
 		tools := make([]any, 0, len(req.Tools))
 		for _, t := range req.Tools {
-			var schema any
-			_ = json.Unmarshal(t.Schema, &schema)
 			tools = append(tools, map[string]any{
 				"type": "function",
 				"function": map[string]any{
 					"name":        t.Name,
 					"description": t.Description,
-					"parameters":  schema,
+					"parameters":  rawSchema(t.Schema),
 				},
 			})
 		}
