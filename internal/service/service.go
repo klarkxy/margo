@@ -50,6 +50,7 @@ type Service struct {
 	discoveryAuthoritative map[string]bool
 	lastPoll               time.Time
 	polling                bool
+	wakeCh                 chan struct{}
 	wg                     sync.WaitGroup
 }
 
@@ -69,7 +70,19 @@ func New(opts Options) *Service {
 	if opts.WorkerTick <= 0 {
 		opts.WorkerTick = 2 * time.Second
 	}
-	return &Service{db: opts.DB, github: opts.GitHub, loadConfig: opts.LoadConfig, review: opts.Review, now: opts.Now, logf: opts.Logf, workerTick: opts.WorkerTick, running: map[int64]context.CancelFunc{}, repoErr: map[string]string{}, discovered: map[string][]gh.Repo{}, discoveryAt: map[string]time.Time{}, discoveryAuthoritative: map[string]bool{}}
+	return &Service{db: opts.DB, github: opts.GitHub, loadConfig: opts.LoadConfig, review: opts.Review, now: opts.Now, logf: opts.Logf, workerTick: opts.WorkerTick, running: map[int64]context.CancelFunc{}, repoErr: map[string]string{}, discovered: map[string][]gh.Repo{}, discoveryAt: map[string]time.Time{}, discoveryAuthoritative: map[string]bool{}, wakeCh: make(chan struct{}, 1)}
+}
+
+// Wake nudges the Run loop to execute a scheduling pass immediately without
+// waiting for the next worker tick. Safe to call concurrently.
+func (s *Service) Wake() {
+	if s.wakeCh == nil {
+		return
+	}
+	select {
+	case s.wakeCh <- struct{}{}:
+	default:
+	}
 }
 
 func (s *Service) settings() (store.Config, store.WatchSettings, error) {
@@ -166,6 +179,8 @@ func (s *Service) Run(ctx context.Context) error {
 			s.wg.Wait()
 			return nil
 		case <-ticker.C:
+			s.Tick(ctx)
+		case <-s.wakeCh:
 			s.Tick(ctx)
 		}
 	}
@@ -266,6 +281,7 @@ func (s *Service) pollRepo(ctx context.Context, cfg store.Config, settings store
 			_ = s.db.UpdateQueuedHead(repo, ghPull.Number, ghPull.HeadSHA)
 			_ = s.db.SetQueuedNotBefore(repo, ghPull.Number, now.Add(settings.Debounce))
 			_ = s.db.RequestCancel(repo, ghPull.Number, store.CancelRestart)
+			s.cancelRequestedJobs()
 			for _, job := range s.db.ErrorJobs(repo, ghPull.Number) {
 				_ = s.db.DiscardJob(job.ID)
 			}
@@ -278,7 +294,9 @@ func (s *Service) pollRepo(ctx context.Context, cfg store.Config, settings store
 			return err
 		}
 		if eligible && now.Sub(headSeen) >= settings.Debounce && !s.db.HasDraftForHead(owner, repoName, ghPull.Number, ghPull.HeadSHA) && !s.db.HeadHandled(repo, ghPull.Number, ghPull.HeadSHA) {
-			_, _ = s.db.EnqueueJob(store.JobKindWatch, repo, ghPull.Number, ghPull.HeadSHA, "")
+			if _, err := s.db.EnqueueJob(store.JobKindWatch, repo, ghPull.Number, ghPull.HeadSHA, ""); err == nil {
+				s.Wake()
+			}
 		}
 	}
 	for _, stored := range s.db.OpenPulls(repo) {
@@ -715,6 +733,16 @@ func (s *Service) startJob(parent context.Context, cfg store.Config, settings st
 			_ = s.db.FinishJob(job.ID, store.JobStatusCanceled, err.Error())
 			if job.Kind == store.JobKindQueued {
 				_, _ = s.db.EnqueueJob(store.JobKindQueued, job.Repo, job.Number, "", job.Request)
+				s.Wake()
+			} else if job.Kind == store.JobKindWatch {
+				if pull, perr := s.db.GetPull(job.Repo, job.Number); perr == nil && pull.State == "open" && pull.Eligible && pull.HeadSHA != "" {
+					if _, eerr := s.db.EnqueueJob(store.JobKindWatch, job.Repo, job.Number, pull.HeadSHA, ""); eerr == nil {
+						if pull.HeadSeenAt != nil && settings.Debounce > 0 {
+							_ = s.db.SetQueuedNotBefore(job.Repo, job.Number, pull.HeadSeenAt.Add(settings.Debounce))
+						}
+						s.Wake()
+					}
+				}
 			}
 			return
 		}
