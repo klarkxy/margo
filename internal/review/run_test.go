@@ -979,3 +979,64 @@ func TestSmallChangeHitsFastPath(t *testing.T) {
 		t.Fatalf("expected single reviewer-g1 on fast-path, got %+v", result.Agents)
 	}
 }
+
+func TestPlannerRetriesFormatBeforeFallback(t *testing.T) {
+	responses := [][]llm.Event{
+		terminalEvents("", "survey facts"),
+		terminalEvents("", `{"directions":[]}`),
+		terminalEvents("", `{"directions":[{"name":"retry ok","focus":"check retry","questions":["works?"]}]}`),
+		terminalEvents("", `{"findings":[]}`),
+	}
+	streamer := &sequenceStreamer{responses: responses}
+	artifacts, err := NewArtifacts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := Run(context.Background(), Options{Input: surveyTestInput(t), Client: streamer, Model: "fake", Artifacts: artifacts})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if len(result.Failures) != 0 {
+		t.Fatalf("expected planner format retry to succeed without failure, got %+v", result.Failures)
+	}
+	if len(streamer.requests) != 4 {
+		t.Fatalf("expected 4 requests (survey + 2 planner turns + 1 reviewer), got %d", len(streamer.requests))
+	}
+	if streamer.requests[1].ToolChoice != "none" || streamer.requests[2].ToolChoice != "none" {
+		t.Fatalf("planner ToolChoice not preserved on retry: %q / %q", streamer.requests[1].ToolChoice, streamer.requests[2].ToolChoice)
+	}
+}
+
+func TestPlannerFallbackDirectionFailureFallsBackToGroups(t *testing.T) {
+	responses := [][]llm.Event{
+		terminalEvents("", "survey facts"),
+		terminalEvents("", "bad"),
+		terminalEvents("", "bad"),
+		terminalEvents("", "bad"),
+		terminalEvents("", "bad findings"),
+		terminalEvents("", "bad findings"),
+		terminalEvents("", "bad findings"),
+		terminalEvents("", `{"findings":[]}`),
+	}
+	streamer := &sequenceStreamer{responses: responses}
+	artifacts, err := NewArtifacts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := Run(context.Background(), Options{Input: surveyTestInput(t), Client: streamer, Model: "fake", Artifacts: artifacts})
+	if err != nil {
+		t.Fatalf("expected group fallback to succeed, got %v", err)
+	}
+	var sawD1Failed, sawG1 bool
+	for _, a := range result.Agents {
+		if a.Name == "reviewer-d1" && a.Failed {
+			sawD1Failed = true
+		}
+		if a.Name == "reviewer-g1" && !a.Failed {
+			sawG1 = true
+		}
+	}
+	if !sawD1Failed || !sawG1 {
+		t.Fatalf("expected reviewer-d1 failed then reviewer-g1 succeeded, agents=%+v", result.Agents)
+	}
+}
