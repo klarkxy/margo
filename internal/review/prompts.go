@@ -24,6 +24,7 @@ type CommonPrompts struct {
 	Repository string
 	Change     string
 	FullDiff   bool
+	DiffBytes  int
 }
 
 func template(name string) string {
@@ -80,7 +81,7 @@ func BuildCommon(input *source.ReviewInput, language string) CommonPrompts {
 		"DIFF":               diffText,
 		"KNOWN_FINDINGS":     renderKnownFindings(input.Known),
 	})
-	return CommonPrompts{System: system, Repository: repo, Change: change, FullDiff: fullInL2}
+	return CommonPrompts{System: system, Repository: repo, Change: change, FullDiff: fullInL2, DiffBytes: len(full)}
 }
 
 func renderKnownFindings(known []finding.Finding) string {
