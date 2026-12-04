@@ -14,12 +14,16 @@ type poolWaiter struct {
 // review runs. Unlike a per-job cap, multiple jobs share the same pool so
 // idle slots from a small job (e.g. 2 directions) can immediately be used by
 // another job (e.g. 3 of 5 directions) while keeping total concurrency capped.
+//
+// Always construct WorkerPool with NewWorkerPool; the zero value has limit 0.
 type WorkerPool struct {
-	mu        sync.Mutex
-	limit     int
-	inUse     int
-	waiters   []*poolWaiter
-	onRelease func()
+	mu            sync.Mutex
+	limit         int
+	inUse         int
+	waiters       []*poolWaiter
+	onRelease     func()
+	notifying     bool
+	notifyPending bool
 }
 
 // NewWorkerPool returns a WorkerPool with at least 1 slot.
@@ -30,9 +34,9 @@ func NewWorkerPool(limit int) *WorkerPool {
 	return &WorkerPool{limit: limit}
 }
 
-// SetOnRelease registers a non-blocking callback invoked when a slot becomes
-// available with no waiting acquirers (for example, so the service loop can
-// wake and claim another queued job).
+// SetOnRelease registers a callback invoked asynchronously (coalesced and
+// non-reentrant) when a slot becomes available with no waiting acquirers (for
+// example, so the service loop can wake and claim another queued job).
 func (p *WorkerPool) SetOnRelease(fn func()) {
 	p.mu.Lock()
 	p.onRelease = fn
@@ -46,6 +50,10 @@ func (p *WorkerPool) Acquire(ctx context.Context) error {
 		return err
 	}
 	p.mu.Lock()
+	if err := ctx.Err(); err != nil {
+		p.mu.Unlock()
+		return err
+	}
 	if p.inUse < p.limit && len(p.waiters) == 0 {
 		p.inUse++
 		p.mu.Unlock()
@@ -57,14 +65,19 @@ func (p *WorkerPool) Acquire(ctx context.Context) error {
 
 	select {
 	case <-w.ch:
+		if err := ctx.Err(); err != nil {
+			// Context was canceled concurrently with slot handoff; return the
+			// slot immediately so the next FIFO waiter is not blocked.
+			p.Release()
+			return err
+		}
 		return nil
 	case <-ctx.Done():
-		var notify func()
 		p.mu.Lock()
 		if w.granted {
 			// A Release/Resize handed a slot to us concurrently with ctx
 			// cancellation; return it immediately so no slot leaks.
-			notify = p.releaseLocked()
+			p.releaseLocked()
 		} else {
 			for i, cand := range p.waiters {
 				if cand == w {
@@ -76,9 +89,6 @@ func (p *WorkerPool) Acquire(ctx context.Context) error {
 			}
 		}
 		p.mu.Unlock()
-		if notify != nil {
-			notify()
-		}
 		return ctx.Err()
 	}
 }
@@ -86,22 +96,19 @@ func (p *WorkerPool) Acquire(ctx context.Context) error {
 // Release returns one acquired worker slot to the pool.
 func (p *WorkerPool) Release() {
 	p.mu.Lock()
-	notify := p.releaseLocked()
+	p.releaseLocked()
 	p.mu.Unlock()
-	if notify != nil {
-		notify()
-	}
 }
 
-func (p *WorkerPool) releaseLocked() func() {
-	if p.inUse > 0 {
-		p.inUse--
+func (p *WorkerPool) releaseLocked() {
+	if p.inUse <= 0 {
+		return
 	}
+	p.inUse--
 	p.wakeWaitersLocked()
 	if p.inUse < p.limit && len(p.waiters) == 0 {
-		return p.onRelease
+		p.scheduleNotifyLocked()
 	}
-	return nil
 }
 
 func (p *WorkerPool) wakeWaitersLocked() {
@@ -116,6 +123,34 @@ func (p *WorkerPool) wakeWaitersLocked() {
 	}
 }
 
+func (p *WorkerPool) scheduleNotifyLocked() {
+	if p.onRelease == nil {
+		return
+	}
+	p.notifyPending = true
+	if p.notifying {
+		return
+	}
+	p.notifying = true
+	go p.drainNotify()
+}
+
+func (p *WorkerPool) drainNotify() {
+	for {
+		p.mu.Lock()
+		if !p.notifyPending || p.onRelease == nil {
+			p.notifyPending = false
+			p.notifying = false
+			p.mu.Unlock()
+			return
+		}
+		fn := p.onRelease
+		p.notifyPending = false
+		p.mu.Unlock()
+		fn()
+	}
+}
+
 // Resize updates the pool's maximum concurrency at runtime (e.g. after config
 // hot-reload). Shrinking lets currently active workers finish without
 // interruption; growing immediately wakes queued waiters.
@@ -124,16 +159,13 @@ func (p *WorkerPool) Resize(limit int) {
 		limit = 1
 	}
 	p.mu.Lock()
+	oldLimit := p.limit
 	p.limit = limit
 	p.wakeWaitersLocked()
-	var notify func()
-	if p.inUse < p.limit && len(p.waiters) == 0 {
-		notify = p.onRelease
+	if p.limit > oldLimit && p.inUse < p.limit && len(p.waiters) == 0 {
+		p.scheduleNotifyLocked()
 	}
 	p.mu.Unlock()
-	if notify != nil {
-		notify()
-	}
 }
 
 // Limit returns the current maximum concurrency.

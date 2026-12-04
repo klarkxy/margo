@@ -59,7 +59,6 @@ func TestWorkerPoolSharedMultiJobA2B3Cap5(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatalf("timed out waiting for 5 concurrent workers (active=%d)", active.Load())
 	}
-	// Give any excess goroutines a moment to prove they stay blocked at 5.
 	time.Sleep(30 * time.Millisecond)
 	if got := peak.Load(); got != 5 {
 		t.Fatalf("peak concurrency = %d, want 5", got)
@@ -76,33 +75,161 @@ func TestWorkerPoolSharedMultiJobA2B3Cap5(t *testing.T) {
 	}
 }
 
-func TestWorkerPoolCancelWaiterNoLeak(t *testing.T) {
+func TestWorkerPoolFIFOOrderAndMiddleCancel(t *testing.T) {
 	pool := NewWorkerPool(1)
 	if err := pool.Acquire(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	errCh := make(chan error, 1)
-	go func() {
-		errCh <- pool.Acquire(ctx)
-	}()
-	time.Sleep(20 * time.Millisecond)
-	cancel()
+	order := make(chan int, 3)
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	err2Ch := make(chan error, 1)
 
-	if err := <-errCh; err == nil {
-		t.Fatal("expected canceled Acquire to return error")
+	waiterQueued := func(n int) {
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			pool.mu.Lock()
+			got := len(pool.waiters)
+			pool.mu.Unlock()
+			if got == n {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %d queued waiters", n)
 	}
+
+	go func() {
+		if err := pool.Acquire(context.Background()); err == nil {
+			order <- 1
+			pool.Release()
+		}
+	}()
+	waiterQueued(1)
+
+	go func() {
+		err2Ch <- pool.Acquire(ctx2)
+	}()
+	waiterQueued(2)
+
+	go func() {
+		if err := pool.Acquire(context.Background()); err == nil {
+			order <- 3
+			pool.Release()
+		}
+	}()
+	waiterQueued(3)
+
+	cancel2()
+	if err := <-err2Ch; err == nil {
+		t.Fatal("expected middle waiter to fail with context.Canceled")
+	}
+
 	pool.Release()
+	first := <-order
+	second := <-order
+	if first != 1 || second != 3 {
+		t.Fatalf("FIFO order = [%d, %d], want [1, 3]", first, second)
+	}
 	if pool.InUse() != 0 || pool.Available() != 1 {
-		t.Fatalf("slot leaked after cancel: InUse=%d Available=%d", pool.InUse(), pool.Available())
+		t.Fatalf("final InUse=%d Available=%d, want 0/1", pool.InUse(), pool.Available())
 	}
 }
 
-func TestWorkerPoolResizeAndOnRelease(t *testing.T) {
-	pool := NewWorkerPool(2)
-	var idleSignals atomic.Int32
-	pool.SetOnRelease(func() { idleSignals.Add(1) })
+func TestWorkerPoolCanceledGrantHandoffRace(t *testing.T) {
+	pool := NewWorkerPool(1)
+	for i := 0; i < 200; i++ {
+		if err := pool.Acquire(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		ctxB, cancelB := context.WithCancel(context.Background())
+		bDone := make(chan error, 1)
+		cDone := make(chan error, 1)
+
+		go func() { bDone <- pool.Acquire(ctxB) }()
+		for {
+			pool.mu.Lock()
+			n := len(pool.waiters)
+			pool.mu.Unlock()
+			if n >= 1 {
+				break
+			}
+			time.Sleep(time.Microsecond)
+		}
+		go func() { cDone <- pool.Acquire(context.Background()) }()
+		for {
+			pool.mu.Lock()
+			n := len(pool.waiters)
+			pool.mu.Unlock()
+			if n >= 2 {
+				break
+			}
+			time.Sleep(time.Microsecond)
+		}
+
+		go cancelB()
+		pool.Release()
+
+		if errB := <-bDone; errB == nil {
+			pool.Release()
+		}
+		select {
+		case errC := <-cDone:
+			if errC != nil {
+				t.Fatalf("iter %d: C Acquire failed: %v", i, errC)
+			}
+			pool.Release()
+		case <-time.After(time.Second):
+			t.Fatalf("iter %d: C deadlocked (InUse=%d)", i, pool.InUse())
+		}
+		if pool.InUse() != 0 {
+			t.Fatalf("iter %d: slot leak InUse=%d", i, pool.InUse())
+		}
+	}
+}
+
+func TestWorkerPoolResizeClampAndOnReleaseBehavior(t *testing.T) {
+	pool := NewWorkerPool(0)
+	if pool.Limit() != 1 {
+		t.Fatalf("NewWorkerPool(0).Limit() = %d, want 1", pool.Limit())
+	}
+	pool.Resize(0)
+	if pool.Limit() != 1 {
+		t.Fatalf("Resize(0).Limit() = %d, want 1", pool.Limit())
+	}
+
+	signalCh := make(chan struct{}, 10)
+	var signalCount atomic.Int32
+	pool.SetOnRelease(func() {
+		signalCount.Add(1)
+		select {
+		case signalCh <- struct{}{}:
+		default:
+		}
+	})
+
+	// Extra Release at inUse == 0 must not underflow or fire onRelease.
+	pool.Release()
+	time.Sleep(20 * time.Millisecond)
+	if pool.InUse() != 0 || signalCount.Load() != 0 {
+		t.Fatalf("underflow Release: InUse=%d signals=%d", pool.InUse(), signalCount.Load())
+	}
+
+	// Grow to 2 -> fires onRelease because new idle slot opened.
+	pool.Resize(2)
+	select {
+	case <-signalCh:
+	case <-time.After(time.Second):
+		t.Fatal("expected onRelease on Resize growth")
+	}
+
+	// Same-size Resize must NOT fire onRelease.
+	before := signalCount.Load()
+	pool.Resize(2)
+	time.Sleep(20 * time.Millisecond)
+	if signalCount.Load() != before {
+		t.Fatalf("no-op Resize fired onRelease (%d -> %d)", before, signalCount.Load())
+	}
 
 	if err := pool.Acquire(context.Background()); err != nil {
 		t.Fatal(err)
@@ -111,37 +238,82 @@ func TestWorkerPoolResizeAndOnRelease(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Queue a 3rd waiter, then grow limit to 4 -> wakes waiter + signals idle for 4th slot.
+	// Queue 3rd waiter, grow to 4 -> wakes 3rd waiter and opens 4th idle slot.
 	acquired := make(chan struct{})
 	go func() {
 		if err := pool.Acquire(context.Background()); err == nil {
 			close(acquired)
 		}
 	}()
-	time.Sleep(20 * time.Millisecond)
+	for {
+		pool.mu.Lock()
+		n := len(pool.waiters)
+		pool.mu.Unlock()
+		if n == 1 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
 	pool.Resize(4)
-
 	select {
 	case <-acquired:
 	case <-time.After(time.Second):
 		t.Fatal("Resize(4) did not wake queued waiter")
 	}
-	if pool.InUse() != 3 || pool.Available() != 1 {
-		t.Fatalf("after Resize(4): InUse=%d Available=%d, want 3/1", pool.InUse(), pool.Available())
-	}
-	if idleSignals.Load() == 0 {
-		t.Fatal("expected OnRelease to fire when free slot opened after Resize")
+	select {
+	case <-signalCh:
+	case <-time.After(time.Second):
+		t.Fatal("expected onRelease after Resize(4) opened idle slot")
 	}
 
-	// Shrink limit to 1 while 3 workers are active: Available must be 0.
+	// Shrink to 1 while 3 workers are active: no spurious onRelease.
+	before = signalCount.Load()
 	pool.Resize(1)
 	if pool.Available() != 0 {
-		t.Fatalf("Available after Resize(1) with 3 inUse = %d, want 0", pool.Available())
+		t.Fatalf("Available after shrink = %d, want 0", pool.Available())
+	}
+	// First two releases still leave inUse >= limit (2, then 1): no onRelease.
+	pool.Release()
+	pool.Release()
+	time.Sleep(20 * time.Millisecond)
+	if signalCount.Load() != before {
+		t.Fatalf("shrink/over-limit releases fired onRelease (%d -> %d)", before, signalCount.Load())
+	}
+	// Final release drops inUse to 0 (< limit 1): fires onRelease.
+	pool.Release()
+	select {
+	case <-signalCh:
+	case <-time.After(time.Second):
+		t.Fatal("expected onRelease once inUse dropped below shrunk limit")
+	}
+}
+
+func TestWorkerPoolOnReleaseReentrantNoStackOverflow(t *testing.T) {
+	pool := NewWorkerPool(5)
+	done := make(chan struct{})
+	var calls atomic.Int32
+	pool.SetOnRelease(func() {
+		n := calls.Add(1)
+		// Re-entrant same-size Resize and extra Release must not recurse or hang.
+		pool.Resize(pool.Limit())
+		pool.Release()
+		if n == 1 {
+			close(done)
+		}
+	})
+
+	if err := pool.Acquire(context.Background()); err != nil {
+		t.Fatal(err)
 	}
 	pool.Release()
-	pool.Release()
-	pool.Release()
-	if pool.InUse() != 0 || pool.Available() != 1 {
-		t.Fatalf("final InUse=%d Available=%d, want 0/1", pool.InUse(), pool.Available())
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("re-entrant onRelease did not complete")
+	}
+	time.Sleep(20 * time.Millisecond)
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("expected 1 onRelease call, got %d", got)
 	}
 }
