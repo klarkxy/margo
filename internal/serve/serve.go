@@ -67,6 +67,7 @@ func Run(ctx context.Context, logw io.Writer) error {
 		fmt.Fprintf(logw, time.Now().Format("2006-01-02 15:04:05")+" "+format+"\n", args...)
 	}})
 	handler := api.NewServer(db, github, store.LoadConfig)
+	handler.SetWake(svc.Wake)
 	addr, stopServer, err := api.Listen(ctx, handler, "")
 	if err != nil {
 		return err

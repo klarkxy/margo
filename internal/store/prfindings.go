@@ -94,20 +94,35 @@ func (db *DB) SetPRFindingStatus(repo string, number int, findingID, status, hea
 }
 
 func (db *DB) LatestPostedDraft(owner, repo string, number int) (Draft, bool, error) {
-	drafts, err := db.ListDrafts()
+	rows, err := db.sql.Query(
+		`SELECT data FROM drafts WHERE owner = ? AND repo = ? AND number = ? AND status = ? ORDER BY created_at DESC`,
+		strings.ToLower(owner), strings.ToLower(repo), number, DraftPosted,
+	)
 	if err != nil {
 		return Draft{}, false, err
 	}
+	defer rows.Close()
 	var best Draft
 	found := false
-	for _, draft := range drafts {
-		if !strings.EqualFold(draft.Owner, owner) || !strings.EqualFold(draft.Repo, repo) || draft.Number != number || draft.Status != DraftPosted || draft.Posted == nil {
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return Draft{}, false, err
+		}
+		var draft Draft
+		if err := json.Unmarshal([]byte(raw), &draft); err != nil {
+			return Draft{}, false, err
+		}
+		if draft.Posted == nil {
 			continue
 		}
 		if !found || draft.Posted.PostedAt.After(best.Posted.PostedAt) {
 			best = draft
 			found = true
 		}
+	}
+	if err := rows.Err(); err != nil {
+		return Draft{}, false, err
 	}
 	return best, found, nil
 }
