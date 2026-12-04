@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -274,7 +275,7 @@ func writePostCheckoutHook(t *testing.T, hookPath, marker string) {
 		t.Fatal(err)
 	}
 	quoted := "'" + strings.ReplaceAll(filepath.ToSlash(marker), "'", `'"'"'`) + "'"
-	script := "#!/bin/sh\nprintf '%s\n' fired > " + quoted + "\n"
+	script := "#!/bin/sh\nprintf '%s\\n' fired > " + quoted + "\n"
 	if err := os.WriteFile(hookPath, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -455,5 +456,20 @@ func TestPreparePRIncrementalMergeCommitFallback(t *testing.T) {
 	defer cleanup()
 	if input.FullReason != "merge commits since the last published review" || input.Since != "" {
 		t.Fatalf("merge fallback reason=%q since=%q", input.FullReason, input.Since)
+	}
+}
+
+func TestLockRepoRespectsContextCancel(t *testing.T) {
+	dir := t.TempDir()
+	unlock, err := lockRepo(context.Background(), dir)
+	if err != nil {
+		t.Fatalf("initial lockRepo failed: %v", err)
+	}
+	defer unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	if _, err := lockRepo(ctx, dir); err == nil {
+		t.Fatal("expected lockRepo to return context deadline error while lock is held")
 	}
 }

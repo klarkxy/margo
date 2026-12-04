@@ -180,14 +180,17 @@ func ReviewPR(ctx context.Context, d Deps, req PRRequest) (PRResult, error) {
 	}
 	var metaWG sync.WaitGroup
 	var priors []source.PriorFinding
-	if len(priorRows) > 0 {
+	if len(priorRows) > 0 && baselineOK && !strings.EqualFold(pr.HeadSHA, baseline.HeadSHA) {
 		metaWG.Add(1)
 		go func() {
 			defer metaWG.Done()
 			comments, cerr := client.ListPullComments(metaCtx, req.Owner, req.Repo, req.Number)
 			if cerr != nil {
-				if metaCtx.Err() == nil {
+				if !errors.Is(cerr, context.Canceled) && !errors.Is(cerr, context.DeadlineExceeded) {
 					warnf("warning: could not read pull comments: %v\n", cerr)
+				}
+				if metaCtx.Err() != nil {
+					return
 				}
 			}
 			built := make([]source.PriorFinding, 0, len(priorRows))
@@ -234,7 +237,7 @@ func ReviewPR(ctx context.Context, d Deps, req PRRequest) (PRResult, error) {
 			defer metaWG.Done()
 			issue, ierr := client.GetIssue(metaCtx, req.Owner, req.Repo, issueNumber)
 			if ierr != nil {
-				if metaCtx.Err() == nil {
+				if !errors.Is(ierr, context.Canceled) && !errors.Is(ierr, context.DeadlineExceeded) {
 					warnf("warning: could not fetch linked issue #%d: %v\n", issueNumber, ierr)
 				}
 				return

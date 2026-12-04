@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -197,23 +198,51 @@ func prepareWorktree(ctx context.Context, dir string) (*ReviewInput, func(), err
 
 var (
 	repoLocksMu sync.Mutex
-	repoLocks   = map[string]*sync.Mutex{}
+	repoLocks   = map[string]chan struct{}{}
 	worktreeSeq atomic.Uint64
 )
 
-func repoMutex(dir string) *sync.Mutex {
+func canonicalLockKey(dir string) string {
 	key := filepath.Clean(dir)
 	if abs, err := filepath.Abs(key); err == nil {
 		key = abs
 	}
+	if evaluated, err := filepath.EvalSymlinks(key); err == nil {
+		key = filepath.Clean(evaluated)
+	}
+	if runtime.GOOS == "windows" {
+		key = strings.ToLower(key)
+	}
+	return key
+}
+
+func repoSem(dir string) chan struct{} {
+	key := canonicalLockKey(dir)
 	repoLocksMu.Lock()
-	mu := repoLocks[key]
-	if mu == nil {
-		mu = &sync.Mutex{}
-		repoLocks[key] = mu
+	sem := repoLocks[key]
+	if sem == nil {
+		sem = make(chan struct{}, 1)
+		repoLocks[key] = sem
 	}
 	repoLocksMu.Unlock()
-	return mu
+	return sem
+}
+
+func lockRepo(ctx context.Context, dir string) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	sem := repoSem(dir)
+	select {
+	case sem <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-sem
+			return nil, err
+		}
+		return func() { <-sem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 func PreparePR(ctx context.Context, opts PROptions) (*ReviewInput, func(), error) {
@@ -244,28 +273,30 @@ func PreparePR(ctx context.Context, opts PROptions) (*ReviewInput, func(), error
 	}
 	headRef := fmt.Sprintf("refs/margo/pull/%d/head", opts.PR.Number)
 	fetchSpec := fmt.Sprintf("+refs/pull/%d/head:%s", opts.PR.Number, headRef)
-	repoMu := repoMutex(abs)
-	repoMu.Lock()
+	unlock, err := lockRepo(ctx, abs)
+	if err != nil {
+		return nil, nil, err
+	}
 	fetchArgs := []string{"fetch", "--no-tags", "--no-write-fetch-head", remote, fetchSpec}
 	needBase := !commitExists(ctx, abs, opts.BaseSHA)
 	if needBase {
 		fetchArgs = append(fetchArgs, opts.BaseSHA)
 	}
 	_, fetchErr := gitRun(ctx, abs, fetchArgs...)
-	if fetchErr != nil && needBase {
+	if fetchErr != nil && needBase && ctx.Err() == nil {
 		// Fall back to fetching PR head and base separately if the remote
 		// rejects combined refspec + raw SHA fetch.
 		_, fetchErr = gitRun(ctx, abs, "fetch", "--no-tags", "--no-write-fetch-head", remote, fetchSpec)
-		if fetchErr == nil && !commitExists(ctx, abs, opts.BaseSHA) {
+		if fetchErr == nil && ctx.Err() == nil && !commitExists(ctx, abs, opts.BaseSHA) {
 			_, fetchErr = gitRun(ctx, abs, "fetch", "--no-tags", "--no-write-fetch-head", remote, opts.BaseSHA)
 		}
 	}
 	if fetchErr != nil {
-		repoMu.Unlock()
+		unlock()
 		return nil, nil, fetchErr
 	}
 	fetchedHead, err := resolveCommit(ctx, abs, headRef)
-	repoMu.Unlock()
+	unlock()
 	if err != nil {
 		return nil, nil, fmt.Errorf("resolve fetched PR head: %w", err)
 	}
@@ -281,9 +312,13 @@ func PreparePR(ctx context.Context, opts PROptions) (*ReviewInput, func(), error
 	case strings.EqualFold(opts.Since, opts.HeadSHA):
 		reason = "no new commits since the last published review"
 	case !commitExists(ctx, abs, opts.Since):
-		repoMu.Lock()
+		unlockSince, lockErr := lockRepo(ctx, abs)
+		if lockErr != nil {
+			cleanup()
+			return nil, nil, lockErr
+		}
 		_, fetchErr := gitRun(ctx, abs, "fetch", "--no-tags", "--no-write-fetch-head", remote, opts.Since)
-		repoMu.Unlock()
+		unlockSince()
 		if fetchErr != nil || !commitExists(ctx, abs, opts.Since) {
 			reason = "last reviewed head is not available"
 		}
@@ -362,10 +397,12 @@ func PruneWorktrees(ctx context.Context, repoDir string) {
 	if err != nil {
 		return
 	}
-	repoMu := repoMutex(repoDir)
-	repoMu.Lock()
+	unlock, err := lockRepo(ctx, repoDir)
+	if err != nil {
+		return
+	}
 	_, _ = gitRun(ctx, repoDir, "worktree", "prune")
-	repoMu.Unlock()
+	unlock()
 	cleanStaleWorktrees(filepath.Join(cache, "worktrees"), 24*time.Hour)
 }
 
@@ -383,27 +420,32 @@ func prepareCommittedRange(ctx context.Context, dir, baseSHA, headSHA string, mo
 	if err := os.MkdirAll(worktrees, 0o755); err != nil {
 		return nil, nil, err
 	}
-	PruneWorktrees(ctx, dir)
 	headLabel := headSHA
 	if len(headLabel) > 12 {
 		headLabel = headLabel[:12]
 	}
-	path := filepath.Join(worktrees, fmt.Sprintf("%s-%d-%d", headLabel, time.Now().UnixNano(), worktreeSeq.Add(1)))
-	repoMu := repoMutex(dir)
-	repoMu.Lock()
+	path := filepath.Join(worktrees, fmt.Sprintf("%s-%d-%d-%d", headLabel, time.Now().UnixNano(), os.Getpid(), worktreeSeq.Add(1)))
+	unlock, err := lockRepo(ctx, dir)
+	if err != nil {
+		return nil, nil, err
+	}
+	_, _ = gitRun(ctx, dir, "worktree", "prune")
 	_, wtErr := gitRun(ctx, dir, "worktree", "add", "--detach", path, headSHA)
-	repoMu.Unlock()
+	unlock()
+	cleanStaleWorktrees(worktrees, 24*time.Hour)
 	if wtErr != nil {
 		return nil, nil, wtErr
 	}
 	cleanup := func() {
+		// Acquire the per-repo lock BEFORE starting the 30s command timeout so
+		// waiting behind a long git fetch never exhausts the remove/prune budget.
+		unlockCleanup, _ := lockRepo(context.Background(), dir)
+		defer unlockCleanup()
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		repoMu.Lock()
 		_, _ = gitRun(ctx, dir, "worktree", "remove", "--force", path)
-		_, _ = gitRun(ctx, dir, "worktree", "prune")
-		repoMu.Unlock()
 		_ = os.RemoveAll(path)
+		_, _ = gitRun(ctx, dir, "worktree", "prune")
 	}
 	out, err := gitRun(ctx, dir, "diff", "--no-color", "--no-ext-diff", "--find-renames", "-U3", mergeBase, headSHA)
 	if err != nil {
