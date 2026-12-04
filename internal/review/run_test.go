@@ -215,8 +215,13 @@ func surveyTestInput(t *testing.T) *source.ReviewInput {
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("git init: %s", out)
 	}
-	file := &diff.File{Path: "x.go", Status: diff.StatusModified, Added: 1, Hunks: []*diff.Hunk{{HeadStart: 1, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, Text: "package x", HeadLine: 1}}}}}
-	return &source.ReviewInput{Mode: source.ModeWorktree, RepoDir: dir, MainDir: dir, Base: "base", Diff: &diff.Set{Files: []*diff.File{file}}}
+	files := []*diff.File{
+		{Path: "x.go", Status: diff.StatusModified, Added: 1, Hunks: []*diff.Hunk{{HeadStart: 1, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, Text: "package x", HeadLine: 1}}}}},
+		{Path: "y.go", Status: diff.StatusModified, Added: 1, Hunks: []*diff.Hunk{{HeadStart: 1, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, Text: "package y", HeadLine: 1}}}}},
+		{Path: "z.go", Status: diff.StatusModified, Added: 1, Hunks: []*diff.Hunk{{HeadStart: 1, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, Text: "package z", HeadLine: 1}}}}},
+		{Path: "w.go", Status: diff.StatusModified, Added: 1, Hunks: []*diff.Hunk{{HeadStart: 1, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, Text: "package w", HeadLine: 1}}}}},
+	}
+	return &source.ReviewInput{Mode: source.ModeWorktree, RepoDir: dir, MainDir: dir, Base: "base", Diff: &diff.Set{Files: files}}
 }
 
 func TestSurveyPipelineAndForkedPrefixes(t *testing.T) {
@@ -342,17 +347,28 @@ func TestSurveyPlannerInvalidFallsBackToGroups(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var plannerFailed, groupReviewer bool
+	var plannerFailed, directionReviewer bool
 	for _, a := range result.Agents {
 		if a.Kind == "planner" && a.Failed {
 			plannerFailed = true
 		}
-		if a.Name == "reviewer-g1" {
-			groupReviewer = true
+		if a.Name == "reviewer-d1" {
+			directionReviewer = true
 		}
 	}
-	if !plannerFailed || !groupReviewer {
-		t.Fatalf("plannerFailed=%v groupReviewer=%v agents=%v", plannerFailed, groupReviewer, result.Agents)
+	if !plannerFailed || !directionReviewer {
+		t.Fatalf("plannerFailed=%v directionReviewer=%v agents=%v", plannerFailed, directionReviewer, result.Agents)
+	}
+	// Verify the fallback reviewer inherited survey history instead of restarting from scratch.
+	if len(streamer.requests) < 5 {
+		t.Fatalf("expected 5 requests, got %d", len(streamer.requests))
+	}
+	if streamer.requests[1].ToolChoice != "none" {
+		t.Fatalf("planner ToolChoice = %q, want none", streamer.requests[1].ToolChoice)
+	}
+	fallbackMsgs := streamer.requests[len(streamer.requests)-1].Messages
+	if len(fallbackMsgs) < 3 {
+		t.Fatalf("expected fallback reviewer to inherit survey messages, got %d messages", len(fallbackMsgs))
 	}
 }
 
@@ -932,5 +948,34 @@ func TestSingleDirectionPlanRunsOneReviewer(t *testing.T) {
 	}
 	if streamer.requests != 3 {
 		t.Fatalf("requests %d", streamer.requests)
+	}
+}
+
+func TestSmallChangeHitsFastPath(t *testing.T) {
+	dir := t.TempDir()
+	cmd := exec.Command("git", "init")
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init: %s", out)
+	}
+	file := &diff.File{Path: "x.go", Status: diff.StatusModified, Added: 2, Deleted: 1, Hunks: []*diff.Hunk{{HeadStart: 1, HeadCount: 2, Lines: []diff.Line{{Kind: diff.LineAdded, Text: "package x", HeadLine: 1}}}}}
+	input := &source.ReviewInput{Mode: source.ModeWorktree, RepoDir: dir, MainDir: dir, Base: "base", Diff: &diff.Set{Files: []*diff.File{file}}}
+
+	streamer := &sequenceStreamer{responses: [][]llm.Event{
+		terminalEvents("", `{"findings":[]}`),
+	}}
+	artifacts, err := NewArtifacts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := Run(context.Background(), Options{Input: input, Client: streamer, Model: "fake", Plan: "survey", Artifacts: artifacts})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if len(streamer.requests) != 1 {
+		t.Fatalf("expected 1 LLM request on fast-path, got %d", len(streamer.requests))
+	}
+	if len(result.Agents) != 1 || result.Agents[0].Name != "reviewer-g1" {
+		t.Fatalf("expected single reviewer-g1 on fast-path, got %+v", result.Agents)
 	}
 }
