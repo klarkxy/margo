@@ -181,10 +181,10 @@ func listMagpieModels(ctx context.Context, provider Provider, forceRefresh bool)
 	go func() {
 		// Decouple the shared in-flight request from the first caller's
 		// cancellation so aborting one review never poisons concurrent healthy
-		// callers awaiting the same /v1/models fetch.
-		reqCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
-		defer cancel()
-		models, err := fetchMagpieModelsWithRetry(reqCtx, provider)
+		// callers awaiting the same /v1/models fetch. Per-attempt timeouts are
+		// governed by listModelsAttemptCap (2m) so cold startups succeed and
+		// timeouts remain classified as transient listModelsTimeoutError.
+		models, err := fetchMagpieModelsWithRetry(context.WithoutCancel(ctx), provider)
 		magpieCacheMu.Lock()
 		if magpieModelsFly[key] == call {
 			delete(magpieModelsFly, key)
