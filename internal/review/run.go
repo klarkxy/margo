@@ -27,6 +27,7 @@ type Options struct {
 	Language      string
 	Plan          string
 	Concurrency   int
+	Pool          *WorkerPool
 	ContextWindow int
 	IdleTimeout   time.Duration
 	Timeout       time.Duration
@@ -97,6 +98,9 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	}
 	if opts.Concurrency <= 0 {
 		opts.Concurrency = 3
+	}
+	if opts.Pool == nil {
+		opts.Pool = NewWorkerPool(opts.Concurrency)
 	}
 	var progressMu sync.Mutex
 	progress := func(stage string) {
@@ -349,6 +353,27 @@ func decodeRechecks(raw json.RawMessage) []struct {
 	return payload.Rechecks
 }
 
+func effectivePool(opts Options) *WorkerPool {
+	if opts.Pool != nil {
+		return opts.Pool
+	}
+	limit := opts.Concurrency
+	if limit <= 0 {
+		limit = 3
+	}
+	return NewWorkerPool(limit)
+}
+
+func acquireWorkerSlot(ctx context.Context, pool *WorkerPool) (func(), error) {
+	if pool == nil {
+		return func() {}, nil
+	}
+	if err := pool.Acquire(ctx); err != nil {
+		return nil, err
+	}
+	return pool.Release, nil
+}
+
 func runRecheck(ctx context.Context, opts Options, common CommonPrompts, toolset []agent.Tool, artifacts *Artifacts, addUsage func(string, llm.Usage), history []llm.Message, progress func(string)) recheckOutcome {
 	report := AgentReport{Name: "recheck", Kind: "recheck"}
 	out := recheckOutcome{report: report}
@@ -372,6 +397,12 @@ func runRecheck(ctx context.Context, opts Options, common CommonPrompts, toolset
 		finish(err)
 		return out
 	}
+	release, err := acquireWorkerSlot(ctx, opts.Pool)
+	if err != nil {
+		finish(err)
+		return out
+	}
+	defer release()
 	cfg := agent.RunConfig{Model: opts.Model, Effort: opts.Effort, System: common.System, Tools: toolset, Finish: jsonFinish(rechecksSchema(), logger), MaxTurns: 60, ContextWindow: opts.ContextWindow, IdleTimeout: opts.IdleTimeout, Logger: logger, History: history}
 	initial := initialParts(common, RecheckTask(prior, opts.Language))
 	if history != nil {
@@ -547,6 +578,14 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 		report.Error = err.Error()
 		return agent.Result{}, report, err
 	}
+	release, err := acquireWorkerSlot(ctx, opts.Pool)
+	if err != nil {
+		report.Failed = true
+		report.Stats.Failed = true
+		report.Error = err.Error()
+		return agent.Result{}, report, err
+	}
+	defer release()
 	contextWindow := opts.ContextWindow
 	if contextWindow > 0 {
 		contextWindow /= 2
@@ -580,6 +619,14 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 		report.Error = err.Error()
 		return nil, report, err
 	}
+	release, err := acquireWorkerSlot(ctx, opts.Pool)
+	if err != nil {
+		report.Failed = true
+		report.Stats.Failed = true
+		report.Error = err.Error()
+		return nil, report, err
+	}
+	defer release()
 	cfg := agent.RunConfig{
 		Model:           opts.Model,
 		Effort:          opts.Effort,
@@ -618,6 +665,7 @@ func runDirectionReviewers(ctx context.Context, opts Options, common CommonPromp
 	failures := make([]Failure, len(directions))
 	errs := make([]error, len(directions))
 	reports := make([]AgentReport, len(directions))
+	pool := effectivePool(opts)
 	var wg sync.WaitGroup
 	var progressMu sync.Mutex
 	done := 0
@@ -652,6 +700,12 @@ func runDirectionReviewers(ctx context.Context, opts Options, common CommonPromp
 				fail(err)
 				return
 			}
+			release, err := acquireWorkerSlot(ctx, pool)
+			if err != nil {
+				fail(fmt.Errorf("direction %d: %w", k, err))
+				return
+			}
+			defer release()
 			cfg := agent.RunConfig{
 				Model:         opts.Model,
 				Effort:        opts.Effort,
@@ -707,7 +761,7 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 	failures := make([]Failure, len(groups))
 	errs := make([]error, len(groups))
 	reports := make([]AgentReport, len(groups))
-	sem := make(chan struct{}, opts.Concurrency)
+	pool := effectivePool(opts)
 	var wg sync.WaitGroup
 	var progressMu sync.Mutex
 	done := 0
@@ -721,8 +775,6 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 	runOne := func(i int, firstResponse func()) {
 		defer wg.Done()
 		defer finished()
-		sem <- struct{}{}
-		defer func() { <-sem }()
 		group := groups[i]
 		name := fmt.Sprintf("reviewer-g%d", group.Index)
 		files := group.Paths()
@@ -740,6 +792,12 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 			fail(err)
 			return
 		}
+		release, err := acquireWorkerSlot(ctx, pool)
+		if err != nil {
+			fail(fmt.Errorf("reviewer group %d: %w", group.Index, err))
+			return
+		}
+		defer release()
 		task := ReviewTask(group, len(groups), common.FullDiff, opts.Language)
 		cfg := agent.RunConfig{
 			Model:           opts.Model,

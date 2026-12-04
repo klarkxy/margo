@@ -266,30 +266,39 @@ func TestSurveyPipelineAndForkedPrefixes(t *testing.T) {
 	_ = planTask
 }
 
-type parallelDirectionStreamer struct {
-	mu         sync.Mutex
-	want       int
-	started    int
-	allStarted chan struct{}
+type cappedPeakStreamer struct {
+	mu        sync.Mutex
+	active    int
+	peak      int
+	target    int
+	targetHit chan struct{}
+	hitOnce   sync.Once
+	releaseCh chan struct{}
 }
 
-func newParallelDirectionStreamer(want int) *parallelDirectionStreamer {
-	return &parallelDirectionStreamer{want: want, allStarted: make(chan struct{})}
-}
-
-func (s *parallelDirectionStreamer) Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.Event, error] {
+func (s *cappedPeakStreamer) Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.Event, error] {
 	s.mu.Lock()
-	s.started++
-	if s.started == s.want {
-		close(s.allStarted)
+	s.active++
+	if s.active > s.peak {
+		s.peak = s.active
+	}
+	if s.target > 0 && s.active == s.target {
+		s.hitOnce.Do(func() { close(s.targetHit) })
 	}
 	s.mu.Unlock()
 	return func(yield func(llm.Event, error) bool) {
-		select {
-		case <-s.allStarted:
-		case <-ctx.Done():
-			yield(llm.Event{}, ctx.Err())
-			return
+		defer func() {
+			s.mu.Lock()
+			s.active--
+			s.mu.Unlock()
+		}()
+		if s.releaseCh != nil {
+			select {
+			case <-s.releaseCh:
+			case <-ctx.Done():
+				yield(llm.Event{}, ctx.Err())
+				return
+			}
 		}
 		for _, ev := range terminalEvents("", `{"findings":[]}`) {
 			if !yield(ev, nil) {
@@ -299,34 +308,109 @@ func (s *parallelDirectionStreamer) Stream(ctx context.Context, req llm.Request)
 	}
 }
 
-func (s *parallelDirectionStreamer) startedCount() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.started
-}
-
-func TestDirectionReviewersIgnoreConcurrency(t *testing.T) {
+func TestDirectionReviewersRespectWorkerPool(t *testing.T) {
 	directions := make([]Direction, 5)
 	for i := range directions {
 		directions[i] = Direction{Name: fmt.Sprintf("direction %d", i+1), Focus: "focus", Questions: []string{"question"}}
 	}
-	streamer := newParallelDirectionStreamer(len(directions))
+	pool := NewWorkerPool(2)
+	streamer := &cappedPeakStreamer{target: 2, targetHit: make(chan struct{}), releaseCh: make(chan struct{})}
 	artifacts, err := NewArtifacts()
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer artifacts.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	_, failures, _, err := runDirectionReviewers(ctx, Options{Client: streamer, Model: "fake", Concurrency: 1}, CommonPrompts{}, directions, agent.Result{}, nil, artifacts, func(string, llm.Usage) {}, func(string) {})
+	done := make(chan error, 1)
+	go func() {
+		_, failures, _, err := runDirectionReviewers(ctx, Options{Client: streamer, Model: "fake", Pool: pool}, CommonPrompts{}, directions, agent.Result{}, nil, artifacts, func(string, llm.Usage) {}, func(string) {})
+		if err != nil {
+			done <- err
+			return
+		}
+		if len(failures) != 0 {
+			done <- fmt.Errorf("failures: %v", failures)
+			return
+		}
+		done <- nil
+	}()
+	select {
+	case <-streamer.targetHit:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for 2 active workers")
+	}
+	time.Sleep(30 * time.Millisecond)
+	streamer.mu.Lock()
+	peak := streamer.peak
+	streamer.mu.Unlock()
+	if peak != 2 {
+		t.Fatalf("peak concurrency = %d, want 2", peak)
+	}
+	close(streamer.releaseCh)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if pool.InUse() != 0 {
+		t.Fatalf("pool leaked slots: InUse=%d", pool.InUse())
+	}
+}
+
+func TestSharedWorkerPoolMultiJobDirectionsA2B3Cap5(t *testing.T) {
+	pool := NewWorkerPool(5)
+	streamer := &cappedPeakStreamer{target: 5, targetHit: make(chan struct{}), releaseCh: make(chan struct{})}
+	dirsA := []Direction{
+		{Name: "a1", Focus: "f", Questions: []string{"q"}},
+		{Name: "a2", Focus: "f", Questions: []string{"q"}},
+	}
+	dirsB := []Direction{
+		{Name: "b1", Focus: "f", Questions: []string{"q"}},
+		{Name: "b2", Focus: "f", Questions: []string{"q"}},
+		{Name: "b3", Focus: "f", Questions: []string{"q"}},
+		{Name: "b4", Focus: "f", Questions: []string{"q"}},
+		{Name: "b5", Focus: "f", Questions: []string{"q"}},
+	}
+	artA, err := NewArtifacts()
 	if err != nil {
-		t.Fatalf("%v failures=%v", err, failures)
+		t.Fatal(err)
 	}
-	if len(failures) != 0 {
-		t.Fatalf("failures %#v", failures)
+	defer artA.Close()
+	artB, err := NewArtifacts()
+	if err != nil {
+		t.Fatal(err)
 	}
-	if got := streamer.startedCount(); got != len(directions) {
-		t.Fatalf("started %d direction requests, want %d", got, len(directions))
+	defer artB.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	errCh := make(chan error, 2)
+	go func() {
+		_, _, _, err := runDirectionReviewers(ctx, Options{Client: streamer, Model: "fake", Pool: pool}, CommonPrompts{}, dirsA, agent.Result{}, nil, artA, func(string, llm.Usage) {}, func(string) {})
+		errCh <- err
+	}()
+	go func() {
+		_, _, _, err := runDirectionReviewers(ctx, Options{Client: streamer, Model: "fake", Pool: pool}, CommonPrompts{}, dirsB, agent.Result{}, nil, artB, func(string, llm.Usage) {}, func(string) {})
+		errCh <- err
+	}()
+	select {
+	case <-streamer.targetHit:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for combined 5 workers across Job A + Job B")
+	}
+	time.Sleep(30 * time.Millisecond)
+	streamer.mu.Lock()
+	peak := streamer.peak
+	streamer.mu.Unlock()
+	if peak != 5 {
+		t.Fatalf("combined peak concurrency = %d, want 5", peak)
+	}
+	close(streamer.releaseCh)
+	for i := 0; i < 2; i++ {
+		if err := <-errCh; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if pool.InUse() != 0 || pool.Available() != 5 {
+		t.Fatalf("final pool state InUse=%d Available=%d, want 0/5", pool.InUse(), pool.Available())
 	}
 }
 
