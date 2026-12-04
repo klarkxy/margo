@@ -204,8 +204,10 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 				startRecheck(surveyRes.Messages)
 			})
 			result.Agents = append(result.Agents, plannerReport)
+			plannerFallback := false
 			if err != nil {
 				result.Failures = append(result.Failures, Failure{Agent: "planner", Error: err.Error()})
+				plannerFallback = true
 				// Survey succeeded: preserve Survey's tool transcript and cache
 				// prefix by falling back to a single default direction instead of
 				// discarding surveyRes.Messages and restarting from scratch.
@@ -217,6 +219,16 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 			}
 			startRecheck(surveyRes.Messages)
 			reviewers, reviewerFailures, reviewerAgents, err = runDirectionReviewers(ctx, opts, common, directions, surveyRes, toolset, artifacts, addUsage, progress)
+			if err != nil && plannerFallback {
+				// If the single default direction also failed, fall back to grouped
+				// review so partial groups can still deliver findings and failed
+				// files are recorded in Excluded.
+				result.Failures = append(result.Failures, reviewerFailures...)
+				result.Agents = append(result.Agents, reviewerAgents...)
+				reviewers, reviewerFailures, reviewerAgents = nil, nil, nil
+				err = nil
+				fallbackToGroups = true
+			}
 		}
 	}
 	if fallbackToGroups && len(groups) > 0 {
@@ -574,7 +586,7 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 		System:          common.System,
 		Tools:           toolset,
 		ToolChoice:      "none",
-		MaxTurns:        1,
+		MaxTurns:        3,
 		ContextWindow:   opts.ContextWindow,
 		IdleTimeout:     opts.IdleTimeout,
 		Logger:          logger,
