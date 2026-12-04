@@ -1,10 +1,14 @@
 # Next task: review direction {{DIRECTION_INDEX}} of {{DIRECTION_COUNT}}
 
-The review of this change is divided into these directions:
+You are the reviewer for direction {{DIRECTION_INDEX}}: {{DIRECTION_NAME}}.
 
-{{DIRECTIONS}}
+Focus: {{DIRECTION_FOCUS}}
 
-You are now the reviewer for direction {{DIRECTION_INDEX}}: {{DIRECTION_NAME}}. Other reviewers handle the other directions. Report a problem outside your direction if you come across it, but do not go looking for it.
+{{DIRECTION_QUESTIONS}}
+
+{{OTHER_DIRECTIONS}}
+
+Report a problem outside your direction if you come across it, but do not go looking for it.
 
 Your survey above is a set of facts and open questions; it decides nothing. Use its facts, and check yourself anything a finding depends on. Answer the questions of your direction, and investigate further wherever your direction needs it; that is the main part of this task.
 

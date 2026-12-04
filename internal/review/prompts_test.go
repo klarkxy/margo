@@ -132,3 +132,53 @@ func TestLinkedIssuesRenderAndTruncate(t *testing.T) {
 		}
 	}
 }
+
+func TestDirectionTaskShowsOnlyItsOwnDirection(t *testing.T) {
+	directions := []Direction{
+		{Name: "data flow", Focus: "the request reaches the sink", Questions: []string{"does the input reach the output?"}},
+		{Name: "error paths", Focus: "failures are handled", Questions: []string{"are errors handled?"}},
+	}
+	task := DirectionTask(directions, 1, "en")
+	for _, want := range []string{"does the input reach the output?", "the request reaches the sink", "data flow", "2. Other direction: error paths"} {
+		if !strings.Contains(task, want) {
+			t.Fatalf("task missing %q:\n%s", want, task)
+		}
+	}
+	for _, leak := range []string{"are errors handled?", "failures are handled"} {
+		if strings.Contains(task, leak) {
+			t.Fatalf("task leaks another direction: %q\n%s", leak, task)
+		}
+	}
+	other := DirectionTask(directions, 2, "en")
+	if !strings.Contains(other, "are errors handled?") || strings.Contains(other, "does the input reach the output?") {
+		t.Fatalf("second reviewer task is wrong:\n%s", other)
+	}
+	if !strings.Contains(other, "1. Other direction: data flow") {
+		t.Fatalf("second reviewer task misses the other title:\n%s", other)
+	}
+}
+
+func TestSingleDirectionTaskListsNoOtherDirection(t *testing.T) {
+	task := DirectionTask([]Direction{{Name: "only", Focus: "one risk", Questions: []string{"can it break?"}}}, 1, "en")
+	if strings.Contains(task, "Other direction") {
+		t.Fatalf("single direction task lists other directions:\n%s", task)
+	}
+	if !strings.Contains(task, "can it break?") || !strings.Contains(task, "one risk") {
+		t.Fatalf("single direction task lost its own direction:\n%s", task)
+	}
+}
+
+func TestPlanTaskCarriesChangeScaleAndFreeCount(t *testing.T) {
+	input := testInput()
+	input.Diff.Files = append(input.Diff.Files, &diff.File{Path: "y.go", Status: diff.StatusAdded, Added: 4, Deleted: 2})
+	task := PlanTask(input, "en")
+	if !strings.Contains(task, "Change scale: 2 files changed, 5 lines added, 2 lines deleted") {
+		t.Fatalf("change scale missing:\n%s", task)
+	}
+	if strings.Contains(task, "2 to 5") {
+		t.Fatalf("plan task still fixes the direction count:\n%s", task)
+	}
+	if !strings.Contains(task, "The count is your call") {
+		t.Fatalf("plan task does not leave the count to the planner:\n%s", task)
+	}
+}

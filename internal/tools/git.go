@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -24,6 +24,11 @@ func (env Env) git(ctx context.Context, dir string, args ...string) (string, err
 	cmd, err := gitx.Command(ctx, dir, args...)
 	if err != nil {
 		return "", err
+	}
+	if len(cmd.Env) == 0 {
+		cmd.Env = append(os.Environ(), "LC_ALL=C")
+	} else {
+		cmd.Env = append(cmd.Env, "LC_ALL=C")
 	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -45,13 +50,29 @@ func (env Env) git(ctx context.Context, dir string, args ...string) (string, err
 	return out, nil
 }
 
+// sanitize replaces the paths of the machine that the result must not show.
 func (env Env) sanitize(s string) string {
 	for _, root := range []string{env.RepoDir, env.MainDir} {
 		if root == "" {
 			continue
 		}
-		s = strings.ReplaceAll(s, filepath.Clean(root), "[repo]")
-		s = strings.ReplaceAll(s, filepath.ToSlash(filepath.Clean(root)), "[repo]")
+		abs, err := filepath.Abs(root)
+		if err != nil {
+			abs = root
+		}
+		forms := []string{
+			filepath.Clean(root),
+			filepath.ToSlash(filepath.Clean(root)),
+			filepath.Clean(abs),
+			filepath.ToSlash(filepath.Clean(abs)),
+			resolvePath(abs),
+		}
+		for _, form := range forms {
+			if form == "" || form == "." {
+				continue
+			}
+			s = strings.ReplaceAll(s, form, "[repo]")
+		}
 	}
 	return s
 }
@@ -63,60 +84,54 @@ func capOutput(s string, cap int) string {
 	if len(s) <= cap {
 		return s
 	}
-	end := cap
-	for end > 0 && !utf8.ValidString(s[:end]) {
-		end--
-	}
+	end := trimIncompleteUTF8(s, cap)
 	return s[:end] + "\n[output truncated]\n"
 }
 
 func splitLines(text string) []string {
-	text = strings.ReplaceAll(text, "\r\n", "\n")
-	text = strings.TrimSuffix(text, "\n")
 	if text == "" {
 		return nil
 	}
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	text = strings.TrimSuffix(text, "\n")
 	return strings.Split(text, "\n")
 }
 
-func numberedRange(text string, start, end int) (string, error) {
-	if start < 1 || end < 1 {
-		return "", fmt.Errorf("start_line and end_line must be positive")
+// trimIncompleteUTF8 backs end off a split multi-byte UTF-8 character at the
+// tail without scanning earlier bytes that may already be invalid UTF-8.
+func trimIncompleteUTF8(s string, end int) int {
+	if end <= 0 || end >= len(s) || utf8.RuneStart(s[end]) {
+		return end
 	}
-	if end < start {
-		return "", fmt.Errorf("end_line must be greater than or equal to start_line")
+	start := end - 1
+	for start > 0 && end-start < utf8.UTFMax-1 && !utf8.RuneStart(s[start]) {
+		start--
 	}
-	lines := splitLines(text)
-	if len(lines) == 0 {
-		return "", nil
+	r, size := utf8.DecodeRuneInString(s[start:])
+	if r != utf8.RuneError && start+size > end {
+		return start
 	}
-	if start > len(lines) {
-		return "", fmt.Errorf("start_line %d is beyond the end of the file (%d lines)", start, len(lines))
-	}
-	if end > len(lines) {
-		end = len(lines)
-	}
-	var b strings.Builder
-	for i := start; i <= end; i++ {
-		fmt.Fprintf(&b, "%5d  %s\n", i, lines[i-1])
-	}
-	return b.String(), nil
+	return end
 }
 
-func numberedHead(text string, start, end int) (string, error) {
-	if start != 0 || end != 0 {
-		return numberedRange(text, start, end)
+// cutLines cuts text to at most budget bytes. The cut lands on a line
+// boundary when one fits so that a line does not end in the middle.
+func cutLines(text string, budget int) (string, bool) {
+	if budget <= 0 {
+		return "", text != ""
 	}
-	lines := splitLines(text)
-	if len(lines) > 2000 {
-		lines = lines[:2000]
+	if len(text) <= budget {
+		return text, false
 	}
-	var b strings.Builder
-	for i, line := range lines {
-		fmt.Fprintf(&b, "%5d  %s\n", i+1, line)
+	end := trimIncompleteUTF8(text, budget)
+	idx := strings.LastIndexByte(text[:end], '\n')
+	if idx < 0 {
+		if budget == 1 {
+			return "\n", true
+		}
+		lineBudget := budget - 1
+		end = trimIncompleteUTF8(text, lineBudget)
+		return text[:end] + "\n", true
 	}
-	if len(splitLines(text)) > 2000 {
-		b.WriteString("[file continues; use start_line and end_line to read further]\n")
-	}
-	return b.String(), nil
+	return text[:idx+1], true
 }
