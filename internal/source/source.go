@@ -437,15 +437,19 @@ func prepareCommittedRange(ctx context.Context, dir, baseSHA, headSHA string, mo
 		return nil, nil, wtErr
 	}
 	cleanup := func() {
-		// Acquire the per-repo lock BEFORE starting the 30s command timeout so
-		// waiting behind a long git fetch never exhausts the remove/prune budget.
+		// Acquire the per-repo lock BEFORE starting command timeouts so
+		// waiting behind a long git fetch never exhausts cleanup budgets.
 		unlockCleanup, _ := lockRepo(context.Background(), dir)
 		defer unlockCleanup()
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		_, _ = gitRun(ctx, dir, "worktree", "remove", "--force", path)
+		removeCtx, cancelRemove := context.WithTimeout(context.Background(), 30*time.Second)
+		_, _ = gitRun(removeCtx, dir, "worktree", "remove", "--force", path)
+		cancelRemove()
 		_ = os.RemoveAll(path)
-		_, _ = gitRun(ctx, dir, "worktree", "prune")
+		// Use a fresh timeout for prune so a slow remove or RemoveAll cannot
+		// leave stale .git/worktrees metadata behind.
+		pruneCtx, cancelPrune := context.WithTimeout(context.Background(), 30*time.Second)
+		_, _ = gitRun(pruneCtx, dir, "worktree", "prune")
+		cancelPrune()
 	}
 	out, err := gitRun(ctx, dir, "diff", "--no-color", "--no-ext-diff", "--find-renames", "-U3", mergeBase, headSHA)
 	if err != nil {
