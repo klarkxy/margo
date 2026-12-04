@@ -15,7 +15,7 @@ import (
 	sqlite3 "modernc.org/sqlite/lib"
 )
 
-const SchemaVersion = 4
+const SchemaVersion = 5
 
 var ErrSchemaTooNew = errors.New("database schema is too new")
 
@@ -27,6 +27,7 @@ func sqliteDSN(path string) string {
 	query := url.Values{}
 	query.Add("_pragma", "busy_timeout(5000)")
 	query.Add("_pragma", "journal_mode(WAL)")
+	query.Add("_pragma", "synchronous(NORMAL)")
 	query.Add("_pragma", "foreign_keys(1)")
 	query.Add("_txlock", "immediate")
 	slash := filepath.ToSlash(path)
@@ -86,6 +87,7 @@ var migrations = []func(*sql.Tx) error{
 	migrateV2,
 	migrateV3,
 	migrateV4,
+	migrateV5,
 }
 
 func schemaVersionTx(tx *sql.Tx) (int, error) {
@@ -274,6 +276,19 @@ func migrateV4(tx *sql.Tx) error {
 		PRIMARY KEY(repo, number, finding_id)
 	)`)
 	return err
+}
+
+func migrateV5(tx *sql.Tx) error {
+	statements := []string{
+		`CREATE INDEX IF NOT EXISTS drafts_lookup_status ON drafts(owner, repo, number, status, created_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS jobs_repo_number_head_status ON jobs(repo, number, head_sha, status)`,
+	}
+	for _, stmt := range statements {
+		if _, err := tx.Exec(stmt); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 var renameDir = os.Rename

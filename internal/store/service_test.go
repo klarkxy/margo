@@ -281,3 +281,45 @@ func TestHeadHandledEmptyActiveHead(t *testing.T) {
 		t.Fatal("empty running direct head not handled")
 	}
 }
+
+func TestEnqueueRestartJobUpgradesWatchAndPreservesExplicit(t *testing.T) {
+	db, _ := openTestDB(t)
+
+	// 1. Existing watch placeholder (even carrying stale fields from a retried/requeued run)
+	// gets upgraded cleanly by explicit restart with all prior run metadata cleared.
+	nb := time.Now().Add(5 * time.Minute)
+	watchID, inserted, err := db.EnqueueRestartJob(JobKindWatch, "o/r", 1, "bbb", "", &nb)
+	if err != nil || !inserted {
+		t.Fatalf("seed watch job failed: id=%d inserted=%v err=%v", watchID, inserted, err)
+	}
+	staleNow := time.Now().Add(-time.Minute).UnixMilli()
+	if _, err := db.sql.Exec(`UPDATE jobs SET stage = 'agents', model = 'gpt-old', model_source = 'config', error = 'old err', draft_id = 'd1', log_dir = '/tmp/old', started_at = ?, finished_at = ?, pid = 123, heartbeat_at = ?, attempts = 2 WHERE id = ?`, staleNow, staleNow, staleNow, watchID); err != nil {
+		t.Fatal(err)
+	}
+	id, updated, err := db.EnqueueRestartJob(JobKindQueued, "o/r", 1, "", `{"model":"custom","full":true}`, nil)
+	if err != nil || !updated || id != watchID {
+		t.Fatalf("upgrade watch->queued failed: id=%d updated=%v err=%v (want id=%d)", id, updated, err, watchID)
+	}
+	got, err := db.GetJob(watchID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Kind != JobKindQueued || got.Request != `{"model":"custom","full":true}` || got.NotBefore != nil || got.HeadSHA != "bbb" || got.Attempts != 0 ||
+		got.Stage != "" || got.Model != "" || got.ModelSource != "" || got.Error != "" || got.DraftID != "" || got.LogDir != "" ||
+		got.StartedAt != nil || got.FinishedAt != nil || got.PID != 0 || got.HeartbeatAt != nil || got.CancelRequested != 0 {
+		t.Fatalf("unexpected upgraded job with stale fields: %+v", got)
+	}
+
+	// 2. Subsequent explicit restart does NOT overwrite a newer explicit queued job's request.
+	id2, updated2, err := db.EnqueueRestartJob(JobKindQueued, "o/r", 1, "", `{"model":"older"}`, nil)
+	if err != nil || updated2 || id2 != watchID {
+		t.Fatalf("expected existing explicit queued job to be preserved: id=%d updated=%v err=%v", id2, updated2, err)
+	}
+	got2, err := db.GetJob(watchID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got2.Request != `{"model":"custom","full":true}` {
+		t.Fatalf("explicit queued request overwritten: got %q", got2.Request)
+	}
+}
