@@ -1013,6 +1013,18 @@ func TestGrepSkipsDeniedPathsAndReportsBinaryMatches(t *testing.T) {
 	}
 }
 
+func TestParseGrepCountsReadsBinaryMatchNotices(t *testing.T) {
+	got := parseGrepCounts("Binary file assets/logo.bin matches\nok.txt:1\n")
+	if len(got) != 2 || got[0] != (pathCount{path: "assets/logo.bin", count: 1}) || got[1] != (pathCount{path: "ok.txt", count: 1}) {
+		t.Fatalf("binary notice was dropped: %#v", got)
+	}
+	// A path:count for the same file is more precise than the notice.
+	got = parseGrepCounts("Binary file assets/logo.bin matches\nassets/logo.bin:3\n")
+	if len(got) != 1 || got[0] != (pathCount{path: "assets/logo.bin", count: 3}) {
+		t.Fatalf("path:count should replace the notice: %#v", got)
+	}
+}
+
 func TestRepoRootWithTrailingSlashIsRejected(t *testing.T) {
 	parent := t.TempDir()
 	repo := filepath.Join(parent, "myapp")

@@ -668,8 +668,29 @@ func (env Env) knownPaths(ctx context.Context, glob string) map[string]bool {
 
 // parseGrepCounts splits the "path:count" lines of a count-mode search.
 func parseGrepCounts(out string) []pathCount {
-	var counts []pathCount
+	// git grep -c may print "path:count", or, on some git versions, the
+	// "Binary file <path> matches" notice instead of a count for a file
+	// that contains a NUL. The notice is treated as at least one match.
+	// A later path:count for the same file, if both appear, wins.
+	seen := map[string]int{}
+	order := []string{}
+	add := func(path string, n int, replace bool) {
+		if prev, ok := seen[path]; ok {
+			if replace {
+				seen[path] = n
+			} else if n > prev {
+				seen[path] = n
+			}
+			return
+		}
+		seen[path] = n
+		order = append(order, path)
+	}
 	for _, line := range splitLines(out) {
+		if e, ok, _ := parseBinaryGrepLine(line, nil); ok {
+			add(e.path, 1, false)
+			continue
+		}
 		idx := strings.LastIndexByte(line, ':')
 		if idx < 0 {
 			continue
@@ -678,7 +699,11 @@ func parseGrepCounts(out string) []pathCount {
 		if err != nil {
 			continue
 		}
-		counts = append(counts, pathCount{path: line[:idx], count: n})
+		add(line[:idx], n, true)
+	}
+	counts := make([]pathCount, len(order))
+	for i, path := range order {
+		counts[i] = pathCount{path: path, count: seen[path]}
 	}
 	sort.Slice(counts, func(i, j int) bool { return counts[i].path < counts[j].path })
 	return counts
