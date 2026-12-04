@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/klarkxy/margo/internal/gitx"
 	"github.com/klarkxy/margo/internal/proc"
 )
 
@@ -524,6 +525,7 @@ func (c *Client) doRaw(ctx context.Context, method, path string, payload any, he
 			}
 			if tokenErr == nil && newToken != "" && newToken != token {
 				c.setToken(newToken)
+				gitx.InvalidateCloneTokenCache()
 				// The refreshed token may belong to a different account, so
 				// the verified identity no longer binds to the token in use
 				// and writes must re-verify against GET /user.
