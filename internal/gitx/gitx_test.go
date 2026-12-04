@@ -2,7 +2,10 @@ package gitx
 
 import (
 	"context"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -14,16 +17,16 @@ func TestCredentialEnvOnlyInsideCachedClones(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if env := credentialEnv(context.Background(), cache, cache); env != nil {
+	if env := credentialEnv(context.Background(), cache, cache, true); env != nil {
 		t.Errorf("outside repos dir: got %v", env)
 	}
-	env := credentialEnv(context.Background(), cache, cache+"/../etc")
+	env := credentialEnv(context.Background(), cache, cache+"/../etc", true)
 	if env != nil {
 		t.Errorf("traversal outside repos dir: got %v", env)
 	}
 	dir := cache + "/repos/owner/repo"
 	found := false
-	for _, e := range credentialEnv(context.Background(), cache, dir) {
+	for _, e := range credentialEnv(context.Background(), cache, dir, false) {
 		if e == "GIT_TERMINAL_PROMPT=0" {
 			found = true
 		}
@@ -31,7 +34,113 @@ func TestCredentialEnvOnlyInsideCachedClones(t *testing.T) {
 	if !found {
 		t.Error("cached clone must disable terminal prompts")
 	}
-	if env := credentialEnv(context.Background(), cache, "/home/user/project"); env != nil {
+	if env := credentialEnv(context.Background(), cache, "/home/user/project", true); env != nil {
 		t.Errorf("regular working copy must stay untouched: %v", env)
+	}
+}
+
+func TestIsNetworkGitSubcommand(t *testing.T) {
+	cases := []struct {
+		args []string
+		want bool
+	}{
+		{[]string{"fetch", "origin"}, true},
+		{[]string{"-c", "http.sslVerify=true", "clone", "https://example.com/a.git"}, true},
+		{[]string{"--no-pager", "ls-remote", "origin"}, true},
+		{[]string{"pull"}, true},
+		{[]string{"push", "origin", "HEAD"}, true},
+		{[]string{"show", "HEAD:README.md"}, false},
+		{[]string{"merge-base", "origin/master", "HEAD"}, false},
+		{[]string{"ls-tree", "-r", "HEAD"}, false},
+		{[]string{"grep", "-n", "foo"}, false},
+		{[]string{"diff", "HEAD~1..HEAD"}, false},
+		{[]string{"--", "fetch"}, false},
+	}
+	for _, tc := range cases {
+		if got := isNetworkGitSubcommand(tc.args); got != tc.want {
+			t.Errorf("isNetworkGitSubcommand(%v) = %v, want %v", tc.args, got, tc.want)
+		}
+	}
+}
+
+func TestLocalGitCommandsSkipTokenResolutionAndNetworkCommandsCacheToken(t *testing.T) {
+	cleanup := store.SetCacheDirForTest(t.TempDir())
+	t.Cleanup(cleanup)
+	cache, err := store.CacheDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := cache + "/repos/owner/repo"
+
+	origResolve := resolveCloneToken
+	origTTL := cloneTokenTTL
+	var calls atomic.Int32
+	resolveCloneToken = func(ctx context.Context) string {
+		calls.Add(1)
+		return "ghp_test_token"
+	}
+	cloneTokenTTL = 5 * time.Minute
+	InvalidateCloneTokenCache()
+	t.Cleanup(func() {
+		resolveCloneToken = origResolve
+		cloneTokenTTL = origTTL
+		InvalidateCloneTokenCache()
+	})
+
+	// Local read-only commands must make 0 calls to resolveCloneToken.
+	for _, args := range [][]string{
+		{"show", "HEAD:main.go"},
+		{"merge-base", "a", "b"},
+		{"diff", "a..b"},
+		{"ls-tree", "-r", "HEAD"},
+	} {
+		cmd, err := Command(context.Background(), dir, args...)
+		if err != nil {
+			t.Fatalf("Command(%v): %v", args, err)
+		}
+		hasPrompt0 := false
+		for _, kv := range cmd.Env {
+			if kv == "GIT_TERMINAL_PROMPT=0" {
+				hasPrompt0 = true
+			}
+			if strings.HasPrefix(kv, "GIT_CONFIG_KEY_0=http.https://github.com/.extraheader") {
+				t.Fatalf("local command %v must not inject github extraheader", args)
+			}
+		}
+		if !hasPrompt0 {
+			t.Fatalf("local command %v in cached clone must set GIT_TERMINAL_PROMPT=0", args)
+		}
+	}
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("expected 0 token resolutions for local commands, got %d", got)
+	}
+
+	// Consecutive network commands reuse cached token.
+	for i := 0; i < 3; i++ {
+		cmd, err := Command(context.Background(), dir, "fetch", "--no-tags", "origin")
+		if err != nil {
+			t.Fatalf("Command(fetch): %v", err)
+		}
+		hasHeader := false
+		for _, kv := range cmd.Env {
+			if strings.HasPrefix(kv, "GIT_CONFIG_KEY_0=http.https://github.com/.extraheader") {
+				hasHeader = true
+			}
+		}
+		if !hasHeader {
+			t.Fatalf("network fetch must inject github extraheader")
+		}
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("expected 1 cached token resolution across 3 fetches, got %d", got)
+	}
+
+	// Explicit invalidation forces a fresh resolution on the next network command.
+	InvalidateCloneTokenCache()
+	if _, err := Command(context.Background(), dir, "ls-remote", "origin"); err != nil {
+		t.Fatalf("Command(ls-remote): %v", err)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("expected 2 token resolutions after invalidation, got %d", got)
 	}
 }

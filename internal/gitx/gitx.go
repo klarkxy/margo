@@ -9,10 +9,69 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/klarkxy/margo/internal/proc"
 	"github.com/klarkxy/margo/internal/store"
 )
+
+var (
+	hooksDirMu    sync.Mutex
+	hooksDirReady = map[string]bool{}
+)
+
+func ensureHooksDir(hooksDir string) error {
+	hooksDirMu.Lock()
+	if hooksDirReady[hooksDir] {
+		hooksDirMu.Unlock()
+		return nil
+	}
+	hooksDirMu.Unlock()
+
+	if err := os.MkdirAll(hooksDir, 0o755); err != nil {
+		var pe *os.PathError
+		if errors.As(err, &pe) {
+			err = pe.Err
+		}
+		return fmt.Errorf("create empty git hooks directory in Margo's cache dir: %w", err)
+	}
+	hooksDirMu.Lock()
+	hooksDirReady[hooksDir] = true
+	hooksDirMu.Unlock()
+	return nil
+}
+
+// isNetworkGitSubcommand reports whether args invoke a git subcommand that may
+// talk to a remote over HTTPS and therefore requires cached-clone credentials.
+// Purely local commands (merge-base, ls-tree, show, diff, grep, blame, etc.)
+// skip credential resolution completely, avoiding repeated gh auth token spawns.
+func isNetworkGitSubcommand(args []string) bool {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "" {
+			continue
+		}
+		if a == "--" {
+			return false
+		}
+		if strings.HasPrefix(a, "-") {
+			// Skip option value for flags that take a separate argument.
+			switch a {
+			case "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env":
+				i++
+			}
+			continue
+		}
+		switch a {
+		case "clone", "fetch", "ls-remote", "pull", "push":
+			return true
+		default:
+			return false
+		}
+	}
+	return false
+}
 
 // Command returns a git command for dir with Margo's hardening (design 4.5).
 func Command(ctx context.Context, dir string, args ...string) (*exec.Cmd, error) {
@@ -21,19 +80,15 @@ func Command(ctx context.Context, dir string, args ...string) (*exec.Cmd, error)
 		return nil, fmt.Errorf("resolve Margo's cache dir for git hardening: %w", err)
 	}
 	hooksDir := filepath.Join(cache, "state", "nohooks")
-	if err := os.MkdirAll(hooksDir, 0o755); err != nil {
-		var pe *os.PathError
-		if errors.As(err, &pe) {
-			err = pe.Err
-		}
-		return nil, fmt.Errorf("create empty git hooks directory in Margo's cache dir: %w", err)
+	if err := ensureHooksDir(hooksDir); err != nil {
+		return nil, err
 	}
-	all := []string{"-c", "core.quotepath=off", "-c", "core.hooksPath=" + hooksDir, "-C", dir}
+	all := []string{"-c", "core.quotepath=off", "-c", "gc.auto=0", "-c", "core.hooksPath=" + hooksDir, "-C", dir}
 	all = append(all, args...)
 	cmd := exec.CommandContext(ctx, "git", all...)
 	proc.HideWindow(cmd)
 	cmd.Env = append(os.Environ(), "GIT_LFS_SKIP_SMUDGE=1")
-	cmd.Env = append(cmd.Env, credentialEnv(ctx, cache, dir)...)
+	cmd.Env = append(cmd.Env, credentialEnv(ctx, cache, dir, isNetworkGitSubcommand(args))...)
 	return cmd, nil
 }
 
@@ -45,18 +100,21 @@ func Command(ctx context.Context, dir string, args ...string) (*exec.Cmd, error)
 // scoped to https://github.com/, so git never sends the token elsewhere.
 // Operations in regular working copies are untouched, so interactive CLI
 // use keeps git's normal credential prompting.
-func credentialEnv(ctx context.Context, cache, dir string) []string {
+func credentialEnv(ctx context.Context, cache, dir string, needsNetwork bool) []string {
 	repos := filepath.Join(cache, "repos")
 	rel, err := filepath.Rel(repos, dir)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
 		return nil
 	}
 	env := []string{"GIT_TERMINAL_PROMPT=0"}
+	if !needsNetwork {
+		return env
+	}
 	// An empty credential.helper resets the helper list, so a missing token
 	// can never make git fall back to whatever account the machine-wide
 	// helper happens to hold; private repositories then fail fast instead
 	// of silently using a different identity than the API client.
-	if token := resolveCloneToken(ctx); token != "" {
+	if token := cachedCloneToken(ctx); token != "" {
 		env = append(env,
 			"GIT_CONFIG_COUNT=2",
 			"GIT_CONFIG_KEY_0=http.https://github.com/.extraheader",
@@ -77,14 +135,20 @@ func credentialEnv(ctx context.Context, cache, dir string) []string {
 // githubUser is frozen at startup so git credentials and the API client
 // resolve the same identity even if config.json is edited or unreadable
 // later; github.user is documented as requiring a restart.
-var githubUser string
-var githubUserSet bool
+var (
+	githubUserMu  sync.Mutex
+	githubUser    string
+	githubUserSet bool
+)
 
 // SetGitHubUser freezes the github.user value used for clone credentials.
 // It must be called once at startup after loading the configuration.
 func SetGitHubUser(user string) {
+	githubUserMu.Lock()
 	githubUser = strings.TrimSpace(user)
 	githubUserSet = true
+	githubUserMu.Unlock()
+	InvalidateCloneTokenCache()
 }
 
 // cloneUser returns the frozen user; when startup never froze one (its
@@ -92,13 +156,56 @@ func SetGitHubUser(user string) {
 // the rest of the process, so a transiently broken or edited config.json
 // cannot split or switch the git and API identities mid-process.
 func cloneUser() string {
+	githubUserMu.Lock()
 	if githubUserSet {
-		return githubUser
+		u := githubUser
+		githubUserMu.Unlock()
+		return u
 	}
+	githubUserMu.Unlock()
 	if cfg, err := store.LoadConfig(); err == nil {
 		SetGitHubUser(cfg.GitHub.User)
 	}
-	return githubUser
+	githubUserMu.Lock()
+	u := githubUser
+	githubUserMu.Unlock()
+	return u
+}
+
+var (
+	cloneTokenTTL = 5 * time.Minute
+	cloneTokenMu  sync.Mutex
+	cloneTokenVal string
+	cloneTokenExp time.Time
+)
+
+// InvalidateCloneTokenCache drops the cached clone token so the next network
+// git command resolves a fresh token (e.g. after auth failure or user change).
+func InvalidateCloneTokenCache() {
+	cloneTokenMu.Lock()
+	cloneTokenVal = ""
+	cloneTokenExp = time.Time{}
+	cloneTokenMu.Unlock()
+}
+
+func cachedCloneToken(ctx context.Context) string {
+	now := time.Now()
+	cloneTokenMu.Lock()
+	if cloneTokenVal != "" && now.Before(cloneTokenExp) {
+		tok := cloneTokenVal
+		cloneTokenMu.Unlock()
+		return tok
+	}
+	cloneTokenMu.Unlock()
+
+	tok := resolveCloneToken(ctx)
+	if tok != "" {
+		cloneTokenMu.Lock()
+		cloneTokenVal = tok
+		cloneTokenExp = time.Now().Add(cloneTokenTTL)
+		cloneTokenMu.Unlock()
+	}
+	return tok
 }
 
 // resolveCloneToken mirrors the API client's token chain: with github.user
