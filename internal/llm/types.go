@@ -34,6 +34,17 @@ func (u Usage) CacheHitRate() float64 {
 	return float64(u.CacheRead) / float64(den)
 }
 
+func (u Usage) ReasoningShare() float64 {
+	den := u.Total()
+	if den <= 0 || u.Reasoning <= 0 {
+		return 0
+	}
+	if u.Reasoning > den {
+		return 1
+	}
+	return float64(u.Reasoning) / float64(den)
+}
+
 type ReasoningBlock struct {
 	Index            int             `json:"index,omitempty"`
 	Protocol         string          `json:"protocol,omitempty"`
@@ -104,6 +115,7 @@ type Request struct {
 	Tools       []ToolDef
 	ToolChoice  string
 	Effort      string
+	SessionID   string
 	MaxTokens   int
 	IdleTimeout time.Duration
 }

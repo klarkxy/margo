@@ -15,7 +15,7 @@ func openAIResponsesPayload(req Request) map[string]any {
 		"instructions":     req.System,
 		"input":            openAIResponsesInput(req.Messages),
 		"include":          []string{"reasoning.encrypted_content"},
-		"prompt_cache_key": PromptCacheKey(req.System, firstUserText(req.Messages)),
+		"prompt_cache_key": effectiveSessionID(req),
 	}
 	if len(req.Tools) > 0 {
 		tools := make([]any, 0, len(req.Tools))
@@ -112,7 +112,7 @@ func openAIResponsesInput(messages []Message) []any {
 
 func (c *Client) streamOpenAIResponses(ctx context.Context, req Request) iter.Seq2[Event, error] {
 	payload := openAIResponsesPayload(req)
-	resp, err := c.post(ctx, ProtocolOpenAIResponses, payload)
+	resp, err := c.post(ctx, ProtocolOpenAIResponses, payload, effectiveSessionID(req))
 	if err != nil {
 		return func(yield func(Event, error) bool) { yield(Event{}, err) }
 	}

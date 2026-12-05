@@ -3,6 +3,7 @@ package llm
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -108,5 +109,42 @@ func TestUsageTotalExcludesReasoning(t *testing.T) {
 	u := Usage{UncachedInput: 1, CacheRead: 2, CacheWrite: 4, Output: 8, Reasoning: 16}
 	if u.Total() != 15 {
 		t.Fatalf("total %d", u.Total())
+	}
+}
+
+func TestStickySessionIDHeaderWithoutChatPromptCacheKey(t *testing.T) {
+	var gotHeader string
+	var gotBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotHeader = r.Header.Get("session_id")
+		_ = json.NewDecoder(r.Body).Decode(&gotBody)
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	c := &Client{Provider: Provider{Name: "p", Protocol: ProtocolOpenAIChat, BaseURL: srv.URL}, HTTPClient: srv.Client()}
+	req := Request{Model: "m", System: "sys", SessionID: "sticky-group-1", Messages: []Message{TextMessage("user", "hi")}}
+	for _, err := range c.Stream(context.Background(), req) {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if gotHeader != "sticky-group-1" {
+		t.Fatalf("session_id header = %q, want sticky-group-1", gotHeader)
+	}
+	if _, ok := gotBody["prompt_cache_key"]; ok {
+		t.Fatalf("openai-chat must not send prompt_cache_key, got %#v", gotBody["prompt_cache_key"])
+	}
+}
+
+func TestUsageReasoningShare(t *testing.T) {
+	// Output already includes Reasoning across OpenAI Chat/Responses and Anthropic.
+	u := Usage{UncachedInput: 50, CacheRead: 30, Output: 120, Reasoning: 100}
+	if got := u.ReasoningShare(); got != 0.5 {
+		t.Fatalf("ReasoningShare = %v, want 0.5", got)
+	}
+	if got := (Usage{}).ReasoningShare(); got != 0 {
+		t.Fatalf("empty ReasoningShare = %v, want 0", got)
 	}
 }

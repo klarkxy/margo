@@ -156,11 +156,18 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 			report := UsageReport{Agents: map[string]AgentUsage{}}
 			usageMu.Lock()
 			for name, usage := range usageByAgent {
-				report.Agents[name] = AgentUsage{Usage: usage, CacheHitRate: usage.CacheHitRate()}
+				report.Agents[name] = AgentUsage{
+					Usage:           usage,
+					CacheHitRate:    usage.CacheHitRate(),
+					ReasoningTokens: usage.Reasoning,
+					ReasoningShare:  usage.ReasoningShare(),
+				}
 				report.Total.Add(usage)
 			}
 			usageMu.Unlock()
 			report.CacheHitRate = report.Total.CacheHitRate()
+			report.ReasoningTokens = report.Total.Reasoning
+			report.ReasoningShare = report.Total.ReasoningShare()
 			_ = artifacts.WriteJSON("usage.json", report)
 			result.Usage = report.Total
 			result.UsageByAgent = usageByAgent
@@ -403,7 +410,7 @@ func runRecheck(ctx context.Context, opts Options, common CommonPrompts, toolset
 		return out
 	}
 	defer release()
-	cfg := agent.RunConfig{Model: opts.Model, Effort: opts.Effort, System: common.System, Tools: toolset, Finish: jsonFinish(rechecksSchema(), logger), MaxTurns: 60, ContextWindow: opts.ContextWindow, IdleTimeout: opts.IdleTimeout, Logger: logger, History: history}
+	cfg := agent.RunConfig{Model: opts.Model, Effort: opts.Effort, SessionID: reviewSessionID(common), System: common.System, Tools: toolset, Finish: jsonFinish(rechecksSchema(), logger), MaxTurns: 60, ContextWindow: opts.ContextWindow, IdleTimeout: opts.IdleTimeout, Logger: logger, History: history}
 	initial := initialParts(common, RecheckTask(prior, opts.Language))
 	if history != nil {
 		initial = []llm.Part{{Kind: llm.PartText, Text: RecheckTask(prior, opts.Language)}}
@@ -593,6 +600,7 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 	cfg := agent.RunConfig{
 		Model:         opts.Model,
 		Effort:        opts.Effort,
+		SessionID:     reviewSessionID(common),
 		System:        common.System,
 		Tools:         toolset,
 		MaxTurns:      60,
@@ -630,6 +638,7 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 	cfg := agent.RunConfig{
 		Model:           opts.Model,
 		Effort:          opts.Effort,
+		SessionID:       reviewSessionID(common),
 		System:          common.System,
 		Tools:           toolset,
 		ToolChoice:      "none",
@@ -709,6 +718,7 @@ func runDirectionReviewers(ctx context.Context, opts Options, common CommonPromp
 			cfg := agent.RunConfig{
 				Model:         opts.Model,
 				Effort:        opts.Effort,
+				SessionID:     reviewSessionID(common),
 				System:        common.System,
 				Tools:         toolset,
 				Finish:        jsonFinish(findingsSchema(), logger),
@@ -802,6 +812,7 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 		cfg := agent.RunConfig{
 			Model:           opts.Model,
 			Effort:          opts.Effort,
+			SessionID:       reviewSessionID(common),
 			System:          common.System,
 			Tools:           toolset,
 			Finish:          jsonFinish(findingsSchema(), logger),
@@ -860,4 +871,8 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 		return outcomes, compactFailures, compactReports, fmt.Errorf("every reviewer failed: %w", errors.Join(errs...))
 	}
 	return outcomes, compactFailures, compactReports, nil
+}
+
+func reviewSessionID(common CommonPrompts) string {
+	return llm.PromptCacheKey(common.System, common.Repository)
 }

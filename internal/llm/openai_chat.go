@@ -123,7 +123,7 @@ func openAIChatMessages(req Request) []any {
 
 func (c *Client) streamOpenAIChat(ctx context.Context, req Request) iter.Seq2[Event, error] {
 	payload := openAIChatPayload(req)
-	resp, err := c.post(ctx, ProtocolOpenAIChat, payload)
+	resp, err := c.post(ctx, ProtocolOpenAIChat, payload, effectiveSessionID(req))
 	if err != nil {
 		return func(yield func(Event, error) bool) { yield(Event{}, err) }
 	}
