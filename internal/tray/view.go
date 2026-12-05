@@ -8,6 +8,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/finding"
+	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -414,13 +415,18 @@ func (m *Model) sidebar(c *ui.Context, jobs []store.Job, allGroups []RepoGroup) 
 
 			// View switcher: PR Stream vs Raw Job Queue
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Shrink(0).Children(func() {
-				dohnaSegmented(c, &m.wbMode, []string{
+				wbMode := m.WBMode()
+				prevMode := wbMode
+				dohnaSegmented(c, &wbMode, []string{
 					m.Text("wbModePRs"),
 					m.Text("wbModeJobs"),
 				}, "wb-mode-switch")
+				if wbMode != prevMode {
+					m.SetWBMode(wbMode)
+				}
 			})
 
-			if m.wbMode == 1 {
+			if m.WBMode() == 1 {
 				m.sidebarJobsQueue(c, jobs, allGroups)
 				filtered = allGroups
 				return
@@ -480,7 +486,7 @@ func (m *Model) sidebarEnqueueBox(c *ui.Context, cfg store.Config, allGroups []R
 	var candidates []PRItem
 	for _, g := range allGroups {
 		for _, it := range g.Items {
-			if !it.HasDraft && len(it.Jobs) == 0 {
+			if !it.HasDraft && len(it.Jobs) == 0 && !it.ReviewedCurrentHead {
 				candidates = append(candidates, it)
 				if len(candidates) >= 3 {
 					break
@@ -582,13 +588,18 @@ func (m *Model) sidebarEnqueueBox(c *ui.Context, cfg store.Config, allGroups []R
 									TextColor(pal.Text)
 							})
 						if dohnaButtonSmall(c, m.Text("qEnqueueBtn"), variantPrimary).Clicked() {
-							ref := normalizePRRef(m.enqueuePR, m.selectedEnqRepo)
-							if strings.Contains(ref, "#") {
-								eff, full := m.enqueueModeParams()
-								m.enqueuePR = ""
-								m.Run(func(ctx context.Context) error {
-									return m.EnqueueCustom(ctx, ref, "", eff, full)
-								})
+							raw := strings.TrimSpace(m.enqueuePR)
+							if raw != "" {
+								ref := normalizePRRef(raw, m.selectedEnqRepo)
+								if _, _, _, err := gh.ParseRef(ref); err != nil {
+									_ = m.record(err)
+								} else {
+									eff, full := m.enqueueModeParams()
+									m.enqueuePR = ""
+									m.Run(func(ctx context.Context) error {
+										return m.EnqueueCustom(ctx, ref, "", eff, full)
+									})
+								}
 							}
 						}
 					})
@@ -791,7 +802,7 @@ func (m *Model) sidebarItemCard(c *ui.Context, item PRItem, selected bool) {
 func (m *Model) detail(c *ui.Context, jobs []store.Job, allGroups, filtered []RepoGroup) {
 	pal := dohnaPal(c)
 	lookup := filtered
-	if m.wbMode == 1 {
+	if m.WBMode() == 1 {
 		lookup = allGroups
 	}
 	item, exact := selectedItem(m, lookup)
@@ -983,8 +994,13 @@ func (m *Model) draftView(c *ui.Context, item PRItem) {
 	for _, id := range m.DropList(draft.ID) {
 		droppedSet[id] = true
 	}
+	postableTotal := 0
 	keptCount := 0
 	for _, f := range draft.Findings {
+		if !isPostableKind(f.Kind) {
+			continue
+		}
+		postableTotal++
 		if !droppedSet[f.ID] {
 			keptCount++
 		}
@@ -993,20 +1009,17 @@ func (m *Model) draftView(c *ui.Context, item PRItem) {
 	ui.Column(c).FillWidth().Gap(12).Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(8).Children(func() {
 			dohnaSectionHeader(c, fmt.Sprintf("#%d", item.Number), m.Text("findings"), false)
-			if len(draft.Findings) > 0 {
-				dohnaStickerShadow(c, fmt.Sprintf(m.Text("keptCount"), keptCount, len(draft.Findings)), dohnaYellow, dohnaInk, dohnaMagenta, 0)
+			if postableTotal > 0 {
+				dohnaStickerShadow(c, fmt.Sprintf(m.Text("keptCount"), keptCount, postableTotal), dohnaYellow, dohnaInk, dohnaMagenta, 0)
 				if dohnaButtonSmall(c, m.Text("keepAll"), variantSecondary).Clicked() {
 					m.SetAllDroppedExceptBugs(draft.ID, draft.Findings, false)
-				}
-				if dohnaButtonSmall(c, m.Text("keepDefectsOnly"), variantCyan).Clicked() {
-					m.SetAllDroppedExceptBugs(draft.ID, draft.Findings, true)
 				}
 			}
 		})
 
 		for _, f := range draft.Findings {
 			f := f
-			kept := !droppedSet[f.ID]
+			kept := isPostableKind(f.Kind) && !droppedSet[f.ID]
 			m.findingCard(c, draft.ID, f, kept)
 		}
 
@@ -1054,14 +1067,18 @@ func (m *Model) findingCard(c *ui.Context, draftID string, f finding.Finding, ke
 					dohnaCodePill(c, fmt.Sprintf("%s:%d-%d", f.Path, f.StartLine, f.EndLine))
 				}
 				ui.Spacer(c)
-				keepLbl := m.Text("keepBtn")
-				keepVar := variantPrimary
-				if !kept {
-					keepLbl = m.Text("skippedBtn")
-					keepVar = variantSecondary
-				}
-				if dohnaButtonSmall(c, keepLbl, keepVar).Clicked() {
-					m.SetDropped(draftID, f.ID, kept)
+				if isPostableKind(f.Kind) {
+					keepLbl := m.Text("keepBtn")
+					keepVar := variantPrimary
+					if !kept {
+						keepLbl = m.Text("skippedBtn")
+						keepVar = variantSecondary
+					}
+					if dohnaButtonSmall(c, keepLbl, keepVar).Clicked() {
+						m.SetDropped(draftID, f.ID, kept)
+					}
+				} else {
+					dohnaSticker(c, m.Text("skippedBtn"), pal.CanvasDim, pal.Muted, 0)
 				}
 			})
 
