@@ -2,7 +2,9 @@ package runner
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -26,14 +28,14 @@ func TestValidatePRRequest(t *testing.T) {
 	}
 }
 
-func withMarkPostedHooks(t *testing.T, hook func(db *store.DB, id string, record store.PostRecord) error) {
+func withMarkPostedHooks(t *testing.T, hook func(db *store.DB, id, token string, record store.PostRecord, entries []store.PRFinding, missingComments bool) error) {
 	t.Helper()
-	oldHook := markDraftPosted
+	oldHook := finishPublish
 	oldDelay := markPostedRetryDelay
-	markDraftPosted = hook
+	finishPublish = hook
 	markPostedRetryDelay = time.Millisecond
 	t.Cleanup(func() {
-		markDraftPosted = oldHook
+		finishPublish = oldHook
 		markPostedRetryDelay = oldDelay
 	})
 }
@@ -44,12 +46,12 @@ func TestPostMarkDraftPostedRetriesThenSucceeds(t *testing.T) {
 	db := openPostTestDB(t)
 	d := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
 	attempts := 0
-	withMarkPostedHooks(t, func(db *store.DB, id string, record store.PostRecord) error {
+	withMarkPostedHooks(t, func(db *store.DB, id, token string, record store.PostRecord, entries []store.PRFinding, missingComments bool) error {
 		attempts++
 		if attempts < 3 {
 			return errors.New("injected mark failure")
 		}
-		return db.MarkDraftPosted(id, record)
+		return db.FinishPublish(id, token, record, entries, missingComments)
 	})
 	result, err := Post(context.Background(), postDeps(db, ts), d.ID, nil, confirmYes)
 	if err != nil {
@@ -73,7 +75,7 @@ func TestPostMarkDraftPostedFailureKeepsClaim(t *testing.T) {
 	db := openPostTestDB(t)
 	d := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
 	attempts := 0
-	withMarkPostedHooks(t, func(*store.DB, string, store.PostRecord) error {
+	withMarkPostedHooks(t, func(*store.DB, string, string, store.PostRecord, []store.PRFinding, bool) error {
 		attempts++
 		return errors.New("injected mark failure")
 	})
@@ -89,6 +91,103 @@ func TestPostMarkDraftPostedFailureKeepsClaim(t *testing.T) {
 	}
 	_, posts := ts.counts()
 	if posts != 1 {
+		t.Fatalf("posts %d", posts)
+	}
+}
+
+func TestPostLostResponseReconcilesOnlyAfterRemoteMatch(t *testing.T) {
+	ts := newPostTestServer(t, strings.Repeat("a", 40), "open")
+	ts.loseReviewResponse = true
+	ts.hideSubmittedReview = true
+	db := openPostTestDB(t)
+	dropped := postTestFinding()
+	dropped.ID = "drop-me"
+	draft := savePostTestDraft(t, db, []finding.Finding{postTestFinding(), dropped})
+	deps := postDeps(db, ts)
+	_, err := Post(context.Background(), deps, draft.ID, []string{dropped.ID}, confirmYes)
+	if !errors.Is(err, store.ErrPublishPending) {
+		t.Fatalf("lost response: %v", err)
+	}
+	pending, err := db.LoadDraft(draft.ID)
+	if err != nil || pending.PublishIntent == nil || pending.Posted != nil {
+		t.Fatalf("pending draft: %#v, %v", pending, err)
+	}
+	if err := db.DiscardDraft(draft.ID); !errors.Is(err, store.ErrPublishPending) {
+		t.Fatalf("discard pending intent: %v", err)
+	}
+	savePostTestDraft(t, db, nil)
+	_, err = Post(context.Background(), deps, draft.ID, nil, nil)
+	if !errors.Is(err, store.ErrPublishPending) || !strings.Contains(err.Error(), "no matching submitted review") {
+		t.Fatalf("missing review: %v", err)
+	}
+	ts.mu.Lock()
+	ts.hideSubmittedReview = false
+	ts.mu.Unlock()
+	result, err := Post(context.Background(), deps, draft.ID, nil, nil)
+	if err != nil || result.ReviewID != 123 {
+		t.Fatalf("reconciliation result %#v, %v", result, err)
+	}
+	loaded, err := db.LoadDraft(draft.ID)
+	if err != nil || loaded.Posted == nil || loaded.PublishIntent != nil ||
+		loaded.Posted.PublishID != pending.PublishIntent.ID || len(loaded.Posted.Dropped) != 1 || loaded.Posted.Dropped[0] != dropped.ID {
+		t.Fatalf("recovered receipt: %#v, %v", loaded, err)
+	}
+	rows, err := db.PRFindings("o/r", 7)
+	if err != nil || len(rows) != 2 || rows[0].Status != store.PRFindingDismissed || rows[1].CommentID != 501 {
+		t.Fatalf("recovered ledger: %#v, %v", rows, err)
+	}
+	if gets, posts := ts.counts(); gets != 1 || posts != 1 {
+		t.Fatalf("got %d PR lookups and %d review submissions", gets, posts)
+	}
+}
+
+func TestPostReconcilesAfterLedgerFailureLeaseExpiryAndRestart(t *testing.T) {
+	ts := newPostTestServer(t, strings.Repeat("a", 40), "open")
+	db := openPostTestDB(t)
+	draft := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
+	cache, err := store.CacheDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := sql.Open("sqlite", filepath.Join(cache, "state", "margo.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if _, err := raw.Exec(`CREATE TRIGGER fail_ledger BEFORE INSERT ON pr_findings BEGIN SELECT RAISE(ABORT, 'injected ledger failure'); END;`); err != nil {
+		t.Fatal(err)
+	}
+	withMarkPostedHooks(t, (*store.DB).FinishPublish)
+	if _, err := Post(context.Background(), postDeps(db, ts), draft.ID, nil, confirmYes); !errors.Is(err, store.ErrPublishPending) || !strings.Contains(err.Error(), "injected ledger failure") {
+		t.Fatalf("failed ledger write: %v", err)
+	}
+	pending, err := db.LoadDraft(draft.ID)
+	if err != nil || pending.Posted != nil || pending.PublishIntent == nil {
+		t.Fatalf("receipt committed without ledger: %#v, %v", pending, err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`DROP TRIGGER fail_ledger`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`UPDATE drafts SET posting_at = ? WHERE id = ?`, time.Now().Add(-6*time.Minute).UnixMilli(), draft.ID); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := store.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	result, err := Post(context.Background(), postDeps(reopened, ts), draft.ID, nil, nil)
+	if err != nil || result.ReviewID != 123 {
+		t.Fatalf("recovery result %#v, %v", result, err)
+	}
+	rows, err := reopened.PRFindings("o/r", 7)
+	if err != nil || len(rows) != 1 || rows[0].CommentID != 501 || rows[0].PostedDraftID != draft.ID {
+		t.Fatalf("backfilled ledger: %#v, %v", rows, err)
+	}
+	if _, posts := ts.counts(); posts != 1 {
 		t.Fatalf("posts %d", posts)
 	}
 }

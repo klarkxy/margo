@@ -96,6 +96,15 @@ type ReviewResult struct {
 	HTMLURL string
 }
 
+type PullReview struct {
+	ID          int64     `json:"id"`
+	HTMLURL     string    `json:"html_url"`
+	Body        string    `json:"body"`
+	CommitID    string    `json:"commit_id"`
+	State       string    `json:"state"`
+	SubmittedAt time.Time `json:"submitted_at"`
+}
+
 func resolveToken(ctx context.Context) (string, error) {
 	token := strings.TrimSpace(os.Getenv("GH_TOKEN"))
 	if token == "" {
@@ -621,6 +630,27 @@ func (c *Client) CreateReview(ctx context.Context, owner, repo string, number in
 		return ReviewResult{}, err
 	}
 	return ReviewResult{ID: result.ID, HTMLURL: result.HTMLURL}, nil
+}
+
+func (c *Client) ListReviews(ctx context.Context, owner, repo string, number int) ([]PullReview, error) {
+	path := fmt.Sprintf("/repos/%s/%s/pulls/%d/reviews?per_page=100", url.PathEscape(owner), url.PathEscape(repo), number)
+	var reviews []PullReview
+	for path != "" {
+		status, header, data, err := c.doRaw(ctx, http.MethodGet, path, nil, nil)
+		if err != nil {
+			return nil, err
+		}
+		if status < 200 || status >= 300 {
+			return nil, parseAPIError(http.MethodGet, path, status, header, data, c.currentToken())
+		}
+		var page []PullReview
+		if err := json.Unmarshal(data, &page); err != nil {
+			return nil, fmt.Errorf("decode GitHub response: %w", err)
+		}
+		reviews = append(reviews, page...)
+		path = linkNext(header)
+	}
+	return reviews, nil
 }
 
 var issueRefPattern = regexp.MustCompile(`(?i)(?:https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/(?:issues|pull)/([0-9]+)\b|([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)#([0-9]+)\b|#([0-9]+)\b)`)

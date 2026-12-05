@@ -18,26 +18,29 @@ import (
 )
 
 type postTestServer struct {
-	server             *httptest.Server
-	mu                 sync.Mutex
-	gets               int
-	posts              int
-	payload            []byte
-	replyBody          string
-	replyPosts         int
-	reviewComments     int
-	failReviewComments bool
-	failReplies        bool
-	repoLabels         []string
-	issueLabels        []string
-	repoLabelRequests  int
-	issueLabelRequests int
-	removedLabels      []string
-	addedLabels        []string
-	failRepoLabels     bool
-	failIssueLabels    bool
-	failRemoveLabels   bool
-	failAddLabels      bool
+	server              *httptest.Server
+	mu                  sync.Mutex
+	gets                int
+	posts               int
+	payload             []byte
+	loseReviewResponse  bool
+	hideSubmittedReview bool
+	reviewLookups       int
+	replyBody           string
+	replyPosts          int
+	reviewComments      int
+	failReviewComments  bool
+	failReplies         bool
+	repoLabels          []string
+	issueLabels         []string
+	repoLabelRequests   int
+	issueLabelRequests  int
+	removedLabels       []string
+	addedLabels         []string
+	failRepoLabels      bool
+	failIssueLabels     bool
+	failRemoveLabels    bool
+	failAddLabels       bool
 }
 
 func newPostTestServer(t *testing.T, headSHA, state string) *postTestServer {
@@ -69,9 +72,39 @@ func newPostTestServer(t *testing.T, headSHA, state string) *postTestServer {
 			ts.mu.Lock()
 			ts.posts++
 			ts.payload = append([]byte(nil), payload.Bytes()...)
+			lost := ts.loseReviewResponse
 			ts.mu.Unlock()
+			if lost {
+				panic(http.ErrAbortHandler)
+			}
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"id":123,"html_url":"https://example.test/review/123"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7/reviews":
+			ts.mu.Lock()
+			ts.reviewLookups++
+			payload := append([]byte(nil), ts.payload...)
+			hide := ts.hideSubmittedReview
+			ts.mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Query().Get("page") != "2" {
+				w.Header().Set("Link", `</repos/o/r/pulls/7/reviews?per_page=100&page=2>; rel="next"`)
+				_, _ = w.Write([]byte("[]"))
+				return
+			}
+			if hide || len(payload) == 0 {
+				_, _ = w.Write([]byte("[]"))
+				return
+			}
+			var request struct {
+				Body     string `json:"body"`
+				CommitID string `json:"commit_id"`
+			}
+			_ = json.Unmarshal(payload, &request)
+			_ = json.NewEncoder(w).Encode([]gh.PullReview{
+				{ID: 122, Body: request.Body, CommitID: request.CommitID, State: "PENDING"},
+				{ID: 123, HTMLURL: "https://example.test/review/123", Body: request.Body, CommitID: request.CommitID,
+					State: "COMMENTED", SubmittedAt: time.Date(2026, 1, 3, 3, 4, 5, 0, time.UTC)},
+			})
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7/reviews/123/comments":
 			ts.mu.Lock()
 			ts.reviewComments++
@@ -429,6 +462,23 @@ func TestPostReadBackFailureDoesNotReuseOldCommentID(t *testing.T) {
 	}
 	if len(rows) != 1 || rows[0].CommentID != 0 {
 		t.Fatalf("comment id fell back to old thread: %#v", rows)
+	}
+	loaded, err := db.LoadDraft(d.ID)
+	if err != nil || loaded.Posted == nil || loaded.PublishIntent == nil {
+		t.Fatalf("receipt with pending comment repair: %#v, %v", loaded, err)
+	}
+	ts.mu.Lock()
+	ts.failReviewComments = false
+	ts.mu.Unlock()
+	if result, err := Post(context.Background(), postDeps(db, ts), d.ID, nil, nil); err != nil || result.ReviewID != 123 {
+		t.Fatalf("repair result %#v, %v", result, err)
+	}
+	rows, err = db.PRFindings("o/r", 7)
+	if err != nil || len(rows) != 1 || rows[0].CommentID != 501 {
+		t.Fatalf("comment repair: %#v, %v", rows, err)
+	}
+	if _, posts := ts.counts(); posts != 1 {
+		t.Fatalf("posts %d", posts)
 	}
 }
 

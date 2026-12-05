@@ -62,7 +62,13 @@ func runDrafts(args []string) int {
 			return 0
 		}
 		var drop map[string]bool
-		if draft.Posted != nil && len(draft.Posted.Dropped) > 0 {
+		if draft.PublishIntent != nil {
+			fmt.Printf("Publication needs reconciliation: run margo post %s --yes\n", draft.ID)
+			drop = map[string]bool{}
+			for _, id := range draft.PublishIntent.Dropped {
+				drop[id] = true
+			}
+		} else if draft.Posted != nil && len(draft.Posted.Dropped) > 0 {
 			drop = map[string]bool{}
 			for _, id := range draft.Posted.Dropped {
 				drop[id] = true
@@ -97,8 +103,12 @@ func runDrafts(args []string) int {
 		if d.Posted != nil && d.Posted.HTMLURL != "" {
 			posted = d.Posted.HTMLURL
 		}
+		status := d.Status
+		if d.PublishIntent != nil {
+			status = "reconciliation pending"
+		}
 		fmt.Fprintf(w, "%s\t%s/%s#%d\t%s\t%d/%d\t%s\t%s\t%s\n",
-			d.ID, d.Owner, d.Repo, d.Number, shortDraftSHA(d.HeadSHA), len(d.Findings), postableFindings(d), d.Status, d.CreatedAt.Format("2006-01-02 15:04"), posted)
+			d.ID, d.Owner, d.Repo, d.Number, shortDraftSHA(d.HeadSHA), len(d.Findings), postableFindings(d), status, d.CreatedAt.Format("2006-01-02 15:04"), posted)
 	}
 	if err := w.Flush(); err != nil {
 		fmt.Fprintln(os.Stderr, err)

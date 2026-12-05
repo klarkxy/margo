@@ -34,10 +34,16 @@ type DraftExcluded struct {
 }
 
 type PostRecord struct {
-	ReviewID int64     `json:"review_id"`
-	HTMLURL  string    `json:"html_url"`
-	PostedAt time.Time `json:"posted_at"`
-	Dropped  []string  `json:"dropped,omitempty"`
+	ReviewID  int64     `json:"review_id"`
+	HTMLURL   string    `json:"html_url"`
+	PostedAt  time.Time `json:"posted_at"`
+	Dropped   []string  `json:"dropped,omitempty"`
+	PublishID string    `json:"publish_id,omitempty"`
+}
+
+type PublishIntent struct {
+	ID      string   `json:"id"`
+	Dropped []string `json:"dropped,omitempty"`
 }
 
 type Draft struct {
@@ -60,6 +66,7 @@ type Draft struct {
 	LogDir               string            `json:"log_dir,omitempty"`
 	IncompleteDirections []string          `json:"incomplete_directions,omitempty"`
 	Posted               *PostRecord       `json:"posted,omitempty"`
+	PublishIntent        *PublishIntent    `json:"publish_intent,omitempty"`
 	Since                string            `json:"since,omitempty"`
 	FullReason           string            `json:"full_reason,omitempty"`
 	Rechecks             []finding.Recheck `json:"rechecks,omitempty"`
@@ -215,6 +222,9 @@ func (db *DB) SaveDraft(d *Draft) error {
 		}
 		d.Status = existingStatus
 		d.Posted = existing.Posted
+		if existing.PublishIntent != nil {
+			return fmt.Errorf("%w: %s", ErrPublishPending, d.ID)
+		}
 	}
 	if isNew && d.Status == DraftOpen {
 		if err := markOtherOpenDraftsStaleTx(tx, *d); err != nil {
@@ -311,7 +321,7 @@ func (db *DB) DiscardDraft(id string) error {
 		return err
 	}
 	reclaimBefore := time.Now().Add(-5 * time.Minute).UnixMilli()
-	result, err := tx.Exec(`UPDATE drafts SET status = ?, posting = 0, posting_at = NULL, posting_token = NULL WHERE id = ? AND status IN (?, ?) AND (posting = 0 OR posting_at < ?)`, DraftDiscarded, id, DraftOpen, DraftStale, reclaimBefore)
+	result, err := tx.Exec(`UPDATE drafts SET status = ?, posting = 0, posting_at = NULL, posting_token = NULL WHERE id = ? AND status IN (?, ?) AND (posting = 0 OR posting_at < ?) AND json_extract(data, '$.publish_intent.id') IS NULL`, DraftDiscarded, id, DraftOpen, DraftStale, reclaimBefore)
 	if err != nil {
 		_ = tx.Rollback()
 		return err
@@ -330,13 +340,17 @@ func (db *DB) DiscardDraft(id string) error {
 	}
 	var status string
 	var posting sql.NullInt64
-	err = tx.QueryRow(`SELECT status, posting FROM drafts WHERE id = ?`, id).Scan(&status, &posting)
+	var pending sql.NullString
+	err = tx.QueryRow(`SELECT status, posting, json_extract(data, '$.publish_intent.id') FROM drafts WHERE id = ?`, id).Scan(&status, &posting, &pending)
 	_ = tx.Rollback()
 	if errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("%w: %s", ErrDraftNotFound, id)
 	}
 	if err != nil {
 		return err
+	}
+	if pending.Valid {
+		return fmt.Errorf("%w: %s; run margo post %s --yes to reconcile", ErrPublishPending, id, id)
 	}
 	if status == DraftPosted {
 		return fmt.Errorf("%w: %s", ErrDraftPosted, id)
@@ -368,7 +382,7 @@ func (db *DB) ClaimDraft(id string) (Draft, string, error) {
 	}
 	now := time.Now().UnixMilli()
 	reclaimBefore := now - int64(5*time.Minute/time.Millisecond)
-	result, err := db.sql.Exec(`UPDATE drafts SET posting = 1, posting_at = ?, posting_token = ? WHERE id = ? AND status = ? AND (posting = 0 OR posting_at < ?)`, now, token, id, DraftOpen, reclaimBefore)
+	result, err := db.sql.Exec(`UPDATE drafts SET posting = 1, posting_at = ?, posting_token = ? WHERE id = ? AND (status = ? OR json_extract(data, '$.publish_intent.id') IS NOT NULL) AND (posting = 0 OR posting_at < ?)`, now, token, id, DraftOpen, reclaimBefore)
 	if err != nil {
 		return Draft{}, "", err
 	}
@@ -383,6 +397,9 @@ func (db *DB) ClaimDraft(id string) (Draft, string, error) {
 	draft, err := db.LoadDraft(id)
 	if err != nil {
 		return Draft{}, "", err
+	}
+	if draft.PublishIntent != nil {
+		return Draft{}, "", fmt.Errorf("%w: %s", ErrDraftBusy, id)
 	}
 	if draft.Status == DraftPosted || draft.Posted != nil {
 		return Draft{}, "", fmt.Errorf("%w: %s", ErrDraftPosted, id)
