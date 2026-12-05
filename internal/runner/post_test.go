@@ -25,6 +25,7 @@ type postTestServer struct {
 	payload             []byte
 	loseReviewResponse  bool
 	rejectReviewStatus  int
+	submittedAt         time.Time
 	hideSubmittedReview bool
 	reviewLookups       int
 	replyBody           string
@@ -79,6 +80,7 @@ func newPostTestServer(t *testing.T, headSHA, state string) *postTestServer {
 				ts.payload = append([]byte(nil), payload.Bytes()...)
 			}
 			lost := ts.loseReviewResponse
+			submittedAt := ts.submittedAt
 			ts.mu.Unlock()
 			if rejected != 0 {
 				http.Error(w, "review rejected", rejected)
@@ -88,12 +90,16 @@ func newPostTestServer(t *testing.T, headSHA, state string) *postTestServer {
 				panic(http.ErrAbortHandler)
 			}
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"id":123,"html_url":"https://example.test/review/123"}`))
+			if submittedAt.IsZero() {
+				submittedAt = time.Now()
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": 123, "html_url": "https://example.test/review/123", "submitted_at": submittedAt})
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7/reviews":
 			ts.mu.Lock()
 			ts.reviewLookups++
 			payload := append([]byte(nil), ts.payload...)
 			hide := ts.hideSubmittedReview
+			submittedAt := ts.submittedAt
 			ts.mu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
 			if r.URL.Query().Get("page") != "2" {
@@ -110,7 +116,9 @@ func newPostTestServer(t *testing.T, headSHA, state string) *postTestServer {
 				CommitID string `json:"commit_id"`
 			}
 			_ = json.Unmarshal(payload, &request)
-			submittedAt := time.Date(2026, 1, 3, 3, 4, 5, 0, time.UTC).Format(time.RFC3339)
+			if submittedAt.IsZero() {
+				submittedAt = time.Now()
+			}
 			_ = json.NewEncoder(w).Encode([]map[string]any{
 				{"id": 122, "body": request.Body, "commit_id": request.CommitID, "state": "PENDING", "user": map[string]string{"login": "margo"}},
 				{"id": 124, "body": request.Body, "commit_id": request.CommitID, "state": "COMMENTED", "submitted_at": submittedAt, "user": map[string]string{"login": "other"}},

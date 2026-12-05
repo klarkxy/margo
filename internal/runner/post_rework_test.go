@@ -172,6 +172,37 @@ func TestPostDefinitiveRejectionAllowsFreshSubmission(t *testing.T) {
 	}
 }
 
+func TestPostRecoveryOrdersFindingUpdatesByGitHubSubmissionTime(t *testing.T) {
+	ts := newPostTestServer(t, strings.Repeat("a", 40), "open")
+	ts.submittedAt = time.Unix(1_700_000_000, 0)
+	db := openPostTestDB(t)
+	f := postTestFinding()
+	older := savePostTestDraft(t, db, []finding.Finding{f})
+	deps := postDeps(db, ts)
+	if _, err := Post(context.Background(), deps, older.ID, nil, confirmYes); err != nil {
+		t.Fatal(err)
+	}
+	ts.mu.Lock()
+	ts.submittedAt = ts.submittedAt.Add(time.Minute)
+	ts.loseReviewResponse = true
+	ts.mu.Unlock()
+	newer := savePostTestDraft(t, db, nil)
+	newer.Rechecks = []finding.Recheck{{ID: f.ID, Status: finding.RecheckResolved}}
+	if err := db.SaveDraft(&newer); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Post(context.Background(), deps, newer.ID, nil, confirmYes); !errors.Is(err, store.ErrPublishPending) {
+		t.Fatalf("lost response: %v", err)
+	}
+	if _, err := Post(context.Background(), deps, newer.ID, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := db.PRFindings("o/r", 7)
+	if err != nil || len(rows) != 1 || rows[0].Status != store.PRFindingResolved {
+		t.Fatalf("newer GitHub review failed to update status: %#v, %v", rows, err)
+	}
+}
+
 func TestPostReconcilesAfterLedgerFailureLeaseExpiryAndRestart(t *testing.T) {
 	ts := newPostTestServer(t, strings.Repeat("a", 40), "open")
 	db := openPostTestDB(t)

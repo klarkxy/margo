@@ -649,7 +649,10 @@ func Post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 		if posted.ID <= 0 {
 			return PostResult{}, reconciliationError(draftID, errors.New("GitHub did not return a review ID"))
 		}
-		record = store.PostRecord{ReviewID: posted.ID, HTMLURL: posted.HTMLURL, PostedAt: time.Now(), Dropped: intent.Dropped, PublishID: intent.ID}
+		if posted.SubmittedAt.IsZero() {
+			return PostResult{}, reconciliationError(draftID, errors.New("GitHub did not return a review submission time"))
+		}
+		record = store.PostRecord{ReviewID: posted.ID, HTMLURL: posted.HTMLURL, PostedAt: posted.SubmittedAt, Dropped: intent.Dropped, PublishID: intent.ID}
 	}
 	result := PostResult{ReviewID: record.ReviewID, HTMLURL: record.HTMLURL}
 	warn := func(format string, args ...any) {

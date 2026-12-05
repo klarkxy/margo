@@ -92,8 +92,9 @@ type ReviewRequest struct {
 }
 
 type ReviewResult struct {
-	ID      int64
-	HTMLURL string
+	ID          int64     `json:"id"`
+	HTMLURL     string    `json:"html_url"`
+	SubmittedAt time.Time `json:"submitted_at"`
 }
 
 type PullReview struct {
@@ -625,14 +626,11 @@ func (c *Client) CreateReview(ctx context.Context, owner, repo string, number in
 		Event:    "COMMENT",
 		Comments: comments,
 	}
-	var result struct {
-		ID      int64  `json:"id"`
-		HTMLURL string `json:"html_url"`
-	}
+	var result ReviewResult
 	if err := c.do(ctx, http.MethodPost, path, payload, &result); err != nil {
 		return ReviewResult{}, err
 	}
-	return ReviewResult{ID: result.ID, HTMLURL: result.HTMLURL}, nil
+	return result, nil
 }
 
 func (c *Client) ListReviews(ctx context.Context, owner, repo string, number int) ([]PullReview, error) {
