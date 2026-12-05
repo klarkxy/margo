@@ -760,6 +760,7 @@ func TestWorkerAutoPostFailureLeavesDraftOpenUnclaimedAndLogs(t *testing.T) {
 		t.Helper()
 		if job.Status != store.JobStatusDone || job.Error != "" || job.PublishStatus != store.JobPublishFailed ||
 			!strings.Contains(job.PublishError, "500") || len(job.PublishWarnings) != 1 ||
+			!strings.Contains(job.PublishWarnings[0], "The review may already be on GitHub. Check the PR first") ||
 			!strings.Contains(job.PublishWarnings[0], "margo post "+draft.ID) {
 			t.Fatalf("status=%q error=%q publication=%+v", job.Status, job.Error, job.JobPublication)
 		}
