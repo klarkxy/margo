@@ -147,43 +147,27 @@ func runPR(args []string) int {
 	fmt.Fprintf(os.Stderr, "Job: %d\n", jobID)
 	stopHeartbeat := startJobHeartbeat(db, jobID)
 	tracker := &jobTracker{db: db, id: jobID, stderr: os.Stderr}
-	result, err := runner.ReviewPR(ctx, runner.Deps{Config: cfg, DB: db, Tracker: tracker, Stderr: os.Stderr}, req)
+	result, err := runner.PreparePRReview(ctx, runner.Deps{Config: cfg, DB: db, Tracker: tracker, Stderr: os.Stderr}, req)
+	stopHeartbeat()
+	update := store.JobUpdate{Model: &result.Model, ModelSource: &result.ModelSource, LogDir: &result.Review.LogDir}
 	if err != nil {
-		update := store.JobUpdate{}
-		if result.Model != "" {
-			update.Model = &result.Model
-		}
-		if result.ModelSource != "" {
-			update.ModelSource = &result.ModelSource
-		}
 		if result.Review.LogDir != "" {
-			update.LogDir = &result.Review.LogDir
 			fmt.Fprintln(os.Stderr, "log artifacts: "+result.Review.LogDir)
-		}
-		if update.Model != nil || update.ModelSource != nil || update.LogDir != nil {
-			tracker.update(update)
 		}
 		status := store.JobStatusError
 		if errors.Is(err, context.Canceled) {
 			status = store.JobStatusCanceled
 		}
-		if finishErr := db.FinishJob(jobID, status, err.Error()); finishErr != nil {
+		if finishErr := db.ResolveDirectJob(jobID, store.JobOutcome{Status: status, Error: err.Error(), Update: update}); finishErr != nil {
 			fmt.Fprintf(os.Stderr, "warning: could not finish job %d: %v\n", jobID, finishErr)
 		}
-		stopHeartbeat()
 		fmt.Fprintln(os.Stderr, err)
 		return exitCode(err)
 	}
-	tracker.update(store.JobUpdate{
-		Model:       &result.Model,
-		ModelSource: &result.ModelSource,
-		DraftID:     &result.Draft.ID,
-		LogDir:      &result.Review.LogDir,
-	})
-	if err := db.FinishJob(jobID, store.JobStatusDone, ""); err != nil {
-		fmt.Fprintf(os.Stderr, "warning: could not finish job %d: %v\n", jobID, err)
+	if err := db.ResolveDirectJob(jobID, store.JobOutcome{Status: store.JobStatusDone, Update: update, Draft: &result.Draft}); err != nil {
+		fmt.Fprintf(os.Stderr, "could not finish job %d: %v\n", jobID, err)
+		return 1
 	}
-	stopHeartbeat()
 	meta := sink.Metadata{Model: result.Model, Effort: result.Effort, Usage: result.Review.Usage, Excluded: result.Review.Excluded, IncompleteDirections: result.Review.IncompleteDirections, LogDir: result.Review.LogDir}
 	if *asJSON {
 		payload := struct {

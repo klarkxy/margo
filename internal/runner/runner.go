@@ -97,6 +97,17 @@ func ValidatePRRequest(cfg store.Config, req PRRequest) error {
 var executeReview = ExecuteReview
 
 func ReviewPR(ctx context.Context, d Deps, req PRRequest) (PRResult, error) {
+	out, err := PreparePRReview(ctx, d, req)
+	if err != nil {
+		return out, err
+	}
+	err = d.DB.SaveDraft(&out.Draft)
+	return out, err
+}
+
+// PreparePRReview builds a draft without saving it so job owners can commit it
+// in the same transaction as job completion.
+func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, error) {
 	out := PRResult{}
 	if err := ValidatePRRequest(d.Config, req); err != nil {
 		return out, err
@@ -329,10 +340,6 @@ func ReviewPR(ctx context.Context, d Deps, req PRRequest) (PRResult, error) {
 	if d.Tracker != nil {
 		d.Tracker.Stage("save")
 	}
-	if err := d.DB.SaveDraft(&draft); err != nil {
-		return out, err
-	}
-	out.Draft = draft
 	return out, nil
 }
 
