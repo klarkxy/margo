@@ -72,6 +72,9 @@ const (
 )
 
 func Verdict(d store.Draft, drop map[string]bool) string {
+	if d.Posted != nil && d.Posted.Verdict != "" {
+		return d.Posted.Verdict
+	}
 	for _, f := range d.Findings {
 		if skippedByDropOrKind(f, drop) {
 			continue

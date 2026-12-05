@@ -616,6 +616,48 @@ func TestPostSameHeadReviewUsesUnresolvedFindingsForVerdict(t *testing.T) {
 	}
 }
 
+func TestPostedReviewKeepsVerdictAfterPriorFindingIsResolved(t *testing.T) {
+	ctx := context.Background()
+	db := openPostTestDB(t)
+	first := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
+	ts := newPostTestServer(t, first.HeadSHA, "open")
+	deps := postDeps(db, ts)
+	if _, err := Post(ctx, deps, first.ID, nil, confirmYes); err != nil {
+		t.Fatal(err)
+	}
+	second := savePostTestDraft(t, db, nil)
+	if _, err := Post(ctx, deps, second.ID, nil, confirmYes); err != nil {
+		t.Fatal(err)
+	}
+	var payload struct {
+		Body string `json:"body"`
+	}
+	if err := json.Unmarshal(ts.requestPayload(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	want := "\nReview: changes-requested\n"
+	if !strings.Contains(payload.Body, want) {
+		t.Fatalf("published body missing %q:\n%s", want, payload.Body)
+	}
+	resolution := store.Draft{
+		Owner: first.Owner, Repo: first.Repo, Number: first.Number, HeadSHA: first.HeadSHA,
+		Rechecks: []finding.Recheck{{ID: "f1", Status: finding.RecheckResolved, Severity: finding.SeverityHigh}},
+	}
+	if err := db.SaveDraft(&resolution); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Post(ctx, deps, resolution.ID, nil, confirmYes); err != nil {
+		t.Fatal(err)
+	}
+	historical, err := db.LoadDraft(second.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if preview := PreviewDraft(db, historical, nil); !strings.Contains(preview, want) {
+		t.Fatalf("posted preview missing original verdict %q:\n%s", want, preview)
+	}
+}
+
 func TestPostLabelsUnconfiguredMakesNoLabelRequests(t *testing.T) {
 	head := strings.Repeat("a", 40)
 	ts := newPostTestServer(t, head, "open")

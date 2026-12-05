@@ -432,7 +432,7 @@ func publicationDraft(db *store.DB, draft store.Draft) (store.Draft, map[string]
 		if row.CommentID != 0 {
 			commentIDs[f.ID] = row.CommentID
 		}
-		if rechecked[f.ID] || (row.Status != store.PRFindingOpen && row.Status != store.PRFindingUnclear) {
+		if draft.Posted != nil || rechecked[f.ID] || (row.Status != store.PRFindingOpen && row.Status != store.PRFindingUnclear) {
 			continue
 		}
 		draft.Rechecks = append(draft.Rechecks, finding.Recheck{
@@ -593,6 +593,7 @@ func Post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 		HTMLURL:  posted.HTMLURL,
 		PostedAt: time.Now(),
 		Dropped:  append([]string(nil), drops...),
+		Verdict:  sink.Verdict(publication, drop),
 	}
 	var markErr error
 	for attempt := 0; attempt <= 3; attempt++ {
@@ -613,7 +614,7 @@ func Post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 	warn := func(format string, args ...any) {
 		result.Warnings = append(result.Warnings, fmt.Sprintf(format, args...))
 	}
-	syncReviewLabels(ctx, client, d.Config.Labels, draft, sink.Verdict(publication, drop), warn)
+	syncReviewLabels(ctx, client, d.Config.Labels, draft, record.Verdict, warn)
 	postedCommentIDs := map[string]int64{}
 	reviewComments, err := client.ListReviewComments(ctx, draft.Owner, draft.Repo, draft.Number, posted.ID)
 	if err != nil {
