@@ -27,6 +27,7 @@ type Deps struct {
 	Config  store.Config
 	DB      *store.DB
 	GitHub  *gh.Client
+	Pool    *review.WorkerPool
 	Tracker Tracker
 	Stderr  io.Writer
 }
@@ -294,6 +295,7 @@ func ReviewPR(ctx context.Context, d Deps, req PRRequest) (PRResult, error) {
 		Timeout:     settings.Timeout,
 		Stderr:      stderr,
 		Progress:    progress,
+		Pool:        d.Pool,
 	}, input)
 	out.Review = result
 	if err != nil {
