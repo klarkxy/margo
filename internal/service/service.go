@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/klarkxy/margo/internal/gh"
@@ -292,7 +293,7 @@ func sameTimePtr(a, b *time.Time) bool {
 	if a == nil || b == nil {
 		return false
 	}
-	return a.Equal(*b)
+	return a.UnixMilli() == b.UnixMilli()
 }
 
 func pullUnchanged(stored, next store.Pull) bool {
@@ -555,35 +556,47 @@ func (s *Service) PollOnce(ctx context.Context) error {
 		if len(repos) < workers {
 			workers = len(repos)
 		}
-		jobs := make(chan int, len(repos))
-		for i := range repos {
-			jobs <- i
-		}
-		close(jobs)
-		var wg sync.WaitGroup
-		for range workers {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				for i := range jobs {
-					if ctx.Err() != nil {
-						return
-					}
-					if remaining, reset, ok := s.github.RateLimit(); ok && remaining < 10 && reset.After(s.now()) {
-						return
-					}
-					results[i] = s.fetchRepoPulls(ctx, repos[i])
-					fetched[i] = true
-				}
-			}()
-		}
-		wg.Wait()
-		for i, res := range results {
-			if !fetched[i] {
-				continue
+		if remaining, reset, ok := s.github.RateLimit(); ok && reset.After(s.now()) {
+			budget := remaining - 10
+			if budget <= 0 {
+				workers = 0
+			} else if budget < workers {
+				workers = budget
 			}
-			if err := s.applyPolledRepo(ctx, settings, me, res); err != nil {
-				s.logRepoError(repos[i].Name, err)
+		}
+		if workers > 0 {
+			var nextIdx atomic.Int64
+			var rateLimited atomic.Bool
+			var wg sync.WaitGroup
+			for range workers {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for {
+						if ctx.Err() != nil || rateLimited.Load() {
+							return
+						}
+						if remaining, reset, ok := s.github.RateLimit(); ok && remaining < 10 && reset.After(s.now()) {
+							rateLimited.Store(true)
+							return
+						}
+						i := int(nextIdx.Add(1) - 1)
+						if i >= len(repos) {
+							return
+						}
+						results[i] = s.fetchRepoPulls(ctx, repos[i])
+						fetched[i] = true
+					}
+				}()
+			}
+			wg.Wait()
+			for i, res := range results {
+				if !fetched[i] {
+					continue
+				}
+				if err := s.applyPolledRepo(ctx, settings, me, res); err != nil {
+					s.logRepoError(repos[i].Name, err)
+				}
 			}
 		}
 	}
