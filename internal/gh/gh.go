@@ -103,6 +103,9 @@ type PullReview struct {
 	CommitID    string    `json:"commit_id"`
 	State       string    `json:"state"`
 	SubmittedAt time.Time `json:"submitted_at"`
+	User        struct {
+		Login string `json:"login"`
+	} `json:"user"`
 }
 
 func resolveToken(ctx context.Context) (string, error) {

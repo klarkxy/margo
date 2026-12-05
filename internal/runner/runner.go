@@ -532,11 +532,18 @@ func reconcileReview(ctx context.Context, client *gh.Client, draft store.Draft) 
 	if err != nil {
 		return store.PostRecord{}, err
 	}
+	login, err := client.VerifyIdentity(ctx)
+	if err != nil {
+		return store.PostRecord{}, err
+	}
+	if login == "" {
+		return store.PostRecord{}, errors.New("could not determine the authenticated GitHub review author")
+	}
 	var record store.PostRecord
 	for _, review := range reviews {
 		body := strings.TrimSpace(review.Body)
 		lastLine := body[strings.LastIndexByte(body, '\n')+1:]
-		if review.ID <= 0 || review.SubmittedAt.IsZero() || review.State == "PENDING" ||
+		if review.ID <= 0 || review.SubmittedAt.IsZero() || review.State == "PENDING" || !strings.EqualFold(review.User.Login, login) ||
 			!strings.EqualFold(review.CommitID, draft.HeadSHA) || lastLine != publishMarker(intent.ID) {
 			continue
 		}

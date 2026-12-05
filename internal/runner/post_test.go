@@ -48,6 +48,8 @@ func newPostTestServer(t *testing.T, headSHA, state string) *postTestServer {
 	ts := &postTestServer{}
 	ts.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/user":
+			_, _ = w.Write([]byte(`{"login":"Margo"}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7":
 			ts.mu.Lock()
 			ts.gets++
@@ -100,10 +102,11 @@ func newPostTestServer(t *testing.T, headSHA, state string) *postTestServer {
 				CommitID string `json:"commit_id"`
 			}
 			_ = json.Unmarshal(payload, &request)
-			_ = json.NewEncoder(w).Encode([]gh.PullReview{
-				{ID: 122, Body: request.Body, CommitID: request.CommitID, State: "PENDING"},
-				{ID: 123, HTMLURL: "https://example.test/review/123", Body: request.Body, CommitID: request.CommitID,
-					State: "COMMENTED", SubmittedAt: time.Date(2026, 1, 3, 3, 4, 5, 0, time.UTC)},
+			submittedAt := time.Date(2026, 1, 3, 3, 4, 5, 0, time.UTC).Format(time.RFC3339)
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"id": 122, "body": request.Body, "commit_id": request.CommitID, "state": "PENDING", "user": map[string]string{"login": "margo"}},
+				{"id": 124, "body": request.Body, "commit_id": request.CommitID, "state": "COMMENTED", "submitted_at": submittedAt, "user": map[string]string{"login": "other"}},
+				{"id": 123, "body": request.Body, "commit_id": request.CommitID, "state": "COMMENTED", "submitted_at": submittedAt, "user": map[string]string{"login": "margo"}, "html_url": "https://example.test/review/123"},
 			})
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7/reviews/123/comments":
 			ts.mu.Lock()
