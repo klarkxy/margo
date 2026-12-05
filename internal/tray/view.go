@@ -315,7 +315,7 @@ func (m *Model) tickerBar(c *ui.Context, status api.Status, jobs []store.Job, dr
 
 	dotColor := dohnaLime
 	statusText := m.Text("online")
-	pulse := online && !status.Paused && running > 0
+	pulse := online && !status.Paused && running > 0 && m.WindowVisible()
 	if !online {
 		dotColor = dohnaCoral
 		statusText = m.Text("serviceOffline")
@@ -962,7 +962,7 @@ func (m *Model) jobRow(c *ui.Context, job store.Job) {
 			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
 				ui.Text(c, fmt.Sprintf("#%d", job.ID)).FontSize(11.5).Bold().TextColor(pal.Muted).NoWrap()
 				ui.Row(c).Gap(5).AlignItems(ui.Center).Children(func() {
-					if job.Status == store.JobStatusRunning {
+					if job.Status == store.JobStatusRunning && m.WindowVisible() {
 						ui.Spinner(c).Size(11, 11).TextColor(dohnaCyan)
 					}
 					dohnaSticker(c, strings.ToUpper(job.Status), statusBg, statusFg, 0)
@@ -974,7 +974,7 @@ func (m *Model) jobRow(c *ui.Context, job store.Job) {
 					ui.Text(c, job.StartedAt.Format("15:04:05")).FontSize(11).TextColor(pal.Dim).NoWrap()
 				}
 				ui.Spacer(c)
-				if job.Status == store.JobStatusError {
+				if relevantError(job) {
 					if dohnaButtonSmall(c, m.Text("retry"), variantPrimary).Clicked() {
 						m.Run(func(ctx context.Context) error { return m.RetryJob(ctx, job.ID) })
 					}
@@ -984,7 +984,7 @@ func (m *Model) jobRow(c *ui.Context, job store.Job) {
 				}
 			})
 
-			if job.Error != "" {
+			if job.Status == store.JobStatusError && job.Error != "" {
 				ui.Text(c, firstLine(job.Error)).FontSize(12).Bold().TextColor(dohnaCoral)
 			}
 		})
