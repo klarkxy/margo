@@ -6,6 +6,8 @@ import (
 	pathpkg "path"
 	"path/filepath"
 	"strings"
+
+	"github.com/klarkxy/margo/internal/repopath"
 )
 
 func cleanRel(input string) (string, error) {
@@ -165,16 +167,7 @@ func (env Env) cleanPath(input string) (string, string, error) {
 }
 
 func deniedPath(p string) bool {
-	p = strings.ToLower(strings.ReplaceAll(p, "\\", "/"))
-	for _, seg := range strings.Split(p, "/") {
-		if seg == ".git" || strings.HasPrefix(seg, ".env") || seg == ".npmrc" || seg == ".netrc" || strings.HasPrefix(seg, "id_rsa") {
-			return true
-		}
-		if strings.HasSuffix(seg, ".pem") || strings.HasSuffix(seg, ".key") {
-			return true
-		}
-	}
-	return false
+	return repopath.Denied(p)
 }
 
 func fileRoot(root string) (string, error) {
