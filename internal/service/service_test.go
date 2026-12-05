@@ -68,7 +68,7 @@ func newFixture(t *testing.T, who string) *fixture {
 				http.Error(w, "create review failed", int(status))
 				return
 			}
-			fmt.Fprint(w, `{"id":123,"html_url":"https://example.test/review/123"}`)
+			fmt.Fprintf(w, `{"id":123,"html_url":"https://example.test/review/123","submitted_at":%q}`, time.Now().Format(time.RFC3339Nano))
 		case "/repos/o/r/pulls/1/reviews/123/comments":
 			fmt.Fprint(w, `[]`)
 		default:

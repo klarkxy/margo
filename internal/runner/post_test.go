@@ -18,26 +18,32 @@ import (
 )
 
 type postTestServer struct {
-	server             *httptest.Server
-	mu                 sync.Mutex
-	gets               int
-	posts              int
-	payload            []byte
-	replyBody          string
-	replyPosts         int
-	reviewComments     int
-	failReviewComments bool
-	failReplies        bool
-	repoLabels         []string
-	issueLabels        []string
-	repoLabelRequests  int
-	issueLabelRequests int
-	removedLabels      []string
-	addedLabels        []string
-	failRepoLabels     bool
-	failIssueLabels    bool
-	failRemoveLabels   bool
-	failAddLabels      bool
+	server              *httptest.Server
+	mu                  sync.Mutex
+	gets                int
+	posts               int
+	payload             []byte
+	loseReviewResponse  bool
+	rejectReviewStatus  int
+	submittedAt         time.Time
+	hideSubmittedReview bool
+	installationAuth    bool
+	reviewLookups       int
+	replyBody           string
+	replyPosts          int
+	reviewComments      int
+	failReviewComments  bool
+	failReplies         bool
+	repoLabels          []string
+	issueLabels         []string
+	repoLabelRequests   int
+	issueLabelRequests  int
+	removedLabels       []string
+	addedLabels         []string
+	failRepoLabels      bool
+	failIssueLabels     bool
+	failRemoveLabels    bool
+	failAddLabels       bool
 }
 
 func newPostTestServer(t *testing.T, headSHA, state string) *postTestServer {
@@ -45,6 +51,12 @@ func newPostTestServer(t *testing.T, headSHA, state string) *postTestServer {
 	ts := &postTestServer{}
 	ts.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/user":
+			if ts.installationAuth {
+				http.Error(w, "Resource not accessible by integration", http.StatusForbidden)
+				return
+			}
+			_, _ = w.Write([]byte(`{"login":"Margo"}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7":
 			ts.mu.Lock()
 			ts.gets++
@@ -68,10 +80,55 @@ func newPostTestServer(t *testing.T, headSHA, state string) *postTestServer {
 			_, _ = payload.ReadFrom(r.Body)
 			ts.mu.Lock()
 			ts.posts++
-			ts.payload = append([]byte(nil), payload.Bytes()...)
+			rejected := ts.rejectReviewStatus
+			if rejected == 0 {
+				ts.payload = append([]byte(nil), payload.Bytes()...)
+			}
+			lost := ts.loseReviewResponse
+			submittedAt := ts.submittedAt
+			ts.mu.Unlock()
+			if rejected != 0 {
+				http.Error(w, "review rejected", rejected)
+				return
+			}
+			if lost {
+				panic(http.ErrAbortHandler)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if submittedAt.IsZero() {
+				submittedAt = time.Now()
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": 123, "html_url": "https://example.test/review/123", "submitted_at": submittedAt})
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7/reviews":
+			ts.mu.Lock()
+			ts.reviewLookups++
+			payload := append([]byte(nil), ts.payload...)
+			hide := ts.hideSubmittedReview
+			submittedAt := ts.submittedAt
 			ts.mu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"id":123,"html_url":"https://example.test/review/123"}`))
+			if r.URL.Query().Get("page") != "2" {
+				w.Header().Set("Link", `</repos/o/r/pulls/7/reviews?per_page=100&page=2>; rel="next"`)
+				_, _ = w.Write([]byte("[]"))
+				return
+			}
+			if hide || len(payload) == 0 {
+				_, _ = w.Write([]byte("[]"))
+				return
+			}
+			var request struct {
+				Body     string `json:"body"`
+				CommitID string `json:"commit_id"`
+			}
+			_ = json.Unmarshal(payload, &request)
+			if submittedAt.IsZero() {
+				submittedAt = time.Now()
+			}
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"id": 122, "body": request.Body, "commit_id": request.CommitID, "state": "PENDING", "user": map[string]string{"login": "margo"}},
+				{"id": 124, "node_id": "other-review", "body": request.Body, "commit_id": request.CommitID, "state": "COMMENTED", "submitted_at": submittedAt, "user": map[string]string{"login": "other"}},
+				{"id": 123, "node_id": "margo-review", "body": request.Body, "commit_id": request.CommitID, "state": "COMMENTED", "submitted_at": submittedAt, "user": map[string]string{"login": "margo"}, "html_url": "https://example.test/review/123"},
+			})
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7/reviews/123/comments":
 			ts.mu.Lock()
 			ts.reviewComments++
@@ -85,6 +142,18 @@ func newPostTestServer(t *testing.T, headSHA, state string) *postTestServer {
 			_, _ = w.Write([]byte(`[{"id":501,"body":"<!-- margo {\"id\":\"f1\",\"kind\":\"bug\"} -->\nbody","user":{"login":"margo"}}]`))
 		case r.Method == http.MethodPost && r.URL.Path == "/graphql":
 			w.Header().Set("Content-Type", "application/json")
+			if ts.installationAuth {
+				var query struct {
+					Query     string
+					Variables struct{ ID string }
+				}
+				if err := json.NewDecoder(r.Body).Decode(&query); err != nil || !strings.Contains(query.Query, "viewerDidAuthor") {
+					http.Error(w, "expected authorship query", http.StatusBadRequest)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"node": map[string]bool{"viewerDidAuthor": query.Variables.ID == "margo-review"}}})
+				return
+			}
 			_, _ = w.Write([]byte(`{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}`))
 		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/repos/o/r/pulls/7/comments/"):
 			ts.mu.Lock()
@@ -429,6 +498,23 @@ func TestPostReadBackFailureDoesNotReuseOldCommentID(t *testing.T) {
 	}
 	if len(rows) != 1 || rows[0].CommentID != 0 {
 		t.Fatalf("comment id fell back to old thread: %#v", rows)
+	}
+	loaded, err := db.LoadDraft(d.ID)
+	if err != nil || loaded.Posted == nil || loaded.PublishIntent == nil {
+		t.Fatalf("receipt with pending comment repair: %#v, %v", loaded, err)
+	}
+	ts.mu.Lock()
+	ts.failReviewComments = false
+	ts.mu.Unlock()
+	if result, err := Post(context.Background(), postDeps(db, ts), d.ID, nil, nil); err != nil || result.ReviewID != 123 {
+		t.Fatalf("repair result %#v, %v", result, err)
+	}
+	rows, err = db.PRFindings("o/r", 7)
+	if err != nil || len(rows) != 1 || rows[0].CommentID != 501 {
+		t.Fatalf("comment repair: %#v, %v", rows, err)
+	}
+	if _, posts := ts.counts(); posts != 1 {
+		t.Fatalf("posts %d", posts)
 	}
 }
 

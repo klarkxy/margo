@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"sort"
 	"strings"
 	"sync"
@@ -383,9 +384,7 @@ func claimPostError(id string, err error) error {
 	}
 }
 
-var markDraftPosted = func(db *store.DB, id string, record store.PostRecord) error {
-	return db.MarkDraftPosted(id, record)
-}
+var finishPublish = (*store.DB).FinishPublish
 
 var claimRenewInterval = time.Minute
 var markPostedRetryDelay = 200 * time.Millisecond
@@ -517,6 +516,78 @@ func PreviewDraft(db *store.DB, d store.Draft, drop map[string]bool) string {
 	return preview
 }
 
+func publishMarker(id string) string {
+	return "<!-- margo-publish:" + id + " -->"
+}
+
+func reconciliationError(id string, err error) error {
+	return fmt.Errorf("%w: %s; run margo post %s --yes to reconcile without reposting: %w", store.ErrPublishPending, id, id, err)
+}
+
+func definitivelyRejectedReview(err error) bool {
+	var apiErr *gh.APIError
+	if !errors.As(err, &apiErr) || apiErr.Method != http.MethodPost {
+		return false
+	}
+	switch apiErr.Status {
+	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound,
+		http.StatusMethodNotAllowed, http.StatusUnsupportedMediaType, http.StatusUnprocessableEntity, http.StatusTooManyRequests:
+		return true
+	default:
+		return false
+	}
+}
+
+func reconcileReview(ctx context.Context, client *gh.Client, draft store.Draft) (store.PostRecord, error) {
+	if draft.Posted != nil {
+		return *draft.Posted, nil
+	}
+	intent := draft.PublishIntent
+	reviews, err := client.ListReviews(ctx, draft.Owner, draft.Repo, draft.Number)
+	if err != nil {
+		return store.PostRecord{}, err
+	}
+	login, err := client.VerifyIdentity(ctx)
+	checkViewer := false
+	if err != nil {
+		var apiErr *gh.APIError
+		if client.User != "" || !errors.As(err, &apiErr) || apiErr.Status != http.StatusForbidden || apiErr.RateLimited {
+			return store.PostRecord{}, err
+		}
+		checkViewer = true
+	}
+	if login == "" && !checkViewer {
+		return store.PostRecord{}, errors.New("could not determine the authenticated GitHub review author")
+	}
+	var record store.PostRecord
+	for _, review := range reviews {
+		body := strings.TrimSpace(review.Body)
+		lastLine := body[strings.LastIndexByte(body, '\n')+1:]
+		if review.ID <= 0 || review.SubmittedAt.IsZero() || review.State == "PENDING" ||
+			!strings.EqualFold(review.CommitID, draft.HeadSHA) || lastLine != publishMarker(intent.ID) {
+			continue
+		}
+		authored := strings.EqualFold(review.User.Login, login)
+		if checkViewer {
+			authored, err = client.ReviewAuthoredByViewer(ctx, review.NodeID)
+			if err != nil {
+				return store.PostRecord{}, err
+			}
+		}
+		if !authored {
+			continue
+		}
+		if record.ReviewID != 0 {
+			return store.PostRecord{}, errors.New("multiple GitHub reviews match the publish intent")
+		}
+		record = store.PostRecord{ReviewID: review.ID, HTMLURL: review.HTMLURL, PostedAt: review.SubmittedAt, Dropped: intent.Dropped, PublishID: intent.ID}
+	}
+	if record.ReviewID == 0 {
+		return store.PostRecord{}, errors.New("no matching submitted review found on GitHub; no new review was sent")
+	}
+	return record, nil
+}
+
 func Post(ctx context.Context, d Deps, draftID string, drops []string, confirm func(draft store.Draft, preview string) bool) (PostResult, error) {
 	if d.DB == nil {
 		return PostResult{}, fmt.Errorf("runner DB is nil")
@@ -533,7 +604,9 @@ func Post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 			_ = d.DB.ReleaseDraft(draftID, token)
 		}
 	}()
-	if confirm == nil {
+	if draft.PublishIntent != nil {
+		drops = draft.PublishIntent.Dropped
+	} else if confirm == nil {
 		return PostResult{}, fmt.Errorf("confirm callback is nil")
 	}
 	drop, unknown := ValidateDropIDs(draft, drops)
@@ -548,62 +621,73 @@ func Post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 			return PostResult{}, err
 		}
 	}
-	pr, err := client.GetPR(ctx, draft.Owner, draft.Repo, draft.Number)
-	if err != nil {
-		return PostResult{}, err
-	}
-	if pr.State != "open" {
-		_ = d.DB.MarkDraftStale(draftID)
-		return PostResult{}, refusedErrorf("PR %s/%s#%d is %s; only open PRs can be reviewed", draft.Owner, draft.Repo, draft.Number, pr.State)
-	}
-	if !strings.EqualFold(pr.HeadSHA, draft.HeadSHA) {
-		_ = d.DB.MarkDraftStale(draftID)
-		return PostResult{}, refusedErrorf("draft is stale; run margo pr again")
-	}
 	commentIDs := commentIDsFor(d.DB, draft)
-	preview := sink.DraftPreview(draft, drop, commentIDs)
-	if !confirm(draft, preview) {
-		return PostResult{}, refusedErrorf("post aborted")
-	}
 	body, comments, postedFindings, skippedFindings := sink.GitHubReview(draft, drop, commentIDs)
-	posted, err := client.CreateReview(ctx, draft.Owner, draft.Repo, draft.Number, gh.ReviewRequest{CommitID: draft.HeadSHA, Body: body, Comments: comments})
-	if err != nil {
-		return PostResult{}, err
-	}
-	record := store.PostRecord{
-		ReviewID: posted.ID,
-		HTMLURL:  posted.HTMLURL,
-		PostedAt: time.Now(),
-		Dropped:  append([]string(nil), drops...),
-	}
-	var markErr error
-	for attempt := 0; attempt <= 3; attempt++ {
-		if attempt > 0 {
-			time.Sleep(markPostedRetryDelay)
+	var record store.PostRecord
+	if draft.PublishIntent != nil {
+		record, err = reconcileReview(ctx, client, draft)
+		if err != nil {
+			return PostResult{}, reconciliationError(draftID, err)
 		}
-		markErr = markDraftPosted(d.DB, draftID, record)
-		if markErr == nil {
-			break
+	} else {
+		pr, err := client.GetPR(ctx, draft.Owner, draft.Repo, draft.Number)
+		if err != nil {
+			return PostResult{}, err
 		}
+		if pr.State != "open" {
+			_ = d.DB.MarkDraftStale(draftID)
+			return PostResult{}, refusedErrorf("PR %s/%s#%d is %s; only open PRs can be reviewed", draft.Owner, draft.Repo, draft.Number, pr.State)
+		}
+		if !strings.EqualFold(pr.HeadSHA, draft.HeadSHA) {
+			_ = d.DB.MarkDraftStale(draftID)
+			return PostResult{}, refusedErrorf("draft is stale; run margo pr again")
+		}
+		if !confirm(draft, sink.DraftPreview(draft, drop, commentIDs)) {
+			return PostResult{}, refusedErrorf("post aborted")
+		}
+		intent, err := d.DB.BeginPublish(draftID, token, drops)
+		if err != nil {
+			return PostResult{}, claimPostError(draftID, err)
+		}
+		posted, err := client.CreateReview(ctx, draft.Owner, draft.Repo, draft.Number, gh.ReviewRequest{
+			CommitID: draft.HeadSHA, Body: strings.TrimSpace(body) + "\n\n" + publishMarker(intent.ID), Comments: comments,
+		})
+		if err != nil {
+			if definitivelyRejectedReview(err) {
+				if cancelErr := d.DB.CancelPublish(draftID, token, intent.ID); cancelErr != nil {
+					return PostResult{}, reconciliationError(draftID, fmt.Errorf("%w; could not clear rejected intent: %w", err, cancelErr))
+				}
+				return PostResult{}, err
+			}
+			return PostResult{}, reconciliationError(draftID, err)
+		}
+		if posted.ID <= 0 {
+			return PostResult{}, reconciliationError(draftID, errors.New("GitHub did not return a review ID"))
+		}
+		if posted.SubmittedAt.IsZero() {
+			return PostResult{}, reconciliationError(draftID, errors.New("GitHub did not return a review submission time"))
+		}
+		record = store.PostRecord{ReviewID: posted.ID, HTMLURL: posted.HTMLURL, PostedAt: posted.SubmittedAt, Dropped: intent.Dropped, PublishID: intent.ID}
 	}
-	if markErr != nil {
-		releaseClaim = false
-		return PostResult{}, fmt.Errorf("review was posted at %s, but saving the draft record failed: %w", posted.HTMLURL, markErr)
-	}
-	releaseClaim = false
-	result := PostResult{ReviewID: posted.ID, HTMLURL: posted.HTMLURL}
+	result := PostResult{ReviewID: record.ReviewID, HTMLURL: record.HTMLURL}
 	warn := func(format string, args ...any) {
 		result.Warnings = append(result.Warnings, fmt.Sprintf(format, args...))
 	}
-	syncReviewLabels(ctx, client, d.Config.Labels, draft, sink.Verdict(draft, drop), warn)
 	postedCommentIDs := map[string]int64{}
-	reviewComments, err := client.ListReviewComments(ctx, draft.Owner, draft.Repo, draft.Number, posted.ID)
-	if err != nil {
-		warn("could not read posted review comments: %v", err)
-	} else {
-		for _, comment := range reviewComments {
-			if id, ok := sink.ParseFindingMetadata(comment.Body); ok {
-				postedCommentIDs[id] = comment.ID
+	var commentsErr error
+	if len(comments) != 0 {
+		var reviewComments []gh.PullComment
+		reviewComments, commentsErr = client.ListReviewComments(ctx, draft.Owner, draft.Repo, draft.Number, record.ReviewID)
+		if commentsErr != nil {
+			if draft.Posted != nil {
+				return PostResult{}, reconciliationError(draftID, commentsErr)
+			}
+			warn("could not read posted review comments: %v", reconciliationError(draftID, commentsErr))
+		} else {
+			for _, comment := range reviewComments {
+				if id, ok := sink.ParseFindingMetadata(comment.Body); ok {
+					postedCommentIDs[id] = comment.ID
+				}
 			}
 		}
 	}
@@ -616,16 +700,24 @@ func Post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 			entries = append(entries, store.PRFinding{Repo: strings.ToLower(draft.Owner + "/" + draft.Repo), Number: draft.Number, Finding: f, Status: store.PRFindingDismissed, PostedDraftID: draft.ID, LastCheckedHead: draft.HeadSHA})
 		}
 	}
-	if len(entries) > 0 {
-		if err := d.DB.UpsertPRFindings(entries); err != nil {
-			warn("could not record posted findings: %v", err)
+	var markErr error
+	for attempt := 0; attempt <= 3; attempt++ {
+		if attempt > 0 {
+			time.Sleep(markPostedRetryDelay)
+		}
+		markErr = finishPublish(d.DB, draftID, token, record, entries, commentsErr != nil)
+		if markErr == nil {
+			break
 		}
 	}
-	for _, recheck := range draft.Rechecks {
-		if err := d.DB.SetPRFindingStatus(strings.ToLower(draft.Owner+"/"+draft.Repo), draft.Number, recheck.ID, recheck.Status, draft.HeadSHA); err != nil {
-			warn("could not update finding %s: %v", recheck.ID, err)
-		}
+	if markErr != nil {
+		releaseClaim = false
+		return PostResult{}, reconciliationError(draftID, fmt.Errorf("review was posted at %s, but saving the draft record failed: %w", record.HTMLURL, markErr))
 	}
+	if draft.Posted != nil {
+		return result, nil
+	}
+	syncReviewLabels(ctx, client, d.Config.Labels, draft, sink.Verdict(draft, drop), warn)
 	resolvedThreads := map[int64]bool{}
 	needResolution := false
 	for _, recheck := range draft.Rechecks {

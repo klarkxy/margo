@@ -78,6 +78,8 @@ margo pr owner/repo#123 --queue
 
 Exit codes: `0` success, `1` runtime failure (including unreadable or unparseable `config.json`; `margo serve` logs the error and continues with an empty config), `2` invalid arguments or config validation errors (e.g. missing model or invalid duration), `3` refused or canceled.
 
+If `margo drafts` shows **reconciliation pending**, run `margo post <draft-id> --yes` to look up the original GitHub review and repair its local receipt and finding records. This does not send another review, even if no match can be found. After an interrupted process, you may need to wait for its five-minute posting lease to expire before reconciling.
+
 ## Configuration
 
 Store settings in `os.UserConfigDir()/margo/config.json`. For explicitly configured `providers`, API keys are read only from the environment variable named by `api_key_env` (when `providers` is empty and a local `magpie` gateway is auto-detected, it uses the fixed gateway key `magpie-margo`):

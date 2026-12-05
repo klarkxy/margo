@@ -70,6 +70,8 @@ func writeError(w http.ResponseWriter, err error) {
 		status = 404
 	case errors.Is(err, runner.ErrRefused) || errors.Is(err, store.ErrDraftBusy) || errors.Is(err, store.ErrDraftNotOpen) || errors.Is(err, store.ErrDraftPosted) || errors.Is(err, store.ErrJobNotRetryable) || errors.Is(err, store.ErrJobNotDiscardable):
 		status = 409
+	case errors.Is(err, store.ErrPublishPending):
+		status = 409
 	}
 	writeJSON(w, status, map[string]string{"error": err.Error()})
 }

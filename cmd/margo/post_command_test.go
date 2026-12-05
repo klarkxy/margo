@@ -138,7 +138,7 @@ func TestPostCommandPrintsAndReturnsWarnings(t *testing.T) {
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7":
 			fmt.Fprintf(w, `{"number":7,"title":"title","body":"body","state":"open","html_url":"https://example.test/o/r/pull/7","user":{"login":"alice"},"head":{"sha":%q},"base":{"sha":"cccc"}}`, head)
 		case r.Method == http.MethodPost && r.URL.Path == "/repos/o/r/pulls/7/reviews":
-			_, _ = w.Write([]byte(`{"id":123,"html_url":"https://example.test/review/123"}`))
+			_, _ = w.Write([]byte(`{"id":123,"html_url":"https://example.test/review/123","submitted_at":"2026-01-03T03:04:05Z"}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7/reviews/123/comments":
 			_, _ = w.Write([]byte(`[]`))
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/labels":
