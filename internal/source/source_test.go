@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/klarkxy/margo/internal/diff"
+	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -66,6 +68,50 @@ func TestPrepareWorktreeIncludesTrackedAndUntrackedChanges(t *testing.T) {
 	}
 	if len(input.Rules) != 1 || input.Rules[0].Path != "AGENTS.md" {
 		t.Fatalf("rules not loaded from base: %#v", input.Rules)
+	}
+}
+
+func TestPrepareWorktreePreservesPatchPathsAndAnchors(t *testing.T) {
+	dir := initRepo(t)
+	const path = "with space.md"
+	contextLines := strings.Repeat("unchanged\n", 12)
+	writeFile(t, dir, path, "before\n-- old\nold second\n"+contextLines+"last old")
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-m", "initial")
+	writeFile(t, dir, path, "before\n++ literal\nnew second\n"+contextLines+"last new")
+
+	input, cleanup, err := Prepare(context.Background(), Options{RepoDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	files := input.Diff.Reviewed()
+	if len(files) != 1 {
+		t.Fatalf("got %d reviewed files, want 1", len(files))
+	}
+	f := files[0]
+	if f.Path != path || f.Added != 3 || f.Deleted != 3 || len(f.Hunks) != 2 {
+		t.Fatalf("unexpected parsed file: %#v", f)
+	}
+	numbered := diff.NumberedFile(f, nil)
+	for _, want := range []string{
+		"      - -- old  [base 2]\n      - old second  [base 3]\n",
+		"    2 + ++ literal\n    3 + new second\n",
+		"   16 + last new\n",
+	} {
+		if !strings.Contains(numbered, want) {
+			t.Errorf("numbered diff missing %q:\n%s", want, numbered)
+		}
+	}
+	lastHunk := f.Hunks[1]
+	lastLine := lastHunk.Lines[len(lastHunk.Lines)-1]
+	if lastLine.Text != "last new" || !lastLine.NoEOL {
+		t.Errorf("final no-newline marker was not attached: %#v", lastLine)
+	}
+	comment := finding.Finding{Path: path, StartLine: 2, EndLine: 6}
+	finding.Anchor(&comment, input.Diff)
+	if !comment.Inline || comment.StartLine != 2 || comment.EndLine != 6 {
+		t.Errorf("incorrect inline comment anchor: %#v", comment)
 	}
 }
 

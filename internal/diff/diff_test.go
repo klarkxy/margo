@@ -64,6 +64,46 @@ func TestParseDeletionOnlyHunk(t *testing.T) {
 	}
 }
 
+func TestParseGitPathMetadata(t *testing.T) {
+	// Captured from git -c core.quotepath=off diff --cached --no-color --no-ext-diff --find-renames -U3.
+	patch := "diff --git \"a/old \\t name\" \"b/a/new \\n name\"\n" +
+		"similarity index 100%\n" +
+		"rename from \"old \\t name\"\n" +
+		"rename to \"a/new \\n name\"\n" +
+		"diff --git \"a/b/removed\\t ü.md \" \"b/b/removed\\t ü.md \"\n" +
+		"deleted file mode 100644\n" +
+		"index f719efd..0000000\n" +
+		"--- \"a/b/removed\\t ü.md \"\t\n" +
+		"+++ /dev/null\n" +
+		"@@ -1 +0,0 @@\n" +
+		"-two\n" +
+		"diff --git a/raw b/binary data b/raw b/binary data\n" +
+		"index e7be1ea..f9e371f 100644\n" +
+		"Binary files a/raw b/binary data and b/raw b/binary data differ\n"
+	set, err := Parse([]byte(patch))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []struct {
+		path, oldPath string
+		status        Status
+		binary        bool
+	}{
+		{path: "a/new \n name", oldPath: "old \t name", status: StatusRenamed},
+		{path: "b/removed\t ü.md ", status: StatusDeleted},
+		{path: "raw b/binary data", status: StatusModified, binary: true},
+	}
+	if len(set.Files) != len(want) {
+		t.Fatalf("got %d files, want %d", len(set.Files), len(want))
+	}
+	for i, w := range want {
+		f := set.Files[i]
+		if f.Path != w.path || f.OldPath != w.oldPath || f.Status != w.status || f.Binary != w.binary {
+			t.Errorf("file %d: got %#v, want metadata %#v", i, f, w)
+		}
+	}
+}
+
 func TestNumberedFileGolden(t *testing.T) {
 	f := &File{
 		Path:    "packages/x/store.ts",

@@ -95,13 +95,35 @@ func Parse(data []byte) (*Set, error) {
 
 func parseFile(lines []string) (*File, error) {
 	f := &File{Status: StatusModified}
-	var oldPath, newPath string
-	var inHunk bool
+	oldPath, newPath := parseDiffGitPaths(lines[0])
+	var remainingBase, remainingHead int
 	var h *Hunk
-	for _, line := range lines {
-		if strings.HasPrefix(line, "diff --git ") {
-			a, b := parseDiffGitPaths(line)
-			oldPath, newPath = a, b
+	for _, line := range lines[1:] {
+		if h != nil && line == `\ No newline at end of file` {
+			if len(h.Lines) > 0 {
+				h.Lines[len(h.Lines)-1].NoEOL = true
+			}
+			continue
+		}
+		if remainingBase > 0 || remainingHead > 0 {
+			if line == "" {
+				line = " "
+			}
+			kind := LineKind(line[0])
+			switch kind {
+			case LineContext:
+				remainingBase--
+				remainingHead--
+			case LineAdded:
+				remainingHead--
+				f.Added++
+			case LineRemoved:
+				remainingBase--
+				f.Deleted++
+			default:
+				continue
+			}
+			h.Lines = append(h.Lines, Line{Kind: kind, Text: line[1:]})
 			continue
 		}
 		if strings.HasPrefix(line, "old mode ") || strings.HasPrefix(line, "new mode ") || strings.HasPrefix(line, "index ") || strings.HasPrefix(line, "similarity index ") || strings.HasPrefix(line, "dissimilarity index ") {
@@ -116,12 +138,12 @@ func parseFile(lines []string) (*File, error) {
 			continue
 		}
 		if strings.HasPrefix(line, "rename from ") {
-			f.OldPath = strings.TrimPrefix(line, "rename from ")
+			f.OldPath = decodeGitPath(strings.TrimPrefix(line, "rename from "))
 			f.Status = StatusRenamed
 			continue
 		}
 		if strings.HasPrefix(line, "rename to ") {
-			f.Path = strings.TrimPrefix(line, "rename to ")
+			f.Path = decodeGitPath(strings.TrimPrefix(line, "rename to "))
 			f.Status = StatusRenamed
 			continue
 		}
@@ -130,16 +152,16 @@ func parseFile(lines []string) (*File, error) {
 			continue
 		}
 		if strings.HasPrefix(line, "--- ") {
-			p := strings.TrimPrefix(line, "--- ")
+			p := decodeGitPath(strings.TrimSuffix(strings.TrimPrefix(line, "--- "), "\t"))
 			if p != "/dev/null" {
-				oldPath = stripDiffPrefix(p)
+				oldPath = strings.TrimPrefix(p, "a/")
 			}
 			continue
 		}
 		if strings.HasPrefix(line, "+++ ") {
-			p := strings.TrimPrefix(line, "+++ ")
+			p := decodeGitPath(strings.TrimSuffix(strings.TrimPrefix(line, "+++ "), "\t"))
 			if p != "/dev/null" {
-				newPath = stripDiffPrefix(p)
+				newPath = strings.TrimPrefix(p, "b/")
 			}
 			continue
 		}
@@ -152,38 +174,7 @@ func parseFile(lines []string) (*File, error) {
 				Section:   m[5],
 			}
 			f.Hunks = append(f.Hunks, h)
-			inHunk = true
-			continue
-		}
-		if !inHunk || h == nil {
-			continue
-		}
-		if line == `\ No newline at end of file` {
-			if len(h.Lines) > 0 {
-				h.Lines[len(h.Lines)-1].NoEOL = true
-			}
-			continue
-		}
-		if line == "" {
-			line = " "
-		}
-		kind := LineKind(line[0])
-		text := ""
-		if len(line) > 1 {
-			text = line[1:]
-		}
-		l := Line{Kind: kind, Text: text}
-		switch kind {
-		case LineContext:
-			h.Lines = append(h.Lines, l)
-		case LineAdded:
-			h.Lines = append(h.Lines, l)
-			f.Added++
-		case LineRemoved:
-			h.Lines = append(h.Lines, l)
-			f.Deleted++
-		default:
-			continue
+			remainingBase, remainingHead = h.BaseCount, h.HeadCount
 		}
 	}
 	assignLineNumbers(f)
@@ -205,17 +196,26 @@ func parseFile(lines []string) (*File, error) {
 
 func parseDiffGitPaths(line string) (string, string) {
 	rest := strings.TrimPrefix(line, "diff --git ")
-	parts := strings.Split(rest, " b/")
-	if len(parts) != 2 {
-		return "", ""
+	var oldPath, newPath string
+	if quoted, err := strconv.QuotedPrefix(rest); err == nil && strings.HasPrefix(rest, `"`) {
+		oldPath, newPath = quoted, strings.TrimPrefix(rest[len(quoted):], " ")
+	} else if old, new, ok := strings.Cut(rest, ` "b/`); ok {
+		oldPath, newPath = old, `"b/`+new
+	} else if mid := len(rest) / 2; strings.HasPrefix(rest, "a/") && mid >= 2 && strings.HasPrefix(rest[mid:], " b/") && rest[2:mid] == rest[mid+3:] {
+		// Same-path headers can contain " b/" within the path itself.
+		oldPath, newPath = rest[:mid], rest[mid+1:]
+	} else if old, new, ok := strings.Cut(rest, " b/"); ok {
+		oldPath, newPath = old, "b/"+new
 	}
-	return stripDiffPrefix(parts[0]), stripDiffPrefix("b/" + parts[1])
+	return strings.TrimPrefix(decodeGitPath(oldPath), "a/"), strings.TrimPrefix(decodeGitPath(newPath), "b/")
 }
 
-func stripDiffPrefix(p string) string {
-	p = strings.Trim(p, "\"")
-	p = strings.TrimPrefix(p, "a/")
-	p = strings.TrimPrefix(p, "b/")
+func decodeGitPath(p string) string {
+	if strings.HasPrefix(p, `"`) {
+		if decoded, err := strconv.Unquote(p); err == nil {
+			return decoded
+		}
+	}
 	return p
 }
 
