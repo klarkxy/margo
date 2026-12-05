@@ -105,17 +105,19 @@ const (
 )
 
 type PRItem struct {
-	Repo     string
-	Number   int
-	Title    string
-	Author   string
-	HTMLURL  string
-	Eligible bool
-	Tracked  bool
-	Badge    Badge
-	Jobs     []store.Job
-	Draft    store.Draft
-	HasDraft bool
+	Repo                string
+	Number              int
+	Title               string
+	Author              string
+	HTMLURL             string
+	HeadSHA             string
+	Eligible            bool
+	Tracked             bool
+	ReviewedCurrentHead bool
+	Badge               Badge
+	Jobs                []store.Job
+	Draft               store.Draft
+	HasDraft            bool
 }
 
 type RepoGroup struct {
@@ -156,11 +158,11 @@ type Model struct {
 
 	activePage   int
 	cfgSubPage   int
-	themeMode    int     // 0=system, 1=light, 2=dark (Dohna Dark default)
+	themeMode    int // 0=system, 1=light, 2=dark (Dohna Dark default)
 	sidebarWidth float32
 	searchQuery  string
 	filterTab    int
-	wbMode       int     // 0=PR list, 1=All jobs queue
+	wbMode       int // 0=PR list, 1=All jobs queue
 	queueFilter  int
 
 	enqueuePR        string
@@ -177,10 +179,11 @@ type Model struct {
 	advRepoRulesOpen bool
 
 	// UI-thread-only config editor state (never mutated by background goroutines).
-	cfgFormInit bool
-	cfgDirty    bool
-	cfgBase     store.Config
-	cfgForm     configForm
+	cfgFormInit      bool
+	cfgDirty         bool
+	cfgBase          store.Config
+	cfgForm          configForm
+	editingRepoPaths map[string]bool
 
 	confirmOpen         bool
 	confirmDraftID      string
@@ -195,14 +198,15 @@ type Model struct {
 
 func NewModel(client Client) *Model {
 	return &Model{
-		client:       client,
-		notified:     map[notifyKey]bool{},
-		drops:        map[string]map[string]bool{},
-		expanded:     map[string]bool{},
-		activePage:   PageWorkbench,
-		cfgSubPage:   ConfigSubModel,
-		themeMode:    2,
-		sidebarWidth: 350,
+		client:           client,
+		notified:         map[notifyKey]bool{},
+		drops:            map[string]map[string]bool{},
+		editingRepoPaths: map[string]bool{},
+		expanded:         map[string]bool{},
+		activePage:       PageWorkbench,
+		cfgSubPage:       ConfigSubModel,
+		themeMode:        2,
+		sidebarWidth:     350,
 	}
 }
 
@@ -434,20 +438,30 @@ func (m *Model) Groups() []RepoGroup {
 		item.Title = pull.Title
 		item.Author = pull.Author
 		item.HTMLURL = pull.HTMLURL
+		item.HeadSHA = pull.HeadSHA
 		item.Eligible = pull.Eligible
 		item.Tracked = true
 	}
 	for _, job := range jobs {
 		include := job.Status == store.JobStatusQueued || job.Status == store.JobStatusRunning || relevantError(job)
 		item := items[key(job.Repo, job.Number)]
+		if item != nil && job.Status == store.JobStatusDone && item.HeadSHA != "" && strings.EqualFold(job.HeadSHA, item.HeadSHA) {
+			item.ReviewedCurrentHead = true
+		}
 		if item == nil && include {
 			item = ensure(job.Repo, job.Number)
 		}
-		if item != nil {
+		if item != nil && include {
 			item.Jobs = append(item.Jobs, job)
 		}
 	}
 	for _, draft := range drafts {
+		if draft.Status == store.DraftPosted {
+			if item := items[key(draft.Owner+"/"+draft.Repo, draft.Number)]; item != nil && item.HeadSHA != "" && strings.EqualFold(draft.HeadSHA, item.HeadSHA) {
+				item.ReviewedCurrentHead = true
+			}
+			continue
+		}
 		if draft.Status != store.DraftOpen {
 			continue
 		}
@@ -827,7 +841,7 @@ func hasCSVRole(raw, role string) bool {
 
 func newConfigForm(cfg store.Config) configForm {
 	authors := cfg.Watch.Authors
-	if len(authors) == 0 {
+	if authors == nil {
 		authors = []string{"OWNER", "MEMBER", "COLLABORATOR"}
 	}
 	f := configForm{
@@ -910,6 +924,9 @@ func (f configForm) toConfig(base store.Config) (store.Config, error) {
 		return store.Config{}, err
 	}
 	authors := splitCSV(f.WatchAuthors)
+	if authors == nil {
+		authors = []string{}
+	}
 	owners := splitCSV(f.WatchOwners)
 
 	cfg := base
@@ -986,6 +1003,18 @@ func (m *Model) SetConfigSubPage(sub int) {
 	m.mu.Unlock()
 }
 
+func (m *Model) WBMode() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.wbMode
+}
+
+func (m *Model) SetWBMode(mode int) {
+	m.mu.Lock()
+	m.wbMode = max(0, min(1, mode))
+	m.mu.Unlock()
+}
+
 func (m *Model) JumpToPR(repo string, number int) {
 	m.Select(repo, number)
 	m.mu.Lock()
@@ -1042,6 +1071,7 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 		m.cfgFormInit = true
 		if force {
 			m.cfgDirty = false
+			clear(m.editingRepoPaths)
 		}
 	}
 	return ready, savedKey
@@ -1094,6 +1124,22 @@ func (m *Model) ReloadConfig(ctx context.Context) error {
 	return nil
 }
 
+func isPositiveDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	allZero := true
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+		if s[i] != '0' {
+			allZero = false
+		}
+	}
+	return !allZero
+}
+
 func normalizePRRef(raw, defaultRepo string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -1108,13 +1154,13 @@ func normalizePRRef(raw, defaultRepo string) string {
 			if q := strings.IndexAny(numPart, "?#"); q >= 0 {
 				numPart = numPart[:q]
 			}
-			if _, err := strconv.Atoi(numPart); err == nil {
+			if isPositiveDigits(numPart) {
 				return parts[0] + "/" + parts[1] + "#" + numPart
 			}
 		}
 	}
 	numCandidate := strings.TrimPrefix(s, "#")
-	if _, err := strconv.Atoi(numCandidate); err == nil && strings.TrimSpace(defaultRepo) != "" {
+	if isPositiveDigits(numCandidate) && strings.TrimSpace(defaultRepo) != "" {
 		return strings.TrimSpace(defaultRepo) + "#" + numCandidate
 	}
 	return s
@@ -1159,14 +1205,33 @@ func (f *configForm) applyScenario(preset string) {
 	}
 }
 
+func isPostableKind(k finding.Kind) bool {
+	return k == finding.KindBug || k == finding.KindSecurity
+}
+
+func (m *Model) hasIncompleteWatchedRepo() bool {
+	for _, r := range m.cfgForm.Repos {
+		if !r.Watch {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(r.Name))
+		if strings.TrimSpace(r.Path) == "" || m.editingRepoPaths[key] {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *Model) autoSaveForm() {
 	m.cfgDirty = true
+	if m.hasIncompleteWatchedRepo() {
+		return
+	}
 	cfg, err := m.cfgForm.toConfig(m.cfgBase)
 	if err != nil {
 		_ = m.record(err)
 		return
 	}
-	m.cfgDirty = false
 	m.Run(func(ctx context.Context) error { return m.SaveConfig(ctx, cfg) })
 }
 
