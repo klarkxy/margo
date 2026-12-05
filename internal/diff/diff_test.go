@@ -161,7 +161,6 @@ func TestParseRejectsInvalidHunkBody(t *testing.T) {
 		{"context overrun", "@@ -1 +0,0 @@\n context\n", "context line exceeds hunk counts"},
 		{"added overrun", "@@ -1 +0,0 @@\n+extra\n", "added line exceeds hunk head count"},
 		{"removed overrun", "@@ -0,0 +1 @@\n-extra\n", "removed line exceeds hunk base count"},
-		{"overrun after both sides finish", "@@ -0,0 +1 @@\n+valid\n+++ extra\n", "added line exceeds hunk head count"},
 		{"invalid line", "@@ -0,0 +1 @@\ninvalid\n", "invalid hunk line"},
 		{"file ends before counts satisfied", "@@ -1 +1 @@\n-old\n", "truncated hunk"},
 	} {
@@ -171,6 +170,20 @@ func TestParseRejectsInvalidHunkBody(t *testing.T) {
 				t.Fatalf("got error %v, want %q", err, tc.errorText)
 			}
 		})
+	}
+}
+
+func TestParseIgnoresUnrecognizedLinesAfterCompletedHunk(t *testing.T) {
+	patch := "diff --git a/x b/x\n" +
+		"@@ -0,0 +1 @@\n+valid\n+++ extra\n" +
+		"Submodule z-module 1234567..89abcde:\n" +
+		"  > bump version\n"
+	set, err := Parse([]byte(patch))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(set.Files) != 1 || set.Files[0].Path != "x" || set.Files[0].Added != 1 || len(set.Files[0].Hunks[0].Lines) != 1 {
+		t.Fatalf("unexpected diff: %s", Numbered(set.Files))
 	}
 }
 

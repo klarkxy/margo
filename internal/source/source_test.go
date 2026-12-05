@@ -117,6 +117,34 @@ func TestPrepareWorktreePreservesPatchPathsAndAnchors(t *testing.T) {
 	}
 }
 
+func TestPrepareWorktreeUsesShortSubmoduleDiffs(t *testing.T) {
+	module := initRepo(t)
+	runGit(t, module, "commit", "--allow-empty", "-m", "initial module commit")
+	base := gitOutput(t, module, "rev-parse", "HEAD")
+	runGit(t, module, "commit", "--allow-empty", "-m", "next module commit")
+	head := gitOutput(t, module, "rev-parse", "HEAD")
+
+	dir := initRepo(t)
+	runGit(t, dir, "config", "diff.submodule", "log")
+	runGit(t, dir, "-c", "protocol.file.allow=always", "submodule", "add", "--", module, "z-module")
+	checkout := filepath.Join(dir, "z-module")
+	runGit(t, checkout, "checkout", base)
+	writeFile(t, dir, "a.txt", "old\n")
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-m", "initial")
+	writeFile(t, dir, "a.txt", "new\n")
+	runGit(t, checkout, "checkout", head)
+	input, cleanup, err := Prepare(context.Background(), Options{RepoDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	files := input.Diff.Files
+	if len(files) != 2 || files[0].Path != "a.txt" || files[1].Path != "z-module" || files[1].Added != 1 || files[1].Deleted != 1 {
+		t.Fatalf("expected text and short submodule diffs:\n%s", diff.Numbered(files))
+	}
+}
+
 func TestPrepareRangeUsesDetachedWorktreeAndCleansUp(t *testing.T) {
 	dir := initRepo(t)
 	writeFile(t, dir, "a.txt", "one\n")

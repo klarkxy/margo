@@ -122,13 +122,13 @@ func parseFile(lines []string) (*File, error) {
 			continue
 		}
 		if h != nil {
+			if remainingBase == 0 && remainingHead == 0 {
+				continue
+			}
 			if crlf {
 				raw = line
 			}
 			if raw == "" {
-				if remainingBase == 0 && remainingHead == 0 {
-					continue
-				}
 				raw = " "
 			}
 			kind := LineKind(raw[0])

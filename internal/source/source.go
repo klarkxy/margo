@@ -174,7 +174,7 @@ func prepareWorktree(ctx context.Context, dir string) (*ReviewInput, func(), err
 	if head, ok := headCommit(ctx, dir); ok {
 		base = head
 	}
-	out, err := gitRun(ctx, dir, "diff", "--no-color", "--no-ext-diff", "--find-renames", "--src-prefix=a/", "--dst-prefix=b/", "-U3", base)
+	out, err := gitRun(ctx, dir, "diff", "--no-color", "--no-ext-diff", "--find-renames", "--src-prefix=a/", "--dst-prefix=b/", "--submodule=short", "-U3", base)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -345,7 +345,7 @@ func PreparePR(ctx context.Context, opts PROptions) (*ReviewInput, func(), error
 		input.FullReason = reason
 		return input, cleanup, nil
 	}
-	out, err := gitRun(ctx, abs, "diff", "--no-color", "--no-ext-diff", "--find-renames", "--src-prefix=a/", "--dst-prefix=b/", "-U3", opts.Since, opts.HeadSHA)
+	out, err := gitRun(ctx, abs, "diff", "--no-color", "--no-ext-diff", "--find-renames", "--src-prefix=a/", "--dst-prefix=b/", "--submodule=short", "-U3", opts.Since, opts.HeadSHA)
 	if err != nil {
 		cleanup()
 		return nil, nil, err
@@ -451,7 +451,7 @@ func prepareCommittedRange(ctx context.Context, dir, baseSHA, headSHA string, mo
 		_, _ = gitRun(pruneCtx, dir, "worktree", "prune")
 		cancelPrune()
 	}
-	out, err := gitRun(ctx, dir, "diff", "--no-color", "--no-ext-diff", "--find-renames", "--src-prefix=a/", "--dst-prefix=b/", "-U3", mergeBase, headSHA)
+	out, err := gitRun(ctx, dir, "diff", "--no-color", "--no-ext-diff", "--find-renames", "--src-prefix=a/", "--dst-prefix=b/", "--submodule=short", "-U3", mergeBase, headSHA)
 	if err != nil {
 		cleanup()
 		return nil, nil, err
