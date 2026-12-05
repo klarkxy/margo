@@ -76,11 +76,11 @@ margo serve
 margo pr owner/repo#123 --queue
 ```
 
-退出码：`0` 成功，`1` 运行失败，`2` 参数或配置错误，`3` 被拒绝或已取消。
+退出码：`0` 成功，`1` 运行失败（含 `config.json` 无法读取或解析失败；`margo serve` 会记录日志并以空配置继续启动），`2` 参数错误或配置校验失败（如缺少模型或时长非法），`3` 被拒绝或已取消。
 
 ## 配置
 
-配置文件位于 `os.UserConfigDir()/margo/config.json`。API key 仅通过 `api_key_env` 指定的环境变量读取：
+配置文件位于 `os.UserConfigDir()/margo/config.json`。显式配置的 `providers` 仅通过 `api_key_env` 指定的环境变量读取 API key（当 `providers` 为空且自动探测到本地 `magpie` 网关时，使用固定网关密钥 `magpie-margo`）：
 
 ```json
 {
@@ -105,8 +105,8 @@ margo pr owner/repo#123 --queue
 }
 ```
 
-- **优先级**：命令行参数（`--model`、`--effort`、`--timeout`）> 匹配的 `repos[]` 条目 > `models[<id>]` 覆盖 > 顶层配置。
-- **GitHub 认证**：依次读取 `GH_TOKEN`、`GITHUB_TOKEN`、`gh auth token`（配置 `github.user` 时仅使用 `gh auth token --user <user>`）。token 绝不写入提示词、草稿、日志或 `.git/config`。
+- **优先级**：`model` 依次取 `--model` > `repos[]` > `people[]`（仅 `margo pr`）> 顶层；`effort` 依次取 `--effort` > `repos[]` > `people[]`（仅 `margo pr`）> `models[<id>]` > 顶层；`idle_timeout` 依次取 `models[<id>]` > 顶层 > 默认 `2m`；`timeout` 依次取 `--timeout` > 顶层（留空表示无上限）。
+- **GitHub 认证**：未配置 `github.user` 时依次读取 `GH_TOKEN`、`GITHUB_TOKEN`、`gh auth token`；配置 `github.user` 后仅使用 `gh auth token --hostname github.com --user <user>`（不读取环境变量 token）。token 绝不写入提示词、草稿、日志或 `.git/config`。
 - **可选自动化**：可配置 `watch.owners`、`watch.auto_post` 与 `labels` 用于后台轮询与自动打标。
 
 ## 开发与测试

@@ -76,11 +76,11 @@ margo serve
 margo pr owner/repo#123 --queue
 ```
 
-Exit codes: `0` success, `1` runtime failure, `2` invalid arguments/config, `3` refused or canceled.
+Exit codes: `0` success, `1` runtime failure (including unreadable or unparseable `config.json`; `margo serve` logs the error and continues with an empty config), `2` invalid arguments or config validation errors (e.g. missing model or invalid duration), `3` refused or canceled.
 
 ## Configuration
 
-Store settings in `os.UserConfigDir()/margo/config.json`. API keys are read only from the environment variable named by `api_key_env`:
+Store settings in `os.UserConfigDir()/margo/config.json`. For explicitly configured `providers`, API keys are read only from the environment variable named by `api_key_env` (when `providers` is empty and a local `magpie` gateway is auto-detected, it uses the fixed gateway key `magpie-margo`):
 
 ```json
 {
@@ -105,8 +105,8 @@ Store settings in `os.UserConfigDir()/margo/config.json`. API keys are read only
 }
 ```
 
-- **Precedence**: CLI flags (`--model`, `--effort`, `--timeout`) > matching `repos[]` entry > `models[<id>]` overrides > top-level config.
-- **GitHub auth**: Uses `GH_TOKEN`, `GITHUB_TOKEN`, or `gh auth token` (or `gh auth token --user <user>` when `github.user` is set). Tokens are never written to prompts, drafts, logs, or `.git/config`.
+- **Precedence**: `model` uses `--model` > `repos[]` > `people[]` (`margo pr` only) > top-level; `effort` uses `--effort` > `repos[]` > `people[]` (`margo pr` only) > `models[<id>]` > top-level; `idle_timeout` uses `models[<id>]` > top-level > default `2m`; `timeout` uses `--timeout` > top-level (empty means no limit).
+- **GitHub auth**: When `github.user` is unset, checks `GH_TOKEN`, `GITHUB_TOKEN`, then `gh auth token`; when `github.user` is set, uses only `gh auth token --hostname github.com --user <user>` (ignoring environment tokens). Tokens are never written to prompts, drafts, logs, or `.git/config`.
 - **Optional automation**: Configure `watch.owners`, `watch.auto_post`, and `labels` for background service polling and PR labeling.
 
 ## Development & Testing

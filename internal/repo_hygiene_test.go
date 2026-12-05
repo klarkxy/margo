@@ -66,13 +66,75 @@ func TestMyGoImportBoundary(t *testing.T) {
 	}
 }
 
+func goModHasModule(data []byte, target string) bool {
+	var inBlock string
+	for _, rawLine := range strings.Split(string(data), "\n") {
+		line := rawLine
+		if idx := strings.Index(line, "//"); idx >= 0 {
+			line = line[:idx]
+		}
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if inBlock != "" {
+			if line == ")" {
+				inBlock = ""
+				continue
+			}
+			fields := strings.Fields(line)
+			if len(fields) > 0 && strings.Trim(fields[0], `"`) == target {
+				return true
+			}
+			if inBlock == "replace" {
+				for i, f := range fields {
+					if f == "=>" && i+1 < len(fields) && strings.Trim(fields[i+1], `"`) == target {
+						return true
+					}
+				}
+			}
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		kw := fields[0]
+		if kw != "require" && kw != "replace" && kw != "tool" {
+			continue
+		}
+		if fields[1] == "(" {
+			inBlock = kw
+			continue
+		}
+		if strings.Trim(fields[1], `"`) == target {
+			return true
+		}
+		if kw == "replace" {
+			for i, f := range fields {
+				if f == "=>" && i+1 < len(fields) && strings.Trim(fields[i+1], `"`) == target {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func TestGoModExcludesWinres(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join(repoRoot(t), "go.mod"))
 	if err != nil {
 		t.Fatalf("read go.mod: %v", err)
 	}
-	if bytes.Contains(data, []byte("go-winres")) {
-		t.Fatalf("go.mod must not depend on go-winres; run it via `go run github.com/tc-hib/go-winres@...`")
+	if goModHasModule(data, "github.com/tc-hib/go-winres") {
+		t.Fatalf("go.mod must not depend on github.com/tc-hib/go-winres; run it via `go run github.com/tc-hib/go-winres@...`")
+	}
+	// Comments mentioning go-winres must not trigger a false positive.
+	if goModHasModule([]byte("module example.com/x\n// not go-winres; use go run github.com/tc-hib/go-winres@v0.3.3\n"), "github.com/tc-hib/go-winres") {
+		t.Fatal("comment mentioning go-winres should not fail")
+	}
+	if !goModHasModule([]byte("require (\n\tgithub.com/tc-hib/go-winres v0.3.3\n)\n"), "github.com/tc-hib/go-winres") {
+		t.Fatal("require of go-winres should be detected")
 	}
 }
 
@@ -96,9 +158,9 @@ func TestLFLineEndings(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		if bytes.Contains(data, []byte("\r\n")) {
+		if bytes.IndexByte(data, '\r') >= 0 {
 			rel, _ := filepath.Rel(root, path)
-			t.Errorf("%s uses CRLF line endings; expected LF", filepath.ToSlash(rel))
+			t.Errorf("%s contains CR (0x0D); expected LF line endings", filepath.ToSlash(rel))
 		}
 		return nil
 	})
