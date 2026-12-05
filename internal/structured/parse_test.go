@@ -59,7 +59,7 @@ func TestParseGarbageErrors(t *testing.T) {
 }
 
 func TestParseSchemaViolationErrors(t *testing.T) {
-	for _, text := range []string{`{"findings":[{"kind":"investigate"}]}`, `{"findings":[{}]}`, `{}`} {
+	for _, text := range []string{`{"findings":[{"kind":"unknown"}]}`, `{"findings":[{}]}`, `{}`} {
 		if _, _, err := Parse(text, testSchema); err == nil {
 			t.Fatalf("%s unexpectedly passed", text)
 		}
