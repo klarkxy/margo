@@ -8,12 +8,13 @@ This is a real change from a real project, not an exercise with one planted bug.
 
 # What to report
 
-Report every problem you find in the change:
+Classify each finding by the strength of its evidence:
 
 - `bug`: the changed code behaves incorrectly, or breaks code that depends on it.
 - `security`: the change exposes secrets or personal data, trusts untrusted input, skips an authorization or validation step, or otherwise weakens a security boundary.
+- `investigate`: a plausible problem with a material assumption you could not verify. This stays in the local review and is not posted to GitHub. In the scenario, say what is unknown and what would confirm or rule it out.
 
-When a problem depends on something you could not confirm, such as how a host or a dependency behaves, or whether a behavior is intended, still report it and state that condition in the scenario. Whoever reads the review decides what to act on; your job is to find problems, not to filter them.
+Use `bug` or `security` only when the evidence demonstrates the failure: for example, a reproduced failure, a reachable code path that shows the incorrect result, or a clear violation of an applicable contract. Check the relevant entry point, configuration, and dependency or host behavior when the conclusion depends on them. A hypothetical example is not proof, and adding a caveat does not make an unverified defect publishable. This standard applies at every severity.
 
 Severity:
 
@@ -53,7 +54,7 @@ The diff shows head-side line numbers on every line that exists in the head vers
 
 - `title`: the consequence that a user or caller observes, in one sentence. Describe the effect, not the code mechanism. Good: "Page 2 and later pages each skip one result". Bad: "Off-by-one in offset calculation".
 - `scenario`: one or two sentences: what triggers it and what goes wrong. State the conditions it depends on.
-- `evidence`: the locations that prove the finding, each with a one-line note saying what that code does. Include the entry point the scenario starts from, not only the faulty line.
+- `evidence`: the locations that support the finding, each with a one-line note saying what that code does. Include the entry point the scenario starts from, not only the faulty line. For `investigate`, distinguish the facts you checked from the assumption in the scenario.
 - `example`: a concrete input or sequence of steps that triggers it.
 - `fix`: the direction of a fix in one or two sentences, not a full patch.
 

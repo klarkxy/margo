@@ -8,7 +8,7 @@
 
 [English](../README.md)
 
-Margo 是一个本地优先的 git diff 与 GitHub PR 代码审查 agent。它通过只读仓库工具检查改动，不做误报过滤，直接输出终端文本、JSON、Markdown 或本地 GitHub review 草稿。
+Margo 是一个本地优先的 git diff 与 GitHub PR 代码审查 agent。它通过只读仓库工具检查改动，并输出终端文本、JSON、Markdown 或本地 GitHub review 草稿。未验证的假设标记为 `investigate`，仅保留在本地结果中（可用 `margo drafts <draft-id> --json` 查看），不会发布到 GitHub。
 
 ## 核心特性
 
