@@ -242,6 +242,8 @@ func main() {
 	targets := map[string]notifyTarget{}
 	quitting := false
 	showWindow := func() {
+		model.SetWindowVisible(true)
+		triggerPoll()
 		if win != nil {
 			win.Show()
 			win.Focus()
@@ -268,6 +270,7 @@ func main() {
 		win.OnClose(func(e *mygo.CloseEvent) {
 			if !quitting {
 				e.PreventDefault()
+				model.SetWindowVisible(false)
 				win.Hide()
 			}
 		})
@@ -319,7 +322,7 @@ func main() {
 			if err == nil {
 				triggerPoll()
 			}
-			if win != nil {
+			if win != nil && model.WindowVisible() {
 				win.Invalidate()
 			}
 			if trayIcon != nil {
@@ -363,7 +366,7 @@ func main() {
 						trayIcon.SetMenu(makeMenu())
 					}
 				}
-				if win != nil {
+				if win != nil && model.WindowVisible() {
 					win.Invalidate()
 				}
 			}
