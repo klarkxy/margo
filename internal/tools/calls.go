@@ -278,16 +278,25 @@ func (env Env) readHeadFile(rel string) (string, bool, error) {
 	if cached, ok := env.cache.getHead(rel); ok {
 		return cached.content, cached.fromMain, nil
 	}
-	_, path, err := env.secureJoin(env.RepoDir, rel)
+	root, err := fileRoot(env.RepoDir)
+	if err != nil {
+		return "", false, err
+	}
+	path, err := secureJoin(root, rel)
 	if err != nil {
 		return "", false, err
 	}
 	fromMain := false
-	if !fileExists(path) && !env.Worktree && dependencyPath(rel) && env.MainDir != "" {
-		_, mainPath, mainErr := env.secureJoin(env.MainDir, rel)
-		if mainErr == nil && fileExists(mainPath) {
-			path = mainPath
-			fromMain = true
+	if !fileExists(path) {
+		if main, ok := env.dependencyFallback(rel); ok {
+			mainPath, mainErr := secureJoin(main, rel)
+			if mainErr != nil {
+				return "", false, mainErr
+			}
+			if fileExists(mainPath) {
+				path = mainPath
+				fromMain = true
+			}
 		}
 	}
 	data, err := os.ReadFile(path)

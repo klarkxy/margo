@@ -310,6 +310,92 @@ func TestNestedDependencyGlobAndMainFallback(t *testing.T) {
 	}
 }
 
+func TestModelFileToolsEnforceDependencyRootPolicy(t *testing.T) {
+	for _, mode := range []string{"worktree", "snapshot", "fallback"} {
+		t.Run(mode, func(t *testing.T) {
+			repo, main, outside := t.TempDir(), t.TempDir(), t.TempDir()
+			env := Env{RepoDir: repo, MainDir: main, Worktree: mode == "worktree"}
+			root := repo
+			if mode == "fallback" {
+				root = main
+			}
+			writeFile(t, root, "vendor/allowed/index.js", "public fixture\n")
+			writeFile(t, root, ".env-fixture/index.js", "private fixture\n")
+			writeFile(t, outside, "index.js", "external fixture\n")
+			for _, link := range []struct{ target, name string }{
+				{outside, "vendor/outside"},
+				{filepath.Join(root, ".env-fixture"), "vendor/internal"},
+				{filepath.Join(root, "vendor", "allowed"), "vendor/.env-alias"},
+			} {
+				if err := linkDir(link.target, filepath.Join(root, filepath.FromSlash(link.name))); err != nil {
+					t.Skipf("cannot create directory link: %v", err)
+				}
+			}
+			for _, denied := range []string{"vendor/outside", "vendor/internal", "vendor/.env-alias"} {
+				for _, tool := range All(env) {
+					var args string
+					switch tool.Name() {
+					case "read_file", "file_stats":
+						args = fmt.Sprintf(`{"path":%q}`, denied+"/index.js")
+					case "grep":
+						args = fmt.Sprintf(`{"glob":%q,"pattern":"fixture"}`, denied+"/**/*.js")
+					case "find_files":
+						args = fmt.Sprintf(`{"glob":%q}`, denied+"/**/*.js")
+					default:
+						continue
+					}
+					out, err := tool.Call(context.Background(), json.RawMessage(args))
+					if err == nil || out != "" {
+						t.Errorf("%s accepted %s: output %q, error %v", tool.Name(), denied, out, err)
+					}
+				}
+			}
+			for _, tc := range []struct{ tool, args, want string }{
+				{"find_files", `{"glob":"vendor/**/*.js"}`, "vendor/allowed/index.js"},
+				{"grep", `{"glob":"vendor/**/*.js","pattern":"fixture"}`, "vendor/allowed/index.js:1:public fixture"},
+				{"read_file", `{"path":"vendor/allowed/index.js"}`, "public fixture"},
+			} {
+				out := callTool(t, env, tc.tool, tc.args)
+				if !strings.Contains(out, tc.want) || strings.Contains(out, "private fixture") || strings.Contains(out, "external fixture") || strings.Contains(out, "vendor/internal") || strings.Contains(out, "vendor/outside") || strings.Contains(out, "vendor/.env-alias") {
+					t.Errorf("%s returned unexpected output: %q", tc.tool, out)
+				}
+				if strings.Contains(out, "[read from the main working tree]") != (mode == "fallback") {
+					t.Errorf("%s did not identify the selected root: %q", tc.tool, out)
+				}
+			}
+		})
+	}
+}
+
+func TestReadFileChecksLogicalAndResolvedLinkPaths(t *testing.T) {
+	repo := t.TempDir()
+	writeFile(t, repo, "allowed.txt", "public fixture\n")
+	writeFile(t, repo, ".env-fixture", "private fixture\n")
+	for _, link := range []struct{ name, target string }{
+		{"allowed-alias.txt", "allowed.txt"},
+		{"alias.txt", ".env-fixture"},
+		{".env-alias", "allowed.txt"},
+	} {
+		if err := os.Symlink(link.target, filepath.Join(repo, link.name)); err != nil {
+			t.Skipf("cannot create file link: %v", err)
+		}
+	}
+	env := Env{RepoDir: repo, Worktree: true}
+	for _, name := range []string{"alias.txt", ".env-alias"} {
+		for _, input := range []string{name, filepath.Join(repo, name)} {
+			args := json.RawMessage(fmt.Sprintf(`{"path":%q}`, input))
+			out, err := env.readFile(context.Background(), args)
+			if err == nil || out != "" {
+				t.Errorf("read_file accepted %q: output %q, error %v", input, out, err)
+			}
+		}
+	}
+	out := callTool(t, env, "read_file", `{"path":"allowed-alias.txt"}`)
+	if !strings.Contains(out, "public fixture") {
+		t.Errorf("read_file rejected an allowed target: %q", out)
+	}
+}
+
 // grepRepo builds a repository with two files that hold the same pattern.
 func grepRepo(t *testing.T) string {
 	t.Helper()

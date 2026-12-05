@@ -25,11 +25,6 @@ func dependencyGlob(glob string) bool {
 	return false
 }
 
-func dependencyRoot(glob string) string {
-	first, _, _ := strings.Cut(strings.ReplaceAll(glob, "\\", "/"), "/")
-	return first
-}
-
 func matchGlobSegments(pattern, name string) bool {
 	pp := strings.Split(strings.ReplaceAll(pattern, "\\", "/"), "/")
 	np := strings.Split(strings.ReplaceAll(name, "\\", "/"), "/")
@@ -57,6 +52,7 @@ func matchGlobSegments(pattern, name string) bool {
 
 type depWalkResult struct {
 	files []string
+	root  string
 	main  bool
 	hit   bool
 }
@@ -71,60 +67,60 @@ func (env Env) dependencyFiles(glob string) (depWalkResult, error) {
 		}
 		literal = append(literal, part)
 	}
-	if len(literal) == 0 {
-		literal = append(literal, dependencyRoot(glob))
-	}
-	prefix := strings.Join(literal, "/")
-	rootBase := env.RepoDir
-	main := false
-	root := filepath.Join(rootBase, filepath.FromSlash(prefix))
-	if st, err := os.Stat(root); (err != nil || !st.IsDir()) && !env.Worktree && env.MainDir != "" {
-		alt := filepath.Join(env.MainDir, filepath.FromSlash(prefix))
-		if st, err := os.Stat(alt); err == nil && st.IsDir() {
-			root = alt
-			rootBase = env.MainDir
-			main = true
-		}
-	}
-	rootAbs, err := filepath.Abs(root)
+	prefix, err := cleanRel(strings.Join(literal, "/"))
 	if err != nil {
 		return depWalkResult{}, err
 	}
-	rootResolved, err := filepath.EvalSymlinks(rootAbs)
+	base, err := fileRoot(env.RepoDir)
 	if err != nil {
-		return depWalkResult{}, nil
+		return depWalkResult{}, err
 	}
-	baseResolved, err := filepath.EvalSymlinks(rootBase)
+	root, err := secureJoin(base, prefix)
 	if err != nil {
-		baseResolved = rootBase
+		return depWalkResult{}, err
 	}
-	var out depWalkResult
-	out.main = main
+	out := depWalkResult{root: base}
+	if st, err := os.Stat(root); err != nil || !st.IsDir() {
+		main, ok := env.dependencyFallback(prefix)
+		if !ok {
+			return out, nil
+		}
+		alt, err := secureJoin(main, prefix)
+		if err != nil {
+			return out, err
+		}
+		if st, err := os.Stat(alt); err != nil || !st.IsDir() {
+			return out, nil
+		}
+		root = alt
+		out.root = main
+		out.main = true
+	}
 	count := 0
 	active := map[string]bool{}
-	var walk func(dir, logicalDir string) error
-	walk = func(dir, logicalDir string) error {
+	var walk func(dir, logicalDir string)
+	walk = func(dir, logicalDir string) {
 		if count >= walkEntryCap {
 			out.hit = true
-			return nil
+			return
 		}
+		if active[dir] {
+			return
+		}
+		active[dir] = true
+		defer delete(active, dir)
 		entries, err := os.ReadDir(dir)
 		if err != nil {
-			return nil
+			return
 		}
 		for _, entry := range entries {
 			if count >= walkEntryCap {
 				out.hit = true
-				return nil
+				return
 			}
 			count++
 			full := filepath.Join(dir, entry.Name())
-			logical := filepath.Join(logicalDir, entry.Name())
-			relRoot, relErr := filepath.Rel(rootResolved, logical)
-			if relErr != nil {
-				continue
-			}
-			rel := filepath.ToSlash(filepath.Join(filepath.FromSlash(prefix), relRoot))
+			rel := filepath.ToSlash(filepath.Join(logicalDir, entry.Name()))
 			if deniedPath(rel) {
 				continue
 			}
@@ -132,52 +128,35 @@ func (env Env) dependencyFiles(glob string) (depWalkResult, error) {
 			if infoErr != nil {
 				continue
 			}
-			mode := info.Mode()
-			if mode&(os.ModeSymlink|os.ModeIrregular) != 0 {
-				resolved, err := filepath.EvalSymlinks(full)
+			isLink := info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0
+			if isLink {
+				full, err = filepath.EvalSymlinks(full)
 				if err != nil {
 					continue
 				}
-				inside, err := filepath.Rel(baseResolved, resolved)
-				if err != nil || inside == ".." || strings.HasPrefix(inside, ".."+string(filepath.Separator)) || filepath.IsAbs(inside) || deniedPath(filepath.ToSlash(inside)) {
-					continue
-				}
-				st, err := os.Stat(resolved)
-				if err != nil {
-					continue
-				}
-				if st.IsDir() {
-					if active[resolved] {
-						continue
-					}
-					active[resolved] = true
-					err := walk(resolved, logical)
-					delete(active, resolved)
-					if err != nil {
-						return err
-					}
-					continue
-				}
-				if !st.Mode().IsRegular() {
-					continue
-				}
-			} else if info.IsDir() {
-				if err := walk(full, logical); err != nil {
-					return err
-				}
+			}
+			if _, err := allowedTarget(out.root, full); err != nil {
 				continue
-			} else if !mode.IsRegular() {
+			}
+			if isLink {
+				info, err = os.Stat(full)
+				if err != nil {
+					continue
+				}
+			}
+			if info.IsDir() {
+				walk(full, filepath.FromSlash(rel))
+				continue
+			}
+			if !info.Mode().IsRegular() {
 				continue
 			}
 			if matchGlobSegments(glob, rel) {
 				out.files = append(out.files, rel)
 			}
 		}
-		return nil
 	}
-	if err := walk(rootResolved, rootResolved); err != nil {
-		return out, err
-	}
+	walk(root, filepath.FromSlash(prefix))
 	sort.Strings(out.files)
 	return out, nil
 }
@@ -213,14 +192,13 @@ func (env Env) grepDependencyFiles(o grepOptions, notes []string) (string, error
 	if err != nil {
 		return "", err
 	}
-	rootBase := env.RepoDir
-	if res.main {
-		rootBase = env.MainDir
-	}
 	var entries []grepEntry
 	var counts []pathCount
 	for _, rel := range res.files {
-		full := filepath.Join(rootBase, filepath.FromSlash(rel))
+		full, err := secureJoin(res.root, rel)
+		if err != nil {
+			continue
+		}
 		f, err := os.Open(full)
 		if err != nil {
 			continue
