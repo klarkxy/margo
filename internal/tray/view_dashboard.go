@@ -283,7 +283,9 @@ func (m *Model) renderConfigLoading(c *ui.Context) {
 			drawChamferSurface(p, r, 14, pal.Surface, pal.Border, dohnaCyan, accentTop, 3, false, false, ui.Transparent)
 		}).
 		Children(func() {
-			ui.Spinner(c).Size(20, 20).TextColor(dohnaCyan)
+			if m.WindowVisible() {
+				ui.Spinner(c).Size(20, 20).TextColor(dohnaCyan)
+			}
 			ui.Text(c, m.Text("cfgLoading")).FontSize(13.5).Bold().TextColor(pal.Text)
 			if dohnaButton(c, m.Text("cfgReload"), variantPrimary).Clicked() {
 				m.Run(m.ReloadConfig)

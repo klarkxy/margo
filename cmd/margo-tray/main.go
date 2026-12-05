@@ -242,7 +242,10 @@ func main() {
 	targets := map[string]notifyTarget{}
 	quitting := false
 	showWindow := func() {
+		model.SetWindowVisible(true)
+		triggerPoll()
 		if win != nil {
+			win.Invalidate()
 			win.Show()
 			win.Focus()
 		}
@@ -254,20 +257,22 @@ func main() {
 		targetsMu.Lock()
 		target, ok := targets[id]
 		targetsMu.Unlock()
+		showWindow()
 		if ok {
 			model.JumpToPR(target.repo, target.number)
-			if win != nil {
-				win.Invalidate()
-			}
 		}
-		showWindow()
 	})
 	app.WhenReady(func() {
 		win = mygo.NewWindow(mygo.WindowOptions{Title: "Margo", Width: 1180, Height: 760, Hidden: true, Content: ui.View(model.View)})
-		model.Redraw = win.Invalidate
+		model.Redraw = func() {
+			if win != nil && model.WindowVisible() {
+				win.Invalidate()
+			}
+		}
 		win.OnClose(func(e *mygo.CloseEvent) {
 			if !quitting {
 				e.PreventDefault()
+				model.SetWindowVisible(false)
 				win.Hide()
 			}
 		})
@@ -319,7 +324,7 @@ func main() {
 			if err == nil {
 				triggerPoll()
 			}
-			if win != nil {
+			if win != nil && model.WindowVisible() {
 				win.Invalidate()
 			}
 			if trayIcon != nil {
@@ -363,7 +368,7 @@ func main() {
 						trayIcon.SetMenu(makeMenu())
 					}
 				}
-				if win != nil {
+				if win != nil && model.WindowVisible() {
 					win.Invalidate()
 				}
 			}

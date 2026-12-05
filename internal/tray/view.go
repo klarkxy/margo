@@ -315,7 +315,7 @@ func (m *Model) tickerBar(c *ui.Context, status api.Status, jobs []store.Job, dr
 
 	dotColor := dohnaLime
 	statusText := m.Text("online")
-	pulse := online && !status.Paused
+	pulse := online && !status.Paused && running > 0 && m.WindowVisible()
 	if !online {
 		dotColor = dohnaCoral
 		statusText = m.Text("serviceOffline")
@@ -486,7 +486,7 @@ func (m *Model) sidebarEnqueueBox(c *ui.Context, cfg store.Config, allGroups []R
 	var candidates []PRItem
 	for _, g := range allGroups {
 		for _, it := range g.Items {
-			if !it.HasDraft && len(it.Jobs) == 0 && !it.ReviewedCurrentHead {
+			if !it.HasDraft && !hasActiveOrRecentErrorJob(it.Jobs) && !it.ReviewedCurrentHead {
 				candidates = append(candidates, it)
 				if len(candidates) >= 3 {
 					break
@@ -766,8 +766,10 @@ func (m *Model) sidebarItemCard(c *ui.Context, item PRItem, selected bool) {
 						TextColor(pal.Text).
 						MaxLines(2).
 						Ellipsis("...")
-					if errJobID == 0 && item.HasDraft && len(item.Draft.Findings) > 0 {
-						ui.Text(c, fmt.Sprintf(m.Text("keptCount"), len(item.Draft.Findings)-len(m.DropList(item.Draft.ID)), len(item.Draft.Findings))).FontSize(10.5).Bold().TextColor(pal.Dim)
+					if errJobID == 0 && item.HasDraft {
+						if kept, postable := m.postableCounts(item.Draft); postable > 0 {
+							ui.Text(c, fmt.Sprintf(m.Text("keptCount"), kept, postable)).FontSize(10.5).Bold().TextColor(pal.Dim)
+						}
 					}
 				})
 			})
@@ -960,7 +962,7 @@ func (m *Model) jobRow(c *ui.Context, job store.Job) {
 			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
 				ui.Text(c, fmt.Sprintf("#%d", job.ID)).FontSize(11.5).Bold().TextColor(pal.Muted).NoWrap()
 				ui.Row(c).Gap(5).AlignItems(ui.Center).Children(func() {
-					if job.Status == store.JobStatusRunning {
+					if job.Status == store.JobStatusRunning && m.WindowVisible() {
 						ui.Spinner(c).Size(11, 11).TextColor(dohnaCyan)
 					}
 					dohnaSticker(c, strings.ToUpper(job.Status), statusBg, statusFg, 0)
@@ -972,7 +974,7 @@ func (m *Model) jobRow(c *ui.Context, job store.Job) {
 					ui.Text(c, job.StartedAt.Format("15:04:05")).FontSize(11).TextColor(pal.Dim).NoWrap()
 				}
 				ui.Spacer(c)
-				if job.Status == store.JobStatusError {
+				if relevantError(job) {
 					if dohnaButtonSmall(c, m.Text("retry"), variantPrimary).Clicked() {
 						m.Run(func(ctx context.Context) error { return m.RetryJob(ctx, job.ID) })
 					}
@@ -982,7 +984,7 @@ func (m *Model) jobRow(c *ui.Context, job store.Job) {
 				}
 			})
 
-			if job.Error != "" {
+			if job.Status == store.JobStatusError && job.Error != "" {
 				ui.Text(c, firstLine(job.Error)).FontSize(12).Bold().TextColor(dohnaCoral)
 			}
 		})

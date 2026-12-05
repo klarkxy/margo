@@ -126,28 +126,29 @@ type RepoGroup struct {
 }
 
 type Model struct {
-	mu           sync.Mutex
-	refreshMu    sync.Mutex
-	cfgOpMu      sync.Mutex
-	client       Client
-	Redraw       func()
-	StartService func()
-	Quit         func()
-	status       api.Status
-	jobs         []store.Job
-	pulls        []store.Pull
-	drafts       []store.Draft
-	configSnap   api.ConfigSnapshot
-	configReady  bool
-	cfgGen       uint64
-	pendingCfg   *api.ConfigSnapshot
-	pendingForce bool
-	cfgSavedKey  string
-	metrics      api.Metrics
-	lastErr      error
-	actionErr    error
-	online       bool
-	ready        bool
+	mu            sync.Mutex
+	refreshMu     sync.Mutex
+	cfgOpMu       sync.Mutex
+	client        Client
+	Redraw        func()
+	StartService  func()
+	Quit          func()
+	status        api.Status
+	jobs          []store.Job
+	pulls         []store.Pull
+	drafts        []store.Draft
+	configSnap    api.ConfigSnapshot
+	configReady   bool
+	cfgGen        uint64
+	pendingCfg    *api.ConfigSnapshot
+	pendingForce  bool
+	cfgSavedKey   string
+	metrics       api.Metrics
+	lastErr       error
+	actionErr     error
+	online        bool
+	ready         bool
+	windowVisible bool
 
 	notified map[notifyKey]bool
 
@@ -268,9 +269,16 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 	}
 	m.mu.Lock()
 	cfgGen := m.cfgGen
+	fetchDetails := m.windowVisible || !m.configReady
 	m.mu.Unlock()
-	cfgSnap, cfgErr := m.client.Config(ctx)
-	metrics, metricsErr := m.client.Metrics(ctx)
+	var cfgSnap api.ConfigSnapshot
+	var cfgErr error
+	var metrics api.Metrics
+	var metricsErr error
+	if fetchDetails {
+		cfgSnap, cfgErr = m.client.Config(ctx)
+		metrics, metricsErr = m.client.Metrics(ctx)
+	}
 
 	m.mu.Lock()
 	ready := m.ready
@@ -343,13 +351,13 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 	m.jobs = append([]store.Job(nil), jobs...)
 	m.pulls = append([]store.Pull(nil), pulls...)
 	m.drafts = append([]store.Draft(nil), drafts...)
-	if cfgErr == nil && m.cfgGen == cfgGen {
+	if fetchDetails && cfgErr == nil && m.cfgGen == cfgGen {
 		m.configSnap = cfgSnap
 		m.configReady = true
 		snapCopy := cfgSnap
 		m.pendingCfg = &snapCopy
 	}
-	if metricsErr == nil {
+	if fetchDetails && metricsErr == nil {
 		m.metrics = metrics
 	}
 	m.lastErr = nil
@@ -444,6 +452,7 @@ func (m *Model) Groups() []RepoGroup {
 	}
 	for _, job := range jobs {
 		include := job.Status == store.JobStatusQueued || job.Status == store.JobStatusRunning || relevantError(job)
+		isHistory := job.Status == store.JobStatusDone || job.Status == store.JobStatusCanceled
 		item := items[key(job.Repo, job.Number)]
 		if item != nil && job.Status == store.JobStatusDone && item.HeadSHA != "" && strings.EqualFold(job.HeadSHA, item.HeadSHA) {
 			item.ReviewedCurrentHead = true
@@ -451,7 +460,7 @@ func (m *Model) Groups() []RepoGroup {
 		if item == nil && include {
 			item = ensure(job.Repo, job.Number)
 		}
-		if item != nil && include {
+		if item != nil && (include || (item.Tracked && isHistory)) {
 			item.Jobs = append(item.Jobs, job)
 		}
 	}
@@ -478,8 +487,23 @@ func (m *Model) Groups() []RepoGroup {
 		}
 	}
 	groups := map[string][]PRItem{}
+	const maxTrackedHistoryJobs = 3
 	for _, item := range items {
 		sort.Slice(item.Jobs, func(i, j int) bool { return item.Jobs[i].ID > item.Jobs[j].ID })
+		if len(item.Jobs) > maxTrackedHistoryJobs {
+			filtered := item.Jobs[:0]
+			historyCount := 0
+			for _, job := range item.Jobs {
+				if job.Status == store.JobStatusDone || job.Status == store.JobStatusCanceled {
+					if historyCount >= maxTrackedHistoryJobs {
+						continue
+					}
+					historyCount++
+				}
+				filtered = append(filtered, job)
+			}
+			item.Jobs = filtered
+		}
 		item.Badge = badgeFor(*item)
 		groups[item.Repo] = append(groups[item.Repo], *item)
 	}
@@ -549,7 +573,7 @@ func badgeFor(item PRItem) Badge {
 			return BadgeQueued
 		}
 	}
-	if !item.Eligible && len(item.Jobs) == 0 {
+	if !item.Eligible && !hasActiveOrRecentErrorJob(item.Jobs) {
 		return BadgeManual
 	}
 	return BadgeNone
@@ -1251,4 +1275,42 @@ func allDisplayRoles(raw string) []string {
 		}
 	}
 	return out
+}
+
+func hasActiveOrRecentErrorJob(jobs []store.Job) bool {
+	for _, j := range jobs {
+		if j.Status == store.JobStatusRunning || j.Status == store.JobStatusQueued || relevantError(j) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Model) postableCounts(draft store.Draft) (kept, total int) {
+	dropped := map[string]bool{}
+	for _, id := range m.DropList(draft.ID) {
+		dropped[id] = true
+	}
+	for _, f := range draft.Findings {
+		if !isPostableKind(f.Kind) {
+			continue
+		}
+		total++
+		if !dropped[f.ID] {
+			kept++
+		}
+	}
+	return kept, total
+}
+
+func (m *Model) SetWindowVisible(visible bool) {
+	m.mu.Lock()
+	m.windowVisible = visible
+	m.mu.Unlock()
+}
+
+func (m *Model) WindowVisible() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.windowVisible
 }

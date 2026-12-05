@@ -434,7 +434,7 @@ func dohnaStatusDot(c *ui.Context, color ui.Color, pulse bool) ui.Element {
 			const period = 1600
 			ms := float64(p.Now().UnixMilli() % period)
 			t := float32(ms / period)
-			p.After(50 * time.Millisecond)
+			p.After(120 * time.Millisecond)
 			ringR := 3.5 + t*3
 			ringRect := ui.Rect{X: cx - ringR, Y: cy - ringR, W: ringR * 2, H: ringR * 2}
 			p.Stroke(ringRect, color.Alpha(1-t), ringR, 1.5)
