@@ -165,6 +165,61 @@ func TestResolveServiceRestartRollsBackAndRecoveryReplaysIt(t *testing.T) {
 	}
 }
 
+func TestObservePullKeepsSuccessfulReviewOfCurrentHead(t *testing.T) {
+	for _, tc := range []struct {
+		name, runningHead, draftHead string
+		stop                         bool
+		wantCancel                   int
+		wantStatus                   string
+	}{
+		{"known current head", "bbb", "bbb", false, 0, JobStatusDone},
+		{"head learned from draft", "", "BBB", false, CancelRestart, JobStatusDone},
+		{"stale result", "aaa", "aaa", false, CancelRestart, JobStatusCanceled},
+		{"stop still wins", "bbb", "bbb", true, CancelStop, JobStatusCanceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, _ := openTestDB(t)
+			now := time.Now()
+			prev := Pull{Repo: "o/r", Number: 1, HeadSHA: "aaa", State: "open", Eligible: true, HeadSeenAt: &now}
+			if err := db.UpsertPull(prev); err != nil {
+				t.Fatal(err)
+			}
+			id, err := db.EnqueueJob(JobKindQueued, prev.Repo, prev.Number, tc.runningHead, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			claimTransitionJob(t, db, id, now)
+			if tc.stop {
+				if err := db.RequestCancel(prev.Repo, prev.Number, CancelStop); err != nil {
+					t.Fatal(err)
+				}
+			}
+			next := prev
+			next.HeadSHA = "bbb"
+			if _, err := db.ObservePull(&prev, next, now); err != nil {
+				t.Fatal(err)
+			}
+			job, err := db.GetJob(id)
+			if err != nil || job.CancelRequested != tc.wantCancel {
+				t.Errorf("cancellation: got %d, want %d (error: %v)", job.CancelRequested, tc.wantCancel, err)
+			}
+			draft := Draft{Owner: "o", Repo: "r", Number: 1, HeadSHA: tc.draftHead}
+			status, err := db.ResolveServiceJob(id, JobOutcome{Status: JobStatusDone, Draft: &draft}, 0)
+			if err != nil || status != tc.wantStatus {
+				t.Errorf("resolve: got %q, want %q (error: %v)", status, tc.wantStatus, err)
+			}
+			jobs, err := db.ListJobs(0)
+			wantJobs := 1
+			if tc.name == "stale result" {
+				wantJobs = 2
+			}
+			if err != nil || len(jobs) != wantJobs || (draft.ID != "") != (tc.wantStatus == JobStatusDone) {
+				t.Fatalf("jobs=%#v draft=%#v error=%v", jobs, draft, err)
+			}
+		})
+	}
+}
+
 func TestWatchStartsSurviveRetryAndRecoveryAndEnforceLimits(t *testing.T) {
 	db, _ := openTestDB(t)
 	now := time.Now()

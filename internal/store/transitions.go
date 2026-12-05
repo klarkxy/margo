@@ -52,6 +52,18 @@ func resolveServiceJobTx(tx *sql.Tx, job Job, outcome JobOutcome, debounce time.
 	if err := updateJob(tx, job.ID, outcome.Update); err != nil {
 		return "", nil, err
 	}
+	if job.CancelRequested == CancelRestart && outcome.Status == JobStatusDone && outcome.Draft != nil && outcome.Draft.HeadSHA != "" {
+		pull, err := getPull(tx, job.Repo, job.Number)
+		if err != nil && !errors.Is(err, ErrPullNotFound) {
+			return "", nil, err
+		}
+		if err == nil && pull.State == "open" && strings.EqualFold(pull.HeadSHA, outcome.Draft.HeadSHA) {
+			if _, err := tx.Exec(`UPDATE jobs SET cancel_requested = 0 WHERE id = ?`, job.ID); err != nil {
+				return "", nil, err
+			}
+			job.CancelRequested = 0
+		}
+	}
 	switch job.CancelRequested {
 	case CancelStop, CancelRestart:
 		if err := finishJob(tx, job.ID, JobStatusCanceled, outcome.Error); err != nil {
