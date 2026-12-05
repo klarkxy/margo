@@ -73,6 +73,8 @@ func TestPrepareWorktreeIncludesTrackedAndUntrackedChanges(t *testing.T) {
 
 func TestPrepareWorktreePreservesPatchPathsAndAnchors(t *testing.T) {
 	dir := initRepo(t)
+	runGit(t, dir, "config", "diff.srcPrefix", "b/")
+	runGit(t, dir, "config", "diff.dstPrefix", "a/")
 	const path = "with space.md"
 	contextLines := strings.Repeat("unchanged\n", 12)
 	writeFile(t, dir, path, "before\n-- old\nold second\n"+contextLines+"last old")
