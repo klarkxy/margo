@@ -888,7 +888,7 @@ func (s *Service) startJob(parent, jobParent context.Context, releaseSlot func()
 		}
 		_ = s.db.UpdateJob(job.ID, update)
 		if err == nil {
-			if cfg.Watch.AutoPost && result.Draft.ID != "" {
+			if job.Kind == store.JobKindWatch && cfg.Watch.AutoPost && result.Draft.ID != "" {
 				postCtx, postCancel := context.WithTimeout(parent, 2*time.Minute)
 				_, postErr := runner.Post(postCtx, runner.Deps{Config: cfg, DB: s.db, GitHub: s.github}, result.Draft.ID, nil, func(store.Draft, string) bool { return true })
 				postCancel()
