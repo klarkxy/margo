@@ -29,6 +29,7 @@ type fixture struct {
 	count        atomic.Int32
 	reviewPosts  atomic.Int32
 	reviewStatus atomic.Int32
+	beforePost   atomic.Value
 	server       *httptest.Server
 }
 
@@ -64,6 +65,9 @@ func newFixture(t *testing.T, who string) *fixture {
 			fmt.Fprint(w, `{"number":1,"title":"t","state":"open","user":{"login":"me"},"html_url":"u","head":{"sha":"aaa"},"base":{"ref":"main"},"draft":false}`)
 		case "/repos/o/r/pulls/1/reviews":
 			f.reviewPosts.Add(1)
+			if before, ok := f.beforePost.Load().(func()); ok {
+				before()
+			}
 			if status := f.reviewStatus.Load(); status != 0 {
 				http.Error(w, "create review failed", int(status))
 				return
@@ -306,6 +310,7 @@ func TestWorkerTransientBackoff(t *testing.T) {
 			t.Fatal(err)
 		}
 		waitFor(t, func() bool { j, _ := f.db.GetJob(id); return j.Status == store.JobStatusQueued })
+		f.svc.wg.Wait()
 		job, _ := f.db.GetJob(id)
 		if job.Attempts != attempt+1 || job.NotBefore == nil || job.NotBefore.Sub(*f.now) != delay {
 			t.Fatalf("attempt %d job %#v", attempt, job)
@@ -398,11 +403,12 @@ func TestWorkerWatchRestartPollsAgain(t *testing.T) {
 	<-started
 	f.pulls.Store("[" + prJSON(1, "me", "OWNER", "bbb", false) + "]")
 	f.poll(t)
-	if got := f.db.CancelRequested(id); got != store.CancelRestart {
-		t.Fatalf("cancel %d", got)
+	if job, err := f.db.GetJob(id); err != nil || job.CancelRequested != store.CancelRestart {
+		t.Fatalf("cancel %#v: %v", job, err)
 	}
 	f.svc.Tick(context.Background())
 	waitFor(t, func() bool { j, _ := f.db.GetJob(id); return j.Status == store.JobStatusCanceled })
+	f.svc.wg.Wait()
 	f.advance(4 * time.Minute)
 	f.poll(t)
 	jobs, _ = f.db.ListJobs(0)
@@ -431,6 +437,7 @@ func TestWorkerLimitsAndShutdownRecovery(t *testing.T) {
 	if j, _ := f.db.GetJob(w2); j.Status != store.JobStatusQueued {
 		t.Fatalf("limited watch %#v", j)
 	}
+	f.svc.wg.Wait()
 	f.advance(time.Hour + time.Minute)
 	_ = f.svc.WorkOnce(context.Background())
 	waitFor(t, func() bool { j, _ := f.db.GetJob(w2); return j.Status == store.JobStatusDone })
@@ -502,6 +509,7 @@ func TestWorkerPerDayLimit(t *testing.T) {
 	if j, _ := f.db.GetJob(w2); j.Status != store.JobStatusQueued {
 		t.Fatalf("daily limited %#v", j)
 	}
+	f.svc.wg.Wait()
 	f.advance(25 * time.Hour)
 	_ = f.svc.WorkOnce(context.Background())
 	waitFor(t, func() bool { j, _ := f.db.GetJob(w2); return j.Status == store.JobStatusDone })
@@ -580,14 +588,42 @@ func setupAutoPostWorkerTest(t *testing.T, autoPost bool, findings []finding.Fin
 
 func TestWorkerAutoPostPublishesDraft(t *testing.T) {
 	f, jobID, draft, _ := setupAutoPostWorkerTest(t, true, []finding.Finding{autoPostTestFinding()})
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
+	defer func() {
+		unblock()
+		f.svc.wg.Wait()
+	}()
+	f.beforePost.Store(func() {
+		close(entered)
+		<-release
+	})
+	draft.ID = ""
+	f.svc.review = func(context.Context, runner.Deps, runner.PRRequest) (runner.PRResult, error) {
+		return runner.PRResult{Draft: draft}, nil
+	}
 	if err := f.svc.WorkOnce(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("auto-post did not reach GitHub")
+	}
+	job, err := f.db.GetJob(jobID)
+	if err != nil || job.Status != store.JobStatusRunning || job.DraftID == "" || job.HeadSHA != draft.HeadSHA {
+		t.Errorf("job while posting: %#v, %v", job, err)
+	}
+	if saved, err := f.db.LoadDraft(job.DraftID); err != nil || saved.Status != store.DraftOpen {
+		t.Errorf("draft while posting: %#v, %v", saved, err)
+	}
+	unblock()
 	waitFor(t, func() bool { j, _ := f.db.GetJob(jobID); return j.Status == store.JobStatusDone })
 	if got := f.reviewPosts.Load(); got != 1 {
 		t.Fatalf("CreateReview calls %d", got)
 	}
-	loaded, err := f.db.LoadDraft(draft.ID)
+	loaded, err := f.db.LoadDraft(job.DraftID)
 	if err != nil {
 		t.Fatal(err)
 	}
