@@ -315,7 +315,7 @@ func (m *Model) tickerBar(c *ui.Context, status api.Status, jobs []store.Job, dr
 
 	dotColor := dohnaLime
 	statusText := m.Text("online")
-	pulse := online && !status.Paused
+	pulse := online && !status.Paused && running > 0
 	if !online {
 		dotColor = dohnaCoral
 		statusText = m.Text("serviceOffline")
@@ -486,7 +486,7 @@ func (m *Model) sidebarEnqueueBox(c *ui.Context, cfg store.Config, allGroups []R
 	var candidates []PRItem
 	for _, g := range allGroups {
 		for _, it := range g.Items {
-			if !it.HasDraft && len(it.Jobs) == 0 && !it.ReviewedCurrentHead {
+			if !it.HasDraft && !hasActiveOrRecentErrorJob(it.Jobs) && !it.ReviewedCurrentHead {
 				candidates = append(candidates, it)
 				if len(candidates) >= 3 {
 					break
@@ -766,8 +766,10 @@ func (m *Model) sidebarItemCard(c *ui.Context, item PRItem, selected bool) {
 						TextColor(pal.Text).
 						MaxLines(2).
 						Ellipsis("...")
-					if errJobID == 0 && item.HasDraft && len(item.Draft.Findings) > 0 {
-						ui.Text(c, fmt.Sprintf(m.Text("keptCount"), len(item.Draft.Findings)-len(m.DropList(item.Draft.ID)), len(item.Draft.Findings))).FontSize(10.5).Bold().TextColor(pal.Dim)
+					if errJobID == 0 && item.HasDraft {
+						if kept, postable := m.postableCounts(item.Draft); postable > 0 {
+							ui.Text(c, fmt.Sprintf(m.Text("keptCount"), kept, postable)).FontSize(10.5).Bold().TextColor(pal.Dim)
+						}
 					}
 				})
 			})
