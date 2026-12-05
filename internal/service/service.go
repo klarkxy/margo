@@ -96,13 +96,6 @@ func effectiveWorkerLimit(cfg store.Config) int {
 	return defaultWorkerConcurrency
 }
 
-func effectiveMaxActiveJobs(cfg store.Config, workerLimit int) int {
-	if cfg.Watch.MaxJobs > 0 {
-		return cfg.Watch.MaxJobs
-	}
-	return workerLimit
-}
-
 // Wake nudges the Run loop to execute a scheduling pass immediately without
 // waiting for the next worker tick. Safe to call concurrently.
 func (s *Service) Wake() {
@@ -639,24 +632,26 @@ func (s *Service) WorkOnce(ctx context.Context) error {
 	}
 	workerLimit := effectiveWorkerLimit(cfg)
 	s.pool.Resize(workerLimit)
-	maxActive := effectiveMaxActiveJobs(cfg, workerLimit)
+	maxActive := settings.MaxJobs
 	now := s.now()
 	_ = s.db.ExpireDirectJobs(now.Add(-2 * time.Minute))
 	s.cancelRequestedJobs()
-	avail := s.pool.Available()
-	for claimed := 0; claimed < avail && s.runningCount() < maxActive; claimed++ {
-		if s.pool.Available() <= 0 {
+	for s.runningCount() < maxActive {
+		jobParent, releaseSlot, reserved := s.pool.TryReserve(ctx)
+		if !reserved {
 			break
 		}
 		allowWatch := s.db.CountWatchStartedSince(now.Add(-time.Hour)) < settings.PerHour && s.db.CountWatchStartedSince(now.Add(-24*time.Hour)) < settings.PerDay
 		job, ok, err := s.db.ClaimNextJob(now, allowWatch)
 		if err != nil {
+			releaseSlot()
 			return err
 		}
 		if !ok {
+			releaseSlot()
 			break
 		}
-		s.startJob(ctx, cfg, settings, job)
+		s.startJob(ctx, jobParent, releaseSlot, cfg, settings, job)
 	}
 	return nil
 }
@@ -700,19 +695,23 @@ func (w *logLineWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func (s *Service) startJob(parent context.Context, cfg store.Config, settings store.WatchSettings, job store.Job) {
-	jobCtx, cancel := context.WithTimeout(parent, settings.JobTimeout)
+func (s *Service) startJob(parent, jobParent context.Context, releaseSlot func(), cfg store.Config, settings store.WatchSettings, job store.Job) {
+	jobCtx, cancel := context.WithTimeout(jobParent, settings.JobTimeout)
 	s.mu.Lock()
 	s.running[job.ID] = cancel
 	s.mu.Unlock()
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
+		defer cancel()
 		wakeAfterExit := false
 		defer func() {
 			s.mu.Lock()
 			delete(s.running, job.ID)
 			s.mu.Unlock()
+			if releaseSlot != nil {
+				releaseSlot()
+			}
 			if wakeAfterExit {
 				s.Wake()
 			}

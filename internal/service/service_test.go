@@ -996,3 +996,50 @@ func TestWorkerGlobalPoolDynamicResize(t *testing.T) {
 	}
 	var _ *review.WorkerPool = f.svc.Pool()
 }
+
+func TestWorkerGlobalPoolReservePreventsOverClaimDuringPrepare(t *testing.T) {
+	f := newFixture(t, "mine")
+	cfg := store.Config{Model: "m", Concurrency: 2}
+	f.svc.loadConfig = func() (store.Config, error) { return cfg, nil }
+
+	job1, _ := f.db.EnqueueJob(store.JobKindQueued, "o/r", 1, "a", "")
+	job2, _ := f.db.EnqueueJob(store.JobKindQueued, "o/r", 2, "b", "")
+	job3, _ := f.db.EnqueueJob(store.JobKindQueued, "o/r", 3, "c", "")
+
+	preparing := make(chan struct{}, 2)
+	unblock := make(chan struct{})
+	f.svc.review = func(ctx context.Context, d runner.Deps, req runner.PRRequest) (runner.PRResult, error) {
+		if req.Number <= 2 {
+			preparing <- struct{}{}
+			<-unblock
+		}
+		return runner.PRResult{}, nil
+	}
+
+	if err := f.svc.WorkOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	<-preparing
+	<-preparing
+	// Both slots are reserved by job1 and job2 even before either calls Acquire().
+	if got := f.svc.Pool().Available(); got != 0 {
+		t.Fatalf("pool Available() = %d, want 0 while 2 jobs are preparing", got)
+	}
+	// Calling WorkOnce again must NOT claim job3.
+	if err := f.svc.WorkOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if j3, _ := f.db.GetJob(job3); j3.Status != store.JobStatusQueued {
+		t.Fatalf("job3 claimed while slots reserved: %#v", j3)
+	}
+	close(unblock)
+	waitFor(t, func() bool {
+		j1, _ := f.db.GetJob(job1)
+		j2, _ := f.db.GetJob(job2)
+		return j1.Status == store.JobStatusDone && j2.Status == store.JobStatusDone
+	})
+	// Reservations must have been released on exit even though review never called Acquire().
+	if got := f.svc.Pool().Available(); got != 2 {
+		t.Fatalf("pool Available() after exit = %d, want 2", got)
+	}
+}
