@@ -226,6 +226,37 @@ func TestStatusLanguageAndDraftDropPreview(t *testing.T) {
 	}
 }
 
+func TestPostedDraftPreviewUsesPublishedDrops(t *testing.T) {
+	f := newAPIFixture(t)
+	draft := store.Draft{ID: "posted-drop", Owner: "o", Repo: "r", Number: 7, HeadSHA: "h", Language: "en", Findings: []finding.Finding{
+		{ID: "high", Kind: finding.KindBug, Severity: finding.SeverityHigh, Title: "high", Path: "a.go", StartLine: 1, EndLine: 1, Inline: true},
+		{ID: "low", Kind: finding.KindBug, Severity: finding.SeverityLow, Title: "low", Path: "a.go", StartLine: 2, EndLine: 2, Inline: true},
+	}}
+	if err := f.db.SaveDraft(&draft); err != nil {
+		t.Fatal(err)
+	}
+	record := store.PostRecord{ReviewID: 1, PostedAt: time.Now(), Dropped: []string{"high"}, Verdict: "approved"}
+	if err := f.db.MarkDraftPosted(draft.ID, record); err != nil {
+		t.Fatal(err)
+	}
+	client, err := DiscoverIn(f.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, requestedDrops := range [][]string{nil, {"low"}} {
+		_, preview, err := client.DraftPreview(context.Background(), draft.ID, requestedDrops)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(preview, "\nReview: approved\n") ||
+			!strings.Contains(preview, "- high: dropped") ||
+			!strings.Contains(preview, `<!-- margo {"id":"low",`) ||
+			strings.Contains(preview, `<!-- margo {"id":"high",`) {
+			t.Fatalf("preview for requested drops %v did not match the posted review:\n%s", requestedDrops, preview)
+		}
+	}
+}
+
 func TestConfigAndMetricsEndpoints(t *testing.T) {
 	cleanupCfg := store.SetConfigDirForTest(t.TempDir())
 	t.Cleanup(cleanupCfg)

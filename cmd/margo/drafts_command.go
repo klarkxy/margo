@@ -61,14 +61,7 @@ func runDrafts(args []string) int {
 			}
 			return 0
 		}
-		var drop map[string]bool
-		if draft.Posted != nil && len(draft.Posted.Dropped) > 0 {
-			drop = map[string]bool{}
-			for _, id := range draft.Posted.Dropped {
-				drop[id] = true
-			}
-		}
-		fmt.Print(runner.PreviewDraft(db, draft, drop))
+		fmt.Print(runner.PreviewDraft(db, draft, nil))
 		return 0
 	}
 	drafts, err := db.ListDrafts()
