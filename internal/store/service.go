@@ -107,6 +107,31 @@ func (db *DB) ListPulls() []Pull {
 	return scanPulls(rows)
 }
 
+func (db *DB) OpenTrackedPulls() ([]Pull, error) {
+	rows, err := db.sql.Query(`SELECT ` + pullColumns + ` FROM pulls WHERE tracked = 1 AND state = 'open' ORDER BY repo, number`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Pull
+	for rows.Next() {
+		pull, err := scanPull(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, pull)
+	}
+	return out, rows.Err()
+}
+
+func (db *DB) AllOpenPulls() []Pull {
+	rows, err := db.sql.Query(`SELECT ` + pullColumns + ` FROM pulls WHERE state = 'open' ORDER BY repo, number`)
+	if err != nil {
+		return nil
+	}
+	return scanPulls(rows)
+}
+
 func (db *DB) TrackedPulls(repo string) []Pull {
 	rows, err := db.sql.Query(`SELECT `+pullColumns+` FROM pulls WHERE repo = ? AND tracked = 1`, strings.ToLower(repo))
 	if err != nil {
@@ -127,6 +152,48 @@ func (db *DB) GetPullsCache(repo string) (string, error) {
 func (db *DB) SavePullsCache(repo, cache string) error {
 	_, err := db.sql.Exec(`INSERT INTO etags(repo, cache) VALUES (?, ?) ON CONFLICT(repo) DO UPDATE SET cache = excluded.cache`, strings.ToLower(repo), cache)
 	return err
+}
+
+func (db *DB) TableVersion(key string) (string, bool) {
+	var value string
+	if err := db.sql.QueryRow(`SELECT value FROM service_state WHERE key = ?`, key).Scan(&value); err != nil || value == "" {
+		return "", false
+	}
+	return value, true
+}
+
+func (db *DB) JobStatusSummary(now time.Time) (map[string]int, int, int, error) {
+	counts := map[string]int{}
+	rows, err := db.sql.Query(`SELECT status, COUNT(1) FROM jobs GROUP BY status`)
+	if err != nil {
+		return counts, 0, 0, err
+	}
+	for rows.Next() {
+		var status string
+		var count int
+		if err := rows.Scan(&status, &count); err != nil {
+			_ = rows.Close()
+			return counts, 0, 0, err
+		}
+		counts[status] = count
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return counts, 0, 0, err
+	}
+	_ = rows.Close()
+
+	var watchHour, watchDay int
+	hourCutoff := now.Add(-time.Hour).UnixMilli()
+	dayCutoff := now.Add(-24 * time.Hour).UnixMilli()
+	err = db.sql.QueryRow(
+		`SELECT COALESCE(SUM(CASE WHEN started_at > ? THEN 1 ELSE 0 END), 0), COUNT(1) FROM jobs WHERE kind = ? AND started_at IS NOT NULL AND started_at > ?`,
+		hourCutoff, JobKindWatch, dayCutoff,
+	).Scan(&watchHour, &watchDay)
+	if err != nil {
+		return counts, 0, 0, err
+	}
+	return counts, watchHour, watchDay, nil
 }
 
 func (db *DB) Paused() bool {
@@ -201,7 +268,27 @@ func (db *DB) EnqueueJob(kind, repo string, number int, head, request string) (i
 	return id, nil
 }
 
+func (db *DB) hasClaimableCandidate(nowMillis int64, allowWatch bool) (bool, error) {
+	var one int
+	err := db.sql.QueryRow(
+		`SELECT 1 FROM jobs WHERE status = ? AND kind != ? AND (not_before IS NULL OR not_before <= ?) AND (kind = ? OR (kind = ? AND ?)) LIMIT 1`,
+		JobStatusQueued, JobKindDirect, nowMillis, JobKindQueued, JobKindWatch, allowWatch,
+	).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func (db *DB) ClaimNextJob(now time.Time, allowWatch bool) (Job, bool, error) {
+	nowMillis := now.UnixMilli()
+	hasCandidate, err := db.hasClaimableCandidate(nowMillis, allowWatch)
+	if err != nil || !hasCandidate {
+		return Job{}, false, err
+	}
 	tx, err := db.sql.Begin()
 	if err != nil {
 		return Job{}, false, err
@@ -212,8 +299,8 @@ func (db *DB) ClaimNextJob(now time.Time, allowWatch bool) (Job, bool, error) {
 			_ = tx.Rollback()
 		}
 	}()
-	query := `SELECT ` + jobColumns + ` FROM jobs WHERE kind != ? AND status = ? AND (not_before IS NULL OR not_before <= ?) AND (kind = ? OR (kind = ? AND ?)) ORDER BY CASE kind WHEN ? THEN 0 ELSE 1 END, id ASC`
-	rows, err := tx.Query(query, JobKindDirect, JobStatusQueued, now.UnixMilli(), JobKindQueued, JobKindWatch, allowWatch, JobKindQueued)
+	query := `SELECT ` + jobColumns + ` FROM jobs WHERE status = ? AND kind != ? AND (not_before IS NULL OR not_before <= ?) AND (kind = ? OR (kind = ? AND ?)) ORDER BY CASE kind WHEN ? THEN 0 ELSE 1 END, id ASC`
+	rows, err := tx.Query(query, JobStatusQueued, JobKindDirect, nowMillis, JobKindQueued, JobKindWatch, allowWatch, JobKindQueued)
 	if err != nil {
 		return Job{}, false, err
 	}
@@ -241,7 +328,7 @@ func (db *DB) ClaimNextJob(now time.Time, allowWatch bool) (Job, bool, error) {
 		if running != 0 {
 			continue
 		}
-		millis := now.UnixMilli()
+		millis := nowMillis
 		if _, err := tx.Exec(`UPDATE jobs SET status = ?, started_at = ?, heartbeat_at = ?, pid = ? WHERE id = ? AND status = ?`, JobStatusRunning, millis, millis, os.Getpid(), job.ID, JobStatusQueued); err != nil {
 			return Job{}, false, err
 		}
@@ -389,7 +476,7 @@ func (db *DB) RecoverRunningServiceJobs() error {
 	if err != nil {
 		return err
 	}
-	rows, err := tx.Query(`SELECT id, attempts FROM jobs WHERE kind != ? AND status = ?`, JobKindDirect, JobStatusRunning)
+	rows, err := tx.Query(`SELECT id, attempts FROM jobs WHERE status = ? AND kind != ?`, JobStatusRunning, JobKindDirect)
 	if err != nil {
 		_ = tx.Rollback()
 		return err
@@ -418,7 +505,16 @@ func (db *DB) RecoverRunningServiceJobs() error {
 }
 
 func (db *DB) ExpireDirectJobs(olderThan time.Time) error {
-	_, err := db.sql.Exec(`UPDATE jobs SET status = ?, error = ?, finished_at = ? WHERE kind = ? AND status = ? AND heartbeat_at < ?`, JobStatusError, "process exited", time.Now().UnixMilli(), JobKindDirect, JobStatusRunning, olderThan.UnixMilli())
+	cutoff := olderThan.UnixMilli()
+	var stale int
+	err := db.sql.QueryRow(`SELECT 1 FROM jobs WHERE status = ? AND kind = ? AND heartbeat_at < ? LIMIT 1`, JobStatusRunning, JobKindDirect, cutoff).Scan(&stale)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	_, err = db.sql.Exec(`UPDATE jobs SET status = ?, error = ?, finished_at = ? WHERE status = ? AND kind = ? AND heartbeat_at < ?`, JobStatusError, "process exited", time.Now().UnixMilli(), JobStatusRunning, JobKindDirect, cutoff)
 	return err
 }
 

@@ -60,6 +60,8 @@ func (r *slotReservation) take() bool {
 // consumes the reserved slot instead of acquiring a second one; callers must
 // always invoke the returned release function (which is a no-op if Acquire
 // already consumed the reservation) so slots never leak on early exit.
+// Returning an unconsumed reservation restores capacity and wakes any FIFO
+// waiters without firing onRelease, avoiding empty-queue scheduler spin loops.
 func (p *WorkerPool) TryReserve(ctx context.Context) (context.Context, func(), bool) {
 	if ctx.Err() != nil {
 		return ctx, func() {}, false
@@ -76,10 +78,19 @@ func (p *WorkerPool) TryReserve(ctx context.Context) (context.Context, func(), b
 	res.held.Store(true)
 	release := func() {
 		if res.take() {
-			p.Release()
+			p.cancelReservation()
 		}
 	}
 	return context.WithValue(ctx, reservationKey{}, res), release, true
+}
+
+func (p *WorkerPool) cancelReservation() {
+	p.mu.Lock()
+	if p.inUse > 0 {
+		p.inUse--
+		p.wakeWaitersLocked()
+	}
+	p.mu.Unlock()
 }
 
 // Acquire blocks until a worker slot is available or ctx is canceled.
