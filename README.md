@@ -8,7 +8,7 @@
 
 [简体中文](docs/README.zh-CN.md)
 
-Margo is a local-first code review agent for git diffs and GitHub pull requests. It inspects changes using read-only repository tools, reports findings without a false-positive filter, and outputs terminal text, JSON, Markdown, or local GitHub review drafts.
+Margo is a local-first code review agent for git diffs and GitHub pull requests. It inspects changes using read-only repository tools and outputs terminal text, JSON, Markdown, or local GitHub review drafts. Unverified hypotheses are marked `investigate` and kept in local results (including `margo drafts <draft-id> --json`), not posted to GitHub.
 
 ## Features
 
