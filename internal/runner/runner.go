@@ -523,16 +523,19 @@ func syncReviewLabels(ctx context.Context, client *gh.Client, labels store.Label
 	}
 }
 
-func PreviewDraft(db *store.DB, d store.Draft, drop map[string]bool) string {
+func PreviewDraft(db *store.DB, d store.Draft, drop map[string]bool) (string, error) {
 	if d.Posted != nil {
 		drop, _ = ValidateDropIDs(d, d.Posted.Dropped)
 	}
-	publication, commentIDs, _ := publicationDraft(db, d)
+	publication, commentIDs, err := publicationDraft(db, d)
+	if err != nil {
+		return "", fmt.Errorf("could not read prior findings: %w", err)
+	}
 	preview := sink.DraftPreview(publication, drop, commentIDs)
 	if d.FullReason != "" {
-		return "Full review: " + d.FullReason + "\n" + preview
+		return "Full review: " + d.FullReason + "\n" + preview, nil
 	}
-	return preview
+	return preview, nil
 }
 
 func Post(ctx context.Context, d Deps, draftID string, drops []string, confirm func(draft store.Draft, preview string) bool) (PostResult, error) {

@@ -255,9 +255,24 @@ func TestPreviewDraftIncludesFullReason(t *testing.T) {
 	db := openPostTestDB(t)
 	d := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
 	d.FullReason = "merge commits since the last published review"
-	preview := PreviewDraft(db, d, nil)
+	preview, err := PreviewDraft(db, d, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !strings.HasPrefix(preview, "Full review: merge commits since the last published review\n") {
 		t.Fatalf("preview missing full reason:\n%s", preview)
+	}
+}
+
+func TestPreviewDraftFailsWhenPriorFindingsCannotBeRead(t *testing.T) {
+	db := openPostTestDB(t)
+	draft := savePostTestDraft(t, db, nil)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	preview, err := PreviewDraft(db, draft, nil)
+	if preview != "" || err == nil || !strings.Contains(err.Error(), "could not read prior findings") {
+		t.Fatalf("got preview %q, error %v", preview, err)
 	}
 }
 

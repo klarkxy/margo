@@ -585,7 +585,11 @@ func TestPostSameHeadReviewUsesUnresolvedFindingsForVerdict(t *testing.T) {
 				t.Fatal(err)
 			}
 			wantLine := "\nReview: " + tc.verdict + "\n"
-			if preview := PreviewDraft(db, second, nil); !strings.Contains(preview, wantLine) {
+			preview, err := PreviewDraft(db, second, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(preview, wantLine) {
 				t.Fatalf("preview missing %q:\n%s", wantLine, preview)
 			}
 			result, err := Post(ctx, deps, second.ID, nil, confirmYes)
@@ -653,7 +657,11 @@ func TestPostedReviewKeepsVerdictAfterPriorFindingIsResolved(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if preview := PreviewDraft(db, historical, nil); !strings.Contains(preview, want) {
+	preview, err := PreviewDraft(db, historical, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(preview, want) {
 		t.Fatalf("posted preview missing original verdict %q:\n%s", want, preview)
 	}
 }

@@ -61,7 +61,12 @@ func runDrafts(args []string) int {
 			}
 			return 0
 		}
-		fmt.Print(runner.PreviewDraft(db, draft, nil))
+		preview, err := runner.PreviewDraft(db, draft, nil)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return exitCode(err)
+		}
+		fmt.Print(preview)
 		return 0
 	}
 	drafts, err := db.ListDrafts()
