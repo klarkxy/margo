@@ -1,7 +1,7 @@
 {
   "findings": [
     {
-      "kind": "bug | security",
+      "kind": "bug | security | investigate",
       "severity": "critical | high | medium | low | info",
       "path": "path/to/file",
       "start_line": 1,
