@@ -153,7 +153,7 @@ type anthropicBlockState struct {
 
 func (c *Client) streamAnthropic(ctx context.Context, req Request) iter.Seq2[Event, error] {
 	payload := anthropicPayload(req)
-	resp, err := c.post(ctx, ProtocolAnthropic, payload)
+	resp, err := c.post(ctx, ProtocolAnthropic, payload, effectiveSessionID(req))
 	if err != nil {
 		return func(yield func(Event, error) bool) { yield(Event{}, err) }
 	}

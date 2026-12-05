@@ -96,7 +96,14 @@ func endpoint(base, path string) string {
 	return base + path
 }
 
-func (c *Client) newRequest(ctx context.Context, protocol string, payload any) (*http.Request, error) {
+func effectiveSessionID(req Request) string {
+	if req.SessionID != "" {
+		return req.SessionID
+	}
+	return PromptCacheKey(req.System, firstUserText(req.Messages))
+}
+
+func (c *Client) newRequest(ctx context.Context, protocol string, payload any, sessionID string) (*http.Request, error) {
 	var path string
 	switch protocol {
 	case ProtocolOpenAIChat:
@@ -127,14 +134,17 @@ func (c *Client) newRequest(ctx context.Context, protocol string, payload any) (
 			req.Header.Set("x-api-key", key)
 		}
 	}
+	if sessionID != "" {
+		req.Header.Set("session_id", sessionID)
+	}
 	if protocol == ProtocolAnthropic {
 		req.Header.Set("anthropic-version", "2023-06-01")
 	}
 	return req, nil
 }
 
-func (c *Client) post(ctx context.Context, protocol string, payload any) (*http.Response, error) {
-	req, err := c.newRequest(ctx, protocol, payload)
+func (c *Client) post(ctx context.Context, protocol string, payload any, sessionID string) (*http.Response, error) {
+	req, err := c.newRequest(ctx, protocol, payload, sessionID)
 	if err != nil {
 		return nil, err
 	}

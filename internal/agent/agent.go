@@ -29,6 +29,7 @@ type Streamer interface {
 type RunConfig struct {
 	Model           string
 	Effort          string
+	SessionID       string
 	System          string
 	Tools           []Tool
 	ToolChoice      string
@@ -113,6 +114,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			Tools:       toolDefs(cfg.Tools),
 			ToolChoice:  turnToolChoice,
 			Effort:      cfg.Effort,
+			SessionID:   cfg.SessionID,
 			IdleTimeout: cfg.IdleTimeout,
 		}
 		log(cfg.Logger, "request", map[string]any{"turn": turn, "new_messages": messages[logged:], "usage": totalUsage})

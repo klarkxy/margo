@@ -15,6 +15,7 @@ func openAIChatPayload(req Request) map[string]any {
 		"stream_options": map[string]any{
 			"include_usage": true,
 		},
+		"prompt_cache_key": effectiveSessionID(req),
 	}
 	if len(req.Tools) > 0 {
 		tools := make([]any, 0, len(req.Tools))
@@ -123,7 +124,7 @@ func openAIChatMessages(req Request) []any {
 
 func (c *Client) streamOpenAIChat(ctx context.Context, req Request) iter.Seq2[Event, error] {
 	payload := openAIChatPayload(req)
-	resp, err := c.post(ctx, ProtocolOpenAIChat, payload)
+	resp, err := c.post(ctx, ProtocolOpenAIChat, payload, effectiveSessionID(req))
 	if err != nil {
 		return func(yield func(Event, error) bool) { yield(Event{}, err) }
 	}

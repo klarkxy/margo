@@ -89,12 +89,16 @@ func (a *Artifacts) WriteJSON(name string, value any) error {
 }
 
 type AgentUsage struct {
-	Usage        llm.Usage `json:"usage"`
-	CacheHitRate float64   `json:"cache_hit_rate"`
+	Usage           llm.Usage `json:"usage"`
+	CacheHitRate    float64   `json:"cache_hit_rate"`
+	ReasoningTokens int       `json:"reasoning_tokens,omitempty"`
+	ReasoningShare  float64   `json:"reasoning_share,omitempty"`
 }
 
 type UsageReport struct {
-	Agents       map[string]AgentUsage `json:"agents"`
-	Total        llm.Usage             `json:"total"`
-	CacheHitRate float64               `json:"cache_hit_rate"`
+	Agents          map[string]AgentUsage `json:"agents"`
+	Total           llm.Usage             `json:"total"`
+	CacheHitRate    float64               `json:"cache_hit_rate"`
+	ReasoningTokens int                   `json:"reasoning_tokens,omitempty"`
+	ReasoningShare  float64               `json:"reasoning_share,omitempty"`
 }
