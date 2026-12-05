@@ -129,7 +129,10 @@ func (db *DB) ObservePull(previous *Pull, next Pull, notBefore time.Time) (bool,
 			next.HeadSHA, JobKindWatch, notBefore.UnixMilli(), repo, next.Number, JobKindDirect, JobStatusQueued); err != nil {
 			return false, err
 		}
-		if err := requestCancel(tx, repo, next.Number, CancelRestart); err != nil {
+		if _, err := tx.Exec(`UPDATE jobs SET cancel_requested = ?
+			WHERE repo = ? AND number = ? AND kind != ? AND status = ? AND cancel_requested != ?
+				AND (COALESCE(head_sha, '') = '' OR head_sha != ? COLLATE NOCASE)`,
+			CancelRestart, repo, next.Number, JobKindDirect, JobStatusRunning, CancelStop, next.HeadSHA); err != nil {
 			return false, err
 		}
 		jobs, err := errorJobsTx(tx, repo, next.Number)
