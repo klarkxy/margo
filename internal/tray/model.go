@@ -147,7 +147,8 @@ type Model struct {
 	lastErr      error
 	actionErr    error
 	online       bool
-	ready        bool
+	ready         bool
+	windowVisible bool
 
 	notified map[notifyKey]bool
 
@@ -268,9 +269,16 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 	}
 	m.mu.Lock()
 	cfgGen := m.cfgGen
+	fetchDetails := m.windowVisible || !m.configReady
 	m.mu.Unlock()
-	cfgSnap, cfgErr := m.client.Config(ctx)
-	metrics, metricsErr := m.client.Metrics(ctx)
+	var cfgSnap api.ConfigSnapshot
+	cfgErr := errors.New("skipped while hidden")
+	var metrics api.Metrics
+	metricsErr := errors.New("skipped while hidden")
+	if fetchDetails {
+		cfgSnap, cfgErr = m.client.Config(ctx)
+		metrics, metricsErr = m.client.Metrics(ctx)
+	}
 
 	m.mu.Lock()
 	ready := m.ready
@@ -451,7 +459,7 @@ func (m *Model) Groups() []RepoGroup {
 		if item == nil && include {
 			item = ensure(job.Repo, job.Number)
 		}
-		if item != nil && include {
+		if item != nil && (include || item.Tracked) {
 			item.Jobs = append(item.Jobs, job)
 		}
 	}
@@ -549,7 +557,7 @@ func badgeFor(item PRItem) Badge {
 			return BadgeQueued
 		}
 	}
-	if !item.Eligible && len(item.Jobs) == 0 {
+	if !item.Eligible && !hasActiveOrRecentErrorJob(item.Jobs) {
 		return BadgeManual
 	}
 	return BadgeNone
@@ -1251,4 +1259,42 @@ func allDisplayRoles(raw string) []string {
 		}
 	}
 	return out
+}
+
+func hasActiveOrRecentErrorJob(jobs []store.Job) bool {
+	for _, j := range jobs {
+		if j.Status == store.JobStatusRunning || j.Status == store.JobStatusQueued || relevantError(j) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Model) postableCounts(draft store.Draft) (kept, total int) {
+	dropped := map[string]bool{}
+	for _, id := range m.DropList(draft.ID) {
+		dropped[id] = true
+	}
+	for _, f := range draft.Findings {
+		if !isPostableKind(f.Kind) {
+			continue
+		}
+		total++
+		if !dropped[f.ID] {
+			kept++
+		}
+	}
+	return kept, total
+}
+
+func (m *Model) SetWindowVisible(visible bool) {
+	m.mu.Lock()
+	m.windowVisible = visible
+	m.mu.Unlock()
+}
+
+func (m *Model) WindowVisible() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.windowVisible
 }
