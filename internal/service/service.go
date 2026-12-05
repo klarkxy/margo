@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/klarkxy/margo/internal/gh"
@@ -272,28 +273,82 @@ func authorAllowed(authors []string, association string) bool {
 	return false
 }
 
-func (s *Service) pollRepo(ctx context.Context, cfg store.Config, settings store.WatchSettings, repoCfg store.RepoConfig, me string) error {
+const maxPollConcurrency = 8
+
+type polledRepoResult struct {
+	repoCfg      store.RepoConfig
+	repo         string
+	owner        string
+	repoName     string
+	oldCacheText string
+	pulls        []gh.Pull
+	updatedCache gh.PullsCache
+	err          error
+}
+
+func sameTimePtr(a, b *time.Time) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return a.UnixMilli() == b.UnixMilli()
+}
+
+func pullUnchanged(stored, next store.Pull) bool {
+	return stored.Title == next.Title &&
+		stored.Author == next.Author &&
+		stored.AuthorAssociation == next.AuthorAssociation &&
+		stored.HTMLURL == next.HTMLURL &&
+		strings.EqualFold(stored.HeadSHA, next.HeadSHA) &&
+		sameTimePtr(stored.HeadSeenAt, next.HeadSeenAt) &&
+		stored.Draft == next.Draft &&
+		stored.Tracked == next.Tracked &&
+		stored.Eligible == next.Eligible &&
+		stored.State == next.State &&
+		sameTimePtr(stored.UpdatedAt, next.UpdatedAt)
+}
+
+func (s *Service) fetchRepoPulls(ctx context.Context, repoCfg store.RepoConfig) polledRepoResult {
 	owner, repoName, ok := splitRepo(repoCfg.Name)
 	if !ok {
-		return fmt.Errorf("invalid repo name %q", repoCfg.Name)
+		return polledRepoResult{repoCfg: repoCfg, err: fmt.Errorf("invalid repo name %q", repoCfg.Name)}
 	}
 	repo := strings.ToLower(repoCfg.Name)
 	cache := gh.PullsCache{}
-	if cacheText, err := s.db.GetPullsCache(repo); err == nil && cacheText != "" {
-		_ = json.Unmarshal([]byte(cacheText), &cache)
+	oldCacheText, err := s.db.GetPullsCache(repo)
+	if err == nil && oldCacheText != "" {
+		_ = json.Unmarshal([]byte(oldCacheText), &cache)
 	}
 	pulls, updatedCache, err := s.github.ListOpenPulls(ctx, owner, repoName, cache)
-	if err != nil {
-		return err
+	return polledRepoResult{
+		repoCfg:      repoCfg,
+		repo:         repo,
+		owner:        owner,
+		repoName:     repoName,
+		oldCacheText: oldCacheText,
+		pulls:        pulls,
+		updatedCache: updatedCache,
+		err:          err,
 	}
-	if data, err := json.Marshal(updatedCache); err == nil {
-		_ = s.db.SavePullsCache(repo, string(data))
+}
+
+func (s *Service) applyPolledRepo(ctx context.Context, settings store.WatchSettings, me string, res polledRepoResult) error {
+	if res.err != nil {
+		return res.err
+	}
+	if data, err := json.Marshal(res.updatedCache); err == nil {
+		newCacheText := string(data)
+		if newCacheText != res.oldCacheText {
+			_ = s.db.SavePullsCache(res.repo, newCacheText)
+		}
 	}
 	now := s.now()
 	seen := map[int]bool{}
-	for _, ghPull := range pulls {
+	for _, ghPull := range res.pulls {
 		seen[ghPull.Number] = true
-		stored, getErr := s.db.GetPull(repo, ghPull.Number)
+		stored, getErr := s.db.GetPull(res.repo, ghPull.Number)
 		exists := getErr == nil
 		headSeen := now
 		headChanged := true
@@ -306,32 +361,38 @@ func (s *Service) pollRepo(ctx context.Context, cfg store.Config, settings store
 		tracked := matchWho(settings.Who, me, ghPull) || (exists && stored.Tracked)
 		eligible := tracked && !ghPull.Draft && authorAllowed(settings.Authors, ghPull.AuthorAssociation)
 		updatedAt := ghPull.UpdatedAt
-		pull := store.Pull{Repo: repo, Number: ghPull.Number, Title: ghPull.Title, Author: ghPull.Author, AuthorAssociation: ghPull.AuthorAssociation, HTMLURL: ghPull.HTMLURL, HeadSHA: ghPull.HeadSHA, HeadSeenAt: &headSeen, Draft: ghPull.Draft, Tracked: tracked, Eligible: eligible, State: "open", UpdatedAt: &updatedAt}
-		if err := s.db.UpsertPull(pull); err != nil {
-			return err
+		pull := store.Pull{Repo: res.repo, Number: ghPull.Number, Title: ghPull.Title, Author: ghPull.Author, AuthorAssociation: ghPull.AuthorAssociation, HTMLURL: ghPull.HTMLURL, HeadSHA: ghPull.HeadSHA, HeadSeenAt: &headSeen, Draft: ghPull.Draft, Tracked: tracked, Eligible: eligible, State: "open", UpdatedAt: &updatedAt}
+		if !exists || !pullUnchanged(stored, pull) {
+			if err := s.db.UpsertPull(pull); err != nil {
+				return err
+			}
 		}
 		if exists && headChanged {
-			_ = s.db.UpdateQueuedHead(repo, ghPull.Number, ghPull.HeadSHA)
-			_ = s.db.SetQueuedNotBefore(repo, ghPull.Number, now.Add(settings.Debounce))
-			_ = s.db.RequestCancel(repo, ghPull.Number, store.CancelRestart)
+			_ = s.db.UpdateQueuedHead(res.repo, ghPull.Number, ghPull.HeadSHA)
+			_ = s.db.SetQueuedNotBefore(res.repo, ghPull.Number, now.Add(settings.Debounce))
+			_ = s.db.RequestCancel(res.repo, ghPull.Number, store.CancelRestart)
 			s.cancelRequestedJobs()
-			for _, job := range s.db.ErrorJobs(repo, ghPull.Number) {
+			for _, job := range s.db.ErrorJobs(res.repo, ghPull.Number) {
 				_ = s.db.DiscardJob(job.ID)
 			}
 		}
-		if eligible && now.Sub(headSeen) >= settings.Debounce && !s.db.HasDraftForHead(owner, repoName, ghPull.Number, ghPull.HeadSHA) && !s.db.HeadHandled(repo, ghPull.Number, ghPull.HeadSHA) {
-			if _, err := s.db.EnqueueJob(store.JobKindWatch, repo, ghPull.Number, ghPull.HeadSHA, ""); err == nil {
+		if eligible && now.Sub(headSeen) >= settings.Debounce && !s.db.HasDraftForHead(res.owner, res.repoName, ghPull.Number, ghPull.HeadSHA) && !s.db.HeadHandled(res.repo, ghPull.Number, ghPull.HeadSHA) {
+			if _, err := s.db.EnqueueJob(store.JobKindWatch, res.repo, ghPull.Number, ghPull.HeadSHA, ""); err == nil {
 				s.Wake()
 			}
 		}
 	}
-	for _, stored := range s.db.OpenPulls(repo) {
+	for _, stored := range s.db.OpenPulls(res.repo) {
 		if stored.State != "open" || seen[stored.Number] {
 			continue
 		}
-		s.closePull(ctx, repo, owner, repoName, repoGitDir(repoCfg, owner, repoName), stored)
+		s.closePull(ctx, res.repo, res.owner, res.repoName, repoGitDir(res.repoCfg, res.owner, res.repoName), stored)
 	}
 	return nil
+}
+
+func (s *Service) pollRepo(ctx context.Context, cfg store.Config, settings store.WatchSettings, repoCfg store.RepoConfig, me string) error {
+	return s.applyPolledRepo(ctx, settings, me, s.fetchRepoPulls(ctx, repoCfg))
 }
 
 // repoGitDir locates the clone whose refs/margo/pull refs track a watched
@@ -479,12 +540,64 @@ func (s *Service) PollOnce(ctx context.Context) error {
 	}
 	s.refreshDiscoveredRepos(ctx, cfg)
 	repos := s.effectiveWatchRepos(cfg)
-	for _, repoCfg := range repos {
-		if remaining, reset, ok := s.github.RateLimit(); ok && remaining < 10 && reset.After(s.now()) {
-			break
+	if len(repos) <= 1 {
+		for _, repoCfg := range repos {
+			if remaining, reset, ok := s.github.RateLimit(); ok && remaining < 10 && reset.After(s.now()) {
+				break
+			}
+			if err := s.pollRepo(ctx, cfg, settings, repoCfg, me); err != nil {
+				s.logRepoError(repoCfg.Name, err)
+			}
 		}
-		if err := s.pollRepo(ctx, cfg, settings, repoCfg, me); err != nil {
-			s.logRepoError(repoCfg.Name, err)
+	} else {
+		results := make([]polledRepoResult, len(repos))
+		fetched := make([]bool, len(repos))
+		workers := maxPollConcurrency
+		if len(repos) < workers {
+			workers = len(repos)
+		}
+		if remaining, reset, ok := s.github.RateLimit(); ok && reset.After(s.now()) {
+			budget := remaining - 10
+			if budget <= 0 {
+				workers = 0
+			} else if budget < workers {
+				workers = budget
+			}
+		}
+		if workers > 0 {
+			var nextIdx atomic.Int64
+			var rateLimited atomic.Bool
+			var wg sync.WaitGroup
+			for range workers {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for {
+						if ctx.Err() != nil || rateLimited.Load() {
+							return
+						}
+						if remaining, reset, ok := s.github.RateLimit(); ok && remaining < 10 && reset.After(s.now()) {
+							rateLimited.Store(true)
+							return
+						}
+						i := int(nextIdx.Add(1) - 1)
+						if i >= len(repos) {
+							return
+						}
+						results[i] = s.fetchRepoPulls(ctx, repos[i])
+						fetched[i] = true
+					}
+				}()
+			}
+			wg.Wait()
+			for i, res := range results {
+				if !fetched[i] {
+					continue
+				}
+				if err := s.applyPolledRepo(ctx, settings, me, res); err != nil {
+					s.logRepoError(repos[i].Name, err)
+				}
+			}
 		}
 	}
 	s.reconcileVanishedRepos(ctx, repos, cfg)
