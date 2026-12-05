@@ -556,7 +556,7 @@ func autoPostTestFinding() finding.Finding {
 	return finding.Finding{ID: "f1", Kind: finding.KindBug, Severity: finding.SeverityHigh, Path: "x.go", StartLine: 1, EndLine: 1, Title: "bug title"}
 }
 
-func setupAutoPostWorkerTest(t *testing.T, autoPost bool, findings []finding.Finding) (*fixture, int64, store.Draft, chan string) {
+func setupAutoPostWorkerTest(t *testing.T, kind string, autoPost bool, findings []finding.Finding) (*fixture, int64, store.Draft, chan string) {
 	t.Helper()
 	f := newFixture(t, "mine")
 	cfg := store.Config{Model: "m"}
@@ -566,7 +566,7 @@ func setupAutoPostWorkerTest(t *testing.T, autoPost bool, findings []finding.Fin
 	if err := f.db.SaveDraft(&draft); err != nil {
 		t.Fatal(err)
 	}
-	jobID, err := f.db.EnqueueJob(store.JobKindQueued, "o/r", 1, "aaa", "")
+	jobID, err := f.db.EnqueueJob(kind, "o/r", 1, "aaa", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -579,7 +579,7 @@ func setupAutoPostWorkerTest(t *testing.T, autoPost bool, findings []finding.Fin
 }
 
 func TestWorkerAutoPostPublishesDraft(t *testing.T) {
-	f, jobID, draft, _ := setupAutoPostWorkerTest(t, true, []finding.Finding{autoPostTestFinding()})
+	f, jobID, draft, _ := setupAutoPostWorkerTest(t, store.JobKindWatch, true, []finding.Finding{autoPostTestFinding()})
 	if err := f.svc.WorkOnce(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -597,7 +597,25 @@ func TestWorkerAutoPostPublishesDraft(t *testing.T) {
 }
 
 func TestWorkerAutoPostDisabledLeavesDraftOpen(t *testing.T) {
-	f, jobID, draft, _ := setupAutoPostWorkerTest(t, false, []finding.Finding{autoPostTestFinding()})
+	f, jobID, draft, _ := setupAutoPostWorkerTest(t, store.JobKindWatch, false, []finding.Finding{autoPostTestFinding()})
+	if err := f.svc.WorkOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { j, _ := f.db.GetJob(jobID); return j.Status == store.JobStatusDone })
+	if got := f.reviewPosts.Load(); got != 0 {
+		t.Fatalf("CreateReview calls %d", got)
+	}
+	loaded, err := f.db.LoadDraft(draft.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Status != store.DraftOpen {
+		t.Fatalf("draft status %q", loaded.Status)
+	}
+}
+
+func TestWorkerManualQueueLeavesDraftOpenWithAutoPostEnabled(t *testing.T) {
+	f, jobID, draft, _ := setupAutoPostWorkerTest(t, store.JobKindQueued, true, []finding.Finding{autoPostTestFinding()})
 	if err := f.svc.WorkOnce(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -615,7 +633,7 @@ func TestWorkerAutoPostDisabledLeavesDraftOpen(t *testing.T) {
 }
 
 func TestWorkerAutoPostFailureLeavesDraftOpenUnclaimedAndLogs(t *testing.T) {
-	f, jobID, draft, logs := setupAutoPostWorkerTest(t, true, []finding.Finding{autoPostTestFinding()})
+	f, jobID, draft, logs := setupAutoPostWorkerTest(t, store.JobKindWatch, true, []finding.Finding{autoPostTestFinding()})
 	f.reviewStatus.Store(http.StatusInternalServerError)
 	if err := f.svc.WorkOnce(context.Background()); err != nil {
 		t.Fatal(err)
@@ -649,7 +667,7 @@ func TestWorkerAutoPostFailureLeavesDraftOpenUnclaimedAndLogs(t *testing.T) {
 }
 
 func TestWorkerAutoPostNothingPostableStillPosts(t *testing.T) {
-	f, jobID, draft, logs := setupAutoPostWorkerTest(t, true, nil)
+	f, jobID, draft, logs := setupAutoPostWorkerTest(t, store.JobKindWatch, true, nil)
 	if err := f.svc.WorkOnce(context.Background()); err != nil {
 		t.Fatal(err)
 	}
