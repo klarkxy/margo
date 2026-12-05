@@ -99,6 +99,7 @@ type ReviewResult struct {
 
 type PullReview struct {
 	ID          int64     `json:"id"`
+	NodeID      string    `json:"node_id"`
 	HTMLURL     string    `json:"html_url"`
 	Body        string    `json:"body"`
 	CommitID    string    `json:"commit_id"`
@@ -652,6 +653,39 @@ func (c *Client) ListReviews(ctx context.Context, owner, repo string, number int
 		path = linkNext(header)
 	}
 	return reviews, nil
+}
+
+func (c *Client) ReviewAuthoredByViewer(ctx context.Context, nodeID string) (bool, error) {
+	if nodeID == "" {
+		return false, fmt.Errorf("GitHub review is missing its node ID")
+	}
+	payload := struct {
+		Query     string            `json:"query"`
+		Variables map[string]string `json:"variables"`
+	}{
+		Query:     `query($id:ID!){node(id:$id){... on PullRequestReview{viewerDidAuthor}}}`,
+		Variables: map[string]string{"id": nodeID},
+	}
+	var response struct {
+		Data struct {
+			Node struct {
+				ViewerDidAuthor *bool `json:"viewerDidAuthor"`
+			} `json:"node"`
+		} `json:"data"`
+		Errors []struct {
+			Message string `json:"message"`
+		} `json:"errors"`
+	}
+	if err := c.do(ctx, http.MethodPost, "/graphql", payload, &response); err != nil {
+		return false, err
+	}
+	if len(response.Errors) > 0 {
+		return false, fmt.Errorf("GitHub GraphQL: %s", response.Errors[0].Message)
+	}
+	if response.Data.Node.ViewerDidAuthor == nil {
+		return false, fmt.Errorf("GitHub did not return review authorship")
+	}
+	return *response.Data.Node.ViewerDidAuthor, nil
 }
 
 var issueRefPattern = regexp.MustCompile(`(?i)(?:https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/(?:issues|pull)/([0-9]+)\b|([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)#([0-9]+)\b|#([0-9]+)\b)`)

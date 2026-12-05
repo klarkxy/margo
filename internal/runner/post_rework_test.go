@@ -172,6 +172,24 @@ func TestPostDefinitiveRejectionAllowsFreshSubmission(t *testing.T) {
 	}
 }
 
+func TestPostReconcilesWithGitHubAppInstallationAuth(t *testing.T) {
+	ts := newPostTestServer(t, strings.Repeat("a", 40), "open")
+	ts.installationAuth = true
+	ts.loseReviewResponse = true
+	db := openPostTestDB(t)
+	draft := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
+	deps := postDeps(db, ts)
+	if _, err := Post(context.Background(), deps, draft.ID, nil, confirmYes); !errors.Is(err, store.ErrPublishPending) {
+		t.Fatalf("lost response: %v", err)
+	}
+	if result, err := Post(context.Background(), deps, draft.ID, nil, nil); err != nil || result.ReviewID != 123 {
+		t.Fatalf("installation reconciliation result %#v, %v", result, err)
+	}
+	if _, posts := ts.counts(); posts != 1 {
+		t.Fatalf("posts %d", posts)
+	}
+}
+
 func TestPostRecoveryOrdersFindingUpdatesByGitHubSubmissionTime(t *testing.T) {
 	ts := newPostTestServer(t, strings.Repeat("a", 40), "open")
 	ts.submittedAt = time.Unix(1_700_000_000, 0)

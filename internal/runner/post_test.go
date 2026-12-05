@@ -27,6 +27,7 @@ type postTestServer struct {
 	rejectReviewStatus  int
 	submittedAt         time.Time
 	hideSubmittedReview bool
+	installationAuth    bool
 	reviewLookups       int
 	replyBody           string
 	replyPosts          int
@@ -51,6 +52,10 @@ func newPostTestServer(t *testing.T, headSHA, state string) *postTestServer {
 	ts.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/user":
+			if ts.installationAuth {
+				http.Error(w, "Resource not accessible by integration", http.StatusForbidden)
+				return
+			}
 			_, _ = w.Write([]byte(`{"login":"Margo"}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7":
 			ts.mu.Lock()
@@ -121,8 +126,8 @@ func newPostTestServer(t *testing.T, headSHA, state string) *postTestServer {
 			}
 			_ = json.NewEncoder(w).Encode([]map[string]any{
 				{"id": 122, "body": request.Body, "commit_id": request.CommitID, "state": "PENDING", "user": map[string]string{"login": "margo"}},
-				{"id": 124, "body": request.Body, "commit_id": request.CommitID, "state": "COMMENTED", "submitted_at": submittedAt, "user": map[string]string{"login": "other"}},
-				{"id": 123, "body": request.Body, "commit_id": request.CommitID, "state": "COMMENTED", "submitted_at": submittedAt, "user": map[string]string{"login": "margo"}, "html_url": "https://example.test/review/123"},
+				{"id": 124, "node_id": "other-review", "body": request.Body, "commit_id": request.CommitID, "state": "COMMENTED", "submitted_at": submittedAt, "user": map[string]string{"login": "other"}},
+				{"id": 123, "node_id": "margo-review", "body": request.Body, "commit_id": request.CommitID, "state": "COMMENTED", "submitted_at": submittedAt, "user": map[string]string{"login": "margo"}, "html_url": "https://example.test/review/123"},
 			})
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7/reviews/123/comments":
 			ts.mu.Lock()
@@ -137,6 +142,18 @@ func newPostTestServer(t *testing.T, headSHA, state string) *postTestServer {
 			_, _ = w.Write([]byte(`[{"id":501,"body":"<!-- margo {\"id\":\"f1\",\"kind\":\"bug\"} -->\nbody","user":{"login":"margo"}}]`))
 		case r.Method == http.MethodPost && r.URL.Path == "/graphql":
 			w.Header().Set("Content-Type", "application/json")
+			if ts.installationAuth {
+				var query struct {
+					Query     string
+					Variables struct{ ID string }
+				}
+				if err := json.NewDecoder(r.Body).Decode(&query); err != nil || !strings.Contains(query.Query, "viewerDidAuthor") {
+					http.Error(w, "expected authorship query", http.StatusBadRequest)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"node": map[string]bool{"viewerDidAuthor": query.Variables.ID == "margo-review"}}})
+				return
+			}
 			_, _ = w.Write([]byte(`{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}`))
 		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/repos/o/r/pulls/7/comments/"):
 			ts.mu.Lock()

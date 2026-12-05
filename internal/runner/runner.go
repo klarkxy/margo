@@ -548,18 +548,33 @@ func reconcileReview(ctx context.Context, client *gh.Client, draft store.Draft) 
 		return store.PostRecord{}, err
 	}
 	login, err := client.VerifyIdentity(ctx)
+	checkViewer := false
 	if err != nil {
-		return store.PostRecord{}, err
+		var apiErr *gh.APIError
+		if client.User != "" || !errors.As(err, &apiErr) || apiErr.Status != http.StatusForbidden || apiErr.RateLimited {
+			return store.PostRecord{}, err
+		}
+		checkViewer = true
 	}
-	if login == "" {
+	if login == "" && !checkViewer {
 		return store.PostRecord{}, errors.New("could not determine the authenticated GitHub review author")
 	}
 	var record store.PostRecord
 	for _, review := range reviews {
 		body := strings.TrimSpace(review.Body)
 		lastLine := body[strings.LastIndexByte(body, '\n')+1:]
-		if review.ID <= 0 || review.SubmittedAt.IsZero() || review.State == "PENDING" || !strings.EqualFold(review.User.Login, login) ||
+		if review.ID <= 0 || review.SubmittedAt.IsZero() || review.State == "PENDING" ||
 			!strings.EqualFold(review.CommitID, draft.HeadSHA) || lastLine != publishMarker(intent.ID) {
+			continue
+		}
+		authored := strings.EqualFold(review.User.Login, login)
+		if checkViewer {
+			authored, err = client.ReviewAuthoredByViewer(ctx, review.NodeID)
+			if err != nil {
+				return store.PostRecord{}, err
+			}
+		}
+		if !authored {
 			continue
 		}
 		if record.ReviewID != 0 {
