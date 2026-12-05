@@ -341,7 +341,11 @@ func DraftPreview(d store.Draft, drop map[string]bool, commentIDs map[string]int
 		b.WriteString("(none)\n")
 	} else {
 		for _, f := range skipped {
-			fmt.Fprintf(&b, "- %s: %s\n", f.ID, skipReason(f, drop))
+			fmt.Fprintf(&b, "- %s: %s", f.ID, skipReason(f, drop))
+			if f.Kind == finding.KindInvestigate {
+				fmt.Fprintf(&b, " [%s] %s:%d %s", f.Severity, f.Path, f.StartLine, f.Title)
+			}
+			b.WriteByte('\n')
 		}
 	}
 	return b.String()
