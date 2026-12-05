@@ -212,7 +212,7 @@ func cloneMetrics(m Metrics) Metrics {
 func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)) *Handler {
 	h := &Handler{mux: http.NewServeMux()}
 	h.mux.HandleFunc("GET /api/status", func(w http.ResponseWriter, r *http.Request) {
-		counts, watchHour, watchDay, err := db.JobStatusSummary(time.Now())
+		counts, publishCounts, watchHour, watchDay, err := db.JobStatusSummary(time.Now())
 		if err != nil {
 			writeError(w, err)
 			return
@@ -229,7 +229,7 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 				}
 			}
 		}
-		status := Status{Version: llm.Version, SchemaVersion: store.SchemaVersion, Paused: db.Paused(), Language: language, Jobs: counts}
+		status := Status{Version: llm.Version, SchemaVersion: store.SchemaVersion, Paused: db.Paused(), Language: language, Jobs: counts, Publish: publishCounts}
 		status.Watch.Hour = watchHour
 		status.Watch.HourLimit = settings.PerHour
 		status.Watch.Day = watchDay
@@ -623,6 +623,7 @@ type Status struct {
 	Paused        bool           `json:"paused"`
 	Language      string         `json:"language"`
 	Jobs          map[string]int `json:"jobs"`
+	Publish       map[string]int `json:"publish"`
 	Watch         struct {
 		Hour      int `json:"hour"`
 		HourLimit int `json:"hour_limit"`

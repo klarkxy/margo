@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/llm"
@@ -30,6 +31,7 @@ type fixture struct {
 	reviewPosts   atomic.Int32
 	reviewRequest atomic.Value
 	reviewStatus  atomic.Int32
+	commentStatus atomic.Int32
 	server        *httptest.Server
 }
 
@@ -77,6 +79,10 @@ func newFixture(t *testing.T, who string) *fixture {
 			f.reviewRequest.Store(request)
 			fmt.Fprint(w, `{"id":123,"html_url":"https://example.test/review/123"}`)
 		case "/repos/o/r/pulls/1/reviews/123/comments":
+			if status := f.commentStatus.Load(); status != 0 {
+				http.Error(w, "list comments failed", int(status))
+				return
+			}
 			fmt.Fprint(w, `[]`)
 		default:
 			http.NotFound(w, r)
@@ -629,7 +635,7 @@ func autoPostTestFinding() finding.Finding {
 func setupAutoPostWorkerTest(t *testing.T, kind string, autoPost bool, findings []finding.Finding) (*fixture, int64, store.Draft, chan string) {
 	t.Helper()
 	f := newFixture(t, "mine")
-	cfg := store.Config{Model: "m"}
+	cfg := store.Config{Model: "m", Repos: []store.RepoConfig{{Name: "O/R", Watch: true}}}
 	cfg.Watch.AutoPost = autoPost
 	f.svc.loadConfig = func() (store.Config, error) { return cfg, nil }
 	draft := store.Draft{Owner: "o", Repo: "r", Number: 1, Title: "t", HTMLURL: "u", HeadSHA: "aaa", BaseSHA: "ccc", Model: "m", Language: "en", CreatedAt: time.Now(), Findings: findings}
@@ -650,12 +656,21 @@ func setupAutoPostWorkerTest(t *testing.T, kind string, autoPost bool, findings 
 
 func TestWorkerAutoPostPublishesDraft(t *testing.T) {
 	f, jobID, draft, _ := setupAutoPostWorkerTest(t, store.JobKindWatch, true, []finding.Finding{autoPostTestFinding()})
+	f.commentStatus.Store(http.StatusInternalServerError)
 	if err := f.svc.WorkOnce(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, func() bool { j, _ := f.db.GetJob(jobID); return j.Status == store.JobStatusDone })
 	if got := f.reviewPosts.Load(); got != 1 {
 		t.Fatalf("CreateReview calls %d", got)
+	}
+	job, err := f.db.GetJob(jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.PublishStatus != store.JobPublishPosted || job.PublishError != "" || len(job.PublishWarnings) != 1 ||
+		!strings.Contains(job.PublishWarnings[0], "could not read posted review comments") {
+		t.Fatalf("publication: %+v", job.JobPublication)
 	}
 	loaded, err := f.db.LoadDraft(draft.ID)
 	if err != nil {
@@ -720,12 +735,46 @@ func TestWorkerManualQueueLeavesDraftOpenWithAutoPostEnabled(t *testing.T) {
 	if got := f.reviewPosts.Load(); got != 0 {
 		t.Fatalf("CreateReview calls %d", got)
 	}
+	job, err := f.db.GetJob(jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.PublishStatus != store.JobPublishNone || job.PublishError != "" || len(job.PublishWarnings) != 0 {
+		t.Fatalf("publication: %+v", job.JobPublication)
+	}
 	loaded, err := f.db.LoadDraft(draft.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if loaded.Status != store.DraftOpen {
 		t.Fatalf("draft status %q", loaded.Status)
+	}
+}
+
+func TestWorkerAutoPostSkipsRepoRemovedDuringReview(t *testing.T) {
+	f, jobID, draft, _ := setupAutoPostWorkerTest(t, store.JobKindWatch, true, []finding.Finding{autoPostTestFinding()})
+	cfg, err := f.svc.loadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.svc.loadConfig = func() (store.Config, error) { return cfg, nil }
+	f.svc.review = func(context.Context, runner.Deps, runner.PRRequest) (runner.PRResult, error) {
+		cfg.Repos = nil
+		return runner.PRResult{Draft: draft}, nil
+	}
+	if err := f.svc.WorkOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { j, _ := f.db.GetJob(jobID); return j.Status == store.JobStatusDone })
+	if got := f.reviewPosts.Load(); got != 0 {
+		t.Fatalf("CreateReview calls %d", got)
+	}
+	job, err := f.db.GetJob(jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.PublishStatus != store.JobPublishNone {
+		t.Fatalf("publication: %+v", job.JobPublication)
 	}
 }
 
@@ -760,6 +809,41 @@ func TestWorkerAutoPostFailureLeavesDraftOpenUnclaimedAndLogs(t *testing.T) {
 		}
 	default:
 		t.Fatal("auto-post failure not logged")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stateDir := t.TempDir()
+	_, stop, err := api.ListenIn(ctx, api.NewServer(f.db, f.svc.github, f.svc.loadConfig), "", stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	client, err := api.DiscoverIn(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkJob := func(job store.Job) {
+		t.Helper()
+		if job.Status != store.JobStatusDone || job.Error != "" || job.PublishStatus != store.JobPublishFailed ||
+			!strings.Contains(job.PublishError, "500") || len(job.PublishWarnings) != 1 ||
+			!strings.Contains(job.PublishWarnings[0], "margo post "+draft.ID) {
+			t.Fatalf("status=%q error=%q publication=%+v", job.Status, job.Error, job.JobPublication)
+		}
+	}
+	job, err := client.Job(ctx, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkJob(job)
+	jobs, err := client.Jobs(ctx)
+	if err != nil || len(jobs) != 1 {
+		t.Fatalf("jobs=%+v err=%v", jobs, err)
+	}
+	checkJob(jobs[0])
+	status, err := client.Status(ctx)
+	if err != nil || status.Jobs[store.JobStatusDone] != 1 || status.Publish[store.JobPublishFailed] != 1 {
+		t.Fatalf("status=%+v err=%v", status, err)
 	}
 }
 
