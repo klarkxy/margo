@@ -30,6 +30,7 @@ type fixture struct {
 	reviewPosts   atomic.Int32
 	reviewRequest atomic.Value
 	reviewStatus  atomic.Int32
+	beforePost    atomic.Value
 	server        *httptest.Server
 }
 
@@ -65,6 +66,9 @@ func newFixture(t *testing.T, who string) *fixture {
 			fmt.Fprint(w, `{"number":1,"title":"t","state":"open","user":{"login":"me"},"html_url":"u","head":{"sha":"aaa"},"base":{"ref":"main"},"draft":false}`)
 		case "/repos/o/r/pulls/1/reviews":
 			f.reviewPosts.Add(1)
+			if before, ok := f.beforePost.Load().(func()); ok {
+				before()
+			}
 			if status := f.reviewStatus.Load(); status != 0 {
 				http.Error(w, "create review failed", int(status))
 				return
@@ -652,15 +656,42 @@ func setupAutoPostWorkerTest(t *testing.T, autoPost bool, findings []finding.Fin
 
 func TestWorkerAutoPostPublishesDraft(t *testing.T) {
 	f, jobID, draft, _ := setupAutoPostWorkerTest(t, true, []finding.Finding{autoPostTestFinding()})
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
+	defer func() {
+		unblock()
+		f.svc.wg.Wait()
+	}()
+	f.beforePost.Store(func() {
+		close(entered)
+		<-release
+	})
+	draft.ID = ""
+	f.svc.review = func(context.Context, runner.Deps, runner.PRRequest) (runner.PRResult, error) {
+		return runner.PRResult{Draft: draft}, nil
+	}
 	if err := f.svc.WorkOnce(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("auto-post did not reach GitHub")
+	}
+	job, err := f.db.GetJob(jobID)
+	if err != nil || job.Status != store.JobStatusRunning || job.DraftID == "" || job.HeadSHA != draft.HeadSHA {
+		t.Errorf("job while posting: %#v, %v", job, err)
+	}
+	if saved, err := f.db.LoadDraft(job.DraftID); err != nil || saved.Status != store.DraftOpen {
+		t.Errorf("draft while posting: %#v, %v", saved, err)
+	}
+	unblock()
 	waitFor(t, func() bool { j, _ := f.db.GetJob(jobID); return j.Status == store.JobStatusDone })
-	f.svc.wg.Wait()
 	if got := f.reviewPosts.Load(); got != 1 {
 		t.Fatalf("CreateReview calls %d", got)
 	}
-	loaded, err := f.db.LoadDraft(draft.ID)
+	loaded, err := f.db.LoadDraft(job.DraftID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -721,7 +752,6 @@ func TestWorkerAutoPostFailureLeavesDraftOpenUnclaimedAndLogs(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, func() bool { j, _ := f.db.GetJob(jobID); return j.Status == store.JobStatusDone })
-	f.svc.wg.Wait()
 	if got := f.reviewPosts.Load(); got != 1 {
 		t.Fatalf("CreateReview calls %d", got)
 	}
@@ -755,7 +785,6 @@ func TestWorkerAutoPostNothingPostableStillPosts(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, func() bool { j, _ := f.db.GetJob(jobID); return j.Status == store.JobStatusDone })
-	f.svc.wg.Wait()
 	if got := f.reviewPosts.Load(); got != 1 {
 		t.Fatalf("CreateReview calls %d", got)
 	}

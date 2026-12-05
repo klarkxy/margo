@@ -10,6 +10,8 @@ import (
 
 var ErrJobNotRunning = errors.New("job is not running")
 
+const autoPostStage = "auto-post"
+
 type JobOutcome struct {
 	Status    string
 	Error     string
@@ -18,10 +20,11 @@ type JobOutcome struct {
 	Attempts  int
 	Update    JobUpdate
 	Draft     *Draft
+	AutoPost  bool
 }
 
-// ResolveServiceJob resolves a running attempt. A persisted cancellation
-// takes precedence over the worker's proposed outcome, even on success.
+// ResolveServiceJob resolves a running attempt. Successful reviews awaiting
+// auto-post keep the job running after their drafts are committed.
 func (db *DB) ResolveServiceJob(id int64, outcome JobOutcome, debounce time.Duration) (string, error) {
 	tx, err := db.sql.Begin()
 	if err != nil {
@@ -32,7 +35,7 @@ func (db *DB) ResolveServiceJob(id int64, outcome JobOutcome, debounce time.Dura
 	if err != nil {
 		return "", err
 	}
-	if job.Kind == JobKindDirect || job.Status != JobStatusRunning {
+	if job.Kind == JobKindDirect || job.Status != JobStatusRunning || job.Stage == autoPostStage {
 		return "", fmt.Errorf("%w: service job %d (%s, %s)", ErrJobNotRunning, id, job.Kind, job.Status)
 	}
 	status, draft, err := resolveServiceJobTx(tx, job, outcome, debounce)
@@ -87,6 +90,9 @@ func resolveServiceJobTx(tx *sql.Tx, job Job, outcome JobOutcome, debounce time.
 		return JobStatusQueued, nil, err
 	}
 	draft, err := saveJobResultTx(tx, job, outcome)
+	if err == nil && outcome.AutoPost {
+		return JobStatusRunning, draft, nil
+	}
 	return outcome.Status, draft, err
 }
 
@@ -115,6 +121,9 @@ func replaceServiceJobTx(tx *sql.Tx, job Job, debounce time.Duration) error {
 }
 
 func (db *DB) ResolveDirectJob(id int64, outcome JobOutcome) error {
+	if outcome.AutoPost {
+		return fmt.Errorf("direct job %d cannot stage auto-post", id)
+	}
 	tx, err := db.sql.Begin()
 	if err != nil {
 		return err
@@ -158,5 +167,49 @@ func saveJobResultTx(tx *sql.Tx, job Job, outcome JobOutcome) (*Draft, error) {
 		}
 		saved = &draft
 	}
+	if outcome.AutoPost {
+		if saved == nil {
+			return nil, fmt.Errorf("job %d cannot stage auto-post without a draft", job.ID)
+		}
+		stage := autoPostStage
+		return saved, updateJob(tx, job.ID, JobUpdate{Stage: &stage})
+	}
 	return saved, finishJob(tx, job.ID, outcome.Status, outcome.Error)
+}
+
+func (db *DB) FinishServiceAutoPost(id int64, interrupted bool) error {
+	tx, err := db.sql.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	job, err := getJob(tx, id)
+	if err != nil {
+		return err
+	}
+	if err := finishServiceAutoPostTx(tx, job, interrupted); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func finishServiceAutoPostTx(tx *sql.Tx, job Job, interrupted bool) error {
+	if job.Kind == JobKindDirect || job.Status != JobStatusRunning || job.Stage != autoPostStage || job.DraftID == "" {
+		return fmt.Errorf("job %d is not awaiting auto-post", job.ID)
+	}
+	status, message := JobStatusDone, ""
+	if interrupted {
+		draft, err := loadDraft(tx, job.DraftID)
+		if err != nil {
+			return err
+		}
+		if draft.Posted == nil {
+			status, message = JobStatusError, "auto-post interrupted; verify the review on GitHub before posting the saved draft"
+		}
+	}
+	stage := "save"
+	if err := updateJob(tx, job.ID, JobUpdate{Stage: &stage}); err != nil {
+		return err
+	}
+	return finishJob(tx, job.ID, status, message)
 }
