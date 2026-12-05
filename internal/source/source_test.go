@@ -5,10 +5,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -66,6 +68,75 @@ func TestPrepareWorktreeIncludesTrackedAndUntrackedChanges(t *testing.T) {
 	}
 	if len(input.Rules) != 1 || input.Rules[0].Path != "AGENTS.md" {
 		t.Fatalf("rules not loaded from base: %#v", input.Rules)
+	}
+}
+
+func TestPrepareWorktreeExcludesSensitiveChanges(t *testing.T) {
+	dir := initRepo(t)
+	writeFile(t, dir, ".env", "SYNTHETIC_MODIFIED_BASE\n")
+	writeFile(t, dir, "cfg/.npmrc", "SYNTHETIC_DELETED\n")
+	writeFile(t, dir, "old space.KEY", "SYNTHETIC_RENAMED_FROM\n")
+	writeFile(t, dir, "before.txt", "SYNTHETIC_RENAMED_TO\n")
+	writeFile(t, dir, ".env.rules/AGENTS.md", "SYNTHETIC_REPOSITORY_RULES\n")
+	runGit(t, dir, "add", "-f", ".")
+	runGit(t, dir, "commit", "-m", "initial")
+	writeFile(t, dir, ".env", "SYNTHETIC_MODIFIED_HEAD\n++ b/normal.go\n")
+	if err := os.Remove(filepath.Join(dir, "cfg", ".npmrc")); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, dir, "mv", "old space.KEY", "after.txt")
+	runGit(t, dir, "mv", "before.txt", "new space.PEM")
+	writeFile(t, dir, "nested/.env.local", "SYNTHETIC_UNTRACKED\n")
+	writeFile(t, dir, "nested/normal.go", "package normal\n")
+
+	input, cleanup, err := Prepare(context.Background(), Options{RepoDir: filepath.Join(dir, "nested")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	if len(input.Rules) != 0 {
+		t.Fatalf("sensitive repository rules retained: %#v", input.Rules)
+	}
+	want := map[string]diff.Status{
+		".env": diff.StatusModified, "cfg/.npmrc": diff.StatusDeleted, "after.txt": diff.StatusRenamed,
+		"new space.PEM": diff.StatusRenamed, "nested/.env.local": diff.StatusAdded,
+	}
+	for _, f := range input.Diff.Excluded() {
+		if f.ExcludedReason != "sensitive path" || len(f.Hunks) != 0 || f.ChangedLines() != 0 || f.Status != want[f.Path] {
+			t.Fatalf("unexpected exclusion: %+v", f)
+		}
+		delete(want, f.Path)
+	}
+	if len(want) != 0 {
+		t.Fatalf("missing exclusions: %v", want)
+	}
+	reviewed := input.Diff.Reviewed()
+	if len(reviewed) != 1 || reviewed[0].Path != "nested/normal.go" || !strings.Contains(diff.Numbered(reviewed), "package normal") {
+		t.Fatalf("normal file not reviewed: %s", diff.Numbered(reviewed))
+	}
+}
+
+func TestPrepareWorktreeDoesNotReadUntrackedSymlinks(t *testing.T) {
+	dir, outside := initRepo(t), t.TempDir()
+	writeFile(t, outside, "outside.txt", "SYNTHETIC_OUTSIDE\n")
+	writeFile(t, dir, ".env", "SYNTHETIC_INSIDE_SENSITIVE\n")
+	for link, target := range map[string]string{"outside-link": filepath.Join(outside, "outside.txt"), "sensitive-link": ".env"} {
+		if err := os.Symlink(target, filepath.Join(dir, link)); err != nil {
+			if runtime.GOOS == "windows" {
+				t.Skipf("cannot create symlink: %v", err)
+			}
+			t.Fatal(err)
+		}
+	}
+	writeFile(t, dir, "normal.go", "package normal\n")
+	input, cleanup, err := Prepare(context.Background(), Options{RepoDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	patch := diff.Numbered(input.Diff.Reviewed())
+	if len(input.Diff.Reviewed()) != 1 || !strings.Contains(patch, "package normal") || strings.Contains(patch, "SYNTHETIC_") {
+		t.Fatalf("unexpected reviewed diff:\n%s", patch)
 	}
 }
 
