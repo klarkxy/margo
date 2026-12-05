@@ -41,6 +41,23 @@ func (db *DB) BeginPublish(id, token string, drops []string) (PublishIntent, err
 	return intent, tx.Commit()
 }
 
+func (db *DB) CancelPublish(id, token, publishID string) error {
+	result, err := db.sql.Exec(`UPDATE drafts SET data = json_remove(data, '$.publish_intent')
+		WHERE id = ? AND posting_token = ? AND json_extract(data, '$.publish_intent.id') = ?
+		AND json_extract(data, '$.posted.review_id') IS NULL`, id, token, publishID)
+	if err != nil {
+		return err
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if count != 1 {
+		return fmt.Errorf("unconfirmed publish intent is not held: %s", id)
+	}
+	return nil
+}
+
 func claimedDraftTx(tx *sql.Tx, id, token string) (Draft, error) {
 	var raw string
 	err := tx.QueryRow(`SELECT data FROM drafts WHERE id = ? AND posting_token = ?`, id, token).Scan(&raw)

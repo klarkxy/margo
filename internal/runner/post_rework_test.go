@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"net/http"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -138,6 +139,36 @@ func TestPostLostResponseReconcilesOnlyAfterRemoteMatch(t *testing.T) {
 	}
 	if gets, posts := ts.counts(); gets != 1 || posts != 1 {
 		t.Fatalf("got %d PR lookups and %d review submissions", gets, posts)
+	}
+}
+
+func TestPostDefinitiveRejectionAllowsFreshSubmission(t *testing.T) {
+	for _, status := range []int{http.StatusForbidden, http.StatusUnprocessableEntity} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			ts := newPostTestServer(t, strings.Repeat("a", 40), "open")
+			ts.rejectReviewStatus = status
+			db := openPostTestDB(t)
+			draft := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
+			deps := postDeps(db, ts)
+			_, err := Post(context.Background(), deps, draft.ID, nil, confirmYes)
+			if err == nil || errors.Is(err, store.ErrPublishPending) {
+				t.Fatalf("definitive rejection should not be ambiguous: %v", err)
+			}
+			loaded, err := db.LoadDraft(draft.ID)
+			if err != nil || loaded.PublishIntent != nil || loaded.Posted != nil || loaded.Status != store.DraftOpen {
+				t.Fatalf("rejected draft: %#v, %v", loaded, err)
+			}
+			ts.mu.Lock()
+			ts.rejectReviewStatus = 0
+			ts.mu.Unlock()
+			result, err := Post(context.Background(), deps, draft.ID, nil, confirmYes)
+			if err != nil || result.ReviewID != 123 {
+				t.Fatalf("fresh submission result %#v, %v", result, err)
+			}
+			if _, posts := ts.counts(); posts != 2 {
+				t.Fatalf("posts %d", posts)
+			}
+		})
 	}
 }
 

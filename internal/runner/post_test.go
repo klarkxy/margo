@@ -24,6 +24,7 @@ type postTestServer struct {
 	posts               int
 	payload             []byte
 	loseReviewResponse  bool
+	rejectReviewStatus  int
 	hideSubmittedReview bool
 	reviewLookups       int
 	replyBody           string
@@ -73,9 +74,16 @@ func newPostTestServer(t *testing.T, headSHA, state string) *postTestServer {
 			_, _ = payload.ReadFrom(r.Body)
 			ts.mu.Lock()
 			ts.posts++
-			ts.payload = append([]byte(nil), payload.Bytes()...)
+			rejected := ts.rejectReviewStatus
+			if rejected == 0 {
+				ts.payload = append([]byte(nil), payload.Bytes()...)
+			}
 			lost := ts.loseReviewResponse
 			ts.mu.Unlock()
+			if rejected != 0 {
+				http.Error(w, "review rejected", rejected)
+				return
+			}
 			if lost {
 				panic(http.ErrAbortHandler)
 			}

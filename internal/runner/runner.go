@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"sort"
 	"strings"
 	"sync"
@@ -523,6 +524,20 @@ func reconciliationError(id string, err error) error {
 	return fmt.Errorf("%w: %s; run margo post %s --yes to reconcile without reposting: %w", store.ErrPublishPending, id, id, err)
 }
 
+func definitivelyRejectedReview(err error) bool {
+	var apiErr *gh.APIError
+	if !errors.As(err, &apiErr) || apiErr.Method != http.MethodPost {
+		return false
+	}
+	switch apiErr.Status {
+	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound,
+		http.StatusMethodNotAllowed, http.StatusUnsupportedMediaType, http.StatusUnprocessableEntity, http.StatusTooManyRequests:
+		return true
+	default:
+		return false
+	}
+}
+
 func reconcileReview(ctx context.Context, client *gh.Client, draft store.Draft) (store.PostRecord, error) {
 	if draft.Posted != nil {
 		return *draft.Posted, nil
@@ -623,6 +638,12 @@ func Post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 			CommitID: draft.HeadSHA, Body: strings.TrimSpace(body) + "\n\n" + publishMarker(intent.ID), Comments: comments,
 		})
 		if err != nil {
+			if definitivelyRejectedReview(err) {
+				if cancelErr := d.DB.CancelPublish(draftID, token, intent.ID); cancelErr != nil {
+					return PostResult{}, reconciliationError(draftID, fmt.Errorf("%w; could not clear rejected intent: %w", err, cancelErr))
+				}
+				return PostResult{}, err
+			}
 			return PostResult{}, reconciliationError(draftID, err)
 		}
 		if posted.ID <= 0 {
