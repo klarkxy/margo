@@ -68,25 +68,26 @@ func (db *DB) UpsertPRFindings(entries []PRFinding) error {
 		return err
 	}
 	defer tx.Rollback()
-	if err := upsertPRFindingsTx(tx, entries, time.Now().UnixMilli()); err != nil {
+	if err := upsertPRFindingsTx(tx, entries, time.Now().UnixMilli(), 0); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-func upsertPRFindingsTx(tx *sql.Tx, entries []PRFinding, updatedAt int64) error {
+func upsertPRFindingsTx(tx *sql.Tx, entries []PRFinding, updatedAt, reviewID int64) error {
 	for _, entry := range entries {
 		data, err := json.Marshal(entry.Finding)
 		if err != nil {
 			return err
 		}
-		_, err = tx.Exec(`INSERT INTO pr_findings(repo, number, finding_id, finding, status, comment_id, posted_draft_id, last_checked_head, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		_, err = tx.Exec(`INSERT INTO pr_findings(repo, number, finding_id, finding, status, comment_id, posted_draft_id, last_checked_head, updated_at, last_review_id)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(repo, number, finding_id) DO UPDATE SET finding=excluded.finding, status=excluded.status,
 			comment_id=excluded.comment_id,
-			posted_draft_id=excluded.posted_draft_id, last_checked_head=excluded.last_checked_head, updated_at=excluded.updated_at
-			WHERE pr_findings.updated_at <= excluded.updated_at`,
-			strings.ToLower(entry.Repo), entry.Number, entry.Finding.ID, string(data), entry.Status, entry.CommentID, entry.PostedDraftID, entry.LastCheckedHead, updatedAt)
+			posted_draft_id=excluded.posted_draft_id, last_checked_head=excluded.last_checked_head,
+			updated_at=excluded.updated_at, last_review_id=excluded.last_review_id
+			WHERE (pr_findings.updated_at, pr_findings.last_review_id) <= (excluded.updated_at, excluded.last_review_id)`,
+			strings.ToLower(entry.Repo), entry.Number, entry.Finding.ID, string(data), entry.Status, entry.CommentID, entry.PostedDraftID, entry.LastCheckedHead, updatedAt, reviewID)
 		if err != nil {
 			return err
 		}
@@ -95,14 +96,15 @@ func upsertPRFindingsTx(tx *sql.Tx, entries []PRFinding, updatedAt int64) error 
 }
 
 func (db *DB) SetPRFindingStatus(repo string, number int, findingID, status, head string) error {
-	return setPRFindingStatus(db.sql, repo, number, findingID, status, head, time.Now().UnixMilli())
+	return setPRFindingStatus(db.sql, repo, number, findingID, status, head, time.Now().UnixMilli(), 0)
 }
 
 func setPRFindingStatus(db interface {
 	Exec(string, ...any) (sql.Result, error)
-}, repo string, number int, findingID, status, head string, updatedAt int64) error {
-	_, err := db.Exec(`UPDATE pr_findings SET status = ?, last_checked_head = ?, updated_at = ?
-		WHERE repo = ? AND number = ? AND finding_id = ? AND updated_at <= ?`, status, head, updatedAt, strings.ToLower(repo), number, findingID, updatedAt)
+}, repo string, number int, findingID, status, head string, updatedAt, reviewID int64) error {
+	_, err := db.Exec(`UPDATE pr_findings SET status = ?, last_checked_head = ?, updated_at = ?, last_review_id = ?
+		WHERE repo = ? AND number = ? AND finding_id = ? AND (updated_at, last_review_id) <= (?, ?)`,
+		status, head, updatedAt, reviewID, strings.ToLower(repo), number, findingID, updatedAt, reviewID)
 	return err
 }
 
@@ -129,7 +131,8 @@ func (db *DB) LatestPostedDraft(owner, repo string, number int) (Draft, bool, er
 		if draft.Posted == nil {
 			continue
 		}
-		if !found || draft.Posted.PostedAt.After(best.Posted.PostedAt) {
+		if !found || draft.Posted.PostedAt.After(best.Posted.PostedAt) ||
+			(draft.Posted.PostedAt.Equal(best.Posted.PostedAt) && draft.Posted.ReviewID > best.Posted.ReviewID) {
 			best = draft
 			found = true
 		}

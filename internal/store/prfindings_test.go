@@ -52,7 +52,7 @@ func TestLatestPostedDraftPicksNewest(t *testing.T) {
 		if err := db.SaveDraft(&d); err != nil {
 			t.Fatal(err)
 		}
-		if err := db.MarkDraftPosted(d.ID, PostRecord{ReviewID: int64(i + 1), PostedAt: tm}); err != nil {
+		if err := db.MarkDraftPosted(d.ID, PostRecord{ReviewID: int64((i + 1) * 10), PostedAt: tm}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -60,22 +60,43 @@ func TestLatestPostedDraftPicksNewest(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("%v %v", ok, err)
 	}
-	if got.Posted.ReviewID != 2 {
+	if got.Posted.ReviewID != 20 {
 		t.Fatalf("got %#v", got.Posted)
 	}
 	if _, ok, err := db.LatestPostedDraft("o", "r", 8); err != nil || ok {
 		t.Fatalf("unexpected %v %v", ok, err)
 	}
+	d := Draft{Owner: "o", Repo: "r", Number: 7, HeadSHA: "h", CreatedAt: time.Now().Add(time.Hour)}
+	if err := db.SaveDraft(&d); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.MarkDraftPosted(d.ID, PostRecord{ReviewID: 15, PostedAt: time.Unix(200, 0)}); err != nil {
+		t.Fatal(err)
+	}
+	got, ok, err = db.LatestPostedDraft("o", "r", 7)
+	if err != nil || !ok || got.Posted.ReviewID != 20 {
+		t.Fatalf("same-time baseline review: %#v, %v, %v", got.Posted, ok, err)
+	}
 }
 
 func TestFinishOlderPublishPreservesNewerFindingState(t *testing.T) {
+	t.Run("different submission times", func(t *testing.T) {
+		testFinishOlderPublish(t, time.Unix(200, 0), time.Unix(300, 0))
+	})
+	t.Run("same submission time", func(t *testing.T) {
+		testFinishOlderPublish(t, time.Unix(200, 0), time.Unix(200, 0))
+	})
+}
+
+func testFinishOlderPublish(t *testing.T, olderAt, newerAt time.Time) {
+	t.Helper()
 	db := openPRFindingsTestDB(t)
 	type submission struct {
 		draft  Draft
 		token  string
 		record PostRecord
 	}
-	begin := func(head string, id int64, rechecks []finding.Recheck) submission {
+	begin := func(head string, id int64, postedAt time.Time, rechecks []finding.Recheck) submission {
 		t.Helper()
 		draft := Draft{Owner: "o", Repo: "r", Number: 7, HeadSHA: head, Rechecks: rechecks}
 		if err := db.SaveDraft(&draft); err != nil {
@@ -89,7 +110,7 @@ func TestFinishOlderPublishPreservesNewerFindingState(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return submission{draft, token, PostRecord{ReviewID: id, PostedAt: time.Unix(id, 0), PublishID: intent.ID}}
+		return submission{draft, token, PostRecord{ReviewID: id, PostedAt: postedAt, PublishID: intent.ID}}
 	}
 	finish := func(s submission, entries ...PRFinding) {
 		t.Helper()
@@ -101,13 +122,13 @@ func TestFinishOlderPublishPreservesNewerFindingState(t *testing.T) {
 		return PRFinding{Repo: "o/r", Number: 7, Finding: finding.Finding{ID: id},
 			Status: status, PostedDraftID: s.draft.ID, LastCheckedHead: s.draft.HeadSHA}
 	}
-	initial := begin("first", 100, nil)
+	initial := begin("first", 100, time.Unix(100, 0), nil)
 	finish(initial, entry(initial, "both", PRFindingOpen), entry(initial, "older-only", PRFindingOpen))
-	older := begin("older", 200, []finding.Recheck{
+	older := begin("older", 200, olderAt, []finding.Recheck{
 		{ID: "both", Status: PRFindingUnclear},
 		{ID: "older-only", Status: PRFindingResolved},
 	})
-	newer := begin("newer", 300, []finding.Recheck{{ID: "both", Status: PRFindingResolved}})
+	newer := begin("newer", 300, newerAt, []finding.Recheck{{ID: "both", Status: PRFindingResolved}})
 	finish(newer, entry(newer, "republished", PRFindingOpen))
 	finish(older, entry(older, "republished", PRFindingDismissed))
 	rows, err := db.PRFindings("o/r", 7)

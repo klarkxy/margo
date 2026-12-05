@@ -85,11 +85,11 @@ func (db *DB) FinishPublish(id, token string, record PostRecord, entries []PRFin
 	}
 	if draft.Posted == nil {
 		publishedAt := record.PostedAt.UnixMilli()
-		if err := upsertPRFindingsTx(tx, entries, publishedAt); err != nil {
+		if err := upsertPRFindingsTx(tx, entries, publishedAt, record.ReviewID); err != nil {
 			return err
 		}
 		for _, recheck := range draft.Rechecks {
-			if err := setPRFindingStatus(tx, draft.Owner+"/"+draft.Repo, draft.Number, recheck.ID, recheck.Status, draft.HeadSHA, publishedAt); err != nil {
+			if err := setPRFindingStatus(tx, draft.Owner+"/"+draft.Repo, draft.Number, recheck.ID, recheck.Status, draft.HeadSHA, publishedAt, record.ReviewID); err != nil {
 				return err
 			}
 		}
