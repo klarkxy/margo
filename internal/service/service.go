@@ -814,6 +814,24 @@ func (w *logLineWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+func configuredWatchRepo(cfg store.Config, name string) bool {
+	owner, _, ok := splitRepo(name)
+	if !ok {
+		return false
+	}
+	for _, repo := range cfg.Repos {
+		if repo.Watch && strings.EqualFold(repo.Name, name) {
+			return true
+		}
+	}
+	for _, watched := range watchedOwners(cfg) {
+		if strings.EqualFold(watched, owner) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Service) autoPostDraft(ctx context.Context, job store.Job, draftID string) store.JobPublication {
 	outcome := store.JobPublication{PublishStatus: store.JobPublishNone}
 	if job.Kind != store.JobKindWatch || draftID == "" {
@@ -824,17 +842,7 @@ func (s *Service) autoPostDraft(ctx context.Context, job store.Job, draftID stri
 		s.logf("auto-post %s#%d draft %s: load config: %v", job.Repo, job.Number, draftID, err)
 		return outcome
 	}
-	if !cfg.Watch.AutoPost {
-		return outcome
-	}
-	watched := false
-	for _, repo := range s.effectiveWatchRepos(cfg) {
-		if strings.EqualFold(repo.Name, job.Repo) {
-			watched = true
-			break
-		}
-	}
-	if !watched {
+	if !cfg.Watch.AutoPost || !configuredWatchRepo(cfg, job.Repo) {
 		return outcome
 	}
 	postCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)

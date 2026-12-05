@@ -778,6 +778,36 @@ func TestWorkerAutoPostSkipsRepoRemovedDuringReview(t *testing.T) {
 	}
 }
 
+func TestWorkerAutoPostsRecoveredOwnerWatchJobWhilePollingPaused(t *testing.T) {
+	f, jobID, _, _ := setupAutoPostWorkerTest(t, store.JobKindWatch, true, []finding.Finding{autoPostTestFinding()})
+	cfg := store.Config{Model: "m", Watch: store.WatchConfig{AutoPost: true, Owners: []string{" O "}}}
+	f.svc.loadConfig = func() (store.Config, error) { return cfg, nil }
+	if _, ok, err := f.db.ClaimNextJob(*f.now, true); err != nil || !ok {
+		t.Fatalf("claim watch job: ok=%t err=%v", ok, err)
+	}
+	if err := f.db.RecoverRunningServiceJobs(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.SetPaused(true); err != nil {
+		t.Fatal(err)
+	}
+	f.poll(t)
+	if got := f.count.Load(); got != 0 {
+		t.Fatalf("GitHub requests while polling paused: %d", got)
+	}
+	if err := f.svc.WorkOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { j, _ := f.db.GetJob(jobID); return j.Status == store.JobStatusDone })
+	job, err := f.db.GetJob(jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := f.reviewPosts.Load(); got != 1 || job.PublishStatus != store.JobPublishPosted {
+		t.Fatalf("CreateReview calls %d, publication: %+v", got, job.JobPublication)
+	}
+}
+
 func TestWorkerAutoPostFailureLeavesDraftOpenUnclaimedAndLogs(t *testing.T) {
 	f, jobID, draft, logs := setupAutoPostWorkerTest(t, store.JobKindWatch, true, []finding.Finding{autoPostTestFinding()})
 	f.reviewStatus.Store(http.StatusInternalServerError)
