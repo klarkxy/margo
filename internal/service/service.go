@@ -820,8 +820,8 @@ func configuredWatchRepo(cfg store.Config, name string) bool {
 		return false
 	}
 	for _, repo := range cfg.Repos {
-		if repo.Watch && strings.EqualFold(repo.Name, name) {
-			return true
+		if strings.EqualFold(repo.Name, name) {
+			return repo.Watch
 		}
 	}
 	for _, watched := range watchedOwners(cfg) {
