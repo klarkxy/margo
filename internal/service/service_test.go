@@ -681,6 +681,34 @@ func TestWorkerAutoPostSkipsRepoRemovedDuringReview(t *testing.T) {
 	}
 }
 
+func TestWorkerAutoPostRespectsExplicitRepoOptOut(t *testing.T) {
+	f, jobID, draft, _ := setupAutoPostWorkerTest(t, store.JobKindWatch, true, []finding.Finding{autoPostTestFinding()})
+	cfg := store.Config{
+		Model: "m",
+		Repos: []store.RepoConfig{{Name: "O/R", Watch: false}},
+		Watch: store.WatchConfig{AutoPost: true, Owners: []string{"o"}},
+	}
+	f.svc.loadConfig = func() (store.Config, error) { return cfg, nil }
+	if err := f.svc.WorkOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { j, _ := f.db.GetJob(jobID); return j.Status == store.JobStatusDone })
+	job, err := f.db.GetJob(jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := f.reviewPosts.Load(); got != 0 || job.PublishStatus != store.JobPublishNone {
+		t.Fatalf("CreateReview calls %d, publication: %+v", got, job.JobPublication)
+	}
+	loaded, err := f.db.LoadDraft(draft.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Status != store.DraftOpen {
+		t.Fatalf("draft status %q", loaded.Status)
+	}
+}
+
 func TestWorkerAutoPostsRecoveredOwnerWatchJobWhilePollingPaused(t *testing.T) {
 	f, jobID, _, _ := setupAutoPostWorkerTest(t, store.JobKindWatch, true, []finding.Finding{autoPostTestFinding()})
 	cfg := store.Config{Model: "m", Watch: store.WatchConfig{AutoPost: true, Owners: []string{" O "}}}
