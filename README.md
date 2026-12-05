@@ -76,6 +76,8 @@ margo serve
 margo pr owner/repo#123 --queue
 ```
 
+Any previously published `critical`/`high` finding still `open` (or `unclear`) blocks approval, even when the PR head is unchanged: `open` yields `changes-requested`, while `unclear` yields `needs-decision` unless another finding already requires changes.
+
 Exit codes: `0` success, `1` runtime failure (including unreadable or unparseable `config.json`; `margo serve` logs the error and continues with an empty config), `2` invalid arguments or config validation errors (e.g. missing model or invalid duration), `3` refused or canceled.
 
 ## Configuration

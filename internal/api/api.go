@@ -226,7 +226,12 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 			writeError(w, fmt.Errorf("%w: unknown drop ids: %s", runner.ErrUsage, strings.Join(unknown, ", ")))
 			return
 		}
-		writeJSON(w, 200, map[string]any{"draft": draft, "preview": runner.PreviewDraft(db, draft, drop)})
+		preview, err := runner.PreviewDraft(db, draft, drop)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"draft": draft, "preview": preview})
 	})
 	h.mux.HandleFunc("POST /api/drafts/{id}/post", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
