@@ -306,3 +306,77 @@ func TestConfigAndMetricsEndpoints(t *testing.T) {
 		t.Fatalf("metrics %#v", metrics)
 	}
 }
+
+func TestStatusSummaryAndETag304Invalidation(t *testing.T) {
+	f := newAPIFixture(t)
+	client, err := DiscoverIn(f.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now()
+	if err := f.db.UpsertPull(store.Pull{Repo: "o/r", Number: 1, Title: "Open Tracked", Tracked: true, State: "open", UpdatedAt: &now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.UpsertPull(store.Pull{Repo: "o/r", Number: 2, Title: "Closed Tracked", Tracked: true, State: "closed", UpdatedAt: &now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.UpsertPull(store.Pull{Repo: "o/r", Number: 3, Title: "Open Untracked", Tracked: false, State: "open", UpdatedAt: &now}); err != nil {
+		t.Fatal(err)
+	}
+
+	pulls1, err := client.Pulls(context.Background())
+	if err != nil || len(pulls1) != 1 || pulls1[0].Number != 1 {
+		t.Fatalf("pulls1 = %#v, err=%v", pulls1, err)
+	}
+	// Second call hits 304 Not Modified and returns an independent slice copy.
+	pulls2, err := client.Pulls(context.Background())
+	if err != nil || len(pulls2) != 1 || pulls2[0].Number != 1 {
+		t.Fatalf("pulls2 = %#v, err=%v", pulls2, err)
+	}
+	pulls2[0].Title = "mutated locally"
+	pulls3, err := client.Pulls(context.Background())
+	if err != nil || pulls3[0].Title != "Open Tracked" {
+		t.Fatalf("client 304 cache leaked slice mutation: %#v", pulls3)
+	}
+
+	// Mutating pulls invalidates ETag immediately.
+	if err := f.db.UpsertPull(store.Pull{Repo: "o/r", Number: 4, Title: "Second Open", Tracked: true, State: "open", UpdatedAt: &now}); err != nil {
+		t.Fatal(err)
+	}
+	pulls4, err := client.Pulls(context.Background())
+	if err != nil || len(pulls4) != 2 {
+		t.Fatalf("expected 2 open tracked pulls after upsert, got %#v (err=%v)", pulls4, err)
+	}
+
+	// Jobs & Drafts 304 + invalidation on mutation.
+	id1, err := f.db.EnqueueJob(store.JobKindWatch, "o/r", 1, "sha1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := f.db.ClaimNextJob(now, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.FinishJob(id1, store.JobStatusDone, ""); err != nil {
+		t.Fatal(err)
+	}
+	st, err := client.Status(context.Background())
+	if err != nil || st.Jobs[store.JobStatusDone] != 1 || st.Watch.Hour != 1 || st.Watch.Day != 1 {
+		t.Fatalf("unexpected status summary: %#v (err=%v)", st, err)
+	}
+	jobsA, err := client.Jobs(context.Background())
+	if err != nil || len(jobsA) != 1 {
+		t.Fatalf("jobsA = %#v (err=%v)", jobsA, err)
+	}
+	jobsB, err := client.Jobs(context.Background())
+	if err != nil || len(jobsB) != 1 {
+		t.Fatalf("jobsB = %#v (err=%v)", jobsB, err)
+	}
+	if _, err := f.db.EnqueueJob(store.JobKindQueued, "o/r", 4, "sha4", ""); err != nil {
+		t.Fatal(err)
+	}
+	jobsC, err := client.Jobs(context.Background())
+	if err != nil || len(jobsC) != 2 {
+		t.Fatalf("expected 2 jobs after enqueue, got %#v (err=%v)", jobsC, err)
+	}
+}
