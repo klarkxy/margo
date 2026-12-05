@@ -294,11 +294,11 @@ func TestStringsNotificationsAndIcon(t *testing.T) {
 	if body != "Margo が o/r#7 に 1 件のコメントを投稿しました" {
 		t.Fatalf("ja posted %q", body)
 	}
-	_, body, _ = NotificationText("en", EventDraftReady{Repo: "o/r", Number: 7, Findings: 2})
+	_, body, _ = NotificationText("en", EventDraftReady{Repo: "o/r", Number: 7, DraftID: "d", Findings: 2})
 	if body != "Margo has 2 comments on o/r#7" {
 		t.Fatalf("en %q", body)
 	}
-	_, body, _ = NotificationText("zh", EventDraftReady{Repo: "o/r", Number: 7, Findings: 0})
+	_, body, _ = NotificationText("zh", EventDraftReady{Repo: "o/r", Number: 7, DraftID: "d", Findings: 0})
 	if body != "Margo 看过 o/r#7 了，没有意见" {
 		t.Fatalf("zero %q", body)
 	}
@@ -571,5 +571,98 @@ func TestNormalizePRRefAndZeroTypingPresets(t *testing.T) {
 	}
 	if !hasCustom || !hasCSVRole("OWNER, FIRST_TIME_CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR") {
 		t.Fatalf("expected allDisplayRoles to surface custom & extended GitHub roles: %#v", roles)
+	}
+}
+
+func TestAuthorsClearedStaysEmptyAcrossFormAndResolveWatch(t *testing.T) {
+	// Unset (nil) falls back to default 3 roles.
+	unsetForm := newConfigForm(store.Config{})
+	if unsetForm.WatchAuthors != "OWNER, MEMBER, COLLABORATOR" {
+		t.Fatalf("unset WatchAuthors = %q", unsetForm.WatchAuthors)
+	}
+	// Explicitly cleared becomes non-nil empty slice and stays empty after reload & ResolveWatch.
+	unsetForm.WatchAuthors = ""
+	cfg, err := unsetForm.toConfig(store.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Watch.Authors == nil || len(cfg.Watch.Authors) != 0 {
+		t.Fatalf("cleared Authors = %#v, want non-nil empty slice", cfg.Watch.Authors)
+	}
+	reloaded := newConfigForm(cfg)
+	if reloaded.WatchAuthors != "" {
+		t.Fatalf("reloaded WatchAuthors = %q, want empty", reloaded.WatchAuthors)
+	}
+	ws, err := store.ResolveWatch(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ws.Authors) != 0 {
+		t.Fatalf("ResolveWatch cleared Authors = %#v, want empty", ws.Authors)
+	}
+}
+
+func TestNormalizePRRefRejectsSignedAndZeroNumbers(t *testing.T) {
+	for _, tc := range []struct {
+		raw, repo, want string
+	}{
+		{"42", "klarkxy/margo", "klarkxy/margo#42"},
+		{"#42", "klarkxy/margo", "klarkxy/margo#42"},
+		{"+8", "klarkxy/margo", "+8"},
+		{"-1", "klarkxy/margo", "-1"},
+		{"0", "klarkxy/margo", "0"},
+		{"https://github.com/klarkxy/margo/pull/8", "", "klarkxy/margo#8"},
+		{"https://github.com/klarkxy/margo/pull/+8", "", "https://github.com/klarkxy/margo/pull/+8"},
+		{"https://github.com/klarkxy/margo/issues/8", "", "https://github.com/klarkxy/margo/issues/8"},
+	} {
+		if got := normalizePRRef(tc.raw, tc.repo); got != tc.want {
+			t.Fatalf("normalizePRRef(%q, %q) = %q, want %q", tc.raw, tc.repo, got, tc.want)
+		}
+	}
+}
+
+func TestGroupsMarksReviewedCurrentHead(t *testing.T) {
+	fc := &fakeClient{
+		pulls: []store.Pull{
+			{Repo: "o/r", Number: 7, HeadSHA: "abc", Tracked: true, Eligible: true, State: "open"},
+			{Repo: "o/r", Number: 8, HeadSHA: "def", Tracked: true, Eligible: true, State: "open"},
+		},
+		drafts: []store.Draft{
+			{ID: "d7", Owner: "o", Repo: "r", Number: 7, HeadSHA: "abc", Status: store.DraftPosted},
+		},
+	}
+	m := NewModel(fc)
+	m.Refresh(context.Background())
+	groups := m.Groups()
+	if len(groups) != 1 || len(groups[0].Items) != 2 {
+		t.Fatalf("groups = %#v", groups)
+	}
+	seen := map[int]bool{}
+	for _, it := range groups[0].Items {
+		seen[it.Number] = it.ReviewedCurrentHead
+	}
+	if !seen[7] || seen[8] {
+		t.Fatalf("ReviewedCurrentHead map = %#v, want 7:true 8:false", seen)
+	}
+}
+
+func TestAutoSaveFormKeepsDirtyOnFailureAndSkipsIncompleteWatch(t *testing.T) {
+	fc := &fakeClient{}
+	m := NewModel(fc)
+	m.cfgFormInit = true
+	m.cfgForm = newConfigForm(store.Config{Model: "old"})
+	m.cfgForm.Repos = []store.RepoConfig{{Name: "o/r", Path: "/", Watch: true}}
+	m.editingRepoPaths["o/r"] = true
+	m.autoSaveForm()
+	if !m.cfgDirty {
+		t.Fatal("expected cfgDirty to remain true while repo path is being edited")
+	}
+	if !m.hasIncompleteWatchedRepo() {
+		t.Fatal("expected incomplete watched repo to be detected")
+	}
+	delete(m.editingRepoPaths, "o/r")
+	m.cfgForm.Repos[0].Path = "/tmp/repo"
+	if m.hasIncompleteWatchedRepo() {
+		t.Fatal("expected completed watched repo to pass guard")
 	}
 }
