@@ -67,3 +67,60 @@ func TestLatestPostedDraftPicksNewest(t *testing.T) {
 		t.Fatalf("unexpected %v %v", ok, err)
 	}
 }
+
+func TestFinishOlderPublishPreservesNewerFindingState(t *testing.T) {
+	db := openPRFindingsTestDB(t)
+	type submission struct {
+		draft  Draft
+		token  string
+		record PostRecord
+	}
+	begin := func(head string, id int64, rechecks []finding.Recheck) submission {
+		t.Helper()
+		draft := Draft{Owner: "o", Repo: "r", Number: 7, HeadSHA: head, Rechecks: rechecks}
+		if err := db.SaveDraft(&draft); err != nil {
+			t.Fatal(err)
+		}
+		_, token, err := db.ClaimDraft(draft.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		intent, err := db.BeginPublish(draft.ID, token, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return submission{draft, token, PostRecord{ReviewID: id, PostedAt: time.Unix(id, 0), PublishID: intent.ID}}
+	}
+	finish := func(s submission, entries ...PRFinding) {
+		t.Helper()
+		if err := db.FinishPublish(s.draft.ID, s.token, s.record, entries, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	entry := func(s submission, id, status string) PRFinding {
+		return PRFinding{Repo: "o/r", Number: 7, Finding: finding.Finding{ID: id},
+			Status: status, PostedDraftID: s.draft.ID, LastCheckedHead: s.draft.HeadSHA}
+	}
+	initial := begin("first", 100, nil)
+	finish(initial, entry(initial, "both", PRFindingOpen), entry(initial, "older-only", PRFindingOpen))
+	older := begin("older", 200, []finding.Recheck{
+		{ID: "both", Status: PRFindingUnclear},
+		{ID: "older-only", Status: PRFindingResolved},
+	})
+	newer := begin("newer", 300, []finding.Recheck{{ID: "both", Status: PRFindingResolved}})
+	finish(newer, entry(newer, "republished", PRFindingOpen))
+	finish(older, entry(older, "republished", PRFindingDismissed))
+	rows, err := db.PRFindings("o/r", 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 3 || rows[0].Status != PRFindingResolved || rows[0].LastCheckedHead != "newer" ||
+		rows[1].Status != PRFindingResolved || rows[1].LastCheckedHead != "older" ||
+		rows[2].Status != PRFindingOpen || rows[2].PostedDraftID != newer.draft.ID {
+		t.Fatalf("unexpected finding state after out-of-order publish: %#v", rows)
+	}
+	draft, err := db.LoadDraft(older.draft.ID)
+	if err != nil || draft.Posted == nil || draft.Posted.ReviewID != older.record.ReviewID {
+		t.Fatalf("older receipt was not recorded: %#v, %v", draft.Posted, err)
+	}
+}

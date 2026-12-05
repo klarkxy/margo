@@ -68,14 +68,13 @@ func (db *DB) UpsertPRFindings(entries []PRFinding) error {
 		return err
 	}
 	defer tx.Rollback()
-	if err := upsertPRFindingsTx(tx, entries); err != nil {
+	if err := upsertPRFindingsTx(tx, entries, time.Now().UnixMilli()); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-func upsertPRFindingsTx(tx *sql.Tx, entries []PRFinding) error {
-	now := time.Now().UnixMilli()
+func upsertPRFindingsTx(tx *sql.Tx, entries []PRFinding, updatedAt int64) error {
 	for _, entry := range entries {
 		data, err := json.Marshal(entry.Finding)
 		if err != nil {
@@ -85,8 +84,9 @@ func upsertPRFindingsTx(tx *sql.Tx, entries []PRFinding) error {
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(repo, number, finding_id) DO UPDATE SET finding=excluded.finding, status=excluded.status,
 			comment_id=excluded.comment_id,
-			posted_draft_id=excluded.posted_draft_id, last_checked_head=excluded.last_checked_head, updated_at=excluded.updated_at`,
-			strings.ToLower(entry.Repo), entry.Number, entry.Finding.ID, string(data), entry.Status, entry.CommentID, entry.PostedDraftID, entry.LastCheckedHead, now)
+			posted_draft_id=excluded.posted_draft_id, last_checked_head=excluded.last_checked_head, updated_at=excluded.updated_at
+			WHERE pr_findings.updated_at <= excluded.updated_at`,
+			strings.ToLower(entry.Repo), entry.Number, entry.Finding.ID, string(data), entry.Status, entry.CommentID, entry.PostedDraftID, entry.LastCheckedHead, updatedAt)
 		if err != nil {
 			return err
 		}
@@ -95,13 +95,14 @@ func upsertPRFindingsTx(tx *sql.Tx, entries []PRFinding) error {
 }
 
 func (db *DB) SetPRFindingStatus(repo string, number int, findingID, status, head string) error {
-	return setPRFindingStatus(db.sql, repo, number, findingID, status, head)
+	return setPRFindingStatus(db.sql, repo, number, findingID, status, head, time.Now().UnixMilli())
 }
 
 func setPRFindingStatus(db interface {
 	Exec(string, ...any) (sql.Result, error)
-}, repo string, number int, findingID, status, head string) error {
-	_, err := db.Exec(`UPDATE pr_findings SET status = ?, last_checked_head = ?, updated_at = ? WHERE repo = ? AND number = ? AND finding_id = ?`, status, head, time.Now().UnixMilli(), strings.ToLower(repo), number, findingID)
+}, repo string, number int, findingID, status, head string, updatedAt int64) error {
+	_, err := db.Exec(`UPDATE pr_findings SET status = ?, last_checked_head = ?, updated_at = ?
+		WHERE repo = ? AND number = ? AND finding_id = ? AND updated_at <= ?`, status, head, updatedAt, strings.ToLower(repo), number, findingID, updatedAt)
 	return err
 }
 

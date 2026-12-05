@@ -84,11 +84,12 @@ func (db *DB) FinishPublish(id, token string, record PostRecord, entries []PRFin
 		return fmt.Errorf("publish intent does not match receipt: %s", id)
 	}
 	if draft.Posted == nil {
-		if err := upsertPRFindingsTx(tx, entries); err != nil {
+		publishedAt := record.PostedAt.UnixMilli()
+		if err := upsertPRFindingsTx(tx, entries, publishedAt); err != nil {
 			return err
 		}
 		for _, recheck := range draft.Rechecks {
-			if err := setPRFindingStatus(tx, draft.Owner+"/"+draft.Repo, draft.Number, recheck.ID, recheck.Status, draft.HeadSHA); err != nil {
+			if err := setPRFindingStatus(tx, draft.Owner+"/"+draft.Repo, draft.Number, recheck.ID, recheck.Status, draft.HeadSHA, publishedAt); err != nil {
 				return err
 			}
 		}
