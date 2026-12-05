@@ -19,6 +19,7 @@ import (
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/gitx"
+	"github.com/klarkxy/margo/internal/repopath"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -160,9 +161,11 @@ func Prepare(ctx context.Context, opts Options) (*ReviewInput, func(), error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	if _, err := gitRun(ctx, abs, "rev-parse", "--is-inside-work-tree"); err != nil {
+	top, err := gitRun(ctx, abs, "rev-parse", "--show-toplevel")
+	if err != nil {
 		return nil, nil, err
 	}
+	abs = filepath.Clean(strings.TrimSuffix(top, "\n"))
 	if opts.Base != "" || opts.Head != "" {
 		return prepareRange(ctx, abs, opts)
 	}
@@ -174,11 +177,7 @@ func prepareWorktree(ctx context.Context, dir string) (*ReviewInput, func(), err
 	if head, ok := headCommit(ctx, dir); ok {
 		base = head
 	}
-	out, err := gitRun(ctx, dir, "diff", "--no-color", "--no-ext-diff", "--find-renames", "-U3", base)
-	if err != nil {
-		return nil, nil, err
-	}
-	set, err := diff.Parse([]byte(out))
+	set, err := readDiff(ctx, dir, base)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -345,12 +344,7 @@ func PreparePR(ctx context.Context, opts PROptions) (*ReviewInput, func(), error
 		input.FullReason = reason
 		return input, cleanup, nil
 	}
-	out, err := gitRun(ctx, abs, "diff", "--no-color", "--no-ext-diff", "--find-renames", "-U3", opts.Since, opts.HeadSHA)
-	if err != nil {
-		cleanup()
-		return nil, nil, err
-	}
-	set, err := diff.Parse([]byte(out))
+	set, err := readDiff(ctx, abs, opts.Since, opts.HeadSHA)
 	if err != nil {
 		cleanup()
 		return nil, nil, err
@@ -451,12 +445,7 @@ func prepareCommittedRange(ctx context.Context, dir, baseSHA, headSHA string, mo
 		_, _ = gitRun(pruneCtx, dir, "worktree", "prune")
 		cancelPrune()
 	}
-	out, err := gitRun(ctx, dir, "diff", "--no-color", "--no-ext-diff", "--find-renames", "-U3", mergeBase, headSHA)
-	if err != nil {
-		cleanup()
-		return nil, nil, err
-	}
-	set, err := diff.Parse([]byte(out))
+	set, err := readDiff(ctx, dir, mergeBase, headSHA)
 	if err != nil {
 		cleanup()
 		return nil, nil, err
@@ -493,6 +482,62 @@ func cleanStaleWorktrees(dir string, age time.Duration) {
 	}
 }
 
+func readDiff(ctx context.Context, dir string, revisions ...string) (*diff.Set, error) {
+	args := []string{"diff", "--patch-with-raw", "-z", "--no-color", "--no-ext-diff", "--no-textconv",
+		"--find-renames", "--no-relative", "--src-prefix=a/", "--dst-prefix=b/", "--line-prefix=", "--submodule=short", "-U3"}
+	out, err := gitRun(ctx, dir, append(args, revisions...)...)
+	if err != nil {
+		return nil, err
+	}
+	if out == "" {
+		return &diff.Set{}, nil
+	}
+	// Raw names are NUL-delimited and unaffected by patch quoting or hunk text.
+	raw, patch, found := strings.Cut(out, "\x00\x00")
+	if !found {
+		return nil, fmt.Errorf("missing raw path records in Git diff")
+	}
+	set, err := diff.Parse([]byte(patch))
+	if err != nil {
+		return nil, err
+	}
+	fields := strings.Split(raw, "\x00")
+	n := 0
+	for len(fields) >= 2 && strings.HasPrefix(fields[0], ":") {
+		header := fields[0]
+		status := header[strings.LastIndexByte(header, ' ')+1:]
+		path, oldPath := fields[1], ""
+		fields = fields[2:]
+		count := 1
+		switch {
+		case strings.HasPrefix(status, "R") || strings.HasPrefix(status, "C"):
+			if len(fields) == 0 {
+				return nil, fmt.Errorf("missing destination path in Git diff")
+			}
+			oldPath, path, fields = path, fields[0], fields[1:]
+		case status == "T":
+			// Git emits a deletion and an addition for a type change.
+			count = 2
+		}
+		if n+count > len(set.Files) {
+			return nil, fmt.Errorf("raw path records do not match Git diff")
+		}
+		for _, f := range set.Files[n : n+count] {
+			f.Path, f.OldPath = path, oldPath
+			if repopath.Denied(path) || repopath.Denied(oldPath) {
+				*f = diff.File{Path: path, Status: f.Status, ExcludedReason: "sensitive path"}
+			}
+		}
+		n += count
+	}
+	if len(fields) != 0 || n != len(set.Files) {
+		return nil, fmt.Errorf("raw path records do not match Git diff")
+	}
+	return set, nil
+}
+
+const maxUntrackedBytes = 1024 * 1024
+
 func addUntracked(ctx context.Context, dir string, set *diff.Set) error {
 	out, err := gitRun(ctx, dir, "ls-files", "--others", "--exclude-standard", "-z")
 	if err != nil {
@@ -501,26 +546,81 @@ func addUntracked(ctx context.Context, dir string, set *diff.Set) error {
 	if out == "" {
 		return nil
 	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
 	for _, p := range strings.Split(strings.TrimSuffix(out, "\x00"), "\x00") {
-		if p == "" {
-			continue
+		if f := untrackedFile(root, p); f != nil {
+			set.Files = append(set.Files, f)
 		}
-		fullPath := filepath.Join(dir, filepath.FromSlash(p))
-		info, err := os.Stat(fullPath)
-		if err != nil || !info.Mode().IsRegular() {
-			continue
-		}
-		if info.Size() > 1024*1024 {
-			set.Files = append(set.Files, &diff.File{Path: p, Status: diff.StatusAdded, ExcludedReason: "size limit"})
-			continue
-		}
-		data, err := os.ReadFile(fullPath)
-		if err != nil {
-			continue
-		}
-		set.Files = append(set.Files, diff.NewAddedFile(p, data))
 	}
 	return nil
+}
+
+func untrackedFile(root *os.Root, path string) *diff.File {
+	if path == "" {
+		return nil
+	}
+	excluded := &diff.File{Path: path, Status: diff.StatusAdded}
+	if repopath.Denied(path) {
+		excluded.ExcludedReason = "sensitive path"
+		return excluded
+	}
+	rootDir := root
+	defer func() {
+		if rootDir != root {
+			rootDir.Close()
+		}
+	}()
+	parts := strings.Split(path, "/")
+	for _, part := range parts[:len(parts)-1] {
+		before, err := rootDir.Lstat(part)
+		if err != nil || !before.IsDir() {
+			return nil
+		}
+		next, err := rootDir.OpenRoot(part)
+		if err != nil {
+			return nil
+		}
+		info, err := next.Stat(".")
+		if err != nil || !os.SameFile(before, info) {
+			next.Close()
+			return nil
+		}
+		if rootDir != root {
+			rootDir.Close()
+		}
+		rootDir = next
+	}
+	name := parts[len(parts)-1]
+	before, err := rootDir.Lstat(name)
+	if err != nil || !before.Mode().IsRegular() {
+		return nil
+	}
+	if before.Size() > maxUntrackedBytes {
+		excluded.ExcludedReason = "size limit"
+		return excluded
+	}
+	f, err := rootDir.Open(name)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || !os.SameFile(before, info) {
+		return nil
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxUntrackedBytes+1))
+	if err != nil {
+		return nil
+	}
+	if len(data) > maxUntrackedBytes {
+		excluded.ExcludedReason = "size limit"
+		return excluded
+	}
+	return diff.NewAddedFile(path, data)
 }
 
 var lockfiles = map[string]bool{
@@ -545,6 +645,8 @@ func applyExclusions(ctx context.Context, dir string, set *diff.Set) error {
 	total := 0
 	for _, f := range set.Files {
 		switch {
+		case f.ExcludedReason != "":
+			continue
 		case f.Binary:
 			f.ExcludedReason = "binary"
 		case generated[f.Path] || f.Generated:
@@ -600,13 +702,15 @@ func loadRules(ctx context.Context, dir, base string) ([]RuleFile, error) {
 	if base == "" || base == emptyTree {
 		return nil, nil
 	}
-	out, err := gitRun(ctx, dir, "ls-tree", "-r", "--name-only", base)
+	out, err := gitRun(ctx, dir, "ls-tree", "-r", "-z", "--name-only", base)
 	if err != nil {
 		return nil, err
 	}
 	var paths []string
-	for _, p := range strings.Split(out, "\n") {
-		p = strings.TrimSpace(p)
+	for _, p := range strings.Split(out, "\x00") {
+		if repopath.Denied(p) || strings.ContainsAny(p, "\r\n") {
+			continue
+		}
 		name := filepath.Base(filepath.FromSlash(p))
 		if name == "REVIEW.md" || name == "AGENTS.md" || name == "CLAUDE.md" {
 			paths = append(paths, p)
