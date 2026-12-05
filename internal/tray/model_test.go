@@ -381,6 +381,9 @@ func TestViewFourStagePagesSubpagesAndThemes(t *testing.T) {
 		jobs: []store.Job{
 			{ID: 10, Repo: "o/r", Number: 7, Kind: "review", Status: store.JobStatusRunning, Stage: "survey", StartedAt: &now},
 			{ID: 11, Repo: "o/r", Number: 8, Kind: "review", Status: store.JobStatusError, Error: "rate limit exceeded", StartedAt: &now},
+			{ID: 12, Repo: "o/r", Number: 7, Kind: store.JobKindWatch, Status: store.JobStatusDone, JobPublication: store.JobPublication{
+				PublishStatus: store.JobPublishFailed, PublishError: "GitHub returned 500", PublishWarnings: []string{"Retry with: margo post d1"},
+			}},
 		},
 		pulls: []store.Pull{
 			{Repo: "o/r", Number: 7, Title: "Refactor tray UI", Author: "alice", HTMLURL: "https://github.com/o/r/pull/7", Tracked: true, State: "open", Eligible: true},

@@ -107,7 +107,7 @@ Store settings in `os.UserConfigDir()/margo/config.json`. For explicitly configu
 
 - **Precedence**: `model` uses `--model` > `repos[]` > `people[]` (`margo pr` only) > top-level; `effort` uses `--effort` > `repos[]` > `people[]` (`margo pr` only) > `models[<id>]` > top-level; `idle_timeout` uses `models[<id>]` > top-level > default `2m`; `timeout` uses `--timeout` > top-level (empty means no limit).
 - **GitHub auth**: When `github.user` is unset, checks `GH_TOKEN`, `GITHUB_TOKEN`, then `gh auth token`; when `github.user` is set, uses only `gh auth token --hostname github.com --user <user>` (ignoring environment tokens). Tokens are never written to prompts, drafts, logs, or `.git/config`.
-- **Optional automation**: Configure `watch.owners`, `watch.auto_post`, and `labels` for background service polling and PR labeling.
+- **Optional automation**: Configure `watch.owners`, `watch.auto_post`, and `labels` for background service polling and PR labeling. Auto-post applies only to watch jobs for watched repositories (configured with `repos[].watch` or discovered through `watch.owners`); manual reviews, including `--queue`, only create drafts.
 
 ## Development & Testing
 

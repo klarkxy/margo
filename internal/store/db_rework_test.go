@@ -376,6 +376,9 @@ func TestOpenUpgradesV3DatabaseToV4(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if _, err := tx.Exec(`INSERT INTO jobs(id, kind, repo, number, status, created_at) VALUES (1, ?, 'o/r', 1, ?, 0)`, JobKindQueued, JobStatusDone); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := tx.Exec(`INSERT INTO schema_version(version) VALUES (3)`); err != nil {
 		t.Fatal(err)
 	}
@@ -400,5 +403,9 @@ func TestOpenUpgradesV3DatabaseToV4(t *testing.T) {
 	var table string
 	if err := db.sql.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name='pr_findings'`).Scan(&table); err != nil || table != "pr_findings" {
 		t.Fatalf("pr_findings missing: %q %v", table, err)
+	}
+	job, err := db.GetJob(1)
+	if err != nil || job.Status != JobStatusDone || job.PublishStatus != JobPublishNone {
+		t.Fatalf("legacy job=%+v err=%v", job, err)
 	}
 }

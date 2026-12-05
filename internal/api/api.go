@@ -87,10 +87,12 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 	h.mux.HandleFunc("GET /api/status", func(w http.ResponseWriter, r *http.Request) {
 		jobs, _ := db.ListJobs(0)
 		counts := map[string]int{}
+		publishCounts := map[string]int{}
 		watchHour, watchDay := 0, 0
 		now := time.Now()
 		for _, job := range jobs {
 			counts[job.Status]++
+			publishCounts[job.PublishStatus]++
 			if job.Kind == store.JobKindWatch && job.StartedAt != nil {
 				if job.StartedAt.After(now.Add(-time.Hour)) {
 					watchHour++
@@ -112,7 +114,7 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 				}
 			}
 		}
-		status := Status{Version: llm.Version, SchemaVersion: store.SchemaVersion, Paused: db.Paused(), Language: language, Jobs: counts}
+		status := Status{Version: llm.Version, SchemaVersion: store.SchemaVersion, Paused: db.Paused(), Language: language, Jobs: counts, Publish: publishCounts}
 		status.Watch.Hour = watchHour
 		status.Watch.HourLimit = settings.PerHour
 		status.Watch.Day = watchDay
@@ -440,6 +442,7 @@ type Status struct {
 	Paused        bool           `json:"paused"`
 	Language      string         `json:"language"`
 	Jobs          map[string]int `json:"jobs"`
+	Publish       map[string]int `json:"publish"`
 	Watch         struct {
 		Hour      int `json:"hour"`
 		HourLimit int `json:"hour_limit"`

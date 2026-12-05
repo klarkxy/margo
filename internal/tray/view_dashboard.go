@@ -250,6 +250,7 @@ func (m *Model) queueJobCard(c *ui.Context, job store.Job, canInspect bool) {
 			if job.Error != "" {
 				ui.Text(c, firstLine(job.Error)).FontSize(11.5).Bold().TextColor(dohnaCoral)
 			}
+			m.jobPublication(c, job)
 		})
 }
 

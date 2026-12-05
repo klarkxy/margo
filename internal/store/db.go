@@ -15,7 +15,7 @@ import (
 	sqlite3 "modernc.org/sqlite/lib"
 )
 
-const SchemaVersion = 5
+const SchemaVersion = 6
 
 var ErrSchemaTooNew = errors.New("database schema is too new")
 
@@ -88,6 +88,7 @@ var migrations = []func(*sql.Tx) error{
 	migrateV3,
 	migrateV4,
 	migrateV5,
+	migrateV6,
 }
 
 func schemaVersionTx(tx *sql.Tx) (int, error) {
@@ -282,6 +283,20 @@ func migrateV5(tx *sql.Tx) error {
 	statements := []string{
 		`CREATE INDEX IF NOT EXISTS drafts_lookup_status ON drafts(owner, repo, number, status, created_at DESC)`,
 		`CREATE INDEX IF NOT EXISTS jobs_repo_number_head_status ON jobs(repo, number, head_sha, status)`,
+	}
+	for _, stmt := range statements {
+		if _, err := tx.Exec(stmt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func migrateV6(tx *sql.Tx) error {
+	statements := []string{
+		`ALTER TABLE jobs ADD COLUMN publish_status TEXT NOT NULL DEFAULT 'none'`,
+		`ALTER TABLE jobs ADD COLUMN publish_error TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE jobs ADD COLUMN publish_warnings TEXT NOT NULL DEFAULT '[]'`,
 	}
 	for _, stmt := range statements {
 		if _, err := tx.Exec(stmt); err != nil {

@@ -2,6 +2,7 @@ package store
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -23,6 +24,18 @@ const (
 	JobKindQueued = "queued"
 	JobKindWatch  = "watch"
 )
+
+const (
+	JobPublishNone   = "none"
+	JobPublishPosted = "posted"
+	JobPublishFailed = "failed"
+)
+
+type JobPublication struct {
+	PublishStatus   string   `json:"publish_status"`
+	PublishError    string   `json:"publish_error,omitempty"`
+	PublishWarnings []string `json:"publish_warnings,omitempty"`
+}
 
 type Job struct {
 	ID              int64      `json:"id"`
@@ -46,6 +59,7 @@ type Job struct {
 	StartedAt       *time.Time `json:"started_at,omitempty"`
 	FinishedAt      *time.Time `json:"finished_at,omitempty"`
 	Request         string     `json:"request,omitempty"`
+	JobPublication
 }
 
 type JobUpdate struct {
@@ -81,7 +95,7 @@ const (
 	CancelRestart = 2
 )
 
-const jobColumns = `id, kind, repo, number, head_sha, status, stage, attempts, not_before, cancel_requested, pid, heartbeat_at, model, model_source, error, draft_id, log_dir, created_at, started_at, finished_at, request`
+const jobColumns = `id, kind, repo, number, head_sha, status, stage, attempts, not_before, cancel_requested, pid, heartbeat_at, model, model_source, error, draft_id, log_dir, created_at, started_at, finished_at, request, publish_status, publish_error, publish_warnings`
 
 func scanJob(row interface{ Scan(dest ...any) error }) (Job, error) {
 	var job Job
@@ -90,9 +104,13 @@ func scanJob(row interface{ Scan(dest ...any) error }) (Job, error) {
 	var cancelRequested, pid sql.NullInt64
 	var createdAt int64
 	var request sql.NullString
-	err := row.Scan(&job.ID, &job.Kind, &job.Repo, &job.Number, &headSHA, &job.Status, &stage, &job.Attempts, &notBefore, &cancelRequested, &pid, &heartbeatAt, &model, &modelSource, &errText, &draftID, &logDir, &createdAt, &startedAt, &finishedAt, &request)
+	var publishWarnings string
+	err := row.Scan(&job.ID, &job.Kind, &job.Repo, &job.Number, &headSHA, &job.Status, &stage, &job.Attempts, &notBefore, &cancelRequested, &pid, &heartbeatAt, &model, &modelSource, &errText, &draftID, &logDir, &createdAt, &startedAt, &finishedAt, &request, &job.PublishStatus, &job.PublishError, &publishWarnings)
 	if err != nil {
 		return Job{}, err
+	}
+	if err := json.Unmarshal([]byte(publishWarnings), &job.PublishWarnings); err != nil {
+		return Job{}, fmt.Errorf("decode job publish warnings: %w", err)
 	}
 	job.HeadSHA = nullStringValue(headSHA)
 	job.Stage = nullStringValue(stage)
@@ -201,7 +219,20 @@ func (db *DB) HeartbeatJob(id int64) error {
 }
 
 func (db *DB) FinishJob(id int64, status, errText string) error {
-	result, err := db.sql.Exec(`UPDATE jobs SET status = ?, error = ?, finished_at = ? WHERE id = ?`, status, errText, time.Now().UnixMilli(), id)
+	return db.finishJob(id, status, errText, JobPublication{PublishStatus: JobPublishNone})
+}
+
+func (db *DB) FinishJobWithPublish(id int64, publication JobPublication) error {
+	return db.finishJob(id, JobStatusDone, "", publication)
+}
+
+func (db *DB) finishJob(id int64, status, errText string, publication JobPublication) error {
+	warnings, err := json.Marshal(publication.PublishWarnings)
+	if err != nil {
+		return err
+	}
+	result, err := db.sql.Exec(`UPDATE jobs SET status = ?, error = ?, finished_at = ?, publish_status = ?, publish_error = ?, publish_warnings = ? WHERE id = ?`,
+		status, errText, time.Now().UnixMilli(), publication.PublishStatus, publication.PublishError, string(warnings), id)
 	if err != nil {
 		return err
 	}

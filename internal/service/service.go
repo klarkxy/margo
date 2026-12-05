@@ -808,6 +808,43 @@ func (w *logLineWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+func (s *Service) autoPostDraft(ctx context.Context, job store.Job, draftID string) store.JobPublication {
+	outcome := store.JobPublication{PublishStatus: store.JobPublishNone}
+	if job.Kind != store.JobKindWatch || draftID == "" {
+		return outcome
+	}
+	cfg, err := s.loadConfig()
+	if err != nil {
+		s.logf("auto-post %s#%d draft %s: load config: %v", job.Repo, job.Number, draftID, err)
+		return outcome
+	}
+	if !cfg.Watch.AutoPost {
+		return outcome
+	}
+	watched := false
+	for _, repo := range s.effectiveWatchRepos(cfg) {
+		if strings.EqualFold(repo.Name, job.Repo) {
+			watched = true
+			break
+		}
+	}
+	if !watched {
+		return outcome
+	}
+	postCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	posted, err := runner.Post(postCtx, runner.Deps{Config: cfg, DB: s.db, GitHub: s.github}, draftID, nil, func(store.Draft, string) bool { return true })
+	outcome.PublishStatus = store.JobPublishPosted
+	outcome.PublishWarnings = posted.Warnings
+	if err != nil {
+		outcome.PublishStatus = store.JobPublishFailed
+		outcome.PublishError = err.Error()
+		outcome.PublishWarnings = append(outcome.PublishWarnings, fmt.Sprintf("If the draft is still open, retry with: margo post %s", draftID))
+		s.logf("auto-post %s#%d draft %s: %v", job.Repo, job.Number, draftID, err)
+	}
+	return outcome
+}
+
 func (s *Service) startJob(parent, jobParent context.Context, releaseSlot func(), cfg store.Config, settings store.WatchSettings, job store.Job) {
 	jobCtx, cancel := context.WithTimeout(jobParent, settings.JobTimeout)
 	s.mu.Lock()
@@ -876,15 +913,10 @@ func (s *Service) startJob(parent, jobParent context.Context, releaseSlot func()
 		}
 		_ = s.db.UpdateJob(job.ID, update)
 		if err == nil {
-			if job.Kind == store.JobKindWatch && cfg.Watch.AutoPost && result.Draft.ID != "" {
-				postCtx, postCancel := context.WithTimeout(parent, 2*time.Minute)
-				_, postErr := runner.Post(postCtx, runner.Deps{Config: cfg, DB: s.db, GitHub: s.github}, result.Draft.ID, nil, func(store.Draft, string) bool { return true })
-				postCancel()
-				if postErr != nil {
-					s.logf("auto-post %s#%d draft %s: %v", job.Repo, job.Number, result.Draft.ID, postErr)
-				}
+			publication := s.autoPostDraft(parent, job, result.Draft.ID)
+			if err := s.db.FinishJobWithPublish(job.ID, publication); err != nil {
+				s.logf("finish job %d: %v", job.ID, err)
 			}
-			_ = s.db.FinishJob(job.ID, store.JobStatusDone, "")
 			if parent.Err() == nil {
 				wakeAfterExit = true
 			}
