@@ -543,6 +543,7 @@ func (m *Model) reposPage(c *ui.Context) {
 					removeIdx := -1
 					for i := range m.cfgForm.Repos {
 						repo := &m.cfgForm.Repos[i]
+						repoKey := strings.ToLower(strings.TrimSpace(repo.Name))
 						leftBar := pal.Dim
 						if repo.Watch {
 							leftBar = dohnaLime
@@ -567,21 +568,39 @@ func (m *Model) reposPage(c *ui.Context) {
 										watchLbl = m.Text("watchActive")
 									}
 									if dohnaSwitch(c, &repo.Watch, watchLbl).Changed() {
-										if !repo.Watch || strings.TrimSpace(repo.Path) != "" {
+										if !repo.Watch {
+											delete(m.editingRepoPaths, repoKey)
+											m.autoSaveForm()
+										} else if strings.TrimSpace(repo.Path) != "" && !m.editingRepoPaths[repoKey] {
 											m.autoSaveForm()
 										} else {
+											if m.editingRepoPaths == nil {
+												m.editingRepoPaths = map[string]bool{}
+											}
+											m.editingRepoPaths[repoKey] = true
 											m.cfgDirty = true
 										}
 									}
 									if dohnaButtonSmall(c, m.Text("cfgDelete"), variantDanger).Clicked() {
+										delete(m.editingRepoPaths, repoKey)
 										removeIdx = i
 									}
 								})
 
-								if repo.Watch && strings.TrimSpace(repo.Path) == "" {
-									if dohnaField(c, "", &repo.Path, m.Text("cfgRepoPath")).Changed() {
-										m.cfgDirty = true
-									}
+								if repo.Watch && (strings.TrimSpace(repo.Path) == "" || m.editingRepoPaths[repoKey]) {
+									ui.Row(c).FillWidth().Gap(8).AlignItems(ui.End).Children(func() {
+										if dohnaField(c, "", &repo.Path, m.Text("cfgRepoPath")).Changed() {
+											if m.editingRepoPaths == nil {
+												m.editingRepoPaths = map[string]bool{}
+											}
+											m.editingRepoPaths[repoKey] = true
+											m.cfgDirty = true
+										}
+										if dohnaButtonSmall(c, m.Text("cfgSave"), variantPrimary).Clicked() && strings.TrimSpace(repo.Path) != "" {
+											delete(m.editingRepoPaths, repoKey)
+											m.autoSaveForm()
+										}
+									})
 								}
 
 								ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(6).Children(func() {
@@ -1004,16 +1023,18 @@ func (m *Model) configSubModel(c *ui.Context) {
 
 	// 1. One-Click Scenario Preset Cards
 	presets := []struct {
-		id    string
-		title string
-		desc  string
-		model string
-		eff   int
-		conc  string
+		id      string
+		title   string
+		desc    string
+		model   string
+		eff     int
+		plan    int
+		conc    string
+		timeout string
 	}{
-		{"fast", m.Text("presetFast"), m.Text("presetFastDesc"), "auto/grok-4.7", 1, "2"},
-		{"balanced", m.Text("presetBal"), m.Text("presetBalDesc"), "auto/grok-4.7", 3, "3"},
-		{"strict", m.Text("presetStrict"), m.Text("presetStrictDesc"), "claude-sonnet-4", 3, "5"},
+		{"fast", m.Text("presetFast"), m.Text("presetFastDesc"), "auto/grok-4.7", 1, 0, "2", "10m"},
+		{"balanced", m.Text("presetBal"), m.Text("presetBalDesc"), "auto/grok-4.7", 3, 0, "3", "20m"},
+		{"strict", m.Text("presetStrict"), m.Text("presetStrictDesc"), "claude-sonnet-4", 3, 0, "5", "45m"},
 	}
 
 	ui.Column(c).FillWidth().Gap(8).Children(func() {
@@ -1023,7 +1044,9 @@ func (m *Model) configSubModel(c *ui.Context) {
 				pr := pr
 				active := strings.TrimSpace(m.cfgForm.Model) == pr.model &&
 					m.cfgForm.EffortIdx == pr.eff &&
-					orDefault(m.cfgForm.Concurrency, "3") == pr.conc
+					m.cfgForm.PlanIdx == pr.plan &&
+					orDefault(m.cfgForm.Concurrency, "3") == pr.conc &&
+					strings.TrimSpace(m.cfgForm.Timeout) == pr.timeout
 				topCol := pal.BorderStrong
 				bCol := pal.Border
 				if active {
@@ -1043,7 +1066,7 @@ func (m *Model) configSubModel(c *ui.Context) {
 						ui.Text(c, pr.desc).FontSize(11.5).TextColor(pal.Muted)
 					})
 				})
-				if card.Clicked() {
+				if card.Clicked() && !active {
 					m.cfgForm.applyScenario(pr.id)
 					m.autoSaveForm()
 				}
@@ -1164,7 +1187,8 @@ func (m *Model) configSubModel(c *ui.Context) {
 		}) {
 			m.autoSaveForm()
 		}
-		if dohnaChoiceTile(c, m.Text("cfgTimeout"), &m.cfgForm.Timeout, "20m", [][2]string{
+		if dohnaChoiceTile(c, m.Text("cfgTimeout"), &m.cfgForm.Timeout, "", [][2]string{
+			{"", m.Text("cfgTimeoutNone")},
 			{"10m", "10m"},
 			{"20m", "20m"},
 			{"45m", "45m"},
