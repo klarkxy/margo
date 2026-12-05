@@ -8,9 +8,12 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/klarkxy/margo/internal/diff"
@@ -193,6 +196,55 @@ func prepareWorktree(ctx context.Context, dir string) (*ReviewInput, func(), err
 	return &ReviewInput{Mode: ModeWorktree, RepoDir: dir, MainDir: dir, Base: base, MergeBase: base, Diff: set, Rules: rules}, func() {}, nil
 }
 
+var (
+	repoLocksMu sync.Mutex
+	repoLocks   = map[string]chan struct{}{}
+	worktreeSeq atomic.Uint64
+)
+
+func canonicalLockKey(dir string) string {
+	key := filepath.Clean(dir)
+	if abs, err := filepath.Abs(key); err == nil {
+		key = abs
+	}
+	if evaluated, err := filepath.EvalSymlinks(key); err == nil {
+		key = filepath.Clean(evaluated)
+	}
+	if runtime.GOOS == "windows" {
+		key = strings.ToLower(key)
+	}
+	return key
+}
+
+func repoSem(dir string) chan struct{} {
+	key := canonicalLockKey(dir)
+	repoLocksMu.Lock()
+	sem := repoLocks[key]
+	if sem == nil {
+		sem = make(chan struct{}, 1)
+		repoLocks[key] = sem
+	}
+	repoLocksMu.Unlock()
+	return sem
+}
+
+func lockRepo(ctx context.Context, dir string) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	sem := repoSem(dir)
+	select {
+	case sem <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-sem
+			return nil, err
+		}
+		return func() { <-sem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 func PreparePR(ctx context.Context, opts PROptions) (*ReviewInput, func(), error) {
 	if opts.PR == nil || opts.PR.Number <= 0 {
 		return nil, nil, fmt.Errorf("PR metadata is required")
@@ -221,20 +273,35 @@ func PreparePR(ctx context.Context, opts PROptions) (*ReviewInput, func(), error
 	}
 	headRef := fmt.Sprintf("refs/margo/pull/%d/head", opts.PR.Number)
 	fetchSpec := fmt.Sprintf("+refs/pull/%d/head:%s", opts.PR.Number, headRef)
-	if _, err := gitRun(ctx, abs, "fetch", "--no-tags", remote, fetchSpec); err != nil {
+	unlock, err := lockRepo(ctx, abs)
+	if err != nil {
 		return nil, nil, err
 	}
+	fetchArgs := []string{"fetch", "--no-tags", "--no-write-fetch-head", remote, fetchSpec}
+	needBase := !commitExists(ctx, abs, opts.BaseSHA)
+	if needBase {
+		fetchArgs = append(fetchArgs, opts.BaseSHA)
+	}
+	_, fetchErr := gitRun(ctx, abs, fetchArgs...)
+	if fetchErr != nil && needBase && ctx.Err() == nil {
+		// Fall back to fetching PR head and base separately if the remote
+		// rejects combined refspec + raw SHA fetch.
+		_, fetchErr = gitRun(ctx, abs, "fetch", "--no-tags", "--no-write-fetch-head", remote, fetchSpec)
+		if fetchErr == nil && ctx.Err() == nil && !commitExists(ctx, abs, opts.BaseSHA) {
+			_, fetchErr = gitRun(ctx, abs, "fetch", "--no-tags", "--no-write-fetch-head", remote, opts.BaseSHA)
+		}
+	}
+	if fetchErr != nil {
+		unlock()
+		return nil, nil, fetchErr
+	}
 	fetchedHead, err := resolveCommit(ctx, abs, headRef)
+	unlock()
 	if err != nil {
 		return nil, nil, fmt.Errorf("resolve fetched PR head: %w", err)
 	}
 	if !strings.EqualFold(fetchedHead, opts.HeadSHA) {
 		return nil, nil, fmt.Errorf("PR head changed while fetching; run again")
-	}
-	if !commitExists(ctx, abs, opts.BaseSHA) {
-		if _, err := gitRun(ctx, abs, "fetch", "--no-tags", remote, opts.BaseSHA); err != nil {
-			return nil, nil, err
-		}
 	}
 	input, cleanup, err := prepareCommittedRange(ctx, abs, opts.BaseSHA, opts.HeadSHA, ModePR, opts.PR)
 	if err != nil || opts.Since == "" {
@@ -245,7 +312,14 @@ func PreparePR(ctx context.Context, opts PROptions) (*ReviewInput, func(), error
 	case strings.EqualFold(opts.Since, opts.HeadSHA):
 		reason = "no new commits since the last published review"
 	case !commitExists(ctx, abs, opts.Since):
-		if _, fetchErr := gitRun(ctx, abs, "fetch", "--no-tags", remote, opts.Since); fetchErr != nil || !commitExists(ctx, abs, opts.Since) {
+		unlockSince, lockErr := lockRepo(ctx, abs)
+		if lockErr != nil {
+			cleanup()
+			return nil, nil, lockErr
+		}
+		_, fetchErr := gitRun(ctx, abs, "fetch", "--no-tags", "--no-write-fetch-head", remote, opts.Since)
+		unlockSince()
+		if fetchErr != nil || !commitExists(ctx, abs, opts.Since) {
 			reason = "last reviewed head is not available"
 		}
 	}
@@ -323,7 +397,12 @@ func PruneWorktrees(ctx context.Context, repoDir string) {
 	if err != nil {
 		return
 	}
+	unlock, err := lockRepo(ctx, repoDir)
+	if err != nil {
+		return
+	}
 	_, _ = gitRun(ctx, repoDir, "worktree", "prune")
+	unlock()
 	cleanStaleWorktrees(filepath.Join(cache, "worktrees"), 24*time.Hour)
 }
 
@@ -341,21 +420,36 @@ func prepareCommittedRange(ctx context.Context, dir, baseSHA, headSHA string, mo
 	if err := os.MkdirAll(worktrees, 0o755); err != nil {
 		return nil, nil, err
 	}
-	PruneWorktrees(ctx, dir)
 	headLabel := headSHA
 	if len(headLabel) > 12 {
 		headLabel = headLabel[:12]
 	}
-	path := filepath.Join(worktrees, fmt.Sprintf("%s-%d", headLabel, time.Now().UnixNano()))
-	if _, err := gitRun(ctx, dir, "worktree", "add", "--detach", path, headSHA); err != nil {
+	path := filepath.Join(worktrees, fmt.Sprintf("%s-%d-%d-%d", headLabel, time.Now().UnixNano(), os.Getpid(), worktreeSeq.Add(1)))
+	unlock, err := lockRepo(ctx, dir)
+	if err != nil {
 		return nil, nil, err
 	}
+	_, _ = gitRun(ctx, dir, "worktree", "prune")
+	_, wtErr := gitRun(ctx, dir, "worktree", "add", "--detach", path, headSHA)
+	unlock()
+	cleanStaleWorktrees(worktrees, 24*time.Hour)
+	if wtErr != nil {
+		return nil, nil, wtErr
+	}
 	cleanup := func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		_, _ = gitRun(ctx, dir, "worktree", "remove", "--force", path)
-		_, _ = gitRun(ctx, dir, "worktree", "prune")
+		// Acquire the per-repo lock BEFORE starting command timeouts so
+		// waiting behind a long git fetch never exhausts cleanup budgets.
+		unlockCleanup, _ := lockRepo(context.Background(), dir)
+		defer unlockCleanup()
+		removeCtx, cancelRemove := context.WithTimeout(context.Background(), 30*time.Second)
+		_, _ = gitRun(removeCtx, dir, "worktree", "remove", "--force", path)
+		cancelRemove()
 		_ = os.RemoveAll(path)
+		// Use a fresh timeout for prune so a slow remove or RemoveAll cannot
+		// leave stale .git/worktrees metadata behind.
+		pruneCtx, cancelPrune := context.WithTimeout(context.Background(), 30*time.Second)
+		_, _ = gitRun(pruneCtx, dir, "worktree", "prune")
+		cancelPrune()
 	}
 	out, err := gitRun(ctx, dir, "diff", "--no-color", "--no-ext-diff", "--find-renames", "-U3", mergeBase, headSHA)
 	if err != nil {

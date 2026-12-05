@@ -207,27 +207,33 @@ func ensureCachedRepoClone(ctx context.Context, owner, repo string) (string, err
 }
 
 func ResolveRepoDir(ctx context.Context, cfg store.Config, owner, repo string) (string, error) {
+	dir, _, err := resolveRepoAndRemote(ctx, cfg, owner, repo)
+	return dir, err
+}
+
+func resolveRepoAndRemote(ctx context.Context, cfg store.Config, owner, repo string) (string, string, error) {
 	if !validGitHubName(owner) || !validGitHubName(repo) {
-		return "", fmt.Errorf("invalid GitHub owner or repo name %q", owner+"/"+repo)
+		return "", "", fmt.Errorf("invalid GitHub owner or repo name %q", owner+"/"+repo)
 	}
 	name := owner + "/" + repo
 	entry := FindRepoEntryByName(cfg, owner, repo)
 	if entry != nil && strings.TrimSpace(entry.Path) != "" {
-		return entry.Path, nil
+		return entry.Path, "", nil
 	}
 	cwd, err := os.Getwd()
 	if err == nil {
-		if _, err := MatchingRemote(ctx, cwd, owner, repo); err == nil {
-			return cwd, nil
+		if remote, err := MatchingRemote(ctx, cwd, owner, repo); err == nil {
+			return cwd, remote, nil
 		}
 	}
 	if watchOwnerConfigured(cfg, owner) {
-		return ensureCachedRepoClone(ctx, owner, repo)
+		dir, err := ensureCachedRepoClone(ctx, owner, repo)
+		return dir, "", err
 	}
 	if entry != nil && strings.TrimSpace(entry.Path) == "" {
-		return "", fmt.Errorf("config.json repos entry for %s has an empty path", name)
+		return "", "", fmt.Errorf("config.json repos entry for %s has an empty path", name)
 	}
-	return "", fmt.Errorf("no local clone for %s; add it to config.json repos or run margo pr from that clone", name)
+	return "", "", fmt.Errorf("no local clone for %s; add it to config.json repos or run margo pr from that clone", name)
 }
 
 func GitTopLevel(ctx context.Context, dir string) (string, error) {

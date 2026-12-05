@@ -7,6 +7,7 @@ import (
 	"io"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/klarkxy/margo/internal/finding"
@@ -103,13 +104,15 @@ func ReviewPR(ctx context.Context, d Deps, req PRRequest) (PRResult, error) {
 		return out, fmt.Errorf("runner DB is nil")
 	}
 	stderr := writerOrDiscard(d.Stderr)
-	repoDir, err := ResolveRepoDir(ctx, d.Config, req.Owner, req.Repo)
+	repoDir, remote, err := resolveRepoAndRemote(ctx, d.Config, req.Owner, req.Repo)
 	if err != nil {
 		return out, err
 	}
-	remote, err := MatchingRemote(ctx, repoDir, req.Owner, req.Repo)
-	if err != nil {
-		return out, err
+	if remote == "" {
+		remote, err = MatchingRemote(ctx, repoDir, req.Owner, req.Repo)
+		if err != nil {
+			return out, err
+		}
 	}
 	client := d.GitHub
 	if client == nil {
@@ -150,44 +153,6 @@ func ReviewPR(ctx context.Context, d Deps, req PRRequest) (PRResult, error) {
 	if err != nil {
 		return out, err
 	}
-	var priors []source.PriorFinding
-	if len(priorRows) > 0 {
-		comments, err := client.ListPullComments(ctx, req.Owner, req.Repo, req.Number)
-		if err != nil {
-			fmt.Fprintf(stderr, "warning: could not read pull comments: %v\n", err)
-		}
-		for _, row := range priorRows {
-			prior := source.PriorFinding{Finding: row.Finding}
-			if row.CommentID != 0 {
-				type timedReply struct {
-					reply source.ThreadReply
-					at    time.Time
-				}
-				var timed []timedReply
-				for _, comment := range comments {
-					if comment.InReplyToID != row.CommentID || sink.IsResolvedReply(comment.Body) {
-						continue
-					}
-					timed = append(timed, timedReply{reply: source.ThreadReply{Author: comment.Author, Body: comment.Body}, at: comment.CreatedAt})
-				}
-				sort.SliceStable(timed, func(i, j int) bool { return timed[i].at.Before(timed[j].at) })
-				if len(timed) > 5 {
-					timed = timed[len(timed)-5:]
-				}
-				replies := make([]source.ThreadReply, 0, len(timed))
-				for _, item := range timed {
-					replies = append(replies, item.reply)
-				}
-				for i := range replies {
-					if runes := []rune(replies[i].Body); len(runes) > 2000 {
-						replies[i].Body = string(runes[:2000]) + "\n\n[reply truncated]"
-					}
-				}
-				prior.Replies = replies
-			}
-			priors = append(priors, prior)
-		}
-	}
 	repoEntry := FindRepoEntryByName(d.Config, req.Owner, req.Repo)
 	person := store.FindPerson(d.Config, pr.Author)
 	settings, err := store.ResolveRun(d.Config, repoEntry, person, store.RunFlags{Model: req.Model, Effort: req.Effort, Timeout: req.Timeout})
@@ -199,20 +164,90 @@ func ReviewPR(ctx context.Context, d Deps, req PRRequest) (PRResult, error) {
 	out.ModelSource = settings.ModelSource
 	plan := ResolvePlan(d.Config.Plan, req.Plan)
 	prRef := &source.PRRef{Owner: req.Owner, Repo: req.Repo, Number: req.Number, Title: pr.Title, Body: pr.Body, Author: pr.Author}
-	for _, issueNumber := range gh.IssueRefs(pr.Body, req.Owner, req.Repo, req.Number) {
-		issue, err := client.GetIssue(ctx, req.Owner, req.Repo, issueNumber)
-		if err != nil {
-			fmt.Fprintf(stderr, "warning: could not fetch linked issue #%d: %v\n", issueNumber, err)
-			continue
-		}
-		linked := source.LinkedIssue{Number: issue.Number, Title: issue.Title, State: issue.State, Author: issue.Author, Body: issue.Body}
-		for _, comment := range issue.Comments {
-			linked.Comments = append(linked.Comments, source.IssueComment{Author: comment.Author, Body: comment.Body})
-		}
-		prRef.Issues = append(prRef.Issues, linked)
-	}
 	if d.Tracker != nil {
 		d.Tracker.Stage("prepare")
+	}
+
+	// Overlap GitHub metadata fetches (pull comments and linked issues) with
+	// local git fetch/worktree preparation.
+	metaCtx, cancelMeta := context.WithCancel(ctx)
+	defer cancelMeta()
+	var stderrMu sync.Mutex
+	warnf := func(format string, args ...any) {
+		stderrMu.Lock()
+		fmt.Fprintf(stderr, format, args...)
+		stderrMu.Unlock()
+	}
+	var metaWG sync.WaitGroup
+	var priors []source.PriorFinding
+	if len(priorRows) > 0 && baselineOK && !strings.EqualFold(pr.HeadSHA, baseline.HeadSHA) {
+		metaWG.Add(1)
+		go func() {
+			defer metaWG.Done()
+			comments, cerr := client.ListPullComments(metaCtx, req.Owner, req.Repo, req.Number)
+			if cerr != nil {
+				if !errors.Is(cerr, context.Canceled) && !errors.Is(cerr, context.DeadlineExceeded) {
+					warnf("warning: could not read pull comments: %v\n", cerr)
+				}
+				if metaCtx.Err() != nil {
+					return
+				}
+			}
+			built := make([]source.PriorFinding, 0, len(priorRows))
+			for _, row := range priorRows {
+				prior := source.PriorFinding{Finding: row.Finding}
+				if row.CommentID != 0 {
+					type timedReply struct {
+						reply source.ThreadReply
+						at    time.Time
+					}
+					var timed []timedReply
+					for _, comment := range comments {
+						if comment.InReplyToID != row.CommentID || sink.IsResolvedReply(comment.Body) {
+							continue
+						}
+						timed = append(timed, timedReply{reply: source.ThreadReply{Author: comment.Author, Body: comment.Body}, at: comment.CreatedAt})
+					}
+					sort.SliceStable(timed, func(i, j int) bool { return timed[i].at.Before(timed[j].at) })
+					if len(timed) > 5 {
+						timed = timed[len(timed)-5:]
+					}
+					replies := make([]source.ThreadReply, 0, len(timed))
+					for _, item := range timed {
+						replies = append(replies, item.reply)
+					}
+					for i := range replies {
+						if runes := []rune(replies[i].Body); len(runes) > 2000 {
+							replies[i].Body = string(runes[:2000]) + "\n\n[reply truncated]"
+						}
+					}
+					prior.Replies = replies
+				}
+				built = append(built, prior)
+			}
+			priors = built
+		}()
+	}
+	issueNums := gh.IssueRefs(pr.Body, req.Owner, req.Repo, req.Number)
+	fetchedIssues := make([]*source.LinkedIssue, len(issueNums))
+	for i, issueNumber := range issueNums {
+		i, issueNumber := i, issueNumber
+		metaWG.Add(1)
+		go func() {
+			defer metaWG.Done()
+			issue, ierr := client.GetIssue(metaCtx, req.Owner, req.Repo, issueNumber)
+			if ierr != nil {
+				if !errors.Is(ierr, context.Canceled) && !errors.Is(ierr, context.DeadlineExceeded) {
+					warnf("warning: could not fetch linked issue #%d: %v\n", issueNumber, ierr)
+				}
+				return
+			}
+			linked := source.LinkedIssue{Number: issue.Number, Title: issue.Title, State: issue.State, Author: issue.Author, Body: issue.Body}
+			for _, comment := range issue.Comments {
+				linked.Comments = append(linked.Comments, source.IssueComment{Author: comment.Author, Body: comment.Body})
+			}
+			fetchedIssues[i] = &linked
+		}()
 	}
 	input, cleanup, err := source.PreparePR(ctx, source.PROptions{RepoDir: repoDir, Remote: remote, PR: prRef, HeadSHA: pr.HeadSHA, BaseSHA: pr.BaseSHA, Since: func() string {
 		if baselineOK && !req.Full {
@@ -226,9 +261,19 @@ func ReviewPR(ctx context.Context, d Deps, req PRRequest) (PRResult, error) {
 		return ""
 	}()})
 	if err != nil {
+		cancelMeta()
+		metaWG.Wait()
 		return out, err
 	}
 	defer cleanup()
+	metaWG.Wait()
+	if input.PR != nil {
+		for _, linked := range fetchedIssues {
+			if linked != nil {
+				input.PR.Issues = append(input.PR.Issues, *linked)
+			}
+		}
+	}
 	input.Known = known
 	if baselineOK && !strings.EqualFold(pr.HeadSHA, baseline.HeadSHA) {
 		input.Prior = priors
