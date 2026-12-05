@@ -181,7 +181,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		for _, call := range calls {
 			stats.ToolCalls[call.Name]++
 		}
-		results := executeCalls(ctx, cfg, calls)
+		results := executeCalls(ctx, cfg, messages, calls)
 		messages = append(messages, llm.Message{Role: "user", Parts: results})
 		turnsLeft := cfg.MaxTurns - turn
 		tokenNear := cfg.MaxTokens > 0 && float64(totalUsage.Total()) >= 0.9*float64(cfg.MaxTokens)
@@ -226,7 +226,8 @@ func toolUses(m llm.Message) []*llm.ToolUse {
 	return out
 }
 
-func executeCalls(ctx context.Context, cfg RunConfig, calls []*llm.ToolUse) []llm.Part {
+func executeCalls(ctx context.Context, cfg RunConfig, messages []llm.Message, calls []*llm.ToolUse) []llm.Part {
+	priorReads := collectContextReads(messages)
 	results := make([]llm.Part, len(calls))
 	var wg sync.WaitGroup
 	for i, call := range calls {
@@ -234,7 +235,11 @@ func executeCalls(ctx context.Context, cfg RunConfig, calls []*llm.ToolUse) []ll
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			results[i] = executeOne(ctx, cfg, call)
+			part := executeOne(ctx, cfg, call)
+			if part.ToolResult != nil && !part.ToolResult.IsError {
+				part.ToolResult.Content = dedupReadResult(call, part.ToolResult.Content, priorReads)
+			}
+			results[i] = part
 		}()
 	}
 	wg.Wait()

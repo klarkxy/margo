@@ -35,6 +35,7 @@ type rangeArgs struct {
 	Path      string `json:"path"`
 	StartLine *int   `json:"start_line"`
 	EndLine   *int   `json:"end_line"`
+	Outline   bool   `json:"outline"`
 }
 
 func decodeRange(args json.RawMessage) (rangeArgs, error) {
@@ -219,6 +220,9 @@ func (env Env) readFile(ctx context.Context, raw json.RawMessage) (string, error
 	if fromMain {
 		extra = append(extra, "[read from the main working tree]")
 	}
+	if a.Outline {
+		return renderOutline(rel, lines, lo, hi, env.cap(), notes, extra), nil
+	}
 	atEOF := hi >= total && !limited
 	return renderRead(rel, lines, lo, hi, env.cap(), atEOF, limited, notes, extra), nil
 }
@@ -260,6 +264,9 @@ func (env Env) readBaseFile(ctx context.Context, raw json.RawMessage) (string, e
 	lo, hi, limited, err := readWindow(start, end, given, total)
 	if err != nil {
 		return "", err
+	}
+	if a.Outline {
+		return renderOutline("base version of "+rel, lines, lo, hi, env.cap(), notes, nil), nil
 	}
 	atEOF := hi >= total && !limited
 	return renderRead("base version of "+rel, lines, lo, hi, env.cap(), atEOF, limited, notes, nil), nil
