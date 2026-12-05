@@ -3,6 +3,7 @@ package review
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 )
 
 type poolWaiter struct {
@@ -43,11 +44,52 @@ func (p *WorkerPool) SetOnRelease(fn func()) {
 	p.mu.Unlock()
 }
 
+type reservationKey struct{}
+
+type slotReservation struct {
+	pool *WorkerPool
+	held atomic.Bool
+}
+
+func (r *slotReservation) take() bool {
+	return r != nil && r.held.CompareAndSwap(true, false)
+}
+
+// TryReserve atomically claims one free worker slot without blocking and
+// binds it to the returned context. The first Acquire(ctx) on that context
+// consumes the reserved slot instead of acquiring a second one; callers must
+// always invoke the returned release function (which is a no-op if Acquire
+// already consumed the reservation) so slots never leak on early exit.
+func (p *WorkerPool) TryReserve(ctx context.Context) (context.Context, func(), bool) {
+	if ctx.Err() != nil {
+		return ctx, func() {}, false
+	}
+	p.mu.Lock()
+	if p.inUse >= p.limit || len(p.waiters) > 0 {
+		p.mu.Unlock()
+		return ctx, func() {}, false
+	}
+	p.inUse++
+	p.mu.Unlock()
+
+	res := &slotReservation{pool: p}
+	res.held.Store(true)
+	release := func() {
+		if res.take() {
+			p.Release()
+		}
+	}
+	return context.WithValue(ctx, reservationKey{}, res), release, true
+}
+
 // Acquire blocks until a worker slot is available or ctx is canceled.
 // Waiters are served in FIFO order.
 func (p *WorkerPool) Acquire(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if res, ok := ctx.Value(reservationKey{}).(*slotReservation); ok && res.pool == p && res.take() {
+		return nil
 	}
 	p.mu.Lock()
 	if err := ctx.Err(); err != nil {

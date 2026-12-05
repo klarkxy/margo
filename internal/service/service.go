@@ -15,6 +15,7 @@ import (
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/gitx"
 	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/source"
 	"github.com/klarkxy/margo/internal/store"
@@ -22,11 +23,14 @@ import (
 
 type ReviewFunc func(ctx context.Context, d runner.Deps, req runner.PRRequest) (runner.PRResult, error)
 
+const defaultWorkerConcurrency = 3
+
 type Options struct {
 	DB         *store.DB
 	GitHub     *gh.Client
 	LoadConfig func() (store.Config, error)
 	Review     ReviewFunc
+	Pool       *review.WorkerPool
 	Now        func() time.Time
 	Logf       func(format string, args ...any)
 	WorkerTick time.Duration
@@ -37,6 +41,7 @@ type Service struct {
 	github     *gh.Client
 	loadConfig func() (store.Config, error)
 	review     ReviewFunc
+	pool       *review.WorkerPool
 	now        func() time.Time
 	logf       func(format string, args ...any)
 	workerTick time.Duration
@@ -70,7 +75,25 @@ func New(opts Options) *Service {
 	if opts.WorkerTick <= 0 {
 		opts.WorkerTick = 2 * time.Second
 	}
-	return &Service{db: opts.DB, github: opts.GitHub, loadConfig: opts.LoadConfig, review: opts.Review, now: opts.Now, logf: opts.Logf, workerTick: opts.WorkerTick, running: map[int64]context.CancelFunc{}, repoErr: map[string]string{}, discovered: map[string][]gh.Repo{}, discoveryAt: map[string]time.Time{}, discoveryAuthoritative: map[string]bool{}, wakeCh: make(chan struct{}, 1)}
+	pool := opts.Pool
+	if pool == nil {
+		pool = review.NewWorkerPool(defaultWorkerConcurrency)
+	}
+	s := &Service{db: opts.DB, github: opts.GitHub, loadConfig: opts.LoadConfig, review: opts.Review, pool: pool, now: opts.Now, logf: opts.Logf, workerTick: opts.WorkerTick, running: map[int64]context.CancelFunc{}, repoErr: map[string]string{}, discovered: map[string][]gh.Repo{}, discoveryAt: map[string]time.Time{}, discoveryAuthoritative: map[string]bool{}, wakeCh: make(chan struct{}, 1)}
+	pool.SetOnRelease(s.Wake)
+	return s
+}
+
+// Pool returns the global LLM worker pool shared across all service jobs.
+func (s *Service) Pool() *review.WorkerPool {
+	return s.pool
+}
+
+func effectiveWorkerLimit(cfg store.Config) int {
+	if cfg.Concurrency > 0 {
+		return cfg.Concurrency
+	}
+	return defaultWorkerConcurrency
 }
 
 // Wake nudges the Run loop to execute a scheduling pass immediately without
@@ -607,19 +630,28 @@ func (s *Service) WorkOnce(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	workerLimit := effectiveWorkerLimit(cfg)
+	s.pool.Resize(workerLimit)
+	maxActive := settings.MaxJobs
 	now := s.now()
 	_ = s.db.ExpireDirectJobs(now.Add(-2 * time.Minute))
 	s.cancelRequestedJobs()
-	for s.runningCount() < settings.MaxJobs {
+	for s.runningCount() < maxActive {
+		jobParent, releaseSlot, reserved := s.pool.TryReserve(ctx)
+		if !reserved {
+			break
+		}
 		allowWatch := s.db.CountWatchStartedSince(now.Add(-time.Hour)) < settings.PerHour && s.db.CountWatchStartedSince(now.Add(-24*time.Hour)) < settings.PerDay
 		job, ok, err := s.db.ClaimNextJob(now, allowWatch)
 		if err != nil {
+			releaseSlot()
 			return err
 		}
 		if !ok {
+			releaseSlot()
 			break
 		}
-		s.startJob(ctx, cfg, settings, job)
+		s.startJob(ctx, jobParent, releaseSlot, cfg, settings, job)
 	}
 	return nil
 }
@@ -663,19 +695,23 @@ func (w *logLineWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func (s *Service) startJob(parent context.Context, cfg store.Config, settings store.WatchSettings, job store.Job) {
-	jobCtx, cancel := context.WithTimeout(parent, settings.JobTimeout)
+func (s *Service) startJob(parent, jobParent context.Context, releaseSlot func(), cfg store.Config, settings store.WatchSettings, job store.Job) {
+	jobCtx, cancel := context.WithTimeout(jobParent, settings.JobTimeout)
 	s.mu.Lock()
 	s.running[job.ID] = cancel
 	s.mu.Unlock()
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
+		defer cancel()
 		wakeAfterExit := false
 		defer func() {
 			s.mu.Lock()
 			delete(s.running, job.ID)
 			s.mu.Unlock()
+			if releaseSlot != nil {
+				releaseSlot()
+			}
 			if wakeAfterExit {
 				s.Wake()
 			}
@@ -711,7 +747,7 @@ func (s *Service) startJob(parent context.Context, cfg store.Config, settings st
 		if job.Request != "" {
 			_ = json.Unmarshal([]byte(job.Request), &request)
 		}
-		result, err := s.review(jobCtx, runner.Deps{Config: cfg, DB: s.db, GitHub: s.github, Tracker: jobTracker{db: s.db, job: job.ID}, Stderr: &logLineWriter{logf: s.logf, tag: fmt.Sprintf("job %d", job.ID)}}, runner.PRRequest{Owner: owner, Repo: repoName, Number: job.Number, Model: request.Model, Effort: request.Effort, Plan: request.Plan, Timeout: request.Timeout, Full: request.Full})
+		result, err := s.review(jobCtx, runner.Deps{Config: cfg, DB: s.db, GitHub: s.github, Pool: s.pool, Tracker: jobTracker{db: s.db, job: job.ID}, Stderr: &logLineWriter{logf: s.logf, tag: fmt.Sprintf("job %d", job.ID)}}, runner.PRRequest{Owner: owner, Repo: repoName, Number: job.Number, Model: request.Model, Effort: request.Effort, Plan: request.Plan, Timeout: request.Timeout, Full: request.Full})
 		update := store.JobUpdate{}
 		if result.Model != "" {
 			update.Model = &result.Model
@@ -771,13 +807,22 @@ func (s *Service) startJob(parent context.Context, cfg store.Config, settings st
 		}
 		if jobCtx.Err() == context.DeadlineExceeded {
 			_ = s.db.FinishJob(job.ID, store.JobStatusError, fmt.Sprintf("job timed out after %s", settings.JobTimeout))
+			if parent.Err() == nil {
+				wakeAfterExit = true
+			}
 			return
 		}
 		if transient(err) && job.Attempts < 3 {
 			notBefore := s.now().Add(backoff(job.Attempts))
 			_, _ = s.db.RequeueJob(job.ID, &notBefore, job.Attempts+1, err.Error())
+			if parent.Err() == nil {
+				wakeAfterExit = true
+			}
 			return
 		}
 		_ = s.db.FinishJob(job.ID, store.JobStatusError, err.Error())
+		if parent.Err() == nil {
+			wakeAfterExit = true
+		}
 	}()
 }

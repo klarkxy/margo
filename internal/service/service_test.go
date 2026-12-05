@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -239,6 +241,10 @@ func waitFor(t *testing.T, f func() bool) {
 
 func TestWorkerPriorityLimitsTimeoutAndRetries(t *testing.T) {
 	f := newFixture(t, "mine")
+	prioCfg := store.Config{Model: "m", Repos: []store.RepoConfig{{Name: "o/r", Watch: true}}}
+	prioCfg.Watch.Who = "mine"
+	prioCfg.Watch.MaxJobs = 1
+	f.svc.loadConfig = func() (store.Config, error) { return prioCfg, nil }
 	now := *f.now
 	watch, _ := f.db.EnqueueJob(store.JobKindWatch, "o/r", 1, "a", "")
 	queued, _ := f.db.EnqueueJob(store.JobKindQueued, "o/r", 2, "b", "")
@@ -807,5 +813,233 @@ func TestReconcileSkipsNonAuthoritativeDiscovery(t *testing.T) {
 	}
 	if pull.State != "open" {
 		t.Fatalf("partial discovery must not close pulls, state=%s", pull.State)
+	}
+}
+
+func TestWorkerGlobalPoolSharedA2B3(t *testing.T) {
+	f := newFixture(t, "mine")
+	cfg := store.Config{Model: "m", Concurrency: 5}
+	f.svc.loadConfig = func() (store.Config, error) { return cfg, nil }
+
+	jobA, err := f.db.EnqueueJob(store.JobKindQueued, "o/r", 1, "a", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobB, err := f.db.EnqueueJob(store.JobKindQueued, "o/r", 2, "b", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var inFlight, peak, aActive, bActive atomic.Int32
+	aReady := make(chan struct{})
+	var aReadyOnce sync.Once
+	mixObserved := make(chan struct{}, 1)
+	releaseWorkers := make(chan struct{})
+	var closeOnce sync.Once
+
+	f.svc.review = func(ctx context.Context, d runner.Deps, req runner.PRRequest) (runner.PRResult, error) {
+		if d.Pool != f.svc.Pool() {
+			return runner.PRResult{}, fmt.Errorf("expected shared service pool")
+		}
+		workers := 2
+		activeCounter := &aActive
+		if req.Number == 2 {
+			// Wait for job A to claim its 2 slots so A2+B3 overlap is deterministic.
+			select {
+			case <-aReady:
+			case <-ctx.Done():
+				return runner.PRResult{}, ctx.Err()
+			}
+			workers = 5
+			activeCounter = &bActive
+		}
+		var wg sync.WaitGroup
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if err := d.Pool.Acquire(ctx); err != nil {
+					return
+				}
+				defer d.Pool.Release()
+				cur := inFlight.Add(1)
+				for {
+					p := peak.Load()
+					if cur <= p || peak.CompareAndSwap(p, cur) {
+						break
+					}
+				}
+				active := activeCounter.Add(1)
+				if req.Number == 1 && active == 2 {
+					aReadyOnce.Do(func() { close(aReady) })
+				}
+				if aActive.Load() == 2 && bActive.Load() == 3 && inFlight.Load() == 5 {
+					closeOnce.Do(func() {
+						mixObserved <- struct{}{}
+						close(releaseWorkers)
+					})
+				}
+				select {
+				case <-releaseWorkers:
+				case <-ctx.Done():
+				}
+				activeCounter.Add(-1)
+				inFlight.Add(-1)
+			}()
+		}
+		wg.Wait()
+		return runner.PRResult{}, nil
+	}
+
+	if err := f.svc.WorkOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-mixObserved:
+	case <-time.After(3 * time.Second):
+		closeOnce.Do(func() { close(releaseWorkers) })
+		t.Fatalf("timed out waiting for A2+B3 overlap (peak=%d a=%d b=%d)", peak.Load(), aActive.Load(), bActive.Load())
+	}
+	waitFor(t, func() bool {
+		ja, _ := f.db.GetJob(jobA)
+		jb, _ := f.db.GetJob(jobB)
+		return ja.Status == store.JobStatusDone && jb.Status == store.JobStatusDone
+	})
+	if got := peak.Load(); got != 5 {
+		t.Fatalf("peak workers = %d, want 5", got)
+	}
+}
+
+func TestWorkerGlobalPoolSaturatedAndWakeOnRelease(t *testing.T) {
+	f := newFixture(t, "mine")
+	cfg := store.Config{Model: "m", Concurrency: 2}
+	f.svc.loadConfig = func() (store.Config, error) { return cfg, nil }
+
+	job1, _ := f.db.EnqueueJob(store.JobKindQueued, "o/r", 1, "a", "")
+	saturated := make(chan struct{})
+	releaseOne := make(chan struct{})
+	releaseAll := make(chan struct{})
+
+	f.svc.review = func(ctx context.Context, d runner.Deps, req runner.PRRequest) (runner.PRResult, error) {
+		if req.Number == 1 {
+			if err := d.Pool.Acquire(ctx); err != nil {
+				return runner.PRResult{}, err
+			}
+			if err := d.Pool.Acquire(ctx); err != nil {
+				d.Pool.Release()
+				return runner.PRResult{}, err
+			}
+			close(saturated)
+			<-releaseOne
+			d.Pool.Release()
+			<-releaseAll
+			d.Pool.Release()
+			return runner.PRResult{}, nil
+		}
+		return runner.PRResult{}, nil
+	}
+
+	if err := f.svc.WorkOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	<-saturated
+
+	// Drain any stale wake signal before testing release wake.
+	select {
+	case <-f.svc.wakeCh:
+	default:
+	}
+
+	job2, _ := f.db.EnqueueJob(store.JobKindQueued, "o/r", 2, "b", "")
+	if err := f.svc.WorkOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if j2, _ := f.db.GetJob(job2); j2.Status != store.JobStatusQueued {
+		t.Fatalf("job2 claimed while pool saturated: %#v", j2)
+	}
+
+	close(releaseOne)
+	select {
+	case <-f.svc.wakeCh:
+	case <-time.After(2 * time.Second):
+		close(releaseAll)
+		t.Fatal("expected Wake() on pool Release()")
+	}
+
+	if err := f.svc.WorkOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { j2, _ := f.db.GetJob(job2); return j2.Status == store.JobStatusDone })
+	close(releaseAll)
+	waitFor(t, func() bool { j1, _ := f.db.GetJob(job1); return j1.Status == store.JobStatusDone })
+}
+
+func TestWorkerGlobalPoolDynamicResize(t *testing.T) {
+	f := newFixture(t, "mine")
+	var limit atomic.Int32
+	limit.Store(2)
+	f.svc.loadConfig = func() (store.Config, error) {
+		return store.Config{Model: "m", Concurrency: int(limit.Load())}, nil
+	}
+	if err := f.svc.WorkOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.svc.Pool().Limit(); got != 2 {
+		t.Fatalf("pool limit = %d, want 2", got)
+	}
+	limit.Store(5)
+	if err := f.svc.WorkOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.svc.Pool().Limit(); got != 5 {
+		t.Fatalf("pool limit = %d, want 5", got)
+	}
+	var _ *review.WorkerPool = f.svc.Pool()
+}
+
+func TestWorkerGlobalPoolReservePreventsOverClaimDuringPrepare(t *testing.T) {
+	f := newFixture(t, "mine")
+	cfg := store.Config{Model: "m", Concurrency: 2}
+	f.svc.loadConfig = func() (store.Config, error) { return cfg, nil }
+
+	job1, _ := f.db.EnqueueJob(store.JobKindQueued, "o/r", 1, "a", "")
+	job2, _ := f.db.EnqueueJob(store.JobKindQueued, "o/r", 2, "b", "")
+	job3, _ := f.db.EnqueueJob(store.JobKindQueued, "o/r", 3, "c", "")
+
+	preparing := make(chan struct{}, 2)
+	unblock := make(chan struct{})
+	f.svc.review = func(ctx context.Context, d runner.Deps, req runner.PRRequest) (runner.PRResult, error) {
+		if req.Number <= 2 {
+			preparing <- struct{}{}
+			<-unblock
+		}
+		return runner.PRResult{}, nil
+	}
+
+	if err := f.svc.WorkOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	<-preparing
+	<-preparing
+	// Both slots are reserved by job1 and job2 even before either calls Acquire().
+	if got := f.svc.Pool().Available(); got != 0 {
+		t.Fatalf("pool Available() = %d, want 0 while 2 jobs are preparing", got)
+	}
+	// Calling WorkOnce again must NOT claim job3.
+	if err := f.svc.WorkOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if j3, _ := f.db.GetJob(job3); j3.Status != store.JobStatusQueued {
+		t.Fatalf("job3 claimed while slots reserved: %#v", j3)
+	}
+	close(unblock)
+	waitFor(t, func() bool {
+		j1, _ := f.db.GetJob(job1)
+		j2, _ := f.db.GetJob(job2)
+		return j1.Status == store.JobStatusDone && j2.Status == store.JobStatusDone
+	})
+	// Reservations must have been released on exit even though review never called Acquire().
+	if got := f.svc.Pool().Available(); got != 2 {
+		t.Fatalf("pool Available() after exit = %d, want 2", got)
 	}
 }

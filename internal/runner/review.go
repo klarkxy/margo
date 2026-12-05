@@ -21,6 +21,7 @@ type ReviewOptions struct {
 	Timeout     time.Duration
 	Stderr      io.Writer
 	Progress    func(stage string)
+	Pool        *review.WorkerPool
 }
 
 func ResolvePlan(configPlan, flagPlan string) string {
@@ -63,6 +64,7 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 		Language:      cfg.Language,
 		Plan:          opts.Plan,
 		Concurrency:   cfg.Concurrency,
+		Pool:          opts.Pool,
 		ContextWindow: resolved.ContextWindow,
 		IdleTimeout:   opts.IdleTimeout,
 		Timeout:       opts.Timeout,

@@ -260,3 +260,41 @@ func TestPreviewDraftIncludesFullReason(t *testing.T) {
 		t.Fatalf("preview missing full reason:\n%s", preview)
 	}
 }
+
+func TestReviewPRForwardsWorkerPool(t *testing.T) {
+	local, baseSHA, headSHA := setupReviewPRRepo(t)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/repos/o/r/pulls/7" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"number":7,"title":"title","body":"body","state":"open","draft":false,"html_url":"https://example.test/o/r/pull/7","user":{"login":"alice"},"head":{"sha":%q},"base":{"sha":%q,"ref":"main"}}`, headSHA, baseSHA)
+	}))
+	defer ts.Close()
+	cleanup := store.SetCacheDirForTest(t.TempDir())
+	defer cleanup()
+	db, err := store.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	pool := review.NewWorkerPool(5)
+	var gotPool *review.WorkerPool
+	origExec := executeReview
+	defer func() { executeReview = origExec }()
+	executeReview = func(ctx context.Context, cfg store.Config, opts ReviewOptions, input *source.ReviewInput) (review.Result, error) {
+		gotPool = opts.Pool
+		return review.Result{}, nil
+	}
+
+	cfg := store.Config{Model: "m", Concurrency: 5, Repos: []store.RepoConfig{{Name: "o/r", Path: local}}}
+	ghClient := &gh.Client{BaseURL: ts.URL, Token: "t", HTTP: ts.Client()}
+	if _, err := ReviewPR(context.Background(), Deps{Config: cfg, DB: db, GitHub: ghClient, Pool: pool}, PRRequest{Owner: "o", Repo: "r", Number: 7}); err != nil {
+		t.Fatal(err)
+	}
+	if gotPool != pool {
+		t.Fatalf("forwarded pool = %p, want %p", gotPool, pool)
+	}
+}
