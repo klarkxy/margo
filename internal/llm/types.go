@@ -35,9 +35,12 @@ func (u Usage) CacheHitRate() float64 {
 }
 
 func (u Usage) ReasoningShare() float64 {
-	den := u.Total() + u.Reasoning
+	den := u.Total()
 	if den <= 0 || u.Reasoning <= 0 {
 		return 0
+	}
+	if u.Reasoning > den {
+		return 1
 	}
 	return float64(u.Reasoning) / float64(den)
 }
@@ -167,8 +170,8 @@ func (e *StreamClosedError) Error() string {
 	return "model stream closed before completion: " + e.Err.Error()
 }
 
-type StreamIdleError struct{ Timeout time.Duration }
+type StreamIdleError struct{ Idle time.Duration }
 
 func (e *StreamIdleError) Error() string {
-	return fmt.Sprintf("model stream produced no events for %s", e.Timeout)
+	return fmt.Sprintf("model stream idle for %s", e.Idle)
 }

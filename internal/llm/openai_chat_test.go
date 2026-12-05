@@ -112,7 +112,7 @@ func TestUsageTotalExcludesReasoning(t *testing.T) {
 	}
 }
 
-func TestStickySessionIDHeaderAndPromptCacheKey(t *testing.T) {
+func TestStickySessionIDHeaderWithoutChatPromptCacheKey(t *testing.T) {
 	var gotHeader string
 	var gotBody map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -133,13 +133,14 @@ func TestStickySessionIDHeaderAndPromptCacheKey(t *testing.T) {
 	if gotHeader != "sticky-group-1" {
 		t.Fatalf("session_id header = %q, want sticky-group-1", gotHeader)
 	}
-	if gotBody["prompt_cache_key"] != "sticky-group-1" {
-		t.Fatalf("prompt_cache_key = %#v, want sticky-group-1", gotBody["prompt_cache_key"])
+	if _, ok := gotBody["prompt_cache_key"]; ok {
+		t.Fatalf("openai-chat must not send prompt_cache_key, got %#v", gotBody["prompt_cache_key"])
 	}
 }
 
 func TestUsageReasoningShare(t *testing.T) {
-	u := Usage{UncachedInput: 50, CacheRead: 30, Output: 20, Reasoning: 100}
+	// Output already includes Reasoning across OpenAI Chat/Responses and Anthropic.
+	u := Usage{UncachedInput: 50, CacheRead: 30, Output: 120, Reasoning: 100}
 	if got := u.ReasoningShare(); got != 0.5 {
 		t.Fatalf("ReasoningShare = %v, want 0.5", got)
 	}

@@ -15,7 +15,6 @@ func openAIChatPayload(req Request) map[string]any {
 		"stream_options": map[string]any{
 			"include_usage": true,
 		},
-		"prompt_cache_key": effectiveSessionID(req),
 	}
 	if len(req.Tools) > 0 {
 		tools := make([]any, 0, len(req.Tools))
