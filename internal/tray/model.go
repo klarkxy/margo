@@ -126,27 +126,27 @@ type RepoGroup struct {
 }
 
 type Model struct {
-	mu           sync.Mutex
-	refreshMu    sync.Mutex
-	cfgOpMu      sync.Mutex
-	client       Client
-	Redraw       func()
-	StartService func()
-	Quit         func()
-	status       api.Status
-	jobs         []store.Job
-	pulls        []store.Pull
-	drafts       []store.Draft
-	configSnap   api.ConfigSnapshot
-	configReady  bool
-	cfgGen       uint64
-	pendingCfg   *api.ConfigSnapshot
-	pendingForce bool
-	cfgSavedKey  string
-	metrics      api.Metrics
-	lastErr      error
-	actionErr    error
-	online       bool
+	mu            sync.Mutex
+	refreshMu     sync.Mutex
+	cfgOpMu       sync.Mutex
+	client        Client
+	Redraw        func()
+	StartService  func()
+	Quit          func()
+	status        api.Status
+	jobs          []store.Job
+	pulls         []store.Pull
+	drafts        []store.Draft
+	configSnap    api.ConfigSnapshot
+	configReady   bool
+	cfgGen        uint64
+	pendingCfg    *api.ConfigSnapshot
+	pendingForce  bool
+	cfgSavedKey   string
+	metrics       api.Metrics
+	lastErr       error
+	actionErr     error
+	online        bool
 	ready         bool
 	windowVisible bool
 
@@ -272,9 +272,9 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 	fetchDetails := m.windowVisible || !m.configReady
 	m.mu.Unlock()
 	var cfgSnap api.ConfigSnapshot
-	cfgErr := errors.New("skipped while hidden")
+	var cfgErr error
 	var metrics api.Metrics
-	metricsErr := errors.New("skipped while hidden")
+	var metricsErr error
 	if fetchDetails {
 		cfgSnap, cfgErr = m.client.Config(ctx)
 		metrics, metricsErr = m.client.Metrics(ctx)
@@ -351,13 +351,13 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 	m.jobs = append([]store.Job(nil), jobs...)
 	m.pulls = append([]store.Pull(nil), pulls...)
 	m.drafts = append([]store.Draft(nil), drafts...)
-	if cfgErr == nil && m.cfgGen == cfgGen {
+	if fetchDetails && cfgErr == nil && m.cfgGen == cfgGen {
 		m.configSnap = cfgSnap
 		m.configReady = true
 		snapCopy := cfgSnap
 		m.pendingCfg = &snapCopy
 	}
-	if metricsErr == nil {
+	if fetchDetails && metricsErr == nil {
 		m.metrics = metrics
 	}
 	m.lastErr = nil
@@ -452,6 +452,7 @@ func (m *Model) Groups() []RepoGroup {
 	}
 	for _, job := range jobs {
 		include := job.Status == store.JobStatusQueued || job.Status == store.JobStatusRunning || relevantError(job)
+		isHistory := job.Status == store.JobStatusDone || job.Status == store.JobStatusCanceled
 		item := items[key(job.Repo, job.Number)]
 		if item != nil && job.Status == store.JobStatusDone && item.HeadSHA != "" && strings.EqualFold(job.HeadSHA, item.HeadSHA) {
 			item.ReviewedCurrentHead = true
@@ -459,7 +460,7 @@ func (m *Model) Groups() []RepoGroup {
 		if item == nil && include {
 			item = ensure(job.Repo, job.Number)
 		}
-		if item != nil && (include || item.Tracked) {
+		if item != nil && (include || (item.Tracked && isHistory)) {
 			item.Jobs = append(item.Jobs, job)
 		}
 	}
@@ -486,8 +487,23 @@ func (m *Model) Groups() []RepoGroup {
 		}
 	}
 	groups := map[string][]PRItem{}
+	const maxTrackedHistoryJobs = 3
 	for _, item := range items {
 		sort.Slice(item.Jobs, func(i, j int) bool { return item.Jobs[i].ID > item.Jobs[j].ID })
+		if len(item.Jobs) > maxTrackedHistoryJobs {
+			filtered := item.Jobs[:0]
+			historyCount := 0
+			for _, job := range item.Jobs {
+				if job.Status == store.JobStatusDone || job.Status == store.JobStatusCanceled {
+					if historyCount >= maxTrackedHistoryJobs {
+						continue
+					}
+					historyCount++
+				}
+				filtered = append(filtered, job)
+			}
+			item.Jobs = filtered
+		}
 		item.Badge = badgeFor(*item)
 		groups[item.Repo] = append(groups[item.Repo], *item)
 	}
