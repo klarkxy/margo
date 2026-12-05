@@ -13,6 +13,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/finding"
+	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -22,6 +23,9 @@ type fakeClient struct {
 	jobs         []store.Job
 	pulls        []store.Pull
 	drafts       []store.Draft
+	metrics      api.Metrics
+	cfg          store.Config
+	hasCfg       bool
 	statusErr    error
 	previewDrops []string
 	previewIDs   []string
@@ -69,13 +73,18 @@ func (f *fakeClient) DiscardDraft(context.Context, string) error { return nil }
 func (f *fakeClient) Pause(context.Context) error                { return nil }
 func (f *fakeClient) Resume(context.Context) error               { return nil }
 func (f *fakeClient) Config(context.Context) (api.ConfigSnapshot, error) {
+	if f.hasCfg {
+		return api.ConfigSnapshot{Config: f.cfg, Path: "/tmp/margo/config.json"}, nil
+	}
 	return api.ConfigSnapshot{Config: store.DefaultConfig(), Path: "/tmp/margo/config.json"}, nil
 }
 func (f *fakeClient) SaveConfig(_ context.Context, cfg store.Config) (api.ConfigSnapshot, error) {
+	f.cfg = cfg
+	f.hasCfg = true
 	return api.ConfigSnapshot{Config: cfg, Path: "/tmp/margo/config.json"}, nil
 }
 func (f *fakeClient) Metrics(context.Context) (api.Metrics, error) {
-	return api.Metrics{}, nil
+	return f.metrics, nil
 }
 
 func draft(id string) store.Draft {
@@ -285,11 +294,11 @@ func TestStringsNotificationsAndIcon(t *testing.T) {
 	if body != "Margo が o/r#7 に 1 件のコメントを投稿しました" {
 		t.Fatalf("ja posted %q", body)
 	}
-	_, body, _ = NotificationText("en", EventDraftReady{Repo: "o/r", Number: 7, Findings: 2})
+	_, body, _ = NotificationText("en", EventDraftReady{Repo: "o/r", Number: 7, DraftID: "d", Findings: 2})
 	if body != "Margo has 2 comments on o/r#7" {
 		t.Fatalf("en %q", body)
 	}
-	_, body, _ = NotificationText("zh", EventDraftReady{Repo: "o/r", Number: 7, Findings: 0})
+	_, body, _ = NotificationText("zh", EventDraftReady{Repo: "o/r", Number: 7, DraftID: "d", Findings: 0})
 	if body != "Margo 看过 o/r#7 了，没有意见" {
 		t.Fatalf("zero %q", body)
 	}
@@ -335,7 +344,7 @@ func TestViewRenderStates(t *testing.T) {
 	_ = ui.Render(m.View, 900, 600, 1)
 }
 
-func TestViewFilterSearchAndExpandedStates(t *testing.T) {
+func TestViewFourStagePagesSubpagesAndThemes(t *testing.T) {
 	now := time.Now()
 	d := draft("d1")
 	d.FullReason = "base changed"
@@ -359,10 +368,18 @@ func TestViewFilterSearchAndExpandedStates(t *testing.T) {
 	st.Watch.Day = 12
 	st.Watch.DayLimit = 40
 
+	baseCfg := store.DefaultConfig()
+	baseCfg.Model = "auto/grok-4.7"
+	baseCfg.Repos = []store.RepoConfig{{Name: "o/r", Path: "/tmp/r", Watch: true}}
+	baseCfg.Providers = []store.ProviderConfig{{Name: "magpie", Protocol: "openai-responses", BaseURL: "http://127.0.0.1:3425/v1"}}
+	baseCfg.People = []store.PersonConfig{{Login: "alice", Model: "claude-sonnet-4"}}
+
 	f := &fakeClient{
 		status: st,
+		cfg:    baseCfg,
+		hasCfg: true,
 		jobs: []store.Job{
-			{ID: 10, Repo: "o/r", Number: 7, Kind: "review", Status: store.JobStatusRunning, Stage: "agents", StartedAt: &now},
+			{ID: 10, Repo: "o/r", Number: 7, Kind: "review", Status: store.JobStatusRunning, Stage: "survey", StartedAt: &now},
 			{ID: 11, Repo: "o/r", Number: 8, Kind: "review", Status: store.JobStatusError, Error: "rate limit exceeded", StartedAt: &now},
 		},
 		pulls: []store.Pull{
@@ -371,8 +388,23 @@ func TestViewFilterSearchAndExpandedStates(t *testing.T) {
 			{Repo: "m/m", Number: 2, Title: "Manual PR", Author: "carol", Tracked: true, State: "open", Eligible: false},
 		},
 		drafts: []store.Draft{d},
+		metrics: api.Metrics{
+			TotalJobs:      5,
+			DoneJobs:       4,
+			ErrorJobs:      1,
+			Usage:          llm.Usage{UncachedInput: 1200, CacheRead: 4800, Output: 600, Reasoning: 150},
+			CacheHitRate:   0.8,
+			AvgDurationSec: 38.5,
+			AvgTokSec:      64.2,
+			ByModel:        []api.ModelMetrics{{Model: "auto/grok-4.7", Runs: 4, Usage: llm.Usage{CacheRead: 4800, Output: 600}, CacheHitRate: 0.8}},
+			ByRepo:         []api.RepoMetrics{{Repo: "o/r", Runs: 4, Usage: llm.Usage{CacheRead: 4800, Output: 600}, AvgDuration: 38.5}},
+			Recent:         []api.RunMetric{{JobID: 9, Repo: "o/r", Number: 7, Model: "auto/grok-4.7", Status: store.JobStatusDone, DurationSec: 38.5, Usage: llm.Usage{CacheRead: 4800, Output: 600}}},
+		},
 	}
 	m := NewModel(f)
+	if m.ActivePage() != PageWorkbench {
+		t.Fatalf("expected default PageWorkbench, got %d", m.ActivePage())
+	}
 	if _, err := m.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -385,18 +417,43 @@ func TestViewFilterSearchAndExpandedStates(t *testing.T) {
 		t.Fatalf("unexpected render bounds %v", img.Bounds())
 	}
 
-	// Exercise all 5 dashboard pages in both Light and Dark mode
+	// Exercise all 4 main pages and all 3 config sub-pages in both Pop Light and Dohna Dark
 	for _, mode := range []int{1, 2} {
 		m.themeMode = mode
-		for page := 0; page < 5; page++ {
+		for page := PageWorkbench; page <= PageConfig; page++ {
 			m.SetActivePage(page)
-			_ = ui.Render(m.View, 1180, 760, 1)
+			if page == PageConfig {
+				for sub := ConfigSubModel; sub <= ConfigSubUI; sub++ {
+					m.SetConfigSubPage(sub)
+					_ = ui.Render(m.View, 1180, 760, 1)
+				}
+			} else {
+				_ = ui.Render(m.View, 1180, 760, 1)
+			}
 		}
 	}
-	m.themeMode = 0
-	m.SetActivePage(1)
 
-	// Exercise filter tabs, full repo#N search, and sidebar clamping
+	// Verify JumpToLimits & JumpToPR navigation shortcuts
+	m.JumpToLimits()
+	if m.ActivePage() != PageConfig || m.ConfigSubPage() != ConfigSubPolling {
+		t.Fatalf("JumpToLimits landed on page=%d sub=%d", m.ActivePage(), m.ConfigSubPage())
+	}
+	m.JumpToPR("o/r", 8)
+	if m.ActivePage() != PageWorkbench {
+		t.Fatalf("JumpToPR landed on page=%d", m.ActivePage())
+	}
+
+	// Exercise Workbench raw job queue mode & advanced enqueue panel
+	m.wbMode = 1
+	m.enqueueAdvOpen = true
+	for qf := 0; qf < 5; qf++ {
+		m.queueFilter = qf
+		_ = ui.Render(m.View, 1180, 760, 1)
+	}
+	m.wbMode = 0
+	m.enqueueAdvOpen = false
+
+	// Exercise sidebar clamping, PR filters, and search
 	m.sidebarWidth = 180
 	_ = ui.Render(m.View, 1180, 760, 1)
 	if m.sidebarWidth != 240 {
@@ -414,15 +471,15 @@ func TestViewFilterSearchAndExpandedStates(t *testing.T) {
 	if got := m.filteredGroups(m.Groups()); len(got) != 1 || len(got[0].Items) != 1 {
 		t.Fatalf("expected o/r#7 search match, got %#v", got)
 	}
-	m.searchQuery = "Refactor"
-	_ = ui.Render(m.View, 1180, 760, 1)
 }
 
 func TestSaveConfigNoDeadlockAndSync(t *testing.T) {
-	f := &fakeClient{status: api.Status{Language: "zh"}}
+	cfgInit := store.DefaultConfig()
+	cfgInit.Watch.Owners = []string{"klarkxy"}
+	f := &fakeClient{status: api.Status{Language: "zh"}, cfg: cfgInit, hasCfg: true}
 	m := NewModel(f)
-	// Rendering settings before Refresh must not mark configReady.
-	m.SetActivePage(3)
+	// Rendering settings or repos before Refresh must not mark configReady.
+	m.SetActivePage(PageConfig)
 	_ = ui.Render(m.View, 1180, 760, 1)
 	if ready, _ := m.syncConfigFormUI(); ready {
 		t.Fatal("config should not be ready before Refresh")
@@ -435,9 +492,16 @@ func TestSaveConfigNoDeadlockAndSync(t *testing.T) {
 	if !ready {
 		t.Fatal("config should be ready after Refresh")
 	}
+	m.cfgForm.WatchAuthors = toggleCSVRole(m.cfgForm.WatchAuthors, "CONTRIBUTOR")
+	if !hasCSVRole(m.cfgForm.WatchAuthors, "CONTRIBUTOR") {
+		t.Fatalf("expected CONTRIBUTOR toggled on: %q", m.cfgForm.WatchAuthors)
+	}
 	cfg, err := m.cfgForm.toConfig(m.cfgBase)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if len(cfg.Watch.Owners) != 1 || cfg.Watch.Owners[0] != "klarkxy" {
+		t.Fatalf("expected Watch.Owners preserved, got %#v", cfg.Watch.Owners)
 	}
 	cfg.Plan = "groups"
 	if err := m.SaveConfig(context.Background(), cfg); err != nil {
@@ -459,5 +523,146 @@ func TestSaveConfigNoDeadlockAndSync(t *testing.T) {
 	_, _ = m.syncConfigFormUI()
 	if m.cfgForm.NewRepoName != "acme/widget" || m.cfgForm.NewRepoPath != "/tmp/widget" || m.cfgForm.NewProvName != "openai" || m.cfgForm.NewPersonLogin != "octocat" {
 		t.Fatalf("background refresh clobbered draft inputs: %#v", m.cfgForm)
+	}
+}
+
+func TestNormalizePRRefAndZeroTypingPresets(t *testing.T) {
+	if got := normalizePRRef("https://github.com/klarkxy/margo/pull/8?w=1", ""); got != "klarkxy/margo#8" {
+		t.Fatalf("unexpected URL parse %q", got)
+	}
+	if got := normalizePRRef("#114", "klarkxy/ds-dot"); got != "klarkxy/ds-dot#114" {
+		t.Fatalf("unexpected short PR ref %q", got)
+	}
+	if got := normalizePRRef("118", "klarkxy/ds-dot"); got != "klarkxy/ds-dot#118" {
+		t.Fatalf("unexpected numeric PR ref %q", got)
+	}
+
+	var form configForm
+	form.applyScenario("strict")
+	if form.Model != "claude-sonnet-4" || form.EffortIdx != 3 || form.Concurrency != "5" || form.Timeout != "45m" {
+		t.Fatalf("unexpected strict scenario preset %#v", form)
+	}
+	form.applyScenario("fast")
+	if form.Model != "auto/grok-4.7" || form.EffortIdx != 1 || form.Concurrency != "2" || form.Timeout != "10m" {
+		t.Fatalf("unexpected fast scenario preset %#v", form)
+	}
+
+	m := NewModel(&fakeClient{})
+	fnds := []finding.Finding{
+		{ID: "b1", Kind: finding.KindBug},
+		{ID: "n1", Kind: finding.KindInvestigate},
+	}
+	m.SetAllDroppedExceptBugs("d1", fnds, true)
+	drops := m.DropList("d1")
+	if len(drops) != 1 || drops[0] != "n1" {
+		t.Fatalf("expected only non-bug finding dropped, got %#v", drops)
+	}
+	m.SetAllDroppedExceptBugs("d1", fnds, false)
+	if len(m.DropList("d1")) != 0 {
+		t.Fatalf("expected all findings restored")
+	}
+
+	roles := allDisplayRoles("OWNER, CUSTOM_ROLE, FIRST_TIME_CONTRIBUTOR")
+	hasCustom := false
+	for _, r := range roles {
+		if r == "CUSTOM_ROLE" {
+			hasCustom = true
+		}
+	}
+	if !hasCustom || !hasCSVRole("OWNER, FIRST_TIME_CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR") {
+		t.Fatalf("expected allDisplayRoles to surface custom & extended GitHub roles: %#v", roles)
+	}
+}
+
+func TestAuthorsClearedStaysEmptyAcrossFormAndResolveWatch(t *testing.T) {
+	// Unset (nil) falls back to default 3 roles.
+	unsetForm := newConfigForm(store.Config{})
+	if unsetForm.WatchAuthors != "OWNER, MEMBER, COLLABORATOR" {
+		t.Fatalf("unset WatchAuthors = %q", unsetForm.WatchAuthors)
+	}
+	// Explicitly cleared becomes non-nil empty slice and stays empty after reload & ResolveWatch.
+	unsetForm.WatchAuthors = ""
+	cfg, err := unsetForm.toConfig(store.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Watch.Authors == nil || len(cfg.Watch.Authors) != 0 {
+		t.Fatalf("cleared Authors = %#v, want non-nil empty slice", cfg.Watch.Authors)
+	}
+	reloaded := newConfigForm(cfg)
+	if reloaded.WatchAuthors != "" {
+		t.Fatalf("reloaded WatchAuthors = %q, want empty", reloaded.WatchAuthors)
+	}
+	ws, err := store.ResolveWatch(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ws.Authors) != 0 {
+		t.Fatalf("ResolveWatch cleared Authors = %#v, want empty", ws.Authors)
+	}
+}
+
+func TestNormalizePRRefRejectsSignedAndZeroNumbers(t *testing.T) {
+	for _, tc := range []struct {
+		raw, repo, want string
+	}{
+		{"42", "klarkxy/margo", "klarkxy/margo#42"},
+		{"#42", "klarkxy/margo", "klarkxy/margo#42"},
+		{"+8", "klarkxy/margo", "+8"},
+		{"-1", "klarkxy/margo", "-1"},
+		{"0", "klarkxy/margo", "0"},
+		{"https://github.com/klarkxy/margo/pull/8", "", "klarkxy/margo#8"},
+		{"https://github.com/klarkxy/margo/pull/+8", "", "https://github.com/klarkxy/margo/pull/+8"},
+		{"https://github.com/klarkxy/margo/issues/8", "", "https://github.com/klarkxy/margo/issues/8"},
+	} {
+		if got := normalizePRRef(tc.raw, tc.repo); got != tc.want {
+			t.Fatalf("normalizePRRef(%q, %q) = %q, want %q", tc.raw, tc.repo, got, tc.want)
+		}
+	}
+}
+
+func TestGroupsMarksReviewedCurrentHead(t *testing.T) {
+	fc := &fakeClient{
+		pulls: []store.Pull{
+			{Repo: "o/r", Number: 7, HeadSHA: "abc", Tracked: true, Eligible: true, State: "open"},
+			{Repo: "o/r", Number: 8, HeadSHA: "def", Tracked: true, Eligible: true, State: "open"},
+		},
+		drafts: []store.Draft{
+			{ID: "d7", Owner: "o", Repo: "r", Number: 7, HeadSHA: "abc", Status: store.DraftPosted},
+		},
+	}
+	m := NewModel(fc)
+	m.Refresh(context.Background())
+	groups := m.Groups()
+	if len(groups) != 1 || len(groups[0].Items) != 2 {
+		t.Fatalf("groups = %#v", groups)
+	}
+	seen := map[int]bool{}
+	for _, it := range groups[0].Items {
+		seen[it.Number] = it.ReviewedCurrentHead
+	}
+	if !seen[7] || seen[8] {
+		t.Fatalf("ReviewedCurrentHead map = %#v, want 7:true 8:false", seen)
+	}
+}
+
+func TestAutoSaveFormKeepsDirtyOnFailureAndSkipsIncompleteWatch(t *testing.T) {
+	fc := &fakeClient{}
+	m := NewModel(fc)
+	m.cfgFormInit = true
+	m.cfgForm = newConfigForm(store.Config{Model: "old"})
+	m.cfgForm.Repos = []store.RepoConfig{{Name: "o/r", Path: "/", Watch: true}}
+	m.editingRepoPaths["o/r"] = true
+	m.autoSaveForm()
+	if !m.cfgDirty {
+		t.Fatal("expected cfgDirty to remain true while repo path is being edited")
+	}
+	if !m.hasIncompleteWatchedRepo() {
+		t.Fatal("expected incomplete watched repo to be detected")
+	}
+	delete(m.editingRepoPaths, "o/r")
+	m.cfgForm.Repos[0].Path = "/tmp/repo"
+	if m.hasIncompleteWatchedRepo() {
+		t.Fatal("expected completed watched repo to pass guard")
 	}
 }

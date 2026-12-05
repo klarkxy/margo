@@ -152,7 +152,7 @@ func ResolveWatch(cfg Config) (WatchSettings, error) {
 	if settings.Who != "mine" && settings.Who != "requested" && settings.Who != "all" {
 		return settings, fmt.Errorf("invalid watch.who %q", settings.Who)
 	}
-	if len(cfg.Watch.Authors) > 0 {
+	if cfg.Watch.Authors != nil {
 		settings.Authors = append([]string(nil), cfg.Watch.Authors...)
 	}
 	if cfg.Watch.Debounce != "" {
