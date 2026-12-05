@@ -468,22 +468,28 @@ func (s *Service) refreshDiscoveredRepos(ctx context.Context, cfg store.Config) 
 			s.logOnce("discover "+owner, err)
 			continue
 		}
-		kept := make([]gh.Repo, 0, len(repos))
-		for _, repo := range repos {
-			if repo.Fork || repo.Archived || repo.Disabled {
-				continue
-			}
-			kept = append(kept, repo)
-		}
 		s.mu.Lock()
 		s.discoveryAt[key] = s.now()
-		s.discovered[key] = kept
+		s.discovered[key] = repos
 		s.discoveryAuthoritative[key] = authoritative
 		s.mu.Unlock()
 	}
 }
 
+func discoveredRepoName(owner string, repo gh.Repo) string {
+	if repo.FullName == "" && repo.Name != "" {
+		return owner + "/" + repo.Name
+	}
+	return repo.FullName
+}
+
 func (s *Service) effectiveWatchRepos(cfg store.Config) []store.RepoConfig {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.effectiveWatchReposLocked(cfg)
+}
+
+func (s *Service) effectiveWatchReposLocked(cfg store.Config) []store.RepoConfig {
 	explicit := map[string]store.RepoConfig{}
 	out := make([]store.RepoConfig, 0, len(cfg.Repos))
 	seen := map[string]bool{}
@@ -498,18 +504,12 @@ func (s *Service) effectiveWatchRepos(cfg store.Config) []store.RepoConfig {
 		seen[key] = true
 		out = append(out, repo)
 	}
-	s.mu.Lock()
-	discovered := make(map[string][]gh.Repo, len(s.discovered))
-	for owner, repos := range s.discovered {
-		discovered[owner] = append([]gh.Repo(nil), repos...)
-	}
-	s.mu.Unlock()
 	for _, owner := range watchedOwners(cfg) {
-		for _, repo := range discovered[strings.ToLower(owner)] {
-			fullName := repo.FullName
-			if fullName == "" && repo.Name != "" {
-				fullName = owner + "/" + repo.Name
+		for _, repo := range s.discovered[strings.ToLower(owner)] {
+			if repo.Fork || repo.Archived || repo.Disabled {
+				continue
 			}
+			fullName := discoveredRepoName(owner, repo)
 			key := strings.ToLower(fullName)
 			if fullName == "" || seen[key] {
 				continue
@@ -808,6 +808,65 @@ func (w *logLineWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+func (s *Service) configuredWatchRepo(cfg store.Config, name string) bool {
+	owner, _, ok := splitRepo(name)
+	if !ok {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, repo := range s.effectiveWatchReposLocked(cfg) {
+		if strings.EqualFold(repo.Name, name) {
+			return true
+		}
+	}
+	// A recovered watch job can predate discovery in this process. Only
+	// fall back to the configured owner if discovery cannot rule it out.
+	for _, watched := range watchedOwners(cfg) {
+		if !strings.EqualFold(watched, owner) {
+			continue
+		}
+		key := strings.ToLower(watched)
+		if s.discoveryAuthoritative[key] {
+			return false
+		}
+		for _, repo := range s.discovered[key] {
+			if strings.EqualFold(discoveredRepoName(watched, repo), name) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func (s *Service) autoPostDraft(ctx context.Context, job store.Job, draftID string) store.JobPublication {
+	outcome := store.JobPublication{PublishStatus: store.JobPublishNone}
+	if job.Kind != store.JobKindWatch || draftID == "" {
+		return outcome
+	}
+	cfg, err := s.loadConfig()
+	if err != nil {
+		s.logf("auto-post %s#%d draft %s: load config: %v", job.Repo, job.Number, draftID, err)
+		return outcome
+	}
+	if !cfg.Watch.AutoPost || !s.configuredWatchRepo(cfg, job.Repo) {
+		return outcome
+	}
+	postCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	posted, err := runner.Post(postCtx, runner.Deps{Config: cfg, DB: s.db, GitHub: s.github}, draftID, nil, func(store.Draft, string) bool { return true })
+	outcome.PublishStatus = store.JobPublishPosted
+	outcome.PublishWarnings = posted.Warnings
+	if err != nil {
+		outcome.PublishStatus = store.JobPublishFailed
+		outcome.PublishError = err.Error()
+		outcome.PublishWarnings = append(outcome.PublishWarnings, fmt.Sprintf("The review may already be on GitHub. Check the PR first; if the review is absent and the draft is still open, retry with: margo post %s", draftID))
+		s.logf("auto-post %s#%d draft %s: %v", job.Repo, job.Number, draftID, err)
+	}
+	return outcome
+}
+
 func (s *Service) startJob(parent, jobParent context.Context, releaseSlot func(), cfg store.Config, settings store.WatchSettings, job store.Job) {
 	jobCtx, cancel := context.WithTimeout(jobParent, settings.JobTimeout)
 	s.mu.Lock()
@@ -876,15 +935,10 @@ func (s *Service) startJob(parent, jobParent context.Context, releaseSlot func()
 		}
 		_ = s.db.UpdateJob(job.ID, update)
 		if err == nil {
-			if cfg.Watch.AutoPost && result.Draft.ID != "" {
-				postCtx, postCancel := context.WithTimeout(parent, 2*time.Minute)
-				_, postErr := runner.Post(postCtx, runner.Deps{Config: cfg, DB: s.db, GitHub: s.github}, result.Draft.ID, nil, func(store.Draft, string) bool { return true })
-				postCancel()
-				if postErr != nil {
-					s.logf("auto-post %s#%d draft %s: %v", job.Repo, job.Number, result.Draft.ID, postErr)
-				}
+			publication := s.autoPostDraft(parent, job, result.Draft.ID)
+			if err := s.db.FinishJobWithPublish(job.ID, publication); err != nil {
+				s.logf("finish job %d: %v", job.ID, err)
 			}
-			_ = s.db.FinishJob(job.ID, store.JobStatusDone, "")
 			if parent.Err() == nil {
 				wakeAfterExit = true
 			}

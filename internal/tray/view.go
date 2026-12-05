@@ -987,7 +987,28 @@ func (m *Model) jobRow(c *ui.Context, job store.Job) {
 			if job.Status == store.JobStatusError && job.Error != "" {
 				ui.Text(c, firstLine(job.Error)).FontSize(12).Bold().TextColor(dohnaCoral)
 			}
+			m.jobPublication(c, job)
 		})
+}
+
+func (m *Model) jobPublication(c *ui.Context, job store.Job) {
+	pal := dohnaPal(c)
+	switch job.PublishStatus {
+	case store.JobPublishPosted:
+		ui.Text(c, m.Text("autoPostPosted")).FontSize(12).Bold().TextColor(pal.Text)
+	case store.JobPublishFailed:
+		ui.Text(c, m.Text("autoPostFailed")).FontSize(12).Bold().TextColor(dohnaCoral)
+		if job.PublishError != "" {
+			ui.Text(c, firstLine(job.PublishError)).FontSize(12).TextColor(dohnaCoral)
+		}
+	case store.JobPublishNone:
+		if job.Status == store.JobStatusDone {
+			ui.Text(c, m.Text("autoPostNone")).FontSize(12).TextColor(pal.Muted)
+		}
+	}
+	for _, warning := range job.PublishWarnings {
+		ui.Text(c, warning).FontSize(12).TextColor(pal.Text)
+	}
 }
 
 func (m *Model) draftView(c *ui.Context, item PRItem) {
