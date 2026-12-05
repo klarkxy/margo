@@ -187,7 +187,19 @@ func postableInline(f finding.Finding) bool {
 	return f.Inline && f.Path != "" && f.StartLine >= 1 && f.EndLine >= f.StartLine
 }
 
+func reviewDrops(d store.Draft, drop map[string]bool) map[string]bool {
+	if d.Posted == nil || len(drop) > 0 || len(d.Posted.Dropped) == 0 {
+		return drop
+	}
+	drop = make(map[string]bool, len(d.Posted.Dropped))
+	for _, id := range d.Posted.Dropped {
+		drop[id] = true
+	}
+	return drop
+}
+
 func GitHubReview(d store.Draft, drop map[string]bool, commentIDs map[string]int64) (body string, comments []gh.ReviewComment, posted, skipped []finding.Finding) {
+	drop = reviewDrops(d, drop)
 	labels := labelsFor(d.Language)
 	ordered := sortedDraftFindings(d.Findings)
 	for _, f := range ordered {
@@ -302,6 +314,7 @@ func skipReason(f finding.Finding, drop map[string]bool) string {
 }
 
 func DraftPreview(d store.Draft, drop map[string]bool, commentIDs map[string]int64) string {
+	drop = reviewDrops(d, drop)
 	body, comments, posted, skipped := GitHubReview(d, drop, commentIDs)
 	var b strings.Builder
 	fmt.Fprintf(&b, "Target: %s/%s#%d (head %s)\n", d.Owner, d.Repo, d.Number, shortSHA(d.HeadSHA))
