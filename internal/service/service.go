@@ -487,22 +487,28 @@ func (s *Service) refreshDiscoveredRepos(ctx context.Context, cfg store.Config) 
 			s.logOnce("discover "+owner, err)
 			continue
 		}
-		kept := make([]gh.Repo, 0, len(repos))
-		for _, repo := range repos {
-			if repo.Fork || repo.Archived || repo.Disabled {
-				continue
-			}
-			kept = append(kept, repo)
-		}
 		s.mu.Lock()
 		s.discoveryAt[key] = s.now()
-		s.discovered[key] = kept
+		s.discovered[key] = repos
 		s.discoveryAuthoritative[key] = authoritative
 		s.mu.Unlock()
 	}
 }
 
+func discoveredRepoName(owner string, repo gh.Repo) string {
+	if repo.FullName == "" && repo.Name != "" {
+		return owner + "/" + repo.Name
+	}
+	return repo.FullName
+}
+
 func (s *Service) effectiveWatchRepos(cfg store.Config) []store.RepoConfig {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.effectiveWatchReposLocked(cfg)
+}
+
+func (s *Service) effectiveWatchReposLocked(cfg store.Config) []store.RepoConfig {
 	explicit := map[string]store.RepoConfig{}
 	out := make([]store.RepoConfig, 0, len(cfg.Repos))
 	seen := map[string]bool{}
@@ -517,18 +523,12 @@ func (s *Service) effectiveWatchRepos(cfg store.Config) []store.RepoConfig {
 		seen[key] = true
 		out = append(out, repo)
 	}
-	s.mu.Lock()
-	discovered := make(map[string][]gh.Repo, len(s.discovered))
-	for owner, repos := range s.discovered {
-		discovered[owner] = append([]gh.Repo(nil), repos...)
-	}
-	s.mu.Unlock()
 	for _, owner := range watchedOwners(cfg) {
-		for _, repo := range discovered[strings.ToLower(owner)] {
-			fullName := repo.FullName
-			if fullName == "" && repo.Name != "" {
-				fullName = owner + "/" + repo.Name
+		for _, repo := range s.discovered[strings.ToLower(owner)] {
+			if repo.Fork || repo.Archived || repo.Disabled {
+				continue
 			}
+			fullName := discoveredRepoName(owner, repo)
 			key := strings.ToLower(fullName)
 			if fullName == "" || seen[key] {
 				continue
@@ -814,20 +814,34 @@ func (w *logLineWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func configuredWatchRepo(cfg store.Config, name string) bool {
+func (s *Service) configuredWatchRepo(cfg store.Config, name string) bool {
 	owner, _, ok := splitRepo(name)
 	if !ok {
 		return false
 	}
-	for _, repo := range cfg.Repos {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, repo := range s.effectiveWatchReposLocked(cfg) {
 		if strings.EqualFold(repo.Name, name) {
-			return repo.Watch
-		}
-	}
-	for _, watched := range watchedOwners(cfg) {
-		if strings.EqualFold(watched, owner) {
 			return true
 		}
+	}
+	// A recovered watch job can predate discovery in this process. Only
+	// fall back to the configured owner if discovery cannot rule it out.
+	for _, watched := range watchedOwners(cfg) {
+		if !strings.EqualFold(watched, owner) {
+			continue
+		}
+		key := strings.ToLower(watched)
+		if s.discoveryAuthoritative[key] {
+			return false
+		}
+		for _, repo := range s.discovered[key] {
+			if strings.EqualFold(discoveredRepoName(watched, repo), name) {
+				return false
+			}
+		}
+		return true
 	}
 	return false
 }
@@ -842,7 +856,7 @@ func (s *Service) autoPostDraft(ctx context.Context, job store.Job, draftID stri
 		s.logf("auto-post %s#%d draft %s: load config: %v", job.Repo, job.Number, draftID, err)
 		return outcome
 	}
-	if !cfg.Watch.AutoPost || !configuredWatchRepo(cfg, job.Repo) {
+	if !cfg.Watch.AutoPost || !s.configuredWatchRepo(cfg, job.Repo) {
 		return outcome
 	}
 	postCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)

@@ -778,31 +778,45 @@ func TestWorkerAutoPostSkipsRepoRemovedDuringReview(t *testing.T) {
 	}
 }
 
-func TestWorkerAutoPostRespectsExplicitRepoOptOut(t *testing.T) {
-	f, jobID, draft, _ := setupAutoPostWorkerTest(t, store.JobKindWatch, true, []finding.Finding{autoPostTestFinding()})
-	cfg := store.Config{
-		Model: "m",
-		Repos: []store.RepoConfig{{Name: "O/R", Watch: false}},
-		Watch: store.WatchConfig{AutoPost: true, Owners: []string{"o"}},
-	}
-	f.svc.loadConfig = func() (store.Config, error) { return cfg, nil }
-	if err := f.svc.WorkOnce(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, func() bool { j, _ := f.db.GetJob(jobID); return j.Status == store.JobStatusDone })
-	job, err := f.db.GetJob(jobID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := f.reviewPosts.Load(); got != 0 || job.PublishStatus != store.JobPublishNone {
-		t.Fatalf("CreateReview calls %d, publication: %+v", got, job.JobPublication)
-	}
-	loaded, err := f.db.LoadDraft(draft.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if loaded.Status != store.DraftOpen {
-		t.Fatalf("draft status %q", loaded.Status)
+func TestWorkerAutoPostFollowsOwnerDiscoveryWithModelOverride(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		fork        bool
+		postCalls   int32
+		publication string
+		draftStatus string
+	}{
+		{"owner-watched", false, 1, store.JobPublishPosted, store.DraftPosted},
+		{"excluded-fork", true, 0, store.JobPublishNone, store.DraftOpen},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, jobID, draft, _ := setupAutoPostWorkerTest(t, store.JobKindWatch, true, []finding.Finding{autoPostTestFinding()})
+			cfg := store.Config{
+				Model: "m",
+				Repos: []store.RepoConfig{{Name: "O/R", Model: "override"}},
+				Watch: store.WatchConfig{AutoPost: true, Owners: []string{"o"}},
+			}
+			f.svc.loadConfig = func() (store.Config, error) { return cfg, nil }
+			f.svc.discovered["o"] = []gh.Repo{{Name: "r", Fork: tc.fork}}
+			if err := f.svc.WorkOnce(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			waitFor(t, func() bool { j, _ := f.db.GetJob(jobID); return j.Status == store.JobStatusDone })
+			job, err := f.db.GetJob(jobID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := f.reviewPosts.Load(); got != tc.postCalls || job.PublishStatus != tc.publication {
+				t.Fatalf("CreateReview calls %d, publication: %+v", got, job.JobPublication)
+			}
+			loaded, err := f.db.LoadDraft(draft.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if loaded.Status != tc.draftStatus {
+				t.Fatalf("draft status %q", loaded.Status)
+			}
+		})
 	}
 }
 
