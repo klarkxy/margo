@@ -95,35 +95,66 @@ func Parse(data []byte) (*Set, error) {
 
 func parseFile(lines []string) (*File, error) {
 	f := &File{Status: StatusModified}
-	oldPath, newPath := parseDiffGitPaths(lines[0])
+	fileHeader, crlf := strings.CutSuffix(lines[0], "\r")
+	oldPath, newPath := parseDiffGitPaths(fileHeader)
 	var remainingBase, remainingHead int
 	var h *Hunk
-	for _, line := range lines[1:] {
+	for _, raw := range lines[1:] {
+		line := strings.TrimSuffix(raw, "\r")
+		if strings.HasPrefix(line, "@@ ") {
+			if m := hunkHeader.FindStringSubmatch(line); m != nil {
+				h = &Hunk{
+					BaseStart: atoiDefault(m[1], 0),
+					BaseCount: atoiDefault(m[2], 1),
+					HeadStart: atoiDefault(m[3], 0),
+					HeadCount: atoiDefault(m[4], 1),
+					Section:   m[5],
+				}
+				f.Hunks = append(f.Hunks, h)
+				remainingBase, remainingHead = h.BaseCount, h.HeadCount
+				continue
+			}
+		}
 		if h != nil && line == `\ No newline at end of file` {
 			if len(h.Lines) > 0 {
 				h.Lines[len(h.Lines)-1].NoEOL = true
 			}
 			continue
 		}
-		if remainingBase > 0 || remainingHead > 0 {
-			if line == "" {
-				line = " "
+		if h != nil {
+			if crlf {
+				raw = line
 			}
-			kind := LineKind(line[0])
+			if raw == "" {
+				if remainingBase == 0 && remainingHead == 0 {
+					continue
+				}
+				raw = " "
+			}
+			kind := LineKind(raw[0])
 			switch kind {
 			case LineContext:
+				if remainingBase <= 0 || remainingHead <= 0 {
+					return nil, fmt.Errorf("context line exceeds hunk counts: %q", raw)
+				}
 				remainingBase--
 				remainingHead--
 			case LineAdded:
+				if remainingHead <= 0 {
+					return nil, fmt.Errorf("added line exceeds hunk head count: %q", raw)
+				}
 				remainingHead--
 				f.Added++
 			case LineRemoved:
+				if remainingBase <= 0 {
+					return nil, fmt.Errorf("removed line exceeds hunk base count: %q", raw)
+				}
 				remainingBase--
 				f.Deleted++
 			default:
-				continue
+				return nil, fmt.Errorf("invalid hunk line: %q", raw)
 			}
-			h.Lines = append(h.Lines, Line{Kind: kind, Text: line[1:]})
+			h.Lines = append(h.Lines, Line{Kind: kind, Text: raw[1:]})
 			continue
 		}
 		if strings.HasPrefix(line, "old mode ") || strings.HasPrefix(line, "new mode ") || strings.HasPrefix(line, "index ") || strings.HasPrefix(line, "similarity index ") || strings.HasPrefix(line, "dissimilarity index ") {
@@ -152,30 +183,22 @@ func parseFile(lines []string) (*File, error) {
 			continue
 		}
 		if strings.HasPrefix(line, "--- ") {
-			p := decodeGitPath(strings.TrimSuffix(strings.TrimPrefix(line, "--- "), "\t"))
+			p := parseFileHeaderPath(strings.TrimPrefix(line, "--- "))
 			if p != "/dev/null" {
 				oldPath = strings.TrimPrefix(p, "a/")
 			}
 			continue
 		}
 		if strings.HasPrefix(line, "+++ ") {
-			p := decodeGitPath(strings.TrimSuffix(strings.TrimPrefix(line, "+++ "), "\t"))
+			p := parseFileHeaderPath(strings.TrimPrefix(line, "+++ "))
 			if p != "/dev/null" {
 				newPath = strings.TrimPrefix(p, "b/")
 			}
 			continue
 		}
-		if m := hunkHeader.FindStringSubmatch(line); m != nil {
-			h = &Hunk{
-				BaseStart: atoiDefault(m[1], 0),
-				BaseCount: atoiDefault(m[2], 1),
-				HeadStart: atoiDefault(m[3], 0),
-				HeadCount: atoiDefault(m[4], 1),
-				Section:   m[5],
-			}
-			f.Hunks = append(f.Hunks, h)
-			remainingBase, remainingHead = h.BaseCount, h.HeadCount
-		}
+	}
+	if remainingBase != 0 || remainingHead != 0 {
+		return nil, fmt.Errorf("truncated hunk: %d base lines and %d head lines missing", remainingBase, remainingHead)
 	}
 	assignLineNumbers(f)
 	if f.Path == "" {
@@ -208,6 +231,16 @@ func parseDiffGitPaths(line string) (string, string) {
 		oldPath, newPath = old, "b/"+new
 	}
 	return strings.TrimPrefix(decodeGitPath(oldPath), "a/"), strings.TrimPrefix(decodeGitPath(newPath), "b/")
+}
+
+func parseFileHeaderPath(path string) string {
+	if strings.HasPrefix(path, `"`) {
+		if quoted, err := strconv.QuotedPrefix(path); err == nil {
+			return decodeGitPath(quoted)
+		}
+	}
+	path, _, _ = strings.Cut(path, "\t")
+	return path
 }
 
 func decodeGitPath(p string) string {
