@@ -892,6 +892,7 @@ func (s *Service) startJob(parent, jobParent context.Context, releaseSlot func()
 			outcome.Status = store.JobStatusDone
 			if result.Draft.HeadSHA != "" || result.Draft.ID != "" {
 				outcome.Draft = &result.Draft
+				outcome.AutoPost = cfg.Watch.AutoPost
 			}
 		case errors.Is(err, context.Canceled) && parent.Err() != nil:
 			outcome.Retry, outcome.Attempts, outcome.Error = true, job.Attempts, err.Error()
@@ -908,14 +909,16 @@ func (s *Service) startJob(parent, jobParent context.Context, releaseSlot func()
 			s.logf("resolve job %d: %v (running jobs are recovered on restart)", job.ID, resolveErr)
 			return
 		}
-		if status == store.JobStatusDone {
-			if cfg.Watch.AutoPost && result.Draft.ID != "" {
-				postCtx, postCancel := context.WithTimeout(parent, 2*time.Minute)
-				_, postErr := runner.Post(postCtx, runner.Deps{Config: cfg, DB: s.db, GitHub: s.github}, result.Draft.ID, nil, func(store.Draft, string) bool { return true })
-				postCancel()
-				if postErr != nil {
-					s.logf("auto-post %s#%d draft %s: %v", job.Repo, job.Number, result.Draft.ID, postErr)
-				}
+		if status == store.JobStatusRunning {
+			postCtx, postCancel := context.WithTimeout(parent, 2*time.Minute)
+			_, postErr := runner.Post(postCtx, runner.Deps{Config: cfg, DB: s.db, GitHub: s.github}, result.Draft.ID, nil, func(store.Draft, string) bool { return true })
+			postCancel()
+			if postErr != nil {
+				s.logf("auto-post %s#%d draft %s: %v", job.Repo, job.Number, result.Draft.ID, postErr)
+			}
+			if err := s.db.FinishServiceAutoPost(job.ID, postErr != nil && parent.Err() != nil); err != nil {
+				s.logf("finish auto-post for job %d: %v (running jobs are recovered on restart)", job.ID, err)
+				return
 			}
 		}
 		if parent.Err() == nil {

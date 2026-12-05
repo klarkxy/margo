@@ -523,6 +523,12 @@ func (db *DB) RecoverRunningServiceJobs(debounce time.Duration) error {
 		return err
 	}
 	for _, job := range jobs {
+		if job.Stage == autoPostStage {
+			if err := finishServiceAutoPostTx(tx, job, true); err != nil {
+				return err
+			}
+			continue
+		}
 		if _, _, err := resolveServiceJobTx(tx, job, JobOutcome{Retry: true, Attempts: job.Attempts}, debounce); err != nil {
 			return err
 		}

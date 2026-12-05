@@ -247,6 +247,47 @@ func TestWatchStartsSurviveRetryAndRecoveryAndEnforceLimits(t *testing.T) {
 	}
 }
 
+func TestRecoverServiceAutoPostUsesSavedReceiptWithoutRequeueing(t *testing.T) {
+	for _, posted := range []bool{false, true} {
+		name, wantStatus := "no receipt", JobStatusError
+		if posted {
+			name, wantStatus = "posted", JobStatusDone
+		}
+		t.Run(name, func(t *testing.T) {
+			db, _ := openTestDB(t)
+			id := enqueueTransitionJob(t, db, JobKindWatch, 1)
+			claimTransitionJob(t, db, id, time.Now())
+			draft := Draft{Owner: "o", Repo: "r", Number: 1, HeadSHA: "aaa"}
+			status, err := db.ResolveServiceJob(id, JobOutcome{Status: JobStatusDone, Draft: &draft, AutoPost: true}, 0)
+			if err != nil || status != JobStatusRunning || draft.ID == "" {
+				t.Fatalf("stage auto-post: %q, %v, draft=%#v", status, err, draft)
+			}
+			if posted {
+				if _, _, err := db.ClaimDraft(draft.ID); err != nil {
+					t.Fatal(err)
+				}
+				if err := db.MarkDraftPosted(draft.ID, PostRecord{ReviewID: 123, PostedAt: time.Now()}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := db.RecoverRunningServiceJobs(time.Minute); err != nil {
+				t.Fatal(err)
+			}
+			jobs, err := db.ListJobs(0)
+			if err != nil || len(jobs) != 1 || jobs[0].Status != wantStatus || jobs[0].DraftID != draft.ID {
+				t.Fatalf("recovered jobs: %#v, %v", jobs, err)
+			}
+			if !posted && !strings.Contains(jobs[0].Error, "verify the review on GitHub") {
+				t.Fatalf("missing interruption diagnostic: %#v", jobs[0])
+			}
+			saved, err := db.LoadDraft(draft.ID)
+			if err != nil || (saved.Posted != nil) != posted {
+				t.Fatalf("saved draft: %#v, %v", saved, err)
+			}
+		})
+	}
+}
+
 func TestConcurrentWatchClaimsShareQuota(t *testing.T) {
 	db, _ := openTestDB(t)
 	enqueueTransitionJob(t, db, JobKindWatch, 1)
