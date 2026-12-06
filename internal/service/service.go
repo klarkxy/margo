@@ -927,7 +927,7 @@ func (s *Service) startJob(parent, jobParent context.Context, releaseSlot func()
 			if postErr != nil {
 				s.logf("auto-post %s#%d draft %s: %v", job.Repo, job.Number, result.Draft.ID, postErr)
 			}
-			if err := s.db.FinishServiceAutoPost(job.ID, postErr != nil && parent.Err() != nil); err != nil {
+			if err := s.db.FinishServiceAutoPost(job.ID, postErr != nil && parent.Err() != nil, settings.Debounce); err != nil {
 				s.logf("finish auto-post for job %d: %v (running jobs are recovered on restart)", job.ID, err)
 				return
 			}

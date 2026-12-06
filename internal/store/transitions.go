@@ -177,7 +177,7 @@ func saveJobResultTx(tx *sql.Tx, job Job, outcome JobOutcome) (*Draft, error) {
 	return saved, finishJob(tx, job.ID, outcome.Status, outcome.Error)
 }
 
-func (db *DB) FinishServiceAutoPost(id int64, interrupted bool) error {
+func (db *DB) FinishServiceAutoPost(id int64, interrupted bool, debounce time.Duration) error {
 	tx, err := db.sql.Begin()
 	if err != nil {
 		return err
@@ -187,29 +187,46 @@ func (db *DB) FinishServiceAutoPost(id int64, interrupted bool) error {
 	if err != nil {
 		return err
 	}
-	if err := finishServiceAutoPostTx(tx, job, interrupted); err != nil {
+	if err := finishServiceAutoPostTx(tx, job, interrupted, false, debounce); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-func finishServiceAutoPostTx(tx *sql.Tx, job Job, interrupted bool) error {
-	if job.Kind == JobKindDirect || job.Status != JobStatusRunning || job.Stage != autoPostStage || job.DraftID == "" {
+func finishServiceAutoPostTx(tx *sql.Tx, job Job, interrupted, recovering bool, debounce time.Duration) error {
+	if job.Kind == JobKindDirect || job.Status != JobStatusRunning || job.Stage != autoPostStage {
 		return fmt.Errorf("job %d is not awaiting auto-post", job.ID)
 	}
-	status, message := JobStatusDone, ""
-	if interrupted {
-		draft, err := loadDraft(tx, job.DraftID)
-		if err != nil {
+	var draft Draft
+	if job.DraftID != "" {
+		var err error
+		draft, err = loadDraft(tx, job.DraftID)
+		if err != nil && !(interrupted && errors.Is(err, ErrDraftNotFound)) {
 			return err
 		}
-		if draft.Posted == nil {
-			status, message = JobStatusError, "auto-post interrupted; verify the review on GitHub before posting the saved draft"
+	} else if !interrupted {
+		return fmt.Errorf("job %d has no auto-post draft", job.ID)
+	}
+	status, message := JobStatusDone, ""
+	if interrupted && draft.Posted == nil {
+		status, message = JobStatusError, "auto-post interrupted; verify the review on GitHub before posting the saved draft"
+		if draft.ID == "" {
+			message = "auto-post interrupted; saved draft is missing"
+		}
+		if recovering && draft.ID != "" {
+			if _, err := tx.Exec(`UPDATE drafts SET posting = 0, posting_at = NULL, posting_token = NULL WHERE id = ?`, draft.ID); err != nil {
+				return err
+			}
 		}
 	}
-	stage := "save"
-	if err := updateJob(tx, job.ID, JobUpdate{Stage: &stage}); err != nil {
+	if _, err := tx.Exec(`UPDATE jobs SET stage = 'save', cancel_requested = 0 WHERE id = ?`, job.ID); err != nil {
 		return err
 	}
-	return finishJob(tx, job.ID, status, message)
+	if err := finishJob(tx, job.ID, status, message); err != nil {
+		return err
+	}
+	if job.CancelRequested == CancelRestart && (draft.Posted == nil || job.Kind == JobKindQueued) {
+		return replaceServiceJobTx(tx, job, debounce)
+	}
+	return nil
 }
