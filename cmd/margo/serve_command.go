@@ -52,9 +52,9 @@ func runServeStatus(ctx context.Context, stdout, stderr io.Writer) int {
 	}
 	switch status.Compatibility() {
 	case api.ServiceSchemaOlder:
-		fmt.Fprintln(stderr, "The service schema is older than this CLI expects. Back up the database before restarting with the updated CLI.")
+		fmt.Fprintln(stderr, "The service reports an older database schema. Back up the database before restarting with the updated CLI; a backup made after migration cannot be used to roll back the schema.")
 	case api.ServiceSchemaNewer:
-		fmt.Fprintln(stderr, "The service schema is newer than this CLI supports. Update the CLI to match the service.")
+		fmt.Fprintln(stderr, "The database schema is newer than this CLI supports. Update the CLI and restart the service with a build that supports this schema.")
 	case api.ServiceBuildMismatch:
 		fmt.Fprintln(stderr, "The running service build differs from this CLI. If you just upgraded, restart the service with the updated CLI.")
 	}

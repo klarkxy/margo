@@ -82,6 +82,12 @@ func (db *DB) Close() error {
 	return db.sql.Close()
 }
 
+func (db *DB) CurrentSchemaVersion() (int, error) {
+	var version int
+	err := db.sql.QueryRow(`SELECT version FROM schema_version LIMIT 1`).Scan(&version)
+	return version, err
+}
+
 var migrations = []func(*sql.Tx) error{
 	migrateV1,
 	migrateV2,

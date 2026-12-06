@@ -231,6 +231,11 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 	}
 	h := &Handler{mux: http.NewServeMux()}
 	h.mux.HandleFunc("GET /api/status", func(w http.ResponseWriter, r *http.Request) {
+		schemaVersion, err := db.CurrentSchemaVersion()
+		if err != nil {
+			writeError(w, err)
+			return
+		}
 		counts, publishCounts, watchHour, watchDay, err := db.JobStatusSummary(time.Now())
 		if err != nil {
 			writeError(w, err)
@@ -248,7 +253,7 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 				}
 			}
 		}
-		status := Status{Version: buildVersion, SchemaVersion: store.SchemaVersion, Paused: db.Paused(), Language: language, Jobs: counts, Publish: publishCounts}
+		status := Status{Version: buildVersion, SchemaVersion: schemaVersion, Paused: db.Paused(), Language: language, Jobs: counts, Publish: publishCounts}
 		status.Watch.Hour = watchHour
 		status.Watch.HourLimit = settings.PerHour
 		status.Watch.Day = watchDay

@@ -15,8 +15,8 @@ var stringTable = map[string]map[string]string{
 
 		"serviceBuild":          "服务 %s · 数据库架构 %s",
 		"serviceUnknownVersion": "未知",
-		"serviceOlderSchema":    "服务的数据库架构较旧。备份后，使用更新后的程序重启服务。",
-		"serviceNewerSchema":    "服务的数据库架构较新。请将托盘更新至与服务匹配的版本。",
+		"serviceOlderSchema":    "服务报告的数据库架构较旧。备份后用新版重启服务；迁移后的备份不能用于回退架构。",
+		"serviceNewerSchema":    "数据库架构较新。请更新托盘，并用支持该架构的版本重启服务。",
 		"serviceDifferentBuild": "运行中的服务与托盘版本不同。如果刚完成升级，请使用更新后的程序重启服务。",
 
 		"refreshDrafts":      "审查草稿",
@@ -229,8 +229,8 @@ var stringTable = map[string]map[string]string{
 
 		"serviceBuild":          "サービス %s · DB スキーマ %s",
 		"serviceUnknownVersion": "不明",
-		"serviceOlderSchema":    "サービスの DB スキーマが古いです。バックアップしてから更新後のサービスを起動してください。",
-		"serviceNewerSchema":    "サービスの DB スキーマが新しいです。トレイをサービスと同じバージョンに更新してください。",
+		"serviceOlderSchema":    "サービスが報告した DB スキーマは古いです。バックアップ後に更新版で再起動してください。移行後のバックアップではスキーマを元に戻せません。",
+		"serviceNewerSchema":    "DB スキーマが新しいです。トレイを更新し、このスキーマに対応するバージョンでサービスを再起動してください。",
 		"serviceDifferentBuild": "サービスとトレイのビルドが異なります。更新直後なら、更新後のサービスを起動し直してください。",
 
 		"refreshDrafts":      "レビューの下書き",
@@ -443,8 +443,8 @@ var stringTable = map[string]map[string]string{
 
 		"serviceBuild":          "Service %s · schema %s",
 		"serviceUnknownVersion": "unknown",
-		"serviceOlderSchema":    "The service schema is older. Back up the database before restarting with the updated binary.",
-		"serviceNewerSchema":    "The service schema is newer. Update the tray to match the service.",
+		"serviceOlderSchema":    "The service reports an older schema. Back up before restarting with the updated binary; a post-migration backup cannot roll back the schema.",
+		"serviceNewerSchema":    "The database schema is newer. Update the tray and restart the service with a build that supports this schema.",
 		"serviceDifferentBuild": "The service and tray builds differ. If you just upgraded, restart the service with the updated binary.",
 
 		"refreshDrafts":      "Review drafts",
