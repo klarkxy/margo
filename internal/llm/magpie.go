@@ -335,14 +335,14 @@ func listMagpieModelsOnce(ctx context.Context, provider Provider) ([]MagpieModel
 	if _, err := ValidateBaseURL(provider.BaseURL); err != nil {
 		return nil, fmt.Errorf("provider %q: %w", provider.Name, err)
 	}
-	timeout := attemptTimeout(ctx)
-	child, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
 	if provider.InstanceID != "" {
-		if err := verifyMagpieIdentityWithTimeout(ctx, provider.BaseURL, provider.InstanceID, defaultHTTPClient, timeout); err != nil {
+		if err := verifyMagpieIdentityWithTimeout(ctx, provider.BaseURL, provider.InstanceID, defaultHTTPClient, attemptTimeout(ctx)); err != nil {
 			return nil, fmt.Errorf("provider %q: %w", provider.Name, err)
 		}
 	}
+	timeout := attemptTimeout(ctx)
+	child, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	req, err := http.NewRequestWithContext(child, http.MethodGet, endpoint(provider.BaseURL, "/v1/models"), nil)
 	if err != nil {
 		return nil, err

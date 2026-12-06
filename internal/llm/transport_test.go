@@ -424,4 +424,13 @@ func TestVerifyMagpieIdentityTimeoutIsTransientNotDeadlineExceeded(t *testing.T)
 	if !errors.As(err, &netErr) || !netErr.Timeout() {
 		t.Fatalf("expected transient net.Error timeout, got %T: %v", err, err)
 	}
+
+	// When the parent context itself expires first, preserve context.DeadlineExceeded.
+	magpieProbeTimeout = 2 * time.Second
+	parentCtx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	err = verifyMagpieIdentity(parentCtx, srv.URL, "inst-1", srv.Client())
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected parent context.DeadlineExceeded, got %v", err)
+	}
 }
