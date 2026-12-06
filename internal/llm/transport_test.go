@@ -342,10 +342,33 @@ func TestMagpieRequiresExplicitAuthorizationAndVerifiedLocalSettings(t *testing.
 		t.Fatalf("unexpected resolved magpie provider: %+v", providers)
 	}
 
-	// 4b. Subsequent call re-verifies /api/hello live (no stale positive cache on port takeover).
+	// 4b. Already-constructed Client and ListMagpieModels re-verify /api/hello before sending keys/body.
+	client := &Client{Provider: Provider{
+		Name:       providers[0].Name,
+		Protocol:   ProtocolAnthropic,
+		BaseURL:    providers[0].BaseURL,
+		APIKey:     providers[0].APIKey,
+		InstanceID: providers[0].InstanceID,
+	}, IdleTimeout: time.Second}
 	servedInstanceID.Store("inst-impostor-999")
 	if _, err := ProvidersForConfig(context.Background(), store.Config{AllowLocalMagpie: true}); err == nil {
 		t.Fatal("expected ProvidersForConfig to reject local magpie after instance_id changed on same port")
+	}
+	var streamErr error
+	for _, err := range client.Stream(context.Background(), Request{
+		Model:    "claude-sonnet-4-5",
+		Messages: []Message{TextMessage("user", "secret code")},
+	}) {
+		if err != nil {
+			streamErr = err
+			break
+		}
+	}
+	if streamErr == nil || !strings.Contains(streamErr.Error(), "instance_id mismatch") {
+		t.Fatalf("expected existing Client.Stream to reject port takeover, got %v", streamErr)
+	}
+	if _, err := ListMagpieModels(context.Background(), providers[0]); err == nil || !strings.Contains(err.Error(), "instance_id mismatch") {
+		t.Fatalf("expected ListMagpieModels to reject port takeover, got %v", err)
 	}
 	servedInstanceID.Store("inst-valid-123")
 

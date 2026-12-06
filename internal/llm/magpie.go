@@ -100,34 +100,47 @@ func DetectMagpie(ctx context.Context) (Provider, bool) {
 		key = "magpie-margo"
 	}
 	base := fmt.Sprintf("http://127.0.0.1:%d", port)
-
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/hello", nil)
-	if err != nil {
+	if err := verifyMagpieIdentity(ctx, base, expectedInstanceID, defaultHTTPClient); err != nil {
 		return Provider{}, false
 	}
-	req.Header.Set("User-Agent", "Margo/"+Version)
-	resp, err := defaultHTTPClient.Do(req)
+	return Provider{Name: "magpie", BaseURL: base, APIKey: key, InstanceID: expectedInstanceID}, true
+}
+
+func verifyMagpieIdentity(ctx context.Context, baseURL, expectedInstanceID string, httpClient *http.Client) error {
+	expected := strings.TrimSpace(expectedInstanceID)
+	if expected == "" {
+		return errors.New("local magpie instance_id is required")
+	}
+	if httpClient == nil {
+		httpClient = defaultHTTPClient
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, strings.TrimRight(baseURL, "/")+"/api/hello", nil)
 	if err != nil {
-		return Provider{}, false
+		return err
+	}
+	req.Header.Set("User-Agent", "Margo/"+Version)
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("verify local magpie identity: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return Provider{}, false
+		return fmt.Errorf("verify local magpie identity: unexpected status %d", resp.StatusCode)
 	}
 	var hello struct {
 		Name       string `json:"name"`
 		InstanceID string `json:"instance_id"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&hello); err != nil || hello.Name != "magpie" {
-		return Provider{}, false
+		return errors.New("verify local magpie identity: endpoint is not a trusted magpie gateway")
 	}
-	actualInstanceID := strings.TrimSpace(hello.InstanceID)
-	if subtle.ConstantTimeCompare([]byte(actualInstanceID), []byte(expectedInstanceID)) != 1 {
-		return Provider{}, false
+	actual := strings.TrimSpace(hello.InstanceID)
+	if subtle.ConstantTimeCompare([]byte(actual), []byte(expected)) != 1 {
+		return errors.New("verify local magpie identity: instance_id mismatch")
 	}
-	return Provider{Name: "magpie", BaseURL: base, APIKey: key}, true
+	return nil
 }
 
 type MagpieModel struct {
@@ -289,6 +302,11 @@ func listMagpieModelsOnce(ctx context.Context, provider Provider) ([]MagpieModel
 	timeout := attemptTimeout(ctx)
 	child, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	if provider.InstanceID != "" {
+		if err := verifyMagpieIdentity(child, provider.BaseURL, provider.InstanceID, defaultHTTPClient); err != nil {
+			return nil, fmt.Errorf("provider %q: %w", provider.Name, err)
+		}
+	}
 	req, err := http.NewRequestWithContext(child, http.MethodGet, endpoint(provider.BaseURL, "/v1/models"), nil)
 	if err != nil {
 		return nil, err

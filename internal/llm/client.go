@@ -20,11 +20,12 @@ const (
 )
 
 type Provider struct {
-	Name      string `json:"name"`
-	Protocol  string `json:"protocol,omitempty"`
-	BaseURL   string `json:"base_url"`
-	APIKeyEnv string `json:"api_key_env,omitempty"`
-	APIKey    string `json:"-"`
+	Name       string `json:"name"`
+	Protocol   string `json:"protocol,omitempty"`
+	BaseURL    string `json:"base_url"`
+	APIKeyEnv  string `json:"api_key_env,omitempty"`
+	APIKey     string `json:"-"`
+	InstanceID string `json:"-"`
 }
 
 type Client struct {
@@ -159,7 +160,13 @@ func (c *Client) post(ctx context.Context, protocol string, payload any, session
 	if err != nil {
 		return nil, err
 	}
-	resp, err := c.httpClient().Do(req)
+	httpClient := c.httpClient()
+	if c.Provider.InstanceID != "" {
+		if err := verifyMagpieIdentity(ctx, c.Provider.BaseURL, c.Provider.InstanceID, httpClient); err != nil {
+			return nil, fmt.Errorf("provider %q: %w", c.Provider.Name, err)
+		}
+	}
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
