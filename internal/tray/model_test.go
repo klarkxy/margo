@@ -262,6 +262,45 @@ func TestRefreshAdoptsConfigRepairSnapshot(t *testing.T) {
 	}
 }
 
+func TestBackgroundConfigRepairPreservesDirtyFormUntilReload(t *testing.T) {
+	ctx := context.Background()
+	cfg := store.DefaultConfig()
+	cfg.Repos = []store.RepoConfig{{Name: "acme/widget"}}
+	f := &configReadClient{snapshot: api.ConfigSnapshot{Config: cfg, Revision: "original"}}
+	m := NewModel(f)
+	m.SetWindowVisible(true)
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	m.syncConfigFormUI()
+	formGen := m.cfgFormGen
+	m.cfgForm.Repos[0].Watch = true
+	m.editingRepoPaths["acme/widget"] = true
+	m.cfgForm.Repos[0].Path = "/unsaved"
+	m.cfgDirty = true
+
+	f.snapshot.Revision = "corrupt"
+	f.err = &api.Error{Status: http.StatusBadRequest, Message: "invalid idle_timeout"}
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	m.syncConfigFormUI()
+	if !m.cfgDirty || m.cfgForm.Repos[0].Path != "/unsaved" || m.cfgRevision != "original" || m.cfgFormGen != formGen {
+		t.Fatalf("background repair replaced dirty form: dirty=%v path=%q revision=%q generation=%d", m.cfgDirty, m.cfgForm.Repos[0].Path, m.cfgRevision, m.cfgFormGen)
+	}
+	if m.configLoadError() != f.err || m.canRepairConfigForm() {
+		t.Fatal("config error should be visible and the old form must not be treated as a repair form")
+	}
+
+	if err := m.ReloadConfig(ctx); !errors.Is(err, f.err) {
+		t.Fatalf("reload: got %v, want %v", err, f.err)
+	}
+	m.syncConfigFormUI()
+	if m.cfgDirty || m.cfgForm.Repos[0].Path != "" || m.cfgRevision != "corrupt" || !m.canRepairConfigForm() {
+		t.Fatal("explicit reload did not install the repair form")
+	}
+}
+
 func TestConfigRepairSnapshotRequiresExplicitSave(t *testing.T) {
 	ctx := context.Background()
 	cfg := store.DefaultConfig()

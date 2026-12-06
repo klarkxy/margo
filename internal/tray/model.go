@@ -1411,7 +1411,7 @@ func (m *Model) applyConfigReadLocked(snap api.ConfigSnapshot, err error, force 
 		return
 	}
 	repair := err != nil && snap.Revision != ""
-	force = force || !m.configRepair && (repair || m.refresh.config.err != nil)
+	force = force || err == nil && !m.configRepair && m.refresh.config.err != nil
 	m.configRepair = repair
 	m.configConnectionErr = nil
 	m.refresh.config.record(err)
