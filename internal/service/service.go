@@ -976,8 +976,46 @@ func hasAnyUsage(u llm.Usage) bool {
 	return u.Total() > 0 || u.Reasoning > 0
 }
 
+func writeUsageReportAtomic(dir string, rep review.UsageReport) error {
+	out, err := json.MarshalIndent(rep, "", "  ")
+	if err != nil {
+		return err
+	}
+	out = append(out, '\n')
+	tmp, err := os.CreateTemp(dir, "usage-*.json")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(out); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, filepath.Join(dir, "usage.json")); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
 // mergePriorUsageFile carries forward token usage recorded in a previous
 // attempt's log directory before UpdateJob overwrites job.LogDir on retry.
+// If writing into nextDir fails, it best-effort persists the combined total
+// back into priorDir so the current attempt's tokens are still retained while
+// job.LogDir remains pointed at priorDir.
 func mergePriorUsageFile(priorDir, nextDir string, fallbackCurrent llm.Usage) error {
 	priorData, err := os.ReadFile(filepath.Join(priorDir, "usage.json"))
 	if errors.Is(err, os.ErrNotExist) {
@@ -1006,36 +1044,9 @@ func mergePriorUsageFile(priorDir, nextDir string, fallbackCurrent llm.Usage) er
 	current.CacheHitRate = current.Total.CacheHitRate()
 	current.ReasoningTokens = current.Total.Reasoning
 	current.ReasoningShare = current.Total.ReasoningShare()
-	out, err := json.MarshalIndent(current, "", "  ")
-	if err != nil {
+	if err := writeUsageReportAtomic(nextDir, current); err != nil {
+		_ = writeUsageReportAtomic(priorDir, current)
 		return err
 	}
-	out = append(out, '\n')
-	tmp, err := os.CreateTemp(nextDir, "usage-*.json")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(out); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpName, nextPath); err != nil {
-		return err
-	}
-	cleanup = false
 	return nil
 }

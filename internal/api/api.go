@@ -1198,7 +1198,7 @@ func buildMetrics(jobs []store.Job, doctor []store.DoctorResult, docErr error) M
 			}
 		}
 
-		if (job.Status == store.JobStatusDone || job.Status == store.JobStatusError || (job.Status == store.JobStatusCanceled && hasUsage && usage.Total() > 0)) && len(m.Recent) < 20 {
+		if (job.Status == store.JobStatusDone || job.Status == store.JobStatusError || (job.Status == store.JobStatusCanceled && hasUsage && (usage.Total() > 0 || usage.Reasoning > 0))) && len(m.Recent) < 20 {
 			m.Recent = append(m.Recent, RunMetric{
 				JobID:        job.ID,
 				Repo:         job.Repo,
