@@ -680,7 +680,20 @@ func (m *Model) telemetryUsageGapLine(metrics api.Metrics) string {
 	return fmt.Sprintf(m.Text("uUsageGap"), metrics.FinishedUsageJobs, metrics.FinishedUsageJobs+metrics.MissingUsageJobs, metrics.MissingUsageJobs)
 }
 
-func (m *Model) telemetryTokensKPI(metrics api.Metrics, loaded bool) (string, string) {
+func (m *Model) telemetryPendingSub(freshness panelFreshness) (string, bool) {
+	if !freshness.lastSuccess.IsZero() {
+		return "", false
+	}
+	if freshness.err != nil {
+		return "--", true
+	}
+	return m.Text("uLoadingMetrics"), true
+}
+
+func (m *Model) telemetryTokensKPI(metrics api.Metrics, freshness panelFreshness) (string, string) {
+	if sub, pending := m.telemetryPendingSub(freshness); pending {
+		return "--", sub
+	}
 	if metrics.UsageJobs == 0 {
 		if metrics.MissingUsageJobs > 0 {
 			return "--", fmt.Sprintf(m.Text("uUsageMissOnly"), metrics.MissingUsageJobs)
@@ -688,9 +701,6 @@ func (m *Model) telemetryTokensKPI(metrics api.Metrics, loaded bool) (string, st
 		if hasLegacyUsage(metrics.Usage) {
 			inTok := metrics.Usage.UncachedInput + metrics.Usage.CacheRead + metrics.Usage.CacheWrite
 			return formatTokens(metrics.Usage.Total()), fmt.Sprintf("IN %s / OUT %s", formatTokens(inTok), formatTokens(metrics.Usage.Output))
-		}
-		if !loaded {
-			return "--", m.Text("uLoadingMetrics")
 		}
 		return "--", m.Text("uNoUsage")
 	}
@@ -704,11 +714,11 @@ func (m *Model) telemetryTokensKPI(metrics api.Metrics, loaded bool) (string, st
 	return formatTokens(totalTok), base + " · " + fmt.Sprintf(m.Text("uUsageCov"), metrics.UsageJobs)
 }
 
-func (m *Model) telemetryCacheKPI(metrics api.Metrics, loaded bool) (string, string) {
+func (m *Model) telemetryCacheKPI(metrics api.Metrics, freshness panelFreshness) (string, string) {
+	if sub, pending := m.telemetryPendingSub(freshness); pending {
+		return "--", sub
+	}
 	if metrics.UsageJobs == 0 && !(metrics.MissingUsageJobs == 0 && hasLegacyUsage(metrics.Usage)) {
-		if !loaded {
-			return "--", m.Text("uLoadingMetrics")
-		}
 		return "--", m.Text("uNoUsage")
 	}
 	return formatPercent(metrics.CacheHitRate), formatTokens(metrics.Usage.CacheRead)
@@ -728,7 +738,10 @@ func telemetryRepoUsage(rm api.RepoMetrics) string {
 	return formatTokens(rm.Usage.Total())
 }
 
-func (m *Model) telemetrySpeedKPI(metrics api.Metrics) (string, string) {
+func (m *Model) telemetrySpeedKPI(metrics api.Metrics, freshness panelFreshness) (string, string) {
+	if sub, pending := m.telemetryPendingSub(freshness); pending {
+		return "--", sub
+	}
 	val := "--"
 	if metrics.AvgTokSec > 0 {
 		val = fmt.Sprintf("%.1f tok/s", metrics.AvgTokSec)
@@ -736,7 +749,10 @@ func (m *Model) telemetrySpeedKPI(metrics api.Metrics) (string, string) {
 	return val, fmt.Sprintf("%s %s", m.Text("uAvgDur"), formatDurationSec(metrics.AvgDurationSec))
 }
 
-func (m *Model) telemetrySuccessKPI(metrics api.Metrics) (string, string) {
+func (m *Model) telemetrySuccessKPI(metrics api.Metrics, freshness panelFreshness) (string, string) {
+	if sub, pending := m.telemetryPendingSub(freshness); pending {
+		return "--", sub
+	}
 	finished := metrics.DoneJobs + metrics.ErrorJobs
 	val := "--"
 	if finished > 0 {
@@ -784,10 +800,10 @@ func (m *Model) telemetryPage(c *ui.Context) {
 	loaded := !freshness.lastSuccess.IsZero()
 	freshLine, stale := m.telemetryFreshnessLine(freshness)
 	usageGapLine := m.telemetryUsageGapLine(metrics)
-	tokVal, tokSub := m.telemetryTokensKPI(metrics, loaded)
-	cacheVal, cacheSub := m.telemetryCacheKPI(metrics, loaded)
-	speedVal, speedSub := m.telemetrySpeedKPI(metrics)
-	successVal, successSub := m.telemetrySuccessKPI(metrics)
+	tokVal, tokSub := m.telemetryTokensKPI(metrics, freshness)
+	cacheVal, cacheSub := m.telemetryCacheKPI(metrics, freshness)
+	speedVal, speedSub := m.telemetrySpeedKPI(metrics, freshness)
+	successVal, successSub := m.telemetrySuccessKPI(metrics, freshness)
 	totalTok := metrics.Usage.Total()
 
 	ui.Scroll(c).Fill().Grow(1).Background(pal.Canvas).Children(func() {
@@ -929,8 +945,12 @@ func (m *Model) telemetryPage(c *ui.Context) {
 				ui.Column(c).Grow(1).MinWidth(340).Gap(16).Children(func() {
 					if metrics.TotalJobs == 0 {
 						emptyMsg := m.Text("uNoMetrics")
-						if !loaded && freshness.err == nil {
-							emptyMsg = m.Text("uLoadingMetrics")
+						if !loaded {
+							if freshness.err != nil {
+								emptyMsg = m.panelWarning("navTelemetry", freshness)
+							} else {
+								emptyMsg = m.Text("uLoadingMetrics")
+							}
 						}
 						m.sidebarEmpty(c, emptyMsg)
 						return

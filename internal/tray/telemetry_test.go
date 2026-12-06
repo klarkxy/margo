@@ -37,7 +37,9 @@ func TestTelemetryKPIScopeAndLabels(t *testing.T) {
 		AvgTokSec:         32.0,
 	}
 
-	val, sub := m.telemetrySuccessKPI(metrics)
+	loaded := panelFreshness{lastSuccess: time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)}
+
+	val, sub := m.telemetrySuccessKPI(metrics, loaded)
 	if val != "75.0%" {
 		t.Fatalf("success value = %q, want 75.0%%", val)
 	}
@@ -48,7 +50,7 @@ func TestTelemetryKPIScopeAndLabels(t *testing.T) {
 	}
 
 	// Zero finished jobs with queued jobs must show "--", not 0%.
-	queuedOnlyVal, queuedOnlySub := m.telemetrySuccessKPI(api.Metrics{TotalJobs: 2, QueuedJobs: 2})
+	queuedOnlyVal, queuedOnlySub := m.telemetrySuccessKPI(api.Metrics{TotalJobs: 2, QueuedJobs: 2}, loaded)
 	if queuedOnlyVal != "--" || !strings.Contains(queuedOnlySub, "0/0") || !strings.Contains(queuedOnlySub, "Q 2") {
 		t.Fatalf("queued-only success KPI = (%q, %q)", queuedOnlyVal, queuedOnlySub)
 	}
@@ -57,13 +59,13 @@ func TestTelemetryKPIScopeAndLabels(t *testing.T) {
 	if !strings.Contains(strings.ToLower(m.Text("uAvgSpeed")), "end-to-end") {
 		t.Fatalf("en uAvgSpeed = %q, want end-to-end label", m.Text("uAvgSpeed"))
 	}
-	speedVal, speedSub := m.telemetrySpeedKPI(metrics)
+	speedVal, speedSub := m.telemetrySpeedKPI(metrics, loaded)
 	if speedVal != "32.0 tok/s" || !strings.Contains(speedSub, "E2E avg") {
 		t.Fatalf("speed KPI = (%q, %q)", speedVal, speedSub)
 	}
 
 	// Partial usage coverage uses finished jobs (2/4) so canceled jobs with usage don't dilute the gap.
-	tokVal, tokSub := m.telemetryTokensKPI(metrics, true)
+	tokVal, tokSub := m.telemetryTokensKPI(metrics, loaded)
 	if tokVal != "2.4K" || !strings.Contains(tokSub, "2/4 (2 missing)") {
 		t.Fatalf("partial tokens KPI = (%q, %q)", tokVal, tokSub)
 	}
@@ -74,23 +76,39 @@ func TestTelemetryKPIScopeAndLabels(t *testing.T) {
 
 	// Missing usage for all finished jobs must not masquerade as zero tokens or 0% cache hit.
 	noUsage := api.Metrics{TotalJobs: 2, DoneJobs: 2, UsageJobs: 0, MissingUsageJobs: 2}
-	missTokVal, missTokSub := m.telemetryTokensKPI(noUsage, true)
+	missTokVal, missTokSub := m.telemetryTokensKPI(noUsage, loaded)
 	if missTokVal != "--" || !strings.Contains(missTokSub, "2") {
 		t.Fatalf("missing-usage tokens KPI = (%q, %q), want '--' and missing count", missTokVal, missTokSub)
 	}
-	missCacheVal, _ := m.telemetryCacheKPI(noUsage, true)
+	missCacheVal, _ := m.telemetryCacheKPI(noUsage, loaded)
 	if missCacheVal != "--" {
 		t.Fatalf("missing-usage cache KPI = %q, want '--'", missCacheVal)
 	}
 
-	// Unloaded initial state says loading instead of confirmed "no data".
-	loadLine, loadStale := m.telemetryFreshnessLine(panelFreshness{})
+	// Unloaded initial state says loading instead of confirmed "no data" or "0/0 · ERR 0".
+	unloaded := panelFreshness{}
+	loadLine, loadStale := m.telemetryFreshnessLine(unloaded)
 	if loadStale || !strings.Contains(loadLine, "Loading") {
 		t.Fatalf("unloaded freshness = (%q, stale=%v)", loadLine, loadStale)
 	}
-	loadTokVal, loadTokSub := m.telemetryTokensKPI(api.Metrics{}, false)
+	loadTokVal, loadTokSub := m.telemetryTokensKPI(api.Metrics{}, unloaded)
 	if loadTokVal != "--" || !strings.Contains(loadTokSub, "Loading") {
 		t.Fatalf("unloaded tokens KPI = (%q, %q)", loadTokVal, loadTokSub)
+	}
+	loadSuccVal, loadSuccSub := m.telemetrySuccessKPI(api.Metrics{}, unloaded)
+	if loadSuccVal != "--" || !strings.Contains(loadSuccSub, "Loading") {
+		t.Fatalf("unloaded success KPI = (%q, %q)", loadSuccVal, loadSuccSub)
+	}
+
+	// Initial fetch error before any load must show "--" (not "Loading" or "0/0 · ERR 0").
+	initErr := panelFreshness{err: errors.New("connection refused")}
+	errTokVal, errTokSub := m.telemetryTokensKPI(api.Metrics{}, initErr)
+	if errTokVal != "--" || errTokSub != "--" {
+		t.Fatalf("initial-error tokens KPI = (%q, %q), want ('--', '--')", errTokVal, errTokSub)
+	}
+	errSuccVal, errSuccSub := m.telemetrySuccessKPI(api.Metrics{}, initErr)
+	if errSuccVal != "--" || errSuccSub != "--" {
+		t.Fatalf("initial-error success KPI = (%q, %q), want ('--', '--')", errSuccVal, errSuccSub)
 	}
 
 	// Legacy service responses (no usage_jobs/missing_usage_jobs) still display non-zero usage and cache rate.
@@ -100,11 +118,11 @@ func TestTelemetryKPIScopeAndLabels(t *testing.T) {
 		Usage:        llm.Usage{UncachedInput: 500, CacheRead: 1500, Output: 400},
 		CacheHitRate: 0.75,
 	}
-	legTokVal, legTokSub := m.telemetryTokensKPI(legacy, true)
+	legTokVal, legTokSub := m.telemetryTokensKPI(legacy, loaded)
 	if legTokVal != "2.4K" || !strings.Contains(legTokSub, "IN 2.0K / OUT 400") {
 		t.Fatalf("legacy tokens KPI = (%q, %q)", legTokVal, legTokSub)
 	}
-	legCacheVal, _ := m.telemetryCacheKPI(legacy, true)
+	legCacheVal, _ := m.telemetryCacheKPI(legacy, loaded)
 	if legCacheVal != "75.0%" {
 		t.Fatalf("legacy cache KPI = %q, want 75.0%%", legCacheVal)
 	}
