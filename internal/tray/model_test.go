@@ -927,6 +927,39 @@ func TestHiddenRefreshRetriesConfigAfterConnectionFailure(t *testing.T) {
 	}
 }
 
+func TestConfigReconnectPreservesUnsavedEdits(t *testing.T) {
+	ctx := context.Background()
+	f := &fakeClient{hasCfg: true, cfg: store.DefaultConfig()}
+	f.cfg.Model = "original"
+	m := NewModel(f)
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	m.syncConfigFormUI()
+	m.cfgForm.Model = "unsaved"
+	m.cfgDirty = true
+	m.SetWindowVisible(true)
+	f.cfgErr = api.ErrNotRunning
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if freshness, _ := m.configLoadState(); !errors.Is(freshness.err, api.ErrNotRunning) {
+		t.Fatalf("config connection error was not recorded: %+v", freshness)
+	}
+	m.syncConfigFormUI()
+	f.cfgErr = nil
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if freshness, _ := m.configLoadState(); freshness.err != nil {
+		t.Fatalf("config error after reconnect: %v", freshness.err)
+	}
+	m.syncConfigFormUI()
+	if !m.cfgDirty || m.cfgForm.Model != "unsaved" || m.cfgBase.Model != "original" {
+		t.Fatalf("reconnect discarded unsaved edits: dirty=%v form=%q baseline=%q", m.cfgDirty, m.cfgForm.Model, m.cfgBase.Model)
+	}
+}
+
 func TestConfigRecoveryReplacesDirtyFormAndClearsTooltipWarning(t *testing.T) {
 	ctx := context.Background()
 	f := &fakeClient{status: api.Status{Language: "en"}, hasCfg: true, cfg: store.DefaultConfig()}
