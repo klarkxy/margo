@@ -106,7 +106,25 @@ func DetectMagpie(ctx context.Context) (Provider, bool) {
 	return Provider{Name: "magpie", BaseURL: base, APIKey: key, InstanceID: expectedInstanceID}, true
 }
 
+var magpieProbeTimeout = 2 * time.Second
+
+// magpieProbeTimeoutError reports an internal /api/hello identity-probe timeout
+// while the caller's context is still valid. It implements net.Error so the
+// service classifies it as transient and retries, without unwrapping to
+// context.DeadlineExceeded.
+type magpieProbeTimeoutError struct{ timeout time.Duration }
+
+func (e magpieProbeTimeoutError) Error() string {
+	return fmt.Sprintf("verify local magpie identity: no response within %s", e.timeout)
+}
+func (e magpieProbeTimeoutError) Timeout() bool   { return true }
+func (e magpieProbeTimeoutError) Temporary() bool { return true }
+
 func verifyMagpieIdentity(ctx context.Context, baseURL, expectedInstanceID string, httpClient *http.Client) error {
+	return verifyMagpieIdentityWithTimeout(ctx, baseURL, expectedInstanceID, httpClient, magpieProbeTimeout)
+}
+
+func verifyMagpieIdentityWithTimeout(ctx context.Context, baseURL, expectedInstanceID string, httpClient *http.Client, timeout time.Duration) error {
 	expected := strings.TrimSpace(expectedInstanceID)
 	if expected == "" {
 		return errors.New("local magpie instance_id is required")
@@ -114,7 +132,10 @@ func verifyMagpieIdentity(ctx context.Context, baseURL, expectedInstanceID strin
 	if httpClient == nil {
 		httpClient = defaultHTTPClient
 	}
-	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	if timeout <= 0 {
+		timeout = magpieProbeTimeout
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, strings.TrimRight(baseURL, "/")+"/api/hello", nil)
 	if err != nil {
@@ -123,6 +144,12 @@ func verifyMagpieIdentity(ctx context.Context, baseURL, expectedInstanceID strin
 	req.Header.Set("User-Agent", "Margo/"+Version)
 	resp, err := httpClient.Do(req)
 	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if errors.Is(err, context.DeadlineExceeded) || probeCtx.Err() == context.DeadlineExceeded {
+			return magpieProbeTimeoutError{timeout: timeout}
+		}
 		return fmt.Errorf("verify local magpie identity: %w", err)
 	}
 	defer resp.Body.Close()
@@ -133,7 +160,16 @@ func verifyMagpieIdentity(ctx context.Context, baseURL, expectedInstanceID strin
 		Name       string `json:"name"`
 		InstanceID string `json:"instance_id"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&hello); err != nil || hello.Name != "magpie" {
+	if err := json.NewDecoder(resp.Body).Decode(&hello); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if errors.Is(err, context.DeadlineExceeded) || probeCtx.Err() == context.DeadlineExceeded {
+			return magpieProbeTimeoutError{timeout: timeout}
+		}
+		return errors.New("verify local magpie identity: endpoint is not a trusted magpie gateway")
+	}
+	if hello.Name != "magpie" {
 		return errors.New("verify local magpie identity: endpoint is not a trusted magpie gateway")
 	}
 	actual := strings.TrimSpace(hello.InstanceID)
@@ -303,7 +339,7 @@ func listMagpieModelsOnce(ctx context.Context, provider Provider) ([]MagpieModel
 	child, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	if provider.InstanceID != "" {
-		if err := verifyMagpieIdentity(child, provider.BaseURL, provider.InstanceID, defaultHTTPClient); err != nil {
+		if err := verifyMagpieIdentityWithTimeout(ctx, provider.BaseURL, provider.InstanceID, defaultHTTPClient, timeout); err != nil {
 			return nil, fmt.Errorf("provider %q: %w", provider.Name, err)
 		}
 	}

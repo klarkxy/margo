@@ -3,8 +3,10 @@ package llm
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -394,5 +396,32 @@ func TestMagpieRequiresExplicitAuthorizationAndVerifiedLocalSettings(t *testing.
 	}
 	if len(providers) != 1 || providers[0].BaseURL != srv.URL {
 		t.Fatalf("unexpected explicit loopback provider: %+v", providers)
+	}
+}
+
+func TestVerifyMagpieIdentityTimeoutIsTransientNotDeadlineExceeded(t *testing.T) {
+	oldTimeout := magpieProbeTimeout
+	magpieProbeTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { magpieProbeTimeout = oldTimeout })
+
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-release
+	}))
+	defer func() {
+		close(release)
+		srv.Close()
+	}()
+
+	err := verifyMagpieIdentity(context.Background(), srv.URL, "inst-1", srv.Client())
+	if err == nil {
+		t.Fatal("expected probe timeout error")
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("probe timeout must not unwrap to context.DeadlineExceeded: %v", err)
+	}
+	var netErr net.Error
+	if !errors.As(err, &netErr) || !netErr.Timeout() {
+		t.Fatalf("expected transient net.Error timeout, got %T: %v", err, err)
 	}
 }
