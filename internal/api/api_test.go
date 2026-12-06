@@ -104,13 +104,44 @@ func TestAuthAndHost(t *testing.T) {
 
 func TestEnqueueAndClientError(t *testing.T) {
 	f := newAPIFixture(t)
-	w := f.request(t, "POST", "/api/jobs", "Bearer "+f.token, f.addr, `{"pr":"o/r#7","model":"m2","timeout":"10m"}`)
+	w := f.request(t, "POST", "/api/jobs", "Bearer "+f.token, f.addr, `{"pr":"o/r#7","model":"m2","effort":"high","plan":"groups","timeout":"10m","full":true}`)
 	if w.Code != 200 {
 		t.Fatalf("enqueue %d %s", w.Code, w.Body.String())
 	}
-	jobs, _ := f.db.ListJobs(0)
-	if len(jobs) != 1 || jobs[0].Kind != store.JobKindQueued || !strings.Contains(jobs[0].Request, "m2") && strings.Contains(jobs[0].Request, "10m") {
-		t.Fatalf("jobs %#v", jobs)
+	var response struct {
+		JobID int64 `json:"job_id"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode enqueue response: %v", err)
+	}
+	jobs, err := f.db.ListJobs(0)
+	if err != nil {
+		t.Fatalf("list jobs: %v", err)
+	}
+	if len(jobs) != 1 {
+		t.Fatalf("got %d jobs, want 1", len(jobs))
+	}
+	job := jobs[0]
+	if response.JobID <= 0 || response.JobID != job.ID {
+		t.Fatalf("response job ID %d, want stored job ID %d", response.JobID, job.ID)
+	}
+	if job.Kind != store.JobKindQueued || job.Repo != "o/r" || job.Number != 7 {
+		t.Fatalf("got %s job for %s#%d, want queued job for o/r#7", job.Kind, job.Repo, job.Number)
+	}
+	type queuedRequest struct {
+		Model   string `json:"model"`
+		Effort  string `json:"effort"`
+		Plan    string `json:"plan"`
+		Timeout string `json:"timeout"`
+		Full    bool   `json:"full"`
+	}
+	var got queuedRequest
+	if err := json.Unmarshal([]byte(job.Request), &got); err != nil {
+		t.Fatalf("decode queued request: %v", err)
+	}
+	want := queuedRequest{Model: "m2", Effort: "high", Plan: "groups", Timeout: "10m", Full: true}
+	if got != want {
+		t.Fatalf("queued request = %+v, want %+v", got, want)
 	}
 	w = f.request(t, "POST", "/api/jobs", "Bearer "+f.token, f.addr, `{"pr":"bad"}`)
 	if w.Code != 400 {
