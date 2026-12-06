@@ -854,7 +854,7 @@ func (s *Service) autoPostDraft(ctx context.Context, job store.Job, draftID stri
 	cfg, err := s.loadConfig()
 	if err != nil {
 		outcome.PublishStatus = store.JobPublishFailed
-		outcome.PublishError = fmt.Sprintf("load config: %v", err)
+		outcome.PublishError = llm.SanitizeErrorText(fmt.Sprintf("load config: %v", err))
 		outcome.PublishWarnings = []string{fmt.Sprintf("After fixing the configuration, post the draft with: margo post %s", draftID)}
 		s.logf("auto-post %s#%d draft %s: %s", job.Repo, job.Number, draftID, outcome.PublishError)
 		return outcome
@@ -869,13 +869,13 @@ func (s *Service) autoPostDraft(ctx context.Context, job store.Job, draftID stri
 	outcome.PublishWarnings = posted.Warnings
 	if err != nil {
 		outcome.PublishStatus = store.JobPublishFailed
-		outcome.PublishError = err.Error()
+		outcome.PublishError = llm.SanitizeErrorText(err.Error())
 		if posted.ReviewAttempted {
 			outcome.PublishWarnings = append(outcome.PublishWarnings, fmt.Sprintf("The review may already be on GitHub. Check the PR first; if the review is absent and the draft is still open, retry with: margo post %s", draftID))
 		} else if !errors.Is(err, runner.ErrRefused) && !errors.Is(err, runner.ErrUsage) {
 			outcome.PublishWarnings = append(outcome.PublishWarnings, fmt.Sprintf("If the draft is still open, retry with: margo post %s", draftID))
 		}
-		s.logf("auto-post %s#%d draft %s: %v", job.Repo, job.Number, draftID, err)
+		s.logf("auto-post %s#%d draft %s: %s", job.Repo, job.Number, draftID, outcome.PublishError)
 	}
 	return outcome
 }

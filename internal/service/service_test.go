@@ -73,7 +73,7 @@ func newFixture(t *testing.T, who string) *fixture {
 		case "/repos/o/r/pulls/1/reviews":
 			f.reviewPosts.Add(1)
 			if status := f.reviewStatus.Load(); status != 0 {
-				http.Error(w, "create review failed", int(status))
+				http.Error(w, `{"message":"create review failed: Bearer fake-review-token"}`, int(status))
 				return
 			}
 			var request gh.ReviewRequest
@@ -856,13 +856,13 @@ func TestWorkerAutoPostsRecoveredOwnerWatchJobWhilePollingPaused(t *testing.T) {
 }
 
 func TestWorkerAutoPostReportsConfigReloadFailure(t *testing.T) {
-	f, jobID, draft, _ := setupAutoPostWorkerTest(t, store.JobKindWatch, true, []finding.Finding{autoPostTestFinding()})
+	f, jobID, draft, logs := setupAutoPostWorkerTest(t, store.JobKindWatch, true, []finding.Finding{autoPostTestFinding()})
 	loadConfig := f.svc.loadConfig
 	loads := 0
 	f.svc.loadConfig = func() (store.Config, error) {
 		loads++
 		if loads > 1 {
-			return store.Config{}, errors.New("invalid config JSON")
+			return store.Config{}, errors.New("invalid config JSON: api_key=fake-config-token")
 		}
 		return loadConfig()
 	}
@@ -874,12 +874,21 @@ func TestWorkerAutoPostReportsConfigReloadFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if job.PublishStatus != store.JobPublishFailed || job.PublishError != "load config: invalid config JSON" ||
+	const wantError = "load config: invalid config JSON: api_key=[REDACTED]"
+	if job.PublishStatus != store.JobPublishFailed || job.PublishError != wantError ||
 		len(job.PublishWarnings) != 1 || !strings.Contains(job.PublishWarnings[0], "margo post "+draft.ID) {
 		t.Fatalf("publication: %+v", job.JobPublication)
 	}
 	if got := f.count.Load(); got != 0 {
 		t.Fatalf("GitHub requests: %d", got)
+	}
+	select {
+	case line := <-logs:
+		if !strings.HasSuffix(line, wantError) {
+			t.Fatal("config failure log does not contain the sanitized error")
+		}
+	default:
+		t.Fatal("auto-post config failure not logged")
 	}
 }
 
@@ -940,6 +949,9 @@ func TestWorkerAutoPostFailureLeavesDraftOpenUnclaimedAndLogs(t *testing.T) {
 		if !strings.Contains(line, "auto-post o/r#1 draft "+draft.ID+":") {
 			t.Fatalf("log %q", line)
 		}
+		if !strings.HasSuffix(line, "create review failed: Bearer [REDACTED]") {
+			t.Fatal("GitHub failure log does not contain the sanitized error")
+		}
 	default:
 		t.Fatal("auto-post failure not logged")
 	}
@@ -963,6 +975,9 @@ func TestWorkerAutoPostFailureLeavesDraftOpenUnclaimedAndLogs(t *testing.T) {
 			!strings.Contains(job.PublishWarnings[0], "The review may already be on GitHub. Check the PR first") ||
 			!strings.Contains(job.PublishWarnings[0], "margo post "+draft.ID) {
 			t.Fatalf("status=%q error=%q publication=%+v", job.Status, job.Error, job.JobPublication)
+		}
+		if !strings.HasSuffix(job.PublishError, "create review failed: Bearer [REDACTED]") {
+			t.Fatal("job does not contain the sanitized GitHub error")
 		}
 	}
 	job, err := client.Job(ctx, jobID)
