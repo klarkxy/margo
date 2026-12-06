@@ -3,14 +3,14 @@ package finding
 import "testing"
 
 func TestFilterKnown(t *testing.T) {
-	known := []Finding{{ID: "a", Kind: KindBug, Path: "x.go", StartLine: 10, EndLine: 12}}
+	known := []Finding{{ID: "a", Kind: KindBug, Path: "x.go", StartLine: 10, EndLine: 12, Title: "Saving drops unknown roles"}}
 	for _, tc := range []struct {
 		name string
 		f    Finding
 		want bool
 	}{
 		{"same id", Finding{ID: "a", Kind: KindSecurity, Path: "y.go", StartLine: 1, EndLine: 1}, false},
-		{"nearby", Finding{ID: "b", Kind: KindBug, Path: "x.go", StartLine: 15, EndLine: 16}, false},
+		{"nearby distinct issue", Finding{ID: "b", Kind: KindBug, Path: "x.go", StartLine: 15, EndLine: 16, Title: "Role label ignores translations"}, true},
 		{"four lines", Finding{ID: "b", Kind: KindBug, Path: "x.go", StartLine: 16, EndLine: 17}, true},
 		{"different kind", Finding{ID: "b", Kind: KindSecurity, Path: "x.go", StartLine: 11, EndLine: 11}, true},
 	} {
