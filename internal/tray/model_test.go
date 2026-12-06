@@ -301,6 +301,85 @@ func TestBackgroundConfigRepairPreservesDirtyFormUntilReload(t *testing.T) {
 	}
 }
 
+func TestConfigPagesKeepDirtyFieldsVisibleDuringReadFailures(t *testing.T) {
+	ctx := context.Background()
+	cfg := store.DefaultConfig()
+	cfg.Repos = []store.RepoConfig{{Name: "acme/widget"}}
+	f := &configReadClient{
+		fakeClient: fakeClient{status: api.Status{Language: "en"}},
+		snapshot:   api.ConfigSnapshot{Config: cfg, Revision: "original"},
+	}
+	m := NewModel(f)
+	m.SetWindowVisible(true)
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	m.syncConfigFormUI()
+	m.customModelOpen = true
+	m.cfgForm.Model = "unsaved-model"
+	m.cfgForm.Repos[0].Watch = true
+	m.editingRepoPaths["acme/widget"] = true
+	m.cfgForm.Repos[0].Path = "/unsaved"
+	m.cfgDirty = true
+
+	for _, tc := range []struct {
+		name      string
+		statusErr error
+		configErr error
+		revision  string
+	}{
+		{name: "offline", statusErr: api.ErrNotRunning},
+		{name: "config timeout", configErr: context.DeadlineExceeded},
+		{name: "repair snapshot", configErr: &api.Error{Status: http.StatusBadRequest, Message: "invalid idle_timeout"}, revision: "corrupt"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f.statusErr, f.err, f.snapshot.Revision = tc.statusErr, tc.configErr, tc.revision
+			if _, err := m.Refresh(ctx); !errors.Is(err, tc.statusErr) {
+				t.Fatalf("refresh: got %v, want %v", err, tc.statusErr)
+			}
+			for _, page := range []struct {
+				id    int
+				value string
+			}{{PageConfig, "unsaved-model"}, {PageRepos, "/unsaved"}} {
+				m.SetActivePage(page.id)
+				view := ui.NewTester(m.View, 1360, 1300)
+				found := false
+				for _, field := range view.AccessAll() {
+					if field.Role == ui.RoleTextField && field.Value == page.value && field.Disabled {
+						found = true
+						break
+					}
+				}
+				_, discard := view.Find(m.Text("cfgDiscardReload"))
+				_, reload := view.Find(m.Text("cfgReload"))
+				_, save := view.Find(m.Text("cfgSave"))
+				if !found || !discard || reload || save {
+					t.Errorf("page %d: read-only edited field=%v discard and reload=%v plain reload=%v save=%v", page.id, found, discard, reload, save)
+				}
+			}
+		})
+	}
+}
+
+func TestFirstConfigRepairShowsReadErrorNotUnavailable(t *testing.T) {
+	f := &configReadClient{
+		fakeClient: fakeClient{status: api.Status{Language: "en"}},
+		snapshot:   api.ConfigSnapshot{Config: store.DefaultConfig(), Revision: "corrupt"},
+		err:        &api.Error{Status: http.StatusBadRequest, Message: "invalid idle_timeout"},
+	}
+	m := NewModel(f)
+	m.SetActivePage(PageConfig)
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	view := ui.NewTester(m.View, 1180, 760)
+	_, warning := view.Find("Config read failed: invalid idle_timeout")
+	_, save := view.Find(m.Text("cfgSave"))
+	if !warning || !save || view.HasText("Config unavailable") {
+		t.Fatalf("first repair: read error=%v save=%v unavailable=%v", warning, save, view.HasText("Config unavailable"))
+	}
+}
+
 func TestConfigRepairSnapshotRequiresExplicitSave(t *testing.T) {
 	ctx := context.Background()
 	cfg := store.DefaultConfig()

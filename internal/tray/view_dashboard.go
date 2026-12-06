@@ -255,22 +255,27 @@ func (m *Model) queueJobCard(c *ui.Context, job store.Job, canInspect bool) {
 		})
 }
 
-func (m *Model) renderConfigSaveActions(c *ui.Context, dirty bool, savedMsg string) {
+func (m *Model) renderConfigSaveActions(c *ui.Context, dirty, canSave bool, savedMsg string) {
+	reloadLabel := m.Text("cfgReload")
 	if dirty {
+		reloadLabel = m.Text("cfgDiscardReload")
 		dohnaSticker(c, m.Text("cfgUnsaved"), dohnaMagenta, dohnaPureWhite, -1.5)
-	} else if savedMsg != "" {
+	} else if canSave && savedMsg != "" {
 		dohnaSticker(c, savedMsg, dohnaLime, dohnaInk, -1.5)
 	}
-	if dohnaButton(c, m.Text("cfgReload"), variantSecondary).Clicked() {
+	if dohnaButton(c, reloadLabel, variantSecondary).Clicked() {
 		m.Run(m.ReloadConfig)
 	}
-	if dohnaButtonStyled(c, m.Text("cfgSave"), variantPrimary, 18, 8.5, 13).Clicked() {
+	if canSave && dohnaButtonStyled(c, m.Text("cfgSave"), variantPrimary, 18, 8.5, 13).Clicked() {
 		m.saveForm()
 	}
 }
 
-func (m *Model) renderConfigLoadState(c *ui.Context, freshness panelFreshness, path string, showReload bool) {
+func (m *Model) renderConfigLoadState(c *ui.Context, freshness panelFreshness, path string, ready bool) {
 	warning := m.panelWarning("navConfig", freshness)
+	if ready && freshness.err != nil && freshness.lastSuccess.IsZero() {
+		warning = fmt.Sprintf(m.Text("cfgReadFailed"), firstLine(freshness.err.Error()))
+	}
 	pal := dohnaPal(c)
 	ui.Column(c).
 		FillWidth().
@@ -292,7 +297,7 @@ func (m *Model) renderConfigLoadState(c *ui.Context, freshness panelFreshness, p
 				}
 				ui.Text(c, m.Text("cfgLoading")).FontSize(13.5).Bold().TextColor(pal.Text)
 			}
-			if showReload && dohnaButton(c, m.Text("cfgReload"), variantPrimary).Clicked() {
+			if !ready && dohnaButton(c, m.Text("cfgReload"), variantPrimary).Clicked() {
 				m.Run(m.ReloadConfig)
 			}
 		})
@@ -323,9 +328,9 @@ func (m *Model) discoveredUnwatchedRepos(pulls []store.Pull) []string {
 func (m *Model) reposPage(c *ui.Context) {
 	pal := dohnaPal(c)
 	_, _, pulls, _, _, _ := m.Snapshot()
-	freshness, path := m.configLoadState()
 	ready, savedKey := m.syncConfigFormUI()
-	editable := ready && (freshness.err == nil || m.canRepairConfigForm())
+	freshness, path := m.configLoadState()
+	canSave := ready && (freshness.err == nil || m.canRepairConfigForm())
 	savedMsg := ""
 	if savedKey != "" {
 		savedMsg = m.Text("autoSaved")
@@ -345,21 +350,21 @@ func (m *Model) reposPage(c *ui.Context) {
 	ui.Scroll(c).Fill().Grow(1).Background(pal.Canvas).Children(func() {
 		ui.Column(c).Key("page:repos").Padding(20, 24, 28, 24).Gap(20).Transition(dohnaPanelTransition).Children(func() {
 			dohnaPageHero(c, "02 // "+m.Text("navRepos"), m.Text("cfgReposTitle"), "REPOS", func() {
-				if editable {
-					m.renderConfigSaveActions(c, dirty, savedMsg)
+				if ready {
+					m.renderConfigSaveActions(c, dirty, canSave, savedMsg)
 				}
 			})
 
-			if !editable || freshness.err != nil {
-				m.renderConfigLoadState(c, freshness, path, !editable)
+			if !ready || freshness.err != nil {
+				m.renderConfigLoadState(c, freshness, path, ready)
 			}
-			if !editable {
+			if !ready {
 				return
 			}
 
 			discovered := m.discoveredUnwatchedRepos(pulls)
 
-			ui.Row(c).FillWidth().Gap(24).AlignItems(ui.Start).Wrap().Children(func() {
+			ui.Row(c).FillWidth().Gap(24).AlignItems(ui.Start).Wrap().IgnoreInput(!canSave).AccessDisabled(!canSave).Children(func() {
 				// Left Control Rail: 1-Click Discovered Repos + Scope & Role Chips
 				ui.Column(c).Width(340).MinWidth(280).Gap(16).Children(func() {
 					ui.Column(c).
@@ -604,7 +609,7 @@ func (m *Model) reposPage(c *ui.Context) {
 											m.editingRepoPaths[repoKey] = true
 											m.cfgDirty = true
 										}
-										if dohnaButtonSmall(c, m.Text("cfgSave"), variantPrimary).Clicked() {
+										if canSave && dohnaButtonSmall(c, m.Text("cfgSave"), variantPrimary).Clicked() {
 											m.saveRepoPath(*repo)
 										}
 									})
@@ -862,7 +867,7 @@ func (m *Model) settingsPage(c *ui.Context) {
 	cfgSnap, _ := m.ConfigAndMetrics()
 	ready, savedKey := m.syncConfigFormUI()
 	freshness, path := m.configLoadState()
-	editable := ready && (freshness.err == nil || m.canRepairConfigForm())
+	canSave := ready && (freshness.err == nil || m.canRepairConfigForm())
 	savedMsg := ""
 	if savedKey != "" {
 		savedMsg = m.Text("autoSaved")
@@ -872,15 +877,15 @@ func (m *Model) settingsPage(c *ui.Context) {
 	ui.Scroll(c).Fill().Grow(1).Background(pal.Canvas).Children(func() {
 		ui.Column(c).Key("page:settings").Padding(20, 24, 28, 24).Gap(20).Transition(dohnaPanelTransition).Children(func() {
 			dohnaPageHero(c, "04 // "+m.Text("navConfig"), m.Text("cfgTitle"), "CONFIG", func() {
-				if editable {
-					m.renderConfigSaveActions(c, dirty, savedMsg)
+				if ready {
+					m.renderConfigSaveActions(c, dirty, canSave, savedMsg)
 				}
 			})
 
-			if !editable || freshness.err != nil {
-				m.renderConfigLoadState(c, freshness, path, !editable)
+			if !ready || freshness.err != nil {
+				m.renderConfigLoadState(c, freshness, path, ready)
 			}
-			if !editable {
+			if !ready {
 				return
 			}
 			activeUser := cfgSnap.ActiveGitHubUser
@@ -895,7 +900,7 @@ func (m *Model) settingsPage(c *ui.Context) {
 			ui.Row(c).FillWidth().Gap(28).AlignItems(ui.Start).Wrap().Children(func() {
 				m.configLeftRail(c, path)
 
-				ui.Column(c).Grow(1).MinWidth(380).Gap(16).Children(func() {
+				ui.Column(c).Grow(1).MinWidth(380).Gap(16).IgnoreInput(!canSave).AccessDisabled(!canSave).Children(func() {
 					switch m.ConfigSubPage() {
 					case ConfigSubPolling:
 						m.configSubPolling(c, status.Watch.Hour, status.Watch.HourLimit, status.Watch.Day, status.Watch.DayLimit)
