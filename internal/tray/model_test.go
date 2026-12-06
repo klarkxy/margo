@@ -1771,6 +1771,49 @@ func TestConfigReloadAdvancesRevisionAfterUnconsumedSave(t *testing.T) {
 	}
 }
 
+func TestConfigReloadDoesNotRebaseNewerEditsOntoExternalChange(t *testing.T) {
+	ctx := context.Background()
+	f := &revisionClient{cfg: store.Config{Model: "original"}, revision: "original"}
+	m := NewModel(f)
+	if err := m.prepareConfigReload()(ctx); err != nil {
+		t.Fatal(err)
+	}
+	m.syncConfigFormUI()
+
+	m.cfgForm.Model = "submitted"
+	m.markConfigEdited()
+	save := m.prepareConfigSave(store.Config{Model: "submitted"}, m.cfgRevision)
+	reload := m.prepareConfigReload()
+	if err := save(ctx); err != nil {
+		t.Fatal(err)
+	}
+	f.cfg.Watch.AutoPost = true
+	f.revision = "external"
+	m.cfgForm.Model = "newer"
+	m.markConfigEdited()
+	if err := reload(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, saved := m.syncConfigFormUI(); saved != "" || !m.cfgDirty || m.cfgForm.Model != "newer" || m.cfgForm.WatchAutoPost {
+		t.Fatalf("form changed after external reload: saved=%q dirty=%v model=%q auto-post=%v",
+			saved, m.cfgDirty, m.cfgForm.Model, m.cfgForm.WatchAutoPost)
+	}
+	if m.cfgRevision != "original" || m.cfgBase.Model != "original" {
+		t.Fatalf("external read advanced the retained form: revision=%q base=%q", m.cfgRevision, m.cfgBase.Model)
+	}
+	cfg, err := m.cfgForm.toConfig(m.cfgBase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.prepareConfigSave(cfg, m.cfgRevision)(ctx); !errors.Is(err, store.ErrConfigConflict) {
+		t.Fatalf("save after external change: got %v, want conflict", err)
+	}
+	if f.revision != "external" || f.cfg.Model != "submitted" || !f.cfg.Watch.AutoPost {
+		t.Fatalf("save modified the external config: revision=%q model=%q auto-post=%v",
+			f.revision, f.cfg.Model, f.cfg.Watch.AutoPost)
+	}
+}
+
 func TestStaleConfigReloadDoesNotInstallRepairState(t *testing.T) {
 	ctx := context.Background()
 	f := &configReadClient{snapshot: api.ConfigSnapshot{Config: store.Config{Model: "original"}, Revision: "original"}}
@@ -1789,7 +1832,7 @@ func TestStaleConfigReloadDoesNotInstallRepairState(t *testing.T) {
 		t.Fatalf("reload error = %v, want %v", err, f.err)
 	}
 	m.syncConfigFormUI()
-	if m.cfgRevision != "corrupt" || m.cfgRecovery || m.cfgBase.Model != "original" ||
+	if m.cfgRevision != "original" || m.cfgRecovery || m.cfgBase.Model != "original" ||
 		!m.cfgDirty || m.cfgForm.Model != "newer" || m.canRepairConfigForm() {
 		t.Fatalf("stale repair reload: revision=%q recovery=%v base=%q dirty=%v model=%q",
 			m.cfgRevision, m.cfgRecovery, m.cfgBase.Model, m.cfgDirty, m.cfgForm.Model)

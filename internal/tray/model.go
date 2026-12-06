@@ -191,11 +191,12 @@ func (s refreshState) offlineLabel(err error) string {
 
 type pendingConfig struct {
 	api.ConfigSnapshot
-	recovery  bool
-	recovered bool
-	explicit  bool
-	saved     bool
-	editRev   uint64
+	recovery    bool
+	recovered   bool
+	explicit    bool
+	saved       bool
+	matchesSave bool
+	editRev     uint64
 }
 
 type autoPostConfirmation struct {
@@ -1318,11 +1319,9 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 	if pending != nil && (pending.explicit || pending.recovered) {
 		m.cfgSavedKey = ""
 	}
-	if apply || (pending != nil && pending.explicit) {
+	if apply || (pending != nil && (pending.saved || pending.matchesSave)) {
+		m.cfgBase = pending.Config
 		m.cfgRevision = pending.Revision
-		if apply || !pending.recovery {
-			m.cfgBase = pending.Config
-		}
 		if apply || pending.saved {
 			m.cfgRecovery = pending.recovery
 		}
@@ -1358,7 +1357,6 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 
 func (m *Model) prepareConfigSave(cfg store.Config, revision string) func(context.Context) error {
 	editRev := m.cfgEditRev
-	repairForm := m.cfgRecovery
 	m.cfgSavedKey = ""
 	m.mu.Lock()
 	m.cfgSaveSeq++
@@ -1368,12 +1366,10 @@ func (m *Model) prepareConfigSave(cfg store.Config, revision string) func(contex
 		m.pendingCfg = nil
 	}
 	m.mu.Unlock()
-	return func(ctx context.Context) error {
-		return m.saveConfig(ctx, cfg, revision, seq, formGen, editRev, repairForm)
-	}
+	return func(ctx context.Context) error { return m.saveConfig(ctx, cfg, revision, seq, formGen, editRev) }
 }
 
-func (m *Model) saveConfig(ctx context.Context, cfg store.Config, revision string, seq, formGen, editRev uint64, repairForm bool) error {
+func (m *Model) saveConfig(ctx context.Context, cfg store.Config, revision string, seq, formGen, editRev uint64) error {
 	m.cfgOpMu.Lock()
 	defer m.cfgOpMu.Unlock()
 	m.mu.Lock()
@@ -1387,7 +1383,7 @@ func (m *Model) saveConfig(ctx context.Context, cfg store.Config, revision strin
 	}
 	m.actionErr = nil
 	loadErr := m.configLoadErrorLocked()
-	repair := repairForm && m.canRepairConfigLocked(expected)
+	repair := m.canRepairConfigLocked(expected)
 	m.mu.Unlock()
 	if loadErr != nil && !repair {
 		return m.record(loadErr)
@@ -1552,7 +1548,8 @@ func (m *Model) applyConfigReadLocked(snap api.ConfigSnapshot, err error, reload
 	m.configSnap = snap
 	m.configReady = true
 	if reloadRev != nil {
-		m.pendingCfg = &pendingConfig{ConfigSnapshot: snap, recovery: repair, explicit: true, editRev: *reloadRev}
+		matchesSave := err == nil && m.cfgSaveTip != "" && snap.Revision == m.cfgSaveTip && m.cfgSaveFormGen == m.cfgFormGen
+		m.pendingCfg = &pendingConfig{ConfigSnapshot: snap, recovery: repair, explicit: true, matchesSave: matchesSave, editRev: *reloadRev}
 	} else if pending := m.pendingCfg; pending == nil || !pending.explicit && (!pending.recovered || err == nil) {
 		m.pendingCfg = &pendingConfig{ConfigSnapshot: snap, recovery: repair, recovered: recovered || pending != nil && pending.recovered}
 	}
