@@ -95,6 +95,11 @@ func run(args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
 	}
+	logSettings, err := store.ResolveLogs(cfg)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
 	model := settings.Model
 	effort := settings.Effort
 	plan := cfg.Plan
@@ -130,6 +135,7 @@ func run(args []string) int {
 		return 1
 	}
 	defer cleanup()
+	defer func() { store.CleanupLogs(time.Now(), logSettings) }()
 	if evalCase.PR != nil {
 		input.PR = &source.PRRef{Title: evalCase.PR.Title, Body: evalCase.PR.Body, Author: evalCase.PR.Author, Issues: evalCase.PR.Issues}
 	}
@@ -145,6 +151,7 @@ func run(args []string) int {
 		ContextWindow: resolved.ContextWindow,
 		IdleTimeout:   settings.IdleTimeout,
 		Timeout:       settings.Timeout,
+		DebugLogs:     logSettings.Debug,
 	})
 	duration := time.Since(started)
 	outDir := *outFlag
