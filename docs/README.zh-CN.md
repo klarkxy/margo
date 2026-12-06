@@ -15,7 +15,7 @@ Margo 是一个本地优先的 git diff 与 GitHub PR 代码审查 agent。它�
 - **本地 diff 审查**：审查未提交改动或任意提交区间（`--base` / `--head`）。
 - **GitHub PR 草稿与增量复审**：在临时 worktree 中审查 PR、将草稿存入 SQLite、预览确认后再发布，并在后续提交上自动执行增量复审。
 - **后台服务与桌面托盘**：使用 `margo serve` 轮询仓库与处理队列，或通过可选原生托盘应用 `margo-tray` 管理草稿与任务。
-- **多协议流式模型支持**：支持 `openai-chat`、`openai-responses`、`anthropic`，并可自动探测本地 `magpie` 网关。
+- **多协议流式模型支持**：支持 `openai-chat`、`openai-responses`、`anthropic`，非回环端点默认强制 HTTPS（显式配置或授权后支持本地 `magpie` 网关）。
 
 ## 安装
 
@@ -82,7 +82,7 @@ margo pr owner/repo#123 --queue
 
 ## 配置
 
-配置文件位于 `os.UserConfigDir()/margo/config.json`。显式配置的 `providers` 仅通过 `api_key_env` 指定的环境变量读取 API key（当 `providers` 为空且自动探测到本地 `magpie` 网关时，使用固定网关密钥 `magpie-margo`）：
+配置文件位于 `os.UserConfigDir()/margo/config.json`。非回环 `providers` 强制使用 `https://`，默认拒绝跨源重定向与协议降级，显式配置的 `providers` 仅通过 `api_key_env` 指定的环境变量读取 API key。当 `providers` 为空时，本地 `magpie` 探测需显式授权（配置 `"allow_local_magpie": true` 或设置 `MARGO_ALLOW_LOCAL_MAGPIE=1`）并校验本地 `magpie/settings.json`：
 
 ```json
 {

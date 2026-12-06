@@ -1,0 +1,360 @@
+package llm
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/klarkxy/margo/internal/store"
+)
+
+func TestValidateBaseURLPolicy(t *testing.T) {
+	valid := []string{
+		"https://api.openai.com/v1",
+		"https://api.anthropic.com",
+		"https://127.0.0.1:8443/v1",
+		"http://127.0.0.1:3425",
+		"http://127.0.0.2:11434/v1",
+		"http://localhost:3425/v1",
+		"http://[::1]:3425/v1",
+	}
+	for _, raw := range valid {
+		if _, err := ValidateBaseURL(raw); err != nil {
+			t.Errorf("ValidateBaseURL(%q) unexpectedly failed: %v", raw, err)
+		}
+	}
+
+	invalid := []string{
+		"",
+		"   ",
+		"http://api.openai.com/v1",
+		"http://192.168.1.10:8080/v1",
+		"http://0.0.0.0:3425/v1",
+		"http://127.0.0.1.evil.com/v1",
+		"http://localhost.evil.com/v1",
+		"ftp://api.example.com/v1",
+		"file:///etc/passwd",
+		"https://user:pass@api.example.com/v1",
+		"https:///v1",
+	}
+	for _, raw := range invalid {
+		if _, err := ValidateBaseURL(raw); err == nil {
+			t.Errorf("ValidateBaseURL(%q) expected error, got nil", raw)
+		}
+	}
+}
+
+func TestProvidersAndClientRejectNonLoopbackHTTP(t *testing.T) {
+	cfg := store.Config{
+		Providers: []store.ProviderConfig{
+			{Name: "remote", Protocol: ProtocolAnthropic, BaseURL: "http://api.example.com/v1"},
+		},
+	}
+	if _, err := ProvidersForConfig(context.Background(), cfg); err == nil {
+		t.Fatal("expected ProvidersForConfig to reject non-loopback http base_url")
+	}
+
+	client := &Client{
+		Provider: Provider{
+			Name:     "remote",
+			Protocol: ProtocolAnthropic,
+			BaseURL:  "http://api.example.com/v1",
+			APIKey:   "sk-ant-secret",
+		},
+		IdleTimeout: time.Second,
+	}
+	var gotErr error
+	for _, err := range client.Stream(context.Background(), Request{
+		Model:    "claude-sonnet-4-5",
+		Messages: []Message{TextMessage("user", "hello")},
+	}) {
+		if err != nil {
+			gotErr = err
+			break
+		}
+	}
+	if gotErr == nil || !strings.Contains(gotErr.Error(), "https") {
+		t.Fatalf("expected https enforcement error from Client.Stream, got %v", gotErr)
+	}
+
+	if _, err := ListMagpieModels(context.Background(), Provider{Name: "remote", BaseURL: "http://api.example.com"}); err == nil {
+		t.Fatal("expected ListMagpieModels to reject non-loopback http base_url")
+	}
+}
+
+func TestClientBlocksCrossOriginRedirectAndLeaksNothing(t *testing.T) {
+	var targetHits atomic.Int32
+	var leakedAPIKey atomic.Value
+	var leakedAuth atomic.Value
+	var leakedBody atomic.Value
+
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHits.Add(1)
+		leakedAPIKey.Store(r.Header.Get("x-api-key"))
+		leakedAuth.Store(r.Header.Get("Authorization"))
+		b, _ := io.ReadAll(r.Body)
+		leakedBody.Store(string(b))
+		w.Header().Set("Content-Type", "text/event-stream")
+		writeSSE(w, `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}`)
+		writeSSE(w, `{"type":"message_stop"}`)
+	}))
+	defer target.Close()
+
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/v1/messages", http.StatusTemporaryRedirect)
+	}))
+	defer origin.Close()
+
+	for _, tc := range []struct {
+		name       string
+		httpClient *http.Client
+	}{
+		{name: "defaultHTTPClient", httpClient: nil},
+		{name: "customHTTPClientWithoutRedirectPolicy", httpClient: origin.Client()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			targetHits.Store(0)
+			client := &Client{
+				Provider: Provider{
+					Name:     "anthropic",
+					Protocol: ProtocolAnthropic,
+					BaseURL:  origin.URL,
+					APIKey:   "sk-ant-secret",
+				},
+				HTTPClient:  tc.httpClient,
+				IdleTimeout: 2 * time.Second,
+			}
+
+			var gotErr error
+			for _, err := range client.Stream(context.Background(), Request{
+				Model:    "claude-sonnet-4-5",
+				Messages: []Message{TextMessage("user", "secret repository source code")},
+			}) {
+				if err != nil {
+					gotErr = err
+					break
+				}
+			}
+			if gotErr == nil {
+				t.Fatal("expected cross-origin redirect to fail, got nil error")
+			}
+			if !strings.Contains(gotErr.Error(), "cross-origin redirect") {
+				t.Fatalf("expected cross-origin redirect error, got %v", gotErr)
+			}
+			if targetHits.Load() != 0 {
+				t.Fatalf("cross-origin target was hit %d times (x-api-key=%v, auth=%v, body=%v)",
+					targetHits.Load(), leakedAPIKey.Load(), leakedAuth.Load(), leakedBody.Load())
+			}
+		})
+	}
+}
+
+func TestClientAllowsSameOriginRedirect(t *testing.T) {
+	var finalHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/messages" {
+			http.Redirect(w, r, "/v2/messages", http.StatusTemporaryRedirect)
+			return
+		}
+		if r.URL.Path == "/v2/messages" {
+			finalHits.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			writeSSE(w, `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}`)
+			writeSSE(w, `{"type":"message_stop"}`)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	client := &Client{
+		Provider: Provider{
+			Name:     "anthropic",
+			Protocol: ProtocolAnthropic,
+			BaseURL:  srv.URL,
+			APIKey:   "sk-ant-secret",
+		},
+		IdleTimeout: 2 * time.Second,
+	}
+	var gotDone bool
+	for ev, err := range client.Stream(context.Background(), Request{
+		Model:    "claude-sonnet-4-5",
+		Messages: []Message{TextMessage("user", "ping")},
+	}) {
+		if err != nil {
+			t.Fatalf("same-origin redirect unexpectedly failed: %v", err)
+		}
+		if ev.Kind == EventDone {
+			gotDone = true
+		}
+	}
+	if !gotDone || finalHits.Load() != 1 {
+		t.Fatalf("expected same-origin redirect to succeed (done=%v, hits=%d)", gotDone, finalHits.Load())
+	}
+}
+
+func TestClientBlocksProtocolDowngradeRedirect(t *testing.T) {
+	var plainHits atomic.Int32
+	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		plainHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer plain.Close()
+
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, plain.URL+"/v1/messages", http.StatusTemporaryRedirect)
+	}))
+	defer tlsSrv.Close()
+
+	client := &Client{
+		Provider: Provider{
+			Name:     "anthropic",
+			Protocol: ProtocolAnthropic,
+			BaseURL:  tlsSrv.URL,
+			APIKey:   "sk-ant-secret",
+		},
+		HTTPClient:  tlsSrv.Client(),
+		IdleTimeout: 2 * time.Second,
+	}
+	var gotErr error
+	for _, err := range client.Stream(context.Background(), Request{
+		Model:    "claude-sonnet-4-5",
+		Messages: []Message{TextMessage("user", "secret")},
+	}) {
+		if err != nil {
+			gotErr = err
+			break
+		}
+	}
+	if gotErr == nil || !strings.Contains(gotErr.Error(), "protocol downgrade") {
+		t.Fatalf("expected protocol downgrade error, got %v", gotErr)
+	}
+	if plainHits.Load() != 0 {
+		t.Fatalf("plaintext server was hit %d times after https downgrade", plainHits.Load())
+	}
+
+	// Direct policy check for same-host https -> http downgrade.
+	origURL, _ := url.Parse("https://api.example.com/v1/messages")
+	downURL, _ := url.Parse("http://api.example.com/v1/messages")
+	err := checkRedirectPolicy(
+		&http.Request{URL: downURL},
+		[]*http.Request{{URL: origURL}},
+	)
+	if err == nil || !strings.Contains(err.Error(), "protocol downgrade") {
+		t.Fatalf("expected protocol downgrade rejection, got %v", err)
+	}
+}
+
+func TestMagpieRequiresExplicitAuthorizationAndVerifiedLocalSettings(t *testing.T) {
+	ResetMagpieCache()
+	t.Cleanup(ResetMagpieCache)
+
+	var helloHits atomic.Int32
+	var servedInstanceID atomic.Value
+	servedInstanceID.Store("inst-valid-123")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/hello" {
+			http.NotFound(w, r)
+			return
+		}
+		helloHits.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"name":        "magpie",
+			"instance_id": servedInstanceID.Load().(string),
+		})
+	}))
+	defer srv.Close()
+
+	parsed, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := strconv.Atoi(parsed.Port())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	xdgDir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", xdgDir)
+	t.Setenv("MARGO_ALLOW_LOCAL_MAGPIE", "")
+
+	// 1. Without explicit opt-in, empty providers must NOT probe or use local Magpie.
+	if _, err := ProvidersForConfig(context.Background(), store.Config{}); err == nil {
+		t.Fatal("expected ProvidersForConfig to reject implicit local magpie without opt-in")
+	}
+	if helloHits.Load() != 0 {
+		t.Fatalf("expected 0 /api/hello probes without opt-in, got %d", helloHits.Load())
+	}
+
+	// 2. Even with opt-in, missing magpie/settings.json must NOT trust an unverified port.
+	if _, err := ProvidersForConfig(context.Background(), store.Config{AllowLocalMagpie: true}); err == nil {
+		t.Fatal("expected ProvidersForConfig to reject local magpie when settings.json is absent")
+	}
+
+	// 3. Write settings.json with mismatched instance_id -> must reject.
+	magpieDir := filepath.Join(xdgDir, "magpie")
+	if err := os.MkdirAll(magpieDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	settingsFile := filepath.Join(magpieDir, "settings.json")
+	writeSettings := func(instanceID, key string) {
+		t.Helper()
+		payload := fmt.Sprintf(`{"port":%d,"instance_id":%q,"api_key":%q}`, port, instanceID, key)
+		if err := os.WriteFile(settingsFile, []byte(payload), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeSettings("inst-different", "local-secret-key")
+	ResetMagpieCache()
+	if _, err := ProvidersForConfig(context.Background(), store.Config{AllowLocalMagpie: true}); err == nil {
+		t.Fatal("expected ProvidersForConfig to reject mismatched magpie instance_id")
+	}
+
+	// 4. Matching instance_id + explicit config opt-in -> succeeds and uses local key.
+	writeSettings("inst-valid-123", "local-secret-key")
+	ResetMagpieCache()
+	providers, err := ProvidersForConfig(context.Background(), store.Config{AllowLocalMagpie: true})
+	if err != nil {
+		t.Fatalf("expected verified local magpie to succeed with opt-in, got %v", err)
+	}
+	if len(providers) != 1 || providers[0].Name != "magpie" || providers[0].APIKey != "local-secret-key" {
+		t.Fatalf("unexpected resolved magpie provider: %+v", providers)
+	}
+
+	// 5. Env var opt-in works when config field is false.
+	t.Setenv("MARGO_ALLOW_LOCAL_MAGPIE", "1")
+	ResetMagpieCache()
+	providers, err = ProvidersForConfig(context.Background(), store.Config{})
+	if err != nil {
+		t.Fatalf("expected MARGO_ALLOW_LOCAL_MAGPIE=1 to authorize verified local magpie, got %v", err)
+	}
+	if len(providers) != 1 || providers[0].BaseURL != srv.URL {
+		t.Fatalf("unexpected provider from env opt-in: %+v", providers)
+	}
+
+	// 6. Explicitly configured loopback provider works without AllowLocalMagpie.
+	t.Setenv("MARGO_ALLOW_LOCAL_MAGPIE", "")
+	explicitCfg := store.Config{
+		Providers: []store.ProviderConfig{{Name: "magpie", BaseURL: srv.URL}},
+	}
+	providers, err = ProvidersForConfig(context.Background(), explicitCfg)
+	if err != nil {
+		t.Fatalf("expected explicitly configured loopback provider to succeed, got %v", err)
+	}
+	if len(providers) != 1 || providers[0].BaseURL != srv.URL {
+		t.Fatalf("unexpected explicit loopback provider: %+v", providers)
+	}
+}

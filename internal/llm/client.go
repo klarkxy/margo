@@ -36,7 +36,10 @@ type Client struct {
 
 var defaultHTTPTransport = newSharedTransport()
 
-var defaultHTTPClient = &http.Client{Transport: defaultHTTPTransport}
+var defaultHTTPClient = &http.Client{
+	Transport:     defaultHTTPTransport,
+	CheckRedirect: checkRedirectPolicy,
+}
 
 func newSharedTransport() *http.Transport {
 	base, ok := http.DefaultTransport.(*http.Transport)
@@ -65,7 +68,12 @@ func rawSchema(schema json.RawMessage) json.RawMessage {
 
 func (c *Client) httpClient() *http.Client {
 	if c.HTTPClient != nil {
-		return c.HTTPClient
+		if c.HTTPClient.CheckRedirect != nil {
+			return c.HTTPClient
+		}
+		cl := *c.HTTPClient
+		cl.CheckRedirect = checkRedirectPolicy
+		return &cl
 	}
 	return defaultHTTPClient
 }
@@ -114,6 +122,9 @@ func (c *Client) newRequest(ctx context.Context, protocol string, payload any, s
 		path = "/v1/messages"
 	default:
 		return nil, fmt.Errorf("unknown protocol %q", protocol)
+	}
+	if _, err := ValidateBaseURL(c.Provider.BaseURL); err != nil {
+		return nil, fmt.Errorf("provider %q: %w", c.Provider.Name, err)
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {

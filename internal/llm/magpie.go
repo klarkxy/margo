@@ -45,6 +45,12 @@ type magpieModelsCall struct {
 	err    error
 }
 
+type magpieDetectCacheKey struct {
+	baseURL    string
+	instanceID string
+	apiKey     string
+}
+
 type magpieDetectCacheEntry struct {
 	provider Provider
 	expires  time.Time
@@ -55,7 +61,7 @@ var (
 	magpieCacheGen  uint64
 	magpieModelsMap = map[magpieModelsCacheKey]magpieModelsCacheEntry{}
 	magpieModelsFly = map[magpieModelsCacheKey]*magpieModelsCall{}
-	magpieDetectMap = map[string]magpieDetectCacheEntry{}
+	magpieDetectMap = map[magpieDetectCacheKey]magpieDetectCacheEntry{}
 )
 
 // ResetMagpieCache clears in-process Magpie detection and model-list caches
@@ -71,21 +77,43 @@ func ResetMagpieCache() {
 }
 
 func DetectMagpie(ctx context.Context) (Provider, bool) {
-	port := 3425
-	if path := magpieSettingsPath(); path != "" {
-		if data, err := os.ReadFile(path); err == nil {
-			var settings struct {
-				Port int `json:"port"`
-			}
-			if json.Unmarshal(data, &settings) == nil && settings.Port != 0 {
-				port = settings.Port
-			}
-		}
+	path := magpieSettingsPath()
+	if path == "" {
+		return Provider{}, false
 	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return Provider{}, false
+	}
+	var settings struct {
+		Port       int    `json:"port"`
+		APIKey     string `json:"api_key"`
+		Token      string `json:"token"`
+		InstanceID string `json:"instance_id"`
+	}
+	if err := json.Unmarshal(data, &settings); err != nil {
+		return Provider{}, false
+	}
+	port := settings.Port
+	if port == 0 {
+		port = 3425
+	}
+	if port < 1 || port > 65535 {
+		return Provider{}, false
+	}
+	key := strings.TrimSpace(settings.APIKey)
+	if key == "" {
+		key = strings.TrimSpace(settings.Token)
+	}
+	if key == "" {
+		key = "magpie-margo"
+	}
+	expectedInstanceID := strings.TrimSpace(settings.InstanceID)
 	base := fmt.Sprintf("http://127.0.0.1:%d", port)
+	cacheKey := magpieDetectCacheKey{baseURL: base, instanceID: expectedInstanceID, apiKey: key}
 	now := time.Now()
 	magpieCacheMu.Lock()
-	if entry, ok := magpieDetectMap[base]; ok && now.Before(entry.expires) {
+	if entry, ok := magpieDetectMap[cacheKey]; ok && now.Before(entry.expires) {
 		magpieCacheMu.Unlock()
 		return entry.provider, true
 	}
@@ -108,15 +136,19 @@ func DetectMagpie(ctx context.Context) (Provider, bool) {
 		return Provider{}, false
 	}
 	var hello struct {
-		Name string `json:"name"`
+		Name       string `json:"name"`
+		InstanceID string `json:"instance_id"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&hello); err != nil || hello.Name != "magpie" {
 		return Provider{}, false
 	}
-	p := Provider{Name: "magpie", BaseURL: base, APIKey: "magpie-margo"}
+	if expectedInstanceID != "" && strings.TrimSpace(hello.InstanceID) != expectedInstanceID {
+		return Provider{}, false
+	}
+	p := Provider{Name: "magpie", BaseURL: base, APIKey: key}
 	magpieCacheMu.Lock()
 	if magpieCacheGen == detectGen {
-		magpieDetectMap[base] = magpieDetectCacheEntry{provider: p, expires: time.Now().Add(magpieCacheTTL)}
+		magpieDetectMap[cacheKey] = magpieDetectCacheEntry{provider: p, expires: time.Now().Add(magpieCacheTTL)}
 	}
 	magpieCacheMu.Unlock()
 	return p, true
@@ -146,6 +178,9 @@ func ListMagpieModels(ctx context.Context, provider Provider) ([]MagpieModel, er
 }
 
 func listMagpieModels(ctx context.Context, provider Provider, forceRefresh bool) ([]MagpieModel, bool, error) {
+	if _, err := ValidateBaseURL(provider.BaseURL); err != nil {
+		return nil, false, fmt.Errorf("provider %q: %w", provider.Name, err)
+	}
 	key := magpieModelsCacheKey{
 		baseURL: strings.TrimRight(provider.BaseURL, "/"),
 		apiKey:  apiKey(provider),
@@ -272,6 +307,9 @@ func attemptTimeout(ctx context.Context) time.Duration {
 }
 
 func listMagpieModelsOnce(ctx context.Context, provider Provider) ([]MagpieModel, error) {
+	if _, err := ValidateBaseURL(provider.BaseURL); err != nil {
+		return nil, fmt.Errorf("provider %q: %w", provider.Name, err)
+	}
 	timeout := attemptTimeout(ctx)
 	child, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()

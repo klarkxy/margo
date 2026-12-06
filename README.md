@@ -15,7 +15,7 @@ Margo is a local-first code review agent for git diffs and GitHub pull requests.
 - **Local diff review**: Inspect uncommitted changes or committed revision ranges (`--base` / `--head`).
 - **GitHub PR drafts & incremental re-review**: Fetch PRs into a temporary worktree, save drafts in SQLite, preview before posting, and run incremental re-reviews on new commits.
 - **Background service & desktop tray**: Queue and poll watched repositories with `margo serve`, or manage drafts and jobs from the optional `margo-tray` desktop app.
-- **Multi-provider streaming**: Supports `openai-chat`, `openai-responses`, and `anthropic` protocols, plus automatic detection of a local `magpie` gateway.
+- **Multi-provider streaming**: Supports `openai-chat`, `openai-responses`, and `anthropic` protocols over HTTPS (loopback HTTP allowed for explicitly configured or opt-in local `magpie` gateways).
 
 ## Install
 
@@ -82,7 +82,7 @@ Exit codes: `0` success, `1` runtime failure (including unreadable or unparseabl
 
 ## Configuration
 
-Store settings in `os.UserConfigDir()/margo/config.json`. For explicitly configured `providers`, API keys are read only from the environment variable named by `api_key_env` (when `providers` is empty and a local `magpie` gateway is auto-detected, it uses the fixed gateway key `magpie-margo`):
+Store settings in `os.UserConfigDir()/margo/config.json`. Non-loopback `providers` must use `https://`, cross-origin redirects and protocol downgrades are blocked, and API keys are read only from the environment variable named by `api_key_env`. When `providers` is empty, local `magpie` detection requires explicit opt-in (`"allow_local_magpie": true` or `MARGO_ALLOW_LOCAL_MAGPIE=1`) plus a local `magpie/settings.json`:
 
 ```json
 {
