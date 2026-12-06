@@ -1299,13 +1299,20 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 	m.mu.Lock()
 	ready = m.configReady
 	pending := m.pendingCfg
-	enabling := m.confirmAutoPost != nil && m.confirmAutoPost.enabling
+	confirmation := m.confirmAutoPost
+	enabling := confirmation != nil && confirmation.enabling
+	if enabling && pending != nil && !pending.explicit {
+		pending = nil
+	} else {
+		m.pendingCfg = nil
+	}
+	enabled := pending != nil && pending.saved && pending.Config.Watch.AutoPost &&
+		confirmation != nil && (enabling || confirmation.enableDone && confirmation.enableErr == nil)
 	apply := pending != nil && (pending.explicit && pending.editRev == m.cfgEditRev ||
-		!pending.explicit && (pending.recovered || !m.cfgFormInit || !m.cfgDirty && !enabling))
+		!pending.explicit && (pending.recovered || !m.cfgFormInit || !m.cfgDirty))
 	if apply {
 		m.cfgFormGen++
 	}
-	m.pendingCfg = nil
 	m.mu.Unlock()
 
 	if pending != nil && (pending.explicit || pending.recovered) {
@@ -1339,6 +1346,8 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 		if pending.saved {
 			m.cfgSavedKey = "configSaved"
 		}
+	} else if enabled {
+		m.cfgForm.WatchAutoPost = true
 	}
 	return ready, m.cfgSavedKey
 }
@@ -1667,6 +1676,9 @@ func (m *Model) saveRepoPath(repo store.RepoConfig) {
 }
 
 func (m *Model) saveForm() {
+	if state := m.autoPostState(); state.enabling || state.enableDone && state.enableErr == nil && !m.cfgForm.WatchAutoPost {
+		return
+	}
 	cfg, err := m.cfgForm.toConfig(m.cfgBase)
 	if err != nil {
 		_ = m.record(err)

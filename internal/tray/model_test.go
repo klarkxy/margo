@@ -1739,6 +1739,53 @@ func TestAutoPostConfirmation(t *testing.T) {
 	}
 }
 
+func TestEnableAutoPostKeepsNewerEdits(t *testing.T) {
+	ctx := context.Background()
+	saving, proceed := make(chan struct{}), make(chan struct{})
+	f := &revisionClient{
+		fakeClient: fakeClient{cfg: store.DefaultConfig(), githubLogin: "service-bot"},
+		revision:   "initial",
+		saving:     saving,
+		proceed:    proceed,
+	}
+	m := NewModel(f)
+	m.SetActivePage(PageConfig)
+	if err := m.prepareConfigReload()(ctx); err != nil {
+		t.Fatal(err)
+	}
+	m.syncConfigFormUI()
+	if err := m.prepareAutoPostConfirmation()(ctx); err != nil {
+		t.Fatal(err)
+	}
+	redraw := make(chan struct{}, 1)
+	m.Redraw = func() { redraw <- struct{}{} }
+	wait := func(ch <-chan struct{}) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-time.After(time.Second):
+			t.Fatal("save did not reach the expected state")
+		}
+	}
+	m.enableAutoPost()
+	wait(saving)
+	m.cfgForm.Model = "newer-edit"
+	m.autoSaveForm()
+	close(proceed)
+	wait(redraw)
+	_ = ui.Render(m.View, 1180, 760, 1)
+	if !m.cfgForm.WatchAutoPost || !f.cfg.Watch.AutoPost || m.confirmAutoPost != nil ||
+		m.cfgForm.Model != "newer-edit" || !m.cfgDirty || m.cfgSavedKey != "" {
+		t.Fatalf("enable did not reconcile with the newer edit: form=%+v persisted auto-post=%v dirty=%v saved=%q",
+			m.cfgForm, f.cfg.Watch.AutoPost, m.cfgDirty, m.cfgSavedKey)
+	}
+	m.autoSaveForm()
+	wait(redraw)
+	if !f.cfg.Watch.AutoPost || f.cfg.Model != "newer-edit" {
+		t.Fatalf("subsequent autosave persisted auto-post=%v model=%q", f.cfg.Watch.AutoPost, f.cfg.Model)
+	}
+}
+
 func TestEnableAutoPostBlockedByIncompleteConfig(t *testing.T) {
 	for _, tt := range []struct {
 		name     string
