@@ -256,14 +256,32 @@ func mergeFindings(a, b Finding) Finding {
 		a.Example = b.Example
 		a.Fix = b.Fix
 	}
+	extendAnchor(&a, b)
+	a.Evidence = unionEvidence(a.Evidence, b.Evidence)
+	return a
+}
+
+func extendAnchor(a *Finding, b Finding) {
 	if b.StartLine < a.StartLine {
 		a.StartLine = b.StartLine
 		a.rawStartLine = b.rawStartLine
 	}
 	a.EndLine = max(a.EndLine, b.EndLine)
-	a.Evidence = unionEvidence(a.Evidence, b.Evidence)
 	a.Inline = a.Inline || b.Inline
-	return a
+}
+
+func widenAnchor(anchor *Finding, members []Finding) {
+	for {
+		start, end := anchor.StartLine, anchor.EndLine
+		for _, member := range members {
+			if member.Path == anchor.Path && overlaps(anchor.StartLine, anchor.EndLine, member.StartLine, member.EndLine) {
+				extendAnchor(anchor, member)
+			}
+		}
+		if anchor.StartLine == start && anchor.EndLine == end {
+			return
+		}
+	}
 }
 
 func Dedupe(in []Finding) []Finding {
@@ -303,6 +321,7 @@ func Dedupe(in []Finding) []Finding {
 	}
 	out := make([]Finding, 0, len(groups))
 	for _, g := range groups {
+		widenAnchor(&g.finding, g.members)
 		out = append(out, g.finding)
 	}
 	sort.SliceStable(out, func(i, j int) bool {

@@ -302,6 +302,38 @@ func TestDedupeFoldsGroupsMatchedByALaterBridge(t *testing.T) {
 	}
 }
 
+func TestDedupeWidensWinningAnchorAcrossFoldedMembers(t *testing.T) {
+	evidence := []Ref{
+		{Path: "a.go", StartLine: 10, EndLine: 12},
+		{Path: "c.go", StartLine: 90, EndLine: 100},
+	}
+	a := Finding{Kind: KindBug, Severity: SeverityLow, Path: "a.go", StartLine: 10, EndLine: 12, Inline: true, Evidence: evidence}
+	c := Finding{ID: "high", Kind: KindBug, Severity: SeverityHigh, Path: "c.go", StartLine: 80, EndLine: 90, Inline: true}
+	f := Finding{Kind: KindBug, Severity: SeverityLow, Path: "c.go", StartLine: 90, EndLine: 100, Inline: true, Evidence: evidence}
+
+	tail := Finding{Kind: KindBug, Severity: SeverityLow, Path: "c.go", StartLine: 100, EndLine: 110, Inline: true,
+		Evidence: []Ref{evidence[0], {Path: "c.go", StartLine: 100, EndLine: 110}}}
+	withTail := a
+	withTail.Evidence = append(slices.Clone(evidence), tail.Evidence[1])
+
+	for _, tc := range []struct {
+		name string
+		in   []Finding
+		end  int
+	}{
+		{"later bridge on the winning path", []Finding{a, c, f}, 100},
+		{"earlier member reached through the bridge", []Finding{withTail, tail, c, f}, 110},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out := Dedupe(tc.in)
+			if len(out) != 1 || out[0].ID != c.ID || !out[0].Inline ||
+				out[0].Path != c.Path || out[0].StartLine != c.StartLine || out[0].EndLine != tc.end {
+				t.Fatalf("want one inline finding at c.go:80-%d, got %#v", tc.end, out)
+			}
+		})
+	}
+}
+
 func TestDedupeDoesNotMatchEvidenceInsideAnUnrelatedAnchor(t *testing.T) {
 	evidence := []Ref{
 		{Path: "a.go", StartLine: 30, EndLine: 32},
