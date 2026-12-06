@@ -1,0 +1,100 @@
+package store
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func TestResolveLogsDefaultsAndEnvOverride(t *testing.T) {
+	t.Setenv("MARGO_DEBUG_LOGS", "")
+	got, err := ResolveLogs(Config{})
+	if err != nil {
+		t.Fatalf("ResolveLogs default: %v", err)
+	}
+	if got.KeepDays != DefaultLogKeepDays || got.Debug || got.MaxDebugRuns != DefaultMaxDebugLogRuns {
+		t.Fatalf("unexpected defaults: %+v", got)
+	}
+
+	t.Setenv("MARGO_DEBUG_LOGS", "1")
+	got, err = ResolveLogs(Config{})
+	if err != nil {
+		t.Fatalf("ResolveLogs env debug: %v", err)
+	}
+	if !got.Debug {
+		t.Fatal("expected MARGO_DEBUG_LOGS=1 to enable debug logs")
+	}
+
+	if _, err := ResolveLogs(Config{Logs: LogsConfig{KeepDays: -1}}); err == nil {
+		t.Fatal("expected error for negative keep_days")
+	}
+	if _, err := ResolveLogs(Config{Logs: LogsConfig{MaxDebugRuns: -1}}); err == nil {
+		t.Fatal("expected error for negative max_debug_runs")
+	}
+}
+
+func TestCleanupLogsExpiresOldDirsAndBoundsDebugArtifactsPreservingUsage(t *testing.T) {
+	cache := t.TempDir()
+	restore := SetCacheDirForTest(cache)
+	defer restore()
+
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	logsRoot := filepath.Join(cache, "logs")
+	if err := os.MkdirAll(logsRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	mkRun := func(name string, age time.Duration, withDebug bool) string {
+		dir := filepath.Join(logsRoot, name)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "usage.json"), []byte(`{"total":{"uncached_input":10}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if withDebug {
+			if err := os.WriteFile(filepath.Join(dir, "reviewer-g1.jsonl"), []byte("{\"type\":\"request\"}\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "candidates.json"), []byte("[]\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		ts := now.Add(-age)
+		if err := os.Chtimes(dir, ts, ts); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+
+	expiredDir := mkRun("20261101-expired", 20*24*time.Hour, true)
+	oldDebugDir := mkRun("20261204-debug-1", 3*time.Hour, true)
+	midDebugDir := mkRun("20261205-debug-2", 2*time.Hour, true)
+	newDebugDir := mkRun("20261206-debug-3", 1*time.Hour, true)
+	minimalDir := mkRun("20261206-minimal", 30*time.Minute, false)
+
+	CleanupLogs(now, LogSettings{KeepDays: 14, MaxDebugRuns: 2})
+
+	if _, err := os.Stat(expiredDir); !os.IsNotExist(err) {
+		t.Fatalf("expected expired dir to be removed, stat err = %v", err)
+	}
+	// Oldest debug run exceeds MaxDebugRuns=2: raw debug files removed, usage.json preserved.
+	if _, err := os.Stat(filepath.Join(oldDebugDir, "usage.json")); err != nil {
+		t.Fatalf("expected usage.json preserved in old debug dir: %v", err)
+	}
+	for _, removed := range []string{"reviewer-g1.jsonl", "candidates.json"} {
+		if _, err := os.Stat(filepath.Join(oldDebugDir, removed)); !os.IsNotExist(err) {
+			t.Fatalf("expected %s removed from old debug dir, err = %v", removed, err)
+		}
+	}
+	// Two newest debug runs retain their debug files.
+	for _, keptDir := range []string{midDebugDir, newDebugDir} {
+		if _, err := os.Stat(filepath.Join(keptDir, "reviewer-g1.jsonl")); err != nil {
+			t.Fatalf("expected reviewer-g1.jsonl retained in %s: %v", keptDir, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(minimalDir, "usage.json")); err != nil {
+		t.Fatalf("expected minimal dir usage.json preserved: %v", err)
+	}
+}

@@ -57,7 +57,9 @@ type WatchConfig struct {
 }
 
 type LogsConfig struct {
-	KeepDays int `json:"keep_days"`
+	KeepDays     int  `json:"keep_days"`
+	Debug        bool `json:"debug,omitempty"`
+	MaxDebugRuns int  `json:"max_debug_runs,omitempty"`
 }
 
 type GitHubConfig struct {

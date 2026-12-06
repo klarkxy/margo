@@ -122,6 +122,7 @@ type WatchSettings struct {
 	PerHour    int
 	PerDay     int
 	KeepDays   int
+	Logs       LogSettings
 }
 
 func ResolveWatch(cfg Config) (WatchSettings, error) {
@@ -183,11 +184,11 @@ func ResolveWatch(cfg Config) (WatchSettings, error) {
 		}
 		settings.PerDay = cfg.Watch.Limits.PerDay
 	}
-	if cfg.Logs.KeepDays != 0 {
-		if cfg.Logs.KeepDays < 0 {
-			return settings, fmt.Errorf("invalid logs.keep_days %d", cfg.Logs.KeepDays)
-		}
-		settings.KeepDays = cfg.Logs.KeepDays
+	logs, err := ResolveLogs(cfg)
+	if err != nil {
+		return settings, err
 	}
+	settings.KeepDays = logs.KeepDays
+	settings.Logs = logs
 	return settings, nil
 }

@@ -154,7 +154,11 @@ type HTTPError struct {
 }
 
 func (e *HTTPError) Error() string {
-	return fmt.Sprintf("model API returned HTTP %d: %s", e.StatusCode, e.Body)
+	body := SanitizeErrorBody(e.Body)
+	if body == "" {
+		return fmt.Sprintf("model API returned HTTP %d", e.StatusCode)
+	}
+	return fmt.Sprintf("model API returned HTTP %d: %s", e.StatusCode, body)
 }
 
 func (e *HTTPError) Retryable() bool {
