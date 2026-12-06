@@ -194,6 +194,31 @@ func TestDedupePR8HiddenAuthorRoles(t *testing.T) {
 	}
 }
 
+func TestAnchorThenDedupeMatchesOriginalAndClippedEvidenceStarts(t *testing.T) {
+	set := testSet()
+	set.Files = append(set.Files, &diff.File{Path: "y.go", Hunks: []*diff.Hunk{{
+		Lines: []diff.Line{{Kind: diff.LineAdded, HeadLine: 22}},
+	}}})
+	evidence := []Ref{
+		{Path: "x.go", StartLine: 8, EndLine: 12},
+		{Path: "y.go", StartLine: 22, EndLine: 22},
+	}
+	input := []Finding{
+		{Kind: KindBug, Severity: SeverityHigh, Path: "x.go", StartLine: 8, EndLine: 12, Evidence: evidence},
+		{Kind: KindBug, Severity: SeverityLow, Path: "y.go", StartLine: 20, EndLine: 22, Evidence: evidence},
+	}
+	for i := range input {
+		Anchor(&input[i], set)
+	}
+	if input[0].StartLine != 10 || input[1].StartLine != 22 {
+		t.Fatalf("fixture did not clip both anchors: %#v", input)
+	}
+	out := Dedupe(input)
+	if len(out) != 1 || out[0].Path != "x.go" || out[0].StartLine != 10 || !out[0].Inline {
+		t.Fatalf("clipped findings were not deduplicated at the inline anchor: %#v", out)
+	}
+}
+
 func TestDedupePreservesInlineAnchorOverHigherSeverityNonInline(t *testing.T) {
 	const dashboard = "internal/tray/view_dashboard.go"
 	const service = "internal/service/service.go"

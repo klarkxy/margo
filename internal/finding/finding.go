@@ -68,6 +68,8 @@ type Finding struct {
 	Fix       string   `json:"fix,omitempty"`
 	Status    string   `json:"status"`
 	Inline    bool     `json:"inline"`
+
+	rawStartLine int
 }
 
 type Candidate struct {
@@ -143,6 +145,9 @@ func Anchor(f *Finding, set *diff.Set) {
 		return
 	}
 	first, last, _ := commentableRange(selected, f.StartLine, f.EndLine)
+	if f.rawStartLine == 0 && first > f.StartLine {
+		f.rawStartLine = f.StartLine
+	}
 	f.StartLine = first
 	f.EndLine = last
 	f.Inline = true
@@ -176,11 +181,12 @@ func sharedAnchorEvidence(a, b []Ref, anchor Finding) (shared, exact bool) {
 		return false, false
 	}
 	for _, x := range a {
-		if x.Path != anchor.Path || x.StartLine != anchor.StartLine || x.EndLine < x.StartLine {
+		if x.Path != anchor.Path || x.StartLine < 1 || x.EndLine < x.StartLine ||
+			(x.StartLine != anchor.StartLine && x.StartLine != anchor.rawStartLine) {
 			continue
 		}
 		for _, y := range b {
-			if y.Path != anchor.Path || y.StartLine != anchor.StartLine || y.EndLine < y.StartLine {
+			if y.Path != anchor.Path || y.StartLine != x.StartLine || y.EndLine < y.StartLine {
 				continue
 			}
 			if x.EndLine == y.EndLine {
@@ -207,6 +213,7 @@ func mergeSeparateAnchors(a, b Finding) Finding {
 	if b.Inline && !a.Inline {
 		related = append(related, relatedAnchor(a))
 		a.Path, a.StartLine, a.EndLine, a.Inline = b.Path, b.StartLine, b.EndLine, b.Inline
+		a.rawStartLine = b.rawStartLine
 	}
 	for _, ref := range related {
 		if !slices.Contains(a.Evidence, ref) {
@@ -238,7 +245,10 @@ func mergeFindings(a, b Finding) Finding {
 		a.Example = b.Example
 		a.Fix = b.Fix
 	}
-	a.StartLine = min(a.StartLine, b.StartLine)
+	if b.StartLine < a.StartLine {
+		a.StartLine = b.StartLine
+		a.rawStartLine = b.rawStartLine
+	}
 	a.EndLine = max(a.EndLine, b.EndLine)
 	a.Evidence = unionEvidence(a.Evidence, b.Evidence)
 	a.Inline = a.Inline || b.Inline
