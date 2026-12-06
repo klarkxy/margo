@@ -187,8 +187,9 @@ func (m *Model) topBar(c *ui.Context, status api.Status, online bool, offlineLab
 		AlignItems(ui.Center).
 		Shrink(0).
 		Children(func() {
-			// Let identity and quota details wrap before displacing window controls.
-			ui.Row(c).Grow(1).Basis(0).Wrap().Gap(12).AlignItems(ui.Center).Children(func() {
+			// Identity, quota details, and app actions share the flexible area;
+			// only the native window controls must never wrap or shrink.
+			ui.Row(c).Grow(1).Basis(0).MinWidth(0).Wrap().Gap(12).AlignItems(ui.Center).Children(func() {
 				// Slanted Magenta 'M' emblem with Acid Yellow hard shadow
 				ui.Box(c).
 					Size(34, 32).
@@ -225,34 +226,34 @@ func (m *Model) topBar(c *ui.Context, status api.Status, online bool, offlineLab
 				} else {
 					m.quotaBadge(c, status)
 				}
-			})
-			ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
-				if status.Jobs[store.JobStatusError] > 0 {
-					if dohnaButtonSmall(c, m.Text("retryAll"), variantDanger).Clicked() {
-						m.Run(m.RetryAll)
-					}
-				}
-
-				pauseLabel := m.Text("pause")
-				pauseVariant := variantConsole
-				if status.Paused {
-					pauseLabel = m.Text("resume")
-					pauseVariant = variantPrimary
-				}
-				if dohnaButtonSmall(c, pauseLabel, pauseVariant).Clicked() {
-					m.Run(func(ctx context.Context) error {
-						if status.Paused {
-							return m.Resume(ctx)
+				ui.Row(c).Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
+					if status.Jobs[store.JobStatusError] > 0 {
+						if dohnaButtonSmall(c, m.Text("retryAll"), variantDanger).Clicked() {
+							m.Run(m.RetryAll)
 						}
-						return m.Pause(ctx)
-					})
-				}
+					}
 
-				if m.Quit != nil && dohnaButtonSmall(c, m.Text("quitTray"), variantConsole).Clicked() {
-					m.Quit()
-				}
-				m.windowButtons(c)
+					pauseLabel := m.Text("pause")
+					pauseVariant := variantConsole
+					if status.Paused {
+						pauseLabel = m.Text("resume")
+						pauseVariant = variantPrimary
+					}
+					if dohnaButtonSmall(c, pauseLabel, pauseVariant).Clicked() {
+						m.Run(func(ctx context.Context) error {
+							if status.Paused {
+								return m.Resume(ctx)
+							}
+							return m.Pause(ctx)
+						})
+					}
+
+					if m.Quit != nil && dohnaButtonSmall(c, m.Text("quitTray"), variantConsole).Clicked() {
+						m.Quit()
+					}
+				})
 			})
+			m.windowButtons(c)
 		})
 }
 
@@ -266,7 +267,7 @@ func (m *Model) windowButtons(c *ui.Context) {
 	if maximized {
 		maximizeLabel = "restoreWindow"
 	}
-	ui.Row(c).Gap(2).AlignItems(ui.Center).Shrink(0).Children(func() {
+	ui.Row(c).Gap(2).AlignItems(ui.Center).AlignSelf(ui.Start).Shrink(0).Children(func() {
 		for i, control := range []struct {
 			label string
 			click func()

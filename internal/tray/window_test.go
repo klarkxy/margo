@@ -12,7 +12,7 @@ import (
 
 func TestWindowControlsRemainReachableAndSeparateFromQuit(t *testing.T) {
 	for _, language := range []string{"zh", "en", "ja"} {
-		for _, size := range [][2]int{{800, 450}, {1000, 600}, {1180, 760}} {
+		for _, size := range [][2]int{{360, 450}, {480, 450}, {640, 450}, {800, 450}, {1000, 600}, {1180, 760}} {
 			t.Run(fmt.Sprintf("%s/%dx%d", language, size[0], size[1]), func(t *testing.T) {
 				m := NewModel(&fakeClient{status: api.Status{
 					Language: language, Version: "0.1.0",
