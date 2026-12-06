@@ -853,6 +853,54 @@ func TestViewFourStagePagesSubpagesAndThemes(t *testing.T) {
 	}
 }
 
+type revisionClient struct {
+	fakeClient
+	revision string
+	saving   chan struct{}
+	proceed  chan struct{}
+}
+
+func (f *revisionClient) SaveConfig(_ context.Context, cfg store.Config, revision string) (api.ConfigSnapshot, error) {
+	if f.saving != nil {
+		close(f.saving)
+		<-f.proceed
+		f.saving = nil
+	}
+	if revision != f.revision {
+		return api.ConfigSnapshot{}, store.ErrConfigConflict
+	}
+	f.revision = cfg.Model
+	f.cfg = cfg
+	return api.ConfigSnapshot{Config: cfg, Revision: f.revision}, nil
+}
+
+func TestConsecutiveConfigSavesUsePreviousLocalRevision(t *testing.T) {
+	saving, proceed := make(chan struct{}), make(chan struct{})
+	f := &revisionClient{revision: "initial", saving: saving, proceed: proceed}
+	m := NewModel(f)
+	ctx := context.Background()
+	first := m.prepareConfigSave(store.Config{Model: "first"}, "initial")
+	done := make(chan error, 1)
+	go func() { done <- first(ctx) }()
+	<-saving
+	second := m.prepareConfigSave(store.Config{Model: "second"}, "initial")
+	close(proceed)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if _, saved := m.syncConfigFormUI(); saved != "" {
+		t.Fatalf("first save published a form reset while the second was pending")
+	}
+	if err := second(ctx); err != nil || f.cfg.Model != "second" {
+		t.Fatalf("second save: model %q, %v", f.cfg.Model, err)
+	}
+	f.revision = "external"
+	third := m.prepareConfigSave(store.Config{Model: "third"}, "second")
+	if err := third(ctx); !errors.Is(err, store.ErrConfigConflict) {
+		t.Fatalf("external edit was not detected: %v", err)
+	}
+}
+
 func TestSaveConfigNoDeadlockAndSync(t *testing.T) {
 	cfgInit := store.DefaultConfig()
 	cfgInit.Watch.Owners = []string{"klarkxy"}
@@ -884,7 +932,7 @@ func TestSaveConfigNoDeadlockAndSync(t *testing.T) {
 		t.Fatalf("expected Watch.Owners preserved, got %#v", cfg.Watch.Owners)
 	}
 	cfg.Plan = "groups"
-	if err := m.SaveConfig(context.Background(), cfg, m.cfgRevision); err != nil {
+	if err := m.prepareConfigSave(cfg, m.cfgRevision)(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	_, savedKey := m.syncConfigFormUI()

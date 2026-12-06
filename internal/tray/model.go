@@ -200,8 +200,12 @@ type Model struct {
 	configSnap    api.ConfigSnapshot
 	configReady   bool
 	cfgGen        uint64
+	cfgSaveSeq    uint64
+	cfgSaveBase   string
+	cfgSaveTip    string
 	pendingCfg    *api.ConfigSnapshot
 	pendingForce  bool
+	pendingSave   bool
 	cfgSavedKey   string
 	metrics       api.Metrics
 	lastErr       error
@@ -455,8 +459,10 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 	if fetchDetails && cfgErr == nil && m.cfgGen == cfgGen {
 		m.configSnap = cfgSnap
 		m.configReady = true
-		snapCopy := cfgSnap
-		m.pendingCfg = &snapCopy
+		if !m.pendingForce {
+			snapCopy := cfgSnap
+			m.pendingCfg = &snapCopy
+		}
 	}
 	if fetchDetails {
 		m.refresh.metrics.record(metricsErr)
@@ -1235,6 +1241,7 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 	savedKey = m.cfgSavedKey
 	m.pendingCfg = nil
 	m.pendingForce = false
+	m.pendingSave = false
 	m.mu.Unlock()
 
 	if pending != nil && (!m.cfgFormInit || !m.cfgDirty || force) {
@@ -1263,18 +1270,35 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 	return ready, savedKey
 }
 
-func (m *Model) clearSavedKey() {
+func (m *Model) prepareConfigSave(cfg store.Config, revision string) func(context.Context) error {
 	m.mu.Lock()
+	m.cfgSaveSeq++
+	seq := m.cfgSaveSeq
+	if m.pendingSave {
+		m.pendingCfg = nil
+		m.pendingForce = false
+		m.pendingSave = false
+	}
 	m.cfgSavedKey = ""
 	m.mu.Unlock()
+	return func(ctx context.Context) error { return m.saveConfig(ctx, cfg, revision, seq) }
 }
 
-func (m *Model) SaveConfig(ctx context.Context, cfg store.Config, revision string) error {
+func (m *Model) saveConfig(ctx context.Context, cfg store.Config, revision string, seq uint64) error {
 	m.cfgOpMu.Lock()
 	defer m.cfgOpMu.Unlock()
+	m.mu.Lock()
+	if seq != m.cfgSaveSeq {
+		m.mu.Unlock()
+		return nil
+	}
+	expected := revision
+	if m.cfgSaveTip != "" && m.cfgSaveBase == revision {
+		expected = m.cfgSaveTip
+	}
+	m.mu.Unlock()
 	m.beginAction()
-	m.clearSavedKey()
-	snap, err := m.client.SaveConfig(ctx, cfg, revision)
+	snap, err := m.client.SaveConfig(ctx, cfg, expected)
 	if err != nil {
 		return m.record(err)
 	}
@@ -1282,10 +1306,15 @@ func (m *Model) SaveConfig(ctx context.Context, cfg store.Config, revision strin
 	m.cfgGen++
 	m.configSnap = snap
 	m.configReady = true
-	snapCopy := snap
-	m.pendingCfg = &snapCopy
-	m.pendingForce = true
-	m.cfgSavedKey = "configSaved"
+	m.cfgSaveBase = revision
+	m.cfgSaveTip = snap.Revision
+	if seq == m.cfgSaveSeq {
+		snapCopy := snap
+		m.pendingCfg = &snapCopy
+		m.pendingForce = true
+		m.pendingSave = true
+		m.cfgSavedKey = "configSaved"
+	}
 	m.mu.Unlock()
 	return nil
 }
@@ -1300,11 +1329,15 @@ func (m *Model) ReloadConfig(ctx context.Context) error {
 	}
 	m.mu.Lock()
 	m.cfgGen++
+	m.cfgSaveSeq++
+	m.cfgSaveBase = ""
+	m.cfgSaveTip = ""
 	m.configSnap = snap
 	m.configReady = true
 	snapCopy := snap
 	m.pendingCfg = &snapCopy
 	m.pendingForce = true
+	m.pendingSave = false
 	m.cfgSavedKey = ""
 	m.mu.Unlock()
 	return nil
@@ -1420,8 +1453,7 @@ func (m *Model) autoSaveForm() {
 		_ = m.record(err)
 		return
 	}
-	revision := m.cfgRevision
-	m.Run(func(ctx context.Context) error { return m.SaveConfig(ctx, cfg, revision) })
+	m.Run(m.prepareConfigSave(cfg, m.cfgRevision))
 }
 
 func allDisplayRoles(raw string) []string {

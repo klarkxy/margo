@@ -269,8 +269,8 @@ func (m *Model) renderConfigSaveActions(c *ui.Context, dirty bool, savedMsg stri
 		if err != nil {
 			_ = m.record(err)
 		} else {
-			revision := m.cfgRevision
-			m.Run(func(ctx context.Context) error { return m.SaveConfig(ctx, cfg, revision) })
+			m.cfgDirty = true
+			m.Run(m.prepareConfigSave(cfg, m.cfgRevision))
 		}
 	}
 }
