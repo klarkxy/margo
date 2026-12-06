@@ -546,36 +546,32 @@ func readDiff(ctx context.Context, dir string, revisions ...string) (*diff.Set, 
 		return nil, err
 	}
 	fields := strings.Split(raw, "\x00")
-	n := 0
+	oldPaths := make(map[string]string)
 	for len(fields) >= 2 && strings.HasPrefix(fields[0], ":") {
 		header := fields[0]
 		status := header[strings.LastIndexByte(header, ' ')+1:]
 		path, oldPath := fields[1], ""
 		fields = fields[2:]
-		count := 1
-		switch {
-		case strings.HasPrefix(status, "R") || strings.HasPrefix(status, "C"):
+		if strings.HasPrefix(status, "R") || strings.HasPrefix(status, "C") {
 			if len(fields) == 0 {
 				return nil, fmt.Errorf("missing destination path in Git diff")
 			}
 			oldPath, path, fields = path, fields[0], fields[1:]
-		case status == "T":
-			// Git emits a deletion and an addition for a type change.
-			count = 2
 		}
-		if n+count > len(set.Files) {
+		oldPaths[path] = oldPath
+	}
+	if len(fields) != 0 {
+		return nil, fmt.Errorf("raw path records do not match Git diff")
+	}
+	for _, f := range set.Files {
+		oldPath, ok := oldPaths[f.Path]
+		if !ok || f.Status == diff.StatusRenamed && f.OldPath != oldPath {
 			return nil, fmt.Errorf("raw path records do not match Git diff")
 		}
-		for _, f := range set.Files[n : n+count] {
-			f.Path, f.OldPath = path, oldPath
-			if repopath.Denied(path) || repopath.Denied(oldPath) {
-				*f = diff.File{Path: path, Status: f.Status, ExcludedReason: sensitivePathReason}
-			}
+		f.OldPath = oldPath
+		if repopath.Denied(f.Path) || repopath.Denied(oldPath) {
+			*f = diff.File{Path: f.Path, Status: f.Status, ExcludedReason: sensitivePathReason}
 		}
-		n += count
-	}
-	if len(fields) != 0 || n != len(set.Files) {
-		return nil, fmt.Errorf("raw path records do not match Git diff")
 	}
 	return set, nil
 }

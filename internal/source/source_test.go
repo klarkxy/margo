@@ -306,6 +306,36 @@ func TestPrepareWorktreePreservesConfiguredTextconv(t *testing.T) {
 	}
 }
 
+func TestPrepareWorktreeAllowsRawRecordsWithoutTextconvHunks(t *testing.T) {
+	dir := initRepo(t)
+	writeFile(t, dir, ".gitattributes", "*.dat diff=fixture\n")
+	runGit(t, dir, "config", "diff.fixture.textconv", "echo unchanged && :")
+	writeFile(t, dir, "a.dat", "old\x00binary data")
+	writeFile(t, dir, "b.txt", "before\n")
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-m", "base")
+	writeFile(t, dir, "a.dat", "new\x00binary data")
+	input, cleanup, err := Prepare(t.Context(), Options{RepoDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cleanup()
+	if len(input.Diff.Files) != 0 {
+		t.Fatalf("expected no patch after conversion, got %v", input.Diff.Files)
+	}
+
+	writeFile(t, dir, "b.txt", "reviewable change\n")
+	input, cleanup, err = Prepare(t.Context(), Options{RepoDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	reviewed := input.Diff.Reviewed()
+	if len(reviewed) != 1 || reviewed[0].Path != "b.txt" || !strings.Contains(diff.Numbered(reviewed), "reviewable change") {
+		t.Fatalf("expected only the reviewable change:\n%s", diff.Numbered(reviewed))
+	}
+}
+
 func TestLargeUntrackedFileExcludedBeforeReading(t *testing.T) {
 	dir := initRepo(t)
 	writeFile(t, dir, "a.txt", "one\n")
