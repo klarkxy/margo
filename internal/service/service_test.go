@@ -829,7 +829,7 @@ func TestWorkerAutoPostsRecoveredOwnerWatchJobWhilePollingPaused(t *testing.T) {
 	f, jobID, _, _ := setupAutoPostWorkerTest(t, store.JobKindWatch, true, []finding.Finding{autoPostTestFinding()})
 	cfg := store.Config{Model: "m", Watch: store.WatchConfig{AutoPost: true, Owners: []string{" O "}}}
 	f.svc.loadConfig = func() (store.Config, error) { return cfg, nil }
-	if _, ok, err := f.db.ClaimNextJob(*f.now, true); err != nil || !ok {
+	if _, ok, err := f.db.ClaimNextJob(f.now(), true); err != nil || !ok {
 		t.Fatalf("claim watch job: ok=%t err=%v", ok, err)
 	}
 	if err := f.db.RecoverRunningServiceJobs(); err != nil {

@@ -9,7 +9,7 @@ import (
 )
 
 func TestJobsShowsPublicationSeparatelyFromReview(t *testing.T) {
-	t.Cleanup(store.SetConfigDirForTest(t.TempDir()))
+	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
 	db, err := store.Open()
 	if err != nil {
 		t.Fatal(err)
