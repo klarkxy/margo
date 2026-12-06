@@ -264,7 +264,9 @@ func (m *Model) renderConfigSaveActions(c *ui.Context, dirty, canSave bool, save
 		dohnaSticker(c, savedMsg, dohnaLime, dohnaInk, -1.5)
 	}
 	if dohnaButton(c, reloadLabel, variantSecondary).Clicked() {
-		m.Run(m.ReloadConfig)
+		if action := m.requestConfigReload(); action != nil {
+			m.Run(action)
+		}
 	}
 	if canSave && dohnaButtonStyled(c, m.Text("cfgSave"), variantPrimary, 18, 8.5, 13).Clicked() {
 		m.saveForm()
@@ -298,7 +300,9 @@ func (m *Model) renderConfigLoadState(c *ui.Context, freshness panelFreshness, p
 				ui.Text(c, m.Text("cfgLoading")).FontSize(13.5).Bold().TextColor(pal.Text)
 			}
 			if !ready && dohnaButton(c, m.Text("cfgReload"), variantPrimary).Clicked() {
-				m.Run(m.ReloadConfig)
+				if action := m.requestConfigReload(); action != nil {
+					m.Run(action)
+				}
 			}
 		})
 }
@@ -410,10 +414,16 @@ func (m *Model) reposPage(c *ui.Context) {
 
 							if len(discovered) == 0 || m.manualRepoOpen {
 								ui.Column(c).FillWidth().Gap(8).Padding(4, 0, 0, 0).Children(func() {
-									dohnaField(c, "", &m.cfgForm.NewRepoName, "owner/repo")
-									dohnaField(c, "", &m.cfgForm.NewRepoPath, m.Text("cfgRepoPath"))
+									if dohnaField(c, "", &m.cfgForm.NewRepoName, "owner/repo").Changed() {
+										m.cfgEditRev++
+									}
+									if dohnaField(c, "", &m.cfgForm.NewRepoPath, m.Text("cfgRepoPath")).Changed() {
+										m.cfgEditRev++
+									}
 									ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-										dohnaSwitch(c, &m.cfgForm.NewRepoWatch, m.Text("watchActive"))
+										if dohnaSwitch(c, &m.cfgForm.NewRepoWatch, m.Text("watchActive")).Changed() {
+											m.cfgEditRev++
+										}
 										ui.Spacer(c)
 										if dohnaButtonSmall(c, "+ "+m.Text("cfgAddRepo"), variantPrimary).Clicked() {
 											rName := strings.TrimSpace(m.cfgForm.NewRepoName)
@@ -497,7 +507,7 @@ func (m *Model) reposPage(c *ui.Context) {
 
 							if showAdvRules {
 								if dohnaField(c, m.Text("cfgOwners"), &m.cfgForm.WatchOwners, "org-or-user").Changed() {
-									m.cfgDirty = true
+									m.markConfigEdited()
 								}
 								ui.Column(c).FillWidth().Gap(6).Children(func() {
 									ui.Text(c, m.Text("cfgPeopleSec")).FontSize(11.5).Bold().TextColor(pal.Muted)
@@ -516,8 +526,12 @@ func (m *Model) reposPage(c *ui.Context) {
 										m.autoSaveForm()
 									}
 									ui.Row(c).FillWidth().Gap(6).Wrap().Children(func() {
-										dohnaField(c, "", &m.cfgForm.NewPersonLogin, "@login")
-										dohnaField(c, "", &m.cfgForm.NewPersonModel, orDefault(m.cfgForm.Model, "auto/grok-4.7"))
+										if dohnaField(c, "", &m.cfgForm.NewPersonLogin, "@login").Changed() {
+											m.cfgEditRev++
+										}
+										if dohnaField(c, "", &m.cfgForm.NewPersonModel, orDefault(m.cfgForm.Model, "auto/grok-4.7")).Changed() {
+											m.cfgEditRev++
+										}
 										if dohnaButtonSmall(c, "+ "+m.Text("cfgAddPerson"), variantMagenta).Clicked() && strings.TrimSpace(m.cfgForm.NewPersonLogin) != "" {
 											pModel := strings.TrimSpace(m.cfgForm.NewPersonModel)
 											if pModel == "" {
@@ -591,7 +605,7 @@ func (m *Model) reposPage(c *ui.Context) {
 												m.editingRepoPaths = map[string]bool{}
 											}
 											m.editingRepoPaths[repoKey] = true
-											m.cfgDirty = true
+											m.markConfigEdited()
 										}
 									}
 									if dohnaButtonSmall(c, m.Text("cfgDelete"), variantDanger).Clicked() {
@@ -607,7 +621,7 @@ func (m *Model) reposPage(c *ui.Context) {
 												m.editingRepoPaths = map[string]bool{}
 											}
 											m.editingRepoPaths[repoKey] = true
-											m.cfgDirty = true
+											m.markConfigEdited()
 										}
 										if canSave && dohnaButtonSmall(c, m.Text("cfgSave"), variantPrimary).Clicked() {
 											m.saveRepoPath(*repo)
@@ -1143,7 +1157,7 @@ func (m *Model) configSubModel(c *ui.Context) {
 
 			if m.customModelOpen {
 				if dohnaField(c, "", &m.cfgForm.Model, "provider/model").Changed() {
-					m.cfgDirty = true
+					m.markConfigEdited()
 				}
 			}
 		})
@@ -1282,10 +1296,18 @@ func (m *Model) configSubModel(c *ui.Context) {
 
 			if m.customProvOpen {
 				ui.Row(c).FillWidth().Gap(8).Wrap().Children(func() {
-					dohnaField(c, "Name", &m.cfgForm.NewProvName, "openai")
-					dohnaField(c, "Protocol", &m.cfgForm.NewProvProto, "openai-responses")
-					dohnaField(c, "Base URL", &m.cfgForm.NewProvURL, "https://api.openai.com/v1")
-					dohnaField(c, "API Key Env", &m.cfgForm.NewProvKeyEnv, "OPENAI_API_KEY")
+					if dohnaField(c, "Name", &m.cfgForm.NewProvName, "openai").Changed() {
+						m.cfgEditRev++
+					}
+					if dohnaField(c, "Protocol", &m.cfgForm.NewProvProto, "openai-responses").Changed() {
+						m.cfgEditRev++
+					}
+					if dohnaField(c, "Base URL", &m.cfgForm.NewProvURL, "https://api.openai.com/v1").Changed() {
+						m.cfgEditRev++
+					}
+					if dohnaField(c, "API Key Env", &m.cfgForm.NewProvKeyEnv, "OPENAI_API_KEY").Changed() {
+						m.cfgEditRev++
+					}
 				})
 				ui.Row(c).FillWidth().Children(func() {
 					ui.Spacer(c)
@@ -1319,8 +1341,14 @@ func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay,
 			drawChamferSurface(p, r, 14, pal.Surface, pal.Border, dohnaLime, accentLeft, 4.5, false, true, pal.StripeA)
 		}).
 		Children(func() {
-			if dohnaSwitch(c, &m.cfgForm.WatchAutoPost, m.Text("cfgAutoPost")).Changed() {
-				m.autoSaveForm()
+			autoPost := m.cfgForm.WatchAutoPost
+			if dohnaSwitch(c, &autoPost, m.Text("cfgAutoPost")).Changed() {
+				if autoPost {
+					m.Run(m.prepareAutoPostConfirmation())
+				} else {
+					m.cfgForm.WatchAutoPost = false
+					m.autoSaveForm()
+				}
 			}
 			ui.Spacer(c)
 			prev := m.cfgForm.WatchWhoIdx
@@ -1413,19 +1441,19 @@ func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay,
 			if m.customLabelOpen {
 				ui.Row(c).FillWidth().Gap(10).Wrap().Children(func() {
 					if dohnaField(c, "Approved", &m.cfgForm.LabelApproved, "margo:approved").Changed() {
-						m.cfgDirty = true
+						m.markConfigEdited()
 					}
 					if dohnaField(c, "Changes", &m.cfgForm.LabelChanges, "margo:changes-requested").Changed() {
-						m.cfgDirty = true
+						m.markConfigEdited()
 					}
 					if dohnaField(c, "Decision", &m.cfgForm.LabelDecision, "margo:needs-decision").Changed() {
-						m.cfgDirty = true
+						m.markConfigEdited()
 					}
 					if dohnaField(c, "Re-Review", &m.cfgForm.LabelReReview, "margo:re-review").Changed() {
-						m.cfgDirty = true
+						m.markConfigEdited()
 					}
 					if dohnaField(c, "Reviewer", &m.cfgForm.LabelReviewer, "margo").Changed() {
-						m.cfgDirty = true
+						m.markConfigEdited()
 					}
 				})
 			}

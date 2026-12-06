@@ -43,6 +43,8 @@ type fakeClient struct {
 	retried      []int64
 	retryErrs    map[int64]error
 	postErr      error
+	githubLogin  string
+	identityErr  error
 }
 
 func (f *fakeClient) Status(context.Context) (api.Status, error) { return f.status, f.statusErr }
@@ -81,6 +83,9 @@ func (f *fakeClient) PostDraft(_ context.Context, id string, drop []string) (run
 func (f *fakeClient) DiscardDraft(context.Context, string) error { return nil }
 func (f *fakeClient) Pause(context.Context) error                { return nil }
 func (f *fakeClient) Resume(context.Context) error               { return nil }
+func (f *fakeClient) GitHubIdentity(context.Context) (string, error) {
+	return f.githubLogin, f.identityErr
+}
 func (f *fakeClient) Config(context.Context) (api.ConfigSnapshot, error) {
 	if f.cfgErr != nil {
 		return api.ConfigSnapshot{Path: "/tmp/margo/config.json"}, f.cfgErr
@@ -292,7 +297,7 @@ func TestBackgroundConfigRepairPreservesDirtyFormUntilReload(t *testing.T) {
 		t.Fatal("config error should be visible and the old form must not be treated as a repair form")
 	}
 
-	if err := m.ReloadConfig(ctx); !errors.Is(err, f.err) {
+	if err := m.prepareConfigReload()(ctx); !errors.Is(err, f.err) {
 		t.Fatalf("reload: got %v, want %v", err, f.err)
 	}
 	m.syncConfigFormUI()
@@ -1130,7 +1135,7 @@ func TestHiddenRefreshRetriesConfigAfterConnectionFailure(t *testing.T) {
 			previous, _ := m.configLoadState()
 			f.cfgErr = api.ErrNotRunning
 			if manual {
-				if err := m.ReloadConfig(ctx); !errors.Is(err, api.ErrNotRunning) || m.ActionError() != err {
+				if err := m.prepareConfigReload()(ctx); !errors.Is(err, api.ErrNotRunning) || m.ActionError() != err {
 					t.Fatalf("reload did not report connection failure: %v; action=%v", err, m.ActionError())
 				}
 			} else if _, err := m.Refresh(ctx); err != nil {
@@ -1292,7 +1297,7 @@ func TestConfigLoadFailureStaleSnapshotAndRecovery(t *testing.T) {
 	}
 
 	f.cfgErr = nil
-	if err := m.ReloadConfig(ctx); err != nil {
+	if err := m.prepareConfigReload()(ctx); err != nil {
 		t.Fatal(err)
 	}
 	freshness, _ = m.configLoadState()
@@ -1545,6 +1550,178 @@ func TestConsecutiveConfigSavesUsePreviousLocalRevision(t *testing.T) {
 	third := m.prepareConfigSave(store.Config{Model: "third"}, "second")
 	if err := third(ctx); !errors.Is(err, store.ErrConfigConflict) {
 		t.Fatalf("external edit was not detected: %v", err)
+	}
+}
+
+func TestDelayedConfigSaveKeepsNewerEdits(t *testing.T) {
+	ctx := context.Background()
+	saving, proceed := make(chan struct{}), make(chan struct{})
+	initial := store.Config{Model: "initial"}
+	f := &revisionClient{cfg: initial, revision: "initial", saving: saving, proceed: proceed}
+	m := NewModel(f)
+	if err := m.prepareConfigReload()(ctx); err != nil {
+		t.Fatal(err)
+	}
+	m.syncConfigFormUI()
+	m.cfgForm.Model = "submitted"
+	m.markConfigEdited()
+	next, err := m.cfgForm.toConfig(m.cfgBase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	save := m.prepareConfigSave(next, m.cfgRevision)
+	done := make(chan error, 1)
+	go func() { done <- save(ctx) }()
+	<-saving
+	m.cfgForm.Model = "newer edit"
+	m.markConfigEdited()
+	close(proceed)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if _, saved := m.syncConfigFormUI(); saved != "" || !m.cfgDirty || m.cfgForm.Model != "newer edit" {
+		t.Fatalf("delayed response: saved=%q dirty=%v model=%q", saved, m.cfgDirty, m.cfgForm.Model)
+	}
+	if m.cfgRevision != "submitted" || m.cfgBase.Model != "submitted" {
+		t.Fatalf("form base was not advanced to the successful save: revision=%q model=%q", m.cfgRevision, m.cfgBase.Model)
+	}
+	next, err = m.cfgForm.toConfig(m.cfgBase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.prepareConfigSave(next, m.cfgRevision)(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, saved := m.syncConfigFormUI(); saved != "configSaved" || m.cfgDirty || f.cfg.Model != "newer edit" {
+		t.Fatalf("second save: saved=%q dirty=%v persisted=%q", saved, m.cfgDirty, f.cfg.Model)
+	}
+}
+
+func TestConfigReloadConfirmation(t *testing.T) {
+	f := &revisionClient{cfg: store.Config{Model: "saved"}, revision: "saved"}
+	m := NewModel(f)
+	ctx := context.Background()
+	m.SetActivePage(PageConfig)
+	if err := m.prepareConfigReload()(ctx); err != nil {
+		t.Fatal(err)
+	}
+	m.syncConfigFormUI()
+	m.cfgForm.Model = "editing"
+	m.markConfigEdited()
+
+	redraw := make(chan struct{}, 1)
+	m.Redraw = func() { redraw <- struct{}{} }
+	tester := ui.NewTester(m.View, 1180, 760)
+	click := func(key string) {
+		t.Helper()
+		if err := tester.Click(m.Text(key)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	click("cfgDiscardReload")
+	if !tester.HasText(m.Text("cfgReloadConfirm")) {
+		t.Fatal("reload did not prompt before discarding edits")
+	}
+	click("cancel")
+	if !m.cfgDirty || m.cfgForm.Model != "editing" || m.confirmReload {
+		t.Fatal("cancel changed the form or kept the reload prompt open")
+	}
+	click("cfgDiscardReload")
+	click("cfgReloadDiscard")
+	select {
+	case <-redraw:
+	case <-time.After(time.Second):
+		t.Fatal("confirmed reload did not finish")
+	}
+	tester.Frame()
+	if m.cfgDirty || m.cfgForm.Model != "saved" {
+		t.Fatalf("confirmed reload: dirty=%v model=%q", m.cfgDirty, m.cfgForm.Model)
+	}
+}
+
+func TestConfigReloadKeepsEditsAfterConfirmation(t *testing.T) {
+	f := &revisionClient{cfg: store.Config{Model: "saved"}, revision: "saved"}
+	m := NewModel(f)
+	reload := m.requestConfigReload()
+	if reload == nil {
+		t.Fatal("clean reload unexpectedly asked for confirmation")
+	}
+	m.cfgForm.Model = "new edit"
+	m.markConfigEdited()
+	if err := reload(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, saved := m.syncConfigFormUI(); !m.cfgDirty || m.cfgForm.Model != "new edit" || saved != "" {
+		t.Fatalf("reload after later edit: saved=%q dirty=%v model=%q", saved, m.cfgDirty, m.cfgForm.Model)
+	}
+}
+
+func TestAutoPostConfirmation(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Watch.Who = "requested"
+	cfg.Watch.Owners = []string{"discover-org"}
+	cfg.Repos = []store.RepoConfig{
+		{Name: "team/watched", Path: "/tmp/watched", Watch: true},
+		{Name: "other/unwatched"},
+	}
+	f := &fakeClient{cfg: cfg, hasCfg: true, githubLogin: "service-bot", status: api.Status{Language: "en"}}
+	m := NewModel(f)
+	m.SetActivePage(PageConfig)
+	m.SetConfigSubPage(ConfigSubPolling)
+	m.SetWindowVisible(true)
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	redraw := make(chan struct{}, 1)
+	m.Redraw = func() { redraw <- struct{}{} }
+	tester := ui.NewTester(m.View, 1180, 760)
+	wait := func() {
+		t.Helper()
+		select {
+		case <-redraw:
+		case <-time.After(time.Second):
+			t.Fatal("action did not finish")
+		}
+		tester.Frame()
+	}
+	click := func(key string) {
+		t.Helper()
+		if err := tester.Click(m.Text(key)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	click("cfgAutoPost")
+	wait()
+	for _, label := range []string{"@service-bot", "team/watched", "discover-org", m.Text("whoReq"), m.Text("cfgAutoPostWarning")} {
+		if !tester.HasText(label) {
+			t.Errorf("missing confirmation detail %q", label)
+		}
+	}
+	if tester.HasText("other/unwatched") || m.cfgForm.WatchAutoPost || f.cfg.Watch.AutoPost {
+		t.Fatal("prompt included an unwatched repo or enabled auto-post without confirmation")
+	}
+	click("cancel")
+	if m.cfgForm.WatchAutoPost || f.cfg.Watch.AutoPost || m.confirmAutoPost != nil {
+		t.Fatal("cancel changed auto-post or kept the prompt open")
+	}
+	click("cfgAutoPost")
+	wait()
+	click("cfgAutoPostEnable")
+	wait()
+	if !m.cfgForm.WatchAutoPost || !f.cfg.Watch.AutoPost {
+		t.Fatal("confirm did not save auto-post")
+	}
+	click("cfgAutoPost")
+	wait()
+	if m.cfgForm.WatchAutoPost || f.cfg.Watch.AutoPost || m.confirmAutoPost != nil {
+		t.Fatal("disabling auto-post should not need confirmation")
+	}
+	f.identityErr = errors.New("could not verify identity")
+	click("cfgAutoPost")
+	wait()
+	_, enableVisible := tester.Find(m.Text("cfgAutoPostEnable"))
+	if !tester.HasText(m.Text("cfgIdentityUnavailable")) || enableVisible || f.cfg.Watch.AutoPost {
+		t.Fatal("auto-post prompt did not fail closed for an unavailable identity")
 	}
 }
 

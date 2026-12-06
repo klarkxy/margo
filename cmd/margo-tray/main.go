@@ -128,6 +128,13 @@ func (h *clientHolder) Config(ctx context.Context) (api.ConfigSnapshot, error) {
 	}
 	return c.Config(ctx)
 }
+func (h *clientHolder) GitHubIdentity(ctx context.Context) (string, error) {
+	c, e := h.get()
+	if e != nil {
+		return "", e
+	}
+	return c.GitHubIdentity(ctx)
+}
 func (h *clientHolder) SaveConfig(ctx context.Context, cfg store.Config, revision string) (api.ConfigSnapshot, error) {
 	c, e := h.get()
 	if e != nil {
