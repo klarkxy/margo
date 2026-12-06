@@ -692,7 +692,7 @@ func TestWorkerAutoPostKeepsUnverifiedFindingsLocal(t *testing.T) {
 	verified.Inline = true
 	verified.Evidence = []finding.Ref{{Path: "x.go", StartLine: 1, EndLine: 1, Note: "The loop skips the first item."}}
 	hypothesis := finding.Finding{ID: "f2", Kind: finding.KindInvestigate, Severity: finding.SeverityHigh, Path: "x.go", StartLine: 1, EndLine: 1, Title: "Unverified Git behavior"}
-	f, jobID, draft, _ := setupAutoPostWorkerTest(t, true, []finding.Finding{verified, hypothesis})
+	f, jobID, draft, _ := setupAutoPostWorkerTest(t, store.JobKindWatch, true, []finding.Finding{verified, hypothesis})
 	if err := f.svc.WorkOnce(context.Background()); err != nil {
 		t.Fatal(err)
 	}
