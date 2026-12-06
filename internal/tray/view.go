@@ -172,6 +172,7 @@ func (m *Model) View(c *ui.Context) {
 				}).Grow(1)
 			}
 			m.publishDialog(c)
+			m.configConfirmDialog(c)
 		})
 	})
 }
@@ -1457,5 +1458,87 @@ func (m *Model) publishDialog(c *ui.Context) {
 	})
 	if !open {
 		m.CancelPublish()
+	}
+}
+
+func (m *Model) configConfirmDialog(c *ui.Context) {
+	reload := m.confirmReload
+	if !reload && m.confirmAutoPost == nil {
+		return
+	}
+	identity := m.autoPostState()
+	if !reload && identity.enableDone && m.cfgForm.WatchAutoPost {
+		m.confirmAutoPost = nil
+		return
+	}
+	pal := dohnaPal(c)
+	title, confirm := m.Text("cfgAutoPostConfirm"), m.Text("cfgAutoPostEnable")
+	if reload {
+		title, confirm = m.Text("cfgReloadConfirm"), m.Text("cfgReloadDiscard")
+	}
+	open := true
+	ui.DialogBase(c, &open, func(backdrop, panel ui.Element) {
+		backdrop.Background(dohnaInk.Alpha(0.76))
+		panel.Width(550).Background(pal.Surface).Border(2, dohnaMagenta).
+			Shadow(6, 6, 0, 0, dohnaYellow).Radius(2).Transition(dohnaDialogTransition)
+		ui.Column(c).FillWidth().Padding(18).Gap(12).Children(func() {
+			ui.Text(c, title).FontSize(16).Bold().TextColor(pal.Text)
+			switch {
+			case reload:
+				ui.Text(c, m.Text("cfgReloadWarning")).TextColor(pal.Text)
+			case !identity.done:
+				ui.Text(c, m.Text("cfgCheckingIdentity")).TextColor(pal.Text)
+			case identity.login == "":
+				ui.Text(c, m.Text("cfgIdentityUnavailable")).TextColor(dohnaCoral)
+			default:
+				ui.Text(c, m.Text("cfgAutoPostWarning")).TextColor(pal.Text)
+				ui.Text(c, fmt.Sprintf(m.Text("cfgGitHubActive"), "@"+identity.login)).Bold().TextColor(pal.Text)
+				owners := splitCSV(m.cfgForm.WatchOwners)
+				ui.Scroll(c).FillWidth().Height(136).Children(func() {
+					f := m.cfgForm
+					who := []string{m.Text("whoMine"), m.Text("whoReq"), m.Text("whoAll")}
+					empty := m.Text("cfgScopeNone")
+					ui.Column(c).FillWidth().Gap(5).Children(func() {
+						ui.Text(c, m.Text("cfgWho")+": "+who[max(0, min(f.WatchWhoIdx, len(who)-1))]).TextColor(pal.Text)
+						ui.Text(c, m.Text("cfgAuthors")+": "+orDefault(strings.Join(splitCSV(f.WatchAuthors), ", "), empty)).TextColor(pal.Text)
+						ui.Text(c, m.Text("cfgReposSec")+": "+orDefault(strings.Join(f.watchedRepoNames(), ", "), empty)).TextColor(pal.Text)
+						ui.Text(c, m.Text("cfgOwners")+": "+orDefault(strings.Join(owners, ", "), empty)).TextColor(pal.Text)
+					})
+				})
+				if len(owners) > 0 {
+					ui.Text(c, m.Text("cfgAutoPostDiscovered")).TextColor(pal.Text)
+				}
+				ui.Text(c, m.Text("cfgAutoPostExisting")).TextColor(pal.Text)
+				switch {
+				case identity.enabling:
+					ui.Text(c, m.Text("cfgAutoPostSaving")).TextColor(pal.Text)
+				case identity.enableErr != nil:
+					ui.Text(c, firstLine(identity.enableErr.Error())).TextColor(dohnaCoral)
+				case identity.enableDone:
+					ui.Text(c, m.Text("cfgAutoPostNotSaved")).TextColor(dohnaCoral)
+				}
+			}
+			ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
+				ui.Spacer(c)
+				if !identity.enabling && dohnaButton(c, m.Text("cancel"), variantSecondary).Clicked() {
+					open = false
+				}
+				if (reload || identity.login != "" && !identity.enabling) && dohnaButton(c, confirm, variantPrimary).Clicked() && open {
+					if reload {
+						m.Run(m.prepareConfigReload())
+						open = false
+					} else {
+						m.enableAutoPost()
+					}
+				}
+			})
+		})
+	})
+	if !open && !identity.enabling {
+		if reload {
+			m.confirmReload = false
+		} else {
+			m.confirmAutoPost = nil
+		}
 	}
 }

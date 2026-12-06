@@ -43,6 +43,7 @@ type Client interface {
 	Pause(ctx context.Context) error
 	Resume(ctx context.Context) error
 	Config(ctx context.Context) (api.ConfigSnapshot, error)
+	GitHubIdentity(ctx context.Context) (string, error)
 	SaveConfig(ctx context.Context, cfg store.Config, revision string) (api.ConfigSnapshot, error)
 	Metrics(ctx context.Context) (api.Metrics, error)
 }
@@ -190,7 +191,20 @@ func (s refreshState) offlineLabel(err error) string {
 
 type pendingConfig struct {
 	api.ConfigSnapshot
-	recovery bool
+	recovery    bool
+	recovered   bool
+	explicit    bool
+	saved       bool
+	matchesSave bool
+	editRev     uint64
+}
+
+type autoPostConfirmation struct {
+	done       bool
+	login      string
+	enabling   bool
+	enableDone bool
+	enableErr  error
 }
 
 // WindowControls keeps native window operations in the desktop host.
@@ -224,9 +238,6 @@ type Model struct {
 	cfgSaveFormGen uint64
 	cfgSaveTip     string
 	pendingCfg     *pendingConfig
-	pendingForce   bool
-	pendingSave    bool
-	cfgSavedKey    string
 	metrics        api.Metrics
 	lastErr        error
 	actionErr      error
@@ -270,11 +281,15 @@ type Model struct {
 	// UI-thread-only config editor state (never mutated by background goroutines).
 	cfgFormInit      bool
 	cfgDirty         bool
+	cfgEditRev       uint64
+	cfgSavedKey      string
 	cfgBase          store.Config
 	cfgRevision      string
 	cfgRecovery      bool
 	cfgForm          configForm
 	editingRepoPaths map[string]bool
+	confirmReload    bool
+	confirmAutoPost  *autoPostConfirmation
 
 	confirmOpen         bool
 	confirmDraftID      string
@@ -485,7 +500,7 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 		}
 	}
 	if fetchConfig && m.cfgGen == cfgGen {
-		m.applyConfigReadLocked(cfgSnap, cfgErr, false)
+		m.applyConfigReadLocked(cfgSnap, cfgErr, nil)
 	}
 	if fetchDetails {
 		m.refresh.metrics.record(metricsErr)
@@ -1295,25 +1310,37 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 	m.mu.Lock()
 	ready = m.configReady
 	pending := m.pendingCfg
-	force := m.pendingForce
-	savedKey = m.cfgSavedKey
-	apply := pending != nil && (!m.cfgFormInit || !m.cfgDirty || force)
+	confirmation := m.confirmAutoPost
+	enabling := confirmation != nil && confirmation.enabling
+	if enabling && pending != nil && !pending.explicit {
+		pending = nil
+	} else {
+		m.pendingCfg = nil
+	}
+	enabled := pending != nil && pending.saved && pending.Config.Watch.AutoPost &&
+		confirmation != nil && (enabling || confirmation.enableDone && confirmation.enableErr == nil)
+	apply := pending != nil && (pending.explicit && pending.editRev == m.cfgEditRev ||
+		!pending.explicit && (pending.recovered || !m.cfgFormInit || !m.cfgDirty))
 	if apply {
 		m.cfgFormGen++
 	}
-	m.pendingCfg = nil
-	m.pendingForce = false
-	m.pendingSave = false
 	m.mu.Unlock()
 
+	if pending != nil && (pending.explicit || pending.recovered) {
+		m.cfgSavedKey = ""
+	}
+	if apply || (pending != nil && (pending.saved || pending.matchesSave)) {
+		m.cfgBase = pending.Config
+		m.cfgRevision = pending.Revision
+		if apply || pending.saved {
+			m.cfgRecovery = pending.recovery
+		}
+	}
 	if apply {
 		prev := m.cfgForm
 		hadInit := m.cfgFormInit
-		m.cfgBase = pending.Config
-		m.cfgRevision = pending.Revision
-		m.cfgRecovery = pending.recovery
 		m.cfgForm = newConfigForm(pending.Config)
-		if hadInit && !force {
+		if hadInit && (!pending.explicit || pending.saved) {
 			m.cfgForm.NewRepoName = prev.NewRepoName
 			m.cfgForm.NewRepoPath = prev.NewRepoPath
 			m.cfgForm.NewRepoWatch = prev.NewRepoWatch
@@ -1325,30 +1352,34 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 			m.cfgForm.NewPersonModel = prev.NewPersonModel
 		}
 		m.cfgFormInit = true
-		if force {
+		if pending.explicit || pending.recovered {
 			m.cfgDirty = false
 			clear(m.editingRepoPaths)
 		}
+		if pending.saved {
+			m.cfgSavedKey = "configSaved"
+		}
+	} else if enabled {
+		m.cfgForm.WatchAutoPost = true
 	}
-	return ready, savedKey
+	return ready, m.cfgSavedKey
 }
 
 func (m *Model) prepareConfigSave(cfg store.Config, revision string) func(context.Context) error {
+	editRev := m.cfgEditRev
+	m.cfgSavedKey = ""
 	m.mu.Lock()
 	m.cfgSaveSeq++
 	seq := m.cfgSaveSeq
 	formGen := m.cfgFormGen
-	if m.pendingSave {
+	if m.pendingCfg != nil && m.pendingCfg.saved {
 		m.pendingCfg = nil
-		m.pendingForce = false
-		m.pendingSave = false
 	}
-	m.cfgSavedKey = ""
 	m.mu.Unlock()
-	return func(ctx context.Context) error { return m.saveConfig(ctx, cfg, revision, seq, formGen) }
+	return func(ctx context.Context) error { return m.saveConfig(ctx, cfg, revision, seq, formGen, editRev) }
 }
 
-func (m *Model) saveConfig(ctx context.Context, cfg store.Config, revision string, seq, formGen uint64) error {
+func (m *Model) saveConfig(ctx context.Context, cfg store.Config, revision string, seq, formGen, editRev uint64) error {
 	m.cfgOpMu.Lock()
 	defer m.cfgOpMu.Unlock()
 	m.mu.Lock()
@@ -1381,30 +1412,123 @@ func (m *Model) saveConfig(ctx context.Context, cfg store.Config, revision strin
 	m.cfgSaveFormGen = formGen
 	m.cfgSaveTip = snap.Revision
 	if seq == m.cfgSaveSeq && formGen == m.cfgFormGen {
-		m.pendingCfg = &pendingConfig{ConfigSnapshot: snap}
-		m.pendingForce = true
-		m.pendingSave = true
-		m.cfgSavedKey = "configSaved"
+		m.pendingCfg = &pendingConfig{ConfigSnapshot: snap, explicit: true, saved: true, editRev: editRev}
 	}
 	m.mu.Unlock()
 	return nil
 }
 
-func (m *Model) ReloadConfig(ctx context.Context) error {
+func (m *Model) prepareConfigReload() func(context.Context) error {
+	editRev := m.cfgEditRev
+	return func(ctx context.Context) error { return m.reloadConfig(ctx, editRev) }
+}
+
+func (m *Model) requestConfigReload() func(context.Context) error {
+	if m.confirmAutoPost != nil || m.confirmReload {
+		return nil
+	}
+	f := m.cfgForm
+	if m.cfgDirty || f.NewRepoName != "" || f.NewRepoPath != "" || (m.cfgFormInit && !f.NewRepoWatch) ||
+		f.NewProvName != "" || f.NewProvURL != "" || f.NewProvKeyEnv != "" || (m.cfgFormInit && f.NewProvProto != "openai-responses") ||
+		f.NewPersonLogin != "" || f.NewPersonModel != "" {
+		m.confirmReload = true
+		return nil
+	}
+	return m.prepareConfigReload()
+}
+
+func (m *Model) prepareAutoPostConfirmation() func(context.Context) error {
+	if m.confirmReload || m.confirmAutoPost != nil {
+		return nil
+	}
+	identity := &autoPostConfirmation{}
+	m.confirmAutoPost = identity
+	return func(ctx context.Context) error {
+		ctx, cancel := context.WithTimeout(ctx, refreshTimeout)
+		defer cancel()
+		login, err := m.client.GitHubIdentity(ctx)
+		m.mu.Lock()
+		if err == nil {
+			identity.login = login
+		}
+		identity.done = true
+		m.mu.Unlock()
+		return nil
+	}
+}
+
+func (m *Model) autoPostState() autoPostConfirmation {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.confirmAutoPost == nil {
+		return autoPostConfirmation{}
+	}
+	return *m.confirmAutoPost
+}
+
+func (m *Model) enableAutoPost() {
+	state := m.autoPostState()
+	if state.login == "" || state.enabling {
+		return
+	}
+	confirmation := m.confirmAutoPost
+	var cfg store.Config
+	var err error
+	switch {
+	case m.cfgRecovery:
+		err = errors.New(m.Text("cfgAutoPostRecovery"))
+	case m.hasIncompleteWatchedRepo():
+		err = errors.New(m.Text("cfgAutoPostRepoPath"))
+	default:
+		cfg, err = m.cfgForm.toConfig(m.cfgBase)
+	}
+	m.mu.Lock()
+	confirmation.enableErr = err
+	confirmation.enabling = err == nil
+	confirmation.enableDone = false
+	m.mu.Unlock()
+	if err != nil {
+		return
+	}
+
+	cfg.Watch.AutoPost = true
+	save := m.prepareConfigSave(cfg, m.cfgRevision)
+	m.Run(func(ctx context.Context) error {
+		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		err := save(ctx)
+		m.mu.Lock()
+		confirmation.enabling = false
+		confirmation.enableDone = true
+		confirmation.enableErr = err
+		m.mu.Unlock()
+		return err
+	})
+}
+
+func (f configForm) watchedRepoNames() []string {
+	var repos []string
+	for _, repo := range f.Repos {
+		if name := strings.TrimSpace(repo.Name); repo.Watch && name != "" {
+			repos = append(repos, name)
+		}
+	}
+	return repos
+}
+
+func (m *Model) reloadConfig(ctx context.Context, editRev uint64) error {
 	m.cfgOpMu.Lock()
 	defer m.cfgOpMu.Unlock()
 	m.beginAction()
 	snap, err := m.client.Config(ctx)
 	m.mu.Lock()
 	m.cfgGen++
-	m.applyConfigReadLocked(snap, err, true)
-	if err != nil && snap.Revision == "" {
+	if !m.applyConfigReadLocked(snap, err, &editRev) {
 		m.mu.Unlock()
 		return m.record(err)
 	}
 	m.cfgSaveSeq++
 	m.cfgSaveTip = ""
-	m.cfgSavedKey = ""
 	m.mu.Unlock()
 	return m.record(err)
 }
@@ -1415,13 +1539,13 @@ func isConfigConnectionError(err error) bool {
 		errors.As(err, &netErr) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
 }
 
-func (m *Model) applyConfigReadLocked(snap api.ConfigSnapshot, err error, force bool) {
+func (m *Model) applyConfigReadLocked(snap api.ConfigSnapshot, err error, reloadRev *uint64) bool {
 	if isConfigConnectionError(err) {
 		m.configConnectionErr = err
-		return
+		return false
 	}
 	repair := err != nil && snap.Revision != ""
-	force = force || err == nil && !m.configRepair && m.refresh.config.err != nil
+	recovered := err == nil && !m.configRepair && m.refresh.config.err != nil
 	m.configRepair = repair
 	m.configConnectionErr = nil
 	m.refresh.config.record(err)
@@ -1429,17 +1553,17 @@ func (m *Model) applyConfigReadLocked(snap api.ConfigSnapshot, err error, force 
 		if snap.Path != "" {
 			m.configSnap.Path = snap.Path
 		}
-		return
+		return false
 	}
 	m.configSnap = snap
 	m.configReady = true
-	if force || !m.pendingForce {
-		m.pendingCfg = &pendingConfig{ConfigSnapshot: snap, recovery: err != nil}
+	if reloadRev != nil {
+		matchesSave := err == nil && m.cfgSaveTip != "" && snap.Revision == m.cfgSaveTip && m.cfgSaveFormGen == m.cfgFormGen
+		m.pendingCfg = &pendingConfig{ConfigSnapshot: snap, recovery: repair, explicit: true, matchesSave: matchesSave, editRev: *reloadRev}
+	} else if pending := m.pendingCfg; pending == nil || !pending.explicit && (!pending.recovered || err == nil) {
+		m.pendingCfg = &pendingConfig{ConfigSnapshot: snap, recovery: repair, recovered: recovered || pending != nil && pending.recovered}
 	}
-	if force {
-		m.pendingForce = true
-		m.pendingSave = false
-	}
+	return true
 }
 
 func isPositiveDigits(s string) bool {
@@ -1546,8 +1670,14 @@ func (m *Model) hasIncompleteWatchedRepo() bool {
 	return false
 }
 
-func (m *Model) autoSaveForm() {
+func (m *Model) markConfigEdited() {
+	m.cfgEditRev++
 	m.cfgDirty = true
+	m.cfgSavedKey = ""
+}
+
+func (m *Model) autoSaveForm() {
+	m.markConfigEdited()
 	if m.cfgRecovery || m.hasIncompleteWatchedRepo() {
 		return
 	}
@@ -1566,6 +1696,9 @@ func (m *Model) saveRepoPath(repo store.RepoConfig) {
 }
 
 func (m *Model) saveForm() {
+	if state := m.autoPostState(); state.enabling || state.enableDone && state.enableErr == nil && !m.cfgForm.WatchAutoPost {
+		return
+	}
 	cfg, err := m.cfgForm.toConfig(m.cfgBase)
 	if err != nil {
 		_ = m.record(err)

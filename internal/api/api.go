@@ -446,6 +446,15 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 		h.triggerWake()
 		writeJSON(w, 200, map[string]bool{"ok": true})
 	})
+	h.mux.HandleFunc("GET /api/github/identity", func(w http.ResponseWriter, r *http.Request) {
+		if github != nil {
+			if login, err := github.VerifyIdentity(r.Context()); err == nil && login != "" {
+				writeJSON(w, http.StatusOK, map[string]string{"login": login})
+				return
+			}
+		}
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "could not verify the service's GitHub identity"})
+	})
 	activeGitHubUser := ""
 	if github != nil {
 		activeGitHubUser = github.User
@@ -1045,6 +1054,14 @@ func (c *Client) Config(ctx context.Context) (ConfigSnapshot, error) {
 		}
 	}
 	return out, err
+}
+
+func (c *Client) GitHubIdentity(ctx context.Context) (string, error) {
+	var out struct {
+		Login string `json:"login"`
+	}
+	err := c.do(ctx, "GET", "/api/github/identity", nil, &out)
+	return out.Login, err
 }
 
 func (c *Client) SaveConfig(ctx context.Context, cfg store.Config, revision string) (ConfigSnapshot, error) {

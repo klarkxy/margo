@@ -414,6 +414,27 @@ func TestPostedDraftPreviewUsesPublishedDrops(t *testing.T) {
 	}
 }
 
+func TestGitHubIdentityUsesServiceCredentials(t *testing.T) {
+	github := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/user" || r.Header.Get("Authorization") != "Bearer service-token" {
+			t.Error("expected GitHub identity read using the service token")
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"login": "service-account"})
+	}))
+	defer github.Close()
+
+	h := NewServer(nil, &gh.Client{BaseURL: github.URL, HTTP: github.Client(), Token: "service-token"}, nil, nil)
+	h.token = "local-api-token"
+	server := httptest.NewServer(h)
+	defer server.Close()
+	h.addr = server.Listener.Addr().String()
+	c := &Client{base: server.URL, http: server.Client(), token: h.token}
+	login, err := c.GitHubIdentity(context.Background())
+	if err != nil || login != "service-account" {
+		t.Fatalf("identity with default service credentials = %q, %v", login, err)
+	}
+}
+
 func TestSaveConfigDoesNotCallLegacyWriteEndpoint(t *testing.T) {
 	legacy := http.NewServeMux()
 	legacy.HandleFunc("GET /api/config", func(w http.ResponseWriter, r *http.Request) {
