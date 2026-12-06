@@ -198,9 +198,12 @@ type pendingConfig struct {
 	editRev   uint64
 }
 
-type autoPostIdentity struct {
-	done  bool
-	login string
+type autoPostConfirmation struct {
+	done       bool
+	login      string
+	enabling   bool
+	enableDone bool
+	enableErr  error
 }
 
 type Model struct {
@@ -275,7 +278,7 @@ type Model struct {
 	cfgForm          configForm
 	editingRepoPaths map[string]bool
 	confirmReload    bool
-	confirmAutoPost  *autoPostIdentity
+	confirmAutoPost  *autoPostConfirmation
 
 	confirmOpen         bool
 	confirmDraftID      string
@@ -1296,8 +1299,9 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 	m.mu.Lock()
 	ready = m.configReady
 	pending := m.pendingCfg
+	enabling := m.confirmAutoPost != nil && m.confirmAutoPost.enabling
 	apply := pending != nil && (pending.explicit && pending.editRev == m.cfgEditRev ||
-		!pending.explicit && (pending.recovered || !m.cfgFormInit || !m.cfgDirty))
+		!pending.explicit && (pending.recovered || !m.cfgFormInit || !m.cfgDirty && !enabling))
 	if apply {
 		m.cfgFormGen++
 	}
@@ -1409,7 +1413,7 @@ func (m *Model) requestConfigReload() func(context.Context) error {
 }
 
 func (m *Model) prepareAutoPostConfirmation() func(context.Context) error {
-	identity := &autoPostIdentity{}
+	identity := &autoPostConfirmation{}
 	m.confirmAutoPost = identity
 	return func(ctx context.Context) error {
 		ctx, cancel := context.WithTimeout(ctx, RefreshTimeout)
@@ -1425,22 +1429,53 @@ func (m *Model) prepareAutoPostConfirmation() func(context.Context) error {
 	}
 }
 
-func (m *Model) autoPostIdentity() autoPostIdentity {
+func (m *Model) autoPostState() autoPostConfirmation {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.confirmAutoPost == nil {
-		return autoPostIdentity{}
+		return autoPostConfirmation{}
 	}
 	return *m.confirmAutoPost
 }
 
 func (m *Model) enableAutoPost() {
-	if m.autoPostIdentity().login == "" {
+	state := m.autoPostState()
+	if state.login == "" || state.enabling {
 		return
 	}
-	m.confirmAutoPost = nil
-	m.cfgForm.WatchAutoPost = true
-	m.autoSaveForm()
+	confirmation := m.confirmAutoPost
+	var cfg store.Config
+	var err error
+	switch {
+	case m.cfgRecovery:
+		err = errors.New(m.Text("cfgAutoPostRecovery"))
+	case m.hasIncompleteWatchedRepo():
+		err = errors.New(m.Text("cfgAutoPostRepoPath"))
+	default:
+		cfg, err = m.cfgForm.toConfig(m.cfgBase)
+	}
+	m.mu.Lock()
+	confirmation.enableErr = err
+	confirmation.enabling = err == nil
+	confirmation.enableDone = false
+	m.mu.Unlock()
+	if err != nil {
+		return
+	}
+
+	cfg.Watch.AutoPost = true
+	save := m.prepareConfigSave(cfg, m.cfgRevision)
+	m.Run(func(ctx context.Context) error {
+		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		err := save(ctx)
+		m.mu.Lock()
+		confirmation.enabling = false
+		confirmation.enableDone = true
+		confirmation.enableErr = err
+		m.mu.Unlock()
+		return err
+	})
 }
 
 func (f configForm) watchedRepoNames() []string {

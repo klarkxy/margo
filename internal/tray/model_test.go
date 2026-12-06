@@ -31,6 +31,7 @@ type fakeClient struct {
 	cfg          store.Config
 	hasCfg       bool
 	cfgErr       error
+	saveErr      error
 	statusErr    error
 	jobsErr      error
 	pullsErr     error
@@ -96,6 +97,9 @@ func (f *fakeClient) Config(context.Context) (api.ConfigSnapshot, error) {
 	return api.ConfigSnapshot{Config: store.DefaultConfig(), Path: "/tmp/margo/config.json", Revision: "current"}, nil
 }
 func (f *fakeClient) SaveConfig(_ context.Context, cfg store.Config, revision string) (api.ConfigSnapshot, error) {
+	if f.saveErr != nil {
+		return api.ConfigSnapshot{}, f.saveErr
+	}
 	if revision != "current" {
 		return api.ConfigSnapshot{}, store.ErrConfigConflict
 	}
@@ -1716,12 +1720,53 @@ func TestAutoPostConfirmation(t *testing.T) {
 	if m.cfgForm.WatchAutoPost || f.cfg.Watch.AutoPost || m.confirmAutoPost != nil {
 		t.Fatal("disabling auto-post should not need confirmation")
 	}
+	f.saveErr = errors.New("settings save rejected")
+	click("cfgAutoPost")
+	wait()
+	click("cfgAutoPostEnable")
+	wait()
+	if m.cfgForm.WatchAutoPost || f.cfg.Watch.AutoPost || !tester.HasText(f.saveErr.Error()) {
+		t.Fatal("a failed save should leave auto-post off and display the reason")
+	}
+	click("cancel")
 	f.identityErr = errors.New("could not verify identity")
 	click("cfgAutoPost")
 	wait()
 	_, enableVisible := tester.Find(m.Text("cfgAutoPostEnable"))
 	if !tester.HasText(m.Text("cfgIdentityUnavailable")) || enableVisible || f.cfg.Watch.AutoPost {
 		t.Fatal("auto-post prompt did not fail closed for an unavailable identity")
+	}
+}
+
+func TestEnableAutoPostBlockedByIncompleteConfig(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		recovery bool
+		path     string
+		pathEdit bool
+		errorKey string
+	}{
+		{name: "recovery", recovery: true, path: "/repo", errorKey: "cfgAutoPostRecovery"},
+		{name: "unsaved path edit", path: "/repo", pathEdit: true, errorKey: "cfgAutoPostRepoPath"},
+		{name: "missing path", errorKey: "cfgAutoPostRepoPath"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := &fakeClient{githubLogin: "octocat"}
+			m := NewModel(f)
+			m.cfgForm.Repos = []store.RepoConfig{{Name: "acme/app", Watch: true, Path: tt.path}}
+			m.cfgRecovery = tt.recovery
+			m.editingRepoPaths["acme/app"] = tt.pathEdit
+			if err := m.prepareAutoPostConfirmation()(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			m.enableAutoPost()
+			if m.cfgForm.WatchAutoPost || m.cfgSaveSeq != 0 {
+				t.Fatal("blocked confirmation enabled auto-post or submitted a save")
+			}
+			if got := m.autoPostState().enableErr; got == nil || got.Error() != m.Text(tt.errorKey) {
+				t.Fatalf("blocked confirmation error: %v, want %q", got, m.Text(tt.errorKey))
+			}
+		})
 	}
 }
 

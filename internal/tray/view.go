@@ -1362,7 +1362,11 @@ func (m *Model) configConfirmDialog(c *ui.Context) {
 	if !reload && m.confirmAutoPost == nil {
 		return
 	}
-	identity := m.autoPostIdentity()
+	identity := m.autoPostState()
+	if !reload && identity.enableDone && m.cfgForm.WatchAutoPost {
+		m.confirmAutoPost = nil
+		return
+	}
 	pal := dohnaPal(c)
 	title, confirm := m.Text("cfgAutoPostConfirm"), m.Text("cfgAutoPostEnable")
 	if reload {
@@ -1397,24 +1401,32 @@ func (m *Model) configConfirmDialog(c *ui.Context) {
 					})
 				})
 				ui.Text(c, m.Text("cfgAutoPostExisting")).TextColor(pal.Text)
+				switch {
+				case identity.enabling:
+					ui.Text(c, m.Text("cfgAutoPostSaving")).TextColor(pal.Text)
+				case identity.enableErr != nil:
+					ui.Text(c, firstLine(identity.enableErr.Error())).TextColor(dohnaCoral)
+				case identity.enableDone:
+					ui.Text(c, m.Text("cfgAutoPostNotSaved")).TextColor(dohnaCoral)
+				}
 			}
 			ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
 				ui.Spacer(c)
-				if dohnaButton(c, m.Text("cancel"), variantSecondary).Clicked() {
+				if !identity.enabling && dohnaButton(c, m.Text("cancel"), variantSecondary).Clicked() {
 					open = false
 				}
-				if (reload || identity.login != "") && dohnaButton(c, confirm, variantPrimary).Clicked() && open {
+				if (reload || identity.login != "" && !identity.enabling) && dohnaButton(c, confirm, variantPrimary).Clicked() && open {
 					if reload {
 						m.Run(m.prepareConfigReload())
+						open = false
 					} else {
 						m.enableAutoPost()
 					}
-					open = false
 				}
 			})
 		})
 	})
-	if !open {
+	if !open && !identity.enabling {
 		m.confirmReload = false
 		m.confirmAutoPost = nil
 	}
