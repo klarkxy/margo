@@ -274,7 +274,9 @@ func main() {
 		win = mygo.NewWindow(mygo.WindowOptions{
 			Title: "Margo", Width: 1180, Height: 760,
 			MinWidth: 1000, MinHeight: 600,
-			Frameless: true, Hidden: true,
+			// Hide the native caption, but retain resize edges and Windows Snap
+			// support for the maximize button drawn by the view.
+			TitleBarStyle: mygo.TitleBarHidden, HideWindowButtons: true, Hidden: true,
 			Content: ui.View(model.View),
 		})
 		model.WindowControls = &trayapp.WindowControls{
