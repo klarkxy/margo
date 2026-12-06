@@ -203,12 +203,16 @@ func mergeSeparateAnchors(a, b Finding) Finding {
 		a, b = b, a
 	}
 	a.Evidence = unionEvidence(a.Evidence, b.Evidence)
-	for _, r := range a.Evidence {
-		if r.Path == b.Path && r.StartLine == b.StartLine && r.EndLine == b.EndLine {
-			return a
+	var parts []string
+	for _, text := range []string{b.Title, b.Scenario, b.Fix} {
+		if line := strings.Join(strings.Fields(text), " "); line != "" {
+			parts = append(parts, line)
 		}
 	}
-	a.Evidence = append(a.Evidence, Ref{Path: b.Path, StartLine: b.StartLine, EndLine: b.EndLine})
+	ref := Ref{Path: b.Path, StartLine: b.StartLine, EndLine: b.EndLine, Note: strings.Join(parts, " — ")}
+	if !slices.Contains(a.Evidence, ref) {
+		a.Evidence = append(a.Evidence, ref)
+	}
 	return a
 }
 

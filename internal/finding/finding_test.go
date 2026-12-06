@@ -104,7 +104,9 @@ func TestDedupePR8HiddenAuthorRoles(t *testing.T) {
 	dashboardReport := Finding{
 		ID: "d72aa4c9799f", Kind: KindBug, Severity: SeverityLow, Inline: true,
 		Path: dashboard, StartLine: 384, EndLine: 394,
-		Title: "四个角色芯片之外的 author association 不会显示，但保存后仍然生效",
+		Title:    "四个角色芯片之外的 author association 不会显示，但保存后仍然生效",
+		Scenario: "保存时会保留隐藏角色，\n轮询仍按它们放行。",
+		Fix:      "允许删除已有的隐藏角色。",
 		Evidence: []Ref{
 			{dashboard, 384, 394, "只遍历 knownRoles 画可切换芯片"},
 			{model, 771, 771, "knownRoles 只有这四个角色"},
@@ -138,6 +140,13 @@ func TestDedupePR8HiddenAuthorRoles(t *testing.T) {
 					}
 				}
 			}
+			ref := Ref{
+				Path: dashboard, StartLine: 384, EndLine: 394,
+				Note: dashboardReport.Title + " — 保存时会保留隐藏角色， 轮询仍按它们放行。 — 允许删除已有的隐藏角色。",
+			}
+			if !slices.Contains(got.Evidence, ref) {
+				t.Errorf("missing the absorbed finding's context: %#v", got.Evidence)
+			}
 		})
 	}
 
@@ -154,7 +163,7 @@ func TestDedupePR8HiddenAuthorRoles(t *testing.T) {
 		if got.ID != modelReport.ID || got.Path != model || got.StartLine != modelReport.StartLine || got.EndLine != modelReport.EndLine {
 			t.Fatalf("higher severity anchor changed: %#v", got)
 		}
-		ref := Ref{Path: third.Path, StartLine: third.StartLine, EndLine: third.EndLine}
+		ref := Ref{Path: third.Path, StartLine: third.StartLine, EndLine: third.EndLine, Note: third.Title}
 		if !slices.Contains(got.Evidence, ref) {
 			t.Errorf("missing the third finding's location: %#v", got.Evidence)
 		}
