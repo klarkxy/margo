@@ -230,6 +230,33 @@ func TestDedupePreservesInlineAnchorOverHigherSeverityNonInline(t *testing.T) {
 	}
 }
 
+func TestDedupeFoldsGroupsMatchedByALaterBridge(t *testing.T) {
+	aRef := Ref{Path: "a.go", StartLine: 10, EndLine: 12}
+	bRef := Ref{Path: "b.go", StartLine: 50, EndLine: 52}
+	cRef := Ref{Path: "c.go", StartLine: 80, EndLine: 82}
+	a := Finding{Kind: KindBug, Severity: SeverityLow, Path: "a.go", StartLine: 10, EndLine: 12, Title: "A", Evidence: []Ref{aRef, bRef}}
+	b := Finding{Kind: KindBug, Severity: SeverityLow, Path: "b.go", StartLine: 50, EndLine: 52, Title: "B", Evidence: []Ref{aRef, bRef, cRef}}
+	c := Finding{ID: "high", Kind: KindBug, Severity: SeverityHigh, Path: "c.go", StartLine: 80, EndLine: 82, Title: "C", Evidence: []Ref{bRef, cRef}}
+	out := Dedupe([]Finding{a, c, b})
+	if len(out) != 1 {
+		t.Fatalf("got %d findings, want one", len(out))
+	}
+	got := out[0]
+	if got.ID != c.ID || got.Severity != c.Severity || got.Path != c.Path {
+		t.Errorf("higher-severity group was lost: %#v", got)
+	}
+	for _, ref := range []Ref{aRef, bRef, cRef} {
+		if !slices.Contains(got.Evidence, ref) {
+			t.Errorf("missing evidence %#v", ref)
+		}
+	}
+
+	later := Finding{Kind: KindBug, Path: "c.go", StartLine: 82, EndLine: 84}
+	if out := Dedupe([]Finding{a, c, b, later}); len(out) != 1 || out[0].EndLine != 84 {
+		t.Fatalf("later overlap with a folded member was lost: %#v", out)
+	}
+}
+
 func TestDedupeDoesNotMatchEvidenceInsideAnUnrelatedAnchor(t *testing.T) {
 	evidence := []Ref{
 		{Path: "a.go", StartLine: 30, EndLine: 32},

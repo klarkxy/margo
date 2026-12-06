@@ -226,47 +226,63 @@ func relatedAnchor(f Finding) Ref {
 	return Ref{Path: f.Path, StartLine: f.StartLine, EndLine: f.EndLine, Note: strings.Join(parts, " — ")}
 }
 
+func mergeFindings(a, b Finding) Finding {
+	if a.Path != b.Path || !overlaps(a.StartLine, a.EndLine, b.StartLine, b.EndLine) {
+		return mergeSeparateAnchors(a, b)
+	}
+	if b.Severity.Rank() > a.Severity.Rank() {
+		a.ID = b.ID
+		a.Severity = b.Severity
+		a.Title = b.Title
+		a.Scenario = b.Scenario
+		a.Example = b.Example
+		a.Fix = b.Fix
+	}
+	a.StartLine = min(a.StartLine, b.StartLine)
+	a.EndLine = max(a.EndLine, b.EndLine)
+	a.Evidence = unionEvidence(a.Evidence, b.Evidence)
+	a.Inline = a.Inline || b.Inline
+	return a
+}
+
 func Dedupe(in []Finding) []Finding {
-	out := make([]Finding, 0, len(in))
-	members := make([][]Finding, 0, len(in))
+	type group struct {
+		finding Finding
+		members []Finding
+	}
+	groups := make([]group, 0, len(in))
 	for _, f := range in {
-		merged := false
-		for i := range out {
-			if out[i].Kind != f.Kind {
-				continue
-			}
-			if !slices.ContainsFunc(members[i], func(member Finding) bool {
+		kept := groups[:0]
+		firstMatch := -1
+		for _, g := range groups {
+			if g.finding.Kind != f.Kind || !slices.ContainsFunc(g.members, func(member Finding) bool {
 				if member.Path == f.Path {
 					return overlaps(member.StartLine, member.EndLine, f.StartLine, f.EndLine)
 				}
 				return sameCrossFileCause(member, f)
 			}) {
+				kept = append(kept, g)
 				continue
 			}
-			members[i] = append(members[i], f)
-			if out[i].Path != f.Path || !overlaps(out[i].StartLine, out[i].EndLine, f.StartLine, f.EndLine) {
-				out[i] = mergeSeparateAnchors(out[i], f)
+			if firstMatch == -1 {
+				firstMatch = len(kept)
+				g.finding = mergeFindings(g.finding, f)
+				g.members = append(g.members, f)
+				kept = append(kept, g)
 			} else {
-				if f.Severity.Rank() > out[i].Severity.Rank() {
-					out[i].ID = f.ID
-					out[i].Severity = f.Severity
-					out[i].Title = f.Title
-					out[i].Scenario = f.Scenario
-					out[i].Example = f.Example
-					out[i].Fix = f.Fix
-				}
-				out[i].StartLine = min(out[i].StartLine, f.StartLine)
-				out[i].EndLine = max(out[i].EndLine, f.EndLine)
-				out[i].Evidence = unionEvidence(out[i].Evidence, f.Evidence)
-				out[i].Inline = out[i].Inline || f.Inline
+				target := &kept[firstMatch]
+				target.finding = mergeFindings(target.finding, g.finding)
+				target.members = append(target.members, g.members...)
 			}
-			merged = true
-			break
 		}
-		if !merged {
-			out = append(out, f)
-			members = append(members, []Finding{f})
+		if firstMatch == -1 {
+			kept = append(kept, group{finding: f, members: []Finding{f}})
 		}
+		groups = kept
+	}
+	out := make([]Finding, 0, len(groups))
+	for _, g := range groups {
+		out = append(out, g.finding)
 	}
 	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].Severity.Rank() != out[j].Severity.Rank() {
