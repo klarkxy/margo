@@ -365,19 +365,18 @@ func TestStringsNotificationsAndIcon(t *testing.T) {
 }
 
 func TestJobPublicationNoneOnlyShownForCompletedWatchJobs(t *testing.T) {
-	m := NewModel(&fakeClient{})
-	var images [3][]byte
-	for i, kind := range []string{store.JobKindDirect, store.JobKindQueued, store.JobKindWatch} {
-		job := store.Job{Kind: kind, Status: store.JobStatusDone, JobPublication: store.JobPublication{PublishStatus: store.JobPublishNone}}
-		img := ui.Render(func(c *ui.Context) { m.jobPublication(c, job) }, 300, 60, 1)
-		var data bytes.Buffer
-		if err := png.Encode(&data, img); err != nil {
-			t.Fatal(err)
+	for _, tc := range []struct {
+		kind, status string
+		want         bool
+	}{
+		{store.JobKindDirect, store.JobStatusDone, false},
+		{store.JobKindQueued, store.JobStatusDone, false},
+		{store.JobKindWatch, store.JobStatusRunning, false},
+		{store.JobKindWatch, store.JobStatusDone, true},
+	} {
+		if got := showNoAutoPost(store.Job{Kind: tc.kind, Status: tc.status}); got != tc.want {
+			t.Errorf("%s %s: showNoAutoPost=%v, want %v", tc.kind, tc.status, got, tc.want)
 		}
-		images[i] = data.Bytes()
-	}
-	if !bytes.Equal(images[0], images[1]) || bytes.Equal(images[1], images[2]) {
-		t.Fatal("expected only the watch job to render publication status")
 	}
 }
 

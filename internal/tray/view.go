@@ -1002,13 +1002,17 @@ func (m *Model) jobPublication(c *ui.Context, job store.Job) {
 			ui.Text(c, firstLine(job.PublishError)).FontSize(12).TextColor(dohnaCoral)
 		}
 	case store.JobPublishNone:
-		if job.Kind == store.JobKindWatch && job.Status == store.JobStatusDone {
+		if showNoAutoPost(job) {
 			ui.Text(c, m.Text("autoPostNone")).FontSize(12).TextColor(pal.Muted)
 		}
 	}
 	for _, warning := range job.PublishWarnings {
 		ui.Text(c, warning).FontSize(12).TextColor(pal.Text)
 	}
+}
+
+func showNoAutoPost(job store.Job) bool {
+	return job.Kind == store.JobKindWatch && job.Status == store.JobStatusDone
 }
 
 func (m *Model) draftView(c *ui.Context, item PRItem) {
