@@ -41,3 +41,17 @@ jobs:
           GOOS: windows
           GOARCH: amd64
         run: go vet ./internal/source/... ./cmd/margo-tray/...
+
+  windows:
+    name: Go tests (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Run Go tests
+        run: go test -count=1 ./...
