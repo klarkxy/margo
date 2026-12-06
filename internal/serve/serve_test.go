@@ -41,7 +41,7 @@ func TestRuntimeConfigKeepsLastValidSnapshotAndStartupIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	var logs bytes.Buffer
-	load, _ := configLoaders(start, revision, &logs)
+	load, _, loadForPost := configLoaders(start, revision, &logs)
 	path := filepath.Join(dir, "config.json")
 
 	want := start
@@ -56,6 +56,9 @@ func TestRuntimeConfigKeepsLastValidSnapshotAndStartupIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertConfig()
+	if _, err := loadForPost(); !errors.Is(err, store.ErrInvalidConfig) {
+		t.Fatalf("auto-post accepted invalid config: %v", err)
+	}
 	assertConfig()
 	if n := strings.Count(logs.String(), "using last valid configuration"); n != 1 {
 		t.Fatalf("logged reload error %d times, want once", n)
@@ -69,11 +72,17 @@ func TestRuntimeConfigKeepsLastValidSnapshotAndStartupIdentity(t *testing.T) {
 	}
 	want.Model = next.Model
 	assertConfig()
+	if cfg, err := loadForPost(); err != nil || cfg.Model != next.Model || cfg.GitHub.User != start.GitHub.User {
+		t.Fatalf("auto-post config after recovery: %#v, %v", cfg, err)
+	}
 
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
 	assertConfig()
+	if _, err := loadForPost(); err == nil {
+		t.Fatal("auto-post accepted a missing config")
+	}
 
 	if err := os.WriteFile(path, []byte(`{"model":"invalid-model","watch":{"interval":"bad"}}`), 0o600); err != nil {
 		t.Fatal(err)
@@ -89,7 +98,7 @@ func TestRuntimeConfigAllowsMissingFileUntilFirstSave(t *testing.T) {
 		t.Fatal(err)
 	}
 	var logs bytes.Buffer
-	load, _ := configLoaders(start, revision, &logs)
+	load, _, _ := configLoaders(start, revision, &logs)
 	if cfg, err := load(); err != nil || cfg.Plan != start.Plan || logs.Len() != 0 {
 		t.Fatalf("load before first save: %#v, %v, logs %q", cfg, err, logs.String())
 	}
@@ -119,7 +128,7 @@ func TestConfigAPIDoesNotOfferDefaultsAfterConfigDisappears(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	load, file := configLoaders(store.DefaultConfig(), store.MissingConfigRevision, io.Discard)
+	load, file, _ := configLoaders(store.DefaultConfig(), store.MissingConfigRevision, io.Discard)
 	state := t.TempDir()
 	_, stop, err := api.ListenIn(ctx, api.NewServer(db, nil, load, file), "", state)
 	if err != nil {
@@ -178,7 +187,7 @@ func TestConfigAPIAllowsRepairingInvalidFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	load, file := configLoaders(store.DefaultConfig(), store.MissingConfigRevision, io.Discard)
+	load, file, _ := configLoaders(store.DefaultConfig(), store.MissingConfigRevision, io.Discard)
 	state := t.TempDir()
 	_, stop, err := api.ListenIn(ctx, api.NewServer(db, nil, load, file), "", state)
 	if err != nil {

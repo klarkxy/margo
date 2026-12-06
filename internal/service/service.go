@@ -27,25 +27,27 @@ type ReviewFunc func(ctx context.Context, d runner.Deps, req runner.PRRequest) (
 const defaultWorkerConcurrency = 3
 
 type Options struct {
-	DB         *store.DB
-	GitHub     *gh.Client
-	LoadConfig func() (store.Config, error)
-	Review     ReviewFunc
-	Pool       *review.WorkerPool
-	Now        func() time.Time
-	Logf       func(format string, args ...any)
-	WorkerTick time.Duration
+	DB          *store.DB
+	GitHub      *gh.Client
+	LoadConfig  func() (store.Config, error)
+	LoadForPost func() (store.Config, error)
+	Review      ReviewFunc
+	Pool        *review.WorkerPool
+	Now         func() time.Time
+	Logf        func(format string, args ...any)
+	WorkerTick  time.Duration
 }
 
 type Service struct {
-	db         *store.DB
-	github     *gh.Client
-	loadConfig func() (store.Config, error)
-	review     ReviewFunc
-	pool       *review.WorkerPool
-	now        func() time.Time
-	logf       func(format string, args ...any)
-	workerTick time.Duration
+	db          *store.DB
+	github      *gh.Client
+	loadConfig  func() (store.Config, error)
+	loadForPost func() (store.Config, error)
+	review      ReviewFunc
+	pool        *review.WorkerPool
+	now         func() time.Time
+	logf        func(format string, args ...any)
+	workerTick  time.Duration
 
 	mu                     sync.Mutex
 	running                map[int64]context.CancelFunc
@@ -80,7 +82,7 @@ func New(opts Options) *Service {
 	if pool == nil {
 		pool = review.NewWorkerPool(defaultWorkerConcurrency)
 	}
-	s := &Service{db: opts.DB, github: opts.GitHub, loadConfig: opts.LoadConfig, review: opts.Review, pool: pool, now: opts.Now, logf: opts.Logf, workerTick: opts.WorkerTick, running: map[int64]context.CancelFunc{}, repoErr: map[string]string{}, discovered: map[string][]gh.Repo{}, discoveryAt: map[string]time.Time{}, discoveryAuthoritative: map[string]bool{}, wakeCh: make(chan struct{}, 1)}
+	s := &Service{db: opts.DB, github: opts.GitHub, loadConfig: opts.LoadConfig, loadForPost: opts.LoadForPost, review: opts.Review, pool: pool, now: opts.Now, logf: opts.Logf, workerTick: opts.WorkerTick, running: map[int64]context.CancelFunc{}, repoErr: map[string]string{}, discovered: map[string][]gh.Repo{}, discoveryAt: map[string]time.Time{}, discoveryAuthoritative: map[string]bool{}, wakeCh: make(chan struct{}, 1)}
 	pool.SetOnRelease(s.Wake)
 	return s
 }
@@ -851,7 +853,11 @@ func (s *Service) autoPostDraft(ctx context.Context, job store.Job, draftID stri
 	if job.Kind != store.JobKindWatch || draftID == "" {
 		return outcome
 	}
-	cfg, err := s.loadConfig()
+	load := s.loadForPost
+	if load == nil {
+		load = s.loadConfig
+	}
+	cfg, err := load()
 	if err != nil {
 		outcome.PublishStatus = store.JobPublishFailed
 		outcome.PublishError = llm.SanitizeErrorText(fmt.Sprintf("load config: %v", err))

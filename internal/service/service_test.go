@@ -892,6 +892,28 @@ func TestWorkerAutoPostReportsConfigReloadFailure(t *testing.T) {
 	}
 }
 
+func TestWorkerAutoPostUsesStrictConfigLoader(t *testing.T) {
+	f, jobID, draft, _ := setupAutoPostWorkerTest(t, store.JobKindWatch, true, []finding.Finding{autoPostTestFinding()})
+	f.svc.loadForPost = func() (store.Config, error) {
+		return store.Config{}, errors.New("config.json is missing")
+	}
+	if err := f.svc.WorkOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { j, _ := f.db.GetJob(jobID); return j.Status == store.JobStatusDone })
+	job, err := f.db.GetJob(jobID)
+	if err != nil || job.PublishStatus != store.JobPublishFailed {
+		t.Fatalf("completed job: %#v, %v", job, err)
+	}
+	retained, err := f.db.LoadDraft(draft.ID)
+	if err != nil || retained.Status != store.DraftOpen {
+		t.Fatalf("retained draft: %#v, %v", retained, err)
+	}
+	if got := f.count.Load(); got != 0 {
+		t.Fatalf("GitHub requests: %d", got)
+	}
+}
+
 func TestWorkerAutoPostDoesNotSuggestRetryingStaleDraft(t *testing.T) {
 	for _, tc := range []struct{ name, response, publishError string }{
 		{"closed", `{"state":"closed","head":{"sha":"aaa"}}`, "only open PRs can be reviewed"},

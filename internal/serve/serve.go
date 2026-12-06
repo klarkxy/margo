@@ -63,8 +63,8 @@ func Run(ctx context.Context, logw io.Writer) error {
 			fmt.Fprintf(logw, "warning: github.user is %q, so watch.who=mine compares PR authors against the bot account and matches nothing; set watch.who to \"all\" or \"requested\" in config.json\n", cfg.GitHub.User)
 		}
 	}
-	loadRuntimeConfig, configFile := configLoaders(cfg, startupRevision, logw)
-	svc := service.New(service.Options{DB: db, GitHub: github, LoadConfig: loadRuntimeConfig, Review: nil, Logf: func(format string, args ...any) {
+	loadRuntimeConfig, configFile, loadForPost := configLoaders(cfg, startupRevision, logw)
+	svc := service.New(service.Options{DB: db, GitHub: github, LoadConfig: loadRuntimeConfig, LoadForPost: loadForPost, Review: nil, Logf: func(format string, args ...any) {
 		fmt.Fprintf(logw, time.Now().Format("2006-01-02 15:04:05")+" "+format+"\n", args...)
 	}})
 	handler := api.NewServer(db, github, loadRuntimeConfig, configFile)
@@ -78,7 +78,7 @@ func Run(ctx context.Context, logw io.Writer) error {
 	return svc.Run(ctx)
 }
 
-func configLoaders(startup store.Config, startupRevision string, logw io.Writer) (func() (store.Config, error), *api.ConfigFile) {
+func configLoaders(startup store.Config, startupRevision string, logw io.Writer) (func() (store.Config, error), *api.ConfigFile, func() (store.Config, error)) {
 	var mu sync.Mutex
 	lastGood := startup
 	hadConfigFile := startupRevision != store.MissingConfigRevision
@@ -95,11 +95,14 @@ func configLoaders(startup store.Config, startupRevision string, logw io.Writer)
 		}
 		return cfg, revision, err
 	}
-	loadRuntime := func() (store.Config, error) {
+	load := func(strict bool) (store.Config, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		_, _, err := read()
 		if err != nil {
+			if strict {
+				return store.Config{}, err
+			}
 			if err.Error() != lastError {
 				fmt.Fprintf(logw, "reload config.json failed; using last valid configuration: %v\n", err)
 				lastError = err.Error()
@@ -133,5 +136,5 @@ func configLoaders(startup store.Config, startupRevision string, logw io.Writer)
 			return next, err
 		},
 	}
-	return loadRuntime, file
+	return func() (store.Config, error) { return load(false) }, file, func() (store.Config, error) { return load(true) }
 }
