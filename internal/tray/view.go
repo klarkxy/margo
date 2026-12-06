@@ -1396,6 +1396,7 @@ func (m *Model) configConfirmDialog(c *ui.Context) {
 						ui.Text(c, m.Text("cfgOwners")+": "+orDefault(strings.Join(splitCSV(f.WatchOwners), ", "), empty)).TextColor(pal.Text)
 					})
 				})
+				ui.Text(c, m.Text("cfgAutoPostExisting")).TextColor(pal.Text)
 			}
 			ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
 				ui.Spacer(c)

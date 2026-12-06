@@ -1692,7 +1692,7 @@ func TestAutoPostConfirmation(t *testing.T) {
 	}
 	click("cfgAutoPost")
 	wait()
-	for _, label := range []string{"@service-bot", "team/watched", "discover-org", m.Text("whoReq"), m.Text("cfgAutoPostWarning")} {
+	for _, label := range []string{"@service-bot", "team/watched", "discover-org", m.Text("whoReq"), m.Text("cfgAutoPostWarning"), m.Text("cfgAutoPostExisting")} {
 		if !tester.HasText(label) {
 			t.Errorf("missing confirmation detail %q", label)
 		}
