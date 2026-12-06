@@ -1416,7 +1416,7 @@ func (m *Model) prepareAutoPostConfirmation() func(context.Context) error {
 	identity := &autoPostConfirmation{}
 	m.confirmAutoPost = identity
 	return func(ctx context.Context) error {
-		ctx, cancel := context.WithTimeout(ctx, RefreshTimeout)
+		ctx, cancel := context.WithTimeout(ctx, refreshTimeout)
 		defer cancel()
 		login, err := m.client.GitHubIdentity(ctx)
 		m.mu.Lock()
