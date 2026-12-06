@@ -999,6 +999,7 @@ type RunMetric struct {
 	Status       string    `json:"status"`
 	DurationSec  float64   `json:"duration_sec"`
 	Usage        llm.Usage `json:"usage"`
+	HasUsage     bool      `json:"has_usage"`
 	CacheHitRate float64   `json:"cache_hit_rate"`
 	OutputTokSec float64   `json:"output_tok_sec"`
 	CreatedAt    time.Time `json:"created_at"`
@@ -1008,6 +1009,7 @@ type ModelMetrics struct {
 	Model        string    `json:"model"`
 	Runs         int       `json:"runs"`
 	Errors       int       `json:"errors"`
+	UsageRuns    int       `json:"usage_runs"`
 	Usage        llm.Usage `json:"usage"`
 	CacheHitRate float64   `json:"cache_hit_rate"`
 	AvgDuration  float64   `json:"avg_duration_sec"`
@@ -1018,25 +1020,32 @@ type RepoMetrics struct {
 	Repo        string    `json:"repo"`
 	Runs        int       `json:"runs"`
 	Errors      int       `json:"errors"`
+	UsageRuns   int       `json:"usage_runs"`
 	Usage       llm.Usage `json:"usage"`
 	AvgDuration float64   `json:"avg_duration_sec"`
 }
 
 type Metrics struct {
-	TotalJobs      int                  `json:"total_jobs"`
-	DoneJobs       int                  `json:"done_jobs"`
-	ErrorJobs      int                  `json:"error_jobs"`
-	RunningJobs    int                  `json:"running_jobs"`
-	QueuedJobs     int                  `json:"queued_jobs"`
-	Usage          llm.Usage            `json:"usage"`
-	CacheHitRate   float64              `json:"cache_hit_rate"`
-	AvgDurationSec float64              `json:"avg_duration_sec"`
-	AvgTokSec      float64              `json:"avg_tok_sec"`
-	ByModel        []ModelMetrics       `json:"by_model"`
-	ByRepo         []RepoMetrics        `json:"by_repo"`
-	Recent         []RunMetric          `json:"recent"`
-	Doctor         []store.DoctorResult `json:"doctor"`
-	DoctorError    string               `json:"doctor_error,omitempty"`
+	TotalJobs         int                  `json:"total_jobs"`
+	DoneJobs          int                  `json:"done_jobs"`
+	ErrorJobs         int                  `json:"error_jobs"`
+	RunningJobs       int                  `json:"running_jobs"`
+	QueuedJobs        int                  `json:"queued_jobs"`
+	CanceledJobs      int                  `json:"canceled_jobs"`
+	DiscardedJobs     int                  `json:"discarded_jobs"`
+	SuccessRate       float64              `json:"success_rate"`
+	UsageJobs         int                  `json:"usage_jobs"`
+	FinishedUsageJobs int                  `json:"finished_usage_jobs"`
+	MissingUsageJobs  int                  `json:"missing_usage_jobs"`
+	Usage             llm.Usage            `json:"usage"`
+	CacheHitRate      float64              `json:"cache_hit_rate"`
+	AvgDurationSec    float64              `json:"avg_duration_sec"`
+	AvgTokSec         float64              `json:"avg_tok_sec"`
+	ByModel           []ModelMetrics       `json:"by_model"`
+	ByRepo            []RepoMetrics        `json:"by_repo"`
+	Recent            []RunMetric          `json:"recent"`
+	Doctor            []store.DoctorResult `json:"doctor"`
+	DoctorError       string               `json:"doctor_error,omitempty"`
 }
 
 func (c *Client) Config(ctx context.Context) (ConfigSnapshot, error) {
@@ -1156,13 +1165,20 @@ func readJobUsage(logDir string) (llm.Usage, bool) {
 func buildMetrics(jobs []store.Job, doctor []store.DoctorResult, docErr error) Metrics {
 	m := Metrics{
 		TotalJobs: len(jobs),
-		Doctor:    append([]store.DoctorResult(nil), doctor...),
+		Doctor:    make([]store.DoctorResult, len(doctor)),
+	}
+	for i, dr := range doctor {
+		if dr.Error != "" {
+			dr.Error = llm.SanitizeErrorText(dr.Error)
+		}
+		m.Doctor[i] = dr
 	}
 	if docErr != nil {
-		m.DoctorError = docErr.Error()
+		m.DoctorError = llm.SanitizeErrorText(docErr.Error())
 	}
 	type modelAcc struct {
 		runs, errs int
+		usageRuns  int
 		usage      llm.Usage
 		durSum     float64
 		durN       int
@@ -1171,6 +1187,7 @@ func buildMetrics(jobs []store.Job, doctor []store.DoctorResult, docErr error) M
 	}
 	type repoAcc struct {
 		runs, errs int
+		usageRuns  int
 		usage      llm.Usage
 		durSum     float64
 		durN       int
@@ -1193,11 +1210,22 @@ func buildMetrics(jobs []store.Job, doctor []store.DoctorResult, docErr error) M
 			m.RunningJobs++
 		case store.JobStatusQueued:
 			m.QueuedJobs++
+		case store.JobStatusCanceled:
+			m.CanceledJobs++
+		case store.JobStatusDiscarded:
+			m.DiscardedJobs++
 		}
-		terminal := job.Status == store.JobStatusDone || job.Status == store.JobStatusError || job.Status == store.JobStatusCanceled || job.Status == store.JobStatusDiscarded
+		finished := job.Status == store.JobStatusDone || job.Status == store.JobStatusError
+		terminal := finished || job.Status == store.JobStatusCanceled || job.Status == store.JobStatusDiscarded
 		usage, hasUsage := readJobUsageCached(job.LogDir, terminal)
 		if hasUsage {
 			m.Usage.Add(usage)
+			m.UsageJobs++
+			if finished {
+				m.FinishedUsageJobs++
+			}
+		} else if finished {
+			m.MissingUsageJobs++
 		}
 		var dur float64
 		if job.StartedAt != nil && job.FinishedAt != nil && job.FinishedAt.After(*job.StartedAt) {
@@ -1228,6 +1256,7 @@ func buildMetrics(jobs []store.Job, doctor []store.DoctorResult, docErr error) M
 				ma.errs++
 			}
 			if hasUsage {
+				ma.usageRuns++
 				ma.usage.Add(usage)
 			}
 			if dur > 0 {
@@ -1251,6 +1280,7 @@ func buildMetrics(jobs []store.Job, doctor []store.DoctorResult, docErr error) M
 					ra.errs++
 				}
 				if hasUsage {
+					ra.usageRuns++
 					ra.usage.Add(usage)
 				}
 				if dur > 0 {
@@ -1269,6 +1299,7 @@ func buildMetrics(jobs []store.Job, doctor []store.DoctorResult, docErr error) M
 				Status:       job.Status,
 				DurationSec:  dur,
 				Usage:        usage,
+				HasUsage:     hasUsage,
 				CacheHitRate: usage.CacheHitRate(),
 				OutputTokSec: tokSec,
 				CreatedAt:    job.CreatedAt,
@@ -1276,6 +1307,9 @@ func buildMetrics(jobs []store.Job, doctor []store.DoctorResult, docErr error) M
 		}
 	}
 
+	if finished := m.DoneJobs + m.ErrorJobs; finished > 0 {
+		m.SuccessRate = float64(m.DoneJobs) / float64(finished)
+	}
 	m.CacheHitRate = m.Usage.CacheHitRate()
 	if durN > 0 {
 		m.AvgDurationSec = durSum / float64(durN)
@@ -1289,6 +1323,7 @@ func buildMetrics(jobs []store.Job, doctor []store.DoctorResult, docErr error) M
 			Model:        name,
 			Runs:         acc.runs,
 			Errors:       acc.errs,
+			UsageRuns:    acc.usageRuns,
 			Usage:        acc.usage,
 			CacheHitRate: acc.usage.CacheHitRate(),
 		}
@@ -1313,10 +1348,11 @@ func buildMetrics(jobs []store.Job, doctor []store.DoctorResult, docErr error) M
 
 	for name, acc := range repos {
 		rm := RepoMetrics{
-			Repo:   name,
-			Runs:   acc.runs,
-			Errors: acc.errs,
-			Usage:  acc.usage,
+			Repo:      name,
+			Runs:      acc.runs,
+			Errors:    acc.errs,
+			UsageRuns: acc.usageRuns,
+			Usage:     acc.usage,
 		}
 		if acc.durN > 0 {
 			rm.AvgDuration = acc.durSum / float64(acc.durN)
