@@ -86,11 +86,10 @@ func configLoaders(startup store.Config, startupRevision string, logw io.Writer)
 	read := func() (store.Config, string, error) {
 		cfg, revision, err := store.LoadConfigRevision()
 		if err == nil && revision == store.MissingConfigRevision && hadConfigFile {
-			err = errors.New("config.json is missing; restore it before editing")
+			return lastGood, revision, errors.New("config.json is missing")
 		}
 		if err == nil {
 			lastGood = cfg
-			lastGood.GitHub = startup.GitHub
 			hadConfigFile = revision != store.MissingConfigRevision
 			lastError = ""
 		}
@@ -106,22 +105,26 @@ func configLoaders(startup store.Config, startupRevision string, logw io.Writer)
 				lastError = err.Error()
 			}
 		}
-		return lastGood, nil
+		cfg := lastGood
+		cfg.GitHub = startup.GitHub
+		return cfg, nil
 	}
 	file := &api.ConfigFile{
 		Load: func() (store.Config, string, error) {
 			mu.Lock()
 			defer mu.Unlock()
-			return read()
+			cfg, revision, err := read()
+			if revision == store.MissingConfigRevision {
+				err = nil
+			}
+			return cfg, revision, err
 		},
 		Save: func(cfg store.Config, revision string) (string, error) {
 			mu.Lock()
 			defer mu.Unlock()
-			if hadConfigFile && revision == store.MissingConfigRevision {
-				return "", store.ErrConfigConflict
-			}
 			next, err := store.SaveConfigAtRevision(cfg, revision)
 			if err == nil {
+				lastGood = cfg
 				hadConfigFile = true
 			}
 			return next, err

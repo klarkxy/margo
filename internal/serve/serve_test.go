@@ -136,7 +136,9 @@ func TestConfigAPIDoesNotOfferDefaultsAfterConfigDisappears(t *testing.T) {
 	}
 	cfg := firstRun.Config
 	cfg.Watch.AutoPost = true
-	if _, err := client.SaveConfig(ctx, cfg, firstRun.Revision); err != nil {
+	cfg.GitHub.User = "saved-user"
+	saved, err := client.SaveConfig(ctx, cfg, firstRun.Revision)
+	if err != nil {
 		t.Fatal(err)
 	}
 	if applied, err := load(); err != nil || !applied.Watch.AutoPost {
@@ -147,16 +149,17 @@ func TestConfigAPIDoesNotOfferDefaultsAfterConfigDisappears(t *testing.T) {
 		t.Fatal(err)
 	}
 	var apiErr *api.Error
-	if _, err := client.Config(ctx); !errors.As(err, &apiErr) || apiErr.Status != http.StatusInternalServerError {
-		t.Fatalf("GET after deletion: got %v, want a config read error", err)
+	missing, err := client.Config(ctx)
+	if err != nil || missing.Revision != store.MissingConfigRevision || !missing.Config.Watch.AutoPost || missing.Config.GitHub.User != "saved-user" {
+		t.Fatalf("GET after deletion: %#v, %v", missing, err)
 	}
-	if _, err := client.SaveConfig(ctx, firstRun.Config, firstRun.Revision); !errors.As(err, &apiErr) || apiErr.Status != http.StatusConflict {
-		t.Fatalf("PUT with a stale first-run revision: got %v, want 409", err)
+	if _, err := client.SaveConfig(ctx, saved.Config, saved.Revision); !errors.As(err, &apiErr) || apiErr.Status != http.StatusConflict {
+		t.Fatalf("PUT with the deleted file's revision: got %v, want 409", err)
 	}
 	if applied, err := load(); err != nil || !applied.Watch.AutoPost {
 		t.Fatalf("runtime lost the retained setting: %#v, %v", applied, err)
 	}
-	if err := store.SaveConfig(cfg); err != nil {
+	if _, err := client.SaveConfig(ctx, missing.Config, missing.Revision); err != nil {
 		t.Fatal(err)
 	}
 	if restored, err := client.Config(ctx); err != nil || !restored.Config.Watch.AutoPost || restored.Revision == store.MissingConfigRevision {
