@@ -354,11 +354,30 @@ func PreparePR(ctx context.Context, opts PROptions) (*ReviewInput, func(), error
 		cleanup()
 		return nil, nil, err
 	}
+	propagateExclusions(set, input.Diff)
 	input.Anchor = input.Diff
 	input.Diff = set
 	input.Base = opts.Since
 	input.Since = opts.Since
 	return input, cleanup, nil
+}
+
+func propagateExclusions(dst, src *diff.Set) {
+	excluded := make(map[string]string)
+	for _, f := range src.Files {
+		if f.ExcludedReason != "" && (excluded[f.Path] == "" || f.ExcludedReason == sensitivePathReason) {
+			excluded[f.Path] = f.ExcludedReason
+		}
+	}
+	for _, f := range dst.Files {
+		reason := excluded[f.Path]
+		if (f.ExcludedReason != "" && reason != sensitivePathReason) || reason == "" {
+			reason = f.ExcludedReason
+		}
+		if reason != "" {
+			*f = diff.File{Path: f.Path, Status: f.Status, ExcludedReason: reason}
+		}
+	}
 }
 
 func commitExists(ctx context.Context, dir, sha string) bool {
@@ -483,6 +502,8 @@ func cleanStaleWorktrees(dir string, age time.Duration) {
 	}
 }
 
+const sensitivePathReason = "sensitive path"
+
 func readDiff(ctx context.Context, dir string, revisions ...string) (*diff.Set, error) {
 	args := []string{"diff", "--patch-with-raw", "-z", "--no-color", "--no-ext-diff", "--no-textconv",
 		"--find-renames", "--no-relative", "--src-prefix=a/", "--dst-prefix=b/", "--line-prefix=", "--submodule=short", "-U3"}
@@ -526,7 +547,7 @@ func readDiff(ctx context.Context, dir string, revisions ...string) (*diff.Set, 
 		for _, f := range set.Files[n : n+count] {
 			f.Path, f.OldPath = path, oldPath
 			if repopath.Denied(path) || repopath.Denied(oldPath) {
-				*f = diff.File{Path: path, Status: f.Status, ExcludedReason: "sensitive path"}
+				*f = diff.File{Path: path, Status: f.Status, ExcludedReason: sensitivePathReason}
 			}
 		}
 		n += count
@@ -566,7 +587,7 @@ func untrackedFile(root *os.Root, path string) *diff.File {
 	}
 	excluded := &diff.File{Path: path, Status: diff.StatusAdded}
 	if repopath.Denied(path) {
-		excluded.ExcludedReason = "sensitive path"
+		excluded.ExcludedReason = sensitivePathReason
 		return excluded
 	}
 	rootDir := root

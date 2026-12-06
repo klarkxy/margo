@@ -540,6 +540,39 @@ func TestPreparePRIncrementalLinearCommit(t *testing.T) {
 	}
 }
 
+func TestPreparePRIncrementalInheritsFullDiffExclusions(t *testing.T) {
+	origin := initRepo(t)
+	fixture := strings.Repeat("SYNTHETIC_CONFIG_LINE\n", 10)
+	writeFile(t, origin, ".env", fixture)
+	runGit(t, origin, "add", "-f", ".env")
+	runGit(t, origin, "commit", "-m", "base")
+	base := gitOutput(t, origin, "rev-parse", "HEAD")
+	runGit(t, origin, "mv", ".env", "config.txt")
+	runGit(t, origin, "commit", "-m", "rename")
+	since := gitOutput(t, origin, "rev-parse", "HEAD")
+	writeFile(t, origin, "config.txt", fixture+"update\n")
+	writeFile(t, origin, "normal.go", "package normal\n")
+	runGit(t, origin, "add", "config.txt", "normal.go")
+	runGit(t, origin, "commit", "-m", "incremental")
+	head := gitOutput(t, origin, "rev-parse", "HEAD")
+	runGit(t, origin, "update-ref", "refs/pull/1/head", head)
+
+	input, cleanup := preparePRForTest(t, cloneRepo(t, origin), base, head, since, base)
+	defer cleanup()
+	if input.Since != since || input.Anchor == nil {
+		t.Fatalf("expected an incremental comparison with a full anchor, got since=%q and reason=%q", input.Since, input.FullReason)
+	}
+	for _, set := range []*diff.Set{input.Anchor, input.Diff} {
+		excluded := set.Excluded()
+		if len(excluded) != 1 || excluded[0].Path != "config.txt" || excluded[0].ExcludedReason != sensitivePathReason || len(excluded[0].Hunks) != 0 {
+			t.Fatalf("expected metadata-only exclusion: %+v", excluded)
+		}
+		if got := diff.Numbered(set.Reviewed()); strings.Contains(got, "SYNTHETIC_") || !strings.Contains(got, "package normal") {
+			t.Fatalf("unexpected review contents:\n%s", got)
+		}
+	}
+}
+
 func TestPreparePRIncrementalFallbacks(t *testing.T) {
 	clone, base, head := prFixture(t)
 	input, cleanup := preparePRForTest(t, clone, base, head, head, "")
