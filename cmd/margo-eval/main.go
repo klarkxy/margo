@@ -75,13 +75,8 @@ func run(args []string) int {
 	if err := fs.Parse(args[2:]); err != nil {
 		return 2
 	}
-	data, err := os.ReadFile(casePath)
+	evalCase, err := loadCase(casePath)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
-	}
-	var evalCase Case
-	if err := json.Unmarshal(data, &evalCase); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
@@ -129,19 +124,7 @@ func run(args []string) int {
 	for _, warning := range resolved.Warnings {
 		fmt.Fprintf(os.Stderr, "warning: %s\n", warning)
 	}
-	input, cleanup, err := source.Prepare(ctx, source.Options{RepoDir: repoDir, Base: evalCase.Base, Head: evalCase.Head})
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
-	}
-	defer cleanup()
-	defer func() { store.CleanupLogs(time.Now(), logSettings) }()
-	if evalCase.PR != nil {
-		input.PR = &source.PRRef{Title: evalCase.PR.Title, Body: evalCase.PR.Body, Author: evalCase.PR.Author, Issues: evalCase.PR.Issues}
-	}
-	started := time.Now()
-	result, err := review.Run(ctx, review.Options{
-		Input:         input,
+	outDir, logDir, err := runCase(ctx, evalCase, repoDir, model, *outFlag, review.Options{
 		Client:        resolved.Client,
 		Model:         resolved.Model,
 		Effort:        effort,
@@ -151,38 +134,64 @@ func run(args []string) int {
 		ContextWindow: resolved.ContextWindow,
 		IdleTimeout:   settings.IdleTimeout,
 		Timeout:       settings.Timeout,
-		DebugLogs:     logSettings.Debug,
-	})
+	}, logSettings)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		if outDir != "" {
+			fmt.Fprintf(os.Stderr, "log artifacts: %s\n", logDir)
+			fmt.Fprintf(os.Stderr, "report: %s\n", outDir)
+		}
+		return 1
+	}
+	fmt.Printf("report: %s\nlog artifacts: %s\n", outDir, logDir)
+	return 0
+}
+
+func runCase(ctx context.Context, evalCase Case, repoDir, model, outDir string, opts review.Options, logSettings store.LogSettings) (string, string, error) {
+	input, cleanup, err := source.Prepare(ctx, source.Options{RepoDir: repoDir, Base: evalCase.Base, Head: evalCase.Head})
+	if err != nil {
+		return "", "", err
+	}
+	defer cleanup()
+	defer func() { store.CleanupLogs(time.Now(), logSettings) }()
+	if evalCase.PR != nil {
+		input.PR = &source.PRRef{Title: evalCase.PR.Title, Body: evalCase.PR.Body, Author: evalCase.PR.Author, Issues: evalCase.PR.Issues}
+	}
+	opts.Input = input
+	opts.DebugLogs = logSettings.Debug
+	started := time.Now()
+	result, reviewErr := review.Run(ctx, opts)
 	duration := time.Since(started)
-	outDir := *outFlag
 	if outDir == "" {
 		cache, cacheErr := store.CacheDir()
 		if cacheErr != nil {
-			fmt.Fprintln(os.Stderr, cacheErr)
-			return 1
+			return "", "", cacheErr
 		}
 		outDir = filepath.Join(cache, "eval", "runs", fmt.Sprintf("%s-%s-%s", time.Now().Format("20060102-150405"), sanitize(evalCase.Name), sanitize(model)))
 	}
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
+		return "", "", err
 	}
-	report := buildReport(evalCase, model, effort, plan, duration, result)
-	if err != nil {
-		report.Error = err.Error()
+	report := buildReport(evalCase, model, opts.Effort, opts.Plan, duration, result)
+	if reviewErr != nil {
+		report.Error = reviewErr.Error()
 	}
 	if err := writeReports(outDir, report); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
+		return "", "", err
 	}
+	return outDir, result.LogDir, reviewErr
+}
+
+func loadCase(path string) (Case, error) {
+	data, err := os.ReadFile(path)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		fmt.Fprintf(os.Stderr, "log artifacts: %s\n", result.LogDir)
-		fmt.Fprintf(os.Stderr, "report: %s\n", outDir)
-		return 1
+		return Case{}, err
 	}
-	fmt.Printf("report: %s\nlog artifacts: %s\n", outDir, result.LogDir)
-	return 0
+	var evalCase Case
+	if err := json.Unmarshal(data, &evalCase); err != nil {
+		return Case{}, fmt.Errorf("%s: %w", path, err)
+	}
+	return evalCase, nil
 }
 
 func git(ctx context.Context, dir string, args ...string) error {
