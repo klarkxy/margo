@@ -199,6 +199,7 @@ type Model struct {
 	drafts         []store.Draft
 	configSnap     api.ConfigSnapshot
 	configReady    bool
+	configErr      error
 	cfgGen         uint64
 	cfgSaveSeq     uint64
 	cfgFormGen     uint64
@@ -457,12 +458,15 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 			m.draftNotificationJobs[job.ID] = job
 		}
 	}
-	if fetchDetails && cfgErr == nil && m.cfgGen == cfgGen {
-		m.configSnap = cfgSnap
-		m.configReady = true
-		if !m.pendingForce {
-			snapCopy := cfgSnap
-			m.pendingCfg = &snapCopy
+	if fetchDetails && m.cfgGen == cfgGen {
+		m.configErr = cfgErr
+		if cfgErr == nil || cfgSnap.Revision != "" {
+			m.configSnap = cfgSnap
+			m.configReady = true
+			if !m.pendingForce {
+				snapCopy := cfgSnap
+				m.pendingCfg = &snapCopy
+			}
 		}
 	}
 	if fetchDetails {
@@ -1171,6 +1175,12 @@ func (m *Model) ConfigAndMetrics() (api.ConfigSnapshot, api.Metrics) {
 	return m.configSnap, m.metrics
 }
 
+func (m *Model) configLoadError() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.configErr
+}
+
 func (m *Model) ActivePage() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1312,6 +1322,7 @@ func (m *Model) saveConfig(ctx context.Context, cfg store.Config, revision strin
 	m.cfgGen++
 	m.configSnap = snap
 	m.configReady = true
+	m.configErr = nil
 	m.cfgSaveFormGen = formGen
 	m.cfgSaveTip = snap.Revision
 	if seq == m.cfgSaveSeq && formGen == m.cfgFormGen {
@@ -1330,11 +1341,13 @@ func (m *Model) ReloadConfig(ctx context.Context) error {
 	defer m.cfgOpMu.Unlock()
 	m.beginAction()
 	snap, err := m.client.Config(ctx)
-	if err != nil && snap.Revision == "" {
-		return m.record(err)
-	}
 	m.mu.Lock()
 	m.cfgGen++
+	m.configErr = err
+	if err != nil && snap.Revision == "" {
+		m.mu.Unlock()
+		return m.record(err)
+	}
 	m.cfgSaveSeq++
 	m.cfgSaveTip = ""
 	m.configSnap = snap

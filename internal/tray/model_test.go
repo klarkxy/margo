@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"image/png"
+	"net/http"
 	"reflect"
 	"strings"
 	"testing"
@@ -179,6 +180,51 @@ func TestHiddenMetricsDoesNotKeepTooltipDegraded(t *testing.T) {
 		if got := strings.Contains(m.Tooltip(), m.Text("refreshDegraded")); got != (metricsErr != nil) {
 			t.Fatalf("visible metrics warning: %q", m.Tooltip())
 		}
+	}
+}
+
+type configReadClient struct {
+	fakeClient
+	snapshot api.ConfigSnapshot
+	err      error
+}
+
+func (f *configReadClient) Config(context.Context) (api.ConfigSnapshot, error) {
+	return f.snapshot, f.err
+}
+
+func TestRefreshAdoptsConfigRepairSnapshot(t *testing.T) {
+	ctx := context.Background()
+	f := &configReadClient{err: errors.New("cannot read config")}
+	m := NewModel(f)
+	m.SetWindowVisible(true)
+	refresh := func() bool {
+		t.Helper()
+		if _, err := m.Refresh(ctx); err != nil {
+			t.Fatal(err)
+		}
+		ready, _ := m.syncConfigFormUI()
+		return ready
+	}
+	if refresh() || m.configLoadError() != f.err {
+		t.Fatal("initial read failure should leave the form not ready and expose the error")
+	}
+	f.err = &api.Error{Status: http.StatusBadRequest, Message: "invalid idle_timeout"}
+	f.snapshot = api.ConfigSnapshot{
+		Config: store.Config{Model: "retained"}, Revision: "corrupt",
+		ActiveGitHubUser: "alice", RestartRequired: true,
+	}
+	if !refresh() || m.cfgForm.Model != "retained" || m.cfgRevision != "corrupt" || m.configLoadError() != f.err {
+		t.Fatal("repair snapshot should populate the form and retain the read error")
+	}
+	snap, _ := m.ConfigAndMetrics()
+	if snap.ActiveGitHubUser != "alice" || !snap.RestartRequired {
+		t.Fatalf("missing identity metadata: %#v", snap)
+	}
+	f.err = nil
+	f.snapshot.Revision = "repaired"
+	if !refresh() || m.cfgRevision != "repaired" || m.configLoadError() != nil {
+		t.Fatal("successful refresh should clear the read error")
 	}
 }
 

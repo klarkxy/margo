@@ -275,7 +275,7 @@ func (m *Model) renderConfigSaveActions(c *ui.Context, dirty bool, savedMsg stri
 	}
 }
 
-func (m *Model) renderConfigLoading(c *ui.Context) {
+func (m *Model) renderConfigLoading(c *ui.Context, err error) {
 	pal := dohnaPal(c)
 	ui.Column(c).
 		FillWidth().
@@ -286,10 +286,14 @@ func (m *Model) renderConfigLoading(c *ui.Context) {
 			drawChamferSurface(p, r, 14, pal.Surface, pal.Border, dohnaCyan, accentTop, 3, false, false, ui.Transparent)
 		}).
 		Children(func() {
-			if m.WindowVisible() {
-				ui.Spinner(c).Size(20, 20).TextColor(dohnaCyan)
+			if err != nil {
+				ui.Text(c, firstLine(err.Error())).Bold().TextColor(dohnaCoral)
+			} else {
+				if m.WindowVisible() {
+					ui.Spinner(c).Size(20, 20).TextColor(dohnaCyan)
+				}
+				ui.Text(c, m.Text("cfgLoading")).FontSize(13.5).Bold().TextColor(pal.Text)
 			}
-			ui.Text(c, m.Text("cfgLoading")).FontSize(13.5).Bold().TextColor(pal.Text)
 			if dohnaButton(c, m.Text("cfgReload"), variantPrimary).Clicked() {
 				m.Run(m.ReloadConfig)
 			}
@@ -347,7 +351,7 @@ func (m *Model) reposPage(c *ui.Context) {
 			})
 
 			if !ready {
-				m.renderConfigLoading(c)
+				m.renderConfigLoading(c, m.configLoadError())
 				return
 			}
 
@@ -856,6 +860,7 @@ func (m *Model) settingsPage(c *ui.Context) {
 	status, _, _, _, _, _ := m.Snapshot()
 	cfgSnap, _ := m.ConfigAndMetrics()
 	ready, savedKey := m.syncConfigFormUI()
+	cfgErr := m.configLoadError()
 	savedMsg := ""
 	if savedKey != "" {
 		savedMsg = m.Text("autoSaved")
@@ -871,8 +876,11 @@ func (m *Model) settingsPage(c *ui.Context) {
 			})
 
 			if !ready {
-				m.renderConfigLoading(c)
+				m.renderConfigLoading(c, cfgErr)
 				return
+			}
+			if cfgErr != nil {
+				ui.Text(c, firstLine(cfgErr.Error())).Bold().TextColor(dohnaCoral)
 			}
 
 			activeUser := cfgSnap.ActiveGitHubUser
