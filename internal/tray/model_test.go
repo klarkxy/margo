@@ -874,6 +874,45 @@ func (f *revisionClient) SaveConfig(_ context.Context, cfg store.Config, revisio
 	return api.ConfigSnapshot{Config: cfg, Revision: f.revision}, nil
 }
 
+func (f *revisionClient) Config(context.Context) (api.ConfigSnapshot, error) {
+	return api.ConfigSnapshot{Config: f.cfg, Revision: f.revision}, nil
+}
+
+func TestConfigSaveDoesNotChainAcrossRefreshedForm(t *testing.T) {
+	ctx := context.Background()
+	initial := store.Config{Model: "initial"}
+	f := &revisionClient{fakeClient: fakeClient{cfg: initial}, revision: "initial"}
+	m := NewModel(f)
+	m.SetWindowVisible(true)
+	refreshForm := func() {
+		t.Helper()
+		if _, err := m.Refresh(ctx); err != nil {
+			t.Fatal(err)
+		}
+		m.syncConfigFormUI()
+	}
+	refreshForm()
+	newer := store.Config{Model: "newer", Watch: store.WatchConfig{AutoPost: true}}
+	if err := m.prepareConfigSave(newer, m.cfgRevision)(ctx); err != nil {
+		t.Fatal(err)
+	}
+	m.syncConfigFormUI()
+	f.cfg, f.revision = initial, "initial"
+	refreshForm()
+	if m.cfgRevision != "initial" || m.cfgForm.WatchAutoPost {
+		t.Fatal("background refresh did not adopt the restored config")
+	}
+	f.cfg, f.revision = newer, "newer"
+	edited := initial
+	edited.Model = "edited"
+	if err := m.prepareConfigSave(edited, m.cfgRevision)(ctx); !errors.Is(err, store.ErrConfigConflict) {
+		t.Fatalf("save from a restored form: got %v, want conflict", err)
+	}
+	if f.revision != "newer" || !f.cfg.Watch.AutoPost {
+		t.Fatal("save from a restored form overwrote the newer config")
+	}
+}
+
 func TestConsecutiveConfigSavesUsePreviousLocalRevision(t *testing.T) {
 	saving, proceed := make(chan struct{}), make(chan struct{})
 	f := &revisionClient{revision: "initial", saving: saving, proceed: proceed}

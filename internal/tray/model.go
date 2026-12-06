@@ -186,32 +186,33 @@ func (s refreshState) offlineLabel(err error) string {
 }
 
 type Model struct {
-	mu            sync.Mutex
-	refreshMu     sync.Mutex
-	cfgOpMu       sync.Mutex
-	client        Client
-	Redraw        func()
-	StartService  func()
-	Quit          func()
-	status        api.Status
-	jobs          []store.Job
-	pulls         []store.Pull
-	drafts        []store.Draft
-	configSnap    api.ConfigSnapshot
-	configReady   bool
-	cfgGen        uint64
-	cfgSaveSeq    uint64
-	cfgSaveBase   string
-	cfgSaveTip    string
-	pendingCfg    *api.ConfigSnapshot
-	pendingForce  bool
-	pendingSave   bool
-	cfgSavedKey   string
-	metrics       api.Metrics
-	lastErr       error
-	actionErr     error
-	online        bool
-	windowVisible bool
+	mu             sync.Mutex
+	refreshMu      sync.Mutex
+	cfgOpMu        sync.Mutex
+	client         Client
+	Redraw         func()
+	StartService   func()
+	Quit           func()
+	status         api.Status
+	jobs           []store.Job
+	pulls          []store.Pull
+	drafts         []store.Draft
+	configSnap     api.ConfigSnapshot
+	configReady    bool
+	cfgGen         uint64
+	cfgSaveSeq     uint64
+	cfgFormGen     uint64
+	cfgSaveFormGen uint64
+	cfgSaveTip     string
+	pendingCfg     *api.ConfigSnapshot
+	pendingForce   bool
+	pendingSave    bool
+	cfgSavedKey    string
+	metrics        api.Metrics
+	lastErr        error
+	actionErr      error
+	online         bool
+	windowVisible  bool
 
 	refresh               refreshState
 	notified              map[notifyKey]bool
@@ -1239,12 +1240,16 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 	pending := m.pendingCfg
 	force := m.pendingForce
 	savedKey = m.cfgSavedKey
+	apply := pending != nil && (!m.cfgFormInit || !m.cfgDirty || force)
+	if apply {
+		m.cfgFormGen++
+	}
 	m.pendingCfg = nil
 	m.pendingForce = false
 	m.pendingSave = false
 	m.mu.Unlock()
 
-	if pending != nil && (!m.cfgFormInit || !m.cfgDirty || force) {
+	if apply {
 		prev := m.cfgForm
 		hadInit := m.cfgFormInit
 		m.cfgBase = pending.Config
@@ -1274,6 +1279,7 @@ func (m *Model) prepareConfigSave(cfg store.Config, revision string) func(contex
 	m.mu.Lock()
 	m.cfgSaveSeq++
 	seq := m.cfgSaveSeq
+	formGen := m.cfgFormGen
 	if m.pendingSave {
 		m.pendingCfg = nil
 		m.pendingForce = false
@@ -1281,10 +1287,10 @@ func (m *Model) prepareConfigSave(cfg store.Config, revision string) func(contex
 	}
 	m.cfgSavedKey = ""
 	m.mu.Unlock()
-	return func(ctx context.Context) error { return m.saveConfig(ctx, cfg, revision, seq) }
+	return func(ctx context.Context) error { return m.saveConfig(ctx, cfg, revision, seq, formGen) }
 }
 
-func (m *Model) saveConfig(ctx context.Context, cfg store.Config, revision string, seq uint64) error {
+func (m *Model) saveConfig(ctx context.Context, cfg store.Config, revision string, seq, formGen uint64) error {
 	m.cfgOpMu.Lock()
 	defer m.cfgOpMu.Unlock()
 	m.mu.Lock()
@@ -1293,7 +1299,7 @@ func (m *Model) saveConfig(ctx context.Context, cfg store.Config, revision strin
 		return nil
 	}
 	expected := revision
-	if m.cfgSaveTip != "" && m.cfgSaveBase == revision {
+	if m.cfgSaveTip != "" && m.cfgSaveFormGen == formGen {
 		expected = m.cfgSaveTip
 	}
 	m.mu.Unlock()
@@ -1306,9 +1312,9 @@ func (m *Model) saveConfig(ctx context.Context, cfg store.Config, revision strin
 	m.cfgGen++
 	m.configSnap = snap
 	m.configReady = true
-	m.cfgSaveBase = revision
+	m.cfgSaveFormGen = formGen
 	m.cfgSaveTip = snap.Revision
-	if seq == m.cfgSaveSeq {
+	if seq == m.cfgSaveSeq && formGen == m.cfgFormGen {
 		snapCopy := snap
 		m.pendingCfg = &snapCopy
 		m.pendingForce = true
@@ -1330,7 +1336,6 @@ func (m *Model) ReloadConfig(ctx context.Context) error {
 	m.mu.Lock()
 	m.cfgGen++
 	m.cfgSaveSeq++
-	m.cfgSaveBase = ""
 	m.cfgSaveTip = ""
 	m.configSnap = snap
 	m.configReady = true
