@@ -141,6 +141,25 @@ func TestDedupePR8HiddenAuthorRoles(t *testing.T) {
 		})
 	}
 
+	t.Run("overlap with an earlier member after the anchor moves", func(t *testing.T) {
+		third := Finding{
+			Kind: KindBug, Severity: SeverityLow, Path: dashboard, StartLine: 393, EndLine: 396,
+			Title: "Hidden roles stay active",
+		}
+		out := Dedupe([]Finding{dashboardReport, modelReport, third})
+		if len(out) != 1 {
+			t.Fatalf("got %d findings, want one", len(out))
+		}
+		got := out[0]
+		if got.ID != modelReport.ID || got.Path != model || got.StartLine != modelReport.StartLine || got.EndLine != modelReport.EndLine {
+			t.Fatalf("higher severity anchor changed: %#v", got)
+		}
+		ref := Ref{Path: third.Path, StartLine: third.StartLine, EndLine: third.EndLine}
+		if !slices.Contains(got.Evidence, ref) {
+			t.Errorf("missing the third finding's location: %#v", got.Evidence)
+		}
+	})
+
 	for _, tc := range []struct {
 		name   string
 		change func(*Finding)

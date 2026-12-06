@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -197,7 +198,7 @@ func sameCrossFileCause(a, b Finding) bool {
 	return aShared && bShared && (aExact || bExact)
 }
 
-func mergeCrossFile(a, b Finding) Finding {
+func mergeSeparateAnchors(a, b Finding) Finding {
 	if b.Severity.Rank() > a.Severity.Rank() {
 		a, b = b, a
 	}
@@ -213,27 +214,26 @@ func mergeCrossFile(a, b Finding) Finding {
 
 func Dedupe(in []Finding) []Finding {
 	out := make([]Finding, 0, len(in))
-	originals := make([]Finding, 0, len(in))
+	members := make([][]Finding, 0, len(in))
 	for _, f := range in {
 		merged := false
 		for i := range out {
 			if out[i].Kind != f.Kind {
 				continue
 			}
-			if out[i].Path != f.Path {
-				if !sameCrossFileCause(originals[i], f) {
-					continue
+			if !slices.ContainsFunc(members[i], func(member Finding) bool {
+				if member.Path == f.Path {
+					return overlaps(member.StartLine, member.EndLine, f.StartLine, f.EndLine)
 				}
-				if f.Severity.Rank() > out[i].Severity.Rank() {
-					originals[i] = f
-				}
-				out[i] = mergeCrossFile(out[i], f)
-				merged = true
-				break
+				return sameCrossFileCause(member, f)
+			}) {
+				continue
 			}
-			if overlaps(out[i].StartLine, out[i].EndLine, f.StartLine, f.EndLine) {
+			members[i] = append(members[i], f)
+			if out[i].Path != f.Path || !overlaps(out[i].StartLine, out[i].EndLine, f.StartLine, f.EndLine) {
+				out[i] = mergeSeparateAnchors(out[i], f)
+			} else {
 				if f.Severity.Rank() > out[i].Severity.Rank() {
-					originals[i] = f
 					out[i].ID = f.ID
 					out[i].Severity = f.Severity
 					out[i].Title = f.Title
@@ -245,13 +245,13 @@ func Dedupe(in []Finding) []Finding {
 				out[i].EndLine = max(out[i].EndLine, f.EndLine)
 				out[i].Evidence = unionEvidence(out[i].Evidence, f.Evidence)
 				out[i].Inline = out[i].Inline || f.Inline
-				merged = true
-				break
 			}
+			merged = true
+			break
 		}
 		if !merged {
 			out = append(out, f)
-			originals = append(originals, f)
+			members = append(members, []Finding{f})
 		}
 	}
 	sort.SliceStable(out, func(i, j int) bool {
