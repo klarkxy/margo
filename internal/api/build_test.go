@@ -47,7 +47,7 @@ func TestServiceBuildAndSchemaCompatibility(t *testing.T) {
 		{"newer schema", Status{Version: "v1.2.3", SchemaVersion: store.SchemaVersion + 1}, "v1.2.3", ServiceSchemaNewer},
 		{"legacy service", Status{Version: "0.1.0", SchemaVersion: store.SchemaVersion}, "v1.2.3", LegacyServiceBuild},
 		{"legacy service with unknown local build", Status{Version: "0.1.0", SchemaVersion: store.SchemaVersion}, "unknown", LegacyServiceBuild},
-		{"missing service build", Status{SchemaVersion: store.SchemaVersion}, "v1.2.3", LegacyServiceBuild},
+		{"missing service build", Status{SchemaVersion: store.SchemaVersion}, "v1.2.3", ServiceBuildUnreported},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			buildVersion = tc.local

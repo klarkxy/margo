@@ -273,7 +273,9 @@ func (m *Model) serviceVersionWarning(status api.Status) string {
 	case api.ServiceSchemaNewer:
 		return m.Text("serviceNewerSchema")
 	case api.LegacyServiceBuild:
-		return m.Text("serviceLegacyBuild")
+		return fmt.Sprintf(m.Text("serviceLegacyBuild"), status.Version)
+	case api.ServiceBuildUnreported:
+		return m.Text("serviceNoBuild")
 	default:
 		return ""
 	}

@@ -17,7 +17,8 @@ var stringTable = map[string]map[string]string{
 		"serviceUnknownVersion": "未知",
 		"serviceOlderSchema":    "服务报告的数据库架构较旧。备份后用新版重启服务；迁移后的备份不能用于回退架构。",
 		"serviceNewerSchema":    "数据库架构较新。请更新托盘，并用支持该架构的版本重启服务。",
-		"serviceLegacyBuild":    "运行中的服务未报告构建版本。请使用更新后的程序重启服务。",
+		"serviceLegacyBuild":    "运行中的服务构建版本（%s）早于此发行版。请使用更新后的程序重启服务。",
+		"serviceNoBuild":        "运行中的服务未报告构建版本。请使用更新后的程序重启服务。",
 
 		"refreshDrafts":      "审查草稿",
 		"refreshUnavailable": "%s不可用：%s",
@@ -231,7 +232,8 @@ var stringTable = map[string]map[string]string{
 		"serviceUnknownVersion": "不明",
 		"serviceOlderSchema":    "サービスが報告した DB スキーマは古いです。バックアップ後に更新版で再起動してください。移行後のバックアップではスキーマを元に戻せません。",
 		"serviceNewerSchema":    "DB スキーマが新しいです。トレイを更新し、このスキーマに対応するバージョンでサービスを再起動してください。",
-		"serviceLegacyBuild":    "実行中のサービスはビルド情報を報告しません。更新版でサービスを再起動してください。",
+		"serviceLegacyBuild":    "実行中のサービスのビルド（%s）はこのリリースより古いです。更新版でサービスを再起動してください。",
+		"serviceNoBuild":        "実行中のサービスはビルド情報を報告しません。更新版でサービスを再起動してください。",
 
 		"refreshDrafts":      "レビューの下書き",
 		"refreshUnavailable": "%sを取得できません：%s",
@@ -445,7 +447,8 @@ var stringTable = map[string]map[string]string{
 		"serviceUnknownVersion": "unknown",
 		"serviceOlderSchema":    "The service reports an older schema. Back up before restarting with the updated binary; a post-migration backup cannot roll back the schema.",
 		"serviceNewerSchema":    "The database schema is newer. Update the tray and restart the service with a build that supports this schema.",
-		"serviceLegacyBuild":    "The running service does not report its build. Restart the service with the updated binary.",
+		"serviceLegacyBuild":    "The running service build (%s) predates this release. Restart the service with the updated binary.",
+		"serviceNoBuild":        "The running service does not report its build. Restart the service with the updated binary.",
 
 		"refreshDrafts":      "Review drafts",
 		"refreshUnavailable": "%s unavailable: %s",

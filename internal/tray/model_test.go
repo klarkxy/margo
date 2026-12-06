@@ -1340,6 +1340,25 @@ func TestServiceBuildLabelAndUpgradeWarning(t *testing.T) {
 	}
 }
 
+func TestServiceVersionWarningDistinguishesLegacyAndUnreportedBuilds(t *testing.T) {
+	for _, tc := range []struct {
+		language string
+		version  string
+		want     string
+	}{
+		{"en", "0.1.0", "The running service build (0.1.0) predates this release. Restart the service with the updated binary."},
+		{"en", "", "The running service does not report its build. Restart the service with the updated binary."},
+		{"zh", "0.1.0", "运行中的服务构建版本（0.1.0）早于此发行版。请使用更新后的程序重启服务。"},
+		{"zh", "", "运行中的服务未报告构建版本。请使用更新后的程序重启服务。"},
+	} {
+		status := api.Status{Language: tc.language, Version: tc.version, SchemaVersion: store.SchemaVersion}
+		m := &Model{status: status}
+		if got := m.serviceVersionWarning(status); got != tc.want {
+			t.Errorf("service warning for %s build %q = %q, want %q", tc.language, tc.version, got, tc.want)
+		}
+	}
+}
+
 func TestViewFourStagePagesSubpagesAndThemes(t *testing.T) {
 	now := time.Now()
 	d := draft("d1")

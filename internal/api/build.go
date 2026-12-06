@@ -48,6 +48,7 @@ const (
 	ServiceSchemaOlder
 	ServiceSchemaNewer
 	LegacyServiceBuild
+	ServiceBuildUnreported
 )
 
 func (s Status) Compatibility() Compatibility {
@@ -56,8 +57,10 @@ func (s Status) Compatibility() Compatibility {
 		return ServiceSchemaOlder
 	case s.SchemaVersion > store.SchemaVersion:
 		return ServiceSchemaNewer
-	case s.Version == llm.Version || s.Version == "":
+	case s.Version == llm.Version:
 		return LegacyServiceBuild
+	case s.Version == "":
+		return ServiceBuildUnreported
 	default:
 		return NoVersionWarning
 	}

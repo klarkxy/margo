@@ -14,7 +14,8 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
-func TestServeStatusReportsRunningBuildWithoutOpeningDatabase(t *testing.T) {
+func serveStatusFixture(t *testing.T, version string, schema int) string {
+	t.Helper()
 	cache := t.TempDir()
 	t.Cleanup(store.SetCacheDirForTest(cache))
 	state := filepath.Join(cache, "state")
@@ -27,14 +28,18 @@ func TestServeStatusReportsRunningBuildWithoutOpeningDatabase(t *testing.T) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		fmt.Fprint(w, `{"version":"0.1.0","schema_version":4}`)
+		fmt.Fprintf(w, `{"version":%q,"schema_version":%d}`, version, schema)
 	}))
-	defer server.Close()
+	t.Cleanup(server.Close)
 	data := fmt.Appendf(nil, `{"addr":%q,"token":"test-token"}`, strings.TrimPrefix(server.URL, "http://"))
 	if err := os.WriteFile(filepath.Join(state, "serve.json"), data, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	return state
+}
 
+func TestServeStatusReportsRunningBuildWithoutOpeningDatabase(t *testing.T) {
+	state := serveStatusFixture(t, "0.1.0", 4)
 	var stdout, stderr bytes.Buffer
 	if code := runServeStatus(context.Background(), &stdout, &stderr); code != 0 {
 		t.Fatalf("serve status exit = %d: %s", code, stderr.String())
@@ -47,5 +52,27 @@ func TestServeStatusReportsRunningBuildWithoutOpeningDatabase(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(state, "margo.db")); !os.IsNotExist(err) {
 		t.Fatalf("serve status should not open the database; stat err = %v", err)
+	}
+}
+
+func TestServeStatusDistinguishesLegacyAndUnreportedBuilds(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		version string
+		want    string
+	}{
+		{"legacy", "0.1.0", "The running service build (0.1.0) predates this release."},
+		{"unreported", "", "The running service does not report its build."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			serveStatusFixture(t, tc.version, store.SchemaVersion)
+			var stdout, stderr bytes.Buffer
+			if code := runServeStatus(context.Background(), &stdout, &stderr); code != 0 {
+				t.Fatalf("serve status exit = %d: %s", code, stderr.String())
+			}
+			if got, want := stderr.String(), tc.want+" Restart the service with the updated binary.\n"; got != want {
+				t.Fatalf("serve status warning = %q, want %q", got, want)
+			}
+		})
 	}
 }
