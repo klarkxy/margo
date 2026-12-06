@@ -72,7 +72,7 @@ func runJobs(args []string) int {
 		return 0
 	}
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(w, "ID\tKIND\tPR\tHEAD\tSTATUS\tSTAGE\tCREATED")
+	fmt.Fprintln(w, "ID\tKIND\tPR\tHEAD\tSTATUS\tPUBLISH\tSTAGE\tCREATED")
 	for _, job := range jobs {
 		head := shortDraftSHA(job.HeadSHA)
 		if head == "" {
@@ -82,7 +82,7 @@ func runJobs(args []string) int {
 		if stage == "" {
 			stage = "-"
 		}
-		fmt.Fprintf(w, "%d\t%s\t%s#%d\t%s\t%s\t%s\t%s\n", job.ID, job.Kind, job.Repo, job.Number, head, job.Status, stage, job.CreatedAt.Format("2006-01-02 15:04"))
+		fmt.Fprintf(w, "%d\t%s\t%s#%d\t%s\t%s\t%s\t%s\t%s\n", job.ID, job.Kind, job.Repo, job.Number, head, job.Status, job.PublishStatus, stage, job.CreatedAt.Format("2006-01-02 15:04"))
 	}
 	if err := w.Flush(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -102,6 +102,17 @@ func printJobDetail(job store.Job) {
 	}
 	if job.HeartbeatAt != nil {
 		fmt.Printf("Heartbeat: %s\n", job.HeartbeatAt.Format("2006-01-02 15:04"))
+	}
+	printJobPublication(job.JobPublication)
+}
+
+func printJobPublication(publication store.JobPublication) {
+	fmt.Printf("Publish status: %s\n", publication.PublishStatus)
+	if publication.PublishError != "" {
+		fmt.Printf("Publish error: %s\n", publication.PublishError)
+	}
+	for _, warning := range publication.PublishWarnings {
+		fmt.Printf("Publish warning: %s\n", warning)
 	}
 }
 
@@ -176,6 +187,7 @@ func runJobsAction(action string, args []string) int {
 				}
 			} else {
 				fmt.Printf("Job %d %s\n", id, job.Status)
+				printJobPublication(job.JobPublication)
 			}
 			return code
 		}
