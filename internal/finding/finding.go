@@ -382,7 +382,7 @@ func FilterKnown(found, known []Finding) []Finding {
 	for _, a := range found {
 		duplicate := false
 		for _, b := range known {
-			if BaseID(a.ID) == BaseID(b.ID) || (a.Kind == b.Kind && a.Path != b.Path && sameCrossFileCause(a, b)) {
+			if BaseID(a.ID) == BaseID(b.ID) {
 				duplicate = true
 				break
 			}
