@@ -151,6 +151,16 @@ type anthropicBlockState struct {
 	reasoning ReasoningBlock
 }
 
+type anthropicUsage struct {
+	InputTokens              int `json:"input_tokens"`
+	OutputTokens             int `json:"output_tokens"`
+	CacheReadInputTokens     int `json:"cache_read_input_tokens"`
+	CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
+	OutputTokensDetails      struct {
+		ThinkingTokens int `json:"thinking_tokens"`
+	} `json:"output_tokens_details"`
+}
+
 func (c *Client) streamAnthropic(ctx context.Context, req Request) iter.Seq2[Event, error] {
 	payload := anthropicPayload(req)
 	resp, err := c.post(ctx, ProtocolAnthropic, payload, effectiveSessionID(req))
@@ -169,15 +179,10 @@ func (c *Client) streamAnthropic(ctx context.Context, req Request) iter.Seq2[Eve
 			Index        int             `json:"index"`
 			ContentBlock json.RawMessage `json:"content_block"`
 			Delta        json.RawMessage `json:"delta"`
-			Usage        struct {
-				InputTokens              int `json:"input_tokens"`
-				OutputTokens             int `json:"output_tokens"`
-				CacheReadInputTokens     int `json:"cache_read_input_tokens"`
-				CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
-				OutputTokensDetails      struct {
-					ThinkingTokens int `json:"thinking_tokens"`
-				} `json:"output_tokens_details"`
-			} `json:"usage"`
+			Message      *struct {
+				Usage *anthropicUsage `json:"usage"`
+			} `json:"message"`
+			Usage anthropicUsage `json:"usage"`
 			Error *struct {
 				Message string `json:"message"`
 			} `json:"error"`
@@ -191,9 +196,14 @@ func (c *Client) streamAnthropic(ctx context.Context, req Request) iter.Seq2[Eve
 		}
 		switch ev.Type {
 		case "message_start":
-			if ev.Usage.InputTokens != 0 || ev.Usage.CacheReadInputTokens != 0 || ev.Usage.CacheCreationInputTokens != 0 {
+			startUsage := ev.Usage
+			if ev.Message != nil && ev.Message.Usage != nil &&
+				startUsage.InputTokens == 0 && startUsage.CacheReadInputTokens == 0 && startUsage.CacheCreationInputTokens == 0 {
+				startUsage = *ev.Message.Usage
+			}
+			if startUsage.InputTokens != 0 || startUsage.CacheReadInputTokens != 0 || startUsage.CacheCreationInputTokens != 0 {
 				inputUsageSent = true
-				u := &Usage{UncachedInput: ev.Usage.InputTokens, CacheRead: ev.Usage.CacheReadInputTokens, CacheWrite: ev.Usage.CacheCreationInputTokens}
+				u := &Usage{UncachedInput: startUsage.InputTokens, CacheRead: startUsage.CacheReadInputTokens, CacheWrite: startUsage.CacheCreationInputTokens}
 				if !yield(Event{Kind: EventUsage, Usage: u}, nil) {
 					return false
 				}
