@@ -1280,13 +1280,15 @@ func TestBackgroundRepairDoesNotReplacePendingRecovery(t *testing.T) {
 	f.snapshot = api.ConfigSnapshot{Config: store.Config{Model: "recovered"}, Revision: "recovered"}
 	f.err = nil
 	refresh()
+	f.snapshot = api.ConfigSnapshot{Config: store.Config{Model: "latest"}, Revision: "latest"}
+	refresh()
 	f.snapshot = api.ConfigSnapshot{Config: store.Config{Model: "corrupt"}, Revision: "corrupt"}
 	f.err = &api.Error{Status: http.StatusBadRequest, Message: "invalid idle_timeout"}
 	refresh()
 
 	m.syncConfigFormUI()
-	if m.cfgForm.Model != "recovered" || m.cfgRevision != "recovered" || m.cfgRecovery {
-		t.Fatalf("repair replaced pending recovery: model=%q revision=%q repair=%v", m.cfgForm.Model, m.cfgRevision, m.cfgRecovery)
+	if m.cfgForm.Model != "latest" || m.cfgRevision != "latest" || m.cfgRecovery {
+		t.Fatalf("did not apply the latest healthy recovery: model=%q revision=%q repair=%v", m.cfgForm.Model, m.cfgRevision, m.cfgRecovery)
 	}
 	if m.configLoadError() != f.err || m.canRepairConfigForm() {
 		t.Fatal("the latest read error must still be visible without treating the recovered form as a repair form")
@@ -1726,6 +1728,74 @@ func TestConfigReloadKeepsEditsAfterConfirmation(t *testing.T) {
 	}
 	if _, saved := m.syncConfigFormUI(); !m.cfgDirty || m.cfgForm.Model != "new edit" || saved != "" {
 		t.Fatalf("reload after later edit: saved=%q dirty=%v model=%q", saved, m.cfgDirty, m.cfgForm.Model)
+	}
+}
+
+func TestConfigReloadAdvancesRevisionAfterUnconsumedSave(t *testing.T) {
+	ctx := context.Background()
+	f := &revisionClient{cfg: store.Config{Model: "original"}, revision: "original"}
+	m := NewModel(f)
+	if err := m.prepareConfigReload()(ctx); err != nil {
+		t.Fatal(err)
+	}
+	m.syncConfigFormUI()
+
+	m.cfgForm.Model = "submitted"
+	m.markConfigEdited()
+	save := m.prepareConfigSave(store.Config{Model: "submitted"}, m.cfgRevision)
+	m.requestConfigReload()
+	if !m.confirmReload {
+		t.Fatal("reload did not ask for confirmation")
+	}
+	reload := m.prepareConfigReload()
+	if err := save(ctx); err != nil {
+		t.Fatal(err)
+	}
+	m.cfgForm.Model = "newer"
+	m.markConfigEdited()
+	if err := reload(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, saved := m.syncConfigFormUI(); saved != "" || !m.cfgDirty || m.cfgForm.Model != "newer" {
+		t.Fatalf("reload replaced newer edits: saved=%q dirty=%v model=%q", saved, m.cfgDirty, m.cfgForm.Model)
+	}
+	cfg, err := m.cfgForm.toConfig(m.cfgBase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.prepareConfigSave(cfg, m.cfgRevision)(ctx); err != nil {
+		t.Fatalf("saving after reload with retained edits: %v", err)
+	}
+	if m.cfgBase.Model != "submitted" || f.cfg.Model != "newer" {
+		t.Fatalf("base=%q persisted=%q; want submitted base and newer persisted", m.cfgBase.Model, f.cfg.Model)
+	}
+}
+
+func TestStaleConfigReloadDoesNotInstallRepairState(t *testing.T) {
+	ctx := context.Background()
+	f := &configReadClient{snapshot: api.ConfigSnapshot{Config: store.Config{Model: "original"}, Revision: "original"}}
+	m := NewModel(f)
+	if err := m.prepareConfigReload()(ctx); err != nil {
+		t.Fatal(err)
+	}
+	m.syncConfigFormUI()
+
+	reload := m.prepareConfigReload()
+	m.cfgForm.Model = "newer"
+	m.markConfigEdited()
+	f.snapshot = api.ConfigSnapshot{Config: store.Config{Model: "corrupt"}, Revision: "corrupt"}
+	f.err = &api.Error{Status: http.StatusBadRequest, Message: "invalid idle_timeout"}
+	if err := reload(ctx); !errors.Is(err, f.err) {
+		t.Fatalf("reload error = %v, want %v", err, f.err)
+	}
+	m.syncConfigFormUI()
+	if m.cfgRevision != "corrupt" || m.cfgRecovery || m.cfgBase.Model != "original" ||
+		!m.cfgDirty || m.cfgForm.Model != "newer" || m.canRepairConfigForm() {
+		t.Fatalf("stale repair reload: revision=%q recovery=%v base=%q dirty=%v model=%q",
+			m.cfgRevision, m.cfgRecovery, m.cfgBase.Model, m.cfgDirty, m.cfgForm.Model)
+	}
+	if err := m.prepareConfigSave(store.Config{Model: "newer"}, m.cfgRevision)(ctx); !errors.Is(err, f.err) {
+		t.Fatalf("retained form must not be allowed to repair the file: %v", err)
 	}
 }
 

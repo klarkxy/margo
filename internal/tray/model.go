@@ -1318,10 +1318,14 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 	if pending != nil && (pending.explicit || pending.recovered) {
 		m.cfgSavedKey = ""
 	}
-	if apply || (pending != nil && pending.saved) {
-		m.cfgBase = pending.Config
+	if apply || (pending != nil && pending.explicit) {
 		m.cfgRevision = pending.Revision
-		m.cfgRecovery = pending.recovery
+		if apply || !pending.recovery {
+			m.cfgBase = pending.Config
+		}
+		if apply || pending.saved {
+			m.cfgRecovery = pending.recovery
+		}
 	}
 	if apply {
 		prev := m.cfgForm
@@ -1354,6 +1358,7 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 
 func (m *Model) prepareConfigSave(cfg store.Config, revision string) func(context.Context) error {
 	editRev := m.cfgEditRev
+	repairForm := m.cfgRecovery
 	m.cfgSavedKey = ""
 	m.mu.Lock()
 	m.cfgSaveSeq++
@@ -1363,10 +1368,12 @@ func (m *Model) prepareConfigSave(cfg store.Config, revision string) func(contex
 		m.pendingCfg = nil
 	}
 	m.mu.Unlock()
-	return func(ctx context.Context) error { return m.saveConfig(ctx, cfg, revision, seq, formGen, editRev) }
+	return func(ctx context.Context) error {
+		return m.saveConfig(ctx, cfg, revision, seq, formGen, editRev, repairForm)
+	}
 }
 
-func (m *Model) saveConfig(ctx context.Context, cfg store.Config, revision string, seq, formGen, editRev uint64) error {
+func (m *Model) saveConfig(ctx context.Context, cfg store.Config, revision string, seq, formGen, editRev uint64, repairForm bool) error {
 	m.cfgOpMu.Lock()
 	defer m.cfgOpMu.Unlock()
 	m.mu.Lock()
@@ -1380,7 +1387,7 @@ func (m *Model) saveConfig(ctx context.Context, cfg store.Config, revision strin
 	}
 	m.actionErr = nil
 	loadErr := m.configLoadErrorLocked()
-	repair := m.canRepairConfigLocked(expected)
+	repair := repairForm && m.canRepairConfigLocked(expected)
 	m.mu.Unlock()
 	if loadErr != nil && !repair {
 		return m.record(loadErr)
@@ -1546,8 +1553,8 @@ func (m *Model) applyConfigReadLocked(snap api.ConfigSnapshot, err error, reload
 	m.configReady = true
 	if reloadRev != nil {
 		m.pendingCfg = &pendingConfig{ConfigSnapshot: snap, recovery: repair, explicit: true, editRev: *reloadRev}
-	} else if m.pendingCfg == nil || !m.pendingCfg.explicit && (!m.pendingCfg.recovered || recovered) {
-		m.pendingCfg = &pendingConfig{ConfigSnapshot: snap, recovery: repair, recovered: recovered}
+	} else if pending := m.pendingCfg; pending == nil || !pending.explicit && (!pending.recovered || err == nil) {
+		m.pendingCfg = &pendingConfig{ConfigSnapshot: snap, recovery: repair, recovered: recovered || pending != nil && pending.recovered}
 	}
 	return true
 }
