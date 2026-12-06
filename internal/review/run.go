@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/margo/internal/agent"
+	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/plan"
@@ -247,7 +248,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		reviewers, reviewerFailures, reviewerAgents, err = runReviewers(ctx, opts, common, groups, toolset, artifacts, addUsage, progress, func() { startRecheck(nil) })
 		for _, failure := range reviewerFailures {
 			for _, path := range failure.Files {
-				result.Excluded = append(result.Excluded, sink.ExcludedFile{Path: path, Reason: "agent failed"})
+				result.Excluded = append(result.Excluded, sink.ExcludedFile{Path: path, Reason: diff.ExclusionAgentFailed})
 			}
 		}
 	} else {

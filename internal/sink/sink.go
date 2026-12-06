@@ -8,6 +8,7 @@ import (
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/source"
 )
 
 type Metadata struct {
@@ -17,11 +18,12 @@ type Metadata struct {
 	Excluded             []ExcludedFile `json:"excluded,omitempty"`
 	IncompleteDirections []string       `json:"incomplete_directions,omitempty"`
 	LogDir               string         `json:"log_dir,omitempty"`
+	LiveInput            bool           `json:"live_input,omitempty"`
 }
 
 type ExcludedFile struct {
-	Path   string `json:"path"`
-	Reason string `json:"reason"`
+	Path   string               `json:"path"`
+	Reason diff.ExclusionReason `json:"reason"`
 }
 
 func ExcludedFiles(set *diff.Set) []ExcludedFile {
@@ -85,6 +87,9 @@ func Markdown(findings []finding.Finding, meta Metadata) string {
 	var b strings.Builder
 	b.WriteString("# Margo review\n\n")
 	fmt.Fprintf(&b, "Model: `%s`  \n", meta.Model)
+	if meta.LiveInput {
+		fmt.Fprintf(&b, "\n%s\n", source.LiveInputNotice)
+	}
 	if len(findings) == 0 {
 		b.WriteString("\nNo findings.\n")
 	} else {
@@ -119,7 +124,7 @@ func Markdown(findings []finding.Finding, meta Metadata) string {
 	if len(meta.Excluded) > 0 {
 		b.WriteString("\n## Not reviewed\n\n")
 		for _, f := range meta.Excluded {
-			if f.Reason == "agent failed" {
+			if f.Reason == diff.ExclusionAgentFailed {
 				fmt.Fprintf(&b, "Not reviewed (agent failed): `%s`\n", f.Path)
 			} else {
 				fmt.Fprintf(&b, "- `%s`: %s\n", f.Path, f.Reason)

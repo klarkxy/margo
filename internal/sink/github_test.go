@@ -1,10 +1,12 @@
 package sink
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -323,6 +325,23 @@ func TestVerdictRules(t *testing.T) {
 				t.Fatalf("Verdict=%q want %q", got, tc.expect)
 			}
 		})
+	}
+}
+
+func TestVerdictUsesTypedReasonsFromPersistedDraft(t *testing.T) {
+	draft := store.Draft{}
+	raw := []byte(`{"excluded":[{"path":"big.go","reason":"size limit"},{"path":"x.go","reason":"agent failed"}]}`)
+	if err := json.Unmarshal(raw, &draft); err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []diff.ExclusionReason{diff.ExclusionSizeLimit, diff.ExclusionAgentFailed} {
+		item := draft.Excluded[i]
+		if item.Reason != want {
+			t.Errorf("persisted reason = %q, want %q", item.Reason, want)
+		}
+		if got := Verdict(store.Draft{Excluded: []store.DraftExcluded{item}}, nil); got != VerdictNeedsDecision {
+			t.Errorf("verdict for %s = %q, want %q", item.Reason, got, VerdictNeedsDecision)
+		}
 	}
 }
 

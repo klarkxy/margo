@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
 )
 
@@ -29,8 +30,8 @@ var (
 )
 
 type DraftExcluded struct {
-	Path   string `json:"path"`
-	Reason string `json:"reason"`
+	Path   string               `json:"path"`
+	Reason diff.ExclusionReason `json:"reason"`
 }
 
 type PostRecord struct {

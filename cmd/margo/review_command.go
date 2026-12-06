@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/review"
@@ -25,7 +26,7 @@ func printExcluded(excluded []sink.ExcludedFile) {
 	}
 	fmt.Println("Not reviewed:")
 	for _, f := range excluded {
-		if f.Reason == "agent failed" {
+		if f.Reason == diff.ExclusionAgentFailed {
 			fmt.Printf("Not reviewed (agent failed): %s\n", f.Path)
 		} else {
 			fmt.Printf("- %s: %s\n", f.Path, f.Reason)
@@ -117,7 +118,7 @@ func runReview(args []string) int {
 		}
 		return 1
 	}
-	meta := sink.Metadata{Model: reviewOpts.Model, Effort: reviewOpts.Effort, Usage: result.Usage, Excluded: result.Excluded, IncompleteDirections: result.IncompleteDirections, LogDir: result.LogDir}
+	meta := sink.Metadata{Model: reviewOpts.Model, Effort: reviewOpts.Effort, Usage: result.Usage, Excluded: result.Excluded, IncompleteDirections: result.IncompleteDirections, LogDir: result.LogDir, LiveInput: input.Mode == source.ModeWorktree}
 	switch {
 	case *asJSON:
 		payload := struct {
@@ -133,6 +134,9 @@ func runReview(args []string) int {
 	case *asMarkdown:
 		fmt.Print(sink.Markdown(result.Findings, meta))
 	default:
+		if meta.LiveInput {
+			fmt.Println(source.LiveInputNotice)
+		}
 		fmt.Print(sink.Terminal(result.Findings, *verbose, result.IncompleteDirections...))
 		printExcluded(result.Excluded)
 	}

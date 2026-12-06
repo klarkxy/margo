@@ -216,14 +216,6 @@ func (env Env) allowedTarget(root, target string) (string, error) {
 	return target, nil
 }
 
-func (env Env) dependencyFallback(rel string) (string, bool) {
-	if env.Worktree || !dependencyPath(rel) || env.MainDir == "" {
-		return "", false
-	}
-	root, err := fileRoot(env.MainDir)
-	return root, err == nil
-}
-
 func dependencyPath(p string) bool {
 	p = strings.ToLower(strings.ReplaceAll(p, "\\", "/"))
 	for _, seg := range strings.Split(p, "/") {
@@ -232,9 +224,4 @@ func dependencyPath(p string) bool {
 		}
 	}
 	return false
-}
-
-func fileExists(path string) bool {
-	_, err := os.Stat(path)
-	return err == nil
 }
