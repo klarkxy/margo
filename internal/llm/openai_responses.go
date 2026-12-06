@@ -182,10 +182,7 @@ func (c *Client) streamOpenAIResponses(ctx context.Context, req Request) iter.Se
 			return yield(Event{Kind: EventToolCallArgsDelta, ToolCall: &ToolCallDelta{Index: ev.OutputIndex, ID: ev.ItemID, Args: ev.Delta}}, nil)
 		case "response.function_call_arguments.done":
 			return yield(Event{Kind: EventToolCallEnd, ToolCall: &ToolCallDelta{Index: ev.OutputIndex, ID: ev.ItemID}}, nil)
-		case "response.incomplete":
-			finished = true
-			return yield(Event{Kind: EventDone, StopReason: "incomplete"}, nil)
-		case "response.completed":
+		case "response.incomplete", "response.completed":
 			if ev.Response.Usage != nil {
 				cached := ev.Response.Usage.InputTokensDetails.CachedTokens
 				uncached := ev.Response.Usage.InputTokens - cached
@@ -203,7 +200,11 @@ func (c *Client) streamOpenAIResponses(ctx context.Context, req Request) iter.Se
 				}
 			}
 			finished = true
-			return yield(Event{Kind: EventDone, StopReason: "completed"}, nil)
+			stopReason := "completed"
+			if ev.Type == "response.incomplete" {
+				stopReason = "incomplete"
+			}
+			return yield(Event{Kind: EventDone, StopReason: stopReason}, nil)
 		case "response.failed", "error":
 			yield(Event{}, fmt.Errorf("openai responses stream error: %s", msg.Data))
 			return false

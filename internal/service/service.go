@@ -895,7 +895,13 @@ func (s *Service) startJob(parent, jobParent context.Context, releaseSlot func()
 			update.DraftID = &result.Draft.ID
 		}
 		if result.Review.LogDir != "" {
-			update.LogDir = &result.Review.LogDir
+			if job.LogDir == "" || job.LogDir == result.Review.LogDir {
+				update.LogDir = &result.Review.LogDir
+			} else if mergeErr := mergePriorUsageFile(job.LogDir, result.Review.LogDir, result.Review.Usage); mergeErr != nil {
+				s.logf("job %d: merge prior usage %s -> %s: %v", job.ID, job.LogDir, result.Review.LogDir, mergeErr)
+			} else {
+				update.LogDir = &result.Review.LogDir
+			}
 		}
 		_ = s.db.UpdateJob(job.ID, update)
 		if err == nil {
@@ -964,4 +970,83 @@ func (s *Service) startJob(parent, jobParent context.Context, releaseSlot func()
 			wakeAfterExit = true
 		}
 	}()
+}
+
+func hasAnyUsage(u llm.Usage) bool {
+	return u.Total() > 0 || u.Reasoning > 0
+}
+
+func writeUsageReportAtomic(dir string, rep review.UsageReport) error {
+	out, err := json.MarshalIndent(rep, "", "  ")
+	if err != nil {
+		return err
+	}
+	out = append(out, '\n')
+	tmp, err := os.CreateTemp(dir, "usage-*.json")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(out); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, filepath.Join(dir, "usage.json")); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+// mergePriorUsageFile carries forward token usage recorded in a previous
+// attempt's log directory before UpdateJob overwrites job.LogDir on retry.
+// If writing into nextDir fails, it best-effort persists the combined total
+// back into priorDir so the current attempt's tokens are still retained while
+// job.LogDir remains pointed at priorDir.
+func mergePriorUsageFile(priorDir, nextDir string, fallbackCurrent llm.Usage) error {
+	priorData, err := os.ReadFile(filepath.Join(priorDir, "usage.json"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var prior review.UsageReport
+	if err := json.Unmarshal(priorData, &prior); err != nil {
+		return err
+	}
+	if !hasAnyUsage(prior.Total) {
+		return nil
+	}
+	var current review.UsageReport
+	nextPath := filepath.Join(nextDir, "usage.json")
+	if nextData, err := os.ReadFile(nextPath); err == nil {
+		if uerr := json.Unmarshal(nextData, &current); uerr != nil {
+			current = review.UsageReport{Total: fallbackCurrent}
+		}
+	} else {
+		current = review.UsageReport{Total: fallbackCurrent}
+	}
+	current.Total.Add(prior.Total)
+	current.CacheHitRate = current.Total.CacheHitRate()
+	current.ReasoningTokens = current.Total.Reasoning
+	current.ReasoningShare = current.Total.ReasoningShare()
+	if err := writeUsageReportAtomic(nextDir, current); err != nil {
+		_ = writeUsageReportAtomic(priorDir, current)
+		return err
+	}
+	return nil
 }

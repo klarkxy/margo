@@ -130,7 +130,8 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 				})
 			}
 		}
-		events, err := callWithRetries(ctx, client, req, fireFirstResp)
+		events, retryUsage, err := callWithRetries(ctx, client, req, fireFirstResp)
+		totalUsage.Add(retryUsage)
 		if elapsed := time.Since(reqStart); elapsed > slowest {
 			slowest = elapsed
 		}
@@ -279,31 +280,36 @@ func toolResultPart(call llm.ToolUse, content string, isError bool) llm.Part {
 	return llm.Part{Kind: llm.PartToolResult, ToolResult: &llm.ToolResult{ToolUseID: call.ID, Content: content, IsError: isError}}
 }
 
-func callWithRetries(ctx context.Context, client Streamer, req llm.Request, onFirstEvent func()) ([]llm.Event, error) {
+var retryBaseDelay = 2 * time.Second
+
+func callWithRetries(ctx context.Context, client Streamer, req llm.Request, onFirstEvent func()) ([]llm.Event, llm.Usage, error) {
 	var last error
+	var failedUsage llm.Usage
 	for attempt := 0; attempt < 4; attempt++ {
 		if attempt > 0 {
-			delay := time.Duration(1<<uint(attempt-1)) * 2 * time.Second
+			delay := time.Duration(1<<uint(attempt-1)) * retryBaseDelay
 			select {
 			case <-ctx.Done():
-				return nil, ctx.Err()
+				return nil, failedUsage, ctx.Err()
 			case <-time.After(delay):
 			}
 		}
-		events, err := consumeStream(ctx, client, req, onFirstEvent)
+		events, attemptUsage, err := consumeStream(ctx, client, req, onFirstEvent)
 		if err == nil {
-			return events, nil
+			return events, failedUsage, nil
 		}
+		failedUsage.Add(attemptUsage)
 		last = err
 		if !retryable(err) {
-			return nil, err
+			return nil, failedUsage, err
 		}
 	}
-	return nil, last
+	return nil, failedUsage, last
 }
 
-func consumeStream(ctx context.Context, client Streamer, req llm.Request, onFirstEvent func()) ([]llm.Event, error) {
+func consumeStream(ctx context.Context, client Streamer, req llm.Request, onFirstEvent func()) ([]llm.Event, llm.Usage, error) {
 	var events []llm.Event
+	var usage llm.Usage
 	var streamErr error
 	for ev, err := range client.Stream(ctx, req) {
 		if err != nil {
@@ -314,15 +320,18 @@ func consumeStream(ctx context.Context, client Streamer, req llm.Request, onFirs
 			onFirstEvent()
 			onFirstEvent = nil
 		}
+		if ev.Kind == llm.EventUsage && ev.Usage != nil {
+			usage.Add(*ev.Usage)
+		}
 		events = append(events, ev)
 		if ev.Kind == llm.EventDone {
-			return events, nil
+			return events, usage, nil
 		}
 	}
 	if streamErr != nil {
-		return nil, streamErr
+		return nil, usage, streamErr
 	}
-	return nil, &llm.StreamClosedError{}
+	return nil, usage, &llm.StreamClosedError{}
 }
 
 func retryable(err error) bool {
