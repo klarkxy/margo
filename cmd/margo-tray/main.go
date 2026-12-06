@@ -299,7 +299,7 @@ func main() {
 		}
 		menu := makeMenu()
 		var err error
-		trayIcon, err = mygo.NewTray(mygo.TrayOptions{ID: "margo", Icon: trayapp.StatusIcon(trayapp.StateOffline, false), IconIsTemplate: false, ToolTip: model.Text("tipOffline")})
+		trayIcon, err = mygo.NewTray(mygo.TrayOptions{ID: "margo", Icon: trayapp.StatusIcon(trayapp.StateOffline, false), IconIsTemplate: false, ToolTip: model.Tooltip()})
 		if err != nil {
 			log.Println("tray:", err)
 			showWindow()
@@ -315,18 +315,21 @@ func main() {
 			}
 		}
 		startService := func() {
+			if !model.BeginServiceStart() {
+				return
+			}
+			model.Redraw()
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
 			client, err := discoverOrStart(ctx)
 			if err == nil {
 				holder.set(client)
 			}
+			model.FinishServiceStart(err)
 			if err == nil {
 				triggerPoll()
 			}
-			if win != nil && model.WindowVisible() {
-				win.Invalidate()
-			}
+			model.Redraw()
 			if trayIcon != nil {
 				updateTray(trayIcon, model)
 			}

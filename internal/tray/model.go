@@ -137,6 +137,36 @@ type RepoGroup struct {
 	Items []PRItem
 }
 
+type panelFreshness struct {
+	lastSuccess time.Time
+	err         error
+}
+
+func (p *panelFreshness) record(err error) {
+	p.err = err
+	if err == nil {
+		p.lastSuccess = time.Now()
+	}
+}
+
+type refreshState struct {
+	jobs, pulls, drafts, metrics panelFreshness
+	starting, startFailed        bool
+}
+
+func (s refreshState) offlineLabel(err error) string {
+	switch {
+	case s.starting:
+		return "serviceStarting"
+	case s.startFailed:
+		return "serviceStartFailed"
+	case err == nil:
+		return "serviceNotReady"
+	default:
+		return "serviceOffline"
+	}
+}
+
 type Model struct {
 	mu            sync.Mutex
 	refreshMu     sync.Mutex
@@ -159,10 +189,12 @@ type Model struct {
 	lastErr       error
 	actionErr     error
 	online        bool
-	ready         bool
 	windowVisible bool
 
-	notified map[notifyKey]bool
+	refresh            refreshState
+	notified           map[notifyKey]bool
+	notificationJobs   []store.Job
+	notificationsReady bool
 
 	SelectedRepo   string
 	SelectedNumber int
@@ -264,21 +296,9 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 		m.setOffline(err)
 		return nil, err
 	}
-	jobs, err := m.client.Jobs(ctx)
-	if err != nil {
-		m.setOffline(err)
-		return nil, err
-	}
-	pulls, err := m.client.Pulls(ctx)
-	if err != nil {
-		m.setOffline(err)
-		return nil, err
-	}
-	drafts, err := m.client.Drafts(ctx)
-	if err != nil {
-		m.setOffline(err)
-		return nil, err
-	}
+	jobs, jobsErr := m.client.Jobs(ctx)
+	pulls, pullsErr := m.client.Pulls(ctx)
+	drafts, draftsErr := m.client.Drafts(ctx)
 	m.mu.Lock()
 	cfgGen := m.cfgGen
 	fetchDetails := m.windowVisible || !m.configReady
@@ -293,10 +313,13 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 	}
 
 	m.mu.Lock()
-	ready := m.ready
+	notificationsFresh := jobsErr == nil && draftsErr == nil
+	ready := m.notificationsReady && notificationsFresh
 	oldJobs := map[int64]store.Job{}
-	for _, job := range m.jobs {
-		oldJobs[job.ID] = job
+	if ready {
+		for _, job := range m.notificationJobs {
+			oldJobs[job.ID] = job
+		}
 	}
 	notified := make(map[notifyKey]bool, len(m.notified))
 	for key, value := range m.notified {
@@ -368,22 +391,56 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 		m.notified[key] = true
 	}
 	m.status = status
-	m.jobs = append([]store.Job(nil), jobs...)
-	m.pulls = append([]store.Pull(nil), pulls...)
-	m.drafts = append([]store.Draft(nil), drafts...)
+	m.refresh.jobs.record(jobsErr)
+	m.refresh.pulls.record(pullsErr)
+	m.refresh.drafts.record(draftsErr)
+	if jobsErr == nil {
+		m.jobs = append([]store.Job(nil), jobs...)
+	}
+	if pullsErr == nil {
+		m.pulls = append([]store.Pull(nil), pulls...)
+	}
+	if draftsErr == nil {
+		m.drafts = append([]store.Draft(nil), drafts...)
+	}
+	if notificationsFresh {
+		m.notificationJobs = m.jobs
+		m.notificationsReady = true
+	}
 	if fetchDetails && cfgErr == nil && m.cfgGen == cfgGen {
 		m.configSnap = cfgSnap
 		m.configReady = true
 		snapCopy := cfgSnap
 		m.pendingCfg = &snapCopy
 	}
-	if fetchDetails && metricsErr == nil {
-		m.metrics = metrics
+	if fetchDetails {
+		m.refresh.metrics.record(metricsErr)
+		if metricsErr == nil {
+			m.metrics = metrics
+		}
 	}
 	m.lastErr = nil
 	m.online = true
-	m.ready = true
+	m.refresh.startFailed = false
 	return events, nil
+}
+
+func (m *Model) BeginServiceStart() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.refresh.starting {
+		return false
+	}
+	m.refresh.starting = true
+	m.refresh.startFailed = false
+	return true
+}
+
+func (m *Model) FinishServiceStart(err error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.refresh.starting = false
+	m.refresh.startFailed = err != nil && !m.online
 }
 
 func (m *Model) setOffline(err error) {
@@ -391,12 +448,21 @@ func (m *Model) setOffline(err error) {
 	defer m.mu.Unlock()
 	m.online = false
 	m.lastErr = err
+	m.refresh.jobs.record(err)
+	m.refresh.pulls.record(err)
+	m.refresh.drafts.record(err)
+	m.refresh.metrics.record(err)
 }
 
 func (m *Model) Snapshot() (api.Status, []store.Job, []store.Pull, []store.Draft, error, bool) {
+	status, jobs, pulls, drafts, err, online, _ := m.refreshSnapshot()
+	return status, jobs, pulls, drafts, err, online
+}
+
+func (m *Model) refreshSnapshot() (api.Status, []store.Job, []store.Pull, []store.Draft, error, bool, refreshState) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.status, append([]store.Job(nil), m.jobs...), append([]store.Pull(nil), m.pulls...), append([]store.Draft(nil), m.drafts...), m.lastErr, m.online
+	return m.status, append([]store.Job(nil), m.jobs...), append([]store.Pull(nil), m.pulls...), append([]store.Draft(nil), m.drafts...), m.lastErr, m.online, m.refresh
 }
 
 func (m *Model) TrayState() State {
@@ -424,9 +490,9 @@ func (m *Model) TrayState() State {
 }
 
 func (m *Model) Tooltip() string {
-	_, jobs, _, drafts, _, online := m.Snapshot()
+	_, jobs, _, drafts, err, online, refresh := m.refreshSnapshot()
 	if !online {
-		return m.Text("tipOffline")
+		return "Margo: " + m.Text(refresh.offlineLabel(err))
 	}
 	var running, queued, pending, errorsCount int
 	resolved := resolvedDrafts(drafts)
@@ -446,7 +512,11 @@ func (m *Model) Tooltip() string {
 			pending++
 		}
 	}
-	return fmt.Sprintf(m.Text("tipCounts"), running, queued, pending, errorsCount)
+	tip := fmt.Sprintf(m.Text("tipCounts"), running, queued, pending, errorsCount)
+	if refresh.jobs.err != nil || refresh.pulls.err != nil || refresh.drafts.err != nil || refresh.metrics.err != nil {
+		tip += "\n" + m.Text("refreshDegraded")
+	}
+	return tip
 }
 
 func (m *Model) Groups() []RepoGroup {

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -99,6 +100,44 @@ func TestAuthAndHost(t *testing.T) {
 		if got := f.request(t, "GET", "/api/status", tc.auth, tc.host, "").Code; got != tc.want {
 			t.Fatalf("%q %q got %d want %d", tc.auth, tc.host, got, tc.want)
 		}
+	}
+}
+
+func TestRefreshEndpointsReportClosedDatabase(t *testing.T) {
+	f := newAPIFixture(t)
+	if err := f.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/api/status", "/api/jobs", "/api/pulls"} {
+		w := f.request(t, http.MethodGet, path, "Bearer "+f.token, f.addr, "")
+		if w.Code != http.StatusInternalServerError {
+			t.Errorf("GET %s: got %d, want 500", path, w.Code)
+		}
+	}
+}
+
+func TestJobsReadTimeoutAndRecovery(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.WriteHeader(http.StatusOK)
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"jobs": []store.Job{{ID: 7}}})
+	}))
+	defer server.Close()
+
+	client := &Client{base: server.URL, http: server.Client()}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*readTimeout)
+	defer cancel()
+	if _, err := client.Jobs(ctx); !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+		t.Fatalf("hung response: got %v, want deadline exceeded", err)
+	}
+	jobs, err := client.Jobs(context.Background())
+	if err != nil || len(jobs) != 1 || jobs[0].ID != 7 {
+		t.Fatalf("next read did not recover: jobs=%+v err=%v", jobs, err)
 	}
 }
 

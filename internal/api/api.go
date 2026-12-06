@@ -31,6 +31,8 @@ import (
 
 var ErrNotRunning = errors.New("margo serve is not running")
 
+const readTimeout = 3 * time.Second
+
 type metricsCacheState struct {
 	mu           sync.Mutex
 	valid        bool
@@ -675,15 +677,18 @@ func DiscoverIn(stateDir string) (*Client, error) {
 		return nil, fmt.Errorf("%w", ErrNotRunning)
 	}
 	client := &Client{base: "http://" + info.Addr, token: info.Token, http: &http.Client{}, etags: map[string]clientCachedEntry{}}
-	probe, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	if _, err := client.Status(probe); err != nil {
+	if _, err := client.Status(context.Background()); err != nil {
 		return nil, fmt.Errorf("%w", ErrNotRunning)
 	}
 	return client, nil
 }
 
 func (c *Client) doRaw(ctx context.Context, method, path string, body any, prevETag string) ([]byte, string, bool, error) {
+	if method == http.MethodGet {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, readTimeout)
+		defer cancel()
+	}
 	var reader io.Reader
 	if body != nil {
 		data, err := json.Marshal(body)
