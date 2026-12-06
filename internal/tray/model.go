@@ -205,6 +205,7 @@ type Model struct {
 	drafts         []store.Draft
 	configSnap     api.ConfigSnapshot
 	configReady    bool
+	configRepair   bool
 	cfgGen         uint64
 	cfgSaveSeq     uint64
 	cfgFormGen     uint64
@@ -517,7 +518,6 @@ func (m *Model) setOffline(err error) {
 		m.refresh.startDiscovered = false
 		m.refresh.startFailed = true
 	}
-	m.refresh.config.record(err)
 }
 
 func (m *Model) Snapshot() (api.Status, []store.Job, []store.Pull, []store.Draft, error, bool) {
@@ -1183,7 +1183,23 @@ func (m *Model) configLoadError() error {
 func (m *Model) configLoadState() (panelFreshness, string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.refresh.config, m.configSnap.Path
+	freshness := m.refresh.config
+	freshness.err = m.configLoadErrorLocked()
+	return freshness, m.configSnap.Path
+}
+
+func (m *Model) configLoadErrorLocked() error {
+	return m.refresh.config.withConnectionError(m.lastErr).err
+}
+
+func (m *Model) canRepairConfigLocked(revision string) bool {
+	return m.configRepair && m.lastErr == nil && revision == m.configSnap.Revision
+}
+
+func (m *Model) canRepairConfigForm() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.cfgRecovery && m.canRepairConfigLocked(m.cfgRevision)
 }
 
 func (m *Model) ActivePage() int {
@@ -1320,6 +1336,13 @@ func (m *Model) saveConfig(ctx context.Context, cfg store.Config, revision strin
 	}
 	m.mu.Unlock()
 	m.beginAction()
+	m.mu.Lock()
+	loadErr := m.configLoadErrorLocked()
+	repair := m.canRepairConfigLocked(expected)
+	m.mu.Unlock()
+	if loadErr != nil && !repair {
+		return m.record(loadErr)
+	}
 	snap, err := m.client.SaveConfig(ctx, cfg, expected)
 	if err != nil {
 		return m.record(err)
@@ -1328,6 +1351,7 @@ func (m *Model) saveConfig(ctx context.Context, cfg store.Config, revision strin
 	m.cfgGen++
 	m.configSnap = snap
 	m.configReady = true
+	m.configRepair = false
 	m.refresh.config.record(nil)
 	m.cfgSaveFormGen = formGen
 	m.cfgSaveTip = snap.Revision
@@ -1361,6 +1385,7 @@ func (m *Model) ReloadConfig(ctx context.Context) error {
 }
 
 func (m *Model) applyConfigReadLocked(snap api.ConfigSnapshot, err error, force bool) {
+	m.configRepair = err != nil && snap.Revision != ""
 	m.refresh.config.record(err)
 	if err != nil && snap.Revision == "" {
 		if snap.Path != "" {

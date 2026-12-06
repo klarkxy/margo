@@ -269,11 +269,8 @@ func (m *Model) renderConfigSaveActions(c *ui.Context, dirty bool, savedMsg stri
 	}
 }
 
-func (m *Model) renderConfigLoadState(c *ui.Context, ready bool, freshness panelFreshness, path string) {
+func (m *Model) renderConfigLoadState(c *ui.Context, freshness panelFreshness, path string) {
 	warning := m.panelWarning("navConfig", freshness)
-	if ready && warning == "" {
-		return
-	}
 	pal := dohnaPal(c)
 	ui.Column(c).
 		FillWidth().
@@ -295,7 +292,7 @@ func (m *Model) renderConfigLoadState(c *ui.Context, ready bool, freshness panel
 				}
 				ui.Text(c, m.Text("cfgLoading")).FontSize(13.5).Bold().TextColor(pal.Text)
 			}
-			if !ready && dohnaButton(c, m.Text("cfgReload"), variantPrimary).Clicked() {
+			if dohnaButton(c, m.Text("cfgReload"), variantPrimary).Clicked() {
 				m.Run(m.ReloadConfig)
 			}
 		})
@@ -328,6 +325,7 @@ func (m *Model) reposPage(c *ui.Context) {
 	_, _, pulls, _, _, _ := m.Snapshot()
 	ready, savedKey := m.syncConfigFormUI()
 	freshness, path := m.configLoadState()
+	editable := ready && (freshness.err == nil || m.canRepairConfigForm())
 	savedMsg := ""
 	if savedKey != "" {
 		savedMsg = m.Text("autoSaved")
@@ -347,14 +345,17 @@ func (m *Model) reposPage(c *ui.Context) {
 	ui.Scroll(c).Fill().Grow(1).Background(pal.Canvas).Children(func() {
 		ui.Column(c).Key("page:repos").Padding(20, 24, 28, 24).Gap(20).Transition(dohnaPanelTransition).Children(func() {
 			dohnaPageHero(c, "02 // "+m.Text("navRepos"), m.Text("cfgReposTitle"), "REPOS", func() {
-				if ready {
+				if editable {
 					m.renderConfigSaveActions(c, dirty, savedMsg)
 				}
 			})
 
-			m.renderConfigLoadState(c, ready, freshness, path)
-			if !ready {
+			if !editable {
+				m.renderConfigLoadState(c, freshness, path)
 				return
+			}
+			if freshness.err != nil {
+				m.renderConfigLoadState(c, freshness, path)
 			}
 
 			discovered := m.discoveredUnwatchedRepos(pulls)
@@ -862,6 +863,7 @@ func (m *Model) settingsPage(c *ui.Context) {
 	cfgSnap, _ := m.ConfigAndMetrics()
 	ready, savedKey := m.syncConfigFormUI()
 	freshness, path := m.configLoadState()
+	editable := ready && (freshness.err == nil || m.canRepairConfigForm())
 	savedMsg := ""
 	if savedKey != "" {
 		savedMsg = m.Text("autoSaved")
@@ -871,14 +873,17 @@ func (m *Model) settingsPage(c *ui.Context) {
 	ui.Scroll(c).Fill().Grow(1).Background(pal.Canvas).Children(func() {
 		ui.Column(c).Key("page:settings").Padding(20, 24, 28, 24).Gap(20).Transition(dohnaPanelTransition).Children(func() {
 			dohnaPageHero(c, "04 // "+m.Text("navConfig"), m.Text("cfgTitle"), "CONFIG", func() {
-				if ready {
+				if editable {
 					m.renderConfigSaveActions(c, dirty, savedMsg)
 				}
 			})
 
-			m.renderConfigLoadState(c, ready, freshness, path)
-			if !ready {
+			if !editable {
+				m.renderConfigLoadState(c, freshness, path)
 				return
+			}
+			if freshness.err != nil {
+				m.renderConfigLoadState(c, freshness, path)
 			}
 			activeUser := cfgSnap.ActiveGitHubUser
 			if activeUser == "" {
@@ -890,7 +895,7 @@ func (m *Model) settingsPage(c *ui.Context) {
 			}
 
 			ui.Row(c).FillWidth().Gap(28).AlignItems(ui.Start).Wrap().Children(func() {
-				m.configLeftRail(c, path, freshness.err == nil)
+				m.configLeftRail(c, path)
 
 				ui.Column(c).Grow(1).MinWidth(380).Gap(16).Children(func() {
 					switch m.ConfigSubPage() {
@@ -907,7 +912,7 @@ func (m *Model) settingsPage(c *ui.Context) {
 	})
 }
 
-func (m *Model) configLeftRail(c *ui.Context, cfgPath string, current bool) {
+func (m *Model) configLeftRail(c *ui.Context, cfgPath string) {
 	pal := dohnaPal(c)
 	subLabels := []struct {
 		num   string
@@ -979,11 +984,7 @@ func (m *Model) configLeftRail(c *ui.Context, cfgPath string, current bool) {
 			}).
 			Children(func() {
 				ui.Column(c).FillWidth().Gap(4).Padding(4, 0, 0, 0).Children(func() {
-					label := "MARGO"
-					if current {
-						label = "MARGO // LIVE"
-					}
-					ui.Text(c, label).FontSize(10).Bold().LetterSpacing(1).TextColor(dohnaCyan)
+					ui.Text(c, "MARGO // LIVE").FontSize(10).Bold().LetterSpacing(1).TextColor(dohnaCyan)
 					ui.Text(c, shortModelName(m.cfgForm.Model)).FontSize(22).Bold().TextColor(pal.Text).MaxLines(1).Ellipsis("...")
 				})
 

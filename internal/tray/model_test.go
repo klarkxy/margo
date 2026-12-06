@@ -835,6 +835,52 @@ func TestJobPublicationNoneOnlyShownForCompletedWatchJobs(t *testing.T) {
 	}
 }
 
+func TestHiddenRefreshClearsOnlyConfigConnectionError(t *testing.T) {
+	cfgErr := errors.New("invalid config JSON")
+	for _, tc := range []struct {
+		name    string
+		readErr error
+	}{
+		{"connection error only", nil},
+		{"earlier config read error", cfgErr},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			client := &countingClient{fakeClient: &fakeClient{}}
+			m := NewModel(client)
+			if _, err := m.Refresh(ctx); err != nil {
+				t.Fatal(err)
+			}
+			initial, _ := m.configLoadState()
+			if tc.readErr != nil {
+				client.cfgErr = tc.readErr
+				m.SetWindowVisible(true)
+				if _, err := m.Refresh(ctx); err != nil {
+					t.Fatal(err)
+				}
+				m.SetWindowVisible(false)
+			}
+			calls := client.configCalls.Load()
+			client.statusErr = api.ErrNotRunning
+			if _, err := m.Refresh(ctx); !errors.Is(err, api.ErrNotRunning) {
+				t.Fatalf("status failure: %v", err)
+			}
+			if offline, _ := m.configLoadState(); offline.err != api.ErrNotRunning {
+				t.Fatalf("offline config warning: %v", offline.err)
+			}
+			client.statusErr = nil
+			if _, err := m.Refresh(ctx); err != nil {
+				t.Fatal(err)
+			}
+			got, _ := m.configLoadState()
+			if client.configCalls.Load() != calls || got.err != tc.readErr || got.lastSuccess != initial.lastSuccess {
+				t.Fatalf("hidden recovery: reads=%d, want %d; error=%v, want %v; last success=%v, want %v",
+					client.configCalls.Load(), calls, got.err, tc.readErr, got.lastSuccess, initial.lastSuccess)
+			}
+		})
+	}
+}
+
 func TestConfigLoadFailureStaleSnapshotAndRecovery(t *testing.T) {
 	ctx := context.Background()
 	loadErr := errors.New("invalid config JSON")
@@ -884,6 +930,9 @@ func TestConfigLoadFailureStaleSnapshotAndRecovery(t *testing.T) {
 	}
 	if got := m.panelWarning("navConfig", freshness); !strings.HasPrefix(got, "Config stale") {
 		t.Fatalf("stale warning: %q", got)
+	}
+	if err := m.prepareConfigSave(snap.Config, snap.Revision)(ctx); !errors.Is(err, loadErr) || f.cfg.Model != "repaired" {
+		t.Fatalf("stale save: error=%v persisted model=%q", err, f.cfg.Model)
 	}
 	for _, page := range []int{PageConfig, PageRepos} {
 		m.SetActivePage(page)
