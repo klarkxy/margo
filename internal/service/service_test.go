@@ -27,6 +27,7 @@ type fixture struct {
 	svc           *Service
 	clock         atomic.Pointer[time.Time]
 	pulls         atomic.Value
+	prResponse    atomic.Value
 	count         atomic.Int32
 	reviewPosts   atomic.Int32
 	reviewRequest atomic.Value
@@ -64,7 +65,11 @@ func newFixture(t *testing.T, who string) *fixture {
 		case "/repos/o/r/pulls":
 			fmt.Fprint(w, f.pulls.Load().(string))
 		case "/repos/o/r/pulls/1":
-			fmt.Fprint(w, `{"number":1,"title":"t","state":"open","user":{"login":"me"},"html_url":"u","head":{"sha":"aaa"},"base":{"ref":"main"},"draft":false}`)
+			if override := f.prResponse.Load(); override != nil {
+				fmt.Fprint(w, override)
+			} else {
+				fmt.Fprint(w, `{"number":1,"title":"t","state":"open","user":{"login":"me"},"html_url":"u","head":{"sha":"aaa"},"base":{"ref":"main"},"draft":false}`)
+			}
 		case "/repos/o/r/pulls/1/reviews":
 			f.reviewPosts.Add(1)
 			if status := f.reviewStatus.Load(); status != 0 {
@@ -875,6 +880,34 @@ func TestWorkerAutoPostReportsConfigReloadFailure(t *testing.T) {
 	}
 	if got := f.count.Load(); got != 0 {
 		t.Fatalf("GitHub requests: %d", got)
+	}
+}
+
+func TestWorkerAutoPostDoesNotSuggestRetryingStaleDraft(t *testing.T) {
+	for _, tc := range []struct{ name, response, publishError string }{
+		{"closed", `{"state":"closed","head":{"sha":"aaa"}}`, "only open PRs can be reviewed"},
+		{"new head", `{"state":"open","head":{"sha":"bbb"}}`, "draft is stale; run margo pr again"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, jobID, draft, _ := setupAutoPostWorkerTest(t, store.JobKindWatch, true, nil)
+			f.prResponse.Store(tc.response)
+			if err := f.svc.WorkOnce(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			waitFor(t, func() bool { j, _ := f.db.GetJob(jobID); return j.Status == store.JobStatusDone })
+			job, err := f.db.GetJob(jobID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := f.reviewPosts.Load(); got != 0 || job.PublishStatus != store.JobPublishFailed ||
+				!strings.Contains(job.PublishError, tc.publishError) || len(job.PublishWarnings) != 0 {
+				t.Fatalf("CreateReview calls %d, publication: %+v", got, job.JobPublication)
+			}
+			loaded, err := f.db.LoadDraft(draft.ID)
+			if err != nil || loaded.Status != store.DraftStale {
+				t.Fatalf("draft status %q, err=%v", loaded.Status, err)
+			}
+		})
 	}
 }
 

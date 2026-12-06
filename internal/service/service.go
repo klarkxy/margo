@@ -870,7 +870,11 @@ func (s *Service) autoPostDraft(ctx context.Context, job store.Job, draftID stri
 	if err != nil {
 		outcome.PublishStatus = store.JobPublishFailed
 		outcome.PublishError = err.Error()
-		outcome.PublishWarnings = append(outcome.PublishWarnings, fmt.Sprintf("The review may already be on GitHub. Check the PR first; if the review is absent and the draft is still open, retry with: margo post %s", draftID))
+		if posted.ReviewAttempted {
+			outcome.PublishWarnings = append(outcome.PublishWarnings, fmt.Sprintf("The review may already be on GitHub. Check the PR first; if the review is absent and the draft is still open, retry with: margo post %s", draftID))
+		} else if !errors.Is(err, runner.ErrRefused) && !errors.Is(err, runner.ErrUsage) {
+			outcome.PublishWarnings = append(outcome.PublishWarnings, fmt.Sprintf("If the draft is still open, retry with: margo post %s", draftID))
+		}
 		s.logf("auto-post %s#%d draft %s: %v", job.Repo, job.Number, draftID, err)
 	}
 	return outcome
