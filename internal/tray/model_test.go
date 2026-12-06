@@ -1667,6 +1667,7 @@ func TestAutoPostConfirmation(t *testing.T) {
 	cfg.Repos = []store.RepoConfig{
 		{Name: "team/watched", Path: "/tmp/watched", Watch: true},
 		{Name: "other/unwatched"},
+		{Name: "discover-org/unchecked"},
 	}
 	f := &fakeClient{cfg: cfg, hasCfg: true, githubLogin: "service-bot", status: api.Status{Language: "en"}}
 	m := NewModel(f)
@@ -1696,7 +1697,7 @@ func TestAutoPostConfirmation(t *testing.T) {
 	}
 	click("cfgAutoPost")
 	wait()
-	for _, label := range []string{"@service-bot", "team/watched", "discover-org", m.Text("whoReq"), m.Text("cfgAutoPostWarning"), m.Text("cfgAutoPostExisting")} {
+	for _, label := range []string{"@service-bot", "team/watched", "discover-org", m.Text("whoReq"), m.Text("cfgAutoPostWarning"), m.Text("cfgAutoPostDiscovered"), m.Text("cfgAutoPostExisting")} {
 		if !tester.HasText(label) {
 			t.Errorf("missing confirmation detail %q", label)
 		}

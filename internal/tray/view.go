@@ -1389,6 +1389,7 @@ func (m *Model) configConfirmDialog(c *ui.Context) {
 			default:
 				ui.Text(c, m.Text("cfgAutoPostWarning")).TextColor(pal.Text)
 				ui.Text(c, fmt.Sprintf(m.Text("cfgGitHubActive"), "@"+identity.login)).Bold().TextColor(pal.Text)
+				owners := splitCSV(m.cfgForm.WatchOwners)
 				ui.Scroll(c).FillWidth().Height(136).Children(func() {
 					f := m.cfgForm
 					who := []string{m.Text("whoMine"), m.Text("whoReq"), m.Text("whoAll")}
@@ -1397,9 +1398,12 @@ func (m *Model) configConfirmDialog(c *ui.Context) {
 						ui.Text(c, m.Text("cfgWho")+": "+who[max(0, min(f.WatchWhoIdx, len(who)-1))]).TextColor(pal.Text)
 						ui.Text(c, m.Text("cfgAuthors")+": "+orDefault(strings.Join(splitCSV(f.WatchAuthors), ", "), empty)).TextColor(pal.Text)
 						ui.Text(c, m.Text("cfgReposSec")+": "+orDefault(strings.Join(f.watchedRepoNames(), ", "), empty)).TextColor(pal.Text)
-						ui.Text(c, m.Text("cfgOwners")+": "+orDefault(strings.Join(splitCSV(f.WatchOwners), ", "), empty)).TextColor(pal.Text)
+						ui.Text(c, m.Text("cfgOwners")+": "+orDefault(strings.Join(owners, ", "), empty)).TextColor(pal.Text)
 					})
 				})
+				if len(owners) > 0 {
+					ui.Text(c, m.Text("cfgAutoPostDiscovered")).TextColor(pal.Text)
+				}
 				ui.Text(c, m.Text("cfgAutoPostExisting")).TextColor(pal.Text)
 				switch {
 				case identity.enabling:
