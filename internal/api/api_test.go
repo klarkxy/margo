@@ -338,6 +338,31 @@ func TestConfigAndMetricsEndpoints(t *testing.T) {
 	}
 }
 
+func TestJobsCacheIsolatesPublishWarnings(t *testing.T) {
+	f := newAPIFixture(t)
+	id, err := f.db.EnqueueJob(store.JobKindWatch, "o/r", 1, "sha1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const warning = "Check GitHub before retrying"
+	if err := f.db.FinishJobWithPublish(id, store.JobPublication{
+		PublishStatus: store.JobPublishFailed, PublishWarnings: []string{warning},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	client, err := DiscoverIn(f.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		jobs, err := client.Jobs(context.Background())
+		if err != nil || len(jobs) != 1 || len(jobs[0].PublishWarnings) != 1 || jobs[0].PublishWarnings[0] != warning {
+			t.Fatalf("jobs call %d: %#v (err=%v)", i+1, jobs, err)
+		}
+		jobs[0].PublishWarnings[0] = "mutated locally"
+	}
+}
+
 func TestStatusSummaryAndETag304Invalidation(t *testing.T) {
 	f := newAPIFixture(t)
 	client, err := DiscoverIn(f.state)

@@ -145,6 +145,9 @@ func cloneJobs(in []store.Job) []store.Job {
 		j.HeartbeatAt = cloneTimePtr(j.HeartbeatAt)
 		j.StartedAt = cloneTimePtr(j.StartedAt)
 		j.FinishedAt = cloneTimePtr(j.FinishedAt)
+		if j.PublishWarnings != nil {
+			j.PublishWarnings = append([]string(nil), j.PublishWarnings...)
+		}
 		out[i] = j
 	}
 	return out
