@@ -89,13 +89,39 @@ func TestRunPipelineWithFakeModel(t *testing.T) {
 	if result.Usage.UncachedInput != 10 {
 		t.Fatalf("usage not accumulated: %#v", result.Usage)
 	}
-	for _, name := range []string{"candidates.json", "findings.json", "usage.json", "reviewer-g1.jsonl"} {
-		if _, err := os.Stat(filepath.Join(result.LogDir, name)); err != nil {
-			t.Fatalf("artifact %s missing: %v", name, err)
+	if _, err := os.Stat(filepath.Join(result.LogDir, "usage.json")); err != nil {
+		t.Fatalf("artifact usage.json missing: %v", err)
+	}
+	for _, name := range []string{"candidates.json", "findings.json", "reviewer-g1.jsonl", "verdicts.json"} {
+		if _, err := os.Stat(filepath.Join(result.LogDir, name)); !os.IsNotExist(err) {
+			t.Fatalf("artifact %s unexpectedly exists in default minimal mode: %v", name, err)
 		}
 	}
-	if _, err := os.Stat(filepath.Join(result.LogDir, "verdicts.json")); !os.IsNotExist(err) {
-		t.Fatalf("verdicts.json unexpectedly exists: %v", err)
+}
+
+func TestRunPipelineWithDebugArtifactsAndBoundedJSONL(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "x.go"), []byte("package x\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	file := &diff.File{Path: "x.go", Status: diff.StatusModified, Added: 1, Hunks: []*diff.Hunk{{HeadStart: 1, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, Text: "package x", HeadLine: 1}}}}}
+	input := &source.ReviewInput{Mode: source.ModeWorktree, RepoDir: dir, MainDir: dir, Base: "base", Diff: &diff.Set{Files: []*diff.File{file}}}
+	findingArgs := `{"findings":[{"kind":"bug","severity":"low","path":"x.go","start_line":1,"end_line":1,"title":"title","scenario":"scenario","evidence":[{"path":"x.go","start_line":1,"end_line":1,"note":"note"}],"example":"example","fix":"fix"}]}`
+	streamer := &sequenceStreamer{responses: [][]llm.Event{
+		terminalEvents("submit_findings", findingArgs),
+	}}
+	artifacts, err := NewArtifactsWithOptions(ArtifactsOptions{Debug: true, MaxDebugFileBytes: 512})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := Run(context.Background(), Options{Input: input, Client: streamer, Model: "fake", Plan: "groups", Artifacts: artifacts})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"candidates.json", "findings.json", "usage.json", "reviewer-g1.jsonl"} {
+		if _, err := os.Stat(filepath.Join(result.LogDir, name)); err != nil {
+			t.Fatalf("debug artifact %s missing: %v", name, err)
+		}
 	}
 	data, err := os.ReadFile(filepath.Join(result.LogDir, "candidates.json"))
 	if err != nil {
@@ -110,6 +136,49 @@ func TestRunPipelineWithFakeModel(t *testing.T) {
 	}
 	if len(decoded) != 1 || decoded[0].Example != "example" || decoded[0].Fix != "fix" {
 		t.Fatalf("candidate JSON does not include example/fix: %s", data)
+	}
+	jsonlData, err := os.ReadFile(filepath.Join(result.LogDir, "reviewer-g1.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(jsonlData), `"type":"truncated"`) {
+		t.Fatalf("expected bounded JSONL truncation marker, got: %s", jsonlData)
+	}
+}
+
+type staticErrStreamer struct{ err error }
+
+func (s *staticErrStreamer) Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.Event, error] {
+	return func(yield func(llm.Event, error) bool) {
+		yield(llm.Event{}, s.err)
+	}
+}
+
+func TestRunRedactsFailureErrorSummary(t *testing.T) {
+	dir := t.TempDir()
+	file := &diff.File{Path: "x.go", Status: diff.StatusModified, Added: 1, Hunks: []*diff.Hunk{{HeadStart: 1, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, Text: "package x", HeadLine: 1}}}}}
+	input := &source.ReviewInput{Mode: source.ModeWorktree, RepoDir: dir, MainDir: dir, Base: "base", Diff: &diff.Set{Files: []*diff.File{file}}}
+	streamer := &staticErrStreamer{err: &llm.HTTPError{StatusCode: 400, Body: `{"error":{"type":"invalid_request","message":"bad token Bearer topsecret123456"},"prompt":"PRIVATE_CODE"}`}}
+	artifacts, err := NewArtifacts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := Run(context.Background(), Options{Input: input, Client: streamer, Model: "fake", Plan: "groups", Artifacts: artifacts})
+	if err == nil {
+		t.Fatal("expected review error")
+	}
+	if len(result.Failures) != 1 {
+		t.Fatalf("expected 1 failure, got %d", len(result.Failures))
+	}
+	if strings.Contains(result.Failures[0].Error, "topsecret123456") || strings.Contains(result.Failures[0].Error, "PRIVATE_CODE") {
+		t.Fatalf("failure error leaked sensitive text: %q", result.Failures[0].Error)
+	}
+	data, rerr := os.ReadFile(filepath.Join(result.LogDir, "failures.json"))
+	if rerr != nil {
+		t.Fatalf("expected failures.json summary: %v", rerr)
+	}
+	if strings.Contains(string(data), "topsecret123456") || strings.Contains(string(data), "PRIVATE_CODE") {
+		t.Fatalf("failures.json leaked sensitive text: %s", data)
 	}
 }
 
