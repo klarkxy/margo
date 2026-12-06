@@ -57,21 +57,18 @@ func (env Env) repoRelative(input string) (string, bool) {
 // relativeInside returns the path of target relative to root when the target
 // lies inside the repository.
 //
-// The resolved paths are compared first, so that a link inside the
-// repository that points outside of it stays outside. The directories are
-// then compared by their identity, so that a repository that is reached
-// through a link, or with a name that differs in its case, still holds the
-// paths inside it.
+// Preserve the logical spelling once the repository directory is identified,
+// so that path policy can check both that spelling and the resolved target.
 func relativeInside(root, target string) (string, bool) {
 	root = filepath.Clean(root)
 	target = filepath.Clean(target)
 	if resolvePath(root) == resolvePath(target) {
 		return "", false
 	}
-	if rel, ok := relativeResolved(root, target); ok {
+	if rel, ok := relativeByIdentity(root, target); ok {
 		return rel, true
 	}
-	return relativeByIdentity(root, target)
+	return relativeResolved(root, target)
 }
 
 // relativeResolved compares the resolved forms of the two paths.
@@ -105,13 +102,14 @@ func relativeByIdentity(root, target string) (string, bool) {
 		return "", false
 	}
 	rest := filepath.Base(target)
+	var rel string
 	for {
 		if info, err := os.Stat(dir); err == nil && os.SameFile(info, rootInfo) {
-			return filepath.ToSlash(rest), true
+			rel = filepath.ToSlash(rest)
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
-			return "", false
+			return rel, rel != ""
 		}
 		rest = filepath.Join(filepath.Base(dir), rest)
 		dir = parent
@@ -179,35 +177,42 @@ func deniedPath(p string) bool {
 	return false
 }
 
-func (env Env) secureJoin(root, input string) (string, string, error) {
+func fileRoot(root string) (string, error) {
+	if root == "" {
+		return "", fmt.Errorf("no repository root is available")
+	}
+	abs, err := filepath.Abs(root)
+	if err != nil {
+		return "", fmt.Errorf("invalid repository root")
+	}
+	return resolvePath(abs), nil
+}
+
+func secureJoin(root, input string) (string, error) {
 	rel, err := cleanRel(input)
 	if err != nil {
-		return "", "", err
+		return "", err
 	}
-	rootAbs, err := filepath.Abs(root)
-	if err != nil {
-		return "", "", err
+	return allowedTarget(root, resolvePath(filepath.Join(root, filepath.FromSlash(rel))))
+}
+
+func allowedTarget(root, target string) (string, error) {
+	rel, err := filepath.Rel(root, target)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("path escapes the repository")
 	}
-	rootResolved, err := filepath.EvalSymlinks(rootAbs)
-	if err != nil {
-		rootResolved = rootAbs
+	if deniedPath(rel) {
+		return "", fmt.Errorf("access to the resolved path is denied")
 	}
-	candidate := filepath.Join(rootResolved, filepath.FromSlash(rel))
-	resolved, err := filepath.EvalSymlinks(candidate)
-	if err != nil {
-		parent := filepath.Dir(candidate)
-		resolvedParent, parentErr := filepath.EvalSymlinks(parent)
-		if parentErr == nil {
-			resolved = filepath.Join(resolvedParent, filepath.Base(candidate))
-		} else {
-			resolved = candidate
-		}
+	return target, nil
+}
+
+func (env Env) dependencyFallback(rel string) (string, bool) {
+	if env.Worktree || !dependencyPath(rel) || env.MainDir == "" {
+		return "", false
 	}
-	relToRoot, err := filepath.Rel(rootResolved, resolved)
-	if err != nil || relToRoot == ".." || strings.HasPrefix(relToRoot, ".."+string(filepath.Separator)) {
-		return "", "", fmt.Errorf("path escapes the repository")
-	}
-	return rel, resolved, nil
+	root, err := fileRoot(env.MainDir)
+	return root, err == nil
 }
 
 func dependencyPath(p string) bool {
