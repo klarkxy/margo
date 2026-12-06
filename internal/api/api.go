@@ -450,6 +450,13 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 	}
 	h.mux.HandleFunc("GET /api/config", func(w http.ResponseWriter, r *http.Request) {
 		config, revision, err := configFile.Load()
+		if errors.Is(err, store.ErrInvalidConfig) {
+			writeJSON(w, http.StatusBadRequest, struct {
+				ConfigSnapshot
+				Error string `json:"error"`
+			}{snapshot(config, revision), err.Error()})
+			return
+		}
 		if err != nil {
 			writeError(w, err)
 			return
@@ -635,6 +642,7 @@ func ListenIn(ctx context.Context, handler *Handler, addr, stateDir string) (str
 type Error struct {
 	Status  int
 	Message string
+	config  *ConfigSnapshot
 }
 
 func (e *Error) Error() string { return e.Message }
@@ -756,7 +764,14 @@ func (c *Client) doRaw(ctx context.Context, method, path string, body any, prevE
 		if failure.Error == "" {
 			failure.Error = http.StatusText(resp.StatusCode)
 		}
-		return nil, "", false, &Error{Status: resp.StatusCode, Message: failure.Error}
+		apiErr := &Error{Status: resp.StatusCode, Message: failure.Error}
+		if method == http.MethodGet && path == "/api/config" && resp.StatusCode == http.StatusBadRequest {
+			var snap ConfigSnapshot
+			if json.Unmarshal(data, &snap) == nil && snap.Revision != "" {
+				apiErr.config = &snap
+			}
+		}
+		return nil, "", false, apiErr
 	}
 	return data, resp.Header.Get("ETag"), false, nil
 }
@@ -1005,7 +1020,12 @@ type Metrics struct {
 
 func (c *Client) Config(ctx context.Context) (ConfigSnapshot, error) {
 	var out ConfigSnapshot
-	return out, c.do(ctx, "GET", "/api/config", nil, &out)
+	err := c.do(ctx, "GET", "/api/config", nil, &out)
+	var apiErr *Error
+	if errors.As(err, &apiErr) && apiErr.config != nil {
+		out = *apiErr.config
+	}
+	return out, err
 }
 
 func (c *Client) SaveConfig(ctx context.Context, cfg store.Config, revision string) (ConfigSnapshot, error) {

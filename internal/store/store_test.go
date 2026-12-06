@@ -78,6 +78,23 @@ func TestConfigRejectsProviderWithoutURL(t *testing.T) {
 	}
 }
 
+func TestConfigRejectsInvalidModelIdleTimeout(t *testing.T) {
+	dir := t.TempDir()
+	t.Cleanup(SetConfigDirForTest(dir))
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(`{"models":{"m":{"idle_timeout":"bad"}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, revision, err := LoadConfigRevision()
+	if !errors.Is(err, ErrInvalidConfig) || revision == "" {
+		t.Fatalf("loading invalid model idle timeout: revision %q, %v", revision, err)
+	}
+	cfg := DefaultConfig()
+	cfg.Models = map[string]ModelSettings{"m": {IdleTimeout: "bad"}}
+	if _, err := SaveConfigAtRevision(cfg, revision); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("saving invalid model idle timeout: %v", err)
+	}
+}
+
 func TestSaveConfigReplacesFile(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "margo")
 	t.Cleanup(SetConfigDirForTest(dir))

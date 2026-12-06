@@ -117,6 +117,9 @@ func configLoaders(startup store.Config, startupRevision string, logw io.Writer)
 			if revision == store.MissingConfigRevision {
 				err = nil
 			}
+			if errors.Is(err, store.ErrInvalidConfig) {
+				cfg = lastGood
+			}
 			return cfg, revision, err
 		},
 		Save: func(cfg store.Config, revision string) (string, error) {

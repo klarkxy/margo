@@ -1324,7 +1324,7 @@ func (m *Model) ReloadConfig(ctx context.Context) error {
 	defer m.cfgOpMu.Unlock()
 	m.beginAction()
 	snap, err := m.client.Config(ctx)
-	if err != nil {
+	if err != nil && snap.Revision == "" {
 		return m.record(err)
 	}
 	m.mu.Lock()
@@ -1340,7 +1340,7 @@ func (m *Model) ReloadConfig(ctx context.Context) error {
 	m.pendingSave = false
 	m.cfgSavedKey = ""
 	m.mu.Unlock()
-	return nil
+	return m.record(err)
 }
 
 func isPositiveDigits(s string) bool {

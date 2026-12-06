@@ -208,13 +208,13 @@ func LoadConfigRevision() (Config, string, error) {
 	}
 	parsed := &cfg
 	if err := json.Unmarshal(data, &parsed); err != nil {
-		return cfg, "", fmt.Errorf("parse %s: %w", path, err)
+		return Config{}, revision, fmt.Errorf("%w: parse %s: %w", ErrInvalidConfig, path, err)
 	}
 	if parsed == nil {
-		return cfg, "", fmt.Errorf("parse %s: config must be a JSON object", path)
+		return Config{}, revision, fmt.Errorf("%w: parse %s: config must be a JSON object", ErrInvalidConfig, path)
 	}
 	if err := validateConfig(cfg); err != nil {
-		return cfg, "", fmt.Errorf("validate %s: %w", path, err)
+		return Config{}, revision, fmt.Errorf("%w: validate %s: %w", ErrInvalidConfig, path, err)
 	}
 	if cfg.Language == "" {
 		cfg.Language = "zh"
@@ -371,6 +371,11 @@ func validateConfig(cfg Config) error {
 	if cfg.IdleTimeout != "" {
 		if d, err := time.ParseDuration(cfg.IdleTimeout); err != nil || d < 0 {
 			return fmt.Errorf("invalid idle_timeout %q", cfg.IdleTimeout)
+		}
+	}
+	for model, settings := range cfg.Models {
+		if _, err := parseRunDuration(settings.IdleTimeout, fmt.Sprintf("models[%q].idle_timeout", model)); err != nil {
+			return err
 		}
 	}
 	if cfg.Timeout != "" {
