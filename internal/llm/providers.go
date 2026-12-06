@@ -12,14 +12,20 @@ func ProvidersForConfig(ctx context.Context, cfg store.Config) ([]Provider, erro
 	if len(cfg.Providers) > 0 {
 		out := make([]Provider, 0, len(cfg.Providers))
 		for _, p := range cfg.Providers {
+			if _, err := ValidateBaseURL(p.BaseURL); err != nil {
+				return nil, fmt.Errorf("provider %q: %w", p.Name, err)
+			}
 			out = append(out, Provider{Name: p.Name, Protocol: p.Protocol, BaseURL: p.BaseURL, APIKeyEnv: p.APIKeyEnv})
 		}
 		return out, nil
 	}
+	if !cfg.AllowLocalMagpie && !allowLocalMagpieEnv() {
+		return nil, fmt.Errorf("no providers configured; configure providers in config.json or set allow_local_magpie: true (or MARGO_ALLOW_LOCAL_MAGPIE=1) to authorize a local magpie gateway")
+	}
 	if magpie, ok := DetectMagpie(ctx); ok {
 		return []Provider{magpie}, nil
 	}
-	return nil, fmt.Errorf("no providers configured and no local magpie gateway detected")
+	return nil, fmt.Errorf("no providers configured and no verified local magpie gateway detected")
 }
 
 type ResolvedModel struct {

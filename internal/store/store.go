@@ -78,21 +78,22 @@ type ModelSettings struct {
 }
 
 type Config struct {
-	Model       string                   `json:"model"`
-	Effort      string                   `json:"effort"`
-	Language    string                   `json:"language"`
-	Concurrency int                      `json:"concurrency"`
-	Plan        string                   `json:"plan"`
-	IdleTimeout string                   `json:"idle_timeout,omitempty"`
-	Timeout     string                   `json:"timeout,omitempty"`
-	Models      map[string]ModelSettings `json:"models,omitempty"`
-	Providers   []ProviderConfig         `json:"providers,omitempty"`
-	Repos       []RepoConfig             `json:"repos,omitempty"`
-	People      []PersonConfig           `json:"people,omitempty"`
-	Watch       WatchConfig              `json:"watch,omitempty"`
-	Logs        LogsConfig               `json:"logs,omitempty"`
-	Labels      LabelsConfig             `json:"labels,omitempty"`
-	GitHub      GitHubConfig             `json:"github,omitempty"`
+	Model            string                   `json:"model"`
+	Effort           string                   `json:"effort"`
+	Language         string                   `json:"language"`
+	Concurrency      int                      `json:"concurrency"`
+	Plan             string                   `json:"plan"`
+	IdleTimeout      string                   `json:"idle_timeout,omitempty"`
+	Timeout          string                   `json:"timeout,omitempty"`
+	Models           map[string]ModelSettings `json:"models,omitempty"`
+	Providers        []ProviderConfig         `json:"providers,omitempty"`
+	AllowLocalMagpie bool                     `json:"allow_local_magpie,omitempty"`
+	Repos            []RepoConfig             `json:"repos,omitempty"`
+	People           []PersonConfig           `json:"people,omitempty"`
+	Watch            WatchConfig              `json:"watch,omitempty"`
+	Logs             LogsConfig               `json:"logs,omitempty"`
+	Labels           LabelsConfig             `json:"labels,omitempty"`
+	GitHub           GitHubConfig             `json:"github,omitempty"`
 }
 
 func ConfigDir() (string, error) {
