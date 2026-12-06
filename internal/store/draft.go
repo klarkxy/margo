@@ -368,6 +368,13 @@ func newPostingToken() (string, error) {
 }
 
 func (db *DB) ClaimDraft(id string) (Draft, string, error) {
+	return claimDraft(db.sql, id, "")
+}
+
+func claimDraft(q interface {
+	serviceWriter
+	QueryRow(string, ...any) *sql.Row
+}, id, tokenPrefix string) (Draft, string, error) {
 	if err := validDraftID(id); err != nil {
 		return Draft{}, "", err
 	}
@@ -375,9 +382,10 @@ func (db *DB) ClaimDraft(id string) (Draft, string, error) {
 	if err != nil {
 		return Draft{}, "", err
 	}
+	token = tokenPrefix + token
 	now := time.Now().UnixMilli()
 	reclaimBefore := now - int64(5*time.Minute/time.Millisecond)
-	result, err := db.sql.Exec(`UPDATE drafts SET posting = 1, posting_at = ?, posting_token = ? WHERE id = ? AND status = ? AND (posting = 0 OR posting_at < ?)`, now, token, id, DraftOpen, reclaimBefore)
+	result, err := q.Exec(`UPDATE drafts SET posting = 1, posting_at = ?, posting_token = ? WHERE id = ? AND status = ? AND (posting = 0 OR posting_at < ?)`, now, token, id, DraftOpen, reclaimBefore)
 	if err != nil {
 		return Draft{}, "", err
 	}
@@ -386,10 +394,10 @@ func (db *DB) ClaimDraft(id string) (Draft, string, error) {
 		return Draft{}, "", err
 	}
 	if affected == 1 {
-		draft, err := db.LoadDraft(id)
+		draft, err := loadDraft(q, id)
 		return draft, token, err
 	}
-	draft, err := db.LoadDraft(id)
+	draft, err := loadDraft(q, id)
 	if err != nil {
 		return Draft{}, "", err
 	}

@@ -177,6 +177,33 @@ func saveJobResultTx(tx *sql.Tx, job Job, outcome JobOutcome) (*Draft, error) {
 	return saved, finishJob(tx, job.ID, outcome.Status, outcome.Error)
 }
 
+func autoPostClaimPrefix(jobID int64) string {
+	return fmt.Sprintf("job:%d:", jobID)
+}
+
+func (db *DB) ClaimServiceAutoPostDraft(jobID int64, draftID string) (Draft, string, error) {
+	tx, err := db.sql.Begin()
+	if err != nil {
+		return Draft{}, "", err
+	}
+	defer tx.Rollback()
+	job, err := getJob(tx, jobID)
+	if err != nil {
+		return Draft{}, "", err
+	}
+	if job.Kind == JobKindDirect || job.Status != JobStatusRunning || job.Stage != autoPostStage || job.DraftID != draftID {
+		return Draft{}, "", fmt.Errorf("job %d is not awaiting auto-post for draft %q", jobID, draftID)
+	}
+	draft, token, err := claimDraft(tx, draftID, autoPostClaimPrefix(jobID))
+	if err != nil {
+		return Draft{}, "", err
+	}
+	if err := tx.Commit(); err != nil {
+		return Draft{}, "", err
+	}
+	return draft, token, nil
+}
+
 func (db *DB) FinishServiceAutoPost(id int64, interrupted bool, debounce time.Duration) error {
 	tx, err := db.sql.Begin()
 	if err != nil {
@@ -214,7 +241,8 @@ func finishServiceAutoPostTx(tx *sql.Tx, job Job, interrupted, recovering bool, 
 			message = "auto-post interrupted; saved draft is missing"
 		}
 		if recovering && draft.ID != "" {
-			if _, err := tx.Exec(`UPDATE drafts SET posting = 0, posting_at = NULL, posting_token = NULL WHERE id = ?`, draft.ID); err != nil {
+			if _, err := tx.Exec(`UPDATE drafts SET posting = 0, posting_at = NULL, posting_token = NULL
+				WHERE id = ? AND posting = 1 AND instr(posting_token, ?) = 1`, draft.ID, autoPostClaimPrefix(job.ID)); err != nil {
 				return err
 			}
 		}

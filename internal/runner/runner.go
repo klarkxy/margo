@@ -546,10 +546,20 @@ func PreviewDraft(db *store.DB, d store.Draft, drop map[string]bool) (string, er
 }
 
 func Post(ctx context.Context, d Deps, draftID string, drops []string, confirm func(draft store.Draft, preview string) bool) (PostResult, error) {
+	return post(ctx, d, draftID, drops, confirm, d.DB.ClaimDraft)
+}
+
+func AutoPost(ctx context.Context, d Deps, jobID int64, draftID string) (PostResult, error) {
+	return post(ctx, d, draftID, nil, func(store.Draft, string) bool { return true }, func(id string) (store.Draft, string, error) {
+		return d.DB.ClaimServiceAutoPostDraft(jobID, id)
+	})
+}
+
+func post(ctx context.Context, d Deps, draftID string, drops []string, confirm func(store.Draft, string) bool, claim func(string) (store.Draft, string, error)) (PostResult, error) {
 	if d.DB == nil {
 		return PostResult{}, fmt.Errorf("runner DB is nil")
 	}
-	draft, token, err := d.DB.ClaimDraft(draftID)
+	draft, token, err := claim(draftID)
 	if err != nil {
 		return PostResult{}, claimPostError(draftID, err)
 	}

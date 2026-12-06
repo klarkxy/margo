@@ -381,7 +381,7 @@ func TestRecoverServiceAutoPostUsesSavedReceiptWithoutRequeueing(t *testing.T) {
 			if err != nil || status != JobStatusRunning || draft.ID == "" {
 				t.Fatalf("stage auto-post: %q, %v, draft=%#v", status, err, draft)
 			}
-			if _, _, err := db.ClaimDraft(draft.ID); err != nil {
+			if _, _, err := db.ClaimServiceAutoPostDraft(id, draft.ID); err != nil {
 				t.Fatal(err)
 			}
 			if posted {
@@ -404,9 +404,62 @@ func TestRecoverServiceAutoPostUsesSavedReceiptWithoutRequeueing(t *testing.T) {
 				t.Fatalf("saved draft: %#v, %v", saved, err)
 			}
 			if !posted {
-				if _, _, err := db.ClaimDraft(draft.ID); err != nil {
+				_, token, err := db.ClaimDraft(draft.ID)
+				if err != nil {
 					t.Fatalf("orphaned lease was not cleared: %v", err)
 				}
+				if err := db.ReleaseDraft(draft.ID, token); err != nil {
+					t.Fatal(err)
+				}
+				if err := db.DiscardDraft(draft.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestRecoverServiceAutoPostPreservesManualClaim(t *testing.T) {
+	for _, name := range []string{"manual claimed first", "manual reclaimed expired auto-post"} {
+		t.Run(name, func(t *testing.T) {
+			db, _ := openTestDB(t)
+			id := enqueueTransitionJob(t, db, JobKindWatch, 1)
+			claimTransitionJob(t, db, id, time.Now())
+			draft := Draft{Owner: "o", Repo: "r", Number: 1, HeadSHA: "aaa"}
+			status, err := db.ResolveServiceJob(id, JobOutcome{Status: JobStatusDone, Draft: &draft, AutoPost: true}, 0)
+			if err != nil || status != JobStatusRunning {
+				t.Fatalf("stage auto-post: %q, %v", status, err)
+			}
+			if name == "manual reclaimed expired auto-post" {
+				if _, _, err := db.ClaimServiceAutoPostDraft(id, draft.ID); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := db.sql.Exec(`UPDATE drafts SET posting_at = ? WHERE id = ?`, time.Now().Add(-6*time.Minute).UnixMilli(), draft.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, token, err := db.ClaimDraft(draft.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := db.ClaimServiceAutoPostDraft(id, draft.ID); !errors.Is(err, ErrDraftBusy) {
+				t.Fatalf("auto-post should not take manual lease: %v", err)
+			}
+			if err := db.RecoverRunningServiceJobs(0); err != nil {
+				t.Fatal(err)
+			}
+			job, err := db.GetJob(id)
+			if err != nil || job.Status != JobStatusError {
+				t.Fatalf("interrupted auto-post job: %#v, %v", job, err)
+			}
+			var posting int
+			var persistedToken sql.NullString
+			if err := db.sql.QueryRow(`SELECT posting, posting_token FROM drafts WHERE id = ?`, draft.ID).Scan(&posting, &persistedToken); err != nil ||
+				posting != 1 || !persistedToken.Valid || persistedToken.String != token {
+				t.Fatalf("manual lease changed: posting=%d tokenMatches=%t err=%v", posting, persistedToken.String == token, err)
+			}
+			if _, _, err := db.ClaimDraft(draft.ID); !errors.Is(err, ErrDraftBusy) {
+				t.Fatalf("another publisher could claim the draft: %v", err)
 			}
 		})
 	}
