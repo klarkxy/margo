@@ -265,13 +265,7 @@ func (m *Model) renderConfigSaveActions(c *ui.Context, dirty bool, savedMsg stri
 		m.Run(m.ReloadConfig)
 	}
 	if dohnaButtonStyled(c, m.Text("cfgSave"), variantPrimary, 18, 8.5, 13).Clicked() {
-		cfg, err := m.cfgForm.toConfig(m.cfgBase)
-		if err != nil {
-			_ = m.record(err)
-		} else {
-			m.cfgDirty = true
-			m.Run(m.prepareConfigSave(cfg, m.cfgRevision))
-		}
+		m.saveForm()
 	}
 }
 
@@ -602,9 +596,8 @@ func (m *Model) reposPage(c *ui.Context) {
 											m.editingRepoPaths[repoKey] = true
 											m.cfgDirty = true
 										}
-										if dohnaButtonSmall(c, m.Text("cfgSave"), variantPrimary).Clicked() && !m.cfgForm.repoNeedsPath(*repo) {
-											delete(m.editingRepoPaths, repoKey)
-											m.autoSaveForm()
+										if dohnaButtonSmall(c, m.Text("cfgSave"), variantPrimary).Clicked() {
+											m.saveRepoPath(*repo)
 										}
 									})
 								}

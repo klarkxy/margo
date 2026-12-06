@@ -275,6 +275,41 @@ func TestConfigRepairSnapshotRequiresExplicitSave(t *testing.T) {
 	}
 }
 
+func TestSaveRepoPathInRecoveryForm(t *testing.T) {
+	ctx := context.Background()
+	cfg := store.DefaultConfig()
+	cfg.Repos = []store.RepoConfig{{Name: "acme/widget", Path: "/old", Watch: true}}
+	f := &configReadClient{
+		snapshot: api.ConfigSnapshot{Config: cfg, Revision: "current"},
+		err:      &api.Error{Status: http.StatusBadRequest, Message: "invalid idle_timeout"},
+	}
+	m := NewModel(f)
+	m.SetWindowVisible(true)
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if ready, _ := m.syncConfigFormUI(); !ready {
+		t.Fatal("recovery snapshot was not available for editing")
+	}
+
+	m.cfgForm.Repos[0].Path = "/new"
+	m.editingRepoPaths["acme/widget"] = true
+	done := make(chan struct{})
+	m.Redraw = func() { close(done) }
+	m.saveRepoPath(m.cfgForm.Repos[0])
+	if m.cfgSaveSeq == 0 {
+		t.Fatal("inline Save Config did not schedule a save")
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for inline Save Config")
+	}
+	if !f.hasCfg || len(f.cfg.Repos) != 1 || f.cfg.Repos[0].Path != "/new" {
+		t.Fatalf("inline Save Config did not write the edited path: %#v", f.cfg.Repos)
+	}
+}
+
 func TestPartialRefreshKeepsLastGoodPanels(t *testing.T) {
 	ctx := context.Background()
 	f := &fakeClient{

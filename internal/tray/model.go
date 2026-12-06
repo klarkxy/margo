@@ -1474,11 +1474,27 @@ func (m *Model) autoSaveForm() {
 	if m.cfgRecovery || m.hasIncompleteWatchedRepo() {
 		return
 	}
+	m.saveForm()
+}
+
+func (m *Model) saveRepoPath(repo store.RepoConfig) {
+	if m.cfgForm.repoNeedsPath(repo) {
+		return
+	}
+	delete(m.editingRepoPaths, strings.ToLower(strings.TrimSpace(repo.Name)))
+	m.cfgDirty = true
+	if !m.hasIncompleteWatchedRepo() {
+		m.saveForm()
+	}
+}
+
+func (m *Model) saveForm() {
 	cfg, err := m.cfgForm.toConfig(m.cfgBase)
 	if err != nil {
 		_ = m.record(err)
 		return
 	}
+	m.cfgDirty = true
 	m.Run(m.prepareConfigSave(cfg, m.cfgRevision))
 }
 
