@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -657,45 +659,187 @@ func (m *Model) reposPage(c *ui.Context) {
 
 // --- STAGE 03: TELEMETRY & DOCTOR HEALTH ---
 
+func hasLegacyUsage(u llm.Usage) bool {
+	return u.Total() > 0 || u.Reasoning > 0
+}
+
+func (m *Model) telemetryFreshnessLine(freshness panelFreshness) (string, bool) {
+	if freshness.err != nil {
+		return m.panelWarning("navTelemetry", freshness), true
+	}
+	if freshness.lastSuccess.IsZero() {
+		return m.Text("uLoadingMetrics"), false
+	}
+	return m.Text("uScopeService") + " · " + fmt.Sprintf(m.Text("uRefreshedAt"), freshness.lastSuccess.Local().Format("2006-01-02 15:04:05")), false
+}
+
+func (m *Model) telemetryUsageGapLine(metrics api.Metrics) string {
+	if metrics.MissingUsageJobs <= 0 {
+		return ""
+	}
+	return fmt.Sprintf(m.Text("uUsageGap"), metrics.FinishedUsageJobs, metrics.FinishedUsageJobs+metrics.MissingUsageJobs, metrics.MissingUsageJobs)
+}
+
+func (m *Model) telemetryTokensKPI(metrics api.Metrics, loaded bool) (string, string) {
+	if metrics.UsageJobs == 0 {
+		if metrics.MissingUsageJobs > 0 {
+			return "--", fmt.Sprintf(m.Text("uUsageMissOnly"), metrics.MissingUsageJobs)
+		}
+		if hasLegacyUsage(metrics.Usage) {
+			inTok := metrics.Usage.UncachedInput + metrics.Usage.CacheRead + metrics.Usage.CacheWrite
+			return formatTokens(metrics.Usage.Total()), fmt.Sprintf("IN %s / OUT %s", formatTokens(inTok), formatTokens(metrics.Usage.Output))
+		}
+		if !loaded {
+			return "--", m.Text("uLoadingMetrics")
+		}
+		return "--", m.Text("uNoUsage")
+	}
+	totalTok := metrics.Usage.Total()
+	inTok := metrics.Usage.UncachedInput + metrics.Usage.CacheRead + metrics.Usage.CacheWrite
+	base := fmt.Sprintf("IN %s / OUT %s", formatTokens(inTok), formatTokens(metrics.Usage.Output))
+	if metrics.MissingUsageJobs > 0 {
+		cov := fmt.Sprintf(m.Text("uUsageCovGap"), metrics.FinishedUsageJobs, metrics.FinishedUsageJobs+metrics.MissingUsageJobs, metrics.MissingUsageJobs)
+		return formatTokens(totalTok), base + " · " + cov
+	}
+	return formatTokens(totalTok), base + " · " + fmt.Sprintf(m.Text("uUsageCov"), metrics.UsageJobs)
+}
+
+func (m *Model) telemetryCacheKPI(metrics api.Metrics, loaded bool) (string, string) {
+	if metrics.UsageJobs == 0 && !(metrics.MissingUsageJobs == 0 && hasLegacyUsage(metrics.Usage)) {
+		if !loaded {
+			return "--", m.Text("uLoadingMetrics")
+		}
+		return "--", m.Text("uNoUsage")
+	}
+	return formatPercent(metrics.CacheHitRate), formatTokens(metrics.Usage.CacheRead)
+}
+
+func telemetryModelUsage(mm api.ModelMetrics) (tokens, cache string) {
+	if mm.UsageRuns == 0 && !hasLegacyUsage(mm.Usage) {
+		return "--", "--"
+	}
+	return formatTokens(mm.Usage.Total()), formatPercent(mm.CacheHitRate)
+}
+
+func telemetryRepoUsage(rm api.RepoMetrics) string {
+	if rm.UsageRuns == 0 && !hasLegacyUsage(rm.Usage) {
+		return "--"
+	}
+	return formatTokens(rm.Usage.Total())
+}
+
+func (m *Model) telemetrySpeedKPI(metrics api.Metrics) (string, string) {
+	val := "--"
+	if metrics.AvgTokSec > 0 {
+		val = fmt.Sprintf("%.1f tok/s", metrics.AvgTokSec)
+	}
+	return val, fmt.Sprintf("%s %s", m.Text("uAvgDur"), formatDurationSec(metrics.AvgDurationSec))
+}
+
+func (m *Model) telemetrySuccessKPI(metrics api.Metrics) (string, string) {
+	finished := metrics.DoneJobs + metrics.ErrorJobs
+	val := "--"
+	if finished > 0 {
+		rate := metrics.SuccessRate
+		if rate == 0 && metrics.DoneJobs > 0 {
+			rate = float64(metrics.DoneJobs) / float64(finished)
+		}
+		val = formatPercent(rate)
+	}
+	parts := []string{
+		fmt.Sprintf("%d/%d", metrics.DoneJobs, finished),
+		fmt.Sprintf("ERR %d", metrics.ErrorJobs),
+	}
+	if metrics.RunningJobs > 0 {
+		parts = append(parts, fmt.Sprintf("RUN %d", metrics.RunningJobs))
+	}
+	if metrics.QueuedJobs > 0 {
+		parts = append(parts, fmt.Sprintf("Q %d", metrics.QueuedJobs))
+	}
+	if metrics.CanceledJobs > 0 {
+		parts = append(parts, fmt.Sprintf("CXL %d", metrics.CanceledJobs))
+	}
+	if metrics.DiscardedJobs > 0 {
+		parts = append(parts, fmt.Sprintf("DISC %d", metrics.DiscardedJobs))
+	}
+	return val, strings.Join(parts, " · ")
+}
+
+func (m *Model) doctorRowMeta(dr store.DoctorResult) (proto, checkedAt, errSummary string) {
+	proto = orDefault(dr.Protocol, "--")
+	if dr.CheckedAt.IsZero() {
+		checkedAt = m.Text("ovDoctorNoTime")
+	} else {
+		checkedAt = fmt.Sprintf(m.Text("ovDoctorAt"), dr.CheckedAt.Local().Format("2006-01-02 15:04:05"))
+	}
+	if strings.TrimSpace(dr.Error) != "" {
+		errSummary = firstLine(llm.SanitizeErrorText(dr.Error))
+	}
+	return proto, checkedAt, errSummary
+}
+
 func (m *Model) telemetryPage(c *ui.Context) {
 	pal := dohnaPal(c)
-	_, metrics := m.ConfigAndMetrics()
+	metrics, freshness := m.metricsSnapshot()
+	loaded := !freshness.lastSuccess.IsZero()
+	freshLine, stale := m.telemetryFreshnessLine(freshness)
+	usageGapLine := m.telemetryUsageGapLine(metrics)
+	tokVal, tokSub := m.telemetryTokensKPI(metrics, loaded)
+	cacheVal, cacheSub := m.telemetryCacheKPI(metrics, loaded)
+	speedVal, speedSub := m.telemetrySpeedKPI(metrics)
+	successVal, successSub := m.telemetrySuccessKPI(metrics)
 	totalTok := metrics.Usage.Total()
-	speedText := "--"
-	if metrics.AvgTokSec > 0 {
-		speedText = fmt.Sprintf("%.1f tok/s", metrics.AvgTokSec)
-	}
 
 	ui.Scroll(c).Fill().Grow(1).Background(pal.Canvas).Children(func() {
 		ui.Column(c).Key("page:telemetry").Padding(20, 24, 28, 24).Gap(18).Transition(dohnaPanelTransition).Children(func() {
 			dohnaPageHero(c, "03 // "+m.Text("navTelemetry"), m.Text("cfgTeleTitle"), "METRICS", nil)
 
+			bannerAccent := dohnaCyan
+			bannerColor := pal.Muted
+			if stale {
+				bannerAccent = dohnaCoral
+				bannerColor = dohnaCoral
+			}
+			ui.Column(c).
+				FillWidth().
+				Padding(10, 14, 10, 14).
+				Gap(4).
+				Draw(func(p *ui.Painter, r ui.Rect) {
+					drawChamferSurface(p, r, 10, pal.Surface, pal.Border, bannerAccent, accentLeft, 3, false, false, ui.Transparent)
+				}).
+				Children(func() {
+					ui.Text(c, freshLine).FontSize(11.5).Bold().TextColor(bannerColor).MaxLines(2).Ellipsis("...")
+					if usageGapLine != "" {
+						ui.Text(c, usageGapLine).FontSize(11).Bold().TextColor(dohnaYellow).MaxLines(2).Ellipsis("...")
+					}
+				})
+
 			ui.Row(c).FillWidth().Gap(14).Wrap().Children(func() {
 				dohnaKPICard(c,
 					m.Text("uTotalTokens"),
-					formatTokens(totalTok),
-					fmt.Sprintf("IN %s / OUT %s", formatTokens(metrics.Usage.UncachedInput+metrics.Usage.CacheRead+metrics.Usage.CacheWrite), formatTokens(metrics.Usage.Output)),
+					tokVal,
+					tokSub,
 					dohnaMagenta,
 					nil,
 				)
 				dohnaKPICard(c,
 					m.Text("uCacheRate"),
-					formatPercent(metrics.CacheHitRate),
-					formatTokens(metrics.Usage.CacheRead),
+					cacheVal,
+					cacheSub,
 					dohnaCyan,
 					nil,
 				)
 				dohnaKPICard(c,
 					m.Text("uAvgSpeed"),
-					speedText,
-					fmt.Sprintf("%s %s", m.Text("uAvgDur"), formatDurationSec(metrics.AvgDurationSec)),
+					speedVal,
+					speedSub,
 					dohnaYellow,
 					nil,
 				)
 				dohnaKPICard(c,
 					m.Text("uSuccessRate"),
-					fmt.Sprintf("%d / %d", metrics.DoneJobs, metrics.TotalJobs),
-					fmt.Sprintf("ERR %d", metrics.ErrorJobs),
+					successVal,
+					successSub,
 					dohnaLime,
 					nil,
 				)
@@ -743,15 +887,17 @@ func (m *Model) telemetryPage(c *ui.Context) {
 						drawChamferSurface(p, r, 16, pal.Surface, pal.Border, dohnaLime, accentTop, 4, true, true, pal.StripeA)
 					}).
 					Children(func() {
-						ui.Text(c, "DOCTOR // HEALTH").FontSize(10.5).Bold().LetterSpacing(0.8).TextColor(dohnaCyan)
+						ui.Text(c, "DOCTOR // PROBE HISTORY").FontSize(10.5).Bold().LetterSpacing(0.8).TextColor(dohnaCyan)
 						ui.Text(c, m.Text("ovDoctorHealth")).FontSize(17).Bold().TextColor(pal.Text)
+						ui.Text(c, m.Text("ovDoctorHint")).FontSize(11).TextColor(pal.Dim)
 
 						if metrics.DoctorError != "" {
-							ui.Text(c, firstLine(metrics.DoctorError)).FontSize(12).Bold().TextColor(dohnaCoral)
+							ui.Text(c, firstLine(llm.SanitizeErrorText(metrics.DoctorError))).FontSize(12).Bold().TextColor(dohnaCoral)
 						} else if len(metrics.Doctor) == 0 {
 							ui.Text(c, m.Text("ovNoDoctor")).FontSize(12.5).Bold().TextColor(pal.Dim)
 						} else {
 							for _, dr := range metrics.Doctor {
+								proto, checkedAt, errSummary := m.doctorRowMeta(dr)
 								ui.Column(c).
 									FillWidth().
 									Padding(10).
@@ -763,11 +909,18 @@ func (m *Model) telemetryPage(c *ui.Context) {
 											ui.Text(c, dr.Model).FontSize(12.5).Bold().TextColor(pal.Text).Grow(1)
 											ui.Text(c, dr.Provider).FontSize(10.5).Bold().TextColor(pal.Muted)
 										})
+										ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
+											dohnaCodePill(c, proto)
+											ui.Text(c, checkedAt).FontSize(10.5).TextColor(pal.Dim)
+										})
 										ui.Row(c).Gap(6).Wrap().Children(func() {
 											doctorPill(c, "SYS", dr.SystemOK)
 											doctorPill(c, "TOOLS", dr.ToolsOK)
 											doctorPill(c, "CACHE", dr.CacheOK)
 										})
+										if errSummary != "" {
+											ui.Text(c, errSummary).FontSize(11).TextColor(dohnaCoral).MaxLines(2).Ellipsis("...")
+										}
 									})
 							}
 						}
@@ -775,7 +928,11 @@ func (m *Model) telemetryPage(c *ui.Context) {
 
 				ui.Column(c).Grow(1).MinWidth(340).Gap(16).Children(func() {
 					if metrics.TotalJobs == 0 {
-						m.sidebarEmpty(c, m.Text("uNoMetrics"))
+						emptyMsg := m.Text("uNoMetrics")
+						if !loaded && freshness.err == nil {
+							emptyMsg = m.Text("uLoadingMetrics")
+						}
+						m.sidebarEmpty(c, emptyMsg)
 						return
 					}
 
@@ -788,18 +945,27 @@ func (m *Model) telemetryPage(c *ui.Context) {
 							if rm.Status == store.JobStatusError {
 								tokColor = dohnaCoral
 							}
+							hasRunUsage := rm.HasUsage || hasLegacyUsage(rm.Usage) || rm.OutputTokSec > 0
+							tokTooltip := fmt.Sprintf("%s#%d (%s)\nTokens: -- (%s)", rm.Repo, rm.Number, rm.Model, m.Text("uUsageMiss"))
+							if hasRunUsage {
+								tokTooltip = fmt.Sprintf("%s#%d (%s)\nTokens: %s | Cache: %s", rm.Repo, rm.Number, rm.Model, formatTokens(rm.Usage.Total()), formatPercent(rm.CacheHitRate))
+							}
 							tokBars = append(tokBars, dohnaBarItem{
 								Key:     fmt.Sprintf("tok:%d", rm.JobID),
 								Label:   lbl,
 								Value:   float64(rm.Usage.Total()),
-								Tooltip: fmt.Sprintf("%s#%d (%s)\nTokens: %s | Cache: %s", rm.Repo, rm.Number, rm.Model, formatTokens(rm.Usage.Total()), formatPercent(rm.CacheHitRate)),
+								Tooltip: tokTooltip,
 								Color:   tokColor,
 							})
+							durTooltip := fmt.Sprintf("%s#%d\nDuration: %s | E2E: --", rm.Repo, rm.Number, formatDurationSec(rm.DurationSec))
+							if hasRunUsage && rm.OutputTokSec > 0 {
+								durTooltip = fmt.Sprintf("%s#%d\nDuration: %s | E2E: %.1f tok/s", rm.Repo, rm.Number, formatDurationSec(rm.DurationSec), rm.OutputTokSec)
+							}
 							durBars = append(durBars, dohnaBarItem{
 								Key:     fmt.Sprintf("dur:%d", rm.JobID),
 								Label:   lbl,
 								Value:   rm.DurationSec,
-								Tooltip: fmt.Sprintf("%s#%d\nDuration: %s | Speed: %.1f tok/s", rm.Repo, rm.Number, formatDurationSec(rm.DurationSec), rm.OutputTokSec),
+								Tooltip: durTooltip,
 								Color:   dohnaCyan,
 							})
 						}
@@ -828,12 +994,13 @@ func (m *Model) telemetryPage(c *ui.Context) {
 							Children(func() {
 								ui.Text(c, m.Text("uByModel")).FontSize(12).Bold().TextColor(pal.Muted)
 								for _, mm := range metrics.ByModel {
+									tokText, cacheText := telemetryModelUsage(mm)
 									ui.Row(c).FillWidth().Padding(8).Background(pal.CanvasDim).Gap(8).AlignItems(ui.Center).Children(func() {
 										dohnaCodePill(c, mm.Model)
 										ui.Text(c, fmt.Sprintf("%d %s", mm.Runs, m.Text("uRuns"))).FontSize(11).Bold().TextColor(pal.Dim)
 										ui.Spacer(c)
-										ui.Text(c, formatTokens(mm.Usage.Total())).FontSize(12).Bold().TextColor(pal.Text)
-										dohnaSticker(c, formatPercent(mm.CacheHitRate), dohnaLime, dohnaInk, 0)
+										ui.Text(c, tokText).FontSize(12).Bold().TextColor(pal.Text)
+										dohnaSticker(c, cacheText, dohnaLime, dohnaInk, 0)
 									})
 								}
 							})
@@ -853,7 +1020,7 @@ func (m *Model) telemetryPage(c *ui.Context) {
 										dohnaCodePill(c, rm.Repo)
 										ui.Text(c, fmt.Sprintf("%d %s", rm.Runs, m.Text("uRuns"))).FontSize(11).Bold().TextColor(pal.Dim)
 										ui.Spacer(c)
-										ui.Text(c, formatTokens(rm.Usage.Total())).FontSize(12).Bold().TextColor(pal.Text)
+										ui.Text(c, telemetryRepoUsage(rm)).FontSize(12).Bold().TextColor(pal.Text)
 										ui.Text(c, formatDurationSec(rm.AvgDuration)).FontSize(11).Bold().TextColor(pal.Muted)
 									})
 								}

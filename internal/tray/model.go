@@ -1215,6 +1215,18 @@ func (m *Model) ConfigAndMetrics() (api.ConfigSnapshot, api.Metrics) {
 	return m.configSnap, m.metrics
 }
 
+func (m *Model) metricsLoadState() panelFreshness {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.refresh.metrics.withConnectionError(m.lastErr)
+}
+
+func (m *Model) metricsSnapshot() (api.Metrics, panelFreshness) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.metrics, m.refresh.metrics.withConnectionError(m.lastErr)
+}
+
 func (m *Model) configLoadError() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()

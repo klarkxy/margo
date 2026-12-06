@@ -146,7 +146,9 @@ func doctorChecks(ctx context.Context, provider Provider, model, protocol string
 			problems = append(problems, "cache check: second request reported no cache read")
 		}
 	}
-	result.Error = strings.Join(problems, "; ")
+	if len(problems) > 0 {
+		result.Error = SanitizeErrorText(strings.Join(problems, "; "))
+	}
 	return result
 }
 
