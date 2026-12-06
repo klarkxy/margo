@@ -850,6 +850,34 @@ func TestWorkerAutoPostsRecoveredOwnerWatchJobWhilePollingPaused(t *testing.T) {
 	}
 }
 
+func TestWorkerAutoPostReportsConfigReloadFailure(t *testing.T) {
+	f, jobID, draft, _ := setupAutoPostWorkerTest(t, store.JobKindWatch, true, []finding.Finding{autoPostTestFinding()})
+	loadConfig := f.svc.loadConfig
+	loads := 0
+	f.svc.loadConfig = func() (store.Config, error) {
+		loads++
+		if loads > 1 {
+			return store.Config{}, errors.New("invalid config JSON")
+		}
+		return loadConfig()
+	}
+	if err := f.svc.WorkOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { j, _ := f.db.GetJob(jobID); return j.Status == store.JobStatusDone })
+	job, err := f.db.GetJob(jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.PublishStatus != store.JobPublishFailed || job.PublishError != "load config: invalid config JSON" ||
+		len(job.PublishWarnings) != 1 || !strings.Contains(job.PublishWarnings[0], "margo post "+draft.ID) {
+		t.Fatalf("publication: %+v", job.JobPublication)
+	}
+	if got := f.count.Load(); got != 0 {
+		t.Fatalf("GitHub requests: %d", got)
+	}
+}
+
 func TestWorkerAutoPostFailureLeavesDraftOpenUnclaimedAndLogs(t *testing.T) {
 	f, jobID, draft, logs := setupAutoPostWorkerTest(t, store.JobKindWatch, true, []finding.Finding{autoPostTestFinding()})
 	f.reviewStatus.Store(http.StatusInternalServerError)

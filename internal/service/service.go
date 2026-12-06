@@ -853,7 +853,10 @@ func (s *Service) autoPostDraft(ctx context.Context, job store.Job, draftID stri
 	}
 	cfg, err := s.loadConfig()
 	if err != nil {
-		s.logf("auto-post %s#%d draft %s: load config: %v", job.Repo, job.Number, draftID, err)
+		outcome.PublishStatus = store.JobPublishFailed
+		outcome.PublishError = fmt.Sprintf("load config: %v", err)
+		outcome.PublishWarnings = []string{fmt.Sprintf("After fixing the configuration, post the draft with: margo post %s", draftID)}
+		s.logf("auto-post %s#%d draft %s: %s", job.Repo, job.Number, draftID, outcome.PublishError)
 		return outcome
 	}
 	if !cfg.Watch.AutoPost || !s.configuredWatchRepo(cfg, job.Repo) {
