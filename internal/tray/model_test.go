@@ -228,6 +228,53 @@ func TestRefreshAdoptsConfigRepairSnapshot(t *testing.T) {
 	}
 }
 
+func TestConfigRepairSnapshotRequiresExplicitSave(t *testing.T) {
+	ctx := context.Background()
+	cfg := store.DefaultConfig()
+	cfg.Repos = []store.RepoConfig{{Name: "acme/widget", Path: "/repo", Watch: true}}
+	f := &configReadClient{
+		snapshot: api.ConfigSnapshot{Config: cfg, Revision: "current"},
+		err:      &api.Error{Status: http.StatusBadRequest, Message: "invalid idle_timeout"},
+	}
+	m := NewModel(f)
+	m.SetWindowVisible(true)
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if ready, _ := m.syncConfigFormUI(); !ready {
+		t.Fatal("recovery snapshot was not available for editing")
+	}
+	m.cfgForm.Repos[0].Watch = false
+	m.autoSaveForm()
+	if !m.cfgDirty || m.cfgSaveSeq != 0 {
+		t.Fatal("editing a recovery form should mark it dirty without scheduling a save")
+	}
+
+	// A successful background read cannot replace a dirty form.
+	corrupt := f.snapshot
+	f.snapshot.Revision, f.err = "repaired", nil
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	m.syncConfigFormUI()
+	m.autoSaveForm()
+	if m.cfgRevision != corrupt.Revision || m.cfgSaveSeq != 0 {
+		t.Fatal("the dirty recovery form must still require explicit save")
+	}
+
+	f.snapshot = corrupt
+	edited, err := m.cfgForm.toConfig(m.cfgBase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.prepareConfigSave(edited, m.cfgRevision)(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !f.hasCfg || len(f.cfg.Repos) != 1 || f.cfg.Repos[0].Watch {
+		t.Fatalf("explicit save did not write the edit: %#v", f.cfg.Repos)
+	}
+}
+
 func TestPartialRefreshKeepsLastGoodPanels(t *testing.T) {
 	ctx := context.Background()
 	f := &fakeClient{

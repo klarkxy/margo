@@ -185,6 +185,11 @@ func (s refreshState) offlineLabel(err error) string {
 	}
 }
 
+type pendingConfig struct {
+	api.ConfigSnapshot
+	recovery bool
+}
+
 type Model struct {
 	mu             sync.Mutex
 	refreshMu      sync.Mutex
@@ -205,7 +210,7 @@ type Model struct {
 	cfgFormGen     uint64
 	cfgSaveFormGen uint64
 	cfgSaveTip     string
-	pendingCfg     *api.ConfigSnapshot
+	pendingCfg     *pendingConfig
 	pendingForce   bool
 	pendingSave    bool
 	cfgSavedKey    string
@@ -252,6 +257,7 @@ type Model struct {
 	cfgDirty         bool
 	cfgBase          store.Config
 	cfgRevision      string
+	cfgRecovery      bool
 	cfgForm          configForm
 	editingRepoPaths map[string]bool
 
@@ -464,8 +470,7 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 			m.configSnap = cfgSnap
 			m.configReady = true
 			if !m.pendingForce {
-				snapCopy := cfgSnap
-				m.pendingCfg = &snapCopy
+				m.pendingCfg = &pendingConfig{ConfigSnapshot: cfgSnap, recovery: cfgErr != nil}
 			}
 		}
 	}
@@ -1264,6 +1269,7 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 		hadInit := m.cfgFormInit
 		m.cfgBase = pending.Config
 		m.cfgRevision = pending.Revision
+		m.cfgRecovery = pending.recovery
 		m.cfgForm = newConfigForm(pending.Config)
 		if hadInit && !force {
 			m.cfgForm.NewRepoName = prev.NewRepoName
@@ -1326,8 +1332,7 @@ func (m *Model) saveConfig(ctx context.Context, cfg store.Config, revision strin
 	m.cfgSaveFormGen = formGen
 	m.cfgSaveTip = snap.Revision
 	if seq == m.cfgSaveSeq && formGen == m.cfgFormGen {
-		snapCopy := snap
-		m.pendingCfg = &snapCopy
+		m.pendingCfg = &pendingConfig{ConfigSnapshot: snap}
 		m.pendingForce = true
 		m.pendingSave = true
 		m.cfgSavedKey = "configSaved"
@@ -1352,8 +1357,7 @@ func (m *Model) ReloadConfig(ctx context.Context) error {
 	m.cfgSaveTip = ""
 	m.configSnap = snap
 	m.configReady = true
-	snapCopy := snap
-	m.pendingCfg = &snapCopy
+	m.pendingCfg = &pendingConfig{ConfigSnapshot: snap, recovery: err != nil}
 	m.pendingForce = true
 	m.pendingSave = false
 	m.cfgSavedKey = ""
@@ -1467,7 +1471,7 @@ func (m *Model) hasIncompleteWatchedRepo() bool {
 
 func (m *Model) autoSaveForm() {
 	m.cfgDirty = true
-	if m.hasIncompleteWatchedRepo() {
+	if m.cfgRecovery || m.hasIncompleteWatchedRepo() {
 		return
 	}
 	cfg, err := m.cfgForm.toConfig(m.cfgBase)
