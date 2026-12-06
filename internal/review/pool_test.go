@@ -317,3 +317,71 @@ func TestWorkerPoolOnReleaseReentrantNoStackOverflow(t *testing.T) {
 		t.Fatalf("expected 1 onRelease call, got %d", got)
 	}
 }
+
+func TestWorkerPoolUnconsumedReservationDoesNotFireOnRelease(t *testing.T) {
+	pool := NewWorkerPool(1)
+	var releases atomic.Int32
+	pool.SetOnRelease(func() {
+		releases.Add(1)
+	})
+
+	for range 50 {
+		_, release, ok := pool.TryReserve(context.Background())
+		if !ok {
+			t.Fatal("expected TryReserve to succeed")
+		}
+		if pool.InUse() != 1 {
+			t.Fatalf("InUse = %d, want 1", pool.InUse())
+		}
+		release()
+		// Double-calling release must be a safe no-op.
+		release()
+		if pool.InUse() != 0 {
+			t.Fatalf("InUse = %d, want 0", pool.InUse())
+		}
+	}
+	time.Sleep(25 * time.Millisecond)
+	if got := releases.Load(); got != 0 {
+		t.Fatalf("unconsumed reservations fired onRelease %d times, want 0", got)
+	}
+
+	// Verify FIFO waiter arriving while reservation is held still wakes when reservation is canceled.
+	_, releaseHeld, ok := pool.TryReserve(context.Background())
+	if !ok {
+		t.Fatal("expected TryReserve to succeed")
+	}
+	waiterDone := make(chan error, 1)
+	go func() {
+		waiterDone <- pool.Acquire(context.Background())
+	}()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		pool.mu.Lock()
+		n := len(pool.waiters)
+		pool.mu.Unlock()
+		if n == 1 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	releaseHeld()
+	select {
+	case err := <-waiterDone:
+		if err != nil {
+			t.Fatalf("waiter Acquire failed: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("waiter did not wake when unconsumed reservation was returned")
+	}
+	if got := releases.Load(); got != 0 {
+		t.Fatalf("expected 0 onRelease before real worker Release, got %d", got)
+	}
+	pool.Release()
+	deadline = time.Now().Add(time.Second)
+	for time.Now().Before(deadline) && releases.Load() == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	if got := releases.Load(); got != 1 {
+		t.Fatalf("expected 1 onRelease after real worker Release, got %d", got)
+	}
+}

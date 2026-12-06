@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
@@ -21,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/runner"
@@ -29,12 +31,23 @@ import (
 
 var ErrNotRunning = errors.New("margo serve is not running")
 
+type metricsCacheState struct {
+	mu           sync.Mutex
+	valid        bool
+	jobsVersion  string
+	doctorHash   [32]byte
+	doctorExists bool
+	etag         string
+	metrics      Metrics
+}
+
 type Handler struct {
-	mux    *http.ServeMux
-	token  string
-	addr   string
-	wakeMu sync.RWMutex
-	wakeFn func()
+	mux          *http.ServeMux
+	token        string
+	addr         string
+	wakeMu       sync.RWMutex
+	wakeFn       func()
+	metricsCache metricsCacheState
 }
 
 // SetWake registers a non-blocking callback invoked after API mutations
@@ -61,6 +74,18 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 	_ = json.NewEncoder(w).Encode(value)
 }
 
+func checkETagMatch(w http.ResponseWriter, r *http.Request, etag string) bool {
+	if etag == "" {
+		return false
+	}
+	w.Header().Set("ETag", etag)
+	if r.Header.Get("If-None-Match") == etag {
+		w.WriteHeader(http.StatusNotModified)
+		return true
+	}
+	return false
+}
+
 func writeError(w http.ResponseWriter, err error) {
 	status := 500
 	switch {
@@ -82,23 +107,115 @@ func decode(w http.ResponseWriter, r *http.Request, out any) bool {
 	return true
 }
 
+func readDoctorRaw() ([]byte, bool, store.DoctorState, error) {
+	cache, err := store.CacheDir()
+	if err != nil {
+		return nil, false, store.DoctorState{}, err
+	}
+	path := filepath.Join(cache, "state", "doctor.json")
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, false, store.DoctorState{}, nil
+	}
+	if err != nil {
+		return nil, false, store.DoctorState{}, err
+	}
+	var st store.DoctorState
+	if err := json.Unmarshal(data, &st); err != nil {
+		return data, true, store.DoctorState{}, fmt.Errorf("parse %s: %w", path, err)
+	}
+	return data, true, st, nil
+}
+
+func cloneTimePtr(t *time.Time) *time.Time {
+	if t == nil {
+		return nil
+	}
+	v := *t
+	return &v
+}
+
+func cloneJobs(in []store.Job) []store.Job {
+	if in == nil {
+		return nil
+	}
+	out := make([]store.Job, len(in))
+	for i, j := range in {
+		j.NotBefore = cloneTimePtr(j.NotBefore)
+		j.HeartbeatAt = cloneTimePtr(j.HeartbeatAt)
+		j.StartedAt = cloneTimePtr(j.StartedAt)
+		j.FinishedAt = cloneTimePtr(j.FinishedAt)
+		out[i] = j
+	}
+	return out
+}
+
+func clonePulls(in []store.Pull) []store.Pull {
+	if in == nil {
+		return nil
+	}
+	out := make([]store.Pull, len(in))
+	for i, p := range in {
+		p.HeadSeenAt = cloneTimePtr(p.HeadSeenAt)
+		p.UpdatedAt = cloneTimePtr(p.UpdatedAt)
+		out[i] = p
+	}
+	return out
+}
+
+func cloneDrafts(in []store.Draft) []store.Draft {
+	if in == nil {
+		return nil
+	}
+	out := make([]store.Draft, len(in))
+	for i, d := range in {
+		if d.Findings != nil {
+			findings := make([]finding.Finding, len(d.Findings))
+			for k, f := range d.Findings {
+				if f.Evidence != nil {
+					f.Evidence = append([]finding.Ref(nil), f.Evidence...)
+				}
+				findings[k] = f
+			}
+			d.Findings = findings
+		}
+		if d.Excluded != nil {
+			d.Excluded = append([]store.DraftExcluded(nil), d.Excluded...)
+		}
+		if d.IncompleteDirections != nil {
+			d.IncompleteDirections = append([]string(nil), d.IncompleteDirections...)
+		}
+		if d.Rechecks != nil {
+			d.Rechecks = append([]finding.Recheck(nil), d.Rechecks...)
+		}
+		if d.Posted != nil {
+			posted := *d.Posted
+			if posted.Dropped != nil {
+				posted.Dropped = append([]string(nil), posted.Dropped...)
+			}
+			d.Posted = &posted
+		}
+		out[i] = d
+	}
+	return out
+}
+
+func cloneMetrics(m Metrics) Metrics {
+	out := m
+	out.ByModel = append([]ModelMetrics(nil), m.ByModel...)
+	out.ByRepo = append([]RepoMetrics(nil), m.ByRepo...)
+	out.Recent = append([]RunMetric(nil), m.Recent...)
+	out.Doctor = append([]store.DoctorResult(nil), m.Doctor...)
+	return out
+}
+
 func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)) *Handler {
 	h := &Handler{mux: http.NewServeMux()}
 	h.mux.HandleFunc("GET /api/status", func(w http.ResponseWriter, r *http.Request) {
-		jobs, _ := db.ListJobs(0)
-		counts := map[string]int{}
-		watchHour, watchDay := 0, 0
-		now := time.Now()
-		for _, job := range jobs {
-			counts[job.Status]++
-			if job.Kind == store.JobKindWatch && job.StartedAt != nil {
-				if job.StartedAt.After(now.Add(-time.Hour)) {
-					watchHour++
-				}
-				if job.StartedAt.After(now.Add(-24 * time.Hour)) {
-					watchDay++
-				}
-			}
+		counts, watchHour, watchDay, err := db.JobStatusSummary(time.Now())
+		if err != nil {
+			writeError(w, err)
+			return
 		}
 		settings := store.WatchSettings{PerHour: 3, PerDay: 20}
 		language := "zh"
@@ -120,7 +237,21 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 		writeJSON(w, 200, status)
 	})
 	h.mux.HandleFunc("GET /api/jobs", func(w http.ResponseWriter, r *http.Request) {
-		jobs, err := db.ListJobs(0)
+		limit := 0
+		if rawLimit := r.URL.Query().Get("limit"); rawLimit != "" {
+			parsed, err := strconv.Atoi(rawLimit)
+			if err != nil || parsed < 0 {
+				writeError(w, fmt.Errorf("%w: invalid limit %q", runner.ErrUsage, rawLimit))
+				return
+			}
+			limit = parsed
+		}
+		if ver, ok := db.TableVersion("jobs_version"); ok {
+			if checkETagMatch(w, r, fmt.Sprintf(`"j-%s-%d"`, ver, limit)) {
+				return
+			}
+		}
+		jobs, err := db.ListJobs(limit)
 		if jobs == nil {
 			jobs = []store.Job{}
 		}
@@ -195,15 +326,27 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 		writeJSON(w, 200, map[string]bool{"ok": true})
 	})
 	h.mux.HandleFunc("GET /api/pulls", func(w http.ResponseWriter, r *http.Request) {
-		pulls := []store.Pull{}
-		for _, pull := range db.ListPulls() {
-			if pull.Tracked && pull.State == "open" {
-				pulls = append(pulls, pull)
+		if ver, ok := db.TableVersion("pulls_version"); ok {
+			if checkETagMatch(w, r, fmt.Sprintf(`"p-%s"`, ver)) {
+				return
 			}
+		}
+		pulls, err := db.OpenTrackedPulls()
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		if pulls == nil {
+			pulls = []store.Pull{}
 		}
 		writeJSON(w, 200, map[string]any{"pulls": pulls})
 	})
 	h.mux.HandleFunc("GET /api/drafts", func(w http.ResponseWriter, r *http.Request) {
+		if ver, ok := db.TableVersion("drafts_version"); ok {
+			if checkETagMatch(w, r, fmt.Sprintf(`"d-%s"`, ver)) {
+				return
+			}
+		}
 		drafts, err := db.ListDrafts()
 		if drafts == nil {
 			drafts = []store.Draft{}
@@ -315,13 +458,48 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 		writeJSON(w, 200, ConfigSnapshot{Config: next, Path: path})
 	})
 	h.mux.HandleFunc("GET /api/metrics", func(w http.ResponseWriter, r *http.Request) {
+		jobsVer, verOK := db.TableVersion("jobs_version")
+		docRaw, docExists, doc, docErr := readDoctorRaw()
+		var docHash [32]byte
+		if docExists {
+			docHash = sha256.Sum256(docRaw)
+		}
+		if verOK && docErr == nil {
+			h.metricsCache.mu.Lock()
+			if h.metricsCache.valid && h.metricsCache.jobsVersion == jobsVer && h.metricsCache.doctorExists == docExists && h.metricsCache.doctorHash == docHash {
+				etag := h.metricsCache.etag
+				cached := cloneMetrics(h.metricsCache.metrics)
+				h.metricsCache.mu.Unlock()
+				if checkETagMatch(w, r, etag) {
+					return
+				}
+				writeJSON(w, 200, cached)
+				return
+			}
+			h.metricsCache.mu.Unlock()
+		}
+
 		jobs, err := db.ListJobs(0)
 		if err != nil {
 			writeError(w, err)
 			return
 		}
-		doc, docErr := store.LoadDoctorState()
-		writeJSON(w, 200, buildMetrics(jobs, doc.Results, docErr))
+		computed := buildMetrics(jobs, doc.Results, docErr)
+		if verOK && docErr == nil && computed.RunningJobs == 0 {
+			etag := fmt.Sprintf(`"m-%s-%x"`, jobsVer, docHash[:8])
+			h.metricsCache.mu.Lock()
+			h.metricsCache.valid = true
+			h.metricsCache.jobsVersion = jobsVer
+			h.metricsCache.doctorExists = docExists
+			h.metricsCache.doctorHash = docHash
+			h.metricsCache.etag = etag
+			h.metricsCache.metrics = cloneMetrics(computed)
+			h.metricsCache.mu.Unlock()
+			if checkETagMatch(w, r, etag) {
+				return
+			}
+		}
+		writeJSON(w, 200, computed)
 	})
 	return h
 }
@@ -453,10 +631,26 @@ type Status struct {
 	} `json:"watch"`
 }
 
+type clientCachedEntry struct {
+	etag string
+	data []byte
+}
+
 type Client struct {
-	base  string
-	token string
-	http  *http.Client
+	base    string
+	token   string
+	http    *http.Client
+	cacheMu sync.Mutex
+	etags   map[string]clientCachedEntry
+
+	jobsETag    string
+	jobsSnap    []store.Job
+	pullsETag   string
+	pullsSnap   []store.Pull
+	draftsETag  string
+	draftsSnap  []store.Draft
+	metricsETag string
+	metricsSnap Metrics
 }
 
 func Discover() (*Client, error) {
@@ -476,7 +670,7 @@ func DiscoverIn(stateDir string) (*Client, error) {
 	if err := json.Unmarshal(data, &info); err != nil || info.Addr == "" || info.Token == "" {
 		return nil, fmt.Errorf("%w", ErrNotRunning)
 	}
-	client := &Client{base: "http://" + info.Addr, token: info.Token, http: &http.Client{}}
+	client := &Client{base: "http://" + info.Addr, token: info.Token, http: &http.Client{}, etags: map[string]clientCachedEntry{}}
 	probe, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	if _, err := client.Status(probe); err != nil {
@@ -485,28 +679,34 @@ func DiscoverIn(stateDir string) (*Client, error) {
 	return client, nil
 }
 
-func (c *Client) do(ctx context.Context, method, path string, body, out any) error {
+func (c *Client) doRaw(ctx context.Context, method, path string, body any, prevETag string) ([]byte, string, bool, error) {
 	var reader io.Reader
 	if body != nil {
 		data, err := json.Marshal(body)
 		if err != nil {
-			return err
+			return nil, "", false, err
 		}
 		reader = bytes.NewReader(data)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, c.base+path, reader)
 	if err != nil {
-		return err
+		return nil, "", false, err
 	}
 	req.Header.Set("Authorization", "Bearer "+c.token)
+	if method == "GET" && prevETag != "" {
+		req.Header.Set("If-None-Match", prevETag)
+	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return err
+		return nil, "", false, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotModified && prevETag != "" {
+		return nil, prevETag, true, nil
+	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
-		return err
+		return nil, "", false, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		var failure struct {
@@ -516,7 +716,35 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any) err
 		if failure.Error == "" {
 			failure.Error = http.StatusText(resp.StatusCode)
 		}
-		return &Error{Status: resp.StatusCode, Message: failure.Error}
+		return nil, "", false, &Error{Status: resp.StatusCode, Message: failure.Error}
+	}
+	return data, resp.Header.Get("ETag"), false, nil
+}
+
+func (c *Client) do(ctx context.Context, method, path string, body, out any) error {
+	var prevETag string
+	var prevData []byte
+	if method == "GET" {
+		c.cacheMu.Lock()
+		if entry, ok := c.etags[path]; ok {
+			prevETag = entry.etag
+			prevData = entry.data
+		}
+		c.cacheMu.Unlock()
+	}
+	data, etag, notModified, err := c.doRaw(ctx, method, path, body, prevETag)
+	if err != nil {
+		return err
+	}
+	if notModified {
+		data = prevData
+	} else if method == "GET" && etag != "" {
+		c.cacheMu.Lock()
+		if c.etags == nil {
+			c.etags = map[string]clientCachedEntry{}
+		}
+		c.etags[path] = clientCachedEntry{etag: etag, data: data}
+		c.cacheMu.Unlock()
 	}
 	if out != nil {
 		return json.Unmarshal(data, out)
@@ -538,10 +766,32 @@ func (c *Client) EnqueueJob(ctx context.Context, pr, model, effort, plan, timeou
 }
 
 func (c *Client) Jobs(ctx context.Context) ([]store.Job, error) {
+	c.cacheMu.Lock()
+	prevETag := c.jobsETag
+	c.cacheMu.Unlock()
+	data, etag, notModified, err := c.doRaw(ctx, "GET", "/api/jobs", nil, prevETag)
+	if err != nil {
+		return nil, err
+	}
+	if notModified {
+		c.cacheMu.Lock()
+		snap := cloneJobs(c.jobsSnap)
+		c.cacheMu.Unlock()
+		return snap, nil
+	}
 	var out struct {
 		Jobs []store.Job `json:"jobs"`
 	}
-	return out.Jobs, c.do(ctx, "GET", "/api/jobs", nil, &out)
+	if err := json.Unmarshal(data, &out); err != nil {
+		return nil, err
+	}
+	if etag != "" {
+		c.cacheMu.Lock()
+		c.jobsETag = etag
+		c.jobsSnap = cloneJobs(out.Jobs)
+		c.cacheMu.Unlock()
+	}
+	return out.Jobs, nil
 }
 
 func (c *Client) Job(ctx context.Context, id int64) (store.Job, error) {
@@ -560,17 +810,61 @@ func (c *Client) DiscardJob(ctx context.Context, id int64) error {
 }
 
 func (c *Client) Pulls(ctx context.Context) ([]store.Pull, error) {
+	c.cacheMu.Lock()
+	prevETag := c.pullsETag
+	c.cacheMu.Unlock()
+	data, etag, notModified, err := c.doRaw(ctx, "GET", "/api/pulls", nil, prevETag)
+	if err != nil {
+		return nil, err
+	}
+	if notModified {
+		c.cacheMu.Lock()
+		snap := clonePulls(c.pullsSnap)
+		c.cacheMu.Unlock()
+		return snap, nil
+	}
 	var out struct {
 		Pulls []store.Pull `json:"pulls"`
 	}
-	return out.Pulls, c.do(ctx, "GET", "/api/pulls", nil, &out)
+	if err := json.Unmarshal(data, &out); err != nil {
+		return nil, err
+	}
+	if etag != "" {
+		c.cacheMu.Lock()
+		c.pullsETag = etag
+		c.pullsSnap = clonePulls(out.Pulls)
+		c.cacheMu.Unlock()
+	}
+	return out.Pulls, nil
 }
 
 func (c *Client) Drafts(ctx context.Context) ([]store.Draft, error) {
+	c.cacheMu.Lock()
+	prevETag := c.draftsETag
+	c.cacheMu.Unlock()
+	data, etag, notModified, err := c.doRaw(ctx, "GET", "/api/drafts", nil, prevETag)
+	if err != nil {
+		return nil, err
+	}
+	if notModified {
+		c.cacheMu.Lock()
+		snap := cloneDrafts(c.draftsSnap)
+		c.cacheMu.Unlock()
+		return snap, nil
+	}
 	var out struct {
 		Drafts []store.Draft `json:"drafts"`
 	}
-	return out.Drafts, c.do(ctx, "GET", "/api/drafts", nil, &out)
+	if err := json.Unmarshal(data, &out); err != nil {
+		return nil, err
+	}
+	if etag != "" {
+		c.cacheMu.Lock()
+		c.draftsETag = etag
+		c.draftsSnap = cloneDrafts(out.Drafts)
+		c.cacheMu.Unlock()
+	}
+	return out.Drafts, nil
 }
 
 func (c *Client) Draft(ctx context.Context, id string) (store.Draft, string, error) {
@@ -672,8 +966,30 @@ func (c *Client) SaveConfig(ctx context.Context, cfg store.Config) (ConfigSnapsh
 }
 
 func (c *Client) Metrics(ctx context.Context) (Metrics, error) {
+	c.cacheMu.Lock()
+	prevETag := c.metricsETag
+	c.cacheMu.Unlock()
+	data, etag, notModified, err := c.doRaw(ctx, "GET", "/api/metrics", nil, prevETag)
+	if err != nil {
+		return Metrics{}, err
+	}
+	if notModified {
+		c.cacheMu.Lock()
+		snap := cloneMetrics(c.metricsSnap)
+		c.cacheMu.Unlock()
+		return snap, nil
+	}
 	var out Metrics
-	return out, c.do(ctx, "GET", "/api/metrics", nil, &out)
+	if err := json.Unmarshal(data, &out); err != nil {
+		return Metrics{}, err
+	}
+	if etag != "" {
+		c.cacheMu.Lock()
+		c.metricsETag = etag
+		c.metricsSnap = cloneMetrics(out)
+		c.cacheMu.Unlock()
+	}
+	return out, nil
 }
 
 func validateConfig(cfg store.Config) error {

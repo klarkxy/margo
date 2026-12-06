@@ -162,23 +162,41 @@ func (s *Service) Tick(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
+	cfg, settings, err := s.settings()
+	s.tickWithSettings(ctx, cfg, settings, err)
+}
+
+func (s *Service) tickWithSettings(ctx context.Context, cfg store.Config, settings store.WatchSettings, settingsErr error) {
+	if ctx.Err() != nil {
+		return
+	}
 	interval := 2 * time.Minute
-	if _, settings, err := s.settings(); err != nil {
-		s.logOnce("settings", err)
+	if settingsErr != nil {
+		s.logOnce("settings", settingsErr)
 	} else {
 		interval = settings.Interval
 	}
 	if s.pollDue(interval) && s.beginPoll() {
 		s.wg.Add(1)
-		go func() {
+		go func(pollCfg store.Config, pollSettings store.WatchSettings, hasCfg bool) {
 			defer s.wg.Done()
 			defer s.endPoll()
-			if err := s.PollOnce(ctx); err != nil {
+			var err error
+			if hasCfg {
+				err = s.pollOnceWithSettings(ctx, pollCfg, pollSettings)
+			} else {
+				err = s.PollOnce(ctx)
+			}
+			if err != nil {
 				s.logOnce("poll", err)
 			}
-		}()
+		}(cfg, settings, settingsErr == nil)
 	}
-	if err := s.WorkOnce(ctx); err != nil {
+	if settingsErr != nil {
+		s.logOnce("worker", settingsErr)
+		return
+	}
+	if err := s.workOnceWithSettings(ctx, cfg, settings); err != nil {
 		s.logOnce("worker", err)
 	}
 }
@@ -187,7 +205,8 @@ func (s *Service) Run(ctx context.Context) error {
 	if err := s.db.RecoverRunningServiceJobs(); err != nil {
 		s.logf("recover running jobs: %v", err)
 	}
-	if cfg, settings, err := s.settings(); err != nil {
+	cfg, settings, err := s.settings()
+	if err != nil {
 		s.logOnce("settings", err)
 	} else {
 		s.cleanupLogs(settings.KeepDays)
@@ -197,7 +216,7 @@ func (s *Service) Run(ctx context.Context) error {
 			}
 		}
 	}
-	s.Tick(ctx)
+	s.tickWithSettings(ctx, cfg, settings, err)
 	ticker := time.NewTicker(s.workerTick)
 	defer ticker.Stop()
 	for {
@@ -531,6 +550,10 @@ func (s *Service) PollOnce(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	return s.pollOnceWithSettings(ctx, cfg, settings)
+}
+
+func (s *Service) pollOnceWithSettings(ctx context.Context, cfg store.Config, settings store.WatchSettings) error {
 	if s.db.Paused() {
 		return nil
 	}
@@ -616,13 +639,6 @@ func (s *Service) reconcileVanishedRepos(ctx context.Context, repos []store.Repo
 		watched[key] = true
 		byName[key] = repoCfg
 	}
-	// An owner listed in watch.owners whose discovery has never succeeded
-	// (typically right after a restart while the network is still down) is
-	// unknown territory: its repos might still exist, so their pulls must not
-	// be closed. The same applies to owners whose listing is inherently
-	// partial - another user's private repositories never appear in it, so
-	// absence from the list does not mean a repository vanished. Owners not
-	// configured at all are always known.
 	knownOwner := map[string]bool{}
 	configuredOwners := map[string]bool{}
 	for _, owner := range watchedOwners(cfg) {
@@ -636,7 +652,7 @@ func (s *Service) reconcileVanishedRepos(ctx context.Context, repos []store.Repo
 	}
 	s.mu.Unlock()
 	vanished := map[string]bool{}
-	for _, pull := range s.db.ListPulls() {
+	for _, pull := range s.db.AllOpenPulls() {
 		if pull.State != "open" || watched[strings.ToLower(pull.Repo)] {
 			continue
 		}
@@ -693,11 +709,11 @@ func (s *Service) cleanupLogs(keepDays int) {
 	if err != nil || keepDays <= 0 {
 		return
 	}
-	cutoff := s.now().Add(-time.Duration(keepDays) * 24 * time.Hour)
 	entries, err := os.ReadDir(filepath.Join(cache, "logs"))
-	if err != nil {
+	if err != nil || len(entries) == 0 {
 		return
 	}
+	cutoff := s.now().Add(-time.Duration(keepDays) * 24 * time.Hour)
 	for _, entry := range entries {
 		if !entry.IsDir() {
 			continue
@@ -742,6 +758,13 @@ func (s *Service) WorkOnce(ctx context.Context) error {
 	cfg, settings, err := s.settings()
 	if err != nil {
 		return err
+	}
+	return s.workOnceWithSettings(ctx, cfg, settings)
+}
+
+func (s *Service) workOnceWithSettings(ctx context.Context, cfg store.Config, settings store.WatchSettings) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
 	workerLimit := effectiveWorkerLimit(cfg)
 	s.pool.Resize(workerLimit)
@@ -895,7 +918,6 @@ func (s *Service) startJob(parent, jobParent context.Context, releaseSlot func()
 			_ = s.db.FinishJob(job.ID, store.JobStatusCanceled, err.Error())
 			if job.Kind == store.JobKindQueued {
 				_, _, _ = s.db.EnqueueRestartJob(store.JobKindQueued, job.Repo, job.Number, "", job.Request, nil)
-				wakeAfterExit = true
 			} else if job.Kind == store.JobKindWatch {
 				if pull, perr := s.db.GetPull(job.Repo, job.Number); perr == nil && pull.State == "open" && pull.Eligible && pull.HeadSHA != "" {
 					var notBefore *time.Time
@@ -904,14 +926,18 @@ func (s *Service) startJob(parent, jobParent context.Context, releaseSlot func()
 						notBefore = &nb
 					}
 					_, _, _ = s.db.EnqueueRestartJob(store.JobKindWatch, job.Repo, job.Number, pull.HeadSHA, "", notBefore)
-					wakeAfterExit = true
 				}
+			}
+			if parent.Err() == nil {
+				wakeAfterExit = true
 			}
 			return
 		}
 		if cancelReason == store.CancelStop {
 			_ = s.db.FinishJob(job.ID, store.JobStatusCanceled, err.Error())
-			wakeAfterExit = true
+			if parent.Err() == nil {
+				wakeAfterExit = true
+			}
 			return
 		}
 		if errors.Is(err, context.Canceled) && parent.Err() != nil {

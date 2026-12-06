@@ -15,7 +15,7 @@ import (
 	sqlite3 "modernc.org/sqlite/lib"
 )
 
-const SchemaVersion = 5
+const SchemaVersion = 6
 
 var ErrSchemaTooNew = errors.New("database schema is too new")
 
@@ -88,6 +88,7 @@ var migrations = []func(*sql.Tx) error{
 	migrateV3,
 	migrateV4,
 	migrateV5,
+	migrateV6,
 }
 
 func schemaVersionTx(tx *sql.Tx) (int, error) {
@@ -282,6 +283,53 @@ func migrateV5(tx *sql.Tx) error {
 	statements := []string{
 		`CREATE INDEX IF NOT EXISTS drafts_lookup_status ON drafts(owner, repo, number, status, created_at DESC)`,
 		`CREATE INDEX IF NOT EXISTS jobs_repo_number_head_status ON jobs(repo, number, head_sha, status)`,
+	}
+	for _, stmt := range statements {
+		if _, err := tx.Exec(stmt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func migrateV6(tx *sql.Tx) error {
+	statements := []string{
+		`CREATE INDEX IF NOT EXISTS jobs_status_kind_not_before_id ON jobs(status, kind, not_before, id)`,
+		`CREATE INDEX IF NOT EXISTS jobs_kind_started_at ON jobs(kind, started_at) WHERE started_at IS NOT NULL`,
+		`CREATE INDEX IF NOT EXISTS jobs_direct_running_heartbeat ON jobs(status, kind, heartbeat_at) WHERE kind = 'direct' AND status = 'running'`,
+		`CREATE INDEX IF NOT EXISTS pulls_tracked_state_repo_number ON pulls(tracked, state, repo, number)`,
+		`CREATE INDEX IF NOT EXISTS pulls_state_repo_number ON pulls(state, repo, number)`,
+		`CREATE INDEX IF NOT EXISTS drafts_created_at_id ON drafts(created_at DESC, id ASC)`,
+		`INSERT OR IGNORE INTO service_state(key, value) VALUES ('jobs_version', '1')`,
+		`INSERT OR IGNORE INTO service_state(key, value) VALUES ('pulls_version', '1')`,
+		`INSERT OR IGNORE INTO service_state(key, value) VALUES ('drafts_version', '1')`,
+		`CREATE TRIGGER IF NOT EXISTS jobs_version_ai AFTER INSERT ON jobs BEGIN
+			UPDATE service_state SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key = 'jobs_version';
+		END`,
+		`CREATE TRIGGER IF NOT EXISTS jobs_version_au AFTER UPDATE ON jobs BEGIN
+			UPDATE service_state SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key = 'jobs_version';
+		END`,
+		`CREATE TRIGGER IF NOT EXISTS jobs_version_ad AFTER DELETE ON jobs BEGIN
+			UPDATE service_state SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key = 'jobs_version';
+		END`,
+		`CREATE TRIGGER IF NOT EXISTS pulls_version_ai AFTER INSERT ON pulls BEGIN
+			UPDATE service_state SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key = 'pulls_version';
+		END`,
+		`CREATE TRIGGER IF NOT EXISTS pulls_version_au AFTER UPDATE ON pulls BEGIN
+			UPDATE service_state SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key = 'pulls_version';
+		END`,
+		`CREATE TRIGGER IF NOT EXISTS pulls_version_ad AFTER DELETE ON pulls BEGIN
+			UPDATE service_state SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key = 'pulls_version';
+		END`,
+		`CREATE TRIGGER IF NOT EXISTS drafts_version_ai AFTER INSERT ON drafts BEGIN
+			UPDATE service_state SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key = 'drafts_version';
+		END`,
+		`CREATE TRIGGER IF NOT EXISTS drafts_version_au AFTER UPDATE ON drafts BEGIN
+			UPDATE service_state SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key = 'drafts_version';
+		END`,
+		`CREATE TRIGGER IF NOT EXISTS drafts_version_ad AFTER DELETE ON drafts BEGIN
+			UPDATE service_state SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key = 'drafts_version';
+		END`,
 	}
 	for _, stmt := range statements {
 		if _, err := tx.Exec(stmt); err != nil {
