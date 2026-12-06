@@ -316,21 +316,35 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 		m.setOffline(err)
 		return nil, err
 	}
-	jobs, jobsErr := refreshRead(ctx, m.client.Jobs)
-	pulls, pullsErr := refreshRead(ctx, m.client.Pulls)
-	drafts, draftsErr := refreshRead(ctx, m.client.Drafts)
 	m.mu.Lock()
 	cfgGen := m.cfgGen
 	fetchDetails := m.windowVisible || !m.configReady
 	m.mu.Unlock()
+	var jobs []store.Job
+	var pulls []store.Pull
+	var drafts []store.Draft
 	var cfgSnap api.ConfigSnapshot
-	var cfgErr error
 	var metrics api.Metrics
-	var metricsErr error
+	var jobsErr, pullsErr, draftsErr, cfgErr, metricsErr error
+	var reads sync.WaitGroup
+	reads.Go(func() {
+		jobs, jobsErr = refreshRead(ctx, m.client.Jobs)
+	})
+	reads.Go(func() {
+		pulls, pullsErr = refreshRead(ctx, m.client.Pulls)
+	})
+	reads.Go(func() {
+		drafts, draftsErr = refreshRead(ctx, m.client.Drafts)
+	})
 	if fetchDetails {
-		cfgSnap, cfgErr = refreshRead(ctx, m.client.Config)
-		metrics, metricsErr = refreshRead(ctx, m.client.Metrics)
+		reads.Go(func() {
+			cfgSnap, cfgErr = refreshRead(ctx, m.client.Config)
+		})
+		reads.Go(func() {
+			metrics, metricsErr = refreshRead(ctx, m.client.Metrics)
+		})
 	}
+	reads.Wait()
 
 	m.mu.Lock()
 	notificationsFresh := jobsErr == nil && draftsErr == nil

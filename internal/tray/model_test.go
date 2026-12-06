@@ -110,7 +110,7 @@ func (c *stalledJobsClient) Pulls(ctx context.Context) ([]store.Pull, error) {
 	return c.fakeClient.Pulls(ctx)
 }
 
-func TestRefreshDeadlineMarksUnfetchedPanelsStale(t *testing.T) {
+func TestRefreshDeadlineDoesNotStarveHealthyPanels(t *testing.T) {
 	f := &stalledJobsClient{countingClient: &countingClient{fakeClient: &fakeClient{
 		jobs:   []store.Job{{ID: 1}},
 		pulls:  []store.Pull{{Number: 2}},
@@ -122,20 +122,25 @@ func TestRefreshDeadlineMarksUnfetchedPanelsStale(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.stallJobs = true
+	f.pulls = []store.Pull{{Number: 3}}
+	f.drafts = []store.Draft{{ID: "updated"}}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*RefreshTimeout)
 	defer cancel()
 	if _, err := m.Refresh(ctx); err != nil || ctx.Err() != nil {
 		t.Fatalf("refresh used more than its own budget: err=%v caller=%v", err, ctx.Err())
 	}
 	_, jobs, pulls, drafts, _, online, refresh := m.refreshSnapshot()
-	if !online || f.pullsCalls != 1 || f.configCalls.Load() != 1 || f.metricsCalls.Load() != 1 ||
-		len(jobs) != 1 || len(pulls) != 1 || len(drafts) != 1 {
-		t.Fatalf("lost snapshot or made extra requests after deadline: online=%v jobs=%v pulls=%v drafts=%v calls=%d/%d/%d",
+	if !online || f.pullsCalls != 2 || f.configCalls.Load() != 2 || f.metricsCalls.Load() != 2 ||
+		len(jobs) != 1 || jobs[0].ID != 1 || len(pulls) != 1 || pulls[0].Number != 3 || len(drafts) != 1 || drafts[0].ID != "updated" {
+		t.Fatalf("healthy panels did not refresh independently: online=%v jobs=%v pulls=%v drafts=%v calls=%d/%d/%d",
 			online, jobs, pulls, drafts, f.pullsCalls, f.configCalls.Load(), f.metricsCalls.Load())
 	}
-	for _, freshness := range []panelFreshness{refresh.jobs, refresh.pulls, refresh.drafts, refresh.metrics} {
-		if !errors.Is(freshness.err, context.DeadlineExceeded) || freshness.lastSuccess.IsZero() {
-			t.Fatalf("unfetched panel was not marked stale: %+v", freshness)
+	if !errors.Is(refresh.jobs.err, context.DeadlineExceeded) || refresh.jobs.lastSuccess.IsZero() {
+		t.Fatalf("timed-out jobs were not marked stale: %+v", refresh.jobs)
+	}
+	for _, freshness := range []panelFreshness{refresh.pulls, refresh.drafts, refresh.metrics} {
+		if freshness.err != nil || freshness.lastSuccess.IsZero() {
+			t.Fatalf("healthy panel was marked stale: %+v", freshness)
 		}
 	}
 	f.stallJobs = false
