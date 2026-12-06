@@ -229,23 +229,33 @@ func toolUses(m llm.Message) []*llm.ToolUse {
 	return out
 }
 
+const maxParallelToolCalls = 8
+
 func executeCalls(ctx context.Context, cfg RunConfig, messages []llm.Message, calls []*llm.ToolUse) []llm.Part {
 	priorReads := collectContextReads(messages)
 	results := make([]llm.Part, len(calls))
+	sem := make(chan struct{}, maxParallelToolCalls)
 	var wg sync.WaitGroup
 	for i, call := range calls {
 		i, call := i, call
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			part := executeOne(ctx, cfg, call)
-			if part.ToolResult != nil && !part.ToolResult.IsError {
-				part.ToolResult.Content = dedupReadResult(call, part.ToolResult.Content, priorReads)
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+				results[i] = executeOne(ctx, cfg, call)
+			case <-ctx.Done():
+				results[i] = toolResultPart(*call, ctx.Err().Error(), true)
 			}
-			results[i] = part
 		}()
 	}
 	wg.Wait()
+	for i, call := range calls {
+		if results[i].ToolResult != nil && !results[i].ToolResult.IsError {
+			results[i].ToolResult.Content, priorReads = dedupAndRecordCallResult(call, results[i].ToolResult.Content, priorReads)
+		}
+	}
 	return results
 }
 
