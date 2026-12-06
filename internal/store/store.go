@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -316,7 +317,7 @@ func saveConfig(cfg Config, revision string) (string, error) {
 		return "", err
 	}
 	if info != nil {
-		if err := tmp.Chmod(info.Mode().Perm()); err != nil {
+		if err := tmp.Chmod(configReplacementMode(info.Mode().Perm(), runtime.GOOS)); err != nil {
 			return "", err
 		}
 	}
@@ -340,6 +341,13 @@ func saveConfig(cfg Config, revision string) (string, error) {
 	}
 	cleanup = false
 	return configRevision(data), nil
+}
+
+func configReplacementMode(mode os.FileMode, goos string) os.FileMode {
+	if goos == "windows" {
+		mode |= 0o200
+	}
+	return mode
 }
 
 func validateConfig(cfg Config) error {

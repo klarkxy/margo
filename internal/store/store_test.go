@@ -113,6 +113,15 @@ func TestSaveConfigCreatesPrivateDirectory(t *testing.T) {
 	}
 }
 
+func TestConfigReplacementMode(t *testing.T) {
+	if got := configReplacementMode(0o444, "windows"); got != 0o644 {
+		t.Fatalf("Windows replacement permissions = %o, want 644", got)
+	}
+	if got := configReplacementMode(0o444, "linux"); got != 0o444 {
+		t.Fatalf("Unix replacement permissions = %o, want 444", got)
+	}
+}
+
 func TestSaveConfigReplacesFile(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "margo")
 	t.Cleanup(SetConfigDirForTest(dir))
