@@ -442,6 +442,21 @@ func TestConcurrentConfigUpdatesRejectStaleRevision(t *testing.T) {
 	}
 }
 
+func TestConfigConnectionRefusedReportsServiceUnavailable(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "config load failed", http.StatusInternalServerError)
+	}))
+	t.Cleanup(server.Close)
+	client := &Client{base: server.URL, http: server.Client()}
+	if _, err := client.Config(context.Background()); err == nil || errors.Is(err, ErrNotRunning) {
+		t.Fatalf("config read error was misclassified: %v", err)
+	}
+	server.Close()
+	if _, err := client.Config(context.Background()); !errors.Is(err, ErrNotRunning) {
+		t.Fatalf("refused config connection was not classified: %v", err)
+	}
+}
+
 func TestConfigLoadErrorIncludesPath(t *testing.T) {
 	dir := t.TempDir()
 	t.Cleanup(store.SetConfigDirForTest(dir))

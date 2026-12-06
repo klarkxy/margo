@@ -282,7 +282,7 @@ func (m *Model) renderConfigLoadState(c *ui.Context, freshness panelFreshness, p
 		}).
 		Children(func() {
 			if warning != "" {
-				ui.Text(c, warning).FontSize(13.5).Bold().TextColor(pal.Text)
+				ui.Text(c, warning).FontSize(13.5).Bold().TextColor(pal.Text).MaxLines(3).Ellipsis("...")
 				if path != "" {
 					ui.Text(c, m.Text("cfgPath")+": "+path).FontSize(12).TextColor(pal.Muted)
 				}
@@ -323,8 +323,8 @@ func (m *Model) discoveredUnwatchedRepos(pulls []store.Pull) []string {
 func (m *Model) reposPage(c *ui.Context) {
 	pal := dohnaPal(c)
 	_, _, pulls, _, _, _ := m.Snapshot()
-	ready, savedKey := m.syncConfigFormUI()
 	freshness, path := m.configLoadState()
+	ready, savedKey := m.syncConfigFormUI()
 	editable := ready && (freshness.err == nil || m.canRepairConfigForm())
 	savedMsg := ""
 	if savedKey != "" {

@@ -221,6 +221,8 @@ type Model struct {
 	online         bool
 	windowVisible  bool
 
+	configConnectionErr error
+
 	refresh               refreshState
 	notified              map[notifyKey]bool
 	jobNotificationsReady bool
@@ -325,6 +327,7 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 	m.mu.Lock()
 	cfgGen := m.cfgGen
 	fetchDetails := m.windowVisible || !m.configReady
+	fetchConfig := fetchDetails || m.configConnectionErr != nil
 	m.mu.Unlock()
 	var jobs []store.Job
 	var pulls []store.Pull
@@ -342,10 +345,12 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 	reads.Go(func() {
 		drafts, draftsErr = refreshRead(ctx, m.client.Drafts)
 	})
-	if fetchDetails {
+	if fetchConfig {
 		reads.Go(func() {
 			cfgSnap, cfgErr = refreshRead(ctx, m.client.Config)
 		})
+	}
+	if fetchDetails {
 		reads.Go(func() {
 			metrics, metricsErr = refreshRead(ctx, m.client.Metrics)
 		})
@@ -465,7 +470,7 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 			m.draftNotificationJobs[job.ID] = job
 		}
 	}
-	if fetchDetails && m.cfgGen == cfgGen {
+	if fetchConfig && m.cfgGen == cfgGen {
 		m.applyConfigReadLocked(cfgSnap, cfgErr, false)
 	}
 	if fetchDetails {
@@ -533,6 +538,7 @@ func (m *Model) refreshSnapshot() (api.Status, []store.Job, []store.Pull, []stor
 	refresh.pulls = refresh.pulls.withConnectionError(m.lastErr)
 	refresh.drafts = refresh.drafts.withConnectionError(m.lastErr)
 	refresh.metrics = refresh.metrics.withConnectionError(m.lastErr)
+	refresh.config.err = m.configLoadErrorLocked()
 	return m.status, append([]store.Job(nil), m.jobs...), append([]store.Pull(nil), m.pulls...), append([]store.Draft(nil), m.drafts...), m.lastErr, m.online, refresh
 }
 
@@ -589,7 +595,8 @@ func (m *Model) Tooltip() string {
 		}
 	}
 	tip := fmt.Sprintf(m.Text("tipCounts"), running, queued, pending, errorsCount)
-	if refresh.jobs.err != nil || refresh.pulls.err != nil || refresh.drafts.err != nil || (m.WindowVisible() && refresh.metrics.err != nil) {
+	if refresh.jobs.err != nil || refresh.pulls.err != nil || refresh.drafts.err != nil || refresh.config.err != nil ||
+		(m.WindowVisible() && refresh.metrics.err != nil) {
 		tip += "\n" + m.Text("refreshDegraded")
 	}
 	return tip
@@ -1189,11 +1196,11 @@ func (m *Model) configLoadState() (panelFreshness, string) {
 }
 
 func (m *Model) configLoadErrorLocked() error {
-	return m.refresh.config.withConnectionError(m.lastErr).err
+	return m.refresh.config.withConnectionError(m.configConnectionErr).withConnectionError(m.lastErr).err
 }
 
 func (m *Model) canRepairConfigLocked(revision string) bool {
-	return m.configRepair && m.lastErr == nil && revision == m.configSnap.Revision
+	return m.configRepair && m.lastErr == nil && m.configConnectionErr == nil && revision == m.configSnap.Revision
 }
 
 func (m *Model) canRepairConfigForm() bool {
@@ -1352,6 +1359,7 @@ func (m *Model) saveConfig(ctx context.Context, cfg store.Config, revision strin
 	m.configSnap = snap
 	m.configReady = true
 	m.configRepair = false
+	m.configConnectionErr = nil
 	m.refresh.config.record(nil)
 	m.cfgSaveFormGen = formGen
 	m.cfgSaveTip = snap.Revision
@@ -1385,7 +1393,14 @@ func (m *Model) ReloadConfig(ctx context.Context) error {
 }
 
 func (m *Model) applyConfigReadLocked(snap api.ConfigSnapshot, err error, force bool) {
-	m.configRepair = err != nil && snap.Revision != ""
+	if errors.Is(err, api.ErrNotRunning) {
+		m.configConnectionErr = err
+		return
+	}
+	repair := err != nil && snap.Revision != ""
+	force = force || (!m.configRepair && (repair || m.refresh.config.err != nil))
+	m.configRepair = repair
+	m.configConnectionErr = nil
 	m.refresh.config.record(err)
 	if err != nil && snap.Revision == "" {
 		if snap.Path != "" {

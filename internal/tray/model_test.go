@@ -881,6 +881,80 @@ func TestHiddenRefreshClearsOnlyConfigConnectionError(t *testing.T) {
 	}
 }
 
+func TestHiddenRefreshRetriesConfigAfterConnectionFailure(t *testing.T) {
+	for _, manual := range []bool{false, true} {
+		name := "poll"
+		if manual {
+			name = "manual reload"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			f := &countingClient{fakeClient: &fakeClient{status: api.Status{Language: "en"}}}
+			m := NewModel(f)
+			m.SetWindowVisible(true)
+			if _, err := m.Refresh(ctx); err != nil {
+				t.Fatal(err)
+			}
+			readErr := errors.New("invalid config")
+			f.cfgErr = readErr
+			if _, err := m.Refresh(ctx); err != nil {
+				t.Fatal(err)
+			}
+			previous, _ := m.configLoadState()
+			f.cfgErr = api.ErrNotRunning
+			if manual {
+				if err := m.ReloadConfig(ctx); !errors.Is(err, api.ErrNotRunning) || m.ActionError() != err {
+					t.Fatalf("reload did not report connection failure: %v; action=%v", err, m.ActionError())
+				}
+			} else if _, err := m.Refresh(ctx); err != nil {
+				t.Fatal(err)
+			}
+			_, _, _, _, _, _, refresh := m.refreshSnapshot()
+			if got, _ := m.configLoadState(); got.err != api.ErrNotRunning || got.lastSuccess != previous.lastSuccess ||
+				m.refresh.config.err != readErr || refresh.config.err != api.ErrNotRunning {
+				t.Fatalf("connection failure replaced config read state: effective=%+v read=%v", got, m.refresh.config.err)
+			}
+			m.SetWindowVisible(false)
+			configCalls, metricsCalls := f.configCalls.Load(), f.metricsCalls.Load()
+			f.cfgErr = nil
+			if _, err := m.Refresh(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if got, _ := m.configLoadState(); got.err != nil || f.configCalls.Load() != configCalls+1 || f.metricsCalls.Load() != metricsCalls {
+				t.Fatalf("hidden recovery: freshness=%+v config=%d metrics=%d", got, f.configCalls.Load(), f.metricsCalls.Load())
+			}
+		})
+	}
+}
+
+func TestConfigRecoveryReplacesDirtyFormAndClearsTooltipWarning(t *testing.T) {
+	ctx := context.Background()
+	f := &fakeClient{status: api.Status{Language: "en"}, hasCfg: true, cfg: store.DefaultConfig()}
+	f.cfg.Model = "original"
+	m := NewModel(f)
+	m.SetWindowVisible(true)
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	m.syncConfigFormUI()
+	m.cfgForm.Model = "unsaved"
+	m.cfgDirty = true
+	f.cfgErr = errors.New("invalid config")
+	if _, err := m.Refresh(ctx); err != nil || !strings.Contains(m.Tooltip(), m.Text("refreshDegraded")) {
+		t.Fatalf("config failure not shown in online tooltip: err=%v tip=%q", err, m.Tooltip())
+	}
+	m.syncConfigFormUI()
+	f.cfgErr = nil
+	f.cfg.Model = "repaired"
+	if _, err := m.Refresh(ctx); err != nil || strings.Contains(m.Tooltip(), m.Text("refreshDegraded")) {
+		t.Fatalf("config recovery did not clear tooltip warning: err=%v tip=%q", err, m.Tooltip())
+	}
+	m.syncConfigFormUI()
+	if m.cfgDirty || m.cfgForm.Model != "repaired" || m.cfgBase.Model != "repaired" {
+		t.Fatalf("recovery kept stale editor state: dirty=%v form=%q baseline=%q", m.cfgDirty, m.cfgForm.Model, m.cfgBase.Model)
+	}
+}
+
 func TestConfigLoadFailureStaleSnapshotAndRecovery(t *testing.T) {
 	ctx := context.Background()
 	loadErr := errors.New("invalid config JSON")

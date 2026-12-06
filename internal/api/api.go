@@ -1024,6 +1024,9 @@ type Metrics struct {
 func (c *Client) Config(ctx context.Context) (ConfigSnapshot, error) {
 	var out ConfigSnapshot
 	err := c.do(ctx, "GET", "/api/config", nil, &out)
+	if isConnectionRefused(err) {
+		return out, fmt.Errorf("%w: %w", ErrNotRunning, err)
+	}
 	var apiErr *Error
 	if errors.As(err, &apiErr) {
 		if apiErr.config != nil {
