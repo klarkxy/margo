@@ -178,80 +178,160 @@ func (m *Model) View(c *ui.Context) {
 
 func (m *Model) topBar(c *ui.Context, status api.Status, online bool, offlineLabel string) {
 	pal := dohnaPal(c)
-	ui.Row(c).
-		Background(pal.HeaderBg).
-		BorderWidth(0, 0, 2, 0).
-		BorderColor(pal.HeaderBorder).
-		PaddingX(18).
-		PaddingY(9).
-		Gap(12).
-		AlignItems(ui.Center).
-		Shrink(0).
-		Children(func() {
-			// Slanted Magenta 'M' emblem with Acid Yellow hard shadow
-			ui.Box(c).
-				Size(34, 32).
-				Center().
-				Shrink(0).
-				Draw(func(p *ui.Painter, r ui.Rect) {
-					drawSlantBox(p, r, 5, dohnaMagenta, ui.Transparent, 0, dohnaYellow, 3, 3)
-				}).
-				Children(func() {
-					ui.Text(c, "M").FontSize(17).Bold().TextColor(dohnaPureWhite)
-				})
+	width, _ := c.Size()
+	compact := m.WindowControls != nil && width < 1180
+	ui.Column(c).Background(pal.HeaderBg).
+		BorderWidth(0, 0, 2, 0).BorderColor(pal.HeaderBorder).Shrink(0).Children(func() {
+		ui.Row(c).
+			DragWindow().
+			PaddingX(18).
+			PaddingY(9).
+			Gap(12).
+			AlignItems(ui.Center).
+			Shrink(0).
+			Children(func() {
+				// Slanted Magenta 'M' emblem with Acid Yellow hard shadow
+				ui.Box(c).
+					Size(34, 32).
+					Center().
+					Shrink(0).
+					Draw(func(p *ui.Painter, r ui.Rect) {
+						drawSlantBox(p, r, 5, dohnaMagenta, ui.Transparent, 0, dohnaYellow, 3, 3)
+					}).
+					Children(func() {
+						ui.Text(c, "M").FontSize(17).Bold().TextColor(dohnaPureWhite)
+					})
 
-			ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
-				ui.Text(c, "MARGO").FontSize(18).Bold().LetterSpacing(1.4).TextColor(dohnaPureWhite).NoWrap()
-				if online {
-					ui.Box(c).
-						PaddingX(7).
-						PaddingY(2).
-						Shrink(0).
-						Draw(func(p *ui.Painter, r ui.Rect) {
-							drawSlantBox(p, r, 4, pal.TagBg, dohnaCyan.Alpha(0.45), 1, ui.Transparent, 0, 0)
-						}).
-						Children(func() {
-							ui.Text(c, m.serviceBuildLabel(status)).FontSize(10.5).Bold().TextColor(dohnaCyan).NoWrap()
-						})
-				}
-			})
-
-			if !online {
-				dohnaSticker(c, m.Text(offlineLabel), dohnaCoral, dohnaPureWhite, -1.5)
-				if offlineLabel != "serviceStarting" && m.StartService != nil && dohnaButtonSmall(c, m.Text("startService"), variantMagenta).Clicked() {
-					go m.StartService()
-				}
-			} else {
-				m.quotaBadge(c, status)
-			}
-
-			ui.Spacer(c)
-
-			if status.Jobs[store.JobStatusError] > 0 {
-				if dohnaButtonSmall(c, m.Text("retryAll"), variantDanger).Clicked() {
-					m.Run(m.RetryAll)
-				}
-			}
-
-			pauseLabel := m.Text("pause")
-			pauseVariant := variantConsole
-			if status.Paused {
-				pauseLabel = m.Text("resume")
-				pauseVariant = variantPrimary
-			}
-			if dohnaButtonSmall(c, pauseLabel, pauseVariant).Clicked() {
-				m.Run(func(ctx context.Context) error {
-					if status.Paused {
-						return m.Resume(ctx)
+				ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
+					ui.Text(c, "MARGO").FontSize(18).Bold().LetterSpacing(1.4).TextColor(dohnaPureWhite).NoWrap()
+					if online {
+						ui.Box(c).
+							PaddingX(7).
+							PaddingY(2).
+							Shrink(0).
+							Draw(func(p *ui.Painter, r ui.Rect) {
+								drawSlantBox(p, r, 4, pal.TagBg, dohnaCyan.Alpha(0.45), 1, ui.Transparent, 0, 0)
+							}).
+							Children(func() {
+								ui.Text(c, m.serviceBuildLabel(status)).FontSize(10.5).Bold().TextColor(dohnaCyan).NoWrap()
+							})
 					}
-					return m.Pause(ctx)
 				})
-			}
 
-			if m.Quit != nil && dohnaButtonSmall(c, m.Text("quitTray"), variantConsole).Clicked() {
-				m.Quit()
+				if !online {
+					dohnaSticker(c, m.Text(offlineLabel), dohnaCoral, dohnaPureWhite, -1.5)
+					if offlineLabel != "serviceStarting" && m.StartService != nil && dohnaButtonSmall(c, m.Text("startService"), variantMagenta).Clicked() {
+						go m.StartService()
+					}
+				} else if !compact {
+					m.quotaBadge(c, status)
+				}
+
+				ui.Spacer(c)
+
+				if status.Jobs[store.JobStatusError] > 0 {
+					if dohnaButtonSmall(c, m.Text("retryAll"), variantDanger).Clicked() {
+						m.Run(m.RetryAll)
+					}
+				}
+
+				pauseLabel := m.Text("pause")
+				pauseVariant := variantConsole
+				if status.Paused {
+					pauseLabel = m.Text("resume")
+					pauseVariant = variantPrimary
+				}
+				if dohnaButtonSmall(c, pauseLabel, pauseVariant).Clicked() {
+					m.Run(func(ctx context.Context) error {
+						if status.Paused {
+							return m.Resume(ctx)
+						}
+						return m.Pause(ctx)
+					})
+				}
+
+				if m.Quit != nil && dohnaButtonSmall(c, m.Text("quitTray"), variantConsole).Clicked() {
+					m.Quit()
+				}
+				m.windowButtons(c)
+			})
+		// Give essential window actions priority over the quota meters when
+		// the window is narrow, including in the longer Japanese translation.
+		if online && compact {
+			ui.Row(c).Padding(0, 18, 8, 18).DragWindow().Children(func() {
+				m.quotaBadge(c, status)
+			})
+		}
+	})
+}
+
+func (m *Model) windowButtons(c *ui.Context) {
+	controls := m.WindowControls
+	if controls == nil {
+		return
+	}
+	maximized := controls.IsMaximized != nil && controls.IsMaximized()
+	maximizeLabel := "maximizeWindow"
+	if maximized {
+		maximizeLabel = "restoreWindow"
+	}
+	ui.Row(c).Gap(2).AlignItems(ui.Center).Shrink(0).Children(func() {
+		for i, control := range []struct {
+			label string
+			click func()
+		}{
+			{"minimizeWindow", controls.Minimize},
+			{maximizeLabel, controls.ToggleMaximize},
+			{"hideWindow", controls.Close},
+		} {
+			button := ui.ButtonBase(c).Size(30, 30).
+				Label(m.Text(control.label)).Tooltip(m.Text(control.label)).
+				Disabled(control.click == nil)
+			if i == 1 {
+				button.MaximizeButton()
 			}
-		})
+			hovered := button.Hovered()
+			button.Draw(func(p *ui.Painter, r ui.Rect) {
+				if hovered {
+					bg := dohnaPureWhite.Alpha(0.12)
+					if i == 2 {
+						bg = dohnaCoral
+					}
+					p.Fill(r, bg, 2)
+				}
+				x, y := r.X+r.W/2-5, r.Y+r.H/2-5
+				var path ui.Path
+				switch i {
+				case 0:
+					path.MoveTo(x, y+6)
+					path.LineTo(x+10, y+6)
+				case 1:
+					if maximized {
+						path.MoveTo(x+3, y+2)
+						path.LineTo(x+3, y)
+						path.LineTo(x+10, y)
+						path.LineTo(x+10, y+7)
+						path.LineTo(x+8, y+7)
+						x, y = x-1, y+3
+					}
+					path.MoveTo(x, y)
+					path.LineTo(x+8, y)
+					path.LineTo(x+8, y+8)
+					path.LineTo(x, y+8)
+					path.Close()
+				case 2:
+					path.MoveTo(x, y)
+					path.LineTo(x+10, y+10)
+					path.MoveTo(x+10, y)
+					path.LineTo(x, y+10)
+				}
+				p.StrokePath(&path, 1.3, dohnaPureWhite)
+			})
+			if button.Clicked() && control.click != nil {
+				control.click()
+			}
+		}
+	})
 }
 
 func (m *Model) serviceBuildLabel(status api.Status) string {

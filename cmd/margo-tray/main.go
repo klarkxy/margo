@@ -271,7 +271,26 @@ func main() {
 		}
 	})
 	app.WhenReady(func() {
-		win = mygo.NewWindow(mygo.WindowOptions{Title: "Margo", Width: 1180, Height: 760, Hidden: true, Content: ui.View(model.View)})
+		win = mygo.NewWindow(mygo.WindowOptions{
+			Title: "Margo", Width: 1180, Height: 760,
+			MinWidth: 1000, MinHeight: 600,
+			Frameless: true, Hidden: true,
+			Content: ui.View(model.View),
+		})
+		model.WindowControls = &trayapp.WindowControls{
+			Minimize: win.Minimize,
+			ToggleMaximize: func() {
+				if win.IsMaximized() {
+					win.Unmaximize()
+				} else {
+					win.Maximize()
+				}
+			},
+			Close:       win.Close,
+			IsMaximized: win.IsMaximized,
+		}
+		win.OnMaximize(win.Invalidate)
+		win.OnUnmaximize(win.Invalidate)
 		model.Redraw = func() {
 			if win != nil && model.WindowVisible() {
 				win.Invalidate()
