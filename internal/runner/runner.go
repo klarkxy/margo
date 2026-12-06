@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -412,21 +413,34 @@ func startClaimRenewal(db *store.DB, id, token string) func() {
 	}
 }
 
-func commentIDsFor(db *store.DB, d store.Draft) map[string]int64 {
-	out := map[string]int64{}
+func publicationDraft(db *store.DB, draft store.Draft) (store.Draft, map[string]int64, error) {
+	commentIDs := map[string]int64{}
 	if db == nil {
-		return out
+		return draft, commentIDs, nil
 	}
-	rows, err := db.PRFindings(strings.ToLower(d.Owner+"/"+d.Repo), d.Number)
+	rows, err := db.PRFindings(draft.Owner+"/"+draft.Repo, draft.Number)
 	if err != nil {
-		return out
+		return draft, commentIDs, err
 	}
+	rechecked := make(map[string]bool, len(draft.Rechecks))
+	for _, recheck := range draft.Rechecks {
+		rechecked[recheck.ID] = true
+	}
+	draft.Rechecks = slices.Clone(draft.Rechecks)
 	for _, row := range rows {
+		f := row.Finding
 		if row.CommentID != 0 {
-			out[row.Finding.ID] = row.CommentID
+			commentIDs[f.ID] = row.CommentID
 		}
+		if draft.Posted != nil || rechecked[f.ID] || (row.Status != store.PRFindingOpen && row.Status != store.PRFindingUnclear) {
+			continue
+		}
+		draft.Rechecks = append(draft.Rechecks, finding.Recheck{
+			ID: f.ID, Status: row.Status, Kind: f.Kind, Severity: f.Severity,
+			Title: f.Title, Path: f.Path, StartLine: f.StartLine, EndLine: f.EndLine,
+		})
 	}
-	return out
+	return draft, commentIDs, nil
 }
 
 func labelsConfigured(labels store.LabelsConfig) bool {
@@ -509,12 +523,19 @@ func syncReviewLabels(ctx context.Context, client *gh.Client, labels store.Label
 	}
 }
 
-func PreviewDraft(db *store.DB, d store.Draft, drop map[string]bool) string {
-	preview := sink.DraftPreview(d, drop, commentIDsFor(db, d))
-	if d.FullReason != "" {
-		return "Full review: " + d.FullReason + "\n" + preview
+func PreviewDraft(db *store.DB, d store.Draft, drop map[string]bool) (string, error) {
+	if d.Posted != nil {
+		drop, _ = ValidateDropIDs(d, d.Posted.Dropped)
 	}
-	return preview
+	publication, commentIDs, err := publicationDraft(db, d)
+	if err != nil {
+		return "", fmt.Errorf("could not read prior findings: %w", err)
+	}
+	preview := sink.DraftPreview(publication, drop, commentIDs)
+	if d.FullReason != "" {
+		return "Full review: " + d.FullReason + "\n" + preview, nil
+	}
+	return preview, nil
 }
 
 func Post(ctx context.Context, d Deps, draftID string, drops []string, confirm func(draft store.Draft, preview string) bool) (PostResult, error) {
@@ -560,12 +581,15 @@ func Post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 		_ = d.DB.MarkDraftStale(draftID)
 		return PostResult{}, refusedErrorf("draft is stale; run margo pr again")
 	}
-	commentIDs := commentIDsFor(d.DB, draft)
-	preview := sink.DraftPreview(draft, drop, commentIDs)
+	publication, commentIDs, err := publicationDraft(d.DB, draft)
+	if err != nil {
+		return PostResult{}, fmt.Errorf("could not read prior findings: %w", err)
+	}
+	preview := sink.DraftPreview(publication, drop, commentIDs)
 	if !confirm(draft, preview) {
 		return PostResult{}, refusedErrorf("post aborted")
 	}
-	body, comments, postedFindings, skippedFindings := sink.GitHubReview(draft, drop, commentIDs)
+	body, comments, postedFindings, skippedFindings := sink.GitHubReview(publication, drop, commentIDs)
 	posted, err := client.CreateReview(ctx, draft.Owner, draft.Repo, draft.Number, gh.ReviewRequest{CommitID: draft.HeadSHA, Body: body, Comments: comments})
 	if err != nil {
 		return PostResult{}, err
@@ -575,6 +599,7 @@ func Post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 		HTMLURL:  posted.HTMLURL,
 		PostedAt: time.Now(),
 		Dropped:  append([]string(nil), drops...),
+		Verdict:  sink.Verdict(publication, drop),
 	}
 	var markErr error
 	for attempt := 0; attempt <= 3; attempt++ {
@@ -595,7 +620,7 @@ func Post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 	warn := func(format string, args ...any) {
 		result.Warnings = append(result.Warnings, fmt.Sprintf(format, args...))
 	}
-	syncReviewLabels(ctx, client, d.Config.Labels, draft, sink.Verdict(draft, drop), warn)
+	syncReviewLabels(ctx, client, d.Config.Labels, draft, record.Verdict, warn)
 	postedCommentIDs := map[string]int64{}
 	reviewComments, err := client.ListReviewComments(ctx, draft.Owner, draft.Repo, draft.Number, posted.ID)
 	if err != nil {

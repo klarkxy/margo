@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -542,6 +543,126 @@ func TestPostDropOnlyFindingStillPostsBodyOnlyReview(t *testing.T) {
 	}
 	if len(payload.Comments) != 0 || !strings.Contains(payload.Body, "Review: approved") {
 		t.Fatalf("body-only approved review not posted:\n%s\ncomments %#v", payload.Body, payload.Comments)
+	}
+}
+
+func TestPostSameHeadReviewUsesUnresolvedFindingsForVerdict(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		priorStatus string
+		rechecks    []finding.Recheck
+		verdict     string
+	}{
+		{name: "open", priorStatus: store.PRFindingOpen, verdict: "changes-requested"},
+		{name: "unclear", priorStatus: store.PRFindingUnclear, verdict: "needs-decision"},
+		{name: "dismissed", priorStatus: store.PRFindingDismissed, verdict: "approved"},
+		{
+			name: "explicitly resolved", priorStatus: store.PRFindingOpen, verdict: "approved",
+			rechecks: []finding.Recheck{{ID: "f1", Status: finding.RecheckResolved, Severity: finding.SeverityHigh}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			db := openPostTestDB(t)
+			first := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
+			ts := newPostTestServer(t, first.HeadSHA, "open")
+			ts.repoLabels = allTestRepoLabels()
+			deps := postDeps(db, ts)
+			deps.Config.Labels = testLabelsConfig()
+			if _, err := Post(ctx, deps, first.ID, nil, confirmYes); err != nil {
+				t.Fatal(err)
+			}
+			if tc.priorStatus != store.PRFindingOpen {
+				if err := db.SetPRFindingStatus("o/r", 7, "f1", tc.priorStatus, first.HeadSHA); err != nil {
+					t.Fatal(err)
+				}
+			}
+			second := first
+			second.ID = ""
+			second.Findings = nil
+			second.Rechecks = tc.rechecks
+			if err := db.SaveDraft(&second); err != nil {
+				t.Fatal(err)
+			}
+			wantLine := "\nReview: " + tc.verdict + "\n"
+			preview, err := PreviewDraft(db, second, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(preview, wantLine) {
+				t.Fatalf("preview missing %q:\n%s", wantLine, preview)
+			}
+			result, err := Post(ctx, deps, second.ID, nil, confirmYes)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(result.Warnings) != 0 {
+				t.Fatalf("warnings %v", result.Warnings)
+			}
+			var payload struct {
+				Body     string             `json:"body"`
+				Comments []gh.ReviewComment `json:"comments"`
+			}
+			if err := json.Unmarshal(ts.requestPayload(), &payload); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(payload.Body, wantLine) || len(payload.Comments) != 0 {
+				t.Fatalf("unexpected review payload: %+v", payload)
+			}
+			ts.mu.Lock()
+			labels := slices.Clone(ts.issueLabels)
+			ts.mu.Unlock()
+			slices.Sort(labels)
+			if want := []string{"review/" + tc.verdict, "reviewed-by/other"}; !slices.Equal(labels, want) {
+				t.Fatalf("labels %v, want %v", labels, want)
+			}
+		})
+	}
+}
+
+func TestPostedReviewKeepsVerdictAfterPriorFindingIsResolved(t *testing.T) {
+	ctx := context.Background()
+	db := openPostTestDB(t)
+	first := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
+	ts := newPostTestServer(t, first.HeadSHA, "open")
+	deps := postDeps(db, ts)
+	if _, err := Post(ctx, deps, first.ID, nil, confirmYes); err != nil {
+		t.Fatal(err)
+	}
+	second := savePostTestDraft(t, db, nil)
+	if _, err := Post(ctx, deps, second.ID, nil, confirmYes); err != nil {
+		t.Fatal(err)
+	}
+	var payload struct {
+		Body string `json:"body"`
+	}
+	if err := json.Unmarshal(ts.requestPayload(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	want := "\nReview: changes-requested\n"
+	if !strings.Contains(payload.Body, want) {
+		t.Fatalf("published body missing %q:\n%s", want, payload.Body)
+	}
+	resolution := store.Draft{
+		Owner: first.Owner, Repo: first.Repo, Number: first.Number, HeadSHA: first.HeadSHA,
+		Rechecks: []finding.Recheck{{ID: "f1", Status: finding.RecheckResolved, Severity: finding.SeverityHigh}},
+	}
+	if err := db.SaveDraft(&resolution); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Post(ctx, deps, resolution.ID, nil, confirmYes); err != nil {
+		t.Fatal(err)
+	}
+	historical, err := db.LoadDraft(second.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preview, err := PreviewDraft(db, historical, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(preview, want) {
+		t.Fatalf("posted preview missing original verdict %q:\n%s", want, preview)
 	}
 }
 

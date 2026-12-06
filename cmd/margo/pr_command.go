@@ -204,7 +204,12 @@ func runPR(args []string) int {
 		return 0
 	}
 	fmt.Printf("Draft saved: %s\n\n", result.Draft.ID)
-	fmt.Print(runner.PreviewDraft(db, result.Draft, nil))
+	preview, err := runner.PreviewDraft(db, result.Draft, nil)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return exitCode(err)
+	}
+	fmt.Print(preview)
 	if len(result.Review.Rechecks) > 0 {
 		fmt.Println("\nRechecks:")
 		for _, recheck := range result.Review.Rechecks {

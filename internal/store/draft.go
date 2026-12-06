@@ -38,6 +38,7 @@ type PostRecord struct {
 	HTMLURL  string    `json:"html_url"`
 	PostedAt time.Time `json:"posted_at"`
 	Dropped  []string  `json:"dropped,omitempty"`
+	Verdict  string    `json:"verdict,omitempty"`
 }
 
 type Draft struct {

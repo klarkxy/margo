@@ -85,6 +85,19 @@ func githubDraft(language string) store.Draft {
 	}
 }
 
+func TestPostedReviewDefaultsToPublishedDrops(t *testing.T) {
+	d := githubDraft("en")
+	d.Posted = &store.PostRecord{Dropped: []string{"fmulti"}, Verdict: VerdictApproved}
+	body, comments, _, skipped := GitHubReview(d, nil, nil)
+	if !strings.Contains(body, "\nReview: approved\n") || len(comments) != 2 || len(skipped) != 2 {
+		t.Fatalf("unexpected review: %s\ncomments: %v\nskipped: %v", body, comments, skipped)
+	}
+	preview := DraftPreview(d, map[string]bool{}, nil)
+	if !strings.Contains(preview, "- fmulti: dropped") || strings.Contains(preview, `<!-- margo {"id":"fmulti",`) {
+		t.Fatalf("preview did not honor published drops:\n%s", preview)
+	}
+}
+
 func TestGitHubReviewChineseLabelsAndCommentFields(t *testing.T) {
 	d := githubDraft("zh")
 	body, comments, posted, skipped := GitHubReview(d, map[string]bool{"fdropped": true}, nil)

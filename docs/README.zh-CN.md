@@ -76,6 +76,8 @@ margo serve
 margo pr owner/repo#123 --queue
 ```
 
+任一先前已发布的 `critical`/`high` 发现仍处于 `open`（或 `unclear`）状态时，即使 PR 的头提交未变，也不会判定为通过：`open` 对应 `changes-requested`；若没有其他要求修改的发现，`unclear` 对应 `needs-decision`。
+
 退出码：`0` 成功，`1` 运行失败（含 `config.json` 无法读取或解析失败；`margo serve` 会记录日志并以空配置继续启动），`2` 参数错误或配置校验失败（如缺少模型或时长非法），`3` 被拒绝或已取消。
 
 ## 配置
