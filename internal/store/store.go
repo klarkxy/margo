@@ -195,6 +195,14 @@ func LoadConfig() (Config, error) {
 const MissingConfigRevision = "missing"
 
 func LoadConfigRevision() (Config, string, error) {
+	return loadConfigRevision(nil)
+}
+
+func LoadConfigRevisionWithFallback(lastGood Config) (Config, string, error) {
+	return loadConfigRevision(&lastGood)
+}
+
+func loadConfigRevision(lastGood *Config) (Config, string, error) {
 	cfg := DefaultConfig()
 	path, err := ConfigPath()
 	if err != nil {
@@ -207,15 +215,21 @@ func LoadConfigRevision() (Config, string, error) {
 	if revision == MissingConfigRevision {
 		return cfg, revision, nil
 	}
+	invalid := func(err error) (Config, string, error) {
+		if lastGood != nil {
+			return *lastGood, revision, err
+		}
+		return Config{}, "", err
+	}
 	parsed := &cfg
 	if err := json.Unmarshal(data, &parsed); err != nil {
-		return Config{}, revision, fmt.Errorf("%w: parse %s: %w", ErrInvalidConfig, path, err)
+		return invalid(fmt.Errorf("%w: parse %s: %w", ErrInvalidConfig, path, err))
 	}
 	if parsed == nil {
-		return Config{}, revision, fmt.Errorf("%w: parse %s: config must be a JSON object", ErrInvalidConfig, path)
+		return invalid(fmt.Errorf("%w: parse %s: config must be a JSON object", ErrInvalidConfig, path))
 	}
 	if err := validateConfig(cfg); err != nil {
-		return Config{}, revision, fmt.Errorf("%w: validate %s: %w", ErrInvalidConfig, path, err)
+		return invalid(fmt.Errorf("%w: validate %s: %w", ErrInvalidConfig, path, err))
 	}
 	if cfg.Language == "" {
 		cfg.Language = "zh"

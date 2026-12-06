@@ -84,7 +84,13 @@ func configLoaders(startup store.Config, startupRevision string, logw io.Writer)
 	hadConfigFile := startupRevision != store.MissingConfigRevision
 	lastError := ""
 	read := func() (store.Config, string, error) {
-		cfg, revision, err := store.LoadConfigRevision()
+		loadFile := store.LoadConfigRevision
+		if hadConfigFile {
+			loadFile = func() (store.Config, string, error) {
+				return store.LoadConfigRevisionWithFallback(lastGood)
+			}
+		}
+		cfg, revision, err := loadFile()
 		if err == nil && revision == store.MissingConfigRevision && hadConfigFile {
 			return lastGood, revision, errors.New("config.json is missing")
 		}
@@ -119,9 +125,6 @@ func configLoaders(startup store.Config, startupRevision string, logw io.Writer)
 			cfg, revision, err := read()
 			if revision == store.MissingConfigRevision {
 				err = nil
-			}
-			if errors.Is(err, store.ErrInvalidConfig) {
-				cfg = lastGood
 			}
 			return cfg, revision, err
 		},

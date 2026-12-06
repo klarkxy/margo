@@ -198,18 +198,31 @@ func TestConfigAPIAllowsRepairingInvalidFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	path := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(path, []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var apiErr *api.Error
+	unbacked, err := client.Config(ctx)
+	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusBadRequest || unbacked.Revision != "" {
+		t.Fatalf("GET invalid config before first save: %#v, %v", unbacked, err)
+	}
+	if _, err := client.SaveConfig(ctx, store.DefaultConfig(), unbacked.Revision); !errors.As(err, &apiErr) || apiErr.Status != http.StatusConflict {
+		t.Fatalf("PUT without a recovery revision: got %v, want 409", err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
 	cfg := store.DefaultConfig()
 	cfg.Watch.AutoPost = true
 	good, err := client.SaveConfig(ctx, cfg, store.MissingConfigRevision)
 	if err != nil {
 		t.Fatal(err)
 	}
-	path := filepath.Join(dir, "config.json")
 	if err := os.WriteFile(path, []byte(`{"idle_timeout":"bad"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	invalid, err := client.Config(ctx)
-	var apiErr *api.Error
 	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusBadRequest || invalid.Revision == "" ||
 		invalid.Revision == good.Revision || !invalid.Config.Watch.AutoPost {
 		t.Fatalf("GET invalid config: %#v, %v", invalid, err)

@@ -450,7 +450,7 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 	}
 	h.mux.HandleFunc("GET /api/config", func(w http.ResponseWriter, r *http.Request) {
 		config, revision, err := configFile.Load()
-		if errors.Is(err, store.ErrInvalidConfig) {
+		if revision != "" && errors.Is(err, store.ErrInvalidConfig) {
 			writeJSON(w, http.StatusBadRequest, struct {
 				ConfigSnapshot
 				Error string `json:"error"`

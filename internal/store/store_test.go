@@ -85,13 +85,34 @@ func TestConfigRejectsInvalidModelIdleTimeout(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, revision, err := LoadConfigRevision()
-	if !errors.Is(err, ErrInvalidConfig) || revision == "" {
+	if !errors.Is(err, ErrInvalidConfig) || revision != "" {
 		t.Fatalf("loading invalid model idle timeout: revision %q, %v", revision, err)
 	}
 	cfg := DefaultConfig()
 	cfg.Models = map[string]ModelSettings{"m": {IdleTimeout: "bad"}}
-	if _, err := SaveConfigAtRevision(cfg, revision); !errors.Is(err, ErrInvalidConfig) {
+	if err := SaveConfig(cfg); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("saving invalid model idle timeout: %v", err)
+	}
+}
+
+func TestInvalidConfigWithoutFallbackCannotBeOverwritten(t *testing.T) {
+	dir := t.TempDir()
+	t.Cleanup(SetConfigDirForTest(dir))
+	path := filepath.Join(dir, "config.json")
+	data := `{"model":"keep-me","repos":[}`
+	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, revision, err := LoadConfigRevision()
+	if !errors.Is(err, ErrInvalidConfig) || revision != "" {
+		t.Fatalf("invalid config without fallback: revision %q, error %v", revision, err)
+	}
+	if _, err := SaveConfigAtRevision(DefaultConfig(), revision); !errors.Is(err, ErrConfigConflict) {
+		t.Fatalf("save without a revision: got %v, want conflict", err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil || string(got) != data {
+		t.Fatalf("invalid config changed: %q, %v", got, err)
 	}
 }
 
