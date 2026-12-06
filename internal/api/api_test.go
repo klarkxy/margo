@@ -45,7 +45,7 @@ func newAPIFixture(t *testing.T) *apiFixture {
 	ghServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { requests++; http.NotFound(w, r) }))
 	t.Cleanup(ghServer.Close)
 	cfg := func() (store.Config, error) { return store.Config{Model: "m", Language: f.language}, nil }
-	h := NewServer(db, &gh.Client{BaseURL: ghServer.URL, HTTP: ghServer.Client()}, cfg)
+	h := NewServer(db, &gh.Client{BaseURL: ghServer.URL, HTTP: ghServer.Client()}, cfg, nil)
 	state := t.TempDir()
 	ctx, cancel := context.WithCancel(context.Background())
 	addr, stop, err := ListenIn(ctx, h, "", state)
@@ -73,7 +73,7 @@ func (f *apiFixture) request(t *testing.T, method, path, token, host, body strin
 	if token != "" {
 		req.Header.Set("Authorization", token)
 	}
-	h := NewServer(f.db, &gh.Client{}, func() (store.Config, error) { return store.Config{Model: "m", Language: f.language}, nil })
+	h := NewServer(f.db, &gh.Client{}, func() (store.Config, error) { return store.Config{Model: "m", Language: f.language}, nil }, nil)
 	h.token = f.token
 	h.addr = f.addr
 	w := httptest.NewRecorder()

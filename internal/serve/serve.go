@@ -63,11 +63,11 @@ func Run(ctx context.Context, logw io.Writer) error {
 			fmt.Fprintf(logw, "warning: github.user is %q, so watch.who=mine compares PR authors against the bot account and matches nothing; set watch.who to \"all\" or \"requested\" in config.json\n", cfg.GitHub.User)
 		}
 	}
-	loadRuntimeConfig := runtimeConfigLoader(cfg, startupRevision, logw)
+	loadRuntimeConfig, configFile := configLoaders(cfg, startupRevision, logw)
 	svc := service.New(service.Options{DB: db, GitHub: github, LoadConfig: loadRuntimeConfig, Review: nil, Logf: func(format string, args ...any) {
 		fmt.Fprintf(logw, time.Now().Format("2006-01-02 15:04:05")+" "+format+"\n", args...)
 	}})
-	handler := api.NewServer(db, github, loadRuntimeConfig)
+	handler := api.NewServer(db, github, loadRuntimeConfig, configFile)
 	handler.SetWake(svc.Wake)
 	addr, stopServer, err := api.Listen(ctx, handler, "")
 	if err != nil {
@@ -78,29 +78,54 @@ func Run(ctx context.Context, logw io.Writer) error {
 	return svc.Run(ctx)
 }
 
-func runtimeConfigLoader(startup store.Config, startupRevision string, logw io.Writer) func() (store.Config, error) {
+func configLoaders(startup store.Config, startupRevision string, logw io.Writer) (func() (store.Config, error), *api.ConfigFile) {
 	var mu sync.Mutex
 	lastGood := startup
 	hadConfigFile := startupRevision != store.MissingConfigRevision
 	lastError := ""
-	return func() (store.Config, error) {
-		mu.Lock()
-		defer mu.Unlock()
+	read := func() (store.Config, string, error) {
 		cfg, revision, err := store.LoadConfigRevision()
 		if err == nil && revision == store.MissingConfigRevision && hadConfigFile {
-			err = os.ErrNotExist
+			err = errors.New("config.json is missing; restore it before editing")
 		}
+		if err == nil {
+			lastGood = cfg
+			lastGood.GitHub = startup.GitHub
+			hadConfigFile = revision != store.MissingConfigRevision
+			lastError = ""
+		}
+		return cfg, revision, err
+	}
+	loadRuntime := func() (store.Config, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		_, _, err := read()
 		if err != nil {
 			if err.Error() != lastError {
 				fmt.Fprintf(logw, "reload config.json failed; using last valid configuration: %v\n", err)
 				lastError = err.Error()
 			}
-			return lastGood, nil
 		}
-		cfg.GitHub = startup.GitHub
-		lastGood = cfg
-		hadConfigFile = revision != store.MissingConfigRevision
-		lastError = ""
 		return lastGood, nil
 	}
+	file := &api.ConfigFile{
+		Load: func() (store.Config, string, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return read()
+		},
+		Save: func(cfg store.Config, revision string) (string, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if hadConfigFile && revision == store.MissingConfigRevision {
+				return "", store.ErrConfigConflict
+			}
+			next, err := store.SaveConfigAtRevision(cfg, revision)
+			if err == nil {
+				hadConfigFile = true
+			}
+			return next, err
+		},
+	}
+	return loadRuntime, file
 }

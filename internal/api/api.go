@@ -216,7 +216,15 @@ func cloneMetrics(m Metrics) Metrics {
 	return out
 }
 
-func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)) *Handler {
+type ConfigFile struct {
+	Load func() (store.Config, string, error)
+	Save func(store.Config, string) (string, error)
+}
+
+func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error), configFile *ConfigFile) *Handler {
+	if configFile == nil {
+		configFile = &ConfigFile{Load: store.LoadConfigRevision, Save: store.SaveConfigAtRevision}
+	}
 	h := &Handler{mux: http.NewServeMux()}
 	h.mux.HandleFunc("GET /api/status", func(w http.ResponseWriter, r *http.Request) {
 		counts, publishCounts, watchHour, watchDay, err := db.JobStatusSummary(time.Now())
@@ -441,7 +449,7 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 		}
 	}
 	h.mux.HandleFunc("GET /api/config", func(w http.ResponseWriter, r *http.Request) {
-		config, revision, err := store.LoadConfigRevision()
+		config, revision, err := configFile.Load()
 		if err != nil {
 			writeError(w, err)
 			return
@@ -463,7 +471,7 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 			next.Repos[i].Name = strings.TrimSpace(next.Repos[i].Name)
 			next.Repos[i].Path = strings.TrimSpace(next.Repos[i].Path)
 		}
-		revision, err := store.SaveConfigAtRevision(next, update.Revision)
+		revision, err := configFile.Save(next, update.Revision)
 		if err != nil {
 			writeError(w, err)
 			return

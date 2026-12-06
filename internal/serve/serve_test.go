@@ -3,12 +3,15 @@ package serve
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -38,7 +41,7 @@ func TestRuntimeConfigKeepsLastValidSnapshotAndStartupIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	var logs bytes.Buffer
-	load := runtimeConfigLoader(start, revision, &logs)
+	load, _ := configLoaders(start, revision, &logs)
 	path := filepath.Join(dir, "config.json")
 
 	want := start
@@ -86,7 +89,7 @@ func TestRuntimeConfigAllowsMissingFileUntilFirstSave(t *testing.T) {
 		t.Fatal(err)
 	}
 	var logs bytes.Buffer
-	load := runtimeConfigLoader(start, revision, &logs)
+	load, _ := configLoaders(start, revision, &logs)
 	if cfg, err := load(); err != nil || cfg.Plan != start.Plan || logs.Len() != 0 {
 		t.Fatalf("load before first save: %#v, %v, logs %q", cfg, err, logs.String())
 	}
@@ -102,5 +105,61 @@ func TestRuntimeConfigAllowsMissingFileUntilFirstSave(t *testing.T) {
 	}
 	if cfg, err := load(); err != nil || cfg.Model != start.Model {
 		t.Fatalf("load after deletion: %#v, %v", cfg, err)
+	}
+}
+
+func TestConfigAPIDoesNotOfferDefaultsAfterConfigDisappears(t *testing.T) {
+	dir := t.TempDir()
+	t.Cleanup(store.SetConfigDirForTest(dir))
+	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	db, err := store.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	load, file := configLoaders(store.DefaultConfig(), store.MissingConfigRevision, io.Discard)
+	state := t.TempDir()
+	_, stop, err := api.ListenIn(ctx, api.NewServer(db, nil, load, file), "", state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	client, err := api.DiscoverIn(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstRun, err := client.Config(ctx)
+	if err != nil || firstRun.Revision != store.MissingConfigRevision {
+		t.Fatalf("GET before first save: %#v, %v", firstRun, err)
+	}
+	cfg := firstRun.Config
+	cfg.Watch.AutoPost = true
+	if _, err := client.SaveConfig(ctx, cfg, firstRun.Revision); err != nil {
+		t.Fatal(err)
+	}
+	if applied, err := load(); err != nil || !applied.Watch.AutoPost {
+		t.Fatalf("runtime did not load the saved setting: %#v, %v", applied, err)
+	}
+	path := filepath.Join(dir, "config.json")
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	var apiErr *api.Error
+	if _, err := client.Config(ctx); !errors.As(err, &apiErr) || apiErr.Status != http.StatusInternalServerError {
+		t.Fatalf("GET after deletion: got %v, want a config read error", err)
+	}
+	if _, err := client.SaveConfig(ctx, firstRun.Config, firstRun.Revision); !errors.As(err, &apiErr) || apiErr.Status != http.StatusConflict {
+		t.Fatalf("PUT with a stale first-run revision: got %v, want 409", err)
+	}
+	if applied, err := load(); err != nil || !applied.Watch.AutoPost {
+		t.Fatalf("runtime lost the retained setting: %#v, %v", applied, err)
+	}
+	if err := store.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if restored, err := client.Config(ctx); err != nil || !restored.Config.Watch.AutoPost || restored.Revision == store.MissingConfigRevision {
+		t.Fatalf("GET after restoring the config: %#v, %v", restored, err)
 	}
 }

@@ -959,7 +959,7 @@ func TestWorkerAutoPostFailureLeavesDraftOpenUnclaimedAndLogs(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	stateDir := t.TempDir()
-	_, stop, err := api.ListenIn(ctx, api.NewServer(f.db, f.svc.github, f.svc.loadConfig), "", stateDir)
+	_, stop, err := api.ListenIn(ctx, api.NewServer(f.db, f.svc.github, f.svc.loadConfig, nil), "", stateDir)
 	if err != nil {
 		t.Fatal(err)
 	}
