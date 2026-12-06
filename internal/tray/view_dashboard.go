@@ -69,8 +69,9 @@ func (m *Model) navBar(c *ui.Context, jobs []store.Job, drafts []store.Draft) {
 			wbBadge++
 		}
 	}
+	resolved := resolvedDrafts(drafts)
 	for _, j := range jobs {
-		if j.Status == store.JobStatusRunning || j.Status == store.JobStatusQueued || relevantError(j) {
+		if j.Status == store.JobStatusRunning || j.Status == store.JobStatusQueued || relevantError(j, resolved) {
 			wbBadge++
 		}
 	}
@@ -175,14 +176,14 @@ func (m *Model) navBar(c *ui.Context, jobs []store.Job, drafts []store.Draft) {
 	}
 }
 
-func matchesQueueFilter(job store.Job, filter int) bool {
+func matchesQueueFilter(job store.Job, filter int, resolved map[string]bool) bool {
 	switch filter {
 	case 1:
 		return job.Status == store.JobStatusRunning
 	case 2:
 		return job.Status == store.JobStatusQueued
 	case 3:
-		return relevantError(job)
+		return relevantError(job, resolved)
 	case 4:
 		return job.Status == store.JobStatusDone
 	default:

@@ -173,6 +173,46 @@ func TestRefreshAutoPostFailure(t *testing.T) {
 	}
 }
 
+func TestPostedDraftClearsActiveAutoPostFailure(t *testing.T) {
+	d := draft("d1")
+	job := store.Job{
+		ID: 1, Repo: "o/r", Number: 7, Status: store.JobStatusDone, DraftID: d.ID,
+		JobPublication: store.JobPublication{PublishStatus: store.JobPublishFailed, PublishError: "GitHub unavailable"},
+	}
+	f := &fakeClient{
+		status: api.Status{Language: "en"},
+		jobs:   []store.Job{job},
+		drafts: []store.Draft{d},
+		pulls:  []store.Pull{{Repo: "o/r", Number: 7, Tracked: true, State: "open", Eligible: true}},
+	}
+	m := NewModel(f)
+	ctx := context.Background()
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if m.TrayState() != StateError || !matchesQueueFilter(job, 3, resolvedDrafts(f.drafts)) {
+		t.Fatal("expected an active publication failure before posting")
+	}
+	if err := m.PreparePublish(ctx, d.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.ConfirmPublish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	f.drafts[0].Status = store.DraftPosted
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if m.TrayState() != StateIdle || !strings.Contains(m.Tooltip(), "0 errors") || matchesQueueFilter(job, 3, resolvedDrafts(f.drafts)) {
+		t.Fatalf("publication failure still active: state=%v tooltip=%q", m.TrayState(), m.Tooltip())
+	}
+	groups := m.Groups()
+	item := groups[0].Items[0]
+	if item.Badge == BadgeError || matchesTab(item, 3) || len(item.Jobs) != 1 || item.Jobs[0].JobPublication.PublishError != job.PublishError {
+		t.Fatalf("expected a historical publication failure only: %+v", item)
+	}
+}
+
 func TestRefreshPostedDraftEvent(t *testing.T) {
 	posted := draft("d1")
 	posted.Status = store.DraftPosted

@@ -82,12 +82,7 @@ func matchesTab(item PRItem, tab int) bool {
 		}
 		return false
 	case 3:
-		for _, j := range item.Jobs {
-			if relevantError(j) {
-				return true
-			}
-		}
-		return false
+		return item.Badge == BadgeError
 	default:
 		return true
 	}
@@ -161,7 +156,7 @@ func (m *Model) View(c *ui.Context) {
 			default:
 				var filtered []RepoGroup
 				ui.Split(c, &m.sidebarWidth, func() {
-					filtered = m.sidebar(c, jobs, allGroups)
+					filtered = m.sidebar(c, jobs, allGroups, drafts)
 				}, func() {
 					m.detail(c, jobs, allGroups, filtered)
 				}).Grow(1)
@@ -297,13 +292,14 @@ func (m *Model) quotaMeterButton(c *ui.Context, label string, used, limit int, c
 func (m *Model) tickerBar(c *ui.Context, status api.Status, jobs []store.Job, drafts []store.Draft, online bool, lastErr error) {
 	pal := dohnaPal(c)
 	var running, queued, pending, errCount int
+	resolved := resolvedDrafts(drafts)
 	for _, job := range jobs {
 		switch {
 		case job.Status == store.JobStatusRunning:
 			running++
 		case job.Status == store.JobStatusQueued:
 			queued++
-		case relevantError(job):
+		case relevantError(job, resolved):
 			errCount++
 		}
 	}
@@ -398,7 +394,7 @@ func (m *Model) tickerMetric(c *ui.Context, label string, count int, highlight u
 
 // --- STAGE 01: UNIFIED REVIEW WORKBENCH (Enqueue + Queue + PR Inspector) ---
 
-func (m *Model) sidebar(c *ui.Context, jobs []store.Job, allGroups []RepoGroup) []RepoGroup {
+func (m *Model) sidebar(c *ui.Context, jobs []store.Job, allGroups []RepoGroup, drafts []store.Draft) []RepoGroup {
 	pal := dohnaPal(c)
 	cfgSnap, _ := m.ConfigAndMetrics()
 	var filtered []RepoGroup
@@ -427,7 +423,7 @@ func (m *Model) sidebar(c *ui.Context, jobs []store.Job, allGroups []RepoGroup) 
 			})
 
 			if m.WBMode() == 1 {
-				m.sidebarJobsQueue(c, jobs, allGroups)
+				m.sidebarJobsQueue(c, jobs, allGroups, resolvedDrafts(drafts))
 				filtered = allGroups
 				return
 			}
@@ -486,7 +482,7 @@ func (m *Model) sidebarEnqueueBox(c *ui.Context, cfg store.Config, allGroups []R
 	var candidates []PRItem
 	for _, g := range allGroups {
 		for _, it := range g.Items {
-			if !it.HasDraft && !hasActiveOrRecentErrorJob(it.Jobs) && !it.ReviewedCurrentHead {
+			if !it.HasDraft && it.Badge != BadgeError && !hasActiveOrRecentErrorJob(it.Jobs) && !it.ReviewedCurrentHead {
 				candidates = append(candidates, it)
 				if len(candidates) >= 3 {
 					break
@@ -608,7 +604,7 @@ func (m *Model) sidebarEnqueueBox(c *ui.Context, cfg store.Config, allGroups []R
 		})
 }
 
-func (m *Model) sidebarJobsQueue(c *ui.Context, jobs []store.Job, allGroups []RepoGroup) {
+func (m *Model) sidebarJobsQueue(c *ui.Context, jobs []store.Job, allGroups []RepoGroup, resolved map[string]bool) {
 	pal := dohnaPal(c)
 	reviewable := map[string]bool{}
 	for _, g := range allGroups {
@@ -629,7 +625,7 @@ func (m *Model) sidebarJobsQueue(c *ui.Context, jobs []store.Job, allGroups []Re
 		ui.Column(c).Gap(8).Padding(0, 4, 8, 0).Children(func() {
 			shown := 0
 			for _, job := range jobs {
-				if !matchesQueueFilter(job, m.queueFilter) {
+				if !matchesQueueFilter(job, m.queueFilter, resolved) {
 					continue
 				}
 				shown++
@@ -706,7 +702,7 @@ func (m *Model) sidebarItemCard(c *ui.Context, item PRItem, selected bool) {
 
 	var errJobID int64
 	for _, j := range item.Jobs {
-		if j.Status == store.JobStatusError && relevantError(j) {
+		if j.Status == store.JobStatusError && relevantError(j, nil) {
 			errJobID = j.ID
 			break
 		}
@@ -974,7 +970,7 @@ func (m *Model) jobRow(c *ui.Context, job store.Job) {
 					ui.Text(c, job.StartedAt.Format("15:04:05")).FontSize(11).TextColor(pal.Dim).NoWrap()
 				}
 				ui.Spacer(c)
-				if job.Status == store.JobStatusError && relevantError(job) {
+				if job.Status == store.JobStatusError && relevantError(job, nil) {
 					if dohnaButtonSmall(c, m.Text("retry"), variantPrimary).Clicked() {
 						m.Run(func(ctx context.Context) error { return m.RetryJob(ctx, job.ID) })
 					}

@@ -80,8 +80,18 @@ type notifyKey struct {
 	kind  string
 }
 
-func relevantError(job store.Job) bool {
-	return (job.Status == store.JobStatusError || job.PublishStatus == store.JobPublishFailed) &&
+func resolvedDrafts(drafts []store.Draft) map[string]bool {
+	resolved := map[string]bool{}
+	for _, draft := range drafts {
+		if draft.Status == store.DraftPosted || draft.Status == store.DraftDiscarded {
+			resolved[draft.ID] = true
+		}
+	}
+	return resolved
+}
+
+func relevantError(job store.Job, resolved map[string]bool) bool {
+	return (job.Status == store.JobStatusError || (job.PublishStatus == store.JobPublishFailed && !resolved[job.DraftID])) &&
 		(job.FinishedAt == nil || time.Since(*job.FinishedAt) < 7*24*time.Hour)
 }
 
@@ -309,6 +319,7 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 	var markKeys []notifyKey
 	var postedCandidates []postedCandidate
 	if ready {
+		resolved := resolvedDrafts(drafts)
 		for _, job := range jobs {
 			draftKey := notifyKey{jobID: job.ID, kind: "draft"}
 			postedKey := notifyKey{jobID: job.ID, kind: "posted"}
@@ -319,7 +330,7 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 			old, seen := oldJobs[job.ID]
 			newlyTerminal := terminal(job.Status) && (!seen || old.Status != job.Status)
 			if job.Status == store.JobStatusDone && job.PublishStatus == store.JobPublishFailed {
-				if (!seen || old.PublishStatus != store.JobPublishFailed) && relevantError(job) && !notified[errorKey] {
+				if (!seen || old.PublishStatus != store.JobPublishFailed) && relevantError(job, resolved) && !notified[errorKey] {
 					events = append(events, EventJobError{Repo: job.Repo, Number: job.Number, JobID: job.ID, Error: job.PublishError, Publish: true})
 					markKeys = append(markKeys, errorKey)
 				}
@@ -393,8 +404,9 @@ func (m *Model) TrayState() State {
 	if !online {
 		return StateOffline
 	}
+	resolved := resolvedDrafts(drafts)
 	for _, job := range jobs {
-		if relevantError(job) {
+		if relevantError(job, resolved) {
 			return StateError
 		}
 	}
@@ -417,6 +429,7 @@ func (m *Model) Tooltip() string {
 		return m.Text("tipOffline")
 	}
 	var running, queued, pending, errorsCount int
+	resolved := resolvedDrafts(drafts)
 	for _, job := range jobs {
 		if job.Status == store.JobStatusRunning {
 			running++
@@ -424,7 +437,7 @@ func (m *Model) Tooltip() string {
 		if job.Status == store.JobStatusQueued {
 			queued++
 		}
-		if relevantError(job) {
+		if relevantError(job, resolved) {
 			errorsCount++
 		}
 	}
@@ -438,6 +451,7 @@ func (m *Model) Tooltip() string {
 
 func (m *Model) Groups() []RepoGroup {
 	_, jobs, pulls, drafts, _, _ := m.Snapshot()
+	resolved := resolvedDrafts(drafts)
 	items := map[string]*PRItem{}
 	key := func(repo string, number int) string { return strings.ToLower(repo) + "#" + fmt.Sprint(number) }
 	ensure := func(repo string, number int) *PRItem {
@@ -460,7 +474,7 @@ func (m *Model) Groups() []RepoGroup {
 		item.Tracked = true
 	}
 	for _, job := range jobs {
-		include := job.Status == store.JobStatusQueued || job.Status == store.JobStatusRunning || relevantError(job)
+		include := job.Status == store.JobStatusQueued || job.Status == store.JobStatusRunning || relevantError(job, resolved)
 		isHistory := job.Status == store.JobStatusDone || job.Status == store.JobStatusCanceled
 		item := items[key(job.Repo, job.Number)]
 		if item != nil && job.Status == store.JobStatusDone && item.HeadSHA != "" && strings.EqualFold(job.HeadSHA, item.HeadSHA) {
@@ -503,7 +517,7 @@ func (m *Model) Groups() []RepoGroup {
 			filtered := item.Jobs[:0]
 			historyCount := 0
 			for _, job := range item.Jobs {
-				if !relevantError(job) && (job.Status == store.JobStatusDone || job.Status == store.JobStatusCanceled) {
+				if !relevantError(job, resolved) && (job.Status == store.JobStatusDone || job.Status == store.JobStatusCanceled) {
 					if historyCount >= maxTrackedHistoryJobs {
 						continue
 					}
@@ -513,7 +527,7 @@ func (m *Model) Groups() []RepoGroup {
 			}
 			item.Jobs = filtered
 		}
-		item.Badge = badgeFor(*item)
+		item.Badge = badgeFor(*item, resolved)
 		groups[item.Repo] = append(groups[item.Repo], *item)
 	}
 	out := make([]RepoGroup, 0, len(groups))
@@ -563,9 +577,9 @@ func groupRank(g RepoGroup) int {
 	return best
 }
 
-func badgeFor(item PRItem) Badge {
+func badgeFor(item PRItem, resolved map[string]bool) Badge {
 	for _, job := range item.Jobs {
-		if relevantError(job) {
+		if relevantError(job, resolved) {
 			return BadgeError
 		}
 	}
@@ -582,7 +596,7 @@ func badgeFor(item PRItem) Badge {
 			return BadgeQueued
 		}
 	}
-	if !item.Eligible && !hasActiveOrRecentErrorJob(item.Jobs) {
+	if !item.Eligible {
 		return BadgeManual
 	}
 	return BadgeNone
@@ -1288,7 +1302,7 @@ func allDisplayRoles(raw string) []string {
 
 func hasActiveOrRecentErrorJob(jobs []store.Job) bool {
 	for _, j := range jobs {
-		if j.Status == store.JobStatusRunning || j.Status == store.JobStatusQueued || relevantError(j) {
+		if j.Status == store.JobStatusRunning || j.Status == store.JobStatusQueued || (j.Status == store.JobStatusError && relevantError(j, nil)) {
 			return true
 		}
 	}
