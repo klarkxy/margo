@@ -895,6 +895,9 @@ func (s *Service) startJob(parent, jobParent context.Context, releaseSlot func()
 			update.DraftID = &result.Draft.ID
 		}
 		if result.Review.LogDir != "" {
+			if job.LogDir != "" && job.LogDir != result.Review.LogDir {
+				mergePriorUsageFile(job.LogDir, result.Review.LogDir)
+			}
 			update.LogDir = &result.Review.LogDir
 		}
 		_ = s.db.UpdateJob(job.ID, update)
@@ -964,4 +967,32 @@ func (s *Service) startJob(parent, jobParent context.Context, releaseSlot func()
 			wakeAfterExit = true
 		}
 	}()
+}
+
+// mergePriorUsageFile carries forward token usage recorded in a previous
+// attempt's log directory before UpdateJob overwrites job.LogDir on retry.
+func mergePriorUsageFile(priorDir, nextDir string) {
+	priorData, err := os.ReadFile(filepath.Join(priorDir, "usage.json"))
+	if err != nil {
+		return
+	}
+	var prior review.UsageReport
+	if err := json.Unmarshal(priorData, &prior); err != nil || prior.Total.Total() == 0 {
+		return
+	}
+	var current review.UsageReport
+	nextPath := filepath.Join(nextDir, "usage.json")
+	if nextData, err := os.ReadFile(nextPath); err == nil {
+		_ = json.Unmarshal(nextData, &current)
+	}
+	current.Total.Add(prior.Total)
+	current.CacheHitRate = current.Total.CacheHitRate()
+	current.ReasoningTokens = current.Total.Reasoning
+	current.ReasoningShare = current.Total.ReasoningShare()
+	out, err := json.MarshalIndent(current, "", "  ")
+	if err != nil {
+		return
+	}
+	out = append(out, '\n')
+	_ = os.WriteFile(nextPath, out, 0o600)
 }
