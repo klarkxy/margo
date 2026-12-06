@@ -30,8 +30,15 @@ func TestRuntimeConfigKeepsLastValidSnapshotAndStartupIdentity(t *testing.T) {
 	start := store.DefaultConfig()
 	start.Model = "startup-model"
 	start.GitHub.User = "startup-user"
+	if err := store.SaveConfig(start); err != nil {
+		t.Fatal(err)
+	}
+	_, revision, err := store.LoadConfigRevision()
+	if err != nil {
+		t.Fatal(err)
+	}
 	var logs bytes.Buffer
-	load := runtimeConfigLoader(start, &logs)
+	load := runtimeConfigLoader(start, revision, &logs)
 	path := filepath.Join(dir, "config.json")
 
 	want := start
@@ -60,8 +67,40 @@ func TestRuntimeConfigKeepsLastValidSnapshotAndStartupIdentity(t *testing.T) {
 	want.Model = next.Model
 	assertConfig()
 
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	assertConfig()
+
 	if err := os.WriteFile(path, []byte(`{"model":"invalid-model","watch":{"interval":"bad"}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	assertConfig()
+}
+
+func TestRuntimeConfigAllowsMissingFileUntilFirstSave(t *testing.T) {
+	dir := t.TempDir()
+	t.Cleanup(store.SetConfigDirForTest(dir))
+	start, revision, err := store.LoadConfigRevision()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	load := runtimeConfigLoader(start, revision, &logs)
+	if cfg, err := load(); err != nil || cfg.Plan != start.Plan || logs.Len() != 0 {
+		t.Fatalf("load before first save: %#v, %v, logs %q", cfg, err, logs.String())
+	}
+	start.Model = "first-model"
+	if err := store.SaveConfig(start); err != nil {
+		t.Fatal(err)
+	}
+	if cfg, err := load(); err != nil || cfg.Model != start.Model {
+		t.Fatalf("load after first save: %#v, %v", cfg, err)
+	}
+	if err := os.Remove(filepath.Join(dir, "config.json")); err != nil {
+		t.Fatal(err)
+	}
+	if cfg, err := load(); err != nil || cfg.Model != start.Model {
+		t.Fatalf("load after deletion: %#v, %v", cfg, err)
+	}
 }

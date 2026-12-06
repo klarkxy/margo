@@ -39,7 +39,7 @@ func Run(ctx context.Context, logw io.Writer) error {
 		return ErrAlreadyRunning
 	}
 	defer lock.Unlock()
-	cfg, err := store.LoadConfig()
+	cfg, startupRevision, err := store.LoadConfigRevision()
 	if err != nil {
 		return fmt.Errorf("load startup config: %w", err)
 	}
@@ -63,7 +63,7 @@ func Run(ctx context.Context, logw io.Writer) error {
 			fmt.Fprintf(logw, "warning: github.user is %q, so watch.who=mine compares PR authors against the bot account and matches nothing; set watch.who to \"all\" or \"requested\" in config.json\n", cfg.GitHub.User)
 		}
 	}
-	loadRuntimeConfig := runtimeConfigLoader(cfg, logw)
+	loadRuntimeConfig := runtimeConfigLoader(cfg, startupRevision, logw)
 	svc := service.New(service.Options{DB: db, GitHub: github, LoadConfig: loadRuntimeConfig, Review: nil, Logf: func(format string, args ...any) {
 		fmt.Fprintf(logw, time.Now().Format("2006-01-02 15:04:05")+" "+format+"\n", args...)
 	}})
@@ -78,14 +78,18 @@ func Run(ctx context.Context, logw io.Writer) error {
 	return svc.Run(ctx)
 }
 
-func runtimeConfigLoader(startup store.Config, logw io.Writer) func() (store.Config, error) {
+func runtimeConfigLoader(startup store.Config, startupRevision string, logw io.Writer) func() (store.Config, error) {
 	var mu sync.Mutex
 	lastGood := startup
+	hadConfigFile := startupRevision != store.MissingConfigRevision
 	lastError := ""
 	return func() (store.Config, error) {
 		mu.Lock()
 		defer mu.Unlock()
-		cfg, err := store.LoadConfig()
+		cfg, revision, err := store.LoadConfigRevision()
+		if err == nil && revision == store.MissingConfigRevision && hadConfigFile {
+			err = os.ErrNotExist
+		}
 		if err != nil {
 			if err.Error() != lastError {
 				fmt.Fprintf(logw, "reload config.json failed; using last valid configuration: %v\n", err)
@@ -95,6 +99,7 @@ func runtimeConfigLoader(startup store.Config, logw io.Writer) func() (store.Con
 		}
 		cfg.GitHub = startup.GitHub
 		lastGood = cfg
+		hadConfigFile = revision != store.MissingConfigRevision
 		lastError = ""
 		return lastGood, nil
 	}

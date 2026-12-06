@@ -181,6 +181,8 @@ func LoadConfig() (Config, error) {
 	return cfg, err
 }
 
+const MissingConfigRevision = "missing"
+
 func LoadConfigRevision() (Config, string, error) {
 	cfg := DefaultConfig()
 	path, err := ConfigPath()
@@ -191,7 +193,7 @@ func LoadConfigRevision() (Config, string, error) {
 	if err != nil {
 		return cfg, "", err
 	}
-	if revision == "missing" {
+	if revision == MissingConfigRevision {
 		return cfg, revision, nil
 	}
 	parsed := &cfg
@@ -237,7 +239,7 @@ func readConfigData(path string) ([]byte, string, error) {
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		if info, statErr := os.Lstat(path); statErr != nil || info.Mode()&os.ModeSymlink == 0 {
-			return nil, "missing", nil
+			return nil, MissingConfigRevision, nil
 		}
 	}
 	if err != nil {
