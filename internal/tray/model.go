@@ -64,10 +64,11 @@ type EventDraftPosted struct {
 }
 
 type EventJobError struct {
-	Repo   string
-	Number int
-	JobID  int64
-	Error  string
+	Repo    string
+	Number  int
+	JobID   int64
+	Error   string
+	Publish bool
 }
 
 func (EventDraftReady) trayEvent()  {}
@@ -80,7 +81,8 @@ type notifyKey struct {
 }
 
 func relevantError(job store.Job) bool {
-	return job.Status == store.JobStatusError && (job.FinishedAt == nil || time.Since(*job.FinishedAt) < 7*24*time.Hour)
+	return (job.Status == store.JobStatusError || job.PublishStatus == store.JobPublishFailed) &&
+		(job.FinishedAt == nil || time.Since(*job.FinishedAt) < 7*24*time.Hour)
 }
 
 type State int
@@ -316,6 +318,13 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 			}
 			old, seen := oldJobs[job.ID]
 			newlyTerminal := terminal(job.Status) && (!seen || old.Status != job.Status)
+			if job.Status == store.JobStatusDone && job.PublishStatus == store.JobPublishFailed {
+				if (!seen || old.PublishStatus != store.JobPublishFailed) && relevantError(job) && !notified[errorKey] {
+					events = append(events, EventJobError{Repo: job.Repo, Number: job.Number, JobID: job.ID, Error: job.PublishError, Publish: true})
+					markKeys = append(markKeys, errorKey)
+				}
+				continue
+			}
 			if newlyTerminal && job.Status == store.JobStatusDone && job.DraftID != "" {
 				if draft, ok := openDrafts[job.DraftID]; ok && !notified[draftKey] {
 					events = append(events, EventDraftReady{Repo: job.Repo, Number: job.Number, DraftID: job.DraftID, Findings: countPostable(draft.Findings), JobID: job.ID})
@@ -494,7 +503,7 @@ func (m *Model) Groups() []RepoGroup {
 			filtered := item.Jobs[:0]
 			historyCount := 0
 			for _, job := range item.Jobs {
-				if job.Status == store.JobStatusDone || job.Status == store.JobStatusCanceled {
+				if !relevantError(job) && (job.Status == store.JobStatusDone || job.Status == store.JobStatusCanceled) {
 					if historyCount >= maxTrackedHistoryJobs {
 						continue
 					}

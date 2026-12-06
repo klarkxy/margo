@@ -706,7 +706,7 @@ func (m *Model) sidebarItemCard(c *ui.Context, item PRItem, selected bool) {
 
 	var errJobID int64
 	for _, j := range item.Jobs {
-		if relevantError(j) {
+		if j.Status == store.JobStatusError && relevantError(j) {
 			errJobID = j.ID
 			break
 		}
@@ -974,7 +974,7 @@ func (m *Model) jobRow(c *ui.Context, job store.Job) {
 					ui.Text(c, job.StartedAt.Format("15:04:05")).FontSize(11).TextColor(pal.Dim).NoWrap()
 				}
 				ui.Spacer(c)
-				if relevantError(job) {
+				if job.Status == store.JobStatusError && relevantError(job) {
 					if dohnaButtonSmall(c, m.Text("retry"), variantPrimary).Clicked() {
 						m.Run(func(ctx context.Context) error { return m.RetryJob(ctx, job.ID) })
 					}

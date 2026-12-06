@@ -135,6 +135,44 @@ func TestRefreshEventsAndOffline(t *testing.T) {
 	}
 }
 
+func TestRefreshAutoPostFailure(t *testing.T) {
+	for _, draftStatus := range []string{store.DraftOpen, store.DraftStale} {
+		t.Run(draftStatus, func(t *testing.T) {
+			f := &fakeClient{status: api.Status{Language: "en"}, jobs: []store.Job{{ID: 1, Repo: "o/r", Number: 7, Status: store.JobStatusRunning}}}
+			m := NewModel(f)
+			ctx := context.Background()
+			if _, err := m.Refresh(ctx); err != nil {
+				t.Fatal(err)
+			}
+			f.jobs[0].Status = store.JobStatusDone
+			f.jobs[0].DraftID = "d1"
+			f.jobs[0].PublishStatus = store.JobPublishFailed
+			f.jobs[0].PublishError = "GitHub unavailable"
+			d := draft("d1")
+			d.Status = draftStatus
+			f.drafts = []store.Draft{d}
+			events, err := m.Refresh(ctx)
+			if err != nil || len(events) != 1 {
+				t.Fatalf("events=%#v err=%v", events, err)
+			}
+			_, body, _ := NotificationText("en", events[0])
+			if !strings.Contains(body, "could not auto-post") || !strings.Contains(body, "GitHub unavailable") {
+				t.Fatalf("notification: %q", body)
+			}
+			if m.TrayState() != StateError || !strings.Contains(m.Tooltip(), "1 errors") {
+				t.Fatalf("state=%v tooltip=%q", m.TrayState(), m.Tooltip())
+			}
+			groups := m.Groups()
+			if len(groups) != 1 || len(groups[0].Items) != 1 || groups[0].Items[0].Badge != BadgeError || !matchesTab(groups[0].Items[0], 3) {
+				t.Fatalf("error groups: %+v", groups)
+			}
+			if events, err := m.Refresh(ctx); err != nil || len(events) != 0 {
+				t.Fatalf("repeated events=%#v err=%v", events, err)
+			}
+		})
+	}
+}
+
 func TestRefreshPostedDraftEvent(t *testing.T) {
 	posted := draft("d1")
 	posted.Status = store.DraftPosted
