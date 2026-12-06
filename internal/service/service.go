@@ -853,11 +853,13 @@ func (s *Service) autoPostDraft(ctx context.Context, job store.Job, draftID stri
 	if job.Kind != store.JobKindWatch || draftID == "" {
 		return outcome
 	}
-	load := s.loadForPost
-	if load == nil {
-		load = s.loadConfig
+	cfg, err := s.loadConfig()
+	if err == nil && s.loadForPost != nil {
+		if !cfg.Watch.AutoPost || !s.configuredWatchRepo(cfg, job.Repo) {
+			return outcome
+		}
+		cfg, err = s.loadForPost()
 	}
-	cfg, err := load()
 	if err != nil {
 		outcome.PublishStatus = store.JobPublishFailed
 		outcome.PublishError = llm.SanitizeErrorText(fmt.Sprintf("load config: %v", err))

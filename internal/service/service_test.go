@@ -715,12 +715,22 @@ func TestWorkerAutoPostKeepsUnverifiedFindingsLocal(t *testing.T) {
 
 func TestWorkerAutoPostDisabledLeavesDraftOpen(t *testing.T) {
 	f, jobID, draft, _ := setupAutoPostWorkerTest(t, store.JobKindWatch, false, []finding.Finding{autoPostTestFinding()})
+	f.svc.loadForPost = func() (store.Config, error) {
+		return store.Config{}, errors.New("config.json is missing")
+	}
 	if err := f.svc.WorkOnce(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, func() bool { j, _ := f.db.GetJob(jobID); return j.Status == store.JobStatusDone })
 	if got := f.reviewPosts.Load(); got != 0 {
 		t.Fatalf("CreateReview calls %d", got)
+	}
+	job, err := f.db.GetJob(jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.PublishStatus != store.JobPublishNone || job.PublishError != "" || len(job.PublishWarnings) != 0 {
+		t.Fatalf("publication: %+v", job.JobPublication)
 	}
 	loaded, err := f.db.LoadDraft(draft.ID)
 	if err != nil {
