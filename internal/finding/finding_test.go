@@ -194,6 +194,42 @@ func TestDedupePR8HiddenAuthorRoles(t *testing.T) {
 	}
 }
 
+func TestDedupePreservesInlineAnchorOverHigherSeverityNonInline(t *testing.T) {
+	const dashboard = "internal/tray/view_dashboard.go"
+	const service = "internal/service/service.go"
+	evidence := []Ref{
+		{Path: dashboard, StartLine: 384, EndLine: 394},
+		{Path: service, StartLine: 225, EndLine: 230},
+	}
+	inline := Finding{
+		Kind: KindBug, Severity: SeverityLow, Inline: true, Path: dashboard, StartLine: 384, EndLine: 394,
+		Title: "Hidden dashboard roles remain active", Evidence: evidence,
+	}
+	overlap := Finding{
+		Kind: KindBug, Severity: SeverityLow, Inline: true, Path: dashboard, StartLine: 390, EndLine: 396,
+		Title: "Hidden roles cannot be toggled",
+	}
+	nonInline := Finding{
+		ID: "high", Kind: KindBug, Severity: SeverityHigh, Path: service, StartLine: 225, EndLine: 230,
+		Title: "Hidden roles bypass the dashboard filter", Scenario: "Polling still accepts hidden roles.", Evidence: evidence,
+	}
+	out := Dedupe([]Finding{inline, overlap, nonInline})
+	if len(out) != 1 {
+		t.Fatalf("got %d findings, want one", len(out))
+	}
+	got := out[0]
+	if got.Path != dashboard || !got.Inline || got.StartLine != 384 || got.EndLine != 396 {
+		t.Fatalf("inline dashboard union was lost: %#v", got)
+	}
+	if got.ID != nonInline.ID || got.Severity != nonInline.Severity || got.Title != nonInline.Title || got.Scenario != nonInline.Scenario {
+		t.Errorf("higher-severity content was lost: %#v", got)
+	}
+	ref := Ref{Path: service, StartLine: 225, EndLine: 230, Note: nonInline.Title + " — " + nonInline.Scenario}
+	if !slices.Contains(got.Evidence, ref) {
+		t.Errorf("non-inline service location was lost: %#v", got.Evidence)
+	}
+}
+
 func TestDedupeDoesNotMatchEvidenceInsideAnUnrelatedAnchor(t *testing.T) {
 	evidence := []Ref{
 		{Path: "a.go", StartLine: 30, EndLine: 32},

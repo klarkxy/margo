@@ -203,17 +203,27 @@ func mergeSeparateAnchors(a, b Finding) Finding {
 		a, b = b, a
 	}
 	a.Evidence = unionEvidence(a.Evidence, b.Evidence)
+	related := []Ref{relatedAnchor(b)}
+	if b.Inline && !a.Inline {
+		related = append(related, relatedAnchor(a))
+		a.Path, a.StartLine, a.EndLine, a.Inline = b.Path, b.StartLine, b.EndLine, b.Inline
+	}
+	for _, ref := range related {
+		if !slices.Contains(a.Evidence, ref) {
+			a.Evidence = append(a.Evidence, ref)
+		}
+	}
+	return a
+}
+
+func relatedAnchor(f Finding) Ref {
 	var parts []string
-	for _, text := range []string{b.Title, b.Scenario, b.Fix} {
+	for _, text := range []string{f.Title, f.Scenario, f.Fix} {
 		if line := strings.Join(strings.Fields(text), " "); line != "" {
 			parts = append(parts, line)
 		}
 	}
-	ref := Ref{Path: b.Path, StartLine: b.StartLine, EndLine: b.EndLine, Note: strings.Join(parts, " — ")}
-	if !slices.Contains(a.Evidence, ref) {
-		a.Evidence = append(a.Evidence, ref)
-	}
-	return a
+	return Ref{Path: f.Path, StartLine: f.StartLine, EndLine: f.EndLine, Note: strings.Join(parts, " — ")}
 }
 
 func Dedupe(in []Finding) []Finding {
