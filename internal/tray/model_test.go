@@ -1045,4 +1045,18 @@ func TestAutoSaveFormKeepsDirtyOnFailureAndSkipsIncompleteWatch(t *testing.T) {
 	if m.hasIncompleteWatchedRepo() {
 		t.Fatal("expected completed watched repo to pass guard")
 	}
+	m.cfgForm.Repos[0].Path = " "
+	m.cfgForm.WatchOwners = "other, O "
+	if m.hasIncompleteWatchedRepo() {
+		t.Fatal("expected watched repo with a discovered owner to pass without a local path")
+	}
+	m.editingRepoPaths["o/r"] = true
+	if !m.hasIncompleteWatchedRepo() {
+		t.Fatal("expected an in-progress path edit to block autosave even for a discovered owner")
+	}
+	delete(m.editingRepoPaths, "o/r")
+	m.cfgForm.WatchOwners = "other"
+	if !m.hasIncompleteWatchedRepo() {
+		t.Fatal("expected a watched repo without a local path or discovered owner to block autosave")
+	}
 }

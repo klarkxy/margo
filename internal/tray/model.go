@@ -1396,12 +1396,14 @@ func isPostableKind(k finding.Kind) bool {
 }
 
 func (m *Model) hasIncompleteWatchedRepo() bool {
+	watch := store.WatchConfig{Owners: splitCSV(m.cfgForm.WatchOwners)}
 	for _, r := range m.cfgForm.Repos {
 		if !r.Watch {
 			continue
 		}
-		key := strings.ToLower(strings.TrimSpace(r.Name))
-		if strings.TrimSpace(r.Path) == "" || m.editingRepoPaths[key] {
+		name := strings.TrimSpace(r.Name)
+		owner, _, _ := strings.Cut(name, "/")
+		if m.editingRepoPaths[strings.ToLower(name)] || (strings.TrimSpace(r.Path) == "" && !watch.HasOwner(owner)) {
 			return true
 		}
 	}
