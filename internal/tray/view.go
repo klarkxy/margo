@@ -178,18 +178,17 @@ func (m *Model) View(c *ui.Context) {
 
 func (m *Model) topBar(c *ui.Context, status api.Status, online bool, offlineLabel string) {
 	pal := dohnaPal(c)
-	width, _ := c.Size()
-	compact := m.WindowControls != nil && width < 1180
-	ui.Column(c).Background(pal.HeaderBg).
-		BorderWidth(0, 0, 2, 0).BorderColor(pal.HeaderBorder).Shrink(0).Children(func() {
-		ui.Row(c).
-			DragWindow().
-			PaddingX(18).
-			PaddingY(9).
-			Gap(12).
-			AlignItems(ui.Center).
-			Shrink(0).
-			Children(func() {
+	ui.Row(c).Background(pal.HeaderBg).
+		BorderWidth(0, 0, 2, 0).BorderColor(pal.HeaderBorder).
+		DragWindow().
+		PaddingX(18).
+		PaddingY(9).
+		Gap(12).
+		AlignItems(ui.Center).
+		Shrink(0).
+		Children(func() {
+			// Let identity and quota details wrap before displacing window controls.
+			ui.Row(c).Grow(1).Basis(0).Wrap().Gap(12).AlignItems(ui.Center).Children(func() {
 				// Slanted Magenta 'M' emblem with Acid Yellow hard shadow
 				ui.Box(c).
 					Size(34, 32).
@@ -202,7 +201,7 @@ func (m *Model) topBar(c *ui.Context, status api.Status, online bool, offlineLab
 						ui.Text(c, "M").FontSize(17).Bold().TextColor(dohnaPureWhite)
 					})
 
-				ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
+				ui.Row(c).Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
 					ui.Text(c, "MARGO").FontSize(18).Bold().LetterSpacing(1.4).TextColor(dohnaPureWhite).NoWrap()
 					if online {
 						ui.Box(c).
@@ -223,12 +222,11 @@ func (m *Model) topBar(c *ui.Context, status api.Status, online bool, offlineLab
 					if offlineLabel != "serviceStarting" && m.StartService != nil && dohnaButtonSmall(c, m.Text("startService"), variantMagenta).Clicked() {
 						go m.StartService()
 					}
-				} else if !compact {
+				} else {
 					m.quotaBadge(c, status)
 				}
-
-				ui.Spacer(c)
-
+			})
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
 				if status.Jobs[store.JobStatusError] > 0 {
 					if dohnaButtonSmall(c, m.Text("retryAll"), variantDanger).Clicked() {
 						m.Run(m.RetryAll)
@@ -255,14 +253,7 @@ func (m *Model) topBar(c *ui.Context, status api.Status, online bool, offlineLab
 				}
 				m.windowButtons(c)
 			})
-		// Give essential window actions priority over the quota meters when
-		// the window is narrow, including in the longer Japanese translation.
-		if online && compact {
-			ui.Row(c).Padding(0, 18, 8, 18).DragWindow().Children(func() {
-				m.quotaBadge(c, status)
-			})
-		}
-	})
+		})
 }
 
 func (m *Model) windowButtons(c *ui.Context) {
@@ -364,7 +355,7 @@ func (m *Model) serviceVersionWarning(status api.Status) string {
 // quotaBadge renders clickable slanted hourly & daily quota meters that jump directly
 // to Stage 04 (System Config -> Polling & Limits), eliminating a dedicated limits page.
 func (m *Model) quotaBadge(c *ui.Context, status api.Status) {
-	ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
+	ui.Row(c).Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
 		m.quotaMeterButton(c, m.Text("quotaHour"), status.Watch.Hour, status.Watch.HourLimit, dohnaMagenta, dohnaYellow)
 		m.quotaMeterButton(c, m.Text("quotaDay"), status.Watch.Day, status.Watch.DayLimit, dohnaCyan, dohnaLime)
 	})

@@ -271,9 +271,13 @@ func main() {
 		}
 	})
 	app.WhenReady(func() {
+		width, height := 1180, 760
+		area := mygo.Screen.PrimaryDisplay().WorkArea
+		if area.Width > 0 && area.Height > 0 {
+			width, height = min(width, area.Width), min(height, area.Height)
+		}
 		win = mygo.NewWindow(mygo.WindowOptions{
-			Title: "Margo", Width: 1180, Height: 760,
-			MinWidth: 1000, MinHeight: 600,
+			Title: "Margo", Width: width, Height: height,
 			// Hide the native caption, but retain resize edges and Windows Snap
 			// support for the maximize button drawn by the view.
 			TitleBarStyle: mygo.TitleBarHidden, HideWindowButtons: true, Hidden: true,

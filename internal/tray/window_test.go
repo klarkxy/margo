@@ -12,8 +12,8 @@ import (
 
 func TestWindowControlsRemainReachableAndSeparateFromQuit(t *testing.T) {
 	for _, language := range []string{"zh", "en", "ja"} {
-		for _, width := range []int{1000, 1180} {
-			t.Run(fmt.Sprintf("%s/%d", language, width), func(t *testing.T) {
+		for _, size := range [][2]int{{800, 450}, {1000, 600}, {1180, 760}} {
+			t.Run(fmt.Sprintf("%s/%dx%d", language, size[0], size[1]), func(t *testing.T) {
 				m := NewModel(&fakeClient{status: api.Status{
 					Language: language, Version: "0.1.0",
 					Jobs: map[string]int{store.JobStatusError: 1},
@@ -32,7 +32,7 @@ func TestWindowControlsRemainReachableAndSeparateFromQuit(t *testing.T) {
 					Close:          func() { closed++ },
 					IsMaximized:    func() bool { return maximized },
 				}
-				view := ui.NewTester(m.View, width, 760)
+				view := ui.NewTester(m.View, size[0], size[1])
 				for _, label := range []string{"minimizeWindow", "maximizeWindow", "restoreWindow", "hideWindow"} {
 					if err := view.Click(m.Text(label)); err != nil {
 						t.Fatalf("%s: %v", label, err)
