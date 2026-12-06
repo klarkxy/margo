@@ -142,6 +142,16 @@ type panelFreshness struct {
 	err         error
 }
 
+const RefreshTimeout = 3 * time.Second
+
+func refreshRead[T any](ctx context.Context, read func(context.Context) (T, error)) (T, error) {
+	if err := ctx.Err(); err != nil {
+		var zero T
+		return zero, err
+	}
+	return read(ctx)
+}
+
 func (p *panelFreshness) record(err error) {
 	p.err = err
 	if err == nil {
@@ -149,9 +159,17 @@ func (p *panelFreshness) record(err error) {
 	}
 }
 
+func (p panelFreshness) withConnectionError(err error) panelFreshness {
+	if err != nil {
+		p.err = err
+	}
+	return p
+}
+
 type refreshState struct {
 	jobs, pulls, drafts, metrics panelFreshness
 	starting, startFailed        bool
+	startDiscovered              bool
 }
 
 func (s refreshState) offlineLabel(err error) string {
@@ -291,14 +309,16 @@ func countPostable(findings []finding.Finding) int {
 func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 	m.refreshMu.Lock()
 	defer m.refreshMu.Unlock()
-	status, err := m.client.Status(ctx)
+	ctx, cancel := context.WithTimeout(ctx, RefreshTimeout)
+	defer cancel()
+	status, err := refreshRead(ctx, m.client.Status)
 	if err != nil {
 		m.setOffline(err)
 		return nil, err
 	}
-	jobs, jobsErr := m.client.Jobs(ctx)
-	pulls, pullsErr := m.client.Pulls(ctx)
-	drafts, draftsErr := m.client.Drafts(ctx)
+	jobs, jobsErr := refreshRead(ctx, m.client.Jobs)
+	pulls, pullsErr := refreshRead(ctx, m.client.Pulls)
+	drafts, draftsErr := refreshRead(ctx, m.client.Drafts)
 	m.mu.Lock()
 	cfgGen := m.cfgGen
 	fetchDetails := m.windowVisible || !m.configReady
@@ -308,8 +328,8 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 	var metrics api.Metrics
 	var metricsErr error
 	if fetchDetails {
-		cfgSnap, cfgErr = m.client.Config(ctx)
-		metrics, metricsErr = m.client.Metrics(ctx)
+		cfgSnap, cfgErr = refreshRead(ctx, m.client.Config)
+		metrics, metricsErr = refreshRead(ctx, m.client.Metrics)
 	}
 
 	m.mu.Lock()
@@ -373,8 +393,17 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 			}
 		}
 	}
+	notificationsComplete := notificationsFresh
 	for _, candidate := range postedCandidates {
+		if ctx.Err() != nil {
+			notificationsComplete = false
+			break
+		}
 		draft, _, err := m.client.DraftPreview(ctx, candidate.job.DraftID, nil)
+		if err != nil && ctx.Err() != nil {
+			notificationsComplete = false
+			break
+		}
 		if err != nil || draft.Status != store.DraftPosted {
 			continue
 		}
@@ -403,7 +432,7 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 	if draftsErr == nil {
 		m.drafts = append([]store.Draft(nil), drafts...)
 	}
-	if notificationsFresh {
+	if notificationsComplete {
 		m.notificationJobs = m.jobs
 		m.notificationsReady = true
 	}
@@ -422,6 +451,10 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 	m.lastErr = nil
 	m.online = true
 	m.refresh.startFailed = false
+	if m.refresh.startDiscovered {
+		m.refresh.starting = false
+		m.refresh.startDiscovered = false
+	}
 	return events, nil
 }
 
@@ -437,8 +470,14 @@ func (m *Model) BeginServiceStart() bool {
 }
 
 func (m *Model) FinishServiceStart(err error) {
+	m.refreshMu.Lock()
+	defer m.refreshMu.Unlock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err == nil && !m.online {
+		m.refresh.startDiscovered = true
+		return
+	}
 	m.refresh.starting = false
 	m.refresh.startFailed = err != nil && !m.online
 }
@@ -448,10 +487,11 @@ func (m *Model) setOffline(err error) {
 	defer m.mu.Unlock()
 	m.online = false
 	m.lastErr = err
-	m.refresh.jobs.record(err)
-	m.refresh.pulls.record(err)
-	m.refresh.drafts.record(err)
-	m.refresh.metrics.record(err)
+	if m.refresh.startDiscovered {
+		m.refresh.starting = false
+		m.refresh.startDiscovered = false
+		m.refresh.startFailed = true
+	}
 }
 
 func (m *Model) Snapshot() (api.Status, []store.Job, []store.Pull, []store.Draft, error, bool) {
@@ -462,7 +502,12 @@ func (m *Model) Snapshot() (api.Status, []store.Job, []store.Pull, []store.Draft
 func (m *Model) refreshSnapshot() (api.Status, []store.Job, []store.Pull, []store.Draft, error, bool, refreshState) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.status, append([]store.Job(nil), m.jobs...), append([]store.Pull(nil), m.pulls...), append([]store.Draft(nil), m.drafts...), m.lastErr, m.online, m.refresh
+	refresh := m.refresh
+	refresh.jobs = refresh.jobs.withConnectionError(m.lastErr)
+	refresh.pulls = refresh.pulls.withConnectionError(m.lastErr)
+	refresh.drafts = refresh.drafts.withConnectionError(m.lastErr)
+	refresh.metrics = refresh.metrics.withConnectionError(m.lastErr)
+	return m.status, append([]store.Job(nil), m.jobs...), append([]store.Pull(nil), m.pulls...), append([]store.Draft(nil), m.drafts...), m.lastErr, m.online, refresh
 }
 
 func (m *Model) TrayState() State {
@@ -492,7 +537,12 @@ func (m *Model) TrayState() State {
 func (m *Model) Tooltip() string {
 	_, jobs, _, drafts, err, online, refresh := m.refreshSnapshot()
 	if !online {
-		return "Margo: " + m.Text(refresh.offlineLabel(err))
+		label := refresh.offlineLabel(err)
+		tip := "Margo: " + m.Text(label)
+		if label == "serviceStartFailed" {
+			tip += "\n" + m.Text("serviceStartHelp")
+		}
+		return tip
 	}
 	var running, queued, pending, errorsCount int
 	resolved := resolvedDrafts(drafts)
@@ -513,7 +563,7 @@ func (m *Model) Tooltip() string {
 		}
 	}
 	tip := fmt.Sprintf(m.Text("tipCounts"), running, queued, pending, errorsCount)
-	if refresh.jobs.err != nil || refresh.pulls.err != nil || refresh.drafts.err != nil || refresh.metrics.err != nil {
+	if refresh.jobs.err != nil || refresh.pulls.err != nil || refresh.drafts.err != nil || (m.WindowVisible() && refresh.metrics.err != nil) {
 		tip += "\n" + m.Text("refreshDegraded")
 	}
 	return tip

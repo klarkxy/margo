@@ -91,6 +91,89 @@ func (f *fakeClient) Metrics(context.Context) (api.Metrics, error) {
 	return f.metrics, f.metricsErr
 }
 
+type stalledJobsClient struct {
+	*countingClient
+	stallJobs  bool
+	pullsCalls int
+}
+
+func (c *stalledJobsClient) Jobs(ctx context.Context) ([]store.Job, error) {
+	if c.stallJobs {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return c.fakeClient.Jobs(ctx)
+}
+
+func (c *stalledJobsClient) Pulls(ctx context.Context) ([]store.Pull, error) {
+	c.pullsCalls++
+	return c.fakeClient.Pulls(ctx)
+}
+
+func TestRefreshDeadlineMarksUnfetchedPanelsStale(t *testing.T) {
+	f := &stalledJobsClient{countingClient: &countingClient{fakeClient: &fakeClient{
+		jobs:   []store.Job{{ID: 1}},
+		pulls:  []store.Pull{{Number: 2}},
+		drafts: []store.Draft{{ID: "last-good"}},
+	}}}
+	m := NewModel(f)
+	m.SetWindowVisible(true)
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	f.stallJobs = true
+	ctx, cancel := context.WithTimeout(context.Background(), 2*RefreshTimeout)
+	defer cancel()
+	if _, err := m.Refresh(ctx); err != nil || ctx.Err() != nil {
+		t.Fatalf("refresh used more than its own budget: err=%v caller=%v", err, ctx.Err())
+	}
+	_, jobs, pulls, drafts, _, online, refresh := m.refreshSnapshot()
+	if !online || f.pullsCalls != 1 || f.configCalls.Load() != 1 || f.metricsCalls.Load() != 1 ||
+		len(jobs) != 1 || len(pulls) != 1 || len(drafts) != 1 {
+		t.Fatalf("lost snapshot or made extra requests after deadline: online=%v jobs=%v pulls=%v drafts=%v calls=%d/%d/%d",
+			online, jobs, pulls, drafts, f.pullsCalls, f.configCalls.Load(), f.metricsCalls.Load())
+	}
+	for _, freshness := range []panelFreshness{refresh.jobs, refresh.pulls, refresh.drafts, refresh.metrics} {
+		if !errors.Is(freshness.err, context.DeadlineExceeded) || freshness.lastSuccess.IsZero() {
+			t.Fatalf("unfetched panel was not marked stale: %+v", freshness)
+		}
+	}
+	f.stallJobs = false
+	if _, err := m.Refresh(context.Background()); err != nil || strings.Contains(m.Tooltip(), m.Text("refreshDegraded")) {
+		t.Fatalf("next refresh did not recover: %v, %q", err, m.Tooltip())
+	}
+}
+
+func TestHiddenMetricsDoesNotKeepTooltipDegraded(t *testing.T) {
+	for _, metricsErr := range []error{nil, errors.New("metrics read failed")} {
+		ctx := context.Background()
+		f := &countingClient{fakeClient: &fakeClient{metricsErr: metricsErr}}
+		m := NewModel(f)
+		if _, err := m.Refresh(ctx); err != nil {
+			t.Fatal(err)
+		}
+		_, _, _, _, _, _, initial := m.refreshSnapshot()
+		f.statusErr = api.ErrNotRunning
+		if _, err := m.Refresh(ctx); !errors.Is(err, api.ErrNotRunning) {
+			t.Fatalf("status failure: %v", err)
+		}
+		f.statusErr = nil
+		if _, err := m.Refresh(ctx); err != nil {
+			t.Fatal(err)
+		}
+		_, _, _, _, _, _, recovered := m.refreshSnapshot()
+		if f.metricsCalls.Load() != 1 || recovered.metrics.err != metricsErr ||
+			recovered.metrics.lastSuccess != initial.metrics.lastSuccess ||
+			strings.Contains(m.Tooltip(), m.Text("refreshDegraded")) {
+			t.Fatalf("hidden recovery: calls=%d metrics=%+v tooltip=%q", f.metricsCalls.Load(), recovered.metrics, m.Tooltip())
+		}
+		m.SetWindowVisible(true)
+		if got := strings.Contains(m.Tooltip(), m.Text("refreshDegraded")); got != (metricsErr != nil) {
+			t.Fatalf("visible metrics warning: %q", m.Tooltip())
+		}
+	}
+}
+
 func TestPartialRefreshKeepsLastGoodPanels(t *testing.T) {
 	ctx := context.Background()
 	f := &fakeClient{
@@ -152,11 +235,22 @@ func TestServiceStartupAndReachability(t *testing.T) {
 	if label() != "serviceStarting" {
 		t.Fatalf("probe obscured startup state: %q", label())
 	}
+	if !hideStartupProbeErrors(label()) || m.tickerError(label(), f.statusErr) != "" {
+		t.Fatal("startup view exposes the raw probe error")
+	}
 	m.FinishServiceStart(errors.New("secret startup error detail"))
-	if label() != "serviceStartFailed" || strings.Contains(m.Tooltip(), "secret") {
+	if label() != "serviceStartFailed" || !strings.Contains(m.Tooltip(), "state/serve.log") ||
+		strings.Contains(m.Tooltip(), "secret") || !hideStartupProbeErrors(label()) || m.tickerError(label(), f.statusErr) != m.Text("serviceStartHelp") {
 		t.Fatalf("startup failure: status=%q tooltip=%q", label(), m.Tooltip())
 	}
 
+	if !m.BeginServiceStart() {
+		t.Fatal("cannot retry startup")
+	}
+	m.FinishServiceStart(nil)
+	if label() != "serviceStarting" || m.BeginServiceStart() {
+		t.Fatalf("startup exited early after discovery: status=%q", label())
+	}
 	f.statusErr = nil
 	if _, err := m.Refresh(context.Background()); err != nil || m.TrayState() == StateOffline {
 		t.Fatalf("did not recover: state=%v err=%v", m.TrayState(), err)

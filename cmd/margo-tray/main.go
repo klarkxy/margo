@@ -172,7 +172,7 @@ func spawnService() error {
 }
 
 func discoverOrStart(ctx context.Context) (*api.Client, error) {
-	client, err := api.Discover()
+	client, err := api.DiscoverContext(ctx)
 	if err == nil || !errors.Is(err, api.ErrNotRunning) {
 		return client, err
 	}
@@ -181,7 +181,7 @@ func discoverOrStart(ctx context.Context) (*api.Client, error) {
 	}
 	deadline := time.Now().Add(10 * time.Second)
 	for {
-		client, err = api.Discover()
+		client, err = api.DiscoverContext(ctx)
 		if err == nil {
 			return client, nil
 		}
@@ -340,11 +340,13 @@ func main() {
 			ticker := time.NewTicker(3 * time.Second)
 			defer ticker.Stop()
 			refresh := func() {
-				events, refreshErr := model.Refresh(pollCtx)
-				if refreshErr != nil && pollCtx.Err() == nil {
-					if client, err := api.Discover(); err == nil {
+				ctx, cancel := context.WithTimeout(pollCtx, trayapp.RefreshTimeout)
+				defer cancel()
+				events, refreshErr := model.Refresh(ctx)
+				if refreshErr != nil && ctx.Err() == nil {
+					if client, err := api.DiscoverContext(ctx); err == nil {
 						holder.set(client)
-						events, _ = model.Refresh(pollCtx)
+						events, _ = model.Refresh(ctx)
 					}
 				}
 				if pollCtx.Err() != nil {

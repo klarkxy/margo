@@ -108,7 +108,10 @@ func matchesQuery(item PRItem, q string) bool {
 
 func (m *Model) View(c *ui.Context) {
 	status, jobs, _, drafts, lastErr, online, refresh := m.refreshSnapshot()
-	offlineLabel := refresh.offlineLabel(lastErr)
+	offlineLabel := ""
+	if !online {
+		offlineLabel = refresh.offlineLabel(lastErr)
+	}
 	allGroups := m.Groups()
 	if m.sidebarWidth <= 0 {
 		m.sidebarWidth = 350
@@ -146,7 +149,9 @@ func (m *Model) View(c *ui.Context) {
 		ui.Column(c).Fill().Children(func() {
 			m.topBar(c, status, online, offlineLabel)
 			m.tickerBar(c, status, jobs, drafts, online, offlineLabel, lastErr)
-			m.refreshWarnings(c, refresh)
+			if !hideStartupProbeErrors(offlineLabel) {
+				m.refreshWarnings(c, refresh)
+			}
 			m.navBar(c, jobs, drafts)
 			switch m.ActivePage() {
 			case PageRepos:
@@ -352,14 +357,7 @@ func (m *Model) tickerBar(c *ui.Context, status api.Status, jobs []store.Job, dr
 
 			ui.Spacer(c)
 
-			errMsg := ""
-			if !online && offlineLabel == "serviceStartFailed" {
-				errMsg = m.Text("serviceStartHelp")
-			} else if err := m.ActionError(); err != nil {
-				errMsg = firstLine(err.Error())
-			} else if lastErr != nil {
-				errMsg = firstLine(lastErr.Error())
-			}
+			errMsg := m.tickerError(offlineLabel, lastErr)
 			if errMsg != "" {
 				ui.Row(c).
 					Shrink(1).
@@ -378,6 +376,23 @@ func (m *Model) tickerBar(c *ui.Context, status api.Status, jobs []store.Job, dr
 					})
 			}
 		})
+}
+
+func hideStartupProbeErrors(offlineLabel string) bool {
+	return offlineLabel == "serviceStarting" || offlineLabel == "serviceStartFailed"
+}
+
+func (m *Model) tickerError(offlineLabel string, lastErr error) string {
+	if offlineLabel == "serviceStartFailed" {
+		return m.Text("serviceStartHelp")
+	}
+	if err := m.ActionError(); err != nil {
+		return firstLine(err.Error())
+	}
+	if lastErr != nil && !hideStartupProbeErrors(offlineLabel) {
+		return firstLine(lastErr.Error())
+	}
+	return ""
 }
 
 func (m *Model) panelWarning(label string, p panelFreshness) string {

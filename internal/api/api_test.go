@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -113,6 +114,54 @@ func TestRefreshEndpointsReportClosedDatabase(t *testing.T) {
 		if w.Code != http.StatusInternalServerError {
 			t.Errorf("GET %s: got %d, want 500", path, w.Code)
 		}
+	}
+}
+
+func TestDiscoveryOnlyTreatsMissingFileOrRefusedConnectionAsNotRunning(t *testing.T) {
+	state := t.TempDir()
+	path := filepath.Join(state, "serve.json")
+	writeInfo := func(addr string) {
+		t.Helper()
+		data, err := json.Marshal(serveInfo{Addr: addr, Token: "test-token"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := DiscoverIn(state); !errors.Is(err, ErrNotRunning) {
+		t.Fatalf("missing discovery file: %v", err)
+	}
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeInfo(l.Addr().String())
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DiscoverIn(state); !errors.Is(err, ErrNotRunning) {
+		t.Fatalf("refused discovery connection: %v", err)
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	writeInfo(strings.TrimPrefix(server.URL, "http://"))
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if _, err := discoverIn(ctx, state); !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrNotRunning) {
+		t.Fatalf("live listener with stalled status: %v", err)
+	}
+	if err := os.WriteFile(path, []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DiscoverIn(state); err == nil || errors.Is(err, ErrNotRunning) {
+		t.Fatalf("invalid discovery file: %v", err)
 	}
 }
 
