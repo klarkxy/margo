@@ -67,7 +67,7 @@ func (env Env) dependencyFiles(glob string) (depWalkResult, error) {
 		}
 		literal = append(literal, part)
 	}
-	prefix, err := cleanRel(strings.Join(literal, "/"))
+	prefix, err := env.cleanRel(strings.Join(literal, "/"))
 	if err != nil {
 		return depWalkResult{}, err
 	}
@@ -75,7 +75,7 @@ func (env Env) dependencyFiles(glob string) (depWalkResult, error) {
 	if err != nil {
 		return depWalkResult{}, err
 	}
-	root, err := secureJoin(base, prefix)
+	root, err := env.secureJoin(base, prefix)
 	if err != nil {
 		return depWalkResult{}, err
 	}
@@ -85,7 +85,7 @@ func (env Env) dependencyFiles(glob string) (depWalkResult, error) {
 		if !ok {
 			return out, nil
 		}
-		alt, err := secureJoin(main, prefix)
+		alt, err := env.secureJoin(main, prefix)
 		if err != nil {
 			return out, err
 		}
@@ -121,7 +121,7 @@ func (env Env) dependencyFiles(glob string) (depWalkResult, error) {
 			count++
 			full := filepath.Join(dir, entry.Name())
 			rel := filepath.ToSlash(filepath.Join(logicalDir, entry.Name()))
-			if deniedPath(rel) {
+			if env.deniedPath(rel) {
 				continue
 			}
 			info, infoErr := entry.Info()
@@ -135,7 +135,7 @@ func (env Env) dependencyFiles(glob string) (depWalkResult, error) {
 					continue
 				}
 			}
-			if _, err := allowedTarget(out.root, full); err != nil {
+			if _, err := env.allowedTarget(out.root, full); err != nil {
 				continue
 			}
 			if isLink {
@@ -195,7 +195,7 @@ func (env Env) grepDependencyFiles(o grepOptions, notes []string) (string, error
 	var entries []grepEntry
 	var counts []pathCount
 	for _, rel := range res.files {
-		full, err := secureJoin(res.root, rel)
+		full, err := env.secureJoin(res.root, rel)
 		if err != nil {
 			continue
 		}

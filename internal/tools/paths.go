@@ -6,6 +6,8 @@ import (
 	pathpkg "path"
 	"path/filepath"
 	"strings"
+
+	"github.com/klarkxy/margo/internal/repopath"
 )
 
 func cleanRel(input string) (string, error) {
@@ -150,7 +152,7 @@ func (env Env) cleanPath(input string) (string, string, error) {
 		return "", "", fmt.Errorf("path contains a NUL byte")
 	}
 	if rel, ok := env.repoRelative(input); ok {
-		clean, err := cleanRel(rel)
+		clean, err := env.cleanRel(rel)
 		if err != nil {
 			return "", "", err
 		}
@@ -160,21 +162,28 @@ func (env Env) cleanPath(input string) (string, string, error) {
 		note := fmt.Sprintf("[adjusted: path -> %s]", clean)
 		return clean, note, nil
 	}
-	clean, err := cleanRel(input)
+	clean, err := env.cleanRel(input)
 	return clean, "", err
 }
 
 func deniedPath(p string) bool {
-	p = strings.ToLower(strings.ReplaceAll(p, "\\", "/"))
-	for _, seg := range strings.Split(p, "/") {
-		if seg == ".git" || strings.HasPrefix(seg, ".env") || seg == ".npmrc" || seg == ".netrc" || strings.HasPrefix(seg, "id_rsa") {
-			return true
-		}
-		if strings.HasSuffix(seg, ".pem") || strings.HasSuffix(seg, ".key") {
-			return true
-		}
+	return repopath.Denied(p)
+}
+
+func sensitivePathKey(path string) string {
+	return strings.ToLower(strings.ReplaceAll(path, "\\", "/"))
+}
+
+func (env Env) deniedPath(path string) bool {
+	return deniedPath(path) || env.sensitive[sensitivePathKey(path)]
+}
+
+func (env Env) cleanRel(input string) (string, error) {
+	rel, err := cleanRel(input)
+	if err == nil && env.sensitive[sensitivePathKey(rel)] {
+		return "", fmt.Errorf("access to %s is denied", rel)
 	}
-	return false
+	return rel, err
 }
 
 func fileRoot(root string) (string, error) {
@@ -188,20 +197,20 @@ func fileRoot(root string) (string, error) {
 	return resolvePath(abs), nil
 }
 
-func secureJoin(root, input string) (string, error) {
-	rel, err := cleanRel(input)
+func (env Env) secureJoin(root, input string) (string, error) {
+	rel, err := env.cleanRel(input)
 	if err != nil {
 		return "", err
 	}
-	return allowedTarget(root, resolvePath(filepath.Join(root, filepath.FromSlash(rel))))
+	return env.allowedTarget(root, resolvePath(filepath.Join(root, filepath.FromSlash(rel))))
 }
 
-func allowedTarget(root, target string) (string, error) {
+func (env Env) allowedTarget(root, target string) (string, error) {
 	rel, err := filepath.Rel(root, target)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
 		return "", fmt.Errorf("path escapes the repository")
 	}
-	if deniedPath(rel) {
+	if env.deniedPath(rel) {
 		return "", fmt.Errorf("access to the resolved path is denied")
 	}
 	return target, nil
