@@ -30,6 +30,26 @@ func TestLoadConfigIgnoresLegacyVerifyField(t *testing.T) {
 	}
 }
 
+func TestConfigAcceptsWatchedRepoWithoutPathForDiscoveredOwner(t *testing.T) {
+	dir := t.TempDir()
+	t.Cleanup(SetConfigDirForTest(dir))
+	data := []byte(`{"watch":{"owners":[" AcMe "]},"repos":[{"name":"acme/widget","watch":true}]}`)
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveConfig(cfg); err != nil {
+		t.Fatalf("saving discovered repo without path: %v", err)
+	}
+	cfg.Watch.Owners = []string{"other"}
+	if err := SaveConfig(cfg); err == nil {
+		t.Fatal("saved watched repo with neither a local path nor a configured owner")
+	}
+}
+
 func TestSaveConfigReplacesFile(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "margo")
 	t.Cleanup(SetConfigDirForTest(dir))

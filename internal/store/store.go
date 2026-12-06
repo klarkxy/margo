@@ -66,6 +66,15 @@ type LogsConfig struct {
 	MaxDebugRuns int  `json:"max_debug_runs,omitempty"`
 }
 
+func (w WatchConfig) HasOwner(owner string) bool {
+	for _, configured := range w.Owners {
+		if strings.EqualFold(strings.TrimSpace(configured), owner) {
+			return true
+		}
+	}
+	return false
+}
+
 type GitHubConfig struct {
 	User string `json:"user,omitempty"`
 }
@@ -353,7 +362,7 @@ func validateConfig(cfg Config) error {
 			if !ok || owner == "" || rname == "" || strings.Contains(rname, "/") {
 				return fmt.Errorf("watched repo %q must use owner/repo format", repo.Name)
 			}
-			if path == "" {
+			if path == "" && !cfg.Watch.HasOwner(owner) {
 				return fmt.Errorf("watched repo %q requires a local path", name)
 			}
 		}
