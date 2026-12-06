@@ -82,7 +82,7 @@ margo pr owner/repo#123 --queue
 
 ## 配置
 
-配置文件位于 `os.UserConfigDir()/margo/config.json`。非回环 `providers` 强制使用 `https://`，默认拒绝跨源重定向与协议降级，显式配置的 `providers` 仅通过 `api_key_env` 指定的环境变量读取 API key。当 `providers` 为空时，本地 `magpie` 探测需显式授权（配置 `"allow_local_magpie": true` 或设置 `MARGO_ALLOW_LOCAL_MAGPIE=1`）并校验本地 `magpie/settings.json`：
+配置文件位于 `os.UserConfigDir()/margo/config.json`。非回环 `providers` 强制使用 `https://`，默认拒绝跨源重定向与协议降级，显式配置的 `providers` 仅通过 `api_key_env` 指定的环境变量读取 API key。当 `providers` 为空时，本地 `magpie` 探测需显式授权（配置 `"allow_local_magpie": true` 或设置 `MARGO_ALLOW_LOCAL_MAGPIE=1`）并校验本地 `magpie/settings.json` 中的 `instance_id`：
 
 ```json
 {

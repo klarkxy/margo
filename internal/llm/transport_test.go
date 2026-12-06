@@ -317,15 +317,23 @@ func TestMagpieRequiresExplicitAuthorizationAndVerifiedLocalSettings(t *testing.
 		}
 	}
 
+	// 3a. Empty/whitespace instance_id in settings.json -> must reject without probing.
+	writeSettings("   ", "local-secret-key")
+	if _, err := ProvidersForConfig(context.Background(), store.Config{AllowLocalMagpie: true}); err == nil {
+		t.Fatal("expected ProvidersForConfig to reject empty magpie instance_id")
+	}
+	if helloHits.Load() != 0 {
+		t.Fatalf("expected 0 /api/hello probes when settings instance_id is empty, got %d", helloHits.Load())
+	}
+
+	// 3b. Mismatched instance_id -> must reject.
 	writeSettings("inst-different", "local-secret-key")
-	ResetMagpieCache()
 	if _, err := ProvidersForConfig(context.Background(), store.Config{AllowLocalMagpie: true}); err == nil {
 		t.Fatal("expected ProvidersForConfig to reject mismatched magpie instance_id")
 	}
 
 	// 4. Matching instance_id + explicit config opt-in -> succeeds and uses local key.
 	writeSettings("inst-valid-123", "local-secret-key")
-	ResetMagpieCache()
 	providers, err := ProvidersForConfig(context.Background(), store.Config{AllowLocalMagpie: true})
 	if err != nil {
 		t.Fatalf("expected verified local magpie to succeed with opt-in, got %v", err)
@@ -333,6 +341,13 @@ func TestMagpieRequiresExplicitAuthorizationAndVerifiedLocalSettings(t *testing.
 	if len(providers) != 1 || providers[0].Name != "magpie" || providers[0].APIKey != "local-secret-key" {
 		t.Fatalf("unexpected resolved magpie provider: %+v", providers)
 	}
+
+	// 4b. Subsequent call re-verifies /api/hello live (no stale positive cache on port takeover).
+	servedInstanceID.Store("inst-impostor-999")
+	if _, err := ProvidersForConfig(context.Background(), store.Config{AllowLocalMagpie: true}); err == nil {
+		t.Fatal("expected ProvidersForConfig to reject local magpie after instance_id changed on same port")
+	}
+	servedInstanceID.Store("inst-valid-123")
 
 	// 5. Env var opt-in works when config field is false.
 	t.Setenv("MARGO_ALLOW_LOCAL_MAGPIE", "1")

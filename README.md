@@ -82,7 +82,7 @@ Exit codes: `0` success, `1` runtime failure (including unreadable or unparseabl
 
 ## Configuration
 
-Store settings in `os.UserConfigDir()/margo/config.json`. Non-loopback `providers` must use `https://`, cross-origin redirects and protocol downgrades are blocked, and API keys are read only from the environment variable named by `api_key_env`. When `providers` is empty, local `magpie` detection requires explicit opt-in (`"allow_local_magpie": true` or `MARGO_ALLOW_LOCAL_MAGPIE=1`) plus a local `magpie/settings.json`:
+Store settings in `os.UserConfigDir()/margo/config.json`. Non-loopback `providers` must use `https://`, cross-origin redirects and protocol downgrades are blocked, and API keys are read only from the environment variable named by `api_key_env`. When `providers` is empty, local `magpie` detection requires explicit opt-in (`"allow_local_magpie": true` or `MARGO_ALLOW_LOCAL_MAGPIE=1`) plus a local `magpie/settings.json` with a matching `instance_id`:
 
 ```json
 {

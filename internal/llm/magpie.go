@@ -2,6 +2,7 @@ package llm
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -45,34 +46,20 @@ type magpieModelsCall struct {
 	err    error
 }
 
-type magpieDetectCacheKey struct {
-	baseURL    string
-	instanceID string
-	apiKey     string
-}
-
-type magpieDetectCacheEntry struct {
-	provider Provider
-	expires  time.Time
-}
-
 var (
 	magpieCacheMu   sync.Mutex
 	magpieCacheGen  uint64
 	magpieModelsMap = map[magpieModelsCacheKey]magpieModelsCacheEntry{}
 	magpieModelsFly = map[magpieModelsCacheKey]*magpieModelsCall{}
-	magpieDetectMap = map[magpieDetectCacheKey]magpieDetectCacheEntry{}
 )
 
-// ResetMagpieCache clears in-process Magpie detection and model-list caches
-// and advances the cache generation so in-flight requests cannot write stale
-// snapshots back.
+// ResetMagpieCache clears in-process Magpie model-list caches and advances
+// the cache generation so in-flight requests cannot write stale snapshots back.
 func ResetMagpieCache() {
 	magpieCacheMu.Lock()
 	magpieCacheGen++
 	clear(magpieModelsMap)
 	clear(magpieModelsFly)
-	clear(magpieDetectMap)
 	magpieCacheMu.Unlock()
 }
 
@@ -94,6 +81,10 @@ func DetectMagpie(ctx context.Context) (Provider, bool) {
 	if err := json.Unmarshal(data, &settings); err != nil {
 		return Provider{}, false
 	}
+	expectedInstanceID := strings.TrimSpace(settings.InstanceID)
+	if expectedInstanceID == "" {
+		return Provider{}, false
+	}
 	port := settings.Port
 	if port == 0 {
 		port = 3425
@@ -108,17 +99,7 @@ func DetectMagpie(ctx context.Context) (Provider, bool) {
 	if key == "" {
 		key = "magpie-margo"
 	}
-	expectedInstanceID := strings.TrimSpace(settings.InstanceID)
 	base := fmt.Sprintf("http://127.0.0.1:%d", port)
-	cacheKey := magpieDetectCacheKey{baseURL: base, instanceID: expectedInstanceID, apiKey: key}
-	now := time.Now()
-	magpieCacheMu.Lock()
-	if entry, ok := magpieDetectMap[cacheKey]; ok && now.Before(entry.expires) {
-		magpieCacheMu.Unlock()
-		return entry.provider, true
-	}
-	detectGen := magpieCacheGen
-	magpieCacheMu.Unlock()
 
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
@@ -142,16 +123,11 @@ func DetectMagpie(ctx context.Context) (Provider, bool) {
 	if err := json.NewDecoder(resp.Body).Decode(&hello); err != nil || hello.Name != "magpie" {
 		return Provider{}, false
 	}
-	if expectedInstanceID != "" && strings.TrimSpace(hello.InstanceID) != expectedInstanceID {
+	actualInstanceID := strings.TrimSpace(hello.InstanceID)
+	if subtle.ConstantTimeCompare([]byte(actualInstanceID), []byte(expectedInstanceID)) != 1 {
 		return Provider{}, false
 	}
-	p := Provider{Name: "magpie", BaseURL: base, APIKey: key}
-	magpieCacheMu.Lock()
-	if magpieCacheGen == detectGen {
-		magpieDetectMap[cacheKey] = magpieDetectCacheEntry{provider: p, expires: time.Now().Add(magpieCacheTTL)}
-	}
-	magpieCacheMu.Unlock()
-	return p, true
+	return Provider{Name: "magpie", BaseURL: base, APIKey: key}, true
 }
 
 type MagpieModel struct {
