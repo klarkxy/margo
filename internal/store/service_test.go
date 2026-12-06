@@ -79,8 +79,11 @@ func TestServiceJobQueueMethods(t *testing.T) {
 	if err != nil || !ok || claimed.ID != id1 {
 		t.Fatalf("claim %#v %v %v", claimed, ok, err)
 	}
-	if err := db.RequestCancel("owner/repo", 7, CancelStop); err != nil || db.CancelRequested(id1) != CancelStop {
+	if err := db.RequestCancel("owner/repo", 7, CancelStop); err != nil {
 		t.Fatal("cancel request")
+	}
+	if job, err := db.GetJob(id1); err != nil || job.CancelRequested != CancelStop {
+		t.Fatalf("cancel state %#v: %v", job, err)
 	}
 	if _, err := db.RequeueJob(id1, nil, 2, "retry"); err != nil {
 		t.Fatal(err)
@@ -101,7 +104,7 @@ func TestRetryDiscardRecoverAndExpiry(t *testing.T) {
 	if job.ID != id {
 		t.Fatal("claim")
 	}
-	if err := db.RecoverRunningServiceJobs(); err != nil {
+	if err := db.RecoverRunningServiceJobs(0); err != nil {
 		t.Fatal(err)
 	}
 	job, _ = db.GetJob(id)
@@ -154,7 +157,13 @@ func TestServiceStoreReworkMethods(t *testing.T) {
 		t.Fatalf("merged %#v", job)
 	}
 	notBefore := time.Now().Add(3 * time.Minute).UTC().Truncate(time.Millisecond)
-	if err := db.SetQueuedNotBefore("owner/repo", 7, notBefore); err != nil {
+	prev := Pull{Repo: "owner/repo", Number: 7, HeadSHA: "aaa", State: "open"}
+	if err := db.UpsertPull(prev); err != nil {
+		t.Fatal(err)
+	}
+	next := prev
+	next.HeadSHA = "bbb"
+	if _, err := db.ObservePull(&prev, next, notBefore); err != nil {
 		t.Fatal(err)
 	}
 	job, _ = db.GetJob(id)
@@ -162,7 +171,7 @@ func TestServiceStoreReworkMethods(t *testing.T) {
 	if job.NotBefore != nil {
 		t.Fatalf("explicit job delayed %#v", job)
 	}
-	if !db.HeadHandled("owner/repo", 7, "BBB") {
+	if handled, err := headHandled(db.sql, "owner/repo", 7, "BBB"); err != nil || !handled {
 		t.Fatal("HeadHandled queued")
 	}
 	if err := db.CancelQueuedJobs("owner/repo", 7); err != nil {
@@ -172,7 +181,7 @@ func TestServiceStoreReworkMethods(t *testing.T) {
 	if job.Status != JobStatusCanceled {
 		t.Fatalf("canceled %#v", job)
 	}
-	if db.HeadHandled("owner/repo", 7, "bbb") {
+	if handled, err := headHandled(db.sql, "owner/repo", 7, "bbb"); err != nil || handled {
 		t.Fatal("canceled counts as handled")
 	}
 	errID, err := db.EnqueueJob(JobKindWatch, "owner/repo", 8, "aaa", "")
@@ -190,10 +199,16 @@ func TestServiceStoreReworkMethods(t *testing.T) {
 	}
 }
 
-func TestUpdateQueuedHead(t *testing.T) {
+func TestObservePullUpdatesQueuedHead(t *testing.T) {
 	db, _ := openTestDB(t)
 	id, _ := db.EnqueueJob(JobKindWatch, "owner/repo", 7, "aaa", "")
-	if err := db.UpdateQueuedHead("owner/repo", 7, "bbb"); err != nil {
+	prev := Pull{Repo: "owner/repo", Number: 7, HeadSHA: "aaa", State: "open"}
+	if err := db.UpsertPull(prev); err != nil {
+		t.Fatal(err)
+	}
+	next := prev
+	next.HeadSHA = "bbb"
+	if _, err := db.ObservePull(&prev, next, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	job, _ := db.GetJob(id)
@@ -213,7 +228,7 @@ func TestRequeueAndRecoverSupersedeConflictingQueued(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.RecoverRunningServiceJobs(); err != nil {
+	if err := db.RecoverRunningServiceJobs(0); err != nil {
 		t.Fatal(err)
 	}
 	running, _ := db.GetJob(runningID)
@@ -277,7 +292,7 @@ func TestHeadHandledEmptyActiveHead(t *testing.T) {
 	if _, err := db.StartDirectJob("owner/repo", 7, ""); err != nil {
 		t.Fatal(err)
 	}
-	if !db.HeadHandled("owner/repo", 7, "abc") {
+	if handled, err := headHandled(db.sql, "owner/repo", 7, "abc"); err != nil || !handled {
 		t.Fatal("empty running direct head not handled")
 	}
 }

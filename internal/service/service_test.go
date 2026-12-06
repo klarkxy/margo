@@ -467,8 +467,8 @@ func TestWorkerWatchRestartPollsAgain(t *testing.T) {
 	<-started
 	f.pulls.Store("[" + prJSON(1, "me", "OWNER", "bbb", false) + "]")
 	f.poll(t)
-	if got := f.db.CancelRequested(id); got != store.CancelRestart {
-		t.Fatalf("cancel %d", got)
+	if job, err := f.db.GetJob(id); err != nil || job.CancelRequested != store.CancelRestart {
+		t.Fatalf("cancel %#v: %v", job, err)
 	}
 	f.svc.Tick(context.Background())
 	waitFor(t, func() bool { j, _ := f.db.GetJob(id); return j.Status == store.JobStatusCanceled })
@@ -501,6 +501,7 @@ func TestWorkerLimitsAndShutdownRecovery(t *testing.T) {
 	if j, _ := f.db.GetJob(w2); j.Status != store.JobStatusQueued {
 		t.Fatalf("limited watch %#v", j)
 	}
+	f.svc.wg.Wait()
 	f.advance(time.Hour + time.Minute)
 	_ = f.svc.WorkOnce(context.Background())
 	waitFor(t, func() bool { j, _ := f.db.GetJob(w2); return j.Status == store.JobStatusDone })
@@ -572,6 +573,7 @@ func TestWorkerPerDayLimit(t *testing.T) {
 	if j, _ := f.db.GetJob(w2); j.Status != store.JobStatusQueued {
 		t.Fatalf("daily limited %#v", j)
 	}
+	f.svc.wg.Wait()
 	f.advance(25 * time.Hour)
 	_ = f.svc.WorkOnce(context.Background())
 	waitFor(t, func() bool { j, _ := f.db.GetJob(w2); return j.Status == store.JobStatusDone })
@@ -654,6 +656,7 @@ func TestWorkerAutoPostPublishesDraft(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, func() bool { j, _ := f.db.GetJob(jobID); return j.Status == store.JobStatusDone })
+	f.svc.wg.Wait()
 	if got := f.reviewPosts.Load(); got != 1 {
 		t.Fatalf("CreateReview calls %d", got)
 	}
@@ -718,6 +721,7 @@ func TestWorkerAutoPostFailureLeavesDraftOpenUnclaimedAndLogs(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, func() bool { j, _ := f.db.GetJob(jobID); return j.Status == store.JobStatusDone })
+	f.svc.wg.Wait()
 	if got := f.reviewPosts.Load(); got != 1 {
 		t.Fatalf("CreateReview calls %d", got)
 	}
@@ -751,6 +755,7 @@ func TestWorkerAutoPostNothingPostableStillPosts(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, func() bool { j, _ := f.db.GetJob(jobID); return j.Status == store.JobStatusDone })
+	f.svc.wg.Wait()
 	if got := f.reviewPosts.Load(); got != 1 {
 		t.Fatalf("CreateReview calls %d", got)
 	}

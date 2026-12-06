@@ -171,6 +171,23 @@ func (db *DB) SaveDraft(d *Draft) error {
 	if d == nil {
 		return fmt.Errorf("draft is nil")
 	}
+	tx, err := db.sql.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	saved := *d
+	if err := saveDraftTx(tx, &saved); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	*d = saved
+	return nil
+}
+
+func saveDraftTx(tx *sql.Tx, d *Draft) error {
 	if d.CreatedAt.IsZero() {
 		d.CreatedAt = time.Now()
 	}
@@ -180,16 +197,6 @@ func (db *DB) SaveDraft(d *Draft) error {
 			return err
 		}
 	}
-	tx, err := db.sql.Begin()
-	if err != nil {
-		return err
-	}
-	committed := false
-	defer func() {
-		if !committed {
-			_ = tx.Rollback()
-		}
-	}()
 	isNew := true
 	existingStatus := ""
 	existingData := ""
@@ -238,19 +245,19 @@ func (db *DB) SaveDraft(d *Draft) error {
 		d.ID, strings.ToLower(d.Owner), strings.ToLower(d.Repo), d.Number, d.HeadSHA, d.Status, d.CreatedAt.UnixMilli(), data); err != nil {
 		return err
 	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	committed = true
 	return nil
 }
 
 func (db *DB) LoadDraft(id string) (Draft, error) {
+	return loadDraft(db.sql, id)
+}
+
+func loadDraft(q interface{ QueryRow(string, ...any) *sql.Row }, id string) (Draft, error) {
 	if err := validDraftID(id); err != nil {
 		return Draft{}, err
 	}
 	var data string
-	err := db.sql.QueryRow(`SELECT data FROM drafts WHERE id = ?`, id).Scan(&data)
+	err := q.QueryRow(`SELECT data FROM drafts WHERE id = ?`, id).Scan(&data)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Draft{}, fmt.Errorf("%w: %s", ErrDraftNotFound, id)
 	}
@@ -304,35 +311,36 @@ func writeDraftDataStatusTx(tx *sql.Tx, id, status string) error {
 }
 
 func (db *DB) DiscardDraft(id string) error {
-	if err := validDraftID(id); err != nil {
-		return err
-	}
 	tx, err := db.sql.Begin()
 	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := discardDraftTx(tx, id); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func discardDraftTx(tx *sql.Tx, id string) error {
+	if err := validDraftID(id); err != nil {
 		return err
 	}
 	reclaimBefore := time.Now().Add(-5 * time.Minute).UnixMilli()
 	result, err := tx.Exec(`UPDATE drafts SET status = ?, posting = 0, posting_at = NULL, posting_token = NULL WHERE id = ? AND status IN (?, ?) AND (posting = 0 OR posting_at < ?)`, DraftDiscarded, id, DraftOpen, DraftStale, reclaimBefore)
 	if err != nil {
-		_ = tx.Rollback()
 		return err
 	}
 	affected, err := result.RowsAffected()
 	if err != nil {
-		_ = tx.Rollback()
 		return err
 	}
 	if affected == 1 {
-		if err := writeDraftDataStatusTx(tx, id, DraftDiscarded); err != nil {
-			_ = tx.Rollback()
-			return err
-		}
-		return tx.Commit()
+		return writeDraftDataStatusTx(tx, id, DraftDiscarded)
 	}
 	var status string
 	var posting sql.NullInt64
 	err = tx.QueryRow(`SELECT status, posting FROM drafts WHERE id = ?`, id).Scan(&status, &posting)
-	_ = tx.Rollback()
 	if errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("%w: %s", ErrDraftNotFound, id)
 	}

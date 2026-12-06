@@ -152,6 +152,10 @@ func (db *DB) StartDirectJob(repo string, number int, request string) (int64, er
 }
 
 func (db *DB) UpdateJob(id int64, u JobUpdate) error {
+	return updateJob(db.sql, id, u)
+}
+
+func updateJob(w serviceWriter, id int64, u JobUpdate) error {
 	sets := []string{}
 	args := []any{}
 	add := func(column string, value *string) {
@@ -171,7 +175,7 @@ func (db *DB) UpdateJob(id int64, u JobUpdate) error {
 		return nil
 	}
 	args = append(args, id)
-	result, err := db.sql.Exec(`UPDATE jobs SET `+strings.Join(sets, ", ")+` WHERE id = ?`, args...)
+	result, err := w.Exec(`UPDATE jobs SET `+strings.Join(sets, ", ")+` WHERE id = ?`, args...)
 	if err != nil {
 		return err
 	}
@@ -201,7 +205,16 @@ func (db *DB) HeartbeatJob(id int64) error {
 }
 
 func (db *DB) FinishJob(id int64, status, errText string) error {
-	result, err := db.sql.Exec(`UPDATE jobs SET status = ?, error = ?, finished_at = ? WHERE id = ?`, status, errText, time.Now().UnixMilli(), id)
+	return finishJob(db.sql, id, status, errText)
+}
+
+func finishJob(w serviceWriter, id int64, status, errText string) error {
+	switch status {
+	case JobStatusDone, JobStatusError, JobStatusCanceled:
+	default:
+		return fmt.Errorf("invalid terminal job status %q", status)
+	}
+	result, err := w.Exec(`UPDATE jobs SET status = ?, error = ?, finished_at = ? WHERE id = ? AND status IN (?, ?)`, status, errText, time.Now().UnixMilli(), id, JobStatusRunning, JobStatusQueued)
 	if err != nil {
 		return err
 	}
@@ -210,13 +223,17 @@ func (db *DB) FinishJob(id int64, status, errText string) error {
 		return err
 	}
 	if affected == 0 {
-		return fmt.Errorf("job %d not found", id)
+		return fmt.Errorf("%w or missing: %d", ErrJobNotRunning, id)
 	}
 	return nil
 }
 
 func (db *DB) GetJob(id int64) (Job, error) {
-	job, err := scanJob(db.sql.QueryRow(`SELECT `+jobColumns+` FROM jobs WHERE id = ?`, id))
+	return getJob(db.sql, id)
+}
+
+func getJob(q interface{ QueryRow(string, ...any) *sql.Row }, id int64) (Job, error) {
+	job, err := scanJob(q.QueryRow(`SELECT `+jobColumns+` FROM jobs WHERE id = ?`, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return Job{}, fmt.Errorf("%w: %d", ErrJobNotFound, id)
 	}
