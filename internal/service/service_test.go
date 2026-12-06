@@ -73,7 +73,7 @@ func newFixture(t *testing.T, who string) *fixture {
 		case "/repos/o/r/pulls/1/reviews":
 			f.reviewPosts.Add(1)
 			if status := f.reviewStatus.Load(); status != 0 {
-				http.Error(w, `{"message":"create review failed: Bearer fake-review-token"}`, int(status))
+				http.Error(w, `{"message":"review failed: Bearer fake-review-key"}`, int(status))
 				return
 			}
 			var request gh.ReviewRequest
@@ -949,7 +949,7 @@ func TestWorkerAutoPostFailureLeavesDraftOpenUnclaimedAndLogs(t *testing.T) {
 		if !strings.Contains(line, "auto-post o/r#1 draft "+draft.ID+":") {
 			t.Fatalf("log %q", line)
 		}
-		if !strings.HasSuffix(line, "create review failed: Bearer [REDACTED]") {
+		if !strings.HasSuffix(line, "review failed: Bearer [REDACTED]") {
 			t.Fatal("GitHub failure log does not contain the sanitized error")
 		}
 	default:
@@ -976,7 +976,7 @@ func TestWorkerAutoPostFailureLeavesDraftOpenUnclaimedAndLogs(t *testing.T) {
 			!strings.Contains(job.PublishWarnings[0], "margo post "+draft.ID) {
 			t.Fatalf("status=%q error=%q publication=%+v", job.Status, job.Error, job.JobPublication)
 		}
-		if !strings.HasSuffix(job.PublishError, "create review failed: Bearer [REDACTED]") {
+		if !strings.HasSuffix(job.PublishError, "review failed: Bearer [REDACTED]") {
 			t.Fatal("job does not contain the sanitized GitHub error")
 		}
 	}
