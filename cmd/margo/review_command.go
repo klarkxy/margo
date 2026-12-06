@@ -102,6 +102,9 @@ func runReview(args []string) int {
 		return 1
 	}
 	defer cleanup()
+	if logSettings, lerr := store.ResolveLogs(cfg); lerr == nil {
+		defer func() { store.CleanupLogs(time.Now(), logSettings) }()
+	}
 	result, err := runner.ExecuteReview(ctx, cfg, reviewOpts, input)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)

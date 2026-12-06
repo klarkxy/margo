@@ -417,7 +417,7 @@ func prepareCommittedRange(ctx context.Context, dir, baseSHA, headSHA string, mo
 		return nil, nil, err
 	}
 	worktrees := filepath.Join(cache, "worktrees")
-	if err := os.MkdirAll(worktrees, 0o755); err != nil {
+	if err := ensurePrivateDir(worktrees); err != nil {
 		return nil, nil, err
 	}
 	headLabel := headSHA
@@ -436,6 +436,7 @@ func prepareCommittedRange(ctx context.Context, dir, baseSHA, headSHA string, mo
 	if wtErr != nil {
 		return nil, nil, wtErr
 	}
+	_ = os.Chmod(path, 0o700)
 	cleanup := func() {
 		// Acquire the per-repo lock BEFORE starting command timeouts so
 		// waiting behind a long git fetch never exhausts cleanup budgets.

@@ -16,6 +16,7 @@ import (
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/sink"
 	"github.com/klarkxy/margo/internal/store"
@@ -147,6 +148,9 @@ func runPR(args []string) int {
 	fmt.Fprintf(os.Stderr, "Job: %d\n", jobID)
 	stopHeartbeat := startJobHeartbeat(db, jobID)
 	tracker := &jobTracker{db: db, id: jobID, stderr: os.Stderr}
+	if logSettings, lerr := store.ResolveLogs(cfg); lerr == nil {
+		defer func() { store.CleanupLogs(time.Now(), logSettings) }()
+	}
 	result, err := runner.ReviewPR(ctx, runner.Deps{Config: cfg, DB: db, Tracker: tracker, Stderr: os.Stderr}, req)
 	if err != nil {
 		update := store.JobUpdate{}
@@ -167,7 +171,7 @@ func runPR(args []string) int {
 		if errors.Is(err, context.Canceled) {
 			status = store.JobStatusCanceled
 		}
-		if finishErr := db.FinishJob(jobID, status, err.Error()); finishErr != nil {
+		if finishErr := db.FinishJob(jobID, status, llm.SanitizeErrorText(err.Error())); finishErr != nil {
 			fmt.Fprintf(os.Stderr, "warning: could not finish job %d: %v\n", jobID, finishErr)
 		}
 		stopHeartbeat()
