@@ -1,6 +1,7 @@
 package finding
 
 import (
+	"cmp"
 	"crypto/sha1"
 	"encoding/hex"
 	"encoding/json"
@@ -205,7 +206,8 @@ func sameCrossFileCause(a, b Finding) bool {
 }
 
 func mergeSeparateAnchors(a, b Finding) Finding {
-	if b.Severity.Rank() > a.Severity.Rank() {
+	severity := cmp.Compare(b.Severity.Rank(), a.Severity.Rank())
+	if severity > 0 || (severity == 0 && a.Inline == b.Inline && compareAnchors(b, a) < 0) {
 		a, b = b, a
 	}
 	a.Evidence = unionEvidence(a.Evidence, b.Evidence)
@@ -223,9 +225,18 @@ func mergeSeparateAnchors(a, b Finding) Finding {
 	return a
 }
 
+func compareAnchors(a, b Finding) int {
+	return cmp.Or(
+		cmp.Compare(a.Path, b.Path),
+		cmp.Compare(a.StartLine, b.StartLine),
+		cmp.Compare(a.EndLine, b.EndLine),
+		cmp.Compare(a.ID, b.ID),
+	)
+}
+
 func relatedAnchor(f Finding) Ref {
 	var parts []string
-	for _, text := range []string{f.Title, f.Scenario, f.Fix} {
+	for _, text := range []string{f.Title, f.Scenario, f.Example, f.Fix} {
 		if line := strings.Join(strings.Fields(text), " "); line != "" {
 			parts = append(parts, line)
 		}

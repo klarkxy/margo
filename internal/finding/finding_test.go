@@ -219,6 +219,26 @@ func TestAnchorThenDedupeMatchesOriginalAndClippedEvidenceStarts(t *testing.T) {
 	}
 }
 
+func TestDedupeBreaksAnchorTiesDeterministicallyAndKeepsExample(t *testing.T) {
+	evidence := []Ref{
+		{Path: "a.go", StartLine: 10, EndLine: 12},
+		{Path: "b.go", StartLine: 20, EndLine: 22},
+	}
+	a := Finding{ID: "a", Kind: KindBug, Severity: SeverityMedium, Inline: true, Path: "a.go", StartLine: 10, EndLine: 12, Evidence: evidence}
+	b := Finding{ID: "b", Kind: KindBug, Severity: SeverityMedium, Inline: true, Path: "b.go", StartLine: 20, EndLine: 22,
+		Title: "Triggers twice", Example: "Submit\nthe same request twice.", Evidence: evidence}
+	ref := Ref{Path: b.Path, StartLine: b.StartLine, EndLine: b.EndLine, Note: "Triggers twice — Submit the same request twice."}
+	for _, input := range [][]Finding{{a, b}, {b, a}} {
+		out := Dedupe(input)
+		if len(out) != 1 || out[0].Path != a.Path || out[0].ID != a.ID {
+			t.Fatalf("tie did not select the first path: %#v", out)
+		}
+		if !slices.Contains(out[0].Evidence, ref) {
+			t.Errorf("missing the absorbed finding's example: %#v", out[0].Evidence)
+		}
+	}
+}
+
 func TestDedupePreservesInlineAnchorOverHigherSeverityNonInline(t *testing.T) {
 	const dashboard = "internal/tray/view_dashboard.go"
 	const service = "internal/service/service.go"
