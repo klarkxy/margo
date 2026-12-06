@@ -81,13 +81,13 @@ func resolveModelTarget(ctx context.Context, cfg *store.Config, value string) (m
 	return modelTarget{index: len(cfg.Repos) - 1, label: "repo " + label}, nil
 }
 
-func saveModelSelection(cfg store.Config, target modelTarget, model string) error {
+func saveModelSelection(cfg store.Config, revision string, target modelTarget, model string) error {
 	if target.index >= 0 {
 		cfg.Repos[target.index].Model = model
 	} else {
 		cfg.Model = model
 	}
-	if err := store.SaveConfig(cfg); err != nil {
+	if _, err := store.SaveConfigAtRevision(cfg, revision); err != nil {
 		return err
 	}
 	configPath, err := store.ConfigPath()
@@ -110,7 +110,7 @@ func runModels(args []string) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	cfg, err := store.LoadConfig()
+	cfg, revision, err := store.LoadConfigRevision()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
@@ -143,7 +143,7 @@ func runModels(args []string) int {
 			fmt.Fprintf(os.Stderr, "model %q is not in the listed tool-capable models\n", *setFlag)
 			return 2
 		}
-		if err := saveModelSelection(cfg, target, *setFlag); err != nil {
+		if err := saveModelSelection(cfg, revision, target, *setFlag); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
 		}
@@ -172,7 +172,7 @@ func runModels(args []string) int {
 		fmt.Fprintln(os.Stderr, "invalid selection")
 		return 2
 	}
-	if err := saveModelSelection(cfg, target, models[choice-1].ID); err != nil {
+	if err := saveModelSelection(cfg, revision, target, models[choice-1].ID); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
