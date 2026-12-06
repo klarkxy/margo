@@ -87,6 +87,29 @@ type ReviewInput struct {
 	FullReason string
 }
 
+func (input *ReviewInput) SensitivePaths() []string {
+	paths := make(map[string]bool)
+	for _, set := range []*diff.Set{input.Diff, input.Anchor} {
+		if set == nil {
+			continue
+		}
+		for _, f := range set.Files {
+			if f.ExcludedReason == sensitivePathReason {
+				paths[f.Path] = true
+				if f.OldPath != "" {
+					paths[f.OldPath] = true
+				}
+			}
+		}
+	}
+	out := make([]string, 0, len(paths))
+	for path := range paths {
+		out = append(out, path)
+	}
+	sort.Strings(out)
+	return out
+}
+
 type Options struct {
 	RepoDir string
 	Base    string
@@ -375,23 +398,24 @@ func PreparePR(ctx context.Context, opts PROptions) (*ReviewInput, func(), error
 }
 
 func propagateSensitiveExclusions(dst, src *diff.Set, includeMissing bool) {
-	excluded := make(map[string]diff.Status)
+	excluded := make(map[string]*diff.File)
 	for _, f := range src.Files {
 		if f.ExcludedReason == sensitivePathReason {
-			excluded[f.Path] = f.Status
+			excluded[f.Path] = f
 		}
 	}
 	seen := make(map[string]bool)
 	for _, f := range dst.Files {
 		seen[f.Path] = true
 		if _, inherited := excluded[f.Path]; inherited || f.ExcludedReason == sensitivePathReason {
-			*f = diff.File{Path: f.Path, Status: f.Status, ExcludedReason: sensitivePathReason}
+			*f = sensitiveDiffFile(f)
 		}
 	}
 	if includeMissing {
-		for path, status := range excluded {
+		for path, f := range excluded {
 			if !seen[path] {
-				dst.Files = append(dst.Files, &diff.File{Path: path, Status: status, ExcludedReason: sensitivePathReason})
+				sanitized := sensitiveDiffFile(f)
+				dst.Files = append(dst.Files, &sanitized)
 			}
 		}
 		dst.Sort()
@@ -522,6 +546,10 @@ func cleanStaleWorktrees(dir string, age time.Duration) {
 
 const sensitivePathReason = "sensitive path"
 
+func sensitiveDiffFile(f *diff.File) diff.File {
+	return diff.File{Path: f.Path, OldPath: f.OldPath, Status: f.Status, ExcludedReason: sensitivePathReason}
+}
+
 func readDiff(ctx context.Context, dir string, revisions ...string) (*diff.Set, error) {
 	args := []string{"diff", "--patch-with-raw", "-z", "--no-color", "--no-ext-diff",
 		"--find-renames", "--no-relative", "--src-prefix=a/", "--dst-prefix=b/", "--line-prefix=", "--submodule=short", "-U3"}
@@ -566,7 +594,7 @@ func readDiff(ctx context.Context, dir string, revisions ...string) (*diff.Set, 
 		}
 		f.OldPath = oldPath
 		if repopath.Denied(f.Path) || repopath.Denied(oldPath) {
-			*f = diff.File{Path: f.Path, Status: f.Status, ExcludedReason: sensitivePathReason}
+			*f = sensitiveDiffFile(f)
 		}
 	}
 	return set, nil

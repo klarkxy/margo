@@ -473,6 +473,45 @@ func TestGrepIgnoreCase(t *testing.T) {
 	}
 }
 
+func TestToolsDenyReviewSensitivePaths(t *testing.T) {
+	dir := initRepo(t)
+	writeFile(t, dir, "settings.txt", "needle private fixture\n")
+	writeFile(t, dir, "vendor/settings.txt", "needle private dependency\n")
+	writeFile(t, dir, "normal.txt", "needle public fixture\n")
+	writeFile(t, dir, "vendor/normal.txt", "needle public dependency\n")
+	gitRun(t, dir, "add", ".")
+	gitRun(t, dir, "commit", "-m", "fixture")
+	env := Env{RepoDir: dir, Base: "HEAD", Worktree: true, SensitivePaths: []string{"settings.txt", "vendor/settings.txt"}}
+	tools := All(env)
+	for _, tool := range tools {
+		switch tool.Name() {
+		case "read_file", "read_base_file", "file_stats", "blame", "git_log":
+			out, err := tool.Call(t.Context(), json.RawMessage(`{"path":"settings.txt"}`))
+			if err == nil || !strings.Contains(err.Error(), "denied") || out != "" {
+				t.Errorf("%s admitted a sensitive review path: %q, %v", tool.Name(), out, err)
+			}
+		}
+	}
+	if err := os.Symlink("settings.txt", filepath.Join(dir, "alias.txt")); err == nil {
+		out, err := tools[0].Call(t.Context(), json.RawMessage(`{"path":"alias.txt"}`))
+		if err == nil || !strings.Contains(err.Error(), "denied") || out != "" {
+			t.Errorf("read_file admitted a link to a sensitive review path: %q, %v", out, err)
+		}
+	}
+	for _, glob := range []string{"**/*.txt", "vendor/**/*.txt"} {
+		for _, mode := range []string{"content", "count", "files"} {
+			out := callTool(t, env, "grep", fmt.Sprintf(`{"pattern":"needle","mode":%q,"glob":%q}`, mode, glob))
+			if !strings.Contains(out, "normal.txt") || strings.Contains(out, "settings.txt") || strings.Contains(out, "private") {
+				t.Errorf("grep %s %s returned %q", mode, glob, out)
+			}
+		}
+		out := callTool(t, env, "find_files", fmt.Sprintf(`{"glob":%q}`, glob))
+		if !strings.Contains(out, "normal.txt") || strings.Contains(out, "settings.txt") {
+			t.Errorf("find_files %s returned %q", glob, out)
+		}
+	}
+}
+
 func TestGrepFilesAndCountModes(t *testing.T) {
 	dir := grepRepo(t)
 	env := Env{RepoDir: dir, MainDir: dir, Worktree: true}

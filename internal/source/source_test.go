@@ -631,6 +631,9 @@ func TestPreparePRIncrementalInheritsFullDiffExclusions(t *testing.T) {
 	if input.Since != since || input.Anchor == nil {
 		t.Fatalf("expected an incremental comparison with a full anchor, got since=%q and reason=%q", input.Since, input.FullReason)
 	}
+	if got := strings.Join(input.SensitivePaths(), ","); got != ".env,config.txt" {
+		t.Fatalf("expected both sensitive rename paths, got %q", got)
+	}
 	for _, set := range []*diff.Set{input.Anchor, input.Diff} {
 		excluded := set.Excluded()
 		if len(excluded) != 1 || excluded[0].Path != "config.txt" || excluded[0].ExcludedReason != sensitivePathReason || len(excluded[0].Hunks) != 0 {

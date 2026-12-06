@@ -8,12 +8,14 @@ import (
 )
 
 type Env struct {
-	RepoDir   string
-	MainDir   string
-	Base      string
-	Worktree  bool
-	OutputCap int
-	cache     *fileReadCache
+	RepoDir        string
+	MainDir        string
+	Base           string
+	Worktree       bool
+	OutputCap      int
+	SensitivePaths []string
+	sensitive      map[string]bool
+	cache          *fileReadCache
 }
 
 // cap is the size limit of one tool result.
@@ -41,6 +43,12 @@ func (t simpleTool) Call(ctx context.Context, args json.RawMessage) (string, err
 // All lists the read-only tools. The order and the schemas are part of the
 // cached prompt prefix, so a new tool is appended at the end.
 func All(env Env) []agent.Tool {
+	if len(env.SensitivePaths) != 0 {
+		env.sensitive = make(map[string]bool, len(env.SensitivePaths))
+		for _, path := range env.SensitivePaths {
+			env.sensitive[sensitivePathKey(path)] = true
+		}
+	}
 	if env.OutputCap == 0 {
 		env.OutputCap = 20000
 	}

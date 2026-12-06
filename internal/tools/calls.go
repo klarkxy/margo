@@ -282,14 +282,14 @@ func (env Env) readHeadFile(rel string) (string, bool, error) {
 	if err != nil {
 		return "", false, err
 	}
-	path, err := secureJoin(root, rel)
+	path, err := env.secureJoin(root, rel)
 	if err != nil {
 		return "", false, err
 	}
 	fromMain := false
 	if !fileExists(path) {
 		if main, ok := env.dependencyFallback(rel); ok {
-			mainPath, mainErr := secureJoin(main, rel)
+			mainPath, mainErr := env.secureJoin(main, rel)
 			if mainErr != nil {
 				return "", false, mainErr
 			}
@@ -392,12 +392,17 @@ func (env Env) findFiles(ctx context.Context, raw json.RawMessage) (string, erro
 	if dependencyGlob(a.Glob) {
 		return env.findDependencyFiles(a.Glob)
 	}
-	out, err := env.git(ctx, env.RepoDir, "ls-files", "--cached", "--others", "--exclude-standard", "--", ":(glob)"+a.Glob)
+	out, err := env.git(ctx, env.RepoDir, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", ":(glob)"+a.Glob)
 	if err != nil {
 		return "", err
 	}
-	lines := splitLines(out)
+	lines := env.filterAllowedPaths(strings.Split(strings.TrimSuffix(out, "\x00"), "\x00"))
 	sort.Strings(lines)
+	for i, p := range lines {
+		if strings.ContainsAny(p, "\r\n\t\\\"") {
+			lines[i] = strconv.Quote(p)
+		}
+	}
 	result := strings.Join(lines, "\n")
 	if result != "" {
 		result += "\n"
@@ -618,6 +623,9 @@ func (env Env) grep(ctx context.Context, raw json.RawMessage) (string, error) {
 	if o.glob != "" {
 		args = append(args, ":(glob)"+o.glob)
 	}
+	for _, path := range env.SensitivePaths {
+		args = append(args, ":(exclude,literal,icase)"+path)
+	}
 	out, err := env.git(ctx, env.RepoDir, args...)
 	if err != nil {
 		var ge *gitError
@@ -628,46 +636,46 @@ func (env Env) grep(ctx context.Context, raw json.RawMessage) (string, error) {
 	}
 	switch o.mode {
 	case "files":
-		files := filterAllowedPaths(splitLines(out))
+		files := env.filterAllowedPaths(splitLines(out))
 		sort.Strings(files)
 		return renderGrepFiles(o, files, notes, env.cap()), nil
 	case "count":
-		counts := filterAllowedCounts(parseGrepCounts(out))
+		counts := env.filterAllowedCounts(parseGrepCounts(out))
 		return renderGrepCount(o, counts, notes, env.cap()), nil
 	default:
 		entries, ambiguous := parseGrepContent(out, nil)
 		if ambiguous {
 			entries, _ = parseGrepContent(out, env.knownPaths(ctx, o.glob))
 		}
-		entries = filterAllowedEntries(entries)
+		entries = env.filterAllowedEntries(entries)
 		return renderGrepContent(o, buildGrepUnits(entries, o.context), notes, env.cap()), nil
 	}
 }
 
-func filterAllowedPaths(paths []string) []string {
+func (env Env) filterAllowedPaths(paths []string) []string {
 	var kept []string
 	for _, p := range paths {
-		if !deniedPath(p) {
+		if p != "" && !env.deniedPath(p) {
 			kept = append(kept, p)
 		}
 	}
 	return kept
 }
 
-func filterAllowedCounts(counts []pathCount) []pathCount {
+func (env Env) filterAllowedCounts(counts []pathCount) []pathCount {
 	var kept []pathCount
 	for _, c := range counts {
-		if !deniedPath(c.path) {
+		if !env.deniedPath(c.path) {
 			kept = append(kept, c)
 		}
 	}
 	return kept
 }
 
-func filterAllowedEntries(entries []grepEntry) []grepEntry {
+func (env Env) filterAllowedEntries(entries []grepEntry) []grepEntry {
 	var kept []grepEntry
 	for _, e := range entries {
-		if !deniedPath(e.path) {
+		if !env.deniedPath(e.path) {
 			kept = append(kept, e)
 		}
 	}
