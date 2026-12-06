@@ -95,13 +95,66 @@ func Parse(data []byte) (*Set, error) {
 
 func parseFile(lines []string) (*File, error) {
 	f := &File{Status: StatusModified}
-	var oldPath, newPath string
-	var inHunk bool
+	fileHeader, crlf := strings.CutSuffix(lines[0], "\r")
+	oldPath, newPath := parseDiffGitPaths(fileHeader)
+	var remainingBase, remainingHead int
 	var h *Hunk
-	for _, line := range lines {
-		if strings.HasPrefix(line, "diff --git ") {
-			a, b := parseDiffGitPaths(line)
-			oldPath, newPath = a, b
+	for _, raw := range lines[1:] {
+		line := strings.TrimSuffix(raw, "\r")
+		if strings.HasPrefix(line, "@@ ") {
+			if m := hunkHeader.FindStringSubmatch(line); m != nil {
+				h = &Hunk{
+					BaseStart: atoiDefault(m[1], 0),
+					BaseCount: atoiDefault(m[2], 1),
+					HeadStart: atoiDefault(m[3], 0),
+					HeadCount: atoiDefault(m[4], 1),
+					Section:   m[5],
+				}
+				f.Hunks = append(f.Hunks, h)
+				remainingBase, remainingHead = h.BaseCount, h.HeadCount
+				continue
+			}
+		}
+		if h != nil && line == `\ No newline at end of file` {
+			if len(h.Lines) > 0 {
+				h.Lines[len(h.Lines)-1].NoEOL = true
+			}
+			continue
+		}
+		if h != nil {
+			if remainingBase == 0 && remainingHead == 0 {
+				continue
+			}
+			if crlf {
+				raw = line
+			}
+			if raw == "" {
+				raw = " "
+			}
+			kind := LineKind(raw[0])
+			switch kind {
+			case LineContext:
+				if remainingBase <= 0 || remainingHead <= 0 {
+					return nil, fmt.Errorf("context line exceeds hunk counts: %q", raw)
+				}
+				remainingBase--
+				remainingHead--
+			case LineAdded:
+				if remainingHead <= 0 {
+					return nil, fmt.Errorf("added line exceeds hunk head count: %q", raw)
+				}
+				remainingHead--
+				f.Added++
+			case LineRemoved:
+				if remainingBase <= 0 {
+					return nil, fmt.Errorf("removed line exceeds hunk base count: %q", raw)
+				}
+				remainingBase--
+				f.Deleted++
+			default:
+				return nil, fmt.Errorf("invalid hunk line: %q", raw)
+			}
+			h.Lines = append(h.Lines, Line{Kind: kind, Text: raw[1:]})
 			continue
 		}
 		if strings.HasPrefix(line, "old mode ") || strings.HasPrefix(line, "new mode ") || strings.HasPrefix(line, "index ") || strings.HasPrefix(line, "similarity index ") || strings.HasPrefix(line, "dissimilarity index ") {
@@ -116,12 +169,12 @@ func parseFile(lines []string) (*File, error) {
 			continue
 		}
 		if strings.HasPrefix(line, "rename from ") {
-			f.OldPath = strings.TrimPrefix(line, "rename from ")
+			f.OldPath = decodeGitPath(strings.TrimPrefix(line, "rename from "))
 			f.Status = StatusRenamed
 			continue
 		}
 		if strings.HasPrefix(line, "rename to ") {
-			f.Path = strings.TrimPrefix(line, "rename to ")
+			f.Path = decodeGitPath(strings.TrimPrefix(line, "rename to "))
 			f.Status = StatusRenamed
 			continue
 		}
@@ -130,61 +183,22 @@ func parseFile(lines []string) (*File, error) {
 			continue
 		}
 		if strings.HasPrefix(line, "--- ") {
-			p := strings.TrimPrefix(line, "--- ")
+			p := parseFileHeaderPath(strings.TrimPrefix(line, "--- "))
 			if p != "/dev/null" {
-				oldPath = stripDiffPrefix(p)
+				oldPath = strings.TrimPrefix(p, "a/")
 			}
 			continue
 		}
 		if strings.HasPrefix(line, "+++ ") {
-			p := strings.TrimPrefix(line, "+++ ")
+			p := parseFileHeaderPath(strings.TrimPrefix(line, "+++ "))
 			if p != "/dev/null" {
-				newPath = stripDiffPrefix(p)
+				newPath = strings.TrimPrefix(p, "b/")
 			}
 			continue
 		}
-		if m := hunkHeader.FindStringSubmatch(line); m != nil {
-			h = &Hunk{
-				BaseStart: atoiDefault(m[1], 0),
-				BaseCount: atoiDefault(m[2], 1),
-				HeadStart: atoiDefault(m[3], 0),
-				HeadCount: atoiDefault(m[4], 1),
-				Section:   m[5],
-			}
-			f.Hunks = append(f.Hunks, h)
-			inHunk = true
-			continue
-		}
-		if !inHunk || h == nil {
-			continue
-		}
-		if line == `\ No newline at end of file` {
-			if len(h.Lines) > 0 {
-				h.Lines[len(h.Lines)-1].NoEOL = true
-			}
-			continue
-		}
-		if line == "" {
-			line = " "
-		}
-		kind := LineKind(line[0])
-		text := ""
-		if len(line) > 1 {
-			text = line[1:]
-		}
-		l := Line{Kind: kind, Text: text}
-		switch kind {
-		case LineContext:
-			h.Lines = append(h.Lines, l)
-		case LineAdded:
-			h.Lines = append(h.Lines, l)
-			f.Added++
-		case LineRemoved:
-			h.Lines = append(h.Lines, l)
-			f.Deleted++
-		default:
-			continue
-		}
+	}
+	if remainingBase != 0 || remainingHead != 0 {
+		return nil, fmt.Errorf("truncated hunk: %d base lines and %d head lines missing", remainingBase, remainingHead)
 	}
 	assignLineNumbers(f)
 	if f.Path == "" {
@@ -205,17 +219,36 @@ func parseFile(lines []string) (*File, error) {
 
 func parseDiffGitPaths(line string) (string, string) {
 	rest := strings.TrimPrefix(line, "diff --git ")
-	parts := strings.Split(rest, " b/")
-	if len(parts) != 2 {
-		return "", ""
+	var oldPath, newPath string
+	if quoted, err := strconv.QuotedPrefix(rest); err == nil && strings.HasPrefix(rest, `"`) {
+		oldPath, newPath = quoted, strings.TrimPrefix(rest[len(quoted):], " ")
+	} else if old, new, ok := strings.Cut(rest, ` "b/`); ok {
+		oldPath, newPath = old, `"b/`+new
+	} else if mid := len(rest) / 2; strings.HasPrefix(rest, "a/") && mid >= 2 && strings.HasPrefix(rest[mid:], " b/") && rest[2:mid] == rest[mid+3:] {
+		// Same-path headers can contain " b/" within the path itself.
+		oldPath, newPath = rest[:mid], rest[mid+1:]
+	} else if old, new, ok := strings.Cut(rest, " b/"); ok {
+		oldPath, newPath = old, "b/"+new
 	}
-	return stripDiffPrefix(parts[0]), stripDiffPrefix("b/" + parts[1])
+	return strings.TrimPrefix(decodeGitPath(oldPath), "a/"), strings.TrimPrefix(decodeGitPath(newPath), "b/")
 }
 
-func stripDiffPrefix(p string) string {
-	p = strings.Trim(p, "\"")
-	p = strings.TrimPrefix(p, "a/")
-	p = strings.TrimPrefix(p, "b/")
+func parseFileHeaderPath(path string) string {
+	if strings.HasPrefix(path, `"`) {
+		if quoted, err := strconv.QuotedPrefix(path); err == nil {
+			return decodeGitPath(quoted)
+		}
+	}
+	path, _, _ = strings.Cut(path, "\t")
+	return path
+}
+
+func decodeGitPath(p string) string {
+	if strings.HasPrefix(p, `"`) {
+		if decoded, err := strconv.Unquote(p); err == nil {
+			return decoded
+		}
+	}
 	return p
 }
 
