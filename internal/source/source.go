@@ -188,10 +188,7 @@ func Prepare(ctx context.Context, opts Options) (*ReviewInput, func(), error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	top = strings.TrimSuffix(top, "\n")
-	if runtime.GOOS == "windows" {
-		top = strings.TrimSuffix(top, "\r")
-	}
+	top = strings.TrimSuffix(strings.TrimSuffix(top, "\n"), "\r")
 	top = filepath.Clean(top)
 	if abs != top {
 		givenInfo, givenErr := os.Stat(abs)
@@ -801,12 +798,17 @@ func loadRules(ctx context.Context, dir, base string) ([]RuleFile, error) {
 	if base == "" || base == emptyTree {
 		return nil, nil
 	}
-	out, err := gitRun(ctx, dir, "ls-tree", "-r", "-z", "--name-only", base)
+	out, err := gitRun(ctx, dir, "ls-tree", "-r", "-z", base)
 	if err != nil {
 		return nil, err
 	}
 	var paths []string
-	for _, p := range strings.Split(out, "\x00") {
+	for _, entry := range strings.Split(out, "\x00") {
+		metadata, p, ok := strings.Cut(entry, "\t")
+		mode, _, _ := strings.Cut(metadata, " ")
+		if !ok || mode != "100644" && mode != "100755" {
+			continue
+		}
 		if repopath.Denied(p) || strings.ContainsAny(p, "\r\n") {
 			continue
 		}

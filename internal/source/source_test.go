@@ -287,6 +287,23 @@ func TestPrepareWorktreePreservesRepositoryRootAlias(t *testing.T) {
 	}
 }
 
+func TestLoadRulesSkipsTrackedSymlinks(t *testing.T) {
+	dir := initRepo(t)
+	writeFile(t, dir, "AGENTS.md", "repo rules\n")
+	writeFile(t, dir, "link-target.txt", "AGENTS.md")
+	runGit(t, dir, "add", "AGENTS.md")
+	blob := gitOutput(t, dir, "hash-object", "-w", "link-target.txt")
+	runGit(t, dir, "update-index", "--add", "--cacheinfo", "120000,"+blob+",CLAUDE.md")
+	runGit(t, dir, "commit", "-m", "rules")
+	rules, err := loadRules(t.Context(), dir, "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rules) != 1 || rules[0].Path != "AGENTS.md" || !strings.Contains(rules[0].Content, "repo rules") {
+		t.Fatalf("expected only the regular rules file: %#v", rules)
+	}
+}
+
 func TestPrepareWorktreePreservesConfiguredTextconv(t *testing.T) {
 	dir := initRepo(t)
 	writeFile(t, dir, ".gitattributes", "*.dat diff=fixture\n")
