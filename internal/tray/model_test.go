@@ -1074,6 +1074,23 @@ func TestGroupsMarksReviewedCurrentHead(t *testing.T) {
 	}
 }
 
+func TestRepoNeedsPath(t *testing.T) {
+	form := configForm{WatchOwners: "other,  AcMe "}
+	for _, tc := range []struct {
+		repo store.RepoConfig
+		want bool
+	}{
+		{store.RepoConfig{Name: "acme/widget", Watch: true}, false},
+		{store.RepoConfig{Name: "third/widget", Watch: true, Path: " "}, true},
+		{store.RepoConfig{Name: "third/widget", Watch: true, Path: "/repo"}, false},
+		{store.RepoConfig{Name: "third/widget"}, false},
+	} {
+		if got := form.repoNeedsPath(tc.repo); got != tc.want {
+			t.Errorf("repoNeedsPath(%+v) = %t, want %t", tc.repo, got, tc.want)
+		}
+	}
+}
+
 func TestAutoSaveFormKeepsDirtyOnFailureAndSkipsIncompleteWatch(t *testing.T) {
 	fc := &fakeClient{}
 	m := NewModel(fc)

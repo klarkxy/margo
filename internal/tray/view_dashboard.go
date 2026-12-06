@@ -408,12 +408,9 @@ func (m *Model) reposPage(c *ui.Context) {
 											rName := strings.TrimSpace(m.cfgForm.NewRepoName)
 											rPath := strings.TrimSpace(m.cfgForm.NewRepoPath)
 											owner, repoPart, ok := strings.Cut(rName, "/")
-											if ok && owner != "" && repoPart != "" && !strings.Contains(repoPart, "/") && (!m.cfgForm.NewRepoWatch || rPath != "") {
-												m.cfgForm.Repos = append(m.cfgForm.Repos, store.RepoConfig{
-													Name:  rName,
-													Path:  rPath,
-													Watch: m.cfgForm.NewRepoWatch,
-												})
+											repo := store.RepoConfig{Name: rName, Path: rPath, Watch: m.cfgForm.NewRepoWatch}
+											if ok && owner != "" && repoPart != "" && !strings.Contains(repoPart, "/") && !m.cfgForm.repoNeedsPath(repo) {
+												m.cfgForm.Repos = append(m.cfgForm.Repos, repo)
 												m.cfgForm.NewRepoName = ""
 												m.cfgForm.NewRepoPath = ""
 												m.autoSaveForm()
@@ -576,7 +573,7 @@ func (m *Model) reposPage(c *ui.Context) {
 										if !repo.Watch {
 											delete(m.editingRepoPaths, repoKey)
 											m.autoSaveForm()
-										} else if strings.TrimSpace(repo.Path) != "" && !m.editingRepoPaths[repoKey] {
+										} else if !m.cfgForm.repoNeedsPath(*repo) && !m.editingRepoPaths[repoKey] {
 											m.autoSaveForm()
 										} else {
 											if m.editingRepoPaths == nil {
@@ -601,7 +598,7 @@ func (m *Model) reposPage(c *ui.Context) {
 											m.editingRepoPaths[repoKey] = true
 											m.cfgDirty = true
 										}
-										if dohnaButtonSmall(c, m.Text("cfgSave"), variantPrimary).Clicked() && strings.TrimSpace(repo.Path) != "" {
+										if dohnaButtonSmall(c, m.Text("cfgSave"), variantPrimary).Clicked() && !m.cfgForm.repoNeedsPath(*repo) {
 											delete(m.editingRepoPaths, repoKey)
 											m.autoSaveForm()
 										}

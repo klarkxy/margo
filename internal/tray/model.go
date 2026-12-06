@@ -1428,15 +1428,19 @@ func isPostableKind(k finding.Kind) bool {
 	return k == finding.KindBug || k == finding.KindSecurity
 }
 
+func (f configForm) repoNeedsPath(repo store.RepoConfig) bool {
+	owner, _, _ := strings.Cut(strings.TrimSpace(repo.Name), "/")
+	watch := store.WatchConfig{Owners: splitCSV(f.WatchOwners)}
+	return repo.Watch && strings.TrimSpace(repo.Path) == "" && !watch.HasOwner(owner)
+}
+
 func (m *Model) hasIncompleteWatchedRepo() bool {
-	watch := store.WatchConfig{Owners: splitCSV(m.cfgForm.WatchOwners)}
 	for _, r := range m.cfgForm.Repos {
 		if !r.Watch {
 			continue
 		}
 		name := strings.TrimSpace(r.Name)
-		owner, _, _ := strings.Cut(name, "/")
-		if m.editingRepoPaths[strings.ToLower(name)] || (strings.TrimSpace(r.Path) == "" && !watch.HasOwner(owner)) {
+		if m.editingRepoPaths[strings.ToLower(name)] || m.cfgForm.repoNeedsPath(r) {
 			return true
 		}
 	}
