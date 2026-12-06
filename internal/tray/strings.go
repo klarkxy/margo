@@ -195,6 +195,10 @@ var stringTable = map[string]map[string]string{
 		"draftPosted1":     "Margo 已在 %s 发布了 1 条意见",
 		"draftPosted":      "Margo 已在 %s 发布了 %d 条意见",
 		"jobError":         "Margo 审查 %s 失败：%s",
+		"jobPublishError":  "Margo 自动发布 %s 失败：%s",
+		"autoPostNone":     "未自动发布",
+		"autoPostPosted":   "已自动发布",
+		"autoPostFailed":   "自动发布失败",
 	},
 	"ja": {
 		"serviceOffline":   "サービス停止中",
@@ -385,6 +389,10 @@ var stringTable = map[string]map[string]string{
 		"draftPosted1":     "Margo が %s に 1 件のコメントを投稿しました",
 		"draftPosted":      "Margo が %s に %d 件のコメントを投稿しました",
 		"jobError":         "Margo の %s レビューが失敗しました：%s",
+		"jobPublishError":  "Margo の %s への自動投稿が失敗しました：%s",
+		"autoPostNone":     "自動投稿なし",
+		"autoPostPosted":   "自動投稿済み",
+		"autoPostFailed":   "自動投稿に失敗",
 	},
 	"en": {
 		"serviceOffline":   "Service offline",
@@ -575,6 +583,10 @@ var stringTable = map[string]map[string]string{
 		"draftPosted1":     "Margo posted 1 comment on %s",
 		"draftPosted":      "Margo posted %d comments on %s",
 		"jobError":         "Margo could not review %s: %s",
+		"jobPublishError":  "Margo could not auto-post to %s: %s",
+		"autoPostNone":     "Not auto-posted",
+		"autoPostPosted":   "Auto-posted",
+		"autoPostFailed":   "Auto-post failed",
 	},
 }
 
@@ -645,7 +657,11 @@ func NotificationText(language string, event Event) (title, body, id string) {
 		}
 		return "Margo", body, "draft:" + event.DraftID
 	case EventJobError:
-		return "Margo", fmt.Sprintf(table["jobError"], prRef(event.Repo, event.Number), firstLine(event.Error)), fmt.Sprintf("job:%d", event.JobID)
+		key := "jobError"
+		if event.Publish {
+			key = "jobPublishError"
+		}
+		return "Margo", fmt.Sprintf(table[key], prRef(event.Repo, event.Number), firstLine(event.Error)), fmt.Sprintf("job:%d", event.JobID)
 	}
 	return "Margo", "", ""
 }

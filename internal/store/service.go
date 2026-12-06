@@ -162,24 +162,26 @@ func (db *DB) TableVersion(key string) (string, bool) {
 	return value, true
 }
 
-func (db *DB) JobStatusSummary(now time.Time) (map[string]int, int, int, error) {
+func (db *DB) JobStatusSummary(now time.Time) (map[string]int, map[string]int, int, int, error) {
 	counts := map[string]int{}
-	rows, err := db.sql.Query(`SELECT status, COUNT(1) FROM jobs GROUP BY status`)
+	publishCounts := map[string]int{}
+	rows, err := db.sql.Query(`SELECT status, publish_status, COUNT(1) FROM jobs GROUP BY status, publish_status`)
 	if err != nil {
-		return counts, 0, 0, err
+		return counts, publishCounts, 0, 0, err
 	}
 	for rows.Next() {
-		var status string
+		var status, publishStatus string
 		var count int
-		if err := rows.Scan(&status, &count); err != nil {
+		if err := rows.Scan(&status, &publishStatus, &count); err != nil {
 			_ = rows.Close()
-			return counts, 0, 0, err
+			return counts, publishCounts, 0, 0, err
 		}
-		counts[status] = count
+		counts[status] += count
+		publishCounts[publishStatus] += count
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
-		return counts, 0, 0, err
+		return counts, publishCounts, 0, 0, err
 	}
 	_ = rows.Close()
 
@@ -191,9 +193,9 @@ func (db *DB) JobStatusSummary(now time.Time) (map[string]int, int, int, error) 
 		hourCutoff, JobKindWatch, dayCutoff,
 	).Scan(&watchHour, &watchDay)
 	if err != nil {
-		return counts, 0, 0, err
+		return counts, publishCounts, 0, 0, err
 	}
-	return counts, watchHour, watchDay, nil
+	return counts, publishCounts, watchHour, watchDay, nil
 }
 
 func (db *DB) Paused() bool {

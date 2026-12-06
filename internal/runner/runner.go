@@ -53,9 +53,10 @@ type PRResult struct {
 }
 
 type PostResult struct {
-	ReviewID int64
-	HTMLURL  string
-	Warnings []string `json:"warnings,omitempty"`
+	ReviewID        int64
+	HTMLURL         string
+	Warnings        []string `json:"warnings,omitempty"`
+	ReviewAttempted bool     `json:"-"`
 }
 
 var ErrRefused = errors.New("refused")
@@ -590,9 +591,10 @@ func Post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 		return PostResult{}, refusedErrorf("post aborted")
 	}
 	body, comments, postedFindings, skippedFindings := sink.GitHubReview(publication, drop, commentIDs)
+	result := PostResult{ReviewAttempted: true}
 	posted, err := client.CreateReview(ctx, draft.Owner, draft.Repo, draft.Number, gh.ReviewRequest{CommitID: draft.HeadSHA, Body: body, Comments: comments})
 	if err != nil {
-		return PostResult{}, err
+		return result, err
 	}
 	record := store.PostRecord{
 		ReviewID: posted.ID,
@@ -613,10 +615,10 @@ func Post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 	}
 	if markErr != nil {
 		releaseClaim = false
-		return PostResult{}, fmt.Errorf("review was posted at %s, but saving the draft record failed: %w", posted.HTMLURL, markErr)
+		return result, fmt.Errorf("review was posted at %s, but saving the draft record failed: %w", posted.HTMLURL, markErr)
 	}
 	releaseClaim = false
-	result := PostResult{ReviewID: posted.ID, HTMLURL: posted.HTMLURL}
+	result.ReviewID, result.HTMLURL = posted.ID, posted.HTMLURL
 	warn := func(format string, args ...any) {
 		result.Warnings = append(result.Warnings, fmt.Sprintf(format, args...))
 	}

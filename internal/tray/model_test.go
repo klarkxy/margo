@@ -135,6 +135,84 @@ func TestRefreshEventsAndOffline(t *testing.T) {
 	}
 }
 
+func TestRefreshAutoPostFailure(t *testing.T) {
+	for _, draftStatus := range []string{store.DraftOpen, store.DraftStale} {
+		t.Run(draftStatus, func(t *testing.T) {
+			f := &fakeClient{status: api.Status{Language: "en"}, jobs: []store.Job{{ID: 1, Repo: "o/r", Number: 7, Status: store.JobStatusRunning}}}
+			m := NewModel(f)
+			ctx := context.Background()
+			if _, err := m.Refresh(ctx); err != nil {
+				t.Fatal(err)
+			}
+			f.jobs[0].Status = store.JobStatusDone
+			f.jobs[0].DraftID = "d1"
+			f.jobs[0].PublishStatus = store.JobPublishFailed
+			f.jobs[0].PublishError = "GitHub unavailable"
+			d := draft("d1")
+			d.Status = draftStatus
+			f.drafts = []store.Draft{d}
+			events, err := m.Refresh(ctx)
+			if err != nil || len(events) != 1 {
+				t.Fatalf("events=%#v err=%v", events, err)
+			}
+			_, body, _ := NotificationText("en", events[0])
+			if !strings.Contains(body, "could not auto-post") || !strings.Contains(body, "GitHub unavailable") {
+				t.Fatalf("notification: %q", body)
+			}
+			if m.TrayState() != StateError || !strings.Contains(m.Tooltip(), "1 errors") {
+				t.Fatalf("state=%v tooltip=%q", m.TrayState(), m.Tooltip())
+			}
+			groups := m.Groups()
+			if len(groups) != 1 || len(groups[0].Items) != 1 || groups[0].Items[0].Badge != BadgeError || !matchesTab(groups[0].Items[0], 3) {
+				t.Fatalf("error groups: %+v", groups)
+			}
+			if events, err := m.Refresh(ctx); err != nil || len(events) != 0 {
+				t.Fatalf("repeated events=%#v err=%v", events, err)
+			}
+		})
+	}
+}
+
+func TestPostedDraftClearsActiveAutoPostFailure(t *testing.T) {
+	d := draft("d1")
+	job := store.Job{
+		ID: 1, Repo: "o/r", Number: 7, Status: store.JobStatusDone, DraftID: d.ID,
+		JobPublication: store.JobPublication{PublishStatus: store.JobPublishFailed, PublishError: "GitHub unavailable"},
+	}
+	f := &fakeClient{
+		status: api.Status{Language: "en"},
+		jobs:   []store.Job{job},
+		drafts: []store.Draft{d},
+		pulls:  []store.Pull{{Repo: "o/r", Number: 7, Tracked: true, State: "open", Eligible: true}},
+	}
+	m := NewModel(f)
+	ctx := context.Background()
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if m.TrayState() != StateError || !matchesQueueFilter(job, 3, resolvedDrafts(f.drafts)) {
+		t.Fatal("expected an active publication failure before posting")
+	}
+	if err := m.PreparePublish(ctx, d.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.ConfirmPublish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	f.drafts[0].Status = store.DraftPosted
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if m.TrayState() != StateIdle || !strings.Contains(m.Tooltip(), "0 errors") || matchesQueueFilter(job, 3, resolvedDrafts(f.drafts)) {
+		t.Fatalf("publication failure still active: state=%v tooltip=%q", m.TrayState(), m.Tooltip())
+	}
+	groups := m.Groups()
+	item := groups[0].Items[0]
+	if item.Badge == BadgeError || matchesTab(item, 3) || len(item.Jobs) != 1 || item.Jobs[0].JobPublication.PublishError != job.PublishError {
+		t.Fatalf("expected a historical publication failure only: %+v", item)
+	}
+}
+
 func TestRefreshPostedDraftEvent(t *testing.T) {
 	posted := draft("d1")
 	posted.Status = store.DraftPosted
@@ -326,6 +404,22 @@ func TestStringsNotificationsAndIcon(t *testing.T) {
 	}
 }
 
+func TestJobPublicationNoneOnlyShownForCompletedWatchJobs(t *testing.T) {
+	for _, tc := range []struct {
+		kind, status string
+		want         bool
+	}{
+		{store.JobKindDirect, store.JobStatusDone, false},
+		{store.JobKindQueued, store.JobStatusDone, false},
+		{store.JobKindWatch, store.JobStatusRunning, false},
+		{store.JobKindWatch, store.JobStatusDone, true},
+	} {
+		if got := showNoAutoPost(store.Job{Kind: tc.kind, Status: tc.status}); got != tc.want {
+			t.Errorf("%s %s: showNoAutoPost=%v, want %v", tc.kind, tc.status, got, tc.want)
+		}
+	}
+}
+
 func TestViewRenderStates(t *testing.T) {
 	d := draft("d1")
 	d.Rechecks = []finding.Recheck{{ID: "b", Status: finding.RecheckResolved, Title: "bug", Note: "fixed"}}
@@ -381,6 +475,9 @@ func TestViewFourStagePagesSubpagesAndThemes(t *testing.T) {
 		jobs: []store.Job{
 			{ID: 10, Repo: "o/r", Number: 7, Kind: "review", Status: store.JobStatusRunning, Stage: "survey", StartedAt: &now},
 			{ID: 11, Repo: "o/r", Number: 8, Kind: "review", Status: store.JobStatusError, Error: "rate limit exceeded", StartedAt: &now},
+			{ID: 12, Repo: "o/r", Number: 7, Kind: store.JobKindWatch, Status: store.JobStatusDone, JobPublication: store.JobPublication{
+				PublishStatus: store.JobPublishFailed, PublishError: "GitHub returned 500", PublishWarnings: []string{"Retry with: margo post d1"},
+			}},
 		},
 		pulls: []store.Pull{
 			{Repo: "o/r", Number: 7, Title: "Refactor tray UI", Author: "alice", HTMLURL: "https://github.com/o/r/pull/7", Tracked: true, State: "open", Eligible: true},

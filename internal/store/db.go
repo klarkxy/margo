@@ -15,7 +15,7 @@ import (
 	sqlite3 "modernc.org/sqlite/lib"
 )
 
-const SchemaVersion = 6
+const SchemaVersion = 7
 
 var ErrSchemaTooNew = errors.New("database schema is too new")
 
@@ -89,6 +89,7 @@ var migrations = []func(*sql.Tx) error{
 	migrateV4,
 	migrateV5,
 	migrateV6,
+	migrateV7,
 }
 
 func schemaVersionTx(tx *sql.Tx) (int, error) {
@@ -330,6 +331,20 @@ func migrateV6(tx *sql.Tx) error {
 		`CREATE TRIGGER IF NOT EXISTS drafts_version_ad AFTER DELETE ON drafts BEGIN
 			UPDATE service_state SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key = 'drafts_version';
 		END`,
+	}
+	for _, stmt := range statements {
+		if _, err := tx.Exec(stmt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func migrateV7(tx *sql.Tx) error {
+	statements := []string{
+		`ALTER TABLE jobs ADD COLUMN publish_status TEXT NOT NULL DEFAULT 'none'`,
+		`ALTER TABLE jobs ADD COLUMN publish_error TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE jobs ADD COLUMN publish_warnings TEXT NOT NULL DEFAULT '[]'`,
 	}
 	for _, stmt := range statements {
 		if _, err := tx.Exec(stmt); err != nil {
