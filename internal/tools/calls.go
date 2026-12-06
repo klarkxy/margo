@@ -190,6 +190,75 @@ func notesText(notes []string) string {
 	return strings.Join(notes, "\n") + "\n"
 }
 
+type preparedRead struct {
+	prefix  string
+	lines   []string
+	lo      int
+	hi      int
+	atEOF   bool
+	limited bool
+	outline bool
+	notes   []string
+	extra   []string
+}
+
+func (p preparedRead) render(limit int) string {
+	if p.outline {
+		return renderOutline(p.prefix, p.lines, p.lo, p.hi, limit, p.notes, p.extra)
+	}
+	return renderRead(p.prefix, p.lines, p.lo, p.hi, limit, p.atEOF, p.limited, p.notes, p.extra)
+}
+
+func buildPreparedRead(prefix, content, pathNote string, a rangeArgs, extra []string) (preparedRead, error) {
+	var notes []string
+	if pathNote != "" {
+		notes = append(notes, pathNote)
+	}
+	start, end, rangeNotes := repairRange(a.StartLine, a.EndLine)
+	notes = append(notes, rangeNotes...)
+	lines := splitLines(content)
+	total := len(lines)
+	given := a.StartLine != nil || a.EndLine != nil
+	lo, hi, limited, err := readWindow(start, end, given, total)
+	if err != nil {
+		return preparedRead{}, err
+	}
+	return preparedRead{
+		prefix:  prefix,
+		lines:   lines,
+		lo:      lo,
+		hi:      hi,
+		atEOF:   hi >= total && !limited,
+		limited: limited,
+		outline: a.Outline,
+		notes:   notes,
+		extra:   extra,
+	}, nil
+}
+
+func (env Env) prepareHeadRead(ctx context.Context, rel, pathNote string, a rangeArgs) (preparedRead, error) {
+	content, fromBase, err := env.readHeadFile(ctx, rel)
+	if err != nil {
+		return preparedRead{}, err
+	}
+	var extra []string
+	if fromBase {
+		extra = append(extra, env.dependencyFallbackNote())
+	}
+	return buildPreparedRead(rel, content, pathNote, a, extra)
+}
+
+func (env Env) prepareBaseRead(ctx context.Context, rel, pathNote string, a rangeArgs) (preparedRead, error) {
+	if env.Base == "" {
+		return preparedRead{}, fmt.Errorf("no base version is available")
+	}
+	content, err := env.readBaseContent(ctx, rel)
+	if err != nil {
+		return preparedRead{}, err
+	}
+	return buildPreparedRead("base version of "+rel, content, pathNote, a, nil)
+}
+
 func (env Env) readFile(ctx context.Context, raw json.RawMessage) (string, error) {
 	a, err := decodeRange(raw)
 	if err != nil {
@@ -199,32 +268,11 @@ func (env Env) readFile(ctx context.Context, raw json.RawMessage) (string, error
 	if err != nil {
 		return "", err
 	}
-	var notes []string
-	if pathNote != "" {
-		notes = append(notes, pathNote)
-	}
-	start, end, rangeNotes := repairRange(a.StartLine, a.EndLine)
-	notes = append(notes, rangeNotes...)
-	content, fromBase, err := env.readHeadFile(ctx, rel)
+	p, err := env.prepareHeadRead(ctx, rel, pathNote, a)
 	if err != nil {
 		return "", err
 	}
-	lines := splitLines(content)
-	total := len(lines)
-	given := a.StartLine != nil || a.EndLine != nil
-	lo, hi, limited, err := readWindow(start, end, given, total)
-	if err != nil {
-		return "", err
-	}
-	var extra []string
-	if fromBase {
-		extra = append(extra, env.dependencyFallbackNote())
-	}
-	if a.Outline {
-		return renderOutline(rel, lines, lo, hi, env.cap(), notes, extra), nil
-	}
-	atEOF := hi >= total && !limited
-	return renderRead(rel, lines, lo, hi, env.cap(), atEOF, limited, notes, extra), nil
+	return p.render(env.cap()), nil
 }
 
 func (env Env) readBaseFile(ctx context.Context, raw json.RawMessage) (string, error) {
@@ -236,19 +284,16 @@ func (env Env) readBaseFile(ctx context.Context, raw json.RawMessage) (string, e
 	if err != nil {
 		return "", err
 	}
-	var notes []string
-	if pathNote != "" {
-		notes = append(notes, pathNote)
+	p, err := env.prepareBaseRead(ctx, rel, pathNote, a)
+	if err != nil {
+		return "", err
 	}
-	start, end, rangeNotes := repairRange(a.StartLine, a.EndLine)
-	notes = append(notes, rangeNotes...)
-	if env.Base == "" {
-		return "", fmt.Errorf("no base version is available")
-	}
-	out, ok := env.cache.getBase(rel)
-	if !ok {
-		var err error
-		out, err = env.git(ctx, env.RepoDir, "show", env.Base+":"+rel)
+	return p.render(env.cap()), nil
+}
+
+func (env Env) readBaseContent(ctx context.Context, rel string) (string, error) {
+	return env.cache.loadBase(ctx, rel, func(lctx context.Context) (string, error) {
+		out, err := env.git(lctx, env.RepoDir, "show", env.Base+":"+rel)
 		if err != nil {
 			var ge *gitError
 			if errors.As(err, &ge) {
@@ -256,57 +301,45 @@ func (env Env) readBaseFile(ctx context.Context, raw json.RawMessage) (string, e
 			}
 			return "", err
 		}
-		env.cache.putBase(rel, out)
-	}
-	lines := splitLines(out)
-	total := len(lines)
-	given := a.StartLine != nil || a.EndLine != nil
-	lo, hi, limited, err := readWindow(start, end, given, total)
-	if err != nil {
-		return "", err
-	}
-	if a.Outline {
-		return renderOutline("base version of "+rel, lines, lo, hi, env.cap(), notes, nil), nil
-	}
-	atEOF := hi >= total && !limited
-	return renderRead("base version of "+rel, lines, lo, hi, env.cap(), atEOF, limited, notes, nil), nil
+		return out, nil
+	})
 }
 
 // readHeadFile reads a file of the head version. It reports whether the
 // content came from the committed comparison base instead.
 func (env Env) readHeadFile(ctx context.Context, rel string) (string, bool, error) {
-	if cached, ok := env.cache.getHead(rel); ok {
-		return cached.content, cached.fromBase, nil
-	}
-	root, err := fileRoot(env.RepoDir)
-	if err != nil {
-		return "", false, err
-	}
-	path, err := env.secureJoin(root, rel)
-	if err != nil {
-		return "", false, err
-	}
-	data, err := os.ReadFile(path)
-	if os.IsNotExist(err) && env.canFallbackDependency(rel) {
-		blobs, treeErr := env.baseDependencyBlobs(ctx, rel, false)
-		if treeErr != nil {
-			return "", false, treeErr
+	entry, err := env.cache.loadHead(ctx, rel, func(lctx context.Context) (cachedHeadFile, error) {
+		root, err := fileRoot(env.RepoDir)
+		if err != nil {
+			return cachedHeadFile{}, err
 		}
-		if len(blobs) == 1 && blobs[0].path == rel {
-			content, err := env.git(ctx, env.RepoDir, "cat-file", "blob", blobs[0].oid)
-			if err != nil {
-				return "", false, err
+		path, err := env.secureJoin(root, rel)
+		if err != nil {
+			return cachedHeadFile{}, err
+		}
+		data, err := os.ReadFile(path)
+		if os.IsNotExist(err) && env.canFallbackDependency(rel) {
+			blobs, treeErr := env.baseDependencyBlobs(lctx, rel, false)
+			if treeErr != nil {
+				return cachedHeadFile{}, treeErr
 			}
-			env.cache.putHead(rel, cachedHeadFile{content: content, fromBase: true})
-			return content, true, nil
+			if len(blobs) == 1 && blobs[0].path == rel {
+				content, err := env.git(lctx, env.RepoDir, "cat-file", "blob", blobs[0].oid)
+				if err != nil {
+					return cachedHeadFile{}, err
+				}
+				return cachedHeadFile{content: content, fromBase: true}, nil
+			}
 		}
-	}
+		if err != nil {
+			return cachedHeadFile{}, fmt.Errorf("read %s: %s", rel, env.sanitize(err.Error()))
+		}
+		return cachedHeadFile{content: string(data)}, nil
+	})
 	if err != nil {
-		return "", false, fmt.Errorf("read %s: %s", rel, env.sanitize(err.Error()))
+		return "", false, err
 	}
-	content := string(data)
-	env.cache.putHead(rel, cachedHeadFile{content: content})
-	return content, false, nil
+	return entry.content, entry.fromBase, nil
 }
 
 // fileStats reports the size of a file. It exists so that the model never has

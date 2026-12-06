@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	pathpkg "path"
@@ -10,23 +11,38 @@ import (
 	"github.com/klarkxy/margo/internal/repopath"
 )
 
+type pathPolicyError struct {
+	msg string
+}
+
+func (e *pathPolicyError) Error() string { return e.msg }
+
+func policyErrorf(format string, args ...any) error {
+	return &pathPolicyError{msg: fmt.Sprintf(format, args...)}
+}
+
+func isPolicyError(err error) bool {
+	var pe *pathPolicyError
+	return errors.As(err, &pe)
+}
+
 func cleanRel(input string) (string, error) {
 	if input == "" {
-		return "", fmt.Errorf("path is required")
+		return "", policyErrorf("path is required")
 	}
 	if strings.ContainsRune(input, 0) {
-		return "", fmt.Errorf("path contains a NUL byte")
+		return "", policyErrorf("path contains a NUL byte")
 	}
 	slashed := strings.ReplaceAll(input, "\\", "/")
 	if filepath.IsAbs(input) || pathpkg.IsAbs(slashed) || len(slashed) > 1 && slashed[1] == ':' || strings.HasPrefix(slashed, "//") {
-		return "", fmt.Errorf("path must be relative to the repository")
+		return "", policyErrorf("path must be relative to the repository")
 	}
 	clean := pathpkg.Clean(slashed)
 	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
-		return "", fmt.Errorf("path escapes the repository")
+		return "", policyErrorf("path escapes the repository")
 	}
 	if deniedPath(clean) {
-		return "", fmt.Errorf("access to %s is denied", clean)
+		return "", policyErrorf("access to %s is denied", clean)
 	}
 	return clean, nil
 }
@@ -146,10 +162,10 @@ func resolvePath(path string) string {
 // a path outside the repository is still rejected.
 func (env Env) cleanPath(input string) (string, string, error) {
 	if input == "" {
-		return "", "", fmt.Errorf("path is required")
+		return "", "", policyErrorf("path is required")
 	}
 	if strings.ContainsRune(input, 0) {
-		return "", "", fmt.Errorf("path contains a NUL byte")
+		return "", "", policyErrorf("path contains a NUL byte")
 	}
 	if rel, ok := env.repoRelative(input); ok {
 		clean, err := env.cleanRel(rel)
@@ -181,18 +197,18 @@ func (env Env) deniedPath(path string) bool {
 func (env Env) cleanRel(input string) (string, error) {
 	rel, err := cleanRel(input)
 	if err == nil && env.sensitive[sensitivePathKey(rel)] {
-		return "", fmt.Errorf("access to %s is denied", rel)
+		return "", policyErrorf("access to %s is denied", rel)
 	}
 	return rel, err
 }
 
 func fileRoot(root string) (string, error) {
 	if root == "" {
-		return "", fmt.Errorf("no repository root is available")
+		return "", policyErrorf("no repository root is available")
 	}
 	abs, err := filepath.Abs(root)
 	if err != nil {
-		return "", fmt.Errorf("invalid repository root")
+		return "", policyErrorf("invalid repository root")
 	}
 	return resolvePath(abs), nil
 }
@@ -208,10 +224,10 @@ func (env Env) secureJoin(root, input string) (string, error) {
 func (env Env) allowedTarget(root, target string) (string, error) {
 	rel, err := filepath.Rel(root, target)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-		return "", fmt.Errorf("path escapes the repository")
+		return "", policyErrorf("path escapes the repository")
 	}
 	if env.deniedPath(rel) {
-		return "", fmt.Errorf("access to the resolved path is denied")
+		return "", policyErrorf("access to the resolved path is denied")
 	}
 	return target, nil
 }
