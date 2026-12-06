@@ -186,6 +186,7 @@ func CleanupLogs(now time.Time, settings LogSettings) {
 		for _, f := range d.files {
 			_ = os.Remove(filepath.Join(d.path, f))
 		}
+		_ = os.Chtimes(d.path, d.modTime, d.modTime)
 	}
 }
 

@@ -156,7 +156,7 @@ type HTTPError struct {
 
 func (e *HTTPError) Error() string {
 	body := e.Body
-	if strings.HasPrefix(strings.TrimSpace(body), "{") {
+	if json.Valid([]byte(strings.TrimSpace(body))) && strings.HasPrefix(strings.TrimSpace(body), "{") {
 		body = SanitizeErrorBody(body)
 	} else {
 		body = SanitizeErrorText(body)

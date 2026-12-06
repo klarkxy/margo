@@ -105,3 +105,11 @@ func TestSanitizeErrorBodyNumericCodeAndNoRawFallback(t *testing.T) {
 		t.Fatalf("expected response.failed error code/type, got %q", gotResp)
 	}
 }
+
+func TestHTTPErrorKeepsBraceLeadingSummary(t *testing.T) {
+	body := SanitizeErrorBody(`{"error":{"message":"{context length exceeded for this request}"}}`)
+	got := (&HTTPError{StatusCode: 400, Body: body}).Error()
+	if !strings.Contains(got, "context length exceeded") {
+		t.Fatalf("HTTPError dropped sanitized summary: %q", got)
+	}
+}

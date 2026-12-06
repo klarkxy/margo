@@ -31,6 +31,10 @@ func ensurePrivateDir(dir string) error {
 		return fmt.Errorf("resolve current user SID: %w", err)
 	}
 	userSID := user.User.Sid
+	defaultOwnerSID, err := currentTokenDefaultOwner()
+	if err != nil {
+		return fmt.Errorf("resolve current token default owner SID: %w", err)
+	}
 	entries := []windows.EXPLICIT_ACCESS{
 		{
 			AccessPermissions: windows.GENERIC_ALL,
@@ -70,8 +74,8 @@ func ensurePrivateDir(dir string) error {
 	if err != nil {
 		return fmt.Errorf("read worktree directory %s owner: %w", dir, err)
 	}
-	if owner != nil && !owner.Equals(userSID) {
-		return fmt.Errorf("worktree directory %s is owned by %s, want %s", dir, owner.String(), userSID.String())
+	if owner != nil && !owner.Equals(userSID) && !owner.Equals(defaultOwnerSID) {
+		return fmt.Errorf("worktree directory %s is owned by %s, want %s or %s", dir, owner.String(), userSID.String(), defaultOwnerSID.String())
 	}
 	if err := verifyDACLOwnerOnly(gotDACL, userSID); err != nil {
 		return fmt.Errorf("worktree directory %s permissions not restricted to current user: %w", dir, err)
@@ -79,22 +83,56 @@ func ensurePrivateDir(dir string) error {
 	return nil
 }
 
-func verifyDACLOwnerOnly(dacl *windows.ACL, ownerSID *windows.SID) error {
+// currentTokenDefaultOwner returns the process token's default owner SID, which
+// Windows assigns to newly created objects (BUILTIN\Administrators for an
+// elevated token).
+func currentTokenDefaultOwner() (*windows.SID, error) {
+	token := windows.GetCurrentProcessToken()
+	n := uint32(64)
+	for {
+		buf := make([]byte, n)
+		err := windows.GetTokenInformation(token, windows.TokenOwner, &buf[0], uint32(len(buf)), &n)
+		if err == nil {
+			owner := (*tokenOwner)(unsafe.Pointer(&buf[0])).Owner
+			if owner == nil {
+				return nil, fmt.Errorf("token has no default owner")
+			}
+			return owner.Copy()
+		}
+		if err != windows.ERROR_INSUFFICIENT_BUFFER {
+			return nil, err
+		}
+		if n <= uint32(len(buf)) {
+			return nil, err
+		}
+	}
+}
+
+type tokenOwner struct {
+	Owner *windows.SID
+}
+
+func verifyDACLOwnerOnly(dacl *windows.ACL, userSID *windows.SID) error {
 	if dacl.AceCount == 0 {
 		return fmt.Errorf("empty DACL")
 	}
+	userAllowed := false
 	for i := uint32(0); i < uint32(dacl.AceCount); i++ {
 		var ace *windows.ACCESS_ALLOWED_ACE
 		if err := windows.GetAce(dacl, i, &ace); err != nil {
 			return err
 		}
 		if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE {
-			continue
+			return fmt.Errorf("unexpected ACE type %d", ace.Header.AceType)
 		}
 		sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
-		if !sid.Equals(ownerSID) {
+		if !sid.Equals(userSID) {
 			return fmt.Errorf("unexpected allow ACE for SID %s", sid.String())
 		}
+		userAllowed = true
+	}
+	if !userAllowed {
+		return fmt.Errorf("no allow ACE for current user SID %s", userSID.String())
 	}
 	return nil
 }

@@ -92,6 +92,11 @@ func TestCleanupLogsExpiresOldDirsAndBoundsDebugArtifactsPreservingUsage(t *test
 			t.Fatalf("expected %s removed from old debug dir, err = %v", removed, err)
 		}
 	}
+	if info, err := os.Stat(oldDebugDir); err != nil {
+		t.Fatal(err)
+	} else if want := now.Add(-3 * time.Hour); !info.ModTime().Equal(want) {
+		t.Fatalf("old debug dir mtime = %v, want restored %v", info.ModTime(), want)
+	}
 	// Two newest debug runs retain their debug files.
 	for _, keptDir := range []string{midDebugDir, newDebugDir} {
 		if _, err := os.Stat(filepath.Join(keptDir, "reviewer-g1.jsonl")); err != nil {
