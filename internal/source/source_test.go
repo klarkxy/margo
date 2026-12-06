@@ -267,6 +267,45 @@ func TestPrepareWorktreeWithoutCommitsUsesEmptyTree(t *testing.T) {
 	}
 }
 
+func TestPrepareWorktreePreservesRepositoryRootAlias(t *testing.T) {
+	dir := initRepo(t)
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(dir, alias); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("cannot create symlink: %v", err)
+		}
+		t.Fatal(err)
+	}
+	writeFile(t, dir, "normal.go", "package normal\n")
+	input, cleanup, err := Prepare(t.Context(), Options{RepoDir: alias})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	if input.RepoDir != alias || input.MainDir != alias || len(input.Diff.Reviewed()) != 1 {
+		t.Fatalf("expected the repository alias and a reviewed file, got %q / %q and %d files", input.RepoDir, input.MainDir, len(input.Diff.Reviewed()))
+	}
+}
+
+func TestPrepareWorktreePreservesConfiguredTextconv(t *testing.T) {
+	dir := initRepo(t)
+	writeFile(t, dir, ".gitattributes", "*.dat diff=fixture\n")
+	runGit(t, dir, "config", "diff.fixture.textconv", "git hash-object")
+	writeFile(t, dir, "fixture.dat", "old\x00binary data")
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-m", "base")
+	writeFile(t, dir, "fixture.dat", "new\x00binary data")
+	want := gitOutput(t, dir, "hash-object", "fixture.dat")
+	input, cleanup, err := Prepare(t.Context(), Options{RepoDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	if got := diff.Numbered(input.Diff.Reviewed()); !strings.Contains(got, want) {
+		t.Fatalf("expected converted content in the review diff:\n%s", got)
+	}
+}
+
 func TestLargeUntrackedFileExcludedBeforeReading(t *testing.T) {
 	dir := initRepo(t)
 	writeFile(t, dir, "a.txt", "one\n")

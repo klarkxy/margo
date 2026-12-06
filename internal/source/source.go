@@ -165,7 +165,18 @@ func Prepare(ctx context.Context, opts Options) (*ReviewInput, func(), error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	abs = filepath.Clean(strings.TrimSuffix(top, "\n"))
+	top = strings.TrimSuffix(top, "\n")
+	if runtime.GOOS == "windows" {
+		top = strings.TrimSuffix(top, "\r")
+	}
+	top = filepath.Clean(top)
+	if abs != top {
+		givenInfo, givenErr := os.Stat(abs)
+		rootInfo, rootErr := os.Stat(top)
+		if givenErr != nil || rootErr != nil || !os.SameFile(givenInfo, rootInfo) {
+			abs = top
+		}
+	}
 	if opts.Base != "" || opts.Head != "" {
 		return prepareRange(ctx, abs, opts)
 	}
@@ -516,7 +527,7 @@ func cleanStaleWorktrees(dir string, age time.Duration) {
 const sensitivePathReason = "sensitive path"
 
 func readDiff(ctx context.Context, dir string, revisions ...string) (*diff.Set, error) {
-	args := []string{"diff", "--patch-with-raw", "-z", "--no-color", "--no-ext-diff", "--no-textconv",
+	args := []string{"diff", "--patch-with-raw", "-z", "--no-color", "--no-ext-diff",
 		"--find-renames", "--no-relative", "--src-prefix=a/", "--dst-prefix=b/", "--line-prefix=", "--submodule=short", "-U3"}
 	out, err := gitRun(ctx, dir, append(args, revisions...)...)
 	if err != nil {
