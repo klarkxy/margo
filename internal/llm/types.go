@@ -3,6 +3,7 @@ package llm
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -154,7 +155,16 @@ type HTTPError struct {
 }
 
 func (e *HTTPError) Error() string {
-	return fmt.Sprintf("model API returned HTTP %d: %s", e.StatusCode, e.Body)
+	body := e.Body
+	if json.Valid([]byte(strings.TrimSpace(body))) && strings.HasPrefix(strings.TrimSpace(body), "{") {
+		body = SanitizeErrorBody(body)
+	} else {
+		body = SanitizeErrorText(body)
+	}
+	if body == "" {
+		return fmt.Sprintf("model API returned HTTP %d", e.StatusCode)
+	}
+	return fmt.Sprintf("model API returned HTTP %d: %s", e.StatusCode, body)
 }
 
 func (e *HTTPError) Retryable() bool {

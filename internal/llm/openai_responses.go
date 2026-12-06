@@ -206,7 +206,11 @@ func (c *Client) streamOpenAIResponses(ctx context.Context, req Request) iter.Se
 			}
 			return yield(Event{Kind: EventDone, StopReason: stopReason}, nil)
 		case "response.failed", "error":
-			yield(Event{}, fmt.Errorf("openai responses stream error: %s", msg.Data))
+			summary := SanitizeErrorBody(msg.Data)
+			if summary == "" {
+				summary = ev.Type
+			}
+			yield(Event{}, fmt.Errorf("openai responses stream error: %s", summary))
 			return false
 		}
 		return true

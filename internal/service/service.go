@@ -209,7 +209,7 @@ func (s *Service) Run(ctx context.Context) error {
 	if err != nil {
 		s.logOnce("settings", err)
 	} else {
-		s.cleanupLogs(settings.KeepDays)
+		s.cleanupLogs(settings.Logs)
 		for _, repo := range cfg.Repos {
 			if repo.Path != "" {
 				source.PruneWorktrees(ctx, repo.Path)
@@ -704,25 +704,8 @@ func transient(err error) bool {
 	return gh.IsTransient(err)
 }
 
-func (s *Service) cleanupLogs(keepDays int) {
-	cache, err := store.CacheDir()
-	if err != nil || keepDays <= 0 {
-		return
-	}
-	entries, err := os.ReadDir(filepath.Join(cache, "logs"))
-	if err != nil || len(entries) == 0 {
-		return
-	}
-	cutoff := s.now().Add(-time.Duration(keepDays) * 24 * time.Hour)
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
-		}
-		info, err := entry.Info()
-		if err == nil && info.ModTime().Before(cutoff) {
-			_ = os.RemoveAll(filepath.Join(cache, "logs", entry.Name()))
-		}
-	}
+func (s *Service) cleanupLogs(settings store.LogSettings) {
+	store.CleanupLogs(s.now(), settings)
 }
 
 func (s *Service) runningCount() int {
@@ -851,7 +834,7 @@ func (s *Service) startJob(parent, jobParent context.Context, releaseSlot func()
 			if wakeAfterExit {
 				s.Wake()
 			}
-			s.cleanupLogs(settings.KeepDays)
+			s.cleanupLogs(settings.Logs)
 		}()
 		stopHeartbeat := make(chan struct{})
 		heartbeatDone := make(chan struct{})
@@ -921,7 +904,7 @@ func (s *Service) startJob(parent, jobParent context.Context, releaseSlot func()
 		}
 		cancelReason := s.db.CancelRequested(job.ID)
 		if cancelReason == store.CancelRestart {
-			_ = s.db.FinishJob(job.ID, store.JobStatusCanceled, err.Error())
+			_ = s.db.FinishJob(job.ID, store.JobStatusCanceled, llm.SanitizeErrorText(err.Error()))
 			if job.Kind == store.JobKindQueued {
 				_, _, _ = s.db.EnqueueRestartJob(store.JobKindQueued, job.Repo, job.Number, "", job.Request, nil)
 			} else if job.Kind == store.JobKindWatch {
@@ -940,14 +923,14 @@ func (s *Service) startJob(parent, jobParent context.Context, releaseSlot func()
 			return
 		}
 		if cancelReason == store.CancelStop {
-			_ = s.db.FinishJob(job.ID, store.JobStatusCanceled, err.Error())
+			_ = s.db.FinishJob(job.ID, store.JobStatusCanceled, llm.SanitizeErrorText(err.Error()))
 			if parent.Err() == nil {
 				wakeAfterExit = true
 			}
 			return
 		}
 		if errors.Is(err, context.Canceled) && parent.Err() != nil {
-			_, _ = s.db.RequeueJob(job.ID, nil, job.Attempts, err.Error())
+			_, _ = s.db.RequeueJob(job.ID, nil, job.Attempts, llm.SanitizeErrorText(err.Error()))
 			return
 		}
 		if jobCtx.Err() == context.DeadlineExceeded {
@@ -959,13 +942,13 @@ func (s *Service) startJob(parent, jobParent context.Context, releaseSlot func()
 		}
 		if transient(err) && job.Attempts < 3 {
 			notBefore := s.now().Add(backoff(job.Attempts))
-			_, _ = s.db.RequeueJob(job.ID, &notBefore, job.Attempts+1, err.Error())
+			_, _ = s.db.RequeueJob(job.ID, &notBefore, job.Attempts+1, llm.SanitizeErrorText(err.Error()))
 			if parent.Err() == nil {
 				wakeAfterExit = true
 			}
 			return
 		}
-		_ = s.db.FinishJob(job.ID, store.JobStatusError, err.Error())
+		_ = s.db.FinishJob(job.ID, store.JobStatusError, llm.SanitizeErrorText(err.Error()))
 		if parent.Err() == nil {
 			wakeAfterExit = true
 		}

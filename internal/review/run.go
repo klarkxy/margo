@@ -33,6 +33,7 @@ type Options struct {
 	Timeout       time.Duration
 	Progress      func(stage string)
 	Artifacts     *Artifacts
+	DebugLogs     bool
 }
 
 type Failure struct {
@@ -114,7 +115,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	artifacts := opts.Artifacts
 	var err error
 	if artifacts == nil {
-		artifacts, err = NewArtifacts()
+		artifacts, err = NewArtifactsWithOptions(ArtifactsOptions{Debug: opts.DebugLogs})
 		if err != nil {
 			return Result{}, err
 		}
@@ -177,8 +178,8 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	defer finalize()
 	if len(groups) == 0 && len(opts.Input.Prior) == 0 {
 		empty := []finding.Finding{}
-		_ = artifacts.WriteJSON("candidates.json", []finding.Candidate{})
-		_ = artifacts.WriteJSON("findings.json", empty)
+		_ = artifacts.WriteDebugJSON("candidates.json", []finding.Candidate{})
+		_ = artifacts.WriteDebugJSON("findings.json", empty)
 		result.Findings = empty
 		finalize()
 		return result, nil
@@ -204,7 +205,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		surveyRes, surveyReport, err = runSurvey(ctx, opts, common, toolset, artifacts, addUsage)
 		result.Agents = append(result.Agents, surveyReport)
 		if err != nil {
-			result.Failures = append(result.Failures, Failure{Agent: "survey", Error: err.Error()})
+			result.Failures = append(result.Failures, Failure{Agent: "survey", Error: llm.SanitizeErrorText(err.Error())})
 			fallbackToGroups = true
 		} else {
 			surveyRes.Messages = markLastPartCache(surveyRes.Messages)
@@ -217,7 +218,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 			result.Agents = append(result.Agents, plannerReport)
 			plannerFallback := false
 			if err != nil {
-				result.Failures = append(result.Failures, Failure{Agent: "planner", Error: err.Error()})
+				result.Failures = append(result.Failures, Failure{Agent: "planner", Error: llm.SanitizeErrorText(err.Error())})
 				plannerFallback = true
 				// Survey succeeded: preserve Survey's tool transcript and cache
 				// prefix by falling back to a single default direction instead of
@@ -270,13 +271,17 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		}
 	}
 	if err != nil {
-		_ = artifacts.WriteJSON("failures.json", result.Failures)
-		_ = artifacts.WriteJSON("agents.json", result.Agents)
+		if len(result.Failures) > 0 || artifacts.Debug {
+			_ = artifacts.WriteJSON("failures.json", result.Failures)
+		}
+		_ = artifacts.WriteDebugJSON("agents.json", result.Agents)
 		return result, err
 	}
 	if ctx.Err() != nil {
-		_ = artifacts.WriteJSON("failures.json", result.Failures)
-		_ = artifacts.WriteJSON("agents.json", result.Agents)
+		if len(result.Failures) > 0 || artifacts.Debug {
+			_ = artifacts.WriteJSON("failures.json", result.Failures)
+		}
+		_ = artifacts.WriteDebugJSON("agents.json", result.Agents)
 		return result, ctx.Err()
 	}
 	anchorSet := opts.Input.Diff
@@ -293,7 +298,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 			candidates = append(candidates, c)
 		}
 	}
-	_ = artifacts.WriteJSON("candidates.json", candidates)
+	_ = artifacts.WriteDebugJSON("candidates.json", candidates)
 	var anchored []finding.Finding
 	for _, c := range candidates {
 		f := finding.CandidateToFinding(c)
@@ -306,10 +311,12 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		finding.Anchor(&result.Findings[i], anchorSet)
 	}
 	result.Candidates = candidates
-	_ = artifacts.WriteJSON("rechecks.json", result.Rechecks)
-	_ = artifacts.WriteJSON("findings.json", result.Findings)
-	_ = artifacts.WriteJSON("failures.json", result.Failures)
-	_ = artifacts.WriteJSON("agents.json", result.Agents)
+	_ = artifacts.WriteDebugJSON("rechecks.json", result.Rechecks)
+	_ = artifacts.WriteDebugJSON("findings.json", result.Findings)
+	if len(result.Failures) > 0 || artifacts.Debug {
+		_ = artifacts.WriteJSON("failures.json", result.Failures)
+	}
+	_ = artifacts.WriteDebugJSON("agents.json", result.Agents)
 	finalize()
 	return result, nil
 }
@@ -391,10 +398,10 @@ func runRecheck(ctx context.Context, opts Options, common CommonPrompts, toolset
 			out.rechecks = append(out.rechecks, finding.Recheck{ID: f.ID, Status: finding.RecheckUnclear, Kind: f.Kind, Severity: f.Severity, Title: f.Title, Path: f.Path, StartLine: f.StartLine, EndLine: f.EndLine})
 		}
 		if err != nil {
-			out.failure = &Failure{Agent: "recheck", Error: err.Error()}
+			out.failure = &Failure{Agent: "recheck", Error: llm.SanitizeErrorText(err.Error())}
 			report.Failed = true
 			report.Stats.Failed = true
-			report.Error = err.Error()
+			report.Error = llm.SanitizeErrorText(err.Error())
 		}
 		out.report = report
 	}
@@ -582,14 +589,14 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 	logger, err := artifacts.Logger("survey")
 	if err != nil {
 		report.Failed = true
-		report.Error = err.Error()
+		report.Error = llm.SanitizeErrorText(err.Error())
 		return agent.Result{}, report, err
 	}
 	release, err := acquireWorkerSlot(ctx, opts.Pool)
 	if err != nil {
 		report.Failed = true
 		report.Stats.Failed = true
-		report.Error = err.Error()
+		report.Error = llm.SanitizeErrorText(err.Error())
 		return agent.Result{}, report, err
 	}
 	defer release()
@@ -614,7 +621,7 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 	if err != nil {
 		report.Failed = true
 		report.Stats.Failed = true
-		report.Error = err.Error()
+		report.Error = llm.SanitizeErrorText(err.Error())
 	}
 	return res, report, err
 }
@@ -624,14 +631,14 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 	logger, err := artifacts.Logger("planner")
 	if err != nil {
 		report.Failed = true
-		report.Error = err.Error()
+		report.Error = llm.SanitizeErrorText(err.Error())
 		return nil, report, err
 	}
 	release, err := acquireWorkerSlot(ctx, opts.Pool)
 	if err != nil {
 		report.Failed = true
 		report.Stats.Failed = true
-		report.Error = err.Error()
+		report.Error = llm.SanitizeErrorText(err.Error())
 		return nil, report, err
 	}
 	defer release()
@@ -656,14 +663,14 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 	if err != nil {
 		report.Failed = true
 		report.Stats.Failed = true
-		report.Error = err.Error()
+		report.Error = llm.SanitizeErrorText(err.Error())
 		return nil, report, err
 	}
 	directions, err := decodeDirections(res.Raw)
 	if err != nil {
 		report.Failed = true
 		report.Stats.Failed = true
-		report.Error = err.Error()
+		report.Error = llm.SanitizeErrorText(err.Error())
 		return nil, report, err
 	}
 	return directions, report, nil
@@ -700,8 +707,8 @@ func runDirectionReviewers(ctx context.Context, opts Options, common CommonPromp
 			fail := func(err error) {
 				reports[i].Failed = true
 				reports[i].Stats.Failed = true
-				reports[i].Error = err.Error()
-				failures[i] = Failure{Agent: name, Group: k, Direction: directionLabel, Error: err.Error()}
+				reports[i].Error = llm.SanitizeErrorText(err.Error())
+				failures[i] = Failure{Agent: name, Group: k, Direction: directionLabel, Error: llm.SanitizeErrorText(err.Error())}
 				errs[i] = err
 			}
 			logger, err := artifacts.Logger(name)
@@ -793,8 +800,8 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 		fail := func(err error) {
 			reports[i].Failed = true
 			reports[i].Stats.Failed = true
-			reports[i].Error = err.Error()
-			failures[i] = Failure{Agent: name, Group: group.Index, Files: files, Error: err.Error()}
+			reports[i].Error = llm.SanitizeErrorText(err.Error())
+			failures[i] = Failure{Agent: name, Group: group.Index, Files: files, Error: llm.SanitizeErrorText(err.Error())}
 			errs[i] = err
 		}
 		logger, err := artifacts.Logger(name)
