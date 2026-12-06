@@ -272,8 +272,8 @@ func (m *Model) serviceVersionWarning(status api.Status) string {
 		return m.Text("serviceOlderSchema")
 	case api.ServiceSchemaNewer:
 		return m.Text("serviceNewerSchema")
-	case api.ServiceBuildMismatch:
-		return m.Text("serviceDifferentBuild")
+	case api.LegacyServiceBuild:
+		return m.Text("serviceLegacyBuild")
 	default:
 		return ""
 	}

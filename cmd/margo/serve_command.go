@@ -55,8 +55,8 @@ func runServeStatus(ctx context.Context, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "The service reports an older database schema. Back up the database before restarting with the updated CLI; a backup made after migration cannot be used to roll back the schema.")
 	case api.ServiceSchemaNewer:
 		fmt.Fprintln(stderr, "The database schema is newer than this CLI supports. Update the CLI and restart the service with a build that supports this schema.")
-	case api.ServiceBuildMismatch:
-		fmt.Fprintln(stderr, "The running service build differs from this CLI. If you just upgraded, restart the service with the updated CLI.")
+	case api.LegacyServiceBuild:
+		fmt.Fprintln(stderr, "The running service does not report its build. Restart the service with the updated binary.")
 	}
 	return 0
 }

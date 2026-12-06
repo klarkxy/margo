@@ -3,6 +3,7 @@ package api
 import (
 	"runtime/debug"
 
+	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -46,21 +47,17 @@ const (
 	NoVersionWarning Compatibility = iota
 	ServiceSchemaOlder
 	ServiceSchemaNewer
-	ServiceBuildMismatch
+	LegacyServiceBuild
 )
 
 func (s Status) Compatibility() Compatibility {
-	return s.compatibility(buildVersion)
-}
-
-func (s Status) compatibility(localBuild string) Compatibility {
 	switch {
 	case s.SchemaVersion > 0 && s.SchemaVersion < store.SchemaVersion:
 		return ServiceSchemaOlder
 	case s.SchemaVersion > store.SchemaVersion:
 		return ServiceSchemaNewer
-	case localBuild != unknownBuild && s.Version != "" && s.Version != unknownBuild && s.Version != localBuild:
-		return ServiceBuildMismatch
+	case s.Version == llm.Version || s.Version == "":
+		return LegacyServiceBuild
 	default:
 		return NoVersionWarning
 	}
