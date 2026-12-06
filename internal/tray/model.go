@@ -41,7 +41,7 @@ type Client interface {
 	Pause(ctx context.Context) error
 	Resume(ctx context.Context) error
 	Config(ctx context.Context) (api.ConfigSnapshot, error)
-	SaveConfig(ctx context.Context, cfg store.Config) (api.ConfigSnapshot, error)
+	SaveConfig(ctx context.Context, cfg store.Config, revision string) (api.ConfigSnapshot, error)
 	Metrics(ctx context.Context) (api.Metrics, error)
 }
 
@@ -245,6 +245,7 @@ type Model struct {
 	cfgFormInit      bool
 	cfgDirty         bool
 	cfgBase          store.Config
+	cfgRevision      string
 	cfgForm          configForm
 	editingRepoPaths map[string]bool
 
@@ -1240,6 +1241,7 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 		prev := m.cfgForm
 		hadInit := m.cfgFormInit
 		m.cfgBase = pending.Config
+		m.cfgRevision = pending.Revision
 		m.cfgForm = newConfigForm(pending.Config)
 		if hadInit && !force {
 			m.cfgForm.NewRepoName = prev.NewRepoName
@@ -1267,12 +1269,12 @@ func (m *Model) clearSavedKey() {
 	m.mu.Unlock()
 }
 
-func (m *Model) SaveConfig(ctx context.Context, cfg store.Config) error {
+func (m *Model) SaveConfig(ctx context.Context, cfg store.Config, revision string) error {
 	m.cfgOpMu.Lock()
 	defer m.cfgOpMu.Unlock()
 	m.beginAction()
 	m.clearSavedKey()
-	snap, err := m.client.SaveConfig(ctx, cfg)
+	snap, err := m.client.SaveConfig(ctx, cfg, revision)
 	if err != nil {
 		return m.record(err)
 	}
@@ -1416,7 +1418,8 @@ func (m *Model) autoSaveForm() {
 		_ = m.record(err)
 		return
 	}
-	m.Run(func(ctx context.Context) error { return m.SaveConfig(ctx, cfg) })
+	revision := m.cfgRevision
+	m.Run(func(ctx context.Context) error { return m.SaveConfig(ctx, cfg, revision) })
 }
 
 func allDisplayRoles(raw string) []string {

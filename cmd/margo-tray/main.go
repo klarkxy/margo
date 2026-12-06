@@ -128,12 +128,12 @@ func (h *clientHolder) Config(ctx context.Context) (api.ConfigSnapshot, error) {
 	}
 	return c.Config(ctx)
 }
-func (h *clientHolder) SaveConfig(ctx context.Context, cfg store.Config) (api.ConfigSnapshot, error) {
+func (h *clientHolder) SaveConfig(ctx context.Context, cfg store.Config, revision string) (api.ConfigSnapshot, error) {
 	c, e := h.get()
 	if e != nil {
 		return api.ConfigSnapshot{}, e
 	}
-	return c.SaveConfig(ctx, cfg)
+	return c.SaveConfig(ctx, cfg, revision)
 }
 func (h *clientHolder) Metrics(ctx context.Context) (api.Metrics, error) {
 	c, e := h.get()

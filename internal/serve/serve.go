@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gofrs/flock"
@@ -38,16 +39,15 @@ func Run(ctx context.Context, logw io.Writer) error {
 		return ErrAlreadyRunning
 	}
 	defer lock.Unlock()
+	cfg, err := store.LoadConfig()
+	if err != nil {
+		return fmt.Errorf("load startup config: %w", err)
+	}
 	db, err := store.Open()
 	if err != nil {
 		return err
 	}
 	defer db.Close()
-	cfg, err := store.LoadConfig()
-	if err != nil {
-		fmt.Fprintf(logw, "could not load config.json, starting without identity constraints; the error is reported again each poll until fixed: %v\n", err)
-		cfg = store.Config{}
-	}
 	gitx.SetGitHubUser(cfg.GitHub.User)
 	github, err := gh.NewClientFor(ctx, cfg.GitHub.User)
 	if err != nil {
@@ -63,10 +63,11 @@ func Run(ctx context.Context, logw io.Writer) error {
 			fmt.Fprintf(logw, "warning: github.user is %q, so watch.who=mine compares PR authors against the bot account and matches nothing; set watch.who to \"all\" or \"requested\" in config.json\n", cfg.GitHub.User)
 		}
 	}
-	svc := service.New(service.Options{DB: db, GitHub: github, LoadConfig: store.LoadConfig, Review: nil, Logf: func(format string, args ...any) {
+	loadRuntimeConfig := runtimeConfigLoader(cfg, logw)
+	svc := service.New(service.Options{DB: db, GitHub: github, LoadConfig: loadRuntimeConfig, Review: nil, Logf: func(format string, args ...any) {
 		fmt.Fprintf(logw, time.Now().Format("2006-01-02 15:04:05")+" "+format+"\n", args...)
 	}})
-	handler := api.NewServer(db, github, store.LoadConfig)
+	handler := api.NewServer(db, github, loadRuntimeConfig)
 	handler.SetWake(svc.Wake)
 	addr, stopServer, err := api.Listen(ctx, handler, "")
 	if err != nil {
@@ -75,4 +76,26 @@ func Run(ctx context.Context, logw io.Writer) error {
 	defer stopServer()
 	fmt.Fprintf(logw, "Margo service listening on %s\n", addr)
 	return svc.Run(ctx)
+}
+
+func runtimeConfigLoader(startup store.Config, logw io.Writer) func() (store.Config, error) {
+	var mu sync.Mutex
+	lastGood := startup
+	lastError := ""
+	return func() (store.Config, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		cfg, err := store.LoadConfig()
+		if err != nil {
+			if err.Error() != lastError {
+				fmt.Fprintf(logw, "reload config.json failed; using last valid configuration: %v\n", err)
+				lastError = err.Error()
+			}
+			return lastGood, nil
+		}
+		cfg.GitHub = startup.GitHub
+		lastGood = cfg
+		lastError = ""
+		return lastGood, nil
+	}
 }

@@ -78,14 +78,17 @@ func (f *fakeClient) Pause(context.Context) error                { return nil }
 func (f *fakeClient) Resume(context.Context) error               { return nil }
 func (f *fakeClient) Config(context.Context) (api.ConfigSnapshot, error) {
 	if f.hasCfg {
-		return api.ConfigSnapshot{Config: f.cfg, Path: "/tmp/margo/config.json"}, nil
+		return api.ConfigSnapshot{Config: f.cfg, Path: "/tmp/margo/config.json", Revision: "current"}, nil
 	}
-	return api.ConfigSnapshot{Config: store.DefaultConfig(), Path: "/tmp/margo/config.json"}, nil
+	return api.ConfigSnapshot{Config: store.DefaultConfig(), Path: "/tmp/margo/config.json", Revision: "current"}, nil
 }
-func (f *fakeClient) SaveConfig(_ context.Context, cfg store.Config) (api.ConfigSnapshot, error) {
+func (f *fakeClient) SaveConfig(_ context.Context, cfg store.Config, revision string) (api.ConfigSnapshot, error) {
+	if revision != "current" {
+		return api.ConfigSnapshot{}, store.ErrConfigConflict
+	}
 	f.cfg = cfg
 	f.hasCfg = true
-	return api.ConfigSnapshot{Config: cfg, Path: "/tmp/margo/config.json"}, nil
+	return api.ConfigSnapshot{Config: cfg, Path: "/tmp/margo/config.json", Revision: "current"}, nil
 }
 func (f *fakeClient) Metrics(context.Context) (api.Metrics, error) {
 	return f.metrics, f.metricsErr
@@ -881,7 +884,7 @@ func TestSaveConfigNoDeadlockAndSync(t *testing.T) {
 		t.Fatalf("expected Watch.Owners preserved, got %#v", cfg.Watch.Owners)
 	}
 	cfg.Plan = "groups"
-	if err := m.SaveConfig(context.Background(), cfg); err != nil {
+	if err := m.SaveConfig(context.Background(), cfg, m.cfgRevision); err != nil {
 		t.Fatal(err)
 	}
 	_, savedKey := m.syncConfigFormUI()

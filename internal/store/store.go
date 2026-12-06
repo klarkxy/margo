@@ -1,6 +1,8 @@
 package store
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/gofrs/flock"
 )
 
 type ProviderConfig struct {
@@ -173,20 +177,32 @@ func DefaultConfig() Config {
 }
 
 func LoadConfig() (Config, error) {
+	cfg, _, err := LoadConfigRevision()
+	return cfg, err
+}
+
+func LoadConfigRevision() (Config, string, error) {
 	cfg := DefaultConfig()
 	path, err := ConfigPath()
 	if err != nil {
-		return cfg, err
+		return cfg, "", err
 	}
-	data, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return cfg, nil
-	}
+	data, revision, err := readConfigData(path)
 	if err != nil {
-		return cfg, err
+		return cfg, "", err
 	}
-	if err := json.Unmarshal(data, &cfg); err != nil {
-		return cfg, fmt.Errorf("parse %s: %w", path, err)
+	if revision == "missing" {
+		return cfg, revision, nil
+	}
+	parsed := &cfg
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		return cfg, "", fmt.Errorf("parse %s: %w", path, err)
+	}
+	if parsed == nil {
+		return cfg, "", fmt.Errorf("parse %s: config must be a JSON object", path)
+	}
+	if err := validateConfig(cfg); err != nil {
+		return cfg, "", fmt.Errorf("validate %s: %w", path, err)
 	}
 	if cfg.Language == "" {
 		cfg.Language = "zh"
@@ -197,23 +213,163 @@ func LoadConfig() (Config, error) {
 	if cfg.Plan == "" {
 		cfg.Plan = "survey"
 	}
-	return cfg, nil
+	return cfg, revision, nil
 }
 
 func SaveConfig(cfg Config) error {
+	_, err := saveConfig(cfg, "")
+	return err
+}
+
+var (
+	ErrConfigConflict = errors.New("config changed; reload before saving")
+	ErrInvalidConfig  = errors.New("invalid config")
+)
+
+func SaveConfigAtRevision(cfg Config, revision string) (string, error) {
+	if revision == "" {
+		return "", ErrConfigConflict
+	}
+	return saveConfig(cfg, revision)
+}
+
+func readConfigData(path string) ([]byte, string, error) {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		if info, statErr := os.Lstat(path); statErr != nil || info.Mode()&os.ModeSymlink == 0 {
+			return nil, "missing", nil
+		}
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	return data, configRevision(data), nil
+}
+
+func configRevision(data []byte) string {
+	hash := sha256.Sum256(data)
+	return hex.EncodeToString(hash[:])
+}
+
+func saveConfig(cfg Config, revision string) (string, error) {
+	if err := validateConfig(cfg); err != nil {
+		return "", fmt.Errorf("%w: %w", ErrInvalidConfig, err)
+	}
 	path, err := ConfigPath()
 	if err != nil {
-		return err
+		return "", err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
 	}
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
-		return err
+		return "", err
 	}
 	data = append(data, '\n')
-	return os.WriteFile(path, data, 0o600)
+	lock := flock.New(path + ".lock")
+	if err := lock.Lock(); err != nil {
+		return "", err
+	}
+	defer lock.Unlock()
+	info, err := os.Lstat(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	target := path
+	if info != nil && info.Mode()&os.ModeSymlink != 0 {
+		target, err = filepath.EvalSymlinks(path)
+		if err != nil {
+			return "", err
+		}
+		info, err = os.Stat(target)
+		if err != nil {
+			return "", err
+		}
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(target), "config-*.tmp")
+	if err != nil {
+		return "", err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = tmp.Close()
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		return "", err
+	}
+	if info != nil {
+		if err := tmp.Chmod(info.Mode().Perm()); err != nil {
+			return "", err
+		}
+	}
+	if err := tmp.Sync(); err != nil {
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
+		return "", err
+	}
+	if revision != "" {
+		_, current, err := readConfigData(path)
+		if err != nil {
+			return "", err
+		}
+		if revision != current {
+			return "", ErrConfigConflict
+		}
+	}
+	if err := os.Rename(tmpName, target); err != nil {
+		return "", err
+	}
+	cleanup = false
+	return configRevision(data), nil
+}
+
+func validateConfig(cfg Config) error {
+	if cfg.Language != "" && cfg.Language != "zh" && cfg.Language != "en" && cfg.Language != "ja" {
+		return fmt.Errorf("invalid language %q (must be zh, ja, or en)", cfg.Language)
+	}
+	if cfg.Concurrency < 0 {
+		return fmt.Errorf("invalid concurrency %d", cfg.Concurrency)
+	}
+	if cfg.Effort != "" && cfg.Effort != "low" && cfg.Effort != "medium" && cfg.Effort != "high" {
+		return fmt.Errorf("invalid effort %q (must be low, medium, or high)", cfg.Effort)
+	}
+	if cfg.Plan != "" && cfg.Plan != "survey" && cfg.Plan != "groups" {
+		return fmt.Errorf("invalid plan %q (must be survey or groups)", cfg.Plan)
+	}
+	for _, repo := range cfg.Repos {
+		name := strings.TrimSpace(repo.Name)
+		path := strings.TrimSpace(repo.Path)
+		if repo.Watch {
+			owner, rname, ok := strings.Cut(name, "/")
+			if !ok || owner == "" || rname == "" || strings.Contains(rname, "/") {
+				return fmt.Errorf("watched repo %q must use owner/repo format", repo.Name)
+			}
+			if path == "" {
+				return fmt.Errorf("watched repo %q requires a local path", name)
+			}
+		}
+	}
+	if cfg.IdleTimeout != "" {
+		if d, err := time.ParseDuration(cfg.IdleTimeout); err != nil || d < 0 {
+			return fmt.Errorf("invalid idle_timeout %q", cfg.IdleTimeout)
+		}
+	}
+	if cfg.Timeout != "" {
+		if d, err := time.ParseDuration(cfg.Timeout); err != nil || d < 0 {
+			return fmt.Errorf("invalid timeout %q", cfg.Timeout)
+		}
+	}
+	if _, err := ResolveWatch(cfg); err != nil {
+		return err
+	}
+	return nil
 }
 
 type DoctorResult struct {

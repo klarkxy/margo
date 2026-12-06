@@ -91,11 +91,11 @@ func checkETagMatch(w http.ResponseWriter, r *http.Request, etag string) bool {
 func writeError(w http.ResponseWriter, err error) {
 	status := 500
 	switch {
-	case errors.Is(err, runner.ErrUsage) || errors.Is(err, store.ErrInvalidDraftID):
+	case errors.Is(err, runner.ErrUsage) || errors.Is(err, store.ErrInvalidDraftID) || errors.Is(err, store.ErrInvalidConfig):
 		status = 400
 	case errors.Is(err, store.ErrDraftNotFound) || errors.Is(err, store.ErrJobNotFound):
 		status = 404
-	case errors.Is(err, runner.ErrRefused) || errors.Is(err, store.ErrDraftBusy) || errors.Is(err, store.ErrDraftNotOpen) || errors.Is(err, store.ErrDraftPosted) || errors.Is(err, store.ErrJobNotRetryable) || errors.Is(err, store.ErrJobNotDiscardable):
+	case errors.Is(err, runner.ErrRefused) || errors.Is(err, store.ErrDraftBusy) || errors.Is(err, store.ErrDraftNotOpen) || errors.Is(err, store.ErrDraftPosted) || errors.Is(err, store.ErrJobNotRetryable) || errors.Is(err, store.ErrJobNotDiscardable) || errors.Is(err, store.ErrConfigConflict):
 		status = 409
 	}
 	writeJSON(w, status, map[string]string{"error": err.Error()})
@@ -427,40 +427,47 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 		h.triggerWake()
 		writeJSON(w, 200, map[string]bool{"ok": true})
 	})
-	h.mux.HandleFunc("GET /api/config", func(w http.ResponseWriter, r *http.Request) {
-		if cfg == nil {
-			writeJSON(w, 200, ConfigSnapshot{Config: store.DefaultConfig()})
-			return
+	activeGitHubUser := ""
+	if github != nil {
+		activeGitHubUser = github.User
+	}
+	snapshot := func(config store.Config, revision string) ConfigSnapshot {
+		path, _ := store.ConfigPath()
+		return ConfigSnapshot{
+			Config: config, Path: path, Revision: revision, ActiveGitHubUser: activeGitHubUser,
+			RestartRequired: !strings.EqualFold(strings.TrimSpace(config.GitHub.User), activeGitHubUser),
 		}
-		config, err := cfg()
+	}
+	h.mux.HandleFunc("GET /api/config", func(w http.ResponseWriter, r *http.Request) {
+		config, revision, err := store.LoadConfigRevision()
 		if err != nil {
 			writeError(w, err)
 			return
 		}
-		path, _ := store.ConfigPath()
-		writeJSON(w, 200, ConfigSnapshot{Config: config, Path: path})
+		writeJSON(w, 200, snapshot(config, revision))
 	})
 	h.mux.HandleFunc("PUT /api/config", func(w http.ResponseWriter, r *http.Request) {
 		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
-		var next store.Config
-		if !decode(w, r, &next) {
+		var update configUpdate
+		if !decode(w, r, &update) {
 			return
 		}
+		if update.Config == nil {
+			writeJSON(w, 400, map[string]string{"error": "config is required"})
+			return
+		}
+		next := *update.Config
 		for i := range next.Repos {
 			next.Repos[i].Name = strings.TrimSpace(next.Repos[i].Name)
 			next.Repos[i].Path = strings.TrimSpace(next.Repos[i].Path)
 		}
-		if err := validateConfig(next); err != nil {
-			writeJSON(w, 400, map[string]string{"error": err.Error()})
-			return
-		}
-		if err := store.SaveConfig(next); err != nil {
+		revision, err := store.SaveConfigAtRevision(next, update.Revision)
+		if err != nil {
 			writeError(w, err)
 			return
 		}
 		llm.ResetMagpieCache()
-		path, _ := store.ConfigPath()
-		writeJSON(w, 200, ConfigSnapshot{Config: next, Path: path})
+		writeJSON(w, 200, snapshot(next, revision))
 	})
 	h.mux.HandleFunc("GET /api/metrics", func(w http.ResponseWriter, r *http.Request) {
 		jobsVer, verOK := db.TableVersion("jobs_version")
@@ -926,8 +933,16 @@ func (c *Client) Resume(ctx context.Context) error {
 }
 
 type ConfigSnapshot struct {
-	Config store.Config `json:"config"`
-	Path   string       `json:"path,omitempty"`
+	Config           store.Config `json:"config"`
+	Path             string       `json:"path,omitempty"`
+	Revision         string       `json:"revision"`
+	ActiveGitHubUser string       `json:"active_github_user"`
+	RestartRequired  bool         `json:"restart_required"`
+}
+
+type configUpdate struct {
+	Config   *store.Config `json:"config"`
+	Revision string        `json:"revision"`
 }
 
 type RunMetric struct {
@@ -983,9 +998,9 @@ func (c *Client) Config(ctx context.Context) (ConfigSnapshot, error) {
 	return out, c.do(ctx, "GET", "/api/config", nil, &out)
 }
 
-func (c *Client) SaveConfig(ctx context.Context, cfg store.Config) (ConfigSnapshot, error) {
+func (c *Client) SaveConfig(ctx context.Context, cfg store.Config, revision string) (ConfigSnapshot, error) {
 	var out ConfigSnapshot
-	return out, c.do(ctx, "PUT", "/api/config", cfg, &out)
+	return out, c.do(ctx, "PUT", "/api/config", configUpdate{Config: &cfg, Revision: revision}, &out)
 }
 
 func (c *Client) Metrics(ctx context.Context) (Metrics, error) {
@@ -1013,48 +1028,6 @@ func (c *Client) Metrics(ctx context.Context) (Metrics, error) {
 		c.cacheMu.Unlock()
 	}
 	return out, nil
-}
-
-func validateConfig(cfg store.Config) error {
-	if cfg.Language != "" && cfg.Language != "zh" && cfg.Language != "en" && cfg.Language != "ja" {
-		return fmt.Errorf("invalid language %q (must be zh, ja, or en)", cfg.Language)
-	}
-	if cfg.Concurrency < 0 {
-		return fmt.Errorf("invalid concurrency %d", cfg.Concurrency)
-	}
-	if cfg.Effort != "" && cfg.Effort != "low" && cfg.Effort != "medium" && cfg.Effort != "high" {
-		return fmt.Errorf("invalid effort %q (must be low, medium, or high)", cfg.Effort)
-	}
-	if cfg.Plan != "" && cfg.Plan != "survey" && cfg.Plan != "groups" {
-		return fmt.Errorf("invalid plan %q (must be survey or groups)", cfg.Plan)
-	}
-	for _, repo := range cfg.Repos {
-		name := strings.TrimSpace(repo.Name)
-		path := strings.TrimSpace(repo.Path)
-		if repo.Watch {
-			owner, rname, ok := strings.Cut(name, "/")
-			if !ok || owner == "" || rname == "" || strings.Contains(rname, "/") {
-				return fmt.Errorf("watched repo %q must use owner/repo format", repo.Name)
-			}
-			if path == "" {
-				return fmt.Errorf("watched repo %q requires a local path", name)
-			}
-		}
-	}
-	if cfg.IdleTimeout != "" {
-		if d, err := time.ParseDuration(cfg.IdleTimeout); err != nil || d < 0 {
-			return fmt.Errorf("invalid idle_timeout %q", cfg.IdleTimeout)
-		}
-	}
-	if cfg.Timeout != "" {
-		if d, err := time.ParseDuration(cfg.Timeout); err != nil || d < 0 {
-			return fmt.Errorf("invalid timeout %q", cfg.Timeout)
-		}
-	}
-	if _, err := store.ResolveWatch(cfg); err != nil {
-		return err
-	}
-	return nil
 }
 
 type usageFile struct {

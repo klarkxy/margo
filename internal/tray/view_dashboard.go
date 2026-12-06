@@ -269,7 +269,8 @@ func (m *Model) renderConfigSaveActions(c *ui.Context, dirty bool, savedMsg stri
 		if err != nil {
 			_ = m.record(err)
 		} else {
-			m.Run(func(ctx context.Context) error { return m.SaveConfig(ctx, cfg) })
+			revision := m.cfgRevision
+			m.Run(func(ctx context.Context) error { return m.SaveConfig(ctx, cfg, revision) })
 		}
 	}
 }
@@ -875,6 +876,15 @@ func (m *Model) settingsPage(c *ui.Context) {
 			if !ready {
 				m.renderConfigLoading(c)
 				return
+			}
+
+			activeUser := cfgSnap.ActiveGitHubUser
+			if activeUser == "" {
+				activeUser = m.Text("cfgGitHubDefault")
+			}
+			ui.Text(c, fmt.Sprintf(m.Text("cfgGitHubActive"), activeUser)).TextColor(pal.Text)
+			if cfgSnap.RestartRequired {
+				ui.Text(c, m.Text("cfgRestartNeeded")).Bold().TextColor(dohnaCoral)
 			}
 
 			ui.Row(c).FillWidth().Gap(28).AlignItems(ui.Start).Wrap().Children(func() {

@@ -1,8 +1,10 @@
 package store
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -25,5 +27,120 @@ func TestLoadConfigIgnoresLegacyVerifyField(t *testing.T) {
 	}
 	if cfg.Model != "model" || cfg.Language != "en" || cfg.Plan != "groups" || cfg.Concurrency != 3 {
 		t.Fatalf("bad config: %#v", cfg)
+	}
+}
+
+func TestSaveConfigReplacesFile(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "margo")
+	t.Cleanup(SetConfigDirForTest(dir))
+	cfg := DefaultConfig()
+	cfg.Model = "old"
+	if err := SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "config.json")
+	var old *os.File
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.Mode().Perm(); got&0o077 != 0 {
+			t.Fatalf("new config permissions = %o, want no group or other permissions", got)
+		}
+		if err := os.Chmod(path, 0o640); err != nil {
+			t.Fatal(err)
+		}
+		old, err = os.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer old.Close()
+	}
+
+	cfg.Model = "new"
+	if err := SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	got, err := LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Model != "new" {
+		t.Fatalf("saved model = %q, want new", got.Model)
+	}
+	if old != nil {
+		if err := json.NewDecoder(old).Decode(&got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Model != "old" {
+			t.Fatalf("model from original file descriptor = %q, want old", got.Model)
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.Mode().Perm(); got != 0o640 {
+			t.Fatalf("replacement permissions = %o, want 640", got)
+		}
+	}
+}
+
+func TestSaveConfigCleansUpOnReplacementFailure(t *testing.T) {
+	dir := t.TempDir()
+	t.Cleanup(SetConfigDirForTest(dir))
+	path := filepath.Join(dir, "config.json")
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveConfig(DefaultConfig()); err == nil {
+		t.Fatal("SaveConfig replaced an existing directory")
+	}
+	entries, err := filepath.Glob(filepath.Join(dir, "config-*.tmp"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("temporary files not cleaned up: %v", entries)
+	}
+	if info, err := os.Stat(path); err != nil || !info.IsDir() {
+		t.Fatalf("config destination changed: %v %v", info, err)
+	}
+}
+
+func TestSaveConfigPreservesSymlink(t *testing.T) {
+	dir := t.TempDir()
+	t.Cleanup(SetConfigDirForTest(dir))
+	target := filepath.Join(t.TempDir(), "target.json")
+	path := filepath.Join(dir, "config.json")
+	if err := os.Symlink(target, path); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("create symlink: %v", err)
+		}
+		t.Fatal(err)
+	}
+	if _, err := LoadConfig(); err == nil {
+		t.Fatal("expected a configuration read error for a broken symlink")
+	}
+	if err := os.WriteFile(target, []byte(`{"model":"old"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, revision, err := LoadConfigRevision()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Model = "new"
+	if _, err := SaveConfigAtRevision(cfg, revision); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.Readlink(path); err != nil || got != target {
+		t.Fatalf("config link = %q, %v; want %q", got, err, target)
+	}
+	data, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(data, &cfg); err != nil || cfg.Model != "new" {
+		t.Fatalf("symlink target = %s, %v; want new model", data, err)
 	}
 }

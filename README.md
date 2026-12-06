@@ -78,7 +78,7 @@ margo pr owner/repo#123 --queue
 
 Any previously published `critical`/`high` finding still `open` (or `unclear`) blocks approval, even when the PR head is unchanged: `open` yields `changes-requested`, while `unclear` yields `needs-decision` unless another finding already requires changes.
 
-Exit codes: `0` success, `1` runtime failure (including unreadable or unparseable `config.json`; `margo serve` logs the error and continues with an empty config), `2` invalid arguments or config validation errors (e.g. missing model or invalid duration), `3` refused or canceled.
+Exit codes: `0` success, `1` runtime failure (including unreadable, unparseable, or invalid `config.json` at startup), `2` invalid arguments or config validation errors (e.g. missing model or invalid duration), `3` refused or canceled.
 
 ## Configuration
 
@@ -109,6 +109,8 @@ Store settings in `os.UserConfigDir()/margo/config.json`. Non-loopback `provider
 
 - **Precedence**: `model` uses `--model` > `repos[]` > `people[]` (`margo pr` only) > top-level; `effort` uses `--effort` > `repos[]` > `people[]` (`margo pr` only) > `models[<id>]` > top-level; `idle_timeout` uses `models[<id>]` > top-level > default `2m`; `timeout` uses `--timeout` > top-level (empty means no limit).
 - **GitHub auth**: When `github.user` is unset, checks `GH_TOKEN`, `GITHUB_TOKEN`, then `gh auth token`; when `github.user` is set, uses only `gh auth token --hostname github.com --user <user>` (ignoring environment tokens). Tokens are never written to prompts, drafts, logs, or `.git/config`.
+
+`margo serve` keeps its last valid runtime configuration if a reload fails. Changes to `github.user` take effect only after restarting the daemon. If a tray save reports that the configuration changed, reload it before saving again.
 - **Optional automation**: Configure `watch.owners`, `watch.auto_post`, and `labels` for background service polling and PR labeling. Auto-post follows polling's watch rules: `repos[].watch: true` opts a repository in, and a repository settings entry with `watch: false` does not opt it out of owner discovery. Only watch jobs can auto-post; manual reviews, including `--queue`, only create drafts.
 
 ## Development & Testing
