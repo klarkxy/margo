@@ -7,13 +7,77 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/gofrs/flock"
 )
 
 const (
 	DefaultLogKeepDays     = 14
 	DefaultMaxDebugLogRuns = 20
+	activeLogLockName      = ".active.lock"
 )
+
+var (
+	activeLogDirsMu sync.Mutex
+	activeLogDirs   = map[string]int{}
+)
+
+// AcquireLogDir marks dir as actively being written by a live review run (both
+// in-process and cross-process via flock) so CleanupLogs skips it until the
+// returned release function is called.
+func AcquireLogDir(dir string) func() {
+	clean := filepath.Clean(dir)
+	activeLogDirsMu.Lock()
+	activeLogDirs[clean]++
+	activeLogDirsMu.Unlock()
+
+	lockPath := filepath.Join(clean, activeLogLockName)
+	fl := flock.New(lockPath)
+	locked, _ := fl.TryLock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			if locked {
+				_ = fl.Unlock()
+			}
+			_ = os.Remove(lockPath)
+			activeLogDirsMu.Lock()
+			if activeLogDirs[clean] <= 1 {
+				delete(activeLogDirs, clean)
+			} else {
+				activeLogDirs[clean]--
+			}
+			activeLogDirsMu.Unlock()
+		})
+	}
+}
+
+func isLogDirActive(dir string) bool {
+	clean := filepath.Clean(dir)
+	activeLogDirsMu.Lock()
+	inUse := activeLogDirs[clean] > 0
+	activeLogDirsMu.Unlock()
+	if inUse {
+		return true
+	}
+	lockPath := filepath.Join(clean, activeLogLockName)
+	if _, err := os.Stat(lockPath); err != nil {
+		return false
+	}
+	fl := flock.New(lockPath)
+	locked, err := fl.TryLock()
+	if err != nil {
+		return true
+	}
+	if !locked {
+		return true
+	}
+	_ = fl.Unlock()
+	return false
+}
 
 type LogSettings struct {
 	KeepDays     int
@@ -24,21 +88,21 @@ type LogSettings struct {
 // ResolveLogs resolves log retention and debug-artifact settings from config
 // and the MARGO_DEBUG_LOGS environment variable.
 func ResolveLogs(cfg Config) (LogSettings, error) {
+	if cfg.Logs.KeepDays < 0 {
+		return LogSettings{}, fmt.Errorf("invalid logs.keep_days %d", cfg.Logs.KeepDays)
+	}
+	if cfg.Logs.MaxDebugRuns < 0 {
+		return LogSettings{}, fmt.Errorf("invalid logs.max_debug_runs %d", cfg.Logs.MaxDebugRuns)
+	}
 	settings := LogSettings{
 		KeepDays:     DefaultLogKeepDays,
 		Debug:        cfg.Logs.Debug || envBool("MARGO_DEBUG_LOGS"),
 		MaxDebugRuns: DefaultMaxDebugLogRuns,
 	}
 	if cfg.Logs.KeepDays != 0 {
-		if cfg.Logs.KeepDays < 0 {
-			return settings, fmt.Errorf("invalid logs.keep_days %d", cfg.Logs.KeepDays)
-		}
 		settings.KeepDays = cfg.Logs.KeepDays
 	}
 	if cfg.Logs.MaxDebugRuns != 0 {
-		if cfg.Logs.MaxDebugRuns < 0 {
-			return settings, fmt.Errorf("invalid logs.max_debug_runs %d", cfg.Logs.MaxDebugRuns)
-		}
 		settings.MaxDebugRuns = cfg.Logs.MaxDebugRuns
 	}
 	return settings, nil
@@ -55,7 +119,7 @@ func envBool(key string) bool {
 
 // CleanupLogs removes expired review log directories older than KeepDays and
 // bounds retained raw debug artifacts to at most MaxDebugRuns newest runs while
-// preserving usage.json for metrics.
+// preserving usage.json for metrics and skipping any actively writing log dir.
 func CleanupLogs(now time.Time, settings LogSettings) {
 	cache, err := CacheDir()
 	if err != nil {
@@ -85,11 +149,15 @@ func CleanupLogs(now time.Time, settings LogSettings) {
 			continue
 		}
 		dirPath := filepath.Join(logsRoot, entry.Name())
+		if isLogDirActive(dirPath) {
+			continue
+		}
 		info, err := entry.Info()
 		if err != nil {
 			continue
 		}
-		if settings.KeepDays > 0 && info.ModTime().Before(cutoff) {
+		modTime := latestDirModTime(dirPath, info.ModTime())
+		if settings.KeepDays > 0 && modTime.Before(cutoff) {
 			_ = os.RemoveAll(dirPath)
 			continue
 		}
@@ -99,7 +167,7 @@ func CleanupLogs(now time.Time, settings LogSettings) {
 				debugDirs = append(debugDirs, debugDir{
 					path:    dirPath,
 					name:    entry.Name(),
-					modTime: info.ModTime(),
+					modTime: modTime,
 					files:   files,
 				})
 			}
@@ -119,6 +187,21 @@ func CleanupLogs(now time.Time, settings LogSettings) {
 			_ = os.Remove(filepath.Join(d.path, f))
 		}
 	}
+}
+
+func latestDirModTime(dir string, fallback time.Time) time.Time {
+	latest := fallback
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return latest
+	}
+	for _, entry := range entries {
+		info, err := entry.Info()
+		if err == nil && info.ModTime().After(latest) {
+			latest = info.ModTime()
+		}
+	}
+	return latest
 }
 
 func findDebugArtifactFiles(dir string) []string {

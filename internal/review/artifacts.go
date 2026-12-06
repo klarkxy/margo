@@ -26,6 +26,7 @@ type Artifacts struct {
 	Debug             bool
 	maxDebugFileBytes int64
 	loggers           map[string]*JSONLLogger
+	releaseActive     func()
 	mu                sync.Mutex
 }
 
@@ -64,11 +65,13 @@ func NewArtifactsWithOptions(opts ArtifactsOptions) (*Artifacts, error) {
 	if maxBytes <= 0 {
 		maxBytes = DefaultMaxDebugFileBytes
 	}
+	releaseActive := store.AcquireLogDir(dir)
 	return &Artifacts{
 		Dir:               dir,
 		Debug:             opts.Debug,
 		maxDebugFileBytes: maxBytes,
 		loggers:           map[string]*JSONLLogger{},
+		releaseActive:     releaseActive,
 	}, nil
 }
 
@@ -100,9 +103,14 @@ func (a *Artifacts) Close() {
 		return
 	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	for _, logger := range a.loggers {
 		_ = logger.file.Close()
+	}
+	release := a.releaseActive
+	a.releaseActive = nil
+	a.mu.Unlock()
+	if release != nil {
+		release()
 	}
 }
 

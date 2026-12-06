@@ -62,6 +62,10 @@ func TestCleanupLogsExpiresOldDirsAndBoundsDebugArtifactsPreservingUsage(t *test
 			}
 		}
 		ts := now.Add(-age)
+		entries, _ := os.ReadDir(dir)
+		for _, e := range entries {
+			_ = os.Chtimes(filepath.Join(dir, e.Name()), ts, ts)
+		}
 		if err := os.Chtimes(dir, ts, ts); err != nil {
 			t.Fatal(err)
 		}
@@ -96,5 +100,48 @@ func TestCleanupLogsExpiresOldDirsAndBoundsDebugArtifactsPreservingUsage(t *test
 	}
 	if _, err := os.Stat(filepath.Join(minimalDir, "usage.json")); err != nil {
 		t.Fatalf("expected minimal dir usage.json preserved: %v", err)
+	}
+}
+
+func TestResolveLogsNegativeReturnsZeroDebug(t *testing.T) {
+	t.Setenv("MARGO_DEBUG_LOGS", "1")
+	got, err := ResolveLogs(Config{Logs: LogsConfig{KeepDays: -1, Debug: true}})
+	if err == nil {
+		t.Fatal("expected error for negative keep_days")
+	}
+	if got.Debug {
+		t.Fatal("expected zero Debug=false on ResolveLogs error")
+	}
+}
+
+func TestCleanupLogsSkipsActiveLogDir(t *testing.T) {
+	cache := t.TempDir()
+	restore := SetCacheDirForTest(cache)
+	defer restore()
+
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	logsRoot := filepath.Join(cache, "logs")
+	activeDir := filepath.Join(logsRoot, "20261101-active")
+	if err := os.MkdirAll(activeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(activeDir, "reviewer-g1.jsonl"), []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := now.Add(-30 * 24 * time.Hour)
+	_ = os.Chtimes(filepath.Join(activeDir, "reviewer-g1.jsonl"), old, old)
+	_ = os.Chtimes(activeDir, old, old)
+
+	release := AcquireLogDir(activeDir)
+	CleanupLogs(now, LogSettings{KeepDays: 1, MaxDebugRuns: 1})
+	if _, err := os.Stat(filepath.Join(activeDir, "reviewer-g1.jsonl")); err != nil {
+		release()
+		t.Fatalf("active log dir was cleaned while locked: %v", err)
+	}
+	release()
+	_ = os.Chtimes(activeDir, old, old)
+	CleanupLogs(now, LogSettings{KeepDays: 1, MaxDebugRuns: 1})
+	if _, err := os.Stat(activeDir); !os.IsNotExist(err) {
+		t.Fatalf("expected released expired dir to be removed, stat err = %v", err)
 	}
 }

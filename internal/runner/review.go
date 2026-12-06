@@ -56,7 +56,10 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 	for _, warning := range resolved.Warnings {
 		fmt.Fprintf(writerOrDiscard(opts.Stderr), "warning: %s\n", warning)
 	}
-	logSettings, _ := store.ResolveLogs(cfg)
+	logSettings, err := store.ResolveLogs(cfg)
+	if err != nil {
+		return review.Result{}, err
+	}
 	return review.Run(ctx, review.Options{
 		Input:         input,
 		Client:        resolved.Client,

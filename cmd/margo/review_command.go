@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/margo/internal/finding"
+	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/sink"
@@ -78,6 +79,11 @@ func runReview(args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
+	logSettings, err := store.ResolveLogs(cfg)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	cwd, err := os.Getwd()
@@ -102,12 +108,10 @@ func runReview(args []string) int {
 		return 1
 	}
 	defer cleanup()
-	if logSettings, lerr := store.ResolveLogs(cfg); lerr == nil {
-		defer func() { store.CleanupLogs(time.Now(), logSettings) }()
-	}
+	defer func() { store.CleanupLogs(time.Now(), logSettings) }()
 	result, err := runner.ExecuteReview(ctx, cfg, reviewOpts, input)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		fmt.Fprintln(os.Stderr, llm.SanitizeErrorText(err.Error()))
 		if result.LogDir != "" {
 			fmt.Fprintf(os.Stderr, "log artifacts: %s\n", result.LogDir)
 		}

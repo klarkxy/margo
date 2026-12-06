@@ -78,3 +78,30 @@ func TestClientPostSanitizesHTTPErrorBody(t *testing.T) {
 		t.Fatalf("expected error type preserved in %q", msg)
 	}
 }
+
+func TestSanitizeErrorBodyNumericCodeAndNoRawFallback(t *testing.T) {
+	got := SanitizeErrorBody(`{"error":{"code":401},"prompt":"SECRET_SOURCE_CODE"}`)
+	if got != "401" {
+		t.Fatalf("got %q, want 401", got)
+	}
+	gotPhrase := SanitizeErrorBody(`{"error":{"type":"authentication_error","message":"Incorrect API key provided: gateway-key-0123456789abcdef"}}`)
+	if strings.Contains(gotPhrase, "gateway-key-0123456789abcdef") {
+		t.Fatalf("leaked gateway key: %q", gotPhrase)
+	}
+	if !strings.Contains(gotPhrase, "[REDACTED]") {
+		t.Fatalf("expected redaction in %q", gotPhrase)
+	}
+	if gotRaw := SanitizeErrorBody("<html>SECRET_SOURCE_CODE</html>"); gotRaw != "" {
+		t.Fatalf("expected empty summary for unstructured body, got %q", gotRaw)
+	}
+	if gotTrunc := SanitizeErrorBody(`{"prompt":"SECRET_SOURCE_CODE"`); gotTrunc != "" {
+		t.Fatalf("expected empty summary for truncated JSON, got %q", gotTrunc)
+	}
+	gotResp := SanitizeErrorBody(`{"type":"response.failed","response":{"error":{"type":"server_error","code":"500","message":"upstream failed Bearer topsecret123456"}},"prompt":"SECRET"}`)
+	if strings.Contains(gotResp, "topsecret123456") || strings.Contains(gotResp, "SECRET") {
+		t.Fatalf("response.failed leaked data: %q", gotResp)
+	}
+	if !strings.Contains(gotResp, "server_error/500") {
+		t.Fatalf("expected response.failed error code/type, got %q", gotResp)
+	}
+}
