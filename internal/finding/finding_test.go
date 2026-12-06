@@ -1,6 +1,7 @@
 package finding
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/klarkxy/margo/internal/diff"
@@ -78,6 +79,90 @@ func TestDedupeMergesOverlappingSameKindAndPath(t *testing.T) {
 	}
 	if merged.Severity != SeverityHigh || merged.StartLine != 10 || merged.EndLine != 14 || len(merged.Evidence) != 2 {
 		t.Fatalf("bad merge: %#v", merged)
+	}
+}
+
+func TestDedupePR8HiddenAuthorRoles(t *testing.T) {
+	const model = "internal/tray/model.go"
+	const dashboard = "internal/tray/view_dashboard.go"
+	const service = "internal/service/service.go"
+
+	// Findings from klarkxy/margo PR #8, comments 4798679542 and 4798679647.
+	modelReport := Finding{
+		ID: "28a333da4659", Kind: KindBug, Severity: SeverityMedium, Inline: true,
+		Path: model, StartLine: 771, EndLine: 774,
+		Title: "已保存的作者关联角色在芯片上不可见，关掉可见芯片也关不掉",
+		Evidence: []Ref{
+			{model, 771, 771, "knownRoles 只有 OWNER、MEMBER、COLLABORATOR、CONTRIBUTOR"},
+			{model, 794, 809, "toggleCSVRole 保留其它角色"},
+			{model, 830, 845, "newConfigForm 把全部 authors 拼进 WatchAuthors"},
+			{model, 914, 942, "splitCSV 整串写回 cfg.Watch.Authors"},
+			{dashboard, 384, 392, "观察列表只为 knownRoles 画芯片"},
+			{service, 225, 274, "authorAllowed 按完整 authors 列表判断"},
+		},
+	}
+	dashboardReport := Finding{
+		ID: "d72aa4c9799f", Kind: KindBug, Severity: SeverityLow, Inline: true,
+		Path: dashboard, StartLine: 384, EndLine: 394,
+		Title: "四个角色芯片之外的 author association 不会显示，但保存后仍然生效",
+		Evidence: []Ref{
+			{dashboard, 384, 394, "只遍历 knownRoles 画可切换芯片"},
+			{model, 771, 771, "knownRoles 只有这四个角色"},
+			{model, 794, 809, "toggleCSVRole 只增删被点的角色"},
+			{service, 225, 230, "authorAllowed 对每一项做大小写不敏感匹配"},
+		},
+	}
+
+	for _, tc := range []struct {
+		name   string
+		first  Finding
+		second Finding
+	}{
+		{"higher severity first", modelReport, dashboardReport},
+		{"higher severity second", dashboardReport, modelReport},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out := Dedupe([]Finding{tc.first, tc.second})
+			if len(out) != 1 {
+				t.Fatalf("got %d findings, want one", len(out))
+			}
+			got := out[0]
+			if got.ID != modelReport.ID || got.Severity != modelReport.Severity || got.Title != modelReport.Title ||
+				got.Path != modelReport.Path || got.StartLine != modelReport.StartLine || got.EndLine != modelReport.EndLine || !got.Inline {
+				t.Fatalf("higher severity finding changed: %#v", got)
+			}
+			for _, report := range []Finding{modelReport, dashboardReport} {
+				for _, ref := range report.Evidence {
+					if !slices.Contains(got.Evidence, ref) {
+						t.Errorf("missing evidence %#v", ref)
+					}
+				}
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name   string
+		change func(*Finding)
+	}{
+		{"same title alone", func(f *Finding) { f.Title, f.Evidence = modelReport.Title, nil }},
+		{"shared code outside the dashboard anchor", func(f *Finding) { f.StartLine, f.EndLine = 396, 398 }},
+		{"no exact shared evidence at either anchor", func(f *Finding) {
+			f.Evidence = slices.Clone(f.Evidence)
+			f.Evidence[1].EndLine = 772
+		}},
+		{"different kind", func(f *Finding) { f.Kind = KindSecurity }},
+		{"distinct nearby issue", func(f *Finding) {
+			f.Path, f.StartLine, f.EndLine, f.Title, f.Evidence = model, 775, 776, "Chip text ignores translations", nil
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			other := dashboardReport
+			tc.change(&other)
+			if out := Dedupe([]Finding{modelReport, other}); len(out) != 2 {
+				t.Fatalf("distinct findings were merged: %#v", out)
+			}
+		})
 	}
 }
 

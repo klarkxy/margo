@@ -879,7 +879,7 @@ func TestKnownFindingsFilterAfterReview(t *testing.T) {
 		t.Fatalf("%s", out)
 	}
 	file := &diff.File{Path: "x.go", Status: diff.StatusModified, Added: 1, Hunks: []*diff.Hunk{{HeadStart: 1, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, Text: "x", HeadLine: 1}}}}}
-	known := findingForTest("old")
+	known := findingForTest(finding.Fingerprint(finding.KindBug, "x.go", "title"))
 	known.StartLine = 1
 	known.EndLine = 1
 	input := &source.ReviewInput{Mode: source.ModeWorktree, RepoDir: dir, MainDir: dir, Base: "base", Diff: &diff.Set{Files: []*diff.File{file}}, Known: []finding.Finding{known}}

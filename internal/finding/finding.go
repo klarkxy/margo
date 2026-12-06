@@ -170,13 +170,70 @@ func overlaps(aStart, aEnd, bStart, bEnd int) bool {
 	return aStart <= bEnd && bStart <= aEnd
 }
 
+func sharedAnchorEvidence(a, b []Ref, anchor Finding) (shared, exact bool) {
+	if anchor.Path == "" {
+		return false, false
+	}
+	for _, x := range a {
+		if x.Path != anchor.Path {
+			continue
+		}
+		for _, y := range b {
+			if y.Path != anchor.Path || max(1, x.StartLine, y.StartLine, anchor.StartLine) > min(x.EndLine, y.EndLine, anchor.EndLine) {
+				continue
+			}
+			if x.StartLine == y.StartLine && x.EndLine == y.EndLine {
+				return true, true
+			}
+			shared = true
+		}
+	}
+	return shared, false
+}
+
+func sameCrossFileCause(a, b Finding) bool {
+	aShared, aExact := sharedAnchorEvidence(a.Evidence, b.Evidence, a)
+	bShared, bExact := sharedAnchorEvidence(a.Evidence, b.Evidence, b)
+	return aShared && bShared && (aExact || bExact)
+}
+
+func mergeCrossFile(a, b Finding) Finding {
+	if b.Severity.Rank() > a.Severity.Rank() {
+		a, b = b, a
+	}
+	a.Evidence = unionEvidence(a.Evidence, b.Evidence)
+	for _, r := range a.Evidence {
+		if r.Path == b.Path && r.StartLine == b.StartLine && r.EndLine == b.EndLine {
+			return a
+		}
+	}
+	a.Evidence = append(a.Evidence, Ref{Path: b.Path, StartLine: b.StartLine, EndLine: b.EndLine})
+	return a
+}
+
 func Dedupe(in []Finding) []Finding {
 	out := make([]Finding, 0, len(in))
+	originals := make([]Finding, 0, len(in))
 	for _, f := range in {
 		merged := false
 		for i := range out {
-			if out[i].Kind == f.Kind && out[i].Path == f.Path && overlaps(out[i].StartLine, out[i].EndLine, f.StartLine, f.EndLine) {
+			if out[i].Kind != f.Kind {
+				continue
+			}
+			if out[i].Path != f.Path {
+				if !sameCrossFileCause(originals[i], f) {
+					continue
+				}
 				if f.Severity.Rank() > out[i].Severity.Rank() {
+					originals[i] = f
+				}
+				out[i] = mergeCrossFile(out[i], f)
+				merged = true
+				break
+			}
+			if overlaps(out[i].StartLine, out[i].EndLine, f.StartLine, f.EndLine) {
+				if f.Severity.Rank() > out[i].Severity.Rank() {
+					originals[i] = f
 					out[i].ID = f.ID
 					out[i].Severity = f.Severity
 					out[i].Title = f.Title
@@ -194,6 +251,7 @@ func Dedupe(in []Finding) []Finding {
 		}
 		if !merged {
 			out = append(out, f)
+			originals = append(originals, f)
 		}
 	}
 	sort.SliceStable(out, func(i, j int) bool {
@@ -273,7 +331,7 @@ func FilterKnown(found, known []Finding) []Finding {
 	for _, a := range found {
 		duplicate := false
 		for _, b := range known {
-			if BaseID(a.ID) == BaseID(b.ID) || (a.Kind == b.Kind && a.Path == b.Path && a.StartLine <= b.EndLine+3 && b.StartLine <= a.EndLine+3) {
+			if BaseID(a.ID) == BaseID(b.ID) {
 				duplicate = true
 				break
 			}
