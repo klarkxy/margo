@@ -1678,6 +1678,24 @@ func TestConfigReloadConfirmation(t *testing.T) {
 	}
 }
 
+func TestConfigConfirmationsDoNotReplaceEachOther(t *testing.T) {
+	m := NewModel(&fakeClient{})
+	m.markConfigEdited()
+	m.requestConfigReload()
+	if action := m.prepareAutoPostConfirmation(); action != nil || m.confirmAutoPost != nil || !m.confirmReload {
+		t.Fatal("auto-post request replaced a reload confirmation")
+	}
+
+	m.confirmReload = false
+	if action := m.prepareAutoPostConfirmation(); action == nil {
+		t.Fatal("auto-post confirmation did not open")
+	}
+	confirmation := m.confirmAutoPost
+	if action := m.requestConfigReload(); action != nil || m.confirmReload || m.confirmAutoPost != confirmation {
+		t.Fatal("reload request replaced an auto-post confirmation")
+	}
+}
+
 func TestConfigReloadKeepsEditsAfterConfirmation(t *testing.T) {
 	f := &revisionClient{cfg: store.Config{Model: "saved"}, revision: "saved"}
 	m := NewModel(f)

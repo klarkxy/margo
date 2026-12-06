@@ -1411,6 +1411,9 @@ func (m *Model) prepareConfigReload() func(context.Context) error {
 }
 
 func (m *Model) requestConfigReload() func(context.Context) error {
+	if m.confirmAutoPost != nil || m.confirmReload {
+		return nil
+	}
 	f := m.cfgForm
 	if m.cfgDirty || f.NewRepoName != "" || f.NewRepoPath != "" || (m.cfgFormInit && !f.NewRepoWatch) ||
 		f.NewProvName != "" || f.NewProvURL != "" || f.NewProvKeyEnv != "" || (m.cfgFormInit && f.NewProvProto != "openai-responses") ||
@@ -1422,6 +1425,9 @@ func (m *Model) requestConfigReload() func(context.Context) error {
 }
 
 func (m *Model) prepareAutoPostConfirmation() func(context.Context) error {
+	if m.confirmReload || m.confirmAutoPost != nil {
+		return nil
+	}
 	identity := &autoPostConfirmation{}
 	m.confirmAutoPost = identity
 	return func(ctx context.Context) error {

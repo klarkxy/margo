@@ -1344,7 +1344,9 @@ func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay,
 			autoPost := m.cfgForm.WatchAutoPost
 			if dohnaSwitch(c, &autoPost, m.Text("cfgAutoPost")).Changed() {
 				if autoPost {
-					m.Run(m.prepareAutoPostConfirmation())
+					if action := m.prepareAutoPostConfirmation(); action != nil {
+						m.Run(action)
+					}
 				} else {
 					m.cfgForm.WatchAutoPost = false
 					m.autoSaveForm()

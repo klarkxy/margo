@@ -1431,7 +1431,10 @@ func (m *Model) configConfirmDialog(c *ui.Context) {
 		})
 	})
 	if !open && !identity.enabling {
-		m.confirmReload = false
-		m.confirmAutoPost = nil
+		if reload {
+			m.confirmReload = false
+		} else {
+			m.confirmAutoPost = nil
+		}
 	}
 }
