@@ -2,9 +2,11 @@ package store
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -47,6 +49,32 @@ func TestConfigAcceptsWatchedRepoWithoutPathForDiscoveredOwner(t *testing.T) {
 	cfg.Watch.Owners = []string{"other"}
 	if err := SaveConfig(cfg); err == nil {
 		t.Fatal("saved watched repo with neither a local path nor a configured owner")
+	}
+}
+
+func TestConfigRejectsProviderWithoutURL(t *testing.T) {
+	dir := t.TempDir()
+	t.Cleanup(SetConfigDirForTest(dir))
+	path := filepath.Join(dir, "config.json")
+	data := []byte(`{"providers":[{"name":"broken"}]}`)
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfig(); err == nil || !strings.Contains(err.Error(), `provider "broken": base_url is required`) {
+		t.Fatalf("loading provider without URL: %v", err)
+	}
+
+	cfg := DefaultConfig()
+	cfg.Providers = []ProviderConfig{{Name: "working", BaseURL: "http://localhost:1234/v1"}}
+	if err := SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Providers = append(cfg.Providers, ProviderConfig{Name: "broken"})
+	if err := SaveConfig(cfg); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("saving provider without URL: %v", err)
+	}
+	if got, err := LoadConfig(); err != nil || len(got.Providers) != 1 || got.Providers[0].Name != "working" {
+		t.Fatalf("loading config after rejected save: %#v, %v", got, err)
 	}
 }
 

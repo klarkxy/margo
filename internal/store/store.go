@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/gofrs/flock"
+	"github.com/klarkxy/margo/internal/providerurl"
 )
 
 type ProviderConfig struct {
@@ -379,6 +380,11 @@ func validateConfig(cfg Config) error {
 	}
 	if _, err := ResolveWatch(cfg); err != nil {
 		return err
+	}
+	for _, provider := range cfg.Providers {
+		if _, err := providerurl.Validate(provider.BaseURL); err != nil {
+			return fmt.Errorf("provider %q: %w", provider.Name, err)
+		}
 	}
 	return nil
 }
