@@ -56,11 +56,11 @@ func resolveServiceJobTx(tx *sql.Tx, job Job, outcome JobOutcome, debounce time.
 		return "", nil, err
 	}
 	if job.CancelRequested == CancelRestart && outcome.Status == JobStatusDone && outcome.Draft != nil && outcome.Draft.HeadSHA != "" {
-		pull, err := getPull(tx, job.Repo, job.Number)
-		if err != nil && !errors.Is(err, ErrPullNotFound) {
+		current, err := isCurrentOpenHead(tx, job, outcome.Draft.HeadSHA)
+		if err != nil {
 			return "", nil, err
 		}
-		if err == nil && pull.State == "open" && strings.EqualFold(pull.HeadSHA, outcome.Draft.HeadSHA) {
+		if current {
 			if _, err := tx.Exec(`UPDATE jobs SET cancel_requested = 0 WHERE id = ?`, job.ID); err != nil {
 				return "", nil, err
 			}
@@ -94,6 +94,17 @@ func resolveServiceJobTx(tx *sql.Tx, job Job, outcome JobOutcome, debounce time.
 		return JobStatusRunning, draft, nil
 	}
 	return outcome.Status, draft, err
+}
+
+func isCurrentOpenHead(tx *sql.Tx, job Job, head string) (bool, error) {
+	pull, err := getPull(tx, job.Repo, job.Number)
+	if errors.Is(err, ErrPullNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return pull.State == "open" && strings.EqualFold(pull.HeadSHA, head), nil
 }
 
 func replaceServiceJobTx(tx *sql.Tx, job Job, debounce time.Duration) error {
@@ -247,13 +258,33 @@ func finishServiceAutoPostTx(tx *sql.Tx, job Job, interrupted, recovering bool, 
 			}
 		}
 	}
+	restart := false
+	switch job.CancelRequested {
+	case CancelStop:
+		status = JobStatusCanceled
+	case CancelRestart:
+		current := false
+		if draft.Posted != nil && draft.HeadSHA != "" {
+			var err error
+			current, err = isCurrentOpenHead(tx, job, draft.HeadSHA)
+			if err != nil {
+				return err
+			}
+		}
+		if !current {
+			status, restart = JobStatusCanceled, true
+		}
+	case 0:
+	default:
+		return fmt.Errorf("job %d: invalid cancellation reason %d", job.ID, job.CancelRequested)
+	}
 	if _, err := tx.Exec(`UPDATE jobs SET stage = 'save', cancel_requested = 0 WHERE id = ?`, job.ID); err != nil {
 		return err
 	}
 	if err := finishJob(tx, job.ID, status, message); err != nil {
 		return err
 	}
-	if job.CancelRequested == CancelRestart && (draft.Posted == nil || job.Kind == JobKindQueued) {
+	if restart {
 		return replaceServiceJobTx(tx, job, debounce)
 	}
 	return nil

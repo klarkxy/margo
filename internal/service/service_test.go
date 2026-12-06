@@ -66,9 +66,6 @@ func newFixture(t *testing.T, who string) *fixture {
 			fmt.Fprint(w, `{"number":1,"title":"t","state":"open","user":{"login":"me"},"html_url":"u","head":{"sha":"aaa"},"base":{"ref":"main"},"draft":false}`)
 		case "/repos/o/r/pulls/1/reviews":
 			f.reviewPosts.Add(1)
-			if before, ok := f.beforePost.Load().(func()); ok {
-				before()
-			}
 			if status := f.reviewStatus.Load(); status != 0 {
 				http.Error(w, "create review failed", int(status))
 				return
@@ -79,6 +76,9 @@ func newFixture(t *testing.T, who string) *fixture {
 				return
 			}
 			f.reviewRequest.Store(request)
+			if before, ok := f.beforePost.Load().(func(context.Context)); ok {
+				before(r.Context())
+			}
 			fmt.Fprint(w, `{"id":123,"html_url":"https://example.test/review/123"}`)
 		case "/repos/o/r/pulls/1/reviews/123/comments":
 			fmt.Fprint(w, `[]`)
@@ -550,6 +550,48 @@ func TestRunRecoversRunningServiceJobs(t *testing.T) {
 	}
 }
 
+func TestRunRecoversWithConfiguredDebounceDespiteInvalidWatchSettings(t *testing.T) {
+	for _, tt := range []struct {
+		debounce string
+		want     time.Duration
+	}{{"10m", 10 * time.Minute}, {"0s", 0}, {"invalid", 3 * time.Minute}} {
+		t.Run(tt.debounce, func(t *testing.T) {
+			f := newFixture(t, "mine")
+			cfg := store.Config{}
+			cfg.Watch.Interval = "invalid"
+			cfg.Watch.Debounce = tt.debounce
+			f.svc.loadConfig = func() (store.Config, error) { return cfg, nil }
+			now := f.now().Truncate(time.Millisecond)
+			if err := f.db.UpsertPull(store.Pull{Repo: "o/r", Number: 1, HeadSHA: "bbb", State: "open", Eligible: true, HeadSeenAt: &now}); err != nil {
+				t.Fatal(err)
+			}
+			id, err := f.db.EnqueueJob(store.JobKindWatch, "o/r", 1, "aaa", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if job, ok, err := f.db.ClaimNextJob(now, true); err != nil || !ok || job.ID != id {
+				t.Fatalf("claim: %#v, %t, %v", job, ok, err)
+			}
+			if err := f.db.RequestCancel("o/r", 1, store.CancelRestart); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			if err := f.svc.Run(ctx); err != nil {
+				t.Fatal(err)
+			}
+			jobs, err := f.db.ListJobs(0)
+			if err != nil || len(jobs) != 2 || jobs[0].Status != store.JobStatusQueued || jobs[0].HeadSHA != "bbb" || jobs[1].Status != store.JobStatusCanceled {
+				t.Fatalf("recovery: %#v, %v", jobs, err)
+			}
+			got := jobs[0].NotBefore
+			if (tt.want == 0 && got != nil) || (tt.want != 0 && (got == nil || !got.Equal(now.Add(tt.want)))) {
+				t.Fatalf("replacement not_before: %v, debounce: %s", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestTransientJoinedReviewerFailure(t *testing.T) {
 	err := fmt.Errorf("every reviewer failed: %w", errors.Join(&llm.HTTPError{StatusCode: 503}))
 	if !transient(err) {
@@ -663,7 +705,7 @@ func TestWorkerAutoPostPublishesDraft(t *testing.T) {
 		unblock()
 		f.svc.wg.Wait()
 	}()
-	f.beforePost.Store(func() {
+	f.beforePost.Store(func(context.Context) {
 		close(entered)
 		<-release
 	})
@@ -697,6 +739,44 @@ func TestWorkerAutoPostPublishesDraft(t *testing.T) {
 	}
 	if loaded.Status != store.DraftPosted {
 		t.Fatalf("draft status %q", loaded.Status)
+	}
+}
+
+func TestWorkerAutoPostCancelsInFlightOnDirectReview(t *testing.T) {
+	f, jobID, draft, _ := setupAutoPostWorkerTest(t, true, []finding.Finding{autoPostTestFinding()})
+	entered, requestCanceled, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() {
+		cancel()
+		close(release)
+		f.svc.wg.Wait()
+	}()
+	f.beforePost.Store(func(requestCtx context.Context) {
+		close(entered)
+		select {
+		case <-requestCtx.Done():
+			close(requestCanceled)
+		case <-release:
+		}
+	})
+	if err := f.svc.WorkOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitForSignal(t, entered, "review publication request")
+	if _, err := f.db.StartDirectJob("o/r", 1, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.svc.cancelRequestedJobs(); err != nil {
+		t.Fatal(err)
+	}
+	waitForSignal(t, requestCanceled, "review publication request cancellation")
+	f.svc.wg.Wait()
+	job, err := f.db.GetJob(jobID)
+	if err != nil || job.Status != store.JobStatusCanceled || job.CancelRequested != 0 {
+		t.Fatalf("canceled auto-post job: %#v, %v", job, err)
+	}
+	if saved, err := f.db.LoadDraft(draft.ID); err != nil || saved.Posted != nil {
+		t.Fatalf("canceled auto-post draft: %#v, %v", saved, err)
 	}
 }
 

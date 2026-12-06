@@ -494,34 +494,67 @@ func TestRecoverServiceAutoPostWithMissingDraft(t *testing.T) {
 }
 
 func TestFinishServiceAutoPostRestartsForNewHead(t *testing.T) {
-	db, _ := openTestDB(t)
-	now := time.Now().Truncate(time.Millisecond)
-	prev := Pull{Repo: "o/r", Number: 1, HeadSHA: "aaa", State: "open", Eligible: true, HeadSeenAt: &now}
-	if err := db.UpsertPull(prev); err != nil {
-		t.Fatal(err)
-	}
-	id := enqueueTransitionJob(t, db, JobKindWatch, 1)
-	claimTransitionJob(t, db, id, now)
-	draft := Draft{Owner: "o", Repo: "r", Number: 1, HeadSHA: "aaa"}
-	if _, err := db.ResolveServiceJob(id, JobOutcome{Status: JobStatusDone, Draft: &draft, AutoPost: true}, 0); err != nil {
-		t.Fatal(err)
-	}
-	next := prev
-	next.HeadSHA = "bbb"
-	deadline := now.Add(time.Minute)
-	if _, err := db.ObservePull(&prev, next, deadline); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.MarkDraftStale(draft.ID); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.FinishServiceAutoPost(id, false, time.Minute); err != nil {
-		t.Fatal(err)
-	}
-	jobs, err := db.ListJobs(0)
-	if err != nil || len(jobs) != 2 || jobs[1].Status != JobStatusDone || jobs[1].CancelRequested != 0 ||
-		jobs[0].Status != JobStatusQueued || jobs[0].HeadSHA != "bbb" || jobs[0].NotBefore == nil || !jobs[0].NotBefore.Equal(deadline) {
-		t.Fatalf("replacement jobs: %#v, %v", jobs, err)
+	for _, tc := range []struct {
+		name     string
+		posted   bool
+		sameHead bool
+	}{
+		{name: "unposted old head"},
+		{name: "posted old head", posted: true},
+		{name: "posted current head", posted: true, sameHead: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, _ := openTestDB(t)
+			now := time.Now().Truncate(time.Millisecond)
+			prev := Pull{Repo: "o/r", Number: 1, HeadSHA: "aaa", State: "open", Eligible: true, HeadSeenAt: &now}
+			if err := db.UpsertPull(prev); err != nil {
+				t.Fatal(err)
+			}
+			kind := JobKindWatch
+			if tc.sameHead {
+				kind = JobKindQueued
+			}
+			id := enqueueTransitionJob(t, db, kind, 1)
+			claimTransitionJob(t, db, id, now)
+			draft := Draft{Owner: "o", Repo: "r", Number: 1, HeadSHA: "aaa"}
+			if _, err := db.ResolveServiceJob(id, JobOutcome{Status: JobStatusDone, Draft: &draft, AutoPost: true}, 0); err != nil {
+				t.Fatal(err)
+			}
+			next := prev
+			next.HeadSHA = "bbb"
+			deadline := now.Add(time.Minute)
+			if tc.sameHead {
+				if err := db.RequestCancel(prev.Repo, prev.Number, CancelRestart); err != nil {
+					t.Fatal(err)
+				}
+			} else if _, err := db.ObservePull(&prev, next, deadline); err != nil {
+				t.Fatal(err)
+			}
+			if tc.posted {
+				if _, _, err := db.ClaimServiceAutoPostDraft(id, draft.ID); err != nil {
+					t.Fatal(err)
+				}
+				if err := db.MarkDraftPosted(draft.ID, PostRecord{ReviewID: 123, PostedAt: now}); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := db.MarkDraftStale(draft.ID); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.FinishServiceAutoPost(id, false, time.Minute); err != nil {
+				t.Fatal(err)
+			}
+			jobs, err := db.ListJobs(0)
+			if tc.sameHead {
+				if err != nil || len(jobs) != 1 || jobs[0].Status != JobStatusDone || jobs[0].CancelRequested != 0 {
+					t.Fatalf("current head should not restart: %#v, %v", jobs, err)
+				}
+				return
+			}
+			if err != nil || len(jobs) != 2 || jobs[1].Status != JobStatusCanceled || jobs[1].CancelRequested != 0 ||
+				jobs[0].Status != JobStatusQueued || jobs[0].HeadSHA != "bbb" || jobs[0].NotBefore == nil || !jobs[0].NotBefore.Equal(deadline) {
+				t.Fatalf("replacement jobs: %#v, %v", jobs, err)
+			}
+		})
 	}
 }
 

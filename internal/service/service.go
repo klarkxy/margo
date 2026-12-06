@@ -204,7 +204,13 @@ func (s *Service) tickWithSettings(ctx context.Context, cfg store.Config, settin
 func (s *Service) Run(ctx context.Context) error {
 	cfg, settings, settingsErr := s.settings()
 	if settingsErr != nil {
-		settings, _ = store.ResolveWatch(store.Config{})
+		var recoveryConfig store.Config
+		recoveryConfig.Watch.Debounce = cfg.Watch.Debounce
+		recoverySettings, err := store.ResolveWatch(recoveryConfig)
+		if err != nil {
+			recoverySettings, _ = store.ResolveWatch(store.Config{})
+		}
+		settings.Debounce = recoverySettings.Debounce
 	}
 	if err := s.db.RecoverRunningServiceJobs(settings.Debounce); err != nil {
 		return fmt.Errorf("recover running jobs: %w", err)
@@ -921,7 +927,7 @@ func (s *Service) startJob(parent, jobParent context.Context, releaseSlot func()
 			return
 		}
 		if status == store.JobStatusRunning {
-			postCtx, postCancel := context.WithTimeout(parent, 2*time.Minute)
+			postCtx, postCancel := context.WithTimeout(jobCtx, 2*time.Minute)
 			_, postErr := runner.AutoPost(postCtx, runner.Deps{Config: cfg, DB: s.db, GitHub: s.github}, job.ID, result.Draft.ID)
 			postCancel()
 			if postErr != nil {
