@@ -376,6 +376,31 @@ func TestPostedDraftPreviewUsesPublishedDrops(t *testing.T) {
 	}
 }
 
+func TestSaveConfigDoesNotCallLegacyWriteEndpoint(t *testing.T) {
+	legacy := http.NewServeMux()
+	legacy.HandleFunc("GET /api/config", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"config": store.Config{Model: "existing-model"}})
+	})
+	legacy.HandleFunc("PUT /api/config", func(w http.ResponseWriter, r *http.Request) {
+		t.Error("revisioned save reached the legacy write handler")
+		writeJSON(w, http.StatusOK, map[string]any{"config": store.Config{}})
+	})
+	server := httptest.NewServer(legacy)
+	defer server.Close()
+	client := &Client{base: server.URL, http: server.Client()}
+
+	ctx := context.Background()
+	snap, err := client.Config(ctx)
+	if err != nil || snap.Config.Model != "existing-model" || snap.Revision != "" {
+		t.Fatalf("read from legacy daemon: %#v, %v", snap, err)
+	}
+	snap.Config.Model = "edited-model"
+	var httpErr *Error
+	if _, err := client.SaveConfig(ctx, snap.Config, snap.Revision); !errors.As(err, &httpErr) || httpErr.Status != http.StatusNotFound {
+		t.Fatalf("save to legacy daemon: got %v, want 404", err)
+	}
+}
+
 func TestConcurrentConfigUpdatesRejectStaleRevision(t *testing.T) {
 	t.Cleanup(store.SetConfigDirForTest(t.TempDir()))
 	f := newAPIFixture(t)

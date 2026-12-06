@@ -33,6 +33,8 @@ var ErrNotRunning = errors.New("margo serve is not running")
 
 const readTimeout = 3 * time.Second
 
+const configSavePath = "/api/config/v2"
+
 type metricsCacheState struct {
 	mu           sync.Mutex
 	valid        bool
@@ -446,7 +448,7 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 		}
 		writeJSON(w, 200, snapshot(config, revision))
 	})
-	h.mux.HandleFunc("PUT /api/config", func(w http.ResponseWriter, r *http.Request) {
+	h.mux.HandleFunc("PUT "+configSavePath, func(w http.ResponseWriter, r *http.Request) {
 		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 		var update configUpdate
 		if !decode(w, r, &update) {
@@ -1000,7 +1002,7 @@ func (c *Client) Config(ctx context.Context) (ConfigSnapshot, error) {
 
 func (c *Client) SaveConfig(ctx context.Context, cfg store.Config, revision string) (ConfigSnapshot, error) {
 	var out ConfigSnapshot
-	return out, c.do(ctx, "PUT", "/api/config", configUpdate{Config: &cfg, Revision: revision}, &out)
+	return out, c.do(ctx, "PUT", configSavePath, configUpdate{Config: &cfg, Revision: revision}, &out)
 }
 
 func (c *Client) Metrics(ctx context.Context) (Metrics, error) {
