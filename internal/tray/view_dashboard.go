@@ -269,7 +269,11 @@ func (m *Model) renderConfigSaveActions(c *ui.Context, dirty bool, savedMsg stri
 	}
 }
 
-func (m *Model) renderConfigLoading(c *ui.Context, err error) {
+func (m *Model) renderConfigLoadState(c *ui.Context, ready bool, freshness panelFreshness, path string) {
+	warning := m.panelWarning("navConfig", freshness)
+	if ready && warning == "" {
+		return
+	}
 	pal := dohnaPal(c)
 	ui.Column(c).
 		FillWidth().
@@ -280,15 +284,18 @@ func (m *Model) renderConfigLoading(c *ui.Context, err error) {
 			drawChamferSurface(p, r, 14, pal.Surface, pal.Border, dohnaCyan, accentTop, 3, false, false, ui.Transparent)
 		}).
 		Children(func() {
-			if err != nil {
-				ui.Text(c, firstLine(err.Error())).Bold().TextColor(dohnaCoral)
+			if warning != "" {
+				ui.Text(c, warning).FontSize(13.5).Bold().TextColor(pal.Text)
+				if path != "" {
+					ui.Text(c, m.Text("cfgPath")+": "+path).FontSize(12).TextColor(pal.Muted)
+				}
 			} else {
 				if m.WindowVisible() {
 					ui.Spinner(c).Size(20, 20).TextColor(dohnaCyan)
 				}
 				ui.Text(c, m.Text("cfgLoading")).FontSize(13.5).Bold().TextColor(pal.Text)
 			}
-			if dohnaButton(c, m.Text("cfgReload"), variantPrimary).Clicked() {
+			if !ready && dohnaButton(c, m.Text("cfgReload"), variantPrimary).Clicked() {
 				m.Run(m.ReloadConfig)
 			}
 		})
@@ -320,6 +327,7 @@ func (m *Model) reposPage(c *ui.Context) {
 	pal := dohnaPal(c)
 	_, _, pulls, _, _, _ := m.Snapshot()
 	ready, savedKey := m.syncConfigFormUI()
+	freshness, path := m.configLoadState()
 	savedMsg := ""
 	if savedKey != "" {
 		savedMsg = m.Text("autoSaved")
@@ -344,8 +352,8 @@ func (m *Model) reposPage(c *ui.Context) {
 				}
 			})
 
+			m.renderConfigLoadState(c, ready, freshness, path)
 			if !ready {
-				m.renderConfigLoading(c, m.configLoadError())
 				return
 			}
 
@@ -853,7 +861,7 @@ func (m *Model) settingsPage(c *ui.Context) {
 	status, _, _, _, _, _ := m.Snapshot()
 	cfgSnap, _ := m.ConfigAndMetrics()
 	ready, savedKey := m.syncConfigFormUI()
-	cfgErr := m.configLoadError()
+	freshness, path := m.configLoadState()
 	savedMsg := ""
 	if savedKey != "" {
 		savedMsg = m.Text("autoSaved")
@@ -868,14 +876,10 @@ func (m *Model) settingsPage(c *ui.Context) {
 				}
 			})
 
+			m.renderConfigLoadState(c, ready, freshness, path)
 			if !ready {
-				m.renderConfigLoading(c, cfgErr)
 				return
 			}
-			if cfgErr != nil {
-				ui.Text(c, firstLine(cfgErr.Error())).Bold().TextColor(dohnaCoral)
-			}
-
 			activeUser := cfgSnap.ActiveGitHubUser
 			if activeUser == "" {
 				activeUser = m.Text("cfgGitHubDefault")
@@ -886,14 +890,14 @@ func (m *Model) settingsPage(c *ui.Context) {
 			}
 
 			ui.Row(c).FillWidth().Gap(28).AlignItems(ui.Start).Wrap().Children(func() {
-				m.configLeftRail(c, cfgSnap.Path)
+				m.configLeftRail(c, path, freshness.err == nil)
 
 				ui.Column(c).Grow(1).MinWidth(380).Gap(16).Children(func() {
 					switch m.ConfigSubPage() {
 					case ConfigSubPolling:
 						m.configSubPolling(c, status.Watch.Hour, status.Watch.HourLimit, status.Watch.Day, status.Watch.DayLimit)
 					case ConfigSubUI:
-						m.configSubUI(c, cfgSnap.Path)
+						m.configSubUI(c, path)
 					default:
 						m.configSubModel(c)
 					}
@@ -903,7 +907,7 @@ func (m *Model) settingsPage(c *ui.Context) {
 	})
 }
 
-func (m *Model) configLeftRail(c *ui.Context, cfgPath string) {
+func (m *Model) configLeftRail(c *ui.Context, cfgPath string, current bool) {
 	pal := dohnaPal(c)
 	subLabels := []struct {
 		num   string
@@ -975,7 +979,11 @@ func (m *Model) configLeftRail(c *ui.Context, cfgPath string) {
 			}).
 			Children(func() {
 				ui.Column(c).FillWidth().Gap(4).Padding(4, 0, 0, 0).Children(func() {
-					ui.Text(c, "MARGO // LIVE").FontSize(10).Bold().LetterSpacing(1).TextColor(dohnaCyan)
+					label := "MARGO"
+					if current {
+						label = "MARGO // LIVE"
+					}
+					ui.Text(c, label).FontSize(10).Bold().LetterSpacing(1).TextColor(dohnaCyan)
 					ui.Text(c, shortModelName(m.cfgForm.Model)).FontSize(22).Bold().TextColor(pal.Text).MaxLines(1).Ellipsis("...")
 				})
 

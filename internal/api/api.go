@@ -458,7 +458,8 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 			return
 		}
 		if err != nil {
-			writeError(w, err)
+			path, _ := store.ConfigPath()
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error(), "path": path})
 			return
 		}
 		writeJSON(w, 200, snapshot(config, revision))
@@ -640,9 +641,10 @@ func ListenIn(ctx context.Context, handler *Handler, addr, stateDir string) (str
 }
 
 type Error struct {
-	Status  int
-	Message string
-	config  *ConfigSnapshot
+	Status     int
+	Message    string
+	configPath string
+	config     *ConfigSnapshot
 }
 
 func (e *Error) Error() string { return e.Message }
@@ -759,12 +761,13 @@ func (c *Client) doRaw(ctx context.Context, method, path string, body any, prevE
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		var failure struct {
 			Error string `json:"error"`
+			Path  string `json:"path"`
 		}
 		_ = json.Unmarshal(data, &failure)
 		if failure.Error == "" {
 			failure.Error = http.StatusText(resp.StatusCode)
 		}
-		apiErr := &Error{Status: resp.StatusCode, Message: failure.Error}
+		apiErr := &Error{Status: resp.StatusCode, Message: failure.Error, configPath: failure.Path}
 		if method == http.MethodGet && path == "/api/config" && resp.StatusCode == http.StatusBadRequest {
 			var snap ConfigSnapshot
 			if json.Unmarshal(data, &snap) == nil && snap.Revision != "" {
@@ -1022,8 +1025,12 @@ func (c *Client) Config(ctx context.Context) (ConfigSnapshot, error) {
 	var out ConfigSnapshot
 	err := c.do(ctx, "GET", "/api/config", nil, &out)
 	var apiErr *Error
-	if errors.As(err, &apiErr) && apiErr.config != nil {
-		out = *apiErr.config
+	if errors.As(err, &apiErr) {
+		if apiErr.config != nil {
+			out = *apiErr.config
+		} else {
+			out.Path = apiErr.configPath
+		}
 	}
 	return out, err
 }

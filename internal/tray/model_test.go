@@ -27,6 +27,7 @@ type fakeClient struct {
 	metrics      api.Metrics
 	cfg          store.Config
 	hasCfg       bool
+	cfgErr       error
 	statusErr    error
 	jobsErr      error
 	pullsErr     error
@@ -78,6 +79,9 @@ func (f *fakeClient) DiscardDraft(context.Context, string) error { return nil }
 func (f *fakeClient) Pause(context.Context) error                { return nil }
 func (f *fakeClient) Resume(context.Context) error               { return nil }
 func (f *fakeClient) Config(context.Context) (api.ConfigSnapshot, error) {
+	if f.cfgErr != nil {
+		return api.ConfigSnapshot{Path: "/tmp/margo/config.json"}, f.cfgErr
+	}
 	if f.hasCfg {
 		return api.ConfigSnapshot{Config: f.cfg, Path: "/tmp/margo/config.json", Revision: "current"}, nil
 	}
@@ -828,6 +832,81 @@ func TestJobPublicationNoneOnlyShownForCompletedWatchJobs(t *testing.T) {
 		if got := showNoAutoPost(store.Job{Kind: tc.kind, Status: tc.status}); got != tc.want {
 			t.Errorf("%s %s: showNoAutoPost=%v, want %v", tc.kind, tc.status, got, tc.want)
 		}
+	}
+}
+
+func TestConfigLoadFailureStaleSnapshotAndRecovery(t *testing.T) {
+	ctx := context.Background()
+	loadErr := errors.New("invalid config JSON")
+	cfg := store.DefaultConfig()
+	cfg.Model = "last-good"
+	f := &fakeClient{status: api.Status{Language: "en"}, cfg: cfg, hasCfg: true, cfgErr: loadErr}
+	m := NewModel(f)
+	m.SetWindowVisible(true)
+
+	freshness, path := m.configLoadState()
+	if freshness.err != nil || path != "" {
+		t.Fatalf("before load: path=%q freshness=%+v", path, freshness)
+	}
+
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, _, _, online := m.Snapshot()
+	freshness, path = m.configLoadState()
+	if ready, _ := m.syncConfigFormUI(); ready || !online || path != "/tmp/margo/config.json" || m.panelWarning("navConfig", freshness) != "Config unavailable: invalid config JSON" {
+		t.Fatalf("first failure: ready=%v online=%v path=%q freshness=%+v", ready, online, path, freshness)
+	}
+	for _, page := range []int{PageConfig, PageRepos} {
+		m.SetActivePage(page)
+		_ = ui.Render(m.View, 1180, 760, 1)
+	}
+
+	f.cfgErr = nil
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	freshness, _ = m.configLoadState()
+	lastSuccess := freshness.lastSuccess
+	if ready, _ := m.syncConfigFormUI(); !ready || freshness.err != nil || lastSuccess.IsZero() {
+		t.Fatalf("successful load: ready=%v freshness=%+v", ready, freshness)
+	}
+
+	f.cfg.Model = "repaired"
+	f.cfgErr = loadErr
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	freshness, path = m.configLoadState()
+	snap, _ := m.ConfigAndMetrics()
+	if ready, _ := m.syncConfigFormUI(); !ready || freshness.err != loadErr || freshness.lastSuccess != lastSuccess || path == "" || snap.Config.Model != "last-good" {
+		t.Fatalf("late failure: ready=%v path=%q freshness=%+v model=%q", ready, path, freshness, snap.Config.Model)
+	}
+	if got := m.panelWarning("navConfig", freshness); !strings.HasPrefix(got, "Config stale") {
+		t.Fatalf("stale warning: %q", got)
+	}
+	for _, page := range []int{PageConfig, PageRepos} {
+		m.SetActivePage(page)
+		_ = ui.Render(m.View, 1180, 760, 1)
+	}
+
+	f.cfgErr = nil
+	if err := m.ReloadConfig(ctx); err != nil {
+		t.Fatal(err)
+	}
+	freshness, _ = m.configLoadState()
+	snap, _ = m.ConfigAndMetrics()
+	if m.panelWarning("navConfig", freshness) != "" || snap.Config.Model != "repaired" {
+		t.Fatalf("retry recovery: freshness=%+v model=%q", freshness, snap.Config.Model)
+	}
+
+	f.statusErr = api.ErrNotRunning
+	if _, err := m.Refresh(ctx); !errors.Is(err, api.ErrNotRunning) {
+		t.Fatalf("failed connection: %v", err)
+	}
+	freshness, path = m.configLoadState()
+	if freshness.err != api.ErrNotRunning || path == "" {
+		t.Fatalf("failed connection did not mark config stale: path=%q freshness=%+v", path, freshness)
 	}
 }
 
