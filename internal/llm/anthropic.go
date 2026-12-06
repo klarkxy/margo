@@ -169,7 +169,7 @@ func (c *Client) streamAnthropic(ctx context.Context, req Request) iter.Seq2[Eve
 	}
 	blocks := map[int]*anthropicBlockState{}
 	finished := false
-	inputUsageSent := false
+	var sentInput, sentCacheRead, sentCacheWrite int
 	return iterateSSE(ctx, resp, c.idleTimeout(req.IdleTimeout), func() bool { return finished }, func(msg sseMessage, yield func(Event, error) bool) bool {
 		if msg.Data == "" || msg.Data == "[DONE]" {
 			return true
@@ -197,13 +197,19 @@ func (c *Client) streamAnthropic(ctx context.Context, req Request) iter.Seq2[Eve
 		switch ev.Type {
 		case "message_start":
 			startUsage := ev.Usage
-			if ev.Message != nil && ev.Message.Usage != nil &&
-				startUsage.InputTokens == 0 && startUsage.CacheReadInputTokens == 0 && startUsage.CacheCreationInputTokens == 0 {
-				startUsage = *ev.Message.Usage
+			if ev.Message != nil && ev.Message.Usage != nil {
+				startUsage.InputTokens = max(startUsage.InputTokens, ev.Message.Usage.InputTokens)
+				startUsage.CacheReadInputTokens = max(startUsage.CacheReadInputTokens, ev.Message.Usage.CacheReadInputTokens)
+				startUsage.CacheCreationInputTokens = max(startUsage.CacheCreationInputTokens, ev.Message.Usage.CacheCreationInputTokens)
 			}
-			if startUsage.InputTokens != 0 || startUsage.CacheReadInputTokens != 0 || startUsage.CacheCreationInputTokens != 0 {
-				inputUsageSent = true
-				u := &Usage{UncachedInput: startUsage.InputTokens, CacheRead: startUsage.CacheReadInputTokens, CacheWrite: startUsage.CacheCreationInputTokens}
+			deltaIn := max(0, startUsage.InputTokens-sentInput)
+			deltaRead := max(0, startUsage.CacheReadInputTokens-sentCacheRead)
+			deltaWrite := max(0, startUsage.CacheCreationInputTokens-sentCacheWrite)
+			if deltaIn != 0 || deltaRead != 0 || deltaWrite != 0 {
+				sentInput += deltaIn
+				sentCacheRead += deltaRead
+				sentCacheWrite += deltaWrite
+				u := &Usage{UncachedInput: deltaIn, CacheRead: deltaRead, CacheWrite: deltaWrite}
 				if !yield(Event{Kind: EventUsage, Usage: u}, nil) {
 					return false
 				}
@@ -272,9 +278,14 @@ func (c *Client) streamAnthropic(ctx context.Context, req Request) iter.Seq2[Eve
 				StopReason string `json:"stop_reason"`
 			}
 			_ = json.Unmarshal(ev.Delta, &delta)
-			if !inputUsageSent && (ev.Usage.InputTokens != 0 || ev.Usage.CacheReadInputTokens != 0 || ev.Usage.CacheCreationInputTokens != 0) {
-				inputUsageSent = true
-				u := &Usage{UncachedInput: ev.Usage.InputTokens, CacheRead: ev.Usage.CacheReadInputTokens, CacheWrite: ev.Usage.CacheCreationInputTokens}
+			deltaIn := max(0, ev.Usage.InputTokens-sentInput)
+			deltaRead := max(0, ev.Usage.CacheReadInputTokens-sentCacheRead)
+			deltaWrite := max(0, ev.Usage.CacheCreationInputTokens-sentCacheWrite)
+			if deltaIn != 0 || deltaRead != 0 || deltaWrite != 0 {
+				sentInput += deltaIn
+				sentCacheRead += deltaRead
+				sentCacheWrite += deltaWrite
+				u := &Usage{UncachedInput: deltaIn, CacheRead: deltaRead, CacheWrite: deltaWrite}
 				if !yield(Event{Kind: EventUsage, Usage: u}, nil) {
 					return false
 				}

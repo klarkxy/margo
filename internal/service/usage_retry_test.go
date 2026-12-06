@@ -47,17 +47,36 @@ func TestMergePriorUsageFileAccumulatesAcrossRetries(t *testing.T) {
 	// Attempt 2 spent tokens in a new LogDir.
 	writeReport(dir2, llm.Usage{UncachedInput: 50, CacheRead: 450, Output: 80, Reasoning: 10})
 
-	mergePriorUsageFile(dir1, dir2)
+	if err := mergePriorUsageFile(dir1, dir2, llm.Usage{}); err != nil {
+		t.Fatalf("mergePriorUsageFile(dir1, dir2) failed: %v", err)
+	}
 	rep2 := readTotal(dir2)
 	want2 := llm.Usage{UncachedInput: 150, CacheRead: 750, Output: 100, Reasoning: 10}
 	if rep2.Total != want2 {
 		t.Fatalf("after retry 2 total = %+v, want %+v", rep2.Total, want2)
 	}
 
-	// Attempt 3 created LogDir but failed before writing its own usage.json.
-	mergePriorUsageFile(dir2, dir3)
+	// Attempt 3 created LogDir but failed before writing usage.json; fallback in-memory usage is preserved.
+	if err := mergePriorUsageFile(dir2, dir3, llm.Usage{UncachedInput: 40}); err != nil {
+		t.Fatalf("mergePriorUsageFile(dir2, dir3) failed: %v", err)
+	}
 	rep3 := readTotal(dir3)
-	if rep3.Total != want2 {
-		t.Fatalf("after retry 3 without new usage.json total = %+v, want %+v", rep3.Total, want2)
+	want3 := llm.Usage{UncachedInput: 190, CacheRead: 750, Output: 100, Reasoning: 10}
+	if rep3.Total != want3 {
+		t.Fatalf("after retry 3 with fallback usage total = %+v, want %+v", rep3.Total, want3)
+	}
+
+	// Reasoning-only prior usage is preserved rather than skipped as zero Total().
+	dirReasoning1 := t.TempDir()
+	dirReasoning2 := t.TempDir()
+	writeReport(dirReasoning1, llm.Usage{Reasoning: 80})
+	writeReport(dirReasoning2, llm.Usage{UncachedInput: 10, Output: 5})
+	if err := mergePriorUsageFile(dirReasoning1, dirReasoning2, llm.Usage{}); err != nil {
+		t.Fatalf("mergePriorUsageFile(reasoning) failed: %v", err)
+	}
+	repR := readTotal(dirReasoning2)
+	wantR := llm.Usage{UncachedInput: 10, Output: 5, Reasoning: 80}
+	if repR.Total != wantR {
+		t.Fatalf("reasoning-only prior merge total = %+v, want %+v", repR.Total, wantR)
 	}
 }

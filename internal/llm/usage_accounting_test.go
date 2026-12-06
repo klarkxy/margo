@@ -44,6 +44,24 @@ func TestAnthropicMessageStartNestedAndFlatUsage(t *testing.T) {
 			},
 			want: Usage{UncachedInput: 45, CacheRead: 200, CacheWrite: 10, Output: 25},
 		},
+		{
+			name: "merges partial top-level and nested message.usage without dropping cache tokens",
+			events: []string{
+				`{"type":"message_start","usage":{"input_tokens":120,"output_tokens":1},"message":{"usage":{"input_tokens":120,"cache_read_input_tokens":800,"cache_creation_input_tokens":50}}}`,
+				`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":20}}`,
+				`{"type":"message_stop"}`,
+			},
+			want: Usage{UncachedInput: 120, CacheRead: 800, CacheWrite: 50, Output: 20},
+		},
+		{
+			name: "emits cumulative positive delta when message_delta reports larger input and cache counts",
+			events: []string{
+				`{"type":"message_start","message":{"id":"msg_3","usage":{"input_tokens":100,"cache_read_input_tokens":400,"cache_creation_input_tokens":20}}}`,
+				`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":180,"cache_read_input_tokens":450,"output_tokens":15}}`,
+				`{"type":"message_stop"}`,
+			},
+			want: Usage{UncachedInput: 180, CacheRead: 450, CacheWrite: 20, Output: 15},
+		},
 	}
 
 	for _, tc := range tests {
