@@ -271,7 +271,32 @@ func main() {
 		}
 	})
 	app.WhenReady(func() {
-		win = mygo.NewWindow(mygo.WindowOptions{Title: "Margo", Width: 1180, Height: 760, Hidden: true, Content: ui.View(model.View)})
+		width, height := 1180, 760
+		area := mygo.Screen.PrimaryDisplay().WorkArea
+		if area.Width > 0 && area.Height > 0 {
+			width, height = min(width, area.Width), min(height, area.Height)
+		}
+		win = mygo.NewWindow(mygo.WindowOptions{
+			Title: "Margo", Width: width, Height: height,
+			// Hide the native caption, but retain resize edges and Windows Snap
+			// support for the maximize button drawn by the view.
+			TitleBarStyle: mygo.TitleBarHidden, HideWindowButtons: true, Hidden: true,
+			Content: ui.View(model.View),
+		})
+		model.WindowControls = &trayapp.WindowControls{
+			Minimize: win.Minimize,
+			ToggleMaximize: func() {
+				if win.IsMaximized() {
+					win.Unmaximize()
+				} else {
+					win.Maximize()
+				}
+			},
+			Close:       win.Close,
+			IsMaximized: win.IsMaximized,
+		}
+		win.OnMaximize(win.Invalidate)
+		win.OnUnmaximize(win.Invalidate)
 		model.Redraw = func() {
 			if win != nil && model.WindowVisible() {
 				win.Invalidate()

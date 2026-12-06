@@ -193,6 +193,15 @@ type pendingConfig struct {
 	recovery bool
 }
 
+// WindowControls keeps native window operations in the desktop host.
+// Close must take the normal close path so the host can hide to the tray.
+type WindowControls struct {
+	Minimize       func()
+	ToggleMaximize func()
+	Close          func()
+	IsMaximized    func() bool
+}
+
 type Model struct {
 	mu             sync.Mutex
 	refreshMu      sync.Mutex
@@ -201,6 +210,7 @@ type Model struct {
 	Redraw         func()
 	StartService   func()
 	Quit           func()
+	WindowControls *WindowControls
 	status         api.Status
 	jobs           []store.Job
 	pulls          []store.Pull
