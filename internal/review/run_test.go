@@ -182,6 +182,19 @@ func TestRunRedactsFailureErrorSummary(t *testing.T) {
 	}
 }
 
+func TestRunKeepsUnverifiedFindings(t *testing.T) {
+	streamer := &sequenceStreamer{responses: [][]llm.Event{
+		terminalEvents("", `{"findings":[{"kind":"investigate","severity":"high","path":"x.go","start_line":1,"end_line":1,"title":"Binary matches may be undercounted","scenario":"The Git output format for binary matches was not verified.","evidence":[]}]}`),
+	}}
+	result, err := Run(context.Background(), Options{Input: surveyTestInput(t), Client: streamer, Model: "fake", Plan: "groups"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Findings) != 1 || result.Findings[0].Kind != finding.KindInvestigate || result.Findings[0].Severity != finding.SeverityHigh {
+		t.Fatalf("expected a high-severity investigate finding, got %#v", result.Findings)
+	}
+}
+
 type selectiveFailStreamer struct{}
 
 func (s *selectiveFailStreamer) Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.Event, error] {

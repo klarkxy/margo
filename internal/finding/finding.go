@@ -94,14 +94,10 @@ func Fingerprint(kind Kind, path, title string) string {
 }
 
 func CandidateToFinding(c Candidate) Finding {
-	sev := c.Severity
-	if c.Kind == KindInvestigate {
-		sev = SeverityLow
-	}
 	return Finding{
 		ID:        Fingerprint(c.Kind, c.Path, c.Title),
 		Kind:      c.Kind,
-		Severity:  sev,
+		Severity:  c.Severity,
 		Path:      c.Path,
 		StartLine: c.StartLine,
 		EndLine:   c.EndLine,

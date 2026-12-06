@@ -22,14 +22,15 @@ import (
 )
 
 type fixture struct {
-	db           *store.DB
-	svc          *Service
-	clock        atomic.Pointer[time.Time]
-	pulls        atomic.Value
-	count        atomic.Int32
-	reviewPosts  atomic.Int32
-	reviewStatus atomic.Int32
-	server       *httptest.Server
+	db            *store.DB
+	svc           *Service
+	clock         atomic.Pointer[time.Time]
+	pulls         atomic.Value
+	count         atomic.Int32
+	reviewPosts   atomic.Int32
+	reviewRequest atomic.Value
+	reviewStatus  atomic.Int32
+	server        *httptest.Server
 }
 
 func prJSON(number int, author, association, sha string, draft bool, reviewers ...string) string {
@@ -68,6 +69,12 @@ func newFixture(t *testing.T, who string) *fixture {
 				http.Error(w, "create review failed", int(status))
 				return
 			}
+			var request gh.ReviewRequest
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			f.reviewRequest.Store(request)
 			fmt.Fprint(w, `{"id":123,"html_url":"https://example.test/review/123"}`)
 		case "/repos/o/r/pulls/1/reviews/123/comments":
 			fmt.Fprint(w, `[]`)
@@ -656,6 +663,33 @@ func TestWorkerAutoPostPublishesDraft(t *testing.T) {
 	}
 	if loaded.Status != store.DraftPosted {
 		t.Fatalf("draft status %q", loaded.Status)
+	}
+}
+
+func TestWorkerAutoPostKeepsUnverifiedFindingsLocal(t *testing.T) {
+	verified := autoPostTestFinding()
+	verified.Severity = finding.SeverityLow
+	verified.Inline = true
+	verified.Evidence = []finding.Ref{{Path: "x.go", StartLine: 1, EndLine: 1, Note: "The loop skips the first item."}}
+	hypothesis := finding.Finding{ID: "f2", Kind: finding.KindInvestigate, Severity: finding.SeverityHigh, Path: "x.go", StartLine: 1, EndLine: 1, Title: "Unverified Git behavior"}
+	f, jobID, draft, _ := setupAutoPostWorkerTest(t, true, []finding.Finding{verified, hypothesis})
+	if err := f.svc.WorkOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { j, _ := f.db.GetJob(jobID); return j.Status == store.JobStatusDone })
+	request, ok := f.reviewRequest.Load().(gh.ReviewRequest)
+	if !ok || len(request.Comments) != 1 || !strings.Contains(request.Comments[0].Body, verified.Title) {
+		t.Fatalf("expected only the verified inline comment, got %#v", request)
+	}
+	if strings.Contains(request.Body, hypothesis.Title) || !strings.Contains(request.Body, "Review: approved") {
+		t.Fatalf("unexpected public review body: %s", request.Body)
+	}
+	loaded, err := f.db.LoadDraft(draft.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(loaded.Findings) != 2 || loaded.Findings[1].Kind != finding.KindInvestigate || loaded.Findings[1].Title != hypothesis.Title {
+		t.Fatalf("unverified finding was not retained in the draft: %#v", loaded.Findings)
 	}
 }
 

@@ -208,7 +208,7 @@ func TestDraftPreviewContainsExactBodyCommentsAndSkipped(t *testing.T) {
 		"x.go:10-12",
 		"y.go:20-20",
 		"Not posted:",
-		"- finvestigate: investigate",
+		"- finvestigate: investigate [low] x.go:40 uncertain issue\n",
 		"- fdropped: dropped",
 	} {
 		if !strings.Contains(preview, part) {

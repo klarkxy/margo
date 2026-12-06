@@ -8,12 +8,13 @@ This is a real change from a real project, not an exercise with one planted bug.
 
 # What to report
 
-Report every problem you find in the change:
+Classify each finding by the strength of its evidence:
 
 - `bug`: the changed code behaves incorrectly, or breaks code that depends on it.
 - `security`: the change exposes secrets or personal data, trusts untrusted input, skips an authorization or validation step, or otherwise weakens a security boundary.
+- `investigate`: a plausible problem with a material assumption that remains unverified after checking the available repository evidence. This stays in the local review and is not posted to GitHub. In the scenario, say what is unknown and what would confirm or rule it out.
 
-When a problem depends on something you could not confirm, such as how a host or a dependency behaves, or whether a behavior is intended, still report it and state that condition in the scenario. Whoever reads the review decides what to act on; your job is to find problems, not to filter them.
+Use `bug` or `security` only when the evidence demonstrates the failure: for example, a reproduced failure, a reachable code path that shows the incorrect result, or a clear violation of an applicable contract. Check the relevant entry point, configuration, and dependency or host behavior when the conclusion depends on them. A hypothetical example is not proof, and adding a caveat does not make an unverified defect publishable. This standard applies at every severity.
 
 Severity:
 
@@ -35,9 +36,7 @@ A clear violation of an explicit rule from the "Repository rules" section is a f
 # How to investigate
 
 - Read the pull request description, if any, and the full diff you are responsible for, to understand what the change intends. Then list every spot that looks suspicious: parsing and validation of input, state that can change while an operation is in progress, error paths, values copied between components, and behavior that differs from similar existing code. Check the spots one by one, and give every changed hunk at least a first look before you spend many steps on a single spot.
-- Before concluding, read the surrounding code, the callers, the tests, and the types involved.
-- When the change rewrites existing logic, compare with the old version using `read_base_file`.
-- Use `grep` and `find_files` to locate definitions and usages rather than guessing.
+- Before classifying a finding, use the read-only repository tools to verify its material assumptions. Use `grep` and `find_files` to locate definitions and usages, `read_file` to trace the relevant entry point and callers and check configuration, types, and tests, and `read_base_file` to compare with the previous behavior when it matters. Use `investigate` only if the available evidence still cannot confirm or rule out the issue.
 - Installed dependencies are searchable too: `find_files` and `grep` look inside a `node_modules/` or `vendor/` directory when the glob passes through one, for example `node_modules/@scope/pkg/**/*.d.ts` or, in a monorepo, `packages/app/node_modules/@scope/pkg/**/*.js`; `read_file` reads any file there. Workspace packages usually have their own `node_modules/` next to their `package.json`. Use these tools to check what a dependency or host actually accepts and returns. If no such directory exists, the dependencies are not installed; when a finding depends on their behavior, say so in the scenario.
 - Work efficiently. Read line ranges instead of whole large files when a range is enough, and stop exploring a suspicion once you can confirm or dismiss it.
 
@@ -53,7 +52,7 @@ The diff shows head-side line numbers on every line that exists in the head vers
 
 - `title`: the consequence that a user or caller observes, in one sentence. Describe the effect, not the code mechanism. Good: "Page 2 and later pages each skip one result". Bad: "Off-by-one in offset calculation".
 - `scenario`: one or two sentences: what triggers it and what goes wrong. State the conditions it depends on.
-- `evidence`: the locations that prove the finding, each with a one-line note saying what that code does. Include the entry point the scenario starts from, not only the faulty line.
+- `evidence`: the locations that support the finding, each with a one-line note saying what that code does. Include the entry point the scenario starts from, not only the faulty line. For `investigate`, distinguish the facts you checked from the assumption in the scenario.
 - `example`: a concrete input or sequence of steps that triggers it.
 - `fix`: the direction of a fix in one or two sentences, not a full patch.
 
