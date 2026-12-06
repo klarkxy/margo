@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"image/png"
+	"net/http"
 	"reflect"
 	"strings"
 	"testing"
@@ -78,14 +79,17 @@ func (f *fakeClient) Pause(context.Context) error                { return nil }
 func (f *fakeClient) Resume(context.Context) error               { return nil }
 func (f *fakeClient) Config(context.Context) (api.ConfigSnapshot, error) {
 	if f.hasCfg {
-		return api.ConfigSnapshot{Config: f.cfg, Path: "/tmp/margo/config.json"}, nil
+		return api.ConfigSnapshot{Config: f.cfg, Path: "/tmp/margo/config.json", Revision: "current"}, nil
 	}
-	return api.ConfigSnapshot{Config: store.DefaultConfig(), Path: "/tmp/margo/config.json"}, nil
+	return api.ConfigSnapshot{Config: store.DefaultConfig(), Path: "/tmp/margo/config.json", Revision: "current"}, nil
 }
-func (f *fakeClient) SaveConfig(_ context.Context, cfg store.Config) (api.ConfigSnapshot, error) {
+func (f *fakeClient) SaveConfig(_ context.Context, cfg store.Config, revision string) (api.ConfigSnapshot, error) {
+	if revision != "current" {
+		return api.ConfigSnapshot{}, store.ErrConfigConflict
+	}
 	f.cfg = cfg
 	f.hasCfg = true
-	return api.ConfigSnapshot{Config: cfg, Path: "/tmp/margo/config.json"}, nil
+	return api.ConfigSnapshot{Config: cfg, Path: "/tmp/margo/config.json", Revision: "current"}, nil
 }
 func (f *fakeClient) Metrics(context.Context) (api.Metrics, error) {
 	return f.metrics, f.metricsErr
@@ -176,6 +180,133 @@ func TestHiddenMetricsDoesNotKeepTooltipDegraded(t *testing.T) {
 		if got := strings.Contains(m.Tooltip(), m.Text("refreshDegraded")); got != (metricsErr != nil) {
 			t.Fatalf("visible metrics warning: %q", m.Tooltip())
 		}
+	}
+}
+
+type configReadClient struct {
+	fakeClient
+	snapshot api.ConfigSnapshot
+	err      error
+}
+
+func (f *configReadClient) Config(context.Context) (api.ConfigSnapshot, error) {
+	return f.snapshot, f.err
+}
+
+func TestRefreshAdoptsConfigRepairSnapshot(t *testing.T) {
+	ctx := context.Background()
+	f := &configReadClient{err: errors.New("cannot read config")}
+	m := NewModel(f)
+	m.SetWindowVisible(true)
+	refresh := func() bool {
+		t.Helper()
+		if _, err := m.Refresh(ctx); err != nil {
+			t.Fatal(err)
+		}
+		ready, _ := m.syncConfigFormUI()
+		return ready
+	}
+	if refresh() || m.configLoadError() != f.err {
+		t.Fatal("initial read failure should leave the form not ready and expose the error")
+	}
+	f.err = &api.Error{Status: http.StatusBadRequest, Message: "invalid idle_timeout"}
+	f.snapshot = api.ConfigSnapshot{
+		Config: store.Config{Model: "retained"}, Revision: "corrupt",
+		ActiveGitHubUser: "alice", RestartRequired: true,
+	}
+	if !refresh() || m.cfgForm.Model != "retained" || m.cfgRevision != "corrupt" || m.configLoadError() != f.err {
+		t.Fatal("repair snapshot should populate the form and retain the read error")
+	}
+	snap, _ := m.ConfigAndMetrics()
+	if snap.ActiveGitHubUser != "alice" || !snap.RestartRequired {
+		t.Fatalf("missing identity metadata: %#v", snap)
+	}
+	f.err = nil
+	f.snapshot.Revision = "repaired"
+	if !refresh() || m.cfgRevision != "repaired" || m.configLoadError() != nil {
+		t.Fatal("successful refresh should clear the read error")
+	}
+}
+
+func TestConfigRepairSnapshotRequiresExplicitSave(t *testing.T) {
+	ctx := context.Background()
+	cfg := store.DefaultConfig()
+	cfg.Repos = []store.RepoConfig{{Name: "acme/widget", Path: "/repo", Watch: true}}
+	f := &configReadClient{
+		snapshot: api.ConfigSnapshot{Config: cfg, Revision: "current"},
+		err:      &api.Error{Status: http.StatusBadRequest, Message: "invalid idle_timeout"},
+	}
+	m := NewModel(f)
+	m.SetWindowVisible(true)
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if ready, _ := m.syncConfigFormUI(); !ready {
+		t.Fatal("recovery snapshot was not available for editing")
+	}
+	m.cfgForm.Repos[0].Watch = false
+	m.autoSaveForm()
+	if !m.cfgDirty || m.cfgSaveSeq != 0 {
+		t.Fatal("editing a recovery form should mark it dirty without scheduling a save")
+	}
+
+	// A successful background read cannot replace a dirty form.
+	corrupt := f.snapshot
+	f.snapshot.Revision, f.err = "repaired", nil
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	m.syncConfigFormUI()
+	m.autoSaveForm()
+	if m.cfgRevision != corrupt.Revision || m.cfgSaveSeq != 0 {
+		t.Fatal("the dirty recovery form must still require explicit save")
+	}
+
+	f.snapshot = corrupt
+	edited, err := m.cfgForm.toConfig(m.cfgBase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.prepareConfigSave(edited, m.cfgRevision)(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !f.hasCfg || len(f.cfg.Repos) != 1 || f.cfg.Repos[0].Watch {
+		t.Fatalf("explicit save did not write the edit: %#v", f.cfg.Repos)
+	}
+}
+
+func TestSaveRepoPathInRecoveryForm(t *testing.T) {
+	ctx := context.Background()
+	cfg := store.DefaultConfig()
+	cfg.Repos = []store.RepoConfig{{Name: "acme/widget", Path: "/old", Watch: true}}
+	f := &configReadClient{
+		snapshot: api.ConfigSnapshot{Config: cfg, Revision: "current"},
+		err:      &api.Error{Status: http.StatusBadRequest, Message: "invalid idle_timeout"},
+	}
+	m := NewModel(f)
+	m.SetWindowVisible(true)
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if ready, _ := m.syncConfigFormUI(); !ready {
+		t.Fatal("recovery snapshot was not available for editing")
+	}
+
+	m.cfgForm.Repos[0].Path = "/new"
+	m.editingRepoPaths["acme/widget"] = true
+	done := make(chan struct{})
+	m.Redraw = func() { close(done) }
+	m.saveRepoPath(m.cfgForm.Repos[0])
+	if m.cfgSaveSeq == 0 {
+		t.Fatal("inline Save Config did not schedule a save")
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for inline Save Config")
+	}
+	if !f.hasCfg || len(f.cfg.Repos) != 1 || f.cfg.Repos[0].Path != "/new" {
+		t.Fatalf("inline Save Config did not write the edited path: %#v", f.cfg.Repos)
 	}
 }
 
@@ -850,6 +981,93 @@ func TestViewFourStagePagesSubpagesAndThemes(t *testing.T) {
 	}
 }
 
+type revisionClient struct {
+	fakeClient
+	revision string
+	saving   chan struct{}
+	proceed  chan struct{}
+}
+
+func (f *revisionClient) SaveConfig(_ context.Context, cfg store.Config, revision string) (api.ConfigSnapshot, error) {
+	if f.saving != nil {
+		close(f.saving)
+		<-f.proceed
+		f.saving = nil
+	}
+	if revision != f.revision {
+		return api.ConfigSnapshot{}, store.ErrConfigConflict
+	}
+	f.revision = cfg.Model
+	f.cfg = cfg
+	return api.ConfigSnapshot{Config: cfg, Revision: f.revision}, nil
+}
+
+func (f *revisionClient) Config(context.Context) (api.ConfigSnapshot, error) {
+	return api.ConfigSnapshot{Config: f.cfg, Revision: f.revision}, nil
+}
+
+func TestConfigSaveDoesNotChainAcrossRefreshedForm(t *testing.T) {
+	ctx := context.Background()
+	initial := store.Config{Model: "initial"}
+	f := &revisionClient{fakeClient: fakeClient{cfg: initial}, revision: "initial"}
+	m := NewModel(f)
+	m.SetWindowVisible(true)
+	refreshForm := func() {
+		t.Helper()
+		if _, err := m.Refresh(ctx); err != nil {
+			t.Fatal(err)
+		}
+		m.syncConfigFormUI()
+	}
+	refreshForm()
+	newer := store.Config{Model: "newer", Watch: store.WatchConfig{AutoPost: true}}
+	if err := m.prepareConfigSave(newer, m.cfgRevision)(ctx); err != nil {
+		t.Fatal(err)
+	}
+	m.syncConfigFormUI()
+	f.cfg, f.revision = initial, "initial"
+	refreshForm()
+	if m.cfgRevision != "initial" || m.cfgForm.WatchAutoPost {
+		t.Fatal("background refresh did not adopt the restored config")
+	}
+	f.cfg, f.revision = newer, "newer"
+	edited := initial
+	edited.Model = "edited"
+	if err := m.prepareConfigSave(edited, m.cfgRevision)(ctx); !errors.Is(err, store.ErrConfigConflict) {
+		t.Fatalf("save from a restored form: got %v, want conflict", err)
+	}
+	if f.revision != "newer" || !f.cfg.Watch.AutoPost {
+		t.Fatal("save from a restored form overwrote the newer config")
+	}
+}
+
+func TestConsecutiveConfigSavesUsePreviousLocalRevision(t *testing.T) {
+	saving, proceed := make(chan struct{}), make(chan struct{})
+	f := &revisionClient{revision: "initial", saving: saving, proceed: proceed}
+	m := NewModel(f)
+	ctx := context.Background()
+	first := m.prepareConfigSave(store.Config{Model: "first"}, "initial")
+	done := make(chan error, 1)
+	go func() { done <- first(ctx) }()
+	<-saving
+	second := m.prepareConfigSave(store.Config{Model: "second"}, "initial")
+	close(proceed)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if _, saved := m.syncConfigFormUI(); saved != "" {
+		t.Fatalf("first save published a form reset while the second was pending")
+	}
+	if err := second(ctx); err != nil || f.cfg.Model != "second" {
+		t.Fatalf("second save: model %q, %v", f.cfg.Model, err)
+	}
+	f.revision = "external"
+	third := m.prepareConfigSave(store.Config{Model: "third"}, "second")
+	if err := third(ctx); !errors.Is(err, store.ErrConfigConflict) {
+		t.Fatalf("external edit was not detected: %v", err)
+	}
+}
+
 func TestSaveConfigNoDeadlockAndSync(t *testing.T) {
 	cfgInit := store.DefaultConfig()
 	cfgInit.Watch.Owners = []string{"klarkxy"}
@@ -881,7 +1099,7 @@ func TestSaveConfigNoDeadlockAndSync(t *testing.T) {
 		t.Fatalf("expected Watch.Owners preserved, got %#v", cfg.Watch.Owners)
 	}
 	cfg.Plan = "groups"
-	if err := m.SaveConfig(context.Background(), cfg); err != nil {
+	if err := m.prepareConfigSave(cfg, m.cfgRevision)(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	_, savedKey := m.syncConfigFormUI()
@@ -1023,6 +1241,23 @@ func TestGroupsMarksReviewedCurrentHead(t *testing.T) {
 	}
 }
 
+func TestRepoNeedsPath(t *testing.T) {
+	form := configForm{WatchOwners: "other,  AcMe "}
+	for _, tc := range []struct {
+		repo store.RepoConfig
+		want bool
+	}{
+		{store.RepoConfig{Name: "acme/widget", Watch: true}, false},
+		{store.RepoConfig{Name: "third/widget", Watch: true, Path: " "}, true},
+		{store.RepoConfig{Name: "third/widget", Watch: true, Path: "/repo"}, false},
+		{store.RepoConfig{Name: "third/widget"}, false},
+	} {
+		if got := form.repoNeedsPath(tc.repo); got != tc.want {
+			t.Errorf("repoNeedsPath(%+v) = %t, want %t", tc.repo, got, tc.want)
+		}
+	}
+}
+
 func TestAutoSaveFormKeepsDirtyOnFailureAndSkipsIncompleteWatch(t *testing.T) {
 	fc := &fakeClient{}
 	m := NewModel(fc)
@@ -1041,5 +1276,19 @@ func TestAutoSaveFormKeepsDirtyOnFailureAndSkipsIncompleteWatch(t *testing.T) {
 	m.cfgForm.Repos[0].Path = "/tmp/repo"
 	if m.hasIncompleteWatchedRepo() {
 		t.Fatal("expected completed watched repo to pass guard")
+	}
+	m.cfgForm.Repos[0].Path = " "
+	m.cfgForm.WatchOwners = "other, O "
+	if m.hasIncompleteWatchedRepo() {
+		t.Fatal("expected watched repo with a discovered owner to pass without a local path")
+	}
+	m.editingRepoPaths["o/r"] = true
+	if !m.hasIncompleteWatchedRepo() {
+		t.Fatal("expected an in-progress path edit to block autosave even for a discovered owner")
+	}
+	delete(m.editingRepoPaths, "o/r")
+	m.cfgForm.WatchOwners = "other"
+	if !m.hasIncompleteWatchedRepo() {
+		t.Fatal("expected a watched repo without a local path or discovered owner to block autosave")
 	}
 }

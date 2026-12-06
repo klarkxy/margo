@@ -70,6 +70,24 @@ func TestModelsSetSavesGlobalModel(t *testing.T) {
 	}
 }
 
+func TestModelsSetRejectsConcurrentConfigEdit(t *testing.T) {
+	isolateModelsTest(t)
+	listToolModels = func(_ context.Context, cfg store.Config) ([]llm.MagpieModel, error) {
+		cfg.Repos = append(cfg.Repos, store.RepoConfig{Name: "other/repo"})
+		if err := store.SaveConfig(cfg); err != nil {
+			return nil, err
+		}
+		return []llm.MagpieModel{{ID: "model-b", ToolCall: true}}, nil
+	}
+	if code := runModels([]string{"--set", "model-b"}); code != 1 {
+		t.Fatalf("exit %d, want 1 for a stale revision", code)
+	}
+	cfg, err := store.LoadConfig()
+	if err != nil || cfg.Model != "" || len(cfg.Repos) != 1 || cfg.Repos[0].Name != "other/repo" {
+		t.Fatalf("config after stale selection: %#v, %v", cfg, err)
+	}
+}
+
 func TestModelsSetRejectsUnknownModel(t *testing.T) {
 	isolateModelsTest(t)
 	if code := runModels([]string{"--set", "missing"}); code != 2 {

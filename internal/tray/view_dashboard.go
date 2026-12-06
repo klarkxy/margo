@@ -265,16 +265,11 @@ func (m *Model) renderConfigSaveActions(c *ui.Context, dirty bool, savedMsg stri
 		m.Run(m.ReloadConfig)
 	}
 	if dohnaButtonStyled(c, m.Text("cfgSave"), variantPrimary, 18, 8.5, 13).Clicked() {
-		cfg, err := m.cfgForm.toConfig(m.cfgBase)
-		if err != nil {
-			_ = m.record(err)
-		} else {
-			m.Run(func(ctx context.Context) error { return m.SaveConfig(ctx, cfg) })
-		}
+		m.saveForm()
 	}
 }
 
-func (m *Model) renderConfigLoading(c *ui.Context) {
+func (m *Model) renderConfigLoading(c *ui.Context, err error) {
 	pal := dohnaPal(c)
 	ui.Column(c).
 		FillWidth().
@@ -285,10 +280,14 @@ func (m *Model) renderConfigLoading(c *ui.Context) {
 			drawChamferSurface(p, r, 14, pal.Surface, pal.Border, dohnaCyan, accentTop, 3, false, false, ui.Transparent)
 		}).
 		Children(func() {
-			if m.WindowVisible() {
-				ui.Spinner(c).Size(20, 20).TextColor(dohnaCyan)
+			if err != nil {
+				ui.Text(c, firstLine(err.Error())).Bold().TextColor(dohnaCoral)
+			} else {
+				if m.WindowVisible() {
+					ui.Spinner(c).Size(20, 20).TextColor(dohnaCyan)
+				}
+				ui.Text(c, m.Text("cfgLoading")).FontSize(13.5).Bold().TextColor(pal.Text)
 			}
-			ui.Text(c, m.Text("cfgLoading")).FontSize(13.5).Bold().TextColor(pal.Text)
 			if dohnaButton(c, m.Text("cfgReload"), variantPrimary).Clicked() {
 				m.Run(m.ReloadConfig)
 			}
@@ -346,7 +345,7 @@ func (m *Model) reposPage(c *ui.Context) {
 			})
 
 			if !ready {
-				m.renderConfigLoading(c)
+				m.renderConfigLoading(c, m.configLoadError())
 				return
 			}
 
@@ -407,12 +406,9 @@ func (m *Model) reposPage(c *ui.Context) {
 											rName := strings.TrimSpace(m.cfgForm.NewRepoName)
 											rPath := strings.TrimSpace(m.cfgForm.NewRepoPath)
 											owner, repoPart, ok := strings.Cut(rName, "/")
-											if ok && owner != "" && repoPart != "" && !strings.Contains(repoPart, "/") && (!m.cfgForm.NewRepoWatch || rPath != "") {
-												m.cfgForm.Repos = append(m.cfgForm.Repos, store.RepoConfig{
-													Name:  rName,
-													Path:  rPath,
-													Watch: m.cfgForm.NewRepoWatch,
-												})
+											repo := store.RepoConfig{Name: rName, Path: rPath, Watch: m.cfgForm.NewRepoWatch}
+											if ok && owner != "" && repoPart != "" && !strings.Contains(repoPart, "/") && !m.cfgForm.repoNeedsPath(repo) {
+												m.cfgForm.Repos = append(m.cfgForm.Repos, repo)
 												m.cfgForm.NewRepoName = ""
 												m.cfgForm.NewRepoPath = ""
 												m.autoSaveForm()
@@ -575,7 +571,7 @@ func (m *Model) reposPage(c *ui.Context) {
 										if !repo.Watch {
 											delete(m.editingRepoPaths, repoKey)
 											m.autoSaveForm()
-										} else if strings.TrimSpace(repo.Path) != "" && !m.editingRepoPaths[repoKey] {
+										} else if !m.cfgForm.repoNeedsPath(*repo) && !m.editingRepoPaths[repoKey] {
 											m.autoSaveForm()
 										} else {
 											if m.editingRepoPaths == nil {
@@ -600,9 +596,8 @@ func (m *Model) reposPage(c *ui.Context) {
 											m.editingRepoPaths[repoKey] = true
 											m.cfgDirty = true
 										}
-										if dohnaButtonSmall(c, m.Text("cfgSave"), variantPrimary).Clicked() && strings.TrimSpace(repo.Path) != "" {
-											delete(m.editingRepoPaths, repoKey)
-											m.autoSaveForm()
+										if dohnaButtonSmall(c, m.Text("cfgSave"), variantPrimary).Clicked() {
+											m.saveRepoPath(*repo)
 										}
 									})
 								}
@@ -858,6 +853,7 @@ func (m *Model) settingsPage(c *ui.Context) {
 	status, _, _, _, _, _ := m.Snapshot()
 	cfgSnap, _ := m.ConfigAndMetrics()
 	ready, savedKey := m.syncConfigFormUI()
+	cfgErr := m.configLoadError()
 	savedMsg := ""
 	if savedKey != "" {
 		savedMsg = m.Text("autoSaved")
@@ -873,8 +869,20 @@ func (m *Model) settingsPage(c *ui.Context) {
 			})
 
 			if !ready {
-				m.renderConfigLoading(c)
+				m.renderConfigLoading(c, cfgErr)
 				return
+			}
+			if cfgErr != nil {
+				ui.Text(c, firstLine(cfgErr.Error())).Bold().TextColor(dohnaCoral)
+			}
+
+			activeUser := cfgSnap.ActiveGitHubUser
+			if activeUser == "" {
+				activeUser = m.Text("cfgGitHubDefault")
+			}
+			ui.Text(c, fmt.Sprintf(m.Text("cfgGitHubActive"), activeUser)).TextColor(pal.Text)
+			if cfgSnap.RestartRequired {
+				ui.Text(c, m.Text("cfgRestartNeeded")).Bold().TextColor(dohnaCoral)
 			}
 
 			ui.Row(c).FillWidth().Gap(28).AlignItems(ui.Start).Wrap().Children(func() {

@@ -1,0 +1,239 @@
+package serve
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/store"
+)
+
+func TestRunRejectsUnreadableStartupConfig(t *testing.T) {
+	dir := t.TempDir()
+	t.Cleanup(store.SetConfigDirForTest(dir))
+	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Run(context.Background(), io.Discard); err == nil || !strings.Contains(err.Error(), "load startup config:") {
+		t.Fatalf("Run returned %v, want a startup config error", err)
+	}
+}
+
+func TestRuntimeConfigKeepsLastValidSnapshotAndStartupIdentity(t *testing.T) {
+	dir := t.TempDir()
+	t.Cleanup(store.SetConfigDirForTest(dir))
+	start := store.DefaultConfig()
+	start.Model = "startup-model"
+	start.GitHub.User = "startup-user"
+	if err := store.SaveConfig(start); err != nil {
+		t.Fatal(err)
+	}
+	_, revision, err := store.LoadConfigRevision()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	load, _, loadForPost := configLoaders(start, revision, &logs)
+	path := filepath.Join(dir, "config.json")
+
+	want := start
+	assertConfig := func() {
+		t.Helper()
+		got, err := load()
+		if err != nil || got.Model != want.Model || got.GitHub.User != want.GitHub.User {
+			t.Fatalf("runtime config = %q, user = %q, err = %v; want %q, %q", got.Model, got.GitHub.User, err, want.Model, want.GitHub.User)
+		}
+	}
+	if err := os.WriteFile(path, []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	assertConfig()
+	if _, err := loadForPost(); !errors.Is(err, store.ErrInvalidConfig) {
+		t.Fatalf("auto-post accepted invalid config: %v", err)
+	}
+	assertConfig()
+	if n := strings.Count(logs.String(), "using last valid configuration"); n != 1 {
+		t.Fatalf("logged reload error %d times, want once", n)
+	}
+
+	next := start
+	next.Model = "updated-model"
+	next.GitHub.User = "saved-user"
+	if err := store.SaveConfig(next); err != nil {
+		t.Fatal(err)
+	}
+	want.Model = next.Model
+	assertConfig()
+	if cfg, err := loadForPost(); err != nil || cfg.Model != next.Model || cfg.GitHub.User != start.GitHub.User {
+		t.Fatalf("auto-post config after recovery: %#v, %v", cfg, err)
+	}
+
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	assertConfig()
+	if _, err := loadForPost(); err == nil {
+		t.Fatal("auto-post accepted a missing config")
+	}
+
+	if err := os.WriteFile(path, []byte(`{"model":"invalid-model","watch":{"interval":"bad"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	assertConfig()
+}
+
+func TestRuntimeConfigAllowsMissingFileUntilFirstSave(t *testing.T) {
+	dir := t.TempDir()
+	t.Cleanup(store.SetConfigDirForTest(dir))
+	start, revision, err := store.LoadConfigRevision()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	load, _, _ := configLoaders(start, revision, &logs)
+	if cfg, err := load(); err != nil || cfg.Plan != start.Plan || logs.Len() != 0 {
+		t.Fatalf("load before first save: %#v, %v, logs %q", cfg, err, logs.String())
+	}
+	start.Model = "first-model"
+	if err := store.SaveConfig(start); err != nil {
+		t.Fatal(err)
+	}
+	if cfg, err := load(); err != nil || cfg.Model != start.Model {
+		t.Fatalf("load after first save: %#v, %v", cfg, err)
+	}
+	if err := os.Remove(filepath.Join(dir, "config.json")); err != nil {
+		t.Fatal(err)
+	}
+	if cfg, err := load(); err != nil || cfg.Model != start.Model {
+		t.Fatalf("load after deletion: %#v, %v", cfg, err)
+	}
+}
+
+func TestConfigAPIDoesNotOfferDefaultsAfterConfigDisappears(t *testing.T) {
+	dir := t.TempDir()
+	t.Cleanup(store.SetConfigDirForTest(dir))
+	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	db, err := store.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	load, file, _ := configLoaders(store.DefaultConfig(), store.MissingConfigRevision, io.Discard)
+	state := t.TempDir()
+	_, stop, err := api.ListenIn(ctx, api.NewServer(db, nil, load, file), "", state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	client, err := api.DiscoverIn(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstRun, err := client.Config(ctx)
+	if err != nil || firstRun.Revision != store.MissingConfigRevision {
+		t.Fatalf("GET before first save: %#v, %v", firstRun, err)
+	}
+	cfg := firstRun.Config
+	cfg.Watch.AutoPost = true
+	cfg.GitHub.User = "saved-user"
+	saved, err := client.SaveConfig(ctx, cfg, firstRun.Revision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if applied, err := load(); err != nil || !applied.Watch.AutoPost {
+		t.Fatalf("runtime did not load the saved setting: %#v, %v", applied, err)
+	}
+	path := filepath.Join(dir, "config.json")
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	var apiErr *api.Error
+	missing, err := client.Config(ctx)
+	if err != nil || missing.Revision != store.MissingConfigRevision || !missing.Config.Watch.AutoPost || missing.Config.GitHub.User != "saved-user" {
+		t.Fatalf("GET after deletion: %#v, %v", missing, err)
+	}
+	if _, err := client.SaveConfig(ctx, saved.Config, saved.Revision); !errors.As(err, &apiErr) || apiErr.Status != http.StatusConflict {
+		t.Fatalf("PUT with the deleted file's revision: got %v, want 409", err)
+	}
+	if applied, err := load(); err != nil || !applied.Watch.AutoPost {
+		t.Fatalf("runtime lost the retained setting: %#v, %v", applied, err)
+	}
+	if _, err := client.SaveConfig(ctx, missing.Config, missing.Revision); err != nil {
+		t.Fatal(err)
+	}
+	if restored, err := client.Config(ctx); err != nil || !restored.Config.Watch.AutoPost || restored.Revision == store.MissingConfigRevision {
+		t.Fatalf("GET after restoring the config: %#v, %v", restored, err)
+	}
+}
+
+func TestConfigAPIAllowsRepairingInvalidFile(t *testing.T) {
+	dir := t.TempDir()
+	t.Cleanup(store.SetConfigDirForTest(dir))
+	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	db, err := store.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	load, file, _ := configLoaders(store.DefaultConfig(), store.MissingConfigRevision, io.Discard)
+	state := t.TempDir()
+	_, stop, err := api.ListenIn(ctx, api.NewServer(db, nil, load, file), "", state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	client, err := api.DiscoverIn(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(path, []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var apiErr *api.Error
+	unbacked, err := client.Config(ctx)
+	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusBadRequest || unbacked.Revision != "" {
+		t.Fatalf("GET invalid config before first save: %#v, %v", unbacked, err)
+	}
+	if _, err := client.SaveConfig(ctx, store.DefaultConfig(), unbacked.Revision); !errors.As(err, &apiErr) || apiErr.Status != http.StatusConflict {
+		t.Fatalf("PUT without a recovery revision: got %v, want 409", err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	cfg := store.DefaultConfig()
+	cfg.Watch.AutoPost = true
+	good, err := client.SaveConfig(ctx, cfg, store.MissingConfigRevision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(`{"idle_timeout":"bad"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	invalid, err := client.Config(ctx)
+	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusBadRequest || invalid.Revision == "" ||
+		invalid.Revision == good.Revision || !invalid.Config.Watch.AutoPost {
+		t.Fatalf("GET invalid config: %#v, %v", invalid, err)
+	}
+	if _, err := client.SaveConfig(ctx, cfg, good.Revision); !errors.As(err, &apiErr) || apiErr.Status != http.StatusConflict {
+		t.Fatalf("PUT with stale revision: got %v, want 409", err)
+	}
+	if _, err := client.SaveConfig(ctx, invalid.Config, invalid.Revision); err != nil {
+		t.Fatalf("repair config: %v", err)
+	}
+	if repaired, err := client.Config(ctx); err != nil || repaired.Revision != good.Revision {
+		t.Fatalf("GET repaired config: %#v, %v", repaired, err)
+	}
+}

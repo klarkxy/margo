@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gofrs/flock"
@@ -38,16 +39,15 @@ func Run(ctx context.Context, logw io.Writer) error {
 		return ErrAlreadyRunning
 	}
 	defer lock.Unlock()
+	cfg, startupRevision, err := store.LoadConfigRevision()
+	if err != nil {
+		return fmt.Errorf("load startup config: %w", err)
+	}
 	db, err := store.Open()
 	if err != nil {
 		return err
 	}
 	defer db.Close()
-	cfg, err := store.LoadConfig()
-	if err != nil {
-		fmt.Fprintf(logw, "could not load config.json, starting without identity constraints; the error is reported again each poll until fixed: %v\n", err)
-		cfg = store.Config{}
-	}
 	gitx.SetGitHubUser(cfg.GitHub.User)
 	github, err := gh.NewClientFor(ctx, cfg.GitHub.User)
 	if err != nil {
@@ -63,10 +63,11 @@ func Run(ctx context.Context, logw io.Writer) error {
 			fmt.Fprintf(logw, "warning: github.user is %q, so watch.who=mine compares PR authors against the bot account and matches nothing; set watch.who to \"all\" or \"requested\" in config.json\n", cfg.GitHub.User)
 		}
 	}
-	svc := service.New(service.Options{DB: db, GitHub: github, LoadConfig: store.LoadConfig, Review: nil, Logf: func(format string, args ...any) {
+	loadRuntimeConfig, configFile, loadForPost := configLoaders(cfg, startupRevision, logw)
+	svc := service.New(service.Options{DB: db, GitHub: github, LoadConfig: loadRuntimeConfig, LoadForPost: loadForPost, Review: nil, Logf: func(format string, args ...any) {
 		fmt.Fprintf(logw, time.Now().Format("2006-01-02 15:04:05")+" "+format+"\n", args...)
 	}})
-	handler := api.NewServer(db, github, store.LoadConfig)
+	handler := api.NewServer(db, github, loadRuntimeConfig, configFile)
 	handler.SetWake(svc.Wake)
 	addr, stopServer, err := api.Listen(ctx, handler, "")
 	if err != nil {
@@ -75,4 +76,68 @@ func Run(ctx context.Context, logw io.Writer) error {
 	defer stopServer()
 	fmt.Fprintf(logw, "Margo service listening on %s\n", addr)
 	return svc.Run(ctx)
+}
+
+func configLoaders(startup store.Config, startupRevision string, logw io.Writer) (func() (store.Config, error), *api.ConfigFile, func() (store.Config, error)) {
+	var mu sync.Mutex
+	lastGood := startup
+	hadConfigFile := startupRevision != store.MissingConfigRevision
+	lastError := ""
+	read := func() (store.Config, string, error) {
+		loadFile := store.LoadConfigRevision
+		if hadConfigFile {
+			loadFile = func() (store.Config, string, error) {
+				return store.LoadConfigRevisionWithFallback(lastGood)
+			}
+		}
+		cfg, revision, err := loadFile()
+		if err == nil && revision == store.MissingConfigRevision && hadConfigFile {
+			return lastGood, revision, errors.New("config.json is missing")
+		}
+		if err == nil {
+			lastGood = cfg
+			hadConfigFile = revision != store.MissingConfigRevision
+			lastError = ""
+		}
+		return cfg, revision, err
+	}
+	load := func(strict bool) (store.Config, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		_, _, err := read()
+		if err != nil {
+			if strict {
+				return store.Config{}, err
+			}
+			if err.Error() != lastError {
+				fmt.Fprintf(logw, "reload config.json failed; using last valid configuration: %v\n", err)
+				lastError = err.Error()
+			}
+		}
+		cfg := lastGood
+		cfg.GitHub = startup.GitHub
+		return cfg, nil
+	}
+	file := &api.ConfigFile{
+		Load: func() (store.Config, string, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			cfg, revision, err := read()
+			if revision == store.MissingConfigRevision {
+				err = nil
+			}
+			return cfg, revision, err
+		},
+		Save: func(cfg store.Config, revision string) (string, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			next, err := store.SaveConfigAtRevision(cfg, revision)
+			if err == nil {
+				lastGood = cfg
+				hadConfigFile = true
+			}
+			return next, err
+		},
+	}
+	return func() (store.Config, error) { return load(false) }, file, func() (store.Config, error) { return load(true) }
 }

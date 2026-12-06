@@ -715,12 +715,22 @@ func TestWorkerAutoPostKeepsUnverifiedFindingsLocal(t *testing.T) {
 
 func TestWorkerAutoPostDisabledLeavesDraftOpen(t *testing.T) {
 	f, jobID, draft, _ := setupAutoPostWorkerTest(t, store.JobKindWatch, false, []finding.Finding{autoPostTestFinding()})
+	f.svc.loadForPost = func() (store.Config, error) {
+		return store.Config{}, errors.New("config.json is missing")
+	}
 	if err := f.svc.WorkOnce(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, func() bool { j, _ := f.db.GetJob(jobID); return j.Status == store.JobStatusDone })
 	if got := f.reviewPosts.Load(); got != 0 {
 		t.Fatalf("CreateReview calls %d", got)
+	}
+	job, err := f.db.GetJob(jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.PublishStatus != store.JobPublishNone || job.PublishError != "" || len(job.PublishWarnings) != 0 {
+		t.Fatalf("publication: %+v", job.JobPublication)
 	}
 	loaded, err := f.db.LoadDraft(draft.ID)
 	if err != nil {
@@ -892,6 +902,28 @@ func TestWorkerAutoPostReportsConfigReloadFailure(t *testing.T) {
 	}
 }
 
+func TestWorkerAutoPostUsesStrictConfigLoader(t *testing.T) {
+	f, jobID, draft, _ := setupAutoPostWorkerTest(t, store.JobKindWatch, true, []finding.Finding{autoPostTestFinding()})
+	f.svc.loadForPost = func() (store.Config, error) {
+		return store.Config{}, errors.New("config.json is missing")
+	}
+	if err := f.svc.WorkOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { j, _ := f.db.GetJob(jobID); return j.Status == store.JobStatusDone })
+	job, err := f.db.GetJob(jobID)
+	if err != nil || job.PublishStatus != store.JobPublishFailed {
+		t.Fatalf("completed job: %#v, %v", job, err)
+	}
+	retained, err := f.db.LoadDraft(draft.ID)
+	if err != nil || retained.Status != store.DraftOpen {
+		t.Fatalf("retained draft: %#v, %v", retained, err)
+	}
+	if got := f.count.Load(); got != 0 {
+		t.Fatalf("GitHub requests: %d", got)
+	}
+}
+
 func TestWorkerAutoPostDoesNotSuggestRetryingStaleDraft(t *testing.T) {
 	for _, tc := range []struct{ name, response, publishError string }{
 		{"closed", `{"state":"closed","head":{"sha":"aaa"}}`, "only open PRs can be reviewed"},
@@ -959,7 +991,7 @@ func TestWorkerAutoPostFailureLeavesDraftOpenUnclaimedAndLogs(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	stateDir := t.TempDir()
-	_, stop, err := api.ListenIn(ctx, api.NewServer(f.db, f.svc.github, f.svc.loadConfig), "", stateDir)
+	_, stop, err := api.ListenIn(ctx, api.NewServer(f.db, f.svc.github, f.svc.loadConfig, nil), "", stateDir)
 	if err != nil {
 		t.Fatal(err)
 	}

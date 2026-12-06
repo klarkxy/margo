@@ -45,7 +45,7 @@ func newAPIFixture(t *testing.T) *apiFixture {
 	ghServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { requests++; http.NotFound(w, r) }))
 	t.Cleanup(ghServer.Close)
 	cfg := func() (store.Config, error) { return store.Config{Model: "m", Language: f.language}, nil }
-	h := NewServer(db, &gh.Client{BaseURL: ghServer.URL, HTTP: ghServer.Client()}, cfg)
+	h := NewServer(db, &gh.Client{BaseURL: ghServer.URL, HTTP: ghServer.Client()}, cfg, nil)
 	state := t.TempDir()
 	ctx, cancel := context.WithCancel(context.Background())
 	addr, stop, err := ListenIn(ctx, h, "", state)
@@ -73,7 +73,7 @@ func (f *apiFixture) request(t *testing.T, method, path, token, host, body strin
 	if token != "" {
 		req.Header.Set("Authorization", token)
 	}
-	h := NewServer(f.db, &gh.Client{}, func() (store.Config, error) { return store.Config{Model: "m", Language: f.language}, nil })
+	h := NewServer(f.db, &gh.Client{}, func() (store.Config, error) { return store.Config{Model: "m", Language: f.language}, nil }, nil)
 	h.token = f.token
 	h.addr = f.addr
 	w := httptest.NewRecorder()
@@ -376,9 +376,80 @@ func TestPostedDraftPreviewUsesPublishedDrops(t *testing.T) {
 	}
 }
 
+func TestSaveConfigDoesNotCallLegacyWriteEndpoint(t *testing.T) {
+	legacy := http.NewServeMux()
+	legacy.HandleFunc("GET /api/config", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"config": store.Config{Model: "existing-model"}})
+	})
+	legacy.HandleFunc("PUT /api/config", func(w http.ResponseWriter, r *http.Request) {
+		t.Error("revisioned save reached the legacy write handler")
+		writeJSON(w, http.StatusOK, map[string]any{"config": store.Config{}})
+	})
+	server := httptest.NewServer(legacy)
+	defer server.Close()
+	client := &Client{base: server.URL, http: server.Client()}
+
+	ctx := context.Background()
+	snap, err := client.Config(ctx)
+	if err != nil || snap.Config.Model != "existing-model" || snap.Revision != "" {
+		t.Fatalf("read from legacy daemon: %#v, %v", snap, err)
+	}
+	snap.Config.Model = "edited-model"
+	var httpErr *Error
+	if _, err := client.SaveConfig(ctx, snap.Config, snap.Revision); !errors.As(err, &httpErr) || httpErr.Status != http.StatusNotFound {
+		t.Fatalf("save to legacy daemon: got %v, want 404", err)
+	}
+}
+
+func TestConcurrentConfigUpdatesRejectStaleRevision(t *testing.T) {
+	t.Cleanup(store.SetConfigDirForTest(t.TempDir()))
+	f := newAPIFixture(t)
+	client, err := DiscoverIn(f.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	snap, err := client.Config(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := make(chan struct{})
+	results := make(chan error, 2)
+	for _, model := range []string{"first", "second"} {
+		go func() {
+			<-start
+			cfg := snap.Config
+			cfg.Model = model
+			_, err := client.SaveConfig(ctx, cfg, snap.Revision)
+			results <- err
+		}()
+	}
+	close(start)
+	successes := 0
+	for range 2 {
+		err := <-results
+		if err == nil {
+			successes++
+			continue
+		}
+		var conflict *Error
+		if !errors.As(err, &conflict) || conflict.Status != http.StatusConflict {
+			t.Errorf("concurrent save: got %v, want 409", err)
+		}
+	}
+	if successes != 1 {
+		t.Fatalf("%d config saves succeeded, want 1", successes)
+	}
+}
+
 func TestConfigAndMetricsEndpoints(t *testing.T) {
 	cleanupCfg := store.SetConfigDirForTest(t.TempDir())
 	t.Cleanup(cleanupCfg)
+	initial := store.DefaultConfig()
+	initial.Model = "m"
+	if err := store.SaveConfig(initial); err != nil {
+		t.Fatal(err)
+	}
 	f := newAPIFixture(t)
 	client, err := DiscoverIn(f.state)
 	if err != nil {
@@ -398,12 +469,27 @@ func TestConfigAndMetricsEndpoints(t *testing.T) {
 	next.Watch.AutoPost = true
 	next.Watch.Limits.PerHour = 8
 	next.Watch.Limits.PerDay = 50
+	next.GitHub.User = "new-account"
 	next.Repos = []store.RepoConfig{
 		{Name: " o/r ", Path: " /tmp/r ", Watch: true},
 		{Name: "acme/widget", Path: "", Watch: false, Model: "claude-opus"},
 	}
-	if _, err := client.SaveConfig(context.Background(), next); err != nil {
+	saved, err := client.SaveConfig(context.Background(), next, snap.Revision)
+	if err != nil {
 		t.Fatalf("save config %v", err)
+	}
+	if snap.Revision == "" || saved.Revision == snap.Revision || !saved.RestartRequired || saved.ActiveGitHubUser != "" {
+		t.Fatalf("unexpected config metadata: before=%#v after=%#v", snap, saved)
+	}
+	if got, err := client.Config(context.Background()); err != nil || got.Revision != saved.Revision || !got.RestartRequired || got.Config.GitHub.User != "new-account" {
+		t.Fatalf("get changed config %#v %v", got, err)
+	}
+	var conflict *Error
+	if _, err := client.SaveConfig(context.Background(), initial, snap.Revision); !errors.As(err, &conflict) || conflict.Status != http.StatusConflict {
+		t.Fatalf("save with stale revision: got %v, want 409", err)
+	}
+	if _, err := client.SaveConfig(context.Background(), initial, ""); !errors.As(err, &conflict) || conflict.Status != http.StatusConflict {
+		t.Fatalf("save without revision: got %v, want 409", err)
 	}
 	loaded, err := store.LoadConfig()
 	if err != nil || loaded.Model != "claude-sonnet" || loaded.Plan != "groups" || loaded.Language != "ja" || !loaded.Watch.AutoPost || loaded.Watch.Limits.PerHour != 8 || len(loaded.Repos) != 2 || loaded.Repos[0].Path != "/tmp/r" || loaded.Repos[0].Name != "o/r" || loaded.Repos[1].Model != "claude-opus" {
@@ -412,17 +498,17 @@ func TestConfigAndMetricsEndpoints(t *testing.T) {
 
 	bad := next
 	bad.Language = "fr"
-	if _, err := client.SaveConfig(context.Background(), bad); err == nil {
+	if _, err := client.SaveConfig(context.Background(), bad, saved.Revision); err == nil {
 		t.Fatal("expected validation error for bad language")
 	}
 	badPlan := next
 	badPlan.Plan = "fixed"
-	if _, err := client.SaveConfig(context.Background(), badPlan); err == nil {
+	if _, err := client.SaveConfig(context.Background(), badPlan, saved.Revision); err == nil {
 		t.Fatal("expected validation error for fixed plan")
 	}
 	badRepo := next
 	badRepo.Repos = []store.RepoConfig{{Name: "o/r", Path: "", Watch: true}}
-	if _, err := client.SaveConfig(context.Background(), badRepo); err == nil {
+	if _, err := client.SaveConfig(context.Background(), badRepo, saved.Revision); err == nil {
 		t.Fatal("expected validation error for watched repo without path")
 	}
 

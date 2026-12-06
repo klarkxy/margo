@@ -41,7 +41,7 @@ type Client interface {
 	Pause(ctx context.Context) error
 	Resume(ctx context.Context) error
 	Config(ctx context.Context) (api.ConfigSnapshot, error)
-	SaveConfig(ctx context.Context, cfg store.Config) (api.ConfigSnapshot, error)
+	SaveConfig(ctx context.Context, cfg store.Config, revision string) (api.ConfigSnapshot, error)
 	Metrics(ctx context.Context) (api.Metrics, error)
 }
 
@@ -185,29 +185,40 @@ func (s refreshState) offlineLabel(err error) string {
 	}
 }
 
+type pendingConfig struct {
+	api.ConfigSnapshot
+	recovery bool
+}
+
 type Model struct {
-	mu            sync.Mutex
-	refreshMu     sync.Mutex
-	cfgOpMu       sync.Mutex
-	client        Client
-	Redraw        func()
-	StartService  func()
-	Quit          func()
-	status        api.Status
-	jobs          []store.Job
-	pulls         []store.Pull
-	drafts        []store.Draft
-	configSnap    api.ConfigSnapshot
-	configReady   bool
-	cfgGen        uint64
-	pendingCfg    *api.ConfigSnapshot
-	pendingForce  bool
-	cfgSavedKey   string
-	metrics       api.Metrics
-	lastErr       error
-	actionErr     error
-	online        bool
-	windowVisible bool
+	mu             sync.Mutex
+	refreshMu      sync.Mutex
+	cfgOpMu        sync.Mutex
+	client         Client
+	Redraw         func()
+	StartService   func()
+	Quit           func()
+	status         api.Status
+	jobs           []store.Job
+	pulls          []store.Pull
+	drafts         []store.Draft
+	configSnap     api.ConfigSnapshot
+	configReady    bool
+	configErr      error
+	cfgGen         uint64
+	cfgSaveSeq     uint64
+	cfgFormGen     uint64
+	cfgSaveFormGen uint64
+	cfgSaveTip     string
+	pendingCfg     *pendingConfig
+	pendingForce   bool
+	pendingSave    bool
+	cfgSavedKey    string
+	metrics        api.Metrics
+	lastErr        error
+	actionErr      error
+	online         bool
+	windowVisible  bool
 
 	refresh               refreshState
 	notified              map[notifyKey]bool
@@ -245,6 +256,8 @@ type Model struct {
 	cfgFormInit      bool
 	cfgDirty         bool
 	cfgBase          store.Config
+	cfgRevision      string
+	cfgRecovery      bool
 	cfgForm          configForm
 	editingRepoPaths map[string]bool
 
@@ -451,11 +464,15 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 			m.draftNotificationJobs[job.ID] = job
 		}
 	}
-	if fetchDetails && cfgErr == nil && m.cfgGen == cfgGen {
-		m.configSnap = cfgSnap
-		m.configReady = true
-		snapCopy := cfgSnap
-		m.pendingCfg = &snapCopy
+	if fetchDetails && m.cfgGen == cfgGen {
+		m.configErr = cfgErr
+		if cfgErr == nil || cfgSnap.Revision != "" {
+			m.configSnap = cfgSnap
+			m.configReady = true
+			if !m.pendingForce {
+				m.pendingCfg = &pendingConfig{ConfigSnapshot: cfgSnap, recovery: cfgErr != nil}
+			}
+		}
 	}
 	if fetchDetails {
 		m.refresh.metrics.record(metricsErr)
@@ -1163,6 +1180,12 @@ func (m *Model) ConfigAndMetrics() (api.ConfigSnapshot, api.Metrics) {
 	return m.configSnap, m.metrics
 }
 
+func (m *Model) configLoadError() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.configErr
+}
+
 func (m *Model) ActivePage() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1232,14 +1255,21 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 	pending := m.pendingCfg
 	force := m.pendingForce
 	savedKey = m.cfgSavedKey
+	apply := pending != nil && (!m.cfgFormInit || !m.cfgDirty || force)
+	if apply {
+		m.cfgFormGen++
+	}
 	m.pendingCfg = nil
 	m.pendingForce = false
+	m.pendingSave = false
 	m.mu.Unlock()
 
-	if pending != nil && (!m.cfgFormInit || !m.cfgDirty || force) {
+	if apply {
 		prev := m.cfgForm
 		hadInit := m.cfgFormInit
 		m.cfgBase = pending.Config
+		m.cfgRevision = pending.Revision
+		m.cfgRecovery = pending.recovery
 		m.cfgForm = newConfigForm(pending.Config)
 		if hadInit && !force {
 			m.cfgForm.NewRepoName = prev.NewRepoName
@@ -1261,18 +1291,36 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 	return ready, savedKey
 }
 
-func (m *Model) clearSavedKey() {
+func (m *Model) prepareConfigSave(cfg store.Config, revision string) func(context.Context) error {
 	m.mu.Lock()
+	m.cfgSaveSeq++
+	seq := m.cfgSaveSeq
+	formGen := m.cfgFormGen
+	if m.pendingSave {
+		m.pendingCfg = nil
+		m.pendingForce = false
+		m.pendingSave = false
+	}
 	m.cfgSavedKey = ""
 	m.mu.Unlock()
+	return func(ctx context.Context) error { return m.saveConfig(ctx, cfg, revision, seq, formGen) }
 }
 
-func (m *Model) SaveConfig(ctx context.Context, cfg store.Config) error {
+func (m *Model) saveConfig(ctx context.Context, cfg store.Config, revision string, seq, formGen uint64) error {
 	m.cfgOpMu.Lock()
 	defer m.cfgOpMu.Unlock()
+	m.mu.Lock()
+	if seq != m.cfgSaveSeq {
+		m.mu.Unlock()
+		return nil
+	}
+	expected := revision
+	if m.cfgSaveTip != "" && m.cfgSaveFormGen == formGen {
+		expected = m.cfgSaveTip
+	}
+	m.mu.Unlock()
 	m.beginAction()
-	m.clearSavedKey()
-	snap, err := m.client.SaveConfig(ctx, cfg)
+	snap, err := m.client.SaveConfig(ctx, cfg, expected)
 	if err != nil {
 		return m.record(err)
 	}
@@ -1280,10 +1328,15 @@ func (m *Model) SaveConfig(ctx context.Context, cfg store.Config) error {
 	m.cfgGen++
 	m.configSnap = snap
 	m.configReady = true
-	snapCopy := snap
-	m.pendingCfg = &snapCopy
-	m.pendingForce = true
-	m.cfgSavedKey = "configSaved"
+	m.configErr = nil
+	m.cfgSaveFormGen = formGen
+	m.cfgSaveTip = snap.Revision
+	if seq == m.cfgSaveSeq && formGen == m.cfgFormGen {
+		m.pendingCfg = &pendingConfig{ConfigSnapshot: snap}
+		m.pendingForce = true
+		m.pendingSave = true
+		m.cfgSavedKey = "configSaved"
+	}
 	m.mu.Unlock()
 	return nil
 }
@@ -1293,19 +1346,23 @@ func (m *Model) ReloadConfig(ctx context.Context) error {
 	defer m.cfgOpMu.Unlock()
 	m.beginAction()
 	snap, err := m.client.Config(ctx)
-	if err != nil {
-		return m.record(err)
-	}
 	m.mu.Lock()
 	m.cfgGen++
+	m.configErr = err
+	if err != nil && snap.Revision == "" {
+		m.mu.Unlock()
+		return m.record(err)
+	}
+	m.cfgSaveSeq++
+	m.cfgSaveTip = ""
 	m.configSnap = snap
 	m.configReady = true
-	snapCopy := snap
-	m.pendingCfg = &snapCopy
+	m.pendingCfg = &pendingConfig{ConfigSnapshot: snap, recovery: err != nil}
 	m.pendingForce = true
+	m.pendingSave = false
 	m.cfgSavedKey = ""
 	m.mu.Unlock()
-	return nil
+	return m.record(err)
 }
 
 func isPositiveDigits(s string) bool {
@@ -1393,13 +1450,19 @@ func isPostableKind(k finding.Kind) bool {
 	return k == finding.KindBug || k == finding.KindSecurity
 }
 
+func (f configForm) repoNeedsPath(repo store.RepoConfig) bool {
+	owner, _, _ := strings.Cut(strings.TrimSpace(repo.Name), "/")
+	watch := store.WatchConfig{Owners: splitCSV(f.WatchOwners)}
+	return repo.Watch && strings.TrimSpace(repo.Path) == "" && !watch.HasOwner(owner)
+}
+
 func (m *Model) hasIncompleteWatchedRepo() bool {
 	for _, r := range m.cfgForm.Repos {
 		if !r.Watch {
 			continue
 		}
-		key := strings.ToLower(strings.TrimSpace(r.Name))
-		if strings.TrimSpace(r.Path) == "" || m.editingRepoPaths[key] {
+		name := strings.TrimSpace(r.Name)
+		if m.editingRepoPaths[strings.ToLower(name)] || m.cfgForm.repoNeedsPath(r) {
 			return true
 		}
 	}
@@ -1408,15 +1471,31 @@ func (m *Model) hasIncompleteWatchedRepo() bool {
 
 func (m *Model) autoSaveForm() {
 	m.cfgDirty = true
-	if m.hasIncompleteWatchedRepo() {
+	if m.cfgRecovery || m.hasIncompleteWatchedRepo() {
 		return
 	}
+	m.saveForm()
+}
+
+func (m *Model) saveRepoPath(repo store.RepoConfig) {
+	if m.cfgForm.repoNeedsPath(repo) {
+		return
+	}
+	delete(m.editingRepoPaths, strings.ToLower(strings.TrimSpace(repo.Name)))
+	m.cfgDirty = true
+	if !m.hasIncompleteWatchedRepo() {
+		m.saveForm()
+	}
+}
+
+func (m *Model) saveForm() {
 	cfg, err := m.cfgForm.toConfig(m.cfgBase)
 	if err != nil {
 		_ = m.record(err)
 		return
 	}
-	m.Run(func(ctx context.Context) error { return m.SaveConfig(ctx, cfg) })
+	m.cfgDirty = true
+	m.Run(m.prepareConfigSave(cfg, m.cfgRevision))
 }
 
 func allDisplayRoles(raw string) []string {
