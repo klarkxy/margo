@@ -573,6 +573,42 @@ func TestPreparePRIncrementalInheritsFullDiffExclusions(t *testing.T) {
 	}
 }
 
+func TestPreparePRIncrementalReportsExclusionsInFullAnchor(t *testing.T) {
+	origin := initRepo(t)
+	runGit(t, origin, "commit", "--allow-empty", "-m", "base")
+	base := gitOutput(t, origin, "rev-parse", "HEAD")
+	writeFile(t, origin, ".env", "SYNTHETIC_RENAMED\n")
+	writeFile(t, origin, "temporary.key", "SYNTHETIC_DELETED\n")
+	runGit(t, origin, "add", "-f", ".env", "temporary.key")
+	runGit(t, origin, "commit", "-m", "add sensitive files")
+	since := gitOutput(t, origin, "rev-parse", "HEAD")
+	runGit(t, origin, "mv", ".env", "settings.txt")
+	runGit(t, origin, "rm", "temporary.key")
+	runGit(t, origin, "commit", "-m", "rename and delete")
+	head := gitOutput(t, origin, "rev-parse", "HEAD")
+	runGit(t, origin, "update-ref", "refs/pull/1/head", head)
+
+	input, cleanup := preparePRForTest(t, cloneRepo(t, origin), base, head, since, base)
+	defer cleanup()
+	if input.Since != since || input.Anchor == nil {
+		t.Fatalf("expected an incremental comparison with a full anchor, got since=%q and reason=%q", input.Since, input.FullReason)
+	}
+	for _, set := range []*diff.Set{input.Diff, input.Anchor} {
+		if len(set.Reviewed()) != 0 {
+			t.Fatalf("sensitive paths appeared as reviewed: %s", diff.Numbered(set.Reviewed()))
+		}
+		excluded := set.Excluded()
+		if len(excluded) != 2 || excluded[0].Path != "settings.txt" || excluded[1].Path != "temporary.key" {
+			t.Fatalf("missing exclusion entries: %+v", excluded)
+		}
+		for _, f := range excluded {
+			if f.ExcludedReason != sensitivePathReason || len(f.Hunks) != 0 {
+				t.Fatalf("expected metadata-only exclusion: %+v", f)
+			}
+		}
+	}
+}
+
 func TestPreparePRIncrementalFallbacks(t *testing.T) {
 	clone, base, head := prFixture(t)
 	input, cleanup := preparePRForTest(t, clone, base, head, head, "")
