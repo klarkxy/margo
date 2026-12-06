@@ -5,9 +5,12 @@ import (
 	"context"
 	"errors"
 	"image/png"
+	"io"
+	"net"
 	"net/http"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -132,7 +135,7 @@ func TestRefreshDeadlineDoesNotStarveHealthyPanels(t *testing.T) {
 	f.stallJobs = true
 	f.pulls = []store.Pull{{Number: 3}}
 	f.drafts = []store.Draft{{ID: "updated"}}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*RefreshTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*refreshTimeout)
 	defer cancel()
 	if _, err := m.Refresh(ctx); err != nil || ctx.Err() != nil {
 		t.Fatalf("refresh used more than its own budget: err=%v caller=%v", err, ctx.Err())
@@ -154,6 +157,33 @@ func TestRefreshDeadlineDoesNotStarveHealthyPanels(t *testing.T) {
 	f.stallJobs = false
 	if _, err := m.Refresh(context.Background()); err != nil || strings.Contains(m.Tooltip(), m.Text("refreshDegraded")) {
 		t.Fatalf("next refresh did not recover: %v, %q", err, m.Tooltip())
+	}
+}
+
+type timedStatusClient struct {
+	*fakeClient
+	statusDeadline time.Time
+	jobsDeadline   time.Time
+}
+
+func (c *timedStatusClient) Status(ctx context.Context) (api.Status, error) {
+	c.statusDeadline, _ = ctx.Deadline()
+	time.Sleep(20 * time.Millisecond)
+	return c.fakeClient.Status(ctx)
+}
+
+func (c *timedStatusClient) Jobs(ctx context.Context) ([]store.Job, error) {
+	c.jobsDeadline, _ = ctx.Deadline()
+	return c.fakeClient.Jobs(ctx)
+}
+
+func TestRefreshGivesPanelsTheirOwnBudgetAfterStatus(t *testing.T) {
+	f := &timedStatusClient{fakeClient: &fakeClient{}}
+	if _, err := NewModel(f).Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if f.statusDeadline.IsZero() || f.jobsDeadline.Sub(f.statusDeadline) < 20*time.Millisecond {
+		t.Fatalf("jobs inherited the probe deadline: status=%v jobs=%v", f.statusDeadline, f.jobsDeadline)
 	}
 }
 
@@ -378,7 +408,7 @@ func TestServiceStartupAndReachability(t *testing.T) {
 	if !hideStartupProbeErrors(label()) || m.tickerError(label(), f.statusErr) != "" {
 		t.Fatal("startup view exposes the raw probe error")
 	}
-	m.FinishServiceStart(errors.New("secret startup error detail"))
+	m.FinishServiceStart(errors.New("secret startup error detail"), true)
 	if label() != "serviceStartFailed" || !strings.Contains(m.Tooltip(), "state/serve.log") ||
 		strings.Contains(m.Tooltip(), "secret") || !hideStartupProbeErrors(label()) || m.tickerError(label(), f.statusErr) != m.Text("serviceStartHelp") {
 		t.Fatalf("startup failure: status=%q tooltip=%q", label(), m.Tooltip())
@@ -387,7 +417,7 @@ func TestServiceStartupAndReachability(t *testing.T) {
 	if !m.BeginServiceStart() {
 		t.Fatal("cannot retry startup")
 	}
-	m.FinishServiceStart(nil)
+	m.FinishServiceStart(nil, true)
 	if label() != "serviceStarting" || m.BeginServiceStart() {
 		t.Fatalf("startup exited early after discovery: status=%q", label())
 	}
@@ -424,6 +454,36 @@ func TestRefreshDefersDraftNotificationsUntilDraftsRecover(t *testing.T) {
 	}
 	if event, ok := events[0].(EventDraftReady); !ok || event.DraftID != "draft" {
 		t.Fatalf("unexpected notification: %#v", events[0])
+	}
+}
+
+func TestInitialDiscoveryErrorRemainsVisibleUntilRecovery(t *testing.T) {
+	f := &fakeClient{statusErr: api.ErrNotRunning}
+	m := NewModel(f)
+	if !m.BeginServiceStart() {
+		t.Fatal("could not begin first discovery")
+	}
+	discoveryErr := errors.New("invalid margo service discovery file")
+	m.FinishServiceStart(discoveryErr, false)
+	if _, err := m.Refresh(context.Background()); !errors.Is(err, api.ErrNotRunning) {
+		t.Fatalf("expected unset client status failure: %v", err)
+	}
+	_, _, _, _, lastErr, online, state := m.refreshSnapshot()
+	label := state.offlineLabel(lastErr)
+	if online || label != "serviceOffline" || m.tickerError(label, lastErr) != discoveryErr.Error() {
+		t.Fatalf("discovery cause hidden: online=%v label=%q error=%v", online, label, lastErr)
+	}
+	if !m.BeginServiceStart() {
+		t.Fatal("could not retry discovery after failure")
+	}
+	m.FinishServiceStart(nil, false)
+	f.statusErr = nil
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, _, lastErr, online, _ = m.refreshSnapshot()
+	if !online || lastErr != nil {
+		t.Fatalf("successful rediscovery did not clear the diagnostic: online=%v error=%v", online, lastErr)
 	}
 }
 
@@ -597,6 +657,52 @@ func TestPostedDraftClearsActiveAutoPostFailure(t *testing.T) {
 	item := groups[0].Items[0]
 	if item.Badge == BadgeError || matchesTab(item, 3) || len(item.Jobs) != 1 || item.Jobs[0].JobPublication.PublishError != job.PublishError {
 		t.Fatalf("expected a historical publication failure only: %+v", item)
+	}
+}
+
+type interruptedPreviewClient struct {
+	*fakeClient
+	cancel context.CancelFunc
+}
+
+func (f *interruptedPreviewClient) DraftPreview(ctx context.Context, id string, drop []string) (store.Draft, string, error) {
+	if id == "blocked" && f.cancel != nil {
+		f.cancel()
+		return store.Draft{}, "", ctx.Err()
+	}
+	return f.fakeClient.DraftPreview(ctx, id, drop)
+}
+
+func TestRefreshInterruptedPreviewDoesNotRepeatDraftNotification(t *testing.T) {
+	f := &interruptedPreviewClient{fakeClient: &fakeClient{jobs: []store.Job{
+		{ID: 1, Status: store.JobStatusRunning, DraftID: "ready"},
+		{ID: 2, Status: store.JobStatusRunning, DraftID: "blocked"},
+	}}}
+	m := NewModel(f)
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	f.jobs[0].Status, f.jobs[1].Status = store.JobStatusDone, store.JobStatusDone
+	f.drafts = []store.Draft{{ID: "ready", Status: store.DraftOpen}, {ID: "blocked", Status: store.DraftPosted}}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f.cancel = cancel
+	events, err := m.Refresh(ctx)
+	if err != nil || len(events) != 1 || ctx.Err() == nil {
+		t.Fatalf("first refresh: events=%v err=%v context=%v", events, err, ctx.Err())
+	}
+	if event, ok := events[0].(EventDraftReady); !ok || event.JobID != 1 {
+		t.Fatalf("first event: %#v", events[0])
+	}
+
+	f.cancel = nil
+	f.drafts[0].Status = store.DraftPosted
+	events, err = m.Refresh(context.Background())
+	if err != nil || len(events) != 1 {
+		t.Fatalf("only the interrupted candidate should notify: events=%v err=%v", events, err)
+	}
+	if event, ok := events[0].(EventDraftPosted); !ok || event.JobID != 2 {
+		t.Fatalf("retried event: %#v", events[0])
 	}
 }
 
@@ -928,6 +1034,23 @@ func TestHiddenRefreshRetriesConfigAfterConnectionFailure(t *testing.T) {
 }
 
 func TestConfigReconnectPreservesUnsavedEdits(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"refused", api.ErrNotRunning},
+		{"deadline", context.DeadlineExceeded},
+		{"reset", &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}},
+		{"truncated response", io.ErrUnexpectedEOF},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testConfigReconnectPreservesUnsavedEdits(t, tc.err)
+		})
+	}
+}
+
+func testConfigReconnectPreservesUnsavedEdits(t *testing.T, connErr error) {
+	t.Helper()
 	ctx := context.Background()
 	f := &fakeClient{hasCfg: true, cfg: store.DefaultConfig()}
 	f.cfg.Model = "original"
@@ -939,14 +1062,15 @@ func TestConfigReconnectPreservesUnsavedEdits(t *testing.T) {
 	m.cfgForm.Model = "unsaved"
 	m.cfgDirty = true
 	m.SetWindowVisible(true)
-	f.cfgErr = api.ErrNotRunning
+	f.cfgErr = connErr
 	if _, err := m.Refresh(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if freshness, _ := m.configLoadState(); !errors.Is(freshness.err, api.ErrNotRunning) {
+	if freshness, _ := m.configLoadState(); !errors.Is(freshness.err, connErr) {
 		t.Fatalf("config connection error was not recorded: %+v", freshness)
 	}
 	m.syncConfigFormUI()
+	m.SetWindowVisible(false)
 	f.cfgErr = nil
 	if _, err := m.Refresh(ctx); err != nil {
 		t.Fatal(err)

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"sort"
 	"strconv"
 	"strings"
@@ -142,7 +144,7 @@ type panelFreshness struct {
 	err         error
 }
 
-const RefreshTimeout = 3 * time.Second
+const refreshTimeout = 3 * time.Second
 
 func refreshRead[T any](ctx context.Context, read func(context.Context) (T, error)) (T, error) {
 	if err := ctx.Err(); err != nil {
@@ -317,13 +319,15 @@ func countPostable(findings []finding.Finding) int {
 func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 	m.refreshMu.Lock()
 	defer m.refreshMu.Unlock()
-	ctx, cancel := context.WithTimeout(ctx, RefreshTimeout)
-	defer cancel()
-	status, err := refreshRead(ctx, m.client.Status)
+	statusCtx, cancelStatus := context.WithTimeout(ctx, refreshTimeout)
+	status, err := refreshRead(statusCtx, m.client.Status)
+	cancelStatus()
 	if err != nil {
 		m.setOffline(err)
 		return nil, err
 	}
+	ctx, cancel := context.WithTimeout(ctx, refreshTimeout)
+	defer cancel()
 	m.mu.Lock()
 	cfgGen := m.cfgGen
 	fetchDetails := m.windowVisible || !m.configReady
@@ -418,7 +422,7 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 				if draft, ok := openDrafts[job.DraftID]; ok && !notified[draftKey] {
 					events = append(events, EventDraftReady{Repo: job.Repo, Number: job.Number, DraftID: job.DraftID, Findings: countPostable(draft.Findings), JobID: job.ID})
 					markKeys = append(markKeys, draftKey)
-				} else if !ok && !notified[postedKey] {
+				} else if !ok && !notified[draftKey] && !notified[postedKey] {
 					postedCandidates = append(postedCandidates, postedCandidate{job: job, key: postedKey})
 				}
 			}
@@ -500,7 +504,7 @@ func (m *Model) BeginServiceStart() bool {
 	return true
 }
 
-func (m *Model) FinishServiceStart(err error) {
+func (m *Model) FinishServiceStart(err error, attemptedStart bool) {
 	m.refreshMu.Lock()
 	defer m.refreshMu.Unlock()
 	m.mu.Lock()
@@ -510,14 +514,19 @@ func (m *Model) FinishServiceStart(err error) {
 		return
 	}
 	m.refresh.starting = false
-	m.refresh.startFailed = err != nil && !m.online
+	m.refresh.startFailed = err != nil && !m.online && attemptedStart
+	if err != nil && !m.online && !attemptedStart {
+		m.lastErr = err
+	}
 }
 
 func (m *Model) setOffline(err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.online = false
-	m.lastErr = err
+	if !errors.Is(err, api.ErrNotRunning) || m.lastErr == nil {
+		m.lastErr = err
+	}
 	if m.refresh.startDiscovered {
 		m.refresh.starting = false
 		m.refresh.startDiscovered = false
@@ -1392,8 +1401,14 @@ func (m *Model) ReloadConfig(ctx context.Context) error {
 	return m.record(err)
 }
 
+func isConfigConnectionError(err error) bool {
+	var netErr net.Error
+	return errors.Is(err, api.ErrNotRunning) || errors.Is(err, context.Canceled) ||
+		errors.As(err, &netErr) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+}
+
 func (m *Model) applyConfigReadLocked(snap api.ConfigSnapshot, err error, force bool) {
-	if errors.Is(err, api.ErrNotRunning) {
+	if isConfigConnectionError(err) {
 		m.configConnectionErr = err
 		return
 	}
