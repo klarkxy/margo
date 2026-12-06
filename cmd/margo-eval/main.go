@@ -95,6 +95,11 @@ func run(args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
 	}
+	logSettings, err := store.ResolveLogs(cfg)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
 	model := settings.Model
 	effort := settings.Effort
 	plan := cfg.Plan
@@ -145,6 +150,7 @@ func run(args []string) int {
 		ContextWindow: resolved.ContextWindow,
 		IdleTimeout:   settings.IdleTimeout,
 		Timeout:       settings.Timeout,
+		DebugLogs:     logSettings.Debug,
 	})
 	duration := time.Since(started)
 	outDir := *outFlag
