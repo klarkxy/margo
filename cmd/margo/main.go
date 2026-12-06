@@ -68,6 +68,7 @@ func usage() {
   margo jobs retry <job ID>
   margo jobs discard <job ID>
   margo serve
+  margo serve status
   margo models [--set ID] [--repo owner/repo|path]
   margo doctor [model]
 

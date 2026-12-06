@@ -35,6 +35,14 @@ go build -ldflags -H=windowsgui -o margo-tray.exe ./cmd/margo-tray
 go build ./cmd/margo-tray
 ```
 
+### Upgrade and roll back
+
+1. Quit the tray and stop the background service (press Ctrl+C for a foreground `margo serve`, or stop the background `margo serve` / `margo-tray serve` process). Quitting the tray alone does not stop a detached service. Close any other Margo commands before taking the backup.
+2. Back up the Margo cache's `state` directory, including `margo.db` and any `margo.db-wal` / `margo.db-shm` files, together while stopped. The cache is under `os.UserCacheDir()/margo` (typically `~/.cache/margo` on Linux).
+3. Replace the CLI and, if installed, the tray with builds from the same release or commit. Restart the service with the updated `margo serve` or by launching the updated tray. Run `margo serve status` or open the tray window to check the **running service** build and schema. A reachable service may still be the old process.
+
+The first database open by the new version, including by commands such as `margo drafts` or `margo jobs`, can migrate the schema. `margo serve status` queries the running service without opening the database. If the schema has advanced beyond what the old binary supports, stop Margo again and restore the pre-upgrade database and its sidecars as a set before running the old binaries. Do not leave newer WAL or SHM files next to the restored database. Restoring discards database changes made since that backup.
+
 ## Quick Start
 
 ```sh

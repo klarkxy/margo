@@ -149,6 +149,11 @@ func (m *Model) View(c *ui.Context) {
 		ui.Column(c).Fill().Children(func() {
 			m.topBar(c, status, online, offlineLabel)
 			m.tickerBar(c, status, jobs, drafts, online, offlineLabel, lastErr)
+			if online {
+				if warning := m.serviceVersionWarning(status); warning != "" {
+					ui.Text(c, warning).PaddingX(18).PaddingY(2).FontSize(11).Bold().TextColor(pal.Text)
+				}
+			}
 			m.refreshWarnings(c, online, refresh)
 			m.navBar(c, jobs, drafts)
 			switch m.ActivePage() {
@@ -197,7 +202,7 @@ func (m *Model) topBar(c *ui.Context, status api.Status, online bool, offlineLab
 
 			ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
 				ui.Text(c, "MARGO").FontSize(18).Bold().LetterSpacing(1.4).TextColor(dohnaPureWhite).NoWrap()
-				if online && status.Version != "" {
+				if online {
 					ui.Box(c).
 						PaddingX(7).
 						PaddingY(2).
@@ -206,7 +211,7 @@ func (m *Model) topBar(c *ui.Context, status api.Status, online bool, offlineLab
 							drawSlantBox(p, r, 4, pal.TagBg, dohnaCyan.Alpha(0.45), 1, ui.Transparent, 0, 0)
 						}).
 						Children(func() {
-							ui.Text(c, status.Version).FontSize(10.5).Bold().TextColor(dohnaCyan).NoWrap()
+							ui.Text(c, m.serviceBuildLabel(status)).FontSize(10.5).Bold().TextColor(dohnaCyan).NoWrap()
 						})
 				}
 			})
@@ -247,6 +252,33 @@ func (m *Model) topBar(c *ui.Context, status api.Status, online bool, offlineLab
 				m.Quit()
 			}
 		})
+}
+
+func (m *Model) serviceBuildLabel(status api.Status) string {
+	build := status.Version
+	if build == "" || build == "unknown" {
+		build = m.Text("serviceUnknownVersion")
+	}
+	schema := m.Text("serviceUnknownVersion")
+	if status.SchemaVersion > 0 {
+		schema = fmt.Sprint(status.SchemaVersion)
+	}
+	return fmt.Sprintf(m.Text("serviceBuild"), build, schema)
+}
+
+func (m *Model) serviceVersionWarning(status api.Status) string {
+	switch status.Compatibility() {
+	case api.ServiceSchemaOlder:
+		return m.Text("serviceOlderSchema")
+	case api.ServiceSchemaNewer:
+		return m.Text("serviceNewerSchema")
+	case api.LegacyServiceBuild:
+		return fmt.Sprintf(m.Text("serviceLegacyBuild"), status.Version)
+	case api.ServiceBuildUnreported:
+		return m.Text("serviceNoBuild")
+	default:
+		return ""
+	}
 }
 
 // quotaBadge renders clickable slanted hourly & daily quota meters that jump directly

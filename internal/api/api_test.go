@@ -2,12 +2,14 @@ package api
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -286,6 +288,39 @@ func ExampleError_Error() {
 	// Output: busy
 }
 
+func TestStatusTracksSchemaChangesAfterStartup(t *testing.T) {
+	f := newAPIFixture(t)
+	client, err := DiscoverIn(f.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkStatus := func(want int) {
+		t.Helper()
+		status, err := client.Status(context.Background())
+		if err != nil || status.SchemaVersion != want {
+			t.Fatalf("status schema = %d, %v; want %d", status.SchemaVersion, err, want)
+		}
+	}
+	checkStatus(store.SchemaVersion)
+
+	cache, err := store.CacheDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.ToSlash(filepath.Join(cache, "state", "margo.db"))
+	u := url.URL{Scheme: "file", Path: "/" + strings.TrimPrefix(path, "/"), RawQuery: "mode=rw"}
+	external, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer external.Close()
+	newVersion := store.SchemaVersion + 1
+	if _, err := external.Exec(`UPDATE schema_version SET version = ?`, newVersion); err != nil {
+		t.Fatal(err)
+	}
+	checkStatus(newVersion)
+}
+
 func TestStatusLanguageAndDraftDropPreview(t *testing.T) {
 	f := newAPIFixture(t)
 	f.language = "en"
@@ -299,6 +334,9 @@ func TestStatusLanguageAndDraftDropPreview(t *testing.T) {
 	}
 	if status.Language != "en" || status.SchemaVersion != store.SchemaVersion {
 		t.Fatalf("status %#v", status)
+	}
+	if status.Version != buildVersion {
+		t.Fatalf("status build version = %q, want %q", status.Version, buildVersion)
 	}
 	d := store.Draft{ID: "draft-drop", Owner: "o", Repo: "r", Number: 7, HeadSHA: "h", Model: "m", Language: "en", Findings: []finding.Finding{{ID: "keep", Kind: finding.KindBug, Title: "keep", Path: "a.go", StartLine: 1, EndLine: 1, Inline: true}, {ID: "drop", Kind: finding.KindBug, Title: "drop", Path: "a.go", StartLine: 2, EndLine: 2, Inline: true}}}
 	if err := f.db.SaveDraft(&d); err != nil {
