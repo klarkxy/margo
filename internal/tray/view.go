@@ -149,9 +149,7 @@ func (m *Model) View(c *ui.Context) {
 		ui.Column(c).Fill().Children(func() {
 			m.topBar(c, status, online, offlineLabel)
 			m.tickerBar(c, status, jobs, drafts, online, offlineLabel, lastErr)
-			if !hideStartupProbeErrors(offlineLabel) {
-				m.refreshWarnings(c, refresh)
-			}
+			m.refreshWarnings(c, online, refresh)
 			m.navBar(c, jobs, drafts)
 			switch m.ActivePage() {
 			case PageRepos:
@@ -406,7 +404,11 @@ func (m *Model) panelWarning(label string, p panelFreshness) string {
 	return fmt.Sprintf(m.Text("refreshStale"), m.Text(label), p.lastSuccess.Local().Format("2006-01-02 15:04:05"), reason)
 }
 
-func (m *Model) refreshWarnings(c *ui.Context, refresh refreshState) {
+func (m *Model) refreshWarningMessages(online bool, refresh refreshState) []string {
+	if !online {
+		return nil
+	}
+	var messages []string
 	for _, panel := range []struct {
 		label string
 		state panelFreshness
@@ -417,8 +419,15 @@ func (m *Model) refreshWarnings(c *ui.Context, refresh refreshState) {
 		{"navTelemetry", refresh.metrics},
 	} {
 		if message := m.panelWarning(panel.label, panel.state); message != "" {
-			ui.Text(c, message).PaddingX(18).PaddingY(2).FontSize(11).TextColor(dohnaPal(c).Text).MaxLines(1).Ellipsis("...")
+			messages = append(messages, message)
 		}
+	}
+	return messages
+}
+
+func (m *Model) refreshWarnings(c *ui.Context, online bool, refresh refreshState) {
+	for _, message := range m.refreshWarningMessages(online, refresh) {
+		ui.Text(c, message).PaddingX(18).PaddingY(2).FontSize(11).TextColor(dohnaPal(c).Text).MaxLines(1).Ellipsis("...")
 	}
 }
 

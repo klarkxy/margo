@@ -292,6 +292,53 @@ func TestRefreshDefersDraftNotificationsUntilDraftsRecover(t *testing.T) {
 	}
 }
 
+func TestRefreshNotifiesRetriedJobErrorsEvenWhenDraftsFail(t *testing.T) {
+	ctx := context.Background()
+	f := &fakeClient{jobs: []store.Job{{ID: 1, Status: store.JobStatusRunning}}}
+	m := NewModel(f)
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for i, failure := range []string{"first failure", "retry failure"} {
+		if i == 1 {
+			f.draftsErr = errors.New("drafts unavailable")
+			f.jobs[0].Status = store.JobStatusRunning
+			if events, err := m.Refresh(ctx); err != nil || len(events) != 0 {
+				t.Fatalf("retry running: events=%v err=%v", events, err)
+			}
+		}
+		f.jobs[0].Status = store.JobStatusError
+		f.jobs[0].Error = failure
+		events, err := m.Refresh(ctx)
+		if err != nil || len(events) != 1 {
+			t.Fatalf("%s: events=%v err=%v", failure, events, err)
+		}
+		if event, ok := events[0].(EventJobError); !ok || event.JobID != 1 || event.Error != failure {
+			t.Fatalf("unexpected job notification: %#v", events[0])
+		}
+	}
+	f.draftsErr = nil
+	if events, err := m.Refresh(ctx); err != nil || len(events) != 0 {
+		t.Fatalf("draft recovery repeated job error: events=%v err=%v", events, err)
+	}
+}
+
+func TestRefreshWarningsAreOnlyShownOnline(t *testing.T) {
+	f := &fakeClient{jobsErr: errors.New("jobs unavailable")}
+	m := NewModel(f)
+	_, _ = m.Refresh(context.Background())
+	_, _, _, _, _, online, refresh := m.refreshSnapshot()
+	if messages := m.refreshWarningMessages(online, refresh); len(messages) != 1 || !strings.Contains(messages[0], "jobs unavailable") {
+		t.Fatalf("online warnings: %v", messages)
+	}
+	f.statusErr = errors.New("service unreachable")
+	_, _ = m.Refresh(context.Background())
+	_, _, _, _, _, online, refresh = m.refreshSnapshot()
+	if messages := m.refreshWarningMessages(online, refresh); len(messages) != 0 {
+		t.Fatalf("offline duplicated the probe error in panel warnings: %v", messages)
+	}
+}
+
 func draft(id string) store.Draft {
 	return store.Draft{ID: id, Owner: "o", Repo: "r", Number: 7, Title: "t", Status: store.DraftOpen, CreatedAt: time.Now(), Findings: []finding.Finding{{ID: "b", Kind: finding.KindBug, Title: "bug"}, {ID: "s", Kind: finding.KindSecurity, Title: "sec"}, {ID: "i", Kind: finding.KindInvestigate, Title: "invest"}}}
 }

@@ -209,10 +209,10 @@ type Model struct {
 	online        bool
 	windowVisible bool
 
-	refresh            refreshState
-	notified           map[notifyKey]bool
-	notificationJobs   []store.Job
-	notificationsReady bool
+	refresh               refreshState
+	notified              map[notifyKey]bool
+	jobNotificationsReady bool
+	draftNotificationJobs map[int64]store.Job
 
 	SelectedRepo   string
 	SelectedNumber int
@@ -288,14 +288,6 @@ func (m *Model) Run(action func(context.Context) error) {
 	}()
 }
 
-func terminal(status string) bool {
-	switch status {
-	case store.JobStatusDone, store.JobStatusError, store.JobStatusCanceled, store.JobStatusDiscarded:
-		return true
-	}
-	return false
-}
-
 func countPostable(findings []finding.Finding) int {
 	count := 0
 	for _, f := range findings {
@@ -347,14 +339,16 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 	reads.Wait()
 
 	m.mu.Lock()
-	notificationsFresh := jobsErr == nil && draftsErr == nil
-	ready := m.notificationsReady && notificationsFresh
+	jobsFresh := jobsErr == nil
+	draftsFresh := jobsFresh && draftsErr == nil
 	oldJobs := map[int64]store.Job{}
-	if ready {
-		for _, job := range m.notificationJobs {
+	if jobsFresh && m.jobNotificationsReady {
+		for _, job := range m.jobs {
 			oldJobs[job.ID] = job
 		}
 	}
+	jobNotificationsReady := m.jobNotificationsReady
+	draftNotificationJobs := m.draftNotificationJobs
 	notified := make(map[notifyKey]bool, len(m.notified))
 	for key, value := range m.notified {
 		notified[key] = value
@@ -375,7 +369,7 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 	var clearKeys []notifyKey
 	var markKeys []notifyKey
 	var postedCandidates []postedCandidate
-	if ready {
+	if jobsFresh {
 		resolved := resolvedDrafts(drafts)
 		for _, job := range jobs {
 			draftKey := notifyKey{jobID: job.ID, kind: "draft"}
@@ -383,17 +377,25 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 			errorKey := notifyKey{jobID: job.ID, kind: "error"}
 			if job.Status == store.JobStatusQueued || job.Status == store.JobStatusRunning {
 				clearKeys = append(clearKeys, draftKey, postedKey, errorKey)
+				delete(draftNotificationJobs, job.ID)
 			}
 			old, seen := oldJobs[job.ID]
-			newlyTerminal := terminal(job.Status) && (!seen || old.Status != job.Status)
-			if job.Status == store.JobStatusDone && job.PublishStatus == store.JobPublishFailed {
+			if jobNotificationsReady && job.Status == store.JobStatusError && (!seen || old.Status != job.Status) && !notified[errorKey] {
+				events = append(events, EventJobError{Repo: job.Repo, Number: job.Number, JobID: job.ID, Error: job.Error})
+				markKeys = append(markKeys, errorKey)
+			}
+			if !draftsFresh || !jobNotificationsReady || job.Status != store.JobStatusDone {
+				continue
+			}
+			old, seen = draftNotificationJobs[job.ID]
+			if job.PublishStatus == store.JobPublishFailed {
 				if (!seen || old.PublishStatus != store.JobPublishFailed) && relevantError(job, resolved) && !notified[errorKey] {
 					events = append(events, EventJobError{Repo: job.Repo, Number: job.Number, JobID: job.ID, Error: job.PublishError, Publish: true})
 					markKeys = append(markKeys, errorKey)
 				}
 				continue
 			}
-			if newlyTerminal && job.Status == store.JobStatusDone && job.DraftID != "" {
+			if (!seen || old.Status != job.Status) && job.DraftID != "" {
 				if draft, ok := openDrafts[job.DraftID]; ok && !notified[draftKey] {
 					events = append(events, EventDraftReady{Repo: job.Repo, Number: job.Number, DraftID: job.DraftID, Findings: countPostable(draft.Findings), JobID: job.ID})
 					markKeys = append(markKeys, draftKey)
@@ -401,21 +403,17 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 					postedCandidates = append(postedCandidates, postedCandidate{job: job, key: postedKey})
 				}
 			}
-			if newlyTerminal && job.Status == store.JobStatusError && !notified[errorKey] {
-				events = append(events, EventJobError{Repo: job.Repo, Number: job.Number, JobID: job.ID, Error: job.Error})
-				markKeys = append(markKeys, errorKey)
-			}
 		}
 	}
-	notificationsComplete := notificationsFresh
+	draftNotificationsComplete := draftsFresh
 	for _, candidate := range postedCandidates {
 		if ctx.Err() != nil {
-			notificationsComplete = false
+			draftNotificationsComplete = false
 			break
 		}
 		draft, _, err := m.client.DraftPreview(ctx, candidate.job.DraftID, nil)
 		if err != nil && ctx.Err() != nil {
-			notificationsComplete = false
+			draftNotificationsComplete = false
 			break
 		}
 		if err != nil || draft.Status != store.DraftPosted {
@@ -439,6 +437,7 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 	m.refresh.drafts.record(draftsErr)
 	if jobsErr == nil {
 		m.jobs = append([]store.Job(nil), jobs...)
+		m.jobNotificationsReady = true
 	}
 	if pullsErr == nil {
 		m.pulls = append([]store.Pull(nil), pulls...)
@@ -446,9 +445,11 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 	if draftsErr == nil {
 		m.drafts = append([]store.Draft(nil), drafts...)
 	}
-	if notificationsComplete {
-		m.notificationJobs = m.jobs
-		m.notificationsReady = true
+	if draftNotificationsComplete || (jobsFresh && !jobNotificationsReady) {
+		m.draftNotificationJobs = make(map[int64]store.Job, len(jobs))
+		for _, job := range jobs {
+			m.draftNotificationJobs[job.ID] = job
+		}
 	}
 	if fetchDetails && cfgErr == nil && m.cfgGen == cfgGen {
 		m.configSnap = cfgSnap
