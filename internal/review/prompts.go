@@ -67,7 +67,7 @@ func BuildCommon(input *source.ReviewInput, language string) CommonPrompts {
 	if !fullInL2 {
 		diffText = "The full diff is too large to show here. Your task shows the diff for your group."
 	}
-	description := "Uncommitted changes in the working tree, compared with the last commit."
+	description := "Uncommitted changes in the working tree, compared with the last commit. " + source.LiveInputNotice
 	if input.Mode == source.ModeRange || input.Mode == source.ModePR {
 		description = "Committed changes between two revisions, compared at their merge base."
 	}

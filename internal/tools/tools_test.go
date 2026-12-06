@@ -178,7 +178,7 @@ func TestDependencyFindAndGrep(t *testing.T) {
 	write("node_modules/pkg/index.js", "alpha\nbeta needle\n")
 	write("node_modules/pkg/other.txt", "needle\n")
 	env := Env{RepoDir: root, MainDir: root, Worktree: true}
-	found, err := env.findDependencyFiles("node_modules/**/*.js")
+	found, err := env.findDependencyFiles(t.Context(), "node_modules/**/*.js")
 	if err != nil || !strings.Contains(found, "node_modules/pkg/index.js") || strings.Contains(found, "other.txt") {
 		t.Fatalf("find %q %v", found, err)
 	}
@@ -186,7 +186,7 @@ func TestDependencyFindAndGrep(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	matches, err := env.grepDependencyFiles(o, nil)
+	matches, err := env.grepDependencyFiles(t.Context(), o, nil)
 	if err != nil || !strings.Contains(matches, "node_modules/pkg/index.js:2:beta needle") {
 		t.Fatalf("grep %q %v", matches, err)
 	}
@@ -197,7 +197,7 @@ func TestDependencyFindAndGrep(t *testing.T) {
 	link := filepath.Join(root, "node_modules", "outside-link")
 	if err := os.Symlink(outside, link); err == nil {
 		write("node_modules/pkg/keep.js", "")
-		found, _ := env.findDependencyFiles("node_modules/**")
+		found, _ := env.findDependencyFiles(t.Context(), "node_modules/**")
 		if strings.Contains(found, "outside-link") {
 			t.Fatalf("outside symlink was followed: %q", found)
 		}
@@ -219,7 +219,7 @@ func TestDependencySymlinkFollowed(t *testing.T) {
 		t.Skipf("cannot create symlink: %v", err)
 	}
 	env := Env{RepoDir: root, MainDir: root, Worktree: true}
-	found, err := env.findDependencyFiles("node_modules/symlink-pkg/**/*.d.ts")
+	found, err := env.findDependencyFiles(t.Context(), "node_modules/symlink-pkg/**/*.d.ts")
 	if err != nil || !strings.Contains(found, "node_modules/symlink-pkg/index.d.ts") {
 		t.Fatalf("symlink find %q %v", found, err)
 	}
@@ -264,7 +264,7 @@ func TestDependencyJunctionFollowed(t *testing.T) {
 		if err != nil {
 			t.Skipf("cannot create junction: %v: %s", err, out)
 		}
-		found, err := env.findDependencyFiles("node_modules/junction-pkg/**/*.d.ts")
+		found, err := env.findDependencyFiles(t.Context(), "node_modules/junction-pkg/**/*.d.ts")
 		if err != nil || !strings.Contains(found, "node_modules/junction-pkg/index.d.ts") {
 			t.Fatalf("junction find %q %v", found, err)
 		}
@@ -275,32 +275,49 @@ func TestDependencyJunctionFollowed(t *testing.T) {
 	}
 }
 
-func TestNestedDependencyGlobAndMainFallback(t *testing.T) {
-	main := t.TempDir()
-	repo := t.TempDir()
-	write := func(root, p, text string) {
-		full := filepath.Join(root, filepath.FromSlash(p))
-		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-			t.Fatal(err)
+func TestNestedDependencyGlobAndCommittedFallback(t *testing.T) {
+	main := initRepo(t)
+	const pkg = "packages/app/node_modules/pkg/"
+	writeFile(t, main, pkg+"index.js", "needle\n")
+	writeFile(t, main, pkg+"index.d.ts", "export {}\n")
+	writeFile(t, main, pkg+".env.js", "needle denied\n")
+	gitRun(t, main, "add", "-f", "packages")
+	blob := strings.TrimSpace(gitRun(t, main, "rev-parse", ":"+pkg+"index.js"))
+	gitRun(t, main, "update-index", "--add", "--cacheinfo", "120000,"+blob+","+pkg+"link.js")
+	gitRun(t, main, "commit", "-m", "base")
+	base := strings.TrimSpace(gitRun(t, main, "rev-parse", "HEAD"))
+	gitRun(t, main, "rm", "-rf", "packages")
+	gitRun(t, main, "commit", "-m", "remove dependency")
+	repo := filepath.Join(t.TempDir(), "review")
+	gitRun(t, main, "worktree", "add", "--detach", repo, "HEAD")
+	defer gitRun(t, main, "worktree", "remove", "--force", repo)
+	writeFile(t, main, pkg+"index.js", "needle live edit\n")
+	writeFile(t, main, pkg+"untracked.d.ts", "local only\n")
+	env := Env{RepoDir: repo, MainDir: main, Base: base}
+	for _, tc := range []struct{ tool, args, want string }{
+		{"find_files", `{"glob":"packages/app/node_modules/pkg/**/*.d.ts"}`, pkg + "index.d.ts"},
+		{"find_files", `{"glob":"packages/app/node_modules/**/*.js"}`, pkg + "index.js"},
+		{"grep", `{"pattern":"needle","glob":"packages/app/node_modules/**/*.js"}`, pkg + "index.js:1:needle"},
+		{"read_file", `{"path":"packages/app/node_modules/pkg/index.js"}`, "1  needle"},
+		{"file_stats", `{"path":"packages/app/node_modules/pkg/index.js"}`, "1 lines, 7 characters, 7 bytes"},
+	} {
+		out := callTool(t, env, tc.tool, tc.args)
+		if !strings.Contains(out, tc.want) || !strings.Contains(out, "[dependency fallback: committed base "+base+"]") {
+			t.Errorf("%s did not return labeled committed data: %q", tc.tool, out)
 		}
-		if err := os.WriteFile(full, []byte(text), 0o600); err != nil {
-			t.Fatal(err)
+		for _, forbidden := range []string{"live edit", "untracked.d.ts", ".env.js", "link.js", "needle denied"} {
+			if strings.Contains(out, forbidden) {
+				t.Errorf("%s returned %q: %q", tc.tool, forbidden, out)
+			}
 		}
 	}
-	write(main, "packages/app/node_modules/pkg/index.js", "needle\n")
-	write(main, "packages/app/node_modules/pkg/index.d.ts", "export {}\n")
-	env := Env{RepoDir: repo, MainDir: main, Worktree: false, OutputCap: 20000}
-	found, err := env.findDependencyFiles("packages/app/node_modules/pkg/**/*.d.ts")
-	if err != nil || !strings.Contains(found, "[read from the main working tree]") || !strings.Contains(found, "packages/app/node_modules/pkg/index.d.ts") {
-		t.Fatalf("nested fallback find %q %v", found, err)
+	for _, rel := range []string{pkg + "link.js", pkg + ".env.js", pkg + "untracked.d.ts"} {
+		if out, err := env.readFile(t.Context(), json.RawMessage(fmt.Sprintf(`{"path":%q}`, rel))); err == nil || out != "" {
+			t.Errorf("read_file accepted %s: %q, %v", rel, out, err)
+		}
 	}
-	o, _, err := parseGrepArgs(json.RawMessage(`{"pattern":"needle","glob":"packages/app/node_modules/**/*.js"}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	matches, err := env.grepDependencyFiles(o, nil)
-	if err != nil || !strings.Contains(matches, "packages/app/node_modules/pkg/index.js:1:needle") {
-		t.Fatalf("nested fallback grep %q %v", matches, err)
+	if out, err := env.blame(t.Context(), json.RawMessage(`{"path":"packages/app/node_modules/pkg/index.js"}`)); err == nil || !strings.Contains(err.Error(), "missing from the reviewed head") || out != "" {
+		t.Errorf("blame accepted a base-only dependency: %q, %v", out, err)
 	}
 	if dependencyGlob("packages/app/**/*.js") {
 		t.Fatal("wildcard before dependency segment must not be a dependency glob")
@@ -311,14 +328,11 @@ func TestNestedDependencyGlobAndMainFallback(t *testing.T) {
 }
 
 func TestModelFileToolsEnforceDependencyRootPolicy(t *testing.T) {
-	for _, mode := range []string{"worktree", "snapshot", "fallback"} {
+	for _, mode := range []string{"worktree", "snapshot"} {
 		t.Run(mode, func(t *testing.T) {
 			repo, main, outside := t.TempDir(), t.TempDir(), t.TempDir()
 			env := Env{RepoDir: repo, MainDir: main, Worktree: mode == "worktree"}
 			root := repo
-			if mode == "fallback" {
-				root = main
-			}
 			writeFile(t, root, "vendor/allowed/index.js", "public fixture\n")
 			writeFile(t, root, ".env-fixture/index.js", "private fixture\n")
 			writeFile(t, outside, "index.js", "external fixture\n")
@@ -359,7 +373,7 @@ func TestModelFileToolsEnforceDependencyRootPolicy(t *testing.T) {
 				if !strings.Contains(out, tc.want) || strings.Contains(out, "private fixture") || strings.Contains(out, "external fixture") || strings.Contains(out, "vendor/internal") || strings.Contains(out, "vendor/outside") || strings.Contains(out, "vendor/.env-alias") {
 					t.Errorf("%s returned unexpected output: %q", tc.tool, out)
 				}
-				if strings.Contains(out, "[read from the main working tree]") != (mode == "fallback") {
+				if strings.Contains(out, "[dependency fallback:") {
 					t.Errorf("%s did not identify the selected root: %q", tc.tool, out)
 				}
 			}

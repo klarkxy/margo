@@ -26,10 +26,13 @@ import (
 type Mode int
 
 const (
+	// ModeWorktree captures a diff but leaves head-side tools on the live working tree.
 	ModeWorktree Mode = iota
 	ModeRange
 	ModePR
 )
+
+const LiveInputNotice = "Live working tree input: edits made during review may differ from the captured diff."
 
 type IssueComment struct {
 	Author string
@@ -696,7 +699,7 @@ func untrackedFile(root *os.Root, path string) *diff.File {
 		return nil
 	}
 	if before.Size() > maxUntrackedBytes {
-		excluded.ExcludedReason = "size limit"
+		excluded.ExcludedReason = diff.ExclusionSizeLimit
 		return excluded
 	}
 	f, err := rootDir.Open(name)
@@ -713,7 +716,7 @@ func untrackedFile(root *os.Root, path string) *diff.File {
 		return nil
 	}
 	if len(data) > maxUntrackedBytes {
-		excluded.ExcludedReason = "size limit"
+		excluded.ExcludedReason = diff.ExclusionSizeLimit
 		return excluded
 	}
 	return diff.NewAddedFile(path, data)
@@ -750,9 +753,9 @@ func applyExclusions(ctx context.Context, dir string, set *diff.Set) error {
 		case lockfiles[filepath.Base(filepath.FromSlash(f.Path))]:
 			f.ExcludedReason = "lockfile"
 		case f.Added > 3000:
-			f.ExcludedReason = "size limit"
+			f.ExcludedReason = diff.ExclusionSizeLimit
 		case total+f.ChangedLines() > 20000:
-			f.ExcludedReason = "size limit"
+			f.ExcludedReason = diff.ExclusionSizeLimit
 		}
 		if f.ExcludedReason == "" {
 			total += f.ChangedLines()

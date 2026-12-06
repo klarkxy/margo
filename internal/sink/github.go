@@ -92,7 +92,7 @@ func Verdict(d store.Draft, drop map[string]bool) string {
 		return VerdictNeedsDecision
 	}
 	for _, item := range d.Excluded {
-		if item.Reason == "size limit" || item.Reason == "agent failed" {
+		if item.Reason.BlocksApproval() {
 			return VerdictNeedsDecision
 		}
 	}
