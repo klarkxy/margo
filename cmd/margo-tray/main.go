@@ -171,29 +171,37 @@ func spawnService() error {
 	return cmd.Process.Release()
 }
 
-func discoverOrStart(ctx context.Context) (*api.Client, error) {
+func discoverOrStart(ctx context.Context) (*api.Client, bool, error) {
 	client, err := api.DiscoverContext(ctx)
 	if err == nil || !errors.Is(err, api.ErrNotRunning) {
-		return client, err
+		return client, false, err
 	}
 	if err := spawnService(); err != nil {
-		return nil, err
+		return nil, true, err
 	}
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		client, err = api.DiscoverContext(ctx)
 		if err == nil {
-			return client, nil
+			return client, true, nil
 		}
 		if time.Now().After(deadline) {
-			return nil, err
+			return nil, true, err
 		}
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return nil, true, ctx.Err()
 		case <-time.After(500 * time.Millisecond):
 		}
 	}
+}
+
+func pollRefresh(ctx context.Context, refresh func(context.Context) ([]trayapp.Event, error), rediscover func(context.Context) error) []trayapp.Event {
+	events, err := refresh(ctx)
+	if err != nil && ctx.Err() == nil && rediscover(ctx) == nil {
+		events, _ = refresh(ctx)
+	}
+	return events
 }
 
 type notifyTarget struct {
@@ -321,11 +329,11 @@ func main() {
 			model.Redraw()
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
-			client, err := discoverOrStart(ctx)
+			client, attemptedStart, err := discoverOrStart(ctx)
 			if err == nil {
 				holder.set(client)
 			}
-			model.FinishServiceStart(err)
+			model.FinishServiceStart(err, attemptedStart)
 			if err == nil {
 				triggerPoll()
 			}
@@ -340,15 +348,13 @@ func main() {
 			ticker := time.NewTicker(3 * time.Second)
 			defer ticker.Stop()
 			refresh := func() {
-				ctx, cancel := context.WithTimeout(pollCtx, trayapp.RefreshTimeout)
-				defer cancel()
-				events, refreshErr := model.Refresh(ctx)
-				if refreshErr != nil && ctx.Err() == nil {
-					if client, err := api.DiscoverContext(ctx); err == nil {
+				events := pollRefresh(pollCtx, model.Refresh, func(ctx context.Context) error {
+					client, err := api.DiscoverContext(ctx)
+					if err == nil {
 						holder.set(client)
-						events, _ = model.Refresh(ctx)
 					}
-				}
+					return err
+				})
 				if pollCtx.Err() != nil {
 					return
 				}

@@ -442,6 +442,41 @@ func TestConcurrentConfigUpdatesRejectStaleRevision(t *testing.T) {
 	}
 }
 
+func TestConfigConnectionRefusedReportsServiceUnavailable(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "config load failed", http.StatusInternalServerError)
+	}))
+	t.Cleanup(server.Close)
+	client := &Client{base: server.URL, http: server.Client()}
+	if _, err := client.Config(context.Background()); err == nil || errors.Is(err, ErrNotRunning) {
+		t.Fatalf("config read error was misclassified: %v", err)
+	}
+	server.Close()
+	if _, err := client.Config(context.Background()); !errors.Is(err, ErrNotRunning) {
+		t.Fatalf("refused config connection was not classified: %v", err)
+	}
+}
+
+func TestConfigLoadErrorIncludesPath(t *testing.T) {
+	dir := t.TempDir()
+	t.Cleanup(store.SetConfigDirForTest(dir))
+	path := filepath.Join(dir, "config.json")
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f := newAPIFixture(t)
+	client, err := DiscoverIn(f.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	snap, err := client.Config(context.Background())
+	var apiErr *Error
+	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusInternalServerError || snap.Path != path {
+		t.Fatalf("config load: path=%q err=%v, want %q and HTTP 500", snap.Path, err, path)
+	}
+}
+
 func TestConfigAndMetricsEndpoints(t *testing.T) {
 	cleanupCfg := store.SetConfigDirForTest(t.TempDir())
 	t.Cleanup(cleanupCfg)

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"sort"
 	"strconv"
 	"strings"
@@ -142,7 +144,7 @@ type panelFreshness struct {
 	err         error
 }
 
-const RefreshTimeout = 3 * time.Second
+const refreshTimeout = 3 * time.Second
 
 func refreshRead[T any](ctx context.Context, read func(context.Context) (T, error)) (T, error) {
 	if err := ctx.Err(); err != nil {
@@ -168,6 +170,7 @@ func (p panelFreshness) withConnectionError(err error) panelFreshness {
 
 type refreshState struct {
 	jobs, pulls, drafts, metrics panelFreshness
+	config                       panelFreshness
 	starting, startFailed        bool
 	startDiscovered              bool
 }
@@ -204,7 +207,7 @@ type Model struct {
 	drafts         []store.Draft
 	configSnap     api.ConfigSnapshot
 	configReady    bool
-	configErr      error
+	configRepair   bool
 	cfgGen         uint64
 	cfgSaveSeq     uint64
 	cfgFormGen     uint64
@@ -219,6 +222,8 @@ type Model struct {
 	actionErr      error
 	online         bool
 	windowVisible  bool
+
+	configConnectionErr error
 
 	refresh               refreshState
 	notified              map[notifyKey]bool
@@ -314,16 +319,19 @@ func countPostable(findings []finding.Finding) int {
 func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 	m.refreshMu.Lock()
 	defer m.refreshMu.Unlock()
-	ctx, cancel := context.WithTimeout(ctx, RefreshTimeout)
-	defer cancel()
-	status, err := refreshRead(ctx, m.client.Status)
+	statusCtx, cancelStatus := context.WithTimeout(ctx, refreshTimeout)
+	status, err := refreshRead(statusCtx, m.client.Status)
+	cancelStatus()
 	if err != nil {
 		m.setOffline(err)
 		return nil, err
 	}
+	ctx, cancel := context.WithTimeout(ctx, refreshTimeout)
+	defer cancel()
 	m.mu.Lock()
 	cfgGen := m.cfgGen
 	fetchDetails := m.windowVisible || !m.configReady
+	fetchConfig := fetchDetails || m.configConnectionErr != nil
 	m.mu.Unlock()
 	var jobs []store.Job
 	var pulls []store.Pull
@@ -341,10 +349,12 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 	reads.Go(func() {
 		drafts, draftsErr = refreshRead(ctx, m.client.Drafts)
 	})
-	if fetchDetails {
+	if fetchConfig {
 		reads.Go(func() {
 			cfgSnap, cfgErr = refreshRead(ctx, m.client.Config)
 		})
+	}
+	if fetchDetails {
 		reads.Go(func() {
 			metrics, metricsErr = refreshRead(ctx, m.client.Metrics)
 		})
@@ -412,7 +422,7 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 				if draft, ok := openDrafts[job.DraftID]; ok && !notified[draftKey] {
 					events = append(events, EventDraftReady{Repo: job.Repo, Number: job.Number, DraftID: job.DraftID, Findings: countPostable(draft.Findings), JobID: job.ID})
 					markKeys = append(markKeys, draftKey)
-				} else if !ok && !notified[postedKey] {
+				} else if !ok && !notified[draftKey] && !notified[postedKey] {
 					postedCandidates = append(postedCandidates, postedCandidate{job: job, key: postedKey})
 				}
 			}
@@ -464,15 +474,8 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 			m.draftNotificationJobs[job.ID] = job
 		}
 	}
-	if fetchDetails && m.cfgGen == cfgGen {
-		m.configErr = cfgErr
-		if cfgErr == nil || cfgSnap.Revision != "" {
-			m.configSnap = cfgSnap
-			m.configReady = true
-			if !m.pendingForce {
-				m.pendingCfg = &pendingConfig{ConfigSnapshot: cfgSnap, recovery: cfgErr != nil}
-			}
-		}
+	if fetchConfig && m.cfgGen == cfgGen {
+		m.applyConfigReadLocked(cfgSnap, cfgErr, false)
 	}
 	if fetchDetails {
 		m.refresh.metrics.record(metricsErr)
@@ -501,7 +504,7 @@ func (m *Model) BeginServiceStart() bool {
 	return true
 }
 
-func (m *Model) FinishServiceStart(err error) {
+func (m *Model) FinishServiceStart(err error, attemptedStart bool) {
 	m.refreshMu.Lock()
 	defer m.refreshMu.Unlock()
 	m.mu.Lock()
@@ -511,14 +514,19 @@ func (m *Model) FinishServiceStart(err error) {
 		return
 	}
 	m.refresh.starting = false
-	m.refresh.startFailed = err != nil && !m.online
+	m.refresh.startFailed = err != nil && !m.online && attemptedStart
+	if err != nil && !m.online && !attemptedStart {
+		m.lastErr = err
+	}
 }
 
 func (m *Model) setOffline(err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.online = false
-	m.lastErr = err
+	if !errors.Is(err, api.ErrNotRunning) || m.lastErr == nil {
+		m.lastErr = err
+	}
 	if m.refresh.startDiscovered {
 		m.refresh.starting = false
 		m.refresh.startDiscovered = false
@@ -539,6 +547,7 @@ func (m *Model) refreshSnapshot() (api.Status, []store.Job, []store.Pull, []stor
 	refresh.pulls = refresh.pulls.withConnectionError(m.lastErr)
 	refresh.drafts = refresh.drafts.withConnectionError(m.lastErr)
 	refresh.metrics = refresh.metrics.withConnectionError(m.lastErr)
+	refresh.config.err = m.configLoadErrorLocked()
 	return m.status, append([]store.Job(nil), m.jobs...), append([]store.Pull(nil), m.pulls...), append([]store.Draft(nil), m.drafts...), m.lastErr, m.online, refresh
 }
 
@@ -595,7 +604,8 @@ func (m *Model) Tooltip() string {
 		}
 	}
 	tip := fmt.Sprintf(m.Text("tipCounts"), running, queued, pending, errorsCount)
-	if refresh.jobs.err != nil || refresh.pulls.err != nil || refresh.drafts.err != nil || (m.WindowVisible() && refresh.metrics.err != nil) {
+	if refresh.jobs.err != nil || refresh.pulls.err != nil || refresh.drafts.err != nil || refresh.config.err != nil ||
+		(m.WindowVisible() && refresh.metrics.err != nil) {
 		tip += "\n" + m.Text("refreshDegraded")
 	}
 	return tip
@@ -1183,7 +1193,29 @@ func (m *Model) ConfigAndMetrics() (api.ConfigSnapshot, api.Metrics) {
 func (m *Model) configLoadError() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.configErr
+	return m.refresh.config.err
+}
+
+func (m *Model) configLoadState() (panelFreshness, string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	freshness := m.refresh.config
+	freshness.err = m.configLoadErrorLocked()
+	return freshness, m.configSnap.Path
+}
+
+func (m *Model) configLoadErrorLocked() error {
+	return m.refresh.config.withConnectionError(m.configConnectionErr).withConnectionError(m.lastErr).err
+}
+
+func (m *Model) canRepairConfigLocked(revision string) bool {
+	return m.configRepair && m.lastErr == nil && m.configConnectionErr == nil && revision == m.configSnap.Revision
+}
+
+func (m *Model) canRepairConfigForm() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.cfgRecovery && m.canRepairConfigLocked(m.cfgRevision)
 }
 
 func (m *Model) ActivePage() int {
@@ -1318,8 +1350,13 @@ func (m *Model) saveConfig(ctx context.Context, cfg store.Config, revision strin
 	if m.cfgSaveTip != "" && m.cfgSaveFormGen == formGen {
 		expected = m.cfgSaveTip
 	}
+	m.actionErr = nil
+	loadErr := m.configLoadErrorLocked()
+	repair := m.canRepairConfigLocked(expected)
 	m.mu.Unlock()
-	m.beginAction()
+	if loadErr != nil && !repair {
+		return m.record(loadErr)
+	}
 	snap, err := m.client.SaveConfig(ctx, cfg, expected)
 	if err != nil {
 		return m.record(err)
@@ -1328,7 +1365,9 @@ func (m *Model) saveConfig(ctx context.Context, cfg store.Config, revision strin
 	m.cfgGen++
 	m.configSnap = snap
 	m.configReady = true
-	m.configErr = nil
+	m.configRepair = false
+	m.configConnectionErr = nil
+	m.refresh.config.record(nil)
 	m.cfgSaveFormGen = formGen
 	m.cfgSaveTip = snap.Revision
 	if seq == m.cfgSaveSeq && formGen == m.cfgFormGen {
@@ -1348,21 +1387,49 @@ func (m *Model) ReloadConfig(ctx context.Context) error {
 	snap, err := m.client.Config(ctx)
 	m.mu.Lock()
 	m.cfgGen++
-	m.configErr = err
+	m.applyConfigReadLocked(snap, err, true)
 	if err != nil && snap.Revision == "" {
 		m.mu.Unlock()
 		return m.record(err)
 	}
 	m.cfgSaveSeq++
 	m.cfgSaveTip = ""
-	m.configSnap = snap
-	m.configReady = true
-	m.pendingCfg = &pendingConfig{ConfigSnapshot: snap, recovery: err != nil}
-	m.pendingForce = true
-	m.pendingSave = false
 	m.cfgSavedKey = ""
 	m.mu.Unlock()
 	return m.record(err)
+}
+
+func isConfigConnectionError(err error) bool {
+	var netErr net.Error
+	return errors.Is(err, api.ErrNotRunning) || errors.Is(err, context.Canceled) ||
+		errors.As(err, &netErr) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+}
+
+func (m *Model) applyConfigReadLocked(snap api.ConfigSnapshot, err error, force bool) {
+	if isConfigConnectionError(err) {
+		m.configConnectionErr = err
+		return
+	}
+	repair := err != nil && snap.Revision != ""
+	force = force || err == nil && !m.configRepair && m.refresh.config.err != nil
+	m.configRepair = repair
+	m.configConnectionErr = nil
+	m.refresh.config.record(err)
+	if err != nil && snap.Revision == "" {
+		if snap.Path != "" {
+			m.configSnap.Path = snap.Path
+		}
+		return
+	}
+	m.configSnap = snap
+	m.configReady = true
+	if force || !m.pendingForce {
+		m.pendingCfg = &pendingConfig{ConfigSnapshot: snap, recovery: err != nil}
+	}
+	if force {
+		m.pendingForce = true
+		m.pendingSave = false
+	}
 }
 
 func isPositiveDigits(s string) bool {

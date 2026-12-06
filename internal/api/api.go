@@ -91,16 +91,20 @@ func checkETagMatch(w http.ResponseWriter, r *http.Request, etag string) bool {
 }
 
 func writeError(w http.ResponseWriter, err error) {
-	status := 500
+	writeJSON(w, errorStatus(err), map[string]string{"error": err.Error()})
+}
+
+func errorStatus(err error) int {
 	switch {
 	case errors.Is(err, runner.ErrUsage) || errors.Is(err, store.ErrInvalidDraftID) || errors.Is(err, store.ErrInvalidConfig):
-		status = 400
+		return http.StatusBadRequest
 	case errors.Is(err, store.ErrDraftNotFound) || errors.Is(err, store.ErrJobNotFound):
-		status = 404
+		return http.StatusNotFound
 	case errors.Is(err, runner.ErrRefused) || errors.Is(err, store.ErrDraftBusy) || errors.Is(err, store.ErrDraftNotOpen) || errors.Is(err, store.ErrDraftPosted) || errors.Is(err, store.ErrJobNotRetryable) || errors.Is(err, store.ErrJobNotDiscardable) || errors.Is(err, store.ErrConfigConflict):
-		status = 409
+		return http.StatusConflict
+	default:
+		return http.StatusInternalServerError
 	}
-	writeJSON(w, status, map[string]string{"error": err.Error()})
 }
 
 func decode(w http.ResponseWriter, r *http.Request, out any) bool {
@@ -458,7 +462,8 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 			return
 		}
 		if err != nil {
-			writeError(w, err)
+			path, _ := store.ConfigPath()
+			writeJSON(w, errorStatus(err), map[string]string{"error": err.Error(), "path": path})
 			return
 		}
 		writeJSON(w, 200, snapshot(config, revision))
@@ -640,9 +645,10 @@ func ListenIn(ctx context.Context, handler *Handler, addr, stateDir string) (str
 }
 
 type Error struct {
-	Status  int
-	Message string
-	config  *ConfigSnapshot
+	Status     int
+	Message    string
+	configPath string
+	config     *ConfigSnapshot
 }
 
 func (e *Error) Error() string { return e.Message }
@@ -759,12 +765,13 @@ func (c *Client) doRaw(ctx context.Context, method, path string, body any, prevE
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		var failure struct {
 			Error string `json:"error"`
+			Path  string `json:"path"`
 		}
 		_ = json.Unmarshal(data, &failure)
 		if failure.Error == "" {
 			failure.Error = http.StatusText(resp.StatusCode)
 		}
-		apiErr := &Error{Status: resp.StatusCode, Message: failure.Error}
+		apiErr := &Error{Status: resp.StatusCode, Message: failure.Error, configPath: failure.Path}
 		if method == http.MethodGet && path == "/api/config" && resp.StatusCode == http.StatusBadRequest {
 			var snap ConfigSnapshot
 			if json.Unmarshal(data, &snap) == nil && snap.Revision != "" {
@@ -1021,9 +1028,16 @@ type Metrics struct {
 func (c *Client) Config(ctx context.Context) (ConfigSnapshot, error) {
 	var out ConfigSnapshot
 	err := c.do(ctx, "GET", "/api/config", nil, &out)
+	if isConnectionRefused(err) {
+		return out, fmt.Errorf("%w: %w", ErrNotRunning, err)
+	}
 	var apiErr *Error
-	if errors.As(err, &apiErr) && apiErr.config != nil {
-		out = *apiErr.config
+	if errors.As(err, &apiErr) {
+		if apiErr.config != nil {
+			out = *apiErr.config
+		} else {
+			out.Path = apiErr.configPath
+		}
 	}
 	return out, err
 }

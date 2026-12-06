@@ -5,9 +5,12 @@ import (
 	"context"
 	"errors"
 	"image/png"
+	"io"
+	"net"
 	"net/http"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -27,6 +30,7 @@ type fakeClient struct {
 	metrics      api.Metrics
 	cfg          store.Config
 	hasCfg       bool
+	cfgErr       error
 	statusErr    error
 	jobsErr      error
 	pullsErr     error
@@ -78,6 +82,9 @@ func (f *fakeClient) DiscardDraft(context.Context, string) error { return nil }
 func (f *fakeClient) Pause(context.Context) error                { return nil }
 func (f *fakeClient) Resume(context.Context) error               { return nil }
 func (f *fakeClient) Config(context.Context) (api.ConfigSnapshot, error) {
+	if f.cfgErr != nil {
+		return api.ConfigSnapshot{Path: "/tmp/margo/config.json"}, f.cfgErr
+	}
 	if f.hasCfg {
 		return api.ConfigSnapshot{Config: f.cfg, Path: "/tmp/margo/config.json", Revision: "current"}, nil
 	}
@@ -128,7 +135,7 @@ func TestRefreshDeadlineDoesNotStarveHealthyPanels(t *testing.T) {
 	f.stallJobs = true
 	f.pulls = []store.Pull{{Number: 3}}
 	f.drafts = []store.Draft{{ID: "updated"}}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*RefreshTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*refreshTimeout)
 	defer cancel()
 	if _, err := m.Refresh(ctx); err != nil || ctx.Err() != nil {
 		t.Fatalf("refresh used more than its own budget: err=%v caller=%v", err, ctx.Err())
@@ -150,6 +157,33 @@ func TestRefreshDeadlineDoesNotStarveHealthyPanels(t *testing.T) {
 	f.stallJobs = false
 	if _, err := m.Refresh(context.Background()); err != nil || strings.Contains(m.Tooltip(), m.Text("refreshDegraded")) {
 		t.Fatalf("next refresh did not recover: %v, %q", err, m.Tooltip())
+	}
+}
+
+type timedStatusClient struct {
+	*fakeClient
+	statusDeadline time.Time
+	jobsDeadline   time.Time
+}
+
+func (c *timedStatusClient) Status(ctx context.Context) (api.Status, error) {
+	c.statusDeadline, _ = ctx.Deadline()
+	time.Sleep(20 * time.Millisecond)
+	return c.fakeClient.Status(ctx)
+}
+
+func (c *timedStatusClient) Jobs(ctx context.Context) ([]store.Job, error) {
+	c.jobsDeadline, _ = ctx.Deadline()
+	return c.fakeClient.Jobs(ctx)
+}
+
+func TestRefreshGivesPanelsTheirOwnBudgetAfterStatus(t *testing.T) {
+	f := &timedStatusClient{fakeClient: &fakeClient{}}
+	if _, err := NewModel(f).Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if f.statusDeadline.IsZero() || f.jobsDeadline.Sub(f.statusDeadline) < 20*time.Millisecond {
+		t.Fatalf("jobs inherited the probe deadline: status=%v jobs=%v", f.statusDeadline, f.jobsDeadline)
 	}
 }
 
@@ -228,6 +262,124 @@ func TestRefreshAdoptsConfigRepairSnapshot(t *testing.T) {
 	}
 }
 
+func TestBackgroundConfigRepairPreservesDirtyFormUntilReload(t *testing.T) {
+	ctx := context.Background()
+	cfg := store.DefaultConfig()
+	cfg.Repos = []store.RepoConfig{{Name: "acme/widget"}}
+	f := &configReadClient{snapshot: api.ConfigSnapshot{Config: cfg, Revision: "original"}}
+	m := NewModel(f)
+	m.SetWindowVisible(true)
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	m.syncConfigFormUI()
+	formGen := m.cfgFormGen
+	m.cfgForm.Repos[0].Watch = true
+	m.editingRepoPaths["acme/widget"] = true
+	m.cfgForm.Repos[0].Path = "/unsaved"
+	m.cfgDirty = true
+
+	f.snapshot.Revision = "corrupt"
+	f.err = &api.Error{Status: http.StatusBadRequest, Message: "invalid idle_timeout"}
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	m.syncConfigFormUI()
+	if !m.cfgDirty || m.cfgForm.Repos[0].Path != "/unsaved" || m.cfgRevision != "original" || m.cfgFormGen != formGen {
+		t.Fatalf("background repair replaced dirty form: dirty=%v path=%q revision=%q generation=%d", m.cfgDirty, m.cfgForm.Repos[0].Path, m.cfgRevision, m.cfgFormGen)
+	}
+	if m.configLoadError() != f.err || m.canRepairConfigForm() {
+		t.Fatal("config error should be visible and the old form must not be treated as a repair form")
+	}
+
+	if err := m.ReloadConfig(ctx); !errors.Is(err, f.err) {
+		t.Fatalf("reload: got %v, want %v", err, f.err)
+	}
+	m.syncConfigFormUI()
+	if m.cfgDirty || m.cfgForm.Repos[0].Path != "" || m.cfgRevision != "corrupt" || !m.canRepairConfigForm() {
+		t.Fatal("explicit reload did not install the repair form")
+	}
+}
+
+func TestConfigPagesKeepDirtyFieldsVisibleDuringReadFailures(t *testing.T) {
+	ctx := context.Background()
+	cfg := store.DefaultConfig()
+	cfg.Repos = []store.RepoConfig{{Name: "acme/widget"}}
+	f := &configReadClient{
+		fakeClient: fakeClient{status: api.Status{Language: "en"}},
+		snapshot:   api.ConfigSnapshot{Config: cfg, Revision: "original"},
+	}
+	m := NewModel(f)
+	m.SetWindowVisible(true)
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	m.syncConfigFormUI()
+	m.customModelOpen = true
+	m.cfgForm.Model = "unsaved-model"
+	m.cfgForm.Repos[0].Watch = true
+	m.editingRepoPaths["acme/widget"] = true
+	m.cfgForm.Repos[0].Path = "/unsaved"
+	m.cfgDirty = true
+
+	for _, tc := range []struct {
+		name      string
+		statusErr error
+		configErr error
+		revision  string
+	}{
+		{name: "offline", statusErr: api.ErrNotRunning},
+		{name: "config timeout", configErr: context.DeadlineExceeded},
+		{name: "repair snapshot", configErr: &api.Error{Status: http.StatusBadRequest, Message: "invalid idle_timeout"}, revision: "corrupt"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f.statusErr, f.err, f.snapshot.Revision = tc.statusErr, tc.configErr, tc.revision
+			if _, err := m.Refresh(ctx); !errors.Is(err, tc.statusErr) {
+				t.Fatalf("refresh: got %v, want %v", err, tc.statusErr)
+			}
+			for _, page := range []struct {
+				id    int
+				value string
+			}{{PageConfig, "unsaved-model"}, {PageRepos, "/unsaved"}} {
+				m.SetActivePage(page.id)
+				view := ui.NewTester(m.View, 1360, 1300)
+				found := false
+				for _, field := range view.AccessAll() {
+					if field.Role == ui.RoleTextField && field.Value == page.value && field.Disabled {
+						found = true
+						break
+					}
+				}
+				_, discard := view.Find(m.Text("cfgDiscardReload"))
+				_, reload := view.Find(m.Text("cfgReload"))
+				_, save := view.Find(m.Text("cfgSave"))
+				if !found || !discard || reload || save {
+					t.Errorf("page %d: read-only edited field=%v discard and reload=%v plain reload=%v save=%v", page.id, found, discard, reload, save)
+				}
+			}
+		})
+	}
+}
+
+func TestFirstConfigRepairShowsReadErrorNotUnavailable(t *testing.T) {
+	f := &configReadClient{
+		fakeClient: fakeClient{status: api.Status{Language: "en"}},
+		snapshot:   api.ConfigSnapshot{Config: store.DefaultConfig(), Revision: "corrupt"},
+		err:        &api.Error{Status: http.StatusBadRequest, Message: "invalid idle_timeout"},
+	}
+	m := NewModel(f)
+	m.SetActivePage(PageConfig)
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	view := ui.NewTester(m.View, 1180, 760)
+	_, warning := view.Find("Config read failed: invalid idle_timeout")
+	_, save := view.Find(m.Text("cfgSave"))
+	if !warning || !save || view.HasText("Config unavailable") {
+		t.Fatalf("first repair: read error=%v save=%v unavailable=%v", warning, save, view.HasText("Config unavailable"))
+	}
+}
+
 func TestConfigRepairSnapshotRequiresExplicitSave(t *testing.T) {
 	ctx := context.Background()
 	cfg := store.DefaultConfig()
@@ -243,6 +395,9 @@ func TestConfigRepairSnapshotRequiresExplicitSave(t *testing.T) {
 	}
 	if ready, _ := m.syncConfigFormUI(); !ready {
 		t.Fatal("recovery snapshot was not available for editing")
+	}
+	if !m.canRepairConfigForm() {
+		t.Fatal("current repair form should be editable despite the read error")
 	}
 	m.cfgForm.Repos[0].Watch = false
 	m.autoSaveForm()
@@ -374,7 +529,7 @@ func TestServiceStartupAndReachability(t *testing.T) {
 	if !hideStartupProbeErrors(label()) || m.tickerError(label(), f.statusErr) != "" {
 		t.Fatal("startup view exposes the raw probe error")
 	}
-	m.FinishServiceStart(errors.New("secret startup error detail"))
+	m.FinishServiceStart(errors.New("secret startup error detail"), true)
 	if label() != "serviceStartFailed" || !strings.Contains(m.Tooltip(), "state/serve.log") ||
 		strings.Contains(m.Tooltip(), "secret") || !hideStartupProbeErrors(label()) || m.tickerError(label(), f.statusErr) != m.Text("serviceStartHelp") {
 		t.Fatalf("startup failure: status=%q tooltip=%q", label(), m.Tooltip())
@@ -383,7 +538,7 @@ func TestServiceStartupAndReachability(t *testing.T) {
 	if !m.BeginServiceStart() {
 		t.Fatal("cannot retry startup")
 	}
-	m.FinishServiceStart(nil)
+	m.FinishServiceStart(nil, true)
 	if label() != "serviceStarting" || m.BeginServiceStart() {
 		t.Fatalf("startup exited early after discovery: status=%q", label())
 	}
@@ -420,6 +575,36 @@ func TestRefreshDefersDraftNotificationsUntilDraftsRecover(t *testing.T) {
 	}
 	if event, ok := events[0].(EventDraftReady); !ok || event.DraftID != "draft" {
 		t.Fatalf("unexpected notification: %#v", events[0])
+	}
+}
+
+func TestInitialDiscoveryErrorRemainsVisibleUntilRecovery(t *testing.T) {
+	f := &fakeClient{statusErr: api.ErrNotRunning}
+	m := NewModel(f)
+	if !m.BeginServiceStart() {
+		t.Fatal("could not begin first discovery")
+	}
+	discoveryErr := errors.New("invalid margo service discovery file")
+	m.FinishServiceStart(discoveryErr, false)
+	if _, err := m.Refresh(context.Background()); !errors.Is(err, api.ErrNotRunning) {
+		t.Fatalf("expected unset client status failure: %v", err)
+	}
+	_, _, _, _, lastErr, online, state := m.refreshSnapshot()
+	label := state.offlineLabel(lastErr)
+	if online || label != "serviceOffline" || m.tickerError(label, lastErr) != discoveryErr.Error() {
+		t.Fatalf("discovery cause hidden: online=%v label=%q error=%v", online, label, lastErr)
+	}
+	if !m.BeginServiceStart() {
+		t.Fatal("could not retry discovery after failure")
+	}
+	m.FinishServiceStart(nil, false)
+	f.statusErr = nil
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, _, lastErr, online, _ = m.refreshSnapshot()
+	if !online || lastErr != nil {
+		t.Fatalf("successful rediscovery did not clear the diagnostic: online=%v error=%v", online, lastErr)
 	}
 }
 
@@ -593,6 +778,52 @@ func TestPostedDraftClearsActiveAutoPostFailure(t *testing.T) {
 	item := groups[0].Items[0]
 	if item.Badge == BadgeError || matchesTab(item, 3) || len(item.Jobs) != 1 || item.Jobs[0].JobPublication.PublishError != job.PublishError {
 		t.Fatalf("expected a historical publication failure only: %+v", item)
+	}
+}
+
+type interruptedPreviewClient struct {
+	*fakeClient
+	cancel context.CancelFunc
+}
+
+func (f *interruptedPreviewClient) DraftPreview(ctx context.Context, id string, drop []string) (store.Draft, string, error) {
+	if id == "blocked" && f.cancel != nil {
+		f.cancel()
+		return store.Draft{}, "", ctx.Err()
+	}
+	return f.fakeClient.DraftPreview(ctx, id, drop)
+}
+
+func TestRefreshInterruptedPreviewDoesNotRepeatDraftNotification(t *testing.T) {
+	f := &interruptedPreviewClient{fakeClient: &fakeClient{jobs: []store.Job{
+		{ID: 1, Status: store.JobStatusRunning, DraftID: "ready"},
+		{ID: 2, Status: store.JobStatusRunning, DraftID: "blocked"},
+	}}}
+	m := NewModel(f)
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	f.jobs[0].Status, f.jobs[1].Status = store.JobStatusDone, store.JobStatusDone
+	f.drafts = []store.Draft{{ID: "ready", Status: store.DraftOpen}, {ID: "blocked", Status: store.DraftPosted}}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f.cancel = cancel
+	events, err := m.Refresh(ctx)
+	if err != nil || len(events) != 1 || ctx.Err() == nil {
+		t.Fatalf("first refresh: events=%v err=%v context=%v", events, err, ctx.Err())
+	}
+	if event, ok := events[0].(EventDraftReady); !ok || event.JobID != 1 {
+		t.Fatalf("first event: %#v", events[0])
+	}
+
+	f.cancel = nil
+	f.drafts[0].Status = store.DraftPosted
+	events, err = m.Refresh(context.Background())
+	if err != nil || len(events) != 1 {
+		t.Fatalf("only the interrupted candidate should notify: events=%v err=%v", events, err)
+	}
+	if event, ok := events[0].(EventDraftPosted); !ok || event.JobID != 2 {
+		t.Fatalf("retried event: %#v", events[0])
 	}
 }
 
@@ -828,6 +1059,255 @@ func TestJobPublicationNoneOnlyShownForCompletedWatchJobs(t *testing.T) {
 		if got := showNoAutoPost(store.Job{Kind: tc.kind, Status: tc.status}); got != tc.want {
 			t.Errorf("%s %s: showNoAutoPost=%v, want %v", tc.kind, tc.status, got, tc.want)
 		}
+	}
+}
+
+func TestHiddenRefreshClearsOnlyConfigConnectionError(t *testing.T) {
+	cfgErr := errors.New("invalid config JSON")
+	for _, tc := range []struct {
+		name    string
+		readErr error
+	}{
+		{"connection error only", nil},
+		{"earlier config read error", cfgErr},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			client := &countingClient{fakeClient: &fakeClient{}}
+			m := NewModel(client)
+			if _, err := m.Refresh(ctx); err != nil {
+				t.Fatal(err)
+			}
+			initial, _ := m.configLoadState()
+			if tc.readErr != nil {
+				client.cfgErr = tc.readErr
+				m.SetWindowVisible(true)
+				if _, err := m.Refresh(ctx); err != nil {
+					t.Fatal(err)
+				}
+				m.SetWindowVisible(false)
+			}
+			calls := client.configCalls.Load()
+			client.statusErr = api.ErrNotRunning
+			if _, err := m.Refresh(ctx); !errors.Is(err, api.ErrNotRunning) {
+				t.Fatalf("status failure: %v", err)
+			}
+			if offline, _ := m.configLoadState(); offline.err != api.ErrNotRunning {
+				t.Fatalf("offline config warning: %v", offline.err)
+			}
+			client.statusErr = nil
+			if _, err := m.Refresh(ctx); err != nil {
+				t.Fatal(err)
+			}
+			got, _ := m.configLoadState()
+			if client.configCalls.Load() != calls || got.err != tc.readErr || got.lastSuccess != initial.lastSuccess {
+				t.Fatalf("hidden recovery: reads=%d, want %d; error=%v, want %v; last success=%v, want %v",
+					client.configCalls.Load(), calls, got.err, tc.readErr, got.lastSuccess, initial.lastSuccess)
+			}
+		})
+	}
+}
+
+func TestHiddenRefreshRetriesConfigAfterConnectionFailure(t *testing.T) {
+	for _, manual := range []bool{false, true} {
+		name := "poll"
+		if manual {
+			name = "manual reload"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			f := &countingClient{fakeClient: &fakeClient{status: api.Status{Language: "en"}}}
+			m := NewModel(f)
+			m.SetWindowVisible(true)
+			if _, err := m.Refresh(ctx); err != nil {
+				t.Fatal(err)
+			}
+			readErr := errors.New("invalid config")
+			f.cfgErr = readErr
+			if _, err := m.Refresh(ctx); err != nil {
+				t.Fatal(err)
+			}
+			previous, _ := m.configLoadState()
+			f.cfgErr = api.ErrNotRunning
+			if manual {
+				if err := m.ReloadConfig(ctx); !errors.Is(err, api.ErrNotRunning) || m.ActionError() != err {
+					t.Fatalf("reload did not report connection failure: %v; action=%v", err, m.ActionError())
+				}
+			} else if _, err := m.Refresh(ctx); err != nil {
+				t.Fatal(err)
+			}
+			_, _, _, _, _, _, refresh := m.refreshSnapshot()
+			if got, _ := m.configLoadState(); got.err != api.ErrNotRunning || got.lastSuccess != previous.lastSuccess ||
+				m.refresh.config.err != readErr || refresh.config.err != api.ErrNotRunning {
+				t.Fatalf("connection failure replaced config read state: effective=%+v read=%v", got, m.refresh.config.err)
+			}
+			m.SetWindowVisible(false)
+			configCalls, metricsCalls := f.configCalls.Load(), f.metricsCalls.Load()
+			f.cfgErr = nil
+			if _, err := m.Refresh(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if got, _ := m.configLoadState(); got.err != nil || f.configCalls.Load() != configCalls+1 || f.metricsCalls.Load() != metricsCalls {
+				t.Fatalf("hidden recovery: freshness=%+v config=%d metrics=%d", got, f.configCalls.Load(), f.metricsCalls.Load())
+			}
+		})
+	}
+}
+
+func TestConfigReconnectPreservesUnsavedEdits(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"refused", api.ErrNotRunning},
+		{"deadline", context.DeadlineExceeded},
+		{"reset", &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}},
+		{"truncated response", io.ErrUnexpectedEOF},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testConfigReconnectPreservesUnsavedEdits(t, tc.err)
+		})
+	}
+}
+
+func testConfigReconnectPreservesUnsavedEdits(t *testing.T, connErr error) {
+	t.Helper()
+	ctx := context.Background()
+	f := &fakeClient{hasCfg: true, cfg: store.DefaultConfig()}
+	f.cfg.Model = "original"
+	m := NewModel(f)
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	m.syncConfigFormUI()
+	m.cfgForm.Model = "unsaved"
+	m.cfgDirty = true
+	m.SetWindowVisible(true)
+	f.cfgErr = connErr
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if freshness, _ := m.configLoadState(); !errors.Is(freshness.err, connErr) {
+		t.Fatalf("config connection error was not recorded: %+v", freshness)
+	}
+	m.syncConfigFormUI()
+	m.SetWindowVisible(false)
+	f.cfgErr = nil
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if freshness, _ := m.configLoadState(); freshness.err != nil {
+		t.Fatalf("config error after reconnect: %v", freshness.err)
+	}
+	m.syncConfigFormUI()
+	if !m.cfgDirty || m.cfgForm.Model != "unsaved" || m.cfgBase.Model != "original" {
+		t.Fatalf("reconnect discarded unsaved edits: dirty=%v form=%q baseline=%q", m.cfgDirty, m.cfgForm.Model, m.cfgBase.Model)
+	}
+}
+
+func TestConfigRecoveryReplacesDirtyFormAndClearsTooltipWarning(t *testing.T) {
+	ctx := context.Background()
+	f := &fakeClient{status: api.Status{Language: "en"}, hasCfg: true, cfg: store.DefaultConfig()}
+	f.cfg.Model = "original"
+	m := NewModel(f)
+	m.SetWindowVisible(true)
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	m.syncConfigFormUI()
+	m.cfgForm.Model = "unsaved"
+	m.cfgDirty = true
+	f.cfgErr = errors.New("invalid config")
+	if _, err := m.Refresh(ctx); err != nil || !strings.Contains(m.Tooltip(), m.Text("refreshDegraded")) {
+		t.Fatalf("config failure not shown in online tooltip: err=%v tip=%q", err, m.Tooltip())
+	}
+	m.syncConfigFormUI()
+	f.cfgErr = nil
+	f.cfg.Model = "repaired"
+	if _, err := m.Refresh(ctx); err != nil || strings.Contains(m.Tooltip(), m.Text("refreshDegraded")) {
+		t.Fatalf("config recovery did not clear tooltip warning: err=%v tip=%q", err, m.Tooltip())
+	}
+	m.syncConfigFormUI()
+	if m.cfgDirty || m.cfgForm.Model != "repaired" || m.cfgBase.Model != "repaired" {
+		t.Fatalf("recovery kept stale editor state: dirty=%v form=%q baseline=%q", m.cfgDirty, m.cfgForm.Model, m.cfgBase.Model)
+	}
+}
+
+func TestConfigLoadFailureStaleSnapshotAndRecovery(t *testing.T) {
+	ctx := context.Background()
+	loadErr := errors.New("invalid config JSON")
+	cfg := store.DefaultConfig()
+	cfg.Model = "last-good"
+	f := &fakeClient{status: api.Status{Language: "en"}, cfg: cfg, hasCfg: true, cfgErr: loadErr}
+	m := NewModel(f)
+	m.SetWindowVisible(true)
+
+	freshness, path := m.configLoadState()
+	if freshness.err != nil || path != "" {
+		t.Fatalf("before load: path=%q freshness=%+v", path, freshness)
+	}
+
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, _, _, online := m.Snapshot()
+	freshness, path = m.configLoadState()
+	if ready, _ := m.syncConfigFormUI(); ready || !online || path != "/tmp/margo/config.json" || m.panelWarning("navConfig", freshness) != "Config unavailable: invalid config JSON" {
+		t.Fatalf("first failure: ready=%v online=%v path=%q freshness=%+v", ready, online, path, freshness)
+	}
+	for _, page := range []int{PageConfig, PageRepos} {
+		m.SetActivePage(page)
+		_ = ui.Render(m.View, 1180, 760, 1)
+	}
+
+	f.cfgErr = nil
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	freshness, _ = m.configLoadState()
+	lastSuccess := freshness.lastSuccess
+	if ready, _ := m.syncConfigFormUI(); !ready || freshness.err != nil || lastSuccess.IsZero() {
+		t.Fatalf("successful load: ready=%v freshness=%+v", ready, freshness)
+	}
+
+	f.cfg.Model = "repaired"
+	f.cfgErr = loadErr
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	freshness, path = m.configLoadState()
+	snap, _ := m.ConfigAndMetrics()
+	if ready, _ := m.syncConfigFormUI(); !ready || freshness.err != loadErr || freshness.lastSuccess != lastSuccess || path == "" || snap.Config.Model != "last-good" {
+		t.Fatalf("late failure: ready=%v path=%q freshness=%+v model=%q", ready, path, freshness, snap.Config.Model)
+	}
+	if got := m.panelWarning("navConfig", freshness); !strings.HasPrefix(got, "Config stale") {
+		t.Fatalf("stale warning: %q", got)
+	}
+	if err := m.prepareConfigSave(snap.Config, snap.Revision)(ctx); !errors.Is(err, loadErr) || f.cfg.Model != "repaired" {
+		t.Fatalf("stale save: error=%v persisted model=%q", err, f.cfg.Model)
+	}
+	for _, page := range []int{PageConfig, PageRepos} {
+		m.SetActivePage(page)
+		_ = ui.Render(m.View, 1180, 760, 1)
+	}
+
+	f.cfgErr = nil
+	if err := m.ReloadConfig(ctx); err != nil {
+		t.Fatal(err)
+	}
+	freshness, _ = m.configLoadState()
+	snap, _ = m.ConfigAndMetrics()
+	if m.panelWarning("navConfig", freshness) != "" || snap.Config.Model != "repaired" {
+		t.Fatalf("retry recovery: freshness=%+v model=%q", freshness, snap.Config.Model)
+	}
+
+	f.statusErr = api.ErrNotRunning
+	if _, err := m.Refresh(ctx); !errors.Is(err, api.ErrNotRunning) {
+		t.Fatalf("failed connection: %v", err)
+	}
+	freshness, path = m.configLoadState()
+	if freshness.err != api.ErrNotRunning || path == "" {
+		t.Fatalf("failed connection did not mark config stale: path=%q freshness=%+v", path, freshness)
 	}
 }
 
