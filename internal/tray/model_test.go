@@ -27,6 +27,10 @@ type fakeClient struct {
 	cfg          store.Config
 	hasCfg       bool
 	statusErr    error
+	jobsErr      error
+	pullsErr     error
+	draftsErr    error
+	metricsErr   error
 	previewDrops []string
 	previewIDs   []string
 	postDrops    []string
@@ -38,13 +42,13 @@ type fakeClient struct {
 
 func (f *fakeClient) Status(context.Context) (api.Status, error) { return f.status, f.statusErr }
 func (f *fakeClient) Jobs(context.Context) ([]store.Job, error) {
-	return append([]store.Job(nil), f.jobs...), nil
+	return append([]store.Job(nil), f.jobs...), f.jobsErr
 }
 func (f *fakeClient) Pulls(context.Context) ([]store.Pull, error) {
-	return append([]store.Pull(nil), f.pulls...), nil
+	return append([]store.Pull(nil), f.pulls...), f.pullsErr
 }
 func (f *fakeClient) Drafts(context.Context) ([]store.Draft, error) {
-	return append([]store.Draft(nil), f.drafts...), nil
+	return append([]store.Draft(nil), f.drafts...), f.draftsErr
 }
 func (f *fakeClient) DraftPreview(_ context.Context, id string, drop []string) (store.Draft, string, error) {
 	f.previewIDs = append(f.previewIDs, id)
@@ -84,7 +88,255 @@ func (f *fakeClient) SaveConfig(_ context.Context, cfg store.Config) (api.Config
 	return api.ConfigSnapshot{Config: cfg, Path: "/tmp/margo/config.json"}, nil
 }
 func (f *fakeClient) Metrics(context.Context) (api.Metrics, error) {
-	return f.metrics, nil
+	return f.metrics, f.metricsErr
+}
+
+type stalledJobsClient struct {
+	*countingClient
+	stallJobs  bool
+	pullsCalls int
+}
+
+func (c *stalledJobsClient) Jobs(ctx context.Context) ([]store.Job, error) {
+	if c.stallJobs {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return c.fakeClient.Jobs(ctx)
+}
+
+func (c *stalledJobsClient) Pulls(ctx context.Context) ([]store.Pull, error) {
+	c.pullsCalls++
+	return c.fakeClient.Pulls(ctx)
+}
+
+func TestRefreshDeadlineDoesNotStarveHealthyPanels(t *testing.T) {
+	f := &stalledJobsClient{countingClient: &countingClient{fakeClient: &fakeClient{
+		jobs:   []store.Job{{ID: 1}},
+		pulls:  []store.Pull{{Number: 2}},
+		drafts: []store.Draft{{ID: "last-good"}},
+	}}}
+	m := NewModel(f)
+	m.SetWindowVisible(true)
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	f.stallJobs = true
+	f.pulls = []store.Pull{{Number: 3}}
+	f.drafts = []store.Draft{{ID: "updated"}}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*RefreshTimeout)
+	defer cancel()
+	if _, err := m.Refresh(ctx); err != nil || ctx.Err() != nil {
+		t.Fatalf("refresh used more than its own budget: err=%v caller=%v", err, ctx.Err())
+	}
+	_, jobs, pulls, drafts, _, online, refresh := m.refreshSnapshot()
+	if !online || f.pullsCalls != 2 || f.configCalls.Load() != 2 || f.metricsCalls.Load() != 2 ||
+		len(jobs) != 1 || jobs[0].ID != 1 || len(pulls) != 1 || pulls[0].Number != 3 || len(drafts) != 1 || drafts[0].ID != "updated" {
+		t.Fatalf("healthy panels did not refresh independently: online=%v jobs=%v pulls=%v drafts=%v calls=%d/%d/%d",
+			online, jobs, pulls, drafts, f.pullsCalls, f.configCalls.Load(), f.metricsCalls.Load())
+	}
+	if !errors.Is(refresh.jobs.err, context.DeadlineExceeded) || refresh.jobs.lastSuccess.IsZero() {
+		t.Fatalf("timed-out jobs were not marked stale: %+v", refresh.jobs)
+	}
+	for _, freshness := range []panelFreshness{refresh.pulls, refresh.drafts, refresh.metrics} {
+		if freshness.err != nil || freshness.lastSuccess.IsZero() {
+			t.Fatalf("healthy panel was marked stale: %+v", freshness)
+		}
+	}
+	f.stallJobs = false
+	if _, err := m.Refresh(context.Background()); err != nil || strings.Contains(m.Tooltip(), m.Text("refreshDegraded")) {
+		t.Fatalf("next refresh did not recover: %v, %q", err, m.Tooltip())
+	}
+}
+
+func TestHiddenMetricsDoesNotKeepTooltipDegraded(t *testing.T) {
+	for _, metricsErr := range []error{nil, errors.New("metrics read failed")} {
+		ctx := context.Background()
+		f := &countingClient{fakeClient: &fakeClient{metricsErr: metricsErr}}
+		m := NewModel(f)
+		if _, err := m.Refresh(ctx); err != nil {
+			t.Fatal(err)
+		}
+		_, _, _, _, _, _, initial := m.refreshSnapshot()
+		f.statusErr = api.ErrNotRunning
+		if _, err := m.Refresh(ctx); !errors.Is(err, api.ErrNotRunning) {
+			t.Fatalf("status failure: %v", err)
+		}
+		f.statusErr = nil
+		if _, err := m.Refresh(ctx); err != nil {
+			t.Fatal(err)
+		}
+		_, _, _, _, _, _, recovered := m.refreshSnapshot()
+		if f.metricsCalls.Load() != 1 || recovered.metrics.err != metricsErr ||
+			recovered.metrics.lastSuccess != initial.metrics.lastSuccess ||
+			strings.Contains(m.Tooltip(), m.Text("refreshDegraded")) {
+			t.Fatalf("hidden recovery: calls=%d metrics=%+v tooltip=%q", f.metricsCalls.Load(), recovered.metrics, m.Tooltip())
+		}
+		m.SetWindowVisible(true)
+		if got := strings.Contains(m.Tooltip(), m.Text("refreshDegraded")); got != (metricsErr != nil) {
+			t.Fatalf("visible metrics warning: %q", m.Tooltip())
+		}
+	}
+}
+
+func TestPartialRefreshKeepsLastGoodPanels(t *testing.T) {
+	ctx := context.Background()
+	f := &fakeClient{
+		status:  api.Status{Language: "en"},
+		jobsErr: errors.New("job DB failed"),
+		pulls:   []store.Pull{{Number: 1}},
+		drafts:  []store.Draft{{ID: "first"}},
+	}
+	m := NewModel(f)
+	m.SetWindowVisible(true)
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, _, err, online, state := m.refreshSnapshot()
+	if !online || err != nil || m.panelWarning("jobs", state.jobs) != "Job queue unavailable: job DB failed" || m.panelWarning("pull requests", state.pulls) != "" {
+		t.Fatalf("initial partial refresh: online=%v err=%v freshness=%+v", online, err, state)
+	}
+
+	lastPullSuccess := state.pulls.lastSuccess
+	f.jobs, f.jobsErr = []store.Job{{ID: 2}}, nil
+	f.pulls, f.pullsErr = []store.Pull{{Number: 2}}, errors.New("pull DB failed")
+	f.drafts, f.draftsErr = []store.Draft{{ID: "second"}}, errors.New("draft read failed")
+	f.metricsErr = errors.New("metrics read failed")
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_, jobs, pulls, drafts, err, online, state := m.refreshSnapshot()
+	if !online || err != nil || len(jobs) != 1 || jobs[0].ID != 2 || len(pulls) != 1 || pulls[0].Number != 1 || len(drafts) != 1 || drafts[0].ID != "first" {
+		t.Fatalf("partial refresh did not apply panels independently: online=%v err=%v jobs=%v pulls=%v drafts=%v", online, err, jobs, pulls, drafts)
+	}
+	if state.pulls.lastSuccess != lastPullSuccess || state.drafts.err != f.draftsErr || state.metrics.err != f.metricsErr || state.jobs.err != nil {
+		t.Fatalf("wrong panel freshness: %+v", state)
+	}
+	if got := m.panelWarning("pull requests", state.pulls); !strings.Contains(got, "stale (last refreshed "+lastPullSuccess.Local().Format("2006-01-02 15:04:05")+")") || !strings.Contains(got, "pull DB failed") {
+		t.Fatalf("stale warning: %q", got)
+	}
+
+	f.pullsErr, f.draftsErr, f.metricsErr = nil, nil, nil
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_, _, pulls, drafts, _, online, state = m.refreshSnapshot()
+	if !online || len(pulls) != 1 || pulls[0].Number != 2 || len(drafts) != 1 || drafts[0].ID != "second" || state.pulls.err != nil || state.drafts.err != nil || state.metrics.err != nil {
+		t.Fatalf("recovery: online=%v freshness=%+v pulls=%v drafts=%v", online, state, pulls, drafts)
+	}
+}
+
+func TestServiceStartupAndReachability(t *testing.T) {
+	f := &fakeClient{status: api.Status{Language: "en"}, statusErr: api.ErrNotRunning}
+	m := NewModel(f)
+	label := func() string {
+		_, _, _, _, err, _, state := m.refreshSnapshot()
+		return state.offlineLabel(err)
+	}
+	if label() != "serviceNotReady" || !m.BeginServiceStart() || m.BeginServiceStart() || label() != "serviceStarting" {
+		t.Fatalf("startup did not enter starting state: %q", label())
+	}
+	_, _ = m.Refresh(context.Background())
+	if label() != "serviceStarting" {
+		t.Fatalf("probe obscured startup state: %q", label())
+	}
+	if !hideStartupProbeErrors(label()) || m.tickerError(label(), f.statusErr) != "" {
+		t.Fatal("startup view exposes the raw probe error")
+	}
+	m.FinishServiceStart(errors.New("secret startup error detail"))
+	if label() != "serviceStartFailed" || !strings.Contains(m.Tooltip(), "state/serve.log") ||
+		strings.Contains(m.Tooltip(), "secret") || !hideStartupProbeErrors(label()) || m.tickerError(label(), f.statusErr) != m.Text("serviceStartHelp") {
+		t.Fatalf("startup failure: status=%q tooltip=%q", label(), m.Tooltip())
+	}
+
+	if !m.BeginServiceStart() {
+		t.Fatal("cannot retry startup")
+	}
+	m.FinishServiceStart(nil)
+	if label() != "serviceStarting" || m.BeginServiceStart() {
+		t.Fatalf("startup exited early after discovery: status=%q", label())
+	}
+	f.statusErr = nil
+	if _, err := m.Refresh(context.Background()); err != nil || m.TrayState() == StateOffline {
+		t.Fatalf("did not recover: state=%v err=%v", m.TrayState(), err)
+	}
+	f.statusErr = context.DeadlineExceeded
+	_, _ = m.Refresh(context.Background())
+	_, _, _, _, _, online, state := m.refreshSnapshot()
+	if label() != "serviceOffline" || online || state.jobs.lastSuccess.IsZero() || state.jobs.err != context.DeadlineExceeded {
+		t.Fatalf("failed probe did not mark last good data stale: status=%q freshness=%+v", label(), state)
+	}
+}
+
+func TestRefreshDefersDraftNotificationsUntilDraftsRecover(t *testing.T) {
+	ctx := context.Background()
+	f := &fakeClient{jobs: []store.Job{{ID: 1, Status: store.JobStatusRunning}}}
+	m := NewModel(f)
+	_, _ = m.Refresh(ctx)
+
+	f.jobs[0].Status = store.JobStatusDone
+	f.jobs[0].DraftID = "draft"
+	f.draftsErr = errors.New("drafts unavailable")
+	if events, err := m.Refresh(ctx); len(events) != 0 || err != nil {
+		t.Fatalf("notified without a fresh draft list: %v, %v", events, err)
+	}
+
+	f.draftsErr = nil
+	f.drafts = []store.Draft{{ID: "draft", Status: store.DraftOpen}}
+	events, err := m.Refresh(ctx)
+	if err != nil || len(events) != 1 {
+		t.Fatalf("refresh lost draft notification: %v, %v", events, err)
+	}
+	if event, ok := events[0].(EventDraftReady); !ok || event.DraftID != "draft" {
+		t.Fatalf("unexpected notification: %#v", events[0])
+	}
+}
+
+func TestRefreshNotifiesRetriedJobErrorsEvenWhenDraftsFail(t *testing.T) {
+	ctx := context.Background()
+	f := &fakeClient{jobs: []store.Job{{ID: 1, Status: store.JobStatusRunning}}}
+	m := NewModel(f)
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for i, failure := range []string{"first failure", "retry failure"} {
+		if i == 1 {
+			f.draftsErr = errors.New("drafts unavailable")
+			f.jobs[0].Status = store.JobStatusRunning
+			if events, err := m.Refresh(ctx); err != nil || len(events) != 0 {
+				t.Fatalf("retry running: events=%v err=%v", events, err)
+			}
+		}
+		f.jobs[0].Status = store.JobStatusError
+		f.jobs[0].Error = failure
+		events, err := m.Refresh(ctx)
+		if err != nil || len(events) != 1 {
+			t.Fatalf("%s: events=%v err=%v", failure, events, err)
+		}
+		if event, ok := events[0].(EventJobError); !ok || event.JobID != 1 || event.Error != failure {
+			t.Fatalf("unexpected job notification: %#v", events[0])
+		}
+	}
+	f.draftsErr = nil
+	if events, err := m.Refresh(ctx); err != nil || len(events) != 0 {
+		t.Fatalf("draft recovery repeated job error: events=%v err=%v", events, err)
+	}
+}
+
+func TestRefreshWarningsAreOnlyShownOnline(t *testing.T) {
+	f := &fakeClient{jobsErr: errors.New("jobs unavailable")}
+	m := NewModel(f)
+	_, _ = m.Refresh(context.Background())
+	_, _, _, _, _, online, refresh := m.refreshSnapshot()
+	if messages := m.refreshWarningMessages(online, refresh); len(messages) != 1 || !strings.Contains(messages[0], "jobs unavailable") {
+		t.Fatalf("online warnings: %v", messages)
+	}
+	f.statusErr = errors.New("service unreachable")
+	_, _ = m.Refresh(context.Background())
+	_, _, _, _, _, online, refresh = m.refreshSnapshot()
+	if messages := m.refreshWarningMessages(online, refresh); len(messages) != 0 {
+		t.Fatalf("offline duplicated the probe error in panel warnings: %v", messages)
+	}
 }
 
 func draft(id string) store.Draft {
@@ -241,6 +493,34 @@ func TestRefreshPostedDraftEvent(t *testing.T) {
 	}
 	if len(f.previewIDs) != 1 {
 		t.Fatalf("repeated preview ids %#v", f.previewIDs)
+	}
+}
+
+func TestRetryAllReadsCurrentJobsAfterPartialRefresh(t *testing.T) {
+	ctx := context.Background()
+	f := &fakeClient{jobs: []store.Job{{ID: 1, Status: store.JobStatusError}}}
+	m := NewModel(f)
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	f.status.Jobs = map[string]int{store.JobStatusError: 2}
+	f.jobs = []store.Job{{ID: 2, Status: store.JobStatusError}, {ID: 3, Status: store.JobStatusError}}
+	f.jobsErr = errors.New("job list unavailable")
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	status, jobs, _, _, _, online := m.Snapshot()
+	if !online || status.Jobs[store.JobStatusError] != 2 || len(jobs) != 1 || jobs[0].ID != 1 {
+		t.Fatalf("expected fresh status and stale jobs: online=%v status=%+v jobs=%+v", online, status, jobs)
+	}
+	if err := m.RetryAll(ctx); !errors.Is(err, f.jobsErr) || len(f.retried) != 0 {
+		t.Fatalf("Retry All used stale jobs: error=%v retried=%v", err, f.retried)
+	}
+
+	f.jobsErr = nil
+	if err := m.RetryAll(ctx); err != nil || !reflect.DeepEqual(f.retried, []int64{2, 3}) {
+		t.Fatalf("Retry All did not use the recovered job list: error=%v retried=%v", err, f.retried)
 	}
 }
 

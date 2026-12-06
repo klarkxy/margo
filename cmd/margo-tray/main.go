@@ -172,7 +172,7 @@ func spawnService() error {
 }
 
 func discoverOrStart(ctx context.Context) (*api.Client, error) {
-	client, err := api.Discover()
+	client, err := api.DiscoverContext(ctx)
 	if err == nil || !errors.Is(err, api.ErrNotRunning) {
 		return client, err
 	}
@@ -181,7 +181,7 @@ func discoverOrStart(ctx context.Context) (*api.Client, error) {
 	}
 	deadline := time.Now().Add(10 * time.Second)
 	for {
-		client, err = api.Discover()
+		client, err = api.DiscoverContext(ctx)
 		if err == nil {
 			return client, nil
 		}
@@ -299,7 +299,7 @@ func main() {
 		}
 		menu := makeMenu()
 		var err error
-		trayIcon, err = mygo.NewTray(mygo.TrayOptions{ID: "margo", Icon: trayapp.StatusIcon(trayapp.StateOffline, false), IconIsTemplate: false, ToolTip: model.Text("tipOffline")})
+		trayIcon, err = mygo.NewTray(mygo.TrayOptions{ID: "margo", Icon: trayapp.StatusIcon(trayapp.StateOffline, false), IconIsTemplate: false, ToolTip: model.Tooltip()})
 		if err != nil {
 			log.Println("tray:", err)
 			showWindow()
@@ -315,18 +315,21 @@ func main() {
 			}
 		}
 		startService := func() {
+			if !model.BeginServiceStart() {
+				return
+			}
+			model.Redraw()
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
 			client, err := discoverOrStart(ctx)
 			if err == nil {
 				holder.set(client)
 			}
+			model.FinishServiceStart(err)
 			if err == nil {
 				triggerPoll()
 			}
-			if win != nil && model.WindowVisible() {
-				win.Invalidate()
-			}
+			model.Redraw()
 			if trayIcon != nil {
 				updateTray(trayIcon, model)
 			}
@@ -337,11 +340,13 @@ func main() {
 			ticker := time.NewTicker(3 * time.Second)
 			defer ticker.Stop()
 			refresh := func() {
-				events, refreshErr := model.Refresh(pollCtx)
-				if refreshErr != nil && pollCtx.Err() == nil {
-					if client, err := api.Discover(); err == nil {
+				ctx, cancel := context.WithTimeout(pollCtx, trayapp.RefreshTimeout)
+				defer cancel()
+				events, refreshErr := model.Refresh(ctx)
+				if refreshErr != nil && ctx.Err() == nil {
+					if client, err := api.DiscoverContext(ctx); err == nil {
 						holder.set(client)
-						events, _ = model.Refresh(pollCtx)
+						events, _ = model.Refresh(ctx)
 					}
 				}
 				if pollCtx.Err() != nil {

@@ -31,6 +31,8 @@ import (
 
 var ErrNotRunning = errors.New("margo serve is not running")
 
+const readTimeout = 3 * time.Second
+
 type metricsCacheState struct {
 	mu           sync.Mutex
 	valid        bool
@@ -658,32 +660,49 @@ type Client struct {
 }
 
 func Discover() (*Client, error) {
+	return DiscoverContext(context.Background())
+}
+
+func DiscoverContext(ctx context.Context) (*Client, error) {
 	cache, err := store.CacheDir()
 	if err != nil {
 		return nil, err
 	}
-	return DiscoverIn(filepath.Join(cache, "state"))
+	return discoverIn(ctx, filepath.Join(cache, "state"))
 }
 
 func DiscoverIn(stateDir string) (*Client, error) {
+	return discoverIn(context.Background(), stateDir)
+}
+
+func discoverIn(ctx context.Context, stateDir string) (*Client, error) {
 	data, err := os.ReadFile(filepath.Join(stateDir, "serve.json"))
 	if err != nil {
-		return nil, fmt.Errorf("%w", ErrNotRunning)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, ErrNotRunning
+		}
+		return nil, err
 	}
 	var info serveInfo
 	if err := json.Unmarshal(data, &info); err != nil || info.Addr == "" || info.Token == "" {
-		return nil, fmt.Errorf("%w", ErrNotRunning)
+		return nil, errors.New("invalid margo service discovery file (serve.json)")
 	}
 	client := &Client{base: "http://" + info.Addr, token: info.Token, http: &http.Client{}, etags: map[string]clientCachedEntry{}}
-	probe, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	if _, err := client.Status(probe); err != nil {
-		return nil, fmt.Errorf("%w", ErrNotRunning)
+	if _, err := client.Status(ctx); err != nil {
+		if isConnectionRefused(err) {
+			return nil, ErrNotRunning
+		}
+		return nil, err
 	}
 	return client, nil
 }
 
 func (c *Client) doRaw(ctx context.Context, method, path string, body any, prevETag string) ([]byte, string, bool, error) {
+	if method == http.MethodGet {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, readTimeout)
+		defer cancel()
+	}
 	var reader io.Reader
 	if body != nil {
 		data, err := json.Marshal(body)

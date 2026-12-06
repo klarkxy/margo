@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -99,6 +101,92 @@ func TestAuthAndHost(t *testing.T) {
 		if got := f.request(t, "GET", "/api/status", tc.auth, tc.host, "").Code; got != tc.want {
 			t.Fatalf("%q %q got %d want %d", tc.auth, tc.host, got, tc.want)
 		}
+	}
+}
+
+func TestRefreshEndpointsReportClosedDatabase(t *testing.T) {
+	f := newAPIFixture(t)
+	if err := f.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/api/status", "/api/jobs", "/api/pulls"} {
+		w := f.request(t, http.MethodGet, path, "Bearer "+f.token, f.addr, "")
+		if w.Code != http.StatusInternalServerError {
+			t.Errorf("GET %s: got %d, want 500", path, w.Code)
+		}
+	}
+}
+
+func TestDiscoveryOnlyTreatsMissingFileOrRefusedConnectionAsNotRunning(t *testing.T) {
+	state := t.TempDir()
+	path := filepath.Join(state, "serve.json")
+	writeInfo := func(addr string) {
+		t.Helper()
+		data, err := json.Marshal(serveInfo{Addr: addr, Token: "test-token"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := DiscoverIn(state); !errors.Is(err, ErrNotRunning) {
+		t.Fatalf("missing discovery file: %v", err)
+	}
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeInfo(l.Addr().String())
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DiscoverIn(state); !errors.Is(err, ErrNotRunning) {
+		t.Fatalf("refused discovery connection: %v", err)
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	writeInfo(strings.TrimPrefix(server.URL, "http://"))
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if _, err := discoverIn(ctx, state); !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrNotRunning) {
+		t.Fatalf("live listener with stalled status: %v", err)
+	}
+	if err := os.WriteFile(path, []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DiscoverIn(state); err == nil || errors.Is(err, ErrNotRunning) {
+		t.Fatalf("invalid discovery file: %v", err)
+	}
+}
+
+func TestJobsReadTimeoutAndRecovery(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.WriteHeader(http.StatusOK)
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"jobs": []store.Job{{ID: 7}}})
+	}))
+	defer server.Close()
+
+	client := &Client{base: server.URL, http: server.Client()}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*readTimeout)
+	defer cancel()
+	if _, err := client.Jobs(ctx); !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+		t.Fatalf("hung response: got %v, want deadline exceeded", err)
+	}
+	jobs, err := client.Jobs(context.Background())
+	if err != nil || len(jobs) != 1 || jobs[0].ID != 7 {
+		t.Fatalf("next read did not recover: jobs=%+v err=%v", jobs, err)
 	}
 }
 

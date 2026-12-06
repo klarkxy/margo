@@ -107,7 +107,11 @@ func matchesQuery(item PRItem, q string) bool {
 }
 
 func (m *Model) View(c *ui.Context) {
-	status, jobs, _, drafts, lastErr, online := m.Snapshot()
+	status, jobs, _, drafts, lastErr, online, refresh := m.refreshSnapshot()
+	offlineLabel := ""
+	if !online {
+		offlineLabel = refresh.offlineLabel(lastErr)
+	}
 	allGroups := m.Groups()
 	if m.sidebarWidth <= 0 {
 		m.sidebarWidth = 350
@@ -143,8 +147,9 @@ func (m *Model) View(c *ui.Context) {
 		}
 	}).Children(func() {
 		ui.Column(c).Fill().Children(func() {
-			m.topBar(c, status, online)
-			m.tickerBar(c, status, jobs, drafts, online, lastErr)
+			m.topBar(c, status, online, offlineLabel)
+			m.tickerBar(c, status, jobs, drafts, online, offlineLabel, lastErr)
+			m.refreshWarnings(c, online, refresh)
 			m.navBar(c, jobs, drafts)
 			switch m.ActivePage() {
 			case PageRepos:
@@ -166,7 +171,7 @@ func (m *Model) View(c *ui.Context) {
 	})
 }
 
-func (m *Model) topBar(c *ui.Context, status api.Status, online bool) {
+func (m *Model) topBar(c *ui.Context, status api.Status, online bool, offlineLabel string) {
 	pal := dohnaPal(c)
 	ui.Row(c).
 		Background(pal.HeaderBg).
@@ -207,8 +212,8 @@ func (m *Model) topBar(c *ui.Context, status api.Status, online bool) {
 			})
 
 			if !online {
-				dohnaSticker(c, m.Text("serviceOffline"), dohnaCoral, dohnaPureWhite, -1.5)
-				if m.StartService != nil && dohnaButtonSmall(c, m.Text("startService"), variantMagenta).Clicked() {
+				dohnaSticker(c, m.Text(offlineLabel), dohnaCoral, dohnaPureWhite, -1.5)
+				if offlineLabel != "serviceStarting" && m.StartService != nil && dohnaButtonSmall(c, m.Text("startService"), variantMagenta).Clicked() {
 					go m.StartService()
 				}
 			} else {
@@ -289,7 +294,7 @@ func (m *Model) quotaMeterButton(c *ui.Context, label string, used, limit int, c
 	}
 }
 
-func (m *Model) tickerBar(c *ui.Context, status api.Status, jobs []store.Job, drafts []store.Draft, online bool, lastErr error) {
+func (m *Model) tickerBar(c *ui.Context, status api.Status, jobs []store.Job, drafts []store.Draft, online bool, offlineLabel string, lastErr error) {
 	pal := dohnaPal(c)
 	var running, queued, pending, errCount int
 	resolved := resolvedDrafts(drafts)
@@ -314,7 +319,7 @@ func (m *Model) tickerBar(c *ui.Context, status api.Status, jobs []store.Job, dr
 	pulse := online && !status.Paused && running > 0 && m.WindowVisible()
 	if !online {
 		dotColor = dohnaCoral
-		statusText = m.Text("serviceOffline")
+		statusText = m.Text(offlineLabel)
 		pulse = false
 	} else if status.Paused {
 		dotColor = dohnaYellow
@@ -350,12 +355,7 @@ func (m *Model) tickerBar(c *ui.Context, status api.Status, jobs []store.Job, dr
 
 			ui.Spacer(c)
 
-			errMsg := ""
-			if err := m.ActionError(); err != nil {
-				errMsg = firstLine(err.Error())
-			} else if lastErr != nil {
-				errMsg = firstLine(lastErr.Error())
-			}
+			errMsg := m.tickerError(offlineLabel, lastErr)
 			if errMsg != "" {
 				ui.Row(c).
 					Shrink(1).
@@ -374,6 +374,61 @@ func (m *Model) tickerBar(c *ui.Context, status api.Status, jobs []store.Job, dr
 					})
 			}
 		})
+}
+
+func hideStartupProbeErrors(offlineLabel string) bool {
+	return offlineLabel == "serviceStarting" || offlineLabel == "serviceStartFailed"
+}
+
+func (m *Model) tickerError(offlineLabel string, lastErr error) string {
+	if offlineLabel == "serviceStartFailed" {
+		return m.Text("serviceStartHelp")
+	}
+	if err := m.ActionError(); err != nil {
+		return firstLine(err.Error())
+	}
+	if lastErr != nil && !hideStartupProbeErrors(offlineLabel) {
+		return firstLine(lastErr.Error())
+	}
+	return ""
+}
+
+func (m *Model) panelWarning(label string, p panelFreshness) string {
+	if p.err == nil {
+		return ""
+	}
+	reason := firstLine(p.err.Error())
+	if p.lastSuccess.IsZero() {
+		return fmt.Sprintf(m.Text("refreshUnavailable"), m.Text(label), reason)
+	}
+	return fmt.Sprintf(m.Text("refreshStale"), m.Text(label), p.lastSuccess.Local().Format("2006-01-02 15:04:05"), reason)
+}
+
+func (m *Model) refreshWarningMessages(online bool, refresh refreshState) []string {
+	if !online {
+		return nil
+	}
+	var messages []string
+	for _, panel := range []struct {
+		label string
+		state panelFreshness
+	}{
+		{"jobs", refresh.jobs},
+		{"pull requests", refresh.pulls},
+		{"refreshDrafts", refresh.drafts},
+		{"navTelemetry", refresh.metrics},
+	} {
+		if message := m.panelWarning(panel.label, panel.state); message != "" {
+			messages = append(messages, message)
+		}
+	}
+	return messages
+}
+
+func (m *Model) refreshWarnings(c *ui.Context, online bool, refresh refreshState) {
+	for _, message := range m.refreshWarningMessages(online, refresh) {
+		ui.Text(c, message).PaddingX(18).PaddingY(2).FontSize(11).TextColor(dohnaPal(c).Text).MaxLines(1).Ellipsis("...")
+	}
 }
 
 func (m *Model) tickerMetric(c *ui.Context, label string, count int, highlight ui.Color) {
