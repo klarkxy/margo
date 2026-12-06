@@ -172,18 +172,18 @@ func overlaps(aStart, aEnd, bStart, bEnd int) bool {
 }
 
 func sharedAnchorEvidence(a, b []Ref, anchor Finding) (shared, exact bool) {
-	if anchor.Path == "" {
+	if anchor.Path == "" || anchor.StartLine < 1 || anchor.EndLine < anchor.StartLine {
 		return false, false
 	}
 	for _, x := range a {
-		if x.Path != anchor.Path {
+		if x.Path != anchor.Path || x.StartLine != anchor.StartLine || x.EndLine < x.StartLine {
 			continue
 		}
 		for _, y := range b {
-			if y.Path != anchor.Path || max(1, x.StartLine, y.StartLine, anchor.StartLine) > min(x.EndLine, y.EndLine, anchor.EndLine) {
+			if y.Path != anchor.Path || y.StartLine != anchor.StartLine || y.EndLine < y.StartLine {
 				continue
 			}
-			if x.StartLine == y.StartLine && x.EndLine == y.EndLine {
+			if x.EndLine == y.EndLine {
 				return true, true
 			}
 			shared = true

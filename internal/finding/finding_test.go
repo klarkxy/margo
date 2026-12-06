@@ -185,6 +185,18 @@ func TestDedupePR8HiddenAuthorRoles(t *testing.T) {
 	}
 }
 
+func TestDedupeDoesNotMatchEvidenceInsideAnUnrelatedAnchor(t *testing.T) {
+	evidence := []Ref{
+		{Path: "a.go", StartLine: 30, EndLine: 32},
+		{Path: "b.go", StartLine: 100, EndLine: 102},
+	}
+	a := Finding{Kind: KindBug, Path: "a.go", StartLine: 10, EndLine: 40, Title: "Updates skip validation", Evidence: evidence}
+	b := Finding{Kind: KindBug, Path: "b.go", StartLine: 100, EndLine: 102, Title: "Deletes use a stale value", Evidence: evidence}
+	if out := Dedupe([]Finding{a, b}); len(out) != 2 {
+		t.Fatalf("distinct findings were merged: %#v", out)
+	}
+}
+
 func TestDedupeKeepsHighestSeverity(t *testing.T) {
 	tests := []struct {
 		name   string
