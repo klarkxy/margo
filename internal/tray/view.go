@@ -1002,7 +1002,7 @@ func (m *Model) jobPublication(c *ui.Context, job store.Job) {
 			ui.Text(c, firstLine(job.PublishError)).FontSize(12).TextColor(dohnaCoral)
 		}
 	case store.JobPublishNone:
-		if job.Status == store.JobStatusDone {
+		if job.Kind == store.JobKindWatch && job.Status == store.JobStatusDone {
 			ui.Text(c, m.Text("autoPostNone")).FontSize(12).TextColor(pal.Muted)
 		}
 	}

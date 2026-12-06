@@ -364,6 +364,23 @@ func TestStringsNotificationsAndIcon(t *testing.T) {
 	}
 }
 
+func TestJobPublicationNoneOnlyShownForCompletedWatchJobs(t *testing.T) {
+	m := NewModel(&fakeClient{})
+	var images [3][]byte
+	for i, kind := range []string{store.JobKindDirect, store.JobKindQueued, store.JobKindWatch} {
+		job := store.Job{Kind: kind, Status: store.JobStatusDone, JobPublication: store.JobPublication{PublishStatus: store.JobPublishNone}}
+		img := ui.Render(func(c *ui.Context) { m.jobPublication(c, job) }, 300, 60, 1)
+		var data bytes.Buffer
+		if err := png.Encode(&data, img); err != nil {
+			t.Fatal(err)
+		}
+		images[i] = data.Bytes()
+	}
+	if !bytes.Equal(images[0], images[1]) || bytes.Equal(images[1], images[2]) {
+		t.Fatal("expected only the watch job to render publication status")
+	}
+}
+
 func TestViewRenderStates(t *testing.T) {
 	d := draft("d1")
 	d.Rechecks = []finding.Recheck{{ID: "b", Status: finding.RecheckResolved, Title: "bug", Note: "fixed"}}
