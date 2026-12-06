@@ -300,6 +300,9 @@ func TestStatusLanguageAndDraftDropPreview(t *testing.T) {
 	if status.Language != "en" || status.SchemaVersion != store.SchemaVersion {
 		t.Fatalf("status %#v", status)
 	}
+	if status.Version != buildVersion {
+		t.Fatalf("status build version = %q, want %q", status.Version, buildVersion)
+	}
 	d := store.Draft{ID: "draft-drop", Owner: "o", Repo: "r", Number: 7, HeadSHA: "h", Model: "m", Language: "en", Findings: []finding.Finding{{ID: "keep", Kind: finding.KindBug, Title: "keep", Path: "a.go", StartLine: 1, EndLine: 1, Inline: true}, {ID: "drop", Kind: finding.KindBug, Title: "drop", Path: "a.go", StartLine: 2, EndLine: 2, Inline: true}}}
 	if err := f.db.SaveDraft(&d); err != nil {
 		t.Fatal(err)

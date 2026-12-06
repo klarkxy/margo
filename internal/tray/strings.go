@@ -12,6 +12,13 @@ var stringTable = map[string]map[string]string{
 		"serviceStarting":    "服务启动中",
 		"serviceStartFailed": "服务启动失败",
 		"serviceStartHelp":   "请检查缓存目录下的 state/serve.log，然后重试。",
+
+		"serviceBuild":          "服务 %s · 数据库架构 %s",
+		"serviceUnknownVersion": "未知",
+		"serviceOlderSchema":    "服务的数据库架构较旧。备份后，使用更新后的程序重启服务。",
+		"serviceNewerSchema":    "服务的数据库架构较新。请将托盘更新至与服务匹配的版本。",
+		"serviceDifferentBuild": "运行中的服务与托盘版本不同。如果刚完成升级，请使用更新后的程序重启服务。",
+
 		"refreshDrafts":      "审查草稿",
 		"refreshUnavailable": "%s不可用：%s",
 		"refreshStale":       "%s：旧数据（上次刷新 %s）— %s",
@@ -219,6 +226,13 @@ var stringTable = map[string]map[string]string{
 		"serviceStarting":    "サービス起動中",
 		"serviceStartFailed": "サービスの起動に失敗",
 		"serviceStartHelp":   "キャッシュディレクトリの state/serve.log を確認してから再試行してください。",
+
+		"serviceBuild":          "サービス %s · DB スキーマ %s",
+		"serviceUnknownVersion": "不明",
+		"serviceOlderSchema":    "サービスの DB スキーマが古いです。バックアップしてから更新後のサービスを起動してください。",
+		"serviceNewerSchema":    "サービスの DB スキーマが新しいです。トレイをサービスと同じバージョンに更新してください。",
+		"serviceDifferentBuild": "サービスとトレイのビルドが異なります。更新直後なら、更新後のサービスを起動し直してください。",
+
 		"refreshDrafts":      "レビューの下書き",
 		"refreshUnavailable": "%sを取得できません：%s",
 		"refreshStale":       "%s：古いデータ（最終更新 %s）— %s",
@@ -426,6 +440,13 @@ var stringTable = map[string]map[string]string{
 		"serviceStarting":    "Starting service",
 		"serviceStartFailed": "Service failed to start",
 		"serviceStartHelp":   "Check state/serve.log in the Margo cache directory, then retry.",
+
+		"serviceBuild":          "Service %s · schema %s",
+		"serviceUnknownVersion": "unknown",
+		"serviceOlderSchema":    "The service schema is older. Back up the database before restarting with the updated binary.",
+		"serviceNewerSchema":    "The service schema is newer. Update the tray to match the service.",
+		"serviceDifferentBuild": "The service and tray builds differ. If you just upgraded, restart the service with the updated binary.",
+
 		"refreshDrafts":      "Review drafts",
 		"refreshUnavailable": "%s unavailable: %s",
 		"refreshStale":       "%s stale (last refreshed %s): %s",

@@ -1329,6 +1329,17 @@ func TestViewRenderStates(t *testing.T) {
 	_ = ui.Render(m.View, 900, 600, 1)
 }
 
+func TestServiceBuildLabelAndUpgradeWarning(t *testing.T) {
+	m := &Model{}
+	status := api.Status{Version: "0.1.0", SchemaVersion: 4}
+	if got := m.serviceBuildLabel(status); got != "服务 0.1.0 · 数据库架构 4" {
+		t.Fatalf("service build label = %q", got)
+	}
+	if got := m.serviceVersionWarning(status); !strings.Contains(got, "重启服务") {
+		t.Fatalf("service warning = %q", got)
+	}
+}
+
 func TestViewFourStagePagesSubpagesAndThemes(t *testing.T) {
 	now := time.Now()
 	d := draft("d1")

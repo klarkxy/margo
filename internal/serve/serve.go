@@ -43,12 +43,6 @@ func Run(ctx context.Context, logw io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("load startup config: %w", err)
 	}
-	db, err := store.Open()
-	if err != nil {
-		return err
-	}
-	defer db.Close()
-	gitx.SetGitHubUser(cfg.GitHub.User)
 	github, err := gh.NewClientFor(ctx, cfg.GitHub.User)
 	if err != nil {
 		return err
@@ -63,6 +57,12 @@ func Run(ctx context.Context, logw io.Writer) error {
 			fmt.Fprintf(logw, "warning: github.user is %q, so watch.who=mine compares PR authors against the bot account and matches nothing; set watch.who to \"all\" or \"requested\" in config.json\n", cfg.GitHub.User)
 		}
 	}
+	db, err := store.Open()
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	gitx.SetGitHubUser(cfg.GitHub.User)
 	loadRuntimeConfig, configFile, loadForPost := configLoaders(cfg, startupRevision, logw)
 	svc := service.New(service.Options{DB: db, GitHub: github, LoadConfig: loadRuntimeConfig, LoadForPost: loadForPost, Review: nil, Logf: func(format string, args ...any) {
 		fmt.Fprintf(logw, time.Now().Format("2006-01-02 15:04:05")+" "+format+"\n", args...)

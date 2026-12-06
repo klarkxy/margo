@@ -3,13 +3,16 @@ package serve
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/store"
@@ -24,6 +27,115 @@ func TestRunRejectsUnreadableStartupConfig(t *testing.T) {
 	}
 	if err := Run(context.Background(), io.Discard); err == nil || !strings.Contains(err.Error(), "load startup config:") {
 		t.Fatalf("Run returned %v, want a startup config error", err)
+	}
+}
+
+func TestRunPreflightsBeforeUpgradingV4Database(t *testing.T) {
+	cache := t.TempDir()
+	t.Cleanup(store.SetCacheDirForTest(cache))
+	t.Cleanup(store.SetConfigDirForTest(t.TempDir()))
+	t.Setenv("GH_TOKEN", "")
+	t.Setenv("GITHUB_TOKEN", "")
+	t.Setenv("PATH", t.TempDir())
+
+	state := filepath.Join(cache, "state")
+	if err := os.Mkdir(state, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(state, "margo.db")
+	u := url.URL{Scheme: "file", Path: "/" + strings.TrimPrefix(filepath.ToSlash(path), "/")}
+	raw, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = raw.Close() })
+	_, err = raw.Exec(`
+		CREATE TABLE schema_version(version INTEGER NOT NULL);
+		INSERT INTO schema_version VALUES (4);
+		CREATE TABLE drafts(id TEXT PRIMARY KEY, owner TEXT, repo TEXT, number INTEGER, head_sha TEXT,
+			status TEXT NOT NULL, posting INTEGER NOT NULL DEFAULT 0, posting_at INTEGER,
+			created_at INTEGER NOT NULL, data TEXT NOT NULL, posting_token TEXT);
+		CREATE INDEX drafts_owner_repo_number ON drafts(owner, repo, number);
+		INSERT INTO drafts(id, owner, repo, number, status, created_at, data)
+			VALUES ('old-draft', 'o', 'r', 1, 'open', 1, '{"id":"old-draft","title":"V4 draft"}');
+		CREATE TABLE jobs(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, repo TEXT NOT NULL,
+			number INTEGER NOT NULL, head_sha TEXT, status TEXT NOT NULL, stage TEXT,
+			attempts INTEGER NOT NULL DEFAULT 0, not_before INTEGER, cancel_requested INTEGER NOT NULL DEFAULT 0,
+			pid INTEGER, heartbeat_at INTEGER, model TEXT, model_source TEXT, error TEXT, draft_id TEXT,
+			log_dir TEXT, created_at INTEGER NOT NULL, started_at INTEGER, finished_at INTEGER, request TEXT);
+		CREATE UNIQUE INDEX jobs_queued_service ON jobs(repo, number) WHERE kind != 'direct' AND status = 'queued';
+		INSERT INTO jobs(id, kind, repo, number, status, draft_id, created_at)
+			VALUES (1, 'direct', 'o/r', 1, 'done', 'old-draft', 1);
+		CREATE TABLE pulls(repo TEXT NOT NULL, number INTEGER NOT NULL, title TEXT, author TEXT,
+			author_association TEXT, html_url TEXT, head_sha TEXT, head_seen_at INTEGER, draft INTEGER,
+			tracked INTEGER NOT NULL DEFAULT 0, eligible INTEGER NOT NULL DEFAULT 0,
+			state TEXT NOT NULL, updated_at INTEGER, PRIMARY KEY(repo, number));
+		CREATE TABLE etags(repo TEXT PRIMARY KEY, cache TEXT NOT NULL);
+		CREATE TABLE service_state(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+		INSERT INTO service_state VALUES ('paused', '1');
+		CREATE TABLE pr_findings(repo TEXT NOT NULL, number INTEGER NOT NULL, finding_id TEXT NOT NULL,
+			finding TEXT NOT NULL, status TEXT NOT NULL, comment_id INTEGER, posted_draft_id TEXT,
+			last_checked_head TEXT, updated_at INTEGER NOT NULL, PRIMARY KEY(repo, number, finding_id));
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := Run(context.Background(), io.Discard); err == nil || !strings.Contains(err.Error(), "no GitHub token found") {
+		t.Fatalf("Run returned %v, want a missing-credentials error", err)
+	}
+	u.RawQuery = "mode=ro"
+	checkSchema := func(want int) {
+		t.Helper()
+		db, err := sql.Open("sqlite", u.String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		var version int
+		if err := db.QueryRow(`SELECT version FROM schema_version`).Scan(&version); err != nil || version != want {
+			t.Fatalf("on-disk schema = %d, %v; want %d", version, err, want)
+		}
+	}
+	checkSchema(4)
+
+	t.Setenv("GH_TOKEN", "test-token")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	done := make(chan error, 1)
+	go func() { done <- Run(ctx, io.Discard) }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	})
+	var client *api.Client
+	for {
+		client, err = api.DiscoverContext(ctx)
+		if !errors.Is(err, api.ErrNotRunning) {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for service")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status, err := client.Status(ctx); err != nil || status.SchemaVersion != store.SchemaVersion {
+		t.Fatalf("schema after successful startup = %d, %v; want %d", status.SchemaVersion, err, store.SchemaVersion)
+	}
+	checkSchema(store.SchemaVersion)
+	if draft, _, err := client.Draft(ctx, "old-draft"); err != nil || draft.Title != "V4 draft" {
+		t.Fatalf("upgraded draft = %#v, %v", draft, err)
+	}
+	if job, err := client.Job(ctx, 1); err != nil || job.DraftID != "old-draft" || job.Status != store.JobStatusDone {
+		t.Fatalf("upgraded job = %#v, %v", job, err)
 	}
 }
 

@@ -248,7 +248,7 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 				}
 			}
 		}
-		status := Status{Version: llm.Version, SchemaVersion: store.SchemaVersion, Paused: db.Paused(), Language: language, Jobs: counts, Publish: publishCounts}
+		status := Status{Version: buildVersion, SchemaVersion: store.SchemaVersion, Paused: db.Paused(), Language: language, Jobs: counts, Publish: publishCounts}
 		status.Watch.Hour = watchHour
 		status.Watch.HourLimit = settings.PerHour
 		status.Watch.Day = watchDay
@@ -605,7 +605,7 @@ func ListenIn(ctx context.Context, handler *Handler, addr, stateDir string) (str
 		return "", nil, err
 	}
 	infoPath := filepath.Join(state, "serve.json")
-	data, _ := json.Marshal(serveInfo{Addr: actual, PID: os.Getpid(), Version: llm.Version, Token: token})
+	data, _ := json.Marshal(serveInfo{Addr: actual, PID: os.Getpid(), Version: buildVersion, Token: token})
 	tmp, err := os.CreateTemp(state, "serve-*.json")
 	if err != nil {
 		_ = listener.Close()

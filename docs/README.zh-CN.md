@@ -35,6 +35,14 @@ go build -ldflags -H=windowsgui -o margo-tray.exe ./cmd/margo-tray
 go build ./cmd/margo-tray
 ```
 
+### 升级与回退
+
+1. 退出托盘并停止后台服务（前台运行的 `margo serve` 可按 Ctrl+C 停止，否则停止后台的 `margo serve` 或 `margo-tray serve` 进程）。仅退出托盘不会停止独立运行的后台服务。备份前也应结束其他 Margo 命令。
+2. 停止后备份 Margo 缓存下的整个 `state` 目录，包括 `margo.db` 和存在的 `margo.db-wal` / `margo.db-shm` 文件。缓存位于 `os.UserCacheDir()/margo`（Linux 通常为 `~/.cache/margo`）。
+3. 将 CLI 和已安装的托盘一同更新至同一发布版本或提交。用新版 `margo serve` 重启服务，或启动新版托盘。运行 `margo serve status` 或打开托盘窗口，确认**正在运行的服务**的构建版本和数据库架构；服务在线不代表它已经更新。
+
+新版第一次打开数据库时就可能迁移架构，`margo drafts` 或 `margo jobs` 等命令也会打开数据库。`margo serve status` 查询正在运行的服务，不会打开数据库。若数据库架构已经超出旧版支持范围，请再次停止 Margo，一并恢复升级前的数据库及其配套文件，再运行旧版程序。不要在恢复后的数据库旁保留新版的 WAL 或 SHM 文件。恢复备份会丢弃备份后写入数据库的变更。
+
 ## 快速开始
 
 ```sh
