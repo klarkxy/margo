@@ -557,6 +557,10 @@ func readDiff(ctx context.Context, dir string, revisions ...string) (*diff.Set, 
 	if err != nil {
 		return nil, err
 	}
+	return parseReviewDiff(out)
+}
+
+func parseReviewDiff(out string) (*diff.Set, error) {
 	if out == "" {
 		return &diff.Set{}, nil
 	}
@@ -570,33 +574,64 @@ func readDiff(ctx context.Context, dir string, revisions ...string) (*diff.Set, 
 		return nil, err
 	}
 	fields := strings.Split(raw, "\x00")
-	oldPaths := make(map[string]string)
+	type rawKey struct {
+		path string
+		move byte
+	}
+	oldPaths := make(map[rawKey]string)
+	sensitivePaths := make(map[string]bool)
 	for len(fields) >= 2 && strings.HasPrefix(fields[0], ":") {
 		header := fields[0]
 		status := header[strings.LastIndexByte(header, ' ')+1:]
 		path, oldPath := fields[1], ""
 		fields = fields[2:]
+		var move byte
 		if strings.HasPrefix(status, "R") || strings.HasPrefix(status, "C") {
 			if len(fields) == 0 {
 				return nil, fmt.Errorf("missing destination path in Git diff")
 			}
 			oldPath, path, fields = path, fields[0], fields[1:]
+			move = status[0]
 		}
-		oldPaths[path] = oldPath
+		oldPaths[rawKey{path, move}] = oldPath
+		if repopath.Denied(path) || repopath.Denied(oldPath) {
+			sensitivePaths[path] = true
+		}
 	}
 	if len(fields) != 0 {
 		return nil, fmt.Errorf("raw path records do not match Git diff")
 	}
+	seenSensitive := make(map[string]*diff.File)
+	kept := set.Files[:0]
 	for _, f := range set.Files {
-		oldPath, ok := oldPaths[f.Path]
-		if !ok || f.Status == diff.StatusRenamed && f.OldPath != oldPath {
+		key := rawKey{path: f.Path}
+		if f.Status == diff.StatusRenamed {
+			key.move = 'R'
+		}
+		oldPath, ok := oldPaths[key]
+		if !ok && key.move == 0 {
+			key.move = 'C'
+			oldPath, ok = oldPaths[key]
+		}
+		if !ok || key.move == 'R' && f.OldPath != oldPath {
 			return nil, fmt.Errorf("raw path records do not match Git diff")
 		}
-		f.OldPath = oldPath
-		if repopath.Denied(f.Path) || repopath.Denied(oldPath) {
-			*f = sensitiveDiffFile(f)
+		if key.move != 0 {
+			f.OldPath = oldPath
 		}
+		if sensitivePaths[f.Path] {
+			*f = sensitiveDiffFile(f)
+			if prev := seenSensitive[f.Path]; prev != nil {
+				if f.OldPath != "" {
+					*prev = *f
+				}
+				continue
+			}
+			seenSensitive[f.Path] = f
+		}
+		kept = append(kept, f)
 	}
+	set.Files = kept
 	return set, nil
 }
 

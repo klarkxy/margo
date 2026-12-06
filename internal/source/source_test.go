@@ -336,6 +336,36 @@ func TestPrepareWorktreeAllowsRawRecordsWithoutTextconvHunks(t *testing.T) {
 	}
 }
 
+func TestParseReviewDiffDistinguishesSharedDestinationsAndDeduplicatesSensitivePaths(t *testing.T) {
+	raw := strings.Join([]string{
+		":100644 100644 0000000 0000000 T", ".env.type",
+		":100644 100644 0000000 0000000 R100", ".env.old", "config.txt",
+		":120000 000000 0000000 0000000 D", "config.txt",
+		":100644 100644 0000000 0000000 R100", "ordinary.txt", "public.txt",
+		":120000 000000 0000000 0000000 D", "public.txt",
+	}, "\x00")
+	patch := strings.Join([]string{
+		"diff --git a/.env.type b/.env.type", "deleted file mode 100644", "diff --git a/.env.type b/.env.type", "new file mode 120000",
+		"diff --git a/.env.old b/config.txt", "rename from .env.old", "rename to config.txt",
+		"diff --git a/config.txt b/config.txt", "deleted file mode 120000",
+		"diff --git a/ordinary.txt b/public.txt", "rename from ordinary.txt", "rename to public.txt",
+		"diff --git a/public.txt b/public.txt", "deleted file mode 120000",
+	}, "\n")
+	set, err := parseReviewDiff(raw + "\x00\x00" + patch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	excluded := set.Excluded()
+	if len(excluded) != 2 || excluded[0].Path != ".env.type" || excluded[1].Path != "config.txt" || excluded[1].OldPath != ".env.old" {
+		t.Fatalf("unexpected sensitive exclusions: %#v", excluded)
+	}
+	reviewed := set.Reviewed()
+	if len(reviewed) != 2 || reviewed[0].Status != diff.StatusRenamed || reviewed[0].OldPath != "ordinary.txt" ||
+		reviewed[1].Status != diff.StatusDeleted || reviewed[1].OldPath != "" {
+		t.Fatalf("unexpected ordinary changes: %#v", reviewed)
+	}
+}
+
 func TestLargeUntrackedFileExcludedBeforeReading(t *testing.T) {
 	dir := initRepo(t)
 	writeFile(t, dir, "a.txt", "one\n")
