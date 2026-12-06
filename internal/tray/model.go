@@ -1540,8 +1540,8 @@ func (m *Model) applyConfigReadLocked(snap api.ConfigSnapshot, err error, reload
 	m.configReady = true
 	if reloadRev != nil {
 		m.pendingCfg = &pendingConfig{ConfigSnapshot: snap, recovery: repair, explicit: true, editRev: *reloadRev}
-	} else if m.pendingCfg == nil || !m.pendingCfg.explicit {
-		m.pendingCfg = &pendingConfig{ConfigSnapshot: snap, recovery: repair, recovered: recovered || m.pendingCfg != nil && m.pendingCfg.recovered}
+	} else if m.pendingCfg == nil || !m.pendingCfg.explicit && (!m.pendingCfg.recovered || recovered) {
+		m.pendingCfg = &pendingConfig{ConfigSnapshot: snap, recovery: repair, recovered: recovered}
 	}
 	return true
 }

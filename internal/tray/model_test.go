@@ -1242,6 +1242,41 @@ func TestConfigRecoveryReplacesDirtyFormAndClearsTooltipWarning(t *testing.T) {
 	}
 }
 
+func TestBackgroundRepairDoesNotReplacePendingRecovery(t *testing.T) {
+	ctx := context.Background()
+	f := &configReadClient{snapshot: api.ConfigSnapshot{Revision: "original"}}
+	m := NewModel(f)
+	m.SetWindowVisible(true)
+	refresh := func() {
+		t.Helper()
+		if _, err := m.Refresh(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	refresh()
+	m.syncConfigFormUI()
+	m.cfgForm.Model = "unsaved"
+	m.markConfigEdited()
+
+	f.snapshot.Revision = ""
+	f.err = errors.New("read failed")
+	refresh()
+	f.snapshot = api.ConfigSnapshot{Config: store.Config{Model: "recovered"}, Revision: "recovered"}
+	f.err = nil
+	refresh()
+	f.snapshot = api.ConfigSnapshot{Config: store.Config{Model: "corrupt"}, Revision: "corrupt"}
+	f.err = &api.Error{Status: http.StatusBadRequest, Message: "invalid idle_timeout"}
+	refresh()
+
+	m.syncConfigFormUI()
+	if m.cfgForm.Model != "recovered" || m.cfgRevision != "recovered" || m.cfgRecovery {
+		t.Fatalf("repair replaced pending recovery: model=%q revision=%q repair=%v", m.cfgForm.Model, m.cfgRevision, m.cfgRecovery)
+	}
+	if m.configLoadError() != f.err || m.canRepairConfigForm() {
+		t.Fatal("the latest read error must still be visible without treating the recovered form as a repair form")
+	}
+}
+
 func TestConfigLoadFailureStaleSnapshotAndRecovery(t *testing.T) {
 	ctx := context.Background()
 	loadErr := errors.New("invalid config JSON")
