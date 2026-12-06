@@ -269,7 +269,7 @@ func (m *Model) renderConfigSaveActions(c *ui.Context, dirty bool, savedMsg stri
 	}
 }
 
-func (m *Model) renderConfigLoadState(c *ui.Context, freshness panelFreshness, path string) {
+func (m *Model) renderConfigLoadState(c *ui.Context, freshness panelFreshness, path string, showReload bool) {
 	warning := m.panelWarning("navConfig", freshness)
 	pal := dohnaPal(c)
 	ui.Column(c).
@@ -292,7 +292,7 @@ func (m *Model) renderConfigLoadState(c *ui.Context, freshness panelFreshness, p
 				}
 				ui.Text(c, m.Text("cfgLoading")).FontSize(13.5).Bold().TextColor(pal.Text)
 			}
-			if dohnaButton(c, m.Text("cfgReload"), variantPrimary).Clicked() {
+			if showReload && dohnaButton(c, m.Text("cfgReload"), variantPrimary).Clicked() {
 				m.Run(m.ReloadConfig)
 			}
 		})
@@ -350,12 +350,11 @@ func (m *Model) reposPage(c *ui.Context) {
 				}
 			})
 
-			if !editable {
-				m.renderConfigLoadState(c, freshness, path)
-				return
+			if !editable || freshness.err != nil {
+				m.renderConfigLoadState(c, freshness, path, !editable)
 			}
-			if freshness.err != nil {
-				m.renderConfigLoadState(c, freshness, path)
+			if !editable {
+				return
 			}
 
 			discovered := m.discoveredUnwatchedRepos(pulls)
@@ -878,12 +877,11 @@ func (m *Model) settingsPage(c *ui.Context) {
 				}
 			})
 
-			if !editable {
-				m.renderConfigLoadState(c, freshness, path)
-				return
+			if !editable || freshness.err != nil {
+				m.renderConfigLoadState(c, freshness, path, !editable)
 			}
-			if freshness.err != nil {
-				m.renderConfigLoadState(c, freshness, path)
+			if !editable {
+				return
 			}
 			activeUser := cfgSnap.ActiveGitHubUser
 			if activeUser == "" {

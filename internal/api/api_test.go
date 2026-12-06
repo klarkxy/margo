@@ -465,10 +465,10 @@ func TestConfigLoadErrorIncludesPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	f := newAPIFixture(t)
-	handler := NewServer(f.db, nil, store.LoadConfig)
-	server := httptest.NewServer(handler.mux)
-	defer server.Close()
-	client := &Client{base: server.URL, http: server.Client()}
+	client, err := DiscoverIn(f.state)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	snap, err := client.Config(context.Background())
 	var apiErr *Error

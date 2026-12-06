@@ -91,16 +91,20 @@ func checkETagMatch(w http.ResponseWriter, r *http.Request, etag string) bool {
 }
 
 func writeError(w http.ResponseWriter, err error) {
-	status := 500
+	writeJSON(w, errorStatus(err), map[string]string{"error": err.Error()})
+}
+
+func errorStatus(err error) int {
 	switch {
 	case errors.Is(err, runner.ErrUsage) || errors.Is(err, store.ErrInvalidDraftID) || errors.Is(err, store.ErrInvalidConfig):
-		status = 400
+		return http.StatusBadRequest
 	case errors.Is(err, store.ErrDraftNotFound) || errors.Is(err, store.ErrJobNotFound):
-		status = 404
+		return http.StatusNotFound
 	case errors.Is(err, runner.ErrRefused) || errors.Is(err, store.ErrDraftBusy) || errors.Is(err, store.ErrDraftNotOpen) || errors.Is(err, store.ErrDraftPosted) || errors.Is(err, store.ErrJobNotRetryable) || errors.Is(err, store.ErrJobNotDiscardable) || errors.Is(err, store.ErrConfigConflict):
-		status = 409
+		return http.StatusConflict
+	default:
+		return http.StatusInternalServerError
 	}
-	writeJSON(w, status, map[string]string{"error": err.Error()})
 }
 
 func decode(w http.ResponseWriter, r *http.Request, out any) bool {
@@ -459,7 +463,7 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 		}
 		if err != nil {
 			path, _ := store.ConfigPath()
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error(), "path": path})
+			writeJSON(w, errorStatus(err), map[string]string{"error": err.Error(), "path": path})
 			return
 		}
 		writeJSON(w, 200, snapshot(config, revision))

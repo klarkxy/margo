@@ -1350,9 +1350,7 @@ func (m *Model) saveConfig(ctx context.Context, cfg store.Config, revision strin
 	if m.cfgSaveTip != "" && m.cfgSaveFormGen == formGen {
 		expected = m.cfgSaveTip
 	}
-	m.mu.Unlock()
-	m.beginAction()
-	m.mu.Lock()
+	m.actionErr = nil
 	loadErr := m.configLoadErrorLocked()
 	repair := m.canRepairConfigLocked(expected)
 	m.mu.Unlock()
@@ -1413,7 +1411,7 @@ func (m *Model) applyConfigReadLocked(snap api.ConfigSnapshot, err error, force 
 		return
 	}
 	repair := err != nil && snap.Revision != ""
-	force = force || (!m.configRepair && (repair || m.refresh.config.err != nil))
+	force = force || !m.configRepair && (repair || m.refresh.config.err != nil)
 	m.configRepair = repair
 	m.configConnectionErr = nil
 	m.refresh.config.record(err)

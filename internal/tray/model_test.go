@@ -278,6 +278,9 @@ func TestConfigRepairSnapshotRequiresExplicitSave(t *testing.T) {
 	if ready, _ := m.syncConfigFormUI(); !ready {
 		t.Fatal("recovery snapshot was not available for editing")
 	}
+	if !m.canRepairConfigForm() {
+		t.Fatal("current repair form should be editable despite the read error")
+	}
 	m.cfgForm.Repos[0].Watch = false
 	m.autoSaveForm()
 	if !m.cfgDirty || m.cfgSaveSeq != 0 {
