@@ -777,7 +777,10 @@ func (m *Model) Resume(ctx context.Context) error {
 
 func (m *Model) RetryAll(ctx context.Context) error {
 	m.beginAction()
-	_, jobs, _, _, _, _ := m.Snapshot()
+	jobs, err := m.client.Jobs(ctx)
+	if err != nil {
+		return m.record(err)
+	}
 	var errs []error
 	for _, job := range jobs {
 		if job.Status != store.JobStatusError {
@@ -787,8 +790,7 @@ func (m *Model) RetryAll(ctx context.Context) error {
 			errs = append(errs, fmt.Errorf("job %d: %w", job.ID, err))
 		}
 	}
-	err := errors.Join(errs...)
-	return m.record(err)
+	return m.record(errors.Join(errs...))
 }
 
 func (m *Model) PreparePublish(ctx context.Context, draftID string) error {

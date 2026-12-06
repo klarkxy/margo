@@ -350,6 +350,34 @@ func TestRefreshPostedDraftEvent(t *testing.T) {
 	}
 }
 
+func TestRetryAllReadsCurrentJobsAfterPartialRefresh(t *testing.T) {
+	ctx := context.Background()
+	f := &fakeClient{jobs: []store.Job{{ID: 1, Status: store.JobStatusError}}}
+	m := NewModel(f)
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	f.status.Jobs = map[string]int{store.JobStatusError: 2}
+	f.jobs = []store.Job{{ID: 2, Status: store.JobStatusError}, {ID: 3, Status: store.JobStatusError}}
+	f.jobsErr = errors.New("job list unavailable")
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	status, jobs, _, _, _, online := m.Snapshot()
+	if !online || status.Jobs[store.JobStatusError] != 2 || len(jobs) != 1 || jobs[0].ID != 1 {
+		t.Fatalf("expected fresh status and stale jobs: online=%v status=%+v jobs=%+v", online, status, jobs)
+	}
+	if err := m.RetryAll(ctx); !errors.Is(err, f.jobsErr) || len(f.retried) != 0 {
+		t.Fatalf("Retry All used stale jobs: error=%v retried=%v", err, f.retried)
+	}
+
+	f.jobsErr = nil
+	if err := m.RetryAll(ctx); err != nil || !reflect.DeepEqual(f.retried, []int64{2, 3}) {
+		t.Fatalf("Retry All did not use the recovered job list: error=%v retried=%v", err, f.retried)
+	}
+}
+
 func TestTrayStatePriorityGroupsAndRetryAll(t *testing.T) {
 	f := &fakeClient{status: api.Status{Language: "zh"}, retryErrs: map[int64]error{3: errors.New("no")}}
 	m := NewModel(f)
