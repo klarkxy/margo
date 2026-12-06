@@ -1327,7 +1327,7 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 		prev := m.cfgForm
 		hadInit := m.cfgFormInit
 		m.cfgForm = newConfigForm(pending.Config)
-		if hadInit && (!pending.explicit && !pending.recovered || pending.saved) {
+		if hadInit && (!pending.explicit || pending.saved) {
 			m.cfgForm.NewRepoName = prev.NewRepoName
 			m.cfgForm.NewRepoPath = prev.NewRepoPath
 			m.cfgForm.NewRepoWatch = prev.NewRepoWatch

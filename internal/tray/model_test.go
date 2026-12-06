@@ -1226,6 +1226,15 @@ func TestConfigRecoveryReplacesDirtyFormAndClearsTooltipWarning(t *testing.T) {
 	m.syncConfigFormUI()
 	m.cfgForm.Model = "unsaved"
 	m.cfgDirty = true
+	m.cfgForm.NewRepoName = "acme/widget"
+	m.cfgForm.NewRepoPath = "/tmp/widget"
+	m.cfgForm.NewRepoWatch = false
+	m.cfgForm.NewPersonLogin = "octocat"
+	m.cfgForm.NewPersonModel = "custom-model"
+	m.cfgForm.NewProvName = "custom-provider"
+	m.cfgForm.NewProvProto = "custom-protocol"
+	m.cfgForm.NewProvURL = "https://example.com/v1"
+	m.cfgForm.NewProvKeyEnv = "CUSTOM_API_KEY"
 	f.cfgErr = errors.New("invalid config")
 	if _, err := m.Refresh(ctx); err != nil || !strings.Contains(m.Tooltip(), m.Text("refreshDegraded")) {
 		t.Fatalf("config failure not shown in online tooltip: err=%v tip=%q", err, m.Tooltip())
@@ -1239,6 +1248,13 @@ func TestConfigRecoveryReplacesDirtyFormAndClearsTooltipWarning(t *testing.T) {
 	m.syncConfigFormUI()
 	if m.cfgDirty || m.cfgForm.Model != "repaired" || m.cfgBase.Model != "repaired" {
 		t.Fatalf("recovery kept stale editor state: dirty=%v form=%q baseline=%q", m.cfgDirty, m.cfgForm.Model, m.cfgBase.Model)
+	}
+	fm := m.cfgForm
+	if fm.NewRepoName != "acme/widget" || fm.NewRepoPath != "/tmp/widget" || fm.NewRepoWatch ||
+		fm.NewPersonLogin != "octocat" || fm.NewPersonModel != "custom-model" ||
+		fm.NewProvName != "custom-provider" || fm.NewProvProto != "custom-protocol" ||
+		fm.NewProvURL != "https://example.com/v1" || fm.NewProvKeyEnv != "CUSTOM_API_KEY" {
+		t.Fatalf("background recovery discarded add-item drafts: %#v", fm)
 	}
 }
 
