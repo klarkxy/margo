@@ -365,8 +365,8 @@ func PreparePR(ctx context.Context, opts PROptions) (*ReviewInput, func(), error
 		cleanup()
 		return nil, nil, err
 	}
-	propagateExclusions(set, input.Diff, false)
-	propagateExclusions(input.Diff, set, true)
+	propagateSensitiveExclusions(set, input.Diff, false)
+	propagateSensitiveExclusions(input.Diff, set, true)
 	input.Anchor = input.Diff
 	input.Diff = set
 	input.Base = opts.Since
@@ -374,28 +374,24 @@ func PreparePR(ctx context.Context, opts PROptions) (*ReviewInput, func(), error
 	return input, cleanup, nil
 }
 
-func propagateExclusions(dst, src *diff.Set, includeMissing bool) {
-	excluded := make(map[string]*diff.File)
+func propagateSensitiveExclusions(dst, src *diff.Set, includeMissing bool) {
+	excluded := make(map[string]diff.Status)
 	for _, f := range src.Files {
-		if f.ExcludedReason != "" && (excluded[f.Path] == nil || f.ExcludedReason == sensitivePathReason) {
-			excluded[f.Path] = f
+		if f.ExcludedReason == sensitivePathReason {
+			excluded[f.Path] = f.Status
 		}
 	}
 	seen := make(map[string]bool)
 	for _, f := range dst.Files {
 		seen[f.Path] = true
-		reason := f.ExcludedReason
-		if inherited := excluded[f.Path]; inherited != nil && (reason == "" || inherited.ExcludedReason == sensitivePathReason) {
-			reason = inherited.ExcludedReason
-		}
-		if reason != "" {
-			*f = diff.File{Path: f.Path, Status: f.Status, ExcludedReason: reason}
+		if _, inherited := excluded[f.Path]; inherited || f.ExcludedReason == sensitivePathReason {
+			*f = diff.File{Path: f.Path, Status: f.Status, ExcludedReason: sensitivePathReason}
 		}
 	}
 	if includeMissing {
-		for path, f := range excluded {
+		for path, status := range excluded {
 			if !seen[path] {
-				dst.Files = append(dst.Files, &diff.File{Path: path, Status: f.Status, ExcludedReason: f.ExcludedReason})
+				dst.Files = append(dst.Files, &diff.File{Path: path, Status: status, ExcludedReason: sensitivePathReason})
 			}
 		}
 		dst.Sort()

@@ -678,6 +678,34 @@ func TestPreparePRIncrementalReportsExclusionsInFullAnchor(t *testing.T) {
 	}
 }
 
+func TestPreparePRIncrementalUsesItsOwnSizeLimit(t *testing.T) {
+	origin := initRepo(t)
+	runGit(t, origin, "commit", "--allow-empty", "-m", "base")
+	base := gitOutput(t, origin, "rev-parse", "HEAD")
+	large := strings.Repeat("a line of text\n", 3001)
+	writeFile(t, origin, "large.txt", large)
+	runGit(t, origin, "add", "large.txt")
+	runGit(t, origin, "commit", "-m", "large change")
+	since := gitOutput(t, origin, "rev-parse", "HEAD")
+	writeFile(t, origin, "large.txt", large+"small incremental change\n")
+	runGit(t, origin, "commit", "-am", "small change")
+	head := gitOutput(t, origin, "rev-parse", "HEAD")
+	runGit(t, origin, "update-ref", "refs/pull/1/head", head)
+
+	input, cleanup := preparePRForTest(t, cloneRepo(t, origin), base, head, since, base)
+	defer cleanup()
+	if input.Since != since || input.Anchor == nil {
+		t.Fatalf("expected an incremental comparison with a full anchor, got since=%q and reason=%q", input.Since, input.FullReason)
+	}
+	excluded := input.Anchor.Excluded()
+	if len(excluded) != 1 || excluded[0].Path != "large.txt" || excluded[0].ExcludedReason != "size limit" {
+		t.Fatalf("expected the size limit in the full comparison: %+v", excluded)
+	}
+	if got := diff.Numbered(input.Diff.Reviewed()); !strings.Contains(got, "small incremental change") {
+		t.Fatalf("missing the incremental edit:\n%s", got)
+	}
+}
+
 func TestPreparePRIncrementalFallbacks(t *testing.T) {
 	clone, base, head := prFixture(t)
 	input, cleanup := preparePRForTest(t, clone, base, head, head, "")
