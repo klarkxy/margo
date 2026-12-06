@@ -272,7 +272,7 @@ func saveConfig(cfg Config, revision string) (string, error) {
 		return "", err
 	}
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
 	data, err := json.MarshalIndent(cfg, "", "  ")

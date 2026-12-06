@@ -95,6 +95,24 @@ func TestConfigRejectsInvalidModelIdleTimeout(t *testing.T) {
 	}
 }
 
+func TestSaveConfigCreatesPrivateDirectory(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows does not expose Unix directory permissions")
+	}
+	dir := filepath.Join(t.TempDir(), "margo")
+	t.Cleanup(SetConfigDirForTest(dir))
+	if _, err := SaveConfigAtRevision(DefaultConfig(), MissingConfigRevision); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mode := info.Mode().Perm(); mode&0o077 != 0 {
+		t.Fatalf("config directory permissions %o allow group or other access", mode)
+	}
+}
+
 func TestSaveConfigReplacesFile(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "margo")
 	t.Cleanup(SetConfigDirForTest(dir))
