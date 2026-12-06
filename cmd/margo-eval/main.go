@@ -135,6 +135,7 @@ func run(args []string) int {
 		return 1
 	}
 	defer cleanup()
+	defer func() { store.CleanupLogs(time.Now(), logSettings) }()
 	if evalCase.PR != nil {
 		input.PR = &source.PRRef{Title: evalCase.PR.Title, Body: evalCase.PR.Body, Author: evalCase.PR.Author, Issues: evalCase.PR.Issues}
 	}
