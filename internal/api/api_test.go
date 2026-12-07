@@ -198,6 +198,10 @@ func TestEnqueueAndClientError(t *testing.T) {
 	if invalidModel.Code != http.StatusBadRequest {
 		t.Fatalf("enqueue with invalid model: %d %s", invalidModel.Code, invalidModel.Body.String())
 	}
+	unknownProvider := f.request(t, "POST", "/api/jobs", "Bearer "+f.token, f.addr, `{"pr":"o/r#7","model":"typo/model"}`)
+	if unknownProvider.Code != http.StatusBadRequest {
+		t.Fatalf("enqueue with unknown provider: %d %s", unknownProvider.Code, unknownProvider.Body.String())
+	}
 	w := f.request(t, "POST", "/api/jobs", "Bearer "+f.token, f.addr, `{"pr":"o/r#7","model":"m2","effort":"high","plan":"groups","timeout":"10m","full":true}`)
 	if w.Code != 200 {
 		t.Fatalf("enqueue %d %s", w.Code, w.Body.String())

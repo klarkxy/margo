@@ -12,6 +12,13 @@ import (
 )
 
 func TestValidatePRRequest(t *testing.T) {
+	local := store.Config{AllowLocalMagpie: true}
+	if err := ValidatePRRequest(local, PRRequest{Model: "magpie/model"}); err != nil {
+		t.Fatalf("local Magpie selection: %v", err)
+	}
+	if err := ValidatePRRequest(local, PRRequest{Model: "typo/model"}); !errors.Is(err, ErrUsage) {
+		t.Fatalf("unknown local provider error = %v, want ErrUsage", err)
+	}
 	for _, req := range []PRRequest{
 		{Plan: "missing"},
 		{Timeout: "not-a-duration"},

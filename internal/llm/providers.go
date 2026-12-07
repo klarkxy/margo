@@ -10,8 +10,11 @@ import (
 
 func ValidateModelSelection(cfg store.Config, model string) error {
 	name, _, err := splitModelSelection(model)
-	if err != nil || name == "" || len(cfg.Providers) == 0 {
+	if err != nil || name == "" {
 		return err
+	}
+	if len(cfg.Providers) == 0 && name == localMagpieProviderName {
+		return nil
 	}
 	for _, provider := range cfg.Providers {
 		if provider.Name == name {

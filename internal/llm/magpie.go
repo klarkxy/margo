@@ -63,6 +63,8 @@ func ResetMagpieCache() {
 	magpieCacheMu.Unlock()
 }
 
+const localMagpieProviderName = "magpie"
+
 func DetectMagpie(ctx context.Context) (Provider, bool) {
 	path := magpieSettingsPath()
 	if path == "" {
@@ -103,7 +105,7 @@ func DetectMagpie(ctx context.Context) (Provider, bool) {
 	if err := verifyMagpieIdentity(ctx, base, expectedInstanceID, defaultHTTPClient); err != nil {
 		return Provider{}, false
 	}
-	return Provider{Name: "magpie", BaseURL: base, APIKey: key, InstanceID: expectedInstanceID}, true
+	return Provider{Name: localMagpieProviderName, BaseURL: base, APIKey: key, InstanceID: expectedInstanceID}, true
 }
 
 var magpieProbeTimeout = 2 * time.Second
