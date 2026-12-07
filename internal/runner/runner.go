@@ -415,6 +415,10 @@ func startClaimRenewal(db *store.DB, id, token string) func() {
 }
 
 func publicationDraft(db *store.DB, draft store.Draft) (store.Draft, map[string]int64, error) {
+	if draft.Posted != nil && len(draft.Posted.Rechecks) > 0 {
+		draft.Rechecks = draft.Posted.Rechecks
+		return draft, draft.Posted.RecheckCommentIDs, nil
+	}
 	commentIDs := map[string]int64{}
 	if db == nil {
 		return draft, commentIDs, nil
@@ -613,12 +617,20 @@ func Post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 	if err != nil {
 		return result, err
 	}
+	recheckCommentIDs := make(map[string]int64)
+	for _, recheck := range publication.Rechecks {
+		if id := commentIDs[recheck.ID]; id != 0 {
+			recheckCommentIDs[recheck.ID] = id
+		}
+	}
 	record := store.PostRecord{
-		ReviewID: posted.ID,
-		HTMLURL:  posted.HTMLURL,
-		PostedAt: time.Now(),
-		Dropped:  append([]string(nil), drops...),
-		Verdict:  sink.Verdict(publication, drop),
+		ReviewID:          posted.ID,
+		HTMLURL:           posted.HTMLURL,
+		PostedAt:          time.Now(),
+		Dropped:           append([]string(nil), drops...),
+		Verdict:           sink.Verdict(publication, drop),
+		Rechecks:          publication.Rechecks,
+		RecheckCommentIDs: recheckCommentIDs,
 	}
 	var markErr error
 	for attempt := 0; attempt <= 3; attempt++ {

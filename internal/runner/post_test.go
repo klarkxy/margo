@@ -650,6 +650,10 @@ func TestPostedReviewKeepsVerdictAfterPriorFindingIsResolved(t *testing.T) {
 	if !strings.Contains(payload.Body, want) {
 		t.Fatalf("published body missing %q:\n%s", want, payload.Body)
 	}
+	wantBlocker := "- 🟠 **Open:** bug title (`x.go:10`) · [Original comment](https://example.test/o/r/pull/7#discussion_r501)"
+	if !strings.Contains(payload.Body, wantBlocker) {
+		t.Fatalf("published body missing %q:\n%s", wantBlocker, payload.Body)
+	}
 	resolution := store.Draft{
 		Owner: first.Owner, Repo: first.Repo, Number: first.Number, HeadSHA: first.HeadSHA,
 		Rechecks: []finding.Recheck{{ID: "f1", Status: finding.RecheckResolved, Severity: finding.SeverityHigh}},
@@ -670,6 +674,9 @@ func TestPostedReviewKeepsVerdictAfterPriorFindingIsResolved(t *testing.T) {
 	}
 	if !strings.Contains(preview, want) {
 		t.Fatalf("posted preview missing original verdict %q:\n%s", want, preview)
+	}
+	if !strings.Contains(preview, payload.Body) {
+		t.Fatalf("posted preview missing original body:\n%s\npreview:\n%s", payload.Body, preview)
 	}
 }
 
