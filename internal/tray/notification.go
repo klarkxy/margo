@@ -27,6 +27,13 @@ func (n *notificationDetail) pullURL() string {
 	return fmt.Sprintf("https://github.com/%s/pull/%d", n.repo, n.number)
 }
 
+func (n *notificationDetail) prOnly() *notificationDetail {
+	if n == nil {
+		return nil
+	}
+	return &notificationDetail{repo: n.repo, number: n.number}
+}
+
 func (m *Model) OpenNotification(ctx context.Context, event Event) {
 	var repo, draftID string
 	var number int
@@ -97,7 +104,7 @@ func (m *Model) showNotificationPR(target *notificationDetail) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.notification == target {
-		m.notification = &notificationDetail{repo: target.repo, number: target.number}
+		m.notification = target.prOnly()
 	}
 }
 

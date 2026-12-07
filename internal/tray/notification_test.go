@@ -182,3 +182,28 @@ func TestNotificationJobPRShowsGitHubLinkWithoutPullRecord(t *testing.T) {
 		t.Error("job-only PR is missing its GitHub link")
 	}
 }
+
+func TestLeavingNotificationFocusRetainsPR(t *testing.T) {
+	for _, control := range []string{"filterPending", "wbModeJobs"} {
+		t.Run(control, func(t *testing.T) {
+			other := draft("different-pr")
+			other.Number = 8
+			m := NewModel(&fakeClient{status: api.Status{Language: "en"}, drafts: []store.Draft{other}})
+			if _, err := m.Refresh(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			m.Select("o/r", 7)
+			m.notification = &notificationDetail{repo: "o/r", number: 7, loading: true}
+			tt := ui.NewTester(m.View, 1180, 760)
+			if err := tt.Click(m.Text(control)); err != nil {
+				t.Fatal(err)
+			}
+			if target := m.notificationView(); target == nil || target.loading || target.number != 7 {
+				t.Fatalf("control %q did not exit focus to the target PR: %+v", control, target)
+			}
+			if repo, number := m.Selection(); repo != "o/r" || number != 7 {
+				t.Fatalf("control %q switched selection to %s#%d", control, repo, number)
+			}
+		})
+	}
+}

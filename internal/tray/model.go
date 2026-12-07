@@ -1311,7 +1311,7 @@ func (m *Model) SetWBMode(mode int) {
 	m.mu.Lock()
 	m.wbMode = max(0, min(1, mode))
 	if m.wbMode == 1 {
-		m.notification = nil
+		m.notification = m.notification.prOnly()
 	}
 	m.mu.Unlock()
 }

@@ -667,7 +667,7 @@ func (m *Model) sidebar(c *ui.Context, jobs []store.Job, allGroups []RepoGroup, 
 			m.filterTabs(c)
 			if query != m.searchQuery || filter != m.filterTab {
 				m.mu.Lock()
-				m.notification = nil
+				m.notification = m.notification.prOnly()
 				m.mu.Unlock()
 			}
 
