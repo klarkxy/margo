@@ -76,6 +76,17 @@ func (s *Service) unclaimableRepos() []string {
 	return repos
 }
 
+// writeReviewAvailable reports whether the review account is confirmed to
+// have write access to the repo. Locked conversations can only be reviewed
+// by collaborators, so unconfirmed access must treat locked pull requests as
+// ineligible.
+func (s *Service) writeReviewAvailable(owner, repo string) bool {
+	s.mu.Lock()
+	status := s.repoAccess[strings.ToLower(owner+"/"+repo)]
+	s.mu.Unlock()
+	return status.WriteReview == gh.AccessAvailable
+}
+
 func (s *Service) CanWriteReview(owner, repo string) error {
 	s.mu.Lock()
 	status := s.repoAccess[strings.ToLower(owner+"/"+repo)]

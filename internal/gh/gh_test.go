@@ -201,6 +201,11 @@ func TestIssueRefs(t *testing.T) {
 		{"https://github.com/OWNER/REPO/pull/15", []int{15}},
 		{"&#16 x#17 /#18 other/repo#19 #20", []int{20}},
 		{"#1 #2 #3 #4", []int{1, 2, 3}},
+		{"use the color `#090812` here", nil},
+		{"inline `#12` but real #13", []int{13}},
+		{"```" + "\n" + "fixes #14" + "\n" + "```" + "\n" + "and #15", []int{15}},
+		{"#016 is leading zero", nil},
+		{"owner/repo#016 leading zero but cross-repo form keeps working for #7", []int{16, 7}},
 	}
 	for _, tc := range cases {
 		got := IssueRefs(tc.body, "owner", "repo", 99)
