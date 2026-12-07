@@ -309,8 +309,10 @@ func migrateLegacyGrokSelection(cfg *Config) {
 		migrate(&cfg.People[i].Model)
 	}
 	if previous, ok := cfg.Models[oldID]; ok {
-		if _, exists := cfg.Models[newID]; !exists {
-			cfg.Models[newID] = previous
+		current := cfg.Models[newID]
+		cfg.Models[newID] = ModelSettings{
+			Effort:      firstRunString(current.Effort, previous.Effort),
+			IdleTimeout: firstRunString(current.IdleTimeout, previous.IdleTimeout),
 		}
 		delete(cfg.Models, oldID)
 	}

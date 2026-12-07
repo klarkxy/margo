@@ -185,6 +185,32 @@ func TestLoadConfigMigratesLegacyGrokSelectionUnlessAutoProviderExists(t *testin
 	}
 }
 
+func TestLoadConfigMergesLegacyGrokOverrides(t *testing.T) {
+	t.Cleanup(SetConfigDirForTest(t.TempDir()))
+	for _, tc := range []struct {
+		current, want ModelSettings
+	}{
+		{current: ModelSettings{Effort: "low"}, want: ModelSettings{Effort: "low", IdleTimeout: "4m"}},
+		{current: ModelSettings{IdleTimeout: "0s"}, want: ModelSettings{Effort: "high", IdleTimeout: "0s"}},
+	} {
+		cfg := DefaultConfig()
+		cfg.Models = map[string]ModelSettings{
+			"auto/grok-4.7":   {Effort: "high", IdleTimeout: "4m"},
+			"//auto/grok-4.7": tc.current,
+		}
+		if err := SaveConfig(cfg); err != nil {
+			t.Fatal(err)
+		}
+		got, err := LoadConfig()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got.Models) != 1 || got.Models["//auto/grok-4.7"] != tc.want {
+			t.Errorf("migrated overrides = %#v, want %#v", got.Models, tc.want)
+		}
+	}
+}
+
 func TestInvalidConfigWithoutFallbackCannotBeOverwritten(t *testing.T) {
 	dir := t.TempDir()
 	t.Cleanup(SetConfigDirForTest(dir))
