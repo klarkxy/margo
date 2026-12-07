@@ -1465,14 +1465,14 @@ func (m *Model) rechecksAndButtons(c *ui.Context, item PRItem) {
 			m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, item.Repo, item.Number) })
 		}
 		ui.Spacer(c)
-		if dohnaButton(c, m.Text("discardDraft"), variantDanger).Clicked() {
+		if dohnaButton(c, m.Text("discardDraft"), variantDanger).Disabled(m.isPostingDraft(draft.ID)).Clicked() {
 			m.Run(func(ctx context.Context) error { return m.DiscardDraft(ctx, draft.ID) })
 		}
 	})
 }
 
 func (m *Model) publishButton(c *ui.Context, draftID string) {
-	if dohnaButtonStyled(c, m.Text("publish")+" ->", variantPrimary, 18, 9, 13).Clicked() {
+	if dohnaButtonStyled(c, m.Text("publish")+" ->", variantPrimary, 18, 9, 13).Disabled(m.isPostingDraft(draftID)).Clicked() {
 		m.Run(func(ctx context.Context) error { return m.PreparePublish(ctx, draftID) })
 	}
 }
@@ -1499,7 +1499,7 @@ func (m *Model) warningsView(c *ui.Context, repo string, number int) {
 }
 
 func (m *Model) publishDialog(c *ui.Context) {
-	confirm := m.publishState()
+	confirm, posting := m.publishDialogState()
 	if confirm == nil {
 		return
 	}
@@ -1509,6 +1509,10 @@ func (m *Model) publishDialog(c *ui.Context) {
 		head = "—"
 	}
 	pal := dohnaPal(c)
+	title := m.Text("confirmPublish")
+	if posting {
+		title = m.Text("publishingDraft")
+	}
 	ui.DialogBase(c, &open, func(backdrop, panel ui.Element) {
 		backdrop.Background(dohnaInk.Alpha(0.76))
 		panel.
@@ -1533,7 +1537,7 @@ func (m *Model) publishDialog(c *ui.Context) {
 				Shrink(0).
 				Children(func() {
 					dohnaSticker(c, m.Text("previewHint"), dohnaYellow, dohnaInk, -1.5)
-					ui.Text(c, m.Text("confirmPublish")).FontSize(16).Bold().TextColor(dohnaPureWhite)
+					ui.Text(c, title).FontSize(16).Bold().TextColor(dohnaPureWhite)
 				})
 
 			ui.Column(c).Grow(1).Padding(16).Gap(12).Children(func() {
@@ -1558,17 +1562,17 @@ func (m *Model) publishDialog(c *ui.Context) {
 
 				ui.Row(c).Gap(10).AlignItems(ui.Center).Shrink(0).Children(func() {
 					ui.Spacer(c)
-					if dohnaButton(c, m.Text("cancel"), variantSecondary).Clicked() {
+					if dohnaButton(c, m.Text("cancel"), variantSecondary).Disabled(posting).Clicked() {
 						m.CancelPublish()
 					}
-					if dohnaButtonStyled(c, m.Text("confirmPublish")+" ->", variantPrimary, 18, 8, 13.5).Clicked() {
+					if dohnaButtonStyled(c, m.Text("confirmPublish")+" ->", variantPrimary, 18, 8, 13.5).Disabled(posting).Clicked() {
 						m.Run(func(ctx context.Context) error { return m.ConfirmPublish(ctx, confirm) })
 					}
 				})
 			})
 		})
 	})
-	if !open {
+	if !open && !posting {
 		m.CancelPublish()
 	}
 }

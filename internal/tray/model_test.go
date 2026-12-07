@@ -1044,11 +1044,66 @@ func TestPublishUsesRenderedSnapshotAfterPreviewReplacement(t *testing.T) {
 	if err := m.ConfirmPublish(ctx, latest); err == nil || f.postCalls != 1 {
 		t.Fatalf("replacement confirmation returned %v with %d post calls", err, f.postCalls)
 	}
-	if err := m.PreparePublish(ctx, d.ID); err != nil {
-		t.Fatal(err)
+	f.drafts[0].Status = store.DraftPosted
+	if err := m.PreparePublish(ctx, d.ID); err == nil || m.ActionError() != err {
+		t.Fatalf("posted draft returned %v with visible error %v", err, m.ActionError())
 	}
 	if m.publishState() != nil {
 		t.Fatal("preview reopened the posted draft confirmation")
+	}
+	if got := m.WarningsForPR("o/r", 7); len(got) != 0 {
+		t.Fatalf("new preview retained old post warnings: %v", got)
+	}
+	f.drafts[0].Status = store.DraftOpen
+	if err := m.PreparePublish(ctx, d.ID); err != nil {
+		t.Fatal(err)
+	}
+	if confirm := m.publishState(); confirm == nil || confirm.draftID != d.ID || m.ActionError() != nil {
+		t.Fatalf("server reported an open draft but did not reopen cleanly: %+v, %v", confirm, m.ActionError())
+	}
+}
+
+type postingClient struct {
+	*fakeClient
+	beforePostReturns func()
+}
+
+func (f *postingClient) PostDraft(ctx context.Context, id string, drops []string) (runner.PostResult, error) {
+	f.beforePostReturns()
+	return f.fakeClient.PostDraft(ctx, id, drops)
+}
+
+func TestPublishDialogCannotCancelInFlightPost(t *testing.T) {
+	ctx := context.Background()
+	d := draft("d1")
+	f := &postingClient{fakeClient: &fakeClient{drafts: []store.Draft{d}, postErr: errors.New("post failed")}}
+	m := NewModel(f)
+	m.SetDropped(d.ID, "b", true)
+	if err := m.PreparePublish(ctx, d.ID); err != nil {
+		t.Fatal(err)
+	}
+	confirm := m.publishState()
+	f.beforePostReturns = func() {
+		m.CancelPublish()
+		if shown, posting := m.publishDialogState(); shown != confirm || !posting {
+			t.Fatalf("cancel hid the posting confirmation: %+v, posting=%v", shown, posting)
+		}
+		if !m.isPostingDraft(d.ID) || m.isPostingDraft("d2") {
+			t.Fatal("posting did not disable actions for only the affected draft")
+		}
+		if got := m.DropList(d.ID); !reflect.DeepEqual(got, []string{"b"}) {
+			t.Fatalf("in-flight cancellation lost drop selection: %v", got)
+		}
+	}
+	if err := m.ConfirmPublish(ctx, confirm); err != f.postErr {
+		t.Fatalf("post returned %v, want %v", err, f.postErr)
+	}
+	if shown, posting := m.publishDialogState(); shown != confirm || posting {
+		t.Fatalf("failed post did not restore the confirmation: %+v, posting=%v", shown, posting)
+	}
+	m.CancelPublish()
+	if m.publishState() != nil {
+		t.Fatal("confirmation could not be canceled after the post returned")
 	}
 }
 
