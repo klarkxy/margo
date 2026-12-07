@@ -18,17 +18,22 @@ import (
 
 func TestDraftPreviewMatchesPost(t *testing.T) {
 	db, draft := saveCLIClaimableDraft(t)
+	draft.HTMLURL = "https://github.com/o/r/pull/7"
 	draft.Findings[0].Inline = true
 	draft.Findings = append(draft.Findings,
 		finding.Finding{ID: "keep", Kind: finding.KindBug, Path: "y.go", StartLine: 2, EndLine: 4, Inline: true, Title: "kept finding"},
 		finding.Finding{ID: "investigate", Kind: finding.KindInvestigate, Path: "z.go", StartLine: 1, EndLine: 1, Inline: true, Title: "unverified finding"},
 	)
+	draft.Rechecks = []finding.Recheck{{
+		ID: "unclear", Status: finding.RecheckUnclear, Severity: finding.SeverityCritical,
+		Title: "Unverified fallback", Path: "fallback.go", StartLine: 3, Note: "The fallback still needs verification.",
+	}}
 	if err := db.SaveDraft(&draft); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.UpsertPRFindings([]store.PRFinding{{
-		Repo: "o/r", Number: 7, Status: store.PRFindingOpen,
-		Finding: finding.Finding{ID: "prior", Kind: finding.KindBug, Severity: finding.SeverityHigh, Title: "prior finding"},
+		Repo: "o/r", Number: 7, Status: store.PRFindingOpen, CommentID: 42,
+		Finding: finding.Finding{ID: "prior", Kind: finding.KindBug, Severity: finding.SeverityHigh, Title: "prior finding", Path: "prior.go", StartLine: 8},
 	}}); err != nil {
 		t.Fatal(err)
 	}
@@ -64,6 +69,15 @@ func TestDraftPreviewMatchesPost(t *testing.T) {
 	}
 	if !strings.Contains(preview.Body, "Review: changes-requested") {
 		t.Fatalf("preview did not account for the prior finding: %q", preview.Body)
+	}
+	for _, want := range []string{
+		"## Open / unclear rechecks",
+		"🟠 **Open:** prior finding (`prior.go:8`) · [Original comment](https://github.com/o/r/pull/7#discussion_r42)",
+		"🔴 **Unclear:** Unverified fallback (`fallback.go:3`) — The fallback still needs verification.",
+	} {
+		if !strings.Contains(preview.Body, want) {
+			t.Errorf("preview body missing %q: %q", want, preview.Body)
+		}
 	}
 	if len(preview.Comments) != 1 || preview.Comments[0].Path != "y.go" || preview.Comments[0].StartLine != 2 || preview.Comments[0].Line != 4 {
 		t.Fatalf("unexpected preview comments: %#v", preview.Comments)
