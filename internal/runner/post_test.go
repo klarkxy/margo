@@ -443,7 +443,7 @@ func TestPostRebuttedFindingRecordsExplainedApproval(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(rows) != 1 || rows[0].Status != finding.RecheckRebutted || rows[0].LastCheckedHead != head {
+	if len(rows) != 1 || rows[0].Status != store.PRFindingRebutted || rows[0].LastCheckedHead != head {
 		t.Fatalf("unexpected finding rows: %#v", rows)
 	}
 	d.Rechecks = nil

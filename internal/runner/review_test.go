@@ -244,7 +244,7 @@ func TestReviewPRUsesPostedBaselineAndThreadReplies(t *testing.T) {
 		ID: finding.Fingerprint(finding.KindBug, "x.go", "Rebutted finding"), Kind: finding.KindBug,
 		Severity: finding.SeverityHigh, Path: "x.go", StartLine: 3, EndLine: 3, Title: "Rebutted finding",
 	}
-	rebutted.Status = finding.RecheckRebutted
+	rebutted.Status = store.PRFindingRebutted
 	rebutted.CommentID = 43
 	if err := db.UpsertPRFindings([]store.PRFinding{rebutted}); err != nil {
 		t.Fatal(err)
