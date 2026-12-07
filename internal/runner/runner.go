@@ -144,6 +144,17 @@ func validatePRModel(cfg store.Config, model string) error {
 var executeReview = ExecuteReview
 
 func ReviewPR(ctx context.Context, d Deps, req PRRequest) (PRResult, error) {
+	out, err := PreparePRReview(ctx, d, req)
+	if err != nil {
+		return out, err
+	}
+	err = d.DB.SaveDraft(&out.Draft)
+	return out, err
+}
+
+// PreparePRReview builds a draft without saving it so job owners can commit it
+// in the same transaction as job completion.
+func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, error) {
 	out := PRResult{}
 	if err := ValidatePRRequest(d.Config, req); err != nil {
 		return out, err
@@ -406,10 +417,6 @@ func ReviewPR(ctx context.Context, d Deps, req PRRequest) (PRResult, error) {
 	if d.Tracker != nil {
 		d.Tracker.Stage("save")
 	}
-	if err := d.DB.SaveDraft(&draft); err != nil {
-		return out, err
-	}
-	out.Draft = draft
 	return out, nil
 }
 
@@ -814,21 +821,27 @@ func reconcileReview(ctx context.Context, db *store.DB, client *gh.Client, draft
 }
 
 func Post(ctx context.Context, d Deps, draftID string, drops []string, confirm func(draft store.Draft, preview string) bool) (PostResult, error) {
-	return post(ctx, d, draftID, drops, confirm, "")
+	return post(ctx, d, draftID, drops, confirm, "", d.DB.ClaimDraft)
+}
+
+func AutoPost(ctx context.Context, d Deps, jobID int64, draftID string) (PostResult, error) {
+	return post(ctx, d, draftID, nil, func(store.Draft, string) bool { return true }, "", func(id string) (store.Draft, string, error) {
+		return d.DB.ClaimServiceAutoPostDraft(jobID, id)
+	})
 }
 
 func Reconcile(ctx context.Context, d Deps, draftID, intentID string) (PostResult, error) {
 	if intentID == "" {
 		return PostResult{}, usageErrorf("publish intent ID is required")
 	}
-	return post(ctx, d, draftID, nil, nil, intentID)
+	return post(ctx, d, draftID, nil, nil, intentID, d.DB.ClaimDraft)
 }
 
-func post(ctx context.Context, d Deps, draftID string, drops []string, confirm func(draft store.Draft, preview string) bool, intentID string) (PostResult, error) {
+func post(ctx context.Context, d Deps, draftID string, drops []string, confirm func(draft store.Draft, preview string) bool, intentID string, claim func(string) (store.Draft, string, error)) (PostResult, error) {
 	if d.DB == nil {
 		return PostResult{}, fmt.Errorf("runner DB is nil")
 	}
-	draft, token, err := d.DB.ClaimDraft(draftID)
+	draft, token, err := claim(draftID)
 	if err != nil {
 		return PostResult{}, claimPostError(draftID, err)
 	}

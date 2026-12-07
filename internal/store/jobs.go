@@ -187,6 +187,10 @@ func (db *DB) StartDirectJob(repo string, number int, request string) (int64, er
 }
 
 func (db *DB) UpdateJob(id int64, u JobUpdate) error {
+	return updateJob(db.sql, id, u)
+}
+
+func updateJob(w serviceWriter, id int64, u JobUpdate) error {
 	sets := []string{}
 	args := []any{}
 	add := func(column string, value *string) {
@@ -210,7 +214,7 @@ func (db *DB) UpdateJob(id int64, u JobUpdate) error {
 		return nil
 	}
 	args = append(args, id)
-	result, err := db.sql.Exec(`UPDATE jobs SET `+strings.Join(sets, ", ")+` WHERE id = ?`, args...)
+	result, err := w.Exec(`UPDATE jobs SET `+strings.Join(sets, ", ")+` WHERE id = ?`, args...)
 	if err != nil {
 		return err
 	}
@@ -240,19 +244,24 @@ func (db *DB) HeartbeatJob(id int64) error {
 }
 
 func (db *DB) FinishJob(id int64, status, errText string) error {
-	return db.finishJob(id, status, errText, JobPublication{PublishStatus: JobPublishNone})
+	return finishJob(db.sql, id, status, errText, JobPublication{PublishStatus: JobPublishNone})
 }
 
 func (db *DB) FinishJobWithPublish(id int64, publication JobPublication) error {
-	return db.finishJob(id, JobStatusDone, "", publication)
+	return finishJob(db.sql, id, JobStatusDone, "", publication)
 }
 
-func (db *DB) finishJob(id int64, status, errText string, publication JobPublication) error {
+func finishJob(w serviceWriter, id int64, status, errText string, publication JobPublication) error {
+	switch status {
+	case JobStatusDone, JobStatusError, JobStatusCanceled:
+	default:
+		return fmt.Errorf("invalid terminal job status %q", status)
+	}
 	warnings, err := json.Marshal(publication.PublishWarnings)
 	if err != nil {
 		return err
 	}
-	result, err := db.sql.Exec(`UPDATE jobs SET status = ?, error = ?, finished_at = ?, publish_status = ?, publish_error = ?, publish_warnings = ? WHERE id = ?`,
+	result, err := w.Exec(`UPDATE jobs SET status = ?, error = ?, finished_at = ?, publish_status = ?, publish_error = ?, publish_warnings = ? WHERE id = ?`,
 		status, errText, time.Now().UnixMilli(), publication.PublishStatus, publication.PublishError, string(warnings), id)
 	if err != nil {
 		return err
@@ -262,9 +271,17 @@ func (db *DB) finishJob(id int64, status, errText string, publication JobPublica
 		return err
 	}
 	if affected == 0 {
-		return fmt.Errorf("job %d not found", id)
+		return fmt.Errorf("%w or missing: %d", ErrJobNotRunning, id)
 	}
 	return nil
+}
+
+func getJob(q interface{ QueryRow(string, ...any) *sql.Row }, id int64) (Job, error) {
+	job, err := scanJob(q.QueryRow(`SELECT `+jobColumns+` FROM jobs WHERE id = ?`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Job{}, fmt.Errorf("%w: %d", ErrJobNotFound, id)
+	}
+	return job, err
 }
 
 func (db *DB) GetJob(id int64) (Job, error) {

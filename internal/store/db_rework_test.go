@@ -485,8 +485,8 @@ func TestOpenUpgradesV8DatabaseToV9(t *testing.T) {
 	}
 	defer db.Close()
 	var version int
-	if err := db.sql.QueryRow(`SELECT version FROM schema_version`).Scan(&version); err != nil || version != 9 {
-		t.Fatalf("schema version = %d, %v; want 9", version, err)
+	if err := db.sql.QueryRow(`SELECT version FROM schema_version`).Scan(&version); err != nil || version != SchemaVersion {
+		t.Fatalf("schema version = %d, %v; want %d", version, err, SchemaVersion)
 	}
 	var status, publishError, warnings string
 	var stageChangedAt int64

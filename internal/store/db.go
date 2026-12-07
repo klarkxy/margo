@@ -15,7 +15,7 @@ import (
 	sqlite3 "modernc.org/sqlite/lib"
 )
 
-const SchemaVersion = 9
+const SchemaVersion = 10
 
 var ErrSchemaTooNew = errors.New("database schema is too new")
 
@@ -98,6 +98,7 @@ var migrations = []func(*sql.Tx) error{
 	migrateV7,
 	migrateV8,
 	migrateV9,
+	migrateV10,
 }
 
 func schemaVersionTx(tx *sql.Tx) (int, error) {
@@ -370,6 +371,20 @@ func migrateV8(tx *sql.Tx) error {
 func migrateV9(tx *sql.Tx) error {
 	_, err := tx.Exec(`ALTER TABLE pr_findings ADD COLUMN last_review_id INTEGER NOT NULL DEFAULT 0`)
 	return err
+}
+
+func migrateV10(tx *sql.Tx) error {
+	statements := []string{
+		`CREATE TABLE watch_attempts(id INTEGER PRIMARY KEY, job_id INTEGER NOT NULL, started_at INTEGER NOT NULL)`,
+		`CREATE INDEX watch_attempts_started ON watch_attempts(started_at)`,
+		`INSERT INTO watch_attempts(job_id, started_at) SELECT id, started_at FROM jobs WHERE kind = 'watch' AND started_at IS NOT NULL`,
+	}
+	for _, stmt := range statements {
+		if _, err := tx.Exec(stmt); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 var renameDir = os.Rename

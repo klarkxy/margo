@@ -193,6 +193,23 @@ func (db *DB) SaveDraft(d *Draft) error {
 	if d == nil {
 		return fmt.Errorf("draft is nil")
 	}
+	tx, err := db.sql.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	saved := *d
+	if err := saveDraftTx(tx, &saved); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	*d = saved
+	return nil
+}
+
+func saveDraftTx(tx *sql.Tx, d *Draft) error {
 	if d.CreatedAt.IsZero() {
 		d.CreatedAt = time.Now()
 	}
@@ -202,16 +219,6 @@ func (db *DB) SaveDraft(d *Draft) error {
 			return err
 		}
 	}
-	tx, err := db.sql.Begin()
-	if err != nil {
-		return err
-	}
-	committed := false
-	defer func() {
-		if !committed {
-			_ = tx.Rollback()
-		}
-	}()
 	isNew := true
 	existingStatus := ""
 	existingData := ""
@@ -263,22 +270,22 @@ func (db *DB) SaveDraft(d *Draft) error {
 		d.ID, strings.ToLower(d.Owner), strings.ToLower(d.Repo), d.Number, d.HeadSHA, d.Status, d.CreatedAt.UnixMilli(), data); err != nil {
 		return err
 	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	committed = true
 	return nil
 }
 
 const activePostingLeaseSQL = `posting != 0 AND COALESCE(posting_at >= ?, 1)`
 
 func (db *DB) LoadDraft(id string) (Draft, error) {
+	return loadDraft(db.sql, id)
+}
+
+func loadDraft(q interface{ QueryRow(string, ...any) *sql.Row }, id string) (Draft, error) {
 	if err := validDraftID(id); err != nil {
 		return Draft{}, err
 	}
 	var data string
 	var posting bool
-	err := db.sql.QueryRow(`SELECT data, `+activePostingLeaseSQL+` FROM drafts WHERE id = ?`,
+	err := q.QueryRow(`SELECT data, `+activePostingLeaseSQL+` FROM drafts WHERE id = ?`,
 		time.Now().Add(-draftPostingLease).UnixMilli(), id).Scan(&data, &posting)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Draft{}, fmt.Errorf("%w: %s", ErrDraftNotFound, id)
@@ -349,36 +356,37 @@ func writeDraftDataStatusTx(tx *sql.Tx, id, status string) error {
 }
 
 func (db *DB) DiscardDraft(id string) error {
-	if err := validDraftID(id); err != nil {
-		return err
-	}
 	tx, err := db.sql.Begin()
 	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := discardDraftTx(tx, id); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func discardDraftTx(tx *sql.Tx, id string) error {
+	if err := validDraftID(id); err != nil {
 		return err
 	}
 	reclaimBefore := time.Now().Add(-draftPostingLease).UnixMilli()
 	result, err := tx.Exec(`UPDATE drafts SET status = ?, posting = 0, posting_at = NULL, posting_token = NULL WHERE id = ? AND status IN (?, ?) AND (posting = 0 OR posting_at < ?) AND json_extract(data, '$.publish_intent.id') IS NULL`, DraftDiscarded, id, DraftOpen, DraftStale, reclaimBefore)
 	if err != nil {
-		_ = tx.Rollback()
 		return err
 	}
 	affected, err := result.RowsAffected()
 	if err != nil {
-		_ = tx.Rollback()
 		return err
 	}
 	if affected == 1 {
-		if err := writeDraftDataStatusTx(tx, id, DraftDiscarded); err != nil {
-			_ = tx.Rollback()
-			return err
-		}
-		return tx.Commit()
+		return writeDraftDataStatusTx(tx, id, DraftDiscarded)
 	}
 	var status string
 	var posting bool
 	var pending sql.NullString
 	err = tx.QueryRow(`SELECT status, (`+activePostingLeaseSQL+`), json_extract(data, '$.publish_intent.id') FROM drafts WHERE id = ?`, reclaimBefore, id).Scan(&status, &posting, &pending)
-	_ = tx.Rollback()
 	if errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("%w: %s", ErrDraftNotFound, id)
 	}
@@ -411,6 +419,13 @@ func newPostingToken() (string, error) {
 const draftPostingLease = 5 * time.Minute
 
 func (db *DB) ClaimDraft(id string) (Draft, string, error) {
+	return claimDraft(db.sql, id, "")
+}
+
+func claimDraft(q interface {
+	serviceWriter
+	QueryRow(string, ...any) *sql.Row
+}, id, tokenPrefix string) (Draft, string, error) {
 	if err := validDraftID(id); err != nil {
 		return Draft{}, "", err
 	}
@@ -418,9 +433,10 @@ func (db *DB) ClaimDraft(id string) (Draft, string, error) {
 	if err != nil {
 		return Draft{}, "", err
 	}
+	token = tokenPrefix + token
 	now := time.Now().UnixMilli()
 	reclaimBefore := now - draftPostingLease.Milliseconds()
-	result, err := db.sql.Exec(`UPDATE drafts SET posting = 1, posting_at = ?, posting_token = ? WHERE id = ? AND (status = ? OR json_extract(data, '$.publish_intent.id') IS NOT NULL) AND (posting = 0 OR posting_at < ?)`, now, token, id, DraftOpen, reclaimBefore)
+	result, err := q.Exec(`UPDATE drafts SET posting = 1, posting_at = ?, posting_token = ? WHERE id = ? AND (status = ? OR json_extract(data, '$.publish_intent.id') IS NOT NULL) AND (posting = 0 OR posting_at < ?)`, now, token, id, DraftOpen, reclaimBefore)
 	if err != nil {
 		return Draft{}, "", err
 	}
@@ -429,10 +445,10 @@ func (db *DB) ClaimDraft(id string) (Draft, string, error) {
 		return Draft{}, "", err
 	}
 	if affected == 1 {
-		draft, err := db.LoadDraft(id)
+		draft, err := loadDraft(q, id)
 		return draft, token, err
 	}
-	draft, err := db.LoadDraft(id)
+	draft, err := loadDraft(q, id)
 	if err != nil {
 		return Draft{}, "", err
 	}

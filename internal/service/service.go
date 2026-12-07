@@ -76,7 +76,7 @@ func New(opts Options) *Service {
 		opts.LoadConfig = store.LoadConfig
 	}
 	if opts.Review == nil {
-		opts.Review = runner.ReviewPR
+		opts.Review = runner.PreparePRReview
 	}
 	if opts.Now == nil {
 		opts.Now = time.Now
@@ -222,14 +222,22 @@ func (s *Service) tickWithSettings(ctx context.Context, cfg store.Config, settin
 
 func (s *Service) Run(ctx context.Context) error {
 	readiness := Ready
-	if err := s.db.RecoverRunningServiceJobs(); err != nil {
-		s.logf("recover running jobs: %v", err)
-		readiness = RecoveryFailed
-	}
 	cfg, settings, err := s.settings()
 	if err != nil {
 		s.logOnce("settings", err)
-	} else {
+		var recoveryConfig store.Config
+		recoveryConfig.Watch.Debounce = cfg.Watch.Debounce
+		if recoverySettings, rerr := store.ResolveWatch(recoveryConfig); rerr == nil {
+			settings.Debounce = recoverySettings.Debounce
+		} else if fallback, ferr := store.ResolveWatch(store.Config{}); ferr == nil {
+			settings.Debounce = fallback.Debounce
+		}
+	}
+	if rerr := s.db.RecoverRunningServiceJobs(settings.Debounce); rerr != nil {
+		s.logf("recover running jobs: %v", rerr)
+		readiness = RecoveryFailed
+	}
+	if err == nil {
 		s.cleanupLogs(settings.Logs)
 		for _, repo := range cfg.Repos {
 			if repo.Path != "" {
@@ -396,25 +404,18 @@ func (s *Service) applyPolledRepo(ctx context.Context, settings store.WatchSetti
 	if res.err != nil {
 		return res.err
 	}
-	if data, err := json.Marshal(res.updatedCache); err == nil {
-		newCacheText := string(data)
-		if newCacheText != res.oldCacheText {
-			_ = s.db.SavePullsCache(res.repo, newCacheText)
-		}
-	}
 	now := s.now()
 	seen := map[int]bool{}
 	for _, ghPull := range res.pulls {
 		seen[ghPull.Number] = true
 		stored, getErr := s.db.GetPull(res.repo, ghPull.Number)
+		if getErr != nil && !errors.Is(getErr, store.ErrPullNotFound) {
+			return getErr
+		}
 		exists := getErr == nil
 		headSeen := now
-		headChanged := true
-		if exists && strings.EqualFold(stored.HeadSHA, ghPull.HeadSHA) {
-			headChanged = false
-			if stored.HeadSeenAt != nil {
-				headSeen = *stored.HeadSeenAt
-			}
+		if exists && strings.EqualFold(stored.HeadSHA, ghPull.HeadSHA) && stored.HeadSeenAt != nil {
+			headSeen = *stored.HeadSeenAt
 		}
 		matchesWho := matchWho(settings.Who, me, ghPull)
 		if !matchesWho && settings.Who == "requested" && exists && stored.Tracked && s.hasPostedDraft(res.repo, ghPull.Number) {
@@ -427,28 +428,37 @@ func (s *Service) applyPolledRepo(ctx context.Context, settings store.WatchSetti
 		}
 		updatedAt := ghPull.UpdatedAt
 		pull := store.Pull{Repo: res.repo, Number: ghPull.Number, Title: ghPull.Title, Author: ghPull.Author, AuthorAssociation: ghPull.AuthorAssociation, HTMLURL: ghPull.HTMLURL, HeadSHA: ghPull.HeadSHA, HeadSeenAt: &headSeen, Draft: ghPull.Draft, Tracked: tracked, Eligible: eligible, State: "open", UpdatedAt: &updatedAt}
+		replaced := false
 		if !exists || !pullUnchanged(stored, pull) {
-			if err := s.db.UpsertPull(pull); err != nil {
+			var previous *store.Pull
+			if exists {
+				previous = &stored
+			}
+			var err error
+			replaced, err = s.db.ObservePull(previous, pull, now.Add(settings.Debounce))
+			if err != nil {
 				return err
+			}
+			if replaced {
+				if err := s.cancelRequestedJobs(); err != nil {
+					s.logf("cancel requested jobs: %v", err)
+				}
 			}
 		}
 		if !eligible {
 			_ = s.db.RequestCancelWatch(res.repo, ghPull.Number, store.CancelStop)
-			s.cancelRequestedJobs()
-			_ = s.db.CancelQueuedWatchJobs(res.repo, ghPull.Number)
-		}
-		if exists && headChanged {
-			_ = s.db.UpdateQueuedHead(res.repo, ghPull.Number, ghPull.HeadSHA)
-			_ = s.db.SetQueuedNotBefore(res.repo, ghPull.Number, now.Add(settings.Debounce))
-			_ = s.db.RequestCancel(res.repo, ghPull.Number, store.CancelRestart)
-			s.cancelRequestedJobs()
-			for _, job := range s.db.ErrorJobs(res.repo, ghPull.Number) {
-				_ = s.db.DiscardJob(job.ID)
+			if err := s.cancelRequestedJobs(); err != nil {
+				s.logf("cancel requested jobs: %v", err)
 			}
+			_ = s.db.CancelQueuedWatchJobs(res.repo, ghPull.Number)
 		}
 		if eligible && now.Sub(headSeen) >= settings.Debounce && !s.db.HasDraftForHead(res.owner, res.repoName, ghPull.Number, ghPull.HeadSHA) && !s.db.HeadHandled(res.repo, ghPull.Number, ghPull.HeadSHA) {
 			if !settings.WaitForChecks || s.checksAllowEnqueue(ctx, settings, res.owner, res.repoName, res.repo, ghPull.Number, ghPull.HeadSHA, headSeen, now) {
-				if _, err := s.db.EnqueueJob(store.JobKindWatch, res.repo, ghPull.Number, ghPull.HeadSHA, ""); err == nil {
+				scheduled, err := s.db.ScheduleWatch(pull, res.owner, res.repoName, now, settings.Debounce)
+				if err != nil {
+					return err
+				}
+				if scheduled {
 					s.Wake()
 				}
 			}
@@ -463,7 +473,15 @@ func (s *Service) applyPolledRepo(ctx context.Context, settings store.WatchSetti
 			closeErr = err
 		}
 	}
-	return closeErr
+	if closeErr != nil {
+		return closeErr
+	}
+	if data, err := json.Marshal(res.updatedCache); err != nil {
+		return err
+	} else if newCacheText := string(data); newCacheText != res.oldCacheText {
+		return s.db.SavePullsCache(res.repo, newCacheText)
+	}
+	return nil
 }
 
 // repoGitDir locates the clone whose refs/margo/pull refs track a watched
@@ -1044,7 +1062,9 @@ func (s *Service) reconcileVanishedRepos(ctx context.Context, repos []store.Repo
 		}
 	}
 	if len(vanished) > 0 || len(unwatched) > 0 {
-		s.cancelRequestedJobs()
+		if err := s.cancelRequestedJobs(); err != nil {
+			s.logf("cancel requested jobs: %v", err)
+		}
 	}
 	s.mu.Lock()
 	for repo := range s.pendingReconcile {
@@ -1098,7 +1118,7 @@ func (s *Service) runningCount() int {
 	return len(s.running)
 }
 
-func (s *Service) cancelRequestedJobs() {
+func (s *Service) cancelRequestedJobs() error {
 	s.mu.Lock()
 	jobs := make([]struct {
 		id     int64
@@ -1111,11 +1131,16 @@ func (s *Service) cancelRequestedJobs() {
 		}{id, cancel})
 	}
 	s.mu.Unlock()
+	var errs []error
 	for _, job := range jobs {
-		if s.db.CancelRequested(job.id) != 0 {
+		stored, err := s.db.GetJob(job.id)
+		if err != nil {
+			errs = append(errs, err)
+		} else if stored.CancelRequested != 0 {
 			job.cancel()
 		}
 	}
+	return errors.Join(errs...)
 }
 
 func (s *Service) WorkOnce(ctx context.Context) error {
@@ -1137,15 +1162,18 @@ func (s *Service) workOnceWithSettings(ctx context.Context, cfg store.Config, se
 	s.pool.Resize(workerLimit)
 	maxActive := settings.MaxJobs
 	now := s.now()
-	_ = s.db.ExpireDirectJobs(now.Add(-store.DirectJobHeartbeatTimeout))
-	s.cancelRequestedJobs()
+	if err := s.db.ExpireDirectJobs(now.Add(-store.DirectJobHeartbeatTimeout)); err != nil {
+		return err
+	}
+	if err := s.cancelRequestedJobs(); err != nil {
+		return err
+	}
 	for s.runningCount() < maxActive {
 		jobParent, closeLane, admitted := s.pool.Admit(ctx)
 		if !admitted {
 			break
 		}
-		allowWatch := s.db.CountWatchStartedSince(now.Add(-time.Hour)) < settings.PerHour && s.db.CountWatchStartedSince(now.Add(-24*time.Hour)) < settings.PerDay
-		job, ok, err := s.db.ClaimNextJob(now, allowWatch, s.unclaimableRepos()...)
+		job, ok, err := s.db.ClaimServiceJob(now, settings, s.unclaimableRepos()...)
 		if err != nil {
 			closeLane()
 			return err
@@ -1297,7 +1325,7 @@ func (s *Service) watchJobOutOfScopeReason(ctx context.Context, cfg store.Config
 	}
 	pull, err := s.db.GetPull(job.Repo, job.Number)
 	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
+		if errors.Is(err, sql.ErrNoRows) || errors.Is(err, store.ErrPullNotFound) {
 			return "watch scope changed: pull request record not found", nil
 		}
 		return "", err
@@ -1470,9 +1498,6 @@ func (s *Service) startJob(parent, jobParent context.Context, closeLane func(), 
 		if result.ModelSource != "" {
 			update.ModelSource = &result.ModelSource
 		}
-		if result.Draft.ID != "" {
-			update.DraftID = &result.Draft.ID
-		}
 		if result.Review.LogDir != "" {
 			if job.LogDir == "" || job.LogDir == result.Review.LogDir {
 				update.LogDir = &result.Review.LogDir
@@ -1482,64 +1507,43 @@ func (s *Service) startJob(parent, jobParent context.Context, closeLane func(), 
 				update.LogDir = &result.Review.LogDir
 			}
 		}
-		_ = s.db.UpdateJob(job.ID, update)
-		if err == nil {
-			publication := s.autoPostDraft(parent, job, result.Draft.ID)
-			if err := s.db.FinishJobWithPublish(job.ID, publication); err != nil {
-				s.logf("finish job %d: %v", job.ID, err)
+		outcome := store.JobOutcome{Update: update, Publication: store.JobPublication{PublishStatus: store.JobPublishNone}}
+		switch {
+		case err == nil:
+			outcome.Status = store.JobStatusDone
+			if result.Draft.HeadSHA != "" || result.Draft.ID != "" {
+				outcome.Draft = &result.Draft
+				outcome.AutoPost = cfg.Watch.AutoPost && job.Kind == store.JobKindWatch
 			}
-			if parent.Err() == nil {
-				wakeAfterExit = true
-			}
-			return
-		}
-		cancelReason := s.db.CancelRequested(job.ID)
-		if cancelReason == store.CancelRestart {
-			_ = s.db.FinishJob(job.ID, store.JobStatusCanceled, llm.SanitizeErrorText(err.Error()))
-			if job.Kind == store.JobKindQueued {
-				_, _, _ = s.db.EnqueueRestartJob(store.JobKindQueued, job.Repo, job.Number, "", job.Request, nil)
-			} else if job.Kind == store.JobKindWatch {
-				if pull, perr := s.db.GetPull(job.Repo, job.Number); perr == nil && pull.State == "open" && pull.Eligible && pull.HeadSHA != "" && pull.HeadSHA != job.HeadSHA {
-					var notBefore *time.Time
-					if pull.HeadSeenAt != nil && settings.Debounce > 0 {
-						nb := pull.HeadSeenAt.Add(settings.Debounce)
-						notBefore = &nb
-					}
-					_, _, _ = s.db.EnqueueRestartJob(store.JobKindWatch, job.Repo, job.Number, pull.HeadSHA, "", notBefore)
-				}
-			}
-			if parent.Err() == nil {
-				wakeAfterExit = true
-			}
-			return
-		}
-		if cancelReason == store.CancelStop {
-			_ = s.db.FinishJob(job.ID, store.JobStatusCanceled, llm.SanitizeErrorText(err.Error()))
-			if parent.Err() == nil {
-				wakeAfterExit = true
-			}
-			return
-		}
-		if errors.Is(err, context.Canceled) && parent.Err() != nil {
-			_, _ = s.db.RequeueJob(job.ID, nil, job.Attempts, llm.SanitizeErrorText(err.Error()))
-			return
-		}
-		if jobCtx.Err() == context.DeadlineExceeded {
-			_ = s.db.FinishJob(job.ID, store.JobStatusError, fmt.Sprintf("job timed out after %s", settings.JobTimeout))
-			if parent.Err() == nil {
-				wakeAfterExit = true
-			}
-			return
-		}
-		if transient(err) && job.Attempts < 3 {
+		case errors.Is(err, context.Canceled) && parent.Err() != nil:
+			outcome.Retry, outcome.Attempts, outcome.Error = true, job.Attempts, llm.SanitizeErrorText(err.Error())
+		case jobCtx.Err() == context.DeadlineExceeded:
+			outcome.Status, outcome.Error = store.JobStatusError, fmt.Sprintf("job timed out after %s", settings.JobTimeout)
+		case transient(err) && job.Attempts < 3:
 			notBefore := s.now().Add(backoff(job.Attempts))
-			_, _ = s.db.RequeueJob(job.ID, &notBefore, job.Attempts+1, llm.SanitizeErrorText(err.Error()))
-			if parent.Err() == nil {
-				wakeAfterExit = true
-			}
+			outcome.Retry, outcome.Attempts, outcome.NotBefore, outcome.Error = true, job.Attempts+1, &notBefore, llm.SanitizeErrorText(err.Error())
+		default:
+			outcome.Status, outcome.Error = store.JobStatusError, llm.SanitizeErrorText(err.Error())
+		}
+		var status string
+		var resolveErr error
+		if job.Kind == store.JobKindDirect {
+			resolveErr = s.db.ResolveDirectJob(job.ID, outcome)
+		} else {
+			status, resolveErr = s.db.ResolveServiceJob(job.ID, outcome, settings.Debounce)
+		}
+		if resolveErr != nil {
+			s.logf("resolve job %d: %v (running jobs are recovered on restart)", job.ID, resolveErr)
 			return
 		}
-		_ = s.db.FinishJob(job.ID, store.JobStatusError, llm.SanitizeErrorText(err.Error()))
+		if status == store.JobStatusRunning {
+			publication := s.autoPostDraft(jobCtx, job, result.Draft.ID)
+			interrupted := parent.Err() != nil && publication.PublishStatus != store.JobPublishPosted
+			if err := s.db.FinishServiceAutoPost(job.ID, interrupted, publication, settings.Debounce); err != nil {
+				s.logf("finish auto-post for job %d: %v (running jobs are recovered on restart)", job.ID, err)
+				return
+			}
+		}
 		if parent.Err() == nil {
 			wakeAfterExit = true
 		}
