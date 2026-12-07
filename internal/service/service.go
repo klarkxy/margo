@@ -431,7 +431,6 @@ func (s *Service) applyPolledRepo(ctx context.Context, settings store.WatchSetti
 			_ = s.db.RequestCancelWatch(res.repo, ghPull.Number, store.CancelStop)
 			s.cancelRequestedJobs()
 			_ = s.db.CancelQueuedWatchJobs(res.repo, ghPull.Number)
-			_ = s.db.DiscardErrorWatchJobs(res.repo, ghPull.Number)
 		}
 		if exists && headChanged {
 			_ = s.db.UpdateQueuedHead(res.repo, ghPull.Number, ghPull.HeadSHA)
