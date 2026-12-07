@@ -19,21 +19,121 @@ Margo is a local-first code review agent for git diffs and GitHub pull requests.
 
 ## Install
 
-Requires `git` on `PATH` and Go (toolchain `go1.27.4` pinned in `go.mod`):
+There are no prebuilt binaries yet; Margo is installed from source with Go. You need:
+
+- `git` on `PATH`.
+- Go 1.27.3 or newer. Go 1.21 or newer downloads a matching toolchain itself unless `GOTOOLCHAIN=local` is set.
+- An API key for a provider that speaks `openai-chat`, `openai-responses`, or `anthropic`.
+
+No C compiler is needed.
+
+### 1. Install the CLI
+
+Pin a known revision so every machine builds the same code. The commit below is a tested `master` revision; to upgrade, replace it with a newer commit from `master` (`@latest` installs the current `master` tip):
 
 ```sh
-go install github.com/klarkxy/margo/cmd/margo@latest
+go install github.com/klarkxy/margo/cmd/margo@e08ea908680dafe6fe9f9d5d22366780e2d8e2c0
 ```
 
-Optional native desktop tray:
+### 2. Put the Go bin directory on `PATH`
+
+`go install` writes to `$(go env GOBIN)` when it is set, otherwise to the `bin` directory of the first `GOPATH` entry (`~/go/bin` by default, `%USERPROFILE%\go\bin` on Windows).
+
+On Linux and macOS (bash or zsh; use `~/.zshrc` for zsh):
 
 ```sh
-# Windows GUI executable
-go build -ldflags -H=windowsgui -o margo-tray.exe ./cmd/margo-tray
-
-# Other desktop platforms
-go build ./cmd/margo-tray
+gobin="$(go env GOBIN)"; [ -n "$gobin" ] || gobin="$(go env GOPATH | cut -d: -f1)/bin"
+echo "export PATH=\"$gobin:\$PATH\"" >> ~/.bashrc
+export PATH="$gobin:$PATH"
+margo --help
 ```
+
+On Windows, the Go installer already adds `%USERPROFILE%\go\bin` to the user `Path`. If you changed `GOBIN` or `GOPATH`, add the directory to the user `Path` and the current session in PowerShell:
+
+```powershell
+$gobin = go env GOBIN; if (-not $gobin) { $gobin = (go env GOPATH).Split(';')[0] + '\bin' }
+$userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+[Environment]::SetEnvironmentVariable('Path', ((@($userPath, $gobin) | Where-Object { $_ }) -join ';'), 'User')
+$env:Path += ";$gobin"
+margo --help
+```
+
+Programs that are already running, such as Windows Terminal or Explorer, may keep the old `Path` for terminals they open; if a new terminal still cannot find `margo`, sign out and back in.
+
+### 3. Configure a provider and model
+
+Create `config.json` in Margo's config directory (`os.UserConfigDir()/margo`):
+
+| OS | Config file |
+| --- | --- |
+| Linux | `~/.config/margo/config.json` (or `$XDG_CONFIG_HOME/margo/config.json`) |
+| macOS | `~/Library/Application Support/margo/config.json` |
+| Windows | `%AppData%\margo\config.json` (PowerShell: `$env:APPDATA\margo\config.json`) |
+
+Name the provider, its protocol, its HTTPS base URL, and the environment variable that holds its key. Set `model` to `<provider name>/<model id>`:
+
+```json
+{
+  "model": "deepseek/deepseek-flash",
+  "providers": [
+    {
+      "name": "deepseek",
+      "protocol": "openai-chat",
+      "base_url": "https://api.deepseek.com/v1",
+      "api_key_env": "DEEPSEEK_API_KEY"
+    }
+  ]
+}
+```
+
+Margo never stores the key; set it in the shell that runs Margo, then probe the model:
+
+```sh
+export DEEPSEEK_API_KEY=...
+margo doctor
+```
+
+On Windows PowerShell:
+
+```powershell
+$env:DEEPSEEK_API_KEY = "..."
+margo doctor
+```
+
+`margo doctor` tries all three protocols and prints one line per protocol, such as `openai-chat: system=true tools=true cache=false`. It exits 0 even when checks fail, so read the line for your configured `protocol`: `system=true tools=true` means streaming and tool calls work; errors such as a wrong key or model id appear in parentheses on that line.
+
+`margo models` queries only the first provider's `/v1/models` and lists models marked `tool_call: true`, which a local `magpie` gateway reports. Most other providers return no such field, so it prints `no tool-capable models found` (or the listing error); write `model` in `config.json` or pass `--model` instead. See [Configuration](#configuration) for all settings.
+
+### 4. Run a first local review
+
+Run `margo` inside a git repository that has uncommitted changes:
+
+```sh
+cd /path/to/your/repo
+margo
+```
+
+It prints `model: <id> (config)` to stderr, a note that the live working tree is being reviewed, and then the findings or `No findings.`. A clean working tree also prints `No findings.` without reviewing anything, and so does a change made only of lockfiles, binaries, generated, sensitive, or oversized files, which are listed under `Not reviewed:` instead. Make sure `git status` shows changes to source files. Local reviews do not need GitHub credentials; `margo pr`, `margo post`, and `margo serve` do (see **GitHub auth** under [Configuration](#configuration)).
+
+### Optional: desktop tray
+
+`margo-tray` is a separate program that starts and talks to its own background service. Install it from the same revision as the CLI. Run only the command for your platform; on Windows `-H=windowsgui` builds a GUI executable without a console window.
+
+Windows:
+
+```sh
+go install -ldflags=-H=windowsgui github.com/klarkxy/margo/cmd/margo-tray@e08ea908680dafe6fe9f9d5d22366780e2d8e2c0
+```
+
+macOS and Linux:
+
+```sh
+go install github.com/klarkxy/margo/cmd/margo-tray@e08ea908680dafe6fe9f9d5d22366780e2d8e2c0
+```
+
+From a source checkout, `go build ./cmd/margo-tray` (Windows: `go build -ldflags -H=windowsgui -o margo-tray.exe ./cmd/margo-tray`) builds the same program. Launch it with `margo-tray`. On Linux it needs GTK 3 (`libgtk-3-0` on Debian/Ubuntu) and a graphical session; the tray icon also needs `libayatana-appindicator3-1`, without which only the window is shown.
+
+The tray's service watches GitHub like `margo serve`, so it needs **GitHub auth** (see [Configuration](#configuration)); without it the tray shows `Service failed to start`. The model key is read only when a review calls the model, so a missing key does not stop the service, but the reviews it runs fail. A launcher, desktop shortcut, or double-click does not see variables exported in a terminal: start `margo-tray` from that terminal, or set `DEEPSEEK_API_KEY` as a user environment variable. `gh auth login` covers GitHub auth without `GH_TOKEN`, but not the model key.
 
 ### Upgrade and roll back
 
