@@ -1108,6 +1108,7 @@ func (m *Model) loadPublishPreview(ctx context.Context, draftID, intentID string
 		m.actionErr = err
 		return err
 	}
+	m.postFeedback.Warnings = nil
 	if previewDraft.Posting || (m.posting != nil && m.posting.draftID == draftID) {
 		m.actionErr = store.ErrDraftBusy
 		return m.actionErr
@@ -1127,7 +1128,6 @@ func (m *Model) loadPublishPreview(ctx context.Context, draftID, intentID string
 		effectiveDrops = previewDraft.RetryDrops
 	}
 	kept, total := postableCounts(previewDraft.Findings, dropSet(effectiveDrops))
-	m.postFeedback.Warnings = nil
 	m.confirmation = &publishConfirmation{
 		draftID: draftID, intentID: intentID, repo: strings.ToLower(previewDraft.Owner + "/" + previewDraft.Repo),
 		number: previewDraft.Number, headSHA: previewDraft.HeadSHA, kept: kept, total: total,
