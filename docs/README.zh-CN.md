@@ -58,6 +58,8 @@ $env:Path += ";$gobin"
 margo --help
 ```
 
+已在运行的程序（如 Windows Terminal 或资源管理器）打开的新终端可能仍沿用旧的 `Path`；若新终端仍找不到 `margo`，请注销后重新登录。
+
 ### 3. 配置 provider 与模型
 
 在 Margo 配置目录（`os.UserConfigDir()/margo`）中创建 `config.json`：
@@ -111,7 +113,7 @@ cd /path/to/your/repo
 margo
 ```
 
-它会在 stderr 输出 `model: <id> (config)`，再提示正在审查实时工作树，最后输出审查发现或 `No findings.`。工作树没有改动时也会输出 `No findings.`，且不会调用模型，所以请先确认 `git status` 显示有改动。本地审查不需要 GitHub 凭据；`margo pr`、`margo post` 和 `margo serve` 需要（见[配置](#配置)中的 **GitHub 认证**）。
+它会在 stderr 输出 `model: <id> (config)`，再提示正在审查实时工作树，最后输出审查发现或 `No findings.`。工作树没有改动时也会输出 `No findings.` 而不审查任何内容；改动只涉及 lockfile、二进制、生成文件、敏感路径或超限文件时同样如此，这些文件会列在 `Not reviewed:` 下。请先确认 `git status` 显示有源码改动。本地审查不需要 GitHub 凭据；`margo pr`、`margo post` 和 `margo serve` 需要（见[配置](#配置)中的 **GitHub 认证**）。
 
 ### 可选：桌面托盘
 
@@ -131,7 +133,7 @@ go install github.com/klarkxy/margo/cmd/margo-tray@e08ea908680dafe6fe9f9d5d22366
 
 在源码 checkout 中，`go build ./cmd/margo-tray`（Windows：`go build -ldflags -H=windowsgui -o margo-tray.exe ./cmd/margo-tray`）构建的是同一个程序。运行 `margo-tray` 启动。Linux 需要 GTK 3（Debian/Ubuntu 上为 `libgtk-3-0`）和图形会话；托盘图标还需要 `libayatana-appindicator3-1`，缺少时只显示窗口。
 
-托盘的后台服务与 `margo serve` 一样会监视 GitHub，因此除模型密钥外还需要 **GitHub 认证**（见[配置](#配置)），否则会显示服务启动失败。从启动器、桌面快捷方式或双击启动的程序看不到终端中导出的变量：请在该终端中启动 `margo-tray`，或用 `gh auth login` 登录，或把 `DEEPSEEK_API_KEY`（以及使用时的 `GH_TOKEN`）设为用户环境变量。
+托盘的后台服务与 `margo serve` 一样会监视 GitHub，因此需要 **GitHub 认证**（见[配置](#配置)），否则托盘会显示“服务启动失败”。模型密钥只在审查调用模型时才读取，缺少密钥不会让服务停止，但它发起的审查会失败。从启动器、桌面快捷方式或双击启动的程序看不到终端中导出的变量：请在该终端中启动 `margo-tray`，或把 `DEEPSEEK_API_KEY` 设为用户环境变量。`gh auth login` 可以代替 `GH_TOKEN` 完成 GitHub 认证，但不能代替模型密钥。
 
 ### 升级与回退
 

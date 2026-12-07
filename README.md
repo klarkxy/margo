@@ -58,6 +58,8 @@ $env:Path += ";$gobin"
 margo --help
 ```
 
+Programs that are already running, such as Windows Terminal or Explorer, may keep the old `Path` for terminals they open; if a new terminal still cannot find `margo`, sign out and back in.
+
 ### 3. Configure a provider and model
 
 Create `config.json` in Margo's config directory (`os.UserConfigDir()/margo`):
@@ -111,7 +113,7 @@ cd /path/to/your/repo
 margo
 ```
 
-It prints `model: <id> (config)` to stderr, a note that the live working tree is being reviewed, and then the findings or `No findings.`. A clean working tree also prints `No findings.` without calling the model, so make sure `git status` shows changes. Local reviews do not need GitHub credentials; `margo pr`, `margo post`, and `margo serve` do (see **GitHub auth** under [Configuration](#configuration)).
+It prints `model: <id> (config)` to stderr, a note that the live working tree is being reviewed, and then the findings or `No findings.`. A clean working tree also prints `No findings.` without reviewing anything, and so does a change made only of lockfiles, binaries, generated, sensitive, or oversized files, which are listed under `Not reviewed:` instead. Make sure `git status` shows changes to source files. Local reviews do not need GitHub credentials; `margo pr`, `margo post`, and `margo serve` do (see **GitHub auth** under [Configuration](#configuration)).
 
 ### Optional: desktop tray
 
@@ -131,7 +133,7 @@ go install github.com/klarkxy/margo/cmd/margo-tray@e08ea908680dafe6fe9f9d5d22366
 
 From a source checkout, `go build ./cmd/margo-tray` (Windows: `go build -ldflags -H=windowsgui -o margo-tray.exe ./cmd/margo-tray`) builds the same program. Launch it with `margo-tray`. On Linux it needs GTK 3 (`libgtk-3-0` on Debian/Ubuntu) and a graphical session; the tray icon also needs `libayatana-appindicator3-1`, without which only the window is shown.
 
-The tray's service watches GitHub like `margo serve`, so it needs **GitHub auth** (see [Configuration](#configuration)) as well as the model key, or it shows that the service failed to start. A launcher, desktop shortcut, or double-click does not see variables exported in a terminal: start `margo-tray` from that terminal, sign in with `gh auth login`, or set `DEEPSEEK_API_KEY` (and `GH_TOKEN` if you use it) as user environment variables.
+The tray's service watches GitHub like `margo serve`, so it needs **GitHub auth** (see [Configuration](#configuration)); without it the tray shows `Service failed to start`. The model key is read only when a review calls the model, so a missing key does not stop the service, but the reviews it runs fail. A launcher, desktop shortcut, or double-click does not see variables exported in a terminal: start `margo-tray` from that terminal, or set `DEEPSEEK_API_KEY` as a user environment variable. `gh auth login` covers GitHub auth without `GH_TOKEN`, but not the model key.
 
 ### Upgrade and roll back
 
