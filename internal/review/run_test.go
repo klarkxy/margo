@@ -865,6 +865,7 @@ func TestRecheckRebuttedRequiresReplyAndVerifiedEvidence(t *testing.T) {
 			{Finding: findingForTest("no-evidence"), Replies: reply},
 			{Finding: findingForTest("unread-line"), Replies: reply},
 			{Finding: findingForTest("failed-read"), Replies: reply},
+			{Finding: findingForTest("longer-line"), Replies: reply},
 		},
 	}
 	final := terminalEvents("submit_rechecks", `{"rechecks":[
@@ -873,7 +874,8 @@ func TestRecheckRebuttedRequiresReplyAndVerifiedEvidence(t *testing.T) {
 			{"id":"no-reply","status":"rebutted","note":"Guarded.","evidence":{"path":"caller.go","line":12}},
 			{"id":"blank-reply","status":"rebutted","note":"Guarded.","evidence":{"path":"caller.go","line":12}},
 			{"id":"unread-line","status":"rebutted","note":"Guarded.","evidence":{"path":"caller.go","line":13}},
-			{"id":"failed-read","status":"rebutted","note":"Guarded.","evidence":{"path":"missing.go","line":12}}
+			{"id":"failed-read","status":"rebutted","note":"Guarded.","evidence":{"path":"missing.go","line":12}},
+			{"id":"longer-line","status":"rebutted","note":"Unlike caller.go:120, this branch is guarded.","evidence":{"path":"caller.go","line":12}}
 		]}`)
 	read := func(id, args string) []llm.Event {
 		return []llm.Event{
@@ -897,6 +899,7 @@ func TestRecheckRebuttedRequiresReplyAndVerifiedEvidence(t *testing.T) {
 	want := []string{
 		finding.RecheckRebutted, finding.RecheckOpen, finding.RecheckUnclear, finding.RecheckUnclear,
 		finding.RecheckUnclear, finding.RecheckUnclear, finding.RecheckUnclear, finding.RecheckUnclear,
+		finding.RecheckRebutted,
 	}
 	if len(result.Rechecks) != len(want) || len(result.Failures) != 0 {
 		t.Fatalf("rechecks %#v, failures %#v", result.Rechecks, result.Failures)
@@ -912,6 +915,9 @@ func TestRecheckRebuttedRequiresReplyAndVerifiedEvidence(t *testing.T) {
 	}
 	if note := result.Rechecks[0].Note; !strings.Contains(note, "caller.go:12") {
 		t.Fatalf("missing evidence in note %q", note)
+	}
+	if note := result.Rechecks[8].Note; !strings.HasSuffix(note, " (caller.go:12)") {
+		t.Fatalf("longer line number suppressed the verified citation in %q", note)
 	}
 	withoutRead, err := Run(context.Background(), Options{Input: input, Client: &sequenceStreamer{responses: [][]llm.Event{final}}, Model: "fake", Plan: "groups"})
 	if err != nil {

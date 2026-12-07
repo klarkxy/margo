@@ -454,7 +454,7 @@ func runRecheck(ctx context.Context, opts Options, common CommonPrompts, toolset
 			} else {
 				recheck.Note = strings.TrimSpace(raw.Note)
 				cite := fmt.Sprintf("%s:%d", evidencePath, int(raw.Evidence.Line))
-				if !strings.Contains(recheck.Note, cite) {
+				if !containsRebuttalCitation(recheck.Note, cite) {
 					recheck.Note += " (" + cite + ")"
 				}
 			}
@@ -471,6 +471,19 @@ func runRecheck(ctx context.Context, opts Options, common CommonPrompts, toolset
 	}
 	out.report = report
 	return out
+}
+
+func containsRebuttalCitation(note, cite string) bool {
+	for {
+		_, after, ok := strings.Cut(note, cite)
+		if !ok {
+			return false
+		}
+		if len(after) == 0 || after[0] < '0' || after[0] > '9' {
+			return true
+		}
+		note = after
+	}
 }
 
 func initialParts(common CommonPrompts, task string) []llm.Part {
