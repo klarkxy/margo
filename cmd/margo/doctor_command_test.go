@@ -18,7 +18,7 @@ func TestDoctorChecksReviewerAccessWithoutModel(t *testing.T) {
 	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
 	cfg := store.DefaultConfig()
 	cfg.GitHub.User = "reviewer"
-	cfg.Repos = []store.RepoConfig{{Name: "o/r", Watch: true}}
+	cfg.Repos = []store.RepoConfig{{Name: "o/r", Path: t.TempDir(), Watch: true}}
 	if err := store.SaveConfig(cfg); err != nil {
 		t.Fatal(err)
 	}

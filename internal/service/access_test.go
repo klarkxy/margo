@@ -120,7 +120,7 @@ func TestReviewerAccessStartupRevocationAndRecovery(t *testing.T) {
 		for _, status := range viaAPI.RepoAccess {
 			if status.Repo == "o/"+repo {
 				if status.Reviewer != "Reviewer" || status.ReadPulls != read || status.WriteReview != write ||
-					status.Blocked != blocked || status.SettingsURL != "https://github.com/o/"+repo+"/settings/access" || !status.CheckedAt.Equal(*f.now) {
+					status.Blocked != blocked || status.SettingsURL != "https://github.com/o/"+repo+"/settings/access" || !status.CheckedAt.Equal(f.now()) {
 					t.Fatalf("unexpected access status: %+v", status)
 				}
 				return status
