@@ -126,10 +126,21 @@ func TestListToolModelsQualifiesNamespacedIDs(t *testing.T) {
 		_, _ = io.WriteString(w, `{"data":[{"id":"vendor/model","tool_call":true},{"id":"simple","tool_call":true}]}`)
 	}))
 	defer server.Close()
-	cfg := store.Config{Providers: []store.ProviderConfig{{Name: "gateway", BaseURL: server.URL}}}
-	models, err := listToolModels(context.Background(), cfg)
-	if err != nil || len(models) != 2 || models[0].ID != "gateway/vendor/model" || models[1].ID != "simple" {
-		t.Fatalf("listToolModels = %#v, %v", models, err)
+	for _, tc := range []struct {
+		provider, selection string
+	}{
+		{provider: "gateway", selection: "gateway/vendor/model"},
+		{selection: "//vendor/model"},
+	} {
+		cfg := store.Config{Providers: []store.ProviderConfig{{Name: tc.provider, BaseURL: server.URL}}}
+		models, err := listToolModels(context.Background(), cfg)
+		if err != nil || len(models) != 2 || models[0].ID != tc.selection || models[1].ID != "simple" {
+			t.Fatalf("listToolModels with provider %q = %#v, %v", tc.provider, models, err)
+		}
+		provider, modelID, err := llm.ResolveModel(models[0].ID, []llm.Provider{{Name: tc.provider}})
+		if err != nil || provider.Name != tc.provider || modelID != "vendor/model" {
+			t.Fatalf("resolving listed selection %q: %q, %q, %v", models[0].ID, provider.Name, modelID, err)
+		}
 	}
 }
 
