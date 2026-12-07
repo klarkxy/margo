@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/klarkxy/margo/internal/agent"
 	"github.com/klarkxy/margo/internal/diff"
@@ -475,11 +477,13 @@ func runRecheck(ctx context.Context, opts Options, common CommonPrompts, toolset
 
 func containsRebuttalCitation(note, cite string) bool {
 	for {
-		_, after, ok := strings.Cut(note, cite)
+		before, after, ok := strings.Cut(note, cite)
 		if !ok {
 			return false
 		}
-		if len(after) == 0 || after[0] < '0' || after[0] > '9' {
+		prev, _ := utf8.DecodeLastRuneInString(before)
+		pathPrefix := unicode.IsLetter(prev) || unicode.IsNumber(prev) || unicode.IsMark(prev) || strings.ContainsRune("./\\_-", prev)
+		if !pathPrefix && (len(after) == 0 || after[0] < '0' || after[0] > '9') {
 			return true
 		}
 		note = after

@@ -947,6 +947,24 @@ func TestRecheckPreservesValidItemsAfterRebuttalRetries(t *testing.T) {
 	}
 }
 
+func TestContainsRebuttalCitationRequiresPathBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		note string
+		want bool
+	}{
+		{note: "Guarded at data.go:12."},
+		{note: "Guarded at src/a.go:12."},
+		{note: "Guarded at src\\a.go:12."},
+		{note: "Guarded at 護a.go:12."},
+		{note: "a.go:12 is guarded.", want: true},
+		{note: "See data.go:12 vs. `a.go:12`.", want: true},
+	} {
+		if got := containsRebuttalCitation(tc.note, "a.go:12"); got != tc.want {
+			t.Errorf("note %q: found citation = %t, want %t", tc.note, got, tc.want)
+		}
+	}
+}
+
 func TestValidateRebuttalsBoundsEvidenceLine(t *testing.T) {
 	for _, tc := range []struct {
 		line string
