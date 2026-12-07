@@ -132,7 +132,7 @@ func TestGitHubReviewChineseLabelsAndCommentFields(t *testing.T) {
 	if !strings.Contains(single.Body, "- [`y.go:20`](https://github.com/owner/repo/blob/abcdef1234567890/y.go#L20) single-line evidence") {
 		t.Errorf("single-line comment missing exact evidence link:\n%s", single.Body)
 	}
-	if strings.Contains(multi.Body, "\n\n`x.go:10-12`\n\n") {
+	if strings.Contains(multi.Body, "\n\n`x.go:10-12`\n\n") || strings.Contains(multi.Body, "\n\n[`x.go:10-12`](") {
 		t.Errorf("inline comment repeats its location:\n%s", multi.Body)
 	}
 	for _, part := range []string{
@@ -140,7 +140,7 @@ func TestGitHubReviewChineseLabelsAndCommentFields(t *testing.T) {
 		"Margo 审查 abcdef1：3 条意见，其中 2 条为行内评论；0 条已解决。",
 		"## 未能挂到改动行上的意见",
 		`<!-- margo {"id":"fbody","kind":"bug"} -->`,
-		"🟢 [low] **body-only bug**\n\n`z.go:30-31`\n\nbody-only scenario",
+		"🟢 [low] **body-only bug**\n\n[`z.go:30-31`](https://github.com/owner/repo/blob/abcdef1234567890/z.go#L30-L31)\n\nbody-only scenario",
 		"- [`z.go:30-31`](https://github.com/owner/repo/blob/abcdef1234567890/z.go#L30-L31) body-only evidence",
 		"## 未审查的文件",
 		"- `go.sum`: lockfile",
@@ -230,7 +230,7 @@ func TestGitHubReviewEvidenceLocation(t *testing.T) {
 	}
 }
 
-func TestGitHubEvidenceLocationNormalizesPath(t *testing.T) {
+func TestGitHubLocationLinkNormalizesPath(t *testing.T) {
 	const blobBase = "https://github.com/owner/repo/blob/abcdef1234567890/"
 	tests := []struct {
 		name     string
@@ -253,9 +253,51 @@ func TestGitHubEvidenceLocationNormalizesPath(t *testing.T) {
 			if tc.wantPath != "" {
 				want = "[" + want + "](" + blobBase + tc.wantPath + "#L20)"
 			}
-			got := githubEvidenceLocation(finding.Ref{Path: tc.path, StartLine: 20, EndLine: 20}, blobBase)
+			got := githubLocationLink(blobBase, tc.path, 20, 20)
 			if got != want {
 				t.Errorf("evidence location = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestGitHubLocationLinkNormalizesLines(t *testing.T) {
+	const blobBase = "https://github.com/owner/repo/blob/abcdef1234567890/"
+	tests := []struct {
+		name       string
+		start, end int
+		want       string
+	}{
+		{name: "end only", end: 20, want: "[`file.go:20`](" + blobBase + "file.go#L20)"},
+		{name: "start only", start: 20, end: -1, want: "[`file.go:20`](" + blobBase + "file.go#L20)"},
+		{name: "reversed", start: 20, end: 10, want: "[`file.go:10-20`](" + blobBase + "file.go#L10-L20)"},
+		{name: "no positive lines", start: -1, want: "[`file.go`](" + blobBase + "file.go)"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := githubLocationLink(blobBase, "file.go", tc.start, tc.end); got != tc.want {
+				t.Errorf("location = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestGitHubReviewNonInlineLocation(t *testing.T) {
+	tests := []struct {
+		name, path, head, want string
+	}{
+		{"normalized target", `\src//tmp/../z.go`, "abcdef1234567890", "[`\\src//tmp/../z.go:30-31`](https://github.com/owner/repo/blob/abcdef1234567890/src/z.go#L30-L31)"},
+		{"outside repo", "../z.go", "abcdef1234567890", "`../z.go:30-31`"},
+		{"missing head", "z.go", "", "`z.go:30-31`"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			d := githubDraft("en")
+			d.HeadSHA = tc.head
+			d.Findings[2].Path, d.Findings[2].StartLine, d.Findings[2].EndLine = tc.path, 31, 30
+			body, _, _, _ := GitHubReview(d, nil, nil)
+			if want := "**body-only bug**\n\n" + tc.want + "\n\nbody-only scenario"; !strings.Contains(body, want) {
+				t.Errorf("body missing %q:\n%s", want, body)
 			}
 		})
 	}
@@ -271,8 +313,8 @@ func TestDraftPreviewContainsExactBodyCommentsAndSkipped(t *testing.T) {
 		"URL: https://github.com/owner/repo/pull/7",
 		"Review body:",
 		"Inline comments:",
-		"x.go:10-12",
-		"y.go:20-20",
+		"\nx.go:10-12\n<!-- margo",
+		"\ny.go:20\n<!-- margo",
 		"Not posted:",
 		"- finvestigate: investigate [low] x.go:40 uncertain issue\n",
 		"- fdropped: dropped",

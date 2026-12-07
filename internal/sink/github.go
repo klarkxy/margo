@@ -178,10 +178,10 @@ func githubBlobBase(d store.Draft) string {
 	return "https://github.com/" + url.PathEscape(d.Owner) + "/" + url.PathEscape(d.Repo) + "/blob/" + url.PathEscape(d.HeadSHA) + "/"
 }
 
-func githubLocation(path string, start, end int) string {
-	location := path
+func githubLocation(filePath string, start, end int) string {
+	location := filePath
 	if start > 0 {
-		if path != "" {
+		if filePath != "" {
 			location += ":"
 		} else {
 			location = "L"
@@ -191,25 +191,32 @@ func githubLocation(path string, start, end int) string {
 			location += fmt.Sprintf("-%d", end)
 		}
 	}
-	if location == "" {
-		return ""
-	}
-	fence := "`"
-	for strings.Contains(location, fence) {
-		fence += "`"
-	}
-	if len(fence) > 1 || (strings.HasPrefix(location, " ") && strings.HasSuffix(location, " ")) {
-		location = " " + location + " "
-	}
-	return fence + location + fence
+	return location
 }
 
-func githubEvidenceLocation(ev finding.Ref, blobBase string) string {
-	label := githubLocation(ev.Path, ev.StartLine, ev.EndLine)
-	if blobBase == "" || ev.Path == "" {
+func githubLocationLink(blobBase, filePath string, start, end int) string {
+	if end < start {
+		start, end = end, start
+	}
+	if start <= 0 && end > 0 {
+		start = end
+	}
+	label := githubLocation(filePath, start, end)
+	if label == "" {
 		return label
 	}
-	cleanPath := path.Clean(strings.TrimLeft(strings.ReplaceAll(ev.Path, `\`, "/"), "/"))
+	fence := "`"
+	for strings.Contains(label, fence) {
+		fence += "`"
+	}
+	if len(fence) > 1 || (strings.HasPrefix(label, " ") && strings.HasSuffix(label, " ")) {
+		label = " " + label + " "
+	}
+	label = fence + label + fence
+	if blobBase == "" || filePath == "" {
+		return label
+	}
+	cleanPath := path.Clean(strings.TrimLeft(strings.ReplaceAll(filePath, `\`, "/"), "/"))
 	if cleanPath == "." || cleanPath == ".." || strings.HasPrefix(cleanPath, "../") {
 		return label
 	}
@@ -218,10 +225,10 @@ func githubEvidenceLocation(ev finding.Ref, blobBase string) string {
 		segments[i] = url.PathEscape(segment)
 	}
 	target := blobBase + strings.Join(segments, "/")
-	if ev.StartLine > 0 {
-		target += fmt.Sprintf("#L%d", ev.StartLine)
-		if ev.EndLine > ev.StartLine {
-			target += fmt.Sprintf("-L%d", ev.EndLine)
+	if start > 0 {
+		target += fmt.Sprintf("#L%d", start)
+		if end > start {
+			target += fmt.Sprintf("-L%d", end)
 		}
 	}
 	return fmt.Sprintf("[%s](%s)", label, target)
@@ -240,7 +247,7 @@ func renderGitHubFinding(f finding.Finding, labels githubLabels, blobBase string
 	}
 	b.WriteString("\n\n")
 	if !postableInline(f) && f.Path != "" {
-		fmt.Fprintf(&b, "%s\n\n", githubLocation(f.Path, f.StartLine, f.EndLine))
+		fmt.Fprintf(&b, "%s\n\n", githubLocationLink(blobBase, f.Path, f.StartLine, f.EndLine))
 	}
 	b.WriteString(strings.TrimSpace(f.Scenario))
 	b.WriteByte('\n')
@@ -253,7 +260,7 @@ func renderGitHubFinding(f finding.Finding, labels githubLabels, blobBase string
 	fmt.Fprintf(&b, "\n<details><summary>%s</summary>\n\n", labels.evidence)
 	for _, ev := range f.Evidence {
 		b.WriteString("- ")
-		if location := githubEvidenceLocation(ev, blobBase); location != "" {
+		if location := githubLocationLink(blobBase, ev.Path, ev.StartLine, ev.EndLine); location != "" {
 			b.WriteString(location)
 			b.WriteByte(' ')
 		}
@@ -480,7 +487,7 @@ func DraftPreview(d store.Draft, drop map[string]bool, commentIDs map[string]int
 			}
 			comment := comments[commentIndex]
 			commentIndex++
-			fmt.Fprintf(&b, "\n%s:%d-%d\n", f.Path, f.StartLine, f.EndLine)
+			fmt.Fprintf(&b, "\n%s\n", githubLocation(f.Path, f.StartLine, f.EndLine))
 			b.WriteString(comment.Body)
 			b.WriteByte('\n')
 		}
