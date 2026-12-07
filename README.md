@@ -75,6 +75,9 @@ margo drafts
 margo drafts <draft-id>
 margo jobs
 
+# Preview locally without contacting GitHub or changing the draft
+margo drafts preview <draft-id> [--drop finding-id[,finding-id...]] [--json]
+
 # Post a draft after previewing (optional --drop <finding-id>)
 margo post <draft-id>
 margo post <draft-id> --yes --json
@@ -83,6 +86,8 @@ margo post <draft-id> --yes --json
 margo serve
 margo pr owner/repo#123 --queue
 ```
+
+Preview JSON includes `owner`, `repo`, `number`, `head_sha`, `body`, and `comments`. Previewing an already published draft uses its recorded drops. The preview does not check the current PR head; posting still checks it and requires confirmation or `--yes`.
 
 Any previously published `critical`/`high` finding still `open` (or `unclear`) blocks approval, even when the PR head is unchanged: `open` yields `changes-requested`, while `unclear` yields `needs-decision` unless another finding already requires changes.
 
