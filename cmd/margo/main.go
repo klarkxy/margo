@@ -5,11 +5,16 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"strings"
+	"time"
 
+	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/runner"
+	"github.com/klarkxy/margo/internal/service"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -131,7 +136,69 @@ func flagExitCode(err error) int {
 }
 
 func runDoctor(args []string) int {
+	return runDoctorIO(args, os.Stdout, os.Stderr)
+}
+
+func doctorRepoAccess(ctx context.Context, cfg store.Config) ([]gh.RepoAccess, error) {
+	watching := len(cfg.Watch.Owners) > 0
+	for _, repo := range cfg.Repos {
+		watching = watching || (repo.Name != "" && repo.Watch)
+	}
+	if !watching {
+		return nil, nil
+	}
+	statusCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	if client, err := api.DiscoverContext(statusCtx); err == nil {
+		status, statusErr := client.Status(statusCtx)
+		snapshot, configErr := client.Config(statusCtx)
+		if statusErr == nil && configErr == nil && !snapshot.RestartRequired &&
+			strings.EqualFold(strings.TrimSpace(cfg.GitHub.User), snapshot.ActiveGitHubUser) &&
+			doctorAccessCovers(cfg, status) {
+			cancel()
+			return status.RepoAccess, nil
+		}
+	}
+	cancel()
+	github, err := newGitHubClient(ctx, cfg.GitHub.User)
+	if err != nil {
+		return nil, err
+	}
+	return service.New(service.Options{GitHub: github}).CheckRepoAccess(ctx, cfg), nil
+}
+
+func doctorAccessCovers(cfg store.Config, status api.Status) bool {
+	if len(status.RepoAccess) == 0 || status.WatchedRepos == nil {
+		return false
+	}
+	repos, owners := map[string]bool{}, map[string]bool{}
+	for _, access := range status.RepoAccess {
+		repo := strings.ToLower(access.Repo)
+		repos[repo] = true
+		if owner, _, ok := strings.Cut(repo, "/"); ok {
+			owners[owner] = true
+		}
+	}
+	for _, name := range status.WatchedRepos {
+		if !repos[strings.ToLower(name)] {
+			return false
+		}
+	}
+	for _, repo := range cfg.Repos {
+		if repo.Watch && repo.Name != "" && !repos[strings.ToLower(repo.Name)] {
+			return false
+		}
+	}
+	for _, raw := range cfg.Watch.Owners {
+		if owner := strings.ToLower(strings.TrimSpace(raw)); owner != "" && !owners[owner] {
+			return false
+		}
+	}
+	return true
+}
+
+func runDoctorIO(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	fs.SetOutput(stderr)
 	fs.Usage = func() { fmt.Fprintln(fs.Output(), "Usage: margo doctor [model]") }
 	if err := fs.Parse(interspersedFlagArgs(args, nil)); err != nil {
 		return flagExitCode(err)
@@ -142,33 +209,57 @@ func runDoctor(args []string) int {
 	}
 	cfg, err := store.LoadConfig()
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		fmt.Fprintln(stderr, err)
 		return 1
+	}
+	ctx := context.Background()
+	accessCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	statuses, accessErr := doctorRepoAccess(accessCtx, cfg)
+	cancel()
+	if accessErr != nil {
+		fmt.Fprintf(stderr, "GitHub repository access undetermined: %v\n", accessErr)
+	}
+	for _, status := range statuses {
+		reviewer := ""
+		if status.Reviewer != "" {
+			reviewer = "reviewer: " + status.Reviewer + ", "
+		}
+		fmt.Fprintf(stdout, "GitHub %s (%schecked: %s): read pull requests: %s; submit review: %s\n",
+			status.Repo, reviewer, status.CheckedAt.Format(time.RFC3339), status.ReadPulls, status.WriteReview)
+		if status.Blocked {
+			fmt.Fprintln(stdout, "  Repository polling, scheduling and review publishing are paused.")
+		}
+		fmt.Fprintf(stdout, "  Collaborator settings: %s\n", status.SettingsURL)
+		if status.InviteURL != "" {
+			fmt.Fprintf(stdout, "  Accept invitation as the reviewer: %s\n", status.InviteURL)
+		}
 	}
 	model := cfg.Model
 	if fs.NArg() == 1 {
 		model = fs.Arg(0)
 	}
 	if model == "" {
-		fmt.Fprintln(os.Stderr, "no model configured; pass a model or run margo models")
-		return 2
+		fmt.Fprintln(stderr, "model probe skipped: no model configured; pass a model or run margo models")
+		if accessErr != nil {
+			return 1
+		}
+		return 0
 	}
-	ctx := context.Background()
 	providers, err := llm.ProvidersForConfig(ctx, cfg)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		fmt.Fprintln(stderr, err)
 		return 1
 	}
 	provider, modelID, err := llm.ResolveModel(model, providers)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		fmt.Fprintln(stderr, err)
 		return 1
 	}
 	native := ""
 	if provider.Name == "magpie" {
 		models, err := llm.ListMagpieModels(ctx, provider)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "warning: could not list magpie models: %v\n", err)
+			fmt.Fprintf(stderr, "warning: could not list magpie models: %v\n", err)
 		} else {
 			for _, item := range models {
 				if item.ID == modelID {
@@ -180,7 +271,7 @@ func runDoctor(args []string) int {
 	}
 	results, selected, err := llm.Doctor(ctx, provider, modelID)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		fmt.Fprintln(stderr, err)
 		return 1
 	}
 	effective, source := selected, "doctor probing"
@@ -190,16 +281,19 @@ func runDoctor(args []string) int {
 	if provider.Protocol != "" {
 		effective, source = provider.Protocol, "configured protocol"
 	}
-	fmt.Printf("model: %s\nprovider: %s\nselected protocol: %s (%s)\n", modelID, provider.Name, effective, source)
+	fmt.Fprintf(stdout, "model: %s\nprovider: %s\nselected protocol: %s (%s)\n", modelID, provider.Name, effective, source)
 	if effective != selected {
-		fmt.Printf("doctor probing would choose: %s\n", selected)
+		fmt.Fprintf(stdout, "doctor probing would choose: %s\n", selected)
 	}
 	for _, r := range results {
-		fmt.Printf("%s: system=%v tools=%v cache=%v", r.Protocol, r.SystemOK, r.ToolsOK, r.CacheOK)
+		fmt.Fprintf(stdout, "%s: system=%v tools=%v cache=%v", r.Protocol, r.SystemOK, r.ToolsOK, r.CacheOK)
 		if r.Error != "" {
-			fmt.Printf(" (%s)", r.Error)
+			fmt.Fprintf(stdout, " (%s)", r.Error)
 		}
-		fmt.Println()
+		fmt.Fprintln(stdout)
+	}
+	if accessErr != nil {
+		return 1
 	}
 	return 0
 }

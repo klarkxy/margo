@@ -2,6 +2,7 @@ package store
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -112,6 +113,10 @@ func (db *DB) OpenTrackedPulls() ([]Pull, error) {
 	if err != nil {
 		return nil, err
 	}
+	return scanCompletePulls(rows)
+}
+
+func scanCompletePulls(rows *sql.Rows) ([]Pull, error) {
 	defer rows.Close()
 	var out []Pull
 	for rows.Next() {
@@ -121,15 +126,49 @@ func (db *DB) OpenTrackedPulls() ([]Pull, error) {
 		}
 		out = append(out, pull)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
-func (db *DB) AllOpenPulls() []Pull {
+func (db *DB) AllOpenPulls() ([]Pull, error) {
 	rows, err := db.sql.Query(`SELECT ` + pullColumns + ` FROM pulls WHERE state = 'open' ORDER BY repo, number`)
 	if err != nil {
-		return nil
+		return nil, err
 	}
-	return scanPulls(rows)
+	return scanCompletePulls(rows)
+}
+
+type OwnerWatchSnapshot struct {
+	Private      []string             `json:"private"`
+	UnknownUntil map[string]time.Time `json:"unknown_until,omitempty"`
+}
+
+func (db *DB) LoadOwnerWatchSnapshot(owner string) (*OwnerWatchSnapshot, error) {
+	var value string
+	err := db.sql.QueryRow(`SELECT value FROM service_state WHERE key = ?`, "owner_watch:"+strings.ToLower(owner)).Scan(&value)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var snapshot OwnerWatchSnapshot
+	if err := json.Unmarshal([]byte(value), &snapshot); err != nil {
+		return nil, err
+	}
+	return &snapshot, nil
+}
+
+func (db *DB) SaveOwnerWatchSnapshot(owner string, snapshot OwnerWatchSnapshot) error {
+	value, err := json.Marshal(snapshot)
+	if err != nil {
+		return err
+	}
+	_, err = db.sql.Exec(`INSERT INTO service_state(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+		"owner_watch:"+strings.ToLower(owner), string(value))
+	return err
 }
 
 func (db *DB) TrackedPulls(repo string) []Pull {
@@ -270,12 +309,9 @@ func (db *DB) EnqueueJob(kind, repo string, number int, head, request string) (i
 	return id, nil
 }
 
-func (db *DB) hasClaimableCandidate(nowMillis int64, allowWatch bool) (bool, error) {
+func (db *DB) hasClaimableCandidate(filter string, args []any) (bool, error) {
 	var one int
-	err := db.sql.QueryRow(
-		`SELECT 1 FROM jobs WHERE status = ? AND kind != ? AND (not_before IS NULL OR not_before <= ?) AND (kind = ? OR (kind = ? AND ?)) LIMIT 1`,
-		JobStatusQueued, JobKindDirect, nowMillis, JobKindQueued, JobKindWatch, allowWatch,
-	).Scan(&one)
+	err := db.sql.QueryRow(`SELECT 1 FROM jobs WHERE `+filter+` LIMIT 1`, args...).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -285,9 +321,19 @@ func (db *DB) hasClaimableCandidate(nowMillis int64, allowWatch bool) (bool, err
 	return true, nil
 }
 
-func (db *DB) ClaimNextJob(now time.Time, allowWatch bool) (Job, bool, error) {
+func (db *DB) ClaimNextJob(now time.Time, allowWatch bool, blockedRepos ...string) (Job, bool, error) {
 	nowMillis := now.UnixMilli()
-	hasCandidate, err := db.hasClaimableCandidate(nowMillis, allowWatch)
+	filter := `status = ? AND kind != ? AND (not_before IS NULL OR not_before <= ?) AND (kind = ? OR (kind = ? AND ?))`
+	args := []any{JobStatusQueued, JobKindDirect, nowMillis, JobKindQueued, JobKindWatch, allowWatch}
+	if len(blockedRepos) > 0 {
+		repos, err := json.Marshal(blockedRepos)
+		if err != nil {
+			return Job{}, false, err
+		}
+		filter += ` AND repo NOT IN (SELECT value FROM json_each(?))`
+		args = append(args, string(repos))
+	}
+	hasCandidate, err := db.hasClaimableCandidate(filter, args)
 	if err != nil || !hasCandidate {
 		return Job{}, false, err
 	}
@@ -301,8 +347,8 @@ func (db *DB) ClaimNextJob(now time.Time, allowWatch bool) (Job, bool, error) {
 			_ = tx.Rollback()
 		}
 	}()
-	query := `SELECT ` + jobColumns + ` FROM jobs WHERE status = ? AND kind != ? AND (not_before IS NULL OR not_before <= ?) AND (kind = ? OR (kind = ? AND ?)) ORDER BY CASE kind WHEN ? THEN 0 ELSE 1 END, id ASC`
-	rows, err := tx.Query(query, JobStatusQueued, JobKindDirect, nowMillis, JobKindQueued, JobKindWatch, allowWatch, JobKindQueued)
+	query := `SELECT ` + jobColumns + ` FROM jobs WHERE ` + filter + ` ORDER BY CASE kind WHEN ? THEN 0 ELSE 1 END, id ASC`
+	rows, err := tx.Query(query, append(args, JobKindQueued)...)
 	if err != nil {
 		return Job{}, false, err
 	}

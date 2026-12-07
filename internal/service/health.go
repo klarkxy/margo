@@ -53,9 +53,10 @@ func (s *Service) Health() Health {
 }
 
 type pollOutcome struct {
-	summary     PollSummary
-	failedRepos map[string]struct{}
-	cancelled   bool
+	openPullsErr error
+	summary      PollSummary
+	failedRepos  map[string]struct{}
+	cancelled    bool
 }
 
 func (o *pollOutcome) rateLimited(reset, now time.Time) {

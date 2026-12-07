@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -192,15 +193,32 @@ func TestPollHealthRateLimits(t *testing.T) {
 			var requests atomic.Int32
 			reset := f.now().Add(time.Hour)
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path == "/user" {
+				switch {
+				case r.URL.Path == "/user":
 					if throttled.Load() && tc.remaining != "" {
 						w.Header().Set("X-RateLimit-Remaining", tc.remaining)
 						w.Header().Set("X-RateLimit-Reset", fmt.Sprint(reset.Unix()))
 					}
 					fmt.Fprint(w, `{"login":"me"}`)
 					return
+				case r.URL.Path == "/graphql":
+					var query struct {
+						Variables struct{ Name string }
+					}
+					if err := json.NewDecoder(r.Body).Decode(&query); err != nil {
+						t.Errorf("decode access probe: %v", err)
+						http.Error(w, "invalid access probe", http.StatusBadRequest)
+						return
+					}
+					fmt.Fprintf(w, `{"data":{"viewer":{"login":"me"},"repository":{"nameWithOwner":%q,"isPrivate":true,"viewerPermission":"READ"}}}`, "o/"+query.Variables.Name)
+					return
+				case strings.HasSuffix(r.URL.Path, "/pulls"):
+					requests.Add(1)
+				default:
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+					http.NotFound(w, r)
+					return
 				}
-				requests.Add(1)
 				if throttled.Load() && r.URL.Path == "/repos/o/r0/pulls" {
 					if tc.repoQuota != "" {
 						w.Header().Set("X-RateLimit-Remaining", tc.repoQuota)

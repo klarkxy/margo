@@ -55,6 +55,20 @@ type Handler struct {
 	wakeMu       sync.RWMutex
 	wakeFn       func()
 	metricsCache metricsCacheState
+
+	repoAccess     func() []gh.RepoAccess
+	canWriteReview func(owner, repo string) error
+	watchedRepos   func(store.Config) []string
+}
+
+func (h *Handler) SetWatchedRepos(names func(store.Config) []string) {
+	h.watchedRepos = names
+}
+
+// SetRepoAccess connects repository diagnostics and write protection before serving.
+func (h *Handler) SetRepoAccess(status func() []gh.RepoAccess, canWriteReview func(owner, repo string) error) {
+	h.repoAccess = status
+	h.canWriteReview = canWriteReview
 }
 
 // SetHealth registers the status snapshot provider before the handler is served.
@@ -254,8 +268,12 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 		}
 		settings := store.WatchSettings{PerHour: 3, PerDay: 20}
 		language := "zh"
+		var watchedRepos []string
 		if cfg != nil {
 			if config, err := cfg(); err == nil {
+				if h.watchedRepos != nil {
+					watchedRepos = h.watchedRepos(config)
+				}
 				if config.Language != "" {
 					language = config.Language
 				}
@@ -264,11 +282,14 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 				}
 			}
 		}
-		status := Status{Version: buildVersion, SchemaVersion: schemaVersion, Paused: db.Paused(), Language: language, Jobs: counts, Publish: publishCounts}
+		status := Status{Version: buildVersion, SchemaVersion: schemaVersion, Paused: db.Paused(), Language: language, Jobs: counts, Publish: publishCounts, WatchedRepos: watchedRepos}
 		if h.health != nil {
 			health := h.health()
 			health.DiscoveryPaused = status.Paused
 			status.Health = &health
+		}
+		if h.repoAccess != nil {
+			status.RepoAccess = h.repoAccess()
 		}
 		status.Watch.Hour = watchHour
 		status.Watch.HourLimit = settings.PerHour
@@ -433,7 +454,7 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 			writeError(w, cfgErr)
 			return
 		}
-		result, err := runner.Post(r.Context(), runner.Deps{Config: config, DB: db, GitHub: github}, r.PathValue("id"), body.Drop, func(store.Draft, string) bool { return true })
+		result, err := runner.Post(r.Context(), runner.Deps{Config: config, DB: db, GitHub: github, CanWriteReview: h.canWriteReview}, r.PathValue("id"), body.Drop, func(store.Draft, string) bool { return true })
 		if err != nil {
 			writeError(w, err)
 			return
@@ -697,6 +718,9 @@ type Status struct {
 		Day       int `json:"day"`
 		DayLimit  int `json:"day_limit"`
 	} `json:"watch"`
+
+	RepoAccess   []gh.RepoAccess `json:"repo_access"`
+	WatchedRepos []string        `json:"watched_repos"`
 }
 
 const (

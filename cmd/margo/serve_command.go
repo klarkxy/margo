@@ -103,6 +103,8 @@ func printDaemonHealth(w io.Writer, health *api.DaemonHealth) {
 			fmt.Fprint(w, " settings failed;")
 		case "identity":
 			fmt.Fprint(w, " GitHub identity lookup failed;")
+		case "open_pulls":
+			fmt.Fprint(w, " could not read open pull requests;")
 		}
 		fmt.Fprintf(w, " failed owners: %d, failed repos: %d, skipped repos: %d", summary.FailedOwners, summary.FailedRepos, summary.SkippedRepos)
 		if summary.RateLimited {

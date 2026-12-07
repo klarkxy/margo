@@ -992,6 +992,13 @@ func (c *Client) ListOwnerRepos(ctx context.Context, owner string) ([]Repo, bool
 	return repos, true, nil
 }
 
+// InvalidateAffiliatedRepos forces the next owner discovery to refresh the token's repository list.
+func (c *Client) InvalidateAffiliatedRepos() {
+	c.affiliatedMu.Lock()
+	c.affiliated = nil
+	c.affiliatedMu.Unlock()
+}
+
 // affiliatedRepos lists every repository the token owns, collaborates on or
 // accesses through organization membership. The answer is the same no
 // matter which owner is being discovered, so it is cached briefly: one

@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/klarkxy/margo/internal/finding"
@@ -114,9 +115,15 @@ func TestDraftPreviewMatchesPost(t *testing.T) {
 		Comments []gh.ReviewComment
 	}
 	published := make(chan reviewPayload, 1)
+	var probes atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/user":
+			fmt.Fprintln(w, `{"login":"reviewer"}`)
+		case r.Method == http.MethodPost && r.URL.Path == "/graphql":
+			probes.Add(1)
+			fmt.Fprintln(w, `{"data":{"viewer":{"login":"reviewer"},"repository":{"nameWithOwner":"o/r","isPrivate":true,"viewerPermission":"READ"}}}`)
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7":
 			fmt.Fprintf(w, `{"number":7,"state":"open","head":{"sha":%q}}`, draft.HeadSHA)
 		case r.Method == http.MethodPost && r.URL.Path == "/repos/o/r/pulls/7/reviews":
@@ -146,6 +153,9 @@ func TestDraftPreviewMatchesPost(t *testing.T) {
 	stdout.Reset()
 	if code := runPostIO(append(args, "--yes", "--json"), strings.NewReader(""), &stdout, &stderr); code != 0 {
 		t.Fatalf("post exit=%d stderr=%q", code, stderr.String())
+	}
+	if got := probes.Load(); got != 1 {
+		t.Fatalf("standalone post sent %d access probes, want 1", got)
 	}
 	want := reviewPayload{CommitID: preview.HeadSHA, Body: preview.Body, Comments: preview.Comments}
 	select {

@@ -18,6 +18,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/finding"
+	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/store"
@@ -47,6 +48,28 @@ type fakeClient struct {
 	postErr      error
 	githubLogin  string
 	identityErr  error
+}
+
+func TestRepoAccessPanelFromDaemonStatus(t *testing.T) {
+	access := gh.RepoAccess{Repo: "o/r", Reviewer: "reviewer", ReadPulls: gh.AccessAvailable, WriteReview: gh.AccessPending,
+		CheckedAt: time.Now(), SettingsURL: "https://github.com/o/r/settings/access", InviteURL: "https://github.com/o/r/invitations", Blocked: true}
+	client := &fakeClient{status: api.Status{Language: "en", RepoAccess: []gh.RepoAccess{access}}}
+	m := NewModel(client)
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	status, _, _, _, _, _ := m.Snapshot()
+	if len(status.RepoAccess) != 1 || status.RepoAccess[0] != access {
+		t.Fatalf("daemon diagnostics not available to tray: %+v", status.RepoAccess)
+	}
+	if got := m.repoAccessText(status.RepoAccess[0]); got != "Read PRs: Available · Submit reviews: Pending invitation · Polling, scheduling and publishing paused" {
+		t.Fatal(got)
+	}
+	_ = ui.Render(func(c *ui.Context) { m.repoAccessPanel(c, status.RepoAccess) }, 900, 300, 1)
+	access.Reviewer = ""
+	if got, want := repoAccessHeading(access), "o/r · "+access.CheckedAt.Local().Format(time.DateTime); got != want {
+		t.Fatalf("empty reviewer heading = %q, want %q", got, want)
+	}
 }
 
 func (f *fakeClient) Status(context.Context) (api.Status, error) { return f.status, f.statusErr }
@@ -1662,6 +1685,11 @@ func TestDaemonHealthTicker(t *testing.T) {
 	want := []string{"Discovery paused", "GitHub limit reset " + reset.UTC().Format(time.RFC3339), "Failed owners: 1, failed repos: 2, skipped repos: 3", "Last successful poll: " + now.UTC().Format(time.RFC3339)}
 	if got := m.discoveryHealthLabels(status.Health); !reflect.DeepEqual(got, want) {
 		t.Fatalf("degraded health labels = %v, want %v", got, want)
+	}
+	status.Health.PollSummary = &api.PollSummary{FailureKind: "open_pulls"}
+	want = []string{"Discovery paused", "Could not read open pull requests", "Last successful poll: " + now.UTC().Format(time.RFC3339)}
+	if got := m.discoveryHealthLabels(status.Health); !reflect.DeepEqual(got, want) {
+		t.Fatalf("open-pull DB failure labels = %v, want %v", got, want)
 	}
 	_ = ui.Render(m.View, 900, 600, 1)
 }

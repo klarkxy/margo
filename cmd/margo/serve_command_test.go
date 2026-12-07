@@ -46,7 +46,7 @@ func serveStatusResponseFixture(t *testing.T, body string) string {
 func TestServeStatusDaemonHealth(t *testing.T) {
 	serveStatusResponseFixture(t, fmt.Sprintf(`{"version":"test","schema_version":%d,"health":{
 		"readiness":"recovery_failed","discovery_paused":true,"last_successful_poll_at":"2026-01-01T00:00:00Z",
-		"poll_summary":{"failed_owners":1,"failed_repos":2,"skipped_repos":3,"rate_limited":true,"rate_limit_reset_at":"2026-01-01T01:00:00Z"}
+		"poll_summary":{"failure_kind":"open_pulls","failed_owners":1,"failed_repos":2,"skipped_repos":3,"rate_limited":true,"rate_limit_reset_at":"2026-01-01T01:00:00Z"}
 	}}`, store.SchemaVersion))
 	var stdout, stderr bytes.Buffer
 	if code := runServeStatus(context.Background(), &stdout, &stderr); code != 0 {
@@ -55,6 +55,7 @@ func TestServeStatusDaemonHealth(t *testing.T) {
 	for _, want := range []string{
 		"Service readiness: job recovery failed", "Discovery: paused (queued jobs can still run)",
 		"Last successful poll: 2026-01-01T00:00:00Z",
+		"Poll summary: could not read open pull requests;",
 		"failed owners: 1, failed repos: 2, skipped repos: 3; GitHub rate limit (reset 2026-01-01T01:00:00Z)",
 	} {
 		if !strings.Contains(stdout.String(), want) {

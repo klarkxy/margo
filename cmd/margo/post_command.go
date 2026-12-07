@@ -12,7 +12,9 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
+	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/store"
@@ -32,6 +34,58 @@ func stdinIsTerminal(stdin io.Reader) bool {
 }
 
 var newGitHubClient = gh.NewClientFor
+
+func postAccessGuard(ctx context.Context, github *gh.Client, configuredUser string) func(string, string) error {
+	var local *gh.RepoAccess
+	return func(owner, repo string) error {
+		fullName := owner + "/" + repo
+		if local == nil {
+			var check *gh.AccessCheck
+			statusCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			daemon, err := api.DiscoverContext(statusCtx)
+			if err == nil {
+				var status api.Status
+				status, err = daemon.Status(statusCtx)
+				snapshot, configErr := daemon.Config(statusCtx)
+				if err == nil && configErr == nil && !snapshot.RestartRequired &&
+					strings.EqualFold(strings.TrimSpace(configuredUser), snapshot.ActiveGitHubUser) {
+					cancel()
+					for _, access := range status.RepoAccess {
+						if !strings.EqualFold(access.Repo, fullName) {
+							continue
+						}
+						identityCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+						check = github.NewAccessCheck(identityCtx)
+						cancel()
+						if login := check.Reviewer(); login != "" && strings.EqualFold(access.Reviewer, login) {
+							if access.Blocked {
+								return blockedPostError(access)
+							}
+							return nil
+						}
+						break
+					}
+				}
+			}
+			cancel()
+			probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			if check == nil {
+				check = github.NewAccessCheck(probeCtx)
+			}
+			access := check.Repo(probeCtx, owner, repo, time.Now(), true)
+			cancel()
+			local = &access
+		}
+		if local.Blocked {
+			return blockedPostError(*local)
+		}
+		return nil
+	}
+}
+
+func blockedPostError(access gh.RepoAccess) error {
+	return fmt.Errorf("%w: review access for %s is blocked; check %s", runner.ErrRefused, access.Repo, access.SettingsURL)
+}
 
 func runPost(args []string) int {
 	return runPostIO(args, os.Stdin, os.Stdout, os.Stderr)
@@ -100,7 +154,7 @@ func runPostIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 		return true
 	}
-	result, err := runner.Post(ctx, runner.Deps{Config: cfg, DB: db, GitHub: client, Stderr: stderr}, draftID, parseDropIDs(*dropFlag), confirm)
+	result, err := runner.Post(ctx, runner.Deps{Config: cfg, DB: db, GitHub: client, Stderr: stderr, CanWriteReview: postAccessGuard(ctx, client, cfg.GitHub.User)}, draftID, parseDropIDs(*dropFlag), confirm)
 	if err != nil {
 		if !(aborted && errors.Is(err, runner.ErrRefused)) {
 			fmt.Fprintln(stderr, err)
