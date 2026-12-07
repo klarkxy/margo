@@ -97,6 +97,9 @@ func (s *Service) checkRepoAccess(ctx context.Context, cfg store.Config) bool {
 			delete(s.vanishedPrivate, key)
 			continue
 		}
+		if !s.discoveryAuthoritative[owner] {
+			continue
+		}
 		confirmMissing[key] = true
 		if !watched[key] {
 			repos = append(repos, store.RepoConfig{Name: key})

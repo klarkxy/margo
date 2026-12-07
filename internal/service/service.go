@@ -505,15 +505,22 @@ func watchedOwners(cfg store.Config) []string {
 }
 
 func (s *Service) refreshDiscoveredRepos(ctx context.Context, cfg store.Config, outcome *pollOutcome) {
-	openRepoNames := sync.OnceValue(func() map[string][]string {
+	openRepoNames := sync.OnceValues(func() (map[string][]string, error) {
+		if outcome != nil && outcome.openPullsErr != nil {
+			return nil, outcome.openPullsErr
+		}
+		pulls, err := s.db.AllOpenPulls()
+		if err != nil {
+			return nil, err
+		}
 		byOwner := map[string][]string{}
-		for _, pull := range s.db.AllOpenPulls() {
+		for _, pull := range pulls {
 			name := strings.ToLower(pull.Repo)
 			if owner, _, ok := splitRepo(name); ok {
 				byOwner[owner] = append(byOwner[owner], name)
 			}
 		}
-		return byOwner
+		return byOwner, nil
 	})
 	for _, owner := range watchedOwners(cfg) {
 		key := strings.ToLower(owner)
@@ -535,7 +542,16 @@ func (s *Service) refreshDiscoveredRepos(ctx context.Context, cfg store.Config, 
 		}
 		var previouslyTracked []string
 		if authoritative && !wasAuthoritative && s.db != nil {
-			previouslyTracked = openRepoNames()[key]
+			byOwner, err := openRepoNames()
+			if err != nil {
+				s.logOnce("read open pulls for "+owner, err)
+				if outcome != nil {
+					outcome.openPullsErr = err
+					outcome.ownerFailure(err, s.now())
+				}
+				continue
+			}
+			previouslyTracked = byOwner[key]
 		}
 		s.mu.Lock()
 		if authoritative {
@@ -763,8 +779,15 @@ func (s *Service) pollPullsWithSettings(ctx context.Context, cfg store.Config, s
 			}
 		}
 	}
-	for repo, err := range s.reconcileVanishedRepos(ctx, repos, cfg) {
-		outcome.repoFailure(repo, err, s.now())
+	if outcome.openPullsErr == nil {
+		failed, err := s.reconcileVanishedRepos(ctx, repos, cfg)
+		if err != nil {
+			s.logOnce("reconcile open pulls", err)
+			outcome.summary.FailureKind = "open_pulls"
+		}
+		for repo, err := range failed {
+			outcome.repoFailure(repo, err, s.now())
+		}
 	}
 	return nil
 }
@@ -773,7 +796,11 @@ func (s *Service) pollPullsWithSettings(ctx context.Context, cfg store.Config, s
 // example after a rename, archival or deletion dropped them from discovery.
 // Without this their rows would stay open in the tray forever and re-enter
 // as duplicates under the new name.
-func (s *Service) reconcileVanishedRepos(ctx context.Context, repos []store.RepoConfig, cfg store.Config) map[string]error {
+func (s *Service) reconcileVanishedRepos(ctx context.Context, repos []store.RepoConfig, cfg store.Config) (map[string]error, error) {
+	pulls, err := s.db.AllOpenPulls()
+	if err != nil {
+		return nil, err
+	}
 	watched := map[string]bool{}
 	byName := map[string]store.RepoConfig{}
 	for _, repoCfg := range repos {
@@ -793,8 +820,8 @@ func (s *Service) reconcileVanishedRepos(ctx context.Context, repos []store.Repo
 		}
 	}
 	s.mu.Unlock()
-	vanished := map[string]bool{}
-	for _, pull := range s.db.AllOpenPulls() {
+	vanished := map[string][]store.Pull{}
+	for _, pull := range pulls {
 		key := strings.ToLower(pull.Repo)
 		if pull.State != "open" || watched[key] {
 			continue
@@ -807,20 +834,17 @@ func (s *Service) reconcileVanishedRepos(ctx context.Context, repos []store.Repo
 		waitingForProbe := s.vanishedPrivate[key]
 		s.mu.Unlock()
 		if !configuredOwners[owner] || !waitingForProbe {
-			vanished[key] = true
+			vanished[key] = append(vanished[key], pull)
 		}
 	}
 	var failed map[string]error
-	for repo := range vanished {
+	for repo, pulls := range vanished {
 		owner, repoName, ok := splitRepo(repo)
 		if !ok {
 			continue
 		}
 		gitDir := repoGitDir(byName[repo], owner, repoName)
-		for _, stored := range s.db.OpenPulls(repo) {
-			if stored.State != "open" {
-				continue
-			}
+		for _, stored := range pulls {
 			if err := s.closePull(ctx, repo, owner, repoName, gitDir, stored); err != nil {
 				if failed == nil {
 					failed = make(map[string]error)
@@ -829,7 +853,7 @@ func (s *Service) reconcileVanishedRepos(ctx context.Context, repos []store.Repo
 			}
 		}
 	}
-	return failed
+	return failed, nil
 }
 
 type jobTracker struct {

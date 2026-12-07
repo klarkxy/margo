@@ -113,6 +113,10 @@ func (db *DB) OpenTrackedPulls() ([]Pull, error) {
 	if err != nil {
 		return nil, err
 	}
+	return scanCompletePulls(rows)
+}
+
+func scanCompletePulls(rows *sql.Rows) ([]Pull, error) {
 	defer rows.Close()
 	var out []Pull
 	for rows.Next() {
@@ -122,15 +126,18 @@ func (db *DB) OpenTrackedPulls() ([]Pull, error) {
 		}
 		out = append(out, pull)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
-func (db *DB) AllOpenPulls() []Pull {
+func (db *DB) AllOpenPulls() ([]Pull, error) {
 	rows, err := db.sql.Query(`SELECT ` + pullColumns + ` FROM pulls WHERE state = 'open' ORDER BY repo, number`)
 	if err != nil {
-		return nil
+		return nil, err
 	}
-	return scanPulls(rows)
+	return scanCompletePulls(rows)
 }
 
 func (db *DB) TrackedPulls(repo string) []Pull {

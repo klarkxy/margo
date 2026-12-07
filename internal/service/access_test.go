@@ -2,10 +2,13 @@ package service
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -289,6 +292,70 @@ func TestOwnerDiscoveryChecksVanishedPrivateRepoBeforeReconciliation(t *testing.
 		privateErr != nil || publicErr != nil || draftErr != nil {
 		t.Fatalf("unexpected reconciliation: probes=%d access=%+v private=%s public=%s draft=%s errors=%v/%v/%v",
 			probes.Load(), status, private.State, public.State, saved.Status, privateErr, publicErr, draftErr)
+	}
+}
+
+func TestFirstOwnerDiscoveryRejectsPartialOpenPullRead(t *testing.T) {
+	f := newFixture(t, "all")
+	s := f.svc
+	s.loadConfig = func() (store.Config, error) {
+		return store.Config{Watch: store.WatchConfig{Owners: []string{"o"}}}, nil
+	}
+	var probes atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/user":
+			fmt.Fprint(w, `{"login":"reviewer"}`)
+		case "/users/o":
+			fmt.Fprint(w, `{"type":"User"}`)
+		case "/users/o/repos", "/user/repos":
+			fmt.Fprint(w, `[]`)
+		case "/graphql":
+			probes.Add(1)
+			http.NotFound(w, r)
+		default:
+			t.Errorf("unexpected request: %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	s.github = &gh.Client{BaseURL: server.URL, HTTP: server.Client()}
+	// This pull would be reconciled if the incomplete DB read were accepted.
+	s.discovered["o"] = []gh.Repo{{FullName: "o/public", Archived: true}}
+	for _, repo := range []string{"o/missing", "o/public", "o/zbad"} {
+		if err := f.db.UpsertPull(store.Pull{Repo: repo, Number: 1, State: "open", HeadSHA: "a"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	draft := store.Draft{Owner: "o", Repo: "public", Number: 1, HeadSHA: "a"}
+	if err := f.db.SaveDraft(&draft); err != nil {
+		t.Fatal(err)
+	}
+	cache, err := store.CacheDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := url.URL{Scheme: "file", Path: "/" + strings.TrimPrefix(filepath.ToSlash(filepath.Join(cache, "state", "margo.db")), "/")}
+	raw, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if _, err := raw.Exec(`UPDATE pulls SET draft = 'invalid integer' WHERE repo = 'o/zbad'`); err != nil {
+		t.Fatal(err)
+	}
+	if pulls, err := f.db.AllOpenPulls(); err == nil || len(pulls) != 0 {
+		t.Fatalf("expected a failed complete-list read, got pulls=%+v err=%v", pulls, err)
+	}
+
+	f.poll(t)
+
+	pull, pullErr := f.db.GetPull("o/public", 1)
+	saved, draftErr := f.db.LoadDraft(draft.ID)
+	if s.discoveryAuthoritative["o"] || probes.Load() != 0 ||
+		pullErr != nil || draftErr != nil || pull.State != "open" || saved.Status != store.DraftOpen {
+		t.Fatalf("partial read triggered reconciliation: authoritative=%t probes=%d pull=%s draft=%s errors=%v/%v",
+			s.discoveryAuthoritative["o"], probes.Load(), pull.State, saved.Status, pullErr, draftErr)
 	}
 }
 
