@@ -65,7 +65,7 @@ func (s *Service) CheckRepoAccess(ctx context.Context, cfg store.Config) []gh.Re
 	return s.RepoAccess()
 }
 
-func (s *Service) checkRepoAccess(ctx context.Context, repos []store.RepoConfig) {
+func (s *Service) checkRepoAccess(ctx context.Context, repos []store.RepoConfig) bool {
 	watched := make(map[string]bool, len(repos))
 	for _, repo := range repos {
 		watched[strings.ToLower(repo.Name)] = true
@@ -79,7 +79,7 @@ func (s *Service) checkRepoAccess(ctx context.Context, repos []store.RepoConfig)
 		delete(s.repoAccess, key)
 		s.mu.Unlock()
 	}
-	s.probeRepoAccess(ctx, repos)
+	return s.probeRepoAccess(ctx, repos)
 }
 
 func (s *Service) recheckBlockedAccess(ctx context.Context) {
@@ -95,14 +95,15 @@ func (s *Service) recheckBlockedAccess(ctx context.Context) {
 	s.probeRepoAccess(ctx, due)
 }
 
-func (s *Service) probeRepoAccess(ctx context.Context, repos []store.RepoConfig) {
+func (s *Service) probeRepoAccess(ctx context.Context, repos []store.RepoConfig) bool {
 	if len(repos) == 0 {
-		return
+		return false
 	}
 	identityCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	check := s.github.NewAccessCheck(identityCtx)
 	cancel()
 	var next atomic.Int64
+	var discoveryInvalidated atomic.Bool
 	var wg sync.WaitGroup
 	for range min(len(repos), maxPollConcurrency) {
 		wg.Go(func() {
@@ -137,6 +138,16 @@ func (s *Service) probeRepoAccess(ctx context.Context, repos []store.RepoConfig)
 					s.repoAccess = make(map[string]gh.RepoAccess)
 				}
 				s.repoAccess[key] = status
+				if previous.Blocked && !status.Blocked {
+					ownerKey := strings.ToLower(owner)
+					if discovered, ok := s.discovered[ownerKey]; ok && !slices.ContainsFunc(discovered, func(repo gh.Repo) bool {
+						return strings.EqualFold(discoveredRepoName(owner, repo), status.Repo)
+					}) {
+						delete(s.discoveryAt, ownerKey)
+						s.discoveryAuthoritative[ownerKey] = false
+						discoveryInvalidated.Store(true)
+					}
+				}
 				s.mu.Unlock()
 				if previous.Blocked && !status.Blocked {
 					s.Wake()
@@ -145,4 +156,5 @@ func (s *Service) probeRepoAccess(ctx context.Context, repos []store.RepoConfig)
 		})
 	}
 	wg.Wait()
+	return discoveryInvalidated.Load()
 }

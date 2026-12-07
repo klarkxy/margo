@@ -194,6 +194,28 @@ func TestOwnerDiscoveryReconcilesConfirmedRenameOfBlockedRepo(t *testing.T) {
 	}
 }
 
+func TestAbsentUnblockedOwnerRepoIsReconciled(t *testing.T) {
+	f := newFixture(t, "all")
+	s := f.svc
+	s.loadConfig = func() (store.Config, error) {
+		return store.Config{Watch: store.WatchConfig{Owners: []string{"o"}}}, nil
+	}
+	s.discovered["o"] = nil
+	s.discoveryAt["o"] = f.now()
+	s.discoveryAuthoritative["o"] = true
+	s.repoAccess = map[string]gh.RepoAccess{
+		"o/r": {Repo: "o/r", WriteReview: gh.AccessAvailable, CheckedAt: f.now()},
+	}
+	if err := f.db.UpsertPull(store.Pull{Repo: "o/r", Number: 1, State: "open", HeadSHA: "a"}); err != nil {
+		t.Fatal(err)
+	}
+	f.poll(t)
+	pull, err := f.db.GetPull("o/r", 1)
+	if err != nil || pull.State != "closed" || len(s.RepoAccess()) != 0 {
+		t.Fatalf("absent unblocked repository stayed watched: pull=%s access=%+v err=%v", pull.State, s.RepoAccess(), err)
+	}
+}
+
 func TestReviewerAccessStartupRevocationAndRecovery(t *testing.T) {
 	f := newFixture(t, "all")
 	var phase, revokedChecks, workingPolls, goodPolls, blockedPolls, mutatingCalls atomic.Int32

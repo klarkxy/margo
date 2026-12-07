@@ -580,7 +580,7 @@ func (s *Service) effectiveWatchReposLocked(cfg store.Config) []store.RepoConfig
 		// Owner listings only prove visibility, not deletion.
 		for key, status := range s.repoAccess {
 			repoOwner, _, ok := splitRepo(key)
-			if !ok || !strings.EqualFold(repoOwner, owner) || listed[key] || seen[key] || status.RenamedTo != "" {
+			if !ok || !status.Blocked || !strings.EqualFold(repoOwner, owner) || listed[key] || seen[key] || status.RenamedTo != "" {
 				continue
 			}
 			entry := store.RepoConfig{Name: status.Repo, Watch: true}
@@ -613,7 +613,9 @@ func (s *Service) pollOnceWithSettings(ctx context.Context, cfg store.Config, se
 	}
 	var outcome pollOutcome
 	s.refreshDiscoveredRepos(ctx, cfg, &outcome)
-	s.checkRepoAccess(ctx, s.effectiveWatchRepos(cfg))
+	if s.checkRepoAccess(ctx, s.effectiveWatchRepos(cfg)) {
+		s.refreshDiscoveredRepos(ctx, cfg, &outcome)
+	}
 	return s.pollPullsWithSettings(ctx, cfg, settings, s.effectiveWatchRepos(cfg), outcome)
 }
 
