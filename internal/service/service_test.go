@@ -494,7 +494,7 @@ func TestWorkerWatchRestartPollsAgain(t *testing.T) {
 
 func TestWorkerLimitsAndShutdownRecovery(t *testing.T) {
 	f := newFixture(t, "mine")
-	cfg := store.Config{Model: "m"}
+	cfg := store.Config{Model: "m", Repos: []store.RepoConfig{{Name: "o/r", Watch: true}}}
 	cfg.Watch.Limits.PerHour = 1
 	cfg.Watch.Limits.PerDay = 20
 	f.svc.loadConfig = func() (store.Config, error) { return cfg, nil }
@@ -568,7 +568,7 @@ func TestTransientJoinedReviewerFailure(t *testing.T) {
 
 func TestWorkerPerDayLimit(t *testing.T) {
 	f := newFixture(t, "mine")
-	cfg := store.Config{Model: "m"}
+	cfg := store.Config{Model: "m", Repos: []store.RepoConfig{{Name: "o/r", Watch: true}}}
 	cfg.Watch.Limits.PerHour = 99
 	cfg.Watch.Limits.PerDay = 1
 	f.svc.loadConfig = func() (store.Config, error) { return cfg, nil }
@@ -812,7 +812,16 @@ func TestWorkerAutoPostFollowsOwnerDiscoveryWithModelOverride(t *testing.T) {
 				Watch: store.WatchConfig{AutoPost: true, Owners: []string{"o"}},
 			}
 			f.svc.loadConfig = func() (store.Config, error) { return cfg, nil }
-			f.svc.discovered["o"] = []gh.Repo{{Name: "r", Fork: tc.fork}}
+			f.svc.discovered["o"] = []gh.Repo{{Name: "r", Fork: false}}
+			if tc.fork {
+				origReview := f.svc.review
+				f.svc.review = func(ctx context.Context, d runner.Deps, req runner.PRRequest) (runner.PRResult, error) {
+					f.svc.mu.Lock()
+					f.svc.discovered["o"] = []gh.Repo{{Name: "r", Fork: true}}
+					f.svc.mu.Unlock()
+					return origReview(ctx, d, req)
+				}
+			}
 			if err := f.svc.WorkOnce(context.Background()); err != nil {
 				t.Fatal(err)
 			}
@@ -1422,5 +1431,186 @@ func TestWorkerGlobalPoolReservePreventsOverClaimDuringPrepare(t *testing.T) {
 	// Reservations must have been released on exit even though review never called Acquire().
 	if got := f.svc.Pool().Available(); got != 2 {
 		t.Fatalf("pool Available() after exit = %d, want 2", got)
+	}
+}
+
+func TestOwnerDiscoveryRespectsExplicitExclude(t *testing.T) {
+	f := newFixture(t, "all")
+	excluded := store.RepoConfig{Name: "O/r"}
+	excluded.SetWatchMode(store.RepoWatchExclude)
+	cfg := store.Config{
+		Model: "m",
+		Repos: []store.RepoConfig{excluded, {Name: "o/other", Model: "override"}},
+		Watch: store.WatchConfig{Owners: []string{"o"}, Who: "all", AutoPost: true},
+	}
+	f.svc.loadConfig = func() (store.Config, error) { return cfg, nil }
+
+	// Before discovery runs, explicit exclude still blocks configuredWatchRepo.
+	if f.svc.configuredWatchRepo(cfg, "o/r") {
+		t.Fatal("excluded repo must not be watched even before discovery")
+	}
+
+	// After owner discovery finds both o/r and o/other, o/r stays excluded while
+	// o/other (legacy omission = inherit) stays watched with its model override.
+	f.svc.mu.Lock()
+	f.svc.discovered["o"] = []gh.Repo{{Name: "r", FullName: "o/r"}, {Name: "other", FullName: "o/other"}}
+	f.svc.discoveryAuthoritative["o"] = true
+	f.svc.discoveryAt["o"] = f.now()
+	f.svc.mu.Unlock()
+
+	repos := f.svc.effectiveWatchRepos(cfg)
+	if len(repos) != 1 || repos[0].Name != "o/other" || repos[0].Model != "override" || !repos[0].Watch {
+		t.Fatalf("effectiveWatchRepos = %#v, want only o/other", repos)
+	}
+	if f.svc.configuredWatchRepo(cfg, "o/r") {
+		t.Fatal("excluded repo must not be watched after discovery")
+	}
+
+	// Reconciling an excluded repo cancels its watch jobs without touching manual jobs.
+	if err := f.db.UpsertPull(store.Pull{Repo: "o/r", Number: 5, State: "open", Tracked: true, Eligible: true, HeadSHA: "aaa"}); err != nil {
+		t.Fatal(err)
+	}
+	watchID, err := f.db.EnqueueJob(store.JobKindWatch, "o/r", 5, "aaa", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	manualID, err := f.db.EnqueueJob(store.JobKindQueued, "o/r", 6, "bbb", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.UpsertPull(store.Pull{Repo: "o/r", Number: 6, State: "open", Tracked: true, Eligible: true, HeadSHA: "bbb"}); err != nil {
+		t.Fatal(err)
+	}
+	f.svc.reconcileVanishedRepos(context.Background(), repos, cfg)
+	wj, _ := f.db.GetJob(watchID)
+	mj, _ := f.db.GetJob(manualID)
+	if wj.Status != store.JobStatusCanceled {
+		t.Fatalf("watch job status = %q, want canceled", wj.Status)
+	}
+	if mj.Status != store.JobStatusQueued {
+		t.Fatalf("manual job status = %q, want queued (untouched)", mj.Status)
+	}
+}
+
+func TestNarrowingWatchWhoKeepsHistoryButBlocksNewHeadEnqueue(t *testing.T) {
+	f := newFixture(t, "all")
+	var mu sync.Mutex
+	cfg := store.Config{Model: "m", Repos: []store.RepoConfig{{Name: "o/r", Watch: true}}}
+	cfg.Watch.Who = "all"
+	f.svc.loadConfig = func() (store.Config, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return cfg, nil
+	}
+
+	// Under who=all, another user's PR is tracked and eligible.
+	f.pulls.Store("[" + prJSON(1, "other", "MEMBER", "aaa", false) + "]")
+	f.poll(t)
+	f.advance(4 * time.Minute)
+	f.poll(t)
+	pull, err := f.db.GetPull("o/r", 1)
+	if err != nil || !pull.Tracked || !pull.Eligible {
+		t.Fatalf("initial pull = %#v, err=%v", pull, err)
+	}
+	jobs, _ := f.db.ListJobs(0)
+	if len(jobs) != 1 || jobs[0].Status != store.JobStatusQueued {
+		t.Fatalf("initial jobs = %#v", jobs)
+	}
+
+	// Narrow watch.who to mine and push a new head on the previously-tracked PR.
+	mu.Lock()
+	cfg.Watch.Who = "mine"
+	mu.Unlock()
+	f.pulls.Store("[" + prJSON(1, "other", "MEMBER", "bbb", false) + "]")
+	f.poll(t)
+	f.advance(4 * time.Minute)
+	f.poll(t)
+
+	pull, err = f.db.GetPull("o/r", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !pull.Tracked {
+		t.Fatal("historical PR should remain tracked for viewing")
+	}
+	if pull.Eligible {
+		t.Fatal("previously-tracked non-mine PR must not remain eligible under who=mine")
+	}
+	jobs, _ = f.db.ListJobs(0)
+	if len(jobs) != 1 || jobs[0].Status != store.JobStatusCanceled {
+		t.Fatalf("expected old watch job canceled and no new job enqueued, got %#v", jobs)
+	}
+}
+
+func TestWorkerRevalidatesWatchJobBeforeStartAndLeavesManualJobsAlone(t *testing.T) {
+	f := newFixture(t, "all")
+	var mu sync.Mutex
+	cfg := store.Config{Model: "m", Repos: []store.RepoConfig{{Name: "o/r", Watch: true}}}
+	cfg.Watch.Who = "all"
+	cfg.Watch.Limits.PerHour = 1
+	cfg.Watch.Limits.PerDay = 1
+	f.svc.loadConfig = func() (store.Config, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return cfg, nil
+	}
+
+	// Poll two PRs under who=all so both are enqueued (PR 1 by other, PR 2 by me).
+	f.pulls.Store("[" + prJSON(1, "other", "MEMBER", "aaa", false) + "," + prJSON(2, "me", "OWNER", "bbb", false) + "]")
+	f.poll(t)
+	f.advance(4 * time.Minute)
+	f.poll(t)
+
+	// Also queue a manual review for PR 3 by other.
+	manualID, err := f.db.EnqueueJob(store.JobKindQueued, "o/r", 3, "ccc", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Narrow watch.who to mine WITHOUT polling again, then run WorkOnce.
+	mu.Lock()
+	cfg.Watch.Who = "mine"
+	mu.Unlock()
+
+	var reviewed []int
+	var revMu sync.Mutex
+	f.svc.review = func(_ context.Context, _ runner.Deps, req runner.PRRequest) (runner.PRResult, error) {
+		revMu.Lock()
+		reviewed = append(reviewed, req.Number)
+		revMu.Unlock()
+		return runner.PRResult{}, nil
+	}
+	if err := f.svc.WorkOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	f.svc.wg.Wait()
+
+	jobs, _ := f.db.ListJobs(0)
+	var watch1, watch2 store.Job
+	for _, j := range jobs {
+		switch j.Number {
+		case 1:
+			watch1 = j
+		case 2:
+			watch2 = j
+		}
+	}
+	if watch1.Status != store.JobStatusCanceled || watch1.StartedAt != nil {
+		t.Fatalf("out-of-scope watch job 1 should be canceled unstarted (no quota used): %#v", watch1)
+	}
+	// Because watch1 did not consume the hourly quota (PerHour=1), watch2 (by me) must run.
+	if watch2.Status != store.JobStatusDone {
+		t.Fatalf("in-scope watch job 2 should run and finish: %#v", watch2)
+	}
+	mj, _ := f.db.GetJob(manualID)
+	if mj.Status != store.JobStatusDone {
+		t.Fatalf("manual job must not be affected by watch scope: %#v", mj)
+	}
+	revMu.Lock()
+	defer revMu.Unlock()
+	for _, num := range reviewed {
+		if num == 1 {
+			t.Fatalf("out-of-scope PR #1 should never have started review: reviewed=%v", reviewed)
+		}
 	}
 }

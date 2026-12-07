@@ -65,12 +65,60 @@ func ValidateProviders(providers []ProviderConfig) error {
 	return nil
 }
 
+const (
+	RepoWatchInherit = "inherit"
+	RepoWatchInclude = "include"
+	RepoWatchExclude = "exclude"
+)
 type RepoConfig struct {
-	Name   string `json:"name"`
-	Path   string `json:"path"`
-	Watch  bool   `json:"watch"`
-	Model  string `json:"model,omitempty"`
-	Effort string `json:"effort,omitempty"`
+	Name      string `json:"name"`
+	Path      string `json:"path"`
+	Watch     bool   `json:"watch"`
+	WatchMode string `json:"watch_mode,omitempty"`
+	Model     string `json:"model,omitempty"`
+	Effort    string `json:"effort,omitempty"`
+}
+
+func (r RepoConfig) EffectiveWatchMode() string {
+	switch strings.ToLower(strings.TrimSpace(r.WatchMode)) {
+	case RepoWatchInclude:
+		return RepoWatchInclude
+	case RepoWatchExclude:
+		return RepoWatchExclude
+	case RepoWatchInherit:
+		return RepoWatchInherit
+	default:
+		if r.Watch {
+			return RepoWatchInclude
+		}
+		return RepoWatchInherit
+	}
+}
+
+func (r *RepoConfig) SetWatchMode(mode string) {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case RepoWatchInclude:
+		r.Watch = true
+		r.WatchMode = RepoWatchInclude
+	case RepoWatchExclude:
+		r.Watch = false
+		r.WatchMode = RepoWatchExclude
+	default:
+		r.Watch = false
+		r.WatchMode = ""
+	}
+}
+
+func (r RepoConfig) EffectivelyWatched(watch WatchConfig) bool {
+	switch r.EffectiveWatchMode() {
+	case RepoWatchInclude:
+		return true
+	case RepoWatchExclude:
+		return false
+	default:
+		owner, repoName, ok := strings.Cut(strings.TrimSpace(r.Name), "/")
+		return ok && owner != "" && repoName != "" && !strings.Contains(repoName, "/") && watch.HasOwner(owner)
+	}
 }
 
 type PersonConfig struct {
@@ -585,12 +633,20 @@ func validateConfig(cfg Config) error {
 	for _, repo := range cfg.Repos {
 		name := strings.TrimSpace(repo.Name)
 		path := strings.TrimSpace(repo.Path)
-		if repo.Watch {
+		rawMode := strings.ToLower(strings.TrimSpace(repo.WatchMode))
+		if rawMode != "" && rawMode != RepoWatchInherit && rawMode != RepoWatchInclude && rawMode != RepoWatchExclude {
+			return fmt.Errorf("repo %q has invalid watch_mode %q (must be inherit, include, or exclude)", repo.Name, repo.WatchMode)
+		}
+		if repo.Watch && (rawMode == RepoWatchInherit || rawMode == RepoWatchExclude) {
+			return fmt.Errorf("repo %q cannot set watch=true with watch_mode=%q", repo.Name, rawMode)
+		}
+		mode := repo.EffectiveWatchMode()
+		if mode == RepoWatchInclude || mode == RepoWatchExclude {
 			owner, rname, ok := strings.Cut(name, "/")
 			if !ok || owner == "" || rname == "" || strings.Contains(rname, "/") {
 				return fmt.Errorf("watched repo %q must use owner/repo format", repo.Name)
 			}
-			if path == "" && !cfg.Watch.HasOwner(owner) {
+			if mode == RepoWatchInclude && path == "" && !cfg.Watch.HasOwner(owner) {
 				return fmt.Errorf("watched repo %q requires a local path", name)
 			}
 		}

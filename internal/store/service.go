@@ -444,6 +444,23 @@ func (db *DB) RequestCancel(repo string, number int, reason int) error {
 	return err
 }
 
+func (db *DB) RequestCancelWatch(repo string, number int, reason int) error {
+	if reason == CancelRestart {
+		_, err := db.sql.Exec(`UPDATE jobs SET cancel_requested = ? WHERE repo = ? AND number = ? AND kind = ? AND status = ? AND cancel_requested != ?`, reason, strings.ToLower(repo), number, JobKindWatch, JobStatusRunning, CancelStop)
+		return err
+	}
+	_, err := db.sql.Exec(`UPDATE jobs SET cancel_requested = ? WHERE repo = ? AND number = ? AND kind = ? AND status = ?`, reason, strings.ToLower(repo), number, JobKindWatch, JobStatusRunning)
+	return err
+}
+
+func (db *DB) CancelUnstartedJob(id int64, reason string) error {
+	_, err := db.sql.Exec(
+		`UPDATE jobs SET status = ?, error = ?, started_at = NULL, heartbeat_at = NULL, pid = NULL, cancel_requested = 0, finished_at = ? WHERE id = ? AND status = ?`,
+		JobStatusCanceled, reason, time.Now().UnixMilli(), id, JobStatusRunning,
+	)
+	return err
+}
+
 func (db *DB) CancelRequested(id int64) int {
 	var value int
 	if err := db.sql.QueryRow(`SELECT cancel_requested FROM jobs WHERE id = ?`, id).Scan(&value); err != nil {
@@ -675,8 +692,18 @@ func (db *DB) CancelQueuedJobs(repo string, number int) error {
 	return err
 }
 
+func (db *DB) CancelQueuedWatchJobs(repo string, number int) error {
+	_, err := db.sql.Exec(`UPDATE jobs SET status = ?, finished_at = ? WHERE repo = ? AND number = ? AND kind = ? AND status = ?`, JobStatusCanceled, time.Now().UnixMilli(), strings.ToLower(repo), number, JobKindWatch, JobStatusQueued)
+	return err
+}
+
 func (db *DB) DiscardErrorJobs(repo string, number int) error {
 	_, err := db.sql.Exec(`UPDATE jobs SET status = ?, finished_at = ? WHERE repo = ? AND number = ? AND kind != ? AND status = ?`, JobStatusDiscarded, time.Now().UnixMilli(), strings.ToLower(repo), number, JobKindDirect, JobStatusError)
+	return err
+}
+
+func (db *DB) DiscardErrorWatchJobs(repo string, number int) error {
+	_, err := db.sql.Exec(`UPDATE jobs SET status = ?, finished_at = ? WHERE repo = ? AND number = ? AND kind = ? AND status = ?`, JobStatusDiscarded, time.Now().UnixMilli(), strings.ToLower(repo), number, JobKindWatch, JobStatusError)
 	return err
 }
 

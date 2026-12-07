@@ -1633,7 +1633,7 @@ func (m *Model) enableAutoPost() {
 func (f configForm) watchedRepoNames() []string {
 	var repos []string
 	for _, repo := range f.Repos {
-		if name := strings.TrimSpace(repo.Name); repo.Watch && name != "" {
+		if name := strings.TrimSpace(repo.Name); repo.EffectiveWatchMode() == store.RepoWatchInclude && name != "" {
 			repos = append(repos, name)
 		}
 	}
@@ -1775,15 +1775,19 @@ func isPostableKind(k finding.Kind) bool {
 	return k == finding.KindBug || k == finding.KindSecurity
 }
 
+func (f configForm) repoWatchConfig() store.WatchConfig {
+	return store.WatchConfig{Owners: splitCSV(f.WatchOwners)}
+}
+
 func (f configForm) repoNeedsPath(repo store.RepoConfig) bool {
 	owner, _, _ := strings.Cut(strings.TrimSpace(repo.Name), "/")
-	watch := store.WatchConfig{Owners: splitCSV(f.WatchOwners)}
-	return repo.Watch && strings.TrimSpace(repo.Path) == "" && !watch.HasOwner(owner)
+	watch := f.repoWatchConfig()
+	return repo.EffectiveWatchMode() == store.RepoWatchInclude && strings.TrimSpace(repo.Path) == "" && !watch.HasOwner(owner)
 }
 
 func (m *Model) hasIncompleteWatchedRepo() bool {
 	for _, r := range m.cfgForm.Repos {
-		if !r.Watch {
+		if r.EffectiveWatchMode() != store.RepoWatchInclude {
 			continue
 		}
 		name := strings.TrimSpace(r.Name)

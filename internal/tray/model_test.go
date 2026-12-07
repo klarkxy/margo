@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"image/png"
 	"io"
 	"net"
@@ -2635,5 +2636,65 @@ func TestAutoSaveFormKeepsDirtyOnFailureAndSkipsIncompleteWatch(t *testing.T) {
 	m.cfgForm.WatchOwners = "other"
 	if !m.hasIncompleteWatchedRepo() {
 		t.Fatal("expected a watched repo without a local path or discovered owner to block autosave")
+	}
+}
+
+func TestReposPageWatchModeSourceAndSingleWhoEditor(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Watch.Owners = []string{"acme"}
+	cfg.Repos = []store.RepoConfig{
+		{Name: "acme/inherited"},
+	}
+	f := &fakeClient{cfg: cfg, hasCfg: true, status: api.Status{Language: "en"}}
+	m := NewModel(f)
+	m.SetActivePage(PageRepos)
+	m.SetWindowVisible(true)
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	redraw := make(chan struct{}, 4)
+	m.Redraw = func() {
+		select {
+		case redraw <- struct{}{}:
+		default:
+		}
+	}
+	tester := ui.NewTester(m.View, 1180, 760)
+	if !tester.HasText(fmt.Sprintf(m.Text("repoSourceInheritOwner"), "acme")) {
+		t.Fatalf("expected inherited owner source label on repos page")
+	}
+	if !tester.HasText(m.Text("watchScopeHint")) {
+		t.Fatalf("expected watch scope hint on repos page")
+	}
+	if err := tester.Click(m.Text("repoWatchExclude")); err != nil {
+		t.Fatalf("click exclude: %v", err)
+	}
+	select {
+	case <-redraw:
+	case <-time.After(time.Second):
+		t.Fatal("save after exclude did not finish")
+	}
+	tester.Frame()
+	if got := m.cfgForm.Repos[0].EffectiveWatchMode(); got != store.RepoWatchExclude {
+		t.Fatalf("repo mode = %q, want exclude", got)
+	}
+	if !f.hasCfg || len(f.cfg.Repos) != 1 || f.cfg.Repos[0].EffectiveWatchMode() != store.RepoWatchExclude || f.cfg.Repos[0].Watch {
+		t.Fatalf("saved repo = %#v, want explicit exclude", f.cfg.Repos)
+	}
+	if !tester.HasText(m.Text("repoSourceExcludeOwner")) {
+		t.Fatalf("expected explicit exclude (blocks owner discovery) source label")
+	}
+
+	// Polling config page must not duplicate the watch.who editor (the sidebar
+	// summary still shows the active whoMine label, but the other segmented options
+	// are absent).
+	m.SetActivePage(PageConfig)
+	m.SetConfigSubPage(ConfigSubPolling)
+	tester.Frame()
+	if !tester.HasText(m.Text("cfgWhoLinkHint")) {
+		t.Fatalf("expected watch scope link hint on polling config page")
+	}
+	if tester.HasText(m.Text("whoReq")) || tester.HasText(m.Text("whoAll")) {
+		t.Fatalf("polling config page should not render a duplicate watch.who editor")
 	}
 }
