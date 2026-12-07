@@ -43,7 +43,7 @@ type AccessCheck struct {
 	client      *Client
 	token       string
 	login       string
-	inviteOnce  sync.Once
+	inviteMu    sync.Mutex
 	invitations map[string]accessInvite
 }
 
@@ -113,13 +113,7 @@ func (a *AccessCheck) Repo(ctx context.Context, owner, repo string, now time.Tim
 		}
 	}
 	if status.WriteReview != AccessAvailable && !IsTransient(err) {
-		a.inviteOnce.Do(func() {
-			a.invitations = readAccessPages(ctx, a.client, "/user/repository_invitations?per_page=100",
-				func(item accessInvite) (string, accessInvite) {
-					return item.Repository.FullName, item
-				})
-		})
-		if invite, ok := a.invitations[strings.ToLower(fullName)]; ok {
+		if invite, ok := a.invitation(ctx, fullName); ok {
 			status.WriteReview, status.InviteURL = AccessPending, githubInviteURL(invite.HTMLURL)
 			knownPublic = knownPublic || (invite.Repository.Private != nil && !*invite.Repository.Private)
 		}
@@ -130,6 +124,25 @@ func (a *AccessCheck) Repo(ctx context.Context, owner, repo string, now time.Tim
 	// COMMENT reviews don't require collaboration on a public repository.
 	status.Blocked = !knownPublic && (status.WriteReview == AccessPending || status.WriteReview == AccessNoAccess)
 	return status
+}
+
+func (a *AccessCheck) invitation(ctx context.Context, fullName string) (accessInvite, bool) {
+	if ctx.Err() != nil {
+		return accessInvite{}, false
+	}
+	a.inviteMu.Lock()
+	defer a.inviteMu.Unlock()
+	if a.invitations == nil && ctx.Err() == nil && a.client.currentToken() == a.token {
+		invitations := readAccessPages(ctx, a.client, "/user/repository_invitations?per_page=100",
+			func(item accessInvite) (string, accessInvite) {
+				return item.Repository.FullName, item
+			})
+		if ctx.Err() == nil && a.client.currentToken() == a.token {
+			a.invitations = invitations
+		}
+	}
+	invite, ok := a.invitations[strings.ToLower(fullName)]
+	return invite, ok
 }
 
 type accessRepo struct {
@@ -168,8 +181,8 @@ func readAccessPages[T any, V any](ctx context.Context, c *Client, path string, 
 		}
 		for _, item := range payload {
 			name, value := entry(item)
-			if name == "" {
-				return nil
+			if strings.TrimSpace(name) == "" {
+				continue
 			}
 			result[strings.ToLower(name)] = value
 		}

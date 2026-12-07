@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -55,6 +56,57 @@ func TestRepoAccessDoesNotInferLossOrInvitationsFromAmbiguousFailures(t *testing
 			status := client.NewAccessCheck(ctx).Repo(ctx, "o", "r", time.Now())
 			if status.WriteReview != AccessUndetermined || status.Blocked || status.InviteURL != "" {
 				t.Fatalf("ambiguous outcome was treated as confirmed: %+v", status)
+			}
+		})
+	}
+}
+
+func TestAccessInvitationCacheOnlyKeepsCompleteSuccessfulResults(t *testing.T) {
+	const invitePath = "/user/repository_invitations"
+	for _, tc := range []struct {
+		name, body string
+		want       AccessState
+	}{
+		{"valid invite beside incomplete entry", `[{"repository":null},{"repository":{"full_name":"o/r","private":true}}]`, AccessPending},
+		{"empty list", `[]`, AccessUndetermined},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var firstPages atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/user":
+					fmt.Fprint(w, `{"login":"reviewer"}`)
+				case invitePath:
+					if r.URL.Query().Get("page") == "2" {
+						http.Error(w, "unavailable", http.StatusServiceUnavailable)
+						return
+					}
+					if firstPages.Add(1) == 1 {
+						w.Header().Set("Link", "<"+invitePath+"?page=2>; rel=\"next\"")
+						fmt.Fprint(w, `[{"repository":{"full_name":"o/partial","private":true}}]`)
+						return
+					}
+					fmt.Fprint(w, tc.body)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			client := &Client{BaseURL: server.URL, HTTP: server.Client()}
+			check := client.NewAccessCheck(t.Context())
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			check.Repo(ctx, "o", "canceled", time.Now())
+			if status := check.Repo(t.Context(), "o", "partial", time.Now()); status.WriteReview != AccessUndetermined {
+				t.Fatalf("failed pagination confirmed an invitation: %+v", status)
+			}
+			for range 2 {
+				if status := check.Repo(t.Context(), "o", "r", time.Now()); status.WriteReview != tc.want {
+					t.Fatalf("got %s, want %s", status.WriteReview, tc.want)
+				}
+			}
+			if n := firstPages.Load(); n != 2 {
+				t.Fatalf("invite list fetched %d times, want 2", n)
 			}
 		})
 	}
