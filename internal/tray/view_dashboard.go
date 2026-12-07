@@ -531,13 +531,13 @@ func (m *Model) reposPage(c *ui.Context) {
 										if dohnaField(c, "", &m.cfgForm.NewPersonLogin, "@login").Changed() {
 											m.cfgEditRev++
 										}
-										if dohnaField(c, "", &m.cfgForm.NewPersonModel, orDefault(m.cfgForm.Model, m.cfgForm.grokModel())).Changed() {
+										if dohnaField(c, "", &m.cfgForm.NewPersonModel, orDefault(m.cfgForm.Model, grokModel)).Changed() {
 											m.cfgEditRev++
 										}
 										if dohnaButtonSmall(c, "+ "+m.Text("cfgAddPerson"), variantMagenta).Clicked() && strings.TrimSpace(m.cfgForm.NewPersonLogin) != "" {
 											pModel := strings.TrimSpace(m.cfgForm.NewPersonModel)
 											if pModel == "" {
-												pModel = orDefault(m.cfgForm.Model, m.cfgForm.grokModel())
+												pModel = orDefault(m.cfgForm.Model, grokModel)
 											}
 											m.cfgForm.People = append(m.cfgForm.People, store.PersonConfig{
 												Login: strings.TrimPrefix(strings.TrimSpace(m.cfgForm.NewPersonLogin), "@"),
@@ -556,7 +556,7 @@ func (m *Model) reposPage(c *ui.Context) {
 				// Right Stream: Watched Repository Cards with 1-Click Model Pills
 				repoModels := [][2]string{
 					{"", m.Text("followDefault")},
-					{m.cfgForm.grokModel(), "Grok 4.7"},
+					{grokModel, "Grok 4.7"},
 					{"claude-sonnet-4", "Sonnet 4"},
 					{"gemini-2.5-pro", "Gemini 2.5"},
 				}
@@ -1263,8 +1263,8 @@ func (m *Model) configSubModel(c *ui.Context) {
 		conc    string
 		timeout string
 	}{
-		{"fast", m.Text("presetFast"), m.Text("presetFastDesc"), m.cfgForm.grokModel(), 1, 0, "2", "10m"},
-		{"balanced", m.Text("presetBal"), m.Text("presetBalDesc"), m.cfgForm.grokModel(), 3, 0, "3", "20m"},
+		{"fast", m.Text("presetFast"), m.Text("presetFastDesc"), grokModel, 1, 0, "2", "10m"},
+		{"balanced", m.Text("presetBal"), m.Text("presetBalDesc"), grokModel, 3, 0, "3", "20m"},
 		{"strict", m.Text("presetStrict"), m.Text("presetStrictDesc"), "claude-sonnet-4", 3, 0, "5", "45m"},
 	}
 
@@ -1307,7 +1307,7 @@ func (m *Model) configSubModel(c *ui.Context) {
 
 	// 2. Click-to-Select Primary Model Cards + Collapsible Custom Input
 	modelOptions := [][2]string{
-		{m.cfgForm.grokModel(), "Grok 4.7"},
+		{grokModel, "Grok 4.7"},
 		{"claude-sonnet-4", "Claude Sonnet 4"},
 		{"gemini-2.5-pro", "Gemini 2.5 Pro"},
 		{"deepseek-v3", "DeepSeek V3"},

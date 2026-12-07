@@ -14,6 +14,7 @@ import (
 
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/finding"
+	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -1655,18 +1656,12 @@ func (m *Model) SetAllDroppedExceptBugs(draftID string, findings []finding.Findi
 	m.drops[draftID] = next
 }
 
-func (f configForm) grokModel() string {
-	provider := "magpie"
-	if len(f.Providers) > 0 {
-		provider = f.Providers[0].Name
-	}
-	return provider + "/auto/grok-4.7"
-}
+var grokModel = llm.DefaultModelSelection("auto/grok-4.7")
 
 func (f *configForm) applyScenario(preset string) {
 	switch preset {
 	case "fast":
-		f.Model = f.grokModel()
+		f.Model = grokModel
 		f.EffortIdx = 1 // low
 		f.PlanIdx = 0   // survey
 		f.Concurrency = "2"
@@ -1678,7 +1673,7 @@ func (f *configForm) applyScenario(preset string) {
 		f.Concurrency = "5"
 		f.Timeout = "45m"
 	default:
-		f.Model = f.grokModel()
+		f.Model = grokModel
 		f.EffortIdx = 3 // high
 		f.PlanIdx = 0   // survey
 		f.Concurrency = "3"

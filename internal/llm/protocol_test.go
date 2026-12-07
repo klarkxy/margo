@@ -105,11 +105,13 @@ func TestResolveModelProviderSelection(t *testing.T) {
 	}{
 		{selection: "model", provider: "first", model: "model"},
 		{selection: "second", provider: "first", model: "second"},
+		{selection: "//vendor/model", provider: "first", model: "vendor/model"},
 		{selection: "second/vendor/model", provider: "second", model: "vendor/model"},
 		{selection: "typo/model", errorText: `unknown model provider "typo"`},
 		{selection: "second/", errorText: "provider/model format"},
 		{selection: "/model", errorText: "provider/model format"},
 		{selection: "", errorText: "model ID must be nonempty"},
+		{selection: "//", errorText: "model ID must be nonempty"},
 	} {
 		t.Run(tc.selection, func(t *testing.T) {
 			provider, model, err := ResolveModel(tc.selection, providers)

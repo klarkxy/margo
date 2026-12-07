@@ -163,7 +163,7 @@ margo models --set deepseek/deepseek-flash
 margo doctor [model]
 ```
 
-A bare model ID uses the first provider. Use `provider/model-id` to select a provider explicitly. If the model ID itself contains a slash, include the provider name too (for example, `magpie/auto/grok-4.7`). `margo models --set` saves the selection without querying the model directory; use `margo doctor [model]` to check connectivity and capabilities.
+A bare model ID uses the first provider. Use `provider/model-id` to select a provider explicitly (for example, `magpie/auto/grok-4.7`). If the ID itself contains a slash, use `//model-id` to select it on the first provider (for example, `//auto/grok-4.7`). `margo models --set` saves the selection without querying the model directory; use `margo doctor [model]` to check connectivity and capabilities.
 
 ### GitHub Pull Requests
 

@@ -381,12 +381,25 @@ func listMagpieModelsOnce(ctx context.Context, provider Provider) ([]MagpieModel
 	return out, nil
 }
 
+func DefaultModelSelection(modelID string) string {
+	if strings.Contains(modelID, "/") {
+		return "//" + modelID
+	}
+	return modelID
+}
+
 func ResolveModel(model string, providers []Provider) (Provider, string, error) {
 	if len(providers) == 0 {
 		return Provider{}, "", fmt.Errorf("no model provider is configured or detected")
 	}
 	if model == "" || strings.TrimSpace(model) != model {
 		return Provider{}, "", fmt.Errorf("model ID must be nonempty with no surrounding whitespace")
+	}
+	if modelID, ok := strings.CutPrefix(model, "//"); ok {
+		if modelID == "" || strings.TrimSpace(modelID) != modelID {
+			return Provider{}, "", fmt.Errorf("model ID must be nonempty with no surrounding whitespace")
+		}
+		return providers[0], modelID, nil
 	}
 	name, modelID, qualified := strings.Cut(model, "/")
 	if !qualified {
