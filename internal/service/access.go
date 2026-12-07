@@ -52,7 +52,7 @@ func (s *Service) unclaimableRepos() []string {
 	defer s.mu.Unlock()
 	var repos []string
 	for repo, status := range s.repoAccess {
-		if status.Blocked && !s.vanishedPrivate[repo] && !s.vanishedUnknown[repo] {
+		if status.Blocked && !s.vanishedPrivate[repo] {
 			repos = append(repos, repo)
 		}
 	}
@@ -60,7 +60,12 @@ func (s *Service) unclaimableRepos() []string {
 		repos = append(repos, repo)
 	}
 	for repo := range s.vanishedUnknown {
-		repos = append(repos, repo)
+		// Readable private repos can run jobs without treating their absence
+		// from owner discovery as a reason to close their pulls.
+		status := s.repoAccess[repo]
+		if !status.Blocked && status.ReadPulls != gh.AccessAvailable && status.WriteReview != gh.AccessAvailable {
+			repos = append(repos, repo)
+		}
 	}
 	return repos
 }

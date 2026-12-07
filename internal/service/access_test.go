@@ -460,13 +460,20 @@ func TestFirstOwnerDiscoveryChecksMissingReposWithOpenPulls(t *testing.T) {
 			pull, pullErr := f.db.GetPull("o/missing", 1)
 			saved, draftErr := f.db.LoadDraft(draft.ID)
 			job, jobErr := f.db.GetJob(jobID)
+			wantJob := store.JobStatusCanceled
+			if tc.preserve {
+				wantJob = store.JobStatusQueued
+				if tc.write == gh.AccessAvailable {
+					wantJob = store.JobStatusDone
+				}
+			}
 			if pullErr != nil || draftErr != nil || jobErr != nil ||
 				(pull.State == "open") != tc.preserve || (saved.Status == store.DraftOpen) != tc.preserve ||
-				(job.Status == store.JobStatusQueued) != tc.preserve {
+				job.Status != wantJob {
 				t.Fatalf("unexpected work state: pull=%s draft=%s job=%s errors=%v/%v/%v",
 					pull.State, saved.Status, job.Status, pullErr, draftErr, jobErr)
 			}
-			if tc.preserve {
+			if wantJob == store.JobStatusQueued {
 				recovered.Store(true)
 				f.advance(time.Hour)
 				f.poll(t)
@@ -479,6 +486,53 @@ func TestFirstOwnerDiscoveryChecksMissingReposWithOpenPulls(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestPausedAccessRecoveryReleasesUnknownRepoJobs(t *testing.T) {
+	f := newFixture(t, "all")
+	s := f.svc
+	s.loadConfig = func() (store.Config, error) {
+		return store.Config{Watch: store.WatchConfig{Owners: []string{"o"}}}, nil
+	}
+	s.vanishedUnknown = map[string]bool{"o/r": true}
+	s.discovered["o"] = nil
+	s.discoveryAuthoritative["o"] = true
+	s.repoAccess = map[string]gh.RepoAccess{
+		"o/r": {Repo: "o/r", Reviewer: "reviewer", Blocked: true, WriteReview: gh.AccessPending, CheckedAt: f.now()},
+	}
+	if err := f.db.SetPaused(true); err != nil {
+		t.Fatal(err)
+	}
+	jobID, err := f.db.EnqueueJob(store.JobKindWatch, "o/r", 1, "a", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/user":
+			fmt.Fprint(w, `{"login":"reviewer"}`)
+		case "/graphql":
+			fmt.Fprint(w, `{"data":{"viewer":{"login":"reviewer"},"repository":{"nameWithOwner":"o/r","isPrivate":true,"viewerPermission":"READ"}}}`)
+		default:
+			t.Errorf("paused recovery should not run owner discovery or pull polling: %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	s.github = &gh.Client{BaseURL: server.URL, HTTP: server.Client()}
+
+	f.advance(blockedAccessInterval)
+	f.poll(t)
+	if status := s.RepoAccess(); len(status) != 1 || status[0].Blocked || status[0].WriteReview != gh.AccessAvailable {
+		t.Fatalf("paused access probe did not confirm recovery: %+v", status)
+	}
+	if err := s.WorkOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	s.wg.Wait()
+	if job, err := f.db.GetJob(jobID); err != nil || job.Status != store.JobStatusDone {
+		t.Fatalf("restored access did not resume held job while paused: status=%s err=%v", job.Status, err)
 	}
 }
 
