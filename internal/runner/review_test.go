@@ -204,6 +204,9 @@ func TestReviewPRUsesPostedBaselineAndThreadReplies(t *testing.T) {
 		if strings.Contains(runnerRequestText(req), "rechecker") {
 			return runnerTerminalEvents(`{"rechecks":[{"id":"f1","status":"open","note":"still present"}]}`)
 		}
+		if extraReplies {
+			return runnerTerminalEvents(`{"findings":[{"kind":"bug","severity":"high","path":"x.go","start_line":3,"end_line":3,"title":"Rebutted finding","scenario":"scenario","evidence":[{"path":"x.go","start_line":3,"end_line":3,"note":"note"}]}]}`)
+		}
 		return runnerTerminalEvents(`{"findings":[]}`)
 	}}
 	executeReview = func(ctx context.Context, cfg store.Config, opts ReviewOptions, input *source.ReviewInput) (review.Result, error) {
@@ -236,7 +239,17 @@ func TestReviewPRUsesPostedBaselineAndThreadReplies(t *testing.T) {
 	}
 
 	extraReplies = true
-	_, err = ReviewPR(context.Background(), Deps{Config: cfg, DB: db, GitHub: &gh.Client{BaseURL: ts.URL, HTTP: ts.Client()}}, PRRequest{Owner: "o", Repo: "r", Number: 7, Full: true})
+	rebutted := prior
+	rebutted.Finding = finding.Finding{
+		ID: finding.Fingerprint(finding.KindBug, "x.go", "Rebutted finding"), Kind: finding.KindBug,
+		Severity: finding.SeverityHigh, Path: "x.go", StartLine: 3, EndLine: 3, Title: "Rebutted finding",
+	}
+	rebutted.Status = finding.RecheckRebutted
+	rebutted.CommentID = 43
+	if err := db.UpsertPRFindings([]store.PRFinding{rebutted}); err != nil {
+		t.Fatal(err)
+	}
+	prResult, err = ReviewPR(context.Background(), Deps{Config: cfg, DB: db, GitHub: &gh.Client{BaseURL: ts.URL, HTTP: ts.Client()}}, PRRequest{Owner: "o", Repo: "r", Number: 7, Full: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -248,6 +261,12 @@ func TestReviewPRUsesPostedBaselineAndThreadReplies(t *testing.T) {
 	}
 	if len(gotInput.Prior[0].Replies) != 5 || gotInput.Prior[0].Replies[0].Body != "second" || gotInput.Prior[0].Replies[4].Body != "sixth" {
 		t.Fatalf("replies were not limited to the latest five: %#v", gotInput.Prior[0].Replies)
+	}
+	if len(gotInput.Prior) != 1 || gotInput.Prior[0].Finding.ID != prior.Finding.ID {
+		t.Fatalf("rebutted finding sent for recheck: %#v", gotInput.Prior)
+	}
+	if len(prResult.Review.Candidates) != 1 || len(prResult.Draft.Findings) != 0 {
+		t.Fatalf("rebutted duplicate was not filtered: candidates %#v, findings %#v", prResult.Review.Candidates, prResult.Draft.Findings)
 	}
 }
 
