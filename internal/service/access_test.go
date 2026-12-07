@@ -855,6 +855,55 @@ func TestExplicitWatchStaysBlockedAfterInvitationDisappears(t *testing.T) {
 	}
 }
 
+func TestExplicitWatchResumesJobsWhenRepoBecomesPublicWhilePaused(t *testing.T) {
+	f := newFixture(t, "all")
+	s := f.svc
+	s.loadConfig = func() (store.Config, error) {
+		return store.Config{
+			Repos: []store.RepoConfig{{Name: "o/r", Watch: true}},
+			Watch: store.WatchConfig{Owners: []string{"o"}},
+		}, nil
+	}
+	s.vanishedUnknown = map[string]time.Time{"o/r": f.now().Add(unknownVisibilityGrace)}
+	s.repoAccess = map[string]gh.RepoAccess{
+		"o/r": {Repo: "o/r", Reviewer: "reviewer", Blocked: true, WriteReview: gh.AccessPending, CheckedAt: f.now()},
+	}
+	if err := f.db.SetPaused(true); err != nil {
+		t.Fatal(err)
+	}
+	id, err := f.db.EnqueueJob(store.JobKindWatch, "o/r", 1, "a", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/user":
+			fmt.Fprint(w, `{"login":"reviewer"}`)
+		case "/graphql":
+			fmt.Fprint(w, `{"data":{"viewer":{"login":"reviewer"},"repository":{"nameWithOwner":"o/r","isPrivate":false,"pullRequests":{"totalCount":1}}}}`)
+		case "/user/repository_invitations":
+			fmt.Fprint(w, `[]`)
+		default:
+			t.Errorf("paused access recheck unexpectedly requested %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	s.github = &gh.Client{BaseURL: server.URL, HTTP: server.Client()}
+	f.advance(blockedAccessInterval)
+	f.poll(t)
+	if status := s.RepoAccess(); len(status) != 1 || status[0].Blocked || !status[0].KnownPublic {
+		t.Fatalf("paused access probe did not confirm public access: %+v", status)
+	}
+	if err := s.WorkOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	s.wg.Wait()
+	if job, err := f.db.GetJob(id); err != nil || job.Status != store.JobStatusDone {
+		t.Fatalf("public explicit watch stayed held while paused: status=%s err=%v holds=%v", job.Status, err, s.unclaimableRepos())
+	}
+}
+
 func TestNonAuthoritativeDiscoveryKeepsPendingAccess(t *testing.T) {
 	f := newFixture(t, "all")
 	s := f.svc
@@ -1018,7 +1067,7 @@ func TestRepoAccessRoundStopsAfterGraphQLRateLimit(t *testing.T) {
 			for i := range 3 * maxPollConcurrency {
 				repos = append(repos, store.RepoConfig{Name: fmt.Sprintf("o/r%d", i)})
 			}
-			s.probeRepoAccess(t.Context(), store.Config{}, repos, nil)
+			s.probeRepoAccess(t.Context(), repos, nil, nil)
 			if got := probes.Load(); got < 1 || got > maxPollConcurrency {
 				t.Fatalf("sent %d GraphQL probes, want at most %d in-flight requests", got, maxPollConcurrency)
 			}
@@ -1047,7 +1096,7 @@ func TestRepoAccessDoesNotInheritBlockAcrossReviewers(t *testing.T) {
 	s.repoAccess = map[string]gh.RepoAccess{
 		"o/r": {Repo: "o/r", Reviewer: "old-reviewer", Blocked: true, CheckedAt: f.now()},
 	}
-	s.probeRepoAccess(t.Context(), store.Config{}, []store.RepoConfig{{Name: "o/r"}}, nil)
+	s.probeRepoAccess(t.Context(), []store.RepoConfig{{Name: "o/r"}}, nil, nil)
 	got := s.RepoAccess()[0]
 	if probes.Load() != 1 || got.Reviewer != "new-reviewer" || got.WriteReview != gh.AccessUndetermined || got.Blocked {
 		t.Fatalf("prior account's block leaked: probes=%d status=%+v", probes.Load(), got)

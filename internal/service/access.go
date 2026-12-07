@@ -102,6 +102,7 @@ func (s *Service) checkWatchedRepoAccess(ctx context.Context, cfg store.Config, 
 
 func (s *Service) checkRepoAccess(ctx context.Context, cfg store.Config) bool {
 	repos := s.effectiveWatchRepos(cfg)
+	explicitWatch := explicitlyWatchedRepos(cfg)
 	confirmMissing := make(map[string]bool)
 	s.mu.Lock()
 	owners := map[string]bool{}
@@ -142,7 +143,9 @@ func (s *Service) checkRepoAccess(ctx context.Context, cfg store.Config) bool {
 			delete(s.vanishedUnknown, key)
 		} else if s.discoveryAuthoritative[owner] && !now.Before(deadline) && !status.Blocked &&
 			status.ReadPulls != gh.AccessAvailable && status.WriteReview != gh.AccessAvailable {
-			s.holdForReconciliationLocked(key)
+			if !explicitWatch[key] {
+				s.holdForReconciliationLocked(key)
+			}
 			delete(s.vanishedUnknown, key)
 		} else {
 			includeVanished(key, s.discoveryAuthoritative[owner] && now.Sub(status.CheckedAt) >= blockedAccessInterval)
@@ -154,7 +157,7 @@ func (s *Service) checkRepoAccess(ctx context.Context, cfg store.Config) bool {
 		}
 	}
 	s.mu.Unlock()
-	return s.probeRepoAccess(ctx, cfg, repos, confirmMissing)
+	return s.probeRepoAccess(ctx, repos, confirmMissing, explicitWatch)
 }
 
 func (s *Service) recheckBlockedAccess(ctx context.Context, cfg store.Config) {
@@ -167,18 +170,22 @@ func (s *Service) recheckBlockedAccess(ctx context.Context, cfg store.Config) {
 		}
 	}
 	s.mu.Unlock()
-	s.probeRepoAccess(ctx, cfg, due, nil)
+	s.probeRepoAccess(ctx, due, nil, explicitlyWatchedRepos(cfg))
 }
 
-func (s *Service) probeRepoAccess(ctx context.Context, cfg store.Config, repos []store.RepoConfig, confirmMissing map[string]bool) bool {
-	if len(repos) == 0 {
-		return false
-	}
+func explicitlyWatchedRepos(cfg store.Config) map[string]bool {
 	explicitWatch := map[string]bool{}
 	for _, repo := range cfg.Repos {
 		if repo.Watch {
 			explicitWatch[strings.ToLower(repo.Name)] = true
 		}
+	}
+	return explicitWatch
+}
+
+func (s *Service) probeRepoAccess(ctx context.Context, repos []store.RepoConfig, confirmMissing, explicitWatch map[string]bool) bool {
+	if len(repos) == 0 {
+		return false
 	}
 	accessCheck := sync.OnceValue(func() *gh.AccessCheck {
 		identityCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -262,7 +269,9 @@ func (s *Service) probeRepoAccess(ctx context.Context, cfg store.Config, repos [
 				s.repoAccess[key] = status
 				canReview := status.ReadPulls == gh.AccessAvailable || status.WriteReview == gh.AccessAvailable
 				var visibilityErr error
-				if canReconcile && (vanishedPrivate || unknownVisibility) {
+				if explicitWatch[key] && (canReconcile || canReview) {
+					delete(s.pendingReconcile, key)
+				} else if canReconcile && (vanishedPrivate || unknownVisibility) {
 					s.holdForReconciliationLocked(key)
 				}
 				if canReconcile {
