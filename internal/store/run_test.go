@@ -166,6 +166,26 @@ func TestResolveRunPrecedence(t *testing.T) {
 	}
 }
 
+func TestResolveRunDefaultProviderModelOverrides(t *testing.T) {
+	cfg := Config{
+		Model:       "//vendor/model",
+		Effort:      "low",
+		IdleTimeout: "2m",
+		Models: map[string]ModelSettings{
+			"vendor/model": {Effort: "high", IdleTimeout: "4m"},
+		},
+	}
+	got, err := ResolveRun(cfg, nil, nil, RunFlags{})
+	if err != nil || got.Model != cfg.Model || got.Effort != "high" || got.IdleTimeout != 4*time.Minute {
+		t.Fatalf("bare ID overrides: got %#v, %v", got, err)
+	}
+	cfg.Models[cfg.Model] = ModelSettings{Effort: "medium", IdleTimeout: "3m"}
+	got, err = ResolveRun(cfg, nil, nil, RunFlags{})
+	if err != nil || got.Effort != "medium" || got.IdleTimeout != 3*time.Minute {
+		t.Fatalf("exact selection overrides: got %#v, %v", got, err)
+	}
+}
+
 func TestResolveRunPersonPrecedence(t *testing.T) {
 	cfg := Config{
 		Model:  "config-model",
