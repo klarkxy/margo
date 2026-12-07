@@ -45,6 +45,7 @@ type Client interface {
 	Pause(ctx context.Context) error
 	Resume(ctx context.Context) error
 	Config(ctx context.Context) (api.ConfigSnapshot, error)
+	ConfigEffective(ctx context.Context) (api.EffectiveConfig, error)
 	GitHubIdentity(ctx context.Context) (string, error)
 	SaveConfig(ctx context.Context, cfg store.Config, revision string) (api.ConfigSnapshot, error)
 	Metrics(ctx context.Context) (api.Metrics, error)
@@ -299,6 +300,9 @@ type Model struct {
 	windowVisible  bool
 
 	configConnectionErr error
+	effectiveSettings   map[string]store.EffectiveSetting
+	unknownConfigKeys   []store.UnknownKey
+	effectiveErr        error
 
 	refresh               refreshState
 	notified              map[notifyKey]bool
@@ -422,7 +426,8 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 	var drafts []store.Draft
 	var cfgSnap api.ConfigSnapshot
 	var metrics api.Metrics
-	var jobsErr, pullsErr, draftsErr, cfgErr, metricsErr error
+	var effSnap api.EffectiveConfig
+	var jobsErr, pullsErr, draftsErr, cfgErr, metricsErr, effErr error
 	var reads sync.WaitGroup
 	reads.Go(func() {
 		jobs, jobsErr = refreshRead(ctx, m.client.Jobs)
@@ -436,6 +441,9 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 	if fetchConfig {
 		reads.Go(func() {
 			cfgSnap, cfgErr = refreshRead(ctx, m.client.Config)
+		})
+		reads.Go(func() {
+			effSnap, effErr = refreshRead(ctx, m.client.ConfigEffective)
 		})
 	}
 	if fetchDetails {
@@ -561,6 +569,15 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 	}
 	if fetchConfig && m.cfgGen == cfgGen {
 		m.applyConfigReadLocked(cfgSnap, cfgErr, nil)
+		m.effectiveErr = effErr
+		if effErr == nil {
+			effective := map[string]store.EffectiveSetting{}
+			for _, setting := range effSnap.Settings {
+				effective[setting.Key] = setting
+			}
+			m.effectiveSettings = effective
+			m.unknownConfigKeys = effSnap.UnknownKeys
+		}
 	}
 	if fetchDetails {
 		m.refresh.metrics.record(metricsErr)
@@ -2110,4 +2127,25 @@ func (m *Model) WindowVisible() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.windowVisible
+}
+
+// EffectiveFallback returns the effective value for an unset config form field,
+// annotated with its source, or the literal last-resort fallback when the
+// effective settings could not be loaded.
+func (m *Model) EffectiveFallback(key, literal string) string {
+	m.mu.Lock()
+	setting, ok := m.effectiveSettings[key]
+	err := m.effectiveErr
+	m.mu.Unlock()
+	if !ok || err != nil {
+		return literal
+	}
+	return setting.Value + " (" + setting.Source + ")"
+}
+
+// UnknownConfigKeys exposes the unknown keys reported by the service.
+func (m *Model) UnknownConfigKeys() []store.UnknownKey {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]store.UnknownKey(nil), m.unknownConfigKeys...)
 }

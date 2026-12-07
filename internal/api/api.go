@@ -286,11 +286,21 @@ func cloneMetrics(m Metrics) Metrics {
 type ConfigFile struct {
 	Load func() (store.Config, string, error)
 	Save func(store.Config, string) (string, error)
+	// Raw returns the on-disk config bytes for unknown-key checks; nil skips them.
+	Raw func() ([]byte, error)
+}
+
+func readConfigFile() ([]byte, error) {
+	path, err := store.ConfigPath()
+	if err != nil {
+		return nil, err
+	}
+	return os.ReadFile(path)
 }
 
 func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error), configFile *ConfigFile) *Handler {
 	if configFile == nil {
-		configFile = &ConfigFile{Load: store.LoadConfigRevision, Save: store.SaveConfigAtRevision}
+		configFile = &ConfigFile{Load: store.LoadConfigRevision, Save: store.SaveConfigAtRevision, Raw: readConfigFile}
 	}
 	h := &Handler{mux: http.NewServeMux()}
 	h.mux.HandleFunc("GET /api/status", func(w http.ResponseWriter, r *http.Request) {
@@ -548,6 +558,30 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 		}
 		h.triggerWake()
 		writeJSON(w, 200, map[string]bool{"ok": true})
+	})
+	h.mux.HandleFunc("GET /api/config/effective", func(w http.ResponseWriter, r *http.Request) {
+		cfg, err := cfg()
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		settings, err := store.ExplainConfig(cfg, store.ExplainScope{RepoIndex: -1, PersonIndex: -1})
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		var unknown []store.UnknownKey
+		if configFile.Raw != nil {
+			if data, rerr := configFile.Raw(); rerr == nil {
+				if keys, kerr := store.UnknownConfigKeys(data); kerr == nil {
+					unknown = keys
+				}
+			}
+		}
+		if unknown == nil {
+			unknown = []store.UnknownKey{}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"settings": settings, "unknown_keys": unknown})
 	})
 	h.mux.HandleFunc("GET /api/github/identity", func(w http.ResponseWriter, r *http.Request) {
 		if github != nil {
@@ -1225,6 +1259,20 @@ func (c *Client) Config(ctx context.Context) (ConfigSnapshot, error) {
 		} else {
 			out.Path = apiErr.configPath
 		}
+	}
+	return out, err
+}
+
+type EffectiveConfig struct {
+	Settings    []store.EffectiveSetting `json:"settings"`
+	UnknownKeys []store.UnknownKey       `json:"unknown_keys"`
+}
+
+func (c *Client) ConfigEffective(ctx context.Context) (EffectiveConfig, error) {
+	var out EffectiveConfig
+	err := c.do(ctx, "GET", "/api/config/effective", nil, &out)
+	if isConnectionRefused(err) {
+		return out, fmt.Errorf("%w: %w", ErrNotRunning, err)
 	}
 	return out, err
 }

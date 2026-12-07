@@ -83,6 +83,45 @@ func (f *apiFixture) request(t *testing.T, method, path, token, host, body strin
 	return w
 }
 
+func TestConfigEffectiveEndpoint(t *testing.T) {
+	store.IsolateUserDirsForTest(t)
+	path, err := store.ConfigPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(`{"model":"m","modle":"x"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f := newAPIFixture(t)
+	w := f.request(t, "GET", "/api/config/effective", "Bearer "+f.token, f.addr, "")
+	if w.Code != 200 {
+		t.Fatalf("status %d: %s", w.Code, w.Body)
+	}
+	var got struct {
+		Settings    []store.EffectiveSetting `json:"settings"`
+		UnknownKeys []store.UnknownKey       `json:"unknown_keys"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	byKey := map[string]store.EffectiveSetting{}
+	for _, s := range got.Settings {
+		byKey[s.Key] = s
+	}
+	if byKey["model"].Value != "m" {
+		t.Errorf("model %#v", byKey["model"])
+	}
+	if byKey["watch.max_jobs"].Value != "3" || byKey["watch.max_jobs"].Source != "default" {
+		t.Errorf("max_jobs %#v", byKey["watch.max_jobs"])
+	}
+	if len(got.UnknownKeys) != 1 || got.UnknownKeys[0].Path != "modle" || got.UnknownKeys[0].Suggestion != "model" {
+		t.Errorf("unknown_keys %#v, want modle -> model", got.UnknownKeys)
+	}
+}
+
 func TestAuthAndHost(t *testing.T) {
 	f := newAPIFixture(t)
 	_, port, _ := strings.Cut(f.addr, ":")
