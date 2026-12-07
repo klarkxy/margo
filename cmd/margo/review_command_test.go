@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/sink"
@@ -17,6 +19,25 @@ func TestVerboseReviewPreservesJSON(t *testing.T) {
 	})
 	if code != 0 || !json.Valid([]byte(out)) || !strings.Contains(out, "test-logs") {
 		t.Fatalf("exit = %d, stdout = %q", code, out)
+	}
+}
+
+func TestPrintReviewSummary(t *testing.T) {
+	result := review.Result{
+		Usage:    llm.Usage{UncachedInput: 10, CacheRead: 20, CacheWrite: 10, Output: 6, Reasoning: 4},
+		LogDir:   "review-logs",
+		Duration: time.Second,
+	}
+	const usage = "usage: total=46 tokens (uncached_input=10 cache_read=20 cache_write=10 output=6 reasoning=4)"
+	var out strings.Builder
+	printReviewSummary(&out, result, false)
+	if got, want := out.String(), usage+"\n"; got != want {
+		t.Errorf("default summary = %q, want %q", got, want)
+	}
+	out.Reset()
+	printReviewSummary(&out, result, true)
+	if got, want := out.String(), "log artifacts: review-logs\n"+usage+" cache_hit_rate=50.0% duration=1s\n"; got != want {
+		t.Errorf("verbose summary = %q, want %q", got, want)
 	}
 }
 
