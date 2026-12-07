@@ -15,6 +15,7 @@ import (
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/gitx"
+	"github.com/klarkxy/margo/internal/perf"
 	"github.com/klarkxy/margo/internal/service"
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -67,10 +68,20 @@ func run(ctx context.Context, logw io.Writer, newGitHub func(context.Context, st
 	defer db.Close()
 	gitx.SetGitHubUser(cfg.GitHub.User)
 	loadRuntimeConfig, configFile, loadForPost := configLoaders(cfg, startupRevision, logw)
-	svc := service.New(service.Options{DB: db, GitHub: github, LoadConfig: loadRuntimeConfig, LoadForPost: loadForPost, Review: review, WorkerTick: workerTick, Logf: func(format string, args ...any) {
+	var svc *service.Service
+	sampler := perf.NewSampler(5*time.Second, 720, func() (workers, limit, running int) {
+		if svc == nil {
+			return 0, 0, 0
+		}
+		pool := svc.Pool()
+		return pool.InUse(), pool.Limit(), svc.RunningCount()
+	})
+	svc = service.New(service.Options{DB: db, GitHub: github, LoadConfig: loadRuntimeConfig, LoadForPost: loadForPost, Review: review, WorkerTick: workerTick, Sampler: sampler, Logf: func(format string, args ...any) {
 		fmt.Fprintf(logw, time.Now().Format("2006-01-02 15:04:05")+" "+format+"\n", args...)
 	}})
+	go sampler.Run(ctx)
 	handler := api.NewServer(db, github, loadRuntimeConfig, configFile)
+	handler.SetSampler(sampler)
 	handler.SetWake(svc.Wake)
 	handler.SetHealth(func() api.DaemonHealth { return daemonHealth(svc.Health()) })
 	handler.SetRepoAccess(svc.RepoAccess, svc.CanWriteReview)

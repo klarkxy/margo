@@ -14,6 +14,7 @@ import (
 	"sync"
 
 	"github.com/klarkxy/margo/internal/gitx"
+	"github.com/klarkxy/margo/internal/perf"
 )
 
 const (
@@ -279,7 +280,8 @@ func (env Env) preloadBaseFiles(ctx context.Context, rels []string) map[string]e
 	if err != nil {
 		return nil
 	}
-	if err := cmd.Start(); err != nil {
+	done, err := perf.Start(ctx, cmd)
+	if err != nil {
 		return nil
 	}
 	finished := false
@@ -288,6 +290,7 @@ func (env Env) preloadBaseFiles(ctx context.Context, rels []string) map[string]e
 			_ = cmd.Process.Kill()
 			_ = cmd.Wait()
 		}
+		done()
 	}()
 
 	br := bufio.NewReader(stdout)

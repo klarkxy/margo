@@ -14,6 +14,7 @@ import (
 
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/finding"
+	"github.com/klarkxy/margo/internal/perf"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -49,6 +50,7 @@ type Client interface {
 	GitHubIdentity(ctx context.Context) (string, error)
 	SaveConfig(ctx context.Context, cfg store.Config, revision string) (api.ConfigSnapshot, error)
 	Metrics(ctx context.Context) (api.Metrics, error)
+	Perf(ctx context.Context) (perf.Snapshot, error)
 }
 
 type Event interface{ trayEvent() }
@@ -210,6 +212,7 @@ func (p panelFreshness) withConnectionError(err error) panelFreshness {
 
 type refreshState struct {
 	jobs, pulls, drafts, metrics panelFreshness
+	perf                         panelFreshness
 	config                       panelFreshness
 	starting, startFailed        bool
 	startDiscovered              bool
@@ -300,6 +303,7 @@ type Model struct {
 	cfgSaveTip     string
 	pendingCfg     *pendingConfig
 	metrics        api.Metrics
+	perf           perf.Snapshot
 	lastErr        error
 	actionErr      error
 	online         bool
@@ -426,14 +430,16 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 	cfgGen := m.cfgGen
 	fetchDetails := m.windowVisible || !m.configReady
 	fetchConfig := fetchDetails || m.configConnectionErr != nil
+	fetchPerf := m.windowVisible && m.activePage == PageTelemetry
 	m.mu.Unlock()
 	var jobs []store.Job
 	var pulls []store.Pull
 	var drafts []store.DraftSummary
 	var cfgSnap api.ConfigSnapshot
 	var metrics api.Metrics
+	var perfSnap perf.Snapshot
 	var effSnap api.EffectiveConfig
-	var jobsErr, pullsErr, draftsErr, cfgErr, metricsErr, effErr error
+	var jobsErr, pullsErr, draftsErr, cfgErr, metricsErr, perfErr, effErr error
 	var reads sync.WaitGroup
 	reads.Go(func() {
 		jobs, jobsErr = refreshRead(ctx, m.client.Jobs)
@@ -455,6 +461,11 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 	if fetchDetails {
 		reads.Go(func() {
 			metrics, metricsErr = refreshRead(ctx, m.client.Metrics)
+		})
+	}
+	if fetchPerf {
+		reads.Go(func() {
+			perfSnap, perfErr = refreshRead(ctx, m.client.Perf)
 		})
 	}
 	reads.Wait()
@@ -591,6 +602,12 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 			m.metrics = metrics
 		}
 	}
+	if fetchPerf {
+		m.refresh.perf.record(perfErr)
+		if perfErr == nil {
+			m.perf = perfSnap
+		}
+	}
 	m.lastErr = nil
 	m.online = true
 	m.refresh.startFailed = false
@@ -655,6 +672,7 @@ func (m *Model) refreshSnapshot() (api.Status, []store.Job, []store.Pull, []stor
 	refresh.pulls = refresh.pulls.withConnectionError(m.lastErr)
 	refresh.drafts = refresh.drafts.withConnectionError(m.lastErr)
 	refresh.metrics = refresh.metrics.withConnectionError(m.lastErr)
+	refresh.perf = refresh.perf.withConnectionError(m.lastErr)
 	refresh.config.err = m.configLoadErrorLocked()
 	return m.status, append([]store.Job(nil), m.jobs...), append([]store.Pull(nil), m.pulls...), append([]store.DraftSummary(nil), m.drafts...), m.lastErr, m.online, refresh
 }
@@ -1668,6 +1686,12 @@ func (m *Model) metricsSnapshot() (api.Metrics, panelFreshness) {
 	return m.metrics, m.refresh.metrics.withConnectionError(m.lastErr)
 }
 
+func (m *Model) perfSnapshot() (perf.Snapshot, panelFreshness) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.perf, m.refresh.perf.withConnectionError(m.lastErr)
+}
+
 func (m *Model) configLoadError() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -2091,13 +2115,13 @@ func (f *configForm) applyScenario(preset string) {
 		f.Model = "claude-sonnet-4"
 		f.EffortIdx = 3 // high
 		f.PlanIdx = 0   // survey
-		f.Concurrency = "5"
+		f.Concurrency = "3"
 		f.Timeout = "45m"
 	default:
 		f.Model = store.GrokPresetModel(f.Providers)
 		f.EffortIdx = 3 // high
 		f.PlanIdx = 0   // survey
-		f.Concurrency = "3"
+		f.Concurrency = "2"
 		f.Timeout = "20m"
 	}
 }

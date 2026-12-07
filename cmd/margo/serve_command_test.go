@@ -28,7 +28,16 @@ func serveStatusResponseFixture(t *testing.T, body string) string {
 		t.Fatal(err)
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/status" || r.Header.Get("Authorization") != "Bearer test-token" {
+		if r.Header.Get("Authorization") != "Bearer test-token" {
+			t.Errorf("unexpected service request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if r.URL.Path == "/api/perf" {
+			fmt.Fprint(w, `{"priority":"low","live":{"system_cpu":41,"margo_cpu":3,"subprocs_active":0,"workers":1,"worker_limit":2,"memory_mb":57}}`)
+			return
+		}
+		if r.URL.Path != "/api/status" {
 			t.Errorf("unexpected service request: %s %s", r.Method, r.URL.Path)
 			w.WriteHeader(http.StatusBadRequest)
 			return
@@ -70,7 +79,8 @@ func TestServeStatusReportsRunningBuildWithoutOpeningDatabase(t *testing.T) {
 	if code := runServeStatus(context.Background(), &stdout, &stderr); code != 0 {
 		t.Fatalf("serve status exit = %d: %s", code, stderr.String())
 	}
-	if got := stdout.String(); got != "Service build: 0.1.0\nDatabase schema: 4\n" {
+	want := "Service build: 0.1.0\nLoad: system 41%, margo 3%, subprocesses 0 active, workers 1/2, memory 57 MB, priority low\nDatabase schema: 4\n"
+	if got := stdout.String(); got != want {
 		t.Fatalf("serve status output = %q", got)
 	}
 	if got := stderr.String(); !strings.Contains(got, "Back up the database before restarting") {

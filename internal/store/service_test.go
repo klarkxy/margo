@@ -13,7 +13,7 @@ func TestResolveWatchDefaultsAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if settings.Interval != 2*time.Minute || settings.Who != "mine" || settings.Debounce != 3*time.Minute || settings.MaxJobs != 3 || settings.JobTimeout != 45*time.Minute || settings.PerHour != 3 || settings.PerDay != 20 || settings.KeepDays != 14 {
+	if settings.Interval != 2*time.Minute || settings.Who != "mine" || settings.Debounce != 5*time.Minute || settings.MaxJobs != 2 || settings.JobTimeout != 45*time.Minute || settings.PerHour != 3 || settings.PerDay != 20 || settings.KeepDays != 14 {
 		t.Fatalf("defaults %#v", settings)
 	}
 	if len(settings.Authors) != 3 || settings.Authors[0] != "OWNER" {

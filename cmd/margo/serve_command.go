@@ -54,6 +54,18 @@ func runServeStatus(ctx context.Context, stdout, stderr io.Writer) int {
 		build = "unknown"
 	}
 	fmt.Fprintf(stdout, "Service build: %s\n", build)
+	if snapshot, err := client.Perf(ctx); err == nil {
+		system := "n/a"
+		if snapshot.Live.SystemCPU >= 0 {
+			system = fmt.Sprintf("%.0f%%", snapshot.Live.SystemCPU)
+		}
+		priority := snapshot.Priority
+		if priority == "" {
+			priority = "unknown"
+		}
+		fmt.Fprintf(stdout, "Load: system %s, margo %.0f%%, subprocesses %d active, workers %d/%d, memory %.0f MB, priority %s\n",
+			system, snapshot.Live.MargoCPU, snapshot.Live.SubprocsActive, snapshot.Live.Workers, snapshot.Live.WorkerLimit, snapshot.Live.MemoryMB, priority)
+	}
 	if status.SchemaVersion > 0 {
 		fmt.Fprintf(stdout, "Database schema: %d\n", status.SchemaVersion)
 	} else {

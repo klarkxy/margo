@@ -12,6 +12,7 @@ import (
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/perf"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -913,6 +914,175 @@ func (m *Model) doctorRowMeta(dr store.DoctorResult) (proto, checkedAt, errSumma
 	return proto, checkedAt, errSummary
 }
 
+// perfBucket is one width-sized bin of the local resource timeline. sysPeak
+// is -1 when no sample in the bucket reported a supported system CPU value.
+type perfBucket struct {
+	start       time.Time
+	sysPeak     float64
+	margoPeak   float64
+	workers     int
+	workerLimit int
+	jobs        int
+	samples     int
+}
+
+// bucketPerfTimeline bins samples oldest-first into bucketCount buckets of
+// width ending at end, keeping the peak CPU of each bucket. worker/job
+// gauges come from the newest sample in the bucket.
+func bucketPerfTimeline(samples []perf.Sample, end time.Time, bucketCount int, width time.Duration) []perfBucket {
+	out := make([]perfBucket, bucketCount)
+	if bucketCount < 1 || width <= 0 {
+		return out[:0]
+	}
+	start0 := end.Add(-time.Duration(bucketCount) * width)
+	for i := range out {
+		out[i].start = start0.Add(time.Duration(i) * width)
+		out[i].sysPeak = -1
+	}
+	for _, s := range samples {
+		idx := int(s.At.Sub(start0) / width)
+		if idx < 0 || idx >= bucketCount {
+			continue
+		}
+		b := &out[idx]
+		b.samples++
+		if s.SystemCPU >= 0 && (b.sysPeak < 0 || s.SystemCPU > b.sysPeak) {
+			b.sysPeak = s.SystemCPU
+		}
+		if s.MargoCPU > b.margoPeak {
+			b.margoPeak = s.MargoCPU
+		}
+		b.workers = s.Workers
+		b.workerLimit = s.WorkerLimit
+		b.jobs = s.RunningJobs
+	}
+	return out
+}
+
+// jobPerfTooltipLine is the one-line local-CPU summary appended to the
+// token tooltip of a recent run.
+func jobPerfTooltipLine(p store.JobPerf) string {
+	line := fmt.Sprintf("CPU: subproc %.1fs (%d, peak %d) · tools %.1fs (%d)",
+		p.SubprocCPUSec(), p.Subprocs, p.PeakSubprocs, p.ToolSec(), p.ToolCalls)
+	if p.Samples > 0 {
+		line += fmt.Sprintf(" · sys avg %.0f%% peak %.0f%% · margo peak %.0f%%", p.SysCPUAvg(), p.SysCPUPeak, p.MargoCPUPeak)
+	}
+	return line
+}
+
+// jobPerfTooltip is the multi-line local-CPU breakdown of one recent run.
+func jobPerfTooltip(p store.JobPerf) string {
+	tip := fmt.Sprintf("Subprocess CPU: %.1fs (%d started, peak %d)\nTool time: %.1fs (%d calls)",
+		p.SubprocCPUSec(), p.Subprocs, p.PeakSubprocs, p.ToolSec(), p.ToolCalls)
+	if p.Samples > 0 {
+		tip += fmt.Sprintf("\nSystem CPU: avg %.0f%%, peak %.0f%% · margo peak %.0f%%", p.SysCPUAvg(), p.SysCPUPeak, p.MargoCPUPeak)
+	}
+	return tip
+}
+
+func perfPercentText(v float64) string {
+	if v < 0 {
+		return "--"
+	}
+	return fmt.Sprintf("%.0f%%", v)
+}
+
+func perfMBText(mb float64) string {
+	if mb <= 0 {
+		return "--"
+	}
+	return fmt.Sprintf("%.0f MB", mb)
+}
+
+// telemetryLocalResources renders the LOCAL RESOURCES panel: live KPI chips
+// plus the last-hour system and margo CPU peak timelines.
+func (m *Model) telemetryLocalResources(c *ui.Context, pal dohnaPalette) {
+	snap, freshness := m.perfSnapshot()
+	loaded := !freshness.lastSuccess.IsZero()
+
+	startedHour := 0
+	for _, s := range snap.Timeline {
+		startedHour += s.SubprocsStarted
+	}
+	priority := snap.Priority
+	if priority == "" {
+		priority = "--"
+	}
+	workersVal := fmt.Sprintf("%d/%d", snap.Live.Workers, snap.Live.WorkerLimit)
+	if !loaded {
+		workersVal = "--"
+	}
+	subVal := fmt.Sprintf("%d / %d", snap.Live.SubprocsActive, startedHour)
+	if !loaded {
+		subVal = "--"
+	}
+
+	ui.Column(c).
+		FillWidth().
+		Padding(14, 18, 14, 18).
+		Gap(10).
+		Draw(func(p *ui.Painter, r ui.Rect) {
+			drawChamferSurface(p, r, 12, pal.Surface, pal.Border, dohnaCyan, accentLeft, 3.5, false, false, ui.Transparent)
+		}).
+		Children(func() {
+			ui.Text(c, m.Text("uLocalResources")).FontSize(12).Bold().LetterSpacing(0.4).TextColor(pal.Muted)
+			ui.Row(c).FillWidth().Gap(14).Wrap().Children(func() {
+				dohnaKPICard(c, m.Text("uSysCPU"), perfPercentText(snap.Live.SystemCPU), "", dohnaCyan, nil)
+				dohnaKPICard(c, m.Text("uMargoCPU"), perfPercentText(snap.Live.MargoCPU), "", dohnaMagenta, nil)
+				dohnaKPICard(c, m.Text("uMemory"), perfMBText(snap.Live.MemoryMB), "", dohnaYellow, nil)
+				dohnaKPICard(c, m.Text("uSubprocs"), subVal, m.Text("uSubprocsSub"), dohnaLime, nil)
+				dohnaKPICard(c, m.Text("uWorkerSlots"), workersVal, m.Text("uWorkerSlotsSub"), dohnaCyan, nil)
+				dohnaKPICard(c, m.Text("uPriority"), priority, "", dohnaCoral, nil)
+			})
+
+			if len(snap.Timeline) > 0 {
+				end := snap.Timeline[len(snap.Timeline)-1].At.Add(5 * time.Second)
+				buckets := bucketPerfTimeline(snap.Timeline, end, 60, time.Minute)
+				var sysBars, margoBars []dohnaBarItem
+				for i, b := range buckets {
+					label := ""
+					if b.start.Minute()%15 == 0 {
+						label = b.start.Local().Format("15:04")
+					}
+					tooltip := fmt.Sprintf("%s · %s %s · margo %s · %s %d/%d · %s %d",
+						b.start.Local().Format("15:04"),
+						m.Text("uSysCPU"), perfPercentText(b.sysPeak),
+						perfPercentText(b.margoPeak),
+						m.Text("uWorkerSlots"), b.workers, b.workerLimit,
+						m.Text("uJobs"), b.jobs)
+					sysVal := b.sysPeak
+					if sysVal < 0 {
+						sysVal = 0
+					}
+					sysBars = append(sysBars, dohnaBarItem{
+						Key:     fmt.Sprintf("sys:%d", i),
+						Label:   label,
+						Value:   sysVal,
+						Tooltip: tooltip,
+						Color:   dohnaCyan,
+					})
+					margoBars = append(margoBars, dohnaBarItem{
+						Key:     fmt.Sprintf("margo:%d", i),
+						Label:   label,
+						Value:   b.margoPeak,
+						Tooltip: tooltip,
+						Color:   dohnaMagenta,
+					})
+				}
+				ui.Row(c).FillWidth().Gap(14).Wrap().Children(func() {
+					ui.Column(c).Grow(1).MinWidth(260).Gap(8).Children(func() {
+						ui.Text(c, m.Text("uSystemCPUHour")).FontSize(12).Bold().TextColor(pal.Muted)
+						dohnaBarChart(c, sysBars, 0, 150)
+					})
+					ui.Column(c).Grow(1).MinWidth(260).Gap(8).Children(func() {
+						ui.Text(c, m.Text("uMargoCPUHour")).FontSize(12).Bold().TextColor(pal.Muted)
+						dohnaBarChart(c, margoBars, 0, 150)
+					})
+				})
+			}
+		})
+}
+
 func (m *Model) telemetryPage(c *ui.Context) {
 	pal := dohnaPal(c)
 	metrics, freshness := m.metricsSnapshot()
@@ -1012,6 +1182,8 @@ func (m *Model) telemetryPage(c *ui.Context) {
 					})
 			}
 
+			m.telemetryLocalResources(c, pal)
+
 			ui.Row(c).FillWidth().Gap(20).AlignItems(ui.Start).Wrap().Children(func() {
 				ui.Column(c).
 					Width(310).
@@ -1076,7 +1248,7 @@ func (m *Model) telemetryPage(c *ui.Context) {
 					}
 
 					if len(metrics.Recent) > 0 {
-						var tokBars, durBars []dohnaBarItem
+						var tokBars, durBars, cpuBars []dohnaBarItem
 						for i := len(metrics.Recent) - 1; i >= 0; i-- {
 							rm := metrics.Recent[i]
 							lbl := fmt.Sprintf("#%d", rm.JobID)
@@ -1089,12 +1261,28 @@ func (m *Model) telemetryPage(c *ui.Context) {
 							if hasRunUsage {
 								tokTooltip = fmt.Sprintf("%s#%d (%s)\nTokens: %s | Cache: %s", rm.Repo, rm.Number, rm.Model, formatTokens(rm.Usage.Total()), formatPercent(rm.CacheHitRate))
 							}
+							if rm.Perf != nil {
+								tokTooltip += fmt.Sprintf("\n%s", jobPerfTooltipLine(*rm.Perf))
+							}
 							tokBars = append(tokBars, dohnaBarItem{
 								Key:     fmt.Sprintf("tok:%d", rm.JobID),
 								Label:   lbl,
 								Value:   float64(rm.Usage.Total()),
 								Tooltip: tokTooltip,
 								Color:   tokColor,
+							})
+							cpuTooltip := fmt.Sprintf("%s#%d\n%s", rm.Repo, rm.Number, m.Text("uPerfMiss"))
+							var cpuVal float64
+							if rm.Perf != nil {
+								cpuVal = rm.Perf.SubprocCPUSec()
+								cpuTooltip = fmt.Sprintf("%s#%d\n%s", rm.Repo, rm.Number, jobPerfTooltip(*rm.Perf))
+							}
+							cpuBars = append(cpuBars, dohnaBarItem{
+								Key:     fmt.Sprintf("cpu:%d", rm.JobID),
+								Label:   lbl,
+								Value:   cpuVal,
+								Tooltip: cpuTooltip,
+								Color:   dohnaYellow,
 							})
 							durTooltip := fmt.Sprintf("%s#%d\nDuration: %s | E2E: --", rm.Repo, rm.Number, formatDurationSec(rm.DurationSec))
 							if hasRunUsage && rm.OutputTokSec > 0 {
@@ -1117,6 +1305,10 @@ func (m *Model) telemetryPage(c *ui.Context) {
 							ui.Column(c).Grow(1).MinWidth(260).Gap(8).Children(func() {
 								ui.Text(c, m.Text("uRecentSpeed")).FontSize(12).Bold().TextColor(pal.Muted)
 								dohnaBarChart(c, durBars, 0, 150)
+							})
+							ui.Column(c).Grow(1).MinWidth(260).Gap(8).Children(func() {
+								ui.Text(c, m.Text("uRecentCPU")).FontSize(12).Bold().TextColor(pal.Muted)
+								dohnaBarChart(c, cpuBars, 0, 150)
 							})
 						})
 					}
@@ -1296,7 +1488,7 @@ func (m *Model) configLeftRail(c *ui.Context, cfgPath string) {
 		effortLabel := effortLabels[max(0, min(m.cfgForm.EffortIdx, len(effortLabels)-1))]
 		planLabel := planLabels[max(0, min(m.cfgForm.PlanIdx, len(planLabels)-1))]
 		whoLabel := whoLabels[max(0, min(m.cfgForm.WatchWhoIdx, len(whoLabels)-1))]
-		concVal := orDefault(m.cfgForm.Concurrency, "3")
+		concVal := orDefault(m.cfgForm.Concurrency, "2")
 
 		ui.Column(c).
 			FillWidth().
@@ -1384,8 +1576,8 @@ func (m *Model) configSubModel(c *ui.Context) {
 		timeout string
 	}{
 		{"fast", m.Text("presetFast"), m.Text("presetFastDesc"), grokModel, 1, 0, "2", "10m"},
-		{"balanced", m.Text("presetBal"), m.Text("presetBalDesc"), grokModel, 3, 0, "3", "20m"},
-		{"strict", m.Text("presetStrict"), m.Text("presetStrictDesc"), "claude-sonnet-4", 3, 0, "5", "45m"},
+		{"balanced", m.Text("presetBal"), m.Text("presetBalDesc"), grokModel, 3, 0, "2", "20m"},
+		{"strict", m.Text("presetStrict"), m.Text("presetStrictDesc"), "claude-sonnet-4", 3, 0, "3", "45m"},
 	}
 
 	ui.Column(c).FillWidth().Gap(8).Children(func() {
@@ -1396,7 +1588,7 @@ func (m *Model) configSubModel(c *ui.Context) {
 				active := strings.TrimSpace(m.cfgForm.Model) == pr.model &&
 					m.cfgForm.EffortIdx == pr.eff &&
 					m.cfgForm.PlanIdx == pr.plan &&
-					orDefault(m.cfgForm.Concurrency, "3") == pr.conc &&
+					orDefault(m.cfgForm.Concurrency, "2") == pr.conc &&
 					strings.TrimSpace(m.cfgForm.Timeout) == pr.timeout
 				topCol := pal.BorderStrong
 				bCol := pal.Border
@@ -1543,7 +1735,7 @@ func (m *Model) configSubModel(c *ui.Context) {
 
 	// 4. Concurrency & Total Timeout Pill Tiles
 	ui.Row(c).FillWidth().Gap(14).Wrap().Children(func() {
-		if dohnaChoiceTile(c, m.Text("cfgConcurrency"), &m.cfgForm.Concurrency, "3", [][2]string{
+		if dohnaChoiceTile(c, m.Text("cfgConcurrency"), &m.cfgForm.Concurrency, "2", [][2]string{
 			{"1", "1x"},
 			{"2", "2x"},
 			{"3", "3x"},

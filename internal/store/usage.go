@@ -187,13 +187,15 @@ type MetricsRecentJob struct {
 	FinishedAt sql.NullInt64
 	Usage      JobUsage
 	HasUsage   bool
+	Perf       JobPerf
+	HasPerf    bool
 }
 
 // MetricsRecentJobs returns at most limit jobs newest first matching the
 // metrics recent-runs condition.
 func (db *DB) MetricsRecentJobs(limit int) ([]MetricsRecentJob, error) {
 	rows, err := db.sql.Query(`SELECT id, repo, number, COALESCE(model, ''), status, created_at, started_at, finished_at,
-		usage_uncached_input, usage_cache_read, usage_cache_write, usage_output, usage_reasoning, usage_recorded
+		usage_uncached_input, usage_cache_read, usage_cache_write, usage_output, usage_reasoning, usage_recorded, `+perfColumns+`
 		FROM jobs
 		WHERE status IN ('done','error')
 			OR (status = 'canceled' AND usage_recorded = 1 AND (usage_uncached_input + usage_cache_read + usage_cache_write + usage_output > 0 OR usage_reasoning > 0))
@@ -205,12 +207,14 @@ func (db *DB) MetricsRecentJobs(limit int) ([]MetricsRecentJob, error) {
 	var out []MetricsRecentJob
 	for rows.Next() {
 		var r MetricsRecentJob
-		var recorded int
-		if err := rows.Scan(&r.ID, &r.Repo, &r.Number, &r.Model, &r.Status, &r.CreatedAt, &r.StartedAt, &r.FinishedAt,
-			&r.Usage.UncachedInput, &r.Usage.CacheRead, &r.Usage.CacheWrite, &r.Usage.Output, &r.Usage.Reasoning, &recorded); err != nil {
+		var recorded, perfRecorded int
+		dest := []any{&r.ID, &r.Repo, &r.Number, &r.Model, &r.Status, &r.CreatedAt, &r.StartedAt, &r.FinishedAt,
+			&r.Usage.UncachedInput, &r.Usage.CacheRead, &r.Usage.CacheWrite, &r.Usage.Output, &r.Usage.Reasoning, &recorded}
+		if err := rows.Scan(scanPerf(dest, &r.Perf, &perfRecorded)...); err != nil {
 			return nil, err
 		}
 		r.HasUsage = recorded != 0
+		r.HasPerf = perfRecorded != 0
 		out = append(out, r)
 	}
 	return out, rows.Err()

@@ -24,6 +24,8 @@ type JobOutcome struct {
 	Publication   JobPublication
 	Usage         JobUsage
 	UsageRecorded bool
+	Perf          JobPerf
+	PerfRecorded  bool
 }
 
 // ResolveServiceJob resolves a running attempt. Successful reviews awaiting
@@ -60,6 +62,11 @@ func resolveServiceJobTx(tx *sql.Tx, job Job, outcome JobOutcome, debounce time.
 	}
 	if outcome.UsageRecorded {
 		if err := recordJobUsageTx(tx, job.ID, outcome.Usage); err != nil {
+			return "", nil, err
+		}
+	}
+	if outcome.PerfRecorded {
+		if err := recordJobPerfTx(tx, job.ID, outcome.Perf); err != nil {
 			return "", nil, err
 		}
 	}
@@ -163,6 +170,11 @@ func (db *DB) ResolveDirectJob(id int64, outcome JobOutcome) error {
 	}
 	if outcome.UsageRecorded {
 		if err := recordJobUsageTx(tx, id, outcome.Usage); err != nil {
+			return err
+		}
+	}
+	if outcome.PerfRecorded {
+		if err := recordJobPerfTx(tx, id, outcome.Perf); err != nil {
 			return err
 		}
 	}

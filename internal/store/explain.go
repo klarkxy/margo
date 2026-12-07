@@ -114,12 +114,19 @@ func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
 	}
 	add("intensity", intensity, intensitySource, intensityExplicit)
 
-	// concurrency: config > 3.
-	concurrency, concSource, concExplicit := 3, "default", ""
+	// concurrency: config > 2.
+	concurrency, concSource, concExplicit := 2, "default", ""
 	if cfg.Concurrency > 0 {
 		concurrency, concSource, concExplicit = cfg.Concurrency, "config", fmt.Sprintf("%d", cfg.Concurrency)
 	}
 	add("concurrency", fmt.Sprintf("%d", concurrency), concSource, concExplicit)
+
+	// process_priority: config > low.
+	priority, prioSource, prioExplicit := "low", "default", ""
+	if cfg.ProcessPriority != "" {
+		priority, prioSource, prioExplicit = cfg.ProcessPriority, "config", cfg.ProcessPriority
+	}
+	add("process_priority", priority, prioSource, prioExplicit)
 
 	// timeout: flag > config > 0 (no limit).
 	timeout, timeoutSource, timeoutExplicit := time.Duration(0), "default", ""

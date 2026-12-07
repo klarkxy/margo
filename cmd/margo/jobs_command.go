@@ -56,10 +56,19 @@ func runJobs(args []string) int {
 		if err != nil {
 			return reportJobError(*asJSON, id, "", exitCode(err), err)
 		}
+		perf, perfRecorded, perfErr := db.JobPerf(id)
+		if perfErr != nil {
+			return reportJobError(*asJSON, id, "", exitCode(perfErr), perfErr)
+		}
 		if *asJSON {
-			return writeJobJSON(job, 0)
+			return writeJobJSON(struct {
+				store.Job
+				Perf         store.JobPerf `json:"perf"`
+				PerfRecorded bool          `json:"perf_recorded"`
+			}{job, perf, perfRecorded}, 0)
 		}
 		printJobDetail(job, time.Now())
+		printJobPerf(perf, perfRecorded)
 		return 0
 	}
 	jobs, err := db.ListJobs(100)
@@ -120,6 +129,18 @@ func printJobDetail(job store.Job, now time.Time) {
 		fmt.Printf("Heartbeat: %s\n", job.HeartbeatAt.Format("2006-01-02 15:04"))
 	}
 	printJobPublication(job.JobPublication)
+}
+
+func printJobPerf(perf store.JobPerf, recorded bool) {
+	if !recorded {
+		return
+	}
+	fmt.Printf("Local CPU: subprocesses %.1fs (%d started, peak %d), tools %.1fs (%d calls)\n",
+		perf.SubprocCPUSec(), perf.Subprocs, perf.PeakSubprocs, perf.ToolSec(), perf.ToolCalls)
+	if perf.Samples > 0 {
+		fmt.Printf("System CPU during job: avg %.0f%%, peak %.0f%%; margo peak %.0f%%\n",
+			perf.SysCPUAvg(), perf.SysCPUPeak, perf.MargoCPUPeak)
+	}
 }
 
 func printJobPublication(publication store.JobPublication) {

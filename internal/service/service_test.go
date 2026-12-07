@@ -183,7 +183,7 @@ func TestPollerTrackingEligibilityDebounce(t *testing.T) {
 			if len(jobs) != 0 {
 				t.Fatalf("job before debounce %#v", jobs)
 			}
-			f.advance(4 * time.Minute)
+			f.advance(6 * time.Minute)
 			f.poll(t)
 			jobs, _ = f.db.ListJobs(0)
 			want := 0
@@ -201,7 +201,7 @@ func TestPollerStickyRequestedDraftAndClosed(t *testing.T) {
 	f := newFixture(t, "requested")
 	f.pulls.Store("[" + prJSON(1, "other", "MEMBER", "aaa", false, "me") + "," + prJSON(2, "other", "MEMBER", "bbb", true, "me") + "]")
 	f.poll(t)
-	f.advance(4 * time.Minute)
+	f.advance(6 * time.Minute)
 	f.poll(t)
 	f.pulls.Store("[" + prJSON(1, "other", "MEMBER", "aaa", false) + "]")
 	f.poll(t)
@@ -231,7 +231,7 @@ func TestPollerNewHeadAndHandledHeads(t *testing.T) {
 	f := newFixture(t, "mine")
 	f.pulls.Store("[" + prJSON(1, "me", "OWNER", "aaa", false) + "]")
 	f.poll(t)
-	f.advance(4 * time.Minute)
+	f.advance(6 * time.Minute)
 	f.poll(t)
 	jobs, _ := f.db.ListJobs(0)
 	if len(jobs) != 1 {
@@ -242,14 +242,14 @@ func TestPollerNewHeadAndHandledHeads(t *testing.T) {
 	f.poll(t)
 	job, _ := f.db.GetJob(id)
 	jobs, _ = f.db.ListJobs(0)
-	if len(jobs) != 1 || job.HeadSHA != "bbb" || job.NotBefore == nil || job.NotBefore.Sub(f.now()) != 3*time.Minute {
+	if len(jobs) != 1 || job.HeadSHA != "bbb" || job.NotBefore == nil || job.NotBefore.Sub(f.now()) != 5*time.Minute {
 		t.Fatalf("updated job %#v all %#v", job, jobs)
 	}
 	// Reusing an already-errored or discarded head is a regression risk and must not enqueue.
 	if err := f.db.FinishJob(id, store.JobStatusError, "x"); err != nil {
 		t.Fatal(err)
 	}
-	f.advance(4 * time.Minute)
+	f.advance(6 * time.Minute)
 	f.poll(t)
 	jobs, _ = f.db.ListJobs(0)
 	if len(jobs) != 1 {
@@ -262,7 +262,7 @@ func TestPollerNewHeadAndHandledHeads(t *testing.T) {
 	if job.Status != store.JobStatusDiscarded {
 		t.Fatalf("old error %#v", job)
 	}
-	f.advance(4 * time.Minute)
+	f.advance(6 * time.Minute)
 	f.poll(t)
 	jobs, _ = f.db.ListJobs(0)
 	if len(jobs) != 2 || jobs[0].HeadSHA != "ccc" || jobs[0].Status != store.JobStatusQueued {
@@ -281,7 +281,7 @@ func TestPollerBlocksDraftAndDirectHead(t *testing.T) {
 	}
 	f.pulls.Store("[" + prJSON(1, "me", "OWNER", "aaa", false) + "]")
 	f.poll(t)
-	f.advance(4 * time.Minute)
+	f.advance(6 * time.Minute)
 	f.poll(t)
 	jobs, _ := f.db.ListJobs(0)
 	if len(jobs) != 1 || jobs[0].Kind != store.JobKindDirect {
@@ -508,7 +508,7 @@ func TestWorkerWatchRestartPollsAgain(t *testing.T) {
 	f := newFixture(t, "mine")
 	f.pulls.Store("[" + prJSON(1, "me", "OWNER", "aaa", false) + "]")
 	f.poll(t)
-	f.advance(4 * time.Minute)
+	f.advance(6 * time.Minute)
 	f.poll(t)
 	jobs, _ := f.db.ListJobs(0)
 	id := jobs[0].ID
@@ -528,7 +528,7 @@ func TestWorkerWatchRestartPollsAgain(t *testing.T) {
 	f.svc.Tick(context.Background())
 	waitFor(t, func() bool { j, _ := f.db.GetJob(id); return j.Status == store.JobStatusCanceled })
 	f.svc.wg.Wait()
-	f.advance(4 * time.Minute)
+	f.advance(6 * time.Minute)
 	f.poll(t)
 	jobs, _ = f.db.ListJobs(0)
 	if len(jobs) != 2 || jobs[0].HeadSHA != "bbb" || jobs[0].Status != store.JobStatusQueued {
@@ -614,7 +614,7 @@ func TestRunRecoversWithConfiguredDebounceDespiteInvalidWatchSettings(t *testing
 	for _, tt := range []struct {
 		debounce string
 		want     time.Duration
-	}{{"10m", 10 * time.Minute}, {"0s", 0}, {"invalid", 3 * time.Minute}} {
+	}{{"10m", 10 * time.Minute}, {"0s", 0}, {"invalid", 5 * time.Minute}} {
 		t.Run(tt.debounce, func(t *testing.T) {
 			f := newFixture(t, "mine")
 			cfg := store.Config{}
@@ -1741,7 +1741,7 @@ func TestNarrowingWatchWhoKeepsHistoryButBlocksNewHeadEnqueue(t *testing.T) {
 	// Under who=all, another user's PR is tracked and eligible.
 	f.pulls.Store("[" + prJSON(1, "other", "MEMBER", "aaa", false) + "]")
 	f.poll(t)
-	f.advance(4 * time.Minute)
+	f.advance(6 * time.Minute)
 	f.poll(t)
 	pull, err := f.db.GetPull("o/r", 1)
 	if err != nil || !pull.Tracked || !pull.Eligible {
@@ -1758,7 +1758,7 @@ func TestNarrowingWatchWhoKeepsHistoryButBlocksNewHeadEnqueue(t *testing.T) {
 	mu.Unlock()
 	f.pulls.Store("[" + prJSON(1, "other", "MEMBER", "bbb", false) + "]")
 	f.poll(t)
-	f.advance(4 * time.Minute)
+	f.advance(6 * time.Minute)
 	f.poll(t)
 
 	pull, err = f.db.GetPull("o/r", 1)
@@ -1793,7 +1793,7 @@ func TestWorkerRevalidatesWatchJobBeforeStartAndLeavesManualJobsAlone(t *testing
 	// Poll two PRs under who=all so both are enqueued (PR 1 by other, PR 2 by me).
 	f.pulls.Store("[" + prJSON(1, "other", "MEMBER", "aaa", false) + "," + prJSON(2, "me", "OWNER", "bbb", false) + "]")
 	f.poll(t)
-	f.advance(4 * time.Minute)
+	f.advance(6 * time.Minute)
 	f.poll(t)
 
 	// Also queue a manual review for PR 3 by other.
@@ -1930,7 +1930,7 @@ func TestRequestedScopeStaysStickyAfterPostedDraftOnNewHead(t *testing.T) {
 	// Author pushes new head bbb without re-requesting review.
 	f.pulls.Store("[" + prJSON(1, "other", "MEMBER", "bbb", false) + "," + prJSON(2, "other", "MEMBER", "bbb", false) + "]")
 	f.poll(t)
-	f.advance(4 * time.Minute)
+	f.advance(6 * time.Minute)
 	f.poll(t)
 
 	pull1, err := f.db.GetPull("o/r", 1)

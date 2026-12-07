@@ -114,7 +114,7 @@ func TestConfigEffectiveEndpoint(t *testing.T) {
 	if byKey["model"].Value != "m" {
 		t.Errorf("model %#v", byKey["model"])
 	}
-	if byKey["watch.max_jobs"].Value != "3" || byKey["watch.max_jobs"].Source != "default" {
+	if byKey["watch.max_jobs"].Value != "2" || byKey["watch.max_jobs"].Source != "default" {
 		t.Errorf("max_jobs %#v", byKey["watch.max_jobs"])
 	}
 	if len(got.UnknownKeys) != 1 || got.UnknownKeys[0].Path != "modle" || got.UnknownKeys[0].Suggestion != "model" {
