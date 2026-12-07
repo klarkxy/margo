@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
-	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -79,22 +81,40 @@ func TestModelsSetSavesGlobalModel(t *testing.T) {
 }
 
 func TestModelsSetRejectsConcurrentConfigEdit(t *testing.T) {
-	isolateModelsTest(t)
-	original, revision, err := store.LoadConfigRevision()
-	if err != nil {
+	t.Cleanup(store.SetConfigDirForTest(t.TempDir()))
+	xdg := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+	original := store.DefaultConfig()
+	original.AllowLocalMagpie = true
+	if err := store.SaveConfig(original); err != nil {
 		t.Fatal(err)
 	}
 	edit := original
 	edit.Repos = append(edit.Repos, store.RepoConfig{Name: "other/repo"})
-	if err := store.SaveConfig(edit); err != nil {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/hello" {
+			t.Errorf("unexpected request path %q", r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		if err := store.SaveConfig(edit); err != nil {
+			t.Errorf("concurrent config edit: %v", err)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		_, _ = io.WriteString(w, `{"name":"magpie","instance_id":"test-gateway"}`)
+	}))
+	defer server.Close()
+	dir := filepath.Join(xdg, "magpie")
+	if err := os.Mkdir(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	target, err := resolveModelTarget(context.Background(), &original, "")
-	if err != nil {
+	payload := fmt.Sprintf(`{"port":%d,"instance_id":"test-gateway"}`, server.Listener.Addr().(*net.TCPAddr).Port)
+	if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(payload), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := saveModelSelection(original, revision, target, "model-b"); !errors.Is(err, store.ErrConfigConflict) {
-		t.Fatalf("saving with a stale revision: %v", err)
+	if code := runModels([]string{"--set", "model-b"}); code != 1 {
+		t.Fatalf("exit %d, want 1 for a stale revision", code)
 	}
 	cfg, err := store.LoadConfig()
 	if err != nil || cfg.Model != "" || len(cfg.Repos) != 1 || cfg.Repos[0].Name != "other/repo" {
