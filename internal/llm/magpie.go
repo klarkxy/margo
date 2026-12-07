@@ -13,8 +13,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/klarkxy/margo/internal/store"
 )
 
 const Version = "0.1.0"
@@ -385,7 +383,7 @@ func listMagpieModelsOnce(ctx context.Context, provider Provider) ([]MagpieModel
 
 func DefaultModelSelection(modelID string) string {
 	if strings.Contains(modelID, "/") {
-		return store.DefaultModelSelectionPrefix + modelID
+		return "//" + modelID
 	}
 	return modelID
 }
@@ -397,7 +395,7 @@ func ResolveModel(model string, providers []Provider) (Provider, string, error) 
 	if model == "" || strings.TrimSpace(model) != model {
 		return Provider{}, "", fmt.Errorf("model ID must be nonempty with no surrounding whitespace")
 	}
-	if modelID, ok := strings.CutPrefix(model, store.DefaultModelSelectionPrefix); ok {
+	if modelID, ok := strings.CutPrefix(model, "//"); ok {
 		if modelID == "" || strings.TrimSpace(modelID) != modelID {
 			return Provider{}, "", fmt.Errorf("model ID must be nonempty with no surrounding whitespace")
 		}

@@ -2,11 +2,8 @@ package store
 
 import (
 	"fmt"
-	"strings"
 	"time"
 )
-
-const DefaultModelSelectionPrefix = "//"
 
 type RunFlags struct {
 	Model   string
@@ -45,13 +42,9 @@ func ResolveRun(cfg Config, repo *RepoConfig, person *PersonConfig, flags RunFla
 		return RunSettings{}, fmt.Errorf("no model configured; run margo models or pass --model")
 	}
 
-	modelKey := settings.Model
-	modelSettings, exact := cfg.Models[modelKey]
-	if !exact {
-		if modelID, ok := strings.CutPrefix(modelKey, DefaultModelSelectionPrefix); ok && modelID != "" {
-			modelKey = modelID
-			modelSettings = cfg.Models[modelKey]
-		}
+	var modelSettings ModelSettings
+	if cfg.Models != nil {
+		modelSettings = cfg.Models[settings.Model]
 	}
 	settings.Effort = firstRunString(flags.Effort, repoEffort(repo), personEffort(person), modelSettings.Effort, cfg.Effort)
 
@@ -59,7 +52,7 @@ func ResolveRun(cfg Config, repo *RepoConfig, person *PersonConfig, flags RunFla
 	idleField := "idle_timeout"
 	if modelSettings.IdleTimeout != "" {
 		idleValue = modelSettings.IdleTimeout
-		idleField = fmt.Sprintf("models[%q].idle_timeout", modelKey)
+		idleField = fmt.Sprintf("models[%q].idle_timeout", settings.Model)
 	}
 	idle, err := parseRunDuration(idleValue, idleField)
 	if err != nil {
