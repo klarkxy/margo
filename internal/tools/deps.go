@@ -11,6 +11,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+
+	"github.com/klarkxy/margo/internal/pathx"
 )
 
 const walkEntryCap = 200000
@@ -173,7 +175,7 @@ func (env Env) dependencyFiles(ctx context.Context, glob string) (depWalkResult,
 			}
 			isLink := info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0
 			if isLink {
-				full, err = filepath.EvalSymlinks(full)
+				full, err = pathx.EvalLinks(full)
 				if err != nil {
 					continue
 				}

@@ -328,56 +328,67 @@ func TestNestedDependencyGlobAndCommittedFallback(t *testing.T) {
 }
 
 func TestModelFileToolsEnforceDependencyRootPolicy(t *testing.T) {
-	for _, mode := range []string{"worktree", "snapshot"} {
-		t.Run(mode, func(t *testing.T) {
-			repo, main, outside := t.TempDir(), t.TempDir(), t.TempDir()
-			env := Env{RepoDir: repo, MainDir: main, Worktree: mode == "worktree"}
-			root := repo
-			writeFile(t, root, "vendor/allowed/index.js", "public fixture\n")
-			writeFile(t, root, ".env-fixture/index.js", "private fixture\n")
-			writeFile(t, outside, "index.js", "external fixture\n")
-			for _, link := range []struct{ target, name string }{
-				{outside, "vendor/outside"},
-				{filepath.Join(root, ".env-fixture"), "vendor/internal"},
-				{filepath.Join(root, "vendor", "allowed"), "vendor/.env-alias"},
-			} {
-				if err := linkDir(link.target, filepath.Join(root, filepath.FromSlash(link.name))); err != nil {
-					t.Skipf("cannot create directory link: %v", err)
-				}
-			}
-			for _, denied := range []string{"vendor/outside", "vendor/internal", "vendor/.env-alias"} {
-				for _, tool := range All(env) {
-					var args string
-					switch tool.Name() {
-					case "read_file", "file_stats":
-						args = fmt.Sprintf(`{"path":%q}`, denied+"/index.js")
-					case "grep":
-						args = fmt.Sprintf(`{"glob":%q,"pattern":"fixture"}`, denied+"/**/*.js")
-					case "find_files":
-						args = fmt.Sprintf(`{"glob":%q}`, denied+"/**/*.js")
-					default:
-						continue
-					}
-					out, err := tool.Call(context.Background(), json.RawMessage(args))
-					if err == nil || out != "" {
-						t.Errorf("%s accepted %s: output %q, error %v", tool.Name(), denied, out, err)
+	linkers := map[string]func(target, link string) error{"junction": linkDir}
+	if runtime.GOOS != "windows" {
+		linkers = map[string]func(target, link string) error{"symlink": linkDir}
+	} else {
+		linkers["symlink"] = os.Symlink
+	}
+	for kind, linker := range linkers {
+		for _, mode := range []string{"worktree", "snapshot"} {
+			t.Run(kind+"/"+mode, func(t *testing.T) {
+				repo, main, outside := t.TempDir(), t.TempDir(), t.TempDir()
+				env := Env{RepoDir: repo, MainDir: main, Worktree: mode == "worktree"}
+				root := repo
+				writeFile(t, root, "vendor/allowed/index.js", "public fixture\n")
+				writeFile(t, root, ".env-fixture/index.js", "private fixture\n")
+				writeFile(t, outside, "index.js", "external fixture\n")
+				for _, link := range []struct{ target, name string }{
+					{outside, "vendor/outside"},
+					{filepath.Join(root, ".env-fixture"), "vendor/internal"},
+					{filepath.Join(root, "vendor", "allowed"), "vendor/.env-alias"},
+				} {
+					if err := linker(link.target, filepath.Join(root, filepath.FromSlash(link.name))); err != nil {
+						if kind == "symlink" {
+							t.Skipf("cannot create symlink: %v", err)
+						}
+						t.Skipf("cannot create directory link: %v", err)
 					}
 				}
-			}
-			for _, tc := range []struct{ tool, args, want string }{
-				{"find_files", `{"glob":"vendor/**/*.js"}`, "vendor/allowed/index.js"},
-				{"grep", `{"glob":"vendor/**/*.js","pattern":"fixture"}`, "vendor/allowed/index.js:1:public fixture"},
-				{"read_file", `{"path":"vendor/allowed/index.js"}`, "public fixture"},
-			} {
-				out := callTool(t, env, tc.tool, tc.args)
-				if !strings.Contains(out, tc.want) || strings.Contains(out, "private fixture") || strings.Contains(out, "external fixture") || strings.Contains(out, "vendor/internal") || strings.Contains(out, "vendor/outside") || strings.Contains(out, "vendor/.env-alias") {
-					t.Errorf("%s returned unexpected output: %q", tc.tool, out)
+				for _, denied := range []string{"vendor/outside", "vendor/internal", "vendor/.env-alias"} {
+					for _, tool := range All(env) {
+						var args string
+						switch tool.Name() {
+						case "read_file", "file_stats":
+							args = fmt.Sprintf(`{"path":%q}`, denied+"/index.js")
+						case "grep":
+							args = fmt.Sprintf(`{"glob":%q,"pattern":"fixture"}`, denied+"/**/*.js")
+						case "find_files":
+							args = fmt.Sprintf(`{"glob":%q}`, denied+"/**/*.js")
+						default:
+							continue
+						}
+						out, err := tool.Call(context.Background(), json.RawMessage(args))
+						if err == nil || out != "" {
+							t.Errorf("%s accepted %s: output %q, error %v", tool.Name(), denied, out, err)
+						}
+					}
 				}
-				if strings.Contains(out, "[dependency fallback:") {
-					t.Errorf("%s did not identify the selected root: %q", tc.tool, out)
+				for _, tc := range []struct{ tool, args, want string }{
+					{"find_files", `{"glob":"vendor/**/*.js"}`, "vendor/allowed/index.js"},
+					{"grep", `{"glob":"vendor/**/*.js","pattern":"fixture"}`, "vendor/allowed/index.js:1:public fixture"},
+					{"read_file", `{"path":"vendor/allowed/index.js"}`, "public fixture"},
+				} {
+					out := callTool(t, env, tc.tool, tc.args)
+					if !strings.Contains(out, tc.want) || strings.Contains(out, "private fixture") || strings.Contains(out, "external fixture") || strings.Contains(out, "vendor/internal") || strings.Contains(out, "vendor/outside") || strings.Contains(out, "vendor/.env-alias") {
+						t.Errorf("%s returned unexpected output: %q", tc.tool, out)
+					}
+					if strings.Contains(out, "[dependency fallback:") {
+						t.Errorf("%s did not identify the selected root: %q", tc.tool, out)
+					}
 				}
-			}
-		})
+			})
+		}
 	}
 }
 
@@ -815,15 +826,19 @@ func TestDependencyGrepSupportsEveryParameter(t *testing.T) {
 	}
 }
 
-// linkDir creates a link to a directory. Windows needs a junction for a link
-// that no privilege is needed for.
+// linkDir creates a link to a directory, as a junction on Windows where a
+// junction needs no privilege and as a symlink elsewhere.
 func linkDir(target, link string) error {
-	if err := os.Symlink(target, link); err == nil {
-		return nil
+	if runtime.GOOS == "windows" {
+		return linkJunction(target, link)
 	}
-	if runtime.GOOS != "windows" {
-		return fmt.Errorf("cannot create a symlink")
+	if err := os.Symlink(target, link); err != nil {
+		return fmt.Errorf("cannot create a symlink: %w", err)
 	}
+	return nil
+}
+
+func linkJunction(target, link string) error {
 	out, err := exec.Command("cmd", "/c", "mklink", "/J", link, target).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("%v: %s", err, out)
