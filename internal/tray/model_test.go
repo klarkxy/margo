@@ -1028,7 +1028,8 @@ func TestPublishUsesRenderedSnapshotAfterPreviewReplacement(t *testing.T) {
 	if err := m.PreparePublish(ctx, d.ID); err != nil {
 		t.Fatal(err)
 	}
-	if latest := m.publishState(); latest == nil || len(latest.drops) != 0 {
+	latest := m.publishState()
+	if latest == nil || len(latest.drops) != 0 {
 		t.Fatalf("expected replacement preview without drops, got %+v", latest)
 	}
 	if err := m.ConfirmPublish(ctx, rendered); err != nil {
@@ -1037,8 +1038,33 @@ func TestPublishUsesRenderedSnapshotAfterPreviewReplacement(t *testing.T) {
 	if f.postCalls != 1 || !reflect.DeepEqual(f.postDrops, []string{"b"}) {
 		t.Fatalf("expected rendered drop, got %d posts with drops %#v", f.postCalls, f.postDrops)
 	}
-	if m.publishState() != nil {
-		t.Fatal("published draft still has a confirmation open")
+	if m.publishState() != latest {
+		t.Fatal("posting the rendered snapshot closed the replacement confirmation")
+	}
+}
+
+func TestPublishConfirmationSingleUse(t *testing.T) {
+	ctx := context.Background()
+	f := &fakeClient{drafts: []store.Draft{draft("d1"), draft("d2")}}
+	m := NewModel(f)
+	if err := m.PreparePublish(ctx, "d1"); err != nil {
+		t.Fatal(err)
+	}
+	confirmed := m.publishState()
+	if err := m.ConfirmPublish(ctx, confirmed); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.ConfirmPublish(ctx, confirmed); err == nil || f.postCalls != 1 {
+		t.Fatalf("duplicate confirmation returned %v with %d post calls", err, f.postCalls)
+	}
+
+	if err := m.PreparePublish(ctx, "d2"); err != nil {
+		t.Fatal(err)
+	}
+	queued := m.publishState()
+	m.CancelPublish()
+	if err := m.ConfirmPublish(ctx, queued); err == nil || f.postCalls != 1 {
+		t.Fatalf("canceled confirmation returned %v with %d post calls", err, f.postCalls)
 	}
 }
 

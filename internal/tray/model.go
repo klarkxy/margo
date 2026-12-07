@@ -217,6 +217,9 @@ type publishConfirmation struct {
 	total   int
 	preview string
 	drops   []string
+
+	canceled bool
+	used     bool
 }
 
 // WindowControls keeps native window operations in the desktop host.
@@ -1004,24 +1007,42 @@ func (m *Model) WarningsForPR(repo string, number int) []string {
 func (m *Model) CancelPublish() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.confirmPublish = nil
+	if m.confirmPublish != nil {
+		m.confirmPublish.canceled = true
+		m.confirmPublish = nil
+	}
 }
 
 func (m *Model) ConfirmPublish(ctx context.Context, confirm *publishConfirmation) error {
-	m.draftOpMu.Lock()
-	defer m.draftOpMu.Unlock()
 	m.beginAction()
 	if confirm == nil || confirm.draftID == "" {
 		return fmt.Errorf("publish was not confirmed")
 	}
 	m.mu.Lock()
+	if confirm.canceled || confirm.used {
+		m.mu.Unlock()
+		return fmt.Errorf("publish confirmation is no longer available")
+	}
+	confirm.used = true
+	m.mu.Unlock()
+
+	m.draftOpMu.Lock()
+	defer m.draftOpMu.Unlock()
+	m.mu.Lock()
+	canceled := confirm.canceled
 	discarded := m.discardedDrafts[confirm.draftID]
 	m.mu.Unlock()
+	if canceled {
+		return fmt.Errorf("publish confirmation was canceled")
+	}
 	if discarded {
 		return fmt.Errorf("draft %s was discarded", confirm.draftID)
 	}
 	result, err := m.client.PostDraft(ctx, confirm.draftID, confirm.drops)
 	if err != nil {
+		m.mu.Lock()
+		confirm.used = false
+		m.mu.Unlock()
 		return m.record(err)
 	}
 	m.mu.Lock()
@@ -1029,7 +1050,7 @@ func (m *Model) ConfirmPublish(ctx context.Context, confirm *publishConfirmation
 	m.postWarningsDraftID = confirm.draftID
 	m.postWarningsRepo = confirm.repo
 	m.postWarningsNumber = confirm.number
-	if m.confirmPublish != nil && m.confirmPublish.draftID == confirm.draftID {
+	if m.confirmPublish == confirm {
 		m.confirmPublish = nil
 	}
 	delete(m.drops, confirm.draftID)
