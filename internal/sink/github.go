@@ -217,7 +217,7 @@ func githubLocationLink(blobBase, filePath string, start, end int) string {
 		return label
 	}
 	cleanPath := path.Clean(strings.TrimLeft(strings.ReplaceAll(filePath, `\`, "/"), "/"))
-	if cleanPath == "." || cleanPath == ".." || strings.HasPrefix(cleanPath, "../") {
+	if cleanPath == "." || cleanPath == ".." || strings.HasPrefix(cleanPath, "../") || len(cleanPath) > 1 && cleanPath[1] == ':' {
 		return label
 	}
 	segments := strings.Split(cleanPath, "/")

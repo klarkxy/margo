@@ -246,6 +246,9 @@ func TestGitHubLocationLinkNormalizesPath(t *testing.T) {
 		{name: "parent directory", path: "src/../.."},
 		{name: "outside repo", path: "../../../../other/repo"},
 		{name: "outside repo with backslashes", path: `\..\other\repo`},
+		{name: "Windows drive with slashes", path: "C:/src/file.go"},
+		{name: "Windows drive with backslashes", path: `C:\src\file.go`},
+		{name: "Windows drive revealed by cleaning", path: "tmp/../C:/src/file.go"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
