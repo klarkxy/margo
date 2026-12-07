@@ -17,6 +17,40 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
+func TestStartupSchedulesOtherReposWhilePRPollIsStalled(t *testing.T) {
+	f := newFixture(t, "all")
+	pollStarted := make(chan struct{}, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/user":
+			fmt.Fprint(w, `{"login":"reviewer"}`)
+		case "/graphql":
+			fmt.Fprint(w, `{"data":{"viewer":{"login":"reviewer"},"repository":{"nameWithOwner":"o/r","isPrivate":true,"viewerPermission":"WRITE","pullRequests":{"totalCount":0}}}}`)
+		case "/repos/o/r/pulls":
+			pollStarted <- struct{}{}
+			<-r.Context().Done()
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	s := f.svc
+	s.github = &gh.Client{BaseURL: server.URL, HTTP: server.Client()}
+	jobID, err := f.db.EnqueueJob(store.JobKindQueued, "o/other", 1, "a", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx) }()
+	defer func() { cancel(); <-done }()
+	waitForSignal(t, pollStarted, "initial PR poll")
+	waitFor(t, func() bool {
+		job, err := f.db.GetJob(jobID)
+		return err == nil && job.Status == store.JobStatusDone
+	})
+}
+
 func TestReviewerAccessStartupRevocationAndRecovery(t *testing.T) {
 	f := newFixture(t, "all")
 	var phase, revokedChecks, workingPolls, goodPolls, blockedPolls, mutatingCalls atomic.Int32

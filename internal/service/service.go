@@ -162,6 +162,18 @@ func (s *Service) endPoll() {
 	s.mu.Unlock()
 }
 
+func (s *Service) startPoll(poll func() error) {
+	if !s.beginPoll() {
+		return
+	}
+	s.wg.Go(func() {
+		defer s.endPoll()
+		if err := poll(); err != nil {
+			s.logOnce("poll", err)
+		}
+	})
+}
+
 // Tick performs one scheduling pass and starts a poll when interval has elapsed.
 func (s *Service) Tick(ctx context.Context) {
 	if ctx.Err() != nil {
@@ -181,21 +193,13 @@ func (s *Service) tickWithSettings(ctx context.Context, cfg store.Config, settin
 	} else {
 		interval = settings.Interval
 	}
-	if s.pollDue(interval) && s.beginPoll() {
-		s.wg.Add(1)
-		go func(pollCfg store.Config, pollSettings store.WatchSettings, hasCfg bool) {
-			defer s.wg.Done()
-			defer s.endPoll()
-			var err error
-			if hasCfg {
-				err = s.pollOnceWithSettings(ctx, pollCfg, pollSettings)
-			} else {
-				err = s.PollOnce(ctx)
+	if s.pollDue(interval) {
+		s.startPoll(func() error {
+			if settingsErr != nil {
+				return s.PollOnce(ctx)
 			}
-			if err != nil {
-				s.logOnce("poll", err)
-			}
-		}(cfg, settings, settingsErr == nil)
+			return s.pollOnceWithSettings(ctx, cfg, settings)
+		})
 	}
 	if settingsErr != nil {
 		s.logOnce("worker", settingsErr)
@@ -227,12 +231,16 @@ func (s *Service) Run(ctx context.Context) error {
 	s.health.Readiness = readiness
 	s.mu.Unlock()
 	if err == nil && ctx.Err() == nil {
+		accessCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		s.CheckRepoAccess(accessCtx, cfg)
+		cancel()
 		if s.db.Paused() {
-			s.CheckRepoAccess(ctx, cfg)
-		} else if pollErr := s.pollOnceWithSettings(ctx, cfg, settings); pollErr != nil {
-			s.logOnce("poll", pollErr)
+			s.endPoll()
+		} else {
+			s.startPoll(func() error {
+				return s.pollPullsWithSettings(ctx, cfg, settings, s.effectiveWatchRepos(cfg))
+			})
 		}
-		s.endPoll()
 	}
 	s.tickWithSettings(ctx, cfg, settings, err)
 	ticker := time.NewTicker(s.workerTick)
@@ -586,6 +594,13 @@ func (s *Service) pollOnceWithSettings(ctx context.Context, cfg store.Config, se
 	s.refreshDiscoveredRepos(ctx, cfg, &outcome)
 	repos := s.effectiveWatchRepos(cfg)
 	s.checkRepoAccess(ctx, cfg, repos)
+	return s.pollPullsWithSettings(ctx, cfg, settings, repos)
+}
+
+func (s *Service) pollPullsWithSettings(ctx context.Context, cfg store.Config, settings store.WatchSettings, repos []store.RepoConfig) error {
+	if s.db.Paused() {
+		return nil
+	}
 	me, err := s.currentUser(ctx)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
