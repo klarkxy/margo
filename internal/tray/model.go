@@ -34,7 +34,7 @@ type Client interface {
 	Jobs(ctx context.Context) ([]store.Job, error)
 	Job(ctx context.Context, id int64) (store.Job, error)
 	Pulls(ctx context.Context) ([]store.Pull, error)
-	Drafts(ctx context.Context) ([]store.Draft, error)
+	Drafts(ctx context.Context) ([]store.DraftSummary, error)
 	DraftPreview(ctx context.Context, id string, drop []string) (store.Draft, string, error)
 	EnqueueJob(ctx context.Context, pr, model, effort, plan, timeout, intensity string, full bool) (int64, error)
 	RetryJob(ctx context.Context, id int64) error
@@ -86,10 +86,10 @@ type notifyKey struct {
 	kind  string
 }
 
-func resolvedDrafts(drafts []store.Draft) map[string]bool {
+func resolvedDrafts(drafts []store.DraftSummary) map[string]bool {
 	resolved := map[string]bool{}
 	for _, draft := range drafts {
-		if (draft.Status == store.DraftPosted && draft.PublishIntent == nil) || draft.Status == store.DraftDiscarded {
+		if (draft.Status == store.DraftPosted && !draft.HasPublishIntent) || draft.Status == store.DraftDiscarded {
 			resolved[draft.ID] = true
 		}
 	}
@@ -134,10 +134,12 @@ type PRItem struct {
 	ReviewedCurrentHead bool
 	Badge               Badge
 	Jobs                []store.Job
+	Summary             store.DraftSummary
 	Draft               store.Draft
 	HasDraft            bool
-	PendingDrafts       []store.Draft
-	publishingDrafts    []store.Draft
+	HasFullDraft        bool
+	PendingDrafts       []store.DraftSummary
+	publishingDrafts    []store.DraftSummary
 }
 
 func (item PRItem) hasDraftWork() bool {
@@ -148,14 +150,14 @@ func (item PRItem) hasCurrentHeadDraftWork() bool {
 	if item.HeadSHA == "" {
 		return item.hasDraftWork() || len(item.publishingDrafts) != 0
 	}
-	if item.HasDraft && strings.EqualFold(item.Draft.HeadSHA, item.HeadSHA) {
+	if item.HasDraft && strings.EqualFold(item.Summary.HeadSHA, item.HeadSHA) {
 		return true
 	}
 	return item.hasPublishWorkAt(item.HeadSHA)
 }
 
 func (item PRItem) hasPublishWorkAt(head string) bool {
-	for _, drafts := range [][]store.Draft{item.PendingDrafts, item.publishingDrafts} {
+	for _, drafts := range [][]store.DraftSummary{item.PendingDrafts, item.publishingDrafts} {
 		for _, draft := range drafts {
 			if strings.EqualFold(draft.HeadSHA, head) {
 				return true
@@ -283,7 +285,11 @@ type Model struct {
 	status         api.Status
 	jobs           []store.Job
 	pulls          []store.Pull
-	drafts         []store.Draft
+	drafts         []store.DraftSummary
+	fullDrafts     map[string]store.Draft
+	fullDraftKeys  map[string]string
+	fullDraftErr   map[string]error
+	fullDraftLoad  map[string]bool
 	configSnap     api.ConfigSnapshot
 	configReady    bool
 	configRepair   bool
@@ -423,7 +429,7 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 	m.mu.Unlock()
 	var jobs []store.Job
 	var pulls []store.Pull
-	var drafts []store.Draft
+	var drafts []store.DraftSummary
 	var cfgSnap api.ConfigSnapshot
 	var metrics api.Metrics
 	var effSnap api.EffectiveConfig
@@ -470,7 +476,7 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 	}
 	m.mu.Unlock()
 
-	openDrafts := map[string]store.Draft{}
+	openDrafts := map[string]store.DraftSummary{}
 	publishing := m.publishingDraftIDs(jobs, drafts)
 	for _, draft := range drafts {
 		if actionableDraft(draft, publishing) {
@@ -513,7 +519,7 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 			}
 			if (!seen || old.Status != job.Status) && job.DraftID != "" {
 				if draft, ok := openDrafts[job.DraftID]; ok && !notified[draftKey] {
-					events = append(events, EventDraftReady{Repo: job.Repo, Number: job.Number, DraftID: job.DraftID, Findings: countPostable(draft.Findings), JobID: job.ID})
+					events = append(events, EventDraftReady{Repo: job.Repo, Number: job.Number, DraftID: job.DraftID, Findings: draft.PostableCount, JobID: job.ID})
 					markKeys = append(markKeys, draftKey)
 				} else if !ok && !notified[draftKey] && !notified[postedKey] {
 					postedCandidates = append(postedCandidates, postedCandidate{job: job, key: postedKey})
@@ -559,7 +565,7 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 		m.pulls = append([]store.Pull(nil), pulls...)
 	}
 	if draftsErr == nil {
-		m.drafts = append([]store.Draft(nil), drafts...)
+		m.drafts = append([]store.DraftSummary(nil), drafts...)
 	}
 	if draftNotificationsComplete || (jobsFresh && !jobNotificationsReady) {
 		m.draftNotificationJobs = make(map[int64]store.Job, len(jobs))
@@ -636,12 +642,12 @@ func (m *Model) setOffline(err error) {
 	}
 }
 
-func (m *Model) Snapshot() (api.Status, []store.Job, []store.Pull, []store.Draft, error, bool) {
+func (m *Model) Snapshot() (api.Status, []store.Job, []store.Pull, []store.DraftSummary, error, bool) {
 	status, jobs, pulls, drafts, err, online, _ := m.refreshSnapshot()
 	return status, jobs, pulls, drafts, err, online
 }
 
-func (m *Model) refreshSnapshot() (api.Status, []store.Job, []store.Pull, []store.Draft, error, bool, refreshState) {
+func (m *Model) refreshSnapshot() (api.Status, []store.Job, []store.Pull, []store.DraftSummary, error, bool, refreshState) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	refresh := m.refresh
@@ -650,10 +656,10 @@ func (m *Model) refreshSnapshot() (api.Status, []store.Job, []store.Pull, []stor
 	refresh.drafts = refresh.drafts.withConnectionError(m.lastErr)
 	refresh.metrics = refresh.metrics.withConnectionError(m.lastErr)
 	refresh.config.err = m.configLoadErrorLocked()
-	return m.status, append([]store.Job(nil), m.jobs...), append([]store.Pull(nil), m.pulls...), append([]store.Draft(nil), m.drafts...), m.lastErr, m.online, refresh
+	return m.status, append([]store.Job(nil), m.jobs...), append([]store.Pull(nil), m.pulls...), append([]store.DraftSummary(nil), m.drafts...), m.lastErr, m.online, refresh
 }
 
-func (m *Model) publishingDraftIDs(jobs []store.Job, drafts []store.Draft) map[string]bool {
+func (m *Model) publishingDraftIDs(jobs []store.Job, drafts []store.DraftSummary) map[string]bool {
 	ids := make(map[string]bool)
 	m.mu.Lock()
 	if m.posting != nil {
@@ -665,7 +671,7 @@ func (m *Model) publishingDraftIDs(jobs []store.Job, drafts []store.Draft) map[s
 		if draft.Posting {
 			ids[draft.ID] = true
 		}
-		if draft.PublishIntent != nil {
+		if draft.HasPublishIntent {
 			intents[draft.ID] = draft.CreatedAt
 		}
 	}
@@ -679,8 +685,82 @@ func (m *Model) publishingDraftIDs(jobs []store.Job, drafts []store.Draft) map[s
 	return ids
 }
 
-func actionableDraft(draft store.Draft, publishing map[string]bool) bool {
-	return !publishing[draft.ID] && (draft.Status == store.DraftOpen || draft.PublishIntent != nil)
+// fullDraftVersion is the cache-invalidation fingerprint of a summary: any
+// change in these fields means the full draft must be refetched.
+func fullDraftVersion(sum store.DraftSummary) string {
+	return strings.Join([]string{sum.Status, sum.HeadSHA, sum.PublishIntentID, sum.CreatedAt.String(),
+		strconv.FormatBool(sum.Posting), strconv.FormatBool(sum.HasPublishIntent), strconv.FormatInt(sum.PostedReviewID, 10)}, "|")
+}
+
+// cachedFullDraft returns the cached full draft when it matches the summary
+// version, and whether a fetch is in flight or failed.
+func (m *Model) cachedFullDraft(sum store.DraftSummary) (store.Draft, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.fullDrafts == nil {
+		return store.Draft{}, false, nil
+	}
+	version := fullDraftVersion(sum)
+	if m.fullDraftKeys[sum.ID] == version {
+		if draft, ok := m.fullDrafts[sum.ID]; ok {
+			return draft, true, nil
+		}
+	}
+	return store.Draft{}, false, m.fullDraftErr[sum.ID]
+}
+
+// requestFullDraft triggers an asynchronous fetch of the full draft unless
+// the cached copy already matches the summary version.
+func (m *Model) requestFullDraft(sum store.DraftSummary) {
+	version := fullDraftVersion(sum)
+	m.mu.Lock()
+	if m.fullDrafts == nil {
+		m.fullDrafts = map[string]store.Draft{}
+		m.fullDraftKeys = map[string]string{}
+		m.fullDraftErr = map[string]error{}
+		m.fullDraftLoad = map[string]bool{}
+	}
+	if m.fullDraftKeys[sum.ID] == version {
+		if _, ok := m.fullDrafts[sum.ID]; ok {
+			m.mu.Unlock()
+			return
+		}
+	}
+	if m.fullDraftLoad[sum.ID] {
+		m.mu.Unlock()
+		return
+	}
+	m.fullDraftLoad[sum.ID] = true
+	m.mu.Unlock()
+	m.Run(func(ctx context.Context) error {
+		draft, _, err := m.client.DraftPreview(ctx, sum.ID, nil)
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		delete(m.fullDraftLoad, sum.ID)
+		if err != nil {
+			m.fullDraftErr[sum.ID] = err
+			return err
+		}
+		m.fullDrafts[sum.ID] = draft
+		m.fullDraftKeys[sum.ID] = version
+		delete(m.fullDraftErr, sum.ID)
+		return nil
+	})
+}
+
+// fullDraftFor returns the full draft for a detail panel, triggering a fetch
+// on a cache miss; loaded is false while the fetch is in flight.
+func (m *Model) fullDraftFor(sum store.DraftSummary) (store.Draft, bool, error) {
+	draft, loaded, err := m.cachedFullDraft(sum)
+	if loaded || err != nil {
+		return draft, loaded, err
+	}
+	m.requestFullDraft(sum)
+	return store.Draft{}, false, nil
+}
+
+func actionableDraft(draft store.DraftSummary, publishing map[string]bool) bool {
+	return !publishing[draft.ID] && (draft.Status == store.DraftOpen || draft.HasPublishIntent)
 }
 
 func (m *Model) TrayState() State {
@@ -812,7 +892,7 @@ func (m *Model) Groups() []RepoGroup {
 			item.publishingDrafts = append(item.publishingDrafts, draft)
 			continue
 		}
-		if draft.Status == store.DraftPosted && draft.PublishIntent == nil {
+		if draft.Status == store.DraftPosted && !draft.HasPublishIntent {
 			if item := items[key(draft.Owner+"/"+draft.Repo, draft.Number)]; item != nil && item.HeadSHA != "" && strings.EqualFold(draft.HeadSHA, item.HeadSHA) {
 				item.ReviewedCurrentHead = true
 			}
@@ -822,10 +902,10 @@ func (m *Model) Groups() []RepoGroup {
 			continue
 		}
 		item := ensure(draft.Owner+"/"+draft.Repo, draft.Number)
-		if draft.PublishIntent != nil {
+		if draft.HasPublishIntent {
 			item.PendingDrafts = append(item.PendingDrafts, draft)
-		} else if !item.HasDraft || draft.CreatedAt.After(item.Draft.CreatedAt) {
-			item.Draft = draft
+		} else if !item.HasDraft || draft.CreatedAt.After(item.Summary.CreatedAt) {
+			item.Summary = draft
 			item.HasDraft = true
 		}
 		if item.Title == "" {
@@ -838,8 +918,8 @@ func (m *Model) Groups() []RepoGroup {
 	groups := map[string][]PRItem{}
 	const maxTrackedHistoryJobs = 3
 	for _, item := range items {
-		if item.HasDraft && item.hasPublishWorkAt(item.Draft.HeadSHA) {
-			item.Draft = store.Draft{}
+		if item.HasDraft && item.hasPublishWorkAt(item.Summary.HeadSHA) {
+			item.Summary = store.DraftSummary{}
 			item.HasDraft = false
 		}
 		sort.Slice(item.Jobs, func(i, j int) bool { return item.Jobs[i].ID > item.Jobs[j].ID })
@@ -992,6 +1072,24 @@ func (m *Model) draftDropList(draft store.Draft) []string {
 		return drops
 	}
 	return draft.RetryDrops
+}
+
+func (m *Model) summaryDropList(sum store.DraftSummary) []string {
+	if drops := m.DropList(sum.ID); drops != nil {
+		return drops
+	}
+	return sum.RetryDrops
+}
+
+// postableCountsSummary approximates kept/total without finding bodies: drop
+// ids only ever target postable findings, so every drop hides one.
+func (m *Model) postableCountsSummary(sum store.DraftSummary) (kept, total int) {
+	total = sum.PostableCount
+	kept = total - len(dropSet(m.summaryDropList(sum)))
+	if kept < 0 {
+		kept = 0
+	}
+	return kept, total
 }
 
 func (m *Model) IsExpanded(id string) bool {
@@ -1201,10 +1299,14 @@ func (m *Model) recentPublishFeedback(repo string, number int) (string, runner.P
 	return m.postFeedbackDraft, m.publishFeedbackLocked(m.postFeedbackDraft, nil)
 }
 
-func (m *Model) publishFeedbackForDraft(draft store.Draft) runner.PostResult {
+func (m *Model) publishFeedbackForDraft(draft store.DraftSummary) runner.PostResult {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.publishFeedbackLocked(draft.ID, draft.Posted)
+	var posted *store.PostRecord
+	if draft.PostedReviewID != 0 || draft.PostedHTMLURL != "" {
+		posted = &store.PostRecord{ReviewID: draft.PostedReviewID, HTMLURL: draft.PostedHTMLURL}
+	}
+	return m.publishFeedbackLocked(draft.ID, posted)
 }
 
 func (m *Model) publishFeedbackLocked(draftID string, posted *store.PostRecord) runner.PostResult {

@@ -225,11 +225,11 @@ func TestPublishingDraftHidesNewerSameHeadDraft(t *testing.T) {
 func TestOldDraftCannotRerunWhileCurrentHeadHasPublishWork(t *testing.T) {
 	old, current := draft("old"), draft("current")
 	old.HeadSHA, current.HeadSHA = "aaa", "bbb"
-	item := PRItem{HeadSHA: current.HeadSHA, HasDraft: true, Draft: old, PendingDrafts: []store.Draft{current}}
+	item := PRItem{HeadSHA: current.HeadSHA, HasDraft: true, Summary: store.SummarizeDraft(old, false), PendingDrafts: []store.DraftSummary{store.SummarizeDraft(current, false)}}
 	if item.canRerunDraft() {
 		t.Fatal("old draft can rerun a head pending reconciliation")
 	}
-	item.PendingDrafts, item.publishingDrafts = nil, []store.Draft{current}
+	item.PendingDrafts, item.publishingDrafts = nil, []store.DraftSummary{store.SummarizeDraft(current, true)}
 	if item.canRerunDraft() {
 		t.Fatal("old draft can rerun a head with an active publish")
 	}
@@ -237,7 +237,7 @@ func TestOldDraftCannotRerunWhileCurrentHeadHasPublishWork(t *testing.T) {
 	if !item.canRerunDraft() {
 		t.Fatal("old draft cannot rerun after publication completes")
 	}
-	item.Draft = current
+	item.Summary = store.SummarizeDraft(current, false)
 	if !item.canRerunDraft() {
 		t.Fatal("current draft lost its existing rerun action")
 	}
@@ -260,7 +260,7 @@ func TestPublishErrorKeepsReceiptAndWarningsForThePR(t *testing.T) {
 		if err := m.ConfirmPublish(ctx, m.publishState()); !errors.Is(err, wantErr) || !errors.Is(m.ActionError(), wantErr) {
 			t.Fatalf("publish error: %v (action error %v)", err, m.ActionError())
 		}
-		got := m.publishFeedbackForDraft(d)
+		got := m.publishFeedbackForDraft(store.SummarizeDraft(d, false))
 		if got.ReviewID != receipt.ReviewID || got.HTMLURL != receipt.HTMLURL || len(got.Warnings) != 1 || got.Warnings[0] != receipt.Warnings[0] {
 			t.Fatalf("missing receipt on reconcile=%v: %#v", reconcile, got)
 		}
@@ -277,7 +277,7 @@ func TestPublishErrorKeepsReceiptAndWarningsForThePR(t *testing.T) {
 			t.Fatal(err)
 		}
 		m.CancelPublish()
-		if got := m.publishFeedbackForDraft(d); got.ReviewID != receipt.ReviewID || got.HTMLURL != receipt.HTMLURL {
+		if got := m.publishFeedbackForDraft(store.SummarizeDraft(d, false)); got.ReviewID != receipt.ReviewID || got.HTMLURL != receipt.HTMLURL {
 			t.Fatalf("reopening preview dropped the receipt: %#v", got)
 		}
 	}
@@ -336,7 +336,7 @@ func TestPendingDraftFeedbackDoesNotMixReceiptsAndWarnings(t *testing.T) {
 			if got.ReviewID != 0 || got.HTMLURL != "" || len(got.Warnings) != 1 {
 				t.Fatalf("receipt from another draft mixed with warning: %#v", got)
 			}
-		} else if d.Posted == nil || got.ReviewID != d.Posted.ReviewID || got.HTMLURL != d.Posted.HTMLURL || len(got.Warnings) != 0 {
+		} else if d.PostedReviewID == 0 || got.ReviewID != d.PostedReviewID || got.HTMLURL != d.PostedHTMLURL || len(got.Warnings) != 0 {
 			t.Fatalf("incorrect feedback for draft %s: %#v", d.ID, got)
 		}
 	}
