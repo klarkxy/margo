@@ -197,7 +197,9 @@ func (s *Service) probeRepoAccess(ctx context.Context, repos []store.RepoConfig,
 					s.repoAccess = make(map[string]gh.RepoAccess)
 				}
 				s.repoAccess[key] = status
-				delete(s.vanishedPrivate, key)
+				if status.Blocked || status.ReadPulls == gh.AccessAvailable || status.WriteReview == gh.AccessAvailable || status.KnownPublic || status.RenamedTo != "" {
+					delete(s.vanishedPrivate, key)
+				}
 				if previous.Blocked && !status.Blocked {
 					ownerKey := strings.ToLower(owner)
 					if discovered, ok := s.discovered[ownerKey]; ok && !slices.ContainsFunc(discovered, func(repo gh.Repo) bool {

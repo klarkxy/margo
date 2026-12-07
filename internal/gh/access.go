@@ -31,6 +31,7 @@ type RepoAccess struct {
 	Blocked     bool        `json:"blocked"`
 
 	PublicPullAccess bool   `json:"-"`
+	KnownPublic      bool   `json:"-"`
 	RenamedTo        string `json:"-"`
 }
 
@@ -164,6 +165,7 @@ func (a *AccessCheck) Repo(ctx context.Context, owner, repo string, now time.Tim
 		}
 	}
 	// COMMENT reviews don't require collaboration on a public repository.
+	status.KnownPublic = knownPublic
 	status.Blocked = !knownPublic && (status.WriteReview == AccessPending || status.WriteReview == AccessNoAccess)
 	return status
 }

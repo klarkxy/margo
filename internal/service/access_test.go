@@ -238,7 +238,10 @@ func TestOwnerDiscoveryChecksVanishedPrivateRepoBeforeReconciliation(t *testing.
 		case "/users/o/repos", "/user/repos", "/user/repository_invitations":
 			fmt.Fprint(w, `[]`)
 		case "/graphql":
-			probes.Add(1)
+			if probes.Add(1) == 1 {
+				http.NotFound(w, r)
+				return
+			}
 			fmt.Fprint(w, `{"data":{"viewer":{"login":"reviewer"},"repository":null},"errors":[{"type":"NOT_FOUND","path":["repository"]}]}`)
 		default:
 			t.Errorf("unexpected request: %s", r.URL.Path)
@@ -260,12 +263,28 @@ func TestOwnerDiscoveryChecksVanishedPrivateRepoBeforeReconciliation(t *testing.
 	if err := f.db.SaveDraft(&draft); err != nil {
 		t.Fatal(err)
 	}
+	jobID, err := f.db.EnqueueJob(store.JobKindWatch, "o/private", 1, "a", "")
+	if err != nil {
+		t.Fatal(err)
+	}
 	f.poll(t)
 	status := s.RepoAccess()
 	private, privateErr := f.db.GetPull("o/private", 1)
-	public, publicErr := f.db.GetPull("o/public", 1)
 	saved, draftErr := f.db.LoadDraft(draft.ID)
-	if probes.Load() != 1 || len(status) != 1 || status[0].WriteReview != gh.AccessNoAccess || !status[0].Blocked ||
+	job, jobErr := f.db.GetJob(jobID)
+	if probes.Load() != 1 || len(status) != 1 || status[0].WriteReview != gh.AccessUndetermined || status[0].Blocked ||
+		private.State != "open" || saved.Status != store.DraftOpen || job.Status != store.JobStatusQueued ||
+		privateErr != nil || draftErr != nil || jobErr != nil {
+		t.Fatalf("undetermined probe changed tracked work: access=%+v pull=%s draft=%s job=%s errors=%v/%v/%v",
+			status, private.State, saved.Status, job.Status, privateErr, draftErr, jobErr)
+	}
+	f.advance(blockedAccessInterval)
+	f.poll(t)
+	status = s.RepoAccess()
+	private, privateErr = f.db.GetPull("o/private", 1)
+	public, publicErr := f.db.GetPull("o/public", 1)
+	saved, draftErr = f.db.LoadDraft(draft.ID)
+	if probes.Load() != 2 || len(status) != 1 || status[0].WriteReview != gh.AccessNoAccess || !status[0].Blocked || s.vanishedPrivate["o/private"] ||
 		private.State != "open" || public.State != "closed" || saved.Status != store.DraftOpen ||
 		privateErr != nil || publicErr != nil || draftErr != nil {
 		t.Fatalf("unexpected reconciliation: probes=%d access=%+v private=%s public=%s draft=%s errors=%v/%v/%v",
