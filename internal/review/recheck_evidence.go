@@ -14,8 +14,8 @@ import (
 )
 
 type rebuttalEvidence struct {
-	Path string `json:"path"`
-	Line int    `json:"line"`
+	Path string  `json:"path"`
+	Line float64 `json:"line"`
 }
 
 func hasRebuttalReply(replies []source.ThreadReply) bool {
@@ -67,7 +67,7 @@ func (r *recheckFileReader) Call(ctx context.Context, raw json.RawMessage) (stri
 }
 
 func (e rebuttalEvidence) wasRead(reads []recheckRead) bool {
-	if e.Path == "" || strings.ContainsAny(e.Path, "\r\n") || e.Line < 1 {
+	if e.Path == "" || strings.ContainsAny(e.Path, "\r\n") || e.Line < 1 || float64(int(e.Line)) != e.Line {
 		return false
 	}
 	for _, read := range reads {
@@ -80,7 +80,7 @@ func (e rebuttalEvidence) wasRead(reads []recheckRead) bool {
 
 func (e rebuttalEvidence) inReadOutput(content string) bool {
 	header := e.Path + " (lines "
-	numbered := fmt.Sprintf("%5d  ", e.Line)
+	numbered := fmt.Sprintf("%5d  ", int(e.Line))
 	for line := range strings.Lines(content) {
 		if header != "" {
 			if strings.HasPrefix(line, "[adjusted:") {
