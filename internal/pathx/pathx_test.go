@@ -36,7 +36,7 @@ func TestEvalLinksResolvesJunction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.EqualFold(filepath.Clean(resolved), filepath.Clean(outside)) {
+	if !samePath(t, resolved, outside) {
 		t.Fatalf("EvalLinks(junction) = %q, want %q", resolved, outside)
 	}
 }
@@ -59,7 +59,7 @@ func TestEvalLinksResolvesNestedJunction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.EqualFold(filepath.Clean(resolved), filepath.Clean(target)) {
+	if !samePath(t, resolved, target) {
 		t.Fatalf("EvalLinks(nested junction) = %q, want %q", resolved, target)
 	}
 }
@@ -88,7 +88,7 @@ func TestEvalLinksPlainPathUnchanged(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if filepath.Clean(resolved) != filepath.Clean(root) {
+	if !samePath(t, resolved, root) {
 		t.Fatalf("EvalLinks(plain) = %q, want %q", resolved, root)
 	}
 }
@@ -97,4 +97,19 @@ func TestEvalLinksMissingPathErrors(t *testing.T) {
 	if _, err := EvalLinks(filepath.Join(t.TempDir(), "does-not-exist")); err == nil {
 		t.Fatal("expected error for missing path")
 	}
+}
+
+// samePath compares two paths by file identity, so 8.3 short names (as in
+// CI temp dirs) and their long forms count as the same directory.
+func samePath(t *testing.T, a, b string) bool {
+	t.Helper()
+	ai, err := os.Stat(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bi, err := os.Stat(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return os.SameFile(ai, bi)
 }
