@@ -19,6 +19,7 @@ import (
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/source"
+	"github.com/klarkxy/margo/internal/tools"
 )
 
 type sequenceStreamer struct {
@@ -839,6 +840,187 @@ func TestRecheckRunsWhenDiffHasNoGroups(t *testing.T) {
 	}
 	if len(result.Failures) != 0 {
 		t.Fatalf("failures %#v", result.Failures)
+	}
+}
+
+func TestRecheckRebuttedRequiresReplyAndVerifiedEvidence(t *testing.T) {
+	dir := t.TempDir()
+	cmd := exec.Command("git", "init")
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init: %s", out)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "caller.go"), []byte(strings.Repeat("\n", 11)+"if ok {\n\tcall()\n}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reply := []source.ThreadReply{{Author: "alice", Body: "The caller guards this with ok."}}
+	input := &source.ReviewInput{
+		Mode: source.ModeWorktree, RepoDir: dir, MainDir: dir, Base: "base", Diff: &diff.Set{},
+		Prior: []source.PriorFinding{
+			{Finding: findingForTest("verified"), Replies: reply},
+			{Finding: findingForTest("unsupported"), Replies: reply},
+			{Finding: findingForTest("no-reply")},
+			{Finding: findingForTest("no-note"), Replies: reply},
+			{Finding: findingForTest("blank-reply"), Replies: []source.ThreadReply{{Author: "alice", Body: " "}}},
+			{Finding: findingForTest("no-evidence"), Replies: reply},
+			{Finding: findingForTest("unread-line"), Replies: reply},
+			{Finding: findingForTest("failed-read"), Replies: reply},
+			{Finding: findingForTest("longer-line"), Replies: reply},
+		},
+	}
+	final := terminalEvents("submit_rechecks", `{"rechecks":[
+			{"id":"verified","status":"rebutted","note":"The caller already checks the precondition.","evidence":{"path":"./caller.go","line":12.0}},
+			{"id":"unsupported","status":"open","note":"A second caller skips the guard at entry.go:42."},
+			{"id":"no-reply","status":"rebutted","note":"Guarded.","evidence":{"path":"caller.go","line":12}},
+			{"id":"blank-reply","status":"rebutted","note":"Guarded.","evidence":{"path":"caller.go","line":12}},
+			{"id":"unread-line","status":"rebutted","note":"Guarded.","evidence":{"path":"caller.go","line":13}},
+			{"id":"failed-read","status":"rebutted","note":"Guarded.","evidence":{"path":"missing.go","line":12}},
+			{"id":"longer-line","status":"rebutted","note":"Unlike caller.go:120, this branch is guarded.","evidence":{"path":"caller.go","line":12}}
+		]}`)
+	read := func(id, args string) []llm.Event {
+		return []llm.Event{
+			{Kind: llm.EventToolCallStart, ToolCall: &llm.ToolCallDelta{ID: id, Name: "read_file"}},
+			{Kind: llm.EventToolCallArgsDelta, ToolCall: &llm.ToolCallDelta{Args: args}},
+			{Kind: llm.EventToolCallEnd, ToolCall: &llm.ToolCallDelta{}},
+			{Kind: llm.EventDone, StopReason: "tool_use"},
+		}
+	}
+	streamer := &sequenceStreamer{responses: [][]llm.Event{
+		read("ok", `{"path":"./caller.go","start_line":12,"end_line":12}`),
+		read("fail", `{"path":"missing.go","start_line":12,"end_line":12}`),
+		terminalEvents("submit_rechecks", `{"rechecks":[{"id":"no-note","status":"rebutted","note":" ","evidence":{"path":"caller.go","line":12}}]}`),
+		terminalEvents("submit_rechecks", `{"rechecks":[{"id":"no-evidence","status":"rebutted","note":"Acknowledged as intentional."}]}`),
+		final,
+	}}
+	result, err := Run(context.Background(), Options{Input: input, Client: streamer, Model: "fake", Plan: "groups"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		finding.RecheckRebutted, finding.RecheckOpen, finding.RecheckUnclear, finding.RecheckUnclear,
+		finding.RecheckUnclear, finding.RecheckUnclear, finding.RecheckUnclear, finding.RecheckUnclear,
+		finding.RecheckRebutted,
+	}
+	if len(result.Rechecks) != len(want) || len(result.Failures) != 0 {
+		t.Fatalf("rechecks %#v, failures %#v", result.Rechecks, result.Failures)
+	}
+	if len(result.Agents) != 1 || result.Agents[0].Stats.FormatRetries != 2 {
+		t.Fatalf("expected retries for missing note and missing evidence: %#v", result.Agents)
+	}
+	for i, status := range want {
+		got := result.Rechecks[i]
+		if got.ID != input.Prior[i].Finding.ID || got.Status != status || got.Severity != finding.SeverityHigh {
+			t.Errorf("recheck %d: got %#v, want status %q", i, got, status)
+		}
+	}
+	if note := result.Rechecks[0].Note; !strings.Contains(note, "caller.go:12") {
+		t.Fatalf("missing evidence in note %q", note)
+	}
+	if note := result.Rechecks[8].Note; !strings.HasSuffix(note, " (caller.go:12)") {
+		t.Fatalf("longer line number suppressed the verified citation in %q", note)
+	}
+	withoutRead, err := Run(context.Background(), Options{Input: input, Client: &sequenceStreamer{responses: [][]llm.Event{final}}, Model: "fake", Plan: "groups"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(withoutRead.Rechecks) != len(want) || withoutRead.Rechecks[0].Status != finding.RecheckUnclear {
+		t.Fatalf("rebutted without reading evidence: %#v", withoutRead.Rechecks)
+	}
+}
+
+func TestRecheckPreservesValidItemsAfterRebuttalRetries(t *testing.T) {
+	final := terminalEvents("submit_rechecks", `{"rechecks":[
+		{"id":"bad","status":"rebutted","note":"Missing evidence."},
+		{"id":"fixed","status":"resolved","note":"Guard added."}
+	]}`)
+	input := &source.ReviewInput{Prior: []source.PriorFinding{
+		{Finding: findingForTest("bad"), Replies: []source.ThreadReply{{Body: "Already guarded."}}},
+		{Finding: findingForTest("fixed")},
+	}}
+	client := &sequenceStreamer{responses: [][]llm.Event{final, final, final}}
+	result := runRecheck(context.Background(), Options{Input: input, Client: client, Model: "fake"}, CommonPrompts{}, nil, &Artifacts{}, func(string, llm.Usage) {}, nil, func(string) {})
+	if result.failure != nil || result.report.Stats.FormatRetries != 2 || len(result.rechecks) != 2 {
+		t.Fatalf("expected a successful batch after two retries: %#v", result)
+	}
+	if bad, fixed := result.rechecks[0], result.rechecks[1]; bad.Status != finding.RecheckUnclear || bad.Note != "" || fixed.Status != finding.RecheckResolved || fixed.Note != "Guard added." {
+		t.Fatalf("expected only the malformed rebuttal to be downgraded: %#v", result.rechecks)
+	}
+}
+
+func TestContainsRebuttalCitationRequiresPathBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		note string
+		want bool
+	}{
+		{note: "Guarded at data.go:12."},
+		{note: "Guarded at src/a.go:12."},
+		{note: "Guarded at src\\a.go:12."},
+		{note: "Guarded at 護a.go:12."},
+		{note: "a.go:12 is guarded.", want: true},
+		{note: "See data.go:12 vs. `a.go:12`.", want: true},
+	} {
+		if got := containsRebuttalCitation(tc.note, "a.go:12"); got != tc.want {
+			t.Errorf("note %q: found citation = %t, want %t", tc.note, got, tc.want)
+		}
+	}
+}
+
+func TestValidateRebuttalsBoundsEvidenceLine(t *testing.T) {
+	for _, tc := range []struct {
+		line string
+		ok   bool
+	}{
+		{line: "1000000000", ok: true},
+		{line: "1000000001"},
+		{line: "9223372036854775808.0"},
+	} {
+		err := validateRebuttals(json.RawMessage(fmt.Sprintf(`{"rechecks":[{"id":"f1","status":"rebutted","note":"Guarded.","evidence":{"path":"caller.go","line":%s}}]}`, tc.line)))
+		if (err == nil) != tc.ok {
+			t.Errorf("line %s: error %v, want valid = %t", tc.line, err, tc.ok)
+		}
+	}
+}
+
+func TestRecheckAcceptsReadDeduplicatedAgainstSurvey(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "caller.go"), []byte("if ok { // "+strings.Repeat("guard", 100)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	toolset := tools.All(tools.Env{RepoDir: dir, Worktree: true})
+	args := json.RawMessage(fmt.Sprintf(`{"path":%q,"start_line":1,"end_line":1}`, filepath.Join(dir, "caller.go")))
+	surveyOutput, err := toolset[0].Call(ctx, args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	history := []llm.Message{
+		{Role: "assistant", Parts: []llm.Part{{Kind: llm.PartToolUse, ToolUse: &llm.ToolUse{ID: "survey", Name: "read_file", Args: args}}}},
+		{Role: "user", Parts: []llm.Part{{Kind: llm.PartToolResult, ToolResult: &llm.ToolResult{ToolUseID: "survey", Content: surveyOutput}}}},
+	}
+	client := &routeStreamer{handler: func(req llm.Request) []llm.Event {
+		part := req.Messages[len(req.Messages)-1].Parts[0]
+		if part.Kind != llm.PartToolResult {
+			return []llm.Event{
+				{Kind: llm.EventToolCallStart, ToolCall: &llm.ToolCallDelta{ID: "recheck", Name: "read_file"}},
+				{Kind: llm.EventToolCallArgsDelta, ToolCall: &llm.ToolCallDelta{Args: string(args)}},
+				{Kind: llm.EventToolCallEnd, ToolCall: &llm.ToolCallDelta{}},
+				{Kind: llm.EventDone, StopReason: "tool_use"},
+			}
+		}
+		if !strings.HasPrefix(part.ToolResult.Content, "[Unchanged in context:") {
+			t.Errorf("expected deduplicated read, got %q", part.ToolResult.Content)
+		}
+		return terminalEvents("submit_rechecks", `{"rechecks":[{"id":"f1","status":"rebutted","note":"The caller is guarded at caller.go:1.","evidence":{"path":"caller.go","line":1}}]}`)
+	}}
+	input := &source.ReviewInput{Prior: []source.PriorFinding{{
+		Finding: findingForTest("f1"), Replies: []source.ThreadReply{{Body: "The caller already checks ok."}},
+	}}}
+	result := runRecheck(ctx, Options{Input: input, Client: client, Model: "fake"}, CommonPrompts{}, toolset, &Artifacts{}, func(string, llm.Usage) {}, history, func(string) {})
+	if len(result.rechecks) != 1 || result.rechecks[0].Status != finding.RecheckRebutted {
+		t.Fatalf("deduplicated read rejected: %#v; failure: %#v", result.rechecks, result.failure)
+	}
+	if note := result.rechecks[0].Note; strings.Count(note, "caller.go:1") != 1 {
+		t.Fatalf("duplicated citation in note %q", note)
 	}
 }
 

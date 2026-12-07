@@ -144,7 +144,7 @@ func ReviewPR(ctx context.Context, d Deps, req PRRequest) (PRResult, error) {
 	var priorRows []store.PRFinding
 	for _, row := range rows {
 		switch row.Status {
-		case store.PRFindingOpen, store.PRFindingUnclear, store.PRFindingDismissed:
+		case store.PRFindingOpen, store.PRFindingUnclear, store.PRFindingDismissed, store.PRFindingRebutted:
 			known = append(known, row.Finding)
 		}
 		if row.Status == store.PRFindingOpen || row.Status == store.PRFindingUnclear {

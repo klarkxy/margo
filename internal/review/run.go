@@ -6,8 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/klarkxy/margo/internal/agent"
 	"github.com/klarkxy/margo/internal/diff"
@@ -350,22 +353,21 @@ type recheckOutcome struct {
 	report   AgentReport
 }
 
-func decodeRechecks(raw json.RawMessage) []struct {
-	ID     string `json:"id"`
-	Status string `json:"status"`
-	Note   string `json:"note"`
-} {
+type recheckResponse struct {
+	ID       string           `json:"id"`
+	Status   string           `json:"status"`
+	Note     string           `json:"note"`
+	Evidence rebuttalEvidence `json:"evidence"`
+}
+
+func decodeRechecks(raw json.RawMessage) ([]recheckResponse, error) {
 	var payload struct {
-		Rechecks []struct {
-			ID     string `json:"id"`
-			Status string `json:"status"`
-			Note   string `json:"note"`
-		} `json:"rechecks"`
+		Rechecks []recheckResponse `json:"rechecks"`
 	}
 	if err := json.Unmarshal(raw, &payload); err != nil {
-		return nil
+		return nil, err
 	}
-	return payload.Rechecks
+	return payload.Rechecks, nil
 }
 
 func effectivePool(opts Options) *WorkerPool {
@@ -418,7 +420,8 @@ func runRecheck(ctx context.Context, opts Options, common CommonPrompts, toolset
 		return out
 	}
 	defer release()
-	cfg := agent.RunConfig{Model: opts.Model, Effort: opts.Effort, SessionID: reviewSessionID(common), System: common.System, Tools: toolset, Finish: jsonFinish(rechecksSchema(), logger), MaxTurns: 60, ContextWindow: opts.ContextWindow, IdleTimeout: opts.IdleTimeout, Logger: logger, History: history}
+	toolset, fileReader := trackRecheckReads(toolset)
+	cfg := agent.RunConfig{Model: opts.Model, Effort: opts.Effort, SessionID: reviewSessionID(common), System: common.System, Tools: toolset, Finish: jsonFinish(rechecksSchema(), logger), RetryFinish: validateRebuttals, MaxTurns: 60, ContextWindow: opts.ContextWindow, IdleTimeout: opts.IdleTimeout, Logger: logger, History: history}
 	initial := initialParts(common, RecheckTask(prior, opts.Language))
 	if history != nil {
 		initial = []llm.Part{{Kind: llm.PartText, Text: RecheckTask(prior, opts.Language)}}
@@ -430,19 +433,35 @@ func runRecheck(ctx context.Context, opts Options, common CommonPrompts, toolset
 		finish(err)
 		return out
 	}
-	byID := map[string]finding.Recheck{}
-	for _, raw := range decodeRechecks(res.Raw) {
-		status := raw.Status
-		if status != finding.RecheckResolved && status != finding.RecheckOpen && status != finding.RecheckUnclear {
-			status = finding.RecheckUnclear
-		}
-		byID[raw.ID] = finding.Recheck{ID: raw.ID, Status: status, Note: raw.Note}
+	byID := map[string]recheckResponse{}
+	rechecks, err := decodeRechecks(res.Raw)
+	if err != nil {
+		finish(err)
+		return out
+	}
+	for _, raw := range rechecks {
+		byID[raw.ID] = raw
 	}
 	for _, item := range prior {
 		f := item.Finding
-		recheck, ok := byID[f.ID]
-		if !ok {
-			recheck = finding.Recheck{ID: f.ID, Status: finding.RecheckUnclear}
+		raw := byID[f.ID]
+		recheck := finding.Recheck{ID: f.ID, Status: raw.Status, Note: raw.Note}
+		switch recheck.Status {
+		case finding.RecheckResolved, finding.RecheckOpen, finding.RecheckUnclear:
+		case finding.RecheckRebutted:
+			evidencePath := raw.Evidence.readPath(fileReader.reads)
+			if !hasRebuttalReply(item.Replies) || strings.TrimSpace(raw.Note) == "" || evidencePath == "" {
+				recheck.Status = finding.RecheckUnclear
+				recheck.Note = ""
+			} else {
+				recheck.Note = strings.TrimSpace(raw.Note)
+				cite := fmt.Sprintf("%s:%d", evidencePath, int(raw.Evidence.Line))
+				if !containsRebuttalCitation(recheck.Note, cite) {
+					recheck.Note += " (" + cite + ")"
+				}
+			}
+		default:
+			recheck.Status = finding.RecheckUnclear
 		}
 		recheck.Kind = f.Kind
 		recheck.Severity = f.Severity
@@ -454,6 +473,21 @@ func runRecheck(ctx context.Context, opts Options, common CommonPrompts, toolset
 	}
 	out.report = report
 	return out
+}
+
+func containsRebuttalCitation(note, cite string) bool {
+	for {
+		before, after, ok := strings.Cut(note, cite)
+		if !ok {
+			return false
+		}
+		prev, _ := utf8.DecodeLastRuneInString(before)
+		pathPrefix := unicode.IsLetter(prev) || unicode.IsNumber(prev) || unicode.IsMark(prev) || strings.ContainsRune("./\\_-", prev)
+		if !pathPrefix && (len(after) == 0 || after[0] < '0' || after[0] > '9') {
+			return true
+		}
+		note = after
+	}
 }
 
 func initialParts(common CommonPrompts, task string) []llm.Part {
@@ -525,6 +559,22 @@ func jsonFinish(schema json.RawMessage, logger agent.Logger) func(string) (json.
 		}
 		return raw, nil
 	}
+}
+
+func validateRebuttals(raw json.RawMessage) error {
+	rechecks, err := decodeRechecks(raw)
+	if err != nil {
+		return err
+	}
+	for _, item := range rechecks {
+		if item.Status != finding.RecheckRebutted {
+			continue
+		}
+		if strings.TrimSpace(item.Note) == "" || item.Evidence.normalizedPath() == "" || !item.Evidence.validLine() {
+			return fmt.Errorf("rebutted recheck %q requires a non-empty note and evidence with a repository-relative path and a valid line number", item.ID)
+		}
+	}
+	return nil
 }
 
 // The planner picks the number of directions. One direction is a valid plan;

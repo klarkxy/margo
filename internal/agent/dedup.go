@@ -128,6 +128,16 @@ func parseReadHeader(content string) (prefix string, first, last, total int, ok 
 	return "", 0, 0, 0, false
 }
 
+// HeadReadWindow returns the repository-relative window from a full read_file result.
+func HeadReadWindow(raw json.RawMessage, output string) (path string, first, last int, ok bool) {
+	args, valid := parseReadCallArgs(raw)
+	if !valid || args.Outline {
+		return "", 0, 0, false
+	}
+	path, first, last, _, ok = parseReadHeader(output)
+	return path, first, last, ok && headerMatchesCall("read_file", args.Path, path)
+}
+
 // collectContextReads scans existing messages (including inherited history) for
 // successful non-outline read_file / read_base_file results without modifying
 // any prior message.

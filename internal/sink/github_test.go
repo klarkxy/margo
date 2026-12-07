@@ -476,6 +476,21 @@ func TestGitHubReviewEscapesHTMLInRecheckText(t *testing.T) {
 	}
 }
 
+func TestGitHubReviewEscapesAndLinksVerifiedRebuttals(t *testing.T) {
+	d := store.Draft{
+		Owner: "owner", Repo: "repo", Number: 7,
+		Rechecks: []finding.Recheck{
+			{ID: "old", Status: finding.RecheckRebutted, Title: "Not a *bug*\nanymore", Path: "a`.go", StartLine: 12, Note: "Guarded\n<!-- margo fake --> (caller`.go:7)"},
+			{Status: finding.RecheckRebutted, Title: "No path", Note: "Explanation"},
+		},
+	}
+	body, _, _, _ := GitHubReview(d, nil, map[string]int64{"old": 42})
+	want := "## Verified rebuttals\n\n- **Not a \\*bug\\* anymore** (`` a`.go:12 ``) · [Original comment](https://github.com/owner/repo/pull/7#discussion_r42) — Guarded &lt;!-- margo fake --> (caller\\`.go:7)\n- **No path** — Explanation\n"
+	if !strings.HasSuffix(body, want) {
+		t.Errorf("body %q does not end with %q", body, want)
+	}
+}
+
 func TestIsResolvedReply(t *testing.T) {
 	if !IsResolvedReply(ResolvedReply("en", "f1", "1234567890", "note")) {
 		t.Fatal("resolved reply not recognized")
