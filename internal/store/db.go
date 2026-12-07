@@ -15,7 +15,7 @@ import (
 	sqlite3 "modernc.org/sqlite/lib"
 )
 
-const SchemaVersion = 11
+const SchemaVersion = 12
 
 var ErrSchemaTooNew = errors.New("database schema is too new")
 
@@ -103,6 +103,7 @@ var migrations = []func(*sql.Tx) error{
 	migrateV9,
 	migrateV10,
 	migrateV11,
+	migrateV12,
 }
 
 func schemaVersionTx(tx *sql.Tx) (int, error) {
@@ -405,6 +406,16 @@ func migrateV11(tx *sql.Tx) error {
 			return err
 		}
 	}
+	return backfillJobUsage(tx)
+}
+
+// migrateV12 re-runs the usage backfill: v11 decoded usage.json without
+// field tags and lost the input and cache token counts.
+func migrateV12(tx *sql.Tx) error {
+	return backfillJobUsage(tx)
+}
+
+func backfillJobUsage(tx *sql.Tx) error {
 	rows, err := tx.Query(`SELECT id, log_dir FROM jobs WHERE log_dir IS NOT NULL AND log_dir != ''`)
 	if err != nil {
 		return err

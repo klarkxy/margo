@@ -10,11 +10,11 @@ import (
 // JobUsage is the durable per-job token usage mirror of the usage.json
 // report, stored on the jobs row so metrics never read log files.
 type JobUsage struct {
-	UncachedInput int
-	CacheRead     int
-	CacheWrite    int
-	Output        int
-	Reasoning     int
+	UncachedInput int `json:"uncached_input"`
+	CacheRead     int `json:"cache_read"`
+	CacheWrite    int `json:"cache_write"`
+	Output        int `json:"output"`
+	Reasoning     int `json:"reasoning"`
 }
 
 func (u JobUsage) Total() int {
