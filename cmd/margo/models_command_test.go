@@ -2,7 +2,10 @@ package main
 
 import (
 	"context"
+	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
@@ -16,14 +19,19 @@ func isolateModelsTest(t *testing.T) {
 	t.Helper()
 	restoreConfig := store.SetConfigDirForTest(t.TempDir())
 	t.Cleanup(restoreConfig)
-	if err := store.SaveConfig(store.DefaultConfig()); err != nil {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("models --set unexpectedly requested %s %s", r.Method, r.URL.Path)
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(server.Close)
+	cfg := store.DefaultConfig()
+	cfg.Providers = []store.ProviderConfig{
+		{Name: "first", BaseURL: server.URL, Protocol: llm.ProtocolOpenAIResponses},
+		{Name: "second", BaseURL: server.URL, Protocol: llm.ProtocolOpenAIChat},
+	}
+	if err := store.SaveConfig(cfg); err != nil {
 		t.Fatal(err)
 	}
-	original := listToolModels
-	listToolModels = func(ctx context.Context, cfg store.Config) ([]llm.MagpieModel, error) {
-		return []llm.MagpieModel{{ID: "model-a", ToolCall: true, ContextWindow: 1000}, {ID: "model-b", ToolCall: true, ContextWindow: 2000}}, nil
-	}
-	t.Cleanup(func() { listToolModels = original })
 }
 
 func captureStdout(t *testing.T, fn func()) string {
@@ -53,7 +61,7 @@ func TestModelsSetSavesGlobalModel(t *testing.T) {
 	isolateModelsTest(t)
 	var code int
 	out := captureStdout(t, func() {
-		code = runModels([]string{"--set", "model-b"})
+		code = runModels([]string{"--set", "second/vendor/model-b"})
 	})
 	if code != 0 {
 		t.Fatalf("exit %d", code)
@@ -62,25 +70,31 @@ func TestModelsSetSavesGlobalModel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Model != "model-b" {
+	if cfg.Model != "second/vendor/model-b" {
 		t.Fatalf("model %q", cfg.Model)
 	}
-	if !strings.Contains(out, "default model saved: model-b") || !strings.Contains(out, "global default") {
+	if !strings.Contains(out, "default model saved: second/vendor/model-b") || !strings.Contains(out, "global default") {
 		t.Fatalf("output does not say what was saved and where: %q", out)
 	}
 }
 
 func TestModelsSetRejectsConcurrentConfigEdit(t *testing.T) {
 	isolateModelsTest(t)
-	listToolModels = func(_ context.Context, cfg store.Config) ([]llm.MagpieModel, error) {
-		cfg.Repos = append(cfg.Repos, store.RepoConfig{Name: "other/repo"})
-		if err := store.SaveConfig(cfg); err != nil {
-			return nil, err
-		}
-		return []llm.MagpieModel{{ID: "model-b", ToolCall: true}}, nil
+	original, revision, err := store.LoadConfigRevision()
+	if err != nil {
+		t.Fatal(err)
 	}
-	if code := runModels([]string{"--set", "model-b"}); code != 1 {
-		t.Fatalf("exit %d, want 1 for a stale revision", code)
+	edit := original
+	edit.Repos = append(edit.Repos, store.RepoConfig{Name: "other/repo"})
+	if err := store.SaveConfig(edit); err != nil {
+		t.Fatal(err)
+	}
+	target, err := resolveModelTarget(context.Background(), &original, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := saveModelSelection(original, revision, target, "model-b"); !errors.Is(err, store.ErrConfigConflict) {
+		t.Fatalf("saving with a stale revision: %v", err)
 	}
 	cfg, err := store.LoadConfig()
 	if err != nil || cfg.Model != "" || len(cfg.Repos) != 1 || cfg.Repos[0].Name != "other/repo" {
@@ -88,17 +102,34 @@ func TestModelsSetRejectsConcurrentConfigEdit(t *testing.T) {
 	}
 }
 
-func TestModelsSetRejectsUnknownModel(t *testing.T) {
+func TestModelsSetRejectsUnknownProviderOrEmptyModel(t *testing.T) {
 	isolateModelsTest(t)
-	if code := runModels([]string{"--set", "missing"}); code != 2 {
-		t.Fatalf("exit %d", code)
+	for _, selection := range []string{"missing/model", "second/", ""} {
+		if code := runModels([]string{"--set", selection}); code != 2 {
+			t.Fatalf("--set %q exit %d, want 2", selection, code)
+		}
 	}
 	cfg, err := store.LoadConfig()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if cfg.Model != "" {
-		t.Fatalf("unknown model was saved: %q", cfg.Model)
+		t.Fatalf("invalid selection was saved: %q", cfg.Model)
+	}
+}
+
+func TestListToolModelsQualifiesNamespacedIDs(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			t.Errorf("unexpected request path %q", r.URL.Path)
+		}
+		_, _ = io.WriteString(w, `{"data":[{"id":"vendor/model","tool_call":true},{"id":"simple","tool_call":true}]}`)
+	}))
+	defer server.Close()
+	cfg := store.Config{Providers: []store.ProviderConfig{{Name: "gateway", BaseURL: server.URL}}}
+	models, err := listToolModels(context.Background(), cfg)
+	if err != nil || len(models) != 2 || models[0].ID != "gateway/vendor/model" || models[1].ID != "simple" {
+		t.Fatalf("listToolModels = %#v, %v", models, err)
 	}
 }
 

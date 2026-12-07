@@ -2139,6 +2139,14 @@ func TestEnableAutoPostBlockedByIncompleteConfig(t *testing.T) {
 	}
 }
 
+func TestProviderTemplatesAreValid(t *testing.T) {
+	for _, provider := range providerTemplates {
+		if err := provider.Validate(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestSaveConfigNoDeadlockAndSync(t *testing.T) {
 	cfgInit := store.DefaultConfig()
 	cfgInit.Watch.Owners = []string{"klarkxy"}
@@ -2209,7 +2217,7 @@ func TestNormalizePRRefAndZeroTypingPresets(t *testing.T) {
 		t.Fatalf("unexpected strict scenario preset %#v", form)
 	}
 	form.applyScenario("fast")
-	if form.Model != "auto/grok-4.7" || form.EffortIdx != 1 || form.Concurrency != "2" || form.Timeout != "10m" {
+	if form.Model != "magpie/auto/grok-4.7" || form.EffortIdx != 1 || form.Concurrency != "2" || form.Timeout != "10m" {
 		t.Fatalf("unexpected fast scenario preset %#v", form)
 	}
 

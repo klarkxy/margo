@@ -163,6 +163,8 @@ margo models --set deepseek/deepseek-flash
 margo doctor [model]
 ```
 
+不带前缀的模型 ID 使用首个 provider。用 `provider/model-id` 显式指定 provider。若模型 ID 本身包含斜杠，也要加上 provider 名称，例如 `magpie/auto/grok-4.7`。`margo models --set` 保存选择时不会查询模型目录；可用 `margo doctor [model]` 检测连接和模型能力。
+
 ### GitHub Pull Request 审查
 
 ```sh

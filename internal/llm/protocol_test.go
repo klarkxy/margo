@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -91,6 +92,43 @@ func TestChooseProtocolClaudePrefersAnthropic(t *testing.T) {
 	}
 	if got := chooseProtocol("klarkxy/claude-sonnet-5-5", results); got != ProtocolAnthropic {
 		t.Fatalf("chooseProtocol = %q, want %q", got, ProtocolAnthropic)
+	}
+}
+
+func TestResolveModelProviderSelection(t *testing.T) {
+	providers := []Provider{{Name: "first"}, {Name: "second"}}
+	for _, tc := range []struct {
+		selection string
+		provider  string
+		model     string
+		errorText string
+	}{
+		{selection: "model", provider: "first", model: "model"},
+		{selection: "second", provider: "first", model: "second"},
+		{selection: "second/vendor/model", provider: "second", model: "vendor/model"},
+		{selection: "typo/model", errorText: `unknown model provider "typo"`},
+		{selection: "second/", errorText: "provider/model format"},
+		{selection: "/model", errorText: "provider/model format"},
+		{selection: "", errorText: "model ID must be nonempty"},
+	} {
+		t.Run(tc.selection, func(t *testing.T) {
+			provider, model, err := ResolveModel(tc.selection, providers)
+			if tc.errorText != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.errorText) {
+					t.Fatalf("ResolveModel error = %v, want %q", err, tc.errorText)
+				}
+			} else if err != nil || provider.Name != tc.provider || model != tc.model {
+				t.Fatalf("ResolveModel = %q, %q, %v, want %q, %q", provider.Name, model, err, tc.provider, tc.model)
+			}
+		})
+	}
+}
+
+func TestDoctorReportsMissingKeyEnvironmentVariable(t *testing.T) {
+	t.Setenv("MARGO_TEST_MISSING_API_KEY", "")
+	_, _, err := Doctor(context.Background(), Provider{Name: "test", APIKeyEnv: "MARGO_TEST_MISSING_API_KEY"}, "model")
+	if err == nil || !strings.Contains(err.Error(), `environment variable "MARGO_TEST_MISSING_API_KEY" is not set or is empty`) {
+		t.Fatalf("Doctor error = %v", err)
 	}
 }
 

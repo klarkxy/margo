@@ -95,6 +95,20 @@ func TestConfigRejectsInvalidModelIdleTimeout(t *testing.T) {
 	}
 }
 
+func TestConfigRejectsUnsupportedProviderProtocol(t *testing.T) {
+	dir := t.TempDir()
+	t.Cleanup(SetConfigDirForTest(dir))
+	cfg := DefaultConfig()
+	cfg.Providers = []ProviderConfig{{Name: "deepseek", Protocol: "openai-completions", BaseURL: "https://api.deepseek.com/v1"}}
+	if err := SaveConfig(cfg); !errors.Is(err, ErrInvalidConfig) || !strings.Contains(err.Error(), `provider "deepseek": unsupported protocol "openai-completions"`) {
+		t.Fatalf("saving unsupported protocol: %v", err)
+	}
+	cfg.Providers[0].Protocol = ProtocolOpenAIChat
+	if err := SaveConfig(cfg); err != nil {
+		t.Fatalf("saving supported chat protocol: %v", err)
+	}
+}
+
 func TestInvalidConfigWithoutFallbackCannotBeOverwritten(t *testing.T) {
 	dir := t.TempDir()
 	t.Cleanup(SetConfigDirForTest(dir))

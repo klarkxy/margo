@@ -531,13 +531,13 @@ func (m *Model) reposPage(c *ui.Context) {
 										if dohnaField(c, "", &m.cfgForm.NewPersonLogin, "@login").Changed() {
 											m.cfgEditRev++
 										}
-										if dohnaField(c, "", &m.cfgForm.NewPersonModel, orDefault(m.cfgForm.Model, "auto/grok-4.7")).Changed() {
+										if dohnaField(c, "", &m.cfgForm.NewPersonModel, orDefault(m.cfgForm.Model, m.cfgForm.grokModel())).Changed() {
 											m.cfgEditRev++
 										}
 										if dohnaButtonSmall(c, "+ "+m.Text("cfgAddPerson"), variantMagenta).Clicked() && strings.TrimSpace(m.cfgForm.NewPersonLogin) != "" {
 											pModel := strings.TrimSpace(m.cfgForm.NewPersonModel)
 											if pModel == "" {
-												pModel = orDefault(m.cfgForm.Model, "auto/grok-4.7")
+												pModel = orDefault(m.cfgForm.Model, m.cfgForm.grokModel())
 											}
 											m.cfgForm.People = append(m.cfgForm.People, store.PersonConfig{
 												Login: strings.TrimPrefix(strings.TrimSpace(m.cfgForm.NewPersonLogin), "@"),
@@ -556,7 +556,7 @@ func (m *Model) reposPage(c *ui.Context) {
 				// Right Stream: Watched Repository Cards with 1-Click Model Pills
 				repoModels := [][2]string{
 					{"", m.Text("followDefault")},
-					{"auto/grok-4.7", "Grok 4.7"},
+					{m.cfgForm.grokModel(), "Grok 4.7"},
 					{"claude-sonnet-4", "Sonnet 4"},
 					{"gemini-2.5-pro", "Gemini 2.5"},
 				}
@@ -1243,6 +1243,12 @@ func (m *Model) configLeftRail(c *ui.Context, cfgPath string) {
 	})
 }
 
+var providerTemplates = [...]store.ProviderConfig{
+	{Name: "openai", Protocol: llm.ProtocolOpenAIResponses, BaseURL: "https://api.openai.com/v1", APIKeyEnv: "OPENAI_API_KEY"},
+	{Name: "anthropic", Protocol: llm.ProtocolAnthropic, BaseURL: "https://api.anthropic.com", APIKeyEnv: "ANTHROPIC_API_KEY"},
+	{Name: "deepseek", Protocol: llm.ProtocolOpenAIChat, BaseURL: "https://api.deepseek.com/v1", APIKeyEnv: "DEEPSEEK_API_KEY"},
+}
+
 func (m *Model) configSubModel(c *ui.Context) {
 	pal := dohnaPal(c)
 
@@ -1257,8 +1263,8 @@ func (m *Model) configSubModel(c *ui.Context) {
 		conc    string
 		timeout string
 	}{
-		{"fast", m.Text("presetFast"), m.Text("presetFastDesc"), "auto/grok-4.7", 1, 0, "2", "10m"},
-		{"balanced", m.Text("presetBal"), m.Text("presetBalDesc"), "auto/grok-4.7", 3, 0, "3", "20m"},
+		{"fast", m.Text("presetFast"), m.Text("presetFastDesc"), m.cfgForm.grokModel(), 1, 0, "2", "10m"},
+		{"balanced", m.Text("presetBal"), m.Text("presetBalDesc"), m.cfgForm.grokModel(), 3, 0, "3", "20m"},
 		{"strict", m.Text("presetStrict"), m.Text("presetStrictDesc"), "claude-sonnet-4", 3, 0, "5", "45m"},
 	}
 
@@ -1301,7 +1307,7 @@ func (m *Model) configSubModel(c *ui.Context) {
 
 	// 2. Click-to-Select Primary Model Cards + Collapsible Custom Input
 	modelOptions := [][2]string{
-		{"auto/grok-4.7", "Grok 4.7"},
+		{m.cfgForm.grokModel(), "Grok 4.7"},
 		{"claude-sonnet-4", "Claude Sonnet 4"},
 		{"gemini-2.5-pro", "Gemini 2.5 Pro"},
 		{"deepseek-v3", "DeepSeek V3"},
@@ -1328,7 +1334,7 @@ func (m *Model) configSubModel(c *ui.Context) {
 			})
 
 			ui.Row(c).FillWidth().Wrap().Gap(8).Children(func() {
-				curModel := orDefault(m.cfgForm.Model, "auto/grok-4.7")
+				curModel := m.cfgForm.Model
 				for _, mo := range modelOptions {
 					mID, mLbl := mo[0], mo[1]
 					v := variantSecondary
@@ -1423,12 +1429,6 @@ func (m *Model) configSubModel(c *ui.Context) {
 	})
 
 	// 5. 1-Click Provider Templates + Collapsible Custom Provider
-	provTemplates := []store.ProviderConfig{
-		{Name: "openai", Protocol: "openai-responses", BaseURL: "https://api.openai.com/v1", APIKeyEnv: "OPENAI_API_KEY"},
-		{Name: "anthropic", Protocol: "anthropic", BaseURL: "https://api.anthropic.com", APIKeyEnv: "ANTHROPIC_API_KEY"},
-		{Name: "deepseek", Protocol: "openai-completions", BaseURL: "https://api.deepseek.com/v1", APIKeyEnv: "DEEPSEEK_API_KEY"},
-	}
-
 	ui.Column(c).
 		FillWidth().
 		Padding(14, 16, 14, 16).
@@ -1440,7 +1440,7 @@ func (m *Model) configSubModel(c *ui.Context) {
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(6).Children(func() {
 				ui.Text(c, m.Text("cfgProvSec")).FontSize(12).Bold().TextColor(pal.Muted)
 				ui.Spacer(c)
-				for _, tpl := range provTemplates {
+				for _, tpl := range providerTemplates {
 					tpl := tpl
 					if dohnaButtonStyled(c, "+ "+tpl.Name, variantSecondary, 8, 2.5, 10.5).Clicked() {
 						exists := false

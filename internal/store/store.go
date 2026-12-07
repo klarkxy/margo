@@ -17,11 +17,29 @@ import (
 	"github.com/klarkxy/margo/internal/providerurl"
 )
 
+const (
+	ProtocolOpenAIChat      = "openai-chat"
+	ProtocolOpenAIResponses = "openai-responses"
+	ProtocolAnthropic       = "anthropic"
+)
+
 type ProviderConfig struct {
 	Name      string `json:"name"`
 	Protocol  string `json:"protocol"`
 	BaseURL   string `json:"base_url"`
 	APIKeyEnv string `json:"api_key_env"`
+}
+
+func (p ProviderConfig) Validate() error {
+	switch p.Protocol {
+	case "", ProtocolOpenAIChat, ProtocolOpenAIResponses, ProtocolAnthropic:
+	default:
+		return fmt.Errorf("provider %q: unsupported protocol %q (use %s, %s, %s, or leave it empty for discovery)", p.Name, p.Protocol, ProtocolOpenAIChat, ProtocolOpenAIResponses, ProtocolAnthropic)
+	}
+	if _, err := providerurl.Validate(p.BaseURL); err != nil {
+		return fmt.Errorf("provider %q: %w", p.Name, err)
+	}
+	return nil
 }
 
 type RepoConfig struct {
@@ -409,8 +427,8 @@ func validateConfig(cfg Config) error {
 		return err
 	}
 	for _, provider := range cfg.Providers {
-		if _, err := providerurl.Validate(provider.BaseURL); err != nil {
-			return fmt.Errorf("provider %q: %w", provider.Name, err)
+		if err := provider.Validate(); err != nil {
+			return err
 		}
 	}
 	return nil

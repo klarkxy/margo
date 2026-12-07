@@ -11,12 +11,14 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/klarkxy/margo/internal/store"
 )
 
 const (
-	ProtocolOpenAIChat      = "openai-chat"
-	ProtocolOpenAIResponses = "openai-responses"
-	ProtocolAnthropic       = "anthropic"
+	ProtocolOpenAIChat      = store.ProtocolOpenAIChat
+	ProtocolOpenAIResponses = store.ProtocolOpenAIResponses
+	ProtocolAnthropic       = store.ProtocolAnthropic
 )
 
 type Provider struct {

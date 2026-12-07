@@ -385,16 +385,22 @@ func ResolveModel(model string, providers []Provider) (Provider, string, error) 
 	if len(providers) == 0 {
 		return Provider{}, "", fmt.Errorf("no model provider is configured or detected")
 	}
-	first := model
-	if idx := strings.IndexByte(model, '/'); idx >= 0 {
-		first = model[:idx]
+	if model == "" || strings.TrimSpace(model) != model {
+		return Provider{}, "", fmt.Errorf("model ID must be nonempty with no surrounding whitespace")
+	}
+	name, modelID, qualified := strings.Cut(model, "/")
+	if !qualified {
+		return providers[0], model, nil
+	}
+	if strings.TrimSpace(name) == "" || strings.TrimSpace(modelID) == "" || strings.TrimSpace(modelID) != modelID {
+		return Provider{}, "", fmt.Errorf("expected model selection in provider/model format")
 	}
 	for _, p := range providers {
-		if p.Name == first {
-			return p, strings.TrimPrefix(model, first+"/"), nil
+		if p.Name == name {
+			return p, modelID, nil
 		}
 	}
-	return providers[0], model, nil
+	return Provider{}, "", fmt.Errorf("unknown model provider %q; use a configured provider name before the first slash", name)
 }
 
 func hasEndpoint(endpoints []string, want string) bool {

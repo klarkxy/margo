@@ -1655,10 +1655,18 @@ func (m *Model) SetAllDroppedExceptBugs(draftID string, findings []finding.Findi
 	m.drops[draftID] = next
 }
 
+func (f configForm) grokModel() string {
+	provider := "magpie"
+	if len(f.Providers) > 0 {
+		provider = f.Providers[0].Name
+	}
+	return provider + "/auto/grok-4.7"
+}
+
 func (f *configForm) applyScenario(preset string) {
 	switch preset {
 	case "fast":
-		f.Model = "auto/grok-4.7"
+		f.Model = f.grokModel()
 		f.EffortIdx = 1 // low
 		f.PlanIdx = 0   // survey
 		f.Concurrency = "2"
@@ -1670,7 +1678,7 @@ func (f *configForm) applyScenario(preset string) {
 		f.Concurrency = "5"
 		f.Timeout = "45m"
 	default:
-		f.Model = "auto/grok-4.7"
+		f.Model = f.grokModel()
 		f.EffortIdx = 3 // high
 		f.PlanIdx = 0   // survey
 		f.Concurrency = "3"
