@@ -153,7 +153,7 @@ func doctorRepoAccess(ctx context.Context, cfg store.Config) ([]gh.RepoAccess, e
 		snapshot, configErr := client.Config(statusCtx)
 		if statusErr == nil && configErr == nil && !snapshot.RestartRequired &&
 			strings.EqualFold(strings.TrimSpace(cfg.GitHub.User), snapshot.ActiveGitHubUser) &&
-			doctorAccessCovers(cfg, status.RepoAccess) {
+			doctorAccessCovers(cfg, status) {
 			cancel()
 			return status.RepoAccess, nil
 		}
@@ -166,16 +166,21 @@ func doctorRepoAccess(ctx context.Context, cfg store.Config) ([]gh.RepoAccess, e
 	return service.New(service.Options{GitHub: github}).CheckRepoAccess(ctx, cfg), nil
 }
 
-func doctorAccessCovers(cfg store.Config, statuses []gh.RepoAccess) bool {
-	if len(statuses) == 0 {
+func doctorAccessCovers(cfg store.Config, status api.Status) bool {
+	if len(status.RepoAccess) == 0 || status.WatchedRepos == nil {
 		return false
 	}
 	repos, owners := map[string]bool{}, map[string]bool{}
-	for _, status := range statuses {
-		repo := strings.ToLower(status.Repo)
+	for _, access := range status.RepoAccess {
+		repo := strings.ToLower(access.Repo)
 		repos[repo] = true
 		if owner, _, ok := strings.Cut(repo, "/"); ok {
 			owners[owner] = true
+		}
+	}
+	for _, name := range status.WatchedRepos {
+		if !repos[strings.ToLower(name)] {
+			return false
 		}
 	}
 	for _, repo := range cfg.Repos {

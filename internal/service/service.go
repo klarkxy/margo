@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -557,6 +558,16 @@ func (s *Service) effectiveWatchRepos(cfg store.Config) []store.RepoConfig {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.effectiveWatchReposLocked(cfg)
+}
+
+func (s *Service) WatchedRepoNames(cfg store.Config) []string {
+	repos := s.effectiveWatchRepos(cfg)
+	names := make([]string, 0, len(repos))
+	for _, repo := range repos {
+		names = append(names, repo.Name)
+	}
+	slices.Sort(names)
+	return names
 }
 
 func (s *Service) effectiveWatchReposLocked(cfg store.Config) []store.RepoConfig {

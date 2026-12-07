@@ -491,6 +491,7 @@ func TestReviewerAccessStartupRevocationAndRecovery(t *testing.T) {
 	s.loadConfig = func() (store.Config, error) { return cfg, nil }
 	h := api.NewServer(f.db, s.github, s.loadConfig, nil)
 	h.SetRepoAccess(s.RepoAccess, s.CanWriteReview)
+	h.SetWatchedRepos(s.WatchedRepoNames)
 	state := t.TempDir()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -515,6 +516,9 @@ func TestReviewerAccessStartupRevocationAndRecovery(t *testing.T) {
 	waitFor(t, func() bool {
 		return len(s.RepoAccess()) == 4 && workingPolls.Load() == 1 && goodPolls.Load() == 1
 	})
+	if status, err := apiClient.Status(ctx); err != nil || strings.Join(status.WatchedRepos, ",") != "o/good,o/invited,o/missing,o/working" {
+		t.Fatalf("status omitted watched repositories: %+v (%v)", status.WatchedRepos, err)
+	}
 	stopRun()
 	if err := <-done; err != nil {
 		t.Fatal(err)

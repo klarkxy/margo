@@ -98,13 +98,16 @@ func TestDoctorDaemonDiscoveryHonorsCancellation(t *testing.T) {
 func TestDoctorOnlyUsesCurrentCompleteDaemonAccess(t *testing.T) {
 	for _, tc := range []struct {
 		name, active, repo, owner string
+		watched                   []string
 		local                     bool
 	}{
-		{"complete", "reviewer", "O/R", "", false},
-		{"empty", "reviewer", "", "", true},
-		{"restart required", "old-reviewer", "o/r", "", true},
-		{"missing repo", "reviewer", "o/old", "", true},
-		{"missing owner", "reviewer", "o/r", "another", true},
+		{"complete", "reviewer", "O/R", "", []string{"o/r"}, false},
+		{"empty", "reviewer", "", "", []string{"o/r"}, true},
+		{"restart required", "old-reviewer", "o/r", "", []string{"o/r"}, true},
+		{"missing repo", "reviewer", "o/old", "", []string{"o/r"}, true},
+		{"missing owner", "reviewer", "o/r", "another", []string{"o/r"}, true},
+		{"missing a repo for a covered owner", "reviewer", "o/r", "o", []string{"o/r", "o/second"}, true},
+		{"older daemon omits watch list", "reviewer", "o/r", "", nil, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
@@ -119,7 +122,7 @@ func TestDoctorOnlyUsesCurrentCompleteDaemonAccess(t *testing.T) {
 			if tc.owner != "" {
 				cfg.Watch.Owners = []string{tc.owner}
 			}
-			h := api.NewServer(db, &gh.Client{User: tc.active}, nil, &api.ConfigFile{
+			h := api.NewServer(db, &gh.Client{User: tc.active}, func() (store.Config, error) { return cfg, nil }, &api.ConfigFile{
 				Load: func() (store.Config, string, error) { return cfg, "revision", nil },
 			})
 			h.SetRepoAccess(func() []gh.RepoAccess {
@@ -128,6 +131,7 @@ func TestDoctorOnlyUsesCurrentCompleteDaemonAccess(t *testing.T) {
 				}
 				return []gh.RepoAccess{{Repo: tc.repo}}
 			}, nil)
+			h.SetWatchedRepos(func(store.Config) []string { return tc.watched })
 			_, stop, err := api.ListenIn(t.Context(), h, "", "")
 			if err != nil {
 				t.Fatal(err)

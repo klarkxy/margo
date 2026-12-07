@@ -58,6 +58,11 @@ type Handler struct {
 
 	repoAccess     func() []gh.RepoAccess
 	canWriteReview func(owner, repo string) error
+	watchedRepos   func(store.Config) []string
+}
+
+func (h *Handler) SetWatchedRepos(names func(store.Config) []string) {
+	h.watchedRepos = names
 }
 
 // SetRepoAccess connects repository diagnostics and write protection before serving.
@@ -262,8 +267,12 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 		}
 		settings := store.WatchSettings{PerHour: 3, PerDay: 20}
 		language := "zh"
+		var watchedRepos []string
 		if cfg != nil {
 			if config, err := cfg(); err == nil {
+				if h.watchedRepos != nil {
+					watchedRepos = h.watchedRepos(config)
+				}
 				if config.Language != "" {
 					language = config.Language
 				}
@@ -272,7 +281,7 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 				}
 			}
 		}
-		status := Status{Version: buildVersion, SchemaVersion: schemaVersion, Paused: db.Paused(), Language: language, Jobs: counts, Publish: publishCounts}
+		status := Status{Version: buildVersion, SchemaVersion: schemaVersion, Paused: db.Paused(), Language: language, Jobs: counts, Publish: publishCounts, WatchedRepos: watchedRepos}
 		if h.health != nil {
 			health := h.health()
 			health.DiscoveryPaused = status.Paused
@@ -709,7 +718,8 @@ type Status struct {
 		DayLimit  int `json:"day_limit"`
 	} `json:"watch"`
 
-	RepoAccess []gh.RepoAccess `json:"repo_access"`
+	RepoAccess   []gh.RepoAccess `json:"repo_access"`
+	WatchedRepos []string        `json:"watched_repos"`
 }
 
 const (
