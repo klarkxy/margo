@@ -34,6 +34,8 @@ type fakeClient struct {
 	cfg          store.Config
 	hasCfg       bool
 	cfgErr       error
+	effective    api.EffectiveConfig
+	effectiveErr error
 	saveErr      error
 	statusErr    error
 	jobsErr      error
@@ -75,6 +77,9 @@ func TestRepoAccessPanelFromDaemonStatus(t *testing.T) {
 	}
 }
 
+func (f *fakeClient) ConfigEffective(context.Context) (api.EffectiveConfig, error) {
+	return f.effective, f.effectiveErr
+}
 func (f *fakeClient) Status(context.Context) (api.Status, error) { return f.status, f.statusErr }
 func (f *fakeClient) Jobs(context.Context) ([]store.Job, error) {
 	return append([]store.Job(nil), f.jobs...), f.jobsErr
@@ -3055,5 +3060,30 @@ func TestReposPageWatchModeSourceAndSingleWhoEditor(t *testing.T) {
 	wantNames := []string{"acme/inherited", "other/explicit"}
 	if got := form.watchedRepoNames(); !reflect.DeepEqual(got, wantNames) {
 		t.Fatalf("watchedRepoNames = %v, want %v", got, wantNames)
+	}
+}
+
+func TestEffectiveFallbackUsesInheritedValue(t *testing.T) {
+	client := &fakeClient{
+		status: api.Status{Language: "en"},
+		effective: api.EffectiveConfig{Settings: []store.EffectiveSetting{
+			{Key: "watch.max_jobs", Value: "5", Source: "inherited from concurrency"},
+		}},
+	}
+	m := NewModel(client)
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.EffectiveFallback("watch.max_jobs", "1"); got != "5 (inherited from concurrency)" {
+		t.Fatalf("fallback %q", got)
+	}
+	if got := m.EffectiveFallback("watch.debounce", "3m"); got != "3m" {
+		t.Fatalf("missing key should use literal, got %q", got)
+	}
+	client2 := &fakeClient{status: api.Status{Language: "en"}, effectiveErr: fmt.Errorf("down")}
+	m2 := NewModel(client2)
+	_, _ = m2.Refresh(context.Background())
+	if got := m2.EffectiveFallback("watch.max_jobs", "1"); got != "1" {
+		t.Fatalf("error should use literal, got %q", got)
 	}
 }

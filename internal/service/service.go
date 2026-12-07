@@ -3,6 +3,7 @@ package service
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -29,9 +30,12 @@ type ReviewFunc func(ctx context.Context, d runner.Deps, req runner.PRRequest) (
 const defaultWorkerConcurrency = 3
 
 type Options struct {
-	DB          *store.DB
-	GitHub      *gh.Client
-	LoadConfig  func() (store.Config, error)
+	DB         *store.DB
+	GitHub     *gh.Client
+	LoadConfig func() (store.Config, error)
+	// ConfigData returns the raw config file for unknown-key warnings; it
+	// defaults to the real config file only when LoadConfig is not injected.
+	ConfigData  func() ([]byte, error)
 	LoadForPost func() (store.Config, error)
 	Review      ReviewFunc
 	Pool        *review.WorkerPool
@@ -44,6 +48,7 @@ type Service struct {
 	db          *store.DB
 	github      *gh.Client
 	loadConfig  func() (store.Config, error)
+	configData  func() ([]byte, error)
 	loadForPost func() (store.Config, error)
 	review      ReviewFunc
 	pool        *review.WorkerPool
@@ -74,6 +79,15 @@ type Service struct {
 func New(opts Options) *Service {
 	if opts.LoadConfig == nil {
 		opts.LoadConfig = store.LoadConfig
+		if opts.ConfigData == nil {
+			opts.ConfigData = func() ([]byte, error) {
+				path, err := store.ConfigPath()
+				if err != nil {
+					return nil, err
+				}
+				return os.ReadFile(path)
+			}
+		}
 	}
 	if opts.Review == nil {
 		opts.Review = runner.PreparePRReview
@@ -91,7 +105,7 @@ func New(opts Options) *Service {
 	if pool == nil {
 		pool = review.NewWorkerPool(defaultWorkerConcurrency)
 	}
-	s := &Service{db: opts.DB, github: opts.GitHub, loadConfig: opts.LoadConfig, loadForPost: opts.LoadForPost, review: opts.Review, pool: pool, now: opts.Now, logf: opts.Logf, workerTick: opts.WorkerTick, running: map[int64]context.CancelFunc{}, repoErr: map[string]string{}, discovered: map[string][]gh.Repo{}, discoveryAt: map[string]time.Time{}, discoveryAuthoritative: map[string]bool{}, wakeCh: make(chan struct{}, 1)}
+	s := &Service{db: opts.DB, github: opts.GitHub, loadConfig: opts.LoadConfig, configData: opts.ConfigData, loadForPost: opts.LoadForPost, review: opts.Review, pool: pool, now: opts.Now, logf: opts.Logf, workerTick: opts.WorkerTick, running: map[int64]context.CancelFunc{}, repoErr: map[string]string{}, discovered: map[string][]gh.Repo{}, discoveryAt: map[string]time.Time{}, discoveryAuthoritative: map[string]bool{}, wakeCh: make(chan struct{}, 1)}
 	s.health.Readiness = Starting
 	pool.SetOnRelease(s.Wake)
 	return s
@@ -126,8 +140,31 @@ func (s *Service) settings() (store.Config, store.WatchSettings, error) {
 	if err != nil {
 		return cfg, store.WatchSettings{}, err
 	}
+	s.logUnknownConfigKeys()
 	settings, err := store.ResolveWatch(cfg)
 	return cfg, settings, err
+}
+
+func (s *Service) logUnknownConfigKeys() {
+	if s.configData == nil {
+		return
+	}
+	data, err := s.configData()
+	if err != nil {
+		return
+	}
+	keys, err := store.UnknownConfigKeys(data)
+	if err != nil || len(keys) == 0 {
+		return
+	}
+	sum := sha256.Sum256(data)
+	for _, key := range keys {
+		message := fmt.Sprintf("config: unknown key %s", key.Path)
+		if key.Suggestion != "" {
+			message = fmt.Sprintf("config: unknown key %s (did you mean %s?)", key.Path, key.Suggestion)
+		}
+		s.logOnce(fmt.Sprintf("%s-%x", message, sum[:4]), errors.New(message))
+	}
 }
 
 func (s *Service) logOnce(key string, err error) {

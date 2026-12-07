@@ -1,0 +1,199 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"os"
+	"strings"
+
+	"github.com/klarkxy/margo/internal/runner"
+	"github.com/klarkxy/margo/internal/store"
+)
+
+func runConfig(args []string) int {
+	if len(args) == 0 {
+		fmt.Fprint(os.Stderr, "usage: margo config <path|validate|explain>\n")
+		return 2
+	}
+	switch args[0] {
+	case "path":
+		if len(args) != 1 {
+			fmt.Fprintf(os.Stderr, "unexpected argument %q\n", args[1])
+			return 2
+		}
+		path, err := store.ConfigPath()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		fmt.Println(path)
+		return 0
+	case "validate":
+		return runConfigValidate(args[1:])
+	case "explain":
+		return runConfigExplain(args[1:])
+	default:
+		fmt.Fprintf(os.Stderr, "unknown config subcommand %q\n", args[0])
+		return 2
+	}
+}
+
+func readRawConfig() ([]byte, error) {
+	path, err := store.ConfigPath()
+	if err != nil {
+		return nil, err
+	}
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return []byte(`{}`), nil
+	}
+	return data, err
+}
+
+func runConfigValidate(args []string) int {
+	fs := flag.NewFlagSet("config validate", flag.ContinueOnError)
+	jsonOut := fs.Bool("json", false, "json output")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() != 0 {
+		fmt.Fprintf(os.Stderr, "unexpected argument %q\n", fs.Arg(0))
+		return 2
+	}
+	type problem struct {
+		Path       string `json:"path"`
+		Message    string `json:"message"`
+		Suggestion string `json:"suggestion,omitempty"`
+	}
+	var problems []problem
+	data, err := readRawConfig()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	unknown, unknownErr := store.UnknownConfigKeys(data)
+	if unknownErr != nil {
+		problems = append(problems, problem{Path: "", Message: fmt.Sprintf("invalid JSON: %v", unknownErr)})
+	}
+	cfg, err := store.LoadConfig()
+	if err != nil {
+		problems = append(problems, problem{Path: "", Message: err.Error()})
+	}
+	_ = cfg
+	for _, key := range unknown {
+		message := "unknown key"
+		if key.Suggestion != "" {
+			message = fmt.Sprintf("unknown key (did you mean %s?)", key.Suggestion)
+		}
+		problems = append(problems, problem{Path: key.Path, Message: message, Suggestion: key.Suggestion})
+	}
+	if *jsonOut {
+		out, _ := json.Marshal(map[string]any{"valid": len(problems) == 0, "problems": problems})
+		fmt.Println(string(out))
+	} else {
+		for _, p := range problems {
+			if p.Path != "" {
+				fmt.Printf("%s: %s\n", p.Path, p.Message)
+			} else {
+				fmt.Println(p.Message)
+			}
+		}
+		if len(problems) == 0 {
+			fmt.Println("config is valid")
+		}
+	}
+	if len(problems) != 0 {
+		return 1
+	}
+	return 0
+}
+
+func runConfigExplain(args []string) int {
+	fs := flag.NewFlagSet("config explain", flag.ContinueOnError)
+	repoName := fs.String("repo", "", "owner/repo")
+	pathDir := fs.String("path", "", "local repository directory")
+	author := fs.String("author", "", "PR author login")
+	model := fs.String("model", "", "model override")
+	effort := fs.String("effort", "", "effort override")
+	timeout := fs.String("timeout", "", "timeout override")
+	intensity := fs.String("intensity", "", "intensity override")
+	plan := fs.String("plan", "", "plan override")
+	jsonOut := fs.Bool("json", false, "json output")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() != 0 {
+		fmt.Fprintf(os.Stderr, "unexpected argument %q\n", fs.Arg(0))
+		return 2
+	}
+	if *repoName != "" && *pathDir != "" {
+		fmt.Fprintln(os.Stderr, "--repo and --path are mutually exclusive")
+		return 2
+	}
+	cfg, err := store.LoadConfig()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	scope := store.ExplainScope{RepoIndex: -1, PersonIndex: -1}
+	scope.Flags = store.RunFlags{Model: *model, Effort: *effort, Timeout: *timeout, Plan: *plan, Intensity: *intensity}
+	if *repoName != "" {
+		owner, repo, ok := runner.SplitRepoName(*repoName)
+		if !ok {
+			fmt.Fprintf(os.Stderr, "--repo value %q is not owner/repo\n", *repoName)
+			return 2
+		}
+		for i := range cfg.Repos {
+			if strings.EqualFold(cfg.Repos[i].Name, owner+"/"+repo) {
+				scope.Repo = &cfg.Repos[i]
+				scope.RepoIndex = i
+			}
+		}
+	}
+	if *pathDir != "" {
+		matched, err := runner.MatchRepoEntryForReview(context.Background(), cfg, *pathDir)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		if matched != nil {
+			for i := range cfg.Repos {
+				if &cfg.Repos[i] == matched {
+					scope.Repo = matched
+					scope.RepoIndex = i
+				}
+			}
+		}
+	}
+	if *author != "" {
+		for i := range cfg.People {
+			if strings.EqualFold(cfg.People[i].Login, *author) {
+				scope.Person = &cfg.People[i]
+				scope.PersonIndex = i
+			}
+		}
+	}
+	settings, err := store.ExplainConfig(cfg, scope)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	if *jsonOut {
+		out, _ := json.Marshal(map[string]any{"settings": settings})
+		fmt.Println(string(out))
+		return 0
+	}
+	width, valueWidth := len("key"), len("value")
+	for _, s := range settings {
+		width = max(width, len(s.Key))
+		valueWidth = max(valueWidth, len(s.Value))
+	}
+	for _, s := range settings {
+		fmt.Printf("%-*s  %-*s  %s\n", width, s.Key, valueWidth, s.Value, s.Source)
+	}
+	fmt.Println()
+	fmt.Println("time limits: timeout = active review time (slot waiting excluded); watch.job_timeout = wall clock per queued job; idle_timeout = max silence on a model stream")
+	return 0
+}

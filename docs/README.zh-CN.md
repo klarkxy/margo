@@ -234,6 +234,7 @@ margo jobs wait <job-id> --timeout 10m
 - **GitHub 认证**：未配置 `github.user` 时依次读取 `GH_TOKEN`、`GITHUB_TOKEN`、`gh auth token`；配置 `github.user` 后仅使用 `gh auth token --hostname github.com --user <user>`（不读取环境变量 token）。token 绝不写入提示词、草稿、日志或 `.git/config`。
 
 重新加载配置失败时，`margo serve` 会继续使用最近一次有效的运行配置。修改 `github.user` 后需要重启守护进程才能生效。如果托盘提示配置已被修改，请重新加载后再保存。
+- **查看有效配置**：`margo config path` 打印配置文件位置；`margo config validate [--json]` 校验语法、合法性与未知键（并给出拼写建议）；`margo config explain [--repo owner/repo | --path DIR] [--author LOGIN] [--model ID] [--effort LEVEL] [--timeout DURATION] [--intensity LEVEL] [--json]` 列出每项设置的有效值及其来源（命令行参数、仓库/作者规则、models[] 条目、配置文件、默认值，`watch.max_jobs` 未设置时则继承自 `concurrency`）。注意三个不同的时间上限：`timeout` 只计算审查的有效工作时间（等待 worker 槽位不计入），`watch.job_timeout` 限制单个排队任务的总墙钟时间，`idle_timeout` 限制单条模型流允许的最大静默时长。
 - **可选自动化**：可配置 `watch.owners`、`watch.auto_post` 与 `labels` 用于后台轮询与自动打标。自动发布遵循轮询的监听规则：`repos[].watch: true`（或 `watch_mode: "include"`）将仓库加入监听，省略 `watch_mode`（或 `watch: false`）会继承 `watch.owners` 自动发现，而 `watch_mode: "exclude"` 可将仓库显式排除在所属账号的仓库发现范围之外。只有监听任务可以自动发布；手动审查（包括 `--queue`）只生成草稿。当启用 `watch.wait_for_checks`（默认启用）时，监听审查会在 head 提交的检查全部通过后才启动；检查失败的 head 会被跳过，而等待超过 30 分钟仍未完成的 head 仍会照常审查。手动、API 入队与重跑任务不受此限制。
 
 ## 开发与测试

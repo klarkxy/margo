@@ -1690,7 +1690,7 @@ func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay,
 		})
 
 	ui.Row(c).FillWidth().Gap(14).Wrap().Children(func() {
-		if dohnaChoiceTile(c, m.Text("qInterval"), &m.cfgForm.WatchInterval, "2m", [][2]string{
+		if dohnaChoiceTile(c, m.Text("qInterval"), &m.cfgForm.WatchInterval, m.EffectiveFallback("watch.interval", "2m"), [][2]string{
 			{"1m", "1m"},
 			{"2m", "2m"},
 			{"5m", "5m"},
@@ -1698,7 +1698,7 @@ func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay,
 		}) {
 			m.autoSaveForm()
 		}
-		if dohnaChoiceTile(c, m.Text("qDebounce"), &m.cfgForm.WatchDebounce, "3m", [][2]string{
+		if dohnaChoiceTile(c, m.Text("qDebounce"), &m.cfgForm.WatchDebounce, m.EffectiveFallback("watch.debounce", "3m"), [][2]string{
 			{"0s", "0s"},
 			{"1m", "1m"},
 			{"3m", "3m"},
@@ -1709,7 +1709,7 @@ func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay,
 	})
 
 	ui.Row(c).FillWidth().Gap(14).Wrap().Children(func() {
-		if dohnaChoiceTile(c, m.Text("qMaxJobs"), &m.cfgForm.WatchMaxJobs, "1", [][2]string{
+		if dohnaChoiceTile(c, m.Text("qMaxJobs"), &m.cfgForm.WatchMaxJobs, m.EffectiveFallback("watch.max_jobs", "1"), [][2]string{
 			{"1", "1"},
 			{"2", "2"},
 			{"4", "4"},
@@ -1717,7 +1717,7 @@ func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay,
 		}) {
 			m.autoSaveForm()
 		}
-		if dohnaChoiceTile(c, m.Text("qJobTimeout"), &m.cfgForm.WatchTimeout, "45m", [][2]string{
+		if dohnaChoiceTile(c, m.Text("qJobTimeout"), &m.cfgForm.WatchTimeout, m.EffectiveFallback("watch.job_timeout", "45m"), [][2]string{
 			{"30m", "30m"},
 			{"45m", "45m"},
 			{"90m", "90m"},
@@ -1727,7 +1727,7 @@ func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay,
 	})
 
 	ui.Row(c).FillWidth().Gap(14).Wrap().Children(func() {
-		if m.quotaPillCard(c, m.Text("quotaHour"), &m.cfgForm.LimitPerHour, "3", usedHour, effHourLimit, [][2]string{
+		if m.quotaPillCard(c, m.Text("quotaHour"), &m.cfgForm.LimitPerHour, m.EffectiveFallback("watch.limits.per_hour", "3"), usedHour, effHourLimit, [][2]string{
 			{"3", "3"},
 			{"5", "5"},
 			{"10", "10"},
@@ -1735,7 +1735,7 @@ func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay,
 		}, dohnaYellow, dohnaMagenta) {
 			m.autoSaveForm()
 		}
-		if m.quotaPillCard(c, m.Text("quotaDay"), &m.cfgForm.LimitPerDay, "20", usedDay, effDayLimit, [][2]string{
+		if m.quotaPillCard(c, m.Text("quotaDay"), &m.cfgForm.LimitPerDay, m.EffectiveFallback("watch.limits.per_day", "20"), usedDay, effDayLimit, [][2]string{
 			{"20", "20"},
 			{"50", "50"},
 			{"100", "100"},
@@ -1744,6 +1744,20 @@ func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay,
 			m.autoSaveForm()
 		}
 	})
+
+	if keys := m.UnknownConfigKeys(); len(keys) > 0 {
+		paths := make([]string, 0, len(keys))
+		for _, key := range keys {
+			if key.Suggestion != "" {
+				paths = append(paths, key.Path+" (did you mean "+key.Suggestion+"?)")
+			} else {
+				paths = append(paths, key.Path)
+			}
+		}
+		ui.Row(c).FillWidth().Padding(4, 14, 4, 14).Children(func() {
+			ui.Text(c, fmt.Sprintf(m.Text("unknownKeysWarn"), strings.Join(paths, ", "))).FontSize(12).TextColor(dohnaYellow)
+		})
+	}
 
 	// Collapsible Custom GitHub Labels
 	ui.Column(c).

@@ -6,9 +6,11 @@ import (
 )
 
 type RunFlags struct {
-	Model   string
-	Effort  string
-	Timeout string
+	Model     string
+	Effort    string
+	Timeout   string
+	Plan      string
+	Intensity string
 }
 
 type RunSettings struct {
