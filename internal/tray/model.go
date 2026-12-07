@@ -32,6 +32,7 @@ const (
 type Client interface {
 	Status(ctx context.Context) (api.Status, error)
 	Jobs(ctx context.Context) ([]store.Job, error)
+	Job(ctx context.Context, id int64) (store.Job, error)
 	Pulls(ctx context.Context) ([]store.Pull, error)
 	Drafts(ctx context.Context) ([]store.Draft, error)
 	DraftPreview(ctx context.Context, id string, drop []string) (store.Draft, string, error)
@@ -253,6 +254,7 @@ type Model struct {
 
 	SelectedRepo   string
 	SelectedNumber int
+	notification   *notificationDetail
 	drops          map[string]map[string]bool
 	expanded       map[string]bool
 
@@ -813,6 +815,7 @@ func (m *Model) Select(repo string, number int) {
 	defer m.mu.Unlock()
 	m.SelectedRepo = strings.ToLower(repo)
 	m.SelectedNumber = number
+	m.notification = nil
 }
 
 func (m *Model) Selection() (string, int) {
@@ -1307,6 +1310,9 @@ func (m *Model) WBMode() int {
 func (m *Model) SetWBMode(mode int) {
 	m.mu.Lock()
 	m.wbMode = max(0, min(1, mode))
+	if m.wbMode == 1 {
+		m.notification = m.notification.prOnly()
+	}
 	m.mu.Unlock()
 }
 

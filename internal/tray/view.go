@@ -31,16 +31,23 @@ func badgeText(m *Model, badge Badge) string {
 
 func selectedItem(m *Model, groups []RepoGroup) (PRItem, bool) {
 	repo, number := m.Selection()
+	if item, ok := findPRItem(groups, repo, number); ok {
+		return item, true
+	}
+	for _, group := range groups {
+		if len(group.Items) > 0 {
+			return group.Items[0], false
+		}
+	}
+	return PRItem{}, false
+}
+
+func findPRItem(groups []RepoGroup, repo string, number int) (PRItem, bool) {
 	for _, group := range groups {
 		for _, item := range group.Items {
 			if item.Repo == repo && item.Number == number {
 				return item, true
 			}
-		}
-	}
-	for _, group := range groups {
-		if len(group.Items) > 0 {
-			return group.Items[0], false
 		}
 	}
 	return PRItem{}, false
@@ -655,8 +662,14 @@ func (m *Model) sidebar(c *ui.Context, jobs []store.Job, allGroups []RepoGroup, 
 				return
 			}
 
+			query, filter := m.searchQuery, m.filterTab
 			m.searchBox(c)
 			m.filterTabs(c)
+			if query != m.searchQuery || filter != m.filterTab {
+				m.mu.Lock()
+				m.notification = m.notification.prOnly()
+				m.mu.Unlock()
+			}
 
 			filtered = m.filteredGroups(allGroups)
 			selRepo, selNum := m.Selection()
@@ -1026,25 +1039,51 @@ func (m *Model) sidebarItemCard(c *ui.Context, item PRItem, selected bool) {
 
 func (m *Model) detail(c *ui.Context, jobs []store.Job, allGroups, filtered []RepoGroup) {
 	pal := dohnaPal(c)
-	lookup := filtered
-	if m.WBMode() == 1 {
-		lookup = allGroups
+	target := m.notificationView()
+	var item PRItem
+	if target != nil {
+		item, _ = findPRItem(allGroups, target.repo, target.number)
+		if item.HTMLURL == "" {
+			item.HTMLURL = target.pullURL()
+		}
+	} else {
+		lookup := filtered
+		if m.WBMode() == 1 {
+			lookup = allGroups
+		}
+		var exact bool
+		item, exact = selectedItem(m, lookup)
+		if !exact && item.Repo != "" {
+			m.Select(item.Repo, item.Number)
+		}
 	}
-	item, exact := selectedItem(m, lookup)
-	if !exact && item.Repo != "" {
-		m.Select(item.Repo, item.Number)
-	}
+	showObject := target != nil && (target.loading || target.draft != nil || target.job != nil)
 
 	ui.Scroll(c).Fill().Background(pal.Canvas).Children(func() {
 		ui.Column(c).Padding(20, 24, 28, 24).Gap(18).Children(func() {
 			dohnaPageHero(c, "01 // "+m.Text("navWorkbench"), m.Text("cfgWorkTitle"), "REVIEW", func() {
-				if item.HasDraft {
+				if !showObject && item.HasDraft {
 					if dohnaButtonStyled(c, m.Text("publish")+" ->", variantPrimary, 18, 9, 13).Clicked() {
 						draftID := item.Draft.ID
 						m.Run(func(ctx context.Context) error { return m.PreparePublish(ctx, draftID) })
 					}
 				}
 			})
+
+			if showObject {
+				m.notificationObject(c, target)
+				return
+			}
+			if target != nil {
+				if target.notice != "" {
+					ui.Text(c, m.Text(target.notice)).Bold().TextColor(pal.Text)
+				}
+				if item.Repo == "" {
+					ui.Text(c, prRef(target.repo, target.number)).FontSize(16).Bold().TextColor(pal.Text)
+					ui.Link(c, m.Text("openGitHub"), item.HTMLURL).TextColor(dohnaCyan)
+					return
+				}
+			}
 
 			if item.Repo == "" {
 				emptyMsg := m.Text("empty")
@@ -1153,12 +1192,12 @@ func (m *Model) jobList(c *ui.Context, item PRItem) {
 	ui.Column(c).FillWidth().Gap(8).Children(func() {
 		for _, job := range item.Jobs {
 			job := job
-			m.jobRow(c, job)
+			m.jobRow(c, job, true)
 		}
 	})
 }
 
-func (m *Model) jobRow(c *ui.Context, job store.Job) {
+func (m *Model) jobRow(c *ui.Context, job store.Job, canManage bool) {
 	pal := dohnaPal(c)
 	detail, executionUnknown := m.queueJobDetail(job, time.Now())
 	accent := pal.BorderStrong
@@ -1198,7 +1237,7 @@ func (m *Model) jobRow(c *ui.Context, job store.Job) {
 					ui.Text(c, job.StartedAt.Format("15:04:05")).FontSize(11).TextColor(pal.Dim).NoWrap()
 				}
 				ui.Spacer(c)
-				if job.Status == store.JobStatusError && relevantError(job, nil) {
+				if canManage && job.Status == store.JobStatusError && relevantError(job, nil) {
 					if dohnaButtonSmall(c, m.Text("retry"), variantPrimary).Clicked() {
 						m.Run(func(ctx context.Context) error { return m.RetryJob(ctx, job.ID) })
 					}
@@ -1278,7 +1317,7 @@ func (m *Model) draftView(c *ui.Context, item PRItem) {
 		for _, f := range draft.Findings {
 			f := f
 			kept := isPostableKind(f.Kind) && !droppedSet[f.ID]
-			m.findingCard(c, draft.ID, f, kept)
+			m.findingCard(c, draft.ID, f, kept, true)
 		}
 
 		m.rechecksAndButtons(c, item)
@@ -1296,7 +1335,7 @@ func findingKindColors(kind finding.Kind) (bg, fg, bar ui.Color) {
 	}
 }
 
-func (m *Model) findingCard(c *ui.Context, draftID string, f finding.Finding, kept bool) {
+func (m *Model) findingCard(c *ui.Context, draftID string, f finding.Finding, kept, canManage bool) {
 	pal := dohnaPal(c)
 	kBg, kFg, barCol := findingKindColors(f.Kind)
 	cardBg := pal.Surface
@@ -1325,7 +1364,7 @@ func (m *Model) findingCard(c *ui.Context, draftID string, f finding.Finding, ke
 					dohnaCodePill(c, fmt.Sprintf("%s:%d-%d", f.Path, f.StartLine, f.EndLine))
 				}
 				ui.Spacer(c)
-				if isPostableKind(f.Kind) {
+				if canManage && isPostableKind(f.Kind) {
 					keepLbl := m.Text("keepBtn")
 					keepVar := variantPrimary
 					if !kept {
@@ -1335,7 +1374,7 @@ func (m *Model) findingCard(c *ui.Context, draftID string, f finding.Finding, ke
 					if dohnaButtonSmall(c, keepLbl, keepVar).Clicked() {
 						m.SetDropped(draftID, f.ID, kept)
 					}
-				} else {
+				} else if !kept {
 					dohnaSticker(c, m.Text("skippedBtn"), pal.CanvasDim, pal.Muted, 0)
 				}
 			})

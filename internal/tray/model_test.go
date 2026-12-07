@@ -53,6 +53,14 @@ func (f *fakeClient) Status(context.Context) (api.Status, error) { return f.stat
 func (f *fakeClient) Jobs(context.Context) ([]store.Job, error) {
 	return append([]store.Job(nil), f.jobs...), f.jobsErr
 }
+func (f *fakeClient) Job(_ context.Context, id int64) (store.Job, error) {
+	for _, job := range f.jobs {
+		if job.ID == id {
+			return job, nil
+		}
+	}
+	return store.Job{}, store.ErrJobNotFound
+}
 func (f *fakeClient) Pulls(context.Context) ([]store.Pull, error) {
 	return append([]store.Pull(nil), f.pulls...), f.pullsErr
 }

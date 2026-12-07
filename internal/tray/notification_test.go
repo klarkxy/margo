@@ -1,0 +1,290 @@
+package tray
+
+import (
+	"context"
+	"net/http"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/finding"
+	"github.com/klarkxy/margo/internal/store"
+)
+
+type notificationClient struct {
+	*fakeClient
+	draft store.Draft
+	job   store.Job
+	err   error
+}
+
+func (c *notificationClient) DraftPreview(_ context.Context, id string, drop []string) (store.Draft, string, error) {
+	if id == c.draft.ID {
+		c.previewDrops = append([]string(nil), drop...)
+		return c.draft, "exact draft preview", nil
+	}
+	return store.Draft{}, "", c.err
+}
+
+func (c *notificationClient) Job(_ context.Context, id int64) (store.Job, error) {
+	if id == c.job.ID {
+		return c.job, nil
+	}
+	return store.Job{}, c.err
+}
+
+func openTestNotification(t *testing.T, m *Model, event Event) *notificationDetail {
+	t.Helper()
+	m.SetActivePage(PageConfig)
+	m.SetWBMode(1)
+	done := make(chan struct{}, 1)
+	m.Redraw = func() { done <- struct{}{} }
+	m.OpenNotification(t.Context(), event)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("notification lookup did not complete")
+	}
+	if repo, number := m.Selection(); repo != "o/r" || number != 7 || m.ActivePage() != PageWorkbench || m.WBMode() != 0 {
+		t.Fatalf("notification did not navigate to target PR: %s#%d, page=%d, mode=%d", repo, number, m.ActivePage(), m.WBMode())
+	}
+	result := m.notificationView()
+	if result == nil || result.loading {
+		t.Fatalf("notification detail = %+v; want completed lookup", result)
+	}
+	return result
+}
+
+func TestNotificationDeepLinksToExactObject(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		event Event
+	}{
+		{"ready draft", EventDraftReady{Repo: "O/R", Number: 7, DraftID: "older"}},
+		{"posted draft", EventDraftPosted{Repo: "o/r", Number: 7, DraftID: "older"}},
+		{"old job", EventJobError{Repo: "o/r", Number: 7, JobID: 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			older := draft("older")
+			if _, posted := tc.event.(EventDraftPosted); posted {
+				older.Status = store.DraftPosted
+				older.Posted = &store.PostRecord{HTMLURL: "https://github.com/o/r/pull/7#pullrequestreview-1"}
+			}
+			f := &notificationClient{
+				fakeClient: &fakeClient{
+					drafts: []store.Draft{draft("newer")},
+					jobs: []store.Job{
+						{ID: 2, Repo: "o/r", Number: 7, Status: store.JobStatusDone},
+					},
+					pulls: []store.Pull{{Repo: "o/r", Number: 8, Tracked: true, State: "open", Title: "other PR"}},
+				},
+				draft: older,
+				job:   store.Job{ID: 1, Repo: "o/r", Number: 7, Status: store.JobStatusError, Error: "older failure"},
+			}
+			m := NewModel(f)
+			if _, err := m.Refresh(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			m.searchQuery = "other PR"
+			target := openTestNotification(t, m, tc.event)
+			if target.notice != "" {
+				t.Fatalf("unexpected fallback notice: %s", target.notice)
+			}
+			if _, job := tc.event.(EventJobError); job {
+				if target.job == nil || target.job.ID != 1 || target.job.Error != "older failure" {
+					t.Fatalf("target job = %+v; want older job", target.job)
+				}
+			} else if target.draft == nil || target.draft.ID != older.ID || target.draft.Status != older.Status || target.preview != "exact draft preview" {
+				t.Fatalf("target draft = %+v; want exact older draft and preview", target)
+			}
+			_ = ui.Render(m.View, 1180, 760, 1)
+			m.showNotificationPR(target)
+			_ = ui.Render(m.View, 1180, 760, 1)
+			if repo, number := m.Selection(); repo != "o/r" || number != 7 {
+				t.Fatalf("filtered results replaced the target PR with %s#%d", repo, number)
+			}
+			m.Select("o/r", 8)
+			if target := m.notificationView(); target != nil {
+				t.Fatalf("normal selection kept notification focus: %+v", target)
+			}
+		})
+	}
+}
+
+func TestNotificationFallbackKeepsExactPR(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		notice string
+	}{
+		{http.StatusNotFound, "notificationMissing"},
+		{http.StatusServiceUnavailable, "notificationLoadFailed"},
+	} {
+		f := &notificationClient{
+			fakeClient: &fakeClient{pulls: []store.Pull{{Repo: "o/r", Number: 8, Tracked: true, State: "open"}}},
+			err:        &api.Error{Status: tc.status},
+		}
+		m := NewModel(f)
+		if _, err := m.Refresh(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		target := openTestNotification(t, m, EventDraftReady{Repo: "o/r", Number: 7, DraftID: "missing"})
+		if target.notice != tc.notice || target.draft != nil || target.job != nil {
+			t.Fatalf("fallback = %+v; want notice %s", target, tc.notice)
+		}
+		_ = ui.Render(m.View, 1180, 760, 1)
+		if repo, number := m.Selection(); repo != "o/r" || number != 7 {
+			t.Fatalf("fallback selected unrelated PR %s#%d", repo, number)
+		}
+	}
+}
+
+func TestNotificationDraftShowsUnpublishedFindingDetails(t *testing.T) {
+	m := NewModel(&fakeClient{})
+	d := draft("older")
+	d.Status = store.DraftPosted
+	d.Posted = &store.PostRecord{Dropped: []string{"b"}}
+	d.Findings = []finding.Finding{
+		{ID: "b", Kind: finding.KindBug, Title: "Dropped bug", Scenario: "Dropped bug scenario"},
+		{ID: "i", Kind: finding.KindInvestigate, Title: "Investigation", Evidence: []finding.Ref{{Note: "Investigation evidence"}}},
+		{ID: "k", Kind: finding.KindBug, Title: "Kept bug"},
+	}
+	m.SetExpanded("b", true)
+	m.SetExpanded("i", true)
+	m.SetDropped(d.ID, "k", true)
+	tt := ui.NewTester(func(c *ui.Context) {
+		m.notificationObject(c, &notificationDetail{repo: "o/r", number: 7, draft: &d, preview: "Not posted:\n- b: dropped\n- i: investigate"})
+	}, 1180, 760)
+	for _, detail := range []string{"Dropped bug scenario", "Investigation evidence"} {
+		if _, ok := tt.Find(detail); !ok {
+			t.Errorf("focused draft is missing %q", detail)
+		}
+	}
+	if _, ok := tt.AccessByRole(ui.RoleButton, m.Text("keepBtn")); ok {
+		t.Error("focused draft exposes a keep action")
+	}
+	skipped := m.Text("skippedBtn")
+	count := 0
+	for _, label := range tt.Texts() {
+		if label == skipped {
+			count++
+		}
+	}
+	if count != 2 {
+		t.Errorf("showing %d skipped markers; want 2 (dropped bug and investigation)", count)
+	}
+	if _, ok := tt.AccessByRole(ui.RoleButton, skipped); ok {
+		t.Error("focused draft exposes a clickable skipped marker")
+	}
+}
+
+func TestNotificationOpenDraftShowsLocalSkip(t *testing.T) {
+	m := NewModel(&fakeClient{})
+	d := draft("open")
+	d.Findings = []finding.Finding{{ID: "b", Kind: finding.KindBug, Title: "Locally skipped bug"}}
+	m.SetDropped(d.ID, "b", true)
+	tt := ui.NewTester(func(c *ui.Context) {
+		m.notificationObject(c, &notificationDetail{repo: "o/r", number: 7, draft: &d})
+	}, 1180, 760)
+	skipped := m.Text("skippedBtn")
+	if _, ok := tt.Find(skipped); !ok {
+		t.Fatal("open draft notification did not show the local skip")
+	}
+	if _, ok := tt.AccessByRole(ui.RoleButton, skipped); ok {
+		t.Error("open draft notification exposes a clickable skipped marker")
+	}
+}
+
+func TestNotificationPreviewUsesLocalSkipsOnlyBeforePosting(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		posted *store.PostRecord
+		drops  []string
+	}{
+		{name: "open", drops: []string{"b"}},
+		{name: "posted since ready notification", posted: &store.PostRecord{Dropped: []string{"s"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := draft("notified")
+			if tc.posted != nil {
+				d.Posted, d.Status = tc.posted, store.DraftPosted
+			}
+			f := &notificationClient{fakeClient: &fakeClient{}, draft: d}
+			m := NewModel(f)
+			m.SetDropped(d.ID, "b", true)
+			target := openTestNotification(t, m, EventDraftReady{Repo: "o/r", Number: 7, DraftID: d.ID})
+			if target.draft == nil {
+				t.Fatalf("open notification did not load draft: %+v", target)
+			}
+			if !slices.Equal(f.previewDrops, tc.drops) {
+				t.Errorf("preview requested drops %v, want %v", f.previewDrops, tc.drops)
+			}
+		})
+	}
+}
+
+func TestNotificationJobPRShowsGitHubLinkWithoutPullRecord(t *testing.T) {
+	job := store.Job{ID: 1, Repo: "o/r", Number: 7, Status: store.JobStatusError}
+	m := NewModel(&fakeClient{jobs: []store.Job{job}})
+	if _, err := m.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	target := openTestNotification(t, m, EventJobError{Repo: "o/r", Number: 7, JobID: 1})
+	m.showNotificationPR(target)
+	groups := m.Groups()
+	item, found := findPRItem(groups, "o/r", 7)
+	if !found || item.HTMLURL != "" {
+		t.Fatalf("expected a job-only PR without a stored URL, got %+v", item)
+	}
+	tt := ui.NewTester(func(c *ui.Context) {
+		m.detail(c, []store.Job{job}, groups, groups)
+	}, 1180, 760)
+	if _, ok := tt.AccessByRole(ui.RoleLink, m.Text("openGitHub")+" ->"); !ok {
+		t.Error("job-only PR is missing its GitHub link")
+	}
+}
+
+func TestLeavingNotificationFocusRetainsPR(t *testing.T) {
+	for _, control := range []string{"filterPending", "wbModeJobs"} {
+		t.Run(control, func(t *testing.T) {
+			other := draft("different-pr")
+			other.Number = 8
+			m := NewModel(&fakeClient{status: api.Status{Language: "en"}, drafts: []store.Draft{other}})
+			if _, err := m.Refresh(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			m.Select("o/r", 7)
+			m.notification = &notificationDetail{repo: "o/r", number: 7, loading: true}
+			tt := ui.NewTester(m.View, 1180, 760)
+			tab, ok := tt.AccessByRole(ui.RoleTab, m.Text(control))
+			if !ok {
+				t.Fatalf("missing tab %q", control)
+			}
+			tt.ClickAt(tab.Bounds.X+tab.Bounds.W/2, tab.Bounds.Y+tab.Bounds.H/2)
+			if target := m.notificationView(); target == nil || target.loading || target.number != 7 {
+				t.Fatalf("control %q did not exit focus to the target PR: %+v", control, target)
+			}
+			if repo, number := m.Selection(); repo != "o/r" || number != 7 {
+				t.Fatalf("control %q switched selection to %s#%d", control, repo, number)
+			}
+		})
+	}
+}
+
+func TestViewNotificationPRRedrawsImmediately(t *testing.T) {
+	m := NewModel(&fakeClient{})
+	pending := &notificationDetail{repo: "o/r", number: 7, loading: true}
+	m.notification = pending
+	redraws := 0
+	m.Redraw = func() {
+		redraws++
+		if target := m.notificationView(); target == nil || target.loading || target.number != 7 {
+			t.Fatalf("redraw saw %+v; want PR view with no loading state", target)
+		}
+	}
+	m.showNotificationPR(pending)
+	if redraws != 1 {
+		t.Fatalf("got %d redraws; want 1 without waiting for the lookup", redraws)
+	}
+}
