@@ -34,8 +34,15 @@ jobs:
           fi
       - name: Vet Go packages
         run: go vet ./internal/... ./cmd/margo/...
-      - name: Run race tests
-        run: go test -race -count=1 ./...
+      - name: Run race tests with coverage
+        run: go test -race -count=1 -covermode=atomic -coverprofile=coverage.out ./...
+      - name: Upload coverage profile
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage-linux
+          path: coverage.out
+          if-no-files-found: warn
       - name: Vet Windows packages
         env:
           GOOS: windows
