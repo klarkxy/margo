@@ -51,8 +51,11 @@ func (s *Service) unclaimableRepos() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var repos []string
+	for repo := range s.pendingReconcile {
+		repos = append(repos, repo)
+	}
 	for repo, status := range s.repoAccess {
-		if status.Blocked {
+		if status.Blocked && !s.pendingReconcile[repo] {
 			repos = append(repos, repo)
 		}
 	}
@@ -60,7 +63,7 @@ func (s *Service) unclaimableRepos() []string {
 		// Readable private repos can run jobs without treating their absence
 		// from owner discovery as a reason to close their pulls.
 		status := s.repoAccess[repo]
-		if !status.Blocked && status.ReadPulls != gh.AccessAvailable && status.WriteReview != gh.AccessAvailable {
+		if !s.pendingReconcile[repo] && !status.Blocked && status.ReadPulls != gh.AccessAvailable && status.WriteReview != gh.AccessAvailable {
 			repos = append(repos, repo)
 		}
 	}
@@ -131,19 +134,23 @@ func (s *Service) checkRepoAccess(ctx context.Context, cfg store.Config) bool {
 		owner, _, _ := splitRepo(key)
 		if !owners[owner] {
 			delete(s.vanishedPrivate, key)
-		} else if s.discoveryAuthoritative[owner] {
+		} else {
 			confirmMissing[key] = true
-			includeVanished(key, true)
+			includeVanished(key, s.discoveryAuthoritative[owner])
 		}
 	}
 	now := s.now()
 	for key, deadline := range s.vanishedUnknown {
 		owner, _, _ := splitRepo(key)
 		status := s.repoAccess[key]
-		if !owners[owner] || (!now.Before(deadline) && status.ReadPulls != gh.AccessAvailable && status.WriteReview != gh.AccessAvailable) {
+		if !owners[owner] {
 			delete(s.vanishedUnknown, key)
-		} else if s.discoveryAuthoritative[owner] {
-			includeVanished(key, now.Sub(status.CheckedAt) >= blockedAccessInterval)
+		} else if s.discoveryAuthoritative[owner] && !now.Before(deadline) && !status.Blocked &&
+			status.ReadPulls != gh.AccessAvailable && status.WriteReview != gh.AccessAvailable {
+			s.holdForReconciliationLocked(key)
+			delete(s.vanishedUnknown, key)
+		} else {
+			includeVanished(key, s.discoveryAuthoritative[owner] && now.Sub(status.CheckedAt) >= blockedAccessInterval)
 		}
 	}
 	for key := range s.repoAccess {
@@ -196,7 +203,8 @@ func (s *Service) probeRepoAccess(ctx context.Context, repos []store.RepoConfig,
 				s.mu.Lock()
 				previous := s.repoAccess[key]
 				vanishedPrivate := s.vanishedPrivate[key]
-				unknownVisibility := !s.vanishedUnknown[key].IsZero()
+				unknownUntil := s.vanishedUnknown[key]
+				unknownVisibility := !unknownUntil.IsZero()
 				s.mu.Unlock()
 				rateLimited := func() bool {
 					remaining, reset, ok := s.github.RateLimit()
@@ -226,9 +234,17 @@ func (s *Service) probeRepoAccess(ctx context.Context, repos []store.RepoConfig,
 					continue
 				}
 				probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-				status := check.Repo(probeCtx, owner, repo, now, confirmMissing[key] || (wasBlocked && !unknownVisibility))
+				confirm := confirmMissing[key]
+				if wasBlocked {
+					confirm = !unknownVisibility
+				}
+				status := check.Repo(probeCtx, owner, repo, now, confirm)
 				cancel()
-				if status.WriteReview == gh.AccessUndetermined && !status.PublicPullAccess && wasBlocked {
+				invitationGone := unknownVisibility && status.MissingWithoutInvite
+				canReconcile := status.KnownPublic || status.ExcludedFromOwnerWatch || status.RenamedTo != "" ||
+					(invitationGone && !now.Before(unknownUntil))
+				if status.WriteReview == gh.AccessUndetermined && !status.PublicPullAccess && wasBlocked &&
+					!invitationGone && !(canReconcile && (vanishedPrivate || unknownVisibility)) {
 					status.Blocked = true
 					if status.InviteURL == "" {
 						status.InviteURL = previous.InviteURL
@@ -242,9 +258,11 @@ func (s *Service) probeRepoAccess(ctx context.Context, repos []store.RepoConfig,
 					s.repoAccess = make(map[string]gh.RepoAccess)
 				}
 				s.repoAccess[key] = status
-				canReconcile := status.KnownPublic || status.ExcludedFromOwnerWatch || status.RenamedTo != ""
 				canReview := status.ReadPulls == gh.AccessAvailable || status.WriteReview == gh.AccessAvailable
 				var visibilityErr error
+				if canReconcile && (vanishedPrivate || unknownVisibility) {
+					s.holdForReconciliationLocked(key)
+				}
 				if canReconcile {
 					delete(s.vanishedUnknown, key)
 				}
@@ -285,4 +303,11 @@ func (s *Service) probeRepoAccess(ctx context.Context, repos []store.RepoConfig,
 		return true
 	}
 	return false
+}
+
+func (s *Service) holdForReconciliationLocked(repo string) {
+	if s.pendingReconcile == nil {
+		s.pendingReconcile = make(map[string]bool)
+	}
+	s.pendingReconcile[repo] = true
 }

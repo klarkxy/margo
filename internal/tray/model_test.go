@@ -1466,6 +1466,11 @@ func TestDaemonHealthTicker(t *testing.T) {
 	if got := m.discoveryHealthLabels(status.Health); !reflect.DeepEqual(got, want) {
 		t.Fatalf("degraded health labels = %v, want %v", got, want)
 	}
+	status.Health.PollSummary = &api.PollSummary{FailureKind: "open_pulls"}
+	want = []string{"Discovery paused", "Could not read open pull requests", "Last successful poll: " + now.UTC().Format(time.RFC3339)}
+	if got := m.discoveryHealthLabels(status.Health); !reflect.DeepEqual(got, want) {
+		t.Fatalf("open-pull DB failure labels = %v, want %v", got, want)
+	}
 	_ = ui.Render(m.View, 900, 600, 1)
 }
 

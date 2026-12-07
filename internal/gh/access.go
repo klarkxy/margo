@@ -33,6 +33,7 @@ type RepoAccess struct {
 	PublicPullAccess       bool   `json:"-"`
 	KnownPublic            bool   `json:"-"`
 	KnownPrivate           bool   `json:"-"`
+	MissingWithoutInvite   bool   `json:"-"`
 	ExcludedFromOwnerWatch bool   `json:"-"`
 	RenamedTo              string `json:"-"`
 }
@@ -44,12 +45,13 @@ const accessQuery = `query($owner:String!,$name:String!){
 
 // AccessCheck is a single scan. Account-wide results are shared across its repo probes.
 type AccessCheck struct {
-	client      *Client
-	token       string
-	login       string
-	inviteMu    sync.Mutex
-	invitations map[string]accessInvite
-	rateLimited atomic.Bool
+	client          *Client
+	token           string
+	login           string
+	inviteMu        sync.Mutex
+	invitations     map[string]accessInvite
+	invitesComplete bool
+	rateLimited     atomic.Bool
 }
 
 func (a *AccessCheck) RateLimited() bool { return a.rateLimited.Load() }
@@ -151,8 +153,11 @@ func (a *AccessCheck) Repo(ctx context.Context, owner, repo string, now time.Tim
 	if verified {
 		status.ExcludedFromOwnerWatch = r.IsFork || r.IsArchived || r.IsDisabled
 	}
+	var invitesComplete bool
 	if status.WriteReview != AccessAvailable && !IsTransient(err) {
-		if invite, ok := a.invitation(ctx, fullName); ok {
+		invite, ok, complete := a.invitation(ctx, fullName)
+		invitesComplete = complete
+		if ok {
 			status.WriteReview, status.InviteURL = AccessPending, githubInviteURL(invite.HTMLURL)
 			if invite.Repository.Private != nil {
 				knownPublic = knownPublic || !*invite.Repository.Private
@@ -163,7 +168,7 @@ func (a *AccessCheck) Repo(ctx context.Context, owner, repo string, now time.Tim
 	if a.client.currentToken() != a.token {
 		return base
 	}
-	if status.WriteReview == AccessUndetermined && confirmMissing && code == http.StatusOK && err == nil &&
+	if status.WriteReview == AccessUndetermined && code == http.StatusOK && err == nil &&
 		ctx.Err() == nil && strings.EqualFold(response.Data.Viewer.Login, a.login) && r == nil && len(response.Errors) > 0 {
 		missing := true
 		for _, failure := range response.Errors {
@@ -172,7 +177,8 @@ func (a *AccessCheck) Repo(ctx context.Context, owner, repo string, now time.Tim
 				break
 			}
 		}
-		if missing {
+		status.MissingWithoutInvite = missing && invitesComplete
+		if missing && confirmMissing {
 			status.ReadPulls, status.WriteReview = AccessNoAccess, AccessNoAccess
 		}
 	}
@@ -182,23 +188,24 @@ func (a *AccessCheck) Repo(ctx context.Context, owner, repo string, now time.Tim
 	return status
 }
 
-func (a *AccessCheck) invitation(ctx context.Context, fullName string) (accessInvite, bool) {
+func (a *AccessCheck) invitation(ctx context.Context, fullName string) (accessInvite, bool, bool) {
 	if ctx.Err() != nil {
-		return accessInvite{}, false
+		return accessInvite{}, false, false
 	}
 	a.inviteMu.Lock()
 	defer a.inviteMu.Unlock()
 	if a.invitations == nil && ctx.Err() == nil && a.client.currentToken() == a.token {
-		invitations := readAccessPages(ctx, a.client, "/user/repository_invitations?per_page=100",
+		invitations, complete := readAccessPages(ctx, a.client, "/user/repository_invitations?per_page=100",
 			func(item accessInvite) (string, accessInvite) {
 				return item.Repository.FullName, item
 			})
 		if ctx.Err() == nil && a.client.currentToken() == a.token {
 			a.invitations = invitations
+			a.invitesComplete = complete
 		}
 	}
 	invite, ok := a.invitations[strings.ToLower(fullName)]
-	return invite, ok
+	return invite, ok, a.invitesComplete
 }
 
 type accessRepo struct {
@@ -219,27 +226,27 @@ func githubInviteURL(raw string) string {
 	return u.String()
 }
 
-func readAccessPages[T any, V any](ctx context.Context, c *Client, path string, entry func(T) (string, V)) map[string]V {
+func readAccessPages[T any, V any](ctx context.Context, c *Client, path string, entry func(T) (string, V)) (map[string]V, bool) {
 	result := map[string]V{}
 	seen := map[string]bool{}
 	for path != "" {
 		if seen[path] {
-			return nil
+			return nil, false
 		}
 		seen[path] = true
 		status, header, data, err := c.doRaw(ctx, http.MethodGet, path, nil, nil)
 		if err != nil {
-			return nil
+			return nil, false
 		}
 		if status != http.StatusOK {
 			if parseAPIError(http.MethodGet, path, status, header, data, c.currentToken()).Transient() {
-				return nil
+				return nil, false
 			}
-			return map[string]V{}
+			return map[string]V{}, false
 		}
 		var payload []T
 		if err := json.Unmarshal(data, &payload); err != nil || payload == nil {
-			return nil
+			return nil, false
 		}
 		for _, item := range payload {
 			name, value := entry(item)
@@ -250,5 +257,5 @@ func readAccessPages[T any, V any](ctx context.Context, c *Client, path string, 
 		}
 		path = linkNext(header)
 	}
-	return result
+	return result, true
 }

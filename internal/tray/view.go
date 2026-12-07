@@ -536,6 +536,8 @@ func (m *Model) discoveryHealthLabels(health *api.DaemonHealth) []string {
 			labels = append(labels, m.Text("pollSettingsFailed"))
 		case "identity":
 			labels = append(labels, m.Text("pollIdentityFailed"))
+		case "open_pulls":
+			labels = append(labels, m.Text("pollOpenPullsFailed"))
 		}
 		if summary.FailedOwners != 0 || summary.FailedRepos != 0 || summary.SkippedRepos != 0 {
 			labels = append(labels, fmt.Sprintf(m.Text("pollAffected"), summary.FailedOwners, summary.FailedRepos, summary.SkippedRepos))

@@ -428,6 +428,14 @@ func TestFirstOwnerDiscoveryRejectsPartialOpenPullRead(t *testing.T) {
 		t.Fatalf("partial read triggered reconciliation: authoritative=%t probes=%d pull=%s draft=%s errors=%v/%v",
 			s.discoveryAuthoritative["o"], probes.Load(), pull.State, saved.Status, pullErr, draftErr)
 	}
+	if summary := s.Health().PollSummary; summary == nil || summary.FailureKind != "open_pulls" || summary.FailedOwners != 0 {
+		t.Fatalf("discovery DB read reported as owner failure: %+v", summary)
+	}
+	s.discoveryAt["o"] = f.now()
+	f.poll(t)
+	if summary := s.Health().PollSummary; summary == nil || summary.FailureKind != "open_pulls" || summary.FailedOwners != 0 {
+		t.Fatalf("reconciliation DB read reported as owner failure: %+v", summary)
+	}
 }
 
 func TestFirstOwnerDiscoveryChecksMissingReposWithOpenPulls(t *testing.T) {
@@ -742,6 +750,128 @@ func TestRevokedPrivateInvitationDropsLinkAndConfirmsMissing(t *testing.T) {
 		pullErr != nil || pull.State != "open" || draftErr != nil || saved.Status == store.DraftStale {
 		t.Fatalf("restart lost private invitation evidence: access=%+v pull=%s draft=%s errors=%v/%v",
 			status, pull.State, saved.Status, pullErr, draftErr)
+	}
+}
+
+func TestUnknownVisibilityKeepsInvitationBlockPastGrace(t *testing.T) {
+	f := newFixture(t, "all")
+	s := f.svc
+	s.loadConfig = func() (store.Config, error) {
+		return store.Config{Watch: store.WatchConfig{Owners: []string{"o"}}}, nil
+	}
+	const link = "https://github.com/o/r/invitations"
+	var phase atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/user":
+			fmt.Fprint(w, `{"login":"reviewer"}`)
+		case "/users/o":
+			fmt.Fprint(w, `{"type":"User"}`)
+		case "/users/o/repos", "/user/repos":
+			fmt.Fprint(w, `[]`)
+		case "/graphql":
+			if phase.Load() == 2 {
+				http.NotFound(w, r)
+				return
+			}
+			fmt.Fprint(w, `{"data":{"viewer":{"login":"reviewer"},"repository":null},"errors":[{"type":"NOT_FOUND","path":["repository"]}]}`)
+		case "/user/repository_invitations":
+			switch phase.Load() {
+			case 0:
+				fmt.Fprint(w, `[{"repository":{"full_name":"o/r"},"html_url":"`+link+`"}]`)
+			case 1:
+				http.Error(w, "insufficient scope", http.StatusForbidden)
+			default:
+				fmt.Fprint(w, `[]`)
+			}
+		default:
+			t.Errorf("unexpected request: %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	s.github = &gh.Client{BaseURL: server.URL, HTTP: server.Client()}
+	if err := f.db.UpsertPull(store.Pull{Repo: "o/r", Number: 1, State: "open", HeadSHA: "a"}); err != nil {
+		t.Fatal(err)
+	}
+	f.poll(t)
+	for step := int32(0); step < 3; step++ {
+		phase.Store(step)
+		if step != 0 {
+			f.advance(unknownVisibilityGrace)
+			f.poll(t)
+		}
+		status := s.RepoAccess()
+		pull, err := f.db.GetPull("o/r", 1)
+		if len(status) != 1 || !status[0].Blocked || status[0].InviteURL != link ||
+			s.vanishedUnknown["o/r"].IsZero() || err != nil || pull.State != "open" {
+			t.Fatalf("phase %d lost pending invitation hold: access=%+v pull=%s err=%v", step, status, pull.State, err)
+		}
+	}
+	phase.Store(3)
+	f.advance(blockedAccessInterval)
+	f.poll(t)
+	pull, err := f.db.GetPull("o/r", 1)
+	if status := s.RepoAccess(); len(status) != 1 || status[0].Blocked || status[0].InviteURL != "" ||
+		!s.vanishedUnknown["o/r"].IsZero() || err != nil || pull.State != "closed" {
+		t.Fatalf("definitive revocation did not release the hold: access=%+v pull=%s err=%v", status, pull.State, err)
+	}
+}
+
+func TestNonAuthoritativeDiscoveryKeepsPendingAccess(t *testing.T) {
+	f := newFixture(t, "all")
+	s := f.svc
+	s.vanishedPrivate = map[string]bool{"o/private": true}
+	s.vanishedUnknown = map[string]time.Time{"o/unknown": f.now().Add(unknownVisibilityGrace)}
+	s.repoAccess = map[string]gh.RepoAccess{
+		"o/private": {Repo: "o/private", WriteReview: gh.AccessUndetermined},
+		"o/unknown": {Repo: "o/unknown", Blocked: true, InviteURL: "https://github.com/o/unknown/invitations"},
+		"other/r":   {Repo: "other/r", Blocked: true},
+	}
+	private, unknown := s.repoAccess["o/private"], s.repoAccess["o/unknown"]
+	s.checkRepoAccess(t.Context(), store.Config{Watch: store.WatchConfig{Owners: []string{"o"}}})
+	if status := s.RepoAccess(); len(status) != 2 || status[0] != private || status[1] != unknown {
+		t.Fatalf("cleanup discarded access without authoritative discovery: %+v", status)
+	}
+}
+
+func TestVanishedRepoIsUnclaimableUntilReconciled(t *testing.T) {
+	f := newFixture(t, "all")
+	s := f.svc
+	cfg := store.Config{Watch: store.WatchConfig{Owners: []string{"o"}}}
+	s.discovered["o"] = nil
+	s.discoveryAuthoritative["o"] = true
+	s.vanishedPrivate = map[string]bool{"o/r": true}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/user":
+			fmt.Fprint(w, `{"login":"reviewer"}`)
+		case "/graphql":
+			fmt.Fprint(w, `{"data":{"viewer":{"login":"reviewer"},"repository":{"nameWithOwner":"o/r","isPrivate":true,"isArchived":true,"viewerPermission":"READ"}}}`)
+		default:
+			t.Errorf("unexpected request: %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	s.github = &gh.Client{BaseURL: server.URL, HTTP: server.Client()}
+	if err := f.db.UpsertPull(store.Pull{Repo: "o/r", Number: 1, State: "open", HeadSHA: "a"}); err != nil {
+		t.Fatal(err)
+	}
+	id, err := f.db.EnqueueJob(store.JobKindWatch, "o/r", 1, "a", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.checkRepoAccess(t.Context(), cfg)
+	if job, claimed, err := f.db.ClaimNextJob(f.now(), true, s.unclaimableRepos()...); err != nil || claimed {
+		t.Fatalf("job became claimable between probe and reconciliation: job=%+v claimed=%t err=%v", job, claimed, err)
+	}
+	if failed, err := s.reconcileVanishedRepos(t.Context(), nil, cfg); err != nil || len(failed) != 0 {
+		t.Fatalf("reconcile failed: %v / %v", failed, err)
+	}
+	job, err := f.db.GetJob(id)
+	if err != nil || job.Status != store.JobStatusCanceled || len(s.unclaimableRepos()) != 0 {
+		t.Fatalf("reconciliation did not cancel the job and release the hold: status=%s err=%v holds=%v", job.Status, err, s.unclaimableRepos())
 	}
 }
 

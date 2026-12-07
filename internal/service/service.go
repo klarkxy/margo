@@ -60,6 +60,7 @@ type Service struct {
 	discoveryAuthoritative map[string]bool
 	vanishedPrivate        map[string]bool
 	vanishedUnknown        map[string]time.Time
+	pendingReconcile       map[string]bool
 	lastPoll               time.Time
 	polling                bool
 	health                 Health
@@ -547,7 +548,7 @@ func (s *Service) refreshDiscoveredRepos(ctx context.Context, cfg store.Config, 
 				s.logOnce("read open pulls for "+owner, err)
 				if outcome != nil {
 					outcome.openPullsErr = err
-					outcome.ownerFailure(err, s.now())
+					outcome.summary.FailureKind = "open_pulls"
 				}
 				continue
 			}
@@ -601,7 +602,7 @@ func (s *Service) recordOwnerVisibility(owner string, repos []gh.Repo, openRepos
 	missingPrivate := map[string]bool{}
 	next := store.OwnerWatchSnapshot{UnknownUntil: map[string]time.Time{}}
 	for _, name := range openRepos {
-		if seen[name] {
+		if seen[name] || s.pendingReconcile[name] {
 			continue
 		}
 		if known[name] || s.vanishedPrivate[name] {
@@ -639,6 +640,11 @@ func (s *Service) recordOwnerVisibility(owner string, repos []gh.Repo, openRepos
 	for name := range seen {
 		delete(s.vanishedPrivate, name)
 		delete(s.vanishedUnknown, name)
+	}
+	for _, repo := range repos {
+		if !repo.Fork && !repo.Archived && !repo.Disabled {
+			delete(s.pendingReconcile, strings.ToLower(discoveredRepoName(owner, repo)))
+		}
 	}
 	for name := range missingPrivate {
 		if !s.vanishedPrivate[name] && !s.repoAccess[name].Blocked {
@@ -783,7 +789,9 @@ func (s *Service) pollPullsWithSettings(ctx context.Context, cfg store.Config, s
 		if errors.Is(err, context.Canceled) {
 			outcome.cancelled = true
 		} else {
-			outcome.summary.FailureKind = "identity"
+			if outcome.summary.FailureKind == "" {
+				outcome.summary.FailureKind = "identity"
+			}
 			outcome.recordRateError(err, s.now())
 		}
 		return err
@@ -910,9 +918,14 @@ func (s *Service) reconcileVanishedRepos(ctx context.Context, repos []store.Repo
 	}
 	s.mu.Unlock()
 	vanished := map[string][]store.Pull{}
+	open := map[string]bool{}
 	for _, pull := range pulls {
 		key := strings.ToLower(pull.Repo)
-		if pull.State != "open" || watched[key] {
+		if pull.State != "open" {
+			continue
+		}
+		open[key] = true
+		if watched[key] {
 			continue
 		}
 		owner, _, ok := splitRepo(strings.ToLower(pull.Repo))
@@ -942,6 +955,14 @@ func (s *Service) reconcileVanishedRepos(ctx context.Context, repos []store.Repo
 			}
 		}
 	}
+	s.mu.Lock()
+	for repo := range s.pendingReconcile {
+		_, wasClosed := vanished[repo]
+		if watched[repo] || !open[repo] || (wasClosed && failed[repo] == nil) {
+			delete(s.pendingReconcile, repo)
+		}
+	}
+	s.mu.Unlock()
 	return failed, nil
 }
 
