@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"text/tabwriter"
 	"time"
@@ -212,7 +213,11 @@ func runJobsActionContext(ctx context.Context, action string, args []string) int
 	code, _ := jobTerminalExit(job.Status)
 	nextStep := ""
 	if job.Status == store.JobStatusDone && job.DraftID != "" {
-		nextStep = "margo drafts " + job.DraftID
+		nextStep = "margo drafts "
+		if strings.HasPrefix(job.DraftID, "-") {
+			nextStep += "-- "
+		}
+		nextStep += job.DraftID
 	}
 	if *asJSON {
 		return writeJobJSON(struct {

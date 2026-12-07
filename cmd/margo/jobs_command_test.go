@@ -129,6 +129,36 @@ func TestJobsJSONContracts(t *testing.T) {
 	}
 }
 
+func TestJobsWaitNextStepProtectsLeadingDash(t *testing.T) {
+	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
+	db, err := store.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	id, err := db.EnqueueJob(store.JobKindQueued, "o/-r", 1, "abc", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	draftID := "-r-1-abc-1"
+	if err := db.UpdateJob(id, store.JobUpdate{DraftID: &draftID}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.FinishJob(id, store.JobStatusDone, ""); err != nil {
+		t.Fatal(err)
+	}
+	var code int
+	out := captureStdout(t, func() {
+		code = runJobs([]string{"wait", strconv.FormatInt(id, 10), "--json"})
+	})
+	var result struct {
+		NextStep string `json:"next_step"`
+	}
+	if err := json.Unmarshal([]byte(out), &result); err != nil || code != 0 || result.NextStep != "margo drafts -- -r-1-abc-1" {
+		t.Fatalf("wait returned exit %d, stdout %q, JSON error %v", code, out, err)
+	}
+}
+
 func TestJobsWaitContextCancellationLeavesJobQueued(t *testing.T) {
 	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
 	db, err := store.Open()
