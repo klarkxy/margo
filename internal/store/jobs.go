@@ -261,8 +261,8 @@ func finishJob(w serviceWriter, id int64, status, errText string, publication Jo
 	if err != nil {
 		return err
 	}
-	result, err := w.Exec(`UPDATE jobs SET status = ?, error = ?, finished_at = ?, publish_status = ?, publish_error = ?, publish_warnings = ? WHERE id = ? AND status IN (?, ?)`,
-		status, errText, time.Now().UnixMilli(), publication.PublishStatus, publication.PublishError, string(warnings), id, JobStatusRunning, JobStatusQueued)
+	result, err := w.Exec(`UPDATE jobs SET status = ?, error = ?, finished_at = ?, publish_status = ?, publish_error = ?, publish_warnings = ? WHERE id = ?`,
+		status, errText, time.Now().UnixMilli(), publication.PublishStatus, publication.PublishError, string(warnings), id)
 	if err != nil {
 		return err
 	}
