@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -169,5 +170,174 @@ func TestPostWarningsBoundToPRAndClearedByNewPreview(t *testing.T) {
 	}
 	if got := m.WarningsForPR("o/r", 7); len(got) != 0 {
 		t.Fatalf("warnings not cleared %#v", got)
+	}
+}
+
+func TestExternalPostingLeaseHidesReconciliationUntilExpired(t *testing.T) {
+	ctx := context.Background()
+	d := draft("external-post")
+	d.Posting = true
+	d.PublishIntent = &store.PublishIntent{ID: "intent"}
+	f := &fakeClient{drafts: []store.Draft{d}}
+	m := NewModel(f)
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if item := m.Groups()[0].Items[0]; item.Badge != BadgeRunning || item.hasDraftWork() || m.TrayState() != StateBusy {
+		t.Fatalf("live external lease presented as actionable: %#v", item)
+	}
+	if err := m.preparePublish(ctx, d.ID, d.PublishIntent.ID); !errors.Is(err, store.ErrDraftBusy) {
+		t.Fatalf("stale reconcile button should refuse preview: %v", err)
+	}
+	f.drafts[0].Posting = false
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if item := m.Groups()[0].Items[0]; item.Badge != BadgePending || len(item.PendingDrafts) != 1 {
+		t.Fatalf("expired external lease hides reconciliation: %#v", item)
+	}
+}
+
+func TestPublishingDraftHidesNewerSameHeadDraft(t *testing.T) {
+	ctx := context.Background()
+	posting, newer := draft("posting"), draft("newer")
+	posting.HeadSHA, newer.HeadSHA = "same-head", "SAME-HEAD"
+	posting.Posting = true
+	posting.PublishIntent = &store.PublishIntent{ID: "intent"}
+	newer.CreatedAt = posting.CreatedAt.Add(time.Minute)
+	f := &fakeClient{drafts: []store.Draft{posting, newer}}
+	m := NewModel(f)
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if item := m.Groups()[0].Items[0]; item.Badge != BadgeRunning || item.hasDraftWork() {
+		t.Fatalf("same-head draft offered while publication is running: %#v", item)
+	}
+	f.drafts[0].Posting = false
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if item := m.Groups()[0].Items[0]; item.Badge != BadgePending || item.HasDraft || len(item.PendingDrafts) != 1 {
+		t.Fatalf("expected only the pending draft after lease expiry: %#v", item)
+	}
+}
+
+func TestOldDraftCannotRerunWhileCurrentHeadHasPublishWork(t *testing.T) {
+	old, current := draft("old"), draft("current")
+	old.HeadSHA, current.HeadSHA = "aaa", "bbb"
+	item := PRItem{HeadSHA: current.HeadSHA, HasDraft: true, Draft: old, PendingDrafts: []store.Draft{current}}
+	if item.canRerunDraft() {
+		t.Fatal("old draft can rerun a head pending reconciliation")
+	}
+	item.PendingDrafts, item.publishingDrafts = nil, []store.Draft{current}
+	if item.canRerunDraft() {
+		t.Fatal("old draft can rerun a head with an active publish")
+	}
+	item.publishingDrafts = nil
+	if !item.canRerunDraft() {
+		t.Fatal("old draft cannot rerun after publication completes")
+	}
+	item.Draft = current
+	if !item.canRerunDraft() {
+		t.Fatal("current draft lost its existing rerun action")
+	}
+}
+
+func TestPublishErrorKeepsReceiptAndWarningsForThePR(t *testing.T) {
+	ctx := context.Background()
+	for _, reconcile := range []bool{false, true} {
+		d := draft("d1")
+		if reconcile {
+			d.PublishIntent = &store.PublishIntent{ID: "intent"}
+		}
+		receipt := runner.PostResult{ReviewID: 123, HTMLURL: "https://example.test/review/123", Warnings: []string{"comment readback failed"}}
+		wantErr := errors.New("needs reconciliation")
+		f := &fakeClient{drafts: []store.Draft{d}, postErr: wantErr, postResult: &receipt}
+		m := NewModel(f)
+		if err := m.PreparePublish(ctx, d.ID); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.ConfirmPublish(ctx, m.publishState()); !errors.Is(err, wantErr) || !errors.Is(m.ActionError(), wantErr) {
+			t.Fatalf("publish error: %v (action error %v)", err, m.ActionError())
+		}
+		got := m.publishFeedbackForDraft(d)
+		if got.ReviewID != receipt.ReviewID || got.HTMLURL != receipt.HTMLURL || len(got.Warnings) != 1 || got.Warnings[0] != receipt.Warnings[0] {
+			t.Fatalf("missing receipt on reconcile=%v: %#v", reconcile, got)
+		}
+		if _, got := m.recentPublishFeedback("o/r", d.Number+1); got.ReviewID != 0 || len(got.Warnings) != 0 {
+			t.Fatalf("receipt leaked to another PR: %#v", got)
+		}
+		generation := m.publishState()
+		if id, url := m.publishDialogReceipt(generation); id != receipt.ReviewID || url != receipt.HTMLURL {
+			t.Fatalf("failed publish dialog receipt: %d %q", id, url)
+		}
+		m.CancelPublish()
+		f.drafts[0].PublishIntent = &store.PublishIntent{ID: "intent"}
+		if err := m.PreparePublish(ctx, d.ID); err != nil {
+			t.Fatal(err)
+		}
+		m.CancelPublish()
+		if got := m.publishFeedbackForDraft(d); got.ReviewID != receipt.ReviewID || got.HTMLURL != receipt.HTMLURL {
+			t.Fatalf("reopening preview dropped the receipt: %#v", got)
+		}
+	}
+}
+
+func TestPendingDraftReceiptIsVisibleAfterTrayRestart(t *testing.T) {
+	ctx := context.Background()
+	d := draft("receipt")
+	d.Status = store.DraftPosted
+	d.PublishIntent = &store.PublishIntent{ID: "intent"}
+	d.Posted = &store.PostRecord{ReviewID: 123, HTMLURL: "https://example.test/review/123"}
+	m := NewModel(&fakeClient{drafts: []store.Draft{d}})
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.publishFeedbackForDraft(m.Groups()[0].Items[0].PendingDrafts[0]); got.ReviewID != d.Posted.ReviewID || got.HTMLURL != d.Posted.HTMLURL {
+		t.Fatalf("saved receipt missing from details: %#v", got)
+	}
+	if err := m.PreparePublish(ctx, d.ID); err != nil {
+		t.Fatal(err)
+	}
+	generation := m.publishState()
+	if id, url := m.publishDialogReceipt(generation); id != d.Posted.ReviewID || url != d.Posted.HTMLURL {
+		t.Fatalf("saved receipt missing from preview: %d %q", id, url)
+	}
+}
+
+func TestPendingDraftFeedbackDoesNotMixReceiptsAndWarnings(t *testing.T) {
+	ctx := context.Background()
+	a, b, c := draft("a"), draft("b"), draft("c")
+	for _, d := range []*store.Draft{&a, &b, &c} {
+		d.HeadSHA = d.ID
+		d.PublishIntent = &store.PublishIntent{ID: d.ID}
+	}
+	b.Status, c.Status = store.DraftPosted, store.DraftPosted
+	b.Posted = &store.PostRecord{ReviewID: 111, HTMLURL: "https://example.test/review/111"}
+	c.Posted = &store.PostRecord{ReviewID: 222, HTMLURL: "https://example.test/review/222"}
+	f := &fakeClient{drafts: []store.Draft{a, b, c}, postResult: &runner.PostResult{Warnings: []string{"no matching review"}}}
+	m := NewModel(f)
+	if err := m.PreparePublish(ctx, a.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.ConfirmPublish(ctx, m.publishState()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	pending := m.Groups()[0].Items[0].PendingDrafts
+	if len(pending) != 3 {
+		t.Fatalf("pending drafts: %#v", pending)
+	}
+	for _, d := range pending {
+		got := m.publishFeedbackForDraft(d)
+		if d.ID == a.ID {
+			if got.ReviewID != 0 || got.HTMLURL != "" || len(got.Warnings) != 1 {
+				t.Fatalf("receipt from another draft mixed with warning: %#v", got)
+			}
+		} else if d.Posted == nil || got.ReviewID != d.Posted.ReviewID || got.HTMLURL != d.Posted.HTMLURL || len(got.Warnings) != 0 {
+			t.Fatalf("incorrect feedback for draft %s: %#v", d.ID, got)
+		}
 	}
 }

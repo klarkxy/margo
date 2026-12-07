@@ -99,8 +99,16 @@ func newFixture(t *testing.T, who string) *fixture {
 				fmt.Fprint(w, `{"number":1,"title":"t","state":"open","user":{"login":"me"},"html_url":"u","head":{"sha":"aaa"},"base":{"ref":"main"},"draft":false}`)
 			}
 		case "/repos/o/r/pulls/1/reviews":
+			if r.Method == http.MethodGet {
+				fmt.Fprint(w, `[]`)
+				return
+			}
 			f.reviewPosts.Add(1)
 			if status := f.reviewStatus.Load(); status != 0 {
+				if status == http.StatusUnprocessableEntity {
+					http.Error(w, fmt.Sprintf(`{"message":"Validation Failed","errors":[{"message":%q}]}`, strings.Repeat("line must be part of the diff; ", 16)), int(status))
+					return
+				}
 				http.Error(w, `{"message":"review failed: Bearer fake-review-key"}`, int(status))
 				return
 			}
@@ -113,7 +121,7 @@ func newFixture(t *testing.T, who string) *fixture {
 			if before, ok := f.beforePost.Load().(func(context.Context)); ok {
 				before(r.Context())
 			}
-			fmt.Fprint(w, `{"id":123,"html_url":"https://example.test/review/123"}`)
+			fmt.Fprintf(w, `{"id":123,"html_url":"https://example.test/review/123","submitted_at":%q}`, time.Now().Format(time.RFC3339Nano))
 		case "/repos/o/r/pulls/1/reviews/123/comments":
 			if status := f.commentStatus.Load(); status != 0 {
 				http.Error(w, "list comments failed", int(status))
@@ -754,8 +762,10 @@ func setupAutoPostWorkerTest(t *testing.T, kind string, autoPost bool, findings 
 	return f, jobID, draft, logs
 }
 
-func TestWorkerAutoPostPublishesDraft(t *testing.T) {
-	f, jobID, draft, _ := setupAutoPostWorkerTest(t, store.JobKindWatch, true, []finding.Finding{autoPostTestFinding()})
+func TestWorkerAutoPostReportsPendingCommentReconciliation(t *testing.T) {
+	inline := autoPostTestFinding()
+	inline.Inline = true
+	f, jobID, draft, _ := setupAutoPostWorkerTest(t, store.JobKindWatch, true, []finding.Finding{inline})
 	f.commentStatus.Store(http.StatusInternalServerError)
 	if err := f.svc.WorkOnce(context.Background()); err != nil {
 		t.Fatal(err)
@@ -768,16 +778,19 @@ func TestWorkerAutoPostPublishesDraft(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if job.PublishStatus != store.JobPublishPosted || job.PublishError != "" || len(job.PublishWarnings) != 1 ||
-		!strings.Contains(job.PublishWarnings[0], "could not read posted review comments") {
+	if job.PublishStatus != store.JobPublishFailed || !strings.Contains(job.PublishError, "draft publication needs reconciliation") ||
+		!strings.Contains(job.PublishError, "margo post "+draft.ID+" --reconcile") ||
+		len(job.PublishWarnings) != 2 ||
+		!strings.Contains(job.PublishWarnings[0], "could not read posted review comments") ||
+		!strings.Contains(job.PublishWarnings[1], "margo post "+draft.ID+" --reconcile") {
 		t.Fatalf("publication: %+v", job.JobPublication)
 	}
 	loaded, err := f.db.LoadDraft(draft.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if loaded.Status != store.DraftPosted {
-		t.Fatalf("draft status %q", loaded.Status)
+	if loaded.Status != store.DraftPosted || loaded.Posted == nil || loaded.PublishIntent == nil {
+		t.Fatalf("draft lacks receipt with pending reconciliation: %+v", loaded)
 	}
 }
 
@@ -1094,6 +1107,34 @@ func TestWorkerAutoPostDoesNotSuggestRetryingStaleDraft(t *testing.T) {
 	}
 }
 
+func TestWorkerAutoPost422CleanupDoesNotReportPosted(t *testing.T) {
+	f, jobID, draft, _ := setupAutoPostWorkerTest(t, store.JobKindWatch, true, []finding.Finding{autoPostTestFinding()})
+	f.reviewStatus.Store(http.StatusUnprocessableEntity)
+	if err := f.svc.WorkOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { j, _ := f.db.GetJob(jobID); return j.Status == store.JobStatusDone })
+	job, err := f.db.GetJob(jobID)
+	if err != nil || job.PublishStatus != store.JobPublishFailed || len(job.PublishWarnings) != 1 ||
+		strings.Contains(job.PublishError, "margo post ") || !strings.Contains(job.PublishWarnings[0], "margo post "+draft.ID+" to preview and confirm") || f.reviewPosts.Load() != 1 {
+		t.Fatalf("cleanup was not reported as an unposted draft: %+v, %v", job.JobPublication, err)
+	}
+}
+
+func TestWorkerAutoPostDefinitiveRejectionDoesNotReportPossiblePublish(t *testing.T) {
+	f, jobID, draft, _ := setupAutoPostWorkerTest(t, store.JobKindWatch, true, []finding.Finding{autoPostTestFinding()})
+	f.reviewStatus.Store(http.StatusForbidden)
+	if err := f.svc.WorkOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { j, _ := f.db.GetJob(jobID); return j.Status == store.JobStatusDone })
+	job, err := f.db.GetJob(jobID)
+	if err != nil || job.PublishStatus != store.JobPublishFailed || !strings.Contains(job.PublishError, "403") || len(job.PublishWarnings) != 1 ||
+		!strings.Contains(job.PublishWarnings[0], "no review was sent; run margo post "+draft.ID+" to preview and confirm") {
+		t.Fatalf("definitive rejection should explain that no review was sent: %+v, %v", job.JobPublication, err)
+	}
+}
+
 func TestWorkerAutoPostFailureLeavesDraftOpenUnclaimedAndLogs(t *testing.T) {
 	f, jobID, draft, logs := setupAutoPostWorkerTest(t, store.JobKindWatch, true, []finding.Finding{autoPostTestFinding()})
 	f.reviewStatus.Store(http.StatusInternalServerError)
@@ -1146,8 +1187,8 @@ func TestWorkerAutoPostFailureLeavesDraftOpenUnclaimedAndLogs(t *testing.T) {
 		t.Helper()
 		if job.Status != store.JobStatusDone || job.Error != "" || job.PublishStatus != store.JobPublishFailed ||
 			!strings.Contains(job.PublishError, "500") || len(job.PublishWarnings) != 1 ||
-			!strings.Contains(job.PublishWarnings[0], "The review may already be on GitHub. Check the PR first") ||
-			!strings.Contains(job.PublishWarnings[0], "margo post "+draft.ID) {
+			!strings.Contains(job.PublishWarnings[0], "margo post "+draft.ID+" --reconcile") ||
+			!strings.Contains(job.PublishError, "margo post "+draft.ID+" --reconcile") {
 			t.Fatalf("status=%q error=%q publication=%+v", job.Status, job.Error, job.JobPublication)
 		}
 		if !strings.HasSuffix(job.PublishError, "review failed: Bearer [REDACTED]") {

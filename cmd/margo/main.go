@@ -68,7 +68,7 @@ func usage() {
   margo pr <owner/repo#N | PR URL> [--queue] [--json] [-v] [--model ID] [--effort LEVEL] [--plan survey|groups] [--intensity light|medium|heavy] [--timeout DURATION] [--full]
   margo drafts [draft ID] [--json]
   margo drafts preview <draft ID> [--drop finding-id[,finding-id...]] [--json]
-  margo post <draft ID> [--drop finding-id[,finding-id...]] [--yes] [--json]
+  margo post <draft ID> [--reconcile | [--drop finding-id[,finding-id...]] [--yes]] [--json]
   margo discard <draft ID>
   margo jobs [job ID] [--json]
   margo jobs wait <job ID> [--json] [--timeout DURATION]
@@ -90,7 +90,7 @@ func exitCode(err error) int {
 	if errors.Is(err, runner.ErrUsage) || errors.Is(err, store.ErrInvalidDraftID) {
 		return 2
 	}
-	if errors.Is(err, runner.ErrRefused) || errors.Is(err, store.ErrJobNotRetryable) || errors.Is(err, store.ErrJobNotDiscardable) || errors.Is(err, store.ErrDraftPosted) || errors.Is(err, store.ErrDraftBusy) || errors.Is(err, store.ErrDraftNotOpen) {
+	if errors.Is(err, runner.ErrRefused) || errors.Is(err, store.ErrJobNotRetryable) || errors.Is(err, store.ErrJobNotDiscardable) || errors.Is(err, store.ErrDraftPosted) || errors.Is(err, store.ErrDraftBusy) || errors.Is(err, store.ErrDraftNotOpen) || errors.Is(err, store.ErrPublishPending) {
 		return 3
 	}
 	return 1

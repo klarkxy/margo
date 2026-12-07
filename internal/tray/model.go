@@ -40,6 +40,7 @@ type Client interface {
 	RetryJob(ctx context.Context, id int64) error
 	DiscardJob(ctx context.Context, id int64) error
 	PostDraft(ctx context.Context, id string, drop []string) (runner.PostResult, error)
+	ReconcileDraft(ctx context.Context, id, intentID string) (runner.PostResult, error)
 	DiscardDraft(ctx context.Context, id string) error
 	Pause(ctx context.Context) error
 	Resume(ctx context.Context) error
@@ -87,7 +88,7 @@ type notifyKey struct {
 func resolvedDrafts(drafts []store.Draft) map[string]bool {
 	resolved := map[string]bool{}
 	for _, draft := range drafts {
-		if draft.Status == store.DraftPosted || draft.Status == store.DraftDiscarded {
+		if (draft.Status == store.DraftPosted && draft.PublishIntent == nil) || draft.Status == store.DraftDiscarded {
 			resolved[draft.ID] = true
 		}
 	}
@@ -134,6 +135,40 @@ type PRItem struct {
 	Jobs                []store.Job
 	Draft               store.Draft
 	HasDraft            bool
+	PendingDrafts       []store.Draft
+	publishingDrafts    []store.Draft
+}
+
+func (item PRItem) hasDraftWork() bool {
+	return item.HasDraft || len(item.PendingDrafts) != 0
+}
+
+func (item PRItem) hasCurrentHeadDraftWork() bool {
+	if item.HeadSHA == "" {
+		return item.hasDraftWork() || len(item.publishingDrafts) != 0
+	}
+	if item.HasDraft && strings.EqualFold(item.Draft.HeadSHA, item.HeadSHA) {
+		return true
+	}
+	return item.hasPublishWorkAt(item.HeadSHA)
+}
+
+func (item PRItem) hasPublishWorkAt(head string) bool {
+	for _, drafts := range [][]store.Draft{item.PendingDrafts, item.publishingDrafts} {
+		for _, draft := range drafts {
+			if strings.EqualFold(draft.HeadSHA, head) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (item PRItem) canRerunDraft() bool {
+	if item.HeadSHA == "" {
+		return len(item.PendingDrafts) == 0 && len(item.publishingDrafts) == 0
+	}
+	return !item.hasPublishWorkAt(item.HeadSHA)
 }
 
 type RepoGroup struct {
@@ -209,14 +244,16 @@ type autoPostConfirmation struct {
 }
 
 type publishConfirmation struct {
-	draftID string
-	repo    string
-	number  int
-	headSHA string
-	kept    int
-	total   int
-	preview string
-	drops   []string
+	draftID  string
+	intentID string
+	repo     string
+	number   int
+	headSHA  string
+	kept     int
+	total    int
+	preview  string
+	drops    []string
+	posted   *store.PostRecord
 
 	generation uint64
 	canceled   bool
@@ -313,13 +350,14 @@ type Model struct {
 	confirmReload    bool
 	confirmAutoPost  *autoPostConfirmation
 
-	confirmPublish      *publishConfirmation
-	posting             *publishConfirmation
-	draftGenerations    map[string]uint64
-	postWarnings        []string
-	postWarningsDraftID string
-	postWarningsRepo    string
-	postWarningsNumber  int
+	confirmation       *publishConfirmation
+	posting            *publishConfirmation
+	draftGenerations   map[string]uint64
+	previewGeneration  uint64
+	postFeedback       runner.PostResult
+	postFeedbackDraft  string
+	postFeedbackRepo   string
+	postFeedbackNumber int
 }
 
 func NewModel(client Client) *Model {
@@ -425,8 +463,9 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 	m.mu.Unlock()
 
 	openDrafts := map[string]store.Draft{}
+	publishing := m.publishingDraftIDs(jobs, drafts)
 	for _, draft := range drafts {
-		if draft.Status == store.DraftOpen {
+		if actionableDraft(draft, publishing) {
 			openDrafts[draft.ID] = draft
 		}
 	}
@@ -485,7 +524,7 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 			draftNotificationsComplete = false
 			break
 		}
-		if err != nil || draft.Status != store.DraftPosted {
+		if err != nil || draft.Status != store.DraftPosted || draft.PublishIntent != nil {
 			continue
 		}
 		events = append(events, EventDraftPosted{Repo: candidate.job.Repo, Number: candidate.job.Number, DraftID: candidate.job.DraftID, Findings: countPostable(draft.Findings), JobID: candidate.job.ID})
@@ -597,6 +636,36 @@ func (m *Model) refreshSnapshot() (api.Status, []store.Job, []store.Pull, []stor
 	return m.status, append([]store.Job(nil), m.jobs...), append([]store.Pull(nil), m.pulls...), append([]store.Draft(nil), m.drafts...), m.lastErr, m.online, refresh
 }
 
+func (m *Model) publishingDraftIDs(jobs []store.Job, drafts []store.Draft) map[string]bool {
+	ids := make(map[string]bool)
+	m.mu.Lock()
+	if m.posting != nil {
+		ids[m.posting.draftID] = true
+	}
+	m.mu.Unlock()
+	intents := make(map[string]time.Time)
+	for _, draft := range drafts {
+		if draft.Posting {
+			ids[draft.ID] = true
+		}
+		if draft.PublishIntent != nil {
+			intents[draft.ID] = draft.CreatedAt
+		}
+	}
+	for _, job := range jobs {
+		created, hasIntent := intents[job.DraftID]
+		if hasIntent && job.Kind == store.JobKindWatch && job.Status == store.JobStatusRunning && job.PublishStatus != store.JobPublishFailed &&
+			(job.StartedAt == nil || !job.StartedAt.After(created)) {
+			ids[job.DraftID] = true
+		}
+	}
+	return ids
+}
+
+func actionableDraft(draft store.Draft, publishing map[string]bool) bool {
+	return !publishing[draft.ID] && (draft.Status == store.DraftOpen || draft.PublishIntent != nil)
+}
+
 func (m *Model) TrayState() State {
 	status, jobs, _, drafts, _, online := m.Snapshot()
 	if !online {
@@ -617,8 +686,9 @@ func (m *Model) TrayState() State {
 			return StateError
 		}
 	}
+	publishing := m.publishingDraftIDs(jobs, drafts)
 	for _, draft := range drafts {
-		if draft.Status == store.DraftOpen {
+		if actionableDraft(draft, publishing) {
 			return StatePending
 		}
 	}
@@ -626,6 +696,9 @@ func (m *Model) TrayState() State {
 		if job.Status == store.JobStatusRunning || job.Status == store.JobStatusQueued {
 			return StateBusy
 		}
+	}
+	if len(publishing) != 0 {
+		return StateBusy
 	}
 	return StateIdle
 }
@@ -653,8 +726,9 @@ func (m *Model) Tooltip() string {
 			errorsCount++
 		}
 	}
+	publishing := m.publishingDraftIDs(jobs, drafts)
 	for _, draft := range drafts {
-		if draft.Status == store.DraftOpen {
+		if actionableDraft(draft, publishing) {
 			pending++
 		}
 	}
@@ -714,18 +788,26 @@ func (m *Model) Groups() []RepoGroup {
 			item.Jobs = append(item.Jobs, job)
 		}
 	}
+	publishing := m.publishingDraftIDs(jobs, drafts)
 	for _, draft := range drafts {
-		if draft.Status == store.DraftPosted {
+		if publishing[draft.ID] {
+			item := ensure(draft.Owner+"/"+draft.Repo, draft.Number)
+			item.publishingDrafts = append(item.publishingDrafts, draft)
+			continue
+		}
+		if draft.Status == store.DraftPosted && draft.PublishIntent == nil {
 			if item := items[key(draft.Owner+"/"+draft.Repo, draft.Number)]; item != nil && item.HeadSHA != "" && strings.EqualFold(draft.HeadSHA, item.HeadSHA) {
 				item.ReviewedCurrentHead = true
 			}
 			continue
 		}
-		if draft.Status != store.DraftOpen {
+		if !actionableDraft(draft, publishing) {
 			continue
 		}
 		item := ensure(draft.Owner+"/"+draft.Repo, draft.Number)
-		if !item.HasDraft || draft.CreatedAt.After(item.Draft.CreatedAt) {
+		if draft.PublishIntent != nil {
+			item.PendingDrafts = append(item.PendingDrafts, draft)
+		} else if !item.HasDraft || draft.CreatedAt.After(item.Draft.CreatedAt) {
 			item.Draft = draft
 			item.HasDraft = true
 		}
@@ -739,6 +821,10 @@ func (m *Model) Groups() []RepoGroup {
 	groups := map[string][]PRItem{}
 	const maxTrackedHistoryJobs = 3
 	for _, item := range items {
+		if item.HasDraft && item.hasPublishWorkAt(item.Draft.HeadSHA) {
+			item.Draft = store.Draft{}
+			item.HasDraft = false
+		}
 		sort.Slice(item.Jobs, func(i, j int) bool { return item.Jobs[i].ID > item.Jobs[j].ID })
 		if len(item.Jobs) > maxTrackedHistoryJobs {
 			filtered := item.Jobs[:0]
@@ -810,8 +896,11 @@ func badgeFor(item PRItem, resolved map[string]bool) Badge {
 			return BadgeError
 		}
 	}
-	if item.HasDraft {
+	if item.hasDraftWork() {
 		return BadgePending
+	}
+	if len(item.publishingDrafts) != 0 {
+		return BadgeRunning
 	}
 	for _, job := range item.Jobs {
 		if job.Status == store.JobStatusRunning {
@@ -848,6 +937,14 @@ func (m *Model) SetDropped(draftID, findingID string, dropped bool) {
 	defer m.mu.Unlock()
 	if m.drops[draftID] == nil {
 		m.drops[draftID] = map[string]bool{}
+		for _, draft := range m.drafts {
+			if draft.ID == draftID {
+				for _, id := range draft.RetryDrops {
+					m.drops[draftID][id] = true
+				}
+				break
+			}
+		}
 	}
 	if dropped {
 		m.drops[draftID][findingID] = true
@@ -858,6 +955,10 @@ func (m *Model) SetDropped(draftID, findingID string, dropped bool) {
 
 func (m *Model) DropList(draftID string) []string {
 	m.mu.Lock()
+	if m.drops[draftID] == nil {
+		m.mu.Unlock()
+		return nil
+	}
 	ids := make([]string, 0, len(m.drops[draftID]))
 	for id, dropped := range m.drops[draftID] {
 		if dropped {
@@ -867,6 +968,13 @@ func (m *Model) DropList(draftID string) []string {
 	m.mu.Unlock()
 	sort.Strings(ids)
 	return ids
+}
+
+func (m *Model) draftDropList(draft store.Draft) []string {
+	if drops := m.DropList(draft.ID); drops != nil {
+		return drops
+	}
+	return draft.RetryDrops
 }
 
 func (m *Model) IsExpanded(id string) bool {
@@ -937,8 +1045,8 @@ func (m *Model) DiscardDraft(ctx context.Context, id string) error {
 func (m *Model) finishDraftLocked(id string) {
 	delete(m.drops, id)
 	m.draftGenerations[id]++
-	if m.confirmPublish != nil && m.confirmPublish.draftID == id {
-		m.confirmPublish = nil
+	if m.confirmation != nil && m.confirmation.draftID == id {
+		m.confirmation = nil
 	}
 }
 
@@ -971,38 +1079,63 @@ func (m *Model) RetryAll(ctx context.Context) error {
 }
 
 func (m *Model) PreparePublish(ctx context.Context, draftID string) error {
-	m.beginAction()
+	return m.preparePublish(ctx, draftID, "")
+}
+
+func (m *Model) preparePublish(ctx context.Context, draftID, intentID string) error {
+	return m.publishPreviewAction(draftID, intentID)(ctx)
+}
+
+func (m *Model) publishPreviewAction(draftID, intentID string) func(context.Context) error {
 	m.mu.Lock()
-	generation := m.draftGenerations[draftID]
+	m.actionErr = nil
+	m.confirmation = nil
+	m.previewGeneration++
+	generation := m.previewGeneration
+	draftGeneration := m.draftGenerations[draftID]
 	m.mu.Unlock()
+	return func(ctx context.Context) error {
+		return m.loadPublishPreview(ctx, draftID, intentID, generation, draftGeneration)
+	}
+}
+
+func (m *Model) loadPublishPreview(ctx context.Context, draftID, intentID string, generation, draftGeneration uint64) error {
 	drop := m.DropList(draftID)
 	previewDraft, preview, err := m.client.DraftPreview(ctx, draftID, drop)
-	if err != nil {
-		return m.record(err)
-	}
 	unavailable := errors.New(m.Text("publishClosed"))
-	kept, total := postableCounts(previewDraft.Findings, dropSet(drop))
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.draftGenerations[draftID] != generation {
+	if generation != m.previewGeneration || draftGeneration != m.draftGenerations[draftID] {
 		return nil
 	}
-	m.postWarnings = nil
-	m.postWarningsDraftID = ""
-	if previewDraft.Status != store.DraftOpen || previewDraft.Posted != nil {
-		m.actionErr = unavailable
-		return unavailable
+	if err != nil {
+		m.actionErr = err
+		return err
 	}
-	m.confirmPublish = &publishConfirmation{
-		draftID:    draftID,
-		repo:       strings.ToLower(previewDraft.Owner + "/" + previewDraft.Repo),
-		number:     previewDraft.Number,
-		headSHA:    previewDraft.HeadSHA,
-		kept:       kept,
-		total:      total,
-		preview:    preview,
-		drops:      drop,
-		generation: generation,
+	m.postFeedback.Warnings = nil
+	if previewDraft.Posting || (m.posting != nil && m.posting.draftID == draftID) {
+		m.actionErr = store.ErrDraftBusy
+		return m.actionErr
+	}
+	if intentID != "" && (previewDraft.PublishIntent == nil || previewDraft.PublishIntent.ID != intentID) {
+		m.actionErr = fmt.Errorf("publish intent changed; refresh the draft before trying again")
+		return m.actionErr
+	}
+	effectiveDrops := drop
+	if previewDraft.PublishIntent != nil {
+		intentID = previewDraft.PublishIntent.ID
+		effectiveDrops = previewDraft.PublishIntent.Dropped
+	} else if previewDraft.Status != store.DraftOpen || previewDraft.Posted != nil {
+		m.actionErr = unavailable
+		return m.actionErr
+	} else if effectiveDrops == nil {
+		effectiveDrops = previewDraft.RetryDrops
+	}
+	kept, total := postableCounts(previewDraft.Findings, dropSet(effectiveDrops))
+	m.confirmation = &publishConfirmation{
+		draftID: draftID, intentID: intentID, repo: strings.ToLower(previewDraft.Owner + "/" + previewDraft.Repo),
+		number: previewDraft.Number, headSHA: previewDraft.HeadSHA, kept: kept, total: total,
+		preview: preview, drops: drop, generation: draftGeneration, posted: previewDraft.Posted,
 	}
 	return nil
 }
@@ -1010,16 +1143,16 @@ func (m *Model) PreparePublish(ctx context.Context, draftID string) error {
 func (m *Model) publishState() *publishConfirmation {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.confirmPublish
+	return m.confirmation
 }
 
 func (m *Model) publishDialogState() (*publishConfirmation, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.posting != nil {
+	if m.posting != nil && !m.posting.canceled {
 		return m.posting, true
 	}
-	return m.confirmPublish, false
+	return m.confirmation, false
 }
 
 func (m *Model) isPostingDraft(id string) bool {
@@ -1028,21 +1161,69 @@ func (m *Model) isPostingDraft(id string) bool {
 	return m.posting != nil && m.posting.draftID == id
 }
 
-func (m *Model) WarningsForPR(repo string, number int) []string {
+func (m *Model) ConfirmState() (bool, string, string, []string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if len(m.postWarnings) == 0 || m.postWarningsRepo != strings.ToLower(repo) || m.postWarningsNumber != number {
-		return nil
+	if m.confirmation == nil {
+		return false, "", "", append([]string(nil), m.postFeedback.Warnings...)
 	}
-	return append([]string(nil), m.postWarnings...)
+	return true, m.confirmation.draftID, m.confirmation.preview, append([]string(nil), m.postFeedback.Warnings...)
+}
+
+func (m *Model) WarningsForPR(repo string, number int) []string {
+	_, result := m.recentPublishFeedback(repo, number)
+	return result.Warnings
+}
+
+func (m *Model) recentPublishFeedback(repo string, number int) (string, runner.PostResult) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.postFeedbackRepo != strings.ToLower(repo) || m.postFeedbackNumber != number {
+		return "", runner.PostResult{}
+	}
+	return m.postFeedbackDraft, m.publishFeedbackLocked(m.postFeedbackDraft, nil)
+}
+
+func (m *Model) publishFeedbackForDraft(draft store.Draft) runner.PostResult {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.publishFeedbackLocked(draft.ID, draft.Posted)
+}
+
+func (m *Model) publishFeedbackLocked(draftID string, posted *store.PostRecord) runner.PostResult {
+	var result runner.PostResult
+	if draftID != "" && draftID == m.postFeedbackDraft {
+		result = m.postFeedback
+		result.Warnings = append([]string(nil), result.Warnings...)
+	}
+	if posted != nil && result.ReviewID == 0 {
+		result.ReviewID, result.HTMLURL = posted.ReviewID, posted.HTMLURL
+	}
+	return result
+}
+
+func (m *Model) publishDialogReceipt(confirm *publishConfirmation) (int64, string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if confirm == nil || (confirm != m.confirmation && confirm != m.posting) {
+		return 0, ""
+	}
+	result := m.publishFeedbackLocked(confirm.draftID, confirm.posted)
+	return result.ReviewID, result.HTMLURL
 }
 
 func (m *Model) CancelPublish() {
+	confirm, _ := m.publishDialogState()
+	m.cancelPublish(confirm)
+}
+
+func (m *Model) cancelPublish(confirm *publishConfirmation) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.confirmPublish != nil && m.posting == nil {
-		m.confirmPublish.canceled = true
-		m.confirmPublish = nil
+	if confirm != nil && m.confirmation == confirm && (m.posting != confirm || confirm.intentID != "") {
+		confirm.canceled = true
+		m.confirmation = nil
+		m.previewGeneration++
 	}
 }
 
@@ -1077,19 +1258,28 @@ func (m *Model) ConfirmPublish(ctx context.Context, confirm *publishConfirmation
 		defer m.Redraw()
 	}
 
-	result, err := m.client.PostDraft(ctx, confirm.draftID, confirm.drops)
+	var result runner.PostResult
+	var err error
+	if confirm.intentID != "" {
+		result, err = m.client.ReconcileDraft(ctx, confirm.draftID, confirm.intentID)
+	} else {
+		result, err = m.client.PostDraft(ctx, confirm.draftID, confirm.drops)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.posting = nil
+	if err == nil || result.ReviewID != 0 {
+		result.Warnings = append([]string(nil), result.Warnings...)
+		m.postFeedback = result
+		m.postFeedbackDraft = confirm.draftID
+		m.postFeedbackRepo = confirm.repo
+		m.postFeedbackNumber = confirm.number
+	}
 	if err != nil {
 		confirm.used = false
 		m.actionErr = err
 		return err
 	}
-	m.postWarnings = append([]string(nil), result.Warnings...)
-	m.postWarningsDraftID = confirm.draftID
-	m.postWarningsRepo = confirm.repo
-	m.postWarningsNumber = confirm.number
 	m.finishDraftLocked(confirm.draftID)
 	return nil
 }
@@ -1759,14 +1949,12 @@ func normalizePRRef(raw, defaultRepo string) string {
 func (m *Model) SetAllDroppedExceptBugs(draftID string, findings []finding.Finding, bugsOnly bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if !bugsOnly {
-		delete(m.drops, draftID)
-		return
-	}
 	next := map[string]bool{}
-	for _, f := range findings {
-		if f.Kind != finding.KindBug && f.Kind != finding.KindSecurity {
-			next[f.ID] = true
+	if bugsOnly {
+		for _, f := range findings {
+			if f.Kind != finding.KindBug && f.Kind != finding.KindSecurity {
+				next[f.ID] = true
+			}
 		}
 	}
 	m.drops[draftID] = next
@@ -1888,7 +2076,7 @@ func hasActiveOrRecentErrorJob(jobs []store.Job) bool {
 }
 
 func (m *Model) postableCounts(draft store.Draft) (kept, total int) {
-	return postableCounts(draft.Findings, dropSet(m.DropList(draft.ID)))
+	return postableCounts(draft.Findings, dropSet(m.draftDropList(draft)))
 }
 
 func dropSet(ids []string) map[string]bool {

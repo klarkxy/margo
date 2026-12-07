@@ -256,6 +256,30 @@ func TestDiscardDraftBusyAndDiscardedErrors(t *testing.T) {
 	}
 }
 
+func TestDiscardDraftWithIntentReportsActiveLeaseFirst(t *testing.T) {
+	db, _ := openTestDB(t)
+	d := testDraft()
+	if err := db.SaveDraft(&d); err != nil {
+		t.Fatal(err)
+	}
+	_, token, err := db.ClaimDraft(d.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.BeginPublish(d.ID, token, PublishIntent{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.DiscardDraft(d.ID); !errors.Is(err, ErrDraftBusy) {
+		t.Fatalf("discard during active lease: %v", err)
+	}
+	if _, err := db.sql.Exec(`UPDATE drafts SET posting_at = ? WHERE id = ?`, time.Now().Add(-6*time.Minute).UnixMilli(), d.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.DiscardDraft(d.ID); !errors.Is(err, ErrPublishPending) {
+		t.Fatalf("discard after lease expiry: %v", err)
+	}
+}
+
 func TestMarkDraftStaleOnlyFromOpen(t *testing.T) {
 	db, _ := openTestDB(t)
 	d := testDraft()
@@ -407,5 +431,72 @@ func TestOpenUpgradesV3DatabaseToV4(t *testing.T) {
 	job, err := db.GetJob(1)
 	if err != nil || job.Status != JobStatusDone || job.PublishStatus != JobPublishNone {
 		t.Fatalf("legacy job=%+v err=%v", job, err)
+	}
+}
+
+func TestOpenUpgradesV8DatabaseToV9(t *testing.T) {
+	restore := SetCacheDirForTest(t.TempDir())
+	defer restore()
+	cache, err := CacheDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := filepath.Join(cache, "state")
+	if err := os.MkdirAll(state, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := sql.Open("sqlite", sqliteDSN(filepath.Join(state, "margo.db")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	tx, err := raw.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	for _, migrate := range []func(*sql.Tx) error{migrateV1, migrateV2, migrateV3, migrateV4, migrateV5, migrateV6, migrateV7, migrateV8} {
+		if err := migrate(tx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, statement := range []string{
+		`CREATE TABLE schema_version(version INTEGER NOT NULL)`,
+		`INSERT INTO schema_version(version) VALUES (8)`,
+		`INSERT INTO jobs(kind, repo, number, status, created_at, stage_changed_at, publish_status, publish_error, publish_warnings)
+			VALUES ('watch', 'o/r', 7, 'done', 1234, 5678, 'failed', 'publish failed', '["retry"]')`,
+		`INSERT INTO pr_findings(repo, number, finding_id, finding, status, comment_id, updated_at)
+			VALUES ('o/r', 7, 'f1', '{"id":"f1"}', 'open', 42, 1234)`,
+	} {
+		if _, err := tx.Exec(statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	db, err := Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var version int
+	if err := db.sql.QueryRow(`SELECT version FROM schema_version`).Scan(&version); err != nil || version != SchemaVersion {
+		t.Fatalf("schema version = %d, %v; want %d", version, err, SchemaVersion)
+	}
+	var status, publishError, warnings string
+	var stageChangedAt int64
+	if err := db.sql.QueryRow(`SELECT publish_status, publish_error, publish_warnings, stage_changed_at FROM jobs WHERE repo = 'o/r' AND number = 7`).
+		Scan(&status, &publishError, &warnings, &stageChangedAt); err != nil || status != "failed" || publishError != "publish failed" || warnings != `["retry"]` || stageChangedAt != 5678 {
+		t.Fatalf("job publication = (%q, %q, %q), stage_changed_at = %d, %v", status, publishError, warnings, stageChangedAt, err)
+	}
+	var commentID, updatedAt, reviewID int64
+	if err := db.sql.QueryRow(`SELECT status, comment_id, updated_at, last_review_id FROM pr_findings WHERE repo = 'o/r' AND number = 7 AND finding_id = 'f1'`).
+		Scan(&status, &commentID, &updatedAt, &reviewID); err != nil || status != "open" || commentID != 42 || updatedAt != 1234 || reviewID != 0 {
+		t.Fatalf("finding = (%q, %d, %d, %d), %v", status, commentID, updatedAt, reviewID, err)
 	}
 }

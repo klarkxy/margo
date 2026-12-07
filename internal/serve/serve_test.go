@@ -171,6 +171,18 @@ func TestRunRejectsUnreadableStartupConfig(t *testing.T) {
 	}
 }
 
+type startupLog chan struct{}
+
+func (w startupLog) Write(p []byte) (int, error) {
+	if bytes.HasPrefix(p, []byte("Margo service listening on ")) {
+		select {
+		case w <- struct{}{}:
+		default:
+		}
+	}
+	return len(p), nil
+}
+
 func TestRunPreflightsBeforeUpgradingV4Database(t *testing.T) {
 	cache := t.TempDir()
 	t.Cleanup(store.SetCacheDirForTest(cache))
@@ -246,25 +258,20 @@ func TestRunPreflightsBeforeUpgradingV4Database(t *testing.T) {
 	t.Setenv("GH_TOKEN", "test-token")
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	done := make(chan error, 1)
-	go func() { done <- Run(ctx, io.Discard) }()
+	ready := make(startupLog, 1)
+	go func() { done <- Run(ctx, ready) }()
 	t.Cleanup(func() {
 		cancel()
 		if err := <-done; err != nil {
 			t.Error(err)
 		}
 	})
-	var client *api.Client
-	for {
-		client, err = api.DiscoverContext(ctx)
-		if !errors.Is(err, api.ErrNotRunning) {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			t.Fatal("timed out waiting for service")
-		case <-time.After(10 * time.Millisecond):
-		}
+	select {
+	case <-ready:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for service")
 	}
+	client, err := api.DiscoverContext(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}

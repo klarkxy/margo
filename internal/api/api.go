@@ -116,6 +116,33 @@ func writeError(w http.ResponseWriter, err error) {
 	writeJSON(w, errorStatus(err), map[string]string{"error": err.Error()})
 }
 
+func writePostResult(w http.ResponseWriter, result runner.PostResult, err error) {
+	if err == nil {
+		writeJSON(w, http.StatusOK, result)
+	} else if result.ReviewID == 0 {
+		writeError(w, err)
+	} else {
+		writeJSON(w, errorStatus(err), struct {
+			runner.PostResult
+			Error string `json:"error"`
+		}{result, err.Error()})
+	}
+}
+
+type draftResponse struct {
+	store.Draft
+	Posting bool `json:"posting"`
+}
+
+func draftForAPI(draft store.Draft) draftResponse {
+	return draftResponse{Draft: draft, Posting: draft.Posting}
+}
+
+func (d draftResponse) toDraft() store.Draft {
+	d.Draft.Posting = d.Posting
+	return d.Draft
+}
+
 func errorStatus(err error) int {
 	switch {
 	case errors.Is(err, runner.ErrUsage) || errors.Is(err, store.ErrInvalidDraftID) || errors.Is(err, store.ErrInvalidConfig):
@@ -123,6 +150,8 @@ func errorStatus(err error) int {
 	case errors.Is(err, store.ErrDraftNotFound) || errors.Is(err, store.ErrJobNotFound):
 		return http.StatusNotFound
 	case errors.Is(err, runner.ErrRefused) || errors.Is(err, store.ErrDraftBusy) || errors.Is(err, store.ErrDraftNotOpen) || errors.Is(err, store.ErrDraftPosted) || errors.Is(err, store.ErrJobNotRetryable) || errors.Is(err, store.ErrJobNotDiscardable) || errors.Is(err, store.ErrConfigConflict):
+		return http.StatusConflict
+	case errors.Is(err, store.ErrPublishPending):
 		return http.StatusConflict
 	default:
 		return http.StatusInternalServerError
@@ -222,6 +251,7 @@ func cloneDrafts(in []store.Draft) []store.Draft {
 		if d.Rechecks != nil {
 			d.Rechecks = append([]finding.Recheck(nil), d.Rechecks...)
 		}
+		d.RetryDrops = slices.Clone(d.RetryDrops)
 		if d.Posted != nil {
 			posted := *d.Posted
 			if posted.Dropped != nil {
@@ -230,6 +260,14 @@ func cloneDrafts(in []store.Draft) []store.Draft {
 			posted.Rechecks = slices.Clone(posted.Rechecks)
 			posted.RecheckCommentIDs = maps.Clone(posted.RecheckCommentIDs)
 			d.Posted = &posted
+		}
+		if d.PublishIntent != nil {
+			intent := *d.PublishIntent
+			intent.Dropped = slices.Clone(intent.Dropped)
+			intent.Rechecks = slices.Clone(intent.Rechecks)
+			intent.RecheckCommentIDs = maps.Clone(intent.RecheckCommentIDs)
+			intent.ResolutionCommentIDs = maps.Clone(intent.ResolutionCommentIDs)
+			d.PublishIntent = &intent
 		}
 		out[i] = d
 	}
@@ -404,20 +442,21 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 		writeJSON(w, 200, map[string]any{"pulls": pulls})
 	})
 	h.mux.HandleFunc("GET /api/drafts", func(w http.ResponseWriter, r *http.Request) {
-		if ver, ok := db.TableVersion("drafts_version"); ok {
+		if ver, ok := db.DraftsVersion(); ok {
 			if checkETagMatch(w, r, fmt.Sprintf(`"d-%s"`, ver)) {
 				return
 			}
 		}
 		drafts, err := db.ListDrafts()
-		if drafts == nil {
-			drafts = []store.Draft{}
-		}
 		if err != nil {
 			writeError(w, err)
 			return
 		}
-		writeJSON(w, 200, map[string]any{"drafts": drafts})
+		response := make([]draftResponse, 0, len(drafts))
+		for _, draft := range drafts {
+			response = append(response, draftForAPI(draft))
+		}
+		writeJSON(w, 200, map[string]any{"drafts": response})
 	})
 	h.mux.HandleFunc("GET /api/drafts/{id}", func(w http.ResponseWriter, r *http.Request) {
 		draft, err := db.LoadDraft(r.PathValue("id"))
@@ -425,18 +464,21 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 			writeError(w, err)
 			return
 		}
-		dropIDs := runner.ParseDropIDs(r.URL.Query().Get("drop"))
-		drop, unknown := runner.ValidateDropIDs(draft, dropIDs)
-		if len(unknown) > 0 {
-			writeError(w, fmt.Errorf("%w: unknown drop ids: %s", runner.ErrUsage, strings.Join(unknown, ", ")))
-			return
+		var drop map[string]bool
+		if query := r.URL.Query(); draft.PublishIntent == nil && query.Has("drop") {
+			var unknown []string
+			drop, unknown = runner.ValidateDropIDs(draft, runner.ParseDropIDs(query.Get("drop")))
+			if len(unknown) > 0 {
+				writeError(w, fmt.Errorf("%w: unknown drop ids: %s", runner.ErrUsage, strings.Join(unknown, ", ")))
+				return
+			}
 		}
 		preview, err := runner.PreviewDraft(db, draft, drop)
 		if err != nil {
 			writeError(w, err)
 			return
 		}
-		writeJSON(w, 200, map[string]any{"draft": draft, "preview": preview})
+		writeJSON(w, 200, map[string]any{"draft": draftForAPI(draft), "preview": preview})
 	})
 	h.mux.HandleFunc("POST /api/drafts/{id}/post", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
@@ -456,11 +498,7 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 			return
 		}
 		result, err := runner.Post(r.Context(), runner.Deps{Config: config, DB: db, GitHub: github, CanWriteReview: h.canWriteReview}, r.PathValue("id"), body.Drop, func(store.Draft, string) bool { return true })
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		writeJSON(w, 200, result)
+		writePostResult(w, result, err)
 	})
 	h.mux.HandleFunc("POST /api/drafts/{id}/discard", func(w http.ResponseWriter, r *http.Request) {
 		if err := db.DiscardDraft(r.PathValue("id")); err != nil {
@@ -468,6 +506,21 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 			return
 		}
 		writeJSON(w, 200, map[string]bool{"ok": true})
+	})
+	h.mux.HandleFunc("POST /api/drafts/{id}/reconcile", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			IntentID string `json:"intent_id"`
+		}
+		if !decode(w, r, &body) {
+			return
+		}
+		config, cfgErr := cfg()
+		if cfgErr != nil {
+			writeError(w, cfgErr)
+			return
+		}
+		result, err := runner.Reconcile(r.Context(), runner.Deps{Config: config, DB: db, GitHub: github, CanWriteReview: h.canWriteReview}, r.PathValue("id"), body.IntentID)
+		writePostResult(w, result, err)
 	})
 	h.mux.HandleFunc("POST /api/watch/pause", func(w http.ResponseWriter, r *http.Request) {
 		if err := db.SetPaused(true); err != nil {
@@ -858,7 +911,7 @@ func (c *Client) doRaw(ctx context.Context, method, path string, body any, prevE
 				apiErr.config = &snap
 			}
 		}
-		return nil, "", false, apiErr
+		return data, "", false, apiErr
 	}
 	return data, resp.Header.Get("ETag"), false, nil
 }
@@ -995,18 +1048,25 @@ func (c *Client) Drafts(ctx context.Context) ([]store.Draft, error) {
 		return snap, nil
 	}
 	var out struct {
-		Drafts []store.Draft `json:"drafts"`
+		Drafts []draftResponse `json:"drafts"`
 	}
 	if err := json.Unmarshal(data, &out); err != nil {
 		return nil, err
 	}
+	var drafts []store.Draft
+	if out.Drafts != nil {
+		drafts = make([]store.Draft, 0, len(out.Drafts))
+		for _, draft := range out.Drafts {
+			drafts = append(drafts, draft.toDraft())
+		}
+	}
 	if etag != "" {
 		c.cacheMu.Lock()
 		c.draftsETag = etag
-		c.draftsSnap = cloneDrafts(out.Drafts)
+		c.draftsSnap = cloneDrafts(drafts)
 		c.cacheMu.Unlock()
 	}
-	return out.Drafts, nil
+	return drafts, nil
 }
 
 func (c *Client) Draft(ctx context.Context, id string) (store.Draft, string, error) {
@@ -1015,20 +1075,33 @@ func (c *Client) Draft(ctx context.Context, id string) (store.Draft, string, err
 
 func (c *Client) DraftPreview(ctx context.Context, id string, drop []string) (store.Draft, string, error) {
 	var out struct {
-		Draft   store.Draft `json:"draft"`
-		Preview string      `json:"preview"`
+		Draft   draftResponse `json:"draft"`
+		Preview string        `json:"preview"`
 	}
 	path := "/api/drafts/" + id
-	if len(drop) > 0 {
+	if drop != nil {
 		path += "?drop=" + url.QueryEscape(strings.Join(drop, ","))
 	}
 	err := c.do(ctx, "GET", path, nil, &out)
-	return out.Draft, out.Preview, err
+	return out.Draft.toDraft(), out.Preview, err
 }
 
 func (c *Client) PostDraft(ctx context.Context, id string, drop []string) (runner.PostResult, error) {
+	return c.publishDraft(ctx, "/api/drafts/"+id+"/post", map[string]any{"drop": drop, "confirm": true})
+}
+
+func (c *Client) ReconcileDraft(ctx context.Context, id, intentID string) (runner.PostResult, error) {
+	return c.publishDraft(ctx, "/api/drafts/"+id+"/reconcile", map[string]string{"intent_id": intentID})
+}
+
+func (c *Client) publishDraft(ctx context.Context, path string, body any) (runner.PostResult, error) {
 	var out runner.PostResult
-	err := c.do(ctx, "POST", "/api/drafts/"+id+"/post", map[string]any{"drop": drop, "confirm": true}, &out)
+	data, _, _, err := c.doRaw(ctx, http.MethodPost, path, body, "")
+	if data != nil {
+		if decodeErr := json.Unmarshal(data, &out); decodeErr != nil && err == nil {
+			err = decodeErr
+		}
+	}
 	return out, err
 }
 

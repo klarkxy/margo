@@ -174,6 +174,10 @@ func TestClaimDraftStatesAndReclaimAfterFiveMinutes(t *testing.T) {
 	if _, err := db.sql.Exec(`UPDATE drafts SET posting_at = ? WHERE id = ?`, old, d.ID); err != nil {
 		t.Fatal(err)
 	}
+	expired, err := db.LoadDraft(d.ID)
+	if err != nil || expired.Posting {
+		t.Fatalf("expired lease shown as active: %v, %v", expired.Posting, err)
+	}
 	if _, _, err := db.ClaimDraft(d.ID); err != nil {
 		t.Fatalf("old claim was not reclaimable: %v", err)
 	}

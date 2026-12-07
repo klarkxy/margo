@@ -368,11 +368,9 @@ func migrateV8(tx *sql.Tx) error {
 	return err
 }
 
-// migrateV9 is a placeholder for the publish intents schema change
-// (pr_findings.last_review_id) that lands with it; keeping the slot preserves
-// the positional order of the migrations after it.
 func migrateV9(tx *sql.Tx) error {
-	return nil
+	_, err := tx.Exec(`ALTER TABLE pr_findings ADD COLUMN last_review_id INTEGER NOT NULL DEFAULT 0`)
+	return err
 }
 
 func migrateV10(tx *sql.Tx) error {
