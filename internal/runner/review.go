@@ -16,6 +16,7 @@ type ReviewOptions struct {
 	Model       string
 	Effort      string
 	Plan        string
+	Intensity   string
 	ModelSource string
 	IdleTimeout time.Duration
 	Timeout     time.Duration
@@ -68,6 +69,7 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 		Language:      cfg.Language,
 		Plan:          opts.Plan,
 		Concurrency:   cfg.Concurrency,
+		MaxGroups:     store.IntensityMaxGroups(store.ResolveIntensity(cfg.Intensity, opts.Intensity)),
 		Pool:          opts.Pool,
 		ContextWindow: resolved.ContextWindow,
 		IdleTimeout:   opts.IdleTimeout,

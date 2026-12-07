@@ -1437,16 +1437,17 @@ func (s *Service) startJob(parent, jobParent context.Context, releaseSlot func()
 		}()
 		owner, repoName, _ := splitRepo(job.Repo)
 		request := struct {
-			Model   string `json:"model"`
-			Effort  string `json:"effort"`
-			Plan    string `json:"plan"`
-			Timeout string `json:"timeout"`
-			Full    bool   `json:"full"`
+			Model     string `json:"model"`
+			Effort    string `json:"effort"`
+			Plan      string `json:"plan"`
+			Timeout   string `json:"timeout"`
+			Full      bool   `json:"full"`
+			Intensity string `json:"intensity"`
 		}{}
 		if job.Request != "" {
 			_ = json.Unmarshal([]byte(job.Request), &request)
 		}
-		result, err := s.review(jobCtx, runner.Deps{Config: cfg, DB: s.db, GitHub: s.github, Pool: s.pool, Tracker: jobTracker{db: s.db, job: job.ID}, Stderr: &logLineWriter{logf: s.logf, tag: fmt.Sprintf("job %d", job.ID)}}, runner.PRRequest{Owner: owner, Repo: repoName, Number: job.Number, Model: request.Model, Effort: request.Effort, Plan: request.Plan, Timeout: request.Timeout, Full: request.Full})
+		result, err := s.review(jobCtx, runner.Deps{Config: cfg, DB: s.db, GitHub: s.github, Pool: s.pool, Tracker: jobTracker{db: s.db, job: job.ID}, Stderr: &logLineWriter{logf: s.logf, tag: fmt.Sprintf("job %d", job.ID)}}, runner.PRRequest{Owner: owner, Repo: repoName, Number: job.Number, Model: request.Model, Effort: request.Effort, Plan: request.Plan, Timeout: request.Timeout, Full: request.Full, Intensity: request.Intensity})
 		update := store.JobUpdate{}
 		if result.Model != "" {
 			update.Model = &result.Model

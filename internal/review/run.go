@@ -31,6 +31,7 @@ type Options struct {
 	Language      string
 	Plan          string
 	Concurrency   int
+	MaxGroups     int
 	Pool          *WorkerPool
 	ContextWindow int
 	IdleTimeout   time.Duration
@@ -123,7 +124,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	}
 	defer artifacts.Close()
 	common := BuildCommon(opts.Input, opts.Language)
-	groups := plan.Groups(opts.Input.Diff.Reviewed(), plan.DefaultGroupDiffBudget)
+	groups, droppedGroups := plan.Capped(opts.Input.Diff.Reviewed(), plan.DefaultGroupDiffBudget, fullDiffCap, opts.MaxGroups)
 	toolset := tools.All(tools.Env{RepoDir: opts.Input.RepoDir, MainDir: opts.Input.MainDir, Base: opts.Input.Base, Worktree: opts.Input.Mode == source.ModeWorktree, SensitivePaths: opts.Input.SensitivePaths()})
 	usageByAgent := map[string]llm.Usage{}
 	var usageMu sync.Mutex
@@ -247,6 +248,16 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	}
 	if fallbackToGroups && len(groups) > 0 {
 		reviewers, reviewerFailures, reviewerAgents, err = runReviewers(ctx, opts, common, groups, toolset, artifacts, addUsage, progress, func() { startRecheck(nil) })
+		dropped := map[string]bool{}
+		for _, g := range droppedGroups {
+			for _, path := range g.Paths() {
+				if dropped[path] {
+					continue
+				}
+				dropped[path] = true
+				result.Excluded = append(result.Excluded, sink.ExcludedFile{Path: path, Reason: diff.ExclusionGroupLimit})
+			}
+		}
 		for _, failure := range reviewerFailures {
 			for _, path := range failure.Files {
 				result.Excluded = append(result.Excluded, sink.ExcludedFile{Path: path, Reason: diff.ExclusionAgentFailed})

@@ -105,7 +105,7 @@ func TestDaemonSmoke(t *testing.T) {
 	}
 	enqueue := func(pr string) int64 {
 		t.Helper()
-		id, err := client.EnqueueJob(ctx, pr, "", "", "", "", false)
+		id, err := client.EnqueueJob(ctx, pr, "", "", "", "", "", false)
 		if err != nil {
 			t.Fatalf("enqueue %s: %v", pr, err)
 		}

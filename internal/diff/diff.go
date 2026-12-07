@@ -48,10 +48,11 @@ type ExclusionReason string
 const (
 	ExclusionSizeLimit   ExclusionReason = "size limit"
 	ExclusionAgentFailed ExclusionReason = "agent failed"
+	ExclusionGroupLimit  ExclusionReason = "group limit"
 )
 
 func (r ExclusionReason) BlocksApproval() bool {
-	return r == ExclusionSizeLimit || r == ExclusionAgentFailed
+	return r == ExclusionSizeLimit || r == ExclusionAgentFailed || r == ExclusionGroupLimit
 }
 
 type File struct {
