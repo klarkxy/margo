@@ -500,3 +500,68 @@ func TestOpenUpgradesV8DatabaseToV9(t *testing.T) {
 		t.Fatalf("finding = (%q, %d, %d, %d), %v", status, commentID, updatedAt, reviewID, err)
 	}
 }
+
+func TestOpenUpgradeRepairsV11UsageBackfill(t *testing.T) {
+	restore := SetCacheDirForTest(t.TempDir())
+	defer restore()
+	cache, err := CacheDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := filepath.Join(cache, "state")
+	logDir := filepath.Join(cache, "logs", "run1")
+	for _, dir := range []string{state, logDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	usage := `{"total":{"uncached_input":11,"cache_read":22,"cache_write":3,"output":44,"reasoning":5}}`
+	if err := os.WriteFile(filepath.Join(logDir, "usage.json"), []byte(usage), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := sql.Open("sqlite", sqliteDSN(filepath.Join(state, "margo.db")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	tx, err := raw.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	for _, migrate := range migrations[:11] {
+		if err := migrate(tx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, statement := range []string{
+		`CREATE TABLE schema_version(version INTEGER NOT NULL)`,
+		`INSERT INTO schema_version(version) VALUES (11)`,
+		`INSERT INTO jobs(kind, repo, number, status, created_at, log_dir, usage_output, usage_reasoning, usage_recorded)
+			VALUES ('watch', 'o/r', 7, 'done', 1234, '` + filepath.ToSlash(logDir) + `', 44, 5, 1)`,
+	} {
+		if _, err := tx.Exec(statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	db, err := Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var got JobUsage
+	if err := db.sql.QueryRow(`SELECT usage_uncached_input, usage_cache_read, usage_cache_write, usage_output, usage_reasoning FROM jobs WHERE number = 7`).
+		Scan(&got.UncachedInput, &got.CacheRead, &got.CacheWrite, &got.Output, &got.Reasoning); err != nil {
+		t.Fatal(err)
+	}
+	if want := (JobUsage{UncachedInput: 11, CacheRead: 22, CacheWrite: 3, Output: 44, Reasoning: 5}); got != want {
+		t.Fatalf("usage = %+v, want %+v", got, want)
+	}
+}
