@@ -782,7 +782,7 @@ func TestPostedDraftClearsActiveAutoPostFailure(t *testing.T) {
 	if err := m.PreparePublish(ctx, d.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.ConfirmPublish(ctx); err != nil {
+	if err := m.ConfirmPublish(ctx, m.publishState()); err != nil {
 		t.Fatal(err)
 	}
 	f.drafts[0].Status = store.DraftPosted
@@ -974,11 +974,12 @@ func TestTrayStatePriorityGroupsAndRetryAll(t *testing.T) {
 
 func TestPublishFlowUsesConfirmedDrops(t *testing.T) {
 	d := draft("d1")
+	d.HeadSHA = "123456789abcdef"
 	f := &fakeClient{status: api.Status{Language: "zh"}, drafts: []store.Draft{d}}
 	m := NewModel(f)
 	m.SetDropped("d1", "s", true)
 	m.SetDropped("d1", "b", true)
-	if err := m.ConfirmPublish(context.Background()); err == nil {
+	if err := m.ConfirmPublish(context.Background(), m.publishState()); err == nil {
 		t.Fatal("unconfirmed publish")
 	}
 	if f.postCalls != 0 {
@@ -991,7 +992,13 @@ func TestPublishFlowUsesConfirmedDrops(t *testing.T) {
 	if !reflect.DeepEqual(f.previewDrops, want) {
 		t.Fatalf("preview drops %#v", f.previewDrops)
 	}
-	if err := m.ConfirmPublish(context.Background()); err != nil {
+	state := m.publishState()
+	if state == nil || state.draftID != "d1" || state.repo != "o/r" || state.number != 7 ||
+		state.headSHA != d.HeadSHA || state.kept != 0 || state.total != 2 || state.preview != "preview" {
+		t.Fatalf("publish confirmation %+v", state)
+	}
+	m.SetDropped("d1", "b", false)
+	if err := m.ConfirmPublish(context.Background(), state); err != nil {
 		t.Fatal(err)
 	}
 	if f.postCalls != 1 || !reflect.DeepEqual(f.postDrops, want) {
@@ -1000,9 +1007,214 @@ func TestPublishFlowUsesConfirmedDrops(t *testing.T) {
 	if got := m.DropList("d1"); len(got) != 0 {
 		t.Fatalf("drops not cleared %#v", got)
 	}
-	open, _, _, warnings := m.ConfirmState()
+	open, warnings := m.publishState() != nil, m.WarningsForPR("o/r", 7)
 	if open || len(warnings) != 1 {
 		t.Fatalf("state %v %#v", open, warnings)
+	}
+}
+
+func TestPublishUsesRenderedSnapshotAfterPreviewReplacement(t *testing.T) {
+	ctx := context.Background()
+	d := draft("d1")
+	f := &fakeClient{drafts: []store.Draft{d}}
+	m := NewModel(f)
+	m.SetDropped(d.ID, "b", true)
+	if err := m.PreparePublish(ctx, d.ID); err != nil {
+		t.Fatal(err)
+	}
+	rendered := m.publishState()
+
+	m.SetDropped(d.ID, "b", false)
+	if err := m.PreparePublish(ctx, d.ID); err != nil {
+		t.Fatal(err)
+	}
+	latest := m.publishState()
+	if latest == nil || latest == rendered || len(latest.drops) != 0 {
+		t.Fatalf("expected replacement preview without drops, got %+v", latest)
+	}
+	if err := m.ConfirmPublish(ctx, rendered); err != nil {
+		t.Fatal(err)
+	}
+	if f.postCalls != 1 || !reflect.DeepEqual(f.postDrops, []string{"b"}) {
+		t.Fatalf("expected rendered drop, got %d posts with drops %#v", f.postCalls, f.postDrops)
+	}
+	if m.publishState() != nil {
+		t.Fatal("posting the rendered snapshot did not close the replacement confirmation for the same draft")
+	}
+	if err := m.ConfirmPublish(ctx, latest); err == nil || f.postCalls != 1 {
+		t.Fatalf("replacement confirmation returned %v with %d post calls", err, f.postCalls)
+	}
+	f.drafts[0].Status = store.DraftPosted
+	if err := m.PreparePublish(ctx, d.ID); err == nil || m.ActionError() != err {
+		t.Fatalf("posted draft returned %v with visible error %v", err, m.ActionError())
+	}
+	if m.publishState() != nil {
+		t.Fatal("preview reopened the posted draft confirmation")
+	}
+	if got := m.WarningsForPR("o/r", 7); len(got) != 0 {
+		t.Fatalf("new preview retained old post warnings: %v", got)
+	}
+	f.drafts[0].Status = store.DraftOpen
+	if err := m.PreparePublish(ctx, d.ID); err != nil {
+		t.Fatal(err)
+	}
+	if confirm := m.publishState(); confirm == nil || confirm.draftID != d.ID || m.ActionError() != nil {
+		t.Fatalf("server reported an open draft but did not reopen cleanly: %+v, %v", confirm, m.ActionError())
+	}
+}
+
+type postingClient struct {
+	*fakeClient
+	beforePostReturns func()
+}
+
+func (f *postingClient) PostDraft(ctx context.Context, id string, drops []string) (runner.PostResult, error) {
+	f.beforePostReturns()
+	return f.fakeClient.PostDraft(ctx, id, drops)
+}
+
+func TestPublishDialogCannotCancelInFlightPost(t *testing.T) {
+	ctx := context.Background()
+	d := draft("d1")
+	f := &postingClient{fakeClient: &fakeClient{drafts: []store.Draft{d}, postErr: errors.New("post failed")}}
+	m := NewModel(f)
+	m.SetDropped(d.ID, "b", true)
+	if err := m.PreparePublish(ctx, d.ID); err != nil {
+		t.Fatal(err)
+	}
+	confirm := m.publishState()
+	f.beforePostReturns = func() {
+		m.CancelPublish()
+		if shown, posting := m.publishDialogState(); shown != confirm || !posting {
+			t.Fatalf("cancel hid the posting confirmation: %+v, posting=%v", shown, posting)
+		}
+		if !m.isPostingDraft(d.ID) || m.isPostingDraft("d2") {
+			t.Fatal("posting did not disable actions for only the affected draft")
+		}
+		if got := m.DropList(d.ID); !reflect.DeepEqual(got, []string{"b"}) {
+			t.Fatalf("in-flight cancellation lost drop selection: %v", got)
+		}
+	}
+	if err := m.ConfirmPublish(ctx, confirm); err != f.postErr {
+		t.Fatalf("post returned %v, want %v", err, f.postErr)
+	}
+	if shown, posting := m.publishDialogState(); shown != confirm || posting {
+		t.Fatalf("failed post did not restore the confirmation: %+v, posting=%v", shown, posting)
+	}
+	m.CancelPublish()
+	if m.publishState() != nil {
+		t.Fatal("confirmation could not be canceled after the post returned")
+	}
+}
+
+func TestPublishConfirmationSingleUse(t *testing.T) {
+	ctx := context.Background()
+	f := &fakeClient{drafts: []store.Draft{draft("d1"), draft("d2")}}
+	m := NewModel(f)
+	if err := m.PreparePublish(ctx, "d1"); err != nil {
+		t.Fatal(err)
+	}
+	confirmed := m.publishState()
+	if err := m.ConfirmPublish(ctx, confirmed); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.ConfirmPublish(ctx, confirmed); err == nil || f.postCalls != 1 {
+		t.Fatalf("duplicate confirmation returned %v with %d post calls", err, f.postCalls)
+	}
+
+	if err := m.PreparePublish(ctx, "d2"); err != nil {
+		t.Fatal(err)
+	}
+	queued := m.publishState()
+	m.CancelPublish()
+	if err := m.ConfirmPublish(ctx, queued); err == nil || f.postCalls != 1 {
+		t.Fatalf("canceled confirmation returned %v with %d post calls", err, f.postCalls)
+	}
+}
+
+type discardDuringPreviewClient struct {
+	*fakeClient
+	beforePreviewReturns func()
+}
+
+func (f *discardDuringPreviewClient) DraftPreview(ctx context.Context, id string, drop []string) (store.Draft, string, error) {
+	draft, preview, err := f.fakeClient.DraftPreview(ctx, id, drop)
+	if f.beforePreviewReturns != nil {
+		f.beforePreviewReturns()
+	}
+	return draft, preview, err
+}
+
+func TestDiscardDraftInvalidatesPublishConfirmation(t *testing.T) {
+	ctx := context.Background()
+	d := draft("d1")
+	f := &discardDuringPreviewClient{fakeClient: &fakeClient{drafts: []store.Draft{d, draft("d2")}}}
+	m := NewModel(f)
+	if err := m.PreparePublish(ctx, d.ID); err != nil {
+		t.Fatal(err)
+	}
+	rendered := m.publishState()
+	if rendered == nil {
+		t.Fatal("expected a publish confirmation")
+	}
+	f.beforePreviewReturns = func() {
+		if err := m.DiscardDraft(ctx, d.ID); err != nil {
+			t.Fatal(err)
+		}
+		if m.publishState() != nil {
+			t.Fatal("discard did not close the confirmation")
+		}
+	}
+	if err := m.PreparePublish(ctx, d.ID); err != nil {
+		t.Fatal(err)
+	}
+	if m.publishState() != nil {
+		t.Fatal("late preview reopened the discarded draft confirmation")
+	}
+	if err := m.ConfirmPublish(ctx, rendered); err == nil || f.postCalls != 0 {
+		t.Fatalf("discarded draft confirmation returned %v and made %d post calls", err, f.postCalls)
+	}
+	f.beforePreviewReturns = nil
+	if err := m.PreparePublish(ctx, "d2"); err != nil {
+		t.Fatal(err)
+	}
+	if confirm := m.publishState(); confirm == nil || confirm.draftID != "d2" {
+		t.Fatalf("discard blocked a different draft's confirmation: %+v", confirm)
+	}
+}
+
+func TestPublishSelectionRestoredByDraft(t *testing.T) {
+	ctx := context.Background()
+	d1, d2 := draft("d1"), draft("d2")
+	d2.HeadSHA = "other"
+	f := &fakeClient{drafts: []store.Draft{d1, d2}}
+	m := NewModel(f)
+	m.SetDropped(d1.ID, "b", true)
+	for _, tc := range []struct {
+		id   string
+		drop []string
+		kept int
+	}{
+		{d1.ID, []string{"b"}, 1},
+		{d2.ID, nil, 2},
+		{d1.ID, []string{"b"}, 1},
+	} {
+		if err := m.PreparePublish(ctx, tc.id); err != nil {
+			t.Fatal(err)
+		}
+		if state := m.publishState(); state == nil || state.kept != tc.kept || !reflect.DeepEqual(f.previewDrops, tc.drop) {
+			t.Fatalf("draft %s: confirmation %+v, preview drops %#v", tc.id, state, f.previewDrops)
+		}
+		m.CancelPublish()
+		if m.publishState() != nil || f.postCalls != 0 {
+			t.Fatalf("draft %s: preview did not cancel without posting", tc.id)
+		}
+	}
+	if err := m.DiscardDraft(ctx, d1.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.DropList(d1.ID); len(got) != 0 {
+		t.Fatalf("discarded draft still has drops %#v", got)
 	}
 }
 

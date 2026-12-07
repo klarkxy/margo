@@ -208,6 +208,21 @@ type autoPostConfirmation struct {
 	enableErr  error
 }
 
+type publishConfirmation struct {
+	draftID string
+	repo    string
+	number  int
+	headSHA string
+	kept    int
+	total   int
+	preview string
+	drops   []string
+
+	generation uint64
+	canceled   bool
+	used       bool
+}
+
 // WindowControls keeps native window operations in the desktop host.
 // Close must take the normal close path so the host can hide to the tray.
 type WindowControls struct {
@@ -221,6 +236,7 @@ type Model struct {
 	mu             sync.Mutex
 	refreshMu      sync.Mutex
 	cfgOpMu        sync.Mutex
+	draftOpMu      sync.Mutex
 	client         Client
 	Redraw         func()
 	StartService   func()
@@ -293,11 +309,9 @@ type Model struct {
 	confirmReload    bool
 	confirmAutoPost  *autoPostConfirmation
 
-	confirmOpen         bool
-	confirmDraftID      string
-	confirmRepo         string
-	confirmNumber       int
-	confirmPreview      string
+	confirmPublish      *publishConfirmation
+	posting             *publishConfirmation
+	draftGenerations    map[string]uint64
 	postWarnings        []string
 	postWarningsDraftID string
 	postWarningsRepo    string
@@ -309,6 +323,7 @@ func NewModel(client Client) *Model {
 		client:           client,
 		notified:         map[notifyKey]bool{},
 		drops:            map[string]map[string]bool{},
+		draftGenerations: map[string]uint64{},
 		editingRepoPaths: map[string]bool{},
 		expanded:         map[string]bool{},
 		activePage:       PageWorkbench,
@@ -900,8 +915,27 @@ func (m *Model) DiscardJob(ctx context.Context, id int64) error {
 }
 
 func (m *Model) DiscardDraft(ctx context.Context, id string) error {
+	if m.isPostingDraft(id) {
+		return nil
+	}
+	m.draftOpMu.Lock()
+	defer m.draftOpMu.Unlock()
 	m.beginAction()
-	return m.record(m.client.DiscardDraft(ctx, id))
+	if err := m.client.DiscardDraft(ctx, id); err != nil {
+		return m.record(err)
+	}
+	m.mu.Lock()
+	m.finishDraftLocked(id)
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *Model) finishDraftLocked(id string) {
+	delete(m.drops, id)
+	m.draftGenerations[id]++
+	if m.confirmPublish != nil && m.confirmPublish.draftID == id {
+		m.confirmPublish = nil
+	}
 }
 
 func (m *Model) Pause(ctx context.Context) error {
@@ -934,27 +968,60 @@ func (m *Model) RetryAll(ctx context.Context) error {
 
 func (m *Model) PreparePublish(ctx context.Context, draftID string) error {
 	m.beginAction()
+	m.mu.Lock()
+	generation := m.draftGenerations[draftID]
+	m.mu.Unlock()
 	drop := m.DropList(draftID)
 	previewDraft, preview, err := m.client.DraftPreview(ctx, draftID, drop)
 	if err != nil {
 		return m.record(err)
 	}
+	unavailable := errors.New(m.Text("publishClosed"))
+	kept, total := postableCounts(previewDraft.Findings, dropSet(drop))
 	m.mu.Lock()
-	m.confirmOpen = true
+	defer m.mu.Unlock()
+	if m.draftGenerations[draftID] != generation {
+		return nil
+	}
 	m.postWarnings = nil
 	m.postWarningsDraftID = ""
-	m.confirmDraftID = draftID
-	m.confirmRepo = strings.ToLower(previewDraft.Owner + "/" + previewDraft.Repo)
-	m.confirmNumber = previewDraft.Number
-	m.confirmPreview = preview
-	m.mu.Unlock()
+	if previewDraft.Status != store.DraftOpen || previewDraft.Posted != nil {
+		m.actionErr = unavailable
+		return unavailable
+	}
+	m.confirmPublish = &publishConfirmation{
+		draftID:    draftID,
+		repo:       strings.ToLower(previewDraft.Owner + "/" + previewDraft.Repo),
+		number:     previewDraft.Number,
+		headSHA:    previewDraft.HeadSHA,
+		kept:       kept,
+		total:      total,
+		preview:    preview,
+		drops:      drop,
+		generation: generation,
+	}
 	return nil
 }
 
-func (m *Model) ConfirmState() (bool, string, string, []string) {
+func (m *Model) publishState() *publishConfirmation {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.confirmOpen, m.confirmDraftID, m.confirmPreview, append([]string(nil), m.postWarnings...)
+	return m.confirmPublish
+}
+
+func (m *Model) publishDialogState() (*publishConfirmation, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.posting != nil {
+		return m.posting, true
+	}
+	return m.confirmPublish, false
+}
+
+func (m *Model) isPostingDraft(id string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.posting != nil && m.posting.draftID == id
 }
 
 func (m *Model) WarningsForPR(repo string, number int) []string {
@@ -969,37 +1036,57 @@ func (m *Model) WarningsForPR(repo string, number int) []string {
 func (m *Model) CancelPublish() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.confirmOpen = false
-	m.confirmDraftID = ""
-	m.confirmPreview = ""
+	if m.confirmPublish != nil && m.posting == nil {
+		m.confirmPublish.canceled = true
+		m.confirmPublish = nil
+	}
 }
 
-func (m *Model) ConfirmPublish(ctx context.Context) error {
+func (m *Model) ConfirmPublish(ctx context.Context, confirm *publishConfirmation) error {
 	m.beginAction()
-	m.mu.Lock()
-	if !m.confirmOpen || m.confirmDraftID == "" {
-		m.mu.Unlock()
+	if confirm == nil || confirm.draftID == "" {
 		return fmt.Errorf("publish was not confirmed")
 	}
-	draftID := m.confirmDraftID
-	warningRepo := m.confirmRepo
-	warningNumber := m.confirmNumber
-	m.mu.Unlock()
-	drop := m.DropList(draftID)
-	result, err := m.client.PostDraft(ctx, draftID, drop)
-	if err != nil {
-		return m.record(err)
-	}
 	m.mu.Lock()
-	m.postWarnings = append([]string(nil), result.Warnings...)
-	m.postWarningsDraftID = draftID
-	m.postWarningsRepo = warningRepo
-	m.postWarningsNumber = warningNumber
-	m.confirmOpen = false
-	m.confirmDraftID = ""
-	m.confirmPreview = ""
-	delete(m.drops, draftID)
+	if confirm.canceled || confirm.used {
+		m.mu.Unlock()
+		return fmt.Errorf("publish confirmation is no longer available")
+	}
+	confirm.used = true
 	m.mu.Unlock()
+
+	m.draftOpMu.Lock()
+	defer m.draftOpMu.Unlock()
+	m.mu.Lock()
+	if confirm.canceled {
+		m.mu.Unlock()
+		return fmt.Errorf("publish confirmation was canceled")
+	}
+	if m.draftGenerations[confirm.draftID] != confirm.generation {
+		m.mu.Unlock()
+		return fmt.Errorf("draft %s is no longer open", confirm.draftID)
+	}
+	m.posting = confirm
+	m.mu.Unlock()
+	if m.Redraw != nil {
+		m.Redraw()
+		defer m.Redraw()
+	}
+
+	result, err := m.client.PostDraft(ctx, confirm.draftID, confirm.drops)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.posting = nil
+	if err != nil {
+		confirm.used = false
+		m.actionErr = err
+		return err
+	}
+	m.postWarnings = append([]string(nil), result.Warnings...)
+	m.postWarningsDraftID = confirm.draftID
+	m.postWarningsRepo = confirm.repo
+	m.postWarningsNumber = confirm.number
+	m.finishDraftLocked(confirm.draftID)
 	return nil
 }
 
@@ -1773,11 +1860,19 @@ func hasActiveOrRecentErrorJob(jobs []store.Job) bool {
 }
 
 func (m *Model) postableCounts(draft store.Draft) (kept, total int) {
-	dropped := map[string]bool{}
-	for _, id := range m.DropList(draft.ID) {
+	return postableCounts(draft.Findings, dropSet(m.DropList(draft.ID)))
+}
+
+func dropSet(ids []string) map[string]bool {
+	dropped := make(map[string]bool, len(ids))
+	for _, id := range ids {
 		dropped[id] = true
 	}
-	for _, f := range draft.Findings {
+	return dropped
+}
+
+func postableCounts(findings []finding.Finding, dropped map[string]bool) (kept, total int) {
+	for _, f := range findings {
 		if !isPostableKind(f.Kind) {
 			continue
 		}
