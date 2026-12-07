@@ -2697,4 +2697,18 @@ func TestReposPageWatchModeSourceAndSingleWhoEditor(t *testing.T) {
 	if tester.HasText(m.Text("whoReq")) || tester.HasText(m.Text("whoAll")) {
 		t.Fatalf("polling config page should not render a duplicate watch.who editor")
 	}
+
+	// watchedRepoNames includes inherited repos matched by watch.owners and omits excluded repos.
+	form := configForm{
+		WatchOwners: "acme",
+		Repos: []store.RepoConfig{
+			{Name: "acme/inherited"},
+			{Name: "acme/excluded", WatchMode: store.RepoWatchExclude},
+			{Name: "other/explicit", Watch: true},
+		},
+	}
+	wantNames := []string{"acme/inherited", "other/explicit"}
+	if got := form.watchedRepoNames(); !reflect.DeepEqual(got, wantNames) {
+		t.Fatalf("watchedRepoNames = %v, want %v", got, wantNames)
+	}
 }

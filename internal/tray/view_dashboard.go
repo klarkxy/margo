@@ -469,10 +469,7 @@ func (m *Model) reposPage(c *ui.Context) {
 										ui.Text(c, dRepo).FontSize(12.5).Bold().TextColor(pal.Text).Grow(1)
 										if dohnaButtonSmall(c, m.Text("watchNowBtn"), variantPrimary).Clicked() {
 											repo := store.RepoConfig{Name: dRepo}
-											owner, _, ok := strings.Cut(strings.TrimSpace(dRepo), "/")
-											if !ok || !m.cfgForm.repoWatchConfig().HasOwner(owner) {
-												repo.SetWatchMode(store.RepoWatchInclude)
-											}
+											repo.SetWatchMode(store.RepoWatchInclude)
 											m.cfgForm.Repos = append(m.cfgForm.Repos, repo)
 											if m.cfgForm.repoNeedsPath(repo) {
 												if m.editingRepoPaths == nil {

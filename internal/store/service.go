@@ -83,7 +83,7 @@ func (db *DB) UpsertPull(pull Pull) error {
 func (db *DB) GetPull(repo string, number int) (Pull, error) {
 	pull, err := scanPull(db.sql.QueryRow(`SELECT `+pullColumns+` FROM pulls WHERE repo = ? AND number = ?`, strings.ToLower(repo), number))
 	if errors.Is(err, sql.ErrNoRows) {
-		return Pull{}, fmt.Errorf("pull %s#%d not found", repo, number)
+		return Pull{}, fmt.Errorf("pull %s#%d not found: %w", repo, number, sql.ErrNoRows)
 	}
 	return pull, err
 }

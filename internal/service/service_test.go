@@ -281,6 +281,7 @@ func TestWorkerPriorityLimitsTimeoutAndRetries(t *testing.T) {
 	prioCfg.Watch.MaxJobs = 1
 	f.svc.loadConfig = func() (store.Config, error) { return prioCfg, nil }
 	now := f.now()
+	seedWatchPull(t, f.db, "o/r", 1, "a")
 	watch, _ := f.db.EnqueueJob(store.JobKindWatch, "o/r", 1, "a", "")
 	queued, _ := f.db.EnqueueJob(store.JobKindQueued, "o/r", 2, "b", "")
 	var calls atomic.Int32
@@ -401,6 +402,10 @@ func TestWorkerCancelRestartQueuedAndStop(t *testing.T) {
 			t.Cleanup(f.svc.wg.Wait)
 			ctx := t.Context()
 			const request = `{"model":"m"}`
+			if tc.kind == store.JobKindWatch {
+				f.svc.lastPoll = f.now()
+				seedWatchPull(t, f.db, "o/r", 1, "a")
+			}
 			id, err := f.db.EnqueueJob(tc.kind, "o/r", 1, "a", request)
 			if err != nil {
 				t.Fatal(err)
@@ -498,6 +503,8 @@ func TestWorkerLimitsAndShutdownRecovery(t *testing.T) {
 	cfg.Watch.Limits.PerHour = 1
 	cfg.Watch.Limits.PerDay = 20
 	f.svc.loadConfig = func() (store.Config, error) { return cfg, nil }
+	seedWatchPull(t, f.db, "o/r", 1, "a")
+	seedWatchPull(t, f.db, "o/r", 2, "a")
 	w1, _ := f.db.EnqueueJob(store.JobKindWatch, "o/r", 1, "a", "")
 	w2, _ := f.db.EnqueueJob(store.JobKindWatch, "o/r", 2, "a", "")
 	f.svc.review = func(context.Context, runner.Deps, runner.PRRequest) (runner.PRResult, error) {
@@ -572,6 +579,8 @@ func TestWorkerPerDayLimit(t *testing.T) {
 	cfg.Watch.Limits.PerHour = 99
 	cfg.Watch.Limits.PerDay = 1
 	f.svc.loadConfig = func() (store.Config, error) { return cfg, nil }
+	seedWatchPull(t, f.db, "o/r", 1, "a")
+	seedWatchPull(t, f.db, "o/r", 2, "a")
 	w1, _ := f.db.EnqueueJob(store.JobKindWatch, "o/r", 1, "a", "")
 	w2, _ := f.db.EnqueueJob(store.JobKindWatch, "o/r", 2, "a", "")
 	f.svc.review = func(context.Context, runner.Deps, runner.PRRequest) (runner.PRResult, error) {
@@ -646,6 +655,10 @@ func setupAutoPostWorkerTest(t *testing.T, kind string, autoPost bool, findings 
 	draft := store.Draft{Owner: "o", Repo: "r", Number: 1, Title: "t", HTMLURL: "u", HeadSHA: "aaa", BaseSHA: "ccc", Model: "m", Language: "en", CreatedAt: time.Now(), Findings: findings}
 	if err := f.db.SaveDraft(&draft); err != nil {
 		t.Fatal(err)
+	}
+	if kind == store.JobKindWatch {
+		f.svc.user = "me"
+		seedWatchPull(t, f.db, "o/r", 1, "aaa")
 	}
 	jobID, err := f.db.EnqueueJob(kind, "o/r", 1, "aaa", "")
 	if err != nil {
@@ -1643,5 +1656,124 @@ func TestWorkerRevalidatesWatchJobBeforeStartAndLeavesManualJobsAlone(t *testing
 		if num == 1 {
 			t.Fatalf("out-of-scope PR #1 should never have started review: reviewed=%v", reviewed)
 		}
+	}
+}
+
+func seedWatchPull(t *testing.T, db *store.DB, repo string, number int, head string) {
+	t.Helper()
+	seen := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	if err := db.UpsertPull(store.Pull{
+		Repo:              repo,
+		Number:            number,
+		Author:            "me",
+		AuthorAssociation: "OWNER",
+		HeadSHA:           head,
+		HeadSeenAt:        &seen,
+		Tracked:           true,
+		Eligible:          true,
+		State:             "open",
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWatchJobScopeFailClosedOnMissingPullOrRequestedCache(t *testing.T) {
+	f := newFixture(t, "requested")
+	cfg := store.Config{
+		Model: "m",
+		Repos: []store.RepoConfig{{Name: "o/r", Watch: false, WatchMode: store.RepoWatchInclude}},
+	}
+	cfg.Watch.Who = "requested"
+	f.svc.loadConfig = func() (store.Config, error) { return cfg, nil }
+
+	// watch=false + watch_mode=include is still explicitly watched.
+	if !f.svc.configuredWatchRepo(cfg, "o/r") {
+		t.Fatal("watch_mode=include with watch=false must still be watched")
+	}
+
+	// Missing pull row fails closed (canceled unstarted).
+	missingPullJob, err := f.db.EnqueueJob(store.JobKindWatch, "o/r", 99, "aaa", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Present pull row under who=requested without pulls_cache fails closed.
+	seedWatchPull(t, f.db, "o/r", 1, "aaa")
+	missingCacheJob, err := f.db.EnqueueJob(store.JobKindWatch, "o/r", 1, "aaa", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	called := false
+	f.svc.review = func(context.Context, runner.Deps, runner.PRRequest) (runner.PRResult, error) {
+		called = true
+		return runner.PRResult{}, nil
+	}
+	if err := f.svc.WorkOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	f.svc.wg.Wait()
+	if called {
+		t.Fatal("out-of-scope jobs should not have started review")
+	}
+	for _, id := range []int64{missingPullJob, missingCacheJob} {
+		j, _ := f.db.GetJob(id)
+		if j.Status != store.JobStatusCanceled || j.StartedAt != nil {
+			t.Fatalf("job %d = %#v, want canceled unstarted", id, j)
+		}
+	}
+}
+
+func TestRequestedScopeStaysStickyAfterPostedDraftOnNewHead(t *testing.T) {
+	f := newFixture(t, "requested")
+	// PR #1 was previously posted by Margo; GitHub then removed me from requested_reviewers.
+	draft := store.Draft{Owner: "o", Repo: "r", Number: 1, HeadSHA: "aaa", CreatedAt: time.Now()}
+	if err := f.db.SaveDraft(&draft); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.MarkDraftPosted(draft.ID, store.PostRecord{ReviewID: 1, PostedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	// Author pushes new head bbb without re-requesting review.
+	f.pulls.Store("[" + prJSON(1, "other", "MEMBER", "bbb", false) + "]")
+	f.poll(t)
+	f.advance(4 * time.Minute)
+	f.poll(t)
+
+	pull, err := f.db.GetPull("o/r", 1)
+	if err != nil || !pull.Eligible {
+		t.Fatalf("posted PR under who=requested should remain eligible for follow-up head: %#v err=%v", pull, err)
+	}
+	jobs, _ := f.db.ListJobs(0)
+	if len(jobs) != 1 || jobs[0].Status != store.JobStatusQueued || jobs[0].HeadSHA != "bbb" {
+		t.Fatalf("expected queued recheck job for new head, got %#v", jobs)
+	}
+}
+
+func TestSwitchingRepoToInheritKeepsHistoryAndManualJobs(t *testing.T) {
+	f := newFixture(t, "all")
+	cfg := store.Config{
+		Model: "m",
+		Repos: []store.RepoConfig{{Name: "third/app"}}, // inherit with no matching owner
+	}
+	if err := f.db.UpsertPull(store.Pull{Repo: "third/app", Number: 3, State: "open", Tracked: true, Eligible: true, HeadSHA: "aaa"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.UpsertPull(store.Pull{Repo: "third/app", Number: 4, State: "open", Tracked: true, Eligible: true, HeadSHA: "bbb"}); err != nil {
+		t.Fatal(err)
+	}
+	watchID, _ := f.db.EnqueueJob(store.JobKindWatch, "third/app", 3, "aaa", "")
+	manualID, _ := f.db.EnqueueJob(store.JobKindQueued, "third/app", 4, "bbb", "")
+
+	f.svc.reconcileVanishedRepos(context.Background(), nil, cfg)
+	wj, _ := f.db.GetJob(watchID)
+	mj, _ := f.db.GetJob(manualID)
+	pull, _ := f.db.GetPull("third/app", 3)
+	if wj.Status != store.JobStatusCanceled {
+		t.Fatalf("watch job = %#v, want canceled", wj)
+	}
+	if mj.Status != store.JobStatusQueued {
+		t.Fatalf("manual job = %#v, want queued (untouched)", mj)
+	}
+	if pull.State != "open" || !pull.Tracked || pull.Eligible {
+		t.Fatalf("pull = %#v, want open+tracked+!eligible", pull)
 	}
 }

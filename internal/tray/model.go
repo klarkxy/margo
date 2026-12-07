@@ -1631,9 +1631,10 @@ func (m *Model) enableAutoPost() {
 }
 
 func (f configForm) watchedRepoNames() []string {
+	watch := f.repoWatchConfig()
 	var repos []string
 	for _, repo := range f.Repos {
-		if name := strings.TrimSpace(repo.Name); repo.EffectiveWatchMode() == store.RepoWatchInclude && name != "" {
+		if name := strings.TrimSpace(repo.Name); repo.EffectivelyWatched(watch) && name != "" {
 			repos = append(repos, name)
 		}
 	}

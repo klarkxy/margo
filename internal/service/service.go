@@ -3,6 +3,7 @@ package service
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -414,6 +415,9 @@ func (s *Service) applyPolledRepo(ctx context.Context, settings store.WatchSetti
 			}
 		}
 		matchesWho := matchWho(settings.Who, me, ghPull)
+		if !matchesWho && settings.Who == "requested" && s.hasPostedDraft(res.repo, ghPull.Number) {
+			matchesWho = true
+		}
 		tracked := matchesWho || (exists && stored.Tracked)
 		eligible := matchesWho && !ghPull.Draft && authorAllowed(settings.Authors, ghPull.AuthorAssociation)
 		updatedAt := ghPull.UpdatedAt
@@ -424,7 +428,10 @@ func (s *Service) applyPolledRepo(ctx context.Context, settings store.WatchSetti
 			}
 		}
 		if !eligible {
+			_ = s.db.RequestCancelWatch(res.repo, ghPull.Number, store.CancelStop)
+			s.cancelRequestedJobs()
 			_ = s.db.CancelQueuedWatchJobs(res.repo, ghPull.Number)
+			_ = s.db.DiscardErrorWatchJobs(res.repo, ghPull.Number)
 		}
 		if exists && headChanged {
 			_ = s.db.UpdateQueuedHead(res.repo, ghPull.Number, ghPull.HeadSHA)
@@ -503,7 +510,6 @@ func (s *Service) unwatchPull(repo string, stored store.Pull) {
 		s.logRepoError(repo, err)
 		return
 	}
-	s.cancelRequestedJobs()
 	if err := s.db.CancelQueuedWatchJobs(repo, stored.Number); err != nil {
 		s.logRepoError(repo, err)
 		return
@@ -514,8 +520,23 @@ func (s *Service) unwatchPull(repo string, stored store.Pull) {
 	}
 	if stored.Eligible {
 		stored.Eligible = false
-		_ = s.db.UpsertPull(stored)
+		if err := s.db.UpsertPull(stored); err != nil {
+			s.logRepoError(repo, err)
+		}
 	}
+}
+
+func repoConfiguredUnwatched(cfg store.Config, name string) bool {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return false
+	}
+	for _, repo := range cfg.Repos {
+		if strings.EqualFold(strings.TrimSpace(repo.Name), name) && repo.EffectiveWatchMode() != store.RepoWatchInclude {
+			return true
+		}
+	}
+	return false
 }
 
 func repoExcluded(cfg store.Config, name string) bool {
@@ -989,7 +1010,7 @@ func (s *Service) reconcileVanishedRepos(ctx context.Context, repos []store.Repo
 		if watched[key] {
 			continue
 		}
-		if repoExcluded(cfg, pull.Repo) {
+		if repoConfiguredUnwatched(cfg, pull.Repo) {
 			unwatched[key] = append(unwatched[key], pull)
 			continue
 		}
@@ -1028,6 +1049,9 @@ func (s *Service) reconcileVanishedRepos(ctx context.Context, repos []store.Repo
 		for _, stored := range pulls {
 			s.unwatchPull(repo, stored)
 		}
+	}
+	if len(unwatched) > 0 {
+		s.cancelRequestedJobs()
 	}
 	s.mu.Lock()
 	for repo := range s.pendingReconcile {
@@ -1137,7 +1161,8 @@ func (s *Service) workOnceWithSettings(ctx context.Context, cfg store.Config, se
 		if job.Kind == store.JobKindWatch {
 			reason, scopeErr := s.watchJobOutOfScopeReason(ctx, cfg, settings, job)
 			if scopeErr != nil {
-				_, _ = s.db.RequeueJob(job.ID, nil, job.Attempts, "")
+				next := s.now().Add(backoff(job.Attempts))
+				_, _ = s.db.RequeueJob(job.ID, &next, job.Attempts, "")
 				releaseSlot()
 				return scopeErr
 			}
@@ -1228,23 +1253,35 @@ func (s *Service) configuredWatchRepo(cfg store.Config, name string) bool {
 	return false
 }
 
-func (s *Service) cachedPull(repo string, number int) (gh.Pull, bool) {
+func (s *Service) hasPostedDraft(repo string, number int) bool {
+	owner, repoName, ok := splitRepo(repo)
+	if !ok {
+		return false
+	}
+	_, posted, err := s.db.LatestPostedDraft(owner, repoName, number)
+	return err == nil && posted
+}
+
+func (s *Service) cachedPull(repo string, number int) (gh.Pull, bool, error) {
 	raw, err := s.db.GetPullsCache(repo)
-	if err != nil || raw == "" {
-		return gh.Pull{}, false
+	if err != nil {
+		return gh.Pull{}, false, err
+	}
+	if raw == "" {
+		return gh.Pull{}, false, nil
 	}
 	var cache gh.PullsCache
 	if err := json.Unmarshal([]byte(raw), &cache); err != nil {
-		return gh.Pull{}, false
+		return gh.Pull{}, false, nil
 	}
 	for _, page := range cache.Pages {
 		for _, p := range page.Pulls {
 			if p.Number == number {
-				return p, true
+				return p, true, nil
 			}
 		}
 	}
-	return gh.Pull{}, false
+	return gh.Pull{}, false, nil
 }
 
 func (s *Service) watchJobOutOfScopeReason(ctx context.Context, cfg store.Config, settings store.WatchSettings, job store.Job) (string, error) {
@@ -1253,7 +1290,10 @@ func (s *Service) watchJobOutOfScopeReason(ctx context.Context, cfg store.Config
 	}
 	pull, err := s.db.GetPull(job.Repo, job.Number)
 	if err != nil {
-		return "", nil
+		if errors.Is(err, sql.ErrNoRows) {
+			return "watch scope changed: pull request record not found", nil
+		}
+		return "", err
 	}
 	if pull.State != "open" {
 		return "watch scope changed: pull request is not open", nil
@@ -1277,11 +1317,18 @@ func (s *Service) watchJobOutOfScopeReason(ctx context.Context, cfg store.Config
 			return "watch scope changed: pull request does not match watch.who", nil
 		}
 	case "requested":
+		if s.hasPostedDraft(job.Repo, job.Number) {
+			return "", nil
+		}
 		me, err := s.currentUser(ctx)
 		if err != nil {
 			return "", err
 		}
-		if cached, ok := s.cachedPull(job.Repo, job.Number); ok && !matchWho(settings.Who, me, cached) {
+		cached, ok, err := s.cachedPull(job.Repo, job.Number)
+		if err != nil {
+			return "", err
+		}
+		if !ok || !matchWho(settings.Who, me, cached) {
 			return "watch scope changed: pull request does not match watch.who", nil
 		}
 	}
@@ -1310,10 +1357,16 @@ func (s *Service) autoPostDraft(ctx context.Context, job store.Job, draftID stri
 	if !cfg.Watch.AutoPost || !s.configuredWatchRepo(cfg, job.Repo) {
 		return outcome
 	}
-	if settings, serr := store.ResolveWatch(cfg); serr == nil {
-		if reason, scopeErr := s.watchJobOutOfScopeReason(ctx, cfg, settings, job); scopeErr != nil || reason != "" {
-			return outcome
-		}
+	settings, serr := store.ResolveWatch(cfg)
+	if serr != nil {
+		outcome.PublishStatus = store.JobPublishFailed
+		outcome.PublishError = llm.SanitizeErrorText(fmt.Sprintf("resolve watch settings: %v", serr))
+		outcome.PublishWarnings = []string{fmt.Sprintf("After fixing the configuration, post the draft with: margo post %s", draftID)}
+		s.logf("auto-post %s#%d draft %s: %s", job.Repo, job.Number, draftID, outcome.PublishError)
+		return outcome
+	}
+	if reason, scopeErr := s.watchJobOutOfScopeReason(ctx, cfg, settings, job); scopeErr != nil || reason != "" {
+		return outcome
 	}
 	postCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
@@ -1422,7 +1475,7 @@ func (s *Service) startJob(parent, jobParent context.Context, releaseSlot func()
 			if job.Kind == store.JobKindQueued {
 				_, _, _ = s.db.EnqueueRestartJob(store.JobKindQueued, job.Repo, job.Number, "", job.Request, nil)
 			} else if job.Kind == store.JobKindWatch {
-				if pull, perr := s.db.GetPull(job.Repo, job.Number); perr == nil && pull.State == "open" && pull.Eligible && pull.HeadSHA != "" {
+				if pull, perr := s.db.GetPull(job.Repo, job.Number); perr == nil && pull.State == "open" && pull.Eligible && pull.HeadSHA != "" && pull.HeadSHA != job.HeadSHA {
 					var notBefore *time.Time
 					if pull.HeadSeenAt != nil && settings.Debounce > 0 {
 						nb := pull.HeadSeenAt.Add(settings.Debounce)
