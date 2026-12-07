@@ -26,6 +26,8 @@ const (
 	JobKindWatch  = "watch"
 )
 
+const DirectJobHeartbeatTimeout = 2 * time.Minute
+
 const (
 	JobPublishNone   = "none"
 	JobPublishPosted = "posted"
@@ -71,6 +73,18 @@ type JobUpdate struct {
 	ModelSource *string
 	DraftID     *string
 	LogDir      *string
+}
+
+func (job Job) QueuedNotBefore() *time.Time {
+	if job.Status != JobStatusQueued {
+		return nil
+	}
+	return job.NotBefore
+}
+
+func (job Job) DirectExecutionUnknown(now time.Time) bool {
+	return job.Kind == JobKindDirect && job.Status == JobStatusRunning &&
+		(job.HeartbeatAt == nil || job.HeartbeatAt.UnixMilli() < now.Add(-DirectJobHeartbeatTimeout).UnixMilli())
 }
 
 func timeFromMilli(ms int64) time.Time {

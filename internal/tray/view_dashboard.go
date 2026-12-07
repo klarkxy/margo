@@ -193,8 +193,27 @@ func matchesQueueFilter(job store.Job, filter int, resolved map[string]bool) boo
 	}
 }
 
+func (m *Model) queueJobDetail(job store.Job, now time.Time) (text string, executionUnknown bool) {
+	if job.Status == store.JobStatusQueued {
+		text = fmt.Sprintf(m.Text("qJobAttempts"), job.Attempts)
+		if notBefore := job.QueuedNotBefore(); notBefore != nil {
+			text += " · " + fmt.Sprintf(m.Text("qNotBefore"), notBefore.Local().Format(time.DateTime))
+		}
+		return text, false
+	}
+	if job.DirectExecutionUnknown(now) {
+		if job.HeartbeatAt == nil {
+			return m.Text("qHeartbeatNone"), true
+		}
+		return m.Text("qHeartbeatOld"), true
+	}
+	return "", false
+}
+
 func (m *Model) queueJobCard(c *ui.Context, job store.Job, canInspect bool) {
 	pal := dohnaPal(c)
+	now := time.Now()
+	detail, executionUnknown := m.queueJobDetail(job, now)
 	accent := pal.BorderStrong
 	statusBg, statusFg := pal.InputBg, pal.Text
 	switch job.Status {
@@ -212,8 +231,8 @@ func (m *Model) queueJobCard(c *ui.Context, job store.Job, canInspect bool) {
 	if job.StartedAt != nil {
 		if job.FinishedAt != nil && job.FinishedAt.After(*job.StartedAt) {
 			durText = formatDurationSec(job.FinishedAt.Sub(*job.StartedAt).Seconds())
-		} else if job.Status == store.JobStatusRunning {
-			durText = formatDurationSec(time.Since(*job.StartedAt).Seconds())
+		} else if job.Status == store.JobStatusRunning && !executionUnknown {
+			durText = formatDurationSec(now.Sub(*job.StartedAt).Seconds())
 		}
 	}
 
@@ -250,6 +269,9 @@ func (m *Model) queueJobCard(c *ui.Context, job store.Job, canInspect bool) {
 					}
 				}
 			})
+			if detail != "" {
+				ui.Text(c, detail).FontSize(11.5).TextColor(pal.Muted)
+			}
 			if job.Error != "" {
 				ui.Text(c, firstLine(job.Error)).FontSize(11.5).Bold().TextColor(dohnaCoral)
 			}
