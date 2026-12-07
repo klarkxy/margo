@@ -583,10 +583,11 @@ func (m *Model) TrayState() State {
 	}
 	if health := status.Health; health != nil {
 		switch health.Readiness {
-		case api.DaemonStarting:
-			return StateOffline
+		case api.DaemonReady:
 		case api.DaemonRecoveryFailed:
 			return StateError
+		default:
+			return StateOffline
 		}
 	}
 	resolved := resolvedDrafts(drafts)
@@ -637,13 +638,16 @@ func (m *Model) Tooltip() string {
 		}
 	}
 	var lines []string
-	if health := status.Health; health != nil {
+	health := status.Health
+	if health != nil {
 		if label := daemonReadinessLabel(health); label != "" {
-			lines = append(lines, "Margo: "+m.Text(label))
+			lines = append(lines, m.Text(label))
 		}
-		lines = append(lines, m.discoveryHealthLabels(health)...)
 	}
 	lines = append(lines, fmt.Sprintf(m.Text("tipCounts"), running, queued, pending, errorsCount))
+	if health != nil {
+		lines = append(lines, m.discoveryHealthLabels(health)...)
+	}
 	if refresh.jobs.err != nil || refresh.pulls.err != nil || refresh.drafts.err != nil || refresh.config.err != nil ||
 		(m.WindowVisible() && refresh.metrics.err != nil) {
 		lines = append(lines, m.Text("refreshDegraded"))

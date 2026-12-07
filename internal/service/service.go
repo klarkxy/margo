@@ -264,11 +264,12 @@ func (s *Service) currentUser(ctx context.Context) (string, error) {
 }
 
 func (s *Service) logRepoError(repo string, err error) {
+	key := strings.ToLower(repo)
 	message := err.Error()
 	s.mu.Lock()
-	changed := s.repoErr[repo] != message
+	changed := s.repoErr[key] != message
 	if changed {
-		s.repoErr[repo] = message
+		s.repoErr[key] = message
 	}
 	s.mu.Unlock()
 	if changed {

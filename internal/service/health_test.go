@@ -133,15 +133,26 @@ func TestPollHealthPartialFailuresAndCloseFailure(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	cfg := store.Config{Repos: []store.RepoConfig{{Name: "o/ok", Watch: true}, {Name: "o/bad", Watch: true}, {Name: "o/close", Watch: true}}}
+	cfg := store.Config{Repos: []store.RepoConfig{{Name: "o/ok", Watch: true}, {Name: "o/bad", Watch: true}, {Name: "o/CLOSE", Watch: true}}}
 	cfg.Watch.Owners = []string{"team", "TEAM"}
-	svc := New(Options{DB: db, GitHub: &gh.Client{BaseURL: server.URL, HTTP: server.Client()}, LoadConfig: func() (store.Config, error) { return cfg, nil }})
+	closeLogs := 0
+	svc := New(Options{
+		DB: db, GitHub: &gh.Client{BaseURL: server.URL, HTTP: server.Client()}, LoadConfig: func() (store.Config, error) { return cfg, nil },
+		Logf: func(format string, args ...any) {
+			if strings.HasPrefix(strings.ToLower(fmt.Sprintf(format, args...)), "poll o/close:") {
+				closeLogs++
+			}
+		},
+	})
 	if err := svc.PollOnce(context.Background()); err != nil {
 		t.Fatalf("partial failure changed PollOnce contract: %v", err)
 	}
 	health := svc.Health()
 	if health.LastSuccessfulPollAt != nil || health.PollSummary == nil || *health.PollSummary != (PollSummary{FailedOwners: 1, FailedRepos: 2}) {
 		t.Fatalf("partial failure: %+v, summary=%+v", health, health.PollSummary)
+	}
+	if closeLogs != 1 {
+		t.Fatalf("logged close failure %d times, want 1", closeLogs)
 	}
 	if _, err := raw.Exec(`DROP TRIGGER refuse_close`); err != nil {
 		t.Fatal(err)

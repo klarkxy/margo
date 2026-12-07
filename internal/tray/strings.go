@@ -552,7 +552,7 @@ var stringTable = map[string]map[string]string{
 		"pollIdentityFailed":    "GitHub identity lookup failed",
 		"pollAffected":          "Failed owners: %d, failed repos: %d, skipped repos: %d",
 		"pollRateLimited":       "GitHub API rate limited",
-		"pollRateLimitReset":    "GitHub API rate limited (reset %s)",
+		"pollRateLimitReset":    "API limit reset %s",
 
 		"startService":     "Start service",
 		"pause":            "Pause polling",
