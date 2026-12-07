@@ -252,6 +252,7 @@ func loadConfigRevision(lastGood *Config) (Config, string, error) {
 			p.Protocol = ProtocolOpenAIChat
 		}
 	}
+	migrateLegacyGrokSelection(&cfg)
 	if err := validateConfig(cfg); err != nil {
 		return invalid(fmt.Errorf("%w: validate %s: %w", ErrInvalidConfig, path, err))
 	}
@@ -265,6 +266,34 @@ func loadConfigRevision(lastGood *Config) (Config, string, error) {
 		cfg.Plan = "survey"
 	}
 	return cfg, revision, nil
+}
+
+func migrateLegacyGrokSelection(cfg *Config) {
+	const oldID = "auto/grok-4.7"
+	const newID = "//" + oldID
+	for _, provider := range cfg.Providers {
+		if provider.Name == "auto" {
+			return
+		}
+	}
+	migrate := func(model *string) {
+		if *model == oldID {
+			*model = newID
+		}
+	}
+	migrate(&cfg.Model)
+	for i := range cfg.Repos {
+		migrate(&cfg.Repos[i].Model)
+	}
+	for i := range cfg.People {
+		migrate(&cfg.People[i].Model)
+	}
+	if previous, ok := cfg.Models[oldID]; ok {
+		if _, exists := cfg.Models[newID]; !exists {
+			cfg.Models[newID] = previous
+		}
+		delete(cfg.Models, oldID)
+	}
 }
 
 func SaveConfig(cfg Config) error {

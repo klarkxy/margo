@@ -129,6 +129,38 @@ func TestLoadConfigMigratesLegacyDeepSeekTemplate(t *testing.T) {
 	}
 }
 
+func TestLoadConfigMigratesLegacyGrokSelectionUnlessAutoProviderExists(t *testing.T) {
+	for _, tc := range []struct {
+		provider, want string
+	}{
+		{provider: "gateway", want: "//auto/grok-4.7"},
+		{provider: "auto", want: "auto/grok-4.7"},
+	} {
+		t.Run(tc.provider, func(t *testing.T) {
+			t.Cleanup(SetConfigDirForTest(t.TempDir()))
+			cfg := DefaultConfig()
+			cfg.Model = "auto/grok-4.7"
+			cfg.Providers = []ProviderConfig{{Name: tc.provider, BaseURL: "https://gateway.example/v1"}}
+			cfg.Repos = []RepoConfig{{Name: "org/repo", Model: cfg.Model}, {Name: "org/another", Model: "other/model"}}
+			cfg.People = []PersonConfig{{Login: "alice", Model: cfg.Model}}
+			cfg.Models = map[string]ModelSettings{cfg.Model: {Effort: "high"}}
+			if err := SaveConfig(cfg); err != nil {
+				t.Fatal(err)
+			}
+			got, err := LoadConfig()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Model != tc.want || got.Repos[0].Model != tc.want || got.Repos[1].Model != "other/model" || got.People[0].Model != tc.want {
+				t.Fatalf("models after loading: %q, %q, %q, %q", got.Model, got.Repos[0].Model, got.Repos[1].Model, got.People[0].Model)
+			}
+			if len(got.Models) != 1 || got.Models[tc.want].Effort != "high" {
+				t.Fatalf("model overrides after loading: %#v", got.Models)
+			}
+		})
+	}
+}
+
 func TestInvalidConfigWithoutFallbackCannotBeOverwritten(t *testing.T) {
 	dir := t.TempDir()
 	t.Cleanup(SetConfigDirForTest(dir))
