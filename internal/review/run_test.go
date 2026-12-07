@@ -886,7 +886,7 @@ func TestRecheckRebuttedRequiresReplyAndVerifiedEvidence(t *testing.T) {
 		}
 	}
 	streamer := &sequenceStreamer{responses: [][]llm.Event{
-		read("ok", `{"path":"caller.go","start_line":12,"end_line":12}`),
+		read("ok", `{"path":"./caller.go","start_line":12,"end_line":12}`),
 		read("fail", `{"path":"missing.go","start_line":12,"end_line":12}`),
 		final,
 	}}

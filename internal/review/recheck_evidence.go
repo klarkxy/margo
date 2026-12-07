@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path"
 	"slices"
 	"strings"
 	"sync"
@@ -59,7 +60,7 @@ func (r *recheckFileReader) Call(ctx context.Context, raw json.RawMessage) (stri
 	}
 	if json.Unmarshal(raw, &args) == nil {
 		r.mu.Lock()
-		r.reads = append(r.reads, recheckRead{path: args.Path, output: output})
+		r.reads = append(r.reads, recheckRead{path: path.Clean(strings.ReplaceAll(args.Path, "\\", "/")), output: output})
 		r.mu.Unlock()
 	}
 	return output, nil
