@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
@@ -419,66 +420,132 @@ func (m *Model) tickerBar(c *ui.Context, status api.Status, jobs []store.Job, dr
 		}
 	}
 
+	statusKey, pulse := tickerServiceState(status, online, offlineLabel, running > 0, m.WindowVisible())
 	dotColor := dohnaLime
-	statusText := m.Text("online")
-	pulse := online && !status.Paused && running > 0 && m.WindowVisible()
-	if !online {
+	switch {
+	case !online || statusKey == "serviceRecoveryFailed":
 		dotColor = dohnaCoral
-		statusText = m.Text(offlineLabel)
-		pulse = false
-	} else if status.Paused {
+	case statusKey == "paused" || statusKey == "daemonStarting":
 		dotColor = dohnaYellow
-		statusText = m.Text("paused")
-	} else if running > 0 {
+	case running > 0:
 		dotColor = dohnaCyan
 	}
 
-	ui.Row(c).
+	showHealth := online && status.Health != nil
+	ticker := ui.Row(c).
 		Background(pal.TickerBg).
-		BorderWidth(0, 0, 1, 0).
-		BorderColor(ui.Hex("#FFFFFF").Alpha(0.08)).
 		PaddingX(18).
 		PaddingY(5).
 		Gap(11).
 		AlignItems(ui.Center).
-		Shrink(0).
-		Children(func() {
-			dohnaStatusDot(c, dotColor, pulse)
-			ui.Text(c, statusText).FontSize(11.5).Bold().TextColor(dotColor).NoWrap()
+		Shrink(0)
+	if !showHealth {
+		ticker.BorderWidth(0, 0, 1, 0).BorderColor(ui.Hex("#FFFFFF").Alpha(0.08))
+	}
+	ticker.Children(func() {
+		dohnaStatusDot(c, dotColor, pulse)
+		ui.Text(c, m.Text(statusKey)).FontSize(11.5).Bold().TextColor(dotColor).NoWrap()
 
-			dohnaStarIcon(c, 9, dohnaMagenta.Alpha(0.8))
-			m.tickerMetric(c, m.Text("running"), running, dohnaCyan)
+		dohnaStarIcon(c, 9, dohnaMagenta.Alpha(0.8))
+		m.tickerMetric(c, m.Text("running"), running, dohnaCyan)
 
-			dohnaStarIcon(c, 9, dohnaMagenta.Alpha(0.8))
-			m.tickerMetric(c, m.Text("queued"), queued, dohnaMagenta)
+		dohnaStarIcon(c, 9, dohnaMagenta.Alpha(0.8))
+		m.tickerMetric(c, m.Text("queued"), queued, dohnaMagenta)
 
-			dohnaStarIcon(c, 9, dohnaMagenta.Alpha(0.8))
-			m.tickerMetric(c, m.Text("pending"), pending, dohnaYellow)
+		dohnaStarIcon(c, 9, dohnaMagenta.Alpha(0.8))
+		m.tickerMetric(c, m.Text("pending"), pending, dohnaYellow)
 
-			dohnaStarIcon(c, 9, dohnaMagenta.Alpha(0.8))
-			m.tickerMetric(c, m.Text("error"), errCount, dohnaCoral)
+		dohnaStarIcon(c, 9, dohnaMagenta.Alpha(0.8))
+		m.tickerMetric(c, m.Text("error"), errCount, dohnaCoral)
 
-			ui.Spacer(c)
+		ui.Spacer(c)
 
-			errMsg := m.tickerError(offlineLabel, lastErr)
-			if errMsg != "" {
-				ui.Row(c).
-					Shrink(1).
-					MinWidth(0).
-					PaddingX(8).
-					PaddingY(2).
-					Background(dohnaCoral).
-					Children(func() {
-						ui.Text(c, errMsg).
-							FontSize(11).
-							Bold().
-							TextColor(dohnaPureWhite).
-							Shrink(1).
-							MaxLines(1).
-							Ellipsis("...")
-					})
+		errMsg := m.tickerError(offlineLabel, lastErr)
+		if errMsg != "" {
+			ui.Row(c).
+				Shrink(1).
+				MinWidth(0).
+				PaddingX(8).
+				PaddingY(2).
+				Background(dohnaCoral).
+				Children(func() {
+					ui.Text(c, errMsg).
+						FontSize(11).
+						Bold().
+						TextColor(dohnaPureWhite).
+						Shrink(1).
+						MaxLines(1).
+						Ellipsis("...")
+				})
+		}
+	})
+	if showHealth {
+		ui.Row(c).
+			Background(pal.TickerBg).
+			BorderWidth(0, 0, 1, 0).
+			BorderColor(ui.Hex("#FFFFFF").Alpha(0.08)).
+			PaddingX(18).PaddingY(5).Gap(14).Wrap().Shrink(0).Children(func() {
+			for _, text := range m.discoveryHealthLabels(status.Health) {
+				ui.Text(c, text).FontSize(11.5).TextColor(pal.TickerText)
 			}
 		})
+	}
+}
+
+func tickerServiceState(status api.Status, online bool, offlineLabel string, running, visible bool) (string, bool) {
+	if !online {
+		return offlineLabel, false
+	}
+	pulse := running && visible
+	if health := status.Health; health != nil {
+		if label := daemonReadinessLabel(health); label != "" {
+			return label, pulse
+		}
+	} else if status.Paused {
+		return "paused", false
+	}
+	return "online", pulse
+}
+
+func daemonReadinessLabel(health *api.DaemonHealth) string {
+	switch health.Readiness {
+	case api.DaemonReady:
+		return ""
+	case api.DaemonRecoveryFailed:
+		return "serviceRecoveryFailed"
+	default:
+		return "daemonStarting"
+	}
+}
+
+func (m *Model) discoveryHealthLabels(health *api.DaemonHealth) []string {
+	var labels []string
+	if health.DiscoveryPaused {
+		labels = append(labels, m.Text("discoveryPaused"))
+	}
+	if summary := health.PollSummary; summary != nil {
+		if summary.RateLimited {
+			rateLimit := m.Text("pollRateLimited")
+			if at := summary.RateLimitResetAt; at != nil {
+				rateLimit = fmt.Sprintf(m.Text("pollRateLimitReset"), at.UTC().Format(time.RFC3339))
+			}
+			labels = append(labels, rateLimit)
+		}
+		switch summary.FailureKind {
+		case "settings":
+			labels = append(labels, m.Text("pollSettingsFailed"))
+		case "identity":
+			labels = append(labels, m.Text("pollIdentityFailed"))
+		}
+		if summary.FailedOwners != 0 || summary.FailedRepos != 0 || summary.SkippedRepos != 0 {
+			labels = append(labels, fmt.Sprintf(m.Text("pollAffected"), summary.FailedOwners, summary.FailedRepos, summary.SkippedRepos))
+		}
+	}
+	lastSuccess := m.Text("pollNoSuccess")
+	if at := health.LastSuccessfulPollAt; at != nil {
+		lastSuccess = fmt.Sprintf(m.Text("pollLastSuccess"), at.UTC().Format(time.RFC3339))
+	}
+	return append(labels, lastSuccess)
 }
 
 func hideStartupProbeErrors(offlineLabel string) bool {

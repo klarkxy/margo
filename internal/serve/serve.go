@@ -73,6 +73,7 @@ func run(ctx context.Context, logw io.Writer, newGitHub func(context.Context, st
 	}})
 	handler := api.NewServer(db, github, loadRuntimeConfig, configFile)
 	handler.SetWake(svc.Wake)
+	handler.SetHealth(func() api.DaemonHealth { return daemonHealth(svc.Health()) })
 	addr, stopServer, err := api.Listen(ctx, handler, "")
 	if err != nil {
 		return err
@@ -80,6 +81,24 @@ func run(ctx context.Context, logw io.Writer, newGitHub func(context.Context, st
 	defer stopServer()
 	fmt.Fprintf(logw, "Margo service listening on %s\n", addr)
 	return svc.Run(ctx)
+}
+
+func daemonHealth(snapshot service.Health) api.DaemonHealth {
+	health := api.DaemonHealth{
+		Readiness:            string(snapshot.Readiness),
+		LastSuccessfulPollAt: snapshot.LastSuccessfulPollAt,
+	}
+	if summary := snapshot.PollSummary; summary != nil {
+		health.PollSummary = &api.PollSummary{
+			FailureKind:      summary.FailureKind,
+			FailedOwners:     summary.FailedOwners,
+			FailedRepos:      summary.FailedRepos,
+			SkippedRepos:     summary.SkippedRepos,
+			RateLimited:      summary.RateLimited,
+			RateLimitResetAt: summary.RateLimitResetAt,
+		}
+	}
+	return health
 }
 
 func configLoaders(startup store.Config, startupRevision string, logw io.Writer) (func() (store.Config, error), *api.ConfigFile, func() (store.Config, error)) {

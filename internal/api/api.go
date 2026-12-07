@@ -51,9 +51,15 @@ type Handler struct {
 	mux          *http.ServeMux
 	token        string
 	addr         string
+	health       func() DaemonHealth
 	wakeMu       sync.RWMutex
 	wakeFn       func()
 	metricsCache metricsCacheState
+}
+
+// SetHealth registers the status snapshot provider before the handler is served.
+func (h *Handler) SetHealth(snapshot func() DaemonHealth) {
+	h.health = snapshot
 }
 
 // SetWake registers a non-blocking callback invoked after API mutations
@@ -258,6 +264,11 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 			}
 		}
 		status := Status{Version: buildVersion, SchemaVersion: schemaVersion, Paused: db.Paused(), Language: language, Jobs: counts, Publish: publishCounts}
+		if h.health != nil {
+			health := h.health()
+			health.DiscoveryPaused = status.Paused
+			status.Health = &health
+		}
 		status.Watch.Hour = watchHour
 		status.Watch.HourLimit = settings.PerHour
 		status.Watch.Day = watchDay
@@ -678,12 +689,35 @@ type Status struct {
 	Language      string         `json:"language"`
 	Jobs          map[string]int `json:"jobs"`
 	Publish       map[string]int `json:"publish"`
+	Health        *DaemonHealth  `json:"health,omitempty"`
 	Watch         struct {
 		Hour      int `json:"hour"`
 		HourLimit int `json:"hour_limit"`
 		Day       int `json:"day"`
 		DayLimit  int `json:"day_limit"`
 	} `json:"watch"`
+}
+
+const (
+	DaemonStarting       = "starting"
+	DaemonReady          = "ready"
+	DaemonRecoveryFailed = "recovery_failed"
+)
+
+type DaemonHealth struct {
+	Readiness            string       `json:"readiness"`
+	DiscoveryPaused      bool         `json:"discovery_paused"`
+	LastSuccessfulPollAt *time.Time   `json:"last_successful_poll_at"`
+	PollSummary          *PollSummary `json:"poll_summary"`
+}
+
+type PollSummary struct {
+	FailureKind      string     `json:"failure_kind,omitempty"`
+	FailedOwners     int        `json:"failed_owners"`
+	FailedRepos      int        `json:"failed_repos"`
+	SkippedRepos     int        `json:"skipped_repos"`
+	RateLimited      bool       `json:"rate_limited"`
+	RateLimitResetAt *time.Time `json:"rate_limit_reset_at,omitempty"`
 }
 
 type clientCachedEntry struct {

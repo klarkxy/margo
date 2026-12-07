@@ -420,12 +420,14 @@ func parseAPIError(method, path string, status int, header http.Header, data []b
 			apiErr.RetryAfter = time.Duration(seconds) * time.Second
 		}
 	}
-	if resetText := header.Get("X-RateLimit-Reset"); resetText != "" {
-		if unix, err := strconv.ParseInt(resetText, 10, 64); err == nil {
+	quotaExhausted := strings.TrimSpace(header.Get("X-RateLimit-Remaining")) == "0"
+	if quotaExhausted {
+		if unix, err := strconv.ParseInt(header.Get("X-RateLimit-Reset"), 10, 64); err == nil {
 			apiErr.ResetAt = time.Unix(unix, 0)
 		}
 	}
-	apiErr.RateLimited = status == http.StatusTooManyRequests || (status == http.StatusForbidden && (header.Get("X-RateLimit-Remaining") == "0" || apiErr.RetryAfter > 0))
+	apiErr.RateLimited = status == http.StatusTooManyRequests || (status == http.StatusForbidden &&
+		(quotaExhausted || apiErr.RetryAfter > 0))
 	return apiErr
 }
 
