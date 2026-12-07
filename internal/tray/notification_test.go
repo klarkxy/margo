@@ -3,7 +3,6 @@ package tray
 import (
 	"context"
 	"net/http"
-	"slices"
 	"testing"
 	"time"
 
@@ -163,8 +162,14 @@ func TestNotificationDraftShowsUnpublishedFindingDetails(t *testing.T) {
 		t.Error("focused draft exposes a keep action")
 	}
 	skipped := m.Text("skippedBtn")
-	if count := slices.Count(tt.Texts(), skipped); count != 2 {
-		t.Errorf("shown %d skipped markers; want 2 (dropped bug and investigation)", count)
+	count := 0
+	for _, label := range tt.Texts() {
+		if label == skipped {
+			count++
+		}
+	}
+	if count != 2 {
+		t.Errorf("showing %d skipped markers; want 2 (dropped bug and investigation)", count)
 	}
 	if _, ok := tt.AccessByRole(ui.RoleButton, skipped); ok {
 		t.Error("focused draft exposes a clickable skipped marker")
@@ -204,9 +209,11 @@ func TestLeavingNotificationFocusRetainsPR(t *testing.T) {
 			m.Select("o/r", 7)
 			m.notification = &notificationDetail{repo: "o/r", number: 7, loading: true}
 			tt := ui.NewTester(m.View, 1180, 760)
-			if err := tt.Click(m.Text(control)); err != nil {
-				t.Fatal(err)
+			tab, ok := tt.AccessByRole(ui.RoleTab, m.Text(control))
+			if !ok {
+				t.Fatalf("missing tab %q", control)
 			}
+			tt.ClickAt(tab.Bounds.X+tab.Bounds.W/2, tab.Bounds.Y+tab.Bounds.H/2)
 			if target := m.notificationView(); target == nil || target.loading || target.number != 7 {
 				t.Fatalf("control %q did not exit focus to the target PR: %+v", control, target)
 			}
