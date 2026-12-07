@@ -237,9 +237,7 @@ func (s *Service) Run(ctx context.Context) error {
 		accessCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		s.CheckRepoAccess(accessCtx, cfg)
 		cancel()
-		if s.db.Paused() {
-			s.endPoll()
-		} else {
+		if !s.db.Paused() {
 			s.startPoll(func() error {
 				return s.pollPullsWithSettings(ctx, cfg, settings, s.effectiveWatchRepos(cfg), pollOutcome{})
 			})

@@ -249,6 +249,43 @@ func TestBlockedAccessRecheckBacksOffWhenRateLimited(t *testing.T) {
 	}
 }
 
+func TestPausedStartupDoesNotDelayDueAccessRecheck(t *testing.T) {
+	f := newFixture(t, "all")
+	s := f.svc
+	var probes atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/user":
+			fmt.Fprint(w, `{"login":"reviewer"}`)
+		case "/graphql":
+			if probes.Add(1) == 1 {
+				f.advance(blockedAccessInterval)
+				http.NotFound(w, r)
+			} else {
+				fmt.Fprint(w, `{"data":{"viewer":{"login":"reviewer"},"repository":{"nameWithOwner":"o/r","isPrivate":true,"viewerPermission":"READ"}}}`)
+			}
+		case "/user/repository_invitations":
+			fmt.Fprint(w, `[{"repository":{"full_name":"o/r","private":true}}]`)
+		default:
+			t.Errorf("unexpected request during paused startup: %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	s.github = &gh.Client{BaseURL: server.URL, HTTP: server.Client()}
+	if err := f.db.SetPaused(true); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx) }()
+	defer func() { cancel(); <-done }()
+	waitFor(t, func() bool {
+		status := s.RepoAccess()
+		return len(status) == 1 && status[0].WriteReview == gh.AccessAvailable && !status[0].Blocked
+	})
+}
+
 func TestReviewerAccessStartupRevocationAndRecovery(t *testing.T) {
 	f := newFixture(t, "all")
 	var phase, revokedChecks, workingPolls, goodPolls, blockedPolls, mutatingCalls atomic.Int32
