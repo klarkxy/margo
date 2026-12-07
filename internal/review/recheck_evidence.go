@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"path"
 	"slices"
 	"strings"
@@ -17,6 +18,8 @@ type rebuttalEvidence struct {
 	Path string  `json:"path"`
 	Line float64 `json:"line"`
 }
+
+const maxRebuttalEvidenceLine = 1_000_000_000
 
 func hasRebuttalReply(replies []source.ThreadReply) bool {
 	for _, reply := range replies {
@@ -77,7 +80,7 @@ func (e rebuttalEvidence) normalizedPath() string {
 }
 
 func (e rebuttalEvidence) validLine() bool {
-	return e.Line >= 1 && float64(int(e.Line)) == e.Line
+	return e.Line >= 1 && e.Line <= maxRebuttalEvidenceLine && math.Trunc(e.Line) == e.Line
 }
 
 func (e rebuttalEvidence) readPath(reads []recheckRead) string {

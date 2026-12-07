@@ -922,6 +922,23 @@ func TestRecheckRebuttedRequiresReplyAndVerifiedEvidence(t *testing.T) {
 	}
 }
 
+func TestRechecksFinishBoundsEvidenceLine(t *testing.T) {
+	finish := rechecksFinish(nil)
+	for _, tc := range []struct {
+		line string
+		ok   bool
+	}{
+		{line: "1000000000", ok: true},
+		{line: "1000000001"},
+		{line: "9223372036854775808.0"},
+	} {
+		_, err := finish(fmt.Sprintf(`{"rechecks":[{"id":"f1","status":"rebutted","note":"Guarded.","evidence":{"path":"caller.go","line":%s}}]}`, tc.line))
+		if (err == nil) != tc.ok {
+			t.Errorf("line %s: error %v, want valid = %t", tc.line, err, tc.ok)
+		}
+	}
+}
+
 func TestRecheckAcceptsReadDeduplicatedAgainstSurvey(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
