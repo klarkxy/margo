@@ -1,0 +1,200 @@
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/runner"
+	"github.com/klarkxy/margo/internal/store"
+)
+
+func TestReviewerAccessStartupRevocationAndRecovery(t *testing.T) {
+	f := newFixture(t, "all")
+	var phase, revokedChecks, workingPolls, goodPolls, blockedPolls, mutatingCalls atomic.Int32
+	github := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer reviewer-token" {
+			t.Error("request didn't use daemon review credentials")
+		}
+		switch r.URL.Path {
+		case "/user":
+			fmt.Fprint(w, `{"login":"Reviewer"}`)
+		case "/graphql":
+			var in struct {
+				Query     string
+				Variables map[string]string
+			}
+			if err := json.NewDecoder(r.Body).Decode(&in); err != nil || !strings.HasPrefix(in.Query, "query(") || strings.Contains(in.Query, "mutation") {
+				t.Errorf("expected read-only access query: %#v, %v", in, err)
+			}
+			name := in.Variables["name"]
+			role := `"WRITE"`
+			switch name {
+			case "missing":
+				role = "null"
+			case "invited":
+				http.NotFound(w, r)
+				return
+			case "working":
+				revokedChecks.Add(1)
+				switch phase.Load() {
+				case 1:
+					role = `"READ"`
+				case 2:
+					w.Header().Set("Retry-After", "1")
+					http.Error(w, "rate limited", http.StatusForbidden)
+					return
+				}
+			}
+			fmt.Fprintf(w, `{"data":{"viewer":{"login":"Reviewer"},"repository":{"nameWithOwner":"o/%s","isPrivate":false,"viewerPermission":%s,"pullRequests":{"totalCount":0}}}}`, name, role)
+		case "/user/repos":
+			fmt.Fprint(w, `[{"full_name":"o/good"}]`)
+		case "/user/repository_invitations":
+			fmt.Fprint(w, `[{"repository":{"full_name":"O/Invited"},"html_url":"https://github.com/o/invited/invitations"}]`)
+		case "/repos/o/working/pulls":
+			workingPolls.Add(1)
+			fmt.Fprint(w, `[]`)
+		case "/repos/o/good/pulls":
+			goodPolls.Add(1)
+			fmt.Fprint(w, `[]`)
+		default:
+			if strings.HasSuffix(r.URL.Path, "/pulls") {
+				blockedPolls.Add(1)
+			}
+			if r.Method != http.MethodGet {
+				mutatingCalls.Add(1)
+			}
+			http.NotFound(w, r)
+		}
+	}))
+	defer github.Close()
+	s := f.svc
+	s.github = &gh.Client{BaseURL: github.URL, HTTP: github.Client(), Token: "reviewer-token", User: "Reviewer"}
+	cfg := store.Config{Repos: []store.RepoConfig{{Name: "o/working", Watch: true}, {Name: "o/good", Watch: true}, {Name: "o/missing", Watch: true}, {Name: "o/invited", Watch: true}}}
+	s.loadConfig = func() (store.Config, error) { return cfg, nil }
+	h := api.NewServer(f.db, s.github, s.loadConfig, nil)
+	h.SetRepoAccess(s.RepoAccess, s.CanWriteReview)
+	state := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_, stop, err := api.ListenIn(ctx, h, "", state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	apiClient, err := api.DiscoverIn(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCtx, stopRun := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- s.Run(runCtx) }()
+	defer func() {
+		if done != nil {
+			stopRun()
+			<-done
+		}
+	}()
+	waitFor(t, func() bool {
+		return len(s.RepoAccess()) == 4 && workingPolls.Load() == 1 && goodPolls.Load() == 1
+	})
+	stopRun()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	done = nil
+	statusFor := func(repo string, read, write gh.AccessState, blocked bool) gh.RepoAccess {
+		t.Helper()
+		viaAPI, err := apiClient.Status(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, status := range viaAPI.RepoAccess {
+			if status.Repo == "o/"+repo {
+				if status.Reviewer != "Reviewer" || status.ReadPulls != read || status.WriteReview != write ||
+					status.Blocked != blocked || status.SettingsURL != "https://github.com/o/"+repo+"/settings/access" || !status.CheckedAt.Equal(*f.now) {
+					t.Fatalf("unexpected access status: %+v", status)
+				}
+				return status
+			}
+		}
+		t.Fatalf("missing access status for %s", repo)
+		return gh.RepoAccess{}
+	}
+	statusFor("working", gh.AccessAvailable, gh.AccessAvailable, false)
+	statusFor("missing", gh.AccessAvailable, gh.AccessNoAccess, true)
+	if status := statusFor("invited", gh.AccessUndetermined, gh.AccessPending, true); status.InviteURL != "https://github.com/o/invited/invitations" {
+		t.Fatal(status)
+	}
+
+	phase.Store(1)
+	f.advance(2 * time.Minute)
+	f.poll(t)
+	statusFor("working", gh.AccessAvailable, gh.AccessNoAccess, true)
+	draft := store.Draft{Owner: "o", Repo: "working", Number: 1, HeadSHA: "a", Findings: nil}
+	if err := f.db.SaveDraft(&draft); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if _, err := apiClient.PostDraft(ctx, draft.ID, nil); err == nil || !strings.Contains(err.Error(), "review access for o/working is blocked") {
+			t.Fatalf("post was not blocked: %v", err)
+		}
+	}
+	if got, err := f.db.LoadDraft(draft.ID); err != nil || got.Status != store.DraftOpen {
+		t.Fatalf("blocked publishing changed draft: %+v, %v", got, err)
+	}
+	badID, err := f.db.EnqueueJob(store.JobKindWatch, "o/working", 2, "a", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	goodID, err := f.db.EnqueueJob(store.JobKindWatch, "o/good", 2, "a", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.review = func(context.Context, runner.Deps, runner.PRRequest) (runner.PRResult, error) {
+		return runner.PRResult{}, nil
+	}
+	if err := s.WorkOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	s.wg.Wait()
+	job, _ := f.db.GetJob(goodID)
+	blocked, _ := f.db.GetJob(badID)
+	if job.Status != store.JobStatusDone || blocked.Status != store.JobStatusQueued || blocked.StartedAt != nil {
+		t.Fatalf("jobs: good=%+v blocked=%+v", job, blocked)
+	}
+	f.poll(t)
+	if revokedChecks.Load() != 2 {
+		t.Fatal("rechecked a blocked repo before the retry interval")
+	}
+	phase.Store(2)
+	f.advance(2 * time.Minute)
+	f.poll(t)
+	statusFor("working", gh.AccessUndetermined, gh.AccessUndetermined, true)
+	if workingPolls.Load() != 1 || blockedPolls.Load() != 0 || mutatingCalls.Load() != 0 || goodPolls.Load() < 3 {
+		t.Fatalf("unexpected calls: working=%d blocked=%d review writes=%d good=%d", workingPolls.Load(), blockedPolls.Load(), mutatingCalls.Load(), goodPolls.Load())
+	}
+	phase.Store(3)
+	f.advance(2 * time.Minute)
+	f.poll(t)
+	statusFor("working", gh.AccessAvailable, gh.AccessAvailable, false)
+	if workingPolls.Load() != 2 {
+		t.Fatal("recovered repository didn't resume PR polling")
+	}
+	if err := s.WorkOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	s.wg.Wait()
+	job, _ = f.db.GetJob(badID)
+	if job.Status != store.JobStatusDone {
+		t.Fatalf("recovered job: %+v", job)
+	}
+}

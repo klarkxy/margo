@@ -53,6 +53,7 @@ type Service struct {
 	running                map[int64]context.CancelFunc
 	user                   string
 	repoErr                map[string]string
+	repoAccess             map[string]gh.RepoAccess
 	discovered             map[string][]gh.Repo
 	discoveryAt            map[string]time.Time
 	discoveryAuthoritative map[string]bool
@@ -225,6 +226,12 @@ func (s *Service) Run(ctx context.Context) error {
 	s.mu.Lock()
 	s.health.Readiness = readiness
 	s.mu.Unlock()
+	if err == nil && ctx.Err() == nil {
+		if pollErr := s.pollOnceWithSettings(ctx, cfg, settings); pollErr != nil {
+			s.logOnce("poll", pollErr)
+		}
+		s.endPoll()
+	}
 	s.tickWithSettings(ctx, cfg, settings, err)
 	ticker := time.NewTicker(s.workerTick)
 	defer ticker.Stop()
@@ -569,10 +576,13 @@ func (s *Service) PollOnce(ctx context.Context) error {
 }
 
 func (s *Service) pollOnceWithSettings(ctx context.Context, cfg store.Config, settings store.WatchSettings) error {
+	var outcome pollOutcome
+	s.refreshDiscoveredRepos(ctx, cfg, &outcome)
+	repos := s.effectiveWatchRepos(cfg)
+	s.checkRepoAccess(ctx, cfg, repos)
 	if s.db.Paused() {
 		return nil
 	}
-	var outcome pollOutcome
 	defer func() { s.recordPoll(ctx, outcome) }()
 	me, err := s.currentUser(ctx)
 	if err != nil {
@@ -584,10 +594,11 @@ func (s *Service) pollOnceWithSettings(ctx context.Context, cfg store.Config, se
 		}
 		return err
 	}
-	s.refreshDiscoveredRepos(ctx, cfg, &outcome)
-	repos := s.effectiveWatchRepos(cfg)
 	if len(repos) <= 1 {
 		for _, repoCfg := range repos {
+			if s.accessBlocked(repoCfg.Name) {
+				continue
+			}
 			if remaining, reset, ok := s.github.RateLimit(); ok && remaining < 10 && reset.After(s.now()) {
 				outcome.summary.SkippedRepos++
 				outcome.rateLimited(reset, s.now())
@@ -638,6 +649,9 @@ func (s *Service) pollOnceWithSettings(ctx context.Context, cfg store.Config, se
 						i := int(nextIdx.Add(1) - 1)
 						if i >= len(repos) {
 							return
+						}
+						if s.accessBlocked(repos[i].Name) {
+							continue
 						}
 						results[i] = s.fetchRepoPulls(ctx, repos[i])
 						fetched[i] = true
@@ -692,7 +706,7 @@ func (s *Service) reconcileVanishedRepos(ctx context.Context, repos []store.Repo
 	s.mu.Unlock()
 	vanished := map[string]bool{}
 	for _, pull := range s.db.AllOpenPulls() {
-		if pull.State != "open" || watched[strings.ToLower(pull.Repo)] {
+		if pull.State != "open" || watched[strings.ToLower(pull.Repo)] || s.accessBlocked(pull.Repo) {
 			continue
 		}
 		owner, _, ok := splitRepo(strings.ToLower(pull.Repo))
@@ -807,7 +821,7 @@ func (s *Service) workOnceWithSettings(ctx context.Context, cfg store.Config, se
 			break
 		}
 		allowWatch := s.db.CountWatchStartedSince(now.Add(-time.Hour)) < settings.PerHour && s.db.CountWatchStartedSince(now.Add(-24*time.Hour)) < settings.PerDay
-		job, ok, err := s.db.ClaimNextJob(now, allowWatch)
+		job, ok, err := s.db.ClaimNextJob(now, allowWatch, s.blockedRepos()...)
 		if err != nil {
 			releaseSlot()
 			return err
@@ -916,7 +930,7 @@ func (s *Service) autoPostDraft(ctx context.Context, job store.Job, draftID stri
 	}
 	postCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
-	posted, err := runner.Post(postCtx, runner.Deps{Config: cfg, DB: s.db, GitHub: s.github}, draftID, nil, func(store.Draft, string) bool { return true })
+	posted, err := runner.Post(postCtx, runner.Deps{Config: cfg, DB: s.db, GitHub: s.github, CanWriteReview: s.CanWriteReview}, draftID, nil, func(store.Draft, string) bool { return true })
 	outcome.PublishStatus = store.JobPublishPosted
 	outcome.PublishWarnings = posted.Warnings
 	if err != nil {

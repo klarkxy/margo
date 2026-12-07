@@ -55,6 +55,15 @@ type Handler struct {
 	wakeMu       sync.RWMutex
 	wakeFn       func()
 	metricsCache metricsCacheState
+
+	repoAccess     func() []gh.RepoAccess
+	canWriteReview func(owner, repo string) error
+}
+
+// SetRepoAccess connects repository diagnostics and write protection before serving.
+func (h *Handler) SetRepoAccess(status func() []gh.RepoAccess, canWriteReview func(owner, repo string) error) {
+	h.repoAccess = status
+	h.canWriteReview = canWriteReview
 }
 
 // SetHealth registers the status snapshot provider before the handler is served.
@@ -269,6 +278,9 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 			health.DiscoveryPaused = status.Paused
 			status.Health = &health
 		}
+		if h.repoAccess != nil {
+			status.RepoAccess = h.repoAccess()
+		}
 		status.Watch.Hour = watchHour
 		status.Watch.HourLimit = settings.PerHour
 		status.Watch.Day = watchDay
@@ -432,7 +444,7 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 			writeError(w, cfgErr)
 			return
 		}
-		result, err := runner.Post(r.Context(), runner.Deps{Config: config, DB: db, GitHub: github}, r.PathValue("id"), body.Drop, func(store.Draft, string) bool { return true })
+		result, err := runner.Post(r.Context(), runner.Deps{Config: config, DB: db, GitHub: github, CanWriteReview: h.canWriteReview}, r.PathValue("id"), body.Drop, func(store.Draft, string) bool { return true })
 		if err != nil {
 			writeError(w, err)
 			return
@@ -696,6 +708,8 @@ type Status struct {
 		Day       int `json:"day"`
 		DayLimit  int `json:"day_limit"`
 	} `json:"watch"`
+
+	RepoAccess []gh.RepoAccess `json:"repo_access"`
 }
 
 const (

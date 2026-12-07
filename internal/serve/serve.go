@@ -74,6 +74,7 @@ func run(ctx context.Context, logw io.Writer, newGitHub func(context.Context, st
 	handler := api.NewServer(db, github, loadRuntimeConfig, configFile)
 	handler.SetWake(svc.Wake)
 	handler.SetHealth(func() api.DaemonHealth { return daemonHealth(svc.Health()) })
+	handler.SetRepoAccess(svc.RepoAccess, svc.CanWriteReview)
 	addr, stopServer, err := api.Listen(ctx, handler, "")
 	if err != nil {
 		return err

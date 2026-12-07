@@ -10,6 +10,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -331,9 +332,39 @@ func (m *Model) discoveredUnwatchedRepos(pulls []store.Pull) []string {
 	return out
 }
 
+func (m *Model) repoAccessText(status gh.RepoAccess) string {
+	text := fmt.Sprintf(m.Text("repoAccessOperations"), m.Text("repoAccess_"+string(status.ReadPulls)), m.Text("repoAccess_"+string(status.WriteReview)))
+	if status.Blocked {
+		text += " · " + m.Text("repoAccessPaused")
+	}
+	return text
+}
+
+func (m *Model) repoAccessPanel(c *ui.Context, statuses []gh.RepoAccess) {
+	if len(statuses) == 0 {
+		return
+	}
+	pal := dohnaPal(c)
+	ui.Column(c).FillWidth().Gap(8).Children(func() {
+		ui.Text(c, m.Text("repoAccessTitle")).Bold().TextColor(pal.Text)
+		for _, status := range statuses {
+			ui.Column(c).Key("repo-access:"+status.Repo).FillWidth().Padding(10, 12, 10, 12).Gap(4).Background(pal.Surface).Children(func() {
+				ui.Text(c, status.Repo+" · "+status.Reviewer+" · "+status.CheckedAt.Local().Format(time.DateTime)).Bold().TextColor(pal.Text)
+				ui.Text(c, m.repoAccessText(status)).TextColor(pal.Text)
+				ui.Row(c).Gap(12).Wrap().Children(func() {
+					ui.Link(c, m.Text("repoAccessSettings"), status.SettingsURL)
+					if status.InviteURL != "" {
+						ui.Link(c, m.Text("repoAccessInvite"), status.InviteURL)
+					}
+				})
+			})
+		}
+	})
+}
+
 func (m *Model) reposPage(c *ui.Context) {
 	pal := dohnaPal(c)
-	_, _, pulls, _, _, _ := m.Snapshot()
+	status, _, pulls, _, _, _ := m.Snapshot()
 	ready, savedKey := m.syncConfigFormUI()
 	freshness, path := m.configLoadState()
 	canSave := ready && (freshness.err == nil || m.canRepairConfigForm())
@@ -361,6 +392,7 @@ func (m *Model) reposPage(c *ui.Context) {
 				}
 			})
 
+			m.repoAccessPanel(c, status.RepoAccess)
 			if !ready || freshness.err != nil {
 				m.renderConfigLoadState(c, freshness, path, ready)
 			}

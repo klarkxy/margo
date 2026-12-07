@@ -32,6 +32,8 @@ type Deps struct {
 	Pool    *review.WorkerPool
 	Tracker Tracker
 	Stderr  io.Writer
+
+	CanWriteReview func(owner, repo string) error
 }
 
 type PRRequest struct {
@@ -582,6 +584,11 @@ func Post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 			_ = d.DB.ReleaseDraft(draftID, token)
 		}
 	}()
+	if d.CanWriteReview != nil {
+		if err := d.CanWriteReview(draft.Owner, draft.Repo); err != nil {
+			return PostResult{}, err
+		}
+	}
 	if confirm == nil {
 		return PostResult{}, fmt.Errorf("confirm callback is nil")
 	}
@@ -618,6 +625,11 @@ func Post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 		return PostResult{}, refusedErrorf("post aborted")
 	}
 	body, comments, postedFindings, skippedFindings := sink.GitHubReview(publication, drop, commentIDs)
+	if d.CanWriteReview != nil {
+		if err := d.CanWriteReview(draft.Owner, draft.Repo); err != nil {
+			return PostResult{}, err
+		}
+	}
 	result := PostResult{ReviewAttempted: true}
 	posted, err := client.CreateReview(ctx, draft.Owner, draft.Repo, draft.Number, gh.ReviewRequest{CommitID: draft.HeadSHA, Body: body, Comments: comments})
 	if err != nil {

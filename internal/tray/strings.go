@@ -264,6 +264,16 @@ var stringTable = map[string]map[string]string{
 		"autoPostNone":     "未自动发布",
 		"autoPostPosted":   "已自动发布",
 		"autoPostFailed":   "自动发布失败",
+
+		"repoAccessTitle":               "审查账号的仓库访问权限",
+		"repoAccessOperations":          "读取 PR：%s · 提交审查：%s",
+		"repoAccess_available":          "有权限",
+		"repoAccess_no_access":          "权限不足",
+		"repoAccess_pending_invitation": "有待接受的邀请",
+		"repoAccess_undetermined":       "无法判定",
+		"repoAccessPaused":              "仓库轮询、调度和发布已暂停",
+		"repoAccessSettings":            "协作者设置",
+		"repoAccessInvite":              "以审查账号接受邀请",
 	},
 	"ja": {
 		"serviceOffline":     "サービスに接続できません",
@@ -523,6 +533,16 @@ var stringTable = map[string]map[string]string{
 		"autoPostNone":     "自動投稿なし",
 		"autoPostPosted":   "自動投稿済み",
 		"autoPostFailed":   "自動投稿に失敗",
+
+		"repoAccessTitle":               "レビューアカウントのリポジトリアクセス",
+		"repoAccessOperations":          "PR の読み取り：%s · レビューの送信：%s",
+		"repoAccess_available":          "アクセスあり",
+		"repoAccess_no_access":          "権限不足",
+		"repoAccess_pending_invitation": "承認待ちの招待",
+		"repoAccess_undetermined":       "判定不能",
+		"repoAccessPaused":              "このリポジトリの監視、スケジュール、公開を一時停止中",
+		"repoAccessSettings":            "共同作業者の設定",
+		"repoAccessInvite":              "レビューアカウントで招待を承認",
 	},
 	"en": {
 		"serviceOffline":     "Service unreachable",
@@ -782,6 +802,16 @@ var stringTable = map[string]map[string]string{
 		"autoPostNone":     "Not auto-posted",
 		"autoPostPosted":   "Auto-posted",
 		"autoPostFailed":   "Auto-post failed",
+
+		"repoAccessTitle":               "Reviewer repository access",
+		"repoAccessOperations":          "Read PRs: %s · Submit reviews: %s",
+		"repoAccess_available":          "Available",
+		"repoAccess_no_access":          "Insufficient access",
+		"repoAccess_pending_invitation": "Pending invitation",
+		"repoAccess_undetermined":       "Undetermined",
+		"repoAccessPaused":              "Polling, scheduling and publishing paused",
+		"repoAccessSettings":            "Collaborator settings",
+		"repoAccessInvite":              "Accept invitation as reviewer",
 	},
 }
 
