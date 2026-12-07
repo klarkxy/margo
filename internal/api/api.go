@@ -464,21 +464,48 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 		writeJSON(w, 200, map[string]any{"pulls": pulls})
 	})
 	h.mux.HandleFunc("GET /api/drafts", func(w http.ResponseWriter, r *http.Request) {
+		limit := 200
+		if rawLimit := r.URL.Query().Get("limit"); rawLimit != "" {
+			parsed, err := strconv.Atoi(rawLimit)
+			if err != nil || parsed < 0 {
+				writeError(w, fmt.Errorf("%w: invalid limit %q", runner.ErrUsage, rawLimit))
+				return
+			}
+			limit = parsed
+		}
+		if limit > 1000 {
+			limit = 1000
+		}
+		var beforeCreated int64
+		var beforeID string
+		if rawBefore := r.URL.Query().Get("before"); rawBefore != "" {
+			cursorParts := strings.SplitN(rawBefore, ":", 2)
+			if len(cursorParts) != 2 {
+				writeError(w, fmt.Errorf("%w: invalid before %q", runner.ErrUsage, rawBefore))
+				return
+			}
+			parsed, err := strconv.ParseInt(cursorParts[0], 10, 64)
+			if err != nil || parsed < 0 {
+				writeError(w, fmt.Errorf("%w: invalid before %q", runner.ErrUsage, rawBefore))
+				return
+			}
+			beforeCreated = parsed
+			beforeID = cursorParts[1]
+		}
 		if ver, ok := db.DraftsVersion(); ok {
-			if checkETagMatch(w, r, fmt.Sprintf(`"d-%s"`, ver)) {
+			if checkETagMatch(w, r, fmt.Sprintf(`"d-%s-%d-%d-%s"`, ver, limit, beforeCreated, beforeID)) {
 				return
 			}
 		}
-		drafts, err := db.ListDrafts()
+		summaries, err := db.ListDraftSummaries(limit, beforeCreated, beforeID)
+		if summaries == nil {
+			summaries = []store.DraftSummary{}
+		}
 		if err != nil {
 			writeError(w, err)
 			return
 		}
-		response := make([]draftResponse, 0, len(drafts))
-		for _, draft := range drafts {
-			response = append(response, draftForAPI(draft))
-		}
-		writeJSON(w, 200, map[string]any{"drafts": response})
+		writeJSON(w, 200, map[string]any{"drafts": summaries})
 	})
 	h.mux.HandleFunc("GET /api/drafts/{id}", func(w http.ResponseWriter, r *http.Request) {
 		draft, err := db.LoadDraft(r.PathValue("id"))
@@ -861,7 +888,7 @@ type Client struct {
 	pullsETag   string
 	pullsSnap   []store.Pull
 	draftsETag  string
-	draftsSnap  []store.Draft
+	draftsSnap  []store.DraftSummary
 	metricsETag string
 	metricsSnap Metrics
 }
@@ -1092,7 +1119,22 @@ func (c *Client) Pulls(ctx context.Context) ([]store.Pull, error) {
 	return out.Pulls, nil
 }
 
-func (c *Client) Drafts(ctx context.Context) ([]store.Draft, error) {
+func (c *Client) Drafts(ctx context.Context) ([]store.DraftSummary, error) {
+	return c.DraftsPaged(ctx, 0, "")
+}
+
+// DraftsPaged fetches one page of draft summaries newest first; limit 0 uses
+// the server default page size and before is the cursor of the last summary
+// of the previous page. Non-first pages bypass the ETag cache.
+func (c *Client) DraftsPaged(ctx context.Context, limit int, before string) ([]store.DraftSummary, error) {
+	if limit != 0 || before != "" {
+		var out struct {
+			Drafts []store.DraftSummary `json:"drafts"`
+		}
+		query := fmt.Sprintf("?limit=%d&before=%s", limit, before)
+		err := c.do(ctx, "GET", "/api/drafts"+query, nil, &out)
+		return out.Drafts, err
+	}
 	c.cacheMu.Lock()
 	prevETag := c.draftsETag
 	c.cacheMu.Unlock()
@@ -1102,30 +1144,23 @@ func (c *Client) Drafts(ctx context.Context) ([]store.Draft, error) {
 	}
 	if notModified {
 		c.cacheMu.Lock()
-		snap := cloneDrafts(c.draftsSnap)
+		snap := append([]store.DraftSummary(nil), c.draftsSnap...)
 		c.cacheMu.Unlock()
 		return snap, nil
 	}
 	var out struct {
-		Drafts []draftResponse `json:"drafts"`
+		Drafts []store.DraftSummary `json:"drafts"`
 	}
 	if err := json.Unmarshal(data, &out); err != nil {
 		return nil, err
 	}
-	var drafts []store.Draft
-	if out.Drafts != nil {
-		drafts = make([]store.Draft, 0, len(out.Drafts))
-		for _, draft := range out.Drafts {
-			drafts = append(drafts, draft.toDraft())
-		}
-	}
 	if etag != "" {
 		c.cacheMu.Lock()
 		c.draftsETag = etag
-		c.draftsSnap = cloneDrafts(drafts)
+		c.draftsSnap = append([]store.DraftSummary(nil), out.Drafts...)
 		c.cacheMu.Unlock()
 	}
-	return drafts, nil
+	return out.Drafts, nil
 }
 
 func (c *Client) Draft(ctx context.Context, id string) (store.Draft, string, error) {

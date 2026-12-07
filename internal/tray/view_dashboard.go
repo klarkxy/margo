@@ -62,7 +62,7 @@ func shortModelName(model string) string {
 
 // --- 4-STAGE DOHNA MAIN NAVIGATION ---
 
-func (m *Model) navBar(c *ui.Context, jobs []store.Job, drafts []store.Draft) {
+func (m *Model) navBar(c *ui.Context, jobs []store.Job, drafts []store.DraftSummary) {
 	pal := dohnaPal(c)
 	cfgSnap, _ := m.ConfigAndMetrics()
 

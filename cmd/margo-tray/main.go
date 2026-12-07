@@ -65,7 +65,7 @@ func (h *clientHolder) Pulls(ctx context.Context) ([]store.Pull, error) {
 	}
 	return c.Pulls(ctx)
 }
-func (h *clientHolder) Drafts(ctx context.Context) ([]store.Draft, error) {
+func (h *clientHolder) Drafts(ctx context.Context) ([]store.DraftSummary, error) {
 	c, e := h.get()
 	if e != nil {
 		return nil, e

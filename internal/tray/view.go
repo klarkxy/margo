@@ -408,7 +408,7 @@ func (m *Model) quotaMeterButton(c *ui.Context, label string, used, limit int, c
 	}
 }
 
-func (m *Model) tickerBar(c *ui.Context, status api.Status, jobs []store.Job, drafts []store.Draft, online bool, offlineLabel string, lastErr error) {
+func (m *Model) tickerBar(c *ui.Context, status api.Status, jobs []store.Job, drafts []store.DraftSummary, online bool, offlineLabel string, lastErr error) {
 	pal := dohnaPal(c)
 	var running, queued, pending, errCount int
 	resolved := resolvedDrafts(drafts)
@@ -632,7 +632,7 @@ func (m *Model) tickerMetric(c *ui.Context, label string, count int, highlight u
 
 // --- STAGE 01: UNIFIED REVIEW WORKBENCH (Enqueue + Queue + PR Inspector) ---
 
-func (m *Model) sidebar(c *ui.Context, jobs []store.Job, allGroups []RepoGroup, drafts []store.Draft) []RepoGroup {
+func (m *Model) sidebar(c *ui.Context, jobs []store.Job, allGroups []RepoGroup, drafts []store.DraftSummary) []RepoGroup {
 	pal := dohnaPal(c)
 	cfgSnap, _ := m.ConfigAndMetrics()
 	var filtered []RepoGroup
@@ -1010,7 +1010,7 @@ func (m *Model) sidebarItemCard(c *ui.Context, item PRItem, selected bool) {
 						MaxLines(2).
 						Ellipsis("...")
 					if errJobID == 0 && item.HasDraft {
-						if kept, postable := m.postableCounts(item.Draft); postable > 0 {
+						if kept, postable := m.postableCountsSummary(item.Summary); postable > 0 {
 							ui.Text(c, fmt.Sprintf(m.Text("keptCount"), kept, postable)).FontSize(10.5).Bold().TextColor(pal.Dim)
 						}
 					}
@@ -1070,7 +1070,7 @@ func (m *Model) detail(c *ui.Context, jobs []store.Job, allGroups, filtered []Re
 		ui.Column(c).Padding(20, 24, 28, 24).Gap(18).Children(func() {
 			dohnaPageHero(c, "01 // "+m.Text("navWorkbench"), m.Text("cfgWorkTitle"), "REVIEW", func() {
 				if !showObject && item.HasDraft {
-					m.publishButton(c, item.Draft.ID)
+					m.publishButton(c, item.Summary.ID)
 				}
 			})
 
@@ -1109,7 +1109,7 @@ func (m *Model) detail(c *ui.Context, jobs []store.Job, allGroups, filtered []Re
 						feedback := m.publishFeedbackForDraft(pending)
 						ui.Row(c).Key("reconcile:" + pending.ID).Gap(8).AlignItems(ui.Center).Children(func() {
 							if dohnaButton(c, m.Text("reconcileDraft"), variantSecondary).Clicked() {
-								m.Run(m.publishPreviewAction(pending.ID, pending.PublishIntent.ID))
+								m.Run(m.publishPreviewAction(pending.ID, pending.PublishIntentID))
 							}
 							ui.Text(c, pending.ID).FontSize(12).TextColor(pal.Dim)
 							m.reviewReceiptLink(c, feedback.ReviewID, feedback.HTMLURL)
@@ -1122,7 +1122,17 @@ func (m *Model) detail(c *ui.Context, jobs []store.Job, allGroups, filtered []Re
 					}
 				}
 				if item.HasDraft {
-					m.draftView(c, item)
+					full, loaded, ferr := m.fullDraftFor(item.Summary)
+					switch {
+					case ferr != nil:
+						ui.Text(c, ferr.Error()).FontSize(12).TextColor(dohnaCoral)
+					case loaded:
+						item.Draft = full
+						item.HasFullDraft = true
+						m.draftView(c, item)
+					default:
+						ui.Text(c, m.Text("notificationLoading")).FontSize(12).TextColor(pal.Dim)
+					}
 				}
 				if recentID != "" {
 					m.warningsView(c, recentID, recent)

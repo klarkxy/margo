@@ -95,9 +95,21 @@ func (f *fakeClient) Job(_ context.Context, id int64) (store.Job, error) {
 func (f *fakeClient) Pulls(context.Context) ([]store.Pull, error) {
 	return append([]store.Pull(nil), f.pulls...), f.pullsErr
 }
-func (f *fakeClient) Drafts(context.Context) ([]store.Draft, error) {
-	return append([]store.Draft(nil), f.drafts...), f.draftsErr
+func (f *fakeClient) Drafts(context.Context) ([]store.DraftSummary, error) {
+	out := make([]store.DraftSummary, 0, len(f.drafts))
+	for _, d := range f.drafts {
+		out = append(out, store.SummarizeDraft(d, d.Posting))
+	}
+	return out, f.draftsErr
 }
+func testSummaries(drafts []store.Draft) []store.DraftSummary {
+	out := make([]store.DraftSummary, 0, len(drafts))
+	for _, d := range drafts {
+		out = append(out, store.SummarizeDraft(d, d.Posting))
+	}
+	return out
+}
+
 func (f *fakeClient) DraftPreview(_ context.Context, id string, drop []string) (store.Draft, string, error) {
 	f.previewIDs = append(f.previewIDs, id)
 	f.previewDrops = append([]string(nil), drop...)
@@ -817,7 +829,7 @@ func TestPostedDraftClearsActiveAutoPostFailure(t *testing.T) {
 	if _, err := m.Refresh(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if m.TrayState() != StateError || !matchesQueueFilter(job, 3, resolvedDrafts(f.drafts)) {
+	if m.TrayState() != StateError || !matchesQueueFilter(job, 3, resolvedDrafts(testSummaries(f.drafts))) {
 		t.Fatal("expected an active publication failure before posting")
 	}
 	if err := m.PreparePublish(ctx, d.ID); err != nil {
@@ -830,7 +842,7 @@ func TestPostedDraftClearsActiveAutoPostFailure(t *testing.T) {
 	if _, err := m.Refresh(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if m.TrayState() != StateIdle || !strings.Contains(m.Tooltip(), "0 errors") || matchesQueueFilter(job, 3, resolvedDrafts(f.drafts)) {
+	if m.TrayState() != StateIdle || !strings.Contains(m.Tooltip(), "0 errors") || matchesQueueFilter(job, 3, resolvedDrafts(testSummaries(f.drafts))) {
 		t.Fatalf("publication failure still active: state=%v tooltip=%q", m.TrayState(), m.Tooltip())
 	}
 	groups := m.Groups()
@@ -909,7 +921,7 @@ func TestPostedDraftWithPendingIntentKeepsAutoPostFailureVisible(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(events, []Event{EventJobError{Repo: job.Repo, Number: job.Number, JobID: job.ID, Error: job.PublishError, Publish: true}}) {
 		t.Fatalf("events=%#v err=%v", events, err)
 	}
-	if m.TrayState() != StateError || !matchesQueueFilter(job, 3, resolvedDrafts(f.drafts)) || m.Groups()[0].Items[0].Badge != BadgeError {
+	if m.TrayState() != StateError || !matchesQueueFilter(job, 3, resolvedDrafts(testSummaries(f.drafts))) || m.Groups()[0].Items[0].Badge != BadgeError {
 		t.Fatal("pending reconciliation hid the auto-post failure")
 	}
 }
@@ -1091,8 +1103,8 @@ func TestTrayShowsNewHeadDraftAlongsidePendingReconciliation(t *testing.T) {
 		t.Fatal(err)
 	}
 	item := m.Groups()[0].Items[0]
-	if !item.HasDraft || item.Draft.ID != newest.ID {
-		t.Fatalf("pending intent hid the new head draft: %q", item.Draft.ID)
+	if !item.HasDraft || item.Summary.ID != newest.ID {
+		t.Fatalf("pending intent hid the new head draft: %q", item.Summary.ID)
 	}
 	if len(item.PendingDrafts) != 1 || item.PendingDrafts[0].ID != pending.ID {
 		t.Fatalf("new head draft hid reconciliation: %#v", item.PendingDrafts)

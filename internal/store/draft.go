@@ -302,6 +302,109 @@ func (db *DB) ListDrafts() ([]Draft, error) {
 	return db.ListDraftsLimit(0)
 }
 
+// DraftSummary is the bounded list representation of a draft: every field
+// the tray list, inbox and notification paths read, without finding bodies.
+type DraftSummary struct {
+	ID               string         `json:"id"`
+	Owner            string         `json:"owner"`
+	Repo             string         `json:"repo"`
+	Number           int            `json:"number"`
+	Title            string         `json:"title"`
+	HTMLURL          string         `json:"html_url"`
+	BaseSHA          string         `json:"base_sha"`
+	HeadSHA          string         `json:"head_sha"`
+	Status           string         `json:"status"`
+	Posting          bool           `json:"posting"`
+	CreatedAt        time.Time      `json:"created_at"`
+	PostableCount    int            `json:"postable_count"`
+	FindingCounts    map[string]int `json:"finding_counts,omitempty"`
+	ExcludedCount    int            `json:"excluded_count,omitempty"`
+	PostedReviewID   int64          `json:"posted_review_id,omitempty"`
+	PostedHTMLURL    string         `json:"posted_html_url,omitempty"`
+	PublishIntentID  string         `json:"publish_intent_id,omitempty"`
+	HasPublishIntent bool           `json:"has_publish_intent,omitempty"`
+	RetryDrops       []string       `json:"retry_drops,omitempty"`
+	FullReason       string         `json:"full_reason,omitempty"`
+}
+
+// SummarizeDraft reduces a full draft to its list representation.
+func SummarizeDraft(draft Draft, posting bool) DraftSummary {
+	sum := DraftSummary{
+		ID:            draft.ID,
+		Owner:         draft.Owner,
+		Repo:          draft.Repo,
+		Number:        draft.Number,
+		Title:         draft.Title,
+		HTMLURL:       draft.HTMLURL,
+		BaseSHA:       draft.BaseSHA,
+		HeadSHA:       draft.HeadSHA,
+		Status:        draft.Status,
+		Posting:       posting,
+		CreatedAt:     draft.CreatedAt,
+		ExcludedCount: len(draft.Excluded),
+		RetryDrops:    draft.RetryDrops,
+		FullReason:    draft.FullReason,
+	}
+	for _, f := range draft.Findings {
+		if f.Kind == finding.KindBug || f.Kind == finding.KindSecurity {
+			sum.PostableCount++
+		}
+		sev := string(f.Severity)
+		if sev == "" {
+			sev = "unknown"
+		}
+		if sum.FindingCounts == nil {
+			sum.FindingCounts = map[string]int{}
+		}
+		sum.FindingCounts[sev]++
+	}
+	if draft.Posted != nil {
+		sum.PostedReviewID = draft.Posted.ReviewID
+		sum.PostedHTMLURL = draft.Posted.HTMLURL
+	}
+	if draft.PublishIntent != nil {
+		sum.HasPublishIntent = true
+		sum.PublishIntentID = draft.PublishIntent.ID
+	}
+	return sum
+}
+
+// ListDraftSummaries returns bounded draft summaries newest first. Rows
+// before the (beforeCreatedAt, beforeID) cursor in the list order are
+// returned when beforeCreatedAt > 0.
+func (db *DB) ListDraftSummaries(limit int, beforeCreatedAt int64, beforeID string) ([]DraftSummary, error) {
+	query := `SELECT id, data, ` + activePostingLeaseSQL + ` FROM drafts`
+	args := []any{time.Now().Add(-draftPostingLease).UnixMilli()}
+	if beforeCreatedAt > 0 {
+		query += ` WHERE created_at < ? OR (created_at = ? AND id > ?)`
+		args = append(args, beforeCreatedAt, beforeCreatedAt, beforeID)
+	}
+	query += ` ORDER BY created_at DESC, id ASC`
+	if limit > 0 {
+		query += ` LIMIT ?`
+		args = append(args, limit)
+	}
+	rows, err := db.sql.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []DraftSummary
+	for rows.Next() {
+		var id, data string
+		var posting bool
+		if err := rows.Scan(&id, &data, &posting); err != nil {
+			return nil, err
+		}
+		draft, err := scanDraft(id, data)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, SummarizeDraft(draft, posting))
+	}
+	return out, rows.Err()
+}
+
 // ListDraftsLimit returns drafts newest first, bounded to limit rows when
 // limit > 0.
 func (db *DB) ListDraftsLimit(limit int) ([]Draft, error) {
