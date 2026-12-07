@@ -107,6 +107,13 @@ func (h *clientHolder) PostDraft(ctx context.Context, id string, drop []string) 
 	}
 	return c.PostDraft(ctx, id, drop)
 }
+func (h *clientHolder) ReconcileDraft(ctx context.Context, id, intentID string) (runner.PostResult, error) {
+	c, e := h.get()
+	if e != nil {
+		return runner.PostResult{}, e
+	}
+	return c.ReconcileDraft(ctx, id, intentID)
+}
 func (h *clientHolder) DiscardDraft(ctx context.Context, id string) error {
 	c, e := h.get()
 	if e != nil {

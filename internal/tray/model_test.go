@@ -44,9 +44,11 @@ type fakeClient struct {
 	previewIDs   []string
 	postDrops    []string
 	postCalls    int
+	reconciled   []string
 	retried      []int64
 	retryErrs    map[int64]error
 	postErr      error
+	postResult   *runner.PostResult
 	githubLogin  string
 	identityErr  error
 }
@@ -112,7 +114,17 @@ func (f *fakeClient) DiscardJob(context.Context, int64) error { return nil }
 func (f *fakeClient) PostDraft(_ context.Context, id string, drop []string) (runner.PostResult, error) {
 	f.postCalls++
 	f.postDrops = append([]string(nil), drop...)
+	if f.postResult != nil {
+		return *f.postResult, f.postErr
+	}
 	return runner.PostResult{Warnings: []string{"warn"}}, f.postErr
+}
+func (f *fakeClient) ReconcileDraft(_ context.Context, id, intentID string) (runner.PostResult, error) {
+	f.reconciled = append(f.reconciled, id, intentID)
+	if f.postResult != nil {
+		return *f.postResult, f.postErr
+	}
+	return runner.PostResult{}, f.postErr
 }
 func (f *fakeClient) DiscardDraft(context.Context, string) error { return nil }
 func (f *fakeClient) Pause(context.Context) error                { return nil }
@@ -869,6 +881,34 @@ func TestRefreshInterruptedPreviewDoesNotRepeatDraftNotification(t *testing.T) {
 	}
 }
 
+func TestPostedDraftWithPendingIntentKeepsAutoPostFailureVisible(t *testing.T) {
+	d := draft("d1")
+	d.Status = store.DraftPosted
+	d.PublishIntent = &store.PublishIntent{ID: "original"}
+	job := store.Job{
+		ID: 1, Repo: "o/r", Number: 7, Status: store.JobStatusDone, DraftID: d.ID,
+		JobPublication: store.JobPublication{PublishStatus: store.JobPublishFailed, PublishError: "comment readback failed"},
+	}
+	f := &fakeClient{
+		status: api.Status{Language: "en"},
+		pulls:  []store.Pull{{Repo: "o/r", Number: 7, Tracked: true, State: "open", Eligible: true}},
+	}
+	m := NewModel(f)
+	ctx := context.Background()
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	f.jobs = []store.Job{job}
+	f.drafts = []store.Draft{d}
+	events, err := m.Refresh(ctx)
+	if err != nil || !reflect.DeepEqual(events, []Event{EventJobError{Repo: job.Repo, Number: job.Number, JobID: job.ID, Error: job.PublishError, Publish: true}}) {
+		t.Fatalf("events=%#v err=%v", events, err)
+	}
+	if m.TrayState() != StateError || !matchesQueueFilter(job, 3, resolvedDrafts(f.drafts)) || m.Groups()[0].Items[0].Badge != BadgeError {
+		t.Fatal("pending reconciliation hid the auto-post failure")
+	}
+}
+
 func TestRefreshPostedDraftEvent(t *testing.T) {
 	posted := draft("d1")
 	posted.Status = store.DraftPosted
@@ -993,6 +1033,258 @@ func TestTrayStatePriorityGroupsAndRetryAll(t *testing.T) {
 	_, _ = m.Refresh(context.Background())
 	if m.TrayState() != StateIdle {
 		t.Fatalf("idle %v", m.TrayState())
+	}
+}
+
+func TestTrayOffersPendingReconciliationBeforeNewDraft(t *testing.T) {
+	f := &fakeClient{status: api.Status{Language: "en"}}
+	m := NewModel(f)
+	ctx := context.Background()
+	f.jobs = []store.Job{{ID: 1, Repo: "o/r", Number: 7, Status: store.JobStatusRunning}}
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	pending := draft("pending")
+	pending.Status = store.DraftPosted
+	pending.PublishIntent = &store.PublishIntent{ID: "intent", Dropped: []string{"b"}}
+	newer := draft("newer")
+	newer.CreatedAt = pending.CreatedAt.Add(time.Minute)
+	f.drafts = []store.Draft{newer, pending}
+	f.jobs[0].Status = store.JobStatusDone
+	f.jobs[0].DraftID = pending.ID
+	events, err := m.Refresh(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, event := range events {
+		if _, ok := event.(EventDraftPosted); ok {
+			t.Errorf("issued posted notification while reconciliation is pending: %#v", event)
+		}
+	}
+	groups := m.Groups()
+	if len(groups) != 1 || len(groups[0].Items) != 1 {
+		t.Fatalf("original pending draft not selected: %#v", groups)
+	}
+	item := groups[0].Items[0]
+	if item.HasDraft || len(item.PendingDrafts) != 1 || item.PendingDrafts[0].ID != pending.ID {
+		t.Fatalf("original pending draft not selected: %#v", groups)
+	}
+	if m.TrayState() != StatePending {
+		t.Fatalf("tray state: %v", m.TrayState())
+	}
+}
+
+func TestTrayShowsNewHeadDraftAlongsidePendingReconciliation(t *testing.T) {
+	pending := draft("pending")
+	pending.HeadSHA = "old-head"
+	pending.PublishIntent = &store.PublishIntent{ID: "intent"}
+	newest := draft("new-head-draft")
+	newest.HeadSHA = "new-head"
+	newest.CreatedAt = pending.CreatedAt.Add(time.Minute)
+	m := NewModel(&fakeClient{drafts: []store.Draft{newest, pending}})
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	item := m.Groups()[0].Items[0]
+	if !item.HasDraft || item.Draft.ID != newest.ID {
+		t.Fatalf("pending intent hid the new head draft: %q", item.Draft.ID)
+	}
+	if len(item.PendingDrafts) != 1 || item.PendingDrafts[0].ID != pending.ID {
+		t.Fatalf("new head draft hid reconciliation: %#v", item.PendingDrafts)
+	}
+}
+
+func TestTrayOffersReconciliationOnlyAfterAutoPostStops(t *testing.T) {
+	ctx := context.Background()
+	d := draft("auto-posting")
+	d.PublishIntent = &store.PublishIntent{ID: "intent"}
+	f := &fakeClient{
+		drafts: []store.Draft{d},
+		jobs: []store.Job{{ID: 1, Kind: store.JobKindWatch, Status: store.JobStatusRunning,
+			Repo: "o/r", Number: d.Number, DraftID: d.ID}},
+	}
+	m := NewModel(f)
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	item := m.Groups()[0].Items[0]
+	if m.TrayState() != StateBusy || item.Badge != BadgeRunning || item.hasDraftWork() {
+		t.Fatalf("in-flight auto-post presented as actionable: state=%v item=%#v", m.TrayState(), item)
+	}
+	restartedAt := d.CreatedAt.Add(time.Minute)
+	f.jobs[0].StartedAt = &restartedAt
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if item := m.Groups()[0].Items[0]; len(item.PendingDrafts) != 1 || item.PendingDrafts[0].ID != d.ID {
+		t.Fatalf("a restarted review job hid the older intent: %#v", item)
+	}
+	f.jobs[0].Status = store.JobStatusDone
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	item = m.Groups()[0].Items[0]
+	if m.TrayState() != StatePending || item.Badge != BadgePending || len(item.PendingDrafts) != 1 || item.PendingDrafts[0].ID != d.ID {
+		t.Fatalf("unfinished intent lost its recovery entry: state=%v item=%#v", m.TrayState(), item)
+	}
+}
+
+func TestTrayOldHeadIntentDoesNotBlockCurrentHeadReview(t *testing.T) {
+	pending := draft("pending")
+	pending.Status = store.DraftPosted
+	pending.HeadSHA = "old-head"
+	pending.PublishIntent = &store.PublishIntent{ID: "intent"}
+	f := &fakeClient{
+		drafts: []store.Draft{pending},
+		pulls:  []store.Pull{{Repo: "o/r", Number: pending.Number, State: "open", Tracked: true, HeadSHA: "new-head"}},
+	}
+	m := NewModel(f)
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	item := m.Groups()[0].Items[0]
+	if !item.hasDraftWork() || item.hasCurrentHeadDraftWork() {
+		t.Fatalf("old intent should stay visible without blocking a current-head review: %#v", item)
+	}
+	item.HeadSHA = "OLD-HEAD"
+	if !item.hasCurrentHeadDraftWork() {
+		t.Fatal("same-head intent should still block a new review")
+	}
+}
+
+type concurrentPublishClient struct {
+	*fakeClient
+	previewStarted, resumePreview     chan struct{}
+	reconcileStarted, resumeReconcile chan struct{}
+	reconcileErr                      error
+}
+
+func (f concurrentPublishClient) PostDraft(context.Context, string, []string) (runner.PostResult, error) {
+	close(f.reconcileStarted)
+	<-f.resumeReconcile
+	return runner.PostResult{}, nil
+}
+
+func (f concurrentPublishClient) DraftPreview(ctx context.Context, id string, drop []string) (store.Draft, string, error) {
+	if id == "pending" && f.previewStarted != nil {
+		close(f.previewStarted)
+		<-f.resumePreview
+	}
+	return f.fakeClient.DraftPreview(ctx, id, drop)
+}
+
+func (f concurrentPublishClient) ReconcileDraft(context.Context, string, string) (runner.PostResult, error) {
+	close(f.reconcileStarted)
+	<-f.resumeReconcile
+	return runner.PostResult{}, f.reconcileErr
+}
+
+func TestTrayKeepsPendingSelectionAndReportsFailureAfterClosingDialog(t *testing.T) {
+	ctx := context.Background()
+	d, other := draft("pending"), draft("other")
+	d.PublishIntent = &store.PublishIntent{ID: "intent"}
+	other.Number++
+	f := &fakeClient{drafts: []store.Draft{d, other}}
+	wantErr := errors.New("could not save review receipt")
+	client := concurrentPublishClient{fakeClient: f, reconcileStarted: make(chan struct{}), resumeReconcile: make(chan struct{}), reconcileErr: wantErr}
+	m := NewModel(client)
+	m.filterTab = 1
+	m.Select("o/r", d.Number)
+	if err := m.preparePublish(ctx, d.ID, d.PublishIntent.ID); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- m.ConfirmPublish(ctx, m.publishState()) }()
+	<-client.reconcileStarted
+	_, refreshErr := m.Refresh(ctx)
+	item, exact := selectedItem(m, m.filteredGroups(m.Groups()))
+	generation := m.publishState()
+	m.cancelPublish(generation)
+	close(client.resumeReconcile)
+	if err := <-done; !errors.Is(err, wantErr) || refreshErr != nil {
+		t.Fatalf("confirm: %v, refresh: %v", err, refreshErr)
+	}
+	if !exact || item.Number != d.Number || item.hasDraftWork() {
+		t.Fatalf("pending filter lost the busy selection or exposed a publish action: %#v", item)
+	}
+	if open, _, _, _ := m.ConfirmState(); open || !errors.Is(m.ActionError(), wantErr) {
+		t.Fatalf("closed dialog: open=%v, action error=%v", open, m.ActionError())
+	}
+}
+
+func TestTrayInFlightPublishAndReconcileDoNotShowPending(t *testing.T) {
+	for _, name := range []string{"post", "reconcile"} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			d := draft("active")
+			if name == "reconcile" {
+				d.PublishIntent = &store.PublishIntent{ID: "intent"}
+			}
+			f := &fakeClient{drafts: []store.Draft{d}}
+			client := concurrentPublishClient{fakeClient: f, reconcileStarted: make(chan struct{}), resumeReconcile: make(chan struct{})}
+			m := NewModel(client)
+			if err := m.PreparePublish(ctx, d.ID); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() { done <- m.ConfirmPublish(ctx, m.publishState()) }()
+			<-client.reconcileStarted
+			f.drafts[0].PublishIntent = &store.PublishIntent{ID: "intent"}
+			_, refreshErr := m.Refresh(ctx)
+			item := m.Groups()[0].Items[0]
+			state := m.TrayState()
+			close(client.resumeReconcile)
+			if err := <-done; err != nil || refreshErr != nil {
+				t.Fatalf("confirm: %v, refresh: %v", err, refreshErr)
+			}
+			if state != StateBusy || item.Badge != BadgeRunning || item.hasDraftWork() {
+				t.Fatalf("in-flight draft became actionable: state=%v item=%#v", state, item)
+			}
+			if item := m.Groups()[0].Items[0]; len(item.PendingDrafts) != 1 || m.TrayState() != StatePending {
+				t.Fatalf("remaining intent should be actionable after the request: %#v", item)
+			}
+		})
+	}
+}
+
+func TestTrayConfirmationStaysBoundToItsPreview(t *testing.T) {
+	ctx := context.Background()
+	pending := draft("pending")
+	pending.PublishIntent = &store.PublishIntent{ID: "intent"}
+	fresh := draft("fresh")
+	f := &fakeClient{drafts: []store.Draft{pending, fresh}}
+	client := concurrentPublishClient{fakeClient: f, previewStarted: make(chan struct{}), resumePreview: make(chan struct{})}
+	m := NewModel(client)
+	done := make(chan error, 1)
+	go func() { done <- m.preparePublish(ctx, pending.ID, pending.PublishIntent.ID) }()
+	<-client.previewStarted
+	err := m.PreparePublish(ctx, fresh.ID)
+	close(client.resumePreview)
+	if previewErr := <-done; err != nil || previewErr != nil {
+		t.Fatalf("preview errors: %v, %v", err, previewErr)
+	}
+	if open, id, _, _ := m.ConfirmState(); !open || id != fresh.ID {
+		t.Fatalf("late preview replaced latest confirmation: open=%v id=%q", open, id)
+	}
+
+	client = concurrentPublishClient{fakeClient: f, reconcileStarted: make(chan struct{}), resumeReconcile: make(chan struct{})}
+	m = NewModel(client)
+	if err := m.preparePublish(ctx, pending.ID, pending.PublishIntent.ID); err != nil {
+		t.Fatal(err)
+	}
+	oldGeneration := m.publishState()
+	go func() { done <- m.ConfirmPublish(ctx, oldGeneration) }()
+	<-client.reconcileStarted
+	err = m.PreparePublish(ctx, fresh.ID)
+	close(client.resumeReconcile)
+	if confirmErr := <-done; err != nil || confirmErr != nil {
+		t.Fatalf("preview/confirm errors: %v, %v", err, confirmErr)
+	}
+	if open, id, _, _ := m.ConfirmState(); !open || id != fresh.ID {
+		t.Fatalf("late confirmation closed the new dialog: open=%v id=%q", open, id)
+	}
+	if err := m.ConfirmPublish(ctx, oldGeneration); err == nil || f.postCalls != 0 {
+		t.Fatalf("stale confirm dispatched a fresh publish: %v, posts=%d", err, f.postCalls)
 	}
 }
 
@@ -1239,6 +1531,59 @@ func TestPublishSelectionRestoredByDraft(t *testing.T) {
 	}
 	if got := m.DropList(d1.ID); len(got) != 0 {
 		t.Fatalf("discarded draft still has drops %#v", got)
+	}
+}
+
+func TestRejectedReconciliationKeepsDropsForNextPublish(t *testing.T) {
+	ctx := context.Background()
+	d := draft("d1")
+	d.PublishIntent = &store.PublishIntent{ID: "original", Dropped: []string{"b"}}
+	f := &fakeClient{drafts: []store.Draft{d}}
+	m := NewModel(f)
+	m.SetDropped(d.ID, "s", true)
+	if err := m.preparePublish(ctx, d.ID, d.PublishIntent.ID); err != nil {
+		t.Fatal(err)
+	}
+	f.drafts[0].PublishIntent = nil
+	f.drafts[0].RetryDrops = []string{"b"}
+	if err := m.ConfirmPublish(ctx, m.publishState()); err != nil {
+		t.Fatal(err)
+	}
+	if open, _, _, _ := m.ConfirmState(); open || f.postCalls != 0 {
+		t.Fatal("reconciliation should close the dialog without a fresh publish")
+	}
+	if err := m.PreparePublish(ctx, d.ID); err != nil {
+		t.Fatal(err)
+	}
+	if f.previewDrops != nil || !reflect.DeepEqual(m.draftDropList(f.drafts[0]), []string{"b"}) {
+		t.Fatalf("next preview should use persisted defaults: override %v", f.previewDrops)
+	}
+	if err := m.ConfirmPublish(ctx, m.publishState()); err != nil {
+		t.Fatal(err)
+	}
+	if f.postCalls != 1 || f.postDrops != nil {
+		t.Fatalf("fresh posts=%d drops=%v", f.postCalls, f.postDrops)
+	}
+}
+
+func TestConfirmReconciliationUsesPreviewedIntent(t *testing.T) {
+	ctx := context.Background()
+	d := draft("d1")
+	d.PublishIntent = &store.PublishIntent{ID: "original"}
+	f := &fakeClient{drafts: []store.Draft{d}}
+	m := NewModel(f)
+	if err := m.preparePublish(ctx, d.ID, d.PublishIntent.ID); err != nil {
+		t.Fatal(err)
+	}
+	f.drafts[0].PublishIntent = nil
+	if err := m.ConfirmPublish(ctx, m.publishState()); err != nil {
+		t.Fatal(err)
+	}
+	if f.postCalls != 0 || !reflect.DeepEqual(f.reconciled, []string{d.ID, "original"}) {
+		t.Fatalf("publish calls %d, reconciliation %v", f.postCalls, f.reconciled)
+	}
+	if err := m.preparePublish(ctx, d.ID, "original"); err == nil {
+		t.Fatal("reconcile entry opened a publish preview after the intent cleared")
 	}
 }
 

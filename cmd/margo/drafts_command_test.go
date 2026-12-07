@@ -138,9 +138,9 @@ func TestDraftPreviewMatchesPost(t *testing.T) {
 			default:
 				t.Error("review posted more than once")
 			}
-			fmt.Fprintln(w, `{"id":123,"html_url":"https://example.test/review/123"}`)
+			fmt.Fprintln(w, `{"id":123,"html_url":"https://example.test/review/123","submitted_at":"2026-01-03T03:04:05Z"}`)
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7/reviews/123/comments":
-			fmt.Fprintln(w, `[]`)
+			_ = json.NewEncoder(w).Encode([]gh.PullComment{{ID: 501, Body: preview.Comments[0].Body}})
 		default:
 			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
 			http.NotFound(w, r)
@@ -157,9 +157,18 @@ func TestDraftPreviewMatchesPost(t *testing.T) {
 	if got := probes.Load(); got != 1 {
 		t.Fatalf("standalone post sent %d access probes, want 1", got)
 	}
-	want := reviewPayload{CommitID: preview.HeadSHA, Body: preview.Body, Comments: preview.Comments}
+	posted, err := db.LoadDraft(draft.ID)
+	if err != nil || posted.Posted == nil || posted.Posted.PublishID == "" {
+		t.Fatalf("missing saved publication receipt: %#v, %v", posted.Posted, err)
+	}
+	want := reviewPayload{CommitID: preview.HeadSHA, Body: strings.TrimSpace(preview.Body), Comments: preview.Comments}
 	select {
 	case got := <-published:
+		body, ok := strings.CutSuffix(got.Body, "\n\n<!-- margo-publish:"+posted.Posted.PublishID+" -->")
+		if !ok {
+			t.Fatalf("publication missing saved marker: %q", got.Body)
+		}
+		got.Body = body
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("publication differs from preview: got=%#v want=%#v", got, want)
 		}
@@ -174,5 +183,51 @@ func TestDraftPreviewRejectsUnknownDropIDs(t *testing.T) {
 	code := runDraftsPreview([]string{draft.ID, "--json", "--drop=unknown,f1,other"}, &stdout, &stderr)
 	if code != 2 || stdout.Len() != 0 || stderr.String() != "unknown drop ids: unknown, other\n" {
 		t.Fatalf("exit=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+}
+
+func TestDraftPreviewUsesSavedPublicationInputs(t *testing.T) {
+	db, draft := saveCLIClaimableDraft(t)
+	draft.Findings[0].Inline = true
+	if err := db.SaveDraft(&draft); err != nil {
+		t.Fatal(err)
+	}
+	_, token, err := db.ClaimDraft(draft.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	intent, err := db.BeginPublish(draft.ID, token, store.PublishIntent{Dropped: []string{"f1"}, Verdict: "needs-decision"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	preview := func(args ...string) (string, int) {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		if code := runDraftsPreview(append([]string{draft.ID, "--json"}, args...), &stdout, &stderr); code != 0 {
+			t.Fatalf("preview exit=%d stderr=%q", code, stderr.String())
+		}
+		var result struct {
+			Body     string
+			Comments []gh.ReviewComment
+		}
+		if err := json.Unmarshal(stdout.Bytes(), &result); err != nil {
+			t.Fatal(err)
+		}
+		return result.Body, len(result.Comments)
+	}
+	if body, comments := preview("--drop="); !strings.Contains(body, "Review: needs-decision") || comments != 0 {
+		t.Fatalf("pending preview ignored saved verdict or exclusions: %d comments, %q", comments, body)
+	}
+	if err := db.MarkPublishRejectedWithoutReview(draft.ID, token, intent.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CancelPublish(draft.ID, token, intent.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, comments := preview(); comments != 0 {
+		t.Fatalf("retry preview ignored saved exclusions: %d comments", comments)
+	}
+	if _, comments := preview("--drop="); comments != 1 {
+		t.Fatalf("retry preview ignored explicit empty exclusions: %d comments", comments)
 	}
 }

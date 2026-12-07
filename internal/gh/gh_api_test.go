@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -55,10 +56,14 @@ func TestAPIErrorMetadata(t *testing.T) {
 		{name: "server error", status: 500, wantTrans: true},
 		{name: "too many requests", status: 429, headers: map[string]string{"Retry-After": "7"}, wantTrans: true, wantRate: true, wantRetry: 7 * time.Second},
 		{name: "primary rate limit", status: 403, headers: map[string]string{"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1735689600"}, wantTrans: true, wantRate: true, wantReset: true},
-		{name: "secondary forbidden without retry hint is not transient", status: 403, headers: map[string]string{"X-RateLimit-Remaining": "42", "X-RateLimit-Reset": "1735689600"}, message: "You have exceeded a secondary RATE LIMIT"},
+		{name: "secondary forbidden without retry hint has no quota reset", status: 403, headers: map[string]string{"X-RateLimit-Remaining": "42", "X-RateLimit-Reset": "1735689600"}, message: "You have exceeded a secondary RATE LIMIT", wantTrans: true, wantRate: true},
 		{name: "secondary too many requests", status: 429, headers: map[string]string{"X-RateLimit-Remaining": "42", "X-RateLimit-Reset": "1735689600"}, wantTrans: true, wantRate: true},
 		{name: "secondary retry-after", status: 403, headers: map[string]string{"X-RateLimit-Remaining": "42", "X-RateLimit-Reset": "1735689600", "Retry-After": "7"}, wantTrans: true, wantRate: true, wantRetry: 7 * time.Second},
 		{name: "unrelated forbidden", status: 403, headers: map[string]string{"X-RateLimit-Remaining": "42", "X-RateLimit-Reset": "1735689600"}},
+		{name: "secondary rate limit without headers", status: 403, message: "You have exceeded a secondary rate limit. Please wait a few minutes before you try again.", wantTrans: true, wantRate: true},
+		{name: "abuse detection with quota remaining", status: 403, headers: map[string]string{"X-RateLimit-Remaining": "4999"}, message: "You have triggered an abuse detection mechanism. Please wait a few minutes before you try again.", wantTrans: true, wantRate: true},
+		{name: "primary rate limit message without headers", status: 403, message: "API rate limit exceeded", wantTrans: true, wantRate: true},
+		{name: "missing permissions", status: 403, message: "Resource not accessible by integration"},
 		{name: "not found", status: 404},
 	}
 	for _, tc := range tests {
@@ -270,6 +275,54 @@ func TestListOpenPullsRejectsForeignNextHost(t *testing.T) {
 	_, _, err := testClient(server).ListOpenPulls(context.Background(), "o", "r", PullsCache{})
 	if err == nil || !strings.Contains(err.Error(), "different host") {
 		t.Fatalf("error %v", err)
+	}
+}
+
+func TestListReviewsAcceptsNullCommitAndUser(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `[{"id":7,"state":"PENDING","commit_id":null,"submitted_at":null,"user":null},
+			{"id":8,"state":"COMMENTED","commit_id":"abc","user":{"login":"reviewer"}}]`)
+	}))
+	defer server.Close()
+	reviews, err := testClient(server).ListReviews(context.Background(), "o", "r", 7)
+	if err != nil || len(reviews) != 2 || reviews[0].ID != 7 || reviews[0].CommitID != "" || reviews[0].User.Login != "" ||
+		reviews[1].ID != 8 || reviews[1].CommitID != "abc" || reviews[1].User.Login != "reviewer" {
+		t.Fatalf("reviews with nullable fields: %#v, %v", reviews, err)
+	}
+}
+
+func TestListReviewsWithLargeBodies(t *testing.T) {
+	const total = 40
+	body := strings.Repeat("\\", 65536)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		query := r.URL.Query()
+		size, err := strconv.Atoi(query.Get("per_page"))
+		if err != nil || size < 1 {
+			http.Error(w, "invalid page size", http.StatusBadRequest)
+			return
+		}
+		page, _ := strconv.Atoi(query.Get("page"))
+		if page == 0 {
+			page = 1
+		}
+		start := (page - 1) * size
+		end := min(start+size, total)
+		if end < total {
+			w.Header().Set("Link", fmt.Sprintf("<%s?per_page=%d&page=%d>; rel=\"next\"", r.URL.Path, size, page+1))
+		}
+		var reviews []PullReview
+		for i := start; i < end; i++ {
+			reviews = append(reviews, PullReview{ID: int64(i + 1), Body: body})
+		}
+		_ = json.NewEncoder(w).Encode(reviews)
+	}))
+	defer server.Close()
+	reviews, err := testClient(server).ListReviews(context.Background(), "o", "r", 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reviews) != total || reviews[total-1].ID != total || reviews[total-1].Body != body {
+		t.Fatalf("incomplete review listing: got %d reviews", len(reviews))
 	}
 }
 

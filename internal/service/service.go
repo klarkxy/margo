@@ -1394,12 +1394,17 @@ func (s *Service) autoPostDraft(ctx context.Context, job store.Job, draftID stri
 	if err != nil {
 		outcome.PublishStatus = store.JobPublishFailed
 		outcome.PublishError = llm.SanitizeErrorText(err.Error())
-		if posted.ReviewAttempted {
+		var pending *store.PublishPendingError
+		if errors.As(err, &pending) {
+			outcome.PublishWarnings = append(outcome.PublishWarnings, "To reconcile without reposting the review, run: "+pending.Command())
+		} else if posted.ReviewAttempted && !errors.Is(err, runner.ErrRefused) {
 			outcome.PublishWarnings = append(outcome.PublishWarnings, fmt.Sprintf("The review may already be on GitHub. Check the PR first; if the review is absent and the draft is still open, retry with: margo post %s", draftID))
 		} else if !errors.Is(err, runner.ErrRefused) && !errors.Is(err, runner.ErrUsage) {
 			outcome.PublishWarnings = append(outcome.PublishWarnings, fmt.Sprintf("If the draft is still open, retry with: margo post %s", draftID))
 		}
 		s.logf("auto-post %s#%d draft %s: %s", job.Repo, job.Number, draftID, outcome.PublishError)
+	} else if posted.ReviewID == 0 {
+		outcome.PublishStatus = store.JobPublishFailed
 	}
 	return outcome
 }
