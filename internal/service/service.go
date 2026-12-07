@@ -947,7 +947,7 @@ func (s *Service) workOnceWithSettings(ctx context.Context, cfg store.Config, se
 			break
 		}
 		allowWatch := s.db.CountWatchStartedSince(now.Add(-time.Hour)) < settings.PerHour && s.db.CountWatchStartedSince(now.Add(-24*time.Hour)) < settings.PerDay
-		job, ok, err := s.db.ClaimNextJob(now, allowWatch, s.blockedRepos()...)
+		job, ok, err := s.db.ClaimNextJob(now, allowWatch, s.unclaimableRepos()...)
 		if err != nil {
 			releaseSlot()
 			return err

@@ -272,6 +272,10 @@ func TestOwnerDiscoveryChecksVanishedPrivateRepoBeforeReconciliation(t *testing.
 	}
 	f.poll(t)
 	status := s.RepoAccess()
+	if err := s.WorkOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	s.wg.Wait()
 	private, privateErr := f.db.GetPull("o/private", 1)
 	saved, draftErr := f.db.LoadDraft(draft.ID)
 	job, jobErr := f.db.GetJob(jobID)
@@ -380,21 +384,32 @@ func TestFirstOwnerDiscoveryChecksMissingReposWithOpenPulls(t *testing.T) {
 				return store.Config{Watch: store.WatchConfig{Owners: []string{"o"}}}, nil
 			}
 			var probes atomic.Int32
+			var recovered atomic.Bool
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/user":
 					fmt.Fprint(w, `{"login":"reviewer"}`)
 				case "/users/o":
 					fmt.Fprint(w, `{"type":"User"}`)
-				case "/users/o/repos", "/user/repos", "/user/repository_invitations":
+				case "/users/o/repos":
+					if recovered.Load() {
+						fmt.Fprint(w, `[{"full_name":"o/missing","name":"missing","private":true}]`)
+					} else {
+						fmt.Fprint(w, `[]`)
+					}
+				case "/user/repos", "/user/repository_invitations":
 					fmt.Fprint(w, `[]`)
 				case "/graphql":
 					probes.Add(1)
-					if tc.graphql == "" {
+					if recovered.Load() {
+						fmt.Fprint(w, `{"data":{"viewer":{"login":"reviewer"},"repository":{"nameWithOwner":"o/missing","isPrivate":true,"viewerPermission":"READ"}}}`)
+					} else if tc.graphql == "" {
 						http.NotFound(w, r)
-						return
+					} else {
+						fmt.Fprint(w, tc.graphql)
 					}
-					fmt.Fprint(w, tc.graphql)
+				case "/repos/o/missing/pulls":
+					fmt.Fprint(w, "["+prJSON(1, "other", "MEMBER", "a", false)+"]")
 				default:
 					t.Errorf("unexpected request: %s", r.URL.Path)
 					http.NotFound(w, r)
@@ -430,6 +445,17 @@ func TestFirstOwnerDiscoveryChecksMissingReposWithOpenPulls(t *testing.T) {
 				if probes.Load() != 2 || s.accessBlocked("o/missing") {
 					t.Fatalf("later poll did not keep the candidate unblocked: probes=%d access=%+v", probes.Load(), s.RepoAccess())
 				}
+				unrelatedID, err := f.db.EnqueueJob(store.JobKindQueued, "other/ready", 1, "", "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := s.WorkOnce(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				s.wg.Wait()
+				if unrelated, err := f.db.GetJob(unrelatedID); err != nil || unrelated.Status != store.JobStatusDone {
+					t.Fatalf("unrelated job did not run: status=%s err=%v", unrelated.Status, err)
+				}
 			}
 			pull, pullErr := f.db.GetPull("o/missing", 1)
 			saved, draftErr := f.db.LoadDraft(draft.ID)
@@ -439,6 +465,18 @@ func TestFirstOwnerDiscoveryChecksMissingReposWithOpenPulls(t *testing.T) {
 				(job.Status == store.JobStatusQueued) != tc.preserve {
 				t.Fatalf("unexpected work state: pull=%s draft=%s job=%s errors=%v/%v/%v",
 					pull.State, saved.Status, job.Status, pullErr, draftErr, jobErr)
+			}
+			if tc.preserve {
+				recovered.Store(true)
+				f.advance(time.Hour)
+				f.poll(t)
+				if err := s.WorkOnce(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				s.wg.Wait()
+				if resumed, err := f.db.GetJob(jobID); err != nil || resumed.Status != store.JobStatusDone {
+					t.Fatalf("held job did not resume after rediscovery: status=%s err=%v", resumed.Status, err)
+				}
 			}
 		})
 	}

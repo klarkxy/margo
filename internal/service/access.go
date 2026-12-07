@@ -47,6 +47,24 @@ func (s *Service) blockedRepos() []string {
 	return repos
 }
 
+func (s *Service) unclaimableRepos() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var repos []string
+	for repo, status := range s.repoAccess {
+		if status.Blocked && !s.vanishedPrivate[repo] && !s.vanishedUnknown[repo] {
+			repos = append(repos, repo)
+		}
+	}
+	for repo := range s.vanishedPrivate {
+		repos = append(repos, repo)
+	}
+	for repo := range s.vanishedUnknown {
+		repos = append(repos, repo)
+	}
+	return repos
+}
+
 func (s *Service) CanWriteReview(owner, repo string) error {
 	s.mu.Lock()
 	status := s.repoAccess[strings.ToLower(owner+"/"+repo)]
