@@ -447,7 +447,11 @@ func runRecheck(ctx context.Context, opts Options, common CommonPrompts, toolset
 				recheck.Status = finding.RecheckUnclear
 				recheck.Note = ""
 			} else {
-				recheck.Note = fmt.Sprintf("%s (`%s:%d`)", strings.TrimSpace(raw.Note), evidencePath, int(raw.Evidence.Line))
+				recheck.Note = strings.TrimSpace(raw.Note)
+				cite := fmt.Sprintf("%s:%d", evidencePath, int(raw.Evidence.Line))
+				if !strings.Contains(recheck.Note, cite) {
+					recheck.Note += " (" + cite + ")"
+				}
 			}
 		default:
 			recheck.Status = finding.RecheckUnclear

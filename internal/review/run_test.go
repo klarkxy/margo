@@ -948,7 +948,7 @@ func TestRecheckAcceptsReadDeduplicatedAgainstSurvey(t *testing.T) {
 		if !strings.HasPrefix(part.ToolResult.Content, "[Unchanged in context:") {
 			t.Errorf("expected deduplicated read, got %q", part.ToolResult.Content)
 		}
-		return terminalEvents("submit_rechecks", `{"rechecks":[{"id":"f1","status":"rebutted","note":"The caller is guarded.","evidence":{"path":"caller.go","line":1}}]}`)
+		return terminalEvents("submit_rechecks", `{"rechecks":[{"id":"f1","status":"rebutted","note":"The caller is guarded at caller.go:1.","evidence":{"path":"caller.go","line":1}}]}`)
 	}}
 	input := &source.ReviewInput{Prior: []source.PriorFinding{{
 		Finding: findingForTest("f1"), Replies: []source.ThreadReply{{Body: "The caller already checks ok."}},
@@ -956,6 +956,9 @@ func TestRecheckAcceptsReadDeduplicatedAgainstSurvey(t *testing.T) {
 	result := runRecheck(ctx, Options{Input: input, Client: client, Model: "fake"}, CommonPrompts{}, toolset, &Artifacts{}, func(string, llm.Usage) {}, history, func(string) {})
 	if len(result.rechecks) != 1 || result.rechecks[0].Status != finding.RecheckRebutted {
 		t.Fatalf("deduplicated read rejected: %#v; failure: %#v", result.rechecks, result.failure)
+	}
+	if note := result.rechecks[0].Note; strings.Count(note, "caller.go:1") != 1 {
+		t.Fatalf("duplicated citation in note %q", note)
 	}
 }
 
