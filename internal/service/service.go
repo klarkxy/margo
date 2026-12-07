@@ -525,19 +525,6 @@ func (s *Service) unwatchPull(repo string, stored store.Pull) {
 	}
 }
 
-func repoConfiguredUnwatched(cfg store.Config, name string) bool {
-	name = strings.TrimSpace(name)
-	if name == "" {
-		return false
-	}
-	for _, repo := range cfg.Repos {
-		if strings.EqualFold(strings.TrimSpace(repo.Name), name) && repo.EffectiveWatchMode() != store.RepoWatchInclude {
-			return true
-		}
-	}
-	return false
-}
-
 func repoExcluded(cfg store.Config, name string) bool {
 	name = strings.TrimSpace(name)
 	if name == "" {
@@ -1049,7 +1036,7 @@ func (s *Service) reconcileVanishedRepos(ctx context.Context, repos []store.Repo
 			s.unwatchPull(repo, stored)
 		}
 	}
-	if len(unwatched) > 0 {
+	if len(vanished) > 0 || len(unwatched) > 0 {
 		s.cancelRequestedJobs()
 	}
 	s.mu.Lock()
@@ -1364,12 +1351,23 @@ func (s *Service) autoPostDraft(ctx context.Context, job store.Job, draftID stri
 		s.logf("auto-post %s#%d draft %s: %s", job.Repo, job.Number, draftID, outcome.PublishError)
 		return outcome
 	}
-	if reason, scopeErr := s.watchJobOutOfScopeReason(ctx, cfg, settings, job); scopeErr != nil || reason != "" {
+	reason, scopeErr := s.watchJobOutOfScopeReason(ctx, cfg, settings, job)
+	if scopeErr != nil {
+		outcome.PublishStatus = store.JobPublishFailed
+		outcome.PublishError = llm.SanitizeErrorText(fmt.Sprintf("check watch scope: %v", scopeErr))
+		outcome.PublishWarnings = []string{fmt.Sprintf("After fixing the issue, post the draft with: margo post %s", draftID)}
+		s.logf("auto-post %s#%d draft %s: %s", job.Repo, job.Number, draftID, outcome.PublishError)
+		return outcome
+	}
+	if reason != "" {
 		return outcome
 	}
 	postCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
-	posted, err := runner.Post(postCtx, runner.Deps{Config: cfg, DB: s.db, GitHub: s.github, CanWriteReview: s.CanWriteReview}, draftID, nil, func(store.Draft, string) bool { return true })
+	posted, err := runner.Post(postCtx, runner.Deps{Config: cfg, DB: s.db, GitHub: s.github, SkipDraft: true, CanWriteReview: s.CanWriteReview}, draftID, nil, func(store.Draft, string) bool { return true })
+	if errors.Is(err, runner.ErrDraftPR) {
+		return outcome
+	}
 	outcome.PublishStatus = store.JobPublishPosted
 	outcome.PublishWarnings = posted.Warnings
 	if err != nil {

@@ -231,7 +231,7 @@ margo jobs wait <job-id> --timeout 10m
 - **GitHub 认证**：未配置 `github.user` 时依次读取 `GH_TOKEN`、`GITHUB_TOKEN`、`gh auth token`；配置 `github.user` 后仅使用 `gh auth token --hostname github.com --user <user>`（不读取环境变量 token）。token 绝不写入提示词、草稿、日志或 `.git/config`。
 
 重新加载配置失败时，`margo serve` 会继续使用最近一次有效的运行配置。修改 `github.user` 后需要重启守护进程才能生效。如果托盘提示配置已被修改，请重新加载后再保存。
-- **可选自动化**：可配置 `watch.owners`、`watch.auto_post` 与 `labels` 用于后台轮询与自动打标。自动发布遵循轮询的监听规则：`repos[].watch: true` 可将仓库加入监听，而仓库配置中的 `watch: false` 不会将其排除在所属账号的仓库发现范围之外。只有监听任务可以自动发布；手动审查（包括 `--queue`）只生成草稿。
+- **可选自动化**：可配置 `watch.owners`、`watch.auto_post` 与 `labels` 用于后台轮询与自动打标。自动发布遵循轮询的监听规则：`repos[].watch: true`（或 `watch_mode: "include"`）将仓库加入监听，省略 `watch_mode`（或 `watch: false`）会继承 `watch.owners` 自动发现，而 `watch_mode: "exclude"` 可将仓库显式排除在所属账号的仓库发现范围之外。只有监听任务可以自动发布；手动审查（包括 `--queue`）只生成草稿。
 
 ## 开发与测试
 

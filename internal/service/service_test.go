@@ -1785,3 +1785,107 @@ func TestSwitchingRepoToInheritKeepsHistoryAndManualJobs(t *testing.T) {
 		t.Fatalf("pull = %#v, want open+tracked+!eligible", pull)
 	}
 }
+
+func TestRemovingOwnerOrRepoConfigKeepsHistoryDraftsAndManualJobs(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		repo string
+		cfg  store.Config
+	}{
+		{name: "removed owner from watch.owners", repo: "acme/api", cfg: store.Config{Model: "m"}},
+		{name: "deleted repo entry from config", repo: "third/app", cfg: store.Config{Model: "m"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t, "all")
+			owner, repoName, _ := strings.Cut(tc.repo, "/")
+			if err := f.db.UpsertPull(store.Pull{Repo: tc.repo, Number: 3, State: "open", Tracked: true, Eligible: true, HeadSHA: "aaa"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.db.UpsertPull(store.Pull{Repo: tc.repo, Number: 4, State: "open", Tracked: true, Eligible: true, HeadSHA: "bbb"}); err != nil {
+				t.Fatal(err)
+			}
+			draft := store.Draft{Owner: owner, Repo: repoName, Number: 3, HeadSHA: "aaa", CreatedAt: time.Now()}
+			if err := f.db.SaveDraft(&draft); err != nil {
+				t.Fatal(err)
+			}
+			watchID, _ := f.db.EnqueueJob(store.JobKindWatch, tc.repo, 3, "aaa", "")
+			manualID, _ := f.db.EnqueueJob(store.JobKindQueued, tc.repo, 4, "bbb", "")
+
+			f.svc.reconcileVanishedRepos(context.Background(), nil, tc.cfg)
+
+			wj, _ := f.db.GetJob(watchID)
+			mj, _ := f.db.GetJob(manualID)
+			pull, _ := f.db.GetPull(tc.repo, 3)
+			loadedDraft, err := f.db.LoadDraft(draft.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if wj.Status != store.JobStatusCanceled {
+				t.Fatalf("watch job = %#v, want canceled", wj)
+			}
+			if mj.Status != store.JobStatusQueued {
+				t.Fatalf("manual job = %#v, want queued (untouched)", mj)
+			}
+			if pull.State != "open" || !pull.Tracked || pull.Eligible {
+				t.Fatalf("pull = %#v, want open+tracked+!eligible", pull)
+			}
+			if loadedDraft.Status != store.DraftOpen {
+				t.Fatalf("draft status = %q, want open", loadedDraft.Status)
+			}
+		})
+	}
+}
+
+func TestWorkerAutoPostSkipsLiveDraftPR(t *testing.T) {
+	f, jobID, draft, _ := setupAutoPostWorkerTest(t, store.JobKindWatch, true, []finding.Finding{autoPostTestFinding()})
+	f.prResponse.Store(`{"number":1,"title":"t","state":"open","user":{"login":"me"},"html_url":"u","head":{"sha":"aaa"},"base":{"ref":"main"},"draft":true}`)
+
+	if err := f.svc.WorkOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	f.svc.wg.Wait()
+
+	if got := f.reviewPosts.Load(); got != 0 {
+		t.Fatalf("review posts = %d, want 0 for live draft PR", got)
+	}
+	job, _ := f.db.GetJob(jobID)
+	if job.PublishStatus != store.JobPublishNone {
+		t.Fatalf("publish status = %q, want none", job.PublishStatus)
+	}
+	loaded, err := f.db.LoadDraft(draft.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Status != store.DraftOpen {
+		t.Fatalf("draft status = %q, want open", loaded.Status)
+	}
+}
+
+func TestWorkerAutoPostReportsScopeCheckError(t *testing.T) {
+	f, jobID, draft, _ := setupAutoPostWorkerTest(t, store.JobKindWatch, true, []finding.Finding{autoPostTestFinding()})
+	origReview := f.svc.review
+	f.svc.review = func(ctx context.Context, deps runner.Deps, req runner.PRRequest) (runner.PRResult, error) {
+		// Pre-start check already ran; clear cached user and break GitHub before autoPostDraft runs.
+		f.svc.mu.Lock()
+		f.svc.user = ""
+		f.svc.mu.Unlock()
+		f.server.Close()
+		return origReview(ctx, deps, req)
+	}
+
+	if err := f.svc.WorkOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	f.svc.wg.Wait()
+
+	if got := f.reviewPosts.Load(); got != 0 {
+		t.Fatalf("review posts = %d, want 0 on scope check error", got)
+	}
+	job, _ := f.db.GetJob(jobID)
+	if job.PublishStatus != store.JobPublishFailed || !strings.Contains(job.PublishError, "check watch scope") {
+		t.Fatalf("job publication = %#v, want failed with scope check error", job.JobPublication)
+	}
+	if len(job.PublishWarnings) == 0 || !strings.Contains(job.PublishWarnings[0], "margo post "+draft.ID) {
+		t.Fatalf("publish warnings = %#v, want margo post guidance", job.PublishWarnings)
+	}
+}
