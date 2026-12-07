@@ -995,9 +995,8 @@ func (m *Model) CancelPublish() {
 	m.confirmPublish = nil
 }
 
-func (m *Model) ConfirmPublish(ctx context.Context) error {
+func (m *Model) ConfirmPublish(ctx context.Context, confirm *publishConfirmation) error {
 	m.beginAction()
-	confirm := m.publishState()
 	if confirm == nil || confirm.draftID == "" {
 		return fmt.Errorf("publish was not confirmed")
 	}
@@ -1010,7 +1009,7 @@ func (m *Model) ConfirmPublish(ctx context.Context) error {
 	m.postWarningsDraftID = confirm.draftID
 	m.postWarningsRepo = confirm.repo
 	m.postWarningsNumber = confirm.number
-	if m.confirmPublish == confirm {
+	if m.confirmPublish != nil && m.confirmPublish.draftID == confirm.draftID {
 		m.confirmPublish = nil
 	}
 	delete(m.drops, confirm.draftID)

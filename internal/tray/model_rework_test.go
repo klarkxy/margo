@@ -84,7 +84,7 @@ func TestActionErrorSurvivesRefreshAndConfirmStaysOpen(t *testing.T) {
 	if err := m.PreparePublish(context.Background(), "d1"); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.ConfirmPublish(context.Background()); err == nil {
+	if err := m.ConfirmPublish(context.Background(), m.publishState()); err == nil {
 		t.Fatal("expected post error")
 	}
 	if _, err := m.Refresh(context.Background()); err != nil {
@@ -97,7 +97,7 @@ func TestActionErrorSurvivesRefreshAndConfirmStaysOpen(t *testing.T) {
 		t.Fatalf("confirm state %+v", confirm)
 	}
 	f.postErr = nil
-	if err := m.ConfirmPublish(context.Background()); err != nil {
+	if err := m.ConfirmPublish(context.Background(), m.publishState()); err != nil {
 		t.Fatal(err)
 	}
 	if m.ActionError() != nil {
@@ -156,7 +156,7 @@ func TestPostWarningsBoundToPRAndClearedByNewPreview(t *testing.T) {
 	if err := m.PreparePublish(context.Background(), "d1"); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.ConfirmPublish(context.Background()); err != nil {
+	if err := m.ConfirmPublish(context.Background(), m.publishState()); err != nil {
 		t.Fatal(err)
 	}
 	if got := m.WarningsForPR("o/r", 7); len(got) != 1 || got[0] != "warn" {

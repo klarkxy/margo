@@ -782,7 +782,7 @@ func TestPostedDraftClearsActiveAutoPostFailure(t *testing.T) {
 	if err := m.PreparePublish(ctx, d.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.ConfirmPublish(ctx); err != nil {
+	if err := m.ConfirmPublish(ctx, m.publishState()); err != nil {
 		t.Fatal(err)
 	}
 	f.drafts[0].Status = store.DraftPosted
@@ -979,7 +979,7 @@ func TestPublishFlowUsesConfirmedDrops(t *testing.T) {
 	m := NewModel(f)
 	m.SetDropped("d1", "s", true)
 	m.SetDropped("d1", "b", true)
-	if err := m.ConfirmPublish(context.Background()); err == nil {
+	if err := m.ConfirmPublish(context.Background(), m.publishState()); err == nil {
 		t.Fatal("unconfirmed publish")
 	}
 	if f.postCalls != 0 {
@@ -998,7 +998,7 @@ func TestPublishFlowUsesConfirmedDrops(t *testing.T) {
 		t.Fatalf("publish confirmation %+v", state)
 	}
 	m.SetDropped("d1", "b", false)
-	if err := m.ConfirmPublish(context.Background()); err != nil {
+	if err := m.ConfirmPublish(context.Background(), state); err != nil {
 		t.Fatal(err)
 	}
 	if f.postCalls != 1 || !reflect.DeepEqual(f.postDrops, want) {
@@ -1010,6 +1010,35 @@ func TestPublishFlowUsesConfirmedDrops(t *testing.T) {
 	open, warnings := m.publishState() != nil, m.WarningsForPR("o/r", 7)
 	if open || len(warnings) != 1 {
 		t.Fatalf("state %v %#v", open, warnings)
+	}
+}
+
+func TestPublishUsesRenderedSnapshotAfterPreviewReplacement(t *testing.T) {
+	ctx := context.Background()
+	d := draft("d1")
+	f := &fakeClient{drafts: []store.Draft{d}}
+	m := NewModel(f)
+	m.SetDropped(d.ID, "b", true)
+	if err := m.PreparePublish(ctx, d.ID); err != nil {
+		t.Fatal(err)
+	}
+	rendered := m.publishState()
+
+	m.SetDropped(d.ID, "b", false)
+	if err := m.PreparePublish(ctx, d.ID); err != nil {
+		t.Fatal(err)
+	}
+	if latest := m.publishState(); latest == nil || len(latest.drops) != 0 {
+		t.Fatalf("expected replacement preview without drops, got %+v", latest)
+	}
+	if err := m.ConfirmPublish(ctx, rendered); err != nil {
+		t.Fatal(err)
+	}
+	if f.postCalls != 1 || !reflect.DeepEqual(f.postDrops, []string{"b"}) {
+		t.Fatalf("expected rendered drop, got %d posts with drops %#v", f.postCalls, f.postDrops)
+	}
+	if m.publishState() != nil {
+		t.Fatal("published draft still has a confirmation open")
 	}
 }
 

@@ -1562,7 +1562,7 @@ func (m *Model) publishDialog(c *ui.Context) {
 						m.CancelPublish()
 					}
 					if dohnaButtonStyled(c, m.Text("confirmPublish")+" ->", variantPrimary, 18, 8, 13.5).Clicked() {
-						m.Run(m.ConfirmPublish)
+						m.Run(func(ctx context.Context) error { return m.ConfirmPublish(ctx, confirm) })
 					}
 				})
 			})
