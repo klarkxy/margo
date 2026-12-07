@@ -436,10 +436,15 @@ func TestFirstOwnerDiscoveryChecksMissingReposWithOpenPulls(t *testing.T) {
 				t.Fatalf("first discovery did not diagnose the missing repo: probes=%d, access=%+v", probes.Load(), status)
 			}
 			cfg, _ := s.loadConfig()
-			if watched := s.WatchedRepoNames(cfg); len(watched) != 0 || s.vanishedPrivate["o/missing"] || s.vanishedUnknown["o/missing"] != tc.preserve {
+			if watched := s.WatchedRepoNames(cfg); len(watched) != 0 || s.vanishedPrivate["o/missing"] || (!s.vanishedUnknown["o/missing"].IsZero()) != tc.preserve {
 				t.Fatalf("restart probe altered visibility: watched=%v private=%v unknown=%v", watched, s.vanishedPrivate, s.vanishedUnknown)
 			}
 			if tc.preserve {
+				f.advance(blockedAccessInterval / 2)
+				f.poll(t)
+				if probes.Load() != 1 {
+					t.Fatalf("upgrade probe was not throttled: probes=%d", probes.Load())
+				}
 				f.advance(time.Minute)
 				f.poll(t)
 				if probes.Load() != 2 || s.accessBlocked("o/missing") {
@@ -473,7 +478,19 @@ func TestFirstOwnerDiscoveryChecksMissingReposWithOpenPulls(t *testing.T) {
 				t.Fatalf("unexpected work state: pull=%s draft=%s job=%s errors=%v/%v/%v",
 					pull.State, saved.Status, job.Status, pullErr, draftErr, jobErr)
 			}
-			if wantJob == store.JobStatusQueued {
+			if tc.name == "not found without prior visibility" {
+				f.advance(unknownVisibilityGrace)
+				s = New(Options{DB: f.db, GitHub: s.github, LoadConfig: s.loadConfig, Now: f.now})
+				f.svc = s
+				f.poll(t)
+				pull, pullErr := f.db.GetPull("o/missing", 1)
+				saved, draftErr := f.db.LoadDraft(draft.ID)
+				if pullErr != nil || draftErr != nil || pull.State != "closed" || saved.Status != store.DraftStale ||
+					probes.Load() != 2 || len(s.RepoAccess()) != 0 {
+					t.Fatalf("upgrade grace did not expire across restart: probes=%d access=%+v pull=%s draft=%s errors=%v/%v",
+						probes.Load(), s.RepoAccess(), pull.State, saved.Status, pullErr, draftErr)
+				}
+			} else if wantJob == store.JobStatusQueued {
 				recovered.Store(true)
 				f.advance(time.Hour)
 				f.poll(t)
@@ -489,13 +506,71 @@ func TestFirstOwnerDiscoveryChecksMissingReposWithOpenPulls(t *testing.T) {
 	}
 }
 
+func TestOwnerVisibilitySnapshotPreservesOnlyEligiblePrivateReposAcrossRestarts(t *testing.T) {
+	f := newFixture(t, "all")
+	var missing atomic.Bool
+	var probes atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/users/o":
+			fmt.Fprint(w, `{"type":"User"}`)
+		case "/users/o/repos":
+			if missing.Load() {
+				fmt.Fprint(w, `[]`)
+			} else {
+				fmt.Fprint(w, `[{"full_name":"o/private","private":true},{"full_name":"o/public"},{"full_name":"o/fork","private":true,"fork":true},{"full_name":"o/archived","private":true,"archived":true},{"full_name":"o/disabled","private":true,"disabled":true}]`)
+			}
+		case "/user", "/user/repos", "/user/repository_invitations", "/graphql":
+			switch r.URL.Path {
+			case "/user":
+				fmt.Fprint(w, `{"login":"reviewer"}`)
+			case "/graphql":
+				probes.Add(1)
+				fmt.Fprint(w, `{"data":{"viewer":{"login":"reviewer"},"repository":null},"errors":[{"type":"NOT_FOUND","path":["repository"]}]}`)
+			default:
+				fmt.Fprint(w, `[]`)
+			}
+		default:
+			t.Errorf("unexpected request: %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	github := &gh.Client{BaseURL: server.URL, HTTP: server.Client()}
+	cfg := store.Config{Watch: store.WatchConfig{Owners: []string{"o"}}}
+	opts := Options{DB: f.db, GitHub: github, LoadConfig: func() (store.Config, error) { return cfg, nil }, Now: f.now}
+	f.svc = New(opts)
+	names := []string{"o/private", "o/public", "o/fork", "o/archived", "o/disabled"}
+	for _, name := range names {
+		if err := f.db.UpsertPull(store.Pull{Repo: name, Number: 1, State: "open", HeadSHA: "a"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.svc.refreshDiscoveredRepos(t.Context(), cfg, nil)
+	missing.Store(true)
+	for restarts := 1; restarts <= 2; restarts++ {
+		f.svc = New(opts)
+		f.poll(t)
+		if statuses := f.svc.RepoAccess(); probes.Load() != int32(restarts) || len(statuses) != 1 ||
+			statuses[0].Repo != "o/private" || !statuses[0].Blocked || statuses[0].WriteReview != gh.AccessNoAccess {
+			t.Fatalf("restart %d: protected the wrong repositories, probes=%d access=%+v", restarts, probes.Load(), statuses)
+		}
+		for _, name := range names {
+			pull, err := f.db.GetPull(name, 1)
+			if err != nil || (pull.State == "open") != (name == "o/private") {
+				t.Fatalf("restart %d: %s has state %s (err=%v)", restarts, name, pull.State, err)
+			}
+		}
+	}
+}
+
 func TestPausedAccessRecoveryReleasesUnknownRepoJobs(t *testing.T) {
 	f := newFixture(t, "all")
 	s := f.svc
 	s.loadConfig = func() (store.Config, error) {
 		return store.Config{Watch: store.WatchConfig{Owners: []string{"o"}}}, nil
 	}
-	s.vanishedUnknown = map[string]bool{"o/r": true}
+	s.vanishedUnknown = map[string]time.Time{"o/r": f.now().Add(unknownVisibilityGrace)}
 	s.discovered["o"] = nil
 	s.discoveryAuthoritative["o"] = true
 	s.repoAccess = map[string]gh.RepoAccess{

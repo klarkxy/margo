@@ -140,6 +140,37 @@ func (db *DB) AllOpenPulls() ([]Pull, error) {
 	return scanCompletePulls(rows)
 }
 
+type OwnerWatchSnapshot struct {
+	Private      []string             `json:"private"`
+	UnknownUntil map[string]time.Time `json:"unknown_until,omitempty"`
+}
+
+func (db *DB) LoadOwnerWatchSnapshot(owner string) (*OwnerWatchSnapshot, error) {
+	var value string
+	err := db.sql.QueryRow(`SELECT value FROM service_state WHERE key = ?`, "owner_watch:"+strings.ToLower(owner)).Scan(&value)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var snapshot OwnerWatchSnapshot
+	if err := json.Unmarshal([]byte(value), &snapshot); err != nil {
+		return nil, err
+	}
+	return &snapshot, nil
+}
+
+func (db *DB) SaveOwnerWatchSnapshot(owner string, snapshot OwnerWatchSnapshot) error {
+	value, err := json.Marshal(snapshot)
+	if err != nil {
+		return err
+	}
+	_, err = db.sql.Exec(`INSERT INTO service_state(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+		"owner_watch:"+strings.ToLower(owner), string(value))
+	return err
+}
+
 func (db *DB) TrackedPulls(repo string) []Pull {
 	rows, err := db.sql.Query(`SELECT `+pullColumns+` FROM pulls WHERE repo = ? AND tracked = 1`, strings.ToLower(repo))
 	if err != nil {
