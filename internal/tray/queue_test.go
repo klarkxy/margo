@@ -11,8 +11,10 @@ import (
 
 func TestQueueJobDetail(t *testing.T) {
 	m := &Model{status: api.Status{Language: "en"}}
-	now := time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)
+	now := time.Date(2030, 1, 2, 3, 4, 5, 0, time.Local)
 	notBefore := now.Add(time.Minute)
+	_, localOffset := notBefore.Zone()
+	notBefore = notBefore.In(time.FixedZone("non-local", localOffset+3600))
 	cutoff := now.Add(-2 * time.Minute)
 	expired := cutoff.Add(-time.Millisecond)
 
@@ -105,5 +107,16 @@ func TestJobRowDirectHeartbeat(t *testing.T) {
 				t.Error("job row did not show its start time")
 			}
 		})
+	}
+}
+
+func TestJobRowQueuedDetails(t *testing.T) {
+	m := &Model{status: api.Status{Language: "en"}}
+	notBefore := time.Date(2030, 1, 2, 3, 4, 5, 0, time.Local)
+	job := store.Job{Kind: store.JobKindQueued, Status: store.JobStatusQueued, Attempts: 2, NotBefore: &notBefore}
+	view := ui.NewTester(func(c *ui.Context) { m.jobRow(c, job) }, 640, 120)
+	const want = "Attempts: 2 · Not before: 2030-01-02 03:04:05"
+	if !view.HasText(want) {
+		t.Errorf("job row did not show %q", want)
 	}
 }

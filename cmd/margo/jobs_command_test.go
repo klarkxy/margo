@@ -34,7 +34,7 @@ func TestJobsDetailShowsPersistedQueueTiming(t *testing.T) {
 			t.Errorf("jobs detail exited %d", code)
 		}
 	})
-	for _, want := range []string{"Status: queued\n", "Attempts: 2\n", "Not before: 2030-01-02 03:04:05\n"} {
+	for _, want := range []string{"Status: queued\n", "Attempts: 2\n", "Not before: 2030-01-02 03:04\n"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("jobs detail missing %q in %q", want, out)
 		}

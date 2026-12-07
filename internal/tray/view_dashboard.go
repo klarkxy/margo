@@ -197,22 +197,17 @@ func (m *Model) queueJobDetail(job store.Job, now time.Time) (text string, execu
 	if job.Status == store.JobStatusQueued {
 		text = fmt.Sprintf(m.Text("qJobAttempts"), job.Attempts)
 		if notBefore := job.QueuedNotBefore(); notBefore != nil {
-			text += " · " + fmt.Sprintf(m.Text("qNotBefore"), notBefore.Format(time.DateTime))
+			text += " · " + fmt.Sprintf(m.Text("qNotBefore"), notBefore.Local().Format(time.DateTime))
 		}
 		return text, false
 	}
-	warning := m.directHeartbeatWarning(job, now)
-	return warning, warning != ""
-}
-
-func (m *Model) directHeartbeatWarning(job store.Job, now time.Time) string {
-	if !job.DirectExecutionUnknown(now) {
-		return ""
+	if job.DirectExecutionUnknown(now) {
+		if job.HeartbeatAt == nil {
+			return m.Text("qHeartbeatNone"), true
+		}
+		return m.Text("qHeartbeatOld"), true
 	}
-	if job.HeartbeatAt == nil {
-		return m.Text("qHeartbeatNone")
-	}
-	return m.Text("qHeartbeatOld")
+	return "", false
 }
 
 func (m *Model) queueJobCard(c *ui.Context, job store.Job, canInspect bool) {
