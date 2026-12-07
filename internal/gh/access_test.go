@@ -21,6 +21,7 @@ func TestRepoAccessDoesNotInferLossOrInvitationsFromAmbiguousFailures(t *testing
 		{name: "network disconnect"},
 		{name: "GraphQL partial error", code: 200, body: `{"data":{"viewer":{"login":"reviewer"},"repository":{"nameWithOwner":"o/r","isPrivate":true,"viewerPermission":null}},"errors":[{"message":"rate limit"}]}`},
 		{name: "public read without affiliation evidence", code: 200, body: `{"data":{"viewer":{"login":"reviewer"},"repository":{"nameWithOwner":"o/r","isPrivate":false,"viewerPermission":"READ","pullRequests":{"totalCount":0}}}}`},
+		{name: "public read without collaborator role", code: 200, body: `{"data":{"viewer":{"login":"reviewer"},"repository":{"nameWithOwner":"o/r","isPrivate":false,"viewerPermission":null,"pullRequests":{"totalCount":0}}}}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -41,6 +42,8 @@ func TestRepoAccessDoesNotInferLossOrInvitationsFromAmbiguousFailures(t *testing
 					fmt.Fprint(w, tc.body)
 				case "/user/repository_invitations":
 					fmt.Fprint(w, `[{"repository":{"full_name":"o/other"}}]`)
+				case "/user/repos":
+					fmt.Fprint(w, `[]`)
 				default:
 					http.NotFound(w, r)
 				}

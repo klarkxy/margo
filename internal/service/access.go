@@ -117,7 +117,7 @@ func (s *Service) checkRepoAccess(ctx context.Context, cfg store.Config, repos [
 				probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 				status := check.Repo(probeCtx, owner, repo, now)
 				cancel()
-				if status.WriteReview == gh.AccessUndetermined && previous.Blocked {
+				if status.WriteReview == gh.AccessUndetermined && !status.PublicPullAccess && previous.Blocked {
 					status.Blocked = true
 				}
 				s.mu.Lock()

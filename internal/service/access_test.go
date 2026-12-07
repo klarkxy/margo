@@ -47,16 +47,14 @@ func TestReviewerAccessStartupRevocationAndRecovery(t *testing.T) {
 				revokedChecks.Add(1)
 				switch phase.Load() {
 				case 1:
-					role = `"READ"`
+					role = "null"
 				case 2:
 					w.Header().Set("Retry-After", "1")
 					http.Error(w, "rate limited", http.StatusForbidden)
 					return
 				}
 			}
-			fmt.Fprintf(w, `{"data":{"viewer":{"login":"Reviewer"},"repository":{"nameWithOwner":"o/%s","isPrivate":false,"viewerPermission":%s,"pullRequests":{"totalCount":0}}}}`, name, role)
-		case "/user/repos":
-			fmt.Fprint(w, `[{"full_name":"o/good"}]`)
+			fmt.Fprintf(w, `{"data":{"viewer":{"login":"Reviewer"},"repository":{"nameWithOwner":"o/%s","isPrivate":true,"viewerPermission":%s,"pullRequests":{"totalCount":0}}}}`, name, role)
 		case "/user/repository_invitations":
 			fmt.Fprint(w, `[{"repository":{"full_name":"O/Invited"},"html_url":"https://github.com/o/invited/invitations"}]`)
 		case "/repos/o/working/pulls":

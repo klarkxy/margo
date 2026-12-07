@@ -28,6 +28,8 @@ type RepoAccess struct {
 	SettingsURL string      `json:"settings_url"`
 	InviteURL   string      `json:"invite_url,omitempty"`
 	Blocked     bool        `json:"blocked"`
+
+	PublicPullAccess bool `json:"-"`
 }
 
 const accessQuery = `query($owner:String!,$name:String!){
@@ -41,9 +43,7 @@ type AccessCheck struct {
 	token       string
 	login       string
 	inviteOnce  sync.Once
-	invitations map[string]string
-	reposOnce   sync.Once
-	affiliated  map[string]bool
+	invitations map[string]accessInvite
 }
 
 func (c *Client) NewAccessCheck(ctx context.Context) *AccessCheck {
@@ -86,10 +86,13 @@ func (a *AccessCheck) Repo(ctx context.Context, owner, repo string, now time.Tim
 	err := a.client.do(ctx, http.MethodPost, "/graphql", payload, &response)
 	base := status
 	r := response.Data.Repository
+	knownPublic := false
 	if err == nil && len(response.Errors) == 0 && strings.EqualFold(response.Data.Viewer.Login, a.login) &&
 		r != nil && strings.EqualFold(r.NameWithOwner, fullName) && r.IsPrivate != nil {
+		knownPublic = !*r.IsPrivate
 		if r.PullRequests != nil && r.PullRequests.TotalCount != nil {
 			status.ReadPulls = AccessAvailable
+			status.PublicPullAccess = knownPublic
 		}
 		var role string
 		_ = json.Unmarshal(r.ViewerPermission, &role)
@@ -99,23 +102,9 @@ func (a *AccessCheck) Repo(ctx context.Context, owner, repo string, now time.Tim
 		case "READ":
 			if *r.IsPrivate {
 				status.WriteReview = AccessAvailable
-			} else {
-				// Public readability isn't evidence of standing as a collaborator.
-				a.reposOnce.Do(func() {
-					a.affiliated = readAccessPages(ctx, a.client,
-						"/user/repos?affiliation=owner,collaborator,organization_member&per_page=100",
-						func(item accessRepo) (string, bool) { return item.FullName, true })
-				})
-				if a.affiliated != nil {
-					if a.affiliated[strings.ToLower(fullName)] {
-						status.WriteReview = AccessAvailable
-					} else {
-						status.WriteReview = AccessNoAccess
-					}
-				}
 			}
 		case "":
-			if string(r.ViewerPermission) == "null" {
+			if !knownPublic && string(r.ViewerPermission) == "null" {
 				status.WriteReview = AccessNoAccess
 			}
 		}
@@ -123,23 +112,26 @@ func (a *AccessCheck) Repo(ctx context.Context, owner, repo string, now time.Tim
 	if status.WriteReview != AccessAvailable && !IsTransient(err) {
 		a.inviteOnce.Do(func() {
 			a.invitations = readAccessPages(ctx, a.client, "/user/repository_invitations?per_page=100",
-				func(item accessInvite) (string, string) {
-					return item.Repository.FullName, githubInviteURL(item.HTMLURL)
+				func(item accessInvite) (string, accessInvite) {
+					return item.Repository.FullName, item
 				})
 		})
 		if invite, ok := a.invitations[strings.ToLower(fullName)]; ok {
-			status.WriteReview, status.InviteURL = AccessPending, invite
+			status.WriteReview, status.InviteURL = AccessPending, githubInviteURL(invite.HTMLURL)
+			knownPublic = knownPublic || (invite.Repository.Private != nil && !*invite.Repository.Private)
 		}
 	}
 	if a.client.currentToken() != a.token {
 		return base
 	}
-	status.Blocked = status.WriteReview == AccessPending || status.WriteReview == AccessNoAccess
+	// COMMENT reviews don't require collaboration on a public repository.
+	status.Blocked = !knownPublic && (status.WriteReview == AccessPending || status.WriteReview == AccessNoAccess)
 	return status
 }
 
 type accessRepo struct {
 	FullName string `json:"full_name"`
+	Private  *bool  `json:"private"`
 }
 
 type accessInvite struct {
