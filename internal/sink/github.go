@@ -3,6 +3,8 @@ package sink
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
+	"path"
 	"sort"
 	"strings"
 
@@ -169,11 +171,74 @@ func severityLight(severity finding.Severity) string {
 	}
 }
 
-func renderGitHubFinding(f finding.Finding, labels githubLabels) string {
+func githubBlobBase(d store.Draft) string {
+	if d.Owner == "" || d.Repo == "" || d.HeadSHA == "" {
+		return ""
+	}
+	return "https://github.com/" + url.PathEscape(d.Owner) + "/" + url.PathEscape(d.Repo) + "/blob/" + url.PathEscape(d.HeadSHA) + "/"
+}
+
+func githubLocation(filePath string, start, end int) string {
+	location := filePath
+	if start > 0 {
+		if filePath != "" {
+			location += ":"
+		} else {
+			location = "L"
+		}
+		location += fmt.Sprint(start)
+		if end > start {
+			location += fmt.Sprintf("-%d", end)
+		}
+	}
+	return location
+}
+
+func githubLocationLink(blobBase, filePath string, start, end int) string {
+	if end < start {
+		start, end = end, start
+	}
+	if start <= 0 && end > 0 {
+		start = end
+	}
+	label := githubLocation(filePath, start, end)
+	if label == "" {
+		return label
+	}
+	fence := "`"
+	for strings.Contains(label, fence) {
+		fence += "`"
+	}
+	if len(fence) > 1 || (strings.HasPrefix(label, " ") && strings.HasSuffix(label, " ")) {
+		label = " " + label + " "
+	}
+	label = fence + label + fence
+	if blobBase == "" || filePath == "" {
+		return label
+	}
+	cleanPath := path.Clean(strings.TrimLeft(strings.ReplaceAll(filePath, `\`, "/"), "/"))
+	if cleanPath == "." || cleanPath == ".." || strings.HasPrefix(cleanPath, "../") || len(cleanPath) > 1 && cleanPath[1] == ':' {
+		return label
+	}
+	segments := strings.Split(cleanPath, "/")
+	for i, segment := range segments {
+		segments[i] = url.PathEscape(segment)
+	}
+	target := blobBase + strings.Join(segments, "/")
+	if start > 0 {
+		target += fmt.Sprintf("#L%d", start)
+		if end > start {
+			target += fmt.Sprintf("-L%d", end)
+		}
+	}
+	return fmt.Sprintf("[%s](%s)", label, target)
+}
+
+func renderGitHubFinding(f finding.Finding, labels githubLabels, blobBase string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "<!-- margo %s -->\n", findingMetadata(f))
 	if light := severityLight(f.Severity); light != "" {
-		fmt.Fprintf(&b, "%s **%s**", light, f.Title)
+		fmt.Fprintf(&b, "%s [%s] **%s**", light, f.Severity, f.Title)
 	} else {
 		fmt.Fprintf(&b, "**%s**", f.Title)
 	}
@@ -181,6 +246,9 @@ func renderGitHubFinding(f finding.Finding, labels githubLabels) string {
 		b.WriteString(" · security")
 	}
 	b.WriteString("\n\n")
+	if !postableInline(f) && f.Path != "" {
+		fmt.Fprintf(&b, "%s\n\n", githubLocationLink(blobBase, f.Path, f.StartLine, f.EndLine))
+	}
 	b.WriteString(strings.TrimSpace(f.Scenario))
 	b.WriteByte('\n')
 	if f.Example != "" {
@@ -191,7 +259,13 @@ func renderGitHubFinding(f finding.Finding, labels githubLabels) string {
 	}
 	fmt.Fprintf(&b, "\n<details><summary>%s</summary>\n\n", labels.evidence)
 	for _, ev := range f.Evidence {
-		fmt.Fprintf(&b, "- `%s:%d-%d` %s\n", ev.Path, ev.StartLine, ev.EndLine, ev.Note)
+		b.WriteString("- ")
+		if location := githubLocationLink(blobBase, ev.Path, ev.StartLine, ev.EndLine); location != "" {
+			b.WriteString(location)
+			b.WriteByte(' ')
+		}
+		b.WriteString(ev.Note)
+		b.WriteByte('\n')
 	}
 	b.WriteString("</details>")
 	return b.String()
@@ -276,6 +350,7 @@ func renderRecheckBlockers(d store.Draft, commentIDs map[string]int64, labels gi
 func GitHubReview(d store.Draft, drop map[string]bool, commentIDs map[string]int64) (body string, comments []gh.ReviewComment, posted, skipped []finding.Finding) {
 	drop = reviewDrops(d, drop)
 	labels := labelsFor(d.Language)
+	blobBase := githubBlobBase(d)
 	ordered := sortedDraftFindings(d.Findings)
 	for _, f := range ordered {
 		if skippedByDropOrKind(f, drop) {
@@ -294,7 +369,7 @@ func GitHubReview(d store.Draft, drop map[string]bool, commentIDs map[string]int
 		inlineCount++
 		comment := gh.ReviewComment{
 			Path: f.Path,
-			Body: renderGitHubFinding(f, labels),
+			Body: renderGitHubFinding(f, labels, blobBase),
 			Line: f.EndLine,
 			Side: "RIGHT",
 		}
@@ -334,7 +409,7 @@ func GitHubReview(d store.Draft, drop map[string]bool, commentIDs map[string]int
 	if len(nonInline) > 0 {
 		parts := make([]string, 0, len(nonInline))
 		for _, f := range nonInline {
-			parts = append(parts, renderGitHubFinding(f, labels))
+			parts = append(parts, renderGitHubFinding(f, labels, blobBase))
 		}
 		sections = append(sections, "## "+labels.nonInline+"\n\n"+strings.Join(parts, "\n\n"))
 	}
@@ -412,7 +487,7 @@ func DraftPreview(d store.Draft, drop map[string]bool, commentIDs map[string]int
 			}
 			comment := comments[commentIndex]
 			commentIndex++
-			fmt.Fprintf(&b, "\n%s:%d-%d\n", f.Path, f.StartLine, f.EndLine)
+			fmt.Fprintf(&b, "\n%s\n", githubLocation(f.Path, f.StartLine, f.EndLine))
 			b.WriteString(comment.Body)
 			b.WriteByte('\n')
 		}
