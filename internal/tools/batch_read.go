@@ -19,8 +19,9 @@ import (
 const (
 	maxBatchReadFiles   = 16
 	maxBatchReadWorkers = 8
-	maxBatchBlobBytes   = 64 << 20
 )
+
+var maxBatchBlobBytes int64 = 64 << 20
 
 type batchRangeItem struct {
 	Path      string `json:"path"`
@@ -174,13 +175,13 @@ func (env Env) readFiles(ctx context.Context, raw json.RawMessage) (string, erro
 				continue
 			}
 			if o.err != nil {
-				sections[i] = capOutput(sections[i], budgets[i])
+				sections[i] = fitBudget(sections[i], budgets[i])
 				continue
 			}
 			bodyLimit := max(1, budgets[i]-len(headers[i]))
 			rendered := headers[i] + o.prepared.render(bodyLimit)
 			if len(rendered) > budgets[i] {
-				rendered = capOutput(rendered, budgets[i])
+				rendered = fitBudget(rendered, budgets[i])
 			}
 			sections[i] = rendered
 		}
@@ -190,7 +191,7 @@ func (env Env) readFiles(ctx context.Context, raw json.RawMessage) (string, erro
 	for _, sec := range sections {
 		out.WriteString(sec)
 	}
-	return capOutput(out.String(), totalBudget), nil
+	return fitBudget(out.String(), totalBudget), nil
 }
 
 // waterFillBudgets distributes budget across items whose natural sizes exceed
@@ -285,7 +286,7 @@ func (env Env) preloadBaseFiles(ctx context.Context, rels []string) map[string]e
 	for i, rel := range rels {
 		line, err := br.ReadString('\n')
 		if err != nil {
-			return nil
+			return errs
 		}
 		header := strings.TrimSuffix(line, "\n")
 		if header == specs[i]+" missing" {
@@ -294,36 +295,55 @@ func (env Env) preloadBaseFiles(ctx context.Context, rels []string) map[string]e
 		}
 		fields := strings.Fields(header)
 		if len(fields) != 3 {
-			return nil
+			return errs
 		}
 		objType := fields[1]
 		size, err := strconv.ParseInt(fields[2], 10, 64)
 		if err != nil || size < 0 {
-			return nil
+			return errs
 		}
 		if objType != "blob" {
 			if _, err := io.CopyN(io.Discard, br, size+1); err != nil {
-				return nil
+				return errs
 			}
 			errs[rel] = fmt.Errorf("read base %s: path is a %s, not a file", rel, objType)
 			continue
 		}
 		if size > maxBatchBlobBytes {
-			return nil
+			if _, err := io.CopyN(io.Discard, br, size+1); err != nil {
+				return errs
+			}
+			continue
 		}
 		buf := make([]byte, size)
 		if _, err := io.ReadFull(br, buf); err != nil {
-			return nil
+			return errs
 		}
 		if delim, err := br.ReadByte(); err != nil || delim != '\n' {
-			return nil
+			return errs
 		}
 		env.cache.putBase(rel, string(buf))
 	}
 
 	finished = true
-	if err := cmd.Wait(); err != nil {
-		return nil
-	}
+	_ = cmd.Wait()
 	return errs
+}
+
+// fitBudget truncates s so the returned string, including the truncation
+// marker, never exceeds limit bytes.
+func fitBudget(s string, limit int) string {
+	if limit <= 0 {
+		return ""
+	}
+	if len(s) <= limit {
+		return s
+	}
+	const suffix = "\n[output truncated]\n"
+	if limit <= len(suffix) {
+		return suffix[:limit]
+	}
+	room := limit - len(suffix)
+	end := trimIncompleteUTF8(s, room)
+	return s[:end] + suffix
 }

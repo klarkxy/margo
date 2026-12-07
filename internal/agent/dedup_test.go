@@ -249,3 +249,55 @@ func TestDedupRejectsNewlinePoisonedPathMismatchedTotalAndHardTruncatedBody(t *t
 		t.Fatalf("hard-truncated prior read must not shadow subsequent read, got: %q", res3[0].ToolResult.Content)
 	}
 }
+
+func TestDedupIgnoresTruncatedSectionAndNumberedMarkerLineInReadFiles(t *testing.T) {
+	// A section truncated by fitBudget ends with "\n[output truncated]\n" while
+	// later sections stay intact. It must not shadow subsequent reads.
+	truncSec := makeBodyRead("pkg/a.go", 1, 50, 50)[:500] + "\n[output truncated]\n"
+	// A numbered source line whose content is literally "=== [2/2] ===" starts
+	// with line numbers + two spaces and must not break section splitting.
+	var bWithMarker strings.Builder
+	bWithMarker.WriteString("pkg/b.go (lines 1-20 of 20)\n")
+	for i := 1; i <= 20; i++ {
+		if i == 5 {
+			fmt.Fprintf(&bWithMarker, "%5d  === [2/2] ===\n", i)
+		} else {
+			fmt.Fprintf(&bWithMarker, "%5d  %s\n", i, strings.Repeat("y", 30))
+		}
+	}
+	bBody := bWithMarker.String()
+
+	batchOut := "=== [1/2] ===\n" + truncSec + "=== [2/2] ===\n" + bBody
+	history := []llm.Message{
+		{Role: "assistant", Parts: []llm.Part{{Kind: llm.PartToolUse, ToolUse: &llm.ToolUse{
+			ID:   "bh2",
+			Name: "read_files",
+			Args: json.RawMessage(`{"files":[{"path":"pkg/a.go"},{"path":"pkg/b.go"}]}`),
+		}}}},
+		{Role: "user", Parts: []llm.Part{{Kind: llm.PartToolResult, ToolResult: &llm.ToolResult{ToolUseID: "bh2", Content: batchOut}}}},
+	}
+
+	aSub := makeBodyRead("pkg/a.go", 20, 40, 50)
+	bSub := makeBodyRead("pkg/b.go", 1, 15, 20)
+	cfg := RunConfig{
+		ToolOutputCap: 20000,
+		Tools: []Tool{
+			funcTool{name: "read_file", fn: func(_ context.Context, raw json.RawMessage) (string, error) {
+				if strings.Contains(string(raw), "pkg/a.go") {
+					return aSub, nil
+				}
+				return bSub, nil
+			}},
+		},
+	}
+	res := executeCalls(context.Background(), cfg, history, []*llm.ToolUse{
+		{ID: "r1", Name: "read_file", Args: json.RawMessage(`{"path":"pkg/a.go","start_line":20,"end_line":40}`)},
+		{ID: "r2", Name: "read_file", Args: json.RawMessage(`{"path":"pkg/b.go","start_line":1,"end_line":15}`)},
+	})
+	if res[0].ToolResult.Content != aSub {
+		t.Fatalf("truncated read_files section must not shadow pkg/a.go, got: %q", res[0].ToolResult.Content)
+	}
+	if !strings.HasPrefix(res[1].ToolResult.Content, "[Unchanged in context: pkg/b.go lines 1-15") {
+		t.Fatalf("valid pkg/b.go section with numbered marker line should deduplicate, got: %q", res[1].ToolResult.Content)
+	}
+}

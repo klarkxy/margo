@@ -106,3 +106,52 @@ func TestReadFilesRejectsSymlinkEscapeInMixedBatch(t *testing.T) {
 		t.Fatalf("read_files accepted symlink to denied target in mixed batch: out=%q, err=%v", out, err)
 	}
 }
+
+func TestReadFilesStrictCapAcrossSixteenOversizeFiles(t *testing.T) {
+	dir := t.TempDir()
+	var items []string
+	body := strings.Repeat("0123456789abcdef", 200) + "\n"
+	for i := 1; i <= maxBatchReadFiles; i++ {
+		name := fmt.Sprintf("f%02d.txt", i)
+		writeFile(t, dir, name, body)
+		items = append(items, fmt.Sprintf(`{"path":%q}`, name))
+	}
+	const capBytes = 2000
+	env := Env{RepoDir: dir, MainDir: dir, Worktree: true, OutputCap: capBytes}
+	out := callTool(t, env, "read_files", fmt.Sprintf(`{"files":[%s]}`, strings.Join(items, ",")))
+	if len(out) > capBytes {
+		t.Fatalf("output exceeded cap: %d > %d", len(out), capBytes)
+	}
+}
+
+func TestPreloadBaseFilesSkipsOversizeBlobAndPreservesErrors(t *testing.T) {
+	dir := initRepo(t)
+	writeFile(t, dir, "small.go", "package p\n")
+	writeFile(t, dir, "big.bin", strings.Repeat("x", 200)+"\n")
+	writeFile(t, dir, "tail.go", "package tail\n")
+	gitRun(t, dir, "add", "-A")
+	gitRun(t, dir, "commit", "-m", "base")
+	base := strings.TrimSpace(gitRun(t, dir, "rev-parse", "HEAD"))
+
+	prevLimit := maxBatchBlobBytes
+	maxBatchBlobBytes = 64
+	defer func() { maxBatchBlobBytes = prevLimit }()
+
+	env := Env{RepoDir: dir, MainDir: dir, Base: base, cache: newFileReadCache()}
+	errs := env.preloadBaseFiles(context.Background(), []string{"small.go", "missing.go", "big.bin", "tail.go"})
+	if errs["missing.go"] == nil {
+		t.Fatalf("expected missing.go error to be preserved, got %#v", errs)
+	}
+	if _, ok := errs["big.bin"]; ok {
+		t.Fatalf("oversize blob should fall back without preloaded error, got %v", errs["big.bin"])
+	}
+	if got, ok := env.cache.getBase("small.go"); !ok || got != "package p\n" {
+		t.Fatalf("small.go not cached: %q ok=%v", got, ok)
+	}
+	if _, ok := env.cache.getBase("big.bin"); ok {
+		t.Fatal("oversize big.bin should not be cached by preloadBaseFiles")
+	}
+	if got, ok := env.cache.getBase("tail.go"); !ok || got != "package tail\n" {
+		t.Fatalf("tail.go after oversize blob not cached: %q ok=%v", got, ok)
+	}
+}
