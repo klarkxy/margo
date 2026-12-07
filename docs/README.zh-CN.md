@@ -37,11 +37,22 @@ go install github.com/klarkxy/margo/cmd/margo@e08ea908680dafe6fe9f9d5d22366780e2
 
 ### 2. 将 Go 的 bin 目录加入 `PATH`
 
-设置了 `GOBIN` 时，`go install` 写入 `$(go env GOBIN)`；否则写入 `$(go env GOPATH)/bin`（默认 `~/go/bin`，Windows 为 `%USERPROFILE%\go\bin`）。把该目录加入 `PATH`，例如写入 `~/.bashrc` 或 `~/.zshrc`：
+设置了 `GOBIN` 时，`go install` 写入 `$(go env GOBIN)`；否则写入 `GOPATH` 第一项下的 `bin` 目录（默认 `~/go/bin`，Windows 为 `%USERPROFILE%\go\bin`）。
+
+Linux 和 macOS（bash 或 zsh；zsh 请改用 `~/.zshrc`）：
 
 ```sh
-export PATH="$(go env GOPATH)/bin:$PATH"   # 若设置了 GOBIN，则改用 $(go env GOBIN)
+gobin="$(go env GOBIN)"; [ -n "$gobin" ] || gobin="$(go env GOPATH | cut -d: -f1)/bin"
+echo "export PATH=\"$gobin:\$PATH\"" >> ~/.bashrc
+export PATH="$gobin:$PATH"
 margo --help
+```
+
+Windows 上，Go 安装程序已把 `%USERPROFILE%\go\bin` 加入用户 `Path`。若改过 `GOBIN` 或 `GOPATH`，在 PowerShell 中添加该目录，然后打开新终端：
+
+```powershell
+$gobin = go env GOBIN; if (-not $gobin) { $gobin = (go env GOPATH).Split(';')[0] + '\bin' }
+[Environment]::SetEnvironmentVariable('Path', [Environment]::GetEnvironmentVariable('Path', 'User') + ";$gobin", 'User')
 ```
 
 ### 3. 配置 provider 与模型
@@ -70,14 +81,16 @@ margo --help
 }
 ```
 
-Margo 不会保存密钥。在运行 Margo 的 shell 中导出密钥，然后检查模型能否流式响应：
+Margo 不会保存密钥。在运行 Margo 的 shell 中导出密钥，然后探测模型：
 
 ```sh
 export DEEPSEEK_API_KEY=...
 margo doctor
 ```
 
-`margo models` 只列出 `/v1/models` 响应中标记为支持工具调用的模型（例如本地 `magpie` 网关）；其他 provider 会显示 `no tool-capable models found`，此时请在 `config.json` 中写入 `model` 或传入 `--model`。全部设置见[配置](#配置)。
+`margo doctor` 会依次尝试三种协议，每种协议输出一行，例如 `openai-chat: system=true tools=true cache=false`。检查失败时它也以 0 退出，所以请查看与所配 `protocol` 对应的那一行：`system=true tools=true` 表示流式响应和工具调用可用；密钥或模型 id 错误等问题会显示在该行括号中。
+
+`margo models` 只查询第一个 provider 的 `/v1/models`，并列出标记了 `tool_call: true` 的模型（本地 `magpie` 网关会提供该字段）。多数其他 provider 不返回该字段，因此会显示 `no tool-capable models found`（或列表请求的错误）；此时请在 `config.json` 中写入 `model` 或传入 `--model`。全部设置见[配置](#配置)。
 
 ### 4. 运行第一次本地审查
 
@@ -88,17 +101,21 @@ cd /path/to/your/repo
 margo
 ```
 
-它会先输出所用模型，再输出审查发现或 `No findings.`。本地审查不需要 GitHub 凭据；`margo pr`、`margo post` 和 `margo serve` 需要（见[配置](#配置)中的 **GitHub 认证**）。
+它会在 stderr 输出 `model: <id> (config)`，再提示正在审查实时工作树，最后输出审查发现或 `No findings.`。工作树没有改动时也会输出 `No findings.`，且不会调用模型，所以请先确认 `git status` 显示有改动。本地审查不需要 GitHub 凭据；`margo pr`、`margo post` 和 `margo serve` 需要（见[配置](#配置)中的 **GitHub 认证**）。
 
 ### 可选：桌面托盘
 
-`margo-tray` 是独立程序，会启动并连接自己的后台服务。请从与 CLI 相同的提交安装：
+`margo-tray` 是独立程序，会启动并连接自己的后台服务。请从与 CLI 相同的提交安装，只运行对应平台的命令；Windows 上的 `-H=windowsgui` 会生成无控制台窗口的 GUI 程序。
+
+Windows：
 
 ```sh
-# Windows（无控制台窗口的 GUI 程序）
 go install -ldflags=-H=windowsgui github.com/klarkxy/margo/cmd/margo-tray@e08ea908680dafe6fe9f9d5d22366780e2d8e2c0
+```
 
-# macOS 和 Linux
+macOS 和 Linux：
+
+```sh
 go install github.com/klarkxy/margo/cmd/margo-tray@e08ea908680dafe6fe9f9d5d22366780e2d8e2c0
 ```
 

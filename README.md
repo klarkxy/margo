@@ -37,11 +37,22 @@ go install github.com/klarkxy/margo/cmd/margo@e08ea908680dafe6fe9f9d5d22366780e2
 
 ### 2. Put the Go bin directory on `PATH`
 
-`go install` writes to `$(go env GOBIN)` when it is set, otherwise to `$(go env GOPATH)/bin` (`~/go/bin` by default, `%USERPROFILE%\go\bin` on Windows). Add that directory to `PATH`, for example in `~/.bashrc` or `~/.zshrc`:
+`go install` writes to `$(go env GOBIN)` when it is set, otherwise to the `bin` directory of the first `GOPATH` entry (`~/go/bin` by default, `%USERPROFILE%\go\bin` on Windows).
+
+On Linux and macOS (bash or zsh; use `~/.zshrc` for zsh):
 
 ```sh
-export PATH="$(go env GOPATH)/bin:$PATH"   # use $(go env GOBIN) instead if it is set
+gobin="$(go env GOBIN)"; [ -n "$gobin" ] || gobin="$(go env GOPATH | cut -d: -f1)/bin"
+echo "export PATH=\"$gobin:\$PATH\"" >> ~/.bashrc
+export PATH="$gobin:$PATH"
 margo --help
+```
+
+On Windows, the Go installer already adds `%USERPROFILE%\go\bin` to the user `Path`. If you changed `GOBIN` or `GOPATH`, add the directory in PowerShell, then open a new terminal:
+
+```powershell
+$gobin = go env GOBIN; if (-not $gobin) { $gobin = (go env GOPATH).Split(';')[0] + '\bin' }
+[Environment]::SetEnvironmentVariable('Path', [Environment]::GetEnvironmentVariable('Path', 'User') + ";$gobin", 'User')
 ```
 
 ### 3. Configure a provider and model
@@ -70,14 +81,16 @@ Name the provider, its protocol, its HTTPS base URL, and the environment variabl
 }
 ```
 
-Margo never stores the key; export it in the shell that runs Margo, then check that the model streams:
+Margo never stores the key; export it in the shell that runs Margo, then probe the model:
 
 ```sh
 export DEEPSEEK_API_KEY=...
 margo doctor
 ```
 
-`margo models` only lists providers whose `/v1/models` response marks models as tool-capable (such as a local `magpie` gateway); for other providers it prints `no tool-capable models found`, so write `model` in `config.json` or pass `--model`. See [Configuration](#configuration) for all settings.
+`margo doctor` tries all three protocols and prints one line per protocol, such as `openai-chat: system=true tools=true cache=false`. It exits 0 even when checks fail, so read the line for your configured `protocol`: `system=true tools=true` means streaming and tool calls work; errors such as a wrong key or model id appear in parentheses on that line.
+
+`margo models` queries only the first provider's `/v1/models` and lists models marked `tool_call: true`, which a local `magpie` gateway reports. Most other providers return no such field, so it prints `no tool-capable models found` (or the listing error); write `model` in `config.json` or pass `--model` instead. See [Configuration](#configuration) for all settings.
 
 ### 4. Run a first local review
 
@@ -88,17 +101,21 @@ cd /path/to/your/repo
 margo
 ```
 
-It prints the model in use and then the findings, or `No findings.`. Local reviews do not need GitHub credentials; `margo pr`, `margo post`, and `margo serve` do (see **GitHub auth** under [Configuration](#configuration)).
+It prints `model: <id> (config)` to stderr, a note that the live working tree is being reviewed, and then the findings or `No findings.`. A clean working tree also prints `No findings.` without calling the model, so make sure `git status` shows changes. Local reviews do not need GitHub credentials; `margo pr`, `margo post`, and `margo serve` do (see **GitHub auth** under [Configuration](#configuration)).
 
 ### Optional: desktop tray
 
-`margo-tray` is a separate program that starts and talks to its own background service. Install it from the same revision as the CLI:
+`margo-tray` is a separate program that starts and talks to its own background service. Install it from the same revision as the CLI. Run only the command for your platform; on Windows `-H=windowsgui` builds a GUI executable without a console window.
+
+Windows:
 
 ```sh
-# Windows (GUI executable without a console window)
 go install -ldflags=-H=windowsgui github.com/klarkxy/margo/cmd/margo-tray@e08ea908680dafe6fe9f9d5d22366780e2d8e2c0
+```
 
-# macOS and Linux
+macOS and Linux:
+
+```sh
 go install github.com/klarkxy/margo/cmd/margo-tray@e08ea908680dafe6fe9f9d5d22366780e2d8e2c0
 ```
 
