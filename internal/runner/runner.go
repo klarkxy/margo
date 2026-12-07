@@ -14,6 +14,7 @@ import (
 
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/sink"
 	"github.com/klarkxy/margo/internal/source"
@@ -94,7 +95,34 @@ func validatePlanAndTimeout(cfg store.Config, planFlag, timeoutFlag string) erro
 }
 
 func ValidatePRRequest(cfg store.Config, req PRRequest) error {
-	return validatePlanAndTimeout(cfg, req.Plan, req.Timeout)
+	if err := validatePlanAndTimeout(cfg, req.Plan, req.Timeout); err != nil {
+		return err
+	}
+	model := req.Model
+	if model == "" {
+		if repo := FindRepoEntryByName(cfg, req.Owner, req.Repo); repo != nil {
+			model = repo.Model
+		}
+	}
+	if model == "" {
+		for _, person := range cfg.People {
+			if person.Model != "" {
+				return nil
+			}
+		}
+		model = cfg.Model
+	}
+	if model != "" {
+		return validatePRModel(cfg, model)
+	}
+	return nil
+}
+
+func validatePRModel(cfg store.Config, model string) error {
+	if err := llm.ValidateModelSelection(cfg, model); err != nil {
+		return usageErrorf("%v", err)
+	}
+	return nil
 }
 
 var executeReview = ExecuteReview
@@ -138,6 +166,18 @@ func ReviewPR(ctx context.Context, d Deps, req PRRequest) (PRResult, error) {
 	if pr.State != "open" {
 		return out, refusedErrorf("PR %s/%s#%d is %s; only open PRs can be reviewed", req.Owner, req.Repo, req.Number, pr.State)
 	}
+	repoEntry := FindRepoEntryByName(d.Config, req.Owner, req.Repo)
+	person := store.FindPerson(d.Config, pr.Author)
+	settings, err := store.ResolveRun(d.Config, repoEntry, person, store.RunFlags{Model: req.Model, Effort: req.Effort, Timeout: req.Timeout})
+	if err != nil {
+		return out, fmt.Errorf("%w: %v", ErrUsage, err)
+	}
+	out.Model = settings.Model
+	out.Effort = settings.Effort
+	out.ModelSource = settings.ModelSource
+	if err := validatePRModel(d.Config, settings.Model); err != nil {
+		return out, err
+	}
 	repoKey := strings.ToLower(req.Owner + "/" + req.Repo)
 	rows, err := d.DB.PRFindings(repoKey, req.Number)
 	if err != nil {
@@ -160,15 +200,6 @@ func ReviewPR(ctx context.Context, d Deps, req PRRequest) (PRResult, error) {
 	if err != nil {
 		return out, err
 	}
-	repoEntry := FindRepoEntryByName(d.Config, req.Owner, req.Repo)
-	person := store.FindPerson(d.Config, pr.Author)
-	settings, err := store.ResolveRun(d.Config, repoEntry, person, store.RunFlags{Model: req.Model, Effort: req.Effort, Timeout: req.Timeout})
-	if err != nil {
-		return out, fmt.Errorf("%w: %v", ErrUsage, err)
-	}
-	out.Model = settings.Model
-	out.Effort = settings.Effort
-	out.ModelSource = settings.ModelSource
 	plan := ResolvePlan(d.Config.Plan, req.Plan)
 	prRef := &source.PRRef{Owner: req.Owner, Repo: req.Repo, Number: req.Number, Title: pr.Title, Body: pr.Body, Author: pr.Author}
 	// Overlap GitHub metadata fetches (pull comments and linked issues) with

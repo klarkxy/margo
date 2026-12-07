@@ -1751,7 +1751,7 @@ func (m *Model) SetAllDroppedExceptBugs(draftID string, findings []finding.Findi
 func (f *configForm) applyScenario(preset string) {
 	switch preset {
 	case "fast":
-		f.Model = "auto/grok-4.7"
+		f.Model = store.GrokPresetModel(f.Providers)
 		f.EffortIdx = 1 // low
 		f.PlanIdx = 0   // survey
 		f.Concurrency = "2"
@@ -1763,7 +1763,7 @@ func (f *configForm) applyScenario(preset string) {
 		f.Concurrency = "5"
 		f.Timeout = "45m"
 	default:
-		f.Model = "auto/grok-4.7"
+		f.Model = store.GrokPresetModel(f.Providers)
 		f.EffortIdx = 3 // high
 		f.PlanIdx = 0   // survey
 		f.Concurrency = "3"

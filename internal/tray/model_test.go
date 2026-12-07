@@ -2359,6 +2359,26 @@ func TestEnableAutoPostBlockedByIncompleteConfig(t *testing.T) {
 	}
 }
 
+func TestProviderTemplatesAreValid(t *testing.T) {
+	for _, provider := range providerTemplates {
+		if err := provider.Validate(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestGrokScenariosPreserveExplicitAutoProvider(t *testing.T) {
+	form := configForm{Providers: []store.ProviderConfig{{Name: "first"}, {Name: "auto"}}}
+	providers := []llm.Provider{{Name: "first"}, {Name: "auto"}}
+	for _, scenario := range []string{"fast", "balanced"} {
+		form.applyScenario(scenario)
+		provider, modelID, err := llm.ResolveModel(form.Model, providers)
+		if err != nil || provider.Name != "auto" || modelID != "grok-4.7" {
+			t.Errorf("%s scenario resolves to %q, %q, %v", scenario, provider.Name, modelID, err)
+		}
+	}
+}
+
 func TestSaveConfigNoDeadlockAndSync(t *testing.T) {
 	cfgInit := store.DefaultConfig()
 	cfgInit.Watch.Owners = []string{"klarkxy"}
@@ -2429,8 +2449,14 @@ func TestNormalizePRRefAndZeroTypingPresets(t *testing.T) {
 		t.Fatalf("unexpected strict scenario preset %#v", form)
 	}
 	form.applyScenario("fast")
-	if form.Model != "auto/grok-4.7" || form.EffortIdx != 1 || form.Concurrency != "2" || form.Timeout != "10m" {
+	if form.Model != "//auto/grok-4.7" || form.EffortIdx != 1 || form.Concurrency != "2" || form.Timeout != "10m" {
 		t.Fatalf("unexpected fast scenario preset %#v", form)
+	}
+	for _, name := range []string{"magpie", "gateway"} {
+		provider, modelID, err := llm.ResolveModel(form.Model, []llm.Provider{{Name: name}})
+		if err != nil || provider.Name != name || modelID != "auto/grok-4.7" {
+			t.Fatalf("fast scenario on provider %q: got %q, %q, %v", name, provider.Name, modelID, err)
+		}
 	}
 
 	m := NewModel(&fakeClient{})

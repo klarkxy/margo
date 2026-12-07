@@ -95,6 +95,261 @@ func TestConfigRejectsInvalidModelIdleTimeout(t *testing.T) {
 	}
 }
 
+func TestConfigValidatesProviderNames(t *testing.T) {
+	t.Cleanup(SetConfigDirForTest(t.TempDir()))
+	for _, tc := range []struct {
+		names []string
+		want  string
+	}{
+		{names: []string{"corp/gateway"}, want: "invalid provider name"},
+		{names: []string{"gateway "}, want: "invalid provider name"},
+		{names: []string{"gateway", "gateway"}, want: "duplicate provider name"},
+		{names: []string{"", "gateway"}},
+		{names: []string{"gateway", ""}, want: "name is required"},
+		{names: []string{""}},
+	} {
+		cfg := DefaultConfig()
+		for _, name := range tc.names {
+			cfg.Providers = append(cfg.Providers, ProviderConfig{Name: name, BaseURL: "https://gateway.example/v1"})
+		}
+		err := SaveConfig(cfg)
+		if tc.want == "" && err != nil || tc.want != "" && (!errors.Is(err, ErrInvalidConfig) || !strings.Contains(err.Error(), tc.want)) {
+			t.Errorf("saving providers %q: got %v, want %q", tc.names, err, tc.want)
+		}
+	}
+}
+
+func TestConfigRejectsUnsupportedProviderProtocol(t *testing.T) {
+	dir := t.TempDir()
+	t.Cleanup(SetConfigDirForTest(dir))
+	cfg := DefaultConfig()
+	cfg.Providers = []ProviderConfig{{Name: "deepseek", Protocol: "openai-completions", BaseURL: "https://api.deepseek.com:8443/v1"}}
+	if err := SaveConfig(cfg); !errors.Is(err, ErrInvalidConfig) || !strings.Contains(err.Error(), `provider "deepseek": unsupported protocol "openai-completions"`) {
+		t.Fatalf("saving unsupported protocol: %v", err)
+	}
+	cfg.Providers[0].Protocol = ProtocolOpenAIChat
+	if err := SaveConfig(cfg); err != nil {
+		t.Fatalf("saving supported chat protocol: %v", err)
+	}
+}
+
+func TestLoadConfigMigratesLegacyDeepSeekTemplate(t *testing.T) {
+	dir := t.TempDir()
+	t.Cleanup(SetConfigDirForTest(dir))
+	data := []byte(`{"providers":[{"name":"DeepSeek-custom","protocol":"openai-completions","base_url":"https://api.deepseek.com:443/v1/","api_key_env":"DEEPSEEK_API_KEY"}]}`)
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, revision, err := LoadConfigRevision()
+	if err != nil || len(cfg.Providers) != 1 || cfg.Providers[0].Protocol != ProtocolOpenAIChat {
+		t.Fatalf("loading legacy DeepSeek template: %#v, %v", cfg.Providers, err)
+	}
+	cfg.Providers[0].Protocol = "openai-completions"
+	if _, err := SaveConfigAtRevision(cfg, revision); err != nil {
+		t.Fatalf("saving migrated config: %v", err)
+	}
+	saved, err := os.ReadFile(filepath.Join(dir, "config.json"))
+	if err != nil || !strings.Contains(string(saved), `"protocol": "openai-chat"`) {
+		t.Fatalf("migrated protocol not persisted; read error: %v", err)
+	}
+}
+
+func TestLoadConfigMigratesLegacyGrokSelectionUnlessAutoProviderExists(t *testing.T) {
+	for _, tc := range []struct {
+		provider, want string
+	}{
+		{provider: "gateway", want: "//auto/grok-4.7"},
+		{provider: "auto", want: "auto/grok-4.7"},
+	} {
+		t.Run(tc.provider, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Cleanup(SetConfigDirForTest(dir))
+			cfg := DefaultConfig()
+			cfg.Model = "auto/grok-4.7"
+			cfg.Providers = []ProviderConfig{{Name: tc.provider, BaseURL: "https://gateway.example/v1"}}
+			cfg.Repos = []RepoConfig{{Name: "org/repo", Model: cfg.Model}, {Name: "org/another", Model: "other/model"}}
+			cfg.People = []PersonConfig{{Login: "alice", Model: cfg.Model}}
+			cfg.Models = map[string]ModelSettings{cfg.Model: {Effort: "high"}}
+			data, err := json.Marshal(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, "config.json")
+			data = append([]byte(`{"future_setting":12345678901234567890,`), data[1:]...)
+			if err := os.WriteFile(path, data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			got, revision, err := LoadConfigRevision()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Model != tc.want || got.Repos[0].Model != tc.want || got.Repos[1].Model != "//other/model" || got.People[0].Model != tc.want {
+				t.Fatalf("models after loading: %q, %q, %q, %q", got.Model, got.Repos[0].Model, got.Repos[1].Model, got.People[0].Model)
+			}
+			if len(got.Models) != 1 || got.Models[tc.want].Effort != "high" {
+				t.Fatalf("model overrides after loading: %#v", got.Models)
+			}
+			saved, err := os.ReadFile(path)
+			if err != nil || revision != configRevision(saved) || revision == configRevision(data) {
+				t.Fatalf("migration did not return persisted revision: %v", err)
+			}
+			if !strings.Contains(string(saved), `"future_setting": 12345678901234567890`) {
+				t.Fatal("migration lost or modified an unrelated config field")
+			}
+			otherProvider := "auto"
+			if tc.provider == "auto" {
+				otherProvider = "gateway"
+			}
+			edited := strings.Replace(string(saved), `"name": "`+tc.provider+`"`, `"name": "`+otherProvider+`"`, 1)
+			if edited == string(saved) {
+				t.Fatal("provider edit did not apply")
+			}
+			if err := os.WriteFile(path, []byte(edited), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			got, revision, err = LoadConfigRevision()
+			if err != nil || got.Model != tc.want || revision != configRevision([]byte(edited)) {
+				t.Fatalf("model after provider edit = %q, err %v; want unchanged %q", got.Model, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestLoadConfigMergesLegacyGrokOverrides(t *testing.T) {
+	dir := t.TempDir()
+	t.Cleanup(SetConfigDirForTest(dir))
+	for _, tc := range []struct {
+		current, want ModelSettings
+	}{
+		{current: ModelSettings{Effort: "low"}, want: ModelSettings{Effort: "low", IdleTimeout: "4m"}},
+		{current: ModelSettings{IdleTimeout: "0s"}, want: ModelSettings{Effort: "high", IdleTimeout: "0s"}},
+	} {
+		cfg := DefaultConfig()
+		cfg.Models = map[string]ModelSettings{
+			"auto/grok-4.7":   {Effort: "high", IdleTimeout: "4m"},
+			"//auto/grok-4.7": tc.current,
+		}
+		data, err := json.Marshal(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "config.json"), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := LoadConfig()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got.Models) != 1 || got.Models["//auto/grok-4.7"] != tc.want {
+			t.Errorf("migrated overrides = %#v, want %#v", got.Models, tc.want)
+		}
+	}
+}
+
+func TestLoadConfigMigratesLegacyModelSelections(t *testing.T) {
+	dir := t.TempDir()
+	t.Cleanup(SetConfigDirForTest(dir))
+	path := filepath.Join(dir, "config.json")
+	data := []byte(`{
+		"grok_selection_migrated":true,
+		"model":"vendor/model",
+		"repos":[{"model":"magpie/nested/model"},{"model":"//already/escaped"}],
+		"people":[{"model":"other/review"},{"model":"bare"}],
+		"models":{"vendor/model":{"effort":"high"},"other/review":{"idle_timeout":"4m"},"magpie/nested/model":{"effort":"low"}}
+	}`)
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, revision, err := LoadConfigRevision()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Model != "//vendor/model" || cfg.Repos[0].Model != "magpie/nested/model" ||
+		cfg.Repos[1].Model != "//already/escaped" || cfg.People[0].Model != "//other/review" || cfg.People[1].Model != "bare" {
+		t.Fatalf("incorrect migrated selections: model=%q repos=%+v people=%+v", cfg.Model, cfg.Repos, cfg.People)
+	}
+	if len(cfg.Models) != 3 || cfg.Models["//vendor/model"].Effort != "high" ||
+		cfg.Models["//other/review"].IdleTimeout != "4m" || cfg.Models["magpie/nested/model"].Effort != "low" {
+		t.Fatalf("incorrect migrated override keys: %+v", cfg.Models)
+	}
+	saved, err := os.ReadFile(path)
+	if err != nil || revision != configRevision(saved) || !strings.Contains(string(saved), `"model_selections_migrated": true`) {
+		t.Fatalf("generalized migration did not persist its marker: %v", err)
+	}
+}
+
+func TestModelSelectionMigrationPersistsNormalizedDeepSeekProtocol(t *testing.T) {
+	dir := t.TempDir()
+	t.Cleanup(SetConfigDirForTest(dir))
+	path := filepath.Join(dir, "config.json")
+	data := []byte(`{
+		"model":"vendor/model",
+		"providers":[
+			{"name":"other","base_url":"https://gateway.example/v1","protocol":"anthropic"},
+			{"name":"deepseek","base_url":"https://api.deepseek.com:443/v1/","protocol":"openai-completions","future_setting":true}
+		]
+	}`)
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, revision, err := LoadConfigRevision()
+	if err != nil || cfg.Model != "//vendor/model" || cfg.Providers[1].Protocol != ProtocolOpenAIChat {
+		t.Fatalf("unexpected migrated config: %+v, %v", cfg, err)
+	}
+	saved, err := os.ReadFile(path)
+	if err != nil || revision != configRevision(saved) ||
+		!strings.Contains(string(saved), `"protocol": "openai-chat"`) ||
+		!strings.Contains(string(saved), `"protocol": "anthropic"`) ||
+		!strings.Contains(string(saved), `"future_setting": true`) {
+		t.Fatalf("migration did not persist normalized protocol while preserving other provider fields: %v", err)
+	}
+}
+
+func TestSaveConfigKeepsExplicitGrokSelectionAfterProviderRemoval(t *testing.T) {
+	t.Cleanup(SetConfigDirForTest(t.TempDir()))
+	cfg := DefaultConfig()
+	cfg.Model = "auto/grok-4.7"
+	cfg.Providers = []ProviderConfig{{Name: "auto", BaseURL: "https://gateway.example/v1"}}
+	if err := SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Providers = nil
+	if err := SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	got, err := LoadConfig()
+	if err != nil || got.Model != cfg.Model {
+		t.Fatalf("model after removing auto provider = %q, err %v", got.Model, err)
+	}
+}
+
+func TestLoadConfigUsesMigratedGrokSelectionWhenWriteFails(t *testing.T) {
+	dir := t.TempDir()
+	t.Cleanup(SetConfigDirForTest(dir))
+	path := filepath.Join(dir, "config.json")
+	data := []byte(`{"model":"auto/grok-4.7"}`)
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path+".lock", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfg, revision, err := LoadConfigRevision()
+	if err != nil || cfg.Model != "//auto/grok-4.7" || revision != configRevision(data) {
+		t.Fatalf("load with failed migration write: model=%q revision=%q err=%v", cfg.Model, revision, err)
+	}
+	if err := os.Remove(path + ".lock"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SaveConfigAtRevision(cfg, revision); err != nil {
+		t.Fatalf("save after restoring write access: %v", err)
+	}
+	saved, err := os.ReadFile(path)
+	if err != nil || !strings.Contains(string(saved), `"model": "//auto/grok-4.7"`) {
+		t.Fatalf("migration not persisted on save; read error: %v", err)
+	}
+}
+
 func TestInvalidConfigWithoutFallbackCannotBeOverwritten(t *testing.T) {
 	dir := t.TempDir()
 	t.Cleanup(SetConfigDirForTest(dir))

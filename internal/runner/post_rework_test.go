@@ -12,10 +12,26 @@ import (
 )
 
 func TestValidatePRRequest(t *testing.T) {
+	t.Setenv("MARGO_ALLOW_LOCAL_MAGPIE", "")
+	if err := ValidatePRRequest(store.Config{}, PRRequest{Model: "magpie/model"}); !errors.Is(err, ErrUsage) {
+		t.Fatalf("unauthorized local Magpie selection: %v, want ErrUsage", err)
+	}
+	local := store.Config{AllowLocalMagpie: true}
+	if err := ValidatePRRequest(local, PRRequest{Model: "magpie/model"}); err != nil {
+		t.Fatalf("local Magpie selection: %v", err)
+	}
+	if err := ValidatePRRequest(local, PRRequest{Model: "typo/model"}); !errors.Is(err, ErrUsage) {
+		t.Fatalf("unknown local provider error = %v, want ErrUsage", err)
+	}
+	t.Setenv("MARGO_ALLOW_LOCAL_MAGPIE", "yes")
+	if err := ValidatePRRequest(store.Config{}, PRRequest{Model: "magpie/model"}); err != nil {
+		t.Fatalf("environment-authorized local Magpie selection: %v", err)
+	}
 	for _, req := range []PRRequest{
 		{Plan: "missing"},
 		{Timeout: "not-a-duration"},
 		{Timeout: "-1s"},
+		{Model: "provider/"},
 	} {
 		if err := ValidatePRRequest(store.Config{}, req); !errors.Is(err, ErrUsage) {
 			t.Fatalf("ValidatePRRequest(%#v) error %v", req, err)
@@ -23,6 +39,35 @@ func TestValidatePRRequest(t *testing.T) {
 	}
 	if err := ValidatePRRequest(store.Config{Plan: "groups"}, PRRequest{}); err != nil {
 		t.Fatal(err)
+	}
+	cfg := store.Config{Providers: []store.ProviderConfig{{Name: "known"}}}
+	if err := ValidatePRRequest(cfg, PRRequest{Model: "typo/model"}); !errors.Is(err, ErrUsage) {
+		t.Fatalf("unknown provider error = %v, want ErrUsage", err)
+	}
+	for _, model := range []string{"known/model", "//vendor/model", "bare"} {
+		if err := ValidatePRRequest(cfg, PRRequest{Model: model}); err != nil {
+			t.Errorf("valid selection %q: %v", model, err)
+		}
+	}
+}
+
+func TestValidatePRRequestSavedModel(t *testing.T) {
+	req := PRRequest{Owner: "o", Repo: "r"}
+	cfg := store.Config{Model: "typo/global", AllowLocalMagpie: true}
+	if err := ValidatePRRequest(cfg, req); !errors.Is(err, ErrUsage) {
+		t.Fatalf("invalid global model: %v", err)
+	}
+	cfg.People = []store.PersonConfig{{Login: "alice", Model: "magpie/model"}}
+	if err := ValidatePRRequest(cfg, req); err != nil {
+		t.Fatalf("global model may be overridden after fetching the author: %v", err)
+	}
+	cfg.Repos = []store.RepoConfig{{Name: "o/r", Model: "typo/repo"}}
+	if err := ValidatePRRequest(cfg, req); !errors.Is(err, ErrUsage) {
+		t.Fatalf("invalid repo model: %v", err)
+	}
+	req.Model = "magpie/model"
+	if err := ValidatePRRequest(cfg, req); err != nil {
+		t.Fatalf("valid flag overrides repo model: %v", err)
 	}
 }
 

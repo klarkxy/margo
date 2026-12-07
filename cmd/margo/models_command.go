@@ -20,12 +20,24 @@ type modelTarget struct {
 	label string
 }
 
-var listToolModels = func(ctx context.Context, cfg store.Config) ([]llm.MagpieModel, error) {
+func listToolModels(ctx context.Context, cfg store.Config) ([]llm.MagpieModel, error) {
 	providers, err := llm.ProvidersForConfig(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
-	return llm.ListMagpieModels(ctx, providers[0])
+	provider := providers[0]
+	models, err := llm.ListMagpieModels(ctx, provider)
+	if err != nil {
+		return nil, err
+	}
+	for i := range models {
+		if provider.Name == "" {
+			models[i].ID = llm.DefaultModelSelection(models[i].ID)
+		} else if strings.Contains(models[i].ID, "/") {
+			models[i].ID = provider.Name + "/" + models[i].ID
+		}
+	}
+	return models, nil
 }
 
 func resolveModelTarget(ctx context.Context, cfg *store.Config, value string) (modelTarget, error) {
@@ -105,7 +117,7 @@ func saveModelSelection(cfg store.Config, revision string, target modelTarget, m
 func runModels(args []string) int {
 	fs := flag.NewFlagSet("models", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
-	setFlag := fs.String("set", "", "model id to save without prompting")
+	setFlag := fs.String("set", "", "model ID or provider/model ID to save without listing models")
 	repoFlag := fs.String("repo", "", "owner/repo or repository path to configure")
 	if err := fs.Parse(args); err != nil {
 		return flagExitCode(err)
@@ -114,6 +126,8 @@ func runModels(args []string) int {
 		fmt.Fprintf(os.Stderr, "unexpected argument %q\n", fs.Arg(0))
 		return 2
 	}
+	var setRequested bool
+	fs.Visit(func(f *flag.Flag) { setRequested = setRequested || f.Name == "set" })
 	cfg, revision, err := store.LoadConfigRevision()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -121,6 +135,27 @@ func runModels(args []string) int {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	target, err := resolveModelTarget(ctx, &cfg, *repoFlag)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	if setRequested {
+		providers, err := llm.ProvidersForConfig(ctx, cfg)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		if _, _, err := llm.ResolveModel(*setFlag, providers); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 2
+		}
+		if err := saveModelSelection(cfg, revision, target, *setFlag); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		return 0
+	}
 	models, err := listToolModels(ctx, cfg)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -129,29 +164,6 @@ func runModels(args []string) int {
 	if len(models) == 0 {
 		fmt.Fprintln(os.Stderr, "no tool-capable models found")
 		return 1
-	}
-	target, err := resolveModelTarget(ctx, &cfg, *repoFlag)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 2
-	}
-	if *setFlag != "" {
-		found := false
-		for _, model := range models {
-			if model.ID == *setFlag {
-				found = true
-				break
-			}
-		}
-		if !found {
-			fmt.Fprintf(os.Stderr, "model %q is not in the listed tool-capable models\n", *setFlag)
-			return 2
-		}
-		if err := saveModelSelection(cfg, revision, target, *setFlag); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			return 1
-		}
-		return 0
 	}
 	interactive := false
 	if info, err := os.Stdin.Stat(); err == nil && info.Mode()&os.ModeCharDevice != 0 {
