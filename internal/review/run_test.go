@@ -922,8 +922,26 @@ func TestRecheckRebuttedRequiresReplyAndVerifiedEvidence(t *testing.T) {
 	}
 }
 
-func TestRechecksFinishBoundsEvidenceLine(t *testing.T) {
-	finish := rechecksFinish(nil)
+func TestRecheckPreservesValidItemsAfterRebuttalRetries(t *testing.T) {
+	final := terminalEvents("submit_rechecks", `{"rechecks":[
+		{"id":"bad","status":"rebutted","note":"Missing evidence."},
+		{"id":"fixed","status":"resolved","note":"Guard added."}
+	]}`)
+	input := &source.ReviewInput{Prior: []source.PriorFinding{
+		{Finding: findingForTest("bad"), Replies: []source.ThreadReply{{Body: "Already guarded."}}},
+		{Finding: findingForTest("fixed")},
+	}}
+	client := &sequenceStreamer{responses: [][]llm.Event{final, final, final}}
+	result := runRecheck(context.Background(), Options{Input: input, Client: client, Model: "fake"}, CommonPrompts{}, nil, &Artifacts{}, func(string, llm.Usage) {}, nil, func(string) {})
+	if result.failure != nil || result.report.Stats.FormatRetries != 2 || len(result.rechecks) != 2 {
+		t.Fatalf("expected a successful batch after two retries: %#v", result)
+	}
+	if bad, fixed := result.rechecks[0], result.rechecks[1]; bad.Status != finding.RecheckUnclear || bad.Note != "" || fixed.Status != finding.RecheckResolved || fixed.Note != "Guard added." {
+		t.Fatalf("expected only the malformed rebuttal to be downgraded: %#v", result.rechecks)
+	}
+}
+
+func TestValidateRebuttalsBoundsEvidenceLine(t *testing.T) {
 	for _, tc := range []struct {
 		line string
 		ok   bool
@@ -932,7 +950,7 @@ func TestRechecksFinishBoundsEvidenceLine(t *testing.T) {
 		{line: "1000000001"},
 		{line: "9223372036854775808.0"},
 	} {
-		_, err := finish(fmt.Sprintf(`{"rechecks":[{"id":"f1","status":"rebutted","note":"Guarded.","evidence":{"path":"caller.go","line":%s}}]}`, tc.line))
+		err := validateRebuttals(json.RawMessage(fmt.Sprintf(`{"rechecks":[{"id":"f1","status":"rebutted","note":"Guarded.","evidence":{"path":"caller.go","line":%s}}]}`, tc.line)))
 		if (err == nil) != tc.ok {
 			t.Errorf("line %s: error %v, want valid = %t", tc.line, err, tc.ok)
 		}

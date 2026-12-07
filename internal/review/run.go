@@ -419,7 +419,7 @@ func runRecheck(ctx context.Context, opts Options, common CommonPrompts, toolset
 	}
 	defer release()
 	toolset, fileReader := trackRecheckReads(toolset)
-	cfg := agent.RunConfig{Model: opts.Model, Effort: opts.Effort, SessionID: reviewSessionID(common), System: common.System, Tools: toolset, Finish: rechecksFinish(logger), MaxTurns: 60, ContextWindow: opts.ContextWindow, IdleTimeout: opts.IdleTimeout, Logger: logger, History: history}
+	cfg := agent.RunConfig{Model: opts.Model, Effort: opts.Effort, SessionID: reviewSessionID(common), System: common.System, Tools: toolset, Finish: jsonFinish(rechecksSchema(), logger), RetryFinish: validateRebuttals, MaxTurns: 60, ContextWindow: opts.ContextWindow, IdleTimeout: opts.IdleTimeout, Logger: logger, History: history}
 	initial := initialParts(common, RecheckTask(prior, opts.Language))
 	if history != nil {
 		initial = []llm.Part{{Kind: llm.PartText, Text: RecheckTask(prior, opts.Language)}}
@@ -544,27 +544,20 @@ func jsonFinish(schema json.RawMessage, logger agent.Logger) func(string) (json.
 	}
 }
 
-func rechecksFinish(logger agent.Logger) func(string) (json.RawMessage, error) {
-	base := jsonFinish(rechecksSchema(), logger)
-	return func(text string) (json.RawMessage, error) {
-		raw, err := base(text)
-		if err != nil {
-			return raw, err
-		}
-		rechecks, err := decodeRechecks(raw)
-		if err != nil {
-			return raw, err
-		}
-		for _, item := range rechecks {
-			if item.Status != finding.RecheckRebutted {
-				continue
-			}
-			if strings.TrimSpace(item.Note) == "" || item.Evidence.normalizedPath() == "" || !item.Evidence.validLine() {
-				return raw, fmt.Errorf("rebutted recheck %q requires a non-empty note and evidence with a repository-relative path and a valid line number", item.ID)
-			}
-		}
-		return raw, nil
+func validateRebuttals(raw json.RawMessage) error {
+	rechecks, err := decodeRechecks(raw)
+	if err != nil {
+		return err
 	}
+	for _, item := range rechecks {
+		if item.Status != finding.RecheckRebutted {
+			continue
+		}
+		if strings.TrimSpace(item.Note) == "" || item.Evidence.normalizedPath() == "" || !item.Evidence.validLine() {
+			return fmt.Errorf("rebutted recheck %q requires a non-empty note and evidence with a repository-relative path and a valid line number", item.ID)
+		}
+	}
+	return nil
 }
 
 // The planner picks the number of directions. One direction is a valid plan;
