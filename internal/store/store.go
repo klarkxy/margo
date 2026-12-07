@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"testing"
 	"time"
 
 	"github.com/gofrs/flock"
@@ -204,6 +205,38 @@ type Config struct {
 	GitHub           GitHubConfig             `json:"github,omitempty"`
 }
 
+// IsolateUserDirsForTest redirects every environment variable the user
+// configuration, cache and magpie settings resolution consults to a test
+// temporary directory, so the test satisfies the testUserDirGuard isolation
+// requirement.
+func IsolateUserDirsForTest(t testing.TB) {
+	t.Helper()
+	dir := t.TempDir()
+	for _, key := range []string{"APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "HOME", "USERPROFILE"} {
+		t.Setenv(key, dir)
+	}
+}
+
+// testUserDirGuard panics when a test resolves the real user configuration
+// or cache directory. Tests must isolate themselves with SetConfigDirForTest
+// or SetCacheDirForTest, or with IsolateUserDirsForTest, so nothing reads or
+// migrates the configuration of a running service.
+func testUserDirGuard(kind, dir string) {
+	if !testing.Testing() {
+		return
+	}
+	tmp := os.TempDir()
+	if rel, err := filepath.Rel(tmp, dir); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return
+	}
+	msg := fmt.Sprintf("test resolved the real user %s dir %s; isolate it with a test override or store.IsolateUserDirsForTest", kind, dir)
+	if os.Getenv("MARGO_TEST_GUARD_MODE") == "log" {
+		fmt.Println("GUARDHIT " + msg)
+		return
+	}
+	panic(msg)
+}
+
 func ConfigDir() (string, error) {
 	testConfigDir.RLock()
 	override := testConfigDir.dir
@@ -215,7 +248,9 @@ func ConfigDir() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(dir, "margo"), nil
+	dir = filepath.Join(dir, "margo")
+	testUserDirGuard("config", dir)
+	return dir, nil
 }
 
 var testConfigDir struct {
@@ -263,7 +298,9 @@ func CacheDir() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(dir, "margo"), nil
+	dir = filepath.Join(dir, "margo")
+	testUserDirGuard("cache", dir)
+	return dir, nil
 }
 
 func ConfigPath() (string, error) {
