@@ -190,6 +190,7 @@ func runPostIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	deps := runner.Deps{Config: cfg, DB: db, GitHub: client, Stderr: stderr}
 	var result runner.PostResult
 	if *reconcile {
+		deps.RetryForbiddenPublishWrites = true
 		result, err = runner.Reconcile(ctx, deps, draftID, intentID)
 	} else {
 		deps.CanWriteReview = postAccessGuard(ctx, client, cfg.GitHub.User)

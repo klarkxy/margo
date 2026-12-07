@@ -308,6 +308,99 @@ func TestPostReconcileUsesCLITokenDespiteDaemonAccessBlock(t *testing.T) {
 	}
 }
 
+func TestPostReconcilePreservesForbiddenWritesForRetry(t *testing.T) {
+	for _, kind := range []string{"label", "reply"} {
+		t.Run(kind, func(t *testing.T) {
+			db, draft := saveCLIClaimableDraft(t)
+			seed := store.PublishIntent{Dropped: []string{"f1"}}
+			if kind == "label" {
+				cfg := store.DefaultConfig()
+				cfg.Labels.Reviewer = "reviewed-by/margo"
+				if err := store.SaveConfig(cfg); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				draft.Rechecks = []finding.Recheck{{ID: "old", Status: finding.RecheckResolved, Note: "fixed"}}
+				if err := db.SaveDraft(&draft); err != nil {
+					t.Fatal(err)
+				}
+				seed.ResolutionCommentIDs = map[string]int64{"old": 42}
+			}
+			_, token, err := db.ClaimDraft(draft.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			intent, err := db.BeginPublish(draft.ID, token, seed)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := db.ReleaseDraft(draft.ID, token); err != nil {
+				t.Fatal(err)
+			}
+
+			var writes atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method + " " + r.URL.Path {
+				case "GET /user":
+					fmt.Fprint(w, `{"login":"reviewer"}`)
+				case "GET /repos/o/r/pulls/7/reviews":
+					fmt.Fprintf(w, `[{"id":123,"commit_id":%q,"body":%q,"state":"COMMENTED","submitted_at":"2026-01-03T03:04:05Z","user":{"login":"reviewer"}}]`,
+						draft.HeadSHA, "<!-- margo-publish:"+intent.ID+" -->")
+				case "GET /repos/o/r/labels":
+					fmt.Fprint(w, `[{"name":"reviewed-by/margo"}]`)
+				case "GET /repos/o/r/issues/7/labels", "GET /repos/o/r/pulls/7/comments":
+					fmt.Fprint(w, "[]")
+				case "POST /graphql":
+					fmt.Fprint(w, `{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}`)
+				case "POST /repos/o/r/issues/7/labels", "POST /repos/o/r/pulls/7/comments/42/replies":
+					writes.Add(1)
+					if r.Header.Get("Authorization") == "Bearer read-only" {
+						http.Error(w, `{"message":"Resource not accessible by personal access token"}`, http.StatusForbidden)
+					} else if kind == "label" {
+						fmt.Fprint(w, `[{"name":"reviewed-by/margo"}]`)
+					} else {
+						fmt.Fprint(w, `{"id":456}`)
+					}
+				default:
+					t.Errorf("unexpected GitHub request: %s %s", r.Method, r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			old := newGitHubClient
+			defer func() { newGitHubClient = old }()
+			credential := "read-only"
+			newGitHubClient = func(context.Context, string) (*gh.Client, error) {
+				return &gh.Client{Token: credential, BaseURL: server.URL, HTTP: server.Client()}, nil
+			}
+
+			var stdout, stderr bytes.Buffer
+			args := []string{draft.ID, "--reconcile", "--json"}
+			if code := runPostIO(args, nil, &stdout, &stderr); code == 0 || !strings.Contains(stdout.String(), `"review_id":123`) ||
+				!strings.Contains(stderr.String(), "Resource not accessible by personal access token") {
+				t.Fatalf("read-only reconcile exit=%d stdout=%q stderr=%q", code, &stdout, &stderr)
+			}
+			saved, err := db.LoadDraft(draft.ID)
+			if err != nil || saved.Posted == nil || saved.Posted.ReviewID != 123 || saved.PublishIntent == nil {
+				t.Fatalf("receipt or pending intent missing: %+v, %v", saved, err)
+			}
+			if kind == "label" && saved.PublishIntent.LabelsSynced || kind == "reply" && saved.PublishIntent.ResolutionCommentIDs["old"] != 42 {
+				t.Fatalf("denied %s write not preserved: %+v", kind, saved.PublishIntent)
+			}
+			credential = "write-capable"
+			stdout.Reset()
+			stderr.Reset()
+			if code := runPostIO(args, nil, &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), `"reconciled":true`) {
+				t.Fatalf("write-capable reconcile exit=%d stdout=%q stderr=%q", code, &stdout, &stderr)
+			}
+			saved, err = db.LoadDraft(draft.ID)
+			if err != nil || saved.PublishIntent != nil || writes.Load() != 2 {
+				t.Fatalf("recovery attempted %d writes, pending draft = %+v, %v", writes.Load(), saved, err)
+			}
+		})
+	}
+}
+
 func TestPostRejectedIntentCleanupDoesNotAuthorizeFreshPublish(t *testing.T) {
 	db, draft := saveCLIClaimableDraft(t)
 	seedRejectedIntent := func() {

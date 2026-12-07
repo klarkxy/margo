@@ -36,7 +36,8 @@ type Deps struct {
 	Stderr    io.Writer
 	SkipDraft bool
 
-	CanWriteReview func(owner, repo string) error
+	CanWriteReview              func(owner, repo string) error
+	RetryForbiddenPublishWrites bool
 }
 
 type PRRequest struct {
@@ -516,7 +517,7 @@ func configuredVerdictLabel(labels store.LabelsConfig, verdict string) string {
 	}
 }
 
-func syncReviewLabels(ctx context.Context, client *gh.Client, labels store.LabelsConfig, draft store.Draft, verdict string, warn func(string, ...any)) bool {
+func syncReviewLabels(ctx context.Context, client *gh.Client, labels store.LabelsConfig, draft store.Draft, verdict string, permanentWriteError func(error) bool, warn func(string, ...any)) bool {
 	if !labelsConfigured(labels) {
 		return true
 	}
@@ -549,7 +550,7 @@ func syncReviewLabels(ctx context.Context, client *gh.Client, labels store.Label
 		removed[name] = true
 		if err := client.RemoveIssueLabel(ctx, draft.Owner, draft.Repo, draft.Number, name); err != nil {
 			warn("could not remove label %q: %v", name, err)
-			ok = ok && permanentPublishEffectError(err)
+			ok = ok && permanentWriteError(err)
 			continue
 		}
 		delete(currentSet, name)
@@ -578,7 +579,7 @@ func syncReviewLabels(ctx context.Context, client *gh.Client, labels store.Label
 	}
 	if err := client.AddIssueLabels(ctx, draft.Owner, draft.Repo, draft.Number, add); err != nil {
 		warn("could not add labels %q: %v", strings.Join(add, ", "), err)
-		return ok && permanentPublishEffectError(err)
+		return ok && permanentWriteError(err)
 	}
 	return ok
 }
@@ -1003,6 +1004,16 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 		return result, reconciliationError(draftID, fmt.Errorf("review was posted at %s, but saving the draft record failed: %w", record.HTMLURL, markErr))
 	}
 	if effectsPending {
+		permanentWriteError := permanentPublishEffectError
+		if d.RetryForbiddenPublishWrites {
+			permanentWriteError = func(err error) bool {
+				var apiErr *gh.APIError
+				if errors.As(err, &apiErr) && apiErr.Status == http.StatusForbidden {
+					return false
+				}
+				return permanentPublishEffectError(err)
+			}
+		}
 		effectsCtx := ctx
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			var cancel context.CancelFunc
@@ -1015,9 +1026,9 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 			})
 		}
 		if !labelsSynced {
-			labelsSynced = syncReviewLabels(effectsCtx, client, d.Config.Labels, draft, record.Verdict, warn)
+			labelsSynced = syncReviewLabels(effectsCtx, client, d.Config.Labels, draft, record.Verdict, permanentWriteError, warn)
 		}
-		effectsErr := finishResolutionReplies(effectsCtx, client, draft, record.PublishID, resolutionCommentIDs, func() error { return saveEffects(false) }, warn)
+		effectsErr := finishResolutionReplies(effectsCtx, client, draft, record.PublishID, resolutionCommentIDs, func() error { return saveEffects(false) }, permanentWriteError, warn)
 		if effectsErr == nil {
 			complete := commentsErr == nil && labelsSynced && len(resolutionCommentIDs) == 0
 			effectsErr = saveEffects(complete)
@@ -1037,7 +1048,7 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 	return result, nil
 }
 
-func finishResolutionReplies(ctx context.Context, client *gh.Client, draft store.Draft, publishID string, pending map[string]int64, save func() error, warn func(string, ...any)) error {
+func finishResolutionReplies(ctx context.Context, client *gh.Client, draft store.Draft, publishID string, pending map[string]int64, save func() error, permanentWriteError func(error) bool, warn func(string, ...any)) error {
 	if len(pending) == 0 {
 		return nil
 	}
@@ -1082,7 +1093,7 @@ func finishResolutionReplies(ctx context.Context, client *gh.Client, draft store
 			}
 			if err != nil {
 				warn("could not reply to finding %s: %v", recheck.ID, err)
-				if !permanentPublishEffectError(err) {
+				if !permanentWriteError(err) {
 					continue
 				}
 			}
