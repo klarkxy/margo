@@ -48,11 +48,14 @@ export PATH="$gobin:$PATH"
 margo --help
 ```
 
-Windows 上，Go 安装程序已把 `%USERPROFILE%\go\bin` 加入用户 `Path`。若改过 `GOBIN` 或 `GOPATH`，在 PowerShell 中添加该目录，然后打开新终端：
+Windows 上，Go 安装程序已把 `%USERPROFILE%\go\bin` 加入用户 `Path`。若改过 `GOBIN` 或 `GOPATH`，在 PowerShell 中把该目录加入用户 `Path` 和当前会话：
 
 ```powershell
 $gobin = go env GOBIN; if (-not $gobin) { $gobin = (go env GOPATH).Split(';')[0] + '\bin' }
-[Environment]::SetEnvironmentVariable('Path', [Environment]::GetEnvironmentVariable('Path', 'User') + ";$gobin", 'User')
+$userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+[Environment]::SetEnvironmentVariable('Path', ((@($userPath, $gobin) | Where-Object { $_ }) -join ';'), 'User')
+$env:Path += ";$gobin"
+margo --help
 ```
 
 ### 3. 配置 provider 与模型
@@ -63,7 +66,7 @@ $gobin = go env GOBIN; if (-not $gobin) { $gobin = (go env GOPATH).Split(';')[0]
 | --- | --- |
 | Linux | `~/.config/margo/config.json`（或 `$XDG_CONFIG_HOME/margo/config.json`） |
 | macOS | `~/Library/Application Support/margo/config.json` |
-| Windows | `%AppData%\margo\config.json` |
+| Windows | `%AppData%\margo\config.json`（PowerShell：`$env:APPDATA\margo\config.json`） |
 
 写明 provider 名称、协议、HTTPS 基础地址，以及保存密钥的环境变量名。`model` 写成 `<provider 名称>/<模型 id>`：
 
@@ -81,10 +84,17 @@ $gobin = go env GOBIN; if (-not $gobin) { $gobin = (go env GOPATH).Split(';')[0]
 }
 ```
 
-Margo 不会保存密钥。在运行 Margo 的 shell 中导出密钥，然后探测模型：
+Margo 不会保存密钥。在运行 Margo 的 shell 中设置密钥，然后探测模型：
 
 ```sh
 export DEEPSEEK_API_KEY=...
+margo doctor
+```
+
+Windows PowerShell：
+
+```powershell
+$env:DEEPSEEK_API_KEY = "..."
 margo doctor
 ```
 
@@ -120,6 +130,8 @@ go install github.com/klarkxy/margo/cmd/margo-tray@e08ea908680dafe6fe9f9d5d22366
 ```
 
 在源码 checkout 中，`go build ./cmd/margo-tray`（Windows：`go build -ldflags -H=windowsgui -o margo-tray.exe ./cmd/margo-tray`）构建的是同一个程序。运行 `margo-tray` 启动。Linux 需要 GTK 3（Debian/Ubuntu 上为 `libgtk-3-0`）和图形会话；托盘图标还需要 `libayatana-appindicator3-1`，缺少时只显示窗口。
+
+托盘的后台服务与 `margo serve` 一样会监视 GitHub，因此除模型密钥外还需要 **GitHub 认证**（见[配置](#配置)），否则会显示服务启动失败。从启动器、桌面快捷方式或双击启动的程序看不到终端中导出的变量：请在该终端中启动 `margo-tray`，或用 `gh auth login` 登录，或把 `DEEPSEEK_API_KEY`（以及使用时的 `GH_TOKEN`）设为用户环境变量。
 
 ### 升级与回退
 
