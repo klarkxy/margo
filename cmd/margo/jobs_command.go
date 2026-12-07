@@ -103,7 +103,7 @@ func printJobDetail(job store.Job, now time.Time) {
 	fmt.Printf("ID: %d\nKind: %s\nPR: %s#%d\nHead: %s\nStatus: %s\nStage: %s\nStage changed: %s\nAttempts: %d\nCancel requested: %v\nPID: %d\nModel: %s\nModel source: %s\nDraft: %s\nLog dir: %s\nError: %s\nCreated: %s\n",
 		job.ID, job.Kind, job.Repo, job.Number, emptyDash(job.HeadSHA), emptyDash(job.Status), emptyDash(job.Stage), jobStageTime(job.StageChangedAt), job.Attempts, job.CancelRequested, job.PID, emptyDash(job.Model), emptyDash(job.ModelSource), emptyDash(job.DraftID), emptyDash(job.LogDir), emptyDash(job.Error), job.CreatedAt.Format("2006-01-02 15:04"))
 	if notBefore := job.QueuedNotBefore(); notBefore != nil {
-		fmt.Printf("Not before: %s\n", notBefore.Format("2006-01-02 15:04"))
+		fmt.Printf("Not before: %s\n", notBefore.Local().Format(time.DateTime))
 	}
 	if job.StartedAt != nil {
 		fmt.Printf("Started: %s\n", job.StartedAt.Format("2006-01-02 15:04"))
