@@ -871,9 +871,7 @@ func TestRecheckRebuttedRequiresReplyAndVerifiedEvidence(t *testing.T) {
 			{"id":"verified","status":"rebutted","note":"The caller already checks the precondition.","evidence":{"path":"./caller.go","line":12.0}},
 			{"id":"unsupported","status":"open","note":"A second caller skips the guard at entry.go:42."},
 			{"id":"no-reply","status":"rebutted","note":"Guarded.","evidence":{"path":"caller.go","line":12}},
-			{"id":"no-note","status":"rebutted","note":" ","evidence":{"path":"caller.go","line":12}},
 			{"id":"blank-reply","status":"rebutted","note":"Guarded.","evidence":{"path":"caller.go","line":12}},
-			{"id":"no-evidence","status":"rebutted","note":"Acknowledged as intentional."},
 			{"id":"unread-line","status":"rebutted","note":"Guarded.","evidence":{"path":"caller.go","line":13}},
 			{"id":"failed-read","status":"rebutted","note":"Guarded.","evidence":{"path":"missing.go","line":12}}
 		]}`)
@@ -888,6 +886,8 @@ func TestRecheckRebuttedRequiresReplyAndVerifiedEvidence(t *testing.T) {
 	streamer := &sequenceStreamer{responses: [][]llm.Event{
 		read("ok", `{"path":"./caller.go","start_line":12,"end_line":12}`),
 		read("fail", `{"path":"missing.go","start_line":12,"end_line":12}`),
+		terminalEvents("submit_rechecks", `{"rechecks":[{"id":"no-note","status":"rebutted","note":" ","evidence":{"path":"caller.go","line":12}}]}`),
+		terminalEvents("submit_rechecks", `{"rechecks":[{"id":"no-evidence","status":"rebutted","note":"Acknowledged as intentional."}]}`),
 		final,
 	}}
 	result, err := Run(context.Background(), Options{Input: input, Client: streamer, Model: "fake", Plan: "groups"})
@@ -900,6 +900,9 @@ func TestRecheckRebuttedRequiresReplyAndVerifiedEvidence(t *testing.T) {
 	}
 	if len(result.Rechecks) != len(want) || len(result.Failures) != 0 {
 		t.Fatalf("rechecks %#v, failures %#v", result.Rechecks, result.Failures)
+	}
+	if len(result.Agents) != 1 || result.Agents[0].Stats.FormatRetries != 2 {
+		t.Fatalf("expected retries for missing note and missing evidence: %#v", result.Agents)
 	}
 	for i, status := range want {
 		got := result.Rechecks[i]

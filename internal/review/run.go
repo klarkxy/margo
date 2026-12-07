@@ -358,14 +358,14 @@ type recheckResponse struct {
 	Evidence rebuttalEvidence `json:"evidence"`
 }
 
-func decodeRechecks(raw json.RawMessage) []recheckResponse {
+func decodeRechecks(raw json.RawMessage) ([]recheckResponse, error) {
 	var payload struct {
 		Rechecks []recheckResponse `json:"rechecks"`
 	}
 	if err := json.Unmarshal(raw, &payload); err != nil {
-		return nil
+		return nil, err
 	}
-	return payload.Rechecks
+	return payload.Rechecks, nil
 }
 
 func effectivePool(opts Options) *WorkerPool {
@@ -419,7 +419,7 @@ func runRecheck(ctx context.Context, opts Options, common CommonPrompts, toolset
 	}
 	defer release()
 	toolset, fileReader := trackRecheckReads(toolset)
-	cfg := agent.RunConfig{Model: opts.Model, Effort: opts.Effort, SessionID: reviewSessionID(common), System: common.System, Tools: toolset, Finish: jsonFinish(rechecksSchema(), logger), MaxTurns: 60, ContextWindow: opts.ContextWindow, IdleTimeout: opts.IdleTimeout, Logger: logger, History: history}
+	cfg := agent.RunConfig{Model: opts.Model, Effort: opts.Effort, SessionID: reviewSessionID(common), System: common.System, Tools: toolset, Finish: rechecksFinish(logger), MaxTurns: 60, ContextWindow: opts.ContextWindow, IdleTimeout: opts.IdleTimeout, Logger: logger, History: history}
 	initial := initialParts(common, RecheckTask(prior, opts.Language))
 	if history != nil {
 		initial = []llm.Part{{Kind: llm.PartText, Text: RecheckTask(prior, opts.Language)}}
@@ -432,7 +432,12 @@ func runRecheck(ctx context.Context, opts Options, common CommonPrompts, toolset
 		return out
 	}
 	byID := map[string]recheckResponse{}
-	for _, raw := range decodeRechecks(res.Raw) {
+	rechecks, err := decodeRechecks(res.Raw)
+	if err != nil {
+		finish(err)
+		return out
+	}
+	for _, raw := range rechecks {
 		byID[raw.ID] = raw
 	}
 	for _, item := range prior {
@@ -534,6 +539,29 @@ func jsonFinish(schema json.RawMessage, logger agent.Logger) func(string) (json.
 		}
 		if err != nil {
 			return raw, err
+		}
+		return raw, nil
+	}
+}
+
+func rechecksFinish(logger agent.Logger) func(string) (json.RawMessage, error) {
+	base := jsonFinish(rechecksSchema(), logger)
+	return func(text string) (json.RawMessage, error) {
+		raw, err := base(text)
+		if err != nil {
+			return raw, err
+		}
+		rechecks, err := decodeRechecks(raw)
+		if err != nil {
+			return raw, err
+		}
+		for _, item := range rechecks {
+			if item.Status != finding.RecheckRebutted {
+				continue
+			}
+			if strings.TrimSpace(item.Note) == "" || item.Evidence.normalizedPath() == "" || !item.Evidence.validLine() {
+				return raw, fmt.Errorf("rebutted recheck %q requires a non-empty note and evidence with a repository-relative path and a valid line number", item.ID)
+			}
 		}
 		return raw, nil
 	}

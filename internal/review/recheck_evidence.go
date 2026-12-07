@@ -64,11 +64,27 @@ func (r *recheckFileReader) Call(ctx context.Context, raw json.RawMessage) (stri
 	return output, nil
 }
 
-func (e rebuttalEvidence) readPath(reads []recheckRead) string {
-	if e.Path == "" || strings.ContainsAny(e.Path, "\r\n") || e.Line < 1 || float64(int(e.Line)) != e.Line {
+func (e rebuttalEvidence) normalizedPath() string {
+	if strings.TrimSpace(e.Path) == "" || strings.ContainsAny(e.Path, "\r\n\x00") {
 		return ""
 	}
 	normalized := path.Clean(strings.ReplaceAll(e.Path, "\\", "/"))
+	if normalized == "." || normalized == ".." || strings.HasPrefix(normalized, "../") ||
+		path.IsAbs(normalized) || (len(normalized) > 1 && normalized[1] == ':') {
+		return ""
+	}
+	return normalized
+}
+
+func (e rebuttalEvidence) validLine() bool {
+	return e.Line >= 1 && float64(int(e.Line)) == e.Line
+}
+
+func (e rebuttalEvidence) readPath(reads []recheckRead) string {
+	normalized := e.normalizedPath()
+	if normalized == "" || !e.validLine() {
+		return ""
+	}
 	line := int(e.Line)
 	for _, read := range reads {
 		if read.path == normalized && read.first <= line && line <= read.last && read.containsLine(line) {
