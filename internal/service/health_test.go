@@ -157,18 +157,23 @@ func TestPollHealthPartialFailuresAndCloseFailure(t *testing.T) {
 
 func TestPollHealthRateLimits(t *testing.T) {
 	for _, tc := range []struct {
-		name                         string
-		repos, failed, skipped       int
-		remaining                    string
-		resetHeader, retryAfter      bool
-		rejectFirst, quotaOnResponse bool
+		name                   string
+		repos, failed, skipped int
+		remaining, repoQuota   string
+		wantReset, retryAfter  bool
+		rejectStatus           int
+		rejectMessage          string
 	}{
-		{name: "single core gate", repos: 1, remaining: "9", resetHeader: true, skipped: 1},
-		{name: "single typed without reset", repos: 1, rejectFirst: true, failed: 1},
-		{name: "single typed with retry-after", repos: 1, retryAfter: true, rejectFirst: true, failed: 1},
-		{name: "multi initial core gate at ten", repos: 3, remaining: "10", resetHeader: true, skipped: 3},
-		{name: "multi gate after first repo", repos: 3, remaining: "11", resetHeader: true, quotaOnResponse: true, skipped: 2},
-		{name: "multi typed without reset", repos: 3, rejectFirst: true, failed: 1},
+		{name: "single core gate", repos: 1, remaining: "9", wantReset: true, skipped: 1},
+		{name: "single typed without reset", repos: 1, rejectStatus: http.StatusTooManyRequests, failed: 1},
+		{name: "single typed with retry-after", repos: 1, retryAfter: true, rejectStatus: http.StatusTooManyRequests, failed: 1},
+		{name: "multi initial core gate at ten", repos: 3, remaining: "10", wantReset: true, skipped: 3},
+		{name: "multi gate after first repo", repos: 3, remaining: "11", wantReset: true, repoQuota: "9", skipped: 2},
+		{name: "multi typed without reset", repos: 3, rejectStatus: http.StatusTooManyRequests, failed: 1},
+		{name: "secondary forbidden with unrelated core reset", repos: 1, repoQuota: "42", rejectStatus: http.StatusForbidden, rejectMessage: "You have exceeded a secondary rate limit", failed: 1},
+		{name: "secondary too many requests with unrelated core reset", repos: 3, repoQuota: "42", rejectStatus: http.StatusTooManyRequests, failed: 1},
+		{name: "primary forbidden with core reset", repos: 1, repoQuota: "0", rejectStatus: http.StatusForbidden, wantReset: true, failed: 1},
+		{name: "secondary forbidden with retry-after", repos: 1, repoQuota: "42", rejectStatus: http.StatusForbidden, retryAfter: true, failed: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFixture(t, "mine")
@@ -186,15 +191,16 @@ func TestPollHealthRateLimits(t *testing.T) {
 				}
 				requests.Add(1)
 				if throttled.Load() && r.URL.Path == "/repos/o/r0/pulls" {
-					if tc.quotaOnResponse {
-						w.Header().Set("X-RateLimit-Remaining", "9")
+					if tc.repoQuota != "" {
+						w.Header().Set("X-RateLimit-Remaining", tc.repoQuota)
 						w.Header().Set("X-RateLimit-Reset", fmt.Sprint(reset.Unix()))
 					}
-					if tc.rejectFirst {
+					if tc.rejectStatus != 0 {
 						if tc.retryAfter {
 							w.Header().Set("Retry-After", "60")
 						}
-						w.WriteHeader(http.StatusTooManyRequests)
+						w.WriteHeader(tc.rejectStatus)
+						fmt.Fprintf(w, `{"message":%q}`, tc.rejectMessage)
 						return
 					}
 				}
@@ -223,7 +229,7 @@ func TestPollHealthRateLimits(t *testing.T) {
 				t.Fatalf("repo requests = %d, want %d", n, tc.repos-tc.skipped)
 			}
 			switch {
-			case tc.resetHeader:
+			case tc.wantReset:
 				if got.RateLimitResetAt == nil || !got.RateLimitResetAt.Equal(reset) {
 					t.Fatalf("reset = %v, want %v", got.RateLimitResetAt, reset)
 				}
