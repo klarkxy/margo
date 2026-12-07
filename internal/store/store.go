@@ -325,7 +325,8 @@ func normalizeLegacyDeepSeekProviders(providers []ProviderConfig) []ProviderConf
 			continue
 		}
 		u, err := providerurl.Validate(provider.BaseURL)
-		if err != nil || u.Scheme != "https" || !strings.EqualFold(u.Host, "api.deepseek.com") ||
+		if err != nil || u.Scheme != "https" || !strings.EqualFold(u.Hostname(), "api.deepseek.com") ||
+			(u.Port() != "" && u.Port() != "443") ||
 			strings.TrimRight(u.EscapedPath(), "/") != "/v1" || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
 			continue
 		}

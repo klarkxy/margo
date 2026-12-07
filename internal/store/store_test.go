@@ -123,7 +123,7 @@ func TestConfigRejectsUnsupportedProviderProtocol(t *testing.T) {
 	dir := t.TempDir()
 	t.Cleanup(SetConfigDirForTest(dir))
 	cfg := DefaultConfig()
-	cfg.Providers = []ProviderConfig{{Name: "deepseek", Protocol: "openai-completions", BaseURL: "https://gateway.example/v1"}}
+	cfg.Providers = []ProviderConfig{{Name: "deepseek", Protocol: "openai-completions", BaseURL: "https://api.deepseek.com:8443/v1"}}
 	if err := SaveConfig(cfg); !errors.Is(err, ErrInvalidConfig) || !strings.Contains(err.Error(), `provider "deepseek": unsupported protocol "openai-completions"`) {
 		t.Fatalf("saving unsupported protocol: %v", err)
 	}
@@ -136,7 +136,7 @@ func TestConfigRejectsUnsupportedProviderProtocol(t *testing.T) {
 func TestLoadConfigMigratesLegacyDeepSeekTemplate(t *testing.T) {
 	dir := t.TempDir()
 	t.Cleanup(SetConfigDirForTest(dir))
-	data := []byte(`{"providers":[{"name":"DeepSeek-custom","protocol":"openai-completions","base_url":"https://api.deepseek.com/v1/","api_key_env":"DEEPSEEK_API_KEY"}]}`)
+	data := []byte(`{"providers":[{"name":"DeepSeek-custom","protocol":"openai-completions","base_url":"https://api.deepseek.com:443/v1/","api_key_env":"DEEPSEEK_API_KEY"}]}`)
 	if err := os.WriteFile(filepath.Join(dir, "config.json"), data, 0o600); err != nil {
 		t.Fatal(err)
 	}
