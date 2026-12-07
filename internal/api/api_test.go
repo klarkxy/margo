@@ -470,7 +470,9 @@ func TestStatusLanguageAndDraftDropPreview(t *testing.T) {
 
 func TestDraftsCacheIsolatesPostedRechecks(t *testing.T) {
 	f := newAPIFixture(t)
-	draft := store.Draft{ID: "posted-recheck", Owner: "o", Repo: "r", Number: 7}
+	draft := store.Draft{ID: "posted-recheck", Owner: "o", Repo: "r", Number: 7,
+		RetryDrops: []string{"f1"},
+		Findings:   []finding.Finding{{ID: "f1", Kind: finding.KindBug, Severity: finding.SeverityHigh}}}
 	if err := f.db.SaveDraft(&draft); err != nil {
 		t.Fatal(err)
 	}
@@ -489,15 +491,14 @@ func TestDraftsCacheIsolatesPostedRechecks(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(drafts) != 1 || drafts[0].Posted == nil || client.draftsETag == "" {
+		if len(drafts) != 1 || drafts[0].PostedReviewID == 0 && drafts[0].Status != store.DraftPosted || client.draftsETag == "" {
 			t.Fatalf("unexpected cache state: drafts=%#v etag=%q", drafts, client.draftsETag)
 		}
-		posted := drafts[0].Posted
-		if len(posted.Rechecks) != 1 || posted.Rechecks[0].Note != "still open" || posted.RecheckCommentIDs["old"] != 42 {
-			t.Fatalf("posted snapshot changed through a previous result: %#v", posted)
+		if drafts[0].FindingCounts["high"] != 1 || len(drafts[0].RetryDrops) != 1 || drafts[0].RetryDrops[0] != "f1" {
+			t.Fatalf("summary snapshot changed through a previous result: %#v", drafts[0])
 		}
-		posted.Rechecks[0].Note = "edited"
-		posted.RecheckCommentIDs["old"] = 99
+		drafts[0].FindingCounts["high"] = 99
+		drafts[0].RetryDrops[0] = "edited"
 	}
 }
 
@@ -663,24 +664,26 @@ func TestDrafts304CacheDoesNotSharePublishIntent(t *testing.T) {
 			return
 		}
 		w.Header().Set("ETag", `"drafts"`)
-		writeJSON(w, http.StatusOK, map[string]any{"drafts": []store.Draft{{
-			PublishIntent: &store.PublishIntent{ID: "intent", Dropped: []string{"f1"}, ResolutionCommentIDs: map[string]int64{"f2": 42}},
+		writeJSON(w, http.StatusOK, map[string]any{"drafts": []store.DraftSummary{{
+			PublishIntentID:  "intent",
+			HasPublishIntent: true,
+			RetryDrops:       []string{"f1"},
+			FindingCounts:    map[string]int{"high": 1},
 		}}})
 	}))
 	defer server.Close()
 	client := &Client{base: server.URL, http: server.Client()}
 	for i := range 3 {
 		drafts, err := client.Drafts(context.Background())
-		if err != nil || len(drafts) != 1 || drafts[0].PublishIntent == nil {
+		if err != nil || len(drafts) != 1 || !drafts[0].HasPublishIntent {
 			t.Fatalf("drafts request %d: %#v, %v", i, drafts, err)
 		}
-		intent := drafts[0].PublishIntent
-		if intent.ID != "intent" || intent.Dropped[0] != "f1" || intent.ResolutionCommentIDs["f2"] != 42 {
-			t.Fatalf("cache leaked a mutation: %#v", intent)
+		if drafts[0].PublishIntentID != "intent" || drafts[0].RetryDrops[0] != "f1" || drafts[0].FindingCounts["high"] != 1 {
+			t.Fatalf("cache leaked a mutation: %#v", drafts[0])
 		}
-		intent.ID = "changed"
-		intent.Dropped[0] = "changed"
-		intent.ResolutionCommentIDs["f2"] = 99
+		drafts[0].PublishIntentID = "changed"
+		drafts[0].RetryDrops[0] = "changed"
+		drafts[0].FindingCounts["high"] = 99
 	}
 	if !notModified.Load() {
 		t.Fatal("expected cached response")
@@ -708,7 +711,7 @@ func TestDraftPostingLeaseSurvivesAPIAndExpiresInCache(t *testing.T) {
 	checkList := func(posting bool) {
 		t.Helper()
 		drafts, err := client.Drafts(ctx)
-		if err != nil || len(drafts) != 1 || drafts[0].Posting != posting || drafts[0].PublishIntent == nil {
+		if err != nil || len(drafts) != 1 || drafts[0].Posting != posting || !drafts[0].HasPublishIntent {
 			t.Fatalf("drafts with posting=%v: %#v, %v", posting, drafts, err)
 		}
 	}

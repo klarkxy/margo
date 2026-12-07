@@ -1144,7 +1144,7 @@ func (c *Client) DraftsPaged(ctx context.Context, limit int, before string) ([]s
 	}
 	if notModified {
 		c.cacheMu.Lock()
-		snap := append([]store.DraftSummary(nil), c.draftsSnap...)
+		snap := cloneDraftSummaries(c.draftsSnap)
 		c.cacheMu.Unlock()
 		return snap, nil
 	}
@@ -1157,10 +1157,28 @@ func (c *Client) DraftsPaged(ctx context.Context, limit int, before string) ([]s
 	if etag != "" {
 		c.cacheMu.Lock()
 		c.draftsETag = etag
-		c.draftsSnap = append([]store.DraftSummary(nil), out.Drafts...)
+		c.draftsSnap = cloneDraftSummaries(out.Drafts)
 		c.cacheMu.Unlock()
 	}
 	return out.Drafts, nil
+}
+
+func cloneDraftSummaries(in []store.DraftSummary) []store.DraftSummary {
+	out := make([]store.DraftSummary, len(in))
+	for i, sum := range in {
+		out[i] = sum
+		if sum.RetryDrops != nil {
+			out[i].RetryDrops = append([]string(nil), sum.RetryDrops...)
+		}
+		if sum.FindingCounts != nil {
+			counts := make(map[string]int, len(sum.FindingCounts))
+			for k, v := range sum.FindingCounts {
+				counts[k] = v
+			}
+			out[i].FindingCounts = counts
+		}
+	}
+	return out
 }
 
 func (c *Client) Draft(ctx context.Context, id string) (store.Draft, string, error) {
