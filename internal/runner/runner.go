@@ -37,6 +37,9 @@ type Deps struct {
 	SkipDraft bool
 
 	CanWriteReview func(owner, repo string) error
+	// WriteReviewAvailable reports confirmed write access; a locked pull
+	// request can only be reviewed when access is confirmed.
+	WriteReviewAvailable func(owner, repo string) bool
 }
 
 type PRRequest struct {
@@ -175,6 +178,15 @@ func ReviewPR(ctx context.Context, d Deps, req PRRequest) (PRResult, error) {
 	}
 	if pr.State != "open" {
 		return out, refusedErrorf("PR %s/%s#%d is %s; only open PRs can be reviewed", req.Owner, req.Repo, req.Number, pr.State)
+	}
+	if pr.Locked {
+		writable := false
+		if d.CanWriteReview != nil {
+			writable = d.CanWriteReview(req.Owner, req.Repo) == nil
+		}
+		if !writable {
+			fmt.Fprintf(writerOrDiscard(d.Stderr), "warning: conversation locked; the review account is not a collaborator; posting this review will be refused\n")
+		}
 	}
 	repoEntry := FindRepoEntryByName(d.Config, req.Owner, req.Repo)
 	person := store.FindPerson(d.Config, pr.Author)
@@ -672,6 +684,9 @@ func Post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 	if !strings.EqualFold(pr.HeadSHA, draft.HeadSHA) {
 		_ = d.DB.MarkDraftStale(draftID)
 		return PostResult{}, refusedErrorf("draft is stale; run margo pr again")
+	}
+	if pr.Locked && (d.WriteReviewAvailable == nil || !d.WriteReviewAvailable(draft.Owner, draft.Repo)) {
+		return PostResult{}, refusedErrorf("conversation locked; the review account is not a collaborator")
 	}
 	if d.SkipDraft && pr.Draft {
 		return PostResult{}, ErrDraftPR

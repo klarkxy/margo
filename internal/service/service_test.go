@@ -28,6 +28,7 @@ type fixture struct {
 	clock         atomic.Pointer[time.Time]
 	pulls         atomic.Value
 	prResponse    atomic.Value
+	graphql       atomic.Value
 	count         atomic.Int32
 	reviewPosts   atomic.Int32
 	reviewRequest atomic.Value
@@ -60,6 +61,12 @@ func newFixture(t *testing.T, who string) *fixture {
 		f.count.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
+		case "/graphql":
+			if response := f.graphql.Load(); response != nil {
+				fmt.Fprint(w, response.(string))
+			} else {
+				http.NotFound(w, r)
+			}
 		case "/user":
 			fmt.Fprint(w, `{"login":"me"}`)
 		case "/repos/o/r/pulls":
