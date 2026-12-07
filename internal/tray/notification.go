@@ -118,6 +118,12 @@ func (m *Model) notificationObject(c *ui.Context, target *notificationDetail) {
 			if draft.Posted != nil && strings.HasPrefix(draft.Posted.HTMLURL, "https://") {
 				ui.Link(c, m.Text("notificationPostedReview"), draft.Posted.HTMLURL).TextColor(dohnaCyan)
 			}
+			if len(draft.Findings) > 0 {
+				dohnaSectionHeader(c, fmt.Sprintf("#%d", draft.Number), m.Text("findings"), false)
+				for _, f := range draft.Findings {
+					m.findingCard(c, draft.ID, f, true, false)
+				}
+			}
 			ui.Text(c, target.preview).FontSize(12.5).LineHeight(1.45).TextColor(pal.Text)
 		}
 	})

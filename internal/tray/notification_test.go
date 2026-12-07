@@ -8,6 +8,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -134,5 +135,29 @@ func TestNotificationFallbackKeepsExactPR(t *testing.T) {
 		if repo, number := m.Selection(); repo != "o/r" || number != 7 {
 			t.Fatalf("fallback selected unrelated PR %s#%d", repo, number)
 		}
+	}
+}
+
+func TestNotificationDraftShowsUnpublishedFindingDetails(t *testing.T) {
+	m := NewModel(&fakeClient{})
+	d := draft("older")
+	d.Status = store.DraftPosted
+	d.Posted = &store.PostRecord{Dropped: []string{"b"}}
+	d.Findings = []finding.Finding{
+		{ID: "b", Kind: finding.KindBug, Title: "Dropped bug", Scenario: "Dropped bug scenario"},
+		{ID: "i", Kind: finding.KindInvestigate, Title: "Investigation", Evidence: []finding.Ref{{Note: "Investigation evidence"}}},
+	}
+	m.SetExpanded("b", true)
+	m.SetExpanded("i", true)
+	tt := ui.NewTester(func(c *ui.Context) {
+		m.notificationObject(c, &notificationDetail{repo: "o/r", number: 7, draft: &d, preview: "Not posted:\n- b: dropped\n- i: investigate"})
+	}, 1180, 760)
+	for _, detail := range []string{"Dropped bug scenario", "Investigation evidence"} {
+		if _, ok := tt.Find(detail); !ok {
+			t.Errorf("focused draft is missing %q", detail)
+		}
+	}
+	if _, ok := tt.AccessByRole(ui.RoleButton, m.Text("keepBtn")); ok {
+		t.Error("focused draft exposes a keep action")
 	}
 }

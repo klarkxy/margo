@@ -1314,7 +1314,7 @@ func (m *Model) draftView(c *ui.Context, item PRItem) {
 		for _, f := range draft.Findings {
 			f := f
 			kept := isPostableKind(f.Kind) && !droppedSet[f.ID]
-			m.findingCard(c, draft.ID, f, kept)
+			m.findingCard(c, draft.ID, f, kept, true)
 		}
 
 		m.rechecksAndButtons(c, item)
@@ -1332,7 +1332,7 @@ func findingKindColors(kind finding.Kind) (bg, fg, bar ui.Color) {
 	}
 }
 
-func (m *Model) findingCard(c *ui.Context, draftID string, f finding.Finding, kept bool) {
+func (m *Model) findingCard(c *ui.Context, draftID string, f finding.Finding, kept, canManage bool) {
 	pal := dohnaPal(c)
 	kBg, kFg, barCol := findingKindColors(f.Kind)
 	cardBg := pal.Surface
@@ -1361,6 +1361,9 @@ func (m *Model) findingCard(c *ui.Context, draftID string, f finding.Finding, ke
 					dohnaCodePill(c, fmt.Sprintf("%s:%d-%d", f.Path, f.StartLine, f.EndLine))
 				}
 				ui.Spacer(c)
+				if !canManage {
+					return
+				}
 				if isPostableKind(f.Kind) {
 					keepLbl := m.Text("keepBtn")
 					keepVar := variantPrimary
