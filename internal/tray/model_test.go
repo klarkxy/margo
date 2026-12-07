@@ -2147,6 +2147,18 @@ func TestProviderTemplatesAreValid(t *testing.T) {
 	}
 }
 
+func TestGrokScenariosPreserveExplicitAutoProvider(t *testing.T) {
+	form := configForm{Providers: []store.ProviderConfig{{Name: "first"}, {Name: "auto"}}}
+	providers := []llm.Provider{{Name: "first"}, {Name: "auto"}}
+	for _, scenario := range []string{"fast", "balanced"} {
+		form.applyScenario(scenario)
+		provider, modelID, err := llm.ResolveModel(form.Model, providers)
+		if err != nil || provider.Name != "auto" || modelID != "grok-4.7" {
+			t.Errorf("%s scenario resolves to %q, %q, %v", scenario, provider.Name, modelID, err)
+		}
+	}
+}
+
 func TestSaveConfigNoDeadlockAndSync(t *testing.T) {
 	cfgInit := store.DefaultConfig()
 	cfgInit.Watch.Owners = []string{"klarkxy"}

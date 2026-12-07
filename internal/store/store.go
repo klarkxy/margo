@@ -288,13 +288,22 @@ func loadConfigRevision(lastGood *Config) (Config, string, error) {
 	return cfg, revision, nil
 }
 
-func migrateLegacyGrokSelection(cfg *Config) {
-	const oldID = "auto/grok-4.7"
-	const newID = "//" + oldID
-	for _, provider := range cfg.Providers {
+const legacyGrokSelection = "auto/grok-4.7"
+
+func GrokPresetModel(providers []ProviderConfig) string {
+	for _, provider := range providers {
 		if provider.Name == "auto" {
-			return
+			return legacyGrokSelection
 		}
+	}
+	return "//" + legacyGrokSelection
+}
+
+func migrateLegacyGrokSelection(cfg *Config) {
+	const oldID = legacyGrokSelection
+	newID := GrokPresetModel(cfg.Providers)
+	if newID == oldID {
+		return
 	}
 	migrate := func(model *string) {
 		if *model == oldID {

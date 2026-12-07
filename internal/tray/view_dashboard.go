@@ -369,6 +369,7 @@ func (m *Model) reposPage(c *ui.Context) {
 			}
 
 			discovered := m.discoveredUnwatchedRepos(pulls)
+			grokModel := store.GrokPresetModel(m.cfgForm.Providers)
 
 			ui.Row(c).FillWidth().Gap(24).AlignItems(ui.Start).Wrap().IgnoreInput(!canSave).AccessDisabled(!canSave).Children(func() {
 				// Left Control Rail: 1-Click Discovered Repos + Scope & Role Chips
@@ -1251,6 +1252,7 @@ var providerTemplates = [...]store.ProviderConfig{
 
 func (m *Model) configSubModel(c *ui.Context) {
 	pal := dohnaPal(c)
+	grokModel := store.GrokPresetModel(m.cfgForm.Providers)
 
 	// 1. One-Click Scenario Preset Cards
 	presets := []struct {
