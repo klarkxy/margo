@@ -1043,6 +1043,9 @@ func (m *Model) detail(c *ui.Context, jobs []store.Job, allGroups, filtered []Re
 	var item PRItem
 	if target != nil {
 		item, _ = findPRItem(allGroups, target.repo, target.number)
+		if item.HTMLURL == "" {
+			item.HTMLURL = target.pullURL()
+		}
 	} else {
 		lookup := filtered
 		if m.WBMode() == 1 {
@@ -1077,7 +1080,7 @@ func (m *Model) detail(c *ui.Context, jobs []store.Job, allGroups, filtered []Re
 				}
 				if item.Repo == "" {
 					ui.Text(c, prRef(target.repo, target.number)).FontSize(16).Bold().TextColor(pal.Text)
-					ui.Link(c, m.Text("openGitHub"), fmt.Sprintf("https://github.com/%s/pull/%d", target.repo, target.number)).TextColor(dohnaCyan)
+					ui.Link(c, m.Text("openGitHub"), item.HTMLURL).TextColor(dohnaCyan)
 					return
 				}
 			}

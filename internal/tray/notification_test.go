@@ -161,3 +161,24 @@ func TestNotificationDraftShowsUnpublishedFindingDetails(t *testing.T) {
 		t.Error("focused draft exposes a keep action")
 	}
 }
+
+func TestNotificationJobPRShowsGitHubLinkWithoutPullRecord(t *testing.T) {
+	job := store.Job{ID: 1, Repo: "o/r", Number: 7, Status: store.JobStatusError}
+	m := NewModel(&fakeClient{jobs: []store.Job{job}})
+	if _, err := m.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	target := openTestNotification(t, m, EventJobError{Repo: "o/r", Number: 7, JobID: 1})
+	m.showNotificationPR(target)
+	groups := m.Groups()
+	item, found := findPRItem(groups, "o/r", 7)
+	if !found || item.HTMLURL != "" {
+		t.Fatalf("expected a job-only PR without a stored URL, got %+v", item)
+	}
+	tt := ui.NewTester(func(c *ui.Context) {
+		m.detail(c, []store.Job{job}, groups, groups)
+	}, 1180, 760)
+	if _, ok := tt.AccessByRole(ui.RoleLink, m.Text("openGitHub")+" ->"); !ok {
+		t.Error("job-only PR is missing its GitHub link")
+	}
+}

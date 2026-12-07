@@ -23,6 +23,10 @@ type notificationDetail struct {
 	job     *store.Job
 }
 
+func (n *notificationDetail) pullURL() string {
+	return fmt.Sprintf("https://github.com/%s/pull/%d", n.repo, n.number)
+}
+
 func (m *Model) OpenNotification(ctx context.Context, event Event) {
 	var repo, draftID string
 	var number int
