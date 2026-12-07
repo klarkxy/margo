@@ -321,6 +321,18 @@ func TestStatusTracksSchemaChangesAfterStartup(t *testing.T) {
 	checkStatus(newVersion)
 }
 
+func TestStatusWithoutHealthProviderOmitsHealth(t *testing.T) {
+	f := newAPIFixture(t)
+	response := f.request(t, http.MethodGet, "/api/status", "Bearer "+f.token, f.addr, "")
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(response.Body.Bytes(), &fields); err != nil {
+		t.Fatal(err)
+	}
+	if response.Code != http.StatusOK || fields["health"] != nil {
+		t.Fatalf("legacy status: code=%d, body=%s", response.Code, response.Body.String())
+	}
+}
+
 func TestStatusLanguageAndDraftDropPreview(t *testing.T) {
 	f := newAPIFixture(t)
 	f.language = "en"

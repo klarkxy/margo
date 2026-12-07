@@ -16,6 +16,11 @@ import (
 
 func serveStatusFixture(t *testing.T, version string, schema int) string {
 	t.Helper()
+	return serveStatusResponseFixture(t, fmt.Sprintf(`{"version":%q,"schema_version":%d}`, version, schema))
+}
+
+func serveStatusResponseFixture(t *testing.T, body string) string {
+	t.Helper()
 	cache := t.TempDir()
 	t.Cleanup(store.SetCacheDirForTest(cache))
 	state := filepath.Join(cache, "state")
@@ -28,7 +33,7 @@ func serveStatusFixture(t *testing.T, version string, schema int) string {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		fmt.Fprintf(w, `{"version":%q,"schema_version":%d}`, version, schema)
+		fmt.Fprint(w, body)
 	}))
 	t.Cleanup(server.Close)
 	data := fmt.Appendf(nil, `{"addr":%q,"token":"test-token"}`, strings.TrimPrefix(server.URL, "http://"))
@@ -36,6 +41,26 @@ func serveStatusFixture(t *testing.T, version string, schema int) string {
 		t.Fatal(err)
 	}
 	return state
+}
+
+func TestServeStatusDaemonHealth(t *testing.T) {
+	serveStatusResponseFixture(t, fmt.Sprintf(`{"version":"test","schema_version":%d,"health":{
+		"readiness":"recovery_failed","discovery_paused":true,"last_successful_poll_at":"2026-01-01T00:00:00Z",
+		"poll_summary":{"failed_owners":1,"failed_repos":2,"skipped_repos":3,"rate_limited":true,"rate_limit_reset_at":"2026-01-01T01:00:00Z"}
+	}}`, store.SchemaVersion))
+	var stdout, stderr bytes.Buffer
+	if code := runServeStatus(context.Background(), &stdout, &stderr); code != 0 {
+		t.Fatalf("serve status exit = %d: %s", code, stderr.String())
+	}
+	for _, want := range []string{
+		"Service readiness: job recovery failed", "Discovery: paused (queued jobs can still run)",
+		"Last successful poll: 2026-01-01T00:00:00Z",
+		"failed owners: 1, failed repos: 2, skipped repos: 3; GitHub rate limit (reset 2026-01-01T01:00:00Z)",
+	} {
+		if !strings.Contains(stdout.String(), want) {
+			t.Errorf("serve status output %q missing %q", stdout.String(), want)
+		}
+	}
 }
 
 func TestServeStatusReportsRunningBuildWithoutOpeningDatabase(t *testing.T) {

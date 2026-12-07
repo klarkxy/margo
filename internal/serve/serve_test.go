@@ -280,6 +280,109 @@ func TestRunPreflightsBeforeUpgradingV4Database(t *testing.T) {
 	}
 }
 
+type serveLogWriter func([]byte) (int, error)
+
+func (fn serveLogWriter) Write(p []byte) (int, error) { return fn(p) }
+
+func TestServeStatusReadinessDuringStartup(t *testing.T) {
+	for _, want := range []string{api.DaemonReady, api.DaemonRecoveryFailed} {
+		t.Run(want, func(t *testing.T) {
+			cache := t.TempDir()
+			t.Cleanup(store.SetCacheDirForTest(cache))
+			t.Cleanup(store.SetConfigDirForTest(t.TempDir()))
+			t.Setenv("GH_TOKEN", "test-token")
+
+			db, err := store.Open()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			if err := db.SetPaused(true); err != nil {
+				t.Fatal(err)
+			}
+			id, err := db.EnqueueJob(store.JobKindQueued, "o/r", 1, "head", `{"timeout":"not-a-duration"}`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, ok, err := db.ClaimNextJob(time.Now(), true); err != nil || !ok {
+				t.Fatalf("seed running job: ok=%t, err=%v", ok, err)
+			}
+			if want == api.DaemonRecoveryFailed {
+				path := filepath.Join(cache, "state", "margo.db")
+				u := url.URL{Scheme: "file", Path: "/" + strings.TrimPrefix(filepath.ToSlash(path), "/")}
+				raw, err := sql.Open("sqlite", u.String())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer raw.Close()
+				if _, err := raw.Exec(`CREATE TRIGGER refuse_recovery BEFORE UPDATE ON jobs
+					WHEN OLD.status = 'running' AND NEW.status = 'queued' BEGIN SELECT RAISE(FAIL, 'cannot recover'); END`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			listening, release, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+			logw := serveLogWriter(func(p []byte) (int, error) {
+				if bytes.Contains(p, []byte("Margo service listening")) {
+					close(listening)
+					select {
+					case <-release:
+					case <-ctx.Done():
+					}
+				}
+				return len(p), nil
+			})
+			go func() { done <- Run(ctx, logw) }()
+			defer func() {
+				cancel()
+				if err := <-done; err != nil {
+					t.Error(err)
+				}
+			}()
+			select {
+			case <-listening:
+			case <-ctx.Done():
+				t.Fatal("service did not start listening")
+			}
+			client, err := api.DiscoverContext(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			status, err := client.Status(ctx)
+			if err != nil || !status.Paused || status.Health == nil || status.Health.Readiness != api.DaemonStarting ||
+				!status.Health.DiscoveryPaused || status.Health.LastSuccessfulPollAt != nil || status.Health.PollSummary != nil {
+				t.Fatalf("starting status = %+v, health=%+v, err=%v", status, status.Health, err)
+			}
+			job, err := client.Job(ctx, id)
+			if err != nil || job.Status != store.JobStatusRunning {
+				t.Fatalf("pre-recovery job = %+v, err=%v", job, err)
+			}
+			close(release)
+			for {
+				status, err := client.Status(ctx)
+				if err != nil || status.Health == nil {
+					t.Fatalf("health unavailable after startup: %+v, err=%v", status, err)
+				}
+				if status.Health.Readiness == want {
+					job, err := client.Job(ctx, id)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if want == api.DaemonRecoveryFailed && job.Status == store.JobStatusRunning ||
+						want == api.DaemonReady && job.Status == store.JobStatusError {
+						break
+					}
+				}
+				select {
+				case <-ctx.Done():
+					t.Fatalf("startup or job did not settle: readiness=%q, want %q", status.Health.Readiness, want)
+				case <-time.After(10 * time.Millisecond):
+				}
+			}
+		})
+	}
+}
+
 func TestRuntimeConfigKeepsLastValidSnapshotAndStartupIdentity(t *testing.T) {
 	dir := t.TempDir()
 	t.Cleanup(store.SetConfigDirForTest(dir))

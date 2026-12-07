@@ -419,17 +419,14 @@ func (m *Model) tickerBar(c *ui.Context, status api.Status, jobs []store.Job, dr
 		}
 	}
 
+	statusKey, pulse := tickerServiceState(status, online, offlineLabel, running > 0, m.WindowVisible())
 	dotColor := dohnaLime
-	statusText := m.Text("online")
-	pulse := online && !status.Paused && running > 0 && m.WindowVisible()
-	if !online {
+	switch {
+	case !online || statusKey == "serviceRecoveryFailed":
 		dotColor = dohnaCoral
-		statusText = m.Text(offlineLabel)
-		pulse = false
-	} else if status.Paused {
+	case statusKey == "paused" || statusKey == "serviceStarting":
 		dotColor = dohnaYellow
-		statusText = m.Text("paused")
-	} else if running > 0 {
+	case running > 0:
 		dotColor = dohnaCyan
 	}
 
@@ -444,7 +441,7 @@ func (m *Model) tickerBar(c *ui.Context, status api.Status, jobs []store.Job, dr
 		Shrink(0).
 		Children(func() {
 			dohnaStatusDot(c, dotColor, pulse)
-			ui.Text(c, statusText).FontSize(11.5).Bold().TextColor(dotColor).NoWrap()
+			ui.Text(c, m.Text(statusKey)).FontSize(11.5).Bold().TextColor(dotColor).NoWrap()
 
 			dohnaStarIcon(c, 9, dohnaMagenta.Alpha(0.8))
 			m.tickerMetric(c, m.Text("running"), running, dohnaCyan)
@@ -479,6 +476,62 @@ func (m *Model) tickerBar(c *ui.Context, status api.Status, jobs []store.Job, dr
 					})
 			}
 		})
+	if online && status.Health != nil {
+		ui.Row(c).Background(pal.TickerBg).PaddingX(18).PaddingY(5).Gap(14).Wrap().Shrink(0).Children(func() {
+			for _, text := range m.discoveryHealthLabels(status.Health) {
+				ui.Text(c, text).FontSize(11.5)
+			}
+		})
+	}
+}
+
+func tickerServiceState(status api.Status, online bool, offlineLabel string, running, visible bool) (string, bool) {
+	if !online {
+		return offlineLabel, false
+	}
+	pulse := running && visible
+	if health := status.Health; health != nil {
+		switch health.Readiness {
+		case api.DaemonStarting:
+			return "serviceStarting", pulse
+		case api.DaemonRecoveryFailed:
+			return "serviceRecoveryFailed", pulse
+		}
+	} else if status.Paused {
+		return "paused", false
+	}
+	return "online", pulse
+}
+
+func (m *Model) discoveryHealthLabels(health *api.DaemonHealth) []string {
+	var labels []string
+	if health.DiscoveryPaused {
+		labels = append(labels, m.Text("discoveryPaused"))
+	}
+	lastSuccess := m.Text("pollNoSuccess")
+	if at := health.LastSuccessfulPollAt; at != nil {
+		lastSuccess = fmt.Sprintf(m.Text("pollLastSuccess"), at.Local().Format("2006-01-02 15:04:05"))
+	}
+	labels = append(labels, lastSuccess)
+	if summary := health.PollSummary; summary != nil {
+		switch summary.FailureKind {
+		case "settings":
+			labels = append(labels, m.Text("pollSettingsFailed"))
+		case "identity":
+			labels = append(labels, m.Text("pollIdentityFailed"))
+		}
+		if summary.FailedOwners != 0 || summary.FailedRepos != 0 || summary.SkippedRepos != 0 {
+			labels = append(labels, fmt.Sprintf(m.Text("pollAffected"), summary.FailedOwners, summary.FailedRepos, summary.SkippedRepos))
+		}
+		if summary.RateLimited {
+			rateLimit := m.Text("pollRateLimited")
+			if at := summary.RateLimitResetAt; at != nil {
+				rateLimit = fmt.Sprintf(m.Text("pollRateLimitReset"), at.Local().Format("2006-01-02 15:04:05"))
+			}
+			labels = append(labels, rateLimit)
+		}
+	}
+	return labels
 }
 
 func hideStartupProbeErrors(offlineLabel string) bool {

@@ -1402,6 +1402,48 @@ func TestServiceBuildLabelAndUpgradeWarning(t *testing.T) {
 	}
 }
 
+func TestDaemonHealthTicker(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		health *api.DaemonHealth
+		online bool
+		key    string
+		pulse  bool
+	}{
+		{"legacy pause", nil, true, "paused", false},
+		{"starting", &api.DaemonHealth{Readiness: api.DaemonStarting}, true, "serviceStarting", true},
+		{"recovery failed", &api.DaemonHealth{Readiness: api.DaemonRecoveryFailed}, true, "serviceRecoveryFailed", true},
+		{"discovery pause with running jobs", &api.DaemonHealth{Readiness: api.DaemonReady, DiscoveryPaused: true}, true, "online", true},
+		{"offline with old snapshot", &api.DaemonHealth{Readiness: api.DaemonStarting}, false, "offline", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status := api.Status{Paused: true, Health: tc.health}
+			if key, pulse := tickerServiceState(status, tc.online, "offline", true, true); key != tc.key || pulse != tc.pulse {
+				t.Fatalf("ticker = %q, pulse = %v; want %q, %v", key, pulse, tc.key, tc.pulse)
+			}
+		})
+	}
+	status := api.Status{Language: "en", Paused: true, Health: &api.DaemonHealth{DiscoveryPaused: true}}
+	f := &fakeClient{status: status, jobs: []store.Job{{ID: 1, Status: store.JobStatusRunning}}}
+	m := NewModel(f)
+	m.SetWindowVisible(true)
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.discoveryHealthLabels(status.Health); !reflect.DeepEqual(got, []string{"Discovery paused", "No successful poll yet"}) {
+		t.Fatalf("initial health labels = %v", got)
+	}
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.Local)
+	reset := now.Add(time.Hour)
+	status.Health.LastSuccessfulPollAt = &now
+	status.Health.PollSummary = &api.PollSummary{FailedOwners: 1, FailedRepos: 2, SkippedRepos: 3, RateLimited: true, RateLimitResetAt: &reset}
+	want := []string{"Discovery paused", "Last successful poll: 2026-01-01 00:00:00", "Failed owners: 1, failed repos: 2, skipped repos: 3", "GitHub API rate limited (reset 2026-01-01 01:00:00)"}
+	if got := m.discoveryHealthLabels(status.Health); !reflect.DeepEqual(got, want) {
+		t.Fatalf("degraded health labels = %v, want %v", got, want)
+	}
+	_ = ui.Render(m.View, 900, 600, 1)
+}
+
 func TestServiceVersionWarningDistinguishesLegacyAndUnreportedBuilds(t *testing.T) {
 	for _, tc := range []struct {
 		language string

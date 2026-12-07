@@ -106,6 +106,10 @@ func TestPollOnceConcurrentReposAnd304FastPath(t *testing.T) {
 	if got := notModified.Load(); got != 12 {
 		t.Fatalf("expected 12 HTTP 304 responses, got %d", got)
 	}
+	assertSuccessfulPoll(t, svc, now)
+	if got := svc.Health().PollSummary; got != nil {
+		t.Fatalf("HTTP 304 poll summary = %+v", got)
+	}
 	jobs, err := db.ListJobs(50)
 	if err != nil {
 		t.Fatalf("ListJobs: %v", err)
