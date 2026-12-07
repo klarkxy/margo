@@ -5,18 +5,159 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/runner"
+	"github.com/klarkxy/margo/internal/service"
 	"github.com/klarkxy/margo/internal/store"
 )
+
+func TestDaemonSmoke(t *testing.T) {
+	t.Cleanup(store.SetConfigDirForTest(t.TempDir()))
+	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
+	github := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/user" {
+			t.Errorf("unexpected GitHub request: %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		fmt.Fprint(w, `{"login":"smoke-bot"}`)
+	}))
+	t.Cleanup(github.Close)
+	newGitHub := func(context.Context, string) (*gh.Client, error) {
+		return &gh.Client{BaseURL: github.URL, Token: "fake", HTTP: github.Client()}, nil
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	start := func(review service.ReviewFunc) (*api.Client, func()) {
+		t.Helper()
+		daemonCtx, cancelDaemon := context.WithCancel(context.WithoutCancel(t.Context()))
+		done := make(chan struct{})
+		var runErr error
+		go func() {
+			defer close(done)
+			runErr = run(daemonCtx, io.Discard, newGitHub, review, time.Hour)
+		}()
+		var once sync.Once
+		stop := func() {
+			once.Do(func() {
+				cancelDaemon()
+				select {
+				case <-done:
+					if runErr != nil {
+						t.Fatalf("daemon shutdown: %v", runErr)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("daemon did not stop after cancellation")
+				}
+			})
+		}
+		t.Cleanup(stop)
+		for {
+			client, err := api.DiscoverContext(ctx)
+			if err == nil {
+				return client, stop
+			}
+			if !errors.Is(err, api.ErrNotRunning) {
+				t.Fatalf("discover daemon: %v", err)
+			}
+			select {
+			case <-done:
+				t.Fatalf("daemon exited before discovery: %v", runErr)
+			case <-ctx.Done():
+				t.Fatalf("wait for discovery: %v", ctx.Err())
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	}
+	writeDraft := func(_ context.Context, deps runner.Deps, req runner.PRRequest) (runner.PRResult, error) {
+		draft := store.Draft{Owner: req.Owner, Repo: req.Repo, Number: req.Number, Title: "Smoke test review"}
+		err := deps.DB.SaveDraft(&draft)
+		return runner.PRResult{Draft: draft}, err
+	}
+	started := make(chan struct{}, 1)
+	client, stop := start(func(ctx context.Context, deps runner.Deps, req runner.PRRequest) (runner.PRResult, error) {
+		if req.Number == 2 {
+			select {
+			case started <- struct{}{}:
+			case <-ctx.Done():
+			}
+			<-ctx.Done()
+			return runner.PRResult{}, ctx.Err()
+		}
+		return writeDraft(ctx, deps, req)
+	})
+	if err := run(ctx, io.Discard, newGitHub, writeDraft, time.Hour); !errors.Is(err, ErrAlreadyRunning) {
+		t.Fatalf("run second instance: %v, want %v", err, ErrAlreadyRunning)
+	}
+	enqueue := func(pr string) int64 {
+		t.Helper()
+		id, err := client.EnqueueJob(ctx, pr, "", "", "", "", false)
+		if err != nil {
+			t.Fatalf("enqueue %s: %v", pr, err)
+		}
+		return id
+	}
+	waitForDraft := func(client *api.Client, id int64, number int) string {
+		t.Helper()
+		for {
+			job, err := client.Job(ctx, id)
+			if err != nil {
+				t.Fatalf("read job %d: %v", id, err)
+			}
+			switch job.Status {
+			case store.JobStatusDone:
+				if job.DraftID == "" {
+					t.Fatalf("job %d finished without a draft", id)
+				}
+				draft, _, err := client.Draft(ctx, job.DraftID)
+				if err != nil || draft.ID != job.DraftID || draft.Owner != "o" || draft.Repo != "r" || draft.Number != number || draft.Status != store.DraftOpen {
+					t.Fatalf("draft for job %d: %+v, %v", id, draft, err)
+				}
+				return draft.ID
+			case store.JobStatusQueued, store.JobStatusRunning:
+			default:
+				t.Fatalf("job %d did not complete: %+v", id, job)
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatalf("wait for job %d (%s): %v", id, job.Status, ctx.Err())
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	}
+	first := enqueue("o/r#1")
+	draftID := waitForDraft(client, first, 1)
+	second := enqueue("o/r#2")
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatalf("wait for job %d to start: %v", second, ctx.Err())
+	}
+	stop()
+	if _, err := api.DiscoverContext(ctx); !errors.Is(err, api.ErrNotRunning) {
+		t.Fatalf("discover after shutdown: %v, want %v", err, api.ErrNotRunning)
+	}
+
+	restarted, _ := start(writeDraft)
+	if got := waitForDraft(restarted, first, 1); got != draftID {
+		t.Fatalf("first draft changed after restart: got %q, want %q", got, draftID)
+	}
+	waitForDraft(restarted, second, 2)
+}
 
 func TestRunRejectsUnreadableStartupConfig(t *testing.T) {
 	dir := t.TempDir()
