@@ -768,7 +768,7 @@ func (s *Service) PollOnce(ctx context.Context) error {
 
 func (s *Service) pollOnceWithSettings(ctx context.Context, cfg store.Config, settings store.WatchSettings) error {
 	if s.db.Paused() {
-		s.recheckBlockedAccess(ctx)
+		s.recheckBlockedAccess(ctx, cfg)
 		return nil
 	}
 	var outcome pollOutcome

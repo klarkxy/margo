@@ -103,11 +103,6 @@ func (s *Service) checkWatchedRepoAccess(ctx context.Context, cfg store.Config, 
 func (s *Service) checkRepoAccess(ctx context.Context, cfg store.Config) bool {
 	repos := s.effectiveWatchRepos(cfg)
 	confirmMissing := make(map[string]bool)
-	for _, repo := range cfg.Repos {
-		if repo.Watch {
-			confirmMissing[strings.ToLower(repo.Name)] = true
-		}
-	}
 	s.mu.Lock()
 	owners := map[string]bool{}
 	for _, owner := range watchedOwners(cfg) {
@@ -159,10 +154,10 @@ func (s *Service) checkRepoAccess(ctx context.Context, cfg store.Config) bool {
 		}
 	}
 	s.mu.Unlock()
-	return s.probeRepoAccess(ctx, repos, confirmMissing)
+	return s.probeRepoAccess(ctx, cfg, repos, confirmMissing)
 }
 
-func (s *Service) recheckBlockedAccess(ctx context.Context) {
+func (s *Service) recheckBlockedAccess(ctx context.Context, cfg store.Config) {
 	var due []store.RepoConfig
 	now := s.now()
 	s.mu.Lock()
@@ -172,12 +167,18 @@ func (s *Service) recheckBlockedAccess(ctx context.Context) {
 		}
 	}
 	s.mu.Unlock()
-	s.probeRepoAccess(ctx, due, nil)
+	s.probeRepoAccess(ctx, cfg, due, nil)
 }
 
-func (s *Service) probeRepoAccess(ctx context.Context, repos []store.RepoConfig, confirmMissing map[string]bool) bool {
+func (s *Service) probeRepoAccess(ctx context.Context, cfg store.Config, repos []store.RepoConfig, confirmMissing map[string]bool) bool {
 	if len(repos) == 0 {
 		return false
+	}
+	explicitWatch := map[string]bool{}
+	for _, repo := range cfg.Repos {
+		if repo.Watch {
+			explicitWatch[strings.ToLower(repo.Name)] = true
+		}
 	}
 	accessCheck := sync.OnceValue(func() *gh.AccessCheck {
 		identityCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -234,13 +235,14 @@ func (s *Service) probeRepoAccess(ctx context.Context, repos []store.RepoConfig,
 					continue
 				}
 				probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-				confirm := confirmMissing[key]
+				unknownOwnerRepo := unknownVisibility && !explicitWatch[key]
+				confirm := explicitWatch[key] || confirmMissing[key]
 				if wasBlocked {
-					confirm = !unknownVisibility
+					confirm = !unknownOwnerRepo
 				}
 				status := check.Repo(probeCtx, owner, repo, now, confirm)
 				cancel()
-				invitationGone := unknownVisibility && status.MissingWithoutInvite
+				invitationGone := unknownOwnerRepo && status.MissingWithoutInvite
 				canReconcile := status.KnownPublic || status.ExcludedFromOwnerWatch || status.RenamedTo != "" ||
 					(invitationGone && !now.Before(unknownUntil))
 				if status.WriteReview == gh.AccessUndetermined && !status.PublicPullAccess && wasBlocked &&

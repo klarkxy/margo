@@ -818,6 +818,43 @@ func TestUnknownVisibilityKeepsInvitationBlockPastGrace(t *testing.T) {
 	}
 }
 
+func TestExplicitWatchStaysBlockedAfterInvitationDisappears(t *testing.T) {
+	f := newFixture(t, "all")
+	s := f.svc
+	cfg := store.Config{
+		Repos: []store.RepoConfig{{Name: "O/R", Watch: true}},
+		Watch: store.WatchConfig{Owners: []string{"o"}},
+	}
+	s.loadConfig = func() (store.Config, error) { return cfg, nil }
+	s.vanishedUnknown = map[string]time.Time{"o/r": f.now().Add(unknownVisibilityGrace)}
+	s.repoAccess = map[string]gh.RepoAccess{
+		"o/r": {Repo: "o/r", Reviewer: "reviewer", Blocked: true, WriteReview: gh.AccessPending, CheckedAt: f.now()},
+	}
+	if err := f.db.SetPaused(true); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/user":
+			fmt.Fprint(w, `{"login":"reviewer"}`)
+		case "/graphql":
+			fmt.Fprint(w, `{"data":{"viewer":{"login":"reviewer"},"repository":null},"errors":[{"type":"NOT_FOUND","path":["repository"]}]}`)
+		case "/user/repository_invitations":
+			fmt.Fprint(w, `[]`)
+		default:
+			t.Errorf("unexpected request: %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	s.github = &gh.Client{BaseURL: server.URL, HTTP: server.Client()}
+	f.advance(unknownVisibilityGrace)
+	f.poll(t)
+	if status := s.RepoAccess(); len(status) != 1 || !status[0].Blocked || status[0].WriteReview != gh.AccessNoAccess {
+		t.Fatalf("explicit watch lost its block on NOT_FOUND: %+v", status)
+	}
+}
+
 func TestNonAuthoritativeDiscoveryKeepsPendingAccess(t *testing.T) {
 	f := newFixture(t, "all")
 	s := f.svc
@@ -981,7 +1018,7 @@ func TestRepoAccessRoundStopsAfterGraphQLRateLimit(t *testing.T) {
 			for i := range 3 * maxPollConcurrency {
 				repos = append(repos, store.RepoConfig{Name: fmt.Sprintf("o/r%d", i)})
 			}
-			s.probeRepoAccess(t.Context(), repos, nil)
+			s.probeRepoAccess(t.Context(), store.Config{}, repos, nil)
 			if got := probes.Load(); got < 1 || got > maxPollConcurrency {
 				t.Fatalf("sent %d GraphQL probes, want at most %d in-flight requests", got, maxPollConcurrency)
 			}
@@ -1010,7 +1047,7 @@ func TestRepoAccessDoesNotInheritBlockAcrossReviewers(t *testing.T) {
 	s.repoAccess = map[string]gh.RepoAccess{
 		"o/r": {Repo: "o/r", Reviewer: "old-reviewer", Blocked: true, CheckedAt: f.now()},
 	}
-	s.probeRepoAccess(t.Context(), []store.RepoConfig{{Name: "o/r"}}, nil)
+	s.probeRepoAccess(t.Context(), store.Config{}, []store.RepoConfig{{Name: "o/r"}}, nil)
 	got := s.RepoAccess()[0]
 	if probes.Load() != 1 || got.Reviewer != "new-reviewer" || got.WriteReview != gh.AccessUndetermined || got.Blocked {
 		t.Fatalf("prior account's block leaked: probes=%d status=%+v", probes.Load(), got)
@@ -1030,7 +1067,7 @@ func TestUndeterminedBlockedRecheckKeepsInvitationAndReviewer(t *testing.T) {
 		"o/r": {Repo: "o/r", Reviewer: "reviewer", InviteURL: invite, Blocked: true, CheckedAt: f.now()},
 	}
 	f.advance(blockedAccessInterval)
-	s.recheckBlockedAccess(t.Context())
+	s.recheckBlockedAccess(t.Context(), store.Config{})
 	got := s.RepoAccess()[0]
 	if got.WriteReview != gh.AccessUndetermined || !got.Blocked || got.Reviewer != "reviewer" || got.InviteURL != invite || !got.CheckedAt.Equal(f.now()) {
 		t.Fatalf("undetermined recheck lost diagnostics: %+v", got)
