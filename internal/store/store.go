@@ -415,6 +415,24 @@ func migrateLegacyModelSelections(data []byte, providers []ProviderConfig) ([]by
 	if !found {
 		return nil, nil
 	}
+	normalizedProviders := normalizeLegacyDeepSeekProviders(providers)
+	for key, value := range file {
+		if !strings.EqualFold(key, "providers") {
+			continue
+		}
+		entries, _ := value.([]any)
+		for i, entry := range entries {
+			if i >= len(normalizedProviders) || normalizedProviders[i].Protocol == providers[i].Protocol {
+				continue
+			}
+			object, _ := entry.(map[string]any)
+			for field := range object {
+				if strings.EqualFold(field, "protocol") {
+					object[field] = normalizedProviders[i].Protocol
+				}
+			}
+		}
+	}
 	file["model_selections_migrated"] = true
 	return encodeConfigData(file)
 }

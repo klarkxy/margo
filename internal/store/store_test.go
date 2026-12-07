@@ -278,6 +278,33 @@ func TestLoadConfigMigratesLegacyModelSelections(t *testing.T) {
 	}
 }
 
+func TestModelSelectionMigrationPersistsNormalizedDeepSeekProtocol(t *testing.T) {
+	dir := t.TempDir()
+	t.Cleanup(SetConfigDirForTest(dir))
+	path := filepath.Join(dir, "config.json")
+	data := []byte(`{
+		"model":"vendor/model",
+		"providers":[
+			{"name":"other","base_url":"https://gateway.example/v1","protocol":"anthropic"},
+			{"name":"deepseek","base_url":"https://api.deepseek.com:443/v1/","protocol":"openai-completions","future_setting":true}
+		]
+	}`)
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, revision, err := LoadConfigRevision()
+	if err != nil || cfg.Model != "//vendor/model" || cfg.Providers[1].Protocol != ProtocolOpenAIChat {
+		t.Fatalf("unexpected migrated config: %+v, %v", cfg, err)
+	}
+	saved, err := os.ReadFile(path)
+	if err != nil || revision != configRevision(saved) ||
+		!strings.Contains(string(saved), `"protocol": "openai-chat"`) ||
+		!strings.Contains(string(saved), `"protocol": "anthropic"`) ||
+		!strings.Contains(string(saved), `"future_setting": true`) {
+		t.Fatalf("migration did not persist normalized protocol while preserving other provider fields: %v", err)
+	}
+}
+
 func TestSaveConfigKeepsExplicitGrokSelectionAfterProviderRemoval(t *testing.T) {
 	t.Cleanup(SetConfigDirForTest(t.TempDir()))
 	cfg := DefaultConfig()
