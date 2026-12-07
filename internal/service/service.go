@@ -556,12 +556,14 @@ func (s *Service) effectiveWatchReposLocked(cfg store.Config) []store.RepoConfig
 		out = append(out, repo)
 	}
 	for _, owner := range watchedOwners(cfg) {
+		listed := map[string]bool{}
 		for _, repo := range s.discovered[strings.ToLower(owner)] {
+			fullName := discoveredRepoName(owner, repo)
+			key := strings.ToLower(fullName)
+			listed[key] = true
 			if repo.Fork || repo.Archived || repo.Disabled {
 				continue
 			}
-			fullName := discoveredRepoName(owner, repo)
-			key := strings.ToLower(fullName)
 			if fullName == "" || seen[key] {
 				continue
 			}
@@ -571,6 +573,20 @@ func (s *Service) effectiveWatchReposLocked(cfg store.Config) []store.RepoConfig
 				entry = configured
 				entry.Watch = true
 			}
+			out = append(out, entry)
+		}
+		// Owner listings only prove visibility, not deletion.
+		for key, status := range s.repoAccess {
+			repoOwner, _, ok := splitRepo(key)
+			if !ok || !strings.EqualFold(repoOwner, owner) || listed[key] || seen[key] {
+				continue
+			}
+			entry := store.RepoConfig{Name: status.Repo, Watch: true}
+			if configured, ok := explicit[key]; ok {
+				entry = configured
+				entry.Watch = true
+			}
+			seen[key] = true
 			out = append(out, entry)
 		}
 	}
@@ -597,7 +613,7 @@ func (s *Service) pollOnceWithSettings(ctx context.Context, cfg store.Config, se
 	defer func() { s.recordPoll(ctx, outcome) }()
 	s.refreshDiscoveredRepos(ctx, cfg, &outcome)
 	repos := s.effectiveWatchRepos(cfg)
-	s.checkRepoAccess(ctx, cfg, repos)
+	s.checkRepoAccess(ctx, repos)
 	return s.pollPullsWithSettings(ctx, cfg, settings, repos)
 }
 
@@ -755,14 +771,6 @@ func (s *Service) reconcileVanishedRepos(ctx context.Context, repos []store.Repo
 			}
 		}
 	}
-	s.mu.Lock()
-	for repo := range s.repoAccess {
-		owner, _, ok := splitRepo(repo)
-		if ok && knownOwner[owner] && !watched[repo] {
-			delete(s.repoAccess, repo)
-		}
-	}
-	s.mu.Unlock()
 	return failed
 }
 

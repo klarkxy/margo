@@ -61,11 +61,11 @@ func (s *Service) CanWriteReview(owner, repo string) error {
 // fetching, scheduling or modifying pulls. It does not require a database.
 func (s *Service) CheckRepoAccess(ctx context.Context, cfg store.Config) []gh.RepoAccess {
 	s.refreshDiscoveredRepos(ctx, cfg)
-	s.checkRepoAccess(ctx, cfg, s.effectiveWatchRepos(cfg))
+	s.checkRepoAccess(ctx, s.effectiveWatchRepos(cfg))
 	return s.RepoAccess()
 }
 
-func (s *Service) checkRepoAccess(ctx context.Context, cfg store.Config, repos []store.RepoConfig) {
+func (s *Service) checkRepoAccess(ctx context.Context, repos []store.RepoConfig) {
 	watched := make(map[string]bool, len(repos))
 	for _, repo := range repos {
 		watched[strings.ToLower(repo.Name)] = true
@@ -75,19 +75,9 @@ func (s *Service) checkRepoAccess(ctx context.Context, cfg store.Config, repos [
 		if watched[key] {
 			continue
 		}
-		owner, _, _ := splitRepo(old.Repo)
-		if old.Blocked && slices.ContainsFunc(watchedOwners(cfg), func(watched string) bool { return strings.EqualFold(watched, owner) }) {
-			s.mu.Lock()
-			authoritative := s.discoveryAuthoritative[strings.ToLower(owner)]
-			s.mu.Unlock()
-			if !authoritative {
-				repos = append(repos, store.RepoConfig{Name: old.Repo})
-			}
-		} else {
-			s.mu.Lock()
-			delete(s.repoAccess, key)
-			s.mu.Unlock()
-		}
+		s.mu.Lock()
+		delete(s.repoAccess, key)
+		s.mu.Unlock()
 	}
 	s.probeRepoAccess(ctx, repos)
 }

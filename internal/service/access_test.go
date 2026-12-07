@@ -51,9 +51,9 @@ func TestStartupSchedulesOtherReposWhilePRPollIsStalled(t *testing.T) {
 	})
 }
 
-func TestAuthoritativeOwnerDiscoveryRetiresVanishedBlockedRepo(t *testing.T) {
+func TestOwnerDiscoveryPreservesBlockedRepoWhenVisibilityIsLost(t *testing.T) {
 	f := newFixture(t, "all")
-	var deleted atomic.Bool
+	var phase atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/user":
@@ -63,17 +63,22 @@ func TestAuthoritativeOwnerDiscoveryRetiresVanishedBlockedRepo(t *testing.T) {
 		case "/user/repos", "/user/repository_invitations":
 			fmt.Fprint(w, `[]`)
 		case "/users/o/repos":
-			if deleted.Load() {
+			if phase.Load() == 1 {
 				fmt.Fprint(w, `[]`)
 			} else {
 				fmt.Fprint(w, `[{"full_name":"o/r","name":"r","private":true}]`)
 			}
 		case "/graphql":
-			if deleted.Load() {
+			switch phase.Load() {
+			case 1:
 				http.NotFound(w, r)
-			} else {
+			case 2:
+				fmt.Fprint(w, `{"data":{"viewer":{"login":"reviewer"},"repository":{"nameWithOwner":"o/r","isPrivate":true,"viewerPermission":"READ"}}}`)
+			default:
 				fmt.Fprint(w, `{"data":{"viewer":{"login":"reviewer"},"repository":{"nameWithOwner":"o/r","isPrivate":true,"viewerPermission":null}}}`)
 			}
+		case "/repos/o/r/pulls":
+			fmt.Fprint(w, "["+prJSON(1, "other", "MEMBER", "a", false)+"]")
 		default:
 			http.NotFound(w, r)
 		}
@@ -86,6 +91,10 @@ func TestAuthoritativeOwnerDiscoveryRetiresVanishedBlockedRepo(t *testing.T) {
 	if err := f.db.UpsertPull(store.Pull{Repo: "o/r", Number: 1, State: "open", HeadSHA: "a"}); err != nil {
 		t.Fatal(err)
 	}
+	draft := store.Draft{Owner: "o", Repo: "r", Number: 1, HeadSHA: "a"}
+	if err := f.db.SaveDraft(&draft); err != nil {
+		t.Fatal(err)
+	}
 	jobID, err := f.db.EnqueueJob(store.JobKindWatch, "o/r", 1, "a", "")
 	if err != nil {
 		t.Fatal(err)
@@ -94,13 +103,30 @@ func TestAuthoritativeOwnerDiscoveryRetiresVanishedBlockedRepo(t *testing.T) {
 	if !s.accessBlocked("o/r") {
 		t.Fatal("initial access check should block o/r")
 	}
-	deleted.Store(true)
+	phase.Store(1)
 	f.advance(time.Hour)
 	f.poll(t)
 	pull, pullErr := f.db.GetPull("o/r", 1)
 	job, jobErr := f.db.GetJob(jobID)
+	saved, draftErr := f.db.LoadDraft(draft.ID)
+	if pullErr != nil || jobErr != nil || draftErr != nil || pull.State != "open" || job.Status != store.JobStatusQueued || saved.Status != store.DraftOpen || !s.accessBlocked("o/r") {
+		t.Fatalf("visibility loss changed tracked work: pull=%s job=%s draft=%s access=%+v errors=%v/%v/%v", pull.State, job.Status, saved.Status, s.RepoAccess(), pullErr, jobErr, draftErr)
+	}
+	phase.Store(2)
+	f.advance(blockedAccessInterval)
+	f.poll(t)
+	if err := s.CanWriteReview("o", "r"); err != nil {
+		t.Fatalf("review remained blocked after access returned: %v", err)
+	}
+	if saved, err := f.db.LoadDraft(draft.ID); err != nil || saved.Status != store.DraftOpen {
+		t.Fatalf("access recovery changed draft status: %s (%v)", saved.Status, err)
+	}
+	cfg.Watch.Owners = nil
+	f.poll(t)
+	pull, pullErr = f.db.GetPull("o/r", 1)
+	job, jobErr = f.db.GetJob(jobID)
 	if pullErr != nil || jobErr != nil || pull.State != "closed" || job.Status != store.JobStatusCanceled || len(s.RepoAccess()) != 0 {
-		t.Fatalf("vanished repo retained: pull=%s job=%s status=%+v errors=%v/%v", pull.State, job.Status, s.RepoAccess(), pullErr, jobErr)
+		t.Fatalf("unwatched repo retained: pull=%s job=%s access=%+v errors=%v/%v", pull.State, job.Status, s.RepoAccess(), pullErr, jobErr)
 	}
 }
 
