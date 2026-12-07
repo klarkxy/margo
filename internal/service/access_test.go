@@ -61,7 +61,11 @@ func TestOwnerDiscoveryPreservesBlockedRepoWhenVisibilityIsLost(t *testing.T) {
 		case "/users/o":
 			fmt.Fprint(w, `{"type":"User"}`)
 		case "/user/repos":
-			fmt.Fprint(w, `[]`)
+			if phase.Load() == 2 {
+				fmt.Fprint(w, `[{"full_name":"o/r","name":"r","private":true}]`)
+			} else {
+				fmt.Fprint(w, `[]`)
+			}
 		case "/user/repository_invitations":
 			if phase.Load() == 0 {
 				fmt.Fprint(w, `[{"repository":{"full_name":"o/r","private":true}}]`)
@@ -69,10 +73,10 @@ func TestOwnerDiscoveryPreservesBlockedRepoWhenVisibilityIsLost(t *testing.T) {
 				fmt.Fprint(w, `[]`)
 			}
 		case "/users/o/repos":
-			if phase.Load() == 1 {
-				fmt.Fprint(w, `[]`)
-			} else {
+			if phase.Load() == 0 {
 				fmt.Fprint(w, `[{"full_name":"o/r","name":"r","private":true}]`)
+			} else {
+				fmt.Fprint(w, `[]`)
 			}
 		case "/graphql":
 			switch phase.Load() {
@@ -126,6 +130,11 @@ func TestOwnerDiscoveryPreservesBlockedRepoWhenVisibilityIsLost(t *testing.T) {
 	}
 	if saved, err := f.db.LoadDraft(draft.ID); err != nil || saved.Status != store.DraftOpen {
 		t.Fatalf("access recovery changed draft status: %s (%v)", saved.Status, err)
+	}
+	pull, pullErr = f.db.GetPull("o/r", 1)
+	job, jobErr = f.db.GetJob(jobID)
+	if pullErr != nil || jobErr != nil || pull.State != "open" || job.Status != store.JobStatusQueued {
+		t.Fatalf("access recovery lost tracked work: pull=%s job=%s errors=%v/%v", pull.State, job.Status, pullErr, jobErr)
 	}
 	cfg.Watch.Owners = nil
 	f.poll(t)

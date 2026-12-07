@@ -172,5 +172,9 @@ func (s *Service) probeRepoAccess(ctx context.Context, repos []store.RepoConfig)
 		})
 	}
 	wg.Wait()
-	return discoveryInvalidated.Load()
+	if discoveryInvalidated.Load() {
+		s.github.InvalidateAffiliatedRepos()
+		return true
+	}
+	return false
 }
