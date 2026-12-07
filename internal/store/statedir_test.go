@@ -156,3 +156,69 @@ func TestMoveStateDBSetRollsBackOnFailure(t *testing.T) {
 		t.Error("margo.db not rolled back to legacy")
 	}
 }
+
+func TestMigrateLegacyStateDirConcurrentResolvers(t *testing.T) {
+	legacy, newDir := setupStateMigrationDirs(t)
+	writeStateFiles(t, legacy)
+	const workers = 4
+	results := make([]string, workers)
+	errs := make([]error, workers)
+	done := make(chan int, workers)
+	for i := 0; i < workers; i++ {
+		go func(idx int) {
+			dir, err := migrateLegacyStateDir(newDir)
+			results[idx] = dir
+			errs[idx] = err
+			done <- idx
+		}(i)
+	}
+	for i := 0; i < workers; i++ {
+		<-done
+	}
+	for i := 0; i < workers; i++ {
+		if errs[i] != nil {
+			t.Fatalf("worker %d: %v", i, errs[i])
+		}
+		if results[i] != newDir {
+			t.Fatalf("worker %d resolved to %q, want %q", i, results[i], newDir)
+		}
+	}
+	data, err := os.ReadFile(filepath.Join(newDir, "margo.db"))
+	if err != nil || string(data) != "margo.db" {
+		t.Fatalf("migrated db content = %q, %v", data, err)
+	}
+	if _, err := os.Stat(filepath.Join(legacy, "margo.db")); !os.IsNotExist(err) {
+		t.Error("legacy db should be gone after migration")
+	}
+}
+
+func TestMigrateLegacyStateDirErrorsWhenMovedButLockHeld(t *testing.T) {
+	legacy, newDir := setupStateMigrationDirs(t)
+	writeStateFiles(t, legacy)
+	if err := os.MkdirAll(newDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a completed migration whose legacy db vanished while an old
+	// service process still holds the legacy lock.
+	if err := os.WriteFile(filepath.Join(legacy, "MOVED.txt"), []byte("margo state moved to "+newDir+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lock := flock.New(filepath.Join(legacy, "serve.lock"))
+	held, err := lock.TryLock()
+	if err != nil || !held {
+		t.Fatalf("test lock: %v held=%v", err, held)
+	}
+	defer func() { _ = lock.Unlock() }()
+	// Remove the legacy db so the fallback would recreate an empty one.
+	for _, name := range []string{"margo.db", "margo.db-wal", "margo.db-shm"} {
+		_ = os.Remove(filepath.Join(legacy, name))
+	}
+	// Without a legacy db present migration is a no-op; place one back to
+	// reach the lock-held path and verify the MOVED.txt guard errors instead.
+	if err := os.WriteFile(filepath.Join(legacy, "margo.db"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := migrateLegacyStateDir(newDir); err == nil {
+		t.Fatal("expected error when state moved but legacy lock is held")
+	}
+}

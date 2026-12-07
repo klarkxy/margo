@@ -136,16 +136,31 @@ func migrateLegacyStateDir(newDir string) (string, error) {
 	if _, err := os.Stat(filepath.Join(legacy, "margo.db")); errors.Is(err, os.ErrNotExist) {
 		return newDir, nil
 	}
+	// Serialize concurrent new processes on a migration lock in the new
+	// dir so a process racing an in-progress migration waits for it
+	// instead of falling back to the legacy dir and recreating an empty
+	// database there.
+	if err := os.MkdirAll(newDir, 0o700); err != nil {
+		return "", err
+	}
+	migrationLock := flock.New(filepath.Join(newDir, "migrate.lock"))
+	if err := migrationLock.Lock(); err != nil {
+		return "", err
+	}
+	defer func() { _ = migrationLock.Unlock() }()
+	if _, err := os.Stat(filepath.Join(newDir, "margo.db")); err == nil {
+		return newDir, nil
+	}
 	lock := flock.New(filepath.Join(legacy, "serve.lock"))
 	held, err := lock.TryLock()
 	if err != nil || !held {
+		if _, statErr := os.Stat(filepath.Join(legacy, "MOVED.txt")); statErr == nil {
+			return "", fmt.Errorf("margo state moved to %s but the legacy service lock in %s is still held; stop the old service", newDir, legacy)
+		}
 		fmt.Fprintf(os.Stderr, "margo: state migration skipped; a service is still running from %s, using it for this process\n", legacy)
 		return legacy, nil
 	}
 	defer func() { _ = lock.Unlock() }()
-	if err := os.MkdirAll(newDir, 0o700); err != nil {
-		return "", err
-	}
 	if err := moveStateDBSet(legacy, newDir); err != nil {
 		return "", fmt.Errorf("migrate state dir: %w", err)
 	}
