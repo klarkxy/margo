@@ -415,7 +415,7 @@ func (s *Service) applyPolledRepo(ctx context.Context, settings store.WatchSetti
 			}
 		}
 		matchesWho := matchWho(settings.Who, me, ghPull)
-		if !matchesWho && settings.Who == "requested" && s.hasPostedDraft(res.repo, ghPull.Number) {
+		if !matchesWho && settings.Who == "requested" && exists && stored.Tracked && s.hasPostedDraft(res.repo, ghPull.Number) {
 			matchesWho = true
 		}
 		tracked := matchesWho || (exists && stored.Tracked)
@@ -1317,7 +1317,7 @@ func (s *Service) watchJobOutOfScopeReason(ctx context.Context, cfg store.Config
 			return "watch scope changed: pull request does not match watch.who", nil
 		}
 	case "requested":
-		if s.hasPostedDraft(job.Repo, job.Number) {
+		if pull.Tracked && s.hasPostedDraft(job.Repo, job.Number) {
 			return "", nil
 		}
 		me, err := s.currentUser(ctx)

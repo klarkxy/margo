@@ -1724,27 +1724,35 @@ func TestWatchJobScopeFailClosedOnMissingPullOrRequestedCache(t *testing.T) {
 
 func TestRequestedScopeStaysStickyAfterPostedDraftOnNewHead(t *testing.T) {
 	f := newFixture(t, "requested")
-	// PR #1 was previously posted by Margo; GitHub then removed me from requested_reviewers.
-	draft := store.Draft{Owner: "o", Repo: "r", Number: 1, HeadSHA: "aaa", CreatedAt: time.Now()}
-	if err := f.db.SaveDraft(&draft); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.db.MarkDraftPosted(draft.ID, store.PostRecord{ReviewID: 1, PostedAt: time.Now()}); err != nil {
-		t.Fatal(err)
+	// PR #1 was requested from me and previously posted by Margo; PR #2 was only manually posted without ever being requested.
+	f.pulls.Store("[" + prJSON(1, "other", "MEMBER", "aaa", false, "me") + "," + prJSON(2, "other", "MEMBER", "aaa", false) + "]")
+	f.poll(t)
+	for _, num := range []int{1, 2} {
+		draft := store.Draft{Owner: "o", Repo: "r", Number: num, HeadSHA: "aaa", CreatedAt: time.Now()}
+		if err := f.db.SaveDraft(&draft); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.db.MarkDraftPosted(draft.ID, store.PostRecord{ReviewID: int64(num), PostedAt: time.Now()}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	// Author pushes new head bbb without re-requesting review.
-	f.pulls.Store("[" + prJSON(1, "other", "MEMBER", "bbb", false) + "]")
+	f.pulls.Store("[" + prJSON(1, "other", "MEMBER", "bbb", false) + "," + prJSON(2, "other", "MEMBER", "bbb", false) + "]")
 	f.poll(t)
 	f.advance(4 * time.Minute)
 	f.poll(t)
 
-	pull, err := f.db.GetPull("o/r", 1)
-	if err != nil || !pull.Eligible {
-		t.Fatalf("posted PR under who=requested should remain eligible for follow-up head: %#v err=%v", pull, err)
+	pull1, err := f.db.GetPull("o/r", 1)
+	if err != nil || !pull1.Eligible {
+		t.Fatalf("posted tracked PR under who=requested should remain eligible for follow-up head: %#v err=%v", pull1, err)
+	}
+	pull2, err := f.db.GetPull("o/r", 2)
+	if err != nil || pull2.Eligible || pull2.Tracked {
+		t.Fatalf("unrequested manually posted PR should stay ineligible under who=requested: %#v err=%v", pull2, err)
 	}
 	jobs, _ := f.db.ListJobs(0)
-	if len(jobs) != 1 || jobs[0].Status != store.JobStatusQueued || jobs[0].HeadSHA != "bbb" {
-		t.Fatalf("expected queued recheck job for new head, got %#v", jobs)
+	if len(jobs) != 1 || jobs[0].Number != 1 || jobs[0].Status != store.JobStatusQueued || jobs[0].HeadSHA != "bbb" {
+		t.Fatalf("expected queued recheck job only for PR #1 new head, got %#v", jobs)
 	}
 }
 
