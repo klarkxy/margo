@@ -152,3 +152,47 @@ func TestRepositoryNotFoundAccessEvidence(t *testing.T) {
 		})
 	}
 }
+
+func TestInvitationEndpointFailureRetryPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		status     int
+		retryAfter string
+		calls      int32
+	}{
+		{"forbidden", 403, "", 1},
+		{"not found", 404, "", 1},
+		{"rate-limited forbidden", 403, "1", 2},
+		{"too many requests", 429, "", 2},
+		{"unavailable", 503, "", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/user":
+					fmt.Fprint(w, `{"login":"reviewer"}`)
+				case "/user/repository_invitations":
+					calls.Add(1)
+					if tc.retryAfter != "" {
+						w.Header().Set("Retry-After", tc.retryAfter)
+					}
+					w.WriteHeader(tc.status)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			client := &Client{BaseURL: server.URL, HTTP: server.Client()}
+			check := client.NewAccessCheck(t.Context())
+			for _, repo := range []string{"one", "two"} {
+				if got := check.Repo(t.Context(), "o", repo, time.Now(), true); got.WriteReview != AccessUndetermined || got.Blocked {
+					t.Fatalf("unexpected status for unavailable invite endpoint: %+v", got)
+				}
+			}
+			if got := calls.Load(); got != tc.calls {
+				t.Fatalf("invite endpoint called %d times, want %d", got, tc.calls)
+			}
+		})
+	}
+}

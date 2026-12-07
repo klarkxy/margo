@@ -195,8 +195,14 @@ func readAccessPages[T any, V any](ctx context.Context, c *Client, path string, 
 		}
 		seen[path] = true
 		status, header, data, err := c.doRaw(ctx, http.MethodGet, path, nil, nil)
-		if err != nil || status != http.StatusOK {
+		if err != nil {
 			return nil
+		}
+		if status != http.StatusOK {
+			if parseAPIError(http.MethodGet, path, status, header, data, c.currentToken()).Transient() {
+				return nil
+			}
+			return map[string]V{}
 		}
 		var payload []T
 		if err := json.Unmarshal(data, &payload); err != nil || payload == nil {
