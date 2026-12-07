@@ -1009,7 +1009,7 @@ func (s *Service) reconcileVanishedRepos(ctx context.Context, repos []store.Repo
 		if watched[key] {
 			continue
 		}
-		if repoConfiguredUnwatched(cfg, pull.Repo) {
+		if repoExcluded(cfg, pull.Repo) {
 			unwatched[key] = append(unwatched[key], pull)
 			continue
 		}
