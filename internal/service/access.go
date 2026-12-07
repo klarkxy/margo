@@ -176,7 +176,7 @@ func (s *Service) recheckBlockedAccess(ctx context.Context, cfg store.Config) {
 func explicitlyWatchedRepos(cfg store.Config) map[string]bool {
 	explicitWatch := map[string]bool{}
 	for _, repo := range cfg.Repos {
-		if repo.Watch {
+		if repo.EffectiveWatchMode() == store.RepoWatchInclude {
 			explicitWatch[strings.ToLower(repo.Name)] = true
 		}
 	}

@@ -70,6 +70,7 @@ const (
 	RepoWatchInclude = "include"
 	RepoWatchExclude = "exclude"
 )
+
 type RepoConfig struct {
 	Name      string `json:"name"`
 	Path      string `json:"path"`
