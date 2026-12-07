@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -415,9 +416,14 @@ func startClaimRenewal(db *store.DB, id, token string) func() {
 }
 
 func publicationDraft(db *store.DB, draft store.Draft) (store.Draft, map[string]int64, error) {
-	if draft.Posted != nil && len(draft.Posted.Rechecks) > 0 {
-		draft.Rechecks = draft.Posted.Rechecks
-		return draft, draft.Posted.RecheckCommentIDs, nil
+	if draft.Posted != nil {
+		if len(draft.Posted.Rechecks) > 0 {
+			draft.Rechecks = slices.Clone(draft.Posted.Rechecks)
+			return draft, maps.Clone(draft.Posted.RecheckCommentIDs), nil
+		}
+		if len(draft.Rechecks) == 0 {
+			return draft, nil, nil
+		}
 	}
 	commentIDs := map[string]int64{}
 	if db == nil {
@@ -629,7 +635,7 @@ func Post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 		PostedAt:          time.Now(),
 		Dropped:           append([]string(nil), drops...),
 		Verdict:           sink.Verdict(publication, drop),
-		Rechecks:          publication.Rechecks,
+		Rechecks:          slices.Clone(publication.Rechecks),
 		RecheckCommentIDs: recheckCommentIDs,
 	}
 	var markErr error

@@ -314,6 +314,32 @@ func TestGitHubReviewExplainsBlockingRechecks(t *testing.T) {
 	}
 }
 
+func TestGitHubReviewFormatsRecheckLocationAndCommentLink(t *testing.T) {
+	for _, tc := range []struct {
+		name, htmlURL, owner string
+		link                 string
+	}{
+		{name: "use known PR URL", htmlURL: "https://git.example/owner/repo/pull/7", owner: "owner", link: " · [Original comment](https://git.example/owner/repo/pull/7#discussion_r42)"},
+		{name: "fall back to GitHub", owner: "owner", link: " · [Original comment](https://github.com/owner/repo/pull/7#discussion_r42)"},
+		{name: "omit link without PR target"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := store.Draft{
+				HTMLURL: tc.htmlURL, Owner: tc.owner, Repo: "repo", Number: 7,
+				Rechecks: []finding.Recheck{{
+					ID: "old", Status: finding.RecheckOpen, Severity: finding.SeverityHigh,
+					Title: "  Missing\n\t guard ", Path: "``odd`name`",
+				}},
+			}
+			body, _, _, _ := GitHubReview(d, nil, map[string]int64{"old": 42})
+			want := "\n- 🟠 **Open:** Missing guard (``` ``odd`name` ```)" + tc.link + "\n"
+			if !strings.HasSuffix(body, want) {
+				t.Errorf("body %q does not end with %q", body, want)
+			}
+		})
+	}
+}
+
 func TestIsResolvedReply(t *testing.T) {
 	if !IsResolvedReply(ResolvedReply("en", "f1", "1234567890", "note")) {
 		t.Fatal("resolved reply not recognized")

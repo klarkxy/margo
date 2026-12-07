@@ -219,7 +219,28 @@ func reviewDrops(d store.Draft, drop map[string]bool) map[string]bool {
 	return drop
 }
 
+func codeSpan(text string) string {
+	fenceLen, run := 1, 0
+	for _, ch := range text {
+		if ch != '`' {
+			run = 0
+			continue
+		}
+		run++
+		fenceLen = max(fenceLen, run+1)
+	}
+	fence := strings.Repeat("`", fenceLen)
+	if fenceLen > 1 {
+		text = " " + text + " "
+	}
+	return fence + text + fence
+}
+
 func renderRecheckBlockers(d store.Draft, commentIDs map[string]int64, labels githubLabels) string {
+	prURL := d.HTMLURL
+	if prURL == "" && d.Owner != "" && d.Repo != "" && d.Number > 0 {
+		prURL = fmt.Sprintf("https://github.com/%s/%s/pull/%d", d.Owner, d.Repo, d.Number)
+	}
 	var b strings.Builder
 	for _, recheck := range d.Rechecks {
 		if !recheckBlocksApproval(recheck) {
@@ -232,16 +253,17 @@ func renderRecheckBlockers(d store.Draft, commentIDs map[string]int64, labels gi
 		if recheck.Status == finding.RecheckUnclear {
 			status = labels.recheckUnclear
 		}
-		fmt.Fprintf(&b, "\n- %s **%s:** %s", severityLight(recheck.Severity), status, recheck.Title)
+		title := strings.Join(strings.Fields(recheck.Title), " ")
+		fmt.Fprintf(&b, "\n- %s **%s:** %s", severityLight(recheck.Severity), status, title)
 		if recheck.Path != "" {
 			location := recheck.Path
 			if recheck.StartLine > 0 {
 				location = fmt.Sprintf("%s:%d", location, recheck.StartLine)
 			}
-			fmt.Fprintf(&b, " (`%s`)", location)
+			fmt.Fprintf(&b, " (%s)", codeSpan(location))
 		}
-		if id := commentIDs[recheck.ID]; id > 0 {
-			fmt.Fprintf(&b, " · [%s](%s#discussion_r%d)", labels.originalComment, d.HTMLURL, id)
+		if id := commentIDs[recheck.ID]; id > 0 && prURL != "" {
+			fmt.Fprintf(&b, " · [%s](%s#discussion_r%d)", labels.originalComment, prURL, id)
 		}
 		if note := strings.Join(strings.Fields(recheck.Note), " "); note != "" {
 			fmt.Fprintf(&b, " — %s", note)
