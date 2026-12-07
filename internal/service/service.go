@@ -241,7 +241,7 @@ func (s *Service) Run(ctx context.Context) error {
 			s.endPoll()
 		} else {
 			s.startPoll(func() error {
-				return s.pollPullsWithSettings(ctx, cfg, settings, s.effectiveWatchRepos(cfg))
+				return s.pollPullsWithSettings(ctx, cfg, settings, s.effectiveWatchRepos(cfg), pollOutcome{})
 			})
 		}
 	}
@@ -516,7 +516,9 @@ func (s *Service) refreshDiscoveredRepos(ctx context.Context, cfg store.Config, 
 		repos, authoritative, err := s.github.ListOwnerRepos(ctx, owner)
 		if err != nil {
 			s.logOnce("discover "+owner, err)
-			outcome.ownerFailure(err, s.now())
+			if outcome != nil {
+				outcome.ownerFailure(err, s.now())
+			}
 			continue
 		}
 		s.mu.Lock()
@@ -578,7 +580,7 @@ func (s *Service) effectiveWatchReposLocked(cfg store.Config) []store.RepoConfig
 		// Owner listings only prove visibility, not deletion.
 		for key, status := range s.repoAccess {
 			repoOwner, _, ok := splitRepo(key)
-			if !ok || !strings.EqualFold(repoOwner, owner) || listed[key] || seen[key] {
+			if !ok || !strings.EqualFold(repoOwner, owner) || listed[key] || seen[key] || status.RenamedTo != "" {
 				continue
 			}
 			entry := store.RepoConfig{Name: status.Repo, Watch: true}
@@ -610,17 +612,16 @@ func (s *Service) pollOnceWithSettings(ctx context.Context, cfg store.Config, se
 		return nil
 	}
 	var outcome pollOutcome
-	defer func() { s.recordPoll(ctx, outcome) }()
 	s.refreshDiscoveredRepos(ctx, cfg, &outcome)
-	repos := s.effectiveWatchRepos(cfg)
-	s.checkRepoAccess(ctx, repos)
-	return s.pollPullsWithSettings(ctx, cfg, settings, repos)
+	s.checkRepoAccess(ctx, s.effectiveWatchRepos(cfg))
+	return s.pollPullsWithSettings(ctx, cfg, settings, s.effectiveWatchRepos(cfg), outcome)
 }
 
-func (s *Service) pollPullsWithSettings(ctx context.Context, cfg store.Config, settings store.WatchSettings, repos []store.RepoConfig) error {
+func (s *Service) pollPullsWithSettings(ctx context.Context, cfg store.Config, settings store.WatchSettings, repos []store.RepoConfig, outcome pollOutcome) error {
 	if s.db.Paused() {
 		return nil
 	}
+	defer func() { s.recordPoll(ctx, outcome) }()
 	me, err := s.currentUser(ctx)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {

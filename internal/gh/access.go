@@ -29,7 +29,8 @@ type RepoAccess struct {
 	InviteURL   string      `json:"invite_url,omitempty"`
 	Blocked     bool        `json:"blocked"`
 
-	PublicPullAccess bool `json:"-"`
+	PublicPullAccess bool   `json:"-"`
+	RenamedTo        string `json:"-"`
 }
 
 const accessQuery = `query($owner:String!,$name:String!){
@@ -87,8 +88,14 @@ func (a *AccessCheck) Repo(ctx context.Context, owner, repo string, now time.Tim
 	base := status
 	r := response.Data.Repository
 	knownPublic := false
-	if err == nil && len(response.Errors) == 0 && strings.EqualFold(response.Data.Viewer.Login, a.login) &&
-		r != nil && strings.EqualFold(r.NameWithOwner, fullName) && r.IsPrivate != nil {
+	verified := err == nil && len(response.Errors) == 0 && strings.EqualFold(response.Data.Viewer.Login, a.login) && r != nil && r.NameWithOwner != ""
+	if verified && !strings.EqualFold(r.NameWithOwner, fullName) {
+		if a.client.currentToken() == a.token {
+			status.RenamedTo = r.NameWithOwner
+		}
+		return status
+	}
+	if verified && r.IsPrivate != nil {
 		knownPublic = !*r.IsPrivate
 		if r.PullRequests != nil && r.PullRequests.TotalCount != nil {
 			status.ReadPulls = AccessAvailable

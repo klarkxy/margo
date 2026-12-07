@@ -60,7 +60,7 @@ func (s *Service) CanWriteReview(owner, repo string) error {
 // CheckRepoAccess runs the same read-only diagnosis as the daemon without
 // fetching, scheduling or modifying pulls. It does not require a database.
 func (s *Service) CheckRepoAccess(ctx context.Context, cfg store.Config) []gh.RepoAccess {
-	s.refreshDiscoveredRepos(ctx, cfg)
+	s.refreshDiscoveredRepos(ctx, cfg, nil)
 	s.checkRepoAccess(ctx, s.effectiveWatchRepos(cfg))
 	return s.RepoAccess()
 }

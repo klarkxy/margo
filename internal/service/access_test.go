@@ -130,6 +130,62 @@ func TestOwnerDiscoveryPreservesBlockedRepoWhenVisibilityIsLost(t *testing.T) {
 	}
 }
 
+func TestOwnerDiscoveryReconcilesConfirmedRenameOfBlockedRepo(t *testing.T) {
+	f := newFixture(t, "all")
+	var renamed atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/user":
+			fmt.Fprint(w, `{"login":"reviewer"}`)
+		case "/users/o":
+			fmt.Fprint(w, `{"type":"User"}`)
+		case "/user/repos", "/user/repository_invitations":
+			fmt.Fprint(w, `[]`)
+		case "/users/o/repos":
+			if renamed.Load() {
+				fmt.Fprint(w, `[{"full_name":"o/new","private":true}]`)
+			} else {
+				fmt.Fprint(w, `[{"full_name":"o/old","private":true}]`)
+			}
+		case "/graphql":
+			if renamed.Load() {
+				fmt.Fprint(w, `{"data":{"viewer":{"login":"reviewer"},"repository":{"nameWithOwner":"o/new","isPrivate":true,"viewerPermission":"READ"}}}`)
+			} else {
+				fmt.Fprint(w, `{"data":{"viewer":{"login":"reviewer"},"repository":{"nameWithOwner":"o/old","isPrivate":true,"viewerPermission":null}}}`)
+			}
+		case "/repos/o/new/pulls":
+			fmt.Fprint(w, "["+prJSON(1, "other", "MEMBER", "a", false)+"]")
+		case "/repos/o/old/pulls":
+			t.Error("polled old name despite access block or confirmed rename")
+			http.Redirect(w, r, "/repos/o/new/pulls", http.StatusMovedPermanently)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	client := server.Client()
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	f.svc.github = &gh.Client{BaseURL: server.URL, HTTP: client}
+	f.svc.loadConfig = func() (store.Config, error) {
+		return store.Config{Watch: store.WatchConfig{Owners: []string{"o"}}}, nil
+	}
+	if err := f.db.UpsertPull(store.Pull{Repo: "o/old", Number: 1, State: "open", HeadSHA: "a"}); err != nil {
+		t.Fatal(err)
+	}
+	f.poll(t)
+	if !f.svc.accessBlocked("o/old") {
+		t.Fatal("initial access check should block o/old")
+	}
+	renamed.Store(true)
+	f.advance(time.Hour)
+	f.poll(t)
+	old, oldErr := f.db.GetPull("o/old", 1)
+	current, currentErr := f.db.GetPull("o/new", 1)
+	if oldErr != nil || currentErr != nil || old.State != "closed" || current.State != "open" {
+		t.Fatalf("confirmed rename did not reconcile: old=%s new=%s errors=%v/%v", old.State, current.State, oldErr, currentErr)
+	}
+}
+
 func TestReviewerAccessStartupRevocationAndRecovery(t *testing.T) {
 	f := newFixture(t, "all")
 	var phase, revokedChecks, workingPolls, goodPolls, blockedPolls, mutatingCalls atomic.Int32
