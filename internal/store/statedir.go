@@ -64,6 +64,14 @@ func StateDir() (string, error) {
 	if override != "" {
 		return override, nil
 	}
+	// A test that isolates the cache dir keeps its state beside it, so tests
+	// sharing a process-wide temporary HOME do not share one database.
+	testCacheDir.RLock()
+	cacheOverride := testCacheDir.dir
+	testCacheDir.RUnlock()
+	if cacheOverride != "" {
+		return filepath.Join(cacheOverride, "state"), nil
+	}
 	cache, cacheErr := CacheDir()
 	key := cache
 	if cacheErr != nil {
