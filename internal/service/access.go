@@ -164,7 +164,7 @@ func (s *Service) probeRepoAccess(ctx context.Context, repos []store.RepoConfig,
 				if !rateLimited() {
 					check = accessCheck()
 				}
-				if check == nil || rateLimited() {
+				if check == nil || rateLimited() || check.RateLimited() {
 					if previous.Blocked {
 						previous.CheckedAt = now
 						s.mu.Lock()

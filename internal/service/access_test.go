@@ -306,6 +306,40 @@ func TestBlockedAccessRecheckBacksOffWhenRateLimited(t *testing.T) {
 	}
 }
 
+func TestRepoAccessRoundStopsAfterGraphQLRateLimit(t *testing.T) {
+	for _, code := range []int{http.StatusOK, http.StatusTooManyRequests} {
+		t.Run(fmt.Sprint(code), func(t *testing.T) {
+			f := newFixture(t, "all")
+			var probes atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/user":
+					fmt.Fprint(w, `{"login":"reviewer"}`)
+				case "/graphql":
+					probes.Add(1)
+					w.Header().Set("X-RateLimit-Resource", "graphql")
+					w.WriteHeader(code)
+					fmt.Fprint(w, `{"errors":[{"type":"RATE_LIMITED"}]}`)
+				default:
+					t.Errorf("unexpected request: %s", r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			s := f.svc
+			s.github = &gh.Client{BaseURL: server.URL, HTTP: server.Client()}
+			var repos []store.RepoConfig
+			for i := range 3 * maxPollConcurrency {
+				repos = append(repos, store.RepoConfig{Name: fmt.Sprintf("o/r%d", i)})
+			}
+			s.probeRepoAccess(t.Context(), repos, nil)
+			if got := probes.Load(); got < 1 || got > maxPollConcurrency {
+				t.Fatalf("sent %d GraphQL probes, want at most %d in-flight requests", got, maxPollConcurrency)
+			}
+		})
+	}
+}
+
 func TestPausedStartupDoesNotDelayDueAccessRecheck(t *testing.T) {
 	f := newFixture(t, "all")
 	s := f.svc

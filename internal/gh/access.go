@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -45,7 +46,10 @@ type AccessCheck struct {
 	login       string
 	inviteMu    sync.Mutex
 	invitations map[string]accessInvite
+	rateLimited atomic.Bool
 }
+
+func (a *AccessCheck) RateLimited() bool { return a.rateLimited.Load() }
 
 func (c *Client) NewAccessCheck(ctx context.Context) *AccessCheck {
 	for range 2 {
@@ -92,8 +96,21 @@ func (a *AccessCheck) Repo(ctx context.Context, owner, repo string, now time.Tim
 		if code >= 200 && code < 300 {
 			err = json.Unmarshal(data, &response)
 		} else {
-			err = parseAPIError(http.MethodPost, "/graphql", code, header, data, a.token)
+			apiErr := parseAPIError(http.MethodPost, "/graphql", code, header, data, a.token)
+			if apiErr.RateLimited {
+				a.rateLimited.Store(true)
+			}
+			err = apiErr
 		}
+	}
+	for _, failure := range response.Errors {
+		if failure.Type == "RATE_LIMITED" {
+			a.rateLimited.Store(true)
+			return status
+		}
+	}
+	if header.Get("X-RateLimit-Remaining") == "0" {
+		a.rateLimited.Store(true)
 	}
 	base := status
 	r := response.Data.Repository
