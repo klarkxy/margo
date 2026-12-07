@@ -109,6 +109,26 @@ func TestConfigRejectsUnsupportedProviderProtocol(t *testing.T) {
 	}
 }
 
+func TestLoadConfigMigratesLegacyDeepSeekTemplate(t *testing.T) {
+	dir := t.TempDir()
+	t.Cleanup(SetConfigDirForTest(dir))
+	data := []byte(`{"providers":[{"name":"deepseek","protocol":"openai-completions","base_url":"https://api.deepseek.com/v1","api_key_env":"DEEPSEEK_API_KEY"}]}`)
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, revision, err := LoadConfigRevision()
+	if err != nil || len(cfg.Providers) != 1 || cfg.Providers[0].Protocol != ProtocolOpenAIChat {
+		t.Fatalf("loading legacy DeepSeek template: %#v, %v", cfg.Providers, err)
+	}
+	if _, err := SaveConfigAtRevision(cfg, revision); err != nil {
+		t.Fatalf("saving migrated config: %v", err)
+	}
+	saved, err := os.ReadFile(filepath.Join(dir, "config.json"))
+	if err != nil || !strings.Contains(string(saved), `"protocol": "openai-chat"`) {
+		t.Fatalf("migrated protocol not persisted; read error: %v", err)
+	}
+}
+
 func TestInvalidConfigWithoutFallbackCannotBeOverwritten(t *testing.T) {
 	dir := t.TempDir()
 	t.Cleanup(SetConfigDirForTest(dir))

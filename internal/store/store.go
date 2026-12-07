@@ -246,6 +246,12 @@ func loadConfigRevision(lastGood *Config) (Config, string, error) {
 	if parsed == nil {
 		return invalid(fmt.Errorf("%w: parse %s: config must be a JSON object", ErrInvalidConfig, path))
 	}
+	for i := range cfg.Providers {
+		p := &cfg.Providers[i]
+		if p.Name == "deepseek" && p.Protocol == "openai-completions" && p.BaseURL == "https://api.deepseek.com/v1" {
+			p.Protocol = ProtocolOpenAIChat
+		}
+	}
 	if err := validateConfig(cfg); err != nil {
 		return invalid(fmt.Errorf("%w: validate %s: %w", ErrInvalidConfig, path, err))
 	}
