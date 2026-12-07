@@ -14,6 +14,8 @@ const readDedupMinBytes = 400
 
 const baseVersionPrefix = "base version of "
 
+const hardTruncatedSuffix = "\n[output truncated]\n"
+
 type contextReadWindow struct {
 	tool   string
 	prefix string
@@ -23,8 +25,15 @@ type contextReadWindow struct {
 	bytes  int
 }
 
-func isDedupReadTool(name string) bool {
+func isSingleDedupReadTool(name string) bool {
 	return name == "read_file" || name == "read_base_file"
+}
+
+func effectiveReadToolName(base bool) string {
+	if base {
+		return "read_base_file"
+	}
+	return "read_file"
 }
 
 type readCallArgs struct {
@@ -32,10 +41,33 @@ type readCallArgs struct {
 	Outline bool   `json:"outline"`
 }
 
+type batchReadItemArgs struct {
+	Path    string `json:"path"`
+	Outline bool   `json:"outline"`
+	Base    bool   `json:"base"`
+}
+
+type batchReadCallArgs struct {
+	Files []batchReadItemArgs `json:"files"`
+}
+
 func parseReadCallArgs(args json.RawMessage) (readCallArgs, bool) {
 	var a readCallArgs
 	if err := json.Unmarshal(args, &a); err != nil {
 		return readCallArgs{}, false
+	}
+	return a, true
+}
+
+func parseBatchReadCallArgs(args json.RawMessage) (batchReadCallArgs, bool) {
+	var a batchReadCallArgs
+	if err := json.Unmarshal(args, &a); err != nil || len(a.Files) == 0 {
+		return batchReadCallArgs{}, false
+	}
+	for _, item := range a.Files {
+		if _, ok := cleanDedupPath(item.Path); !ok {
+			return batchReadCallArgs{}, false
+		}
 	}
 	return a, true
 }
@@ -81,9 +113,13 @@ func headerMatchesCall(toolName, rawPath, prefix string) bool {
 }
 
 // parseReadHeader extracts (prefix, first, last, total) from a renderRead
-// output header. Outline outputs ("[outline]") and deduplication receipts are
-// ignored so they never shadow full body reads.
+// output header. Outline outputs ("[outline]"), deduplication receipts, and
+// hard-truncated payloads ("[output truncated]") are ignored so they never
+// shadow unread lines.
 func parseReadHeader(content string) (prefix string, first, last, total int, ok bool) {
+	if strings.HasSuffix(content, hardTruncatedSuffix) {
+		return "", 0, 0, 0, false
+	}
 	rest := content
 	for len(rest) > 0 {
 		line := rest
@@ -128,6 +164,52 @@ func parseReadHeader(content string) (prefix string, first, last, total int, ok 
 	return "", 0, 0, 0, false
 }
 
+// splitBatchReadSections extracts the N bodies framed by "=== [i/N] ===\n"
+// headers in a read_files tool result.
+func splitBatchReadSections(content string, count int) ([]string, bool) {
+	if count <= 0 || strings.HasSuffix(content, hardTruncatedSuffix) {
+		return nil, false
+	}
+	firstHeader := fmt.Sprintf("=== [1/%d] ===\n", count)
+	if !strings.HasPrefix(content, firstHeader) {
+		return nil, false
+	}
+	sections := make([]string, count)
+	pos := len(firstHeader)
+	for i := 2; i <= count; i++ {
+		marker := fmt.Sprintf("\n=== [%d/%d] ===\n", i, count)
+		idx := strings.Index(content[pos:], marker)
+		if idx < 0 {
+			return nil, false
+		}
+		sections[i-2] = content[pos : pos+idx+1]
+		pos += idx + len(marker)
+	}
+	sections[count-1] = content[pos:]
+	if count > 1 && strings.Contains(sections[count-1], fmt.Sprintf("\n=== [%d/%d] ===\n", count, count)) {
+		return nil, false
+	}
+	return sections, true
+}
+
+func extractReadWindow(toolName, rawPath string, outline bool, body string) (contextReadWindow, bool) {
+	if outline || len(body) < readDedupMinBytes {
+		return contextReadWindow{}, false
+	}
+	prefix, first, last, total, ok := parseReadHeader(body)
+	if !ok || !headerMatchesCall(toolName, rawPath, prefix) {
+		return contextReadWindow{}, false
+	}
+	return contextReadWindow{
+		tool:   toolName,
+		prefix: prefix,
+		first:  first,
+		last:   last,
+		total:  total,
+		bytes:  len(body),
+	}, true
+}
+
 // HeadReadWindow returns the repository-relative window from a full read_file result.
 func HeadReadWindow(raw json.RawMessage, output string) (path string, first, last int, ok bool) {
 	args, valid := parseReadCallArgs(raw)
@@ -139,13 +221,14 @@ func HeadReadWindow(raw json.RawMessage, output string) (path string, first, las
 }
 
 // collectContextReads scans existing messages (including inherited history) for
-// successful non-outline read_file / read_base_file results without modifying
-// any prior message.
+// successful non-outline read_file, read_base_file, and read_files results
+// without modifying any prior message.
 func collectContextReads(messages []llm.Message) []contextReadWindow {
 	type pendingCall struct {
 		name    string
 		path    string
 		outline bool
+		batch   []batchReadItemArgs
 		valid   bool
 	}
 	callsByID := map[string]pendingCall{}
@@ -154,7 +237,11 @@ func collectContextReads(messages []llm.Message) []contextReadWindow {
 		for _, p := range msg.Parts {
 			switch p.Kind {
 			case llm.PartToolUse:
-				if p.ToolUse != nil && isDedupReadTool(p.ToolUse.Name) {
+				if p.ToolUse == nil {
+					continue
+				}
+				switch {
+				case isSingleDedupReadTool(p.ToolUse.Name):
 					args, ok := parseReadCallArgs(p.ToolUse.Args)
 					callsByID[p.ToolUse.ID] = pendingCall{
 						name:    p.ToolUse.Name,
@@ -162,49 +249,94 @@ func collectContextReads(messages []llm.Message) []contextReadWindow {
 						outline: args.Outline,
 						valid:   ok,
 					}
+				case p.ToolUse.Name == "read_files":
+					args, ok := parseBatchReadCallArgs(p.ToolUse.Args)
+					callsByID[p.ToolUse.ID] = pendingCall{
+						name:  "read_files",
+						batch: args.Files,
+						valid: ok,
+					}
 				}
 			case llm.PartToolResult:
 				if p.ToolResult == nil || p.ToolResult.IsError {
 					continue
 				}
 				c, ok := callsByID[p.ToolResult.ToolUseID]
-				if !ok || !c.valid || c.outline || len(p.ToolResult.Content) < readDedupMinBytes {
+				if !ok || !c.valid {
 					continue
 				}
-				prefix, first, last, total, parsed := parseReadHeader(p.ToolResult.Content)
-				if !parsed || !headerMatchesCall(c.name, c.path, prefix) {
+				if c.name == "read_files" {
+					sections, ok := splitBatchReadSections(p.ToolResult.Content, len(c.batch))
+					if !ok {
+						continue
+					}
+					for i, sec := range sections {
+						item := c.batch[i]
+						if w, ok := extractReadWindow(effectiveReadToolName(item.Base), item.Path, item.Outline, sec); ok {
+							reads = append(reads, w)
+						}
+					}
 					continue
 				}
-				reads = append(reads, contextReadWindow{
-					tool:   c.name,
-					prefix: prefix,
-					first:  first,
-					last:   last,
-					total:  total,
-					bytes:  len(p.ToolResult.Content),
-				})
+				if w, ok := extractReadWindow(c.name, c.path, c.outline, p.ToolResult.Content); ok {
+					reads = append(reads, w)
+				}
 			}
 		}
 	}
 	return reads
 }
 
-func dedupReadResult(call *llm.ToolUse, content string, prior []contextReadWindow) string {
-	if call == nil || !isDedupReadTool(call.Name) || len(content) < readDedupMinBytes || len(prior) == 0 {
-		return content
+func dedupSingleSection(toolName, rawPath string, outline bool, body string, prior []contextReadWindow) (string, []contextReadWindow) {
+	w, ok := extractReadWindow(toolName, rawPath, outline, body)
+	if !ok {
+		return body, prior
 	}
-	args, ok := parseReadCallArgs(call.Args)
-	if !ok || args.Outline {
-		return content
-	}
-	prefix, first, last, total, ok := parseReadHeader(content)
-	if !ok || !headerMatchesCall(call.Name, args.Path, prefix) {
-		return content
-	}
-	for _, w := range prior {
-		if w.tool == call.Name && w.prefix == prefix && w.total == total && w.first <= first && last <= w.last {
-			return fmt.Sprintf("[Unchanged in context: %s lines %d-%d (of %d lines) are identical to the earlier read of lines %d-%d above.]\n", prefix, first, last, total, w.first, w.last)
+	for _, prev := range prior {
+		if prev.tool == toolName && prev.prefix == w.prefix && prev.total == w.total && prev.first <= w.first && w.last <= prev.last {
+			receipt := fmt.Sprintf("[Unchanged in context: %s lines %d-%d (of %d lines) are identical to the earlier read of lines %d-%d above.]\n", w.prefix, w.first, w.last, w.total, prev.first, prev.last)
+			return receipt, prior
 		}
 	}
-	return content
+	return body, append(prior, w)
+}
+
+func dedupAndRecordCallResult(call *llm.ToolUse, content string, prior []contextReadWindow) (string, []contextReadWindow) {
+	if call == nil {
+		return content, prior
+	}
+	if isSingleDedupReadTool(call.Name) {
+		args, ok := parseReadCallArgs(call.Args)
+		if !ok {
+			return content, prior
+		}
+		return dedupSingleSection(call.Name, args.Path, args.Outline, content, prior)
+	}
+	if call.Name == "read_files" {
+		args, ok := parseBatchReadCallArgs(call.Args)
+		if !ok {
+			return content, prior
+		}
+		sections, ok := splitBatchReadSections(content, len(args.Files))
+		if !ok {
+			return content, prior
+		}
+		n := len(sections)
+		var out strings.Builder
+		changed := false
+		for i, sec := range sections {
+			item := args.Files[i]
+			var nextSec string
+			nextSec, prior = dedupSingleSection(effectiveReadToolName(item.Base), item.Path, item.Outline, sec, prior)
+			if nextSec != sec {
+				changed = true
+			}
+			fmt.Fprintf(&out, "=== [%d/%d] ===\n%s", i+1, n, nextSec)
+		}
+		if !changed {
+			return content, prior
+		}
+		return out.String(), prior
+	}
+	return content, prior
 }

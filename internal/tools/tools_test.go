@@ -141,7 +141,7 @@ func TestGitToolsUseRelativePaths(t *testing.T) {
 
 func TestToolOrderAndSchemas(t *testing.T) {
 	tools := All(Env{})
-	want := []string{"read_file", "read_base_file", "grep", "find_files", "git_log", "blame", "file_stats"}
+	want := []string{"read_file", "read_base_file", "grep", "find_files", "git_log", "blame", "file_stats", "read_files"}
 	if len(tools) != len(want) {
 		t.Fatalf("got %d tools", len(tools))
 	}
@@ -363,6 +363,8 @@ func TestModelFileToolsEnforceDependencyRootPolicy(t *testing.T) {
 						switch tool.Name() {
 						case "read_file", "file_stats":
 							args = fmt.Sprintf(`{"path":%q}`, denied+"/index.js")
+						case "read_files":
+							args = fmt.Sprintf(`{"files":[{"path":"vendor/allowed/index.js"},{"path":%q}]}`, denied+"/index.js")
 						case "grep":
 							args = fmt.Sprintf(`{"glob":%q,"pattern":"fixture"}`, denied+"/**/*.js")
 						case "find_files":
@@ -516,6 +518,16 @@ func TestToolsDenyReviewSensitivePaths(t *testing.T) {
 			out, err := tool.Call(t.Context(), json.RawMessage(`{"path":"settings.txt"}`))
 			if err == nil || !strings.Contains(err.Error(), "denied") || out != "" {
 				t.Errorf("%s admitted a sensitive review path: %q, %v", tool.Name(), out, err)
+			}
+		case "read_files":
+			for _, batchArgs := range []string{
+				`{"files":[{"path":"settings.txt"}]}`,
+				`{"files":[{"path":"normal.txt"},{"path":"settings.txt","base":true}]}`,
+			} {
+				out, err := tool.Call(t.Context(), json.RawMessage(batchArgs))
+				if err == nil || !strings.Contains(err.Error(), "denied") || out != "" {
+					t.Errorf("read_files admitted a sensitive review path (%s): %q, %v", batchArgs, out, err)
+				}
 			}
 		}
 	}
@@ -778,6 +790,7 @@ func TestToolOutputIsDeterministic(t *testing.T) {
 		{"git_log", `{"path":"a.txt"}`},
 		{"blame", `{"path":"a.txt","start_line":1,"end_line":2}`},
 		{"file_stats", `{"path":"a.txt"}`},
+		{"read_files", `{"files":[{"path":"a.txt"},{"path":"a.txt","base":true},{"path":"b.txt"}]}`},
 	}
 	for _, tc := range cases {
 		first := callTool(t, env, tc.name, tc.args)

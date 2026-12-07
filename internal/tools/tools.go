@@ -63,11 +63,16 @@ func All(env Env) []agent.Tool {
 		simpleTool{"git_log", "Show recent commits that touched a path, one line each. Optional max caps the number of commits (20 by default).", logSchema(), env.gitLog},
 		simpleTool{"blame", "Show which commit last changed each line in a range of the head version. An end_line of 0 reads to the end of the file.", blameSchema(), env.blame},
 		simpleTool{"file_stats", "Report the size of a file. Use this tool instead of counting characters with a regular expression. The result is \"path: N lines, C characters, B bytes, longest line L chars\"; with a line range the character count of every line of that range follows as \"line:chars\". Characters and bytes cover the whole file including the line endings.", statsSchema(), env.fileStats},
+		simpleTool{"read_files", "Read up to 16 files or line ranges concurrently in one call. Each item in files takes path and optional start_line, end_line, outline, and base (true reads the base version before the change; false reads the head version). Sections are returned in request order under \"=== [i/N] ===\" headers and share one output size cap.", batchRangeSchema(), env.readFiles},
 	}
 }
 
 func rangeSchema() json.RawMessage {
 	return json.RawMessage(`{"type":"object","required":["path"],"properties":{"path":{"type":"string"},"start_line":{"type":"integer"},"end_line":{"type":"integer"},"outline":{"type":"boolean"}}}`)
+}
+
+func batchRangeSchema() json.RawMessage {
+	return json.RawMessage(`{"type":"object","required":["files"],"properties":{"files":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","required":["path"],"properties":{"path":{"type":"string"},"start_line":{"type":"integer"},"end_line":{"type":"integer"},"outline":{"type":"boolean"},"base":{"type":"boolean"}}}}}}`)
 }
 
 func grepSchema() json.RawMessage {
