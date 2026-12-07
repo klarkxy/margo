@@ -727,7 +727,7 @@ func (s *Service) reconcileVanishedRepos(ctx context.Context, repos []store.Repo
 	s.mu.Unlock()
 	vanished := map[string]bool{}
 	for _, pull := range s.db.AllOpenPulls() {
-		if pull.State != "open" || watched[strings.ToLower(pull.Repo)] || s.accessBlocked(pull.Repo) {
+		if pull.State != "open" || watched[strings.ToLower(pull.Repo)] {
 			continue
 		}
 		owner, _, ok := splitRepo(strings.ToLower(pull.Repo))
@@ -755,6 +755,14 @@ func (s *Service) reconcileVanishedRepos(ctx context.Context, repos []store.Repo
 			}
 		}
 	}
+	s.mu.Lock()
+	for repo := range s.repoAccess {
+		owner, _, ok := splitRepo(repo)
+		if ok && knownOwner[owner] && !watched[repo] {
+			delete(s.repoAccess, repo)
+		}
+	}
+	s.mu.Unlock()
 	return failed
 }
 

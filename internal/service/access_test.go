@@ -51,6 +51,59 @@ func TestStartupSchedulesOtherReposWhilePRPollIsStalled(t *testing.T) {
 	})
 }
 
+func TestAuthoritativeOwnerDiscoveryRetiresVanishedBlockedRepo(t *testing.T) {
+	f := newFixture(t, "all")
+	var deleted atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/user":
+			fmt.Fprint(w, `{"login":"reviewer"}`)
+		case "/users/o":
+			fmt.Fprint(w, `{"type":"User"}`)
+		case "/user/repos", "/user/repository_invitations":
+			fmt.Fprint(w, `[]`)
+		case "/users/o/repos":
+			if deleted.Load() {
+				fmt.Fprint(w, `[]`)
+			} else {
+				fmt.Fprint(w, `[{"full_name":"o/r","name":"r","private":true}]`)
+			}
+		case "/graphql":
+			if deleted.Load() {
+				http.NotFound(w, r)
+			} else {
+				fmt.Fprint(w, `{"data":{"viewer":{"login":"reviewer"},"repository":{"nameWithOwner":"o/r","isPrivate":true,"viewerPermission":null}}}`)
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	s := f.svc
+	s.github = &gh.Client{BaseURL: server.URL, HTTP: server.Client()}
+	cfg := store.Config{Watch: store.WatchConfig{Owners: []string{"o"}}}
+	s.loadConfig = func() (store.Config, error) { return cfg, nil }
+	if err := f.db.UpsertPull(store.Pull{Repo: "o/r", Number: 1, State: "open", HeadSHA: "a"}); err != nil {
+		t.Fatal(err)
+	}
+	jobID, err := f.db.EnqueueJob(store.JobKindWatch, "o/r", 1, "a", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.poll(t)
+	if !s.accessBlocked("o/r") {
+		t.Fatal("initial access check should block o/r")
+	}
+	deleted.Store(true)
+	f.advance(time.Hour)
+	f.poll(t)
+	pull, pullErr := f.db.GetPull("o/r", 1)
+	job, jobErr := f.db.GetJob(jobID)
+	if pullErr != nil || jobErr != nil || pull.State != "closed" || job.Status != store.JobStatusCanceled || len(s.RepoAccess()) != 0 {
+		t.Fatalf("vanished repo retained: pull=%s job=%s status=%+v errors=%v/%v", pull.State, job.Status, s.RepoAccess(), pullErr, jobErr)
+	}
+}
+
 func TestReviewerAccessStartupRevocationAndRecovery(t *testing.T) {
 	f := newFixture(t, "all")
 	var phase, revokedChecks, workingPolls, goodPolls, blockedPolls, mutatingCalls atomic.Int32

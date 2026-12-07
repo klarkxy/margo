@@ -77,7 +77,12 @@ func (s *Service) checkRepoAccess(ctx context.Context, cfg store.Config, repos [
 		}
 		owner, _, _ := splitRepo(old.Repo)
 		if old.Blocked && slices.ContainsFunc(watchedOwners(cfg), func(watched string) bool { return strings.EqualFold(watched, owner) }) {
-			repos = append(repos, store.RepoConfig{Name: old.Repo})
+			s.mu.Lock()
+			authoritative := s.discoveryAuthoritative[strings.ToLower(owner)]
+			s.mu.Unlock()
+			if !authoritative {
+				repos = append(repos, store.RepoConfig{Name: old.Repo})
+			}
 		} else {
 			s.mu.Lock()
 			delete(s.repoAccess, key)
