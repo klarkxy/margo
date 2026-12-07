@@ -577,9 +577,17 @@ func (m *Model) refreshSnapshot() (api.Status, []store.Job, []store.Pull, []stor
 }
 
 func (m *Model) TrayState() State {
-	_, jobs, _, drafts, _, online := m.Snapshot()
+	status, jobs, _, drafts, _, online := m.Snapshot()
 	if !online {
 		return StateOffline
+	}
+	if health := status.Health; health != nil {
+		switch health.Readiness {
+		case api.DaemonStarting:
+			return StateOffline
+		case api.DaemonRecoveryFailed:
+			return StateError
+		}
 	}
 	resolved := resolvedDrafts(drafts)
 	for _, job := range jobs {
@@ -601,7 +609,7 @@ func (m *Model) TrayState() State {
 }
 
 func (m *Model) Tooltip() string {
-	_, jobs, _, drafts, err, online, refresh := m.refreshSnapshot()
+	status, jobs, _, drafts, err, online, refresh := m.refreshSnapshot()
 	if !online {
 		label := refresh.offlineLabel(err)
 		tip := "Margo: " + m.Text(label)
@@ -628,12 +636,19 @@ func (m *Model) Tooltip() string {
 			pending++
 		}
 	}
-	tip := fmt.Sprintf(m.Text("tipCounts"), running, queued, pending, errorsCount)
+	var lines []string
+	if health := status.Health; health != nil {
+		if label := daemonReadinessLabel(health); label != "" {
+			lines = append(lines, "Margo: "+m.Text(label))
+		}
+		lines = append(lines, m.discoveryHealthLabels(health)...)
+	}
+	lines = append(lines, fmt.Sprintf(m.Text("tipCounts"), running, queued, pending, errorsCount))
 	if refresh.jobs.err != nil || refresh.pulls.err != nil || refresh.drafts.err != nil || refresh.config.err != nil ||
 		(m.WindowVisible() && refresh.metrics.err != nil) {
-		tip += "\n" + m.Text("refreshDegraded")
+		lines = append(lines, m.Text("refreshDegraded"))
 	}
-	return tip
+	return strings.Join(lines, "\n")
 }
 
 func (m *Model) Groups() []RepoGroup {

@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"net/http"
 	"strings"
 	"time"
 
@@ -66,13 +67,17 @@ func (o *pollOutcome) rateLimited(reset, now time.Time) {
 
 func (o *pollOutcome) recordRateError(err error, now time.Time) {
 	var apiErr *gh.APIError
-	if errors.As(err, &apiErr) && apiErr.RateLimited {
-		reset := apiErr.ResetAt
-		if apiErr.RetryAfter > 0 {
-			reset = now.Add(apiErr.RetryAfter)
-		}
-		o.rateLimited(reset, now)
+	if !errors.As(err, &apiErr) {
+		return
 	}
+	if !apiErr.RateLimited && !(apiErr.Status == http.StatusForbidden && strings.Contains(strings.ToLower(apiErr.Message), "rate limit")) {
+		return
+	}
+	reset := apiErr.ResetAt
+	if apiErr.RetryAfter > 0 {
+		reset = now.Add(apiErr.RetryAfter)
+	}
+	o.rateLimited(reset, now)
 }
 
 func (o *pollOutcome) ownerFailure(err error, now time.Time) {

@@ -170,7 +170,7 @@ func TestPollHealthRateLimits(t *testing.T) {
 		{name: "multi initial core gate at ten", repos: 3, remaining: "10", wantReset: true, skipped: 3},
 		{name: "multi gate after first repo", repos: 3, remaining: "11", wantReset: true, repoQuota: "9", skipped: 2},
 		{name: "multi typed without reset", repos: 3, rejectStatus: http.StatusTooManyRequests, failed: 1},
-		{name: "secondary forbidden with unrelated core reset", repos: 1, repoQuota: "42", rejectStatus: http.StatusForbidden, rejectMessage: "You have exceeded a secondary rate limit", failed: 1},
+		{name: "secondary forbidden with unrelated core reset", repos: 1, repoQuota: "42", rejectStatus: http.StatusForbidden, rejectMessage: "You have exceeded a secondary RATE LIMIT", failed: 1},
 		{name: "secondary too many requests with unrelated core reset", repos: 3, repoQuota: "42", rejectStatus: http.StatusTooManyRequests, failed: 1},
 		{name: "primary forbidden with core reset", repos: 1, repoQuota: "0", rejectStatus: http.StatusForbidden, wantReset: true, failed: 1},
 		{name: "secondary forbidden with retry-after", repos: 1, repoQuota: "42", rejectStatus: http.StatusForbidden, retryAfter: true, failed: 1},

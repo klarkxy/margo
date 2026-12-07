@@ -55,7 +55,7 @@ func TestAPIErrorMetadata(t *testing.T) {
 		{name: "server error", status: 500, wantTrans: true},
 		{name: "too many requests", status: 429, headers: map[string]string{"Retry-After": "7"}, wantTrans: true, wantRate: true, wantRetry: 7 * time.Second},
 		{name: "primary rate limit", status: 403, headers: map[string]string{"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1735689600"}, wantTrans: true, wantRate: true, wantReset: true},
-		{name: "secondary forbidden", status: 403, headers: map[string]string{"X-RateLimit-Remaining": "42", "X-RateLimit-Reset": "1735689600"}, message: "You have exceeded a secondary RATE LIMIT", wantTrans: true, wantRate: true},
+		{name: "secondary forbidden without retry hint is not transient", status: 403, headers: map[string]string{"X-RateLimit-Remaining": "42", "X-RateLimit-Reset": "1735689600"}, message: "You have exceeded a secondary RATE LIMIT"},
 		{name: "secondary too many requests", status: 429, headers: map[string]string{"X-RateLimit-Remaining": "42", "X-RateLimit-Reset": "1735689600"}, wantTrans: true, wantRate: true},
 		{name: "secondary retry-after", status: 403, headers: map[string]string{"X-RateLimit-Remaining": "42", "X-RateLimit-Reset": "1735689600", "Retry-After": "7"}, wantTrans: true, wantRate: true, wantRetry: 7 * time.Second},
 		{name: "unrelated forbidden", status: 403, headers: map[string]string{"X-RateLimit-Remaining": "42", "X-RateLimit-Reset": "1735689600"}},

@@ -1411,7 +1411,7 @@ func TestDaemonHealthTicker(t *testing.T) {
 		pulse  bool
 	}{
 		{"legacy pause", nil, true, "paused", false},
-		{"starting", &api.DaemonHealth{Readiness: api.DaemonStarting}, true, "serviceStarting", true},
+		{"starting", &api.DaemonHealth{Readiness: api.DaemonStarting}, true, "daemonStarting", true},
 		{"recovery failed", &api.DaemonHealth{Readiness: api.DaemonRecoveryFailed}, true, "serviceRecoveryFailed", true},
 		{"discovery pause with running jobs", &api.DaemonHealth{Readiness: api.DaemonReady, DiscoveryPaused: true}, true, "online", true},
 		{"offline with old snapshot", &api.DaemonHealth{Readiness: api.DaemonStarting}, false, "offline", false},
@@ -1437,11 +1437,49 @@ func TestDaemonHealthTicker(t *testing.T) {
 	reset := now.Add(time.Hour)
 	status.Health.LastSuccessfulPollAt = &now
 	status.Health.PollSummary = &api.PollSummary{FailedOwners: 1, FailedRepos: 2, SkippedRepos: 3, RateLimited: true, RateLimitResetAt: &reset}
-	want := []string{"Discovery paused", "Last successful poll: 2026-01-01 00:00:00", "Failed owners: 1, failed repos: 2, skipped repos: 3", "GitHub API rate limited (reset 2026-01-01 01:00:00)"}
+	want := []string{"Discovery paused", "Last successful poll: " + now.Format("2006-01-02 15:04:05 -07:00"), "Failed owners: 1, failed repos: 2, skipped repos: 3", "GitHub API rate limited (reset " + reset.Format("2006-01-02 15:04:05 -07:00") + ")"}
 	if got := m.discoveryHealthLabels(status.Health); !reflect.DeepEqual(got, want) {
 		t.Fatalf("degraded health labels = %v, want %v", got, want)
 	}
 	_ = ui.Render(m.View, 900, 600, 1)
+}
+
+func TestClosedTrayDaemonHealth(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.Local)
+	reset := now.Add(time.Hour)
+	issue := &api.PollSummary{FailedRepos: 2, SkippedRepos: 3, RateLimited: true, RateLimitResetAt: &reset}
+	for _, tc := range []struct {
+		name   string
+		health *api.DaemonHealth
+		state  State
+		tip    []string
+	}{
+		{"legacy", nil, StateBusy, []string{"Margo: 1 running, 0 queued, 0 pending, 0 errors"}},
+		{"starting", &api.DaemonHealth{Readiness: api.DaemonStarting}, StateOffline, []string{"Margo: Daemon not ready", "No successful poll yet"}},
+		{"recovery failed", &api.DaemonHealth{Readiness: api.DaemonRecoveryFailed, DiscoveryPaused: true}, StateError, []string{"Margo: JOB RECOVERY FAILED", "Discovery paused", "No successful poll yet"}},
+		{"ready and paused", &api.DaemonHealth{Readiness: api.DaemonReady, DiscoveryPaused: true, LastSuccessfulPollAt: &now}, StateBusy, []string{"Discovery paused", "Last successful poll: " + now.Format("2006-01-02 15:04:05 -07:00")}},
+		{"ready with poll issues", &api.DaemonHealth{Readiness: api.DaemonReady, LastSuccessfulPollAt: &now, PollSummary: issue}, StateBusy, []string{
+			"Last successful poll: " + now.Format("2006-01-02 15:04:05 -07:00"),
+			"Failed owners: 0, failed repos: 2, skipped repos: 3",
+			"GitHub API rate limited (reset " + reset.Format("2006-01-02 15:04:05 -07:00") + ")",
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeClient{status: api.Status{Language: "en", Health: tc.health}, jobs: []store.Job{{ID: 1, Status: store.JobStatusRunning}}}
+			m := NewModel(f)
+			m.SetWindowVisible(false)
+			if _, err := m.Refresh(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if got := m.TrayState(); got != tc.state {
+				t.Fatalf("tray state = %v, want %v", got, tc.state)
+			}
+			got := strings.Split(m.Tooltip(), "\n")
+			if len(got) < len(tc.tip) || !reflect.DeepEqual(got[:len(tc.tip)], tc.tip) {
+				t.Fatalf("tooltip = %q, want prefix %q", got, tc.tip)
+			}
+		})
+	}
 }
 
 func TestServiceVersionWarningDistinguishesLegacyAndUnreportedBuilds(t *testing.T) {

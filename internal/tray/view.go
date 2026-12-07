@@ -424,7 +424,7 @@ func (m *Model) tickerBar(c *ui.Context, status api.Status, jobs []store.Job, dr
 	switch {
 	case !online || statusKey == "serviceRecoveryFailed":
 		dotColor = dohnaCoral
-	case statusKey == "paused" || statusKey == "serviceStarting":
+	case statusKey == "paused" || statusKey == "daemonStarting":
 		dotColor = dohnaYellow
 	case running > 0:
 		dotColor = dohnaCyan
@@ -491,17 +491,26 @@ func tickerServiceState(status api.Status, online bool, offlineLabel string, run
 	}
 	pulse := running && visible
 	if health := status.Health; health != nil {
-		switch health.Readiness {
-		case api.DaemonStarting:
-			return "serviceStarting", pulse
-		case api.DaemonRecoveryFailed:
-			return "serviceRecoveryFailed", pulse
+		if label := daemonReadinessLabel(health); label != "" {
+			return label, pulse
 		}
 	} else if status.Paused {
 		return "paused", false
 	}
 	return "online", pulse
 }
+
+func daemonReadinessLabel(health *api.DaemonHealth) string {
+	switch health.Readiness {
+	case api.DaemonStarting:
+		return "daemonStarting"
+	case api.DaemonRecoveryFailed:
+		return "serviceRecoveryFailed"
+	}
+	return ""
+}
+
+const pollTimestampFormat = "2006-01-02 15:04:05 -07:00"
 
 func (m *Model) discoveryHealthLabels(health *api.DaemonHealth) []string {
 	var labels []string
@@ -510,7 +519,7 @@ func (m *Model) discoveryHealthLabels(health *api.DaemonHealth) []string {
 	}
 	lastSuccess := m.Text("pollNoSuccess")
 	if at := health.LastSuccessfulPollAt; at != nil {
-		lastSuccess = fmt.Sprintf(m.Text("pollLastSuccess"), at.Local().Format("2006-01-02 15:04:05"))
+		lastSuccess = fmt.Sprintf(m.Text("pollLastSuccess"), at.Local().Format(pollTimestampFormat))
 	}
 	labels = append(labels, lastSuccess)
 	if summary := health.PollSummary; summary != nil {
@@ -526,7 +535,7 @@ func (m *Model) discoveryHealthLabels(health *api.DaemonHealth) []string {
 		if summary.RateLimited {
 			rateLimit := m.Text("pollRateLimited")
 			if at := summary.RateLimitResetAt; at != nil {
-				rateLimit = fmt.Sprintf(m.Text("pollRateLimitReset"), at.Local().Format("2006-01-02 15:04:05"))
+				rateLimit = fmt.Sprintf(m.Text("pollRateLimitReset"), at.Local().Format(pollTimestampFormat))
 			}
 			labels = append(labels, rateLimit)
 		}

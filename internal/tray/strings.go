@@ -25,6 +25,7 @@ var stringTable = map[string]map[string]string{
 		"refreshStale":       "%s：旧数据（上次刷新 %s）— %s",
 		"refreshDegraded":    "部分数据未更新",
 
+		"daemonStarting":        "后台尚未就绪",
 		"serviceRecoveryFailed": "任务恢复失败",
 		"discoveryPaused":       "发现轮询已暂停",
 		"pollNoSuccess":         "尚无成功的轮询",
@@ -283,6 +284,7 @@ var stringTable = map[string]map[string]string{
 		"refreshStale":       "%s：古いデータ（最終更新 %s）— %s",
 		"refreshDegraded":    "一部のデータを更新できません",
 
+		"daemonStarting":        "バックグラウンド準備中",
 		"serviceRecoveryFailed": "ジョブの復旧に失敗",
 		"discoveryPaused":       "リポジトリ監視を一時停止中",
 		"pollNoSuccess":         "ポーリング成功なし",
@@ -541,6 +543,7 @@ var stringTable = map[string]map[string]string{
 		"refreshStale":       "%s stale (last refreshed %s): %s",
 		"refreshDegraded":    "Some data did not refresh",
 
+		"daemonStarting":        "Daemon not ready",
 		"serviceRecoveryFailed": "JOB RECOVERY FAILED",
 		"discoveryPaused":       "Discovery paused",
 		"pollNoSuccess":         "No successful poll yet",

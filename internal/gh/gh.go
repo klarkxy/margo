@@ -427,7 +427,7 @@ func parseAPIError(method, path string, status int, header http.Header, data []b
 		}
 	}
 	apiErr.RateLimited = status == http.StatusTooManyRequests || (status == http.StatusForbidden &&
-		(quotaExhausted || apiErr.RetryAfter > 0 || strings.Contains(strings.ToLower(message), "rate limit")))
+		(quotaExhausted || apiErr.RetryAfter > 0))
 	return apiErr
 }
 
