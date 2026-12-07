@@ -138,6 +138,8 @@ func (m *Model) notificationObject(c *ui.Context, target *notificationDetail) {
 				var dropped []string
 				if draft.Posted != nil {
 					dropped = draft.Posted.Dropped
+				} else {
+					dropped = m.DropList(draft.ID)
 				}
 				dohnaSectionHeader(c, fmt.Sprintf("#%d", draft.Number), m.Text("findings"), false)
 				for _, f := range draft.Findings {

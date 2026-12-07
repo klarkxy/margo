@@ -150,6 +150,7 @@ func TestNotificationDraftShowsUnpublishedFindingDetails(t *testing.T) {
 	}
 	m.SetExpanded("b", true)
 	m.SetExpanded("i", true)
+	m.SetDropped(d.ID, "k", true)
 	tt := ui.NewTester(func(c *ui.Context) {
 		m.notificationObject(c, &notificationDetail{repo: "o/r", number: 7, draft: &d, preview: "Not posted:\n- b: dropped\n- i: investigate"})
 	}, 1180, 760)
@@ -173,6 +174,23 @@ func TestNotificationDraftShowsUnpublishedFindingDetails(t *testing.T) {
 	}
 	if _, ok := tt.AccessByRole(ui.RoleButton, skipped); ok {
 		t.Error("focused draft exposes a clickable skipped marker")
+	}
+}
+
+func TestNotificationOpenDraftShowsLocalSkip(t *testing.T) {
+	m := NewModel(&fakeClient{})
+	d := draft("open")
+	d.Findings = []finding.Finding{{ID: "b", Kind: finding.KindBug, Title: "Locally skipped bug"}}
+	m.SetDropped(d.ID, "b", true)
+	tt := ui.NewTester(func(c *ui.Context) {
+		m.notificationObject(c, &notificationDetail{repo: "o/r", number: 7, draft: &d})
+	}, 1180, 760)
+	skipped := m.Text("skippedBtn")
+	if _, ok := tt.Find(skipped); !ok {
+		t.Fatal("open draft notification did not show the local skip")
+	}
+	if _, ok := tt.AccessByRole(ui.RoleButton, skipped); ok {
+		t.Error("open draft notification exposes a clickable skipped marker")
 	}
 }
 
