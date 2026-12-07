@@ -225,6 +225,54 @@ func TestAbsentUnblockedOwnerRepoIsReconciled(t *testing.T) {
 	}
 }
 
+func TestOwnerDiscoveryChecksVanishedPrivateRepoBeforeReconciliation(t *testing.T) {
+	f := newFixture(t, "all")
+	s := f.svc
+	var probes atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/user":
+			fmt.Fprint(w, `{"login":"reviewer"}`)
+		case "/users/o":
+			fmt.Fprint(w, `{"type":"User"}`)
+		case "/users/o/repos", "/user/repos", "/user/repository_invitations":
+			fmt.Fprint(w, `[]`)
+		case "/graphql":
+			probes.Add(1)
+			fmt.Fprint(w, `{"data":{"viewer":{"login":"reviewer"},"repository":null},"errors":[{"type":"NOT_FOUND","path":["repository"]}]}`)
+		default:
+			t.Errorf("unexpected request: %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	s.github = &gh.Client{BaseURL: server.URL, HTTP: server.Client()}
+	s.loadConfig = func() (store.Config, error) {
+		return store.Config{Watch: store.WatchConfig{Owners: []string{"o"}}}, nil
+	}
+	s.discovered["o"] = []gh.Repo{{FullName: "o/private", Private: true}, {FullName: "o/public"}}
+	for _, repo := range []string{"o/private", "o/public"} {
+		if err := f.db.UpsertPull(store.Pull{Repo: repo, Number: 1, State: "open", HeadSHA: "a"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	draft := store.Draft{Owner: "o", Repo: "private", Number: 1, HeadSHA: "a"}
+	if err := f.db.SaveDraft(&draft); err != nil {
+		t.Fatal(err)
+	}
+	f.poll(t)
+	status := s.RepoAccess()
+	private, privateErr := f.db.GetPull("o/private", 1)
+	public, publicErr := f.db.GetPull("o/public", 1)
+	saved, draftErr := f.db.LoadDraft(draft.ID)
+	if probes.Load() != 1 || len(status) != 1 || status[0].WriteReview != gh.AccessNoAccess || !status[0].Blocked ||
+		private.State != "open" || public.State != "closed" || saved.Status != store.DraftOpen ||
+		privateErr != nil || publicErr != nil || draftErr != nil {
+		t.Fatalf("unexpected reconciliation: probes=%d access=%+v private=%s public=%s draft=%s errors=%v/%v/%v",
+			probes.Load(), status, private.State, public.State, saved.Status, privateErr, publicErr, draftErr)
+	}
+}
+
 func TestBlockedAccessRecheckBacksOffWhenRateLimited(t *testing.T) {
 	f := newFixture(t, "all")
 	var requests atomic.Int32
@@ -325,7 +373,8 @@ func TestReviewerAccessStartupRevocationAndRecovery(t *testing.T) {
 				revokedChecks.Add(1)
 				switch phase.Load() {
 				case 1:
-					role = "null"
+					fmt.Fprint(w, `{"data":{"viewer":{"login":"Reviewer"},"repository":null},"errors":[{"type":"NOT_FOUND","path":["repository"]}]}`)
+					return
 				case 2:
 					w.Header().Set("Retry-After", "1")
 					http.Error(w, "rate limited", http.StatusForbidden)
@@ -334,11 +383,7 @@ func TestReviewerAccessStartupRevocationAndRecovery(t *testing.T) {
 			}
 			fmt.Fprintf(w, `{"data":{"viewer":{"login":"Reviewer"},"repository":{"nameWithOwner":"o/%s","isPrivate":true,"viewerPermission":%s,"pullRequests":{"totalCount":0}}}}`, name, role)
 		case "/user/repository_invitations":
-			if phase.Load() == 1 {
-				fmt.Fprint(w, `[{"repository":{"full_name":"O/Invited"},"html_url":"https://github.com/o/invited/invitations"},{"repository":{"full_name":"o/working","private":true}}]`)
-			} else {
-				fmt.Fprint(w, `[{"repository":{"full_name":"O/Invited"},"html_url":"https://github.com/o/invited/invitations"}]`)
-			}
+			fmt.Fprint(w, `[{"repository":{"full_name":"O/Invited"},"html_url":"https://github.com/o/invited/invitations"}]`)
 		case "/repos/o/working/pulls":
 			workingPolls.Add(1)
 			fmt.Fprint(w, `[]`)
@@ -420,7 +465,7 @@ func TestReviewerAccessStartupRevocationAndRecovery(t *testing.T) {
 	phase.Store(1)
 	f.advance(2 * time.Minute)
 	f.poll(t)
-	statusFor("working", gh.AccessAvailable, gh.AccessPending, true)
+	statusFor("working", gh.AccessNoAccess, gh.AccessNoAccess, true)
 	draft := store.Draft{Owner: "o", Repo: "working", Number: 1, HeadSHA: "a", Findings: nil}
 	if err := f.db.SaveDraft(&draft); err != nil {
 		t.Fatal(err)

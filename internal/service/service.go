@@ -57,6 +57,7 @@ type Service struct {
 	discovered             map[string][]gh.Repo
 	discoveryAt            map[string]time.Time
 	discoveryAuthoritative map[string]bool
+	vanishedPrivate        map[string]bool
 	lastPoll               time.Time
 	polling                bool
 	health                 Health
@@ -235,11 +236,12 @@ func (s *Service) Run(ctx context.Context) error {
 	s.mu.Unlock()
 	if err == nil && ctx.Err() == nil {
 		accessCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		s.CheckRepoAccess(accessCtx, cfg)
+		var outcome pollOutcome
+		s.checkWatchedRepoAccess(accessCtx, cfg, &outcome)
 		cancel()
 		if !s.db.Paused() {
 			s.startPoll(func() error {
-				return s.pollPullsWithSettings(ctx, cfg, settings, s.effectiveWatchRepos(cfg), pollOutcome{})
+				return s.pollPullsWithSettings(ctx, cfg, settings, s.effectiveWatchRepos(cfg), outcome)
 			})
 		}
 	}
@@ -520,6 +522,23 @@ func (s *Service) refreshDiscoveredRepos(ctx context.Context, cfg store.Config, 
 			continue
 		}
 		s.mu.Lock()
+		if authoritative {
+			listed := make(map[string]bool, len(repos))
+			for _, repo := range repos {
+				name := strings.ToLower(discoveredRepoName(owner, repo))
+				listed[name] = true
+				delete(s.vanishedPrivate, name)
+			}
+			for _, repo := range s.discovered[key] {
+				name := strings.ToLower(discoveredRepoName(owner, repo))
+				if name != "" && repo.Private && !repo.Fork && !repo.Archived && !repo.Disabled && !listed[name] {
+					if s.vanishedPrivate == nil {
+						s.vanishedPrivate = map[string]bool{}
+					}
+					s.vanishedPrivate[name] = true
+				}
+			}
+		}
 		s.discoveryAt[key] = s.now()
 		s.discovered[key] = repos
 		s.discoveryAuthoritative[key] = authoritative
@@ -611,7 +630,7 @@ func (s *Service) pollOnceWithSettings(ctx context.Context, cfg store.Config, se
 	}
 	var outcome pollOutcome
 	s.refreshDiscoveredRepos(ctx, cfg, &outcome)
-	if s.checkRepoAccess(ctx, s.effectiveWatchRepos(cfg)) {
+	if s.checkRepoAccess(ctx, cfg) {
 		s.refreshDiscoveredRepos(ctx, cfg, &outcome)
 	}
 	return s.pollPullsWithSettings(ctx, cfg, settings, s.effectiveWatchRepos(cfg), outcome)
@@ -744,14 +763,20 @@ func (s *Service) reconcileVanishedRepos(ctx context.Context, repos []store.Repo
 	s.mu.Unlock()
 	vanished := map[string]bool{}
 	for _, pull := range s.db.AllOpenPulls() {
-		if pull.State != "open" || watched[strings.ToLower(pull.Repo)] {
+		key := strings.ToLower(pull.Repo)
+		if pull.State != "open" || watched[key] {
 			continue
 		}
 		owner, _, ok := splitRepo(strings.ToLower(pull.Repo))
 		if ok && configuredOwners[owner] && !knownOwner[owner] {
 			continue
 		}
-		vanished[strings.ToLower(pull.Repo)] = true
+		s.mu.Lock()
+		waitingForProbe := s.vanishedPrivate[key]
+		s.mu.Unlock()
+		if !configuredOwners[owner] || !waitingForProbe {
+			vanished[key] = true
+		}
 	}
 	var failed map[string]error
 	for repo := range vanished {

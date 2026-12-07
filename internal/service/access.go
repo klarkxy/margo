@@ -60,26 +60,56 @@ func (s *Service) CanWriteReview(owner, repo string) error {
 // CheckRepoAccess runs the same read-only diagnosis as the daemon without
 // fetching, scheduling or modifying pulls. It does not require a database.
 func (s *Service) CheckRepoAccess(ctx context.Context, cfg store.Config) []gh.RepoAccess {
-	s.refreshDiscoveredRepos(ctx, cfg, nil)
-	s.checkRepoAccess(ctx, s.effectiveWatchRepos(cfg))
+	s.checkWatchedRepoAccess(ctx, cfg, nil)
 	return s.RepoAccess()
 }
 
-func (s *Service) checkRepoAccess(ctx context.Context, repos []store.RepoConfig) bool {
+func (s *Service) checkWatchedRepoAccess(ctx context.Context, cfg store.Config, outcome *pollOutcome) {
+	s.refreshDiscoveredRepos(ctx, cfg, outcome)
+	s.checkRepoAccess(ctx, cfg)
+}
+
+func (s *Service) checkRepoAccess(ctx context.Context, cfg store.Config) bool {
+	repos := s.effectiveWatchRepos(cfg)
+	confirmMissing := make(map[string]bool)
+	for _, repo := range cfg.Repos {
+		if repo.Watch {
+			confirmMissing[strings.ToLower(repo.Name)] = true
+		}
+	}
+	s.mu.Lock()
+	owners := map[string]bool{}
+	for _, owner := range watchedOwners(cfg) {
+		owners[strings.ToLower(owner)] = true
+		for _, repo := range s.discovered[strings.ToLower(owner)] {
+			if repo.Private {
+				confirmMissing[strings.ToLower(discoveredRepoName(owner, repo))] = true
+			}
+		}
+	}
 	watched := make(map[string]bool, len(repos))
 	for _, repo := range repos {
 		watched[strings.ToLower(repo.Name)] = true
 	}
-	for _, old := range s.RepoAccess() {
-		key := strings.ToLower(old.Repo)
-		if watched[key] {
+	for key := range s.vanishedPrivate {
+		owner, _, _ := splitRepo(key)
+		if !owners[owner] {
+			delete(s.vanishedPrivate, key)
 			continue
 		}
-		s.mu.Lock()
-		delete(s.repoAccess, key)
-		s.mu.Unlock()
+		confirmMissing[key] = true
+		if !watched[key] {
+			repos = append(repos, store.RepoConfig{Name: key})
+			watched[key] = true
+		}
 	}
-	return s.probeRepoAccess(ctx, repos)
+	for key := range s.repoAccess {
+		if !watched[key] {
+			delete(s.repoAccess, key)
+		}
+	}
+	s.mu.Unlock()
+	return s.probeRepoAccess(ctx, repos, confirmMissing)
 }
 
 func (s *Service) recheckBlockedAccess(ctx context.Context) {
@@ -92,10 +122,10 @@ func (s *Service) recheckBlockedAccess(ctx context.Context) {
 		}
 	}
 	s.mu.Unlock()
-	s.probeRepoAccess(ctx, due)
+	s.probeRepoAccess(ctx, due, nil)
 }
 
-func (s *Service) probeRepoAccess(ctx context.Context, repos []store.RepoConfig) bool {
+func (s *Service) probeRepoAccess(ctx context.Context, repos []store.RepoConfig, confirmMissing map[string]bool) bool {
 	if len(repos) == 0 {
 		return false
 	}
@@ -144,7 +174,7 @@ func (s *Service) probeRepoAccess(ctx context.Context, repos []store.RepoConfig)
 					continue
 				}
 				probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-				status := check.Repo(probeCtx, owner, repo, now)
+				status := check.Repo(probeCtx, owner, repo, now, confirmMissing[key] || previous.Blocked)
 				cancel()
 				if status.WriteReview == gh.AccessUndetermined && !status.PublicPullAccess && previous.Blocked {
 					status.Blocked = true
@@ -154,6 +184,7 @@ func (s *Service) probeRepoAccess(ctx context.Context, repos []store.RepoConfig)
 					s.repoAccess = make(map[string]gh.RepoAccess)
 				}
 				s.repoAccess[key] = status
+				delete(s.vanishedPrivate, key)
 				if previous.Blocked && !status.Blocked {
 					ownerKey := strings.ToLower(owner)
 					if discovered, ok := s.discovered[ownerKey]; ok && !slices.ContainsFunc(discovered, func(repo gh.Repo) bool {

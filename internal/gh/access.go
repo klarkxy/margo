@@ -61,7 +61,7 @@ func (c *Client) NewAccessCheck(ctx context.Context) *AccessCheck {
 	return &AccessCheck{client: c}
 }
 
-func (a *AccessCheck) Repo(ctx context.Context, owner, repo string, now time.Time) RepoAccess {
+func (a *AccessCheck) Repo(ctx context.Context, owner, repo string, now time.Time, confirmMissing bool) RepoAccess {
 	fullName := owner + "/" + repo
 	status := RepoAccess{
 		Repo: fullName, Reviewer: a.login, CheckedAt: now,
@@ -82,9 +82,19 @@ func (a *AccessCheck) Repo(ctx context.Context, owner, repo string, now time.Tim
 				PullRequests     *struct{ TotalCount *int }
 			}
 		}
-		Errors []json.RawMessage
+		Errors []struct {
+			Type string `json:"type"`
+			Path []any  `json:"path"`
+		}
 	}
-	err := a.client.do(ctx, http.MethodPost, "/graphql", payload, &response)
+	code, header, data, err := a.client.doRaw(ctx, http.MethodPost, "/graphql", payload, nil)
+	if err == nil {
+		if code >= 200 && code < 300 {
+			err = json.Unmarshal(data, &response)
+		} else {
+			err = parseAPIError(http.MethodPost, "/graphql", code, header, data, a.token)
+		}
+	}
 	base := status
 	r := response.Data.Repository
 	knownPublic := false
@@ -120,6 +130,19 @@ func (a *AccessCheck) Repo(ctx context.Context, owner, repo string, now time.Tim
 	}
 	if a.client.currentToken() != a.token {
 		return base
+	}
+	if status.WriteReview == AccessUndetermined && confirmMissing && code == http.StatusOK && err == nil &&
+		ctx.Err() == nil && strings.EqualFold(response.Data.Viewer.Login, a.login) && r == nil && len(response.Errors) > 0 {
+		missing := true
+		for _, failure := range response.Errors {
+			if failure.Type != "NOT_FOUND" || len(failure.Path) != 1 || failure.Path[0] != "repository" {
+				missing = false
+				break
+			}
+		}
+		if missing {
+			status.ReadPulls, status.WriteReview = AccessNoAccess, AccessNoAccess
+		}
 	}
 	// COMMENT reviews don't require collaboration on a public repository.
 	status.Blocked = !knownPublic && (status.WriteReview == AccessPending || status.WriteReview == AccessNoAccess)
