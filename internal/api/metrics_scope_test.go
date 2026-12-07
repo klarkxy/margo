@@ -1,61 +1,36 @@
 package api
 
 import (
-	"encoding/json"
 	"errors"
 	"math"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/klarkxy/margo/internal/llm"
-	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/store"
 )
 
 func TestBuildMetricsSuccessRateAndUsageCoverage(t *testing.T) {
-	resetJobUsageCache()
-	t.Cleanup(resetJobUsageCache)
-
-	writeUsage := func(u llm.Usage) string {
-		t.Helper()
-		dir := t.TempDir()
-		data, err := json.Marshal(review.UsageReport{Total: u})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, "usage.json"), data, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		return dir
-	}
-
+	db, seed := seedMetricsDB(t)
 	now := time.Now().UTC()
 	started := now.Add(-10 * time.Second)
 	finished := now
 
-	doneWithUsage := writeUsage(llm.Usage{UncachedInput: 100, CacheRead: 300, Output: 200})
-	canceledWithUsage := writeUsage(llm.Usage{UncachedInput: 50, Output: 50})
-	corruptUsageDir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(corruptUsageDir, "usage.json"), []byte("{not-json"), 0o600); err != nil {
+	seed(metricsJobSeed{ID: 1, Repo: "o/r", Number: 1, Model: "m1", Status: store.JobStatusDone, CreatedAt: now, StartedAt: &started, FinishedAt: &finished, Usage: store.JobUsage{UncachedInput: 100, CacheRead: 300, Output: 200}, Recorded: true})
+	seed(metricsJobSeed{ID: 2, Repo: "o/r", Number: 2, Model: "m1", Status: store.JobStatusDone, CreatedAt: now, StartedAt: &started, FinishedAt: &finished})
+	seed(metricsJobSeed{ID: 3, Repo: "o/r", Number: 3, Model: "m1", Status: store.JobStatusDone, CreatedAt: now})
+	seed(metricsJobSeed{ID: 4, Repo: "o/r", Number: 4, Model: "m1", Status: store.JobStatusError, CreatedAt: now})
+	seed(metricsJobSeed{ID: 5, Repo: "o/r", Number: 5, Model: "m1", Status: store.JobStatusQueued, CreatedAt: now})
+	seed(metricsJobSeed{ID: 6, Repo: "o/r", Number: 6, Model: "m1", Status: store.JobStatusRunning, CreatedAt: now})
+	seed(metricsJobSeed{ID: 7, Repo: "o/r", Number: 7, Model: "m1", Status: store.JobStatusCanceled, CreatedAt: now, Usage: store.JobUsage{UncachedInput: 50, Output: 50}, Recorded: true})
+	seed(metricsJobSeed{ID: 8, Repo: "o/r", Number: 8, Model: "m1", Status: store.JobStatusCanceled, CreatedAt: now})
+	seed(metricsJobSeed{ID: 9, Repo: "o/r", Number: 9, Model: "m1", Status: store.JobStatusDiscarded, CreatedAt: now})
+
+	m, err := buildMetrics(db, nil, nil)
+	if err != nil {
 		t.Fatal(err)
 	}
-
-	jobs := []store.Job{
-		{ID: 1, Repo: "o/r", Number: 1, Model: "m1", Status: store.JobStatusDone, LogDir: doneWithUsage, CreatedAt: now, StartedAt: &started, FinishedAt: &finished},
-		{ID: 2, Repo: "o/r", Number: 2, Model: "m1", Status: store.JobStatusDone, LogDir: t.TempDir(), CreatedAt: now, StartedAt: &started, FinishedAt: &finished},
-		{ID: 3, Repo: "o/r", Number: 3, Model: "m1", Status: store.JobStatusDone, LogDir: corruptUsageDir, CreatedAt: now},
-		{ID: 4, Repo: "o/r", Number: 4, Model: "m1", Status: store.JobStatusError, LogDir: "", CreatedAt: now},
-		{ID: 5, Repo: "o/r", Number: 5, Model: "m1", Status: store.JobStatusQueued, CreatedAt: now},
-		{ID: 6, Repo: "o/r", Number: 6, Model: "m1", Status: store.JobStatusRunning, CreatedAt: now},
-		{ID: 7, Repo: "o/r", Number: 7, Model: "m1", Status: store.JobStatusCanceled, LogDir: canceledWithUsage, CreatedAt: now},
-		{ID: 8, Repo: "o/r", Number: 8, Model: "m1", Status: store.JobStatusCanceled, CreatedAt: now},
-		{ID: 9, Repo: "o/r", Number: 9, Model: "m1", Status: store.JobStatusDiscarded, CreatedAt: now},
-	}
-
-	m := buildMetrics(jobs, nil, nil)
 
 	if m.TotalJobs != 9 || m.DoneJobs != 3 || m.ErrorJobs != 1 || m.QueuedJobs != 1 || m.RunningJobs != 1 || m.CanceledJobs != 2 || m.DiscardedJobs != 1 {
 		t.Fatalf("unexpected job counts: %+v", m)
@@ -89,6 +64,7 @@ func TestBuildMetricsSuccessRateAndUsageCoverage(t *testing.T) {
 }
 
 func TestBuildMetricsSanitizesDoctorErrorsAndPreservesMetadata(t *testing.T) {
+	db, _ := seedMetricsDB(t)
 	checked := time.Date(2026, 12, 6, 10, 30, 0, 0, time.UTC)
 	doctor := []store.DoctorResult{
 		{
@@ -103,7 +79,10 @@ func TestBuildMetricsSanitizesDoctorErrorsAndPreservesMetadata(t *testing.T) {
 		},
 	}
 
-	m := buildMetrics(nil, doctor, errors.New("load doctor: api_key=sk-topsecret99999999"))
+	m, err := buildMetrics(db, doctor, errors.New("load doctor: api_key=sk-topsecret99999999"))
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	if len(m.Doctor) != 1 {
 		t.Fatalf("len(Doctor) = %d, want 1", len(m.Doctor))

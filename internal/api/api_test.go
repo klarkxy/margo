@@ -945,6 +945,7 @@ func TestConfigAndMetricsEndpoints(t *testing.T) {
 	if err := f.db.FinishJob(jobID, store.JobStatusDone, ""); err != nil {
 		t.Fatal(err)
 	}
+	writeJobUsageColumns(t, jobID, store.JobUsage{UncachedInput: 1000, CacheRead: 3000, CacheWrite: 200, Output: 400, Reasoning: 100})
 
 	metrics, err := client.Metrics(context.Background())
 	if err != nil {

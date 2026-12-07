@@ -297,8 +297,19 @@ func (db *DB) GetJobContext(ctx context.Context, id int64) (Job, error) {
 }
 
 func (db *DB) ListJobs(limit int) ([]Job, error) {
-	query := `SELECT ` + jobColumns + ` FROM jobs ORDER BY id DESC`
+	return db.ListJobsBefore(int64(limit), 0)
+}
+
+// ListJobsBefore returns jobs newest first, bounded to limit (0 means no
+// limit) and restricted to rows older than before when before > 0.
+func (db *DB) ListJobsBefore(limit, before int64) ([]Job, error) {
+	query := `SELECT ` + jobColumns + ` FROM jobs`
 	args := []any{}
+	if before > 0 {
+		query += ` WHERE id < ?`
+		args = append(args, before)
+	}
+	query += ` ORDER BY id DESC`
 	if limit > 0 {
 		query += ` LIMIT ?`
 		args = append(args, limit)

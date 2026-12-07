@@ -15,7 +15,7 @@ import (
 	sqlite3 "modernc.org/sqlite/lib"
 )
 
-const SchemaVersion = 10
+const SchemaVersion = 11
 
 var ErrSchemaTooNew = errors.New("database schema is too new")
 
@@ -43,7 +43,10 @@ func Open() (*DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	state := filepath.Join(cache, "state")
+	state, err := StateDir()
+	if err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(state, 0o700); err != nil {
 		return nil, err
 	}
@@ -99,6 +102,7 @@ var migrations = []func(*sql.Tx) error{
 	migrateV8,
 	migrateV9,
 	migrateV10,
+	migrateV11,
 }
 
 func schemaVersionTx(tx *sql.Tx) (int, error) {
@@ -381,6 +385,53 @@ func migrateV10(tx *sql.Tx) error {
 	}
 	for _, stmt := range statements {
 		if _, err := tx.Exec(stmt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func migrateV11(tx *sql.Tx) error {
+	columns := []string{
+		`ALTER TABLE jobs ADD COLUMN usage_uncached_input INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE jobs ADD COLUMN usage_cache_read INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE jobs ADD COLUMN usage_cache_write INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE jobs ADD COLUMN usage_output INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE jobs ADD COLUMN usage_reasoning INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE jobs ADD COLUMN usage_recorded INTEGER NOT NULL DEFAULT 0`,
+	}
+	for _, stmt := range columns {
+		if _, err := tx.Exec(stmt); err != nil {
+			return err
+		}
+	}
+	rows, err := tx.Query(`SELECT id, log_dir FROM jobs WHERE log_dir IS NOT NULL AND log_dir != ''`)
+	if err != nil {
+		return err
+	}
+	type usageRow struct {
+		id     int64
+		logDir string
+	}
+	var pending []usageRow
+	for rows.Next() {
+		var r usageRow
+		if err := rows.Scan(&r.id, &r.logDir); err != nil {
+			rows.Close()
+			return err
+		}
+		pending = append(pending, r)
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, r := range pending {
+		usage, ok := readUsageJSON(r.logDir)
+		if !ok {
+			continue
+		}
+		if _, err := tx.Exec(`UPDATE jobs SET usage_uncached_input = ?, usage_cache_read = ?, usage_cache_write = ?, usage_output = ?, usage_reasoning = ?, usage_recorded = 1 WHERE id = ?`,
+			usage.UncachedInput, usage.CacheRead, usage.CacheWrite, usage.Output, usage.Reasoning, r.id); err != nil {
 			return err
 		}
 	}

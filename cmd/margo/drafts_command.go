@@ -61,6 +61,7 @@ func runDrafts(args []string) int {
 	fs := flag.NewFlagSet("drafts", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	asJSON := fs.Bool("json", false, "write JSON")
+	all := fs.Bool("all", false, "list every draft instead of the latest 200")
 	if err := fs.Parse(interspersedFlagArgs(args, map[string]bool{})); err != nil {
 		return flagExitCode(err)
 	}
@@ -100,7 +101,11 @@ func runDrafts(args []string) int {
 		fmt.Print(preview)
 		return 0
 	}
-	drafts, err := db.ListDrafts()
+	limit := 200
+	if *all {
+		limit = 0
+	}
+	drafts, err := db.ListDraftsLimit(limit)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1

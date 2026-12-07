@@ -25,12 +25,12 @@ func TestUpgradeBackfillsOnlyKnownWatchStarts(t *testing.T) {
 	if _, err := tx.Exec(`CREATE TABLE schema_version(version INTEGER NOT NULL)`); err != nil {
 		t.Fatal(err)
 	}
-	for _, migrate := range migrations[:SchemaVersion-1] {
+	for _, migrate := range migrations[:9] {
 		if err := migrate(tx); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err := tx.Exec(`INSERT INTO schema_version(version) VALUES (?)`, SchemaVersion-1); err != nil {
+	if _, err := tx.Exec(`INSERT INTO schema_version(version) VALUES (?)`, 9); err != nil {
 		t.Fatal(err)
 	}
 	now := time.Now()

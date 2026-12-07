@@ -13,15 +13,17 @@ var ErrJobNotRunning = errors.New("job is not running")
 const autoPostStage = "auto-post"
 
 type JobOutcome struct {
-	Status      string
-	Error       string
-	Retry       bool
-	NotBefore   *time.Time
-	Attempts    int
-	Update      JobUpdate
-	Draft       *Draft
-	AutoPost    bool
-	Publication JobPublication
+	Status        string
+	Error         string
+	Retry         bool
+	NotBefore     *time.Time
+	Attempts      int
+	Update        JobUpdate
+	Draft         *Draft
+	AutoPost      bool
+	Publication   JobPublication
+	Usage         JobUsage
+	UsageRecorded bool
 }
 
 // ResolveServiceJob resolves a running attempt. Successful reviews awaiting
@@ -55,6 +57,11 @@ func (db *DB) ResolveServiceJob(id int64, outcome JobOutcome, debounce time.Dura
 func resolveServiceJobTx(tx *sql.Tx, job Job, outcome JobOutcome, debounce time.Duration) (string, *Draft, error) {
 	if err := updateJob(tx, job.ID, outcome.Update); err != nil {
 		return "", nil, err
+	}
+	if outcome.UsageRecorded {
+		if err := recordJobUsageTx(tx, job.ID, outcome.Usage); err != nil {
+			return "", nil, err
+		}
 	}
 	if job.CancelRequested == CancelRestart && outcome.Status == JobStatusDone && outcome.Draft != nil && outcome.Draft.HeadSHA != "" {
 		current, err := isCurrentOpenHead(tx, job, outcome.Draft.HeadSHA)
@@ -153,6 +160,11 @@ func (db *DB) ResolveDirectJob(id int64, outcome JobOutcome) error {
 	}
 	if err := updateJob(tx, id, outcome.Update); err != nil {
 		return err
+	}
+	if outcome.UsageRecorded {
+		if err := recordJobUsageTx(tx, id, outcome.Usage); err != nil {
+			return err
+		}
 	}
 	draft, err := saveJobResultTx(tx, job, outcome)
 	if err != nil {

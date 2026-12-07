@@ -299,8 +299,19 @@ func loadDraft(q interface{ QueryRow(string, ...any) *sql.Row }, id string) (Dra
 }
 
 func (db *DB) ListDrafts() ([]Draft, error) {
-	rows, err := db.sql.Query(`SELECT id, data, `+activePostingLeaseSQL+` FROM drafts ORDER BY created_at DESC, id ASC`,
-		time.Now().Add(-draftPostingLease).UnixMilli())
+	return db.ListDraftsLimit(0)
+}
+
+// ListDraftsLimit returns drafts newest first, bounded to limit rows when
+// limit > 0.
+func (db *DB) ListDraftsLimit(limit int) ([]Draft, error) {
+	query := `SELECT id, data, ` + activePostingLeaseSQL + ` FROM drafts ORDER BY created_at DESC, id ASC`
+	args := []any{time.Now().Add(-draftPostingLease).UnixMilli()}
+	if limit > 0 {
+		query += ` LIMIT ?`
+		args = append(args, limit)
+	}
+	rows, err := db.sql.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}

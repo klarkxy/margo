@@ -1562,6 +1562,13 @@ func (s *Service) startJob(parent, jobParent context.Context, closeLane func(), 
 		default:
 			outcome.Status, outcome.Error = store.JobStatusError, llm.SanitizeErrorText(err.Error())
 		}
+		usageDir := job.LogDir
+		if update.LogDir != nil {
+			usageDir = *update.LogDir
+		}
+		if usage, ok := readJobUsageOutcome(usageDir); ok {
+			outcome.Usage, outcome.UsageRecorded = usage, true
+		}
 		var status string
 		var resolveErr error
 		if job.Kind == store.JobKindDirect {
@@ -1631,6 +1638,7 @@ func writeUsageReportAtomic(dir string, rep review.UsageReport) error {
 // If writing into nextDir fails, it best-effort persists the combined total
 // back into priorDir so the current attempt's tokens are still retained while
 // job.LogDir remains pointed at priorDir.
+
 func mergePriorUsageFile(priorDir, nextDir string, fallbackCurrent llm.Usage) error {
 	priorData, err := os.ReadFile(filepath.Join(priorDir, "usage.json"))
 	if errors.Is(err, os.ErrNotExist) {
@@ -1664,4 +1672,25 @@ func mergePriorUsageFile(priorDir, nextDir string, fallbackCurrent llm.Usage) er
 		return err
 	}
 	return nil
+}
+
+func readJobUsageOutcome(logDir string) (store.JobUsage, bool) {
+	if logDir == "" {
+		return store.JobUsage{}, false
+	}
+	data, err := os.ReadFile(filepath.Join(logDir, "usage.json"))
+	if err != nil {
+		return store.JobUsage{}, false
+	}
+	var rep review.UsageReport
+	if err := json.Unmarshal(data, &rep); err != nil {
+		return store.JobUsage{}, false
+	}
+	return store.JobUsage{
+		UncachedInput: rep.Total.UncachedInput,
+		CacheRead:     rep.Total.CacheRead,
+		CacheWrite:    rep.Total.CacheWrite,
+		Output:        rep.Total.Output,
+		Reasoning:     rep.Total.Reasoning,
+	}, true
 }
