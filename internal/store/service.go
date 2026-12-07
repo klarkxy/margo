@@ -371,7 +371,7 @@ func requeueServiceJobTx(tx *sql.Tx, id int64, notBefore *time.Time, attempts in
 	if notBefore != nil {
 		notBeforeMillis = notBefore.UnixMilli()
 	}
-	_, err = tx.Exec(`UPDATE jobs SET status = ?, not_before = ?, attempts = ?, error = ?, cancel_requested = 0, pid = NULL, heartbeat_at = NULL, started_at = NULL, finished_at = NULL WHERE id = ?`, JobStatusQueued, notBeforeMillis, attempts, errText, id)
+	_, err = tx.Exec(`UPDATE jobs SET status = ?, not_before = ?, attempts = ?, error = ?, cancel_requested = 0, pid = NULL, heartbeat_at = NULL, started_at = NULL, finished_at = NULL, stage = NULL, stage_changed_at = NULL WHERE id = ?`, JobStatusQueued, notBeforeMillis, attempts, errText, id)
 	return false, err
 }
 
@@ -416,7 +416,7 @@ func (db *DB) RetryJob(id int64) error {
 		kind = JobKindQueued
 	}
 	now := time.Now().UnixMilli()
-	result, err := db.sql.Exec(`UPDATE jobs SET kind = ?, status = ?, attempts = 0, not_before = NULL, error = NULL, cancel_requested = 0, finished_at = NULL, created_at = ? WHERE id = ? AND status = ?`, kind, JobStatusQueued, now, id, JobStatusError)
+	result, err := db.sql.Exec(`UPDATE jobs SET kind = ?, status = ?, attempts = 0, not_before = NULL, error = NULL, cancel_requested = 0, finished_at = NULL, stage = NULL, stage_changed_at = NULL, created_at = ? WHERE id = ? AND status = ?`, kind, JobStatusQueued, now, id, JobStatusError)
 	if err != nil {
 		if isConstraintError(err) {
 			return fmt.Errorf("%w: %d already has a queued service job", ErrJobNotRetryable, job.Number)

@@ -82,12 +82,19 @@ func TestServiceJobQueueMethods(t *testing.T) {
 	if err := db.RequestCancel("owner/repo", 7, CancelStop); err != nil || db.CancelRequested(id1) != CancelStop {
 		t.Fatal("cancel request")
 	}
+	stage := "prepare"
+	if err := db.UpdateJob(id1, JobUpdate{Stage: &stage}); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := db.RequeueJob(id1, nil, 2, "retry"); err != nil {
 		t.Fatal(err)
 	}
 	job, _ = db.GetJob(id1)
 	if job.Status != JobStatusQueued || job.Attempts != 2 || job.Error != "retry" {
 		t.Fatalf("requeued %#v", job)
+	}
+	if job.Stage != "" || job.StageChangedAt != nil {
+		t.Fatalf("requeue retained progress: %#v", job)
 	}
 }
 
@@ -247,6 +254,10 @@ func TestRetryDirectBecomesQueuedAndExplicitResetsBackoff(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	stage := "prepare"
+	if _, err := db.sql.Exec(`UPDATE jobs SET stage = ?, stage_changed_at = 1 WHERE id = ?`, stage, id); err != nil {
+		t.Fatal(err)
+	}
 	if err := db.FinishJob(id, JobStatusError, "x"); err != nil {
 		t.Fatal(err)
 	}
@@ -256,6 +267,19 @@ func TestRetryDirectBecomesQueuedAndExplicitResetsBackoff(t *testing.T) {
 	job, _ := db.GetJob(id)
 	if job.Kind != JobKindQueued || job.Status != JobStatusQueued || job.CancelRequested != 0 {
 		t.Fatalf("retried direct %#v", job)
+	}
+	if job.Stage != "" || job.StageChangedAt != nil {
+		t.Fatalf("retry retained progress: %#v", job)
+	}
+	if _, ok, err := db.ClaimNextJob(time.Now(), false); err != nil || !ok {
+		t.Fatalf("claim retry: ok=%t err=%v", ok, err)
+	}
+	if err := db.UpdateJob(id, JobUpdate{Stage: &stage}); err != nil {
+		t.Fatal(err)
+	}
+	job, err = db.GetJob(id)
+	if err != nil || job.Stage != stage || job.StageChangedAt == nil || job.StageChangedAt.UnixMilli() <= 1 {
+		t.Fatalf("new attempt: job=%#v err=%v", job, err)
 	}
 	// Explicit enqueue clears watch debounce/backoff state on the merged row.
 	id2, _ := db.EnqueueJob(JobKindWatch, "owner/repo", 8, "a", "")
