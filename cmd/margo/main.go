@@ -148,7 +148,7 @@ func doctorRepoAccess(ctx context.Context, cfg store.Config) ([]gh.RepoAccess, e
 		return nil, nil
 	}
 	statusCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	if client, err := api.Discover(); err == nil {
+	if client, err := api.DiscoverContext(statusCtx); err == nil {
 		status, statusErr := client.Status(statusCtx)
 		snapshot, configErr := client.Config(statusCtx)
 		if statusErr == nil && configErr == nil && !snapshot.RestartRequired &&

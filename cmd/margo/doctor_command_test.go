@@ -7,7 +7,10 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -62,6 +65,33 @@ func TestDoctorChecksReviewerAccessWithoutModel(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "model probe skipped") {
 		t.Errorf("missing model skip: %s", stderr.String())
+	}
+}
+
+func TestDoctorDaemonDiscoveryHonorsCancellation(t *testing.T) {
+	cache := t.TempDir()
+	t.Cleanup(store.SetCacheDirForTest(cache))
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		fmt.Fprint(w, `{}`)
+	}))
+	defer server.Close()
+	state := filepath.Join(cache, "state")
+	if err := os.MkdirAll(state, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(state, "serve.json"), []byte(fmt.Sprintf(`{"addr":%q,"token":"test"}`, server.Listener.Addr().String())), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := newGitHubClient
+	defer func() { newGitHubClient = old }()
+	newGitHubClient = func(ctx context.Context, _ string) (*gh.Client, error) { return nil, ctx.Err() }
+	cfg := store.Config{Repos: []store.RepoConfig{{Name: "o/r", Watch: true}}}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := doctorRepoAccess(ctx, cfg); !errors.Is(err, context.Canceled) || calls.Load() != 0 {
+		t.Fatalf("daemon discovery ignored cancellation: calls=%d err=%v", calls.Load(), err)
 	}
 }
 
