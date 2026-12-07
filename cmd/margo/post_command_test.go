@@ -10,9 +10,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/runner"
@@ -67,6 +69,68 @@ func TestPostJSONWithoutYesIsUsageErrorAndDoesNotClaimDraft(t *testing.T) {
 	}
 	if _, _, err := db.ClaimDraft(d.ID); err != nil {
 		t.Fatalf("draft was claimed: %v", err)
+	}
+}
+
+func TestPostRefusesConfirmedRepositoryBlocksWithoutWriting(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		daemon bool
+		invite string
+	}{
+		{"daemon snapshot", true, ""},
+		{"confirmed missing access", false, "[]"},
+		{"pending invitation", false, `[{"repository":{"full_name":"o/r","private":true}}]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, draft := saveCLIClaimableDraft(t)
+			if tc.daemon {
+				h := api.NewServer(db, nil, nil, nil)
+				h.SetRepoAccess(func() []gh.RepoAccess {
+					return []gh.RepoAccess{{Repo: "O/R", Blocked: true, WriteReview: gh.AccessUndetermined, SettingsURL: "https://github.com/o/r/settings/access"}}
+				}, nil)
+				_, stop, err := api.ListenIn(t.Context(), h, "", "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer stop()
+			}
+			var probes atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.daemon {
+					t.Errorf("daemon block should prevent GitHub calls, got %s", r.URL.Path)
+				}
+				switch r.URL.Path {
+				case "/user":
+					fmt.Fprint(w, `{"login":"reviewer"}`)
+				case "/graphql":
+					probes.Add(1)
+					fmt.Fprint(w, `{"data":{"viewer":{"login":"reviewer"},"repository":null},"errors":[{"type":"NOT_FOUND","path":["repository"]}]}`)
+				case "/user/repository_invitations":
+					fmt.Fprint(w, tc.invite)
+				default:
+					t.Errorf("access refusal must precede PR reads and review writes, got %s %s", r.Method, r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			old := newGitHubClient
+			defer func() { newGitHubClient = old }()
+			newGitHubClient = func(context.Context, string) (*gh.Client, error) {
+				return &gh.Client{BaseURL: server.URL, HTTP: server.Client()}, nil
+			}
+			var stdout, stderr bytes.Buffer
+			if code := runPostIO([]string{draft.ID, "--yes"}, nil, &stdout, &stderr); code != 3 ||
+				!strings.Contains(strings.ToLower(stderr.String()), "review access for o/r is blocked") {
+				t.Fatalf("exit=%d stdout=%q stderr=%q", code, &stdout, &stderr)
+			}
+			if !tc.daemon && probes.Load() != 1 {
+				t.Fatalf("standalone access probes = %d, want 1", probes.Load())
+			}
+			if saved, err := db.LoadDraft(draft.ID); err != nil || saved.Status != store.DraftOpen {
+				t.Fatalf("blocked post changed draft: %+v (%v)", saved, err)
+			}
+		})
 	}
 }
 
