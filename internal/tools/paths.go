@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/klarkxy/margo/internal/pathx"
 	"github.com/klarkxy/margo/internal/repopath"
 )
 
@@ -144,7 +145,7 @@ func resolvePath(path string) string {
 	path = filepath.Clean(path)
 	rest := ""
 	for {
-		resolved, err := filepath.EvalSymlinks(path)
+		resolved, err := pathx.EvalLinks(path)
 		if err == nil {
 			if rest == "" {
 				return resolved

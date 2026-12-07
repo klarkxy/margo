@@ -2,6 +2,7 @@ package store
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -82,7 +83,7 @@ func (db *DB) UpsertPull(pull Pull) error {
 func (db *DB) GetPull(repo string, number int) (Pull, error) {
 	pull, err := scanPull(db.sql.QueryRow(`SELECT `+pullColumns+` FROM pulls WHERE repo = ? AND number = ?`, strings.ToLower(repo), number))
 	if errors.Is(err, sql.ErrNoRows) {
-		return Pull{}, fmt.Errorf("pull %s#%d not found", repo, number)
+		return Pull{}, fmt.Errorf("pull %s#%d not found: %w", repo, number, sql.ErrNoRows)
 	}
 	return pull, err
 }
@@ -112,6 +113,10 @@ func (db *DB) OpenTrackedPulls() ([]Pull, error) {
 	if err != nil {
 		return nil, err
 	}
+	return scanCompletePulls(rows)
+}
+
+func scanCompletePulls(rows *sql.Rows) ([]Pull, error) {
 	defer rows.Close()
 	var out []Pull
 	for rows.Next() {
@@ -121,15 +126,49 @@ func (db *DB) OpenTrackedPulls() ([]Pull, error) {
 		}
 		out = append(out, pull)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
-func (db *DB) AllOpenPulls() []Pull {
+func (db *DB) AllOpenPulls() ([]Pull, error) {
 	rows, err := db.sql.Query(`SELECT ` + pullColumns + ` FROM pulls WHERE state = 'open' ORDER BY repo, number`)
 	if err != nil {
-		return nil
+		return nil, err
 	}
-	return scanPulls(rows)
+	return scanCompletePulls(rows)
+}
+
+type OwnerWatchSnapshot struct {
+	Private      []string             `json:"private"`
+	UnknownUntil map[string]time.Time `json:"unknown_until,omitempty"`
+}
+
+func (db *DB) LoadOwnerWatchSnapshot(owner string) (*OwnerWatchSnapshot, error) {
+	var value string
+	err := db.sql.QueryRow(`SELECT value FROM service_state WHERE key = ?`, "owner_watch:"+strings.ToLower(owner)).Scan(&value)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var snapshot OwnerWatchSnapshot
+	if err := json.Unmarshal([]byte(value), &snapshot); err != nil {
+		return nil, err
+	}
+	return &snapshot, nil
+}
+
+func (db *DB) SaveOwnerWatchSnapshot(owner string, snapshot OwnerWatchSnapshot) error {
+	value, err := json.Marshal(snapshot)
+	if err != nil {
+		return err
+	}
+	_, err = db.sql.Exec(`INSERT INTO service_state(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+		"owner_watch:"+strings.ToLower(owner), string(value))
+	return err
 }
 
 func (db *DB) TrackedPulls(repo string) []Pull {
@@ -270,12 +309,9 @@ func (db *DB) EnqueueJob(kind, repo string, number int, head, request string) (i
 	return id, nil
 }
 
-func (db *DB) hasClaimableCandidate(nowMillis int64, allowWatch bool) (bool, error) {
+func (db *DB) hasClaimableCandidate(filter string, args []any) (bool, error) {
 	var one int
-	err := db.sql.QueryRow(
-		`SELECT 1 FROM jobs WHERE status = ? AND kind != ? AND (not_before IS NULL OR not_before <= ?) AND (kind = ? OR (kind = ? AND ?)) LIMIT 1`,
-		JobStatusQueued, JobKindDirect, nowMillis, JobKindQueued, JobKindWatch, allowWatch,
-	).Scan(&one)
+	err := db.sql.QueryRow(`SELECT 1 FROM jobs WHERE `+filter+` LIMIT 1`, args...).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -285,9 +321,19 @@ func (db *DB) hasClaimableCandidate(nowMillis int64, allowWatch bool) (bool, err
 	return true, nil
 }
 
-func (db *DB) ClaimNextJob(now time.Time, allowWatch bool) (Job, bool, error) {
+func (db *DB) ClaimNextJob(now time.Time, allowWatch bool, blockedRepos ...string) (Job, bool, error) {
 	nowMillis := now.UnixMilli()
-	hasCandidate, err := db.hasClaimableCandidate(nowMillis, allowWatch)
+	filter := `status = ? AND kind != ? AND (not_before IS NULL OR not_before <= ?) AND (kind = ? OR (kind = ? AND ?))`
+	args := []any{JobStatusQueued, JobKindDirect, nowMillis, JobKindQueued, JobKindWatch, allowWatch}
+	if len(blockedRepos) > 0 {
+		repos, err := json.Marshal(blockedRepos)
+		if err != nil {
+			return Job{}, false, err
+		}
+		filter += ` AND repo NOT IN (SELECT value FROM json_each(?))`
+		args = append(args, string(repos))
+	}
+	hasCandidate, err := db.hasClaimableCandidate(filter, args)
 	if err != nil || !hasCandidate {
 		return Job{}, false, err
 	}
@@ -301,8 +347,8 @@ func (db *DB) ClaimNextJob(now time.Time, allowWatch bool) (Job, bool, error) {
 			_ = tx.Rollback()
 		}
 	}()
-	query := `SELECT ` + jobColumns + ` FROM jobs WHERE status = ? AND kind != ? AND (not_before IS NULL OR not_before <= ?) AND (kind = ? OR (kind = ? AND ?)) ORDER BY CASE kind WHEN ? THEN 0 ELSE 1 END, id ASC`
-	rows, err := tx.Query(query, JobStatusQueued, JobKindDirect, nowMillis, JobKindQueued, JobKindWatch, allowWatch, JobKindQueued)
+	query := `SELECT ` + jobColumns + ` FROM jobs WHERE ` + filter + ` ORDER BY CASE kind WHEN ? THEN 0 ELSE 1 END, id ASC`
+	rows, err := tx.Query(query, append(args, JobKindQueued)...)
 	if err != nil {
 		return Job{}, false, err
 	}
@@ -371,7 +417,7 @@ func requeueServiceJobTx(tx *sql.Tx, id int64, notBefore *time.Time, attempts in
 	if notBefore != nil {
 		notBeforeMillis = notBefore.UnixMilli()
 	}
-	_, err = tx.Exec(`UPDATE jobs SET status = ?, not_before = ?, attempts = ?, error = ?, cancel_requested = 0, pid = NULL, heartbeat_at = NULL, started_at = NULL, finished_at = NULL WHERE id = ?`, JobStatusQueued, notBeforeMillis, attempts, errText, id)
+	_, err = tx.Exec(`UPDATE jobs SET status = ?, not_before = ?, attempts = ?, error = ?, cancel_requested = 0, pid = NULL, heartbeat_at = NULL, started_at = NULL, finished_at = NULL, stage = NULL, stage_changed_at = NULL WHERE id = ?`, JobStatusQueued, notBeforeMillis, attempts, errText, id)
 	return false, err
 }
 
@@ -398,6 +444,23 @@ func (db *DB) RequestCancel(repo string, number int, reason int) error {
 	return err
 }
 
+func (db *DB) RequestCancelWatch(repo string, number int, reason int) error {
+	if reason == CancelRestart {
+		_, err := db.sql.Exec(`UPDATE jobs SET cancel_requested = ? WHERE repo = ? AND number = ? AND kind = ? AND status = ? AND cancel_requested != ?`, reason, strings.ToLower(repo), number, JobKindWatch, JobStatusRunning, CancelStop)
+		return err
+	}
+	_, err := db.sql.Exec(`UPDATE jobs SET cancel_requested = ? WHERE repo = ? AND number = ? AND kind = ? AND status = ?`, reason, strings.ToLower(repo), number, JobKindWatch, JobStatusRunning)
+	return err
+}
+
+func (db *DB) CancelUnstartedJob(id int64, reason string) error {
+	_, err := db.sql.Exec(
+		`UPDATE jobs SET status = ?, error = ?, started_at = NULL, heartbeat_at = NULL, pid = NULL, cancel_requested = 0, finished_at = ? WHERE id = ? AND status = ?`,
+		JobStatusCanceled, reason, time.Now().UnixMilli(), id, JobStatusRunning,
+	)
+	return err
+}
+
 func (db *DB) CancelRequested(id int64) int {
 	var value int
 	if err := db.sql.QueryRow(`SELECT cancel_requested FROM jobs WHERE id = ?`, id).Scan(&value); err != nil {
@@ -416,7 +479,7 @@ func (db *DB) RetryJob(id int64) error {
 		kind = JobKindQueued
 	}
 	now := time.Now().UnixMilli()
-	result, err := db.sql.Exec(`UPDATE jobs SET kind = ?, status = ?, attempts = 0, not_before = NULL, error = NULL, cancel_requested = 0, finished_at = NULL, created_at = ? WHERE id = ? AND status = ?`, kind, JobStatusQueued, now, id, JobStatusError)
+	result, err := db.sql.Exec(`UPDATE jobs SET kind = ?, status = ?, attempts = 0, not_before = NULL, error = NULL, cancel_requested = 0, finished_at = NULL, stage = NULL, stage_changed_at = NULL, created_at = ? WHERE id = ? AND status = ?`, kind, JobStatusQueued, now, id, JobStatusError)
 	if err != nil {
 		if isConstraintError(err) {
 			return fmt.Errorf("%w: %d already has a queued service job", ErrJobNotRetryable, job.Number)
@@ -584,9 +647,9 @@ func (db *DB) EnqueueRestartJob(kind, repo string, number int, head, request str
 			// Upgrade an existing watch placeholder to an explicit queued job so
 			// manual review parameters (model/full/etc.) and priority are preserved.
 			if head != "" {
-				_, err = tx.Exec(`UPDATE jobs SET kind = ?, head_sha = ?, request = ?, not_before = NULL, attempts = 0, stage = NULL, model = NULL, model_source = NULL, error = NULL, draft_id = NULL, log_dir = NULL, started_at = NULL, finished_at = NULL, pid = NULL, heartbeat_at = NULL, cancel_requested = 0 WHERE id = ?`, JobKindQueued, head, request, existingID)
+				_, err = tx.Exec(`UPDATE jobs SET kind = ?, head_sha = ?, request = ?, not_before = NULL, attempts = 0, stage = NULL, stage_changed_at = NULL, model = NULL, model_source = NULL, error = NULL, draft_id = NULL, log_dir = NULL, started_at = NULL, finished_at = NULL, pid = NULL, heartbeat_at = NULL, cancel_requested = 0 WHERE id = ?`, JobKindQueued, head, request, existingID)
 			} else {
-				_, err = tx.Exec(`UPDATE jobs SET kind = ?, request = ?, not_before = NULL, attempts = 0, stage = NULL, model = NULL, model_source = NULL, error = NULL, draft_id = NULL, log_dir = NULL, started_at = NULL, finished_at = NULL, pid = NULL, heartbeat_at = NULL, cancel_requested = 0 WHERE id = ?`, JobKindQueued, request, existingID)
+				_, err = tx.Exec(`UPDATE jobs SET kind = ?, request = ?, not_before = NULL, attempts = 0, stage = NULL, stage_changed_at = NULL, model = NULL, model_source = NULL, error = NULL, draft_id = NULL, log_dir = NULL, started_at = NULL, finished_at = NULL, pid = NULL, heartbeat_at = NULL, cancel_requested = 0 WHERE id = ?`, JobKindQueued, request, existingID)
 			}
 			if err != nil {
 				return 0, false, err
@@ -629,8 +692,18 @@ func (db *DB) CancelQueuedJobs(repo string, number int) error {
 	return err
 }
 
+func (db *DB) CancelQueuedWatchJobs(repo string, number int) error {
+	_, err := db.sql.Exec(`UPDATE jobs SET status = ?, finished_at = ? WHERE repo = ? AND number = ? AND kind = ? AND status = ?`, JobStatusCanceled, time.Now().UnixMilli(), strings.ToLower(repo), number, JobKindWatch, JobStatusQueued)
+	return err
+}
+
 func (db *DB) DiscardErrorJobs(repo string, number int) error {
 	_, err := db.sql.Exec(`UPDATE jobs SET status = ?, finished_at = ? WHERE repo = ? AND number = ? AND kind != ? AND status = ?`, JobStatusDiscarded, time.Now().UnixMilli(), strings.ToLower(repo), number, JobKindDirect, JobStatusError)
+	return err
+}
+
+func (db *DB) DiscardErrorWatchJobs(repo string, number int) error {
+	_, err := db.sql.Exec(`UPDATE jobs SET status = ?, finished_at = ? WHERE repo = ? AND number = ? AND kind = ? AND status = ?`, JobStatusDiscarded, time.Now().UnixMilli(), strings.ToLower(repo), number, JobKindWatch, JobStatusError)
 	return err
 }
 

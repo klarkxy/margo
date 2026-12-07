@@ -35,6 +35,9 @@ func openAIResponsesPayload(req Request) map[string]any {
 	if req.Effort != "" {
 		payload["reasoning"] = map[string]any{"effort": req.Effort}
 	}
+	if req.MaxTokens > 0 {
+		payload["max_output_tokens"] = req.MaxTokens
+	}
 	return payload
 }
 

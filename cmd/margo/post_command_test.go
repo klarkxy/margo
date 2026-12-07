@@ -10,9 +10,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/runner"
@@ -67,6 +69,81 @@ func TestPostJSONWithoutYesIsUsageErrorAndDoesNotClaimDraft(t *testing.T) {
 	}
 	if _, _, err := db.ClaimDraft(d.ID); err != nil {
 		t.Fatalf("draft was claimed: %v", err)
+	}
+}
+
+func TestPostRefusesConfirmedRepositoryBlocksWithoutWriting(t *testing.T) {
+	for _, tc := range []struct {
+		name, daemonReviewer string
+		daemon               bool
+		daemonRepo           string
+		invite               string
+		unblocked            bool
+		active, saved        string
+		wantProbes           int32
+	}{
+		{name: "daemon snapshot", daemonReviewer: "Reviewer", daemon: true, daemonRepo: "O/R"},
+		{name: "daemon block for different reviewer", daemonReviewer: "someone-else", daemon: true, daemonRepo: "O/R", invite: "[]", wantProbes: 1},
+		{name: "daemon block for unknown reviewer", daemon: true, daemonRepo: "O/R", invite: "[]", wantProbes: 1},
+		{name: "daemon unblocked for different reviewer", daemonReviewer: "someone-else", daemon: true, daemonRepo: "O/R", unblocked: true, invite: "[]", wantProbes: 1},
+		{name: "daemon restart required", daemonReviewer: "reviewer", daemon: true, daemonRepo: "O/R", saved: "someone-else", unblocked: true, invite: "[]", wantProbes: 1},
+		{name: "daemon active user differs from CLI config", daemonReviewer: "reviewer", daemon: true, daemonRepo: "O/R", active: "reviewer", saved: "reviewer", unblocked: true, invite: "[]", wantProbes: 1},
+		{name: "daemon snapshot without draft repo", daemonReviewer: "reviewer", daemon: true, daemonRepo: "o/watched", invite: `[{"repository":{"full_name":"o/r","private":true}}]`, wantProbes: 1},
+		{name: "confirmed missing access", invite: "[]", wantProbes: 1},
+		{name: "pending invitation", invite: `[{"repository":{"full_name":"o/r","private":true}}]`, wantProbes: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, draft := saveCLIClaimableDraft(t)
+			if tc.daemon {
+				h := api.NewServer(db, &gh.Client{User: tc.active}, nil, &api.ConfigFile{
+					Load: func() (store.Config, string, error) {
+						cfg := store.DefaultConfig()
+						cfg.GitHub.User = tc.saved
+						return cfg, "revision", nil
+					},
+				})
+				h.SetRepoAccess(func() []gh.RepoAccess {
+					return []gh.RepoAccess{{Repo: tc.daemonRepo, Reviewer: tc.daemonReviewer, Blocked: !tc.unblocked, WriteReview: gh.AccessUndetermined, SettingsURL: "https://github.com/o/r/settings/access"}}
+				}, nil)
+				_, stop, err := api.ListenIn(t.Context(), h, "", "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer stop()
+			}
+			var probes atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/user":
+					fmt.Fprint(w, `{"login":"reviewer"}`)
+				case "/graphql":
+					probes.Add(1)
+					fmt.Fprint(w, `{"data":{"viewer":{"login":"reviewer"},"repository":null},"errors":[{"type":"NOT_FOUND","path":["repository"]}]}`)
+				case "/user/repository_invitations":
+					fmt.Fprint(w, tc.invite)
+				default:
+					t.Errorf("access refusal must precede PR reads and review writes, got %s %s", r.Method, r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			old := newGitHubClient
+			defer func() { newGitHubClient = old }()
+			newGitHubClient = func(context.Context, string) (*gh.Client, error) {
+				return &gh.Client{BaseURL: server.URL, HTTP: server.Client()}, nil
+			}
+			var stdout, stderr bytes.Buffer
+			if code := runPostIO([]string{draft.ID, "--yes"}, nil, &stdout, &stderr); code != 3 ||
+				!strings.Contains(strings.ToLower(stderr.String()), "review access for o/r is blocked") {
+				t.Fatalf("exit=%d stdout=%q stderr=%q", code, &stdout, &stderr)
+			}
+			if got := probes.Load(); got != tc.wantProbes {
+				t.Fatalf("local access probes = %d, want %d", got, tc.wantProbes)
+			}
+			if saved, err := db.LoadDraft(draft.ID); err != nil || saved.Status != store.DraftOpen {
+				t.Fatalf("blocked post changed draft: %+v (%v)", saved, err)
+			}
+		})
 	}
 }
 

@@ -119,7 +119,7 @@ func TestRefreshEndpointsReportClosedDatabase(t *testing.T) {
 	}
 }
 
-func TestDiscoveryOnlyTreatsMissingFileOrRefusedConnectionAsNotRunning(t *testing.T) {
+func TestDiscoveryTreatsMissingInvalidOrRefusedConnectionAsNotRunning(t *testing.T) {
 	state := t.TempDir()
 	path := filepath.Join(state, "serve.json")
 	writeInfo := func(addr string) {
@@ -162,7 +162,7 @@ func TestDiscoveryOnlyTreatsMissingFileOrRefusedConnectionAsNotRunning(t *testin
 	if err := os.WriteFile(path, []byte("{"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := DiscoverIn(state); err == nil || errors.Is(err, ErrNotRunning) {
+	if _, err := DiscoverIn(state); !errors.Is(err, ErrNotRunning) {
 		t.Fatalf("invalid discovery file: %v", err)
 	}
 }
@@ -194,6 +194,14 @@ func TestJobsReadTimeoutAndRecovery(t *testing.T) {
 
 func TestEnqueueAndClientError(t *testing.T) {
 	f := newAPIFixture(t)
+	invalidModel := f.request(t, "POST", "/api/jobs", "Bearer "+f.token, f.addr, `{"pr":"o/r#7","model":"provider/"}`)
+	if invalidModel.Code != http.StatusBadRequest {
+		t.Fatalf("enqueue with invalid model: %d %s", invalidModel.Code, invalidModel.Body.String())
+	}
+	unknownProvider := f.request(t, "POST", "/api/jobs", "Bearer "+f.token, f.addr, `{"pr":"o/r#7","model":"typo/model"}`)
+	if unknownProvider.Code != http.StatusBadRequest {
+		t.Fatalf("enqueue with unknown provider: %d %s", unknownProvider.Code, unknownProvider.Body.String())
+	}
 	w := f.request(t, "POST", "/api/jobs", "Bearer "+f.token, f.addr, `{"pr":"o/r#7","model":"m2","effort":"high","plan":"groups","timeout":"10m","full":true}`)
 	if w.Code != 200 {
 		t.Fatalf("enqueue %d %s", w.Code, w.Body.String())
@@ -241,7 +249,7 @@ func TestEnqueueAndClientError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := client.EnqueueJob(context.Background(), "bad", "", "", "", "", false); err == nil {
+	if _, err := client.EnqueueJob(context.Background(), "bad", "", "", "", "", "", false); err == nil {
 		t.Fatal("client accepted invalid")
 	} else {
 		var apiErr *Error
@@ -321,6 +329,18 @@ func TestStatusTracksSchemaChangesAfterStartup(t *testing.T) {
 	checkStatus(newVersion)
 }
 
+func TestStatusWithoutHealthProviderOmitsHealth(t *testing.T) {
+	f := newAPIFixture(t)
+	response := f.request(t, http.MethodGet, "/api/status", "Bearer "+f.token, f.addr, "")
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(response.Body.Bytes(), &fields); err != nil {
+		t.Fatal(err)
+	}
+	if response.Code != http.StatusOK || fields["health"] != nil {
+		t.Fatalf("legacy status: code=%d, body=%s", response.Code, response.Body.String())
+	}
+}
+
 func TestStatusLanguageAndDraftDropPreview(t *testing.T) {
 	f := newAPIFixture(t)
 	f.language = "en"
@@ -380,6 +400,39 @@ func TestStatusLanguageAndDraftDropPreview(t *testing.T) {
 	_, preview, err := client.DraftPreview(context.Background(), "draft-drop", []string{"drop"})
 	if err != nil || preview == "" {
 		t.Fatalf("client preview %q %v", preview, err)
+	}
+}
+
+func TestDraftsCacheIsolatesPostedRechecks(t *testing.T) {
+	f := newAPIFixture(t)
+	draft := store.Draft{ID: "posted-recheck", Owner: "o", Repo: "r", Number: 7}
+	if err := f.db.SaveDraft(&draft); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.MarkDraftPosted(draft.ID, store.PostRecord{
+		Rechecks:          []finding.Recheck{{ID: "old", Status: finding.RecheckOpen, Note: "still open"}},
+		RecheckCommentIDs: map[string]int64{"old": 42},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	client, err := DiscoverIn(f.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		drafts, err := client.Drafts(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(drafts) != 1 || drafts[0].Posted == nil || client.draftsETag == "" {
+			t.Fatalf("unexpected cache state: drafts=%#v etag=%q", drafts, client.draftsETag)
+		}
+		posted := drafts[0].Posted
+		if len(posted.Rechecks) != 1 || posted.Rechecks[0].Note != "still open" || posted.RecheckCommentIDs["old"] != 42 {
+			t.Fatalf("posted snapshot changed through a previous result: %#v", posted)
+		}
+		posted.Rechecks[0].Note = "edited"
+		posted.RecheckCommentIDs["old"] = 99
 	}
 }
 

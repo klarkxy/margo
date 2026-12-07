@@ -22,6 +22,10 @@ import (
 var ErrAlreadyRunning = errors.New("margo serve is already running")
 
 func Run(ctx context.Context, logw io.Writer) error {
+	return run(ctx, logw, gh.NewClientFor, nil, 0)
+}
+
+func run(ctx context.Context, logw io.Writer, newGitHub func(context.Context, string) (*gh.Client, error), review service.ReviewFunc, workerTick time.Duration) error {
 	cache, err := store.CacheDir()
 	if err != nil {
 		return err
@@ -43,7 +47,7 @@ func Run(ctx context.Context, logw io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("load startup config: %w", err)
 	}
-	github, err := gh.NewClientFor(ctx, cfg.GitHub.User)
+	github, err := newGitHub(ctx, cfg.GitHub.User)
 	if err != nil {
 		return err
 	}
@@ -64,11 +68,14 @@ func Run(ctx context.Context, logw io.Writer) error {
 	defer db.Close()
 	gitx.SetGitHubUser(cfg.GitHub.User)
 	loadRuntimeConfig, configFile, loadForPost := configLoaders(cfg, startupRevision, logw)
-	svc := service.New(service.Options{DB: db, GitHub: github, LoadConfig: loadRuntimeConfig, LoadForPost: loadForPost, Review: nil, Logf: func(format string, args ...any) {
+	svc := service.New(service.Options{DB: db, GitHub: github, LoadConfig: loadRuntimeConfig, LoadForPost: loadForPost, Review: review, WorkerTick: workerTick, Logf: func(format string, args ...any) {
 		fmt.Fprintf(logw, time.Now().Format("2006-01-02 15:04:05")+" "+format+"\n", args...)
 	}})
 	handler := api.NewServer(db, github, loadRuntimeConfig, configFile)
 	handler.SetWake(svc.Wake)
+	handler.SetHealth(func() api.DaemonHealth { return daemonHealth(svc.Health()) })
+	handler.SetRepoAccess(svc.RepoAccess, svc.CanWriteReview)
+	handler.SetWatchedRepos(svc.WatchedRepoNames)
 	addr, stopServer, err := api.Listen(ctx, handler, "")
 	if err != nil {
 		return err
@@ -76,6 +83,24 @@ func Run(ctx context.Context, logw io.Writer) error {
 	defer stopServer()
 	fmt.Fprintf(logw, "Margo service listening on %s\n", addr)
 	return svc.Run(ctx)
+}
+
+func daemonHealth(snapshot service.Health) api.DaemonHealth {
+	health := api.DaemonHealth{
+		Readiness:            string(snapshot.Readiness),
+		LastSuccessfulPollAt: snapshot.LastSuccessfulPollAt,
+	}
+	if summary := snapshot.PollSummary; summary != nil {
+		health.PollSummary = &api.PollSummary{
+			FailureKind:      summary.FailureKind,
+			FailedOwners:     summary.FailedOwners,
+			FailedRepos:      summary.FailedRepos,
+			SkippedRepos:     summary.SkippedRepos,
+			RateLimited:      summary.RateLimited,
+			RateLimitResetAt: summary.RateLimitResetAt,
+		}
+	}
+	return health
 }
 
 func configLoaders(startup store.Config, startupRevision string, logw io.Writer) (func() (store.Config, error), *api.ConfigFile, func() (store.Config, error)) {

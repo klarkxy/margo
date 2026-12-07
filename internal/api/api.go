@@ -11,11 +11,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -49,9 +51,29 @@ type Handler struct {
 	mux          *http.ServeMux
 	token        string
 	addr         string
+	health       func() DaemonHealth
 	wakeMu       sync.RWMutex
 	wakeFn       func()
 	metricsCache metricsCacheState
+
+	repoAccess     func() []gh.RepoAccess
+	canWriteReview func(owner, repo string) error
+	watchedRepos   func(store.Config) []string
+}
+
+func (h *Handler) SetWatchedRepos(names func(store.Config) []string) {
+	h.watchedRepos = names
+}
+
+// SetRepoAccess connects repository diagnostics and write protection before serving.
+func (h *Handler) SetRepoAccess(status func() []gh.RepoAccess, canWriteReview func(owner, repo string) error) {
+	h.repoAccess = status
+	h.canWriteReview = canWriteReview
+}
+
+// SetHealth registers the status snapshot provider before the handler is served.
+func (h *Handler) SetHealth(snapshot func() DaemonHealth) {
+	h.health = snapshot
 }
 
 // SetWake registers a non-blocking callback invoked after API mutations
@@ -149,6 +171,7 @@ func cloneJobs(in []store.Job) []store.Job {
 	}
 	out := make([]store.Job, len(in))
 	for i, j := range in {
+		j.StageChangedAt = cloneTimePtr(j.StageChangedAt)
 		j.NotBefore = cloneTimePtr(j.NotBefore)
 		j.HeartbeatAt = cloneTimePtr(j.HeartbeatAt)
 		j.StartedAt = cloneTimePtr(j.StartedAt)
@@ -204,6 +227,8 @@ func cloneDrafts(in []store.Draft) []store.Draft {
 			if posted.Dropped != nil {
 				posted.Dropped = append([]string(nil), posted.Dropped...)
 			}
+			posted.Rechecks = slices.Clone(posted.Rechecks)
+			posted.RecheckCommentIDs = maps.Clone(posted.RecheckCommentIDs)
 			d.Posted = &posted
 		}
 		out[i] = d
@@ -243,8 +268,12 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 		}
 		settings := store.WatchSettings{PerHour: 3, PerDay: 20}
 		language := "zh"
+		var watchedRepos []string
 		if cfg != nil {
 			if config, err := cfg(); err == nil {
+				if h.watchedRepos != nil {
+					watchedRepos = h.watchedRepos(config)
+				}
 				if config.Language != "" {
 					language = config.Language
 				}
@@ -253,7 +282,15 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 				}
 			}
 		}
-		status := Status{Version: buildVersion, SchemaVersion: schemaVersion, Paused: db.Paused(), Language: language, Jobs: counts, Publish: publishCounts}
+		status := Status{Version: buildVersion, SchemaVersion: schemaVersion, Paused: db.Paused(), Language: language, Jobs: counts, Publish: publishCounts, WatchedRepos: watchedRepos}
+		if h.health != nil {
+			health := h.health()
+			health.DiscoveryPaused = status.Paused
+			status.Health = &health
+		}
+		if h.repoAccess != nil {
+			status.RepoAccess = h.repoAccess()
+		}
 		status.Watch.Hour = watchHour
 		status.Watch.HourLimit = settings.PerHour
 		status.Watch.Day = watchDay
@@ -296,12 +333,13 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 	})
 	h.mux.HandleFunc("POST /api/jobs", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			PR      string `json:"pr"`
-			Model   string `json:"model"`
-			Effort  string `json:"effort"`
-			Plan    string `json:"plan"`
-			Timeout string `json:"timeout"`
-			Full    bool   `json:"full"`
+			PR        string `json:"pr"`
+			Model     string `json:"model"`
+			Effort    string `json:"effort"`
+			Plan      string `json:"plan"`
+			Timeout   string `json:"timeout"`
+			Full      bool   `json:"full"`
+			Intensity string `json:"intensity"`
 		}
 		if !decode(w, r, &body) {
 			return
@@ -316,12 +354,12 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 			writeError(w, err)
 			return
 		}
-		req := runner.PRRequest{Owner: owner, Repo: repo, Number: number, Model: body.Model, Effort: body.Effort, Plan: body.Plan, Timeout: body.Timeout, Full: body.Full}
+		req := runner.PRRequest{Owner: owner, Repo: repo, Number: number, Model: body.Model, Effort: body.Effort, Plan: body.Plan, Timeout: body.Timeout, Full: body.Full, Intensity: body.Intensity}
 		if err := runner.ValidatePRRequest(config, req); err != nil {
 			writeError(w, err)
 			return
 		}
-		request, _ := json.Marshal(map[string]any{"model": body.Model, "effort": body.Effort, "plan": body.Plan, "timeout": body.Timeout, "full": body.Full})
+		request, _ := json.Marshal(map[string]any{"model": body.Model, "effort": body.Effort, "plan": body.Plan, "timeout": body.Timeout, "full": body.Full, "intensity": body.Intensity})
 		// Preempt any stale running service job for this PR so manual enqueue takes over promptly.
 		_ = db.RequestCancel(owner+"/"+repo, number, store.CancelStop)
 		id, err := db.EnqueueJob(store.JobKindQueued, owner+"/"+repo, number, "", string(request))
@@ -417,7 +455,7 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 			writeError(w, cfgErr)
 			return
 		}
-		result, err := runner.Post(r.Context(), runner.Deps{Config: config, DB: db, GitHub: github}, r.PathValue("id"), body.Drop, func(store.Draft, string) bool { return true })
+		result, err := runner.Post(r.Context(), runner.Deps{Config: config, DB: db, GitHub: github, CanWriteReview: h.canWriteReview}, r.PathValue("id"), body.Drop, func(store.Draft, string) bool { return true })
 		if err != nil {
 			writeError(w, err)
 			return
@@ -674,12 +712,38 @@ type Status struct {
 	Language      string         `json:"language"`
 	Jobs          map[string]int `json:"jobs"`
 	Publish       map[string]int `json:"publish"`
+	Health        *DaemonHealth  `json:"health,omitempty"`
 	Watch         struct {
 		Hour      int `json:"hour"`
 		HourLimit int `json:"hour_limit"`
 		Day       int `json:"day"`
 		DayLimit  int `json:"day_limit"`
 	} `json:"watch"`
+
+	RepoAccess   []gh.RepoAccess `json:"repo_access"`
+	WatchedRepos []string        `json:"watched_repos"`
+}
+
+const (
+	DaemonStarting       = "starting"
+	DaemonReady          = "ready"
+	DaemonRecoveryFailed = "recovery_failed"
+)
+
+type DaemonHealth struct {
+	Readiness            string       `json:"readiness"`
+	DiscoveryPaused      bool         `json:"discovery_paused"`
+	LastSuccessfulPollAt *time.Time   `json:"last_successful_poll_at"`
+	PollSummary          *PollSummary `json:"poll_summary"`
+}
+
+type PollSummary struct {
+	FailureKind      string     `json:"failure_kind,omitempty"`
+	FailedOwners     int        `json:"failed_owners"`
+	FailedRepos      int        `json:"failed_repos"`
+	SkippedRepos     int        `json:"skipped_repos"`
+	RateLimited      bool       `json:"rate_limited"`
+	RateLimitResetAt *time.Time `json:"rate_limit_reset_at,omitempty"`
 }
 
 type clientCachedEntry struct {
@@ -723,14 +787,16 @@ func DiscoverIn(stateDir string) (*Client, error) {
 func discoverIn(ctx context.Context, stateDir string) (*Client, error) {
 	data, err := os.ReadFile(filepath.Join(stateDir, "serve.json"))
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, os.ErrNotExist) || isSharingViolation(err) {
 			return nil, ErrNotRunning
 		}
 		return nil, err
 	}
 	var info serveInfo
 	if err := json.Unmarshal(data, &info); err != nil || info.Addr == "" || info.Token == "" {
-		return nil, errors.New("invalid margo service discovery file (serve.json)")
+		// A partially written discovery file is the service still starting
+		// up, not a hard error.
+		return nil, ErrNotRunning
 	}
 	client := &Client{base: "http://" + info.Addr, token: info.Token, http: &http.Client{}, etags: map[string]clientCachedEntry{}}
 	if _, err := client.Status(ctx); err != nil {
@@ -833,11 +899,11 @@ func (c *Client) Status(ctx context.Context) (Status, error) {
 	return out, c.do(ctx, "GET", "/api/status", nil, &out)
 }
 
-func (c *Client) EnqueueJob(ctx context.Context, pr, model, effort, plan, timeout string, full bool) (int64, error) {
+func (c *Client) EnqueueJob(ctx context.Context, pr, model, effort, plan, timeout, intensity string, full bool) (int64, error) {
 	var out struct {
 		JobID int64 `json:"job_id"`
 	}
-	err := c.do(ctx, "POST", "/api/jobs", map[string]any{"pr": pr, "model": model, "effort": effort, "plan": plan, "timeout": timeout, "full": full}, &out)
+	err := c.do(ctx, "POST", "/api/jobs", map[string]any{"pr": pr, "model": model, "effort": effort, "plan": plan, "timeout": timeout, "full": full, "intensity": intensity}, &out)
 	return out.JobID, err
 }
 

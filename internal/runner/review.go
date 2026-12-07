@@ -16,6 +16,7 @@ type ReviewOptions struct {
 	Model       string
 	Effort      string
 	Plan        string
+	Intensity   string
 	ModelSource string
 	IdleTimeout time.Duration
 	Timeout     time.Duration
@@ -43,11 +44,6 @@ func writerOrDiscard(w io.Writer) io.Writer {
 }
 
 func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, input *source.ReviewInput) (review.Result, error) {
-	if opts.Timeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, opts.Timeout)
-		defer cancel()
-	}
 	fmt.Fprintf(writerOrDiscard(opts.Stderr), "model: %s (%s)\n", opts.Model, opts.ModelSource)
 	resolved, err := llm.ClientForModel(ctx, cfg, opts.Model)
 	if err != nil {
@@ -68,6 +64,7 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 		Language:      cfg.Language,
 		Plan:          opts.Plan,
 		Concurrency:   cfg.Concurrency,
+		MaxGroups:     store.IntensityMaxGroups(store.ResolveIntensity(cfg.Intensity, opts.Intensity)),
 		Pool:          opts.Pool,
 		ContextWindow: resolved.ContextWindow,
 		IdleTimeout:   opts.IdleTimeout,

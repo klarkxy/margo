@@ -10,6 +10,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -80,7 +81,7 @@ func (m *Model) navBar(c *ui.Context, jobs []store.Job, drafts []store.Draft) {
 
 	watchedRepos := 0
 	for _, r := range cfgSnap.Config.Repos {
-		if r.Watch {
+		if r.EffectivelyWatched(cfgSnap.Config.Watch) {
 			watchedRepos++
 		}
 	}
@@ -193,8 +194,27 @@ func matchesQueueFilter(job store.Job, filter int, resolved map[string]bool) boo
 	}
 }
 
+func (m *Model) queueJobDetail(job store.Job, now time.Time) (text string, executionUnknown bool) {
+	if job.Status == store.JobStatusQueued {
+		text = fmt.Sprintf(m.Text("qJobAttempts"), job.Attempts)
+		if notBefore := job.QueuedNotBefore(); notBefore != nil {
+			text += " · " + fmt.Sprintf(m.Text("qNotBefore"), notBefore.Local().Format(time.DateTime))
+		}
+		return text, false
+	}
+	if job.DirectExecutionUnknown(now) {
+		if job.HeartbeatAt == nil {
+			return m.Text("qHeartbeatNone"), true
+		}
+		return m.Text("qHeartbeatOld"), true
+	}
+	return "", false
+}
+
 func (m *Model) queueJobCard(c *ui.Context, job store.Job, canInspect bool) {
 	pal := dohnaPal(c)
+	now := time.Now()
+	detail, executionUnknown := m.queueJobDetail(job, now)
 	accent := pal.BorderStrong
 	statusBg, statusFg := pal.InputBg, pal.Text
 	switch job.Status {
@@ -212,8 +232,8 @@ func (m *Model) queueJobCard(c *ui.Context, job store.Job, canInspect bool) {
 	if job.StartedAt != nil {
 		if job.FinishedAt != nil && job.FinishedAt.After(*job.StartedAt) {
 			durText = formatDurationSec(job.FinishedAt.Sub(*job.StartedAt).Seconds())
-		} else if job.Status == store.JobStatusRunning {
-			durText = formatDurationSec(time.Since(*job.StartedAt).Seconds())
+		} else if job.Status == store.JobStatusRunning && !executionUnknown {
+			durText = formatDurationSec(now.Sub(*job.StartedAt).Seconds())
 		}
 	}
 
@@ -250,6 +270,9 @@ func (m *Model) queueJobCard(c *ui.Context, job store.Job, canInspect bool) {
 					}
 				}
 			})
+			if detail != "" {
+				ui.Text(c, detail).FontSize(11.5).TextColor(pal.Muted)
+			}
 			if job.Error != "" {
 				ui.Text(c, firstLine(job.Error)).FontSize(11.5).Bold().TextColor(dohnaCoral)
 			}
@@ -331,9 +354,47 @@ func (m *Model) discoveredUnwatchedRepos(pulls []store.Pull) []string {
 	return out
 }
 
+func (m *Model) repoAccessText(status gh.RepoAccess) string {
+	text := fmt.Sprintf(m.Text("repoAccessOperations"), m.Text("repoAccess_"+string(status.ReadPulls)), m.Text("repoAccess_"+string(status.WriteReview)))
+	if status.Blocked {
+		text += " · " + m.Text("repoAccessPaused")
+	}
+	return text
+}
+
+func repoAccessHeading(status gh.RepoAccess) string {
+	heading := status.Repo
+	if status.Reviewer != "" {
+		heading += " · " + status.Reviewer
+	}
+	return heading + " · " + status.CheckedAt.Local().Format(time.DateTime)
+}
+
+func (m *Model) repoAccessPanel(c *ui.Context, statuses []gh.RepoAccess) {
+	if len(statuses) == 0 {
+		return
+	}
+	pal := dohnaPal(c)
+	ui.Column(c).FillWidth().Gap(8).Children(func() {
+		ui.Text(c, m.Text("repoAccessTitle")).Bold().TextColor(pal.Text)
+		for _, status := range statuses {
+			ui.Column(c).Key("repo-access:"+status.Repo).FillWidth().Padding(10, 12, 10, 12).Gap(4).Background(pal.Surface).Children(func() {
+				ui.Text(c, repoAccessHeading(status)).Bold().TextColor(pal.Text)
+				ui.Text(c, m.repoAccessText(status)).TextColor(pal.Text)
+				ui.Row(c).Gap(12).Wrap().Children(func() {
+					ui.Link(c, m.Text("repoAccessSettings"), status.SettingsURL)
+					if status.InviteURL != "" {
+						ui.Link(c, m.Text("repoAccessInvite"), status.InviteURL)
+					}
+				})
+			})
+		}
+	})
+}
+
 func (m *Model) reposPage(c *ui.Context) {
 	pal := dohnaPal(c)
-	_, _, pulls, _, _, _ := m.Snapshot()
+	status, _, pulls, _, _, _ := m.Snapshot()
 	ready, savedKey := m.syncConfigFormUI()
 	freshness, path := m.configLoadState()
 	canSave := ready && (freshness.err == nil || m.canRepairConfigForm())
@@ -361,6 +422,7 @@ func (m *Model) reposPage(c *ui.Context) {
 				}
 			})
 
+			m.repoAccessPanel(c, status.RepoAccess)
 			if !ready || freshness.err != nil {
 				m.renderConfigLoadState(c, freshness, path, ready)
 			}
@@ -369,6 +431,7 @@ func (m *Model) reposPage(c *ui.Context) {
 			}
 
 			discovered := m.discoveredUnwatchedRepos(pulls)
+			grokModel := store.GrokPresetModel(m.cfgForm.Providers)
 
 			ui.Row(c).FillWidth().Gap(24).AlignItems(ui.Start).Wrap().IgnoreInput(!canSave).AccessDisabled(!canSave).Children(func() {
 				// Left Control Rail: 1-Click Discovered Repos + Scope & Role Chips
@@ -405,11 +468,18 @@ func (m *Model) reposPage(c *ui.Context) {
 									Children(func() {
 										ui.Text(c, dRepo).FontSize(12.5).Bold().TextColor(pal.Text).Grow(1)
 										if dohnaButtonSmall(c, m.Text("watchNowBtn"), variantPrimary).Clicked() {
-											m.cfgForm.Repos = append(m.cfgForm.Repos, store.RepoConfig{
-												Name:  dRepo,
-												Watch: false,
-											})
-											m.autoSaveForm()
+											repo := store.RepoConfig{Name: dRepo}
+											repo.SetWatchMode(store.RepoWatchInclude)
+											m.cfgForm.Repos = append(m.cfgForm.Repos, repo)
+											if m.cfgForm.repoNeedsPath(repo) {
+												if m.editingRepoPaths == nil {
+													m.editingRepoPaths = map[string]bool{}
+												}
+												m.editingRepoPaths[strings.ToLower(strings.TrimSpace(dRepo))] = true
+												m.markConfigEdited()
+											} else {
+												m.autoSaveForm()
+											}
 										}
 									})
 							}
@@ -431,7 +501,10 @@ func (m *Model) reposPage(c *ui.Context) {
 											rName := strings.TrimSpace(m.cfgForm.NewRepoName)
 											rPath := strings.TrimSpace(m.cfgForm.NewRepoPath)
 											owner, repoPart, ok := strings.Cut(rName, "/")
-											repo := store.RepoConfig{Name: rName, Path: rPath, Watch: m.cfgForm.NewRepoWatch}
+											repo := store.RepoConfig{Name: rName, Path: rPath}
+											if m.cfgForm.NewRepoWatch {
+												repo.SetWatchMode(store.RepoWatchInclude)
+											}
 											if ok && owner != "" && repoPart != "" && !strings.Contains(repoPart, "/") && !m.cfgForm.repoNeedsPath(repo) {
 												m.cfgForm.Repos = append(m.cfgForm.Repos, repo)
 												m.cfgForm.NewRepoName = ""
@@ -466,6 +539,7 @@ func (m *Model) reposPage(c *ui.Context) {
 								if m.cfgForm.WatchWhoIdx != prevWho {
 									m.autoSaveForm()
 								}
+								ui.Text(c, m.Text("watchScopeHint")).FontSize(11).TextColor(pal.Muted)
 							})
 
 							ui.Box(c).FillWidth().Height(1).Background(pal.Border)
@@ -531,13 +605,13 @@ func (m *Model) reposPage(c *ui.Context) {
 										if dohnaField(c, "", &m.cfgForm.NewPersonLogin, "@login").Changed() {
 											m.cfgEditRev++
 										}
-										if dohnaField(c, "", &m.cfgForm.NewPersonModel, orDefault(m.cfgForm.Model, "auto/grok-4.7")).Changed() {
+										if dohnaField(c, "", &m.cfgForm.NewPersonModel, orDefault(m.cfgForm.Model, grokModel)).Changed() {
 											m.cfgEditRev++
 										}
 										if dohnaButtonSmall(c, "+ "+m.Text("cfgAddPerson"), variantMagenta).Clicked() && strings.TrimSpace(m.cfgForm.NewPersonLogin) != "" {
 											pModel := strings.TrimSpace(m.cfgForm.NewPersonModel)
 											if pModel == "" {
-												pModel = orDefault(m.cfgForm.Model, "auto/grok-4.7")
+												pModel = orDefault(m.cfgForm.Model, grokModel)
 											}
 											m.cfgForm.People = append(m.cfgForm.People, store.PersonConfig{
 												Login: strings.TrimPrefix(strings.TrimSpace(m.cfgForm.NewPersonLogin), "@"),
@@ -556,7 +630,7 @@ func (m *Model) reposPage(c *ui.Context) {
 				// Right Stream: Watched Repository Cards with 1-Click Model Pills
 				repoModels := [][2]string{
 					{"", m.Text("followDefault")},
-					{"auto/grok-4.7", "Grok 4.7"},
+					{grokModel, "Grok 4.7"},
 					{"claude-sonnet-4", "Sonnet 4"},
 					{"gemini-2.5-pro", "Gemini 2.5"},
 				}
@@ -569,13 +643,38 @@ func (m *Model) reposPage(c *ui.Context) {
 						return
 					}
 
+					watchCfg := m.cfgForm.repoWatchConfig()
 					removeIdx := -1
 					for i := range m.cfgForm.Repos {
 						repo := &m.cfgForm.Repos[i]
 						repoKey := strings.ToLower(strings.TrimSpace(repo.Name))
+						mode := repo.EffectiveWatchMode()
+						owner, _, hasOwnerSep := strings.Cut(strings.TrimSpace(repo.Name), "/")
+						matchesOwner := hasOwnerSep && watchCfg.HasOwner(owner)
+						effectivelyWatched := repo.EffectivelyWatched(watchCfg)
 						leftBar := pal.Dim
-						if repo.Watch {
+						switch {
+						case mode == store.RepoWatchExclude:
+							leftBar = dohnaCoral
+						case effectivelyWatched:
 							leftBar = dohnaLime
+						}
+						var sourceText string
+						switch mode {
+						case store.RepoWatchInclude:
+							sourceText = m.Text("repoSourceInclude")
+						case store.RepoWatchExclude:
+							if matchesOwner {
+								sourceText = m.Text("repoSourceExcludeOwner")
+							} else {
+								sourceText = m.Text("repoSourceExclude")
+							}
+						default:
+							if matchesOwner {
+								sourceText = fmt.Sprintf(m.Text("repoSourceInheritOwner"), owner)
+							} else {
+								sourceText = m.Text("repoSourceInheritOff")
+							}
 						}
 						ui.Column(c).
 							FillWidth().
@@ -588,26 +687,45 @@ func (m *Model) reposPage(c *ui.Context) {
 								ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Wrap().Children(func() {
 									ui.Column(c).Grow(1).Gap(2).Children(func() {
 										ui.Text(c, orDefault(repo.Name, repo.Path)).FontSize(17).Bold().TextColor(pal.Text)
+										ui.Text(c, sourceText).FontSize(11).TextColor(pal.Muted)
 										if repo.Path != "" {
 											ui.Text(c, repo.Path).FontSize(11.5).TextColor(pal.Muted)
 										}
 									})
-									watchLbl := m.Text("watchPaused")
-									if repo.Watch {
-										watchLbl = m.Text("watchActive")
+									modeIdx := 0
+									switch mode {
+									case store.RepoWatchInclude:
+										modeIdx = 1
+									case store.RepoWatchExclude:
+										modeIdx = 2
 									}
-									if dohnaSwitch(c, &repo.Watch, watchLbl).Changed() {
-										if !repo.Watch {
+									prevModeIdx := modeIdx
+									dohnaSegmented(c, &modeIdx, []string{
+										m.Text("repoWatchInherit"),
+										m.Text("repoWatchInclude"),
+										m.Text("repoWatchExclude"),
+									}, fmt.Sprintf("repo-watch-mode-%d", i))
+									if modeIdx != prevModeIdx {
+										switch modeIdx {
+										case 1:
+											repo.SetWatchMode(store.RepoWatchInclude)
+											if !m.cfgForm.repoNeedsPath(*repo) && !m.editingRepoPaths[repoKey] {
+												m.autoSaveForm()
+											} else {
+												if m.editingRepoPaths == nil {
+													m.editingRepoPaths = map[string]bool{}
+												}
+												m.editingRepoPaths[repoKey] = true
+												m.markConfigEdited()
+											}
+										case 2:
+											repo.SetWatchMode(store.RepoWatchExclude)
 											delete(m.editingRepoPaths, repoKey)
 											m.autoSaveForm()
-										} else if !m.cfgForm.repoNeedsPath(*repo) && !m.editingRepoPaths[repoKey] {
+										default:
+											repo.SetWatchMode(store.RepoWatchInherit)
+											delete(m.editingRepoPaths, repoKey)
 											m.autoSaveForm()
-										} else {
-											if m.editingRepoPaths == nil {
-												m.editingRepoPaths = map[string]bool{}
-											}
-											m.editingRepoPaths[repoKey] = true
-											m.markConfigEdited()
 										}
 									}
 									if dohnaButtonSmall(c, m.Text("cfgDelete"), variantDanger).Clicked() {
@@ -616,7 +734,7 @@ func (m *Model) reposPage(c *ui.Context) {
 									}
 								})
 
-								if repo.Watch && (strings.TrimSpace(repo.Path) == "" || m.editingRepoPaths[repoKey]) {
+								if repo.EffectiveWatchMode() == store.RepoWatchInclude && (strings.TrimSpace(repo.Path) == "" || m.editingRepoPaths[repoKey]) {
 									ui.Row(c).FillWidth().Gap(8).AlignItems(ui.End).Children(func() {
 										if dohnaField(c, "", &repo.Path, m.Text("cfgRepoPath")).Changed() {
 											if m.editingRepoPaths == nil {
@@ -1243,8 +1361,15 @@ func (m *Model) configLeftRail(c *ui.Context, cfgPath string) {
 	})
 }
 
+var providerTemplates = [...]store.ProviderConfig{
+	{Name: "openai", Protocol: llm.ProtocolOpenAIResponses, BaseURL: "https://api.openai.com/v1", APIKeyEnv: "OPENAI_API_KEY"},
+	{Name: "anthropic", Protocol: llm.ProtocolAnthropic, BaseURL: "https://api.anthropic.com", APIKeyEnv: "ANTHROPIC_API_KEY"},
+	{Name: "deepseek", Protocol: llm.ProtocolOpenAIChat, BaseURL: "https://api.deepseek.com/v1", APIKeyEnv: "DEEPSEEK_API_KEY"},
+}
+
 func (m *Model) configSubModel(c *ui.Context) {
 	pal := dohnaPal(c)
+	grokModel := store.GrokPresetModel(m.cfgForm.Providers)
 
 	// 1. One-Click Scenario Preset Cards
 	presets := []struct {
@@ -1257,8 +1382,8 @@ func (m *Model) configSubModel(c *ui.Context) {
 		conc    string
 		timeout string
 	}{
-		{"fast", m.Text("presetFast"), m.Text("presetFastDesc"), "auto/grok-4.7", 1, 0, "2", "10m"},
-		{"balanced", m.Text("presetBal"), m.Text("presetBalDesc"), "auto/grok-4.7", 3, 0, "3", "20m"},
+		{"fast", m.Text("presetFast"), m.Text("presetFastDesc"), grokModel, 1, 0, "2", "10m"},
+		{"balanced", m.Text("presetBal"), m.Text("presetBalDesc"), grokModel, 3, 0, "3", "20m"},
 		{"strict", m.Text("presetStrict"), m.Text("presetStrictDesc"), "claude-sonnet-4", 3, 0, "5", "45m"},
 	}
 
@@ -1301,7 +1426,7 @@ func (m *Model) configSubModel(c *ui.Context) {
 
 	// 2. Click-to-Select Primary Model Cards + Collapsible Custom Input
 	modelOptions := [][2]string{
-		{"auto/grok-4.7", "Grok 4.7"},
+		{grokModel, "Grok 4.7"},
 		{"claude-sonnet-4", "Claude Sonnet 4"},
 		{"gemini-2.5-pro", "Gemini 2.5 Pro"},
 		{"deepseek-v3", "DeepSeek V3"},
@@ -1328,7 +1453,7 @@ func (m *Model) configSubModel(c *ui.Context) {
 			})
 
 			ui.Row(c).FillWidth().Wrap().Gap(8).Children(func() {
-				curModel := orDefault(m.cfgForm.Model, "auto/grok-4.7")
+				curModel := m.cfgForm.Model
 				for _, mo := range modelOptions {
 					mID, mLbl := mo[0], mo[1]
 					v := variantSecondary
@@ -1392,6 +1517,27 @@ func (m *Model) configSubModel(c *ui.Context) {
 					m.autoSaveForm()
 				}
 			})
+
+		ui.Column(c).
+			Grow(1).
+			MinWidth(210).
+			Padding(12, 14, 12, 14).
+			Gap(8).
+			Draw(func(p *ui.Painter, r ui.Rect) {
+				drawChamferSurface(p, r, 10, pal.Surface, pal.Border, pal.BorderStrong, accentTop, 2, false, false, ui.Transparent)
+			}).
+			Children(func() {
+				ui.Text(c, m.Text("cfgIntensity")).FontSize(12).Bold().TextColor(pal.Muted)
+				prev := m.cfgForm.IntensityIdx
+				dohnaSegmented(c, &m.cfgForm.IntensityIdx, []string{
+					m.Text("intensityLight"),
+					m.Text("intensityMedium"),
+					m.Text("intensityHeavy"),
+				}, "cfg-intensity")
+				if m.cfgForm.IntensityIdx != prev {
+					m.autoSaveForm()
+				}
+			})
 	})
 
 	// 4. Concurrency & Total Timeout Pill Tiles
@@ -1423,12 +1569,6 @@ func (m *Model) configSubModel(c *ui.Context) {
 	})
 
 	// 5. 1-Click Provider Templates + Collapsible Custom Provider
-	provTemplates := []store.ProviderConfig{
-		{Name: "openai", Protocol: "openai-responses", BaseURL: "https://api.openai.com/v1", APIKeyEnv: "OPENAI_API_KEY"},
-		{Name: "anthropic", Protocol: "anthropic", BaseURL: "https://api.anthropic.com", APIKeyEnv: "ANTHROPIC_API_KEY"},
-		{Name: "deepseek", Protocol: "openai-completions", BaseURL: "https://api.deepseek.com/v1", APIKeyEnv: "DEEPSEEK_API_KEY"},
-	}
-
 	ui.Column(c).
 		FillWidth().
 		Padding(14, 16, 14, 16).
@@ -1440,7 +1580,7 @@ func (m *Model) configSubModel(c *ui.Context) {
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(6).Children(func() {
 				ui.Text(c, m.Text("cfgProvSec")).FontSize(12).Bold().TextColor(pal.Muted)
 				ui.Spacer(c)
-				for _, tpl := range provTemplates {
+				for _, tpl := range providerTemplates {
 					tpl := tpl
 					if dohnaButtonStyled(c, "+ "+tpl.Name, variantSecondary, 8, 2.5, 10.5).Clicked() {
 						exists := false
@@ -1539,16 +1679,13 @@ func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay,
 					m.autoSaveForm()
 				}
 			}
-			ui.Spacer(c)
-			prev := m.cfgForm.WatchWhoIdx
-			dohnaSegmented(c, &m.cfgForm.WatchWhoIdx, []string{
-				m.Text("whoMine"),
-				m.Text("whoReq"),
-				m.Text("whoAll"),
-			}, "cfg-who")
-			if m.cfgForm.WatchWhoIdx != prev {
+			waitForChecks := m.cfgForm.WatchWaitForChecks
+			if dohnaSwitch(c, &waitForChecks, m.Text("cfgWaitForChecks")).Changed() {
+				m.cfgForm.WatchWaitForChecks = waitForChecks
 				m.autoSaveForm()
 			}
+			ui.Spacer(c)
+			ui.Text(c, m.Text("cfgWhoLinkHint")).FontSize(11.5).TextColor(pal.Muted)
 		})
 
 	ui.Row(c).FillWidth().Gap(14).Wrap().Children(func() {

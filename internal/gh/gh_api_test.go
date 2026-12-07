@@ -46,6 +46,7 @@ func TestAPIErrorMetadata(t *testing.T) {
 		name      string
 		status    int
 		headers   map[string]string
+		message   string
 		wantTrans bool
 		wantRate  bool
 		wantRetry time.Duration
@@ -54,16 +55,24 @@ func TestAPIErrorMetadata(t *testing.T) {
 		{name: "server error", status: 500, wantTrans: true},
 		{name: "too many requests", status: 429, headers: map[string]string{"Retry-After": "7"}, wantTrans: true, wantRate: true, wantRetry: 7 * time.Second},
 		{name: "primary rate limit", status: 403, headers: map[string]string{"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1735689600"}, wantTrans: true, wantRate: true, wantReset: true},
+		{name: "secondary forbidden without retry hint is not transient", status: 403, headers: map[string]string{"X-RateLimit-Remaining": "42", "X-RateLimit-Reset": "1735689600"}, message: "You have exceeded a secondary RATE LIMIT"},
+		{name: "secondary too many requests", status: 429, headers: map[string]string{"X-RateLimit-Remaining": "42", "X-RateLimit-Reset": "1735689600"}, wantTrans: true, wantRate: true},
+		{name: "secondary retry-after", status: 403, headers: map[string]string{"X-RateLimit-Remaining": "42", "X-RateLimit-Reset": "1735689600", "Retry-After": "7"}, wantTrans: true, wantRate: true, wantRetry: 7 * time.Second},
+		{name: "unrelated forbidden", status: 403, headers: map[string]string{"X-RateLimit-Remaining": "42", "X-RateLimit-Reset": "1735689600"}},
 		{name: "not found", status: 404},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			message := tc.message
+			if message == "" {
+				message = "broken"
+			}
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				for k, v := range tc.headers {
 					w.Header().Set(k, v)
 				}
 				w.WriteHeader(tc.status)
-				fmt.Fprint(w, `{"message":"broken"}`)
+				fmt.Fprintf(w, `{"message":%q}`, message)
 			}))
 			defer server.Close()
 			err := testClient(server).do(context.Background(), http.MethodGet, "/x", nil, nil)
@@ -71,16 +80,16 @@ func TestAPIErrorMetadata(t *testing.T) {
 			if !errors.As(err, &apiErr) {
 				t.Fatalf("error %T %v", err, err)
 			}
-			if apiErr.Method != http.MethodGet || apiErr.Path != "/x" || apiErr.Status != tc.status || apiErr.Message != "broken" {
+			if apiErr.Method != http.MethodGet || apiErr.Path != "/x" || apiErr.Status != tc.status || apiErr.Message != message {
 				t.Fatalf("bad APIError %#v", apiErr)
 			}
-			if apiErr.Error() != fmt.Sprintf("GitHub GET /x: HTTP %d: broken", tc.status) {
+			if apiErr.Error() != fmt.Sprintf("GitHub GET /x: HTTP %d: %s", tc.status, message) {
 				t.Fatalf("error text %q", apiErr.Error())
 			}
 			if apiErr.Transient() != tc.wantTrans || apiErr.RateLimited != tc.wantRate || apiErr.RetryAfter != tc.wantRetry {
 				t.Fatalf("bad transient metadata %#v", apiErr)
 			}
-			if tc.wantReset && !apiErr.ResetAt.Equal(reset) {
+			if tc.wantReset && !apiErr.ResetAt.Equal(reset) || !tc.wantReset && !apiErr.ResetAt.IsZero() {
 				t.Fatalf("reset %s", apiErr.ResetAt)
 			}
 		})

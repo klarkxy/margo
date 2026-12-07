@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"image/png"
 	"io"
 	"net"
@@ -13,10 +14,12 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unicode/utf16"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/finding"
+	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/store"
@@ -48,9 +51,39 @@ type fakeClient struct {
 	identityErr  error
 }
 
+func TestRepoAccessPanelFromDaemonStatus(t *testing.T) {
+	access := gh.RepoAccess{Repo: "o/r", Reviewer: "reviewer", ReadPulls: gh.AccessAvailable, WriteReview: gh.AccessPending,
+		CheckedAt: time.Now(), SettingsURL: "https://github.com/o/r/settings/access", InviteURL: "https://github.com/o/r/invitations", Blocked: true}
+	client := &fakeClient{status: api.Status{Language: "en", RepoAccess: []gh.RepoAccess{access}}}
+	m := NewModel(client)
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	status, _, _, _, _, _ := m.Snapshot()
+	if len(status.RepoAccess) != 1 || status.RepoAccess[0] != access {
+		t.Fatalf("daemon diagnostics not available to tray: %+v", status.RepoAccess)
+	}
+	if got := m.repoAccessText(status.RepoAccess[0]); got != "Read PRs: Available · Submit reviews: Pending invitation · Polling, scheduling and publishing paused" {
+		t.Fatal(got)
+	}
+	_ = ui.Render(func(c *ui.Context) { m.repoAccessPanel(c, status.RepoAccess) }, 900, 300, 1)
+	access.Reviewer = ""
+	if got, want := repoAccessHeading(access), "o/r · "+access.CheckedAt.Local().Format(time.DateTime); got != want {
+		t.Fatalf("empty reviewer heading = %q, want %q", got, want)
+	}
+}
+
 func (f *fakeClient) Status(context.Context) (api.Status, error) { return f.status, f.statusErr }
 func (f *fakeClient) Jobs(context.Context) ([]store.Job, error) {
 	return append([]store.Job(nil), f.jobs...), f.jobsErr
+}
+func (f *fakeClient) Job(_ context.Context, id int64) (store.Job, error) {
+	for _, job := range f.jobs {
+		if job.ID == id {
+			return job, nil
+		}
+	}
+	return store.Job{}, store.ErrJobNotFound
 }
 func (f *fakeClient) Pulls(context.Context) ([]store.Pull, error) {
 	return append([]store.Pull(nil), f.pulls...), f.pullsErr
@@ -68,7 +101,7 @@ func (f *fakeClient) DraftPreview(_ context.Context, id string, drop []string) (
 	}
 	return store.Draft{ID: id}, "preview", nil
 }
-func (f *fakeClient) EnqueueJob(context.Context, string, string, string, string, string, bool) (int64, error) {
+func (f *fakeClient) EnqueueJob(context.Context, string, string, string, string, string, string, bool) (int64, error) {
 	return 1, nil
 }
 func (f *fakeClient) RetryJob(_ context.Context, id int64) error {
@@ -773,7 +806,7 @@ func TestPostedDraftClearsActiveAutoPostFailure(t *testing.T) {
 	if err := m.PreparePublish(ctx, d.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.ConfirmPublish(ctx); err != nil {
+	if err := m.ConfirmPublish(ctx, m.publishState()); err != nil {
 		t.Fatal(err)
 	}
 	f.drafts[0].Status = store.DraftPosted
@@ -965,11 +998,12 @@ func TestTrayStatePriorityGroupsAndRetryAll(t *testing.T) {
 
 func TestPublishFlowUsesConfirmedDrops(t *testing.T) {
 	d := draft("d1")
+	d.HeadSHA = "123456789abcdef"
 	f := &fakeClient{status: api.Status{Language: "zh"}, drafts: []store.Draft{d}}
 	m := NewModel(f)
 	m.SetDropped("d1", "s", true)
 	m.SetDropped("d1", "b", true)
-	if err := m.ConfirmPublish(context.Background()); err == nil {
+	if err := m.ConfirmPublish(context.Background(), m.publishState()); err == nil {
 		t.Fatal("unconfirmed publish")
 	}
 	if f.postCalls != 0 {
@@ -982,7 +1016,13 @@ func TestPublishFlowUsesConfirmedDrops(t *testing.T) {
 	if !reflect.DeepEqual(f.previewDrops, want) {
 		t.Fatalf("preview drops %#v", f.previewDrops)
 	}
-	if err := m.ConfirmPublish(context.Background()); err != nil {
+	state := m.publishState()
+	if state == nil || state.draftID != "d1" || state.repo != "o/r" || state.number != 7 ||
+		state.headSHA != d.HeadSHA || state.kept != 0 || state.total != 2 || state.preview != "preview" {
+		t.Fatalf("publish confirmation %+v", state)
+	}
+	m.SetDropped("d1", "b", false)
+	if err := m.ConfirmPublish(context.Background(), state); err != nil {
 		t.Fatal(err)
 	}
 	if f.postCalls != 1 || !reflect.DeepEqual(f.postDrops, want) {
@@ -991,9 +1031,214 @@ func TestPublishFlowUsesConfirmedDrops(t *testing.T) {
 	if got := m.DropList("d1"); len(got) != 0 {
 		t.Fatalf("drops not cleared %#v", got)
 	}
-	open, _, _, warnings := m.ConfirmState()
+	open, warnings := m.publishState() != nil, m.WarningsForPR("o/r", 7)
 	if open || len(warnings) != 1 {
 		t.Fatalf("state %v %#v", open, warnings)
+	}
+}
+
+func TestPublishUsesRenderedSnapshotAfterPreviewReplacement(t *testing.T) {
+	ctx := context.Background()
+	d := draft("d1")
+	f := &fakeClient{drafts: []store.Draft{d}}
+	m := NewModel(f)
+	m.SetDropped(d.ID, "b", true)
+	if err := m.PreparePublish(ctx, d.ID); err != nil {
+		t.Fatal(err)
+	}
+	rendered := m.publishState()
+
+	m.SetDropped(d.ID, "b", false)
+	if err := m.PreparePublish(ctx, d.ID); err != nil {
+		t.Fatal(err)
+	}
+	latest := m.publishState()
+	if latest == nil || latest == rendered || len(latest.drops) != 0 {
+		t.Fatalf("expected replacement preview without drops, got %+v", latest)
+	}
+	if err := m.ConfirmPublish(ctx, rendered); err != nil {
+		t.Fatal(err)
+	}
+	if f.postCalls != 1 || !reflect.DeepEqual(f.postDrops, []string{"b"}) {
+		t.Fatalf("expected rendered drop, got %d posts with drops %#v", f.postCalls, f.postDrops)
+	}
+	if m.publishState() != nil {
+		t.Fatal("posting the rendered snapshot did not close the replacement confirmation for the same draft")
+	}
+	if err := m.ConfirmPublish(ctx, latest); err == nil || f.postCalls != 1 {
+		t.Fatalf("replacement confirmation returned %v with %d post calls", err, f.postCalls)
+	}
+	f.drafts[0].Status = store.DraftPosted
+	if err := m.PreparePublish(ctx, d.ID); err == nil || m.ActionError() != err {
+		t.Fatalf("posted draft returned %v with visible error %v", err, m.ActionError())
+	}
+	if m.publishState() != nil {
+		t.Fatal("preview reopened the posted draft confirmation")
+	}
+	if got := m.WarningsForPR("o/r", 7); len(got) != 0 {
+		t.Fatalf("new preview retained old post warnings: %v", got)
+	}
+	f.drafts[0].Status = store.DraftOpen
+	if err := m.PreparePublish(ctx, d.ID); err != nil {
+		t.Fatal(err)
+	}
+	if confirm := m.publishState(); confirm == nil || confirm.draftID != d.ID || m.ActionError() != nil {
+		t.Fatalf("server reported an open draft but did not reopen cleanly: %+v, %v", confirm, m.ActionError())
+	}
+}
+
+type postingClient struct {
+	*fakeClient
+	beforePostReturns func()
+}
+
+func (f *postingClient) PostDraft(ctx context.Context, id string, drops []string) (runner.PostResult, error) {
+	f.beforePostReturns()
+	return f.fakeClient.PostDraft(ctx, id, drops)
+}
+
+func TestPublishDialogCannotCancelInFlightPost(t *testing.T) {
+	ctx := context.Background()
+	d := draft("d1")
+	f := &postingClient{fakeClient: &fakeClient{drafts: []store.Draft{d}, postErr: errors.New("post failed")}}
+	m := NewModel(f)
+	m.SetDropped(d.ID, "b", true)
+	if err := m.PreparePublish(ctx, d.ID); err != nil {
+		t.Fatal(err)
+	}
+	confirm := m.publishState()
+	f.beforePostReturns = func() {
+		m.CancelPublish()
+		if shown, posting := m.publishDialogState(); shown != confirm || !posting {
+			t.Fatalf("cancel hid the posting confirmation: %+v, posting=%v", shown, posting)
+		}
+		if !m.isPostingDraft(d.ID) || m.isPostingDraft("d2") {
+			t.Fatal("posting did not disable actions for only the affected draft")
+		}
+		if got := m.DropList(d.ID); !reflect.DeepEqual(got, []string{"b"}) {
+			t.Fatalf("in-flight cancellation lost drop selection: %v", got)
+		}
+	}
+	if err := m.ConfirmPublish(ctx, confirm); err != f.postErr {
+		t.Fatalf("post returned %v, want %v", err, f.postErr)
+	}
+	if shown, posting := m.publishDialogState(); shown != confirm || posting {
+		t.Fatalf("failed post did not restore the confirmation: %+v, posting=%v", shown, posting)
+	}
+	m.CancelPublish()
+	if m.publishState() != nil {
+		t.Fatal("confirmation could not be canceled after the post returned")
+	}
+}
+
+func TestPublishConfirmationSingleUse(t *testing.T) {
+	ctx := context.Background()
+	f := &fakeClient{drafts: []store.Draft{draft("d1"), draft("d2")}}
+	m := NewModel(f)
+	if err := m.PreparePublish(ctx, "d1"); err != nil {
+		t.Fatal(err)
+	}
+	confirmed := m.publishState()
+	if err := m.ConfirmPublish(ctx, confirmed); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.ConfirmPublish(ctx, confirmed); err == nil || f.postCalls != 1 {
+		t.Fatalf("duplicate confirmation returned %v with %d post calls", err, f.postCalls)
+	}
+
+	if err := m.PreparePublish(ctx, "d2"); err != nil {
+		t.Fatal(err)
+	}
+	queued := m.publishState()
+	m.CancelPublish()
+	if err := m.ConfirmPublish(ctx, queued); err == nil || f.postCalls != 1 {
+		t.Fatalf("canceled confirmation returned %v with %d post calls", err, f.postCalls)
+	}
+}
+
+type discardDuringPreviewClient struct {
+	*fakeClient
+	beforePreviewReturns func()
+}
+
+func (f *discardDuringPreviewClient) DraftPreview(ctx context.Context, id string, drop []string) (store.Draft, string, error) {
+	draft, preview, err := f.fakeClient.DraftPreview(ctx, id, drop)
+	if f.beforePreviewReturns != nil {
+		f.beforePreviewReturns()
+	}
+	return draft, preview, err
+}
+
+func TestDiscardDraftInvalidatesPublishConfirmation(t *testing.T) {
+	ctx := context.Background()
+	d := draft("d1")
+	f := &discardDuringPreviewClient{fakeClient: &fakeClient{drafts: []store.Draft{d, draft("d2")}}}
+	m := NewModel(f)
+	if err := m.PreparePublish(ctx, d.ID); err != nil {
+		t.Fatal(err)
+	}
+	rendered := m.publishState()
+	if rendered == nil {
+		t.Fatal("expected a publish confirmation")
+	}
+	f.beforePreviewReturns = func() {
+		if err := m.DiscardDraft(ctx, d.ID); err != nil {
+			t.Fatal(err)
+		}
+		if m.publishState() != nil {
+			t.Fatal("discard did not close the confirmation")
+		}
+	}
+	if err := m.PreparePublish(ctx, d.ID); err != nil {
+		t.Fatal(err)
+	}
+	if m.publishState() != nil {
+		t.Fatal("late preview reopened the discarded draft confirmation")
+	}
+	if err := m.ConfirmPublish(ctx, rendered); err == nil || f.postCalls != 0 {
+		t.Fatalf("discarded draft confirmation returned %v and made %d post calls", err, f.postCalls)
+	}
+	f.beforePreviewReturns = nil
+	if err := m.PreparePublish(ctx, "d2"); err != nil {
+		t.Fatal(err)
+	}
+	if confirm := m.publishState(); confirm == nil || confirm.draftID != "d2" {
+		t.Fatalf("discard blocked a different draft's confirmation: %+v", confirm)
+	}
+}
+
+func TestPublishSelectionRestoredByDraft(t *testing.T) {
+	ctx := context.Background()
+	d1, d2 := draft("d1"), draft("d2")
+	d2.HeadSHA = "other"
+	f := &fakeClient{drafts: []store.Draft{d1, d2}}
+	m := NewModel(f)
+	m.SetDropped(d1.ID, "b", true)
+	for _, tc := range []struct {
+		id   string
+		drop []string
+		kept int
+	}{
+		{d1.ID, []string{"b"}, 1},
+		{d2.ID, nil, 2},
+		{d1.ID, []string{"b"}, 1},
+	} {
+		if err := m.PreparePublish(ctx, tc.id); err != nil {
+			t.Fatal(err)
+		}
+		if state := m.publishState(); state == nil || state.kept != tc.kept || !reflect.DeepEqual(f.previewDrops, tc.drop) {
+			t.Fatalf("draft %s: confirmation %+v, preview drops %#v", tc.id, state, f.previewDrops)
+		}
+		m.CancelPublish()
+		if m.publishState() != nil || f.postCalls != 0 {
+			t.Fatalf("draft %s: preview did not cancel without posting", tc.id)
+		}
+	}
+	if err := m.DiscardDraft(ctx, d1.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.DropList(d1.ID); len(got) != 0 {
+		t.Fatalf("discarded draft still has drops %#v", got)
 	}
 }
 
@@ -1399,6 +1644,119 @@ func TestServiceBuildLabelAndUpgradeWarning(t *testing.T) {
 	}
 	if got := m.serviceVersionWarning(status); !strings.Contains(got, "重启服务") {
 		t.Fatalf("service warning = %q", got)
+	}
+}
+
+func TestDaemonHealthTicker(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		health *api.DaemonHealth
+		online bool
+		key    string
+		pulse  bool
+	}{
+		{"legacy pause", nil, true, "paused", false},
+		{"starting", &api.DaemonHealth{Readiness: api.DaemonStarting}, true, "daemonStarting", true},
+		{"unknown readiness", &api.DaemonHealth{Readiness: "future"}, true, "daemonStarting", true},
+		{"recovery failed", &api.DaemonHealth{Readiness: api.DaemonRecoveryFailed}, true, "serviceRecoveryFailed", true},
+		{"discovery pause with running jobs", &api.DaemonHealth{Readiness: api.DaemonReady, DiscoveryPaused: true}, true, "online", true},
+		{"offline with old snapshot", &api.DaemonHealth{Readiness: api.DaemonStarting}, false, "offline", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status := api.Status{Paused: true, Health: tc.health}
+			if key, pulse := tickerServiceState(status, tc.online, "offline", true, true); key != tc.key || pulse != tc.pulse {
+				t.Fatalf("ticker = %q, pulse = %v; want %q, %v", key, pulse, tc.key, tc.pulse)
+			}
+		})
+	}
+	status := api.Status{Language: "en", Paused: true, Health: &api.DaemonHealth{Readiness: api.DaemonReady, DiscoveryPaused: true}}
+	f := &fakeClient{status: status, jobs: []store.Job{{ID: 1, Status: store.JobStatusRunning}}}
+	m := NewModel(f)
+	m.SetWindowVisible(true)
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.discoveryHealthLabels(status.Health); !reflect.DeepEqual(got, []string{"Discovery paused", "No successful poll yet"}) {
+		t.Fatalf("initial health labels = %v", got)
+	}
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.Local)
+	reset := now.Add(time.Hour)
+	status.Health.LastSuccessfulPollAt = &now
+	status.Health.PollSummary = &api.PollSummary{FailedOwners: 1, FailedRepos: 2, SkippedRepos: 3, RateLimited: true, RateLimitResetAt: &reset}
+	want := []string{"Discovery paused", "GitHub limit reset " + reset.UTC().Format(time.RFC3339), "Failed owners: 1, failed repos: 2, skipped repos: 3", "Last successful poll: " + now.UTC().Format(time.RFC3339)}
+	if got := m.discoveryHealthLabels(status.Health); !reflect.DeepEqual(got, want) {
+		t.Fatalf("degraded health labels = %v, want %v", got, want)
+	}
+	status.Health.PollSummary = &api.PollSummary{FailureKind: "open_pulls"}
+	want = []string{"Discovery paused", "Could not read open pull requests", "Last successful poll: " + now.UTC().Format(time.RFC3339)}
+	if got := m.discoveryHealthLabels(status.Health); !reflect.DeepEqual(got, want) {
+		t.Fatalf("open-pull DB failure labels = %v, want %v", got, want)
+	}
+	_ = ui.Render(m.View, 900, 600, 1)
+}
+
+func TestClosedTrayDaemonHealth(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.Local)
+	reset := now.Add(time.Hour)
+	issue := &api.PollSummary{FailedRepos: 2, SkippedRepos: 3, RateLimited: true, RateLimitResetAt: &reset}
+	counts := "Margo: 1 running, 0 queued, 0 pending, 0 errors"
+	for _, tc := range []struct {
+		name   string
+		health *api.DaemonHealth
+		state  State
+		tip    []string
+	}{
+		{"legacy", nil, StateBusy, []string{counts}},
+		{"starting", &api.DaemonHealth{Readiness: api.DaemonStarting}, StateOffline, []string{"Daemon not ready", counts, "No successful poll yet"}},
+		{"unknown", &api.DaemonHealth{Readiness: "future"}, StateOffline, []string{"Daemon not ready", counts, "No successful poll yet"}},
+		{"recovery failed", &api.DaemonHealth{Readiness: api.DaemonRecoveryFailed, DiscoveryPaused: true}, StateError, []string{"JOB RECOVERY FAILED", counts, "Discovery paused", "No successful poll yet"}},
+		{"ready and paused", &api.DaemonHealth{Readiness: api.DaemonReady, DiscoveryPaused: true, LastSuccessfulPollAt: &now}, StateBusy, []string{counts, "Discovery paused", "Last successful poll: " + now.UTC().Format(time.RFC3339)}},
+		{"ready with poll issues", &api.DaemonHealth{Readiness: api.DaemonReady, LastSuccessfulPollAt: &now, PollSummary: issue}, StateBusy, []string{
+			counts,
+			"GitHub limit reset " + reset.UTC().Format(time.RFC3339),
+			"Failed owners: 0, failed repos: 2, skipped repos: 3",
+			"Last successful poll: " + now.UTC().Format(time.RFC3339),
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeClient{status: api.Status{Language: "en", Health: tc.health}, jobs: []store.Job{{ID: 1, Status: store.JobStatusRunning}}}
+			m := NewModel(f)
+			m.SetWindowVisible(false)
+			if _, err := m.Refresh(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if got := m.TrayState(); got != tc.state {
+				t.Fatalf("tray state = %v, want %v", got, tc.state)
+			}
+			got := strings.Split(m.Tooltip(), "\n")
+			if len(got) < len(tc.tip) || !reflect.DeepEqual(got[:len(tc.tip)], tc.tip) {
+				t.Fatalf("tooltip = %q, want prefix %q", got, tc.tip)
+			}
+		})
+	}
+}
+
+func TestDaemonTooltipFitsCriticalLinesWithinWindowsLimit(t *testing.T) {
+	now := time.Date(2026, 1, 1, 16, 30, 45, 0, time.FixedZone("UTC+8", 8*60*60))
+	reset := now.Add(time.Hour)
+	health := &api.DaemonHealth{
+		Readiness: api.DaemonRecoveryFailed, DiscoveryPaused: true, LastSuccessfulPollAt: &now,
+		PollSummary: &api.PollSummary{SkippedRepos: 3, RateLimited: true, RateLimitResetAt: &reset},
+	}
+	f := &fakeClient{status: api.Status{Language: "en", Health: health}, jobs: []store.Job{{ID: 1, Status: store.JobStatusRunning}}}
+	m := NewModel(f)
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	units := utf16.Encode([]rune(m.Tooltip()))
+	if len(units) <= 127 {
+		t.Fatalf("fixture no longer exercises tooltip truncation: %q", m.Tooltip())
+	}
+	truncated := string(utf16.Decode(units[:127]))
+	for _, want := range []string{"JOB RECOVERY FAILED", "Margo: 1 running, 0 queued, 0 pending, 0 errors", "Discovery paused", "GitHub limit reset 2026-01-01T09:30:45Z"} {
+		if !strings.Contains(truncated, want) {
+			t.Errorf("Windows tooltip %q missing %q", truncated, want)
+		}
 	}
 }
 
@@ -2030,6 +2388,26 @@ func TestEnableAutoPostBlockedByIncompleteConfig(t *testing.T) {
 	}
 }
 
+func TestProviderTemplatesAreValid(t *testing.T) {
+	for _, provider := range providerTemplates {
+		if err := provider.Validate(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestGrokScenariosPreserveExplicitAutoProvider(t *testing.T) {
+	form := configForm{Providers: []store.ProviderConfig{{Name: "first"}, {Name: "auto"}}}
+	providers := []llm.Provider{{Name: "first"}, {Name: "auto"}}
+	for _, scenario := range []string{"fast", "balanced"} {
+		form.applyScenario(scenario)
+		provider, modelID, err := llm.ResolveModel(form.Model, providers)
+		if err != nil || provider.Name != "auto" || modelID != "grok-4.7" {
+			t.Errorf("%s scenario resolves to %q, %q, %v", scenario, provider.Name, modelID, err)
+		}
+	}
+}
+
 func TestSaveConfigNoDeadlockAndSync(t *testing.T) {
 	cfgInit := store.DefaultConfig()
 	cfgInit.Watch.Owners = []string{"klarkxy"}
@@ -2100,8 +2478,14 @@ func TestNormalizePRRefAndZeroTypingPresets(t *testing.T) {
 		t.Fatalf("unexpected strict scenario preset %#v", form)
 	}
 	form.applyScenario("fast")
-	if form.Model != "auto/grok-4.7" || form.EffortIdx != 1 || form.Concurrency != "2" || form.Timeout != "10m" {
+	if form.Model != "//auto/grok-4.7" || form.EffortIdx != 1 || form.Concurrency != "2" || form.Timeout != "10m" {
 		t.Fatalf("unexpected fast scenario preset %#v", form)
+	}
+	for _, name := range []string{"magpie", "gateway"} {
+		provider, modelID, err := llm.ResolveModel(form.Model, []llm.Provider{{Name: name}})
+		if err != nil || provider.Name != name || modelID != "auto/grok-4.7" {
+			t.Fatalf("fast scenario on provider %q: got %q, %q, %v", name, provider.Name, modelID, err)
+		}
 	}
 
 	m := NewModel(&fakeClient{})
@@ -2252,5 +2636,79 @@ func TestAutoSaveFormKeepsDirtyOnFailureAndSkipsIncompleteWatch(t *testing.T) {
 	m.cfgForm.WatchOwners = "other"
 	if !m.hasIncompleteWatchedRepo() {
 		t.Fatal("expected a watched repo without a local path or discovered owner to block autosave")
+	}
+}
+
+func TestReposPageWatchModeSourceAndSingleWhoEditor(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Watch.Owners = []string{"acme"}
+	cfg.Repos = []store.RepoConfig{
+		{Name: "acme/inherited"},
+	}
+	f := &fakeClient{cfg: cfg, hasCfg: true, status: api.Status{Language: "en"}}
+	m := NewModel(f)
+	m.SetActivePage(PageRepos)
+	m.SetWindowVisible(true)
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	redraw := make(chan struct{}, 4)
+	m.Redraw = func() {
+		select {
+		case redraw <- struct{}{}:
+		default:
+		}
+	}
+	tester := ui.NewTester(m.View, 1180, 760)
+	if !tester.HasText(fmt.Sprintf(m.Text("repoSourceInheritOwner"), "acme")) {
+		t.Fatalf("expected inherited owner source label on repos page")
+	}
+	if !tester.HasText(m.Text("watchScopeHint")) {
+		t.Fatalf("expected watch scope hint on repos page")
+	}
+	if err := tester.Click(m.Text("repoWatchExclude")); err != nil {
+		t.Fatalf("click exclude: %v", err)
+	}
+	select {
+	case <-redraw:
+	case <-time.After(time.Second):
+		t.Fatal("save after exclude did not finish")
+	}
+	tester.Frame()
+	if got := m.cfgForm.Repos[0].EffectiveWatchMode(); got != store.RepoWatchExclude {
+		t.Fatalf("repo mode = %q, want exclude", got)
+	}
+	if !f.hasCfg || len(f.cfg.Repos) != 1 || f.cfg.Repos[0].EffectiveWatchMode() != store.RepoWatchExclude || f.cfg.Repos[0].Watch {
+		t.Fatalf("saved repo = %#v, want explicit exclude", f.cfg.Repos)
+	}
+	if !tester.HasText(m.Text("repoSourceExcludeOwner")) {
+		t.Fatalf("expected explicit exclude (blocks owner discovery) source label")
+	}
+
+	// Polling config page must not duplicate the watch.who editor (the sidebar
+	// summary still shows the active whoMine label, but the other segmented options
+	// are absent).
+	m.SetActivePage(PageConfig)
+	m.SetConfigSubPage(ConfigSubPolling)
+	tester.Frame()
+	if !tester.HasText(m.Text("cfgWhoLinkHint")) {
+		t.Fatalf("expected watch scope link hint on polling config page")
+	}
+	if tester.HasText(m.Text("whoReq")) || tester.HasText(m.Text("whoAll")) {
+		t.Fatalf("polling config page should not render a duplicate watch.who editor")
+	}
+
+	// watchedRepoNames includes inherited repos matched by watch.owners and omits excluded repos.
+	form := configForm{
+		WatchOwners: "acme",
+		Repos: []store.RepoConfig{
+			{Name: "acme/inherited"},
+			{Name: "acme/excluded", WatchMode: store.RepoWatchExclude},
+			{Name: "other/explicit", Watch: true},
+		},
+	}
+	wantNames := []string{"acme/inherited", "other/explicit"}
+	if got := form.watchedRepoNames(); !reflect.DeepEqual(got, wantNames) {
+		t.Fatalf("watchedRepoNames = %v, want %v", got, wantNames)
 	}
 }

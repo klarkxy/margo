@@ -5,18 +5,159 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/runner"
+	"github.com/klarkxy/margo/internal/service"
 	"github.com/klarkxy/margo/internal/store"
 )
+
+func TestDaemonSmoke(t *testing.T) {
+	t.Cleanup(store.SetConfigDirForTest(t.TempDir()))
+	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
+	github := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/user" {
+			t.Errorf("unexpected GitHub request: %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		fmt.Fprint(w, `{"login":"smoke-bot"}`)
+	}))
+	t.Cleanup(github.Close)
+	newGitHub := func(context.Context, string) (*gh.Client, error) {
+		return &gh.Client{BaseURL: github.URL, Token: "fake", HTTP: github.Client()}, nil
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	start := func(review service.ReviewFunc) (*api.Client, func()) {
+		t.Helper()
+		daemonCtx, cancelDaemon := context.WithCancel(context.WithoutCancel(t.Context()))
+		done := make(chan struct{})
+		var runErr error
+		go func() {
+			defer close(done)
+			runErr = run(daemonCtx, io.Discard, newGitHub, review, time.Hour)
+		}()
+		var once sync.Once
+		stop := func() {
+			once.Do(func() {
+				cancelDaemon()
+				select {
+				case <-done:
+					if runErr != nil {
+						t.Fatalf("daemon shutdown: %v", runErr)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("daemon did not stop after cancellation")
+				}
+			})
+		}
+		t.Cleanup(stop)
+		for {
+			client, err := api.DiscoverContext(ctx)
+			if err == nil {
+				return client, stop
+			}
+			if !errors.Is(err, api.ErrNotRunning) {
+				t.Fatalf("discover daemon: %v", err)
+			}
+			select {
+			case <-done:
+				t.Fatalf("daemon exited before discovery: %v", runErr)
+			case <-ctx.Done():
+				t.Fatalf("wait for discovery: %v", ctx.Err())
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	}
+	writeDraft := func(_ context.Context, deps runner.Deps, req runner.PRRequest) (runner.PRResult, error) {
+		draft := store.Draft{Owner: req.Owner, Repo: req.Repo, Number: req.Number, Title: "Smoke test review"}
+		err := deps.DB.SaveDraft(&draft)
+		return runner.PRResult{Draft: draft}, err
+	}
+	started := make(chan struct{}, 1)
+	client, stop := start(func(ctx context.Context, deps runner.Deps, req runner.PRRequest) (runner.PRResult, error) {
+		if req.Number == 2 {
+			select {
+			case started <- struct{}{}:
+			case <-ctx.Done():
+			}
+			<-ctx.Done()
+			return runner.PRResult{}, ctx.Err()
+		}
+		return writeDraft(ctx, deps, req)
+	})
+	if err := run(ctx, io.Discard, newGitHub, writeDraft, time.Hour); !errors.Is(err, ErrAlreadyRunning) {
+		t.Fatalf("run second instance: %v, want %v", err, ErrAlreadyRunning)
+	}
+	enqueue := func(pr string) int64 {
+		t.Helper()
+		id, err := client.EnqueueJob(ctx, pr, "", "", "", "", "", false)
+		if err != nil {
+			t.Fatalf("enqueue %s: %v", pr, err)
+		}
+		return id
+	}
+	waitForDraft := func(client *api.Client, id int64, number int) string {
+		t.Helper()
+		for {
+			job, err := client.Job(ctx, id)
+			if err != nil {
+				t.Fatalf("read job %d: %v", id, err)
+			}
+			switch job.Status {
+			case store.JobStatusDone:
+				if job.DraftID == "" {
+					t.Fatalf("job %d finished without a draft", id)
+				}
+				draft, _, err := client.Draft(ctx, job.DraftID)
+				if err != nil || draft.ID != job.DraftID || draft.Owner != "o" || draft.Repo != "r" || draft.Number != number || draft.Status != store.DraftOpen {
+					t.Fatalf("draft for job %d: %+v, %v", id, draft, err)
+				}
+				return draft.ID
+			case store.JobStatusQueued, store.JobStatusRunning:
+			default:
+				t.Fatalf("job %d did not complete: %+v", id, job)
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatalf("wait for job %d (%s): %v", id, job.Status, ctx.Err())
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	}
+	first := enqueue("o/r#1")
+	draftID := waitForDraft(client, first, 1)
+	second := enqueue("o/r#2")
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatalf("wait for job %d to start: %v", second, ctx.Err())
+	}
+	stop()
+	if _, err := api.DiscoverContext(ctx); !errors.Is(err, api.ErrNotRunning) {
+		t.Fatalf("discover after shutdown: %v, want %v", err, api.ErrNotRunning)
+	}
+
+	restarted, _ := start(writeDraft)
+	if got := waitForDraft(restarted, first, 1); got != draftID {
+		t.Fatalf("first draft changed after restart: got %q, want %q", got, draftID)
+	}
+	waitForDraft(restarted, second, 2)
+}
 
 func TestRunRejectsUnreadableStartupConfig(t *testing.T) {
 	dir := t.TempDir()
@@ -136,6 +277,109 @@ func TestRunPreflightsBeforeUpgradingV4Database(t *testing.T) {
 	}
 	if job, err := client.Job(ctx, 1); err != nil || job.DraftID != "old-draft" || job.Status != store.JobStatusDone {
 		t.Fatalf("upgraded job = %#v, %v", job, err)
+	}
+}
+
+type serveLogWriter func([]byte) (int, error)
+
+func (fn serveLogWriter) Write(p []byte) (int, error) { return fn(p) }
+
+func TestServeStatusReadinessDuringStartup(t *testing.T) {
+	for _, want := range []string{api.DaemonReady, api.DaemonRecoveryFailed} {
+		t.Run(want, func(t *testing.T) {
+			cache := t.TempDir()
+			t.Cleanup(store.SetCacheDirForTest(cache))
+			t.Cleanup(store.SetConfigDirForTest(t.TempDir()))
+			t.Setenv("GH_TOKEN", "test-token")
+
+			db, err := store.Open()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			if err := db.SetPaused(true); err != nil {
+				t.Fatal(err)
+			}
+			id, err := db.EnqueueJob(store.JobKindQueued, "o/r", 1, "head", `{"timeout":"not-a-duration"}`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, ok, err := db.ClaimNextJob(time.Now(), true); err != nil || !ok {
+				t.Fatalf("seed running job: ok=%t, err=%v", ok, err)
+			}
+			if want == api.DaemonRecoveryFailed {
+				path := filepath.Join(cache, "state", "margo.db")
+				u := url.URL{Scheme: "file", Path: "/" + strings.TrimPrefix(filepath.ToSlash(path), "/")}
+				raw, err := sql.Open("sqlite", u.String())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer raw.Close()
+				if _, err := raw.Exec(`CREATE TRIGGER refuse_recovery BEFORE UPDATE ON jobs
+					WHEN OLD.status = 'running' AND NEW.status = 'queued' BEGIN SELECT RAISE(FAIL, 'cannot recover'); END`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			listening, release, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+			logw := serveLogWriter(func(p []byte) (int, error) {
+				if bytes.Contains(p, []byte("Margo service listening")) {
+					close(listening)
+					select {
+					case <-release:
+					case <-ctx.Done():
+					}
+				}
+				return len(p), nil
+			})
+			go func() { done <- Run(ctx, logw) }()
+			defer func() {
+				cancel()
+				if err := <-done; err != nil {
+					t.Error(err)
+				}
+			}()
+			select {
+			case <-listening:
+			case <-ctx.Done():
+				t.Fatal("service did not start listening")
+			}
+			client, err := api.DiscoverContext(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			status, err := client.Status(ctx)
+			if err != nil || !status.Paused || status.Health == nil || status.Health.Readiness != api.DaemonStarting ||
+				!status.Health.DiscoveryPaused || status.Health.LastSuccessfulPollAt != nil || status.Health.PollSummary != nil {
+				t.Fatalf("starting status = %+v, health=%+v, err=%v", status, status.Health, err)
+			}
+			job, err := client.Job(ctx, id)
+			if err != nil || job.Status != store.JobStatusRunning {
+				t.Fatalf("pre-recovery job = %+v, err=%v", job, err)
+			}
+			close(release)
+			for {
+				status, err := client.Status(ctx)
+				if err != nil || status.Health == nil {
+					t.Fatalf("health unavailable after startup: %+v, err=%v", status, err)
+				}
+				if status.Health.Readiness == want {
+					job, err := client.Job(ctx, id)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if want == api.DaemonRecoveryFailed && job.Status == store.JobStatusRunning ||
+						want == api.DaemonReady && job.Status == store.JobStatusError {
+						break
+					}
+				}
+				select {
+				case <-ctx.Done():
+					t.Fatalf("startup or job did not settle: readiness=%q, want %q", status.Health.Readiness, want)
+				case <-time.After(10 * time.Millisecond):
+				}
+			}
+		})
 	}
 }
 

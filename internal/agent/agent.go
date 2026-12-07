@@ -27,13 +27,15 @@ type Streamer interface {
 }
 
 type RunConfig struct {
-	Model           string
-	Effort          string
-	SessionID       string
-	System          string
-	Tools           []Tool
-	ToolChoice      string
-	Finish          func(text string) (json.RawMessage, error)
+	Model      string
+	Effort     string
+	SessionID  string
+	System     string
+	Tools      []Tool
+	ToolChoice string
+	Finish     func(text string) (json.RawMessage, error)
+	// RetryFinish validates a parsed reply only while format retries remain.
+	RetryFinish     func(json.RawMessage) error
 	MaxTurns        int
 	MaxTokens       int
 	ContextWindow   int
@@ -43,6 +45,8 @@ type RunConfig struct {
 	Logger          Logger
 	OnFirstResponse func()
 }
+
+const maxFormatRetries = 2
 
 type Logger interface {
 	Log(kind string, value any)
@@ -167,6 +171,9 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 				feedback = "Your reply was empty. Give your final reply as your task describes."
 			case cfg.Finish != nil:
 				raw, finishErr = cfg.Finish(text)
+				if finishErr == nil && cfg.RetryFinish != nil && stats.FormatRetries < maxFormatRetries {
+					finishErr = cfg.RetryFinish(raw)
+				}
 				if finishErr != nil {
 					feedback = fmt.Sprintf("Your final reply could not be used: %v. Reply again with only the JSON, in the format your task asks for.", finishErr)
 				}
@@ -174,8 +181,8 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			if finishErr == nil {
 				return Result{Text: text, Raw: append(json.RawMessage(nil), raw...), Usage: totalUsage, Messages: messages, Stats: resultStats()}, nil
 			}
-			if stats.FormatRetries >= 2 {
-				return Result{Usage: totalUsage, Messages: messages, Stats: resultStats()}, fmt.Errorf("final reply unusable after 2 retries: %v", finishErr)
+			if stats.FormatRetries >= maxFormatRetries {
+				return Result{Usage: totalUsage, Messages: messages, Stats: resultStats()}, fmt.Errorf("final reply unusable after %d retries: %v", maxFormatRetries, finishErr)
 			}
 			stats.FormatRetries++
 			messages = append(messages, llm.TextMessage("user", feedback))

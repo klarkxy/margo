@@ -2,22 +2,31 @@ package main
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"io"
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/serve"
 )
 
 func runServe(args []string) int {
-	if len(args) == 1 && args[0] == "status" {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	fs.Usage = func() {
+		fmt.Fprintln(fs.Output(), "Usage: margo serve [status]\n\nPausing discovery in the tray stops polling for new PR work. It does not stop the service or prevent it from processing queued jobs.")
+	}
+	if err := fs.Parse(interspersedFlagArgs(args, nil)); err != nil {
+		return flagExitCode(err)
+	}
+	if fs.NArg() == 1 && fs.Arg(0) == "status" {
 		return runServeStatus(context.Background(), os.Stdout, os.Stderr)
 	}
-	if len(args) != 0 {
-		fmt.Fprintln(os.Stderr, "usage: margo serve [status]")
+	if fs.NArg() != 0 {
+		fs.Usage()
 		return 2
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -50,6 +59,9 @@ func runServeStatus(ctx context.Context, stdout, stderr io.Writer) int {
 	} else {
 		fmt.Fprintln(stdout, "Database schema: unknown")
 	}
+	if health := status.Health; health != nil {
+		printDaemonHealth(stdout, health)
+	}
 	switch status.Compatibility() {
 	case api.ServiceSchemaOlder:
 		fmt.Fprintln(stderr, "The service reports an older database schema. Back up the database before restarting with the updated CLI; a backup made after migration cannot be used to roll back the schema.")
@@ -61,4 +73,46 @@ func runServeStatus(ctx context.Context, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "The running service does not report its build. Restart the service with the updated binary.")
 	}
 	return 0
+}
+
+func printDaemonHealth(w io.Writer, health *api.DaemonHealth) {
+	readiness := "unknown"
+	switch health.Readiness {
+	case api.DaemonStarting:
+		readiness = "starting"
+	case api.DaemonReady:
+		readiness = "ready"
+	case api.DaemonRecoveryFailed:
+		readiness = "job recovery failed"
+	}
+	fmt.Fprintf(w, "Service readiness: %s\n", readiness)
+	discovery := "enabled"
+	if health.DiscoveryPaused {
+		discovery = "paused (queued jobs can still run)"
+	}
+	fmt.Fprintf(w, "Discovery: %s\n", discovery)
+	lastSuccess := "not yet successful"
+	if health.LastSuccessfulPollAt != nil {
+		lastSuccess = health.LastSuccessfulPollAt.UTC().Format(time.RFC3339)
+	}
+	fmt.Fprintf(w, "Last successful poll: %s\n", lastSuccess)
+	if summary := health.PollSummary; summary != nil {
+		fmt.Fprint(w, "Poll summary:")
+		switch summary.FailureKind {
+		case "settings":
+			fmt.Fprint(w, " settings failed;")
+		case "identity":
+			fmt.Fprint(w, " GitHub identity lookup failed;")
+		case "open_pulls":
+			fmt.Fprint(w, " could not read open pull requests;")
+		}
+		fmt.Fprintf(w, " failed owners: %d, failed repos: %d, skipped repos: %d", summary.FailedOwners, summary.FailedRepos, summary.SkippedRepos)
+		if summary.RateLimited {
+			fmt.Fprint(w, "; GitHub rate limit")
+			if summary.RateLimitResetAt != nil {
+				fmt.Fprintf(w, " (reset %s)", summary.RateLimitResetAt.UTC().Format(time.RFC3339))
+			}
+		}
+		fmt.Fprintln(w)
+	}
 }

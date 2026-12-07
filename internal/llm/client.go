@@ -11,12 +11,14 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/klarkxy/margo/internal/store"
 )
 
 const (
-	ProtocolOpenAIChat      = "openai-chat"
-	ProtocolOpenAIResponses = "openai-responses"
-	ProtocolAnthropic       = "anthropic"
+	ProtocolOpenAIChat      = store.ProtocolOpenAIChat
+	ProtocolOpenAIResponses = store.ProtocolOpenAIResponses
+	ProtocolAnthropic       = store.ProtocolAnthropic
 )
 
 type Provider struct {
@@ -95,6 +97,13 @@ func apiKey(p Provider) string {
 		key = strings.TrimSpace(os.Getenv(p.APIKeyEnv))
 	}
 	return key
+}
+
+func validateProviderCredentials(p Provider) error {
+	if p.APIKeyEnv != "" && apiKey(p) == "" {
+		return fmt.Errorf("provider %q: environment variable %q is not set or is empty", p.Name, p.APIKeyEnv)
+	}
+	return nil
 }
 
 func endpoint(base, path string) string {

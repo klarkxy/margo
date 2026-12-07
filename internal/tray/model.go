@@ -32,10 +32,11 @@ const (
 type Client interface {
 	Status(ctx context.Context) (api.Status, error)
 	Jobs(ctx context.Context) ([]store.Job, error)
+	Job(ctx context.Context, id int64) (store.Job, error)
 	Pulls(ctx context.Context) ([]store.Pull, error)
 	Drafts(ctx context.Context) ([]store.Draft, error)
 	DraftPreview(ctx context.Context, id string, drop []string) (store.Draft, string, error)
-	EnqueueJob(ctx context.Context, pr, model, effort, plan, timeout string, full bool) (int64, error)
+	EnqueueJob(ctx context.Context, pr, model, effort, plan, timeout, intensity string, full bool) (int64, error)
 	RetryJob(ctx context.Context, id int64) error
 	DiscardJob(ctx context.Context, id int64) error
 	PostDraft(ctx context.Context, id string, drop []string) (runner.PostResult, error)
@@ -207,6 +208,21 @@ type autoPostConfirmation struct {
 	enableErr  error
 }
 
+type publishConfirmation struct {
+	draftID string
+	repo    string
+	number  int
+	headSHA string
+	kept    int
+	total   int
+	preview string
+	drops   []string
+
+	generation uint64
+	canceled   bool
+	used       bool
+}
+
 // WindowControls keeps native window operations in the desktop host.
 // Close must take the normal close path so the host can hide to the tray.
 type WindowControls struct {
@@ -220,6 +236,7 @@ type Model struct {
 	mu             sync.Mutex
 	refreshMu      sync.Mutex
 	cfgOpMu        sync.Mutex
+	draftOpMu      sync.Mutex
 	client         Client
 	Redraw         func()
 	StartService   func()
@@ -253,6 +270,7 @@ type Model struct {
 
 	SelectedRepo   string
 	SelectedNumber int
+	notification   *notificationDetail
 	drops          map[string]map[string]bool
 	expanded       map[string]bool
 
@@ -265,18 +283,22 @@ type Model struct {
 	wbMode       int // 0=PR list, 1=All jobs queue
 	queueFilter  int
 
-	enqueuePR        string
-	enqueueModel     string
-	enqueueEffort    string
-	enqueueFull      bool
-	enqueueAdvOpen   bool
-	enqueueModeIdx   int
-	selectedEnqRepo  string
-	manualRepoOpen   bool
-	customModelOpen  bool
-	customProvOpen   bool
-	customLabelOpen  bool
-	advRepoRulesOpen bool
+	enqueuePR      string
+	enqueueModel   string
+	enqueueEffort  string
+	enqueueFull    bool
+	enqueueAdvOpen bool
+	enqueueModeIdx int
+	// enqueueIntensityIdx and rerunIntensityIdx index intensityChoices; 0
+	// follows the configured intensity.
+	enqueueIntensityIdx int
+	rerunIntensityIdx   int
+	selectedEnqRepo     string
+	manualRepoOpen      bool
+	customModelOpen     bool
+	customProvOpen      bool
+	customLabelOpen     bool
+	advRepoRulesOpen    bool
 
 	// UI-thread-only config editor state (never mutated by background goroutines).
 	cfgFormInit      bool
@@ -291,11 +313,9 @@ type Model struct {
 	confirmReload    bool
 	confirmAutoPost  *autoPostConfirmation
 
-	confirmOpen         bool
-	confirmDraftID      string
-	confirmRepo         string
-	confirmNumber       int
-	confirmPreview      string
+	confirmPublish      *publishConfirmation
+	posting             *publishConfirmation
+	draftGenerations    map[string]uint64
 	postWarnings        []string
 	postWarningsDraftID string
 	postWarningsRepo    string
@@ -307,6 +327,7 @@ func NewModel(client Client) *Model {
 		client:           client,
 		notified:         map[notifyKey]bool{},
 		drops:            map[string]map[string]bool{},
+		draftGenerations: map[string]uint64{},
 		editingRepoPaths: map[string]bool{},
 		expanded:         map[string]bool{},
 		activePage:       PageWorkbench,
@@ -577,9 +598,18 @@ func (m *Model) refreshSnapshot() (api.Status, []store.Job, []store.Pull, []stor
 }
 
 func (m *Model) TrayState() State {
-	_, jobs, _, drafts, _, online := m.Snapshot()
+	status, jobs, _, drafts, _, online := m.Snapshot()
 	if !online {
 		return StateOffline
+	}
+	if health := status.Health; health != nil {
+		switch health.Readiness {
+		case api.DaemonReady:
+		case api.DaemonRecoveryFailed:
+			return StateError
+		default:
+			return StateOffline
+		}
 	}
 	resolved := resolvedDrafts(drafts)
 	for _, job := range jobs {
@@ -601,7 +631,7 @@ func (m *Model) TrayState() State {
 }
 
 func (m *Model) Tooltip() string {
-	_, jobs, _, drafts, err, online, refresh := m.refreshSnapshot()
+	status, jobs, _, drafts, err, online, refresh := m.refreshSnapshot()
 	if !online {
 		label := refresh.offlineLabel(err)
 		tip := "Margo: " + m.Text(label)
@@ -628,12 +658,22 @@ func (m *Model) Tooltip() string {
 			pending++
 		}
 	}
-	tip := fmt.Sprintf(m.Text("tipCounts"), running, queued, pending, errorsCount)
+	var lines []string
+	health := status.Health
+	if health != nil {
+		if label := daemonReadinessLabel(health); label != "" {
+			lines = append(lines, m.Text(label))
+		}
+	}
+	lines = append(lines, fmt.Sprintf(m.Text("tipCounts"), running, queued, pending, errorsCount))
+	if health != nil {
+		lines = append(lines, m.discoveryHealthLabels(health)...)
+	}
 	if refresh.jobs.err != nil || refresh.pulls.err != nil || refresh.drafts.err != nil || refresh.config.err != nil ||
 		(m.WindowVisible() && refresh.metrics.err != nil) {
-		tip += "\n" + m.Text("refreshDegraded")
+		lines = append(lines, m.Text("refreshDegraded"))
 	}
-	return tip
+	return strings.Join(lines, "\n")
 }
 
 func (m *Model) Groups() []RepoGroup {
@@ -794,6 +834,7 @@ func (m *Model) Select(repo string, number int) {
 	defer m.mu.Unlock()
 	m.SelectedRepo = strings.ToLower(repo)
 	m.SelectedNumber = number
+	m.notification = nil
 }
 
 func (m *Model) Selection() (string, int) {
@@ -861,9 +902,9 @@ func (m *Model) ActionError() error {
 	return m.actionErr
 }
 
-func (m *Model) Enqueue(ctx context.Context, repo string, number int) error {
+func (m *Model) Enqueue(ctx context.Context, repo string, number int, intensity string) error {
 	m.beginAction()
-	_, err := m.client.EnqueueJob(ctx, repo+"#"+fmt.Sprint(number), "", "", "", "", false)
+	_, err := m.client.EnqueueJob(ctx, repo+"#"+fmt.Sprint(number), "", "", "", "", intensity, false)
 	return m.record(err)
 }
 
@@ -878,8 +919,27 @@ func (m *Model) DiscardJob(ctx context.Context, id int64) error {
 }
 
 func (m *Model) DiscardDraft(ctx context.Context, id string) error {
+	if m.isPostingDraft(id) {
+		return nil
+	}
+	m.draftOpMu.Lock()
+	defer m.draftOpMu.Unlock()
 	m.beginAction()
-	return m.record(m.client.DiscardDraft(ctx, id))
+	if err := m.client.DiscardDraft(ctx, id); err != nil {
+		return m.record(err)
+	}
+	m.mu.Lock()
+	m.finishDraftLocked(id)
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *Model) finishDraftLocked(id string) {
+	delete(m.drops, id)
+	m.draftGenerations[id]++
+	if m.confirmPublish != nil && m.confirmPublish.draftID == id {
+		m.confirmPublish = nil
+	}
 }
 
 func (m *Model) Pause(ctx context.Context) error {
@@ -912,27 +972,60 @@ func (m *Model) RetryAll(ctx context.Context) error {
 
 func (m *Model) PreparePublish(ctx context.Context, draftID string) error {
 	m.beginAction()
+	m.mu.Lock()
+	generation := m.draftGenerations[draftID]
+	m.mu.Unlock()
 	drop := m.DropList(draftID)
 	previewDraft, preview, err := m.client.DraftPreview(ctx, draftID, drop)
 	if err != nil {
 		return m.record(err)
 	}
+	unavailable := errors.New(m.Text("publishClosed"))
+	kept, total := postableCounts(previewDraft.Findings, dropSet(drop))
 	m.mu.Lock()
-	m.confirmOpen = true
+	defer m.mu.Unlock()
+	if m.draftGenerations[draftID] != generation {
+		return nil
+	}
 	m.postWarnings = nil
 	m.postWarningsDraftID = ""
-	m.confirmDraftID = draftID
-	m.confirmRepo = strings.ToLower(previewDraft.Owner + "/" + previewDraft.Repo)
-	m.confirmNumber = previewDraft.Number
-	m.confirmPreview = preview
-	m.mu.Unlock()
+	if previewDraft.Status != store.DraftOpen || previewDraft.Posted != nil {
+		m.actionErr = unavailable
+		return unavailable
+	}
+	m.confirmPublish = &publishConfirmation{
+		draftID:    draftID,
+		repo:       strings.ToLower(previewDraft.Owner + "/" + previewDraft.Repo),
+		number:     previewDraft.Number,
+		headSHA:    previewDraft.HeadSHA,
+		kept:       kept,
+		total:      total,
+		preview:    preview,
+		drops:      drop,
+		generation: generation,
+	}
 	return nil
 }
 
-func (m *Model) ConfirmState() (bool, string, string, []string) {
+func (m *Model) publishState() *publishConfirmation {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.confirmOpen, m.confirmDraftID, m.confirmPreview, append([]string(nil), m.postWarnings...)
+	return m.confirmPublish
+}
+
+func (m *Model) publishDialogState() (*publishConfirmation, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.posting != nil {
+		return m.posting, true
+	}
+	return m.confirmPublish, false
+}
+
+func (m *Model) isPostingDraft(id string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.posting != nil && m.posting.draftID == id
 }
 
 func (m *Model) WarningsForPR(repo string, number int) []string {
@@ -947,86 +1040,120 @@ func (m *Model) WarningsForPR(repo string, number int) []string {
 func (m *Model) CancelPublish() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.confirmOpen = false
-	m.confirmDraftID = ""
-	m.confirmPreview = ""
+	if m.confirmPublish != nil && m.posting == nil {
+		m.confirmPublish.canceled = true
+		m.confirmPublish = nil
+	}
 }
 
-func (m *Model) ConfirmPublish(ctx context.Context) error {
+func (m *Model) ConfirmPublish(ctx context.Context, confirm *publishConfirmation) error {
 	m.beginAction()
-	m.mu.Lock()
-	if !m.confirmOpen || m.confirmDraftID == "" {
-		m.mu.Unlock()
+	if confirm == nil || confirm.draftID == "" {
 		return fmt.Errorf("publish was not confirmed")
 	}
-	draftID := m.confirmDraftID
-	warningRepo := m.confirmRepo
-	warningNumber := m.confirmNumber
-	m.mu.Unlock()
-	drop := m.DropList(draftID)
-	result, err := m.client.PostDraft(ctx, draftID, drop)
-	if err != nil {
-		return m.record(err)
-	}
 	m.mu.Lock()
-	m.postWarnings = append([]string(nil), result.Warnings...)
-	m.postWarningsDraftID = draftID
-	m.postWarningsRepo = warningRepo
-	m.postWarningsNumber = warningNumber
-	m.confirmOpen = false
-	m.confirmDraftID = ""
-	m.confirmPreview = ""
-	delete(m.drops, draftID)
+	if confirm.canceled || confirm.used {
+		m.mu.Unlock()
+		return fmt.Errorf("publish confirmation is no longer available")
+	}
+	confirm.used = true
 	m.mu.Unlock()
+
+	m.draftOpMu.Lock()
+	defer m.draftOpMu.Unlock()
+	m.mu.Lock()
+	if confirm.canceled {
+		m.mu.Unlock()
+		return fmt.Errorf("publish confirmation was canceled")
+	}
+	if m.draftGenerations[confirm.draftID] != confirm.generation {
+		m.mu.Unlock()
+		return fmt.Errorf("draft %s is no longer open", confirm.draftID)
+	}
+	m.posting = confirm
+	m.mu.Unlock()
+	if m.Redraw != nil {
+		m.Redraw()
+		defer m.Redraw()
+	}
+
+	result, err := m.client.PostDraft(ctx, confirm.draftID, confirm.drops)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.posting = nil
+	if err != nil {
+		confirm.used = false
+		m.actionErr = err
+		return err
+	}
+	m.postWarnings = append([]string(nil), result.Warnings...)
+	m.postWarningsDraftID = confirm.draftID
+	m.postWarningsRepo = confirm.repo
+	m.postWarningsNumber = confirm.number
+	m.finishDraftLocked(confirm.draftID)
 	return nil
 }
 
 type configForm struct {
-	Model          string
-	EffortIdx      int // 0=auto, 1=low, 2=medium, 3=high
-	LangIdx        int // 0=zh, 1=ja, 2=en
-	PlanIdx        int // 0=survey, 1=groups
-	Concurrency    string
-	IdleTimeout    string
-	Timeout        string
-	WatchInterval  string
-	WatchWhoIdx    int // 0=mine, 1=requested, 2=all
-	WatchAuthors   string
-	WatchOwners    string
-	WatchDebounce  string
-	WatchMaxJobs   string
-	WatchTimeout   string
-	WatchAutoPost  bool
-	LimitPerHour   string
-	LimitPerDay    string
-	LogsKeepDays   string
-	LabelApproved  string
-	LabelChanges   string
-	LabelDecision  string
-	LabelReReview  string
-	LabelReviewer  string
-	Repos          []store.RepoConfig
-	Providers      []store.ProviderConfig
-	People         []store.PersonConfig
-	Models         map[string]store.ModelSettings
-	NewRepoName    string
-	NewRepoPath    string
-	NewRepoWatch   bool
-	NewProvName    string
-	NewProvProto   string
-	NewProvURL     string
-	NewProvKeyEnv  string
-	NewPersonLogin string
-	NewPersonModel string
+	Model              string
+	EffortIdx          int // 0=auto, 1=low, 2=medium, 3=high
+	LangIdx            int // 0=zh, 1=ja, 2=en
+	PlanIdx            int // 0=survey, 1=groups
+	IntensityIdx       int // 0=light, 1=medium, 2=heavy
+	Concurrency        string
+	IdleTimeout        string
+	Timeout            string
+	WatchInterval      string
+	WatchWhoIdx        int // 0=mine, 1=requested, 2=all
+	WatchAuthors       string
+	WatchOwners        string
+	WatchDebounce      string
+	WatchMaxJobs       string
+	WatchTimeout       string
+	WatchAutoPost      bool
+	WatchWaitForChecks bool
+	LimitPerHour       string
+	LimitPerDay        string
+	LogsKeepDays       string
+	LabelApproved      string
+	LabelChanges       string
+	LabelDecision      string
+	LabelReReview      string
+	LabelReviewer      string
+	Repos              []store.RepoConfig
+	Providers          []store.ProviderConfig
+	People             []store.PersonConfig
+	Models             map[string]store.ModelSettings
+	NewRepoName        string
+	NewRepoPath        string
+	NewRepoWatch       bool
+	NewProvName        string
+	NewProvProto       string
+	NewProvURL         string
+	NewProvKeyEnv      string
+	NewPersonLogin     string
+	NewPersonModel     string
 }
 
 var (
 	effortValues = []string{"", "low", "medium", "high"}
 	langValues   = []string{"zh", "ja", "en"}
 	planValues   = []string{"survey", "groups"}
-	whoValues    = []string{"mine", "requested", "all"}
-	knownRoles   = []string{"OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR", "FIRST_TIMER", "NONE"}
+	// intensityValues is the global setting; intensityChoices adds the
+	// per-PR "follow config" option in front.
+	intensityValues  = []string{store.IntensityLight, store.IntensityMedium, store.IntensityHeavy}
+	intensityChoices = []string{"", store.IntensityLight, store.IntensityMedium, store.IntensityHeavy}
+	whoValues        = []string{"mine", "requested", "all"}
+	knownRoles       = []string{"OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR", "FIRST_TIMER", "NONE"}
 )
+
+func intensityChoice(idx int) string {
+	return intensityChoices[max(0, min(idx, len(intensityChoices)-1))]
+}
+
+func (m *Model) intensityChoiceLabels() []string {
+	return []string{m.Text("intensityDefault"), m.Text("intensityLight"), m.Text("intensityMedium"), m.Text("intensityHeavy")}
+}
 
 func indexOfStr(list []string, val string) int {
 	for i, s := range list {
@@ -1081,34 +1208,36 @@ func newConfigForm(cfg store.Config) configForm {
 		authors = []string{"OWNER", "MEMBER", "COLLABORATOR"}
 	}
 	f := configForm{
-		Model:         cfg.Model,
-		EffortIdx:     indexOfStr(effortValues, cfg.Effort),
-		LangIdx:       indexOfStr(langValues, cfg.Language),
-		PlanIdx:       indexOfStr(planValues, cfg.Plan),
-		Concurrency:   intToStr(cfg.Concurrency),
-		IdleTimeout:   cfg.IdleTimeout,
-		Timeout:       cfg.Timeout,
-		WatchInterval: cfg.Watch.Interval,
-		WatchWhoIdx:   indexOfStr(whoValues, cfg.Watch.Who),
-		WatchAuthors:  strings.Join(authors, ", "),
-		WatchOwners:   strings.Join(cfg.Watch.Owners, ", "),
-		WatchDebounce: cfg.Watch.Debounce,
-		WatchMaxJobs:  intToStr(cfg.Watch.MaxJobs),
-		WatchTimeout:  cfg.Watch.JobTimeout,
-		WatchAutoPost: cfg.Watch.AutoPost,
-		LimitPerHour:  intToStr(cfg.Watch.Limits.PerHour),
-		LimitPerDay:   intToStr(cfg.Watch.Limits.PerDay),
-		LogsKeepDays:  intToStr(cfg.Logs.KeepDays),
-		LabelApproved: cfg.Labels.Approved,
-		LabelChanges:  cfg.Labels.ChangesRequested,
-		LabelDecision: cfg.Labels.NeedsDecision,
-		LabelReReview: cfg.Labels.ReReview,
-		LabelReviewer: cfg.Labels.Reviewer,
-		Repos:         append([]store.RepoConfig(nil), cfg.Repos...),
-		Providers:     append([]store.ProviderConfig(nil), cfg.Providers...),
-		People:        append([]store.PersonConfig(nil), cfg.People...),
-		NewRepoWatch:  true,
-		NewProvProto:  "openai-responses",
+		Model:              cfg.Model,
+		EffortIdx:          indexOfStr(effortValues, cfg.Effort),
+		LangIdx:            indexOfStr(langValues, cfg.Language),
+		PlanIdx:            indexOfStr(planValues, cfg.Plan),
+		IntensityIdx:       indexOfStr(intensityValues, cfg.Intensity),
+		Concurrency:        intToStr(cfg.Concurrency),
+		IdleTimeout:        cfg.IdleTimeout,
+		Timeout:            cfg.Timeout,
+		WatchInterval:      cfg.Watch.Interval,
+		WatchWhoIdx:        indexOfStr(whoValues, cfg.Watch.Who),
+		WatchAuthors:       strings.Join(authors, ", "),
+		WatchOwners:        strings.Join(cfg.Watch.Owners, ", "),
+		WatchDebounce:      cfg.Watch.Debounce,
+		WatchMaxJobs:       intToStr(cfg.Watch.MaxJobs),
+		WatchTimeout:       cfg.Watch.JobTimeout,
+		WatchAutoPost:      cfg.Watch.AutoPost,
+		WatchWaitForChecks: cfg.Watch.WaitForChecks == nil || *cfg.Watch.WaitForChecks,
+		LimitPerHour:       intToStr(cfg.Watch.Limits.PerHour),
+		LimitPerDay:        intToStr(cfg.Watch.Limits.PerDay),
+		LogsKeepDays:       intToStr(cfg.Logs.KeepDays),
+		LabelApproved:      cfg.Labels.Approved,
+		LabelChanges:       cfg.Labels.ChangesRequested,
+		LabelDecision:      cfg.Labels.NeedsDecision,
+		LabelReReview:      cfg.Labels.ReReview,
+		LabelReviewer:      cfg.Labels.Reviewer,
+		Repos:              append([]store.RepoConfig(nil), cfg.Repos...),
+		Providers:          append([]store.ProviderConfig(nil), cfg.Providers...),
+		People:             append([]store.PersonConfig(nil), cfg.People...),
+		NewRepoWatch:       true,
+		NewProvProto:       "openai-responses",
 	}
 	if len(cfg.Models) > 0 {
 		f.Models = make(map[string]store.ModelSettings, len(cfg.Models))
@@ -1170,6 +1299,7 @@ func (f configForm) toConfig(base store.Config) (store.Config, error) {
 	cfg.Effort = effortValues[max(0, min(f.EffortIdx, len(effortValues)-1))]
 	cfg.Language = langValues[max(0, min(f.LangIdx, len(langValues)-1))]
 	cfg.Plan = planValues[max(0, min(f.PlanIdx, len(planValues)-1))]
+	cfg.Intensity = intensityValues[max(0, min(f.IntensityIdx, len(intensityValues)-1))]
 	cfg.Concurrency = concurrency
 	cfg.IdleTimeout = strings.TrimSpace(f.IdleTimeout)
 	cfg.Timeout = strings.TrimSpace(f.Timeout)
@@ -1196,6 +1326,8 @@ func (f configForm) toConfig(base store.Config) (store.Config, error) {
 	cfg.Watch.MaxJobs = maxJobs
 	cfg.Watch.JobTimeout = strings.TrimSpace(f.WatchTimeout)
 	cfg.Watch.AutoPost = f.WatchAutoPost
+	waitForChecks := f.WatchWaitForChecks
+	cfg.Watch.WaitForChecks = &waitForChecks
 	cfg.Watch.Limits.PerHour = perHour
 	cfg.Watch.Limits.PerDay = perDay
 	cfg.Logs.KeepDays = keepDays
@@ -1288,6 +1420,9 @@ func (m *Model) WBMode() int {
 func (m *Model) SetWBMode(mode int) {
 	m.mu.Lock()
 	m.wbMode = max(0, min(1, mode))
+	if m.wbMode == 1 {
+		m.notification = m.notification.prOnly()
+	}
 	m.mu.Unlock()
 }
 
@@ -1312,9 +1447,9 @@ func (m *Model) JumpToLimits() {
 	}
 }
 
-func (m *Model) EnqueueCustom(ctx context.Context, pr, model, effort string, full bool) error {
+func (m *Model) EnqueueCustom(ctx context.Context, pr, model, effort, intensity string, full bool) error {
 	m.beginAction()
-	_, err := m.client.EnqueueJob(ctx, strings.TrimSpace(pr), strings.TrimSpace(model), strings.TrimSpace(effort), "", "", full)
+	_, err := m.client.EnqueueJob(ctx, strings.TrimSpace(pr), strings.TrimSpace(model), strings.TrimSpace(effort), "", "", intensity, full)
 	return m.record(err)
 }
 
@@ -1519,9 +1654,10 @@ func (m *Model) enableAutoPost() {
 }
 
 func (f configForm) watchedRepoNames() []string {
+	watch := f.repoWatchConfig()
 	var repos []string
 	for _, repo := range f.Repos {
-		if name := strings.TrimSpace(repo.Name); repo.Watch && name != "" {
+		if name := strings.TrimSpace(repo.Name); repo.EffectivelyWatched(watch) && name != "" {
 			repos = append(repos, name)
 		}
 	}
@@ -1639,7 +1775,7 @@ func (m *Model) SetAllDroppedExceptBugs(draftID string, findings []finding.Findi
 func (f *configForm) applyScenario(preset string) {
 	switch preset {
 	case "fast":
-		f.Model = "auto/grok-4.7"
+		f.Model = store.GrokPresetModel(f.Providers)
 		f.EffortIdx = 1 // low
 		f.PlanIdx = 0   // survey
 		f.Concurrency = "2"
@@ -1651,7 +1787,7 @@ func (f *configForm) applyScenario(preset string) {
 		f.Concurrency = "5"
 		f.Timeout = "45m"
 	default:
-		f.Model = "auto/grok-4.7"
+		f.Model = store.GrokPresetModel(f.Providers)
 		f.EffortIdx = 3 // high
 		f.PlanIdx = 0   // survey
 		f.Concurrency = "3"
@@ -1663,15 +1799,19 @@ func isPostableKind(k finding.Kind) bool {
 	return k == finding.KindBug || k == finding.KindSecurity
 }
 
+func (f configForm) repoWatchConfig() store.WatchConfig {
+	return store.WatchConfig{Owners: splitCSV(f.WatchOwners)}
+}
+
 func (f configForm) repoNeedsPath(repo store.RepoConfig) bool {
 	owner, _, _ := strings.Cut(strings.TrimSpace(repo.Name), "/")
-	watch := store.WatchConfig{Owners: splitCSV(f.WatchOwners)}
-	return repo.Watch && strings.TrimSpace(repo.Path) == "" && !watch.HasOwner(owner)
+	watch := f.repoWatchConfig()
+	return repo.EffectiveWatchMode() == store.RepoWatchInclude && strings.TrimSpace(repo.Path) == "" && !watch.HasOwner(owner)
 }
 
 func (m *Model) hasIncompleteWatchedRepo() bool {
 	for _, r := range m.cfgForm.Repos {
-		if !r.Watch {
+		if r.EffectiveWatchMode() != store.RepoWatchInclude {
 			continue
 		}
 		name := strings.TrimSpace(r.Name)
@@ -1748,11 +1888,19 @@ func hasActiveOrRecentErrorJob(jobs []store.Job) bool {
 }
 
 func (m *Model) postableCounts(draft store.Draft) (kept, total int) {
-	dropped := map[string]bool{}
-	for _, id := range m.DropList(draft.ID) {
+	return postableCounts(draft.Findings, dropSet(m.DropList(draft.ID)))
+}
+
+func dropSet(ids []string) map[string]bool {
+	dropped := make(map[string]bool, len(ids))
+	for _, id := range ids {
 		dropped[id] = true
 	}
-	for _, f := range draft.Findings {
+	return dropped
+}
+
+func postableCounts(findings []finding.Finding, dropped map[string]bool) (kept, total int) {
+	for _, f := range findings {
 		if !isPostableKind(f.Kind) {
 			continue
 		}

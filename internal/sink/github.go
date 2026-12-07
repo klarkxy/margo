@@ -3,6 +3,8 @@ package sink
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
+	"path"
 	"sort"
 	"strings"
 
@@ -18,6 +20,11 @@ type githubLabels struct {
 	nonInline            string
 	notReviewed          string
 	incompleteDirections string
+	recheckBlockers      string
+	recheckOpen          string
+	recheckUnclear       string
+	originalComment      string
+	rebutted             string
 	summaryFormat        string
 }
 
@@ -31,6 +38,11 @@ func labelsFor(language string) githubLabels {
 			nonInline:            "未能挂到改动行上的意见",
 			notReviewed:          "未审查的文件",
 			incompleteDirections: "未完整审查的方向",
+			recheckBlockers:      "仍未解决 / 待确认",
+			recheckOpen:          "未解决",
+			recheckUnclear:       "待确认",
+			originalComment:      "原评论",
+			rebutted:             "已核实的反驳",
 			summaryFormat:        "Margo 审查 %s：%d 条意见，其中 %d 条为行内评论；%d 条已解决。",
 		}
 	case "ja":
@@ -41,6 +53,11 @@ func labelsFor(language string) githubLabels {
 			nonInline:            "変更行に紐づけできなかった指摘",
 			notReviewed:          "未レビューのファイル",
 			incompleteDirections: "未完了のレビュー方向",
+			recheckBlockers:      "未解決 / 要確認",
+			recheckOpen:          "未解決",
+			recheckUnclear:       "要確認",
+			originalComment:      "元のコメント",
+			rebutted:             "検証済みの反論",
 			summaryFormat:        "Margo による %s のレビュー：%d 件の指摘（うちインライン %d 件）、%d 件解決済み。",
 		}
 	default:
@@ -51,6 +68,11 @@ func labelsFor(language string) githubLabels {
 			nonInline:            "Findings not attachable to changed lines",
 			notReviewed:          "Files not reviewed",
 			incompleteDirections: "Incomplete directions",
+			recheckBlockers:      "Open / unclear rechecks",
+			recheckOpen:          "Open",
+			recheckUnclear:       "Unclear",
+			originalComment:      "Original comment",
+			rebutted:             "Verified rebuttals",
 			summaryFormat:        "Margo review of %s: %d findings, %d inline comments; %d resolved.",
 		}
 	}
@@ -71,6 +93,11 @@ const (
 	VerdictNeedsDecision    = "needs-decision"
 )
 
+func recheckBlocksApproval(r finding.Recheck) bool {
+	return r.Severity.Rank() >= finding.SeverityHigh.Rank() &&
+		(r.Status == finding.RecheckOpen || r.Status == finding.RecheckUnclear)
+}
+
 func Verdict(d store.Draft, drop map[string]bool) string {
 	if d.Posted != nil && d.Posted.Verdict != "" {
 		return d.Posted.Verdict
@@ -83,21 +110,21 @@ func Verdict(d store.Draft, drop map[string]bool) string {
 			return VerdictChangesRequested
 		}
 	}
+	unclearRecheck := false
 	for _, recheck := range d.Rechecks {
-		if recheck.Status == finding.RecheckOpen && recheck.Severity.Rank() >= finding.SeverityHigh.Rank() {
+		if !recheckBlocksApproval(recheck) {
+			continue
+		}
+		if recheck.Status == finding.RecheckOpen {
 			return VerdictChangesRequested
 		}
+		unclearRecheck = true
 	}
-	if len(d.IncompleteDirections) > 0 {
+	if unclearRecheck || len(d.IncompleteDirections) > 0 {
 		return VerdictNeedsDecision
 	}
 	for _, item := range d.Excluded {
 		if item.Reason.BlocksApproval() {
-			return VerdictNeedsDecision
-		}
-	}
-	for _, recheck := range d.Rechecks {
-		if recheck.Status == finding.RecheckUnclear && recheck.Severity.Rank() >= finding.SeverityHigh.Rank() {
 			return VerdictNeedsDecision
 		}
 	}
@@ -148,11 +175,74 @@ func severityLight(severity finding.Severity) string {
 	}
 }
 
-func renderGitHubFinding(f finding.Finding, labels githubLabels) string {
+func githubBlobBase(d store.Draft) string {
+	if d.Owner == "" || d.Repo == "" || d.HeadSHA == "" {
+		return ""
+	}
+	return "https://github.com/" + url.PathEscape(d.Owner) + "/" + url.PathEscape(d.Repo) + "/blob/" + url.PathEscape(d.HeadSHA) + "/"
+}
+
+func githubLocation(filePath string, start, end int) string {
+	location := filePath
+	if start > 0 {
+		if filePath != "" {
+			location += ":"
+		} else {
+			location = "L"
+		}
+		location += fmt.Sprint(start)
+		if end > start {
+			location += fmt.Sprintf("-%d", end)
+		}
+	}
+	return location
+}
+
+func githubLocationLink(blobBase, filePath string, start, end int) string {
+	if end < start {
+		start, end = end, start
+	}
+	if start <= 0 && end > 0 {
+		start = end
+	}
+	label := githubLocation(filePath, start, end)
+	if label == "" {
+		return label
+	}
+	fence := "`"
+	for strings.Contains(label, fence) {
+		fence += "`"
+	}
+	if len(fence) > 1 || (strings.HasPrefix(label, " ") && strings.HasSuffix(label, " ")) {
+		label = " " + label + " "
+	}
+	label = fence + label + fence
+	if blobBase == "" || filePath == "" {
+		return label
+	}
+	cleanPath := path.Clean(strings.TrimLeft(strings.ReplaceAll(filePath, `\`, "/"), "/"))
+	if cleanPath == "." || cleanPath == ".." || strings.HasPrefix(cleanPath, "../") || len(cleanPath) > 1 && cleanPath[1] == ':' {
+		return label
+	}
+	segments := strings.Split(cleanPath, "/")
+	for i, segment := range segments {
+		segments[i] = url.PathEscape(segment)
+	}
+	target := blobBase + strings.Join(segments, "/")
+	if start > 0 {
+		target += fmt.Sprintf("#L%d", start)
+		if end > start {
+			target += fmt.Sprintf("-L%d", end)
+		}
+	}
+	return fmt.Sprintf("[%s](%s)", label, target)
+}
+
+func renderGitHubFinding(f finding.Finding, labels githubLabels, blobBase string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "<!-- margo %s -->\n", findingMetadata(f))
 	if light := severityLight(f.Severity); light != "" {
-		fmt.Fprintf(&b, "%s **%s**", light, f.Title)
+		fmt.Fprintf(&b, "%s [%s] **%s**", light, f.Severity, f.Title)
 	} else {
 		fmt.Fprintf(&b, "**%s**", f.Title)
 	}
@@ -160,6 +250,9 @@ func renderGitHubFinding(f finding.Finding, labels githubLabels) string {
 		b.WriteString(" · security")
 	}
 	b.WriteString("\n\n")
+	if !postableInline(f) && f.Path != "" {
+		fmt.Fprintf(&b, "%s\n\n", githubLocationLink(blobBase, f.Path, f.StartLine, f.EndLine))
+	}
 	b.WriteString(strings.TrimSpace(f.Scenario))
 	b.WriteByte('\n')
 	if f.Example != "" {
@@ -170,7 +263,13 @@ func renderGitHubFinding(f finding.Finding, labels githubLabels) string {
 	}
 	fmt.Fprintf(&b, "\n<details><summary>%s</summary>\n\n", labels.evidence)
 	for _, ev := range f.Evidence {
-		fmt.Fprintf(&b, "- `%s:%d-%d` %s\n", ev.Path, ev.StartLine, ev.EndLine, ev.Note)
+		b.WriteString("- ")
+		if location := githubLocationLink(blobBase, ev.Path, ev.StartLine, ev.EndLine); location != "" {
+			b.WriteString(location)
+			b.WriteByte(' ')
+		}
+		b.WriteString(ev.Note)
+		b.WriteByte('\n')
 	}
 	b.WriteString("</details>")
 	return b.String()
@@ -198,9 +297,78 @@ func reviewDrops(d store.Draft, drop map[string]bool) map[string]bool {
 	return drop
 }
 
+func codeSpan(text string) string {
+	fenceLen, run := 1, 0
+	for _, ch := range text {
+		if ch != '`' {
+			run = 0
+			continue
+		}
+		run++
+		fenceLen = max(fenceLen, run+1)
+	}
+	fence := strings.Repeat("`", fenceLen)
+	if fenceLen > 1 {
+		text = " " + text + " "
+	}
+	return fence + text + fence
+}
+
+var recheckTextEscapes = strings.NewReplacer("\\", "\\\\", "`", "\\`", "<", "&lt;", "&", "&amp;", "*", "\\*", "_", "\\_", "[", "\\[", "]", "\\]", "~", "\\~")
+
+func escapeRecheckText(text string) string {
+	return recheckTextEscapes.Replace(strings.Join(strings.Fields(text), " "))
+}
+
+func recheckPRURL(d store.Draft) string {
+	if d.HTMLURL != "" {
+		return d.HTMLURL
+	}
+	if d.Owner != "" && d.Repo != "" && d.Number > 0 {
+		return fmt.Sprintf("https://github.com/%s/%s/pull/%d", d.Owner, d.Repo, d.Number)
+	}
+	return ""
+}
+
+func writeRecheckDetails(b *strings.Builder, recheck finding.Recheck, commentID int64, prURL string, labels githubLabels) {
+	if location := strings.Join(strings.Fields(recheck.Path), " "); location != "" {
+		if recheck.StartLine > 0 {
+			location = fmt.Sprintf("%s:%d", location, recheck.StartLine)
+		}
+		fmt.Fprintf(b, " (%s)", codeSpan(location))
+	}
+	if commentID > 0 && prURL != "" {
+		fmt.Fprintf(b, " · [%s](%s#discussion_r%d)", labels.originalComment, prURL, commentID)
+	}
+	if note := escapeRecheckText(recheck.Note); note != "" {
+		fmt.Fprintf(b, " — %s", note)
+	}
+}
+
+func renderRecheckBlockers(d store.Draft, commentIDs map[string]int64, labels githubLabels) string {
+	prURL := recheckPRURL(d)
+	var b strings.Builder
+	for _, recheck := range d.Rechecks {
+		if !recheckBlocksApproval(recheck) {
+			continue
+		}
+		if b.Len() == 0 {
+			fmt.Fprintf(&b, "## %s\n", labels.recheckBlockers)
+		}
+		status := labels.recheckOpen
+		if recheck.Status == finding.RecheckUnclear {
+			status = labels.recheckUnclear
+		}
+		fmt.Fprintf(&b, "\n- %s **%s:** %s", severityLight(recheck.Severity), status, escapeRecheckText(recheck.Title))
+		writeRecheckDetails(&b, recheck, commentIDs[recheck.ID], prURL, labels)
+	}
+	return b.String()
+}
+
 func GitHubReview(d store.Draft, drop map[string]bool, commentIDs map[string]int64) (body string, comments []gh.ReviewComment, posted, skipped []finding.Finding) {
 	drop = reviewDrops(d, drop)
 	labels := labelsFor(d.Language)
+	blobBase := githubBlobBase(d)
 	ordered := sortedDraftFindings(d.Findings)
 	for _, f := range ordered {
 		if skippedByDropOrKind(f, drop) {
@@ -219,7 +387,7 @@ func GitHubReview(d store.Draft, drop map[string]bool, commentIDs map[string]int
 		inlineCount++
 		comment := gh.ReviewComment{
 			Path: f.Path,
-			Body: renderGitHubFinding(f, labels),
+			Body: renderGitHubFinding(f, labels, blobBase),
 			Line: f.EndLine,
 			Side: "RIGHT",
 		}
@@ -253,17 +421,29 @@ func GitHubReview(d store.Draft, drop map[string]bool, commentIDs map[string]int
 	reviewer += " @ `" + shortSHA(d.HeadSHA) + "`"
 	header := fmt.Sprintf("<!-- margo %s -->\nReview: %s\n%s\n\n%s", headMetadata(d.HeadSHA), Verdict(d, drop), reviewer, summary)
 	sections := []string{header}
+	if blockers := renderRecheckBlockers(d, commentIDs, labels); blockers != "" {
+		sections = append(sections, blockers)
+	}
 	if len(nonInline) > 0 {
 		parts := make([]string, 0, len(nonInline))
 		for _, f := range nonInline {
-			parts = append(parts, renderGitHubFinding(f, labels))
+			parts = append(parts, renderGitHubFinding(f, labels, blobBase))
 		}
 		sections = append(sections, "## "+labels.nonInline+"\n\n"+strings.Join(parts, "\n\n"))
 	}
 	var resolvedBody []string
+	var rebuttedBody strings.Builder
+	prURL := recheckPRURL(d)
 	for _, recheck := range d.Rechecks {
 		if recheck.Status == finding.RecheckResolved && commentIDs[recheck.ID] == 0 {
 			resolvedBody = append(resolvedBody, fmt.Sprintf("- **%s** (`%s`): %s", recheck.Title, recheck.Path, recheck.Note))
+		}
+		if recheck.Status == finding.RecheckRebutted {
+			if rebuttedBody.Len() == 0 {
+				fmt.Fprintf(&rebuttedBody, "## %s\n", labels.rebutted)
+			}
+			fmt.Fprintf(&rebuttedBody, "\n- **%s**", escapeRecheckText(recheck.Title))
+			writeRecheckDetails(&rebuttedBody, recheck, commentIDs[recheck.ID], prURL, labels)
 		}
 	}
 	if len(resolvedBody) > 0 {
@@ -275,6 +455,9 @@ func GitHubReview(d store.Draft, drop map[string]bool, commentIDs map[string]int
 			title = "解決済み"
 		}
 		sections = append(sections, "## "+title+"\n\n"+strings.Join(resolvedBody, "\n"))
+	}
+	if rebuttedBody.Len() > 0 {
+		sections = append(sections, rebuttedBody.String())
 	}
 	if len(d.IncompleteDirections) > 0 {
 		var incomplete strings.Builder
@@ -334,7 +517,7 @@ func DraftPreview(d store.Draft, drop map[string]bool, commentIDs map[string]int
 			}
 			comment := comments[commentIndex]
 			commentIndex++
-			fmt.Fprintf(&b, "\n%s:%d-%d\n", f.Path, f.StartLine, f.EndLine)
+			fmt.Fprintf(&b, "\n%s\n", githubLocation(f.Path, f.StartLine, f.EndLine))
 			b.WriteString(comment.Body)
 			b.WriteByte('\n')
 		}

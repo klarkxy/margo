@@ -51,6 +51,13 @@ func (h *clientHolder) Jobs(ctx context.Context) ([]store.Job, error) {
 	}
 	return c.Jobs(ctx)
 }
+func (h *clientHolder) Job(ctx context.Context, id int64) (store.Job, error) {
+	c, e := h.get()
+	if e != nil {
+		return store.Job{}, e
+	}
+	return c.Job(ctx, id)
+}
 func (h *clientHolder) Pulls(ctx context.Context) ([]store.Pull, error) {
 	c, e := h.get()
 	if e != nil {
@@ -72,12 +79,12 @@ func (h *clientHolder) DraftPreview(ctx context.Context, id string, drop []strin
 	}
 	return c.DraftPreview(ctx, id, drop)
 }
-func (h *clientHolder) EnqueueJob(ctx context.Context, pr, m, ef, p, t string, full bool) (int64, error) {
+func (h *clientHolder) EnqueueJob(ctx context.Context, pr, m, ef, p, t, in string, full bool) (int64, error) {
 	c, e := h.get()
 	if e != nil {
 		return 0, e
 	}
-	return c.EnqueueJob(ctx, pr, m, ef, p, t, full)
+	return c.EnqueueJob(ctx, pr, m, ef, p, t, in, full)
 }
 func (h *clientHolder) RetryJob(ctx context.Context, id int64) error {
 	c, e := h.get()
@@ -211,11 +218,6 @@ func pollRefresh(ctx context.Context, refresh func(context.Context) ([]trayapp.E
 	return events
 }
 
-type notifyTarget struct {
-	repo   string
-	number int
-}
-
 func runTrayServe(args []string) int {
 	if len(args) != 0 {
 		fmt.Fprintln(os.Stderr, "usage: margo-tray serve")
@@ -254,7 +256,7 @@ func main() {
 	var win *mygo.Window
 	var trayIcon *mygo.Tray
 	var targetsMu sync.Mutex
-	targets := map[string]notifyTarget{}
+	targets := map[string]trayapp.Event{}
 	quitting := false
 	showWindow := func() {
 		model.SetWindowVisible(true)
@@ -270,12 +272,10 @@ func main() {
 	app.OnBeforeQuit(func(*mygo.QuitEvent) { quitting = true; stopPoll() })
 	app.OnNotificationClick(func(id string) {
 		targetsMu.Lock()
-		target, ok := targets[id]
+		event := targets[id]
 		targetsMu.Unlock()
+		model.OpenNotification(pollCtx, event)
 		showWindow()
-		if ok {
-			model.JumpToPR(target.repo, target.number)
-		}
 	})
 	app.WhenReady(func() {
 		width, height := 1180, 760
@@ -394,14 +394,7 @@ func main() {
 				for _, event := range events {
 					title, body, id := trayapp.NotificationText(language, event)
 					targetsMu.Lock()
-					switch e := event.(type) {
-					case trayapp.EventDraftReady:
-						targets[id] = notifyTarget{e.Repo, e.Number}
-					case trayapp.EventDraftPosted:
-						targets[id] = notifyTarget{e.Repo, e.Number}
-					case trayapp.EventJobError:
-						targets[id] = notifyTarget{e.Repo, e.Number}
-					}
+					targets[id] = event
 					targetsMu.Unlock()
 					_ = mygo.NewNotification(mygo.NotificationOptions{ID: id, Title: title, Body: body}).Show()
 				}
