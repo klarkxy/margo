@@ -644,12 +644,12 @@ func Post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 		_ = d.DB.MarkDraftStale(draftID)
 		return PostResult{}, refusedErrorf("PR %s/%s#%d is %s; only open PRs can be reviewed", draft.Owner, draft.Repo, draft.Number, pr.State)
 	}
-	if d.SkipDraft && pr.Draft {
-		return PostResult{}, ErrDraftPR
-	}
 	if !strings.EqualFold(pr.HeadSHA, draft.HeadSHA) {
 		_ = d.DB.MarkDraftStale(draftID)
 		return PostResult{}, refusedErrorf("draft is stale; run margo pr again")
+	}
+	if d.SkipDraft && pr.Draft {
+		return PostResult{}, ErrDraftPR
 	}
 	publication, commentIDs, err := publicationDraft(d.DB, draft)
 	if err != nil {
