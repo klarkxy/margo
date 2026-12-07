@@ -215,8 +215,12 @@ func runDoctorIO(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "GitHub repository access undetermined: %v\n", accessErr)
 	}
 	for _, status := range statuses {
-		fmt.Fprintf(stdout, "GitHub %s (reviewer: %s, checked: %s): read pull requests: %s; submit review: %s\n",
-			status.Repo, status.Reviewer, status.CheckedAt.Format(time.RFC3339), status.ReadPulls, status.WriteReview)
+		reviewer := ""
+		if status.Reviewer != "" {
+			reviewer = "reviewer: " + status.Reviewer + ", "
+		}
+		fmt.Fprintf(stdout, "GitHub %s (%schecked: %s): read pull requests: %s; submit review: %s\n",
+			status.Repo, reviewer, status.CheckedAt.Format(time.RFC3339), status.ReadPulls, status.WriteReview)
 		if status.Blocked {
 			fmt.Fprintln(stdout, "  Repository polling, scheduling and review publishing are paused.")
 		}

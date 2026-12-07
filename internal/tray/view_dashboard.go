@@ -340,6 +340,14 @@ func (m *Model) repoAccessText(status gh.RepoAccess) string {
 	return text
 }
 
+func repoAccessHeading(status gh.RepoAccess) string {
+	heading := status.Repo
+	if status.Reviewer != "" {
+		heading += " · " + status.Reviewer
+	}
+	return heading + " · " + status.CheckedAt.Local().Format(time.DateTime)
+}
+
 func (m *Model) repoAccessPanel(c *ui.Context, statuses []gh.RepoAccess) {
 	if len(statuses) == 0 {
 		return
@@ -349,7 +357,7 @@ func (m *Model) repoAccessPanel(c *ui.Context, statuses []gh.RepoAccess) {
 		ui.Text(c, m.Text("repoAccessTitle")).Bold().TextColor(pal.Text)
 		for _, status := range statuses {
 			ui.Column(c).Key("repo-access:"+status.Repo).FillWidth().Padding(10, 12, 10, 12).Gap(4).Background(pal.Surface).Children(func() {
-				ui.Text(c, status.Repo+" · "+status.Reviewer+" · "+status.CheckedAt.Local().Format(time.DateTime)).Bold().TextColor(pal.Text)
+				ui.Text(c, repoAccessHeading(status)).Bold().TextColor(pal.Text)
 				ui.Text(c, m.repoAccessText(status)).TextColor(pal.Text)
 				ui.Row(c).Gap(12).Wrap().Children(func() {
 					ui.Link(c, m.Text("repoAccessSettings"), status.SettingsURL)

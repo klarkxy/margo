@@ -368,6 +368,26 @@ func TestRepoAccessDoesNotInheritBlockAcrossReviewers(t *testing.T) {
 	}
 }
 
+func TestUndeterminedBlockedRecheckKeepsInvitationAndReviewer(t *testing.T) {
+	f := newFixture(t, "all")
+	s := f.svc
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+	s.github = &gh.Client{BaseURL: server.URL, HTTP: server.Client()}
+	const invite = "https://github.com/o/r/invitations"
+	s.repoAccess = map[string]gh.RepoAccess{
+		"o/r": {Repo: "o/r", Reviewer: "reviewer", InviteURL: invite, Blocked: true, CheckedAt: f.now()},
+	}
+	f.advance(blockedAccessInterval)
+	s.recheckBlockedAccess(t.Context())
+	got := s.RepoAccess()[0]
+	if got.WriteReview != gh.AccessUndetermined || !got.Blocked || got.Reviewer != "reviewer" || got.InviteURL != invite || !got.CheckedAt.Equal(f.now()) {
+		t.Fatalf("undetermined recheck lost diagnostics: %+v", got)
+	}
+}
+
 func TestPausedStartupDoesNotDelayDueAccessRecheck(t *testing.T) {
 	f := newFixture(t, "all")
 	s := f.svc

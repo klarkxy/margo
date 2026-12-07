@@ -185,6 +185,12 @@ func (s *Service) probeRepoAccess(ctx context.Context, repos []store.RepoConfig,
 				cancel()
 				if status.WriteReview == gh.AccessUndetermined && !status.PublicPullAccess && wasBlocked {
 					status.Blocked = true
+					if status.InviteURL == "" {
+						status.InviteURL = previous.InviteURL
+					}
+					if status.Reviewer == "" {
+						status.Reviewer = previous.Reviewer
+					}
 				}
 				s.mu.Lock()
 				if s.repoAccess == nil {

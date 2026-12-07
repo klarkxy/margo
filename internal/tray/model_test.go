@@ -66,6 +66,10 @@ func TestRepoAccessPanelFromDaemonStatus(t *testing.T) {
 		t.Fatal(got)
 	}
 	_ = ui.Render(func(c *ui.Context) { m.repoAccessPanel(c, status.RepoAccess) }, 900, 300, 1)
+	access.Reviewer = ""
+	if got, want := repoAccessHeading(access), "o/r · "+access.CheckedAt.Local().Format(time.DateTime); got != want {
+		t.Fatalf("empty reviewer heading = %q, want %q", got, want)
+	}
 }
 
 func (f *fakeClient) Status(context.Context) (api.Status, error) { return f.status, f.statusErr }
