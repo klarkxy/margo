@@ -102,9 +102,13 @@ func (m *Model) notificationView() *notificationDetail {
 
 func (m *Model) showNotificationPR(target *notificationDetail) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.notification == target {
+	current := m.notification == target
+	if current {
 		m.notification = target.prOnly()
+	}
+	m.mu.Unlock()
+	if current && m.Redraw != nil {
+		m.Redraw()
 	}
 }
 

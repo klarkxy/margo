@@ -207,3 +207,20 @@ func TestLeavingNotificationFocusRetainsPR(t *testing.T) {
 		})
 	}
 }
+
+func TestViewNotificationPRRedrawsImmediately(t *testing.T) {
+	m := NewModel(&fakeClient{})
+	pending := &notificationDetail{repo: "o/r", number: 7, loading: true}
+	m.notification = pending
+	redraws := 0
+	m.Redraw = func() {
+		redraws++
+		if target := m.notificationView(); target == nil || target.loading || target.number != 7 {
+			t.Fatalf("redraw saw %+v; want PR view with no loading state", target)
+		}
+	}
+	m.showNotificationPR(pending)
+	if redraws != 1 {
+		t.Fatalf("got %d redraws; want 1 without waiting for the lookup", redraws)
+	}
+}
