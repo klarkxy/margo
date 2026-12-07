@@ -131,6 +131,7 @@ func run(args []string) int {
 		Language:      cfg.Language,
 		Plan:          plan,
 		Concurrency:   cfg.Concurrency,
+		MaxGroups:     store.IntensityMaxGroups(store.ResolveIntensity(cfg.Intensity, "")),
 		ContextWindow: resolved.ContextWindow,
 		IdleTimeout:   settings.IdleTimeout,
 		Timeout:       settings.Timeout,

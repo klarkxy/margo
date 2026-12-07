@@ -47,6 +47,8 @@ type PRRequest struct {
 	Plan    string
 	Timeout string
 	Full    bool
+	// Intensity overrides the configured review intensity for this request.
+	Intensity string
 }
 
 type PRResult struct {
@@ -101,6 +103,9 @@ func validatePlanAndTimeout(cfg store.Config, planFlag, timeoutFlag string) erro
 func ValidatePRRequest(cfg store.Config, req PRRequest) error {
 	if err := validatePlanAndTimeout(cfg, req.Plan, req.Timeout); err != nil {
 		return err
+	}
+	if !store.ValidIntensity(req.Intensity) {
+		return usageErrorf("unknown intensity %q (must be light, medium, or heavy)", req.Intensity)
 	}
 	model := req.Model
 	if model == "" {
@@ -327,6 +332,7 @@ func ReviewPR(ctx context.Context, d Deps, req PRRequest) (PRResult, error) {
 		Model:       settings.Model,
 		Effort:      settings.Effort,
 		Plan:        plan,
+		Intensity:   req.Intensity,
 		ModelSource: settings.ModelSource,
 		IdleTimeout: settings.IdleTimeout,
 		Timeout:     settings.Timeout,
@@ -353,6 +359,7 @@ func ReviewPR(ctx context.Context, d Deps, req PRRequest) (PRResult, error) {
 		Model:                settings.Model,
 		Effort:               settings.Effort,
 		Plan:                 plan,
+		Intensity:            store.ResolveIntensity(d.Config.Intensity, req.Intensity),
 		Language:             d.Config.Language,
 		Findings:             result.Findings,
 		Excluded:             excluded,

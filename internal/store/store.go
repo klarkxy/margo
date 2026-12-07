@@ -190,6 +190,7 @@ type Config struct {
 	Language         string                   `json:"language"`
 	Concurrency      int                      `json:"concurrency"`
 	Plan             string                   `json:"plan"`
+	Intensity        string                   `json:"intensity,omitempty"`
 	IdleTimeout      string                   `json:"idle_timeout,omitempty"`
 	Timeout          string                   `json:"timeout,omitempty"`
 	Models           map[string]ModelSettings `json:"models,omitempty"`
@@ -630,6 +631,9 @@ func validateConfig(cfg Config) error {
 	}
 	if cfg.Plan != "" && cfg.Plan != "survey" && cfg.Plan != "groups" {
 		return fmt.Errorf("invalid plan %q (must be survey or groups)", cfg.Plan)
+	}
+	if !ValidIntensity(cfg.Intensity) {
+		return fmt.Errorf("invalid intensity %q (must be light, medium, or heavy)", cfg.Intensity)
 	}
 	for _, repo := range cfg.Repos {
 		name := strings.TrimSpace(repo.Name)

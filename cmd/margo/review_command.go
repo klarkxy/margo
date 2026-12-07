@@ -85,11 +85,16 @@ func runReview(args []string) int {
 	effortFlag := fs.String("effort", "", "reasoning effort")
 	planFlag := fs.String("plan", "", "planning mode: survey or groups")
 	timeoutFlag := fs.String("timeout", "", "whole review timeout")
+	intensityFlag := fs.String("intensity", "", "review intensity: light, medium, or heavy")
 	if err := fs.Parse(args); err != nil {
 		return flagExitCode(err)
 	}
 	if fs.NArg() != 0 {
 		fmt.Fprintf(os.Stderr, "unexpected argument %q\n", fs.Arg(0))
+		return 2
+	}
+	if !store.ValidIntensity(*intensityFlag) {
+		fmt.Fprintf(os.Stderr, "unknown intensity %q (must be light, medium, or heavy)\n", *intensityFlag)
 		return 2
 	}
 	if *asJSON && *asMarkdown {
@@ -128,7 +133,7 @@ func runReview(args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
 	}
-	reviewOpts := runner.ReviewOptions{Model: settings.Model, Effort: settings.Effort, Plan: runner.ResolvePlan(cfg.Plan, *planFlag), ModelSource: settings.ModelSource, IdleTimeout: settings.IdleTimeout, Timeout: settings.Timeout, Stderr: os.Stderr}
+	reviewOpts := runner.ReviewOptions{Model: settings.Model, Effort: settings.Effort, Plan: runner.ResolvePlan(cfg.Plan, *planFlag), Intensity: *intensityFlag, ModelSource: settings.ModelSource, IdleTimeout: settings.IdleTimeout, Timeout: settings.Timeout, Stderr: os.Stderr}
 	reviewOpts.Progress = reviewProgress(os.Stderr, *asJSON || *asMarkdown)
 	reviewOpts.Progress("prepare")
 	input, cleanup, err := source.Prepare(ctx, source.Options{Base: *base, Head: *head})
