@@ -19,6 +19,7 @@ import (
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/source"
+	"github.com/klarkxy/margo/internal/tools"
 )
 
 type sequenceStreamer struct {
@@ -915,6 +916,46 @@ func TestRecheckRebuttedRequiresReplyAndVerifiedEvidence(t *testing.T) {
 	}
 	if len(withoutRead.Rechecks) != len(want) || withoutRead.Rechecks[0].Status != finding.RecheckUnclear {
 		t.Fatalf("rebutted without reading evidence: %#v", withoutRead.Rechecks)
+	}
+}
+
+func TestRecheckAcceptsReadDeduplicatedAgainstSurvey(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "caller.go"), []byte("if ok { // "+strings.Repeat("guard", 100)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	toolset := tools.All(tools.Env{RepoDir: dir, Worktree: true})
+	args := json.RawMessage(`{"path":"caller.go","start_line":1,"end_line":1}`)
+	surveyOutput, err := toolset[0].Call(ctx, args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	history := []llm.Message{
+		{Role: "assistant", Parts: []llm.Part{{Kind: llm.PartToolUse, ToolUse: &llm.ToolUse{ID: "survey", Name: "read_file", Args: args}}}},
+		{Role: "user", Parts: []llm.Part{{Kind: llm.PartToolResult, ToolResult: &llm.ToolResult{ToolUseID: "survey", Content: surveyOutput}}}},
+	}
+	client := &routeStreamer{handler: func(req llm.Request) []llm.Event {
+		part := req.Messages[len(req.Messages)-1].Parts[0]
+		if part.Kind != llm.PartToolResult {
+			return []llm.Event{
+				{Kind: llm.EventToolCallStart, ToolCall: &llm.ToolCallDelta{ID: "recheck", Name: "read_file"}},
+				{Kind: llm.EventToolCallArgsDelta, ToolCall: &llm.ToolCallDelta{Args: string(args)}},
+				{Kind: llm.EventToolCallEnd, ToolCall: &llm.ToolCallDelta{}},
+				{Kind: llm.EventDone, StopReason: "tool_use"},
+			}
+		}
+		if !strings.HasPrefix(part.ToolResult.Content, "[Unchanged in context:") {
+			t.Errorf("expected deduplicated read, got %q", part.ToolResult.Content)
+		}
+		return terminalEvents("submit_rechecks", `{"rechecks":[{"id":"f1","status":"rebutted","note":"The caller is guarded.","evidence":{"path":"caller.go","line":1}}]}`)
+	}}
+	input := &source.ReviewInput{Prior: []source.PriorFinding{{
+		Finding: findingForTest("f1"), Replies: []source.ThreadReply{{Body: "The caller already checks ok."}},
+	}}}
+	result := runRecheck(ctx, Options{Input: input, Client: client, Model: "fake"}, CommonPrompts{}, toolset, &Artifacts{}, func(string, llm.Usage) {}, history, func(string) {})
+	if len(result.rechecks) != 1 || result.rechecks[0].Status != finding.RecheckRebutted {
+		t.Fatalf("deduplicated read rejected: %#v; failure: %#v", result.rechecks, result.failure)
 	}
 }
 

@@ -1,11 +1,14 @@
 package review
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
+	"sync"
 
-	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/agent"
 	"github.com/klarkxy/margo/internal/source"
 )
 
@@ -23,23 +26,52 @@ func hasRebuttalReply(replies []source.ThreadReply) bool {
 	return false
 }
 
-func (e rebuttalEvidence) wasRead(messages []llm.Message) bool {
+type recheckRead struct {
+	path, output string
+}
+
+type recheckFileReader struct {
+	agent.Tool
+	mu    sync.Mutex
+	reads []recheckRead
+}
+
+func trackRecheckReads(toolset []agent.Tool) ([]agent.Tool, *recheckFileReader) {
+	reader := &recheckFileReader{}
+	for i, tool := range toolset {
+		if tool.Name() == "read_file" {
+			reader.Tool = tool
+			toolset = slices.Clone(toolset)
+			toolset[i] = reader
+			break
+		}
+	}
+	return toolset, reader
+}
+
+func (r *recheckFileReader) Call(ctx context.Context, raw json.RawMessage) (string, error) {
+	output, err := r.Tool.Call(ctx, raw)
+	if err != nil {
+		return output, err
+	}
+	var args struct {
+		Path string `json:"path"`
+	}
+	if json.Unmarshal(raw, &args) == nil {
+		r.mu.Lock()
+		r.reads = append(r.reads, recheckRead{path: args.Path, output: output})
+		r.mu.Unlock()
+	}
+	return output, nil
+}
+
+func (e rebuttalEvidence) wasRead(reads []recheckRead) bool {
 	if e.Path == "" || strings.ContainsAny(e.Path, "\r\n") || e.Line < 1 {
 		return false
 	}
-	reads := map[string]bool{}
-	for _, message := range messages {
-		for _, part := range message.Parts {
-			if call := part.ToolUse; part.Kind == llm.PartToolUse && call != nil {
-				var args struct {
-					Path string `json:"path"`
-				}
-				reads[call.ID] = call.Name == "read_file" && json.Unmarshal(call.Args, &args) == nil && args.Path == e.Path
-			}
-			if result := part.ToolResult; part.Kind == llm.PartToolResult && result != nil &&
-				reads[result.ToolUseID] && !result.IsError && e.inReadOutput(result.Content) {
-				return true
-			}
+	for _, read := range reads {
+		if read.path == e.Path && e.inReadOutput(read.output) {
+			return true
 		}
 	}
 	return false

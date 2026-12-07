@@ -418,6 +418,7 @@ func runRecheck(ctx context.Context, opts Options, common CommonPrompts, toolset
 		return out
 	}
 	defer release()
+	toolset, fileReader := trackRecheckReads(toolset)
 	cfg := agent.RunConfig{Model: opts.Model, Effort: opts.Effort, SessionID: reviewSessionID(common), System: common.System, Tools: toolset, Finish: jsonFinish(rechecksSchema(), logger), MaxTurns: 60, ContextWindow: opts.ContextWindow, IdleTimeout: opts.IdleTimeout, Logger: logger, History: history}
 	initial := initialParts(common, RecheckTask(prior, opts.Language))
 	if history != nil {
@@ -441,7 +442,7 @@ func runRecheck(ctx context.Context, opts Options, common CommonPrompts, toolset
 		switch recheck.Status {
 		case finding.RecheckResolved, finding.RecheckOpen, finding.RecheckUnclear:
 		case finding.RecheckRebutted:
-			if !hasRebuttalReply(item.Replies) || strings.TrimSpace(raw.Note) == "" || !raw.Evidence.wasRead(res.Messages[len(history):]) {
+			if !hasRebuttalReply(item.Replies) || strings.TrimSpace(raw.Note) == "" || !raw.Evidence.wasRead(fileReader.reads) {
 				recheck.Status = finding.RecheckUnclear
 				recheck.Note = ""
 			} else {
