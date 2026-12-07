@@ -214,8 +214,8 @@ func chooseProtocol(model string, results []store.DoctorResult) string {
 }
 
 func Doctor(ctx context.Context, provider Provider, model string) ([]store.DoctorResult, string, error) {
-	if provider.APIKeyEnv != "" && apiKey(provider) == "" {
-		return nil, "", fmt.Errorf("provider %q: environment variable %q is not set or is empty", provider.Name, provider.APIKeyEnv)
+	if err := validateProviderCredentials(provider); err != nil {
+		return nil, "", err
 	}
 	state, err := store.LoadDoctorState()
 	if err != nil {

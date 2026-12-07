@@ -99,6 +99,13 @@ func apiKey(p Provider) string {
 	return key
 }
 
+func validateProviderCredentials(p Provider) error {
+	if p.APIKeyEnv != "" && apiKey(p) == "" {
+		return fmt.Errorf("provider %q: environment variable %q is not set or is empty", p.Name, p.APIKeyEnv)
+	}
+	return nil
+}
+
 func endpoint(base, path string) string {
 	base = strings.TrimRight(base, "/")
 	if strings.HasSuffix(base, "/v1") && strings.HasPrefix(path, "/v1/") {

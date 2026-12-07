@@ -203,6 +203,9 @@ func ListMagpieModels(ctx context.Context, provider Provider) ([]MagpieModel, er
 }
 
 func listMagpieModels(ctx context.Context, provider Provider, forceRefresh bool) ([]MagpieModel, bool, error) {
+	if err := validateProviderCredentials(provider); err != nil {
+		return nil, false, err
+	}
 	if _, err := ValidateBaseURL(provider.BaseURL); err != nil {
 		return nil, false, fmt.Errorf("provider %q: %w", provider.Name, err)
 	}

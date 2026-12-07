@@ -47,6 +47,9 @@ func ClientForModel(ctx context.Context, cfg store.Config, model string) (*Resol
 	if err != nil {
 		return nil, err
 	}
+	if err := validateProviderCredentials(provider); err != nil {
+		return nil, err
+	}
 	protocol := provider.Protocol
 	contextWindow := 0
 	var warnings []string

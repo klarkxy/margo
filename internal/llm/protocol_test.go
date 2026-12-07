@@ -126,11 +126,25 @@ func TestResolveModelProviderSelection(t *testing.T) {
 	}
 }
 
-func TestDoctorReportsMissingKeyEnvironmentVariable(t *testing.T) {
-	t.Setenv("MARGO_TEST_MISSING_API_KEY", "")
-	_, _, err := Doctor(context.Background(), Provider{Name: "test", APIKeyEnv: "MARGO_TEST_MISSING_API_KEY"}, "model")
-	if err == nil || !strings.Contains(err.Error(), `environment variable "MARGO_TEST_MISSING_API_KEY" is not set or is empty`) {
-		t.Fatalf("Doctor error = %v", err)
+func TestProviderOperationsReportMissingKeyEnvironmentVariable(t *testing.T) {
+	t.Setenv("MARGO_TEST_MISSING_API_KEY", " ")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected request to %s with missing credentials", r.URL.Path)
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer server.Close()
+	ctx := context.Background()
+	provider := Provider{Name: "test", Protocol: ProtocolOpenAIChat, BaseURL: server.URL, APIKeyEnv: "MARGO_TEST_MISSING_API_KEY"}
+	cfg := store.Config{Providers: []store.ProviderConfig{
+		{Name: provider.Name, Protocol: provider.Protocol, BaseURL: provider.BaseURL, APIKeyEnv: provider.APIKeyEnv},
+	}}
+	_, _, doctorErr := Doctor(ctx, provider, "model")
+	_, listErr := ListMagpieModels(ctx, provider)
+	_, clientErr := ClientForModel(ctx, cfg, "model")
+	for operation, err := range map[string]error{"doctor": doctorErr, "list": listErr, "client": clientErr} {
+		if err == nil || !strings.Contains(err.Error(), `environment variable "MARGO_TEST_MISSING_API_KEY" is not set or is empty`) {
+			t.Errorf("%s error = %v", operation, err)
+		}
 	}
 }
 
