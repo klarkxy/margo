@@ -13,7 +13,7 @@ func ValidateModelSelection(cfg store.Config, model string) error {
 	if err != nil || name == "" {
 		return err
 	}
-	if len(cfg.Providers) == 0 && name == store.LocalMagpieProviderName {
+	if len(cfg.Providers) == 0 && name == store.LocalMagpieProviderName && localMagpieAllowed(cfg) {
 		return nil
 	}
 	for _, provider := range cfg.Providers {
@@ -35,13 +35,17 @@ func ProvidersForConfig(ctx context.Context, cfg store.Config) ([]Provider, erro
 		}
 		return out, nil
 	}
-	if !cfg.AllowLocalMagpie && !allowLocalMagpieEnv() {
+	if !localMagpieAllowed(cfg) {
 		return nil, fmt.Errorf("no providers configured; configure providers in config.json or set allow_local_magpie: true (or MARGO_ALLOW_LOCAL_MAGPIE=1) to authorize a local magpie gateway")
 	}
 	if magpie, ok := DetectMagpie(ctx); ok {
 		return []Provider{magpie}, nil
 	}
 	return nil, fmt.Errorf("no providers configured and no verified local magpie gateway detected")
+}
+
+func localMagpieAllowed(cfg store.Config) bool {
+	return cfg.AllowLocalMagpie || allowLocalMagpieEnv()
 }
 
 type ResolvedModel struct {
