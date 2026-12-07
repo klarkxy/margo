@@ -126,7 +126,15 @@ func (s *Service) probeRepoAccess(ctx context.Context, repos []store.RepoConfig)
 				if previous.Blocked && now.Sub(previous.CheckedAt) < blockedAccessInterval {
 					continue
 				}
-				if remaining, reset, ok := s.github.RateLimit(); ok && remaining < 10 && reset.After(now) {
+				rateLimited := func() bool {
+					remaining, reset, ok := s.github.RateLimit()
+					return ok && remaining < 10 && reset.After(now)
+				}
+				var check *gh.AccessCheck
+				if !rateLimited() {
+					check = accessCheck()
+				}
+				if check == nil || rateLimited() {
 					if previous.Blocked {
 						previous.CheckedAt = now
 						s.mu.Lock()
@@ -135,7 +143,6 @@ func (s *Service) probeRepoAccess(ctx context.Context, repos []store.RepoConfig)
 					}
 					continue
 				}
-				check := accessCheck()
 				probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 				status := check.Repo(probeCtx, owner, repo, now)
 				cancel()
