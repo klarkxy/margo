@@ -216,6 +216,39 @@ func TestAbsentUnblockedOwnerRepoIsReconciled(t *testing.T) {
 	}
 }
 
+func TestBlockedAccessRecheckBacksOffWhenRateLimited(t *testing.T) {
+	f := newFixture(t, "all")
+	var requests atomic.Int32
+	reset := f.now().Add(3 * time.Minute)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.Header().Set("X-RateLimit-Remaining", "3")
+		w.Header().Set("X-RateLimit-Reset", fmt.Sprint(reset.Unix()))
+		fmt.Fprint(w, `{"login":"reviewer"}`)
+	}))
+	defer server.Close()
+	s := f.svc
+	s.github = &gh.Client{BaseURL: server.URL, HTTP: server.Client()}
+	if _, err := s.github.CurrentUser(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	s.repoAccess = map[string]gh.RepoAccess{
+		"o/r": {Repo: "o/r", WriteReview: gh.AccessPending, Blocked: true, CheckedAt: f.now()},
+	}
+	if err := f.db.SetPaused(true); err != nil {
+		t.Fatal(err)
+	}
+	f.advance(blockedAccessInterval)
+	f.poll(t)
+	attemptedAt := f.now()
+	f.advance(blockedAccessInterval / 2)
+	f.poll(t)
+	status := s.RepoAccess()[0]
+	if !status.Blocked || status.WriteReview != gh.AccessPending || !status.CheckedAt.Equal(attemptedAt) || requests.Load() != 1 {
+		t.Fatalf("rate-limited recheck: status=%+v requests=%d", status, requests.Load())
+	}
+}
+
 func TestReviewerAccessStartupRevocationAndRecovery(t *testing.T) {
 	f := newFixture(t, "all")
 	var phase, revokedChecks, workingPolls, goodPolls, blockedPolls, mutatingCalls atomic.Int32

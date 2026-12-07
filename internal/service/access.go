@@ -99,9 +99,11 @@ func (s *Service) probeRepoAccess(ctx context.Context, repos []store.RepoConfig)
 	if len(repos) == 0 {
 		return false
 	}
-	identityCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	check := s.github.NewAccessCheck(identityCtx)
-	cancel()
+	accessCheck := sync.OnceValue(func() *gh.AccessCheck {
+		identityCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		return s.github.NewAccessCheck(identityCtx)
+	})
 	var next atomic.Int64
 	var discoveryInvalidated atomic.Bool
 	var wg sync.WaitGroup
@@ -125,8 +127,15 @@ func (s *Service) probeRepoAccess(ctx context.Context, repos []store.RepoConfig)
 					continue
 				}
 				if remaining, reset, ok := s.github.RateLimit(); ok && remaining < 10 && reset.After(now) {
+					if previous.Blocked {
+						previous.CheckedAt = now
+						s.mu.Lock()
+						s.repoAccess[key] = previous
+						s.mu.Unlock()
+					}
 					continue
 				}
+				check := accessCheck()
 				probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 				status := check.Repo(probeCtx, owner, repo, now)
 				cancel()
