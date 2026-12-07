@@ -51,8 +51,8 @@ func ValidateProviders(providers []ProviderConfig) error {
 		if err := provider.Validate(); err != nil {
 			return err
 		}
-		if len(providers) > 1 && provider.Name == "" {
-			return fmt.Errorf("providers[%d].name is required when multiple providers are configured", i)
+		if i > 0 && provider.Name == "" {
+			return fmt.Errorf("providers[%d].name is required for non-default providers", i)
 		}
 		if names[provider.Name] {
 			return fmt.Errorf("duplicate provider name %q", provider.Name)

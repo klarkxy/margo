@@ -104,7 +104,7 @@ func TestConfigValidatesProviderNames(t *testing.T) {
 		{names: []string{"corp/gateway"}, want: "invalid provider name"},
 		{names: []string{"gateway "}, want: "invalid provider name"},
 		{names: []string{"gateway", "gateway"}, want: "duplicate provider name"},
-		{names: []string{"", "gateway"}, want: "name is required"},
+		{names: []string{"", "gateway"}},
 		{names: []string{"gateway", ""}, want: "name is required"},
 		{names: []string{""}},
 	} {
