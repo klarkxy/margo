@@ -91,6 +91,15 @@ func (env Env) readFiles(ctx context.Context, raw json.RawMessage) (string, erro
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer func() {
+				if r := recover(); r != nil {
+					outcomes[i] = batchItemOutcome{err: fmt.Errorf("read_files worker panic: %v", r)}
+				}
+			}()
+			if err := ctx.Err(); err != nil {
+				outcomes[i] = batchItemOutcome{err: err}
+				return
+			}
 			select {
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
@@ -310,6 +319,10 @@ func (env Env) preloadBaseFiles(ctx context.Context, rels []string) map[string]e
 			continue
 		}
 		if size > maxBatchBlobBytes {
+			errs[rel] = fmt.Errorf("read base %s: file size %d exceeds %d-byte limit", rel, size, maxBatchBlobBytes)
+			if size > maxBatchBlobBytes*2 {
+				return errs
+			}
 			if _, err := io.CopyN(io.Discard, br, size+1); err != nil {
 				return errs
 			}

@@ -64,6 +64,11 @@ func parseBatchReadCallArgs(args json.RawMessage) (batchReadCallArgs, bool) {
 	if err := json.Unmarshal(args, &a); err != nil || len(a.Files) == 0 {
 		return batchReadCallArgs{}, false
 	}
+	for _, item := range a.Files {
+		if _, ok := cleanDedupPath(item.Path); !ok {
+			return batchReadCallArgs{}, false
+		}
+	}
 	return a, true
 }
 
@@ -181,6 +186,9 @@ func splitBatchReadSections(content string, count int) ([]string, bool) {
 		pos += idx + len(marker)
 	}
 	sections[count-1] = content[pos:]
+	if count > 1 && strings.Contains(sections[count-1], fmt.Sprintf("\n=== [%d/%d] ===\n", count, count)) {
+		return nil, false
+	}
 	return sections, true
 }
 

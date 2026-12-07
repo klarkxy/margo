@@ -2,6 +2,7 @@ package tools
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"time"
 )
@@ -135,19 +136,26 @@ func loadFlight[T any](
 		mu.Unlock()
 
 		go func(flight *cacheFlight[T], lctx context.Context) {
-			val, err := loader(lctx)
-			mu.Lock()
-			flight.val = val
-			flight.err = err
-			if err == nil && !flight.canceled {
-				entries[key] = val
-			}
-			if inflight[key] == flight {
-				delete(inflight, key)
-			}
-			mu.Unlock()
-			flight.cancel()
-			close(flight.done)
+			var val T
+			var err error
+			defer func() {
+				if r := recover(); r != nil {
+					err = fmt.Errorf("cache loader panic: %v", r)
+				}
+				mu.Lock()
+				flight.val = val
+				flight.err = err
+				if err == nil && !flight.canceled {
+					entries[key] = val
+				}
+				if inflight[key] == flight {
+					delete(inflight, key)
+				}
+				mu.Unlock()
+				flight.cancel()
+				close(flight.done)
+			}()
+			val, err = loader(lctx)
 		}(f, flightCtx)
 	}
 

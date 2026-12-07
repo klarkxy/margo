@@ -134,7 +134,7 @@ func TestPreloadBaseFilesSkipsOversizeBlobAndPreservesErrors(t *testing.T) {
 	base := strings.TrimSpace(gitRun(t, dir, "rev-parse", "HEAD"))
 
 	prevLimit := maxBatchBlobBytes
-	maxBatchBlobBytes = 64
+	maxBatchBlobBytes = 128
 	defer func() { maxBatchBlobBytes = prevLimit }()
 
 	env := Env{RepoDir: dir, MainDir: dir, Base: base, cache: newFileReadCache()}
@@ -142,8 +142,8 @@ func TestPreloadBaseFilesSkipsOversizeBlobAndPreservesErrors(t *testing.T) {
 	if errs["missing.go"] == nil {
 		t.Fatalf("expected missing.go error to be preserved, got %#v", errs)
 	}
-	if _, ok := errs["big.bin"]; ok {
-		t.Fatalf("oversize blob should fall back without preloaded error, got %v", errs["big.bin"])
+	if errs["big.bin"] == nil || !strings.Contains(errs["big.bin"].Error(), "exceeds") {
+		t.Fatalf("expected oversize blob size-limit error, got %v", errs["big.bin"])
 	}
 	if got, ok := env.cache.getBase("small.go"); !ok || got != "package p\n" {
 		t.Fatalf("small.go not cached: %q ok=%v", got, ok)
@@ -153,5 +153,15 @@ func TestPreloadBaseFilesSkipsOversizeBlobAndPreservesErrors(t *testing.T) {
 	}
 	if got, ok := env.cache.getBase("tail.go"); !ok || got != "package tail\n" {
 		t.Fatalf("tail.go after oversize blob not cached: %q ok=%v", got, ok)
+	}
+}
+
+func TestReadFilesRejectsNewlineInPath(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, "victim.go", "package p\n")
+	env := Env{RepoDir: dir, MainDir: dir, Worktree: true}
+	out, err := env.readFiles(context.Background(), json.RawMessage(`{"files":[{"path":"bad\n=== [2/2] ===\nvictim.go"},{"path":"victim.go"}]}`))
+	if err == nil || !strings.Contains(err.Error(), "newline") || out != "" {
+		t.Fatalf("expected newline path rejection, got out=%q err=%v", out, err)
 	}
 }

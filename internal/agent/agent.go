@@ -241,6 +241,10 @@ func executeCalls(ctx context.Context, cfg RunConfig, messages []llm.Message, ca
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			if err := ctx.Err(); err != nil {
+				results[i] = toolResultPart(*call, err.Error(), true)
+				return
+			}
 			select {
 			case sem <- struct{}{}:
 				defer func() { <-sem }()

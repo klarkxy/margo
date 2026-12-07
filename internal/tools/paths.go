@@ -33,6 +33,9 @@ func cleanRel(input string) (string, error) {
 	if strings.ContainsRune(input, 0) {
 		return "", policyErrorf("path contains a NUL byte")
 	}
+	if strings.ContainsAny(input, "\r\n") {
+		return "", policyErrorf("path contains a newline")
+	}
 	slashed := strings.ReplaceAll(input, "\\", "/")
 	if filepath.IsAbs(input) || pathpkg.IsAbs(slashed) || len(slashed) > 1 && slashed[1] == ':' || strings.HasPrefix(slashed, "//") {
 		return "", policyErrorf("path must be relative to the repository")
@@ -166,6 +169,9 @@ func (env Env) cleanPath(input string) (string, string, error) {
 	}
 	if strings.ContainsRune(input, 0) {
 		return "", "", policyErrorf("path contains a NUL byte")
+	}
+	if strings.ContainsAny(input, "\r\n") {
+		return "", "", policyErrorf("path contains a newline")
 	}
 	if rel, ok := env.repoRelative(input); ok {
 		clean, err := env.cleanRel(rel)

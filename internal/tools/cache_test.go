@@ -143,3 +143,20 @@ func TestFileReadCacheCancelsUnderlyingLoaderWhenAllWaitersCancel(t *testing.T) 
 		t.Fatal("canceled flight must not populate cache")
 	}
 }
+
+func TestFileReadCacheRecoversLoaderPanicWithoutHangingWaiters(t *testing.T) {
+	c := newFileReadCache()
+	_, err := c.loadBase(context.Background(), "panic.go", func(context.Context) (string, error) {
+		panic("boom")
+	})
+	if err == nil || !strings.Contains(err.Error(), "panic: boom") {
+		t.Fatalf("expected recovered panic error, got %v", err)
+	}
+	// Subsequent load for the same key must succeed cleanly after inflight cleanup.
+	got, err := c.loadBase(context.Background(), "panic.go", func(context.Context) (string, error) {
+		return "recovered\n", nil
+	})
+	if err != nil || got != "recovered\n" {
+		t.Fatalf("expected retry after panic to succeed, got %q err=%v", got, err)
+	}
+}
