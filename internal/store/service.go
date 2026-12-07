@@ -736,7 +736,8 @@ func (db *DB) MarkPRDraftsStale(owner, repo string, number int) error {
 			_ = tx.Rollback()
 		}
 	}()
-	rows, err := tx.Query(`SELECT id, data FROM drafts WHERE owner = ? AND repo = ? AND number = ? AND status = ?`, owner, repo, number, DraftOpen)
+	rows, err := tx.Query(`SELECT id, data FROM drafts WHERE owner = ? AND repo = ? AND number = ? AND status = ?
+		AND json_extract(data, '$.publish_intent.id') IS NULL`, owner, repo, number, DraftOpen)
 	if err != nil {
 		return err
 	}

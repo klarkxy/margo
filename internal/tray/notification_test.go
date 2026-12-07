@@ -15,14 +15,16 @@ import (
 
 type notificationClient struct {
 	*fakeClient
-	draft store.Draft
-	job   store.Job
-	err   error
+	draft        store.Draft
+	job          store.Job
+	err          error
+	previewCalls [][]string
 }
 
 func (c *notificationClient) DraftPreview(_ context.Context, id string, drop []string) (store.Draft, string, error) {
 	if id == c.draft.ID {
 		c.previewDrops = append([]string(nil), drop...)
+		c.previewCalls = append(c.previewCalls, slices.Clone(drop))
 		return c.draft, "exact draft preview", nil
 	}
 	return store.Draft{}, "", c.err
@@ -219,6 +221,52 @@ func TestNotificationPreviewUsesLocalSkipsOnlyBeforePosting(t *testing.T) {
 			}
 			if !slices.Equal(f.previewDrops, tc.drops) {
 				t.Errorf("preview requested drops %v, want %v", f.previewDrops, tc.drops)
+			}
+		})
+	}
+}
+
+func TestNotificationDraftUsesSavedExclusions(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		intent     *store.PublishIntent
+		posted     *store.PostRecord
+		retryDrops []string
+		localDrops []string
+		wantCalls  int
+		wantSkip   bool
+	}{
+		{name: "pending intent", intent: &store.PublishIntent{Dropped: []string{"b"}}, localDrops: []string{"s"}, wantCalls: 1, wantSkip: true},
+		{name: "intent takes precedence over receipt", intent: &store.PublishIntent{Dropped: []string{"b"}}, posted: &store.PostRecord{}, wantCalls: 1, wantSkip: true},
+		{name: "saved retry defaults", retryDrops: []string{"b"}, wantCalls: 1, wantSkip: true},
+		{name: "local keep overrides retry defaults", retryDrops: []string{"b"}, localDrops: []string{}, wantCalls: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := draft("notified")
+			d.Findings = []finding.Finding{{ID: "b", Kind: finding.KindBug, Title: "Review finding"}}
+			d.PublishIntent, d.Posted, d.RetryDrops = tc.intent, tc.posted, tc.retryDrops
+			f := &notificationClient{fakeClient: &fakeClient{}, draft: d}
+			m := NewModel(f)
+			if tc.localDrops != nil {
+				m.SetDropped(d.ID, "b", false)
+				for _, id := range tc.localDrops {
+					m.SetDropped(d.ID, id, true)
+				}
+			}
+			target := openTestNotification(t, m, EventDraftReady{Repo: "o/r", Number: 7, DraftID: d.ID})
+			if target.draft == nil {
+				t.Fatalf("open notification did not load draft: %+v", target)
+			}
+			if len(f.previewCalls) != tc.wantCalls || f.previewCalls[0] != nil {
+				t.Errorf("preview calls = %#v; want %d starting with no override", f.previewCalls, tc.wantCalls)
+			} else if tc.wantCalls == 2 && (f.previewCalls[1] == nil || len(f.previewCalls[1]) != 0) {
+				t.Errorf("preview override = %#v; want a non-nil empty slice", f.previewCalls[1])
+			}
+			tt := ui.NewTester(func(c *ui.Context) {
+				m.notificationObject(c, target)
+			}, 1180, 760)
+			if _, skipped := tt.Find(m.Text("skippedBtn")); skipped != tc.wantSkip {
+				t.Errorf("skipped badge shown = %v; want %v", skipped, tc.wantSkip)
 			}
 		})
 	}
