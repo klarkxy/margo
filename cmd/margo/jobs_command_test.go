@@ -52,6 +52,40 @@ func TestJobsShowsPublicationSeparatelyFromReview(t *testing.T) {
 	}
 }
 
+func TestJobsShowsStageChange(t *testing.T) {
+	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
+	db, err := store.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	id, err := db.EnqueueJob(store.JobKindQueued, "o/r", 1, "abc", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stage := "directions 1/2"
+	if err := db.UpdateJob(id, store.JobUpdate{Stage: &stage}); err != nil {
+		t.Fatal(err)
+	}
+	job, err := db.GetJob(id)
+	if err != nil || job.StageChangedAt == nil {
+		t.Fatalf("job stage change = %v, err = %v", job.StageChangedAt, err)
+	}
+	for _, tc := range []struct {
+		args  []string
+		label string
+	}{
+		{nil, "STAGE CHANGED"},
+		{[]string{strconv.FormatInt(id, 10)}, "Stage changed:"},
+	} {
+		var code int
+		out := captureStdout(t, func() { code = runJobs(tc.args) })
+		if code != 0 || !strings.Contains(out, tc.label) || !strings.Contains(out, stage) || !strings.Contains(out, job.StageChangedAt.Local().Format("2006-01-02 15:04:05")) {
+			t.Errorf("jobs %v exited %d: %q", tc.args, code, out)
+		}
+	}
+}
+
 func TestJobsJSONContracts(t *testing.T) {
 	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
 	db, err := store.Open()

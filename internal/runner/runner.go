@@ -107,6 +107,9 @@ func ReviewPR(ctx context.Context, d Deps, req PRRequest) (PRResult, error) {
 	if d.DB == nil {
 		return out, fmt.Errorf("runner DB is nil")
 	}
+	if d.Tracker != nil {
+		d.Tracker.Stage("prepare")
+	}
 	stderr := writerOrDiscard(d.Stderr)
 	repoDir, remote, err := resolveRepoAndRemote(ctx, d.Config, req.Owner, req.Repo)
 	if err != nil {
@@ -168,10 +171,6 @@ func ReviewPR(ctx context.Context, d Deps, req PRRequest) (PRResult, error) {
 	out.ModelSource = settings.ModelSource
 	plan := ResolvePlan(d.Config.Plan, req.Plan)
 	prRef := &source.PRRef{Owner: req.Owner, Repo: req.Repo, Number: req.Number, Title: pr.Title, Body: pr.Body, Author: pr.Author}
-	if d.Tracker != nil {
-		d.Tracker.Stage("prepare")
-	}
-
 	// Overlap GitHub metadata fetches (pull comments and linked issues) with
 	// local git fetch/worktree preparation.
 	metaCtx, cancelMeta := context.WithCancel(ctx)
