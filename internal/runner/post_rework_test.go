@@ -43,6 +43,26 @@ func TestValidatePRRequest(t *testing.T) {
 	}
 }
 
+func TestValidatePRRequestSavedModel(t *testing.T) {
+	req := PRRequest{Owner: "o", Repo: "r"}
+	cfg := store.Config{Model: "typo/global"}
+	if err := ValidatePRRequest(cfg, req); !errors.Is(err, ErrUsage) {
+		t.Fatalf("invalid global model: %v", err)
+	}
+	cfg.People = []store.PersonConfig{{Login: "alice", Model: "magpie/model"}}
+	if err := ValidatePRRequest(cfg, req); err != nil {
+		t.Fatalf("global model may be overridden after fetching the author: %v", err)
+	}
+	cfg.Repos = []store.RepoConfig{{Name: "o/r", Model: "typo/repo"}}
+	if err := ValidatePRRequest(cfg, req); !errors.Is(err, ErrUsage) {
+		t.Fatalf("invalid repo model: %v", err)
+	}
+	req.Model = "magpie/model"
+	if err := ValidatePRRequest(cfg, req); err != nil {
+		t.Fatalf("valid flag overrides repo model: %v", err)
+	}
+}
+
 func withMarkPostedHooks(t *testing.T, hook func(db *store.DB, id string, record store.PostRecord) error) {
 	t.Helper()
 	oldHook := markDraftPosted

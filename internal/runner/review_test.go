@@ -143,6 +143,12 @@ func TestReviewPRReturnsPartialResultOnReviewError(t *testing.T) {
 	if result.Model != "fake" || result.ModelSource != "config" {
 		t.Fatalf("partial model fields %#v", result)
 	}
+
+	cfg.People = []store.PersonConfig{{Login: "alice", Model: "typo/model"}}
+	_, err = ReviewPR(context.Background(), Deps{Config: cfg, DB: db, GitHub: &gh.Client{BaseURL: ts.URL, HTTP: ts.Client()}}, PRRequest{Owner: "o", Repo: "r", Number: 7})
+	if !errors.Is(err, ErrUsage) || !strings.Contains(err.Error(), "unknown model provider") {
+		t.Fatalf("invalid author model: %v", err)
+	}
 }
 
 func TestReviewPRUsesPostedBaselineAndThreadReplies(t *testing.T) {

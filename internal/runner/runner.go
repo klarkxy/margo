@@ -98,10 +98,29 @@ func ValidatePRRequest(cfg store.Config, req PRRequest) error {
 	if err := validatePlanAndTimeout(cfg, req.Plan, req.Timeout); err != nil {
 		return err
 	}
-	if req.Model != "" {
-		if err := llm.ValidateModelSelection(cfg, req.Model); err != nil {
-			return usageErrorf("%v", err)
+	model := req.Model
+	if model == "" {
+		if repo := FindRepoEntryByName(cfg, req.Owner, req.Repo); repo != nil {
+			model = repo.Model
 		}
+	}
+	if model == "" {
+		for _, person := range cfg.People {
+			if person.Model != "" {
+				return nil
+			}
+		}
+		model = cfg.Model
+	}
+	if model != "" {
+		return validatePRModel(cfg, model)
+	}
+	return nil
+}
+
+func validatePRModel(cfg store.Config, model string) error {
+	if err := llm.ValidateModelSelection(cfg, model); err != nil {
+		return usageErrorf("%v", err)
 	}
 	return nil
 }
@@ -144,6 +163,15 @@ func ReviewPR(ctx context.Context, d Deps, req PRRequest) (PRResult, error) {
 	if pr.State != "open" {
 		return out, refusedErrorf("PR %s/%s#%d is %s; only open PRs can be reviewed", req.Owner, req.Repo, req.Number, pr.State)
 	}
+	repoEntry := FindRepoEntryByName(d.Config, req.Owner, req.Repo)
+	person := store.FindPerson(d.Config, pr.Author)
+	settings, err := store.ResolveRun(d.Config, repoEntry, person, store.RunFlags{Model: req.Model, Effort: req.Effort, Timeout: req.Timeout})
+	if err != nil {
+		return out, fmt.Errorf("%w: %v", ErrUsage, err)
+	}
+	if err := validatePRModel(d.Config, settings.Model); err != nil {
+		return out, err
+	}
 	repoKey := strings.ToLower(req.Owner + "/" + req.Repo)
 	rows, err := d.DB.PRFindings(repoKey, req.Number)
 	if err != nil {
@@ -165,12 +193,6 @@ func ReviewPR(ctx context.Context, d Deps, req PRRequest) (PRResult, error) {
 	baseline, baselineOK, err = d.DB.LatestPostedDraft(req.Owner, req.Repo, req.Number)
 	if err != nil {
 		return out, err
-	}
-	repoEntry := FindRepoEntryByName(d.Config, req.Owner, req.Repo)
-	person := store.FindPerson(d.Config, pr.Author)
-	settings, err := store.ResolveRun(d.Config, repoEntry, person, store.RunFlags{Model: req.Model, Effort: req.Effort, Timeout: req.Timeout})
-	if err != nil {
-		return out, fmt.Errorf("%w: %v", ErrUsage, err)
 	}
 	out.Model = settings.Model
 	out.Effort = settings.Effort
