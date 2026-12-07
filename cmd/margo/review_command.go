@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"syscall"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
+	"github.com/klarkxy/margo/internal/gitx"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/runner"
@@ -50,9 +52,9 @@ func printFailures(result review.Result) {
 	}
 }
 
-func printVerboseReview(result review.Result) {
-	fmt.Printf("log artifacts: %s\n", result.LogDir)
-	fmt.Printf("usage: input=%d cache_read=%d cache_write=%d output=%d reasoning=%d cache_hit_rate=%.1f%% duration=%s\n",
+func printVerboseReview(w io.Writer, result review.Result) {
+	fmt.Fprintf(w, "log artifacts: %s\n", result.LogDir)
+	fmt.Fprintf(w, "usage: input=%d cache_read=%d cache_write=%d output=%d reasoning=%d cache_hit_rate=%.1f%% duration=%s\n",
 		result.Usage.UncachedInput, result.Usage.CacheRead, result.Usage.CacheWrite, result.Usage.Output, result.Usage.Reasoning, result.Usage.CacheHitRate()*100, result.Duration.Round(time.Millisecond))
 }
 
@@ -69,6 +71,10 @@ func runReview(args []string) int {
 	planFlag := fs.String("plan", "", "planning mode: survey or groups")
 	timeoutFlag := fs.String("timeout", "", "whole review timeout")
 	if err := fs.Parse(args); err != nil {
+		return flagExitCode(err)
+	}
+	if fs.NArg() != 0 {
+		fmt.Fprintf(os.Stderr, "unexpected argument %q\n", fs.Arg(0))
 		return 2
 	}
 	if *asJSON && *asMarkdown {
@@ -80,6 +86,7 @@ func runReview(args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
+	gitx.SetGitHubUser(cfg.GitHub.User)
 	logSettings, err := store.ResolveLogs(cfg)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -119,8 +126,12 @@ func runReview(args []string) int {
 		return 1
 	}
 	meta := sink.Metadata{Model: reviewOpts.Model, Effort: reviewOpts.Effort, Usage: result.Usage, Excluded: result.Excluded, IncompleteDirections: result.IncompleteDirections, LogDir: result.LogDir, LiveInput: input.Mode == source.ModeWorktree}
+	return printLocalReview(result, meta, *asJSON, *asMarkdown, *verbose)
+}
+
+func printLocalReview(result review.Result, meta sink.Metadata, asJSON, asMarkdown, verbose bool) int {
 	switch {
-	case *asJSON:
+	case asJSON:
 		payload := struct {
 			Findings []finding.Finding `json:"findings"`
 			Metadata sink.Metadata     `json:"metadata"`
@@ -131,18 +142,22 @@ func runReview(args []string) int {
 			return 1
 		}
 		fmt.Println(string(data))
-	case *asMarkdown:
+	case asMarkdown:
 		fmt.Print(sink.Markdown(result.Findings, meta))
 	default:
 		if meta.LiveInput {
 			fmt.Println(source.LiveInputNotice)
 		}
-		fmt.Print(sink.Terminal(result.Findings, *verbose, result.IncompleteDirections...))
+		fmt.Print(sink.Terminal(result.Findings, verbose, result.IncompleteDirections...))
 		printExcluded(result.Excluded)
 	}
 	printFailures(result)
-	if *verbose {
-		printVerboseReview(result)
+	if verbose {
+		out := os.Stdout
+		if asJSON || asMarkdown {
+			out = os.Stderr
+		}
+		printVerboseReview(out, result)
 	}
 	return 0
 }

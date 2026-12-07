@@ -16,6 +16,7 @@ import (
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/gitx"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/sink"
@@ -79,7 +80,7 @@ func runPR(args []string) int {
 	queue := fs.Bool("queue", false, "queue review in margo serve")
 	full := fs.Bool("full", false, "force a full review")
 	if err := fs.Parse(interspersedFlagArgs(args, map[string]bool{"model": true, "effort": true, "plan": true, "timeout": true})); err != nil {
-		return 2
+		return flagExitCode(err)
 	}
 	if fs.NArg() != 1 {
 		fmt.Fprintln(os.Stderr, "usage: margo pr <owner/repo#N | PR URL> [--json] [--model ID] [--effort LEVEL] [--plan survey|groups] [--timeout DURATION] [--full] [--queue] [-v]")
@@ -136,6 +137,7 @@ func runPR(args []string) int {
 		}
 		return 0
 	}
+	gitx.SetGitHubUser(cfg.GitHub.User)
 	db, err := store.Open()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -228,7 +230,7 @@ func runPR(args []string) int {
 	printIncompleteDirections(result.Review.IncompleteDirections)
 	printFailures(result.Review)
 	if *verbose {
-		printVerboseReview(result.Review)
+		printVerboseReview(os.Stdout, result.Review)
 	}
 	return 0
 }

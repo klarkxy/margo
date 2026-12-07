@@ -85,13 +85,18 @@ margo post <draft-id> --yes --json
 # 启动后台服务或将 PR 审查入队
 margo serve
 margo pr owner/repo#123 --queue
+margo jobs wait <job-id> --timeout 10m
 ```
 
 预览 JSON 包含 `owner`、`repo`、`number`、`head_sha`、`body` 和 `comments`。预览已发布的草稿时，使用发布时记录的剔除项。预览不会检查 PR 的当前头提交；发布时仍会检查，并需要确认或传入 `--yes`。
 
+`jobs wait` 会在任务完成并生成草稿后显示草稿 ID 和查看命令。轮询默认最多等待 45 分钟；超时（退出码 `4`）或按 Ctrl-C（退出码 `3`）只会停止等待，不会取消任务。`--json` 输出任务数据，并在有草稿时包含 `draft_id` 和 `next_step`。`jobs retry` 和 `jobs discard` 也支持 `--json`，成功时返回 `id` 和 `status`。成功解析 `--json` 后，任务命令会向标准输出写入 JSON 格式的错误；参数语法错误提示和帮助仍写入标准错误。
+
+托盘的 **暂停轮询** 只会停止自动发现新的 PR 审查任务。服务仍会运行、处理已有队列（包括已入队的自动发现任务），并继续接收手动入队的任务。
+
 任一先前已发布的 `critical`/`high` 发现仍处于 `open`（或 `unclear`）状态时，即使 PR 的头提交未变，也不会判定为通过：`open` 对应 `changes-requested`；若没有其他要求修改的发现，`unclear` 对应 `needs-decision`。
 
-退出码：`0` 成功，`1` 运行失败（含启动时 `config.json` 无法读取、解析失败或配置无效），`2` 参数错误或配置校验失败（如缺少模型或时长非法），`3` 被拒绝或已取消。
+退出码：`0` 成功，`1` 运行失败（含启动时 `config.json` 无法读取、解析失败或配置无效），`2` 参数错误或配置校验失败（如缺少模型或时长非法），`3` 被拒绝或已取消，`4` 等待任务超时。
 
 ## 配置
 

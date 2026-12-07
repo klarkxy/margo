@@ -85,13 +85,18 @@ margo post <draft-id> --yes --json
 # Run background polling/queue service, or enqueue a PR
 margo serve
 margo pr owner/repo#123 --queue
+margo jobs wait <job-id> --timeout 10m
 ```
 
 Preview JSON includes `owner`, `repo`, `number`, `head_sha`, `body`, and `comments`. Previewing an already published draft uses its recorded drops. The preview does not check the current PR head; posting still checks it and requires confirmation or `--yes`.
 
+`jobs wait` prints the draft ID and a command to view it when a completed job has a draft. Its polling timeout defaults to 45 minutes; a timeout (exit `4`) or Ctrl-C (exit `3`) stops waiting without canceling the job. Use `--json` to get the job with `draft_id` and `next_step` when available. `jobs retry` and `jobs discard` also accept `--json` and return `id` and `status` on success. Jobs commands with a parsed `--json` flag report errors as JSON on stdout; flag syntax diagnostics and help go to stderr.
+
+The tray's **Pause polling** control stops automatic discovery of new PR work. The service stays running and continues processing queued jobs, including already-queued discoveries, as well as accepting manual jobs.
+
 Any previously published `critical`/`high` finding still `open` (or `unclear`) blocks approval, even when the PR head is unchanged: `open` yields `changes-requested`, while `unclear` yields `needs-decision` unless another finding already requires changes.
 
-Exit codes: `0` success, `1` runtime failure (including unreadable, unparseable, or invalid `config.json` at startup), `2` invalid arguments or config validation errors (e.g. missing model or invalid duration), `3` refused or canceled.
+Exit codes: `0` success, `1` runtime failure (including unreadable, unparseable, or invalid `config.json` at startup), `2` invalid arguments or config validation errors (e.g. missing model or invalid duration), `3` refused or canceled, `4` job wait timed out.
 
 ## Configuration
 

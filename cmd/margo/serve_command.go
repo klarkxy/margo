@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -13,11 +14,18 @@ import (
 )
 
 func runServe(args []string) int {
-	if len(args) == 1 && args[0] == "status" {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	fs.Usage = func() {
+		fmt.Fprintln(fs.Output(), "Usage: margo serve [status]\n\nPausing discovery in the tray stops polling for new PR work. It does not stop the service or prevent it from processing queued jobs.")
+	}
+	if err := fs.Parse(interspersedFlagArgs(args, nil)); err != nil {
+		return flagExitCode(err)
+	}
+	if fs.NArg() == 1 && fs.Arg(0) == "status" {
 		return runServeStatus(context.Background(), os.Stdout, os.Stderr)
 	}
-	if len(args) != 0 {
-		fmt.Fprintln(os.Stderr, "usage: margo serve [status]")
+	if fs.NArg() != 0 {
+		fs.Usage()
 		return 2
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

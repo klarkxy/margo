@@ -44,7 +44,7 @@ func runPostIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	yes := fs.Bool("yes", false, "post without interactive confirmation")
 	asJSON := fs.Bool("json", false, "write JSON")
 	if err := fs.Parse(interspersedFlagArgs(args, map[string]bool{"drop": true})); err != nil {
-		return 2
+		return flagExitCode(err)
 	}
 	if fs.NArg() != 1 {
 		fmt.Fprintln(stderr, "usage: margo post <draft ID> [--drop finding-id[,finding-id...]] [--yes] [--json]")

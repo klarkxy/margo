@@ -3,11 +3,11 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"os"
 	"strings"
 
-	"github.com/klarkxy/margo/internal/gitx"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/store"
@@ -18,9 +18,6 @@ func main() {
 }
 
 func run(args []string) int {
-	if cfg, err := store.LoadConfig(); err == nil {
-		gitx.SetGitHubUser(cfg.GitHub.User)
-	}
 	if len(args) == 0 {
 		return runReview(args)
 	}
@@ -44,6 +41,10 @@ func run(args []string) int {
 	case "doctor":
 		return runDoctor(args[1:])
 	case "help", "--help", "-h":
+		if len(args) != 1 {
+			fmt.Fprintf(os.Stderr, "unexpected argument %q\n", args[1])
+			return 2
+		}
 		usage()
 		return 0
 	default:
@@ -65,9 +66,9 @@ func usage() {
   margo post <draft ID> [--drop finding-id[,finding-id...]] [--yes] [--json]
   margo discard <draft ID>
   margo jobs [job ID] [--json]
-  margo jobs wait <job ID> [--json]
-  margo jobs retry <job ID>
-  margo jobs discard <job ID>
+  margo jobs wait <job ID> [--json] [--timeout DURATION]
+  margo jobs retry <job ID> [--json]
+  margo jobs discard <job ID> [--json]
   margo serve
   margo serve status
   margo models [--set ID] [--repo owner/repo|path]
@@ -96,6 +97,7 @@ func interspersedFlagArgs(args []string, valueFlags map[string]bool) []string {
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if arg == "--" {
+			flags = append(flags, "--")
 			positional = append(positional, args[i+1:]...)
 			break
 		}
@@ -107,7 +109,10 @@ func interspersedFlagArgs(args []string, valueFlags map[string]bool) []string {
 				name = name[:eq]
 				hasInlineValue = true
 			}
-			if !hasInlineValue && valueFlags[name] && i+1 < len(args) {
+			if !hasInlineValue && valueFlags[name] {
+				if i+1 == len(args) {
+					return flags
+				}
 				i++
 				flags = append(flags, args[i])
 			}
@@ -118,15 +123,31 @@ func interspersedFlagArgs(args []string, valueFlags map[string]bool) []string {
 	return append(flags, positional...)
 }
 
+func flagExitCode(err error) int {
+	if errors.Is(err, flag.ErrHelp) {
+		return 0
+	}
+	return 2
+}
+
 func runDoctor(args []string) int {
+	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	fs.Usage = func() { fmt.Fprintln(fs.Output(), "Usage: margo doctor [model]") }
+	if err := fs.Parse(interspersedFlagArgs(args, nil)); err != nil {
+		return flagExitCode(err)
+	}
+	if fs.NArg() > 1 {
+		fs.Usage()
+		return 2
+	}
 	cfg, err := store.LoadConfig()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
 	model := cfg.Model
-	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
-		model = args[0]
+	if fs.NArg() == 1 {
+		model = fs.Arg(0)
 	}
 	if model == "" {
 		fmt.Fprintln(os.Stderr, "no model configured; pass a model or run margo models")

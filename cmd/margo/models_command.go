@@ -108,6 +108,10 @@ func runModels(args []string) int {
 	setFlag := fs.String("set", "", "model id to save without prompting")
 	repoFlag := fs.String("repo", "", "owner/repo or repository path to configure")
 	if err := fs.Parse(args); err != nil {
+		return flagExitCode(err)
+	}
+	if fs.NArg() != 0 {
+		fmt.Fprintf(os.Stderr, "unexpected argument %q\n", fs.Arg(0))
 		return 2
 	}
 	cfg, revision, err := store.LoadConfigRevision()
