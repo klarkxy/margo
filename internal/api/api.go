@@ -286,11 +286,21 @@ func cloneMetrics(m Metrics) Metrics {
 type ConfigFile struct {
 	Load func() (store.Config, string, error)
 	Save func(store.Config, string) (string, error)
+	// Raw returns the on-disk config bytes for unknown-key checks; nil skips them.
+	Raw func() ([]byte, error)
+}
+
+func readConfigFile() ([]byte, error) {
+	path, err := store.ConfigPath()
+	if err != nil {
+		return nil, err
+	}
+	return os.ReadFile(path)
 }
 
 func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error), configFile *ConfigFile) *Handler {
 	if configFile == nil {
-		configFile = &ConfigFile{Load: store.LoadConfigRevision, Save: store.SaveConfigAtRevision}
+		configFile = &ConfigFile{Load: store.LoadConfigRevision, Save: store.SaveConfigAtRevision, Raw: readConfigFile}
 	}
 	h := &Handler{mux: http.NewServeMux()}
 	h.mux.HandleFunc("GET /api/status", func(w http.ResponseWriter, r *http.Request) {
@@ -549,8 +559,8 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 			return
 		}
 		var unknown []store.UnknownKey
-		if path, perr := store.ConfigPath(); perr == nil {
-			if data, rerr := os.ReadFile(path); rerr == nil {
+		if configFile.Raw != nil {
+			if data, rerr := configFile.Raw(); rerr == nil {
 				if keys, kerr := store.UnknownConfigKeys(data); kerr == nil {
 					unknown = keys
 				}

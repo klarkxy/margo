@@ -84,6 +84,17 @@ func (f *apiFixture) request(t *testing.T, method, path, token, host, body strin
 }
 
 func TestConfigEffectiveEndpoint(t *testing.T) {
+	store.IsolateUserDirsForTest(t)
+	path, err := store.ConfigPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(`{"model":"m","modle":"x"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	f := newAPIFixture(t)
 	w := f.request(t, "GET", "/api/config/effective", "Bearer "+f.token, f.addr, "")
 	if w.Code != 200 {
@@ -106,8 +117,8 @@ func TestConfigEffectiveEndpoint(t *testing.T) {
 	if byKey["watch.max_jobs"].Value != "3" || byKey["watch.max_jobs"].Source != "default" {
 		t.Errorf("max_jobs %#v", byKey["watch.max_jobs"])
 	}
-	if got.UnknownKeys == nil {
-		t.Error("unknown_keys should be an array, not null")
+	if len(got.UnknownKeys) != 1 || got.UnknownKeys[0].Path != "modle" || got.UnknownKeys[0].Suggestion != "model" {
+		t.Errorf("unknown_keys %#v, want modle -> model", got.UnknownKeys)
 	}
 }
 
