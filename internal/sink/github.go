@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"path"
 	"sort"
 	"strings"
 
@@ -208,7 +209,11 @@ func githubEvidenceLocation(ev finding.Ref, blobBase string) string {
 	if blobBase == "" || ev.Path == "" {
 		return label
 	}
-	segments := strings.Split(ev.Path, "/")
+	cleanPath := path.Clean(strings.TrimLeft(strings.ReplaceAll(ev.Path, `\`, "/"), "/"))
+	if cleanPath == "." || cleanPath == ".." || strings.HasPrefix(cleanPath, "../") {
+		return label
+	}
+	segments := strings.Split(cleanPath, "/")
 	for i, segment := range segments {
 		segments[i] = url.PathEscape(segment)
 	}

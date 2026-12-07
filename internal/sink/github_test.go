@@ -230,6 +230,37 @@ func TestGitHubReviewEvidenceLocation(t *testing.T) {
 	}
 }
 
+func TestGitHubEvidenceLocationNormalizesPath(t *testing.T) {
+	const blobBase = "https://github.com/owner/repo/blob/abcdef1234567890/"
+	tests := []struct {
+		name     string
+		path     string
+		wantPath string
+	}{
+		{name: "leading slash", path: "/src/file.go", wantPath: "src/file.go"},
+		{name: "doubled slash", path: "src//file.go", wantPath: "src/file.go"},
+		{name: "backslash", path: `\src\file.go`, wantPath: "src/file.go"},
+		{name: "parent inside repo", path: "src/tmp/../file.go", wantPath: "src/file.go"},
+		{name: "only slashes", path: "///"},
+		{name: "current directory", path: "."},
+		{name: "parent directory", path: "src/../.."},
+		{name: "outside repo", path: "../../../../other/repo"},
+		{name: "outside repo with backslashes", path: `\..\other\repo`},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			want := "`" + tc.path + ":20`"
+			if tc.wantPath != "" {
+				want = "[" + want + "](" + blobBase + tc.wantPath + "#L20)"
+			}
+			got := githubEvidenceLocation(finding.Ref{Path: tc.path, StartLine: 20, EndLine: 20}, blobBase)
+			if got != want {
+				t.Errorf("evidence location = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
 func TestDraftPreviewContainsExactBodyCommentsAndSkipped(t *testing.T) {
 	d := githubDraft("zh")
 	drop := map[string]bool{"fdropped": true}
