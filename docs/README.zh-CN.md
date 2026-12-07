@@ -19,21 +19,90 @@ Margo 是一个本地优先的 git diff 与 GitHub PR 代码审查 agent。它�
 
 ## 安装
 
-需要 `PATH` 中已安装 `git` 以及 Go（`go.mod` 锁定 `toolchain go1.27.4`）：
+目前没有预编译二进制，需要用 Go 从源码安装。前提条件：
+
+- `PATH` 中已安装 `git`。
+- Go 1.27.3 或更高版本。Go 1.21 及以上会自动下载匹配的工具链（设置了 `GOTOOLCHAIN=local` 时除外）。
+- 一个支持 `openai-chat`、`openai-responses` 或 `anthropic` 协议的 provider 的 API 密钥。
+
+不需要 C 编译器。
+
+### 1. 安装 CLI
+
+固定到一个已知提交，保证每台机器构建同一份代码。下面的提交是经过测试的 `master` 版本；升级时换成 `master` 上更新的提交即可（`@latest` 安装 `master` 的最新提交）：
 
 ```sh
-go install github.com/klarkxy/margo/cmd/margo@latest
+go install github.com/klarkxy/margo/cmd/margo@e08ea908680dafe6fe9f9d5d22366780e2d8e2c0
 ```
 
-构建可选原生桌面托盘：
+### 2. 将 Go 的 bin 目录加入 `PATH`
+
+设置了 `GOBIN` 时，`go install` 写入 `$(go env GOBIN)`；否则写入 `$(go env GOPATH)/bin`（默认 `~/go/bin`，Windows 为 `%USERPROFILE%\go\bin`）。把该目录加入 `PATH`，例如写入 `~/.bashrc` 或 `~/.zshrc`：
 
 ```sh
-# Windows GUI 可执行文件
-go build -ldflags -H=windowsgui -o margo-tray.exe ./cmd/margo-tray
-
-# 其他桌面平台
-go build ./cmd/margo-tray
+export PATH="$(go env GOPATH)/bin:$PATH"   # 若设置了 GOBIN，则改用 $(go env GOBIN)
+margo --help
 ```
+
+### 3. 配置 provider 与模型
+
+在 Margo 配置目录（`os.UserConfigDir()/margo`）中创建 `config.json`：
+
+| 系统 | 配置文件 |
+| --- | --- |
+| Linux | `~/.config/margo/config.json`（或 `$XDG_CONFIG_HOME/margo/config.json`） |
+| macOS | `~/Library/Application Support/margo/config.json` |
+| Windows | `%AppData%\margo\config.json` |
+
+写明 provider 名称、协议、HTTPS 基础地址，以及保存密钥的环境变量名。`model` 写成 `<provider 名称>/<模型 id>`：
+
+```json
+{
+  "model": "deepseek/deepseek-flash",
+  "providers": [
+    {
+      "name": "deepseek",
+      "protocol": "openai-chat",
+      "base_url": "https://api.deepseek.com/v1",
+      "api_key_env": "DEEPSEEK_API_KEY"
+    }
+  ]
+}
+```
+
+Margo 不会保存密钥。在运行 Margo 的 shell 中导出密钥，然后检查模型能否流式响应：
+
+```sh
+export DEEPSEEK_API_KEY=...
+margo doctor
+```
+
+`margo models` 只列出 `/v1/models` 响应中标记为支持工具调用的模型（例如本地 `magpie` 网关）；其他 provider 会显示 `no tool-capable models found`，此时请在 `config.json` 中写入 `model` 或传入 `--model`。全部设置见[配置](#配置)。
+
+### 4. 运行第一次本地审查
+
+在有未提交改动的 git 仓库中运行 `margo`：
+
+```sh
+cd /path/to/your/repo
+margo
+```
+
+它会先输出所用模型，再输出审查发现或 `No findings.`。本地审查不需要 GitHub 凭据；`margo pr`、`margo post` 和 `margo serve` 需要（见[配置](#配置)中的 **GitHub 认证**）。
+
+### 可选：桌面托盘
+
+`margo-tray` 是独立程序，会启动并连接自己的后台服务。请从与 CLI 相同的提交安装：
+
+```sh
+# Windows（无控制台窗口的 GUI 程序）
+go install -ldflags=-H=windowsgui github.com/klarkxy/margo/cmd/margo-tray@e08ea908680dafe6fe9f9d5d22366780e2d8e2c0
+
+# macOS 和 Linux
+go install github.com/klarkxy/margo/cmd/margo-tray@e08ea908680dafe6fe9f9d5d22366780e2d8e2c0
+```
+
+在源码 checkout 中，`go build ./cmd/margo-tray`（Windows：`go build -ldflags -H=windowsgui -o margo-tray.exe ./cmd/margo-tray`）构建的是同一个程序。运行 `margo-tray` 启动。Linux 需要 GTK 3（Debian/Ubuntu 上为 `libgtk-3-0`）和图形会话；托盘图标还需要 `libayatana-appindicator3-1`，缺少时只显示窗口。
 
 ### 升级与回退
 
