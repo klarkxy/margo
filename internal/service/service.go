@@ -227,7 +227,9 @@ func (s *Service) Run(ctx context.Context) error {
 	s.health.Readiness = readiness
 	s.mu.Unlock()
 	if err == nil && ctx.Err() == nil {
-		if pollErr := s.pollOnceWithSettings(ctx, cfg, settings); pollErr != nil {
+		if s.db.Paused() {
+			s.CheckRepoAccess(ctx, cfg)
+		} else if pollErr := s.pollOnceWithSettings(ctx, cfg, settings); pollErr != nil {
 			s.logOnce("poll", pollErr)
 		}
 		s.endPoll()
@@ -576,14 +578,14 @@ func (s *Service) PollOnce(ctx context.Context) error {
 }
 
 func (s *Service) pollOnceWithSettings(ctx context.Context, cfg store.Config, settings store.WatchSettings) error {
-	var outcome pollOutcome
-	s.refreshDiscoveredRepos(ctx, cfg, &outcome)
-	repos := s.effectiveWatchRepos(cfg)
-	s.checkRepoAccess(ctx, cfg, repos)
 	if s.db.Paused() {
 		return nil
 	}
+	var outcome pollOutcome
 	defer func() { s.recordPoll(ctx, outcome) }()
+	s.refreshDiscoveredRepos(ctx, cfg, &outcome)
+	repos := s.effectiveWatchRepos(cfg)
+	s.checkRepoAccess(ctx, cfg, repos)
 	me, err := s.currentUser(ctx)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
