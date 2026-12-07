@@ -330,6 +330,9 @@ func ReviewPR(ctx context.Context, d Deps, req PRRequest) (PRResult, error) {
 	if baselineOK && input.FullReason != "" {
 		fmt.Fprintf(stderr, "full review: %s\n", input.FullReason)
 	}
+	if baselineOK && input.IncrementalReason != "" && input.Anchor != nil {
+		fmt.Fprintf(stderr, "incremental review (%s): %d of %d files changed since the last published review\n", input.IncrementalReason, len(input.Diff.Reviewed()), len(input.Anchor.Reviewed()))
+	}
 	var progress func(string)
 	if d.Tracker != nil {
 		progress = d.Tracker.Stage
