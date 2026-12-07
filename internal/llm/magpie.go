@@ -408,7 +408,7 @@ func ResolveModel(model string, providers []Provider) (Provider, string, error) 
 	if !qualified {
 		return providers[0], model, nil
 	}
-	if strings.TrimSpace(name) == "" || strings.TrimSpace(modelID) == "" || strings.TrimSpace(modelID) != modelID {
+	if name == "" || strings.TrimSpace(name) != name || modelID == "" || strings.TrimSpace(modelID) != modelID {
 		return Provider{}, "", fmt.Errorf("expected model selection in provider/model format")
 	}
 	for _, p := range providers {

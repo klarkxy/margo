@@ -95,6 +95,30 @@ func TestConfigRejectsInvalidModelIdleTimeout(t *testing.T) {
 	}
 }
 
+func TestConfigValidatesProviderNames(t *testing.T) {
+	t.Cleanup(SetConfigDirForTest(t.TempDir()))
+	for _, tc := range []struct {
+		names []string
+		want  string
+	}{
+		{names: []string{"corp/gateway"}, want: "invalid provider name"},
+		{names: []string{"gateway "}, want: "invalid provider name"},
+		{names: []string{"gateway", "gateway"}, want: "duplicate provider name"},
+		{names: []string{"", "gateway"}, want: "name is required"},
+		{names: []string{"gateway", ""}, want: "name is required"},
+		{names: []string{""}},
+	} {
+		cfg := DefaultConfig()
+		for _, name := range tc.names {
+			cfg.Providers = append(cfg.Providers, ProviderConfig{Name: name, BaseURL: "https://gateway.example/v1"})
+		}
+		err := SaveConfig(cfg)
+		if tc.want == "" && err != nil || tc.want != "" && (!errors.Is(err, ErrInvalidConfig) || !strings.Contains(err.Error(), tc.want)) {
+			t.Errorf("saving providers %q: got %v, want %q", tc.names, err, tc.want)
+		}
+	}
+}
+
 func TestConfigRejectsUnsupportedProviderProtocol(t *testing.T) {
 	dir := t.TempDir()
 	t.Cleanup(SetConfigDirForTest(dir))

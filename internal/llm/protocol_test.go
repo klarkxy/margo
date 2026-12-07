@@ -110,6 +110,7 @@ func TestResolveModelProviderSelection(t *testing.T) {
 		{selection: "typo/model", errorText: `unknown model provider "typo"`},
 		{selection: "second/", errorText: "provider/model format"},
 		{selection: "/model", errorText: "provider/model format"},
+		{selection: "second /model", errorText: "provider/model format"},
 		{selection: "", errorText: "model ID must be nonempty"},
 		{selection: "//", errorText: "model ID must be nonempty"},
 	} {

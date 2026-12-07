@@ -10,11 +10,11 @@ import (
 
 func ProvidersForConfig(ctx context.Context, cfg store.Config) ([]Provider, error) {
 	if len(cfg.Providers) > 0 {
+		if err := store.ValidateProviders(cfg.Providers); err != nil {
+			return nil, err
+		}
 		out := make([]Provider, 0, len(cfg.Providers))
 		for _, p := range cfg.Providers {
-			if err := p.Validate(); err != nil {
-				return nil, err
-			}
 			out = append(out, Provider{Name: p.Name, Protocol: p.Protocol, BaseURL: p.BaseURL, APIKeyEnv: p.APIKeyEnv})
 		}
 		return out, nil

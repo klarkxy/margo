@@ -31,6 +31,9 @@ type ProviderConfig struct {
 }
 
 func (p ProviderConfig) Validate() error {
+	if strings.TrimSpace(p.Name) != p.Name || strings.Contains(p.Name, "/") {
+		return fmt.Errorf("invalid provider name %q: use a name without slashes or surrounding whitespace", p.Name)
+	}
 	switch p.Protocol {
 	case "", ProtocolOpenAIChat, ProtocolOpenAIResponses, ProtocolAnthropic:
 	default:
@@ -38,6 +41,23 @@ func (p ProviderConfig) Validate() error {
 	}
 	if _, err := providerurl.Validate(p.BaseURL); err != nil {
 		return fmt.Errorf("provider %q: %w", p.Name, err)
+	}
+	return nil
+}
+
+func ValidateProviders(providers []ProviderConfig) error {
+	names := make(map[string]bool, len(providers))
+	for i, provider := range providers {
+		if err := provider.Validate(); err != nil {
+			return err
+		}
+		if len(providers) > 1 && provider.Name == "" {
+			return fmt.Errorf("providers[%d].name is required when multiple providers are configured", i)
+		}
+		if names[provider.Name] {
+			return fmt.Errorf("duplicate provider name %q", provider.Name)
+		}
+		names[provider.Name] = true
 	}
 	return nil
 }
@@ -461,12 +481,7 @@ func validateConfig(cfg Config) error {
 	if _, err := ResolveWatch(cfg); err != nil {
 		return err
 	}
-	for _, provider := range cfg.Providers {
-		if err := provider.Validate(); err != nil {
-			return err
-		}
-	}
-	return nil
+	return ValidateProviders(cfg.Providers)
 }
 
 type DoctorResult struct {
