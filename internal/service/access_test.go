@@ -648,6 +648,10 @@ func TestRevokedPrivateInvitationDropsLinkAndConfirmsMissing(t *testing.T) {
 	if err := f.db.UpsertPull(store.Pull{Repo: "o/r", Number: 1, State: "open", HeadSHA: "a"}); err != nil {
 		t.Fatal(err)
 	}
+	draft := store.Draft{Owner: "o", Repo: "r", Number: 1, HeadSHA: "a"}
+	if err := f.db.SaveDraft(&draft); err != nil {
+		t.Fatal(err)
+	}
 	f.poll(t)
 	if status := s.RepoAccess(); len(status) != 1 || status[0].WriteReview != gh.AccessPending || status[0].InviteURL == "" ||
 		!s.vanishedPrivate["o/r"] || !s.vanishedUnknown["o/r"].IsZero() {
@@ -659,6 +663,18 @@ func TestRevokedPrivateInvitationDropsLinkAndConfirmsMissing(t *testing.T) {
 	f.poll(t)
 	if status := s.RepoAccess(); len(status) != 1 || !status[0].Blocked || status[0].WriteReview != gh.AccessNoAccess || status[0].InviteURL != "" {
 		t.Fatalf("revoked invitation did not converge to no_access without its old link: %+v", status)
+	}
+
+	f.advance(unknownVisibilityGrace)
+	f.svc = New(Options{DB: f.db, GitHub: s.github, LoadConfig: s.loadConfig, Now: f.now})
+	f.poll(t)
+	status := f.svc.RepoAccess()
+	pull, pullErr := f.db.GetPull("o/r", 1)
+	saved, draftErr := f.db.LoadDraft(draft.ID)
+	if len(status) != 1 || status[0].WriteReview != gh.AccessNoAccess || !status[0].Blocked ||
+		pullErr != nil || pull.State != "open" || draftErr != nil || saved.Status == store.DraftStale {
+		t.Fatalf("restart lost private invitation evidence: access=%+v pull=%s draft=%s errors=%v/%v",
+			status, pull.State, saved.Status, pullErr, draftErr)
 	}
 }
 

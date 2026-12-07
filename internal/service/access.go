@@ -240,6 +240,7 @@ func (s *Service) probeRepoAccess(ctx context.Context, repos []store.RepoConfig,
 				s.repoAccess[key] = status
 				canReconcile := status.KnownPublic || status.ExcludedFromOwnerWatch || status.RenamedTo != ""
 				canReview := status.ReadPulls == gh.AccessAvailable || status.WriteReview == gh.AccessAvailable
+				var visibilityErr error
 				if canReconcile {
 					delete(s.vanishedUnknown, key)
 				}
@@ -252,6 +253,7 @@ func (s *Service) probeRepoAccess(ctx context.Context, repos []store.RepoConfig,
 					}
 					s.vanishedPrivate[key] = true
 					delete(s.vanishedUnknown, key)
+					visibilityErr = s.rememberPrivateInvitationLocked(owner, key)
 				}
 				recovered := previous.Blocked && !status.Blocked
 				readableUnlistedPrivate := unknownVisibility && !canReconcile && status.KnownPrivate && canReview
@@ -266,6 +268,7 @@ func (s *Service) probeRepoAccess(ctx context.Context, repos []store.RepoConfig,
 					}
 				}
 				s.mu.Unlock()
+				s.logOnce("save private invitation for "+key, visibilityErr)
 				if recovered || readableUnlistedPrivate {
 					s.Wake()
 				}

@@ -570,12 +570,12 @@ func (s *Service) refreshDiscoveredRepos(ctx context.Context, cfg store.Config, 
 const unknownVisibilityGrace = 10 * time.Minute
 
 func (s *Service) recordOwnerVisibility(owner string, repos []gh.Repo, openRepos []string, wasAuthoritative bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	prior, err := s.db.LoadOwnerWatchSnapshot(owner)
 	if err != nil {
 		return err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	now := s.now()
 	seen := make(map[string]bool, len(repos))
 	private := map[string]bool{}
@@ -648,6 +648,25 @@ func (s *Service) recordOwnerVisibility(owner string, repos []gh.Repo, openRepos
 		s.vanishedUnknown[name] = deadline
 	}
 	return nil
+}
+
+func (s *Service) rememberPrivateInvitationLocked(owner, name string) error {
+	if s.db == nil {
+		return nil
+	}
+	snapshot, err := s.db.LoadOwnerWatchSnapshot(owner)
+	if err != nil {
+		return err
+	}
+	if snapshot == nil {
+		snapshot = &store.OwnerWatchSnapshot{}
+	}
+	if !slices.Contains(snapshot.Private, name) {
+		snapshot.Private = append(snapshot.Private, name)
+		slices.Sort(snapshot.Private)
+	}
+	delete(snapshot.UnknownUntil, name)
+	return s.db.SaveOwnerWatchSnapshot(owner, *snapshot)
 }
 
 func discoveredRepoName(owner string, repo gh.Repo) string {
