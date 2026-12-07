@@ -19,6 +19,8 @@ import (
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/gitx"
 	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/perf"
+	"github.com/klarkxy/margo/internal/proc"
 	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/source"
@@ -27,7 +29,7 @@ import (
 
 type ReviewFunc func(ctx context.Context, d runner.Deps, req runner.PRRequest) (runner.PRResult, error)
 
-const defaultWorkerConcurrency = 3
+const defaultWorkerConcurrency = 2
 
 type Options struct {
 	DB         *store.DB
@@ -42,19 +44,24 @@ type Options struct {
 	Now         func() time.Time
 	Logf        func(format string, args ...any)
 	WorkerTick  time.Duration
+	// Sampler samples the local resource footprint of the service process;
+	// nil disables perf sampling attribution.
+	Sampler *perf.Sampler
 }
 
 type Service struct {
-	db          *store.DB
-	github      *gh.Client
-	loadConfig  func() (store.Config, error)
-	configData  func() ([]byte, error)
-	loadForPost func() (store.Config, error)
-	review      ReviewFunc
-	pool        *review.WorkerPool
-	now         func() time.Time
-	logf        func(format string, args ...any)
-	workerTick  time.Duration
+	db           *store.DB
+	github       *gh.Client
+	loadConfig   func() (store.Config, error)
+	configData   func() ([]byte, error)
+	loadForPost  func() (store.Config, error)
+	review       ReviewFunc
+	pool         *review.WorkerPool
+	now          func() time.Time
+	logf         func(format string, args ...any)
+	workerTick   time.Duration
+	sampler      *perf.Sampler
+	lastPriority string
 
 	mu                     sync.Mutex
 	checksCache            map[string]headChecksEntry
@@ -105,7 +112,7 @@ func New(opts Options) *Service {
 	if pool == nil {
 		pool = review.NewWorkerPool(defaultWorkerConcurrency)
 	}
-	s := &Service{db: opts.DB, github: opts.GitHub, loadConfig: opts.LoadConfig, configData: opts.ConfigData, loadForPost: opts.LoadForPost, review: opts.Review, pool: pool, now: opts.Now, logf: opts.Logf, workerTick: opts.WorkerTick, running: map[int64]context.CancelFunc{}, repoErr: map[string]string{}, discovered: map[string][]gh.Repo{}, discoveryAt: map[string]time.Time{}, discoveryAuthoritative: map[string]bool{}, wakeCh: make(chan struct{}, 1)}
+	s := &Service{db: opts.DB, github: opts.GitHub, loadConfig: opts.LoadConfig, configData: opts.ConfigData, loadForPost: opts.LoadForPost, review: opts.Review, pool: pool, now: opts.Now, logf: opts.Logf, workerTick: opts.WorkerTick, sampler: opts.Sampler, running: map[int64]context.CancelFunc{}, repoErr: map[string]string{}, discovered: map[string][]gh.Repo{}, discoveryAt: map[string]time.Time{}, discoveryAuthoritative: map[string]bool{}, wakeCh: make(chan struct{}, 1)}
 	s.health.Readiness = Starting
 	pool.SetOnRelease(s.Wake)
 	return s
@@ -114,6 +121,31 @@ func New(opts Options) *Service {
 // Pool returns the global LLM worker pool shared across all service jobs.
 func (s *Service) Pool() *review.WorkerPool {
 	return s.pool
+}
+
+// RunningCount returns the number of jobs currently executing.
+func (s *Service) RunningCount() int {
+	return s.runningCount()
+}
+
+// applyProcessPriority switches the service process priority class when the
+// configured value changes. Child processes such as git inherit the lowered
+// priority class automatically.
+func (s *Service) applyProcessPriority(cfg store.Config) {
+	priority := cfg.ProcessPriority
+	if priority == "" {
+		priority = "low"
+	}
+	if priority == s.lastPriority {
+		return
+	}
+	if err := proc.SetLowPriority(priority == "low"); err != nil {
+		s.logf("set process priority %s: %v", priority, err)
+	}
+	s.lastPriority = priority
+	if s.sampler != nil {
+		s.sampler.SetPriority(priority)
+	}
 }
 
 func effectiveWorkerLimit(cfg store.Config) int {
@@ -560,7 +592,7 @@ func (s *Service) closePull(ctx context.Context, repo, owner, repoName, gitDir s
 	err = s.db.UpsertPull(stored)
 	if gitDir != "" {
 		if cmd, err := gitx.Command(ctx, gitDir, "update-ref", "-d", fmt.Sprintf("refs/margo/pull/%d/head", stored.Number)); err == nil {
-			_ = cmd.Run()
+			_ = perf.Run(ctx, cmd)
 		}
 	}
 	return err
@@ -1197,6 +1229,7 @@ func (s *Service) workOnceWithSettings(ctx context.Context, cfg store.Config, se
 	}
 	workerLimit := effectiveWorkerLimit(cfg)
 	s.pool.Resize(workerLimit)
+	s.applyProcessPriority(cfg)
 	maxActive := settings.MaxJobs
 	now := s.now()
 	if err := s.db.ExpireDirectJobs(now.Add(-store.DirectJobHeartbeatTimeout)); err != nil {
@@ -1475,7 +1508,9 @@ func (s *Service) autoPostDraft(ctx context.Context, job store.Job, draftID stri
 }
 
 func (s *Service) startJob(parent, jobParent context.Context, closeLane func(), cfg store.Config, settings store.WatchSettings, job store.Job) {
-	jobCtx, cancel := context.WithTimeout(jobParent, settings.JobTimeout)
+	pj := &perf.Job{}
+	untrack := s.sampler.Track(pj)
+	jobCtx, cancel := context.WithTimeout(perf.WithJob(jobParent, pj), settings.JobTimeout)
 	s.mu.Lock()
 	s.running[job.ID] = cancel
 	s.mu.Unlock()
@@ -1569,6 +1604,20 @@ func (s *Service) startJob(parent, jobParent context.Context, closeLane func(), 
 		if usage, ok := readJobUsageOutcome(usageDir); ok {
 			outcome.Usage, outcome.UsageRecorded = usage, true
 		}
+		untrack()
+		summary := pj.Summary()
+		outcome.Perf = store.JobPerf{
+			Subprocs:     summary.Subprocs,
+			SubprocCPUMs: summary.SubprocCPU.Milliseconds(),
+			PeakSubprocs: summary.PeakSubprocs,
+			ToolCalls:    summary.ToolCalls,
+			ToolMs:       summary.ToolTime.Milliseconds(),
+			Samples:      summary.Samples,
+			SysCPUSum:    summary.SystemCPUSum,
+			SysCPUPeak:   summary.SystemCPUPeak,
+			MargoCPUPeak: summary.MargoCPUPeak,
+		}
+		outcome.PerfRecorded = true
 		var status string
 		var resolveErr error
 		if job.Kind == store.JobKindDirect {

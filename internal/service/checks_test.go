@@ -16,7 +16,7 @@ const (
 func enqueueAfterDebounce(f *fixture, t *testing.T) int {
 	t.Helper()
 	f.poll(t)
-	f.advance(4 * time.Minute)
+	f.advance(6 * time.Minute)
 	f.poll(t)
 	jobs, _ := f.db.ListJobs(0)
 	return len(jobs)

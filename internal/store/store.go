@@ -192,6 +192,7 @@ type Config struct {
 	Language         string                   `json:"language"`
 	Concurrency      int                      `json:"concurrency"`
 	Plan             string                   `json:"plan"`
+	ProcessPriority  string                   `json:"process_priority,omitempty"`
 	Intensity        string                   `json:"intensity,omitempty"`
 	IdleTimeout      string                   `json:"idle_timeout,omitempty"`
 	Timeout          string                   `json:"timeout,omitempty"`
@@ -308,7 +309,7 @@ func ConfigPath() (string, error) {
 }
 
 func DefaultConfig() Config {
-	return Config{Effort: "", Language: "zh", Concurrency: 3, Plan: "survey"}
+	return Config{Effort: "", Language: "zh", Concurrency: 2, Plan: "survey"}
 }
 
 func LoadConfig() (Config, error) {
@@ -393,7 +394,7 @@ func readConfigRevision(lastGood *Config, persistMigration bool) (Config, string
 		cfg.Language = "zh"
 	}
 	if cfg.Concurrency == 0 {
-		cfg.Concurrency = 3
+		cfg.Concurrency = 2
 	}
 	if cfg.Plan == "" {
 		cfg.Plan = "survey"
@@ -658,6 +659,9 @@ func validateConfig(cfg Config) error {
 	}
 	if cfg.Concurrency < 0 {
 		return fmt.Errorf("invalid concurrency %d", cfg.Concurrency)
+	}
+	if cfg.ProcessPriority != "" && cfg.ProcessPriority != "low" && cfg.ProcessPriority != "normal" {
+		return fmt.Errorf("invalid process_priority %q (must be low or normal)", cfg.ProcessPriority)
 	}
 	if cfg.Effort != "" && cfg.Effort != "low" && cfg.Effort != "medium" && cfg.Effort != "high" {
 		return fmt.Errorf("invalid effort %q (must be low, medium, or high)", cfg.Effort)

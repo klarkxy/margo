@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/klarkxy/margo/internal/perf"
 	"github.com/klarkxy/margo/internal/proc"
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -123,7 +124,7 @@ func Command(ctx context.Context, dir string, args ...string) (*exec.Cmd, error)
 	if err := ensureHooksDir(hooksDir); err != nil {
 		return nil, err
 	}
-	all := []string{"-c", "core.quotepath=off", "-c", "gc.auto=0", "-c", "core.hooksPath=" + hooksDir, "-C", dir}
+	all := []string{"-c", "core.quotepath=off", "-c", "gc.auto=0", "-c", "grep.threads=4", "-c", "pack.threads=2", "-c", "core.hooksPath=" + hooksDir, "-C", dir}
 	all = append(all, args...)
 	cmd := exec.CommandContext(ctx, "git", all...)
 	proc.HideWindow(cmd)
@@ -301,7 +302,7 @@ var resolveCloneToken = func(ctx context.Context) string {
 	if user := cloneUser(); user != "" {
 		cmd := exec.CommandContext(ctx, "gh", "auth", "token", "--hostname", "github.com", "--user", user)
 		proc.HideWindow(cmd)
-		if out, err := cmd.Output(); err == nil {
+		if out, err := perf.Output(ctx, cmd); err == nil {
 			return strings.TrimSpace(string(out))
 		}
 		return ""
@@ -314,7 +315,7 @@ var resolveCloneToken = func(ctx context.Context) string {
 	}
 	cmd := exec.CommandContext(ctx, "gh", "auth", "token")
 	proc.HideWindow(cmd)
-	if out, err := cmd.Output(); err == nil {
+	if out, err := perf.Output(ctx, cmd); err == nil {
 		return strings.TrimSpace(string(out))
 	}
 	return ""

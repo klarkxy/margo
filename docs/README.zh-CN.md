@@ -233,6 +233,8 @@ margo jobs wait <job-id> --timeout 10m
 
 - **优先级**：`model` 依次取 `--model` > `repos[]` > `people[]`（仅 `margo pr`）> 顶层；`effort` 依次取 `--effort` > `repos[]` > `people[]`（仅 `margo pr`）> `models[<id>]` > 顶层；`idle_timeout` 依次取 `models[<id>]` > 顶层 > 默认 `2m`；`timeout` 依次取 `--timeout` > 顶层（留空表示无上限）。`timeout` 限制的是审查的有效工作时间：等待 worker 槽位的时间不计入；`watch.job_timeout` 则限制单个任务的总墙钟时间。
 - **审查强度**：`intensity` 可选 `light`（轻，默认）、`medium`（中）、`heavy`（重）。当 diff 过大无法整体探索、退回按文件分组审查时，轻最多 6 个审查分组，中最多 12 个，重不设上限。超出上限时先合并分组，仍放不下的文件会标为未审查并阻止批准。可用 `margo review` / `margo pr` 的 `--intensity`、`POST /api/jobs` 的 `"intensity"` 字段，或托盘的入队与重审选项对单个 PR 覆盖。
+- **资源占用**：`concurrency`（所有任务共享的并发 agent worker 数，也是 `watch.max_jobs` 的默认值）默认 2，`watch.debounce` 默认 `5m`；`process_priority` 为 `low`（默认值，Windows 下为 `BELOW_NORMAL_PRIORITY_CLASS`，其他平台为尽力而为的 nice 10）或 `normal`，git 子进程以 `-c grep.threads=4 -c pack.threads=2` 限制线程数。子进程会继承降低后的优先级。
+- **观察本机资源占用**：托盘遥测页提供本机资源面板（最近一小时的系统与 margo CPU、内存、子进程、worker 槽位、进程优先级）；`margo jobs <id>` 打印单任务的子进程与工具 CPU 时间及任务期间的系统 CPU，`margo serve status` 打印一行负载信息，`GET /api/perf` 返回原始快照。
 - **GitHub 认证**：未配置 `github.user` 时依次读取 `GH_TOKEN`、`GITHUB_TOKEN`、`gh auth token`；配置 `github.user` 后仅使用 `gh auth token --hostname github.com --user <user>`（不读取环境变量 token）。token 绝不写入提示词、草稿、日志或 `.git/config`。
 
 重新加载配置失败时，`margo serve` 会继续使用最近一次有效的运行配置。修改 `github.user` 后需要重启守护进程才能生效。如果托盘提示配置已被修改，请重新加载后再保存。

@@ -131,13 +131,13 @@ type WatchSettings struct {
 func ResolveWatch(cfg Config) (WatchSettings, error) {
 	defaultMaxJobs := cfg.Concurrency
 	if defaultMaxJobs <= 0 {
-		defaultMaxJobs = 3
+		defaultMaxJobs = 2
 	}
 	settings := WatchSettings{
 		Interval:      2 * time.Minute,
 		Who:           "mine",
 		Authors:       []string{"OWNER", "MEMBER", "COLLABORATOR"},
-		Debounce:      3 * time.Minute,
+		Debounce:      5 * time.Minute,
 		MaxJobs:       defaultMaxJobs,
 		JobTimeout:    45 * time.Minute,
 		WaitForChecks: true,

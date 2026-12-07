@@ -21,6 +21,7 @@ import (
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/perf"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -42,6 +43,9 @@ type fakeClient struct {
 	pullsErr     error
 	draftsErr    error
 	metricsErr   error
+	perfSnap     perf.Snapshot
+	perfErr      error
+	perfCalls    int
 	previewDrops []string
 	previewIDs   []string
 	postDrops    []string
@@ -171,6 +175,10 @@ func (f *fakeClient) SaveConfig(_ context.Context, cfg store.Config, revision st
 }
 func (f *fakeClient) Metrics(context.Context) (api.Metrics, error) {
 	return f.metrics, f.metricsErr
+}
+func (f *fakeClient) Perf(context.Context) (perf.Snapshot, error) {
+	f.perfCalls++
+	return f.perfSnap, f.perfErr
 }
 
 type stalledJobsClient struct {
@@ -2836,7 +2844,7 @@ func TestNormalizePRRefAndZeroTypingPresets(t *testing.T) {
 
 	var form configForm
 	form.applyScenario("strict")
-	if form.Model != "claude-sonnet-4" || form.EffortIdx != 3 || form.Concurrency != "5" || form.Timeout != "45m" {
+	if form.Model != "claude-sonnet-4" || form.EffortIdx != 3 || form.Concurrency != "3" || form.Timeout != "45m" {
 		t.Fatalf("unexpected strict scenario preset %#v", form)
 	}
 	form.applyScenario("fast")

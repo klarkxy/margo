@@ -75,9 +75,10 @@ func TestExplainConfigMatchesResolvers(t *testing.T) {
 func TestExplainConfigDefaults(t *testing.T) {
 	got := explainMap(t, Config{Model: "m"}, ExplainScope{RepoIndex: -1, PersonIndex: -1})
 	checks := map[string][2]string{
-		"concurrency":           {"3", "default"},
-		"watch.max_jobs":        {"3", "default"},
-		"watch.debounce":        {"3m0s", "default"},
+		"concurrency":           {"2", "default"},
+		"watch.max_jobs":        {"2", "default"},
+		"watch.debounce":        {"5m0s", "default"},
+		"process_priority":      {"low", "default"},
 		"watch.job_timeout":     {"45m0s", "default"},
 		"watch.interval":        {"2m0s", "default"},
 		"watch.who":             {"mine", "default"},

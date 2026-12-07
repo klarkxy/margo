@@ -14,6 +14,7 @@ import (
 	"github.com/gofrs/flock"
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/gitx"
+	"github.com/klarkxy/margo/internal/perf"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -27,7 +28,7 @@ func GitRemoteEntries(ctx context.Context, dir string) ([]RemoteEntry, error) {
 	if err != nil {
 		return nil, err
 	}
-	out, err := cmd.Output()
+	out, err := perf.Output(ctx, cmd)
 	if err != nil {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 && len(bytes.TrimSpace(exitErr.Stderr)) == 0 {
@@ -175,7 +176,7 @@ func ensureCachedRepoClone(ctx context.Context, owner, repo string) (string, err
 			_ = os.RemoveAll(tmp)
 			return "", cmdErr
 		}
-		out, runErr := cmd.CombinedOutput()
+		out, runErr := perf.CombinedOutput(ctx, cmd)
 		if runErr == nil {
 			break
 		}
@@ -232,7 +233,7 @@ func GitTopLevel(ctx context.Context, dir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	out, err := cmd.Output()
+	out, err := perf.Output(ctx, cmd)
 	if err != nil {
 		var exitErr *exec.ExitError
 		message := err.Error()

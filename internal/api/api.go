@@ -27,6 +27,7 @@ import (
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/perf"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -59,6 +60,7 @@ type Handler struct {
 	repoAccess     func() []gh.RepoAccess
 	canWriteReview func(owner, repo string) error
 	watchedRepos   func(store.Config) []string
+	sampler        *perf.Sampler
 }
 
 func (h *Handler) SetWatchedRepos(names func(store.Config) []string) {
@@ -74,6 +76,11 @@ func (h *Handler) SetRepoAccess(status func() []gh.RepoAccess, canWriteReview fu
 // SetHealth registers the status snapshot provider before the handler is served.
 func (h *Handler) SetHealth(snapshot func() DaemonHealth) {
 	h.health = snapshot
+}
+
+// SetSampler connects the local-resource sampler serving GET /api/perf.
+func (h *Handler) SetSampler(sampler *perf.Sampler) {
+	h.sampler = sampler
 }
 
 // SetWake registers a non-blocking callback invoked after API mutations
@@ -279,6 +286,12 @@ func cloneMetrics(m Metrics) Metrics {
 	out.ByModel = append([]ModelMetrics(nil), m.ByModel...)
 	out.ByRepo = append([]RepoMetrics(nil), m.ByRepo...)
 	out.Recent = append([]RunMetric(nil), m.Recent...)
+	for i := range out.Recent {
+		if out.Recent[i].Perf != nil {
+			perf := *out.Recent[i].Perf
+			out.Recent[i].Perf = &perf
+		}
+	}
 	out.Doctor = append([]store.DoctorResult(nil), m.Doctor...)
 	return out
 }
@@ -668,6 +681,13 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 		}
 		llm.ResetMagpieCache()
 		writeJSON(w, 200, snapshot(next, revision))
+	})
+	h.mux.HandleFunc("GET /api/perf", func(w http.ResponseWriter, r *http.Request) {
+		if h.sampler == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "perf sampling is not enabled on this service"})
+			return
+		}
+		writeJSON(w, 200, h.sampler.Snapshot())
 	})
 	h.mux.HandleFunc("GET /api/metrics", func(w http.ResponseWriter, r *http.Request) {
 		jobsVer, verOK := db.TableVersion("jobs_version")
@@ -1243,17 +1263,18 @@ type configUpdate struct {
 }
 
 type RunMetric struct {
-	JobID        int64     `json:"job_id"`
-	Repo         string    `json:"repo"`
-	Number       int       `json:"number"`
-	Model        string    `json:"model,omitempty"`
-	Status       string    `json:"status"`
-	DurationSec  float64   `json:"duration_sec"`
-	Usage        llm.Usage `json:"usage"`
-	HasUsage     bool      `json:"has_usage"`
-	CacheHitRate float64   `json:"cache_hit_rate"`
-	OutputTokSec float64   `json:"output_tok_sec"`
-	CreatedAt    time.Time `json:"created_at"`
+	JobID        int64          `json:"job_id"`
+	Repo         string         `json:"repo"`
+	Number       int            `json:"number"`
+	Model        string         `json:"model,omitempty"`
+	Status       string         `json:"status"`
+	DurationSec  float64        `json:"duration_sec"`
+	Usage        llm.Usage      `json:"usage"`
+	HasUsage     bool           `json:"has_usage"`
+	CacheHitRate float64        `json:"cache_hit_rate"`
+	OutputTokSec float64        `json:"output_tok_sec"`
+	CreatedAt    time.Time      `json:"created_at"`
+	Perf         *store.JobPerf `json:"perf,omitempty"`
 }
 
 type ModelMetrics struct {
@@ -1297,7 +1318,11 @@ type Metrics struct {
 	Recent            []RunMetric          `json:"recent"`
 	Doctor            []store.DoctorResult `json:"doctor"`
 	DoctorError       string               `json:"doctor_error,omitempty"`
+	Perf              PerfTotals           `json:"perf"`
 }
+
+// PerfTotals aggregates the local-resource footprint across all jobs.
+type PerfTotals = store.MetricsPerfTotals
 
 func (c *Client) Config(ctx context.Context) (ConfigSnapshot, error) {
 	var out ConfigSnapshot
@@ -1368,6 +1393,13 @@ func (c *Client) Metrics(ctx context.Context) (Metrics, error) {
 		c.cacheMu.Unlock()
 	}
 	return out, nil
+}
+
+// Perf returns the local-resource snapshot of the running service.
+func (c *Client) Perf(ctx context.Context) (perf.Snapshot, error) {
+	var out perf.Snapshot
+	err := c.do(ctx, "GET", "/api/perf", nil, &out)
+	return out, err
 }
 
 func buildMetrics(db *store.DB, doctor []store.DoctorResult, docErr error) (Metrics, error) {
@@ -1477,6 +1509,12 @@ func buildMetrics(db *store.DB, doctor []store.DoctorResult, docErr error) (Metr
 		return m.ByRepo[i].Repo < m.ByRepo[j].Repo
 	})
 
+	perfTotals, err := db.MetricsPerfOverall()
+	if err != nil {
+		return m, err
+	}
+	m.Perf = perfTotals
+
 	recent, err := db.MetricsRecentJobs(20)
 	if err != nil {
 		return m, err
@@ -1491,7 +1529,7 @@ func buildMetrics(db *store.DB, doctor []store.DoctorResult, docErr error) (Metr
 		if rj.HasUsage && dur > 0 && ju.Output > 0 {
 			tokSec = float64(ju.Output) / dur
 		}
-		m.Recent = append(m.Recent, RunMetric{
+		rm := RunMetric{
 			JobID:        rj.ID,
 			Repo:         rj.Repo,
 			Number:       rj.Number,
@@ -1503,7 +1541,12 @@ func buildMetrics(db *store.DB, doctor []store.DoctorResult, docErr error) (Metr
 			CacheHitRate: ju.CacheHitRate(),
 			OutputTokSec: tokSec,
 			CreatedAt:    time.UnixMilli(rj.CreatedAt).UTC(),
-		})
+		}
+		if rj.HasPerf {
+			perf := rj.Perf
+			rm.Perf = &perf
+		}
+		m.Recent = append(m.Recent, rm)
 	}
 	return m, nil
 }

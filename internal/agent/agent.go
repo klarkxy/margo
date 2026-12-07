@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/perf"
 	"github.com/klarkxy/margo/internal/structured"
 )
 
@@ -236,7 +237,7 @@ func toolUses(m llm.Message) []*llm.ToolUse {
 	return out
 }
 
-const maxParallelToolCalls = 8
+const maxParallelToolCalls = 4
 
 func executeCalls(ctx context.Context, cfg RunConfig, messages []llm.Message, calls []*llm.ToolUse) []llm.Part {
 	priorReads := collectContextReads(messages)
@@ -283,7 +284,9 @@ func executeOne(ctx context.Context, cfg RunConfig, call *llm.ToolUse) (part llm
 	if err := structured.Validate(call.Args, tool.Schema()); err != nil {
 		return toolResultPart(*call, fmt.Sprintf("invalid arguments: %v", err), true)
 	}
+	started := time.Now()
 	out, err := tool.Call(ctx, call.Args)
+	perf.JobFrom(ctx).AddTool(time.Since(started))
 	if err != nil {
 		return toolResultPart(*call, err.Error(), true)
 	}

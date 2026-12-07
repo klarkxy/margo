@@ -15,7 +15,7 @@ import (
 	sqlite3 "modernc.org/sqlite/lib"
 )
 
-const SchemaVersion = 12
+const SchemaVersion = 13
 
 var ErrSchemaTooNew = errors.New("database schema is too new")
 
@@ -104,6 +104,7 @@ var migrations = []func(*sql.Tx) error{
 	migrateV10,
 	migrateV11,
 	migrateV12,
+	migrateV13,
 }
 
 func schemaVersionTx(tx *sql.Tx) (int, error) {
@@ -413,6 +414,28 @@ func migrateV11(tx *sql.Tx) error {
 // field tags and lost the input and cache token counts.
 func migrateV12(tx *sql.Tx) error {
 	return backfillJobUsage(tx)
+}
+
+// migrateV13 adds the durable per-job local-resource footprint columns.
+func migrateV13(tx *sql.Tx) error {
+	columns := []string{
+		`ALTER TABLE jobs ADD COLUMN perf_subprocs INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE jobs ADD COLUMN perf_subproc_cpu_ms INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE jobs ADD COLUMN perf_peak_subprocs INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE jobs ADD COLUMN perf_tool_calls INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE jobs ADD COLUMN perf_tool_ms INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE jobs ADD COLUMN perf_samples INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE jobs ADD COLUMN perf_sys_cpu_sum REAL NOT NULL DEFAULT 0`,
+		`ALTER TABLE jobs ADD COLUMN perf_sys_cpu_peak REAL NOT NULL DEFAULT 0`,
+		`ALTER TABLE jobs ADD COLUMN perf_margo_cpu_peak REAL NOT NULL DEFAULT 0`,
+		`ALTER TABLE jobs ADD COLUMN perf_recorded INTEGER NOT NULL DEFAULT 0`,
+	}
+	for _, stmt := range columns {
+		if _, err := tx.Exec(stmt); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func backfillJobUsage(tx *sql.Tx) error {

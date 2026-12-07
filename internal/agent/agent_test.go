@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/perf"
 )
 
 type fakeStreamer struct {
@@ -330,5 +331,33 @@ func TestToolOutputCapUTF8Boundary(t *testing.T) {
 	part := executeOne(context.Background(), RunConfig{Tools: []Tool{tool}, ToolOutputCap: 4}, &llm.ToolUse{ID: "x", Name: "read_file", Args: json.RawMessage(`{}`)})
 	if strings.Contains(part.ToolResult.Content, "�") || !strings.HasPrefix(part.ToolResult.Content, "ab") {
 		t.Fatalf("bad truncation %q", part.ToolResult.Content)
+	}
+}
+
+type slowTool struct{ Tool }
+
+func (slowTool) Call(ctx context.Context, args json.RawMessage) (string, error) {
+	time.Sleep(5 * time.Millisecond)
+	return "ok", nil
+}
+
+func TestToolTimeRecordedIntoContextJob(t *testing.T) {
+	streamer := &fakeStreamer{responses: [][]llm.Event{
+		toolEvents("read_file", `{"path":"a.go"}`),
+		textEvents("done", "stop"),
+	}}
+	j := &perf.Job{}
+	ctx := perf.WithJob(context.Background(), j)
+	cfg := runCfg()
+	cfg.Tools = []Tool{slowTool{readTool()}}
+	if _, err := Run(ctx, streamer, cfg, []llm.Part{{Kind: llm.PartText, Text: "task"}}); err != nil {
+		t.Fatal(err)
+	}
+	s := j.Summary()
+	if s.ToolCalls != 1 {
+		t.Fatalf("tool calls = %d, want 1", s.ToolCalls)
+	}
+	if s.ToolTime <= 0 {
+		t.Fatalf("tool time = %v, want positive", s.ToolTime)
 	}
 }

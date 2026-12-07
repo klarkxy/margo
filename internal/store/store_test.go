@@ -27,7 +27,7 @@ func TestLoadConfigIgnoresLegacyVerifyField(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Model != "model" || cfg.Language != "en" || cfg.Plan != "groups" || cfg.Concurrency != 3 {
+	if cfg.Model != "model" || cfg.Language != "en" || cfg.Plan != "groups" || cfg.Concurrency != 2 {
 		t.Fatalf("bad config: %#v", cfg)
 	}
 }

@@ -17,6 +17,7 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/perf"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/serve"
 	"github.com/klarkxy/margo/internal/store"
@@ -169,6 +170,14 @@ func (h *clientHolder) Metrics(ctx context.Context) (api.Metrics, error) {
 		return api.Metrics{}, e
 	}
 	return c.Metrics(ctx)
+}
+
+func (h *clientHolder) Perf(ctx context.Context) (perf.Snapshot, error) {
+	c, e := h.get()
+	if e != nil {
+		return perf.Snapshot{}, e
+	}
+	return c.Perf(ctx)
 }
 
 func spawnService() error {
@@ -438,8 +447,32 @@ func main() {
 	}
 }
 
+var (
+	trayUpdateMu    sync.Mutex
+	trayIconSet     bool
+	lastTrayState   trayapp.State
+	lastTrayDark    bool
+	lastTrayTooltip string
+)
+
 func updateTray(t *mygo.Tray, model *trayapp.Model) {
+	// updateTray runs every few seconds; SetIcon/SetToolTip force explorer to
+	// redraw the tray area, so only push updates when something changed.
+	// OnAppearanceChange flips the dark flag, so the icon refresh there still
+	// goes through.
+	trayUpdateMu.Lock()
+	defer trayUpdateMu.Unlock()
 	state := model.TrayState()
-	_ = t.SetIcon(trayapp.StatusIcon(state, t.Dark()), false)
-	t.SetToolTip(model.Tooltip())
+	dark := t.Dark()
+	if !trayIconSet || state != lastTrayState || dark != lastTrayDark {
+		if err := t.SetIcon(trayapp.StatusIcon(state, dark), false); err == nil {
+			trayIconSet = true
+			lastTrayState = state
+			lastTrayDark = dark
+		}
+	}
+	if tip := model.Tooltip(); tip != lastTrayTooltip {
+		t.SetToolTip(tip)
+		lastTrayTooltip = tip
+	}
 }

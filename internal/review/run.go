@@ -109,7 +109,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		return Result{}, fmt.Errorf("unknown plan %q", opts.Plan)
 	}
 	if opts.Concurrency <= 0 {
-		opts.Concurrency = 3
+		opts.Concurrency = 2
 	}
 	if opts.Pool == nil {
 		opts.Pool = NewWorkerPool(opts.Concurrency)
@@ -428,7 +428,7 @@ func effectivePool(opts Options) *WorkerPool {
 	}
 	limit := opts.Concurrency
 	if limit <= 0 {
-		limit = 3
+		limit = 2
 	}
 	return NewWorkerPool(limit)
 }

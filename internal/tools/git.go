@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/klarkxy/margo/internal/gitx"
+	"github.com/klarkxy/margo/internal/perf"
 )
 
 type gitError struct {
@@ -33,7 +34,7 @@ func (env Env) git(ctx context.Context, dir string, args ...string) (string, err
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	err = cmd.Run()
+	err = perf.Run(ctx, cmd)
 	out := stdout.String()
 	if err != nil {
 		msg := strings.TrimSpace(stderr.String())

@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/margo/internal/gitx"
+	"github.com/klarkxy/margo/internal/perf"
 	"github.com/klarkxy/margo/internal/proc"
 )
 
@@ -126,7 +127,7 @@ func resolveToken(ctx context.Context) (string, error) {
 	if token == "" {
 		cmd := exec.CommandContext(ctx, "gh", "auth", "token")
 		proc.HideWindow(cmd)
-		if out, err := cmd.Output(); err == nil {
+		if out, err := perf.Output(ctx, cmd); err == nil {
 			token = strings.TrimSpace(string(out))
 		}
 	}
@@ -139,7 +140,7 @@ func resolveToken(ctx context.Context) (string, error) {
 var ghAuthToken = func(ctx context.Context, user string) (string, error) {
 	cmd := exec.CommandContext(ctx, "gh", "auth", "token", "--hostname", "github.com", "--user", user)
 	proc.HideWindow(cmd)
-	out, err := cmd.Output()
+	out, err := perf.Output(ctx, cmd)
 	if err != nil {
 		return "", err
 	}
