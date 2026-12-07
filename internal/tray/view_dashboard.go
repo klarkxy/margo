@@ -201,13 +201,18 @@ func (m *Model) queueJobDetail(job store.Job, now time.Time) (text string, execu
 		}
 		return text, false
 	}
-	if job.DirectExecutionUnknown(now) {
-		if job.HeartbeatAt == nil {
-			return m.Text("qHeartbeatNone"), true
-		}
-		return m.Text("qHeartbeatOld"), true
+	warning := m.directHeartbeatWarning(job, now)
+	return warning, warning != ""
+}
+
+func (m *Model) directHeartbeatWarning(job store.Job, now time.Time) string {
+	if !job.DirectExecutionUnknown(now) {
+		return ""
 	}
-	return "", false
+	if job.HeartbeatAt == nil {
+		return m.Text("qHeartbeatNone")
+	}
+	return m.Text("qHeartbeatOld")
 }
 
 func (m *Model) queueJobCard(c *ui.Context, job store.Job, canInspect bool) {

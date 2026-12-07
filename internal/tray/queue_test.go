@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -65,6 +66,43 @@ func TestQueueJobDetail(t *testing.T) {
 			got, unknown := m.queueJobDetail(tc.job, now)
 			if got != tc.want || unknown != tc.unknown {
 				t.Errorf("queue detail = (%q, %v), want (%q, %v)", got, unknown, tc.want, tc.unknown)
+			}
+		})
+	}
+}
+
+func TestJobRowDirectHeartbeat(t *testing.T) {
+	m := &Model{status: api.Status{Language: "en"}}
+	m.SetWindowVisible(true)
+	fresh := time.Now()
+	expired := fresh.Add(-3 * time.Minute)
+	started := time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)
+
+	const expiredText = "Direct job heartbeat expired; execution status unknown"
+	const missingText = "Direct job heartbeat missing; execution status unknown"
+	for _, tc := range []struct {
+		name      string
+		heartbeat *time.Time
+		warning   string
+	}{
+		{name: "expired", heartbeat: &expired, warning: expiredText},
+		{name: "missing", warning: missingText},
+		{name: "fresh", heartbeat: &fresh},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			job := store.Job{Kind: store.JobKindDirect, Status: store.JobStatusRunning, StartedAt: &started, HeartbeatAt: tc.heartbeat}
+			view := ui.NewTester(func(c *ui.Context) { m.jobRow(c, job) }, 640, 120)
+			_, spinner := view.AccessByRole(ui.RoleProgress, "")
+			if want := tc.warning == ""; spinner != want {
+				t.Errorf("spinner present = %v, want %v", spinner, want)
+			}
+			for _, text := range []string{expiredText, missingText} {
+				if got, want := view.HasText(text), tc.warning == text; got != want {
+					t.Errorf("%q present = %v, want %v", text, got, want)
+				}
+			}
+			if !view.HasText("03:04:05") {
+				t.Error("job row did not show its start time")
 			}
 		})
 	}

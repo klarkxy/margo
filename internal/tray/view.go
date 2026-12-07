@@ -1160,6 +1160,7 @@ func (m *Model) jobList(c *ui.Context, item PRItem) {
 
 func (m *Model) jobRow(c *ui.Context, job store.Job) {
 	pal := dohnaPal(c)
+	heartbeatWarning := m.directHeartbeatWarning(job, time.Now())
 	accent := pal.BorderStrong
 	statusBg, statusFg := pal.InputBg, pal.Text
 	switch job.Status {
@@ -1185,7 +1186,7 @@ func (m *Model) jobRow(c *ui.Context, job store.Job) {
 			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
 				ui.Text(c, fmt.Sprintf("#%d", job.ID)).FontSize(11.5).Bold().TextColor(pal.Muted).NoWrap()
 				ui.Row(c).Gap(5).AlignItems(ui.Center).Children(func() {
-					if job.Status == store.JobStatusRunning && m.WindowVisible() {
+					if job.Status == store.JobStatusRunning && heartbeatWarning == "" && m.WindowVisible() {
 						ui.Spinner(c).Size(11, 11).TextColor(dohnaCyan)
 					}
 					dohnaSticker(c, strings.ToUpper(job.Status), statusBg, statusFg, 0)
@@ -1210,6 +1211,9 @@ func (m *Model) jobRow(c *ui.Context, job store.Job) {
 			if job.StageChangedAt != nil {
 				changed := job.StageChangedAt.Local().Format("2006-01-02 15:04:05")
 				ui.Text(c, fmt.Sprintf(m.Text("stageChangedAt"), changed)).FontSize(11).TextColor(pal.Dim)
+			}
+			if heartbeatWarning != "" {
+				ui.Text(c, heartbeatWarning).FontSize(11.5).TextColor(pal.Muted)
 			}
 			if job.Status == store.JobStatusError && job.Error != "" {
 				ui.Text(c, firstLine(job.Error)).FontSize(12).Bold().TextColor(dohnaCoral)
