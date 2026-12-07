@@ -787,14 +787,16 @@ func DiscoverIn(stateDir string) (*Client, error) {
 func discoverIn(ctx context.Context, stateDir string) (*Client, error) {
 	data, err := os.ReadFile(filepath.Join(stateDir, "serve.json"))
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, os.ErrNotExist) || isSharingViolation(err) {
 			return nil, ErrNotRunning
 		}
 		return nil, err
 	}
 	var info serveInfo
 	if err := json.Unmarshal(data, &info); err != nil || info.Addr == "" || info.Token == "" {
-		return nil, errors.New("invalid margo service discovery file (serve.json)")
+		// A partially written discovery file is the service still starting
+		// up, not a hard error.
+		return nil, ErrNotRunning
 	}
 	client := &Client{base: "http://" + info.Addr, token: info.Token, http: &http.Client{}, etags: map[string]clientCachedEntry{}}
 	if _, err := client.Status(ctx); err != nil {
