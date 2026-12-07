@@ -22,10 +22,10 @@ import (
 var ErrAlreadyRunning = errors.New("margo serve is already running")
 
 func Run(ctx context.Context, logw io.Writer) error {
-	return run(ctx, logw, gh.NewClientFor, nil)
+	return run(ctx, logw, gh.NewClientFor, nil, 0)
 }
 
-func run(ctx context.Context, logw io.Writer, newGitHub func(context.Context, string) (*gh.Client, error), review service.ReviewFunc) error {
+func run(ctx context.Context, logw io.Writer, newGitHub func(context.Context, string) (*gh.Client, error), review service.ReviewFunc, workerTick time.Duration) error {
 	cache, err := store.CacheDir()
 	if err != nil {
 		return err
@@ -68,7 +68,7 @@ func run(ctx context.Context, logw io.Writer, newGitHub func(context.Context, st
 	defer db.Close()
 	gitx.SetGitHubUser(cfg.GitHub.User)
 	loadRuntimeConfig, configFile, loadForPost := configLoaders(cfg, startupRevision, logw)
-	svc := service.New(service.Options{DB: db, GitHub: github, LoadConfig: loadRuntimeConfig, LoadForPost: loadForPost, Review: review, Logf: func(format string, args ...any) {
+	svc := service.New(service.Options{DB: db, GitHub: github, LoadConfig: loadRuntimeConfig, LoadForPost: loadForPost, Review: review, WorkerTick: workerTick, Logf: func(format string, args ...any) {
 		fmt.Fprintf(logw, time.Now().Format("2006-01-02 15:04:05")+" "+format+"\n", args...)
 	}})
 	handler := api.NewServer(db, github, loadRuntimeConfig, configFile)

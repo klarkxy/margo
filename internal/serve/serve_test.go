@@ -44,12 +44,12 @@ func TestDaemonSmoke(t *testing.T) {
 	defer cancel()
 	start := func(review service.ReviewFunc) (*api.Client, func()) {
 		t.Helper()
-		daemonCtx, cancelDaemon := context.WithCancel(ctx)
+		daemonCtx, cancelDaemon := context.WithCancel(context.WithoutCancel(t.Context()))
 		done := make(chan struct{})
 		var runErr error
 		go func() {
 			defer close(done)
-			runErr = run(daemonCtx, io.Discard, newGitHub, review)
+			runErr = run(daemonCtx, io.Discard, newGitHub, review, time.Hour)
 		}()
 		var once sync.Once
 		stop := func() {
@@ -100,7 +100,7 @@ func TestDaemonSmoke(t *testing.T) {
 		}
 		return writeDraft(ctx, deps, req)
 	})
-	if err := run(ctx, io.Discard, newGitHub, writeDraft); !errors.Is(err, ErrAlreadyRunning) {
+	if err := run(ctx, io.Discard, newGitHub, writeDraft, time.Hour); !errors.Is(err, ErrAlreadyRunning) {
 		t.Fatalf("run second instance: %v, want %v", err, ErrAlreadyRunning)
 	}
 	enqueue := func(pr string) int64 {
