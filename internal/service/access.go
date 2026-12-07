@@ -89,7 +89,9 @@ func (s *Service) CheckRepoAccess(ctx context.Context, cfg store.Config) []gh.Re
 
 func (s *Service) checkWatchedRepoAccess(ctx context.Context, cfg store.Config, outcome *pollOutcome) {
 	s.refreshDiscoveredRepos(ctx, cfg, outcome)
-	s.checkRepoAccess(ctx, cfg)
+	if s.checkRepoAccess(ctx, cfg) {
+		s.refreshDiscoveredRepos(ctx, cfg, outcome)
+	}
 }
 
 func (s *Service) checkRepoAccess(ctx context.Context, cfg store.Config) bool {
@@ -237,13 +239,23 @@ func (s *Service) probeRepoAccess(ctx context.Context, repos []store.RepoConfig,
 				}
 				s.repoAccess[key] = status
 				canReconcile := status.KnownPublic || status.ExcludedFromOwnerWatch || status.RenamedTo != ""
+				canReview := status.ReadPulls == gh.AccessAvailable || status.WriteReview == gh.AccessAvailable
 				if canReconcile {
 					delete(s.vanishedUnknown, key)
 				}
-				if canReconcile || status.Blocked || status.ReadPulls == gh.AccessAvailable || status.WriteReview == gh.AccessAvailable {
+				if canReconcile || status.Blocked || canReview {
 					delete(s.vanishedPrivate, key)
 				}
-				if previous.Blocked && !status.Blocked {
+				if unknownVisibility && !canReconcile && status.KnownPrivate && status.WriteReview == gh.AccessPending {
+					if s.vanishedPrivate == nil {
+						s.vanishedPrivate = map[string]bool{}
+					}
+					s.vanishedPrivate[key] = true
+					delete(s.vanishedUnknown, key)
+				}
+				recovered := previous.Blocked && !status.Blocked
+				readableUnlistedPrivate := unknownVisibility && !canReconcile && status.KnownPrivate && canReview
+				if recovered || readableUnlistedPrivate {
 					ownerKey := strings.ToLower(owner)
 					if discovered, ok := s.discovered[ownerKey]; ok && !slices.ContainsFunc(discovered, func(repo gh.Repo) bool {
 						return strings.EqualFold(discoveredRepoName(owner, repo), status.Repo)
@@ -254,7 +266,7 @@ func (s *Service) probeRepoAccess(ctx context.Context, repos []store.RepoConfig,
 					}
 				}
 				s.mu.Unlock()
-				if previous.Blocked && !status.Blocked {
+				if recovered || readableUnlistedPrivate {
 					s.Wake()
 				}
 			}

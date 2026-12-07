@@ -564,6 +564,104 @@ func TestOwnerVisibilitySnapshotPreservesOnlyEligiblePrivateReposAcrossRestarts(
 	}
 }
 
+func TestReadableUnknownPrivateRepoRefreshesAffiliationAndPollsImmediately(t *testing.T) {
+	f := newFixture(t, "all")
+	s := f.svc
+	cfg := store.Config{Watch: store.WatchConfig{Owners: []string{"o"}}}
+	s.loadConfig = func() (store.Config, error) { return cfg, nil }
+	var readable atomic.Bool
+	var affiliations, polls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/user":
+			fmt.Fprint(w, `{"login":"reviewer"}`)
+		case "/users/o":
+			fmt.Fprint(w, `{"type":"User"}`)
+		case "/users/o/repos":
+			fmt.Fprint(w, `[]`)
+		case "/user/repos":
+			affiliations.Add(1)
+			if readable.Load() {
+				fmt.Fprint(w, `[{"full_name":"o/r","private":true}]`)
+			} else {
+				fmt.Fprint(w, `[]`)
+			}
+		case "/graphql":
+			readable.Store(true)
+			fmt.Fprint(w, `{"data":{"viewer":{"login":"reviewer"},"repository":{"nameWithOwner":"o/r","isPrivate":true,"viewerPermission":"READ"}}}`)
+		case "/repos/o/r/pulls":
+			polls.Add(1)
+			fmt.Fprint(w, "["+prJSON(1, "other", "MEMBER", "a", false)+"]")
+		default:
+			t.Errorf("unexpected request: %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	s.github = &gh.Client{BaseURL: server.URL, HTTP: server.Client()}
+	if err := f.db.UpsertPull(store.Pull{Repo: "o/r", Number: 1, State: "open", HeadSHA: "a"}); err != nil {
+		t.Fatal(err)
+	}
+	f.poll(t)
+	if affiliations.Load() != 2 || polls.Load() != 1 || len(s.vanishedUnknown) != 0 ||
+		strings.Join(s.WatchedRepoNames(cfg), ",") != "o/r" {
+		t.Fatalf("readable repo did not rejoin discovery: affiliations=%d polls=%d watched=%v unknown=%v",
+			affiliations.Load(), polls.Load(), s.WatchedRepoNames(cfg), s.vanishedUnknown)
+	}
+	select {
+	case <-s.wakeCh:
+	default:
+		t.Fatal("rediscovery did not wake the worker")
+	}
+}
+
+func TestRevokedPrivateInvitationDropsLinkAndConfirmsMissing(t *testing.T) {
+	f := newFixture(t, "all")
+	s := f.svc
+	s.loadConfig = func() (store.Config, error) {
+		return store.Config{Watch: store.WatchConfig{Owners: []string{"o"}}}, nil
+	}
+	var revoked atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/user":
+			fmt.Fprint(w, `{"login":"reviewer"}`)
+		case "/users/o":
+			fmt.Fprint(w, `{"type":"User"}`)
+		case "/users/o/repos", "/user/repos":
+			fmt.Fprint(w, `[]`)
+		case "/user/repository_invitations":
+			if revoked.Load() {
+				fmt.Fprint(w, `[]`)
+			} else {
+				fmt.Fprint(w, `[{"repository":{"full_name":"o/r","private":true},"html_url":"https://github.com/o/r/invitations"}]`)
+			}
+		case "/graphql":
+			fmt.Fprint(w, `{"data":{"viewer":{"login":"reviewer"},"repository":null},"errors":[{"type":"NOT_FOUND","path":["repository"]}]}`)
+		default:
+			t.Errorf("unexpected request: %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	s.github = &gh.Client{BaseURL: server.URL, HTTP: server.Client()}
+	if err := f.db.UpsertPull(store.Pull{Repo: "o/r", Number: 1, State: "open", HeadSHA: "a"}); err != nil {
+		t.Fatal(err)
+	}
+	f.poll(t)
+	if status := s.RepoAccess(); len(status) != 1 || status[0].WriteReview != gh.AccessPending || status[0].InviteURL == "" ||
+		!s.vanishedPrivate["o/r"] || !s.vanishedUnknown["o/r"].IsZero() {
+		t.Fatalf("pending invitation did not establish prior private visibility: access=%+v private=%v unknown=%v",
+			status, s.vanishedPrivate, s.vanishedUnknown)
+	}
+	revoked.Store(true)
+	f.advance(blockedAccessInterval)
+	f.poll(t)
+	if status := s.RepoAccess(); len(status) != 1 || !status[0].Blocked || status[0].WriteReview != gh.AccessNoAccess || status[0].InviteURL != "" {
+		t.Fatalf("revoked invitation did not converge to no_access without its old link: %+v", status)
+	}
+}
+
 func TestPausedAccessRecoveryReleasesUnknownRepoJobs(t *testing.T) {
 	f := newFixture(t, "all")
 	s := f.svc

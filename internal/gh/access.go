@@ -32,6 +32,7 @@ type RepoAccess struct {
 
 	PublicPullAccess       bool   `json:"-"`
 	KnownPublic            bool   `json:"-"`
+	KnownPrivate           bool   `json:"-"`
 	ExcludedFromOwnerWatch bool   `json:"-"`
 	RenamedTo              string `json:"-"`
 }
@@ -130,6 +131,7 @@ func (a *AccessCheck) Repo(ctx context.Context, owner, repo string, now time.Tim
 		return status
 	}
 	if verified && r.IsPrivate != nil {
+		status.KnownPrivate = *r.IsPrivate
 		knownPublic = !*r.IsPrivate
 		if r.PullRequests != nil && r.PullRequests.TotalCount != nil {
 			status.ReadPulls = AccessAvailable
@@ -152,7 +154,10 @@ func (a *AccessCheck) Repo(ctx context.Context, owner, repo string, now time.Tim
 	if status.WriteReview != AccessAvailable && !IsTransient(err) {
 		if invite, ok := a.invitation(ctx, fullName); ok {
 			status.WriteReview, status.InviteURL = AccessPending, githubInviteURL(invite.HTMLURL)
-			knownPublic = knownPublic || (invite.Repository.Private != nil && !*invite.Repository.Private)
+			if invite.Repository.Private != nil {
+				knownPublic = knownPublic || !*invite.Repository.Private
+				status.KnownPrivate = status.KnownPrivate || *invite.Repository.Private
+			}
 		}
 	}
 	if a.client.currentToken() != a.token {
