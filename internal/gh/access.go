@@ -110,10 +110,6 @@ func (a *AccessCheck) Repo(ctx context.Context, owner, repo string, now time.Tim
 			if *r.IsPrivate {
 				status.WriteReview = AccessAvailable
 			}
-		case "":
-			if !knownPublic && string(r.ViewerPermission) == "null" {
-				status.WriteReview = AccessNoAccess
-			}
 		}
 	}
 	if status.WriteReview != AccessAvailable && !IsTransient(err) {

@@ -20,6 +20,7 @@ func TestRepoAccessDoesNotInferLossOrInvitationsFromAmbiguousFailures(t *testing
 		{name: "rate limited", code: 429},
 		{name: "network disconnect"},
 		{name: "GraphQL partial error", code: 200, body: `{"data":{"viewer":{"login":"reviewer"},"repository":{"nameWithOwner":"o/r","isPrivate":true,"viewerPermission":null}},"errors":[{"message":"rate limit"}]}`},
+		{name: "private repository with null permission", code: 200, body: `{"data":{"viewer":{"login":"reviewer"},"repository":{"nameWithOwner":"o/r","isPrivate":true,"viewerPermission":null,"pullRequests":{"totalCount":0}}}}`},
 		{name: "public read without affiliation evidence", code: 200, body: `{"data":{"viewer":{"login":"reviewer"},"repository":{"nameWithOwner":"o/r","isPrivate":false,"viewerPermission":"READ","pullRequests":{"totalCount":0}}}}`},
 		{name: "public read without collaborator role", code: 200, body: `{"data":{"viewer":{"login":"reviewer"},"repository":{"nameWithOwner":"o/r","isPrivate":false,"viewerPermission":null,"pullRequests":{"totalCount":0}}}}`},
 	} {

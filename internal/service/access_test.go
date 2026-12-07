@@ -60,8 +60,14 @@ func TestOwnerDiscoveryPreservesBlockedRepoWhenVisibilityIsLost(t *testing.T) {
 			fmt.Fprint(w, `{"login":"reviewer"}`)
 		case "/users/o":
 			fmt.Fprint(w, `{"type":"User"}`)
-		case "/user/repos", "/user/repository_invitations":
+		case "/user/repos":
 			fmt.Fprint(w, `[]`)
+		case "/user/repository_invitations":
+			if phase.Load() == 0 {
+				fmt.Fprint(w, `[{"repository":{"full_name":"o/r","private":true}}]`)
+			} else {
+				fmt.Fprint(w, `[]`)
+			}
 		case "/users/o/repos":
 			if phase.Load() == 1 {
 				fmt.Fprint(w, `[]`)
@@ -139,8 +145,10 @@ func TestOwnerDiscoveryReconcilesConfirmedRenameOfBlockedRepo(t *testing.T) {
 			fmt.Fprint(w, `{"login":"reviewer"}`)
 		case "/users/o":
 			fmt.Fprint(w, `{"type":"User"}`)
-		case "/user/repos", "/user/repository_invitations":
+		case "/user/repos":
 			fmt.Fprint(w, `[]`)
+		case "/user/repository_invitations":
+			fmt.Fprint(w, `[{"repository":{"full_name":"o/old","private":true}}]`)
 		case "/users/o/repos":
 			if renamed.Load() {
 				fmt.Fprint(w, `[{"full_name":"o/new","private":true}]`)
@@ -225,12 +233,18 @@ func TestReviewerAccessStartupRevocationAndRecovery(t *testing.T) {
 			}
 			fmt.Fprintf(w, `{"data":{"viewer":{"login":"Reviewer"},"repository":{"nameWithOwner":"o/%s","isPrivate":true,"viewerPermission":%s,"pullRequests":{"totalCount":0}}}}`, name, role)
 		case "/user/repository_invitations":
-			fmt.Fprint(w, `[{"repository":{"full_name":"O/Invited"},"html_url":"https://github.com/o/invited/invitations"}]`)
+			if phase.Load() == 1 {
+				fmt.Fprint(w, `[{"repository":{"full_name":"O/Invited"},"html_url":"https://github.com/o/invited/invitations"},{"repository":{"full_name":"o/working","private":true}}]`)
+			} else {
+				fmt.Fprint(w, `[{"repository":{"full_name":"O/Invited"},"html_url":"https://github.com/o/invited/invitations"}]`)
+			}
 		case "/repos/o/working/pulls":
 			workingPolls.Add(1)
 			fmt.Fprint(w, `[]`)
 		case "/repos/o/good/pulls":
 			goodPolls.Add(1)
+			fmt.Fprint(w, `[]`)
+		case "/repos/o/missing/pulls":
 			fmt.Fprint(w, `[]`)
 		default:
 			if strings.HasSuffix(r.URL.Path, "/pulls") {
@@ -297,7 +311,7 @@ func TestReviewerAccessStartupRevocationAndRecovery(t *testing.T) {
 		return gh.RepoAccess{}
 	}
 	statusFor("working", gh.AccessAvailable, gh.AccessAvailable, false)
-	statusFor("missing", gh.AccessAvailable, gh.AccessNoAccess, true)
+	statusFor("missing", gh.AccessAvailable, gh.AccessUndetermined, false)
 	if status := statusFor("invited", gh.AccessUndetermined, gh.AccessPending, true); status.InviteURL != "https://github.com/o/invited/invitations" {
 		t.Fatal(status)
 	}
@@ -305,7 +319,7 @@ func TestReviewerAccessStartupRevocationAndRecovery(t *testing.T) {
 	phase.Store(1)
 	f.advance(2 * time.Minute)
 	f.poll(t)
-	statusFor("working", gh.AccessAvailable, gh.AccessNoAccess, true)
+	statusFor("working", gh.AccessAvailable, gh.AccessPending, true)
 	draft := store.Draft{Owner: "o", Repo: "working", Number: 1, HeadSHA: "a", Findings: nil}
 	if err := f.db.SaveDraft(&draft); err != nil {
 		t.Fatal(err)
