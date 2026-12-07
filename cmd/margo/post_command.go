@@ -187,11 +187,12 @@ func runPostIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 		return true
 	}
-	deps := runner.Deps{Config: cfg, DB: db, GitHub: client, Stderr: stderr, CanWriteReview: postAccessGuard(ctx, client, cfg.GitHub.User)}
+	deps := runner.Deps{Config: cfg, DB: db, GitHub: client, Stderr: stderr}
 	var result runner.PostResult
 	if *reconcile {
 		result, err = runner.Reconcile(ctx, deps, draftID, intentID)
 	} else {
+		deps.CanWriteReview = postAccessGuard(ctx, client, cfg.GitHub.User)
 		result, err = runner.Post(ctx, deps, draftID, drops, confirm)
 	}
 	code := 0

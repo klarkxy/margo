@@ -249,6 +249,65 @@ func TestPostOutputsKnownReceiptOnReadbackError(t *testing.T) {
 	}
 }
 
+func TestPostReconcileUsesCLITokenDespiteDaemonAccessBlock(t *testing.T) {
+	db, draft := saveCLIClaimableDraft(t)
+	_, token, err := db.ClaimDraft(draft.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	intent, err := db.BeginPublish(draft.ID, token, store.PublishIntent{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.ReleaseDraft(draft.ID, token); err != nil {
+		t.Fatal(err)
+	}
+	h := api.NewServer(db, &gh.Client{}, nil, &api.ConfigFile{
+		Load: func() (store.Config, string, error) { return store.DefaultConfig(), "revision", nil },
+	})
+	h.SetRepoAccess(func() []gh.RepoAccess {
+		return []gh.RepoAccess{{Repo: "o/r", Reviewer: "reviewer", Blocked: true, SettingsURL: "https://github.com/o/r/settings/access"}}
+	}, nil)
+	_, stop, err := api.ListenIn(t.Context(), h, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/user":
+			fmt.Fprint(w, `{"login":"reviewer"}`)
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7/reviews":
+			fmt.Fprintf(w, `[{"id":123,"commit_id":%q,"body":%q,"state":"COMMENTED","submitted_at":"2026-01-03T03:04:05Z","user":{"login":"reviewer"}}]`,
+				draft.HeadSHA, "<!-- margo-publish:"+intent.ID+" -->")
+		default:
+			t.Errorf("unexpected GitHub request: %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	old := newGitHubClient
+	defer func() { newGitHubClient = old }()
+	newGitHubClient = func(context.Context, string) (*gh.Client, error) {
+		return &gh.Client{BaseURL: server.URL, HTTP: server.Client()}, nil
+	}
+	var stdout, stderr bytes.Buffer
+	if code := runPostIO([]string{draft.ID, "--reconcile", "--json"}, nil, &stdout, &stderr); code != 0 {
+		t.Fatalf("exit=%d stdout=%q stderr=%q", code, &stdout, &stderr)
+	}
+	var result struct {
+		ReviewID   int64 `json:"review_id"`
+		Reconciled bool  `json:"reconciled"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &result); err != nil || result.ReviewID != 123 || !result.Reconciled {
+		t.Fatalf("reconciled receipt = %q, %v", stdout.String(), err)
+	}
+	saved, err := db.LoadDraft(draft.ID)
+	if err != nil || saved.Posted == nil || saved.Posted.ReviewID != 123 || saved.PublishIntent != nil {
+		t.Fatalf("reconciled draft = %+v, %v", saved, err)
+	}
+}
+
 func TestPostRejectedIntentCleanupDoesNotAuthorizeFreshPublish(t *testing.T) {
 	db, draft := saveCLIClaimableDraft(t)
 	seedRejectedIntent := func() {
