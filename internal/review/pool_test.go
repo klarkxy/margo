@@ -326,9 +326,9 @@ func TestWorkerPoolUnconsumedReservationDoesNotFireOnRelease(t *testing.T) {
 	})
 
 	for range 50 {
-		_, release, ok := pool.TryReserve(context.Background())
+		_, release, ok := pool.Admit(context.Background())
 		if !ok {
-			t.Fatal("expected TryReserve to succeed")
+			t.Fatal("expected Admit to succeed")
 		}
 		if pool.InUse() != 1 {
 			t.Fatalf("InUse = %d, want 1", pool.InUse())
@@ -346,9 +346,9 @@ func TestWorkerPoolUnconsumedReservationDoesNotFireOnRelease(t *testing.T) {
 	}
 
 	// Verify FIFO waiter arriving while reservation is held still wakes when reservation is canceled.
-	_, releaseHeld, ok := pool.TryReserve(context.Background())
+	_, releaseHeld, ok := pool.Admit(context.Background())
 	if !ok {
-		t.Fatal("expected TryReserve to succeed")
+		t.Fatal("expected Admit to succeed")
 	}
 	waiterDone := make(chan error, 1)
 	go func() {
@@ -383,5 +383,240 @@ func TestWorkerPoolUnconsumedReservationDoesNotFireOnRelease(t *testing.T) {
 	}
 	if got := releases.Load(); got != 1 {
 		t.Fatalf("expected 1 onRelease after real worker Release, got %d", got)
+	}
+}
+
+func waitForWaiters(t *testing.T, pool *WorkerPool, n int) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		pool.mu.Lock()
+		got := len(pool.waiters)
+		pool.mu.Unlock()
+		if got == n {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %d queued waiters", n)
+}
+
+func TestWorkerPoolLaneFairnessPrefersLeastBusyLane(t *testing.T) {
+	pool := NewWorkerPool(2)
+
+	// Lane A holds both slots.
+	ctxA, closeA, ok := pool.Admit(context.Background())
+	if !ok {
+		t.Fatal("lane A admission failed")
+	}
+	defer closeA()
+	if err := pool.Acquire(ctxA); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.Acquire(ctxA); err != nil {
+		t.Fatal(err)
+	}
+
+	// Lane A queues 10 waiters; lane B queues one waiter afterwards.
+	releaseA := make(chan error, 10)
+	for i := 0; i < 10; i++ {
+		go func() {
+			releaseA <- pool.Acquire(ctxA)
+		}()
+	}
+	waitForWaiters(t, pool, 10)
+
+	ctxB, closeB, ok := pool.Admit(context.Background())
+	if !ok {
+		t.Fatal("lane B admission failed")
+	}
+	defer closeB()
+	acquiredB := make(chan error, 1)
+	go func() {
+		acquiredB <- pool.Acquire(ctxB)
+	}()
+	waitForWaiters(t, pool, 11)
+
+	// The next released slot must go to lane B despite arriving last.
+	pool.Release()
+	select {
+	case err := <-acquiredB:
+		if err != nil {
+			t.Fatalf("lane B acquire: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("lane B waiter did not get the next released slot")
+	}
+
+	// Drain: release everything and let lane A waiters consume the rest.
+	pool.Release()
+	for i := 0; i < 10; i++ {
+		if err := <-releaseA; err != nil {
+			t.Fatalf("lane A waiter: %v", err)
+		}
+		pool.Release()
+	}
+	pool.Release()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if pool.InUse() == 0 {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("slot leak: InUse=%d", pool.InUse())
+}
+
+func TestWorkerPoolAdmitLanesBeyondWaiters(t *testing.T) {
+	pool := NewWorkerPool(2)
+
+	// Saturate the pool and queue a waiter so plain slot admission is blocked.
+	if err := pool.Acquire(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.Acquire(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = pool.Acquire(context.Background()) }()
+	waitForWaiters(t, pool, 1)
+
+	// Up to limit lanes are admitted even while waiters exist.
+	var closers []func()
+	for i := 0; i < 2; i++ {
+		_, closer, ok := pool.Admit(context.Background())
+		if !ok {
+			t.Fatalf("admission %d refused while open lanes below limit", i)
+		}
+		closers = append(closers, closer)
+	}
+	// The next admission exceeds the open-lane limit and must be refused.
+	if _, _, ok := pool.Admit(context.Background()); ok {
+		t.Fatal("admission beyond the open-lane limit unexpectedly succeeded")
+	}
+
+	// Closing one lane reopens admission.
+	closers[0]()
+	_, closer, ok := pool.Admit(context.Background())
+	if !ok {
+		t.Fatal("admission after lane close failed")
+	}
+	closer()
+	closers[1]()
+
+	// Idempotent closer: double close must not corrupt counts.
+	closers[0]()
+	if got := pool.OpenLanes(); got != 0 {
+		t.Fatalf("OpenLanes = %d, want 0", got)
+	}
+}
+
+func TestWorkerPoolAdmitCloserReturnsUnconsumedReservation(t *testing.T) {
+	pool := NewWorkerPool(1)
+	_, closer, ok := pool.Admit(context.Background())
+	if !ok {
+		t.Fatal("admission failed")
+	}
+	if pool.InUse() != 1 {
+		t.Fatalf("InUse = %d, want 1 (reservation)", pool.InUse())
+	}
+	closer()
+	if pool.InUse() != 0 {
+		t.Fatalf("InUse = %d after close, want 0", pool.InUse())
+	}
+	closer()
+	if pool.InUse() != 0 || pool.OpenLanes() != 0 {
+		t.Fatalf("double close corrupted state: InUse=%d OpenLanes=%d", pool.InUse(), pool.OpenLanes())
+	}
+}
+
+func TestWorkerPoolAdmitRefusedWakeOnLaneClose(t *testing.T) {
+	pool := NewWorkerPool(1)
+	signal := make(chan struct{}, 4)
+	pool.SetOnRelease(func() {
+		select {
+		case signal <- struct{}{}:
+		default:
+		}
+	})
+
+	// Block slots so lane A admits without a reservation.
+	if err := pool.Acquire(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = pool.Acquire(context.Background()) }()
+	waitForWaiters(t, pool, 1)
+
+	_, closeA, ok := pool.Admit(context.Background())
+	if !ok {
+		t.Fatal("lane A admission failed")
+	}
+	// Second lane admission is refused at the open-lane limit.
+	if _, _, ok := pool.Admit(context.Background()); ok {
+		t.Fatal("second admission unexpectedly succeeded")
+	}
+	// Closing lane A must wake the scheduler exactly because admission was refused.
+	closeA()
+	select {
+	case <-signal:
+	case <-time.After(time.Second):
+		t.Fatal("lane close after refused admission did not fire onRelease")
+	}
+}
+
+func TestWorkerPoolEnsureLaneNoopWhenPresent(t *testing.T) {
+	pool := NewWorkerPool(2)
+	ctx, closer, ok := pool.Admit(context.Background())
+	if !ok {
+		t.Fatal("admission failed")
+	}
+	ctx2, noop := pool.EnsureLane(ctx)
+	if ctx2 != ctx {
+		t.Fatal("EnsureLane replaced an existing lane context")
+	}
+	noop()
+	if pool.OpenLanes() != 1 {
+		t.Fatalf("OpenLanes = %d, want 1 (noop closer)", pool.OpenLanes())
+	}
+	closer()
+	if pool.OpenLanes() != 0 {
+		t.Fatalf("OpenLanes = %d after close, want 0", pool.OpenLanes())
+	}
+
+	ctx3, close3 := pool.EnsureLane(context.Background())
+	if ctx3 == context.Background() {
+		t.Fatal("EnsureLane did not bind a lane")
+	}
+	if pool.OpenLanes() != 1 {
+		t.Fatalf("OpenLanes = %d, want 1", pool.OpenLanes())
+	}
+	close3()
+	if pool.OpenLanes() != 0 {
+		t.Fatalf("OpenLanes = %d after close, want 0", pool.OpenLanes())
+	}
+}
+
+func TestWorkerPoolNoSlotLeakUnderCancelWithLanes(t *testing.T) {
+	pool := NewWorkerPool(1)
+	for i := 0; i < 100; i++ {
+		ctxA, closeA, ok := pool.Admit(context.Background())
+		if !ok {
+			t.Fatal("admission failed")
+		}
+		if err := pool.Acquire(ctxA); err != nil {
+			t.Fatal(err)
+		}
+		ctxB, cancelB := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- pool.Acquire(ctxB) }()
+		waitForWaiters(t, pool, 1)
+		go cancelB()
+		pool.Release()
+		if err := <-done; err == nil {
+			pool.Release()
+		}
+		closeA()
+		if pool.InUse() != 0 {
+			t.Fatalf("iter %d: slot leak InUse=%d", i, pool.InUse())
+		}
 	}
 }

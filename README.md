@@ -227,7 +227,7 @@ Store settings in `os.UserConfigDir()/margo/config.json`. Non-loopback `provider
 }
 ```
 
-- **Precedence**: `model` uses `--model` > `repos[]` > `people[]` (`margo pr` only) > top-level; `effort` uses `--effort` > `repos[]` > `people[]` (`margo pr` only) > `models[<id>]` > top-level; `idle_timeout` uses `models[<id>]` > top-level > default `2m`; `timeout` uses `--timeout` > top-level (empty means no limit).
+- **Precedence**: `model` uses `--model` > `repos[]` > `people[]` (`margo pr` only) > top-level; `effort` uses `--effort` > `repos[]` > `people[]` (`margo pr` only) > `models[<id>]` > top-level; `idle_timeout` uses `models[<id>]` > top-level > default `2m`; `timeout` uses `--timeout` > top-level (empty means no limit). `timeout` limits active review time: time spent waiting for a worker slot does not count, while `watch.job_timeout` bounds total wall-clock time per job.
 - **Review intensity**: `intensity` is `light` (default), `medium`, or `heavy`. When a diff is too large for a single survey and Margo falls back to file groups, light caps a review at 6 reviewer groups, medium at 12, and heavy is uncapped. Over the cap, groups are merged; anything that still does not fit is reported as not reviewed and blocks approval. Override it per PR with `--intensity` on `margo review` / `margo pr`, `"intensity"` on `POST /api/jobs`, or the tray's enqueue and rerun controls.
 - **GitHub auth**: When `github.user` is unset, checks `GH_TOKEN`, `GITHUB_TOKEN`, then `gh auth token`; when `github.user` is set, uses only `gh auth token --hostname github.com --user <user>` (ignoring environment tokens). Tokens are never written to prompts, drafts, logs, or `.git/config`.
 

@@ -84,7 +84,7 @@ func runReview(args []string) int {
 	modelFlag := fs.String("model", "", "model id")
 	effortFlag := fs.String("effort", "", "reasoning effort")
 	planFlag := fs.String("plan", "", "planning mode: survey or groups")
-	timeoutFlag := fs.String("timeout", "", "whole review timeout")
+	timeoutFlag := fs.String("timeout", "", "active review time limit (time waiting for a worker slot does not count)")
 	intensityFlag := fs.String("intensity", "", "review intensity: light, medium, or heavy")
 	if err := fs.Parse(args); err != nil {
 		return flagExitCode(err)

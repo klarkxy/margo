@@ -397,3 +397,49 @@ func TestReviewPRRunsFullAfterGroupLimitSkips(t *testing.T) {
 		t.Fatalf("draft full reason %q", prResult.Draft.FullReason)
 	}
 }
+
+func TestReviewPRRunsFullAfterTimedOutSkips(t *testing.T) {
+	local, baseSHA, headSHA := setupReviewPRRepo(t)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7":
+			fmt.Fprintf(w, `{"number":7,"title":"title","body":"body","state":"open","draft":false,"html_url":"https://example.test/o/r/pull/7","user":{"login":"alice"},"head":{"sha":%q},"base":{"sha":%q,"ref":"main"}}`, headSHA, baseSHA)
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7/comments":
+			_, _ = w.Write([]byte(`[]`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+	restore := store.SetCacheDirForTest(t.TempDir())
+	defer restore()
+	db, err := store.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	baseDraft := store.Draft{Owner: "o", Repo: "r", Number: 7, HeadSHA: baseSHA, BaseSHA: baseSHA, Model: "fake", Language: "en", Findings: []finding.Finding{},
+		Excluded: []store.DraftExcluded{{Path: "big.go", Reason: diff.ExclusionTimedOut}}}
+	if err := db.SaveDraft(&baseDraft); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.MarkDraftPosted(baseDraft.ID, store.PostRecord{ReviewID: 1, PostedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	oldExecuteReview := executeReview
+	var gotInput source.ReviewInput
+	streamer := &runnerRouteStreamer{handler: func(llm.Request) []llm.Event { return runnerTerminalEvents(`{"findings":[]}`) }}
+	executeReview = func(ctx context.Context, cfg store.Config, opts ReviewOptions, input *source.ReviewInput) (review.Result, error) {
+		gotInput = *input
+		return review.Run(ctx, review.Options{Input: input, Client: streamer, Model: "fake", Plan: "groups", Language: cfg.Language})
+	}
+	defer func() { executeReview = oldExecuteReview }()
+	cfg := store.Config{Model: "fake", Repos: []store.RepoConfig{{Name: "o/r", Path: local}}}
+	if _, err := ReviewPR(context.Background(), Deps{Config: cfg, DB: db, GitHub: &gh.Client{BaseURL: ts.URL, HTTP: ts.Client()}}, PRRequest{Owner: "o", Repo: "r", Number: 7}); err != nil {
+		t.Fatal(err)
+	}
+	if gotInput.Since != "" || !strings.Contains(gotInput.FullReason, "timed out") {
+		t.Fatalf("since %q full reason %q", gotInput.Since, gotInput.FullReason)
+	}
+}

@@ -73,11 +73,13 @@ type Result struct {
 	Duration             time.Duration
 	IncompleteDirections []string
 	Rechecks             []finding.Recheck
+	TimedOut             bool
 }
 
 type reviewerOutcome struct {
 	group      int
 	direction  string
+	files      []string
 	candidates []finding.Candidate
 	usage      llm.Usage
 	err        error
@@ -85,10 +87,14 @@ type reviewerOutcome struct {
 
 func Run(ctx context.Context, opts Options) (Result, error) {
 	started := time.Now()
+	parent := ctx
+	ctx, cancel := context.WithCancelCause(parent)
+	defer cancel(nil)
+	var budget *timeBudget
 	if opts.Timeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, opts.Timeout)
-		defer cancel()
+		budget = newTimeBudget(opts.Timeout, cancel)
+		defer budget.close()
+		ctx = context.WithValue(ctx, budgetKey{}, budget)
 	}
 	if opts.IdleTimeout == 0 {
 		opts.IdleTimeout = 120 * time.Second
@@ -107,6 +113,11 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	}
 	if opts.Pool == nil {
 		opts.Pool = NewWorkerPool(opts.Concurrency)
+	}
+	ctx, closeLane := opts.Pool.EnsureLane(ctx)
+	defer closeLane()
+	budgetFired := func() bool {
+		return budget != nil && budget.fired()
 	}
 	progress := func(stage string) {
 		if opts.Progress == nil {
@@ -209,7 +220,9 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		result.Agents = append(result.Agents, surveyReport)
 		if err != nil {
 			result.Failures = append(result.Failures, Failure{Agent: "survey", Error: llm.SanitizeErrorText(err.Error())})
-			fallbackToGroups = true
+			if !budgetFired() {
+				fallbackToGroups = true
+			}
 		} else {
 			surveyRes.Messages = markLastPartCache(surveyRes.Messages)
 			progress("plan")
@@ -222,19 +235,21 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 			plannerFallback := false
 			if err != nil {
 				result.Failures = append(result.Failures, Failure{Agent: "planner", Error: llm.SanitizeErrorText(err.Error())})
-				plannerFallback = true
-				// Survey succeeded: preserve Survey's tool transcript and cache
-				// prefix by falling back to a single default direction instead of
-				// discarding surveyRes.Messages and restarting from scratch.
-				directions = []Direction{{
-					Name:      "Full Change Review",
-					Focus:     "Review all modified files, edge cases, and interactions introduced by this change.",
-					Questions: []string{"Are there any correctness, concurrency, resource-lifecycle, or security bugs in the changed code?"},
-				}}
+				if !budgetFired() {
+					plannerFallback = true
+					// Survey succeeded: preserve Survey's tool transcript and cache
+					// prefix by falling back to a single default direction instead of
+					// discarding surveyRes.Messages and restarting from scratch.
+					directions = []Direction{{
+						Name:      "Full Change Review",
+						Focus:     "Review all modified files, edge cases, and interactions introduced by this change.",
+						Questions: []string{"Are there any correctness, concurrency, resource-lifecycle, or security bugs in the changed code?"},
+					}}
+				}
 			}
 			startRecheck(surveyRes.Messages)
 			reviewers, reviewerFailures, reviewerAgents, err = runDirectionReviewers(ctx, opts, common, directions, surveyRes, toolset, artifacts, addUsage, progress)
-			if err != nil && plannerFallback {
+			if err != nil && plannerFallback && !budgetFired() {
 				// If the single default direction also failed, fall back to grouped
 				// review so partial groups can still deliver findings and failed
 				// files are recorded in Excluded.
@@ -246,7 +261,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 			}
 		}
 	}
-	if fallbackToGroups && len(groups) > 0 {
+	if fallbackToGroups && len(groups) > 0 && !budgetFired() {
 		reviewers, reviewerFailures, reviewerAgents, err = runReviewers(ctx, opts, common, groups, toolset, artifacts, addUsage, progress, func() { startRecheck(nil) })
 		dropped := map[string]bool{}
 		for _, g := range droppedGroups {
@@ -258,9 +273,16 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 				result.Excluded = append(result.Excluded, sink.ExcludedFile{Path: path, Reason: diff.ExclusionGroupLimit})
 			}
 		}
-		for _, failure := range reviewerFailures {
-			for _, path := range failure.Files {
-				result.Excluded = append(result.Excluded, sink.ExcludedFile{Path: path, Reason: diff.ExclusionAgentFailed})
+		for _, outcome := range reviewers {
+			if outcome.err == nil {
+				continue
+			}
+			reason := diff.ExclusionAgentFailed
+			if budgetFired() && errors.Is(outcome.err, context.Canceled) {
+				reason = diff.ExclusionTimedOut
+			}
+			for _, path := range outcome.files {
+				result.Excluded = append(result.Excluded, sink.ExcludedFile{Path: path, Reason: reason})
 			}
 		}
 	} else {
@@ -291,18 +313,31 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 			result.Failures = append(result.Failures, *recheck.failure)
 		}
 	}
-	if err != nil {
+	writeFailures := func() {
 		if len(result.Failures) > 0 || artifacts.Debug {
 			_ = artifacts.WriteJSON("failures.json", result.Failures)
 		}
 		_ = artifacts.WriteDebugJSON("agents.json", result.Agents)
-		return result, err
 	}
-	if ctx.Err() != nil {
-		if len(result.Failures) > 0 || artifacts.Debug {
-			_ = artifacts.WriteJSON("failures.json", result.Failures)
+	if budgetFired() && parent.Err() == nil {
+		succeeded := 0
+		for _, outcome := range reviewers {
+			if outcome.err == nil {
+				succeeded++
+			}
 		}
-		_ = artifacts.WriteDebugJSON("agents.json", result.Agents)
+		if succeeded == 0 {
+			writeFailures()
+			return result, fmt.Errorf("%w: no reviewer finished within %s of active review time (timeout)", ErrReviewTimeout, opts.Timeout)
+		}
+		// Keep the partial result: findings of finished reviewers anchor below,
+		// unfinished groups are already recorded in Excluded/IncompleteDirections.
+		result.TimedOut = true
+	} else if err != nil {
+		writeFailures()
+		return result, err
+	} else if ctx.Err() != nil {
+		writeFailures()
 		return result, ctx.Err()
 	}
 	anchorSet := opts.Input.Diff
@@ -402,10 +437,20 @@ func acquireWorkerSlot(ctx context.Context, pool *WorkerPool) (func(), error) {
 	if pool == nil {
 		return func() {}, nil
 	}
-	if err := pool.Acquire(ctx); err != nil {
+	lane, err := pool.acquireLane(ctx)
+	if err != nil {
 		return nil, err
 	}
-	return pool.Release, nil
+	budget, _ := ctx.Value(budgetKey{}).(*timeBudget)
+	if budget != nil {
+		budget.start()
+	}
+	return func() {
+		if budget != nil {
+			budget.stop()
+		}
+		pool.releaseLane(lane)
+	}, nil
 }
 
 func runRecheck(ctx context.Context, opts Options, common CommonPrompts, toolset []agent.Tool, artifacts *Artifacts, addUsage func(string, llm.Usage), history []llm.Message) recheckOutcome {
@@ -777,6 +822,7 @@ func runDirectionReviewers(ctx context.Context, opts Options, common CommonPromp
 				reports[i].Error = llm.SanitizeErrorText(err.Error())
 				failures[i] = Failure{Agent: name, Group: k, Direction: directionLabel, Error: llm.SanitizeErrorText(err.Error())}
 				errs[i] = err
+				outcomes[i].err = err
 			}
 			logger, err := artifacts.Logger(name)
 			if err != nil {
@@ -863,6 +909,7 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 		name := fmt.Sprintf("reviewer-g%d", group.Index)
 		files := group.Paths()
 		outcomes[i].group = group.Index
+		outcomes[i].files = files
 		reports[i] = AgentReport{Name: name, Kind: "reviewer", Group: group.Index, Files: files}
 		fail := func(err error) {
 			reports[i].Failed = true
@@ -870,6 +917,7 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 			reports[i].Error = llm.SanitizeErrorText(err.Error())
 			failures[i] = Failure{Agent: name, Group: group.Index, Files: files, Error: llm.SanitizeErrorText(err.Error())}
 			errs[i] = err
+			outcomes[i].err = err
 		}
 		logger, err := artifacts.Logger(name)
 		if err != nil {

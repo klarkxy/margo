@@ -563,6 +563,13 @@ func TestRunRecoversRunningServiceJobs(t *testing.T) {
 	}
 }
 
+func TestTransientReviewTimeoutIsNonTransient(t *testing.T) {
+	err := fmt.Errorf("review: %w", review.ErrReviewTimeout)
+	if transient(err) {
+		t.Fatal("review timeout must not be transient (no retry loop)")
+	}
+}
+
 func TestTransientJoinedReviewerFailure(t *testing.T) {
 	err := fmt.Errorf("every reviewer failed: %w", errors.Join(&llm.HTTPError{StatusCode: 503}))
 	if !transient(err) {
@@ -1339,6 +1346,7 @@ func TestWorkerGlobalPoolSaturatedAndWakeOnRelease(t *testing.T) {
 	saturated := make(chan struct{})
 	releaseOne := make(chan struct{})
 	releaseAll := make(chan struct{})
+	job2Acquired := make(chan struct{})
 
 	f.svc.review = func(ctx context.Context, d runner.Deps, req runner.PRRequest) (runner.PRResult, error) {
 		if req.Number == 1 {
@@ -1356,6 +1364,15 @@ func TestWorkerGlobalPoolSaturatedAndWakeOnRelease(t *testing.T) {
 			d.Pool.Release()
 			return runner.PRResult{}, nil
 		}
+		if req.Number == 2 {
+			// A small job admitted while the big job saturates the slots queues
+			// for a worker and must win the next released slot (lane fairness).
+			if err := d.Pool.Acquire(ctx); err != nil {
+				return runner.PRResult{}, err
+			}
+			close(job2Acquired)
+			d.Pool.Release()
+		}
 		return runner.PRResult{}, nil
 	}
 
@@ -1370,12 +1387,21 @@ func TestWorkerGlobalPoolSaturatedAndWakeOnRelease(t *testing.T) {
 	default:
 	}
 
+	// Admission is lane-based: job2 is claimed even though every slot is held,
+	// because fewer lanes than the limit are open.
 	job2, _ := f.db.EnqueueJob(store.JobKindQueued, "o/r", 2, "b", "")
 	if err := f.svc.WorkOnce(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if j2, _ := f.db.GetJob(job2); j2.Status != store.JobStatusQueued {
-		t.Fatalf("job2 claimed while pool saturated: %#v", j2)
+	waitFor(t, func() bool { j2, _ := f.db.GetJob(job2); return j2.Status == store.JobStatusRunning })
+
+	// With both lanes open (at the pool limit), job3 cannot be admitted.
+	job3, _ := f.db.EnqueueJob(store.JobKindQueued, "o/r", 3, "c", "")
+	if err := f.svc.WorkOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if j3, _ := f.db.GetJob(job3); j3.Status != store.JobStatusQueued {
+		t.Fatalf("job3 claimed while all lanes open: %#v", j3)
 	}
 
 	close(releaseOne)
@@ -1386,10 +1412,21 @@ func TestWorkerGlobalPoolSaturatedAndWakeOnRelease(t *testing.T) {
 		t.Fatal("expected Wake() on pool Release()")
 	}
 
+	// Lane fairness: job2's waiter (empty lane) wins the released slot over the
+	// saturated lane and finishes.
+	select {
+	case <-job2Acquired:
+	case <-time.After(2 * time.Second):
+		close(releaseAll)
+		t.Fatal("job2 worker did not acquire the released slot")
+	}
+	waitFor(t, func() bool { j2, _ := f.db.GetJob(job2); return j2.Status == store.JobStatusDone })
+
+	// Job2's lane closed at job end, so job3 can now be admitted.
 	if err := f.svc.WorkOnce(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, func() bool { j2, _ := f.db.GetJob(job2); return j2.Status == store.JobStatusDone })
+	waitFor(t, func() bool { j3, _ := f.db.GetJob(job3); return j3.Status == store.JobStatusDone })
 	close(releaseAll)
 	waitFor(t, func() bool { j1, _ := f.db.GetJob(job1); return j1.Status == store.JobStatusDone })
 }

@@ -672,21 +672,141 @@ func TestDefaultIdleTimeoutPassedToReviewers(t *testing.T) {
 	}
 }
 
-func TestReviewTimeoutCreatesContextDeadline(t *testing.T) {
+func TestReviewTimeoutFinishesWithinActiveBudget(t *testing.T) {
 	streamer := &sequenceStreamer{responses: [][]llm.Event{terminalEvents("", `{"findings":[]}`)}}
 	artifacts, err := NewArtifacts()
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = Run(context.Background(), Options{Input: surveyTestInput(t), Client: streamer, Model: "fake", Plan: "groups", Timeout: time.Second, Artifacts: artifacts})
+	_, err = Run(context.Background(), Options{Input: surveyTestInput(t), Client: streamer, Model: "fake", Plan: "groups", Timeout: time.Minute, Artifacts: artifacts})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(streamer.requests) == 0 {
 		t.Fatal("no model request")
 	}
-	if len(streamer.deadlines) == 0 || !streamer.deadlines[0] {
-		t.Fatal("review timeout did not create a context deadline")
+}
+
+func timeoutTestInput(t *testing.T) *source.ReviewInput {
+	t.Helper()
+	dir := t.TempDir()
+	cmd := exec.Command("git", "init")
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init: %s", out)
+	}
+	makeFile := func(path string) *diff.File {
+		f := &diff.File{Path: path, Status: diff.StatusModified, Added: 1100}
+		h := &diff.Hunk{HeadStart: 1, HeadCount: 1100}
+		for i := 1; i <= 1100; i++ {
+			h.Lines = append(h.Lines, diff.Line{Kind: diff.LineAdded, Text: "line of test content", HeadLine: i})
+		}
+		f.Hunks = []*diff.Hunk{h}
+		return f
+	}
+	return &source.ReviewInput{Mode: source.ModeWorktree, RepoDir: dir, MainDir: dir, Base: "base", Diff: &diff.Set{Files: []*diff.File{makeFile("a/a.go"), makeFile("z/z.go")}}}
+}
+
+// selectiveBlockStreamer blocks requests whose task mentions "review group 2 of "
+// until the context is canceled; other requests finish immediately with one finding.
+type selectiveBlockStreamer struct{}
+
+func (s *selectiveBlockStreamer) Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.Event, error] {
+	group2 := false
+	if len(req.Messages) > 0 && len(req.Messages[0].Parts) > 0 {
+		group2 = strings.Contains(req.Messages[0].Parts[len(req.Messages[0].Parts)-1].Text, "review group 2 of ")
+	}
+	return func(yield func(llm.Event, error) bool) {
+		if group2 {
+			<-ctx.Done()
+			yield(llm.Event{}, ctx.Err())
+			return
+		}
+		for _, ev := range terminalEvents("submit_findings", `{"findings":[{"kind":"bug","severity":"low","path":"a/a.go","start_line":1,"end_line":1,"title":"title","scenario":"scenario","evidence":[]}]}`) {
+			if !yield(ev, nil) {
+				return
+			}
+		}
+	}
+}
+
+type blockAllStreamer struct{}
+
+func (s *blockAllStreamer) Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.Event, error] {
+	return func(yield func(llm.Event, error) bool) {
+		<-ctx.Done()
+		yield(llm.Event{}, ctx.Err())
+	}
+}
+
+func TestReviewTimeoutWaitingForSlotDoesNotCount(t *testing.T) {
+	pool := NewWorkerPool(1)
+	otherCtx, closeOther, ok := pool.Admit(context.Background())
+	if !ok {
+		t.Fatal("other lane admission failed")
+	}
+	defer closeOther()
+	if err := pool.Acquire(otherCtx); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		time.Sleep(400 * time.Millisecond)
+		pool.Release()
+	}()
+	artifacts, err := NewArtifacts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer artifacts.Close()
+	// The only slot is held by another lane for 400ms, far beyond the 150ms
+	// timeout; if queueing time counted, the review would die before starting.
+	streamer := &sequenceStreamer{responses: [][]llm.Event{terminalEvents("", `{"findings":[]}`)}}
+	result, err := Run(context.Background(), Options{Input: timeoutTestInput(t), Client: streamer, Model: "fake", Plan: "groups", Timeout: 150 * time.Millisecond, Pool: pool, Artifacts: artifacts})
+	if err != nil {
+		t.Fatalf("queueing time counted toward timeout: %v", err)
+	}
+	if result.TimedOut {
+		t.Fatal("review marked timed out")
+	}
+}
+
+func TestReviewTimeoutKeepsPartialResults(t *testing.T) {
+	artifacts, err := NewArtifacts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := Run(context.Background(), Options{Input: timeoutTestInput(t), Client: &selectiveBlockStreamer{}, Model: "fake", Plan: "groups", Timeout: 300 * time.Millisecond, Artifacts: artifacts})
+	if err != nil {
+		t.Fatalf("partial timeout review returned error: %v", err)
+	}
+	if !result.TimedOut {
+		t.Fatal("result not marked TimedOut")
+	}
+	if len(result.Findings) != 1 || result.Findings[0].Path != "a/a.go" {
+		t.Fatalf("findings from finished group missing: %#v", result.Findings)
+	}
+	var excluded bool
+	for _, x := range result.Excluded {
+		if x.Path == "z/z.go" && x.Reason == diff.ExclusionTimedOut {
+			excluded = true
+		}
+	}
+	if !excluded {
+		t.Fatalf("unfinished group files not excluded as timed out: %#v", result.Excluded)
+	}
+}
+
+func TestReviewTimeoutAllGroupsBlocked(t *testing.T) {
+	artifacts, err := NewArtifacts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = Run(context.Background(), Options{Input: timeoutTestInput(t), Client: &blockAllStreamer{}, Model: "fake", Plan: "groups", Timeout: 200 * time.Millisecond, Artifacts: artifacts})
+	if err == nil {
+		t.Fatal("expected timeout error")
+	}
+	if !errors.Is(err, ErrReviewTimeout) {
+		t.Fatalf("error %v does not wrap ErrReviewTimeout", err)
 	}
 }
 
