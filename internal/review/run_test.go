@@ -842,14 +842,17 @@ func TestRecheckRunsWhenDiffHasNoGroups(t *testing.T) {
 	}
 }
 
-func TestRecheckRebuttedRequiresReplyAndExplanation(t *testing.T) {
+func TestRecheckRebuttedRequiresReplyAndVerifiedEvidence(t *testing.T) {
 	dir := t.TempDir()
 	cmd := exec.Command("git", "init")
 	cmd.Dir = dir
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("git init: %s", out)
 	}
-	reply := []source.ThreadReply{{Author: "alice", Body: "Already guarded."}}
+	if err := os.WriteFile(filepath.Join(dir, "caller.go"), []byte(strings.Repeat("\n", 11)+"if ok {\n\tcall()\n}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reply := []source.ThreadReply{{Author: "alice", Body: "The caller guards this with ok."}}
 	input := &source.ReviewInput{
 		Mode: source.ModeWorktree, RepoDir: dir, MainDir: dir, Base: "base", Diff: &diff.Set{},
 		Prior: []source.PriorFinding{
@@ -857,21 +860,43 @@ func TestRecheckRebuttedRequiresReplyAndExplanation(t *testing.T) {
 			{Finding: findingForTest("unsupported"), Replies: reply},
 			{Finding: findingForTest("no-reply")},
 			{Finding: findingForTest("no-note"), Replies: reply},
+			{Finding: findingForTest("blank-reply"), Replies: []source.ThreadReply{{Author: "alice", Body: " "}}},
+			{Finding: findingForTest("no-evidence"), Replies: reply},
+			{Finding: findingForTest("unread-line"), Replies: reply},
+			{Finding: findingForTest("failed-read"), Replies: reply},
 		},
 	}
-	streamer := &routeStreamer{handler: func(req llm.Request) []llm.Event {
-		return terminalEvents("submit_rechecks", `{"rechecks":[
-			{"id":"verified","status":"rebutted","note":"The caller already checks the precondition at caller.go:12."},
+	final := terminalEvents("submit_rechecks", `{"rechecks":[
+			{"id":"verified","status":"rebutted","note":"The caller already checks the precondition.","evidence":{"path":"caller.go","line":12}},
 			{"id":"unsupported","status":"open","note":"A second caller skips the guard at entry.go:42."},
-			{"id":"no-reply","status":"rebutted","note":"The caller already checks the precondition at caller.go:12."},
-			{"id":"no-note","status":"rebutted","note":" "}
+			{"id":"no-reply","status":"rebutted","note":"Guarded.","evidence":{"path":"caller.go","line":12}},
+			{"id":"no-note","status":"rebutted","note":" ","evidence":{"path":"caller.go","line":12}},
+			{"id":"blank-reply","status":"rebutted","note":"Guarded.","evidence":{"path":"caller.go","line":12}},
+			{"id":"no-evidence","status":"rebutted","note":"Acknowledged as intentional."},
+			{"id":"unread-line","status":"rebutted","note":"Guarded.","evidence":{"path":"caller.go","line":13}},
+			{"id":"failed-read","status":"rebutted","note":"Guarded.","evidence":{"path":"missing.go","line":12}}
 		]}`)
+	read := func(id, args string) []llm.Event {
+		return []llm.Event{
+			{Kind: llm.EventToolCallStart, ToolCall: &llm.ToolCallDelta{ID: id, Name: "read_file"}},
+			{Kind: llm.EventToolCallArgsDelta, ToolCall: &llm.ToolCallDelta{Args: args}},
+			{Kind: llm.EventToolCallEnd, ToolCall: &llm.ToolCallDelta{}},
+			{Kind: llm.EventDone, StopReason: "tool_use"},
+		}
+	}
+	streamer := &sequenceStreamer{responses: [][]llm.Event{
+		read("ok", `{"path":"caller.go","start_line":12,"end_line":12}`),
+		read("fail", `{"path":"missing.go","start_line":12,"end_line":12}`),
+		final,
 	}}
 	result, err := Run(context.Background(), Options{Input: input, Client: streamer, Model: "fake", Plan: "groups"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{finding.RecheckRebutted, finding.RecheckOpen, finding.RecheckUnclear, finding.RecheckUnclear}
+	want := []string{
+		finding.RecheckRebutted, finding.RecheckOpen, finding.RecheckUnclear, finding.RecheckUnclear,
+		finding.RecheckUnclear, finding.RecheckUnclear, finding.RecheckUnclear, finding.RecheckUnclear,
+	}
 	if len(result.Rechecks) != len(want) || len(result.Failures) != 0 {
 		t.Fatalf("rechecks %#v, failures %#v", result.Rechecks, result.Failures)
 	}
@@ -883,6 +908,13 @@ func TestRecheckRebuttedRequiresReplyAndExplanation(t *testing.T) {
 	}
 	if note := result.Rechecks[0].Note; !strings.Contains(note, "caller.go:12") {
 		t.Fatalf("missing evidence in note %q", note)
+	}
+	withoutRead, err := Run(context.Background(), Options{Input: input, Client: &sequenceStreamer{responses: [][]llm.Event{final}}, Model: "fake", Plan: "groups"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(withoutRead.Rechecks) != len(want) || withoutRead.Rechecks[0].Status != finding.RecheckUnclear {
+		t.Fatalf("rebutted without reading evidence: %#v", withoutRead.Rechecks)
 	}
 }
 

@@ -351,17 +351,16 @@ type recheckOutcome struct {
 	report   AgentReport
 }
 
-func decodeRechecks(raw json.RawMessage) []struct {
-	ID     string `json:"id"`
-	Status string `json:"status"`
-	Note   string `json:"note"`
-} {
+type recheckResponse struct {
+	ID       string           `json:"id"`
+	Status   string           `json:"status"`
+	Note     string           `json:"note"`
+	Evidence rebuttalEvidence `json:"evidence"`
+}
+
+func decodeRechecks(raw json.RawMessage) []recheckResponse {
 	var payload struct {
-		Rechecks []struct {
-			ID     string `json:"id"`
-			Status string `json:"status"`
-			Note   string `json:"note"`
-		} `json:"rechecks"`
+		Rechecks []recheckResponse `json:"rechecks"`
 	}
 	if err := json.Unmarshal(raw, &payload); err != nil {
 		return nil
@@ -431,23 +430,26 @@ func runRecheck(ctx context.Context, opts Options, common CommonPrompts, toolset
 		finish(err)
 		return out
 	}
-	byID := map[string]finding.Recheck{}
+	byID := map[string]recheckResponse{}
 	for _, raw := range decodeRechecks(res.Raw) {
-		byID[raw.ID] = finding.Recheck{ID: raw.ID, Status: raw.Status, Note: raw.Note}
+		byID[raw.ID] = raw
 	}
 	for _, item := range prior {
 		f := item.Finding
-		recheck := byID[f.ID]
+		raw := byID[f.ID]
+		recheck := finding.Recheck{ID: f.ID, Status: raw.Status, Note: raw.Note}
 		switch recheck.Status {
 		case finding.RecheckResolved, finding.RecheckOpen, finding.RecheckUnclear:
 		case finding.RecheckRebutted:
-			if len(item.Replies) == 0 || strings.TrimSpace(recheck.Note) == "" {
+			if !hasRebuttalReply(item.Replies) || strings.TrimSpace(raw.Note) == "" || !raw.Evidence.wasRead(res.Messages[len(history):]) {
 				recheck.Status = finding.RecheckUnclear
+				recheck.Note = ""
+			} else {
+				recheck.Note = fmt.Sprintf("%s (`%s:%d`)", strings.TrimSpace(raw.Note), raw.Evidence.Path, raw.Evidence.Line)
 			}
 		default:
 			recheck.Status = finding.RecheckUnclear
 		}
-		recheck.ID = f.ID
 		recheck.Kind = f.Kind
 		recheck.Severity = f.Severity
 		recheck.Title = f.Title
