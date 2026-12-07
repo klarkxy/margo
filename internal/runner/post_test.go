@@ -611,7 +611,14 @@ func TestPostSameHeadReviewUsesUnresolvedFindingsForVerdict(t *testing.T) {
 			}
 			ts.mu.Lock()
 			labels := slices.Clone(ts.issueLabels)
+			replyPosts := ts.replyPosts
 			ts.mu.Unlock()
+			if tc.verdict != "approved" {
+				want := "bug title (`x.go:10`) · [Original comment](https://example.test/o/r/pull/7#discussion_r501)"
+				if !strings.Contains(preview, want) || !strings.Contains(payload.Body, want) || replyPosts != 0 {
+					t.Fatalf("want %q in preview and posted body without thread replies; got %d replies\npreview:\n%s\nbody:\n%s", want, replyPosts, preview, payload.Body)
+				}
+			}
 			slices.Sort(labels)
 			if want := []string{"review/" + tc.verdict, "reviewed-by/other"}; !slices.Equal(labels, want) {
 				t.Fatalf("labels %v, want %v", labels, want)

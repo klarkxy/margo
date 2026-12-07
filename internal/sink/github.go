@@ -18,6 +18,10 @@ type githubLabels struct {
 	nonInline            string
 	notReviewed          string
 	incompleteDirections string
+	recheckBlockers      string
+	recheckOpen          string
+	recheckUnclear       string
+	originalComment      string
 	summaryFormat        string
 }
 
@@ -31,6 +35,10 @@ func labelsFor(language string) githubLabels {
 			nonInline:            "未能挂到改动行上的意见",
 			notReviewed:          "未审查的文件",
 			incompleteDirections: "未完整审查的方向",
+			recheckBlockers:      "仍未解决 / 待确认",
+			recheckOpen:          "未解决",
+			recheckUnclear:       "待确认",
+			originalComment:      "原评论",
 			summaryFormat:        "Margo 审查 %s：%d 条意见，其中 %d 条为行内评论；%d 条已解决。",
 		}
 	case "ja":
@@ -41,6 +49,10 @@ func labelsFor(language string) githubLabels {
 			nonInline:            "変更行に紐づけできなかった指摘",
 			notReviewed:          "未レビューのファイル",
 			incompleteDirections: "未完了のレビュー方向",
+			recheckBlockers:      "未解決 / 要確認",
+			recheckOpen:          "未解決",
+			recheckUnclear:       "要確認",
+			originalComment:      "元のコメント",
 			summaryFormat:        "Margo による %s のレビュー：%d 件の指摘（うちインライン %d 件）、%d 件解決済み。",
 		}
 	default:
@@ -51,6 +63,10 @@ func labelsFor(language string) githubLabels {
 			nonInline:            "Findings not attachable to changed lines",
 			notReviewed:          "Files not reviewed",
 			incompleteDirections: "Incomplete directions",
+			recheckBlockers:      "Open / unclear rechecks",
+			recheckOpen:          "Open",
+			recheckUnclear:       "Unclear",
+			originalComment:      "Original comment",
 			summaryFormat:        "Margo review of %s: %d findings, %d inline comments; %d resolved.",
 		}
 	}
@@ -71,6 +87,11 @@ const (
 	VerdictNeedsDecision    = "needs-decision"
 )
 
+func recheckBlocksApproval(r finding.Recheck) bool {
+	return r.Severity.Rank() >= finding.SeverityHigh.Rank() &&
+		(r.Status == finding.RecheckOpen || r.Status == finding.RecheckUnclear)
+}
+
 func Verdict(d store.Draft, drop map[string]bool) string {
 	if d.Posted != nil && d.Posted.Verdict != "" {
 		return d.Posted.Verdict
@@ -83,21 +104,21 @@ func Verdict(d store.Draft, drop map[string]bool) string {
 			return VerdictChangesRequested
 		}
 	}
+	unclearRecheck := false
 	for _, recheck := range d.Rechecks {
-		if recheck.Status == finding.RecheckOpen && recheck.Severity.Rank() >= finding.SeverityHigh.Rank() {
+		if !recheckBlocksApproval(recheck) {
+			continue
+		}
+		if recheck.Status == finding.RecheckOpen {
 			return VerdictChangesRequested
 		}
+		unclearRecheck = true
 	}
-	if len(d.IncompleteDirections) > 0 {
+	if unclearRecheck || len(d.IncompleteDirections) > 0 {
 		return VerdictNeedsDecision
 	}
 	for _, item := range d.Excluded {
 		if item.Reason.BlocksApproval() {
-			return VerdictNeedsDecision
-		}
-	}
-	for _, recheck := range d.Rechecks {
-		if recheck.Status == finding.RecheckUnclear && recheck.Severity.Rank() >= finding.SeverityHigh.Rank() {
 			return VerdictNeedsDecision
 		}
 	}
@@ -198,6 +219,37 @@ func reviewDrops(d store.Draft, drop map[string]bool) map[string]bool {
 	return drop
 }
 
+func renderRecheckBlockers(d store.Draft, commentIDs map[string]int64, labels githubLabels) string {
+	var b strings.Builder
+	for _, recheck := range d.Rechecks {
+		if !recheckBlocksApproval(recheck) {
+			continue
+		}
+		if b.Len() == 0 {
+			fmt.Fprintf(&b, "## %s\n", labels.recheckBlockers)
+		}
+		status := labels.recheckOpen
+		if recheck.Status == finding.RecheckUnclear {
+			status = labels.recheckUnclear
+		}
+		fmt.Fprintf(&b, "\n- %s **%s:** %s", severityLight(recheck.Severity), status, recheck.Title)
+		if recheck.Path != "" {
+			location := recheck.Path
+			if recheck.StartLine > 0 {
+				location = fmt.Sprintf("%s:%d", location, recheck.StartLine)
+			}
+			fmt.Fprintf(&b, " (`%s`)", location)
+		}
+		if id := commentIDs[recheck.ID]; id > 0 {
+			fmt.Fprintf(&b, " · [%s](%s#discussion_r%d)", labels.originalComment, d.HTMLURL, id)
+		}
+		if note := strings.Join(strings.Fields(recheck.Note), " "); note != "" {
+			fmt.Fprintf(&b, " — %s", note)
+		}
+	}
+	return b.String()
+}
+
 func GitHubReview(d store.Draft, drop map[string]bool, commentIDs map[string]int64) (body string, comments []gh.ReviewComment, posted, skipped []finding.Finding) {
 	drop = reviewDrops(d, drop)
 	labels := labelsFor(d.Language)
@@ -253,6 +305,9 @@ func GitHubReview(d store.Draft, drop map[string]bool, commentIDs map[string]int
 	reviewer += " @ `" + shortSHA(d.HeadSHA) + "`"
 	header := fmt.Sprintf("<!-- margo %s -->\nReview: %s\n%s\n\n%s", headMetadata(d.HeadSHA), Verdict(d, drop), reviewer, summary)
 	sections := []string{header}
+	if blockers := renderRecheckBlockers(d, commentIDs, labels); blockers != "" {
+		sections = append(sections, blockers)
+	}
 	if len(nonInline) > 0 {
 		parts := make([]string, 0, len(nonInline))
 		for _, f := range nonInline {
