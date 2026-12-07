@@ -132,6 +132,14 @@ var stringTable = map[string]map[string]string{
 		"example":          "示例",
 		"fixDirection":     "修复方向",
 		"openGitHub":       "GitHub",
+
+		"notificationDraft":        "审查草稿",
+		"notificationLoading":      "正在加载通知对应的内容…",
+		"notificationMissing":      "通知对应的草稿或任务已不可用。",
+		"notificationLoadFailed":   "无法加载通知对应的草稿或任务。",
+		"notificationViewPR":       "查看拉取请求",
+		"notificationPostedReview": "查看已发布的审查",
+
 		"previewHint":      "发布预览",
 		"navWorkbench":     "审查台",
 		"navRepos":         "监控仓库",
@@ -396,6 +404,14 @@ var stringTable = map[string]map[string]string{
 		"example":          "例",
 		"fixDirection":     "修正方針",
 		"openGitHub":       "GitHub",
+
+		"notificationDraft":        "レビュー下書き",
+		"notificationLoading":      "通知に対応する項目を読み込み中…",
+		"notificationMissing":      "通知に対応する下書きまたはジョブは利用できなくなりました。",
+		"notificationLoadFailed":   "通知に対応する下書きまたはジョブを読み込めませんでした。",
+		"notificationViewPR":       "プルリクエストを表示",
+		"notificationPostedReview": "投稿済みのレビューを表示",
+
 		"previewHint":      "投稿プレビュー",
 		"navWorkbench":     "レビュー台",
 		"navRepos":         "監視リポジトリ",
@@ -660,6 +676,14 @@ var stringTable = map[string]map[string]string{
 		"example":          "Example",
 		"fixDirection":     "Fix",
 		"openGitHub":       "GitHub",
+
+		"notificationDraft":        "Review draft",
+		"notificationLoading":      "Loading the item from this notification…",
+		"notificationMissing":      "The draft or job from this notification is no longer available.",
+		"notificationLoadFailed":   "Could not load the draft or job from this notification.",
+		"notificationViewPR":       "View pull request",
+		"notificationPostedReview": "View posted review",
+
 		"previewHint":      "Publish preview",
 		"navWorkbench":     "Workbench",
 		"navRepos":         "Watchlist",
