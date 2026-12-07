@@ -208,6 +208,17 @@ type autoPostConfirmation struct {
 	enableErr  error
 }
 
+type publishConfirmation struct {
+	draftID string
+	repo    string
+	number  int
+	headSHA string
+	kept    int
+	total   int
+	preview string
+	drops   []string
+}
+
 // WindowControls keeps native window operations in the desktop host.
 // Close must take the normal close path so the host can hide to the tray.
 type WindowControls struct {
@@ -293,11 +304,7 @@ type Model struct {
 	confirmReload    bool
 	confirmAutoPost  *autoPostConfirmation
 
-	confirmOpen         bool
-	confirmDraftID      string
-	confirmRepo         string
-	confirmNumber       int
-	confirmPreview      string
+	confirmPublish      *publishConfirmation
 	postWarnings        []string
 	postWarningsDraftID string
 	postWarningsRepo    string
@@ -901,7 +908,13 @@ func (m *Model) DiscardJob(ctx context.Context, id int64) error {
 
 func (m *Model) DiscardDraft(ctx context.Context, id string) error {
 	m.beginAction()
-	return m.record(m.client.DiscardDraft(ctx, id))
+	if err := m.client.DiscardDraft(ctx, id); err != nil {
+		return m.record(err)
+	}
+	m.mu.Lock()
+	delete(m.drops, id)
+	m.mu.Unlock()
+	return nil
 }
 
 func (m *Model) Pause(ctx context.Context) error {
@@ -939,22 +952,32 @@ func (m *Model) PreparePublish(ctx context.Context, draftID string) error {
 	if err != nil {
 		return m.record(err)
 	}
+	dropped := dropSet(drop)
+	if previewDraft.Posted != nil {
+		dropped = dropSet(previewDraft.Posted.Dropped)
+	}
+	kept, total := postableCounts(previewDraft.Findings, dropped)
 	m.mu.Lock()
-	m.confirmOpen = true
 	m.postWarnings = nil
 	m.postWarningsDraftID = ""
-	m.confirmDraftID = draftID
-	m.confirmRepo = strings.ToLower(previewDraft.Owner + "/" + previewDraft.Repo)
-	m.confirmNumber = previewDraft.Number
-	m.confirmPreview = preview
+	m.confirmPublish = &publishConfirmation{
+		draftID: draftID,
+		repo:    strings.ToLower(previewDraft.Owner + "/" + previewDraft.Repo),
+		number:  previewDraft.Number,
+		headSHA: previewDraft.HeadSHA,
+		kept:    kept,
+		total:   total,
+		preview: preview,
+		drops:   drop,
+	}
 	m.mu.Unlock()
 	return nil
 }
 
-func (m *Model) ConfirmState() (bool, string, string, []string) {
+func (m *Model) publishState() *publishConfirmation {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.confirmOpen, m.confirmDraftID, m.confirmPreview, append([]string(nil), m.postWarnings...)
+	return m.confirmPublish
 }
 
 func (m *Model) WarningsForPR(repo string, number int) []string {
@@ -969,36 +992,28 @@ func (m *Model) WarningsForPR(repo string, number int) []string {
 func (m *Model) CancelPublish() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.confirmOpen = false
-	m.confirmDraftID = ""
-	m.confirmPreview = ""
+	m.confirmPublish = nil
 }
 
 func (m *Model) ConfirmPublish(ctx context.Context) error {
 	m.beginAction()
-	m.mu.Lock()
-	if !m.confirmOpen || m.confirmDraftID == "" {
-		m.mu.Unlock()
+	confirm := m.publishState()
+	if confirm == nil || confirm.draftID == "" {
 		return fmt.Errorf("publish was not confirmed")
 	}
-	draftID := m.confirmDraftID
-	warningRepo := m.confirmRepo
-	warningNumber := m.confirmNumber
-	m.mu.Unlock()
-	drop := m.DropList(draftID)
-	result, err := m.client.PostDraft(ctx, draftID, drop)
+	result, err := m.client.PostDraft(ctx, confirm.draftID, confirm.drops)
 	if err != nil {
 		return m.record(err)
 	}
 	m.mu.Lock()
 	m.postWarnings = append([]string(nil), result.Warnings...)
-	m.postWarningsDraftID = draftID
-	m.postWarningsRepo = warningRepo
-	m.postWarningsNumber = warningNumber
-	m.confirmOpen = false
-	m.confirmDraftID = ""
-	m.confirmPreview = ""
-	delete(m.drops, draftID)
+	m.postWarningsDraftID = confirm.draftID
+	m.postWarningsRepo = confirm.repo
+	m.postWarningsNumber = confirm.number
+	if m.confirmPublish == confirm {
+		m.confirmPublish = nil
+	}
+	delete(m.drops, confirm.draftID)
 	m.mu.Unlock()
 	return nil
 }
@@ -1773,11 +1788,19 @@ func hasActiveOrRecentErrorJob(jobs []store.Job) bool {
 }
 
 func (m *Model) postableCounts(draft store.Draft) (kept, total int) {
-	dropped := map[string]bool{}
-	for _, id := range m.DropList(draft.ID) {
+	return postableCounts(draft.Findings, dropSet(m.DropList(draft.ID)))
+}
+
+func dropSet(ids []string) map[string]bool {
+	dropped := make(map[string]bool, len(ids))
+	for _, id := range ids {
 		dropped[id] = true
 	}
-	for _, f := range draft.Findings {
+	return dropped
+}
+
+func postableCounts(findings []finding.Finding, dropped map[string]bool) (kept, total int) {
+	for _, f := range findings {
 		if !isPostableKind(f.Kind) {
 			continue
 		}

@@ -974,6 +974,7 @@ func TestTrayStatePriorityGroupsAndRetryAll(t *testing.T) {
 
 func TestPublishFlowUsesConfirmedDrops(t *testing.T) {
 	d := draft("d1")
+	d.HeadSHA = "123456789abcdef"
 	f := &fakeClient{status: api.Status{Language: "zh"}, drafts: []store.Draft{d}}
 	m := NewModel(f)
 	m.SetDropped("d1", "s", true)
@@ -991,6 +992,12 @@ func TestPublishFlowUsesConfirmedDrops(t *testing.T) {
 	if !reflect.DeepEqual(f.previewDrops, want) {
 		t.Fatalf("preview drops %#v", f.previewDrops)
 	}
+	state := m.publishState()
+	if state == nil || state.draftID != "d1" || state.repo != "o/r" || state.number != 7 ||
+		state.headSHA != d.HeadSHA || state.kept != 0 || state.total != 2 || state.preview != "preview" {
+		t.Fatalf("publish confirmation %+v", state)
+	}
+	m.SetDropped("d1", "b", false)
 	if err := m.ConfirmPublish(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -1000,9 +1007,44 @@ func TestPublishFlowUsesConfirmedDrops(t *testing.T) {
 	if got := m.DropList("d1"); len(got) != 0 {
 		t.Fatalf("drops not cleared %#v", got)
 	}
-	open, _, _, warnings := m.ConfirmState()
+	open, warnings := m.publishState() != nil, m.WarningsForPR("o/r", 7)
 	if open || len(warnings) != 1 {
 		t.Fatalf("state %v %#v", open, warnings)
+	}
+}
+
+func TestPublishSelectionRestoredByDraft(t *testing.T) {
+	ctx := context.Background()
+	d1, d2 := draft("d1"), draft("d2")
+	d2.HeadSHA = "other"
+	f := &fakeClient{drafts: []store.Draft{d1, d2}}
+	m := NewModel(f)
+	m.SetDropped(d1.ID, "b", true)
+	for _, tc := range []struct {
+		id   string
+		drop []string
+		kept int
+	}{
+		{d1.ID, []string{"b"}, 1},
+		{d2.ID, nil, 2},
+		{d1.ID, []string{"b"}, 1},
+	} {
+		if err := m.PreparePublish(ctx, tc.id); err != nil {
+			t.Fatal(err)
+		}
+		if state := m.publishState(); state == nil || state.kept != tc.kept || !reflect.DeepEqual(f.previewDrops, tc.drop) {
+			t.Fatalf("draft %s: confirmation %+v, preview drops %#v", tc.id, state, f.previewDrops)
+		}
+		m.CancelPublish()
+		if m.publishState() != nil || f.postCalls != 0 {
+			t.Fatalf("draft %s: preview did not cancel without posting", tc.id)
+		}
+	}
+	if err := m.DiscardDraft(ctx, d1.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.DropList(d1.ID); len(got) != 0 {
+		t.Fatalf("discarded draft still has drops %#v", got)
 	}
 }
 

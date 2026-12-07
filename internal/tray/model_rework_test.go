@@ -93,9 +93,8 @@ func TestActionErrorSurvivesRefreshAndConfirmStaysOpen(t *testing.T) {
 	if m.ActionError() == nil || m.ActionError().Error() != "stale" {
 		t.Fatalf("action error %v", m.ActionError())
 	}
-	open, id, _, _ := m.ConfirmState()
-	if !open || id != "d1" {
-		t.Fatalf("confirm state %v %q", open, id)
+	if confirm := m.publishState(); confirm == nil || confirm.draftID != "d1" {
+		t.Fatalf("confirm state %+v", confirm)
 	}
 	f.postErr = nil
 	if err := m.ConfirmPublish(context.Background()); err != nil {

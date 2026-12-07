@@ -1063,10 +1063,7 @@ func (m *Model) detail(c *ui.Context, jobs []store.Job, allGroups, filtered []Re
 		ui.Column(c).Padding(20, 24, 28, 24).Gap(18).Children(func() {
 			dohnaPageHero(c, "01 // "+m.Text("navWorkbench"), m.Text("cfgWorkTitle"), "REVIEW", func() {
 				if !showObject && item.HasDraft {
-					if dohnaButtonStyled(c, m.Text("publish")+" ->", variantPrimary, 18, 9, 13).Clicked() {
-						draftID := item.Draft.ID
-						m.Run(func(ctx context.Context) error { return m.PreparePublish(ctx, draftID) })
-					}
+					m.publishButton(c, item.Draft.ID)
 				}
 			})
 
@@ -1287,21 +1284,8 @@ func showNoAutoPost(job store.Job) bool {
 
 func (m *Model) draftView(c *ui.Context, item PRItem) {
 	draft := item.Draft
-	droppedSet := map[string]bool{}
-	for _, id := range m.DropList(draft.ID) {
-		droppedSet[id] = true
-	}
-	postableTotal := 0
-	keptCount := 0
-	for _, f := range draft.Findings {
-		if !isPostableKind(f.Kind) {
-			continue
-		}
-		postableTotal++
-		if !droppedSet[f.ID] {
-			keptCount++
-		}
-	}
+	droppedSet := dropSet(m.DropList(draft.ID))
+	keptCount, postableTotal := postableCounts(draft.Findings, droppedSet)
 
 	ui.Column(c).FillWidth().Gap(12).Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(8).Children(func() {
@@ -1476,9 +1460,7 @@ func (m *Model) rechecksAndButtons(c *ui.Context, item PRItem) {
 	}
 
 	ui.Row(c).FillWidth().Gap(12).Padding(4, 0, 0, 0).AlignItems(ui.Center).Children(func() {
-		if dohnaButtonStyled(c, m.Text("publish")+" ->", variantPrimary, 20, 9, 13.5).Clicked() {
-			m.Run(func(ctx context.Context) error { return m.PreparePublish(ctx, draft.ID) })
-		}
+		m.publishButton(c, draft.ID)
 		if dohnaButtonStyled(c, m.Text("rerun"), variantMagenta, 16, 9, 13).Clicked() {
 			m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, item.Repo, item.Number) })
 		}
@@ -1487,6 +1469,12 @@ func (m *Model) rechecksAndButtons(c *ui.Context, item PRItem) {
 			m.Run(func(ctx context.Context) error { return m.DiscardDraft(ctx, draft.ID) })
 		}
 	})
+}
+
+func (m *Model) publishButton(c *ui.Context, draftID string) {
+	if dohnaButtonStyled(c, m.Text("publish")+" ->", variantPrimary, 18, 9, 13).Clicked() {
+		m.Run(func(ctx context.Context) error { return m.PreparePublish(ctx, draftID) })
+	}
 }
 
 func (m *Model) warningsView(c *ui.Context, repo string, number int) {
@@ -1511,9 +1499,14 @@ func (m *Model) warningsView(c *ui.Context, repo string, number int) {
 }
 
 func (m *Model) publishDialog(c *ui.Context) {
-	open, _, preview, _ := m.ConfirmState()
-	if !open {
+	confirm := m.publishState()
+	if confirm == nil {
 		return
+	}
+	open := true
+	head := confirm.headSHA[:min(len(confirm.headSHA), 7)]
+	if head == "" {
+		head = "—"
 	}
 	pal := dohnaPal(c)
 	ui.DialogBase(c, &open, func(backdrop, panel ui.Element) {
@@ -1544,13 +1537,18 @@ func (m *Model) publishDialog(c *ui.Context) {
 				})
 
 			ui.Column(c).Grow(1).Padding(16).Gap(12).Children(func() {
+				ui.Row(c).Gap(10).AlignItems(ui.Center).Wrap().Shrink(0).Children(func() {
+					dohnaCodePill(c, fmt.Sprintf("%s#%d", confirm.repo, confirm.number))
+					dohnaCodePill(c, fmt.Sprintf(m.Text("publishHead"), head))
+					ui.Text(c, fmt.Sprintf(m.Text("keptCount"), confirm.kept, confirm.total)).FontSize(12.5).Bold().TextColor(pal.Text)
+				})
 				ui.Scroll(c).
 					Grow(1).
 					Background(pal.Canvas).
 					Border(1, pal.BorderStrong).
 					Children(func() {
 						ui.Box(c).Padding(16).Children(func() {
-							ui.Text(c, preview).FontSize(12.5).LineHeight(1.45).TextColor(pal.Text)
+							ui.Text(c, confirm.preview).FontSize(12.5).LineHeight(1.45).TextColor(pal.Text)
 						})
 					})
 
