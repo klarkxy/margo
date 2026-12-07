@@ -3,7 +3,9 @@ package review
 import (
 	"context"
 	"reflect"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/llm"
@@ -40,6 +42,55 @@ func TestRunReportsSurveyPipelineProgressStages(t *testing.T) {
 		t.Fatalf("failures %#v", result.Failures)
 	}
 	want := []string{"survey", "plan", "directions 0/2", "directions 1/2", "directions 2/2"}
+	if !reflect.DeepEqual(stages, want) {
+		t.Fatalf("stages %#v, want %#v", stages, want)
+	}
+}
+
+func TestRunReportsRecheckOnlyAfterPrimaryReview(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	input := surveyTestInput(t)
+	input.Prior = []source.PriorFinding{{Finding: findingForTest("f1")}}
+	recheckStarted := make(chan struct{})
+	finishRecheck := make(chan struct{})
+	streamer := &routeStreamer{handler: func(req llm.Request) []llm.Event {
+		last := req.Messages[len(req.Messages)-1]
+		task := last.Parts[len(last.Parts)-1].Text
+		switch {
+		case strings.Contains(task, "plan the review"):
+			return terminalEvents("", `{"directions":[{"name":"correctness","focus":"focus","questions":["question"]}]}`)
+		case strings.Contains(task, "review direction 1"):
+			select {
+			case <-recheckStarted:
+			case <-ctx.Done():
+			}
+			return terminalEvents("", `{"findings":[]}`)
+		case strings.Contains(task, "rechecker"):
+			close(recheckStarted)
+			select {
+			case <-finishRecheck:
+			case <-ctx.Done():
+			}
+			return terminalEvents("", `{"rechecks":[{"id":"f1","status":"resolved","note":"fixed"}]}`)
+		default:
+			return terminalEvents("", "repo survey")
+		}
+	}}
+	var stages []string
+	result, err := Run(ctx, Options{
+		Input: input, Client: streamer, Model: "fake", Plan: "survey",
+		Progress: func(stage string) {
+			stages = append(stages, stage)
+			if stage == "recheck" {
+				close(finishRecheck)
+			}
+		},
+	})
+	if err != nil || len(result.Failures) != 0 || len(result.Rechecks) != 1 {
+		t.Fatalf("error %v, failures %#v, rechecks %#v", err, result.Failures, result.Rechecks)
+	}
+	want := []string{"survey", "plan", "directions 0/1", "directions 1/1", "recheck"}
 	if !reflect.DeepEqual(stages, want) {
 		t.Fatalf("stages %#v, want %#v", stages, want)
 	}

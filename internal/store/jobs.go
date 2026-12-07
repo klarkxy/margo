@@ -46,6 +46,7 @@ type Job struct {
 	HeadSHA         string     `json:"head_sha,omitempty"`
 	Status          string     `json:"status"`
 	Stage           string     `json:"stage,omitempty"`
+	StageChangedAt  *time.Time `json:"stage_changed_at,omitempty"`
 	Attempts        int        `json:"attempts"`
 	NotBefore       *time.Time `json:"not_before,omitempty"`
 	CancelRequested int        `json:"cancel_requested"`
@@ -96,17 +97,17 @@ const (
 	CancelRestart = 2
 )
 
-const jobColumns = `id, kind, repo, number, head_sha, status, stage, attempts, not_before, cancel_requested, pid, heartbeat_at, model, model_source, error, draft_id, log_dir, created_at, started_at, finished_at, request, publish_status, publish_error, publish_warnings`
+const jobColumns = `id, kind, repo, number, head_sha, status, stage, stage_changed_at, attempts, not_before, cancel_requested, pid, heartbeat_at, model, model_source, error, draft_id, log_dir, created_at, started_at, finished_at, request, publish_status, publish_error, publish_warnings`
 
 func scanJob(row interface{ Scan(dest ...any) error }) (Job, error) {
 	var job Job
 	var headSHA, stage, model, modelSource, errText, draftID, logDir sql.NullString
-	var notBefore, heartbeatAt, startedAt, finishedAt sql.NullInt64
+	var stageChangedAt, notBefore, heartbeatAt, startedAt, finishedAt sql.NullInt64
 	var cancelRequested, pid sql.NullInt64
 	var createdAt int64
 	var request sql.NullString
 	var publishWarnings string
-	err := row.Scan(&job.ID, &job.Kind, &job.Repo, &job.Number, &headSHA, &job.Status, &stage, &job.Attempts, &notBefore, &cancelRequested, &pid, &heartbeatAt, &model, &modelSource, &errText, &draftID, &logDir, &createdAt, &startedAt, &finishedAt, &request, &job.PublishStatus, &job.PublishError, &publishWarnings)
+	err := row.Scan(&job.ID, &job.Kind, &job.Repo, &job.Number, &headSHA, &job.Status, &stage, &stageChangedAt, &job.Attempts, &notBefore, &cancelRequested, &pid, &heartbeatAt, &model, &modelSource, &errText, &draftID, &logDir, &createdAt, &startedAt, &finishedAt, &request, &job.PublishStatus, &job.PublishError, &publishWarnings)
 	if err != nil {
 		return Job{}, err
 	}
@@ -115,6 +116,7 @@ func scanJob(row interface{ Scan(dest ...any) error }) (Job, error) {
 	}
 	job.HeadSHA = nullStringValue(headSHA)
 	job.Stage = nullStringValue(stage)
+	job.StageChangedAt = optionalTime(stageChangedAt)
 	job.Model = nullStringValue(model)
 	job.ModelSource = nullStringValue(modelSource)
 	job.Error = nullStringValue(errText)
@@ -181,6 +183,10 @@ func (db *DB) UpdateJob(id int64, u JobUpdate) error {
 		args = append(args, *value)
 	}
 	add("head_sha", u.HeadSHA)
+	if u.Stage != nil {
+		sets = append(sets, "stage_changed_at = CASE WHEN ? = '' THEN NULL WHEN stage IS NOT ? THEN ? ELSE stage_changed_at END")
+		args = append(args, *u.Stage, *u.Stage, time.Now().UnixMilli())
+	}
 	add("stage", u.Stage)
 	add("model", u.Model)
 	add("model_source", u.ModelSource)

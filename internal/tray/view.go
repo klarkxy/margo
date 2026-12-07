@@ -1207,6 +1207,10 @@ func (m *Model) jobRow(c *ui.Context, job store.Job) {
 				}
 			})
 
+			if job.StageChangedAt != nil {
+				changed := job.StageChangedAt.Local().Format("2006-01-02 15:04:05")
+				ui.Text(c, fmt.Sprintf(m.Text("stageChangedAt"), changed)).FontSize(11).TextColor(pal.Dim)
+			}
 			if job.Status == store.JobStatusError && job.Error != "" {
 				ui.Text(c, firstLine(job.Error)).FontSize(12).Bold().TextColor(dohnaCoral)
 			}

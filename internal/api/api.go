@@ -157,6 +157,7 @@ func cloneJobs(in []store.Job) []store.Job {
 	}
 	out := make([]store.Job, len(in))
 	for i, j := range in {
+		j.StageChangedAt = cloneTimePtr(j.StageChangedAt)
 		j.NotBefore = cloneTimePtr(j.NotBefore)
 		j.HeartbeatAt = cloneTimePtr(j.HeartbeatAt)
 		j.StartedAt = cloneTimePtr(j.StartedAt)

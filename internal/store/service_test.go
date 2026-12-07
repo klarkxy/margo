@@ -282,6 +282,54 @@ func TestHeadHandledEmptyActiveHead(t *testing.T) {
 	}
 }
 
+func TestJobStageChangesIndependentlyOfHeartbeat(t *testing.T) {
+	db, _ := openTestDB(t)
+	id, err := db.StartDirectJob("o/r", 1, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	get := func() Job {
+		t.Helper()
+		job, err := db.GetJob(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return job
+	}
+	setStage := func(stage string) {
+		t.Helper()
+		if err := db.UpdateJob(id, JobUpdate{Stage: &stage}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if job := get(); job.StageChangedAt != nil || job.HeartbeatAt == nil {
+		t.Fatalf("new job stage change = %v, heartbeat = %v", job.StageChangedAt, job.HeartbeatAt)
+	}
+	setStage("groups 0/2")
+	job := get()
+	if job.Stage != "groups 0/2" || job.StageChangedAt == nil {
+		t.Fatalf("initial stage = %q, changed at %v", job.Stage, job.StageChangedAt)
+	}
+
+	old := time.Unix(1, 0)
+	if _, err := db.sql.Exec(`UPDATE jobs SET stage_changed_at = ?, heartbeat_at = ? WHERE id = ?`, old.UnixMilli(), old.UnixMilli(), id); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.HeartbeatJob(id); err != nil {
+		t.Fatal(err)
+	}
+	setStage("groups 0/2")
+	job = get()
+	if job.StageChangedAt == nil || !job.StageChangedAt.Equal(old) || !job.HeartbeatAt.After(old) {
+		t.Fatalf("duplicate stage change = %v, heartbeat = %v", job.StageChangedAt, job.HeartbeatAt)
+	}
+	setStage("groups 1/2")
+	next := get()
+	if next.Stage != "groups 1/2" || next.StageChangedAt == nil || !next.StageChangedAt.After(old) || !next.HeartbeatAt.Equal(*job.HeartbeatAt) {
+		t.Fatalf("next stage = %q, changed at %v, heartbeat %v", next.Stage, next.StageChangedAt, next.HeartbeatAt)
+	}
+}
+
 func TestEnqueueRestartJobUpgradesWatchAndPreservesExplicit(t *testing.T) {
 	db, _ := openTestDB(t)
 
@@ -293,7 +341,7 @@ func TestEnqueueRestartJobUpgradesWatchAndPreservesExplicit(t *testing.T) {
 		t.Fatalf("seed watch job failed: id=%d inserted=%v err=%v", watchID, inserted, err)
 	}
 	staleNow := time.Now().Add(-time.Minute).UnixMilli()
-	if _, err := db.sql.Exec(`UPDATE jobs SET stage = 'agents', model = 'gpt-old', model_source = 'config', error = 'old err', draft_id = 'd1', log_dir = '/tmp/old', started_at = ?, finished_at = ?, pid = 123, heartbeat_at = ?, attempts = 2 WHERE id = ?`, staleNow, staleNow, staleNow, watchID); err != nil {
+	if _, err := db.sql.Exec(`UPDATE jobs SET stage = 'agents', stage_changed_at = ?, model = 'gpt-old', model_source = 'config', error = 'old err', draft_id = 'd1', log_dir = '/tmp/old', started_at = ?, finished_at = ?, pid = 123, heartbeat_at = ?, attempts = 2 WHERE id = ?`, staleNow, staleNow, staleNow, staleNow, watchID); err != nil {
 		t.Fatal(err)
 	}
 	id, updated, err := db.EnqueueRestartJob(JobKindQueued, "o/r", 1, "", `{"model":"custom","full":true}`, nil)
@@ -305,7 +353,7 @@ func TestEnqueueRestartJobUpgradesWatchAndPreservesExplicit(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got.Kind != JobKindQueued || got.Request != `{"model":"custom","full":true}` || got.NotBefore != nil || got.HeadSHA != "bbb" || got.Attempts != 0 ||
-		got.Stage != "" || got.Model != "" || got.ModelSource != "" || got.Error != "" || got.DraftID != "" || got.LogDir != "" ||
+		got.Stage != "" || got.StageChangedAt != nil || got.Model != "" || got.ModelSource != "" || got.Error != "" || got.DraftID != "" || got.LogDir != "" ||
 		got.StartedAt != nil || got.FinishedAt != nil || got.PID != 0 || got.HeartbeatAt != nil || got.CancelRequested != 0 {
 		t.Fatalf("unexpected upgraded job with stale fields: %+v", got)
 	}

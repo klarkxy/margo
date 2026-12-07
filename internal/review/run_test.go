@@ -938,7 +938,7 @@ func TestRecheckPreservesValidItemsAfterRebuttalRetries(t *testing.T) {
 		{Finding: findingForTest("fixed")},
 	}}
 	client := &sequenceStreamer{responses: [][]llm.Event{final, final, final}}
-	result := runRecheck(context.Background(), Options{Input: input, Client: client, Model: "fake"}, CommonPrompts{}, nil, &Artifacts{}, func(string, llm.Usage) {}, nil, func(string) {})
+	result := runRecheck(context.Background(), Options{Input: input, Client: client, Model: "fake"}, CommonPrompts{}, nil, &Artifacts{}, func(string, llm.Usage) {}, nil)
 	if result.failure != nil || result.report.Stats.FormatRetries != 2 || len(result.rechecks) != 2 {
 		t.Fatalf("expected a successful batch after two retries: %#v", result)
 	}
@@ -1015,7 +1015,7 @@ func TestRecheckAcceptsReadDeduplicatedAgainstSurvey(t *testing.T) {
 	input := &source.ReviewInput{Prior: []source.PriorFinding{{
 		Finding: findingForTest("f1"), Replies: []source.ThreadReply{{Body: "The caller already checks ok."}},
 	}}}
-	result := runRecheck(ctx, Options{Input: input, Client: client, Model: "fake"}, CommonPrompts{}, toolset, &Artifacts{}, func(string, llm.Usage) {}, history, func(string) {})
+	result := runRecheck(ctx, Options{Input: input, Client: client, Model: "fake"}, CommonPrompts{}, toolset, &Artifacts{}, func(string, llm.Usage) {}, history)
 	if len(result.rechecks) != 1 || result.rechecks[0].Status != finding.RecheckRebutted {
 		t.Fatalf("deduplicated read rejected: %#v; failure: %#v", result.rechecks, result.failure)
 	}

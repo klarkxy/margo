@@ -24,10 +24,11 @@ import (
 )
 
 type jobTracker struct {
-	db     *store.DB
-	id     int64
-	stderr *os.File
-	once   sync.Once
+	db       *store.DB
+	id       int64
+	stderr   *os.File
+	once     sync.Once
+	progress func(string)
 }
 
 func (t *jobTracker) update(u store.JobUpdate) {
@@ -40,6 +41,7 @@ func (t *jobTracker) update(u store.JobUpdate) {
 
 func (t *jobTracker) Stage(stage string) {
 	t.update(store.JobUpdate{Stage: &stage})
+	t.progress(stage)
 }
 
 func (t *jobTracker) Head(sha string) {
@@ -154,7 +156,7 @@ func runPR(args []string) int {
 	}
 	fmt.Fprintf(os.Stderr, "Job: %d\n", jobID)
 	stopHeartbeat := startJobHeartbeat(db, jobID)
-	tracker := &jobTracker{db: db, id: jobID, stderr: os.Stderr}
+	tracker := &jobTracker{db: db, id: jobID, stderr: os.Stderr, progress: reviewProgress(os.Stderr, *asJSON)}
 	defer func() { store.CleanupLogs(time.Now(), logSettings) }()
 	result, err := runner.ReviewPR(ctx, runner.Deps{Config: cfg, DB: db, Tracker: tracker, Stderr: os.Stderr}, req)
 	if err != nil {

@@ -107,13 +107,10 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	if opts.Pool == nil {
 		opts.Pool = NewWorkerPool(opts.Concurrency)
 	}
-	var progressMu sync.Mutex
 	progress := func(stage string) {
 		if opts.Progress == nil {
 			return
 		}
-		progressMu.Lock()
-		defer progressMu.Unlock()
 		opts.Progress(stage)
 	}
 	artifacts := opts.Artifacts
@@ -152,7 +149,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		}
 		recheckStarted = true
 		go func() {
-			recheckCh <- runRecheck(recheckCtx, opts, common, toolset, artifacts, addUsage, history, progress)
+			recheckCh <- runRecheck(recheckCtx, opts, common, toolset, artifacts, addUsage, history)
 		}()
 	}
 	var finalizeOnce sync.Once
@@ -201,6 +198,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	}
 	fallbackToGroups := opts.Plan != "survey" || !common.FullDiff || fastPath
 	if len(groups) == 0 {
+		progress("recheck")
 		startRecheck(nil)
 	} else if !fallbackToGroups {
 		progress("survey")
@@ -267,7 +265,15 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		cancelRecheck()
 	}
 	if recheckStarted {
-		recheck := <-recheckCh
+		var recheck recheckOutcome
+		select {
+		case recheck = <-recheckCh:
+		default:
+			if len(groups) > 0 && err == nil {
+				progress("recheck")
+			}
+			recheck = <-recheckCh
+		}
 		result.Rechecks = recheck.rechecks
 		result.Agents = append(result.Agents, recheck.report)
 		if recheck.failure != nil {
@@ -391,7 +397,7 @@ func acquireWorkerSlot(ctx context.Context, pool *WorkerPool) (func(), error) {
 	return pool.Release, nil
 }
 
-func runRecheck(ctx context.Context, opts Options, common CommonPrompts, toolset []agent.Tool, artifacts *Artifacts, addUsage func(string, llm.Usage), history []llm.Message, progress func(string)) recheckOutcome {
+func runRecheck(ctx context.Context, opts Options, common CommonPrompts, toolset []agent.Tool, artifacts *Artifacts, addUsage func(string, llm.Usage), history []llm.Message) recheckOutcome {
 	report := AgentReport{Name: "recheck", Kind: "recheck"}
 	out := recheckOutcome{report: report}
 	prior := opts.Input.Prior
@@ -408,7 +414,6 @@ func runRecheck(ctx context.Context, opts Options, common CommonPrompts, toolset
 		}
 		out.report = report
 	}
-	progress("recheck")
 	logger, err := artifacts.Logger("recheck")
 	if err != nil {
 		finish(err)

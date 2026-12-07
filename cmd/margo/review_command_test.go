@@ -22,6 +22,23 @@ func TestVerboseReviewPreservesJSON(t *testing.T) {
 	}
 }
 
+func TestReviewProgress(t *testing.T) {
+	var out strings.Builder
+	reviewProgress(&out, true)("prepare")
+	if out.Len() != 0 {
+		t.Fatalf("structured review wrote progress: %q", out.String())
+	}
+	reviewProgress(&out, false)("directions 1/3")
+	prefix, stage, ok := strings.Cut(out.String(), "]: ")
+	timestamp, okPrefix := strings.CutPrefix(prefix, "Review progress [")
+	if !ok || !okPrefix || stage != "directions 1/3\n" {
+		t.Fatalf("unexpected progress line: %q", out.String())
+	}
+	if _, err := time.Parse(time.RFC3339, timestamp); err != nil {
+		t.Fatalf("invalid progress timestamp: %v", err)
+	}
+}
+
 func TestPrintReviewSummary(t *testing.T) {
 	result := review.Result{
 		Usage:    llm.Usage{UncachedInput: 10, CacheRead: 20, CacheWrite: 10, Output: 6, Reasoning: 4},

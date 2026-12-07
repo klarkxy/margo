@@ -77,17 +77,13 @@ func runJobs(args []string) int {
 		return 0
 	}
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(w, "ID\tKIND\tPR\tHEAD\tSTATUS\tPUBLISH\tSTAGE\tCREATED")
+	fmt.Fprintln(w, "ID\tKIND\tPR\tHEAD\tSTATUS\tPUBLISH\tSTAGE\tSTAGE CHANGED\tCREATED")
 	for _, job := range jobs {
 		head := shortDraftSHA(job.HeadSHA)
 		if head == "" {
 			head = "-"
 		}
-		stage := job.Stage
-		if stage == "" {
-			stage = "-"
-		}
-		fmt.Fprintf(w, "%d\t%s\t%s#%d\t%s\t%s\t%s\t%s\t%s\n", job.ID, job.Kind, job.Repo, job.Number, head, job.Status, job.PublishStatus, stage, job.CreatedAt.Format("2006-01-02 15:04"))
+		fmt.Fprintf(w, "%d\t%s\t%s#%d\t%s\t%s\t%s\t%s\t%s\t%s\n", job.ID, job.Kind, job.Repo, job.Number, head, job.Status, job.PublishStatus, emptyDash(job.Stage), jobStageTime(job.StageChangedAt), job.CreatedAt.Format("2006-01-02 15:04"))
 	}
 	if err := w.Flush(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -96,9 +92,16 @@ func runJobs(args []string) int {
 	return 0
 }
 
+func jobStageTime(changedAt *time.Time) string {
+	if changedAt == nil {
+		return "-"
+	}
+	return changedAt.Local().Format("2006-01-02 15:04:05")
+}
+
 func printJobDetail(job store.Job) {
-	fmt.Printf("ID: %d\nKind: %s\nPR: %s#%d\nHead: %s\nStatus: %s\nStage: %s\nAttempts: %d\nCancel requested: %v\nPID: %d\nModel: %s\nModel source: %s\nDraft: %s\nLog dir: %s\nError: %s\nCreated: %s\n",
-		job.ID, job.Kind, job.Repo, job.Number, emptyDash(job.HeadSHA), emptyDash(job.Status), emptyDash(job.Stage), job.Attempts, job.CancelRequested, job.PID, emptyDash(job.Model), emptyDash(job.ModelSource), emptyDash(job.DraftID), emptyDash(job.LogDir), emptyDash(job.Error), job.CreatedAt.Format("2006-01-02 15:04"))
+	fmt.Printf("ID: %d\nKind: %s\nPR: %s#%d\nHead: %s\nStatus: %s\nStage: %s\nStage changed: %s\nAttempts: %d\nCancel requested: %v\nPID: %d\nModel: %s\nModel source: %s\nDraft: %s\nLog dir: %s\nError: %s\nCreated: %s\n",
+		job.ID, job.Kind, job.Repo, job.Number, emptyDash(job.HeadSHA), emptyDash(job.Status), emptyDash(job.Stage), jobStageTime(job.StageChangedAt), job.Attempts, job.CancelRequested, job.PID, emptyDash(job.Model), emptyDash(job.ModelSource), emptyDash(job.DraftID), emptyDash(job.LogDir), emptyDash(job.Error), job.CreatedAt.Format("2006-01-02 15:04"))
 	if job.StartedAt != nil {
 		fmt.Printf("Started: %s\n", job.StartedAt.Format("2006-01-02 15:04"))
 	}
