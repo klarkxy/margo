@@ -81,7 +81,7 @@ func (m *Model) navBar(c *ui.Context, jobs []store.Job, drafts []store.Draft) {
 
 	watchedRepos := 0
 	for _, r := range cfgSnap.Config.Repos {
-		if r.Watch {
+		if r.EffectivelyWatched(cfgSnap.Config.Watch) {
 			watchedRepos++
 		}
 	}
@@ -468,11 +468,18 @@ func (m *Model) reposPage(c *ui.Context) {
 									Children(func() {
 										ui.Text(c, dRepo).FontSize(12.5).Bold().TextColor(pal.Text).Grow(1)
 										if dohnaButtonSmall(c, m.Text("watchNowBtn"), variantPrimary).Clicked() {
-											m.cfgForm.Repos = append(m.cfgForm.Repos, store.RepoConfig{
-												Name:  dRepo,
-												Watch: false,
-											})
-											m.autoSaveForm()
+											repo := store.RepoConfig{Name: dRepo}
+											repo.SetWatchMode(store.RepoWatchInclude)
+											m.cfgForm.Repos = append(m.cfgForm.Repos, repo)
+											if m.cfgForm.repoNeedsPath(repo) {
+												if m.editingRepoPaths == nil {
+													m.editingRepoPaths = map[string]bool{}
+												}
+												m.editingRepoPaths[strings.ToLower(strings.TrimSpace(dRepo))] = true
+												m.markConfigEdited()
+											} else {
+												m.autoSaveForm()
+											}
 										}
 									})
 							}
@@ -494,7 +501,10 @@ func (m *Model) reposPage(c *ui.Context) {
 											rName := strings.TrimSpace(m.cfgForm.NewRepoName)
 											rPath := strings.TrimSpace(m.cfgForm.NewRepoPath)
 											owner, repoPart, ok := strings.Cut(rName, "/")
-											repo := store.RepoConfig{Name: rName, Path: rPath, Watch: m.cfgForm.NewRepoWatch}
+											repo := store.RepoConfig{Name: rName, Path: rPath}
+											if m.cfgForm.NewRepoWatch {
+												repo.SetWatchMode(store.RepoWatchInclude)
+											}
 											if ok && owner != "" && repoPart != "" && !strings.Contains(repoPart, "/") && !m.cfgForm.repoNeedsPath(repo) {
 												m.cfgForm.Repos = append(m.cfgForm.Repos, repo)
 												m.cfgForm.NewRepoName = ""
@@ -529,6 +539,7 @@ func (m *Model) reposPage(c *ui.Context) {
 								if m.cfgForm.WatchWhoIdx != prevWho {
 									m.autoSaveForm()
 								}
+								ui.Text(c, m.Text("watchScopeHint")).FontSize(11).TextColor(pal.Muted)
 							})
 
 							ui.Box(c).FillWidth().Height(1).Background(pal.Border)
@@ -632,13 +643,38 @@ func (m *Model) reposPage(c *ui.Context) {
 						return
 					}
 
+					watchCfg := m.cfgForm.repoWatchConfig()
 					removeIdx := -1
 					for i := range m.cfgForm.Repos {
 						repo := &m.cfgForm.Repos[i]
 						repoKey := strings.ToLower(strings.TrimSpace(repo.Name))
+						mode := repo.EffectiveWatchMode()
+						owner, _, hasOwnerSep := strings.Cut(strings.TrimSpace(repo.Name), "/")
+						matchesOwner := hasOwnerSep && watchCfg.HasOwner(owner)
+						effectivelyWatched := repo.EffectivelyWatched(watchCfg)
 						leftBar := pal.Dim
-						if repo.Watch {
+						switch {
+						case mode == store.RepoWatchExclude:
+							leftBar = dohnaCoral
+						case effectivelyWatched:
 							leftBar = dohnaLime
+						}
+						var sourceText string
+						switch mode {
+						case store.RepoWatchInclude:
+							sourceText = m.Text("repoSourceInclude")
+						case store.RepoWatchExclude:
+							if matchesOwner {
+								sourceText = m.Text("repoSourceExcludeOwner")
+							} else {
+								sourceText = m.Text("repoSourceExclude")
+							}
+						default:
+							if matchesOwner {
+								sourceText = fmt.Sprintf(m.Text("repoSourceInheritOwner"), owner)
+							} else {
+								sourceText = m.Text("repoSourceInheritOff")
+							}
 						}
 						ui.Column(c).
 							FillWidth().
@@ -651,26 +687,45 @@ func (m *Model) reposPage(c *ui.Context) {
 								ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Wrap().Children(func() {
 									ui.Column(c).Grow(1).Gap(2).Children(func() {
 										ui.Text(c, orDefault(repo.Name, repo.Path)).FontSize(17).Bold().TextColor(pal.Text)
+										ui.Text(c, sourceText).FontSize(11).TextColor(pal.Muted)
 										if repo.Path != "" {
 											ui.Text(c, repo.Path).FontSize(11.5).TextColor(pal.Muted)
 										}
 									})
-									watchLbl := m.Text("watchPaused")
-									if repo.Watch {
-										watchLbl = m.Text("watchActive")
+									modeIdx := 0
+									switch mode {
+									case store.RepoWatchInclude:
+										modeIdx = 1
+									case store.RepoWatchExclude:
+										modeIdx = 2
 									}
-									if dohnaSwitch(c, &repo.Watch, watchLbl).Changed() {
-										if !repo.Watch {
+									prevModeIdx := modeIdx
+									dohnaSegmented(c, &modeIdx, []string{
+										m.Text("repoWatchInherit"),
+										m.Text("repoWatchInclude"),
+										m.Text("repoWatchExclude"),
+									}, fmt.Sprintf("repo-watch-mode-%d", i))
+									if modeIdx != prevModeIdx {
+										switch modeIdx {
+										case 1:
+											repo.SetWatchMode(store.RepoWatchInclude)
+											if !m.cfgForm.repoNeedsPath(*repo) && !m.editingRepoPaths[repoKey] {
+												m.autoSaveForm()
+											} else {
+												if m.editingRepoPaths == nil {
+													m.editingRepoPaths = map[string]bool{}
+												}
+												m.editingRepoPaths[repoKey] = true
+												m.markConfigEdited()
+											}
+										case 2:
+											repo.SetWatchMode(store.RepoWatchExclude)
 											delete(m.editingRepoPaths, repoKey)
 											m.autoSaveForm()
-										} else if !m.cfgForm.repoNeedsPath(*repo) && !m.editingRepoPaths[repoKey] {
+										default:
+											repo.SetWatchMode(store.RepoWatchInherit)
+											delete(m.editingRepoPaths, repoKey)
 											m.autoSaveForm()
-										} else {
-											if m.editingRepoPaths == nil {
-												m.editingRepoPaths = map[string]bool{}
-											}
-											m.editingRepoPaths[repoKey] = true
-											m.markConfigEdited()
 										}
 									}
 									if dohnaButtonSmall(c, m.Text("cfgDelete"), variantDanger).Clicked() {
@@ -679,7 +734,7 @@ func (m *Model) reposPage(c *ui.Context) {
 									}
 								})
 
-								if repo.Watch && (strings.TrimSpace(repo.Path) == "" || m.editingRepoPaths[repoKey]) {
+								if repo.EffectiveWatchMode() == store.RepoWatchInclude && (strings.TrimSpace(repo.Path) == "" || m.editingRepoPaths[repoKey]) {
 									ui.Row(c).FillWidth().Gap(8).AlignItems(ui.End).Children(func() {
 										if dohnaField(c, "", &repo.Path, m.Text("cfgRepoPath")).Changed() {
 											if m.editingRepoPaths == nil {
@@ -1604,15 +1659,7 @@ func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay,
 				}
 			}
 			ui.Spacer(c)
-			prev := m.cfgForm.WatchWhoIdx
-			dohnaSegmented(c, &m.cfgForm.WatchWhoIdx, []string{
-				m.Text("whoMine"),
-				m.Text("whoReq"),
-				m.Text("whoAll"),
-			}, "cfg-who")
-			if m.cfgForm.WatchWhoIdx != prev {
-				m.autoSaveForm()
-			}
+			ui.Text(c, m.Text("cfgWhoLinkHint")).FontSize(11.5).TextColor(pal.Muted)
 		})
 
 	ui.Row(c).FillWidth().Gap(14).Wrap().Children(func() {

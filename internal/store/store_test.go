@@ -512,3 +512,67 @@ func TestSaveConfigPreservesSymlink(t *testing.T) {
 		t.Fatalf("symlink target = %s, %v; want new model", data, err)
 	}
 }
+
+func TestRepoWatchModeCompatibilityAndValidation(t *testing.T) {
+	dir := t.TempDir()
+	t.Cleanup(SetConfigDirForTest(dir))
+	watch := WatchConfig{Owners: []string{"acme"}}
+
+	// Legacy omission (watch omitted or false without watch_mode) stays inherit.
+	var omitted RepoConfig
+	if err := json.Unmarshal([]byte(`{"name":"acme/app","model":"m"}`), &omitted); err != nil {
+		t.Fatal(err)
+	}
+	if omitted.EffectiveWatchMode() != RepoWatchInherit || !omitted.EffectivelyWatched(watch) {
+		t.Fatalf("omitted=%+v want inherit+watched", omitted)
+	}
+	if omitted.EffectivelyWatched(WatchConfig{}) {
+		t.Fatalf("omitted without matching owner should not be watched")
+	}
+
+	var legacyFalse RepoConfig
+	if err := json.Unmarshal([]byte(`{"name":"acme/app","watch":false,"model":"m"}`), &legacyFalse); err != nil {
+		t.Fatal(err)
+	}
+	if legacyFalse.EffectiveWatchMode() != RepoWatchInherit || !legacyFalse.EffectivelyWatched(watch) {
+		t.Fatalf("legacyFalse=%+v want inherit+watched", legacyFalse)
+	}
+
+	var legacyTrue RepoConfig
+	if err := json.Unmarshal([]byte(`{"name":"other/app","path":"/p","watch":true}`), &legacyTrue); err != nil {
+		t.Fatal(err)
+	}
+	if legacyTrue.EffectiveWatchMode() != RepoWatchInclude || !legacyTrue.EffectivelyWatched(WatchConfig{}) {
+		t.Fatalf("legacyTrue=%+v want include+watched", legacyTrue)
+	}
+
+	var excluded RepoConfig
+	excluded.Name = "acme/app"
+	excluded.SetWatchMode(RepoWatchExclude)
+	if excluded.EffectiveWatchMode() != RepoWatchExclude || excluded.Watch || excluded.EffectivelyWatched(watch) {
+		t.Fatalf("excluded=%+v want exclude+unwatched", excluded)
+	}
+
+	// Explicit exclude does not require a local path.
+	cfg := DefaultConfig()
+	cfg.Watch.Owners = []string{"acme"}
+	cfg.Repos = []RepoConfig{excluded}
+	if err := SaveConfig(cfg); err != nil {
+		t.Fatalf("save excluded repo: %v", err)
+	}
+
+	// Conflicting watch=true with watch_mode=exclude or inherit is rejected.
+	for _, bad := range []RepoConfig{
+		{Name: "acme/app", Watch: true, WatchMode: RepoWatchExclude},
+		{Name: "acme/app", Watch: true, WatchMode: RepoWatchInherit},
+		{Name: "acme/app", WatchMode: "bogus"},
+		{Name: "not-a-repo", WatchMode: RepoWatchExclude},
+		{Name: "other/app", WatchMode: RepoWatchInclude},
+	} {
+		c := DefaultConfig()
+		c.Repos = []RepoConfig{bad}
+		if err := SaveConfig(c); err == nil {
+			t.Errorf("SaveConfig(%+v) succeeded, want error", bad)
+		}
+	}
+}

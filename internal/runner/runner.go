@@ -27,12 +27,13 @@ type Tracker interface {
 }
 
 type Deps struct {
-	Config  store.Config
-	DB      *store.DB
-	GitHub  *gh.Client
-	Pool    *review.WorkerPool
-	Tracker Tracker
-	Stderr  io.Writer
+	Config    store.Config
+	DB        *store.DB
+	GitHub    *gh.Client
+	Pool      *review.WorkerPool
+	Tracker   Tracker
+	Stderr    io.Writer
+	SkipDraft bool
 
 	CanWriteReview func(owner, repo string) error
 }
@@ -65,6 +66,7 @@ type PostResult struct {
 
 var ErrRefused = errors.New("refused")
 var ErrUsage = errors.New("usage")
+var ErrDraftPR = errors.New("pull request is draft")
 
 func usageErrorf(format string, args ...any) error {
 	return fmt.Errorf("%w: %s", ErrUsage, fmt.Sprintf(format, args...))
@@ -645,6 +647,9 @@ func Post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 	if !strings.EqualFold(pr.HeadSHA, draft.HeadSHA) {
 		_ = d.DB.MarkDraftStale(draftID)
 		return PostResult{}, refusedErrorf("draft is stale; run margo pr again")
+	}
+	if d.SkipDraft && pr.Draft {
+		return PostResult{}, ErrDraftPR
 	}
 	publication, commentIDs, err := publicationDraft(d.DB, draft)
 	if err != nil {

@@ -231,7 +231,7 @@ Store settings in `os.UserConfigDir()/margo/config.json`. Non-loopback `provider
 - **GitHub auth**: When `github.user` is unset, checks `GH_TOKEN`, `GITHUB_TOKEN`, then `gh auth token`; when `github.user` is set, uses only `gh auth token --hostname github.com --user <user>` (ignoring environment tokens). Tokens are never written to prompts, drafts, logs, or `.git/config`.
 
 `margo serve` keeps its last valid runtime configuration if a reload fails. Changes to `github.user` take effect only after restarting the daemon. If a tray save reports that the configuration changed, reload it before saving again.
-- **Optional automation**: Configure `watch.owners`, `watch.auto_post`, and `labels` for background service polling and PR labeling. Auto-post follows polling's watch rules: `repos[].watch: true` opts a repository in, and a repository settings entry with `watch: false` does not opt it out of owner discovery. Only watch jobs can auto-post; manual reviews, including `--queue`, only create drafts.
+- **Optional automation**: Configure `watch.owners`, `watch.auto_post`, and `labels` for background service polling and PR labeling. Auto-post follows polling's watch rules: `repos[].watch: true` (or `watch_mode: "include"`) opts a repository in, omitting `watch_mode` (or `watch: false`) inherits `watch.owners` discovery, and `watch_mode: "exclude"` explicitly opts a repository out of owner discovery. Only watch jobs can auto-post; manual reviews, including `--queue`, only create drafts.
 
 ## Development & Testing
 
