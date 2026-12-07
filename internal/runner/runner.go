@@ -293,7 +293,7 @@ func ReviewPR(ctx context.Context, d Deps, req PRRequest) (PRResult, error) {
 			fetchedIssues[i] = &linked
 		}()
 	}
-	skippedFiles := baselineOK && !req.Full && skippedByGroupLimit(baseline)
+	skippedFiles := baselineOK && !req.Full && skippedUnreviewedFiles(baseline)
 	incremental := baselineOK && !req.Full && !skippedFiles
 	input, cleanup, err := source.PreparePR(ctx, source.PROptions{RepoDir: repoDir, Remote: remote, PR: prRef, HeadSHA: pr.HeadSHA, BaseSHA: pr.BaseSHA, Since: func() string {
 		if incremental {
@@ -314,7 +314,16 @@ func ReviewPR(ctx context.Context, d Deps, req PRRequest) (PRResult, error) {
 	defer cleanup()
 	metaWG.Wait()
 	if skippedFiles {
-		input.FullReason = "last published review skipped files over the group limit"
+		reasons := skippedUnreviewedReasons(baseline)
+		if len(reasons) == 1 && reasons[0] == diff.ExclusionGroupLimit {
+			input.FullReason = "last published review skipped files over the group limit"
+		} else {
+			names := make([]string, 0, len(reasons))
+			for _, reason := range reasons {
+				names = append(names, string(reason))
+			}
+			input.FullReason = "last published review skipped files (" + strings.Join(names, ", ") + ")"
+		}
 	}
 	if input.PR != nil {
 		for _, linked := range fetchedIssues {
@@ -775,13 +784,32 @@ func Post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 	return result, nil
 }
 
-// skippedByGroupLimit reports whether d left files unreviewed because of the
-// reviewer group cap; an incremental review would never cover them.
-func skippedByGroupLimit(d store.Draft) bool {
+// skippedUnreviewedFiles reports whether d left files unreviewed (over the
+// reviewer group cap, timed out, or lost to an agent failure); an incremental
+// review would never cover them, so the next review must be full.
+func skippedUnreviewedFiles(d store.Draft) bool {
 	for _, item := range d.Excluded {
-		if item.Reason == diff.ExclusionGroupLimit {
+		switch item.Reason {
+		case diff.ExclusionGroupLimit, diff.ExclusionTimedOut, diff.ExclusionAgentFailed:
 			return true
 		}
 	}
 	return false
+}
+
+// skippedUnreviewedReasons lists the distinct exclusion reasons that force a
+// full review, in stable order.
+func skippedUnreviewedReasons(d store.Draft) []diff.ExclusionReason {
+	order := []diff.ExclusionReason{diff.ExclusionGroupLimit, diff.ExclusionTimedOut, diff.ExclusionAgentFailed}
+	seen := map[diff.ExclusionReason]bool{}
+	for _, item := range d.Excluded {
+		seen[item.Reason] = true
+	}
+	var out []diff.ExclusionReason
+	for _, reason := range order {
+		if seen[reason] {
+			out = append(out, reason)
+		}
+	}
+	return out
 }

@@ -1063,6 +1063,9 @@ func transient(err error) bool {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
+	if errors.Is(err, review.ErrReviewTimeout) {
+		return false
+	}
 	var httpErr *llm.HTTPError
 	if errors.As(err, &httpErr) && httpErr.Retryable() {
 		return true
@@ -1130,18 +1133,18 @@ func (s *Service) workOnceWithSettings(ctx context.Context, cfg store.Config, se
 	_ = s.db.ExpireDirectJobs(now.Add(-store.DirectJobHeartbeatTimeout))
 	s.cancelRequestedJobs()
 	for s.runningCount() < maxActive {
-		jobParent, releaseSlot, reserved := s.pool.TryReserve(ctx)
-		if !reserved {
+		jobParent, closeLane, admitted := s.pool.Admit(ctx)
+		if !admitted {
 			break
 		}
 		allowWatch := s.db.CountWatchStartedSince(now.Add(-time.Hour)) < settings.PerHour && s.db.CountWatchStartedSince(now.Add(-24*time.Hour)) < settings.PerDay
 		job, ok, err := s.db.ClaimNextJob(now, allowWatch, s.unclaimableRepos()...)
 		if err != nil {
-			releaseSlot()
+			closeLane()
 			return err
 		}
 		if !ok {
-			releaseSlot()
+			closeLane()
 			break
 		}
 		if job.Kind == store.JobKindWatch {
@@ -1149,18 +1152,18 @@ func (s *Service) workOnceWithSettings(ctx context.Context, cfg store.Config, se
 			if scopeErr != nil {
 				next := s.now().Add(backoff(job.Attempts))
 				_, _ = s.db.RequeueJob(job.ID, &next, job.Attempts, "")
-				releaseSlot()
+				closeLane()
 				return scopeErr
 			}
 			if reason != "" {
 				if finishErr := s.db.CancelUnstartedJob(job.ID, reason); finishErr != nil {
 					s.logf("cancel out-of-scope watch job %d: %v", job.ID, finishErr)
 				}
-				releaseSlot()
+				closeLane()
 				continue
 			}
 		}
-		s.startJob(ctx, jobParent, releaseSlot, cfg, settings, job)
+		s.startJob(ctx, jobParent, closeLane, cfg, settings, job)
 	}
 	return nil
 }
@@ -1394,7 +1397,7 @@ func (s *Service) autoPostDraft(ctx context.Context, job store.Job, draftID stri
 	return outcome
 }
 
-func (s *Service) startJob(parent, jobParent context.Context, releaseSlot func(), cfg store.Config, settings store.WatchSettings, job store.Job) {
+func (s *Service) startJob(parent, jobParent context.Context, closeLane func(), cfg store.Config, settings store.WatchSettings, job store.Job) {
 	jobCtx, cancel := context.WithTimeout(jobParent, settings.JobTimeout)
 	s.mu.Lock()
 	s.running[job.ID] = cancel
@@ -1408,8 +1411,8 @@ func (s *Service) startJob(parent, jobParent context.Context, releaseSlot func()
 			s.mu.Lock()
 			delete(s.running, job.ID)
 			s.mu.Unlock()
-			if releaseSlot != nil {
-				releaseSlot()
+			if closeLane != nil {
+				closeLane()
 			}
 			if wakeAfterExit {
 				s.Wake()
