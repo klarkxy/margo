@@ -153,9 +153,6 @@ func (s *Service) probeRepoAccess(ctx context.Context, repos []store.RepoConfig,
 				s.mu.Lock()
 				previous := s.repoAccess[key]
 				s.mu.Unlock()
-				if previous.Blocked && now.Sub(previous.CheckedAt) < blockedAccessInterval {
-					continue
-				}
 				rateLimited := func() bool {
 					remaining, reset, ok := s.github.RateLimit()
 					return ok && remaining < 10 && reset.After(now)
@@ -164,19 +161,29 @@ func (s *Service) probeRepoAccess(ctx context.Context, repos []store.RepoConfig,
 				if !rateLimited() {
 					check = accessCheck()
 				}
+				sameReviewer := check == nil || check.Reviewer() == "" || previous.Reviewer == "" ||
+					strings.EqualFold(previous.Reviewer, check.Reviewer())
+				wasBlocked := previous.Blocked && sameReviewer
+				if wasBlocked && now.Sub(previous.CheckedAt) < blockedAccessInterval {
+					continue
+				}
 				if check == nil || rateLimited() || check.RateLimited() {
-					if previous.Blocked {
+					if wasBlocked {
 						previous.CheckedAt = now
 						s.mu.Lock()
 						s.repoAccess[key] = previous
+						s.mu.Unlock()
+					} else if !sameReviewer {
+						s.mu.Lock()
+						delete(s.repoAccess, key)
 						s.mu.Unlock()
 					}
 					continue
 				}
 				probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-				status := check.Repo(probeCtx, owner, repo, now, confirmMissing[key] || previous.Blocked)
+				status := check.Repo(probeCtx, owner, repo, now, confirmMissing[key] || wasBlocked)
 				cancel()
-				if status.WriteReview == gh.AccessUndetermined && !status.PublicPullAccess && previous.Blocked {
+				if status.WriteReview == gh.AccessUndetermined && !status.PublicPullAccess && wasBlocked {
 					status.Blocked = true
 				}
 				s.mu.Lock()

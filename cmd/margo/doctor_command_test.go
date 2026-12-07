@@ -3,13 +3,17 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -58,5 +62,88 @@ func TestDoctorChecksReviewerAccessWithoutModel(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "model probe skipped") {
 		t.Errorf("missing model skip: %s", stderr.String())
+	}
+}
+
+func TestDoctorOnlyUsesCurrentCompleteDaemonAccess(t *testing.T) {
+	for _, tc := range []struct {
+		name, active, repo, owner string
+		local                     bool
+	}{
+		{"complete", "reviewer", "O/R", "", false},
+		{"empty", "reviewer", "", "", true},
+		{"restart required", "old-reviewer", "o/r", "", true},
+		{"missing repo", "reviewer", "o/old", "", true},
+		{"missing owner", "reviewer", "o/r", "another", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
+			db, err := store.Open()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			cfg := store.DefaultConfig()
+			cfg.GitHub.User = "reviewer"
+			cfg.Repos = []store.RepoConfig{{Name: "o/r", Watch: true}}
+			if tc.owner != "" {
+				cfg.Watch.Owners = []string{tc.owner}
+			}
+			h := api.NewServer(db, &gh.Client{User: tc.active}, nil, &api.ConfigFile{
+				Load: func() (store.Config, string, error) { return cfg, "revision", nil },
+			})
+			h.SetRepoAccess(func() []gh.RepoAccess {
+				if tc.repo == "" {
+					return []gh.RepoAccess{}
+				}
+				return []gh.RepoAccess{{Repo: tc.repo}}
+			}, nil)
+			_, stop, err := api.ListenIn(t.Context(), h, "", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stop()
+			local := errors.New("local access check requested")
+			old := newGitHubClient
+			defer func() { newGitHubClient = old }()
+			newGitHubClient = func(context.Context, string) (*gh.Client, error) { return nil, local }
+			status, err := doctorRepoAccess(t.Context(), cfg)
+			if tc.local {
+				if !errors.Is(err, local) {
+					t.Fatalf("wanted local check, got status=%+v err=%v", status, err)
+				}
+			} else if err != nil || len(status) != 1 || status[0].Repo != tc.repo {
+				t.Fatalf("wanted daemon snapshot, got status=%+v err=%v", status, err)
+			}
+		})
+	}
+}
+
+func TestDoctorAccessErrorFailsDespiteSuccessfulModelProbe(t *testing.T) {
+	t.Cleanup(store.SetConfigDirForTest(t.TempDir()))
+	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
+	cfg := store.DefaultConfig()
+	cfg.Model = "test/example"
+	cfg.Providers = []store.ProviderConfig{{Name: "test", BaseURL: "https://example.test"}}
+	cfg.Repos = []store.RepoConfig{{Name: "o/r", Path: t.TempDir(), Watch: true}}
+	if err := store.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	var state store.DoctorState
+	for _, protocol := range []string{llm.ProtocolAnthropic, llm.ProtocolOpenAIResponses, llm.ProtocolOpenAIChat} {
+		state.Results = append(state.Results, store.DoctorResult{
+			Provider: "test", Model: "example", Protocol: protocol, CheckedAt: time.Now(), SystemOK: true,
+		})
+	}
+	if err := store.SaveDoctorState(state); err != nil {
+		t.Fatal(err)
+	}
+	old := newGitHubClient
+	defer func() { newGitHubClient = old }()
+	newGitHubClient = func(context.Context, string) (*gh.Client, error) { return nil, errors.New("reviewer unavailable") }
+	var stdout, stderr bytes.Buffer
+	if code := runDoctorIO(nil, &stdout, &stderr); code != 1 ||
+		!strings.Contains(stdout.String(), "selected protocol:") || !strings.Contains(stderr.String(), "reviewer unavailable") {
+		t.Fatalf("exit=%d stdout=%q stderr=%q", code, &stdout, &stderr)
 	}
 }

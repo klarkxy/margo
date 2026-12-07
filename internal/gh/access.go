@@ -51,6 +51,8 @@ type AccessCheck struct {
 
 func (a *AccessCheck) RateLimited() bool { return a.rateLimited.Load() }
 
+func (a *AccessCheck) Reviewer() string { return a.login }
+
 func (c *Client) NewAccessCheck(ctx context.Context) *AccessCheck {
 	for range 2 {
 		token := c.currentToken()

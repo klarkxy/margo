@@ -140,14 +140,6 @@ func runDoctor(args []string) int {
 }
 
 func doctorRepoAccess(ctx context.Context, cfg store.Config) ([]gh.RepoAccess, error) {
-	if client, err := api.Discover(); err == nil {
-		statusCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		status, err := client.Status(statusCtx)
-		cancel()
-		if err == nil && status.RepoAccess != nil {
-			return status.RepoAccess, nil
-		}
-	}
 	watching := len(cfg.Watch.Owners) > 0
 	for _, repo := range cfg.Repos {
 		watching = watching || (repo.Name != "" && repo.Watch)
@@ -155,11 +147,48 @@ func doctorRepoAccess(ctx context.Context, cfg store.Config) ([]gh.RepoAccess, e
 	if !watching {
 		return nil, nil
 	}
+	statusCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	if client, err := api.Discover(); err == nil {
+		status, statusErr := client.Status(statusCtx)
+		snapshot, configErr := client.Config(statusCtx)
+		if statusErr == nil && configErr == nil && !snapshot.RestartRequired &&
+			strings.EqualFold(strings.TrimSpace(cfg.GitHub.User), snapshot.ActiveGitHubUser) &&
+			doctorAccessCovers(cfg, status.RepoAccess) {
+			cancel()
+			return status.RepoAccess, nil
+		}
+	}
+	cancel()
 	github, err := newGitHubClient(ctx, cfg.GitHub.User)
 	if err != nil {
 		return nil, err
 	}
 	return service.New(service.Options{GitHub: github}).CheckRepoAccess(ctx, cfg), nil
+}
+
+func doctorAccessCovers(cfg store.Config, statuses []gh.RepoAccess) bool {
+	if len(statuses) == 0 {
+		return false
+	}
+	repos, owners := map[string]bool{}, map[string]bool{}
+	for _, status := range statuses {
+		repo := strings.ToLower(status.Repo)
+		repos[repo] = true
+		if owner, _, ok := strings.Cut(repo, "/"); ok {
+			owners[owner] = true
+		}
+	}
+	for _, repo := range cfg.Repos {
+		if repo.Watch && repo.Name != "" && !repos[strings.ToLower(repo.Name)] {
+			return false
+		}
+	}
+	for _, raw := range cfg.Watch.Owners {
+		if owner := strings.ToLower(strings.TrimSpace(raw)); owner != "" && !owners[owner] {
+			return false
+		}
+	}
+	return true
 }
 
 func runDoctorIO(args []string, stdout, stderr io.Writer) int {
@@ -253,6 +282,9 @@ func runDoctorIO(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stdout, " (%s)", r.Error)
 		}
 		fmt.Fprintln(stdout)
+	}
+	if accessErr != nil {
+		return 1
 	}
 	return 0
 }

@@ -340,6 +340,34 @@ func TestRepoAccessRoundStopsAfterGraphQLRateLimit(t *testing.T) {
 	}
 }
 
+func TestRepoAccessDoesNotInheritBlockAcrossReviewers(t *testing.T) {
+	f := newFixture(t, "all")
+	var probes atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/user":
+			fmt.Fprint(w, `{"login":"new-reviewer"}`)
+		case "/graphql":
+			probes.Add(1)
+			w.WriteHeader(http.StatusServiceUnavailable)
+		default:
+			t.Errorf("unexpected request: %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	s := f.svc
+	s.github = &gh.Client{BaseURL: server.URL, HTTP: server.Client()}
+	s.repoAccess = map[string]gh.RepoAccess{
+		"o/r": {Repo: "o/r", Reviewer: "old-reviewer", Blocked: true, CheckedAt: f.now()},
+	}
+	s.probeRepoAccess(t.Context(), []store.RepoConfig{{Name: "o/r"}}, nil)
+	got := s.RepoAccess()[0]
+	if probes.Load() != 1 || got.Reviewer != "new-reviewer" || got.WriteReview != gh.AccessUndetermined || got.Blocked {
+		t.Fatalf("prior account's block leaked: probes=%d status=%+v", probes.Load(), got)
+	}
+}
+
 func TestPausedStartupDoesNotDelayDueAccessRecheck(t *testing.T) {
 	f := newFixture(t, "all")
 	s := f.svc
