@@ -3,6 +3,7 @@ package tray
 import (
 	"context"
 	"net/http"
+	"slices"
 	"testing"
 	"time"
 
@@ -146,6 +147,7 @@ func TestNotificationDraftShowsUnpublishedFindingDetails(t *testing.T) {
 	d.Findings = []finding.Finding{
 		{ID: "b", Kind: finding.KindBug, Title: "Dropped bug", Scenario: "Dropped bug scenario"},
 		{ID: "i", Kind: finding.KindInvestigate, Title: "Investigation", Evidence: []finding.Ref{{Note: "Investigation evidence"}}},
+		{ID: "k", Kind: finding.KindBug, Title: "Kept bug"},
 	}
 	m.SetExpanded("b", true)
 	m.SetExpanded("i", true)
@@ -159,6 +161,13 @@ func TestNotificationDraftShowsUnpublishedFindingDetails(t *testing.T) {
 	}
 	if _, ok := tt.AccessByRole(ui.RoleButton, m.Text("keepBtn")); ok {
 		t.Error("focused draft exposes a keep action")
+	}
+	skipped := m.Text("skippedBtn")
+	if count := slices.Count(tt.Texts(), skipped); count != 2 {
+		t.Errorf("shown %d skipped markers; want 2 (dropped bug and investigation)", count)
+	}
+	if _, ok := tt.AccessByRole(ui.RoleButton, skipped); ok {
+		t.Error("focused draft exposes a clickable skipped marker")
 	}
 }
 

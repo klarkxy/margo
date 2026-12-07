@@ -1364,10 +1364,7 @@ func (m *Model) findingCard(c *ui.Context, draftID string, f finding.Finding, ke
 					dohnaCodePill(c, fmt.Sprintf("%s:%d-%d", f.Path, f.StartLine, f.EndLine))
 				}
 				ui.Spacer(c)
-				if !canManage {
-					return
-				}
-				if isPostableKind(f.Kind) {
+				if canManage && isPostableKind(f.Kind) {
 					keepLbl := m.Text("keepBtn")
 					keepVar := variantPrimary
 					if !kept {
@@ -1377,7 +1374,7 @@ func (m *Model) findingCard(c *ui.Context, draftID string, f finding.Finding, ke
 					if dohnaButtonSmall(c, keepLbl, keepVar).Clicked() {
 						m.SetDropped(draftID, f.ID, kept)
 					}
-				} else {
+				} else if !kept {
 					dohnaSticker(c, m.Text("skippedBtn"), pal.CanvasDim, pal.Muted, 0)
 				}
 			})
