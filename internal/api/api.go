@@ -336,7 +336,7 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 		writeJSON(w, 200, status)
 	})
 	h.mux.HandleFunc("GET /api/jobs", func(w http.ResponseWriter, r *http.Request) {
-		limit := 0
+		limit := 200
 		if rawLimit := r.URL.Query().Get("limit"); rawLimit != "" {
 			parsed, err := strconv.Atoi(rawLimit)
 			if err != nil || parsed < 0 {
@@ -345,12 +345,24 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 			}
 			limit = parsed
 		}
+		if limit > 1000 {
+			limit = 1000
+		}
+		var before int64
+		if rawBefore := r.URL.Query().Get("before"); rawBefore != "" {
+			parsed, err := strconv.ParseInt(rawBefore, 10, 64)
+			if err != nil || parsed < 0 {
+				writeError(w, fmt.Errorf("%w: invalid before %q", runner.ErrUsage, rawBefore))
+				return
+			}
+			before = parsed
+		}
 		if ver, ok := db.TableVersion("jobs_version"); ok {
-			if checkETagMatch(w, r, fmt.Sprintf(`"j-%s-%d"`, ver, limit)) {
+			if checkETagMatch(w, r, fmt.Sprintf(`"j-%s-%d-%d"`, ver, limit, before)) {
 				return
 			}
 		}
-		jobs, err := db.ListJobs(limit)
+		jobs, err := db.ListJobsBefore(int64(limit), before)
 		if jobs == nil {
 			jobs = []store.Job{}
 		}
@@ -960,6 +972,20 @@ func (c *Client) EnqueueJob(ctx context.Context, pr, model, effort, plan, timeou
 }
 
 func (c *Client) Jobs(ctx context.Context) ([]store.Job, error) {
+	return c.JobsPaged(ctx, 0, 0)
+}
+
+// JobsPaged fetches one page of jobs newest first; limit 0 uses the server
+// default page size, before restricts to jobs older than the given id. Pages
+// other than the first bypass the single-flight ETag cache.
+func (c *Client) JobsPaged(ctx context.Context, limit int, before int64) ([]store.Job, error) {
+	if limit != 0 || before != 0 {
+		query := fmt.Sprintf("?limit=%d&before=%d", limit, before)
+		var out struct {
+			Jobs []store.Job `json:"jobs"`
+		}
+		return out.Jobs, c.do(ctx, "GET", "/api/jobs"+query, nil, &out)
+	}
 	c.cacheMu.Lock()
 	prevETag := c.jobsETag
 	c.cacheMu.Unlock()
