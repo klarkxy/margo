@@ -618,12 +618,11 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 			h.metricsCache.mu.Unlock()
 		}
 
-		jobs, err := db.ListJobs(0)
+		computed, err := buildMetrics(db, doc.Results, docErr)
 		if err != nil {
 			writeError(w, err)
 			return
 		}
-		computed := buildMetrics(jobs, doc.Results, docErr)
 		if verOK && docErr == nil && computed.RunningJobs == 0 {
 			etag := fmt.Sprintf(`"m-%s-%x"`, jobsVer, docHash[:8])
 			h.metricsCache.mu.Lock()
@@ -1244,67 +1243,9 @@ func (c *Client) Metrics(ctx context.Context) (Metrics, error) {
 	return out, nil
 }
 
-type usageFile struct {
-	Total        llm.Usage `json:"total"`
-	CacheHitRate float64   `json:"cache_hit_rate"`
-}
-
-type cachedJobUsage struct {
-	usage llm.Usage
-	ok    bool
-}
-
-var (
-	jobUsageCacheMu sync.RWMutex
-	jobUsageCache   = map[string]cachedJobUsage{}
-)
-
-func resetJobUsageCache() {
-	jobUsageCacheMu.Lock()
-	clear(jobUsageCache)
-	jobUsageCacheMu.Unlock()
-}
-
-func readJobUsageCached(logDir string, terminal bool) (llm.Usage, bool) {
-	if logDir == "" {
-		return llm.Usage{}, false
-	}
-	if terminal {
-		jobUsageCacheMu.RLock()
-		if entry, hit := jobUsageCache[logDir]; hit {
-			jobUsageCacheMu.RUnlock()
-			return entry.usage, entry.ok
-		}
-		jobUsageCacheMu.RUnlock()
-	}
-	usage, ok := readJobUsage(logDir)
-	if terminal {
-		jobUsageCacheMu.Lock()
-		jobUsageCache[logDir] = cachedJobUsage{usage: usage, ok: ok}
-		jobUsageCacheMu.Unlock()
-	}
-	return usage, ok
-}
-
-func readJobUsage(logDir string) (llm.Usage, bool) {
-	if logDir == "" {
-		return llm.Usage{}, false
-	}
-	data, err := os.ReadFile(filepath.Join(logDir, "usage.json"))
-	if err != nil {
-		return llm.Usage{}, false
-	}
-	var uf usageFile
-	if err := json.Unmarshal(data, &uf); err != nil {
-		return llm.Usage{}, false
-	}
-	return uf.Total, true
-}
-
-func buildMetrics(jobs []store.Job, doctor []store.DoctorResult, docErr error) Metrics {
+func buildMetrics(db *store.DB, doctor []store.DoctorResult, docErr error) (Metrics, error) {
 	m := Metrics{
-		TotalJobs: len(jobs),
-		Doctor:    make([]store.DoctorResult, len(doctor)),
+		Doctor: make([]store.DoctorResult, len(doctor)),
 	}
 	for i, dr := range doctor {
 		if dr.Error != "" {
@@ -1315,136 +1256,26 @@ func buildMetrics(jobs []store.Job, doctor []store.DoctorResult, docErr error) M
 	if docErr != nil {
 		m.DoctorError = llm.SanitizeErrorText(docErr.Error())
 	}
-	type modelAcc struct {
-		runs, errs int
-		usageRuns  int
-		usage      llm.Usage
-		durSum     float64
-		durN       int
-		tokSecSum  float64
-		tokSecN    int
+	counts, err := db.MetricsStatusCounts()
+	if err != nil {
+		return m, err
 	}
-	type repoAcc struct {
-		runs, errs int
-		usageRuns  int
-		usage      llm.Usage
-		durSum     float64
-		durN       int
+	m.TotalJobs = counts.Total
+	m.DoneJobs = counts.Done
+	m.ErrorJobs = counts.Error
+	m.RunningJobs = counts.Running
+	m.QueuedJobs = counts.Queued
+	m.CanceledJobs = counts.Canceled
+	m.DiscardedJobs = counts.Discarded
+
+	usageJobs, finishedUsageJobs, missingUsageJobs, usage, durSum, durN, tokSecSum, tokSecN, err := db.MetricsOverall()
+	if err != nil {
+		return m, err
 	}
-	models := map[string]*modelAcc{}
-	repos := map[string]*repoAcc{}
-
-	var durSum float64
-	var durN int
-	var tokSecSum float64
-	var tokSecN int
-
-	for _, job := range jobs {
-		switch job.Status {
-		case store.JobStatusDone:
-			m.DoneJobs++
-		case store.JobStatusError:
-			m.ErrorJobs++
-		case store.JobStatusRunning:
-			m.RunningJobs++
-		case store.JobStatusQueued:
-			m.QueuedJobs++
-		case store.JobStatusCanceled:
-			m.CanceledJobs++
-		case store.JobStatusDiscarded:
-			m.DiscardedJobs++
-		}
-		finished := job.Status == store.JobStatusDone || job.Status == store.JobStatusError
-		terminal := finished || job.Status == store.JobStatusCanceled || job.Status == store.JobStatusDiscarded
-		usage, hasUsage := readJobUsageCached(job.LogDir, terminal)
-		if hasUsage {
-			m.Usage.Add(usage)
-			m.UsageJobs++
-			if finished {
-				m.FinishedUsageJobs++
-			}
-		} else if finished {
-			m.MissingUsageJobs++
-		}
-		var dur float64
-		if job.StartedAt != nil && job.FinishedAt != nil && job.FinishedAt.After(*job.StartedAt) {
-			dur = job.FinishedAt.Sub(*job.StartedAt).Seconds()
-			durSum += dur
-			durN++
-		}
-		var tokSec float64
-		if hasUsage && dur > 0 && usage.Output > 0 {
-			tokSec = float64(usage.Output) / dur
-			tokSecSum += tokSec
-			tokSecN++
-		}
-
-		ran := job.Status == store.JobStatusDone || job.Status == store.JobStatusError || hasUsage
-		if ran {
-			modelName := job.Model
-			if modelName == "" {
-				modelName = "(default)"
-			}
-			ma := models[modelName]
-			if ma == nil {
-				ma = &modelAcc{}
-				models[modelName] = ma
-			}
-			ma.runs++
-			if job.Status == store.JobStatusError {
-				ma.errs++
-			}
-			if hasUsage {
-				ma.usageRuns++
-				ma.usage.Add(usage)
-			}
-			if dur > 0 {
-				ma.durSum += dur
-				ma.durN++
-			}
-			if tokSec > 0 {
-				ma.tokSecSum += tokSec
-				ma.tokSecN++
-			}
-
-			repoName := job.Repo
-			if repoName != "" {
-				ra := repos[repoName]
-				if ra == nil {
-					ra = &repoAcc{}
-					repos[repoName] = ra
-				}
-				ra.runs++
-				if job.Status == store.JobStatusError {
-					ra.errs++
-				}
-				if hasUsage {
-					ra.usageRuns++
-					ra.usage.Add(usage)
-				}
-				if dur > 0 {
-					ra.durSum += dur
-					ra.durN++
-				}
-			}
-		}
-
-		if (job.Status == store.JobStatusDone || job.Status == store.JobStatusError || (job.Status == store.JobStatusCanceled && hasUsage && (usage.Total() > 0 || usage.Reasoning > 0))) && len(m.Recent) < 20 {
-			m.Recent = append(m.Recent, RunMetric{
-				JobID:        job.ID,
-				Repo:         job.Repo,
-				Number:       job.Number,
-				Model:        job.Model,
-				Status:       job.Status,
-				DurationSec:  dur,
-				Usage:        usage,
-				HasUsage:     hasUsage,
-				CacheHitRate: usage.CacheHitRate(),
-				OutputTokSec: tokSec,
-				CreatedAt:    job.CreatedAt,
-			})
-		}
-	}
+	m.UsageJobs = usageJobs
+	m.FinishedUsageJobs = finishedUsageJobs
+	m.MissingUsageJobs = missingUsageJobs
+	m.Usage = llm.Usage{UncachedInput: usage.UncachedInput, CacheRead: usage.CacheRead, CacheWrite: usage.CacheWrite, Output: usage.Output, Reasoning: usage.Reasoning}
 
 	if finished := m.DoneJobs + m.ErrorJobs; finished > 0 {
 		m.SuccessRate = float64(m.DoneJobs) / float64(finished)
@@ -1457,20 +1288,25 @@ func buildMetrics(jobs []store.Job, doctor []store.DoctorResult, docErr error) M
 		m.AvgTokSec = tokSecSum / float64(tokSecN)
 	}
 
-	for name, acc := range models {
+	modelRows, err := db.MetricsByModel()
+	if err != nil {
+		return m, err
+	}
+	for _, row := range modelRows {
+		mu := llm.Usage{UncachedInput: row.Usage.UncachedInput, CacheRead: row.Usage.CacheRead, CacheWrite: row.Usage.CacheWrite, Output: row.Usage.Output, Reasoning: row.Usage.Reasoning}
 		mm := ModelMetrics{
-			Model:        name,
-			Runs:         acc.runs,
-			Errors:       acc.errs,
-			UsageRuns:    acc.usageRuns,
-			Usage:        acc.usage,
-			CacheHitRate: acc.usage.CacheHitRate(),
+			Model:        row.Key,
+			Runs:         row.Runs,
+			Errors:       row.Errors,
+			UsageRuns:    row.UsageRuns,
+			Usage:        mu,
+			CacheHitRate: mu.CacheHitRate(),
 		}
-		if acc.durN > 0 {
-			mm.AvgDuration = acc.durSum / float64(acc.durN)
+		if row.DurN > 0 {
+			mm.AvgDuration = row.DurSum / float64(row.DurN)
 		}
-		if acc.tokSecN > 0 {
-			mm.AvgTokSec = acc.tokSecSum / float64(acc.tokSecN)
+		if row.TokSecN > 0 {
+			mm.AvgTokSec = row.TokSecSum / float64(row.TokSecN)
 		}
 		m.ByModel = append(m.ByModel, mm)
 	}
@@ -1485,16 +1321,21 @@ func buildMetrics(jobs []store.Job, doctor []store.DoctorResult, docErr error) M
 		return m.ByModel[i].Model < m.ByModel[j].Model
 	})
 
-	for name, acc := range repos {
+	repoRows, err := db.MetricsByRepo()
+	if err != nil {
+		return m, err
+	}
+	for _, row := range repoRows {
+		ru := llm.Usage{UncachedInput: row.Usage.UncachedInput, CacheRead: row.Usage.CacheRead, CacheWrite: row.Usage.CacheWrite, Output: row.Usage.Output, Reasoning: row.Usage.Reasoning}
 		rm := RepoMetrics{
-			Repo:      name,
-			Runs:      acc.runs,
-			Errors:    acc.errs,
-			UsageRuns: acc.usageRuns,
-			Usage:     acc.usage,
+			Repo:      row.Key,
+			Runs:      row.Runs,
+			Errors:    row.Errors,
+			UsageRuns: row.UsageRuns,
+			Usage:     ru,
 		}
-		if acc.durN > 0 {
-			rm.AvgDuration = acc.durSum / float64(acc.durN)
+		if row.DurN > 0 {
+			rm.AvgDuration = row.DurSum / float64(row.DurN)
 		}
 		m.ByRepo = append(m.ByRepo, rm)
 	}
@@ -1509,5 +1350,33 @@ func buildMetrics(jobs []store.Job, doctor []store.DoctorResult, docErr error) M
 		return m.ByRepo[i].Repo < m.ByRepo[j].Repo
 	})
 
-	return m
+	recent, err := db.MetricsRecentJobs(20)
+	if err != nil {
+		return m, err
+	}
+	for _, rj := range recent {
+		var dur float64
+		if rj.StartedAt.Valid && rj.FinishedAt.Valid && rj.FinishedAt.Int64 > rj.StartedAt.Int64 {
+			dur = float64(rj.FinishedAt.Int64-rj.StartedAt.Int64) / 1000.0
+		}
+		ju := llm.Usage{UncachedInput: rj.Usage.UncachedInput, CacheRead: rj.Usage.CacheRead, CacheWrite: rj.Usage.CacheWrite, Output: rj.Usage.Output, Reasoning: rj.Usage.Reasoning}
+		var tokSec float64
+		if rj.HasUsage && dur > 0 && ju.Output > 0 {
+			tokSec = float64(ju.Output) / dur
+		}
+		m.Recent = append(m.Recent, RunMetric{
+			JobID:        rj.ID,
+			Repo:         rj.Repo,
+			Number:       rj.Number,
+			Model:        rj.Model,
+			Status:       rj.Status,
+			DurationSec:  dur,
+			Usage:        ju,
+			HasUsage:     rj.HasUsage,
+			CacheHitRate: ju.CacheHitRate(),
+			OutputTokSec: tokSec,
+			CreatedAt:    time.UnixMilli(rj.CreatedAt).UTC(),
+		})
+	}
+	return m, nil
 }
