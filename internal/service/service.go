@@ -59,6 +59,7 @@ type Service struct {
 	discoveryAt            map[string]time.Time
 	discoveryAuthoritative map[string]bool
 	vanishedPrivate        map[string]bool
+	vanishedUnknown        map[string]bool
 	lastPoll               time.Time
 	polling                bool
 	health                 Health
@@ -560,6 +561,7 @@ func (s *Service) refreshDiscoveredRepos(ctx context.Context, cfg store.Config, 
 				name := strings.ToLower(discoveredRepoName(owner, repo))
 				seen[name] = true
 				delete(s.vanishedPrivate, name)
+				delete(s.vanishedUnknown, name)
 			}
 			if s.vanishedPrivate == nil {
 				s.vanishedPrivate = map[string]bool{}
@@ -568,12 +570,16 @@ func (s *Service) refreshDiscoveredRepos(ctx context.Context, cfg store.Config, 
 				name := strings.ToLower(discoveredRepoName(owner, repo))
 				if name != "" && repo.Private && !repo.Fork && !repo.Archived && !repo.Disabled && !seen[name] {
 					s.vanishedPrivate[name] = true
+					delete(s.vanishedUnknown, name)
 				}
 				seen[name] = true
 			}
 			for _, name := range previouslyTracked {
-				if !seen[name] {
-					s.vanishedPrivate[name] = true
+				if !seen[name] && !s.vanishedPrivate[name] {
+					if s.vanishedUnknown == nil {
+						s.vanishedUnknown = map[string]bool{}
+					}
+					s.vanishedUnknown[name] = true
 				}
 			}
 		}
@@ -645,7 +651,8 @@ func (s *Service) effectiveWatchReposLocked(cfg store.Config) []store.RepoConfig
 		// Owner listings only prove visibility, not deletion.
 		for key, status := range s.repoAccess {
 			repoOwner, _, ok := splitRepo(key)
-			if !ok || !status.Blocked || !strings.EqualFold(repoOwner, owner) || listed[key] || seen[key] || status.RenamedTo != "" {
+			if !ok || !status.Blocked || !strings.EqualFold(repoOwner, owner) || listed[key] || seen[key] ||
+				status.RenamedTo != "" || status.ExcludedFromOwnerWatch || s.vanishedUnknown[key] {
 				continue
 			}
 			entry := store.RepoConfig{Name: status.Repo, Watch: true}
@@ -831,7 +838,7 @@ func (s *Service) reconcileVanishedRepos(ctx context.Context, repos []store.Repo
 			continue
 		}
 		s.mu.Lock()
-		waitingForProbe := s.vanishedPrivate[key]
+		waitingForProbe := s.vanishedPrivate[key] || s.vanishedUnknown[key]
 		s.mu.Unlock()
 		if !configuredOwners[owner] || !waitingForProbe {
 			vanished[key] = append(vanished[key], pull)

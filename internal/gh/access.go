@@ -30,14 +30,15 @@ type RepoAccess struct {
 	InviteURL   string      `json:"invite_url,omitempty"`
 	Blocked     bool        `json:"blocked"`
 
-	PublicPullAccess bool   `json:"-"`
-	KnownPublic      bool   `json:"-"`
-	RenamedTo        string `json:"-"`
+	PublicPullAccess       bool   `json:"-"`
+	KnownPublic            bool   `json:"-"`
+	ExcludedFromOwnerWatch bool   `json:"-"`
+	RenamedTo              string `json:"-"`
 }
 
 const accessQuery = `query($owner:String!,$name:String!){
 	viewer{login}
-	repository(owner:$owner,name:$name){nameWithOwner isPrivate viewerPermission pullRequests(first:1){totalCount}}
+	repository(owner:$owner,name:$name){nameWithOwner isPrivate isFork isArchived isDisabled viewerPermission pullRequests(first:1){totalCount}}
 }`
 
 // AccessCheck is a single scan. Account-wide results are shared across its repo probes.
@@ -85,6 +86,9 @@ func (a *AccessCheck) Repo(ctx context.Context, owner, repo string, now time.Tim
 			Repository *struct {
 				NameWithOwner    string
 				IsPrivate        *bool
+				IsFork           bool
+				IsArchived       bool
+				IsDisabled       bool
 				ViewerPermission json.RawMessage
 				PullRequests     *struct{ TotalCount *int }
 			}
@@ -141,6 +145,9 @@ func (a *AccessCheck) Repo(ctx context.Context, owner, repo string, now time.Tim
 				status.WriteReview = AccessAvailable
 			}
 		}
+	}
+	if verified {
+		status.ExcludedFromOwnerWatch = r.IsFork || r.IsArchived || r.IsDisabled
 	}
 	if status.WriteReview != AccessAvailable && !IsTransient(err) {
 		if invite, ok := a.invitation(ctx, fullName); ok {

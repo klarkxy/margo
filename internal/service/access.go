@@ -82,7 +82,7 @@ func (s *Service) checkRepoAccess(ctx context.Context, cfg store.Config) bool {
 	for _, owner := range watchedOwners(cfg) {
 		owners[strings.ToLower(owner)] = true
 		for _, repo := range s.discovered[strings.ToLower(owner)] {
-			if repo.Private {
+			if repo.Private && !repo.Fork && !repo.Archived && !repo.Disabled {
 				confirmMissing[strings.ToLower(discoveredRepoName(owner, repo))] = true
 			}
 		}
@@ -91,21 +91,27 @@ func (s *Service) checkRepoAccess(ctx context.Context, cfg store.Config) bool {
 	for _, repo := range repos {
 		watched[strings.ToLower(repo.Name)] = true
 	}
-	for key := range s.vanishedPrivate {
-		owner, _, _ := splitRepo(key)
-		if !owners[owner] {
-			delete(s.vanishedPrivate, key)
-			continue
-		}
-		if !s.discoveryAuthoritative[owner] {
-			continue
-		}
-		confirmMissing[key] = true
-		if !watched[key] {
-			repos = append(repos, store.RepoConfig{Name: key})
-			watched[key] = true
+	includeVanished := func(pending map[string]bool, knownPrivate bool) {
+		for key := range pending {
+			owner, _, _ := splitRepo(key)
+			if !owners[owner] {
+				delete(pending, key)
+				continue
+			}
+			if !s.discoveryAuthoritative[owner] {
+				continue
+			}
+			if knownPrivate {
+				confirmMissing[key] = true
+			}
+			if !watched[key] {
+				repos = append(repos, store.RepoConfig{Name: key})
+				watched[key] = true
+			}
 		}
 	}
+	includeVanished(s.vanishedPrivate, true)
+	includeVanished(s.vanishedUnknown, false)
 	for key := range s.repoAccess {
 		if !watched[key] {
 			delete(s.repoAccess, key)
@@ -155,6 +161,7 @@ func (s *Service) probeRepoAccess(ctx context.Context, repos []store.RepoConfig,
 				now := s.now()
 				s.mu.Lock()
 				previous := s.repoAccess[key]
+				unknownVisibility := s.vanishedUnknown[key]
 				s.mu.Unlock()
 				rateLimited := func() bool {
 					remaining, reset, ok := s.github.RateLimit()
@@ -184,7 +191,7 @@ func (s *Service) probeRepoAccess(ctx context.Context, repos []store.RepoConfig,
 					continue
 				}
 				probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-				status := check.Repo(probeCtx, owner, repo, now, confirmMissing[key] || wasBlocked)
+				status := check.Repo(probeCtx, owner, repo, now, confirmMissing[key] || (wasBlocked && !unknownVisibility))
 				cancel()
 				if status.WriteReview == gh.AccessUndetermined && !status.PublicPullAccess && wasBlocked {
 					status.Blocked = true
@@ -200,7 +207,11 @@ func (s *Service) probeRepoAccess(ctx context.Context, repos []store.RepoConfig,
 					s.repoAccess = make(map[string]gh.RepoAccess)
 				}
 				s.repoAccess[key] = status
-				if status.Blocked || status.ReadPulls == gh.AccessAvailable || status.WriteReview == gh.AccessAvailable || status.KnownPublic || status.RenamedTo != "" {
+				canReconcile := status.KnownPublic || status.ExcludedFromOwnerWatch || status.RenamedTo != ""
+				if canReconcile {
+					delete(s.vanishedUnknown, key)
+				}
+				if canReconcile || status.Blocked || status.ReadPulls == gh.AccessAvailable || status.WriteReview == gh.AccessAvailable {
 					delete(s.vanishedPrivate, key)
 				}
 				if previous.Blocked && !status.Blocked {

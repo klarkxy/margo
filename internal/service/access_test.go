@@ -363,11 +363,15 @@ func TestFirstOwnerDiscoveryChecksMissingReposWithOpenPulls(t *testing.T) {
 	for _, tc := range []struct {
 		name, graphql string
 		write         gh.AccessState
-		blocked       bool
+		preserve      bool
 	}{
-		{"ambiguous", "", gh.AccessUndetermined, false},
-		{"confirmed no access", `{"data":{"viewer":{"login":"reviewer"},"repository":null},"errors":[{"type":"NOT_FOUND","path":["repository"]}]}`, gh.AccessNoAccess, true},
+		{"ambiguous", "", gh.AccessUndetermined, true},
+		{"not found without prior visibility", `{"data":{"viewer":{"login":"reviewer"},"repository":null},"errors":[{"type":"NOT_FOUND","path":["repository"]}]}`, gh.AccessUndetermined, true},
+		{"readable private without listing", `{"data":{"viewer":{"login":"reviewer"},"repository":{"nameWithOwner":"o/missing","isPrivate":true,"viewerPermission":"READ"}}}`, gh.AccessAvailable, true},
 		{"confirmed public", `{"data":{"viewer":{"login":"reviewer"},"repository":{"nameWithOwner":"o/missing","isPrivate":false,"pullRequests":{"totalCount":0}}}}`, gh.AccessUndetermined, false},
+		{"confirmed private fork", `{"data":{"viewer":{"login":"reviewer"},"repository":{"nameWithOwner":"o/missing","isPrivate":true,"isFork":true}}}`, gh.AccessUndetermined, false},
+		{"confirmed private archived", `{"data":{"viewer":{"login":"reviewer"},"repository":{"nameWithOwner":"o/missing","isPrivate":true,"isArchived":true}}}`, gh.AccessUndetermined, false},
+		{"confirmed private disabled", `{"data":{"viewer":{"login":"reviewer"},"repository":{"nameWithOwner":"o/missing","isPrivate":true,"isDisabled":true}}}`, gh.AccessUndetermined, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFixture(t, "all")
@@ -413,16 +417,26 @@ func TestFirstOwnerDiscoveryChecksMissingReposWithOpenPulls(t *testing.T) {
 			f.poll(t)
 
 			status := s.RepoAccess()
-			if probes.Load() != 1 || len(status) != 1 || status[0].WriteReview != tc.write || status[0].Blocked != tc.blocked {
+			if probes.Load() != 1 || len(status) != 1 || status[0].WriteReview != tc.write || status[0].Blocked {
 				t.Fatalf("first discovery did not diagnose the missing repo: probes=%d, access=%+v", probes.Load(), status)
+			}
+			cfg, _ := s.loadConfig()
+			if watched := s.WatchedRepoNames(cfg); len(watched) != 0 || s.vanishedPrivate["o/missing"] || s.vanishedUnknown["o/missing"] != tc.preserve {
+				t.Fatalf("restart probe altered visibility: watched=%v private=%v unknown=%v", watched, s.vanishedPrivate, s.vanishedUnknown)
+			}
+			if tc.preserve {
+				f.advance(time.Minute)
+				f.poll(t)
+				if probes.Load() != 2 || s.accessBlocked("o/missing") {
+					t.Fatalf("later poll did not keep the candidate unblocked: probes=%d access=%+v", probes.Load(), s.RepoAccess())
+				}
 			}
 			pull, pullErr := f.db.GetPull("o/missing", 1)
 			saved, draftErr := f.db.LoadDraft(draft.ID)
 			job, jobErr := f.db.GetJob(jobID)
-			preserve := tc.name != "confirmed public"
 			if pullErr != nil || draftErr != nil || jobErr != nil ||
-				(pull.State == "open") != preserve || (saved.Status == store.DraftOpen) != preserve ||
-				(job.Status == store.JobStatusQueued) != preserve {
+				(pull.State == "open") != tc.preserve || (saved.Status == store.DraftOpen) != tc.preserve ||
+				(job.Status == store.JobStatusQueued) != tc.preserve {
 				t.Fatalf("unexpected work state: pull=%s draft=%s job=%s errors=%v/%v/%v",
 					pull.State, saved.Status, job.Status, pullErr, draftErr, jobErr)
 			}
