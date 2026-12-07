@@ -19,6 +19,7 @@ import (
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/gitx"
+	"github.com/klarkxy/margo/internal/pathx"
 	"github.com/klarkxy/margo/internal/repopath"
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -243,7 +244,7 @@ func canonicalLockKey(dir string) string {
 	if abs, err := filepath.Abs(key); err == nil {
 		key = abs
 	}
-	if evaluated, err := filepath.EvalSymlinks(key); err == nil {
+	if evaluated, err := pathx.EvalLinks(key); err == nil {
 		key = filepath.Clean(evaluated)
 	}
 	if runtime.GOOS == "windows" {
