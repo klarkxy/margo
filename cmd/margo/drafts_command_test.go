@@ -1,0 +1,154 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/klarkxy/margo/internal/finding"
+	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/store"
+)
+
+func TestDraftPreviewMatchesPost(t *testing.T) {
+	db, draft := saveCLIClaimableDraft(t)
+	draft.Findings[0].Inline = true
+	draft.Findings = append(draft.Findings,
+		finding.Finding{ID: "keep", Kind: finding.KindBug, Path: "y.go", StartLine: 2, EndLine: 4, Inline: true, Title: "kept finding"},
+		finding.Finding{ID: "investigate", Kind: finding.KindInvestigate, Path: "z.go", StartLine: 1, EndLine: 1, Inline: true, Title: "unverified finding"},
+	)
+	if err := db.SaveDraft(&draft); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpsertPRFindings([]store.PRFinding{{
+		Repo: "o/r", Number: 7, Status: store.PRFindingOpen,
+		Finding: finding.Finding{ID: "prior", Kind: finding.KindBug, Severity: finding.SeverityHigh, Title: "prior finding"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	oldNewClient := newGitHubClient
+	t.Cleanup(func() { newGitHubClient = oldNewClient })
+	newGitHubClient = func(context.Context, string) (*gh.Client, error) {
+		t.Fatal("preview must not create a GitHub client")
+		return nil, nil
+	}
+	before, err := db.LoadDraft(draft.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	args := []string{draft.ID, "--drop", " f1,,f1 "}
+	if code := runDraftsPreview(append(args, "--json"), &stdout, &stderr); code != 0 || stderr.Len() != 0 {
+		t.Fatalf("preview exit=%d stderr=%q", code, stderr.String())
+	}
+	var preview struct {
+		Owner    string
+		Repo     string
+		Number   int
+		HeadSHA  string `json:"head_sha"`
+		Body     string
+		Comments []gh.ReviewComment
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &preview); err != nil {
+		t.Fatal(err)
+	}
+	if preview.Owner != draft.Owner || preview.Repo != draft.Repo || preview.Number != draft.Number || preview.HeadSHA != draft.HeadSHA {
+		t.Fatalf("unexpected preview target: %#v", preview)
+	}
+	if !strings.Contains(preview.Body, "Review: changes-requested") {
+		t.Fatalf("preview did not account for the prior finding: %q", preview.Body)
+	}
+	if len(preview.Comments) != 1 || preview.Comments[0].Path != "y.go" || preview.Comments[0].StartLine != 2 || preview.Comments[0].Line != 4 {
+		t.Fatalf("unexpected preview comments: %#v", preview.Comments)
+	}
+
+	stdout.Reset()
+	if code := runDraftsPreview(args, &stdout, &stderr); code != 0 || stderr.Len() != 0 {
+		t.Fatalf("text preview exit=%d stderr=%q", code, stderr.String())
+	}
+	text := stdout.String()
+	for _, want := range []string{
+		fmt.Sprintf("Target: o/r#7 (head %s)", draft.HeadSHA),
+		preview.Body,
+		"y.go:2-4\n" + preview.Comments[0].Body,
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("text preview missing %q: %q", want, text)
+		}
+	}
+	if strings.Contains(text, "x.go") || strings.Contains(text, "z.go") {
+		t.Fatalf("text preview contains a dropped or non-postable comment: %q", text)
+	}
+	after, err := db.LoadDraft(draft.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(before, after) {
+		t.Fatalf("preview changed the draft: before=%#v after=%#v", before, after)
+	}
+
+	type reviewPayload struct {
+		CommitID string `json:"commit_id"`
+		Body     string
+		Comments []gh.ReviewComment
+	}
+	published := make(chan reviewPayload, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7":
+			fmt.Fprintf(w, `{"number":7,"state":"open","head":{"sha":%q}}`, draft.HeadSHA)
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/o/r/pulls/7/reviews":
+			var payload reviewPayload
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Errorf("decode published review: %v", err)
+				http.Error(w, "invalid review", http.StatusBadRequest)
+				return
+			}
+			select {
+			case published <- payload:
+			default:
+				t.Error("review posted more than once")
+			}
+			fmt.Fprintln(w, `{"id":123,"html_url":"https://example.test/review/123"}`)
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7/reviews/123/comments":
+			fmt.Fprintln(w, `[]`)
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	newGitHubClient = func(context.Context, string) (*gh.Client, error) {
+		return &gh.Client{BaseURL: server.URL, HTTP: server.Client()}, nil
+	}
+	stdout.Reset()
+	if code := runPostIO(append(args, "--yes", "--json"), strings.NewReader(""), &stdout, &stderr); code != 0 {
+		t.Fatalf("post exit=%d stderr=%q", code, stderr.String())
+	}
+	want := reviewPayload{CommitID: preview.HeadSHA, Body: preview.Body, Comments: preview.Comments}
+	select {
+	case got := <-published:
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("publication differs from preview: got=%#v want=%#v", got, want)
+		}
+	default:
+		t.Fatal("no published review request")
+	}
+}
+
+func TestDraftPreviewRejectsUnknownDropIDs(t *testing.T) {
+	_, draft := saveCLIClaimableDraft(t)
+	var stdout, stderr bytes.Buffer
+	code := runDraftsPreview([]string{draft.ID, "--json", "--drop=unknown,f1,other"}, &stdout, &stderr)
+	if code != 2 || stdout.Len() != 0 || stderr.String() != "unknown drop ids: unknown, other\n" {
+		t.Fatalf("exit=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+}

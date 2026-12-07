@@ -524,13 +524,30 @@ func syncReviewLabels(ctx context.Context, client *gh.Client, labels store.Label
 	}
 }
 
-func PreviewDraft(db *store.DB, d store.Draft, drop map[string]bool) (string, error) {
+func previewDraftInputs(db *store.DB, d store.Draft, drop map[string]bool) (store.Draft, map[string]bool, map[string]int64, error) {
 	if d.Posted != nil {
 		drop, _ = ValidateDropIDs(d, d.Posted.Dropped)
 	}
 	publication, commentIDs, err := publicationDraft(db, d)
 	if err != nil {
-		return "", fmt.Errorf("could not read prior findings: %w", err)
+		return store.Draft{}, nil, nil, fmt.Errorf("could not read prior findings: %w", err)
+	}
+	return publication, drop, commentIDs, nil
+}
+
+func PreviewDraftReview(db *store.DB, d store.Draft, drop map[string]bool) (gh.ReviewRequest, error) {
+	publication, drop, commentIDs, err := previewDraftInputs(db, d, drop)
+	if err != nil {
+		return gh.ReviewRequest{}, err
+	}
+	body, comments, _, _ := sink.GitHubReview(publication, drop, commentIDs)
+	return gh.ReviewRequest{CommitID: d.HeadSHA, Body: body, Comments: comments}, nil
+}
+
+func PreviewDraft(db *store.DB, d store.Draft, drop map[string]bool) (string, error) {
+	publication, drop, commentIDs, err := previewDraftInputs(db, d, drop)
+	if err != nil {
+		return "", err
 	}
 	preview := sink.DraftPreview(publication, drop, commentIDs)
 	if d.FullReason != "" {

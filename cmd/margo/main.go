@@ -61,6 +61,7 @@ func usage() {
   margo review [--base REV] [--head REV] [--json|--md] [-v] [--model ID] [--effort LEVEL] [--plan survey|groups] [--timeout DURATION]
   margo pr <owner/repo#N | PR URL> [--queue] [--json] [-v] [--model ID] [--effort LEVEL] [--plan survey|groups] [--timeout DURATION] [--full]
   margo drafts [draft ID] [--json]
+  margo drafts preview <draft ID> [--drop finding-id[,finding-id...]] [--json]
   margo post <draft ID> [--drop finding-id[,finding-id...]] [--yes] [--json]
   margo discard <draft ID>
   margo jobs [job ID] [--json]

@@ -75,6 +75,9 @@ margo drafts
 margo drafts <draft-id>
 margo jobs
 
+# 在本地预览，不连接 GitHub，也不修改草稿
+margo drafts preview <draft-id> [--drop finding-id[,finding-id...]] [--json]
+
 # 预览确认后发布（可用 --drop 剔除单条发现）
 margo post <draft-id>
 margo post <draft-id> --yes --json
@@ -83,6 +86,8 @@ margo post <draft-id> --yes --json
 margo serve
 margo pr owner/repo#123 --queue
 ```
+
+预览 JSON 包含 `owner`、`repo`、`number`、`head_sha`、`body` 和 `comments`。预览已发布的草稿时，使用发布时记录的剔除项。预览不会检查 PR 的当前头提交；发布时仍会检查，并需要确认或传入 `--yes`。
 
 任一先前已发布的 `critical`/`high` 发现仍处于 `open`（或 `unclear`）状态时，即使 PR 的头提交未变，也不会判定为通过：`open` 对应 `changes-requested`；若没有其他要求修改的发现，`unclear` 对应 `needs-decision`。
 
