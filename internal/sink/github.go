@@ -3,6 +3,7 @@ package sink
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"sort"
 	"strings"
 
@@ -169,11 +170,63 @@ func severityLight(severity finding.Severity) string {
 	}
 }
 
-func renderGitHubFinding(f finding.Finding, labels githubLabels) string {
+func githubBlobBase(d store.Draft) string {
+	if d.Owner == "" || d.Repo == "" || d.HeadSHA == "" {
+		return ""
+	}
+	return "https://github.com/" + url.PathEscape(d.Owner) + "/" + url.PathEscape(d.Repo) + "/blob/" + url.PathEscape(d.HeadSHA) + "/"
+}
+
+func githubLocation(path string, start, end int) string {
+	location := path
+	if start > 0 {
+		if path != "" {
+			location += ":"
+		} else {
+			location = "L"
+		}
+		location += fmt.Sprint(start)
+		if end > start {
+			location += fmt.Sprintf("-%d", end)
+		}
+	}
+	if location == "" {
+		return ""
+	}
+	fence := "`"
+	for strings.Contains(location, fence) {
+		fence += "`"
+	}
+	if len(fence) > 1 || (strings.HasPrefix(location, " ") && strings.HasSuffix(location, " ")) {
+		location = " " + location + " "
+	}
+	return fence + location + fence
+}
+
+func githubEvidenceLocation(ev finding.Ref, blobBase string) string {
+	label := githubLocation(ev.Path, ev.StartLine, ev.EndLine)
+	if blobBase == "" || ev.Path == "" {
+		return label
+	}
+	segments := strings.Split(ev.Path, "/")
+	for i, segment := range segments {
+		segments[i] = url.PathEscape(segment)
+	}
+	target := blobBase + strings.Join(segments, "/")
+	if ev.StartLine > 0 {
+		target += fmt.Sprintf("#L%d", ev.StartLine)
+		if ev.EndLine > ev.StartLine {
+			target += fmt.Sprintf("-L%d", ev.EndLine)
+		}
+	}
+	return fmt.Sprintf("[%s](%s)", label, target)
+}
+
+func renderGitHubFinding(f finding.Finding, labels githubLabels, blobBase string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "<!-- margo %s -->\n", findingMetadata(f))
 	if light := severityLight(f.Severity); light != "" {
-		fmt.Fprintf(&b, "%s **%s**", light, f.Title)
+		fmt.Fprintf(&b, "%s [%s] **%s**", light, f.Severity, f.Title)
 	} else {
 		fmt.Fprintf(&b, "**%s**", f.Title)
 	}
@@ -181,6 +234,9 @@ func renderGitHubFinding(f finding.Finding, labels githubLabels) string {
 		b.WriteString(" · security")
 	}
 	b.WriteString("\n\n")
+	if !postableInline(f) && f.Path != "" {
+		fmt.Fprintf(&b, "%s\n\n", githubLocation(f.Path, f.StartLine, f.EndLine))
+	}
 	b.WriteString(strings.TrimSpace(f.Scenario))
 	b.WriteByte('\n')
 	if f.Example != "" {
@@ -191,7 +247,13 @@ func renderGitHubFinding(f finding.Finding, labels githubLabels) string {
 	}
 	fmt.Fprintf(&b, "\n<details><summary>%s</summary>\n\n", labels.evidence)
 	for _, ev := range f.Evidence {
-		fmt.Fprintf(&b, "- `%s:%d-%d` %s\n", ev.Path, ev.StartLine, ev.EndLine, ev.Note)
+		b.WriteString("- ")
+		if location := githubEvidenceLocation(ev, blobBase); location != "" {
+			b.WriteString(location)
+			b.WriteByte(' ')
+		}
+		b.WriteString(ev.Note)
+		b.WriteByte('\n')
 	}
 	b.WriteString("</details>")
 	return b.String()
@@ -276,6 +338,7 @@ func renderRecheckBlockers(d store.Draft, commentIDs map[string]int64, labels gi
 func GitHubReview(d store.Draft, drop map[string]bool, commentIDs map[string]int64) (body string, comments []gh.ReviewComment, posted, skipped []finding.Finding) {
 	drop = reviewDrops(d, drop)
 	labels := labelsFor(d.Language)
+	blobBase := githubBlobBase(d)
 	ordered := sortedDraftFindings(d.Findings)
 	for _, f := range ordered {
 		if skippedByDropOrKind(f, drop) {
@@ -294,7 +357,7 @@ func GitHubReview(d store.Draft, drop map[string]bool, commentIDs map[string]int
 		inlineCount++
 		comment := gh.ReviewComment{
 			Path: f.Path,
-			Body: renderGitHubFinding(f, labels),
+			Body: renderGitHubFinding(f, labels, blobBase),
 			Line: f.EndLine,
 			Side: "RIGHT",
 		}
@@ -334,7 +397,7 @@ func GitHubReview(d store.Draft, drop map[string]bool, commentIDs map[string]int
 	if len(nonInline) > 0 {
 		parts := make([]string, 0, len(nonInline))
 		for _, f := range nonInline {
-			parts = append(parts, renderGitHubFinding(f, labels))
+			parts = append(parts, renderGitHubFinding(f, labels, blobBase))
 		}
 		sections = append(sections, "## "+labels.nonInline+"\n\n"+strings.Join(parts, "\n\n"))
 	}

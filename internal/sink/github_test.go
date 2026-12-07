@@ -119,21 +119,29 @@ func TestGitHubReviewChineseLabelsAndCommentFields(t *testing.T) {
 	}
 	for _, part := range []string{
 		`<!-- margo {"id":"fmulti","kind":"bug"} -->`,
-		"🟠 **multi-line bug**",
+		"🟠 [high] **multi-line bug**",
 		"示例: multi-line example",
 		"修复方向: multi-line fix",
 		"<details><summary>证据</summary>",
-		"- `x.go:10-12` multi-line evidence",
+		"- [`x.go:10-12`](https://github.com/owner/repo/blob/abcdef1234567890/x.go#L10-L12) multi-line evidence",
 	} {
 		if !strings.Contains(multi.Body, part) {
 			t.Errorf("multi-line comment missing %q:\n%s", part, multi.Body)
 		}
+	}
+	if !strings.Contains(single.Body, "- [`y.go:20`](https://github.com/owner/repo/blob/abcdef1234567890/y.go#L20) single-line evidence") {
+		t.Errorf("single-line comment missing exact evidence link:\n%s", single.Body)
+	}
+	if strings.Contains(multi.Body, "\n\n`x.go:10-12`\n\n") {
+		t.Errorf("inline comment repeats its location:\n%s", multi.Body)
 	}
 	for _, part := range []string{
 		`<!-- margo {"head":"abcdef1234567890"} -->`,
 		"Margo 审查 abcdef1：3 条意见，其中 2 条为行内评论；0 条已解决。",
 		"## 未能挂到改动行上的意见",
 		`<!-- margo {"id":"fbody","kind":"bug"} -->`,
+		"🟢 [low] **body-only bug**\n\n`z.go:30-31`\n\nbody-only scenario",
+		"- [`z.go:30-31`](https://github.com/owner/repo/blob/abcdef1234567890/z.go#L30-L31) body-only evidence",
 		"## 未审查的文件",
 		"- `go.sum`: lockfile",
 	} {
@@ -170,7 +178,7 @@ func TestGitHubReviewEnglishLabels(t *testing.T) {
 	}
 }
 
-func TestRenderGitHubFindingSeverityLights(t *testing.T) {
+func TestRenderGitHubFindingSeverityLabels(t *testing.T) {
 	labels := labelsFor("en")
 	tests := []struct {
 		name     string
@@ -178,20 +186,45 @@ func TestRenderGitHubFindingSeverityLights(t *testing.T) {
 		kind     finding.Kind
 		want     string
 	}{
-		{name: "critical", severity: finding.SeverityCritical, kind: finding.KindBug, want: "🔴 **title**"},
-		{name: "high", severity: finding.SeverityHigh, kind: finding.KindBug, want: "🟠 **title**"},
-		{name: "medium", severity: finding.SeverityMedium, kind: finding.KindBug, want: "🟡 **title**"},
-		{name: "low", severity: finding.SeverityLow, kind: finding.KindBug, want: "🟢 **title**"},
-		{name: "info", severity: finding.SeverityInfo, kind: finding.KindBug, want: "🔵 **title**"},
+		{name: "critical", severity: finding.SeverityCritical, kind: finding.KindBug, want: "🔴 [critical] **title**"},
+		{name: "high", severity: finding.SeverityHigh, kind: finding.KindBug, want: "🟠 [high] **title**"},
+		{name: "medium", severity: finding.SeverityMedium, kind: finding.KindBug, want: "🟡 [medium] **title**"},
+		{name: "low", severity: finding.SeverityLow, kind: finding.KindBug, want: "🟢 [low] **title**"},
+		{name: "info", severity: finding.SeverityInfo, kind: finding.KindBug, want: "🔵 [info] **title**"},
 		{name: "empty", severity: "", kind: finding.KindBug, want: "**title**"},
-		{name: "security suffix", severity: finding.SeverityMedium, kind: finding.KindSecurity, want: "🟡 **title** · security"},
+		{name: "security suffix", severity: finding.SeverityMedium, kind: finding.KindSecurity, want: "🟡 [medium] **title** · security"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			rendered := renderGitHubFinding(finding.Finding{ID: "f1", Kind: tc.kind, Severity: tc.severity, Title: "title", Scenario: "scenario"}, labels)
+			rendered := renderGitHubFinding(finding.Finding{ID: "f1", Kind: tc.kind, Severity: tc.severity, Title: "title", Scenario: "scenario"}, labels, "")
 			lines := strings.Split(rendered, "\n")
 			if len(lines) < 2 || lines[1] != tc.want {
 				t.Fatalf("title line %q want %q:\n%s", lines[1], tc.want, rendered)
+			}
+		})
+	}
+}
+
+func TestGitHubReviewEvidenceLocation(t *testing.T) {
+	tests := []struct {
+		name   string
+		change func(*store.Draft)
+		want   string
+	}{
+		{"missing owner", func(d *store.Draft) { d.Owner = "" }, "`y.go:20`"},
+		{"missing repo", func(d *store.Draft) { d.Repo = "" }, "`y.go:20`"},
+		{"missing head", func(d *store.Draft) { d.HeadSHA = "" }, "`y.go:20`"},
+		{"missing path", func(d *store.Draft) { d.Findings[1].Evidence[0].Path = "" }, "`L20`"},
+		{"escaped path", func(d *store.Draft) { d.Findings[1].Evidence[0].Path = "src/a `(b)#%.go" },
+			"[`` src/a `(b)#%.go:20 ``](https://github.com/owner/repo/blob/abcdef1234567890/src/a%20%60%28b%29%23%25.go#L20)"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			d := githubDraft("en")
+			tc.change(&d)
+			_, comments, _, _ := GitHubReview(d, map[string]bool{"fdropped": true}, nil)
+			if want := "- " + tc.want + " single-line evidence\n"; !strings.Contains(comments[1].Body, want) {
+				t.Errorf("evidence missing %q:\n%s", want, comments[1].Body)
 			}
 		})
 	}
