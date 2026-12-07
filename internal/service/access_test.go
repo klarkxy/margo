@@ -99,9 +99,9 @@ func TestOwnerDiscoveryPreservesBlockedRepoWhenVisibilityIsLost(t *testing.T) {
 	defer server.Close()
 	s := f.svc
 	s.github = &gh.Client{BaseURL: server.URL, HTTP: server.Client()}
-	cfg := store.Config{Watch: store.WatchConfig{Owners: []string{"o"}}}
+	cfg := store.Config{Watch: store.WatchConfig{Owners: []string{"o"}, Who: "all"}}
 	s.loadConfig = func() (store.Config, error) { return cfg, nil }
-	if err := f.db.UpsertPull(store.Pull{Repo: "o/r", Number: 1, State: "open", HeadSHA: "a"}); err != nil {
+	if err := f.db.UpsertPull(store.Pull{Repo: "o/r", Number: 1, State: "open", HeadSHA: "a", Tracked: true, Eligible: true}); err != nil {
 		t.Fatal(err)
 	}
 	draft := store.Draft{Owner: "o", Repo: "r", Number: 1, HeadSHA: "a"}
@@ -143,7 +143,7 @@ func TestOwnerDiscoveryPreservesBlockedRepoWhenVisibilityIsLost(t *testing.T) {
 	f.poll(t)
 	pull, pullErr = f.db.GetPull("o/r", 1)
 	job, jobErr = f.db.GetJob(jobID)
-	if pullErr != nil || jobErr != nil || pull.State != "closed" || job.Status != store.JobStatusCanceled || len(s.RepoAccess()) != 0 {
+	if pullErr != nil || jobErr != nil || pull.State != "open" || job.Status != store.JobStatusCanceled || len(s.RepoAccess()) != 0 {
 		t.Fatalf("unwatched repo retained: pull=%s job=%s access=%+v errors=%v/%v", pull.State, job.Status, s.RepoAccess(), pullErr, jobErr)
 	}
 }
@@ -456,7 +456,7 @@ func TestFirstOwnerDiscoveryChecksMissingReposWithOpenPulls(t *testing.T) {
 			f := newFixture(t, "all")
 			s := f.svc
 			s.loadConfig = func() (store.Config, error) {
-				return store.Config{Watch: store.WatchConfig{Owners: []string{"o"}}}, nil
+				return store.Config{Watch: store.WatchConfig{Owners: []string{"o"}, Who: "all"}}, nil
 			}
 			var probes atomic.Int32
 			var recovered atomic.Bool
@@ -492,7 +492,7 @@ func TestFirstOwnerDiscoveryChecksMissingReposWithOpenPulls(t *testing.T) {
 			}))
 			defer server.Close()
 			s.github = &gh.Client{BaseURL: server.URL, HTTP: server.Client()}
-			if err := f.db.UpsertPull(store.Pull{Repo: "o/missing", Number: 1, State: "open", HeadSHA: "a"}); err != nil {
+			if err := f.db.UpsertPull(store.Pull{Repo: "o/missing", Number: 1, State: "open", HeadSHA: "a", AuthorAssociation: "MEMBER", Tracked: true, Eligible: true}); err != nil {
 				t.Fatal(err)
 			}
 			draft := store.Draft{Owner: "o", Repo: "missing", Number: 1, HeadSHA: "a"}
@@ -861,7 +861,7 @@ func TestExplicitWatchResumesJobsWhenRepoBecomesPublicWhilePaused(t *testing.T) 
 	s.loadConfig = func() (store.Config, error) {
 		return store.Config{
 			Repos: []store.RepoConfig{{Name: "o/r", Watch: true}},
-			Watch: store.WatchConfig{Owners: []string{"o"}},
+			Watch: store.WatchConfig{Owners: []string{"o"}, Who: "all"},
 		}, nil
 	}
 	s.vanishedUnknown = map[string]time.Time{"o/r": f.now().Add(unknownVisibilityGrace)}
@@ -871,6 +871,7 @@ func TestExplicitWatchResumesJobsWhenRepoBecomesPublicWhilePaused(t *testing.T) 
 	if err := f.db.SetPaused(true); err != nil {
 		t.Fatal(err)
 	}
+	seedWatchPull(t, f.db, "o/r", 1, "a")
 	id, err := f.db.EnqueueJob(store.JobKindWatch, "o/r", 1, "a", "")
 	if err != nil {
 		t.Fatal(err)
@@ -965,7 +966,7 @@ func TestPausedAccessRecoveryReleasesUnknownRepoJobs(t *testing.T) {
 	f := newFixture(t, "all")
 	s := f.svc
 	s.loadConfig = func() (store.Config, error) {
-		return store.Config{Watch: store.WatchConfig{Owners: []string{"o"}}}, nil
+		return store.Config{Watch: store.WatchConfig{Owners: []string{"o"}, Who: "all"}}, nil
 	}
 	s.vanishedUnknown = map[string]time.Time{"o/r": f.now().Add(unknownVisibilityGrace)}
 	s.discovered["o"] = nil
@@ -976,6 +977,7 @@ func TestPausedAccessRecoveryReleasesUnknownRepoJobs(t *testing.T) {
 	if err := f.db.SetPaused(true); err != nil {
 		t.Fatal(err)
 	}
+	seedWatchPull(t, f.db, "o/r", 1, "a")
 	jobID, err := f.db.EnqueueJob(store.JobKindWatch, "o/r", 1, "a", "")
 	if err != nil {
 		t.Fatal(err)
@@ -1203,7 +1205,11 @@ func TestReviewerAccessStartupRevocationAndRecovery(t *testing.T) {
 			fmt.Fprint(w, `[{"repository":{"full_name":"O/Invited"},"html_url":"https://github.com/o/invited/invitations"}]`)
 		case "/repos/o/working/pulls":
 			workingPolls.Add(1)
-			fmt.Fprint(w, `[]`)
+			if phase.Load() == 3 {
+				fmt.Fprint(w, "["+prJSON(2, "other", "MEMBER", "a", false)+"]")
+			} else {
+				fmt.Fprint(w, `[]`)
+			}
 		case "/repos/o/good/pulls":
 			goodPolls.Add(1)
 			fmt.Fprint(w, `[]`)
@@ -1222,7 +1228,10 @@ func TestReviewerAccessStartupRevocationAndRecovery(t *testing.T) {
 	defer github.Close()
 	s := f.svc
 	s.github = &gh.Client{BaseURL: github.URL, HTTP: github.Client(), Token: "reviewer-token", User: "Reviewer"}
-	cfg := store.Config{Repos: []store.RepoConfig{{Name: "o/working", Watch: true}, {Name: "o/good", Watch: true}, {Name: "o/missing", Watch: true}, {Name: "o/invited", Watch: true}}}
+	cfg := store.Config{
+		Repos: []store.RepoConfig{{Name: "o/working", Watch: true}, {Name: "o/good", Watch: true}, {Name: "o/missing", Watch: true}, {Name: "o/invited", Watch: true}},
+		Watch: store.WatchConfig{Who: "all"},
+	}
 	s.loadConfig = func() (store.Config, error) { return cfg, nil }
 	h := api.NewServer(f.db, s.github, s.loadConfig, nil)
 	h.SetRepoAccess(s.RepoAccess, s.CanWriteReview)
@@ -1299,6 +1308,8 @@ func TestReviewerAccessStartupRevocationAndRecovery(t *testing.T) {
 	if got, err := f.db.LoadDraft(draft.ID); err != nil || got.Status != store.DraftOpen {
 		t.Fatalf("blocked publishing changed draft: %+v, %v", got, err)
 	}
+	seedWatchPull(t, f.db, "o/working", 2, "a")
+	seedWatchPull(t, f.db, "o/good", 2, "a")
 	badID, err := f.db.EnqueueJob(store.JobKindWatch, "o/working", 2, "a", "")
 	if err != nil {
 		t.Fatal(err)

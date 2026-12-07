@@ -1219,14 +1219,25 @@ func (s *Service) configuredWatchRepo(cfg store.Config, name string) bool {
 			return true
 		}
 	}
-	// A recovered watch job can predate discovery in this process. Only
-	// fall back to the configured owner if discovery cannot rule it out.
+	// A recovered watch job can predate discovery in this process, or belong
+	// to a private repository whose access probe confirmed it is still alive
+	// even when owner listings omitted it.
+	repoKey := strings.ToLower(name)
 	for _, watched := range watchedOwners(cfg) {
 		if !strings.EqualFold(watched, owner) {
 			continue
 		}
 		key := strings.ToLower(watched)
 		if s.discoveryAuthoritative[key] {
+			if s.vanishedPrivate[repoKey] || !s.vanishedUnknown[repoKey].IsZero() {
+				return true
+			}
+			if status, ok := s.repoAccess[repoKey]; ok &&
+				!status.ExcludedFromOwnerWatch &&
+				status.RenamedTo == "" &&
+				status.WriteReview == gh.AccessAvailable {
+				return true
+			}
 			return false
 		}
 		for _, repo := range s.discovered[key] {
