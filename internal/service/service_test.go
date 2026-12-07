@@ -563,6 +563,13 @@ func TestRunRecoversRunningServiceJobs(t *testing.T) {
 	}
 }
 
+func TestTransientReviewTimeoutIsNonTransient(t *testing.T) {
+	err := fmt.Errorf("review: %w", review.ErrReviewTimeout)
+	if transient(err) {
+		t.Fatal("review timeout must not be transient (no retry loop)")
+	}
+}
+
 func TestTransientJoinedReviewerFailure(t *testing.T) {
 	err := fmt.Errorf("every reviewer failed: %w", errors.Join(&llm.HTTPError{StatusCode: 503}))
 	if !transient(err) {
