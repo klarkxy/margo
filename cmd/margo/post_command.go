@@ -35,7 +35,7 @@ func stdinIsTerminal(stdin io.Reader) bool {
 
 var newGitHubClient = gh.NewClientFor
 
-func postAccessGuard(ctx context.Context, github *gh.Client) func(string, string) error {
+func postAccessGuard(ctx context.Context, github *gh.Client, configuredUser string) func(string, string) error {
 	var local *gh.RepoAccess
 	return func(owner, repo string) error {
 		fullName := owner + "/" + repo
@@ -46,20 +46,22 @@ func postAccessGuard(ctx context.Context, github *gh.Client) func(string, string
 			if err == nil {
 				var status api.Status
 				status, err = daemon.Status(statusCtx)
-				if err == nil {
+				snapshot, configErr := daemon.Config(statusCtx)
+				if err == nil && configErr == nil && !snapshot.RestartRequired &&
+					strings.EqualFold(strings.TrimSpace(configuredUser), snapshot.ActiveGitHubUser) {
 					cancel()
 					for _, access := range status.RepoAccess {
 						if !strings.EqualFold(access.Repo, fullName) {
 							continue
 						}
-						if !access.Blocked {
-							return nil
-						}
 						identityCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 						check = github.NewAccessCheck(identityCtx)
 						cancel()
 						if login := check.Reviewer(); login != "" && strings.EqualFold(access.Reviewer, login) {
-							return blockedPostError(access)
+							if access.Blocked {
+								return blockedPostError(access)
+							}
+							return nil
 						}
 						break
 					}
@@ -152,7 +154,7 @@ func runPostIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 		return true
 	}
-	result, err := runner.Post(ctx, runner.Deps{Config: cfg, DB: db, GitHub: client, Stderr: stderr, CanWriteReview: postAccessGuard(ctx, client)}, draftID, parseDropIDs(*dropFlag), confirm)
+	result, err := runner.Post(ctx, runner.Deps{Config: cfg, DB: db, GitHub: client, Stderr: stderr, CanWriteReview: postAccessGuard(ctx, client, cfg.GitHub.User)}, draftID, parseDropIDs(*dropFlag), confirm)
 	if err != nil {
 		if !(aborted && errors.Is(err, runner.ErrRefused)) {
 			fmt.Fprintln(stderr, err)
