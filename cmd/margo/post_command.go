@@ -40,6 +40,7 @@ func postAccessGuard(ctx context.Context, github *gh.Client) func(string, string
 	return func(owner, repo string) error {
 		fullName := owner + "/" + repo
 		if local == nil {
+			var check *gh.AccessCheck
 			statusCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 			daemon, err := api.DiscoverContext(statusCtx)
 			if err == nil {
@@ -49,15 +50,26 @@ func postAccessGuard(ctx context.Context, github *gh.Client) func(string, string
 					cancel()
 					for _, access := range status.RepoAccess {
 						if strings.EqualFold(access.Repo, fullName) && access.Blocked {
-							return blockedPostError(access)
+							identityCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+							check = github.NewAccessCheck(identityCtx)
+							cancel()
+							if login := check.Reviewer(); login != "" && strings.EqualFold(access.Reviewer, login) {
+								return blockedPostError(access)
+							}
+							break
 						}
 					}
-					return nil
+					if check == nil {
+						return nil
+					}
 				}
 			}
 			cancel()
 			probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			access := github.NewAccessCheck(probeCtx).Repo(probeCtx, owner, repo, time.Now(), true)
+			if check == nil {
+				check = github.NewAccessCheck(probeCtx)
+			}
+			access := check.Repo(probeCtx, owner, repo, time.Now(), true)
 			cancel()
 			local = &access
 		}

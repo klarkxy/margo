@@ -74,20 +74,23 @@ func TestPostJSONWithoutYesIsUsageErrorAndDoesNotClaimDraft(t *testing.T) {
 
 func TestPostRefusesConfirmedRepositoryBlocksWithoutWriting(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		daemon bool
-		invite string
+		name, daemonReviewer string
+		daemon               bool
+		invite               string
+		wantProbes           int32
 	}{
-		{"daemon snapshot", true, ""},
-		{"confirmed missing access", false, "[]"},
-		{"pending invitation", false, `[{"repository":{"full_name":"o/r","private":true}}]`},
+		{"daemon snapshot", "Reviewer", true, "", 0},
+		{"daemon block for different reviewer", "someone-else", true, "[]", 1},
+		{"daemon block for unknown reviewer", "", true, "[]", 1},
+		{"confirmed missing access", "", false, "[]", 1},
+		{"pending invitation", "", false, `[{"repository":{"full_name":"o/r","private":true}}]`, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db, draft := saveCLIClaimableDraft(t)
 			if tc.daemon {
 				h := api.NewServer(db, nil, nil, nil)
 				h.SetRepoAccess(func() []gh.RepoAccess {
-					return []gh.RepoAccess{{Repo: "O/R", Blocked: true, WriteReview: gh.AccessUndetermined, SettingsURL: "https://github.com/o/r/settings/access"}}
+					return []gh.RepoAccess{{Repo: "O/R", Reviewer: tc.daemonReviewer, Blocked: true, WriteReview: gh.AccessUndetermined, SettingsURL: "https://github.com/o/r/settings/access"}}
 				}, nil)
 				_, stop, err := api.ListenIn(t.Context(), h, "", "")
 				if err != nil {
@@ -97,9 +100,6 @@ func TestPostRefusesConfirmedRepositoryBlocksWithoutWriting(t *testing.T) {
 			}
 			var probes atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if tc.daemon {
-					t.Errorf("daemon block should prevent GitHub calls, got %s", r.URL.Path)
-				}
 				switch r.URL.Path {
 				case "/user":
 					fmt.Fprint(w, `{"login":"reviewer"}`)
@@ -124,8 +124,8 @@ func TestPostRefusesConfirmedRepositoryBlocksWithoutWriting(t *testing.T) {
 				!strings.Contains(strings.ToLower(stderr.String()), "review access for o/r is blocked") {
 				t.Fatalf("exit=%d stdout=%q stderr=%q", code, &stdout, &stderr)
 			}
-			if !tc.daemon && probes.Load() != 1 {
-				t.Fatalf("standalone access probes = %d, want 1", probes.Load())
+			if got := probes.Load(); got != tc.wantProbes {
+				t.Fatalf("local access probes = %d, want %d", got, tc.wantProbes)
 			}
 			if saved, err := db.LoadDraft(draft.ID); err != nil || saved.Status != store.DraftOpen {
 				t.Fatalf("blocked post changed draft: %+v (%v)", saved, err)
