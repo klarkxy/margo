@@ -1042,6 +1042,57 @@ func TestPublishUsesRenderedSnapshotAfterPreviewReplacement(t *testing.T) {
 	}
 }
 
+type discardDuringPreviewClient struct {
+	*fakeClient
+	beforePreviewReturns func()
+}
+
+func (f *discardDuringPreviewClient) DraftPreview(ctx context.Context, id string, drop []string) (store.Draft, string, error) {
+	draft, preview, err := f.fakeClient.DraftPreview(ctx, id, drop)
+	if f.beforePreviewReturns != nil {
+		f.beforePreviewReturns()
+	}
+	return draft, preview, err
+}
+
+func TestDiscardDraftInvalidatesPublishConfirmation(t *testing.T) {
+	ctx := context.Background()
+	d := draft("d1")
+	f := &discardDuringPreviewClient{fakeClient: &fakeClient{drafts: []store.Draft{d, draft("d2")}}}
+	m := NewModel(f)
+	if err := m.PreparePublish(ctx, d.ID); err != nil {
+		t.Fatal(err)
+	}
+	rendered := m.publishState()
+	if rendered == nil {
+		t.Fatal("expected a publish confirmation")
+	}
+	f.beforePreviewReturns = func() {
+		if err := m.DiscardDraft(ctx, d.ID); err != nil {
+			t.Fatal(err)
+		}
+		if m.publishState() != nil {
+			t.Fatal("discard did not close the confirmation")
+		}
+	}
+	if err := m.PreparePublish(ctx, d.ID); err != nil {
+		t.Fatal(err)
+	}
+	if m.publishState() != nil {
+		t.Fatal("late preview reopened the discarded draft confirmation")
+	}
+	if err := m.ConfirmPublish(ctx, rendered); err == nil || f.postCalls != 0 {
+		t.Fatalf("discarded draft confirmation returned %v and made %d post calls", err, f.postCalls)
+	}
+	f.beforePreviewReturns = nil
+	if err := m.PreparePublish(ctx, "d2"); err != nil {
+		t.Fatal(err)
+	}
+	if confirm := m.publishState(); confirm == nil || confirm.draftID != "d2" {
+		t.Fatalf("discard blocked a different draft's confirmation: %+v", confirm)
+	}
+}
+
 func TestPublishSelectionRestoredByDraft(t *testing.T) {
 	ctx := context.Background()
 	d1, d2 := draft("d1"), draft("d2")

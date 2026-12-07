@@ -232,6 +232,7 @@ type Model struct {
 	mu             sync.Mutex
 	refreshMu      sync.Mutex
 	cfgOpMu        sync.Mutex
+	draftOpMu      sync.Mutex
 	client         Client
 	Redraw         func()
 	StartService   func()
@@ -305,6 +306,7 @@ type Model struct {
 	confirmAutoPost  *autoPostConfirmation
 
 	confirmPublish      *publishConfirmation
+	discardedDrafts     map[string]bool
 	postWarnings        []string
 	postWarningsDraftID string
 	postWarningsRepo    string
@@ -316,6 +318,7 @@ func NewModel(client Client) *Model {
 		client:           client,
 		notified:         map[notifyKey]bool{},
 		drops:            map[string]map[string]bool{},
+		discardedDrafts:  map[string]bool{},
 		editingRepoPaths: map[string]bool{},
 		expanded:         map[string]bool{},
 		activePage:       PageWorkbench,
@@ -907,12 +910,18 @@ func (m *Model) DiscardJob(ctx context.Context, id int64) error {
 }
 
 func (m *Model) DiscardDraft(ctx context.Context, id string) error {
+	m.draftOpMu.Lock()
+	defer m.draftOpMu.Unlock()
 	m.beginAction()
 	if err := m.client.DiscardDraft(ctx, id); err != nil {
 		return m.record(err)
 	}
 	m.mu.Lock()
 	delete(m.drops, id)
+	m.discardedDrafts[id] = true
+	if m.confirmPublish != nil && m.confirmPublish.draftID == id {
+		m.confirmPublish = nil
+	}
 	m.mu.Unlock()
 	return nil
 }
@@ -958,6 +967,10 @@ func (m *Model) PreparePublish(ctx context.Context, draftID string) error {
 	}
 	kept, total := postableCounts(previewDraft.Findings, dropped)
 	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.discardedDrafts[draftID] {
+		return nil
+	}
 	m.postWarnings = nil
 	m.postWarningsDraftID = ""
 	m.confirmPublish = &publishConfirmation{
@@ -970,7 +983,6 @@ func (m *Model) PreparePublish(ctx context.Context, draftID string) error {
 		preview: preview,
 		drops:   drop,
 	}
-	m.mu.Unlock()
 	return nil
 }
 
@@ -996,9 +1008,17 @@ func (m *Model) CancelPublish() {
 }
 
 func (m *Model) ConfirmPublish(ctx context.Context, confirm *publishConfirmation) error {
+	m.draftOpMu.Lock()
+	defer m.draftOpMu.Unlock()
 	m.beginAction()
 	if confirm == nil || confirm.draftID == "" {
 		return fmt.Errorf("publish was not confirmed")
+	}
+	m.mu.Lock()
+	discarded := m.discardedDrafts[confirm.draftID]
+	m.mu.Unlock()
+	if discarded {
+		return fmt.Errorf("draft %s was discarded", confirm.draftID)
 	}
 	result, err := m.client.PostDraft(ctx, confirm.draftID, confirm.drops)
 	if err != nil {
