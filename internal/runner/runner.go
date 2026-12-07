@@ -37,8 +37,8 @@ type Deps struct {
 	SkipDraft bool
 
 	CanWriteReview func(owner, repo string) error
-	// WriteReviewAvailable reports confirmed write access; a locked pull
-	// request can only be reviewed when access is confirmed.
+	// WriteReviewAvailable reports confirmed write access; when set, a locked pull
+	// request is only posted when access is confirmed. Nil leaves the decision to GitHub.
 	WriteReviewAvailable func(owner, repo string) bool
 }
 
@@ -685,7 +685,7 @@ func Post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 		_ = d.DB.MarkDraftStale(draftID)
 		return PostResult{}, refusedErrorf("draft is stale; run margo pr again")
 	}
-	if pr.Locked && (d.WriteReviewAvailable == nil || !d.WriteReviewAvailable(draft.Owner, draft.Repo)) {
+	if pr.Locked && d.WriteReviewAvailable != nil && !d.WriteReviewAvailable(draft.Owner, draft.Repo) {
 		return PostResult{}, refusedErrorf("conversation locked; the review account is not a collaborator")
 	}
 	if d.SkipDraft && pr.Draft {
