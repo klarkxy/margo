@@ -183,7 +183,7 @@ func TestLoadConfigMigratesLegacyGrokSelectionUnlessAutoProviderExists(t *testin
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got.Model != tc.want || got.Repos[0].Model != tc.want || got.Repos[1].Model != "other/model" || got.People[0].Model != tc.want {
+			if got.Model != tc.want || got.Repos[0].Model != tc.want || got.Repos[1].Model != "//other/model" || got.People[0].Model != tc.want {
 				t.Fatalf("models after loading: %q, %q, %q, %q", got.Model, got.Repos[0].Model, got.Repos[1].Model, got.People[0].Model)
 			}
 			if len(got.Models) != 1 || got.Models[tc.want].Effort != "high" {
@@ -243,6 +243,38 @@ func TestLoadConfigMergesLegacyGrokOverrides(t *testing.T) {
 		if len(got.Models) != 1 || got.Models["//auto/grok-4.7"] != tc.want {
 			t.Errorf("migrated overrides = %#v, want %#v", got.Models, tc.want)
 		}
+	}
+}
+
+func TestLoadConfigMigratesLegacyModelSelections(t *testing.T) {
+	dir := t.TempDir()
+	t.Cleanup(SetConfigDirForTest(dir))
+	path := filepath.Join(dir, "config.json")
+	data := []byte(`{
+		"grok_selection_migrated":true,
+		"model":"vendor/model",
+		"repos":[{"model":"magpie/nested/model"},{"model":"//already/escaped"}],
+		"people":[{"model":"other/review"},{"model":"bare"}],
+		"models":{"vendor/model":{"effort":"high"},"other/review":{"idle_timeout":"4m"},"magpie/nested/model":{"effort":"low"}}
+	}`)
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, revision, err := LoadConfigRevision()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Model != "//vendor/model" || cfg.Repos[0].Model != "magpie/nested/model" ||
+		cfg.Repos[1].Model != "//already/escaped" || cfg.People[0].Model != "//other/review" || cfg.People[1].Model != "bare" {
+		t.Fatalf("incorrect migrated selections: model=%q repos=%+v people=%+v", cfg.Model, cfg.Repos, cfg.People)
+	}
+	if len(cfg.Models) != 3 || cfg.Models["//vendor/model"].Effort != "high" ||
+		cfg.Models["//other/review"].IdleTimeout != "4m" || cfg.Models["magpie/nested/model"].Effort != "low" {
+		t.Fatalf("incorrect migrated override keys: %+v", cfg.Models)
+	}
+	saved, err := os.ReadFile(path)
+	if err != nil || revision != configRevision(saved) || !strings.Contains(string(saved), `"model_selections_migrated": true`) {
+		t.Fatalf("generalized migration did not persist its marker: %v", err)
 	}
 }
 

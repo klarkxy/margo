@@ -13,7 +13,7 @@ func ValidateModelSelection(cfg store.Config, model string) error {
 	if err != nil || name == "" {
 		return err
 	}
-	if len(cfg.Providers) == 0 && name == localMagpieProviderName {
+	if len(cfg.Providers) == 0 && name == store.LocalMagpieProviderName {
 		return nil
 	}
 	for _, provider := range cfg.Providers {
