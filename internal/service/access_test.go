@@ -216,8 +216,18 @@ func TestReviewerAccessStartupRevocationAndRecovery(t *testing.T) {
 	}
 	phase.Store(3)
 	f.advance(2 * time.Minute)
+	if err := f.db.SetPaused(true); err != nil {
+		t.Fatal(err)
+	}
 	f.poll(t)
 	statusFor("working", gh.AccessAvailable, gh.AccessAvailable, false)
+	if workingPolls.Load() != 1 {
+		t.Fatal("paused polling fetched pull requests during access recovery")
+	}
+	if err := f.db.SetPaused(false); err != nil {
+		t.Fatal(err)
+	}
+	f.poll(t)
 	if workingPolls.Load() != 2 {
 		t.Fatal("recovered repository didn't resume PR polling")
 	}

@@ -84,6 +84,23 @@ func (s *Service) checkRepoAccess(ctx context.Context, cfg store.Config, repos [
 			s.mu.Unlock()
 		}
 	}
+	s.probeRepoAccess(ctx, repos)
+}
+
+func (s *Service) recheckBlockedAccess(ctx context.Context) {
+	var due []store.RepoConfig
+	now := s.now()
+	s.mu.Lock()
+	for _, status := range s.repoAccess {
+		if status.Blocked && now.Sub(status.CheckedAt) >= blockedAccessInterval {
+			due = append(due, store.RepoConfig{Name: status.Repo})
+		}
+	}
+	s.mu.Unlock()
+	s.probeRepoAccess(ctx, due)
+}
+
+func (s *Service) probeRepoAccess(ctx context.Context, repos []store.RepoConfig) {
 	if len(repos) == 0 {
 		return
 	}

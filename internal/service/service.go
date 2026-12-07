@@ -193,6 +193,9 @@ func (s *Service) tickWithSettings(ctx context.Context, cfg store.Config, settin
 	} else {
 		interval = settings.Interval
 	}
+	if interval > blockedAccessInterval && len(s.blockedRepos()) > 0 && s.db.Paused() {
+		interval = blockedAccessInterval
+	}
 	if s.pollDue(interval) {
 		s.startPoll(func() error {
 			if settingsErr != nil {
@@ -587,6 +590,7 @@ func (s *Service) PollOnce(ctx context.Context) error {
 
 func (s *Service) pollOnceWithSettings(ctx context.Context, cfg store.Config, settings store.WatchSettings) error {
 	if s.db.Paused() {
+		s.recheckBlockedAccess(ctx)
 		return nil
 	}
 	var outcome pollOutcome
