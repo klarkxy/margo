@@ -229,8 +229,6 @@ func runPR(args []string) int {
 	printExcluded(result.Review.Excluded)
 	printIncompleteDirections(result.Review.IncompleteDirections)
 	printFailures(result.Review)
-	if *verbose {
-		printVerboseReview(os.Stdout, result.Review)
-	}
+	printReviewSummary(os.Stdout, result.Review, *verbose)
 	return 0
 }

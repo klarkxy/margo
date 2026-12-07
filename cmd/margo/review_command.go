@@ -52,10 +52,17 @@ func printFailures(result review.Result) {
 	}
 }
 
-func printVerboseReview(w io.Writer, result review.Result) {
-	fmt.Fprintf(w, "log artifacts: %s\n", result.LogDir)
-	fmt.Fprintf(w, "usage: input=%d cache_read=%d cache_write=%d output=%d reasoning=%d cache_hit_rate=%.1f%% duration=%s\n",
-		result.Usage.UncachedInput, result.Usage.CacheRead, result.Usage.CacheWrite, result.Usage.Output, result.Usage.Reasoning, result.Usage.CacheHitRate()*100, result.Duration.Round(time.Millisecond))
+func printReviewSummary(w io.Writer, result review.Result, verbose bool) {
+	if verbose {
+		fmt.Fprintf(w, "log artifacts: %s\n", result.LogDir)
+	}
+	usage := result.Usage
+	fmt.Fprintf(w, "usage: total=%d tokens (uncached_input=%d cache_read=%d cache_write=%d output=%d reasoning=%d)",
+		usage.Total(), usage.UncachedInput, usage.CacheRead, usage.CacheWrite, usage.Output, usage.Reasoning)
+	if verbose {
+		fmt.Fprintf(w, " cache_hit_rate=%.1f%% duration=%s", usage.CacheHitRate()*100, result.Duration.Round(time.Millisecond))
+	}
+	fmt.Fprintln(w)
 }
 
 func runReview(args []string) int {
@@ -152,12 +159,10 @@ func printLocalReview(result review.Result, meta sink.Metadata, asJSON, asMarkdo
 		printExcluded(result.Excluded)
 	}
 	printFailures(result)
-	if verbose {
-		out := os.Stdout
-		if asJSON || asMarkdown {
-			out = os.Stderr
-		}
-		printVerboseReview(out, result)
+	if !asJSON && !asMarkdown {
+		printReviewSummary(os.Stdout, result, verbose)
+	} else if verbose {
+		printReviewSummary(os.Stderr, result, true)
 	}
 	return 0
 }

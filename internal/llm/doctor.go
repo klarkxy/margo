@@ -86,13 +86,17 @@ func doctorChecks(ctx context.Context, provider Provider, model, protocol string
 	p := provider
 	p.Protocol = protocol
 	client := &Client{Provider: p, UserAgent: "Margo/" + Version, IdleTimeout: 120 * time.Second}
+	maxTokens := 0
+	if protocol == ProtocolAnthropic {
+		maxTokens = 256
+	}
 	var problems []string
 	nonce := randomNonce()
 	systemReq := Request{
 		Model:     model,
 		System:    "The audit nonce is " + nonce + ". Repeat the nonce exactly and nothing else.",
 		Messages:  []Message{TextMessage("user", "What is the audit nonce?")},
-		MaxTokens: 256,
+		MaxTokens: maxTokens,
 	}
 	systemCompletion, err := completeOnce(ctx, client, systemReq)
 	if err != nil {
@@ -108,7 +112,7 @@ func doctorChecks(ctx context.Context, provider Provider, model, protocol string
 		System:    "You can call tools. When asked to echo, call the echo tool exactly once.",
 		Messages:  []Message{TextMessage("user", `Call echo with the JSON argument {"text":"doctor"}.`)},
 		Tools:     []ToolDef{echoTool()},
-		MaxTokens: 256,
+		MaxTokens: maxTokens,
 	}
 	toolCompletion, err := completeOnce(ctx, client, toolReq)
 	if err != nil {
@@ -130,7 +134,7 @@ func doctorChecks(ctx context.Context, provider Provider, model, protocol string
 		Model:     model,
 		System:    "You are running a deterministic cache test. Answer with the single word ok.",
 		Messages:  []Message{{Role: "user", Parts: []Part{{Kind: PartText, Text: prefix, Cache: true}}}},
-		MaxTokens: 256,
+		MaxTokens: maxTokens,
 	}
 	_, firstErr := completeOnce(ctx, client, cacheReq)
 	second, secondErr := completeOnce(ctx, client, cacheReq)

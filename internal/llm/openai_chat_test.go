@@ -105,6 +105,28 @@ func writeSSE(w http.ResponseWriter, data string) {
 	}
 }
 
+func TestOpenAIOutputTokenLimits(t *testing.T) {
+	for _, tc := range []struct {
+		key     string
+		payload func(Request) map[string]any
+	}{
+		{"max_completion_tokens", openAIChatPayload},
+		{"max_output_tokens", openAIResponsesPayload},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			const limit = 256
+			if got := tc.payload(Request{MaxTokens: limit})[tc.key]; got != limit {
+				t.Errorf("%s = %v, want %d", tc.key, got, limit)
+			}
+			for _, unset := range []int{0, -1} {
+				if got, ok := tc.payload(Request{MaxTokens: unset})[tc.key]; ok {
+					t.Errorf("%s = %v with MaxTokens %d, want omitted", tc.key, got, unset)
+				}
+			}
+		})
+	}
+}
+
 func TestUsageTotalExcludesReasoning(t *testing.T) {
 	u := Usage{UncachedInput: 1, CacheRead: 2, CacheWrite: 4, Output: 8, Reasoning: 16}
 	if u.Total() != 15 {
