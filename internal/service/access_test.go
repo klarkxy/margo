@@ -292,6 +292,77 @@ func TestOwnerDiscoveryChecksVanishedPrivateRepoBeforeReconciliation(t *testing.
 	}
 }
 
+func TestFirstOwnerDiscoveryChecksMissingReposWithOpenPulls(t *testing.T) {
+	for _, tc := range []struct {
+		name, graphql string
+		write         gh.AccessState
+		blocked       bool
+	}{
+		{"ambiguous", "", gh.AccessUndetermined, false},
+		{"confirmed no access", `{"data":{"viewer":{"login":"reviewer"},"repository":null},"errors":[{"type":"NOT_FOUND","path":["repository"]}]}`, gh.AccessNoAccess, true},
+		{"confirmed public", `{"data":{"viewer":{"login":"reviewer"},"repository":{"nameWithOwner":"o/missing","isPrivate":false,"pullRequests":{"totalCount":0}}}}`, gh.AccessUndetermined, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t, "all")
+			s := f.svc
+			s.loadConfig = func() (store.Config, error) {
+				return store.Config{Watch: store.WatchConfig{Owners: []string{"o"}}}, nil
+			}
+			var probes atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/user":
+					fmt.Fprint(w, `{"login":"reviewer"}`)
+				case "/users/o":
+					fmt.Fprint(w, `{"type":"User"}`)
+				case "/users/o/repos", "/user/repos", "/user/repository_invitations":
+					fmt.Fprint(w, `[]`)
+				case "/graphql":
+					probes.Add(1)
+					if tc.graphql == "" {
+						http.NotFound(w, r)
+						return
+					}
+					fmt.Fprint(w, tc.graphql)
+				default:
+					t.Errorf("unexpected request: %s", r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			s.github = &gh.Client{BaseURL: server.URL, HTTP: server.Client()}
+			if err := f.db.UpsertPull(store.Pull{Repo: "o/missing", Number: 1, State: "open", HeadSHA: "a"}); err != nil {
+				t.Fatal(err)
+			}
+			draft := store.Draft{Owner: "o", Repo: "missing", Number: 1, HeadSHA: "a"}
+			if err := f.db.SaveDraft(&draft); err != nil {
+				t.Fatal(err)
+			}
+			jobID, err := f.db.EnqueueJob(store.JobKindWatch, "o/missing", 1, "a", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			f.poll(t)
+
+			status := s.RepoAccess()
+			if probes.Load() != 1 || len(status) != 1 || status[0].WriteReview != tc.write || status[0].Blocked != tc.blocked {
+				t.Fatalf("first discovery did not diagnose the missing repo: probes=%d, access=%+v", probes.Load(), status)
+			}
+			pull, pullErr := f.db.GetPull("o/missing", 1)
+			saved, draftErr := f.db.LoadDraft(draft.ID)
+			job, jobErr := f.db.GetJob(jobID)
+			preserve := tc.name != "confirmed public"
+			if pullErr != nil || draftErr != nil || jobErr != nil ||
+				(pull.State == "open") != preserve || (saved.Status == store.DraftOpen) != preserve ||
+				(job.Status == store.JobStatusQueued) != preserve {
+				t.Fatalf("unexpected work state: pull=%s draft=%s job=%s errors=%v/%v/%v",
+					pull.State, saved.Status, job.Status, pullErr, draftErr, jobErr)
+			}
+		})
+	}
+}
+
 func TestBlockedAccessRecheckBacksOffWhenRateLimited(t *testing.T) {
 	f := newFixture(t, "all")
 	var requests atomic.Int32

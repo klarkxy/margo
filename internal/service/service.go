@@ -505,11 +505,22 @@ func watchedOwners(cfg store.Config) []string {
 }
 
 func (s *Service) refreshDiscoveredRepos(ctx context.Context, cfg store.Config, outcome *pollOutcome) {
+	openRepoNames := sync.OnceValue(func() map[string][]string {
+		byOwner := map[string][]string{}
+		for _, pull := range s.db.AllOpenPulls() {
+			name := strings.ToLower(pull.Repo)
+			if owner, _, ok := splitRepo(name); ok {
+				byOwner[owner] = append(byOwner[owner], name)
+			}
+		}
+		return byOwner
+	})
 	for _, owner := range watchedOwners(cfg) {
 		key := strings.ToLower(owner)
 		s.mu.Lock()
 		last := s.discoveryAt[key]
 		due := last.IsZero() || s.now().Sub(last) >= time.Hour
+		wasAuthoritative := s.discoveryAuthoritative[key]
 		s.mu.Unlock()
 		if !due {
 			continue
@@ -522,20 +533,30 @@ func (s *Service) refreshDiscoveredRepos(ctx context.Context, cfg store.Config, 
 			}
 			continue
 		}
+		var previouslyTracked []string
+		if authoritative && !wasAuthoritative && s.db != nil {
+			previouslyTracked = openRepoNames()[key]
+		}
 		s.mu.Lock()
 		if authoritative {
-			listed := make(map[string]bool, len(repos))
+			seen := make(map[string]bool, len(repos))
 			for _, repo := range repos {
 				name := strings.ToLower(discoveredRepoName(owner, repo))
-				listed[name] = true
+				seen[name] = true
 				delete(s.vanishedPrivate, name)
+			}
+			if s.vanishedPrivate == nil {
+				s.vanishedPrivate = map[string]bool{}
 			}
 			for _, repo := range s.discovered[key] {
 				name := strings.ToLower(discoveredRepoName(owner, repo))
-				if name != "" && repo.Private && !repo.Fork && !repo.Archived && !repo.Disabled && !listed[name] {
-					if s.vanishedPrivate == nil {
-						s.vanishedPrivate = map[string]bool{}
-					}
+				if name != "" && repo.Private && !repo.Fork && !repo.Archived && !repo.Disabled && !seen[name] {
+					s.vanishedPrivate[name] = true
+				}
+				seen[name] = true
+			}
+			for _, name := range previouslyTracked {
+				if !seen[name] {
 					s.vanishedPrivate[name] = true
 				}
 			}
