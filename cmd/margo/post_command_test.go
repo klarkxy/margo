@@ -76,21 +76,23 @@ func TestPostRefusesConfirmedRepositoryBlocksWithoutWriting(t *testing.T) {
 	for _, tc := range []struct {
 		name, daemonReviewer string
 		daemon               bool
+		daemonRepo           string
 		invite               string
 		wantProbes           int32
 	}{
-		{"daemon snapshot", "Reviewer", true, "", 0},
-		{"daemon block for different reviewer", "someone-else", true, "[]", 1},
-		{"daemon block for unknown reviewer", "", true, "[]", 1},
-		{"confirmed missing access", "", false, "[]", 1},
-		{"pending invitation", "", false, `[{"repository":{"full_name":"o/r","private":true}}]`, 1},
+		{"daemon snapshot", "Reviewer", true, "O/R", "", 0},
+		{"daemon block for different reviewer", "someone-else", true, "O/R", "[]", 1},
+		{"daemon block for unknown reviewer", "", true, "O/R", "[]", 1},
+		{"daemon snapshot without draft repo", "reviewer", true, "o/watched", `[{"repository":{"full_name":"o/r","private":true}}]`, 1},
+		{"confirmed missing access", "", false, "", "[]", 1},
+		{"pending invitation", "", false, "", `[{"repository":{"full_name":"o/r","private":true}}]`, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db, draft := saveCLIClaimableDraft(t)
 			if tc.daemon {
 				h := api.NewServer(db, nil, nil, nil)
 				h.SetRepoAccess(func() []gh.RepoAccess {
-					return []gh.RepoAccess{{Repo: "O/R", Reviewer: tc.daemonReviewer, Blocked: true, WriteReview: gh.AccessUndetermined, SettingsURL: "https://github.com/o/r/settings/access"}}
+					return []gh.RepoAccess{{Repo: tc.daemonRepo, Reviewer: tc.daemonReviewer, Blocked: true, WriteReview: gh.AccessUndetermined, SettingsURL: "https://github.com/o/r/settings/access"}}
 				}, nil)
 				_, stop, err := api.ListenIn(t.Context(), h, "", "")
 				if err != nil {

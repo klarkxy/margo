@@ -49,18 +49,19 @@ func postAccessGuard(ctx context.Context, github *gh.Client) func(string, string
 				if err == nil {
 					cancel()
 					for _, access := range status.RepoAccess {
-						if strings.EqualFold(access.Repo, fullName) && access.Blocked {
-							identityCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-							check = github.NewAccessCheck(identityCtx)
-							cancel()
-							if login := check.Reviewer(); login != "" && strings.EqualFold(access.Reviewer, login) {
-								return blockedPostError(access)
-							}
-							break
+						if !strings.EqualFold(access.Repo, fullName) {
+							continue
 						}
-					}
-					if check == nil {
-						return nil
+						if !access.Blocked {
+							return nil
+						}
+						identityCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+						check = github.NewAccessCheck(identityCtx)
+						cancel()
+						if login := check.Reviewer(); login != "" && strings.EqualFold(access.Reviewer, login) {
+							return blockedPostError(access)
+						}
+						break
 					}
 				}
 			}
