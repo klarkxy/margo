@@ -113,16 +113,17 @@ func parseRunDuration(value, field string) (time.Duration, error) {
 }
 
 type WatchSettings struct {
-	Interval   time.Duration
-	Who        string
-	Authors    []string
-	Debounce   time.Duration
-	MaxJobs    int
-	JobTimeout time.Duration
-	PerHour    int
-	PerDay     int
-	KeepDays   int
-	Logs       LogSettings
+	Interval      time.Duration
+	Who           string
+	Authors       []string
+	Debounce      time.Duration
+	MaxJobs       int
+	JobTimeout    time.Duration
+	WaitForChecks bool
+	PerHour       int
+	PerDay        int
+	KeepDays      int
+	Logs          LogSettings
 }
 
 func ResolveWatch(cfg Config) (WatchSettings, error) {
@@ -131,15 +132,16 @@ func ResolveWatch(cfg Config) (WatchSettings, error) {
 		defaultMaxJobs = 3
 	}
 	settings := WatchSettings{
-		Interval:   2 * time.Minute,
-		Who:        "mine",
-		Authors:    []string{"OWNER", "MEMBER", "COLLABORATOR"},
-		Debounce:   3 * time.Minute,
-		MaxJobs:    defaultMaxJobs,
-		JobTimeout: 45 * time.Minute,
-		PerHour:    3,
-		PerDay:     20,
-		KeepDays:   14,
+		Interval:      2 * time.Minute,
+		Who:           "mine",
+		Authors:       []string{"OWNER", "MEMBER", "COLLABORATOR"},
+		Debounce:      3 * time.Minute,
+		MaxJobs:       defaultMaxJobs,
+		JobTimeout:    45 * time.Minute,
+		WaitForChecks: true,
+		PerHour:       3,
+		PerDay:        20,
+		KeepDays:      14,
 	}
 	var err error
 	if cfg.Watch.Interval != "" {
@@ -166,6 +168,9 @@ func ResolveWatch(cfg Config) (WatchSettings, error) {
 			return settings, fmt.Errorf("invalid watch.max_jobs %d", cfg.Watch.MaxJobs)
 		}
 		settings.MaxJobs = cfg.Watch.MaxJobs
+	}
+	if cfg.Watch.WaitForChecks != nil {
+		settings.WaitForChecks = *cfg.Watch.WaitForChecks
 	}
 	if cfg.Watch.JobTimeout != "" {
 		if settings.JobTimeout, err = parseRunDuration(cfg.Watch.JobTimeout, "watch.job_timeout"); err != nil || settings.JobTimeout <= 0 {

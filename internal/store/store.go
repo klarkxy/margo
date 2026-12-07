@@ -139,15 +139,16 @@ func FindPerson(cfg Config, login string) *PersonConfig {
 }
 
 type WatchConfig struct {
-	Interval   string   `json:"interval"`
-	Who        string   `json:"who"`
-	Authors    []string `json:"authors"`
-	Debounce   string   `json:"debounce"`
-	MaxJobs    int      `json:"max_jobs"`
-	JobTimeout string   `json:"job_timeout"`
-	AutoPost   bool     `json:"auto_post"`
-	Owners     []string `json:"owners,omitempty"`
-	Limits     struct {
+	Interval      string   `json:"interval"`
+	Who           string   `json:"who"`
+	Authors       []string `json:"authors"`
+	Debounce      string   `json:"debounce"`
+	MaxJobs       int      `json:"max_jobs"`
+	JobTimeout    string   `json:"job_timeout"`
+	AutoPost      bool     `json:"auto_post"`
+	WaitForChecks *bool    `json:"wait_for_checks,omitempty"`
+	Owners        []string `json:"owners,omitempty"`
+	Limits        struct {
 		PerHour int `json:"per_hour"`
 		PerDay  int `json:"per_day"`
 	} `json:"limits"`

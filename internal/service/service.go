@@ -52,6 +52,8 @@ type Service struct {
 	workerTick  time.Duration
 
 	mu                     sync.Mutex
+	checksCache            map[string]headChecksEntry
+	checksLogged           map[string]bool
 	running                map[int64]context.CancelFunc
 	user                   string
 	repoErr                map[string]string
@@ -445,8 +447,10 @@ func (s *Service) applyPolledRepo(ctx context.Context, settings store.WatchSetti
 			}
 		}
 		if eligible && now.Sub(headSeen) >= settings.Debounce && !s.db.HasDraftForHead(res.owner, res.repoName, ghPull.Number, ghPull.HeadSHA) && !s.db.HeadHandled(res.repo, ghPull.Number, ghPull.HeadSHA) {
-			if _, err := s.db.EnqueueJob(store.JobKindWatch, res.repo, ghPull.Number, ghPull.HeadSHA, ""); err == nil {
-				s.Wake()
+			if !settings.WaitForChecks || s.checksAllowEnqueue(ctx, settings, res.owner, res.repoName, res.repo, ghPull.Number, ghPull.HeadSHA, headSeen, now) {
+				if _, err := s.db.EnqueueJob(store.JobKindWatch, res.repo, ghPull.Number, ghPull.HeadSHA, ""); err == nil {
+					s.Wake()
+				}
 			}
 		}
 	}
