@@ -150,8 +150,7 @@ func TestIconLightDarkHatSameDot(t *testing.T) {
 }
 
 func TestPostWarningsBoundToPRAndClearedByNewPreview(t *testing.T) {
-	d := draft("d1")
-	f := &fakeClient{status: api.Status{Language: "zh"}, drafts: []store.Draft{d}}
+	f := &fakeClient{status: api.Status{Language: "zh"}, drafts: []store.Draft{draft("d1"), draft("d2")}}
 	m := NewModel(f)
 	if err := m.PreparePublish(context.Background(), "d1"); err != nil {
 		t.Fatal(err)
@@ -165,7 +164,7 @@ func TestPostWarningsBoundToPRAndClearedByNewPreview(t *testing.T) {
 	if got := m.WarningsForPR("o/r", 8); len(got) != 0 {
 		t.Fatalf("wrong PR warnings %#v", got)
 	}
-	if err := m.PreparePublish(context.Background(), "d1"); err != nil {
+	if err := m.PreparePublish(context.Background(), "d2"); err != nil {
 		t.Fatal(err)
 	}
 	if got := m.WarningsForPR("o/r", 7); len(got) != 0 {
