@@ -29,6 +29,7 @@ func hasRebuttalReply(replies []source.ThreadReply) bool {
 
 type recheckRead struct {
 	path, output string
+	first, last  int
 }
 
 type recheckFileReader struct {
@@ -55,42 +56,32 @@ func (r *recheckFileReader) Call(ctx context.Context, raw json.RawMessage) (stri
 	if err != nil {
 		return output, err
 	}
-	var args struct {
-		Path string `json:"path"`
-	}
-	if json.Unmarshal(raw, &args) == nil {
+	if path, first, last, ok := agent.HeadReadWindow(raw, output); ok {
 		r.mu.Lock()
-		r.reads = append(r.reads, recheckRead{path: path.Clean(strings.ReplaceAll(args.Path, "\\", "/")), output: output})
+		r.reads = append(r.reads, recheckRead{path: path, output: output, first: first, last: last})
 		r.mu.Unlock()
 	}
 	return output, nil
 }
 
-func (e rebuttalEvidence) wasRead(reads []recheckRead) bool {
+func (e rebuttalEvidence) readPath(reads []recheckRead) string {
 	if e.Path == "" || strings.ContainsAny(e.Path, "\r\n") || e.Line < 1 || float64(int(e.Line)) != e.Line {
-		return false
+		return ""
 	}
+	normalized := path.Clean(strings.ReplaceAll(e.Path, "\\", "/"))
+	line := int(e.Line)
 	for _, read := range reads {
-		if read.path == e.Path && e.inReadOutput(read.output) {
-			return true
+		if read.path == normalized && read.first <= line && line <= read.last && read.containsLine(line) {
+			return read.path
 		}
 	}
-	return false
+	return ""
 }
 
-func (e rebuttalEvidence) inReadOutput(content string) bool {
-	header := e.Path + " (lines "
-	numbered := fmt.Sprintf("%5d  ", int(e.Line))
-	for line := range strings.Lines(content) {
-		if header != "" {
-			if strings.HasPrefix(line, "[adjusted:") {
-				continue
-			}
-			if !strings.HasPrefix(line, header) || !strings.HasSuffix(line, ")\n") {
-				return false
-			}
-			header = ""
-		} else if strings.HasPrefix(line, "[dependency fallback:") {
+func (r recheckRead) containsLine(number int) bool {
+	numbered := fmt.Sprintf("%5d  ", number)
+	for line := range strings.Lines(r.output) {
+		if strings.HasPrefix(line, "[dependency fallback:") {
 			return false
 		} else if strings.HasPrefix(line, numbered) {
 			return true

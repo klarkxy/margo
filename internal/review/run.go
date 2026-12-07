@@ -442,11 +442,12 @@ func runRecheck(ctx context.Context, opts Options, common CommonPrompts, toolset
 		switch recheck.Status {
 		case finding.RecheckResolved, finding.RecheckOpen, finding.RecheckUnclear:
 		case finding.RecheckRebutted:
-			if !hasRebuttalReply(item.Replies) || strings.TrimSpace(raw.Note) == "" || !raw.Evidence.wasRead(fileReader.reads) {
+			evidencePath := raw.Evidence.readPath(fileReader.reads)
+			if !hasRebuttalReply(item.Replies) || strings.TrimSpace(raw.Note) == "" || evidencePath == "" {
 				recheck.Status = finding.RecheckUnclear
 				recheck.Note = ""
 			} else {
-				recheck.Note = fmt.Sprintf("%s (`%s:%d`)", strings.TrimSpace(raw.Note), raw.Evidence.Path, int(raw.Evidence.Line))
+				recheck.Note = fmt.Sprintf("%s (`%s:%d`)", strings.TrimSpace(raw.Note), evidencePath, int(raw.Evidence.Line))
 			}
 		default:
 			recheck.Status = finding.RecheckUnclear

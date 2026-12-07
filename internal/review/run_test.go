@@ -868,7 +868,7 @@ func TestRecheckRebuttedRequiresReplyAndVerifiedEvidence(t *testing.T) {
 		},
 	}
 	final := terminalEvents("submit_rechecks", `{"rechecks":[
-			{"id":"verified","status":"rebutted","note":"The caller already checks the precondition.","evidence":{"path":"caller.go","line":12.0}},
+			{"id":"verified","status":"rebutted","note":"The caller already checks the precondition.","evidence":{"path":"./caller.go","line":12.0}},
 			{"id":"unsupported","status":"open","note":"A second caller skips the guard at entry.go:42."},
 			{"id":"no-reply","status":"rebutted","note":"Guarded.","evidence":{"path":"caller.go","line":12}},
 			{"id":"no-note","status":"rebutted","note":" ","evidence":{"path":"caller.go","line":12}},
@@ -926,7 +926,7 @@ func TestRecheckAcceptsReadDeduplicatedAgainstSurvey(t *testing.T) {
 		t.Fatal(err)
 	}
 	toolset := tools.All(tools.Env{RepoDir: dir, Worktree: true})
-	args := json.RawMessage(`{"path":"caller.go","start_line":1,"end_line":1}`)
+	args := json.RawMessage(fmt.Sprintf(`{"path":%q,"start_line":1,"end_line":1}`, filepath.Join(dir, "caller.go")))
 	surveyOutput, err := toolset[0].Call(ctx, args)
 	if err != nil {
 		t.Fatal(err)
