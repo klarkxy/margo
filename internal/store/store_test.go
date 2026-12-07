@@ -161,17 +161,24 @@ func TestLoadConfigMigratesLegacyGrokSelectionUnlessAutoProviderExists(t *testin
 		{provider: "auto", want: "auto/grok-4.7"},
 	} {
 		t.Run(tc.provider, func(t *testing.T) {
-			t.Cleanup(SetConfigDirForTest(t.TempDir()))
+			dir := t.TempDir()
+			t.Cleanup(SetConfigDirForTest(dir))
 			cfg := DefaultConfig()
 			cfg.Model = "auto/grok-4.7"
 			cfg.Providers = []ProviderConfig{{Name: tc.provider, BaseURL: "https://gateway.example/v1"}}
 			cfg.Repos = []RepoConfig{{Name: "org/repo", Model: cfg.Model}, {Name: "org/another", Model: "other/model"}}
 			cfg.People = []PersonConfig{{Login: "alice", Model: cfg.Model}}
 			cfg.Models = map[string]ModelSettings{cfg.Model: {Effort: "high"}}
-			if err := SaveConfig(cfg); err != nil {
+			data, err := json.Marshal(cfg)
+			if err != nil {
 				t.Fatal(err)
 			}
-			got, err := LoadConfig()
+			path := filepath.Join(dir, "config.json")
+			data = append([]byte(`{"future_setting":12345678901234567890,`), data[1:]...)
+			if err := os.WriteFile(path, data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			got, revision, err := LoadConfigRevision()
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -181,12 +188,35 @@ func TestLoadConfigMigratesLegacyGrokSelectionUnlessAutoProviderExists(t *testin
 			if len(got.Models) != 1 || got.Models[tc.want].Effort != "high" {
 				t.Fatalf("model overrides after loading: %#v", got.Models)
 			}
+			saved, err := os.ReadFile(path)
+			if err != nil || revision != configRevision(saved) || revision == configRevision(data) {
+				t.Fatalf("migration did not return persisted revision: %v", err)
+			}
+			if !strings.Contains(string(saved), `"future_setting": 12345678901234567890`) {
+				t.Fatal("migration lost or modified an unrelated config field")
+			}
+			otherProvider := "auto"
+			if tc.provider == "auto" {
+				otherProvider = "gateway"
+			}
+			edited := strings.Replace(string(saved), `"name": "`+tc.provider+`"`, `"name": "`+otherProvider+`"`, 1)
+			if edited == string(saved) {
+				t.Fatal("provider edit did not apply")
+			}
+			if err := os.WriteFile(path, []byte(edited), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			got, revision, err = LoadConfigRevision()
+			if err != nil || got.Model != tc.want || revision != configRevision([]byte(edited)) {
+				t.Fatalf("model after provider edit = %q, err %v; want unchanged %q", got.Model, err, tc.want)
+			}
 		})
 	}
 }
 
 func TestLoadConfigMergesLegacyGrokOverrides(t *testing.T) {
-	t.Cleanup(SetConfigDirForTest(t.TempDir()))
+	dir := t.TempDir()
+	t.Cleanup(SetConfigDirForTest(dir))
 	for _, tc := range []struct {
 		current, want ModelSettings
 	}{
@@ -198,7 +228,11 @@ func TestLoadConfigMergesLegacyGrokOverrides(t *testing.T) {
 			"auto/grok-4.7":   {Effort: "high", IdleTimeout: "4m"},
 			"//auto/grok-4.7": tc.current,
 		}
-		if err := SaveConfig(cfg); err != nil {
+		data, err := json.Marshal(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "config.json"), data, 0o600); err != nil {
 			t.Fatal(err)
 		}
 		got, err := LoadConfig()
@@ -208,6 +242,24 @@ func TestLoadConfigMergesLegacyGrokOverrides(t *testing.T) {
 		if len(got.Models) != 1 || got.Models["//auto/grok-4.7"] != tc.want {
 			t.Errorf("migrated overrides = %#v, want %#v", got.Models, tc.want)
 		}
+	}
+}
+
+func TestSaveConfigKeepsExplicitGrokSelectionAfterProviderRemoval(t *testing.T) {
+	t.Cleanup(SetConfigDirForTest(t.TempDir()))
+	cfg := DefaultConfig()
+	cfg.Model = "auto/grok-4.7"
+	cfg.Providers = []ProviderConfig{{Name: "auto", BaseURL: "https://gateway.example/v1"}}
+	if err := SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Providers = nil
+	if err := SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	got, err := LoadConfig()
+	if err != nil || got.Model != cfg.Model {
+		t.Fatalf("model after removing auto provider = %q, err %v", got.Model, err)
 	}
 }
 

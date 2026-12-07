@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -241,6 +242,19 @@ func LoadConfigRevisionWithFallback(lastGood Config) (Config, string, error) {
 }
 
 func loadConfigRevision(lastGood *Config) (Config, string, error) {
+	cfg, revision, err := readConfigRevision(lastGood)
+	if errors.Is(err, ErrConfigConflict) {
+		return readConfigRevision(lastGood)
+	}
+	return cfg, revision, err
+}
+
+type configOnDisk struct {
+	*Config
+	GrokSelectionMigrated bool `json:"grok_selection_migrated"`
+}
+
+func readConfigRevision(lastGood *Config) (Config, string, error) {
 	cfg := DefaultConfig()
 	path, err := ConfigPath()
 	if err != nil {
@@ -259,12 +273,23 @@ func loadConfigRevision(lastGood *Config) (Config, string, error) {
 		}
 		return Config{}, "", err
 	}
-	parsed := &cfg
+	parsed := &configOnDisk{Config: &cfg}
 	if err := json.Unmarshal(data, &parsed); err != nil {
 		return invalid(fmt.Errorf("%w: parse %s: %w", ErrInvalidConfig, path, err))
 	}
 	if parsed == nil {
 		return invalid(fmt.Errorf("%w: parse %s: config must be a JSON object", ErrInvalidConfig, path))
+	}
+	var migrated []byte
+	if !parsed.GrokSelectionMigrated {
+		migrated, err = migrateLegacyGrokSelection(data, GrokPresetModel(cfg.Providers))
+		if err == nil && migrated != nil {
+			cfg = DefaultConfig()
+			err = json.Unmarshal(migrated, parsed)
+		}
+		if err != nil {
+			return invalid(fmt.Errorf("%w: migrate %s: %w", ErrInvalidConfig, path, err))
+		}
 	}
 	for i := range cfg.Providers {
 		p := &cfg.Providers[i]
@@ -272,9 +297,15 @@ func loadConfigRevision(lastGood *Config) (Config, string, error) {
 			p.Protocol = ProtocolOpenAIChat
 		}
 	}
-	migrateLegacyGrokSelection(&cfg)
 	if err := validateConfig(cfg); err != nil {
 		return invalid(fmt.Errorf("%w: validate %s: %w", ErrInvalidConfig, path, err))
+	}
+	if migrated != nil {
+		newRevision, err := writeConfigData(path, migrated, revision)
+		if err != nil {
+			return invalid(fmt.Errorf("persist model selection migration: %w", err))
+		}
+		revision = newRevision
 	}
 	if cfg.Language == "" {
 		cfg.Language = "zh"
@@ -299,32 +330,60 @@ func GrokPresetModel(providers []ProviderConfig) string {
 	return "//" + legacyGrokSelection
 }
 
-func migrateLegacyGrokSelection(cfg *Config) {
+func migrateLegacyGrokSelection(data []byte, newID string) ([]byte, error) {
 	const oldID = legacyGrokSelection
-	newID := GrokPresetModel(cfg.Providers)
-	if newID == oldID {
-		return
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	var file map[string]any
+	if err := decoder.Decode(&file); err != nil {
+		return nil, err
 	}
-	migrate := func(model *string) {
-		if *model == oldID {
-			*model = newID
+	found := false
+	migrate := func(entry map[string]any) {
+		for key, value := range entry {
+			if strings.EqualFold(key, "model") && value == oldID {
+				found = true
+				entry[key] = newID
+			}
 		}
 	}
-	migrate(&cfg.Model)
-	for i := range cfg.Repos {
-		migrate(&cfg.Repos[i].Model)
-	}
-	for i := range cfg.People {
-		migrate(&cfg.People[i].Model)
-	}
-	if previous, ok := cfg.Models[oldID]; ok {
-		current := cfg.Models[newID]
-		cfg.Models[newID] = ModelSettings{
-			Effort:      firstRunString(current.Effort, previous.Effort),
-			IdleTimeout: firstRunString(current.IdleTimeout, previous.IdleTimeout),
+	migrate(file)
+	for key, value := range file {
+		switch strings.ToLower(key) {
+		case "repos", "people":
+			entries, _ := value.([]any)
+			for _, entry := range entries {
+				object, _ := entry.(map[string]any)
+				migrate(object)
+			}
+		case "models":
+			models, _ := value.(map[string]any)
+			previous, ok := models[oldID]
+			if !ok {
+				continue
+			}
+			found = true
+			if newID != oldID {
+				current, _ := models[newID].(map[string]any)
+				if current == nil {
+					models[newID] = previous
+				} else {
+					legacy, _ := previous.(map[string]any)
+					for key, value := range legacy {
+						if current[key] == nil || current[key] == "" {
+							current[key] = value
+						}
+					}
+				}
+				delete(models, oldID)
+			}
 		}
-		delete(cfg.Models, oldID)
 	}
+	if !found {
+		return nil, nil
+	}
+	file["grok_selection_migrated"] = true
+	return encodeConfigData(file)
 }
 
 func SaveConfig(cfg Config) error {
@@ -370,15 +429,25 @@ func saveConfig(cfg Config, revision string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return "", err
-	}
-	data, err := json.MarshalIndent(cfg, "", "  ")
+	data, err := encodeConfigData(configOnDisk{Config: &cfg, GrokSelectionMigrated: true})
 	if err != nil {
 		return "", err
 	}
-	data = append(data, '\n')
+	return writeConfigData(path, data, revision)
+}
+
+func encodeConfigData(cfg any) ([]byte, error) {
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(data, '\n'), nil
+}
+
+func writeConfigData(path string, data []byte, revision string) (string, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return "", err
+	}
 	lock := flock.New(path + ".lock")
 	if err := lock.Lock(); err != nil {
 		return "", err
