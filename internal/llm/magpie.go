@@ -31,11 +31,7 @@ func magpieSettingsPath() string {
 	path := filepath.Join(home, ".config", "magpie", "settings.json")
 	if testing.Testing() {
 		if rel, relErr := filepath.Rel(os.TempDir(), path); relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			if os.Getenv("MARGO_TEST_GUARD_MODE") == "log" {
-				fmt.Println("GUARDHIT magpie " + path)
-			} else {
-				panic(fmt.Sprintf("test resolved the real user magpie settings %s; isolate it with store.IsolateUserDirsForTest", path))
-			}
+			panic(fmt.Sprintf("test resolved the real user magpie settings %s; isolate it with store.IsolateUserDirsForTest", path))
 		}
 	}
 	return path

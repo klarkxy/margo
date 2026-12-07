@@ -10,12 +10,15 @@ import (
 // through the user cache, and must never touch the real directories of a
 // running service.
 func TestMain(m *testing.M) {
-	if dir, err := os.MkdirTemp("", "margo-testhome"); err == nil {
+	dir, err := os.MkdirTemp("", "margo-testhome")
+	if err == nil {
 		for _, key := range []string{"APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "HOME", "USERPROFILE"} {
-			{
-				_ = os.Setenv(key, dir)
-			}
+			_ = os.Setenv(key, dir)
 		}
 	}
-	os.Exit(m.Run())
+	code := m.Run()
+	if err == nil {
+		_ = os.RemoveAll(dir)
+	}
+	os.Exit(code)
 }

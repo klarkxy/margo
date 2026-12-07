@@ -229,12 +229,7 @@ func testUserDirGuard(kind, dir string) {
 	if rel, err := filepath.Rel(tmp, dir); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return
 	}
-	msg := fmt.Sprintf("test resolved the real user %s dir %s; isolate it with a test override or store.IsolateUserDirsForTest", kind, dir)
-	if os.Getenv("MARGO_TEST_GUARD_MODE") == "log" {
-		fmt.Println("GUARDHIT " + msg)
-		return
-	}
-	panic(msg)
+	panic(fmt.Sprintf("test resolved the real user %s dir %s; isolate it with a test override or store.IsolateUserDirsForTest", kind, dir))
 }
 
 func ConfigDir() (string, error) {
