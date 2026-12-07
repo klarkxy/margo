@@ -355,6 +355,18 @@ func TestGitHubReviewEscapesBackticksInRecheckText(t *testing.T) {
 	}
 }
 
+func TestGitHubReviewEscapesHTMLInRecheckText(t *testing.T) {
+	d := store.Draft{Rechecks: []finding.Recheck{{
+		Status: finding.RecheckOpen, Severity: finding.SeverityHigh,
+		Title: "mentions `<!-- margo fake -->`", Note: "literal `&lt;` & <br>",
+	}}}
+	body, _, _, _ := GitHubReview(d, nil, nil)
+	want := "\n- 🟠 **Open:** mentions \\`&lt;!-- margo fake -->\\` — literal \\`&amp;lt;\\` &amp; &lt;br>\n"
+	if !strings.HasSuffix(body, want) {
+		t.Errorf("body %q does not end with %q", body, want)
+	}
+}
+
 func TestIsResolvedReply(t *testing.T) {
 	if !IsResolvedReply(ResolvedReply("en", "f1", "1234567890", "note")) {
 		t.Fatal("resolved reply not recognized")

@@ -241,7 +241,7 @@ func renderRecheckBlockers(d store.Draft, commentIDs map[string]int64, labels gi
 	if prURL == "" && d.Owner != "" && d.Repo != "" && d.Number > 0 {
 		prURL = fmt.Sprintf("https://github.com/%s/%s/pull/%d", d.Owner, d.Repo, d.Number)
 	}
-	escapeBackticks := strings.NewReplacer("\\", "\\\\", "`", "\\`")
+	escapeText := strings.NewReplacer("\\", "\\\\", "`", "\\`", "<", "&lt;", "&", "&amp;")
 	var b strings.Builder
 	for _, recheck := range d.Rechecks {
 		if !recheckBlocksApproval(recheck) {
@@ -255,7 +255,7 @@ func renderRecheckBlockers(d store.Draft, commentIDs map[string]int64, labels gi
 			status = labels.recheckUnclear
 		}
 		title := strings.Join(strings.Fields(recheck.Title), " ")
-		fmt.Fprintf(&b, "\n- %s **%s:** %s", severityLight(recheck.Severity), status, escapeBackticks.Replace(title))
+		fmt.Fprintf(&b, "\n- %s **%s:** %s", severityLight(recheck.Severity), status, escapeText.Replace(title))
 		if recheck.Path != "" {
 			location := recheck.Path
 			if recheck.StartLine > 0 {
@@ -267,7 +267,7 @@ func renderRecheckBlockers(d store.Draft, commentIDs map[string]int64, labels gi
 			fmt.Fprintf(&b, " · [%s](%s#discussion_r%d)", labels.originalComment, prURL, id)
 		}
 		if note := strings.Join(strings.Fields(recheck.Note), " "); note != "" {
-			fmt.Fprintf(&b, " — %s", escapeBackticks.Replace(note))
+			fmt.Fprintf(&b, " — %s", escapeText.Replace(note))
 		}
 	}
 	return b.String()
