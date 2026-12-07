@@ -24,6 +24,7 @@ type githubLabels struct {
 	recheckOpen          string
 	recheckUnclear       string
 	originalComment      string
+	rebutted             string
 	summaryFormat        string
 }
 
@@ -41,6 +42,7 @@ func labelsFor(language string) githubLabels {
 			recheckOpen:          "未解决",
 			recheckUnclear:       "待确认",
 			originalComment:      "原评论",
+			rebutted:             "已核实的反驳",
 			summaryFormat:        "Margo 审查 %s：%d 条意见，其中 %d 条为行内评论；%d 条已解决。",
 		}
 	case "ja":
@@ -55,6 +57,7 @@ func labelsFor(language string) githubLabels {
 			recheckOpen:          "未解決",
 			recheckUnclear:       "要確認",
 			originalComment:      "元のコメント",
+			rebutted:             "検証済みの反論",
 			summaryFormat:        "Margo による %s のレビュー：%d 件の指摘（うちインライン %d 件）、%d 件解決済み。",
 		}
 	default:
@@ -69,6 +72,7 @@ func labelsFor(language string) githubLabels {
 			recheckOpen:          "Open",
 			recheckUnclear:       "Unclear",
 			originalComment:      "Original comment",
+			rebutted:             "Verified rebuttals",
 			summaryFormat:        "Margo review of %s: %d findings, %d inline comments; %d resolved.",
 		}
 	}
@@ -413,10 +417,13 @@ func GitHubReview(d store.Draft, drop map[string]bool, commentIDs map[string]int
 		}
 		sections = append(sections, "## "+labels.nonInline+"\n\n"+strings.Join(parts, "\n\n"))
 	}
-	var resolvedBody []string
+	var resolvedBody, rebuttedBody []string
 	for _, recheck := range d.Rechecks {
 		if recheck.Status == finding.RecheckResolved && commentIDs[recheck.ID] == 0 {
 			resolvedBody = append(resolvedBody, fmt.Sprintf("- **%s** (`%s`): %s", recheck.Title, recheck.Path, recheck.Note))
+		}
+		if recheck.Status == finding.RecheckRebutted {
+			rebuttedBody = append(rebuttedBody, fmt.Sprintf("- **%s** (`%s`): %s", recheck.Title, recheck.Path, recheck.Note))
 		}
 	}
 	if len(resolvedBody) > 0 {
@@ -428,6 +435,9 @@ func GitHubReview(d store.Draft, drop map[string]bool, commentIDs map[string]int
 			title = "解決済み"
 		}
 		sections = append(sections, "## "+title+"\n\n"+strings.Join(resolvedBody, "\n"))
+	}
+	if len(rebuttedBody) > 0 {
+		sections = append(sections, "## "+labels.rebutted+"\n\n"+strings.Join(rebuttedBody, "\n"))
 	}
 	if len(d.IncompleteDirections) > 0 {
 		var incomplete strings.Builder

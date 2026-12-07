@@ -842,6 +842,50 @@ func TestRecheckRunsWhenDiffHasNoGroups(t *testing.T) {
 	}
 }
 
+func TestRecheckRebuttedRequiresReplyAndExplanation(t *testing.T) {
+	dir := t.TempDir()
+	cmd := exec.Command("git", "init")
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init: %s", out)
+	}
+	reply := []source.ThreadReply{{Author: "alice", Body: "Already guarded."}}
+	input := &source.ReviewInput{
+		Mode: source.ModeWorktree, RepoDir: dir, MainDir: dir, Base: "base", Diff: &diff.Set{},
+		Prior: []source.PriorFinding{
+			{Finding: findingForTest("verified"), Replies: reply},
+			{Finding: findingForTest("unsupported"), Replies: reply},
+			{Finding: findingForTest("no-reply")},
+			{Finding: findingForTest("no-note"), Replies: reply},
+		},
+	}
+	streamer := &routeStreamer{handler: func(req llm.Request) []llm.Event {
+		return terminalEvents("submit_rechecks", `{"rechecks":[
+			{"id":"verified","status":"rebutted","note":"The caller already checks the precondition at caller.go:12."},
+			{"id":"unsupported","status":"open","note":"A second caller skips the guard at entry.go:42."},
+			{"id":"no-reply","status":"rebutted","note":"The caller already checks the precondition at caller.go:12."},
+			{"id":"no-note","status":"rebutted","note":" "}
+		]}`)
+	}}
+	result, err := Run(context.Background(), Options{Input: input, Client: streamer, Model: "fake", Plan: "groups"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{finding.RecheckRebutted, finding.RecheckOpen, finding.RecheckUnclear, finding.RecheckUnclear}
+	if len(result.Rechecks) != len(want) || len(result.Failures) != 0 {
+		t.Fatalf("rechecks %#v, failures %#v", result.Rechecks, result.Failures)
+	}
+	for i, status := range want {
+		got := result.Rechecks[i]
+		if got.ID != input.Prior[i].Finding.ID || got.Status != status || got.Severity != finding.SeverityHigh {
+			t.Errorf("recheck %d: got %#v, want status %q", i, got, status)
+		}
+	}
+	if note := result.Rechecks[0].Note; !strings.Contains(note, "caller.go:12") {
+		t.Fatalf("missing evidence in note %q", note)
+	}
+}
+
 func findingForTest(id string) finding.Finding {
 	return finding.Finding{ID: id, Kind: finding.KindBug, Severity: finding.SeverityHigh, Path: "x.go", StartLine: 1, EndLine: 1, Title: "title", Scenario: "scenario"}
 }

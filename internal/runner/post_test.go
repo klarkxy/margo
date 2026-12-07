@@ -407,6 +407,55 @@ func TestPostWritesPRFindingsAndRepliesResolved(t *testing.T) {
 	}
 }
 
+func TestPostRebuttedFindingRecordsExplainedApproval(t *testing.T) {
+	head := strings.Repeat("a", 40)
+	ts := newPostTestServer(t, head, "open")
+	db := openPostTestDB(t)
+	f := postTestFinding()
+	if err := db.UpsertPRFindings([]store.PRFinding{{Repo: "o/r", Number: 7, Finding: f, Status: store.PRFindingOpen, CommentID: 42}}); err != nil {
+		t.Fatal(err)
+	}
+	note := "The caller already checks the precondition at caller.go:12."
+	d := store.Draft{
+		Owner: "o", Repo: "r", Number: 7, HeadSHA: head, Language: "en",
+		Rechecks: []finding.Recheck{{ID: f.ID, Status: finding.RecheckRebutted, Severity: f.Severity, Title: f.Title, Path: f.Path, Note: note}},
+	}
+	if err := db.SaveDraft(&d); err != nil {
+		t.Fatal(err)
+	}
+	result, err := Post(context.Background(), postDeps(db, ts), d.ID, nil, confirmYes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Warnings) != 0 {
+		t.Fatalf("warnings %v", result.Warnings)
+	}
+	var payload struct{ Body string }
+	if err := json.Unmarshal(ts.requestPayload(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"Review: approved", "## Verified rebuttals", f.Title, note} {
+		if !strings.Contains(payload.Body, want) {
+			t.Errorf("review body missing %q:\n%s", want, payload.Body)
+		}
+	}
+	rows, err := db.PRFindings("o/r", 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0].Status != finding.RecheckRebutted || rows[0].LastCheckedHead != head {
+		t.Fatalf("unexpected finding rows: %#v", rows)
+	}
+	d.Rechecks = nil
+	preview, err := PreviewDraft(db, d, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(preview, "Review: approved") {
+		t.Fatalf("rebutted finding still blocks later drafts:\n%s", preview)
+	}
+}
+
 func TestPostReadBackFailureDoesNotReuseOldCommentID(t *testing.T) {
 	head := strings.Repeat("a", 40)
 	ts := newPostTestServer(t, head, "open")

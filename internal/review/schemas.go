@@ -83,7 +83,7 @@ func rechecksSchema() json.RawMessage {
         "required": ["id", "status"],
         "properties": {
           "id": { "type": "string" },
-          "status": { "enum": ["resolved", "open", "unclear"] },
+          "status": { "enum": ["resolved", "open", "unclear", "rebutted"] },
           "note": { "type": "string" }
         }
       }

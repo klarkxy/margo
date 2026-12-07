@@ -1417,7 +1417,7 @@ func (m *Model) rechecksAndButtons(c *ui.Context, item PRItem) {
 				ui.Text(c, m.Text("rechecks")).FontSize(12).Bold().TextColor(dohnaLime)
 				for _, recheck := range draft.Rechecks {
 					rcBg := dohnaLime
-					if recheck.Status != finding.RecheckResolved {
+					if recheck.Status != finding.RecheckResolved && recheck.Status != finding.RecheckRebutted {
 						rcBg = dohnaYellow
 					}
 					ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {

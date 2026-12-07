@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -432,18 +433,21 @@ func runRecheck(ctx context.Context, opts Options, common CommonPrompts, toolset
 	}
 	byID := map[string]finding.Recheck{}
 	for _, raw := range decodeRechecks(res.Raw) {
-		status := raw.Status
-		if status != finding.RecheckResolved && status != finding.RecheckOpen && status != finding.RecheckUnclear {
-			status = finding.RecheckUnclear
-		}
-		byID[raw.ID] = finding.Recheck{ID: raw.ID, Status: status, Note: raw.Note}
+		byID[raw.ID] = finding.Recheck{ID: raw.ID, Status: raw.Status, Note: raw.Note}
 	}
 	for _, item := range prior {
 		f := item.Finding
-		recheck, ok := byID[f.ID]
-		if !ok {
-			recheck = finding.Recheck{ID: f.ID, Status: finding.RecheckUnclear}
+		recheck := byID[f.ID]
+		switch recheck.Status {
+		case finding.RecheckResolved, finding.RecheckOpen, finding.RecheckUnclear:
+		case finding.RecheckRebutted:
+			if len(item.Replies) == 0 || strings.TrimSpace(recheck.Note) == "" {
+				recheck.Status = finding.RecheckUnclear
+			}
+		default:
+			recheck.Status = finding.RecheckUnclear
 		}
+		recheck.ID = f.ID
 		recheck.Kind = f.Kind
 		recheck.Severity = f.Severity
 		recheck.Title = f.Title

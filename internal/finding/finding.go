@@ -363,6 +363,7 @@ const (
 	RecheckResolved = "resolved"
 	RecheckOpen     = "open"
 	RecheckUnclear  = "unclear"
+	RecheckRebutted = "rebutted"
 )
 
 type Recheck struct {
