@@ -299,6 +299,73 @@ func TestOwnerDiscoveryChecksVanishedPrivateRepoBeforeReconciliation(t *testing.
 	}
 }
 
+func TestVanishedPrivateRepoRecoversAfterTransientProbe(t *testing.T) {
+	f := newFixture(t, "all")
+	s := f.svc
+	cfg := store.Config{Watch: store.WatchConfig{Owners: []string{"o"}}}
+	s.loadConfig = func() (store.Config, error) { return cfg, nil }
+	s.discovered["o"] = []gh.Repo{{FullName: "o/r", Private: true}}
+	s.repoAccess = map[string]gh.RepoAccess{"o/r": {Repo: "o/r", WriteReview: gh.AccessAvailable, CheckedAt: f.now()}}
+	var probes, polls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/user":
+			fmt.Fprint(w, `{"login":"reviewer"}`)
+		case "/users/o":
+			fmt.Fprint(w, `{"type":"User"}`)
+		case "/users/o/repos":
+			fmt.Fprint(w, `[]`)
+		case "/user/repos":
+			if probes.Load() < 2 {
+				fmt.Fprint(w, `[]`)
+			} else {
+				fmt.Fprint(w, `[{"full_name":"o/r","private":true}]`)
+			}
+		case "/graphql":
+			if probes.Add(1) == 1 {
+				http.Error(w, "temporary failure", http.StatusServiceUnavailable)
+			} else {
+				fmt.Fprint(w, `{"data":{"viewer":{"login":"reviewer"},"repository":{"nameWithOwner":"o/r","isPrivate":true,"viewerPermission":"READ"}}}`)
+			}
+		case "/repos/o/r/pulls":
+			polls.Add(1)
+			fmt.Fprint(w, "["+prJSON(1, "other", "MEMBER", "a", false)+"]")
+		default:
+			t.Errorf("unexpected request: %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	s.github = &gh.Client{BaseURL: server.URL, HTTP: server.Client()}
+	if err := f.db.UpsertPull(store.Pull{Repo: "o/r", Number: 1, State: "open", HeadSHA: "a"}); err != nil {
+		t.Fatal(err)
+	}
+	draft := store.Draft{Owner: "o", Repo: "r", Number: 1, HeadSHA: "a"}
+	if err := f.db.SaveDraft(&draft); err != nil {
+		t.Fatal(err)
+	}
+
+	s.refreshDiscoveredRepos(t.Context(), cfg, nil)
+	if held := s.unclaimableRepos(); len(held) != 1 || held[0] != "o/r" || len(s.RepoAccess()) != 0 {
+		t.Fatalf("stale access survived disappearance: held=%v access=%+v", held, s.RepoAccess())
+	}
+	f.poll(t)
+	if status := s.RepoAccess(); len(status) != 1 || status[0].Blocked || status[0].WriteReview != gh.AccessUndetermined ||
+		!s.vanishedPrivate["o/r"] || polls.Load() != 0 {
+		t.Fatalf("transient probe did not keep the repo held: access=%+v private=%v polls=%d", status, s.vanishedPrivate, polls.Load())
+	}
+	f.poll(t)
+	pull, pullErr := f.db.GetPull("o/r", 1)
+	saved, draftErr := f.db.LoadDraft(draft.ID)
+	watched := s.WatchedRepoNames(cfg)
+	if probes.Load() != 2 || polls.Load() != 1 || len(watched) != 1 || watched[0] != "o/r" ||
+		s.vanishedPrivate["o/r"] || len(s.unclaimableRepos()) != 0 ||
+		pullErr != nil || pull.State != "open" || draftErr != nil || saved.Status != store.DraftOpen {
+		t.Fatalf("recovered repo did not resume safely: probes=%d polls=%d watched=%v private=%v held=%v pull=%s draft=%s errors=%v/%v",
+			probes.Load(), polls.Load(), watched, s.vanishedPrivate, s.unclaimableRepos(), pull.State, saved.Status, pullErr, draftErr)
+	}
+}
+
 func TestFirstOwnerDiscoveryRejectsPartialOpenPullRead(t *testing.T) {
 	f := newFixture(t, "all")
 	s := f.svc

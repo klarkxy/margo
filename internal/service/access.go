@@ -52,20 +52,23 @@ func (s *Service) unclaimableRepos() []string {
 	defer s.mu.Unlock()
 	var repos []string
 	for repo, status := range s.repoAccess {
-		if status.Blocked && !s.vanishedPrivate[repo] {
+		if status.Blocked {
 			repos = append(repos, repo)
 		}
 	}
-	for repo := range s.vanishedPrivate {
-		repos = append(repos, repo)
-	}
-	for repo := range s.vanishedUnknown {
+	holdUntilAccessible := func(repo string) {
 		// Readable private repos can run jobs without treating their absence
 		// from owner discovery as a reason to close their pulls.
 		status := s.repoAccess[repo]
 		if !status.Blocked && status.ReadPulls != gh.AccessAvailable && status.WriteReview != gh.AccessAvailable {
 			repos = append(repos, repo)
 		}
+	}
+	for repo := range s.vanishedPrivate {
+		holdUntilAccessible(repo)
+	}
+	for repo := range s.vanishedUnknown {
+		holdUntilAccessible(repo)
 	}
 	return repos
 }
@@ -192,6 +195,7 @@ func (s *Service) probeRepoAccess(ctx context.Context, repos []store.RepoConfig,
 				now := s.now()
 				s.mu.Lock()
 				previous := s.repoAccess[key]
+				vanishedPrivate := s.vanishedPrivate[key]
 				unknownVisibility := !s.vanishedUnknown[key].IsZero()
 				s.mu.Unlock()
 				rateLimited := func() bool {
@@ -244,7 +248,7 @@ func (s *Service) probeRepoAccess(ctx context.Context, repos []store.RepoConfig,
 				if canReconcile {
 					delete(s.vanishedUnknown, key)
 				}
-				if canReconcile || status.Blocked || canReview {
+				if canReconcile || status.Blocked {
 					delete(s.vanishedPrivate, key)
 				}
 				if unknownVisibility && !canReconcile && status.KnownPrivate && status.WriteReview == gh.AccessPending {
@@ -256,7 +260,7 @@ func (s *Service) probeRepoAccess(ctx context.Context, repos []store.RepoConfig,
 					visibilityErr = s.rememberPrivateInvitationLocked(owner, key)
 				}
 				recovered := previous.Blocked && !status.Blocked
-				readableUnlistedPrivate := unknownVisibility && !canReconcile && status.KnownPrivate && canReview
+				readableUnlistedPrivate := (vanishedPrivate || unknownVisibility) && !canReconcile && status.KnownPrivate && canReview
 				if recovered || readableUnlistedPrivate {
 					ownerKey := strings.ToLower(owner)
 					if discovered, ok := s.discovered[ownerKey]; ok && !slices.ContainsFunc(discovered, func(repo gh.Repo) bool {

@@ -641,6 +641,9 @@ func (s *Service) recordOwnerVisibility(owner string, repos []gh.Repo, openRepos
 		delete(s.vanishedUnknown, name)
 	}
 	for name := range missingPrivate {
+		if !s.vanishedPrivate[name] && !s.repoAccess[name].Blocked {
+			delete(s.repoAccess, name)
+		}
 		s.vanishedPrivate[name] = true
 		delete(s.vanishedUnknown, name)
 	}
