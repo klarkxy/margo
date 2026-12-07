@@ -264,6 +264,33 @@ func TestSaveConfigKeepsExplicitGrokSelectionAfterProviderRemoval(t *testing.T) 
 	}
 }
 
+func TestLoadConfigUsesMigratedGrokSelectionWhenWriteFails(t *testing.T) {
+	dir := t.TempDir()
+	t.Cleanup(SetConfigDirForTest(dir))
+	path := filepath.Join(dir, "config.json")
+	data := []byte(`{"model":"auto/grok-4.7"}`)
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path+".lock", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfg, revision, err := LoadConfigRevision()
+	if err != nil || cfg.Model != "//auto/grok-4.7" || revision != configRevision(data) {
+		t.Fatalf("load with failed migration write: model=%q revision=%q err=%v", cfg.Model, revision, err)
+	}
+	if err := os.Remove(path + ".lock"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SaveConfigAtRevision(cfg, revision); err != nil {
+		t.Fatalf("save after restoring write access: %v", err)
+	}
+	saved, err := os.ReadFile(path)
+	if err != nil || !strings.Contains(string(saved), `"model": "//auto/grok-4.7"`) {
+		t.Fatalf("migration not persisted on save; read error: %v", err)
+	}
+}
+
 func TestInvalidConfigWithoutFallbackCannotBeOverwritten(t *testing.T) {
 	dir := t.TempDir()
 	t.Cleanup(SetConfigDirForTest(dir))

@@ -243,9 +243,9 @@ func LoadConfigRevisionWithFallback(lastGood Config) (Config, string, error) {
 }
 
 func loadConfigRevision(lastGood *Config) (Config, string, error) {
-	cfg, revision, err := readConfigRevision(lastGood)
+	cfg, revision, err := readConfigRevision(lastGood, true)
 	if errors.Is(err, ErrConfigConflict) {
-		return readConfigRevision(lastGood)
+		return readConfigRevision(lastGood, false)
 	}
 	return cfg, revision, err
 }
@@ -255,7 +255,7 @@ type configOnDisk struct {
 	GrokSelectionMigrated bool `json:"grok_selection_migrated"`
 }
 
-func readConfigRevision(lastGood *Config) (Config, string, error) {
+func readConfigRevision(lastGood *Config, persistMigration bool) (Config, string, error) {
 	cfg := DefaultConfig()
 	path, err := ConfigPath()
 	if err != nil {
@@ -296,12 +296,14 @@ func readConfigRevision(lastGood *Config) (Config, string, error) {
 	if err := validateConfig(cfg); err != nil {
 		return invalid(fmt.Errorf("%w: validate %s: %w", ErrInvalidConfig, path, err))
 	}
-	if migrated != nil {
+	if migrated != nil && persistMigration {
 		newRevision, err := writeConfigData(path, migrated, revision)
-		if err != nil {
-			return invalid(fmt.Errorf("persist model selection migration: %w", err))
+		if errors.Is(err, ErrConfigConflict) {
+			return invalid(err)
 		}
-		revision = newRevision
+		if err == nil {
+			revision = newRevision
+		}
 	}
 	if cfg.Language == "" {
 		cfg.Language = "zh"
