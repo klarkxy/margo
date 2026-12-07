@@ -169,6 +169,9 @@ func ReviewPR(ctx context.Context, d Deps, req PRRequest) (PRResult, error) {
 	if err != nil {
 		return out, fmt.Errorf("%w: %v", ErrUsage, err)
 	}
+	out.Model = settings.Model
+	out.Effort = settings.Effort
+	out.ModelSource = settings.ModelSource
 	if err := validatePRModel(d.Config, settings.Model); err != nil {
 		return out, err
 	}
@@ -194,9 +197,6 @@ func ReviewPR(ctx context.Context, d Deps, req PRRequest) (PRResult, error) {
 	if err != nil {
 		return out, err
 	}
-	out.Model = settings.Model
-	out.Effort = settings.Effort
-	out.ModelSource = settings.ModelSource
 	plan := ResolvePlan(d.Config.Plan, req.Plan)
 	prRef := &source.PRRef{Owner: req.Owner, Repo: req.Repo, Number: req.Number, Title: pr.Title, Body: pr.Body, Author: pr.Author}
 	if d.Tracker != nil {
