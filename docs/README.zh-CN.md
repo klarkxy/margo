@@ -200,6 +200,8 @@ margo jobs wait <job-id> --timeout 10m
 
 退出码：`0` 成功，`1` 运行失败（含启动时 `config.json` 无法读取、解析失败或配置无效），`2` 参数错误或配置校验失败（如缺少模型或时长非法），`3` 被拒绝或已取消，`4` 等待任务超时。
 
+如果 `margo drafts` 显示 **reconciliation pending**（发布结果待核对），请运行 `margo post <draft-id> --reconcile`，查找原来的 GitHub 审查并修复本地回执及发现记录。此命令不会发布新审查。若 GitHub 曾返回 422，核对可以删除匹配的待提交审查，并清除被拒绝的发布意图，但不会重新发布。只有核对成功并明确提示已清除发布意图、未发送审查时，才运行 `margo post <draft-id>`，使用已保存的排除项预览并确认重新发布。清理后如需非交互发布，必须同时指定 `--yes` 和明确的 `--drop` 列表（用 `--drop=` 保留所有发现）。若发布进程中断，可能需要等五分钟的发布租约过期后再核对。 如果找不到匹配的已提交审查且仍提示待核对，发布意图会保留；再次运行 `margo post` 也不会发送新审查。
+
 ## 配置
 
 配置文件位于 `os.UserConfigDir()/margo/config.json`。非回环 `providers` 强制使用 `https://`，默认拒绝跨源重定向与协议降级，显式配置的 `providers` 仅通过 `api_key_env` 指定的环境变量读取 API key。当 `providers` 为空时，本地 `magpie` 探测需显式授权（配置 `"allow_local_magpie": true` 或设置 `MARGO_ALLOW_LOCAL_MAGPIE=1`）并校验本地 `magpie/settings.json` 中的 `instance_id`：

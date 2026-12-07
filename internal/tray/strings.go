@@ -303,6 +303,9 @@ var stringTable = map[string]map[string]string{
 		"repoAccessPaused":              "仓库轮询、调度和发布已暂停",
 		"repoAccessSettings":            "协作者设置",
 		"repoAccessInvite":              "以审查账号接受邀请",
+
+		"reconcileDraft":        "核对发布结果",
+		"reconciliationPending": "发布结果待核对。核对只查询原审查，不会重新发布。",
 	},
 	"ja": {
 		"serviceOffline":     "サービスに接続できません",
@@ -601,6 +604,9 @@ var stringTable = map[string]map[string]string{
 		"repoAccessPaused":              "このリポジトリの監視、スケジュール、公開を一時停止中",
 		"repoAccessSettings":            "共同作業者の設定",
 		"repoAccessInvite":              "レビューアカウントで招待を承認",
+
+		"reconcileDraft":        "投稿結果を照合",
+		"reconciliationPending": "投稿結果の照合が必要です。再投稿せず、元のレビューを確認します。",
 	},
 	"en": {
 		"serviceOffline":     "Service unreachable",
@@ -899,6 +905,9 @@ var stringTable = map[string]map[string]string{
 		"repoAccessPaused":              "Polling, scheduling and publishing paused",
 		"repoAccessSettings":            "Collaborator settings",
 		"repoAccessInvite":              "Accept invitation as reviewer",
+
+		"reconcileDraft":        "Reconcile review",
+		"reconciliationPending": "This review needs reconciliation. Margo will look up the original review without posting again.",
 	},
 }
 

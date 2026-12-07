@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"os/exec"
@@ -16,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/klarkxy/margo/internal/gitx"
@@ -63,6 +65,11 @@ func (e *APIError) Transient() bool {
 	return e.Status >= 500 || e.RateLimited
 }
 
+type ReviewNotSentError struct{ Err error }
+
+func (e *ReviewNotSentError) Error() string { return e.Err.Error() }
+func (e *ReviewNotSentError) Unwrap() error { return e.Err }
+
 type PR struct {
 	Number  int
 	Title   string
@@ -92,8 +99,22 @@ type ReviewRequest struct {
 }
 
 type ReviewResult struct {
-	ID      int64
-	HTMLURL string
+	ID          int64     `json:"id"`
+	HTMLURL     string    `json:"html_url"`
+	SubmittedAt time.Time `json:"submitted_at"`
+}
+
+type PullReview struct {
+	ID          int64     `json:"id"`
+	NodeID      string    `json:"node_id"`
+	HTMLURL     string    `json:"html_url"`
+	Body        string    `json:"body"`
+	CommitID    string    `json:"commit_id"`
+	State       string    `json:"state"`
+	SubmittedAt time.Time `json:"submitted_at"`
+	User        struct {
+		Login string `json:"login"`
+	} `json:"user"`
 }
 
 func resolveToken(ctx context.Context) (string, error) {
@@ -426,12 +447,19 @@ func parseAPIError(method, path string, status int, header http.Header, data []b
 			apiErr.ResetAt = time.Unix(unix, 0)
 		}
 	}
+	reason := strings.ToLower(payload.Message)
 	apiErr.RateLimited = status == http.StatusTooManyRequests || (status == http.StatusForbidden &&
-		(quotaExhausted || apiErr.RetryAfter > 0))
+		(quotaExhausted || apiErr.RetryAfter > 0 ||
+			strings.Contains(reason, "secondary rate limit") || strings.Contains(reason, "rate limit exceeded") ||
+			strings.Contains(reason, "abuse detection mechanism")))
 	return apiErr
 }
 
 func (c *Client) doRaw(ctx context.Context, method, path string, payload any, headers map[string]string) (int, http.Header, []byte, error) {
+	return c.doRawTracked(ctx, method, path, payload, headers, nil)
+}
+
+func (c *Client) doRawTracked(ctx context.Context, method, path string, payload any, headers map[string]string, attempted *bool) (int, http.Header, []byte, error) {
 	fullURL, displayPath, err := c.requestURL(path)
 	if err != nil {
 		return 0, nil, nil, err
@@ -505,8 +533,23 @@ func (c *Client) doRaw(ctx context.Context, method, path string, payload any, he
 		if token != "" {
 			req.Header.Set("Authorization", "Bearer "+token)
 		}
+		if err := ctx.Err(); err != nil {
+			return 0, nil, nil, err
+		}
+		var gotConn atomic.Bool
+		if attempted != nil {
+			*attempted = true
+			req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
+				GotConn: func(httptrace.GotConnInfo) { gotConn.Store(true) },
+			}))
+		}
 		resp, err := c.httpClient().Do(req)
 		if err != nil {
+			var opErr *net.OpError
+			var dnsErr *net.DNSError
+			if attempted != nil && !gotConn.Load() && ((errors.As(err, &opErr) && opErr.Op == "dial") || errors.As(err, &dnsErr)) {
+				*attempted = false
+			}
 			return 0, nil, nil, err
 		}
 		data, readErr := io.ReadAll(io.LimitReader(resp.Body, (4<<20)+1))
@@ -514,10 +557,10 @@ func (c *Client) doRaw(ctx context.Context, method, path string, payload any, he
 		status := resp.StatusCode
 		_ = resp.Body.Close()
 		if readErr != nil {
-			return 0, nil, nil, readErr
+			return status, header, data, readErr
 		}
 		if len(data) > 4<<20 {
-			return 0, nil, nil, fmt.Errorf("GitHub %s %s: response larger than 4 MiB", method, path)
+			return status, header, nil, fmt.Errorf("GitHub %s %s: response larger than 4 MiB", method, path)
 		}
 		c.recordRateLimit(header)
 		if status == http.StatusUnauthorized && attempt == 0 && c.TokenFunc != nil {
@@ -536,6 +579,9 @@ func (c *Client) doRaw(ctx context.Context, method, path string, payload any, he
 				c.verifiedLogin = ""
 				c.verifiedToken = ""
 				c.identityMu.Unlock()
+				if attempted != nil {
+					*attempted = false
+				}
 				continue
 			}
 		}
@@ -615,14 +661,83 @@ func (c *Client) CreateReview(ctx context.Context, owner, repo string, number in
 		Event:    "COMMENT",
 		Comments: comments,
 	}
-	var result struct {
-		ID      int64  `json:"id"`
-		HTMLURL string `json:"html_url"`
-	}
-	if err := c.do(ctx, http.MethodPost, path, payload, &result); err != nil {
+	attempted := false
+	status, header, data, err := c.doRawTracked(ctx, http.MethodPost, path, payload, nil, &attempted)
+	if err != nil {
+		if !attempted {
+			err = &ReviewNotSentError{Err: err}
+		} else if status >= 300 && status < 500 {
+			err = fmt.Errorf("%w: reading response body: %w", parseAPIError(http.MethodPost, path, status, header, data, c.currentToken()), err)
+		}
 		return ReviewResult{}, err
 	}
-	return ReviewResult{ID: result.ID, HTMLURL: result.HTMLURL}, nil
+	if status < 200 || status >= 300 {
+		return ReviewResult{}, parseAPIError(http.MethodPost, path, status, header, data, c.currentToken())
+	}
+	var result ReviewResult
+	if err := json.Unmarshal(data, &result); err != nil {
+		return ReviewResult{}, fmt.Errorf("decode GitHub response: %w", err)
+	}
+	return result, nil
+}
+
+func (c *Client) ListReviews(ctx context.Context, owner, repo string, number int) ([]PullReview, error) {
+	path := fmt.Sprintf("/repos/%s/%s/pulls/%d/reviews?per_page=5", url.PathEscape(owner), url.PathEscape(repo), number)
+	var reviews []PullReview
+	for path != "" {
+		status, header, data, err := c.doRaw(ctx, http.MethodGet, path, nil, nil)
+		if err != nil {
+			return nil, err
+		}
+		if status < 200 || status >= 300 {
+			return nil, parseAPIError(http.MethodGet, path, status, header, data, c.currentToken())
+		}
+		var page []PullReview
+		if err := json.Unmarshal(data, &page); err != nil {
+			return nil, fmt.Errorf("decode GitHub response: %w", err)
+		}
+		reviews = append(reviews, page...)
+		path = linkNext(header)
+	}
+	return reviews, nil
+}
+
+func (c *Client) DeletePendingReview(ctx context.Context, owner, repo string, number int, reviewID int64) error {
+	path := fmt.Sprintf("/repos/%s/%s/pulls/%d/reviews/%d", url.PathEscape(owner), url.PathEscape(repo), number, reviewID)
+	return c.do(ctx, http.MethodDelete, path, nil, nil)
+}
+
+func (c *Client) ReviewAuthoredByViewer(ctx context.Context, nodeID string) (bool, error) {
+	if nodeID == "" {
+		return false, fmt.Errorf("GitHub review is missing its node ID")
+	}
+	payload := struct {
+		Query     string            `json:"query"`
+		Variables map[string]string `json:"variables"`
+	}{
+		Query:     `query($id:ID!){node(id:$id){... on PullRequestReview{viewerDidAuthor}}}`,
+		Variables: map[string]string{"id": nodeID},
+	}
+	var response struct {
+		Data struct {
+			Node struct {
+				ViewerDidAuthor *bool `json:"viewerDidAuthor"`
+			} `json:"node"`
+		} `json:"data"`
+		Errors []struct {
+			Message string `json:"message"`
+		} `json:"errors"`
+	}
+	if err := c.do(ctx, http.MethodPost, "/graphql", payload, &response); err != nil {
+		return false, err
+	}
+	if len(response.Errors) > 0 {
+		return false, fmt.Errorf("GitHub GraphQL: %s", response.Errors[0].Message)
+	}
+	if response.Data.Node.ViewerDidAuthor == nil {
+		return false, fmt.Errorf("GitHub did not return review authorship")
+	}
+	return *response.Data.Node.ViewerDidAuthor, nil
 }
 
 var issueRefPattern = regexp.MustCompile(`(?i)(?:https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/(?:issues|pull)/([0-9]+)\b|([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)#([0-9]+)\b|#([0-9]+)\b)`)
@@ -1105,14 +1220,14 @@ func (c *Client) listPullComments(ctx context.Context, path string) ([]PullComme
 	for path != "" {
 		status, header, data, err := c.doRaw(ctx, http.MethodGet, path, nil, nil)
 		if err != nil {
-			return nil, err
+			return comments, err
 		}
 		if status < 200 || status >= 300 {
-			return nil, parseAPIError(http.MethodGet, path, status, header, data, c.currentToken())
+			return comments, parseAPIError(http.MethodGet, path, status, header, data, c.currentToken())
 		}
 		var payload []pullCommentPayload
 		if err := json.Unmarshal(data, &payload); err != nil {
-			return nil, fmt.Errorf("decode GitHub response: %w", err)
+			return comments, fmt.Errorf("decode GitHub response: %w", err)
 		}
 		for _, item := range payload {
 			comments = append(comments, pullCommentFromPayload(item))
@@ -1129,7 +1244,11 @@ func (c *Client) ListReviewComments(ctx context.Context, owner, repo string, num
 
 func (c *Client) ListPullComments(ctx context.Context, owner, repo string, number int) ([]PullComment, error) {
 	path := fmt.Sprintf("/repos/%s/%s/pulls/%d/comments?per_page=100", url.PathEscape(owner), url.PathEscape(repo), number)
-	return c.listPullComments(ctx, path)
+	comments, err := c.listPullComments(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	return comments, nil
 }
 
 func (c *Client) ReplyToComment(ctx context.Context, owner, repo string, number int, commentID int64, body string) (int64, error) {
@@ -1147,6 +1266,8 @@ func (c *Client) ReplyToComment(ctx context.Context, owner, repo string, number 
 }
 
 const reviewThreadsQuery = `query($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewThreads(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{isResolved comments(first:1){nodes{databaseId}}}}}}}`
+
+var ErrThreadResolutionForbidden = errors.New("GitHub GraphQL: cannot read thread resolution")
 
 func (c *Client) ThreadResolution(ctx context.Context, owner, repo string, number int) (map[int64]bool, error) {
 	out := map[int64]bool{}
@@ -1182,13 +1303,25 @@ func (c *Client) ThreadResolution(ctx context.Context, owner, repo string, numbe
 				} `json:"repository"`
 			} `json:"data"`
 			Errors []struct {
-				Message string `json:"message"`
+				Message    string `json:"message"`
+				Type       string `json:"type"`
+				Extensions struct {
+					Type string `json:"type"`
+					Code string `json:"code"`
+				} `json:"extensions"`
 			} `json:"errors"`
 		}
 		if err := c.do(ctx, http.MethodPost, "/graphql", payload, &response); err != nil {
 			return nil, err
 		}
 		if len(response.Errors) > 0 {
+			for _, failure := range response.Errors {
+				message := strings.ToLower(strings.TrimSpace(failure.Message))
+				if failure.Type == "FORBIDDEN" || failure.Extensions.Type == "FORBIDDEN" || failure.Extensions.Code == "FORBIDDEN" ||
+					message == "resource not accessible by integration" || message == "resource not accessible by personal access token" {
+					return nil, fmt.Errorf("%w: %s", ErrThreadResolutionForbidden, failure.Message)
+				}
+			}
 			return nil, fmt.Errorf("GitHub GraphQL: %s", response.Errors[0].Message)
 		}
 		threads := response.Data.Repository.PullRequest.ReviewThreads

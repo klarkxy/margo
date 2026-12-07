@@ -2,12 +2,19 @@ package runner
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
 	"errors"
+	"net"
+	"net/http"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/klarkxy/margo/internal/finding"
+	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -71,14 +78,14 @@ func TestValidatePRRequestSavedModel(t *testing.T) {
 	}
 }
 
-func withMarkPostedHooks(t *testing.T, hook func(db *store.DB, id string, record store.PostRecord) error) {
+func withMarkPostedHooks(t *testing.T, hook func(db *store.DB, id, token string, record store.PostRecord, entries []store.PRFinding, missingComments bool) error) {
 	t.Helper()
-	oldHook := markDraftPosted
+	oldHook := finishPublish
 	oldDelay := markPostedRetryDelay
-	markDraftPosted = hook
+	finishPublish = hook
 	markPostedRetryDelay = time.Millisecond
 	t.Cleanup(func() {
-		markDraftPosted = oldHook
+		finishPublish = oldHook
 		markPostedRetryDelay = oldDelay
 	})
 }
@@ -89,12 +96,12 @@ func TestPostMarkDraftPostedRetriesThenSucceeds(t *testing.T) {
 	db := openPostTestDB(t)
 	d := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
 	attempts := 0
-	withMarkPostedHooks(t, func(db *store.DB, id string, record store.PostRecord) error {
+	withMarkPostedHooks(t, func(db *store.DB, id, token string, record store.PostRecord, entries []store.PRFinding, missingComments bool) error {
 		attempts++
 		if attempts < 3 {
 			return errors.New("injected mark failure")
 		}
-		return db.MarkDraftPosted(id, record)
+		return db.FinishPublish(id, token, record, entries, missingComments)
 	})
 	result, err := Post(context.Background(), postDeps(db, ts), d.ID, nil, confirmYes)
 	if err != nil {
@@ -112,13 +119,13 @@ func TestPostMarkDraftPostedRetriesThenSucceeds(t *testing.T) {
 	}
 }
 
-func TestPostMarkDraftPostedFailureKeepsClaim(t *testing.T) {
+func TestPostMarkDraftPostedFailureAllowsImmediateReconciliation(t *testing.T) {
 	head := strings.Repeat("a", 40)
 	ts := newPostTestServer(t, head, "open")
 	db := openPostTestDB(t)
 	d := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
 	attempts := 0
-	withMarkPostedHooks(t, func(*store.DB, string, store.PostRecord) error {
+	withMarkPostedHooks(t, func(*store.DB, string, string, store.PostRecord, []store.PRFinding, bool) error {
 		attempts++
 		return errors.New("injected mark failure")
 	})
@@ -129,11 +136,856 @@ func TestPostMarkDraftPostedFailureKeepsClaim(t *testing.T) {
 	if attempts != 4 {
 		t.Fatalf("attempts %d, want initial try plus 3 retries", attempts)
 	}
-	if _, _, claimErr := db.ClaimDraft(d.ID); !errors.Is(claimErr, store.ErrDraftBusy) {
-		t.Fatalf("claim was released after mark failure: %v", claimErr)
+	finishPublish = (*store.DB).FinishPublish
+	result, err := Post(context.Background(), postDeps(db, ts), d.ID, nil, nil)
+	if err != nil || result.ReviewID != 123 {
+		t.Fatalf("immediate recovery: %#v, %v", result, err)
 	}
 	_, posts := ts.counts()
 	if posts != 1 {
+		t.Fatalf("posts %d", posts)
+	}
+}
+
+func TestPostLostResponseReconcilesOnlyAfterRemoteMatch(t *testing.T) {
+	ts := newPostTestServer(t, strings.Repeat("a", 40), "open")
+	ts.loseReviewResponse = true
+	ts.hideSubmittedReview = true
+	db := openPostTestDB(t)
+	dropped := postTestFinding()
+	dropped.ID = "drop-me"
+	draft := savePostTestDraft(t, db, []finding.Finding{postTestFinding(), dropped})
+	deps := postDeps(db, ts)
+	_, err := Post(context.Background(), deps, draft.ID, []string{dropped.ID}, confirmYes)
+	if !errors.Is(err, store.ErrPublishPending) {
+		t.Fatalf("lost response: %v", err)
+	}
+	pending, err := db.LoadDraft(draft.ID)
+	if err != nil || pending.PublishIntent == nil || pending.Posted != nil {
+		t.Fatalf("pending draft: %#v, %v", pending, err)
+	}
+	if err := db.DiscardDraft(draft.ID); !errors.Is(err, store.ErrPublishPending) {
+		t.Fatalf("discard pending intent: %v", err)
+	}
+	savePostTestDraft(t, db, nil)
+	_, err = Post(context.Background(), deps, draft.ID, nil, nil)
+	if !errors.Is(err, store.ErrPublishPending) || !strings.Contains(err.Error(), "no matching submitted review") {
+		t.Fatalf("missing review: %v", err)
+	}
+	ts.mu.Lock()
+	ts.hideSubmittedReview = false
+	ts.mu.Unlock()
+	if _, err := Post(context.Background(), deps, draft.ID, []string{}, confirmYes); !errors.Is(err, store.ErrPublishPending) ||
+		!strings.Contains(err.Error(), "cannot change exclusions") {
+		t.Fatalf("explicit drops on a pending intent: %v", err)
+	}
+	result, err := Post(context.Background(), deps, draft.ID, nil, nil)
+	if err != nil || result.ReviewID != 123 || !result.Reconciled {
+		t.Fatalf("reconciliation result %#v, %v", result, err)
+	}
+	loaded, err := db.LoadDraft(draft.ID)
+	if err != nil || loaded.Posted == nil || loaded.PublishIntent != nil ||
+		loaded.Posted.PublishID != pending.PublishIntent.ID || len(loaded.Posted.Dropped) != 1 || loaded.Posted.Dropped[0] != dropped.ID {
+		t.Fatalf("recovered receipt: %#v, %v", loaded, err)
+	}
+	rows, err := db.PRFindings("o/r", 7)
+	if err != nil || len(rows) != 2 || rows[0].Status != store.PRFindingDismissed || rows[1].CommentID != 501 {
+		t.Fatalf("recovered ledger: %#v, %v", rows, err)
+	}
+	if gets, posts := ts.counts(); gets != 1 || posts != 1 {
+		t.Fatalf("got %d PR lookups and %d review submissions", gets, posts)
+	}
+}
+
+func TestReconcileKeepsPublishedRecheckSnapshot(t *testing.T) {
+	ctx := context.Background()
+	db := openPostTestDB(t)
+	draft := savePostTestDraft(t, db, nil)
+	prior := postTestFinding()
+	if err := db.UpsertPRFindings([]store.PRFinding{{Repo: "o/r", Number: 7, Finding: prior, Status: store.PRFindingOpen, CommentID: 42}}); err != nil {
+		t.Fatal(err)
+	}
+	ts := newPostTestServer(t, draft.HeadSHA, "open")
+	ts.loseReviewResponse = true
+	deps := postDeps(db, ts)
+	if _, err := Post(ctx, deps, draft.ID, nil, confirmYes); !errors.Is(err, store.ErrPublishPending) {
+		t.Fatalf("lost response: %v", err)
+	}
+	pending, err := db.LoadDraft(draft.ID)
+	if err != nil || pending.PublishIntent == nil {
+		t.Fatalf("load intent: %#v, %v", pending.PublishIntent, err)
+	}
+	if err := db.SetPRFindingStatus("o/r", 7, prior.ID, finding.RecheckResolved, draft.HeadSHA); err != nil {
+		t.Fatal(err)
+	}
+	var payload gh.ReviewRequest
+	if err := json.Unmarshal(ts.requestPayload(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	body, marked := strings.CutSuffix(payload.Body, "\n\n"+publishMarker(pending.PublishIntent.ID))
+	if !marked || !strings.Contains(body, "#discussion_r42") {
+		t.Fatalf("original body missing blocker link or marker: %s", payload.Body)
+	}
+	if result, err := Reconcile(ctx, deps, draft.ID, pending.PublishIntent.ID); err != nil || !result.Reconciled {
+		t.Fatalf("reconcile: %#v, %v", result, err)
+	}
+	loaded, err := db.LoadDraft(draft.ID)
+	if err != nil || loaded.Posted == nil || loaded.Posted.RecheckCommentIDs[prior.ID] != 42 {
+		t.Fatalf("reconciled receipt missing recheck snapshot: %#v, %v", loaded.Posted, err)
+	}
+	preview, err := PreviewDraftReview(db, loaded, nil)
+	if err != nil || strings.TrimSpace(preview.Body) != body {
+		t.Fatalf("reconciled review differs from original: %#v, %v", preview, err)
+	}
+	if _, posts := ts.counts(); posts != 1 {
+		t.Fatalf("review POSTs: %d", posts)
+	}
+}
+
+func TestReconcileKeepsForeignMarkerPendingAfterAccountSwitch(t *testing.T) {
+	for _, flag := range []string{"unknown", "rejected 422", "rejected without review"} {
+		t.Run(flag, func(t *testing.T) {
+			ctx := context.Background()
+			db := openPostTestDB(t)
+			draft := savePostTestDraft(t, db, nil)
+			ts := newPostTestServer(t, draft.HeadSHA, "open")
+			ts.loseReviewResponse = true
+			deps := postDeps(db, ts)
+			if _, err := Post(ctx, deps, draft.ID, nil, confirmYes); !errors.Is(err, store.ErrPublishPending) {
+				t.Fatalf("lost response: %v", err)
+			}
+			pending, token, err := db.ClaimDraft(draft.ID)
+			if err != nil || pending.PublishIntent == nil {
+				t.Fatalf("claim pending draft: %#v, %v", pending.PublishIntent, err)
+			}
+			id := pending.PublishIntent.ID
+			switch flag {
+			case "rejected 422":
+				err = db.MarkPublishRejected422(draft.ID, token, id)
+			case "rejected without review":
+				err = db.MarkPublishRejectedWithoutReview(draft.ID, token, id)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := db.ReleaseDraft(draft.ID, token); err != nil {
+				t.Fatal(err)
+			}
+			ts.mu.Lock()
+			ts.currentLogin = "another-account"
+			ts.mu.Unlock()
+			if result, err := Reconcile(ctx, deps, draft.ID, id); !errors.Is(err, store.ErrPublishPending) || result.ReviewID != 0 ||
+				!strings.Contains(err.Error(), "original publishing account") {
+				t.Fatalf("foreign marker: %#v, %v", result, err)
+			}
+			ts.mu.Lock()
+			ts.currentLogin = ""
+			ts.mu.Unlock()
+			if result, err := Reconcile(ctx, deps, draft.ID, id); err != nil || result.ReviewID != 123 || !result.Reconciled {
+				t.Fatalf("original account did not recover receipt: %#v, %v", result, err)
+			}
+			if _, posts := ts.counts(); posts != 1 {
+				t.Fatalf("review POSTs: %d", posts)
+			}
+		})
+	}
+}
+
+func TestPostLostResponseAcceptsSameDropSet(t *testing.T) {
+	ctx := context.Background()
+	ts := newPostTestServer(t, strings.Repeat("a", 40), "open")
+	ts.loseReviewResponse = true
+	db := openPostTestDB(t)
+	first, second := postTestFinding(), postTestFinding()
+	first.ID, second.ID = "first-drop", "second-drop"
+	draft := savePostTestDraft(t, db, []finding.Finding{postTestFinding(), first, second})
+	deps := postDeps(db, ts)
+	drops := []string{first.ID, second.ID}
+	if _, err := Post(ctx, deps, draft.ID, drops, confirmYes); !errors.Is(err, store.ErrPublishPending) {
+		t.Fatalf("lost response: %v", err)
+	}
+	if _, err := Post(ctx, deps, draft.ID, []string{first.ID, first.ID}, confirmYes); !errors.Is(err, store.ErrPublishPending) ||
+		!strings.Contains(err.Error(), "cannot change exclusions") {
+		t.Fatalf("different drop set: %v", err)
+	}
+	result, err := Post(ctx, deps, draft.ID, []string{second.ID, first.ID, second.ID}, func(store.Draft, string) bool {
+		t.Error("reconciliation unexpectedly requested confirmation for a new review")
+		return false
+	})
+	if err != nil || result.ReviewID != 123 || !result.Reconciled {
+		t.Fatalf("same drop set should recover the original review: %#v, %v", result, err)
+	}
+	loaded, err := db.LoadDraft(draft.ID)
+	if err != nil || loaded.Posted == nil || !slices.Equal(loaded.Posted.Dropped, drops) || loaded.PublishIntent != nil {
+		t.Fatalf("recovered receipt should preserve the original exclusions: %#v, %v", loaded, err)
+	}
+	if _, posts := ts.counts(); posts != 1 {
+		t.Fatalf("got %d review submissions, want 1", posts)
+	}
+}
+
+func TestPostPendingDraftBlocksReplacementForSameHead(t *testing.T) {
+	ts := newPostTestServer(t, strings.Repeat("a", 40), "open")
+	ts.loseReviewResponse = true
+	db := openPostTestDB(t)
+	original := savePostTestDraft(t, db, nil)
+	deps := postDeps(db, ts)
+	if _, err := Post(context.Background(), deps, original.ID, nil, confirmYes); !errors.Is(err, store.ErrPublishPending) {
+		t.Fatalf("lost response: %v", err)
+	}
+	replacement := savePostTestDraft(t, db, nil)
+	loaded, err := db.LoadDraft(original.ID)
+	if err != nil || loaded.Status != store.DraftOpen {
+		t.Errorf("the known pending draft should not be superseded: %q, %v", loaded.Status, err)
+	}
+	if _, err := Post(context.Background(), deps, replacement.ID, nil, confirmYes); !errors.Is(err, store.ErrPublishPending) || !strings.Contains(err.Error(), original.ID) {
+		t.Errorf("replacement did not direct recovery to original draft: %v", err)
+	}
+	if _, posts := ts.counts(); posts != 1 {
+		t.Errorf("expected one submission, got %d", posts)
+	}
+	if err := db.MarkPRDraftsStale(original.Owner, original.Repo, original.Number); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err = db.LoadDraft(original.ID)
+	if err != nil || loaded.Status != store.DraftOpen {
+		t.Errorf("closing the PR should not hide its pending review: %q, %v", loaded.Status, err)
+	}
+}
+
+func TestPostReconciliationPreservesSentVerdict(t *testing.T) {
+	ctx := context.Background()
+	ts := newPostTestServer(t, strings.Repeat("a", 40), "open")
+	ts.loseReviewResponse = true
+	db := openPostTestDB(t)
+	draft := savePostTestDraft(t, db, nil)
+	prior := postTestFinding()
+	prior.Severity = finding.SeverityHigh
+	if err := db.UpsertPRFindings([]store.PRFinding{{Repo: "o/r", Number: 7, Finding: prior, Status: store.PRFindingOpen}}); err != nil {
+		t.Fatal(err)
+	}
+	deps := postDeps(db, ts)
+	if _, err := Post(ctx, deps, draft.ID, nil, confirmYes); !errors.Is(err, store.ErrPublishPending) {
+		t.Fatalf("lost response: %v", err)
+	}
+	var sent struct{ Body string }
+	if err := json.Unmarshal(ts.requestPayload(), &sent); err != nil || !strings.Contains(sent.Body, "\nReview: changes-requested\n") {
+		t.Fatalf("review did not carry the expected verdict: %q, %v", sent.Body, err)
+	}
+	if err := db.SetPRFindingStatus("o/r", 7, prior.ID, store.PRFindingResolved, draft.HeadSHA); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Post(ctx, deps, draft.ID, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := db.LoadDraft(draft.ID)
+	if err != nil || loaded.Posted == nil || loaded.Posted.Verdict != "changes-requested" {
+		t.Fatalf("receipt lost the published verdict: %#v, %v", loaded.Posted, err)
+	}
+}
+
+func TestPostDefinitiveRejectionAllowsFreshSubmission(t *testing.T) {
+	for _, status := range []int{http.StatusMovedPermanently, http.StatusForbidden, http.StatusGone, http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			ts := newPostTestServer(t, strings.Repeat("a", 40), "open")
+			ts.rejectReviewStatus = status
+			db := openPostTestDB(t)
+			draft := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
+			deps := postDeps(db, ts)
+			initial, err := Post(context.Background(), deps, draft.ID, nil, confirmYes)
+			if status == http.StatusUnprocessableEntity {
+				if !errors.Is(err, ErrRefused) || initial.ReviewID != 0 || !strings.Contains(err.Error(), "no review was sent") {
+					t.Fatalf("422 cleanup should report rejection without posting: %#v, %v", initial, err)
+				}
+			} else if err == nil || errors.Is(err, store.ErrPublishPending) {
+				t.Fatalf("definitive rejection should not be ambiguous: %v", err)
+			}
+			ts.mu.Lock()
+			lookups := ts.reviewLookups
+			ts.mu.Unlock()
+			if status == http.StatusUnprocessableEntity && lookups != 2 {
+				t.Fatalf("422 should check both pages for a leftover review, got %d requests", lookups)
+			}
+			loaded, err := db.LoadDraft(draft.ID)
+			if err != nil || loaded.PublishIntent != nil || loaded.Posted != nil || loaded.Status != store.DraftOpen {
+				t.Fatalf("rejected draft: %#v, %v", loaded, err)
+			}
+			ts.mu.Lock()
+			ts.rejectReviewStatus = 0
+			ts.mu.Unlock()
+			result, err := Post(context.Background(), deps, draft.ID, nil, confirmYes)
+			if err != nil || result.ReviewID != 123 {
+				t.Fatalf("fresh submission result %#v, %v", result, err)
+			}
+			if _, posts := ts.counts(); posts != 2 {
+				t.Fatalf("posts %d", posts)
+			}
+		})
+	}
+}
+
+func TestPostRateLimitKeepsIntentForMarkerRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		abuse  bool
+	}{{"429", http.StatusTooManyRequests, false}, {"403 with retry header", http.StatusForbidden, false}, {"403 abuse detection", http.StatusForbidden, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			ts := newPostTestServer(t, strings.Repeat("a", 40), "open")
+			ts.rejectReviewStatus, ts.rateLimitReview, ts.abuseLimitReview = tc.status, true, tc.abuse
+			ts.overlapReviewPages = true
+			db := openPostTestDB(t)
+			draft := savePostTestDraft(t, db, nil)
+			deps := postDeps(db, ts)
+			if _, err := Post(ctx, deps, draft.ID, nil, confirmYes); !errors.Is(err, store.ErrPublishPending) {
+				t.Fatalf("rate limit should leave intent pending: %v", err)
+			}
+			ts.mu.Lock()
+			ts.currentLogin = "another-account"
+			ts.mu.Unlock()
+			if result, err := Post(ctx, deps, draft.ID, nil, confirmYes); !errors.Is(err, store.ErrPublishPending) ||
+				result.ReviewID != 0 || !strings.Contains(err.Error(), "original publishing account") {
+				t.Fatalf("account switch should not clear or adopt the receipt: %#v, %v", result, err)
+			}
+			ts.mu.Lock()
+			ts.currentLogin = ""
+			ts.mu.Unlock()
+			if result, err := Post(ctx, deps, draft.ID, nil, confirmYes); err != nil || result.ReviewID != 123 || !result.Reconciled {
+				t.Fatalf("own receipt should win over foreign marker copies on overlapping pages: %#v, %v", result, err)
+			}
+			if _, posts := ts.counts(); posts != 1 {
+				t.Fatalf("review POSTs: %d", posts)
+			}
+		})
+	}
+}
+
+func TestPostIdentityRateLimitClearsUnsentIntent(t *testing.T) {
+	ctx := context.Background()
+	ts := newPostTestServer(t, strings.Repeat("a", 40), "open")
+	ts.rateLimitIdentity = true
+	db := openPostTestDB(t)
+	draft := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
+	deps := postDeps(db, ts)
+	deps.GitHub.User = "Margo"
+	drops := []string{draft.Findings[0].ID}
+	result, err := Post(ctx, deps, draft.ID, drops, confirmYes)
+	var notSent *gh.ReviewNotSentError
+	if errors.Is(err, store.ErrPublishPending) || !errors.As(err, &notSent) || result.ReviewAttempted {
+		t.Fatalf("preflight rate limit should be known unsent: %#v, %v", result, err)
+	}
+	loaded, err := db.LoadDraft(draft.ID)
+	if err != nil || loaded.PublishIntent != nil || !slices.Equal(loaded.RetryDrops, drops) {
+		t.Fatalf("unsent intent not cleared or drops lost: %#v, %v", loaded, err)
+	}
+	if _, posts := ts.counts(); posts != 0 {
+		t.Fatalf("post reached GitHub during preflight: %d", posts)
+	}
+	ts.mu.Lock()
+	ts.rateLimitIdentity = false
+	ts.mu.Unlock()
+	result, err = Post(ctx, deps, draft.ID, nil, confirmYes)
+	if err != nil || result.ReviewID != 123 || result.Reconciled {
+		t.Fatalf("fresh retry after preflight rate limit: %#v, %v", result, err)
+	}
+	if _, posts := ts.counts(); posts != 1 {
+		t.Fatalf("review POSTs: %d", posts)
+	}
+}
+
+func TestReconcileRateLimitRequiresCompleteMarkerSearchBeforeClearing(t *testing.T) {
+	original := markPublishRateLimited
+	t.Cleanup(func() { markPublishRateLimited = original })
+	attempts := 0
+	markPublishRateLimited = func(db *store.DB, id, token, publishID string) error {
+		attempts++
+		if attempts == 1 {
+			return errors.New("injected rate-limit write failure")
+		}
+		return original(db, id, token, publishID)
+	}
+	ctx := context.Background()
+	ts := newPostTestServer(t, strings.Repeat("a", 40), "open")
+	ts.rejectReviewStatus, ts.rateLimitReview = http.StatusTooManyRequests, true
+	ts.hideSubmittedReview = true
+	ts.reviewListError = true
+	db := openPostTestDB(t)
+	draft := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
+	deps := postDeps(db, ts)
+	drops := []string{draft.Findings[0].ID}
+	if _, err := Post(ctx, deps, draft.ID, drops, confirmYes); !errors.Is(err, store.ErrPublishPending) {
+		t.Fatalf("rate-limited post: %v", err)
+	}
+	loaded, err := db.LoadDraft(draft.ID)
+	if err != nil || loaded.PublishIntent == nil || !loaded.PublishIntent.RateLimited {
+		t.Fatalf("rate limit not persisted: %#v, %v", loaded.PublishIntent, err)
+	}
+	if attempts != 2 {
+		t.Fatalf("rate-limit write attempts = %d, want 2", attempts)
+	}
+	intentID := loaded.PublishIntent.ID
+	if _, err := Reconcile(ctx, deps, draft.ID, intentID); !errors.Is(err, store.ErrPublishPending) {
+		t.Fatalf("failed listing must keep intent: %v", err)
+	}
+	ts.mu.Lock()
+	ts.reviewListError = false
+	ts.pendingReview = ts.payload
+	ts.pendingWithoutHead = true
+	ts.mu.Unlock()
+	if _, err := Reconcile(ctx, deps, draft.ID, intentID); !errors.Is(err, store.ErrPublishPending) {
+		t.Fatalf("pending marker without a commit must keep intent: %v", err)
+	}
+	ts.mu.Lock()
+	if len(ts.pendingReview) == 0 {
+		t.Error("rate-limited recovery deleted the pending review")
+	}
+	ts.pendingReview = nil
+	ts.mu.Unlock()
+	result, err := Reconcile(ctx, deps, draft.ID, intentID)
+	if err != nil || result.ReviewID != 0 || result.Reconciled || len(result.Warnings) != 1 ||
+		!strings.Contains(result.Warnings[0], "no matching review found after rate limiting") {
+		t.Fatalf("completed no-match reconciliation: %#v, %v", result, err)
+	}
+	loaded, err = db.LoadDraft(draft.ID)
+	if err != nil || loaded.PublishIntent != nil || !slices.Equal(loaded.RetryDrops, drops) {
+		t.Fatalf("cleanup did not preserve drops: intent=%#v drops=%v err=%v", loaded.PublishIntent, loaded.RetryDrops, err)
+	}
+	if _, posts := ts.counts(); posts != 1 {
+		t.Fatalf("review POSTs: %d", posts)
+	}
+}
+
+type postTestTransport func(*http.Request) (*http.Response, error)
+
+func (t postTestTransport) RoundTrip(req *http.Request) (*http.Response, error) { return t(req) }
+
+func TestPostIncompleteRejectionPreservesStatus(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		large  bool
+	}{{http.StatusMovedPermanently, false}, {http.StatusForbidden, true}} {
+		t.Run(http.StatusText(tc.status), func(t *testing.T) {
+			ts := newPostTestServer(t, strings.Repeat("a", 40), "open")
+			ts.rejectReviewStatus = tc.status
+			ts.truncateReviewBody, ts.oversizeReviewBody = !tc.large, tc.large
+			db := openPostTestDB(t)
+			draft := savePostTestDraft(t, db, nil)
+			deps := postDeps(db, ts)
+			deps.GitHub.HTTP.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+			_, err := Post(context.Background(), deps, draft.ID, nil, confirmYes)
+			var apiErr *gh.APIError
+			if !errors.As(err, &apiErr) || apiErr.Status != tc.status || errors.Is(err, store.ErrPublishPending) {
+				t.Fatalf("expected definitive HTTP %d rejection: %v", tc.status, err)
+			}
+			if err := db.DiscardDraft(draft.ID); err != nil {
+				t.Fatalf("rejected draft should be discardable: %v", err)
+			}
+		})
+	}
+}
+
+func TestReconcileRetriesFailedDefinitiveRejectionCleanup(t *testing.T) {
+	ctx := context.Background()
+	ts := newPostTestServer(t, strings.Repeat("a", 40), "open")
+	ts.rejectReviewStatus = http.StatusForbidden
+	db := openPostTestDB(t)
+	draft := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
+	drops := []string{draft.Findings[0].ID}
+	cache, err := store.CacheDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := sql.Open("sqlite", filepath.Join(cache, "state", "margo.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if _, err := raw.Exec(`CREATE TRIGGER fail_cancel BEFORE UPDATE OF data ON drafts
+		WHEN json_extract(OLD.data, '$.publish_intent.id') IS NOT NULL AND json_extract(NEW.data, '$.publish_intent.id') IS NULL
+		BEGIN SELECT RAISE(ABORT, 'injected cancel failure'); END;`); err != nil {
+		t.Fatal(err)
+	}
+	deps := postDeps(db, ts)
+	if _, err := Post(ctx, deps, draft.ID, drops, confirmYes); !errors.Is(err, store.ErrPublishPending) || !strings.Contains(err.Error(), "injected cancel failure") {
+		t.Fatalf("failed cleanup: %v", err)
+	}
+	pending, err := db.LoadDraft(draft.ID)
+	if err != nil || pending.PublishIntent == nil || !pending.PublishIntent.RejectedWithoutReview {
+		t.Fatalf("rejection not saved before cancellation: %#v, %v", pending.PublishIntent, err)
+	}
+	if _, err := raw.Exec(`DROP TRIGGER fail_cancel`); err != nil {
+		t.Fatal(err)
+	}
+	result, err := Reconcile(ctx, deps, draft.ID, pending.PublishIntent.ID)
+	if err != nil || result.ReviewID != 0 || len(result.Warnings) != 1 {
+		t.Fatalf("recovery should clear the intent without posting: %#v, %v", result, err)
+	}
+	loaded, err := db.LoadDraft(draft.ID)
+	if err != nil || loaded.PublishIntent != nil || loaded.Posted != nil {
+		t.Fatalf("rejected draft should have neither intent nor receipt: %#v, %v", loaded, err)
+	}
+	if !slices.Equal(loaded.RetryDrops, drops) {
+		t.Fatalf("cleanup lost the exclusions: got %v, want %v", loaded.RetryDrops, drops)
+	}
+	if !strings.Contains(result.Warnings[0], "with the saved exclusions") {
+		t.Fatalf("cleanup did not explain that exclusions were saved: %q", result.Warnings[0])
+	}
+	if _, posts := ts.counts(); posts != 1 {
+		t.Fatalf("got %d review submissions, want 1", posts)
+	}
+	ts.mu.Lock()
+	ts.rejectReviewStatus = 0
+	ts.mu.Unlock()
+	if _, err := Post(ctx, deps, draft.ID, nil, confirmYes); err != nil {
+		t.Fatalf("fresh confirmed publish: %v", err)
+	}
+	loaded, err = db.LoadDraft(draft.ID)
+	if err != nil || loaded.Posted == nil || !slices.Equal(loaded.Posted.Dropped, drops) {
+		t.Fatalf("fresh publish did not use saved exclusions: %#v, %v", loaded.Posted, err)
+	}
+}
+
+func TestPost422KeepsIntentForReviewOnDifferentHead(t *testing.T) {
+	for _, state := range []string{"pending", "submitted"} {
+		t.Run(state, func(t *testing.T) {
+			ctx := context.Background()
+			ts := newPostTestServer(t, strings.Repeat("a", 40), "open")
+			ts.rejectReviewStatus = http.StatusUnprocessableEntity
+			ts.leavePendingReview = true
+			ts.listedReviewCommit = strings.Repeat("b", 40)
+			db := openPostTestDB(t)
+			draft := savePostTestDraft(t, db, nil)
+			deps := postDeps(db, ts)
+			if _, err := Post(ctx, deps, draft.ID, nil, confirmYes); !errors.Is(err, store.ErrPublishPending) || !strings.Contains(err.Error(), "missing or different commit") {
+				t.Fatalf("wrong-head pending review should keep the intent: %v", err)
+			}
+			pending, err := db.LoadDraft(draft.ID)
+			if err != nil || pending.PublishIntent == nil {
+				t.Fatalf("lost the intent: %#v, %v", pending.PublishIntent, err)
+			}
+			ts.mu.Lock()
+			wrongReview := "GitHub review 125"
+			if state == "submitted" {
+				ts.payload, ts.pendingReview = ts.pendingReview, nil
+				ts.omitPendingListItem = true
+				wrongReview = "GitHub review 123"
+			}
+			ts.mu.Unlock()
+			if _, err := Reconcile(ctx, deps, draft.ID, pending.PublishIntent.ID); !errors.Is(err, store.ErrPublishPending) ||
+				!strings.Contains(err.Error(), wrongReview) || !strings.Contains(err.Error(), "missing or different commit") {
+				t.Fatalf("wrong-head %s review should keep the intent: %v", state, err)
+			}
+			loaded, err := db.LoadDraft(draft.ID)
+			if err != nil || loaded.PublishIntent == nil || loaded.Posted != nil {
+				t.Fatalf("conflicting review was adopted or the intent cleared: %#v, %v", loaded, err)
+			}
+			ts.mu.Lock()
+			leftover := len(ts.pendingReview) > 0
+			ts.mu.Unlock()
+			if _, posts := ts.counts(); posts != 1 || (state == "pending" && !leftover) {
+				t.Fatalf("unexpected remote mutation: posts=%d pending=%v", posts, leftover)
+			}
+		})
+	}
+}
+
+func TestPostDialFailureClearsUnsentIntent(t *testing.T) {
+	ts := newPostTestServer(t, strings.Repeat("a", 40), "open")
+	db := openPostTestDB(t)
+	draft := savePostTestDraft(t, db, nil)
+	deps := postDeps(db, ts)
+	transport := ts.server.Client().Transport
+	deps.GitHub.HTTP = &http.Client{Transport: postTestTransport(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodPost {
+			return nil, &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("test connection refused")}
+		}
+		return transport.RoundTrip(req)
+	})}
+	result, err := Post(context.Background(), deps, draft.ID, nil, confirmYes)
+	var notSent *gh.ReviewNotSentError
+	if !errors.As(err, &notSent) || errors.Is(err, store.ErrPublishPending) || result.ReviewAttempted {
+		t.Fatalf("dial failure: %#v, %v", result, err)
+	}
+	if err := db.DiscardDraft(draft.ID); err != nil {
+		t.Fatalf("unsent draft should be discardable: %v", err)
+	}
+}
+
+func TestPostTruncatedSuccessStaysPending(t *testing.T) {
+	ts := newPostTestServer(t, strings.Repeat("a", 40), "open")
+	ts.truncateReviewBody = true
+	db := openPostTestDB(t)
+	draft := savePostTestDraft(t, db, nil)
+	deps := postDeps(db, ts)
+	if _, err := Post(context.Background(), deps, draft.ID, nil, confirmYes); !errors.Is(err, store.ErrPublishPending) {
+		t.Fatalf("truncated success should require reconciliation: %v", err)
+	}
+	if result, err := Post(context.Background(), deps, draft.ID, nil, confirmYes); err != nil || result.ReviewID != 123 {
+		t.Fatalf("reconciliation: %#v, %v", result, err)
+	}
+	if _, posts := ts.counts(); posts != 1 {
+		t.Fatalf("got %d review requests, want 1", posts)
+	}
+}
+
+func TestPost422WithLeftoverPendingReview(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		listError       bool
+		deleteError     bool
+		deletedByHand   bool
+		submittedByHand bool
+		reconcileOnly   bool
+		overrideDrops   bool
+		pendingNoHead   bool
+		truncated       bool
+		overlapPages    bool
+	}{
+		{name: "deleted before retry"},
+		{name: "truncated 422 response", truncated: true},
+		{name: "null pending commit", pendingNoHead: true},
+		{name: "same pending review on both pages", overlapPages: true},
+		{name: "null pending commit with failed deletion", pendingNoHead: true, deleteError: true},
+		{name: "listing failed", listError: true},
+		{name: "deletion failed", deleteError: true},
+		{name: "deleted by hand", deleteError: true, deletedByHand: true},
+		{name: "submitted by hand", listError: true, submittedByHand: true},
+		{name: "reconcile-only cleanup", deleteError: true, reconcileOnly: true},
+		{name: "fresh publish overrides saved drops", overrideDrops: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ts := newPostTestServer(t, strings.Repeat("a", 40), "open")
+			ts.rejectReviewStatus = http.StatusUnprocessableEntity
+			ts.truncateReviewBody = tc.truncated
+			ts.leavePendingReview = true
+			ts.pendingWithoutHead = tc.pendingNoHead
+			ts.overlapReviewPages = tc.overlapPages
+			ts.reviewListError = tc.listError
+			ts.reviewDeleteError = tc.deleteError
+			db := openPostTestDB(t)
+			draft := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
+			deps := postDeps(db, ts)
+			wantPending := tc.listError || tc.deleteError
+			var drops []string
+			if !tc.submittedByHand {
+				drops = []string{draft.Findings[0].ID}
+			}
+			initial, err := Post(context.Background(), deps, draft.ID, drops, confirmYes)
+			if wantPending && (!errors.Is(err, store.ErrPublishPending) || !strings.Contains(err.Error(), "422") || !strings.Contains(err.Error(), " --reconcile ")) {
+				t.Fatalf("422 result: %v", err)
+			}
+			if !wantPending && (!errors.Is(err, ErrRefused) || initial.ReviewID != 0 || !strings.Contains(err.Error(), "no review was sent")) {
+				t.Fatalf("422 cleanup result: %#v, %v", initial, err)
+			}
+			loaded, err := db.LoadDraft(draft.ID)
+			if err != nil || (loaded.PublishIntent != nil) != wantPending || loaded.Posted != nil {
+				t.Fatalf("draft after rejection: %#v, %v", loaded, err)
+			}
+			if wantPending && !loaded.PublishIntent.Rejected422 {
+				t.Fatal("pending intent did not retain the 422 rejection")
+			}
+			ts.mu.Lock()
+			leftover := len(ts.pendingReview) != 0
+			ts.rejectReviewStatus = 0
+			ts.truncateReviewBody = false
+			ts.reviewListError = false
+			ts.reviewDeleteError = false
+			if tc.submittedByHand {
+				ts.payload = ts.pendingReview
+			}
+			if tc.deletedByHand || tc.submittedByHand {
+				ts.pendingReview = nil
+			}
+			ts.mu.Unlock()
+			if leftover != wantPending {
+				t.Errorf("leftover pending review = %v, want %v", leftover, wantPending)
+			}
+			var result PostResult
+			var override []string
+			if tc.overrideDrops {
+				override = []string{}
+			}
+			if tc.reconcileOnly {
+				result, err = Reconcile(context.Background(), deps, draft.ID, loaded.PublishIntent.ID)
+			} else {
+				result, err = Post(context.Background(), deps, draft.ID, override, confirmYes)
+			}
+			_, posts := ts.counts()
+			if wantPending {
+				if tc.submittedByHand {
+					if err != nil || result.ReviewID != 123 || posts != 1 {
+						t.Fatalf("retry should reconcile a submitted review: %#v, %d posts, %v", result, posts, err)
+					}
+				} else {
+					if err != nil || result.ReviewID != 0 || posts != 1 || len(result.Warnings) != 1 {
+						t.Errorf("cleanup should succeed without posting: %#v, %d posts, %v", result, posts, err)
+					} else if !strings.Contains(result.Warnings[0], "margo post "+draft.ID+" to preview and confirm") || strings.Contains(result.Warnings[0], "--yes") {
+						t.Errorf("retry hint should ask for confirmation: %q", result.Warnings[0])
+					}
+				}
+				loaded, err = db.LoadDraft(draft.ID)
+				if err != nil || loaded.PublishIntent != nil || (loaded.Posted != nil) != tc.submittedByHand {
+					t.Errorf("intent not resolved after retry: %#v, %v", loaded.PublishIntent, err)
+				}
+				ts.mu.Lock()
+				leftover = len(ts.pendingReview) != 0
+				ts.mu.Unlock()
+				if leftover {
+					t.Error("retry left the pending GitHub review behind")
+				}
+				if !tc.submittedByHand {
+					if !slices.Equal(loaded.RetryDrops, drops) {
+						t.Fatalf("cleanup lost the original drops: %v", loaded.RetryDrops)
+					}
+					result, err := Post(context.Background(), deps, draft.ID, nil, confirmYes)
+					if err != nil || result.ReviewID != 123 {
+						t.Fatalf("fresh submission after retry cleanup: %#v, %v", result, err)
+					}
+					loaded, err := db.LoadDraft(draft.ID)
+					if err != nil || loaded.Posted == nil || !slices.Equal(loaded.Posted.Dropped, drops) {
+						t.Fatalf("fresh submission lost the original drops: %#v, %v", loaded.Posted, err)
+					}
+				}
+			} else if err != nil || result.ReviewID != 123 || posts != 2 {
+				t.Fatalf("fresh submission after cleanup: %#v, %d posts, %v", result, posts, err)
+			} else {
+				loaded, err := db.LoadDraft(draft.ID)
+				if tc.overrideDrops {
+					drops = override
+				}
+				if err != nil || loaded.Posted == nil || !slices.Equal(loaded.Posted.Dropped, drops) {
+					t.Fatalf("fresh submission lost the original drops: %#v, %v", loaded.Posted, err)
+				}
+			}
+		})
+	}
+}
+
+func TestPostIdentityRejectionBeforeSubmissionClearsIntent(t *testing.T) {
+	ts := newPostTestServer(t, strings.Repeat("a", 40), "open")
+	db := openPostTestDB(t)
+	draft := savePostTestDraft(t, db, nil)
+	deps := postDeps(db, ts)
+	deps.GitHub.User = "wrong-account"
+	_, err := Post(context.Background(), deps, draft.ID, nil, confirmYes)
+	if err == nil || errors.Is(err, store.ErrPublishPending) || !strings.Contains(err.Error(), "refusing to write as the wrong account") {
+		t.Fatalf("preflight error: %v", err)
+	}
+	if _, posts := ts.counts(); posts != 0 {
+		t.Fatalf("preflight must not send the review: %d", posts)
+	}
+	loaded, err := db.LoadDraft(draft.ID)
+	if err != nil || loaded.PublishIntent != nil {
+		t.Fatalf("intent persisted after preflight rejection: %#v, %v", loaded.PublishIntent, err)
+	}
+	if err := db.DiscardDraft(draft.ID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPostReconcilesWithGitHubAppInstallationAuth(t *testing.T) {
+	ts := newPostTestServer(t, strings.Repeat("a", 40), "open")
+	ts.installationAuth = true
+	ts.loseReviewResponse = true
+	db := openPostTestDB(t)
+	draft := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
+	deps := postDeps(db, ts)
+	if _, err := Post(context.Background(), deps, draft.ID, nil, confirmYes); !errors.Is(err, store.ErrPublishPending) {
+		t.Fatalf("lost response: %v", err)
+	}
+	if result, err := Post(context.Background(), deps, draft.ID, nil, nil); err != nil || result.ReviewID != 123 {
+		t.Fatalf("installation reconciliation result %#v, %v", result, err)
+	}
+	if _, posts := ts.counts(); posts != 1 {
+		t.Fatalf("posts %d", posts)
+	}
+}
+
+func TestPostRecoveryOrdersFindingUpdatesByGitHubSubmissionTime(t *testing.T) {
+	ts := newPostTestServer(t, strings.Repeat("a", 40), "open")
+	ts.submittedAt = time.Unix(1_700_000_000, 0)
+	db := openPostTestDB(t)
+	f := postTestFinding()
+	older := savePostTestDraft(t, db, []finding.Finding{f})
+	deps := postDeps(db, ts)
+	if _, err := Post(context.Background(), deps, older.ID, nil, confirmYes); err != nil {
+		t.Fatal(err)
+	}
+	ts.mu.Lock()
+	ts.submittedAt = ts.submittedAt.Add(time.Minute)
+	ts.loseReviewResponse = true
+	ts.mu.Unlock()
+	newer := savePostTestDraft(t, db, nil)
+	newer.Rechecks = []finding.Recheck{{ID: f.ID, Status: finding.RecheckResolved}}
+	if err := db.SaveDraft(&newer); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Post(context.Background(), deps, newer.ID, nil, confirmYes); !errors.Is(err, store.ErrPublishPending) {
+		t.Fatalf("lost response: %v", err)
+	}
+	if _, err := Post(context.Background(), deps, newer.ID, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := db.PRFindings("o/r", 7)
+	if err != nil || len(rows) != 1 || rows[0].Status != store.PRFindingResolved {
+		t.Fatalf("newer GitHub review failed to update status: %#v, %v", rows, err)
+	}
+}
+
+func TestPostReconcilesAfterLedgerFailureLeaseExpiryAndRestart(t *testing.T) {
+	ts := newPostTestServer(t, strings.Repeat("a", 40), "open")
+	db := openPostTestDB(t)
+	draft := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
+	cache, err := store.CacheDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := sql.Open("sqlite", filepath.Join(cache, "state", "margo.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if _, err := raw.Exec(`CREATE TRIGGER fail_ledger BEFORE INSERT ON pr_findings BEGIN SELECT RAISE(ABORT, 'injected ledger failure'); END;`); err != nil {
+		t.Fatal(err)
+	}
+	withMarkPostedHooks(t, (*store.DB).FinishPublish)
+	if _, err := Post(context.Background(), postDeps(db, ts), draft.ID, nil, confirmYes); !errors.Is(err, store.ErrPublishPending) || !strings.Contains(err.Error(), "injected ledger failure") {
+		t.Fatalf("failed ledger write: %v", err)
+	}
+	pending, err := db.LoadDraft(draft.ID)
+	if err != nil || pending.Posted != nil || pending.PublishIntent == nil {
+		t.Fatalf("receipt committed without ledger: %#v, %v", pending, err)
+	}
+	if _, _, err := db.ClaimDraft(draft.ID); err != nil {
+		t.Fatalf("claim before simulating an interrupted process: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`DROP TRIGGER fail_ledger`); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := store.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if _, err := Post(context.Background(), postDeps(reopened, ts), draft.ID, nil, nil); !errors.Is(err, ErrRefused) {
+		t.Fatalf("an interrupted process's lease should still be busy: %v", err)
+	}
+	if _, err := raw.Exec(`UPDATE drafts SET posting_at = ? WHERE id = ?`, time.Now().Add(-6*time.Minute).UnixMilli(), draft.ID); err != nil {
+		t.Fatal(err)
+	}
+	result, err := Post(context.Background(), postDeps(reopened, ts), draft.ID, nil, nil)
+	if err != nil || result.ReviewID != 123 {
+		t.Fatalf("recovery result %#v, %v", result, err)
+	}
+	rows, err := reopened.PRFindings("o/r", 7)
+	if err != nil || len(rows) != 1 || rows[0].CommentID != 501 || rows[0].PostedDraftID != draft.ID {
+		t.Fatalf("backfilled ledger: %#v, %v", rows, err)
+	}
+	if _, posts := ts.counts(); posts != 1 {
 		t.Fatalf("posts %d", posts)
 	}
 }

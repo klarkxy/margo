@@ -65,8 +65,8 @@ func (m *Model) OpenNotification(ctx context.Context, event Event) {
 		case draftID != "":
 			var draft store.Draft
 			draft, result.preview, err = m.client.DraftPreview(ctx, draftID, nil)
-			if err == nil && draft.Posted == nil {
-				if dropped := m.DropList(draftID); len(dropped) > 0 {
+			if err == nil && draft.PublishIntent == nil && draft.Posted == nil {
+				if dropped := m.DropList(draftID); dropped != nil && (len(dropped) > 0 || len(draft.RetryDrops) > 0) {
 					draft, result.preview, err = m.client.DraftPreview(ctx, draftID, dropped)
 				}
 			}
@@ -141,10 +141,12 @@ func (m *Model) notificationObject(c *ui.Context, target *notificationDetail) {
 			}
 			if len(draft.Findings) > 0 {
 				var dropped []string
-				if draft.Posted != nil {
+				if draft.PublishIntent != nil {
+					dropped = draft.PublishIntent.Dropped
+				} else if draft.Posted != nil {
 					dropped = draft.Posted.Dropped
 				} else {
-					dropped = m.DropList(draft.ID)
+					dropped = m.draftDropList(*draft)
 				}
 				dohnaSectionHeader(c, fmt.Sprintf("#%d", draft.Number), m.Text("findings"), false)
 				for _, f := range draft.Findings {

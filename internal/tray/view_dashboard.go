@@ -67,8 +67,9 @@ func (m *Model) navBar(c *ui.Context, jobs []store.Job, drafts []store.Draft) {
 	cfgSnap, _ := m.ConfigAndMetrics()
 
 	wbBadge := 0
+	publishing := m.publishingDraftIDs(jobs, drafts)
 	for _, d := range drafts {
-		if d.Status == store.DraftOpen {
+		if actionableDraft(d, publishing) {
 			wbBadge++
 		}
 	}

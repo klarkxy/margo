@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -19,26 +20,55 @@ import (
 )
 
 type postTestServer struct {
-	server             *httptest.Server
-	mu                 sync.Mutex
-	gets               int
-	posts              int
-	payload            []byte
-	replyBody          string
-	replyPosts         int
-	reviewComments     int
-	failReviewComments bool
-	failReplies        bool
-	repoLabels         []string
-	issueLabels        []string
-	repoLabelRequests  int
-	issueLabelRequests int
-	removedLabels      []string
-	addedLabels        []string
-	failRepoLabels     bool
-	failIssueLabels    bool
-	failRemoveLabels   bool
-	failAddLabels      bool
+	server              *httptest.Server
+	mu                  sync.Mutex
+	gets                int
+	posts               int
+	payload             []byte
+	loseReviewResponse  bool
+	rejectReviewStatus  int
+	rateLimitReview     bool
+	abuseLimitReview    bool
+	truncateReviewBody  bool
+	oversizeReviewBody  bool
+	leavePendingReview  bool
+	pendingReview       []byte
+	pendingWithoutHead  bool
+	listedReviewCommit  string
+	omitPendingListItem bool
+	reviewListError     bool
+	reviewDeleteError   bool
+	submittedAt         time.Time
+	hideSubmittedReview bool
+	installationAuth    bool
+	currentLogin        string
+	rateLimitIdentity   bool
+	reviewLookups       int
+	overlapReviewPages  bool
+	replyBody           string
+	replyPosts          int
+	replyPath           string
+	loseReplyResponse   bool
+	reviewComments      int
+	failReviewComments  bool
+	emptyReviewComments bool
+	failCommentPage2    bool
+	secondComment       bool
+	replyErrorStatus    int
+	replyListStatus     int
+	threadStatus        int
+	threadError         string
+	repoLabels          []string
+	issueLabels         []string
+	repoLabelRequests   int
+	issueLabelRequests  int
+	removedLabels       []string
+	addedLabels         []string
+	repoLabelsStatus    int
+	failIssueLabels     bool
+	failRemoveLabels    bool
+	labelAddErrorStatus int
+	rateLimitLabelAdd   bool
 }
 
 func newPostTestServer(t *testing.T, headSHA, state string) *postTestServer {
@@ -46,6 +76,23 @@ func newPostTestServer(t *testing.T, headSHA, state string) *postTestServer {
 	ts := &postTestServer{}
 	ts.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/user":
+			if ts.installationAuth {
+				http.Error(w, "Resource not accessible by integration", http.StatusForbidden)
+				return
+			}
+			ts.mu.Lock()
+			login := ts.currentLogin
+			rateLimited := ts.rateLimitIdentity
+			ts.mu.Unlock()
+			if rateLimited {
+				http.Error(w, "identity rate limited", http.StatusTooManyRequests)
+				return
+			}
+			if login == "" {
+				login = "Margo"
+			}
+			_ = json.NewEncoder(w).Encode(map[string]string{"login": login})
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7":
 			ts.mu.Lock()
 			ts.gets++
@@ -69,30 +116,212 @@ func newPostTestServer(t *testing.T, headSHA, state string) *postTestServer {
 			_, _ = payload.ReadFrom(r.Body)
 			ts.mu.Lock()
 			ts.posts++
-			ts.payload = append([]byte(nil), payload.Bytes()...)
+			rejected := ts.rejectReviewStatus
+			rateLimited, abuseLimited := ts.rateLimitReview, ts.abuseLimitReview
+			truncated := ts.truncateReviewBody
+			oversized := ts.oversizeReviewBody
+			if rejected == 0 || rateLimited {
+				ts.payload = append([]byte(nil), payload.Bytes()...)
+			} else if ts.leavePendingReview {
+				ts.pendingReview = append([]byte(nil), payload.Bytes()...)
+			}
+			lost := ts.loseReviewResponse
+			submittedAt := ts.submittedAt
 			ts.mu.Unlock()
+			if abuseLimited {
+				w.Header().Set("X-RateLimit-Remaining", "4999")
+				w.WriteHeader(rejected)
+				fmt.Fprint(w, `{"message":"You have triggered an abuse detection mechanism. Please wait a few minutes before you try again."}`)
+				return
+			}
+			if rateLimited {
+				w.Header().Set("Retry-After", "60")
+			}
+			if oversized {
+				w.WriteHeader(rejected)
+				_, _ = w.Write(bytes.Repeat([]byte("x"), (4<<20)+1))
+				return
+			}
+			if truncated {
+				w.Header().Set("Content-Length", "50")
+				if rejected == http.StatusMovedPermanently {
+					w.Header().Set("Location", "/renamed")
+				}
+				if rejected != 0 {
+					w.WriteHeader(rejected)
+				}
+				_, _ = w.Write([]byte("{"))
+				return
+			}
+			if rejected != 0 {
+				http.Error(w, "review rejected", rejected)
+				return
+			}
+			if lost {
+				panic(http.ErrAbortHandler)
+			}
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"id":123,"html_url":"https://example.test/review/123"}`))
+			if submittedAt.IsZero() {
+				submittedAt = time.Now()
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": 123, "html_url": "https://example.test/review/123", "submitted_at": submittedAt})
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7/reviews":
+			ts.mu.Lock()
+			ts.reviewLookups++
+			payload := append([]byte(nil), ts.payload...)
+			pending := append([]byte(nil), ts.pendingReview...)
+			pendingWithoutHead := ts.pendingWithoutHead
+			listedReviewCommit := ts.listedReviewCommit
+			omitPendingListItem := ts.omitPendingListItem
+			fail := ts.reviewListError
+			hide := ts.hideSubmittedReview
+			overlap := ts.overlapReviewPages
+			rateLimited := ts.rateLimitReview
+			submittedAt := ts.submittedAt
+			ts.mu.Unlock()
+			if fail {
+				http.Error(w, "review listing failed", http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Query().Get("page") != "2" {
+				next := r.URL.Query()
+				next.Set("page", "2")
+				w.Header().Set("Link", "<"+r.URL.Path+"?"+next.Encode()+`>; rel="next"`)
+				if !overlap {
+					_, _ = w.Write([]byte("[]"))
+					return
+				}
+			}
+			var request struct {
+				Body     string `json:"body"`
+				CommitID string `json:"commit_id"`
+			}
+			if len(pending) != 0 {
+				_ = json.Unmarshal(pending, &request)
+				if listedReviewCommit != "" {
+					request.CommitID = listedReviewCommit
+				}
+				var commitID any = request.CommitID
+				if pendingWithoutHead {
+					commitID = nil
+				}
+				otherBody := request.Body
+				if rateLimited {
+					otherBody = "another review"
+				}
+				_ = json.NewEncoder(w).Encode([]map[string]any{
+					{"id": 124, "body": otherBody, "commit_id": commitID, "state": "PENDING", "user": map[string]string{"login": "other"}},
+					{"id": 125, "body": request.Body, "commit_id": commitID, "state": "PENDING", "user": map[string]string{"login": "margo"}},
+				})
+				return
+			}
+			if hide || len(payload) == 0 {
+				_, _ = w.Write([]byte("[]"))
+				return
+			}
+			_ = json.Unmarshal(payload, &request)
+			if listedReviewCommit != "" {
+				request.CommitID = listedReviewCommit
+			}
+			if submittedAt.IsZero() {
+				submittedAt = time.Now()
+			}
+			otherBody := request.Body
+			if rateLimited {
+				otherBody = "another review"
+			}
+			reviews := []map[string]any{
+				{"id": 124, "node_id": "other-review", "body": request.Body, "commit_id": request.CommitID, "state": "COMMENTED", "submitted_at": submittedAt, "user": map[string]string{"login": "other"}},
+				{"id": 123, "node_id": "margo-review", "body": request.Body, "commit_id": request.CommitID, "state": "COMMENTED", "submitted_at": submittedAt, "user": map[string]string{"login": "margo"}, "html_url": "https://example.test/review/123"},
+			}
+			if !omitPendingListItem {
+				reviews = append([]map[string]any{{"id": 122, "body": otherBody, "commit_id": request.CommitID, "state": "PENDING", "user": map[string]string{"login": "margo"}}}, reviews...)
+			}
+			_ = json.NewEncoder(w).Encode(reviews)
+		case r.Method == http.MethodDelete && r.URL.Path == "/repos/o/r/pulls/7/reviews/125":
+			ts.mu.Lock()
+			defer ts.mu.Unlock()
+			if ts.reviewDeleteError {
+				http.Error(w, "review deletion failed", http.StatusInternalServerError)
+				return
+			}
+			ts.pendingReview = nil
+			w.WriteHeader(http.StatusNoContent)
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7/reviews/123/comments":
 			ts.mu.Lock()
 			ts.reviewComments++
 			fail := ts.failReviewComments
+			empty := ts.emptyReviewComments
+			failLaterPage := ts.failCommentPage2
+			second := ts.secondComment
 			ts.mu.Unlock()
 			if fail {
 				http.Error(w, "readback failed", http.StatusInternalServerError)
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`[{"id":501,"body":"<!-- margo {\"id\":\"f1\",\"kind\":\"bug\"} -->\nbody","user":{"login":"margo"}}]`))
+			if empty {
+				_, _ = w.Write([]byte("[]"))
+				return
+			}
+			if failLaterPage {
+				if r.URL.Query().Get("page") == "2" {
+					http.Error(w, "second page readback failed", http.StatusServiceUnavailable)
+					return
+				}
+				w.Header().Set("Link", "<"+r.URL.Path+`?page=2>; rel="next"`)
+			}
+			first := `{"id":501,"body":"<!-- margo {\"id\":\"f1\",\"kind\":\"bug\"} -->\nbody","user":null}`
+			if second {
+				first += `,{"id":502,"body":"<!-- margo {\"id\":\"f2\",\"kind\":\"bug\"} -->\nbody","user":null}`
+			}
+			fmt.Fprint(w, "["+first+"]")
 		case r.Method == http.MethodPost && r.URL.Path == "/graphql":
 			w.Header().Set("Content-Type", "application/json")
+			if ts.threadStatus != 0 {
+				w.WriteHeader(ts.threadStatus)
+				return
+			}
+			if ts.threadError != "" {
+				fmt.Fprint(w, ts.threadError)
+				return
+			}
+			if ts.installationAuth {
+				var query struct {
+					Query     string
+					Variables struct{ ID string }
+				}
+				if err := json.NewDecoder(r.Body).Decode(&query); err != nil || !strings.Contains(query.Query, "viewerDidAuthor") {
+					http.Error(w, "expected authorship query", http.StatusBadRequest)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"node": map[string]bool{"viewerDidAuthor": query.Variables.ID == "margo-review"}}})
+				return
+			}
 			_, _ = w.Write([]byte(`{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7/comments":
+			ts.mu.Lock()
+			body, path := ts.replyBody, ts.replyPath
+			status := ts.replyListStatus
+			ts.mu.Unlock()
+			if status != 0 {
+				http.Error(w, "listing replies failed", status)
+				return
+			}
+			if body == "" {
+				fmt.Fprint(w, "[]")
+				return
+			}
+			var threadID int64
+			_, _ = fmt.Sscanf(path, "/repos/o/r/pulls/7/comments/%d/replies", &threadID)
+			_ = json.NewEncoder(w).Encode([]map[string]any{{"id": 88, "in_reply_to_id": threadID, "body": body}})
 		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/repos/o/r/pulls/7/comments/"):
 			ts.mu.Lock()
-			fail := ts.failReplies
+			status := ts.replyErrorStatus
 			ts.mu.Unlock()
-			if fail {
-				http.Error(w, "reply failed", http.StatusInternalServerError)
+			if status != 0 {
+				http.Error(w, "reply failed", status)
 				return
 			}
 			var payload struct {
@@ -102,16 +331,22 @@ func newPostTestServer(t *testing.T, headSHA, state string) *postTestServer {
 			ts.mu.Lock()
 			ts.replyPosts++
 			ts.replyBody = payload.Body
+			ts.replyPath = r.URL.Path
+			lost := ts.loseReplyResponse
 			ts.mu.Unlock()
+			if lost {
+				http.Error(w, "reply response lost", http.StatusBadGateway)
+				return
+			}
 			_, _ = w.Write([]byte(`{"id":88}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/labels":
 			ts.mu.Lock()
 			ts.repoLabelRequests++
-			fail := ts.failRepoLabels
+			status := ts.repoLabelsStatus
 			names := append([]string(nil), ts.repoLabels...)
 			ts.mu.Unlock()
-			if fail {
-				http.Error(w, "repo labels failed", http.StatusInternalServerError)
+			if status != 0 {
+				http.Error(w, "repo labels failed", status)
 				return
 			}
 			writeLabelNames(w, names)
@@ -152,14 +387,19 @@ func newPostTestServer(t *testing.T, headSHA, state string) *postTestServer {
 			}
 			_ = json.NewDecoder(r.Body).Decode(&payload)
 			ts.mu.Lock()
-			fail := ts.failAddLabels
-			if !fail {
+			status, limited := ts.labelAddErrorStatus, ts.rateLimitLabelAdd
+			if status == 0 {
 				ts.addedLabels = append(ts.addedLabels, payload.Labels...)
 				ts.issueLabels = append(ts.issueLabels, payload.Labels...)
 			}
 			ts.mu.Unlock()
-			if fail {
-				http.Error(w, "add failed", http.StatusInternalServerError)
+			if status != 0 {
+				if limited {
+					w.WriteHeader(status)
+					fmt.Fprint(w, `{"message":"You have exceeded a secondary rate limit."}`)
+					return
+				}
+				http.Error(w, "add failed", status)
 				return
 			}
 			writeLabelNames(w, payload.Labels)
@@ -457,18 +697,37 @@ func TestPostRebuttedFindingRecordsExplainedApproval(t *testing.T) {
 }
 
 func TestPostReadBackFailureDoesNotReuseOldCommentID(t *testing.T) {
+	t.Run("transport failure", func(t *testing.T) { testPostReadBackFailure(t, true) })
+	t.Run("incomplete successful response", func(t *testing.T) { testPostReadBackFailure(t, false) })
+}
+
+func testPostReadBackFailure(t *testing.T, fail bool) {
+	t.Helper()
 	head := strings.Repeat("a", 40)
 	ts := newPostTestServer(t, head, "open")
-	ts.failReviewComments = true
+	ts.failReviewComments = fail
+	ts.emptyReviewComments = !fail
+	ts.repoLabels = allTestRepoLabels()
 	db := openPostTestDB(t)
-	d := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
 	f := postTestFinding()
+	old := postTestFinding()
+	old.ID = "old"
+	d := store.Draft{Owner: "o", Repo: "r", Number: 7, HeadSHA: head, Language: "en", Findings: []finding.Finding{f},
+		Rechecks: []finding.Recheck{{ID: old.ID, Status: finding.RecheckResolved}}}
+	if err := db.SaveDraft(&d); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpsertPRFindings([]store.PRFinding{{Repo: "o/r", Number: 7, Finding: old, Status: store.PRFindingOpen, CommentID: 43}}); err != nil {
+		t.Fatal(err)
+	}
+	deps := postDeps(db, ts)
+	deps.Config.Labels = testLabelsConfig()
 	if err := db.UpsertPRFindings([]store.PRFinding{{Repo: "o/r", Number: 7, Finding: f, Status: store.PRFindingOpen, CommentID: 42}}); err != nil {
 		t.Fatal(err)
 	}
-	result, err := Post(context.Background(), postDeps(db, ts), d.ID, nil, confirmYes)
-	if err != nil {
-		t.Fatal(err)
+	result, err := Post(context.Background(), deps, d.ID, nil, confirmYes)
+	if !errors.Is(err, store.ErrPublishPending) {
+		t.Fatalf("expected visible pending error, got %v", err)
 	}
 	if len(result.Warnings) == 0 {
 		t.Fatal("expected readback warning")
@@ -477,8 +736,93 @@ func TestPostReadBackFailureDoesNotReuseOldCommentID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(rows) != 1 || rows[0].CommentID != 0 {
+	if len(rows) != 2 || rows[0].Finding.ID != f.ID || rows[0].CommentID != 0 {
 		t.Fatalf("comment id fell back to old thread: %#v", rows)
+	}
+	loaded, err := db.LoadDraft(d.ID)
+	if err != nil || loaded.Posted == nil || loaded.PublishIntent == nil {
+		t.Fatalf("receipt with pending comment repair: %#v, %v", loaded, err)
+	}
+	ts.mu.Lock()
+	repliesBeforeRepair := ts.replyPosts
+	ts.failReviewComments = false
+	ts.emptyReviewComments = false
+	ts.mu.Unlock()
+	if repoGets, _, _, _ := ts.labelCounts(); repoGets != 1 || repliesBeforeRepair != 1 {
+		t.Fatalf("expected one label sync and one known-thread reply despite pending comment repair, got %d and %d", repoGets, repliesBeforeRepair)
+	}
+	if result, err := Post(context.Background(), deps, d.ID, nil, nil); err != nil || result.ReviewID != 123 {
+		t.Fatalf("repair result %#v, %v", result, err)
+	}
+	rows, err = db.PRFindings("o/r", 7)
+	if err != nil || len(rows) != 2 || rows[0].Finding.ID != f.ID || rows[0].CommentID != 501 {
+		t.Fatalf("comment repair: %#v, %v", rows, err)
+	}
+	if _, posts := ts.counts(); posts != 1 {
+		t.Fatalf("posts %d", posts)
+	}
+	if _, err := Post(context.Background(), deps, d.ID, nil, confirmYes); !errors.Is(err, ErrRefused) {
+		t.Fatalf("completed recovery must refuse another post: %v", err)
+	}
+	ts.mu.Lock()
+	replies := ts.replyPosts
+	ts.mu.Unlock()
+	if repoGets, _, _, added := ts.labelCounts(); repoGets != 1 || len(added) == 0 || replies != 1 {
+		t.Fatalf("expected one label sync and one reply, got %d label syncs (%v added) and %d replies", repoGets, added, replies)
+	}
+}
+
+func TestPostReconciliationKeepsAvailableIDsAndClearsIntent(t *testing.T) {
+	for _, failLaterPage := range []bool{false, true} {
+		t.Run(fmt.Sprint("later page fails=", failLaterPage), func(t *testing.T) {
+			ctx := context.Background()
+			ts := newPostTestServer(t, strings.Repeat("a", 40), "open")
+			ts.emptyReviewComments = true
+			db := openPostTestDB(t)
+			f1 := postTestFinding()
+			f2 := postTestFinding()
+			f2.ID, f2.Path = "f2", "y.go"
+			draft := savePostTestDraft(t, db, []finding.Finding{f1, f2})
+			deps := postDeps(db, ts)
+			if _, err := Post(ctx, deps, draft.ID, nil, confirmYes); !errors.Is(err, store.ErrPublishPending) {
+				t.Fatalf("initial incomplete readback: %v", err)
+			}
+			loaded, err := db.LoadDraft(draft.ID)
+			if err != nil || loaded.Posted == nil || loaded.PublishIntent == nil {
+				t.Fatalf("initial partial receipt: %#v, %v", loaded, err)
+			}
+			ts.mu.Lock()
+			ts.emptyReviewComments = false
+			ts.failCommentPage2 = failLaterPage
+			ts.mu.Unlock()
+			result, err := Reconcile(ctx, deps, draft.ID, loaded.PublishIntent.ID)
+			if !errors.Is(err, store.ErrPublishPending) || result.ReviewID != 123 || result.Reconciled || len(result.Warnings) == 0 {
+				t.Fatalf("incomplete readback must remain retryable: %#v, %v", result, err)
+			}
+			rows, err := db.PRFindings("o/r", 7)
+			if err != nil || len(rows) != 2 || rows[0].CommentID != 501 || rows[1].CommentID != 0 {
+				t.Fatalf("available IDs must be persisted even when retryable: %#v, %v", rows, err)
+			}
+			ts.mu.Lock()
+			ts.failCommentPage2 = false
+			ts.secondComment = true
+			ts.mu.Unlock()
+			result, err = Reconcile(ctx, deps, draft.ID, loaded.PublishIntent.ID)
+			if err != nil || !result.Reconciled || result.ReviewID != 123 {
+				t.Fatalf("complete recovery: %#v, %v", result, err)
+			}
+			loaded, err = db.LoadDraft(draft.ID)
+			if err != nil || loaded.Posted == nil || loaded.PublishIntent != nil {
+				t.Fatalf("completed receipt: %#v, %v", loaded, err)
+			}
+			rows, err = db.PRFindings("o/r", 7)
+			if err != nil || len(rows) != 2 || rows[0].CommentID != 501 || rows[1].CommentID != 502 {
+				t.Fatalf("repaired ledger: %#v, %v", rows, err)
+			}
+			if _, posts := ts.counts(); posts != 1 {
+				t.Fatalf("review POSTs: %d", posts)
+			}
+		})
 	}
 }
 
@@ -511,12 +855,79 @@ func TestPostResolvedWithoutCommentIDGoesInBody(t *testing.T) {
 	}
 }
 
-func TestPostReplyFailureReturnsWarning(t *testing.T) {
+func TestPostRepairUsesOriginalResolutionThread(t *testing.T) {
+	ctx := context.Background()
 	head := strings.Repeat("a", 40)
 	ts := newPostTestServer(t, head, "open")
-	ts.failReplies = true
+	ts.failReviewComments = true
 	db := openPostTestDB(t)
-	d := store.Draft{Owner: "o", Repo: "r", Number: 7, Title: "title", HTMLURL: "https://example.test/o/r/pull/7", HeadSHA: head, BaseSHA: strings.Repeat("c", 40), Model: "model", Language: "en", CreatedAt: time.Now(), Findings: []finding.Finding{}, Rechecks: []finding.Recheck{{ID: "old", Status: finding.RecheckResolved, Title: "old", Path: "x.go", Note: "fixed"}}}
+	old := postTestFinding()
+	old.ID = "old"
+	d := store.Draft{Owner: "o", Repo: "r", Number: 7, HeadSHA: head, Language: "en",
+		Findings: []finding.Finding{postTestFinding()},
+		Rechecks: []finding.Recheck{{ID: old.ID, Status: finding.RecheckResolved}}}
+	if err := db.SaveDraft(&d); err != nil {
+		t.Fatal(err)
+	}
+	entry := store.PRFinding{Repo: "o/r", Number: 7, Finding: old, Status: store.PRFindingOpen, CommentID: 42}
+	if err := db.UpsertPRFindings([]store.PRFinding{entry}); err != nil {
+		t.Fatal(err)
+	}
+	deps := postDeps(db, ts)
+	if _, err := Post(ctx, deps, d.ID, nil, confirmYes); !errors.Is(err, store.ErrPublishPending) {
+		t.Fatalf("expected pending comment repair: %v", err)
+	}
+	ts.mu.Lock()
+	if ts.replyPosts != 1 || ts.replyPath != "/repos/o/r/pulls/7/comments/42/replies" {
+		t.Errorf("saved receipt sent %d replies, last to %s", ts.replyPosts, ts.replyPath)
+	}
+	ts.mu.Unlock()
+	entry.CommentID = 99
+	entry.LastCheckedHead = strings.Repeat("b", 40)
+	if err := db.UpsertPRFindings([]store.PRFinding{entry}); err != nil {
+		t.Fatal(err)
+	}
+	ts.mu.Lock()
+	ts.failReviewComments = false
+	ts.emptyReviewComments = true
+	ts.mu.Unlock()
+	if result, err := Post(ctx, deps, d.ID, nil, nil); !errors.Is(err, store.ErrPublishPending) || result.Reconciled || len(result.Warnings) == 0 {
+		t.Fatalf("missing comments should remain repairable: %#v, %v", result, err)
+	}
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	if ts.replyPosts != 1 || ts.replyPath != "/repos/o/r/pulls/7/comments/42/replies" {
+		t.Fatalf("repair sent %d replies, last to %s", ts.replyPosts, ts.replyPath)
+	}
+}
+
+func TestPostReplyFailureReturnsWarning(t *testing.T) {
+	for _, loseResponse := range []bool{false, true} {
+		t.Run(fmt.Sprintf("lost response=%v", loseResponse), func(t *testing.T) {
+			testPostReplyFailure(t, http.StatusInternalServerError, loseResponse, true)
+		})
+	}
+	for _, status := range []int{http.StatusForbidden, http.StatusNotFound, http.StatusGone, http.StatusUnprocessableEntity} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			testPostReplyFailure(t, status, false, false)
+		})
+	}
+}
+
+func testPostReplyFailure(t *testing.T, status int, loseResponse, retry bool) {
+	t.Helper()
+	head := strings.Repeat("a", 40)
+	ts := newPostTestServer(t, head, "open")
+	if !loseResponse {
+		ts.replyErrorStatus = status
+	}
+	ts.loseReplyResponse = loseResponse
+	db := openPostTestDB(t)
+	note := "fixed"
+	if loseResponse {
+		note = "fixed\r\nregression covered"
+	}
+	d := store.Draft{Owner: "o", Repo: "r", Number: 7, Title: "title", HTMLURL: "https://example.test/o/r/pull/7", HeadSHA: head, BaseSHA: strings.Repeat("c", 40), Model: "model", Language: "en", CreatedAt: time.Now(), Findings: []finding.Finding{}, Rechecks: []finding.Recheck{{ID: "old", Status: finding.RecheckResolved, Title: "old", Path: "x.go", Note: note}}}
 	if err := db.SaveDraft(&d); err != nil {
 		t.Fatal(err)
 	}
@@ -526,13 +937,142 @@ func TestPostReplyFailureReturnsWarning(t *testing.T) {
 		t.Fatal(err)
 	}
 	result, err := Post(context.Background(), postDeps(db, ts), d.ID, nil, confirmYes)
-	if err != nil {
-		t.Fatal(err)
+	if (retry && !errors.Is(err, store.ErrPublishPending)) || (!retry && err != nil) || result.ReviewID != 123 {
+		t.Fatalf("reply failure retry=%v: %#v, %v", retry, result, err)
 	}
 	if len(result.Warnings) == 0 || !strings.Contains(strings.Join(result.Warnings, " "), "could not reply") {
 		t.Fatalf("warnings %#v", result.Warnings)
 	}
+	loaded, err := db.LoadDraft(d.ID)
+	if !retry {
+		if err != nil || loaded.Posted == nil || loaded.PublishIntent != nil {
+			t.Fatalf("permanently rejected reply left a pending receipt: %#v, %v", loaded, err)
+		}
+		if _, posts := ts.counts(); posts != 1 {
+			t.Fatalf("review POSTs: %d", posts)
+		}
+		return
+	}
+	if err != nil || loaded.PublishIntent == nil || loaded.PublishIntent.ResolutionCommentIDs[old.ID] != 42 {
+		t.Fatalf("pending reply not saved: %#v, %v", loaded.PublishIntent, err)
+	}
+	ts.mu.Lock()
+	ts.replyErrorStatus, ts.loseReplyResponse = 0, false
+	ts.replyListStatus = http.StatusForbidden
+	if loseResponse {
+		ts.replyBody = strings.ReplaceAll(strings.ReplaceAll(ts.replyBody, "\r\n", "\n"), "\n", "\r\n") + "\r\n"
+	}
+	ts.mu.Unlock()
+	if result, err := Reconcile(context.Background(), postDeps(db, ts), d.ID, loaded.PublishIntent.ID); !errors.Is(err, store.ErrPublishPending) || len(result.Warnings) != 1 {
+		t.Fatalf("reply list denial did not preserve pending: %#v, %v", result, err)
+	}
+	ts.mu.Lock()
+	ts.replyListStatus = 0
+	ts.mu.Unlock()
+	if result, err := Reconcile(context.Background(), postDeps(db, ts), d.ID, loaded.PublishIntent.ID); err != nil || !result.Reconciled {
+		t.Fatalf("reply recovery: %#v, %v", result, err)
+	}
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	if ts.replyPosts != 1 || ts.posts != 1 {
+		t.Fatalf("got %d review posts and %d submitted replies", ts.posts, ts.replyPosts)
+	}
 }
+
+func TestPostRepliesWhenThreadStatusIsInaccessible(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		graphQLErrors string
+	}{
+		{"integration", `{"errors":[{"message":"Resource not accessible by integration"}]}`},
+		{"personal access token", `{"errors":[{"message":"Resource not accessible by personal access token"}]}`},
+		{"extensions type", `{"errors":[{"message":"other error"},{"message":"denied","extensions":{"type":"FORBIDDEN"}}]}`},
+		{"extensions code", `{"errors":[{"message":"denied","extensions":{"code":"FORBIDDEN"}}]}`},
+		{"HTTP denial", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ts := newPostTestServer(t, strings.Repeat("a", 40), "open")
+			if tc.graphQLErrors == "" {
+				ts.threadStatus = http.StatusForbidden
+			} else {
+				ts.threadError = tc.graphQLErrors
+			}
+			db := openPostTestDB(t)
+			d := savePostTestDraft(t, db, nil)
+			old := postTestFinding()
+			d.Rechecks = []finding.Recheck{{ID: old.ID, Status: finding.RecheckResolved}}
+			if err := db.SaveDraft(&d); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.UpsertPRFindings([]store.PRFinding{{Repo: "o/r", Number: 7, Finding: old, Status: store.PRFindingOpen, CommentID: 42}}); err != nil {
+				t.Fatal(err)
+			}
+			result, err := Post(context.Background(), postDeps(db, ts), d.ID, nil, confirmYes)
+			if err != nil || result.ReviewID != 123 || len(result.Warnings) != 1 || !strings.Contains(result.Warnings[0], "thread resolution state") {
+				t.Fatalf("inaccessible thread status blocked reply: %#v, %v", result, err)
+			}
+			ts.mu.Lock()
+			defer ts.mu.Unlock()
+			if ts.replyPosts != 1 || ts.replyPath != "/repos/o/r/pulls/7/comments/42/replies" {
+				t.Fatalf("replies: %d to %q", ts.replyPosts, ts.replyPath)
+			}
+		})
+	}
+}
+
+func TestPostCommentReadTimeoutStillRepliesToKnownThread(t *testing.T) {
+	ts := newPostTestServer(t, strings.Repeat("a", 40), "open")
+	db := openPostTestDB(t)
+	d := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
+	old := postTestFinding()
+	old.ID = "old"
+	d.Rechecks = []finding.Recheck{{ID: old.ID, Status: finding.RecheckResolved}}
+	if err := db.SaveDraft(&d); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpsertPRFindings([]store.PRFinding{{Repo: "o/r", Number: 7, Finding: old, Status: store.PRFindingOpen, CommentID: 42}}); err != nil {
+		t.Fatal(err)
+	}
+	parent, expire := context.WithCancelCause(context.Background())
+	defer expire(nil)
+	ctx := readbackDeadlineContext{Context: parent}
+	deps := postDeps(db, ts)
+	transport := deps.GitHub.HTTP.Transport
+	if transport == nil {
+		transport = http.DefaultTransport
+	}
+	deps.GitHub.HTTP.Transport = postTestTransport(func(r *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(r.URL.Path, "/reviews/123/comments") && ctx.Err() == nil {
+			expire(context.DeadlineExceeded)
+			return nil, context.DeadlineExceeded
+		}
+		if err := r.Context().Err(); err != nil {
+			return nil, err
+		}
+		return transport.RoundTrip(r)
+	})
+	if result, err := Post(ctx, deps, d.ID, nil, confirmYes); !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, store.ErrPublishPending) || result.ReviewID != 123 {
+		t.Fatalf("comment read deadline did not leave the saved receipt pending: %#v, %v", result, err)
+	}
+	loaded, err := db.LoadDraft(d.ID)
+	if err != nil || loaded.PublishIntent == nil {
+		t.Fatalf("pending intent: %#v, %v", loaded.PublishIntent, err)
+	}
+	if result, err := Reconcile(context.Background(), deps, d.ID, loaded.PublishIntent.ID); err != nil || !result.Reconciled {
+		t.Fatalf("repair: %#v, %v", result, err)
+	}
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	if ts.replyPosts != 1 || ts.replyPath != "/repos/o/r/pulls/7/comments/42/replies" || ts.posts != 1 {
+		t.Fatalf("got %d review posts and %d replies, last to %s", ts.posts, ts.replyPosts, ts.replyPath)
+	}
+}
+
+type readbackDeadlineContext struct {
+	context.Context
+}
+
+func (ctx readbackDeadlineContext) Err() error { return context.Cause(ctx.Context) }
 
 func TestPostZeroFindingsPostsBodyOnlyApprovedReview(t *testing.T) {
 	head := strings.Repeat("a", 40)
@@ -724,7 +1264,8 @@ func TestPostedReviewKeepsVerdictAfterPriorFindingIsResolved(t *testing.T) {
 	if !strings.Contains(preview, want) {
 		t.Fatalf("posted preview missing original verdict %q:\n%s", want, preview)
 	}
-	if !strings.Contains(preview, payload.Body) {
+	body, marked := strings.CutSuffix(payload.Body, "\n\n"+publishMarker(historical.Posted.PublishID))
+	if !marked || !strings.Contains(preview, body) {
 		t.Fatalf("posted preview missing original body:\n%s\npreview:\n%s", payload.Body, preview)
 	}
 }
@@ -814,17 +1355,58 @@ func TestPostSkipsConfiguredLabelMissingFromRepoWithWarning(t *testing.T) {
 	}
 }
 
+func TestPostLabelDenialOnlyRetriesIfRateLimited(t *testing.T) {
+	for _, rateLimited := range []bool{false, true} {
+		t.Run(fmt.Sprintf("rate limited=%v", rateLimited), func(t *testing.T) {
+			ctx := context.Background()
+			ts := newPostTestServer(t, strings.Repeat("a", 40), "open")
+			ts.repoLabels = allTestRepoLabels()
+			ts.labelAddErrorStatus = http.StatusForbidden
+			ts.rateLimitLabelAdd = rateLimited
+			db := openPostTestDB(t)
+			d := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
+			deps := postDeps(db, ts)
+			deps.Config.Labels = testLabelsConfig()
+			result, err := Post(ctx, deps, d.ID, nil, confirmYes)
+			if (rateLimited && !errors.Is(err, store.ErrPublishPending)) || (!rateLimited && err != nil) || result.ReviewID != 123 {
+				t.Fatalf("label denial: %#v, %v", result, err)
+			}
+			if len(result.Warnings) != 1 || !strings.Contains(result.Warnings[0], "could not add labels") {
+				t.Fatalf("label denial warnings: %v", result.Warnings)
+			}
+			loaded, err := db.LoadDraft(d.ID)
+			if err != nil || loaded.Posted == nil || (loaded.PublishIntent != nil) != rateLimited {
+				t.Fatalf("label denial receipt: %#v, %v", loaded, err)
+			}
+			if rateLimited {
+				ts.mu.Lock()
+				ts.labelAddErrorStatus = 0
+				ts.mu.Unlock()
+				if result, err := Reconcile(ctx, deps, d.ID, loaded.PublishIntent.ID); err != nil || !result.Reconciled {
+					t.Fatalf("label denial recovery: %#v, %v", result, err)
+				}
+				if _, _, _, added := ts.labelCounts(); len(added) == 0 {
+					t.Fatal("label retry did not apply any labels")
+				}
+			}
+			if _, posts := ts.counts(); posts != 1 {
+				t.Fatalf("review POSTs: %d", posts)
+			}
+		})
+	}
+}
+
 func TestPostLabelAPIErrorIsWarningAndDraftStillPosted(t *testing.T) {
 	head := strings.Repeat("a", 40)
 	ts := newPostTestServer(t, head, "open")
-	ts.failRepoLabels = true
+	ts.repoLabelsStatus = http.StatusForbidden
 	db := openPostTestDB(t)
 	d := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
 	deps := postDeps(db, ts)
 	deps.Config.Labels = testLabelsConfig()
 	result, err := Post(context.Background(), deps, d.ID, nil, confirmYes)
-	if err != nil {
-		t.Fatal(err)
+	if !errors.Is(err, store.ErrPublishPending) || result.ReviewID != 123 {
+		t.Fatalf("label failure did not keep the receipt pending: %#v, %v", result, err)
 	}
 	if len(result.Warnings) == 0 || !strings.Contains(strings.Join(result.Warnings, "\n"), "could not list repository labels") {
 		t.Fatalf("warnings %#v", result.Warnings)
@@ -833,7 +1415,20 @@ func TestPostLabelAPIErrorIsWarningAndDraftStillPosted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if loaded.Status != store.DraftPosted {
-		t.Fatalf("draft status %q", loaded.Status)
+	if loaded.Status != store.DraftPosted || loaded.PublishIntent == nil || loaded.PublishIntent.LabelsSynced {
+		t.Fatalf("draft status %q, intent %#v", loaded.Status, loaded.PublishIntent)
+	}
+	ts.mu.Lock()
+	ts.repoLabelsStatus = 0
+	ts.repoLabels = allTestRepoLabels()
+	ts.mu.Unlock()
+	if result, err := Reconcile(context.Background(), deps, d.ID, loaded.PublishIntent.ID); err != nil || !result.Reconciled {
+		t.Fatalf("label recovery: %#v, %v", result, err)
+	}
+	if repoGets, _, _, added := ts.labelCounts(); repoGets != 2 || len(added) == 0 {
+		t.Fatalf("labels were not repaired: %d listing attempts, added %v", repoGets, added)
+	}
+	if _, posts := ts.counts(); posts != 1 {
+		t.Fatalf("review POSTs: %d", posts)
 	}
 }

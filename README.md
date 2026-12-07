@@ -200,6 +200,8 @@ Any previously published `critical`/`high` finding still `open` (or `unclear`) b
 
 Exit codes: `0` success, `1` runtime failure (including unreadable, unparseable, or invalid `config.json` at startup), `2` invalid arguments or config validation errors (e.g. missing model or invalid duration), `3` refused or canceled, `4` job wait timed out.
 
+If `margo drafts` shows **reconciliation pending**, run `margo post <draft-id> --reconcile` to look up the original GitHub review and repair its local receipt and finding records. This command never sends a new review. After a GitHub 422 rejection, it can remove a matching pending review and clear the rejected intent without posting. Only if reconciliation succeeds and reports that the intent was cleared without sending a review, run `margo post <draft-id>` to preview and confirm a fresh publish with the saved exclusions. To publish non-interactively after cleanup, specify both `--yes` and an explicit `--drop` list (use `--drop=` to keep all findings). After an interrupted process, you may need to wait for its five-minute posting lease to expire before reconciling. If reconciliation cannot find a matching submitted review and still reports **reconciliation pending**, the intent remains and running `margo post` again will not send a new review.
+
 ## Configuration
 
 Store settings in `os.UserConfigDir()/margo/config.json`. Non-loopback `providers` must use `https://`, cross-origin redirects and protocol downgrades are blocked, and API keys are read only from the environment variable named by `api_key_env`. When `providers` is empty, local `magpie` detection requires explicit opt-in (`"allow_local_magpie": true` or `MARGO_ALLOW_LOCAL_MAGPIE=1`) plus a local `magpie/settings.json` with a matching `instance_id`:

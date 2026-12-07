@@ -401,6 +401,32 @@ func TestStatusLanguageAndDraftDropPreview(t *testing.T) {
 	if err != nil || preview == "" {
 		t.Fatalf("client preview %q %v", preview, err)
 	}
+	_, token, err := f.db.ClaimDraft(d.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	intent, err := f.db.BeginPublish(d.ID, token, store.PublishIntent{Dropped: []string{"drop"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, recoveredPreview, err := client.DraftPreview(context.Background(), d.ID, []string{"keep"})
+	if err != nil || recoveredPreview != preview {
+		t.Fatalf("recovery preview should use the original publish selection: %q, %v", recoveredPreview, err)
+	}
+	if err := f.db.MarkPublishRejected422(d.ID, token, intent.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.CancelPublish(d.ID, token, intent.ID); err != nil {
+		t.Fatal(err)
+	}
+	_, retryPreview, err := client.DraftPreview(context.Background(), d.ID, nil)
+	if err != nil || retryPreview != preview {
+		t.Fatalf("fresh preview should default to saved exclusions: %q, %v", retryPreview, err)
+	}
+	_, retryPreview, err = client.DraftPreview(context.Background(), d.ID, []string{})
+	if err != nil || retryPreview == preview || strings.Contains(retryPreview, "- drop: dropped") {
+		t.Fatalf("explicit empty drops should override the saved exclusions: %q, %v", retryPreview, err)
+	}
 }
 
 func TestDraftsCacheIsolatesPostedRechecks(t *testing.T) {
@@ -587,6 +613,206 @@ func TestConfigLoadErrorIncludesPath(t *testing.T) {
 	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusInternalServerError || snap.Path != path {
 		t.Fatalf("config load: path=%q err=%v, want %q and HTTP 500", snap.Path, err, path)
 	}
+}
+
+func TestDrafts304CacheDoesNotSharePublishIntent(t *testing.T) {
+	var notModified atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("If-None-Match") == `"drafts"` {
+			notModified.Store(true)
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("ETag", `"drafts"`)
+		writeJSON(w, http.StatusOK, map[string]any{"drafts": []store.Draft{{
+			PublishIntent: &store.PublishIntent{ID: "intent", Dropped: []string{"f1"}, ResolutionCommentIDs: map[string]int64{"f2": 42}},
+		}}})
+	}))
+	defer server.Close()
+	client := &Client{base: server.URL, http: server.Client()}
+	for i := range 3 {
+		drafts, err := client.Drafts(context.Background())
+		if err != nil || len(drafts) != 1 || drafts[0].PublishIntent == nil {
+			t.Fatalf("drafts request %d: %#v, %v", i, drafts, err)
+		}
+		intent := drafts[0].PublishIntent
+		if intent.ID != "intent" || intent.Dropped[0] != "f1" || intent.ResolutionCommentIDs["f2"] != 42 {
+			t.Fatalf("cache leaked a mutation: %#v", intent)
+		}
+		intent.ID = "changed"
+		intent.Dropped[0] = "changed"
+		intent.ResolutionCommentIDs["f2"] = 99
+	}
+	if !notModified.Load() {
+		t.Fatal("expected cached response")
+	}
+}
+
+func TestDraftPostingLeaseSurvivesAPIAndExpiresInCache(t *testing.T) {
+	f := newAPIFixture(t)
+	ctx := context.Background()
+	d := store.Draft{ID: "external-post", Owner: "o", Repo: "r", Number: 7, HeadSHA: "h"}
+	if err := f.db.SaveDraft(&d); err != nil {
+		t.Fatal(err)
+	}
+	_, token, err := f.db.ClaimDraft(d.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.BeginPublish(d.ID, token, store.PublishIntent{}); err != nil {
+		t.Fatal(err)
+	}
+	client, err := DiscoverIn(f.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkList := func(posting bool) {
+		t.Helper()
+		drafts, err := client.Drafts(ctx)
+		if err != nil || len(drafts) != 1 || drafts[0].Posting != posting || drafts[0].PublishIntent == nil {
+			t.Fatalf("drafts with posting=%v: %#v, %v", posting, drafts, err)
+		}
+	}
+	checkList(true)
+	checkList(true)
+	preview, _, err := client.DraftPreview(ctx, d.ID, nil)
+	if err != nil || !preview.Posting {
+		t.Fatalf("active lease in preview: %#v, %v", preview, err)
+	}
+
+	cache, err := store.CacheDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.ToSlash(filepath.Join(cache, "state", "margo.db"))
+	u := url.URL{Scheme: "file", Path: "/" + strings.TrimPrefix(path, "/"), RawQuery: "mode=rw"}
+	external, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer external.Close()
+	version, _ := f.db.TableVersion("drafts_version")
+	if _, err := external.Exec(`UPDATE drafts SET posting_at = ? WHERE id = ?`, time.Now().Add(-6*time.Minute).UnixMilli(), d.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := external.Exec(`UPDATE service_state SET value = ? WHERE key = 'drafts_version'`, version); err != nil {
+		t.Fatal(err)
+	}
+	checkList(false)
+	preview, _, err = client.DraftPreview(ctx, d.ID, nil)
+	if err != nil || preview.Posting || preview.PublishIntent == nil {
+		t.Fatalf("expired lease in preview: %#v, %v", preview, err)
+	}
+}
+
+func TestPublicationErrorsReturnKnownReceipt(t *testing.T) {
+	f := newAPIFixture(t)
+	ctx := context.Background()
+	var posts atomic.Int32
+	const reviewURL = "https://example.test/review/123"
+	github := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/o/r/pulls/7":
+			fmt.Fprint(w, `{"state":"open","head":{"sha":"h"}}`)
+		case "/repos/o/r/pulls/7/reviews":
+			if r.Method != http.MethodPost {
+				t.Errorf("unexpected review listing: %s", r.Method)
+			}
+			posts.Add(1)
+			fmt.Fprintf(w, `{"id":123,"html_url":%q,"submitted_at":"2026-01-03T03:04:05Z"}`, reviewURL)
+		case "/repos/o/r/pulls/7/reviews/123/comments":
+			http.Error(w, "comments not available", http.StatusServiceUnavailable)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer github.Close()
+	handler := NewServer(f.db, &gh.Client{BaseURL: github.URL, HTTP: github.Client()}, func() (store.Config, error) { return store.Config{}, nil }, nil)
+	server := httptest.NewServer(handler.mux)
+	defer server.Close()
+	client := &Client{base: server.URL, http: server.Client()}
+	draft := store.Draft{ID: "partial-receipt", Owner: "o", Repo: "r", Number: 7, HeadSHA: "h", Findings: []finding.Finding{
+		{ID: "f1", Kind: finding.KindBug, Path: "x.go", StartLine: 1, EndLine: 1, Title: "bug", Inline: true},
+	}}
+	if err := f.db.SaveDraft(&draft); err != nil {
+		t.Fatal(err)
+	}
+	for _, reconcile := range []bool{false, true} {
+		var intentID string
+		if reconcile {
+			loaded, err := f.db.LoadDraft(draft.ID)
+			if err != nil || loaded.PublishIntent == nil {
+				t.Fatalf("persisted intent: %#v, %v", loaded.PublishIntent, err)
+			}
+			intentID = loaded.PublishIntent.ID
+		}
+		publish := func() (int64, string, []string, error) {
+			if reconcile {
+				result, err := client.ReconcileDraft(ctx, draft.ID, intentID)
+				return result.ReviewID, result.HTMLURL, result.Warnings, err
+			}
+			result, err := client.PostDraft(ctx, draft.ID, nil)
+			return result.ReviewID, result.HTMLURL, result.Warnings, err
+		}
+		id, link, warnings, err := publish()
+		var apiErr *Error
+		if !errors.As(err, &apiErr) || apiErr.Status != http.StatusConflict || id != 123 || link != reviewURL || len(warnings) != 1 {
+			t.Fatalf("reconcile=%v: %d %q %v %v", reconcile, id, link, warnings, err)
+		}
+	}
+	if posts.Load() != 1 {
+		t.Fatalf("review POSTs: %d", posts.Load())
+	}
+}
+
+func TestReconcileRefusesCanceledOrReplacedIntent(t *testing.T) {
+	f := newAPIFixture(t)
+	d := store.Draft{ID: "cancelled-intent", Owner: "o", Repo: "r", Number: 7, HeadSHA: "h"}
+	if err := f.db.SaveDraft(&d); err != nil {
+		t.Fatal(err)
+	}
+	_, token, err := f.db.ClaimDraft(d.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	intent, err := f.db.BeginPublish(d.ID, token, store.PublishIntent{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := DiscoverIn(f.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	preview, _, err := client.DraftPreview(ctx, d.ID, nil)
+	if err != nil || preview.PublishIntent == nil {
+		t.Fatalf("expected pending preview: %v", err)
+	}
+	if err := f.db.CancelPublish(d.ID, token, intent.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.ReleaseDraft(d.ID, token); err != nil {
+		t.Fatal(err)
+	}
+	refused := func() {
+		t.Helper()
+		_, err := client.ReconcileDraft(ctx, d.ID, preview.PublishIntent.ID)
+		if err == nil || !strings.Contains(err.Error(), "publish intent changed") {
+			t.Fatalf("wanted refusal before any GitHub request, got %v", err)
+		}
+	}
+	refused()
+	_, token, err = f.db.ClaimDraft(d.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.BeginPublish(d.ID, token, store.PublishIntent{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.ReleaseDraft(d.ID, token); err != nil {
+		t.Fatal(err)
+	}
+	refused()
 }
 
 func TestConfigAndMetricsEndpoints(t *testing.T) {

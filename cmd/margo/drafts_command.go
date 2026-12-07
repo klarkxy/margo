@@ -34,6 +34,26 @@ func writeJSON(value any) error {
 	return nil
 }
 
+type draftCommandJSON struct {
+	store.Draft
+	Posting       bool   `json:"posting"`
+	DisplayStatus string `json:"display_status"`
+}
+
+func draftDisplayStatus(draft store.Draft) string {
+	if draft.Posting {
+		return "posting"
+	}
+	if draft.PublishIntent != nil {
+		return "reconciliation pending"
+	}
+	return draft.Status
+}
+
+func draftJSONOutput(draft store.Draft) draftCommandJSON {
+	return draftCommandJSON{Draft: draft, Posting: draft.Posting, DisplayStatus: draftDisplayStatus(draft)}
+}
+
 func runDrafts(args []string) int {
 	if len(args) > 0 && args[0] == "preview" {
 		return runDraftsPreview(args[1:], os.Stdout, os.Stderr)
@@ -61,11 +81,16 @@ func runDrafts(args []string) int {
 			return exitCode(err)
 		}
 		if *asJSON {
-			if err := writeJSON(draft); err != nil {
+			if err := writeJSON(draftJSONOutput(draft)); err != nil {
 				fmt.Fprintln(os.Stderr, err)
 				return 1
 			}
 			return 0
+		}
+		if draft.Posting {
+			fmt.Println("Publication is in progress (posting lease active).")
+		} else if draft.PublishIntent != nil {
+			fmt.Printf("Publication needs reconciliation: run margo post %s --reconcile\n", draft.ID)
 		}
 		preview, err := runner.PreviewDraft(db, draft, nil)
 		if err != nil {
@@ -81,10 +106,11 @@ func runDrafts(args []string) int {
 		return 1
 	}
 	if *asJSON {
-		if drafts == nil {
-			drafts = []store.Draft{}
+		output := make([]draftCommandJSON, 0, len(drafts))
+		for _, draft := range drafts {
+			output = append(output, draftJSONOutput(draft))
 		}
-		if err := writeJSON(drafts); err != nil {
+		if err := writeJSON(output); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
 		}
@@ -102,7 +128,7 @@ func runDrafts(args []string) int {
 			posted = d.Posted.HTMLURL
 		}
 		fmt.Fprintf(w, "%s\t%s/%s#%d\t%s\t%d/%d\t%s\t%s\t%s\n",
-			d.ID, d.Owner, d.Repo, d.Number, shortDraftSHA(d.HeadSHA), len(d.Findings), postableFindings(d), d.Status, d.CreatedAt.Format("2006-01-02 15:04"), posted)
+			d.ID, d.Owner, d.Repo, d.Number, shortDraftSHA(d.HeadSHA), len(d.Findings), postableFindings(d), draftDisplayStatus(d), d.CreatedAt.Format("2006-01-02 15:04"), posted)
 	}
 	if err := w.Flush(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -138,7 +164,13 @@ func runDraftsPreview(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return exitCode(err)
 	}
-	drop, unknown := runner.ValidateDropIDs(draft, runner.ParseDropIDs(*dropFlag))
+	var drop map[string]bool
+	var unknown []string
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "drop" {
+			drop, unknown = runner.ValidateDropIDs(draft, runner.ParseDropIDs(*dropFlag))
+		}
+	})
 	if len(unknown) > 0 {
 		fmt.Fprintf(stderr, "unknown drop ids: %s\n", strings.Join(unknown, ", "))
 		return 2
