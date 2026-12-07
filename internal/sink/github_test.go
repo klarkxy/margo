@@ -340,6 +340,21 @@ func TestGitHubReviewFormatsRecheckLocationAndCommentLink(t *testing.T) {
 	}
 }
 
+func TestGitHubReviewEscapesBackticksInRecheckText(t *testing.T) {
+	d := store.Draft{
+		HTMLURL: "https://github.com/owner/repo/pull/7",
+		Rechecks: []finding.Recheck{{
+			ID: "old", Status: finding.RecheckOpen, Severity: finding.SeverityHigh,
+			Title: "missing `guard", Path: "a.go", StartLine: 12, Note: "仍然返回 `nil`",
+		}},
+	}
+	body, _, _, _ := GitHubReview(d, nil, map[string]int64{"old": 42})
+	want := "\n- 🟠 **Open:** missing \\`guard (`a.go:12`) · [Original comment](https://github.com/owner/repo/pull/7#discussion_r42) — 仍然返回 \\`nil\\`\n"
+	if !strings.HasSuffix(body, want) {
+		t.Errorf("body %q does not end with %q", body, want)
+	}
+}
+
 func TestIsResolvedReply(t *testing.T) {
 	if !IsResolvedReply(ResolvedReply("en", "f1", "1234567890", "note")) {
 		t.Fatal("resolved reply not recognized")
