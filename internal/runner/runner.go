@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/llm"
@@ -38,6 +39,9 @@ type Deps struct {
 
 	CanWriteReview              func(owner, repo string) error
 	RetryForbiddenPublishWrites bool
+	// WriteReviewAvailable reports confirmed write access; when set, a locked pull
+	// request is only posted when access is confirmed. Nil leaves the decision to GitHub.
+	WriteReviewAvailable func(owner, repo string) bool
 }
 
 type PRRequest struct {
@@ -49,6 +53,8 @@ type PRRequest struct {
 	Plan    string
 	Timeout string
 	Full    bool
+	// Intensity overrides the configured review intensity for this request.
+	Intensity string
 }
 
 type PRResult struct {
@@ -104,6 +110,9 @@ func validatePlanAndTimeout(cfg store.Config, planFlag, timeoutFlag string) erro
 func ValidatePRRequest(cfg store.Config, req PRRequest) error {
 	if err := validatePlanAndTimeout(cfg, req.Plan, req.Timeout); err != nil {
 		return err
+	}
+	if !store.ValidIntensity(req.Intensity) {
+		return usageErrorf("unknown intensity %q (must be light, medium, or heavy)", req.Intensity)
 	}
 	model := req.Model
 	if model == "" {
@@ -172,6 +181,15 @@ func ReviewPR(ctx context.Context, d Deps, req PRRequest) (PRResult, error) {
 	}
 	if pr.State != "open" {
 		return out, refusedErrorf("PR %s/%s#%d is %s; only open PRs can be reviewed", req.Owner, req.Repo, req.Number, pr.State)
+	}
+	if pr.Locked {
+		writable := false
+		if d.CanWriteReview != nil {
+			writable = d.CanWriteReview(req.Owner, req.Repo) == nil
+		}
+		if !writable {
+			fmt.Fprintf(writerOrDiscard(d.Stderr), "warning: conversation locked; the review account is not a collaborator; posting this review will be refused\n")
+		}
 	}
 	repoEntry := FindRepoEntryByName(d.Config, req.Owner, req.Repo)
 	person := store.FindPerson(d.Config, pr.Author)
@@ -290,13 +308,15 @@ func ReviewPR(ctx context.Context, d Deps, req PRRequest) (PRResult, error) {
 			fetchedIssues[i] = &linked
 		}()
 	}
+	skippedFiles := baselineOK && !req.Full && skippedUnreviewedFiles(baseline)
+	incremental := baselineOK && !req.Full && !skippedFiles
 	input, cleanup, err := source.PreparePR(ctx, source.PROptions{RepoDir: repoDir, Remote: remote, PR: prRef, HeadSHA: pr.HeadSHA, BaseSHA: pr.BaseSHA, Since: func() string {
-		if baselineOK && !req.Full {
+		if incremental {
 			return baseline.HeadSHA
 		}
 		return ""
 	}(), SinceMergeBase: func() string {
-		if baselineOK && !req.Full {
+		if incremental {
 			return baseline.BaseSHA
 		}
 		return ""
@@ -308,6 +328,18 @@ func ReviewPR(ctx context.Context, d Deps, req PRRequest) (PRResult, error) {
 	}
 	defer cleanup()
 	metaWG.Wait()
+	if skippedFiles {
+		reasons := skippedUnreviewedReasons(baseline)
+		if len(reasons) == 1 && reasons[0] == diff.ExclusionGroupLimit {
+			input.FullReason = "last published review skipped files over the group limit"
+		} else {
+			names := make([]string, 0, len(reasons))
+			for _, reason := range reasons {
+				names = append(names, string(reason))
+			}
+			input.FullReason = "last published review skipped files (" + strings.Join(names, ", ") + ")"
+		}
+	}
 	if input.PR != nil {
 		for _, linked := range fetchedIssues {
 			if linked != nil {
@@ -322,6 +354,9 @@ func ReviewPR(ctx context.Context, d Deps, req PRRequest) (PRResult, error) {
 	if baselineOK && input.FullReason != "" {
 		fmt.Fprintf(stderr, "full review: %s\n", input.FullReason)
 	}
+	if baselineOK && input.IncrementalReason != "" && input.Anchor != nil {
+		fmt.Fprintf(stderr, "incremental review (%s): %d of %d files changed since the last published review\n", input.IncrementalReason, len(input.Diff.Reviewed()), len(input.Anchor.Reviewed()))
+	}
 	var progress func(string)
 	if d.Tracker != nil {
 		progress = d.Tracker.Stage
@@ -330,6 +365,7 @@ func ReviewPR(ctx context.Context, d Deps, req PRRequest) (PRResult, error) {
 		Model:       settings.Model,
 		Effort:      settings.Effort,
 		Plan:        plan,
+		Intensity:   req.Intensity,
 		ModelSource: settings.ModelSource,
 		IdleTimeout: settings.IdleTimeout,
 		Timeout:     settings.Timeout,
@@ -356,6 +392,7 @@ func ReviewPR(ctx context.Context, d Deps, req PRRequest) (PRResult, error) {
 		Model:                settings.Model,
 		Effort:               settings.Effort,
 		Plan:                 plan,
+		Intensity:            store.ResolveIntensity(d.Config.Intensity, req.Intensity),
 		Language:             d.Config.Language,
 		Findings:             result.Findings,
 		Excluded:             excluded,
@@ -875,6 +912,9 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 			_ = d.DB.MarkDraftStale(draftID)
 			return PostResult{}, refusedErrorf("draft is stale; run margo pr again")
 		}
+		if pr.Locked && d.WriteReviewAvailable != nil && !d.WriteReviewAvailable(draft.Owner, draft.Repo) {
+			return PostResult{}, refusedErrorf("conversation locked; the review account is not a collaborator")
+		}
 		if d.SkipDraft && pr.Draft {
 			return PostResult{}, ErrDraftPR
 		}
@@ -1113,4 +1153,34 @@ func retryPublishWrite(write func() error) error {
 		err = write()
 	}
 	return err
+}
+
+// skippedUnreviewedFiles reports whether d left files unreviewed (over the
+// reviewer group cap, timed out, or lost to an agent failure); an incremental
+// review would never cover them, so the next review must be full.
+func skippedUnreviewedFiles(d store.Draft) bool {
+	for _, item := range d.Excluded {
+		switch item.Reason {
+		case diff.ExclusionGroupLimit, diff.ExclusionTimedOut, diff.ExclusionAgentFailed:
+			return true
+		}
+	}
+	return false
+}
+
+// skippedUnreviewedReasons lists the distinct exclusion reasons that force a
+// full review, in stable order.
+func skippedUnreviewedReasons(d store.Draft) []diff.ExclusionReason {
+	order := []diff.ExclusionReason{diff.ExclusionGroupLimit, diff.ExclusionTimedOut, diff.ExclusionAgentFailed}
+	seen := map[diff.ExclusionReason]bool{}
+	for _, item := range d.Excluded {
+		seen[item.Reason] = true
+	}
+	var out []diff.ExclusionReason
+	for _, reason := range order {
+		if seen[reason] {
+			out = append(out, reason)
+		}
+	}
+	return out
 }

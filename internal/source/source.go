@@ -19,6 +19,7 @@ import (
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/gitx"
+	"github.com/klarkxy/margo/internal/pathx"
 	"github.com/klarkxy/margo/internal/repopath"
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -88,6 +89,9 @@ type ReviewInput struct {
 	Since      string
 	Anchor     *diff.Set
 	FullReason string
+	// IncrementalReason records why an incremental review after a rebase or
+	// base change was produced instead of a full review.
+	IncrementalReason string
 }
 
 func (input *ReviewInput) SensitivePaths() []string {
@@ -240,7 +244,7 @@ func canonicalLockKey(dir string) string {
 	if abs, err := filepath.Abs(key); err == nil {
 		key = abs
 	}
-	if evaluated, err := filepath.EvalSymlinks(key); err == nil {
+	if evaluated, err := pathx.EvalLinks(key); err == nil {
 		key = filepath.Clean(evaluated)
 	}
 	if runtime.GOOS == "windows" {
@@ -341,6 +345,7 @@ func PreparePR(ctx context.Context, opts PROptions) (*ReviewInput, func(), error
 		return input, cleanup, err
 	}
 	reason := ""
+	rebased := false
 	switch {
 	case strings.EqualFold(opts.Since, opts.HeadSHA):
 		reason = "no new commits since the last published review"
@@ -358,10 +363,12 @@ func PreparePR(ctx context.Context, opts PROptions) (*ReviewInput, func(), error
 	}
 	if reason == "" && opts.SinceMergeBase != "" && !strings.EqualFold(opts.SinceMergeBase, input.MergeBase) {
 		reason = "merge base changed since the last published review"
+		rebased = true
 	}
 	if reason == "" {
 		if _, err := gitRun(ctx, abs, "merge-base", "--is-ancestor", opts.Since, opts.HeadSHA); err != nil {
 			reason = "last reviewed head is not an ancestor (force push)"
+			rebased = true
 		}
 	}
 	if reason == "" {
@@ -372,9 +379,21 @@ func PreparePR(ctx context.Context, opts PROptions) (*ReviewInput, func(), error
 		}
 		if strings.TrimSpace(merges) != "" {
 			reason = "merge commits since the last published review"
+			rebased = true
 		}
 	}
 	if reason != "" {
+		if rebased {
+			if incremental, incErr := interdiffAfterRebase(ctx, abs, remote, opts, input.Diff); incErr == nil && incremental != nil {
+				propagateSensitiveExclusions(incremental, input.Diff, false)
+				propagateSensitiveExclusions(input.Diff, incremental, true)
+				input.Anchor = input.Diff
+				input.Diff = incremental
+				input.Since = opts.Since
+				input.IncrementalReason = reason
+				return input, cleanup, nil
+			}
+		}
 		input.FullReason = reason
 		return input, cleanup, nil
 	}
@@ -420,6 +439,72 @@ func propagateSensitiveExclusions(dst, src *diff.Set, includeMissing bool) {
 		}
 		dst.Sort()
 	}
+}
+
+// interdiffAfterRebase computes the subset of newSet (the full merge-base
+// diff of the pull request) whose files effectively changed since the last
+// published review at opts.Since, even though the pull request was rebased,
+// its base moved, or merge commits appeared. Returns nil with an error when
+// the old diff cannot be computed, so callers keep the full review.
+func interdiffAfterRebase(ctx context.Context, dir, remote string, opts PROptions, newSet *diff.Set) (*diff.Set, error) {
+	if opts.SinceMergeBase == "" {
+		return nil, fmt.Errorf("last review merge base is not recorded")
+	}
+	if !commitExists(ctx, dir, opts.Since) {
+		return nil, fmt.Errorf("last reviewed head is not available")
+	}
+	if !commitExists(ctx, dir, opts.SinceMergeBase) {
+		unlock, lockErr := lockRepo(ctx, dir)
+		if lockErr != nil {
+			return nil, lockErr
+		}
+		_, fetchErr := gitRun(ctx, dir, "fetch", "--no-tags", "--no-write-fetch-head", remote, opts.SinceMergeBase)
+		unlock()
+		if fetchErr != nil || !commitExists(ctx, dir, opts.SinceMergeBase) {
+			return nil, fmt.Errorf("last review merge base is not available")
+		}
+	}
+	oldSet, err := readDiff(ctx, dir, opts.SinceMergeBase, opts.Since)
+	if err != nil {
+		return nil, err
+	}
+	oldSet.Sort()
+	if err := applyExclusions(ctx, dir, oldSet); err != nil {
+		return nil, err
+	}
+	oldByPath := make(map[string]*diff.File, len(oldSet.Files))
+	for _, f := range oldSet.Files {
+		oldByPath[f.Path] = f
+	}
+	changed := &diff.Set{}
+	for _, f := range newSet.Reviewed() {
+		old, ok := oldByPath[f.Path]
+		if !ok || old.ExcludedReason != "" || normalizedPatch(old) != normalizedPatch(f) {
+			changed.Files = append(changed.Files, f)
+		}
+	}
+	changed.Sort()
+	return changed, nil
+}
+
+// normalizedPatch renders the review-relevant content of a file diff (status,
+// paths, and ordered hunk lines) without hunk header line numbers, so a
+// rebase that only shifts line numbers does not count as a change.
+func normalizedPatch(f *diff.File) string {
+	var b strings.Builder
+	b.WriteString(string(f.Status))
+	b.WriteByte(0)
+	b.WriteString(f.OldPath)
+	b.WriteByte(0)
+	b.WriteString(f.Path)
+	for _, h := range f.Hunks {
+		for _, line := range h.Lines {
+			b.WriteByte(0)
+			b.WriteByte(byte(line.Kind))
+			b.WriteString(line.Text)
+		}
+	}
+	return b.String()
 }
 
 func commitExists(ctx context.Context, dir, sha string) bool {

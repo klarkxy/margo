@@ -119,7 +119,7 @@ func TestRefreshEndpointsReportClosedDatabase(t *testing.T) {
 	}
 }
 
-func TestDiscoveryOnlyTreatsMissingFileOrRefusedConnectionAsNotRunning(t *testing.T) {
+func TestDiscoveryTreatsMissingInvalidOrRefusedConnectionAsNotRunning(t *testing.T) {
 	state := t.TempDir()
 	path := filepath.Join(state, "serve.json")
 	writeInfo := func(addr string) {
@@ -162,7 +162,7 @@ func TestDiscoveryOnlyTreatsMissingFileOrRefusedConnectionAsNotRunning(t *testin
 	if err := os.WriteFile(path, []byte("{"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := DiscoverIn(state); err == nil || errors.Is(err, ErrNotRunning) {
+	if _, err := DiscoverIn(state); !errors.Is(err, ErrNotRunning) {
 		t.Fatalf("invalid discovery file: %v", err)
 	}
 }
@@ -249,7 +249,7 @@ func TestEnqueueAndClientError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := client.EnqueueJob(context.Background(), "bad", "", "", "", "", false); err == nil {
+	if _, err := client.EnqueueJob(context.Background(), "bad", "", "", "", "", "", false); err == nil {
 		t.Fatal("client accepted invalid")
 	} else {
 		var apiErr *Error

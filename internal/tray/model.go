@@ -36,7 +36,7 @@ type Client interface {
 	Pulls(ctx context.Context) ([]store.Pull, error)
 	Drafts(ctx context.Context) ([]store.Draft, error)
 	DraftPreview(ctx context.Context, id string, drop []string) (store.Draft, string, error)
-	EnqueueJob(ctx context.Context, pr, model, effort, plan, timeout string, full bool) (int64, error)
+	EnqueueJob(ctx context.Context, pr, model, effort, plan, timeout, intensity string, full bool) (int64, error)
 	RetryJob(ctx context.Context, id int64) error
 	DiscardJob(ctx context.Context, id int64) error
 	PostDraft(ctx context.Context, id string, drop []string) (runner.PostResult, error)
@@ -320,18 +320,22 @@ type Model struct {
 	wbMode       int // 0=PR list, 1=All jobs queue
 	queueFilter  int
 
-	enqueuePR        string
-	enqueueModel     string
-	enqueueEffort    string
-	enqueueFull      bool
-	enqueueAdvOpen   bool
-	enqueueModeIdx   int
-	selectedEnqRepo  string
-	manualRepoOpen   bool
-	customModelOpen  bool
-	customProvOpen   bool
-	customLabelOpen  bool
-	advRepoRulesOpen bool
+	enqueuePR      string
+	enqueueModel   string
+	enqueueEffort  string
+	enqueueFull    bool
+	enqueueAdvOpen bool
+	enqueueModeIdx int
+	// enqueueIntensityIdx and rerunIntensityIdx index intensityChoices; 0
+	// follows the configured intensity.
+	enqueueIntensityIdx int
+	rerunIntensityIdx   int
+	selectedEnqRepo     string
+	manualRepoOpen      bool
+	customModelOpen     bool
+	customProvOpen      bool
+	customLabelOpen     bool
+	advRepoRulesOpen    bool
 
 	// UI-thread-only config editor state (never mutated by background goroutines).
 	cfgFormInit      bool
@@ -1006,9 +1010,9 @@ func (m *Model) ActionError() error {
 	return m.actionErr
 }
 
-func (m *Model) Enqueue(ctx context.Context, repo string, number int) error {
+func (m *Model) Enqueue(ctx context.Context, repo string, number int, intensity string) error {
 	m.beginAction()
-	_, err := m.client.EnqueueJob(ctx, repo+"#"+fmt.Sprint(number), "", "", "", "", false)
+	_, err := m.client.EnqueueJob(ctx, repo+"#"+fmt.Sprint(number), "", "", "", "", intensity, false)
 	return m.record(err)
 }
 
@@ -1281,51 +1285,65 @@ func (m *Model) ConfirmPublish(ctx context.Context, confirm *publishConfirmation
 }
 
 type configForm struct {
-	Model          string
-	EffortIdx      int // 0=auto, 1=low, 2=medium, 3=high
-	LangIdx        int // 0=zh, 1=ja, 2=en
-	PlanIdx        int // 0=survey, 1=groups
-	Concurrency    string
-	IdleTimeout    string
-	Timeout        string
-	WatchInterval  string
-	WatchWhoIdx    int // 0=mine, 1=requested, 2=all
-	WatchAuthors   string
-	WatchOwners    string
-	WatchDebounce  string
-	WatchMaxJobs   string
-	WatchTimeout   string
-	WatchAutoPost  bool
-	LimitPerHour   string
-	LimitPerDay    string
-	LogsKeepDays   string
-	LabelApproved  string
-	LabelChanges   string
-	LabelDecision  string
-	LabelReReview  string
-	LabelReviewer  string
-	Repos          []store.RepoConfig
-	Providers      []store.ProviderConfig
-	People         []store.PersonConfig
-	Models         map[string]store.ModelSettings
-	NewRepoName    string
-	NewRepoPath    string
-	NewRepoWatch   bool
-	NewProvName    string
-	NewProvProto   string
-	NewProvURL     string
-	NewProvKeyEnv  string
-	NewPersonLogin string
-	NewPersonModel string
+	Model              string
+	EffortIdx          int // 0=auto, 1=low, 2=medium, 3=high
+	LangIdx            int // 0=zh, 1=ja, 2=en
+	PlanIdx            int // 0=survey, 1=groups
+	IntensityIdx       int // 0=light, 1=medium, 2=heavy
+	Concurrency        string
+	IdleTimeout        string
+	Timeout            string
+	WatchInterval      string
+	WatchWhoIdx        int // 0=mine, 1=requested, 2=all
+	WatchAuthors       string
+	WatchOwners        string
+	WatchDebounce      string
+	WatchMaxJobs       string
+	WatchTimeout       string
+	WatchAutoPost      bool
+	WatchWaitForChecks bool
+	LimitPerHour       string
+	LimitPerDay        string
+	LogsKeepDays       string
+	LabelApproved      string
+	LabelChanges       string
+	LabelDecision      string
+	LabelReReview      string
+	LabelReviewer      string
+	Repos              []store.RepoConfig
+	Providers          []store.ProviderConfig
+	People             []store.PersonConfig
+	Models             map[string]store.ModelSettings
+	NewRepoName        string
+	NewRepoPath        string
+	NewRepoWatch       bool
+	NewProvName        string
+	NewProvProto       string
+	NewProvURL         string
+	NewProvKeyEnv      string
+	NewPersonLogin     string
+	NewPersonModel     string
 }
 
 var (
 	effortValues = []string{"", "low", "medium", "high"}
 	langValues   = []string{"zh", "ja", "en"}
 	planValues   = []string{"survey", "groups"}
-	whoValues    = []string{"mine", "requested", "all"}
-	knownRoles   = []string{"OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR", "FIRST_TIMER", "NONE"}
+	// intensityValues is the global setting; intensityChoices adds the
+	// per-PR "follow config" option in front.
+	intensityValues  = []string{store.IntensityLight, store.IntensityMedium, store.IntensityHeavy}
+	intensityChoices = []string{"", store.IntensityLight, store.IntensityMedium, store.IntensityHeavy}
+	whoValues        = []string{"mine", "requested", "all"}
+	knownRoles       = []string{"OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR", "FIRST_TIMER", "NONE"}
 )
+
+func intensityChoice(idx int) string {
+	return intensityChoices[max(0, min(idx, len(intensityChoices)-1))]
+}
+
+func (m *Model) intensityChoiceLabels() []string {
+	return []string{m.Text("intensityDefault"), m.Text("intensityLight"), m.Text("intensityMedium"), m.Text("intensityHeavy")}
+}
 
 func indexOfStr(list []string, val string) int {
 	for i, s := range list {
@@ -1380,34 +1398,36 @@ func newConfigForm(cfg store.Config) configForm {
 		authors = []string{"OWNER", "MEMBER", "COLLABORATOR"}
 	}
 	f := configForm{
-		Model:         cfg.Model,
-		EffortIdx:     indexOfStr(effortValues, cfg.Effort),
-		LangIdx:       indexOfStr(langValues, cfg.Language),
-		PlanIdx:       indexOfStr(planValues, cfg.Plan),
-		Concurrency:   intToStr(cfg.Concurrency),
-		IdleTimeout:   cfg.IdleTimeout,
-		Timeout:       cfg.Timeout,
-		WatchInterval: cfg.Watch.Interval,
-		WatchWhoIdx:   indexOfStr(whoValues, cfg.Watch.Who),
-		WatchAuthors:  strings.Join(authors, ", "),
-		WatchOwners:   strings.Join(cfg.Watch.Owners, ", "),
-		WatchDebounce: cfg.Watch.Debounce,
-		WatchMaxJobs:  intToStr(cfg.Watch.MaxJobs),
-		WatchTimeout:  cfg.Watch.JobTimeout,
-		WatchAutoPost: cfg.Watch.AutoPost,
-		LimitPerHour:  intToStr(cfg.Watch.Limits.PerHour),
-		LimitPerDay:   intToStr(cfg.Watch.Limits.PerDay),
-		LogsKeepDays:  intToStr(cfg.Logs.KeepDays),
-		LabelApproved: cfg.Labels.Approved,
-		LabelChanges:  cfg.Labels.ChangesRequested,
-		LabelDecision: cfg.Labels.NeedsDecision,
-		LabelReReview: cfg.Labels.ReReview,
-		LabelReviewer: cfg.Labels.Reviewer,
-		Repos:         append([]store.RepoConfig(nil), cfg.Repos...),
-		Providers:     append([]store.ProviderConfig(nil), cfg.Providers...),
-		People:        append([]store.PersonConfig(nil), cfg.People...),
-		NewRepoWatch:  true,
-		NewProvProto:  "openai-responses",
+		Model:              cfg.Model,
+		EffortIdx:          indexOfStr(effortValues, cfg.Effort),
+		LangIdx:            indexOfStr(langValues, cfg.Language),
+		PlanIdx:            indexOfStr(planValues, cfg.Plan),
+		IntensityIdx:       indexOfStr(intensityValues, cfg.Intensity),
+		Concurrency:        intToStr(cfg.Concurrency),
+		IdleTimeout:        cfg.IdleTimeout,
+		Timeout:            cfg.Timeout,
+		WatchInterval:      cfg.Watch.Interval,
+		WatchWhoIdx:        indexOfStr(whoValues, cfg.Watch.Who),
+		WatchAuthors:       strings.Join(authors, ", "),
+		WatchOwners:        strings.Join(cfg.Watch.Owners, ", "),
+		WatchDebounce:      cfg.Watch.Debounce,
+		WatchMaxJobs:       intToStr(cfg.Watch.MaxJobs),
+		WatchTimeout:       cfg.Watch.JobTimeout,
+		WatchAutoPost:      cfg.Watch.AutoPost,
+		WatchWaitForChecks: cfg.Watch.WaitForChecks == nil || *cfg.Watch.WaitForChecks,
+		LimitPerHour:       intToStr(cfg.Watch.Limits.PerHour),
+		LimitPerDay:        intToStr(cfg.Watch.Limits.PerDay),
+		LogsKeepDays:       intToStr(cfg.Logs.KeepDays),
+		LabelApproved:      cfg.Labels.Approved,
+		LabelChanges:       cfg.Labels.ChangesRequested,
+		LabelDecision:      cfg.Labels.NeedsDecision,
+		LabelReReview:      cfg.Labels.ReReview,
+		LabelReviewer:      cfg.Labels.Reviewer,
+		Repos:              append([]store.RepoConfig(nil), cfg.Repos...),
+		Providers:          append([]store.ProviderConfig(nil), cfg.Providers...),
+		People:             append([]store.PersonConfig(nil), cfg.People...),
+		NewRepoWatch:       true,
+		NewProvProto:       "openai-responses",
 	}
 	if len(cfg.Models) > 0 {
 		f.Models = make(map[string]store.ModelSettings, len(cfg.Models))
@@ -1469,6 +1489,7 @@ func (f configForm) toConfig(base store.Config) (store.Config, error) {
 	cfg.Effort = effortValues[max(0, min(f.EffortIdx, len(effortValues)-1))]
 	cfg.Language = langValues[max(0, min(f.LangIdx, len(langValues)-1))]
 	cfg.Plan = planValues[max(0, min(f.PlanIdx, len(planValues)-1))]
+	cfg.Intensity = intensityValues[max(0, min(f.IntensityIdx, len(intensityValues)-1))]
 	cfg.Concurrency = concurrency
 	cfg.IdleTimeout = strings.TrimSpace(f.IdleTimeout)
 	cfg.Timeout = strings.TrimSpace(f.Timeout)
@@ -1495,6 +1516,8 @@ func (f configForm) toConfig(base store.Config) (store.Config, error) {
 	cfg.Watch.MaxJobs = maxJobs
 	cfg.Watch.JobTimeout = strings.TrimSpace(f.WatchTimeout)
 	cfg.Watch.AutoPost = f.WatchAutoPost
+	waitForChecks := f.WatchWaitForChecks
+	cfg.Watch.WaitForChecks = &waitForChecks
 	cfg.Watch.Limits.PerHour = perHour
 	cfg.Watch.Limits.PerDay = perDay
 	cfg.Logs.KeepDays = keepDays
@@ -1614,9 +1637,9 @@ func (m *Model) JumpToLimits() {
 	}
 }
 
-func (m *Model) EnqueueCustom(ctx context.Context, pr, model, effort string, full bool) error {
+func (m *Model) EnqueueCustom(ctx context.Context, pr, model, effort, intensity string, full bool) error {
 	m.beginAction()
-	_, err := m.client.EnqueueJob(ctx, strings.TrimSpace(pr), strings.TrimSpace(model), strings.TrimSpace(effort), "", "", full)
+	_, err := m.client.EnqueueJob(ctx, strings.TrimSpace(pr), strings.TrimSpace(model), strings.TrimSpace(effort), "", "", intensity, full)
 	return m.record(err)
 }
 

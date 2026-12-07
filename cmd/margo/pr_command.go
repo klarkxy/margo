@@ -78,14 +78,15 @@ func runPR(args []string) int {
 	modelFlag := fs.String("model", "", "model id")
 	effortFlag := fs.String("effort", "", "reasoning effort")
 	planFlag := fs.String("plan", "", "planning mode: survey or groups")
-	timeoutFlag := fs.String("timeout", "", "whole review timeout")
+	timeoutFlag := fs.String("timeout", "", "active review time limit (time waiting for a worker slot does not count)")
+	intensityFlag := fs.String("intensity", "", "review intensity: light, medium, or heavy")
 	queue := fs.Bool("queue", false, "queue review in margo serve")
 	full := fs.Bool("full", false, "force a full review")
-	if err := fs.Parse(interspersedFlagArgs(args, map[string]bool{"model": true, "effort": true, "plan": true, "timeout": true})); err != nil {
+	if err := fs.Parse(interspersedFlagArgs(args, map[string]bool{"model": true, "effort": true, "plan": true, "timeout": true, "intensity": true})); err != nil {
 		return flagExitCode(err)
 	}
 	if fs.NArg() != 1 {
-		fmt.Fprintln(os.Stderr, "usage: margo pr <owner/repo#N | PR URL> [--json] [--model ID] [--effort LEVEL] [--plan survey|groups] [--timeout DURATION] [--full] [--queue] [-v]")
+		fmt.Fprintln(os.Stderr, "usage: margo pr <owner/repo#N | PR URL> [--json] [--model ID] [--effort LEVEL] [--plan survey|groups] [--intensity light|medium|heavy] [--timeout DURATION] [--full] [--queue] [-v]")
 		return 2
 	}
 	owner, repo, number, err := gh.ParseRef(fs.Arg(0))
@@ -103,7 +104,7 @@ func runPR(args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
 	}
-	req := runner.PRRequest{Owner: owner, Repo: repo, Number: number, Model: *modelFlag, Effort: *effortFlag, Plan: *planFlag, Timeout: *timeoutFlag, Full: *full}
+	req := runner.PRRequest{Owner: owner, Repo: repo, Number: number, Model: *modelFlag, Effort: *effortFlag, Plan: *planFlag, Timeout: *timeoutFlag, Full: *full, Intensity: *intensityFlag}
 	if err := runner.ValidatePRRequest(cfg, req); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return exitCode(err)
@@ -115,7 +116,7 @@ func runPR(args []string) int {
 			return 1
 		}
 		ctx := context.Background()
-		id, err := client.EnqueueJob(ctx, owner+"/"+repo+"#"+strconv.Itoa(number), *modelFlag, *effortFlag, *planFlag, *timeoutFlag, *full)
+		id, err := client.EnqueueJob(ctx, owner+"/"+repo+"#"+strconv.Itoa(number), *modelFlag, *effortFlag, *planFlag, *timeoutFlag, *intensityFlag, *full)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			var apiErr *api.Error
@@ -148,7 +149,7 @@ func runPR(args []string) int {
 	defer db.Close()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	requestJSON, _ := json.Marshal(map[string]any{"model": *modelFlag, "effort": *effortFlag, "plan": *planFlag, "timeout": *timeoutFlag, "full": *full})
+	requestJSON, _ := json.Marshal(map[string]any{"model": *modelFlag, "effort": *effortFlag, "plan": *planFlag, "timeout": *timeoutFlag, "full": *full, "intensity": *intensityFlag})
 	jobID, err := db.StartDirectJob(owner+"/"+repo, number, string(requestJSON))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)

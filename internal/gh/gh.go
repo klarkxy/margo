@@ -77,6 +77,7 @@ type PR struct {
 	Author  string
 	State   string
 	Draft   bool
+	Locked  bool
 	HTMLURL string
 	HeadSHA string
 	BaseSHA string
@@ -615,6 +616,7 @@ func (c *Client) GetPR(ctx context.Context, owner, repo string, number int) (PR,
 		Body    string `json:"body"`
 		State   string `json:"state"`
 		Draft   bool   `json:"draft"`
+		Locked  bool   `json:"locked"`
 		HTMLURL string `json:"html_url"`
 		User    struct {
 			Login string `json:"login"`
@@ -637,6 +639,7 @@ func (c *Client) GetPR(ctx context.Context, owner, repo string, number int) (PR,
 		Author:  payload.User.Login,
 		State:   payload.State,
 		Draft:   payload.Draft,
+		Locked:  payload.Locked,
 		HTMLURL: payload.HTMLURL,
 		HeadSHA: payload.Head.SHA,
 		BaseSHA: payload.Base.SHA,
@@ -742,7 +745,31 @@ func (c *Client) ReviewAuthoredByViewer(ctx context.Context, nodeID string) (boo
 
 var issueRefPattern = regexp.MustCompile(`(?i)(?:https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/(?:issues|pull)/([0-9]+)\b|([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)#([0-9]+)\b|#([0-9]+)\b)`)
 
+// stripCodeSpans blanks out fenced code blocks and inline code spans so
+// issue references inside quoted code are not followed.
+func stripCodeSpans(body string) string {
+	var out strings.Builder
+	inFence := false
+	for _, line := range strings.SplitAfter(body, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
+			inFence = !inFence
+			out.WriteString("\n")
+			continue
+		}
+		if inFence {
+			out.WriteString("\n")
+			continue
+		}
+		out.WriteString(line)
+	}
+	return inlineCodePattern.ReplaceAllString(out.String(), " ")
+}
+
+var inlineCodePattern = regexp.MustCompile("`+[^`]*`+")
+
 func IssueRefs(body, owner, repo string, self int) []int {
+	body = stripCodeSpans(body)
 	matches := issueRefPattern.FindAllStringSubmatchIndex(body, -1)
 	seen := map[int]bool{}
 	var out []int
@@ -765,6 +792,9 @@ func IssueRefs(body, owner, repo string, self int) []int {
 			}
 			sameRepo = true
 			numberText = body[m[14]:m[15]]
+			if len(numberText) > 1 && numberText[0] == '0' {
+				continue
+			}
 		}
 		if !sameRepo {
 			continue
@@ -842,6 +872,7 @@ type Pull struct {
 	HeadSHA            string    `json:"head_sha"`
 	BaseRef            string    `json:"base_ref"`
 	Draft              bool      `json:"draft"`
+	Locked             bool      `json:"locked"`
 	RequestedReviewers []string  `json:"requested_reviewers,omitempty"`
 	UpdatedAt          time.Time `json:"updated_at"`
 }
@@ -864,6 +895,7 @@ type pullPayload struct {
 	HTMLURL           string    `json:"html_url"`
 	AuthorAssociation string    `json:"author_association"`
 	Draft             bool      `json:"draft"`
+	Locked            bool      `json:"locked"`
 	UpdatedAt         time.Time `json:"updated_at"`
 	User              struct {
 		Login string `json:"login"`
@@ -890,6 +922,7 @@ func pullFromPayload(payload pullPayload) Pull {
 		HeadSHA:           payload.Head.SHA,
 		BaseRef:           payload.Base.Ref,
 		Draft:             payload.Draft,
+		Locked:            payload.Locked,
 		UpdatedAt:         payload.UpdatedAt,
 	}
 	for _, reviewer := range payload.RequestedReviewers {

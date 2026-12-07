@@ -69,6 +69,10 @@ type postTestServer struct {
 	failRemoveLabels    bool
 	labelAddErrorStatus int
 	rateLimitLabelAdd   bool
+	locked              bool
+	failReplies         bool
+	failRepoLabels      bool
+	failAddLabels       bool
 }
 
 func newPostTestServer(t *testing.T, headSHA, state string) *postTestServer {
@@ -98,12 +102,16 @@ func newPostTestServer(t *testing.T, headSHA, state string) *postTestServer {
 			ts.gets++
 			ts.mu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
+			ts.mu.Lock()
+			locked := ts.locked
+			ts.mu.Unlock()
 			payload := map[string]any{
 				"number":   7,
 				"title":    "title",
 				"body":     "body",
 				"state":    state,
 				"draft":    false,
+				"locked":   locked,
 				"html_url": "https://example.test/o/r/pull/7",
 				"user":     map[string]any{"login": "alice"},
 				"head":     map[string]any{"sha": headSHA},
@@ -419,6 +427,12 @@ func writeLabelNames(w http.ResponseWriter, names []string) {
 	}
 	data, _ := json.Marshal(items)
 	_, _ = w.Write(data)
+}
+
+func (ts *postTestServer) setLocked(locked bool) {
+	ts.mu.Lock()
+	ts.locked = locked
+	ts.mu.Unlock()
 }
 
 func (ts *postTestServer) counts() (gets, posts int) {

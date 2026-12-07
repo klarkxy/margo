@@ -70,7 +70,7 @@ func run(args []string) int {
 	modelFlag := fs.String("model", "", "model id")
 	effortFlag := fs.String("effort", "", "reasoning effort")
 	planFlag := fs.String("plan", "", "planning mode")
-	timeoutFlag := fs.String("timeout", "", "whole review timeout")
+	timeoutFlag := fs.String("timeout", "", "active review time limit (time waiting for a worker slot does not count)")
 	outFlag := fs.String("out", "", "output directory")
 	if err := fs.Parse(args[2:]); err != nil {
 		return 2
@@ -131,6 +131,7 @@ func run(args []string) int {
 		Language:      cfg.Language,
 		Plan:          plan,
 		Concurrency:   cfg.Concurrency,
+		MaxGroups:     store.IntensityMaxGroups(store.ResolveIntensity(cfg.Intensity, "")),
 		ContextWindow: resolved.ContextWindow,
 		IdleTimeout:   settings.IdleTimeout,
 		Timeout:       settings.Timeout,

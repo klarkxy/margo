@@ -371,12 +371,13 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 	})
 	h.mux.HandleFunc("POST /api/jobs", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			PR      string `json:"pr"`
-			Model   string `json:"model"`
-			Effort  string `json:"effort"`
-			Plan    string `json:"plan"`
-			Timeout string `json:"timeout"`
-			Full    bool   `json:"full"`
+			PR        string `json:"pr"`
+			Model     string `json:"model"`
+			Effort    string `json:"effort"`
+			Plan      string `json:"plan"`
+			Timeout   string `json:"timeout"`
+			Full      bool   `json:"full"`
+			Intensity string `json:"intensity"`
 		}
 		if !decode(w, r, &body) {
 			return
@@ -391,12 +392,12 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 			writeError(w, err)
 			return
 		}
-		req := runner.PRRequest{Owner: owner, Repo: repo, Number: number, Model: body.Model, Effort: body.Effort, Plan: body.Plan, Timeout: body.Timeout, Full: body.Full}
+		req := runner.PRRequest{Owner: owner, Repo: repo, Number: number, Model: body.Model, Effort: body.Effort, Plan: body.Plan, Timeout: body.Timeout, Full: body.Full, Intensity: body.Intensity}
 		if err := runner.ValidatePRRequest(config, req); err != nil {
 			writeError(w, err)
 			return
 		}
-		request, _ := json.Marshal(map[string]any{"model": body.Model, "effort": body.Effort, "plan": body.Plan, "timeout": body.Timeout, "full": body.Full})
+		request, _ := json.Marshal(map[string]any{"model": body.Model, "effort": body.Effort, "plan": body.Plan, "timeout": body.Timeout, "full": body.Full, "intensity": body.Intensity})
 		// Preempt any stale running service job for this PR so manual enqueue takes over promptly.
 		_ = db.RequestCancel(owner+"/"+repo, number, store.CancelStop)
 		id, err := db.EnqueueJob(store.JobKindQueued, owner+"/"+repo, number, "", string(request))
@@ -839,14 +840,16 @@ func DiscoverIn(stateDir string) (*Client, error) {
 func discoverIn(ctx context.Context, stateDir string) (*Client, error) {
 	data, err := os.ReadFile(filepath.Join(stateDir, "serve.json"))
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, os.ErrNotExist) || isSharingViolation(err) {
 			return nil, ErrNotRunning
 		}
 		return nil, err
 	}
 	var info serveInfo
 	if err := json.Unmarshal(data, &info); err != nil || info.Addr == "" || info.Token == "" {
-		return nil, errors.New("invalid margo service discovery file (serve.json)")
+		// A partially written discovery file is the service still starting
+		// up, not a hard error.
+		return nil, ErrNotRunning
 	}
 	client := &Client{base: "http://" + info.Addr, token: info.Token, http: &http.Client{}, etags: map[string]clientCachedEntry{}}
 	if _, err := client.Status(ctx); err != nil {
@@ -949,11 +952,11 @@ func (c *Client) Status(ctx context.Context) (Status, error) {
 	return out, c.do(ctx, "GET", "/api/status", nil, &out)
 }
 
-func (c *Client) EnqueueJob(ctx context.Context, pr, model, effort, plan, timeout string, full bool) (int64, error) {
+func (c *Client) EnqueueJob(ctx context.Context, pr, model, effort, plan, timeout, intensity string, full bool) (int64, error) {
 	var out struct {
 		JobID int64 `json:"job_id"`
 	}
-	err := c.do(ctx, "POST", "/api/jobs", map[string]any{"pr": pr, "model": model, "effort": effort, "plan": plan, "timeout": timeout, "full": full}, &out)
+	err := c.do(ctx, "POST", "/api/jobs", map[string]any{"pr": pr, "model": model, "effort": effort, "plan": plan, "timeout": timeout, "full": full, "intensity": intensity}, &out)
 	return out.JobID, err
 }
 

@@ -70,6 +70,7 @@ type Draft struct {
 	Model                string            `json:"model"`
 	Effort               string            `json:"effort"`
 	Plan                 string            `json:"plan"`
+	Intensity            string            `json:"intensity,omitempty"`
 	Language             string            `json:"language"`
 	Status               string            `json:"status"`
 	Posting              bool              `json:"-"`

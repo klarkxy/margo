@@ -1518,6 +1518,27 @@ func (m *Model) configSubModel(c *ui.Context) {
 					m.autoSaveForm()
 				}
 			})
+
+		ui.Column(c).
+			Grow(1).
+			MinWidth(210).
+			Padding(12, 14, 12, 14).
+			Gap(8).
+			Draw(func(p *ui.Painter, r ui.Rect) {
+				drawChamferSurface(p, r, 10, pal.Surface, pal.Border, pal.BorderStrong, accentTop, 2, false, false, ui.Transparent)
+			}).
+			Children(func() {
+				ui.Text(c, m.Text("cfgIntensity")).FontSize(12).Bold().TextColor(pal.Muted)
+				prev := m.cfgForm.IntensityIdx
+				dohnaSegmented(c, &m.cfgForm.IntensityIdx, []string{
+					m.Text("intensityLight"),
+					m.Text("intensityMedium"),
+					m.Text("intensityHeavy"),
+				}, "cfg-intensity")
+				if m.cfgForm.IntensityIdx != prev {
+					m.autoSaveForm()
+				}
+			})
 	})
 
 	// 4. Concurrency & Total Timeout Pill Tiles
@@ -1658,6 +1679,11 @@ func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay,
 					m.cfgForm.WatchAutoPost = false
 					m.autoSaveForm()
 				}
+			}
+			waitForChecks := m.cfgForm.WatchWaitForChecks
+			if dohnaSwitch(c, &waitForChecks, m.Text("cfgWaitForChecks")).Changed() {
+				m.cfgForm.WatchWaitForChecks = waitForChecks
+				m.autoSaveForm()
 			}
 			ui.Spacer(c)
 			ui.Text(c, m.Text("cfgWhoLinkHint")).FontSize(11.5).TextColor(pal.Muted)

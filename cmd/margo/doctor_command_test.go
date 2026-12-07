@@ -96,6 +96,7 @@ func TestDoctorDaemonDiscoveryHonorsCancellation(t *testing.T) {
 }
 
 func TestDoctorOnlyUsesCurrentCompleteDaemonAccess(t *testing.T) {
+	store.IsolateUserDirsForTest(t)
 	for _, tc := range []struct {
 		name, active, repo, owner string
 		watched                   []string

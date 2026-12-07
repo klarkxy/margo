@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"testing"
 	"time"
 
 	"github.com/gofrs/flock"
@@ -138,15 +139,16 @@ func FindPerson(cfg Config, login string) *PersonConfig {
 }
 
 type WatchConfig struct {
-	Interval   string   `json:"interval"`
-	Who        string   `json:"who"`
-	Authors    []string `json:"authors"`
-	Debounce   string   `json:"debounce"`
-	MaxJobs    int      `json:"max_jobs"`
-	JobTimeout string   `json:"job_timeout"`
-	AutoPost   bool     `json:"auto_post"`
-	Owners     []string `json:"owners,omitempty"`
-	Limits     struct {
+	Interval      string   `json:"interval"`
+	Who           string   `json:"who"`
+	Authors       []string `json:"authors"`
+	Debounce      string   `json:"debounce"`
+	MaxJobs       int      `json:"max_jobs"`
+	JobTimeout    string   `json:"job_timeout"`
+	AutoPost      bool     `json:"auto_post"`
+	WaitForChecks *bool    `json:"wait_for_checks,omitempty"`
+	Owners        []string `json:"owners,omitempty"`
+	Limits        struct {
 		PerHour int `json:"per_hour"`
 		PerDay  int `json:"per_day"`
 	} `json:"limits"`
@@ -190,6 +192,7 @@ type Config struct {
 	Language         string                   `json:"language"`
 	Concurrency      int                      `json:"concurrency"`
 	Plan             string                   `json:"plan"`
+	Intensity        string                   `json:"intensity,omitempty"`
 	IdleTimeout      string                   `json:"idle_timeout,omitempty"`
 	Timeout          string                   `json:"timeout,omitempty"`
 	Models           map[string]ModelSettings `json:"models,omitempty"`
@@ -203,6 +206,33 @@ type Config struct {
 	GitHub           GitHubConfig             `json:"github,omitempty"`
 }
 
+// IsolateUserDirsForTest redirects every environment variable the user
+// configuration, cache and magpie settings resolution consults to a test
+// temporary directory, so the test satisfies the testUserDirGuard isolation
+// requirement.
+func IsolateUserDirsForTest(t testing.TB) {
+	t.Helper()
+	dir := t.TempDir()
+	for _, key := range []string{"APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "HOME", "USERPROFILE"} {
+		t.Setenv(key, dir)
+	}
+}
+
+// testUserDirGuard panics when a test resolves the real user configuration
+// or cache directory. Tests must isolate themselves with SetConfigDirForTest
+// or SetCacheDirForTest, or with IsolateUserDirsForTest, so nothing reads or
+// migrates the configuration of a running service.
+func testUserDirGuard(kind, dir string) {
+	if !testing.Testing() {
+		return
+	}
+	tmp := os.TempDir()
+	if rel, err := filepath.Rel(tmp, dir); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return
+	}
+	panic(fmt.Sprintf("test resolved the real user %s dir %s; isolate it with a test override or store.IsolateUserDirsForTest", kind, dir))
+}
+
 func ConfigDir() (string, error) {
 	testConfigDir.RLock()
 	override := testConfigDir.dir
@@ -214,7 +244,9 @@ func ConfigDir() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(dir, "margo"), nil
+	dir = filepath.Join(dir, "margo")
+	testUserDirGuard("config", dir)
+	return dir, nil
 }
 
 var testConfigDir struct {
@@ -262,7 +294,9 @@ func CacheDir() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(dir, "margo"), nil
+	dir = filepath.Join(dir, "margo")
+	testUserDirGuard("cache", dir)
+	return dir, nil
 }
 
 func ConfigPath() (string, error) {
@@ -630,6 +664,9 @@ func validateConfig(cfg Config) error {
 	}
 	if cfg.Plan != "" && cfg.Plan != "survey" && cfg.Plan != "groups" {
 		return fmt.Errorf("invalid plan %q (must be survey or groups)", cfg.Plan)
+	}
+	if !ValidIntensity(cfg.Intensity) {
+		return fmt.Errorf("invalid intensity %q (must be light, medium, or heavy)", cfg.Intensity)
 	}
 	for _, repo := range cfg.Repos {
 		name := strings.TrimSpace(repo.Name)

@@ -764,6 +764,7 @@ func (m *Model) sidebarEnqueueBox(c *ui.Context, cfg store.Config, allGroups []R
 				m.Text("modeDeep"),
 				m.Text("modeFast"),
 			}, "wb-enq-mode")
+			dohnaSegmented(c, &m.enqueueIntensityIdx, m.intensityChoiceLabels(), "wb-enq-intensity")
 
 			for _, cand := range candidates {
 				cand := cand
@@ -782,9 +783,10 @@ func (m *Model) sidebarEnqueueBox(c *ui.Context, cfg store.Config, allGroups []R
 						if dohnaButtonSmall(c, m.Text("quickEnqueueBtn"), variantPrimary).Clicked() {
 							ref := fmt.Sprintf("%s#%d", cand.Repo, cand.Number)
 							eff, full := m.enqueueModeParams()
+							intensity := intensityChoice(m.enqueueIntensityIdx)
 							m.Select(cand.Repo, cand.Number)
 							m.Run(func(ctx context.Context) error {
-								return m.EnqueueCustom(ctx, ref, "", eff, full)
+								return m.EnqueueCustom(ctx, ref, "", eff, intensity, full)
 							})
 						}
 					})
@@ -835,9 +837,10 @@ func (m *Model) sidebarEnqueueBox(c *ui.Context, cfg store.Config, allGroups []R
 									_ = m.record(err)
 								} else {
 									eff, full := m.enqueueModeParams()
+									intensity := intensityChoice(m.enqueueIntensityIdx)
 									m.enqueuePR = ""
 									m.Run(func(ctx context.Context) error {
-										return m.EnqueueCustom(ctx, ref, "", eff, full)
+										return m.EnqueueCustom(ctx, ref, "", eff, intensity, full)
 									})
 								}
 							}
@@ -1194,14 +1197,16 @@ func (m *Model) heroPRCard(c *ui.Context, item PRItem) {
 				ContentTransition(ui.ContentTransition{Morph: true})
 
 			if !item.hasCurrentHeadDraftWork() {
-				ui.Row(c).Gap(10).Padding(4, 0, 0, 0).Children(func() {
+				ui.Row(c).Gap(10).Padding(4, 0, 0, 0).AlignItems(ui.Center).Children(func() {
+					intensity := intensityChoice(m.rerunIntensityIdx)
 					if item.Badge == BadgeManual {
 						if dohnaButton(c, m.Text("manualTrigger")+" ->", variantPrimary).Clicked() {
-							m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, item.Repo, item.Number) })
+							m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, item.Repo, item.Number, intensity) })
 						}
 					} else if dohnaButton(c, m.Text("rerun"), variantMagenta).Clicked() {
-						m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, item.Repo, item.Number) })
+						m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, item.Repo, item.Number, intensity) })
 					}
+					dohnaSegmented(c, &m.rerunIntensityIdx, m.intensityChoiceLabels(), "pr-rerun-intensity")
 				})
 			}
 		})
@@ -1487,8 +1492,10 @@ func (m *Model) rechecksAndButtons(c *ui.Context, item PRItem) {
 	ui.Row(c).FillWidth().Gap(12).Padding(4, 0, 0, 0).AlignItems(ui.Center).Children(func() {
 		m.publishButton(c, draft.ID)
 		if item.canRerunDraft() && dohnaButtonStyled(c, m.Text("rerun"), variantMagenta, 16, 9, 13).Clicked() {
-			m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, item.Repo, item.Number) })
+			intensity := intensityChoice(m.rerunIntensityIdx)
+			m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, item.Repo, item.Number, intensity) })
 		}
+		dohnaSegmented(c, &m.rerunIntensityIdx, m.intensityChoiceLabels(), "draft-rerun-intensity")
 		ui.Spacer(c)
 		if dohnaButton(c, m.Text("discardDraft"), variantDanger).Disabled(m.isPostingDraft(draft.ID)).Clicked() {
 			m.Run(func(ctx context.Context) error { return m.DiscardDraft(ctx, draft.ID) })

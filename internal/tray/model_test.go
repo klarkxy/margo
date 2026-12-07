@@ -103,7 +103,7 @@ func (f *fakeClient) DraftPreview(_ context.Context, id string, drop []string) (
 	}
 	return store.Draft{ID: id}, "preview", nil
 }
-func (f *fakeClient) EnqueueJob(context.Context, string, string, string, string, string, bool) (int64, error) {
+func (f *fakeClient) EnqueueJob(context.Context, string, string, string, string, string, string, bool) (int64, error) {
 	return 1, nil
 }
 func (f *fakeClient) RetryJob(_ context.Context, id int64) error {

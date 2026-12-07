@@ -52,6 +52,8 @@ type Service struct {
 	workerTick  time.Duration
 
 	mu                     sync.Mutex
+	checksCache            map[string]headChecksEntry
+	checksLogged           map[string]bool
 	running                map[int64]context.CancelFunc
 	user                   string
 	repoErr                map[string]string
@@ -420,6 +422,9 @@ func (s *Service) applyPolledRepo(ctx context.Context, settings store.WatchSetti
 		}
 		tracked := matchesWho || (exists && stored.Tracked)
 		eligible := matchesWho && !ghPull.Draft && authorAllowed(settings.Authors, ghPull.AuthorAssociation)
+		if eligible && ghPull.Locked && !s.writeReviewAvailable(res.owner, res.repoName) {
+			eligible = false
+		}
 		updatedAt := ghPull.UpdatedAt
 		pull := store.Pull{Repo: res.repo, Number: ghPull.Number, Title: ghPull.Title, Author: ghPull.Author, AuthorAssociation: ghPull.AuthorAssociation, HTMLURL: ghPull.HTMLURL, HeadSHA: ghPull.HeadSHA, HeadSeenAt: &headSeen, Draft: ghPull.Draft, Tracked: tracked, Eligible: eligible, State: "open", UpdatedAt: &updatedAt}
 		if !exists || !pullUnchanged(stored, pull) {
@@ -442,8 +447,10 @@ func (s *Service) applyPolledRepo(ctx context.Context, settings store.WatchSetti
 			}
 		}
 		if eligible && now.Sub(headSeen) >= settings.Debounce && !s.db.HasDraftForHead(res.owner, res.repoName, ghPull.Number, ghPull.HeadSHA) && !s.db.HeadHandled(res.repo, ghPull.Number, ghPull.HeadSHA) {
-			if _, err := s.db.EnqueueJob(store.JobKindWatch, res.repo, ghPull.Number, ghPull.HeadSHA, ""); err == nil {
-				s.Wake()
+			if !settings.WaitForChecks || s.checksAllowEnqueue(ctx, settings, res.owner, res.repoName, res.repo, ghPull.Number, ghPull.HeadSHA, headSeen, now) {
+				if _, err := s.db.EnqueueJob(store.JobKindWatch, res.repo, ghPull.Number, ghPull.HeadSHA, ""); err == nil {
+					s.Wake()
+				}
 			}
 		}
 	}
@@ -1063,6 +1070,9 @@ func transient(err error) bool {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
+	if errors.Is(err, review.ErrReviewTimeout) {
+		return false
+	}
 	var httpErr *llm.HTTPError
 	if errors.As(err, &httpErr) && httpErr.Retryable() {
 		return true
@@ -1130,18 +1140,18 @@ func (s *Service) workOnceWithSettings(ctx context.Context, cfg store.Config, se
 	_ = s.db.ExpireDirectJobs(now.Add(-store.DirectJobHeartbeatTimeout))
 	s.cancelRequestedJobs()
 	for s.runningCount() < maxActive {
-		jobParent, releaseSlot, reserved := s.pool.TryReserve(ctx)
-		if !reserved {
+		jobParent, closeLane, admitted := s.pool.Admit(ctx)
+		if !admitted {
 			break
 		}
 		allowWatch := s.db.CountWatchStartedSince(now.Add(-time.Hour)) < settings.PerHour && s.db.CountWatchStartedSince(now.Add(-24*time.Hour)) < settings.PerDay
 		job, ok, err := s.db.ClaimNextJob(now, allowWatch, s.unclaimableRepos()...)
 		if err != nil {
-			releaseSlot()
+			closeLane()
 			return err
 		}
 		if !ok {
-			releaseSlot()
+			closeLane()
 			break
 		}
 		if job.Kind == store.JobKindWatch {
@@ -1149,18 +1159,18 @@ func (s *Service) workOnceWithSettings(ctx context.Context, cfg store.Config, se
 			if scopeErr != nil {
 				next := s.now().Add(backoff(job.Attempts))
 				_, _ = s.db.RequeueJob(job.ID, &next, job.Attempts, "")
-				releaseSlot()
+				closeLane()
 				return scopeErr
 			}
 			if reason != "" {
 				if finishErr := s.db.CancelUnstartedJob(job.ID, reason); finishErr != nil {
 					s.logf("cancel out-of-scope watch job %d: %v", job.ID, finishErr)
 				}
-				releaseSlot()
+				closeLane()
 				continue
 			}
 		}
-		s.startJob(ctx, jobParent, releaseSlot, cfg, settings, job)
+		s.startJob(ctx, jobParent, closeLane, cfg, settings, job)
 	}
 	return nil
 }
@@ -1375,7 +1385,7 @@ func (s *Service) autoPostDraft(ctx context.Context, job store.Job, draftID stri
 	}
 	postCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
-	posted, err := runner.Post(postCtx, runner.Deps{Config: cfg, DB: s.db, GitHub: s.github, SkipDraft: true, CanWriteReview: s.CanWriteReview}, draftID, nil, func(store.Draft, string) bool { return true })
+	posted, err := runner.Post(postCtx, runner.Deps{Config: cfg, DB: s.db, GitHub: s.github, SkipDraft: true, CanWriteReview: s.CanWriteReview, WriteReviewAvailable: s.writeReviewAvailable}, draftID, nil, func(store.Draft, string) bool { return true })
 	if errors.Is(err, runner.ErrDraftPR) {
 		return outcome
 	}
@@ -1399,7 +1409,7 @@ func (s *Service) autoPostDraft(ctx context.Context, job store.Job, draftID stri
 	return outcome
 }
 
-func (s *Service) startJob(parent, jobParent context.Context, releaseSlot func(), cfg store.Config, settings store.WatchSettings, job store.Job) {
+func (s *Service) startJob(parent, jobParent context.Context, closeLane func(), cfg store.Config, settings store.WatchSettings, job store.Job) {
 	jobCtx, cancel := context.WithTimeout(jobParent, settings.JobTimeout)
 	s.mu.Lock()
 	s.running[job.ID] = cancel
@@ -1413,8 +1423,8 @@ func (s *Service) startJob(parent, jobParent context.Context, releaseSlot func()
 			s.mu.Lock()
 			delete(s.running, job.ID)
 			s.mu.Unlock()
-			if releaseSlot != nil {
-				releaseSlot()
+			if closeLane != nil {
+				closeLane()
 			}
 			if wakeAfterExit {
 				s.Wake()
@@ -1442,16 +1452,17 @@ func (s *Service) startJob(parent, jobParent context.Context, releaseSlot func()
 		}()
 		owner, repoName, _ := splitRepo(job.Repo)
 		request := struct {
-			Model   string `json:"model"`
-			Effort  string `json:"effort"`
-			Plan    string `json:"plan"`
-			Timeout string `json:"timeout"`
-			Full    bool   `json:"full"`
+			Model     string `json:"model"`
+			Effort    string `json:"effort"`
+			Plan      string `json:"plan"`
+			Timeout   string `json:"timeout"`
+			Full      bool   `json:"full"`
+			Intensity string `json:"intensity"`
 		}{}
 		if job.Request != "" {
 			_ = json.Unmarshal([]byte(job.Request), &request)
 		}
-		result, err := s.review(jobCtx, runner.Deps{Config: cfg, DB: s.db, GitHub: s.github, Pool: s.pool, Tracker: jobTracker{db: s.db, job: job.ID}, Stderr: &logLineWriter{logf: s.logf, tag: fmt.Sprintf("job %d", job.ID)}}, runner.PRRequest{Owner: owner, Repo: repoName, Number: job.Number, Model: request.Model, Effort: request.Effort, Plan: request.Plan, Timeout: request.Timeout, Full: request.Full})
+		result, err := s.review(jobCtx, runner.Deps{Config: cfg, DB: s.db, GitHub: s.github, Pool: s.pool, Tracker: jobTracker{db: s.db, job: job.ID}, Stderr: &logLineWriter{logf: s.logf, tag: fmt.Sprintf("job %d", job.ID)}}, runner.PRRequest{Owner: owner, Repo: repoName, Number: job.Number, Model: request.Model, Effort: request.Effort, Plan: request.Plan, Timeout: request.Timeout, Full: request.Full, Intensity: request.Intensity})
 		update := store.JobUpdate{}
 		if result.Model != "" {
 			update.Model = &result.Model

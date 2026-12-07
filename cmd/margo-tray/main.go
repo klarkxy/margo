@@ -79,12 +79,12 @@ func (h *clientHolder) DraftPreview(ctx context.Context, id string, drop []strin
 	}
 	return c.DraftPreview(ctx, id, drop)
 }
-func (h *clientHolder) EnqueueJob(ctx context.Context, pr, m, ef, p, t string, full bool) (int64, error) {
+func (h *clientHolder) EnqueueJob(ctx context.Context, pr, m, ef, p, t, in string, full bool) (int64, error) {
 	c, e := h.get()
 	if e != nil {
 		return 0, e
 	}
-	return c.EnqueueJob(ctx, pr, m, ef, p, t, full)
+	return c.EnqueueJob(ctx, pr, m, ef, p, t, in, full)
 }
 func (h *clientHolder) RetryJob(ctx context.Context, id int64) error {
 	c, e := h.get()
