@@ -274,6 +274,11 @@ func TestPreviewDraftFailsWhenPriorFindingsCannotBeRead(t *testing.T) {
 	if preview != "" || err == nil || !strings.Contains(err.Error(), "could not read prior findings") {
 		t.Fatalf("got preview %q, error %v", preview, err)
 	}
+	draft.Posted = &store.PostRecord{Verdict: sink.VerdictApproved}
+	preview, err = PreviewDraft(db, draft, nil)
+	if err != nil || !strings.Contains(preview, "\nReview: approved\n") {
+		t.Fatalf("posted draft without rechecks should not read prior findings: preview %q, error %v", preview, err)
+	}
 }
 
 func TestReviewPRForwardsWorkerPool(t *testing.T) {

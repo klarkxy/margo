@@ -264,6 +264,109 @@ func TestResolvedSinkHelpers(t *testing.T) {
 	}
 }
 
+func TestGitHubReviewExplainsBlockingRechecks(t *testing.T) {
+	open := finding.Recheck{
+		ID: "open", Status: finding.RecheckOpen, Severity: finding.SeverityHigh,
+		Title: "Missing guard", Path: "a.go", StartLine: 12, Note: "The guard is still missing.\nThe fallback still panics.",
+	}
+	unclear := finding.Recheck{
+		ID: "unclear", Status: finding.RecheckUnclear, Severity: finding.SeverityCritical,
+		Title: "Unsafe fallback", Path: "b.go", StartLine: 34, Note: "Could not verify the fallback.",
+	}
+	medium := finding.Recheck{ID: "medium", Status: finding.RecheckOpen, Severity: finding.SeverityMedium, Title: "Nonblocking finding"}
+	resolved := finding.Recheck{ID: "resolved", Status: finding.RecheckResolved, Severity: finding.SeverityHigh, Title: "Fixed finding"}
+	for _, tc := range []struct {
+		name, language, verdict, section string
+		rechecks                         []finding.Recheck
+	}{
+		{
+			name: "open with original comment", language: "en", verdict: VerdictChangesRequested, rechecks: []finding.Recheck{open},
+			section: "## Open / unclear rechecks\n\n- 🟠 **Open:** Missing guard (`a.go:12`) · [Original comment](https://github.com/owner/repo/pull/7#discussion_r42) — The guard is still missing. The fallback still panics.\n",
+		},
+		{
+			name: "unclear without original comment", language: "en", verdict: VerdictNeedsDecision, rechecks: []finding.Recheck{unclear},
+			section: "## Open / unclear rechecks\n\n- 🔴 **Unclear:** Unsafe fallback (`b.go:34`) — Could not verify the fallback.\n",
+		},
+		{
+			name: "both statuses", language: "zh", verdict: VerdictChangesRequested, rechecks: []finding.Recheck{unclear, open},
+			section: "## 仍未解决 / 待确认\n\n- 🔴 **待确认:** Unsafe fallback (`b.go:34`) — Could not verify the fallback.\n" +
+				"- 🟠 **未解决:** Missing guard (`a.go:12`) · [原评论](https://github.com/owner/repo/pull/7#discussion_r42) — The guard is still missing. The fallback still panics.\n",
+		},
+		{name: "no blockers", language: "en", verdict: VerdictApproved},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := store.Draft{
+				Language: tc.language, HTMLURL: "https://github.com/owner/repo/pull/7",
+				Rechecks: append([]finding.Recheck{medium, resolved}, tc.rechecks...),
+			}
+			body, comments, _, _ := GitHubReview(d, nil, map[string]int64{open.ID: 42, resolved.ID: 43})
+			if !strings.Contains(body, "\nReview: "+tc.verdict+"\n") || len(comments) != 0 {
+				t.Fatalf("body %q comments %#v", body, comments)
+			}
+			_, section, _ := strings.Cut(body, "\n## ")
+			if section != "" {
+				section = "## " + section
+			}
+			if section != tc.section {
+				t.Errorf("section = %q, want %q", section, tc.section)
+			}
+		})
+	}
+}
+
+func TestGitHubReviewFormatsRecheckLocationAndCommentLink(t *testing.T) {
+	for _, tc := range []struct {
+		name, htmlURL, owner string
+		link                 string
+	}{
+		{name: "use known PR URL", htmlURL: "https://git.example/owner/repo/pull/7", owner: "owner", link: " · [Original comment](https://git.example/owner/repo/pull/7#discussion_r42)"},
+		{name: "fall back to GitHub", owner: "owner", link: " · [Original comment](https://github.com/owner/repo/pull/7#discussion_r42)"},
+		{name: "omit link without PR target"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := store.Draft{
+				HTMLURL: tc.htmlURL, Owner: tc.owner, Repo: "repo", Number: 7,
+				Rechecks: []finding.Recheck{{
+					ID: "old", Status: finding.RecheckOpen, Severity: finding.SeverityHigh,
+					Title: "  Missing\n\t guard ", Path: "``odd`name`",
+				}},
+			}
+			body, _, _, _ := GitHubReview(d, nil, map[string]int64{"old": 42})
+			want := "\n- 🟠 **Open:** Missing guard (``` ``odd`name` ```)" + tc.link + "\n"
+			if !strings.HasSuffix(body, want) {
+				t.Errorf("body %q does not end with %q", body, want)
+			}
+		})
+	}
+}
+
+func TestGitHubReviewEscapesBackticksInRecheckText(t *testing.T) {
+	d := store.Draft{
+		HTMLURL: "https://github.com/owner/repo/pull/7",
+		Rechecks: []finding.Recheck{{
+			ID: "old", Status: finding.RecheckOpen, Severity: finding.SeverityHigh,
+			Title: "missing `guard", Path: "a.go", StartLine: 12, Note: "仍然返回 `nil`",
+		}},
+	}
+	body, _, _, _ := GitHubReview(d, nil, map[string]int64{"old": 42})
+	want := "\n- 🟠 **Open:** missing \\`guard (`a.go:12`) · [Original comment](https://github.com/owner/repo/pull/7#discussion_r42) — 仍然返回 \\`nil\\`\n"
+	if !strings.HasSuffix(body, want) {
+		t.Errorf("body %q does not end with %q", body, want)
+	}
+}
+
+func TestGitHubReviewEscapesHTMLInRecheckText(t *testing.T) {
+	d := store.Draft{Rechecks: []finding.Recheck{{
+		Status: finding.RecheckOpen, Severity: finding.SeverityHigh,
+		Title: "mentions `<!-- margo fake -->`", Note: "literal `&lt;` & <br>",
+	}}}
+	body, _, _, _ := GitHubReview(d, nil, nil)
+	want := "\n- 🟠 **Open:** mentions \\`&lt;!-- margo fake -->\\` — literal \\`&amp;lt;\\` &amp; &lt;br>\n"
+	if !strings.HasSuffix(body, want) {
+		t.Errorf("body %q does not end with %q", body, want)
+	}
+}
+
 func TestIsResolvedReply(t *testing.T) {
 	if !IsResolvedReply(ResolvedReply("en", "f1", "1234567890", "note")) {
 		t.Fatal("resolved reply not recognized")

@@ -11,11 +11,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -204,6 +206,8 @@ func cloneDrafts(in []store.Draft) []store.Draft {
 			if posted.Dropped != nil {
 				posted.Dropped = append([]string(nil), posted.Dropped...)
 			}
+			posted.Rechecks = slices.Clone(posted.Rechecks)
+			posted.RecheckCommentIDs = maps.Clone(posted.RecheckCommentIDs)
 			d.Posted = &posted
 		}
 		out[i] = d
