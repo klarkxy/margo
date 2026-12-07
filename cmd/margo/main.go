@@ -45,6 +45,8 @@ func run(args []string) int {
 		return runModels(args[1:])
 	case "doctor":
 		return runDoctor(args[1:])
+	case "config":
+		return runConfig(args[1:])
 	case "help", "--help", "-h":
 		if len(args) != 1 {
 			fmt.Fprintf(os.Stderr, "unexpected argument %q\n", args[1])
@@ -77,6 +79,9 @@ func usage() {
   margo serve
   margo serve status
   margo models [--set ID] [--repo owner/repo|path]
+  margo config path
+  margo config validate [--json]
+  margo config explain [--repo owner/repo | --path DIR] [--author LOGIN] [--model ID] [--effort LEVEL] [--timeout DURATION] [--intensity LEVEL] [--json]
   margo doctor [model]
 
 With no command, margo review is implied.

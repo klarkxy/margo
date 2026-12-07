@@ -1,0 +1,181 @@
+package store
+
+import (
+	"testing"
+	"time"
+)
+
+func explainMap(t *testing.T, cfg Config, scope ExplainScope) map[string]EffectiveSetting {
+	t.Helper()
+	settings, err := ExplainConfig(cfg, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]EffectiveSetting{}
+	for _, s := range settings {
+		out[s.Key] = s
+	}
+	return out
+}
+
+func baseExplainConfig() Config {
+	cfg := Config{Model: "gpt-base", Effort: "low", Concurrency: 5}
+	cfg.Models = map[string]ModelSettings{"gpt-base": {Effort: "high", IdleTimeout: "90s"}}
+	return cfg
+}
+
+func TestExplainConfigMatchesResolvers(t *testing.T) {
+	cfg := baseExplainConfig()
+	cfg.Timeout = "30m"
+	cfg.IdleTimeout = "4m"
+	cfg.Watch.Interval = "5m"
+	cfg.Watch.JobTimeout = "1h"
+	cfg.Watch.Limits.PerHour = 7
+	cfg.Repos = []RepoConfig{{Name: "o/r", Model: "gpt-repo", Effort: "medium"}}
+	cfg.People = []PersonConfig{{Login: "me", Model: "gpt-person", Effort: "xhigh"}}
+
+	run, err := ResolveRun(cfg, &cfg.Repos[0], &cfg.People[0], RunFlags{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := explainMap(t, cfg, ExplainScope{Repo: &cfg.Repos[0], RepoIndex: 0, Person: &cfg.People[0], PersonIndex: 0})
+	if got["model"].Value != run.Model || got["model"].Value != "gpt-repo" {
+		t.Errorf("model %#v", got["model"])
+	}
+	if got["model"].Source != `repos[0] (o/r)` {
+		t.Errorf("model source %q", got["model"].Source)
+	}
+	if got["effort"].Value != "medium" || got["effort"].Source != `repos[0] (o/r)` {
+		t.Errorf("effort %#v", got["effort"])
+	}
+	if got["idle_timeout"].Value != run.IdleTimeout.String() || got["idle_timeout"].Source != "config" {
+		t.Errorf("idle %#v resolver %v", got["idle_timeout"], run.IdleTimeout)
+	}
+	if got["timeout"].Value != "30m0s" || got["timeout"].Source != "config" {
+		t.Errorf("timeout %#v", got["timeout"])
+	}
+	if got["watch.max_jobs"].Value != "5" || got["watch.max_jobs"].Source != "inherited from concurrency" {
+		t.Errorf("max_jobs %#v", got["watch.max_jobs"])
+	}
+
+	// Flags win over repo/person.
+	got = explainMap(t, cfg, ExplainScope{Repo: &cfg.Repos[0], RepoIndex: 0, Person: &cfg.People[0], PersonIndex: 0, Flags: RunFlags{Model: "gpt-flag", Effort: "flaglow", Timeout: "1h"}})
+	if got["model"].Value != "gpt-flag" || got["model"].Source != "flag" {
+		t.Errorf("flag model %#v", got["model"])
+	}
+	if got["effort"].Value != "flaglow" || got["effort"].Source != "flag" {
+		t.Errorf("flag effort %#v", got["effort"])
+	}
+	if got["timeout"].Value != time.Hour.String() || got["timeout"].Explicit != "1h" {
+		t.Errorf("flag timeout %#v", got["timeout"])
+	}
+	// models["gpt-flag"] does not exist, so effort falls back past model layer only when repo/person unset.
+}
+
+func TestExplainConfigDefaults(t *testing.T) {
+	got := explainMap(t, Config{Model: "m"}, ExplainScope{RepoIndex: -1, PersonIndex: -1})
+	checks := map[string][2]string{
+		"concurrency":           {"3", "default"},
+		"watch.max_jobs":        {"3", "default"},
+		"watch.debounce":        {"3m0s", "default"},
+		"watch.job_timeout":     {"45m0s", "default"},
+		"watch.interval":        {"2m0s", "default"},
+		"watch.who":             {"mine", "default"},
+		"watch.limits.per_hour": {"3", "default"},
+		"watch.limits.per_day":  {"20", "default"},
+		"watch.wait_for_checks": {"true", "default"},
+		"watch.auto_post":       {"false", "default"},
+		"plan":                  {"survey", "default"},
+		"intensity":             {"light", "default"},
+		"language":              {"zh", "default"},
+		"idle_timeout":          {"2m0s", "default"},
+		"timeout":               {"no limit", "default"},
+		"logs.keep_days":        {"14", "default"},
+	}
+	for key, want := range checks {
+		s, ok := got[key]
+		if !ok {
+			t.Errorf("missing key %s", key)
+			continue
+		}
+		if s.Value != want[0] || s.Source != want[1] {
+			t.Errorf("%s = %#v, want value %q source %q", key, s, want[0], want[1])
+		}
+	}
+}
+
+func TestExplainConfigMaxJobsInheritance(t *testing.T) {
+	got := explainMap(t, Config{Model: "m", Concurrency: 5}, ExplainScope{RepoIndex: -1, PersonIndex: -1})
+	if got["watch.max_jobs"].Value != "5" || got["watch.max_jobs"].Source != "inherited from concurrency" {
+		t.Errorf("inherited %#v", got["watch.max_jobs"])
+	}
+	cfg := Config{Model: "m", Concurrency: 5}
+	cfg.Watch.MaxJobs = 2
+	got = explainMap(t, cfg, ExplainScope{RepoIndex: -1, PersonIndex: -1})
+	if got["watch.max_jobs"].Value != "2" || got["watch.max_jobs"].Source != "config" {
+		t.Errorf("explicit %#v", got["watch.max_jobs"])
+	}
+}
+
+func TestExplainConfigModelLayers(t *testing.T) {
+	cfg := Config{Model: "m", Effort: "low"}
+	cfg.Models = map[string]ModelSettings{"m": {Effort: "high"}}
+	// No repo/person: model-settings effort beats config effort.
+	got := explainMap(t, cfg, ExplainScope{RepoIndex: -1, PersonIndex: -1})
+	if got["effort"].Value != "high" || got["effort"].Source != `models["m"]` {
+		t.Errorf("model effort %#v", got["effort"])
+	}
+}
+
+func TestUnknownConfigKeys(t *testing.T) {
+	valid := []byte(`{"model":"m","watch":{"interval":"2m","limits":{"per_hour":3}},"repos":[{"name":"o/r"}],"models":{"x":{"effort":"high"}}}`)
+	keys, err := UnknownConfigKeys(valid)
+	if err != nil || len(keys) != 0 {
+		t.Fatalf("valid file: %v %#v", err, keys)
+	}
+	broken := []byte(`{"modle":"m","watch":{"max_job":2},"repos":[{"name":"o/r"},{"name":"a/b","modle":"x"}],"models":{"x":{"efort":"high"}},"unknown":1}`)
+	keys, err = UnknownConfigKeys(broken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{
+		"modle":             "model",
+		"watch.max_job":     "max_jobs",
+		"repos[1].modle":    "model",
+		`models["x"].efort`: "effort",
+		"unknown":           "",
+	}
+	if len(keys) != len(want) {
+		t.Fatalf("keys %#v", keys)
+	}
+	for _, k := range keys {
+		suggestion, ok := want[k.Path]
+		if !ok {
+			t.Errorf("unexpected key %q", k.Path)
+			continue
+		}
+		if k.Suggestion != suggestion {
+			t.Errorf("%s suggestion %q, want %q", k.Path, k.Suggestion, suggestion)
+		}
+	}
+}
+
+func TestUnknownConfigKeysInvalidJSON(t *testing.T) {
+	if _, err := UnknownConfigKeys([]byte(`{`)); err == nil {
+		t.Fatal("expected error for invalid JSON")
+	}
+}
+
+func TestExplainConfigNoProviderCredentials(t *testing.T) {
+	cfg := Config{Model: "m"}
+	cfg.Providers = []ProviderConfig{{Name: "secret-provider"}}
+	settings, err := ExplainConfig(cfg, ExplainScope{RepoIndex: -1, PersonIndex: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range settings {
+		if s.Key == "providers" || s.Value == "secret-provider" {
+			t.Errorf("provider data leaked: %#v", s)
+		}
+	}
+}

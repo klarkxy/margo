@@ -142,6 +142,13 @@ func (h *clientHolder) Config(ctx context.Context) (api.ConfigSnapshot, error) {
 	}
 	return c.Config(ctx)
 }
+func (h *clientHolder) ConfigEffective(ctx context.Context) (api.EffectiveConfig, error) {
+	c, e := h.get()
+	if e != nil {
+		return api.EffectiveConfig{}, e
+	}
+	return c.ConfigEffective(ctx)
+}
 func (h *clientHolder) GitHubIdentity(ctx context.Context) (string, error) {
 	c, e := h.get()
 	if e != nil {

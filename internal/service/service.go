@@ -3,6 +3,7 @@ package service
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -126,8 +127,32 @@ func (s *Service) settings() (store.Config, store.WatchSettings, error) {
 	if err != nil {
 		return cfg, store.WatchSettings{}, err
 	}
+	s.logUnknownConfigKeys()
 	settings, err := store.ResolveWatch(cfg)
 	return cfg, settings, err
+}
+
+func (s *Service) logUnknownConfigKeys() {
+	path, err := store.ConfigPath()
+	if err != nil {
+		return
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	keys, err := store.UnknownConfigKeys(data)
+	if err != nil || len(keys) == 0 {
+		return
+	}
+	sum := sha256.Sum256(data)
+	for _, key := range keys {
+		message := fmt.Sprintf("config: unknown key %s", key.Path)
+		if key.Suggestion != "" {
+			message = fmt.Sprintf("config: unknown key %s (did you mean %s?)", key.Path, key.Suggestion)
+		}
+		s.logOnce(fmt.Sprintf("%s-%x", message, sum[:4]), errors.New(message))
+	}
 }
 
 func (s *Service) logOnce(key string, err error) {

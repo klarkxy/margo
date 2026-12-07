@@ -537,6 +537,30 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 		h.triggerWake()
 		writeJSON(w, 200, map[string]bool{"ok": true})
 	})
+	h.mux.HandleFunc("GET /api/config/effective", func(w http.ResponseWriter, r *http.Request) {
+		cfg, err := cfg()
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		settings, err := store.ExplainConfig(cfg, store.ExplainScope{RepoIndex: -1, PersonIndex: -1})
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		var unknown []store.UnknownKey
+		if path, perr := store.ConfigPath(); perr == nil {
+			if data, rerr := os.ReadFile(path); rerr == nil {
+				if keys, kerr := store.UnknownConfigKeys(data); kerr == nil {
+					unknown = keys
+				}
+			}
+		}
+		if unknown == nil {
+			unknown = []store.UnknownKey{}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"settings": settings, "unknown_keys": unknown})
+	})
 	h.mux.HandleFunc("GET /api/github/identity", func(w http.ResponseWriter, r *http.Request) {
 		if github != nil {
 			if login, err := github.VerifyIdentity(r.Context()); err == nil && login != "" {
@@ -1200,6 +1224,20 @@ func (c *Client) Config(ctx context.Context) (ConfigSnapshot, error) {
 		} else {
 			out.Path = apiErr.configPath
 		}
+	}
+	return out, err
+}
+
+type EffectiveConfig struct {
+	Settings    []store.EffectiveSetting `json:"settings"`
+	UnknownKeys []store.UnknownKey       `json:"unknown_keys"`
+}
+
+func (c *Client) ConfigEffective(ctx context.Context) (EffectiveConfig, error) {
+	var out EffectiveConfig
+	err := c.do(ctx, "GET", "/api/config/effective", nil, &out)
+	if isConnectionRefused(err) {
+		return out, fmt.Errorf("%w: %w", ErrNotRunning, err)
 	}
 	return out, err
 }
