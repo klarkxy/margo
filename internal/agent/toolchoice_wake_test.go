@@ -22,9 +22,9 @@ func (s *recordingStreamer) Stream(ctx context.Context, req llm.Request) iter.Se
 
 type dummyTool struct{}
 
-func (dummyTool) Name() string                                           { return "noop" }
-func (dummyTool) Description() string                                    { return "noop" }
-func (dummyTool) Schema() json.RawMessage                                { return json.RawMessage(`{"type":"object"}`) }
+func (dummyTool) Name() string                                          { return "noop" }
+func (dummyTool) Description() string                                   { return "noop" }
+func (dummyTool) Schema() json.RawMessage                               { return json.RawMessage(`{"type":"object"}`) }
 func (dummyTool) Call(context.Context, json.RawMessage) (string, error) { return "ok", nil }
 
 func TestToolChoiceNoneOnFormatRetryAndFinalTurn(t *testing.T) {

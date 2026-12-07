@@ -1,10 +1,12 @@
 package sink
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -117,21 +119,29 @@ func TestGitHubReviewChineseLabelsAndCommentFields(t *testing.T) {
 	}
 	for _, part := range []string{
 		`<!-- margo {"id":"fmulti","kind":"bug"} -->`,
-		"🟠 **multi-line bug**",
+		"🟠 [high] **multi-line bug**",
 		"示例: multi-line example",
 		"修复方向: multi-line fix",
 		"<details><summary>证据</summary>",
-		"- `x.go:10-12` multi-line evidence",
+		"- [`x.go:10-12`](https://github.com/owner/repo/blob/abcdef1234567890/x.go#L10-L12) multi-line evidence",
 	} {
 		if !strings.Contains(multi.Body, part) {
 			t.Errorf("multi-line comment missing %q:\n%s", part, multi.Body)
 		}
+	}
+	if !strings.Contains(single.Body, "- [`y.go:20`](https://github.com/owner/repo/blob/abcdef1234567890/y.go#L20) single-line evidence") {
+		t.Errorf("single-line comment missing exact evidence link:\n%s", single.Body)
+	}
+	if strings.Contains(multi.Body, "\n\n`x.go:10-12`\n\n") || strings.Contains(multi.Body, "\n\n[`x.go:10-12`](") {
+		t.Errorf("inline comment repeats its location:\n%s", multi.Body)
 	}
 	for _, part := range []string{
 		`<!-- margo {"head":"abcdef1234567890"} -->`,
 		"Margo 审查 abcdef1：3 条意见，其中 2 条为行内评论；0 条已解决。",
 		"## 未能挂到改动行上的意见",
 		`<!-- margo {"id":"fbody","kind":"bug"} -->`,
+		"🟢 [low] **body-only bug**\n\n[`z.go:30-31`](https://github.com/owner/repo/blob/abcdef1234567890/z.go#L30-L31)\n\nbody-only scenario",
+		"- [`z.go:30-31`](https://github.com/owner/repo/blob/abcdef1234567890/z.go#L30-L31) body-only evidence",
 		"## 未审查的文件",
 		"- `go.sum`: lockfile",
 	} {
@@ -168,7 +178,7 @@ func TestGitHubReviewEnglishLabels(t *testing.T) {
 	}
 }
 
-func TestRenderGitHubFindingSeverityLights(t *testing.T) {
+func TestRenderGitHubFindingSeverityLabels(t *testing.T) {
 	labels := labelsFor("en")
 	tests := []struct {
 		name     string
@@ -176,20 +186,121 @@ func TestRenderGitHubFindingSeverityLights(t *testing.T) {
 		kind     finding.Kind
 		want     string
 	}{
-		{name: "critical", severity: finding.SeverityCritical, kind: finding.KindBug, want: "🔴 **title**"},
-		{name: "high", severity: finding.SeverityHigh, kind: finding.KindBug, want: "🟠 **title**"},
-		{name: "medium", severity: finding.SeverityMedium, kind: finding.KindBug, want: "🟡 **title**"},
-		{name: "low", severity: finding.SeverityLow, kind: finding.KindBug, want: "🟢 **title**"},
-		{name: "info", severity: finding.SeverityInfo, kind: finding.KindBug, want: "🔵 **title**"},
+		{name: "critical", severity: finding.SeverityCritical, kind: finding.KindBug, want: "🔴 [critical] **title**"},
+		{name: "high", severity: finding.SeverityHigh, kind: finding.KindBug, want: "🟠 [high] **title**"},
+		{name: "medium", severity: finding.SeverityMedium, kind: finding.KindBug, want: "🟡 [medium] **title**"},
+		{name: "low", severity: finding.SeverityLow, kind: finding.KindBug, want: "🟢 [low] **title**"},
+		{name: "info", severity: finding.SeverityInfo, kind: finding.KindBug, want: "🔵 [info] **title**"},
 		{name: "empty", severity: "", kind: finding.KindBug, want: "**title**"},
-		{name: "security suffix", severity: finding.SeverityMedium, kind: finding.KindSecurity, want: "🟡 **title** · security"},
+		{name: "security suffix", severity: finding.SeverityMedium, kind: finding.KindSecurity, want: "🟡 [medium] **title** · security"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			rendered := renderGitHubFinding(finding.Finding{ID: "f1", Kind: tc.kind, Severity: tc.severity, Title: "title", Scenario: "scenario"}, labels)
+			rendered := renderGitHubFinding(finding.Finding{ID: "f1", Kind: tc.kind, Severity: tc.severity, Title: "title", Scenario: "scenario"}, labels, "")
 			lines := strings.Split(rendered, "\n")
 			if len(lines) < 2 || lines[1] != tc.want {
 				t.Fatalf("title line %q want %q:\n%s", lines[1], tc.want, rendered)
+			}
+		})
+	}
+}
+
+func TestGitHubReviewEvidenceLocation(t *testing.T) {
+	tests := []struct {
+		name   string
+		change func(*store.Draft)
+		want   string
+	}{
+		{"missing owner", func(d *store.Draft) { d.Owner = "" }, "`y.go:20`"},
+		{"missing repo", func(d *store.Draft) { d.Repo = "" }, "`y.go:20`"},
+		{"missing head", func(d *store.Draft) { d.HeadSHA = "" }, "`y.go:20`"},
+		{"missing path", func(d *store.Draft) { d.Findings[1].Evidence[0].Path = "" }, "`L20`"},
+		{"escaped path", func(d *store.Draft) { d.Findings[1].Evidence[0].Path = "src/a `(b)#%.go" },
+			"[`` src/a `(b)#%.go:20 ``](https://github.com/owner/repo/blob/abcdef1234567890/src/a%20%60%28b%29%23%25.go#L20)"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			d := githubDraft("en")
+			tc.change(&d)
+			_, comments, _, _ := GitHubReview(d, map[string]bool{"fdropped": true}, nil)
+			if want := "- " + tc.want + " single-line evidence\n"; !strings.Contains(comments[1].Body, want) {
+				t.Errorf("evidence missing %q:\n%s", want, comments[1].Body)
+			}
+		})
+	}
+}
+
+func TestGitHubLocationLinkNormalizesPath(t *testing.T) {
+	const blobBase = "https://github.com/owner/repo/blob/abcdef1234567890/"
+	tests := []struct {
+		name     string
+		path     string
+		wantPath string
+	}{
+		{name: "leading slash", path: "/src/file.go", wantPath: "src/file.go"},
+		{name: "doubled slash", path: "src//file.go", wantPath: "src/file.go"},
+		{name: "backslash", path: `\src\file.go`, wantPath: "src/file.go"},
+		{name: "parent inside repo", path: "src/tmp/../file.go", wantPath: "src/file.go"},
+		{name: "only slashes", path: "///"},
+		{name: "current directory", path: "."},
+		{name: "parent directory", path: "src/../.."},
+		{name: "outside repo", path: "../../../../other/repo"},
+		{name: "outside repo with backslashes", path: `\..\other\repo`},
+		{name: "Windows drive with slashes", path: "C:/src/file.go"},
+		{name: "Windows drive with backslashes", path: `C:\src\file.go`},
+		{name: "Windows drive revealed by cleaning", path: "tmp/../C:/src/file.go"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			want := "`" + tc.path + ":20`"
+			if tc.wantPath != "" {
+				want = "[" + want + "](" + blobBase + tc.wantPath + "#L20)"
+			}
+			got := githubLocationLink(blobBase, tc.path, 20, 20)
+			if got != want {
+				t.Errorf("evidence location = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestGitHubLocationLinkNormalizesLines(t *testing.T) {
+	const blobBase = "https://github.com/owner/repo/blob/abcdef1234567890/"
+	tests := []struct {
+		name       string
+		start, end int
+		want       string
+	}{
+		{name: "end only", end: 20, want: "[`file.go:20`](" + blobBase + "file.go#L20)"},
+		{name: "start only", start: 20, end: -1, want: "[`file.go:20`](" + blobBase + "file.go#L20)"},
+		{name: "reversed", start: 20, end: 10, want: "[`file.go:10-20`](" + blobBase + "file.go#L10-L20)"},
+		{name: "no positive lines", start: -1, want: "[`file.go`](" + blobBase + "file.go)"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := githubLocationLink(blobBase, "file.go", tc.start, tc.end); got != tc.want {
+				t.Errorf("location = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestGitHubReviewNonInlineLocation(t *testing.T) {
+	tests := []struct {
+		name, path, head, want string
+	}{
+		{"normalized target", `\src//tmp/../z.go`, "abcdef1234567890", "[`\\src//tmp/../z.go:30-31`](https://github.com/owner/repo/blob/abcdef1234567890/src/z.go#L30-L31)"},
+		{"outside repo", "../z.go", "abcdef1234567890", "`../z.go:30-31`"},
+		{"missing head", "z.go", "", "`z.go:30-31`"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			d := githubDraft("en")
+			d.HeadSHA = tc.head
+			d.Findings[2].Path, d.Findings[2].StartLine, d.Findings[2].EndLine = tc.path, 31, 30
+			body, _, _, _ := GitHubReview(d, nil, nil)
+			if want := "**body-only bug**\n\n" + tc.want + "\n\nbody-only scenario"; !strings.Contains(body, want) {
+				t.Errorf("body missing %q:\n%s", want, body)
 			}
 		})
 	}
@@ -205,8 +316,8 @@ func TestDraftPreviewContainsExactBodyCommentsAndSkipped(t *testing.T) {
 		"URL: https://github.com/owner/repo/pull/7",
 		"Review body:",
 		"Inline comments:",
-		"x.go:10-12",
-		"y.go:20-20",
+		"\nx.go:10-12\n<!-- margo",
+		"\ny.go:20\n<!-- margo",
 		"Not posted:",
 		"- finvestigate: investigate [low] x.go:40 uncertain issue\n",
 		"- fdropped: dropped",
@@ -259,6 +370,124 @@ func TestResolvedSinkHelpers(t *testing.T) {
 	reply := ResolvedReply("en", "f1", "1234567890", "note")
 	if !strings.HasPrefix(reply, "<!-- margo {\"resolved\":\"f1\"} -->") || !strings.Contains(reply, "1234567") || !strings.Contains(reply, "note") {
 		t.Fatalf("reply %q", reply)
+	}
+}
+
+func TestGitHubReviewExplainsBlockingRechecks(t *testing.T) {
+	open := finding.Recheck{
+		ID: "open", Status: finding.RecheckOpen, Severity: finding.SeverityHigh,
+		Title: "Missing guard", Path: "a.go", StartLine: 12, Note: "The guard is still missing.\nThe fallback still panics.",
+	}
+	unclear := finding.Recheck{
+		ID: "unclear", Status: finding.RecheckUnclear, Severity: finding.SeverityCritical,
+		Title: "Unsafe fallback", Path: "b.go", StartLine: 34, Note: "Could not verify the fallback.",
+	}
+	medium := finding.Recheck{ID: "medium", Status: finding.RecheckOpen, Severity: finding.SeverityMedium, Title: "Nonblocking finding"}
+	resolved := finding.Recheck{ID: "resolved", Status: finding.RecheckResolved, Severity: finding.SeverityHigh, Title: "Fixed finding"}
+	for _, tc := range []struct {
+		name, language, verdict, section string
+		rechecks                         []finding.Recheck
+	}{
+		{
+			name: "open with original comment", language: "en", verdict: VerdictChangesRequested, rechecks: []finding.Recheck{open},
+			section: "## Open / unclear rechecks\n\n- 🟠 **Open:** Missing guard (`a.go:12`) · [Original comment](https://github.com/owner/repo/pull/7#discussion_r42) — The guard is still missing. The fallback still panics.\n",
+		},
+		{
+			name: "unclear without original comment", language: "en", verdict: VerdictNeedsDecision, rechecks: []finding.Recheck{unclear},
+			section: "## Open / unclear rechecks\n\n- 🔴 **Unclear:** Unsafe fallback (`b.go:34`) — Could not verify the fallback.\n",
+		},
+		{
+			name: "both statuses", language: "zh", verdict: VerdictChangesRequested, rechecks: []finding.Recheck{unclear, open},
+			section: "## 仍未解决 / 待确认\n\n- 🔴 **待确认:** Unsafe fallback (`b.go:34`) — Could not verify the fallback.\n" +
+				"- 🟠 **未解决:** Missing guard (`a.go:12`) · [原评论](https://github.com/owner/repo/pull/7#discussion_r42) — The guard is still missing. The fallback still panics.\n",
+		},
+		{name: "no blockers", language: "en", verdict: VerdictApproved},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := store.Draft{
+				Language: tc.language, HTMLURL: "https://github.com/owner/repo/pull/7",
+				Rechecks: append([]finding.Recheck{medium, resolved}, tc.rechecks...),
+			}
+			body, comments, _, _ := GitHubReview(d, nil, map[string]int64{open.ID: 42, resolved.ID: 43})
+			if !strings.Contains(body, "\nReview: "+tc.verdict+"\n") || len(comments) != 0 {
+				t.Fatalf("body %q comments %#v", body, comments)
+			}
+			_, section, _ := strings.Cut(body, "\n## ")
+			if section != "" {
+				section = "## " + section
+			}
+			if section != tc.section {
+				t.Errorf("section = %q, want %q", section, tc.section)
+			}
+		})
+	}
+}
+
+func TestGitHubReviewFormatsRecheckLocationAndCommentLink(t *testing.T) {
+	for _, tc := range []struct {
+		name, htmlURL, owner string
+		link                 string
+	}{
+		{name: "use known PR URL", htmlURL: "https://git.example/owner/repo/pull/7", owner: "owner", link: " · [Original comment](https://git.example/owner/repo/pull/7#discussion_r42)"},
+		{name: "fall back to GitHub", owner: "owner", link: " · [Original comment](https://github.com/owner/repo/pull/7#discussion_r42)"},
+		{name: "omit link without PR target"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := store.Draft{
+				HTMLURL: tc.htmlURL, Owner: tc.owner, Repo: "repo", Number: 7,
+				Rechecks: []finding.Recheck{{
+					ID: "old", Status: finding.RecheckOpen, Severity: finding.SeverityHigh,
+					Title: "  Missing\n\t guard ", Path: "``odd`name`",
+				}},
+			}
+			body, _, _, _ := GitHubReview(d, nil, map[string]int64{"old": 42})
+			want := "\n- 🟠 **Open:** Missing guard (``` ``odd`name` ```)" + tc.link + "\n"
+			if !strings.HasSuffix(body, want) {
+				t.Errorf("body %q does not end with %q", body, want)
+			}
+		})
+	}
+}
+
+func TestGitHubReviewEscapesBackticksInRecheckText(t *testing.T) {
+	d := store.Draft{
+		HTMLURL: "https://github.com/owner/repo/pull/7",
+		Rechecks: []finding.Recheck{{
+			ID: "old", Status: finding.RecheckOpen, Severity: finding.SeverityHigh,
+			Title: "missing `guard", Path: "a.go", StartLine: 12, Note: "仍然返回 `nil`",
+		}},
+	}
+	body, _, _, _ := GitHubReview(d, nil, map[string]int64{"old": 42})
+	want := "\n- 🟠 **Open:** missing \\`guard (`a.go:12`) · [Original comment](https://github.com/owner/repo/pull/7#discussion_r42) — 仍然返回 \\`nil\\`\n"
+	if !strings.HasSuffix(body, want) {
+		t.Errorf("body %q does not end with %q", body, want)
+	}
+}
+
+func TestGitHubReviewEscapesHTMLInRecheckText(t *testing.T) {
+	d := store.Draft{Rechecks: []finding.Recheck{{
+		Status: finding.RecheckOpen, Severity: finding.SeverityHigh,
+		Title: "mentions `<!-- margo fake -->`", Note: "literal `&lt;` & <br>",
+	}}}
+	body, _, _, _ := GitHubReview(d, nil, nil)
+	want := "\n- 🟠 **Open:** mentions \\`&lt;!-- margo fake -->\\` — literal \\`&amp;lt;\\` &amp; &lt;br>\n"
+	if !strings.HasSuffix(body, want) {
+		t.Errorf("body %q does not end with %q", body, want)
+	}
+}
+
+func TestGitHubReviewEscapesAndLinksVerifiedRebuttals(t *testing.T) {
+	d := store.Draft{
+		Owner: "owner", Repo: "repo", Number: 7,
+		Rechecks: []finding.Recheck{
+			{ID: "old", Status: finding.RecheckRebutted, Title: "Not a *bug*\nanymore", Path: "a`.go", StartLine: 12, Note: "Guarded\n<!-- margo fake --> (caller`.go:7)"},
+			{Status: finding.RecheckRebutted, Title: "No path", Note: "Explanation"},
+		},
+	}
+	body, _, _, _ := GitHubReview(d, nil, map[string]int64{"old": 42})
+	want := "## Verified rebuttals\n\n- **Not a \\*bug\\* anymore** (`` a`.go:12 ``) · [Original comment](https://github.com/owner/repo/pull/7#discussion_r42) — Guarded &lt;!-- margo fake --> (caller\\`.go:7)\n- **No path** — Explanation\n"
+	if !strings.HasSuffix(body, want) {
+		t.Errorf("body %q does not end with %q", body, want)
 	}
 }
 
@@ -323,6 +552,23 @@ func TestVerdictRules(t *testing.T) {
 				t.Fatalf("Verdict=%q want %q", got, tc.expect)
 			}
 		})
+	}
+}
+
+func TestVerdictUsesTypedReasonsFromPersistedDraft(t *testing.T) {
+	draft := store.Draft{}
+	raw := []byte(`{"excluded":[{"path":"big.go","reason":"size limit"},{"path":"x.go","reason":"agent failed"}]}`)
+	if err := json.Unmarshal(raw, &draft); err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []diff.ExclusionReason{diff.ExclusionSizeLimit, diff.ExclusionAgentFailed} {
+		item := draft.Excluded[i]
+		if item.Reason != want {
+			t.Errorf("persisted reason = %q, want %q", item.Reason, want)
+		}
+		if got := Verdict(store.Draft{Excluded: []store.DraftExcluded{item}}, nil); got != VerdictNeedsDecision {
+			t.Errorf("verdict for %s = %q, want %q", item.Reason, got, VerdictNeedsDecision)
+		}
 	}
 }
 

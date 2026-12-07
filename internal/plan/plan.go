@@ -192,3 +192,90 @@ func firstPath(g Group) string {
 	}
 	return paths[0]
 }
+
+// Capped groups files like Groups but returns at most maxGroups groups. Over
+// the cap, it packs neighbouring groups across directories and doubles the
+// per-group budget, up to maxBudget, until the groups fit; if they still do
+// not, it drops the largest groups and returns them separately.
+// maxGroups <= 0 means no limit.
+func Capped(files []*diff.File, budget, maxBudget, maxGroups int) (kept, dropped []Group) {
+	if budget <= 0 {
+		budget = DefaultGroupDiffBudget
+	}
+	groups := Groups(files, budget)
+	if maxGroups <= 0 || len(groups) <= maxGroups {
+		return groups, nil
+	}
+	groups = pack(groups, budget)
+	for len(groups) > maxGroups && budget < maxBudget {
+		budget = min(budget*2, maxBudget)
+		groups = pack(Groups(files, budget), budget)
+	}
+	if len(groups) <= maxGroups {
+		return groups, nil
+	}
+	sizes := make([]int, len(groups))
+	order := make([]int, len(groups))
+	for i, g := range groups {
+		sizes[i] = g.Size()
+		order[i] = i
+	}
+	sort.SliceStable(order, func(a, b int) bool { return sizes[order[a]] > sizes[order[b]] })
+	drop := map[int]bool{}
+	for _, i := range order[:len(groups)-maxGroups] {
+		drop[i] = true
+	}
+	for i, g := range groups {
+		if drop[i] {
+			dropped = append(dropped, g)
+		} else {
+			kept = append(kept, g)
+		}
+	}
+	for i := range kept {
+		kept[i].Index = i + 1
+	}
+	return kept, dropped
+}
+
+// pack merges neighbouring groups, in path order, while each merged group
+// stays within budget.
+func pack(groups []Group, budget int) []Group {
+	var out []Group
+	size := 0
+	for _, g := range groups {
+		gs := g.Size()
+		if len(out) > 0 && size+gs <= budget {
+			prev := &out[len(out)-1]
+			prev.Items = mergeItems(prev.Items, g.Items)
+			size = prev.Size()
+			continue
+		}
+		out = append(out, Group{Items: append([]Item(nil), g.Items...)})
+		size = gs
+	}
+	for i := range out {
+		out[i].Index = i + 1
+	}
+	return out
+}
+
+func mergeItems(a, b []Item) []Item {
+	out := append([]Item(nil), a...)
+	for _, item := range b {
+		merged := false
+		for i := range out {
+			if out[i].File == item.File && out[i].Hunks != nil && item.Hunks != nil {
+				out[i].Hunks = append(append([]int(nil), out[i].Hunks...), item.Hunks...)
+				sort.Ints(out[i].Hunks)
+				merged = true
+				break
+			}
+		}
+		if !merged {
+			out = append(out, item)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].File.Path < out[j].File.Path })
+	return out
+}

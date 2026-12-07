@@ -1,0 +1,158 @@
+package tray
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/store"
+)
+
+type notificationDetail struct {
+	repo    string
+	number  int
+	loading bool
+	notice  string
+	draft   *store.Draft
+	preview string
+	job     *store.Job
+}
+
+func (n *notificationDetail) pullURL() string {
+	return fmt.Sprintf("https://github.com/%s/pull/%d", n.repo, n.number)
+}
+
+func (n *notificationDetail) prOnly() *notificationDetail {
+	if n == nil {
+		return nil
+	}
+	return &notificationDetail{repo: n.repo, number: n.number}
+}
+
+func (m *Model) OpenNotification(ctx context.Context, event Event) {
+	var repo, draftID string
+	var number int
+	var jobID int64
+	switch e := event.(type) {
+	case EventDraftReady:
+		repo, number, draftID = e.Repo, e.Number, e.DraftID
+	case EventDraftPosted:
+		repo, number, draftID = e.Repo, e.Number, e.DraftID
+	case EventJobError:
+		repo, number, jobID = e.Repo, e.Number, e.JobID
+	default:
+		return
+	}
+	pending := &notificationDetail{repo: strings.ToLower(repo), number: number, loading: true}
+	m.mu.Lock()
+	m.SelectedRepo, m.SelectedNumber = pending.repo, number
+	m.activePage, m.wbMode = PageWorkbench, 0
+	m.notification = pending
+	m.mu.Unlock()
+
+	go func() {
+		ctx, cancel := context.WithTimeout(ctx, refreshTimeout)
+		defer cancel()
+		result := &notificationDetail{repo: pending.repo, number: pending.number}
+		var err error
+		switch {
+		case draftID != "":
+			var draft store.Draft
+			draft, result.preview, err = m.client.DraftPreview(ctx, draftID, nil)
+			if err == nil && draft.Posted == nil {
+				if dropped := m.DropList(draftID); len(dropped) > 0 {
+					draft, result.preview, err = m.client.DraftPreview(ctx, draftID, dropped)
+				}
+			}
+			if err == nil && draft.ID == draftID && strings.EqualFold(draft.Owner+"/"+draft.Repo, repo) && draft.Number == number {
+				result.draft = &draft
+			}
+		case jobID != 0:
+			var job store.Job
+			job, err = m.client.Job(ctx, jobID)
+			if err == nil && job.ID == jobID && strings.EqualFold(job.Repo, repo) && job.Number == number {
+				result.job = &job
+			}
+		}
+		if result.draft == nil && result.job == nil {
+			result.notice = "notificationMissing"
+			var apiErr *api.Error
+			if err != nil && !(errors.As(err, &apiErr) && apiErr.Status == http.StatusNotFound) &&
+				!errors.Is(err, store.ErrDraftNotFound) && !errors.Is(err, store.ErrJobNotFound) {
+				result.notice = "notificationLoadFailed"
+			}
+		}
+		m.mu.Lock()
+		current := m.notification == pending
+		if current {
+			m.notification = result
+		}
+		m.mu.Unlock()
+		if current && m.Redraw != nil {
+			m.Redraw()
+		}
+	}()
+}
+
+func (m *Model) notificationView() *notificationDetail {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.notification
+}
+
+func (m *Model) showNotificationPR(target *notificationDetail) {
+	m.mu.Lock()
+	current := m.notification == target
+	if current {
+		m.notification = target.prOnly()
+	}
+	m.mu.Unlock()
+	if current && m.Redraw != nil {
+		m.Redraw()
+	}
+}
+
+func (m *Model) notificationObject(c *ui.Context, target *notificationDetail) {
+	pal := dohnaPal(c)
+	ui.Column(c).FillWidth().Gap(12).Children(func() {
+		ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, prRef(target.repo, target.number)).FontSize(16).Bold().TextColor(pal.Text)
+			if dohnaButtonSmall(c, m.Text("notificationViewPR"), variantSecondary).Clicked() {
+				m.showNotificationPR(target)
+			}
+		})
+		switch {
+		case target.loading:
+			ui.Text(c, m.Text("notificationLoading")).TextColor(pal.Muted)
+		case target.job != nil:
+			m.jobRow(c, *target.job, false)
+		case target.draft != nil:
+			draft := target.draft
+			ui.Text(c, fmt.Sprintf("%s: %s", m.Text("notificationDraft"), draft.ID)).FontSize(16).Bold().TextColor(pal.Text)
+			ui.Text(c, fmt.Sprintf("%s · %s · %s", draft.Status, draft.CreatedAt.Local().Format(time.DateTime), draft.HeadSHA)).TextColor(pal.Muted)
+			if draft.Posted != nil && strings.HasPrefix(draft.Posted.HTMLURL, "https://") {
+				ui.Link(c, m.Text("notificationPostedReview"), draft.Posted.HTMLURL).TextColor(dohnaCyan)
+			}
+			if len(draft.Findings) > 0 {
+				var dropped []string
+				if draft.Posted != nil {
+					dropped = draft.Posted.Dropped
+				} else {
+					dropped = m.DropList(draft.ID)
+				}
+				dohnaSectionHeader(c, fmt.Sprintf("#%d", draft.Number), m.Text("findings"), false)
+				for _, f := range draft.Findings {
+					kept := isPostableKind(f.Kind) && !slices.Contains(dropped, f.ID)
+					m.findingCard(c, draft.ID, f, kept, false)
+				}
+			}
+			ui.Text(c, target.preview).FontSize(12.5).LineHeight(1.45).TextColor(pal.Text)
+		}
+	})
+}

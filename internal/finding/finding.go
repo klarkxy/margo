@@ -1,10 +1,12 @@
 package finding
 
 import (
+	"cmp"
 	"crypto/sha1"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -67,6 +69,8 @@ type Finding struct {
 	Fix       string   `json:"fix,omitempty"`
 	Status    string   `json:"status"`
 	Inline    bool     `json:"inline"`
+
+	rawStartLine int
 }
 
 type Candidate struct {
@@ -142,6 +146,9 @@ func Anchor(f *Finding, set *diff.Set) {
 		return
 	}
 	first, last, _ := commentableRange(selected, f.StartLine, f.EndLine)
+	if f.rawStartLine == 0 && first > f.StartLine {
+		f.rawStartLine = f.StartLine
+	}
 	f.StartLine = first
 	f.EndLine = last
 	f.Inline = true
@@ -170,31 +177,152 @@ func overlaps(aStart, aEnd, bStart, bEnd int) bool {
 	return aStart <= bEnd && bStart <= aEnd
 }
 
-func Dedupe(in []Finding) []Finding {
-	out := make([]Finding, 0, len(in))
-	for _, f := range in {
-		merged := false
-		for i := range out {
-			if out[i].Kind == f.Kind && out[i].Path == f.Path && overlaps(out[i].StartLine, out[i].EndLine, f.StartLine, f.EndLine) {
-				if f.Severity.Rank() > out[i].Severity.Rank() {
-					out[i].ID = f.ID
-					out[i].Severity = f.Severity
-					out[i].Title = f.Title
-					out[i].Scenario = f.Scenario
-					out[i].Example = f.Example
-					out[i].Fix = f.Fix
-				}
-				out[i].StartLine = min(out[i].StartLine, f.StartLine)
-				out[i].EndLine = max(out[i].EndLine, f.EndLine)
-				out[i].Evidence = unionEvidence(out[i].Evidence, f.Evidence)
-				out[i].Inline = out[i].Inline || f.Inline
-				merged = true
-				break
+func sharedAnchorEvidence(a, b []Ref, anchor Finding) (shared, exact bool) {
+	if anchor.Path == "" || anchor.StartLine < 1 || anchor.EndLine < anchor.StartLine {
+		return false, false
+	}
+	for _, x := range a {
+		if x.Path != anchor.Path || x.StartLine < 1 || x.EndLine < x.StartLine ||
+			(x.StartLine != anchor.StartLine && x.StartLine != anchor.rawStartLine) {
+			continue
+		}
+		for _, y := range b {
+			if y.Path != anchor.Path || y.StartLine != x.StartLine || y.EndLine < y.StartLine {
+				continue
+			}
+			if x.EndLine == y.EndLine {
+				return true, true
+			}
+			shared = true
+		}
+	}
+	return shared, false
+}
+
+func sameCrossFileCause(a, b Finding) bool {
+	aShared, aExact := sharedAnchorEvidence(a.Evidence, b.Evidence, a)
+	bShared, bExact := sharedAnchorEvidence(a.Evidence, b.Evidence, b)
+	return aShared && bShared && (aExact || bExact)
+}
+
+func mergeSeparateAnchors(a, b Finding) Finding {
+	severity := cmp.Compare(b.Severity.Rank(), a.Severity.Rank())
+	if severity > 0 || (severity == 0 && a.Inline == b.Inline && compareAnchors(b, a) < 0) {
+		a, b = b, a
+	}
+	a.Evidence = unionEvidence(a.Evidence, b.Evidence)
+	related := []Ref{relatedAnchor(b)}
+	if b.Inline && !a.Inline {
+		related = append(related, relatedAnchor(a))
+		a.Path, a.StartLine, a.EndLine, a.Inline = b.Path, b.StartLine, b.EndLine, b.Inline
+		a.rawStartLine = b.rawStartLine
+	}
+	for _, ref := range related {
+		if !slices.Contains(a.Evidence, ref) {
+			a.Evidence = append(a.Evidence, ref)
+		}
+	}
+	return a
+}
+
+func compareAnchors(a, b Finding) int {
+	return cmp.Or(
+		cmp.Compare(a.Path, b.Path),
+		cmp.Compare(a.StartLine, b.StartLine),
+		cmp.Compare(a.EndLine, b.EndLine),
+		cmp.Compare(a.ID, b.ID),
+	)
+}
+
+func relatedAnchor(f Finding) Ref {
+	var parts []string
+	for _, text := range []string{f.Title, f.Scenario, f.Example, f.Fix} {
+		if line := strings.Join(strings.Fields(text), " "); line != "" {
+			parts = append(parts, line)
+		}
+	}
+	return Ref{Path: f.Path, StartLine: f.StartLine, EndLine: f.EndLine, Note: strings.Join(parts, " — ")}
+}
+
+func mergeFindings(a, b Finding) Finding {
+	if a.Path != b.Path || !overlaps(a.StartLine, a.EndLine, b.StartLine, b.EndLine) {
+		return mergeSeparateAnchors(a, b)
+	}
+	if b.Severity.Rank() > a.Severity.Rank() {
+		a.ID = b.ID
+		a.Severity = b.Severity
+		a.Title = b.Title
+		a.Scenario = b.Scenario
+		a.Example = b.Example
+		a.Fix = b.Fix
+	}
+	extendAnchor(&a, b)
+	a.Evidence = unionEvidence(a.Evidence, b.Evidence)
+	return a
+}
+
+func extendAnchor(a *Finding, b Finding) {
+	if b.StartLine < a.StartLine {
+		a.StartLine = b.StartLine
+		a.rawStartLine = b.rawStartLine
+	}
+	a.EndLine = max(a.EndLine, b.EndLine)
+	a.Inline = a.Inline || b.Inline
+}
+
+func widenAnchor(anchor *Finding, members []Finding) {
+	for {
+		start, end := anchor.StartLine, anchor.EndLine
+		for _, member := range members {
+			if member.Path == anchor.Path && overlaps(anchor.StartLine, anchor.EndLine, member.StartLine, member.EndLine) {
+				extendAnchor(anchor, member)
 			}
 		}
-		if !merged {
-			out = append(out, f)
+		if anchor.StartLine == start && anchor.EndLine == end {
+			return
 		}
+	}
+}
+
+func Dedupe(in []Finding) []Finding {
+	type group struct {
+		finding Finding
+		members []Finding
+	}
+	groups := make([]group, 0, len(in))
+	for _, f := range in {
+		kept := groups[:0]
+		firstMatch := -1
+		for _, g := range groups {
+			if g.finding.Kind != f.Kind || !slices.ContainsFunc(g.members, func(member Finding) bool {
+				if member.Path == f.Path {
+					return overlaps(member.StartLine, member.EndLine, f.StartLine, f.EndLine)
+				}
+				return sameCrossFileCause(member, f)
+			}) {
+				kept = append(kept, g)
+				continue
+			}
+			if firstMatch == -1 {
+				firstMatch = len(kept)
+				g.finding = mergeFindings(g.finding, f)
+				g.members = append(g.members, f)
+				kept = append(kept, g)
+			} else {
+				target := &kept[firstMatch]
+				target.finding = mergeFindings(target.finding, g.finding)
+				target.members = append(target.members, g.members...)
+			}
+		}
+		if firstMatch == -1 {
+			kept = append(kept, group{finding: f, members: []Finding{f}})
+		}
+		groups = kept
+	}
+	out := make([]Finding, 0, len(groups))
+	for _, g := range groups {
+		widenAnchor(&g.finding, g.members)
+		out = append(out, g.finding)
 	}
 	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].Severity.Rank() != out[j].Severity.Rank() {
@@ -235,6 +363,7 @@ const (
 	RecheckResolved = "resolved"
 	RecheckOpen     = "open"
 	RecheckUnclear  = "unclear"
+	RecheckRebutted = "rebutted"
 )
 
 type Recheck struct {
@@ -273,7 +402,7 @@ func FilterKnown(found, known []Finding) []Finding {
 	for _, a := range found {
 		duplicate := false
 		for _, b := range known {
-			if BaseID(a.ID) == BaseID(b.ID) || (a.Kind == b.Kind && a.Path == b.Path && a.StartLine <= b.EndLine+3 && b.StartLine <= a.EndLine+3) {
+			if BaseID(a.ID) == BaseID(b.ID) {
 				duplicate = true
 				break
 			}

@@ -5,12 +5,15 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"syscall"
 	"time"
 
+	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
+	"github.com/klarkxy/margo/internal/gitx"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/runner"
@@ -25,7 +28,7 @@ func printExcluded(excluded []sink.ExcludedFile) {
 	}
 	fmt.Println("Not reviewed:")
 	for _, f := range excluded {
-		if f.Reason == "agent failed" {
+		if f.Reason == diff.ExclusionAgentFailed {
 			fmt.Printf("Not reviewed (agent failed): %s\n", f.Path)
 		} else {
 			fmt.Printf("- %s: %s\n", f.Path, f.Reason)
@@ -49,10 +52,25 @@ func printFailures(result review.Result) {
 	}
 }
 
-func printVerboseReview(result review.Result) {
-	fmt.Printf("log artifacts: %s\n", result.LogDir)
-	fmt.Printf("usage: input=%d cache_read=%d cache_write=%d output=%d reasoning=%d cache_hit_rate=%.1f%% duration=%s\n",
-		result.Usage.UncachedInput, result.Usage.CacheRead, result.Usage.CacheWrite, result.Usage.Output, result.Usage.Reasoning, result.Usage.CacheHitRate()*100, result.Duration.Round(time.Millisecond))
+func printReviewSummary(w io.Writer, result review.Result, verbose bool) {
+	if verbose {
+		fmt.Fprintf(w, "log artifacts: %s\n", result.LogDir)
+	}
+	usage := result.Usage
+	fmt.Fprintf(w, "usage: total=%d tokens (uncached_input=%d cache_read=%d cache_write=%d output=%d reasoning=%d)",
+		usage.Total(), usage.UncachedInput, usage.CacheRead, usage.CacheWrite, usage.Output, usage.Reasoning)
+	if verbose {
+		fmt.Fprintf(w, " cache_hit_rate=%.1f%% duration=%s", usage.CacheHitRate()*100, result.Duration.Round(time.Millisecond))
+	}
+	fmt.Fprintln(w)
+}
+
+func reviewProgress(w io.Writer, structured bool) func(string) {
+	return func(stage string) {
+		if !structured {
+			fmt.Fprintf(w, "Review progress [%s]: %s\n", time.Now().Format(time.RFC3339), stage)
+		}
+	}
 }
 
 func runReview(args []string) int {
@@ -66,8 +84,17 @@ func runReview(args []string) int {
 	modelFlag := fs.String("model", "", "model id")
 	effortFlag := fs.String("effort", "", "reasoning effort")
 	planFlag := fs.String("plan", "", "planning mode: survey or groups")
-	timeoutFlag := fs.String("timeout", "", "whole review timeout")
+	timeoutFlag := fs.String("timeout", "", "active review time limit (time waiting for a worker slot does not count)")
+	intensityFlag := fs.String("intensity", "", "review intensity: light, medium, or heavy")
 	if err := fs.Parse(args); err != nil {
+		return flagExitCode(err)
+	}
+	if fs.NArg() != 0 {
+		fmt.Fprintf(os.Stderr, "unexpected argument %q\n", fs.Arg(0))
+		return 2
+	}
+	if !store.ValidIntensity(*intensityFlag) {
+		fmt.Fprintf(os.Stderr, "unknown intensity %q (must be light, medium, or heavy)\n", *intensityFlag)
 		return 2
 	}
 	if *asJSON && *asMarkdown {
@@ -79,6 +106,7 @@ func runReview(args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
+	gitx.SetGitHubUser(cfg.GitHub.User)
 	logSettings, err := store.ResolveLogs(cfg)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -101,7 +129,13 @@ func runReview(args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
 	}
-	reviewOpts := runner.ReviewOptions{Model: settings.Model, Effort: settings.Effort, Plan: runner.ResolvePlan(cfg.Plan, *planFlag), ModelSource: settings.ModelSource, IdleTimeout: settings.IdleTimeout, Timeout: settings.Timeout, Stderr: os.Stderr}
+	if err := llm.ValidateModelSelection(cfg, settings.Model); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	reviewOpts := runner.ReviewOptions{Model: settings.Model, Effort: settings.Effort, Plan: runner.ResolvePlan(cfg.Plan, *planFlag), Intensity: *intensityFlag, ModelSource: settings.ModelSource, IdleTimeout: settings.IdleTimeout, Timeout: settings.Timeout, Stderr: os.Stderr}
+	reviewOpts.Progress = reviewProgress(os.Stderr, *asJSON || *asMarkdown)
+	reviewOpts.Progress("prepare")
 	input, cleanup, err := source.Prepare(ctx, source.Options{Base: *base, Head: *head})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -117,9 +151,13 @@ func runReview(args []string) int {
 		}
 		return 1
 	}
-	meta := sink.Metadata{Model: reviewOpts.Model, Effort: reviewOpts.Effort, Usage: result.Usage, Excluded: result.Excluded, IncompleteDirections: result.IncompleteDirections, LogDir: result.LogDir}
+	meta := sink.Metadata{Model: reviewOpts.Model, Effort: reviewOpts.Effort, Usage: result.Usage, Excluded: result.Excluded, IncompleteDirections: result.IncompleteDirections, LogDir: result.LogDir, LiveInput: input.Mode == source.ModeWorktree}
+	return printLocalReview(result, meta, *asJSON, *asMarkdown, *verbose)
+}
+
+func printLocalReview(result review.Result, meta sink.Metadata, asJSON, asMarkdown, verbose bool) int {
 	switch {
-	case *asJSON:
+	case asJSON:
 		payload := struct {
 			Findings []finding.Finding `json:"findings"`
 			Metadata sink.Metadata     `json:"metadata"`
@@ -130,15 +168,20 @@ func runReview(args []string) int {
 			return 1
 		}
 		fmt.Println(string(data))
-	case *asMarkdown:
+	case asMarkdown:
 		fmt.Print(sink.Markdown(result.Findings, meta))
 	default:
-		fmt.Print(sink.Terminal(result.Findings, *verbose, result.IncompleteDirections...))
+		if meta.LiveInput {
+			fmt.Println(source.LiveInputNotice)
+		}
+		fmt.Print(sink.Terminal(result.Findings, verbose, result.IncompleteDirections...))
 		printExcluded(result.Excluded)
 	}
 	printFailures(result)
-	if *verbose {
-		printVerboseReview(result)
+	if !asJSON && !asMarkdown {
+		printReviewSummary(os.Stdout, result, verbose)
+	} else if verbose {
+		printReviewSummary(os.Stderr, result, true)
 	}
 	return 0
 }

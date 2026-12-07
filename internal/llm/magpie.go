@@ -12,7 +12,10 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"testing"
 	"time"
+
+	"github.com/klarkxy/margo/internal/store"
 )
 
 const Version = "0.1.0"
@@ -25,7 +28,13 @@ func magpieSettingsPath() string {
 	if err != nil {
 		return ""
 	}
-	return filepath.Join(home, ".config", "magpie", "settings.json")
+	path := filepath.Join(home, ".config", "magpie", "settings.json")
+	if testing.Testing() {
+		if rel, relErr := filepath.Rel(os.TempDir(), path); relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			panic(fmt.Sprintf("test resolved the real user magpie settings %s; isolate it with store.IsolateUserDirsForTest", path))
+		}
+	}
+	return path
 }
 
 var magpieCacheTTL = 5 * time.Minute
@@ -103,7 +112,7 @@ func DetectMagpie(ctx context.Context) (Provider, bool) {
 	if err := verifyMagpieIdentity(ctx, base, expectedInstanceID, defaultHTTPClient); err != nil {
 		return Provider{}, false
 	}
-	return Provider{Name: "magpie", BaseURL: base, APIKey: key, InstanceID: expectedInstanceID}, true
+	return Provider{Name: store.LocalMagpieProviderName, BaseURL: base, APIKey: key, InstanceID: expectedInstanceID}, true
 }
 
 var magpieProbeTimeout = 2 * time.Second
@@ -203,6 +212,9 @@ func ListMagpieModels(ctx context.Context, provider Provider) ([]MagpieModel, er
 }
 
 func listMagpieModels(ctx context.Context, provider Provider, forceRefresh bool) ([]MagpieModel, bool, error) {
+	if err := validateProviderCredentials(provider); err != nil {
+		return nil, false, err
+	}
 	if _, err := ValidateBaseURL(provider.BaseURL); err != nil {
 		return nil, false, fmt.Errorf("provider %q: %w", provider.Name, err)
 	}
@@ -381,20 +393,54 @@ func listMagpieModelsOnce(ctx context.Context, provider Provider) ([]MagpieModel
 	return out, nil
 }
 
+func DefaultModelSelection(modelID string) string {
+	if strings.Contains(modelID, "/") {
+		return "//" + modelID
+	}
+	return modelID
+}
+
+func splitModelSelection(model string) (string, string, error) {
+	if model == "" || strings.TrimSpace(model) != model {
+		return "", "", fmt.Errorf("model ID must be nonempty with no surrounding whitespace")
+	}
+	if modelID, ok := strings.CutPrefix(model, "//"); ok {
+		if modelID == "" || strings.TrimSpace(modelID) != modelID {
+			return "", "", fmt.Errorf("model ID must be nonempty with no surrounding whitespace")
+		}
+		return "", modelID, nil
+	}
+	name, modelID, qualified := strings.Cut(model, "/")
+	if !qualified {
+		return "", model, nil
+	}
+	if name == "" || strings.TrimSpace(name) != name || modelID == "" || strings.TrimSpace(modelID) != modelID {
+		return "", "", fmt.Errorf("expected model selection in provider/model format")
+	}
+	return name, modelID, nil
+}
+
+func unknownModelProvider(name string) error {
+	return fmt.Errorf("unknown model provider %q; use a configured provider name before the first slash", name)
+}
+
 func ResolveModel(model string, providers []Provider) (Provider, string, error) {
 	if len(providers) == 0 {
 		return Provider{}, "", fmt.Errorf("no model provider is configured or detected")
 	}
-	first := model
-	if idx := strings.IndexByte(model, '/'); idx >= 0 {
-		first = model[:idx]
+	name, modelID, err := splitModelSelection(model)
+	if err != nil {
+		return Provider{}, "", err
+	}
+	if name == "" {
+		return providers[0], modelID, nil
 	}
 	for _, p := range providers {
-		if p.Name == first {
-			return p, strings.TrimPrefix(model, first+"/"), nil
+		if p.Name == name {
+			return p, modelID, nil
 		}
 	}
-	return providers[0], model, nil
+	return Provider{}, "", unknownModelProvider(name)
 }
 
 func hasEndpoint(endpoints []string, want string) bool {

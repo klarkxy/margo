@@ -15,7 +15,7 @@ import (
 	sqlite3 "modernc.org/sqlite/lib"
 )
 
-const SchemaVersion = 7
+const SchemaVersion = 10
 
 var ErrSchemaTooNew = errors.New("database schema is too new")
 
@@ -82,6 +82,12 @@ func (db *DB) Close() error {
 	return db.sql.Close()
 }
 
+func (db *DB) CurrentSchemaVersion() (int, error) {
+	var version int
+	err := db.sql.QueryRow(`SELECT version FROM schema_version LIMIT 1`).Scan(&version)
+	return version, err
+}
+
 var migrations = []func(*sql.Tx) error{
 	migrateV1,
 	migrateV2,
@@ -90,6 +96,9 @@ var migrations = []func(*sql.Tx) error{
 	migrateV5,
 	migrateV6,
 	migrateV7,
+	migrateV8,
+	migrateV9,
+	migrateV10,
 }
 
 func schemaVersionTx(tx *sql.Tx) (int, error) {
@@ -341,6 +350,32 @@ func migrateV6(tx *sql.Tx) error {
 }
 
 func migrateV7(tx *sql.Tx) error {
+	statements := []string{
+		`ALTER TABLE jobs ADD COLUMN publish_status TEXT NOT NULL DEFAULT 'none'`,
+		`ALTER TABLE jobs ADD COLUMN publish_error TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE jobs ADD COLUMN publish_warnings TEXT NOT NULL DEFAULT '[]'`,
+	}
+	for _, stmt := range statements {
+		if _, err := tx.Exec(stmt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func migrateV8(tx *sql.Tx) error {
+	_, err := tx.Exec(`ALTER TABLE jobs ADD COLUMN stage_changed_at INTEGER`)
+	return err
+}
+
+// migrateV9 is a placeholder for the publish intents schema change
+// (pr_findings.last_review_id) that lands with it; keeping the slot preserves
+// the positional order of the migrations after it.
+func migrateV9(tx *sql.Tx) error {
+	return nil
+}
+
+func migrateV10(tx *sql.Tx) error {
 	statements := []string{
 		`CREATE TABLE watch_attempts(id INTEGER PRIMARY KEY, job_id INTEGER NOT NULL, started_at INTEGER NOT NULL)`,
 		`CREATE INDEX watch_attempts_started ON watch_attempts(started_at)`,

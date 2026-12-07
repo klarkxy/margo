@@ -6,10 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/klarkxy/margo/internal/agent"
+	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/plan"
@@ -27,6 +31,7 @@ type Options struct {
 	Language      string
 	Plan          string
 	Concurrency   int
+	MaxGroups     int
 	Pool          *WorkerPool
 	ContextWindow int
 	IdleTimeout   time.Duration
@@ -68,11 +73,13 @@ type Result struct {
 	Duration             time.Duration
 	IncompleteDirections []string
 	Rechecks             []finding.Recheck
+	TimedOut             bool
 }
 
 type reviewerOutcome struct {
 	group      int
 	direction  string
+	files      []string
 	candidates []finding.Candidate
 	usage      llm.Usage
 	err        error
@@ -80,10 +87,14 @@ type reviewerOutcome struct {
 
 func Run(ctx context.Context, opts Options) (Result, error) {
 	started := time.Now()
+	parent := ctx
+	ctx, cancel := context.WithCancelCause(parent)
+	defer cancel(nil)
+	var budget *timeBudget
 	if opts.Timeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, opts.Timeout)
-		defer cancel()
+		budget = newTimeBudget(opts.Timeout, cancel)
+		defer budget.close()
+		ctx = context.WithValue(ctx, budgetKey{}, budget)
 	}
 	if opts.IdleTimeout == 0 {
 		opts.IdleTimeout = 120 * time.Second
@@ -103,13 +114,15 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	if opts.Pool == nil {
 		opts.Pool = NewWorkerPool(opts.Concurrency)
 	}
-	var progressMu sync.Mutex
+	ctx, closeLane := opts.Pool.EnsureLane(ctx)
+	defer closeLane()
+	budgetFired := func() bool {
+		return budget != nil && budget.fired()
+	}
 	progress := func(stage string) {
 		if opts.Progress == nil {
 			return
 		}
-		progressMu.Lock()
-		defer progressMu.Unlock()
 		opts.Progress(stage)
 	}
 	artifacts := opts.Artifacts
@@ -122,8 +135,8 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	}
 	defer artifacts.Close()
 	common := BuildCommon(opts.Input, opts.Language)
-	groups := plan.Groups(opts.Input.Diff.Reviewed(), plan.DefaultGroupDiffBudget)
-	toolset := tools.All(tools.Env{RepoDir: opts.Input.RepoDir, MainDir: opts.Input.MainDir, Base: opts.Input.Base, Worktree: opts.Input.Mode == source.ModeWorktree})
+	groups, droppedGroups := plan.Capped(opts.Input.Diff.Reviewed(), plan.DefaultGroupDiffBudget, fullDiffCap, opts.MaxGroups)
+	toolset := tools.All(tools.Env{RepoDir: opts.Input.RepoDir, MainDir: opts.Input.MainDir, Base: opts.Input.Base, Worktree: opts.Input.Mode == source.ModeWorktree, SensitivePaths: opts.Input.SensitivePaths()})
 	usageByAgent := map[string]llm.Usage{}
 	var usageMu sync.Mutex
 	addUsage := func(name string, usage llm.Usage) {
@@ -148,7 +161,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		}
 		recheckStarted = true
 		go func() {
-			recheckCh <- runRecheck(recheckCtx, opts, common, toolset, artifacts, addUsage, history, progress)
+			recheckCh <- runRecheck(recheckCtx, opts, common, toolset, artifacts, addUsage, history)
 		}()
 	}
 	var finalizeOnce sync.Once
@@ -197,6 +210,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	}
 	fallbackToGroups := opts.Plan != "survey" || !common.FullDiff || fastPath
 	if len(groups) == 0 {
+		progress("recheck")
 		startRecheck(nil)
 	} else if !fallbackToGroups {
 		progress("survey")
@@ -206,7 +220,9 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		result.Agents = append(result.Agents, surveyReport)
 		if err != nil {
 			result.Failures = append(result.Failures, Failure{Agent: "survey", Error: llm.SanitizeErrorText(err.Error())})
-			fallbackToGroups = true
+			if !budgetFired() {
+				fallbackToGroups = true
+			}
 		} else {
 			surveyRes.Messages = markLastPartCache(surveyRes.Messages)
 			progress("plan")
@@ -219,19 +235,21 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 			plannerFallback := false
 			if err != nil {
 				result.Failures = append(result.Failures, Failure{Agent: "planner", Error: llm.SanitizeErrorText(err.Error())})
-				plannerFallback = true
-				// Survey succeeded: preserve Survey's tool transcript and cache
-				// prefix by falling back to a single default direction instead of
-				// discarding surveyRes.Messages and restarting from scratch.
-				directions = []Direction{{
-					Name:      "Full Change Review",
-					Focus:     "Review all modified files, edge cases, and interactions introduced by this change.",
-					Questions: []string{"Are there any correctness, concurrency, resource-lifecycle, or security bugs in the changed code?"},
-				}}
+				if !budgetFired() {
+					plannerFallback = true
+					// Survey succeeded: preserve Survey's tool transcript and cache
+					// prefix by falling back to a single default direction instead of
+					// discarding surveyRes.Messages and restarting from scratch.
+					directions = []Direction{{
+						Name:      "Full Change Review",
+						Focus:     "Review all modified files, edge cases, and interactions introduced by this change.",
+						Questions: []string{"Are there any correctness, concurrency, resource-lifecycle, or security bugs in the changed code?"},
+					}}
+				}
 			}
 			startRecheck(surveyRes.Messages)
 			reviewers, reviewerFailures, reviewerAgents, err = runDirectionReviewers(ctx, opts, common, directions, surveyRes, toolset, artifacts, addUsage, progress)
-			if err != nil && plannerFallback {
+			if err != nil && plannerFallback && !budgetFired() {
 				// If the single default direction also failed, fall back to grouped
 				// review so partial groups can still deliver findings and failed
 				// files are recorded in Excluded.
@@ -243,11 +261,28 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 			}
 		}
 	}
-	if fallbackToGroups && len(groups) > 0 {
+	if fallbackToGroups && len(groups) > 0 && !budgetFired() {
 		reviewers, reviewerFailures, reviewerAgents, err = runReviewers(ctx, opts, common, groups, toolset, artifacts, addUsage, progress, func() { startRecheck(nil) })
-		for _, failure := range reviewerFailures {
-			for _, path := range failure.Files {
-				result.Excluded = append(result.Excluded, sink.ExcludedFile{Path: path, Reason: "agent failed"})
+		dropped := map[string]bool{}
+		for _, g := range droppedGroups {
+			for _, path := range g.Paths() {
+				if dropped[path] {
+					continue
+				}
+				dropped[path] = true
+				result.Excluded = append(result.Excluded, sink.ExcludedFile{Path: path, Reason: diff.ExclusionGroupLimit})
+			}
+		}
+		for _, outcome := range reviewers {
+			if outcome.err == nil {
+				continue
+			}
+			reason := diff.ExclusionAgentFailed
+			if budgetFired() && errors.Is(outcome.err, context.Canceled) {
+				reason = diff.ExclusionTimedOut
+			}
+			for _, path := range outcome.files {
+				result.Excluded = append(result.Excluded, sink.ExcludedFile{Path: path, Reason: reason})
 			}
 		}
 	} else {
@@ -263,25 +298,46 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		cancelRecheck()
 	}
 	if recheckStarted {
-		recheck := <-recheckCh
+		var recheck recheckOutcome
+		select {
+		case recheck = <-recheckCh:
+		default:
+			if len(groups) > 0 && err == nil {
+				progress("recheck")
+			}
+			recheck = <-recheckCh
+		}
 		result.Rechecks = recheck.rechecks
 		result.Agents = append(result.Agents, recheck.report)
 		if recheck.failure != nil {
 			result.Failures = append(result.Failures, *recheck.failure)
 		}
 	}
-	if err != nil {
+	writeFailures := func() {
 		if len(result.Failures) > 0 || artifacts.Debug {
 			_ = artifacts.WriteJSON("failures.json", result.Failures)
 		}
 		_ = artifacts.WriteDebugJSON("agents.json", result.Agents)
-		return result, err
 	}
-	if ctx.Err() != nil {
-		if len(result.Failures) > 0 || artifacts.Debug {
-			_ = artifacts.WriteJSON("failures.json", result.Failures)
+	if budgetFired() && parent.Err() == nil {
+		succeeded := 0
+		for _, outcome := range reviewers {
+			if outcome.err == nil {
+				succeeded++
+			}
 		}
-		_ = artifacts.WriteDebugJSON("agents.json", result.Agents)
+		if succeeded == 0 {
+			writeFailures()
+			return result, fmt.Errorf("%w: no reviewer finished within %s of active review time (timeout)", ErrReviewTimeout, opts.Timeout)
+		}
+		// Keep the partial result: findings of finished reviewers anchor below,
+		// unfinished groups are already recorded in Excluded/IncompleteDirections.
+		result.TimedOut = true
+	} else if err != nil {
+		writeFailures()
+		return result, err
+	} else if ctx.Err() != nil {
+		writeFailures()
 		return result, ctx.Err()
 	}
 	anchorSet := opts.Input.Diff
@@ -349,22 +405,21 @@ type recheckOutcome struct {
 	report   AgentReport
 }
 
-func decodeRechecks(raw json.RawMessage) []struct {
-	ID     string `json:"id"`
-	Status string `json:"status"`
-	Note   string `json:"note"`
-} {
+type recheckResponse struct {
+	ID       string           `json:"id"`
+	Status   string           `json:"status"`
+	Note     string           `json:"note"`
+	Evidence rebuttalEvidence `json:"evidence"`
+}
+
+func decodeRechecks(raw json.RawMessage) ([]recheckResponse, error) {
 	var payload struct {
-		Rechecks []struct {
-			ID     string `json:"id"`
-			Status string `json:"status"`
-			Note   string `json:"note"`
-		} `json:"rechecks"`
+		Rechecks []recheckResponse `json:"rechecks"`
 	}
 	if err := json.Unmarshal(raw, &payload); err != nil {
-		return nil
+		return nil, err
 	}
-	return payload.Rechecks
+	return payload.Rechecks, nil
 }
 
 func effectivePool(opts Options) *WorkerPool {
@@ -382,13 +437,23 @@ func acquireWorkerSlot(ctx context.Context, pool *WorkerPool) (func(), error) {
 	if pool == nil {
 		return func() {}, nil
 	}
-	if err := pool.Acquire(ctx); err != nil {
+	lane, err := pool.acquireLane(ctx)
+	if err != nil {
 		return nil, err
 	}
-	return pool.Release, nil
+	budget, _ := ctx.Value(budgetKey{}).(*timeBudget)
+	if budget != nil {
+		budget.start()
+	}
+	return func() {
+		if budget != nil {
+			budget.stop()
+		}
+		pool.releaseLane(lane)
+	}, nil
 }
 
-func runRecheck(ctx context.Context, opts Options, common CommonPrompts, toolset []agent.Tool, artifacts *Artifacts, addUsage func(string, llm.Usage), history []llm.Message, progress func(string)) recheckOutcome {
+func runRecheck(ctx context.Context, opts Options, common CommonPrompts, toolset []agent.Tool, artifacts *Artifacts, addUsage func(string, llm.Usage), history []llm.Message) recheckOutcome {
 	report := AgentReport{Name: "recheck", Kind: "recheck"}
 	out := recheckOutcome{report: report}
 	prior := opts.Input.Prior
@@ -405,7 +470,6 @@ func runRecheck(ctx context.Context, opts Options, common CommonPrompts, toolset
 		}
 		out.report = report
 	}
-	progress("recheck")
 	logger, err := artifacts.Logger("recheck")
 	if err != nil {
 		finish(err)
@@ -417,7 +481,8 @@ func runRecheck(ctx context.Context, opts Options, common CommonPrompts, toolset
 		return out
 	}
 	defer release()
-	cfg := agent.RunConfig{Model: opts.Model, Effort: opts.Effort, SessionID: reviewSessionID(common), System: common.System, Tools: toolset, Finish: jsonFinish(rechecksSchema(), logger), MaxTurns: 60, ContextWindow: opts.ContextWindow, IdleTimeout: opts.IdleTimeout, Logger: logger, History: history}
+	toolset, fileReader := trackRecheckReads(toolset)
+	cfg := agent.RunConfig{Model: opts.Model, Effort: opts.Effort, SessionID: reviewSessionID(common), System: common.System, Tools: toolset, Finish: jsonFinish(rechecksSchema(), logger), RetryFinish: validateRebuttals, MaxTurns: 60, ContextWindow: opts.ContextWindow, IdleTimeout: opts.IdleTimeout, Logger: logger, History: history}
 	initial := initialParts(common, RecheckTask(prior, opts.Language))
 	if history != nil {
 		initial = []llm.Part{{Kind: llm.PartText, Text: RecheckTask(prior, opts.Language)}}
@@ -429,19 +494,35 @@ func runRecheck(ctx context.Context, opts Options, common CommonPrompts, toolset
 		finish(err)
 		return out
 	}
-	byID := map[string]finding.Recheck{}
-	for _, raw := range decodeRechecks(res.Raw) {
-		status := raw.Status
-		if status != finding.RecheckResolved && status != finding.RecheckOpen && status != finding.RecheckUnclear {
-			status = finding.RecheckUnclear
-		}
-		byID[raw.ID] = finding.Recheck{ID: raw.ID, Status: status, Note: raw.Note}
+	byID := map[string]recheckResponse{}
+	rechecks, err := decodeRechecks(res.Raw)
+	if err != nil {
+		finish(err)
+		return out
+	}
+	for _, raw := range rechecks {
+		byID[raw.ID] = raw
 	}
 	for _, item := range prior {
 		f := item.Finding
-		recheck, ok := byID[f.ID]
-		if !ok {
-			recheck = finding.Recheck{ID: f.ID, Status: finding.RecheckUnclear}
+		raw := byID[f.ID]
+		recheck := finding.Recheck{ID: f.ID, Status: raw.Status, Note: raw.Note}
+		switch recheck.Status {
+		case finding.RecheckResolved, finding.RecheckOpen, finding.RecheckUnclear:
+		case finding.RecheckRebutted:
+			evidencePath := raw.Evidence.readPath(fileReader.reads)
+			if !hasRebuttalReply(item.Replies) || strings.TrimSpace(raw.Note) == "" || evidencePath == "" {
+				recheck.Status = finding.RecheckUnclear
+				recheck.Note = ""
+			} else {
+				recheck.Note = strings.TrimSpace(raw.Note)
+				cite := fmt.Sprintf("%s:%d", evidencePath, int(raw.Evidence.Line))
+				if !containsRebuttalCitation(recheck.Note, cite) {
+					recheck.Note += " (" + cite + ")"
+				}
+			}
+		default:
+			recheck.Status = finding.RecheckUnclear
 		}
 		recheck.Kind = f.Kind
 		recheck.Severity = f.Severity
@@ -453,6 +534,21 @@ func runRecheck(ctx context.Context, opts Options, common CommonPrompts, toolset
 	}
 	out.report = report
 	return out
+}
+
+func containsRebuttalCitation(note, cite string) bool {
+	for {
+		before, after, ok := strings.Cut(note, cite)
+		if !ok {
+			return false
+		}
+		prev, _ := utf8.DecodeLastRuneInString(before)
+		pathPrefix := unicode.IsLetter(prev) || unicode.IsNumber(prev) || unicode.IsMark(prev) || strings.ContainsRune("./\\_-", prev)
+		if !pathPrefix && (len(after) == 0 || after[0] < '0' || after[0] > '9') {
+			return true
+		}
+		note = after
+	}
 }
 
 func initialParts(common CommonPrompts, task string) []llm.Part {
@@ -524,6 +620,22 @@ func jsonFinish(schema json.RawMessage, logger agent.Logger) func(string) (json.
 		}
 		return raw, nil
 	}
+}
+
+func validateRebuttals(raw json.RawMessage) error {
+	rechecks, err := decodeRechecks(raw)
+	if err != nil {
+		return err
+	}
+	for _, item := range rechecks {
+		if item.Status != finding.RecheckRebutted {
+			continue
+		}
+		if strings.TrimSpace(item.Note) == "" || item.Evidence.normalizedPath() == "" || !item.Evidence.validLine() {
+			return fmt.Errorf("rebutted recheck %q requires a non-empty note and evidence with a repository-relative path and a valid line number", item.ID)
+		}
+	}
+	return nil
 }
 
 // The planner picks the number of directions. One direction is a valid plan;
@@ -710,6 +822,7 @@ func runDirectionReviewers(ctx context.Context, opts Options, common CommonPromp
 				reports[i].Error = llm.SanitizeErrorText(err.Error())
 				failures[i] = Failure{Agent: name, Group: k, Direction: directionLabel, Error: llm.SanitizeErrorText(err.Error())}
 				errs[i] = err
+				outcomes[i].err = err
 			}
 			logger, err := artifacts.Logger(name)
 			if err != nil {
@@ -796,6 +909,7 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 		name := fmt.Sprintf("reviewer-g%d", group.Index)
 		files := group.Paths()
 		outcomes[i].group = group.Index
+		outcomes[i].files = files
 		reports[i] = AgentReport{Name: name, Kind: "reviewer", Group: group.Index, Files: files}
 		fail := func(err error) {
 			reports[i].Failed = true
@@ -803,6 +917,7 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 			reports[i].Error = llm.SanitizeErrorText(err.Error())
 			failures[i] = Failure{Agent: name, Group: group.Index, Files: files, Error: llm.SanitizeErrorText(err.Error())}
 			errs[i] = err
+			outcomes[i].err = err
 		}
 		logger, err := artifacts.Logger(name)
 		if err != nil {

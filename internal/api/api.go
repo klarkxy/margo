@@ -11,11 +11,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -31,6 +33,10 @@ import (
 
 var ErrNotRunning = errors.New("margo serve is not running")
 
+const readTimeout = 3 * time.Second
+
+const configSavePath = "/api/config/v2"
+
 type metricsCacheState struct {
 	mu           sync.Mutex
 	valid        bool
@@ -45,9 +51,29 @@ type Handler struct {
 	mux          *http.ServeMux
 	token        string
 	addr         string
+	health       func() DaemonHealth
 	wakeMu       sync.RWMutex
 	wakeFn       func()
 	metricsCache metricsCacheState
+
+	repoAccess     func() []gh.RepoAccess
+	canWriteReview func(owner, repo string) error
+	watchedRepos   func(store.Config) []string
+}
+
+func (h *Handler) SetWatchedRepos(names func(store.Config) []string) {
+	h.watchedRepos = names
+}
+
+// SetRepoAccess connects repository diagnostics and write protection before serving.
+func (h *Handler) SetRepoAccess(status func() []gh.RepoAccess, canWriteReview func(owner, repo string) error) {
+	h.repoAccess = status
+	h.canWriteReview = canWriteReview
+}
+
+// SetHealth registers the status snapshot provider before the handler is served.
+func (h *Handler) SetHealth(snapshot func() DaemonHealth) {
+	h.health = snapshot
 }
 
 // SetWake registers a non-blocking callback invoked after API mutations
@@ -87,16 +113,20 @@ func checkETagMatch(w http.ResponseWriter, r *http.Request, etag string) bool {
 }
 
 func writeError(w http.ResponseWriter, err error) {
-	status := 500
+	writeJSON(w, errorStatus(err), map[string]string{"error": err.Error()})
+}
+
+func errorStatus(err error) int {
 	switch {
-	case errors.Is(err, runner.ErrUsage) || errors.Is(err, store.ErrInvalidDraftID):
-		status = 400
+	case errors.Is(err, runner.ErrUsage) || errors.Is(err, store.ErrInvalidDraftID) || errors.Is(err, store.ErrInvalidConfig):
+		return http.StatusBadRequest
 	case errors.Is(err, store.ErrDraftNotFound) || errors.Is(err, store.ErrJobNotFound):
-		status = 404
-	case errors.Is(err, runner.ErrRefused) || errors.Is(err, store.ErrDraftBusy) || errors.Is(err, store.ErrDraftNotOpen) || errors.Is(err, store.ErrDraftPosted) || errors.Is(err, store.ErrJobNotRetryable) || errors.Is(err, store.ErrJobNotDiscardable):
-		status = 409
+		return http.StatusNotFound
+	case errors.Is(err, runner.ErrRefused) || errors.Is(err, store.ErrDraftBusy) || errors.Is(err, store.ErrDraftNotOpen) || errors.Is(err, store.ErrDraftPosted) || errors.Is(err, store.ErrJobNotRetryable) || errors.Is(err, store.ErrJobNotDiscardable) || errors.Is(err, store.ErrConfigConflict):
+		return http.StatusConflict
+	default:
+		return http.StatusInternalServerError
 	}
-	writeJSON(w, status, map[string]string{"error": err.Error()})
 }
 
 func decode(w http.ResponseWriter, r *http.Request, out any) bool {
@@ -141,10 +171,14 @@ func cloneJobs(in []store.Job) []store.Job {
 	}
 	out := make([]store.Job, len(in))
 	for i, j := range in {
+		j.StageChangedAt = cloneTimePtr(j.StageChangedAt)
 		j.NotBefore = cloneTimePtr(j.NotBefore)
 		j.HeartbeatAt = cloneTimePtr(j.HeartbeatAt)
 		j.StartedAt = cloneTimePtr(j.StartedAt)
 		j.FinishedAt = cloneTimePtr(j.FinishedAt)
+		if j.PublishWarnings != nil {
+			j.PublishWarnings = append([]string(nil), j.PublishWarnings...)
+		}
 		out[i] = j
 	}
 	return out
@@ -193,6 +227,8 @@ func cloneDrafts(in []store.Draft) []store.Draft {
 			if posted.Dropped != nil {
 				posted.Dropped = append([]string(nil), posted.Dropped...)
 			}
+			posted.Rechecks = slices.Clone(posted.Rechecks)
+			posted.RecheckCommentIDs = maps.Clone(posted.RecheckCommentIDs)
 			d.Posted = &posted
 		}
 		out[i] = d
@@ -209,18 +245,35 @@ func cloneMetrics(m Metrics) Metrics {
 	return out
 }
 
-func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)) *Handler {
+type ConfigFile struct {
+	Load func() (store.Config, string, error)
+	Save func(store.Config, string) (string, error)
+}
+
+func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error), configFile *ConfigFile) *Handler {
+	if configFile == nil {
+		configFile = &ConfigFile{Load: store.LoadConfigRevision, Save: store.SaveConfigAtRevision}
+	}
 	h := &Handler{mux: http.NewServeMux()}
 	h.mux.HandleFunc("GET /api/status", func(w http.ResponseWriter, r *http.Request) {
-		counts, watchHour, watchDay, err := db.JobStatusSummary(time.Now())
+		schemaVersion, err := db.CurrentSchemaVersion()
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		counts, publishCounts, watchHour, watchDay, err := db.JobStatusSummary(time.Now())
 		if err != nil {
 			writeError(w, err)
 			return
 		}
 		settings := store.WatchSettings{PerHour: 3, PerDay: 20}
 		language := "zh"
+		var watchedRepos []string
 		if cfg != nil {
 			if config, err := cfg(); err == nil {
+				if h.watchedRepos != nil {
+					watchedRepos = h.watchedRepos(config)
+				}
 				if config.Language != "" {
 					language = config.Language
 				}
@@ -229,7 +282,15 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 				}
 			}
 		}
-		status := Status{Version: llm.Version, SchemaVersion: store.SchemaVersion, Paused: db.Paused(), Language: language, Jobs: counts}
+		status := Status{Version: buildVersion, SchemaVersion: schemaVersion, Paused: db.Paused(), Language: language, Jobs: counts, Publish: publishCounts, WatchedRepos: watchedRepos}
+		if h.health != nil {
+			health := h.health()
+			health.DiscoveryPaused = status.Paused
+			status.Health = &health
+		}
+		if h.repoAccess != nil {
+			status.RepoAccess = h.repoAccess()
+		}
 		status.Watch.Hour = watchHour
 		status.Watch.HourLimit = settings.PerHour
 		status.Watch.Day = watchDay
@@ -272,12 +333,13 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 	})
 	h.mux.HandleFunc("POST /api/jobs", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			PR      string `json:"pr"`
-			Model   string `json:"model"`
-			Effort  string `json:"effort"`
-			Plan    string `json:"plan"`
-			Timeout string `json:"timeout"`
-			Full    bool   `json:"full"`
+			PR        string `json:"pr"`
+			Model     string `json:"model"`
+			Effort    string `json:"effort"`
+			Plan      string `json:"plan"`
+			Timeout   string `json:"timeout"`
+			Full      bool   `json:"full"`
+			Intensity string `json:"intensity"`
 		}
 		if !decode(w, r, &body) {
 			return
@@ -292,12 +354,12 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 			writeError(w, err)
 			return
 		}
-		req := runner.PRRequest{Owner: owner, Repo: repo, Number: number, Model: body.Model, Effort: body.Effort, Plan: body.Plan, Timeout: body.Timeout, Full: body.Full}
+		req := runner.PRRequest{Owner: owner, Repo: repo, Number: number, Model: body.Model, Effort: body.Effort, Plan: body.Plan, Timeout: body.Timeout, Full: body.Full, Intensity: body.Intensity}
 		if err := runner.ValidatePRRequest(config, req); err != nil {
 			writeError(w, err)
 			return
 		}
-		request, _ := json.Marshal(map[string]any{"model": body.Model, "effort": body.Effort, "plan": body.Plan, "timeout": body.Timeout, "full": body.Full})
+		request, _ := json.Marshal(map[string]any{"model": body.Model, "effort": body.Effort, "plan": body.Plan, "timeout": body.Timeout, "full": body.Full, "intensity": body.Intensity})
 		// Preempt any stale running service job for this PR so manual enqueue takes over promptly.
 		_ = db.RequestCancel(owner+"/"+repo, number, store.CancelStop)
 		id, err := db.EnqueueJob(store.JobKindQueued, owner+"/"+repo, number, "", string(request))
@@ -393,7 +455,7 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 			writeError(w, cfgErr)
 			return
 		}
-		result, err := runner.Post(r.Context(), runner.Deps{Config: config, DB: db, GitHub: github}, r.PathValue("id"), body.Drop, func(store.Draft, string) bool { return true })
+		result, err := runner.Post(r.Context(), runner.Deps{Config: config, DB: db, GitHub: github, CanWriteReview: h.canWriteReview}, r.PathValue("id"), body.Drop, func(store.Draft, string) bool { return true })
 		if err != nil {
 			writeError(w, err)
 			return
@@ -422,40 +484,64 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 		h.triggerWake()
 		writeJSON(w, 200, map[string]bool{"ok": true})
 	})
-	h.mux.HandleFunc("GET /api/config", func(w http.ResponseWriter, r *http.Request) {
-		if cfg == nil {
-			writeJSON(w, 200, ConfigSnapshot{Config: store.DefaultConfig()})
-			return
+	h.mux.HandleFunc("GET /api/github/identity", func(w http.ResponseWriter, r *http.Request) {
+		if github != nil {
+			if login, err := github.VerifyIdentity(r.Context()); err == nil && login != "" {
+				writeJSON(w, http.StatusOK, map[string]string{"login": login})
+				return
+			}
 		}
-		config, err := cfg()
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		path, _ := store.ConfigPath()
-		writeJSON(w, 200, ConfigSnapshot{Config: config, Path: path})
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "could not verify the service's GitHub identity"})
 	})
-	h.mux.HandleFunc("PUT /api/config", func(w http.ResponseWriter, r *http.Request) {
-		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
-		var next store.Config
-		if !decode(w, r, &next) {
+	activeGitHubUser := ""
+	if github != nil {
+		activeGitHubUser = github.User
+	}
+	snapshot := func(config store.Config, revision string) ConfigSnapshot {
+		path, _ := store.ConfigPath()
+		return ConfigSnapshot{
+			Config: config, Path: path, Revision: revision, ActiveGitHubUser: activeGitHubUser,
+			RestartRequired: !strings.EqualFold(strings.TrimSpace(config.GitHub.User), activeGitHubUser),
+		}
+	}
+	h.mux.HandleFunc("GET /api/config", func(w http.ResponseWriter, r *http.Request) {
+		config, revision, err := configFile.Load()
+		if revision != "" && errors.Is(err, store.ErrInvalidConfig) {
+			writeJSON(w, http.StatusBadRequest, struct {
+				ConfigSnapshot
+				Error string `json:"error"`
+			}{snapshot(config, revision), err.Error()})
 			return
 		}
+		if err != nil {
+			path, _ := store.ConfigPath()
+			writeJSON(w, errorStatus(err), map[string]string{"error": err.Error(), "path": path})
+			return
+		}
+		writeJSON(w, 200, snapshot(config, revision))
+	})
+	h.mux.HandleFunc("PUT "+configSavePath, func(w http.ResponseWriter, r *http.Request) {
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		var update configUpdate
+		if !decode(w, r, &update) {
+			return
+		}
+		if update.Config == nil {
+			writeJSON(w, 400, map[string]string{"error": "config is required"})
+			return
+		}
+		next := *update.Config
 		for i := range next.Repos {
 			next.Repos[i].Name = strings.TrimSpace(next.Repos[i].Name)
 			next.Repos[i].Path = strings.TrimSpace(next.Repos[i].Path)
 		}
-		if err := validateConfig(next); err != nil {
-			writeJSON(w, 400, map[string]string{"error": err.Error()})
-			return
-		}
-		if err := store.SaveConfig(next); err != nil {
+		revision, err := configFile.Save(next, update.Revision)
+		if err != nil {
 			writeError(w, err)
 			return
 		}
 		llm.ResetMagpieCache()
-		path, _ := store.ConfigPath()
-		writeJSON(w, 200, ConfigSnapshot{Config: next, Path: path})
+		writeJSON(w, 200, snapshot(next, revision))
 	})
 	h.mux.HandleFunc("GET /api/metrics", func(w http.ResponseWriter, r *http.Request) {
 		jobsVer, verOK := db.TableVersion("jobs_version")
@@ -571,7 +657,7 @@ func ListenIn(ctx context.Context, handler *Handler, addr, stateDir string) (str
 		return "", nil, err
 	}
 	infoPath := filepath.Join(state, "serve.json")
-	data, _ := json.Marshal(serveInfo{Addr: actual, PID: os.Getpid(), Version: llm.Version, Token: token})
+	data, _ := json.Marshal(serveInfo{Addr: actual, PID: os.Getpid(), Version: buildVersion, Token: token})
 	tmp, err := os.CreateTemp(state, "serve-*.json")
 	if err != nil {
 		_ = listener.Close()
@@ -611,8 +697,10 @@ func ListenIn(ctx context.Context, handler *Handler, addr, stateDir string) (str
 }
 
 type Error struct {
-	Status  int
-	Message string
+	Status     int
+	Message    string
+	configPath string
+	config     *ConfigSnapshot
 }
 
 func (e *Error) Error() string { return e.Message }
@@ -623,12 +711,39 @@ type Status struct {
 	Paused        bool           `json:"paused"`
 	Language      string         `json:"language"`
 	Jobs          map[string]int `json:"jobs"`
+	Publish       map[string]int `json:"publish"`
+	Health        *DaemonHealth  `json:"health,omitempty"`
 	Watch         struct {
 		Hour      int `json:"hour"`
 		HourLimit int `json:"hour_limit"`
 		Day       int `json:"day"`
 		DayLimit  int `json:"day_limit"`
 	} `json:"watch"`
+
+	RepoAccess   []gh.RepoAccess `json:"repo_access"`
+	WatchedRepos []string        `json:"watched_repos"`
+}
+
+const (
+	DaemonStarting       = "starting"
+	DaemonReady          = "ready"
+	DaemonRecoveryFailed = "recovery_failed"
+)
+
+type DaemonHealth struct {
+	Readiness            string       `json:"readiness"`
+	DiscoveryPaused      bool         `json:"discovery_paused"`
+	LastSuccessfulPollAt *time.Time   `json:"last_successful_poll_at"`
+	PollSummary          *PollSummary `json:"poll_summary"`
+}
+
+type PollSummary struct {
+	FailureKind      string     `json:"failure_kind,omitempty"`
+	FailedOwners     int        `json:"failed_owners"`
+	FailedRepos      int        `json:"failed_repos"`
+	SkippedRepos     int        `json:"skipped_repos"`
+	RateLimited      bool       `json:"rate_limited"`
+	RateLimitResetAt *time.Time `json:"rate_limit_reset_at,omitempty"`
 }
 
 type clientCachedEntry struct {
@@ -654,32 +769,51 @@ type Client struct {
 }
 
 func Discover() (*Client, error) {
+	return DiscoverContext(context.Background())
+}
+
+func DiscoverContext(ctx context.Context) (*Client, error) {
 	cache, err := store.CacheDir()
 	if err != nil {
 		return nil, err
 	}
-	return DiscoverIn(filepath.Join(cache, "state"))
+	return discoverIn(ctx, filepath.Join(cache, "state"))
 }
 
 func DiscoverIn(stateDir string) (*Client, error) {
+	return discoverIn(context.Background(), stateDir)
+}
+
+func discoverIn(ctx context.Context, stateDir string) (*Client, error) {
 	data, err := os.ReadFile(filepath.Join(stateDir, "serve.json"))
 	if err != nil {
-		return nil, fmt.Errorf("%w", ErrNotRunning)
+		if errors.Is(err, os.ErrNotExist) || isSharingViolation(err) {
+			return nil, ErrNotRunning
+		}
+		return nil, err
 	}
 	var info serveInfo
 	if err := json.Unmarshal(data, &info); err != nil || info.Addr == "" || info.Token == "" {
-		return nil, fmt.Errorf("%w", ErrNotRunning)
+		// A partially written discovery file is the service still starting
+		// up, not a hard error.
+		return nil, ErrNotRunning
 	}
 	client := &Client{base: "http://" + info.Addr, token: info.Token, http: &http.Client{}, etags: map[string]clientCachedEntry{}}
-	probe, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	if _, err := client.Status(probe); err != nil {
-		return nil, fmt.Errorf("%w", ErrNotRunning)
+	if _, err := client.Status(ctx); err != nil {
+		if isConnectionRefused(err) {
+			return nil, ErrNotRunning
+		}
+		return nil, err
 	}
 	return client, nil
 }
 
 func (c *Client) doRaw(ctx context.Context, method, path string, body any, prevETag string) ([]byte, string, bool, error) {
+	if method == http.MethodGet {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, readTimeout)
+		defer cancel()
+	}
 	var reader io.Reader
 	if body != nil {
 		data, err := json.Marshal(body)
@@ -711,12 +845,20 @@ func (c *Client) doRaw(ctx context.Context, method, path string, body any, prevE
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		var failure struct {
 			Error string `json:"error"`
+			Path  string `json:"path"`
 		}
 		_ = json.Unmarshal(data, &failure)
 		if failure.Error == "" {
 			failure.Error = http.StatusText(resp.StatusCode)
 		}
-		return nil, "", false, &Error{Status: resp.StatusCode, Message: failure.Error}
+		apiErr := &Error{Status: resp.StatusCode, Message: failure.Error, configPath: failure.Path}
+		if method == http.MethodGet && path == "/api/config" && resp.StatusCode == http.StatusBadRequest {
+			var snap ConfigSnapshot
+			if json.Unmarshal(data, &snap) == nil && snap.Revision != "" {
+				apiErr.config = &snap
+			}
+		}
+		return nil, "", false, apiErr
 	}
 	return data, resp.Header.Get("ETag"), false, nil
 }
@@ -757,11 +899,11 @@ func (c *Client) Status(ctx context.Context) (Status, error) {
 	return out, c.do(ctx, "GET", "/api/status", nil, &out)
 }
 
-func (c *Client) EnqueueJob(ctx context.Context, pr, model, effort, plan, timeout string, full bool) (int64, error) {
+func (c *Client) EnqueueJob(ctx context.Context, pr, model, effort, plan, timeout, intensity string, full bool) (int64, error) {
 	var out struct {
 		JobID int64 `json:"job_id"`
 	}
-	err := c.do(ctx, "POST", "/api/jobs", map[string]any{"pr": pr, "model": model, "effort": effort, "plan": plan, "timeout": timeout, "full": full}, &out)
+	err := c.do(ctx, "POST", "/api/jobs", map[string]any{"pr": pr, "model": model, "effort": effort, "plan": plan, "timeout": timeout, "full": full, "intensity": intensity}, &out)
 	return out.JobID, err
 }
 
@@ -903,8 +1045,16 @@ func (c *Client) Resume(ctx context.Context) error {
 }
 
 type ConfigSnapshot struct {
-	Config store.Config `json:"config"`
-	Path   string       `json:"path,omitempty"`
+	Config           store.Config `json:"config"`
+	Path             string       `json:"path,omitempty"`
+	Revision         string       `json:"revision"`
+	ActiveGitHubUser string       `json:"active_github_user"`
+	RestartRequired  bool         `json:"restart_required"`
+}
+
+type configUpdate struct {
+	Config   *store.Config `json:"config"`
+	Revision string        `json:"revision"`
 }
 
 type RunMetric struct {
@@ -915,6 +1065,7 @@ type RunMetric struct {
 	Status       string    `json:"status"`
 	DurationSec  float64   `json:"duration_sec"`
 	Usage        llm.Usage `json:"usage"`
+	HasUsage     bool      `json:"has_usage"`
 	CacheHitRate float64   `json:"cache_hit_rate"`
 	OutputTokSec float64   `json:"output_tok_sec"`
 	CreatedAt    time.Time `json:"created_at"`
@@ -924,6 +1075,7 @@ type ModelMetrics struct {
 	Model        string    `json:"model"`
 	Runs         int       `json:"runs"`
 	Errors       int       `json:"errors"`
+	UsageRuns    int       `json:"usage_runs"`
 	Usage        llm.Usage `json:"usage"`
 	CacheHitRate float64   `json:"cache_hit_rate"`
 	AvgDuration  float64   `json:"avg_duration_sec"`
@@ -934,35 +1086,62 @@ type RepoMetrics struct {
 	Repo        string    `json:"repo"`
 	Runs        int       `json:"runs"`
 	Errors      int       `json:"errors"`
+	UsageRuns   int       `json:"usage_runs"`
 	Usage       llm.Usage `json:"usage"`
 	AvgDuration float64   `json:"avg_duration_sec"`
 }
 
 type Metrics struct {
-	TotalJobs      int                  `json:"total_jobs"`
-	DoneJobs       int                  `json:"done_jobs"`
-	ErrorJobs      int                  `json:"error_jobs"`
-	RunningJobs    int                  `json:"running_jobs"`
-	QueuedJobs     int                  `json:"queued_jobs"`
-	Usage          llm.Usage            `json:"usage"`
-	CacheHitRate   float64              `json:"cache_hit_rate"`
-	AvgDurationSec float64              `json:"avg_duration_sec"`
-	AvgTokSec      float64              `json:"avg_tok_sec"`
-	ByModel        []ModelMetrics       `json:"by_model"`
-	ByRepo         []RepoMetrics        `json:"by_repo"`
-	Recent         []RunMetric          `json:"recent"`
-	Doctor         []store.DoctorResult `json:"doctor"`
-	DoctorError    string               `json:"doctor_error,omitempty"`
+	TotalJobs         int                  `json:"total_jobs"`
+	DoneJobs          int                  `json:"done_jobs"`
+	ErrorJobs         int                  `json:"error_jobs"`
+	RunningJobs       int                  `json:"running_jobs"`
+	QueuedJobs        int                  `json:"queued_jobs"`
+	CanceledJobs      int                  `json:"canceled_jobs"`
+	DiscardedJobs     int                  `json:"discarded_jobs"`
+	SuccessRate       float64              `json:"success_rate"`
+	UsageJobs         int                  `json:"usage_jobs"`
+	FinishedUsageJobs int                  `json:"finished_usage_jobs"`
+	MissingUsageJobs  int                  `json:"missing_usage_jobs"`
+	Usage             llm.Usage            `json:"usage"`
+	CacheHitRate      float64              `json:"cache_hit_rate"`
+	AvgDurationSec    float64              `json:"avg_duration_sec"`
+	AvgTokSec         float64              `json:"avg_tok_sec"`
+	ByModel           []ModelMetrics       `json:"by_model"`
+	ByRepo            []RepoMetrics        `json:"by_repo"`
+	Recent            []RunMetric          `json:"recent"`
+	Doctor            []store.DoctorResult `json:"doctor"`
+	DoctorError       string               `json:"doctor_error,omitempty"`
 }
 
 func (c *Client) Config(ctx context.Context) (ConfigSnapshot, error) {
 	var out ConfigSnapshot
-	return out, c.do(ctx, "GET", "/api/config", nil, &out)
+	err := c.do(ctx, "GET", "/api/config", nil, &out)
+	if isConnectionRefused(err) {
+		return out, fmt.Errorf("%w: %w", ErrNotRunning, err)
+	}
+	var apiErr *Error
+	if errors.As(err, &apiErr) {
+		if apiErr.config != nil {
+			out = *apiErr.config
+		} else {
+			out.Path = apiErr.configPath
+		}
+	}
+	return out, err
 }
 
-func (c *Client) SaveConfig(ctx context.Context, cfg store.Config) (ConfigSnapshot, error) {
+func (c *Client) GitHubIdentity(ctx context.Context) (string, error) {
+	var out struct {
+		Login string `json:"login"`
+	}
+	err := c.do(ctx, "GET", "/api/github/identity", nil, &out)
+	return out.Login, err
+}
+
+func (c *Client) SaveConfig(ctx context.Context, cfg store.Config, revision string) (ConfigSnapshot, error) {
 	var out ConfigSnapshot
-	return out, c.do(ctx, "PUT", "/api/config", cfg, &out)
+	return out, c.do(ctx, "PUT", configSavePath, configUpdate{Config: &cfg, Revision: revision}, &out)
 }
 
 func (c *Client) Metrics(ctx context.Context) (Metrics, error) {
@@ -990,48 +1169,6 @@ func (c *Client) Metrics(ctx context.Context) (Metrics, error) {
 		c.cacheMu.Unlock()
 	}
 	return out, nil
-}
-
-func validateConfig(cfg store.Config) error {
-	if cfg.Language != "" && cfg.Language != "zh" && cfg.Language != "en" && cfg.Language != "ja" {
-		return fmt.Errorf("invalid language %q (must be zh, ja, or en)", cfg.Language)
-	}
-	if cfg.Concurrency < 0 {
-		return fmt.Errorf("invalid concurrency %d", cfg.Concurrency)
-	}
-	if cfg.Effort != "" && cfg.Effort != "low" && cfg.Effort != "medium" && cfg.Effort != "high" {
-		return fmt.Errorf("invalid effort %q (must be low, medium, or high)", cfg.Effort)
-	}
-	if cfg.Plan != "" && cfg.Plan != "survey" && cfg.Plan != "groups" {
-		return fmt.Errorf("invalid plan %q (must be survey or groups)", cfg.Plan)
-	}
-	for _, repo := range cfg.Repos {
-		name := strings.TrimSpace(repo.Name)
-		path := strings.TrimSpace(repo.Path)
-		if repo.Watch {
-			owner, rname, ok := strings.Cut(name, "/")
-			if !ok || owner == "" || rname == "" || strings.Contains(rname, "/") {
-				return fmt.Errorf("watched repo %q must use owner/repo format", repo.Name)
-			}
-			if path == "" {
-				return fmt.Errorf("watched repo %q requires a local path", name)
-			}
-		}
-	}
-	if cfg.IdleTimeout != "" {
-		if d, err := time.ParseDuration(cfg.IdleTimeout); err != nil || d < 0 {
-			return fmt.Errorf("invalid idle_timeout %q", cfg.IdleTimeout)
-		}
-	}
-	if cfg.Timeout != "" {
-		if d, err := time.ParseDuration(cfg.Timeout); err != nil || d < 0 {
-			return fmt.Errorf("invalid timeout %q", cfg.Timeout)
-		}
-	}
-	if _, err := store.ResolveWatch(cfg); err != nil {
-		return err
-	}
-	return nil
 }
 
 type usageFile struct {
@@ -1094,13 +1231,20 @@ func readJobUsage(logDir string) (llm.Usage, bool) {
 func buildMetrics(jobs []store.Job, doctor []store.DoctorResult, docErr error) Metrics {
 	m := Metrics{
 		TotalJobs: len(jobs),
-		Doctor:    append([]store.DoctorResult(nil), doctor...),
+		Doctor:    make([]store.DoctorResult, len(doctor)),
+	}
+	for i, dr := range doctor {
+		if dr.Error != "" {
+			dr.Error = llm.SanitizeErrorText(dr.Error)
+		}
+		m.Doctor[i] = dr
 	}
 	if docErr != nil {
-		m.DoctorError = docErr.Error()
+		m.DoctorError = llm.SanitizeErrorText(docErr.Error())
 	}
 	type modelAcc struct {
 		runs, errs int
+		usageRuns  int
 		usage      llm.Usage
 		durSum     float64
 		durN       int
@@ -1109,6 +1253,7 @@ func buildMetrics(jobs []store.Job, doctor []store.DoctorResult, docErr error) M
 	}
 	type repoAcc struct {
 		runs, errs int
+		usageRuns  int
 		usage      llm.Usage
 		durSum     float64
 		durN       int
@@ -1131,11 +1276,22 @@ func buildMetrics(jobs []store.Job, doctor []store.DoctorResult, docErr error) M
 			m.RunningJobs++
 		case store.JobStatusQueued:
 			m.QueuedJobs++
+		case store.JobStatusCanceled:
+			m.CanceledJobs++
+		case store.JobStatusDiscarded:
+			m.DiscardedJobs++
 		}
-		terminal := job.Status == store.JobStatusDone || job.Status == store.JobStatusError || job.Status == store.JobStatusCanceled || job.Status == store.JobStatusDiscarded
+		finished := job.Status == store.JobStatusDone || job.Status == store.JobStatusError
+		terminal := finished || job.Status == store.JobStatusCanceled || job.Status == store.JobStatusDiscarded
 		usage, hasUsage := readJobUsageCached(job.LogDir, terminal)
 		if hasUsage {
 			m.Usage.Add(usage)
+			m.UsageJobs++
+			if finished {
+				m.FinishedUsageJobs++
+			}
+		} else if finished {
+			m.MissingUsageJobs++
 		}
 		var dur float64
 		if job.StartedAt != nil && job.FinishedAt != nil && job.FinishedAt.After(*job.StartedAt) {
@@ -1166,6 +1322,7 @@ func buildMetrics(jobs []store.Job, doctor []store.DoctorResult, docErr error) M
 				ma.errs++
 			}
 			if hasUsage {
+				ma.usageRuns++
 				ma.usage.Add(usage)
 			}
 			if dur > 0 {
@@ -1189,6 +1346,7 @@ func buildMetrics(jobs []store.Job, doctor []store.DoctorResult, docErr error) M
 					ra.errs++
 				}
 				if hasUsage {
+					ra.usageRuns++
 					ra.usage.Add(usage)
 				}
 				if dur > 0 {
@@ -1207,6 +1365,7 @@ func buildMetrics(jobs []store.Job, doctor []store.DoctorResult, docErr error) M
 				Status:       job.Status,
 				DurationSec:  dur,
 				Usage:        usage,
+				HasUsage:     hasUsage,
 				CacheHitRate: usage.CacheHitRate(),
 				OutputTokSec: tokSec,
 				CreatedAt:    job.CreatedAt,
@@ -1214,6 +1373,9 @@ func buildMetrics(jobs []store.Job, doctor []store.DoctorResult, docErr error) M
 		}
 	}
 
+	if finished := m.DoneJobs + m.ErrorJobs; finished > 0 {
+		m.SuccessRate = float64(m.DoneJobs) / float64(finished)
+	}
 	m.CacheHitRate = m.Usage.CacheHitRate()
 	if durN > 0 {
 		m.AvgDurationSec = durSum / float64(durN)
@@ -1227,6 +1389,7 @@ func buildMetrics(jobs []store.Job, doctor []store.DoctorResult, docErr error) M
 			Model:        name,
 			Runs:         acc.runs,
 			Errors:       acc.errs,
+			UsageRuns:    acc.usageRuns,
 			Usage:        acc.usage,
 			CacheHitRate: acc.usage.CacheHitRate(),
 		}
@@ -1251,10 +1414,11 @@ func buildMetrics(jobs []store.Job, doctor []store.DoctorResult, docErr error) M
 
 	for name, acc := range repos {
 		rm := RepoMetrics{
-			Repo:   name,
-			Runs:   acc.runs,
-			Errors: acc.errs,
-			Usage:  acc.usage,
+			Repo:      name,
+			Runs:      acc.runs,
+			Errors:    acc.errs,
+			UsageRuns: acc.usageRuns,
+			Usage:     acc.usage,
 		}
 		if acc.durN > 0 {
 			rm.AvgDuration = acc.durSum / float64(acc.durN)

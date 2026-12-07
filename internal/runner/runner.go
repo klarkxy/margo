@@ -5,14 +5,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/sink"
 	"github.com/klarkxy/margo/internal/source"
@@ -25,12 +28,18 @@ type Tracker interface {
 }
 
 type Deps struct {
-	Config  store.Config
-	DB      *store.DB
-	GitHub  *gh.Client
-	Pool    *review.WorkerPool
-	Tracker Tracker
-	Stderr  io.Writer
+	Config    store.Config
+	DB        *store.DB
+	GitHub    *gh.Client
+	Pool      *review.WorkerPool
+	Tracker   Tracker
+	Stderr    io.Writer
+	SkipDraft bool
+
+	CanWriteReview func(owner, repo string) error
+	// WriteReviewAvailable reports confirmed write access; when set, a locked pull
+	// request is only posted when access is confirmed. Nil leaves the decision to GitHub.
+	WriteReviewAvailable func(owner, repo string) bool
 }
 
 type PRRequest struct {
@@ -42,6 +51,8 @@ type PRRequest struct {
 	Plan    string
 	Timeout string
 	Full    bool
+	// Intensity overrides the configured review intensity for this request.
+	Intensity string
 }
 
 type PRResult struct {
@@ -53,13 +64,15 @@ type PRResult struct {
 }
 
 type PostResult struct {
-	ReviewID int64
-	HTMLURL  string
-	Warnings []string `json:"warnings,omitempty"`
+	ReviewID        int64
+	HTMLURL         string
+	Warnings        []string `json:"warnings,omitempty"`
+	ReviewAttempted bool     `json:"-"`
 }
 
 var ErrRefused = errors.New("refused")
 var ErrUsage = errors.New("usage")
+var ErrDraftPR = errors.New("pull request is draft")
 
 func usageErrorf(format string, args ...any) error {
 	return fmt.Errorf("%w: %s", ErrUsage, fmt.Sprintf(format, args...))
@@ -92,7 +105,37 @@ func validatePlanAndTimeout(cfg store.Config, planFlag, timeoutFlag string) erro
 }
 
 func ValidatePRRequest(cfg store.Config, req PRRequest) error {
-	return validatePlanAndTimeout(cfg, req.Plan, req.Timeout)
+	if err := validatePlanAndTimeout(cfg, req.Plan, req.Timeout); err != nil {
+		return err
+	}
+	if !store.ValidIntensity(req.Intensity) {
+		return usageErrorf("unknown intensity %q (must be light, medium, or heavy)", req.Intensity)
+	}
+	model := req.Model
+	if model == "" {
+		if repo := FindRepoEntryByName(cfg, req.Owner, req.Repo); repo != nil {
+			model = repo.Model
+		}
+	}
+	if model == "" {
+		for _, person := range cfg.People {
+			if person.Model != "" {
+				return nil
+			}
+		}
+		model = cfg.Model
+	}
+	if model != "" {
+		return validatePRModel(cfg, model)
+	}
+	return nil
+}
+
+func validatePRModel(cfg store.Config, model string) error {
+	if err := llm.ValidateModelSelection(cfg, model); err != nil {
+		return usageErrorf("%v", err)
+	}
+	return nil
 }
 
 var executeReview = ExecuteReview
@@ -115,6 +158,9 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 	}
 	if d.DB == nil {
 		return out, fmt.Errorf("runner DB is nil")
+	}
+	if d.Tracker != nil {
+		d.Tracker.Stage("prepare")
 	}
 	stderr := writerOrDiscard(d.Stderr)
 	repoDir, remote, err := resolveRepoAndRemote(ctx, d.Config, req.Owner, req.Repo)
@@ -144,6 +190,27 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 	if pr.State != "open" {
 		return out, refusedErrorf("PR %s/%s#%d is %s; only open PRs can be reviewed", req.Owner, req.Repo, req.Number, pr.State)
 	}
+	if pr.Locked {
+		writable := false
+		if d.CanWriteReview != nil {
+			writable = d.CanWriteReview(req.Owner, req.Repo) == nil
+		}
+		if !writable {
+			fmt.Fprintf(writerOrDiscard(d.Stderr), "warning: conversation locked; the review account is not a collaborator; posting this review will be refused\n")
+		}
+	}
+	repoEntry := FindRepoEntryByName(d.Config, req.Owner, req.Repo)
+	person := store.FindPerson(d.Config, pr.Author)
+	settings, err := store.ResolveRun(d.Config, repoEntry, person, store.RunFlags{Model: req.Model, Effort: req.Effort, Timeout: req.Timeout})
+	if err != nil {
+		return out, fmt.Errorf("%w: %v", ErrUsage, err)
+	}
+	out.Model = settings.Model
+	out.Effort = settings.Effort
+	out.ModelSource = settings.ModelSource
+	if err := validatePRModel(d.Config, settings.Model); err != nil {
+		return out, err
+	}
 	repoKey := strings.ToLower(req.Owner + "/" + req.Repo)
 	rows, err := d.DB.PRFindings(repoKey, req.Number)
 	if err != nil {
@@ -153,7 +220,7 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 	var priorRows []store.PRFinding
 	for _, row := range rows {
 		switch row.Status {
-		case store.PRFindingOpen, store.PRFindingUnclear, store.PRFindingDismissed:
+		case store.PRFindingOpen, store.PRFindingUnclear, store.PRFindingDismissed, store.PRFindingRebutted:
 			known = append(known, row.Finding)
 		}
 		if row.Status == store.PRFindingOpen || row.Status == store.PRFindingUnclear {
@@ -166,21 +233,8 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 	if err != nil {
 		return out, err
 	}
-	repoEntry := FindRepoEntryByName(d.Config, req.Owner, req.Repo)
-	person := store.FindPerson(d.Config, pr.Author)
-	settings, err := store.ResolveRun(d.Config, repoEntry, person, store.RunFlags{Model: req.Model, Effort: req.Effort, Timeout: req.Timeout})
-	if err != nil {
-		return out, fmt.Errorf("%w: %v", ErrUsage, err)
-	}
-	out.Model = settings.Model
-	out.Effort = settings.Effort
-	out.ModelSource = settings.ModelSource
 	plan := ResolvePlan(d.Config.Plan, req.Plan)
 	prRef := &source.PRRef{Owner: req.Owner, Repo: req.Repo, Number: req.Number, Title: pr.Title, Body: pr.Body, Author: pr.Author}
-	if d.Tracker != nil {
-		d.Tracker.Stage("prepare")
-	}
-
 	// Overlap GitHub metadata fetches (pull comments and linked issues) with
 	// local git fetch/worktree preparation.
 	metaCtx, cancelMeta := context.WithCancel(ctx)
@@ -262,13 +316,15 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 			fetchedIssues[i] = &linked
 		}()
 	}
+	skippedFiles := baselineOK && !req.Full && skippedUnreviewedFiles(baseline)
+	incremental := baselineOK && !req.Full && !skippedFiles
 	input, cleanup, err := source.PreparePR(ctx, source.PROptions{RepoDir: repoDir, Remote: remote, PR: prRef, HeadSHA: pr.HeadSHA, BaseSHA: pr.BaseSHA, Since: func() string {
-		if baselineOK && !req.Full {
+		if incremental {
 			return baseline.HeadSHA
 		}
 		return ""
 	}(), SinceMergeBase: func() string {
-		if baselineOK && !req.Full {
+		if incremental {
 			return baseline.BaseSHA
 		}
 		return ""
@@ -280,6 +336,18 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 	}
 	defer cleanup()
 	metaWG.Wait()
+	if skippedFiles {
+		reasons := skippedUnreviewedReasons(baseline)
+		if len(reasons) == 1 && reasons[0] == diff.ExclusionGroupLimit {
+			input.FullReason = "last published review skipped files over the group limit"
+		} else {
+			names := make([]string, 0, len(reasons))
+			for _, reason := range reasons {
+				names = append(names, string(reason))
+			}
+			input.FullReason = "last published review skipped files (" + strings.Join(names, ", ") + ")"
+		}
+	}
 	if input.PR != nil {
 		for _, linked := range fetchedIssues {
 			if linked != nil {
@@ -294,6 +362,9 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 	if baselineOK && input.FullReason != "" {
 		fmt.Fprintf(stderr, "full review: %s\n", input.FullReason)
 	}
+	if baselineOK && input.IncrementalReason != "" && input.Anchor != nil {
+		fmt.Fprintf(stderr, "incremental review (%s): %d of %d files changed since the last published review\n", input.IncrementalReason, len(input.Diff.Reviewed()), len(input.Anchor.Reviewed()))
+	}
 	var progress func(string)
 	if d.Tracker != nil {
 		progress = d.Tracker.Stage
@@ -302,6 +373,7 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 		Model:       settings.Model,
 		Effort:      settings.Effort,
 		Plan:        plan,
+		Intensity:   req.Intensity,
 		ModelSource: settings.ModelSource,
 		IdleTimeout: settings.IdleTimeout,
 		Timeout:     settings.Timeout,
@@ -328,6 +400,7 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 		Model:                settings.Model,
 		Effort:               settings.Effort,
 		Plan:                 plan,
+		Intensity:            store.ResolveIntensity(d.Config.Intensity, req.Intensity),
 		Language:             d.Config.Language,
 		Findings:             result.Findings,
 		Excluded:             excluded,
@@ -421,6 +494,15 @@ func startClaimRenewal(db *store.DB, id, token string) func() {
 }
 
 func publicationDraft(db *store.DB, draft store.Draft) (store.Draft, map[string]int64, error) {
+	if draft.Posted != nil {
+		if len(draft.Posted.Rechecks) > 0 {
+			draft.Rechecks = slices.Clone(draft.Posted.Rechecks)
+			return draft, maps.Clone(draft.Posted.RecheckCommentIDs), nil
+		}
+		if len(draft.Rechecks) == 0 {
+			return draft, nil, nil
+		}
+	}
 	commentIDs := map[string]int64{}
 	if db == nil {
 		return draft, commentIDs, nil
@@ -530,13 +612,30 @@ func syncReviewLabels(ctx context.Context, client *gh.Client, labels store.Label
 	}
 }
 
-func PreviewDraft(db *store.DB, d store.Draft, drop map[string]bool) (string, error) {
+func previewDraftInputs(db *store.DB, d store.Draft, drop map[string]bool) (store.Draft, map[string]bool, map[string]int64, error) {
 	if d.Posted != nil {
 		drop, _ = ValidateDropIDs(d, d.Posted.Dropped)
 	}
 	publication, commentIDs, err := publicationDraft(db, d)
 	if err != nil {
-		return "", fmt.Errorf("could not read prior findings: %w", err)
+		return store.Draft{}, nil, nil, fmt.Errorf("could not read prior findings: %w", err)
+	}
+	return publication, drop, commentIDs, nil
+}
+
+func PreviewDraftReview(db *store.DB, d store.Draft, drop map[string]bool) (gh.ReviewRequest, error) {
+	publication, drop, commentIDs, err := previewDraftInputs(db, d, drop)
+	if err != nil {
+		return gh.ReviewRequest{}, err
+	}
+	body, comments, _, _ := sink.GitHubReview(publication, drop, commentIDs)
+	return gh.ReviewRequest{CommitID: d.HeadSHA, Body: body, Comments: comments}, nil
+}
+
+func PreviewDraft(db *store.DB, d store.Draft, drop map[string]bool) (string, error) {
+	publication, drop, commentIDs, err := previewDraftInputs(db, d, drop)
+	if err != nil {
+		return "", err
 	}
 	preview := sink.DraftPreview(publication, drop, commentIDs)
 	if d.FullReason != "" {
@@ -571,6 +670,11 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 			_ = d.DB.ReleaseDraft(draftID, token)
 		}
 	}()
+	if d.CanWriteReview != nil {
+		if err := d.CanWriteReview(draft.Owner, draft.Repo); err != nil {
+			return PostResult{}, err
+		}
+	}
 	if confirm == nil {
 		return PostResult{}, fmt.Errorf("confirm callback is nil")
 	}
@@ -598,6 +702,12 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 		_ = d.DB.MarkDraftStale(draftID)
 		return PostResult{}, refusedErrorf("draft is stale; run margo pr again")
 	}
+	if pr.Locked && d.WriteReviewAvailable != nil && !d.WriteReviewAvailable(draft.Owner, draft.Repo) {
+		return PostResult{}, refusedErrorf("conversation locked; the review account is not a collaborator")
+	}
+	if d.SkipDraft && pr.Draft {
+		return PostResult{}, ErrDraftPR
+	}
 	publication, commentIDs, err := publicationDraft(d.DB, draft)
 	if err != nil {
 		return PostResult{}, fmt.Errorf("could not read prior findings: %w", err)
@@ -607,16 +717,30 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 		return PostResult{}, refusedErrorf("post aborted")
 	}
 	body, comments, postedFindings, skippedFindings := sink.GitHubReview(publication, drop, commentIDs)
+	if d.CanWriteReview != nil {
+		if err := d.CanWriteReview(draft.Owner, draft.Repo); err != nil {
+			return PostResult{}, err
+		}
+	}
+	result := PostResult{ReviewAttempted: true}
 	posted, err := client.CreateReview(ctx, draft.Owner, draft.Repo, draft.Number, gh.ReviewRequest{CommitID: draft.HeadSHA, Body: body, Comments: comments})
 	if err != nil {
-		return PostResult{}, err
+		return result, err
+	}
+	recheckCommentIDs := make(map[string]int64)
+	for _, recheck := range publication.Rechecks {
+		if id := commentIDs[recheck.ID]; id != 0 {
+			recheckCommentIDs[recheck.ID] = id
+		}
 	}
 	record := store.PostRecord{
-		ReviewID: posted.ID,
-		HTMLURL:  posted.HTMLURL,
-		PostedAt: time.Now(),
-		Dropped:  append([]string(nil), drops...),
-		Verdict:  sink.Verdict(publication, drop),
+		ReviewID:          posted.ID,
+		HTMLURL:           posted.HTMLURL,
+		PostedAt:          time.Now(),
+		Dropped:           append([]string(nil), drops...),
+		Verdict:           sink.Verdict(publication, drop),
+		Rechecks:          slices.Clone(publication.Rechecks),
+		RecheckCommentIDs: recheckCommentIDs,
 	}
 	var markErr error
 	for attempt := 0; attempt <= 3; attempt++ {
@@ -630,10 +754,10 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 	}
 	if markErr != nil {
 		releaseClaim = false
-		return PostResult{}, fmt.Errorf("review was posted at %s, but saving the draft record failed: %w", posted.HTMLURL, markErr)
+		return result, fmt.Errorf("review was posted at %s, but saving the draft record failed: %w", posted.HTMLURL, markErr)
 	}
 	releaseClaim = false
-	result := PostResult{ReviewID: posted.ID, HTMLURL: posted.HTMLURL}
+	result.ReviewID, result.HTMLURL = posted.ID, posted.HTMLURL
 	warn := func(format string, args ...any) {
 		result.Warnings = append(result.Warnings, fmt.Sprintf(format, args...))
 	}
@@ -693,4 +817,34 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 		}
 	}
 	return result, nil
+}
+
+// skippedUnreviewedFiles reports whether d left files unreviewed (over the
+// reviewer group cap, timed out, or lost to an agent failure); an incremental
+// review would never cover them, so the next review must be full.
+func skippedUnreviewedFiles(d store.Draft) bool {
+	for _, item := range d.Excluded {
+		switch item.Reason {
+		case diff.ExclusionGroupLimit, diff.ExclusionTimedOut, diff.ExclusionAgentFailed:
+			return true
+		}
+	}
+	return false
+}
+
+// skippedUnreviewedReasons lists the distinct exclusion reasons that force a
+// full review, in stable order.
+func skippedUnreviewedReasons(d store.Draft) []diff.ExclusionReason {
+	order := []diff.ExclusionReason{diff.ExclusionGroupLimit, diff.ExclusionTimedOut, diff.ExclusionAgentFailed}
+	seen := map[diff.ExclusionReason]bool{}
+	for _, item := range d.Excluded {
+		seen[item.Reason] = true
+	}
+	var out []diff.ExclusionReason
+	for _, reason := range order {
+		if seen[reason] {
+			out = append(out, reason)
+		}
+	}
+	return out
 }

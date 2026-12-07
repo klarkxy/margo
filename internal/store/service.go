@@ -2,6 +2,7 @@ package store
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -188,12 +189,12 @@ func (db *DB) OpenTrackedPulls() ([]Pull, error) {
 	return out, rows.Err()
 }
 
-func (db *DB) AllOpenPulls() []Pull {
+func (db *DB) AllOpenPulls() ([]Pull, error) {
 	rows, err := db.sql.Query(`SELECT ` + pullColumns + ` FROM pulls WHERE state = 'open' ORDER BY repo, number`)
 	if err != nil {
-		return nil
+		return nil, err
 	}
-	return scanPulls(rows)
+	return scanCompletePulls(rows)
 }
 
 func (db *DB) TrackedPulls(repo string) []Pull {
@@ -226,29 +227,34 @@ func (db *DB) TableVersion(key string) (string, bool) {
 	return value, true
 }
 
-func (db *DB) JobStatusSummary(now time.Time) (map[string]int, int, int, error) {
+func (db *DB) JobStatusSummary(now time.Time) (map[string]int, map[string]int, int, int, error) {
 	counts := map[string]int{}
-	rows, err := db.sql.Query(`SELECT status, COUNT(1) FROM jobs GROUP BY status`)
+	publishCounts := map[string]int{}
+	rows, err := db.sql.Query(`SELECT status, publish_status, COUNT(1) FROM jobs GROUP BY status, publish_status`)
 	if err != nil {
-		return counts, 0, 0, err
+		return counts, publishCounts, 0, 0, err
 	}
 	for rows.Next() {
-		var status string
+		var status, publishStatus string
 		var count int
-		if err := rows.Scan(&status, &count); err != nil {
+		if err := rows.Scan(&status, &publishStatus, &count); err != nil {
 			_ = rows.Close()
-			return counts, 0, 0, err
+			return counts, publishCounts, 0, 0, err
 		}
-		counts[status] = count
+		counts[status] += count
+		publishCounts[publishStatus] += count
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
-		return counts, 0, 0, err
+		return counts, publishCounts, 0, 0, err
 	}
 	_ = rows.Close()
 
 	watchHour, watchDay, err := db.WatchStartCounts(now)
-	return counts, watchHour, watchDay, err
+	if err != nil {
+		return counts, publishCounts, 0, 0, err
+	}
+	return counts, publishCounts, watchHour, watchDay, nil
 }
 
 func (db *DB) Paused() bool {
@@ -363,12 +369,12 @@ func watchReady(q interface{ QueryRow(string, ...any) *sql.Row }, pull Pull, own
 	return !handled, err
 }
 
-func (db *DB) ClaimNextJob(now time.Time, allowWatch bool) (Job, bool, error) {
-	return db.claimNextJob(now, allowWatch, nil)
+func (db *DB) ClaimNextJob(now time.Time, allowWatch bool, blockedRepos ...string) (Job, bool, error) {
+	return db.claimNextJob(now, allowWatch, nil, blockedRepos...)
 }
 
-func (db *DB) ClaimServiceJob(now time.Time, settings WatchSettings) (Job, bool, error) {
-	return db.claimNextJob(now, true, &settings)
+func (db *DB) ClaimServiceJob(now time.Time, settings WatchSettings, blockedRepos ...string) (Job, bool, error) {
+	return db.claimNextJob(now, true, &settings, blockedRepos...)
 }
 
 func watchStartCounts(q interface{ QueryRow(string, ...any) *sql.Row }, now time.Time) (hour, day int, err error) {
@@ -390,7 +396,21 @@ func claimableJobArgs(now time.Time, allowWatch bool) []any {
 	return []any{JobStatusQueued, JobKindDirect, now.UnixMilli(), JobKindQueued, JobKindWatch, allowWatch, JobKindDirect, JobStatusRunning}
 }
 
-func (db *DB) claimNextJob(now time.Time, allowWatch bool, limits *WatchSettings) (Job, bool, error) {
+func claimableJobFilter(now time.Time, allowWatch bool, blockedRepos []string) (string, []any, error) {
+	filter := claimableJobs
+	args := claimableJobArgs(now, allowWatch)
+	if len(blockedRepos) > 0 {
+		repos, err := json.Marshal(blockedRepos)
+		if err != nil {
+			return "", nil, err
+		}
+		filter += ` AND candidate.repo NOT IN (SELECT value FROM json_each(?))`
+		args = append(args, string(repos))
+	}
+	return filter, args, nil
+}
+
+func (db *DB) claimNextJob(now time.Time, allowWatch bool, limits *WatchSettings, blockedRepos ...string) (Job, bool, error) {
 	allowed := allowWatch
 	if limits != nil {
 		hour, day, err := db.WatchStartCounts(now)
@@ -399,8 +419,12 @@ func (db *DB) claimNextJob(now time.Time, allowWatch bool, limits *WatchSettings
 		}
 		allowed = hour < limits.PerHour && day < limits.PerDay
 	}
+	filter, filterArgs, err := claimableJobFilter(now, allowed, blockedRepos)
+	if err != nil {
+		return Job{}, false, err
+	}
 	var candidate bool
-	if err := db.sql.QueryRow(`SELECT EXISTS(SELECT 1`+claimableJobs+`)`, claimableJobArgs(now, allowed)...).Scan(&candidate); err != nil || !candidate {
+	if err := db.sql.QueryRow(`SELECT EXISTS(SELECT 1`+filter+`)`, filterArgs...).Scan(&candidate); err != nil || !candidate {
 		return Job{}, false, err
 	}
 	tx, err := db.sql.Begin()
@@ -420,8 +444,12 @@ func (db *DB) claimNextJob(now time.Time, allowWatch bool, limits *WatchSettings
 		}
 		allowWatch = hour < limits.PerHour && day < limits.PerDay
 	}
-	args := append(claimableJobArgs(now, allowWatch), JobKindQueued)
-	job, err := scanJob(tx.QueryRow(`SELECT `+jobColumns+claimableJobs+` ORDER BY CASE kind WHEN ? THEN 0 ELSE 1 END, id ASC LIMIT 1`, args...))
+	filter, filterArgs, err = claimableJobFilter(now, allowWatch, blockedRepos)
+	if err != nil {
+		return Job{}, false, err
+	}
+	args := append(filterArgs, JobKindQueued)
+	job, err := scanJob(tx.QueryRow(`SELECT `+jobColumns+filter+` ORDER BY CASE kind WHEN ? THEN 0 ELSE 1 END, id ASC LIMIT 1`, args...))
 	if errors.Is(err, sql.ErrNoRows) {
 		return Job{}, false, nil
 	}
@@ -472,7 +500,7 @@ func requeueServiceJobTx(tx *sql.Tx, id int64, notBefore *time.Time, attempts in
 	if notBefore != nil {
 		notBeforeMillis = notBefore.UnixMilli()
 	}
-	_, err = tx.Exec(`UPDATE jobs SET status = ?, not_before = ?, attempts = ?, error = ?, cancel_requested = 0, pid = NULL, heartbeat_at = NULL, started_at = NULL, finished_at = NULL WHERE id = ?`, JobStatusQueued, notBeforeMillis, attempts, errText, id)
+	_, err = tx.Exec(`UPDATE jobs SET status = ?, not_before = ?, attempts = ?, error = ?, cancel_requested = 0, pid = NULL, heartbeat_at = NULL, started_at = NULL, finished_at = NULL, stage = NULL, stage_changed_at = NULL WHERE id = ?`, JobStatusQueued, notBeforeMillis, attempts, errText, id)
 	return false, err
 }
 
@@ -513,7 +541,7 @@ func (db *DB) RetryJob(id int64) error {
 		kind = JobKindQueued
 	}
 	now := time.Now().UnixMilli()
-	result, err := db.sql.Exec(`UPDATE jobs SET kind = ?, status = ?, attempts = 0, not_before = NULL, error = NULL, cancel_requested = 0, finished_at = NULL, created_at = ? WHERE id = ? AND status = ?`, kind, JobStatusQueued, now, id, JobStatusError)
+	result, err := db.sql.Exec(`UPDATE jobs SET kind = ?, status = ?, attempts = 0, not_before = NULL, error = NULL, cancel_requested = 0, finished_at = NULL, stage = NULL, stage_changed_at = NULL, created_at = ? WHERE id = ? AND status = ?`, kind, JobStatusQueued, now, id, JobStatusError)
 	if err != nil {
 		if isConstraintError(err) {
 			return fmt.Errorf("%w: %d already has a queued service job", ErrJobNotRetryable, job.Number)
@@ -598,7 +626,7 @@ func (db *DB) RecoverRunningServiceJobs(debounce time.Duration) error {
 	}
 	for _, job := range jobs {
 		if job.Stage == autoPostStage {
-			if err := finishServiceAutoPostTx(tx, job, true, true, debounce); err != nil {
+			if err := finishServiceAutoPostTx(tx, job, true, true, JobPublication{}, debounce); err != nil {
 				return err
 			}
 			continue
@@ -674,9 +702,9 @@ func enqueueRestartJobTx(tx *sql.Tx, kind, repo string, number int, head, reques
 			// Upgrade an existing watch placeholder to an explicit queued job so
 			// manual review parameters (model/full/etc.) and priority are preserved.
 			if head != "" {
-				_, err = tx.Exec(`UPDATE jobs SET kind = ?, head_sha = ?, request = ?, not_before = NULL, attempts = 0, stage = NULL, model = NULL, model_source = NULL, error = NULL, draft_id = NULL, log_dir = NULL, started_at = NULL, finished_at = NULL, pid = NULL, heartbeat_at = NULL, cancel_requested = 0 WHERE id = ?`, JobKindQueued, head, request, existingID)
+				_, err = tx.Exec(`UPDATE jobs SET kind = ?, head_sha = ?, request = ?, not_before = NULL, attempts = 0, stage = NULL, stage_changed_at = NULL, model = NULL, model_source = NULL, error = NULL, draft_id = NULL, log_dir = NULL, started_at = NULL, finished_at = NULL, pid = NULL, heartbeat_at = NULL, cancel_requested = 0 WHERE id = ?`, JobKindQueued, head, request, existingID)
 			} else {
-				_, err = tx.Exec(`UPDATE jobs SET kind = ?, request = ?, not_before = NULL, attempts = 0, stage = NULL, model = NULL, model_source = NULL, error = NULL, draft_id = NULL, log_dir = NULL, started_at = NULL, finished_at = NULL, pid = NULL, heartbeat_at = NULL, cancel_requested = 0 WHERE id = ?`, JobKindQueued, request, existingID)
+				_, err = tx.Exec(`UPDATE jobs SET kind = ?, request = ?, not_before = NULL, attempts = 0, stage = NULL, stage_changed_at = NULL, model = NULL, model_source = NULL, error = NULL, draft_id = NULL, log_dir = NULL, started_at = NULL, finished_at = NULL, pid = NULL, heartbeat_at = NULL, cancel_requested = 0 WHERE id = ?`, JobKindQueued, request, existingID)
 			}
 			if err != nil {
 				return 0, false, err
@@ -777,4 +805,145 @@ func (db *DB) MarkPRDraftsStale(owner, repo string, number int) error {
 	}
 	committed = true
 	return nil
+}
+
+type OwnerWatchSnapshot struct {
+	Private      []string             `json:"private"`
+	UnknownUntil map[string]time.Time `json:"unknown_until,omitempty"`
+}
+
+func (db *DB) CancelQueuedWatchJobs(repo string, number int) error {
+	_, err := db.sql.Exec(`UPDATE jobs SET status = ?, finished_at = ? WHERE repo = ? AND number = ? AND kind = ? AND status = ?`, JobStatusCanceled, time.Now().UnixMilli(), strings.ToLower(repo), number, JobKindWatch, JobStatusQueued)
+	return err
+}
+
+func (db *DB) CancelRequested(id int64) int {
+	var value int
+	if err := db.sql.QueryRow(`SELECT cancel_requested FROM jobs WHERE id = ?`, id).Scan(&value); err != nil {
+		return 0
+	}
+	return value
+}
+
+func (db *DB) CancelUnstartedJob(id int64, reason string) error {
+	tx, err := db.sql.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(
+		`UPDATE jobs SET status = ?, error = ?, started_at = NULL, heartbeat_at = NULL, pid = NULL, cancel_requested = 0, finished_at = ? WHERE id = ? AND status = ?`,
+		JobStatusCanceled, reason, time.Now().UnixMilli(), id, JobStatusRunning,
+	); err != nil {
+		return err
+	}
+	// A job canceled before it started no real attempt; release the quota it
+	// reserved at claim time.
+	if _, err := tx.Exec(`DELETE FROM watch_attempts WHERE job_id = ?`, id); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (db *DB) CountWatchStartedSince(t time.Time) int {
+	var count int
+	if err := db.sql.QueryRow(`SELECT COUNT(1) FROM jobs WHERE kind = ? AND started_at IS NOT NULL AND started_at >= ?`, JobKindWatch, t.UnixMilli()).Scan(&count); err != nil {
+		return 0
+	}
+	return count
+}
+
+func (db *DB) DiscardErrorWatchJobs(repo string, number int) error {
+	_, err := db.sql.Exec(`UPDATE jobs SET status = ?, finished_at = ? WHERE repo = ? AND number = ? AND kind = ? AND status = ?`, JobStatusDiscarded, time.Now().UnixMilli(), strings.ToLower(repo), number, JobKindWatch, JobStatusError)
+	return err
+}
+
+func (db *DB) ErrorJobs(repo string, number int) []Job {
+	rows, err := db.sql.Query(`SELECT `+jobColumns+` FROM jobs WHERE repo = ? AND number = ? AND kind != ? AND status = ? ORDER BY id`, strings.ToLower(repo), number, JobKindDirect, JobStatusError)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var out []Job
+	for rows.Next() {
+		job, err := scanJob(rows)
+		if err == nil {
+			out = append(out, job)
+		}
+	}
+	return out
+}
+
+func (db *DB) HasDraftForHead(owner, repo string, number int, head string) bool {
+	var count int
+	if err := db.sql.QueryRow(`SELECT COUNT(1) FROM drafts WHERE owner = ? AND repo = ? AND number = ? AND head_sha = ? AND status IN (?, ?)`, strings.ToLower(owner), strings.ToLower(repo), number, head, DraftOpen, DraftPosted).Scan(&count); err != nil {
+		return false
+	}
+	return count != 0
+}
+
+func (db *DB) LoadOwnerWatchSnapshot(owner string) (*OwnerWatchSnapshot, error) {
+	var value string
+	err := db.sql.QueryRow(`SELECT value FROM service_state WHERE key = ?`, "owner_watch:"+strings.ToLower(owner)).Scan(&value)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var snapshot OwnerWatchSnapshot
+	if err := json.Unmarshal([]byte(value), &snapshot); err != nil {
+		return nil, err
+	}
+	return &snapshot, nil
+}
+
+func (db *DB) RequestCancelWatch(repo string, number int, reason int) error {
+	if reason == CancelRestart {
+		_, err := db.sql.Exec(`UPDATE jobs SET cancel_requested = ? WHERE repo = ? AND number = ? AND kind = ? AND status = ? AND cancel_requested != ?`, reason, strings.ToLower(repo), number, JobKindWatch, JobStatusRunning, CancelStop)
+		return err
+	}
+	_, err := db.sql.Exec(`UPDATE jobs SET cancel_requested = ? WHERE repo = ? AND number = ? AND kind = ? AND status = ?`, reason, strings.ToLower(repo), number, JobKindWatch, JobStatusRunning)
+	return err
+}
+
+func (db *DB) SaveOwnerWatchSnapshot(owner string, snapshot OwnerWatchSnapshot) error {
+	value, err := json.Marshal(snapshot)
+	if err != nil {
+		return err
+	}
+	_, err = db.sql.Exec(`INSERT INTO service_state(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+		"owner_watch:"+strings.ToLower(owner), string(value))
+	return err
+}
+
+func (db *DB) SetQueuedNotBefore(repo string, number int, notBefore time.Time) error {
+	_, err := db.sql.Exec(`UPDATE jobs SET not_before = ? WHERE repo = ? AND number = ? AND kind = ? AND status = ?`, notBefore.UnixMilli(), strings.ToLower(repo), number, JobKindWatch, JobStatusQueued)
+	return err
+}
+
+func (db *DB) UpdateQueuedHead(repo string, number int, head string) error {
+	_, err := db.sql.Exec(`UPDATE jobs SET head_sha = ? WHERE repo = ? AND number = ? AND kind != ? AND status = ?`, head, strings.ToLower(repo), number, JobKindDirect, JobStatusQueued)
+	return err
+}
+
+func scanCompletePulls(rows *sql.Rows) ([]Pull, error) {
+	defer rows.Close()
+	var out []Pull
+	for rows.Next() {
+		pull, err := scanPull(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, pull)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (db *DB) HeadHandled(repo string, number int, head string) bool {
+	handled, err := headHandled(db.sql, repo, number, head)
+	return err == nil && handled
 }

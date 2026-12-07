@@ -4,7 +4,7 @@ import "sync"
 
 type cachedHeadFile struct {
 	content  string
-	fromMain bool
+	fromBase bool
 }
 
 // fileReadCache stores immutable read-only head and base file contents for the

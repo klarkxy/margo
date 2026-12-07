@@ -14,6 +14,7 @@ const (
 	PRFindingResolved  = "resolved"
 	PRFindingUnclear   = "unclear"
 	PRFindingDismissed = "dismissed"
+	PRFindingRebutted  = finding.RecheckRebutted
 )
 
 type PRFinding struct {

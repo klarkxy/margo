@@ -4,10 +4,13 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"os"
+	"strings"
 	"text/tabwriter"
 
 	"github.com/klarkxy/margo/internal/finding"
+	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -32,11 +35,14 @@ func writeJSON(value any) error {
 }
 
 func runDrafts(args []string) int {
+	if len(args) > 0 && args[0] == "preview" {
+		return runDraftsPreview(args[1:], os.Stdout, os.Stderr)
+	}
 	fs := flag.NewFlagSet("drafts", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	asJSON := fs.Bool("json", false, "write JSON")
 	if err := fs.Parse(interspersedFlagArgs(args, map[string]bool{})); err != nil {
-		return 2
+		return flagExitCode(err)
 	}
 	if fs.NArg() > 1 {
 		fmt.Fprintln(os.Stderr, "usage: margo drafts [draft ID] [--json]")
@@ -105,6 +111,78 @@ func runDrafts(args []string) int {
 	return 0
 }
 
+func runDraftsPreview(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("drafts preview", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	dropFlag := fs.String("drop", "", "comma-separated finding ids to drop")
+	asJSON := fs.Bool("json", false, "write JSON")
+	fs.Usage = func() {
+		fmt.Fprintln(stderr, "usage: margo drafts preview <draft ID> [--drop finding-id[,finding-id...]] [--json]")
+		fs.PrintDefaults()
+	}
+	if err := fs.Parse(interspersedFlagArgs(args, map[string]bool{"drop": true})); err != nil {
+		return flagExitCode(err)
+	}
+	if fs.NArg() != 1 {
+		fs.Usage()
+		return 2
+	}
+	db, err := store.Open()
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return exitCode(err)
+	}
+	defer db.Close()
+	draft, err := db.LoadDraft(fs.Arg(0))
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return exitCode(err)
+	}
+	drop, unknown := runner.ValidateDropIDs(draft, runner.ParseDropIDs(*dropFlag))
+	if len(unknown) > 0 {
+		fmt.Fprintf(stderr, "unknown drop ids: %s\n", strings.Join(unknown, ", "))
+		return 2
+	}
+	review, err := runner.PreviewDraftReview(db, draft, drop)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return exitCode(err)
+	}
+	if *asJSON {
+		out := struct {
+			Owner    string             `json:"owner"`
+			Repo     string             `json:"repo"`
+			Number   int                `json:"number"`
+			HeadSHA  string             `json:"head_sha"`
+			Body     string             `json:"body"`
+			Comments []gh.ReviewComment `json:"comments"`
+		}{draft.Owner, draft.Repo, draft.Number, review.CommitID, review.Body, review.Comments}
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(out); err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		return 0
+	}
+	fmt.Fprintf(stdout, "Target: %s/%s#%d (head %s)\n", draft.Owner, draft.Repo, draft.Number, review.CommitID)
+	if draft.HTMLURL != "" {
+		fmt.Fprintf(stdout, "URL: %s\n", draft.HTMLURL)
+	}
+	fmt.Fprintf(stdout, "\nReview body:\n\n%s\nInline comments:\n", review.Body)
+	if len(review.Comments) == 0 {
+		fmt.Fprintln(stdout, "\n(none)")
+	}
+	for _, comment := range review.Comments {
+		start := comment.StartLine
+		if start == 0 {
+			start = comment.Line
+		}
+		fmt.Fprintf(stdout, "\n%s:%d-%d\n%s\n", comment.Path, start, comment.Line, comment.Body)
+	}
+	return 0
+}
+
 func shortDraftSHA(sha string) string {
 	if len(sha) > 7 {
 		return sha[:7]
@@ -115,8 +193,8 @@ func shortDraftSHA(sha string) string {
 func runDiscard(args []string) int {
 	fs := flag.NewFlagSet("discard", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
-	if err := fs.Parse(args); err != nil {
-		return 2
+	if err := fs.Parse(interspersedFlagArgs(args, nil)); err != nil {
+		return flagExitCode(err)
 	}
 	if fs.NArg() != 1 {
 		fmt.Fprintln(os.Stderr, "usage: margo discard <draft ID>")

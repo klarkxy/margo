@@ -19,21 +19,129 @@ Margo 是一个本地优先的 git diff 与 GitHub PR 代码审查 agent。它�
 
 ## 安装
 
-需要 `PATH` 中已安装 `git` 以及 Go（`go.mod` 锁定 `toolchain go1.27.4`）：
+目前没有预编译二进制，需要用 Go 从源码安装。前提条件：
+
+- `PATH` 中已安装 `git`。
+- Go 1.27.3 或更高版本。Go 1.21 及以上会自动下载匹配的工具链（设置了 `GOTOOLCHAIN=local` 时除外）。
+- 一个支持 `openai-chat`、`openai-responses` 或 `anthropic` 协议的 provider 的 API 密钥。
+
+不需要 C 编译器。
+
+### 1. 安装 CLI
+
+固定到一个已知提交，保证每台机器构建同一份代码。下面的提交是经过测试的 `master` 版本；升级时换成 `master` 上更新的提交即可（`@latest` 安装 `master` 的最新提交）：
 
 ```sh
-go install github.com/klarkxy/margo/cmd/margo@latest
+go install github.com/klarkxy/margo/cmd/margo@e08ea908680dafe6fe9f9d5d22366780e2d8e2c0
 ```
 
-构建可选原生桌面托盘：
+### 2. 将 Go 的 bin 目录加入 `PATH`
+
+设置了 `GOBIN` 时，`go install` 写入 `$(go env GOBIN)`；否则写入 `GOPATH` 第一项下的 `bin` 目录（默认 `~/go/bin`，Windows 为 `%USERPROFILE%\go\bin`）。
+
+Linux 和 macOS（bash 或 zsh；zsh 请改用 `~/.zshrc`）：
 
 ```sh
-# Windows GUI 可执行文件
-go build -ldflags -H=windowsgui -o margo-tray.exe ./cmd/margo-tray
-
-# 其他桌面平台
-go build ./cmd/margo-tray
+gobin="$(go env GOBIN)"; [ -n "$gobin" ] || gobin="$(go env GOPATH | cut -d: -f1)/bin"
+echo "export PATH=\"$gobin:\$PATH\"" >> ~/.bashrc
+export PATH="$gobin:$PATH"
+margo --help
 ```
+
+Windows 上，Go 安装程序已把 `%USERPROFILE%\go\bin` 加入用户 `Path`。若改过 `GOBIN` 或 `GOPATH`，在 PowerShell 中把该目录加入用户 `Path` 和当前会话：
+
+```powershell
+$gobin = go env GOBIN; if (-not $gobin) { $gobin = (go env GOPATH).Split(';')[0] + '\bin' }
+$userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+[Environment]::SetEnvironmentVariable('Path', ((@($userPath, $gobin) | Where-Object { $_ }) -join ';'), 'User')
+$env:Path += ";$gobin"
+margo --help
+```
+
+已在运行的程序（如 Windows Terminal 或资源管理器）打开的新终端可能仍沿用旧的 `Path`；若新终端仍找不到 `margo`，请注销后重新登录。
+
+### 3. 配置 provider 与模型
+
+在 Margo 配置目录（`os.UserConfigDir()/margo`）中创建 `config.json`：
+
+| 系统 | 配置文件 |
+| --- | --- |
+| Linux | `~/.config/margo/config.json`（或 `$XDG_CONFIG_HOME/margo/config.json`） |
+| macOS | `~/Library/Application Support/margo/config.json` |
+| Windows | `%AppData%\margo\config.json`（PowerShell：`$env:APPDATA\margo\config.json`） |
+
+写明 provider 名称、协议、HTTPS 基础地址，以及保存密钥的环境变量名。`model` 写成 `<provider 名称>/<模型 id>`：
+
+```json
+{
+  "model": "deepseek/deepseek-flash",
+  "providers": [
+    {
+      "name": "deepseek",
+      "protocol": "openai-chat",
+      "base_url": "https://api.deepseek.com/v1",
+      "api_key_env": "DEEPSEEK_API_KEY"
+    }
+  ]
+}
+```
+
+Margo 不会保存密钥。在运行 Margo 的 shell 中设置密钥，然后探测模型：
+
+```sh
+export DEEPSEEK_API_KEY=...
+margo doctor
+```
+
+Windows PowerShell：
+
+```powershell
+$env:DEEPSEEK_API_KEY = "..."
+margo doctor
+```
+
+`margo doctor` 会依次尝试三种协议，每种协议输出一行，例如 `openai-chat: system=true tools=true cache=false`。检查失败时它也以 0 退出，所以请查看与所配 `protocol` 对应的那一行：`system=true tools=true` 表示流式响应和工具调用可用；密钥或模型 id 错误等问题会显示在该行括号中。
+
+`margo models` 只查询第一个 provider 的 `/v1/models`，并列出标记了 `tool_call: true` 的模型（本地 `magpie` 网关会提供该字段）。多数其他 provider 不返回该字段，因此会显示 `no tool-capable models found`（或列表请求的错误）；此时请在 `config.json` 中写入 `model` 或传入 `--model`。全部设置见[配置](#配置)。
+
+### 4. 运行第一次本地审查
+
+在有未提交改动的 git 仓库中运行 `margo`：
+
+```sh
+cd /path/to/your/repo
+margo
+```
+
+它会在 stderr 输出 `model: <id> (config)`，再提示正在审查实时工作树，最后输出审查发现或 `No findings.`。工作树没有改动时也会输出 `No findings.` 而不审查任何内容；改动只涉及 lockfile、二进制、生成文件、敏感路径或超限文件时同样如此，这些文件会列在 `Not reviewed:` 下。请先确认 `git status` 显示有源码改动。本地审查不需要 GitHub 凭据；`margo pr`、`margo post` 和 `margo serve` 需要（见[配置](#配置)中的 **GitHub 认证**）。
+
+### 可选：桌面托盘
+
+`margo-tray` 是独立程序，会启动并连接自己的后台服务。请从与 CLI 相同的提交安装，只运行对应平台的命令；Windows 上的 `-H=windowsgui` 会生成无控制台窗口的 GUI 程序。
+
+Windows：
+
+```sh
+go install -ldflags=-H=windowsgui github.com/klarkxy/margo/cmd/margo-tray@e08ea908680dafe6fe9f9d5d22366780e2d8e2c0
+```
+
+macOS 和 Linux：
+
+```sh
+go install github.com/klarkxy/margo/cmd/margo-tray@e08ea908680dafe6fe9f9d5d22366780e2d8e2c0
+```
+
+在源码 checkout 中，`go build ./cmd/margo-tray`（Windows：`go build -ldflags -H=windowsgui -o margo-tray.exe ./cmd/margo-tray`）构建的是同一个程序。运行 `margo-tray` 启动。Linux 需要 GTK 3（Debian/Ubuntu 上为 `libgtk-3-0`）和图形会话；托盘图标还需要 `libayatana-appindicator3-1`，缺少时只显示窗口。
+
+托盘的后台服务与 `margo serve` 一样会监视 GitHub，因此需要 **GitHub 认证**（见[配置](#配置)），否则托盘会显示“服务启动失败”。模型密钥只在审查调用模型时才读取，缺少密钥不会让服务停止，但它发起的审查会失败。从启动器、桌面快捷方式或双击启动的程序看不到终端中导出的变量：请在该终端中启动 `margo-tray`，或把 `DEEPSEEK_API_KEY` 设为用户环境变量。`gh auth login` 可以代替 `GH_TOKEN` 完成 GitHub 认证，但不能代替模型密钥。
+
+### 升级与回退
+
+1. 退出托盘并停止后台服务（前台运行的 `margo serve` 可按 Ctrl+C 停止，否则停止后台的 `margo serve` 或 `margo-tray serve` 进程）。仅退出托盘不会停止独立运行的后台服务。备份前也应结束其他 Margo 命令。
+2. 停止后备份 Margo 缓存下的整个 `state` 目录，包括 `margo.db` 和存在的 `margo.db-wal` / `margo.db-shm` 文件。缓存位于 `os.UserCacheDir()/margo`（Linux 通常为 `~/.cache/margo`）。
+3. 将 CLI 和已安装的托盘一同更新至同一发布版本或提交。用新版 `margo serve` 重启服务，或启动新版托盘。运行 `margo serve status` 或打开托盘窗口，确认**正在运行的服务**的构建版本和数据库架构；服务在线不代表它已经更新。
+
+新版第一次打开数据库时就可能迁移架构，`margo drafts` 或 `margo jobs` 等命令也会打开数据库。`margo serve status` 查询正在运行的服务，不会打开数据库。若数据库架构已经超出旧版支持范围，请再次停止 Margo，一并恢复升级前的数据库及其配套文件，再运行旧版程序。不要在恢复后的数据库旁保留新版的 WAL 或 SHM 文件。恢复备份会丢弃备份后写入数据库的变更。
 
 ## 快速开始
 
@@ -55,6 +163,8 @@ margo models --set deepseek/deepseek-flash
 margo doctor [model]
 ```
 
+不带前缀的模型 ID 使用首个 provider。用 `provider/model-id` 显式指定 provider，例如 `magpie/auto/grok-4.7`。若模型 ID 本身包含斜杠，可用 `//model-id` 在首个 provider 上选择该 ID，例如 `//auto/grok-4.7`。`margo models --set` 保存选择时不会查询模型目录；可用 `margo doctor [model]` 检测连接和模型能力。
+
 ### GitHub Pull Request 审查
 
 ```sh
@@ -67,6 +177,9 @@ margo drafts
 margo drafts <draft-id>
 margo jobs
 
+# 在本地预览，不连接 GitHub，也不修改草稿
+margo drafts preview <draft-id> [--drop finding-id[,finding-id...]] [--json]
+
 # 预览确认后发布（可用 --drop 剔除单条发现）
 margo post <draft-id>
 margo post <draft-id> --yes --json
@@ -74,11 +187,18 @@ margo post <draft-id> --yes --json
 # 启动后台服务或将 PR 审查入队
 margo serve
 margo pr owner/repo#123 --queue
+margo jobs wait <job-id> --timeout 10m
 ```
+
+预览 JSON 包含 `owner`、`repo`、`number`、`head_sha`、`body` 和 `comments`。预览已发布的草稿时，使用发布时记录的剔除项。预览不会检查 PR 的当前头提交；发布时仍会检查，并需要确认或传入 `--yes`。
+
+`jobs wait` 会在任务完成并生成草稿后显示草稿 ID 和查看命令。轮询默认最多等待 45 分钟；超时（退出码 `4`）或按 Ctrl-C（退出码 `3`）只会停止等待，不会取消任务。`--json` 输出任务数据，并在有草稿时包含 `draft_id` 和 `next_step`。`jobs retry` 和 `jobs discard` 也支持 `--json`，成功时返回 `id` 和 `status`。成功解析 `--json` 后，任务命令会向标准输出写入 JSON 格式的错误；参数语法错误提示和帮助仍写入标准错误。
+
+托盘的 **暂停轮询** 只会停止自动发现新的 PR 审查任务。服务仍会运行、处理已有队列（包括已入队的自动发现任务），并继续接收手动入队的任务。
 
 任一先前已发布的 `critical`/`high` 发现仍处于 `open`（或 `unclear`）状态时，即使 PR 的头提交未变，也不会判定为通过：`open` 对应 `changes-requested`；若没有其他要求修改的发现，`unclear` 对应 `needs-decision`。
 
-退出码：`0` 成功，`1` 运行失败（含 `config.json` 无法读取或解析失败；`margo serve` 会记录日志并以空配置继续启动），`2` 参数错误或配置校验失败（如缺少模型或时长非法），`3` 被拒绝或已取消。
+退出码：`0` 成功，`1` 运行失败（含启动时 `config.json` 无法读取、解析失败或配置无效），`2` 参数错误或配置校验失败（如缺少模型或时长非法），`3` 被拒绝或已取消，`4` 等待任务超时。
 
 ## 配置
 
@@ -107,9 +227,12 @@ margo pr owner/repo#123 --queue
 }
 ```
 
-- **优先级**：`model` 依次取 `--model` > `repos[]` > `people[]`（仅 `margo pr`）> 顶层；`effort` 依次取 `--effort` > `repos[]` > `people[]`（仅 `margo pr`）> `models[<id>]` > 顶层；`idle_timeout` 依次取 `models[<id>]` > 顶层 > 默认 `2m`；`timeout` 依次取 `--timeout` > 顶层（留空表示无上限）。
+- **优先级**：`model` 依次取 `--model` > `repos[]` > `people[]`（仅 `margo pr`）> 顶层；`effort` 依次取 `--effort` > `repos[]` > `people[]`（仅 `margo pr`）> `models[<id>]` > 顶层；`idle_timeout` 依次取 `models[<id>]` > 顶层 > 默认 `2m`；`timeout` 依次取 `--timeout` > 顶层（留空表示无上限）。`timeout` 限制的是审查的有效工作时间：等待 worker 槽位的时间不计入；`watch.job_timeout` 则限制单个任务的总墙钟时间。
+- **审查强度**：`intensity` 可选 `light`（轻，默认）、`medium`（中）、`heavy`（重）。当 diff 过大无法整体探索、退回按文件分组审查时，轻最多 6 个审查分组，中最多 12 个，重不设上限。超出上限时先合并分组，仍放不下的文件会标为未审查并阻止批准。可用 `margo review` / `margo pr` 的 `--intensity`、`POST /api/jobs` 的 `"intensity"` 字段，或托盘的入队与重审选项对单个 PR 覆盖。
 - **GitHub 认证**：未配置 `github.user` 时依次读取 `GH_TOKEN`、`GITHUB_TOKEN`、`gh auth token`；配置 `github.user` 后仅使用 `gh auth token --hostname github.com --user <user>`（不读取环境变量 token）。token 绝不写入提示词、草稿、日志或 `.git/config`。
-- **可选自动化**：可配置 `watch.owners`、`watch.auto_post` 与 `labels` 用于后台轮询与自动打标。
+
+重新加载配置失败时，`margo serve` 会继续使用最近一次有效的运行配置。修改 `github.user` 后需要重启守护进程才能生效。如果托盘提示配置已被修改，请重新加载后再保存。
+- **可选自动化**：可配置 `watch.owners`、`watch.auto_post` 与 `labels` 用于后台轮询与自动打标。自动发布遵循轮询的监听规则：`repos[].watch: true`（或 `watch_mode: "include"`）将仓库加入监听，省略 `watch_mode`（或 `watch: false`）会继承 `watch.owners` 自动发现，而 `watch_mode: "exclude"` 可将仓库显式排除在所属账号的仓库发现范围之外。只有监听任务可以自动发布；手动审查（包括 `--queue`）只生成草稿。当启用 `watch.wait_for_checks`（默认启用）时，监听审查会在 head 提交的检查全部通过后才启动；检查失败的 head 会被跳过，而等待超过 30 分钟仍未完成的 head 仍会照常审查。手动、API 入队与重跑任务不受此限制。
 
 ## 开发与测试
 

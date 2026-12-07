@@ -13,14 +13,15 @@ var ErrJobNotRunning = errors.New("job is not running")
 const autoPostStage = "auto-post"
 
 type JobOutcome struct {
-	Status    string
-	Error     string
-	Retry     bool
-	NotBefore *time.Time
-	Attempts  int
-	Update    JobUpdate
-	Draft     *Draft
-	AutoPost  bool
+	Status      string
+	Error       string
+	Retry       bool
+	NotBefore   *time.Time
+	Attempts    int
+	Update      JobUpdate
+	Draft       *Draft
+	AutoPost    bool
+	Publication JobPublication
 }
 
 // ResolveServiceJob resolves a running attempt. Successful reviews awaiting
@@ -69,7 +70,7 @@ func resolveServiceJobTx(tx *sql.Tx, job Job, outcome JobOutcome, debounce time.
 	}
 	switch job.CancelRequested {
 	case CancelStop, CancelRestart:
-		if err := finishJob(tx, job.ID, JobStatusCanceled, outcome.Error); err != nil {
+		if err := finishJob(tx, job.ID, JobStatusCanceled, outcome.Error, JobPublication{}); err != nil {
 			return "", nil, err
 		}
 		if job.CancelRequested == CancelRestart {
@@ -120,6 +121,9 @@ func replaceServiceJobTx(tx *sql.Tx, job Job, debounce time.Duration) error {
 		return err
 	}
 	if pull.State != "open" || !pull.Eligible || pull.HeadSHA == "" {
+		return nil
+	}
+	if job.Kind == JobKindWatch && job.HeadSHA != "" && strings.EqualFold(pull.HeadSHA, job.HeadSHA) {
 		return nil
 	}
 	var notBefore *time.Time
@@ -185,7 +189,7 @@ func saveJobResultTx(tx *sql.Tx, job Job, outcome JobOutcome) (*Draft, error) {
 		stage := autoPostStage
 		return saved, updateJob(tx, job.ID, JobUpdate{Stage: &stage})
 	}
-	return saved, finishJob(tx, job.ID, outcome.Status, outcome.Error)
+	return saved, finishJob(tx, job.ID, outcome.Status, outcome.Error, outcome.Publication)
 }
 
 func autoPostClaimPrefix(jobID int64) string {
@@ -215,7 +219,7 @@ func (db *DB) ClaimServiceAutoPostDraft(jobID int64, draftID string) (Draft, str
 	return draft, token, nil
 }
 
-func (db *DB) FinishServiceAutoPost(id int64, interrupted bool, debounce time.Duration) error {
+func (db *DB) FinishServiceAutoPost(id int64, interrupted bool, publication JobPublication, debounce time.Duration) error {
 	tx, err := db.sql.Begin()
 	if err != nil {
 		return err
@@ -225,13 +229,13 @@ func (db *DB) FinishServiceAutoPost(id int64, interrupted bool, debounce time.Du
 	if err != nil {
 		return err
 	}
-	if err := finishServiceAutoPostTx(tx, job, interrupted, false, debounce); err != nil {
+	if err := finishServiceAutoPostTx(tx, job, interrupted, false, publication, debounce); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-func finishServiceAutoPostTx(tx *sql.Tx, job Job, interrupted, recovering bool, debounce time.Duration) error {
+func finishServiceAutoPostTx(tx *sql.Tx, job Job, interrupted, recovering bool, publication JobPublication, debounce time.Duration) error {
 	if job.Kind == JobKindDirect || job.Status != JobStatusRunning || job.Stage != autoPostStage {
 		return fmt.Errorf("job %d is not awaiting auto-post", job.ID)
 	}
@@ -281,7 +285,7 @@ func finishServiceAutoPostTx(tx *sql.Tx, job Job, interrupted, recovering bool, 
 	if _, err := tx.Exec(`UPDATE jobs SET stage = 'save', cancel_requested = 0 WHERE id = ?`, job.ID); err != nil {
 		return err
 	}
-	if err := finishJob(tx, job.ID, status, message); err != nil {
+	if err := finishJob(tx, job.ID, status, message, publication); err != nil {
 		return err
 	}
 	if restart {

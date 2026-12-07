@@ -19,6 +19,7 @@ import (
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/source"
+	"github.com/klarkxy/margo/internal/tools"
 )
 
 type sequenceStreamer struct {
@@ -671,21 +672,141 @@ func TestDefaultIdleTimeoutPassedToReviewers(t *testing.T) {
 	}
 }
 
-func TestReviewTimeoutCreatesContextDeadline(t *testing.T) {
+func TestReviewTimeoutFinishesWithinActiveBudget(t *testing.T) {
 	streamer := &sequenceStreamer{responses: [][]llm.Event{terminalEvents("", `{"findings":[]}`)}}
 	artifacts, err := NewArtifacts()
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = Run(context.Background(), Options{Input: surveyTestInput(t), Client: streamer, Model: "fake", Plan: "groups", Timeout: time.Second, Artifacts: artifacts})
+	_, err = Run(context.Background(), Options{Input: surveyTestInput(t), Client: streamer, Model: "fake", Plan: "groups", Timeout: time.Minute, Artifacts: artifacts})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(streamer.requests) == 0 {
 		t.Fatal("no model request")
 	}
-	if len(streamer.deadlines) == 0 || !streamer.deadlines[0] {
-		t.Fatal("review timeout did not create a context deadline")
+}
+
+func timeoutTestInput(t *testing.T) *source.ReviewInput {
+	t.Helper()
+	dir := t.TempDir()
+	cmd := exec.Command("git", "init")
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init: %s", out)
+	}
+	makeFile := func(path string) *diff.File {
+		f := &diff.File{Path: path, Status: diff.StatusModified, Added: 1100}
+		h := &diff.Hunk{HeadStart: 1, HeadCount: 1100}
+		for i := 1; i <= 1100; i++ {
+			h.Lines = append(h.Lines, diff.Line{Kind: diff.LineAdded, Text: "line of test content", HeadLine: i})
+		}
+		f.Hunks = []*diff.Hunk{h}
+		return f
+	}
+	return &source.ReviewInput{Mode: source.ModeWorktree, RepoDir: dir, MainDir: dir, Base: "base", Diff: &diff.Set{Files: []*diff.File{makeFile("a/a.go"), makeFile("z/z.go")}}}
+}
+
+// selectiveBlockStreamer blocks requests whose task mentions "review group 2 of "
+// until the context is canceled; other requests finish immediately with one finding.
+type selectiveBlockStreamer struct{}
+
+func (s *selectiveBlockStreamer) Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.Event, error] {
+	group2 := false
+	if len(req.Messages) > 0 && len(req.Messages[0].Parts) > 0 {
+		group2 = strings.Contains(req.Messages[0].Parts[len(req.Messages[0].Parts)-1].Text, "review group 2 of ")
+	}
+	return func(yield func(llm.Event, error) bool) {
+		if group2 {
+			<-ctx.Done()
+			yield(llm.Event{}, ctx.Err())
+			return
+		}
+		for _, ev := range terminalEvents("submit_findings", `{"findings":[{"kind":"bug","severity":"low","path":"a/a.go","start_line":1,"end_line":1,"title":"title","scenario":"scenario","evidence":[]}]}`) {
+			if !yield(ev, nil) {
+				return
+			}
+		}
+	}
+}
+
+type blockAllStreamer struct{}
+
+func (s *blockAllStreamer) Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.Event, error] {
+	return func(yield func(llm.Event, error) bool) {
+		<-ctx.Done()
+		yield(llm.Event{}, ctx.Err())
+	}
+}
+
+func TestReviewTimeoutWaitingForSlotDoesNotCount(t *testing.T) {
+	pool := NewWorkerPool(1)
+	otherCtx, closeOther, ok := pool.Admit(context.Background())
+	if !ok {
+		t.Fatal("other lane admission failed")
+	}
+	defer closeOther()
+	if err := pool.Acquire(otherCtx); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		time.Sleep(400 * time.Millisecond)
+		pool.Release()
+	}()
+	artifacts, err := NewArtifacts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer artifacts.Close()
+	// The only slot is held by another lane for 400ms, far beyond the 150ms
+	// timeout; if queueing time counted, the review would die before starting.
+	streamer := &sequenceStreamer{responses: [][]llm.Event{terminalEvents("", `{"findings":[]}`)}}
+	result, err := Run(context.Background(), Options{Input: timeoutTestInput(t), Client: streamer, Model: "fake", Plan: "groups", Timeout: 150 * time.Millisecond, Pool: pool, Artifacts: artifacts})
+	if err != nil {
+		t.Fatalf("queueing time counted toward timeout: %v", err)
+	}
+	if result.TimedOut {
+		t.Fatal("review marked timed out")
+	}
+}
+
+func TestReviewTimeoutKeepsPartialResults(t *testing.T) {
+	artifacts, err := NewArtifacts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := Run(context.Background(), Options{Input: timeoutTestInput(t), Client: &selectiveBlockStreamer{}, Model: "fake", Plan: "groups", Timeout: 300 * time.Millisecond, Artifacts: artifacts})
+	if err != nil {
+		t.Fatalf("partial timeout review returned error: %v", err)
+	}
+	if !result.TimedOut {
+		t.Fatal("result not marked TimedOut")
+	}
+	if len(result.Findings) != 1 || result.Findings[0].Path != "a/a.go" {
+		t.Fatalf("findings from finished group missing: %#v", result.Findings)
+	}
+	var excluded bool
+	for _, x := range result.Excluded {
+		if x.Path == "z/z.go" && x.Reason == diff.ExclusionTimedOut {
+			excluded = true
+		}
+	}
+	if !excluded {
+		t.Fatalf("unfinished group files not excluded as timed out: %#v", result.Excluded)
+	}
+}
+
+func TestReviewTimeoutAllGroupsBlocked(t *testing.T) {
+	artifacts, err := NewArtifacts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = Run(context.Background(), Options{Input: timeoutTestInput(t), Client: &blockAllStreamer{}, Model: "fake", Plan: "groups", Timeout: 200 * time.Millisecond, Artifacts: artifacts})
+	if err == nil {
+		t.Fatal("expected timeout error")
+	}
+	if !errors.Is(err, ErrReviewTimeout) {
+		t.Fatalf("error %v does not wrap ErrReviewTimeout", err)
 	}
 }
 
@@ -842,6 +963,187 @@ func TestRecheckRunsWhenDiffHasNoGroups(t *testing.T) {
 	}
 }
 
+func TestRecheckRebuttedRequiresReplyAndVerifiedEvidence(t *testing.T) {
+	dir := t.TempDir()
+	cmd := exec.Command("git", "init")
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init: %s", out)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "caller.go"), []byte(strings.Repeat("\n", 11)+"if ok {\n\tcall()\n}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reply := []source.ThreadReply{{Author: "alice", Body: "The caller guards this with ok."}}
+	input := &source.ReviewInput{
+		Mode: source.ModeWorktree, RepoDir: dir, MainDir: dir, Base: "base", Diff: &diff.Set{},
+		Prior: []source.PriorFinding{
+			{Finding: findingForTest("verified"), Replies: reply},
+			{Finding: findingForTest("unsupported"), Replies: reply},
+			{Finding: findingForTest("no-reply")},
+			{Finding: findingForTest("no-note"), Replies: reply},
+			{Finding: findingForTest("blank-reply"), Replies: []source.ThreadReply{{Author: "alice", Body: " "}}},
+			{Finding: findingForTest("no-evidence"), Replies: reply},
+			{Finding: findingForTest("unread-line"), Replies: reply},
+			{Finding: findingForTest("failed-read"), Replies: reply},
+			{Finding: findingForTest("longer-line"), Replies: reply},
+		},
+	}
+	final := terminalEvents("submit_rechecks", `{"rechecks":[
+			{"id":"verified","status":"rebutted","note":"The caller already checks the precondition.","evidence":{"path":"./caller.go","line":12.0}},
+			{"id":"unsupported","status":"open","note":"A second caller skips the guard at entry.go:42."},
+			{"id":"no-reply","status":"rebutted","note":"Guarded.","evidence":{"path":"caller.go","line":12}},
+			{"id":"blank-reply","status":"rebutted","note":"Guarded.","evidence":{"path":"caller.go","line":12}},
+			{"id":"unread-line","status":"rebutted","note":"Guarded.","evidence":{"path":"caller.go","line":13}},
+			{"id":"failed-read","status":"rebutted","note":"Guarded.","evidence":{"path":"missing.go","line":12}},
+			{"id":"longer-line","status":"rebutted","note":"Unlike caller.go:120, this branch is guarded.","evidence":{"path":"caller.go","line":12}}
+		]}`)
+	read := func(id, args string) []llm.Event {
+		return []llm.Event{
+			{Kind: llm.EventToolCallStart, ToolCall: &llm.ToolCallDelta{ID: id, Name: "read_file"}},
+			{Kind: llm.EventToolCallArgsDelta, ToolCall: &llm.ToolCallDelta{Args: args}},
+			{Kind: llm.EventToolCallEnd, ToolCall: &llm.ToolCallDelta{}},
+			{Kind: llm.EventDone, StopReason: "tool_use"},
+		}
+	}
+	streamer := &sequenceStreamer{responses: [][]llm.Event{
+		read("ok", `{"path":"./caller.go","start_line":12,"end_line":12}`),
+		read("fail", `{"path":"missing.go","start_line":12,"end_line":12}`),
+		terminalEvents("submit_rechecks", `{"rechecks":[{"id":"no-note","status":"rebutted","note":" ","evidence":{"path":"caller.go","line":12}}]}`),
+		terminalEvents("submit_rechecks", `{"rechecks":[{"id":"no-evidence","status":"rebutted","note":"Acknowledged as intentional."}]}`),
+		final,
+	}}
+	result, err := Run(context.Background(), Options{Input: input, Client: streamer, Model: "fake", Plan: "groups"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		finding.RecheckRebutted, finding.RecheckOpen, finding.RecheckUnclear, finding.RecheckUnclear,
+		finding.RecheckUnclear, finding.RecheckUnclear, finding.RecheckUnclear, finding.RecheckUnclear,
+		finding.RecheckRebutted,
+	}
+	if len(result.Rechecks) != len(want) || len(result.Failures) != 0 {
+		t.Fatalf("rechecks %#v, failures %#v", result.Rechecks, result.Failures)
+	}
+	if len(result.Agents) != 1 || result.Agents[0].Stats.FormatRetries != 2 {
+		t.Fatalf("expected retries for missing note and missing evidence: %#v", result.Agents)
+	}
+	for i, status := range want {
+		got := result.Rechecks[i]
+		if got.ID != input.Prior[i].Finding.ID || got.Status != status || got.Severity != finding.SeverityHigh {
+			t.Errorf("recheck %d: got %#v, want status %q", i, got, status)
+		}
+	}
+	if note := result.Rechecks[0].Note; !strings.Contains(note, "caller.go:12") {
+		t.Fatalf("missing evidence in note %q", note)
+	}
+	if note := result.Rechecks[8].Note; !strings.HasSuffix(note, " (caller.go:12)") {
+		t.Fatalf("longer line number suppressed the verified citation in %q", note)
+	}
+	withoutRead, err := Run(context.Background(), Options{Input: input, Client: &sequenceStreamer{responses: [][]llm.Event{final}}, Model: "fake", Plan: "groups"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(withoutRead.Rechecks) != len(want) || withoutRead.Rechecks[0].Status != finding.RecheckUnclear {
+		t.Fatalf("rebutted without reading evidence: %#v", withoutRead.Rechecks)
+	}
+}
+
+func TestRecheckPreservesValidItemsAfterRebuttalRetries(t *testing.T) {
+	final := terminalEvents("submit_rechecks", `{"rechecks":[
+		{"id":"bad","status":"rebutted","note":"Missing evidence."},
+		{"id":"fixed","status":"resolved","note":"Guard added."}
+	]}`)
+	input := &source.ReviewInput{Prior: []source.PriorFinding{
+		{Finding: findingForTest("bad"), Replies: []source.ThreadReply{{Body: "Already guarded."}}},
+		{Finding: findingForTest("fixed")},
+	}}
+	client := &sequenceStreamer{responses: [][]llm.Event{final, final, final}}
+	result := runRecheck(context.Background(), Options{Input: input, Client: client, Model: "fake"}, CommonPrompts{}, nil, &Artifacts{}, func(string, llm.Usage) {}, nil)
+	if result.failure != nil || result.report.Stats.FormatRetries != 2 || len(result.rechecks) != 2 {
+		t.Fatalf("expected a successful batch after two retries: %#v", result)
+	}
+	if bad, fixed := result.rechecks[0], result.rechecks[1]; bad.Status != finding.RecheckUnclear || bad.Note != "" || fixed.Status != finding.RecheckResolved || fixed.Note != "Guard added." {
+		t.Fatalf("expected only the malformed rebuttal to be downgraded: %#v", result.rechecks)
+	}
+}
+
+func TestContainsRebuttalCitationRequiresPathBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		note string
+		want bool
+	}{
+		{note: "Guarded at data.go:12."},
+		{note: "Guarded at src/a.go:12."},
+		{note: "Guarded at src\\a.go:12."},
+		{note: "Guarded at 護a.go:12."},
+		{note: "a.go:12 is guarded.", want: true},
+		{note: "See data.go:12 vs. `a.go:12`.", want: true},
+	} {
+		if got := containsRebuttalCitation(tc.note, "a.go:12"); got != tc.want {
+			t.Errorf("note %q: found citation = %t, want %t", tc.note, got, tc.want)
+		}
+	}
+}
+
+func TestValidateRebuttalsBoundsEvidenceLine(t *testing.T) {
+	for _, tc := range []struct {
+		line string
+		ok   bool
+	}{
+		{line: "1000000000", ok: true},
+		{line: "1000000001"},
+		{line: "9223372036854775808.0"},
+	} {
+		err := validateRebuttals(json.RawMessage(fmt.Sprintf(`{"rechecks":[{"id":"f1","status":"rebutted","note":"Guarded.","evidence":{"path":"caller.go","line":%s}}]}`, tc.line)))
+		if (err == nil) != tc.ok {
+			t.Errorf("line %s: error %v, want valid = %t", tc.line, err, tc.ok)
+		}
+	}
+}
+
+func TestRecheckAcceptsReadDeduplicatedAgainstSurvey(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "caller.go"), []byte("if ok { // "+strings.Repeat("guard", 100)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	toolset := tools.All(tools.Env{RepoDir: dir, Worktree: true})
+	args := json.RawMessage(fmt.Sprintf(`{"path":%q,"start_line":1,"end_line":1}`, filepath.Join(dir, "caller.go")))
+	surveyOutput, err := toolset[0].Call(ctx, args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	history := []llm.Message{
+		{Role: "assistant", Parts: []llm.Part{{Kind: llm.PartToolUse, ToolUse: &llm.ToolUse{ID: "survey", Name: "read_file", Args: args}}}},
+		{Role: "user", Parts: []llm.Part{{Kind: llm.PartToolResult, ToolResult: &llm.ToolResult{ToolUseID: "survey", Content: surveyOutput}}}},
+	}
+	client := &routeStreamer{handler: func(req llm.Request) []llm.Event {
+		part := req.Messages[len(req.Messages)-1].Parts[0]
+		if part.Kind != llm.PartToolResult {
+			return []llm.Event{
+				{Kind: llm.EventToolCallStart, ToolCall: &llm.ToolCallDelta{ID: "recheck", Name: "read_file"}},
+				{Kind: llm.EventToolCallArgsDelta, ToolCall: &llm.ToolCallDelta{Args: string(args)}},
+				{Kind: llm.EventToolCallEnd, ToolCall: &llm.ToolCallDelta{}},
+				{Kind: llm.EventDone, StopReason: "tool_use"},
+			}
+		}
+		if !strings.HasPrefix(part.ToolResult.Content, "[Unchanged in context:") {
+			t.Errorf("expected deduplicated read, got %q", part.ToolResult.Content)
+		}
+		return terminalEvents("submit_rechecks", `{"rechecks":[{"id":"f1","status":"rebutted","note":"The caller is guarded at caller.go:1.","evidence":{"path":"caller.go","line":1}}]}`)
+	}}
+	input := &source.ReviewInput{Prior: []source.PriorFinding{{
+		Finding: findingForTest("f1"), Replies: []source.ThreadReply{{Body: "The caller already checks ok."}},
+	}}}
+	result := runRecheck(ctx, Options{Input: input, Client: client, Model: "fake"}, CommonPrompts{}, toolset, &Artifacts{}, func(string, llm.Usage) {}, history)
+	if len(result.rechecks) != 1 || result.rechecks[0].Status != finding.RecheckRebutted {
+		t.Fatalf("deduplicated read rejected: %#v; failure: %#v", result.rechecks, result.failure)
+	}
+	if note := result.rechecks[0].Note; strings.Count(note, "caller.go:1") != 1 {
+		t.Fatalf("duplicated citation in note %q", note)
+	}
+}
+
 func findingForTest(id string) finding.Finding {
 	return finding.Finding{ID: id, Kind: finding.KindBug, Severity: finding.SeverityHigh, Path: "x.go", StartLine: 1, EndLine: 1, Title: "title", Scenario: "scenario"}
 }
@@ -879,7 +1181,7 @@ func TestKnownFindingsFilterAfterReview(t *testing.T) {
 		t.Fatalf("%s", out)
 	}
 	file := &diff.File{Path: "x.go", Status: diff.StatusModified, Added: 1, Hunks: []*diff.Hunk{{HeadStart: 1, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, Text: "x", HeadLine: 1}}}}}
-	known := findingForTest("old")
+	known := findingForTest(finding.Fingerprint(finding.KindBug, "x.go", "title"))
 	known.StartLine = 1
 	known.EndLine = 1
 	input := &source.ReviewInput{Mode: source.ModeWorktree, RepoDir: dir, MainDir: dir, Base: "base", Diff: &diff.Set{Files: []*diff.File{file}}, Known: []finding.Finding{known}}

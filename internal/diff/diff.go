@@ -43,6 +43,19 @@ type Hunk struct {
 	Lines     []Line
 }
 
+type ExclusionReason string
+
+const (
+	ExclusionSizeLimit   ExclusionReason = "size limit"
+	ExclusionAgentFailed ExclusionReason = "agent failed"
+	ExclusionGroupLimit  ExclusionReason = "group limit"
+	ExclusionTimedOut    ExclusionReason = "timed out"
+)
+
+func (r ExclusionReason) BlocksApproval() bool {
+	return r == ExclusionSizeLimit || r == ExclusionAgentFailed || r == ExclusionGroupLimit || r == ExclusionTimedOut
+}
+
 type File struct {
 	Path           string
 	OldPath        string
@@ -52,7 +65,7 @@ type File struct {
 	Binary         bool
 	Generated      bool
 	Lockfile       bool
-	ExcludedReason string
+	ExcludedReason ExclusionReason
 	Hunks          []*Hunk
 }
 

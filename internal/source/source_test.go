@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -44,6 +45,7 @@ func writeFile(t *testing.T, dir, path, text string) {
 }
 
 func TestPrepareWorktreeIncludesTrackedAndUntrackedChanges(t *testing.T) {
+	store.IsolateUserDirsForTest(t)
 	dir := initRepo(t)
 	writeFile(t, dir, "AGENTS.md", "base rules\n")
 	writeFile(t, dir, "a.txt", "one\n")
@@ -145,6 +147,75 @@ func TestPrepareWorktreeUsesShortSubmoduleDiffs(t *testing.T) {
 	}
 }
 
+func TestPrepareWorktreeExcludesSensitiveChanges(t *testing.T) {
+	dir := initRepo(t)
+	writeFile(t, dir, ".env", "SYNTHETIC_MODIFIED_BASE\n")
+	writeFile(t, dir, "cfg/.npmrc", "SYNTHETIC_DELETED\n")
+	writeFile(t, dir, "old space.KEY", "SYNTHETIC_RENAMED_FROM\n")
+	writeFile(t, dir, "before.txt", "SYNTHETIC_RENAMED_TO\n")
+	writeFile(t, dir, ".env.rules/AGENTS.md", "SYNTHETIC_REPOSITORY_RULES\n")
+	runGit(t, dir, "add", "-f", ".")
+	runGit(t, dir, "commit", "-m", "initial")
+	writeFile(t, dir, ".env", "SYNTHETIC_MODIFIED_HEAD\n++ b/normal.go\n")
+	if err := os.Remove(filepath.Join(dir, "cfg", ".npmrc")); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, dir, "mv", "old space.KEY", "after.txt")
+	runGit(t, dir, "mv", "before.txt", "new space.PEM")
+	writeFile(t, dir, "nested/.env.local", "SYNTHETIC_UNTRACKED\n")
+	writeFile(t, dir, "nested/normal.go", "package normal\n")
+
+	input, cleanup, err := Prepare(context.Background(), Options{RepoDir: filepath.Join(dir, "nested")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	if len(input.Rules) != 0 {
+		t.Fatalf("sensitive repository rules retained: %#v", input.Rules)
+	}
+	want := map[string]diff.Status{
+		".env": diff.StatusModified, "cfg/.npmrc": diff.StatusDeleted, "after.txt": diff.StatusRenamed,
+		"new space.PEM": diff.StatusRenamed, "nested/.env.local": diff.StatusAdded,
+	}
+	for _, f := range input.Diff.Excluded() {
+		if f.ExcludedReason != "sensitive path" || len(f.Hunks) != 0 || f.ChangedLines() != 0 || f.Status != want[f.Path] {
+			t.Fatalf("unexpected exclusion: %+v", f)
+		}
+		delete(want, f.Path)
+	}
+	if len(want) != 0 {
+		t.Fatalf("missing exclusions: %v", want)
+	}
+	reviewed := input.Diff.Reviewed()
+	if len(reviewed) != 1 || reviewed[0].Path != "nested/normal.go" || !strings.Contains(diff.Numbered(reviewed), "package normal") {
+		t.Fatalf("normal file not reviewed: %s", diff.Numbered(reviewed))
+	}
+}
+
+func TestPrepareWorktreeDoesNotReadUntrackedSymlinks(t *testing.T) {
+	dir, outside := initRepo(t), t.TempDir()
+	writeFile(t, outside, "outside.txt", "SYNTHETIC_OUTSIDE\n")
+	writeFile(t, dir, ".env", "SYNTHETIC_INSIDE_SENSITIVE\n")
+	for link, target := range map[string]string{"outside-link": filepath.Join(outside, "outside.txt"), "sensitive-link": ".env"} {
+		if err := os.Symlink(target, filepath.Join(dir, link)); err != nil {
+			if runtime.GOOS == "windows" {
+				t.Skipf("cannot create symlink: %v", err)
+			}
+			t.Fatal(err)
+		}
+	}
+	writeFile(t, dir, "normal.go", "package normal\n")
+	input, cleanup, err := Prepare(context.Background(), Options{RepoDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	patch := diff.Numbered(input.Diff.Reviewed())
+	if len(input.Diff.Reviewed()) != 1 || !strings.Contains(patch, "package normal") || strings.Contains(patch, "SYNTHETIC_") {
+		t.Fatalf("unexpected reviewed diff:\n%s", patch)
+	}
+}
+
 func TestPrepareRangeUsesDetachedWorktreeAndCleansUp(t *testing.T) {
 	dir := initRepo(t)
 	writeFile(t, dir, "a.txt", "one\n")
@@ -194,6 +265,122 @@ func TestPrepareWorktreeWithoutCommitsUsesEmptyTree(t *testing.T) {
 	}
 	if len(input.Diff.Reviewed()) != 1 || input.Diff.Reviewed()[0].Status != "added" {
 		t.Fatalf("bad no-commit diff: %#v", input.Diff)
+	}
+}
+
+func TestPrepareWorktreePreservesRepositoryRootAlias(t *testing.T) {
+	dir := initRepo(t)
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(dir, alias); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("cannot create symlink: %v", err)
+		}
+		t.Fatal(err)
+	}
+	writeFile(t, dir, "normal.go", "package normal\n")
+	input, cleanup, err := Prepare(t.Context(), Options{RepoDir: alias})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	if input.RepoDir != alias || input.MainDir != alias || len(input.Diff.Reviewed()) != 1 {
+		t.Fatalf("expected the repository alias and a reviewed file, got %q / %q and %d files", input.RepoDir, input.MainDir, len(input.Diff.Reviewed()))
+	}
+}
+
+func TestLoadRulesSkipsTrackedSymlinks(t *testing.T) {
+	dir := initRepo(t)
+	writeFile(t, dir, "AGENTS.md", "repo rules\n")
+	writeFile(t, dir, "link-target.txt", "AGENTS.md")
+	runGit(t, dir, "add", "AGENTS.md")
+	blob := gitOutput(t, dir, "hash-object", "-w", "link-target.txt")
+	runGit(t, dir, "update-index", "--add", "--cacheinfo", "120000,"+blob+",CLAUDE.md")
+	runGit(t, dir, "commit", "-m", "rules")
+	rules, err := loadRules(t.Context(), dir, "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rules) != 1 || rules[0].Path != "AGENTS.md" || !strings.Contains(rules[0].Content, "repo rules") {
+		t.Fatalf("expected only the regular rules file: %#v", rules)
+	}
+}
+
+func TestPrepareWorktreePreservesConfiguredTextconv(t *testing.T) {
+	dir := initRepo(t)
+	writeFile(t, dir, ".gitattributes", "*.dat diff=fixture\n")
+	runGit(t, dir, "config", "diff.fixture.textconv", "git hash-object")
+	writeFile(t, dir, "fixture.dat", "old\x00binary data")
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-m", "base")
+	writeFile(t, dir, "fixture.dat", "new\x00binary data")
+	want := gitOutput(t, dir, "hash-object", "fixture.dat")
+	input, cleanup, err := Prepare(t.Context(), Options{RepoDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	if got := diff.Numbered(input.Diff.Reviewed()); !strings.Contains(got, want) {
+		t.Fatalf("expected converted content in the review diff:\n%s", got)
+	}
+}
+
+func TestPrepareWorktreeAllowsRawRecordsWithoutTextconvHunks(t *testing.T) {
+	dir := initRepo(t)
+	writeFile(t, dir, ".gitattributes", "*.dat diff=fixture\n")
+	runGit(t, dir, "config", "diff.fixture.textconv", "echo unchanged && :")
+	writeFile(t, dir, "a.dat", "old\x00binary data")
+	writeFile(t, dir, "b.txt", "before\n")
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-m", "base")
+	writeFile(t, dir, "a.dat", "new\x00binary data")
+	input, cleanup, err := Prepare(t.Context(), Options{RepoDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cleanup()
+	if len(input.Diff.Files) != 0 {
+		t.Fatalf("expected no patch after conversion, got %v", input.Diff.Files)
+	}
+
+	writeFile(t, dir, "b.txt", "reviewable change\n")
+	input, cleanup, err = Prepare(t.Context(), Options{RepoDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	reviewed := input.Diff.Reviewed()
+	if len(reviewed) != 1 || reviewed[0].Path != "b.txt" || !strings.Contains(diff.Numbered(reviewed), "reviewable change") {
+		t.Fatalf("expected only the reviewable change:\n%s", diff.Numbered(reviewed))
+	}
+}
+
+func TestParseReviewDiffDistinguishesSharedDestinationsAndDeduplicatesSensitivePaths(t *testing.T) {
+	raw := strings.Join([]string{
+		":100644 100644 0000000 0000000 T", ".env.type",
+		":100644 100644 0000000 0000000 R100", ".env.old", "config.txt",
+		":120000 000000 0000000 0000000 D", "config.txt",
+		":100644 100644 0000000 0000000 R100", "ordinary.txt", "public.txt",
+		":120000 000000 0000000 0000000 D", "public.txt",
+	}, "\x00")
+	patch := strings.Join([]string{
+		"diff --git a/.env.type b/.env.type", "deleted file mode 100644", "diff --git a/.env.type b/.env.type", "new file mode 120000",
+		"diff --git a/.env.old b/config.txt", "rename from .env.old", "rename to config.txt",
+		"diff --git a/config.txt b/config.txt", "deleted file mode 120000",
+		"diff --git a/ordinary.txt b/public.txt", "rename from ordinary.txt", "rename to public.txt",
+		"diff --git a/public.txt b/public.txt", "deleted file mode 120000",
+	}, "\n")
+	set, err := parseReviewDiff(raw + "\x00\x00" + patch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	excluded := set.Excluded()
+	if len(excluded) != 2 || excluded[0].Path != ".env.type" || excluded[1].Path != "config.txt" || excluded[1].OldPath != ".env.old" {
+		t.Fatalf("unexpected sensitive exclusions: %#v", excluded)
+	}
+	reviewed := set.Reviewed()
+	if len(reviewed) != 2 || reviewed[0].Status != diff.StatusRenamed || reviewed[0].OldPath != "ordinary.txt" ||
+		reviewed[1].Status != diff.StatusDeleted || reviewed[1].OldPath != "" {
+		t.Fatalf("unexpected ordinary changes: %#v", reviewed)
 	}
 }
 
@@ -470,6 +657,106 @@ func TestPreparePRIncrementalLinearCommit(t *testing.T) {
 	}
 }
 
+func TestPreparePRIncrementalInheritsFullDiffExclusions(t *testing.T) {
+	origin := initRepo(t)
+	fixture := strings.Repeat("SYNTHETIC_CONFIG_LINE\n", 10)
+	writeFile(t, origin, ".env", fixture)
+	runGit(t, origin, "add", "-f", ".env")
+	runGit(t, origin, "commit", "-m", "base")
+	base := gitOutput(t, origin, "rev-parse", "HEAD")
+	runGit(t, origin, "mv", ".env", "config.txt")
+	runGit(t, origin, "commit", "-m", "rename")
+	since := gitOutput(t, origin, "rev-parse", "HEAD")
+	writeFile(t, origin, "config.txt", fixture+"update\n")
+	writeFile(t, origin, "normal.go", "package normal\n")
+	runGit(t, origin, "add", "config.txt", "normal.go")
+	runGit(t, origin, "commit", "-m", "incremental")
+	head := gitOutput(t, origin, "rev-parse", "HEAD")
+	runGit(t, origin, "update-ref", "refs/pull/1/head", head)
+
+	input, cleanup := preparePRForTest(t, cloneRepo(t, origin), base, head, since, base)
+	defer cleanup()
+	if input.Since != since || input.Anchor == nil {
+		t.Fatalf("expected an incremental comparison with a full anchor, got since=%q and reason=%q", input.Since, input.FullReason)
+	}
+	if got := strings.Join(input.SensitivePaths(), ","); got != ".env,config.txt" {
+		t.Fatalf("expected both sensitive rename paths, got %q", got)
+	}
+	for _, set := range []*diff.Set{input.Anchor, input.Diff} {
+		excluded := set.Excluded()
+		if len(excluded) != 1 || excluded[0].Path != "config.txt" || excluded[0].ExcludedReason != sensitivePathReason || len(excluded[0].Hunks) != 0 {
+			t.Fatalf("expected metadata-only exclusion: %+v", excluded)
+		}
+		if got := diff.Numbered(set.Reviewed()); strings.Contains(got, "SYNTHETIC_") || !strings.Contains(got, "package normal") {
+			t.Fatalf("unexpected review contents:\n%s", got)
+		}
+	}
+}
+
+func TestPreparePRIncrementalReportsExclusionsInFullAnchor(t *testing.T) {
+	origin := initRepo(t)
+	runGit(t, origin, "commit", "--allow-empty", "-m", "base")
+	base := gitOutput(t, origin, "rev-parse", "HEAD")
+	writeFile(t, origin, ".env", "SYNTHETIC_RENAMED\n")
+	writeFile(t, origin, "temporary.key", "SYNTHETIC_DELETED\n")
+	runGit(t, origin, "add", "-f", ".env", "temporary.key")
+	runGit(t, origin, "commit", "-m", "add sensitive files")
+	since := gitOutput(t, origin, "rev-parse", "HEAD")
+	runGit(t, origin, "mv", ".env", "settings.txt")
+	runGit(t, origin, "rm", "temporary.key")
+	runGit(t, origin, "commit", "-m", "rename and delete")
+	head := gitOutput(t, origin, "rev-parse", "HEAD")
+	runGit(t, origin, "update-ref", "refs/pull/1/head", head)
+
+	input, cleanup := preparePRForTest(t, cloneRepo(t, origin), base, head, since, base)
+	defer cleanup()
+	if input.Since != since || input.Anchor == nil {
+		t.Fatalf("expected an incremental comparison with a full anchor, got since=%q and reason=%q", input.Since, input.FullReason)
+	}
+	for _, set := range []*diff.Set{input.Diff, input.Anchor} {
+		if len(set.Reviewed()) != 0 {
+			t.Fatalf("sensitive paths appeared as reviewed: %s", diff.Numbered(set.Reviewed()))
+		}
+		excluded := set.Excluded()
+		if len(excluded) != 2 || excluded[0].Path != "settings.txt" || excluded[1].Path != "temporary.key" {
+			t.Fatalf("missing exclusion entries: %+v", excluded)
+		}
+		for _, f := range excluded {
+			if f.ExcludedReason != sensitivePathReason || len(f.Hunks) != 0 {
+				t.Fatalf("expected metadata-only exclusion: %+v", f)
+			}
+		}
+	}
+}
+
+func TestPreparePRIncrementalUsesItsOwnSizeLimit(t *testing.T) {
+	origin := initRepo(t)
+	runGit(t, origin, "commit", "--allow-empty", "-m", "base")
+	base := gitOutput(t, origin, "rev-parse", "HEAD")
+	large := strings.Repeat("a line of text\n", 3001)
+	writeFile(t, origin, "large.txt", large)
+	runGit(t, origin, "add", "large.txt")
+	runGit(t, origin, "commit", "-m", "large change")
+	since := gitOutput(t, origin, "rev-parse", "HEAD")
+	writeFile(t, origin, "large.txt", large+"small incremental change\n")
+	runGit(t, origin, "commit", "-am", "small change")
+	head := gitOutput(t, origin, "rev-parse", "HEAD")
+	runGit(t, origin, "update-ref", "refs/pull/1/head", head)
+
+	input, cleanup := preparePRForTest(t, cloneRepo(t, origin), base, head, since, base)
+	defer cleanup()
+	if input.Since != since || input.Anchor == nil {
+		t.Fatalf("expected an incremental comparison with a full anchor, got since=%q and reason=%q", input.Since, input.FullReason)
+	}
+	excluded := input.Anchor.Excluded()
+	if len(excluded) != 1 || excluded[0].Path != "large.txt" || excluded[0].ExcludedReason != "size limit" {
+		t.Fatalf("expected the size limit in the full comparison: %+v", excluded)
+	}
+	if got := diff.Numbered(input.Diff.Reviewed()); !strings.Contains(got, "small incremental change") {
+		t.Fatalf("missing the incremental edit:\n%s", got)
+	}
+}
+
 func TestPreparePRIncrementalFallbacks(t *testing.T) {
 	clone, base, head := prFixture(t)
 	input, cleanup := preparePRForTest(t, clone, base, head, head, "")
@@ -502,8 +789,11 @@ func TestPreparePRIncrementalForcePushFallback(t *testing.T) {
 	runGit(t, origin, "update-ref", "refs/pull/1/head", head)
 	input, cleanup = preparePRForTest(t, clone, base, head, h0, mergeBase)
 	defer cleanup()
-	if input.FullReason != "last reviewed head is not an ancestor (force push)" || input.Since != "" {
-		t.Fatalf("force push fallback reason=%q since=%q", input.FullReason, input.Since)
+	if input.FullReason != "" || input.IncrementalReason != "last reviewed head is not an ancestor (force push)" || input.Since != h0 {
+		t.Fatalf("force push incremental reason=%q full=%q since=%q", input.IncrementalReason, input.FullReason, input.Since)
+	}
+	if len(input.Diff.Reviewed()) != 1 || input.Diff.Reviewed()[0].Path != "force.txt" {
+		t.Fatalf("force push incremental diff %#v", input.Diff.Reviewed())
 	}
 }
 
@@ -530,8 +820,18 @@ func TestPreparePRIncrementalMergeCommitFallback(t *testing.T) {
 	runGit(t, origin, "update-ref", "refs/pull/1/head", head)
 	input, cleanup = preparePRForTest(t, clone, base, head, h0, mergeBase)
 	defer cleanup()
-	if input.FullReason != "merge commits since the last published review" || input.Since != "" {
-		t.Fatalf("merge fallback reason=%q since=%q", input.FullReason, input.Since)
+	if input.FullReason != "" || input.IncrementalReason != "merge commits since the last published review" || input.Since != h0 {
+		t.Fatalf("merge incremental reason=%q full=%q since=%q", input.IncrementalReason, input.FullReason, input.Since)
+	}
+	var paths []string
+	for _, f := range input.Diff.Reviewed() {
+		paths = append(paths, f.Path)
+	}
+	if len(paths) != 2 || paths[0] != "mainline.txt" || paths[1] != "side.txt" {
+		t.Fatalf("merge incremental diff %v", paths)
+	}
+	if input.Anchor == nil || len(input.Anchor.Reviewed()) != 3 {
+		t.Fatalf("merge incremental anchor %#v", input.Anchor)
 	}
 }
 
@@ -547,5 +847,120 @@ func TestLockRepoRespectsContextCancel(t *testing.T) {
 	defer cancel()
 	if _, err := lockRepo(ctx, dir); err == nil {
 		t.Fatal("expected lockRepo to return context deadline error while lock is held")
+	}
+}
+
+// rebaseFixture builds a pull request whose base branch advanced after the
+// first review: base (mb1) -> head1 changes a.go+b.go; then base advances to
+// newbase changing c.go. mutateB controls whether the rebased head2 carries
+// an additional b.go edit on top of the rebased head1 changes.
+func rebaseFixture(t *testing.T, mutateB bool) (clone, base, head1, head2, mb1 string) {
+	t.Helper()
+	origin := initRepo(t)
+	writeFile(t, origin, "a.go", "package a\n\nfunc a() string { return \"a1\" }\n")
+	writeFile(t, origin, "b.go", "package b\n\nfunc b() string { return \"b1\" }\n")
+	writeFile(t, origin, "c.go", "package c\n\nfunc c() string { return \"c1\" }\n")
+	runGit(t, origin, "add", ".")
+	runGit(t, origin, "commit", "-m", "base")
+	mb1 = gitOutput(t, origin, "rev-parse", "HEAD")
+	writeFile(t, origin, "a.go", "package a\n\nfunc a() string { return \"a2\" }\n")
+	writeFile(t, origin, "b.go", "package b\n\nfunc b() string { return \"b2\" }\n")
+	runGit(t, origin, "add", ".")
+	runGit(t, origin, "commit", "-m", "pr changes")
+	head1 = gitOutput(t, origin, "rev-parse", "HEAD")
+	// Keep head1 reachable so clones and SHA fetches can always resolve it.
+	runGit(t, origin, "branch", "keep-since", head1)
+	runGit(t, origin, "reset", "--hard", mb1)
+	writeFile(t, origin, "c.go", "package c\n\nfunc c() string { return \"c2\" }\n")
+	runGit(t, origin, "add", ".")
+	runGit(t, origin, "commit", "-m", "base advances")
+	base = gitOutput(t, origin, "rev-parse", "HEAD")
+	// Rebase the PR onto the new base, optionally editing b.go further.
+	writeFile(t, origin, "a.go", "package a\n\nfunc a() string { return \"a2\" }\n")
+	bContent := "package b\n\nfunc b() string { return \"b2\" }\n"
+	if mutateB {
+		bContent = "package b\n\nfunc b() string { return \"b3\" }\n"
+	}
+	writeFile(t, origin, "b.go", bContent)
+	runGit(t, origin, "add", ".")
+	runGit(t, origin, "commit", "-m", "rebased pr changes")
+	head2 = gitOutput(t, origin, "rev-parse", "HEAD")
+	runGit(t, origin, "update-ref", "refs/pull/1/head", head2)
+	runGit(t, origin, "reset", "--hard", base)
+	return cloneRepo(t, origin), base, head1, head2, mb1
+}
+
+func TestPreparePRIncrementalAfterRebaseWithPatchChange(t *testing.T) {
+	clone, base, head1, head2, mb1 := rebaseFixture(t, true)
+	input, cleanup := preparePRForTest(t, clone, base, head2, head1, mb1)
+	defer cleanup()
+	if input.FullReason != "" {
+		t.Fatalf("unexpected full review: %q", input.FullReason)
+	}
+	if input.IncrementalReason == "" || input.Since != head1 {
+		t.Fatalf("incremental reason=%q since=%q", input.IncrementalReason, input.Since)
+	}
+	if input.Base != input.MergeBase || input.Base != base {
+		t.Fatalf("base %q merge base %q, want new merge base %q", input.Base, input.MergeBase, base)
+	}
+	reviewed := input.Diff.Reviewed()
+	if len(reviewed) != 1 || reviewed[0].Path != "b.go" {
+		t.Fatalf("changed files %#v, want only b.go", reviewed)
+	}
+	anchorPaths := map[string]bool{}
+	for _, f := range input.Anchor.Reviewed() {
+		anchorPaths[f.Path] = true
+	}
+	if !anchorPaths["a.go"] || !anchorPaths["b.go"] {
+		t.Fatalf("anchor missing full pull request files: %v", anchorPaths)
+	}
+}
+
+func TestPreparePRIncrementalAfterPureRebaseHasNoReviewedFiles(t *testing.T) {
+	clone, base, head1, head2, mb1 := rebaseFixture(t, false)
+	input, cleanup := preparePRForTest(t, clone, base, head2, head1, mb1)
+	defer cleanup()
+	if input.FullReason != "" || input.IncrementalReason == "" {
+		t.Fatalf("full=%q incremental=%q", input.FullReason, input.IncrementalReason)
+	}
+	if len(input.Diff.Reviewed()) != 0 {
+		t.Fatalf("pure rebase should keep no reviewed files, got %#v", input.Diff.Reviewed())
+	}
+	if input.Anchor == nil || len(input.Anchor.Reviewed()) != 2 {
+		t.Fatalf("anchor should cover the whole pull request: %#v", input.Anchor)
+	}
+}
+
+func TestPreparePRIncrementalAfterMergeOfNewBase(t *testing.T) {
+	clone, base, head1, head2, mb1 := rebaseFixture(t, true)
+	_ = head2
+	origin := strings.TrimSpace(gitOutput(t, clone, "config", "--get", "remote.origin.url"))
+	// Merge the advanced base into the pull request instead of rebasing, then
+	// additionally change a.go.
+	runGit(t, origin, "checkout", head1)
+	runGit(t, origin, "merge", "--no-ff", base, "-m", "merge new base")
+	writeFile(t, origin, "a.go", "package a\n\nfunc a() string { return \"a3\" }\n")
+	runGit(t, origin, "add", ".")
+	runGit(t, origin, "commit", "-m", "more a.go")
+	head := gitOutput(t, origin, "rev-parse", "HEAD")
+	runGit(t, origin, "update-ref", "refs/pull/1/head", head)
+	input, cleanup := preparePRForTest(t, clone, base, head, head1, mb1)
+	defer cleanup()
+	if input.FullReason != "" || input.IncrementalReason == "" {
+		t.Fatalf("full=%q incremental=%q", input.FullReason, input.IncrementalReason)
+	}
+	reviewed := input.Diff.Reviewed()
+	if len(reviewed) != 1 || reviewed[0].Path != "a.go" {
+		t.Fatalf("changed files %#v, want only a.go", reviewed)
+	}
+}
+
+func TestPreparePRRebaseWithoutSinceMergeBaseStaysFull(t *testing.T) {
+	clone, base, head1, head2, mb1 := rebaseFixture(t, true)
+	_ = mb1
+	input, cleanup := preparePRForTest(t, clone, base, head2, head1, "")
+	defer cleanup()
+	if input.FullReason == "" || input.Since != "" || input.IncrementalReason != "" {
+		t.Fatalf("missing merge base must stay a full review: full=%q since=%q incremental=%q", input.FullReason, input.Since, input.IncrementalReason)
 	}
 }

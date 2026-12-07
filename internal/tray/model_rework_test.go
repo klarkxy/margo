@@ -84,7 +84,7 @@ func TestActionErrorSurvivesRefreshAndConfirmStaysOpen(t *testing.T) {
 	if err := m.PreparePublish(context.Background(), "d1"); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.ConfirmPublish(context.Background()); err == nil {
+	if err := m.ConfirmPublish(context.Background(), m.publishState()); err == nil {
 		t.Fatal("expected post error")
 	}
 	if _, err := m.Refresh(context.Background()); err != nil {
@@ -93,12 +93,11 @@ func TestActionErrorSurvivesRefreshAndConfirmStaysOpen(t *testing.T) {
 	if m.ActionError() == nil || m.ActionError().Error() != "stale" {
 		t.Fatalf("action error %v", m.ActionError())
 	}
-	open, id, _, _ := m.ConfirmState()
-	if !open || id != "d1" {
-		t.Fatalf("confirm state %v %q", open, id)
+	if confirm := m.publishState(); confirm == nil || confirm.draftID != "d1" {
+		t.Fatalf("confirm state %+v", confirm)
 	}
 	f.postErr = nil
-	if err := m.ConfirmPublish(context.Background()); err != nil {
+	if err := m.ConfirmPublish(context.Background(), m.publishState()); err != nil {
 		t.Fatal(err)
 	}
 	if m.ActionError() != nil {
@@ -151,13 +150,12 @@ func TestIconLightDarkHatSameDot(t *testing.T) {
 }
 
 func TestPostWarningsBoundToPRAndClearedByNewPreview(t *testing.T) {
-	d := draft("d1")
-	f := &fakeClient{status: api.Status{Language: "zh"}, drafts: []store.Draft{d}}
+	f := &fakeClient{status: api.Status{Language: "zh"}, drafts: []store.Draft{draft("d1"), draft("d2")}}
 	m := NewModel(f)
 	if err := m.PreparePublish(context.Background(), "d1"); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.ConfirmPublish(context.Background()); err != nil {
+	if err := m.ConfirmPublish(context.Background(), m.publishState()); err != nil {
 		t.Fatal(err)
 	}
 	if got := m.WarningsForPR("o/r", 7); len(got) != 1 || got[0] != "warn" {
@@ -166,7 +164,7 @@ func TestPostWarningsBoundToPRAndClearedByNewPreview(t *testing.T) {
 	if got := m.WarningsForPR("o/r", 8); len(got) != 0 {
 		t.Fatalf("wrong PR warnings %#v", got)
 	}
-	if err := m.PreparePublish(context.Background(), "d1"); err != nil {
+	if err := m.PreparePublish(context.Background(), "d2"); err != nil {
 		t.Fatal(err)
 	}
 	if got := m.WarningsForPR("o/r", 7); len(got) != 0 {

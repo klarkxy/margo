@@ -83,15 +83,6 @@ var repoCloneURL = func(owner, repo string) string {
 	return "https://github.com/" + owner + "/" + repo + ".git"
 }
 
-func watchOwnerConfigured(cfg store.Config, owner string) bool {
-	for _, configured := range cfg.Watch.Owners {
-		if strings.EqualFold(strings.TrimSpace(configured), owner) {
-			return true
-		}
-	}
-	return false
-}
-
 // CachedRepoDir is the cache clone location for an owner/repo pair. The
 // path segments are sanitized so Windows reserved device names and trailing
 // dots cannot produce invalid or colliding directories.
@@ -226,7 +217,7 @@ func resolveRepoAndRemote(ctx context.Context, cfg store.Config, owner, repo str
 			return cwd, remote, nil
 		}
 	}
-	if watchOwnerConfigured(cfg, owner) {
+	if cfg.Watch.HasOwner(owner) {
 		dir, err := ensureCachedRepoClone(ctx, owner, repo)
 		return dir, "", err
 	}

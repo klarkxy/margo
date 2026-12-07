@@ -67,11 +67,13 @@ func BuildCommon(input *source.ReviewInput, language string) CommonPrompts {
 	if !fullInL2 {
 		diffText = "The full diff is too large to show here. Your task shows the diff for your group."
 	}
-	description := "Uncommitted changes in the working tree, compared with the last commit."
+	description := "Uncommitted changes in the working tree, compared with the last commit. " + source.LiveInputNotice
 	if input.Mode == source.ModeRange || input.Mode == source.ModePR {
 		description = "Committed changes between two revisions, compared at their merge base."
 	}
-	if input.Since != "" {
+	if input.Since != "" && input.IncrementalReason != "" {
+		description = "Incremental review after the pull request was rebased or its base changed: the diff below shows the whole pull-request diff for only the files whose changes differ from Margo's last published review. The file list covers the whole pull request."
+	} else if input.Since != "" {
 		description = "Incremental review: the diff below covers only the commits pushed since Margo's last published review of this pull request. The file list covers the whole pull request."
 	}
 	change := render(template("context-change.md"), map[string]string{

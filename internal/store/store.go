@@ -1,14 +1,30 @@
 package store
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
+	"testing"
 	"time"
+
+	"github.com/gofrs/flock"
+	"github.com/klarkxy/margo/internal/providerurl"
+)
+
+const (
+	ProtocolOpenAIChat      = "openai-chat"
+	ProtocolOpenAIResponses = "openai-responses"
+	ProtocolAnthropic       = "anthropic"
+	LocalMagpieProviderName = "magpie"
 )
 
 type ProviderConfig struct {
@@ -18,12 +34,93 @@ type ProviderConfig struct {
 	APIKeyEnv string `json:"api_key_env"`
 }
 
+func (p ProviderConfig) Validate() error {
+	if strings.TrimSpace(p.Name) != p.Name || strings.Contains(p.Name, "/") {
+		return fmt.Errorf("invalid provider name %q: use a name without slashes or surrounding whitespace", p.Name)
+	}
+	switch p.Protocol {
+	case "", ProtocolOpenAIChat, ProtocolOpenAIResponses, ProtocolAnthropic:
+	default:
+		return fmt.Errorf("provider %q: unsupported protocol %q (use %s, %s, %s, or leave it empty for discovery)", p.Name, p.Protocol, ProtocolOpenAIChat, ProtocolOpenAIResponses, ProtocolAnthropic)
+	}
+	if _, err := providerurl.Validate(p.BaseURL); err != nil {
+		return fmt.Errorf("provider %q: %w", p.Name, err)
+	}
+	return nil
+}
+
+func ValidateProviders(providers []ProviderConfig) error {
+	names := make(map[string]bool, len(providers))
+	for i, provider := range providers {
+		if err := provider.Validate(); err != nil {
+			return err
+		}
+		if i > 0 && provider.Name == "" {
+			return fmt.Errorf("providers[%d].name is required for non-default providers", i)
+		}
+		if names[provider.Name] {
+			return fmt.Errorf("duplicate provider name %q", provider.Name)
+		}
+		names[provider.Name] = true
+	}
+	return nil
+}
+
+const (
+	RepoWatchInherit = "inherit"
+	RepoWatchInclude = "include"
+	RepoWatchExclude = "exclude"
+)
+
 type RepoConfig struct {
-	Name   string `json:"name"`
-	Path   string `json:"path"`
-	Watch  bool   `json:"watch"`
-	Model  string `json:"model,omitempty"`
-	Effort string `json:"effort,omitempty"`
+	Name      string `json:"name"`
+	Path      string `json:"path"`
+	Watch     bool   `json:"watch"`
+	WatchMode string `json:"watch_mode,omitempty"`
+	Model     string `json:"model,omitempty"`
+	Effort    string `json:"effort,omitempty"`
+}
+
+func (r RepoConfig) EffectiveWatchMode() string {
+	switch strings.ToLower(strings.TrimSpace(r.WatchMode)) {
+	case RepoWatchInclude:
+		return RepoWatchInclude
+	case RepoWatchExclude:
+		return RepoWatchExclude
+	case RepoWatchInherit:
+		return RepoWatchInherit
+	default:
+		if r.Watch {
+			return RepoWatchInclude
+		}
+		return RepoWatchInherit
+	}
+}
+
+func (r *RepoConfig) SetWatchMode(mode string) {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case RepoWatchInclude:
+		r.Watch = true
+		r.WatchMode = RepoWatchInclude
+	case RepoWatchExclude:
+		r.Watch = false
+		r.WatchMode = RepoWatchExclude
+	default:
+		r.Watch = false
+		r.WatchMode = ""
+	}
+}
+
+func (r RepoConfig) EffectivelyWatched(watch WatchConfig) bool {
+	switch r.EffectiveWatchMode() {
+	case RepoWatchInclude:
+		return true
+	case RepoWatchExclude:
+		return false
+	default:
+		owner, repoName, ok := strings.Cut(strings.TrimSpace(r.Name), "/")
+		return ok && owner != "" && repoName != "" && !strings.Contains(repoName, "/") && watch.HasOwner(owner)
+	}
 }
 
 type PersonConfig struct {
@@ -42,15 +139,16 @@ func FindPerson(cfg Config, login string) *PersonConfig {
 }
 
 type WatchConfig struct {
-	Interval   string   `json:"interval"`
-	Who        string   `json:"who"`
-	Authors    []string `json:"authors"`
-	Debounce   string   `json:"debounce"`
-	MaxJobs    int      `json:"max_jobs"`
-	JobTimeout string   `json:"job_timeout"`
-	AutoPost   bool     `json:"auto_post"`
-	Owners     []string `json:"owners,omitempty"`
-	Limits     struct {
+	Interval      string   `json:"interval"`
+	Who           string   `json:"who"`
+	Authors       []string `json:"authors"`
+	Debounce      string   `json:"debounce"`
+	MaxJobs       int      `json:"max_jobs"`
+	JobTimeout    string   `json:"job_timeout"`
+	AutoPost      bool     `json:"auto_post"`
+	WaitForChecks *bool    `json:"wait_for_checks,omitempty"`
+	Owners        []string `json:"owners,omitempty"`
+	Limits        struct {
 		PerHour int `json:"per_hour"`
 		PerDay  int `json:"per_day"`
 	} `json:"limits"`
@@ -60,6 +158,15 @@ type LogsConfig struct {
 	KeepDays     int  `json:"keep_days"`
 	Debug        bool `json:"debug,omitempty"`
 	MaxDebugRuns int  `json:"max_debug_runs,omitempty"`
+}
+
+func (w WatchConfig) HasOwner(owner string) bool {
+	for _, configured := range w.Owners {
+		if strings.EqualFold(strings.TrimSpace(configured), owner) {
+			return true
+		}
+	}
+	return false
 }
 
 type GitHubConfig struct {
@@ -85,6 +192,7 @@ type Config struct {
 	Language         string                   `json:"language"`
 	Concurrency      int                      `json:"concurrency"`
 	Plan             string                   `json:"plan"`
+	Intensity        string                   `json:"intensity,omitempty"`
 	IdleTimeout      string                   `json:"idle_timeout,omitempty"`
 	Timeout          string                   `json:"timeout,omitempty"`
 	Models           map[string]ModelSettings `json:"models,omitempty"`
@@ -98,6 +206,33 @@ type Config struct {
 	GitHub           GitHubConfig             `json:"github,omitempty"`
 }
 
+// IsolateUserDirsForTest redirects every environment variable the user
+// configuration, cache and magpie settings resolution consults to a test
+// temporary directory, so the test satisfies the testUserDirGuard isolation
+// requirement.
+func IsolateUserDirsForTest(t testing.TB) {
+	t.Helper()
+	dir := t.TempDir()
+	for _, key := range []string{"APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "HOME", "USERPROFILE"} {
+		t.Setenv(key, dir)
+	}
+}
+
+// testUserDirGuard panics when a test resolves the real user configuration
+// or cache directory. Tests must isolate themselves with SetConfigDirForTest
+// or SetCacheDirForTest, or with IsolateUserDirsForTest, so nothing reads or
+// migrates the configuration of a running service.
+func testUserDirGuard(kind, dir string) {
+	if !testing.Testing() {
+		return
+	}
+	tmp := os.TempDir()
+	if rel, err := filepath.Rel(tmp, dir); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return
+	}
+	panic(fmt.Sprintf("test resolved the real user %s dir %s; isolate it with a test override or store.IsolateUserDirsForTest", kind, dir))
+}
+
 func ConfigDir() (string, error) {
 	testConfigDir.RLock()
 	override := testConfigDir.dir
@@ -109,7 +244,9 @@ func ConfigDir() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(dir, "margo"), nil
+	dir = filepath.Join(dir, "margo")
+	testUserDirGuard("config", dir)
+	return dir, nil
 }
 
 var testConfigDir struct {
@@ -157,7 +294,9 @@ func CacheDir() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(dir, "margo"), nil
+	dir = filepath.Join(dir, "margo")
+	testUserDirGuard("cache", dir)
+	return dir, nil
 }
 
 func ConfigPath() (string, error) {
@@ -173,20 +312,82 @@ func DefaultConfig() Config {
 }
 
 func LoadConfig() (Config, error) {
+	cfg, _, err := LoadConfigRevision()
+	return cfg, err
+}
+
+const MissingConfigRevision = "missing"
+
+func LoadConfigRevision() (Config, string, error) {
+	return loadConfigRevision(nil)
+}
+
+func LoadConfigRevisionWithFallback(lastGood Config) (Config, string, error) {
+	return loadConfigRevision(&lastGood)
+}
+
+func loadConfigRevision(lastGood *Config) (Config, string, error) {
+	cfg, revision, err := readConfigRevision(lastGood, true)
+	if errors.Is(err, ErrConfigConflict) {
+		return readConfigRevision(lastGood, false)
+	}
+	return cfg, revision, err
+}
+
+type configOnDisk struct {
+	*Config
+	ModelSelectionsMigrated bool `json:"model_selections_migrated"`
+}
+
+func readConfigRevision(lastGood *Config, persistMigration bool) (Config, string, error) {
 	cfg := DefaultConfig()
 	path, err := ConfigPath()
 	if err != nil {
-		return cfg, err
+		return cfg, "", err
 	}
-	data, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return cfg, nil
-	}
+	data, revision, err := readConfigData(path)
 	if err != nil {
-		return cfg, err
+		return cfg, "", err
 	}
-	if err := json.Unmarshal(data, &cfg); err != nil {
-		return cfg, fmt.Errorf("parse %s: %w", path, err)
+	if revision == MissingConfigRevision {
+		return cfg, revision, nil
+	}
+	invalid := func(err error) (Config, string, error) {
+		if lastGood != nil {
+			return *lastGood, revision, err
+		}
+		return Config{}, "", err
+	}
+	parsed := &configOnDisk{Config: &cfg}
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		return invalid(fmt.Errorf("%w: parse %s: %w", ErrInvalidConfig, path, err))
+	}
+	if parsed == nil {
+		return invalid(fmt.Errorf("%w: parse %s: config must be a JSON object", ErrInvalidConfig, path))
+	}
+	var migrated []byte
+	if !parsed.ModelSelectionsMigrated {
+		migrated, err = migrateLegacyModelSelections(data, cfg.Providers)
+		if err == nil && migrated != nil {
+			cfg = DefaultConfig()
+			err = json.Unmarshal(migrated, parsed)
+		}
+		if err != nil {
+			return invalid(fmt.Errorf("%w: migrate %s: %w", ErrInvalidConfig, path, err))
+		}
+	}
+	cfg.Providers = normalizeLegacyDeepSeekProviders(cfg.Providers)
+	if err := validateConfig(cfg); err != nil {
+		return invalid(fmt.Errorf("%w: validate %s: %w", ErrInvalidConfig, path, err))
+	}
+	if migrated != nil && persistMigration {
+		newRevision, err := writeConfigData(path, migrated, revision)
+		if errors.Is(err, ErrConfigConflict) {
+			return invalid(err)
+		}
+		if err == nil {
+			revision = newRevision
+		}
 	}
 	if cfg.Language == "" {
 		cfg.Language = "zh"
@@ -197,23 +398,316 @@ func LoadConfig() (Config, error) {
 	if cfg.Plan == "" {
 		cfg.Plan = "survey"
 	}
-	return cfg, nil
+	return cfg, revision, nil
+}
+
+func normalizeLegacyDeepSeekProviders(providers []ProviderConfig) []ProviderConfig {
+	copied := false
+	for i, provider := range providers {
+		if provider.Protocol != "openai-completions" {
+			continue
+		}
+		u, err := providerurl.Validate(provider.BaseURL)
+		if err != nil || u.Scheme != "https" || !strings.EqualFold(u.Hostname(), "api.deepseek.com") ||
+			(u.Port() != "" && u.Port() != "443") ||
+			strings.TrimRight(u.EscapedPath(), "/") != "/v1" || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
+			continue
+		}
+		if !copied {
+			providers = slices.Clone(providers)
+			copied = true
+		}
+		providers[i].Protocol = ProtocolOpenAIChat
+	}
+	return providers
+}
+
+const legacyGrokSelection = "auto/grok-4.7"
+
+func GrokPresetModel(providers []ProviderConfig) string {
+	for _, provider := range providers {
+		if provider.Name == "auto" {
+			return legacyGrokSelection
+		}
+	}
+	return "//" + legacyGrokSelection
+}
+
+func migrateLegacyModelSelections(data []byte, providers []ProviderConfig) ([]byte, error) {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	var file map[string]any
+	if err := decoder.Decode(&file); err != nil {
+		return nil, err
+	}
+	found := false
+	migrateSelection := func(model string) string {
+		prefix, id, qualified := strings.Cut(model, "/")
+		if !qualified || prefix == "" || id == "" {
+			return model
+		}
+		found = true
+		if len(providers) == 0 && prefix == LocalMagpieProviderName {
+			return model
+		}
+		for _, provider := range providers {
+			if prefix == provider.Name {
+				return model
+			}
+		}
+		return "//" + model
+	}
+	migrate := func(entry map[string]any) {
+		for key, value := range entry {
+			if model, ok := value.(string); ok && strings.EqualFold(key, "model") {
+				entry[key] = migrateSelection(model)
+			}
+		}
+	}
+	migrate(file)
+	for key, value := range file {
+		switch strings.ToLower(key) {
+		case "repos", "people":
+			entries, _ := value.([]any)
+			for _, entry := range entries {
+				object, _ := entry.(map[string]any)
+				migrate(object)
+			}
+		case "models":
+			models, _ := value.(map[string]any)
+			for oldID, previous := range models {
+				newID := migrateSelection(oldID)
+				if newID == oldID {
+					continue
+				}
+				current, _ := models[newID].(map[string]any)
+				if current == nil {
+					models[newID] = previous
+				} else {
+					legacy, _ := previous.(map[string]any)
+					for key, value := range legacy {
+						if current[key] == nil || current[key] == "" {
+							current[key] = value
+						}
+					}
+				}
+				delete(models, oldID)
+			}
+		}
+	}
+	if !found {
+		return nil, nil
+	}
+	normalizedProviders := normalizeLegacyDeepSeekProviders(providers)
+	for key, value := range file {
+		if !strings.EqualFold(key, "providers") {
+			continue
+		}
+		entries, _ := value.([]any)
+		for i, entry := range entries {
+			if i >= len(normalizedProviders) || normalizedProviders[i].Protocol == providers[i].Protocol {
+				continue
+			}
+			object, _ := entry.(map[string]any)
+			for field := range object {
+				if strings.EqualFold(field, "protocol") {
+					object[field] = normalizedProviders[i].Protocol
+				}
+			}
+		}
+	}
+	file["model_selections_migrated"] = true
+	return encodeConfigData(file)
 }
 
 func SaveConfig(cfg Config) error {
+	_, err := saveConfig(cfg, "")
+	return err
+}
+
+var (
+	ErrConfigConflict = errors.New("config changed; reload before saving")
+	ErrInvalidConfig  = errors.New("invalid config")
+)
+
+func SaveConfigAtRevision(cfg Config, revision string) (string, error) {
+	if revision == "" {
+		return "", ErrConfigConflict
+	}
+	return saveConfig(cfg, revision)
+}
+
+func readConfigData(path string) ([]byte, string, error) {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		if info, statErr := os.Lstat(path); statErr != nil || info.Mode()&os.ModeSymlink == 0 {
+			return nil, MissingConfigRevision, nil
+		}
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	return data, configRevision(data), nil
+}
+
+func configRevision(data []byte) string {
+	hash := sha256.Sum256(data)
+	return hex.EncodeToString(hash[:])
+}
+
+func saveConfig(cfg Config, revision string) (string, error) {
+	cfg.Providers = normalizeLegacyDeepSeekProviders(cfg.Providers)
+	if err := validateConfig(cfg); err != nil {
+		return "", fmt.Errorf("%w: %w", ErrInvalidConfig, err)
+	}
 	path, err := ConfigPath()
 	if err != nil {
-		return err
+		return "", err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
+	data, err := encodeConfigData(configOnDisk{Config: &cfg, ModelSelectionsMigrated: true})
+	if err != nil {
+		return "", err
 	}
+	return writeConfigData(path, data, revision)
+}
+
+func encodeConfigData(cfg any) ([]byte, error) {
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
+		return nil, err
+	}
+	return append(data, '\n'), nil
+}
+
+func writeConfigData(path string, data []byte, revision string) (string, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return "", err
+	}
+	lock := flock.New(path + ".lock")
+	if err := lock.Lock(); err != nil {
+		return "", err
+	}
+	defer lock.Unlock()
+	info, err := os.Lstat(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	target := path
+	if info != nil && info.Mode()&os.ModeSymlink != 0 {
+		target, err = filepath.EvalSymlinks(path)
+		if err != nil {
+			return "", err
+		}
+		info, err = os.Stat(target)
+		if err != nil {
+			return "", err
+		}
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(target), "config-*.tmp")
+	if err != nil {
+		return "", err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = tmp.Close()
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		return "", err
+	}
+	if info != nil {
+		if err := tmp.Chmod(configReplacementMode(info.Mode().Perm(), runtime.GOOS)); err != nil {
+			return "", err
+		}
+	}
+	if err := tmp.Sync(); err != nil {
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
+		return "", err
+	}
+	if revision != "" {
+		_, current, err := readConfigData(path)
+		if err != nil {
+			return "", err
+		}
+		if revision != current {
+			return "", ErrConfigConflict
+		}
+	}
+	if err := os.Rename(tmpName, target); err != nil {
+		return "", err
+	}
+	cleanup = false
+	return configRevision(data), nil
+}
+
+func configReplacementMode(mode os.FileMode, goos string) os.FileMode {
+	if goos == "windows" {
+		mode |= 0o200
+	}
+	return mode
+}
+
+func validateConfig(cfg Config) error {
+	if cfg.Language != "" && cfg.Language != "zh" && cfg.Language != "en" && cfg.Language != "ja" {
+		return fmt.Errorf("invalid language %q (must be zh, ja, or en)", cfg.Language)
+	}
+	if cfg.Concurrency < 0 {
+		return fmt.Errorf("invalid concurrency %d", cfg.Concurrency)
+	}
+	if cfg.Effort != "" && cfg.Effort != "low" && cfg.Effort != "medium" && cfg.Effort != "high" {
+		return fmt.Errorf("invalid effort %q (must be low, medium, or high)", cfg.Effort)
+	}
+	if cfg.Plan != "" && cfg.Plan != "survey" && cfg.Plan != "groups" {
+		return fmt.Errorf("invalid plan %q (must be survey or groups)", cfg.Plan)
+	}
+	if !ValidIntensity(cfg.Intensity) {
+		return fmt.Errorf("invalid intensity %q (must be light, medium, or heavy)", cfg.Intensity)
+	}
+	for _, repo := range cfg.Repos {
+		name := strings.TrimSpace(repo.Name)
+		path := strings.TrimSpace(repo.Path)
+		rawMode := strings.ToLower(strings.TrimSpace(repo.WatchMode))
+		if rawMode != "" && rawMode != RepoWatchInherit && rawMode != RepoWatchInclude && rawMode != RepoWatchExclude {
+			return fmt.Errorf("repo %q has invalid watch_mode %q (must be inherit, include, or exclude)", repo.Name, repo.WatchMode)
+		}
+		if repo.Watch && (rawMode == RepoWatchInherit || rawMode == RepoWatchExclude) {
+			return fmt.Errorf("repo %q cannot set watch=true with watch_mode=%q", repo.Name, rawMode)
+		}
+		mode := repo.EffectiveWatchMode()
+		if mode == RepoWatchInclude || mode == RepoWatchExclude {
+			owner, rname, ok := strings.Cut(name, "/")
+			if !ok || owner == "" || rname == "" || strings.Contains(rname, "/") {
+				return fmt.Errorf("watched repo %q must use owner/repo format", repo.Name)
+			}
+			if mode == RepoWatchInclude && path == "" && !cfg.Watch.HasOwner(owner) {
+				return fmt.Errorf("watched repo %q requires a local path", name)
+			}
+		}
+	}
+	if cfg.IdleTimeout != "" {
+		if d, err := time.ParseDuration(cfg.IdleTimeout); err != nil || d < 0 {
+			return fmt.Errorf("invalid idle_timeout %q", cfg.IdleTimeout)
+		}
+	}
+	for model, settings := range cfg.Models {
+		if _, err := parseRunDuration(settings.IdleTimeout, fmt.Sprintf("models[%q].idle_timeout", model)); err != nil {
+			return err
+		}
+	}
+	if cfg.Timeout != "" {
+		if d, err := time.ParseDuration(cfg.Timeout); err != nil || d < 0 {
+			return fmt.Errorf("invalid timeout %q", cfg.Timeout)
+		}
+	}
+	if _, err := ResolveWatch(cfg); err != nil {
 		return err
 	}
-	data = append(data, '\n')
-	return os.WriteFile(path, data, 0o600)
+	return ValidateProviders(cfg.Providers)
 }
 
 type DoctorResult struct {

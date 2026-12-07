@@ -205,7 +205,7 @@ func (env Env) readFile(ctx context.Context, raw json.RawMessage) (string, error
 	}
 	start, end, rangeNotes := repairRange(a.StartLine, a.EndLine)
 	notes = append(notes, rangeNotes...)
-	content, fromMain, err := env.readHeadFile(rel)
+	content, fromBase, err := env.readHeadFile(ctx, rel)
 	if err != nil {
 		return "", err
 	}
@@ -217,8 +217,8 @@ func (env Env) readFile(ctx context.Context, raw json.RawMessage) (string, error
 		return "", err
 	}
 	var extra []string
-	if fromMain {
-		extra = append(extra, "[read from the main working tree]")
+	if fromBase {
+		extra = append(extra, env.dependencyFallbackNote())
 	}
 	if a.Outline {
 		return renderOutline(rel, lines, lo, hi, env.cap(), notes, extra), nil
@@ -273,39 +273,40 @@ func (env Env) readBaseFile(ctx context.Context, raw json.RawMessage) (string, e
 }
 
 // readHeadFile reads a file of the head version. It reports whether the
-// content came from the main working tree.
-func (env Env) readHeadFile(rel string) (string, bool, error) {
+// content came from the committed comparison base instead.
+func (env Env) readHeadFile(ctx context.Context, rel string) (string, bool, error) {
 	if cached, ok := env.cache.getHead(rel); ok {
-		return cached.content, cached.fromMain, nil
+		return cached.content, cached.fromBase, nil
 	}
 	root, err := fileRoot(env.RepoDir)
 	if err != nil {
 		return "", false, err
 	}
-	path, err := secureJoin(root, rel)
+	path, err := env.secureJoin(root, rel)
 	if err != nil {
 		return "", false, err
 	}
-	fromMain := false
-	if !fileExists(path) {
-		if main, ok := env.dependencyFallback(rel); ok {
-			mainPath, mainErr := secureJoin(main, rel)
-			if mainErr != nil {
-				return "", false, mainErr
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) && env.canFallbackDependency(rel) {
+		blobs, treeErr := env.baseDependencyBlobs(ctx, rel, false)
+		if treeErr != nil {
+			return "", false, treeErr
+		}
+		if len(blobs) == 1 && blobs[0].path == rel {
+			content, err := env.git(ctx, env.RepoDir, "cat-file", "blob", blobs[0].oid)
+			if err != nil {
+				return "", false, err
 			}
-			if fileExists(mainPath) {
-				path = mainPath
-				fromMain = true
-			}
+			env.cache.putHead(rel, cachedHeadFile{content: content, fromBase: true})
+			return content, true, nil
 		}
 	}
-	data, err := os.ReadFile(path)
 	if err != nil {
 		return "", false, fmt.Errorf("read %s: %s", rel, env.sanitize(err.Error()))
 	}
 	content := string(data)
-	env.cache.putHead(rel, cachedHeadFile{content: content, fromMain: fromMain})
-	return content, fromMain, nil
+	env.cache.putHead(rel, cachedHeadFile{content: content})
+	return content, false, nil
 }
 
 // fileStats reports the size of a file. It exists so that the model never has
@@ -329,7 +330,7 @@ func (env Env) fileStats(ctx context.Context, raw json.RawMessage) (string, erro
 	}
 	start, end, rangeNotes := repairRange(a.StartLine, a.EndLine)
 	notes = append(notes, rangeNotes...)
-	content, fromMain, err := env.readHeadFile(rel)
+	content, fromBase, err := env.readHeadFile(ctx, rel)
 	if err != nil {
 		return "", err
 	}
@@ -344,8 +345,8 @@ func (env Env) fileStats(ctx context.Context, raw json.RawMessage) (string, erro
 	b.WriteString(notesText(notes))
 	b.WriteString(fmt.Sprintf("%s: %d lines, %d characters, %d bytes, longest line %d chars\n",
 		rel, len(lines), utf8.RuneCountInString(content), len(content), longest))
-	if fromMain {
-		b.WriteString("[read from the main working tree]\n")
+	if fromBase {
+		b.WriteString(env.dependencyFallbackNote() + "\n")
 	}
 	limit := env.cap()
 	if a.StartLine != nil || a.EndLine != nil {
@@ -390,14 +391,19 @@ func (env Env) findFiles(ctx context.Context, raw json.RawMessage) (string, erro
 		return "", fmt.Errorf("arguments are not valid JSON: %v", err)
 	}
 	if dependencyGlob(a.Glob) {
-		return env.findDependencyFiles(a.Glob)
+		return env.findDependencyFiles(ctx, a.Glob)
 	}
-	out, err := env.git(ctx, env.RepoDir, "ls-files", "--cached", "--others", "--exclude-standard", "--", ":(glob)"+a.Glob)
+	out, err := env.git(ctx, env.RepoDir, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", ":(glob)"+a.Glob)
 	if err != nil {
 		return "", err
 	}
-	lines := splitLines(out)
+	lines := env.filterAllowedPaths(strings.Split(strings.TrimSuffix(out, "\x00"), "\x00"))
 	sort.Strings(lines)
+	for i, p := range lines {
+		if strings.ContainsAny(p, "\r\n\t\\\"") {
+			lines[i] = strconv.Quote(p)
+		}
+	}
 	result := strings.Join(lines, "\n")
 	if result != "" {
 		result += "\n"
@@ -454,9 +460,12 @@ func (env Env) blame(ctx context.Context, raw json.RawMessage) (string, error) {
 	// The range of a blame must name lines that exist. An end_line of 0
 	// means "to the end of the file", which git does not accept as a line
 	// number, so the range is clamped to the lines of the file.
-	content, _, readErr := env.readHeadFile(rel)
+	content, fromBase, readErr := env.readHeadFile(ctx, rel)
 	if readErr != nil {
 		return "", fmt.Errorf("blame %s: %s", rel, env.sanitize(readErr.Error()))
+	}
+	if fromBase {
+		return "", fmt.Errorf("blame %s: file is missing from the reviewed head", rel)
 	}
 	total := len(splitLines(content))
 	if total == 0 {
@@ -594,7 +603,7 @@ func (env Env) grep(ctx context.Context, raw json.RawMessage) (string, error) {
 		return "", err
 	}
 	if o.glob != "" && dependencyGlob(o.glob) {
-		return env.grepDependencyFiles(o, notes)
+		return env.grepDependencyFiles(ctx, o, notes)
 	}
 	// The colour of git must not reach the output: a repository that turns
 	// the colour on would otherwise put escape codes into every match.
@@ -618,6 +627,9 @@ func (env Env) grep(ctx context.Context, raw json.RawMessage) (string, error) {
 	if o.glob != "" {
 		args = append(args, ":(glob)"+o.glob)
 	}
+	for _, path := range env.SensitivePaths {
+		args = append(args, ":(exclude,literal,icase)"+path)
+	}
 	out, err := env.git(ctx, env.RepoDir, args...)
 	if err != nil {
 		var ge *gitError
@@ -628,46 +640,46 @@ func (env Env) grep(ctx context.Context, raw json.RawMessage) (string, error) {
 	}
 	switch o.mode {
 	case "files":
-		files := filterAllowedPaths(splitLines(out))
+		files := env.filterAllowedPaths(splitLines(out))
 		sort.Strings(files)
 		return renderGrepFiles(o, files, notes, env.cap()), nil
 	case "count":
-		counts := filterAllowedCounts(parseGrepCounts(out))
+		counts := env.filterAllowedCounts(parseGrepCounts(out))
 		return renderGrepCount(o, counts, notes, env.cap()), nil
 	default:
 		entries, ambiguous := parseGrepContent(out, nil)
 		if ambiguous {
 			entries, _ = parseGrepContent(out, env.knownPaths(ctx, o.glob))
 		}
-		entries = filterAllowedEntries(entries)
+		entries = env.filterAllowedEntries(entries)
 		return renderGrepContent(o, buildGrepUnits(entries, o.context), notes, env.cap()), nil
 	}
 }
 
-func filterAllowedPaths(paths []string) []string {
+func (env Env) filterAllowedPaths(paths []string) []string {
 	var kept []string
 	for _, p := range paths {
-		if !deniedPath(p) {
+		if p != "" && !env.deniedPath(p) {
 			kept = append(kept, p)
 		}
 	}
 	return kept
 }
 
-func filterAllowedCounts(counts []pathCount) []pathCount {
+func (env Env) filterAllowedCounts(counts []pathCount) []pathCount {
 	var kept []pathCount
 	for _, c := range counts {
-		if !deniedPath(c.path) {
+		if !env.deniedPath(c.path) {
 			kept = append(kept, c)
 		}
 	}
 	return kept
 }
 
-func filterAllowedEntries(entries []grepEntry) []grepEntry {
+func (env Env) filterAllowedEntries(entries []grepEntry) []grepEntry {
 	var kept []grepEntry
 	for _, e := range entries {
-		if !deniedPath(e.path) {
+		if !env.deniedPath(e.path) {
 			kept = append(kept, e)
 		}
 	}

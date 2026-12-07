@@ -51,6 +51,13 @@ func (h *clientHolder) Jobs(ctx context.Context) ([]store.Job, error) {
 	}
 	return c.Jobs(ctx)
 }
+func (h *clientHolder) Job(ctx context.Context, id int64) (store.Job, error) {
+	c, e := h.get()
+	if e != nil {
+		return store.Job{}, e
+	}
+	return c.Job(ctx, id)
+}
 func (h *clientHolder) Pulls(ctx context.Context) ([]store.Pull, error) {
 	c, e := h.get()
 	if e != nil {
@@ -72,12 +79,12 @@ func (h *clientHolder) DraftPreview(ctx context.Context, id string, drop []strin
 	}
 	return c.DraftPreview(ctx, id, drop)
 }
-func (h *clientHolder) EnqueueJob(ctx context.Context, pr, m, ef, p, t string, full bool) (int64, error) {
+func (h *clientHolder) EnqueueJob(ctx context.Context, pr, m, ef, p, t, in string, full bool) (int64, error) {
 	c, e := h.get()
 	if e != nil {
 		return 0, e
 	}
-	return c.EnqueueJob(ctx, pr, m, ef, p, t, full)
+	return c.EnqueueJob(ctx, pr, m, ef, p, t, in, full)
 }
 func (h *clientHolder) RetryJob(ctx context.Context, id int64) error {
 	c, e := h.get()
@@ -128,12 +135,19 @@ func (h *clientHolder) Config(ctx context.Context) (api.ConfigSnapshot, error) {
 	}
 	return c.Config(ctx)
 }
-func (h *clientHolder) SaveConfig(ctx context.Context, cfg store.Config) (api.ConfigSnapshot, error) {
+func (h *clientHolder) GitHubIdentity(ctx context.Context) (string, error) {
+	c, e := h.get()
+	if e != nil {
+		return "", e
+	}
+	return c.GitHubIdentity(ctx)
+}
+func (h *clientHolder) SaveConfig(ctx context.Context, cfg store.Config, revision string) (api.ConfigSnapshot, error) {
 	c, e := h.get()
 	if e != nil {
 		return api.ConfigSnapshot{}, e
 	}
-	return c.SaveConfig(ctx, cfg)
+	return c.SaveConfig(ctx, cfg, revision)
 }
 func (h *clientHolder) Metrics(ctx context.Context) (api.Metrics, error) {
 	c, e := h.get()
@@ -171,34 +185,37 @@ func spawnService() error {
 	return cmd.Process.Release()
 }
 
-func discoverOrStart(ctx context.Context) (*api.Client, error) {
-	client, err := api.Discover()
+func discoverOrStart(ctx context.Context) (*api.Client, bool, error) {
+	client, err := api.DiscoverContext(ctx)
 	if err == nil || !errors.Is(err, api.ErrNotRunning) {
-		return client, err
+		return client, false, err
 	}
 	if err := spawnService(); err != nil {
-		return nil, err
+		return nil, true, err
 	}
 	deadline := time.Now().Add(10 * time.Second)
 	for {
-		client, err = api.Discover()
+		client, err = api.DiscoverContext(ctx)
 		if err == nil {
-			return client, nil
+			return client, true, nil
 		}
 		if time.Now().After(deadline) {
-			return nil, err
+			return nil, true, err
 		}
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return nil, true, ctx.Err()
 		case <-time.After(500 * time.Millisecond):
 		}
 	}
 }
 
-type notifyTarget struct {
-	repo   string
-	number int
+func pollRefresh(ctx context.Context, refresh func(context.Context) ([]trayapp.Event, error), rediscover func(context.Context) error) []trayapp.Event {
+	events, err := refresh(ctx)
+	if err != nil && ctx.Err() == nil && rediscover(ctx) == nil {
+		events, _ = refresh(ctx)
+	}
+	return events
 }
 
 func runTrayServe(args []string) int {
@@ -239,7 +256,7 @@ func main() {
 	var win *mygo.Window
 	var trayIcon *mygo.Tray
 	var targetsMu sync.Mutex
-	targets := map[string]notifyTarget{}
+	targets := map[string]trayapp.Event{}
 	quitting := false
 	showWindow := func() {
 		model.SetWindowVisible(true)
@@ -255,15 +272,38 @@ func main() {
 	app.OnBeforeQuit(func(*mygo.QuitEvent) { quitting = true; stopPoll() })
 	app.OnNotificationClick(func(id string) {
 		targetsMu.Lock()
-		target, ok := targets[id]
+		event := targets[id]
 		targetsMu.Unlock()
+		model.OpenNotification(pollCtx, event)
 		showWindow()
-		if ok {
-			model.JumpToPR(target.repo, target.number)
-		}
 	})
 	app.WhenReady(func() {
-		win = mygo.NewWindow(mygo.WindowOptions{Title: "Margo", Width: 1180, Height: 760, Hidden: true, Content: ui.View(model.View)})
+		width, height := 1180, 760
+		area := mygo.Screen.PrimaryDisplay().WorkArea
+		if area.Width > 0 && area.Height > 0 {
+			width, height = min(width, area.Width), min(height, area.Height)
+		}
+		win = mygo.NewWindow(mygo.WindowOptions{
+			Title: "Margo", Width: width, Height: height,
+			// Hide the native caption, but retain resize edges and Windows Snap
+			// support for the maximize button drawn by the view.
+			TitleBarStyle: mygo.TitleBarHidden, HideWindowButtons: true, Hidden: true,
+			Content: ui.View(model.View),
+		})
+		model.WindowControls = &trayapp.WindowControls{
+			Minimize: win.Minimize,
+			ToggleMaximize: func() {
+				if win.IsMaximized() {
+					win.Unmaximize()
+				} else {
+					win.Maximize()
+				}
+			},
+			Close:       win.Close,
+			IsMaximized: win.IsMaximized,
+		}
+		win.OnMaximize(win.Invalidate)
+		win.OnUnmaximize(win.Invalidate)
 		model.Redraw = func() {
 			if win != nil && model.WindowVisible() {
 				win.Invalidate()
@@ -299,7 +339,7 @@ func main() {
 		}
 		menu := makeMenu()
 		var err error
-		trayIcon, err = mygo.NewTray(mygo.TrayOptions{ID: "margo", Icon: trayapp.StatusIcon(trayapp.StateOffline, false), IconIsTemplate: false, ToolTip: model.Text("tipOffline")})
+		trayIcon, err = mygo.NewTray(mygo.TrayOptions{ID: "margo", Icon: trayapp.StatusIcon(trayapp.StateOffline, false), IconIsTemplate: false, ToolTip: model.Tooltip()})
 		if err != nil {
 			log.Println("tray:", err)
 			showWindow()
@@ -315,18 +355,21 @@ func main() {
 			}
 		}
 		startService := func() {
+			if !model.BeginServiceStart() {
+				return
+			}
+			model.Redraw()
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
-			client, err := discoverOrStart(ctx)
+			client, attemptedStart, err := discoverOrStart(ctx)
 			if err == nil {
 				holder.set(client)
 			}
+			model.FinishServiceStart(err, attemptedStart)
 			if err == nil {
 				triggerPoll()
 			}
-			if win != nil && model.WindowVisible() {
-				win.Invalidate()
-			}
+			model.Redraw()
 			if trayIcon != nil {
 				updateTray(trayIcon, model)
 			}
@@ -337,13 +380,13 @@ func main() {
 			ticker := time.NewTicker(3 * time.Second)
 			defer ticker.Stop()
 			refresh := func() {
-				events, refreshErr := model.Refresh(pollCtx)
-				if refreshErr != nil && pollCtx.Err() == nil {
-					if client, err := api.Discover(); err == nil {
+				events := pollRefresh(pollCtx, model.Refresh, func(ctx context.Context) error {
+					client, err := api.DiscoverContext(ctx)
+					if err == nil {
 						holder.set(client)
-						events, _ = model.Refresh(pollCtx)
 					}
-				}
+					return err
+				})
 				if pollCtx.Err() != nil {
 					return
 				}
@@ -351,14 +394,7 @@ func main() {
 				for _, event := range events {
 					title, body, id := trayapp.NotificationText(language, event)
 					targetsMu.Lock()
-					switch e := event.(type) {
-					case trayapp.EventDraftReady:
-						targets[id] = notifyTarget{e.Repo, e.Number}
-					case trayapp.EventDraftPosted:
-						targets[id] = notifyTarget{e.Repo, e.Number}
-					case trayapp.EventJobError:
-						targets[id] = notifyTarget{e.Repo, e.Number}
-					}
+					targets[id] = event
 					targetsMu.Unlock()
 					_ = mygo.NewNotification(mygo.NotificationOptions{ID: id, Title: title, Body: body}).Show()
 				}

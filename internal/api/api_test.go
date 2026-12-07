@@ -2,15 +2,19 @@ package api
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -43,7 +47,7 @@ func newAPIFixture(t *testing.T) *apiFixture {
 	ghServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { requests++; http.NotFound(w, r) }))
 	t.Cleanup(ghServer.Close)
 	cfg := func() (store.Config, error) { return store.Config{Model: "m", Language: f.language}, nil }
-	h := NewServer(db, &gh.Client{BaseURL: ghServer.URL, HTTP: ghServer.Client()}, cfg)
+	h := NewServer(db, &gh.Client{BaseURL: ghServer.URL, HTTP: ghServer.Client()}, cfg, nil)
 	state := t.TempDir()
 	ctx, cancel := context.WithCancel(context.Background())
 	addr, stop, err := ListenIn(ctx, h, "", state)
@@ -71,7 +75,7 @@ func (f *apiFixture) request(t *testing.T, method, path, token, host, body strin
 	if token != "" {
 		req.Header.Set("Authorization", token)
 	}
-	h := NewServer(f.db, &gh.Client{}, func() (store.Config, error) { return store.Config{Model: "m", Language: f.language}, nil })
+	h := NewServer(f.db, &gh.Client{}, func() (store.Config, error) { return store.Config{Model: "m", Language: f.language}, nil }, nil)
 	h.token = f.token
 	h.addr = f.addr
 	w := httptest.NewRecorder()
@@ -102,15 +106,140 @@ func TestAuthAndHost(t *testing.T) {
 	}
 }
 
+func TestRefreshEndpointsReportClosedDatabase(t *testing.T) {
+	f := newAPIFixture(t)
+	if err := f.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/api/status", "/api/jobs", "/api/pulls"} {
+		w := f.request(t, http.MethodGet, path, "Bearer "+f.token, f.addr, "")
+		if w.Code != http.StatusInternalServerError {
+			t.Errorf("GET %s: got %d, want 500", path, w.Code)
+		}
+	}
+}
+
+func TestDiscoveryTreatsMissingInvalidOrRefusedConnectionAsNotRunning(t *testing.T) {
+	state := t.TempDir()
+	path := filepath.Join(state, "serve.json")
+	writeInfo := func(addr string) {
+		t.Helper()
+		data, err := json.Marshal(serveInfo{Addr: addr, Token: "test-token"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := DiscoverIn(state); !errors.Is(err, ErrNotRunning) {
+		t.Fatalf("missing discovery file: %v", err)
+	}
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeInfo(l.Addr().String())
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DiscoverIn(state); !errors.Is(err, ErrNotRunning) {
+		t.Fatalf("refused discovery connection: %v", err)
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	writeInfo(strings.TrimPrefix(server.URL, "http://"))
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if _, err := discoverIn(ctx, state); !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrNotRunning) {
+		t.Fatalf("live listener with stalled status: %v", err)
+	}
+	if err := os.WriteFile(path, []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DiscoverIn(state); !errors.Is(err, ErrNotRunning) {
+		t.Fatalf("invalid discovery file: %v", err)
+	}
+}
+
+func TestJobsReadTimeoutAndRecovery(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.WriteHeader(http.StatusOK)
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"jobs": []store.Job{{ID: 7}}})
+	}))
+	defer server.Close()
+
+	client := &Client{base: server.URL, http: server.Client()}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*readTimeout)
+	defer cancel()
+	if _, err := client.Jobs(ctx); !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+		t.Fatalf("hung response: got %v, want deadline exceeded", err)
+	}
+	jobs, err := client.Jobs(context.Background())
+	if err != nil || len(jobs) != 1 || jobs[0].ID != 7 {
+		t.Fatalf("next read did not recover: jobs=%+v err=%v", jobs, err)
+	}
+}
+
 func TestEnqueueAndClientError(t *testing.T) {
 	f := newAPIFixture(t)
-	w := f.request(t, "POST", "/api/jobs", "Bearer "+f.token, f.addr, `{"pr":"o/r#7","model":"m2","timeout":"10m"}`)
+	invalidModel := f.request(t, "POST", "/api/jobs", "Bearer "+f.token, f.addr, `{"pr":"o/r#7","model":"provider/"}`)
+	if invalidModel.Code != http.StatusBadRequest {
+		t.Fatalf("enqueue with invalid model: %d %s", invalidModel.Code, invalidModel.Body.String())
+	}
+	unknownProvider := f.request(t, "POST", "/api/jobs", "Bearer "+f.token, f.addr, `{"pr":"o/r#7","model":"typo/model"}`)
+	if unknownProvider.Code != http.StatusBadRequest {
+		t.Fatalf("enqueue with unknown provider: %d %s", unknownProvider.Code, unknownProvider.Body.String())
+	}
+	w := f.request(t, "POST", "/api/jobs", "Bearer "+f.token, f.addr, `{"pr":"o/r#7","model":"m2","effort":"high","plan":"groups","timeout":"10m","full":true}`)
 	if w.Code != 200 {
 		t.Fatalf("enqueue %d %s", w.Code, w.Body.String())
 	}
-	jobs, _ := f.db.ListJobs(0)
-	if len(jobs) != 1 || jobs[0].Kind != store.JobKindQueued || !strings.Contains(jobs[0].Request, "m2") && strings.Contains(jobs[0].Request, "10m") {
-		t.Fatalf("jobs %#v", jobs)
+	var response struct {
+		JobID int64 `json:"job_id"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode enqueue response: %v", err)
+	}
+	jobs, err := f.db.ListJobs(0)
+	if err != nil {
+		t.Fatalf("list jobs: %v", err)
+	}
+	if len(jobs) != 1 {
+		t.Fatalf("got %d jobs, want 1", len(jobs))
+	}
+	job := jobs[0]
+	if response.JobID <= 0 || response.JobID != job.ID {
+		t.Fatalf("response job ID %d, want stored job ID %d", response.JobID, job.ID)
+	}
+	if job.Kind != store.JobKindQueued || job.Repo != "o/r" || job.Number != 7 {
+		t.Fatalf("got %s job for %s#%d, want queued job for o/r#7", job.Kind, job.Repo, job.Number)
+	}
+	type queuedRequest struct {
+		Model   string `json:"model"`
+		Effort  string `json:"effort"`
+		Plan    string `json:"plan"`
+		Timeout string `json:"timeout"`
+		Full    bool   `json:"full"`
+	}
+	var got queuedRequest
+	if err := json.Unmarshal([]byte(job.Request), &got); err != nil {
+		t.Fatalf("decode queued request: %v", err)
+	}
+	want := queuedRequest{Model: "m2", Effort: "high", Plan: "groups", Timeout: "10m", Full: true}
+	if got != want {
+		t.Fatalf("queued request = %+v, want %+v", got, want)
 	}
 	w = f.request(t, "POST", "/api/jobs", "Bearer "+f.token, f.addr, `{"pr":"bad"}`)
 	if w.Code != 400 {
@@ -120,7 +249,7 @@ func TestEnqueueAndClientError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := client.EnqueueJob(context.Background(), "bad", "", "", "", "", false); err == nil {
+	if _, err := client.EnqueueJob(context.Background(), "bad", "", "", "", "", "", false); err == nil {
 		t.Fatal("client accepted invalid")
 	} else {
 		var apiErr *Error
@@ -167,6 +296,51 @@ func ExampleError_Error() {
 	// Output: busy
 }
 
+func TestStatusTracksSchemaChangesAfterStartup(t *testing.T) {
+	f := newAPIFixture(t)
+	client, err := DiscoverIn(f.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkStatus := func(want int) {
+		t.Helper()
+		status, err := client.Status(context.Background())
+		if err != nil || status.SchemaVersion != want {
+			t.Fatalf("status schema = %d, %v; want %d", status.SchemaVersion, err, want)
+		}
+	}
+	checkStatus(store.SchemaVersion)
+
+	cache, err := store.CacheDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.ToSlash(filepath.Join(cache, "state", "margo.db"))
+	u := url.URL{Scheme: "file", Path: "/" + strings.TrimPrefix(path, "/"), RawQuery: "mode=rw"}
+	external, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer external.Close()
+	newVersion := store.SchemaVersion + 1
+	if _, err := external.Exec(`UPDATE schema_version SET version = ?`, newVersion); err != nil {
+		t.Fatal(err)
+	}
+	checkStatus(newVersion)
+}
+
+func TestStatusWithoutHealthProviderOmitsHealth(t *testing.T) {
+	f := newAPIFixture(t)
+	response := f.request(t, http.MethodGet, "/api/status", "Bearer "+f.token, f.addr, "")
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(response.Body.Bytes(), &fields); err != nil {
+		t.Fatal(err)
+	}
+	if response.Code != http.StatusOK || fields["health"] != nil {
+		t.Fatalf("legacy status: code=%d, body=%s", response.Code, response.Body.String())
+	}
+}
+
 func TestStatusLanguageAndDraftDropPreview(t *testing.T) {
 	f := newAPIFixture(t)
 	f.language = "en"
@@ -180,6 +354,9 @@ func TestStatusLanguageAndDraftDropPreview(t *testing.T) {
 	}
 	if status.Language != "en" || status.SchemaVersion != store.SchemaVersion {
 		t.Fatalf("status %#v", status)
+	}
+	if status.Version != buildVersion {
+		t.Fatalf("status build version = %q, want %q", status.Version, buildVersion)
 	}
 	d := store.Draft{ID: "draft-drop", Owner: "o", Repo: "r", Number: 7, HeadSHA: "h", Model: "m", Language: "en", Findings: []finding.Finding{{ID: "keep", Kind: finding.KindBug, Title: "keep", Path: "a.go", StartLine: 1, EndLine: 1, Inline: true}, {ID: "drop", Kind: finding.KindBug, Title: "drop", Path: "a.go", StartLine: 2, EndLine: 2, Inline: true}}}
 	if err := f.db.SaveDraft(&d); err != nil {
@@ -226,6 +403,39 @@ func TestStatusLanguageAndDraftDropPreview(t *testing.T) {
 	}
 }
 
+func TestDraftsCacheIsolatesPostedRechecks(t *testing.T) {
+	f := newAPIFixture(t)
+	draft := store.Draft{ID: "posted-recheck", Owner: "o", Repo: "r", Number: 7}
+	if err := f.db.SaveDraft(&draft); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.MarkDraftPosted(draft.ID, store.PostRecord{
+		Rechecks:          []finding.Recheck{{ID: "old", Status: finding.RecheckOpen, Note: "still open"}},
+		RecheckCommentIDs: map[string]int64{"old": 42},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	client, err := DiscoverIn(f.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		drafts, err := client.Drafts(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(drafts) != 1 || drafts[0].Posted == nil || client.draftsETag == "" {
+			t.Fatalf("unexpected cache state: drafts=%#v etag=%q", drafts, client.draftsETag)
+		}
+		posted := drafts[0].Posted
+		if len(posted.Rechecks) != 1 || posted.Rechecks[0].Note != "still open" || posted.RecheckCommentIDs["old"] != 42 {
+			t.Fatalf("posted snapshot changed through a previous result: %#v", posted)
+		}
+		posted.Rechecks[0].Note = "edited"
+		posted.RecheckCommentIDs["old"] = 99
+	}
+}
+
 func TestPostedDraftPreviewUsesPublishedDrops(t *testing.T) {
 	f := newAPIFixture(t)
 	draft := store.Draft{ID: "posted-drop", Owner: "o", Repo: "r", Number: 7, HeadSHA: "h", Language: "en", Findings: []finding.Finding{
@@ -257,9 +467,136 @@ func TestPostedDraftPreviewUsesPublishedDrops(t *testing.T) {
 	}
 }
 
+func TestGitHubIdentityUsesServiceCredentials(t *testing.T) {
+	github := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/user" || r.Header.Get("Authorization") != "Bearer service-token" {
+			t.Error("expected GitHub identity read using the service token")
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"login": "service-account"})
+	}))
+	defer github.Close()
+
+	h := NewServer(nil, &gh.Client{BaseURL: github.URL, HTTP: github.Client(), Token: "service-token"}, nil, nil)
+	h.token = "local-api-token"
+	server := httptest.NewServer(h)
+	defer server.Close()
+	h.addr = server.Listener.Addr().String()
+	c := &Client{base: server.URL, http: server.Client(), token: h.token}
+	login, err := c.GitHubIdentity(context.Background())
+	if err != nil || login != "service-account" {
+		t.Fatalf("identity with default service credentials = %q, %v", login, err)
+	}
+}
+
+func TestSaveConfigDoesNotCallLegacyWriteEndpoint(t *testing.T) {
+	legacy := http.NewServeMux()
+	legacy.HandleFunc("GET /api/config", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"config": store.Config{Model: "existing-model"}})
+	})
+	legacy.HandleFunc("PUT /api/config", func(w http.ResponseWriter, r *http.Request) {
+		t.Error("revisioned save reached the legacy write handler")
+		writeJSON(w, http.StatusOK, map[string]any{"config": store.Config{}})
+	})
+	server := httptest.NewServer(legacy)
+	defer server.Close()
+	client := &Client{base: server.URL, http: server.Client()}
+
+	ctx := context.Background()
+	snap, err := client.Config(ctx)
+	if err != nil || snap.Config.Model != "existing-model" || snap.Revision != "" {
+		t.Fatalf("read from legacy daemon: %#v, %v", snap, err)
+	}
+	snap.Config.Model = "edited-model"
+	var httpErr *Error
+	if _, err := client.SaveConfig(ctx, snap.Config, snap.Revision); !errors.As(err, &httpErr) || httpErr.Status != http.StatusNotFound {
+		t.Fatalf("save to legacy daemon: got %v, want 404", err)
+	}
+}
+
+func TestConcurrentConfigUpdatesRejectStaleRevision(t *testing.T) {
+	t.Cleanup(store.SetConfigDirForTest(t.TempDir()))
+	f := newAPIFixture(t)
+	client, err := DiscoverIn(f.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	snap, err := client.Config(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := make(chan struct{})
+	results := make(chan error, 2)
+	for _, model := range []string{"first", "second"} {
+		go func() {
+			<-start
+			cfg := snap.Config
+			cfg.Model = model
+			_, err := client.SaveConfig(ctx, cfg, snap.Revision)
+			results <- err
+		}()
+	}
+	close(start)
+	successes := 0
+	for range 2 {
+		err := <-results
+		if err == nil {
+			successes++
+			continue
+		}
+		var conflict *Error
+		if !errors.As(err, &conflict) || conflict.Status != http.StatusConflict {
+			t.Errorf("concurrent save: got %v, want 409", err)
+		}
+	}
+	if successes != 1 {
+		t.Fatalf("%d config saves succeeded, want 1", successes)
+	}
+}
+
+func TestConfigConnectionRefusedReportsServiceUnavailable(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "config load failed", http.StatusInternalServerError)
+	}))
+	t.Cleanup(server.Close)
+	client := &Client{base: server.URL, http: server.Client()}
+	if _, err := client.Config(context.Background()); err == nil || errors.Is(err, ErrNotRunning) {
+		t.Fatalf("config read error was misclassified: %v", err)
+	}
+	server.Close()
+	if _, err := client.Config(context.Background()); !errors.Is(err, ErrNotRunning) {
+		t.Fatalf("refused config connection was not classified: %v", err)
+	}
+}
+
+func TestConfigLoadErrorIncludesPath(t *testing.T) {
+	dir := t.TempDir()
+	t.Cleanup(store.SetConfigDirForTest(dir))
+	path := filepath.Join(dir, "config.json")
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f := newAPIFixture(t)
+	client, err := DiscoverIn(f.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	snap, err := client.Config(context.Background())
+	var apiErr *Error
+	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusInternalServerError || snap.Path != path {
+		t.Fatalf("config load: path=%q err=%v, want %q and HTTP 500", snap.Path, err, path)
+	}
+}
+
 func TestConfigAndMetricsEndpoints(t *testing.T) {
 	cleanupCfg := store.SetConfigDirForTest(t.TempDir())
 	t.Cleanup(cleanupCfg)
+	initial := store.DefaultConfig()
+	initial.Model = "m"
+	if err := store.SaveConfig(initial); err != nil {
+		t.Fatal(err)
+	}
 	f := newAPIFixture(t)
 	client, err := DiscoverIn(f.state)
 	if err != nil {
@@ -279,12 +616,27 @@ func TestConfigAndMetricsEndpoints(t *testing.T) {
 	next.Watch.AutoPost = true
 	next.Watch.Limits.PerHour = 8
 	next.Watch.Limits.PerDay = 50
+	next.GitHub.User = "new-account"
 	next.Repos = []store.RepoConfig{
 		{Name: " o/r ", Path: " /tmp/r ", Watch: true},
 		{Name: "acme/widget", Path: "", Watch: false, Model: "claude-opus"},
 	}
-	if _, err := client.SaveConfig(context.Background(), next); err != nil {
+	saved, err := client.SaveConfig(context.Background(), next, snap.Revision)
+	if err != nil {
 		t.Fatalf("save config %v", err)
+	}
+	if snap.Revision == "" || saved.Revision == snap.Revision || !saved.RestartRequired || saved.ActiveGitHubUser != "" {
+		t.Fatalf("unexpected config metadata: before=%#v after=%#v", snap, saved)
+	}
+	if got, err := client.Config(context.Background()); err != nil || got.Revision != saved.Revision || !got.RestartRequired || got.Config.GitHub.User != "new-account" {
+		t.Fatalf("get changed config %#v %v", got, err)
+	}
+	var conflict *Error
+	if _, err := client.SaveConfig(context.Background(), initial, snap.Revision); !errors.As(err, &conflict) || conflict.Status != http.StatusConflict {
+		t.Fatalf("save with stale revision: got %v, want 409", err)
+	}
+	if _, err := client.SaveConfig(context.Background(), initial, ""); !errors.As(err, &conflict) || conflict.Status != http.StatusConflict {
+		t.Fatalf("save without revision: got %v, want 409", err)
 	}
 	loaded, err := store.LoadConfig()
 	if err != nil || loaded.Model != "claude-sonnet" || loaded.Plan != "groups" || loaded.Language != "ja" || !loaded.Watch.AutoPost || loaded.Watch.Limits.PerHour != 8 || len(loaded.Repos) != 2 || loaded.Repos[0].Path != "/tmp/r" || loaded.Repos[0].Name != "o/r" || loaded.Repos[1].Model != "claude-opus" {
@@ -293,17 +645,17 @@ func TestConfigAndMetricsEndpoints(t *testing.T) {
 
 	bad := next
 	bad.Language = "fr"
-	if _, err := client.SaveConfig(context.Background(), bad); err == nil {
+	if _, err := client.SaveConfig(context.Background(), bad, saved.Revision); err == nil {
 		t.Fatal("expected validation error for bad language")
 	}
 	badPlan := next
 	badPlan.Plan = "fixed"
-	if _, err := client.SaveConfig(context.Background(), badPlan); err == nil {
+	if _, err := client.SaveConfig(context.Background(), badPlan, saved.Revision); err == nil {
 		t.Fatal("expected validation error for fixed plan")
 	}
 	badRepo := next
 	badRepo.Repos = []store.RepoConfig{{Name: "o/r", Path: "", Watch: true}}
-	if _, err := client.SaveConfig(context.Background(), badRepo); err == nil {
+	if _, err := client.SaveConfig(context.Background(), badRepo, saved.Revision); err == nil {
 		t.Fatal("expected validation error for watched repo without path")
 	}
 
@@ -335,6 +687,31 @@ func TestConfigAndMetricsEndpoints(t *testing.T) {
 	}
 	if metrics.TotalJobs != 2 || metrics.DoneJobs != 1 || metrics.QueuedJobs != 1 || metrics.Usage.CacheRead != 3000 || metrics.Usage.Output != 400 || len(metrics.ByModel) != 1 || len(metrics.ByRepo) != 1 {
 		t.Fatalf("metrics %#v", metrics)
+	}
+}
+
+func TestJobsCacheIsolatesPublishWarnings(t *testing.T) {
+	f := newAPIFixture(t)
+	id, err := f.db.EnqueueJob(store.JobKindWatch, "o/r", 1, "sha1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const warning = "Check GitHub before retrying"
+	if err := f.db.FinishJobWithPublish(id, store.JobPublication{
+		PublishStatus: store.JobPublishFailed, PublishWarnings: []string{warning},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	client, err := DiscoverIn(f.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		jobs, err := client.Jobs(context.Background())
+		if err != nil || len(jobs) != 1 || len(jobs[0].PublishWarnings) != 1 || jobs[0].PublishWarnings[0] != warning {
+			t.Fatalf("jobs call %d: %#v (err=%v)", i+1, jobs, err)
+		}
+		jobs[0].PublishWarnings[0] = "mutated locally"
 	}
 }
 

@@ -19,6 +19,7 @@ import (
 )
 
 type postTestServer struct {
+	locked             bool
 	server             *httptest.Server
 	mu                 sync.Mutex
 	gets               int
@@ -51,12 +52,16 @@ func newPostTestServer(t *testing.T, headSHA, state string) *postTestServer {
 			ts.gets++
 			ts.mu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
+			ts.mu.Lock()
+			locked := ts.locked
+			ts.mu.Unlock()
 			payload := map[string]any{
 				"number":   7,
 				"title":    "title",
 				"body":     "body",
 				"state":    state,
 				"draft":    false,
+				"locked":   locked,
 				"html_url": "https://example.test/o/r/pull/7",
 				"user":     map[string]any{"login": "alice"},
 				"head":     map[string]any{"sha": headSHA},
@@ -179,6 +184,12 @@ func writeLabelNames(w http.ResponseWriter, names []string) {
 	}
 	data, _ := json.Marshal(items)
 	_, _ = w.Write(data)
+}
+
+func (ts *postTestServer) setLocked(locked bool) {
+	ts.mu.Lock()
+	ts.locked = locked
+	ts.mu.Unlock()
 }
 
 func (ts *postTestServer) counts() (gets, posts int) {
@@ -407,6 +418,55 @@ func TestPostWritesPRFindingsAndRepliesResolved(t *testing.T) {
 	}
 }
 
+func TestPostRebuttedFindingRecordsExplainedApproval(t *testing.T) {
+	head := strings.Repeat("a", 40)
+	ts := newPostTestServer(t, head, "open")
+	db := openPostTestDB(t)
+	f := postTestFinding()
+	if err := db.UpsertPRFindings([]store.PRFinding{{Repo: "o/r", Number: 7, Finding: f, Status: store.PRFindingOpen, CommentID: 42}}); err != nil {
+		t.Fatal(err)
+	}
+	note := "The caller already checks the precondition at caller.go:12."
+	d := store.Draft{
+		Owner: "o", Repo: "r", Number: 7, HeadSHA: head, Language: "en",
+		Rechecks: []finding.Recheck{{ID: f.ID, Status: finding.RecheckRebutted, Severity: f.Severity, Title: f.Title, Path: f.Path, Note: note}},
+	}
+	if err := db.SaveDraft(&d); err != nil {
+		t.Fatal(err)
+	}
+	result, err := Post(context.Background(), postDeps(db, ts), d.ID, nil, confirmYes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Warnings) != 0 {
+		t.Fatalf("warnings %v", result.Warnings)
+	}
+	var payload struct{ Body string }
+	if err := json.Unmarshal(ts.requestPayload(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"Review: approved", "## Verified rebuttals", f.Title, note} {
+		if !strings.Contains(payload.Body, want) {
+			t.Errorf("review body missing %q:\n%s", want, payload.Body)
+		}
+	}
+	rows, err := db.PRFindings("o/r", 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0].Status != store.PRFindingRebutted || rows[0].LastCheckedHead != head {
+		t.Fatalf("unexpected finding rows: %#v", rows)
+	}
+	d.Rechecks = nil
+	preview, err := PreviewDraft(db, d, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(preview, "Review: approved") {
+		t.Fatalf("rebutted finding still blocks later drafts:\n%s", preview)
+	}
+}
+
 func TestPostReadBackFailureDoesNotReuseOldCommentID(t *testing.T) {
 	head := strings.Repeat("a", 40)
 	ts := newPostTestServer(t, head, "open")
@@ -611,7 +671,14 @@ func TestPostSameHeadReviewUsesUnresolvedFindingsForVerdict(t *testing.T) {
 			}
 			ts.mu.Lock()
 			labels := slices.Clone(ts.issueLabels)
+			replyPosts := ts.replyPosts
 			ts.mu.Unlock()
+			if tc.verdict != "approved" {
+				want := "bug title (`x.go:10`) · [Original comment](https://example.test/o/r/pull/7#discussion_r501)"
+				if !strings.Contains(preview, want) || !strings.Contains(payload.Body, want) || replyPosts != 0 {
+					t.Fatalf("want %q in preview and posted body without thread replies; got %d replies\npreview:\n%s\nbody:\n%s", want, replyPosts, preview, payload.Body)
+				}
+			}
 			slices.Sort(labels)
 			if want := []string{"review/" + tc.verdict, "reviewed-by/other"}; !slices.Equal(labels, want) {
 				t.Fatalf("labels %v, want %v", labels, want)
@@ -643,6 +710,10 @@ func TestPostedReviewKeepsVerdictAfterPriorFindingIsResolved(t *testing.T) {
 	if !strings.Contains(payload.Body, want) {
 		t.Fatalf("published body missing %q:\n%s", want, payload.Body)
 	}
+	wantBlocker := "- 🟠 **Open:** bug title (`x.go:10`) · [Original comment](https://example.test/o/r/pull/7#discussion_r501)"
+	if !strings.Contains(payload.Body, wantBlocker) {
+		t.Fatalf("published body missing %q:\n%s", wantBlocker, payload.Body)
+	}
 	resolution := store.Draft{
 		Owner: first.Owner, Repo: first.Repo, Number: first.Number, HeadSHA: first.HeadSHA,
 		Rechecks: []finding.Recheck{{ID: "f1", Status: finding.RecheckResolved, Severity: finding.SeverityHigh}},
@@ -663,6 +734,9 @@ func TestPostedReviewKeepsVerdictAfterPriorFindingIsResolved(t *testing.T) {
 	}
 	if !strings.Contains(preview, want) {
 		t.Fatalf("posted preview missing original verdict %q:\n%s", want, preview)
+	}
+	if !strings.Contains(preview, payload.Body) {
+		t.Fatalf("posted preview missing original body:\n%s\npreview:\n%s", payload.Body, preview)
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/klarkxy/margo/internal/store"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -112,6 +113,7 @@ func TestReadFileDoesNotLeakOutsideRepository(t *testing.T) {
 }
 
 func TestGitToolsUseRelativePaths(t *testing.T) {
+	store.IsolateUserDirsForTest(t)
 	dir := initRepo(t)
 	writeFile(t, dir, "a.txt", "alpha\nbeta\n")
 	gitRun(t, dir, "add", "a.txt")
@@ -178,7 +180,7 @@ func TestDependencyFindAndGrep(t *testing.T) {
 	write("node_modules/pkg/index.js", "alpha\nbeta needle\n")
 	write("node_modules/pkg/other.txt", "needle\n")
 	env := Env{RepoDir: root, MainDir: root, Worktree: true}
-	found, err := env.findDependencyFiles("node_modules/**/*.js")
+	found, err := env.findDependencyFiles(t.Context(), "node_modules/**/*.js")
 	if err != nil || !strings.Contains(found, "node_modules/pkg/index.js") || strings.Contains(found, "other.txt") {
 		t.Fatalf("find %q %v", found, err)
 	}
@@ -186,7 +188,7 @@ func TestDependencyFindAndGrep(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	matches, err := env.grepDependencyFiles(o, nil)
+	matches, err := env.grepDependencyFiles(t.Context(), o, nil)
 	if err != nil || !strings.Contains(matches, "node_modules/pkg/index.js:2:beta needle") {
 		t.Fatalf("grep %q %v", matches, err)
 	}
@@ -197,7 +199,7 @@ func TestDependencyFindAndGrep(t *testing.T) {
 	link := filepath.Join(root, "node_modules", "outside-link")
 	if err := os.Symlink(outside, link); err == nil {
 		write("node_modules/pkg/keep.js", "")
-		found, _ := env.findDependencyFiles("node_modules/**")
+		found, _ := env.findDependencyFiles(t.Context(), "node_modules/**")
 		if strings.Contains(found, "outside-link") {
 			t.Fatalf("outside symlink was followed: %q", found)
 		}
@@ -219,7 +221,7 @@ func TestDependencySymlinkFollowed(t *testing.T) {
 		t.Skipf("cannot create symlink: %v", err)
 	}
 	env := Env{RepoDir: root, MainDir: root, Worktree: true}
-	found, err := env.findDependencyFiles("node_modules/symlink-pkg/**/*.d.ts")
+	found, err := env.findDependencyFiles(t.Context(), "node_modules/symlink-pkg/**/*.d.ts")
 	if err != nil || !strings.Contains(found, "node_modules/symlink-pkg/index.d.ts") {
 		t.Fatalf("symlink find %q %v", found, err)
 	}
@@ -264,7 +266,7 @@ func TestDependencyJunctionFollowed(t *testing.T) {
 		if err != nil {
 			t.Skipf("cannot create junction: %v: %s", err, out)
 		}
-		found, err := env.findDependencyFiles("node_modules/junction-pkg/**/*.d.ts")
+		found, err := env.findDependencyFiles(t.Context(), "node_modules/junction-pkg/**/*.d.ts")
 		if err != nil || !strings.Contains(found, "node_modules/junction-pkg/index.d.ts") {
 			t.Fatalf("junction find %q %v", found, err)
 		}
@@ -275,32 +277,49 @@ func TestDependencyJunctionFollowed(t *testing.T) {
 	}
 }
 
-func TestNestedDependencyGlobAndMainFallback(t *testing.T) {
-	main := t.TempDir()
-	repo := t.TempDir()
-	write := func(root, p, text string) {
-		full := filepath.Join(root, filepath.FromSlash(p))
-		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-			t.Fatal(err)
+func TestNestedDependencyGlobAndCommittedFallback(t *testing.T) {
+	main := initRepo(t)
+	const pkg = "packages/app/node_modules/pkg/"
+	writeFile(t, main, pkg+"index.js", "needle\n")
+	writeFile(t, main, pkg+"index.d.ts", "export {}\n")
+	writeFile(t, main, pkg+".env.js", "needle denied\n")
+	gitRun(t, main, "add", "-f", "packages")
+	blob := strings.TrimSpace(gitRun(t, main, "rev-parse", ":"+pkg+"index.js"))
+	gitRun(t, main, "update-index", "--add", "--cacheinfo", "120000,"+blob+","+pkg+"link.js")
+	gitRun(t, main, "commit", "-m", "base")
+	base := strings.TrimSpace(gitRun(t, main, "rev-parse", "HEAD"))
+	gitRun(t, main, "rm", "-rf", "packages")
+	gitRun(t, main, "commit", "-m", "remove dependency")
+	repo := filepath.Join(t.TempDir(), "review")
+	gitRun(t, main, "worktree", "add", "--detach", repo, "HEAD")
+	defer gitRun(t, main, "worktree", "remove", "--force", repo)
+	writeFile(t, main, pkg+"index.js", "needle live edit\n")
+	writeFile(t, main, pkg+"untracked.d.ts", "local only\n")
+	env := Env{RepoDir: repo, MainDir: main, Base: base}
+	for _, tc := range []struct{ tool, args, want string }{
+		{"find_files", `{"glob":"packages/app/node_modules/pkg/**/*.d.ts"}`, pkg + "index.d.ts"},
+		{"find_files", `{"glob":"packages/app/node_modules/**/*.js"}`, pkg + "index.js"},
+		{"grep", `{"pattern":"needle","glob":"packages/app/node_modules/**/*.js"}`, pkg + "index.js:1:needle"},
+		{"read_file", `{"path":"packages/app/node_modules/pkg/index.js"}`, "1  needle"},
+		{"file_stats", `{"path":"packages/app/node_modules/pkg/index.js"}`, "1 lines, 7 characters, 7 bytes"},
+	} {
+		out := callTool(t, env, tc.tool, tc.args)
+		if !strings.Contains(out, tc.want) || !strings.Contains(out, "[dependency fallback: committed base "+base+"]") {
+			t.Errorf("%s did not return labeled committed data: %q", tc.tool, out)
 		}
-		if err := os.WriteFile(full, []byte(text), 0o600); err != nil {
-			t.Fatal(err)
+		for _, forbidden := range []string{"live edit", "untracked.d.ts", ".env.js", "link.js", "needle denied"} {
+			if strings.Contains(out, forbidden) {
+				t.Errorf("%s returned %q: %q", tc.tool, forbidden, out)
+			}
 		}
 	}
-	write(main, "packages/app/node_modules/pkg/index.js", "needle\n")
-	write(main, "packages/app/node_modules/pkg/index.d.ts", "export {}\n")
-	env := Env{RepoDir: repo, MainDir: main, Worktree: false, OutputCap: 20000}
-	found, err := env.findDependencyFiles("packages/app/node_modules/pkg/**/*.d.ts")
-	if err != nil || !strings.Contains(found, "[read from the main working tree]") || !strings.Contains(found, "packages/app/node_modules/pkg/index.d.ts") {
-		t.Fatalf("nested fallback find %q %v", found, err)
+	for _, rel := range []string{pkg + "link.js", pkg + ".env.js", pkg + "untracked.d.ts"} {
+		if out, err := env.readFile(t.Context(), json.RawMessage(fmt.Sprintf(`{"path":%q}`, rel))); err == nil || out != "" {
+			t.Errorf("read_file accepted %s: %q, %v", rel, out, err)
+		}
 	}
-	o, _, err := parseGrepArgs(json.RawMessage(`{"pattern":"needle","glob":"packages/app/node_modules/**/*.js"}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	matches, err := env.grepDependencyFiles(o, nil)
-	if err != nil || !strings.Contains(matches, "packages/app/node_modules/pkg/index.js:1:needle") {
-		t.Fatalf("nested fallback grep %q %v", matches, err)
+	if out, err := env.blame(t.Context(), json.RawMessage(`{"path":"packages/app/node_modules/pkg/index.js"}`)); err == nil || !strings.Contains(err.Error(), "missing from the reviewed head") || out != "" {
+		t.Errorf("blame accepted a base-only dependency: %q, %v", out, err)
 	}
 	if dependencyGlob("packages/app/**/*.js") {
 		t.Fatal("wildcard before dependency segment must not be a dependency glob")
@@ -311,59 +330,67 @@ func TestNestedDependencyGlobAndMainFallback(t *testing.T) {
 }
 
 func TestModelFileToolsEnforceDependencyRootPolicy(t *testing.T) {
-	for _, mode := range []string{"worktree", "snapshot", "fallback"} {
-		t.Run(mode, func(t *testing.T) {
-			repo, main, outside := t.TempDir(), t.TempDir(), t.TempDir()
-			env := Env{RepoDir: repo, MainDir: main, Worktree: mode == "worktree"}
-			root := repo
-			if mode == "fallback" {
-				root = main
-			}
-			writeFile(t, root, "vendor/allowed/index.js", "public fixture\n")
-			writeFile(t, root, ".env-fixture/index.js", "private fixture\n")
-			writeFile(t, outside, "index.js", "external fixture\n")
-			for _, link := range []struct{ target, name string }{
-				{outside, "vendor/outside"},
-				{filepath.Join(root, ".env-fixture"), "vendor/internal"},
-				{filepath.Join(root, "vendor", "allowed"), "vendor/.env-alias"},
-			} {
-				if err := linkDir(link.target, filepath.Join(root, filepath.FromSlash(link.name))); err != nil {
-					t.Skipf("cannot create directory link: %v", err)
-				}
-			}
-			for _, denied := range []string{"vendor/outside", "vendor/internal", "vendor/.env-alias"} {
-				for _, tool := range All(env) {
-					var args string
-					switch tool.Name() {
-					case "read_file", "file_stats":
-						args = fmt.Sprintf(`{"path":%q}`, denied+"/index.js")
-					case "grep":
-						args = fmt.Sprintf(`{"glob":%q,"pattern":"fixture"}`, denied+"/**/*.js")
-					case "find_files":
-						args = fmt.Sprintf(`{"glob":%q}`, denied+"/**/*.js")
-					default:
-						continue
-					}
-					out, err := tool.Call(context.Background(), json.RawMessage(args))
-					if err == nil || out != "" {
-						t.Errorf("%s accepted %s: output %q, error %v", tool.Name(), denied, out, err)
+	linkers := map[string]func(target, link string) error{"junction": linkDir}
+	if runtime.GOOS != "windows" {
+		linkers = map[string]func(target, link string) error{"symlink": linkDir}
+	} else {
+		linkers["symlink"] = os.Symlink
+	}
+	for kind, linker := range linkers {
+		for _, mode := range []string{"worktree", "snapshot"} {
+			t.Run(kind+"/"+mode, func(t *testing.T) {
+				repo, main, outside := t.TempDir(), t.TempDir(), t.TempDir()
+				env := Env{RepoDir: repo, MainDir: main, Worktree: mode == "worktree"}
+				root := repo
+				writeFile(t, root, "vendor/allowed/index.js", "public fixture\n")
+				writeFile(t, root, ".env-fixture/index.js", "private fixture\n")
+				writeFile(t, outside, "index.js", "external fixture\n")
+				for _, link := range []struct{ target, name string }{
+					{outside, "vendor/outside"},
+					{filepath.Join(root, ".env-fixture"), "vendor/internal"},
+					{filepath.Join(root, "vendor", "allowed"), "vendor/.env-alias"},
+				} {
+					if err := linker(link.target, filepath.Join(root, filepath.FromSlash(link.name))); err != nil {
+						if kind == "symlink" {
+							t.Skipf("cannot create symlink: %v", err)
+						}
+						t.Skipf("cannot create directory link: %v", err)
 					}
 				}
-			}
-			for _, tc := range []struct{ tool, args, want string }{
-				{"find_files", `{"glob":"vendor/**/*.js"}`, "vendor/allowed/index.js"},
-				{"grep", `{"glob":"vendor/**/*.js","pattern":"fixture"}`, "vendor/allowed/index.js:1:public fixture"},
-				{"read_file", `{"path":"vendor/allowed/index.js"}`, "public fixture"},
-			} {
-				out := callTool(t, env, tc.tool, tc.args)
-				if !strings.Contains(out, tc.want) || strings.Contains(out, "private fixture") || strings.Contains(out, "external fixture") || strings.Contains(out, "vendor/internal") || strings.Contains(out, "vendor/outside") || strings.Contains(out, "vendor/.env-alias") {
-					t.Errorf("%s returned unexpected output: %q", tc.tool, out)
+				for _, denied := range []string{"vendor/outside", "vendor/internal", "vendor/.env-alias"} {
+					for _, tool := range All(env) {
+						var args string
+						switch tool.Name() {
+						case "read_file", "file_stats":
+							args = fmt.Sprintf(`{"path":%q}`, denied+"/index.js")
+						case "grep":
+							args = fmt.Sprintf(`{"glob":%q,"pattern":"fixture"}`, denied+"/**/*.js")
+						case "find_files":
+							args = fmt.Sprintf(`{"glob":%q}`, denied+"/**/*.js")
+						default:
+							continue
+						}
+						out, err := tool.Call(context.Background(), json.RawMessage(args))
+						if err == nil || out != "" {
+							t.Errorf("%s accepted %s: output %q, error %v", tool.Name(), denied, out, err)
+						}
+					}
 				}
-				if strings.Contains(out, "[read from the main working tree]") != (mode == "fallback") {
-					t.Errorf("%s did not identify the selected root: %q", tc.tool, out)
+				for _, tc := range []struct{ tool, args, want string }{
+					{"find_files", `{"glob":"vendor/**/*.js"}`, "vendor/allowed/index.js"},
+					{"grep", `{"glob":"vendor/**/*.js","pattern":"fixture"}`, "vendor/allowed/index.js:1:public fixture"},
+					{"read_file", `{"path":"vendor/allowed/index.js"}`, "public fixture"},
+				} {
+					out := callTool(t, env, tc.tool, tc.args)
+					if !strings.Contains(out, tc.want) || strings.Contains(out, "private fixture") || strings.Contains(out, "external fixture") || strings.Contains(out, "vendor/internal") || strings.Contains(out, "vendor/outside") || strings.Contains(out, "vendor/.env-alias") {
+						t.Errorf("%s returned unexpected output: %q", tc.tool, out)
+					}
+					if strings.Contains(out, "[dependency fallback:") {
+						t.Errorf("%s did not identify the selected root: %q", tc.tool, out)
+					}
 				}
-			}
-		})
+			})
+		}
 	}
 }
 
@@ -470,6 +497,45 @@ func TestGrepIgnoreCase(t *testing.T) {
 	}
 	if strings.Contains(out, "a.txt:2:beta needle") {
 		t.Fatalf("case-sensitive search matched %q", out)
+	}
+}
+
+func TestToolsDenyReviewSensitivePaths(t *testing.T) {
+	dir := initRepo(t)
+	writeFile(t, dir, "settings.txt", "needle private fixture\n")
+	writeFile(t, dir, "vendor/settings.txt", "needle private dependency\n")
+	writeFile(t, dir, "normal.txt", "needle public fixture\n")
+	writeFile(t, dir, "vendor/normal.txt", "needle public dependency\n")
+	gitRun(t, dir, "add", ".")
+	gitRun(t, dir, "commit", "-m", "fixture")
+	env := Env{RepoDir: dir, Base: "HEAD", Worktree: true, SensitivePaths: []string{"settings.txt", "vendor/settings.txt"}}
+	tools := All(env)
+	for _, tool := range tools {
+		switch tool.Name() {
+		case "read_file", "read_base_file", "file_stats", "blame", "git_log":
+			out, err := tool.Call(t.Context(), json.RawMessage(`{"path":"settings.txt"}`))
+			if err == nil || !strings.Contains(err.Error(), "denied") || out != "" {
+				t.Errorf("%s admitted a sensitive review path: %q, %v", tool.Name(), out, err)
+			}
+		}
+	}
+	if err := os.Symlink("settings.txt", filepath.Join(dir, "alias.txt")); err == nil {
+		out, err := tools[0].Call(t.Context(), json.RawMessage(`{"path":"alias.txt"}`))
+		if err == nil || !strings.Contains(err.Error(), "denied") || out != "" {
+			t.Errorf("read_file admitted a link to a sensitive review path: %q, %v", out, err)
+		}
+	}
+	for _, glob := range []string{"**/*.txt", "vendor/**/*.txt"} {
+		for _, mode := range []string{"content", "count", "files"} {
+			out := callTool(t, env, "grep", fmt.Sprintf(`{"pattern":"needle","mode":%q,"glob":%q}`, mode, glob))
+			if !strings.Contains(out, "normal.txt") || strings.Contains(out, "settings.txt") || strings.Contains(out, "private") {
+				t.Errorf("grep %s %s returned %q", mode, glob, out)
+			}
+		}
+		out := callTool(t, env, "find_files", fmt.Sprintf(`{"glob":%q}`, glob))
+		if !strings.Contains(out, "normal.txt") || strings.Contains(out, "settings.txt") {
+			t.Errorf("find_files %s returned %q", glob, out)
+		}
 	}
 }
 
@@ -762,15 +828,19 @@ func TestDependencyGrepSupportsEveryParameter(t *testing.T) {
 	}
 }
 
-// linkDir creates a link to a directory. Windows needs a junction for a link
-// that no privilege is needed for.
+// linkDir creates a link to a directory, as a junction on Windows where a
+// junction needs no privilege and as a symlink elsewhere.
 func linkDir(target, link string) error {
-	if err := os.Symlink(target, link); err == nil {
-		return nil
+	if runtime.GOOS == "windows" {
+		return linkJunction(target, link)
 	}
-	if runtime.GOOS != "windows" {
-		return fmt.Errorf("cannot create a symlink")
+	if err := os.Symlink(target, link); err != nil {
+		return fmt.Errorf("cannot create a symlink: %w", err)
 	}
+	return nil
+}
+
+func linkJunction(target, link string) error {
 	out, err := exec.Command("cmd", "/c", "mklink", "/J", link, target).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("%v: %s", err, out)

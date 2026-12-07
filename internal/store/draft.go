@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
 )
 
@@ -29,16 +30,18 @@ var (
 )
 
 type DraftExcluded struct {
-	Path   string `json:"path"`
-	Reason string `json:"reason"`
+	Path   string               `json:"path"`
+	Reason diff.ExclusionReason `json:"reason"`
 }
 
 type PostRecord struct {
-	ReviewID int64     `json:"review_id"`
-	HTMLURL  string    `json:"html_url"`
-	PostedAt time.Time `json:"posted_at"`
-	Dropped  []string  `json:"dropped,omitempty"`
-	Verdict  string    `json:"verdict,omitempty"`
+	ReviewID          int64             `json:"review_id"`
+	HTMLURL           string            `json:"html_url"`
+	PostedAt          time.Time         `json:"posted_at"`
+	Dropped           []string          `json:"dropped,omitempty"`
+	Verdict           string            `json:"verdict,omitempty"`
+	Rechecks          []finding.Recheck `json:"rechecks,omitempty"`
+	RecheckCommentIDs map[string]int64  `json:"recheck_comment_ids,omitempty"`
 }
 
 type Draft struct {
@@ -53,6 +56,7 @@ type Draft struct {
 	Model                string            `json:"model"`
 	Effort               string            `json:"effort"`
 	Plan                 string            `json:"plan"`
+	Intensity            string            `json:"intensity,omitempty"`
 	Language             string            `json:"language"`
 	Status               string            `json:"status"`
 	CreatedAt            time.Time         `json:"created_at"`

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"sort"
 	"strconv"
 	"strings"
@@ -30,10 +32,11 @@ const (
 type Client interface {
 	Status(ctx context.Context) (api.Status, error)
 	Jobs(ctx context.Context) ([]store.Job, error)
+	Job(ctx context.Context, id int64) (store.Job, error)
 	Pulls(ctx context.Context) ([]store.Pull, error)
 	Drafts(ctx context.Context) ([]store.Draft, error)
 	DraftPreview(ctx context.Context, id string, drop []string) (store.Draft, string, error)
-	EnqueueJob(ctx context.Context, pr, model, effort, plan, timeout string, full bool) (int64, error)
+	EnqueueJob(ctx context.Context, pr, model, effort, plan, timeout, intensity string, full bool) (int64, error)
 	RetryJob(ctx context.Context, id int64) error
 	DiscardJob(ctx context.Context, id int64) error
 	PostDraft(ctx context.Context, id string, drop []string) (runner.PostResult, error)
@@ -41,7 +44,8 @@ type Client interface {
 	Pause(ctx context.Context) error
 	Resume(ctx context.Context) error
 	Config(ctx context.Context) (api.ConfigSnapshot, error)
-	SaveConfig(ctx context.Context, cfg store.Config) (api.ConfigSnapshot, error)
+	GitHubIdentity(ctx context.Context) (string, error)
+	SaveConfig(ctx context.Context, cfg store.Config, revision string) (api.ConfigSnapshot, error)
 	Metrics(ctx context.Context) (api.Metrics, error)
 }
 
@@ -64,10 +68,11 @@ type EventDraftPosted struct {
 }
 
 type EventJobError struct {
-	Repo   string
-	Number int
-	JobID  int64
-	Error  string
+	Repo    string
+	Number  int
+	JobID   int64
+	Error   string
+	Publish bool
 }
 
 func (EventDraftReady) trayEvent()  {}
@@ -79,8 +84,19 @@ type notifyKey struct {
 	kind  string
 }
 
-func relevantError(job store.Job) bool {
-	return job.Status == store.JobStatusError && (job.FinishedAt == nil || time.Since(*job.FinishedAt) < 7*24*time.Hour)
+func resolvedDrafts(drafts []store.Draft) map[string]bool {
+	resolved := map[string]bool{}
+	for _, draft := range drafts {
+		if draft.Status == store.DraftPosted || draft.Status == store.DraftDiscarded {
+			resolved[draft.ID] = true
+		}
+	}
+	return resolved
+}
+
+func relevantError(job store.Job, resolved map[string]bool) bool {
+	return (job.Status == store.JobStatusError || (job.PublishStatus == store.JobPublishFailed && !resolved[job.DraftID])) &&
+		(job.FinishedAt == nil || time.Since(*job.FinishedAt) < 7*24*time.Hour)
 }
 
 type State int
@@ -125,35 +141,136 @@ type RepoGroup struct {
 	Items []PRItem
 }
 
-type Model struct {
-	mu            sync.Mutex
-	refreshMu     sync.Mutex
-	cfgOpMu       sync.Mutex
-	client        Client
-	Redraw        func()
-	StartService  func()
-	Quit          func()
-	status        api.Status
-	jobs          []store.Job
-	pulls         []store.Pull
-	drafts        []store.Draft
-	configSnap    api.ConfigSnapshot
-	configReady   bool
-	cfgGen        uint64
-	pendingCfg    *api.ConfigSnapshot
-	pendingForce  bool
-	cfgSavedKey   string
-	metrics       api.Metrics
-	lastErr       error
-	actionErr     error
-	online        bool
-	ready         bool
-	windowVisible bool
+type panelFreshness struct {
+	lastSuccess time.Time
+	err         error
+}
 
-	notified map[notifyKey]bool
+const refreshTimeout = 3 * time.Second
+
+func refreshRead[T any](ctx context.Context, read func(context.Context) (T, error)) (T, error) {
+	if err := ctx.Err(); err != nil {
+		var zero T
+		return zero, err
+	}
+	return read(ctx)
+}
+
+func (p *panelFreshness) record(err error) {
+	p.err = err
+	if err == nil {
+		p.lastSuccess = time.Now()
+	}
+}
+
+func (p panelFreshness) withConnectionError(err error) panelFreshness {
+	if err != nil {
+		p.err = err
+	}
+	return p
+}
+
+type refreshState struct {
+	jobs, pulls, drafts, metrics panelFreshness
+	config                       panelFreshness
+	starting, startFailed        bool
+	startDiscovered              bool
+}
+
+func (s refreshState) offlineLabel(err error) string {
+	switch {
+	case s.starting:
+		return "serviceStarting"
+	case s.startFailed:
+		return "serviceStartFailed"
+	case err == nil:
+		return "serviceNotReady"
+	default:
+		return "serviceOffline"
+	}
+}
+
+type pendingConfig struct {
+	api.ConfigSnapshot
+	recovery    bool
+	recovered   bool
+	explicit    bool
+	saved       bool
+	matchesSave bool
+	editRev     uint64
+}
+
+type autoPostConfirmation struct {
+	done       bool
+	login      string
+	enabling   bool
+	enableDone bool
+	enableErr  error
+}
+
+type publishConfirmation struct {
+	draftID string
+	repo    string
+	number  int
+	headSHA string
+	kept    int
+	total   int
+	preview string
+	drops   []string
+
+	generation uint64
+	canceled   bool
+	used       bool
+}
+
+// WindowControls keeps native window operations in the desktop host.
+// Close must take the normal close path so the host can hide to the tray.
+type WindowControls struct {
+	Minimize       func()
+	ToggleMaximize func()
+	Close          func()
+	IsMaximized    func() bool
+}
+
+type Model struct {
+	mu             sync.Mutex
+	refreshMu      sync.Mutex
+	cfgOpMu        sync.Mutex
+	draftOpMu      sync.Mutex
+	client         Client
+	Redraw         func()
+	StartService   func()
+	Quit           func()
+	WindowControls *WindowControls
+	status         api.Status
+	jobs           []store.Job
+	pulls          []store.Pull
+	drafts         []store.Draft
+	configSnap     api.ConfigSnapshot
+	configReady    bool
+	configRepair   bool
+	cfgGen         uint64
+	cfgSaveSeq     uint64
+	cfgFormGen     uint64
+	cfgSaveFormGen uint64
+	cfgSaveTip     string
+	pendingCfg     *pendingConfig
+	metrics        api.Metrics
+	lastErr        error
+	actionErr      error
+	online         bool
+	windowVisible  bool
+
+	configConnectionErr error
+
+	refresh               refreshState
+	notified              map[notifyKey]bool
+	jobNotificationsReady bool
+	draftNotificationJobs map[int64]store.Job
 
 	SelectedRepo   string
 	SelectedNumber int
+	notification   *notificationDetail
 	drops          map[string]map[string]bool
 	expanded       map[string]bool
 
@@ -166,31 +283,39 @@ type Model struct {
 	wbMode       int // 0=PR list, 1=All jobs queue
 	queueFilter  int
 
-	enqueuePR        string
-	enqueueModel     string
-	enqueueEffort    string
-	enqueueFull      bool
-	enqueueAdvOpen   bool
-	enqueueModeIdx   int
-	selectedEnqRepo  string
-	manualRepoOpen   bool
-	customModelOpen  bool
-	customProvOpen   bool
-	customLabelOpen  bool
-	advRepoRulesOpen bool
+	enqueuePR      string
+	enqueueModel   string
+	enqueueEffort  string
+	enqueueFull    bool
+	enqueueAdvOpen bool
+	enqueueModeIdx int
+	// enqueueIntensityIdx and rerunIntensityIdx index intensityChoices; 0
+	// follows the configured intensity.
+	enqueueIntensityIdx int
+	rerunIntensityIdx   int
+	selectedEnqRepo     string
+	manualRepoOpen      bool
+	customModelOpen     bool
+	customProvOpen      bool
+	customLabelOpen     bool
+	advRepoRulesOpen    bool
 
 	// UI-thread-only config editor state (never mutated by background goroutines).
 	cfgFormInit      bool
 	cfgDirty         bool
+	cfgEditRev       uint64
+	cfgSavedKey      string
 	cfgBase          store.Config
+	cfgRevision      string
+	cfgRecovery      bool
 	cfgForm          configForm
 	editingRepoPaths map[string]bool
+	confirmReload    bool
+	confirmAutoPost  *autoPostConfirmation
 
-	confirmOpen         bool
-	confirmDraftID      string
-	confirmRepo         string
-	confirmNumber       int
-	confirmPreview      string
+	confirmPublish      *publishConfirmation
+	posting             *publishConfirmation
+	draftGenerations    map[string]uint64
 	postWarnings        []string
 	postWarningsDraftID string
 	postWarningsRepo    string
@@ -202,6 +327,7 @@ func NewModel(client Client) *Model {
 		client:           client,
 		notified:         map[notifyKey]bool{},
 		drops:            map[string]map[string]bool{},
+		draftGenerations: map[string]uint64{},
 		editingRepoPaths: map[string]bool{},
 		expanded:         map[string]bool{},
 		activePage:       PageWorkbench,
@@ -226,14 +352,6 @@ func (m *Model) Run(action func(context.Context) error) {
 	}()
 }
 
-func terminal(status string) bool {
-	switch status {
-	case store.JobStatusDone, store.JobStatusError, store.JobStatusCanceled, store.JobStatusDiscarded:
-		return true
-	}
-	return false
-}
-
 func countPostable(findings []finding.Finding) int {
 	count := 0
 	for _, f := range findings {
@@ -247,45 +365,59 @@ func countPostable(findings []finding.Finding) int {
 func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 	m.refreshMu.Lock()
 	defer m.refreshMu.Unlock()
-	status, err := m.client.Status(ctx)
+	statusCtx, cancelStatus := context.WithTimeout(ctx, refreshTimeout)
+	status, err := refreshRead(statusCtx, m.client.Status)
+	cancelStatus()
 	if err != nil {
 		m.setOffline(err)
 		return nil, err
 	}
-	jobs, err := m.client.Jobs(ctx)
-	if err != nil {
-		m.setOffline(err)
-		return nil, err
-	}
-	pulls, err := m.client.Pulls(ctx)
-	if err != nil {
-		m.setOffline(err)
-		return nil, err
-	}
-	drafts, err := m.client.Drafts(ctx)
-	if err != nil {
-		m.setOffline(err)
-		return nil, err
-	}
+	ctx, cancel := context.WithTimeout(ctx, refreshTimeout)
+	defer cancel()
 	m.mu.Lock()
 	cfgGen := m.cfgGen
 	fetchDetails := m.windowVisible || !m.configReady
+	fetchConfig := fetchDetails || m.configConnectionErr != nil
 	m.mu.Unlock()
+	var jobs []store.Job
+	var pulls []store.Pull
+	var drafts []store.Draft
 	var cfgSnap api.ConfigSnapshot
-	var cfgErr error
 	var metrics api.Metrics
-	var metricsErr error
-	if fetchDetails {
-		cfgSnap, cfgErr = m.client.Config(ctx)
-		metrics, metricsErr = m.client.Metrics(ctx)
+	var jobsErr, pullsErr, draftsErr, cfgErr, metricsErr error
+	var reads sync.WaitGroup
+	reads.Go(func() {
+		jobs, jobsErr = refreshRead(ctx, m.client.Jobs)
+	})
+	reads.Go(func() {
+		pulls, pullsErr = refreshRead(ctx, m.client.Pulls)
+	})
+	reads.Go(func() {
+		drafts, draftsErr = refreshRead(ctx, m.client.Drafts)
+	})
+	if fetchConfig {
+		reads.Go(func() {
+			cfgSnap, cfgErr = refreshRead(ctx, m.client.Config)
+		})
 	}
+	if fetchDetails {
+		reads.Go(func() {
+			metrics, metricsErr = refreshRead(ctx, m.client.Metrics)
+		})
+	}
+	reads.Wait()
 
 	m.mu.Lock()
-	ready := m.ready
+	jobsFresh := jobsErr == nil
+	draftsFresh := jobsFresh && draftsErr == nil
 	oldJobs := map[int64]store.Job{}
-	for _, job := range m.jobs {
-		oldJobs[job.ID] = job
+	if jobsFresh && m.jobNotificationsReady {
+		for _, job := range m.jobs {
+			oldJobs[job.ID] = job
+		}
 	}
+	jobNotificationsReady := m.jobNotificationsReady
+	draftNotificationJobs := m.draftNotificationJobs
 	notified := make(map[notifyKey]bool, len(m.notified))
 	for key, value := range m.notified {
 		notified[key] = value
@@ -306,32 +438,53 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 	var clearKeys []notifyKey
 	var markKeys []notifyKey
 	var postedCandidates []postedCandidate
-	if ready {
+	if jobsFresh {
+		resolved := resolvedDrafts(drafts)
 		for _, job := range jobs {
 			draftKey := notifyKey{jobID: job.ID, kind: "draft"}
 			postedKey := notifyKey{jobID: job.ID, kind: "posted"}
 			errorKey := notifyKey{jobID: job.ID, kind: "error"}
 			if job.Status == store.JobStatusQueued || job.Status == store.JobStatusRunning {
 				clearKeys = append(clearKeys, draftKey, postedKey, errorKey)
+				delete(draftNotificationJobs, job.ID)
 			}
 			old, seen := oldJobs[job.ID]
-			newlyTerminal := terminal(job.Status) && (!seen || old.Status != job.Status)
-			if newlyTerminal && job.Status == store.JobStatusDone && job.DraftID != "" {
-				if draft, ok := openDrafts[job.DraftID]; ok && !notified[draftKey] {
-					events = append(events, EventDraftReady{Repo: job.Repo, Number: job.Number, DraftID: job.DraftID, Findings: countPostable(draft.Findings), JobID: job.ID})
-					markKeys = append(markKeys, draftKey)
-				} else if !ok && !notified[postedKey] {
-					postedCandidates = append(postedCandidates, postedCandidate{job: job, key: postedKey})
-				}
-			}
-			if newlyTerminal && job.Status == store.JobStatusError && !notified[errorKey] {
+			if jobNotificationsReady && job.Status == store.JobStatusError && (!seen || old.Status != job.Status) && !notified[errorKey] {
 				events = append(events, EventJobError{Repo: job.Repo, Number: job.Number, JobID: job.ID, Error: job.Error})
 				markKeys = append(markKeys, errorKey)
 			}
+			if !draftsFresh || !jobNotificationsReady || job.Status != store.JobStatusDone {
+				continue
+			}
+			old, seen = draftNotificationJobs[job.ID]
+			if job.PublishStatus == store.JobPublishFailed {
+				if (!seen || old.PublishStatus != store.JobPublishFailed) && relevantError(job, resolved) && !notified[errorKey] {
+					events = append(events, EventJobError{Repo: job.Repo, Number: job.Number, JobID: job.ID, Error: job.PublishError, Publish: true})
+					markKeys = append(markKeys, errorKey)
+				}
+				continue
+			}
+			if (!seen || old.Status != job.Status) && job.DraftID != "" {
+				if draft, ok := openDrafts[job.DraftID]; ok && !notified[draftKey] {
+					events = append(events, EventDraftReady{Repo: job.Repo, Number: job.Number, DraftID: job.DraftID, Findings: countPostable(draft.Findings), JobID: job.ID})
+					markKeys = append(markKeys, draftKey)
+				} else if !ok && !notified[draftKey] && !notified[postedKey] {
+					postedCandidates = append(postedCandidates, postedCandidate{job: job, key: postedKey})
+				}
+			}
 		}
 	}
+	draftNotificationsComplete := draftsFresh
 	for _, candidate := range postedCandidates {
+		if ctx.Err() != nil {
+			draftNotificationsComplete = false
+			break
+		}
 		draft, _, err := m.client.DraftPreview(ctx, candidate.job.DraftID, nil)
+		if err != nil && ctx.Err() != nil {
+			draftNotificationsComplete = false
+			break
+		}
 		if err != nil || draft.Status != store.DraftPosted {
 			continue
 		}
@@ -348,44 +501,119 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 		m.notified[key] = true
 	}
 	m.status = status
-	m.jobs = append([]store.Job(nil), jobs...)
-	m.pulls = append([]store.Pull(nil), pulls...)
-	m.drafts = append([]store.Draft(nil), drafts...)
-	if fetchDetails && cfgErr == nil && m.cfgGen == cfgGen {
-		m.configSnap = cfgSnap
-		m.configReady = true
-		snapCopy := cfgSnap
-		m.pendingCfg = &snapCopy
+	m.refresh.jobs.record(jobsErr)
+	m.refresh.pulls.record(pullsErr)
+	m.refresh.drafts.record(draftsErr)
+	if jobsErr == nil {
+		m.jobs = append([]store.Job(nil), jobs...)
+		m.jobNotificationsReady = true
 	}
-	if fetchDetails && metricsErr == nil {
-		m.metrics = metrics
+	if pullsErr == nil {
+		m.pulls = append([]store.Pull(nil), pulls...)
+	}
+	if draftsErr == nil {
+		m.drafts = append([]store.Draft(nil), drafts...)
+	}
+	if draftNotificationsComplete || (jobsFresh && !jobNotificationsReady) {
+		m.draftNotificationJobs = make(map[int64]store.Job, len(jobs))
+		for _, job := range jobs {
+			m.draftNotificationJobs[job.ID] = job
+		}
+	}
+	if fetchConfig && m.cfgGen == cfgGen {
+		m.applyConfigReadLocked(cfgSnap, cfgErr, nil)
+	}
+	if fetchDetails {
+		m.refresh.metrics.record(metricsErr)
+		if metricsErr == nil {
+			m.metrics = metrics
+		}
 	}
 	m.lastErr = nil
 	m.online = true
-	m.ready = true
+	m.refresh.startFailed = false
+	if m.refresh.startDiscovered {
+		m.refresh.starting = false
+		m.refresh.startDiscovered = false
+	}
 	return events, nil
+}
+
+func (m *Model) BeginServiceStart() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.refresh.starting {
+		return false
+	}
+	m.refresh.starting = true
+	m.refresh.startFailed = false
+	return true
+}
+
+func (m *Model) FinishServiceStart(err error, attemptedStart bool) {
+	m.refreshMu.Lock()
+	defer m.refreshMu.Unlock()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err == nil && !m.online {
+		m.refresh.startDiscovered = true
+		return
+	}
+	m.refresh.starting = false
+	m.refresh.startFailed = err != nil && !m.online && attemptedStart
+	if err != nil && !m.online && !attemptedStart {
+		m.lastErr = err
+	}
 }
 
 func (m *Model) setOffline(err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.online = false
-	m.lastErr = err
+	if !errors.Is(err, api.ErrNotRunning) || m.lastErr == nil {
+		m.lastErr = err
+	}
+	if m.refresh.startDiscovered {
+		m.refresh.starting = false
+		m.refresh.startDiscovered = false
+		m.refresh.startFailed = true
+	}
 }
 
 func (m *Model) Snapshot() (api.Status, []store.Job, []store.Pull, []store.Draft, error, bool) {
+	status, jobs, pulls, drafts, err, online, _ := m.refreshSnapshot()
+	return status, jobs, pulls, drafts, err, online
+}
+
+func (m *Model) refreshSnapshot() (api.Status, []store.Job, []store.Pull, []store.Draft, error, bool, refreshState) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.status, append([]store.Job(nil), m.jobs...), append([]store.Pull(nil), m.pulls...), append([]store.Draft(nil), m.drafts...), m.lastErr, m.online
+	refresh := m.refresh
+	refresh.jobs = refresh.jobs.withConnectionError(m.lastErr)
+	refresh.pulls = refresh.pulls.withConnectionError(m.lastErr)
+	refresh.drafts = refresh.drafts.withConnectionError(m.lastErr)
+	refresh.metrics = refresh.metrics.withConnectionError(m.lastErr)
+	refresh.config.err = m.configLoadErrorLocked()
+	return m.status, append([]store.Job(nil), m.jobs...), append([]store.Pull(nil), m.pulls...), append([]store.Draft(nil), m.drafts...), m.lastErr, m.online, refresh
 }
 
 func (m *Model) TrayState() State {
-	_, jobs, _, drafts, _, online := m.Snapshot()
+	status, jobs, _, drafts, _, online := m.Snapshot()
 	if !online {
 		return StateOffline
 	}
+	if health := status.Health; health != nil {
+		switch health.Readiness {
+		case api.DaemonReady:
+		case api.DaemonRecoveryFailed:
+			return StateError
+		default:
+			return StateOffline
+		}
+	}
+	resolved := resolvedDrafts(drafts)
 	for _, job := range jobs {
-		if relevantError(job) {
+		if relevantError(job, resolved) {
 			return StateError
 		}
 	}
@@ -403,11 +631,17 @@ func (m *Model) TrayState() State {
 }
 
 func (m *Model) Tooltip() string {
-	_, jobs, _, drafts, _, online := m.Snapshot()
+	status, jobs, _, drafts, err, online, refresh := m.refreshSnapshot()
 	if !online {
-		return m.Text("tipOffline")
+		label := refresh.offlineLabel(err)
+		tip := "Margo: " + m.Text(label)
+		if label == "serviceStartFailed" {
+			tip += "\n" + m.Text("serviceStartHelp")
+		}
+		return tip
 	}
 	var running, queued, pending, errorsCount int
+	resolved := resolvedDrafts(drafts)
 	for _, job := range jobs {
 		if job.Status == store.JobStatusRunning {
 			running++
@@ -415,7 +649,7 @@ func (m *Model) Tooltip() string {
 		if job.Status == store.JobStatusQueued {
 			queued++
 		}
-		if relevantError(job) {
+		if relevantError(job, resolved) {
 			errorsCount++
 		}
 	}
@@ -424,11 +658,27 @@ func (m *Model) Tooltip() string {
 			pending++
 		}
 	}
-	return fmt.Sprintf(m.Text("tipCounts"), running, queued, pending, errorsCount)
+	var lines []string
+	health := status.Health
+	if health != nil {
+		if label := daemonReadinessLabel(health); label != "" {
+			lines = append(lines, m.Text(label))
+		}
+	}
+	lines = append(lines, fmt.Sprintf(m.Text("tipCounts"), running, queued, pending, errorsCount))
+	if health != nil {
+		lines = append(lines, m.discoveryHealthLabels(health)...)
+	}
+	if refresh.jobs.err != nil || refresh.pulls.err != nil || refresh.drafts.err != nil || refresh.config.err != nil ||
+		(m.WindowVisible() && refresh.metrics.err != nil) {
+		lines = append(lines, m.Text("refreshDegraded"))
+	}
+	return strings.Join(lines, "\n")
 }
 
 func (m *Model) Groups() []RepoGroup {
 	_, jobs, pulls, drafts, _, _ := m.Snapshot()
+	resolved := resolvedDrafts(drafts)
 	items := map[string]*PRItem{}
 	key := func(repo string, number int) string { return strings.ToLower(repo) + "#" + fmt.Sprint(number) }
 	ensure := func(repo string, number int) *PRItem {
@@ -451,7 +701,7 @@ func (m *Model) Groups() []RepoGroup {
 		item.Tracked = true
 	}
 	for _, job := range jobs {
-		include := job.Status == store.JobStatusQueued || job.Status == store.JobStatusRunning || relevantError(job)
+		include := job.Status == store.JobStatusQueued || job.Status == store.JobStatusRunning || relevantError(job, resolved)
 		isHistory := job.Status == store.JobStatusDone || job.Status == store.JobStatusCanceled
 		item := items[key(job.Repo, job.Number)]
 		if item != nil && job.Status == store.JobStatusDone && item.HeadSHA != "" && strings.EqualFold(job.HeadSHA, item.HeadSHA) {
@@ -494,7 +744,7 @@ func (m *Model) Groups() []RepoGroup {
 			filtered := item.Jobs[:0]
 			historyCount := 0
 			for _, job := range item.Jobs {
-				if job.Status == store.JobStatusDone || job.Status == store.JobStatusCanceled {
+				if !relevantError(job, resolved) && (job.Status == store.JobStatusDone || job.Status == store.JobStatusCanceled) {
 					if historyCount >= maxTrackedHistoryJobs {
 						continue
 					}
@@ -504,7 +754,7 @@ func (m *Model) Groups() []RepoGroup {
 			}
 			item.Jobs = filtered
 		}
-		item.Badge = badgeFor(*item)
+		item.Badge = badgeFor(*item, resolved)
 		groups[item.Repo] = append(groups[item.Repo], *item)
 	}
 	out := make([]RepoGroup, 0, len(groups))
@@ -554,9 +804,9 @@ func groupRank(g RepoGroup) int {
 	return best
 }
 
-func badgeFor(item PRItem) Badge {
+func badgeFor(item PRItem, resolved map[string]bool) Badge {
 	for _, job := range item.Jobs {
-		if relevantError(job) {
+		if relevantError(job, resolved) {
 			return BadgeError
 		}
 	}
@@ -573,7 +823,7 @@ func badgeFor(item PRItem) Badge {
 			return BadgeQueued
 		}
 	}
-	if !item.Eligible && !hasActiveOrRecentErrorJob(item.Jobs) {
+	if !item.Eligible {
 		return BadgeManual
 	}
 	return BadgeNone
@@ -584,6 +834,7 @@ func (m *Model) Select(repo string, number int) {
 	defer m.mu.Unlock()
 	m.SelectedRepo = strings.ToLower(repo)
 	m.SelectedNumber = number
+	m.notification = nil
 }
 
 func (m *Model) Selection() (string, int) {
@@ -651,9 +902,9 @@ func (m *Model) ActionError() error {
 	return m.actionErr
 }
 
-func (m *Model) Enqueue(ctx context.Context, repo string, number int) error {
+func (m *Model) Enqueue(ctx context.Context, repo string, number int, intensity string) error {
 	m.beginAction()
-	_, err := m.client.EnqueueJob(ctx, repo+"#"+fmt.Sprint(number), "", "", "", "", false)
+	_, err := m.client.EnqueueJob(ctx, repo+"#"+fmt.Sprint(number), "", "", "", "", intensity, false)
 	return m.record(err)
 }
 
@@ -668,8 +919,27 @@ func (m *Model) DiscardJob(ctx context.Context, id int64) error {
 }
 
 func (m *Model) DiscardDraft(ctx context.Context, id string) error {
+	if m.isPostingDraft(id) {
+		return nil
+	}
+	m.draftOpMu.Lock()
+	defer m.draftOpMu.Unlock()
 	m.beginAction()
-	return m.record(m.client.DiscardDraft(ctx, id))
+	if err := m.client.DiscardDraft(ctx, id); err != nil {
+		return m.record(err)
+	}
+	m.mu.Lock()
+	m.finishDraftLocked(id)
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *Model) finishDraftLocked(id string) {
+	delete(m.drops, id)
+	m.draftGenerations[id]++
+	if m.confirmPublish != nil && m.confirmPublish.draftID == id {
+		m.confirmPublish = nil
+	}
 }
 
 func (m *Model) Pause(ctx context.Context) error {
@@ -684,7 +954,10 @@ func (m *Model) Resume(ctx context.Context) error {
 
 func (m *Model) RetryAll(ctx context.Context) error {
 	m.beginAction()
-	_, jobs, _, _, _, _ := m.Snapshot()
+	jobs, err := m.client.Jobs(ctx)
+	if err != nil {
+		return m.record(err)
+	}
 	var errs []error
 	for _, job := range jobs {
 		if job.Status != store.JobStatusError {
@@ -694,33 +967,65 @@ func (m *Model) RetryAll(ctx context.Context) error {
 			errs = append(errs, fmt.Errorf("job %d: %w", job.ID, err))
 		}
 	}
-	err := errors.Join(errs...)
-	return m.record(err)
+	return m.record(errors.Join(errs...))
 }
 
 func (m *Model) PreparePublish(ctx context.Context, draftID string) error {
 	m.beginAction()
+	m.mu.Lock()
+	generation := m.draftGenerations[draftID]
+	m.mu.Unlock()
 	drop := m.DropList(draftID)
 	previewDraft, preview, err := m.client.DraftPreview(ctx, draftID, drop)
 	if err != nil {
 		return m.record(err)
 	}
+	unavailable := errors.New(m.Text("publishClosed"))
+	kept, total := postableCounts(previewDraft.Findings, dropSet(drop))
 	m.mu.Lock()
-	m.confirmOpen = true
+	defer m.mu.Unlock()
+	if m.draftGenerations[draftID] != generation {
+		return nil
+	}
 	m.postWarnings = nil
 	m.postWarningsDraftID = ""
-	m.confirmDraftID = draftID
-	m.confirmRepo = strings.ToLower(previewDraft.Owner + "/" + previewDraft.Repo)
-	m.confirmNumber = previewDraft.Number
-	m.confirmPreview = preview
-	m.mu.Unlock()
+	if previewDraft.Status != store.DraftOpen || previewDraft.Posted != nil {
+		m.actionErr = unavailable
+		return unavailable
+	}
+	m.confirmPublish = &publishConfirmation{
+		draftID:    draftID,
+		repo:       strings.ToLower(previewDraft.Owner + "/" + previewDraft.Repo),
+		number:     previewDraft.Number,
+		headSHA:    previewDraft.HeadSHA,
+		kept:       kept,
+		total:      total,
+		preview:    preview,
+		drops:      drop,
+		generation: generation,
+	}
 	return nil
 }
 
-func (m *Model) ConfirmState() (bool, string, string, []string) {
+func (m *Model) publishState() *publishConfirmation {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.confirmOpen, m.confirmDraftID, m.confirmPreview, append([]string(nil), m.postWarnings...)
+	return m.confirmPublish
+}
+
+func (m *Model) publishDialogState() (*publishConfirmation, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.posting != nil {
+		return m.posting, true
+	}
+	return m.confirmPublish, false
+}
+
+func (m *Model) isPostingDraft(id string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.posting != nil && m.posting.draftID == id
 }
 
 func (m *Model) WarningsForPR(repo string, number int) []string {
@@ -735,86 +1040,120 @@ func (m *Model) WarningsForPR(repo string, number int) []string {
 func (m *Model) CancelPublish() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.confirmOpen = false
-	m.confirmDraftID = ""
-	m.confirmPreview = ""
+	if m.confirmPublish != nil && m.posting == nil {
+		m.confirmPublish.canceled = true
+		m.confirmPublish = nil
+	}
 }
 
-func (m *Model) ConfirmPublish(ctx context.Context) error {
+func (m *Model) ConfirmPublish(ctx context.Context, confirm *publishConfirmation) error {
 	m.beginAction()
-	m.mu.Lock()
-	if !m.confirmOpen || m.confirmDraftID == "" {
-		m.mu.Unlock()
+	if confirm == nil || confirm.draftID == "" {
 		return fmt.Errorf("publish was not confirmed")
 	}
-	draftID := m.confirmDraftID
-	warningRepo := m.confirmRepo
-	warningNumber := m.confirmNumber
-	m.mu.Unlock()
-	drop := m.DropList(draftID)
-	result, err := m.client.PostDraft(ctx, draftID, drop)
-	if err != nil {
-		return m.record(err)
-	}
 	m.mu.Lock()
-	m.postWarnings = append([]string(nil), result.Warnings...)
-	m.postWarningsDraftID = draftID
-	m.postWarningsRepo = warningRepo
-	m.postWarningsNumber = warningNumber
-	m.confirmOpen = false
-	m.confirmDraftID = ""
-	m.confirmPreview = ""
-	delete(m.drops, draftID)
+	if confirm.canceled || confirm.used {
+		m.mu.Unlock()
+		return fmt.Errorf("publish confirmation is no longer available")
+	}
+	confirm.used = true
 	m.mu.Unlock()
+
+	m.draftOpMu.Lock()
+	defer m.draftOpMu.Unlock()
+	m.mu.Lock()
+	if confirm.canceled {
+		m.mu.Unlock()
+		return fmt.Errorf("publish confirmation was canceled")
+	}
+	if m.draftGenerations[confirm.draftID] != confirm.generation {
+		m.mu.Unlock()
+		return fmt.Errorf("draft %s is no longer open", confirm.draftID)
+	}
+	m.posting = confirm
+	m.mu.Unlock()
+	if m.Redraw != nil {
+		m.Redraw()
+		defer m.Redraw()
+	}
+
+	result, err := m.client.PostDraft(ctx, confirm.draftID, confirm.drops)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.posting = nil
+	if err != nil {
+		confirm.used = false
+		m.actionErr = err
+		return err
+	}
+	m.postWarnings = append([]string(nil), result.Warnings...)
+	m.postWarningsDraftID = confirm.draftID
+	m.postWarningsRepo = confirm.repo
+	m.postWarningsNumber = confirm.number
+	m.finishDraftLocked(confirm.draftID)
 	return nil
 }
 
 type configForm struct {
-	Model          string
-	EffortIdx      int // 0=auto, 1=low, 2=medium, 3=high
-	LangIdx        int // 0=zh, 1=ja, 2=en
-	PlanIdx        int // 0=survey, 1=groups
-	Concurrency    string
-	IdleTimeout    string
-	Timeout        string
-	WatchInterval  string
-	WatchWhoIdx    int // 0=mine, 1=requested, 2=all
-	WatchAuthors   string
-	WatchOwners    string
-	WatchDebounce  string
-	WatchMaxJobs   string
-	WatchTimeout   string
-	WatchAutoPost  bool
-	LimitPerHour   string
-	LimitPerDay    string
-	LogsKeepDays   string
-	LabelApproved  string
-	LabelChanges   string
-	LabelDecision  string
-	LabelReReview  string
-	LabelReviewer  string
-	Repos          []store.RepoConfig
-	Providers      []store.ProviderConfig
-	People         []store.PersonConfig
-	Models         map[string]store.ModelSettings
-	NewRepoName    string
-	NewRepoPath    string
-	NewRepoWatch   bool
-	NewProvName    string
-	NewProvProto   string
-	NewProvURL     string
-	NewProvKeyEnv  string
-	NewPersonLogin string
-	NewPersonModel string
+	Model              string
+	EffortIdx          int // 0=auto, 1=low, 2=medium, 3=high
+	LangIdx            int // 0=zh, 1=ja, 2=en
+	PlanIdx            int // 0=survey, 1=groups
+	IntensityIdx       int // 0=light, 1=medium, 2=heavy
+	Concurrency        string
+	IdleTimeout        string
+	Timeout            string
+	WatchInterval      string
+	WatchWhoIdx        int // 0=mine, 1=requested, 2=all
+	WatchAuthors       string
+	WatchOwners        string
+	WatchDebounce      string
+	WatchMaxJobs       string
+	WatchTimeout       string
+	WatchAutoPost      bool
+	WatchWaitForChecks bool
+	LimitPerHour       string
+	LimitPerDay        string
+	LogsKeepDays       string
+	LabelApproved      string
+	LabelChanges       string
+	LabelDecision      string
+	LabelReReview      string
+	LabelReviewer      string
+	Repos              []store.RepoConfig
+	Providers          []store.ProviderConfig
+	People             []store.PersonConfig
+	Models             map[string]store.ModelSettings
+	NewRepoName        string
+	NewRepoPath        string
+	NewRepoWatch       bool
+	NewProvName        string
+	NewProvProto       string
+	NewProvURL         string
+	NewProvKeyEnv      string
+	NewPersonLogin     string
+	NewPersonModel     string
 }
 
 var (
 	effortValues = []string{"", "low", "medium", "high"}
 	langValues   = []string{"zh", "ja", "en"}
 	planValues   = []string{"survey", "groups"}
-	whoValues    = []string{"mine", "requested", "all"}
-	knownRoles   = []string{"OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR", "FIRST_TIMER", "NONE"}
+	// intensityValues is the global setting; intensityChoices adds the
+	// per-PR "follow config" option in front.
+	intensityValues  = []string{store.IntensityLight, store.IntensityMedium, store.IntensityHeavy}
+	intensityChoices = []string{"", store.IntensityLight, store.IntensityMedium, store.IntensityHeavy}
+	whoValues        = []string{"mine", "requested", "all"}
+	knownRoles       = []string{"OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR", "FIRST_TIMER", "NONE"}
 )
+
+func intensityChoice(idx int) string {
+	return intensityChoices[max(0, min(idx, len(intensityChoices)-1))]
+}
+
+func (m *Model) intensityChoiceLabels() []string {
+	return []string{m.Text("intensityDefault"), m.Text("intensityLight"), m.Text("intensityMedium"), m.Text("intensityHeavy")}
+}
 
 func indexOfStr(list []string, val string) int {
 	for i, s := range list {
@@ -869,34 +1208,36 @@ func newConfigForm(cfg store.Config) configForm {
 		authors = []string{"OWNER", "MEMBER", "COLLABORATOR"}
 	}
 	f := configForm{
-		Model:         cfg.Model,
-		EffortIdx:     indexOfStr(effortValues, cfg.Effort),
-		LangIdx:       indexOfStr(langValues, cfg.Language),
-		PlanIdx:       indexOfStr(planValues, cfg.Plan),
-		Concurrency:   intToStr(cfg.Concurrency),
-		IdleTimeout:   cfg.IdleTimeout,
-		Timeout:       cfg.Timeout,
-		WatchInterval: cfg.Watch.Interval,
-		WatchWhoIdx:   indexOfStr(whoValues, cfg.Watch.Who),
-		WatchAuthors:  strings.Join(authors, ", "),
-		WatchOwners:   strings.Join(cfg.Watch.Owners, ", "),
-		WatchDebounce: cfg.Watch.Debounce,
-		WatchMaxJobs:  intToStr(cfg.Watch.MaxJobs),
-		WatchTimeout:  cfg.Watch.JobTimeout,
-		WatchAutoPost: cfg.Watch.AutoPost,
-		LimitPerHour:  intToStr(cfg.Watch.Limits.PerHour),
-		LimitPerDay:   intToStr(cfg.Watch.Limits.PerDay),
-		LogsKeepDays:  intToStr(cfg.Logs.KeepDays),
-		LabelApproved: cfg.Labels.Approved,
-		LabelChanges:  cfg.Labels.ChangesRequested,
-		LabelDecision: cfg.Labels.NeedsDecision,
-		LabelReReview: cfg.Labels.ReReview,
-		LabelReviewer: cfg.Labels.Reviewer,
-		Repos:         append([]store.RepoConfig(nil), cfg.Repos...),
-		Providers:     append([]store.ProviderConfig(nil), cfg.Providers...),
-		People:        append([]store.PersonConfig(nil), cfg.People...),
-		NewRepoWatch:  true,
-		NewProvProto:  "openai-responses",
+		Model:              cfg.Model,
+		EffortIdx:          indexOfStr(effortValues, cfg.Effort),
+		LangIdx:            indexOfStr(langValues, cfg.Language),
+		PlanIdx:            indexOfStr(planValues, cfg.Plan),
+		IntensityIdx:       indexOfStr(intensityValues, cfg.Intensity),
+		Concurrency:        intToStr(cfg.Concurrency),
+		IdleTimeout:        cfg.IdleTimeout,
+		Timeout:            cfg.Timeout,
+		WatchInterval:      cfg.Watch.Interval,
+		WatchWhoIdx:        indexOfStr(whoValues, cfg.Watch.Who),
+		WatchAuthors:       strings.Join(authors, ", "),
+		WatchOwners:        strings.Join(cfg.Watch.Owners, ", "),
+		WatchDebounce:      cfg.Watch.Debounce,
+		WatchMaxJobs:       intToStr(cfg.Watch.MaxJobs),
+		WatchTimeout:       cfg.Watch.JobTimeout,
+		WatchAutoPost:      cfg.Watch.AutoPost,
+		WatchWaitForChecks: cfg.Watch.WaitForChecks == nil || *cfg.Watch.WaitForChecks,
+		LimitPerHour:       intToStr(cfg.Watch.Limits.PerHour),
+		LimitPerDay:        intToStr(cfg.Watch.Limits.PerDay),
+		LogsKeepDays:       intToStr(cfg.Logs.KeepDays),
+		LabelApproved:      cfg.Labels.Approved,
+		LabelChanges:       cfg.Labels.ChangesRequested,
+		LabelDecision:      cfg.Labels.NeedsDecision,
+		LabelReReview:      cfg.Labels.ReReview,
+		LabelReviewer:      cfg.Labels.Reviewer,
+		Repos:              append([]store.RepoConfig(nil), cfg.Repos...),
+		Providers:          append([]store.ProviderConfig(nil), cfg.Providers...),
+		People:             append([]store.PersonConfig(nil), cfg.People...),
+		NewRepoWatch:       true,
+		NewProvProto:       "openai-responses",
 	}
 	if len(cfg.Models) > 0 {
 		f.Models = make(map[string]store.ModelSettings, len(cfg.Models))
@@ -958,6 +1299,7 @@ func (f configForm) toConfig(base store.Config) (store.Config, error) {
 	cfg.Effort = effortValues[max(0, min(f.EffortIdx, len(effortValues)-1))]
 	cfg.Language = langValues[max(0, min(f.LangIdx, len(langValues)-1))]
 	cfg.Plan = planValues[max(0, min(f.PlanIdx, len(planValues)-1))]
+	cfg.Intensity = intensityValues[max(0, min(f.IntensityIdx, len(intensityValues)-1))]
 	cfg.Concurrency = concurrency
 	cfg.IdleTimeout = strings.TrimSpace(f.IdleTimeout)
 	cfg.Timeout = strings.TrimSpace(f.Timeout)
@@ -984,6 +1326,8 @@ func (f configForm) toConfig(base store.Config) (store.Config, error) {
 	cfg.Watch.MaxJobs = maxJobs
 	cfg.Watch.JobTimeout = strings.TrimSpace(f.WatchTimeout)
 	cfg.Watch.AutoPost = f.WatchAutoPost
+	waitForChecks := f.WatchWaitForChecks
+	cfg.Watch.WaitForChecks = &waitForChecks
 	cfg.Watch.Limits.PerHour = perHour
 	cfg.Watch.Limits.PerDay = perDay
 	cfg.Logs.KeepDays = keepDays
@@ -1001,6 +1345,46 @@ func (m *Model) ConfigAndMetrics() (api.ConfigSnapshot, api.Metrics) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.configSnap, m.metrics
+}
+
+func (m *Model) metricsLoadState() panelFreshness {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.refresh.metrics.withConnectionError(m.lastErr)
+}
+
+func (m *Model) metricsSnapshot() (api.Metrics, panelFreshness) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.metrics, m.refresh.metrics.withConnectionError(m.lastErr)
+}
+
+func (m *Model) configLoadError() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.refresh.config.err
+}
+
+func (m *Model) configLoadState() (panelFreshness, string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	freshness := m.refresh.config
+	freshness.err = m.configLoadErrorLocked()
+	return freshness, m.configSnap.Path
+}
+
+func (m *Model) configLoadErrorLocked() error {
+	return m.refresh.config.withConnectionError(m.configConnectionErr).withConnectionError(m.lastErr).err
+}
+
+func (m *Model) canRepairConfigLocked(revision string) bool {
+	return m.configRepair && m.lastErr == nil && m.configConnectionErr == nil && revision == m.configSnap.Revision
+}
+
+func (m *Model) canRepairConfigForm() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.cfgRecovery && m.canRepairConfigLocked(m.cfgRevision)
 }
 
 func (m *Model) ActivePage() int {
@@ -1036,6 +1420,9 @@ func (m *Model) WBMode() int {
 func (m *Model) SetWBMode(mode int) {
 	m.mu.Lock()
 	m.wbMode = max(0, min(1, mode))
+	if m.wbMode == 1 {
+		m.notification = m.notification.prOnly()
+	}
 	m.mu.Unlock()
 }
 
@@ -1060,9 +1447,9 @@ func (m *Model) JumpToLimits() {
 	}
 }
 
-func (m *Model) EnqueueCustom(ctx context.Context, pr, model, effort string, full bool) error {
+func (m *Model) EnqueueCustom(ctx context.Context, pr, model, effort, intensity string, full bool) error {
 	m.beginAction()
-	_, err := m.client.EnqueueJob(ctx, strings.TrimSpace(pr), strings.TrimSpace(model), strings.TrimSpace(effort), "", "", full)
+	_, err := m.client.EnqueueJob(ctx, strings.TrimSpace(pr), strings.TrimSpace(model), strings.TrimSpace(effort), "", "", intensity, full)
 	return m.record(err)
 }
 
@@ -1070,18 +1457,37 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 	m.mu.Lock()
 	ready = m.configReady
 	pending := m.pendingCfg
-	force := m.pendingForce
-	savedKey = m.cfgSavedKey
-	m.pendingCfg = nil
-	m.pendingForce = false
+	confirmation := m.confirmAutoPost
+	enabling := confirmation != nil && confirmation.enabling
+	if enabling && pending != nil && !pending.explicit {
+		pending = nil
+	} else {
+		m.pendingCfg = nil
+	}
+	enabled := pending != nil && pending.saved && pending.Config.Watch.AutoPost &&
+		confirmation != nil && (enabling || confirmation.enableDone && confirmation.enableErr == nil)
+	apply := pending != nil && (pending.explicit && pending.editRev == m.cfgEditRev ||
+		!pending.explicit && (pending.recovered || !m.cfgFormInit || !m.cfgDirty))
+	if apply {
+		m.cfgFormGen++
+	}
 	m.mu.Unlock()
 
-	if pending != nil && (!m.cfgFormInit || !m.cfgDirty || force) {
+	if pending != nil && (pending.explicit || pending.recovered) {
+		m.cfgSavedKey = ""
+	}
+	if apply || (pending != nil && (pending.saved || pending.matchesSave)) {
+		m.cfgBase = pending.Config
+		m.cfgRevision = pending.Revision
+		if apply || pending.saved {
+			m.cfgRecovery = pending.recovery
+		}
+	}
+	if apply {
 		prev := m.cfgForm
 		hadInit := m.cfgFormInit
-		m.cfgBase = pending.Config
 		m.cfgForm = newConfigForm(pending.Config)
-		if hadInit && !force {
+		if hadInit && (!pending.explicit || pending.saved) {
 			m.cfgForm.NewRepoName = prev.NewRepoName
 			m.cfgForm.NewRepoPath = prev.NewRepoPath
 			m.cfgForm.NewRepoWatch = prev.NewRepoWatch
@@ -1093,26 +1499,53 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 			m.cfgForm.NewPersonModel = prev.NewPersonModel
 		}
 		m.cfgFormInit = true
-		if force {
+		if pending.explicit || pending.recovered {
 			m.cfgDirty = false
 			clear(m.editingRepoPaths)
 		}
+		if pending.saved {
+			m.cfgSavedKey = "configSaved"
+		}
+	} else if enabled {
+		m.cfgForm.WatchAutoPost = true
 	}
-	return ready, savedKey
+	return ready, m.cfgSavedKey
 }
 
-func (m *Model) clearSavedKey() {
-	m.mu.Lock()
+func (m *Model) prepareConfigSave(cfg store.Config, revision string) func(context.Context) error {
+	editRev := m.cfgEditRev
 	m.cfgSavedKey = ""
+	m.mu.Lock()
+	m.cfgSaveSeq++
+	seq := m.cfgSaveSeq
+	formGen := m.cfgFormGen
+	if m.pendingCfg != nil && m.pendingCfg.saved {
+		m.pendingCfg = nil
+	}
 	m.mu.Unlock()
+	return func(ctx context.Context) error { return m.saveConfig(ctx, cfg, revision, seq, formGen, editRev) }
 }
 
-func (m *Model) SaveConfig(ctx context.Context, cfg store.Config) error {
+func (m *Model) saveConfig(ctx context.Context, cfg store.Config, revision string, seq, formGen, editRev uint64) error {
 	m.cfgOpMu.Lock()
 	defer m.cfgOpMu.Unlock()
-	m.beginAction()
-	m.clearSavedKey()
-	snap, err := m.client.SaveConfig(ctx, cfg)
+	m.mu.Lock()
+	if seq != m.cfgSaveSeq {
+		m.mu.Unlock()
+		return nil
+	}
+	expected := revision
+	if m.cfgSaveTip != "" && m.cfgSaveFormGen == formGen {
+		expected = m.cfgSaveTip
+	}
+	m.actionErr = nil
+	loadErr := m.configLoadErrorLocked()
+	repair := m.canRepairConfigLocked(expected)
+	m.mu.Unlock()
+	if loadErr != nil && !repair {
+		return m.record(loadErr)
+	}
+	snap, err := m.client.SaveConfig(ctx, cfg, expected)
 	if err != nil {
 		return m.record(err)
 	}
@@ -1120,32 +1553,165 @@ func (m *Model) SaveConfig(ctx context.Context, cfg store.Config) error {
 	m.cfgGen++
 	m.configSnap = snap
 	m.configReady = true
-	snapCopy := snap
-	m.pendingCfg = &snapCopy
-	m.pendingForce = true
-	m.cfgSavedKey = "configSaved"
+	m.configRepair = false
+	m.configConnectionErr = nil
+	m.refresh.config.record(nil)
+	m.cfgSaveFormGen = formGen
+	m.cfgSaveTip = snap.Revision
+	if seq == m.cfgSaveSeq && formGen == m.cfgFormGen {
+		m.pendingCfg = &pendingConfig{ConfigSnapshot: snap, explicit: true, saved: true, editRev: editRev}
+	}
 	m.mu.Unlock()
 	return nil
 }
 
-func (m *Model) ReloadConfig(ctx context.Context) error {
+func (m *Model) prepareConfigReload() func(context.Context) error {
+	editRev := m.cfgEditRev
+	return func(ctx context.Context) error { return m.reloadConfig(ctx, editRev) }
+}
+
+func (m *Model) requestConfigReload() func(context.Context) error {
+	if m.confirmAutoPost != nil || m.confirmReload {
+		return nil
+	}
+	f := m.cfgForm
+	if m.cfgDirty || f.NewRepoName != "" || f.NewRepoPath != "" || (m.cfgFormInit && !f.NewRepoWatch) ||
+		f.NewProvName != "" || f.NewProvURL != "" || f.NewProvKeyEnv != "" || (m.cfgFormInit && f.NewProvProto != "openai-responses") ||
+		f.NewPersonLogin != "" || f.NewPersonModel != "" {
+		m.confirmReload = true
+		return nil
+	}
+	return m.prepareConfigReload()
+}
+
+func (m *Model) prepareAutoPostConfirmation() func(context.Context) error {
+	if m.confirmReload || m.confirmAutoPost != nil {
+		return nil
+	}
+	identity := &autoPostConfirmation{}
+	m.confirmAutoPost = identity
+	return func(ctx context.Context) error {
+		ctx, cancel := context.WithTimeout(ctx, refreshTimeout)
+		defer cancel()
+		login, err := m.client.GitHubIdentity(ctx)
+		m.mu.Lock()
+		if err == nil {
+			identity.login = login
+		}
+		identity.done = true
+		m.mu.Unlock()
+		return nil
+	}
+}
+
+func (m *Model) autoPostState() autoPostConfirmation {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.confirmAutoPost == nil {
+		return autoPostConfirmation{}
+	}
+	return *m.confirmAutoPost
+}
+
+func (m *Model) enableAutoPost() {
+	state := m.autoPostState()
+	if state.login == "" || state.enabling {
+		return
+	}
+	confirmation := m.confirmAutoPost
+	var cfg store.Config
+	var err error
+	switch {
+	case m.cfgRecovery:
+		err = errors.New(m.Text("cfgAutoPostRecovery"))
+	case m.hasIncompleteWatchedRepo():
+		err = errors.New(m.Text("cfgAutoPostRepoPath"))
+	default:
+		cfg, err = m.cfgForm.toConfig(m.cfgBase)
+	}
+	m.mu.Lock()
+	confirmation.enableErr = err
+	confirmation.enabling = err == nil
+	confirmation.enableDone = false
+	m.mu.Unlock()
+	if err != nil {
+		return
+	}
+
+	cfg.Watch.AutoPost = true
+	save := m.prepareConfigSave(cfg, m.cfgRevision)
+	m.Run(func(ctx context.Context) error {
+		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		err := save(ctx)
+		m.mu.Lock()
+		confirmation.enabling = false
+		confirmation.enableDone = true
+		confirmation.enableErr = err
+		m.mu.Unlock()
+		return err
+	})
+}
+
+func (f configForm) watchedRepoNames() []string {
+	watch := f.repoWatchConfig()
+	var repos []string
+	for _, repo := range f.Repos {
+		if name := strings.TrimSpace(repo.Name); repo.EffectivelyWatched(watch) && name != "" {
+			repos = append(repos, name)
+		}
+	}
+	return repos
+}
+
+func (m *Model) reloadConfig(ctx context.Context, editRev uint64) error {
 	m.cfgOpMu.Lock()
 	defer m.cfgOpMu.Unlock()
 	m.beginAction()
 	snap, err := m.client.Config(ctx)
-	if err != nil {
-		return m.record(err)
-	}
 	m.mu.Lock()
 	m.cfgGen++
+	if !m.applyConfigReadLocked(snap, err, &editRev) {
+		m.mu.Unlock()
+		return m.record(err)
+	}
+	m.cfgSaveSeq++
+	m.cfgSaveTip = ""
+	m.mu.Unlock()
+	return m.record(err)
+}
+
+func isConfigConnectionError(err error) bool {
+	var netErr net.Error
+	return errors.Is(err, api.ErrNotRunning) || errors.Is(err, context.Canceled) ||
+		errors.As(err, &netErr) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+}
+
+func (m *Model) applyConfigReadLocked(snap api.ConfigSnapshot, err error, reloadRev *uint64) bool {
+	if isConfigConnectionError(err) {
+		m.configConnectionErr = err
+		return false
+	}
+	repair := err != nil && snap.Revision != ""
+	recovered := err == nil && !m.configRepair && m.refresh.config.err != nil
+	m.configRepair = repair
+	m.configConnectionErr = nil
+	m.refresh.config.record(err)
+	if err != nil && snap.Revision == "" {
+		if snap.Path != "" {
+			m.configSnap.Path = snap.Path
+		}
+		return false
+	}
 	m.configSnap = snap
 	m.configReady = true
-	snapCopy := snap
-	m.pendingCfg = &snapCopy
-	m.pendingForce = true
-	m.cfgSavedKey = ""
-	m.mu.Unlock()
-	return nil
+	if reloadRev != nil {
+		matchesSave := err == nil && m.cfgSaveTip != "" && snap.Revision == m.cfgSaveTip && m.cfgSaveFormGen == m.cfgFormGen
+		m.pendingCfg = &pendingConfig{ConfigSnapshot: snap, recovery: repair, explicit: true, matchesSave: matchesSave, editRev: *reloadRev}
+	} else if pending := m.pendingCfg; pending == nil || !pending.explicit && (!pending.recovered || err == nil) {
+		m.pendingCfg = &pendingConfig{ConfigSnapshot: snap, recovery: repair, recovered: recovered || pending != nil && pending.recovered}
+	}
+	return true
 }
 
 func isPositiveDigits(s string) bool {
@@ -1209,7 +1775,7 @@ func (m *Model) SetAllDroppedExceptBugs(draftID string, findings []finding.Findi
 func (f *configForm) applyScenario(preset string) {
 	switch preset {
 	case "fast":
-		f.Model = "auto/grok-4.7"
+		f.Model = store.GrokPresetModel(f.Providers)
 		f.EffortIdx = 1 // low
 		f.PlanIdx = 0   // survey
 		f.Concurrency = "2"
@@ -1221,7 +1787,7 @@ func (f *configForm) applyScenario(preset string) {
 		f.Concurrency = "5"
 		f.Timeout = "45m"
 	default:
-		f.Model = "auto/grok-4.7"
+		f.Model = store.GrokPresetModel(f.Providers)
 		f.EffortIdx = 3 // high
 		f.PlanIdx = 0   // survey
 		f.Concurrency = "3"
@@ -1233,22 +1799,56 @@ func isPostableKind(k finding.Kind) bool {
 	return k == finding.KindBug || k == finding.KindSecurity
 }
 
+func (f configForm) repoWatchConfig() store.WatchConfig {
+	return store.WatchConfig{Owners: splitCSV(f.WatchOwners)}
+}
+
+func (f configForm) repoNeedsPath(repo store.RepoConfig) bool {
+	owner, _, _ := strings.Cut(strings.TrimSpace(repo.Name), "/")
+	watch := f.repoWatchConfig()
+	return repo.EffectiveWatchMode() == store.RepoWatchInclude && strings.TrimSpace(repo.Path) == "" && !watch.HasOwner(owner)
+}
+
 func (m *Model) hasIncompleteWatchedRepo() bool {
 	for _, r := range m.cfgForm.Repos {
-		if !r.Watch {
+		if r.EffectiveWatchMode() != store.RepoWatchInclude {
 			continue
 		}
-		key := strings.ToLower(strings.TrimSpace(r.Name))
-		if strings.TrimSpace(r.Path) == "" || m.editingRepoPaths[key] {
+		name := strings.TrimSpace(r.Name)
+		if m.editingRepoPaths[strings.ToLower(name)] || m.cfgForm.repoNeedsPath(r) {
 			return true
 		}
 	}
 	return false
 }
 
-func (m *Model) autoSaveForm() {
+func (m *Model) markConfigEdited() {
+	m.cfgEditRev++
 	m.cfgDirty = true
-	if m.hasIncompleteWatchedRepo() {
+	m.cfgSavedKey = ""
+}
+
+func (m *Model) autoSaveForm() {
+	m.markConfigEdited()
+	if m.cfgRecovery || m.hasIncompleteWatchedRepo() {
+		return
+	}
+	m.saveForm()
+}
+
+func (m *Model) saveRepoPath(repo store.RepoConfig) {
+	if m.cfgForm.repoNeedsPath(repo) {
+		return
+	}
+	delete(m.editingRepoPaths, strings.ToLower(strings.TrimSpace(repo.Name)))
+	m.cfgDirty = true
+	if !m.hasIncompleteWatchedRepo() {
+		m.saveForm()
+	}
+}
+
+func (m *Model) saveForm() {
+	if state := m.autoPostState(); state.enabling || state.enableDone && state.enableErr == nil && !m.cfgForm.WatchAutoPost {
 		return
 	}
 	cfg, err := m.cfgForm.toConfig(m.cfgBase)
@@ -1256,7 +1856,8 @@ func (m *Model) autoSaveForm() {
 		_ = m.record(err)
 		return
 	}
-	m.Run(func(ctx context.Context) error { return m.SaveConfig(ctx, cfg) })
+	m.cfgDirty = true
+	m.Run(m.prepareConfigSave(cfg, m.cfgRevision))
 }
 
 func allDisplayRoles(raw string) []string {
@@ -1279,7 +1880,7 @@ func allDisplayRoles(raw string) []string {
 
 func hasActiveOrRecentErrorJob(jobs []store.Job) bool {
 	for _, j := range jobs {
-		if j.Status == store.JobStatusRunning || j.Status == store.JobStatusQueued || relevantError(j) {
+		if j.Status == store.JobStatusRunning || j.Status == store.JobStatusQueued || (j.Status == store.JobStatusError && relevantError(j, nil)) {
 			return true
 		}
 	}
@@ -1287,11 +1888,19 @@ func hasActiveOrRecentErrorJob(jobs []store.Job) bool {
 }
 
 func (m *Model) postableCounts(draft store.Draft) (kept, total int) {
-	dropped := map[string]bool{}
-	for _, id := range m.DropList(draft.ID) {
+	return postableCounts(draft.Findings, dropSet(m.DropList(draft.ID)))
+}
+
+func dropSet(ids []string) map[string]bool {
+	dropped := make(map[string]bool, len(ids))
+	for _, id := range ids {
 		dropped[id] = true
 	}
-	for _, f := range draft.Findings {
+	return dropped
+}
+
+func postableCounts(findings []finding.Finding, dropped map[string]bool) (kept, total int) {
+	for _, f := range findings {
 		if !isPostableKind(f.Kind) {
 			continue
 		}

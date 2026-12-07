@@ -36,6 +36,9 @@ func openAIChatPayload(req Request) map[string]any {
 	if req.Effort != "" {
 		payload["reasoning_effort"] = req.Effort
 	}
+	if req.MaxTokens > 0 {
+		payload["max_completion_tokens"] = req.MaxTokens
+	}
 	return payload
 }
 

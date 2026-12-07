@@ -4,15 +4,22 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"image/png"
+	"io"
+	"net"
+	"net/http"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
+	"unicode/utf16"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/finding"
+	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/store"
@@ -26,7 +33,13 @@ type fakeClient struct {
 	metrics      api.Metrics
 	cfg          store.Config
 	hasCfg       bool
+	cfgErr       error
+	saveErr      error
 	statusErr    error
+	jobsErr      error
+	pullsErr     error
+	draftsErr    error
+	metricsErr   error
 	previewDrops []string
 	previewIDs   []string
 	postDrops    []string
@@ -34,17 +47,49 @@ type fakeClient struct {
 	retried      []int64
 	retryErrs    map[int64]error
 	postErr      error
+	githubLogin  string
+	identityErr  error
+}
+
+func TestRepoAccessPanelFromDaemonStatus(t *testing.T) {
+	access := gh.RepoAccess{Repo: "o/r", Reviewer: "reviewer", ReadPulls: gh.AccessAvailable, WriteReview: gh.AccessPending,
+		CheckedAt: time.Now(), SettingsURL: "https://github.com/o/r/settings/access", InviteURL: "https://github.com/o/r/invitations", Blocked: true}
+	client := &fakeClient{status: api.Status{Language: "en", RepoAccess: []gh.RepoAccess{access}}}
+	m := NewModel(client)
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	status, _, _, _, _, _ := m.Snapshot()
+	if len(status.RepoAccess) != 1 || status.RepoAccess[0] != access {
+		t.Fatalf("daemon diagnostics not available to tray: %+v", status.RepoAccess)
+	}
+	if got := m.repoAccessText(status.RepoAccess[0]); got != "Read PRs: Available · Submit reviews: Pending invitation · Polling, scheduling and publishing paused" {
+		t.Fatal(got)
+	}
+	_ = ui.Render(func(c *ui.Context) { m.repoAccessPanel(c, status.RepoAccess) }, 900, 300, 1)
+	access.Reviewer = ""
+	if got, want := repoAccessHeading(access), "o/r · "+access.CheckedAt.Local().Format(time.DateTime); got != want {
+		t.Fatalf("empty reviewer heading = %q, want %q", got, want)
+	}
 }
 
 func (f *fakeClient) Status(context.Context) (api.Status, error) { return f.status, f.statusErr }
 func (f *fakeClient) Jobs(context.Context) ([]store.Job, error) {
-	return append([]store.Job(nil), f.jobs...), nil
+	return append([]store.Job(nil), f.jobs...), f.jobsErr
+}
+func (f *fakeClient) Job(_ context.Context, id int64) (store.Job, error) {
+	for _, job := range f.jobs {
+		if job.ID == id {
+			return job, nil
+		}
+	}
+	return store.Job{}, store.ErrJobNotFound
 }
 func (f *fakeClient) Pulls(context.Context) ([]store.Pull, error) {
-	return append([]store.Pull(nil), f.pulls...), nil
+	return append([]store.Pull(nil), f.pulls...), f.pullsErr
 }
 func (f *fakeClient) Drafts(context.Context) ([]store.Draft, error) {
-	return append([]store.Draft(nil), f.drafts...), nil
+	return append([]store.Draft(nil), f.drafts...), f.draftsErr
 }
 func (f *fakeClient) DraftPreview(_ context.Context, id string, drop []string) (store.Draft, string, error) {
 	f.previewIDs = append(f.previewIDs, id)
@@ -56,7 +101,7 @@ func (f *fakeClient) DraftPreview(_ context.Context, id string, drop []string) (
 	}
 	return store.Draft{ID: id}, "preview", nil
 }
-func (f *fakeClient) EnqueueJob(context.Context, string, string, string, string, string, bool) (int64, error) {
+func (f *fakeClient) EnqueueJob(context.Context, string, string, string, string, string, string, bool) (int64, error) {
 	return 1, nil
 }
 func (f *fakeClient) RetryJob(_ context.Context, id int64) error {
@@ -72,19 +117,584 @@ func (f *fakeClient) PostDraft(_ context.Context, id string, drop []string) (run
 func (f *fakeClient) DiscardDraft(context.Context, string) error { return nil }
 func (f *fakeClient) Pause(context.Context) error                { return nil }
 func (f *fakeClient) Resume(context.Context) error               { return nil }
-func (f *fakeClient) Config(context.Context) (api.ConfigSnapshot, error) {
-	if f.hasCfg {
-		return api.ConfigSnapshot{Config: f.cfg, Path: "/tmp/margo/config.json"}, nil
-	}
-	return api.ConfigSnapshot{Config: store.DefaultConfig(), Path: "/tmp/margo/config.json"}, nil
+func (f *fakeClient) GitHubIdentity(context.Context) (string, error) {
+	return f.githubLogin, f.identityErr
 }
-func (f *fakeClient) SaveConfig(_ context.Context, cfg store.Config) (api.ConfigSnapshot, error) {
+func (f *fakeClient) Config(context.Context) (api.ConfigSnapshot, error) {
+	if f.cfgErr != nil {
+		return api.ConfigSnapshot{Path: "/tmp/margo/config.json"}, f.cfgErr
+	}
+	if f.hasCfg {
+		return api.ConfigSnapshot{Config: f.cfg, Path: "/tmp/margo/config.json", Revision: "current"}, nil
+	}
+	return api.ConfigSnapshot{Config: store.DefaultConfig(), Path: "/tmp/margo/config.json", Revision: "current"}, nil
+}
+func (f *fakeClient) SaveConfig(_ context.Context, cfg store.Config, revision string) (api.ConfigSnapshot, error) {
+	if f.saveErr != nil {
+		return api.ConfigSnapshot{}, f.saveErr
+	}
+	if revision != "current" {
+		return api.ConfigSnapshot{}, store.ErrConfigConflict
+	}
 	f.cfg = cfg
 	f.hasCfg = true
-	return api.ConfigSnapshot{Config: cfg, Path: "/tmp/margo/config.json"}, nil
+	return api.ConfigSnapshot{Config: cfg, Path: "/tmp/margo/config.json", Revision: "current"}, nil
 }
 func (f *fakeClient) Metrics(context.Context) (api.Metrics, error) {
-	return f.metrics, nil
+	return f.metrics, f.metricsErr
+}
+
+type stalledJobsClient struct {
+	*countingClient
+	stallJobs  bool
+	pullsCalls int
+}
+
+func (c *stalledJobsClient) Jobs(ctx context.Context) ([]store.Job, error) {
+	if c.stallJobs {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return c.fakeClient.Jobs(ctx)
+}
+
+func (c *stalledJobsClient) Pulls(ctx context.Context) ([]store.Pull, error) {
+	c.pullsCalls++
+	return c.fakeClient.Pulls(ctx)
+}
+
+func TestRefreshDeadlineDoesNotStarveHealthyPanels(t *testing.T) {
+	f := &stalledJobsClient{countingClient: &countingClient{fakeClient: &fakeClient{
+		jobs:   []store.Job{{ID: 1}},
+		pulls:  []store.Pull{{Number: 2}},
+		drafts: []store.Draft{{ID: "last-good"}},
+	}}}
+	m := NewModel(f)
+	m.SetWindowVisible(true)
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	f.stallJobs = true
+	f.pulls = []store.Pull{{Number: 3}}
+	f.drafts = []store.Draft{{ID: "updated"}}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*refreshTimeout)
+	defer cancel()
+	if _, err := m.Refresh(ctx); err != nil || ctx.Err() != nil {
+		t.Fatalf("refresh used more than its own budget: err=%v caller=%v", err, ctx.Err())
+	}
+	_, jobs, pulls, drafts, _, online, refresh := m.refreshSnapshot()
+	if !online || f.pullsCalls != 2 || f.configCalls.Load() != 2 || f.metricsCalls.Load() != 2 ||
+		len(jobs) != 1 || jobs[0].ID != 1 || len(pulls) != 1 || pulls[0].Number != 3 || len(drafts) != 1 || drafts[0].ID != "updated" {
+		t.Fatalf("healthy panels did not refresh independently: online=%v jobs=%v pulls=%v drafts=%v calls=%d/%d/%d",
+			online, jobs, pulls, drafts, f.pullsCalls, f.configCalls.Load(), f.metricsCalls.Load())
+	}
+	if !errors.Is(refresh.jobs.err, context.DeadlineExceeded) || refresh.jobs.lastSuccess.IsZero() {
+		t.Fatalf("timed-out jobs were not marked stale: %+v", refresh.jobs)
+	}
+	for _, freshness := range []panelFreshness{refresh.pulls, refresh.drafts, refresh.metrics} {
+		if freshness.err != nil || freshness.lastSuccess.IsZero() {
+			t.Fatalf("healthy panel was marked stale: %+v", freshness)
+		}
+	}
+	f.stallJobs = false
+	if _, err := m.Refresh(context.Background()); err != nil || strings.Contains(m.Tooltip(), m.Text("refreshDegraded")) {
+		t.Fatalf("next refresh did not recover: %v, %q", err, m.Tooltip())
+	}
+}
+
+type timedStatusClient struct {
+	*fakeClient
+	statusDeadline time.Time
+	jobsDeadline   time.Time
+}
+
+func (c *timedStatusClient) Status(ctx context.Context) (api.Status, error) {
+	c.statusDeadline, _ = ctx.Deadline()
+	time.Sleep(20 * time.Millisecond)
+	return c.fakeClient.Status(ctx)
+}
+
+func (c *timedStatusClient) Jobs(ctx context.Context) ([]store.Job, error) {
+	c.jobsDeadline, _ = ctx.Deadline()
+	return c.fakeClient.Jobs(ctx)
+}
+
+func TestRefreshGivesPanelsTheirOwnBudgetAfterStatus(t *testing.T) {
+	f := &timedStatusClient{fakeClient: &fakeClient{}}
+	if _, err := NewModel(f).Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if f.statusDeadline.IsZero() || f.jobsDeadline.Sub(f.statusDeadline) < 20*time.Millisecond {
+		t.Fatalf("jobs inherited the probe deadline: status=%v jobs=%v", f.statusDeadline, f.jobsDeadline)
+	}
+}
+
+func TestHiddenMetricsDoesNotKeepTooltipDegraded(t *testing.T) {
+	for _, metricsErr := range []error{nil, errors.New("metrics read failed")} {
+		ctx := context.Background()
+		f := &countingClient{fakeClient: &fakeClient{metricsErr: metricsErr}}
+		m := NewModel(f)
+		if _, err := m.Refresh(ctx); err != nil {
+			t.Fatal(err)
+		}
+		_, _, _, _, _, _, initial := m.refreshSnapshot()
+		f.statusErr = api.ErrNotRunning
+		if _, err := m.Refresh(ctx); !errors.Is(err, api.ErrNotRunning) {
+			t.Fatalf("status failure: %v", err)
+		}
+		f.statusErr = nil
+		if _, err := m.Refresh(ctx); err != nil {
+			t.Fatal(err)
+		}
+		_, _, _, _, _, _, recovered := m.refreshSnapshot()
+		if f.metricsCalls.Load() != 1 || recovered.metrics.err != metricsErr ||
+			recovered.metrics.lastSuccess != initial.metrics.lastSuccess ||
+			strings.Contains(m.Tooltip(), m.Text("refreshDegraded")) {
+			t.Fatalf("hidden recovery: calls=%d metrics=%+v tooltip=%q", f.metricsCalls.Load(), recovered.metrics, m.Tooltip())
+		}
+		m.SetWindowVisible(true)
+		if got := strings.Contains(m.Tooltip(), m.Text("refreshDegraded")); got != (metricsErr != nil) {
+			t.Fatalf("visible metrics warning: %q", m.Tooltip())
+		}
+	}
+}
+
+type configReadClient struct {
+	fakeClient
+	snapshot api.ConfigSnapshot
+	err      error
+}
+
+func (f *configReadClient) Config(context.Context) (api.ConfigSnapshot, error) {
+	return f.snapshot, f.err
+}
+
+func TestRefreshAdoptsConfigRepairSnapshot(t *testing.T) {
+	ctx := context.Background()
+	f := &configReadClient{err: errors.New("cannot read config")}
+	m := NewModel(f)
+	m.SetWindowVisible(true)
+	refresh := func() bool {
+		t.Helper()
+		if _, err := m.Refresh(ctx); err != nil {
+			t.Fatal(err)
+		}
+		ready, _ := m.syncConfigFormUI()
+		return ready
+	}
+	if refresh() || m.configLoadError() != f.err {
+		t.Fatal("initial read failure should leave the form not ready and expose the error")
+	}
+	f.err = &api.Error{Status: http.StatusBadRequest, Message: "invalid idle_timeout"}
+	f.snapshot = api.ConfigSnapshot{
+		Config: store.Config{Model: "retained"}, Revision: "corrupt",
+		ActiveGitHubUser: "alice", RestartRequired: true,
+	}
+	if !refresh() || m.cfgForm.Model != "retained" || m.cfgRevision != "corrupt" || m.configLoadError() != f.err {
+		t.Fatal("repair snapshot should populate the form and retain the read error")
+	}
+	snap, _ := m.ConfigAndMetrics()
+	if snap.ActiveGitHubUser != "alice" || !snap.RestartRequired {
+		t.Fatalf("missing identity metadata: %#v", snap)
+	}
+	f.err = nil
+	f.snapshot.Revision = "repaired"
+	if !refresh() || m.cfgRevision != "repaired" || m.configLoadError() != nil {
+		t.Fatal("successful refresh should clear the read error")
+	}
+}
+
+func TestBackgroundConfigRepairPreservesDirtyFormUntilReload(t *testing.T) {
+	ctx := context.Background()
+	cfg := store.DefaultConfig()
+	cfg.Repos = []store.RepoConfig{{Name: "acme/widget"}}
+	f := &configReadClient{snapshot: api.ConfigSnapshot{Config: cfg, Revision: "original"}}
+	m := NewModel(f)
+	m.SetWindowVisible(true)
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	m.syncConfigFormUI()
+	formGen := m.cfgFormGen
+	m.cfgForm.Repos[0].Watch = true
+	m.editingRepoPaths["acme/widget"] = true
+	m.cfgForm.Repos[0].Path = "/unsaved"
+	m.cfgDirty = true
+
+	f.snapshot.Revision = "corrupt"
+	f.err = &api.Error{Status: http.StatusBadRequest, Message: "invalid idle_timeout"}
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	m.syncConfigFormUI()
+	if !m.cfgDirty || m.cfgForm.Repos[0].Path != "/unsaved" || m.cfgRevision != "original" || m.cfgFormGen != formGen {
+		t.Fatalf("background repair replaced dirty form: dirty=%v path=%q revision=%q generation=%d", m.cfgDirty, m.cfgForm.Repos[0].Path, m.cfgRevision, m.cfgFormGen)
+	}
+	if m.configLoadError() != f.err || m.canRepairConfigForm() {
+		t.Fatal("config error should be visible and the old form must not be treated as a repair form")
+	}
+
+	if err := m.prepareConfigReload()(ctx); !errors.Is(err, f.err) {
+		t.Fatalf("reload: got %v, want %v", err, f.err)
+	}
+	m.syncConfigFormUI()
+	if m.cfgDirty || m.cfgForm.Repos[0].Path != "" || m.cfgRevision != "corrupt" || !m.canRepairConfigForm() {
+		t.Fatal("explicit reload did not install the repair form")
+	}
+}
+
+func TestConfigPagesKeepDirtyFieldsVisibleDuringReadFailures(t *testing.T) {
+	ctx := context.Background()
+	cfg := store.DefaultConfig()
+	cfg.Repos = []store.RepoConfig{{Name: "acme/widget"}}
+	f := &configReadClient{
+		fakeClient: fakeClient{status: api.Status{Language: "en"}},
+		snapshot:   api.ConfigSnapshot{Config: cfg, Revision: "original"},
+	}
+	m := NewModel(f)
+	m.SetWindowVisible(true)
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	m.syncConfigFormUI()
+	m.customModelOpen = true
+	m.cfgForm.Model = "unsaved-model"
+	m.cfgForm.Repos[0].Watch = true
+	m.editingRepoPaths["acme/widget"] = true
+	m.cfgForm.Repos[0].Path = "/unsaved"
+	m.cfgDirty = true
+
+	for _, tc := range []struct {
+		name      string
+		statusErr error
+		configErr error
+		revision  string
+	}{
+		{name: "offline", statusErr: api.ErrNotRunning},
+		{name: "config timeout", configErr: context.DeadlineExceeded},
+		{name: "repair snapshot", configErr: &api.Error{Status: http.StatusBadRequest, Message: "invalid idle_timeout"}, revision: "corrupt"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f.statusErr, f.err, f.snapshot.Revision = tc.statusErr, tc.configErr, tc.revision
+			if _, err := m.Refresh(ctx); !errors.Is(err, tc.statusErr) {
+				t.Fatalf("refresh: got %v, want %v", err, tc.statusErr)
+			}
+			for _, page := range []struct {
+				id    int
+				value string
+			}{{PageConfig, "unsaved-model"}, {PageRepos, "/unsaved"}} {
+				m.SetActivePage(page.id)
+				view := ui.NewTester(m.View, 1360, 1300)
+				found := false
+				for _, field := range view.AccessAll() {
+					if field.Role == ui.RoleTextField && field.Value == page.value && field.Disabled {
+						found = true
+						break
+					}
+				}
+				_, discard := view.Find(m.Text("cfgDiscardReload"))
+				_, reload := view.Find(m.Text("cfgReload"))
+				_, save := view.Find(m.Text("cfgSave"))
+				if !found || !discard || reload || save {
+					t.Errorf("page %d: read-only edited field=%v discard and reload=%v plain reload=%v save=%v", page.id, found, discard, reload, save)
+				}
+			}
+		})
+	}
+}
+
+func TestFirstConfigRepairShowsReadErrorNotUnavailable(t *testing.T) {
+	f := &configReadClient{
+		fakeClient: fakeClient{status: api.Status{Language: "en"}},
+		snapshot:   api.ConfigSnapshot{Config: store.DefaultConfig(), Revision: "corrupt"},
+		err:        &api.Error{Status: http.StatusBadRequest, Message: "invalid idle_timeout"},
+	}
+	m := NewModel(f)
+	m.SetActivePage(PageConfig)
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	view := ui.NewTester(m.View, 1180, 760)
+	_, warning := view.Find("Config read failed: invalid idle_timeout")
+	_, save := view.Find(m.Text("cfgSave"))
+	if !warning || !save || view.HasText("Config unavailable") {
+		t.Fatalf("first repair: read error=%v save=%v unavailable=%v", warning, save, view.HasText("Config unavailable"))
+	}
+}
+
+func TestConfigRepairSnapshotRequiresExplicitSave(t *testing.T) {
+	ctx := context.Background()
+	cfg := store.DefaultConfig()
+	cfg.Repos = []store.RepoConfig{{Name: "acme/widget", Path: "/repo", Watch: true}}
+	f := &configReadClient{
+		snapshot: api.ConfigSnapshot{Config: cfg, Revision: "current"},
+		err:      &api.Error{Status: http.StatusBadRequest, Message: "invalid idle_timeout"},
+	}
+	m := NewModel(f)
+	m.SetWindowVisible(true)
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if ready, _ := m.syncConfigFormUI(); !ready {
+		t.Fatal("recovery snapshot was not available for editing")
+	}
+	if !m.canRepairConfigForm() {
+		t.Fatal("current repair form should be editable despite the read error")
+	}
+	m.cfgForm.Repos[0].Watch = false
+	m.autoSaveForm()
+	if !m.cfgDirty || m.cfgSaveSeq != 0 {
+		t.Fatal("editing a recovery form should mark it dirty without scheduling a save")
+	}
+
+	// A successful background read cannot replace a dirty form.
+	corrupt := f.snapshot
+	f.snapshot.Revision, f.err = "repaired", nil
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	m.syncConfigFormUI()
+	m.autoSaveForm()
+	if m.cfgRevision != corrupt.Revision || m.cfgSaveSeq != 0 {
+		t.Fatal("the dirty recovery form must still require explicit save")
+	}
+
+	f.snapshot = corrupt
+	edited, err := m.cfgForm.toConfig(m.cfgBase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.prepareConfigSave(edited, m.cfgRevision)(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !f.hasCfg || len(f.cfg.Repos) != 1 || f.cfg.Repos[0].Watch {
+		t.Fatalf("explicit save did not write the edit: %#v", f.cfg.Repos)
+	}
+}
+
+func TestSaveRepoPathInRecoveryForm(t *testing.T) {
+	ctx := context.Background()
+	cfg := store.DefaultConfig()
+	cfg.Repos = []store.RepoConfig{{Name: "acme/widget", Path: "/old", Watch: true}}
+	f := &configReadClient{
+		snapshot: api.ConfigSnapshot{Config: cfg, Revision: "current"},
+		err:      &api.Error{Status: http.StatusBadRequest, Message: "invalid idle_timeout"},
+	}
+	m := NewModel(f)
+	m.SetWindowVisible(true)
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if ready, _ := m.syncConfigFormUI(); !ready {
+		t.Fatal("recovery snapshot was not available for editing")
+	}
+
+	m.cfgForm.Repos[0].Path = "/new"
+	m.editingRepoPaths["acme/widget"] = true
+	done := make(chan struct{})
+	m.Redraw = func() { close(done) }
+	m.saveRepoPath(m.cfgForm.Repos[0])
+	if m.cfgSaveSeq == 0 {
+		t.Fatal("inline Save Config did not schedule a save")
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for inline Save Config")
+	}
+	if !f.hasCfg || len(f.cfg.Repos) != 1 || f.cfg.Repos[0].Path != "/new" {
+		t.Fatalf("inline Save Config did not write the edited path: %#v", f.cfg.Repos)
+	}
+}
+
+func TestPartialRefreshKeepsLastGoodPanels(t *testing.T) {
+	ctx := context.Background()
+	f := &fakeClient{
+		status:  api.Status{Language: "en"},
+		jobsErr: errors.New("job DB failed"),
+		pulls:   []store.Pull{{Number: 1}},
+		drafts:  []store.Draft{{ID: "first"}},
+	}
+	m := NewModel(f)
+	m.SetWindowVisible(true)
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, _, err, online, state := m.refreshSnapshot()
+	if !online || err != nil || m.panelWarning("jobs", state.jobs) != "Job queue unavailable: job DB failed" || m.panelWarning("pull requests", state.pulls) != "" {
+		t.Fatalf("initial partial refresh: online=%v err=%v freshness=%+v", online, err, state)
+	}
+
+	lastPullSuccess := state.pulls.lastSuccess
+	f.jobs, f.jobsErr = []store.Job{{ID: 2}}, nil
+	f.pulls, f.pullsErr = []store.Pull{{Number: 2}}, errors.New("pull DB failed")
+	f.drafts, f.draftsErr = []store.Draft{{ID: "second"}}, errors.New("draft read failed")
+	f.metricsErr = errors.New("metrics read failed")
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_, jobs, pulls, drafts, err, online, state := m.refreshSnapshot()
+	if !online || err != nil || len(jobs) != 1 || jobs[0].ID != 2 || len(pulls) != 1 || pulls[0].Number != 1 || len(drafts) != 1 || drafts[0].ID != "first" {
+		t.Fatalf("partial refresh did not apply panels independently: online=%v err=%v jobs=%v pulls=%v drafts=%v", online, err, jobs, pulls, drafts)
+	}
+	if state.pulls.lastSuccess != lastPullSuccess || state.drafts.err != f.draftsErr || state.metrics.err != f.metricsErr || state.jobs.err != nil {
+		t.Fatalf("wrong panel freshness: %+v", state)
+	}
+	if got := m.panelWarning("pull requests", state.pulls); !strings.Contains(got, "stale (last refreshed "+lastPullSuccess.Local().Format("2006-01-02 15:04:05")+")") || !strings.Contains(got, "pull DB failed") {
+		t.Fatalf("stale warning: %q", got)
+	}
+
+	f.pullsErr, f.draftsErr, f.metricsErr = nil, nil, nil
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_, _, pulls, drafts, _, online, state = m.refreshSnapshot()
+	if !online || len(pulls) != 1 || pulls[0].Number != 2 || len(drafts) != 1 || drafts[0].ID != "second" || state.pulls.err != nil || state.drafts.err != nil || state.metrics.err != nil {
+		t.Fatalf("recovery: online=%v freshness=%+v pulls=%v drafts=%v", online, state, pulls, drafts)
+	}
+}
+
+func TestServiceStartupAndReachability(t *testing.T) {
+	f := &fakeClient{status: api.Status{Language: "en"}, statusErr: api.ErrNotRunning}
+	m := NewModel(f)
+	label := func() string {
+		_, _, _, _, err, _, state := m.refreshSnapshot()
+		return state.offlineLabel(err)
+	}
+	if label() != "serviceNotReady" || !m.BeginServiceStart() || m.BeginServiceStart() || label() != "serviceStarting" {
+		t.Fatalf("startup did not enter starting state: %q", label())
+	}
+	_, _ = m.Refresh(context.Background())
+	if label() != "serviceStarting" {
+		t.Fatalf("probe obscured startup state: %q", label())
+	}
+	if !hideStartupProbeErrors(label()) || m.tickerError(label(), f.statusErr) != "" {
+		t.Fatal("startup view exposes the raw probe error")
+	}
+	m.FinishServiceStart(errors.New("secret startup error detail"), true)
+	if label() != "serviceStartFailed" || !strings.Contains(m.Tooltip(), "state/serve.log") ||
+		strings.Contains(m.Tooltip(), "secret") || !hideStartupProbeErrors(label()) || m.tickerError(label(), f.statusErr) != m.Text("serviceStartHelp") {
+		t.Fatalf("startup failure: status=%q tooltip=%q", label(), m.Tooltip())
+	}
+
+	if !m.BeginServiceStart() {
+		t.Fatal("cannot retry startup")
+	}
+	m.FinishServiceStart(nil, true)
+	if label() != "serviceStarting" || m.BeginServiceStart() {
+		t.Fatalf("startup exited early after discovery: status=%q", label())
+	}
+	f.statusErr = nil
+	if _, err := m.Refresh(context.Background()); err != nil || m.TrayState() == StateOffline {
+		t.Fatalf("did not recover: state=%v err=%v", m.TrayState(), err)
+	}
+	f.statusErr = context.DeadlineExceeded
+	_, _ = m.Refresh(context.Background())
+	_, _, _, _, _, online, state := m.refreshSnapshot()
+	if label() != "serviceOffline" || online || state.jobs.lastSuccess.IsZero() || state.jobs.err != context.DeadlineExceeded {
+		t.Fatalf("failed probe did not mark last good data stale: status=%q freshness=%+v", label(), state)
+	}
+}
+
+func TestRefreshDefersDraftNotificationsUntilDraftsRecover(t *testing.T) {
+	ctx := context.Background()
+	f := &fakeClient{jobs: []store.Job{{ID: 1, Status: store.JobStatusRunning}}}
+	m := NewModel(f)
+	_, _ = m.Refresh(ctx)
+
+	f.jobs[0].Status = store.JobStatusDone
+	f.jobs[0].DraftID = "draft"
+	f.draftsErr = errors.New("drafts unavailable")
+	if events, err := m.Refresh(ctx); len(events) != 0 || err != nil {
+		t.Fatalf("notified without a fresh draft list: %v, %v", events, err)
+	}
+
+	f.draftsErr = nil
+	f.drafts = []store.Draft{{ID: "draft", Status: store.DraftOpen}}
+	events, err := m.Refresh(ctx)
+	if err != nil || len(events) != 1 {
+		t.Fatalf("refresh lost draft notification: %v, %v", events, err)
+	}
+	if event, ok := events[0].(EventDraftReady); !ok || event.DraftID != "draft" {
+		t.Fatalf("unexpected notification: %#v", events[0])
+	}
+}
+
+func TestInitialDiscoveryErrorRemainsVisibleUntilRecovery(t *testing.T) {
+	f := &fakeClient{statusErr: api.ErrNotRunning}
+	m := NewModel(f)
+	if !m.BeginServiceStart() {
+		t.Fatal("could not begin first discovery")
+	}
+	discoveryErr := errors.New("invalid margo service discovery file")
+	m.FinishServiceStart(discoveryErr, false)
+	if _, err := m.Refresh(context.Background()); !errors.Is(err, api.ErrNotRunning) {
+		t.Fatalf("expected unset client status failure: %v", err)
+	}
+	_, _, _, _, lastErr, online, state := m.refreshSnapshot()
+	label := state.offlineLabel(lastErr)
+	if online || label != "serviceOffline" || m.tickerError(label, lastErr) != discoveryErr.Error() {
+		t.Fatalf("discovery cause hidden: online=%v label=%q error=%v", online, label, lastErr)
+	}
+	if !m.BeginServiceStart() {
+		t.Fatal("could not retry discovery after failure")
+	}
+	m.FinishServiceStart(nil, false)
+	f.statusErr = nil
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, _, lastErr, online, _ = m.refreshSnapshot()
+	if !online || lastErr != nil {
+		t.Fatalf("successful rediscovery did not clear the diagnostic: online=%v error=%v", online, lastErr)
+	}
+}
+
+func TestRefreshNotifiesRetriedJobErrorsEvenWhenDraftsFail(t *testing.T) {
+	ctx := context.Background()
+	f := &fakeClient{jobs: []store.Job{{ID: 1, Status: store.JobStatusRunning}}}
+	m := NewModel(f)
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for i, failure := range []string{"first failure", "retry failure"} {
+		if i == 1 {
+			f.draftsErr = errors.New("drafts unavailable")
+			f.jobs[0].Status = store.JobStatusRunning
+			if events, err := m.Refresh(ctx); err != nil || len(events) != 0 {
+				t.Fatalf("retry running: events=%v err=%v", events, err)
+			}
+		}
+		f.jobs[0].Status = store.JobStatusError
+		f.jobs[0].Error = failure
+		events, err := m.Refresh(ctx)
+		if err != nil || len(events) != 1 {
+			t.Fatalf("%s: events=%v err=%v", failure, events, err)
+		}
+		if event, ok := events[0].(EventJobError); !ok || event.JobID != 1 || event.Error != failure {
+			t.Fatalf("unexpected job notification: %#v", events[0])
+		}
+	}
+	f.draftsErr = nil
+	if events, err := m.Refresh(ctx); err != nil || len(events) != 0 {
+		t.Fatalf("draft recovery repeated job error: events=%v err=%v", events, err)
+	}
+}
+
+func TestRefreshWarningsAreOnlyShownOnline(t *testing.T) {
+	f := &fakeClient{jobsErr: errors.New("jobs unavailable")}
+	m := NewModel(f)
+	_, _ = m.Refresh(context.Background())
+	_, _, _, _, _, online, refresh := m.refreshSnapshot()
+	if messages := m.refreshWarningMessages(online, refresh); len(messages) != 1 || !strings.Contains(messages[0], "jobs unavailable") {
+		t.Fatalf("online warnings: %v", messages)
+	}
+	f.statusErr = errors.New("service unreachable")
+	_, _ = m.Refresh(context.Background())
+	_, _, _, _, _, online, refresh = m.refreshSnapshot()
+	if messages := m.refreshWarningMessages(online, refresh); len(messages) != 0 {
+		t.Fatalf("offline duplicated the probe error in panel warnings: %v", messages)
+	}
 }
 
 func draft(id string) store.Draft {
@@ -135,6 +745,130 @@ func TestRefreshEventsAndOffline(t *testing.T) {
 	}
 }
 
+func TestRefreshAutoPostFailure(t *testing.T) {
+	for _, draftStatus := range []string{store.DraftOpen, store.DraftStale} {
+		t.Run(draftStatus, func(t *testing.T) {
+			f := &fakeClient{status: api.Status{Language: "en"}, jobs: []store.Job{{ID: 1, Repo: "o/r", Number: 7, Status: store.JobStatusRunning}}}
+			m := NewModel(f)
+			ctx := context.Background()
+			if _, err := m.Refresh(ctx); err != nil {
+				t.Fatal(err)
+			}
+			f.jobs[0].Status = store.JobStatusDone
+			f.jobs[0].DraftID = "d1"
+			f.jobs[0].PublishStatus = store.JobPublishFailed
+			f.jobs[0].PublishError = "GitHub unavailable"
+			d := draft("d1")
+			d.Status = draftStatus
+			f.drafts = []store.Draft{d}
+			events, err := m.Refresh(ctx)
+			if err != nil || len(events) != 1 {
+				t.Fatalf("events=%#v err=%v", events, err)
+			}
+			_, body, _ := NotificationText("en", events[0])
+			if !strings.Contains(body, "could not auto-post") || !strings.Contains(body, "GitHub unavailable") {
+				t.Fatalf("notification: %q", body)
+			}
+			if m.TrayState() != StateError || !strings.Contains(m.Tooltip(), "1 errors") {
+				t.Fatalf("state=%v tooltip=%q", m.TrayState(), m.Tooltip())
+			}
+			groups := m.Groups()
+			if len(groups) != 1 || len(groups[0].Items) != 1 || groups[0].Items[0].Badge != BadgeError || !matchesTab(groups[0].Items[0], 3) {
+				t.Fatalf("error groups: %+v", groups)
+			}
+			if events, err := m.Refresh(ctx); err != nil || len(events) != 0 {
+				t.Fatalf("repeated events=%#v err=%v", events, err)
+			}
+		})
+	}
+}
+
+func TestPostedDraftClearsActiveAutoPostFailure(t *testing.T) {
+	d := draft("d1")
+	job := store.Job{
+		ID: 1, Repo: "o/r", Number: 7, Status: store.JobStatusDone, DraftID: d.ID,
+		JobPublication: store.JobPublication{PublishStatus: store.JobPublishFailed, PublishError: "GitHub unavailable"},
+	}
+	f := &fakeClient{
+		status: api.Status{Language: "en"},
+		jobs:   []store.Job{job},
+		drafts: []store.Draft{d},
+		pulls:  []store.Pull{{Repo: "o/r", Number: 7, Tracked: true, State: "open", Eligible: true}},
+	}
+	m := NewModel(f)
+	ctx := context.Background()
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if m.TrayState() != StateError || !matchesQueueFilter(job, 3, resolvedDrafts(f.drafts)) {
+		t.Fatal("expected an active publication failure before posting")
+	}
+	if err := m.PreparePublish(ctx, d.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.ConfirmPublish(ctx, m.publishState()); err != nil {
+		t.Fatal(err)
+	}
+	f.drafts[0].Status = store.DraftPosted
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if m.TrayState() != StateIdle || !strings.Contains(m.Tooltip(), "0 errors") || matchesQueueFilter(job, 3, resolvedDrafts(f.drafts)) {
+		t.Fatalf("publication failure still active: state=%v tooltip=%q", m.TrayState(), m.Tooltip())
+	}
+	groups := m.Groups()
+	item := groups[0].Items[0]
+	if item.Badge == BadgeError || matchesTab(item, 3) || len(item.Jobs) != 1 || item.Jobs[0].JobPublication.PublishError != job.PublishError {
+		t.Fatalf("expected a historical publication failure only: %+v", item)
+	}
+}
+
+type interruptedPreviewClient struct {
+	*fakeClient
+	cancel context.CancelFunc
+}
+
+func (f *interruptedPreviewClient) DraftPreview(ctx context.Context, id string, drop []string) (store.Draft, string, error) {
+	if id == "blocked" && f.cancel != nil {
+		f.cancel()
+		return store.Draft{}, "", ctx.Err()
+	}
+	return f.fakeClient.DraftPreview(ctx, id, drop)
+}
+
+func TestRefreshInterruptedPreviewDoesNotRepeatDraftNotification(t *testing.T) {
+	f := &interruptedPreviewClient{fakeClient: &fakeClient{jobs: []store.Job{
+		{ID: 1, Status: store.JobStatusRunning, DraftID: "ready"},
+		{ID: 2, Status: store.JobStatusRunning, DraftID: "blocked"},
+	}}}
+	m := NewModel(f)
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	f.jobs[0].Status, f.jobs[1].Status = store.JobStatusDone, store.JobStatusDone
+	f.drafts = []store.Draft{{ID: "ready", Status: store.DraftOpen}, {ID: "blocked", Status: store.DraftPosted}}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f.cancel = cancel
+	events, err := m.Refresh(ctx)
+	if err != nil || len(events) != 1 || ctx.Err() == nil {
+		t.Fatalf("first refresh: events=%v err=%v context=%v", events, err, ctx.Err())
+	}
+	if event, ok := events[0].(EventDraftReady); !ok || event.JobID != 1 {
+		t.Fatalf("first event: %#v", events[0])
+	}
+
+	f.cancel = nil
+	f.drafts[0].Status = store.DraftPosted
+	events, err = m.Refresh(context.Background())
+	if err != nil || len(events) != 1 {
+		t.Fatalf("only the interrupted candidate should notify: events=%v err=%v", events, err)
+	}
+	if event, ok := events[0].(EventDraftPosted); !ok || event.JobID != 2 {
+		t.Fatalf("retried event: %#v", events[0])
+	}
+}
+
 func TestRefreshPostedDraftEvent(t *testing.T) {
 	posted := draft("d1")
 	posted.Status = store.DraftPosted
@@ -163,6 +897,34 @@ func TestRefreshPostedDraftEvent(t *testing.T) {
 	}
 	if len(f.previewIDs) != 1 {
 		t.Fatalf("repeated preview ids %#v", f.previewIDs)
+	}
+}
+
+func TestRetryAllReadsCurrentJobsAfterPartialRefresh(t *testing.T) {
+	ctx := context.Background()
+	f := &fakeClient{jobs: []store.Job{{ID: 1, Status: store.JobStatusError}}}
+	m := NewModel(f)
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	f.status.Jobs = map[string]int{store.JobStatusError: 2}
+	f.jobs = []store.Job{{ID: 2, Status: store.JobStatusError}, {ID: 3, Status: store.JobStatusError}}
+	f.jobsErr = errors.New("job list unavailable")
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	status, jobs, _, _, _, online := m.Snapshot()
+	if !online || status.Jobs[store.JobStatusError] != 2 || len(jobs) != 1 || jobs[0].ID != 1 {
+		t.Fatalf("expected fresh status and stale jobs: online=%v status=%+v jobs=%+v", online, status, jobs)
+	}
+	if err := m.RetryAll(ctx); !errors.Is(err, f.jobsErr) || len(f.retried) != 0 {
+		t.Fatalf("Retry All used stale jobs: error=%v retried=%v", err, f.retried)
+	}
+
+	f.jobsErr = nil
+	if err := m.RetryAll(ctx); err != nil || !reflect.DeepEqual(f.retried, []int64{2, 3}) {
+		t.Fatalf("Retry All did not use the recovered job list: error=%v retried=%v", err, f.retried)
 	}
 }
 
@@ -236,11 +998,12 @@ func TestTrayStatePriorityGroupsAndRetryAll(t *testing.T) {
 
 func TestPublishFlowUsesConfirmedDrops(t *testing.T) {
 	d := draft("d1")
+	d.HeadSHA = "123456789abcdef"
 	f := &fakeClient{status: api.Status{Language: "zh"}, drafts: []store.Draft{d}}
 	m := NewModel(f)
 	m.SetDropped("d1", "s", true)
 	m.SetDropped("d1", "b", true)
-	if err := m.ConfirmPublish(context.Background()); err == nil {
+	if err := m.ConfirmPublish(context.Background(), m.publishState()); err == nil {
 		t.Fatal("unconfirmed publish")
 	}
 	if f.postCalls != 0 {
@@ -253,7 +1016,13 @@ func TestPublishFlowUsesConfirmedDrops(t *testing.T) {
 	if !reflect.DeepEqual(f.previewDrops, want) {
 		t.Fatalf("preview drops %#v", f.previewDrops)
 	}
-	if err := m.ConfirmPublish(context.Background()); err != nil {
+	state := m.publishState()
+	if state == nil || state.draftID != "d1" || state.repo != "o/r" || state.number != 7 ||
+		state.headSHA != d.HeadSHA || state.kept != 0 || state.total != 2 || state.preview != "preview" {
+		t.Fatalf("publish confirmation %+v", state)
+	}
+	m.SetDropped("d1", "b", false)
+	if err := m.ConfirmPublish(context.Background(), state); err != nil {
 		t.Fatal(err)
 	}
 	if f.postCalls != 1 || !reflect.DeepEqual(f.postDrops, want) {
@@ -262,9 +1031,214 @@ func TestPublishFlowUsesConfirmedDrops(t *testing.T) {
 	if got := m.DropList("d1"); len(got) != 0 {
 		t.Fatalf("drops not cleared %#v", got)
 	}
-	open, _, _, warnings := m.ConfirmState()
+	open, warnings := m.publishState() != nil, m.WarningsForPR("o/r", 7)
 	if open || len(warnings) != 1 {
 		t.Fatalf("state %v %#v", open, warnings)
+	}
+}
+
+func TestPublishUsesRenderedSnapshotAfterPreviewReplacement(t *testing.T) {
+	ctx := context.Background()
+	d := draft("d1")
+	f := &fakeClient{drafts: []store.Draft{d}}
+	m := NewModel(f)
+	m.SetDropped(d.ID, "b", true)
+	if err := m.PreparePublish(ctx, d.ID); err != nil {
+		t.Fatal(err)
+	}
+	rendered := m.publishState()
+
+	m.SetDropped(d.ID, "b", false)
+	if err := m.PreparePublish(ctx, d.ID); err != nil {
+		t.Fatal(err)
+	}
+	latest := m.publishState()
+	if latest == nil || latest == rendered || len(latest.drops) != 0 {
+		t.Fatalf("expected replacement preview without drops, got %+v", latest)
+	}
+	if err := m.ConfirmPublish(ctx, rendered); err != nil {
+		t.Fatal(err)
+	}
+	if f.postCalls != 1 || !reflect.DeepEqual(f.postDrops, []string{"b"}) {
+		t.Fatalf("expected rendered drop, got %d posts with drops %#v", f.postCalls, f.postDrops)
+	}
+	if m.publishState() != nil {
+		t.Fatal("posting the rendered snapshot did not close the replacement confirmation for the same draft")
+	}
+	if err := m.ConfirmPublish(ctx, latest); err == nil || f.postCalls != 1 {
+		t.Fatalf("replacement confirmation returned %v with %d post calls", err, f.postCalls)
+	}
+	f.drafts[0].Status = store.DraftPosted
+	if err := m.PreparePublish(ctx, d.ID); err == nil || m.ActionError() != err {
+		t.Fatalf("posted draft returned %v with visible error %v", err, m.ActionError())
+	}
+	if m.publishState() != nil {
+		t.Fatal("preview reopened the posted draft confirmation")
+	}
+	if got := m.WarningsForPR("o/r", 7); len(got) != 0 {
+		t.Fatalf("new preview retained old post warnings: %v", got)
+	}
+	f.drafts[0].Status = store.DraftOpen
+	if err := m.PreparePublish(ctx, d.ID); err != nil {
+		t.Fatal(err)
+	}
+	if confirm := m.publishState(); confirm == nil || confirm.draftID != d.ID || m.ActionError() != nil {
+		t.Fatalf("server reported an open draft but did not reopen cleanly: %+v, %v", confirm, m.ActionError())
+	}
+}
+
+type postingClient struct {
+	*fakeClient
+	beforePostReturns func()
+}
+
+func (f *postingClient) PostDraft(ctx context.Context, id string, drops []string) (runner.PostResult, error) {
+	f.beforePostReturns()
+	return f.fakeClient.PostDraft(ctx, id, drops)
+}
+
+func TestPublishDialogCannotCancelInFlightPost(t *testing.T) {
+	ctx := context.Background()
+	d := draft("d1")
+	f := &postingClient{fakeClient: &fakeClient{drafts: []store.Draft{d}, postErr: errors.New("post failed")}}
+	m := NewModel(f)
+	m.SetDropped(d.ID, "b", true)
+	if err := m.PreparePublish(ctx, d.ID); err != nil {
+		t.Fatal(err)
+	}
+	confirm := m.publishState()
+	f.beforePostReturns = func() {
+		m.CancelPublish()
+		if shown, posting := m.publishDialogState(); shown != confirm || !posting {
+			t.Fatalf("cancel hid the posting confirmation: %+v, posting=%v", shown, posting)
+		}
+		if !m.isPostingDraft(d.ID) || m.isPostingDraft("d2") {
+			t.Fatal("posting did not disable actions for only the affected draft")
+		}
+		if got := m.DropList(d.ID); !reflect.DeepEqual(got, []string{"b"}) {
+			t.Fatalf("in-flight cancellation lost drop selection: %v", got)
+		}
+	}
+	if err := m.ConfirmPublish(ctx, confirm); err != f.postErr {
+		t.Fatalf("post returned %v, want %v", err, f.postErr)
+	}
+	if shown, posting := m.publishDialogState(); shown != confirm || posting {
+		t.Fatalf("failed post did not restore the confirmation: %+v, posting=%v", shown, posting)
+	}
+	m.CancelPublish()
+	if m.publishState() != nil {
+		t.Fatal("confirmation could not be canceled after the post returned")
+	}
+}
+
+func TestPublishConfirmationSingleUse(t *testing.T) {
+	ctx := context.Background()
+	f := &fakeClient{drafts: []store.Draft{draft("d1"), draft("d2")}}
+	m := NewModel(f)
+	if err := m.PreparePublish(ctx, "d1"); err != nil {
+		t.Fatal(err)
+	}
+	confirmed := m.publishState()
+	if err := m.ConfirmPublish(ctx, confirmed); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.ConfirmPublish(ctx, confirmed); err == nil || f.postCalls != 1 {
+		t.Fatalf("duplicate confirmation returned %v with %d post calls", err, f.postCalls)
+	}
+
+	if err := m.PreparePublish(ctx, "d2"); err != nil {
+		t.Fatal(err)
+	}
+	queued := m.publishState()
+	m.CancelPublish()
+	if err := m.ConfirmPublish(ctx, queued); err == nil || f.postCalls != 1 {
+		t.Fatalf("canceled confirmation returned %v with %d post calls", err, f.postCalls)
+	}
+}
+
+type discardDuringPreviewClient struct {
+	*fakeClient
+	beforePreviewReturns func()
+}
+
+func (f *discardDuringPreviewClient) DraftPreview(ctx context.Context, id string, drop []string) (store.Draft, string, error) {
+	draft, preview, err := f.fakeClient.DraftPreview(ctx, id, drop)
+	if f.beforePreviewReturns != nil {
+		f.beforePreviewReturns()
+	}
+	return draft, preview, err
+}
+
+func TestDiscardDraftInvalidatesPublishConfirmation(t *testing.T) {
+	ctx := context.Background()
+	d := draft("d1")
+	f := &discardDuringPreviewClient{fakeClient: &fakeClient{drafts: []store.Draft{d, draft("d2")}}}
+	m := NewModel(f)
+	if err := m.PreparePublish(ctx, d.ID); err != nil {
+		t.Fatal(err)
+	}
+	rendered := m.publishState()
+	if rendered == nil {
+		t.Fatal("expected a publish confirmation")
+	}
+	f.beforePreviewReturns = func() {
+		if err := m.DiscardDraft(ctx, d.ID); err != nil {
+			t.Fatal(err)
+		}
+		if m.publishState() != nil {
+			t.Fatal("discard did not close the confirmation")
+		}
+	}
+	if err := m.PreparePublish(ctx, d.ID); err != nil {
+		t.Fatal(err)
+	}
+	if m.publishState() != nil {
+		t.Fatal("late preview reopened the discarded draft confirmation")
+	}
+	if err := m.ConfirmPublish(ctx, rendered); err == nil || f.postCalls != 0 {
+		t.Fatalf("discarded draft confirmation returned %v and made %d post calls", err, f.postCalls)
+	}
+	f.beforePreviewReturns = nil
+	if err := m.PreparePublish(ctx, "d2"); err != nil {
+		t.Fatal(err)
+	}
+	if confirm := m.publishState(); confirm == nil || confirm.draftID != "d2" {
+		t.Fatalf("discard blocked a different draft's confirmation: %+v", confirm)
+	}
+}
+
+func TestPublishSelectionRestoredByDraft(t *testing.T) {
+	ctx := context.Background()
+	d1, d2 := draft("d1"), draft("d2")
+	d2.HeadSHA = "other"
+	f := &fakeClient{drafts: []store.Draft{d1, d2}}
+	m := NewModel(f)
+	m.SetDropped(d1.ID, "b", true)
+	for _, tc := range []struct {
+		id   string
+		drop []string
+		kept int
+	}{
+		{d1.ID, []string{"b"}, 1},
+		{d2.ID, nil, 2},
+		{d1.ID, []string{"b"}, 1},
+	} {
+		if err := m.PreparePublish(ctx, tc.id); err != nil {
+			t.Fatal(err)
+		}
+		if state := m.publishState(); state == nil || state.kept != tc.kept || !reflect.DeepEqual(f.previewDrops, tc.drop) {
+			t.Fatalf("draft %s: confirmation %+v, preview drops %#v", tc.id, state, f.previewDrops)
+		}
+		m.CancelPublish()
+		if m.publishState() != nil || f.postCalls != 0 {
+			t.Fatalf("draft %s: preview did not cancel without posting", tc.id)
+		}
+	}
+	if err := m.DiscardDraft(ctx, d1.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.DropList(d1.ID); len(got) != 0 {
+		t.Fatalf("discarded draft still has drops %#v", got)
 	}
 }
 
@@ -326,6 +1300,324 @@ func TestStringsNotificationsAndIcon(t *testing.T) {
 	}
 }
 
+func TestJobPublicationNoneOnlyShownForCompletedWatchJobs(t *testing.T) {
+	for _, tc := range []struct {
+		kind, status string
+		want         bool
+	}{
+		{store.JobKindDirect, store.JobStatusDone, false},
+		{store.JobKindQueued, store.JobStatusDone, false},
+		{store.JobKindWatch, store.JobStatusRunning, false},
+		{store.JobKindWatch, store.JobStatusDone, true},
+	} {
+		if got := showNoAutoPost(store.Job{Kind: tc.kind, Status: tc.status}); got != tc.want {
+			t.Errorf("%s %s: showNoAutoPost=%v, want %v", tc.kind, tc.status, got, tc.want)
+		}
+	}
+}
+
+func TestHiddenRefreshClearsOnlyConfigConnectionError(t *testing.T) {
+	cfgErr := errors.New("invalid config JSON")
+	for _, tc := range []struct {
+		name    string
+		readErr error
+	}{
+		{"connection error only", nil},
+		{"earlier config read error", cfgErr},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			client := &countingClient{fakeClient: &fakeClient{}}
+			m := NewModel(client)
+			if _, err := m.Refresh(ctx); err != nil {
+				t.Fatal(err)
+			}
+			initial, _ := m.configLoadState()
+			if tc.readErr != nil {
+				client.cfgErr = tc.readErr
+				m.SetWindowVisible(true)
+				if _, err := m.Refresh(ctx); err != nil {
+					t.Fatal(err)
+				}
+				m.SetWindowVisible(false)
+			}
+			calls := client.configCalls.Load()
+			client.statusErr = api.ErrNotRunning
+			if _, err := m.Refresh(ctx); !errors.Is(err, api.ErrNotRunning) {
+				t.Fatalf("status failure: %v", err)
+			}
+			if offline, _ := m.configLoadState(); offline.err != api.ErrNotRunning {
+				t.Fatalf("offline config warning: %v", offline.err)
+			}
+			client.statusErr = nil
+			if _, err := m.Refresh(ctx); err != nil {
+				t.Fatal(err)
+			}
+			got, _ := m.configLoadState()
+			if client.configCalls.Load() != calls || got.err != tc.readErr || got.lastSuccess != initial.lastSuccess {
+				t.Fatalf("hidden recovery: reads=%d, want %d; error=%v, want %v; last success=%v, want %v",
+					client.configCalls.Load(), calls, got.err, tc.readErr, got.lastSuccess, initial.lastSuccess)
+			}
+		})
+	}
+}
+
+func TestHiddenRefreshRetriesConfigAfterConnectionFailure(t *testing.T) {
+	for _, manual := range []bool{false, true} {
+		name := "poll"
+		if manual {
+			name = "manual reload"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			f := &countingClient{fakeClient: &fakeClient{status: api.Status{Language: "en"}}}
+			m := NewModel(f)
+			m.SetWindowVisible(true)
+			if _, err := m.Refresh(ctx); err != nil {
+				t.Fatal(err)
+			}
+			readErr := errors.New("invalid config")
+			f.cfgErr = readErr
+			if _, err := m.Refresh(ctx); err != nil {
+				t.Fatal(err)
+			}
+			previous, _ := m.configLoadState()
+			f.cfgErr = api.ErrNotRunning
+			if manual {
+				if err := m.prepareConfigReload()(ctx); !errors.Is(err, api.ErrNotRunning) || m.ActionError() != err {
+					t.Fatalf("reload did not report connection failure: %v; action=%v", err, m.ActionError())
+				}
+			} else if _, err := m.Refresh(ctx); err != nil {
+				t.Fatal(err)
+			}
+			_, _, _, _, _, _, refresh := m.refreshSnapshot()
+			if got, _ := m.configLoadState(); got.err != api.ErrNotRunning || got.lastSuccess != previous.lastSuccess ||
+				m.refresh.config.err != readErr || refresh.config.err != api.ErrNotRunning {
+				t.Fatalf("connection failure replaced config read state: effective=%+v read=%v", got, m.refresh.config.err)
+			}
+			m.SetWindowVisible(false)
+			configCalls, metricsCalls := f.configCalls.Load(), f.metricsCalls.Load()
+			f.cfgErr = nil
+			if _, err := m.Refresh(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if got, _ := m.configLoadState(); got.err != nil || f.configCalls.Load() != configCalls+1 || f.metricsCalls.Load() != metricsCalls {
+				t.Fatalf("hidden recovery: freshness=%+v config=%d metrics=%d", got, f.configCalls.Load(), f.metricsCalls.Load())
+			}
+		})
+	}
+}
+
+func TestConfigReconnectPreservesUnsavedEdits(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"refused", api.ErrNotRunning},
+		{"deadline", context.DeadlineExceeded},
+		{"reset", &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}},
+		{"truncated response", io.ErrUnexpectedEOF},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testConfigReconnectPreservesUnsavedEdits(t, tc.err)
+		})
+	}
+}
+
+func testConfigReconnectPreservesUnsavedEdits(t *testing.T, connErr error) {
+	t.Helper()
+	ctx := context.Background()
+	f := &fakeClient{hasCfg: true, cfg: store.DefaultConfig()}
+	f.cfg.Model = "original"
+	m := NewModel(f)
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	m.syncConfigFormUI()
+	m.cfgForm.Model = "unsaved"
+	m.cfgDirty = true
+	m.SetWindowVisible(true)
+	f.cfgErr = connErr
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if freshness, _ := m.configLoadState(); !errors.Is(freshness.err, connErr) {
+		t.Fatalf("config connection error was not recorded: %+v", freshness)
+	}
+	m.syncConfigFormUI()
+	m.SetWindowVisible(false)
+	f.cfgErr = nil
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if freshness, _ := m.configLoadState(); freshness.err != nil {
+		t.Fatalf("config error after reconnect: %v", freshness.err)
+	}
+	m.syncConfigFormUI()
+	if !m.cfgDirty || m.cfgForm.Model != "unsaved" || m.cfgBase.Model != "original" {
+		t.Fatalf("reconnect discarded unsaved edits: dirty=%v form=%q baseline=%q", m.cfgDirty, m.cfgForm.Model, m.cfgBase.Model)
+	}
+}
+
+func TestConfigRecoveryReplacesDirtyFormAndClearsTooltipWarning(t *testing.T) {
+	ctx := context.Background()
+	f := &fakeClient{status: api.Status{Language: "en"}, hasCfg: true, cfg: store.DefaultConfig()}
+	f.cfg.Model = "original"
+	m := NewModel(f)
+	m.SetWindowVisible(true)
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	m.syncConfigFormUI()
+	m.cfgForm.Model = "unsaved"
+	m.cfgDirty = true
+	m.cfgForm.NewRepoName = "acme/widget"
+	m.cfgForm.NewRepoPath = "/tmp/widget"
+	m.cfgForm.NewRepoWatch = false
+	m.cfgForm.NewPersonLogin = "octocat"
+	m.cfgForm.NewPersonModel = "custom-model"
+	m.cfgForm.NewProvName = "custom-provider"
+	m.cfgForm.NewProvProto = "custom-protocol"
+	m.cfgForm.NewProvURL = "https://example.com/v1"
+	m.cfgForm.NewProvKeyEnv = "CUSTOM_API_KEY"
+	f.cfgErr = errors.New("invalid config")
+	if _, err := m.Refresh(ctx); err != nil || !strings.Contains(m.Tooltip(), m.Text("refreshDegraded")) {
+		t.Fatalf("config failure not shown in online tooltip: err=%v tip=%q", err, m.Tooltip())
+	}
+	m.syncConfigFormUI()
+	f.cfgErr = nil
+	f.cfg.Model = "repaired"
+	if _, err := m.Refresh(ctx); err != nil || strings.Contains(m.Tooltip(), m.Text("refreshDegraded")) {
+		t.Fatalf("config recovery did not clear tooltip warning: err=%v tip=%q", err, m.Tooltip())
+	}
+	m.syncConfigFormUI()
+	if m.cfgDirty || m.cfgForm.Model != "repaired" || m.cfgBase.Model != "repaired" {
+		t.Fatalf("recovery kept stale editor state: dirty=%v form=%q baseline=%q", m.cfgDirty, m.cfgForm.Model, m.cfgBase.Model)
+	}
+	fm := m.cfgForm
+	if fm.NewRepoName != "acme/widget" || fm.NewRepoPath != "/tmp/widget" || fm.NewRepoWatch ||
+		fm.NewPersonLogin != "octocat" || fm.NewPersonModel != "custom-model" ||
+		fm.NewProvName != "custom-provider" || fm.NewProvProto != "custom-protocol" ||
+		fm.NewProvURL != "https://example.com/v1" || fm.NewProvKeyEnv != "CUSTOM_API_KEY" {
+		t.Fatalf("background recovery discarded add-item drafts: %#v", fm)
+	}
+}
+
+func TestBackgroundRepairDoesNotReplacePendingRecovery(t *testing.T) {
+	ctx := context.Background()
+	f := &configReadClient{snapshot: api.ConfigSnapshot{Revision: "original"}}
+	m := NewModel(f)
+	m.SetWindowVisible(true)
+	refresh := func() {
+		t.Helper()
+		if _, err := m.Refresh(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	refresh()
+	m.syncConfigFormUI()
+	m.cfgForm.Model = "unsaved"
+	m.markConfigEdited()
+
+	f.snapshot.Revision = ""
+	f.err = errors.New("read failed")
+	refresh()
+	f.snapshot = api.ConfigSnapshot{Config: store.Config{Model: "recovered"}, Revision: "recovered"}
+	f.err = nil
+	refresh()
+	f.snapshot = api.ConfigSnapshot{Config: store.Config{Model: "latest"}, Revision: "latest"}
+	refresh()
+	f.snapshot = api.ConfigSnapshot{Config: store.Config{Model: "corrupt"}, Revision: "corrupt"}
+	f.err = &api.Error{Status: http.StatusBadRequest, Message: "invalid idle_timeout"}
+	refresh()
+
+	m.syncConfigFormUI()
+	if m.cfgForm.Model != "latest" || m.cfgRevision != "latest" || m.cfgRecovery {
+		t.Fatalf("did not apply the latest healthy recovery: model=%q revision=%q repair=%v", m.cfgForm.Model, m.cfgRevision, m.cfgRecovery)
+	}
+	if m.configLoadError() != f.err || m.canRepairConfigForm() {
+		t.Fatal("the latest read error must still be visible without treating the recovered form as a repair form")
+	}
+}
+
+func TestConfigLoadFailureStaleSnapshotAndRecovery(t *testing.T) {
+	ctx := context.Background()
+	loadErr := errors.New("invalid config JSON")
+	cfg := store.DefaultConfig()
+	cfg.Model = "last-good"
+	f := &fakeClient{status: api.Status{Language: "en"}, cfg: cfg, hasCfg: true, cfgErr: loadErr}
+	m := NewModel(f)
+	m.SetWindowVisible(true)
+
+	freshness, path := m.configLoadState()
+	if freshness.err != nil || path != "" {
+		t.Fatalf("before load: path=%q freshness=%+v", path, freshness)
+	}
+
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, _, _, online := m.Snapshot()
+	freshness, path = m.configLoadState()
+	if ready, _ := m.syncConfigFormUI(); ready || !online || path != "/tmp/margo/config.json" || m.panelWarning("navConfig", freshness) != "Config unavailable: invalid config JSON" {
+		t.Fatalf("first failure: ready=%v online=%v path=%q freshness=%+v", ready, online, path, freshness)
+	}
+	for _, page := range []int{PageConfig, PageRepos} {
+		m.SetActivePage(page)
+		_ = ui.Render(m.View, 1180, 760, 1)
+	}
+
+	f.cfgErr = nil
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	freshness, _ = m.configLoadState()
+	lastSuccess := freshness.lastSuccess
+	if ready, _ := m.syncConfigFormUI(); !ready || freshness.err != nil || lastSuccess.IsZero() {
+		t.Fatalf("successful load: ready=%v freshness=%+v", ready, freshness)
+	}
+
+	f.cfg.Model = "repaired"
+	f.cfgErr = loadErr
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	freshness, path = m.configLoadState()
+	snap, _ := m.ConfigAndMetrics()
+	if ready, _ := m.syncConfigFormUI(); !ready || freshness.err != loadErr || freshness.lastSuccess != lastSuccess || path == "" || snap.Config.Model != "last-good" {
+		t.Fatalf("late failure: ready=%v path=%q freshness=%+v model=%q", ready, path, freshness, snap.Config.Model)
+	}
+	if got := m.panelWarning("navConfig", freshness); !strings.HasPrefix(got, "Config stale") {
+		t.Fatalf("stale warning: %q", got)
+	}
+	if err := m.prepareConfigSave(snap.Config, snap.Revision)(ctx); !errors.Is(err, loadErr) || f.cfg.Model != "repaired" {
+		t.Fatalf("stale save: error=%v persisted model=%q", err, f.cfg.Model)
+	}
+	for _, page := range []int{PageConfig, PageRepos} {
+		m.SetActivePage(page)
+		_ = ui.Render(m.View, 1180, 760, 1)
+	}
+
+	f.cfgErr = nil
+	if err := m.prepareConfigReload()(ctx); err != nil {
+		t.Fatal(err)
+	}
+	freshness, _ = m.configLoadState()
+	snap, _ = m.ConfigAndMetrics()
+	if m.panelWarning("navConfig", freshness) != "" || snap.Config.Model != "repaired" {
+		t.Fatalf("retry recovery: freshness=%+v model=%q", freshness, snap.Config.Model)
+	}
+
+	f.statusErr = api.ErrNotRunning
+	if _, err := m.Refresh(ctx); !errors.Is(err, api.ErrNotRunning) {
+		t.Fatalf("failed connection: %v", err)
+	}
+	freshness, path = m.configLoadState()
+	if freshness.err != api.ErrNotRunning || path == "" {
+		t.Fatalf("failed connection did not mark config stale: path=%q freshness=%+v", path, freshness)
+	}
+}
+
 func TestViewRenderStates(t *testing.T) {
 	d := draft("d1")
 	d.Rechecks = []finding.Recheck{{ID: "b", Status: finding.RecheckResolved, Title: "bug", Note: "fixed"}}
@@ -342,6 +1634,149 @@ func TestViewRenderStates(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = ui.Render(m.View, 900, 600, 1)
+}
+
+func TestServiceBuildLabelAndUpgradeWarning(t *testing.T) {
+	m := &Model{}
+	status := api.Status{Version: "0.1.0", SchemaVersion: 4}
+	if got := m.serviceBuildLabel(status); got != "服务 0.1.0 · 数据库架构 4" {
+		t.Fatalf("service build label = %q", got)
+	}
+	if got := m.serviceVersionWarning(status); !strings.Contains(got, "重启服务") {
+		t.Fatalf("service warning = %q", got)
+	}
+}
+
+func TestDaemonHealthTicker(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		health *api.DaemonHealth
+		online bool
+		key    string
+		pulse  bool
+	}{
+		{"legacy pause", nil, true, "paused", false},
+		{"starting", &api.DaemonHealth{Readiness: api.DaemonStarting}, true, "daemonStarting", true},
+		{"unknown readiness", &api.DaemonHealth{Readiness: "future"}, true, "daemonStarting", true},
+		{"recovery failed", &api.DaemonHealth{Readiness: api.DaemonRecoveryFailed}, true, "serviceRecoveryFailed", true},
+		{"discovery pause with running jobs", &api.DaemonHealth{Readiness: api.DaemonReady, DiscoveryPaused: true}, true, "online", true},
+		{"offline with old snapshot", &api.DaemonHealth{Readiness: api.DaemonStarting}, false, "offline", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status := api.Status{Paused: true, Health: tc.health}
+			if key, pulse := tickerServiceState(status, tc.online, "offline", true, true); key != tc.key || pulse != tc.pulse {
+				t.Fatalf("ticker = %q, pulse = %v; want %q, %v", key, pulse, tc.key, tc.pulse)
+			}
+		})
+	}
+	status := api.Status{Language: "en", Paused: true, Health: &api.DaemonHealth{Readiness: api.DaemonReady, DiscoveryPaused: true}}
+	f := &fakeClient{status: status, jobs: []store.Job{{ID: 1, Status: store.JobStatusRunning}}}
+	m := NewModel(f)
+	m.SetWindowVisible(true)
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.discoveryHealthLabels(status.Health); !reflect.DeepEqual(got, []string{"Discovery paused", "No successful poll yet"}) {
+		t.Fatalf("initial health labels = %v", got)
+	}
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.Local)
+	reset := now.Add(time.Hour)
+	status.Health.LastSuccessfulPollAt = &now
+	status.Health.PollSummary = &api.PollSummary{FailedOwners: 1, FailedRepos: 2, SkippedRepos: 3, RateLimited: true, RateLimitResetAt: &reset}
+	want := []string{"Discovery paused", "GitHub limit reset " + reset.UTC().Format(time.RFC3339), "Failed owners: 1, failed repos: 2, skipped repos: 3", "Last successful poll: " + now.UTC().Format(time.RFC3339)}
+	if got := m.discoveryHealthLabels(status.Health); !reflect.DeepEqual(got, want) {
+		t.Fatalf("degraded health labels = %v, want %v", got, want)
+	}
+	status.Health.PollSummary = &api.PollSummary{FailureKind: "open_pulls"}
+	want = []string{"Discovery paused", "Could not read open pull requests", "Last successful poll: " + now.UTC().Format(time.RFC3339)}
+	if got := m.discoveryHealthLabels(status.Health); !reflect.DeepEqual(got, want) {
+		t.Fatalf("open-pull DB failure labels = %v, want %v", got, want)
+	}
+	_ = ui.Render(m.View, 900, 600, 1)
+}
+
+func TestClosedTrayDaemonHealth(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.Local)
+	reset := now.Add(time.Hour)
+	issue := &api.PollSummary{FailedRepos: 2, SkippedRepos: 3, RateLimited: true, RateLimitResetAt: &reset}
+	counts := "Margo: 1 running, 0 queued, 0 pending, 0 errors"
+	for _, tc := range []struct {
+		name   string
+		health *api.DaemonHealth
+		state  State
+		tip    []string
+	}{
+		{"legacy", nil, StateBusy, []string{counts}},
+		{"starting", &api.DaemonHealth{Readiness: api.DaemonStarting}, StateOffline, []string{"Daemon not ready", counts, "No successful poll yet"}},
+		{"unknown", &api.DaemonHealth{Readiness: "future"}, StateOffline, []string{"Daemon not ready", counts, "No successful poll yet"}},
+		{"recovery failed", &api.DaemonHealth{Readiness: api.DaemonRecoveryFailed, DiscoveryPaused: true}, StateError, []string{"JOB RECOVERY FAILED", counts, "Discovery paused", "No successful poll yet"}},
+		{"ready and paused", &api.DaemonHealth{Readiness: api.DaemonReady, DiscoveryPaused: true, LastSuccessfulPollAt: &now}, StateBusy, []string{counts, "Discovery paused", "Last successful poll: " + now.UTC().Format(time.RFC3339)}},
+		{"ready with poll issues", &api.DaemonHealth{Readiness: api.DaemonReady, LastSuccessfulPollAt: &now, PollSummary: issue}, StateBusy, []string{
+			counts,
+			"GitHub limit reset " + reset.UTC().Format(time.RFC3339),
+			"Failed owners: 0, failed repos: 2, skipped repos: 3",
+			"Last successful poll: " + now.UTC().Format(time.RFC3339),
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeClient{status: api.Status{Language: "en", Health: tc.health}, jobs: []store.Job{{ID: 1, Status: store.JobStatusRunning}}}
+			m := NewModel(f)
+			m.SetWindowVisible(false)
+			if _, err := m.Refresh(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if got := m.TrayState(); got != tc.state {
+				t.Fatalf("tray state = %v, want %v", got, tc.state)
+			}
+			got := strings.Split(m.Tooltip(), "\n")
+			if len(got) < len(tc.tip) || !reflect.DeepEqual(got[:len(tc.tip)], tc.tip) {
+				t.Fatalf("tooltip = %q, want prefix %q", got, tc.tip)
+			}
+		})
+	}
+}
+
+func TestDaemonTooltipFitsCriticalLinesWithinWindowsLimit(t *testing.T) {
+	now := time.Date(2026, 1, 1, 16, 30, 45, 0, time.FixedZone("UTC+8", 8*60*60))
+	reset := now.Add(time.Hour)
+	health := &api.DaemonHealth{
+		Readiness: api.DaemonRecoveryFailed, DiscoveryPaused: true, LastSuccessfulPollAt: &now,
+		PollSummary: &api.PollSummary{SkippedRepos: 3, RateLimited: true, RateLimitResetAt: &reset},
+	}
+	f := &fakeClient{status: api.Status{Language: "en", Health: health}, jobs: []store.Job{{ID: 1, Status: store.JobStatusRunning}}}
+	m := NewModel(f)
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	units := utf16.Encode([]rune(m.Tooltip()))
+	if len(units) <= 127 {
+		t.Fatalf("fixture no longer exercises tooltip truncation: %q", m.Tooltip())
+	}
+	truncated := string(utf16.Decode(units[:127]))
+	for _, want := range []string{"JOB RECOVERY FAILED", "Margo: 1 running, 0 queued, 0 pending, 0 errors", "Discovery paused", "GitHub limit reset 2026-01-01T09:30:45Z"} {
+		if !strings.Contains(truncated, want) {
+			t.Errorf("Windows tooltip %q missing %q", truncated, want)
+		}
+	}
+}
+
+func TestServiceVersionWarningDistinguishesLegacyAndUnreportedBuilds(t *testing.T) {
+	for _, tc := range []struct {
+		language string
+		version  string
+		want     string
+	}{
+		{"en", "0.1.0", "The running service build (0.1.0) predates this release. Restart the service with the updated binary."},
+		{"en", "", "The running service does not report its build. Restart the service with the updated binary."},
+		{"zh", "0.1.0", "运行中的服务构建版本（0.1.0）早于此发行版。请使用更新后的程序重启服务。"},
+		{"zh", "", "运行中的服务未报告构建版本。请使用更新后的程序重启服务。"},
+	} {
+		status := api.Status{Language: tc.language, Version: tc.version, SchemaVersion: store.SchemaVersion}
+		m := &Model{status: status}
+		if got := m.serviceVersionWarning(status); got != tc.want {
+			t.Errorf("service warning for %s build %q = %q, want %q", tc.language, tc.version, got, tc.want)
+		}
+	}
 }
 
 func TestViewFourStagePagesSubpagesAndThemes(t *testing.T) {
@@ -381,6 +1816,9 @@ func TestViewFourStagePagesSubpagesAndThemes(t *testing.T) {
 		jobs: []store.Job{
 			{ID: 10, Repo: "o/r", Number: 7, Kind: "review", Status: store.JobStatusRunning, Stage: "survey", StartedAt: &now},
 			{ID: 11, Repo: "o/r", Number: 8, Kind: "review", Status: store.JobStatusError, Error: "rate limit exceeded", StartedAt: &now},
+			{ID: 12, Repo: "o/r", Number: 7, Kind: store.JobKindWatch, Status: store.JobStatusDone, JobPublication: store.JobPublication{
+				PublishStatus: store.JobPublishFailed, PublishError: "GitHub returned 500", PublishWarnings: []string{"Retry with: margo post d1"},
+			}},
 		},
 		pulls: []store.Pull{
 			{Repo: "o/r", Number: 7, Title: "Refactor tray UI", Author: "alice", HTMLURL: "https://github.com/o/r/pull/7", Tracked: true, State: "open", Eligible: true},
@@ -473,6 +1911,503 @@ func TestViewFourStagePagesSubpagesAndThemes(t *testing.T) {
 	}
 }
 
+type revisionClient struct {
+	fakeClient
+	revision string
+	saving   chan struct{}
+	proceed  chan struct{}
+}
+
+func (f *revisionClient) SaveConfig(_ context.Context, cfg store.Config, revision string) (api.ConfigSnapshot, error) {
+	if f.saving != nil {
+		close(f.saving)
+		<-f.proceed
+		f.saving = nil
+	}
+	if revision != f.revision {
+		return api.ConfigSnapshot{}, store.ErrConfigConflict
+	}
+	f.revision = cfg.Model
+	f.cfg = cfg
+	return api.ConfigSnapshot{Config: cfg, Revision: f.revision}, nil
+}
+
+func (f *revisionClient) Config(context.Context) (api.ConfigSnapshot, error) {
+	return api.ConfigSnapshot{Config: f.cfg, Revision: f.revision}, nil
+}
+
+func TestConfigSaveDoesNotChainAcrossRefreshedForm(t *testing.T) {
+	ctx := context.Background()
+	initial := store.Config{Model: "initial"}
+	f := &revisionClient{fakeClient: fakeClient{cfg: initial}, revision: "initial"}
+	m := NewModel(f)
+	m.SetWindowVisible(true)
+	refreshForm := func() {
+		t.Helper()
+		if _, err := m.Refresh(ctx); err != nil {
+			t.Fatal(err)
+		}
+		m.syncConfigFormUI()
+	}
+	refreshForm()
+	newer := store.Config{Model: "newer", Watch: store.WatchConfig{AutoPost: true}}
+	if err := m.prepareConfigSave(newer, m.cfgRevision)(ctx); err != nil {
+		t.Fatal(err)
+	}
+	m.syncConfigFormUI()
+	f.cfg, f.revision = initial, "initial"
+	refreshForm()
+	if m.cfgRevision != "initial" || m.cfgForm.WatchAutoPost {
+		t.Fatal("background refresh did not adopt the restored config")
+	}
+	f.cfg, f.revision = newer, "newer"
+	edited := initial
+	edited.Model = "edited"
+	if err := m.prepareConfigSave(edited, m.cfgRevision)(ctx); !errors.Is(err, store.ErrConfigConflict) {
+		t.Fatalf("save from a restored form: got %v, want conflict", err)
+	}
+	if f.revision != "newer" || !f.cfg.Watch.AutoPost {
+		t.Fatal("save from a restored form overwrote the newer config")
+	}
+}
+
+func TestConsecutiveConfigSavesUsePreviousLocalRevision(t *testing.T) {
+	saving, proceed := make(chan struct{}), make(chan struct{})
+	f := &revisionClient{revision: "initial", saving: saving, proceed: proceed}
+	m := NewModel(f)
+	ctx := context.Background()
+	first := m.prepareConfigSave(store.Config{Model: "first"}, "initial")
+	done := make(chan error, 1)
+	go func() { done <- first(ctx) }()
+	<-saving
+	second := m.prepareConfigSave(store.Config{Model: "second"}, "initial")
+	close(proceed)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if _, saved := m.syncConfigFormUI(); saved != "" {
+		t.Fatalf("first save published a form reset while the second was pending")
+	}
+	if err := second(ctx); err != nil || f.cfg.Model != "second" {
+		t.Fatalf("second save: model %q, %v", f.cfg.Model, err)
+	}
+	f.revision = "external"
+	third := m.prepareConfigSave(store.Config{Model: "third"}, "second")
+	if err := third(ctx); !errors.Is(err, store.ErrConfigConflict) {
+		t.Fatalf("external edit was not detected: %v", err)
+	}
+}
+
+func TestDelayedConfigSaveKeepsNewerEdits(t *testing.T) {
+	ctx := context.Background()
+	saving, proceed := make(chan struct{}), make(chan struct{})
+	initial := store.Config{Model: "initial"}
+	f := &revisionClient{cfg: initial, revision: "initial", saving: saving, proceed: proceed}
+	m := NewModel(f)
+	if err := m.prepareConfigReload()(ctx); err != nil {
+		t.Fatal(err)
+	}
+	m.syncConfigFormUI()
+	m.cfgForm.Model = "submitted"
+	m.markConfigEdited()
+	next, err := m.cfgForm.toConfig(m.cfgBase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	save := m.prepareConfigSave(next, m.cfgRevision)
+	done := make(chan error, 1)
+	go func() { done <- save(ctx) }()
+	<-saving
+	m.cfgForm.Model = "newer edit"
+	m.markConfigEdited()
+	close(proceed)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if _, saved := m.syncConfigFormUI(); saved != "" || !m.cfgDirty || m.cfgForm.Model != "newer edit" {
+		t.Fatalf("delayed response: saved=%q dirty=%v model=%q", saved, m.cfgDirty, m.cfgForm.Model)
+	}
+	if m.cfgRevision != "submitted" || m.cfgBase.Model != "submitted" {
+		t.Fatalf("form base was not advanced to the successful save: revision=%q model=%q", m.cfgRevision, m.cfgBase.Model)
+	}
+	next, err = m.cfgForm.toConfig(m.cfgBase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.prepareConfigSave(next, m.cfgRevision)(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, saved := m.syncConfigFormUI(); saved != "configSaved" || m.cfgDirty || f.cfg.Model != "newer edit" {
+		t.Fatalf("second save: saved=%q dirty=%v persisted=%q", saved, m.cfgDirty, f.cfg.Model)
+	}
+}
+
+func TestConfigReloadConfirmation(t *testing.T) {
+	f := &revisionClient{cfg: store.Config{Model: "saved"}, revision: "saved"}
+	m := NewModel(f)
+	ctx := context.Background()
+	m.SetActivePage(PageConfig)
+	if err := m.prepareConfigReload()(ctx); err != nil {
+		t.Fatal(err)
+	}
+	m.syncConfigFormUI()
+	m.cfgForm.Model = "editing"
+	m.markConfigEdited()
+
+	redraw := make(chan struct{}, 1)
+	m.Redraw = func() { redraw <- struct{}{} }
+	tester := ui.NewTester(m.View, 1180, 760)
+	click := func(key string) {
+		t.Helper()
+		if err := tester.Click(m.Text(key)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	click("cfgDiscardReload")
+	if !tester.HasText(m.Text("cfgReloadConfirm")) {
+		t.Fatal("reload did not prompt before discarding edits")
+	}
+	click("cancel")
+	if !m.cfgDirty || m.cfgForm.Model != "editing" || m.confirmReload {
+		t.Fatal("cancel changed the form or kept the reload prompt open")
+	}
+	click("cfgDiscardReload")
+	click("cfgReloadDiscard")
+	select {
+	case <-redraw:
+	case <-time.After(time.Second):
+		t.Fatal("confirmed reload did not finish")
+	}
+	tester.Frame()
+	if m.cfgDirty || m.cfgForm.Model != "saved" {
+		t.Fatalf("confirmed reload: dirty=%v model=%q", m.cfgDirty, m.cfgForm.Model)
+	}
+}
+
+func TestConfigConfirmationsDoNotReplaceEachOther(t *testing.T) {
+	m := NewModel(&fakeClient{})
+	m.markConfigEdited()
+	m.requestConfigReload()
+	if action := m.prepareAutoPostConfirmation(); action != nil || m.confirmAutoPost != nil || !m.confirmReload {
+		t.Fatal("auto-post request replaced a reload confirmation")
+	}
+
+	m.confirmReload = false
+	if action := m.prepareAutoPostConfirmation(); action == nil {
+		t.Fatal("auto-post confirmation did not open")
+	}
+	confirmation := m.confirmAutoPost
+	if action := m.requestConfigReload(); action != nil || m.confirmReload || m.confirmAutoPost != confirmation {
+		t.Fatal("reload request replaced an auto-post confirmation")
+	}
+}
+
+func TestConfigReloadKeepsEditsAfterConfirmation(t *testing.T) {
+	f := &revisionClient{cfg: store.Config{Model: "saved"}, revision: "saved"}
+	m := NewModel(f)
+	reload := m.requestConfigReload()
+	if reload == nil {
+		t.Fatal("clean reload unexpectedly asked for confirmation")
+	}
+	m.cfgForm.Model = "new edit"
+	m.markConfigEdited()
+	if err := reload(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, saved := m.syncConfigFormUI(); !m.cfgDirty || m.cfgForm.Model != "new edit" || saved != "" {
+		t.Fatalf("reload after later edit: saved=%q dirty=%v model=%q", saved, m.cfgDirty, m.cfgForm.Model)
+	}
+}
+
+func TestConfigReloadAdvancesRevisionAfterUnconsumedSave(t *testing.T) {
+	ctx := context.Background()
+	f := &revisionClient{cfg: store.Config{Model: "original"}, revision: "original"}
+	m := NewModel(f)
+	if err := m.prepareConfigReload()(ctx); err != nil {
+		t.Fatal(err)
+	}
+	m.syncConfigFormUI()
+
+	m.cfgForm.Model = "submitted"
+	m.markConfigEdited()
+	save := m.prepareConfigSave(store.Config{Model: "submitted"}, m.cfgRevision)
+	m.requestConfigReload()
+	if !m.confirmReload {
+		t.Fatal("reload did not ask for confirmation")
+	}
+	reload := m.prepareConfigReload()
+	if err := save(ctx); err != nil {
+		t.Fatal(err)
+	}
+	m.cfgForm.Model = "newer"
+	m.markConfigEdited()
+	if err := reload(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, saved := m.syncConfigFormUI(); saved != "" || !m.cfgDirty || m.cfgForm.Model != "newer" {
+		t.Fatalf("reload replaced newer edits: saved=%q dirty=%v model=%q", saved, m.cfgDirty, m.cfgForm.Model)
+	}
+	cfg, err := m.cfgForm.toConfig(m.cfgBase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.prepareConfigSave(cfg, m.cfgRevision)(ctx); err != nil {
+		t.Fatalf("saving after reload with retained edits: %v", err)
+	}
+	if m.cfgBase.Model != "submitted" || f.cfg.Model != "newer" {
+		t.Fatalf("base=%q persisted=%q; want submitted base and newer persisted", m.cfgBase.Model, f.cfg.Model)
+	}
+}
+
+func TestConfigReloadDoesNotRebaseNewerEditsOntoExternalChange(t *testing.T) {
+	ctx := context.Background()
+	f := &revisionClient{cfg: store.Config{Model: "original"}, revision: "original"}
+	m := NewModel(f)
+	if err := m.prepareConfigReload()(ctx); err != nil {
+		t.Fatal(err)
+	}
+	m.syncConfigFormUI()
+
+	m.cfgForm.Model = "submitted"
+	m.markConfigEdited()
+	save := m.prepareConfigSave(store.Config{Model: "submitted"}, m.cfgRevision)
+	reload := m.prepareConfigReload()
+	if err := save(ctx); err != nil {
+		t.Fatal(err)
+	}
+	f.cfg.Watch.AutoPost = true
+	f.revision = "external"
+	m.cfgForm.Model = "newer"
+	m.markConfigEdited()
+	if err := reload(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, saved := m.syncConfigFormUI(); saved != "" || !m.cfgDirty || m.cfgForm.Model != "newer" || m.cfgForm.WatchAutoPost {
+		t.Fatalf("form changed after external reload: saved=%q dirty=%v model=%q auto-post=%v",
+			saved, m.cfgDirty, m.cfgForm.Model, m.cfgForm.WatchAutoPost)
+	}
+	if m.cfgRevision != "original" || m.cfgBase.Model != "original" {
+		t.Fatalf("external read advanced the retained form: revision=%q base=%q", m.cfgRevision, m.cfgBase.Model)
+	}
+	cfg, err := m.cfgForm.toConfig(m.cfgBase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.prepareConfigSave(cfg, m.cfgRevision)(ctx); !errors.Is(err, store.ErrConfigConflict) {
+		t.Fatalf("save after external change: got %v, want conflict", err)
+	}
+	if f.revision != "external" || f.cfg.Model != "submitted" || !f.cfg.Watch.AutoPost {
+		t.Fatalf("save modified the external config: revision=%q model=%q auto-post=%v",
+			f.revision, f.cfg.Model, f.cfg.Watch.AutoPost)
+	}
+}
+
+func TestStaleConfigReloadDoesNotInstallRepairState(t *testing.T) {
+	ctx := context.Background()
+	f := &configReadClient{snapshot: api.ConfigSnapshot{Config: store.Config{Model: "original"}, Revision: "original"}}
+	m := NewModel(f)
+	if err := m.prepareConfigReload()(ctx); err != nil {
+		t.Fatal(err)
+	}
+	m.syncConfigFormUI()
+
+	reload := m.prepareConfigReload()
+	m.cfgForm.Model = "newer"
+	m.markConfigEdited()
+	f.snapshot = api.ConfigSnapshot{Config: store.Config{Model: "corrupt"}, Revision: "corrupt"}
+	f.err = &api.Error{Status: http.StatusBadRequest, Message: "invalid idle_timeout"}
+	if err := reload(ctx); !errors.Is(err, f.err) {
+		t.Fatalf("reload error = %v, want %v", err, f.err)
+	}
+	m.syncConfigFormUI()
+	if m.cfgRevision != "original" || m.cfgRecovery || m.cfgBase.Model != "original" ||
+		!m.cfgDirty || m.cfgForm.Model != "newer" || m.canRepairConfigForm() {
+		t.Fatalf("stale repair reload: revision=%q recovery=%v base=%q dirty=%v model=%q",
+			m.cfgRevision, m.cfgRecovery, m.cfgBase.Model, m.cfgDirty, m.cfgForm.Model)
+	}
+	if err := m.prepareConfigSave(store.Config{Model: "newer"}, m.cfgRevision)(ctx); !errors.Is(err, f.err) {
+		t.Fatalf("retained form must not be allowed to repair the file: %v", err)
+	}
+}
+
+func TestAutoPostConfirmation(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Watch.Who = "requested"
+	cfg.Watch.Owners = []string{"discover-org"}
+	cfg.Repos = []store.RepoConfig{
+		{Name: "team/watched", Path: "/tmp/watched", Watch: true},
+		{Name: "other/unwatched"},
+		{Name: "discover-org/unchecked"},
+	}
+	f := &fakeClient{cfg: cfg, hasCfg: true, githubLogin: "service-bot", status: api.Status{Language: "en"}}
+	m := NewModel(f)
+	m.SetActivePage(PageConfig)
+	m.SetConfigSubPage(ConfigSubPolling)
+	m.SetWindowVisible(true)
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	redraw := make(chan struct{}, 1)
+	m.Redraw = func() { redraw <- struct{}{} }
+	tester := ui.NewTester(m.View, 1180, 760)
+	wait := func() {
+		t.Helper()
+		select {
+		case <-redraw:
+		case <-time.After(time.Second):
+			t.Fatal("action did not finish")
+		}
+		tester.Frame()
+	}
+	click := func(key string) {
+		t.Helper()
+		if err := tester.Click(m.Text(key)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	click("cfgAutoPost")
+	wait()
+	for _, label := range []string{"@service-bot", "team/watched", "discover-org", m.Text("whoReq"), m.Text("cfgAutoPostWarning"), m.Text("cfgAutoPostDiscovered"), m.Text("cfgAutoPostExisting")} {
+		if !tester.HasText(label) {
+			t.Errorf("missing confirmation detail %q", label)
+		}
+	}
+	if tester.HasText("other/unwatched") || m.cfgForm.WatchAutoPost || f.cfg.Watch.AutoPost {
+		t.Fatal("prompt included an unwatched repo or enabled auto-post without confirmation")
+	}
+	click("cancel")
+	if m.cfgForm.WatchAutoPost || f.cfg.Watch.AutoPost || m.confirmAutoPost != nil {
+		t.Fatal("cancel changed auto-post or kept the prompt open")
+	}
+	click("cfgAutoPost")
+	wait()
+	click("cfgAutoPostEnable")
+	wait()
+	if !m.cfgForm.WatchAutoPost || !f.cfg.Watch.AutoPost {
+		t.Fatal("confirm did not save auto-post")
+	}
+	click("cfgAutoPost")
+	wait()
+	if m.cfgForm.WatchAutoPost || f.cfg.Watch.AutoPost || m.confirmAutoPost != nil {
+		t.Fatal("disabling auto-post should not need confirmation")
+	}
+	f.saveErr = errors.New("settings save rejected")
+	click("cfgAutoPost")
+	wait()
+	click("cfgAutoPostEnable")
+	wait()
+	if m.cfgForm.WatchAutoPost || f.cfg.Watch.AutoPost || !tester.HasText(f.saveErr.Error()) {
+		t.Fatal("a failed save should leave auto-post off and display the reason")
+	}
+	click("cancel")
+	f.identityErr = errors.New("could not verify identity")
+	click("cfgAutoPost")
+	wait()
+	_, enableVisible := tester.Find(m.Text("cfgAutoPostEnable"))
+	if !tester.HasText(m.Text("cfgIdentityUnavailable")) || enableVisible || f.cfg.Watch.AutoPost {
+		t.Fatal("auto-post prompt did not fail closed for an unavailable identity")
+	}
+}
+
+func TestEnableAutoPostKeepsNewerEdits(t *testing.T) {
+	ctx := context.Background()
+	saving, proceed := make(chan struct{}), make(chan struct{})
+	f := &revisionClient{
+		fakeClient: fakeClient{cfg: store.DefaultConfig(), githubLogin: "service-bot"},
+		revision:   "initial",
+		saving:     saving,
+		proceed:    proceed,
+	}
+	m := NewModel(f)
+	m.SetActivePage(PageConfig)
+	if err := m.prepareConfigReload()(ctx); err != nil {
+		t.Fatal(err)
+	}
+	m.syncConfigFormUI()
+	if err := m.prepareAutoPostConfirmation()(ctx); err != nil {
+		t.Fatal(err)
+	}
+	redraw := make(chan struct{}, 1)
+	m.Redraw = func() { redraw <- struct{}{} }
+	wait := func(ch <-chan struct{}) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-time.After(time.Second):
+			t.Fatal("save did not reach the expected state")
+		}
+	}
+	m.enableAutoPost()
+	wait(saving)
+	m.cfgForm.Model = "newer-edit"
+	m.autoSaveForm()
+	close(proceed)
+	wait(redraw)
+	_ = ui.Render(m.View, 1180, 760, 1)
+	if !m.cfgForm.WatchAutoPost || !f.cfg.Watch.AutoPost || m.confirmAutoPost != nil ||
+		m.cfgForm.Model != "newer-edit" || !m.cfgDirty || m.cfgSavedKey != "" {
+		t.Fatalf("enable did not reconcile with the newer edit: form=%+v persisted auto-post=%v dirty=%v saved=%q",
+			m.cfgForm, f.cfg.Watch.AutoPost, m.cfgDirty, m.cfgSavedKey)
+	}
+	m.autoSaveForm()
+	wait(redraw)
+	if !f.cfg.Watch.AutoPost || f.cfg.Model != "newer-edit" {
+		t.Fatalf("subsequent autosave persisted auto-post=%v model=%q", f.cfg.Watch.AutoPost, f.cfg.Model)
+	}
+}
+
+func TestEnableAutoPostBlockedByIncompleteConfig(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		recovery bool
+		path     string
+		pathEdit bool
+		errorKey string
+	}{
+		{name: "recovery", recovery: true, path: "/repo", errorKey: "cfgAutoPostRecovery"},
+		{name: "unsaved path edit", path: "/repo", pathEdit: true, errorKey: "cfgAutoPostRepoPath"},
+		{name: "missing path", errorKey: "cfgAutoPostRepoPath"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := &fakeClient{githubLogin: "octocat"}
+			m := NewModel(f)
+			m.cfgForm.Repos = []store.RepoConfig{{Name: "acme/app", Watch: true, Path: tt.path}}
+			m.cfgRecovery = tt.recovery
+			m.editingRepoPaths["acme/app"] = tt.pathEdit
+			if err := m.prepareAutoPostConfirmation()(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			m.enableAutoPost()
+			if m.cfgForm.WatchAutoPost || m.cfgSaveSeq != 0 {
+				t.Fatal("blocked confirmation enabled auto-post or submitted a save")
+			}
+			if got := m.autoPostState().enableErr; got == nil || got.Error() != m.Text(tt.errorKey) {
+				t.Fatalf("blocked confirmation error: %v, want %q", got, m.Text(tt.errorKey))
+			}
+		})
+	}
+}
+
+func TestProviderTemplatesAreValid(t *testing.T) {
+	for _, provider := range providerTemplates {
+		if err := provider.Validate(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestGrokScenariosPreserveExplicitAutoProvider(t *testing.T) {
+	form := configForm{Providers: []store.ProviderConfig{{Name: "first"}, {Name: "auto"}}}
+	providers := []llm.Provider{{Name: "first"}, {Name: "auto"}}
+	for _, scenario := range []string{"fast", "balanced"} {
+		form.applyScenario(scenario)
+		provider, modelID, err := llm.ResolveModel(form.Model, providers)
+		if err != nil || provider.Name != "auto" || modelID != "grok-4.7" {
+			t.Errorf("%s scenario resolves to %q, %q, %v", scenario, provider.Name, modelID, err)
+		}
+	}
+}
+
 func TestSaveConfigNoDeadlockAndSync(t *testing.T) {
 	cfgInit := store.DefaultConfig()
 	cfgInit.Watch.Owners = []string{"klarkxy"}
@@ -504,7 +2439,7 @@ func TestSaveConfigNoDeadlockAndSync(t *testing.T) {
 		t.Fatalf("expected Watch.Owners preserved, got %#v", cfg.Watch.Owners)
 	}
 	cfg.Plan = "groups"
-	if err := m.SaveConfig(context.Background(), cfg); err != nil {
+	if err := m.prepareConfigSave(cfg, m.cfgRevision)(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	_, savedKey := m.syncConfigFormUI()
@@ -543,8 +2478,14 @@ func TestNormalizePRRefAndZeroTypingPresets(t *testing.T) {
 		t.Fatalf("unexpected strict scenario preset %#v", form)
 	}
 	form.applyScenario("fast")
-	if form.Model != "auto/grok-4.7" || form.EffortIdx != 1 || form.Concurrency != "2" || form.Timeout != "10m" {
+	if form.Model != "//auto/grok-4.7" || form.EffortIdx != 1 || form.Concurrency != "2" || form.Timeout != "10m" {
 		t.Fatalf("unexpected fast scenario preset %#v", form)
+	}
+	for _, name := range []string{"magpie", "gateway"} {
+		provider, modelID, err := llm.ResolveModel(form.Model, []llm.Provider{{Name: name}})
+		if err != nil || provider.Name != name || modelID != "auto/grok-4.7" {
+			t.Fatalf("fast scenario on provider %q: got %q, %q, %v", name, provider.Name, modelID, err)
+		}
 	}
 
 	m := NewModel(&fakeClient{})
@@ -646,6 +2587,23 @@ func TestGroupsMarksReviewedCurrentHead(t *testing.T) {
 	}
 }
 
+func TestRepoNeedsPath(t *testing.T) {
+	form := configForm{WatchOwners: "other,  AcMe "}
+	for _, tc := range []struct {
+		repo store.RepoConfig
+		want bool
+	}{
+		{store.RepoConfig{Name: "acme/widget", Watch: true}, false},
+		{store.RepoConfig{Name: "third/widget", Watch: true, Path: " "}, true},
+		{store.RepoConfig{Name: "third/widget", Watch: true, Path: "/repo"}, false},
+		{store.RepoConfig{Name: "third/widget"}, false},
+	} {
+		if got := form.repoNeedsPath(tc.repo); got != tc.want {
+			t.Errorf("repoNeedsPath(%+v) = %t, want %t", tc.repo, got, tc.want)
+		}
+	}
+}
+
 func TestAutoSaveFormKeepsDirtyOnFailureAndSkipsIncompleteWatch(t *testing.T) {
 	fc := &fakeClient{}
 	m := NewModel(fc)
@@ -664,5 +2622,93 @@ func TestAutoSaveFormKeepsDirtyOnFailureAndSkipsIncompleteWatch(t *testing.T) {
 	m.cfgForm.Repos[0].Path = "/tmp/repo"
 	if m.hasIncompleteWatchedRepo() {
 		t.Fatal("expected completed watched repo to pass guard")
+	}
+	m.cfgForm.Repos[0].Path = " "
+	m.cfgForm.WatchOwners = "other, O "
+	if m.hasIncompleteWatchedRepo() {
+		t.Fatal("expected watched repo with a discovered owner to pass without a local path")
+	}
+	m.editingRepoPaths["o/r"] = true
+	if !m.hasIncompleteWatchedRepo() {
+		t.Fatal("expected an in-progress path edit to block autosave even for a discovered owner")
+	}
+	delete(m.editingRepoPaths, "o/r")
+	m.cfgForm.WatchOwners = "other"
+	if !m.hasIncompleteWatchedRepo() {
+		t.Fatal("expected a watched repo without a local path or discovered owner to block autosave")
+	}
+}
+
+func TestReposPageWatchModeSourceAndSingleWhoEditor(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Watch.Owners = []string{"acme"}
+	cfg.Repos = []store.RepoConfig{
+		{Name: "acme/inherited"},
+	}
+	f := &fakeClient{cfg: cfg, hasCfg: true, status: api.Status{Language: "en"}}
+	m := NewModel(f)
+	m.SetActivePage(PageRepos)
+	m.SetWindowVisible(true)
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	redraw := make(chan struct{}, 4)
+	m.Redraw = func() {
+		select {
+		case redraw <- struct{}{}:
+		default:
+		}
+	}
+	tester := ui.NewTester(m.View, 1180, 760)
+	if !tester.HasText(fmt.Sprintf(m.Text("repoSourceInheritOwner"), "acme")) {
+		t.Fatalf("expected inherited owner source label on repos page")
+	}
+	if !tester.HasText(m.Text("watchScopeHint")) {
+		t.Fatalf("expected watch scope hint on repos page")
+	}
+	if err := tester.Click(m.Text("repoWatchExclude")); err != nil {
+		t.Fatalf("click exclude: %v", err)
+	}
+	select {
+	case <-redraw:
+	case <-time.After(time.Second):
+		t.Fatal("save after exclude did not finish")
+	}
+	tester.Frame()
+	if got := m.cfgForm.Repos[0].EffectiveWatchMode(); got != store.RepoWatchExclude {
+		t.Fatalf("repo mode = %q, want exclude", got)
+	}
+	if !f.hasCfg || len(f.cfg.Repos) != 1 || f.cfg.Repos[0].EffectiveWatchMode() != store.RepoWatchExclude || f.cfg.Repos[0].Watch {
+		t.Fatalf("saved repo = %#v, want explicit exclude", f.cfg.Repos)
+	}
+	if !tester.HasText(m.Text("repoSourceExcludeOwner")) {
+		t.Fatalf("expected explicit exclude (blocks owner discovery) source label")
+	}
+
+	// Polling config page must not duplicate the watch.who editor (the sidebar
+	// summary still shows the active whoMine label, but the other segmented options
+	// are absent).
+	m.SetActivePage(PageConfig)
+	m.SetConfigSubPage(ConfigSubPolling)
+	tester.Frame()
+	if !tester.HasText(m.Text("cfgWhoLinkHint")) {
+		t.Fatalf("expected watch scope link hint on polling config page")
+	}
+	if tester.HasText(m.Text("whoReq")) || tester.HasText(m.Text("whoAll")) {
+		t.Fatalf("polling config page should not render a duplicate watch.who editor")
+	}
+
+	// watchedRepoNames includes inherited repos matched by watch.owners and omits excluded repos.
+	form := configForm{
+		WatchOwners: "acme",
+		Repos: []store.RepoConfig{
+			{Name: "acme/inherited"},
+			{Name: "acme/excluded", WatchMode: store.RepoWatchExclude},
+			{Name: "other/explicit", Watch: true},
+		},
+	}
+	wantNames := []string{"acme/inherited", "other/explicit"}
+	if got := form.watchedRepoNames(); !reflect.DeepEqual(got, wantNames) {
+		t.Fatalf("watchedRepoNames = %v, want %v", got, wantNames)
 	}
 }

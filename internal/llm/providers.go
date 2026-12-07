@@ -8,24 +8,44 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
+func ValidateModelSelection(cfg store.Config, model string) error {
+	name, _, err := splitModelSelection(model)
+	if err != nil || name == "" {
+		return err
+	}
+	if len(cfg.Providers) == 0 && name == store.LocalMagpieProviderName && localMagpieAllowed(cfg) {
+		return nil
+	}
+	for _, provider := range cfg.Providers {
+		if provider.Name == name {
+			return nil
+		}
+	}
+	return unknownModelProvider(name)
+}
+
 func ProvidersForConfig(ctx context.Context, cfg store.Config) ([]Provider, error) {
 	if len(cfg.Providers) > 0 {
+		if err := store.ValidateProviders(cfg.Providers); err != nil {
+			return nil, err
+		}
 		out := make([]Provider, 0, len(cfg.Providers))
 		for _, p := range cfg.Providers {
-			if _, err := ValidateBaseURL(p.BaseURL); err != nil {
-				return nil, fmt.Errorf("provider %q: %w", p.Name, err)
-			}
 			out = append(out, Provider{Name: p.Name, Protocol: p.Protocol, BaseURL: p.BaseURL, APIKeyEnv: p.APIKeyEnv})
 		}
 		return out, nil
 	}
-	if !cfg.AllowLocalMagpie && !allowLocalMagpieEnv() {
+	if !localMagpieAllowed(cfg) {
 		return nil, fmt.Errorf("no providers configured; configure providers in config.json or set allow_local_magpie: true (or MARGO_ALLOW_LOCAL_MAGPIE=1) to authorize a local magpie gateway")
 	}
 	if magpie, ok := DetectMagpie(ctx); ok {
 		return []Provider{magpie}, nil
 	}
 	return nil, fmt.Errorf("no providers configured and no verified local magpie gateway detected")
+}
+
+func localMagpieAllowed(cfg store.Config) bool {
+	return cfg.AllowLocalMagpie || allowLocalMagpieEnv()
 }
 
 type ResolvedModel struct {
@@ -45,6 +65,9 @@ func ClientForModel(ctx context.Context, cfg store.Config, model string) (*Resol
 	}
 	provider, modelID, err := ResolveModel(model, providers)
 	if err != nil {
+		return nil, err
+	}
+	if err := validateProviderCredentials(provider); err != nil {
 		return nil, err
 	}
 	protocol := provider.Protocol

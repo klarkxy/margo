@@ -1,6 +1,10 @@
 package review
 
 import (
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -8,6 +12,7 @@ import (
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/plan"
 	"github.com/klarkxy/margo/internal/source"
+	"github.com/klarkxy/margo/internal/tools"
 )
 
 func testInput() *source.ReviewInput {
@@ -75,6 +80,83 @@ func TestManifestIncludesExcludedFiles(t *testing.T) {
 	got := manifest(input.Diff)
 	if !strings.Contains(got, "M x.go (+1 -0)") || !strings.Contains(got, "Not reviewed:\n- package-lock.json: lockfile") {
 		t.Fatalf("bad manifest:\n%s", got)
+	}
+}
+
+func TestUncommittedReviewMarksLiveWorkingTree(t *testing.T) {
+	dir := t.TempDir()
+	cmd := exec.Command("git", "init")
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v: %s", err, out)
+	}
+	path := filepath.Join(dir, "x.txt")
+	if err := os.WriteFile(path, []byte("captured content\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	input, cleanup, err := source.Prepare(t.Context(), source.Options{RepoDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	if err := os.WriteFile(path, []byte("live content\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prompt := BuildCommon(input, "en").Change
+	if !strings.Contains(prompt, "captured content") || !strings.Contains(prompt, source.LiveInputNotice) {
+		t.Fatalf("expected captured diff with live input notice:\n%s", prompt)
+	}
+	for _, tool := range tools.All(tools.Env{RepoDir: input.RepoDir, Base: input.Base, Worktree: input.Mode == source.ModeWorktree}) {
+		if tool.Name() == "read_file" {
+			out, err := tool.Call(t.Context(), json.RawMessage(`{"path":"x.txt"}`))
+			if err != nil || !strings.Contains(out, "live content") {
+				t.Fatalf("expected live content: %q, %v", out, err)
+			}
+			return
+		}
+	}
+	t.Fatal("read_file tool not found")
+}
+
+func TestPreparedSensitiveFilesDoNotReachReviewPrompts(t *testing.T) {
+	dir := t.TempDir()
+	git := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+	}
+	git("init")
+	for path, data := range map[string]string{
+		".env.tracked": "SYNTHETIC_TRACKED\n", "private.key": "SYNTHETIC_UNTRACKED\n", "normal.go": "package normal\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, path), []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	git("add", "-f", ".env.tracked")
+	input, cleanup, err := source.Prepare(t.Context(), source.Options{RepoDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	common := BuildCommon(input, "en")
+	groups := plan.Groups(input.Diff.Reviewed(), plan.DefaultGroupDiffBudget)
+	if len(groups) != 1 || !common.FullDiff {
+		t.Fatalf("expected one group and an inline diff, got %d groups, inline=%t", len(groups), common.FullDiff)
+	}
+	grouped := ReviewTask(groups[0], len(groups), false, "en")
+	for _, prompt := range []string{common.Change, grouped} {
+		if strings.Contains(prompt, "SYNTHETIC_") || !strings.Contains(prompt, "package normal") {
+			t.Fatalf("unexpected prompt content:\n%s", prompt)
+		}
+	}
+	for _, path := range []string{".env.tracked", "private.key"} {
+		if !strings.Contains(common.Change, "- "+path+": sensitive path") || strings.Contains(grouped, path) {
+			t.Fatalf("%s should appear only as an exclusion in the change manifest", path)
+		}
 	}
 }
 

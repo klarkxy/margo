@@ -346,7 +346,7 @@ func TestWatchStartsSurviveRetryAndRecoveryAndEnforceLimits(t *testing.T) {
 		elapsed time.Duration
 		hour    int
 	}{{2 * time.Minute, 2}, {2 * time.Hour, 0}} {
-		_, hour, day, err := db.JobStatusSummary(now.Add(tc.elapsed))
+		_, _, hour, day, err := db.JobStatusSummary(now.Add(tc.elapsed))
 		if err != nil || hour != tc.hour || day != 2 {
 			t.Fatalf("watch quota after retry and recovery at %s: hour=%d day=%d error=%v", tc.elapsed, hour, day, err)
 		}
@@ -540,7 +540,7 @@ func TestFinishServiceAutoPostRestartsForNewHead(t *testing.T) {
 			} else if err := db.MarkDraftStale(draft.ID); err != nil {
 				t.Fatal(err)
 			}
-			if err := db.FinishServiceAutoPost(id, false, time.Minute); err != nil {
+			if err := db.FinishServiceAutoPost(id, false, JobPublication{}, time.Minute); err != nil {
 				t.Fatal(err)
 			}
 			jobs, err := db.ListJobs(0)

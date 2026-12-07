@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
@@ -30,16 +31,23 @@ func badgeText(m *Model, badge Badge) string {
 
 func selectedItem(m *Model, groups []RepoGroup) (PRItem, bool) {
 	repo, number := m.Selection()
+	if item, ok := findPRItem(groups, repo, number); ok {
+		return item, true
+	}
+	for _, group := range groups {
+		if len(group.Items) > 0 {
+			return group.Items[0], false
+		}
+	}
+	return PRItem{}, false
+}
+
+func findPRItem(groups []RepoGroup, repo string, number int) (PRItem, bool) {
 	for _, group := range groups {
 		for _, item := range group.Items {
 			if item.Repo == repo && item.Number == number {
 				return item, true
 			}
-		}
-	}
-	for _, group := range groups {
-		if len(group.Items) > 0 {
-			return group.Items[0], false
 		}
 	}
 	return PRItem{}, false
@@ -82,12 +90,7 @@ func matchesTab(item PRItem, tab int) bool {
 		}
 		return false
 	case 3:
-		for _, j := range item.Jobs {
-			if relevantError(j) {
-				return true
-			}
-		}
-		return false
+		return item.Badge == BadgeError
 	default:
 		return true
 	}
@@ -112,7 +115,11 @@ func matchesQuery(item PRItem, q string) bool {
 }
 
 func (m *Model) View(c *ui.Context) {
-	status, jobs, _, drafts, lastErr, online := m.Snapshot()
+	status, jobs, _, drafts, lastErr, online, refresh := m.refreshSnapshot()
+	offlineLabel := ""
+	if !online {
+		offlineLabel = refresh.offlineLabel(lastErr)
+	}
 	allGroups := m.Groups()
 	if m.sidebarWidth <= 0 {
 		m.sidebarWidth = 350
@@ -148,8 +155,14 @@ func (m *Model) View(c *ui.Context) {
 		}
 	}).Children(func() {
 		ui.Column(c).Fill().Children(func() {
-			m.topBar(c, status, online)
-			m.tickerBar(c, status, jobs, drafts, online, lastErr)
+			m.topBar(c, status, online, offlineLabel)
+			m.tickerBar(c, status, jobs, drafts, online, offlineLabel, lastErr)
+			if online {
+				if warning := m.serviceVersionWarning(status); warning != "" {
+					ui.Text(c, warning).PaddingX(18).PaddingY(2).FontSize(11).Bold().TextColor(pal.Text)
+				}
+			}
+			m.refreshWarnings(c, online, refresh)
 			m.navBar(c, jobs, drafts)
 			switch m.ActivePage() {
 			case PageRepos:
@@ -161,98 +174,198 @@ func (m *Model) View(c *ui.Context) {
 			default:
 				var filtered []RepoGroup
 				ui.Split(c, &m.sidebarWidth, func() {
-					filtered = m.sidebar(c, jobs, allGroups)
+					filtered = m.sidebar(c, jobs, allGroups, drafts)
 				}, func() {
 					m.detail(c, jobs, allGroups, filtered)
 				}).Grow(1)
 			}
 			m.publishDialog(c)
+			m.configConfirmDialog(c)
 		})
 	})
 }
 
-func (m *Model) topBar(c *ui.Context, status api.Status, online bool) {
+func (m *Model) topBar(c *ui.Context, status api.Status, online bool, offlineLabel string) {
 	pal := dohnaPal(c)
-	ui.Row(c).
-		Background(pal.HeaderBg).
-		BorderWidth(0, 0, 2, 0).
-		BorderColor(pal.HeaderBorder).
+	ui.Row(c).Background(pal.HeaderBg).
+		BorderWidth(0, 0, 2, 0).BorderColor(pal.HeaderBorder).
+		DragWindow().
 		PaddingX(18).
 		PaddingY(9).
 		Gap(12).
 		AlignItems(ui.Center).
 		Shrink(0).
 		Children(func() {
-			// Slanted Magenta 'M' emblem with Acid Yellow hard shadow
-			ui.Box(c).
-				Size(34, 32).
-				Center().
-				Shrink(0).
-				Draw(func(p *ui.Painter, r ui.Rect) {
-					drawSlantBox(p, r, 5, dohnaMagenta, ui.Transparent, 0, dohnaYellow, 3, 3)
-				}).
-				Children(func() {
-					ui.Text(c, "M").FontSize(17).Bold().TextColor(dohnaPureWhite)
-				})
+			// Identity, quota details, and app actions share the flexible area;
+			// only the native window controls must never wrap or shrink.
+			ui.Row(c).Grow(1).Basis(0).MinWidth(0).Wrap().Gap(12).AlignItems(ui.Center).Children(func() {
+				// Slanted Magenta 'M' emblem with Acid Yellow hard shadow
+				ui.Box(c).
+					Size(34, 32).
+					Center().
+					Shrink(0).
+					Draw(func(p *ui.Painter, r ui.Rect) {
+						drawSlantBox(p, r, 5, dohnaMagenta, ui.Transparent, 0, dohnaYellow, 3, 3)
+					}).
+					Children(func() {
+						ui.Text(c, "M").FontSize(17).Bold().TextColor(dohnaPureWhite)
+					})
 
-			ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
-				ui.Text(c, "MARGO").FontSize(18).Bold().LetterSpacing(1.4).TextColor(dohnaPureWhite).NoWrap()
-				if online && status.Version != "" {
-					ui.Box(c).
-						PaddingX(7).
-						PaddingY(2).
-						Shrink(0).
-						Draw(func(p *ui.Painter, r ui.Rect) {
-							drawSlantBox(p, r, 4, pal.TagBg, dohnaCyan.Alpha(0.45), 1, ui.Transparent, 0, 0)
-						}).
-						Children(func() {
-							ui.Text(c, status.Version).FontSize(10.5).Bold().TextColor(dohnaCyan).NoWrap()
-						})
-				}
-			})
-
-			if !online {
-				dohnaSticker(c, m.Text("serviceOffline"), dohnaCoral, dohnaPureWhite, -1.5)
-				if m.StartService != nil && dohnaButtonSmall(c, m.Text("startService"), variantMagenta).Clicked() {
-					go m.StartService()
-				}
-			} else {
-				m.quotaBadge(c, status)
-			}
-
-			ui.Spacer(c)
-
-			if status.Jobs[store.JobStatusError] > 0 {
-				if dohnaButtonSmall(c, m.Text("retryAll"), variantDanger).Clicked() {
-					m.Run(m.RetryAll)
-				}
-			}
-
-			pauseLabel := m.Text("pause")
-			pauseVariant := variantConsole
-			if status.Paused {
-				pauseLabel = m.Text("resume")
-				pauseVariant = variantPrimary
-			}
-			if dohnaButtonSmall(c, pauseLabel, pauseVariant).Clicked() {
-				m.Run(func(ctx context.Context) error {
-					if status.Paused {
-						return m.Resume(ctx)
+				ui.Row(c).Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
+					ui.Text(c, "MARGO").FontSize(18).Bold().LetterSpacing(1.4).TextColor(dohnaPureWhite).NoWrap()
+					if online {
+						ui.Box(c).
+							PaddingX(7).
+							PaddingY(2).
+							Shrink(0).
+							Draw(func(p *ui.Painter, r ui.Rect) {
+								drawSlantBox(p, r, 4, pal.TagBg, dohnaCyan.Alpha(0.45), 1, ui.Transparent, 0, 0)
+							}).
+							Children(func() {
+								ui.Text(c, m.serviceBuildLabel(status)).FontSize(10.5).Bold().TextColor(dohnaCyan).NoWrap()
+							})
 					}
-					return m.Pause(ctx)
 				})
-			}
 
-			if m.Quit != nil && dohnaButtonSmall(c, m.Text("quitTray"), variantConsole).Clicked() {
-				m.Quit()
-			}
+				if !online {
+					dohnaSticker(c, m.Text(offlineLabel), dohnaCoral, dohnaPureWhite, -1.5)
+					if offlineLabel != "serviceStarting" && m.StartService != nil && dohnaButtonSmall(c, m.Text("startService"), variantMagenta).Clicked() {
+						go m.StartService()
+					}
+				} else {
+					m.quotaBadge(c, status)
+				}
+				ui.Row(c).Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
+					if status.Jobs[store.JobStatusError] > 0 {
+						if dohnaButtonSmall(c, m.Text("retryAll"), variantDanger).Clicked() {
+							m.Run(m.RetryAll)
+						}
+					}
+
+					pauseLabel := m.Text("pause")
+					pauseVariant := variantConsole
+					if status.Paused {
+						pauseLabel = m.Text("resume")
+						pauseVariant = variantPrimary
+					}
+					if dohnaButtonSmall(c, pauseLabel, pauseVariant).Clicked() {
+						m.Run(func(ctx context.Context) error {
+							if status.Paused {
+								return m.Resume(ctx)
+							}
+							return m.Pause(ctx)
+						})
+					}
+
+					if m.Quit != nil && dohnaButtonSmall(c, m.Text("quitTray"), variantConsole).Clicked() {
+						m.Quit()
+					}
+				})
+			})
+			m.windowButtons(c)
 		})
+}
+
+func (m *Model) windowButtons(c *ui.Context) {
+	controls := m.WindowControls
+	if controls == nil {
+		return
+	}
+	maximized := controls.IsMaximized != nil && controls.IsMaximized()
+	maximizeLabel := "maximizeWindow"
+	if maximized {
+		maximizeLabel = "restoreWindow"
+	}
+	ui.Row(c).Gap(2).AlignItems(ui.Center).AlignSelf(ui.Start).Shrink(0).Children(func() {
+		for i, control := range []struct {
+			label string
+			click func()
+		}{
+			{"minimizeWindow", controls.Minimize},
+			{maximizeLabel, controls.ToggleMaximize},
+			{"hideWindow", controls.Close},
+		} {
+			button := ui.ButtonBase(c).Size(30, 30).
+				Label(m.Text(control.label)).Tooltip(m.Text(control.label)).
+				Disabled(control.click == nil)
+			if i == 1 {
+				button.MaximizeButton()
+			}
+			hovered := button.Hovered()
+			button.Draw(func(p *ui.Painter, r ui.Rect) {
+				if hovered {
+					bg := dohnaPureWhite.Alpha(0.12)
+					if i == 2 {
+						bg = dohnaCoral
+					}
+					p.Fill(r, bg, 2)
+				}
+				x, y := r.X+r.W/2-5, r.Y+r.H/2-5
+				var path ui.Path
+				switch i {
+				case 0:
+					path.MoveTo(x, y+6)
+					path.LineTo(x+10, y+6)
+				case 1:
+					if maximized {
+						path.MoveTo(x+3, y+2)
+						path.LineTo(x+3, y)
+						path.LineTo(x+10, y)
+						path.LineTo(x+10, y+7)
+						path.LineTo(x+8, y+7)
+						x, y = x-1, y+3
+					}
+					path.MoveTo(x, y)
+					path.LineTo(x+8, y)
+					path.LineTo(x+8, y+8)
+					path.LineTo(x, y+8)
+					path.Close()
+				case 2:
+					path.MoveTo(x, y)
+					path.LineTo(x+10, y+10)
+					path.MoveTo(x+10, y)
+					path.LineTo(x, y+10)
+				}
+				p.StrokePath(&path, 1.3, dohnaPureWhite)
+			})
+			if button.Clicked() && control.click != nil {
+				control.click()
+			}
+		}
+	})
+}
+
+func (m *Model) serviceBuildLabel(status api.Status) string {
+	build := status.Version
+	if build == "" || build == "unknown" {
+		build = m.Text("serviceUnknownVersion")
+	}
+	schema := m.Text("serviceUnknownVersion")
+	if status.SchemaVersion > 0 {
+		schema = fmt.Sprint(status.SchemaVersion)
+	}
+	return fmt.Sprintf(m.Text("serviceBuild"), build, schema)
+}
+
+func (m *Model) serviceVersionWarning(status api.Status) string {
+	switch status.Compatibility() {
+	case api.ServiceSchemaOlder:
+		return m.Text("serviceOlderSchema")
+	case api.ServiceSchemaNewer:
+		return m.Text("serviceNewerSchema")
+	case api.LegacyServiceBuild:
+		return fmt.Sprintf(m.Text("serviceLegacyBuild"), status.Version)
+	case api.ServiceBuildUnreported:
+		return m.Text("serviceNoBuild")
+	default:
+		return ""
+	}
 }
 
 // quotaBadge renders clickable slanted hourly & daily quota meters that jump directly
 // to Stage 04 (System Config -> Polling & Limits), eliminating a dedicated limits page.
 func (m *Model) quotaBadge(c *ui.Context, status api.Status) {
-	ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
+	ui.Row(c).Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
 		m.quotaMeterButton(c, m.Text("quotaHour"), status.Watch.Hour, status.Watch.HourLimit, dohnaMagenta, dohnaYellow)
 		m.quotaMeterButton(c, m.Text("quotaDay"), status.Watch.Day, status.Watch.DayLimit, dohnaCyan, dohnaLime)
 	})
@@ -294,16 +407,17 @@ func (m *Model) quotaMeterButton(c *ui.Context, label string, used, limit int, c
 	}
 }
 
-func (m *Model) tickerBar(c *ui.Context, status api.Status, jobs []store.Job, drafts []store.Draft, online bool, lastErr error) {
+func (m *Model) tickerBar(c *ui.Context, status api.Status, jobs []store.Job, drafts []store.Draft, online bool, offlineLabel string, lastErr error) {
 	pal := dohnaPal(c)
 	var running, queued, pending, errCount int
+	resolved := resolvedDrafts(drafts)
 	for _, job := range jobs {
 		switch {
 		case job.Status == store.JobStatusRunning:
 			running++
 		case job.Status == store.JobStatusQueued:
 			queued++
-		case relevantError(job):
+		case relevantError(job, resolved):
 			errCount++
 		}
 	}
@@ -313,71 +427,189 @@ func (m *Model) tickerBar(c *ui.Context, status api.Status, jobs []store.Job, dr
 		}
 	}
 
+	statusKey, pulse := tickerServiceState(status, online, offlineLabel, running > 0, m.WindowVisible())
 	dotColor := dohnaLime
-	statusText := m.Text("online")
-	pulse := online && !status.Paused && running > 0 && m.WindowVisible()
-	if !online {
+	switch {
+	case !online || statusKey == "serviceRecoveryFailed":
 		dotColor = dohnaCoral
-		statusText = m.Text("serviceOffline")
-		pulse = false
-	} else if status.Paused {
+	case statusKey == "paused" || statusKey == "daemonStarting":
 		dotColor = dohnaYellow
-		statusText = m.Text("paused")
-	} else if running > 0 {
+	case running > 0:
 		dotColor = dohnaCyan
 	}
 
-	ui.Row(c).
+	showHealth := online && status.Health != nil
+	ticker := ui.Row(c).
 		Background(pal.TickerBg).
-		BorderWidth(0, 0, 1, 0).
-		BorderColor(ui.Hex("#FFFFFF").Alpha(0.08)).
 		PaddingX(18).
 		PaddingY(5).
 		Gap(11).
 		AlignItems(ui.Center).
-		Shrink(0).
-		Children(func() {
-			dohnaStatusDot(c, dotColor, pulse)
-			ui.Text(c, statusText).FontSize(11.5).Bold().TextColor(dotColor).NoWrap()
+		Shrink(0)
+	if !showHealth {
+		ticker.BorderWidth(0, 0, 1, 0).BorderColor(ui.Hex("#FFFFFF").Alpha(0.08))
+	}
+	ticker.Children(func() {
+		dohnaStatusDot(c, dotColor, pulse)
+		ui.Text(c, m.Text(statusKey)).FontSize(11.5).Bold().TextColor(dotColor).NoWrap()
 
-			dohnaStarIcon(c, 9, dohnaMagenta.Alpha(0.8))
-			m.tickerMetric(c, m.Text("running"), running, dohnaCyan)
+		dohnaStarIcon(c, 9, dohnaMagenta.Alpha(0.8))
+		m.tickerMetric(c, m.Text("running"), running, dohnaCyan)
 
-			dohnaStarIcon(c, 9, dohnaMagenta.Alpha(0.8))
-			m.tickerMetric(c, m.Text("queued"), queued, dohnaMagenta)
+		dohnaStarIcon(c, 9, dohnaMagenta.Alpha(0.8))
+		m.tickerMetric(c, m.Text("queued"), queued, dohnaMagenta)
 
-			dohnaStarIcon(c, 9, dohnaMagenta.Alpha(0.8))
-			m.tickerMetric(c, m.Text("pending"), pending, dohnaYellow)
+		dohnaStarIcon(c, 9, dohnaMagenta.Alpha(0.8))
+		m.tickerMetric(c, m.Text("pending"), pending, dohnaYellow)
 
-			dohnaStarIcon(c, 9, dohnaMagenta.Alpha(0.8))
-			m.tickerMetric(c, m.Text("error"), errCount, dohnaCoral)
+		dohnaStarIcon(c, 9, dohnaMagenta.Alpha(0.8))
+		m.tickerMetric(c, m.Text("error"), errCount, dohnaCoral)
 
-			ui.Spacer(c)
+		ui.Spacer(c)
 
-			errMsg := ""
-			if err := m.ActionError(); err != nil {
-				errMsg = firstLine(err.Error())
-			} else if lastErr != nil {
-				errMsg = firstLine(lastErr.Error())
-			}
-			if errMsg != "" {
-				ui.Row(c).
-					Shrink(1).
-					MinWidth(0).
-					PaddingX(8).
-					PaddingY(2).
-					Background(dohnaCoral).
-					Children(func() {
-						ui.Text(c, errMsg).
-							FontSize(11).
-							Bold().
-							TextColor(dohnaPureWhite).
-							Shrink(1).
-							MaxLines(1).
-							Ellipsis("...")
-					})
+		errMsg := m.tickerError(offlineLabel, lastErr)
+		if errMsg != "" {
+			ui.Row(c).
+				Shrink(1).
+				MinWidth(0).
+				PaddingX(8).
+				PaddingY(2).
+				Background(dohnaCoral).
+				Children(func() {
+					ui.Text(c, errMsg).
+						FontSize(11).
+						Bold().
+						TextColor(dohnaPureWhite).
+						Shrink(1).
+						MaxLines(1).
+						Ellipsis("...")
+				})
+		}
+	})
+	if showHealth {
+		ui.Row(c).
+			Background(pal.TickerBg).
+			BorderWidth(0, 0, 1, 0).
+			BorderColor(ui.Hex("#FFFFFF").Alpha(0.08)).
+			PaddingX(18).PaddingY(5).Gap(14).Wrap().Shrink(0).Children(func() {
+			for _, text := range m.discoveryHealthLabels(status.Health) {
+				ui.Text(c, text).FontSize(11.5).TextColor(pal.TickerText)
 			}
 		})
+	}
+}
+
+func tickerServiceState(status api.Status, online bool, offlineLabel string, running, visible bool) (string, bool) {
+	if !online {
+		return offlineLabel, false
+	}
+	pulse := running && visible
+	if health := status.Health; health != nil {
+		if label := daemonReadinessLabel(health); label != "" {
+			return label, pulse
+		}
+	} else if status.Paused {
+		return "paused", false
+	}
+	return "online", pulse
+}
+
+func daemonReadinessLabel(health *api.DaemonHealth) string {
+	switch health.Readiness {
+	case api.DaemonReady:
+		return ""
+	case api.DaemonRecoveryFailed:
+		return "serviceRecoveryFailed"
+	default:
+		return "daemonStarting"
+	}
+}
+
+func (m *Model) discoveryHealthLabels(health *api.DaemonHealth) []string {
+	var labels []string
+	if health.DiscoveryPaused {
+		labels = append(labels, m.Text("discoveryPaused"))
+	}
+	if summary := health.PollSummary; summary != nil {
+		if summary.RateLimited {
+			rateLimit := m.Text("pollRateLimited")
+			if at := summary.RateLimitResetAt; at != nil {
+				rateLimit = fmt.Sprintf(m.Text("pollRateLimitReset"), at.UTC().Format(time.RFC3339))
+			}
+			labels = append(labels, rateLimit)
+		}
+		switch summary.FailureKind {
+		case "settings":
+			labels = append(labels, m.Text("pollSettingsFailed"))
+		case "identity":
+			labels = append(labels, m.Text("pollIdentityFailed"))
+		case "open_pulls":
+			labels = append(labels, m.Text("pollOpenPullsFailed"))
+		}
+		if summary.FailedOwners != 0 || summary.FailedRepos != 0 || summary.SkippedRepos != 0 {
+			labels = append(labels, fmt.Sprintf(m.Text("pollAffected"), summary.FailedOwners, summary.FailedRepos, summary.SkippedRepos))
+		}
+	}
+	lastSuccess := m.Text("pollNoSuccess")
+	if at := health.LastSuccessfulPollAt; at != nil {
+		lastSuccess = fmt.Sprintf(m.Text("pollLastSuccess"), at.UTC().Format(time.RFC3339))
+	}
+	return append(labels, lastSuccess)
+}
+
+func hideStartupProbeErrors(offlineLabel string) bool {
+	return offlineLabel == "serviceStarting" || offlineLabel == "serviceStartFailed"
+}
+
+func (m *Model) tickerError(offlineLabel string, lastErr error) string {
+	if offlineLabel == "serviceStartFailed" {
+		return m.Text("serviceStartHelp")
+	}
+	if err := m.ActionError(); err != nil {
+		return firstLine(err.Error())
+	}
+	if lastErr != nil && !hideStartupProbeErrors(offlineLabel) {
+		return firstLine(lastErr.Error())
+	}
+	return ""
+}
+
+func (m *Model) panelWarning(label string, p panelFreshness) string {
+	if p.err == nil {
+		return ""
+	}
+	reason := firstLine(p.err.Error())
+	if p.lastSuccess.IsZero() {
+		return fmt.Sprintf(m.Text("refreshUnavailable"), m.Text(label), reason)
+	}
+	return fmt.Sprintf(m.Text("refreshStale"), m.Text(label), p.lastSuccess.Local().Format("2006-01-02 15:04:05"), reason)
+}
+
+func (m *Model) refreshWarningMessages(online bool, refresh refreshState) []string {
+	if !online {
+		return nil
+	}
+	var messages []string
+	for _, panel := range []struct {
+		label string
+		state panelFreshness
+	}{
+		{"jobs", refresh.jobs},
+		{"pull requests", refresh.pulls},
+		{"refreshDrafts", refresh.drafts},
+		{"navTelemetry", refresh.metrics},
+	} {
+		if message := m.panelWarning(panel.label, panel.state); message != "" {
+			messages = append(messages, message)
+		}
+	}
+	return messages
+}
+
+func (m *Model) refreshWarnings(c *ui.Context, online bool, refresh refreshState) {
+	for _, message := range m.refreshWarningMessages(online, refresh) {
+		ui.Text(c, message).PaddingX(18).PaddingY(2).FontSize(11).TextColor(dohnaPal(c).Text).MaxLines(1).Ellipsis("...")
+	}
 }
 
 func (m *Model) tickerMetric(c *ui.Context, label string, count int, highlight ui.Color) {
@@ -398,7 +630,7 @@ func (m *Model) tickerMetric(c *ui.Context, label string, count int, highlight u
 
 // --- STAGE 01: UNIFIED REVIEW WORKBENCH (Enqueue + Queue + PR Inspector) ---
 
-func (m *Model) sidebar(c *ui.Context, jobs []store.Job, allGroups []RepoGroup) []RepoGroup {
+func (m *Model) sidebar(c *ui.Context, jobs []store.Job, allGroups []RepoGroup, drafts []store.Draft) []RepoGroup {
 	pal := dohnaPal(c)
 	cfgSnap, _ := m.ConfigAndMetrics()
 	var filtered []RepoGroup
@@ -427,13 +659,19 @@ func (m *Model) sidebar(c *ui.Context, jobs []store.Job, allGroups []RepoGroup) 
 			})
 
 			if m.WBMode() == 1 {
-				m.sidebarJobsQueue(c, jobs, allGroups)
+				m.sidebarJobsQueue(c, jobs, allGroups, resolvedDrafts(drafts))
 				filtered = allGroups
 				return
 			}
 
+			query, filter := m.searchQuery, m.filterTab
 			m.searchBox(c)
 			m.filterTabs(c)
+			if query != m.searchQuery || filter != m.filterTab {
+				m.mu.Lock()
+				m.notification = m.notification.prOnly()
+				m.mu.Unlock()
+			}
 
 			filtered = m.filteredGroups(allGroups)
 			selRepo, selNum := m.Selection()
@@ -486,7 +724,7 @@ func (m *Model) sidebarEnqueueBox(c *ui.Context, cfg store.Config, allGroups []R
 	var candidates []PRItem
 	for _, g := range allGroups {
 		for _, it := range g.Items {
-			if !it.HasDraft && !hasActiveOrRecentErrorJob(it.Jobs) && !it.ReviewedCurrentHead {
+			if !it.HasDraft && it.Badge != BadgeError && !hasActiveOrRecentErrorJob(it.Jobs) && !it.ReviewedCurrentHead {
 				candidates = append(candidates, it)
 				if len(candidates) >= 3 {
 					break
@@ -524,6 +762,7 @@ func (m *Model) sidebarEnqueueBox(c *ui.Context, cfg store.Config, allGroups []R
 				m.Text("modeDeep"),
 				m.Text("modeFast"),
 			}, "wb-enq-mode")
+			dohnaSegmented(c, &m.enqueueIntensityIdx, m.intensityChoiceLabels(), "wb-enq-intensity")
 
 			for _, cand := range candidates {
 				cand := cand
@@ -542,9 +781,10 @@ func (m *Model) sidebarEnqueueBox(c *ui.Context, cfg store.Config, allGroups []R
 						if dohnaButtonSmall(c, m.Text("quickEnqueueBtn"), variantPrimary).Clicked() {
 							ref := fmt.Sprintf("%s#%d", cand.Repo, cand.Number)
 							eff, full := m.enqueueModeParams()
+							intensity := intensityChoice(m.enqueueIntensityIdx)
 							m.Select(cand.Repo, cand.Number)
 							m.Run(func(ctx context.Context) error {
-								return m.EnqueueCustom(ctx, ref, "", eff, full)
+								return m.EnqueueCustom(ctx, ref, "", eff, intensity, full)
 							})
 						}
 					})
@@ -595,9 +835,10 @@ func (m *Model) sidebarEnqueueBox(c *ui.Context, cfg store.Config, allGroups []R
 									_ = m.record(err)
 								} else {
 									eff, full := m.enqueueModeParams()
+									intensity := intensityChoice(m.enqueueIntensityIdx)
 									m.enqueuePR = ""
 									m.Run(func(ctx context.Context) error {
-										return m.EnqueueCustom(ctx, ref, "", eff, full)
+										return m.EnqueueCustom(ctx, ref, "", eff, intensity, full)
 									})
 								}
 							}
@@ -608,7 +849,7 @@ func (m *Model) sidebarEnqueueBox(c *ui.Context, cfg store.Config, allGroups []R
 		})
 }
 
-func (m *Model) sidebarJobsQueue(c *ui.Context, jobs []store.Job, allGroups []RepoGroup) {
+func (m *Model) sidebarJobsQueue(c *ui.Context, jobs []store.Job, allGroups []RepoGroup, resolved map[string]bool) {
 	pal := dohnaPal(c)
 	reviewable := map[string]bool{}
 	for _, g := range allGroups {
@@ -629,7 +870,7 @@ func (m *Model) sidebarJobsQueue(c *ui.Context, jobs []store.Job, allGroups []Re
 		ui.Column(c).Gap(8).Padding(0, 4, 8, 0).Children(func() {
 			shown := 0
 			for _, job := range jobs {
-				if !matchesQueueFilter(job, m.queueFilter) {
+				if !matchesQueueFilter(job, m.queueFilter, resolved) {
 					continue
 				}
 				shown++
@@ -706,7 +947,7 @@ func (m *Model) sidebarItemCard(c *ui.Context, item PRItem, selected bool) {
 
 	var errJobID int64
 	for _, j := range item.Jobs {
-		if relevantError(j) {
+		if j.Status == store.JobStatusError && relevantError(j, nil) {
 			errJobID = j.ID
 			break
 		}
@@ -803,25 +1044,48 @@ func (m *Model) sidebarItemCard(c *ui.Context, item PRItem, selected bool) {
 
 func (m *Model) detail(c *ui.Context, jobs []store.Job, allGroups, filtered []RepoGroup) {
 	pal := dohnaPal(c)
-	lookup := filtered
-	if m.WBMode() == 1 {
-		lookup = allGroups
+	target := m.notificationView()
+	var item PRItem
+	if target != nil {
+		item, _ = findPRItem(allGroups, target.repo, target.number)
+		if item.HTMLURL == "" {
+			item.HTMLURL = target.pullURL()
+		}
+	} else {
+		lookup := filtered
+		if m.WBMode() == 1 {
+			lookup = allGroups
+		}
+		var exact bool
+		item, exact = selectedItem(m, lookup)
+		if !exact && item.Repo != "" {
+			m.Select(item.Repo, item.Number)
+		}
 	}
-	item, exact := selectedItem(m, lookup)
-	if !exact && item.Repo != "" {
-		m.Select(item.Repo, item.Number)
-	}
+	showObject := target != nil && (target.loading || target.draft != nil || target.job != nil)
 
 	ui.Scroll(c).Fill().Background(pal.Canvas).Children(func() {
 		ui.Column(c).Padding(20, 24, 28, 24).Gap(18).Children(func() {
 			dohnaPageHero(c, "01 // "+m.Text("navWorkbench"), m.Text("cfgWorkTitle"), "REVIEW", func() {
-				if item.HasDraft {
-					if dohnaButtonStyled(c, m.Text("publish")+" ->", variantPrimary, 18, 9, 13).Clicked() {
-						draftID := item.Draft.ID
-						m.Run(func(ctx context.Context) error { return m.PreparePublish(ctx, draftID) })
-					}
+				if !showObject && item.HasDraft {
+					m.publishButton(c, item.Draft.ID)
 				}
 			})
+
+			if showObject {
+				m.notificationObject(c, target)
+				return
+			}
+			if target != nil {
+				if target.notice != "" {
+					ui.Text(c, m.Text(target.notice)).Bold().TextColor(pal.Text)
+				}
+				if item.Repo == "" {
+					ui.Text(c, prRef(target.repo, target.number)).FontSize(16).Bold().TextColor(pal.Text)
+					ui.Link(c, m.Text("openGitHub"), item.HTMLURL).TextColor(dohnaCyan)
+					return
+				}
+			}
 
 			if item.Repo == "" {
 				emptyMsg := m.Text("empty")
@@ -910,14 +1174,16 @@ func (m *Model) heroPRCard(c *ui.Context, item PRItem) {
 				ContentTransition(ui.ContentTransition{Morph: true})
 
 			if !item.HasDraft {
-				ui.Row(c).Gap(10).Padding(4, 0, 0, 0).Children(func() {
+				ui.Row(c).Gap(10).Padding(4, 0, 0, 0).AlignItems(ui.Center).Children(func() {
+					intensity := intensityChoice(m.rerunIntensityIdx)
 					if item.Badge == BadgeManual {
 						if dohnaButton(c, m.Text("manualTrigger")+" ->", variantPrimary).Clicked() {
-							m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, item.Repo, item.Number) })
+							m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, item.Repo, item.Number, intensity) })
 						}
 					} else if dohnaButton(c, m.Text("rerun"), variantMagenta).Clicked() {
-						m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, item.Repo, item.Number) })
+						m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, item.Repo, item.Number, intensity) })
 					}
+					dohnaSegmented(c, &m.rerunIntensityIdx, m.intensityChoiceLabels(), "pr-rerun-intensity")
 				})
 			}
 		})
@@ -930,13 +1196,14 @@ func (m *Model) jobList(c *ui.Context, item PRItem) {
 	ui.Column(c).FillWidth().Gap(8).Children(func() {
 		for _, job := range item.Jobs {
 			job := job
-			m.jobRow(c, job)
+			m.jobRow(c, job, true)
 		}
 	})
 }
 
-func (m *Model) jobRow(c *ui.Context, job store.Job) {
+func (m *Model) jobRow(c *ui.Context, job store.Job, canManage bool) {
 	pal := dohnaPal(c)
+	detail, executionUnknown := m.queueJobDetail(job, time.Now())
 	accent := pal.BorderStrong
 	statusBg, statusFg := pal.InputBg, pal.Text
 	switch job.Status {
@@ -962,7 +1229,7 @@ func (m *Model) jobRow(c *ui.Context, job store.Job) {
 			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
 				ui.Text(c, fmt.Sprintf("#%d", job.ID)).FontSize(11.5).Bold().TextColor(pal.Muted).NoWrap()
 				ui.Row(c).Gap(5).AlignItems(ui.Center).Children(func() {
-					if job.Status == store.JobStatusRunning && m.WindowVisible() {
+					if job.Status == store.JobStatusRunning && !executionUnknown && m.WindowVisible() {
 						ui.Spinner(c).Size(11, 11).TextColor(dohnaCyan)
 					}
 					dohnaSticker(c, strings.ToUpper(job.Status), statusBg, statusFg, 0)
@@ -974,7 +1241,7 @@ func (m *Model) jobRow(c *ui.Context, job store.Job) {
 					ui.Text(c, job.StartedAt.Format("15:04:05")).FontSize(11).TextColor(pal.Dim).NoWrap()
 				}
 				ui.Spacer(c)
-				if relevantError(job) {
+				if canManage && job.Status == store.JobStatusError && relevantError(job, nil) {
 					if dohnaButtonSmall(c, m.Text("retry"), variantPrimary).Clicked() {
 						m.Run(func(ctx context.Context) error { return m.RetryJob(ctx, job.ID) })
 					}
@@ -984,29 +1251,48 @@ func (m *Model) jobRow(c *ui.Context, job store.Job) {
 				}
 			})
 
+			if job.StageChangedAt != nil {
+				changed := job.StageChangedAt.Local().Format("2006-01-02 15:04:05")
+				ui.Text(c, fmt.Sprintf(m.Text("stageChangedAt"), changed)).FontSize(11).TextColor(pal.Dim)
+			}
+			if detail != "" {
+				ui.Text(c, detail).FontSize(11.5).TextColor(pal.Muted)
+			}
 			if job.Status == store.JobStatusError && job.Error != "" {
 				ui.Text(c, firstLine(job.Error)).FontSize(12).Bold().TextColor(dohnaCoral)
 			}
+			m.jobPublication(c, job)
 		})
+}
+
+func (m *Model) jobPublication(c *ui.Context, job store.Job) {
+	pal := dohnaPal(c)
+	switch job.PublishStatus {
+	case store.JobPublishPosted:
+		ui.Text(c, m.Text("autoPostPosted")).FontSize(12).Bold().TextColor(pal.Text)
+	case store.JobPublishFailed:
+		ui.Text(c, m.Text("autoPostFailed")).FontSize(12).Bold().TextColor(dohnaCoral)
+		if job.PublishError != "" {
+			ui.Text(c, firstLine(job.PublishError)).FontSize(12).TextColor(dohnaCoral)
+		}
+	case store.JobPublishNone:
+		if showNoAutoPost(job) {
+			ui.Text(c, m.Text("autoPostNone")).FontSize(12).TextColor(pal.Muted)
+		}
+	}
+	for _, warning := range job.PublishWarnings {
+		ui.Text(c, warning).FontSize(12).TextColor(pal.Text)
+	}
+}
+
+func showNoAutoPost(job store.Job) bool {
+	return job.Kind == store.JobKindWatch && job.Status == store.JobStatusDone
 }
 
 func (m *Model) draftView(c *ui.Context, item PRItem) {
 	draft := item.Draft
-	droppedSet := map[string]bool{}
-	for _, id := range m.DropList(draft.ID) {
-		droppedSet[id] = true
-	}
-	postableTotal := 0
-	keptCount := 0
-	for _, f := range draft.Findings {
-		if !isPostableKind(f.Kind) {
-			continue
-		}
-		postableTotal++
-		if !droppedSet[f.ID] {
-			keptCount++
-		}
-	}
+	droppedSet := dropSet(m.DropList(draft.ID))
+	keptCount, postableTotal := postableCounts(draft.Findings, droppedSet)
 
 	ui.Column(c).FillWidth().Gap(12).Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(8).Children(func() {
@@ -1022,7 +1308,7 @@ func (m *Model) draftView(c *ui.Context, item PRItem) {
 		for _, f := range draft.Findings {
 			f := f
 			kept := isPostableKind(f.Kind) && !droppedSet[f.ID]
-			m.findingCard(c, draft.ID, f, kept)
+			m.findingCard(c, draft.ID, f, kept, true)
 		}
 
 		m.rechecksAndButtons(c, item)
@@ -1040,7 +1326,7 @@ func findingKindColors(kind finding.Kind) (bg, fg, bar ui.Color) {
 	}
 }
 
-func (m *Model) findingCard(c *ui.Context, draftID string, f finding.Finding, kept bool) {
+func (m *Model) findingCard(c *ui.Context, draftID string, f finding.Finding, kept, canManage bool) {
 	pal := dohnaPal(c)
 	kBg, kFg, barCol := findingKindColors(f.Kind)
 	cardBg := pal.Surface
@@ -1069,7 +1355,7 @@ func (m *Model) findingCard(c *ui.Context, draftID string, f finding.Finding, ke
 					dohnaCodePill(c, fmt.Sprintf("%s:%d-%d", f.Path, f.StartLine, f.EndLine))
 				}
 				ui.Spacer(c)
-				if isPostableKind(f.Kind) {
+				if canManage && isPostableKind(f.Kind) {
 					keepLbl := m.Text("keepBtn")
 					keepVar := variantPrimary
 					if !kept {
@@ -1079,7 +1365,7 @@ func (m *Model) findingCard(c *ui.Context, draftID string, f finding.Finding, ke
 					if dohnaButtonSmall(c, keepLbl, keepVar).Clicked() {
 						m.SetDropped(draftID, f.ID, kept)
 					}
-				} else {
+				} else if !kept {
 					dohnaSticker(c, m.Text("skippedBtn"), pal.CanvasDim, pal.Muted, 0)
 				}
 			})
@@ -1169,7 +1455,7 @@ func (m *Model) rechecksAndButtons(c *ui.Context, item PRItem) {
 				ui.Text(c, m.Text("rechecks")).FontSize(12).Bold().TextColor(dohnaLime)
 				for _, recheck := range draft.Rechecks {
 					rcBg := dohnaLime
-					if recheck.Status != finding.RecheckResolved {
+					if recheck.Status != finding.RecheckResolved && recheck.Status != finding.RecheckRebutted {
 						rcBg = dohnaYellow
 					}
 					ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
@@ -1181,17 +1467,23 @@ func (m *Model) rechecksAndButtons(c *ui.Context, item PRItem) {
 	}
 
 	ui.Row(c).FillWidth().Gap(12).Padding(4, 0, 0, 0).AlignItems(ui.Center).Children(func() {
-		if dohnaButtonStyled(c, m.Text("publish")+" ->", variantPrimary, 20, 9, 13.5).Clicked() {
-			m.Run(func(ctx context.Context) error { return m.PreparePublish(ctx, draft.ID) })
-		}
+		m.publishButton(c, draft.ID)
 		if dohnaButtonStyled(c, m.Text("rerun"), variantMagenta, 16, 9, 13).Clicked() {
-			m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, item.Repo, item.Number) })
+			intensity := intensityChoice(m.rerunIntensityIdx)
+			m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, item.Repo, item.Number, intensity) })
 		}
+		dohnaSegmented(c, &m.rerunIntensityIdx, m.intensityChoiceLabels(), "draft-rerun-intensity")
 		ui.Spacer(c)
-		if dohnaButton(c, m.Text("discardDraft"), variantDanger).Clicked() {
+		if dohnaButton(c, m.Text("discardDraft"), variantDanger).Disabled(m.isPostingDraft(draft.ID)).Clicked() {
 			m.Run(func(ctx context.Context) error { return m.DiscardDraft(ctx, draft.ID) })
 		}
 	})
+}
+
+func (m *Model) publishButton(c *ui.Context, draftID string) {
+	if dohnaButtonStyled(c, m.Text("publish")+" ->", variantPrimary, 18, 9, 13).Disabled(m.isPostingDraft(draftID)).Clicked() {
+		m.Run(func(ctx context.Context) error { return m.PreparePublish(ctx, draftID) })
+	}
 }
 
 func (m *Model) warningsView(c *ui.Context, repo string, number int) {
@@ -1216,11 +1508,20 @@ func (m *Model) warningsView(c *ui.Context, repo string, number int) {
 }
 
 func (m *Model) publishDialog(c *ui.Context) {
-	open, _, preview, _ := m.ConfirmState()
-	if !open {
+	confirm, posting := m.publishDialogState()
+	if confirm == nil {
 		return
 	}
+	open := true
+	head := confirm.headSHA[:min(len(confirm.headSHA), 7)]
+	if head == "" {
+		head = "—"
+	}
 	pal := dohnaPal(c)
+	title := m.Text("confirmPublish")
+	if posting {
+		title = m.Text("publishingDraft")
+	}
 	ui.DialogBase(c, &open, func(backdrop, panel ui.Element) {
 		backdrop.Background(dohnaInk.Alpha(0.76))
 		panel.
@@ -1245,17 +1546,22 @@ func (m *Model) publishDialog(c *ui.Context) {
 				Shrink(0).
 				Children(func() {
 					dohnaSticker(c, m.Text("previewHint"), dohnaYellow, dohnaInk, -1.5)
-					ui.Text(c, m.Text("confirmPublish")).FontSize(16).Bold().TextColor(dohnaPureWhite)
+					ui.Text(c, title).FontSize(16).Bold().TextColor(dohnaPureWhite)
 				})
 
 			ui.Column(c).Grow(1).Padding(16).Gap(12).Children(func() {
+				ui.Row(c).Gap(10).AlignItems(ui.Center).Wrap().Shrink(0).Children(func() {
+					dohnaCodePill(c, fmt.Sprintf("%s#%d", confirm.repo, confirm.number))
+					dohnaCodePill(c, fmt.Sprintf(m.Text("publishHead"), head))
+					ui.Text(c, fmt.Sprintf(m.Text("keptCount"), confirm.kept, confirm.total)).FontSize(12.5).Bold().TextColor(pal.Text)
+				})
 				ui.Scroll(c).
 					Grow(1).
 					Background(pal.Canvas).
 					Border(1, pal.BorderStrong).
 					Children(func() {
 						ui.Box(c).Padding(16).Children(func() {
-							ui.Text(c, preview).FontSize(12.5).LineHeight(1.45).TextColor(pal.Text)
+							ui.Text(c, confirm.preview).FontSize(12.5).LineHeight(1.45).TextColor(pal.Text)
 						})
 					})
 
@@ -1265,17 +1571,99 @@ func (m *Model) publishDialog(c *ui.Context) {
 
 				ui.Row(c).Gap(10).AlignItems(ui.Center).Shrink(0).Children(func() {
 					ui.Spacer(c)
-					if dohnaButton(c, m.Text("cancel"), variantSecondary).Clicked() {
+					if dohnaButton(c, m.Text("cancel"), variantSecondary).Disabled(posting).Clicked() {
 						m.CancelPublish()
 					}
-					if dohnaButtonStyled(c, m.Text("confirmPublish")+" ->", variantPrimary, 18, 8, 13.5).Clicked() {
-						m.Run(m.ConfirmPublish)
+					if dohnaButtonStyled(c, m.Text("confirmPublish")+" ->", variantPrimary, 18, 8, 13.5).Disabled(posting).Clicked() {
+						m.Run(func(ctx context.Context) error { return m.ConfirmPublish(ctx, confirm) })
 					}
 				})
 			})
 		})
 	})
-	if !open {
+	if !open && !posting {
 		m.CancelPublish()
+	}
+}
+
+func (m *Model) configConfirmDialog(c *ui.Context) {
+	reload := m.confirmReload
+	if !reload && m.confirmAutoPost == nil {
+		return
+	}
+	identity := m.autoPostState()
+	if !reload && identity.enableDone && m.cfgForm.WatchAutoPost {
+		m.confirmAutoPost = nil
+		return
+	}
+	pal := dohnaPal(c)
+	title, confirm := m.Text("cfgAutoPostConfirm"), m.Text("cfgAutoPostEnable")
+	if reload {
+		title, confirm = m.Text("cfgReloadConfirm"), m.Text("cfgReloadDiscard")
+	}
+	open := true
+	ui.DialogBase(c, &open, func(backdrop, panel ui.Element) {
+		backdrop.Background(dohnaInk.Alpha(0.76))
+		panel.Width(550).Background(pal.Surface).Border(2, dohnaMagenta).
+			Shadow(6, 6, 0, 0, dohnaYellow).Radius(2).Transition(dohnaDialogTransition)
+		ui.Column(c).FillWidth().Padding(18).Gap(12).Children(func() {
+			ui.Text(c, title).FontSize(16).Bold().TextColor(pal.Text)
+			switch {
+			case reload:
+				ui.Text(c, m.Text("cfgReloadWarning")).TextColor(pal.Text)
+			case !identity.done:
+				ui.Text(c, m.Text("cfgCheckingIdentity")).TextColor(pal.Text)
+			case identity.login == "":
+				ui.Text(c, m.Text("cfgIdentityUnavailable")).TextColor(dohnaCoral)
+			default:
+				ui.Text(c, m.Text("cfgAutoPostWarning")).TextColor(pal.Text)
+				ui.Text(c, fmt.Sprintf(m.Text("cfgGitHubActive"), "@"+identity.login)).Bold().TextColor(pal.Text)
+				owners := splitCSV(m.cfgForm.WatchOwners)
+				ui.Scroll(c).FillWidth().Height(136).Children(func() {
+					f := m.cfgForm
+					who := []string{m.Text("whoMine"), m.Text("whoReq"), m.Text("whoAll")}
+					empty := m.Text("cfgScopeNone")
+					ui.Column(c).FillWidth().Gap(5).Children(func() {
+						ui.Text(c, m.Text("cfgWho")+": "+who[max(0, min(f.WatchWhoIdx, len(who)-1))]).TextColor(pal.Text)
+						ui.Text(c, m.Text("cfgAuthors")+": "+orDefault(strings.Join(splitCSV(f.WatchAuthors), ", "), empty)).TextColor(pal.Text)
+						ui.Text(c, m.Text("cfgReposSec")+": "+orDefault(strings.Join(f.watchedRepoNames(), ", "), empty)).TextColor(pal.Text)
+						ui.Text(c, m.Text("cfgOwners")+": "+orDefault(strings.Join(owners, ", "), empty)).TextColor(pal.Text)
+					})
+				})
+				if len(owners) > 0 {
+					ui.Text(c, m.Text("cfgAutoPostDiscovered")).TextColor(pal.Text)
+				}
+				ui.Text(c, m.Text("cfgAutoPostExisting")).TextColor(pal.Text)
+				switch {
+				case identity.enabling:
+					ui.Text(c, m.Text("cfgAutoPostSaving")).TextColor(pal.Text)
+				case identity.enableErr != nil:
+					ui.Text(c, firstLine(identity.enableErr.Error())).TextColor(dohnaCoral)
+				case identity.enableDone:
+					ui.Text(c, m.Text("cfgAutoPostNotSaved")).TextColor(dohnaCoral)
+				}
+			}
+			ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
+				ui.Spacer(c)
+				if !identity.enabling && dohnaButton(c, m.Text("cancel"), variantSecondary).Clicked() {
+					open = false
+				}
+				if (reload || identity.login != "" && !identity.enabling) && dohnaButton(c, confirm, variantPrimary).Clicked() && open {
+					if reload {
+						m.Run(m.prepareConfigReload())
+						open = false
+					} else {
+						m.enableAutoPost()
+					}
+				}
+			})
+		})
+	})
+	if !open && !identity.enabling {
+		if reload {
+			m.confirmReload = false
+		} else {
+			m.confirmAutoPost = nil
+		}
 	}
 }

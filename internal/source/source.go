@@ -19,16 +19,21 @@ import (
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/gitx"
+	"github.com/klarkxy/margo/internal/pathx"
+	"github.com/klarkxy/margo/internal/repopath"
 	"github.com/klarkxy/margo/internal/store"
 )
 
 type Mode int
 
 const (
+	// ModeWorktree captures a diff but leaves head-side tools on the live working tree.
 	ModeWorktree Mode = iota
 	ModeRange
 	ModePR
 )
+
+const LiveInputNotice = "Live working tree input: edits made during review may differ from the captured diff."
 
 type IssueComment struct {
 	Author string
@@ -84,6 +89,32 @@ type ReviewInput struct {
 	Since      string
 	Anchor     *diff.Set
 	FullReason string
+	// IncrementalReason records why an incremental review after a rebase or
+	// base change was produced instead of a full review.
+	IncrementalReason string
+}
+
+func (input *ReviewInput) SensitivePaths() []string {
+	paths := make(map[string]bool)
+	for _, set := range []*diff.Set{input.Diff, input.Anchor} {
+		if set == nil {
+			continue
+		}
+		for _, f := range set.Files {
+			if f.ExcludedReason == sensitivePathReason {
+				paths[f.Path] = true
+				if f.OldPath != "" {
+					paths[f.OldPath] = true
+				}
+			}
+		}
+	}
+	out := make([]string, 0, len(paths))
+	for path := range paths {
+		out = append(out, path)
+	}
+	sort.Strings(out)
+	return out
 }
 
 type Options struct {
@@ -160,8 +191,18 @@ func Prepare(ctx context.Context, opts Options) (*ReviewInput, func(), error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	if _, err := gitRun(ctx, abs, "rev-parse", "--is-inside-work-tree"); err != nil {
+	top, err := gitRun(ctx, abs, "rev-parse", "--show-toplevel")
+	if err != nil {
 		return nil, nil, err
+	}
+	top = strings.TrimSuffix(strings.TrimSuffix(top, "\n"), "\r")
+	top = filepath.Clean(top)
+	if abs != top {
+		givenInfo, givenErr := os.Stat(abs)
+		rootInfo, rootErr := os.Stat(top)
+		if givenErr != nil || rootErr != nil || !os.SameFile(givenInfo, rootInfo) {
+			abs = top
+		}
 	}
 	if opts.Base != "" || opts.Head != "" {
 		return prepareRange(ctx, abs, opts)
@@ -174,11 +215,7 @@ func prepareWorktree(ctx context.Context, dir string) (*ReviewInput, func(), err
 	if head, ok := headCommit(ctx, dir); ok {
 		base = head
 	}
-	out, err := gitRun(ctx, dir, "diff", "--no-color", "--no-ext-diff", "--find-renames", "--src-prefix=a/", "--dst-prefix=b/", "--submodule=short", "-U3", base)
-	if err != nil {
-		return nil, nil, err
-	}
-	set, err := diff.Parse([]byte(out))
+	set, err := readDiff(ctx, dir, base)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -207,7 +244,7 @@ func canonicalLockKey(dir string) string {
 	if abs, err := filepath.Abs(key); err == nil {
 		key = abs
 	}
-	if evaluated, err := filepath.EvalSymlinks(key); err == nil {
+	if evaluated, err := pathx.EvalLinks(key); err == nil {
 		key = filepath.Clean(evaluated)
 	}
 	if runtime.GOOS == "windows" {
@@ -308,6 +345,7 @@ func PreparePR(ctx context.Context, opts PROptions) (*ReviewInput, func(), error
 		return input, cleanup, err
 	}
 	reason := ""
+	rebased := false
 	switch {
 	case strings.EqualFold(opts.Since, opts.HeadSHA):
 		reason = "no new commits since the last published review"
@@ -325,10 +363,12 @@ func PreparePR(ctx context.Context, opts PROptions) (*ReviewInput, func(), error
 	}
 	if reason == "" && opts.SinceMergeBase != "" && !strings.EqualFold(opts.SinceMergeBase, input.MergeBase) {
 		reason = "merge base changed since the last published review"
+		rebased = true
 	}
 	if reason == "" {
 		if _, err := gitRun(ctx, abs, "merge-base", "--is-ancestor", opts.Since, opts.HeadSHA); err != nil {
 			reason = "last reviewed head is not an ancestor (force push)"
+			rebased = true
 		}
 	}
 	if reason == "" {
@@ -339,18 +379,25 @@ func PreparePR(ctx context.Context, opts PROptions) (*ReviewInput, func(), error
 		}
 		if strings.TrimSpace(merges) != "" {
 			reason = "merge commits since the last published review"
+			rebased = true
 		}
 	}
 	if reason != "" {
+		if rebased {
+			if incremental, incErr := interdiffAfterRebase(ctx, abs, remote, opts, input.Diff); incErr == nil && incremental != nil {
+				propagateSensitiveExclusions(incremental, input.Diff, false)
+				propagateSensitiveExclusions(input.Diff, incremental, true)
+				input.Anchor = input.Diff
+				input.Diff = incremental
+				input.Since = opts.Since
+				input.IncrementalReason = reason
+				return input, cleanup, nil
+			}
+		}
 		input.FullReason = reason
 		return input, cleanup, nil
 	}
-	out, err := gitRun(ctx, abs, "diff", "--no-color", "--no-ext-diff", "--find-renames", "--src-prefix=a/", "--dst-prefix=b/", "--submodule=short", "-U3", opts.Since, opts.HeadSHA)
-	if err != nil {
-		cleanup()
-		return nil, nil, err
-	}
-	set, err := diff.Parse([]byte(out))
+	set, err := readDiff(ctx, abs, opts.Since, opts.HeadSHA)
 	if err != nil {
 		cleanup()
 		return nil, nil, err
@@ -360,11 +407,104 @@ func PreparePR(ctx context.Context, opts PROptions) (*ReviewInput, func(), error
 		cleanup()
 		return nil, nil, err
 	}
+	propagateSensitiveExclusions(set, input.Diff, false)
+	propagateSensitiveExclusions(input.Diff, set, true)
 	input.Anchor = input.Diff
 	input.Diff = set
 	input.Base = opts.Since
 	input.Since = opts.Since
 	return input, cleanup, nil
+}
+
+func propagateSensitiveExclusions(dst, src *diff.Set, includeMissing bool) {
+	excluded := make(map[string]*diff.File)
+	for _, f := range src.Files {
+		if f.ExcludedReason == sensitivePathReason {
+			excluded[f.Path] = f
+		}
+	}
+	seen := make(map[string]bool)
+	for _, f := range dst.Files {
+		seen[f.Path] = true
+		if _, inherited := excluded[f.Path]; inherited || f.ExcludedReason == sensitivePathReason {
+			*f = sensitiveDiffFile(f)
+		}
+	}
+	if includeMissing {
+		for path, f := range excluded {
+			if !seen[path] {
+				sanitized := sensitiveDiffFile(f)
+				dst.Files = append(dst.Files, &sanitized)
+			}
+		}
+		dst.Sort()
+	}
+}
+
+// interdiffAfterRebase computes the subset of newSet (the full merge-base
+// diff of the pull request) whose files effectively changed since the last
+// published review at opts.Since, even though the pull request was rebased,
+// its base moved, or merge commits appeared. Returns nil with an error when
+// the old diff cannot be computed, so callers keep the full review.
+func interdiffAfterRebase(ctx context.Context, dir, remote string, opts PROptions, newSet *diff.Set) (*diff.Set, error) {
+	if opts.SinceMergeBase == "" {
+		return nil, fmt.Errorf("last review merge base is not recorded")
+	}
+	if !commitExists(ctx, dir, opts.Since) {
+		return nil, fmt.Errorf("last reviewed head is not available")
+	}
+	if !commitExists(ctx, dir, opts.SinceMergeBase) {
+		unlock, lockErr := lockRepo(ctx, dir)
+		if lockErr != nil {
+			return nil, lockErr
+		}
+		_, fetchErr := gitRun(ctx, dir, "fetch", "--no-tags", "--no-write-fetch-head", remote, opts.SinceMergeBase)
+		unlock()
+		if fetchErr != nil || !commitExists(ctx, dir, opts.SinceMergeBase) {
+			return nil, fmt.Errorf("last review merge base is not available")
+		}
+	}
+	oldSet, err := readDiff(ctx, dir, opts.SinceMergeBase, opts.Since)
+	if err != nil {
+		return nil, err
+	}
+	oldSet.Sort()
+	if err := applyExclusions(ctx, dir, oldSet); err != nil {
+		return nil, err
+	}
+	oldByPath := make(map[string]*diff.File, len(oldSet.Files))
+	for _, f := range oldSet.Files {
+		oldByPath[f.Path] = f
+	}
+	changed := &diff.Set{}
+	for _, f := range newSet.Reviewed() {
+		old, ok := oldByPath[f.Path]
+		if !ok || old.ExcludedReason != "" || normalizedPatch(old) != normalizedPatch(f) {
+			changed.Files = append(changed.Files, f)
+		}
+	}
+	changed.Sort()
+	return changed, nil
+}
+
+// normalizedPatch renders the review-relevant content of a file diff (status,
+// paths, and ordered hunk lines) without hunk header line numbers, so a
+// rebase that only shifts line numbers does not count as a change.
+func normalizedPatch(f *diff.File) string {
+	var b strings.Builder
+	b.WriteString(string(f.Status))
+	b.WriteByte(0)
+	b.WriteString(f.OldPath)
+	b.WriteByte(0)
+	b.WriteString(f.Path)
+	for _, h := range f.Hunks {
+		for _, line := range h.Lines {
+			b.WriteByte(0)
+			b.WriteByte(byte(line.Kind))
+			b.WriteString(line.Text)
+		}
+	}
+	return b.String()
 }
 
 func commitExists(ctx context.Context, dir, sha string) bool {
@@ -452,12 +592,7 @@ func prepareCommittedRange(ctx context.Context, dir, baseSHA, headSHA string, mo
 		_, _ = gitRun(pruneCtx, dir, "worktree", "prune")
 		cancelPrune()
 	}
-	out, err := gitRun(ctx, dir, "diff", "--no-color", "--no-ext-diff", "--find-renames", "--src-prefix=a/", "--dst-prefix=b/", "--submodule=short", "-U3", mergeBase, headSHA)
-	if err != nil {
-		cleanup()
-		return nil, nil, err
-	}
-	set, err := diff.Parse([]byte(out))
+	set, err := readDiff(ctx, dir, mergeBase, headSHA)
 	if err != nil {
 		cleanup()
 		return nil, nil, err
@@ -494,6 +629,99 @@ func cleanStaleWorktrees(dir string, age time.Duration) {
 	}
 }
 
+const sensitivePathReason = "sensitive path"
+
+func sensitiveDiffFile(f *diff.File) diff.File {
+	return diff.File{Path: f.Path, OldPath: f.OldPath, Status: f.Status, ExcludedReason: sensitivePathReason}
+}
+
+func readDiff(ctx context.Context, dir string, revisions ...string) (*diff.Set, error) {
+	args := []string{"diff", "--patch-with-raw", "-z", "--no-color", "--no-ext-diff",
+		"--find-renames", "--no-relative", "--src-prefix=a/", "--dst-prefix=b/", "--line-prefix=", "--submodule=short", "-U3"}
+	out, err := gitRun(ctx, dir, append(args, revisions...)...)
+	if err != nil {
+		return nil, err
+	}
+	return parseReviewDiff(out)
+}
+
+func parseReviewDiff(out string) (*diff.Set, error) {
+	if out == "" {
+		return &diff.Set{}, nil
+	}
+	// Raw names are NUL-delimited and unaffected by patch quoting or hunk text.
+	raw, patch, found := strings.Cut(out, "\x00\x00")
+	if !found {
+		return nil, fmt.Errorf("missing raw path records in Git diff")
+	}
+	set, err := diff.Parse([]byte(patch))
+	if err != nil {
+		return nil, err
+	}
+	fields := strings.Split(raw, "\x00")
+	type rawKey struct {
+		path string
+		move byte
+	}
+	oldPaths := make(map[rawKey]string)
+	sensitivePaths := make(map[string]bool)
+	for len(fields) >= 2 && strings.HasPrefix(fields[0], ":") {
+		header := fields[0]
+		status := header[strings.LastIndexByte(header, ' ')+1:]
+		path, oldPath := fields[1], ""
+		fields = fields[2:]
+		var move byte
+		if strings.HasPrefix(status, "R") || strings.HasPrefix(status, "C") {
+			if len(fields) == 0 {
+				return nil, fmt.Errorf("missing destination path in Git diff")
+			}
+			oldPath, path, fields = path, fields[0], fields[1:]
+			move = status[0]
+		}
+		oldPaths[rawKey{path, move}] = oldPath
+		if repopath.Denied(path) || repopath.Denied(oldPath) {
+			sensitivePaths[path] = true
+		}
+	}
+	if len(fields) != 0 {
+		return nil, fmt.Errorf("raw path records do not match Git diff")
+	}
+	seenSensitive := make(map[string]*diff.File)
+	kept := set.Files[:0]
+	for _, f := range set.Files {
+		key := rawKey{path: f.Path}
+		if f.Status == diff.StatusRenamed {
+			key.move = 'R'
+		}
+		oldPath, ok := oldPaths[key]
+		if !ok && key.move == 0 {
+			key.move = 'C'
+			oldPath, ok = oldPaths[key]
+		}
+		if !ok || key.move == 'R' && f.OldPath != oldPath {
+			return nil, fmt.Errorf("raw path records do not match Git diff")
+		}
+		if key.move != 0 {
+			f.OldPath = oldPath
+		}
+		if sensitivePaths[f.Path] {
+			*f = sensitiveDiffFile(f)
+			if prev := seenSensitive[f.Path]; prev != nil {
+				if f.OldPath != "" {
+					*prev = *f
+				}
+				continue
+			}
+			seenSensitive[f.Path] = f
+		}
+		kept = append(kept, f)
+	}
+	set.Files = kept
+	return set, nil
+}
+
+const maxUntrackedBytes = 1024 * 1024
+
 func addUntracked(ctx context.Context, dir string, set *diff.Set) error {
 	out, err := gitRun(ctx, dir, "ls-files", "--others", "--exclude-standard", "-z")
 	if err != nil {
@@ -502,26 +730,81 @@ func addUntracked(ctx context.Context, dir string, set *diff.Set) error {
 	if out == "" {
 		return nil
 	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
 	for _, p := range strings.Split(strings.TrimSuffix(out, "\x00"), "\x00") {
-		if p == "" {
-			continue
+		if f := untrackedFile(root, p); f != nil {
+			set.Files = append(set.Files, f)
 		}
-		fullPath := filepath.Join(dir, filepath.FromSlash(p))
-		info, err := os.Stat(fullPath)
-		if err != nil || !info.Mode().IsRegular() {
-			continue
-		}
-		if info.Size() > 1024*1024 {
-			set.Files = append(set.Files, &diff.File{Path: p, Status: diff.StatusAdded, ExcludedReason: "size limit"})
-			continue
-		}
-		data, err := os.ReadFile(fullPath)
-		if err != nil {
-			continue
-		}
-		set.Files = append(set.Files, diff.NewAddedFile(p, data))
 	}
 	return nil
+}
+
+func untrackedFile(root *os.Root, path string) *diff.File {
+	if path == "" {
+		return nil
+	}
+	excluded := &diff.File{Path: path, Status: diff.StatusAdded}
+	if repopath.Denied(path) {
+		excluded.ExcludedReason = sensitivePathReason
+		return excluded
+	}
+	rootDir := root
+	defer func() {
+		if rootDir != root {
+			rootDir.Close()
+		}
+	}()
+	parts := strings.Split(path, "/")
+	for _, part := range parts[:len(parts)-1] {
+		before, err := rootDir.Lstat(part)
+		if err != nil || !before.IsDir() {
+			return nil
+		}
+		next, err := rootDir.OpenRoot(part)
+		if err != nil {
+			return nil
+		}
+		info, err := next.Stat(".")
+		if err != nil || !os.SameFile(before, info) {
+			next.Close()
+			return nil
+		}
+		if rootDir != root {
+			rootDir.Close()
+		}
+		rootDir = next
+	}
+	name := parts[len(parts)-1]
+	before, err := rootDir.Lstat(name)
+	if err != nil || !before.Mode().IsRegular() {
+		return nil
+	}
+	if before.Size() > maxUntrackedBytes {
+		excluded.ExcludedReason = diff.ExclusionSizeLimit
+		return excluded
+	}
+	f, err := rootDir.Open(name)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || !os.SameFile(before, info) {
+		return nil
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxUntrackedBytes+1))
+	if err != nil {
+		return nil
+	}
+	if len(data) > maxUntrackedBytes {
+		excluded.ExcludedReason = diff.ExclusionSizeLimit
+		return excluded
+	}
+	return diff.NewAddedFile(path, data)
 }
 
 var lockfiles = map[string]bool{
@@ -546,6 +829,8 @@ func applyExclusions(ctx context.Context, dir string, set *diff.Set) error {
 	total := 0
 	for _, f := range set.Files {
 		switch {
+		case f.ExcludedReason != "":
+			continue
 		case f.Binary:
 			f.ExcludedReason = "binary"
 		case generated[f.Path] || f.Generated:
@@ -553,9 +838,9 @@ func applyExclusions(ctx context.Context, dir string, set *diff.Set) error {
 		case lockfiles[filepath.Base(filepath.FromSlash(f.Path))]:
 			f.ExcludedReason = "lockfile"
 		case f.Added > 3000:
-			f.ExcludedReason = "size limit"
+			f.ExcludedReason = diff.ExclusionSizeLimit
 		case total+f.ChangedLines() > 20000:
-			f.ExcludedReason = "size limit"
+			f.ExcludedReason = diff.ExclusionSizeLimit
 		}
 		if f.ExcludedReason == "" {
 			total += f.ChangedLines()
@@ -601,13 +886,20 @@ func loadRules(ctx context.Context, dir, base string) ([]RuleFile, error) {
 	if base == "" || base == emptyTree {
 		return nil, nil
 	}
-	out, err := gitRun(ctx, dir, "ls-tree", "-r", "--name-only", base)
+	out, err := gitRun(ctx, dir, "ls-tree", "-r", "-z", base)
 	if err != nil {
 		return nil, err
 	}
 	var paths []string
-	for _, p := range strings.Split(out, "\n") {
-		p = strings.TrimSpace(p)
+	for _, entry := range strings.Split(out, "\x00") {
+		metadata, p, ok := strings.Cut(entry, "\t")
+		mode, _, _ := strings.Cut(metadata, " ")
+		if !ok || mode != "100644" && mode != "100755" {
+			continue
+		}
+		if repopath.Denied(p) || strings.ContainsAny(p, "\r\n") {
+			continue
+		}
 		name := filepath.Base(filepath.FromSlash(p))
 		if name == "REVIEW.md" || name == "AGENTS.md" || name == "CLAUDE.md" {
 			paths = append(paths, p)
