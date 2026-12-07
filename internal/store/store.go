@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -291,12 +292,7 @@ func readConfigRevision(lastGood *Config) (Config, string, error) {
 			return invalid(fmt.Errorf("%w: migrate %s: %w", ErrInvalidConfig, path, err))
 		}
 	}
-	for i := range cfg.Providers {
-		p := &cfg.Providers[i]
-		if p.Name == "deepseek" && p.Protocol == "openai-completions" && p.BaseURL == "https://api.deepseek.com/v1" {
-			p.Protocol = ProtocolOpenAIChat
-		}
-	}
+	cfg.Providers = normalizeLegacyDeepSeekProviders(cfg.Providers)
 	if err := validateConfig(cfg); err != nil {
 		return invalid(fmt.Errorf("%w: validate %s: %w", ErrInvalidConfig, path, err))
 	}
@@ -317,6 +313,26 @@ func readConfigRevision(lastGood *Config) (Config, string, error) {
 		cfg.Plan = "survey"
 	}
 	return cfg, revision, nil
+}
+
+func normalizeLegacyDeepSeekProviders(providers []ProviderConfig) []ProviderConfig {
+	copied := false
+	for i, provider := range providers {
+		if provider.Protocol != "openai-completions" {
+			continue
+		}
+		u, err := providerurl.Validate(provider.BaseURL)
+		if err != nil || u.Scheme != "https" || !strings.EqualFold(u.Host, "api.deepseek.com") ||
+			strings.TrimRight(u.EscapedPath(), "/") != "/v1" || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
+			continue
+		}
+		if !copied {
+			providers = slices.Clone(providers)
+			copied = true
+		}
+		providers[i].Protocol = ProtocolOpenAIChat
+	}
+	return providers
 }
 
 const legacyGrokSelection = "auto/grok-4.7"
@@ -422,6 +438,7 @@ func configRevision(data []byte) string {
 }
 
 func saveConfig(cfg Config, revision string) (string, error) {
+	cfg.Providers = normalizeLegacyDeepSeekProviders(cfg.Providers)
 	if err := validateConfig(cfg); err != nil {
 		return "", fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 	}
