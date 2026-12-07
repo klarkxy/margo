@@ -59,7 +59,7 @@ func runJobs(args []string) int {
 		if *asJSON {
 			return writeJobJSON(job, 0)
 		}
-		printJobDetail(job)
+		printJobDetail(job, time.Now())
 		return 0
 	}
 	jobs, err := db.ListJobs(100)
@@ -99,16 +99,24 @@ func jobStageTime(changedAt *time.Time) string {
 	return changedAt.Local().Format("2006-01-02 15:04:05")
 }
 
-func printJobDetail(job store.Job) {
+func printJobDetail(job store.Job, now time.Time) {
 	fmt.Printf("ID: %d\nKind: %s\nPR: %s#%d\nHead: %s\nStatus: %s\nStage: %s\nStage changed: %s\nAttempts: %d\nCancel requested: %v\nPID: %d\nModel: %s\nModel source: %s\nDraft: %s\nLog dir: %s\nError: %s\nCreated: %s\n",
 		job.ID, job.Kind, job.Repo, job.Number, emptyDash(job.HeadSHA), emptyDash(job.Status), emptyDash(job.Stage), jobStageTime(job.StageChangedAt), job.Attempts, job.CancelRequested, job.PID, emptyDash(job.Model), emptyDash(job.ModelSource), emptyDash(job.DraftID), emptyDash(job.LogDir), emptyDash(job.Error), job.CreatedAt.Format("2006-01-02 15:04"))
+	if notBefore := job.QueuedNotBefore(); notBefore != nil {
+		fmt.Printf("Not before: %s\n", notBefore.Format(time.DateTime))
+	}
 	if job.StartedAt != nil {
 		fmt.Printf("Started: %s\n", job.StartedAt.Format("2006-01-02 15:04"))
 	}
 	if job.FinishedAt != nil {
 		fmt.Printf("Finished: %s\n", job.FinishedAt.Format("2006-01-02 15:04"))
 	}
-	if job.HeartbeatAt != nil {
+	switch unknown := job.DirectExecutionUnknown(now); {
+	case unknown && job.HeartbeatAt == nil:
+		fmt.Println("Heartbeat: missing (execution status unknown)")
+	case unknown:
+		fmt.Printf("Heartbeat: %s (expired; execution status unknown)\n", job.HeartbeatAt.Format("2006-01-02 15:04"))
+	case job.HeartbeatAt != nil:
 		fmt.Printf("Heartbeat: %s\n", job.HeartbeatAt.Format("2006-01-02 15:04"))
 	}
 	printJobPublication(job.JobPublication)

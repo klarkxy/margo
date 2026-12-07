@@ -12,6 +12,47 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
+func TestJobsDetailShowsPersistedQueueTiming(t *testing.T) {
+	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
+	db, err := store.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	id, err := db.EnqueueJob(store.JobKindQueued, "o/r", 1, "abc", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	notBefore := time.Date(2030, 1, 2, 3, 4, 5, 0, time.Local)
+	if _, err := db.RequeueJob(id, &notBefore, 2, "transient failure"); err != nil {
+		t.Fatal(err)
+	}
+
+	arg := strconv.FormatInt(id, 10)
+	out := captureStdout(t, func() {
+		if code := runJobs([]string{arg}); code != 0 {
+			t.Errorf("jobs detail exited %d", code)
+		}
+	})
+	for _, want := range []string{"Status: queued\n", "Attempts: 2\n", "Not before: 2030-01-02 03:04:05\n"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("jobs detail missing %q in %q", want, out)
+		}
+	}
+}
+
+func TestJobDetailMarksExpiredDirectHeartbeatUnknown(t *testing.T) {
+	now := time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)
+	heartbeat := now.Add(-3 * time.Minute)
+	job := store.Job{Kind: store.JobKindDirect, Status: store.JobStatusRunning, HeartbeatAt: &heartbeat}
+	out := captureStdout(t, func() { printJobDetail(job, now) })
+	for _, want := range []string{"Status: running\n", "Heartbeat: 2030-01-02 03:01 (expired; execution status unknown)\n"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("jobs detail missing %q in %q", want, out)
+		}
+	}
+}
+
 func TestJobsShowsPublicationSeparatelyFromReview(t *testing.T) {
 	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
 	db, err := store.Open()

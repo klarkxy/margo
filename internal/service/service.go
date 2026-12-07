@@ -799,7 +799,7 @@ func (s *Service) workOnceWithSettings(ctx context.Context, cfg store.Config, se
 	s.pool.Resize(workerLimit)
 	maxActive := settings.MaxJobs
 	now := s.now()
-	_ = s.db.ExpireDirectJobs(now.Add(-2 * time.Minute))
+	_ = s.db.ExpireDirectJobs(now.Add(-store.DirectJobHeartbeatTimeout))
 	s.cancelRequestedJobs()
 	for s.runningCount() < maxActive {
 		jobParent, releaseSlot, reserved := s.pool.TryReserve(ctx)
