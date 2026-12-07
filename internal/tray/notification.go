@@ -65,6 +65,11 @@ func (m *Model) OpenNotification(ctx context.Context, event Event) {
 		case draftID != "":
 			var draft store.Draft
 			draft, result.preview, err = m.client.DraftPreview(ctx, draftID, nil)
+			if err == nil && draft.Posted == nil {
+				if dropped := m.DropList(draftID); len(dropped) > 0 {
+					draft, result.preview, err = m.client.DraftPreview(ctx, draftID, dropped)
+				}
+			}
 			if err == nil && draft.ID == draftID && strings.EqualFold(draft.Owner+"/"+draft.Repo, repo) && draft.Number == number {
 				result.draft = &draft
 			}

@@ -3,6 +3,7 @@ package tray
 import (
 	"context"
 	"net/http"
+	"slices"
 	"testing"
 	"time"
 
@@ -19,8 +20,9 @@ type notificationClient struct {
 	err   error
 }
 
-func (c *notificationClient) DraftPreview(_ context.Context, id string, _ []string) (store.Draft, string, error) {
+func (c *notificationClient) DraftPreview(_ context.Context, id string, drop []string) (store.Draft, string, error) {
 	if id == c.draft.ID {
+		c.previewDrops = append([]string(nil), drop...)
 		return c.draft, "exact draft preview", nil
 	}
 	return store.Draft{}, "", c.err
@@ -191,6 +193,34 @@ func TestNotificationOpenDraftShowsLocalSkip(t *testing.T) {
 	}
 	if _, ok := tt.AccessByRole(ui.RoleButton, skipped); ok {
 		t.Error("open draft notification exposes a clickable skipped marker")
+	}
+}
+
+func TestNotificationPreviewUsesLocalSkipsOnlyBeforePosting(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		posted *store.PostRecord
+		drops  []string
+	}{
+		{name: "open", drops: []string{"b"}},
+		{name: "posted since ready notification", posted: &store.PostRecord{Dropped: []string{"s"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := draft("notified")
+			if tc.posted != nil {
+				d.Posted, d.Status = tc.posted, store.DraftPosted
+			}
+			f := &notificationClient{fakeClient: &fakeClient{}, draft: d}
+			m := NewModel(f)
+			m.SetDropped(d.ID, "b", true)
+			target := openTestNotification(t, m, EventDraftReady{Repo: "o/r", Number: 7, DraftID: d.ID})
+			if target.draft == nil {
+				t.Fatalf("open notification did not load draft: %+v", target)
+			}
+			if !slices.Equal(f.previewDrops, tc.drops) {
+				t.Errorf("preview requested drops %v, want %v", f.previewDrops, tc.drops)
+			}
+		})
 	}
 }
 
