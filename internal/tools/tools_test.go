@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/klarkxy/margo/internal/store"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -112,6 +113,7 @@ func TestReadFileDoesNotLeakOutsideRepository(t *testing.T) {
 }
 
 func TestGitToolsUseRelativePaths(t *testing.T) {
+	store.IsolateUserDirsForTest(t)
 	dir := initRepo(t)
 	writeFile(t, dir, "a.txt", "alpha\nbeta\n")
 	gitRun(t, dir, "add", "a.txt")

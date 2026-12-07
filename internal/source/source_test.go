@@ -45,6 +45,7 @@ func writeFile(t *testing.T, dir, path, text string) {
 }
 
 func TestPrepareWorktreeIncludesTrackedAndUntrackedChanges(t *testing.T) {
+	store.IsolateUserDirsForTest(t)
 	dir := initRepo(t)
 	writeFile(t, dir, "AGENTS.md", "base rules\n")
 	writeFile(t, dir, "a.txt", "one\n")
