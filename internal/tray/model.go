@@ -309,7 +309,7 @@ type Model struct {
 	confirmAutoPost  *autoPostConfirmation
 
 	confirmPublish      *publishConfirmation
-	discardedDrafts     map[string]bool
+	finishedDrafts      map[string]bool
 	postWarnings        []string
 	postWarningsDraftID string
 	postWarningsRepo    string
@@ -321,7 +321,7 @@ func NewModel(client Client) *Model {
 		client:           client,
 		notified:         map[notifyKey]bool{},
 		drops:            map[string]map[string]bool{},
-		discardedDrafts:  map[string]bool{},
+		finishedDrafts:   map[string]bool{},
 		editingRepoPaths: map[string]bool{},
 		expanded:         map[string]bool{},
 		activePage:       PageWorkbench,
@@ -920,13 +920,17 @@ func (m *Model) DiscardDraft(ctx context.Context, id string) error {
 		return m.record(err)
 	}
 	m.mu.Lock()
+	m.finishDraftLocked(id)
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *Model) finishDraftLocked(id string) {
 	delete(m.drops, id)
-	m.discardedDrafts[id] = true
+	m.finishedDrafts[id] = true
 	if m.confirmPublish != nil && m.confirmPublish.draftID == id {
 		m.confirmPublish = nil
 	}
-	m.mu.Unlock()
-	return nil
 }
 
 func (m *Model) Pause(ctx context.Context) error {
@@ -971,7 +975,7 @@ func (m *Model) PreparePublish(ctx context.Context, draftID string) error {
 	kept, total := postableCounts(previewDraft.Findings, dropped)
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.discardedDrafts[draftID] {
+	if m.finishedDrafts[draftID] {
 		return nil
 	}
 	m.postWarnings = nil
@@ -1030,13 +1034,13 @@ func (m *Model) ConfirmPublish(ctx context.Context, confirm *publishConfirmation
 	defer m.draftOpMu.Unlock()
 	m.mu.Lock()
 	canceled := confirm.canceled
-	discarded := m.discardedDrafts[confirm.draftID]
+	finished := m.finishedDrafts[confirm.draftID]
 	m.mu.Unlock()
 	if canceled {
 		return fmt.Errorf("publish confirmation was canceled")
 	}
-	if discarded {
-		return fmt.Errorf("draft %s was discarded", confirm.draftID)
+	if finished {
+		return fmt.Errorf("draft %s is no longer open", confirm.draftID)
 	}
 	result, err := m.client.PostDraft(ctx, confirm.draftID, confirm.drops)
 	if err != nil {
@@ -1050,10 +1054,7 @@ func (m *Model) ConfirmPublish(ctx context.Context, confirm *publishConfirmation
 	m.postWarningsDraftID = confirm.draftID
 	m.postWarningsRepo = confirm.repo
 	m.postWarningsNumber = confirm.number
-	if m.confirmPublish == confirm {
-		m.confirmPublish = nil
-	}
-	delete(m.drops, confirm.draftID)
+	m.finishDraftLocked(confirm.draftID)
 	m.mu.Unlock()
 	return nil
 }

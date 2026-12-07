@@ -1029,7 +1029,7 @@ func TestPublishUsesRenderedSnapshotAfterPreviewReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	latest := m.publishState()
-	if latest == nil || len(latest.drops) != 0 {
+	if latest == nil || latest == rendered || len(latest.drops) != 0 {
 		t.Fatalf("expected replacement preview without drops, got %+v", latest)
 	}
 	if err := m.ConfirmPublish(ctx, rendered); err != nil {
@@ -1038,8 +1038,17 @@ func TestPublishUsesRenderedSnapshotAfterPreviewReplacement(t *testing.T) {
 	if f.postCalls != 1 || !reflect.DeepEqual(f.postDrops, []string{"b"}) {
 		t.Fatalf("expected rendered drop, got %d posts with drops %#v", f.postCalls, f.postDrops)
 	}
-	if m.publishState() != latest {
-		t.Fatal("posting the rendered snapshot closed the replacement confirmation")
+	if m.publishState() != nil {
+		t.Fatal("posting the rendered snapshot did not close the replacement confirmation for the same draft")
+	}
+	if err := m.ConfirmPublish(ctx, latest); err == nil || f.postCalls != 1 {
+		t.Fatalf("replacement confirmation returned %v with %d post calls", err, f.postCalls)
+	}
+	if err := m.PreparePublish(ctx, d.ID); err != nil {
+		t.Fatal(err)
+	}
+	if m.publishState() != nil {
+		t.Fatal("preview reopened the posted draft confirmation")
 	}
 }
 
