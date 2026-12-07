@@ -1154,6 +1154,16 @@ func TestReconcileVanishedReposGuardsUnknownDiscovery(t *testing.T) {
 		}
 	}
 	upsert("o/vanished")
+	draft := store.Draft{
+		Owner:     "o",
+		Repo:      "vanished",
+		Number:    9,
+		HeadSHA:   "x",
+		CreatedAt: time.Now(),
+	}
+	if err := f.db.SaveDraft(&draft); err != nil {
+		t.Fatal(err)
+	}
 	cfg := store.Config{Repos: []store.RepoConfig{{Name: "o/r", Watch: true}}}
 	cfg.Watch.Owners = []string{"o"}
 
@@ -1167,7 +1177,8 @@ func TestReconcileVanishedReposGuardsUnknownDiscovery(t *testing.T) {
 		t.Fatalf("unknown discovery must not close pulls, state=%s", pull.State)
 	}
 
-	// Authoritative discovery succeeded and the repo is absent: the pull closes.
+	// Authoritative discovery succeeded and the repo is absent: the pull closes
+	// and its open draft is marked stale.
 	f.svc.mu.Lock()
 	f.svc.discovered["o"] = []gh.Repo{}
 	f.svc.discoveryAuthoritative["o"] = true
@@ -1179,6 +1190,13 @@ func TestReconcileVanishedReposGuardsUnknownDiscovery(t *testing.T) {
 	}
 	if pull.State != "closed" {
 		t.Fatalf("vanished repo pull should close, state=%s", pull.State)
+	}
+	reloaded, err := f.db.LoadDraft(draft.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.Status != "stale" {
+		t.Fatalf("vanished repo draft status = %q, want stale", reloaded.Status)
 	}
 }
 
@@ -1489,6 +1507,19 @@ func TestOwnerDiscoveryRespectsExplicitExclude(t *testing.T) {
 	}
 	if mj.Status != store.JobStatusQueued {
 		t.Fatalf("manual job status = %q, want queued (untouched)", mj.Status)
+	}
+	// Historical PRs of an excluded repo remain open and tracked for viewing,
+	// while Eligible is cleared so automatic reviews do not run.
+	exclPull, err := f.db.GetPull("o/r", 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exclPull.State != "open" || !exclPull.Tracked || exclPull.Eligible {
+		t.Fatalf("excluded repo pull = %#v, want open+tracked+!eligible", exclPull)
+	}
+	openTracked, err := f.db.OpenTrackedPulls()
+	if err != nil || len(openTracked) != 2 {
+		t.Fatalf("OpenTrackedPulls = %#v, err=%v, want both historical PRs retained", openTracked, err)
 	}
 }
 

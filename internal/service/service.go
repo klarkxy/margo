@@ -498,7 +498,7 @@ func (s *Service) closePull(ctx context.Context, repo, owner, repoName, gitDir s
 	return err
 }
 
-func (s *Service) unwatchPull(ctx context.Context, repo, owner, repoName, gitDir string, stored store.Pull) {
+func (s *Service) unwatchPull(repo string, stored store.Pull) {
 	if err := s.db.RequestCancelWatch(repo, stored.Number, store.CancelStop); err != nil {
 		s.logRepoError(repo, err)
 		return
@@ -512,13 +512,9 @@ func (s *Service) unwatchPull(ctx context.Context, repo, owner, repoName, gitDir
 		s.logRepoError(repo, err)
 		return
 	}
-	stored.Eligible = false
-	stored.State = "closed"
-	_ = s.db.UpsertPull(stored)
-	if gitDir != "" {
-		if cmd, err := gitx.Command(ctx, gitDir, "update-ref", "-d", fmt.Sprintf("refs/margo/pull/%d/head", stored.Number)); err == nil {
-			_ = cmd.Run()
-		}
+	if stored.Eligible {
+		stored.Eligible = false
+		_ = s.db.UpsertPull(stored)
 	}
 }
 
@@ -982,6 +978,7 @@ func (s *Service) reconcileVanishedRepos(ctx context.Context, repos []store.Repo
 	}
 	s.mu.Unlock()
 	vanished := map[string][]store.Pull{}
+	unwatched := map[string][]store.Pull{}
 	open := map[string]bool{}
 	for _, pull := range pulls {
 		key := strings.ToLower(pull.Repo)
@@ -992,16 +989,24 @@ func (s *Service) reconcileVanishedRepos(ctx context.Context, repos []store.Repo
 		if watched[key] {
 			continue
 		}
-		owner, _, ok := splitRepo(strings.ToLower(pull.Repo))
-		if ok && configuredOwners[owner] && !knownOwner[owner] && !repoExcluded(cfg, pull.Repo) {
+		if repoExcluded(cfg, pull.Repo) {
+			unwatched[key] = append(unwatched[key], pull)
 			continue
 		}
-		s.mu.Lock()
-		waitingForProbe := s.vanishedPrivate[key] || !s.vanishedUnknown[key].IsZero()
-		s.mu.Unlock()
-		if !configuredOwners[owner] || !waitingForProbe {
-			vanished[key] = append(vanished[key], pull)
+		owner, _, ok := splitRepo(key)
+		if ok && configuredOwners[owner] {
+			if !knownOwner[owner] {
+				continue
+			}
+			s.mu.Lock()
+			waitingForProbe := s.vanishedPrivate[key] || !s.vanishedUnknown[key].IsZero()
+			s.mu.Unlock()
+			if !waitingForProbe {
+				vanished[key] = append(vanished[key], pull)
+			}
+			continue
 		}
+		unwatched[key] = append(unwatched[key], pull)
 	}
 	var failed map[string]error
 	for repo, pulls := range vanished {
@@ -1019,10 +1024,16 @@ func (s *Service) reconcileVanishedRepos(ctx context.Context, repos []store.Repo
 			}
 		}
 	}
+	for repo, pulls := range unwatched {
+		for _, stored := range pulls {
+			s.unwatchPull(repo, stored)
+		}
+	}
 	s.mu.Lock()
 	for repo := range s.pendingReconcile {
 		_, wasClosed := vanished[repo]
-		if watched[repo] || !open[repo] || (wasClosed && failed[repo] == nil) {
+		_, wasUnwatched := unwatched[repo]
+		if watched[repo] || !open[repo] || wasUnwatched || (wasClosed && failed[repo] == nil) {
 			delete(s.pendingReconcile, repo)
 		}
 	}
