@@ -1439,7 +1439,7 @@ func TestDaemonHealthTicker(t *testing.T) {
 	reset := now.Add(time.Hour)
 	status.Health.LastSuccessfulPollAt = &now
 	status.Health.PollSummary = &api.PollSummary{FailedOwners: 1, FailedRepos: 2, SkippedRepos: 3, RateLimited: true, RateLimitResetAt: &reset}
-	want := []string{"Discovery paused", "API limit reset " + reset.Format("2006-01-02 15:04:05 -07:00"), "Failed owners: 1, failed repos: 2, skipped repos: 3", "Last successful poll: " + now.Format("2006-01-02 15:04:05 -07:00")}
+	want := []string{"Discovery paused", "GitHub limit reset " + reset.UTC().Format(time.RFC3339), "Failed owners: 1, failed repos: 2, skipped repos: 3", "Last successful poll: " + now.UTC().Format(time.RFC3339)}
 	if got := m.discoveryHealthLabels(status.Health); !reflect.DeepEqual(got, want) {
 		t.Fatalf("degraded health labels = %v, want %v", got, want)
 	}
@@ -1461,12 +1461,12 @@ func TestClosedTrayDaemonHealth(t *testing.T) {
 		{"starting", &api.DaemonHealth{Readiness: api.DaemonStarting}, StateOffline, []string{"Daemon not ready", counts, "No successful poll yet"}},
 		{"unknown", &api.DaemonHealth{Readiness: "future"}, StateOffline, []string{"Daemon not ready", counts, "No successful poll yet"}},
 		{"recovery failed", &api.DaemonHealth{Readiness: api.DaemonRecoveryFailed, DiscoveryPaused: true}, StateError, []string{"JOB RECOVERY FAILED", counts, "Discovery paused", "No successful poll yet"}},
-		{"ready and paused", &api.DaemonHealth{Readiness: api.DaemonReady, DiscoveryPaused: true, LastSuccessfulPollAt: &now}, StateBusy, []string{counts, "Discovery paused", "Last successful poll: " + now.Format("2006-01-02 15:04:05 -07:00")}},
+		{"ready and paused", &api.DaemonHealth{Readiness: api.DaemonReady, DiscoveryPaused: true, LastSuccessfulPollAt: &now}, StateBusy, []string{counts, "Discovery paused", "Last successful poll: " + now.UTC().Format(time.RFC3339)}},
 		{"ready with poll issues", &api.DaemonHealth{Readiness: api.DaemonReady, LastSuccessfulPollAt: &now, PollSummary: issue}, StateBusy, []string{
 			counts,
-			"API limit reset " + reset.Format("2006-01-02 15:04:05 -07:00"),
+			"GitHub limit reset " + reset.UTC().Format(time.RFC3339),
 			"Failed owners: 0, failed repos: 2, skipped repos: 3",
-			"Last successful poll: " + now.Format("2006-01-02 15:04:05 -07:00"),
+			"Last successful poll: " + now.UTC().Format(time.RFC3339),
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1488,7 +1488,7 @@ func TestClosedTrayDaemonHealth(t *testing.T) {
 }
 
 func TestDaemonTooltipFitsCriticalLinesWithinWindowsLimit(t *testing.T) {
-	now := time.Now()
+	now := time.Date(2026, 1, 1, 16, 30, 45, 0, time.FixedZone("UTC+8", 8*60*60))
 	reset := now.Add(time.Hour)
 	health := &api.DaemonHealth{
 		Readiness: api.DaemonRecoveryFailed, DiscoveryPaused: true, LastSuccessfulPollAt: &now,
@@ -1504,7 +1504,7 @@ func TestDaemonTooltipFitsCriticalLinesWithinWindowsLimit(t *testing.T) {
 		t.Fatalf("fixture no longer exercises tooltip truncation: %q", m.Tooltip())
 	}
 	truncated := string(utf16.Decode(units[:127]))
-	for _, want := range []string{"JOB RECOVERY FAILED", "Margo: 1 running, 0 queued, 0 pending, 0 errors", "Discovery paused", "API limit reset " + reset.Local().Format("2006-01-02 15:04:05 -07:00")} {
+	for _, want := range []string{"JOB RECOVERY FAILED", "Margo: 1 running, 0 queued, 0 pending, 0 errors", "Discovery paused", "GitHub limit reset 2026-01-01T09:30:45Z"} {
 		if !strings.Contains(truncated, want) {
 			t.Errorf("Windows tooltip %q missing %q", truncated, want)
 		}

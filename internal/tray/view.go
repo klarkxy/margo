@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
@@ -517,8 +518,6 @@ func daemonReadinessLabel(health *api.DaemonHealth) string {
 	}
 }
 
-const pollTimestampFormat = "2006-01-02 15:04:05 -07:00"
-
 func (m *Model) discoveryHealthLabels(health *api.DaemonHealth) []string {
 	var labels []string
 	if health.DiscoveryPaused {
@@ -528,7 +527,7 @@ func (m *Model) discoveryHealthLabels(health *api.DaemonHealth) []string {
 		if summary.RateLimited {
 			rateLimit := m.Text("pollRateLimited")
 			if at := summary.RateLimitResetAt; at != nil {
-				rateLimit = fmt.Sprintf(m.Text("pollRateLimitReset"), at.Local().Format(pollTimestampFormat))
+				rateLimit = fmt.Sprintf(m.Text("pollRateLimitReset"), at.UTC().Format(time.RFC3339))
 			}
 			labels = append(labels, rateLimit)
 		}
@@ -544,7 +543,7 @@ func (m *Model) discoveryHealthLabels(health *api.DaemonHealth) []string {
 	}
 	lastSuccess := m.Text("pollNoSuccess")
 	if at := health.LastSuccessfulPollAt; at != nil {
-		lastSuccess = fmt.Sprintf(m.Text("pollLastSuccess"), at.Local().Format(pollTimestampFormat))
+		lastSuccess = fmt.Sprintf(m.Text("pollLastSuccess"), at.UTC().Format(time.RFC3339))
 	}
 	return append(labels, lastSuccess)
 }
