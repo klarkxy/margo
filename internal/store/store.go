@@ -726,11 +726,11 @@ type DoctorState struct {
 }
 
 func doctorPath() (string, error) {
-	cache, err := CacheDir()
+	state, err := StateDir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(cache, "state", "doctor.json"), nil
+	return filepath.Join(state, "doctor.json"), nil
 }
 
 func LoadDoctorState() (DoctorState, error) {

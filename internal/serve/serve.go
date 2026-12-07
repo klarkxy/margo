@@ -26,11 +26,10 @@ func Run(ctx context.Context, logw io.Writer) error {
 }
 
 func run(ctx context.Context, logw io.Writer, newGitHub func(context.Context, string) (*gh.Client, error), review service.ReviewFunc, workerTick time.Duration) error {
-	cache, err := store.CacheDir()
+	state, err := store.StateDir()
 	if err != nil {
 		return err
 	}
-	state := filepath.Join(cache, "state")
 	if err := os.MkdirAll(state, 0o700); err != nil {
 		return err
 	}

@@ -167,11 +167,11 @@ func decode(w http.ResponseWriter, r *http.Request, out any) bool {
 }
 
 func readDoctorRaw() ([]byte, bool, store.DoctorState, error) {
-	cache, err := store.CacheDir()
+	state, err := store.StateDir()
 	if err != nil {
 		return nil, false, store.DoctorState{}, err
 	}
-	path := filepath.Join(cache, "state", "doctor.json")
+	path := filepath.Join(state, "doctor.json")
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, false, store.DoctorState{}, nil
@@ -673,11 +673,11 @@ func randomToken() (string, error) {
 }
 
 func Listen(ctx context.Context, handler *Handler, addr string) (string, func(), error) {
-	cache, err := store.CacheDir()
+	state, err := store.StateDir()
 	if err != nil {
 		return "", nil, err
 	}
-	return ListenIn(ctx, handler, addr, filepath.Join(cache, "state"))
+	return ListenIn(ctx, handler, addr, state)
 }
 
 func ListenIn(ctx context.Context, handler *Handler, addr, stateDir string) (string, func(), error) {
@@ -698,12 +698,12 @@ func ListenIn(ctx context.Context, handler *Handler, addr, stateDir string) (str
 	handler.addr = actual
 	state := stateDir
 	if state == "" {
-		cache, err := store.CacheDir()
+		resolved, err := store.StateDir()
 		if err != nil {
 			_ = listener.Close()
 			return "", nil, err
 		}
-		state = filepath.Join(cache, "state")
+		state = resolved
 	}
 	if err := os.MkdirAll(state, 0o700); err != nil {
 		_ = listener.Close()
@@ -826,11 +826,11 @@ func Discover() (*Client, error) {
 }
 
 func DiscoverContext(ctx context.Context) (*Client, error) {
-	cache, err := store.CacheDir()
+	state, err := store.StateDir()
 	if err != nil {
 		return nil, err
 	}
-	return discoverIn(ctx, filepath.Join(cache, "state"))
+	return discoverIn(ctx, state)
 }
 
 func DiscoverIn(stateDir string) (*Client, error) {

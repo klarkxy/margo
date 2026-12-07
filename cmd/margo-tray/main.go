@@ -169,11 +169,10 @@ func spawnService() error {
 	if err != nil {
 		return err
 	}
-	cache, err := store.CacheDir()
+	state, err := store.StateDir()
 	if err != nil {
 		return err
 	}
-	state := filepath.Join(cache, "state")
 	if err := os.MkdirAll(state, 0o700); err != nil {
 		return err
 	}
