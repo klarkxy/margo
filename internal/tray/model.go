@@ -1095,43 +1095,44 @@ func (m *Model) ConfirmPublish(ctx context.Context, confirm *publishConfirmation
 }
 
 type configForm struct {
-	Model          string
-	EffortIdx      int // 0=auto, 1=low, 2=medium, 3=high
-	LangIdx        int // 0=zh, 1=ja, 2=en
-	PlanIdx        int // 0=survey, 1=groups
-	IntensityIdx   int // 0=light, 1=medium, 2=heavy
-	Concurrency    string
-	IdleTimeout    string
-	Timeout        string
-	WatchInterval  string
-	WatchWhoIdx    int // 0=mine, 1=requested, 2=all
-	WatchAuthors   string
-	WatchOwners    string
-	WatchDebounce  string
-	WatchMaxJobs   string
-	WatchTimeout   string
-	WatchAutoPost  bool
-	LimitPerHour   string
-	LimitPerDay    string
-	LogsKeepDays   string
-	LabelApproved  string
-	LabelChanges   string
-	LabelDecision  string
-	LabelReReview  string
-	LabelReviewer  string
-	Repos          []store.RepoConfig
-	Providers      []store.ProviderConfig
-	People         []store.PersonConfig
-	Models         map[string]store.ModelSettings
-	NewRepoName    string
-	NewRepoPath    string
-	NewRepoWatch   bool
-	NewProvName    string
-	NewProvProto   string
-	NewProvURL     string
-	NewProvKeyEnv  string
-	NewPersonLogin string
-	NewPersonModel string
+	Model              string
+	EffortIdx          int // 0=auto, 1=low, 2=medium, 3=high
+	LangIdx            int // 0=zh, 1=ja, 2=en
+	PlanIdx            int // 0=survey, 1=groups
+	IntensityIdx       int // 0=light, 1=medium, 2=heavy
+	Concurrency        string
+	IdleTimeout        string
+	Timeout            string
+	WatchInterval      string
+	WatchWhoIdx        int // 0=mine, 1=requested, 2=all
+	WatchAuthors       string
+	WatchOwners        string
+	WatchDebounce      string
+	WatchMaxJobs       string
+	WatchTimeout       string
+	WatchAutoPost      bool
+	WatchWaitForChecks bool
+	LimitPerHour       string
+	LimitPerDay        string
+	LogsKeepDays       string
+	LabelApproved      string
+	LabelChanges       string
+	LabelDecision      string
+	LabelReReview      string
+	LabelReviewer      string
+	Repos              []store.RepoConfig
+	Providers          []store.ProviderConfig
+	People             []store.PersonConfig
+	Models             map[string]store.ModelSettings
+	NewRepoName        string
+	NewRepoPath        string
+	NewRepoWatch       bool
+	NewProvName        string
+	NewProvProto       string
+	NewProvURL         string
+	NewProvKeyEnv      string
+	NewPersonLogin     string
+	NewPersonModel     string
 }
 
 var (
@@ -1207,35 +1208,36 @@ func newConfigForm(cfg store.Config) configForm {
 		authors = []string{"OWNER", "MEMBER", "COLLABORATOR"}
 	}
 	f := configForm{
-		Model:         cfg.Model,
-		EffortIdx:     indexOfStr(effortValues, cfg.Effort),
-		LangIdx:       indexOfStr(langValues, cfg.Language),
-		PlanIdx:       indexOfStr(planValues, cfg.Plan),
-		IntensityIdx:  indexOfStr(intensityValues, cfg.Intensity),
-		Concurrency:   intToStr(cfg.Concurrency),
-		IdleTimeout:   cfg.IdleTimeout,
-		Timeout:       cfg.Timeout,
-		WatchInterval: cfg.Watch.Interval,
-		WatchWhoIdx:   indexOfStr(whoValues, cfg.Watch.Who),
-		WatchAuthors:  strings.Join(authors, ", "),
-		WatchOwners:   strings.Join(cfg.Watch.Owners, ", "),
-		WatchDebounce: cfg.Watch.Debounce,
-		WatchMaxJobs:  intToStr(cfg.Watch.MaxJobs),
-		WatchTimeout:  cfg.Watch.JobTimeout,
-		WatchAutoPost: cfg.Watch.AutoPost,
-		LimitPerHour:  intToStr(cfg.Watch.Limits.PerHour),
-		LimitPerDay:   intToStr(cfg.Watch.Limits.PerDay),
-		LogsKeepDays:  intToStr(cfg.Logs.KeepDays),
-		LabelApproved: cfg.Labels.Approved,
-		LabelChanges:  cfg.Labels.ChangesRequested,
-		LabelDecision: cfg.Labels.NeedsDecision,
-		LabelReReview: cfg.Labels.ReReview,
-		LabelReviewer: cfg.Labels.Reviewer,
-		Repos:         append([]store.RepoConfig(nil), cfg.Repos...),
-		Providers:     append([]store.ProviderConfig(nil), cfg.Providers...),
-		People:        append([]store.PersonConfig(nil), cfg.People...),
-		NewRepoWatch:  true,
-		NewProvProto:  "openai-responses",
+		Model:              cfg.Model,
+		EffortIdx:          indexOfStr(effortValues, cfg.Effort),
+		LangIdx:            indexOfStr(langValues, cfg.Language),
+		PlanIdx:            indexOfStr(planValues, cfg.Plan),
+		IntensityIdx:       indexOfStr(intensityValues, cfg.Intensity),
+		Concurrency:        intToStr(cfg.Concurrency),
+		IdleTimeout:        cfg.IdleTimeout,
+		Timeout:            cfg.Timeout,
+		WatchInterval:      cfg.Watch.Interval,
+		WatchWhoIdx:        indexOfStr(whoValues, cfg.Watch.Who),
+		WatchAuthors:       strings.Join(authors, ", "),
+		WatchOwners:        strings.Join(cfg.Watch.Owners, ", "),
+		WatchDebounce:      cfg.Watch.Debounce,
+		WatchMaxJobs:       intToStr(cfg.Watch.MaxJobs),
+		WatchTimeout:       cfg.Watch.JobTimeout,
+		WatchAutoPost:      cfg.Watch.AutoPost,
+		WatchWaitForChecks: cfg.Watch.WaitForChecks == nil || *cfg.Watch.WaitForChecks,
+		LimitPerHour:       intToStr(cfg.Watch.Limits.PerHour),
+		LimitPerDay:        intToStr(cfg.Watch.Limits.PerDay),
+		LogsKeepDays:       intToStr(cfg.Logs.KeepDays),
+		LabelApproved:      cfg.Labels.Approved,
+		LabelChanges:       cfg.Labels.ChangesRequested,
+		LabelDecision:      cfg.Labels.NeedsDecision,
+		LabelReReview:      cfg.Labels.ReReview,
+		LabelReviewer:      cfg.Labels.Reviewer,
+		Repos:              append([]store.RepoConfig(nil), cfg.Repos...),
+		Providers:          append([]store.ProviderConfig(nil), cfg.Providers...),
+		People:             append([]store.PersonConfig(nil), cfg.People...),
+		NewRepoWatch:       true,
+		NewProvProto:       "openai-responses",
 	}
 	if len(cfg.Models) > 0 {
 		f.Models = make(map[string]store.ModelSettings, len(cfg.Models))
@@ -1324,6 +1326,8 @@ func (f configForm) toConfig(base store.Config) (store.Config, error) {
 	cfg.Watch.MaxJobs = maxJobs
 	cfg.Watch.JobTimeout = strings.TrimSpace(f.WatchTimeout)
 	cfg.Watch.AutoPost = f.WatchAutoPost
+	waitForChecks := f.WatchWaitForChecks
+	cfg.Watch.WaitForChecks = &waitForChecks
 	cfg.Watch.Limits.PerHour = perHour
 	cfg.Watch.Limits.PerDay = perDay
 	cfg.Logs.KeepDays = keepDays

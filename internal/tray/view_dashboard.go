@@ -1679,6 +1679,11 @@ func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay,
 					m.autoSaveForm()
 				}
 			}
+			waitForChecks := m.cfgForm.WatchWaitForChecks
+			if dohnaSwitch(c, &waitForChecks, m.Text("cfgWaitForChecks")).Changed() {
+				m.cfgForm.WatchWaitForChecks = waitForChecks
+				m.autoSaveForm()
+			}
 			ui.Spacer(c)
 			ui.Text(c, m.Text("cfgWhoLinkHint")).FontSize(11.5).TextColor(pal.Muted)
 		})

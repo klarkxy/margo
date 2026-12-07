@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -29,6 +30,7 @@ type fixture struct {
 	pulls         atomic.Value
 	prResponse    atomic.Value
 	graphql       atomic.Value
+	checks        atomic.Value
 	count         atomic.Int32
 	reviewPosts   atomic.Int32
 	reviewRequest atomic.Value
@@ -69,8 +71,26 @@ func newFixture(t *testing.T, who string) *fixture {
 			}
 		case "/user":
 			fmt.Fprint(w, `{"login":"me"}`)
+		case "/repos/o/r/commits/aaa/check-runs", "/repos/o/r/commits/aaa/status":
+			if response := f.checks.Load(); response != nil {
+				fmt.Fprint(w, response.(string))
+			} else {
+				if strings.HasSuffix(r.URL.Path, "check-runs") {
+					fmt.Fprint(w, `{"total_count":0,"check_runs":[]}`)
+				} else {
+					fmt.Fprint(w, `{"state":"success","statuses":[]}`)
+				}
+			}
 		case "/repos/o/r/pulls":
-			fmt.Fprint(w, f.pulls.Load().(string))
+			body := f.pulls.Load().(string)
+			etag := fmt.Sprintf("pu-%x", crc32.ChecksumIEEE([]byte(body)))
+			if r.Header.Get("If-None-Match") == etag {
+				w.Header().Set("ETag", etag)
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			w.Header().Set("ETag", etag)
+			fmt.Fprint(w, body)
 		case "/repos/o/r/pulls/1":
 			if override := f.prResponse.Load(); override != nil {
 				fmt.Fprint(w, override)
