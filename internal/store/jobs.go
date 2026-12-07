@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -247,7 +248,11 @@ func (db *DB) finishJob(id int64, status, errText string, publication JobPublica
 }
 
 func (db *DB) GetJob(id int64) (Job, error) {
-	job, err := scanJob(db.sql.QueryRow(`SELECT `+jobColumns+` FROM jobs WHERE id = ?`, id))
+	return db.GetJobContext(context.Background(), id)
+}
+
+func (db *DB) GetJobContext(ctx context.Context, id int64) (Job, error) {
+	job, err := scanJob(db.sql.QueryRowContext(ctx, `SELECT `+jobColumns+` FROM jobs WHERE id = ?`, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return Job{}, fmt.Errorf("%w: %d", ErrJobNotFound, id)
 	}

@@ -1,9 +1,13 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -45,5 +49,140 @@ func TestJobsShowsPublicationSeparatelyFromReview(t *testing.T) {
 				t.Errorf("jobs %v missing %q in %q", tc.args, want, out)
 			}
 		}
+	}
+}
+
+func TestJobsJSONContracts(t *testing.T) {
+	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
+	db, err := store.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	id, err := db.EnqueueJob(store.JobKindQueued, "o/r", 1, "abc", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	draftID := "r-1-abc-1"
+	if err := db.UpdateJob(id, store.JobUpdate{DraftID: &draftID}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.FinishJob(id, store.JobStatusError, "worker failure"); err != nil {
+		t.Fatal(err)
+	}
+	arg := strconv.FormatInt(id, 10)
+
+	for _, tc := range []struct {
+		args              []string
+		code              int
+		status, errorText string
+	}{
+		{[]string{arg}, 0, "error", "worker failure"},
+		{[]string{"wait", arg}, 1, "error", "worker failure"},
+		{[]string{"retry", arg}, 0, "queued", ""},
+		{[]string{"retry", arg}, 3, "", "not retryable"},
+		{[]string{"wait", arg, "--timeout", "0s"}, 2, "", "positive duration"},
+		{[]string{"wait", arg, "--timeout", "20ms"}, 4, "timeout", "timed out"},
+		{[]string{"discard", arg}, 0, "discarded", ""},
+		{[]string{"wait", arg}, 3, "discarded", ""},
+		{[]string{"discard", arg}, 3, "", "not discardable"},
+	} {
+		var code int
+		out := captureStdout(t, func() { code = runJobs(append(slices.Clone(tc.args), "--json")) })
+		var got struct {
+			ID            int64
+			Status, Error string
+		}
+		if err := json.Unmarshal([]byte(out), &got); err != nil {
+			t.Fatalf("jobs %v: invalid JSON %q: %v", tc.args, out, err)
+		}
+		if code != tc.code || got.ID != id || got.Status != tc.status || (tc.errorText == "" && got.Error != "") || !strings.Contains(got.Error, tc.errorText) {
+			t.Errorf("jobs %v: got exit %d with %s; want exit %d, status %q, error %q", tc.args, code, out, tc.code, tc.status, tc.errorText)
+		}
+	}
+
+	if err := db.FinishJob(id, store.JobStatusDone, ""); err != nil {
+		t.Fatal(err)
+	}
+	for _, asJSON := range []bool{false, true} {
+		args := []string{"wait", arg}
+		if asJSON {
+			args = append(args, "--json")
+		}
+		var code int
+		out := captureStdout(t, func() { code = runJobs(args) })
+		if code != 0 {
+			t.Fatalf("jobs %v exited %d, want 0", args, code)
+		}
+		wantNext := "margo drafts " + draftID
+		if asJSON {
+			var got struct {
+				store.Job
+				NextStep string `json:"next_step"`
+			}
+			if err := json.Unmarshal([]byte(out), &got); err != nil || got.ID != id || got.DraftID != draftID || got.NextStep != wantNext {
+				t.Errorf("jobs %v: wrong JSON: %q (%v)", args, out, err)
+			}
+		} else if !strings.Contains(out, "Draft: "+draftID) || !strings.Contains(out, "Next: "+wantNext) {
+			t.Errorf("jobs %v: missing draft ID or next step in %q", args, out)
+		}
+	}
+}
+
+func TestJobsWaitNextStepProtectsLeadingDash(t *testing.T) {
+	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
+	db, err := store.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	id, err := db.EnqueueJob(store.JobKindQueued, "o/-r", 1, "abc", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	draftID := "-r-1-abc-1"
+	if err := db.UpdateJob(id, store.JobUpdate{DraftID: &draftID}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.FinishJob(id, store.JobStatusDone, ""); err != nil {
+		t.Fatal(err)
+	}
+	var code int
+	out := captureStdout(t, func() {
+		code = runJobs([]string{"wait", strconv.FormatInt(id, 10), "--json"})
+	})
+	var result struct {
+		NextStep string `json:"next_step"`
+	}
+	if err := json.Unmarshal([]byte(out), &result); err != nil || code != 0 || result.NextStep != "margo drafts -- -r-1-abc-1" {
+		t.Fatalf("wait returned exit %d, stdout %q, JSON error %v", code, out, err)
+	}
+}
+
+func TestJobsWaitContextCancellationLeavesJobQueued(t *testing.T) {
+	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
+	db, err := store.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	id, err := db.EnqueueJob(store.JobKindQueued, "o/r", 1, "abc", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	timer := time.AfterFunc(20*time.Millisecond, cancel)
+	defer timer.Stop()
+	var code int
+	out := captureStdout(t, func() {
+		code = runJobsActionContext(ctx, "wait", []string{strconv.FormatInt(id, 10), "--timeout", "1s", "--json"})
+	})
+	if code != 3 || !json.Valid([]byte(out)) || !strings.Contains(out, "interrupted") {
+		t.Fatalf("wait returned exit %d, stdout %q", code, out)
+	}
+	job, err := db.GetJob(id)
+	if err != nil || job.Status != store.JobStatusQueued || job.CancelRequested != 0 {
+		t.Fatalf("wait changed background job: %+v, error %v", job, err)
 	}
 }

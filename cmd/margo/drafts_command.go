@@ -42,7 +42,7 @@ func runDrafts(args []string) int {
 	fs.SetOutput(os.Stderr)
 	asJSON := fs.Bool("json", false, "write JSON")
 	if err := fs.Parse(interspersedFlagArgs(args, map[string]bool{})); err != nil {
-		return 2
+		return flagExitCode(err)
 	}
 	if fs.NArg() > 1 {
 		fmt.Fprintln(os.Stderr, "usage: margo drafts [draft ID] [--json]")
@@ -121,7 +121,7 @@ func runDraftsPreview(args []string, stdout, stderr io.Writer) int {
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(interspersedFlagArgs(args, map[string]bool{"drop": true})); err != nil {
-		return 2
+		return flagExitCode(err)
 	}
 	if fs.NArg() != 1 {
 		fs.Usage()
@@ -193,8 +193,8 @@ func shortDraftSHA(sha string) string {
 func runDiscard(args []string) int {
 	fs := flag.NewFlagSet("discard", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
-	if err := fs.Parse(args); err != nil {
-		return 2
+	if err := fs.Parse(interspersedFlagArgs(args, nil)); err != nil {
+		return flagExitCode(err)
 	}
 	if fs.NArg() != 1 {
 		fmt.Fprintln(os.Stderr, "usage: margo discard <draft ID>")
