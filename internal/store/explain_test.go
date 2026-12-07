@@ -179,3 +179,13 @@ func TestExplainConfigNoProviderCredentials(t *testing.T) {
 		}
 	}
 }
+
+func TestUnknownConfigKeysAcceptsOnDiskMarkers(t *testing.T) {
+	keys, err := UnknownConfigKeys([]byte(`{"model":"//auto/x","model_selections_migrated":true,"watch":{"max_jobs":2}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(keys) != 0 {
+		t.Fatalf("unknown keys = %#v, want none", keys)
+	}
+}

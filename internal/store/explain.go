@@ -191,7 +191,7 @@ type UnknownKey struct {
 	Suggestion string `json:"suggestion,omitempty"`
 }
 
-var configType = reflect.TypeOf(Config{})
+var configType = reflect.TypeOf(configOnDisk{})
 
 // UnknownConfigKeys walks raw config JSON against the json tags of Config and
 // reports keys that decoding would silently ignore. Suggestions name the
@@ -210,10 +210,22 @@ func jsonKeys(t reflect.Type) map[string]reflect.Type {
 	keys := map[string]reflect.Type{}
 	for i := 0; i < t.NumField(); i++ {
 		field := t.Field(i)
-		if field.PkgPath != "" {
+		if field.PkgPath != "" && !field.Anonymous {
 			continue
 		}
 		name := strings.Split(field.Tag.Get("json"), ",")[0]
+		if field.Anonymous && name == "" {
+			embedded := field.Type
+			for embedded.Kind() == reflect.Pointer {
+				embedded = embedded.Elem()
+			}
+			if embedded.Kind() == reflect.Struct {
+				for key, value := range jsonKeys(embedded) {
+					keys[key] = value
+				}
+			}
+			continue
+		}
 		if name == "" || name == "-" {
 			continue
 		}

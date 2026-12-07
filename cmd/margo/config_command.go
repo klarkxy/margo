@@ -185,14 +185,13 @@ func runConfigExplain(args []string) int {
 		fmt.Println(string(out))
 		return 0
 	}
-	width := len("key")
+	width, valueWidth := len("key"), len("value")
 	for _, s := range settings {
-		if len(s.Key) > width {
-			width = len(s.Key)
-		}
+		width = max(width, len(s.Key))
+		valueWidth = max(valueWidth, len(s.Value))
 	}
 	for _, s := range settings {
-		fmt.Printf("%-*s  %-10s  %s\n", width, s.Key, s.Value, s.Source)
+		fmt.Printf("%-*s  %-*s  %s\n", width, s.Key, valueWidth, s.Value, s.Source)
 	}
 	fmt.Println()
 	fmt.Println("time limits: timeout = active review time (slot waiting excluded); watch.job_timeout = wall clock per queued job; idle_timeout = max silence on a model stream")
