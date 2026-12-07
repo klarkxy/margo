@@ -16,6 +16,7 @@ func TestValidatePRRequest(t *testing.T) {
 		{Plan: "missing"},
 		{Timeout: "not-a-duration"},
 		{Timeout: "-1s"},
+		{Model: "provider/"},
 	} {
 		if err := ValidatePRRequest(store.Config{}, req); !errors.Is(err, ErrUsage) {
 			t.Fatalf("ValidatePRRequest(%#v) error %v", req, err)
@@ -23,6 +24,15 @@ func TestValidatePRRequest(t *testing.T) {
 	}
 	if err := ValidatePRRequest(store.Config{Plan: "groups"}, PRRequest{}); err != nil {
 		t.Fatal(err)
+	}
+	cfg := store.Config{Providers: []store.ProviderConfig{{Name: "known"}}}
+	if err := ValidatePRRequest(cfg, PRRequest{Model: "typo/model"}); !errors.Is(err, ErrUsage) {
+		t.Fatalf("unknown provider error = %v, want ErrUsage", err)
+	}
+	for _, model := range []string{"known/model", "//vendor/model", "bare"} {
+		if err := ValidatePRRequest(cfg, PRRequest{Model: model}); err != nil {
+			t.Errorf("valid selection %q: %v", model, err)
+		}
 	}
 }
 

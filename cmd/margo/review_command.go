@@ -116,6 +116,10 @@ func runReview(args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
 	}
+	if err := llm.ValidateModelSelection(cfg, settings.Model); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
 	reviewOpts := runner.ReviewOptions{Model: settings.Model, Effort: settings.Effort, Plan: runner.ResolvePlan(cfg.Plan, *planFlag), ModelSource: settings.ModelSource, IdleTimeout: settings.IdleTimeout, Timeout: settings.Timeout, Stderr: os.Stderr}
 	input, cleanup, err := source.Prepare(ctx, source.Options{Base: *base, Head: *head})
 	if err != nil {

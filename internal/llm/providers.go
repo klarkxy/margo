@@ -8,6 +8,19 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
+func ValidateModelSelection(cfg store.Config, model string) error {
+	name, _, err := splitModelSelection(model)
+	if err != nil || name == "" || len(cfg.Providers) == 0 {
+		return err
+	}
+	for _, provider := range cfg.Providers {
+		if provider.Name == name {
+			return nil
+		}
+	}
+	return unknownModelProvider(name)
+}
+
 func ProvidersForConfig(ctx context.Context, cfg store.Config) ([]Provider, error) {
 	if len(cfg.Providers) > 0 {
 		if err := store.ValidateProviders(cfg.Providers); err != nil {

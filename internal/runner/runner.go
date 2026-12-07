@@ -14,6 +14,7 @@ import (
 
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/sink"
 	"github.com/klarkxy/margo/internal/source"
@@ -94,7 +95,15 @@ func validatePlanAndTimeout(cfg store.Config, planFlag, timeoutFlag string) erro
 }
 
 func ValidatePRRequest(cfg store.Config, req PRRequest) error {
-	return validatePlanAndTimeout(cfg, req.Plan, req.Timeout)
+	if err := validatePlanAndTimeout(cfg, req.Plan, req.Timeout); err != nil {
+		return err
+	}
+	if req.Model != "" {
+		if err := llm.ValidateModelSelection(cfg, req.Model); err != nil {
+			return usageErrorf("%v", err)
+		}
+	}
+	return nil
 }
 
 var executeReview = ExecuteReview

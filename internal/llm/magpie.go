@@ -391,32 +391,47 @@ func DefaultModelSelection(modelID string) string {
 	return modelID
 }
 
+func splitModelSelection(model string) (string, string, error) {
+	if model == "" || strings.TrimSpace(model) != model {
+		return "", "", fmt.Errorf("model ID must be nonempty with no surrounding whitespace")
+	}
+	if modelID, ok := strings.CutPrefix(model, "//"); ok {
+		if modelID == "" || strings.TrimSpace(modelID) != modelID {
+			return "", "", fmt.Errorf("model ID must be nonempty with no surrounding whitespace")
+		}
+		return "", modelID, nil
+	}
+	name, modelID, qualified := strings.Cut(model, "/")
+	if !qualified {
+		return "", model, nil
+	}
+	if name == "" || strings.TrimSpace(name) != name || modelID == "" || strings.TrimSpace(modelID) != modelID {
+		return "", "", fmt.Errorf("expected model selection in provider/model format")
+	}
+	return name, modelID, nil
+}
+
+func unknownModelProvider(name string) error {
+	return fmt.Errorf("unknown model provider %q; use a configured provider name before the first slash", name)
+}
+
 func ResolveModel(model string, providers []Provider) (Provider, string, error) {
 	if len(providers) == 0 {
 		return Provider{}, "", fmt.Errorf("no model provider is configured or detected")
 	}
-	if model == "" || strings.TrimSpace(model) != model {
-		return Provider{}, "", fmt.Errorf("model ID must be nonempty with no surrounding whitespace")
+	name, modelID, err := splitModelSelection(model)
+	if err != nil {
+		return Provider{}, "", err
 	}
-	if modelID, ok := strings.CutPrefix(model, "//"); ok {
-		if modelID == "" || strings.TrimSpace(modelID) != modelID {
-			return Provider{}, "", fmt.Errorf("model ID must be nonempty with no surrounding whitespace")
-		}
+	if name == "" {
 		return providers[0], modelID, nil
-	}
-	name, modelID, qualified := strings.Cut(model, "/")
-	if !qualified {
-		return providers[0], model, nil
-	}
-	if name == "" || strings.TrimSpace(name) != name || modelID == "" || strings.TrimSpace(modelID) != modelID {
-		return Provider{}, "", fmt.Errorf("expected model selection in provider/model format")
 	}
 	for _, p := range providers {
 		if p.Name == name {
 			return p, modelID, nil
 		}
 	}
-	return Provider{}, "", fmt.Errorf("unknown model provider %q; use a configured provider name before the first slash", name)
+	return Provider{}, "", unknownModelProvider(name)
 }
 
 func hasEndpoint(endpoints []string, want string) bool {
