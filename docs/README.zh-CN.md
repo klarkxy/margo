@@ -139,7 +139,7 @@ go install github.com/klarkxy/margo/cmd/margo-tray@e08ea908680dafe6fe9f9d5d22366
 
 1. 退出托盘并停止后台服务（前台运行的 `margo serve` 可按 Ctrl+C 停止，否则停止后台的 `margo serve` 或 `margo-tray serve` 进程）。仅退出托盘不会停止独立运行的后台服务。备份前也应结束其他 Margo 命令。
 2. 停止后备份 Margo 缓存下的整个 `state` 目录，包括 `margo.db` 和存在的 `margo.db-wal` / `margo.db-shm` 文件。缓存位于 `os.UserCacheDir()/margo`（Linux 通常为 `~/.cache/margo`）。
-3. 将 CLI 和已安装的托盘一同更新至同一发布版本或提交。用新版 `margo serve` 重启服务，或启动新版托盘。运行 `margo serve status` 或打开托盘窗口，确认**正在运行的服务**的构建版本和数据库架构；服务在线不代表它已经更新。
+3. 将 CLI 和已安装的托盘一同更新至同一发布版本或提交。用新版 `margo serve` 重启服务，或启动新版托盘。运行 `margo serve status` 或打开托盘设置页的「界面、语言与存储」，确认**正在运行的服务**的构建版本和数据库架构；服务在线不代表它已经更新。
 
 持久状态现在存放在独立于缓存的持久状态目录中：Windows 上仍在缓存路径 `%LOCALAPPDATA%\margo\state`，macOS 上移到 `~/Library/Application Support/margo/state`，其他平台移到 `$XDG_DATA_HOME/margo/state`（或 `~/.local/share/margo/state`）。升级后首次运行时，只要旧位置没有服务正在运行，margo 会把 `margo.db`（连同 WAL/SHM 配套文件）、`doctor.json` 与 `serve.log` 从旧的缓存 `state` 目录移动到新位置，并在旧目录留下 `MOVED.txt` 标记；日志、工作树与克隆的仓库仍留在缓存目录中。如需回退：停止 margo，把数据库文件组复制回旧的缓存 `state` 目录，并删除 `MOVED.txt`。
 

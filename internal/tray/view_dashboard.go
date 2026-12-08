@@ -65,7 +65,6 @@ func shortModelName(model string) string {
 
 func (m *Model) navBar(c *ui.Context, jobs []store.Job, drafts []store.DraftSummary) {
 	pal := dohnaPal(c)
-	cfgSnap, _ := m.ConfigAndMetrics()
 
 	wbBadge := 0
 	publishing := m.publishingDraftIDs(jobs, drafts)
@@ -81,22 +80,14 @@ func (m *Model) navBar(c *ui.Context, jobs []store.Job, drafts []store.DraftSumm
 		}
 	}
 
-	watchedRepos := 0
-	for _, r := range cfgSnap.Config.Repos {
-		if r.EffectivelyWatched(cfgSnap.Config.Watch) {
-			watchedRepos++
-		}
-	}
-
 	items := []struct {
-		idx   string
 		label string
 		badge int
 	}{
-		{"01", m.Text("navWorkbench"), wbBadge},
-		{"02", m.Text("navRepos"), watchedRepos},
-		{"03", m.Text("navTelemetry"), 0},
-		{"04", m.Text("navConfig"), 0},
+		{m.Text("navWorkbench"), wbBadge},
+		{m.Text("navRepos"), 0},
+		{m.Text("navTelemetry"), 0},
+		{m.Text("navConfig"), 0},
 	}
 
 	activePage := m.ActivePage()
@@ -124,14 +115,12 @@ func (m *Model) navBar(c *ui.Context, jobs []store.Job, drafts []store.DraftSumm
 
 				bg := pal.CanvasDim
 				fg := pal.Muted
-				idxCol := dohnaCyan
 				bCol := pal.Border
 				shadowCol := ui.Transparent
 				var sx, sy float32
 				if active {
 					bg = dohnaMagenta
 					fg = dohnaPureWhite
-					idxCol = dohnaYellow
 					bCol = dohnaMagenta
 					shadowCol = dohnaYellow
 					sx, sy = 4, 4
@@ -150,7 +139,6 @@ func (m *Model) navBar(c *ui.Context, jobs []store.Job, drafts []store.DraftSumm
 				tab.Draw(func(p *ui.Painter, r ui.Rect) {
 					drawSlantBox(p, r, 6, bg, bCol, 1, shadowCol, sx, sy)
 				}).Children(func() {
-					ui.Text(c, it.idx).FontSize(11).Bold().TextColor(idxCol).NoWrap()
 					ui.Text(c, it.label).FontSize(13).Bold().TextColor(fg).NoWrap()
 					if it.badge > 0 {
 						bBg := pal.InputBg
@@ -198,9 +186,14 @@ func matchesQueueFilter(job store.Job, filter int, resolved map[string]bool) boo
 
 func (m *Model) queueJobDetail(job store.Job, now time.Time) (text string, executionUnknown bool) {
 	if job.Status == store.JobStatusQueued {
-		text = fmt.Sprintf(m.Text("qJobAttempts"), job.Attempts)
+		if job.Attempts > 1 {
+			text = fmt.Sprintf(m.Text("qJobAttempts"), job.Attempts)
+		}
 		if notBefore := job.QueuedNotBefore(); notBefore != nil {
-			text += " · " + fmt.Sprintf(m.Text("qNotBefore"), notBefore.Local().Format(time.DateTime))
+			if text != "" {
+				text += " · "
+			}
+			text += fmt.Sprintf(m.Text("qNotBefore"), notBefore.Local().Format(time.DateTime))
 		}
 		return text, false
 	}
@@ -250,7 +243,7 @@ func (m *Model) queueJobCard(c *ui.Context, job store.Job, canInspect bool) {
 		Children(func() {
 			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
 				ui.Text(c, fmt.Sprintf("#%d", job.ID)).FontSize(11).Bold().TextColor(pal.Muted).NoWrap()
-				dohnaSticker(c, strings.ToUpper(job.Status), statusBg, statusFg, 0)
+				dohnaSticker(c, jobStatusText(m, job.Status), statusBg, statusFg, 0)
 				dohnaCodePill(c, fmt.Sprintf("%s#%d", job.Repo, job.Number))
 				if durText != "" {
 					ui.Text(c, durText).FontSize(11).Bold().TextColor(pal.Dim).NoWrap()
@@ -369,19 +362,32 @@ func repoAccessHeading(status gh.RepoAccess) string {
 	if status.Reviewer != "" {
 		heading += " · " + status.Reviewer
 	}
-	return heading + " · " + status.CheckedAt.Local().Format(time.DateTime)
+	return heading
+}
+
+func repoAccessActionable(status gh.RepoAccess) bool {
+	noAccessOrPending := func(access gh.AccessState) bool {
+		return access == gh.AccessNoAccess || access == gh.AccessPending
+	}
+	return status.Blocked || noAccessOrPending(status.ReadPulls) || noAccessOrPending(status.WriteReview)
 }
 
 func (m *Model) repoAccessPanel(c *ui.Context, statuses []gh.RepoAccess) {
-	if len(statuses) == 0 {
+	var actionable []gh.RepoAccess
+	for _, status := range statuses {
+		if repoAccessActionable(status) {
+			actionable = append(actionable, status)
+		}
+	}
+	if len(actionable) == 0 {
 		return
 	}
 	pal := dohnaPal(c)
 	ui.Column(c).FillWidth().Gap(8).Children(func() {
 		ui.Text(c, m.Text("repoAccessTitle")).Bold().TextColor(pal.Text)
-		for _, status := range statuses {
+		for _, status := range actionable {
 			ui.Column(c).Key("repo-access:"+status.Repo).FillWidth().Padding(10, 12, 10, 12).Gap(4).Background(pal.Surface).Children(func() {
-				ui.Text(c, repoAccessHeading(status)).Bold().TextColor(pal.Text)
+				ui.Text(c, repoAccessHeading(status)).Bold().TextColor(pal.Text).Tooltip(status.CheckedAt.Local().Format(time.DateTime))
 				ui.Text(c, m.repoAccessText(status)).TextColor(pal.Text)
 				ui.Row(c).Gap(12).Wrap().Children(func() {
 					ui.Link(c, m.Text("repoAccessSettings"), status.SettingsURL)
@@ -418,7 +424,7 @@ func (m *Model) reposPage(c *ui.Context) {
 
 	ui.Scroll(c).Fill().Grow(1).Background(pal.Canvas).Children(func() {
 		ui.Column(c).Key("page:repos").Padding(20, 24, 28, 24).Gap(20).Transition(dohnaPanelTransition).Children(func() {
-			dohnaPageHero(c, "02 // "+m.Text("navRepos"), m.Text("cfgReposTitle"), "REPOS", func() {
+			dohnaPageBar(c, nil, func() {
 				if ready {
 					m.renderConfigSaveActions(c, dirty, canSave, savedMsg)
 				}
@@ -541,7 +547,6 @@ func (m *Model) reposPage(c *ui.Context) {
 								if m.cfgForm.WatchWhoIdx != prevWho {
 									m.autoSaveForm()
 								}
-								ui.Text(c, m.Text("watchScopeHint")).FontSize(11).TextColor(pal.Muted)
 							})
 
 							ui.Box(c).FillWidth().Height(1).Background(pal.Border)
@@ -638,7 +643,7 @@ func (m *Model) reposPage(c *ui.Context) {
 				}
 
 				ui.Column(c).Grow(1).MinWidth(340).Gap(12).Children(func() {
-					dohnaSectionHeader(c, fmt.Sprintf("%02d", len(m.cfgForm.Repos)), m.Text("cfgReposSec"), true)
+					dohnaSectionHeader(c, fmt.Sprint(len(m.cfgForm.Repos)), m.Text("cfgReposSec"), true)
 
 					if len(m.cfgForm.Repos) == 0 {
 						m.sidebarEmpty(c, m.Text("emptyRepos"))
@@ -662,21 +667,13 @@ func (m *Model) reposPage(c *ui.Context) {
 							leftBar = dohnaLime
 						}
 						var sourceText string
-						switch mode {
-						case store.RepoWatchInclude:
-							sourceText = m.Text("repoSourceInclude")
-						case store.RepoWatchExclude:
-							if matchesOwner {
-								sourceText = m.Text("repoSourceExcludeOwner")
-							} else {
-								sourceText = m.Text("repoSourceExclude")
-							}
-						default:
-							if matchesOwner {
-								sourceText = fmt.Sprintf(m.Text("repoSourceInheritOwner"), owner)
-							} else {
-								sourceText = m.Text("repoSourceInheritOff")
-							}
+						switch {
+						case mode == store.RepoWatchExclude && matchesOwner:
+							sourceText = m.Text("repoSourceExcludeOwner")
+						case mode == store.RepoWatchInherit && matchesOwner:
+							sourceText = fmt.Sprintf(m.Text("repoSourceInheritOwner"), owner)
+						case mode == store.RepoWatchInherit:
+							sourceText = m.Text("repoSourceInheritOff")
 						}
 						ui.Column(c).
 							FillWidth().
@@ -689,7 +686,9 @@ func (m *Model) reposPage(c *ui.Context) {
 								ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Wrap().Children(func() {
 									ui.Column(c).Grow(1).Gap(2).Children(func() {
 										ui.Text(c, orDefault(repo.Name, repo.Path)).FontSize(17).Bold().TextColor(pal.Text)
-										ui.Text(c, sourceText).FontSize(11).TextColor(pal.Muted)
+										if sourceText != "" {
+											ui.Text(c, sourceText).FontSize(11).TextColor(pal.Muted)
+										}
 										if repo.Path != "" {
 											ui.Text(c, repo.Path).FontSize(11.5).TextColor(pal.Muted)
 										}
@@ -790,7 +789,7 @@ func (m *Model) telemetryFreshnessLine(freshness panelFreshness) (string, bool) 
 	if freshness.lastSuccess.IsZero() {
 		return m.Text("uLoadingMetrics"), false
 	}
-	return m.Text("uScopeService") + " · " + fmt.Sprintf(m.Text("uRefreshedAt"), freshness.lastSuccess.Local().Format("2006-01-02 15:04:05")), false
+	return "", false
 }
 
 func (m *Model) telemetryUsageGapLine(metrics api.Metrics) string {
@@ -814,24 +813,18 @@ func (m *Model) telemetryTokensKPI(metrics api.Metrics, freshness panelFreshness
 	if sub, pending := m.telemetryPendingSub(freshness); pending {
 		return "--", sub
 	}
+	inTok := metrics.Usage.UncachedInput + metrics.Usage.CacheRead + metrics.Usage.CacheWrite
+	inOut := fmt.Sprintf("%s %s · %s %s", m.Text("uIn"), formatTokens(inTok), m.Text("uOut"), formatTokens(metrics.Usage.Output))
 	if metrics.UsageJobs == 0 {
 		if metrics.MissingUsageJobs > 0 {
 			return "--", fmt.Sprintf(m.Text("uUsageMissOnly"), metrics.MissingUsageJobs)
 		}
 		if hasLegacyUsage(metrics.Usage) {
-			inTok := metrics.Usage.UncachedInput + metrics.Usage.CacheRead + metrics.Usage.CacheWrite
-			return formatTokens(metrics.Usage.Total()), fmt.Sprintf("IN %s / OUT %s", formatTokens(inTok), formatTokens(metrics.Usage.Output))
+			return formatTokens(metrics.Usage.Total()), inOut
 		}
 		return "--", m.Text("uNoUsage")
 	}
-	totalTok := metrics.Usage.Total()
-	inTok := metrics.Usage.UncachedInput + metrics.Usage.CacheRead + metrics.Usage.CacheWrite
-	base := fmt.Sprintf("IN %s / OUT %s", formatTokens(inTok), formatTokens(metrics.Usage.Output))
-	if metrics.MissingUsageJobs > 0 {
-		cov := fmt.Sprintf(m.Text("uUsageCovGap"), metrics.FinishedUsageJobs, metrics.FinishedUsageJobs+metrics.MissingUsageJobs, metrics.MissingUsageJobs)
-		return formatTokens(totalTok), base + " · " + cov
-	}
-	return formatTokens(totalTok), base + " · " + fmt.Sprintf(m.Text("uUsageCov"), metrics.UsageJobs)
+	return formatTokens(metrics.Usage.Total()), inOut
 }
 
 func (m *Model) telemetryCacheKPI(metrics api.Metrics, freshness panelFreshness) (string, string) {
@@ -882,23 +875,11 @@ func (m *Model) telemetrySuccessKPI(metrics api.Metrics, freshness panelFreshnes
 		}
 		val = formatPercent(rate)
 	}
-	parts := []string{
-		fmt.Sprintf("%d/%d", metrics.DoneJobs, finished),
-		fmt.Sprintf("ERR %d", metrics.ErrorJobs),
+	sub := fmt.Sprintf("%d/%d", metrics.DoneJobs, finished)
+	if metrics.ErrorJobs > 0 {
+		sub += " · " + fmt.Sprintf("%s %d", m.Text("uFailed"), metrics.ErrorJobs)
 	}
-	if metrics.RunningJobs > 0 {
-		parts = append(parts, fmt.Sprintf("RUN %d", metrics.RunningJobs))
-	}
-	if metrics.QueuedJobs > 0 {
-		parts = append(parts, fmt.Sprintf("Q %d", metrics.QueuedJobs))
-	}
-	if metrics.CanceledJobs > 0 {
-		parts = append(parts, fmt.Sprintf("CXL %d", metrics.CanceledJobs))
-	}
-	if metrics.DiscardedJobs > 0 {
-		parts = append(parts, fmt.Sprintf("DISC %d", metrics.DiscardedJobs))
-	}
-	return val, strings.Join(parts, " · ")
+	return val, sub
 }
 
 func (m *Model) doctorRowMeta(dr store.DoctorResult) (proto, checkedAt, errSummary string) {
@@ -1083,6 +1064,88 @@ func (m *Model) telemetryLocalResources(c *ui.Context, pal dohnaPalette) {
 		})
 }
 
+func doctorProbeFailed(dr store.DoctorResult) bool {
+	return !dr.SystemOK || !dr.ToolsOK || !dr.CacheOK || strings.TrimSpace(dr.Error) != ""
+}
+
+func (m *Model) telemetryDoctorPanel(c *ui.Context, pal dohnaPalette, metrics api.Metrics) {
+	failed := 0
+	for _, dr := range metrics.Doctor {
+		if doctorProbeFailed(dr) {
+			failed++
+		}
+	}
+	summary := fmt.Sprintf(m.Text("ovDoctorCount"), len(metrics.Doctor))
+	if failed > 0 {
+		summary = fmt.Sprintf(m.Text("ovDoctorSummary"), len(metrics.Doctor), failed)
+	}
+
+	ui.Column(c).
+		FillWidth().
+		Padding(14, 18, 14, 18).
+		Gap(10).
+		Draw(func(p *ui.Painter, r ui.Rect) {
+			drawChamferSurface(p, r, 14, pal.Surface, pal.Border, dohnaLime, accentTop, 3.5, false, true, pal.StripeA)
+		}).
+		Children(func() {
+			cp := ui.CollapsibleBase(c, &m.doctorOpen)
+			cp.Trigger.
+				FillWidth().
+				AlignItems(ui.Center).
+				Gap(8).
+				PaddingX(8).
+				PaddingY(4).
+				Background(pal.InputBg).
+				Border(1, pal.Border).
+				Cursor(ui.CursorPointer).
+				Children(func() {
+					dohnaChevron(c, 90*cp.Progress())
+					ui.Text(c, m.Text("ovDoctorHealth")).FontSize(14).Bold().TextColor(pal.Text)
+					ui.Spacer(c)
+					ui.Text(c, summary).FontSize(11.5).Bold().TextColor(pal.Muted)
+				})
+
+			if metrics.DoctorError != "" {
+				ui.Text(c, firstLine(llm.SanitizeErrorText(metrics.DoctorError))).FontSize(12).Bold().TextColor(dohnaCoral)
+			} else if len(metrics.Doctor) == 0 {
+				ui.Text(c, m.Text("ovNoDoctor")).FontSize(12.5).Bold().TextColor(pal.Dim)
+			}
+
+			cp.Panel(func() {
+				ui.Row(c).FillWidth().Wrap().Gap(8).Padding(8, 0, 0, 0).Children(func() {
+					for _, dr := range metrics.Doctor {
+						proto, checkedAt, errSummary := m.doctorRowMeta(dr)
+						card := ui.Column(c).
+							Grow(1).
+							MinWidth(260).
+							Padding(10).
+							Background(pal.CanvasDim).
+							Border(1, pal.Border).
+							Gap(6)
+						if !dr.CheckedAt.IsZero() {
+							card.Tooltip(checkedAt)
+						}
+						card.Children(func() {
+							ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+								ui.Text(c, dr.Model).FontSize(12.5).Bold().TextColor(pal.Text).Grow(1).MinWidth(0).MaxLines(1).Ellipsis("...")
+								ui.Text(c, dr.Provider).FontSize(10.5).Bold().TextColor(pal.Muted)
+							})
+							ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
+								dohnaCodePill(c, proto)
+								doctorPill(c, "SYS", dr.SystemOK)
+								doctorPill(c, "TOOLS", dr.ToolsOK)
+								doctorPill(c, "CACHE", dr.CacheOK)
+							})
+							if errSummary != "" {
+								ui.Text(c, errSummary).FontSize(11).TextColor(dohnaCoral).MaxLines(2).Ellipsis("...")
+							}
+						})
+					}
+				})
+			})
+		})
+}
+
 func (m *Model) telemetryPage(c *ui.Context) {
 	pal := dohnaPal(c)
 	metrics, freshness := m.metricsSnapshot()
@@ -1097,57 +1160,35 @@ func (m *Model) telemetryPage(c *ui.Context) {
 
 	ui.Scroll(c).Fill().Grow(1).Background(pal.Canvas).Children(func() {
 		ui.Column(c).Key("page:telemetry").Padding(20, 24, 28, 24).Gap(18).Transition(dohnaPanelTransition).Children(func() {
-			dohnaPageHero(c, "03 // "+m.Text("navTelemetry"), m.Text("cfgTeleTitle"), "METRICS", nil)
-
-			bannerAccent := dohnaCyan
-			bannerColor := pal.Muted
-			if stale {
-				bannerAccent = dohnaCoral
-				bannerColor = dohnaCoral
+			if freshLine != "" || usageGapLine != "" {
+				bannerAccent := dohnaCyan
+				bannerColor := pal.Muted
+				if stale {
+					bannerAccent = dohnaCoral
+					bannerColor = dohnaCoral
+				}
+				ui.Column(c).
+					FillWidth().
+					Padding(10, 14, 10, 14).
+					Gap(4).
+					Draw(func(p *ui.Painter, r ui.Rect) {
+						drawChamferSurface(p, r, 10, pal.Surface, pal.Border, bannerAccent, accentLeft, 3, false, false, ui.Transparent)
+					}).
+					Children(func() {
+						if freshLine != "" {
+							ui.Text(c, freshLine).FontSize(11.5).Bold().TextColor(bannerColor).MaxLines(2).Ellipsis("...")
+						}
+						if usageGapLine != "" {
+							ui.Text(c, usageGapLine).FontSize(11).Bold().TextColor(dohnaYellow).MaxLines(2).Ellipsis("...")
+						}
+					})
 			}
-			ui.Column(c).
-				FillWidth().
-				Padding(10, 14, 10, 14).
-				Gap(4).
-				Draw(func(p *ui.Painter, r ui.Rect) {
-					drawChamferSurface(p, r, 10, pal.Surface, pal.Border, bannerAccent, accentLeft, 3, false, false, ui.Transparent)
-				}).
-				Children(func() {
-					ui.Text(c, freshLine).FontSize(11.5).Bold().TextColor(bannerColor).MaxLines(2).Ellipsis("...")
-					if usageGapLine != "" {
-						ui.Text(c, usageGapLine).FontSize(11).Bold().TextColor(dohnaYellow).MaxLines(2).Ellipsis("...")
-					}
-				})
 
 			ui.Row(c).FillWidth().Gap(14).Wrap().Children(func() {
-				dohnaKPICard(c,
-					m.Text("uTotalTokens"),
-					tokVal,
-					tokSub,
-					dohnaMagenta,
-					nil,
-				)
-				dohnaKPICard(c,
-					m.Text("uCacheRate"),
-					cacheVal,
-					cacheSub,
-					dohnaCyan,
-					nil,
-				)
-				dohnaKPICard(c,
-					m.Text("uAvgSpeed"),
-					speedVal,
-					speedSub,
-					dohnaYellow,
-					nil,
-				)
-				dohnaKPICard(c,
-					m.Text("uSuccessRate"),
-					successVal,
-					successSub,
-					dohnaLime,
-					nil,
-				)
+				dohnaKPICard(c, m.Text("uTotalTokens"), tokVal, tokSub, dohnaMagenta, nil)
+				dohnaKPICard(c, m.Text("uCacheRate"), cacheVal, cacheSub, dohnaCyan, nil)
+				dohnaKPICard(c, m.Text("uAvgSpeed"), speedVal, speedSub, dohnaYellow, nil)
+				dohnaKPICard(c, m.Text("uSuccessRate"), successVal, successSub, dohnaLime, nil)
 			})
 
 			if totalTok > 0 {
@@ -1184,181 +1225,111 @@ func (m *Model) telemetryPage(c *ui.Context) {
 
 			m.telemetryLocalResources(c, pal)
 
-			ui.Row(c).FillWidth().Gap(20).AlignItems(ui.Start).Wrap().Children(func() {
-				ui.Column(c).
-					Width(310).
-					MinWidth(260).
-					Padding(16, 18, 18, 18).
-					Gap(10).
-					Draw(func(p *ui.Painter, r ui.Rect) {
-						drawChamferSurface(p, r, 16, pal.Surface, pal.Border, dohnaLime, accentTop, 4, true, true, pal.StripeA)
-					}).
-					Children(func() {
-						ui.Text(c, "DOCTOR // PROBE HISTORY").FontSize(10.5).Bold().LetterSpacing(0.8).TextColor(dohnaCyan)
-						ui.Text(c, m.Text("ovDoctorHealth")).FontSize(17).Bold().TextColor(pal.Text)
-						ui.Text(c, m.Text("ovDoctorHint")).FontSize(11).TextColor(pal.Dim)
-
-						if metrics.DoctorError != "" {
-							ui.Text(c, firstLine(llm.SanitizeErrorText(metrics.DoctorError))).FontSize(12).Bold().TextColor(dohnaCoral)
-						} else if len(metrics.Doctor) == 0 {
-							ui.Text(c, m.Text("ovNoDoctor")).FontSize(12.5).Bold().TextColor(pal.Dim)
-						} else {
-							for _, dr := range metrics.Doctor {
-								proto, checkedAt, errSummary := m.doctorRowMeta(dr)
-								ui.Column(c).
-									FillWidth().
-									Padding(10).
-									Background(pal.CanvasDim).
-									Border(1, pal.Border).
-									Gap(6).
-									Children(func() {
-										ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-											ui.Text(c, dr.Model).FontSize(12.5).Bold().TextColor(pal.Text).Grow(1)
-											ui.Text(c, dr.Provider).FontSize(10.5).Bold().TextColor(pal.Muted)
-										})
-										ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
-											dohnaCodePill(c, proto)
-											ui.Text(c, checkedAt).FontSize(10.5).TextColor(pal.Dim)
-										})
-										ui.Row(c).Gap(6).Wrap().Children(func() {
-											doctorPill(c, "SYS", dr.SystemOK)
-											doctorPill(c, "TOOLS", dr.ToolsOK)
-											doctorPill(c, "CACHE", dr.CacheOK)
-										})
-										if errSummary != "" {
-											ui.Text(c, errSummary).FontSize(11).TextColor(dohnaCoral).MaxLines(2).Ellipsis("...")
-										}
-									})
-							}
+			if metrics.TotalJobs == 0 {
+				emptyMsg := m.Text("uNoMetrics")
+				if !loaded {
+					if freshness.err != nil {
+						emptyMsg = m.panelWarning("navTelemetry", freshness)
+					} else {
+						emptyMsg = m.Text("uLoadingMetrics")
+					}
+				}
+				m.sidebarEmpty(c, emptyMsg)
+			} else {
+				if len(metrics.Recent) > 0 {
+					var tokBars, durBars, cpuBars []dohnaBarItem
+					for i := len(metrics.Recent) - 1; i >= 0; i-- {
+						rm := metrics.Recent[i]
+						tokColor := dohnaMagenta
+						if rm.Status == store.JobStatusError {
+							tokColor = dohnaCoral
 						}
-					})
-
-				ui.Column(c).Grow(1).MinWidth(340).Gap(16).Children(func() {
-					if metrics.TotalJobs == 0 {
-						emptyMsg := m.Text("uNoMetrics")
-						if !loaded {
-							if freshness.err != nil {
-								emptyMsg = m.panelWarning("navTelemetry", freshness)
-							} else {
-								emptyMsg = m.Text("uLoadingMetrics")
-							}
+						hasRunUsage := rm.HasUsage || hasLegacyUsage(rm.Usage) || rm.OutputTokSec > 0
+						tokTooltip := fmt.Sprintf("%s#%d (%s)\nTokens: -- (%s)", rm.Repo, rm.Number, rm.Model, m.Text("uUsageMiss"))
+						if hasRunUsage {
+							tokTooltip = fmt.Sprintf("%s#%d (%s)\nTokens: %s | Cache: %s", rm.Repo, rm.Number, rm.Model, formatTokens(rm.Usage.Total()), formatPercent(rm.CacheHitRate))
 						}
-						m.sidebarEmpty(c, emptyMsg)
-						return
+						if rm.Perf != nil {
+							tokTooltip += fmt.Sprintf("\n%s", jobPerfTooltipLine(*rm.Perf))
+						}
+						tokBars = append(tokBars, dohnaBarItem{Key: fmt.Sprintf("tok:%d", rm.JobID), Value: float64(rm.Usage.Total()), Tooltip: tokTooltip, Color: tokColor})
+						cpuTooltip := fmt.Sprintf("%s#%d\n%s", rm.Repo, rm.Number, m.Text("uPerfMiss"))
+						var cpuVal float64
+						if rm.Perf != nil {
+							cpuVal = rm.Perf.SubprocCPUSec()
+							cpuTooltip = fmt.Sprintf("%s#%d\n%s", rm.Repo, rm.Number, jobPerfTooltip(*rm.Perf))
+						}
+						cpuBars = append(cpuBars, dohnaBarItem{Key: fmt.Sprintf("cpu:%d", rm.JobID), Value: cpuVal, Tooltip: cpuTooltip, Color: dohnaYellow})
+						durTooltip := fmt.Sprintf("%s#%d\nDuration: %s | E2E: --", rm.Repo, rm.Number, formatDurationSec(rm.DurationSec))
+						if hasRunUsage && rm.OutputTokSec > 0 {
+							durTooltip = fmt.Sprintf("%s#%d\nDuration: %s | E2E: %.1f tok/s", rm.Repo, rm.Number, formatDurationSec(rm.DurationSec), rm.OutputTokSec)
+						}
+						durBars = append(durBars, dohnaBarItem{Key: fmt.Sprintf("dur:%d", rm.JobID), Value: rm.DurationSec, Tooltip: durTooltip, Color: dohnaCyan})
 					}
 
-					if len(metrics.Recent) > 0 {
-						var tokBars, durBars, cpuBars []dohnaBarItem
-						for i := len(metrics.Recent) - 1; i >= 0; i-- {
-							rm := metrics.Recent[i]
-							lbl := fmt.Sprintf("#%d", rm.JobID)
-							tokColor := dohnaMagenta
-							if rm.Status == store.JobStatusError {
-								tokColor = dohnaCoral
-							}
-							hasRunUsage := rm.HasUsage || hasLegacyUsage(rm.Usage) || rm.OutputTokSec > 0
-							tokTooltip := fmt.Sprintf("%s#%d (%s)\nTokens: -- (%s)", rm.Repo, rm.Number, rm.Model, m.Text("uUsageMiss"))
-							if hasRunUsage {
-								tokTooltip = fmt.Sprintf("%s#%d (%s)\nTokens: %s | Cache: %s", rm.Repo, rm.Number, rm.Model, formatTokens(rm.Usage.Total()), formatPercent(rm.CacheHitRate))
-							}
-							if rm.Perf != nil {
-								tokTooltip += fmt.Sprintf("\n%s", jobPerfTooltipLine(*rm.Perf))
-							}
-							tokBars = append(tokBars, dohnaBarItem{
-								Key:     fmt.Sprintf("tok:%d", rm.JobID),
-								Label:   lbl,
-								Value:   float64(rm.Usage.Total()),
-								Tooltip: tokTooltip,
-								Color:   tokColor,
-							})
-							cpuTooltip := fmt.Sprintf("%s#%d\n%s", rm.Repo, rm.Number, m.Text("uPerfMiss"))
-							var cpuVal float64
-							if rm.Perf != nil {
-								cpuVal = rm.Perf.SubprocCPUSec()
-								cpuTooltip = fmt.Sprintf("%s#%d\n%s", rm.Repo, rm.Number, jobPerfTooltip(*rm.Perf))
-							}
-							cpuBars = append(cpuBars, dohnaBarItem{
-								Key:     fmt.Sprintf("cpu:%d", rm.JobID),
-								Label:   lbl,
-								Value:   cpuVal,
-								Tooltip: cpuTooltip,
-								Color:   dohnaYellow,
-							})
-							durTooltip := fmt.Sprintf("%s#%d\nDuration: %s | E2E: --", rm.Repo, rm.Number, formatDurationSec(rm.DurationSec))
-							if hasRunUsage && rm.OutputTokSec > 0 {
-								durTooltip = fmt.Sprintf("%s#%d\nDuration: %s | E2E: %.1f tok/s", rm.Repo, rm.Number, formatDurationSec(rm.DurationSec), rm.OutputTokSec)
-							}
-							durBars = append(durBars, dohnaBarItem{
-								Key:     fmt.Sprintf("dur:%d", rm.JobID),
-								Label:   lbl,
-								Value:   rm.DurationSec,
-								Tooltip: durTooltip,
-								Color:   dohnaCyan,
-							})
-						}
-
-						ui.Row(c).FillWidth().Gap(14).Wrap().Children(func() {
-							ui.Column(c).Grow(1).MinWidth(260).Gap(8).Children(func() {
-								ui.Text(c, m.Text("uRecentTokens")).FontSize(12).Bold().TextColor(pal.Muted)
-								dohnaBarChart(c, tokBars, 0, 150)
-							})
-							ui.Column(c).Grow(1).MinWidth(260).Gap(8).Children(func() {
-								ui.Text(c, m.Text("uRecentSpeed")).FontSize(12).Bold().TextColor(pal.Muted)
-								dohnaBarChart(c, durBars, 0, 150)
-							})
-							ui.Column(c).Grow(1).MinWidth(260).Gap(8).Children(func() {
-								ui.Text(c, m.Text("uRecentCPU")).FontSize(12).Bold().TextColor(pal.Muted)
-								dohnaBarChart(c, cpuBars, 0, 150)
-							})
+					ui.Row(c).FillWidth().Gap(14).Wrap().Children(func() {
+						ui.Column(c).Grow(1).MinWidth(260).Gap(8).Children(func() {
+							ui.Text(c, m.Text("uRecentTokens")).FontSize(12).Bold().TextColor(pal.Muted)
+							dohnaBarChart(c, tokBars, 0, 150)
 						})
-					}
-
-					ui.Row(c).FillWidth().Gap(14).AlignItems(ui.Start).Wrap().Children(func() {
-						ui.Column(c).
-							Grow(1).
-							MinWidth(260).
-							Padding(14).
-							Gap(8).
-							Draw(func(p *ui.Painter, r ui.Rect) {
-								drawChamferSurface(p, r, 10, pal.Surface, pal.Border, dohnaMagenta, accentTop, 2.5, false, false, ui.Transparent)
-							}).
-							Children(func() {
-								ui.Text(c, m.Text("uByModel")).FontSize(12).Bold().TextColor(pal.Muted)
-								for _, mm := range metrics.ByModel {
-									tokText, cacheText := telemetryModelUsage(mm)
-									ui.Row(c).FillWidth().Padding(8).Background(pal.CanvasDim).Gap(8).AlignItems(ui.Center).Children(func() {
-										dohnaCodePill(c, mm.Model)
-										ui.Text(c, fmt.Sprintf("%d %s", mm.Runs, m.Text("uRuns"))).FontSize(11).Bold().TextColor(pal.Dim)
-										ui.Spacer(c)
-										ui.Text(c, tokText).FontSize(12).Bold().TextColor(pal.Text)
-										dohnaSticker(c, cacheText, dohnaLime, dohnaInk, 0)
-									})
-								}
-							})
-
-						ui.Column(c).
-							Grow(1).
-							MinWidth(260).
-							Padding(14).
-							Gap(8).
-							Draw(func(p *ui.Painter, r ui.Rect) {
-								drawChamferSurface(p, r, 10, pal.Surface, pal.Border, dohnaCyan, accentTop, 2.5, false, false, ui.Transparent)
-							}).
-							Children(func() {
-								ui.Text(c, m.Text("uByRepo")).FontSize(12).Bold().TextColor(pal.Muted)
-								for _, rm := range metrics.ByRepo {
-									ui.Row(c).FillWidth().Padding(8).Background(pal.CanvasDim).Gap(8).AlignItems(ui.Center).Children(func() {
-										dohnaCodePill(c, rm.Repo)
-										ui.Text(c, fmt.Sprintf("%d %s", rm.Runs, m.Text("uRuns"))).FontSize(11).Bold().TextColor(pal.Dim)
-										ui.Spacer(c)
-										ui.Text(c, telemetryRepoUsage(rm)).FontSize(12).Bold().TextColor(pal.Text)
-										ui.Text(c, formatDurationSec(rm.AvgDuration)).FontSize(11).Bold().TextColor(pal.Muted)
-									})
-								}
-							})
+						ui.Column(c).Grow(1).MinWidth(260).Gap(8).Children(func() {
+							ui.Text(c, m.Text("uRecentSpeed")).FontSize(12).Bold().TextColor(pal.Muted)
+							dohnaBarChart(c, durBars, 0, 150)
+						})
+						ui.Column(c).Grow(1).MinWidth(260).Gap(8).Children(func() {
+							ui.Text(c, m.Text("uRecentCPU")).FontSize(12).Bold().TextColor(pal.Muted)
+							dohnaBarChart(c, cpuBars, 0, 150)
+						})
 					})
+				}
+
+				ui.Row(c).FillWidth().Gap(14).AlignItems(ui.Start).Wrap().Children(func() {
+					ui.Column(c).
+						Grow(1).
+						MinWidth(260).
+						Padding(14).
+						Gap(8).
+						Draw(func(p *ui.Painter, r ui.Rect) {
+							drawChamferSurface(p, r, 10, pal.Surface, pal.Border, dohnaMagenta, accentTop, 2.5, false, false, ui.Transparent)
+						}).
+						Children(func() {
+							ui.Text(c, m.Text("uByModel")).FontSize(12).Bold().TextColor(pal.Muted)
+							for _, mm := range metrics.ByModel {
+								tokText, cacheText := telemetryModelUsage(mm)
+								ui.Row(c).FillWidth().Padding(8).Background(pal.CanvasDim).Gap(8).AlignItems(ui.Center).Children(func() {
+									dohnaCodePill(c, mm.Model)
+									ui.Text(c, fmt.Sprintf("%d %s", mm.Runs, m.Text("uRuns"))).FontSize(11).Bold().TextColor(pal.Dim)
+									ui.Spacer(c)
+									ui.Text(c, tokText).FontSize(12).Bold().TextColor(pal.Text)
+									dohnaSticker(c, cacheText, dohnaLime, dohnaInk, 0)
+								})
+							}
+						})
+
+					ui.Column(c).
+						Grow(1).
+						MinWidth(260).
+						Padding(14).
+						Gap(8).
+						Draw(func(p *ui.Painter, r ui.Rect) {
+							drawChamferSurface(p, r, 10, pal.Surface, pal.Border, dohnaCyan, accentTop, 2.5, false, false, ui.Transparent)
+						}).
+						Children(func() {
+							ui.Text(c, m.Text("uByRepo")).FontSize(12).Bold().TextColor(pal.Muted)
+							for _, rm := range metrics.ByRepo {
+								ui.Row(c).FillWidth().Padding(8).Background(pal.CanvasDim).Gap(8).AlignItems(ui.Center).Children(func() {
+									dohnaCodePill(c, rm.Repo)
+									ui.Text(c, fmt.Sprintf("%d %s", rm.Runs, m.Text("uRuns"))).FontSize(11).Bold().TextColor(pal.Dim)
+									ui.Spacer(c)
+									ui.Text(c, telemetryRepoUsage(rm)).FontSize(12).Bold().TextColor(pal.Text)
+									ui.Text(c, formatDurationSec(rm.AvgDuration)).FontSize(11).Bold().TextColor(pal.Muted)
+								})
+							}
+						})
 				})
-			})
+			}
+
+			m.telemetryDoctorPanel(c, pal, metrics)
 		})
 	})
 }
@@ -1388,7 +1359,16 @@ func (m *Model) settingsPage(c *ui.Context) {
 
 	ui.Scroll(c).Fill().Grow(1).Background(pal.Canvas).Children(func() {
 		ui.Column(c).Key("page:settings").Padding(20, 24, 28, 24).Gap(20).Transition(dohnaPanelTransition).Children(func() {
-			dohnaPageHero(c, "04 // "+m.Text("navConfig"), m.Text("cfgTitle"), "CONFIG", func() {
+			activeUser := cfgSnap.ActiveGitHubUser
+			if activeUser == "" {
+				activeUser = m.Text("cfgGitHubDefault")
+			}
+			dohnaPageBar(c, func() {
+				ui.Text(c, fmt.Sprintf(m.Text("cfgGitHubActive"), activeUser)).TextColor(pal.Text)
+				if cfgSnap.RestartRequired {
+					ui.Text(c, m.Text("cfgRestartNeeded")).Bold().TextColor(dohnaCoral)
+				}
+			}, func() {
 				if ready {
 					m.renderConfigSaveActions(c, dirty, canSave, savedMsg)
 				}
@@ -1400,24 +1380,15 @@ func (m *Model) settingsPage(c *ui.Context) {
 			if !ready {
 				return
 			}
-			activeUser := cfgSnap.ActiveGitHubUser
-			if activeUser == "" {
-				activeUser = m.Text("cfgGitHubDefault")
-			}
-			ui.Text(c, fmt.Sprintf(m.Text("cfgGitHubActive"), activeUser)).TextColor(pal.Text)
-			if cfgSnap.RestartRequired {
-				ui.Text(c, m.Text("cfgRestartNeeded")).Bold().TextColor(dohnaCoral)
-			}
-
 			ui.Row(c).FillWidth().Gap(28).AlignItems(ui.Start).Wrap().Children(func() {
-				m.configLeftRail(c, path)
+				m.configLeftRail(c)
 
 				ui.Column(c).Grow(1).MinWidth(380).Gap(16).IgnoreInput(!canSave).AccessDisabled(!canSave).Children(func() {
 					switch m.ConfigSubPage() {
 					case ConfigSubPolling:
 						m.configSubPolling(c, status.Watch.Hour, status.Watch.HourLimit, status.Watch.Day, status.Watch.DayLimit)
 					case ConfigSubUI:
-						m.configSubUI(c, path)
+						m.configSubUI(c, path, status)
 					default:
 						m.configSubModel(c)
 					}
@@ -1427,130 +1398,50 @@ func (m *Model) settingsPage(c *ui.Context) {
 	})
 }
 
-func (m *Model) configLeftRail(c *ui.Context, cfgPath string) {
+func (m *Model) configLeftRail(c *ui.Context) {
 	pal := dohnaPal(c)
-	subLabels := []struct {
-		num   string
-		title string
-	}{
-		{"01", m.Text("subModel")},
-		{"02", m.Text("subPolling")},
-		{"03", m.Text("subUI")},
+	subLabels := []string{
+		m.Text("subModel"),
+		m.Text("subPolling"),
+		m.Text("subUI"),
 	}
 
 	activeSub := m.ConfigSubPage()
-	ui.Column(c).Width(268).MinWidth(240).Gap(16).Children(func() {
-		ui.Column(c).FillWidth().Gap(7).Children(func() {
-			for i, item := range subLabels {
-				idx := i
-				active := activeSub == idx
-				btn := ui.ButtonBase(c).
-					FillWidth().
-					Padding(10, 14, 10, 14).
-					Gap(10).
-					AlignItems(ui.Center).
-					Cursor(ui.CursorPointer)
-				hovered := btn.Hovered()
-				bg := pal.CanvasDim
-				fg := pal.Muted
-				numCol := dohnaCyan
-				bCol := pal.Border
-				shadowCol := ui.Transparent
-				var sx, sy float32
-				if active {
-					bg = dohnaMagenta
-					fg = dohnaPureWhite
-					numCol = dohnaYellow
-					bCol = dohnaMagenta
-					shadowCol = dohnaYellow
-					sx, sy = 3.5, 3.5
-				} else if hovered {
-					bg = pal.SurfaceHover
-					fg = pal.Text
-					bCol = dohnaMagenta
-				}
-				btn.Draw(func(p *ui.Painter, r ui.Rect) {
-					drawSlantBox(p, r, 5, bg, bCol, 1, shadowCol, sx, sy)
-				}).Children(func() {
-					ui.Text(c, item.num).FontSize(11.5).Bold().TextColor(numCol).NoWrap()
-					ui.Text(c, item.title).FontSize(13).Bold().TextColor(fg).NoWrap()
-				})
-				if btn.Clicked() {
-					m.SetConfigSubPage(idx)
-				}
+	ui.Column(c).Width(200).MinWidth(180).Gap(7).Children(func() {
+		for i, title := range subLabels {
+			idx := i
+			active := activeSub == idx
+			btn := ui.ButtonBase(c).
+				FillWidth().
+				Padding(10, 14, 10, 14).
+				AlignItems(ui.Center).
+				Cursor(ui.CursorPointer)
+			hovered := btn.Hovered()
+			bg := pal.CanvasDim
+			fg := pal.Muted
+			bCol := pal.Border
+			shadowCol := ui.Transparent
+			var sx, sy float32
+			if active {
+				bg = dohnaMagenta
+				fg = dohnaPureWhite
+				bCol = dohnaMagenta
+				shadowCol = dohnaYellow
+				sx, sy = 3.5, 3.5
+			} else if hovered {
+				bg = pal.SurfaceHover
+				fg = pal.Text
+				bCol = dohnaMagenta
 			}
-		})
-
-		effortLabels := []string{m.Text("cfgEffortAuto"), m.Text("effortLow"), m.Text("effortMed"), m.Text("effortHigh")}
-		planLabels := []string{m.Text("planSurvey"), m.Text("planGroups")}
-		whoLabels := []string{m.Text("whoMine"), m.Text("whoReq"), m.Text("whoAll")}
-
-		effortLabel := effortLabels[max(0, min(m.cfgForm.EffortIdx, len(effortLabels)-1))]
-		planLabel := planLabels[max(0, min(m.cfgForm.PlanIdx, len(planLabels)-1))]
-		whoLabel := whoLabels[max(0, min(m.cfgForm.WatchWhoIdx, len(whoLabels)-1))]
-		concVal := orDefault(m.cfgForm.Concurrency, "2")
-
-		ui.Column(c).
-			FillWidth().
-			Padding(16, 16, 18, 16).
-			Gap(12).
-			Draw(func(p *ui.Painter, r ui.Rect) {
-				drawChamferSurface(p, r, 16, pal.Surface, pal.Border, dohnaMagenta, accentTop, 4, true, true, pal.StripeA)
-			}).
-			Children(func() {
-				ui.Column(c).FillWidth().Gap(4).Padding(4, 0, 0, 0).Children(func() {
-					ui.Text(c, "MARGO // LIVE").FontSize(10).Bold().LetterSpacing(1).TextColor(dohnaCyan)
-					ui.Text(c, shortModelName(m.cfgForm.Model)).FontSize(22).Bold().TextColor(pal.Text).MaxLines(1).Ellipsis("...")
-				})
-
-				ui.Row(c).Wrap().Gap(6).Children(func() {
-					dohnaSticker(c, effortLabel, dohnaMagenta, dohnaPureWhite, 0)
-					dohnaSticker(c, planLabel, dohnaCyan, dohnaInk, 0)
-					if m.cfgForm.WatchAutoPost {
-						dohnaSticker(c, "AUTO ON", dohnaLime, dohnaInk, 0)
-					} else {
-						dohnaSticker(c, "MANUAL", pal.InputBg, pal.Muted, 0)
-					}
-				})
-
-				ui.Box(c).FillWidth().Height(1).Background(pal.Border)
-
-				ui.Row(c).FillWidth().Gap(12).Children(func() {
-					ui.Column(c).Grow(1).Gap(2).Children(func() {
-						ui.Text(c, m.Text("cfgConcurrency")).FontSize(10.5).Bold().TextColor(pal.Dim).MaxLines(1).Ellipsis("")
-						ui.Text(c, concVal+"x").FontSize(17).Bold().TextColor(pal.Text)
-					})
-					ui.Column(c).Grow(1).Gap(2).Children(func() {
-						ui.Text(c, m.Text("qInterval")).FontSize(10.5).Bold().TextColor(pal.Dim).MaxLines(1).Ellipsis("")
-						ui.Text(c, orDefault(m.cfgForm.WatchInterval, "2m")).FontSize(17).Bold().TextColor(pal.Text)
-					})
-				})
-
-				ui.Row(c).FillWidth().Gap(12).Children(func() {
-					ui.Column(c).Grow(1).Gap(2).Children(func() {
-						ui.Text(c, m.Text("cfgWho")).FontSize(10.5).Bold().TextColor(pal.Dim).MaxLines(1).Ellipsis("")
-						ui.Text(c, whoLabel).FontSize(16).Bold().TextColor(pal.Text)
-					})
-					ui.Column(c).Grow(1).Gap(2).Children(func() {
-						ui.Text(c, m.Text("qKeepDays")).FontSize(10.5).Bold().TextColor(pal.Dim).MaxLines(1).Ellipsis("")
-						ui.Text(c, orDefault(m.cfgForm.LogsKeepDays, "14")+"d").FontSize(17).Bold().TextColor(pal.Text)
-					})
-				})
-
-				if cfgPath != "" {
-					ui.Column(c).
-						FillWidth().
-						Padding(8, 10, 8, 10).
-						Background(pal.InputBg).
-						BorderWidth(0, 0, 0, 3).
-						BorderColor(dohnaYellow).
-						Gap(2).
-						Children(func() {
-							ui.Text(c, "CONFIG.JSON").FontSize(9.5).Bold().LetterSpacing(0.8).TextColor(dohnaYellow)
-							ui.Text(c, cfgPath).FontSize(10.5).TextColor(pal.Muted).MaxLines(1).Ellipsis("...")
-						})
-				}
+			btn.Draw(func(p *ui.Painter, r ui.Rect) {
+				drawSlantBox(p, r, 5, bg, bCol, 1, shadowCol, sx, sy)
+			}).Children(func() {
+				ui.Text(c, title).FontSize(13).Bold().TextColor(fg).NoWrap()
 			})
+			if btn.Clicked() {
+				m.SetConfigSubPage(idx)
+			}
+		}
 	})
 }
 
@@ -1735,7 +1626,7 @@ func (m *Model) configSubModel(c *ui.Context) {
 
 	// 4. Concurrency & Total Timeout Pill Tiles
 	ui.Row(c).FillWidth().Gap(14).Wrap().Children(func() {
-		if dohnaChoiceTile(c, m.Text("cfgConcurrency"), &m.cfgForm.Concurrency, "2", [][2]string{
+		if dohnaChoiceTile(c, m.Text("cfgConcurrency"), &m.cfgForm.Concurrency, "2", "", [][2]string{
 			{"1", "1x"},
 			{"2", "2x"},
 			{"3", "3x"},
@@ -1744,14 +1635,14 @@ func (m *Model) configSubModel(c *ui.Context) {
 		}) {
 			m.autoSaveForm()
 		}
-		if dohnaChoiceTile(c, m.Text("qIdleTimeout"), &m.cfgForm.IdleTimeout, "2m", [][2]string{
+		if dohnaChoiceTile(c, m.Text("qIdleTimeout"), &m.cfgForm.IdleTimeout, "2m", "", [][2]string{
 			{"1m", "1m"},
 			{"2m", "2m"},
 			{"5m", "5m"},
 		}) {
 			m.autoSaveForm()
 		}
-		if dohnaChoiceTile(c, m.Text("cfgTimeout"), &m.cfgForm.Timeout, "", [][2]string{
+		if dohnaChoiceTile(c, m.Text("cfgTimeout"), &m.cfgForm.Timeout, "", "", [][2]string{
 			{"", m.Text("cfgTimeoutNone")},
 			{"10m", "10m"},
 			{"20m", "20m"},
@@ -1850,6 +1741,12 @@ func (m *Model) configSubModel(c *ui.Context) {
 
 func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay, effDayLimit int) {
 	pal := dohnaPal(c)
+	intervalFallback, intervalSource := m.EffectiveFallback("watch.interval", "2m")
+	debounceFallback, debounceSource := m.EffectiveFallback("watch.debounce", "3m")
+	maxJobsFallback, maxJobsSource := m.EffectiveFallback("watch.max_jobs", "1")
+	jobTimeoutFallback, jobTimeoutSource := m.EffectiveFallback("watch.job_timeout", "45m")
+	hourFallback, _ := m.EffectiveFallback("watch.limits.per_hour", "3")
+	dayFallback, _ := m.EffectiveFallback("watch.limits.per_day", "20")
 
 	ui.Row(c).
 		FillWidth().
@@ -1878,11 +1775,10 @@ func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay,
 				m.autoSaveForm()
 			}
 			ui.Spacer(c)
-			ui.Text(c, m.Text("cfgWhoLinkHint")).FontSize(11.5).TextColor(pal.Muted)
 		})
 
 	ui.Row(c).FillWidth().Gap(14).Wrap().Children(func() {
-		if dohnaChoiceTile(c, m.Text("qInterval"), &m.cfgForm.WatchInterval, m.EffectiveFallback("watch.interval", "2m"), [][2]string{
+		if dohnaChoiceTile(c, m.Text("qInterval"), &m.cfgForm.WatchInterval, intervalFallback, intervalSource, [][2]string{
 			{"1m", "1m"},
 			{"2m", "2m"},
 			{"5m", "5m"},
@@ -1890,7 +1786,7 @@ func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay,
 		}) {
 			m.autoSaveForm()
 		}
-		if dohnaChoiceTile(c, m.Text("qDebounce"), &m.cfgForm.WatchDebounce, m.EffectiveFallback("watch.debounce", "3m"), [][2]string{
+		if dohnaChoiceTile(c, m.Text("qDebounce"), &m.cfgForm.WatchDebounce, debounceFallback, debounceSource, [][2]string{
 			{"0s", "0s"},
 			{"1m", "1m"},
 			{"3m", "3m"},
@@ -1901,7 +1797,7 @@ func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay,
 	})
 
 	ui.Row(c).FillWidth().Gap(14).Wrap().Children(func() {
-		if dohnaChoiceTile(c, m.Text("qMaxJobs"), &m.cfgForm.WatchMaxJobs, m.EffectiveFallback("watch.max_jobs", "1"), [][2]string{
+		if dohnaChoiceTile(c, m.Text("qMaxJobs"), &m.cfgForm.WatchMaxJobs, maxJobsFallback, maxJobsSource, [][2]string{
 			{"1", "1"},
 			{"2", "2"},
 			{"4", "4"},
@@ -1909,7 +1805,7 @@ func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay,
 		}) {
 			m.autoSaveForm()
 		}
-		if dohnaChoiceTile(c, m.Text("qJobTimeout"), &m.cfgForm.WatchTimeout, m.EffectiveFallback("watch.job_timeout", "45m"), [][2]string{
+		if dohnaChoiceTile(c, m.Text("qJobTimeout"), &m.cfgForm.WatchTimeout, jobTimeoutFallback, jobTimeoutSource, [][2]string{
 			{"30m", "30m"},
 			{"45m", "45m"},
 			{"90m", "90m"},
@@ -1919,7 +1815,7 @@ func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay,
 	})
 
 	ui.Row(c).FillWidth().Gap(14).Wrap().Children(func() {
-		if m.quotaPillCard(c, m.Text("quotaHour"), &m.cfgForm.LimitPerHour, m.EffectiveFallback("watch.limits.per_hour", "3"), usedHour, effHourLimit, [][2]string{
+		if m.quotaPillCard(c, m.Text("quotaHour"), &m.cfgForm.LimitPerHour, hourFallback, usedHour, effHourLimit, [][2]string{
 			{"3", "3"},
 			{"5", "5"},
 			{"10", "10"},
@@ -1927,7 +1823,7 @@ func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay,
 		}, dohnaYellow, dohnaMagenta) {
 			m.autoSaveForm()
 		}
-		if m.quotaPillCard(c, m.Text("quotaDay"), &m.cfgForm.LimitPerDay, m.EffectiveFallback("watch.limits.per_day", "20"), usedDay, effDayLimit, [][2]string{
+		if m.quotaPillCard(c, m.Text("quotaDay"), &m.cfgForm.LimitPerDay, dayFallback, usedDay, effDayLimit, [][2]string{
 			{"20", "20"},
 			{"50", "50"},
 			{"100", "100"},
@@ -2055,7 +1951,7 @@ func (m *Model) quotaPillCard(c *ui.Context, label string, value *string, defaul
 	return changed
 }
 
-func (m *Model) configSubUI(c *ui.Context, cfgPath string) {
+func (m *Model) configSubUI(c *ui.Context, cfgPath string, status api.Status) {
 	pal := dohnaPal(c)
 
 	ui.Row(c).FillWidth().Gap(14).Wrap().AlignItems(ui.Start).Children(func() {
@@ -2095,7 +1991,7 @@ func (m *Model) configSubUI(c *ui.Context, cfgPath string) {
 	})
 
 	ui.Row(c).FillWidth().Gap(14).Wrap().Children(func() {
-		if dohnaChoiceTile(c, m.Text("qKeepDays"), &m.cfgForm.LogsKeepDays, "14", [][2]string{
+		if dohnaChoiceTile(c, m.Text("qKeepDays"), &m.cfgForm.LogsKeepDays, "14", "", [][2]string{
 			{"7", "7d"},
 			{"14", "14d"},
 			{"30", "30d"},
@@ -2117,5 +2013,17 @@ func (m *Model) configSubUI(c *ui.Context, cfgPath string) {
 					ui.Text(c, cfgPath).FontSize(13).Bold().TextColor(pal.Text).MaxLines(2).Ellipsis("...")
 				})
 		}
+		ui.Column(c).
+			Grow(1).
+			MinWidth(240).
+			Padding(12, 16, 12, 16).
+			Gap(6).
+			Draw(func(p *ui.Painter, r ui.Rect) {
+				drawChamferSurface(p, r, 10, pal.Surface, pal.Border, dohnaCyan, accentLeft, 3.5, false, false, ui.Transparent)
+			}).
+			Children(func() {
+				ui.Text(c, m.Text("cfgServiceVersion")).FontSize(12).Bold().TextColor(pal.Muted)
+				ui.Text(c, m.serviceBuildLabel(status)).FontSize(13).Bold().TextColor(pal.Text).MaxLines(2).Ellipsis("...")
+			})
 	})
 }
