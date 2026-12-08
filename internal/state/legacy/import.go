@@ -29,6 +29,23 @@ import (
 
 const SchemaVersion = 13
 
+const (
+	jobStatusQueued    = "queued"
+	jobStatusRunning   = "running"
+	jobStatusDone      = "done"
+	jobStatusError     = "error"
+	jobStatusCanceled  = "canceled"
+	jobStatusDiscarded = "discarded"
+
+	jobKindDirect = "direct"
+	jobKindQueued = "queued"
+	jobKindWatch  = "watch"
+
+	jobPublishNone   = "none"
+	jobPublishPosted = "posted"
+	jobPublishFailed = "failed"
+)
+
 // Report summarizes one import. Counters keyed by status or outcome use the
 // legacy vocabulary so the mapping can be audited against the source rows.
 type Report struct {
@@ -62,7 +79,7 @@ func newReport() Report {
 }
 
 // readOnlyDSN builds a SQLite URI that opens the database read-only. Unlike
-// store.sqliteDSN it sets no journal or synchronous pragmas and never
+// the old runtime DSN it sets no journal or synchronous pragmas and never
 // migrates: the file must not be modified.
 func readOnlyDSN(path string) string {
 	query := url.Values{}
@@ -553,11 +570,11 @@ func convertJobs(jobs []jobRow, now time.Time, report *Report) ([]state.AttemptE
 		key := state.NewPRKey(owner, repo, job.number)
 		if !job.startedAt.Valid {
 			switch {
-			case job.kind == store.JobKindQueued && job.status == store.JobStatusQueued:
+			case job.kind == jobKindQueued && job.status == jobStatusQueued:
 				candidates[key] = append(candidates[key], job)
-			case job.kind == store.JobKindWatch && job.status == store.JobStatusQueued:
+			case job.kind == jobKindWatch && job.status == jobStatusQueued:
 				report.QueuedWatchDropped++
-			case job.status == store.JobStatusCanceled:
+			case job.status == jobStatusCanceled:
 				report.NeverStartedCanceled++
 			default:
 				report.NotStartedSkipped++
@@ -590,9 +607,9 @@ func convertJobs(jobs []jobRow, now time.Time, report *Report) ([]state.AttemptE
 func jobEvents(job jobRow, key state.PRKey, now time.Time, report *Report) []state.AttemptEvent {
 	trigger := "manual"
 	switch job.kind {
-	case store.JobKindWatch:
+	case jobKindWatch:
 		trigger = "watch"
-	case store.JobKindQueued, store.JobKindDirect:
+	case jobKindQueued, jobKindDirect:
 	default:
 		report.Warnings = append(report.Warnings, fmt.Sprintf("job %d: unknown kind %q; trigger recorded as manual", job.id, job.kind))
 	}
@@ -611,13 +628,13 @@ func jobEvents(job jobRow, key state.PRKey, now time.Time, report *Report) []sta
 
 	var outcome string
 	switch job.status {
-	case store.JobStatusDone:
+	case jobStatusDone:
 		outcome = state.OutcomeSucceeded
-	case store.JobStatusError, store.JobStatusDiscarded:
+	case jobStatusError, jobStatusDiscarded:
 		outcome = state.OutcomeFailed
-	case store.JobStatusCanceled:
+	case jobStatusCanceled:
 		outcome = state.OutcomeStopped
-	case store.JobStatusRunning, store.JobStatusQueued:
+	case jobStatusRunning, jobStatusQueued:
 		outcome = state.OutcomeInterrupted
 	default:
 		outcome = state.OutcomeFailed
@@ -625,7 +642,7 @@ func jobEvents(job jobRow, key state.PRKey, now time.Time, report *Report) []sta
 	}
 	var finishedAt time.Time
 	switch {
-	case job.status == store.JobStatusRunning:
+	case job.status == jobStatusRunning:
 		finishedAt = now
 	case job.finishedAt.Valid:
 		finishedAt = millis(job.finishedAt.Int64)
@@ -658,7 +675,7 @@ func jobEvents(job jobRow, key state.PRKey, now time.Time, report *Report) []sta
 		Kind:            job.kind,
 		Status:          job.status,
 		CreatedAt:       millis(job.createdAt),
-		TimesUnreliable: job.status == store.JobStatusDiscarded,
+		TimesUnreliable: job.status == jobStatusDiscarded,
 		PublishStatus:   job.publishStatus,
 		PublishError:    job.publishError,
 	}

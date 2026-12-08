@@ -10,9 +10,8 @@ import (
 
 var _ Ledger = (*state.Book)(nil)
 
-// testLedger is the union of the Ledger interface and the store methods the
-// runner tests use to inspect and seed state. Both *store.DB and state.Book
-// implement it.
+// testLedger is the union of the Ledger interface and the methods runner
+// tests use to inspect and seed state. state.Book implements it.
 type testLedger interface {
 	Ledger
 	LoadDraft(id string) (store.Draft, error)
@@ -36,20 +35,7 @@ type ledgerFactory struct {
 }
 
 var ledgerFactories = []ledgerFactory{
-	{name: "sqlite", open: openSQLiteLedger},
 	{name: "book", open: openBookLedger},
-}
-
-func openSQLiteLedger(t *testing.T) testLedger {
-	t.Helper()
-	restore := store.SetCacheDirForTest(t.TempDir())
-	t.Cleanup(restore)
-	db, err := store.Open()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = db.Close() })
-	return db
 }
 
 func openBookLedger(t *testing.T) testLedger {

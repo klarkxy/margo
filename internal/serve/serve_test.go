@@ -21,6 +21,7 @@ import (
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/state"
+	"github.com/klarkxy/margo/internal/state/legacy/legacytest"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -124,13 +125,7 @@ func ms(t time.Time) int64 { return t.UnixMilli() }
 func buildLegacyDB(t *testing.T, stateDir string) {
 	t.Helper()
 	t.Cleanup(store.SetStateDirForTest(stateDir))
-	db, err := store.Open()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
-	}
+	legacytest.CreateFixtureDB(t, filepath.Join(stateDir, "margo.db"))
 	raw, err := sql.Open("sqlite", filepath.Join(stateDir, "margo.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -148,7 +143,7 @@ func buildLegacyDB(t *testing.T, stateDir string) {
 		t.Fatal(err)
 	}
 	if _, err := raw.Exec(`INSERT INTO jobs(id, kind, repo, number, head_sha, status, stage, error, model, model_source, draft_id, log_dir, created_at, started_at, finished_at, request) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		1, store.JobKindWatch, "testowner/testrepo", 1, "aaaaaaa1", store.JobStatusDone, "save", nil, "m1", "config", draft.ID, "/logs/1", ms(base), ms(base.Add(time.Minute)), ms(base.Add(2*time.Minute)), ""); err != nil {
+		1, "watch", "testowner/testrepo", 1, "aaaaaaa1", "done", "save", nil, "m1", "config", draft.ID, "/logs/1", ms(base), ms(base.Add(time.Minute)), ms(base.Add(2*time.Minute)), ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := raw.Close(); err != nil {

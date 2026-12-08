@@ -710,21 +710,6 @@ func TestBookListDraftSummariesMillisecondOrdering(t *testing.T) {
 			t.Fatalf("book pages %v, want id asc %v", got, ids)
 		}
 	})
-
-	t.Run("sqlite", func(t *testing.T) {
-		restore := store.SetCacheDirForTest(t.TempDir())
-		defer restore()
-		db, err := store.Open()
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer db.Close()
-		ids := setup(func(d *store.Draft) error { return db.SaveDraft(d) })
-		got := dedup(collect(db.ListDraftSummaries))
-		if len(got) != 3 || got[0] != ids[0] || got[1] != ids[1] || got[2] != ids[2] {
-			t.Fatalf("sqlite pages %v, want id asc %v", got, ids)
-		}
-	})
 }
 
 func TestBookFinishPublishRejectsForeignEntries(t *testing.T) {

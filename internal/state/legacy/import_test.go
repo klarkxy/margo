@@ -15,6 +15,7 @@ import (
 
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/state"
+	"github.com/klarkxy/margo/internal/state/legacy/legacytest"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -59,21 +60,13 @@ func execRaw(t *testing.T, db *sql.DB, query string, args ...any) {
 	}
 }
 
-// buildFixtureDB creates a schema-13 database through store.Open, closes it
-// and fills it with rows covering every importer mapping rule.
+// buildFixtureDB creates an empty schema-13 database from the frozen DDL
+// fixture and fills it with rows covering every importer mapping rule.
 func buildFixtureDB(t *testing.T) string {
 	t.Helper()
-	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
 	stateDir := t.TempDir()
-	t.Cleanup(store.SetStateDirForTest(stateDir))
-	db, err := store.Open()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
-	}
 	dbPath := filepath.Join(stateDir, "margo.db")
+	legacytest.CreateFixtureDB(t, dbPath)
 	raw, err := sql.Open("sqlite", writableDSN(dbPath))
 	if err != nil {
 		t.Fatal(err)
@@ -120,33 +113,33 @@ func buildFixtureDB(t *testing.T) string {
 	}
 
 	// j1: done watch job with usage, perf, publication and request params.
-	insertJob(1, store.JobKindWatch, "testowner/testrepo", 1, "aaaaaaa1", store.JobStatusDone, "save", nil, "m1", "config", "testrepo-1-aaaaaaa-2", "/logs/1", base.Add(10*time.Minute), ms(base.Add(11*time.Minute)), ms(base.Add(12*time.Minute)), `{"model":"x","effort":"high"}`)
-	execRaw(t, raw, `UPDATE jobs SET publish_status = ?, publish_error = ?, publish_warnings = ? WHERE id = 1`, store.JobPublishPosted, "", `["w1"]`)
+	insertJob(1, jobKindWatch, "testowner/testrepo", 1, "aaaaaaa1", jobStatusDone, "save", nil, "m1", "config", "testrepo-1-aaaaaaa-2", "/logs/1", base.Add(10*time.Minute), ms(base.Add(11*time.Minute)), ms(base.Add(12*time.Minute)), `{"model":"x","effort":"high"}`)
+	execRaw(t, raw, `UPDATE jobs SET publish_status = ?, publish_error = ?, publish_warnings = ? WHERE id = 1`, jobPublishPosted, "", `["w1"]`)
 	execRaw(t, raw, `UPDATE jobs SET usage_uncached_input = 100, usage_cache_read = 200, usage_cache_write = 300, usage_output = 400, usage_reasoning = 500, usage_recorded = 1 WHERE id = 1`)
 	execRaw(t, raw, `UPDATE jobs SET perf_subprocs = 3, perf_subproc_cpu_ms = 1500, perf_peak_subprocs = 2, perf_tool_calls = 9, perf_tool_ms = 800, perf_samples = 4, perf_sys_cpu_sum = 120.5, perf_sys_cpu_peak = 55.5, perf_margo_cpu_peak = 12.5, perf_recorded = 1 WHERE id = 1`)
 
 	// j2: error job without usage/perf.
-	insertJob(2, store.JobKindQueued, "testowner/testrepo", 2, "bbbbbbb1", store.JobStatusError, "review", "boom", nil, nil, nil, nil, base.Add(19*time.Minute), ms(base.Add(20*time.Minute)), ms(base.Add(21*time.Minute)), "")
+	insertJob(2, jobKindQueued, "testowner/testrepo", 2, "bbbbbbb1", jobStatusError, "review", "boom", nil, nil, nil, nil, base.Add(19*time.Minute), ms(base.Add(20*time.Minute)), ms(base.Add(21*time.Minute)), "")
 	// j3: discarded watch job.
-	insertJob(3, store.JobKindWatch, "testowner/testrepo", 2, "bbbbbbb1", store.JobStatusDiscarded, nil, nil, nil, nil, nil, nil, base.Add(29*time.Minute), ms(base.Add(30*time.Minute)), ms(base.Add(31*time.Minute)), "")
+	insertJob(3, jobKindWatch, "testowner/testrepo", 2, "bbbbbbb1", jobStatusDiscarded, nil, nil, nil, nil, nil, nil, base.Add(29*time.Minute), ms(base.Add(30*time.Minute)), ms(base.Add(31*time.Minute)), "")
 	// j4: canceled after starting.
-	insertJob(4, store.JobKindQueued, "testowner/testrepo", 2, "bbbbbbb1", store.JobStatusCanceled, nil, nil, nil, nil, nil, nil, base.Add(39*time.Minute), ms(base.Add(40*time.Minute)), ms(base.Add(41*time.Minute)), "")
+	insertJob(4, jobKindQueued, "testowner/testrepo", 2, "bbbbbbb1", jobStatusCanceled, nil, nil, nil, nil, nil, nil, base.Add(39*time.Minute), ms(base.Add(40*time.Minute)), ms(base.Add(41*time.Minute)), "")
 	// j5: canceled before starting.
-	insertJob(5, store.JobKindQueued, "testowner/testrepo", 3, nil, store.JobStatusCanceled, nil, nil, nil, nil, nil, nil, base.Add(49*time.Minute), nil, ms(base.Add(50*time.Minute)), "")
+	insertJob(5, jobKindQueued, "testowner/testrepo", 3, nil, jobStatusCanceled, nil, nil, nil, nil, nil, nil, base.Add(49*time.Minute), nil, ms(base.Add(50*time.Minute)), "")
 	// j6: still running at import time.
-	insertJob(6, store.JobKindWatch, "testowner/testrepo", 3, "ccccccc1", store.JobStatusRunning, "review", nil, nil, nil, nil, nil, base.Add(59*time.Minute), ms(base.Add(60*time.Minute)), nil, "")
+	insertJob(6, jobKindWatch, "testowner/testrepo", 3, "ccccccc1", jobStatusRunning, "review", nil, nil, nil, nil, nil, base.Add(59*time.Minute), ms(base.Add(60*time.Minute)), nil, "")
 	// j7: queued watch job, dropped.
-	insertJob(7, store.JobKindWatch, "testowner/testrepo", 4, "ddddddd1", store.JobStatusQueued, nil, nil, nil, nil, nil, nil, base.Add(69*time.Minute), nil, nil, "")
+	insertJob(7, jobKindWatch, "testowner/testrepo", 4, "ddddddd1", jobStatusQueued, nil, nil, nil, nil, nil, nil, base.Add(69*time.Minute), nil, nil, "")
 	// j8 + j9: two queued manual jobs for the same PR; the newer request wins.
 	// The case difference keeps the partial unique index satisfied.
-	insertJob(8, store.JobKindQueued, "testowner/testrepo", 5, nil, store.JobStatusQueued, nil, nil, nil, nil, nil, nil, base.Add(70*time.Minute), nil, nil, `{"model":"old"}`)
-	insertJob(9, store.JobKindQueued, "TestOwner/testrepo", 5, nil, store.JobStatusQueued, nil, nil, nil, nil, nil, nil, base.Add(80*time.Minute), nil, nil, `{"model":"new","full":true}`)
+	insertJob(8, jobKindQueued, "testowner/testrepo", 5, nil, jobStatusQueued, nil, nil, nil, nil, nil, nil, base.Add(70*time.Minute), nil, nil, `{"model":"old"}`)
+	insertJob(9, jobKindQueued, "TestOwner/testrepo", 5, nil, jobStatusQueued, nil, nil, nil, nil, nil, nil, base.Add(80*time.Minute), nil, nil, `{"model":"new","full":true}`)
 	// j10: a direct job.
-	insertJob(10, store.JobKindDirect, "testowner/testrepo", 1, "aaaaaaa1", store.JobStatusDone, nil, nil, nil, nil, nil, nil, base.Add(89*time.Minute), ms(base.Add(90*time.Minute)), ms(base.Add(91*time.Minute)), "")
+	insertJob(10, jobKindDirect, "testowner/testrepo", 1, "aaaaaaa1", jobStatusDone, nil, nil, nil, nil, nil, nil, base.Add(89*time.Minute), ms(base.Add(90*time.Minute)), ms(base.Add(91*time.Minute)), "")
 	// j11: queued yet started, and finished_at missing on a non-running job.
-	insertJob(11, store.JobKindQueued, "testowner/testrepo", 7, "eeeeeee1", store.JobStatusQueued, nil, nil, nil, nil, nil, nil, base.Add(99*time.Minute), ms(base.Add(100*time.Minute)), nil, "")
+	insertJob(11, jobKindQueued, "testowner/testrepo", 7, "eeeeeee1", jobStatusQueued, nil, nil, nil, nil, nil, nil, base.Add(99*time.Minute), ms(base.Add(100*time.Minute)), nil, "")
 	// j12: never-started direct job in an unexpected state.
-	insertJob(12, store.JobKindDirect, "testowner/testrepo", 8, nil, store.JobStatusQueued, nil, nil, nil, nil, nil, nil, base.Add(110*time.Minute), nil, nil, "")
+	insertJob(12, jobKindDirect, "testowner/testrepo", 8, nil, jobStatusQueued, nil, nil, nil, nil, nil, nil, base.Add(110*time.Minute), nil, nil, "")
 
 	execRaw(t, raw, `INSERT INTO pulls(repo, number, tracked, state) VALUES ('testowner/testrepo', 1, 1, 'open')`)
 	execRaw(t, raw, `INSERT INTO pulls(repo, number, state) VALUES ('testowner/testrepo', 2, 'open')`)
@@ -259,7 +252,7 @@ func TestImportReportCounts(t *testing.T) {
 			t.Errorf("outcome %s = %d, want %d (%#v)", outcome, report.AttemptsByOutcome[outcome], want, report.AttemptsByOutcome)
 		}
 	}
-	wantStatuses := map[string]int{store.JobStatusDone: 2, store.JobStatusError: 1, store.JobStatusDiscarded: 1, store.JobStatusCanceled: 1, store.JobStatusRunning: 1, store.JobStatusQueued: 1}
+	wantStatuses := map[string]int{jobStatusDone: 2, jobStatusError: 1, jobStatusDiscarded: 1, jobStatusCanceled: 1, jobStatusRunning: 1, jobStatusQueued: 1}
 	for status, want := range wantStatuses {
 		if report.AttemptsByLegacyStatus[status] != want {
 			t.Errorf("legacy status %s = %d, want %d (%#v)", status, report.AttemptsByLegacyStatus[status], want, report.AttemptsByLegacyStatus)
@@ -423,10 +416,10 @@ func TestImportEvents(t *testing.T) {
 		t.Fatal("finished1 legacy missing")
 	}
 	legacy1 := finished1.Legacy
-	if legacy1.JobID != 1 || legacy1.Kind != store.JobKindWatch || legacy1.Status != store.JobStatusDone || legacy1.TimesUnreliable {
+	if legacy1.JobID != 1 || legacy1.Kind != jobKindWatch || legacy1.Status != jobStatusDone || legacy1.TimesUnreliable {
 		t.Errorf("legacy1 = %#v", legacy1)
 	}
-	if legacy1.PublishStatus != store.JobPublishPosted || len(legacy1.PublishWarnings) != 1 || legacy1.PublishWarnings[0] != "w1" {
+	if legacy1.PublishStatus != jobPublishPosted || len(legacy1.PublishWarnings) != 1 || legacy1.PublishWarnings[0] != "w1" {
 		t.Errorf("legacy1 publication = %#v", legacy1)
 	}
 	if !legacy1.CreatedAt.Equal(base.Add(10 * time.Minute)) {

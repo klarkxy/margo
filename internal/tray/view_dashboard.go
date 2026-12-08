@@ -14,6 +14,7 @@ import (
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/perf"
+	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -983,23 +984,34 @@ func bucketPerfTimeline(samples []perf.Sample, end time.Time, bucketCount int, w
 	return out
 }
 
-// jobPerfTooltipLine is the one-line local-CPU summary appended to the
+func perfSysCPUAvg(p state.Perf) float64 {
+	if p.Samples == 0 {
+		return 0
+	}
+	return p.SysCPUSum / float64(p.Samples)
+}
+
+func perfSubprocCPUSec(p state.Perf) float64 { return float64(p.SubprocCPUMs) / 1000 }
+
+func perfToolSec(p state.Perf) float64 { return float64(p.ToolMs) / 1000 }
+
+// attemptPerfTooltipLine is the one-line local-CPU summary appended to the
 // token tooltip of a recent run.
-func jobPerfTooltipLine(p store.JobPerf) string {
+func attemptPerfTooltipLine(p state.Perf) string {
 	line := fmt.Sprintf("CPU: subproc %.1fs (%d, peak %d) · tools %.1fs (%d)",
-		p.SubprocCPUSec(), p.Subprocs, p.PeakSubprocs, p.ToolSec(), p.ToolCalls)
+		perfSubprocCPUSec(p), p.Subprocs, p.PeakSubprocs, perfToolSec(p), p.ToolCalls)
 	if p.Samples > 0 {
-		line += fmt.Sprintf(" · sys avg %.0f%% peak %.0f%% · margo peak %.0f%%", p.SysCPUAvg(), p.SysCPUPeak, p.MargoCPUPeak)
+		line += fmt.Sprintf(" · sys avg %.0f%% peak %.0f%% · margo peak %.0f%%", perfSysCPUAvg(p), p.SysCPUPeak, p.MargoCPUPeak)
 	}
 	return line
 }
 
-// jobPerfTooltip is the multi-line local-CPU breakdown of one recent run.
-func jobPerfTooltip(p store.JobPerf) string {
+// attemptPerfTooltip is the multi-line local-CPU breakdown of one recent run.
+func attemptPerfTooltip(p state.Perf) string {
 	tip := fmt.Sprintf("Subprocess CPU: %.1fs (%d started, peak %d)\nTool time: %.1fs (%d calls)",
-		p.SubprocCPUSec(), p.Subprocs, p.PeakSubprocs, p.ToolSec(), p.ToolCalls)
+		perfSubprocCPUSec(p), p.Subprocs, p.PeakSubprocs, perfToolSec(p), p.ToolCalls)
 	if p.Samples > 0 {
-		tip += fmt.Sprintf("\nSystem CPU: avg %.0f%%, peak %.0f%% · margo peak %.0f%%", p.SysCPUAvg(), p.SysCPUPeak, p.MargoCPUPeak)
+		tip += fmt.Sprintf("\nSystem CPU: avg %.0f%%, peak %.0f%% · margo peak %.0f%%", perfSysCPUAvg(p), p.SysCPUPeak, p.MargoCPUPeak)
 	}
 	return tip
 }
@@ -1293,14 +1305,14 @@ func (m *Model) telemetryPage(c *ui.Context) {
 							tokTooltip = fmt.Sprintf("%s#%d (%s)\nTokens: %s | Cache: %s", rm.Repo, rm.Number, rm.Model, formatTokens(rm.Usage.Total()), formatPercent(rm.CacheHitRate))
 						}
 						if rm.Perf != nil {
-							tokTooltip += fmt.Sprintf("\n%s", jobPerfTooltipLine(*rm.Perf))
+							tokTooltip += fmt.Sprintf("\n%s", attemptPerfTooltipLine(*rm.Perf))
 						}
 						tokBars = append(tokBars, dohnaBarItem{Key: fmt.Sprintf("tok:%s", rm.AttemptID), Value: float64(rm.Usage.Total()), Tooltip: tokTooltip, Color: tokColor})
 						cpuTooltip := fmt.Sprintf("%s#%d\n%s", rm.Repo, rm.Number, m.Text("uPerfMiss"))
 						var cpuVal float64
 						if rm.Perf != nil {
-							cpuVal = rm.Perf.SubprocCPUSec()
-							cpuTooltip = fmt.Sprintf("%s#%d\n%s", rm.Repo, rm.Number, jobPerfTooltip(*rm.Perf))
+							cpuVal = perfSubprocCPUSec(*rm.Perf)
+							cpuTooltip = fmt.Sprintf("%s#%d\n%s", rm.Repo, rm.Number, attemptPerfTooltip(*rm.Perf))
 						}
 						cpuBars = append(cpuBars, dohnaBarItem{Key: fmt.Sprintf("cpu:%s", rm.AttemptID), Value: cpuVal, Tooltip: cpuTooltip, Color: dohnaYellow})
 						durTooltip := fmt.Sprintf("%s#%d\nDuration: %s | E2E: --", rm.Repo, rm.Number, formatDurationSec(rm.DurationSec))

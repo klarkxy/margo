@@ -13,6 +13,7 @@ import (
 
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -82,11 +83,14 @@ func FirstPositive(values []int) int {
 		}
 	})
 	cfg.Repos = append(cfg.Repos, store.RepoConfig{Name: "klarkxy/dot-test", Path: clone})
-	db, err := store.Open()
+	st, err := state.Open(filepath.Join(t.TempDir(), "state"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	db, err := state.OpenBook(st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	model := os.Getenv("MARGO_E2E_MODEL")
 	deps := Deps{Config: cfg, Ledger: db, Stderr: os.Stderr}
 	first, err := ReviewPR(ctx, deps, PRRequest{Owner: "klarkxy", Repo: "dot-test", Number: number, Model: model})

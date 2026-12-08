@@ -56,7 +56,7 @@ func TestServeStatusDaemonHealth(t *testing.T) {
 	serveStatusResponseFixture(t, fmt.Sprintf(`{"version":"test","schema_version":%d,"health":{
 		"readiness":"recovery_failed","discovery_paused":true,"last_successful_poll_at":"2026-01-01T00:00:00Z",
 		"poll_summary":{"failure_kind":"open_pulls","failed_owners":1,"failed_repos":2,"skipped_repos":3,"rate_limited":true,"rate_limit_reset_at":"2026-01-01T01:00:00Z"}
-	}}`, store.SchemaVersion))
+	}}`, 13))
 	var stdout, stderr bytes.Buffer
 	if code := runServeStatus(context.Background(), &stdout, &stderr); code != 0 {
 		t.Fatalf("serve status exit = %d: %s", code, stderr.String())
@@ -101,7 +101,7 @@ func TestServeStatusDistinguishesLegacyAndUnreportedBuilds(t *testing.T) {
 		{"unreported", "", "The running service does not report its build."},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			serveStatusFixture(t, tc.version, store.SchemaVersion)
+			serveStatusFixture(t, tc.version, 13)
 			var stdout, stderr bytes.Buffer
 			if code := runServeStatus(context.Background(), &stdout, &stderr); code != 0 {
 				t.Fatalf("serve status exit = %d: %s", code, stderr.String())

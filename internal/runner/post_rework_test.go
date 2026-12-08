@@ -2,7 +2,6 @@ package runner
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"net"
@@ -15,6 +14,7 @@ import (
 
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -92,6 +92,19 @@ func withMarkPostedHooks(t *testing.T, hook func(l Ledger, id, token string, rec
 		finishPublish = oldHook
 		markPostedRetryDelay = oldDelay
 	})
+}
+
+type failCancelOnceLedger struct {
+	testLedger
+	failed bool
+}
+
+func (l *failCancelOnceLedger) CancelPublish(id, token, publishID string) error {
+	if !l.failed {
+		l.failed = true
+		return errors.New("injected cancel failure")
+	}
+	return l.testLedger.CancelPublish(id, token, publishID)
 }
 
 func TestPostMarkDraftPostedRetriesThenSucceeds(t *testing.T) {
@@ -699,23 +712,9 @@ func TestReconcileRetriesFailedDefinitiveRejectionCleanup(t *testing.T) {
 	ctx := context.Background()
 	ts := newPostTestServer(t, strings.Repeat("a", 40), "open")
 	ts.rejectReviewStatus = http.StatusForbidden
-	db := openPostTestDB(t)
+	db := &failCancelOnceLedger{testLedger: openPostTestDB(t)}
 	draft := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
 	drops := []string{draft.Findings[0].ID}
-	cache, err := store.CacheDir()
-	if err != nil {
-		t.Fatal(err)
-	}
-	raw, err := sql.Open("sqlite", filepath.Join(cache, "state", "margo.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer raw.Close()
-	if _, err := raw.Exec(`CREATE TRIGGER fail_cancel BEFORE UPDATE OF data ON drafts
-		WHEN json_extract(OLD.data, '$.publish_intent.id') IS NOT NULL AND json_extract(NEW.data, '$.publish_intent.id') IS NULL
-		BEGIN SELECT RAISE(ABORT, 'injected cancel failure'); END;`); err != nil {
-		t.Fatal(err)
-	}
 	deps := postDeps(db, ts)
 	if _, err := Post(ctx, deps, draft.ID, drops, confirmYes); !errors.Is(err, store.ErrPublishPending) || !strings.Contains(err.Error(), "injected cancel failure") {
 		t.Fatalf("failed cleanup: %v", err)
@@ -723,9 +722,6 @@ func TestReconcileRetriesFailedDefinitiveRejectionCleanup(t *testing.T) {
 	pending, err := db.LoadDraft(draft.ID)
 	if err != nil || pending.PublishIntent == nil || !pending.PublishIntent.RejectedWithoutReview {
 		t.Fatalf("rejection not saved before cancellation: %#v, %v", pending.PublishIntent, err)
-	}
-	if _, err := raw.Exec(`DROP TRIGGER fail_cancel`); err != nil {
-		t.Fatal(err)
 	}
 	result, err := Reconcile(ctx, deps, draft.ID, pending.PublishIntent.ID)
 	if err != nil || result.ReviewID != 0 || len(result.Warnings) != 1 {
@@ -1099,28 +1095,30 @@ func testPostRecoveryOrdersFindingUpdatesByGitHubSubmissionTimeBody(t *testing.T
 	}
 }
 
-func TestPostReconcilesAfterLedgerFailureLeaseExpiryAndRestart(t *testing.T) {
+func TestPostReconcilesAfterLedgerFailureAndLeaseExpiry(t *testing.T) {
 	ts := newPostTestServer(t, strings.Repeat("a", 40), "open")
-	db := openPostTestDB(t)
+	st, err := state.Open(filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	book, err := state.OpenBook(st, func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := bookLedger{book}
 	draft := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
-	cache, err := store.CacheDir()
-	if err != nil {
-		t.Fatal(err)
-	}
-	raw, err := sql.Open("sqlite", filepath.Join(cache, "state", "margo.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer raw.Close()
-	if _, err := raw.Exec(`CREATE TRIGGER fail_ledger BEFORE INSERT ON pr_findings BEGIN SELECT RAISE(ABORT, 'injected ledger failure'); END;`); err != nil {
-		t.Fatal(err)
-	}
+	inject := true
 	withMarkPostedHooks(t, func(l Ledger, id, token string, record store.PostRecord, entries []store.PRFinding, keepIntent bool) error {
+		if inject {
+			return errors.New("injected ledger failure")
+		}
 		return l.FinishPublish(id, token, record, entries, keepIntent)
 	})
 	if _, err := Post(context.Background(), postDeps(db, ts), draft.ID, nil, confirmYes); !errors.Is(err, store.ErrPublishPending) || !strings.Contains(err.Error(), "injected ledger failure") {
 		t.Fatalf("failed ledger write: %v", err)
 	}
+	inject = false
 	pending, err := db.LoadDraft(draft.ID)
 	if err != nil || pending.Posted != nil || pending.PublishIntent == nil {
 		t.Fatalf("receipt committed without ledger: %#v, %v", pending, err)
@@ -1128,28 +1126,15 @@ func TestPostReconcilesAfterLedgerFailureLeaseExpiryAndRestart(t *testing.T) {
 	if _, _, err := db.ClaimDraft(draft.ID); err != nil {
 		t.Fatalf("claim before simulating an interrupted process: %v", err)
 	}
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
+	if _, err := Post(context.Background(), postDeps(db, ts), draft.ID, nil, nil); !errors.Is(err, ErrRefused) {
+		t.Fatalf("an active lease should still be busy: %v", err)
 	}
-	if _, err := raw.Exec(`DROP TRIGGER fail_ledger`); err != nil {
-		t.Fatal(err)
-	}
-	reopened, err := store.Open()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer reopened.Close()
-	if _, err := Post(context.Background(), postDeps(reopened, ts), draft.ID, nil, nil); !errors.Is(err, ErrRefused) {
-		t.Fatalf("an interrupted process's lease should still be busy: %v", err)
-	}
-	if _, err := raw.Exec(`UPDATE drafts SET posting_at = ? WHERE id = ?`, time.Now().Add(-6*time.Minute).UnixMilli(), draft.ID); err != nil {
-		t.Fatal(err)
-	}
-	result, err := Post(context.Background(), postDeps(reopened, ts), draft.ID, nil, nil)
+	now = now.Add(6 * time.Minute)
+	result, err := Post(context.Background(), postDeps(db, ts), draft.ID, nil, nil)
 	if err != nil || result.ReviewID != 123 {
 		t.Fatalf("recovery result %#v, %v", result, err)
 	}
-	rows, err := reopened.PRFindings("o/r", 7)
+	rows, err := db.PRFindings("o/r", 7)
 	if err != nil || len(rows) != 1 || rows[0].CommentID != 501 || rows[0].PostedDraftID != draft.ID {
 		t.Fatalf("backfilled ledger: %#v, %v", rows, err)
 	}

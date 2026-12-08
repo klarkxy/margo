@@ -457,16 +457,9 @@ func postTestFinding() finding.Finding {
 	return finding.Finding{ID: "f1", Kind: finding.KindBug, Severity: finding.SeverityHigh, Path: "x.go", StartLine: 10, EndLine: 12, Title: "bug title", Scenario: "bug scenario", Evidence: []finding.Ref{{Path: "x.go", StartLine: 10, EndLine: 12, Note: "note"}}, Inline: true}
 }
 
-func openPostTestDB(t *testing.T) *store.DB {
+func openPostTestDB(t *testing.T) testLedger {
 	t.Helper()
-	restore := store.SetCacheDirForTest(t.TempDir())
-	t.Cleanup(restore)
-	db, err := store.Open()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = db.Close() })
-	return db
+	return openBookLedger(t)
 }
 
 func savePostTestDraft(t *testing.T, db testLedger, findings []finding.Finding) store.Draft {

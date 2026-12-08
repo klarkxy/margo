@@ -39,8 +39,6 @@ type fakeClient struct {
 	status            api.Status
 	prs               []engine.PRView
 	attempts          []engine.AttemptView
-	jobs              []store.Job
-	pulls             []store.Pull
 	drafts            []store.Draft
 	metrics           api.Metrics
 	cfg               store.Config
@@ -52,8 +50,6 @@ type fakeClient struct {
 	statusErr         error
 	prsErr            error
 	attemptsErr       error
-	jobsErr           error
-	pullsErr          error
 	draftsErr         error
 	metricsErr        error
 	perfSnap          perf.Snapshot
@@ -116,21 +112,13 @@ func (f *fakeClient) ConfigEffective(context.Context) (api.EffectiveConfig, erro
 func (f *fakeClient) Status(context.Context) (api.Status, error) { return f.status, f.statusErr }
 func (f *fakeClient) PRs(context.Context) ([]engine.PRView, error) {
 	out := append([]engine.PRView(nil), f.prs...)
-	out = append(out, legacyPullsAndJobsToPRs(f.pulls, f.jobs)...)
-	if f.prsErr != nil {
-		return out, f.prsErr
-	}
-	return out, f.pullsErr
+	return out, f.prsErr
 }
 func (f *fakeClient) Attempts(_ context.Context, limit int, before string) ([]engine.AttemptView, error) {
 	f.lastAttemptLimit = limit
 	f.lastAttemptBefore = before
 	out := append([]engine.AttemptView(nil), f.attempts...)
-	out = append(out, legacyJobsToAttempts(f.jobs)...)
-	if f.attemptsErr != nil {
-		return out, f.attemptsErr
-	}
-	return out, f.jobsErr
+	return out, f.attemptsErr
 }
 func (f *fakeClient) RequestReview(_ context.Context, pr string, params state.ReviewParams, via string) (state.PRKey, string, error) {
 	f.reviewRequests = append(f.reviewRequests, reviewRequest{pr: pr, params: params, via: via})
@@ -163,131 +151,6 @@ func testSummaries(drafts []store.Draft) []store.DraftSummary {
 	out := make([]store.DraftSummary, 0, len(drafts))
 	for _, d := range drafts {
 		out = append(out, store.SummarizeDraft(d, d.Posting))
-	}
-	return out
-}
-
-func legacyJobOutcome(status string) (outcome string, include bool) {
-	switch status {
-	case store.JobStatusRunning:
-		return "", true
-	case store.JobStatusDone:
-		return state.OutcomeSucceeded, true
-	case store.JobStatusError:
-		return state.OutcomeFailed, true
-	case store.JobStatusCanceled:
-		return state.OutcomeStopped, true
-	default:
-		return "", false
-	}
-}
-
-func legacyJobToAttempt(job store.Job) (engine.AttemptView, bool) {
-	outcome, include := legacyJobOutcome(job.Status)
-	if !include {
-		return engine.AttemptView{}, false
-	}
-	owner, repo, _ := strings.Cut(job.Repo, "/")
-	key := state.NewPRKey(owner, repo, job.Number)
-	attempt := engine.AttemptView{
-		ID:      fmt.Sprint(job.ID),
-		PR:      key.String(),
-		Head:    job.HeadSHA,
-		Trigger: policy.TriggerWatch,
-		Retry:   max(0, job.Attempts-1),
-		Outcome: outcome,
-		Error:   job.Error,
-		DraftID: job.DraftID,
-		Model:   job.Model,
-	}
-	if job.Kind == store.JobKindDirect {
-		attempt.Trigger = policy.TriggerManual
-	}
-	if job.StartedAt != nil {
-		attempt.StartedAt = *job.StartedAt
-	}
-	if job.StageChangedAt != nil {
-		attempt.StageAt = *job.StageChangedAt
-	}
-	attempt.Stage = job.Stage
-	if job.FinishedAt != nil {
-		attempt.FinishedAt = *job.FinishedAt
-	} else if outcome != "" {
-		attempt.FinishedAt = time.Now()
-	}
-	switch job.PublishStatus {
-	case store.JobPublishPosted:
-		attempt.Publish = &state.Publication{Status: "posted"}
-	case store.JobPublishFailed:
-		attempt.Publish = &state.Publication{Status: "failed", Error: job.PublishError, Warnings: job.PublishWarnings}
-	}
-	return attempt, true
-}
-
-func legacyQueueEntry(job store.Job) queueEntry {
-	attempt, _ := legacyJobToAttempt(job)
-	return queueEntry{attempt: &attempt}
-}
-
-func legacyJobsToAttempts(jobs []store.Job) []engine.AttemptView {
-	out := make([]engine.AttemptView, 0, len(jobs))
-	for i := len(jobs) - 1; i >= 0; i-- {
-		if attempt, ok := legacyJobToAttempt(jobs[i]); ok {
-			out = append(out, attempt)
-		}
-	}
-	return out
-}
-
-func legacyPullsAndJobsToPRs(pulls []store.Pull, jobs []store.Job) []engine.PRView {
-	views := map[string]*engine.PRView{}
-	var order []string
-	ensure := func(repo string, number int) *engine.PRView {
-		owner, name, _ := strings.Cut(repo, "/")
-		key := state.NewPRKey(owner, name, number)
-		k := key.String()
-		if views[k] == nil {
-			views[k] = &engine.PRView{Key: key, State: "open", Tracked: true, Eligible: true}
-			order = append(order, k)
-		}
-		return views[k]
-	}
-	for _, pull := range pulls {
-		view := ensure(pull.Repo, pull.Number)
-		view.Title = pull.Title
-		view.Author = pull.Author
-		view.HTMLURL = pull.HTMLURL
-		view.Head = pull.HeadSHA
-		view.State = pull.State
-		view.Tracked = pull.Tracked
-		view.Eligible = pull.Eligible
-	}
-	for _, job := range jobs {
-		attempt, ok := legacyJobToAttempt(job)
-		view := ensure(job.Repo, job.Number)
-		if view.Head == "" {
-			view.Head = job.HeadSHA
-		}
-		if job.Status == store.JobStatusQueued {
-			view.Request = &state.Request{Via: "legacy-test"}
-			if view.Action == "" {
-				view.Action = policy.ActionWait
-			}
-			continue
-		}
-		if !ok {
-			continue
-		}
-		copy := attempt
-		if attemptRunning(copy) {
-			view.Running = &copy
-		} else {
-			view.Last = &copy
-		}
-	}
-	out := make([]engine.PRView, 0, len(order))
-	for _, key := range order {
-		out = append(out, *views[key])
 	}
 	return out
 }
@@ -762,10 +625,10 @@ func TestSaveRepoPathInRecoveryForm(t *testing.T) {
 func TestPartialRefreshKeepsLastGoodPanels(t *testing.T) {
 	ctx := context.Background()
 	f := &fakeClient{
-		status:  api.Status{Language: "en"},
-		jobsErr: errors.New("job DB failed"),
-		prs:     []engine.PRView{testPRView("o/r", 1)},
-		drafts:  []store.Draft{{ID: "first"}},
+		status:      api.Status{Language: "en"},
+		attemptsErr: errors.New("job DB failed"),
+		prs:         []engine.PRView{testPRView("o/r", 1)},
+		drafts:      []store.Draft{{ID: "first"}},
 	}
 	m := NewModel(f)
 	m.SetWindowVisible(true)
@@ -779,7 +642,7 @@ func TestPartialRefreshKeepsLastGoodPanels(t *testing.T) {
 
 	lastPullSuccess := state.prs.lastSuccess
 	f.attempts, f.attemptsErr = []engine.AttemptView{testRunningAttempt("a2", "o/r", 7)}, nil
-	f.jobsErr = nil
+	f.attemptsErr = nil
 	f.prs, f.prsErr = []engine.PRView{testPRView("o/r", 2)}, errors.New("pull DB failed")
 	f.drafts, f.draftsErr = []store.Draft{{ID: "second"}}, errors.New("draft read failed")
 	f.metricsErr = errors.New("metrics read failed")
@@ -851,12 +714,13 @@ func TestServiceStartupAndReachability(t *testing.T) {
 
 func TestRefreshDefersDraftNotificationsUntilDraftsRecover(t *testing.T) {
 	ctx := context.Background()
-	f := &fakeClient{jobs: []store.Job{{ID: 1, Status: store.JobStatusRunning}}}
+	f := &fakeClient{attempts: []engine.AttemptView{testRunningAttempt("1", "o/r", 7)}}
 	m := NewModel(f)
 	_, _ = m.Refresh(ctx)
 
-	f.jobs[0].Status = store.JobStatusDone
-	f.jobs[0].DraftID = "draft"
+	f.attempts[0].Outcome = state.OutcomeSucceeded
+	f.attempts[0].FinishedAt = time.Now()
+	f.attempts[0].DraftID = "draft"
 	f.draftsErr = errors.New("drafts unavailable")
 	if events, err := m.Refresh(ctx); len(events) != 0 || err != nil {
 		t.Fatalf("notified without a fresh draft list: %v, %v", events, err)
@@ -943,7 +807,7 @@ func TestRefreshNotifiesRetriedJobErrorsEvenWhenDraftsFail(t *testing.T) {
 }
 
 func TestRefreshWarningsAreOnlyShownOnline(t *testing.T) {
-	f := &fakeClient{jobsErr: errors.New("jobs unavailable")}
+	f := &fakeClient{attemptsErr: errors.New("jobs unavailable")}
 	m := NewModel(f)
 	_, _ = m.Refresh(context.Background())
 	_, _, _, _, _, online, refresh := m.refreshSnapshot()
@@ -963,14 +827,15 @@ func draft(id string) store.Draft {
 }
 
 func TestRefreshEventsAndOffline(t *testing.T) {
-	f := &fakeClient{status: api.Status{Language: "zh"}, jobs: []store.Job{{ID: 1, Repo: "o/r", Number: 7, Status: store.JobStatusRunning}}}
+	f := &fakeClient{status: api.Status{Language: "zh"}, attempts: []engine.AttemptView{testRunningAttempt("1", "o/r", 7)}}
 	m := NewModel(f)
 	events, err := m.Refresh(context.Background())
 	if err != nil || len(events) != 0 {
 		t.Fatalf("first %#v %v", events, err)
 	}
-	f.jobs[0].Status = store.JobStatusDone
-	f.jobs[0].DraftID = "d1"
+	f.attempts[0].Outcome = state.OutcomeSucceeded
+	f.attempts[0].FinishedAt = time.Now()
+	f.attempts[0].DraftID = "d1"
 	f.drafts = []store.Draft{draft("d1")}
 	events, err = m.Refresh(context.Background())
 	if err != nil || len(events) != 1 {
@@ -985,11 +850,12 @@ func TestRefreshEventsAndOffline(t *testing.T) {
 		t.Fatalf("repeated %#v", events)
 	}
 
-	f.jobs = []store.Job{{ID: 2, Repo: "o/r", Number: 7, Status: store.JobStatusRunning}}
+	f.attempts = []engine.AttemptView{testRunningAttempt("2", "o/r", 7)}
 	m = NewModel(f)
 	_, _ = m.Refresh(context.Background())
-	f.jobs[0].Status = store.JobStatusError
-	f.jobs[0].Error = "boom\nmore"
+	f.attempts[0].Outcome = state.OutcomeFailed
+	f.attempts[0].FinishedAt = time.Now()
+	f.attempts[0].Error = "boom\nmore"
 	events, _ = m.Refresh(context.Background())
 	if len(events) != 1 {
 		t.Fatalf("error events %#v", events)
@@ -1009,19 +875,23 @@ func TestRefreshEventsAndOffline(t *testing.T) {
 func TestRefreshAutoPostFailure(t *testing.T) {
 	for _, draftStatus := range []string{store.DraftOpen, store.DraftStale} {
 		t.Run(draftStatus, func(t *testing.T) {
-			f := &fakeClient{status: api.Status{Language: "en"}, jobs: []store.Job{{ID: 1, Repo: "o/r", Number: 7, Status: store.JobStatusRunning}}}
+			f := &fakeClient{status: api.Status{Language: "en"}, attempts: []engine.AttemptView{testRunningAttempt("1", "o/r", 7)}}
 			m := NewModel(f)
 			ctx := context.Background()
 			if _, err := m.Refresh(ctx); err != nil {
 				t.Fatal(err)
 			}
-			f.jobs[0].Status = store.JobStatusDone
-			f.jobs[0].DraftID = "d1"
-			f.jobs[0].PublishStatus = store.JobPublishFailed
-			f.jobs[0].PublishError = "GitHub unavailable"
+			f.attempts[0].Outcome = state.OutcomeSucceeded
+			f.attempts[0].FinishedAt = time.Now()
+			f.attempts[0].DraftID = "d1"
+			f.attempts[0].Publish = &state.Publication{Status: "failed", Error: "GitHub unavailable"}
 			d := draft("d1")
 			d.Status = draftStatus
 			f.drafts = []store.Draft{d}
+			finished := f.attempts[0]
+			view := testPRView("o/r", 7)
+			view.Last = &finished
+			f.prs = []engine.PRView{view}
 			events, err := m.Refresh(ctx)
 			wantEvents := 1
 			if draftStatus == store.DraftOpen {
@@ -1050,22 +920,23 @@ func TestRefreshAutoPostFailure(t *testing.T) {
 
 func TestPostedDraftClearsActiveAutoPostFailure(t *testing.T) {
 	d := draft("d1")
-	job := store.Job{
-		ID: 1, Repo: "o/r", Number: 7, Status: store.JobStatusDone, DraftID: d.ID,
-		JobPublication: store.JobPublication{PublishStatus: store.JobPublishFailed, PublishError: "GitHub unavailable"},
-	}
+	attempt := testAttempt("1", "o/r", 7, state.OutcomeSucceeded)
+	attempt.DraftID = d.ID
+	attempt.Publish = &state.Publication{Status: "failed", Error: "GitHub unavailable"}
+	view := testPRView("o/r", 7)
+	view.Last = &attempt
 	f := &fakeClient{
-		status: api.Status{Language: "en"},
-		jobs:   []store.Job{job},
-		drafts: []store.Draft{d},
-		pulls:  []store.Pull{{Repo: "o/r", Number: 7, Tracked: true, State: "open", Eligible: true}},
+		status:   api.Status{Language: "en"},
+		attempts: []engine.AttemptView{attempt},
+		prs:      []engine.PRView{view},
+		drafts:   []store.Draft{d},
 	}
 	m := NewModel(f)
 	ctx := context.Background()
 	if _, err := m.Refresh(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if m.TrayState() != StateError || !matchesQueueFilter(legacyQueueEntry(job), 3, resolvedDrafts(testSummaries(f.drafts))) {
+	if m.TrayState() != StateError || !matchesQueueFilter(queueEntry{attempt: &attempt}, 3, resolvedDrafts(testSummaries(f.drafts))) {
 		t.Fatal("expected an active publication failure before posting")
 	}
 	if err := m.PreparePublish(ctx, d.ID); err != nil {
@@ -1078,12 +949,12 @@ func TestPostedDraftClearsActiveAutoPostFailure(t *testing.T) {
 	if _, err := m.Refresh(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if m.TrayState() != StateIdle || !strings.Contains(m.Tooltip(), "0 errors") || matchesQueueFilter(legacyQueueEntry(job), 3, resolvedDrafts(testSummaries(f.drafts))) {
+	if m.TrayState() != StateIdle || !strings.Contains(m.Tooltip(), "0 errors") || matchesQueueFilter(queueEntry{attempt: &attempt}, 3, resolvedDrafts(testSummaries(f.drafts))) {
 		t.Fatalf("publication failure still active: state=%v tooltip=%q", m.TrayState(), m.Tooltip())
 	}
 	groups := m.Groups()
 	item := groups[0].Items[0]
-	if item.Badge == BadgeError || matchesTab(item, 3) || len(item.Attempts) != 1 || item.Attempts[0].Publish.Error != job.PublishError {
+	if item.Badge == BadgeError || matchesTab(item, 3) || len(item.Attempts) != 1 || item.Attempts[0].Publish.Error != attempt.Publish.Error {
 		t.Fatalf("expected a historical publication failure only: %+v", item)
 	}
 }
@@ -1141,29 +1012,30 @@ func TestPostedDraftWithPendingIntentKeepsAutoPostFailureVisible(t *testing.T) {
 	d := draft("d1")
 	d.Status = store.DraftPosted
 	d.PublishIntent = &store.PublishIntent{ID: "original"}
-	job := store.Job{
-		ID: 1, Repo: "o/r", Number: 7, Status: store.JobStatusDone, DraftID: d.ID,
-		JobPublication: store.JobPublication{PublishStatus: store.JobPublishFailed, PublishError: "comment readback failed"},
-	}
+	attempt := testAttempt("1", "o/r", 7, state.OutcomeSucceeded)
+	attempt.DraftID = d.ID
+	attempt.Publish = &state.Publication{Status: "failed", Error: "comment readback failed"}
+	view := testPRView("o/r", 7)
+	view.Last = &attempt
 	f := &fakeClient{
 		status: api.Status{Language: "en"},
-		pulls:  []store.Pull{{Repo: "o/r", Number: 7, Tracked: true, State: "open", Eligible: true}},
+		prs:    []engine.PRView{view},
 	}
 	m := NewModel(f)
 	ctx := context.Background()
 	if _, err := m.Refresh(ctx); err != nil {
 		t.Fatal(err)
 	}
-	f.jobs = []store.Job{job}
+	f.attempts = []engine.AttemptView{attempt}
 	f.drafts = []store.Draft{d}
 	events, err := m.Refresh(ctx)
 	if err != nil || len(events) == 0 {
 		t.Fatalf("events=%#v err=%v", events, err)
 	}
-	if event, ok := events[0].(EventReviewError); !ok || event.AttemptID != fmt.Sprint(job.ID) || event.Error != job.PublishError || !event.Publish {
+	if event, ok := events[0].(EventReviewError); !ok || event.AttemptID != attempt.ID || event.Error != attempt.Publish.Error || !event.Publish {
 		t.Fatalf("missing publish failure event: %#v", events)
 	}
-	if m.TrayState() != StateError || !matchesQueueFilter(legacyQueueEntry(job), 3, resolvedDrafts(testSummaries(f.drafts))) || m.Groups()[0].Items[0].Badge != BadgeError {
+	if m.TrayState() != StateError || !matchesQueueFilter(queueEntry{attempt: &attempt}, 3, resolvedDrafts(testSummaries(f.drafts))) || m.Groups()[0].Items[0].Badge != BadgeError {
 		t.Fatal("pending reconciliation hid the auto-post failure")
 	}
 }
@@ -1171,14 +1043,15 @@ func TestPostedDraftWithPendingIntentKeepsAutoPostFailureVisible(t *testing.T) {
 func TestRefreshPostedDraftEvent(t *testing.T) {
 	posted := draft("d1")
 	posted.Status = store.DraftPosted
-	f := &fakeClient{status: api.Status{Language: "zh"}, jobs: []store.Job{{ID: 1, Repo: "o/r", Number: 7, Status: store.JobStatusRunning}}}
+	f := &fakeClient{status: api.Status{Language: "zh"}, attempts: []engine.AttemptView{testRunningAttempt("1", "o/r", 7)}}
 	m := NewModel(f)
 	if _, err := m.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	f.jobs[0].Status = store.JobStatusDone
-	f.jobs[0].DraftID = "d1"
-	f.jobs[0].PublishStatus = store.JobPublishPosted
+	f.attempts[0].Outcome = state.OutcomeSucceeded
+	f.attempts[0].FinishedAt = time.Now()
+	f.attempts[0].DraftID = "d1"
+	f.attempts[0].Publish = &state.Publication{Status: "posted"}
 	f.drafts = []store.Draft{posted}
 	events, err := m.Refresh(context.Background())
 	if err != nil || len(events) != 1 {
@@ -1305,7 +1178,7 @@ func TestTrayOffersPendingReconciliationBeforeNewDraft(t *testing.T) {
 	f := &fakeClient{status: api.Status{Language: "en"}}
 	m := NewModel(f)
 	ctx := context.Background()
-	f.jobs = []store.Job{{ID: 1, Repo: "o/r", Number: 7, Status: store.JobStatusRunning}}
+	f.attempts = []engine.AttemptView{testRunningAttempt("1", "o/r", 7)}
 	if _, err := m.Refresh(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -1315,8 +1188,9 @@ func TestTrayOffersPendingReconciliationBeforeNewDraft(t *testing.T) {
 	newer := draft("newer")
 	newer.CreatedAt = pending.CreatedAt.Add(time.Minute)
 	f.drafts = []store.Draft{newer, pending}
-	f.jobs[0].Status = store.JobStatusDone
-	f.jobs[0].DraftID = pending.ID
+	f.attempts[0].Outcome = state.OutcomeSucceeded
+	f.attempts[0].FinishedAt = time.Now()
+	f.attempts[0].DraftID = pending.ID
 	events, err := m.Refresh(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -1408,9 +1282,11 @@ func TestTrayOldHeadIntentDoesNotBlockCurrentHeadReview(t *testing.T) {
 	pending.Status = store.DraftPosted
 	pending.HeadSHA = "old-head"
 	pending.PublishIntent = &store.PublishIntent{ID: "intent"}
+	view := testPRView("o/r", pending.Number)
+	view.Head = "new-head"
 	f := &fakeClient{
 		drafts: []store.Draft{pending},
-		pulls:  []store.Pull{{Repo: "o/r", Number: pending.Number, State: "open", Tracked: true, HeadSHA: "new-head"}},
+		prs:    []engine.PRView{view},
 	}
 	m := NewModel(f)
 	if _, err := m.Refresh(context.Background()); err != nil {
@@ -2243,7 +2119,9 @@ func TestConfigLoadFailureStaleSnapshotAndRecovery(t *testing.T) {
 func TestViewRenderStates(t *testing.T) {
 	d := draft("d1")
 	d.Rechecks = []finding.Recheck{{ID: "b", Status: finding.RecheckResolved, Title: "bug", Note: "fixed"}}
-	f := &fakeClient{status: api.Status{Language: "zh", Version: "v"}, drafts: []store.Draft{d}, pulls: []store.Pull{{Repo: "o/r", Number: 7, Title: "t", Tracked: true, State: "open", Eligible: true}}}
+	view := testPRView("o/r", 7)
+	view.Title = "t"
+	f := &fakeClient{status: api.Status{Language: "zh", Version: "v"}, drafts: []store.Draft{d}, prs: []engine.PRView{view}}
 	m := NewModel(f)
 	_ = ui.Render(m.View, 900, 600, 1)
 	if _, err := m.Refresh(context.Background()); err != nil {
@@ -2292,7 +2170,7 @@ func TestDaemonHealthTicker(t *testing.T) {
 		})
 	}
 	status := api.Status{Language: "en", Paused: true, Health: &api.DaemonHealth{Readiness: api.DaemonReady, DiscoveryPaused: true}}
-	f := &fakeClient{status: status, jobs: []store.Job{{ID: 1, Status: store.JobStatusRunning}}}
+	f := &fakeClient{status: status, attempts: []engine.AttemptView{testRunningAttempt("1", "o/r", 7)}}
 	m := NewModel(f)
 	m.SetWindowVisible(true)
 	if _, err := m.Refresh(context.Background()); err != nil {
@@ -2341,7 +2219,7 @@ func TestClosedTrayDaemonHealth(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := &fakeClient{status: api.Status{Language: "en", Health: tc.health}, jobs: []store.Job{{ID: 1, Status: store.JobStatusRunning}}}
+			f := &fakeClient{status: api.Status{Language: "en", Health: tc.health}, attempts: []engine.AttemptView{testRunningAttempt("1", "o/r", 7)}}
 			m := NewModel(f)
 			m.SetWindowVisible(false)
 			if _, err := m.Refresh(context.Background()); err != nil {
@@ -2365,7 +2243,7 @@ func TestDaemonTooltipFitsCriticalLinesWithinWindowsLimit(t *testing.T) {
 		Readiness: api.DaemonRecoveryFailed, DiscoveryPaused: true, LastSuccessfulPollAt: &now,
 		PollSummary: &api.PollSummary{SkippedRepos: 3, RateLimited: true, RateLimitResetAt: &reset},
 	}
-	f := &fakeClient{status: api.Status{Language: "en", Health: health}, jobs: []store.Job{{ID: 1, Status: store.JobStatusRunning}}}
+	f := &fakeClient{status: api.Status{Language: "en", Health: health}, attempts: []engine.AttemptView{testRunningAttempt("1", "o/r", 7)}}
 	m := NewModel(f)
 	if _, err := m.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
@@ -2431,23 +2309,35 @@ func TestViewFourStagePagesSubpagesAndThemes(t *testing.T) {
 	baseCfg.Providers = []store.ProviderConfig{{Name: "magpie", Protocol: "openai-responses", BaseURL: "http://127.0.0.1:3425/v1"}}
 	baseCfg.People = []store.PersonConfig{{Login: "alice", Model: "claude-sonnet-4"}}
 
+	running10 := testRunningAttempt("10", "o/r", 7)
+	running10.Stage = "survey"
+	running10.StartedAt = now
+	failed11 := testAttempt("11", "o/r", 8, state.OutcomeFailed)
+	failed11.Error = "rate limit exceeded"
+	failed11.StartedAt = now
+	done12 := testAttempt("12", "o/r", 7, state.OutcomeSucceeded)
+	done12.Publish = &state.Publication{Status: "failed", Error: "GitHub returned 500", Warnings: []string{"Retry with: margo post d1"}}
+	view7 := testPRView("o/r", 7)
+	view7.Title = "Refactor tray UI"
+	view7.Author = "alice"
+	view7.HTMLURL = "https://github.com/o/r/pull/7"
+	view7.Running = &running10
+	view7.Last = &done12
+	view8 := testPRView("o/r", 8)
+	view8.Title = "Fix retry loop"
+	view8.Author = "bob"
+	view8.Last = &failed11
+	viewManual := testPRView("m/m", 2)
+	viewManual.Title = "Manual PR"
+	viewManual.Author = "carol"
+	viewManual.Eligible = false
 	f := &fakeClient{
-		status: st,
-		cfg:    baseCfg,
-		hasCfg: true,
-		jobs: []store.Job{
-			{ID: 10, Repo: "o/r", Number: 7, Kind: "review", Status: store.JobStatusRunning, Stage: "survey", StartedAt: &now},
-			{ID: 11, Repo: "o/r", Number: 8, Kind: "review", Status: store.JobStatusError, Error: "rate limit exceeded", StartedAt: &now},
-			{ID: 12, Repo: "o/r", Number: 7, Kind: store.JobKindWatch, Status: store.JobStatusDone, JobPublication: store.JobPublication{
-				PublishStatus: store.JobPublishFailed, PublishError: "GitHub returned 500", PublishWarnings: []string{"Retry with: margo post d1"},
-			}},
-		},
-		pulls: []store.Pull{
-			{Repo: "o/r", Number: 7, Title: "Refactor tray UI", Author: "alice", HTMLURL: "https://github.com/o/r/pull/7", Tracked: true, State: "open", Eligible: true},
-			{Repo: "o/r", Number: 8, Title: "Fix retry loop", Author: "bob", Tracked: true, State: "open", Eligible: true},
-			{Repo: "m/m", Number: 2, Title: "Manual PR", Author: "carol", Tracked: true, State: "open", Eligible: false},
-		},
-		drafts: []store.Draft{d},
+		status:   st,
+		cfg:      baseCfg,
+		hasCfg:   true,
+		attempts: []engine.AttemptView{done12, failed11, running10},
+		prs:      []engine.PRView{view7, view8, viewManual},
+		drafts:   []store.Draft{d},
 		metrics: api.Metrics{
 			TotalJobs:      5,
 			DoneJobs:       4,
@@ -2458,7 +2348,7 @@ func TestViewFourStagePagesSubpagesAndThemes(t *testing.T) {
 			AvgTokSec:      64.2,
 			ByModel:        []api.ModelMetrics{{Model: "auto/grok-4.7", Runs: 4, Usage: llm.Usage{CacheRead: 4800, Output: 600}, CacheHitRate: 0.8}},
 			ByRepo:         []api.RepoMetrics{{Repo: "o/r", Runs: 4, Usage: llm.Usage{CacheRead: 4800, Output: 600}, AvgDuration: 38.5}},
-			Recent:         []api.RunMetric{{AttemptID: "a9", Repo: "o/r", Number: 7, Model: "auto/grok-4.7", Status: store.JobStatusDone, DurationSec: 38.5, Usage: llm.Usage{CacheRead: 4800, Output: 600}}},
+			Recent:         []api.RunMetric{{AttemptID: "a9", Repo: "o/r", Number: 7, Model: "auto/grok-4.7", Status: "done", DurationSec: 38.5, Usage: llm.Usage{CacheRead: 4800, Output: 600}}},
 		},
 	}
 	m := NewModel(f)
@@ -3185,11 +3075,12 @@ func TestNormalizePRRefRejectsSignedAndZeroNumbers(t *testing.T) {
 }
 
 func TestGroupsMarksReviewedCurrentHead(t *testing.T) {
+	view7 := testPRView("o/r", 7)
+	view7.Head = "abc"
+	view8 := testPRView("o/r", 8)
+	view8.Head = "def"
 	fc := &fakeClient{
-		pulls: []store.Pull{
-			{Repo: "o/r", Number: 7, HeadSHA: "abc", Tracked: true, Eligible: true, State: "open"},
-			{Repo: "o/r", Number: 8, HeadSHA: "def", Tracked: true, Eligible: true, State: "open"},
-		},
+		prs: []engine.PRView{view7, view8},
 		drafts: []store.Draft{
 			{ID: "d7", Owner: "o", Repo: "r", Number: 7, HeadSHA: "abc", Status: store.DraftPosted},
 		},

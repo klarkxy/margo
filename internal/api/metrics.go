@@ -12,18 +12,18 @@ import (
 )
 
 type RunMetric struct {
-	AttemptID    string         `json:"attempt_id"`
-	Repo         string         `json:"repo"`
-	Number       int            `json:"number"`
-	Model        string         `json:"model,omitempty"`
-	Status       string         `json:"status"`
-	DurationSec  float64        `json:"duration_sec"`
-	Usage        llm.Usage      `json:"usage"`
-	HasUsage     bool           `json:"has_usage"`
-	CacheHitRate float64        `json:"cache_hit_rate"`
-	OutputTokSec float64        `json:"output_tok_sec"`
-	CreatedAt    time.Time      `json:"created_at"`
-	Perf         *store.JobPerf `json:"perf,omitempty"`
+	AttemptID    string      `json:"attempt_id"`
+	Repo         string      `json:"repo"`
+	Number       int         `json:"number"`
+	Model        string      `json:"model,omitempty"`
+	Status       string      `json:"status"`
+	DurationSec  float64     `json:"duration_sec"`
+	Usage        llm.Usage   `json:"usage"`
+	HasUsage     bool        `json:"has_usage"`
+	CacheHitRate float64     `json:"cache_hit_rate"`
+	OutputTokSec float64     `json:"output_tok_sec"`
+	CreatedAt    time.Time   `json:"created_at"`
+	Perf         *state.Perf `json:"perf,omitempty"`
 }
 
 type ModelMetrics struct {
@@ -71,7 +71,13 @@ type Metrics struct {
 }
 
 // PerfTotals aggregates the local-resource footprint across all attempts.
-type PerfTotals = store.MetricsPerfTotals
+type PerfTotals struct {
+	Jobs          int     `json:"jobs"`
+	Subprocs      int64   `json:"subprocs"`
+	SubprocCPUSec float64 `json:"subproc_cpu_sec"`
+	ToolSec       float64 `json:"tool_sec"`
+	SysCPUPeak    float64 `json:"sys_cpu_peak"`
+}
 
 // outcomeClass maps an attempt outcome onto the legacy job-status classes.
 func outcomeClass(outcome string) string {
@@ -265,17 +271,8 @@ func buildMetrics(attempts []engine.AttemptView, snap *engine.Snapshot, doctor [
 					rm.Number = key.Number
 				}
 				if a.Perf != nil {
-					rm.Perf = &store.JobPerf{
-						Subprocs:     a.Perf.Subprocs,
-						SubprocCPUMs: a.Perf.SubprocCPUMs,
-						PeakSubprocs: a.Perf.PeakSubprocs,
-						ToolCalls:    a.Perf.ToolCalls,
-						ToolMs:       a.Perf.ToolMs,
-						Samples:      a.Perf.Samples,
-						SysCPUSum:    a.Perf.SysCPUSum,
-						SysCPUPeak:   a.Perf.SysCPUPeak,
-						MargoCPUPeak: a.Perf.MargoCPUPeak,
-					}
+					perf := *a.Perf
+					rm.Perf = &perf
 				}
 				recent = append(recent, rm)
 			}

@@ -73,7 +73,7 @@ func TestNotificationDeepLinksToExactObject(t *testing.T) {
 				fakeClient: &fakeClient{
 					drafts:   []store.Draft{draft("newer")},
 					attempts: []engine.AttemptView{testAttempt("a2", "o/r", 7, state.OutcomeSucceeded), testAttempt("a1", "o/r", 7, state.OutcomeFailed)},
-					pulls:    []store.Pull{{Repo: "o/r", Number: 8, Tracked: true, State: "open", Title: "other PR"}},
+					prs:      []engine.PRView{{Key: state.NewPRKey("o", "r", 8), Tracked: true, State: "open", Title: "other PR"}},
 				},
 				draft:   older,
 				attempt: testAttempt("a1", "o/r", 7, state.OutcomeFailed),
@@ -117,7 +117,7 @@ func TestNotificationFallbackKeepsExactPR(t *testing.T) {
 		{http.StatusServiceUnavailable, "notificationLoadFailed"},
 	} {
 		f := &notificationClient{
-			fakeClient: &fakeClient{pulls: []store.Pull{{Repo: "o/r", Number: 8, Tracked: true, State: "open"}}},
+			fakeClient: &fakeClient{prs: []engine.PRView{{Key: state.NewPRKey("o", "r", 8), Tracked: true, State: "open"}}},
 			err:        &api.Error{Status: tc.status},
 		}
 		m := NewModel(f)

@@ -305,16 +305,30 @@ func testPreviewDraftIncludesFullReasonBody(t *testing.T, lf ledgerFactory) {
 	}
 }
 
-// sqlite-only: the failure injection relies on Close making later reads fail.
-func TestPreviewDraftFailsWhenPriorFindingsCannotBeRead(t *testing.T) {
-	db := openSQLiteLedger(t)
-	draft := savePostTestDraft(t, db, nil)
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
+type failingFindingsLedger struct {
+	testLedger
+	err   error
+	calls int
+}
+
+func (l *failingFindingsLedger) PRFindings(repo string, number int) ([]store.PRFinding, error) {
+	l.calls++
+	if l.err != nil {
+		return nil, l.err
 	}
+	return l.testLedger.PRFindings(repo, number)
+}
+
+func TestPreviewDraftFailsWhenPriorFindingsCannotBeRead(t *testing.T) {
+	base := openBookLedger(t)
+	db := &failingFindingsLedger{testLedger: base, err: errors.New("injected finding read failure")}
+	draft := savePostTestDraft(t, db, nil)
 	preview, err := PreviewDraft(db, draft, nil)
 	if preview != "" || err == nil || !strings.Contains(err.Error(), "could not read prior findings") {
 		t.Fatalf("got preview %q, error %v", preview, err)
+	}
+	if db.calls != 1 {
+		t.Fatalf("finding reads=%d", db.calls)
 	}
 	draft.Posted = &store.PostRecord{Verdict: sink.VerdictApproved}
 	preview, err = PreviewDraft(db, draft, nil)
@@ -342,13 +356,7 @@ func testReviewPRForwardsWorkerPoolBody(t *testing.T, lf ledgerFactory) {
 		fmt.Fprintf(w, `{"number":7,"title":"title","body":"body","state":"open","draft":false,"html_url":"https://example.test/o/r/pull/7","user":{"login":"alice"},"head":{"sha":%q},"base":{"sha":%q,"ref":"main"}}`, headSHA, baseSHA)
 	}))
 	defer ts.Close()
-	cleanup := store.SetCacheDirForTest(t.TempDir())
-	defer cleanup()
-	db, err := store.Open()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
+	db := lf.open(t)
 
 	pool := review.NewWorkerPool(5)
 	var gotPool *review.WorkerPool

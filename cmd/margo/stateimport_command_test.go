@@ -12,20 +12,15 @@ import (
 	"time"
 
 	"github.com/klarkxy/margo/internal/finding"
+	"github.com/klarkxy/margo/internal/state/legacy/legacytest"
 	"github.com/klarkxy/margo/internal/store"
 )
 
 func stateImportFixtureDB(t *testing.T, stateDir string) string {
 	t.Helper()
 	t.Cleanup(store.SetStateDirForTest(stateDir))
-	db, err := store.Open()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
-	}
 	dbPath := filepath.Join(stateDir, "margo.db")
+	legacytest.CreateFixtureDB(t, dbPath)
 	query := url.Values{}
 	query.Add("_pragma", "busy_timeout(5000)")
 	slash := filepath.ToSlash(dbPath)
@@ -48,7 +43,7 @@ func stateImportFixtureDB(t *testing.T, stateDir string) string {
 		t.Fatal(err)
 	}
 	if _, err := raw.Exec(`INSERT INTO jobs(id, kind, repo, number, head_sha, status, created_at, started_at, finished_at) VALUES (1, ?, 'o/r', 1, 'aaaaaaa1', ?, ?, ?, ?)`,
-		store.JobKindWatch, store.JobStatusDone, base.UnixMilli(), base.Add(time.Minute).UnixMilli(), base.Add(2*time.Minute).UnixMilli()); err != nil {
+		"watch", "done", base.UnixMilli(), base.Add(time.Minute).UnixMilli(), base.Add(2*time.Minute).UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
 	if err := raw.Close(); err != nil {

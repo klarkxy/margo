@@ -28,8 +28,8 @@ type Tracker interface {
 	Head(sha string)
 }
 
-// Ledger is the draft and finding persistence runner depends on. *store.DB is
-// the SQLite implementation; state.Book is the file-backed one.
+// Ledger is the draft and finding persistence runner depends on. state.Book
+// is the file-backed implementation.
 type Ledger interface {
 	PRFindings(repo string, number int) ([]store.PRFinding, error)
 	LatestPostedDraft(owner, repo string, number int) (store.Draft, bool, error)

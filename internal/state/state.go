@@ -101,7 +101,7 @@ type PRDoc struct {
 	Findings []FindingEntry `json:"findings"` // sorted by Finding.ID
 }
 
-// Usage mirrors store.JobUsage; the disk format is independent of store.
+// Usage is the durable token/accounting footprint of one attempt.
 type Usage struct {
 	UncachedInput int `json:"uncached_input"`
 	CacheRead     int `json:"cache_read"`
@@ -110,7 +110,7 @@ type Usage struct {
 	Reasoning     int `json:"reasoning"`
 }
 
-// Perf mirrors store.JobPerf; the disk format is independent of store.
+// Perf is the durable local-resource footprint of one attempt.
 type Perf struct {
 	Subprocs     int64   `json:"subprocs"`
 	SubprocCPUMs int64   `json:"subproc_cpu_ms"`

@@ -106,7 +106,7 @@ func exitCode(err error) int {
 	if errors.Is(err, runner.ErrUsage) || errors.Is(err, store.ErrInvalidDraftID) {
 		return 2
 	}
-	if errors.Is(err, runner.ErrRefused) || errors.Is(err, store.ErrJobNotRetryable) || errors.Is(err, store.ErrJobNotDiscardable) || errors.Is(err, store.ErrDraftPosted) || errors.Is(err, store.ErrDraftBusy) || errors.Is(err, store.ErrDraftNotOpen) || errors.Is(err, store.ErrPublishPending) {
+	if errors.Is(err, runner.ErrRefused) || errors.Is(err, store.ErrDraftPosted) || errors.Is(err, store.ErrDraftBusy) || errors.Is(err, store.ErrDraftNotOpen) || errors.Is(err, store.ErrPublishPending) {
 		return 3
 	}
 	return 1

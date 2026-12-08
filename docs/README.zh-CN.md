@@ -13,8 +13,8 @@ Margo 是一个本地优先的 git diff 与 GitHub PR 代码审查 agent。它�
 ## 核心特性
 
 - **本地 diff 审查**：审查未提交改动或任意提交区间（`--base` / `--head`）。
-- **GitHub PR 草稿与增量复审**：在临时 worktree 中审查 PR、将草稿存入 SQLite、预览确认后再发布，并在后续提交上自动执行增量复审。
-- **后台服务与桌面托盘**：使用 `margo serve` 轮询仓库与处理队列，或通过可选原生托盘应用 `margo-tray` 管理草稿与任务。
+- **GitHub PR 草稿与增量复审**：在临时 worktree 中审查 PR、将草稿存入本地文件状态存储、预览确认后再发布，并在后续提交上自动执行增量复审。
+- **后台服务与桌面托盘**：使用 `margo serve` 轮询仓库并执行审查尝试，或通过可选原生托盘应用 `margo-tray` 管理草稿与尝试。
 - **多协议流式模型支持**：支持 `openai-chat`、`openai-responses`、`anthropic`，非回环端点默认强制 HTTPS（显式配置或授权后支持本地 `magpie` 网关）。
 
 ## 安装
@@ -138,12 +138,12 @@ go install github.com/klarkxy/margo/cmd/margo-tray@e08ea908680dafe6fe9f9d5d22366
 ### 升级与回退
 
 1. 退出托盘并停止后台服务（前台运行的 `margo serve` 可按 Ctrl+C 停止，否则停止后台的 `margo serve` 或 `margo-tray serve` 进程）。仅退出托盘不会停止独立运行的后台服务。备份前也应结束其他 Margo 命令。
-2. 停止后备份 Margo 缓存下的整个 `state` 目录，包括 `margo.db` 和存在的 `margo.db-wal` / `margo.db-shm` 文件。缓存位于 `os.UserCacheDir()/margo`（Linux 通常为 `~/.cache/margo`）。
-3. 将 CLI 和已安装的托盘一同更新至同一发布版本或提交。用新版 `margo serve` 重启服务，或启动新版托盘。运行 `margo serve status` 或打开托盘设置页的「界面、语言与存储」，确认**正在运行的服务**的构建版本和数据库架构；服务在线不代表它已经更新。
+2. 停止后备份 Margo 的整个状态目录。状态目录在 Windows 上为 `%LOCALAPPDATA%\margo\state`，在 macOS 上为 `~/Library/Application Support/margo/state`，在其他平台为 `$XDG_DATA_HOME/margo/state`（或 `~/.local/share/margo/state`）。
+3. 将 CLI 和已安装的托盘一同更新至同一发布版本或提交。用新版 `margo serve` 重启服务，或启动新版托盘。运行 `margo serve status` 或打开托盘设置页的「界面、语言与存储」，确认**正在运行的服务**的构建版本；服务在线不代表它已经更新。
 
-持久状态现在存放在独立于缓存的持久状态目录中：Windows 上仍在缓存路径 `%LOCALAPPDATA%\margo\state`，macOS 上移到 `~/Library/Application Support/margo/state`，其他平台移到 `$XDG_DATA_HOME/margo/state`（或 `~/.local/share/margo/state`）。升级后首次运行时，只要旧位置没有服务正在运行，margo 会把 `margo.db`（连同 WAL/SHM 配套文件）、`doctor.json` 与 `serve.log` 从旧的缓存 `state` 目录移动到新位置，并在旧目录留下 `MOVED.txt` 标记；日志、工作树与克隆的仓库仍留在缓存目录中。如需回退：停止 margo，把数据库文件组复制回旧的缓存 `state` 目录，并删除 `MOVED.txt`。
+持久状态存放在独立于缓存的状态目录中，并采用文件格式：`format.json` 记录格式版本，`prs/` 存放每个 PR 的草稿与问题文档，`attempts/` 存放按月分片的审查尝试事件日志，`settings.json` 存放服务设置，`watch-cache.json` 存放监听发现状态。日志、工作树与克隆的仓库仍留在缓存目录中。`margo serve status` 查询正在运行的服务，不会打开状态存储。
 
-新版第一次打开数据库时就可能迁移架构，`margo drafts` 或 `margo jobs` 等命令也会打开数据库。`margo serve status` 查询正在运行的服务，不会打开数据库。若数据库架构已经超出旧版支持范围，请再次停止 Margo，一并恢复升级前的数据库及其配套文件，再运行旧版程序。不要在恢复后的数据库旁保留新版的 WAL 或 SHM 文件。恢复备份会丢弃备份后写入数据库的变更。
+首次启动时如果发现旧的 `margo.db`，Margo 会自动将其一次性导入文件状态存储，并把数据库文件组改名为 `margo.db.migrated*`（包括可能存在的 WAL/SHM 配套文件）。如需回退，请停止 Margo，并先完整恢复升级前备份的状态目录再运行旧版程序；仅使用改名后的旧数据库无法包含导入之后产生的新变更。
 
 ## 快速开始
 
@@ -174,7 +174,7 @@ margo doctor [model]
 margo pr owner/repo#123
 margo pr owner/repo#123 --full
 
-# 查看草稿与任务
+# 查看草稿与审查尝试
 margo drafts
 margo drafts <draft-id>
 margo jobs
@@ -189,18 +189,18 @@ margo post <draft-id> --yes --json
 # 启动后台服务或将 PR 审查入队
 margo serve
 margo pr owner/repo#123 --queue
-margo jobs wait <job-id> --timeout 10m
+margo jobs wait <attempt-id> --timeout 10m
 ```
 
 预览 JSON 包含 `owner`、`repo`、`number`、`head_sha`、`body` 和 `comments`。预览已发布的草稿时，使用发布时记录的剔除项。预览不会检查 PR 的当前头提交；发布时仍会检查，并需要确认或传入 `--yes`。
 
-`jobs wait` 会在任务完成并生成草稿后显示草稿 ID 和查看命令。轮询默认最多等待 45 分钟；超时（退出码 `4`）或按 Ctrl-C（退出码 `3`）只会停止等待，不会取消任务。`--json` 输出任务数据，并在有草稿时包含 `draft_id` 和 `next_step`。`jobs retry` 和 `jobs discard` 也支持 `--json`，成功时返回 `id` 和 `status`。成功解析 `--json` 后，任务命令会向标准输出写入 JSON 格式的错误；参数语法错误提示和帮助仍写入标准错误。
+`margo jobs` 现在列出的是审查尝试，而不是可修改的任务队列。`jobs wait` 会在尝试完成并生成草稿后显示草稿 ID 和查看命令。轮询默认最多等待 45 分钟；超时（退出码 `4`）或按 Ctrl-C（退出码 `3`）只会停止等待，不会取消尝试。`--json` 输出尝试数据，并在有草稿时包含 `draft_id` 和 `next_step`。`jobs retry` 支持 `--json`；`jobs discard` 已移除，因为尝试是不可变历史——改用 `margo discard <draft-id>` 丢弃不需要的审查草稿。成功解析 `--json` 后，任务命令会向标准输出写入 JSON 格式的错误；参数语法错误提示和帮助仍写入标准错误。
 
-托盘的 **暂停轮询** 只会停止自动发现新的 PR 审查任务。服务仍会运行、处理已有队列（包括已入队的自动发现任务），并继续接收手动入队的任务。
+托盘的 **暂停轮询** 只会停止自动发现新的 PR 审查工作。服务仍会运行、继续已请求或正在运行的审查尝试，并继续接收手动审查请求。需要服务的命令（如 `margo pr`、`margo jobs`、`margo drafts` 与 `margo post`）会在服务未运行时自动启动它；`margo review` 仍是本地一次性命令。
 
 任一先前已发布的 `critical`/`high` 发现仍处于 `open`（或 `unclear`）状态时，即使 PR 的头提交未变，也不会判定为通过：`open` 对应 `changes-requested`；若没有其他要求修改的发现，`unclear` 对应 `needs-decision`。
 
-退出码：`0` 成功，`1` 运行失败（含启动时 `config.json` 无法读取、解析失败或配置无效），`2` 参数错误或配置校验失败（如缺少模型或时长非法），`3` 被拒绝或已取消，`4` 等待任务超时。
+退出码：`0` 成功，`1` 运行失败（含启动时 `config.json` 无法读取、解析失败或配置无效），`2` 参数错误或配置校验失败（如缺少模型或时长非法），`3` 被拒绝或已取消，`4` 等待审查尝试超时。
 
 如果 `margo drafts` 显示 **reconciliation pending**（发布结果待核对），请运行 `margo post <draft-id> --reconcile`，查找原来的 GitHub 审查并修复本地回执及发现记录。此命令不会发布新审查。若 GitHub 曾返回 422，核对可以删除匹配的待提交审查，并清除被拒绝的发布意图，但不会重新发布。只有核对成功并明确提示已清除发布意图、未发送审查时，才运行 `margo post <draft-id>`，使用已保存的排除项预览并确认重新发布。清理后如需非交互发布，必须同时指定 `--yes` 和明确的 `--drop` 列表（用 `--drop=` 保留所有发现）。若发布进程中断，可能需要等五分钟的发布租约过期后再核对。 如果找不到匹配的已提交审查且仍提示待核对，发布意图会保留；再次运行 `margo post` 也不会发送新审查。
 
@@ -231,15 +231,15 @@ margo jobs wait <job-id> --timeout 10m
 }
 ```
 
-- **优先级**：`model` 依次取 `--model` > `repos[]` > `people[]`（仅 `margo pr`）> 顶层；`effort` 依次取 `--effort` > `repos[]` > `people[]`（仅 `margo pr`）> `models[<id>]` > 顶层；`idle_timeout` 依次取 `models[<id>]` > 顶层 > 默认 `2m`；`timeout` 依次取 `--timeout` > 顶层（留空表示无上限）。`timeout` 限制的是审查的有效工作时间：等待 worker 槽位的时间不计入；`watch.job_timeout` 则限制单个任务的总墙钟时间。
-- **审查强度**：`intensity` 可选 `light`（轻，默认）、`medium`（中）、`heavy`（重）。当 diff 过大无法整体探索、退回按文件分组审查时，轻最多 6 个审查分组，中最多 12 个，重不设上限。超出上限时先合并分组，仍放不下的文件会标为未审查并阻止批准。可用 `margo review` / `margo pr` 的 `--intensity`、`POST /api/jobs` 的 `"intensity"` 字段，或托盘的入队与重审选项对单个 PR 覆盖。
-- **资源占用**：`concurrency`（所有任务共享的并发 agent worker 数，也是 `watch.max_jobs` 的默认值）默认 2，`watch.debounce` 默认 `5m`；`process_priority` 为 `low`（默认值，Windows 下为 `BELOW_NORMAL_PRIORITY_CLASS`，其他平台为尽力而为的 nice 10）或 `normal`，git 子进程以 `-c grep.threads=4 -c pack.threads=2` 限制线程数。子进程会继承降低后的优先级。
-- **观察本机资源占用**：托盘遥测页提供本机资源面板（最近一小时的系统与 margo CPU、内存、子进程、worker 槽位、进程优先级）；`margo jobs <id>` 打印单任务的子进程与工具 CPU 时间及任务期间的系统 CPU，`margo serve status` 打印一行负载信息，`GET /api/perf` 返回原始快照。
+- **优先级**：`model` 依次取 `--model` > `repos[]` > `people[]`（仅 `margo pr`）> 顶层；`effort` 依次取 `--effort` > `repos[]` > `people[]`（仅 `margo pr`）> `models[<id>]` > 顶层；`idle_timeout` 依次取 `models[<id>]` > 顶层 > 默认 `2m`；`timeout` 依次取 `--timeout` > 顶层（留空表示无上限）。`timeout` 限制的是审查的有效工作时间：等待 worker 槽位的时间不计入；`watch.job_timeout` 则限制单个服务执行尝试的总墙钟时间。
+- **审查强度**：`intensity` 可选 `light`（轻，默认）、`medium`（中）、`heavy`（重）。当 diff 过大无法整体探索、退回按文件分组审查时，轻最多 6 个审查分组，中最多 12 个，重不设上限。超出上限时先合并分组，仍放不下的文件会标为未审查并阻止批准。可用 `margo review` / `margo pr` 的 `--intensity`、`POST /api/reviews` 的 `"intensity"` 字段，或托盘的入队与重审选项对单个 PR 覆盖。
+- **资源占用**：`concurrency`（所有审查尝试共享的并发 agent worker 数）默认 2，旧设置 `watch.max_jobs` 已废弃并由它取代，`watch.debounce` 默认 `5m`；`process_priority` 为 `low`（默认值，Windows 下为 `BELOW_NORMAL_PRIORITY_CLASS`，其他平台为尽力而为的 nice 10）或 `normal`，git 子进程以 `-c grep.threads=4 -c pack.threads=2` 限制线程数。子进程会继承降低后的优先级。
+- **观察本机资源占用**：托盘遥测页提供本机资源面板（最近一小时的系统与 margo CPU、内存、子进程、worker 槽位、进程优先级）；`margo jobs <attempt-id>` 打印单次尝试的子进程与工具 CPU 时间及尝试期间的系统 CPU，`margo serve status` 打印一行负载信息，`GET /api/perf` 返回原始快照。
 - **GitHub 认证**：未配置 `github.user` 时依次读取 `GH_TOKEN`、`GITHUB_TOKEN`、`gh auth token`；配置 `github.user` 后仅使用 `gh auth token --hostname github.com --user <user>`（不读取环境变量 token）。token 绝不写入提示词、草稿、日志或 `.git/config`。
 
 重新加载配置失败时，`margo serve` 会继续使用最近一次有效的运行配置。修改 `github.user` 后需要重启守护进程才能生效。如果托盘提示配置已被修改，请重新加载后再保存。
-- **查看有效配置**：`margo config path` 打印配置文件位置；`margo config validate [--json]` 校验语法、合法性与未知键（并给出拼写建议）；`margo config explain [--repo owner/repo | --path DIR] [--author LOGIN] [--model ID] [--effort LEVEL] [--timeout DURATION] [--intensity LEVEL] [--json]` 列出每项设置的有效值及其来源（命令行参数、仓库/作者规则、models[] 条目、配置文件、默认值，`watch.max_jobs` 未设置时则继承自 `concurrency`）。注意三个不同的时间上限：`timeout` 只计算审查的有效工作时间（等待 worker 槽位不计入），`watch.job_timeout` 限制单个排队任务的总墙钟时间，`idle_timeout` 限制单条模型流允许的最大静默时长。
-- **可选自动化**：可配置 `watch.owners`、`watch.auto_post` 与 `labels` 用于后台轮询与自动打标。自动发布遵循轮询的监听规则：`repos[].watch: true`（或 `watch_mode: "include"`）将仓库加入监听，省略 `watch_mode`（或 `watch: false`）会继承 `watch.owners` 自动发现，而 `watch_mode: "exclude"` 可将仓库显式排除在所属账号的仓库发现范围之外。只有监听任务可以自动发布；手动审查（包括 `--queue`）只生成草稿。当启用 `watch.wait_for_checks`（默认启用）时，监听审查会在 head 提交的检查全部通过后才启动；检查失败的 head 会被跳过，而等待超过 30 分钟仍未完成的 head 仍会照常审查。手动、API 入队与重跑任务不受此限制。
+- **查看有效配置**：`margo config path` 打印配置文件位置；`margo config validate [--json]` 校验语法、合法性与未知键（并给出拼写建议）；`margo config explain [--repo owner/repo | --path DIR] [--author LOGIN] [--model ID] [--effort LEVEL] [--timeout DURATION] [--intensity LEVEL] [--json]` 列出每项设置的有效值及其来源（命令行参数、仓库/作者规则、models[] 条目、配置文件、默认值，`watch.max_jobs` 标记为已废弃）。注意三个不同的时间上限：`timeout` 只计算审查的有效工作时间（等待 worker 槽位不计入），`watch.job_timeout` 限制单个服务执行尝试的总墙钟时间，`idle_timeout` 限制单条模型流允许的最大静默时长。
+- **可选自动化**：可配置 `watch.owners`、`watch.auto_post` 与 `labels` 用于后台轮询与自动打标。自动发布遵循轮询的监听规则：`repos[].watch: true`（或 `watch_mode: "include"`）将仓库加入监听，省略 `watch_mode`（或 `watch: false`）会继承 `watch.owners` 自动发现，而 `watch_mode: "exclude"` 可将仓库显式排除在所属账号的仓库发现范围之外。只有监听尝试可以自动发布；手动审查（包括 `--queue`）只生成草稿。当启用 `watch.wait_for_checks`（默认启用）时，监听审查会在 head 提交的检查全部通过后才启动；检查失败的 head 会被跳过，而等待超过 30 分钟仍未完成的 head 仍会照常审查。手动、API 入队与重跑任务不受此限制。
 
 ## 开发与测试
 
