@@ -442,9 +442,14 @@ func (s *Store) SaveSettings(settings Settings) error {
 // LoadWatchCache reads watch-cache.json; a missing file yields the zero
 // value.
 func (s *Store) LoadWatchCache() (WatchCache, error) {
-	var cache WatchCache
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.loadWatchCacheLocked()
+}
+
+// loadWatchCacheLocked reads watch-cache.json; the caller holds s.mu.
+func (s *Store) loadWatchCacheLocked() (WatchCache, error) {
+	var cache WatchCache
 	data, err := os.ReadFile(filepath.Join(s.dir, "watch-cache.json"))
 	if errors.Is(err, os.ErrNotExist) {
 		return cache, nil
@@ -459,11 +464,17 @@ func (s *Store) LoadWatchCache() (WatchCache, error) {
 }
 
 func (s *Store) SaveWatchCache(cache WatchCache) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.saveWatchCacheLocked(cache)
+}
+
+// saveWatchCacheLocked writes watch-cache.json atomically; the caller holds
+// s.mu.
+func (s *Store) saveWatchCacheLocked(cache WatchCache) error {
 	data, err := json.MarshalIndent(cache, "", "  ")
 	if err != nil {
 		return err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	return writeFileAtomic(s.dir, "watch-cache.json", append(data, '\n'))
 }

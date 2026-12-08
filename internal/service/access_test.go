@@ -18,6 +18,7 @@ import (
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/store"
+	"github.com/klarkxy/margo/internal/watch"
 )
 
 func TestStartupSchedulesOtherReposWhilePRPollIsStalled(t *testing.T) {
@@ -38,7 +39,7 @@ func TestStartupSchedulesOtherReposWhilePRPollIsStalled(t *testing.T) {
 	}))
 	defer server.Close()
 	s := f.svc
-	s.github = &gh.Client{BaseURL: server.URL, HTTP: server.Client()}
+	s.setGitHub(&gh.Client{BaseURL: server.URL, HTTP: server.Client()})
 	jobID, err := f.db.EnqueueJob(store.JobKindQueued, "o/other", 1, "a", "")
 	if err != nil {
 		t.Fatal(err)
@@ -98,7 +99,7 @@ func TestOwnerDiscoveryPreservesBlockedRepoWhenVisibilityIsLost(t *testing.T) {
 	}))
 	defer server.Close()
 	s := f.svc
-	s.github = &gh.Client{BaseURL: server.URL, HTTP: server.Client()}
+	s.setGitHub(&gh.Client{BaseURL: server.URL, HTTP: server.Client()})
 	cfg := store.Config{Watch: store.WatchConfig{Owners: []string{"o"}, Who: "all"}}
 	s.loadConfig = func() (store.Config, error) { return cfg, nil }
 	if err := f.db.UpsertPull(store.Pull{Repo: "o/r", Number: 1, State: "open", HeadSHA: "a", Tracked: true, Eligible: true}); err != nil {
@@ -126,7 +127,7 @@ func TestOwnerDiscoveryPreservesBlockedRepoWhenVisibilityIsLost(t *testing.T) {
 		t.Fatalf("visibility loss changed tracked work: pull=%s job=%s draft=%s access=%+v errors=%v/%v/%v", pull.State, job.Status, saved.Status, s.RepoAccess(), pullErr, jobErr, draftErr)
 	}
 	phase.Store(2)
-	f.advance(blockedAccessInterval)
+	f.advance(watch.BlockedAccessInterval)
 	f.poll(t)
 	if err := s.CanWriteReview("o", "r"); err != nil {
 		t.Fatalf("review remained blocked after access returned: %v", err)
@@ -185,7 +186,7 @@ func TestOwnerDiscoveryReconcilesConfirmedRenameOfBlockedRepo(t *testing.T) {
 	defer server.Close()
 	client := server.Client()
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	f.svc.github = &gh.Client{BaseURL: server.URL, HTTP: client}
+	f.svc.setGitHub(&gh.Client{BaseURL: server.URL, HTTP: client})
 	f.svc.loadConfig = func() (store.Config, error) {
 		return store.Config{Watch: store.WatchConfig{Owners: []string{"o"}}}, nil
 	}
@@ -212,12 +213,20 @@ func TestAbsentUnblockedOwnerRepoIsReconciled(t *testing.T) {
 	s.loadConfig = func() (store.Config, error) {
 		return store.Config{Watch: store.WatchConfig{Owners: []string{"o"}}}, nil
 	}
-	s.discovered["o"] = nil
-	s.discoveryAt["o"] = f.now()
-	s.discoveryAuthoritative["o"] = true
-	s.repoAccess = map[string]gh.RepoAccess{
-		"o/r": {Repo: "o/r", WriteReview: gh.AccessAvailable, CheckedAt: f.now()},
-	}
+	s.w.UpdateDebugState(func(st *watch.DebugState) {
+		st.Discovered["o"] = nil
+	})
+	s.w.UpdateDebugState(func(st *watch.DebugState) {
+		st.DiscoveryAt["o"] = f.now()
+	})
+	s.w.UpdateDebugState(func(st *watch.DebugState) {
+		st.DiscoveryAuthoritative["o"] = true
+	})
+	s.w.UpdateDebugState(func(st *watch.DebugState) {
+		st.RepoAccess = map[string]gh.RepoAccess{
+			"o/r": {Repo: "o/r", WriteReview: gh.AccessAvailable, CheckedAt: f.now()},
+		}
+	})
 	if err := f.db.UpsertPull(store.Pull{Repo: "o/r", Number: 1, State: "open", HeadSHA: "a"}); err != nil {
 		t.Fatal(err)
 	}
@@ -252,11 +261,13 @@ func TestOwnerDiscoveryChecksVanishedPrivateRepoBeforeReconciliation(t *testing.
 		}
 	}))
 	defer server.Close()
-	s.github = &gh.Client{BaseURL: server.URL, HTTP: server.Client()}
+	s.setGitHub(&gh.Client{BaseURL: server.URL, HTTP: server.Client()})
 	s.loadConfig = func() (store.Config, error) {
 		return store.Config{Watch: store.WatchConfig{Owners: []string{"o"}}}, nil
 	}
-	s.discovered["o"] = []gh.Repo{{FullName: "o/private", Private: true}, {FullName: "o/public"}}
+	s.w.UpdateDebugState(func(st *watch.DebugState) {
+		st.Discovered["o"] = []gh.Repo{{FullName: "o/private", Private: true}, {FullName: "o/public"}}
+	})
 	for _, repo := range []string{"o/private", "o/public"} {
 		if err := f.db.UpsertPull(store.Pull{Repo: repo, Number: 1, State: "open", HeadSHA: "a"}); err != nil {
 			t.Fatal(err)
@@ -285,13 +296,13 @@ func TestOwnerDiscoveryChecksVanishedPrivateRepoBeforeReconciliation(t *testing.
 		t.Fatalf("undetermined probe changed tracked work: access=%+v pull=%s draft=%s job=%s errors=%v/%v/%v",
 			status, private.State, saved.Status, job.Status, privateErr, draftErr, jobErr)
 	}
-	f.advance(blockedAccessInterval)
+	f.advance(watch.BlockedAccessInterval)
 	f.poll(t)
 	status = s.RepoAccess()
 	private, privateErr = f.db.GetPull("o/private", 1)
 	public, publicErr := f.db.GetPull("o/public", 1)
 	saved, draftErr = f.db.LoadDraft(draft.ID)
-	if probes.Load() != 2 || len(status) != 1 || status[0].WriteReview != gh.AccessNoAccess || !status[0].Blocked || s.vanishedPrivate["o/private"] ||
+	if probes.Load() != 2 || len(status) != 1 || status[0].WriteReview != gh.AccessNoAccess || !status[0].Blocked || s.w.DebugState().VanishedPrivate["o/private"] ||
 		private.State != "open" || public.State != "closed" || saved.Status != store.DraftOpen ||
 		privateErr != nil || publicErr != nil || draftErr != nil {
 		t.Fatalf("unexpected reconciliation: probes=%d access=%+v private=%s public=%s draft=%s errors=%v/%v/%v",
@@ -304,8 +315,12 @@ func TestVanishedPrivateRepoRecoversAfterTransientProbe(t *testing.T) {
 	s := f.svc
 	cfg := store.Config{Watch: store.WatchConfig{Owners: []string{"o"}}}
 	s.loadConfig = func() (store.Config, error) { return cfg, nil }
-	s.discovered["o"] = []gh.Repo{{FullName: "o/r", Private: true}}
-	s.repoAccess = map[string]gh.RepoAccess{"o/r": {Repo: "o/r", WriteReview: gh.AccessAvailable, CheckedAt: f.now()}}
+	s.w.UpdateDebugState(func(st *watch.DebugState) {
+		st.Discovered["o"] = []gh.Repo{{FullName: "o/r", Private: true}}
+	})
+	s.w.UpdateDebugState(func(st *watch.DebugState) {
+		st.RepoAccess = map[string]gh.RepoAccess{"o/r": {Repo: "o/r", WriteReview: gh.AccessAvailable, CheckedAt: f.now()}}
+	})
 	var probes, polls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -336,7 +351,7 @@ func TestVanishedPrivateRepoRecoversAfterTransientProbe(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	s.github = &gh.Client{BaseURL: server.URL, HTTP: server.Client()}
+	s.setGitHub(&gh.Client{BaseURL: server.URL, HTTP: server.Client()})
 	if err := f.db.UpsertPull(store.Pull{Repo: "o/r", Number: 1, State: "open", HeadSHA: "a"}); err != nil {
 		t.Fatal(err)
 	}
@@ -345,24 +360,24 @@ func TestVanishedPrivateRepoRecoversAfterTransientProbe(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	s.refreshDiscoveredRepos(t.Context(), cfg, nil)
+	s.w.RefreshDiscoveredRepos(t.Context(), cfg, nil)
 	if held := s.unclaimableRepos(); len(held) != 1 || held[0] != "o/r" || len(s.RepoAccess()) != 0 {
 		t.Fatalf("stale access survived disappearance: held=%v access=%+v", held, s.RepoAccess())
 	}
 	f.poll(t)
 	if status := s.RepoAccess(); len(status) != 1 || status[0].Blocked || status[0].WriteReview != gh.AccessUndetermined ||
-		!s.vanishedPrivate["o/r"] || polls.Load() != 0 {
-		t.Fatalf("transient probe did not keep the repo held: access=%+v private=%v polls=%d", status, s.vanishedPrivate, polls.Load())
+		!s.w.DebugState().VanishedPrivate["o/r"] || polls.Load() != 0 {
+		t.Fatalf("transient probe did not keep the repo held: access=%+v private=%v polls=%d", status, s.w.DebugState().VanishedPrivate, polls.Load())
 	}
 	f.poll(t)
 	pull, pullErr := f.db.GetPull("o/r", 1)
 	saved, draftErr := f.db.LoadDraft(draft.ID)
 	watched := s.WatchedRepoNames(cfg)
 	if probes.Load() != 2 || polls.Load() != 1 || len(watched) != 1 || watched[0] != "o/r" ||
-		s.vanishedPrivate["o/r"] || len(s.unclaimableRepos()) != 0 ||
+		s.w.DebugState().VanishedPrivate["o/r"] || len(s.unclaimableRepos()) != 0 ||
 		pullErr != nil || pull.State != "open" || draftErr != nil || saved.Status != store.DraftOpen {
 		t.Fatalf("recovered repo did not resume safely: probes=%d polls=%d watched=%v private=%v held=%v pull=%s draft=%s errors=%v/%v",
-			probes.Load(), polls.Load(), watched, s.vanishedPrivate, s.unclaimableRepos(), pull.State, saved.Status, pullErr, draftErr)
+			probes.Load(), polls.Load(), watched, s.w.DebugState().VanishedPrivate, s.unclaimableRepos(), pull.State, saved.Status, pullErr, draftErr)
 	}
 }
 
@@ -390,9 +405,11 @@ func TestFirstOwnerDiscoveryRejectsPartialOpenPullRead(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	s.github = &gh.Client{BaseURL: server.URL, HTTP: server.Client()}
+	s.setGitHub(&gh.Client{BaseURL: server.URL, HTTP: server.Client()})
 	// This pull would be reconciled if the incomplete DB read were accepted.
-	s.discovered["o"] = []gh.Repo{{FullName: "o/public", Archived: true}}
+	s.w.UpdateDebugState(func(st *watch.DebugState) {
+		st.Discovered["o"] = []gh.Repo{{FullName: "o/public", Archived: true}}
+	})
 	for _, repo := range []string{"o/missing", "o/public", "o/zbad"} {
 		if err := f.db.UpsertPull(store.Pull{Repo: repo, Number: 1, State: "open", HeadSHA: "a"}); err != nil {
 			t.Fatal(err)
@@ -423,15 +440,17 @@ func TestFirstOwnerDiscoveryRejectsPartialOpenPullRead(t *testing.T) {
 
 	pull, pullErr := f.db.GetPull("o/public", 1)
 	saved, draftErr := f.db.LoadDraft(draft.ID)
-	if s.discoveryAuthoritative["o"] || probes.Load() != 0 ||
+	if s.w.DebugState().DiscoveryAuthoritative["o"] || probes.Load() != 0 ||
 		pullErr != nil || draftErr != nil || pull.State != "open" || saved.Status != store.DraftOpen {
 		t.Fatalf("partial read triggered reconciliation: authoritative=%t probes=%d pull=%s draft=%s errors=%v/%v",
-			s.discoveryAuthoritative["o"], probes.Load(), pull.State, saved.Status, pullErr, draftErr)
+			s.w.DebugState().DiscoveryAuthoritative["o"], probes.Load(), pull.State, saved.Status, pullErr, draftErr)
 	}
 	if summary := s.Health().PollSummary; summary == nil || summary.FailureKind != "open_pulls" || summary.FailedOwners != 0 {
 		t.Fatalf("discovery DB read reported as owner failure: %+v", summary)
 	}
-	s.discoveryAt["o"] = f.now()
+	s.w.UpdateDebugState(func(st *watch.DebugState) {
+		st.DiscoveryAt["o"] = f.now()
+	})
 	f.poll(t)
 	if summary := s.Health().PollSummary; summary == nil || summary.FailureKind != "open_pulls" || summary.FailedOwners != 0 {
 		t.Fatalf("reconciliation DB read reported as owner failure: %+v", summary)
@@ -491,7 +510,7 @@ func TestFirstOwnerDiscoveryChecksMissingReposWithOpenPulls(t *testing.T) {
 				}
 			}))
 			defer server.Close()
-			s.github = &gh.Client{BaseURL: server.URL, HTTP: server.Client()}
+			s.setGitHub(&gh.Client{BaseURL: server.URL, HTTP: server.Client()})
 			if err := f.db.UpsertPull(store.Pull{Repo: "o/missing", Number: 1, State: "open", HeadSHA: "a", AuthorAssociation: "MEMBER", Tracked: true, Eligible: true}); err != nil {
 				t.Fatal(err)
 			}
@@ -511,11 +530,11 @@ func TestFirstOwnerDiscoveryChecksMissingReposWithOpenPulls(t *testing.T) {
 				t.Fatalf("first discovery did not diagnose the missing repo: probes=%d, access=%+v", probes.Load(), status)
 			}
 			cfg, _ := s.loadConfig()
-			if watched := s.WatchedRepoNames(cfg); len(watched) != 0 || s.vanishedPrivate["o/missing"] || (!s.vanishedUnknown["o/missing"].IsZero()) != tc.preserve {
-				t.Fatalf("restart probe altered visibility: watched=%v private=%v unknown=%v", watched, s.vanishedPrivate, s.vanishedUnknown)
+			if watched := s.WatchedRepoNames(cfg); len(watched) != 0 || s.w.DebugState().VanishedPrivate["o/missing"] || (!s.w.DebugState().VanishedUnknown["o/missing"].IsZero()) != tc.preserve {
+				t.Fatalf("restart probe altered visibility: watched=%v private=%v unknown=%v", watched, s.w.DebugState().VanishedPrivate, s.w.DebugState().VanishedUnknown)
 			}
 			if tc.preserve {
-				f.advance(blockedAccessInterval / 2)
+				f.advance(watch.BlockedAccessInterval / 2)
 				f.poll(t)
 				if probes.Load() != 1 {
 					t.Fatalf("upgrade probe was not throttled: probes=%d", probes.Load())
@@ -554,8 +573,8 @@ func TestFirstOwnerDiscoveryChecksMissingReposWithOpenPulls(t *testing.T) {
 					pull.State, saved.Status, job.Status, pullErr, draftErr, jobErr)
 			}
 			if tc.name == "not found without prior visibility" {
-				f.advance(unknownVisibilityGrace)
-				s = New(Options{DB: f.db, GitHub: s.github, LoadConfig: s.loadConfig, Now: f.now})
+				f.advance(watch.UnknownVisibilityGrace)
+				s = New(Options{DB: f.db, GitHub: s.w.GitHub(), LoadConfig: s.loadConfig, Now: f.now})
 				f.svc = s
 				f.poll(t)
 				pull, pullErr := f.db.GetPull("o/missing", 1)
@@ -621,7 +640,7 @@ func TestOwnerVisibilitySnapshotPreservesOnlyEligiblePrivateReposAcrossRestarts(
 			t.Fatal(err)
 		}
 	}
-	f.svc.refreshDiscoveredRepos(t.Context(), cfg, nil)
+	f.svc.w.RefreshDiscoveredRepos(t.Context(), cfg, nil)
 	missing.Store(true)
 	for restarts := 1; restarts <= 2; restarts++ {
 		f.svc = New(opts)
@@ -673,15 +692,15 @@ func TestReadableUnknownPrivateRepoRefreshesAffiliationAndPollsImmediately(t *te
 		}
 	}))
 	defer server.Close()
-	s.github = &gh.Client{BaseURL: server.URL, HTTP: server.Client()}
+	s.setGitHub(&gh.Client{BaseURL: server.URL, HTTP: server.Client()})
 	if err := f.db.UpsertPull(store.Pull{Repo: "o/r", Number: 1, State: "open", HeadSHA: "a"}); err != nil {
 		t.Fatal(err)
 	}
 	f.poll(t)
-	if affiliations.Load() != 2 || polls.Load() != 1 || len(s.vanishedUnknown) != 0 ||
+	if affiliations.Load() != 2 || polls.Load() != 1 || len(s.w.DebugState().VanishedUnknown) != 0 ||
 		strings.Join(s.WatchedRepoNames(cfg), ",") != "o/r" {
 		t.Fatalf("readable repo did not rejoin discovery: affiliations=%d polls=%d watched=%v unknown=%v",
-			affiliations.Load(), polls.Load(), s.WatchedRepoNames(cfg), s.vanishedUnknown)
+			affiliations.Load(), polls.Load(), s.WatchedRepoNames(cfg), s.w.DebugState().VanishedUnknown)
 	}
 	select {
 	case <-s.wakeCh:
@@ -719,7 +738,7 @@ func TestRevokedPrivateInvitationDropsLinkAndConfirmsMissing(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	s.github = &gh.Client{BaseURL: server.URL, HTTP: server.Client()}
+	s.setGitHub(&gh.Client{BaseURL: server.URL, HTTP: server.Client()})
 	if err := f.db.UpsertPull(store.Pull{Repo: "o/r", Number: 1, State: "open", HeadSHA: "a"}); err != nil {
 		t.Fatal(err)
 	}
@@ -729,19 +748,19 @@ func TestRevokedPrivateInvitationDropsLinkAndConfirmsMissing(t *testing.T) {
 	}
 	f.poll(t)
 	if status := s.RepoAccess(); len(status) != 1 || status[0].WriteReview != gh.AccessPending || status[0].InviteURL == "" ||
-		!s.vanishedPrivate["o/r"] || !s.vanishedUnknown["o/r"].IsZero() {
+		!s.w.DebugState().VanishedPrivate["o/r"] || !s.w.DebugState().VanishedUnknown["o/r"].IsZero() {
 		t.Fatalf("pending invitation did not establish prior private visibility: access=%+v private=%v unknown=%v",
-			status, s.vanishedPrivate, s.vanishedUnknown)
+			status, s.w.DebugState().VanishedPrivate, s.w.DebugState().VanishedUnknown)
 	}
 	revoked.Store(true)
-	f.advance(blockedAccessInterval)
+	f.advance(watch.BlockedAccessInterval)
 	f.poll(t)
 	if status := s.RepoAccess(); len(status) != 1 || !status[0].Blocked || status[0].WriteReview != gh.AccessNoAccess || status[0].InviteURL != "" {
 		t.Fatalf("revoked invitation did not converge to no_access without its old link: %+v", status)
 	}
 
-	f.advance(unknownVisibilityGrace)
-	f.svc = New(Options{DB: f.db, GitHub: s.github, LoadConfig: s.loadConfig, Now: f.now})
+	f.advance(watch.UnknownVisibilityGrace)
+	f.svc = New(Options{DB: f.db, GitHub: s.w.GitHub(), LoadConfig: s.loadConfig, Now: f.now})
 	f.poll(t)
 	status := f.svc.RepoAccess()
 	pull, pullErr := f.db.GetPull("o/r", 1)
@@ -790,7 +809,7 @@ func TestUnknownVisibilityKeepsInvitationBlockPastGrace(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	s.github = &gh.Client{BaseURL: server.URL, HTTP: server.Client()}
+	s.setGitHub(&gh.Client{BaseURL: server.URL, HTTP: server.Client()})
 	if err := f.db.UpsertPull(store.Pull{Repo: "o/r", Number: 1, State: "open", HeadSHA: "a"}); err != nil {
 		t.Fatal(err)
 	}
@@ -798,22 +817,22 @@ func TestUnknownVisibilityKeepsInvitationBlockPastGrace(t *testing.T) {
 	for step := int32(0); step < 3; step++ {
 		phase.Store(step)
 		if step != 0 {
-			f.advance(unknownVisibilityGrace)
+			f.advance(watch.UnknownVisibilityGrace)
 			f.poll(t)
 		}
 		status := s.RepoAccess()
 		pull, err := f.db.GetPull("o/r", 1)
 		if len(status) != 1 || !status[0].Blocked || status[0].InviteURL != link ||
-			s.vanishedUnknown["o/r"].IsZero() || err != nil || pull.State != "open" {
+			s.w.DebugState().VanishedUnknown["o/r"].IsZero() || err != nil || pull.State != "open" {
 			t.Fatalf("phase %d lost pending invitation hold: access=%+v pull=%s err=%v", step, status, pull.State, err)
 		}
 	}
 	phase.Store(3)
-	f.advance(blockedAccessInterval)
+	f.advance(watch.BlockedAccessInterval)
 	f.poll(t)
 	pull, err := f.db.GetPull("o/r", 1)
 	if status := s.RepoAccess(); len(status) != 1 || status[0].Blocked || status[0].InviteURL != "" ||
-		!s.vanishedUnknown["o/r"].IsZero() || err != nil || pull.State != "closed" {
+		!s.w.DebugState().VanishedUnknown["o/r"].IsZero() || err != nil || pull.State != "closed" {
 		t.Fatalf("definitive revocation did not release the hold: access=%+v pull=%s err=%v", status, pull.State, err)
 	}
 }
@@ -826,10 +845,14 @@ func TestExplicitWatchStaysBlockedAfterInvitationDisappears(t *testing.T) {
 		Watch: store.WatchConfig{Owners: []string{"o"}},
 	}
 	s.loadConfig = func() (store.Config, error) { return cfg, nil }
-	s.vanishedUnknown = map[string]time.Time{"o/r": f.now().Add(unknownVisibilityGrace)}
-	s.repoAccess = map[string]gh.RepoAccess{
-		"o/r": {Repo: "o/r", Reviewer: "reviewer", Blocked: true, WriteReview: gh.AccessPending, CheckedAt: f.now()},
-	}
+	s.w.UpdateDebugState(func(st *watch.DebugState) {
+		st.VanishedUnknown = map[string]time.Time{"o/r": f.now().Add(watch.UnknownVisibilityGrace)}
+	})
+	s.w.UpdateDebugState(func(st *watch.DebugState) {
+		st.RepoAccess = map[string]gh.RepoAccess{
+			"o/r": {Repo: "o/r", Reviewer: "reviewer", Blocked: true, WriteReview: gh.AccessPending, CheckedAt: f.now()},
+		}
+	})
 	if err := f.db.SetPaused(true); err != nil {
 		t.Fatal(err)
 	}
@@ -847,8 +870,8 @@ func TestExplicitWatchStaysBlockedAfterInvitationDisappears(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	s.github = &gh.Client{BaseURL: server.URL, HTTP: server.Client()}
-	f.advance(unknownVisibilityGrace)
+	s.setGitHub(&gh.Client{BaseURL: server.URL, HTTP: server.Client()})
+	f.advance(watch.UnknownVisibilityGrace)
 	f.poll(t)
 	if status := s.RepoAccess(); len(status) != 1 || !status[0].Blocked || status[0].WriteReview != gh.AccessNoAccess {
 		t.Fatalf("explicit watch lost its block on NOT_FOUND: %+v", status)
@@ -864,10 +887,14 @@ func TestExplicitWatchResumesJobsWhenRepoBecomesPublicWhilePaused(t *testing.T) 
 			Watch: store.WatchConfig{Owners: []string{"o"}, Who: "all"},
 		}, nil
 	}
-	s.vanishedUnknown = map[string]time.Time{"o/r": f.now().Add(unknownVisibilityGrace)}
-	s.repoAccess = map[string]gh.RepoAccess{
-		"o/r": {Repo: "o/r", Reviewer: "reviewer", Blocked: true, WriteReview: gh.AccessPending, CheckedAt: f.now()},
-	}
+	s.w.UpdateDebugState(func(st *watch.DebugState) {
+		st.VanishedUnknown = map[string]time.Time{"o/r": f.now().Add(watch.UnknownVisibilityGrace)}
+	})
+	s.w.UpdateDebugState(func(st *watch.DebugState) {
+		st.RepoAccess = map[string]gh.RepoAccess{
+			"o/r": {Repo: "o/r", Reviewer: "reviewer", Blocked: true, WriteReview: gh.AccessPending, CheckedAt: f.now()},
+		}
+	})
 	if err := f.db.SetPaused(true); err != nil {
 		t.Fatal(err)
 	}
@@ -890,8 +917,8 @@ func TestExplicitWatchResumesJobsWhenRepoBecomesPublicWhilePaused(t *testing.T) 
 		}
 	}))
 	defer server.Close()
-	s.github = &gh.Client{BaseURL: server.URL, HTTP: server.Client()}
-	f.advance(blockedAccessInterval)
+	s.setGitHub(&gh.Client{BaseURL: server.URL, HTTP: server.Client()})
+	f.advance(watch.BlockedAccessInterval)
 	f.poll(t)
 	if status := s.RepoAccess(); len(status) != 1 || status[0].Blocked || !status[0].KnownPublic {
 		t.Fatalf("paused access probe did not confirm public access: %+v", status)
@@ -905,30 +932,19 @@ func TestExplicitWatchResumesJobsWhenRepoBecomesPublicWhilePaused(t *testing.T) 
 	}
 }
 
-func TestNonAuthoritativeDiscoveryKeepsPendingAccess(t *testing.T) {
-	f := newFixture(t, "all")
-	s := f.svc
-	s.vanishedPrivate = map[string]bool{"o/private": true}
-	s.vanishedUnknown = map[string]time.Time{"o/unknown": f.now().Add(unknownVisibilityGrace)}
-	s.repoAccess = map[string]gh.RepoAccess{
-		"o/private": {Repo: "o/private", WriteReview: gh.AccessUndetermined},
-		"o/unknown": {Repo: "o/unknown", Blocked: true, InviteURL: "https://github.com/o/unknown/invitations"},
-		"other/r":   {Repo: "other/r", Blocked: true},
-	}
-	private, unknown := s.repoAccess["o/private"], s.repoAccess["o/unknown"]
-	s.checkRepoAccess(t.Context(), store.Config{Watch: store.WatchConfig{Owners: []string{"o"}}})
-	if status := s.RepoAccess(); len(status) != 2 || status[0] != private || status[1] != unknown {
-		t.Fatalf("cleanup discarded access without authoritative discovery: %+v", status)
-	}
-}
-
 func TestVanishedRepoIsUnclaimableUntilReconciled(t *testing.T) {
 	f := newFixture(t, "all")
 	s := f.svc
 	cfg := store.Config{Watch: store.WatchConfig{Owners: []string{"o"}}}
-	s.discovered["o"] = nil
-	s.discoveryAuthoritative["o"] = true
-	s.vanishedPrivate = map[string]bool{"o/r": true}
+	s.w.UpdateDebugState(func(st *watch.DebugState) {
+		st.Discovered["o"] = nil
+	})
+	s.w.UpdateDebugState(func(st *watch.DebugState) {
+		st.DiscoveryAuthoritative["o"] = true
+	})
+	s.w.UpdateDebugState(func(st *watch.DebugState) {
+		st.VanishedPrivate = map[string]bool{"o/r": true}
+	})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/user":
@@ -941,7 +957,7 @@ func TestVanishedRepoIsUnclaimableUntilReconciled(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	s.github = &gh.Client{BaseURL: server.URL, HTTP: server.Client()}
+	s.setGitHub(&gh.Client{BaseURL: server.URL, HTTP: server.Client()})
 	if err := f.db.UpsertPull(store.Pull{Repo: "o/r", Number: 1, State: "open", HeadSHA: "a"}); err != nil {
 		t.Fatal(err)
 	}
@@ -949,7 +965,7 @@ func TestVanishedRepoIsUnclaimableUntilReconciled(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.checkRepoAccess(t.Context(), cfg)
+	s.w.ProbeAccess(t.Context(), cfg)
 	if job, claimed, err := f.db.ClaimNextJob(f.now(), true, s.unclaimableRepos()...); err != nil || claimed {
 		t.Fatalf("job became claimable between probe and reconciliation: job=%+v claimed=%t err=%v", job, claimed, err)
 	}
@@ -968,12 +984,20 @@ func TestPausedAccessRecoveryReleasesUnknownRepoJobs(t *testing.T) {
 	s.loadConfig = func() (store.Config, error) {
 		return store.Config{Watch: store.WatchConfig{Owners: []string{"o"}, Who: "all"}}, nil
 	}
-	s.vanishedUnknown = map[string]time.Time{"o/r": f.now().Add(unknownVisibilityGrace)}
-	s.discovered["o"] = nil
-	s.discoveryAuthoritative["o"] = true
-	s.repoAccess = map[string]gh.RepoAccess{
-		"o/r": {Repo: "o/r", Reviewer: "reviewer", Blocked: true, WriteReview: gh.AccessPending, CheckedAt: f.now()},
-	}
+	s.w.UpdateDebugState(func(st *watch.DebugState) {
+		st.VanishedUnknown = map[string]time.Time{"o/r": f.now().Add(watch.UnknownVisibilityGrace)}
+	})
+	s.w.UpdateDebugState(func(st *watch.DebugState) {
+		st.Discovered["o"] = nil
+	})
+	s.w.UpdateDebugState(func(st *watch.DebugState) {
+		st.DiscoveryAuthoritative["o"] = true
+	})
+	s.w.UpdateDebugState(func(st *watch.DebugState) {
+		st.RepoAccess = map[string]gh.RepoAccess{
+			"o/r": {Repo: "o/r", Reviewer: "reviewer", Blocked: true, WriteReview: gh.AccessPending, CheckedAt: f.now()},
+		}
+	})
 	if err := f.db.SetPaused(true); err != nil {
 		t.Fatal(err)
 	}
@@ -994,9 +1018,9 @@ func TestPausedAccessRecoveryReleasesUnknownRepoJobs(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	s.github = &gh.Client{BaseURL: server.URL, HTTP: server.Client()}
+	s.setGitHub(&gh.Client{BaseURL: server.URL, HTTP: server.Client()})
 
-	f.advance(blockedAccessInterval)
+	f.advance(watch.BlockedAccessInterval)
 	f.poll(t)
 	if status := s.RepoAccess(); len(status) != 1 || status[0].Blocked || status[0].WriteReview != gh.AccessAvailable {
 		t.Fatalf("paused access probe did not confirm recovery: %+v", status)
@@ -1022,106 +1046,26 @@ func TestBlockedAccessRecheckBacksOffWhenRateLimited(t *testing.T) {
 	}))
 	defer server.Close()
 	s := f.svc
-	s.github = &gh.Client{BaseURL: server.URL, HTTP: server.Client()}
-	if _, err := s.github.CurrentUser(t.Context()); err != nil {
+	s.setGitHub(&gh.Client{BaseURL: server.URL, HTTP: server.Client()})
+	if _, err := s.w.GitHub().CurrentUser(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	s.repoAccess = map[string]gh.RepoAccess{
-		"o/r": {Repo: "o/r", WriteReview: gh.AccessPending, Blocked: true, CheckedAt: f.now()},
-	}
+	s.w.UpdateDebugState(func(st *watch.DebugState) {
+		st.RepoAccess = map[string]gh.RepoAccess{
+			"o/r": {Repo: "o/r", WriteReview: gh.AccessPending, Blocked: true, CheckedAt: f.now()},
+		}
+	})
 	if err := f.db.SetPaused(true); err != nil {
 		t.Fatal(err)
 	}
-	f.advance(blockedAccessInterval)
+	f.advance(watch.BlockedAccessInterval)
 	f.poll(t)
 	attemptedAt := f.now()
-	f.advance(blockedAccessInterval / 2)
+	f.advance(watch.BlockedAccessInterval / 2)
 	f.poll(t)
 	status := s.RepoAccess()[0]
 	if !status.Blocked || status.WriteReview != gh.AccessPending || !status.CheckedAt.Equal(attemptedAt) || requests.Load() != 1 {
 		t.Fatalf("rate-limited recheck: status=%+v requests=%d", status, requests.Load())
-	}
-}
-
-func TestRepoAccessRoundStopsAfterGraphQLRateLimit(t *testing.T) {
-	for _, code := range []int{http.StatusOK, http.StatusTooManyRequests} {
-		t.Run(fmt.Sprint(code), func(t *testing.T) {
-			f := newFixture(t, "all")
-			var probes atomic.Int32
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				switch r.URL.Path {
-				case "/user":
-					fmt.Fprint(w, `{"login":"reviewer"}`)
-				case "/graphql":
-					probes.Add(1)
-					w.Header().Set("X-RateLimit-Resource", "graphql")
-					w.WriteHeader(code)
-					fmt.Fprint(w, `{"errors":[{"type":"RATE_LIMITED"}]}`)
-				default:
-					t.Errorf("unexpected request: %s", r.URL.Path)
-					http.NotFound(w, r)
-				}
-			}))
-			defer server.Close()
-			s := f.svc
-			s.github = &gh.Client{BaseURL: server.URL, HTTP: server.Client()}
-			var repos []store.RepoConfig
-			for i := range 3 * maxPollConcurrency {
-				repos = append(repos, store.RepoConfig{Name: fmt.Sprintf("o/r%d", i)})
-			}
-			s.probeRepoAccess(t.Context(), repos, nil, nil)
-			if got := probes.Load(); got < 1 || got > maxPollConcurrency {
-				t.Fatalf("sent %d GraphQL probes, want at most %d in-flight requests", got, maxPollConcurrency)
-			}
-		})
-	}
-}
-
-func TestRepoAccessDoesNotInheritBlockAcrossReviewers(t *testing.T) {
-	f := newFixture(t, "all")
-	var probes atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/user":
-			fmt.Fprint(w, `{"login":"new-reviewer"}`)
-		case "/graphql":
-			probes.Add(1)
-			w.WriteHeader(http.StatusServiceUnavailable)
-		default:
-			t.Errorf("unexpected request: %s", r.URL.Path)
-			http.NotFound(w, r)
-		}
-	}))
-	defer server.Close()
-	s := f.svc
-	s.github = &gh.Client{BaseURL: server.URL, HTTP: server.Client()}
-	s.repoAccess = map[string]gh.RepoAccess{
-		"o/r": {Repo: "o/r", Reviewer: "old-reviewer", Blocked: true, CheckedAt: f.now()},
-	}
-	s.probeRepoAccess(t.Context(), []store.RepoConfig{{Name: "o/r"}}, nil, nil)
-	got := s.RepoAccess()[0]
-	if probes.Load() != 1 || got.Reviewer != "new-reviewer" || got.WriteReview != gh.AccessUndetermined || got.Blocked {
-		t.Fatalf("prior account's block leaked: probes=%d status=%+v", probes.Load(), got)
-	}
-}
-
-func TestUndeterminedBlockedRecheckKeepsInvitationAndReviewer(t *testing.T) {
-	f := newFixture(t, "all")
-	s := f.svc
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusServiceUnavailable)
-	}))
-	defer server.Close()
-	s.github = &gh.Client{BaseURL: server.URL, HTTP: server.Client()}
-	const invite = "https://github.com/o/r/invitations"
-	s.repoAccess = map[string]gh.RepoAccess{
-		"o/r": {Repo: "o/r", Reviewer: "reviewer", InviteURL: invite, Blocked: true, CheckedAt: f.now()},
-	}
-	f.advance(blockedAccessInterval)
-	s.recheckBlockedAccess(t.Context(), store.Config{})
-	got := s.RepoAccess()[0]
-	if got.WriteReview != gh.AccessUndetermined || !got.Blocked || got.Reviewer != "reviewer" || got.InviteURL != invite || !got.CheckedAt.Equal(f.now()) {
-		t.Fatalf("undetermined recheck lost diagnostics: %+v", got)
 	}
 }
 
@@ -1135,7 +1079,7 @@ func TestPausedStartupDoesNotDelayDueAccessRecheck(t *testing.T) {
 			fmt.Fprint(w, `{"login":"reviewer"}`)
 		case "/graphql":
 			if probes.Add(1) == 1 {
-				f.advance(blockedAccessInterval)
+				f.advance(watch.BlockedAccessInterval)
 				http.NotFound(w, r)
 			} else {
 				fmt.Fprint(w, `{"data":{"viewer":{"login":"reviewer"},"repository":{"nameWithOwner":"o/r","isPrivate":true,"viewerPermission":"READ"}}}`)
@@ -1148,7 +1092,7 @@ func TestPausedStartupDoesNotDelayDueAccessRecheck(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	s.github = &gh.Client{BaseURL: server.URL, HTTP: server.Client()}
+	s.setGitHub(&gh.Client{BaseURL: server.URL, HTTP: server.Client()})
 	if err := f.db.SetPaused(true); err != nil {
 		t.Fatal(err)
 	}
@@ -1227,13 +1171,13 @@ func TestReviewerAccessStartupRevocationAndRecovery(t *testing.T) {
 	}))
 	defer github.Close()
 	s := f.svc
-	s.github = &gh.Client{BaseURL: github.URL, HTTP: github.Client(), Token: "reviewer-token", User: "Reviewer"}
+	s.setGitHub(&gh.Client{BaseURL: github.URL, HTTP: github.Client(), Token: "reviewer-token", User: "Reviewer"})
 	cfg := store.Config{
 		Repos: []store.RepoConfig{{Name: "o/working", Watch: true}, {Name: "o/good", Watch: true}, {Name: "o/missing", Watch: true}, {Name: "o/invited", Watch: true}},
 		Watch: store.WatchConfig{Who: "all"},
 	}
 	s.loadConfig = func() (store.Config, error) { return cfg, nil }
-	h := api.NewServer(f.db, s.github, s.loadConfig, nil)
+	h := api.NewServer(f.db, s.w.GitHub(), s.loadConfig, nil)
 	h.SetRepoAccess(s.RepoAccess, s.CanWriteReview)
 	h.SetWatchedRepos(s.WatchedRepoNames)
 	state := t.TempDir()

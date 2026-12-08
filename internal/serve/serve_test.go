@@ -85,7 +85,7 @@ func TestDaemonSmoke(t *testing.T) {
 	}
 	writeDraft := func(_ context.Context, deps runner.Deps, req runner.PRRequest) (runner.PRResult, error) {
 		draft := store.Draft{Owner: req.Owner, Repo: req.Repo, Number: req.Number, Title: "Smoke test review"}
-		err := deps.DB.SaveDraft(&draft)
+		err := deps.Ledger.SaveDraft(&draft)
 		return runner.PRResult{Draft: draft}, err
 	}
 	started := make(chan struct{}, 1)

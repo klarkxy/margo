@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/watch"
 )
 
 func lockedPullJSON() string {
@@ -15,7 +16,9 @@ func lockedPullJSON() string {
 func TestPollerLockedPullIneligibleWithoutWriteAccess(t *testing.T) {
 	f := newFixture(t, "mine")
 	f.pulls.Store("[" + lockedPullJSON() + "]")
-	f.svc.repoAccess = map[string]gh.RepoAccess{"o/r": {Repo: "o/r", WriteReview: gh.AccessUndetermined, CheckedAt: f.now()}}
+	f.svc.w.UpdateDebugState(func(st *watch.DebugState) {
+		st.RepoAccess = map[string]gh.RepoAccess{"o/r": {Repo: "o/r", WriteReview: gh.AccessUndetermined, CheckedAt: f.now()}}
+	})
 	f.poll(t)
 	pull, err := f.db.GetPull("o/r", 1)
 	if err != nil {

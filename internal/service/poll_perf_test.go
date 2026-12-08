@@ -13,6 +13,7 @@ import (
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/store"
+	"github.com/klarkxy/margo/internal/watch"
 )
 
 func TestPollOnceConcurrentReposAnd304FastPath(t *testing.T) {
@@ -91,8 +92,8 @@ func TestPollOnceConcurrentReposAnd304FastPath(t *testing.T) {
 	if got := pullRequests.Load(); got != 12 {
 		t.Fatalf("expected 12 repo polls, got %d", got)
 	}
-	if got := maxInFlight.Load(); got < 2 || got > maxPollConcurrency {
-		t.Fatalf("expected bounded concurrency in [2, %d], got %d", maxPollConcurrency, got)
+	if got := maxInFlight.Load(); got < 2 || got > watch.MaxPollConcurrency {
+		t.Fatalf("expected bounded concurrency in [2, %d], got %d", watch.MaxPollConcurrency, got)
 	}
 	if got := len(db.ListPulls()); got != 12 {
 		t.Fatalf("expected 12 stored pulls, got %d", got)

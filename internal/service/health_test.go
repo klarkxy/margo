@@ -17,6 +17,7 @@ import (
 
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/store"
+	"github.com/klarkxy/margo/internal/watch"
 )
 
 func assertSuccessfulPoll(t *testing.T, svc *Service, want time.Time) {
@@ -241,11 +242,13 @@ func TestPollHealthRateLimits(t *testing.T) {
 				cfg.Repos = append(cfg.Repos, store.RepoConfig{Name: fmt.Sprintf("o/r%d", i), Watch: true})
 			}
 			f.svc.loadConfig = func() (store.Config, error) { return cfg, nil }
-			f.svc.github = &gh.Client{BaseURL: server.URL, HTTP: server.Client()}
+			f.svc.setGitHub(&gh.Client{BaseURL: server.URL, HTTP: server.Client()})
 			f.poll(t)
 			last := f.now()
 			f.advance(time.Minute)
-			f.svc.user = ""
+			f.svc.w.UpdateDebugState(func(st *watch.DebugState) {
+				st.User = ""
+			})
 			throttled.Store(true)
 			requests.Store(0)
 			f.poll(t)

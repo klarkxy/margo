@@ -21,6 +21,7 @@ import (
 	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/store"
+	"github.com/klarkxy/margo/internal/watch"
 )
 
 type fixture struct {
@@ -747,7 +748,9 @@ func setupAutoPostWorkerTest(t *testing.T, kind string, autoPost bool, findings 
 		t.Fatal(err)
 	}
 	if kind == store.JobKindWatch {
-		f.svc.user = "me"
+		f.svc.w.UpdateDebugState(func(st *watch.DebugState) {
+			st.User = "me"
+		})
 		seedWatchPull(t, f.db, "o/r", 1, "aaa")
 	}
 	jobID, err := f.db.EnqueueJob(kind, "o/r", 1, "aaa", "")
@@ -958,12 +961,16 @@ func TestWorkerAutoPostFollowsOwnerDiscoveryWithModelOverride(t *testing.T) {
 				Watch: store.WatchConfig{AutoPost: true, Owners: []string{"o"}},
 			}
 			f.svc.loadConfig = func() (store.Config, error) { return cfg, nil }
-			f.svc.discovered["o"] = []gh.Repo{{Name: "r", Fork: false}}
+			f.svc.w.UpdateDebugState(func(st *watch.DebugState) {
+				st.Discovered["o"] = []gh.Repo{{Name: "r", Fork: false}}
+			})
 			if tc.fork {
 				origReview := f.svc.review
 				f.svc.review = func(ctx context.Context, d runner.Deps, req runner.PRRequest) (runner.PRResult, error) {
 					f.svc.mu.Lock()
-					f.svc.discovered["o"] = []gh.Repo{{Name: "r", Fork: true}}
+					f.svc.w.UpdateDebugState(func(st *watch.DebugState) {
+						st.Discovered["o"] = []gh.Repo{{Name: "r", Fork: true}}
+					})
 					f.svc.mu.Unlock()
 					return origReview(ctx, d, req)
 				}
@@ -1174,7 +1181,7 @@ func TestWorkerAutoPostFailureLeavesDraftOpenUnclaimedAndLogs(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	stateDir := t.TempDir()
-	_, stop, err := api.ListenIn(ctx, api.NewServer(f.db, f.svc.github, f.svc.loadConfig, nil), "", stateDir)
+	_, stop, err := api.ListenIn(ctx, api.NewServer(f.db, f.svc.w.GitHub(), f.svc.loadConfig, nil), "", stateDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1303,23 +1310,6 @@ func TestOwnerDiscoveryPaginationFilteringRefreshAndFallback(t *testing.T) {
 	}
 }
 
-func TestEffectiveWatchReposExplicitEntryWins(t *testing.T) {
-	cfg := store.Config{Repos: []store.RepoConfig{{Name: "O/a", Path: "/configured", Model: "model-a"}}}
-	cfg.Watch.Owners = []string{"o"}
-	svc := New(Options{})
-	svc.discovered["o"] = []gh.Repo{{Name: "a", FullName: "o/a"}, {Name: "b", FullName: "o/b"}}
-	repos := svc.effectiveWatchRepos(cfg)
-	if len(repos) != 2 {
-		t.Fatalf("repos %#v", repos)
-	}
-	if repos[0].Name != "O/a" || repos[0].Path != "/configured" || repos[0].Model != "model-a" || !repos[0].Watch {
-		t.Fatalf("explicit entry did not win: %#v", repos[0])
-	}
-	if repos[1].Name != "o/b" || repos[1].Path != "" || !repos[1].Watch {
-		t.Fatalf("discovered entry %#v", repos[1])
-	}
-}
-
 func TestReconcileVanishedReposGuardsUnknownDiscovery(t *testing.T) {
 	f := newFixture(t, "all")
 	upsert := func(repo string) {
@@ -1354,8 +1344,12 @@ func TestReconcileVanishedReposGuardsUnknownDiscovery(t *testing.T) {
 	// Authoritative discovery succeeded and the repo is absent: the pull closes
 	// and its open draft is marked stale.
 	f.svc.mu.Lock()
-	f.svc.discovered["o"] = []gh.Repo{}
-	f.svc.discoveryAuthoritative["o"] = true
+	f.svc.w.UpdateDebugState(func(st *watch.DebugState) {
+		st.Discovered["o"] = []gh.Repo{}
+	})
+	f.svc.w.UpdateDebugState(func(st *watch.DebugState) {
+		st.DiscoveryAuthoritative["o"] = true
+	})
 	f.svc.mu.Unlock()
 	f.svc.reconcileVanishedRepos(context.Background(), []store.RepoConfig{{Name: "o/r", Watch: true}}, cfg)
 	pull, err = f.db.GetPull("o/vanished", 9)
@@ -1384,8 +1378,12 @@ func TestReconcileSkipsNonAuthoritativeDiscovery(t *testing.T) {
 	// Discovery succeeded but is partial (public-only listing of another
 	// user): the missing repo must not be treated as vanished.
 	f.svc.mu.Lock()
-	f.svc.discovered["o"] = []gh.Repo{}
-	f.svc.discoveryAuthoritative["o"] = false
+	f.svc.w.UpdateDebugState(func(st *watch.DebugState) {
+		st.Discovered["o"] = []gh.Repo{}
+	})
+	f.svc.w.UpdateDebugState(func(st *watch.DebugState) {
+		st.DiscoveryAuthoritative["o"] = false
+	})
 	f.svc.mu.Unlock()
 	f.svc.reconcileVanishedRepos(context.Background(), []store.RepoConfig{{Name: "o/r", Watch: true}}, cfg)
 	pull, err := f.db.GetPull("o/vanished", 9)
@@ -1675,12 +1673,18 @@ func TestOwnerDiscoveryRespectsExplicitExclude(t *testing.T) {
 	// After owner discovery finds both o/r and o/other, o/r stays excluded while
 	// o/other (legacy omission = inherit) stays watched with its model override.
 	f.svc.mu.Lock()
-	f.svc.discovered["o"] = []gh.Repo{{Name: "r", FullName: "o/r"}, {Name: "other", FullName: "o/other"}}
-	f.svc.discoveryAuthoritative["o"] = true
-	f.svc.discoveryAt["o"] = f.now()
+	f.svc.w.UpdateDebugState(func(st *watch.DebugState) {
+		st.Discovered["o"] = []gh.Repo{{Name: "r", FullName: "o/r"}, {Name: "other", FullName: "o/other"}}
+	})
+	f.svc.w.UpdateDebugState(func(st *watch.DebugState) {
+		st.DiscoveryAuthoritative["o"] = true
+	})
+	f.svc.w.UpdateDebugState(func(st *watch.DebugState) {
+		st.DiscoveryAt["o"] = f.now()
+	})
 	f.svc.mu.Unlock()
 
-	repos := f.svc.effectiveWatchRepos(cfg)
+	repos := f.svc.w.EffectiveWatchRepos(cfg)
 	if len(repos) != 1 || repos[0].Name != "o/other" || repos[0].Model != "override" || !repos[0].Watch {
 		t.Fatalf("effectiveWatchRepos = %#v, want only o/other", repos)
 	}
@@ -2058,7 +2062,9 @@ func TestWorkerAutoPostReportsScopeCheckError(t *testing.T) {
 	f.svc.review = func(ctx context.Context, deps runner.Deps, req runner.PRRequest) (runner.PRResult, error) {
 		// Pre-start check already ran; clear cached user and break GitHub before autoPostDraft runs.
 		f.svc.mu.Lock()
-		f.svc.user = ""
+		f.svc.w.UpdateDebugState(func(st *watch.DebugState) {
+			st.User = ""
+		})
 		f.svc.mu.Unlock()
 		f.server.Close()
 		return origReview(ctx, deps, req)

@@ -10,10 +10,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/klarkxy/margo/internal/gh"
@@ -25,6 +23,7 @@ import (
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/source"
 	"github.com/klarkxy/margo/internal/store"
+	"github.com/klarkxy/margo/internal/watch"
 )
 
 type ReviewFunc func(ctx context.Context, d runner.Deps, req runner.PRRequest) (runner.PRResult, error)
@@ -51,7 +50,6 @@ type Options struct {
 
 type Service struct {
 	db           *store.DB
-	github       *gh.Client
 	loadConfig   func() (store.Config, error)
 	configData   func() ([]byte, error)
 	loadForPost  func() (store.Config, error)
@@ -63,24 +61,16 @@ type Service struct {
 	sampler      *perf.Sampler
 	lastPriority string
 
-	mu                     sync.Mutex
-	checksCache            map[string]headChecksEntry
-	checksLogged           map[string]bool
-	running                map[int64]context.CancelFunc
-	user                   string
-	repoErr                map[string]string
-	repoAccess             map[string]gh.RepoAccess
-	discovered             map[string][]gh.Repo
-	discoveryAt            map[string]time.Time
-	discoveryAuthoritative map[string]bool
-	vanishedPrivate        map[string]bool
-	vanishedUnknown        map[string]time.Time
-	pendingReconcile       map[string]bool
-	lastPoll               time.Time
-	polling                bool
-	health                 Health
-	wakeCh                 chan struct{}
-	wg                     sync.WaitGroup
+	w *watch.Watcher
+
+	mu        sync.Mutex
+	running   map[int64]context.CancelFunc
+	repoErr   map[string]string
+	lastPoll  time.Time
+	polling   bool
+	readiness Readiness
+	wakeCh    chan struct{}
+	wg        sync.WaitGroup
 }
 
 func New(opts Options) *Service {
@@ -112,11 +102,38 @@ func New(opts Options) *Service {
 	if pool == nil {
 		pool = review.NewWorkerPool(defaultWorkerConcurrency)
 	}
-	s := &Service{db: opts.DB, github: opts.GitHub, loadConfig: opts.LoadConfig, configData: opts.ConfigData, loadForPost: opts.LoadForPost, review: opts.Review, pool: pool, now: opts.Now, logf: opts.Logf, workerTick: opts.WorkerTick, sampler: opts.Sampler, running: map[int64]context.CancelFunc{}, repoErr: map[string]string{}, discovered: map[string][]gh.Repo{}, discoveryAt: map[string]time.Time{}, discoveryAuthoritative: map[string]bool{}, wakeCh: make(chan struct{}, 1)}
-	s.health.Readiness = Starting
+	s := &Service{db: opts.DB, loadConfig: opts.LoadConfig, configData: opts.ConfigData, loadForPost: opts.LoadForPost, review: opts.Review, pool: pool, now: opts.Now, logf: opts.Logf, workerTick: opts.WorkerTick, sampler: opts.Sampler, running: map[int64]context.CancelFunc{}, repoErr: map[string]string{}, wakeCh: make(chan struct{}, 1)}
+	db := opts.DB
+	s.w = watch.New(watch.Options{
+		GitHub: opts.GitHub,
+		Owners: db,
+		Pulls:  db,
+		Now:    opts.Now,
+		Logf:   opts.Logf,
+		Wake:   func() { s.Wake() },
+		OpenRepos: func() (map[string][]string, error) {
+			pulls, err := db.AllOpenPulls()
+			if err != nil {
+				return nil, err
+			}
+			byOwner := map[string][]string{}
+			for _, pull := range pulls {
+				name := strings.ToLower(pull.Repo)
+				if owner, _, ok := splitRepo(name); ok {
+					byOwner[owner] = append(byOwner[owner], name)
+				}
+			}
+			return byOwner, nil
+		},
+	})
+	s.readiness = Starting
 	pool.SetOnRelease(s.Wake)
 	return s
 }
+
+// setGitHub replaces the GitHub client of the service observer; tests use it
+// to point the service at a fake server.
+func (s *Service) setGitHub(c *gh.Client) { s.w.SetGitHub(c) }
 
 // Pool returns the global LLM worker pool shared across all service jobs.
 func (s *Service) Pool() *review.WorkerPool {
@@ -269,8 +286,8 @@ func (s *Service) tickWithSettings(ctx context.Context, cfg store.Config, settin
 	} else {
 		interval = settings.Interval
 	}
-	if interval > blockedAccessInterval && len(s.blockedRepos()) > 0 && s.db.Paused() {
-		interval = blockedAccessInterval
+	if interval > s.w.BlockedInterval() && len(s.blockedRepos()) > 0 && s.db.Paused() {
+		interval = s.w.BlockedInterval()
 	}
 	if s.pollDue(interval) {
 		s.startPoll(func() error {
@@ -315,16 +332,16 @@ func (s *Service) Run(ctx context.Context) error {
 		}
 	}
 	s.mu.Lock()
-	s.health.Readiness = readiness
+	s.readiness = readiness
 	s.mu.Unlock()
 	if err == nil && ctx.Err() == nil {
 		accessCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		var outcome pollOutcome
-		s.checkWatchedRepoAccess(accessCtx, cfg, &outcome)
+		var outcome watch.PollOutcome
+		s.w.CheckWatchedRepoAccess(accessCtx, cfg, &outcome)
 		cancel()
 		if !s.db.Paused() {
 			s.startPoll(func() error {
-				return s.pollPullsWithSettings(ctx, cfg, settings, s.effectiveWatchRepos(cfg), outcome)
+				return s.pollPullsWithSettings(ctx, cfg, settings, s.w.EffectiveWatchRepos(cfg), outcome)
 			})
 		}
 	}
@@ -347,26 +364,6 @@ func (s *Service) Run(ctx context.Context) error {
 func splitRepo(name string) (string, string, bool) {
 	owner, repo, ok := strings.Cut(name, "/")
 	return owner, repo, ok && owner != "" && repo != ""
-}
-
-func (s *Service) currentUser(ctx context.Context) (string, error) {
-	s.mu.Lock()
-	user := s.user
-	s.mu.Unlock()
-	if user != "" {
-		return user, nil
-	}
-	if s.github == nil {
-		return "", errors.New("github client not configured")
-	}
-	user, err := s.github.CurrentUser(ctx)
-	if err != nil {
-		return "", err
-	}
-	s.mu.Lock()
-	s.user = user
-	s.mu.Unlock()
-	return user, nil
 }
 
 func (s *Service) logRepoError(repo string, err error) {
@@ -408,19 +405,6 @@ func authorAllowed(authors []string, association string) bool {
 	return false
 }
 
-const maxPollConcurrency = 8
-
-type polledRepoResult struct {
-	repoCfg      store.RepoConfig
-	repo         string
-	owner        string
-	repoName     string
-	oldCacheText string
-	pulls        []gh.Pull
-	updatedCache gh.PullsCache
-	err          error
-}
-
 func sameTimePtr(a, b *time.Time) bool {
 	if a == nil && b == nil {
 		return true
@@ -445,39 +429,15 @@ func pullUnchanged(stored, next store.Pull) bool {
 		sameTimePtr(stored.UpdatedAt, next.UpdatedAt)
 }
 
-func (s *Service) fetchRepoPulls(ctx context.Context, repoCfg store.RepoConfig) polledRepoResult {
-	owner, repoName, ok := splitRepo(repoCfg.Name)
-	if !ok {
-		return polledRepoResult{repoCfg: repoCfg, err: fmt.Errorf("invalid repo name %q", repoCfg.Name)}
-	}
-	repo := strings.ToLower(repoCfg.Name)
-	cache := gh.PullsCache{}
-	oldCacheText, err := s.db.GetPullsCache(repo)
-	if err == nil && oldCacheText != "" {
-		_ = json.Unmarshal([]byte(oldCacheText), &cache)
-	}
-	pulls, updatedCache, err := s.github.ListOpenPulls(ctx, owner, repoName, cache)
-	return polledRepoResult{
-		repoCfg:      repoCfg,
-		repo:         repo,
-		owner:        owner,
-		repoName:     repoName,
-		oldCacheText: oldCacheText,
-		pulls:        pulls,
-		updatedCache: updatedCache,
-		err:          err,
-	}
-}
-
-func (s *Service) applyPolledRepo(ctx context.Context, settings store.WatchSettings, me string, res polledRepoResult) error {
-	if res.err != nil {
-		return res.err
+func (s *Service) applyPolledRepo(ctx context.Context, settings store.WatchSettings, me string, res watch.RepoPulls) error {
+	if res.Err != nil {
+		return res.Err
 	}
 	now := s.now()
 	seen := map[int]bool{}
-	for _, ghPull := range res.pulls {
+	for _, ghPull := range res.Pulls {
 		seen[ghPull.Number] = true
-		stored, getErr := s.db.GetPull(res.repo, ghPull.Number)
+		stored, getErr := s.db.GetPull(res.Repo, ghPull.Number)
 		if getErr != nil && !errors.Is(getErr, store.ErrPullNotFound) {
 			return getErr
 		}
@@ -487,16 +447,16 @@ func (s *Service) applyPolledRepo(ctx context.Context, settings store.WatchSetti
 			headSeen = *stored.HeadSeenAt
 		}
 		matchesWho := matchWho(settings.Who, me, ghPull)
-		if !matchesWho && settings.Who == "requested" && exists && stored.Tracked && s.hasPostedDraft(res.repo, ghPull.Number) {
+		if !matchesWho && settings.Who == "requested" && exists && stored.Tracked && s.hasPostedDraft(res.Repo, ghPull.Number) {
 			matchesWho = true
 		}
 		tracked := matchesWho || (exists && stored.Tracked)
 		eligible := matchesWho && !ghPull.Draft && authorAllowed(settings.Authors, ghPull.AuthorAssociation)
-		if eligible && ghPull.Locked && !s.writeReviewAvailable(res.owner, res.repoName) {
+		if eligible && ghPull.Locked && !s.writeReviewAvailable(res.Owner, res.RepoName) {
 			eligible = false
 		}
 		updatedAt := ghPull.UpdatedAt
-		pull := store.Pull{Repo: res.repo, Number: ghPull.Number, Title: ghPull.Title, Author: ghPull.Author, AuthorAssociation: ghPull.AuthorAssociation, HTMLURL: ghPull.HTMLURL, HeadSHA: ghPull.HeadSHA, HeadSeenAt: &headSeen, Draft: ghPull.Draft, Tracked: tracked, Eligible: eligible, State: "open", UpdatedAt: &updatedAt}
+		pull := store.Pull{Repo: res.Repo, Number: ghPull.Number, Title: ghPull.Title, Author: ghPull.Author, AuthorAssociation: ghPull.AuthorAssociation, HTMLURL: ghPull.HTMLURL, HeadSHA: ghPull.HeadSHA, HeadSeenAt: &headSeen, Draft: ghPull.Draft, Tracked: tracked, Eligible: eligible, State: "open", UpdatedAt: &updatedAt}
 		replaced := false
 		if !exists || !pullUnchanged(stored, pull) {
 			var previous *store.Pull
@@ -515,15 +475,15 @@ func (s *Service) applyPolledRepo(ctx context.Context, settings store.WatchSetti
 			}
 		}
 		if !eligible {
-			_ = s.db.RequestCancelWatch(res.repo, ghPull.Number, store.CancelStop)
+			_ = s.db.RequestCancelWatch(res.Repo, ghPull.Number, store.CancelStop)
 			if err := s.cancelRequestedJobs(); err != nil {
 				s.logf("cancel requested jobs: %v", err)
 			}
-			_ = s.db.CancelQueuedWatchJobs(res.repo, ghPull.Number)
+			_ = s.db.CancelQueuedWatchJobs(res.Repo, ghPull.Number)
 		}
-		if eligible && now.Sub(headSeen) >= settings.Debounce && !s.db.HasDraftForHead(res.owner, res.repoName, ghPull.Number, ghPull.HeadSHA) && !s.db.HeadHandled(res.repo, ghPull.Number, ghPull.HeadSHA) {
-			if !settings.WaitForChecks || s.checksAllowEnqueue(ctx, settings, res.owner, res.repoName, res.repo, ghPull.Number, ghPull.HeadSHA, headSeen, now) {
-				scheduled, err := s.db.ScheduleWatch(pull, res.owner, res.repoName, now, settings.Debounce)
+		if eligible && now.Sub(headSeen) >= settings.Debounce && !s.db.HasDraftForHead(res.Owner, res.RepoName, ghPull.Number, ghPull.HeadSHA) && !s.db.HeadHandled(res.Repo, ghPull.Number, ghPull.HeadSHA) {
+			if !settings.WaitForChecks || s.checksAllowEnqueue(ctx, settings, res.Owner, res.RepoName, res.Repo, ghPull.Number, ghPull.HeadSHA, headSeen, now) {
+				scheduled, err := s.db.ScheduleWatch(pull, res.Owner, res.RepoName, now, settings.Debounce)
 				if err != nil {
 					return err
 				}
@@ -534,23 +494,18 @@ func (s *Service) applyPolledRepo(ctx context.Context, settings store.WatchSetti
 		}
 	}
 	var closeErr error
-	for _, stored := range s.db.OpenPulls(res.repo) {
+	for _, stored := range s.db.OpenPulls(res.Repo) {
 		if stored.State != "open" || seen[stored.Number] {
 			continue
 		}
-		if err := s.closePull(ctx, res.repo, res.owner, res.repoName, repoGitDir(res.repoCfg, res.owner, res.repoName), stored); err != nil && closeErr == nil {
+		if err := s.closePull(ctx, res.Repo, res.Owner, res.RepoName, repoGitDir(res.Config, res.Owner, res.RepoName), stored); err != nil && closeErr == nil {
 			closeErr = err
 		}
 	}
 	if closeErr != nil {
 		return closeErr
 	}
-	if data, err := json.Marshal(res.updatedCache); err != nil {
-		return err
-	} else if newCacheText := string(data); newCacheText != res.oldCacheText {
-		return s.db.SavePullsCache(res.repo, newCacheText)
-	}
-	return nil
+	return s.w.SavePullsCache(res)
 }
 
 // repoGitDir locates the clone whose refs/margo/pull refs track a watched
@@ -619,308 +574,11 @@ func (s *Service) unwatchPull(repo string, stored store.Pull) {
 	}
 }
 
-func repoExcluded(cfg store.Config, name string) bool {
-	name = strings.TrimSpace(name)
-	if name == "" {
-		return false
-	}
-	for _, repo := range cfg.Repos {
-		if strings.EqualFold(strings.TrimSpace(repo.Name), name) && repo.EffectiveWatchMode() == store.RepoWatchExclude {
-			return true
-		}
-	}
-	return false
-}
-
-func watchedOwners(cfg store.Config) []string {
-	seen := map[string]bool{}
-	var owners []string
-	for _, raw := range cfg.Watch.Owners {
-		owner := strings.TrimSpace(raw)
-		key := strings.ToLower(owner)
-		if owner == "" || seen[key] {
-			continue
-		}
-		seen[key] = true
-		owners = append(owners, owner)
-	}
-	return owners
-}
-
-func (s *Service) refreshDiscoveredRepos(ctx context.Context, cfg store.Config, outcome *pollOutcome) {
-	openRepoNames := sync.OnceValues(func() (map[string][]string, error) {
-		if outcome != nil && outcome.openPullsErr != nil {
-			return nil, outcome.openPullsErr
-		}
-		pulls, err := s.db.AllOpenPulls()
-		if err != nil {
-			return nil, err
-		}
-		byOwner := map[string][]string{}
-		for _, pull := range pulls {
-			name := strings.ToLower(pull.Repo)
-			if owner, _, ok := splitRepo(name); ok {
-				byOwner[owner] = append(byOwner[owner], name)
-			}
-		}
-		return byOwner, nil
-	})
-	for _, owner := range watchedOwners(cfg) {
-		key := strings.ToLower(owner)
-		s.mu.Lock()
-		last := s.discoveryAt[key]
-		due := last.IsZero() || s.now().Sub(last) >= time.Hour
-		wasAuthoritative := s.discoveryAuthoritative[key]
-		s.mu.Unlock()
-		if !due {
-			continue
-		}
-		repos, authoritative, err := s.github.ListOwnerRepos(ctx, owner)
-		if err != nil {
-			s.logOnce("discover "+owner, err)
-			if outcome != nil {
-				outcome.ownerFailure(err, s.now())
-			}
-			continue
-		}
-		if authoritative && s.db != nil {
-			byOwner, err := openRepoNames()
-			if err != nil {
-				s.logOnce("read open pulls for "+owner, err)
-				if outcome != nil {
-					outcome.openPullsErr = err
-					outcome.summary.FailureKind = "open_pulls"
-				}
-				continue
-			}
-			if err := s.recordOwnerVisibility(owner, repos, byOwner[key], wasAuthoritative); err != nil {
-				s.logOnce("save owner visibility for "+owner, err)
-				if outcome != nil {
-					outcome.ownerFailure(err, s.now())
-				}
-				continue
-			}
-		}
-		s.mu.Lock()
-		s.discoveryAt[key] = s.now()
-		s.discovered[key] = repos
-		s.discoveryAuthoritative[key] = authoritative
-		s.mu.Unlock()
-	}
-}
-
-const unknownVisibilityGrace = 10 * time.Minute
-
-func (s *Service) recordOwnerVisibility(owner string, repos []gh.Repo, openRepos []string, wasAuthoritative bool) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	prior, err := s.db.LoadOwnerWatchSnapshot(owner)
-	if err != nil {
-		return err
-	}
-	now := s.now()
-	seen := make(map[string]bool, len(repos))
-	private := map[string]bool{}
-	for _, repo := range repos {
-		name := strings.ToLower(discoveredRepoName(owner, repo))
-		seen[name] = true
-		if name != "" && repo.Private && !repo.Fork && !repo.Archived && !repo.Disabled {
-			private[name] = true
-		}
-	}
-	known := map[string]bool{}
-	for _, repo := range s.discovered[strings.ToLower(owner)] {
-		name := strings.ToLower(discoveredRepoName(owner, repo))
-		if name != "" {
-			known[name] = repo.Private && !repo.Fork && !repo.Archived && !repo.Disabled
-		}
-	}
-	if prior != nil {
-		for _, name := range prior.Private {
-			known[name] = true
-		}
-	}
-	missingPrivate := map[string]bool{}
-	next := store.OwnerWatchSnapshot{UnknownUntil: map[string]time.Time{}}
-	for _, name := range openRepos {
-		if seen[name] || s.pendingReconcile[name] {
-			continue
-		}
-		if known[name] || s.vanishedPrivate[name] {
-			private[name], missingPrivate[name] = true, true
-			continue
-		}
-		if _, knownVisibility := known[name]; knownVisibility {
-			continue
-		}
-		deadline := s.vanishedUnknown[name]
-		if deadline.IsZero() {
-			if prior != nil {
-				deadline = prior.UnknownUntil[name]
-			} else if !wasAuthoritative {
-				deadline = now.Add(unknownVisibilityGrace)
-			}
-		}
-		if deadline.After(now) {
-			next.UnknownUntil[name] = deadline
-		}
-	}
-	for name := range private {
-		next.Private = append(next.Private, name)
-	}
-	slices.Sort(next.Private)
-	if err := s.db.SaveOwnerWatchSnapshot(owner, next); err != nil {
-		return err
-	}
-	if s.vanishedPrivate == nil {
-		s.vanishedPrivate = map[string]bool{}
-	}
-	if s.vanishedUnknown == nil {
-		s.vanishedUnknown = map[string]time.Time{}
-	}
-	for name := range seen {
-		delete(s.vanishedPrivate, name)
-		delete(s.vanishedUnknown, name)
-	}
-	for _, repo := range repos {
-		if !repo.Fork && !repo.Archived && !repo.Disabled {
-			delete(s.pendingReconcile, strings.ToLower(discoveredRepoName(owner, repo)))
-		}
-	}
-	for name := range missingPrivate {
-		if !s.vanishedPrivate[name] && !s.repoAccess[name].Blocked {
-			delete(s.repoAccess, name)
-		}
-		s.vanishedPrivate[name] = true
-		delete(s.vanishedUnknown, name)
-	}
-	for name, deadline := range next.UnknownUntil {
-		s.vanishedUnknown[name] = deadline
-	}
-	return nil
-}
-
-func (s *Service) rememberPrivateInvitationLocked(owner, name string) error {
-	if s.db == nil {
-		return nil
-	}
-	snapshot, err := s.db.LoadOwnerWatchSnapshot(owner)
-	if err != nil {
-		return err
-	}
-	if snapshot == nil {
-		snapshot = &store.OwnerWatchSnapshot{}
-	}
-	if !slices.Contains(snapshot.Private, name) {
-		snapshot.Private = append(snapshot.Private, name)
-		slices.Sort(snapshot.Private)
-	}
-	delete(snapshot.UnknownUntil, name)
-	return s.db.SaveOwnerWatchSnapshot(owner, *snapshot)
-}
-
-func discoveredRepoName(owner string, repo gh.Repo) string {
-	if repo.FullName == "" && repo.Name != "" {
-		return owner + "/" + repo.Name
-	}
-	return repo.FullName
-}
-
-func (s *Service) effectiveWatchRepos(cfg store.Config) []store.RepoConfig {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.effectiveWatchReposLocked(cfg)
-}
-
-func (s *Service) WatchedRepoNames(cfg store.Config) []string {
-	repos := s.effectiveWatchRepos(cfg)
-	names := make([]string, 0, len(repos))
-	for _, repo := range repos {
-		names = append(names, repo.Name)
-	}
-	slices.Sort(names)
-	return names
-}
-
-func (s *Service) effectiveWatchReposLocked(cfg store.Config) []store.RepoConfig {
-	explicit := map[string]store.RepoConfig{}
-	excluded := map[string]bool{}
-	for _, repo := range cfg.Repos {
-		name := strings.TrimSpace(repo.Name)
-		if name == "" {
-			continue
-		}
-		if repo.EffectiveWatchMode() == store.RepoWatchExclude {
-			excluded[strings.ToLower(name)] = true
-		}
-	}
-	out := make([]store.RepoConfig, 0, len(cfg.Repos))
-	seen := map[string]bool{}
-	for _, repo := range cfg.Repos {
-		name := strings.TrimSpace(repo.Name)
-		if name == "" {
-			continue
-		}
-		key := strings.ToLower(name)
-		if excluded[key] {
-			continue
-		}
-		switch repo.EffectiveWatchMode() {
-		case store.RepoWatchInclude:
-			if seen[key] {
-				continue
-			}
-			repo.Watch = true
-			seen[key] = true
-			out = append(out, repo)
-		default:
-			explicit[key] = repo
-		}
-	}
-	for _, owner := range watchedOwners(cfg) {
-		listed := map[string]bool{}
-		for _, repo := range s.discovered[strings.ToLower(owner)] {
-			fullName := discoveredRepoName(owner, repo)
-			key := strings.ToLower(fullName)
-			listed[key] = true
-			if repo.Fork || repo.Archived || repo.Disabled {
-				continue
-			}
-			if fullName == "" || seen[key] || excluded[key] {
-				continue
-			}
-			seen[key] = true
-			entry := store.RepoConfig{Name: fullName, Watch: true}
-			if configured, ok := explicit[key]; ok {
-				entry = configured
-				entry.Watch = true
-			}
-			out = append(out, entry)
-		}
-		// Owner listings only prove visibility, not deletion.
-		for key, status := range s.repoAccess {
-			repoOwner, _, ok := splitRepo(key)
-			if !ok || !status.Blocked || !strings.EqualFold(repoOwner, owner) || listed[key] || seen[key] || excluded[key] ||
-				status.RenamedTo != "" || status.ExcludedFromOwnerWatch || !s.vanishedUnknown[key].IsZero() {
-				continue
-			}
-			entry := store.RepoConfig{Name: status.Repo, Watch: true}
-			if configured, ok := explicit[key]; ok {
-				entry = configured
-				entry.Watch = true
-			}
-			seen[key] = true
-			out = append(out, entry)
-		}
-	}
-	return out
-}
-
 func (s *Service) PollOnce(ctx context.Context) error {
 	cfg, settings, err := s.settings()
 	if err != nil {
 		if !s.db.Paused() && !errors.Is(err, context.Canceled) {
-			s.recordPoll(ctx, pollOutcome{summary: PollSummary{FailureKind: "settings"}})
+			s.w.RecordPoll(ctx, watch.PollOutcome{Summary: watch.PollSummary{FailureKind: "settings"}})
 		}
 		return err
 	}
@@ -929,122 +587,52 @@ func (s *Service) PollOnce(ctx context.Context) error {
 
 func (s *Service) pollOnceWithSettings(ctx context.Context, cfg store.Config, settings store.WatchSettings) error {
 	if s.db.Paused() {
-		s.recheckBlockedAccess(ctx, cfg)
+		s.w.RecheckBlockedAccess(ctx, cfg)
 		return nil
 	}
-	var outcome pollOutcome
-	s.refreshDiscoveredRepos(ctx, cfg, &outcome)
-	if s.checkRepoAccess(ctx, cfg) {
-		s.refreshDiscoveredRepos(ctx, cfg, &outcome)
+	var outcome watch.PollOutcome
+	s.w.RefreshDiscoveredRepos(ctx, cfg, &outcome)
+	if s.w.ProbeAccess(ctx, cfg) {
+		s.w.RefreshDiscoveredRepos(ctx, cfg, &outcome)
 	}
-	return s.pollPullsWithSettings(ctx, cfg, settings, s.effectiveWatchRepos(cfg), outcome)
+	return s.pollPullsWithSettings(ctx, cfg, settings, s.w.EffectiveWatchRepos(cfg), outcome)
 }
 
-func (s *Service) pollPullsWithSettings(ctx context.Context, cfg store.Config, settings store.WatchSettings, repos []store.RepoConfig, outcome pollOutcome) error {
+func (s *Service) pollPullsWithSettings(ctx context.Context, cfg store.Config, settings store.WatchSettings, repos []store.RepoConfig, outcome watch.PollOutcome) error {
 	if s.db.Paused() {
 		return nil
 	}
-	defer func() { s.recordPoll(ctx, outcome) }()
-	me, err := s.currentUser(ctx)
+	defer func() { s.w.RecordPoll(ctx, outcome) }()
+	me, err := s.w.CurrentUser(ctx)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
-			outcome.cancelled = true
+			outcome.Cancelled = true
 		} else {
-			if outcome.summary.FailureKind == "" {
-				outcome.summary.FailureKind = "identity"
+			if outcome.Summary.FailureKind == "" {
+				outcome.Summary.FailureKind = "identity"
 			}
-			outcome.recordRateError(err, s.now())
+			outcome.RecordRateError(err, s.now())
 		}
 		return err
 	}
-	if len(repos) <= 1 {
-		for _, repoCfg := range repos {
-			if s.accessBlocked(repoCfg.Name) {
-				continue
-			}
-			if remaining, reset, ok := s.github.RateLimit(); ok && remaining < 10 && reset.After(s.now()) {
-				outcome.summary.SkippedRepos++
-				outcome.rateLimited(reset, s.now())
-				break
-			}
-			if err := s.applyPolledRepo(ctx, settings, me, s.fetchRepoPulls(ctx, repoCfg)); err != nil {
-				s.logRepoError(repoCfg.Name, err)
-				outcome.repoFailure(repoCfg.Name, err, s.now())
-			}
+	results, fetched := s.w.FetchAllPulls(ctx, repos, &outcome)
+	for i, res := range results {
+		if !fetched[i] || res.Skipped {
+			continue
 		}
-	} else {
-		results := make([]polledRepoResult, len(repos))
-		fetched := make([]bool, len(repos))
-		workers := maxPollConcurrency
-		if len(repos) < workers {
-			workers = len(repos)
-		}
-		var gateReset time.Time
-		if remaining, reset, ok := s.github.RateLimit(); ok && reset.After(s.now()) {
-			budget := remaining - 10
-			if budget <= 0 {
-				workers = 0
-				gateReset = reset
-			} else if budget < workers {
-				workers = budget
-			}
-		}
-		if workers > 0 {
-			var nextIdx atomic.Int64
-			var rateLimited atomic.Bool
-			var gateOnce sync.Once
-			var wg sync.WaitGroup
-			for range workers {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					for {
-						if ctx.Err() != nil || rateLimited.Load() {
-							return
-						}
-						if remaining, reset, ok := s.github.RateLimit(); ok && remaining < 10 && reset.After(s.now()) {
-							gateOnce.Do(func() {
-								gateReset = reset
-								rateLimited.Store(true)
-							})
-							return
-						}
-						i := int(nextIdx.Add(1) - 1)
-						if i >= len(repos) {
-							return
-						}
-						if s.accessBlocked(repos[i].Name) {
-							continue
-						}
-						results[i] = s.fetchRepoPulls(ctx, repos[i])
-						fetched[i] = true
-					}
-				}()
-			}
-			wg.Wait()
-		}
-		for i, res := range results {
-			if !fetched[i] {
-				if !gateReset.IsZero() {
-					outcome.summary.SkippedRepos++
-					outcome.rateLimited(gateReset, s.now())
-				}
-				continue
-			}
-			if err := s.applyPolledRepo(ctx, settings, me, res); err != nil {
-				s.logRepoError(repos[i].Name, err)
-				outcome.repoFailure(repos[i].Name, err, s.now())
-			}
+		if err := s.applyPolledRepo(ctx, settings, me, res); err != nil {
+			s.logRepoError(repos[i].Name, err)
+			outcome.RepoFailure(repos[i].Name, err, s.now())
 		}
 	}
-	if outcome.openPullsErr == nil {
+	if outcome.OpenPullsErr == nil {
 		failed, err := s.reconcileVanishedRepos(ctx, repos, cfg)
 		if err != nil {
 			s.logOnce("reconcile open pulls", err)
-			outcome.summary.FailureKind = "open_pulls"
+			outcome.Summary.FailureKind = "open_pulls"
 		}
 		for repo, err := range failed {
-			outcome.repoFailure(repo, err, s.now())
+			outcome.RepoFailure(repo, err, s.now())
 		}
 	}
 	return nil
@@ -1066,57 +654,33 @@ func (s *Service) reconcileVanishedRepos(ctx context.Context, repos []store.Repo
 		watched[key] = true
 		byName[key] = repoCfg
 	}
-	knownOwner := map[string]bool{}
-	configuredOwners := map[string]bool{}
-	for _, owner := range watchedOwners(cfg) {
-		configuredOwners[strings.ToLower(owner)] = true
-	}
-	s.mu.Lock()
-	for owner := range configuredOwners {
-		if _, ok := s.discovered[owner]; ok && s.discoveryAuthoritative[owner] {
-			knownOwner[owner] = true
-		}
-	}
-	s.mu.Unlock()
-	vanished := map[string][]store.Pull{}
-	unwatched := map[string][]store.Pull{}
 	open := map[string]bool{}
+	rowsByRepo := map[string][]store.Pull{}
 	for _, pull := range pulls {
 		key := strings.ToLower(pull.Repo)
 		if pull.State != "open" {
 			continue
 		}
 		open[key] = true
-		if watched[key] {
-			continue
-		}
-		if repoExcluded(cfg, pull.Repo) {
-			unwatched[key] = append(unwatched[key], pull)
-			continue
-		}
-		owner, _, ok := splitRepo(key)
-		if ok && configuredOwners[owner] {
-			if !knownOwner[owner] {
-				continue
-			}
-			s.mu.Lock()
-			waitingForProbe := s.vanishedPrivate[key] || !s.vanishedUnknown[key].IsZero()
-			s.mu.Unlock()
-			if !waitingForProbe {
-				vanished[key] = append(vanished[key], pull)
-			}
-			continue
-		}
-		unwatched[key] = append(unwatched[key], pull)
+		rowsByRepo[key] = append(rowsByRepo[key], pull)
+	}
+	vanishedKeys, unwatchedKeys := s.w.ClassifyOpenRepos(cfg, repos, open)
+	vanished := map[string]bool{}
+	for _, key := range vanishedKeys {
+		vanished[key] = true
+	}
+	unwatched := map[string]bool{}
+	for _, key := range unwatchedKeys {
+		unwatched[key] = true
 	}
 	var failed map[string]error
-	for repo, pulls := range vanished {
+	for repo := range vanished {
 		owner, repoName, ok := splitRepo(repo)
 		if !ok {
 			continue
 		}
 		gitDir := repoGitDir(byName[repo], owner, repoName)
-		for _, stored := range pulls {
+		for _, stored := range rowsByRepo[repo] {
 			if err := s.closePull(ctx, repo, owner, repoName, gitDir, stored); err != nil {
 				if failed == nil {
 					failed = make(map[string]error)
@@ -1125,8 +689,8 @@ func (s *Service) reconcileVanishedRepos(ctx context.Context, repos []store.Repo
 			}
 		}
 	}
-	for repo, pulls := range unwatched {
-		for _, stored := range pulls {
+	for repo := range unwatched {
+		for _, stored := range rowsByRepo[repo] {
 			s.unwatchPull(repo, stored)
 		}
 	}
@@ -1135,15 +699,7 @@ func (s *Service) reconcileVanishedRepos(ctx context.Context, repos []store.Repo
 			s.logf("cancel requested jobs: %v", err)
 		}
 	}
-	s.mu.Lock()
-	for repo := range s.pendingReconcile {
-		_, wasClosed := vanished[repo]
-		_, wasUnwatched := unwatched[repo]
-		if watched[repo] || !open[repo] || wasUnwatched || (wasClosed && failed[repo] == nil) {
-			delete(s.pendingReconcile, repo)
-		}
-	}
-	s.mu.Unlock()
+	s.w.ReconcileDone(watched, open, vanished, unwatched, failed)
 	return failed, nil
 }
 
@@ -1313,49 +869,7 @@ func (w *logLineWriter) Write(p []byte) (int, error) {
 }
 
 func (s *Service) configuredWatchRepo(cfg store.Config, name string) bool {
-	owner, _, ok := splitRepo(name)
-	if !ok {
-		return false
-	}
-	if repoExcluded(cfg, name) {
-		return false
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, repo := range s.effectiveWatchReposLocked(cfg) {
-		if strings.EqualFold(repo.Name, name) {
-			return true
-		}
-	}
-	// A recovered watch job can predate discovery in this process, or belong
-	// to a private repository whose access probe confirmed it is still alive
-	// even when owner listings omitted it.
-	repoKey := strings.ToLower(name)
-	for _, watched := range watchedOwners(cfg) {
-		if !strings.EqualFold(watched, owner) {
-			continue
-		}
-		key := strings.ToLower(watched)
-		if s.discoveryAuthoritative[key] {
-			if s.vanishedPrivate[repoKey] || !s.vanishedUnknown[repoKey].IsZero() {
-				return true
-			}
-			if status, ok := s.repoAccess[repoKey]; ok &&
-				!status.ExcludedFromOwnerWatch &&
-				status.RenamedTo == "" &&
-				status.WriteReview == gh.AccessAvailable {
-				return true
-			}
-			return false
-		}
-		for _, repo := range s.discovered[key] {
-			if strings.EqualFold(discoveredRepoName(watched, repo), name) {
-				return false
-			}
-		}
-		return true
-	}
-	return false
+	return s.w.ConfiguredWatchRepo(cfg, name)
 }
 
 func (s *Service) hasPostedDraft(repo string, number int) bool {
@@ -1414,7 +928,7 @@ func (s *Service) watchJobOutOfScopeReason(ctx context.Context, cfg store.Config
 	}
 	switch settings.Who {
 	case "mine":
-		me, err := s.currentUser(ctx)
+		me, err := s.w.CurrentUser(ctx)
 		if err != nil {
 			return "", err
 		}
@@ -1425,7 +939,7 @@ func (s *Service) watchJobOutOfScopeReason(ctx context.Context, cfg store.Config
 		if pull.Tracked && s.hasPostedDraft(job.Repo, job.Number) {
 			return "", nil
 		}
-		me, err := s.currentUser(ctx)
+		me, err := s.w.CurrentUser(ctx)
 		if err != nil {
 			return "", err
 		}
@@ -1483,7 +997,7 @@ func (s *Service) autoPostDraft(ctx context.Context, job store.Job, draftID stri
 	}
 	postCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
-	posted, err := runner.Post(postCtx, runner.Deps{Config: cfg, Ledger: s.db, GitHub: s.github, SkipDraft: true, CanWriteReview: s.CanWriteReview, WriteReviewAvailable: s.writeReviewAvailable}, draftID, nil, func(store.Draft, string) bool { return true })
+	posted, err := runner.Post(postCtx, runner.Deps{Config: cfg, Ledger: s.db, GitHub: s.w.GitHub(), SkipDraft: true, CanWriteReview: s.CanWriteReview, WriteReviewAvailable: s.writeReviewAvailable}, draftID, nil, func(store.Draft, string) bool { return true })
 	if errors.Is(err, runner.ErrDraftPR) {
 		return outcome
 	}
@@ -1562,7 +1076,7 @@ func (s *Service) startJob(parent, jobParent context.Context, closeLane func(), 
 		if job.Request != "" {
 			_ = json.Unmarshal([]byte(job.Request), &request)
 		}
-		result, err := s.review(jobCtx, runner.Deps{Config: cfg, Ledger: s.db, GitHub: s.github, Pool: s.pool, Tracker: jobTracker{db: s.db, job: job.ID}, Stderr: &logLineWriter{logf: s.logf, tag: fmt.Sprintf("job %d", job.ID)}}, runner.PRRequest{Owner: owner, Repo: repoName, Number: job.Number, Model: request.Model, Effort: request.Effort, Plan: request.Plan, Timeout: request.Timeout, Full: request.Full, Intensity: request.Intensity})
+		result, err := s.review(jobCtx, runner.Deps{Config: cfg, Ledger: s.db, GitHub: s.w.GitHub(), Pool: s.pool, Tracker: jobTracker{db: s.db, job: job.ID}, Stderr: &logLineWriter{logf: s.logf, tag: fmt.Sprintf("job %d", job.ID)}}, runner.PRRequest{Owner: owner, Repo: repoName, Number: job.Number, Model: request.Model, Effort: request.Effort, Plan: request.Plan, Timeout: request.Timeout, Full: request.Full, Intensity: request.Intensity})
 		update := store.JobUpdate{}
 		if result.Model != "" {
 			update.Model = &result.Model
