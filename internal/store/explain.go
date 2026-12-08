@@ -22,6 +22,7 @@ type EffectiveSetting struct {
 	Value    string `json:"value"`
 	Source   string `json:"source"`
 	Explicit string `json:"explicit,omitempty"`
+	Note     string `json:"note,omitempty"`
 }
 
 func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
@@ -171,15 +172,15 @@ func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
 	wadd("watch.who", watch.Who, cfg.Watch.Who != "", cfg.Watch.Who)
 	wadd("watch.authors", strings.Join(watch.Authors, ","), cfg.Watch.Authors != nil, strings.Join(cfg.Watch.Authors, ","))
 	wadd("watch.debounce", watch.Debounce.String(), cfg.Watch.Debounce != "", cfg.Watch.Debounce)
-	maxJobsSource := "default"
 	maxJobsExplicit := ""
-	switch {
-	case cfg.Watch.MaxJobs != 0:
-		maxJobsSource, maxJobsExplicit = "config", fmt.Sprintf("%d", cfg.Watch.MaxJobs)
-	case cfg.Concurrency > 0:
-		maxJobsSource, maxJobsExplicit = "inherited from concurrency", fmt.Sprintf("%d", cfg.Concurrency)
+	if cfg.Watch.MaxJobs != 0 {
+		maxJobsExplicit = fmt.Sprintf("%d", cfg.Watch.MaxJobs)
 	}
-	add("watch.max_jobs", fmt.Sprintf("%d", watch.MaxJobs), maxJobsSource, maxJobsExplicit)
+	out = append(out, EffectiveSetting{
+		Key: "watch.max_jobs", Value: fmt.Sprintf("%d", watch.MaxJobs),
+		Source: "deprecated", Explicit: maxJobsExplicit,
+		Note: "watch.max_jobs is deprecated and ignored; concurrency now bounds concurrent reviews",
+	})
 	wadd("watch.job_timeout", watch.JobTimeout.String(), cfg.Watch.JobTimeout != "", cfg.Watch.JobTimeout)
 	waitExplicit := ""
 	if cfg.Watch.WaitForChecks != nil {
