@@ -9,71 +9,66 @@ import (
 	"time"
 
 	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/engine"
+	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/runner"
+	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
 
-func TestTerminalJobFirstSeenAfterBaselineNotifies(t *testing.T) {
+func TestTerminalAttemptFirstSeenAfterBaselineNotifies(t *testing.T) {
 	f := &fakeClient{status: api.Status{Language: "zh"}}
 	m := NewModel(f)
 	if _, err := m.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	f.jobs = []store.Job{{ID: 9, Repo: "o/r", Number: 7, Status: store.JobStatusDone, DraftID: "d1"}}
+	readyAttempt := testAttempt("a9", "o/r", 7, state.OutcomeSucceeded)
+	readyAttempt.DraftID = "d1"
+	f.attempts = []engine.AttemptView{readyAttempt}
 	f.drafts = []store.Draft{draft("d1")}
 	events, err := m.Refresh(context.Background())
 	if err != nil || len(events) != 1 {
 		t.Fatalf("done events %#v %v", events, err)
 	}
-	if _, ok := events[0].(EventDraftReady); !ok {
+	if got, ok := events[0].(EventDraftReady); !ok || got.AttemptID != "a9" {
 		t.Fatalf("event %#v", events[0])
 	}
 
 	m = NewModel(f)
-	f.jobs = nil
+	f.attempts = nil
 	_, _ = m.Refresh(context.Background())
-	f.jobs = []store.Job{{ID: 10, Repo: "o/r", Number: 7, Status: store.JobStatusError, Error: "boom"}}
+	f.attempts = []engine.AttemptView{testAttempt("a10", "o/r", 7, state.OutcomeFailed)}
+	f.attempts[0].Error = "boom"
 	events, _ = m.Refresh(context.Background())
 	if len(events) != 1 {
 		t.Fatalf("error events %#v", events)
 	}
-	if _, ok := events[0].(EventJobError); !ok {
+	if got, ok := events[0].(EventReviewError); !ok || got.AttemptID != "a10" {
 		t.Fatalf("event %#v", events[0])
 	}
 }
 
-func TestRetryClearsNotificationDedupe(t *testing.T) {
-	f := &fakeClient{status: api.Status{Language: "zh"}, jobs: []store.Job{{ID: 1, Repo: "o/r", Number: 7, Status: store.JobStatusRunning}}}
+func TestUniqueAttemptErrorsNotifyWithoutClearingDedupe(t *testing.T) {
+	f := &fakeClient{status: api.Status{Language: "zh"}, attempts: []engine.AttemptView{testRunningAttempt("a1", "o/r", 7)}}
 	m := NewModel(f)
 	_, _ = m.Refresh(context.Background())
-	f.jobs[0].Status = store.JobStatusError
-	f.jobs[0].Error = "first"
+	f.attempts[0].Outcome = state.OutcomeFailed
+	f.attempts[0].FinishedAt = time.Now()
+	f.attempts[0].Error = "first"
 	events, _ := m.Refresh(context.Background())
 	if len(events) != 1 {
 		t.Fatalf("first error %#v", events)
 	}
-	f.jobs[0].Status = store.JobStatusQueued
+	f.attempts = []engine.AttemptView{testRunningAttempt("a2", "o/r", 7)}
 	_, _ = m.Refresh(context.Background())
-	f.jobs[0].Status = store.JobStatusDone
-	f.jobs[0].DraftID = "d1"
-	f.drafts = []store.Draft{draft("d1")}
-	events, _ = m.Refresh(context.Background())
-	if len(events) != 1 {
-		t.Fatalf("ready after retry %#v", events)
-	}
-	if _, ok := events[0].(EventDraftReady); !ok {
-		t.Fatalf("ready event %#v", events[0])
-	}
-
-	f.jobs[0].Status = store.JobStatusRunning
-	_, _ = m.Refresh(context.Background())
-	f.jobs[0].Status = store.JobStatusError
-	f.jobs[0].Error = "second"
+	f.attempts[0].Outcome = state.OutcomeFailed
+	f.attempts[0].FinishedAt = time.Now()
+	f.attempts[0].Error = "second"
 	events, _ = m.Refresh(context.Background())
 	if len(events) != 1 {
 		t.Fatalf("second error %#v", events)
 	}
-	if got := events[0].(EventJobError).Error; got != "second" {
+	if got := events[0].(EventReviewError).Error; got != "second" {
 		t.Fatalf("second error event %#v", events[0])
 	}
 }
@@ -107,14 +102,24 @@ func TestActionErrorSurvivesRefreshAndConfirmStaysOpen(t *testing.T) {
 }
 
 func TestOldErrorOutOfScopeAndQueuedBadge(t *testing.T) {
-	old := time.Now().Add(-8 * 24 * time.Hour)
-	f := &fakeClient{status: api.Status{Language: "zh"}, jobs: []store.Job{{ID: 1, Repo: "old/repo", Number: 1, Status: store.JobStatusError, FinishedAt: &old}}}
+	oldAttempt := testAttempt("a1", "old/repo", 1, state.OutcomeFailed)
+	oldAttempt.FinishedAt = time.Now().Add(-8 * 24 * time.Hour)
+	view := testPRView("old/repo", 1)
+	view.Tracked = false
+	view.State = "closed"
+	view.Last = &oldAttempt
+	f := &fakeClient{status: api.Status{Language: "zh"}, prs: []engine.PRView{view}, attempts: []engine.AttemptView{oldAttempt}}
 	m := NewModel(f)
 	_, _ = m.Refresh(context.Background())
 	if len(m.Groups()) != 0 || m.TrayState() == StateError {
 		t.Fatalf("old error groups %#v state %v", m.Groups(), m.TrayState())
 	}
-	f.jobs = []store.Job{{ID: 2, Repo: "o/r", Number: 7, Status: store.JobStatusQueued}}
+
+	queued := testPRView("o/r", 7)
+	queued.Request = &state.Request{Via: "tray"}
+	queued.Action = policy.ActionWait
+	queued.Reason = policy.ReasonManualRequest
+	f = &fakeClient{status: api.Status{Language: "zh"}, prs: []engine.PRView{queued}}
 	m = NewModel(f)
 	_, _ = m.Refresh(context.Background())
 	if m.TrayState() != StateBusy {

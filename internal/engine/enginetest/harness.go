@@ -31,8 +31,10 @@ type Harness struct {
 	Cfg       store.Config
 	Dir       string
 
-	cancel context.CancelFunc
-	done   chan error
+	cancel  context.CancelFunc
+	done    chan error
+	ctx     context.Context
+	startFn func()
 }
 
 // Options customizes New.
@@ -41,6 +43,9 @@ type Options struct {
 	Config func(*store.Config)
 	// Now overrides the clock start.
 	Now time.Time
+	// NoAutoStart leaves the engine unstarted so the test can seed the
+	// attempt log first; call Start explicitly.
+	NoAutoStart bool
 }
 
 // New builds and starts an engine over a fresh state store in t.TempDir();
@@ -105,9 +110,24 @@ func New(t testing.TB, opts Options) *Harness {
 	ctx, cancel := context.WithCancel(context.Background())
 	h.cancel = cancel
 	h.done = make(chan error, 1)
-	go func() { h.done <- e.Run(ctx) }()
+	h.ctx = ctx
+	started := false
+	h.startFn = func() {
+		if started {
+			return
+		}
+		started = true
+		go func() { h.done <- e.Run(ctx) }()
+	}
+	if !opts.NoAutoStart {
+		h.startFn()
+		started = true
+	}
 	t.Cleanup(func() {
 		cancel()
+		if !started {
+			return
+		}
 		select {
 		case <-h.done:
 		case <-time.After(10 * time.Second):
@@ -115,6 +135,12 @@ func New(t testing.TB, opts Options) *Harness {
 		}
 	})
 	return h
+}
+
+// Start launches the engine after a NoAutoStart construction.
+func (h *Harness) Start() {
+	h.T.Helper()
+	h.startFn()
 }
 
 // Stop halts the engine early; cleanup is idempotent.

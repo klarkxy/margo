@@ -25,7 +25,7 @@ func TestPollRefreshRediscoversAfterProbeTimeout(t *testing.T) {
 			if ctx.Err() != nil {
 				t.Fatalf("replacement refresh used an expired context: %v", ctx.Err())
 			}
-			return []trayapp.Event{trayapp.EventJobError{}}, nil
+			return []trayapp.Event{trayapp.EventReviewError{}}, nil
 		}
 		events := pollRefresh(ctx, refresh, func(ctx context.Context) error {
 			discoveries++

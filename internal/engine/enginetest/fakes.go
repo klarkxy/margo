@@ -137,18 +137,20 @@ func (w *Watcher) Poll(ctx context.Context, cfg store.Config, openRepos map[stri
 	w.Mu.Lock()
 	w.Polls++
 	w.PollStarted <- struct{}{}
-	var result watch.Result
-	if len(w.Results) > 0 {
-		result = w.Results[0]
-		w.Results = w.Results[1:]
-	}
-	err := w.Err
 	release := w.Release
 	w.Mu.Unlock()
 	select {
 	case <-release:
 	case <-ctx.Done():
 	}
+	w.Mu.Lock()
+	var result watch.Result
+	if len(w.Results) > 0 {
+		result = w.Results[0]
+		w.Results = w.Results[1:]
+	}
+	err := w.Err
+	w.Mu.Unlock()
 	if result.Outcome == nil {
 		result.Outcome = &watch.PollOutcome{}
 	}

@@ -79,12 +79,12 @@ func TestServeStatusReportsRunningBuildWithoutOpeningDatabase(t *testing.T) {
 	if code := runServeStatus(context.Background(), &stdout, &stderr); code != 0 {
 		t.Fatalf("serve status exit = %d: %s", code, stderr.String())
 	}
-	want := "Service build: 0.1.0\nLoad: system 41%, margo 3%, subprocesses 0 active, workers 1/2, memory 57 MB, priority low\nDatabase schema: 4\n"
+	want := "Service build: 0.1.0\n" +
+		"Load: system 41%, margo 3%, subprocesses 0 active, workers 1/2, memory 57 MB, priority low\n" +
+		"Readiness: \nPaused: no\nRunning: 0/0, ready: 0\n" +
+		"Watch quota: 0/0 this hour, 0/0 today\n"
 	if got := stdout.String(); got != want {
 		t.Fatalf("serve status output = %q", got)
-	}
-	if got := stderr.String(); !strings.Contains(got, "Back up the database before restarting") {
-		t.Fatalf("serve status warning = %q", got)
 	}
 	if _, err := os.Stat(filepath.Join(state, "margo.db")); !os.IsNotExist(err) {
 		t.Fatalf("serve status should not open the database; stat err = %v", err)

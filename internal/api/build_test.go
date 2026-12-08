@@ -3,8 +3,6 @@ package api
 import (
 	"runtime/debug"
 	"testing"
-
-	"github.com/klarkxy/margo/internal/store"
 )
 
 func TestVersionFromBuildInfo(t *testing.T) {
@@ -40,14 +38,12 @@ func TestServiceBuildAndSchemaCompatibility(t *testing.T) {
 		local  string
 		want   Compatibility
 	}{
-		{"same", Status{Version: "v1.2.3", SchemaVersion: store.SchemaVersion}, "v1.2.3", NoVersionWarning},
-		{"different build formats", Status{Version: "v1.2.3", SchemaVersion: store.SchemaVersion}, "git-0123456789ab", NoVersionWarning},
-		{"unknown", Status{Version: "unknown", SchemaVersion: store.SchemaVersion}, "v1.2.3", NoVersionWarning},
-		{"older schema", Status{Version: "0.1.0", SchemaVersion: 4}, "v1.2.3", ServiceSchemaOlder},
-		{"newer schema", Status{Version: "v1.2.3", SchemaVersion: store.SchemaVersion + 1}, "v1.2.3", ServiceSchemaNewer},
-		{"legacy service", Status{Version: "0.1.0", SchemaVersion: store.SchemaVersion}, "v1.2.3", LegacyServiceBuild},
-		{"legacy service with unknown local build", Status{Version: "0.1.0", SchemaVersion: store.SchemaVersion}, "unknown", LegacyServiceBuild},
-		{"missing service build", Status{SchemaVersion: store.SchemaVersion}, "v1.2.3", ServiceBuildUnreported},
+		{"same", Status{Version: "v1.2.3"}, "v1.2.3", NoVersionWarning},
+		{"different build formats", Status{Version: "v1.2.3"}, "git-0123456789ab", NoVersionWarning},
+		{"unknown", Status{Version: "unknown"}, "v1.2.3", NoVersionWarning},
+		{"legacy service", Status{Version: "0.1.0"}, "v1.2.3", LegacyServiceBuild},
+		{"legacy service with unknown local build", Status{Version: "0.1.0"}, "unknown", LegacyServiceBuild},
+		{"missing service build", Status{}, "v1.2.3", ServiceBuildUnreported},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			buildVersion = tc.local

@@ -13,9 +13,12 @@ import (
 	"time"
 
 	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/perf"
+	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/runner"
+	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -32,14 +35,12 @@ const (
 
 type Client interface {
 	Status(ctx context.Context) (api.Status, error)
-	Jobs(ctx context.Context) ([]store.Job, error)
-	Job(ctx context.Context, id int64) (store.Job, error)
-	Pulls(ctx context.Context) ([]store.Pull, error)
+	PRs(ctx context.Context) ([]engine.PRView, error)
+	Attempts(ctx context.Context, limit int, before string) ([]engine.AttemptView, error)
+	RequestReview(ctx context.Context, pr string, params state.ReviewParams, via string) (state.PRKey, string, error)
+	CancelReview(ctx context.Context, pr string) error
 	Drafts(ctx context.Context) ([]store.DraftSummary, error)
 	DraftPreview(ctx context.Context, id string, drop []string) (store.Draft, string, error)
-	EnqueueJob(ctx context.Context, pr, model, effort, plan, timeout, intensity string, full bool) (int64, error)
-	RetryJob(ctx context.Context, id int64) error
-	DiscardJob(ctx context.Context, id int64) error
 	PostDraft(ctx context.Context, id string, drop []string) (runner.PostResult, error)
 	ReconcileDraft(ctx context.Context, id, intentID string) (runner.PostResult, error)
 	DiscardDraft(ctx context.Context, id string) error
@@ -53,39 +54,41 @@ type Client interface {
 	Perf(ctx context.Context) (perf.Snapshot, error)
 }
 
+var _ Client = (*api.Client)(nil)
+
 type Event interface{ trayEvent() }
 
 type EventDraftReady struct {
-	Repo     string
-	Number   int
-	DraftID  string
-	Findings int
-	JobID    int64
+	Repo      string
+	Number    int
+	DraftID   string
+	Findings  int
+	AttemptID string
 }
 
 type EventDraftPosted struct {
-	Repo     string
-	Number   int
-	DraftID  string
-	Findings int
-	JobID    int64
+	Repo      string
+	Number    int
+	DraftID   string
+	Findings  int
+	AttemptID string
 }
 
-type EventJobError struct {
-	Repo    string
-	Number  int
-	JobID   int64
-	Error   string
-	Publish bool
+type EventReviewError struct {
+	Repo      string
+	Number    int
+	AttemptID string
+	Error     string
+	Publish   bool
 }
 
 func (EventDraftReady) trayEvent()  {}
 func (EventDraftPosted) trayEvent() {}
-func (EventJobError) trayEvent()    {}
+func (EventReviewError) trayEvent() {}
 
 type notifyKey struct {
-	jobID int64
-	kind  string
+	attemptID string
+	kind      string
 }
 
 func resolvedDrafts(drafts []store.DraftSummary) map[string]bool {
@@ -98,9 +101,70 @@ func resolvedDrafts(drafts []store.DraftSummary) map[string]bool {
 	return resolved
 }
 
-func relevantError(job store.Job, resolved map[string]bool) bool {
-	return (job.Status == store.JobStatusError || (job.PublishStatus == store.JobPublishFailed && !resolved[job.DraftID])) &&
-		(job.FinishedAt == nil || time.Since(*job.FinishedAt) < 7*24*time.Hour)
+func attemptRunning(a engine.AttemptView) bool {
+	return a.Outcome == ""
+}
+
+func attemptDone(a engine.AttemptView) bool {
+	return a.Outcome == state.OutcomeSucceeded
+}
+
+func attemptError(a engine.AttemptView) bool {
+	return a.Outcome == state.OutcomeFailed || a.Outcome == state.OutcomeTimedOut
+}
+
+func attemptCanceled(a engine.AttemptView) bool {
+	return a.Outcome == state.OutcomeSuperseded || a.Outcome == state.OutcomeStopped || a.Outcome == state.OutcomeInterrupted
+}
+
+func attemptHistory(a engine.AttemptView) bool {
+	return attemptDone(a) || attemptCanceled(a)
+}
+
+func publishFailed(a engine.AttemptView) bool {
+	return a.Publish != nil && a.Publish.Status == "failed"
+}
+
+func publishPosted(a engine.AttemptView) bool {
+	return a.Publish != nil && a.Publish.Status == "posted"
+}
+
+func prQueued(view engine.PRView) bool {
+	return view.Running == nil && (view.Action == policy.ActionRun || (view.Request != nil && view.Reason != policy.ReasonRetryBackoff))
+}
+
+func prRetrying(view engine.PRView) bool {
+	return view.Reason == policy.ReasonRetryBackoff
+}
+
+func prQueuedOrRetrying(view engine.PRView) bool {
+	return prQueued(view) || prRetrying(view)
+}
+
+func attemptPRParts(a engine.AttemptView) (string, int) {
+	key, err := state.ParsePRKey(a.PR)
+	if err != nil {
+		return "", 0
+	}
+	return key.FullName(), key.Number
+}
+
+func relevantError(view engine.PRView, resolved map[string]bool) bool {
+	if view.Last == nil || view.Running != nil || view.Action == policy.ActionRun || view.Reason == policy.ReasonRetryBackoff {
+		return false
+	}
+	last := view.Last
+	if view.Head != "" && !strings.EqualFold(last.Head, view.Head) {
+		return false
+	}
+	if time.Since(last.FinishedAt) >= 7*24*time.Hour {
+		return false
+	}
+	return attemptError(*last) || (publishFailed(*last) && !resolved[last.DraftID])
+}
+
+func reviewedCurrentHead(view engine.PRView) bool {
+	return view.Last != nil && view.Head != "" && attemptDone(*view.Last) && strings.EqualFold(view.Last.Head, view.Head)
 }
 
 type State int
@@ -135,7 +199,8 @@ type PRItem struct {
 	Tracked             bool
 	ReviewedCurrentHead bool
 	Badge               Badge
-	Jobs                []store.Job
+	Attempts            []engine.AttemptView
+	View                engine.PRView
 	Summary             store.DraftSummary
 	Draft               store.Draft
 	HasDraft            bool
@@ -211,11 +276,11 @@ func (p panelFreshness) withConnectionError(err error) panelFreshness {
 }
 
 type refreshState struct {
-	jobs, pulls, drafts, metrics panelFreshness
-	perf                         panelFreshness
-	config                       panelFreshness
-	starting, startFailed        bool
-	startDiscovered              bool
+	attempts, prs, drafts, metrics panelFreshness
+	perf                           panelFreshness
+	config                         panelFreshness
+	starting, startFailed          bool
+	startDiscovered                bool
 }
 
 func (s refreshState) offlineLabel(err error) string {
@@ -286,8 +351,8 @@ type Model struct {
 	Quit           func()
 	WindowControls *WindowControls
 	status         api.Status
-	jobs           []store.Job
-	pulls          []store.Pull
+	attempts       []engine.AttemptView
+	prs            []engine.PRView
 	drafts         []store.DraftSummary
 	fullDrafts     map[string]store.Draft
 	fullDraftKeys  map[string]string
@@ -314,10 +379,10 @@ type Model struct {
 	unknownConfigKeys   []store.UnknownKey
 	effectiveErr        error
 
-	refresh               refreshState
-	notified              map[notifyKey]bool
-	jobNotificationsReady bool
-	draftNotificationJobs map[int64]store.Job
+	refresh                   refreshState
+	notified                  map[notifyKey]bool
+	attemptNotificationsReady bool
+	draftNotificationAttempts map[string]engine.AttemptView
 
 	SelectedRepo   string
 	SelectedNumber int
@@ -377,16 +442,17 @@ type Model struct {
 
 func NewModel(client Client) *Model {
 	return &Model{
-		client:           client,
-		notified:         map[notifyKey]bool{},
-		drops:            map[string]map[string]bool{},
-		draftGenerations: map[string]uint64{},
-		editingRepoPaths: map[string]bool{},
-		expanded:         map[string]bool{},
-		activePage:       PageWorkbench,
-		cfgSubPage:       ConfigSubModel,
-		themeMode:        2,
-		sidebarWidth:     350,
+		client:                    client,
+		notified:                  map[notifyKey]bool{},
+		draftNotificationAttempts: map[string]engine.AttemptView{},
+		drops:                     map[string]map[string]bool{},
+		draftGenerations:          map[string]uint64{},
+		editingRepoPaths:          map[string]bool{},
+		expanded:                  map[string]bool{},
+		activePage:                PageWorkbench,
+		cfgSubPage:                ConfigSubModel,
+		themeMode:                 2,
+		sidebarWidth:              350,
 	}
 }
 
@@ -433,20 +499,22 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 	fetchConfig := fetchDetails || m.configConnectionErr != nil
 	fetchPerf := m.windowVisible && m.activePage == PageTelemetry
 	m.mu.Unlock()
-	var jobs []store.Job
-	var pulls []store.Pull
+	var attempts []engine.AttemptView
+	var prs []engine.PRView
 	var drafts []store.DraftSummary
 	var cfgSnap api.ConfigSnapshot
 	var metrics api.Metrics
 	var perfSnap perf.Snapshot
 	var effSnap api.EffectiveConfig
-	var jobsErr, pullsErr, draftsErr, cfgErr, metricsErr, perfErr, effErr error
+	var attemptsErr, prsErr, draftsErr, cfgErr, metricsErr, perfErr, effErr error
 	var reads sync.WaitGroup
 	reads.Go(func() {
-		jobs, jobsErr = refreshRead(ctx, m.client.Jobs)
+		attempts, attemptsErr = refreshRead(ctx, func(ctx context.Context) ([]engine.AttemptView, error) {
+			return m.client.Attempts(ctx, 200, "")
+		})
 	})
 	reads.Go(func() {
-		pulls, pullsErr = refreshRead(ctx, m.client.Pulls)
+		prs, prsErr = refreshRead(ctx, m.client.PRs)
 	})
 	reads.Go(func() {
 		drafts, draftsErr = refreshRead(ctx, m.client.Drafts)
@@ -472,16 +540,16 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 	reads.Wait()
 
 	m.mu.Lock()
-	jobsFresh := jobsErr == nil
-	draftsFresh := jobsFresh && draftsErr == nil
-	oldJobs := map[int64]store.Job{}
-	if jobsFresh && m.jobNotificationsReady {
-		for _, job := range m.jobs {
-			oldJobs[job.ID] = job
+	attemptsFresh := attemptsErr == nil
+	draftsFresh := draftsErr == nil
+	oldAttempts := map[string]engine.AttemptView{}
+	if attemptsFresh && m.attemptNotificationsReady {
+		for _, attempt := range m.attempts {
+			oldAttempts[attempt.ID] = attempt
 		}
 	}
-	jobNotificationsReady := m.jobNotificationsReady
-	draftNotificationJobs := m.draftNotificationJobs
+	attemptNotificationsReady := m.attemptNotificationsReady
+	draftNotificationAttempts := m.draftNotificationAttempts
 	notified := make(map[notifyKey]bool, len(m.notified))
 	for key, value := range m.notified {
 		notified[key] = value
@@ -489,52 +557,57 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 	m.mu.Unlock()
 
 	openDrafts := map[string]store.DraftSummary{}
-	publishing := m.publishingDraftIDs(jobs, drafts)
+	draftSummaries := map[string]store.DraftSummary{}
+	publishing := m.publishingDraftIDs(prs, drafts)
 	for _, draft := range drafts {
+		draftSummaries[draft.ID] = draft
 		if actionableDraft(draft, publishing) {
 			openDrafts[draft.ID] = draft
 		}
 	}
 	type postedCandidate struct {
-		job store.Job
-		key notifyKey
+		attempt engine.AttemptView
+		key     notifyKey
 	}
 	var events []Event
-	var clearKeys []notifyKey
 	var markKeys []notifyKey
 	var postedCandidates []postedCandidate
-	if jobsFresh {
+	mark := func(key notifyKey) {
+		markKeys = append(markKeys, key)
+		notified[key] = true
+	}
+	if attemptsFresh && attemptNotificationsReady {
 		resolved := resolvedDrafts(drafts)
-		for _, job := range jobs {
-			draftKey := notifyKey{jobID: job.ID, kind: "draft"}
-			postedKey := notifyKey{jobID: job.ID, kind: "posted"}
-			errorKey := notifyKey{jobID: job.ID, kind: "error"}
-			if job.Status == store.JobStatusQueued || job.Status == store.JobStatusRunning {
-				clearKeys = append(clearKeys, draftKey, postedKey, errorKey)
-				delete(draftNotificationJobs, job.ID)
+		for _, attempt := range attempts {
+			draftKey := notifyKey{attemptID: attempt.ID, kind: "draft"}
+			postedKey := notifyKey{attemptID: attempt.ID, kind: "posted"}
+			errorKey := notifyKey{attemptID: attempt.ID, kind: "error"}
+			repo, number := attemptPRParts(attempt)
+			old, seen := oldAttempts[attempt.ID]
+			if attemptError(attempt) && (!seen || attemptRunning(old)) && !notified[errorKey] {
+				events = append(events, EventReviewError{Repo: repo, Number: number, AttemptID: attempt.ID, Error: attempt.Error})
+				mark(errorKey)
 			}
-			old, seen := oldJobs[job.ID]
-			if jobNotificationsReady && job.Status == store.JobStatusError && (!seen || old.Status != job.Status) && !notified[errorKey] {
-				events = append(events, EventJobError{Repo: job.Repo, Number: job.Number, JobID: job.ID, Error: job.Error})
-				markKeys = append(markKeys, errorKey)
-			}
-			if !draftsFresh || !jobNotificationsReady || job.Status != store.JobStatusDone {
+			if !draftsFresh {
 				continue
 			}
-			old, seen = draftNotificationJobs[job.ID]
-			if job.PublishStatus == store.JobPublishFailed {
-				if (!seen || old.PublishStatus != store.JobPublishFailed) && relevantError(job, resolved) && !notified[errorKey] {
-					events = append(events, EventJobError{Repo: job.Repo, Number: job.Number, JobID: job.ID, Error: job.PublishError, Publish: true})
-					markKeys = append(markKeys, errorKey)
+			oldDraft, draftSeen := draftNotificationAttempts[attempt.ID]
+			if publishFailed(attempt) && (!draftSeen || !publishFailed(oldDraft)) && !resolved[attempt.DraftID] && !notified[errorKey] {
+				events = append(events, EventReviewError{Repo: repo, Number: number, AttemptID: attempt.ID, Error: attempt.Publish.Error, Publish: true})
+				mark(errorKey)
+			}
+			if attemptDone(attempt) && (!draftSeen || !attemptDone(oldDraft)) && attempt.DraftID != "" {
+				if draft, ok := openDrafts[attempt.DraftID]; ok && !notified[draftKey] {
+					events = append(events, EventDraftReady{Repo: repo, Number: number, DraftID: attempt.DraftID, Findings: draft.PostableCount, AttemptID: attempt.ID})
+					mark(draftKey)
 				}
-				continue
 			}
-			if (!seen || old.Status != job.Status) && job.DraftID != "" {
-				if draft, ok := openDrafts[job.DraftID]; ok && !notified[draftKey] {
-					events = append(events, EventDraftReady{Repo: job.Repo, Number: job.Number, DraftID: job.DraftID, Findings: draft.PostableCount, JobID: job.ID})
-					markKeys = append(markKeys, draftKey)
-				} else if !ok && !notified[draftKey] && !notified[postedKey] {
-					postedCandidates = append(postedCandidates, postedCandidate{job: job, key: postedKey})
+			if publishPosted(attempt) && (!draftSeen || !publishPosted(oldDraft)) && !notified[postedKey] {
+				if summary, ok := draftSummaries[attempt.DraftID]; ok {
+					events = append(events, EventDraftPosted{Repo: repo, Number: number, DraftID: attempt.DraftID, Findings: summary.PostableCount, AttemptID: attempt.ID})
+					mark(postedKey)
+				} else if attempt.DraftID != "" {
+					postedCandidates = append(postedCandidates, postedCandidate{attempt: attempt, key: postedKey})
 				}
 			}
 		}
@@ -545,44 +618,44 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 			draftNotificationsComplete = false
 			break
 		}
-		draft, _, err := m.client.DraftPreview(ctx, candidate.job.DraftID, nil)
+		draft, _, err := m.client.DraftPreview(ctx, candidate.attempt.DraftID, nil)
 		if err != nil && ctx.Err() != nil {
 			draftNotificationsComplete = false
 			break
 		}
-		if err != nil || draft.Status != store.DraftPosted || draft.PublishIntent != nil {
+		if err != nil {
 			continue
 		}
-		events = append(events, EventDraftPosted{Repo: candidate.job.Repo, Number: candidate.job.Number, DraftID: candidate.job.DraftID, Findings: countPostable(draft.Findings), JobID: candidate.job.ID})
-		markKeys = append(markKeys, candidate.key)
+		repo, number := attemptPRParts(candidate.attempt)
+		events = append(events, EventDraftPosted{Repo: repo, Number: number, DraftID: candidate.attempt.DraftID, Findings: countPostable(draft.Findings), AttemptID: candidate.attempt.ID})
+		mark(candidate.key)
 	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for _, key := range clearKeys {
-		delete(m.notified, key)
-	}
 	for _, key := range markKeys {
 		m.notified[key] = true
 	}
 	m.status = status
-	m.refresh.jobs.record(jobsErr)
-	m.refresh.pulls.record(pullsErr)
+	m.refresh.attempts.record(attemptsErr)
+	m.refresh.prs.record(prsErr)
 	m.refresh.drafts.record(draftsErr)
-	if jobsErr == nil {
-		m.jobs = append([]store.Job(nil), jobs...)
-		m.jobNotificationsReady = true
+	if attemptsErr == nil {
+		m.attempts = append([]engine.AttemptView(nil), attempts...)
+		if !attemptNotificationsReady {
+			m.attemptNotificationsReady = true
+		}
 	}
-	if pullsErr == nil {
-		m.pulls = append([]store.Pull(nil), pulls...)
+	if prsErr == nil {
+		m.prs = append([]engine.PRView(nil), prs...)
 	}
 	if draftsErr == nil {
 		m.drafts = append([]store.DraftSummary(nil), drafts...)
 	}
-	if draftNotificationsComplete || (jobsFresh && !jobNotificationsReady) {
-		m.draftNotificationJobs = make(map[int64]store.Job, len(jobs))
-		for _, job := range jobs {
-			m.draftNotificationJobs[job.ID] = job
+	if attemptsFresh && (!attemptNotificationsReady || (draftsFresh && draftNotificationsComplete)) {
+		m.draftNotificationAttempts = make(map[string]engine.AttemptView, len(attempts))
+		for _, attempt := range attempts {
+			m.draftNotificationAttempts[attempt.ID] = attempt
 		}
 	}
 	if fetchConfig && m.cfgGen == cfgGen {
@@ -660,45 +733,50 @@ func (m *Model) setOffline(err error) {
 	}
 }
 
-func (m *Model) Snapshot() (api.Status, []store.Job, []store.Pull, []store.DraftSummary, error, bool) {
-	status, jobs, pulls, drafts, err, online, _ := m.refreshSnapshot()
-	return status, jobs, pulls, drafts, err, online
+func (m *Model) Snapshot() (api.Status, []engine.AttemptView, []engine.PRView, []store.DraftSummary, error, bool) {
+	status, attempts, prs, drafts, err, online, _ := m.refreshSnapshot()
+	return status, attempts, prs, drafts, err, online
 }
 
-func (m *Model) refreshSnapshot() (api.Status, []store.Job, []store.Pull, []store.DraftSummary, error, bool, refreshState) {
+func (m *Model) refreshSnapshot() (api.Status, []engine.AttemptView, []engine.PRView, []store.DraftSummary, error, bool, refreshState) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	refresh := m.refresh
-	refresh.jobs = refresh.jobs.withConnectionError(m.lastErr)
-	refresh.pulls = refresh.pulls.withConnectionError(m.lastErr)
+	refresh.attempts = refresh.attempts.withConnectionError(m.lastErr)
+	refresh.prs = refresh.prs.withConnectionError(m.lastErr)
 	refresh.drafts = refresh.drafts.withConnectionError(m.lastErr)
 	refresh.metrics = refresh.metrics.withConnectionError(m.lastErr)
 	refresh.perf = refresh.perf.withConnectionError(m.lastErr)
 	refresh.config.err = m.configLoadErrorLocked()
-	return m.status, append([]store.Job(nil), m.jobs...), append([]store.Pull(nil), m.pulls...), append([]store.DraftSummary(nil), m.drafts...), m.lastErr, m.online, refresh
+	return m.status, append([]engine.AttemptView(nil), m.attempts...), append([]engine.PRView(nil), m.prs...), append([]store.DraftSummary(nil), m.drafts...), m.lastErr, m.online, refresh
 }
 
-func (m *Model) publishingDraftIDs(jobs []store.Job, drafts []store.DraftSummary) map[string]bool {
+func prKeyForParts(repo string, number int) string {
+	return strings.ToLower(repo) + "#" + fmt.Sprint(number)
+}
+
+func (m *Model) publishingDraftIDs(prs []engine.PRView, drafts []store.DraftSummary) map[string]bool {
 	ids := make(map[string]bool)
 	m.mu.Lock()
 	if m.posting != nil {
 		ids[m.posting.draftID] = true
 	}
 	m.mu.Unlock()
-	intents := make(map[string]time.Time)
+	views := make(map[string]engine.PRView, len(prs))
+	for _, view := range prs {
+		views[prKeyForParts(view.Key.FullName(), view.Key.Number)] = view
+	}
 	for _, draft := range drafts {
 		if draft.Posting {
 			ids[draft.ID] = true
+			continue
 		}
-		if draft.HasPublishIntent {
-			intents[draft.ID] = draft.CreatedAt
+		view, ok := views[prKeyForParts(draft.Owner+"/"+draft.Repo, draft.Number)]
+		if !ok || !view.Publishing {
+			continue
 		}
-	}
-	for _, job := range jobs {
-		created, hasIntent := intents[job.DraftID]
-		if hasIntent && job.Kind == store.JobKindWatch && job.Status == store.JobStatusRunning && job.PublishStatus != store.JobPublishFailed &&
-			(job.StartedAt == nil || !job.StartedAt.After(created)) {
-			ids[job.DraftID] = true
+		if draft.HasPublishIntent || (view.Last != nil && view.Last.DraftID == draft.ID) {
+			ids[draft.ID] = true
 		}
 	}
 	return ids
@@ -783,7 +861,7 @@ func actionableDraft(draft store.DraftSummary, publishing map[string]bool) bool 
 }
 
 func (m *Model) TrayState() State {
-	status, jobs, _, drafts, _, online := m.Snapshot()
+	status, attempts, prs, drafts, _, online := m.Snapshot()
 	if !online {
 		return StateOffline
 	}
@@ -797,19 +875,24 @@ func (m *Model) TrayState() State {
 		}
 	}
 	resolved := resolvedDrafts(drafts)
-	for _, job := range jobs {
-		if relevantError(job, resolved) {
+	for _, view := range prs {
+		if relevantError(view, resolved) {
 			return StateError
 		}
 	}
-	publishing := m.publishingDraftIDs(jobs, drafts)
+	publishing := m.publishingDraftIDs(prs, drafts)
 	for _, draft := range drafts {
 		if actionableDraft(draft, publishing) {
 			return StatePending
 		}
 	}
-	for _, job := range jobs {
-		if job.Status == store.JobStatusRunning || job.Status == store.JobStatusQueued {
+	for _, attempt := range attempts {
+		if attemptRunning(attempt) {
+			return StateBusy
+		}
+	}
+	for _, view := range prs {
+		if view.Running != nil || prQueuedOrRetrying(view) {
 			return StateBusy
 		}
 	}
@@ -820,7 +903,7 @@ func (m *Model) TrayState() State {
 }
 
 func (m *Model) Tooltip() string {
-	status, jobs, _, drafts, err, online, refresh := m.refreshSnapshot()
+	status, attempts, prs, drafts, err, online, refresh := m.refreshSnapshot()
 	if !online {
 		label := refresh.offlineLabel(err)
 		tip := "Margo: " + m.Text(label)
@@ -831,18 +914,20 @@ func (m *Model) Tooltip() string {
 	}
 	var running, queued, pending, errorsCount int
 	resolved := resolvedDrafts(drafts)
-	for _, job := range jobs {
-		if job.Status == store.JobStatusRunning {
+	for _, attempt := range attempts {
+		if attemptRunning(attempt) {
 			running++
 		}
-		if job.Status == store.JobStatusQueued {
+	}
+	for _, view := range prs {
+		if prQueuedOrRetrying(view) {
 			queued++
 		}
-		if relevantError(job, resolved) {
+		if relevantError(view, resolved) {
 			errorsCount++
 		}
 	}
-	publishing := m.publishingDraftIDs(jobs, drafts)
+	publishing := m.publishingDraftIDs(prs, drafts)
 	for _, draft := range drafts {
 		if actionableDraft(draft, publishing) {
 			pending++
@@ -859,7 +944,7 @@ func (m *Model) Tooltip() string {
 	if health != nil {
 		lines = append(lines, m.discoveryHealthLabels(health)...)
 	}
-	if refresh.jobs.err != nil || refresh.pulls.err != nil || refresh.drafts.err != nil || refresh.config.err != nil ||
+	if refresh.attempts.err != nil || refresh.prs.err != nil || refresh.drafts.err != nil || refresh.config.err != nil ||
 		(m.WindowVisible() && refresh.metrics.err != nil) {
 		lines = append(lines, m.Text("refreshDegraded"))
 	}
@@ -867,44 +952,37 @@ func (m *Model) Tooltip() string {
 }
 
 func (m *Model) Groups() []RepoGroup {
-	_, jobs, pulls, drafts, _, _ := m.Snapshot()
+	_, attempts, prs, drafts, _, _ := m.Snapshot()
 	resolved := resolvedDrafts(drafts)
 	items := map[string]*PRItem{}
-	key := func(repo string, number int) string { return strings.ToLower(repo) + "#" + fmt.Sprint(number) }
 	ensure := func(repo string, number int) *PRItem {
-		k := key(repo, number)
+		k := prKeyForParts(repo, number)
 		if items[k] == nil {
 			items[k] = &PRItem{Repo: strings.ToLower(repo), Number: number, Eligible: true}
 		}
 		return items[k]
 	}
-	for _, pull := range pulls {
-		if !pull.Tracked || pull.State != "open" {
+	for _, view := range prs {
+		item := ensure(view.Key.FullName(), view.Key.Number)
+		item.Title = view.Title
+		item.Author = view.Author
+		item.HTMLURL = view.HTMLURL
+		item.HeadSHA = view.Head
+		item.Eligible = view.Eligible
+		item.Tracked = view.Tracked
+		item.View = view
+		item.ReviewedCurrentHead = reviewedCurrentHead(view)
+	}
+	for _, attempt := range attempts {
+		repo, number := attemptPRParts(attempt)
+		if repo == "" {
 			continue
 		}
-		item := ensure(pull.Repo, pull.Number)
-		item.Title = pull.Title
-		item.Author = pull.Author
-		item.HTMLURL = pull.HTMLURL
-		item.HeadSHA = pull.HeadSHA
-		item.Eligible = pull.Eligible
-		item.Tracked = true
-	}
-	for _, job := range jobs {
-		include := job.Status == store.JobStatusQueued || job.Status == store.JobStatusRunning || relevantError(job, resolved)
-		isHistory := job.Status == store.JobStatusDone || job.Status == store.JobStatusCanceled
-		item := items[key(job.Repo, job.Number)]
-		if item != nil && job.Status == store.JobStatusDone && item.HeadSHA != "" && strings.EqualFold(job.HeadSHA, item.HeadSHA) {
-			item.ReviewedCurrentHead = true
-		}
-		if item == nil && include {
-			item = ensure(job.Repo, job.Number)
-		}
-		if item != nil && (include || (item.Tracked && isHistory)) {
-			item.Jobs = append(item.Jobs, job)
+		if item := items[prKeyForParts(repo, number)]; item != nil {
+			item.Attempts = append(item.Attempts, attempt)
 		}
 	}
-	publishing := m.publishingDraftIDs(jobs, drafts)
+	publishing := m.publishingDraftIDs(prs, drafts)
 	for _, draft := range drafts {
 		if publishing[draft.ID] {
 			item := ensure(draft.Owner+"/"+draft.Repo, draft.Number)
@@ -912,7 +990,7 @@ func (m *Model) Groups() []RepoGroup {
 			continue
 		}
 		if draft.Status == store.DraftPosted && !draft.HasPublishIntent {
-			if item := items[key(draft.Owner+"/"+draft.Repo, draft.Number)]; item != nil && item.HeadSHA != "" && strings.EqualFold(draft.HeadSHA, item.HeadSHA) {
+			if item := items[prKeyForParts(draft.Owner+"/"+draft.Repo, draft.Number)]; item != nil && item.HeadSHA != "" && strings.EqualFold(draft.HeadSHA, item.HeadSHA) {
 				item.ReviewedCurrentHead = true
 			}
 			continue
@@ -935,26 +1013,32 @@ func (m *Model) Groups() []RepoGroup {
 		}
 	}
 	groups := map[string][]PRItem{}
-	const maxTrackedHistoryJobs = 3
-	for _, item := range items {
+	const maxTrackedHistoryAttempts = 3
+	for key, item := range items {
+		trackedOpen := item.View.Tracked && item.View.State == "open"
+		include := trackedOpen || item.View.Running != nil || prQueuedOrRetrying(item.View) || relevantError(item.View, resolved) ||
+			item.hasDraftWork() || len(item.publishingDrafts) != 0
+		if !include {
+			delete(items, key)
+			continue
+		}
 		if item.HasDraft && item.hasPublishWorkAt(item.Summary.HeadSHA) {
 			item.Summary = store.DraftSummary{}
 			item.HasDraft = false
 		}
-		sort.Slice(item.Jobs, func(i, j int) bool { return item.Jobs[i].ID > item.Jobs[j].ID })
-		if len(item.Jobs) > maxTrackedHistoryJobs {
-			filtered := item.Jobs[:0]
+		if len(item.Attempts) > maxTrackedHistoryAttempts {
+			filtered := item.Attempts[:0]
 			historyCount := 0
-			for _, job := range item.Jobs {
-				if !relevantError(job, resolved) && (job.Status == store.JobStatusDone || job.Status == store.JobStatusCanceled) {
-					if historyCount >= maxTrackedHistoryJobs {
+			for _, attempt := range item.Attempts {
+				if attemptHistory(attempt) {
+					if historyCount >= maxTrackedHistoryAttempts {
 						continue
 					}
 					historyCount++
 				}
-				filtered = append(filtered, job)
+				filtered = append(filtered, attempt)
 			}
-			item.Jobs = filtered
+			item.Attempts = filtered
 		}
 		item.Badge = badgeFor(*item, resolved)
 		groups[item.Repo] = append(groups[item.Repo], *item)
@@ -1007,26 +1091,17 @@ func groupRank(g RepoGroup) int {
 }
 
 func badgeFor(item PRItem, resolved map[string]bool) Badge {
-	for _, job := range item.Jobs {
-		if relevantError(job, resolved) {
-			return BadgeError
-		}
+	if relevantError(item.View, resolved) {
+		return BadgeError
 	}
 	if item.hasDraftWork() {
 		return BadgePending
 	}
-	if len(item.publishingDrafts) != 0 {
+	if len(item.publishingDrafts) != 0 || item.View.Running != nil {
 		return BadgeRunning
 	}
-	for _, job := range item.Jobs {
-		if job.Status == store.JobStatusRunning {
-			return BadgeRunning
-		}
-	}
-	for _, job := range item.Jobs {
-		if job.Status == store.JobStatusQueued {
-			return BadgeQueued
-		}
+	if prQueuedOrRetrying(item.View) {
+		return BadgeQueued
 	}
 	if !item.Eligible {
 		return BadgeManual
@@ -1146,18 +1221,19 @@ func (m *Model) ActionError() error {
 
 func (m *Model) Enqueue(ctx context.Context, repo string, number int, intensity string) error {
 	m.beginAction()
-	_, err := m.client.EnqueueJob(ctx, repo+"#"+fmt.Sprint(number), "", "", "", "", intensity, false)
+	_, _, err := m.client.RequestReview(ctx, repo+"#"+fmt.Sprint(number), state.ReviewParams{Intensity: intensity}, "tray")
 	return m.record(err)
 }
 
-func (m *Model) RetryJob(ctx context.Context, id int64) error {
+func (m *Model) Retry(ctx context.Context, repo string, number int) error {
 	m.beginAction()
-	return m.record(m.client.RetryJob(ctx, id))
+	_, _, err := m.client.RequestReview(ctx, repo+"#"+fmt.Sprint(number), state.ReviewParams{}, "tray")
+	return m.record(err)
 }
 
-func (m *Model) DiscardJob(ctx context.Context, id int64) error {
+func (m *Model) Cancel(ctx context.Context, repo string, number int) error {
 	m.beginAction()
-	return m.record(m.client.DiscardJob(ctx, id))
+	return m.record(m.client.CancelReview(ctx, repo+"#"+fmt.Sprint(number)))
 }
 
 func (m *Model) DiscardDraft(ctx context.Context, id string) error {
@@ -1194,19 +1270,32 @@ func (m *Model) Resume(ctx context.Context) error {
 	return m.record(m.client.Resume(ctx))
 }
 
+func (m *Model) hasRelevantErrorPR() bool {
+	_, _, prs, drafts, _, _, _ := m.refreshSnapshot()
+	resolved := resolvedDrafts(drafts)
+	for _, view := range prs {
+		if relevantError(view, resolved) {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *Model) RetryAll(ctx context.Context) error {
 	m.beginAction()
-	jobs, err := m.client.Jobs(ctx)
+	prs, err := m.client.PRs(ctx)
 	if err != nil {
 		return m.record(err)
 	}
+	_, _, _, drafts, _, _, _ := m.refreshSnapshot()
+	resolved := resolvedDrafts(drafts)
 	var errs []error
-	for _, job := range jobs {
-		if job.Status != store.JobStatusError {
+	for _, view := range prs {
+		if !relevantError(view, resolved) {
 			continue
 		}
-		if err := m.client.RetryJob(ctx, job.ID); err != nil {
-			errs = append(errs, fmt.Errorf("job %d: %w", job.ID, err))
+		if _, _, err := m.client.RequestReview(ctx, view.Key.String(), state.ReviewParams{}, "tray"); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", view.Key.String(), err))
 		}
 	}
 	return m.record(errors.Join(errs...))
@@ -1436,7 +1525,6 @@ type configForm struct {
 	WatchAuthors       string
 	WatchOwners        string
 	WatchDebounce      string
-	WatchMaxJobs       string
 	WatchTimeout       string
 	WatchAutoPost      bool
 	WatchWaitForChecks bool
@@ -1549,7 +1637,6 @@ func newConfigForm(cfg store.Config) configForm {
 		WatchAuthors:       strings.Join(authors, ", "),
 		WatchOwners:        strings.Join(cfg.Watch.Owners, ", "),
 		WatchDebounce:      cfg.Watch.Debounce,
-		WatchMaxJobs:       intToStr(cfg.Watch.MaxJobs),
 		WatchTimeout:       cfg.Watch.JobTimeout,
 		WatchAutoPost:      cfg.Watch.AutoPost,
 		WatchWaitForChecks: cfg.Watch.WaitForChecks == nil || *cfg.Watch.WaitForChecks,
@@ -1600,10 +1687,6 @@ func (f configForm) toConfig(base store.Config) (store.Config, error) {
 	if err != nil {
 		return store.Config{}, err
 	}
-	maxJobs, err := parseOptInt(f.WatchMaxJobs, "watch.max_jobs")
-	if err != nil {
-		return store.Config{}, err
-	}
 	perHour, err := parseOptInt(f.LimitPerHour, "watch.limits.per_hour")
 	if err != nil {
 		return store.Config{}, err
@@ -1651,7 +1734,6 @@ func (f configForm) toConfig(base store.Config) (store.Config, error) {
 	cfg.Watch.Authors = authors
 	cfg.Watch.Owners = owners
 	cfg.Watch.Debounce = strings.TrimSpace(f.WatchDebounce)
-	cfg.Watch.MaxJobs = maxJobs
 	cfg.Watch.JobTimeout = strings.TrimSpace(f.WatchTimeout)
 	cfg.Watch.AutoPost = f.WatchAutoPost
 	waitForChecks := f.WatchWaitForChecks
@@ -1783,7 +1865,13 @@ func (m *Model) JumpToLimits() {
 
 func (m *Model) EnqueueCustom(ctx context.Context, pr, model, effort, intensity string, full bool) error {
 	m.beginAction()
-	_, err := m.client.EnqueueJob(ctx, strings.TrimSpace(pr), strings.TrimSpace(model), strings.TrimSpace(effort), "", "", intensity, full)
+	params := state.ReviewParams{
+		Model:     strings.TrimSpace(model),
+		Effort:    strings.TrimSpace(effort),
+		Intensity: intensity,
+		Full:      full,
+	}
+	_, _, err := m.client.RequestReview(ctx, strings.TrimSpace(pr), params, "tray")
 	return m.record(err)
 }
 
@@ -2208,15 +2296,6 @@ func allDisplayRoles(raw string) []string {
 		}
 	}
 	return out
-}
-
-func hasActiveOrRecentErrorJob(jobs []store.Job) bool {
-	for _, j := range jobs {
-		if j.Status == store.JobStatusRunning || j.Status == store.JobStatusQueued || (j.Status == store.JobStatusError && relevantError(j, nil)) {
-			return true
-		}
-	}
-	return false
 }
 
 func (m *Model) postableCounts(draft store.Draft) (kept, total int) {

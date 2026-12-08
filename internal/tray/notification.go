@@ -11,6 +11,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -21,7 +22,7 @@ type notificationDetail struct {
 	notice  string
 	draft   *store.Draft
 	preview string
-	job     *store.Job
+	attempt *engine.AttemptView
 }
 
 func (n *notificationDetail) pullURL() string {
@@ -38,14 +39,14 @@ func (n *notificationDetail) prOnly() *notificationDetail {
 func (m *Model) OpenNotification(ctx context.Context, event Event) {
 	var repo, draftID string
 	var number int
-	var jobID int64
+	var attemptID string
 	switch e := event.(type) {
 	case EventDraftReady:
 		repo, number, draftID = e.Repo, e.Number, e.DraftID
 	case EventDraftPosted:
 		repo, number, draftID = e.Repo, e.Number, e.DraftID
-	case EventJobError:
-		repo, number, jobID = e.Repo, e.Number, e.JobID
+	case EventReviewError:
+		repo, number, attemptID = e.Repo, e.Number, e.AttemptID
 	default:
 		return
 	}
@@ -73,18 +74,26 @@ func (m *Model) OpenNotification(ctx context.Context, event Event) {
 			if err == nil && draft.ID == draftID && strings.EqualFold(draft.Owner+"/"+draft.Repo, repo) && draft.Number == number {
 				result.draft = &draft
 			}
-		case jobID != 0:
-			var job store.Job
-			job, err = m.client.Job(ctx, jobID)
-			if err == nil && job.ID == jobID && strings.EqualFold(job.Repo, repo) && job.Number == number {
-				result.job = &job
+		case attemptID != "":
+			m.mu.Lock()
+			for _, attempt := range m.attempts {
+				if attempt.ID != attemptID {
+					continue
+				}
+				attemptRepo, attemptNumber := attemptPRParts(attempt)
+				if strings.EqualFold(attemptRepo, repo) && attemptNumber == number {
+					copy := attempt
+					result.attempt = &copy
+				}
+				break
 			}
+			m.mu.Unlock()
 		}
-		if result.draft == nil && result.job == nil {
+		if result.draft == nil && result.attempt == nil {
 			result.notice = "notificationMissing"
 			var apiErr *api.Error
 			if err != nil && !(errors.As(err, &apiErr) && apiErr.Status == http.StatusNotFound) &&
-				!errors.Is(err, store.ErrDraftNotFound) && !errors.Is(err, store.ErrJobNotFound) {
+				!errors.Is(err, store.ErrDraftNotFound) {
 				result.notice = "notificationLoadFailed"
 			}
 		}
@@ -130,8 +139,8 @@ func (m *Model) notificationObject(c *ui.Context, target *notificationDetail) {
 		switch {
 		case target.loading:
 			ui.Text(c, m.Text("notificationLoading")).TextColor(pal.Muted)
-		case target.job != nil:
-			m.jobRow(c, *target.job, false)
+		case target.attempt != nil:
+			m.attemptRow(c, *target.attempt, false)
 		case target.draft != nil:
 			draft := target.draft
 			ui.Text(c, fmt.Sprintf("%s: %s", m.Text("notificationDraft"), draft.ID)).FontSize(16).Bold().TextColor(pal.Text)

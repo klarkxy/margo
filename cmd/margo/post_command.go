@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
-	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -12,12 +11,9 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
-	"time"
 
-	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/runner"
-	"github.com/klarkxy/margo/internal/store"
 )
 
 func parseDropIDs(text string) []string {
@@ -31,60 +27,6 @@ func stdinIsTerminal(stdin io.Reader) bool {
 	}
 	info, err := file.Stat()
 	return err == nil && info.Mode()&os.ModeCharDevice != 0
-}
-
-var newGitHubClient = gh.NewClientFor
-
-func postAccessGuard(ctx context.Context, github *gh.Client, configuredUser string) func(string, string) error {
-	var local *gh.RepoAccess
-	return func(owner, repo string) error {
-		fullName := owner + "/" + repo
-		if local == nil {
-			var check *gh.AccessCheck
-			statusCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-			daemon, err := api.DiscoverContext(statusCtx)
-			if err == nil {
-				var status api.Status
-				status, err = daemon.Status(statusCtx)
-				snapshot, configErr := daemon.Config(statusCtx)
-				if err == nil && configErr == nil && !snapshot.RestartRequired &&
-					strings.EqualFold(strings.TrimSpace(configuredUser), snapshot.ActiveGitHubUser) {
-					cancel()
-					for _, access := range status.RepoAccess {
-						if !strings.EqualFold(access.Repo, fullName) {
-							continue
-						}
-						identityCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-						check = github.NewAccessCheck(identityCtx)
-						cancel()
-						if login := check.Reviewer(); login != "" && strings.EqualFold(access.Reviewer, login) {
-							if access.Blocked {
-								return blockedPostError(access)
-							}
-							return nil
-						}
-						break
-					}
-				}
-			}
-			cancel()
-			probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			if check == nil {
-				check = github.NewAccessCheck(probeCtx)
-			}
-			access := check.Repo(probeCtx, owner, repo, time.Now(), true)
-			cancel()
-			local = &access
-		}
-		if local.Blocked {
-			return blockedPostError(*local)
-		}
-		return nil
-	}
-}
-
-func blockedPostError(access gh.RepoAccess) error {
-	return fmt.Errorf("%w: review access for %s is blocked; check %s", runner.ErrRefused, access.Repo, access.SettingsURL)
 }
 
 func runPost(args []string) int {
@@ -123,20 +65,20 @@ func runPostIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "stdin is not a terminal; pass --yes to post")
 		return 2
 	}
-	db, err := store.Open()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	client, code := mustServiceClient(ctx, stderr)
+	if client == nil {
+		return code
+	}
+	draftID := fs.Arg(0)
+	draft, _, err := client.Draft(ctx, draftID)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return exitCode(err)
 	}
-	defer db.Close()
-	draftID := fs.Arg(0)
 	var intentID string
 	if *reconcile {
-		draft, err := db.LoadDraft(draftID)
-		if err != nil {
-			fmt.Fprintln(stderr, err)
-			return exitCode(err)
-		}
 		if draft.PublishIntent == nil {
 			if draft.Posted != nil {
 				fmt.Fprintf(stderr, "No publish intent to reconcile; review %d is already recorded. %s\n", draft.Posted.ReviewID, draft.Posted.HTMLURL)
@@ -146,61 +88,42 @@ func runPostIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			return exitCode(runner.ErrRefused)
 		}
 		intentID = draft.PublishIntent.ID
-	}
-	cfg, err := store.LoadConfig()
-	if err != nil {
-		fmt.Fprintln(stderr, err)
-		return 1
-	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	client, err := newGitHubClient(ctx, cfg.GitHub.User)
-	if err != nil {
-		fmt.Fprintln(stderr, err)
-		return 1
-	}
-	aborted := false
-	confirm := func(draft store.Draft, preview string) bool {
-		if draft.RetryDrops != nil && *yes && drops == nil {
+	} else {
+		if len(draft.RetryDrops) > 0 && *yes && drops == nil {
 			fmt.Fprintln(stderr, "A rejected publish was cleared. Run margo post "+draftID+" to preview and confirm with the saved exclusions, or specify --drop explicitly with --yes for a fresh publish.")
-			aborted = true
-			return false
+			return exitCode(runner.ErrRefused)
+		}
+		_, preview, err := client.DraftPreview(ctx, draftID, drops)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return exitCode(err)
 		}
 		if !*asJSON {
 			fmt.Fprint(stdout, preview)
 		}
-		if *yes {
-			return true
+		if !*yes {
+			fmt.Fprintf(stdout, "Post this review to %s/%s#%d? [y/N] ", draft.Owner, draft.Repo, draft.Number)
+			answer, readErr := bufio.NewReader(stdin).ReadString('\n')
+			if readErr != nil && len(answer) == 0 {
+				fmt.Fprintln(stdout, "Post aborted.")
+				return exitCode(runner.ErrRefused)
+			}
+			answer = strings.ToLower(strings.TrimSpace(answer))
+			if answer != "y" && answer != "yes" {
+				fmt.Fprintln(stdout, "Post aborted.")
+				return exitCode(runner.ErrRefused)
+			}
 		}
-		fmt.Fprintf(stdout, "Post this review to %s/%s#%d? [y/N] ", draft.Owner, draft.Repo, draft.Number)
-		answer, readErr := bufio.NewReader(stdin).ReadString('\n')
-		if readErr != nil && len(answer) == 0 {
-			fmt.Fprintln(stdout, "Post aborted.")
-			aborted = true
-			return false
-		}
-		answer = strings.ToLower(strings.TrimSpace(answer))
-		if answer != "y" && answer != "yes" {
-			fmt.Fprintln(stdout, "Post aborted.")
-			aborted = true
-			return false
-		}
-		return true
 	}
-	deps := runner.Deps{Config: cfg, Ledger: db, GitHub: client, Stderr: stderr}
 	var result runner.PostResult
 	if *reconcile {
-		deps.RetryForbiddenPublishWrites = true
-		result, err = runner.Reconcile(ctx, deps, draftID, intentID)
+		result, err = client.ReconcileDraft(ctx, draftID, intentID)
 	} else {
-		deps.CanWriteReview = postAccessGuard(ctx, client, cfg.GitHub.User)
-		result, err = runner.Post(ctx, deps, draftID, drops, confirm)
+		result, err = client.PostDraft(ctx, draftID, drops)
 	}
-	code := 0
+	code = 0
 	if err != nil {
-		if !(aborted && errors.Is(err, runner.ErrRefused)) {
-			fmt.Fprintln(stderr, err)
-		}
+		fmt.Fprintln(stderr, err)
 		code = exitCode(err)
 		if result.ReviewID == 0 {
 			return code
@@ -237,3 +160,5 @@ func runPostIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 	return code
 }
+
+var newGitHubClient = gh.NewClientFor

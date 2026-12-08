@@ -4,7 +4,6 @@ import (
 	"runtime/debug"
 
 	"github.com/klarkxy/margo/internal/llm"
-	"github.com/klarkxy/margo/internal/store"
 )
 
 const unknownBuild = "unknown"
@@ -53,10 +52,6 @@ const (
 
 func (s Status) Compatibility() Compatibility {
 	switch {
-	case s.SchemaVersion > 0 && s.SchemaVersion < store.SchemaVersion:
-		return ServiceSchemaOlder
-	case s.SchemaVersion > store.SchemaVersion:
-		return ServiceSchemaNewer
 	case s.Version == llm.Version:
 		return LegacyServiceBuild
 	case s.Version == "":

@@ -258,6 +258,7 @@ func New(opts Options) (*Engine, error) {
 		loggedOnce: map[string]bool{},
 		loopDone:   make(chan struct{}),
 	}
+	e.publishSnapshot("starting")
 	return e, nil
 }
 

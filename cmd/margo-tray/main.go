@@ -6,9 +6,7 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"os/exec"
 	"os/signal"
-	"path/filepath"
 	"runtime"
 	"sync"
 	"syscall"
@@ -17,9 +15,11 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/perf"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/serve"
+	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 	trayapp "github.com/klarkxy/margo/internal/tray"
 )
@@ -45,26 +45,33 @@ func (h *clientHolder) Status(ctx context.Context) (api.Status, error) {
 	}
 	return c.Status(ctx)
 }
-func (h *clientHolder) Jobs(ctx context.Context) ([]store.Job, error) {
+func (h *clientHolder) PRs(ctx context.Context) ([]engine.PRView, error) {
 	c, e := h.get()
 	if e != nil {
 		return nil, e
 	}
-	return c.Jobs(ctx)
+	return c.PRs(ctx)
 }
-func (h *clientHolder) Job(ctx context.Context, id int64) (store.Job, error) {
-	c, e := h.get()
-	if e != nil {
-		return store.Job{}, e
-	}
-	return c.Job(ctx, id)
-}
-func (h *clientHolder) Pulls(ctx context.Context) ([]store.Pull, error) {
+func (h *clientHolder) Attempts(ctx context.Context, limit int, before string) ([]engine.AttemptView, error) {
 	c, e := h.get()
 	if e != nil {
 		return nil, e
 	}
-	return c.Pulls(ctx)
+	return c.Attempts(ctx, limit, before)
+}
+func (h *clientHolder) RequestReview(ctx context.Context, pr string, params state.ReviewParams, via string) (state.PRKey, string, error) {
+	c, e := h.get()
+	if e != nil {
+		return state.PRKey{}, "", e
+	}
+	return c.RequestReview(ctx, pr, params, via)
+}
+func (h *clientHolder) CancelReview(ctx context.Context, pr string) error {
+	c, e := h.get()
+	if e != nil {
+		return e
+	}
+	return c.CancelReview(ctx, pr)
 }
 func (h *clientHolder) Drafts(ctx context.Context) ([]store.DraftSummary, error) {
 	c, e := h.get()
@@ -79,27 +86,6 @@ func (h *clientHolder) DraftPreview(ctx context.Context, id string, drop []strin
 		return store.Draft{}, "", e
 	}
 	return c.DraftPreview(ctx, id, drop)
-}
-func (h *clientHolder) EnqueueJob(ctx context.Context, pr, m, ef, p, t, in string, full bool) (int64, error) {
-	c, e := h.get()
-	if e != nil {
-		return 0, e
-	}
-	return c.EnqueueJob(ctx, pr, m, ef, p, t, in, full)
-}
-func (h *clientHolder) RetryJob(ctx context.Context, id int64) error {
-	c, e := h.get()
-	if e != nil {
-		return e
-	}
-	return c.RetryJob(ctx, id)
-}
-func (h *clientHolder) DiscardJob(ctx context.Context, id int64) error {
-	c, e := h.get()
-	if e != nil {
-		return e
-	}
-	return c.DiscardJob(ctx, id)
 }
 func (h *clientHolder) PostDraft(ctx context.Context, id string, drop []string) (runner.PostResult, error) {
 	c, e := h.get()
@@ -180,39 +166,16 @@ func (h *clientHolder) Perf(ctx context.Context) (perf.Snapshot, error) {
 	return c.Perf(ctx)
 }
 
-func spawnService() error {
-	exe, err := os.Executable()
-	if err != nil {
-		return err
-	}
-	state, err := store.StateDir()
-	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(state, 0o700); err != nil {
-		return err
-	}
-	logFile, err := os.OpenFile(filepath.Join(state, "serve.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-	if err != nil {
-		return err
-	}
-	defer logFile.Close()
-	cmd := exec.Command(exe, "serve")
-	cmd.Stdout = logFile
-	cmd.Stderr = logFile
-	configureServiceProcess(cmd)
-	if err := cmd.Start(); err != nil {
-		return err
-	}
-	return cmd.Process.Release()
-}
-
 func discoverOrStart(ctx context.Context) (*api.Client, bool, error) {
 	client, err := api.DiscoverContext(ctx)
 	if err == nil || !errors.Is(err, api.ErrNotRunning) {
 		return client, false, err
 	}
-	if err := spawnService(); err != nil {
+	exe, exeErr := os.Executable()
+	if exeErr != nil {
+		return nil, true, exeErr
+	}
+	if err := api.StartService(exe); err != nil {
 		return nil, true, err
 	}
 	deadline := time.Now().Add(10 * time.Second)

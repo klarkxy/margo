@@ -106,8 +106,8 @@ func TestConfigExplain(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit %d: %s", code, out)
 	}
-	if !strings.Contains(out, "watch.max_jobs") || !strings.Contains(out, "inherited from concurrency") {
-		t.Errorf("explain output missing inheritance: %q", out)
+	if !strings.Contains(out, "watch.max_jobs") || !strings.Contains(out, "deprecated") {
+		t.Errorf("explain output missing deprecation: %q", out)
 	}
 	if !strings.Contains(out, "idle_timeout = max silence") {
 		t.Errorf("missing time-limit footer: %q", out)

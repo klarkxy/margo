@@ -4,10 +4,11 @@ import (
 	"context"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/finding"
+	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -79,23 +80,21 @@ func TestPostableCountsExcludesInvestigate(t *testing.T) {
 	}
 }
 
-func TestGroupsCapsHistoryAndExcludesExpiredErrorsAndDiscarded(t *testing.T) {
-	now := time.Now().UTC()
-	oldErrTime := now.Add(-8 * 24 * time.Hour)
-	recentErrTime := now.Add(-1 * time.Hour)
+func TestGroupsCapsHistoryAndKeepsRunningAndErrorAttempts(t *testing.T) {
+	pr := testPRView("o/r", 7)
+	pr.Title = "Tracked PR"
+	recentErr := testAttempt("a8", "o/r", 7, state.OutcomeFailed)
+	recentErr.Error = "recent"
+	pr.Last = &recentErr
 	fc := &fakeClient{
-		pulls: []store.Pull{
-			{Repo: "o/r", Number: 7, State: "open", Tracked: true, Title: "Tracked PR", HeadSHA: "abc", Eligible: true},
-		},
-		jobs: []store.Job{
-			{ID: 1, Repo: "o/r", Number: 7, Status: store.JobStatusError, FinishedAt: &oldErrTime, Error: "expired"},
-			{ID: 2, Repo: "o/r", Number: 7, Status: store.JobStatusDiscarded, Error: "discarded"},
-			{ID: 3, Repo: "o/r", Number: 7, Status: store.JobStatusDone},
-			{ID: 4, Repo: "o/r", Number: 7, Status: store.JobStatusCanceled, Error: "context canceled"},
-			{ID: 5, Repo: "o/r", Number: 7, Status: store.JobStatusDone},
-			{ID: 6, Repo: "o/r", Number: 7, Status: store.JobStatusDone},
-			{ID: 7, Repo: "o/r", Number: 7, Status: store.JobStatusRunning},
-			{ID: 8, Repo: "o/r", Number: 7, Status: store.JobStatusError, FinishedAt: &recentErrTime, Error: "recent"},
+		prs: []engine.PRView{pr},
+		attempts: []engine.AttemptView{
+			recentErr,
+			testRunningAttempt("a7", "o/r", 7),
+			testAttempt("a6", "o/r", 7, state.OutcomeSucceeded),
+			testAttempt("a5", "o/r", 7, state.OutcomeSucceeded),
+			testAttempt("a4", "o/r", 7, state.OutcomeStopped),
+			testAttempt("a3", "o/r", 7, state.OutcomeSucceeded),
 		},
 	}
 	m := NewModel(fc)
@@ -107,21 +106,16 @@ func TestGroupsCapsHistoryAndExcludesExpiredErrorsAndDiscarded(t *testing.T) {
 		t.Fatalf("unexpected groups: %+v", groups)
 	}
 	item := groups[0].Items[0]
-	// Expect IDs: 8 (recent error), 7 (running), 6 (done), 5 (done), 4 (canceled) -> 5 total.
-	// ID 3 (4th history), ID 2 (discarded), and ID 1 (expired >7d error) must be excluded.
-	wantIDs := []int64{8, 7, 6, 5, 4}
-	if len(item.Jobs) != len(wantIDs) {
-		t.Fatalf("got %d jobs (%+v), want %d", len(item.Jobs), item.Jobs, len(wantIDs))
+	wantIDs := []string{"a8", "a7", "a6", "a5", "a4"}
+	if len(item.Attempts) != len(wantIDs) {
+		t.Fatalf("got %d attempts (%+v), want %d", len(item.Attempts), item.Attempts, len(wantIDs))
 	}
 	for i, id := range wantIDs {
-		if item.Jobs[i].ID != id {
-			t.Fatalf("job[%d].ID = %d, want %d", i, item.Jobs[i].ID, id)
+		if item.Attempts[i].ID != id {
+			t.Fatalf("attempt[%d].ID = %s, want %s", i, item.Attempts[i].ID, id)
 		}
 	}
-	if !hasActiveOrRecentErrorJob(item.Jobs) {
-		t.Fatal("expected hasActiveOrRecentErrorJob to be true")
-	}
-	if hasActiveOrRecentErrorJob(item.Jobs[2:]) {
-		t.Fatal("expected history-only jobs to return false for hasActiveOrRecentErrorJob")
+	if item.Badge != BadgeError {
+		t.Fatalf("badge = %s, want %s", item.Badge, BadgeError)
 	}
 }

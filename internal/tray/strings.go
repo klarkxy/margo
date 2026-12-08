@@ -13,10 +13,8 @@ var stringTable = map[string]map[string]string{
 		"serviceStartFailed": "服务启动失败",
 		"serviceStartHelp":   "请检查缓存目录下的 state/serve.log，然后重试。",
 
-		"serviceBuild":          "%s · 架构 %s",
+		"serviceBuild":          "%s",
 		"serviceUnknownVersion": "未知",
-		"serviceOlderSchema":    "服务报告的数据库架构较旧。备份后用新版重启服务；迁移后的备份不能用于回退架构。",
-		"serviceNewerSchema":    "数据库架构较新。请更新托盘，并用支持该架构的版本重启服务。",
 		"serviceLegacyBuild":    "运行中的服务构建版本（%s）早于此发行版。请使用更新后的程序重启服务。",
 		"serviceNoBuild":        "运行中的服务未报告构建版本。请使用更新后的程序重启服务。",
 
@@ -49,6 +47,8 @@ var stringTable = map[string]map[string]string{
 		"hideWindow":       "关闭到托盘",
 		"openAtLogin":      "开机启动",
 		"pull requests":    "PR 列表",
+		"prs":              "PR 列表",
+		"attempts":         "审查尝试",
 		"empty":            "暂无 PR",
 		"running":          "运行中",
 		"queued":           "排队中",
@@ -187,9 +187,10 @@ var stringTable = map[string]map[string]string{
 		"qKeepDays":         "日志保留天数",
 		"qAllJobs":          "全部",
 		"qDone":             "完成",
-		"qNoJobs":           "暂无任务",
+		"qNoJobs":           "暂无审查尝试",
 		"qInspectPR":        "查看",
 		"qJobAttempts":      "尝试次数：%d",
+		"qRetryCount":       "重试：%d",
 		"qNotBefore":        "不早于：%s",
 		"qHeartbeatOld":     "直接任务心跳已过期；执行状态未知",
 		"qHeartbeatNone":    "直接任务无心跳记录；执行状态未知",
@@ -305,6 +306,7 @@ var stringTable = map[string]map[string]string{
 		"stageChangedAt":   "阶段更新时间：%s",
 		"autoPostPosted":   "已自动发布",
 		"autoPostFailed":   "自动发布失败",
+		"autoPostSkipped":  "已跳过自动发布",
 
 		"repoAccessTitle":               "审查账号的仓库访问权限",
 		"repoAccessOperations":          "读取 PR：%s · 提交审查：%s",
@@ -326,10 +328,8 @@ var stringTable = map[string]map[string]string{
 		"serviceStartFailed": "サービスの起動に失敗",
 		"serviceStartHelp":   "キャッシュディレクトリの state/serve.log を確認してから再試行してください。",
 
-		"serviceBuild":          "%s · スキーマ %s",
+		"serviceBuild":          "%s",
 		"serviceUnknownVersion": "不明",
-		"serviceOlderSchema":    "サービスが報告した DB スキーマは古いです。バックアップ後に更新版で再起動してください。移行後のバックアップではスキーマを元に戻せません。",
-		"serviceNewerSchema":    "DB スキーマが新しいです。トレイを更新し、このスキーマに対応するバージョンでサービスを再起動してください。",
 		"serviceLegacyBuild":    "実行中のサービスのビルド（%s）はこのリリースより古いです。更新版でサービスを再起動してください。",
 		"serviceNoBuild":        "実行中のサービスはビルド情報を報告しません。更新版でサービスを再起動してください。",
 
@@ -362,6 +362,8 @@ var stringTable = map[string]map[string]string{
 		"hideWindow":       "トレイに閉じる",
 		"openAtLogin":      "ログイン時に起動",
 		"pull requests":    "PR 一覧",
+		"prs":              "PR 一覧",
+		"attempts":         "レビュー試行",
 		"empty":            "PR なし",
 		"running":          "実行中",
 		"queued":           "待機中",
@@ -500,9 +502,10 @@ var stringTable = map[string]map[string]string{
 		"qKeepDays":         "ログ保持日数",
 		"qAllJobs":          "すべて",
 		"qDone":             "完了",
-		"qNoJobs":           "ジョブなし",
+		"qNoJobs":           "レビュー試行なし",
 		"qInspectPR":        "表示",
 		"qJobAttempts":      "試行回数：%d",
+		"qRetryCount":       "再試行：%d",
 		"qNotBefore":        "実行の下限時刻：%s",
 		"qHeartbeatOld":     "直接実行のハートビートが期限切れです。実行状態は不明です",
 		"qHeartbeatNone":    "直接実行のハートビートがありません。実行状態は不明です",
@@ -618,6 +621,7 @@ var stringTable = map[string]map[string]string{
 		"stageChangedAt":   "ステージ更新時刻：%s",
 		"autoPostPosted":   "自動投稿済み",
 		"autoPostFailed":   "自動投稿に失敗",
+		"autoPostSkipped":  "自動投稿をスキップ",
 
 		"repoAccessTitle":               "レビューアカウントのリポジトリアクセス",
 		"repoAccessOperations":          "PR の読み取り：%s · レビューの送信：%s",
@@ -639,10 +643,8 @@ var stringTable = map[string]map[string]string{
 		"serviceStartFailed": "Service failed to start",
 		"serviceStartHelp":   "Check state/serve.log in the Margo cache directory, then retry.",
 
-		"serviceBuild":          "%s · schema %s",
+		"serviceBuild":          "%s",
 		"serviceUnknownVersion": "unknown",
-		"serviceOlderSchema":    "The service reports an older schema. Back up before restarting with the updated binary; a post-migration backup cannot roll back the schema.",
-		"serviceNewerSchema":    "The database schema is newer. Update the tray and restart the service with a build that supports this schema.",
 		"serviceLegacyBuild":    "The running service build (%s) predates this release. Restart the service with the updated binary.",
 		"serviceNoBuild":        "The running service does not report its build. Restart the service with the updated binary.",
 
@@ -675,6 +677,8 @@ var stringTable = map[string]map[string]string{
 		"hideWindow":       "Close to tray",
 		"openAtLogin":      "Open at login",
 		"pull requests":    "Pull requests",
+		"prs":              "Pull requests",
+		"attempts":         "Review attempts",
 		"empty":            "No pull requests",
 		"running":          "Running",
 		"queued":           "Queued",
@@ -813,9 +817,10 @@ var stringTable = map[string]map[string]string{
 		"qKeepDays":         "Log Retention",
 		"qAllJobs":          "All",
 		"qDone":             "Done",
-		"qNoJobs":           "No jobs",
+		"qNoJobs":           "No review attempts",
 		"qInspectPR":        "Inspect",
 		"qJobAttempts":      "Attempts: %d",
+		"qRetryCount":       "Retry: %d",
 		"qNotBefore":        "Not before: %s",
 		"qHeartbeatOld":     "Direct job heartbeat expired; execution status unknown",
 		"qHeartbeatNone":    "Direct job heartbeat missing; execution status unknown",
@@ -931,6 +936,7 @@ var stringTable = map[string]map[string]string{
 		"stageChangedAt":   "Stage changed: %s",
 		"autoPostPosted":   "Auto-posted",
 		"autoPostFailed":   "Auto-post failed",
+		"autoPostSkipped":  "Auto-post skipped",
 
 		"repoAccessTitle":               "Reviewer repository access",
 		"repoAccessOperations":          "Read PRs: %s · Submit reviews: %s",
@@ -996,7 +1002,7 @@ func NotificationText(language string, event Event) (title, body, id string) {
 		} else {
 			body = fmt.Sprintf(table["draftReady"], ref, event.Findings)
 		}
-		return "Margo", body, "draft:" + event.DraftID
+		return "Margo", body, "attempt:" + event.AttemptID
 	case EventDraftPosted:
 		ref := prRef(event.Repo, event.Number)
 		if event.Findings == 0 {
@@ -1012,13 +1018,13 @@ func NotificationText(language string, event Event) (title, body, id string) {
 		} else {
 			body = fmt.Sprintf(table["draftPosted"], ref, event.Findings)
 		}
-		return "Margo", body, "draft:" + event.DraftID
-	case EventJobError:
+		return "Margo", body, "attempt:" + event.AttemptID
+	case EventReviewError:
 		key := "jobError"
 		if event.Publish {
 			key = "jobPublishError"
 		}
-		return "Margo", fmt.Sprintf(table[key], prRef(event.Repo, event.Number), firstLine(event.Error)), fmt.Sprintf("job:%d", event.JobID)
+		return "Margo", fmt.Sprintf(table[key], prRef(event.Repo, event.Number), firstLine(event.Error)), "attempt:" + event.AttemptID
 	}
 	return "Margo", "", ""
 }

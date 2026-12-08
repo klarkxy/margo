@@ -584,3 +584,24 @@ func TestConcurrentSaveAndAppend(t *testing.T) {
 		t.Errorf("lines = %d, want 100 intact lines", got)
 	}
 }
+
+func TestValidAttemptID(t *testing.T) {
+	for _, tc := range []struct {
+		id   string
+		want bool
+	}{
+		{"0000000000001aaaaaaaa", true},
+		{"legacy-12", true},
+		{"legacy-0", true},
+		{"legacy-", false},
+		{"legacy--1", false},
+		{"legacy-01x", false},
+		{"", false},
+		{"0000000000001aaaaa", false},
+		{"0000000000001aaaaag", false},
+	} {
+		if got := ValidAttemptID(tc.id); got != tc.want {
+			t.Errorf("ValidAttemptID(%q)=%v want %v", tc.id, got, tc.want)
+		}
+	}
+}
