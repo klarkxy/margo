@@ -43,15 +43,20 @@ func TestTelemetryKPIScopeAndLabels(t *testing.T) {
 	if val != "75.0%" {
 		t.Fatalf("success value = %q, want 75.0%%", val)
 	}
-	for _, want := range []string{"3/4", "ERR 1", "RUN 1", "Q 2", "CXL 1"} {
+	for _, want := range []string{"3/4", "Failed 1"} {
 		if !strings.Contains(sub, want) {
 			t.Fatalf("success sub %q missing %q", sub, want)
+		}
+	}
+	for _, unwanted := range []string{"RUN 1", "Q 2", "CXL 1"} {
+		if strings.Contains(sub, unwanted) {
+			t.Fatalf("success sub %q should omit %q", sub, unwanted)
 		}
 	}
 
 	// Zero finished jobs with queued jobs must show "--", not 0%.
 	queuedOnlyVal, queuedOnlySub := m.telemetrySuccessKPI(api.Metrics{TotalJobs: 2, QueuedJobs: 2}, loaded)
-	if queuedOnlyVal != "--" || !strings.Contains(queuedOnlySub, "0/0") || !strings.Contains(queuedOnlySub, "Q 2") {
+	if queuedOnlyVal != "--" || !strings.Contains(queuedOnlySub, "0/0") || strings.Contains(queuedOnlySub, "Q 2") {
 		t.Fatalf("queued-only success KPI = (%q, %q)", queuedOnlyVal, queuedOnlySub)
 	}
 
@@ -60,13 +65,13 @@ func TestTelemetryKPIScopeAndLabels(t *testing.T) {
 		t.Fatalf("en uAvgSpeed = %q, want end-to-end label", m.Text("uAvgSpeed"))
 	}
 	speedVal, speedSub := m.telemetrySpeedKPI(metrics, loaded)
-	if speedVal != "32.0 tok/s" || !strings.Contains(speedSub, "E2E avg") {
+	if speedVal != "32.0 tok/s" || !strings.Contains(speedSub, "Avg duration") {
 		t.Fatalf("speed KPI = (%q, %q)", speedVal, speedSub)
 	}
 
 	// Partial usage coverage uses finished jobs (2/4) so canceled jobs with usage don't dilute the gap.
 	tokVal, tokSub := m.telemetryTokensKPI(metrics, loaded)
-	if tokVal != "2.4K" || !strings.Contains(tokSub, "2/4 (2 missing)") {
+	if tokVal != "2.4K" || !strings.Contains(tokSub, "In 2.0K · Out 400") || strings.Contains(tokSub, "2/4") {
 		t.Fatalf("partial tokens KPI = (%q, %q)", tokVal, tokSub)
 	}
 	gap := m.telemetryUsageGapLine(metrics)
@@ -85,7 +90,7 @@ func TestTelemetryKPIScopeAndLabels(t *testing.T) {
 		t.Fatalf("missing-usage cache KPI = %q, want '--'", missCacheVal)
 	}
 
-	// Unloaded initial state says loading instead of confirmed "no data" or "0/0 · ERR 0".
+	// Unloaded initial state says loading instead of confirmed "no data" or "0/0".
 	unloaded := panelFreshness{}
 	loadLine, loadStale := m.telemetryFreshnessLine(unloaded)
 	if loadStale || !strings.Contains(loadLine, "Loading") {
@@ -100,7 +105,7 @@ func TestTelemetryKPIScopeAndLabels(t *testing.T) {
 		t.Fatalf("unloaded success KPI = (%q, %q)", loadSuccVal, loadSuccSub)
 	}
 
-	// Initial fetch error before any load must show "--" (not "Loading" or "0/0 · ERR 0").
+	// Initial fetch error before any load must show "--" (not "Loading" or "0/0").
 	initErr := panelFreshness{err: errors.New("connection refused")}
 	errTokVal, errTokSub := m.telemetryTokensKPI(api.Metrics{}, initErr)
 	if errTokVal != "--" || errTokSub != "--" {
@@ -119,7 +124,7 @@ func TestTelemetryKPIScopeAndLabels(t *testing.T) {
 		CacheHitRate: 0.75,
 	}
 	legTokVal, legTokSub := m.telemetryTokensKPI(legacy, loaded)
-	if legTokVal != "2.4K" || !strings.Contains(legTokSub, "IN 2.0K / OUT 400") {
+	if legTokVal != "2.4K" || !strings.Contains(legTokSub, "In 2.0K · Out 400") {
 		t.Fatalf("legacy tokens KPI = (%q, %q)", legTokVal, legTokSub)
 	}
 	legCacheVal, _ := m.telemetryCacheKPI(legacy, loaded)
@@ -157,7 +162,7 @@ func TestTelemetryFreshnessStaleAndRecovery(t *testing.T) {
 		t.Fatalf("initial metricsLoadState = %+v, want fresh with timestamp", initial)
 	}
 	line, stale := m.telemetryFreshnessLine(initial)
-	if stale || !strings.Contains(line, "Recorded PR jobs only") || !strings.Contains(line, initial.lastSuccess.Local().Format("2006-01-02 15:04:05")) {
+	if stale || line != "" {
 		t.Fatalf("freshness line = (%q, stale=%v)", line, stale)
 	}
 

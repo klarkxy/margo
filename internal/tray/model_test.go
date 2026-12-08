@@ -74,9 +74,20 @@ func TestRepoAccessPanelFromDaemonStatus(t *testing.T) {
 	if got := m.repoAccessText(status.RepoAccess[0]); got != "Read PRs: Available · Submit reviews: Pending invitation · Polling, scheduling and publishing paused" {
 		t.Fatal(got)
 	}
-	_ = ui.Render(func(c *ui.Context) { m.repoAccessPanel(c, status.RepoAccess) }, 900, 300, 1)
+	tester := ui.NewTester(func(c *ui.Context) { m.repoAccessPanel(c, status.RepoAccess) }, 900, 300)
+	if !tester.HasText(repoAccessHeading(access)) {
+		t.Fatalf("actionable repo access row missing: %+v", access)
+	}
+	quiet := access
+	quiet.Blocked = false
+	quiet.ReadPulls = gh.AccessAvailable
+	quiet.WriteReview = gh.AccessAvailable
+	tester = ui.NewTester(func(c *ui.Context) { m.repoAccessPanel(c, []gh.RepoAccess{quiet}) }, 900, 300)
+	if tester.HasText(m.Text("repoAccessTitle")) || tester.HasText(quiet.Repo) {
+		t.Fatalf("non-actionable repo access row should not render: %+v", quiet)
+	}
 	access.Reviewer = ""
-	if got, want := repoAccessHeading(access), "o/r · "+access.CheckedAt.Local().Format(time.DateTime); got != want {
+	if got, want := repoAccessHeading(access), "o/r"; got != want {
 		t.Fatalf("empty reviewer heading = %q, want %q", got, want)
 	}
 }
@@ -2009,7 +2020,7 @@ func TestViewRenderStates(t *testing.T) {
 func TestServiceBuildLabelAndUpgradeWarning(t *testing.T) {
 	m := &Model{}
 	status := api.Status{Version: "0.1.0", SchemaVersion: 4}
-	if got := m.serviceBuildLabel(status); got != "服务 0.1.0 · 数据库架构 4" {
+	if got := m.serviceBuildLabel(status); got != "0.1.0 · 架构 4" {
 		t.Fatalf("service build label = %q", got)
 	}
 	if got := m.serviceVersionWarning(status); !strings.Contains(got, "重启服务") {
@@ -2053,12 +2064,12 @@ func TestDaemonHealthTicker(t *testing.T) {
 	reset := now.Add(time.Hour)
 	status.Health.LastSuccessfulPollAt = &now
 	status.Health.PollSummary = &api.PollSummary{FailedOwners: 1, FailedRepos: 2, SkippedRepos: 3, RateLimited: true, RateLimitResetAt: &reset}
-	want := []string{"Discovery paused", "GitHub limit reset " + reset.UTC().Format(time.RFC3339), "Failed owners: 1, failed repos: 2, skipped repos: 3", "Last successful poll: " + now.UTC().Format(time.RFC3339)}
+	want := []string{"Discovery paused", "GitHub limit reset " + tickerLocalTime(reset), "Failed owners: 1, failed repos: 2, skipped repos: 3", "Last poll " + tickerLocalTime(now)}
 	if got := m.discoveryHealthLabels(status.Health); !reflect.DeepEqual(got, want) {
 		t.Fatalf("degraded health labels = %v, want %v", got, want)
 	}
 	status.Health.PollSummary = &api.PollSummary{FailureKind: "open_pulls"}
-	want = []string{"Discovery paused", "Could not read open pull requests", "Last successful poll: " + now.UTC().Format(time.RFC3339)}
+	want = []string{"Discovery paused", "Could not read open pull requests", "Last poll " + tickerLocalTime(now)}
 	if got := m.discoveryHealthLabels(status.Health); !reflect.DeepEqual(got, want) {
 		t.Fatalf("open-pull DB failure labels = %v, want %v", got, want)
 	}
@@ -2080,12 +2091,12 @@ func TestClosedTrayDaemonHealth(t *testing.T) {
 		{"starting", &api.DaemonHealth{Readiness: api.DaemonStarting}, StateOffline, []string{"Daemon not ready", counts, "No successful poll yet"}},
 		{"unknown", &api.DaemonHealth{Readiness: "future"}, StateOffline, []string{"Daemon not ready", counts, "No successful poll yet"}},
 		{"recovery failed", &api.DaemonHealth{Readiness: api.DaemonRecoveryFailed, DiscoveryPaused: true}, StateError, []string{"JOB RECOVERY FAILED", counts, "Discovery paused", "No successful poll yet"}},
-		{"ready and paused", &api.DaemonHealth{Readiness: api.DaemonReady, DiscoveryPaused: true, LastSuccessfulPollAt: &now}, StateBusy, []string{counts, "Discovery paused", "Last successful poll: " + now.UTC().Format(time.RFC3339)}},
+		{"ready and paused", &api.DaemonHealth{Readiness: api.DaemonReady, DiscoveryPaused: true, LastSuccessfulPollAt: &now}, StateBusy, []string{counts, "Discovery paused", "Last poll " + tickerLocalTime(now)}},
 		{"ready with poll issues", &api.DaemonHealth{Readiness: api.DaemonReady, LastSuccessfulPollAt: &now, PollSummary: issue}, StateBusy, []string{
 			counts,
-			"GitHub limit reset " + reset.UTC().Format(time.RFC3339),
+			"GitHub limit reset " + tickerLocalTime(reset),
 			"Failed owners: 0, failed repos: 2, skipped repos: 3",
-			"Last successful poll: " + now.UTC().Format(time.RFC3339),
+			"Last poll " + tickerLocalTime(now),
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2123,7 +2134,7 @@ func TestDaemonTooltipFitsCriticalLinesWithinWindowsLimit(t *testing.T) {
 		t.Fatalf("fixture no longer exercises tooltip truncation: %q", m.Tooltip())
 	}
 	truncated := string(utf16.Decode(units[:127]))
-	for _, want := range []string{"JOB RECOVERY FAILED", "Margo: 1 running, 0 queued, 0 pending, 0 errors", "Discovery paused", "GitHub limit reset 2026-01-01T09:30:45Z"} {
+	for _, want := range []string{"JOB RECOVERY FAILED", "Margo: 1 running, 0 queued, 0 pending, 0 errors", "Discovery paused", "GitHub limit reset " + tickerLocalTime(reset)} {
 		if !strings.Contains(truncated, want) {
 			t.Errorf("Windows tooltip %q missing %q", truncated, want)
 		}
@@ -3033,9 +3044,6 @@ func TestReposPageWatchModeSourceAndSingleWhoEditor(t *testing.T) {
 	if !tester.HasText(fmt.Sprintf(m.Text("repoSourceInheritOwner"), "acme")) {
 		t.Fatalf("expected inherited owner source label on repos page")
 	}
-	if !tester.HasText(m.Text("watchScopeHint")) {
-		t.Fatalf("expected watch scope hint on repos page")
-	}
 	if err := tester.Click(m.Text("repoWatchExclude")); err != nil {
 		t.Fatalf("click exclude: %v", err)
 	}
@@ -3055,15 +3063,10 @@ func TestReposPageWatchModeSourceAndSingleWhoEditor(t *testing.T) {
 		t.Fatalf("expected explicit exclude (blocks owner discovery) source label")
 	}
 
-	// Polling config page must not duplicate the watch.who editor (the sidebar
-	// summary still shows the active whoMine label, but the other segmented options
-	// are absent).
+	// Polling config page must not duplicate the watch.who editor.
 	m.SetActivePage(PageConfig)
 	m.SetConfigSubPage(ConfigSubPolling)
 	tester.Frame()
-	if !tester.HasText(m.Text("cfgWhoLinkHint")) {
-		t.Fatalf("expected watch scope link hint on polling config page")
-	}
 	if tester.HasText(m.Text("whoReq")) || tester.HasText(m.Text("whoAll")) {
 		t.Fatalf("polling config page should not render a duplicate watch.who editor")
 	}
@@ -3094,16 +3097,28 @@ func TestEffectiveFallbackUsesInheritedValue(t *testing.T) {
 	if _, err := m.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if got := m.EffectiveFallback("watch.max_jobs", "1"); got != "5 (inherited from concurrency)" {
-		t.Fatalf("fallback %q", got)
+	if got, source := m.EffectiveFallback("watch.max_jobs", "1"); got != "5" || source != "inherited from concurrency" {
+		t.Fatalf("fallback %q source %q", got, source)
 	}
-	if got := m.EffectiveFallback("watch.debounce", "3m"); got != "3m" {
-		t.Fatalf("missing key should use literal, got %q", got)
+	if got, source := m.EffectiveFallback("watch.debounce", "3m"); got != "3m" || source != "" {
+		t.Fatalf("missing key should use literal, got %q source %q", got, source)
 	}
 	client2 := &fakeClient{status: api.Status{Language: "en"}, effectiveErr: fmt.Errorf("down")}
 	m2 := NewModel(client2)
 	_, _ = m2.Refresh(context.Background())
-	if got := m2.EffectiveFallback("watch.max_jobs", "1"); got != "1" {
-		t.Fatalf("error should use literal, got %q", got)
+	if got, source := m2.EffectiveFallback("watch.max_jobs", "1"); got != "1" || source != "" {
+		t.Fatalf("error should use literal, got %q source %q", got, source)
+	}
+}
+
+func TestChoiceValuesEqualNormalizesDurations(t *testing.T) {
+	if !choiceValuesEqual("2m0s", "2m") || !choiceValuesEqual(" 45m ", "45m0s") {
+		t.Fatal("equivalent durations should match")
+	}
+	if choiceValuesEqual("2m", "3m") {
+		t.Fatal("non-equal durations should not match")
+	}
+	if !choiceValuesEqual(" 5 ", "5") {
+		t.Fatal("trimmed strings should match")
 	}
 }
