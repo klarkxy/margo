@@ -159,7 +159,7 @@ func runPR(args []string) int {
 	stopHeartbeat := startJobHeartbeat(db, jobID)
 	tracker := &jobTracker{db: db, id: jobID, stderr: os.Stderr, progress: reviewProgress(os.Stderr, *asJSON)}
 	defer func() { store.CleanupLogs(time.Now(), logSettings) }()
-	result, err := runner.PreparePRReview(ctx, runner.Deps{Config: cfg, DB: db, Tracker: tracker, Stderr: os.Stderr}, req)
+	result, err := runner.PreparePRReview(ctx, runner.Deps{Config: cfg, Ledger: db, Tracker: tracker, Stderr: os.Stderr}, req)
 	stopHeartbeat()
 	update := store.JobUpdate{Model: &result.Model, ModelSource: &result.ModelSource, LogDir: &result.Review.LogDir}
 	if err != nil {

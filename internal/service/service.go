@@ -1483,7 +1483,7 @@ func (s *Service) autoPostDraft(ctx context.Context, job store.Job, draftID stri
 	}
 	postCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
-	posted, err := runner.Post(postCtx, runner.Deps{Config: cfg, DB: s.db, GitHub: s.github, SkipDraft: true, CanWriteReview: s.CanWriteReview, WriteReviewAvailable: s.writeReviewAvailable}, draftID, nil, func(store.Draft, string) bool { return true })
+	posted, err := runner.Post(postCtx, runner.Deps{Config: cfg, Ledger: s.db, GitHub: s.github, SkipDraft: true, CanWriteReview: s.CanWriteReview, WriteReviewAvailable: s.writeReviewAvailable}, draftID, nil, func(store.Draft, string) bool { return true })
 	if errors.Is(err, runner.ErrDraftPR) {
 		return outcome
 	}
@@ -1562,7 +1562,7 @@ func (s *Service) startJob(parent, jobParent context.Context, closeLane func(), 
 		if job.Request != "" {
 			_ = json.Unmarshal([]byte(job.Request), &request)
 		}
-		result, err := s.review(jobCtx, runner.Deps{Config: cfg, DB: s.db, GitHub: s.github, Pool: s.pool, Tracker: jobTracker{db: s.db, job: job.ID}, Stderr: &logLineWriter{logf: s.logf, tag: fmt.Sprintf("job %d", job.ID)}}, runner.PRRequest{Owner: owner, Repo: repoName, Number: job.Number, Model: request.Model, Effort: request.Effort, Plan: request.Plan, Timeout: request.Timeout, Full: request.Full, Intensity: request.Intensity})
+		result, err := s.review(jobCtx, runner.Deps{Config: cfg, Ledger: s.db, GitHub: s.github, Pool: s.pool, Tracker: jobTracker{db: s.db, job: job.ID}, Stderr: &logLineWriter{logf: s.logf, tag: fmt.Sprintf("job %d", job.ID)}}, runner.PRRequest{Owner: owner, Repo: repoName, Number: job.Number, Model: request.Model, Effort: request.Effort, Plan: request.Plan, Timeout: request.Timeout, Full: request.Full, Intensity: request.Intensity})
 		update := store.JobUpdate{}
 		if result.Model != "" {
 			update.Model = &result.Model

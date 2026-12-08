@@ -469,7 +469,7 @@ func openPostTestDB(t *testing.T) *store.DB {
 	return db
 }
 
-func savePostTestDraft(t *testing.T, db *store.DB, findings []finding.Finding) store.Draft {
+func savePostTestDraft(t *testing.T, db testLedger, findings []finding.Finding) store.Draft {
 	t.Helper()
 	d := store.Draft{
 		Owner: "o", Repo: "r", Number: 7, Title: "title", HTMLURL: "https://example.test/o/r/pull/7",
@@ -482,16 +482,24 @@ func savePostTestDraft(t *testing.T, db *store.DB, findings []finding.Finding) s
 	return d
 }
 
-func postDeps(db *store.DB, ts *postTestServer) Deps {
-	return Deps{DB: db, GitHub: &gh.Client{BaseURL: ts.server.URL, HTTP: ts.server.Client()}}
+func postDeps(db testLedger, ts *postTestServer) Deps {
+	return Deps{Ledger: db, GitHub: &gh.Client{BaseURL: ts.server.URL, HTTP: ts.server.Client()}}
 }
 
 func confirmYes(store.Draft, string) bool { return true }
 
 func TestPostHappyPathPostsExpectedReview(t *testing.T) {
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name, func(t *testing.T) {
+			testPostHappyPathPostsExpectedReviewBody(t, lf)
+		})
+	}
+}
+
+func testPostHappyPathPostsExpectedReviewBody(t *testing.T, lf ledgerFactory) {
 	head := strings.Repeat("a", 40)
 	ts := newPostTestServer(t, head, "open")
-	db := openPostTestDB(t)
+	db := lf.open(t)
 	d := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
 	var confirmed store.Draft
 	result, err := Post(context.Background(), postDeps(db, ts), d.ID, nil, func(draft store.Draft, preview string) bool {
@@ -553,6 +561,14 @@ func TestPostHappyPathPostsExpectedReview(t *testing.T) {
 }
 
 func TestPostRefusalsAndUsageErrors(t *testing.T) {
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name, func(t *testing.T) {
+			testPostRefusalsAndUsageErrorsBody(t, lf)
+		})
+	}
+}
+
+func testPostRefusalsAndUsageErrorsBody(t *testing.T, lf ledgerFactory) {
 	tests := []struct {
 		name     string
 		head     string
@@ -572,7 +588,7 @@ func TestPostRefusalsAndUsageErrors(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			ts := newPostTestServer(t, tc.head, tc.state)
-			db := openPostTestDB(t)
+			db := lf.open(t)
 			d := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
 			if tc.posted {
 				if err := db.MarkDraftPosted(d.ID, store.PostRecord{ReviewID: 1, HTMLURL: "https://example.test/review/1", PostedAt: time.Now()}); err != nil {
@@ -604,9 +620,17 @@ func TestPostRefusalsAndUsageErrors(t *testing.T) {
 }
 
 func TestPostConfirmFalseReleasesDraft(t *testing.T) {
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name, func(t *testing.T) {
+			testPostConfirmFalseReleasesDraftBody(t, lf)
+		})
+	}
+}
+
+func testPostConfirmFalseReleasesDraftBody(t *testing.T, lf ledgerFactory) {
 	head := strings.Repeat("a", 40)
 	ts := newPostTestServer(t, head, "open")
-	db := openPostTestDB(t)
+	db := lf.open(t)
 	d := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
 	_, err := Post(context.Background(), postDeps(db, ts), d.ID, nil, func(store.Draft, string) bool { return false })
 	if !errors.Is(err, ErrRefused) {
@@ -618,9 +642,17 @@ func TestPostConfirmFalseReleasesDraft(t *testing.T) {
 }
 
 func TestPostWritesPRFindingsAndRepliesResolved(t *testing.T) {
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name, func(t *testing.T) {
+			testPostWritesPRFindingsAndRepliesResolvedBody(t, lf)
+		})
+	}
+}
+
+func testPostWritesPRFindingsAndRepliesResolvedBody(t *testing.T, lf ledgerFactory) {
 	head := strings.Repeat("a", 40)
 	ts := newPostTestServer(t, head, "open")
-	db := openPostTestDB(t)
+	db := lf.open(t)
 	f := postTestFinding()
 	d := store.Draft{Owner: "o", Repo: "r", Number: 7, Title: "title", HTMLURL: "https://example.test/o/r/pull/7", HeadSHA: head, BaseSHA: strings.Repeat("c", 40), Model: "model", Language: "en", CreatedAt: time.Now(), Findings: []finding.Finding{f}, Rechecks: []finding.Recheck{{ID: "old", Status: finding.RecheckResolved, Title: "old", Path: "x.go", Note: "fixed"}}}
 	if err := db.SaveDraft(&d); err != nil {
@@ -662,9 +694,17 @@ func TestPostWritesPRFindingsAndRepliesResolved(t *testing.T) {
 }
 
 func TestPostRebuttedFindingRecordsExplainedApproval(t *testing.T) {
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name, func(t *testing.T) {
+			testPostRebuttedFindingRecordsExplainedApprovalBody(t, lf)
+		})
+	}
+}
+
+func testPostRebuttedFindingRecordsExplainedApprovalBody(t *testing.T, lf ledgerFactory) {
 	head := strings.Repeat("a", 40)
 	ts := newPostTestServer(t, head, "open")
-	db := openPostTestDB(t)
+	db := lf.open(t)
 	f := postTestFinding()
 	if err := db.UpsertPRFindings([]store.PRFinding{{Repo: "o/r", Number: 7, Finding: f, Status: store.PRFindingOpen, CommentID: 42}}); err != nil {
 		t.Fatal(err)
@@ -711,18 +751,20 @@ func TestPostRebuttedFindingRecordsExplainedApproval(t *testing.T) {
 }
 
 func TestPostReadBackFailureDoesNotReuseOldCommentID(t *testing.T) {
-	t.Run("transport failure", func(t *testing.T) { testPostReadBackFailure(t, true) })
-	t.Run("incomplete successful response", func(t *testing.T) { testPostReadBackFailure(t, false) })
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name+"/transport failure", func(t *testing.T) { testPostReadBackFailure(t, lf, true) })
+		t.Run(lf.name+"/incomplete successful response", func(t *testing.T) { testPostReadBackFailure(t, lf, false) })
+	}
 }
 
-func testPostReadBackFailure(t *testing.T, fail bool) {
+func testPostReadBackFailure(t *testing.T, lf ledgerFactory, fail bool) {
 	t.Helper()
 	head := strings.Repeat("a", 40)
 	ts := newPostTestServer(t, head, "open")
 	ts.failReviewComments = fail
 	ts.emptyReviewComments = !fail
 	ts.repoLabels = allTestRepoLabels()
-	db := openPostTestDB(t)
+	db := lf.open(t)
 	f := postTestFinding()
 	old := postTestFinding()
 	old.ID = "old"
@@ -787,12 +829,20 @@ func testPostReadBackFailure(t *testing.T, fail bool) {
 }
 
 func TestPostReconciliationKeepsAvailableIDsAndClearsIntent(t *testing.T) {
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name, func(t *testing.T) {
+			testPostReconciliationKeepsAvailableIDsAndClearsIntentBody(t, lf)
+		})
+	}
+}
+
+func testPostReconciliationKeepsAvailableIDsAndClearsIntentBody(t *testing.T, lf ledgerFactory) {
 	for _, failLaterPage := range []bool{false, true} {
 		t.Run(fmt.Sprint("later page fails=", failLaterPage), func(t *testing.T) {
 			ctx := context.Background()
 			ts := newPostTestServer(t, strings.Repeat("a", 40), "open")
 			ts.emptyReviewComments = true
-			db := openPostTestDB(t)
+			db := lf.open(t)
 			f1 := postTestFinding()
 			f2 := postTestFinding()
 			f2.ID, f2.Path = "f2", "y.go"
@@ -841,9 +891,17 @@ func TestPostReconciliationKeepsAvailableIDsAndClearsIntent(t *testing.T) {
 }
 
 func TestPostResolvedWithoutCommentIDGoesInBody(t *testing.T) {
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name, func(t *testing.T) {
+			testPostResolvedWithoutCommentIDGoesInBodyBody(t, lf)
+		})
+	}
+}
+
+func testPostResolvedWithoutCommentIDGoesInBodyBody(t *testing.T, lf ledgerFactory) {
 	head := strings.Repeat("a", 40)
 	ts := newPostTestServer(t, head, "open")
-	db := openPostTestDB(t)
+	db := lf.open(t)
 	d := store.Draft{Owner: "o", Repo: "r", Number: 7, Title: "title", HTMLURL: "https://example.test/o/r/pull/7", HeadSHA: head, BaseSHA: strings.Repeat("c", 40), Model: "model", Language: "en", CreatedAt: time.Now(), Findings: []finding.Finding{}, Rechecks: []finding.Recheck{{ID: "old", Status: finding.RecheckResolved, Title: "old title", Path: "x.go", Note: "fixed"}}}
 	if err := db.SaveDraft(&d); err != nil {
 		t.Fatal(err)
@@ -870,11 +928,19 @@ func TestPostResolvedWithoutCommentIDGoesInBody(t *testing.T) {
 }
 
 func TestPostRepairUsesOriginalResolutionThread(t *testing.T) {
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name, func(t *testing.T) {
+			testPostRepairUsesOriginalResolutionThreadBody(t, lf)
+		})
+	}
+}
+
+func testPostRepairUsesOriginalResolutionThreadBody(t *testing.T, lf ledgerFactory) {
 	ctx := context.Background()
 	head := strings.Repeat("a", 40)
 	ts := newPostTestServer(t, head, "open")
 	ts.failReviewComments = true
-	db := openPostTestDB(t)
+	db := lf.open(t)
 	old := postTestFinding()
 	old.ID = "old"
 	d := store.Draft{Owner: "o", Repo: "r", Number: 7, HeadSHA: head, Language: "en",
@@ -916,19 +982,25 @@ func TestPostRepairUsesOriginalResolutionThread(t *testing.T) {
 }
 
 func TestPostReplyFailureReturnsWarning(t *testing.T) {
+	for _, lf := range ledgerFactories {
+		testPostReplyFailureFactories(t, lf)
+	}
+}
+
+func testPostReplyFailureFactories(t *testing.T, lf ledgerFactory) {
 	for _, loseResponse := range []bool{false, true} {
-		t.Run(fmt.Sprintf("lost response=%v", loseResponse), func(t *testing.T) {
-			testPostReplyFailure(t, http.StatusInternalServerError, loseResponse, true)
+		t.Run(lf.name+"/"+fmt.Sprintf("lost response=%v", loseResponse), func(t *testing.T) {
+			testPostReplyFailure(t, lf, http.StatusInternalServerError, loseResponse, true)
 		})
 	}
 	for _, status := range []int{http.StatusForbidden, http.StatusNotFound, http.StatusGone, http.StatusUnprocessableEntity} {
-		t.Run(http.StatusText(status), func(t *testing.T) {
-			testPostReplyFailure(t, status, false, false)
+		t.Run(lf.name+"/"+http.StatusText(status), func(t *testing.T) {
+			testPostReplyFailure(t, lf, status, false, false)
 		})
 	}
 }
 
-func testPostReplyFailure(t *testing.T, status int, loseResponse, retry bool) {
+func testPostReplyFailure(t *testing.T, lf ledgerFactory, status int, loseResponse, retry bool) {
 	t.Helper()
 	head := strings.Repeat("a", 40)
 	ts := newPostTestServer(t, head, "open")
@@ -936,7 +1008,7 @@ func testPostReplyFailure(t *testing.T, status int, loseResponse, retry bool) {
 		ts.replyErrorStatus = status
 	}
 	ts.loseReplyResponse = loseResponse
-	db := openPostTestDB(t)
+	db := lf.open(t)
 	note := "fixed"
 	if loseResponse {
 		note = "fixed\r\nregression covered"
@@ -994,6 +1066,14 @@ func testPostReplyFailure(t *testing.T, status int, loseResponse, retry bool) {
 }
 
 func TestPostRepliesWhenThreadStatusIsInaccessible(t *testing.T) {
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name, func(t *testing.T) {
+			testPostRepliesWhenThreadStatusIsInaccessibleBody(t, lf)
+		})
+	}
+}
+
+func testPostRepliesWhenThreadStatusIsInaccessibleBody(t *testing.T, lf ledgerFactory) {
 	for _, tc := range []struct {
 		name          string
 		graphQLErrors string
@@ -1011,7 +1091,7 @@ func TestPostRepliesWhenThreadStatusIsInaccessible(t *testing.T) {
 			} else {
 				ts.threadError = tc.graphQLErrors
 			}
-			db := openPostTestDB(t)
+			db := lf.open(t)
 			d := savePostTestDraft(t, db, nil)
 			old := postTestFinding()
 			d.Rechecks = []finding.Recheck{{ID: old.ID, Status: finding.RecheckResolved}}
@@ -1035,8 +1115,16 @@ func TestPostRepliesWhenThreadStatusIsInaccessible(t *testing.T) {
 }
 
 func TestPostCommentReadTimeoutStillRepliesToKnownThread(t *testing.T) {
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name, func(t *testing.T) {
+			testPostCommentReadTimeoutStillRepliesToKnownThreadBody(t, lf)
+		})
+	}
+}
+
+func testPostCommentReadTimeoutStillRepliesToKnownThreadBody(t *testing.T, lf ledgerFactory) {
 	ts := newPostTestServer(t, strings.Repeat("a", 40), "open")
-	db := openPostTestDB(t)
+	db := lf.open(t)
 	d := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
 	old := postTestFinding()
 	old.ID = "old"
@@ -1089,9 +1177,17 @@ type readbackDeadlineContext struct {
 func (ctx readbackDeadlineContext) Err() error { return context.Cause(ctx.Context) }
 
 func TestPostZeroFindingsPostsBodyOnlyApprovedReview(t *testing.T) {
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name, func(t *testing.T) {
+			testPostZeroFindingsPostsBodyOnlyApprovedReviewBody(t, lf)
+		})
+	}
+}
+
+func testPostZeroFindingsPostsBodyOnlyApprovedReviewBody(t *testing.T, lf ledgerFactory) {
 	head := strings.Repeat("a", 40)
 	ts := newPostTestServer(t, head, "open")
-	db := openPostTestDB(t)
+	db := lf.open(t)
 	d := savePostTestDraft(t, db, nil)
 	result, err := Post(context.Background(), postDeps(db, ts), d.ID, nil, confirmYes)
 	if err != nil {
@@ -1127,9 +1223,17 @@ func TestPostZeroFindingsPostsBodyOnlyApprovedReview(t *testing.T) {
 }
 
 func TestPostDropOnlyFindingStillPostsBodyOnlyReview(t *testing.T) {
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name, func(t *testing.T) {
+			testPostDropOnlyFindingStillPostsBodyOnlyReviewBody(t, lf)
+		})
+	}
+}
+
+func testPostDropOnlyFindingStillPostsBodyOnlyReviewBody(t *testing.T, lf ledgerFactory) {
 	head := strings.Repeat("a", 40)
 	ts := newPostTestServer(t, head, "open")
-	db := openPostTestDB(t)
+	db := lf.open(t)
 	d := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
 	_, err := Post(context.Background(), postDeps(db, ts), d.ID, []string{"f1"}, confirmYes)
 	if err != nil {
@@ -1150,6 +1254,14 @@ func TestPostDropOnlyFindingStillPostsBodyOnlyReview(t *testing.T) {
 }
 
 func TestPostSameHeadReviewUsesUnresolvedFindingsForVerdict(t *testing.T) {
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name, func(t *testing.T) {
+			testPostSameHeadReviewUsesUnresolvedFindingsForVerdictBody(t, lf)
+		})
+	}
+}
+
+func testPostSameHeadReviewUsesUnresolvedFindingsForVerdictBody(t *testing.T, lf ledgerFactory) {
 	for _, tc := range []struct {
 		name        string
 		priorStatus string
@@ -1166,7 +1278,7 @@ func TestPostSameHeadReviewUsesUnresolvedFindingsForVerdict(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
-			db := openPostTestDB(t)
+			db := lf.open(t)
 			first := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
 			ts := newPostTestServer(t, first.HeadSHA, "open")
 			ts.repoLabels = allTestRepoLabels()
@@ -1231,8 +1343,16 @@ func TestPostSameHeadReviewUsesUnresolvedFindingsForVerdict(t *testing.T) {
 }
 
 func TestPostedReviewKeepsVerdictAfterPriorFindingIsResolved(t *testing.T) {
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name, func(t *testing.T) {
+			testPostedReviewKeepsVerdictAfterPriorFindingIsResolvedBody(t, lf)
+		})
+	}
+}
+
+func testPostedReviewKeepsVerdictAfterPriorFindingIsResolvedBody(t *testing.T, lf ledgerFactory) {
 	ctx := context.Background()
-	db := openPostTestDB(t)
+	db := lf.open(t)
 	first := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
 	ts := newPostTestServer(t, first.HeadSHA, "open")
 	deps := postDeps(db, ts)
@@ -1285,9 +1405,17 @@ func TestPostedReviewKeepsVerdictAfterPriorFindingIsResolved(t *testing.T) {
 }
 
 func TestPostLabelsUnconfiguredMakesNoLabelRequests(t *testing.T) {
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name, func(t *testing.T) {
+			testPostLabelsUnconfiguredMakesNoLabelRequestsBody(t, lf)
+		})
+	}
+}
+
+func testPostLabelsUnconfiguredMakesNoLabelRequestsBody(t *testing.T, lf ledgerFactory) {
 	head := strings.Repeat("a", 40)
 	ts := newPostTestServer(t, head, "open")
-	db := openPostTestDB(t)
+	db := lf.open(t)
 	d := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
 	if _, err := Post(context.Background(), postDeps(db, ts), d.ID, nil, confirmYes); err != nil {
 		t.Fatal(err)
@@ -1313,11 +1441,19 @@ func allTestRepoLabels() []string {
 }
 
 func TestPostConfiguredLabelsRemovesStaleAndAddsTargetAndReviewer(t *testing.T) {
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name, func(t *testing.T) {
+			testPostConfiguredLabelsRemovesStaleAndAddsTargetAndReviewerBody(t, lf)
+		})
+	}
+}
+
+func testPostConfiguredLabelsRemovesStaleAndAddsTargetAndReviewerBody(t *testing.T, lf ledgerFactory) {
 	head := strings.Repeat("a", 40)
 	ts := newPostTestServer(t, head, "open")
 	ts.repoLabels = allTestRepoLabels()
 	ts.issueLabels = []string{"review/re-review", "review/approved", "unrelated"}
-	db := openPostTestDB(t)
+	db := lf.open(t)
 	d := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
 	deps := postDeps(db, ts)
 	deps.Config.Labels = testLabelsConfig()
@@ -1348,10 +1484,18 @@ func TestPostConfiguredLabelsRemovesStaleAndAddsTargetAndReviewer(t *testing.T) 
 }
 
 func TestPostSkipsConfiguredLabelMissingFromRepoWithWarning(t *testing.T) {
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name, func(t *testing.T) {
+			testPostSkipsConfiguredLabelMissingFromRepoWithWarningBody(t, lf)
+		})
+	}
+}
+
+func testPostSkipsConfiguredLabelMissingFromRepoWithWarningBody(t *testing.T, lf ledgerFactory) {
 	head := strings.Repeat("a", 40)
 	ts := newPostTestServer(t, head, "open")
 	ts.repoLabels = []string{"review/approved", "review/needs-decision", "review/re-review", "reviewed-by/other"}
-	db := openPostTestDB(t)
+	db := lf.open(t)
 	d := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
 	deps := postDeps(db, ts)
 	deps.Config.Labels = testLabelsConfig()
@@ -1370,6 +1514,14 @@ func TestPostSkipsConfiguredLabelMissingFromRepoWithWarning(t *testing.T) {
 }
 
 func TestPostLabelDenialOnlyRetriesIfRateLimited(t *testing.T) {
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name, func(t *testing.T) {
+			testPostLabelDenialOnlyRetriesIfRateLimitedBody(t, lf)
+		})
+	}
+}
+
+func testPostLabelDenialOnlyRetriesIfRateLimitedBody(t *testing.T, lf ledgerFactory) {
 	for _, rateLimited := range []bool{false, true} {
 		t.Run(fmt.Sprintf("rate limited=%v", rateLimited), func(t *testing.T) {
 			ctx := context.Background()
@@ -1377,7 +1529,7 @@ func TestPostLabelDenialOnlyRetriesIfRateLimited(t *testing.T) {
 			ts.repoLabels = allTestRepoLabels()
 			ts.labelAddErrorStatus = http.StatusForbidden
 			ts.rateLimitLabelAdd = rateLimited
-			db := openPostTestDB(t)
+			db := lf.open(t)
 			d := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
 			deps := postDeps(db, ts)
 			deps.Config.Labels = testLabelsConfig()
@@ -1411,10 +1563,18 @@ func TestPostLabelDenialOnlyRetriesIfRateLimited(t *testing.T) {
 }
 
 func TestPostLabelAPIErrorIsWarningAndDraftStillPosted(t *testing.T) {
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name, func(t *testing.T) {
+			testPostLabelAPIErrorIsWarningAndDraftStillPostedBody(t, lf)
+		})
+	}
+}
+
+func testPostLabelAPIErrorIsWarningAndDraftStillPostedBody(t *testing.T, lf ledgerFactory) {
 	head := strings.Repeat("a", 40)
 	ts := newPostTestServer(t, head, "open")
 	ts.repoLabelsStatus = http.StatusForbidden
-	db := openPostTestDB(t)
+	db := lf.open(t)
 	d := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
 	deps := postDeps(db, ts)
 	deps.Config.Labels = testLabelsConfig()

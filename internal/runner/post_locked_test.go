@@ -10,10 +10,18 @@ import (
 )
 
 func TestPostRefusesLockedPullWithoutWriteAccess(t *testing.T) {
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name, func(t *testing.T) {
+			testPostRefusesLockedPullWithoutWriteAccessBody(t, lf)
+		})
+	}
+}
+
+func testPostRefusesLockedPullWithoutWriteAccessBody(t *testing.T, lf ledgerFactory) {
 	head := strings.Repeat("a", 40)
 	ts := newPostTestServer(t, head, "open")
 	ts.setLocked(true)
-	db := openPostTestDB(t)
+	db := lf.open(t)
 	d := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
 	deps := postDeps(db, ts)
 	deps.WriteReviewAvailable = func(owner, repo string) bool { return false }

@@ -88,7 +88,7 @@ func FirstPositive(values []int) int {
 	}
 	defer db.Close()
 	model := os.Getenv("MARGO_E2E_MODEL")
-	deps := Deps{Config: cfg, DB: db, Stderr: os.Stderr}
+	deps := Deps{Config: cfg, Ledger: db, Stderr: os.Stderr}
 	first, err := ReviewPR(ctx, deps, PRRequest{Owner: "klarkxy", Repo: "dot-test", Number: number, Model: model})
 	if err != nil {
 		t.Fatal(err)

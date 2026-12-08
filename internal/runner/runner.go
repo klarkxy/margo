@@ -28,9 +28,28 @@ type Tracker interface {
 	Head(sha string)
 }
 
+// Ledger is the draft and finding persistence runner depends on. *store.DB is
+// the SQLite implementation; state.Book is the file-backed one.
+type Ledger interface {
+	PRFindings(repo string, number int) ([]store.PRFinding, error)
+	LatestPostedDraft(owner, repo string, number int) (store.Draft, bool, error)
+	SaveDraft(d *store.Draft) error
+	ClaimDraft(id string) (store.Draft, string, error)
+	RenewClaim(id, token string) error
+	ReleaseDraft(id, token string) error
+	MarkDraftStale(id string) error
+	BeginPublish(id, token string, intent store.PublishIntent) (store.PublishIntent, error)
+	MarkPublishRejected422(id, token, publishID string) error
+	MarkPublishRejectedWithoutReview(id, token, publishID string) error
+	MarkPublishRateLimited(id, token, publishID string) error
+	CancelPublish(id, token, publishID string) error
+	FinishPublish(id, token string, record store.PostRecord, entries []store.PRFinding, keepIntent bool) error
+	SavePublishEffects(id, token, publishID string, labelsSynced bool, pendingReplies map[string]int64, complete bool) error
+}
+
 type Deps struct {
 	Config    store.Config
-	DB        *store.DB
+	Ledger    Ledger
 	GitHub    *gh.Client
 	Pool      *review.WorkerPool
 	Tracker   Tracker
@@ -148,7 +167,7 @@ func ReviewPR(ctx context.Context, d Deps, req PRRequest) (PRResult, error) {
 	if err != nil {
 		return out, err
 	}
-	err = d.DB.SaveDraft(&out.Draft)
+	err = d.Ledger.SaveDraft(&out.Draft)
 	return out, err
 }
 
@@ -159,8 +178,8 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 	if err := ValidatePRRequest(d.Config, req); err != nil {
 		return out, err
 	}
-	if d.DB == nil {
-		return out, fmt.Errorf("runner DB is nil")
+	if d.Ledger == nil {
+		return out, fmt.Errorf("runner ledger is nil")
 	}
 	if d.Tracker != nil {
 		d.Tracker.Stage("prepare")
@@ -215,7 +234,7 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 		return out, err
 	}
 	repoKey := strings.ToLower(req.Owner + "/" + req.Repo)
-	rows, err := d.DB.PRFindings(repoKey, req.Number)
+	rows, err := d.Ledger.PRFindings(repoKey, req.Number)
 	if err != nil {
 		return out, err
 	}
@@ -232,7 +251,7 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 	}
 	var baseline store.Draft
 	baselineOK := false
-	baseline, baselineOK, err = d.DB.LatestPostedDraft(req.Owner, req.Repo, req.Number)
+	baseline, baselineOK, err = d.Ledger.LatestPostedDraft(req.Owner, req.Repo, req.Number)
 	if err != nil {
 		return out, err
 	}
@@ -474,13 +493,17 @@ func claimPostError(id string, err error) error {
 	}
 }
 
-var finishPublish = (*store.DB).FinishPublish
-var markPublishRateLimited = (*store.DB).MarkPublishRateLimited
+var finishPublish = func(l Ledger, id, token string, record store.PostRecord, entries []store.PRFinding, keepIntent bool) error {
+	return l.FinishPublish(id, token, record, entries, keepIntent)
+}
+var markPublishRateLimited = func(l Ledger, id, token, publishID string) error {
+	return l.MarkPublishRateLimited(id, token, publishID)
+}
 
 var claimRenewInterval = time.Minute
 var markPostedRetryDelay = 200 * time.Millisecond
 
-func startClaimRenewal(db *store.DB, id, token string) func() {
+func startClaimRenewal(ledger Ledger, id, token string) func() {
 	done := make(chan struct{})
 	stopped := make(chan struct{})
 	go func() {
@@ -490,7 +513,7 @@ func startClaimRenewal(db *store.DB, id, token string) func() {
 		for {
 			select {
 			case <-ticker.C:
-				_ = db.RenewClaim(id, token)
+				_ = ledger.RenewClaim(id, token)
 			case <-done:
 				return
 			}
@@ -502,7 +525,7 @@ func startClaimRenewal(db *store.DB, id, token string) func() {
 	}
 }
 
-func publicationDraft(db *store.DB, draft store.Draft) (store.Draft, map[string]int64, error) {
+func publicationDraft(ledger Ledger, draft store.Draft) (store.Draft, map[string]int64, error) {
 	if draft.Posted != nil {
 		if len(draft.Posted.Rechecks) > 0 {
 			draft.Rechecks = slices.Clone(draft.Posted.Rechecks)
@@ -516,10 +539,10 @@ func publicationDraft(db *store.DB, draft store.Draft) (store.Draft, map[string]
 		return draft, maps.Clone(intent.RecheckCommentIDs), nil
 	}
 	commentIDs := map[string]int64{}
-	if db == nil {
+	if ledger == nil {
 		return draft, commentIDs, nil
 	}
-	rows, err := db.PRFindings(draft.Owner+"/"+draft.Repo, draft.Number)
+	rows, err := ledger.PRFindings(draft.Owner+"/"+draft.Repo, draft.Number)
 	if err != nil {
 		return draft, commentIDs, err
 	}
@@ -641,7 +664,7 @@ func permanentPublishEffectError(err error) bool {
 	}
 }
 
-func previewDraftInputs(db *store.DB, d store.Draft, drop map[string]bool) (store.Draft, map[string]bool, map[string]int64, error) {
+func previewDraftInputs(ledger Ledger, d store.Draft, drop map[string]bool) (store.Draft, map[string]bool, map[string]int64, error) {
 	if d.PublishIntent != nil {
 		drop, _ = ValidateDropIDs(d, d.PublishIntent.Dropped)
 	} else if d.Posted != nil {
@@ -649,7 +672,7 @@ func previewDraftInputs(db *store.DB, d store.Draft, drop map[string]bool) (stor
 	} else if drop == nil {
 		drop, _ = ValidateDropIDs(d, d.RetryDrops)
 	}
-	publication, commentIDs, err := publicationDraft(db, d)
+	publication, commentIDs, err := publicationDraft(ledger, d)
 	if err != nil {
 		return store.Draft{}, nil, nil, fmt.Errorf("could not read prior findings: %w", err)
 	}
@@ -659,8 +682,8 @@ func previewDraftInputs(db *store.DB, d store.Draft, drop map[string]bool) (stor
 	return publication, drop, commentIDs, nil
 }
 
-func PreviewDraftReview(db *store.DB, d store.Draft, drop map[string]bool) (gh.ReviewRequest, error) {
-	publication, drop, commentIDs, err := previewDraftInputs(db, d, drop)
+func PreviewDraftReview(ledger Ledger, d store.Draft, drop map[string]bool) (gh.ReviewRequest, error) {
+	publication, drop, commentIDs, err := previewDraftInputs(ledger, d, drop)
 	if err != nil {
 		return gh.ReviewRequest{}, err
 	}
@@ -668,8 +691,8 @@ func PreviewDraftReview(db *store.DB, d store.Draft, drop map[string]bool) (gh.R
 	return gh.ReviewRequest{CommitID: d.HeadSHA, Body: body, Comments: comments}, nil
 }
 
-func PreviewDraft(db *store.DB, d store.Draft, drop map[string]bool) (string, error) {
-	publication, drop, commentIDs, err := previewDraftInputs(db, d, drop)
+func PreviewDraft(ledger Ledger, d store.Draft, drop map[string]bool) (string, error) {
+	publication, drop, commentIDs, err := previewDraftInputs(ledger, d, drop)
 	if err != nil {
 		return "", err
 	}
@@ -788,7 +811,7 @@ func findIntentReview(ctx context.Context, client *gh.Client, draft store.Draft)
 	return unsubmitted, nil
 }
 
-func reconcileReview(ctx context.Context, db *store.DB, client *gh.Client, draft store.Draft, token string) (store.PostRecord, error) {
+func reconcileReview(ctx context.Context, ledger Ledger, client *gh.Client, draft store.Draft, token string) (store.PostRecord, error) {
 	if draft.Posted != nil {
 		return *draft.Posted, nil
 	}
@@ -804,7 +827,7 @@ func reconcileReview(ctx context.Context, db *store.DB, client *gh.Client, draft
 		if review.ID != 0 {
 			return store.PostRecord{}, fmt.Errorf("GitHub review %d matching the rate-limited publish intent is not submitted; check the PR before retrying", review.ID)
 		}
-		return store.PostRecord{}, db.CancelPublish(draft.ID, token, intent.ID)
+		return store.PostRecord{}, ledger.CancelPublish(draft.ID, token, intent.ID)
 	}
 	if !intent.Rejected422 && !intent.RejectedWithoutReview {
 		return store.PostRecord{}, errors.New("no matching submitted review found on GitHub; no new review was sent")
@@ -817,38 +840,32 @@ func reconcileReview(ctx context.Context, db *store.DB, client *gh.Client, draft
 			return store.PostRecord{}, err
 		}
 	}
-	return store.PostRecord{}, db.CancelPublish(draft.ID, token, intent.ID)
+	return store.PostRecord{}, ledger.CancelPublish(draft.ID, token, intent.ID)
 }
 
 func Post(ctx context.Context, d Deps, draftID string, drops []string, confirm func(draft store.Draft, preview string) bool) (PostResult, error) {
-	return post(ctx, d, draftID, drops, confirm, "", d.DB.ClaimDraft)
-}
-
-func AutoPost(ctx context.Context, d Deps, jobID int64, draftID string) (PostResult, error) {
-	return post(ctx, d, draftID, nil, func(store.Draft, string) bool { return true }, "", func(id string) (store.Draft, string, error) {
-		return d.DB.ClaimServiceAutoPostDraft(jobID, id)
-	})
+	return post(ctx, d, draftID, drops, confirm, "", d.Ledger.ClaimDraft)
 }
 
 func Reconcile(ctx context.Context, d Deps, draftID, intentID string) (PostResult, error) {
 	if intentID == "" {
 		return PostResult{}, usageErrorf("publish intent ID is required")
 	}
-	return post(ctx, d, draftID, nil, nil, intentID, d.DB.ClaimDraft)
+	return post(ctx, d, draftID, nil, nil, intentID, d.Ledger.ClaimDraft)
 }
 
 func post(ctx context.Context, d Deps, draftID string, drops []string, confirm func(draft store.Draft, preview string) bool, intentID string, claim func(string) (store.Draft, string, error)) (PostResult, error) {
-	if d.DB == nil {
-		return PostResult{}, fmt.Errorf("runner DB is nil")
+	if d.Ledger == nil {
+		return PostResult{}, fmt.Errorf("runner ledger is nil")
 	}
 	draft, token, err := claim(draftID)
 	if err != nil {
 		return PostResult{}, claimPostError(draftID, err)
 	}
-	stopRenewal := startClaimRenewal(d.DB, draftID, token)
+	stopRenewal := startClaimRenewal(d.Ledger, draftID, token)
 	defer func() {
 		stopRenewal()
-		_ = d.DB.ReleaseDraft(draftID, token)
+		_ = d.Ledger.ReleaseDraft(draftID, token)
 	}()
 	if d.CanWriteReview != nil {
 		if err := d.CanWriteReview(draft.Owner, draft.Repo); err != nil {
@@ -880,7 +897,7 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 			return PostResult{}, err
 		}
 	}
-	publication, commentIDs, err := publicationDraft(d.DB, draft)
+	publication, commentIDs, err := publicationDraft(d.Ledger, draft)
 	if err != nil {
 		return PostResult{}, fmt.Errorf("could not read prior findings: %w", err)
 	}
@@ -897,7 +914,7 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 	if draft.PublishIntent != nil {
 		result.ReviewAttempted = true
 		resolutionCommentIDs = draft.PublishIntent.ResolutionCommentIDs
-		record, err = reconcileReview(ctx, d.DB, client, draft, token)
+		record, err = reconcileReview(ctx, d.Ledger, client, draft, token)
 		if err != nil {
 			if draft.PublishIntent.Rejected422 || draft.PublishIntent.RejectedWithoutReview {
 				err = fmt.Errorf("rejected review cleanup is pending: %w", err)
@@ -918,11 +935,11 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 			return PostResult{}, err
 		}
 		if pr.State != "open" {
-			_ = d.DB.MarkDraftStale(draftID)
+			_ = d.Ledger.MarkDraftStale(draftID)
 			return PostResult{}, refusedErrorf("PR %s/%s#%d is %s; only open PRs can be reviewed", draft.Owner, draft.Repo, draft.Number, pr.State)
 		}
 		if !strings.EqualFold(pr.HeadSHA, draft.HeadSHA) {
-			_ = d.DB.MarkDraftStale(draftID)
+			_ = d.Ledger.MarkDraftStale(draftID)
 			return PostResult{}, refusedErrorf("draft is stale; run margo pr again")
 		}
 		if pr.Locked && d.WriteReviewAvailable != nil && !d.WriteReviewAvailable(draft.Owner, draft.Repo) {
@@ -945,7 +962,7 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 				resolutionCommentIDs[recheck.ID] = commentID
 			}
 		}
-		intent, err := d.DB.BeginPublish(draftID, token, store.PublishIntent{
+		intent, err := d.Ledger.BeginPublish(draftID, token, store.PublishIntent{
 			Dropped: drops, Verdict: sink.Verdict(publication, drop), ResolutionCommentIDs: resolutionCommentIDs,
 			Rechecks: append([]finding.Recheck{}, publication.Rechecks...), RecheckCommentIDs: recheckCommentIDs,
 		})
@@ -959,13 +976,13 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 		result.ReviewAttempted = !errors.As(err, &notSent)
 		var apiErr *gh.APIError
 		if result.ReviewAttempted && errors.As(err, &apiErr) && apiErr.Status == http.StatusUnprocessableEntity {
-			if markErr := d.DB.MarkPublishRejected422(draftID, token, intent.ID); markErr != nil {
+			if markErr := d.Ledger.MarkPublishRejected422(draftID, token, intent.ID); markErr != nil {
 				return result, reconciliationError(draftID, fmt.Errorf("%w; could not record rejection: %w", err, markErr))
 			}
 			intent.Rejected422 = true
 			draft.PublishIntent = &intent
 			var recoveryErr error
-			record, recoveryErr = reconcileReview(ctx, d.DB, client, draft, token)
+			record, recoveryErr = reconcileReview(ctx, d.Ledger, client, draft, token)
 			if recoveryErr != nil {
 				return result, reconciliationError(draftID, fmt.Errorf("%w; rejected review cleanup is pending: %w", err, recoveryErr))
 			}
@@ -977,17 +994,17 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 		} else if err != nil {
 			if result.ReviewAttempted && errors.As(err, &apiErr) && apiErr.RateLimited {
 				if markErr := retryPublishWrite(func() error {
-					return markPublishRateLimited(d.DB, draftID, token, intent.ID)
+					return markPublishRateLimited(d.Ledger, draftID, token, intent.ID)
 				}); markErr != nil {
 					err = fmt.Errorf("%w; could not record rate limit: %w", err, markErr)
 				}
 				return result, reconciliationError(draftID, err)
 			}
 			if definitivelyRejectedReview(err) {
-				if markErr := d.DB.MarkPublishRejectedWithoutReview(draftID, token, intent.ID); markErr != nil {
+				if markErr := d.Ledger.MarkPublishRejectedWithoutReview(draftID, token, intent.ID); markErr != nil {
 					return result, reconciliationError(draftID, fmt.Errorf("%w; could not record rejection: %w", err, markErr))
 				}
-				if cancelErr := d.DB.CancelPublish(draftID, token, intent.ID); cancelErr != nil {
+				if cancelErr := d.Ledger.CancelPublish(draftID, token, intent.ID); cancelErr != nil {
 					return result, reconciliationError(draftID, fmt.Errorf("%w; could not clear rejected intent: %w", err, cancelErr))
 				}
 				message := rejectedPublishCleared(draftID)
@@ -1051,7 +1068,7 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 	labelsSynced := !labelsConfigured(d.Config.Labels) || (draft.PublishIntent != nil && draft.PublishIntent.LabelsSynced)
 	effectsPending := !labelsSynced || len(resolutionCommentIDs) != 0
 	markErr := retryPublishWrite(func() error {
-		return finishPublish(d.DB, draftID, token, record, entries, commentsErr != nil || effectsPending)
+		return finishPublish(d.Ledger, draftID, token, record, entries, commentsErr != nil || effectsPending)
 	})
 	if markErr != nil {
 		return result, reconciliationError(draftID, fmt.Errorf("review was posted at %s, but saving the draft record failed: %w", record.HTMLURL, markErr))
@@ -1075,7 +1092,7 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 		}
 		saveEffects := func(complete bool) error {
 			return retryPublishWrite(func() error {
-				return d.DB.SavePublishEffects(draftID, token, record.PublishID, labelsSynced, resolutionCommentIDs, complete)
+				return d.Ledger.SavePublishEffects(draftID, token, record.PublishID, labelsSynced, resolutionCommentIDs, complete)
 			})
 		}
 		if !labelsSynced {

@@ -559,7 +559,7 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 			writeError(w, cfgErr)
 			return
 		}
-		result, err := runner.Post(r.Context(), runner.Deps{Config: config, DB: db, GitHub: github, CanWriteReview: h.canWriteReview}, r.PathValue("id"), body.Drop, func(store.Draft, string) bool { return true })
+		result, err := runner.Post(r.Context(), runner.Deps{Config: config, Ledger: db, GitHub: github, CanWriteReview: h.canWriteReview}, r.PathValue("id"), body.Drop, func(store.Draft, string) bool { return true })
 		writePostResult(w, result, err)
 	})
 	h.mux.HandleFunc("POST /api/drafts/{id}/discard", func(w http.ResponseWriter, r *http.Request) {
@@ -581,7 +581,7 @@ func NewServer(db *store.DB, github *gh.Client, cfg func() (store.Config, error)
 			writeError(w, cfgErr)
 			return
 		}
-		result, err := runner.Reconcile(r.Context(), runner.Deps{Config: config, DB: db, GitHub: github, CanWriteReview: h.canWriteReview}, r.PathValue("id"), body.IntentID)
+		result, err := runner.Reconcile(r.Context(), runner.Deps{Config: config, Ledger: db, GitHub: github, CanWriteReview: h.canWriteReview}, r.PathValue("id"), body.IntentID)
 		writePostResult(w, result, err)
 	})
 	h.mux.HandleFunc("POST /api/watch/pause", func(w http.ResponseWriter, r *http.Request) {

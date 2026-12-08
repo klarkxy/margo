@@ -82,7 +82,7 @@ func TestValidatePRRequestSavedModel(t *testing.T) {
 	}
 }
 
-func withMarkPostedHooks(t *testing.T, hook func(db *store.DB, id, token string, record store.PostRecord, entries []store.PRFinding, missingComments bool) error) {
+func withMarkPostedHooks(t *testing.T, hook func(l Ledger, id, token string, record store.PostRecord, entries []store.PRFinding, missingComments bool) error) {
 	t.Helper()
 	oldHook := finishPublish
 	oldDelay := markPostedRetryDelay
@@ -95,17 +95,25 @@ func withMarkPostedHooks(t *testing.T, hook func(db *store.DB, id, token string,
 }
 
 func TestPostMarkDraftPostedRetriesThenSucceeds(t *testing.T) {
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name, func(t *testing.T) {
+			testPostMarkDraftPostedRetriesThenSucceedsBody(t, lf)
+		})
+	}
+}
+
+func testPostMarkDraftPostedRetriesThenSucceedsBody(t *testing.T, lf ledgerFactory) {
 	head := strings.Repeat("a", 40)
 	ts := newPostTestServer(t, head, "open")
-	db := openPostTestDB(t)
+	db := lf.open(t)
 	d := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
 	attempts := 0
-	withMarkPostedHooks(t, func(db *store.DB, id, token string, record store.PostRecord, entries []store.PRFinding, missingComments bool) error {
+	withMarkPostedHooks(t, func(l Ledger, id, token string, record store.PostRecord, entries []store.PRFinding, missingComments bool) error {
 		attempts++
 		if attempts < 3 {
 			return errors.New("injected mark failure")
 		}
-		return db.FinishPublish(id, token, record, entries, missingComments)
+		return l.FinishPublish(id, token, record, entries, missingComments)
 	})
 	result, err := Post(context.Background(), postDeps(db, ts), d.ID, nil, confirmYes)
 	if err != nil {
@@ -124,12 +132,20 @@ func TestPostMarkDraftPostedRetriesThenSucceeds(t *testing.T) {
 }
 
 func TestPostMarkDraftPostedFailureAllowsImmediateReconciliation(t *testing.T) {
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name, func(t *testing.T) {
+			testPostMarkDraftPostedFailureAllowsImmediateReconciliationBody(t, lf)
+		})
+	}
+}
+
+func testPostMarkDraftPostedFailureAllowsImmediateReconciliationBody(t *testing.T, lf ledgerFactory) {
 	head := strings.Repeat("a", 40)
 	ts := newPostTestServer(t, head, "open")
-	db := openPostTestDB(t)
+	db := lf.open(t)
 	d := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
 	attempts := 0
-	withMarkPostedHooks(t, func(*store.DB, string, string, store.PostRecord, []store.PRFinding, bool) error {
+	withMarkPostedHooks(t, func(Ledger, string, string, store.PostRecord, []store.PRFinding, bool) error {
 		attempts++
 		return errors.New("injected mark failure")
 	})
@@ -140,7 +156,9 @@ func TestPostMarkDraftPostedFailureAllowsImmediateReconciliation(t *testing.T) {
 	if attempts != 4 {
 		t.Fatalf("attempts %d, want initial try plus 3 retries", attempts)
 	}
-	finishPublish = (*store.DB).FinishPublish
+	finishPublish = func(l Ledger, id, token string, record store.PostRecord, entries []store.PRFinding, keepIntent bool) error {
+		return l.FinishPublish(id, token, record, entries, keepIntent)
+	}
 	result, err := Post(context.Background(), postDeps(db, ts), d.ID, nil, nil)
 	if err != nil || result.ReviewID != 123 {
 		t.Fatalf("immediate recovery: %#v, %v", result, err)
@@ -152,10 +170,18 @@ func TestPostMarkDraftPostedFailureAllowsImmediateReconciliation(t *testing.T) {
 }
 
 func TestPostLostResponseReconcilesOnlyAfterRemoteMatch(t *testing.T) {
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name, func(t *testing.T) {
+			testPostLostResponseReconcilesOnlyAfterRemoteMatchBody(t, lf)
+		})
+	}
+}
+
+func testPostLostResponseReconcilesOnlyAfterRemoteMatchBody(t *testing.T, lf ledgerFactory) {
 	ts := newPostTestServer(t, strings.Repeat("a", 40), "open")
 	ts.loseReviewResponse = true
 	ts.hideSubmittedReview = true
-	db := openPostTestDB(t)
+	db := lf.open(t)
 	dropped := postTestFinding()
 	dropped.ID = "drop-me"
 	draft := savePostTestDraft(t, db, []finding.Finding{postTestFinding(), dropped})
@@ -202,8 +228,16 @@ func TestPostLostResponseReconcilesOnlyAfterRemoteMatch(t *testing.T) {
 }
 
 func TestReconcileKeepsPublishedRecheckSnapshot(t *testing.T) {
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name, func(t *testing.T) {
+			testReconcileKeepsPublishedRecheckSnapshotBody(t, lf)
+		})
+	}
+}
+
+func testReconcileKeepsPublishedRecheckSnapshotBody(t *testing.T, lf ledgerFactory) {
 	ctx := context.Background()
-	db := openPostTestDB(t)
+	db := lf.open(t)
 	draft := savePostTestDraft(t, db, nil)
 	prior := postTestFinding()
 	if err := db.UpsertPRFindings([]store.PRFinding{{Repo: "o/r", Number: 7, Finding: prior, Status: store.PRFindingOpen, CommentID: 42}}); err != nil {
@@ -247,10 +281,18 @@ func TestReconcileKeepsPublishedRecheckSnapshot(t *testing.T) {
 }
 
 func TestReconcileKeepsForeignMarkerPendingAfterAccountSwitch(t *testing.T) {
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name, func(t *testing.T) {
+			testReconcileKeepsForeignMarkerPendingAfterAccountSwitchBody(t, lf)
+		})
+	}
+}
+
+func testReconcileKeepsForeignMarkerPendingAfterAccountSwitchBody(t *testing.T, lf ledgerFactory) {
 	for _, flag := range []string{"unknown", "rejected 422", "rejected without review"} {
 		t.Run(flag, func(t *testing.T) {
 			ctx := context.Background()
-			db := openPostTestDB(t)
+			db := lf.open(t)
 			draft := savePostTestDraft(t, db, nil)
 			ts := newPostTestServer(t, draft.HeadSHA, "open")
 			ts.loseReviewResponse = true
@@ -296,10 +338,18 @@ func TestReconcileKeepsForeignMarkerPendingAfterAccountSwitch(t *testing.T) {
 }
 
 func TestPostLostResponseAcceptsSameDropSet(t *testing.T) {
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name, func(t *testing.T) {
+			testPostLostResponseAcceptsSameDropSetBody(t, lf)
+		})
+	}
+}
+
+func testPostLostResponseAcceptsSameDropSetBody(t *testing.T, lf ledgerFactory) {
 	ctx := context.Background()
 	ts := newPostTestServer(t, strings.Repeat("a", 40), "open")
 	ts.loseReviewResponse = true
-	db := openPostTestDB(t)
+	db := lf.open(t)
 	first, second := postTestFinding(), postTestFinding()
 	first.ID, second.ID = "first-drop", "second-drop"
 	draft := savePostTestDraft(t, db, []finding.Finding{postTestFinding(), first, second})
@@ -329,9 +379,17 @@ func TestPostLostResponseAcceptsSameDropSet(t *testing.T) {
 }
 
 func TestPostPendingDraftBlocksReplacementForSameHead(t *testing.T) {
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name, func(t *testing.T) {
+			testPostPendingDraftBlocksReplacementForSameHeadBody(t, lf)
+		})
+	}
+}
+
+func testPostPendingDraftBlocksReplacementForSameHeadBody(t *testing.T, lf ledgerFactory) {
 	ts := newPostTestServer(t, strings.Repeat("a", 40), "open")
 	ts.loseReviewResponse = true
-	db := openPostTestDB(t)
+	db := lf.open(t)
 	original := savePostTestDraft(t, db, nil)
 	deps := postDeps(db, ts)
 	if _, err := Post(context.Background(), deps, original.ID, nil, confirmYes); !errors.Is(err, store.ErrPublishPending) {
@@ -358,10 +416,18 @@ func TestPostPendingDraftBlocksReplacementForSameHead(t *testing.T) {
 }
 
 func TestPostReconciliationPreservesSentVerdict(t *testing.T) {
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name, func(t *testing.T) {
+			testPostReconciliationPreservesSentVerdictBody(t, lf)
+		})
+	}
+}
+
+func testPostReconciliationPreservesSentVerdictBody(t *testing.T, lf ledgerFactory) {
 	ctx := context.Background()
 	ts := newPostTestServer(t, strings.Repeat("a", 40), "open")
 	ts.loseReviewResponse = true
-	db := openPostTestDB(t)
+	db := lf.open(t)
 	draft := savePostTestDraft(t, db, nil)
 	prior := postTestFinding()
 	prior.Severity = finding.SeverityHigh
@@ -389,11 +455,19 @@ func TestPostReconciliationPreservesSentVerdict(t *testing.T) {
 }
 
 func TestPostDefinitiveRejectionAllowsFreshSubmission(t *testing.T) {
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name, func(t *testing.T) {
+			testPostDefinitiveRejectionAllowsFreshSubmissionBody(t, lf)
+		})
+	}
+}
+
+func testPostDefinitiveRejectionAllowsFreshSubmissionBody(t *testing.T, lf ledgerFactory) {
 	for _, status := range []int{http.StatusMovedPermanently, http.StatusForbidden, http.StatusGone, http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
 			ts := newPostTestServer(t, strings.Repeat("a", 40), "open")
 			ts.rejectReviewStatus = status
-			db := openPostTestDB(t)
+			db := lf.open(t)
 			draft := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
 			deps := postDeps(db, ts)
 			initial, err := Post(context.Background(), deps, draft.ID, nil, confirmYes)
@@ -429,6 +503,14 @@ func TestPostDefinitiveRejectionAllowsFreshSubmission(t *testing.T) {
 }
 
 func TestPostRateLimitKeepsIntentForMarkerRecovery(t *testing.T) {
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name, func(t *testing.T) {
+			testPostRateLimitKeepsIntentForMarkerRecoveryBody(t, lf)
+		})
+	}
+}
+
+func testPostRateLimitKeepsIntentForMarkerRecoveryBody(t *testing.T, lf ledgerFactory) {
 	for _, tc := range []struct {
 		name   string
 		status int
@@ -439,7 +521,7 @@ func TestPostRateLimitKeepsIntentForMarkerRecovery(t *testing.T) {
 			ts := newPostTestServer(t, strings.Repeat("a", 40), "open")
 			ts.rejectReviewStatus, ts.rateLimitReview, ts.abuseLimitReview = tc.status, true, tc.abuse
 			ts.overlapReviewPages = true
-			db := openPostTestDB(t)
+			db := lf.open(t)
 			draft := savePostTestDraft(t, db, nil)
 			deps := postDeps(db, ts)
 			if _, err := Post(ctx, deps, draft.ID, nil, confirmYes); !errors.Is(err, store.ErrPublishPending) {
@@ -466,10 +548,18 @@ func TestPostRateLimitKeepsIntentForMarkerRecovery(t *testing.T) {
 }
 
 func TestPostIdentityRateLimitClearsUnsentIntent(t *testing.T) {
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name, func(t *testing.T) {
+			testPostIdentityRateLimitClearsUnsentIntentBody(t, lf)
+		})
+	}
+}
+
+func testPostIdentityRateLimitClearsUnsentIntentBody(t *testing.T, lf ledgerFactory) {
 	ctx := context.Background()
 	ts := newPostTestServer(t, strings.Repeat("a", 40), "open")
 	ts.rateLimitIdentity = true
-	db := openPostTestDB(t)
+	db := lf.open(t)
 	draft := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
 	deps := postDeps(db, ts)
 	deps.GitHub.User = "Margo"
@@ -499,22 +589,30 @@ func TestPostIdentityRateLimitClearsUnsentIntent(t *testing.T) {
 }
 
 func TestReconcileRateLimitRequiresCompleteMarkerSearchBeforeClearing(t *testing.T) {
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name, func(t *testing.T) {
+			testReconcileRateLimitRequiresCompleteMarkerSearchBeforeClearingBody(t, lf)
+		})
+	}
+}
+
+func testReconcileRateLimitRequiresCompleteMarkerSearchBeforeClearingBody(t *testing.T, lf ledgerFactory) {
 	original := markPublishRateLimited
 	t.Cleanup(func() { markPublishRateLimited = original })
 	attempts := 0
-	markPublishRateLimited = func(db *store.DB, id, token, publishID string) error {
+	markPublishRateLimited = func(l Ledger, id, token, publishID string) error {
 		attempts++
 		if attempts == 1 {
 			return errors.New("injected rate-limit write failure")
 		}
-		return original(db, id, token, publishID)
+		return original(l, id, token, publishID)
 	}
 	ctx := context.Background()
 	ts := newPostTestServer(t, strings.Repeat("a", 40), "open")
 	ts.rejectReviewStatus, ts.rateLimitReview = http.StatusTooManyRequests, true
 	ts.hideSubmittedReview = true
 	ts.reviewListError = true
-	db := openPostTestDB(t)
+	db := lf.open(t)
 	draft := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
 	deps := postDeps(db, ts)
 	drops := []string{draft.Findings[0].ID}
@@ -565,6 +663,14 @@ type postTestTransport func(*http.Request) (*http.Response, error)
 func (t postTestTransport) RoundTrip(req *http.Request) (*http.Response, error) { return t(req) }
 
 func TestPostIncompleteRejectionPreservesStatus(t *testing.T) {
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name, func(t *testing.T) {
+			testPostIncompleteRejectionPreservesStatusBody(t, lf)
+		})
+	}
+}
+
+func testPostIncompleteRejectionPreservesStatusBody(t *testing.T, lf ledgerFactory) {
 	for _, tc := range []struct {
 		status int
 		large  bool
@@ -573,7 +679,7 @@ func TestPostIncompleteRejectionPreservesStatus(t *testing.T) {
 			ts := newPostTestServer(t, strings.Repeat("a", 40), "open")
 			ts.rejectReviewStatus = tc.status
 			ts.truncateReviewBody, ts.oversizeReviewBody = !tc.large, tc.large
-			db := openPostTestDB(t)
+			db := lf.open(t)
 			draft := savePostTestDraft(t, db, nil)
 			deps := postDeps(db, ts)
 			deps.GitHub.HTTP.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
@@ -651,6 +757,14 @@ func TestReconcileRetriesFailedDefinitiveRejectionCleanup(t *testing.T) {
 }
 
 func TestPost422KeepsIntentForReviewOnDifferentHead(t *testing.T) {
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name, func(t *testing.T) {
+			testPost422KeepsIntentForReviewOnDifferentHeadBody(t, lf)
+		})
+	}
+}
+
+func testPost422KeepsIntentForReviewOnDifferentHeadBody(t *testing.T, lf ledgerFactory) {
 	for _, state := range []string{"pending", "submitted"} {
 		t.Run(state, func(t *testing.T) {
 			ctx := context.Background()
@@ -658,7 +772,7 @@ func TestPost422KeepsIntentForReviewOnDifferentHead(t *testing.T) {
 			ts.rejectReviewStatus = http.StatusUnprocessableEntity
 			ts.leavePendingReview = true
 			ts.listedReviewCommit = strings.Repeat("b", 40)
-			db := openPostTestDB(t)
+			db := lf.open(t)
 			draft := savePostTestDraft(t, db, nil)
 			deps := postDeps(db, ts)
 			if _, err := Post(ctx, deps, draft.ID, nil, confirmYes); !errors.Is(err, store.ErrPublishPending) || !strings.Contains(err.Error(), "missing or different commit") {
@@ -695,8 +809,16 @@ func TestPost422KeepsIntentForReviewOnDifferentHead(t *testing.T) {
 }
 
 func TestPostDialFailureClearsUnsentIntent(t *testing.T) {
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name, func(t *testing.T) {
+			testPostDialFailureClearsUnsentIntentBody(t, lf)
+		})
+	}
+}
+
+func testPostDialFailureClearsUnsentIntentBody(t *testing.T, lf ledgerFactory) {
 	ts := newPostTestServer(t, strings.Repeat("a", 40), "open")
-	db := openPostTestDB(t)
+	db := lf.open(t)
 	draft := savePostTestDraft(t, db, nil)
 	deps := postDeps(db, ts)
 	transport := ts.server.Client().Transport
@@ -717,9 +839,17 @@ func TestPostDialFailureClearsUnsentIntent(t *testing.T) {
 }
 
 func TestPostTruncatedSuccessStaysPending(t *testing.T) {
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name, func(t *testing.T) {
+			testPostTruncatedSuccessStaysPendingBody(t, lf)
+		})
+	}
+}
+
+func testPostTruncatedSuccessStaysPendingBody(t *testing.T, lf ledgerFactory) {
 	ts := newPostTestServer(t, strings.Repeat("a", 40), "open")
 	ts.truncateReviewBody = true
-	db := openPostTestDB(t)
+	db := lf.open(t)
 	draft := savePostTestDraft(t, db, nil)
 	deps := postDeps(db, ts)
 	if _, err := Post(context.Background(), deps, draft.ID, nil, confirmYes); !errors.Is(err, store.ErrPublishPending) {
@@ -734,6 +864,14 @@ func TestPostTruncatedSuccessStaysPending(t *testing.T) {
 }
 
 func TestPost422WithLeftoverPendingReview(t *testing.T) {
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name, func(t *testing.T) {
+			testPost422WithLeftoverPendingReviewBody(t, lf)
+		})
+	}
+}
+
+func testPost422WithLeftoverPendingReviewBody(t *testing.T, lf ledgerFactory) {
 	for _, tc := range []struct {
 		name            string
 		listError       bool
@@ -767,7 +905,7 @@ func TestPost422WithLeftoverPendingReview(t *testing.T) {
 			ts.overlapReviewPages = tc.overlapPages
 			ts.reviewListError = tc.listError
 			ts.reviewDeleteError = tc.deleteError
-			db := openPostTestDB(t)
+			db := lf.open(t)
 			draft := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
 			deps := postDeps(db, ts)
 			wantPending := tc.listError || tc.deleteError
@@ -867,8 +1005,16 @@ func TestPost422WithLeftoverPendingReview(t *testing.T) {
 }
 
 func TestPostIdentityRejectionBeforeSubmissionClearsIntent(t *testing.T) {
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name, func(t *testing.T) {
+			testPostIdentityRejectionBeforeSubmissionClearsIntentBody(t, lf)
+		})
+	}
+}
+
+func testPostIdentityRejectionBeforeSubmissionClearsIntentBody(t *testing.T, lf ledgerFactory) {
 	ts := newPostTestServer(t, strings.Repeat("a", 40), "open")
-	db := openPostTestDB(t)
+	db := lf.open(t)
 	draft := savePostTestDraft(t, db, nil)
 	deps := postDeps(db, ts)
 	deps.GitHub.User = "wrong-account"
@@ -889,10 +1035,18 @@ func TestPostIdentityRejectionBeforeSubmissionClearsIntent(t *testing.T) {
 }
 
 func TestPostReconcilesWithGitHubAppInstallationAuth(t *testing.T) {
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name, func(t *testing.T) {
+			testPostReconcilesWithGitHubAppInstallationAuthBody(t, lf)
+		})
+	}
+}
+
+func testPostReconcilesWithGitHubAppInstallationAuthBody(t *testing.T, lf ledgerFactory) {
 	ts := newPostTestServer(t, strings.Repeat("a", 40), "open")
 	ts.installationAuth = true
 	ts.loseReviewResponse = true
-	db := openPostTestDB(t)
+	db := lf.open(t)
 	draft := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
 	deps := postDeps(db, ts)
 	if _, err := Post(context.Background(), deps, draft.ID, nil, confirmYes); !errors.Is(err, store.ErrPublishPending) {
@@ -907,9 +1061,17 @@ func TestPostReconcilesWithGitHubAppInstallationAuth(t *testing.T) {
 }
 
 func TestPostRecoveryOrdersFindingUpdatesByGitHubSubmissionTime(t *testing.T) {
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name, func(t *testing.T) {
+			testPostRecoveryOrdersFindingUpdatesByGitHubSubmissionTimeBody(t, lf)
+		})
+	}
+}
+
+func testPostRecoveryOrdersFindingUpdatesByGitHubSubmissionTimeBody(t *testing.T, lf ledgerFactory) {
 	ts := newPostTestServer(t, strings.Repeat("a", 40), "open")
 	ts.submittedAt = time.Unix(1_700_000_000, 0)
-	db := openPostTestDB(t)
+	db := lf.open(t)
 	f := postTestFinding()
 	older := savePostTestDraft(t, db, []finding.Finding{f})
 	deps := postDeps(db, ts)
@@ -953,7 +1115,9 @@ func TestPostReconcilesAfterLedgerFailureLeaseExpiryAndRestart(t *testing.T) {
 	if _, err := raw.Exec(`CREATE TRIGGER fail_ledger BEFORE INSERT ON pr_findings BEGIN SELECT RAISE(ABORT, 'injected ledger failure'); END;`); err != nil {
 		t.Fatal(err)
 	}
-	withMarkPostedHooks(t, (*store.DB).FinishPublish)
+	withMarkPostedHooks(t, func(l Ledger, id, token string, record store.PostRecord, entries []store.PRFinding, keepIntent bool) error {
+		return l.FinishPublish(id, token, record, entries, keepIntent)
+	})
 	if _, err := Post(context.Background(), postDeps(db, ts), draft.ID, nil, confirmYes); !errors.Is(err, store.ErrPublishPending) || !strings.Contains(err.Error(), "injected ledger failure") {
 		t.Fatalf("failed ledger write: %v", err)
 	}

@@ -110,6 +110,14 @@ func runnerRequestText(req llm.Request) string {
 }
 
 func TestReviewPRReturnsPartialResultOnReviewError(t *testing.T) {
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name, func(t *testing.T) {
+			testReviewPRReturnsPartialResultOnReviewErrorBody(t, lf)
+		})
+	}
+}
+
+func testReviewPRReturnsPartialResultOnReviewErrorBody(t *testing.T, lf ledgerFactory) {
 	local, baseSHA, headSHA := setupReviewPRRepo(t)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet || r.URL.Path != "/repos/o/r/pulls/7" {
@@ -120,13 +128,7 @@ func TestReviewPRReturnsPartialResultOnReviewError(t *testing.T) {
 		fmt.Fprintf(w, `{"number":7,"title":"title","body":"body","state":"open","draft":false,"html_url":"https://example.test/o/r/pull/7","user":{"login":"alice"},"head":{"sha":%q},"base":{"sha":%q,"ref":"main"}}`, headSHA, baseSHA)
 	}))
 	defer ts.Close()
-	restore := store.SetCacheDirForTest(t.TempDir())
-	defer restore()
-	db, err := store.Open()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
+	db := lf.open(t)
 	logDir := filepath.Join(t.TempDir(), "review-logs")
 	oldExecuteReview := executeReview
 	executeReview = func(context.Context, store.Config, ReviewOptions, *source.ReviewInput) (review.Result, error) {
@@ -134,7 +136,7 @@ func TestReviewPRReturnsPartialResultOnReviewError(t *testing.T) {
 	}
 	defer func() { executeReview = oldExecuteReview }()
 	cfg := store.Config{Model: "fake", Repos: []store.RepoConfig{{Name: "o/r", Path: local}}}
-	result, err := ReviewPR(context.Background(), Deps{Config: cfg, DB: db, GitHub: &gh.Client{BaseURL: ts.URL, HTTP: ts.Client()}}, PRRequest{Owner: "o", Repo: "r", Number: 7})
+	result, err := ReviewPR(context.Background(), Deps{Config: cfg, Ledger: db, GitHub: &gh.Client{BaseURL: ts.URL, HTTP: ts.Client()}}, PRRequest{Owner: "o", Repo: "r", Number: 7})
 	if err == nil || !strings.Contains(err.Error(), "injected review failure") {
 		t.Fatalf("error %v", err)
 	}
@@ -146,7 +148,7 @@ func TestReviewPRReturnsPartialResultOnReviewError(t *testing.T) {
 	}
 
 	cfg.People = []store.PersonConfig{{Login: "alice", Model: "typo/model"}}
-	result, err = ReviewPR(context.Background(), Deps{Config: cfg, DB: db, GitHub: &gh.Client{BaseURL: ts.URL, HTTP: ts.Client()}}, PRRequest{Owner: "o", Repo: "r", Number: 7})
+	result, err = ReviewPR(context.Background(), Deps{Config: cfg, Ledger: db, GitHub: &gh.Client{BaseURL: ts.URL, HTTP: ts.Client()}}, PRRequest{Owner: "o", Repo: "r", Number: 7})
 	if !errors.Is(err, ErrUsage) || !strings.Contains(err.Error(), "unknown model provider") {
 		t.Fatalf("invalid author model: %v", err)
 	}
@@ -156,6 +158,14 @@ func TestReviewPRReturnsPartialResultOnReviewError(t *testing.T) {
 }
 
 func TestReviewPRUsesPostedBaselineAndThreadReplies(t *testing.T) {
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name, func(t *testing.T) {
+			testReviewPRUsesPostedBaselineAndThreadRepliesBody(t, lf)
+		})
+	}
+}
+
+func testReviewPRUsesPostedBaselineAndThreadRepliesBody(t *testing.T, lf ledgerFactory) {
 	local, baseSHA, headSHA := setupReviewPRRepo(t)
 	longReply := strings.Repeat("x", 2005)
 	extraReplies := false
@@ -190,13 +200,7 @@ func TestReviewPRUsesPostedBaselineAndThreadReplies(t *testing.T) {
 		}
 	}))
 	defer ts.Close()
-	restore := store.SetCacheDirForTest(t.TempDir())
-	defer restore()
-	db, err := store.Open()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
+	db := lf.open(t)
 	prior := store.PRFinding{Repo: "o/r", Number: 7, Finding: postTestFinding(), Status: store.PRFindingOpen, CommentID: 42, PostedDraftID: "old", LastCheckedHead: baseSHA}
 	if err := db.UpsertPRFindings([]store.PRFinding{prior}); err != nil {
 		t.Fatal(err)
@@ -225,7 +229,7 @@ func TestReviewPRUsesPostedBaselineAndThreadReplies(t *testing.T) {
 	}
 	defer func() { executeReview = oldExecuteReview }()
 	cfg := store.Config{Model: "fake", Repos: []store.RepoConfig{{Name: "o/r", Path: local}}}
-	prResult, err := ReviewPR(context.Background(), Deps{Config: cfg, DB: db, GitHub: &gh.Client{BaseURL: ts.URL, HTTP: ts.Client()}}, PRRequest{Owner: "o", Repo: "r", Number: 7})
+	prResult, err := ReviewPR(context.Background(), Deps{Config: cfg, Ledger: db, GitHub: &gh.Client{BaseURL: ts.URL, HTTP: ts.Client()}}, PRRequest{Owner: "o", Repo: "r", Number: 7})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -259,7 +263,7 @@ func TestReviewPRUsesPostedBaselineAndThreadReplies(t *testing.T) {
 	if err := db.UpsertPRFindings([]store.PRFinding{rebutted}); err != nil {
 		t.Fatal(err)
 	}
-	prResult, err = ReviewPR(context.Background(), Deps{Config: cfg, DB: db, GitHub: &gh.Client{BaseURL: ts.URL, HTTP: ts.Client()}}, PRRequest{Owner: "o", Repo: "r", Number: 7, Full: true})
+	prResult, err = ReviewPR(context.Background(), Deps{Config: cfg, Ledger: db, GitHub: &gh.Client{BaseURL: ts.URL, HTTP: ts.Client()}}, PRRequest{Owner: "o", Repo: "r", Number: 7, Full: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -281,7 +285,15 @@ func TestReviewPRUsesPostedBaselineAndThreadReplies(t *testing.T) {
 }
 
 func TestPreviewDraftIncludesFullReason(t *testing.T) {
-	db := openPostTestDB(t)
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name, func(t *testing.T) {
+			testPreviewDraftIncludesFullReasonBody(t, lf)
+		})
+	}
+}
+
+func testPreviewDraftIncludesFullReasonBody(t *testing.T, lf ledgerFactory) {
+	db := lf.open(t)
 	d := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
 	d.FullReason = "merge commits since the last published review"
 	preview, err := PreviewDraft(db, d, nil)
@@ -293,8 +305,9 @@ func TestPreviewDraftIncludesFullReason(t *testing.T) {
 	}
 }
 
+// sqlite-only: the failure injection relies on Close making later reads fail.
 func TestPreviewDraftFailsWhenPriorFindingsCannotBeRead(t *testing.T) {
-	db := openPostTestDB(t)
+	db := openSQLiteLedger(t)
 	draft := savePostTestDraft(t, db, nil)
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
@@ -311,6 +324,14 @@ func TestPreviewDraftFailsWhenPriorFindingsCannotBeRead(t *testing.T) {
 }
 
 func TestReviewPRForwardsWorkerPool(t *testing.T) {
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name, func(t *testing.T) {
+			testReviewPRForwardsWorkerPoolBody(t, lf)
+		})
+	}
+}
+
+func testReviewPRForwardsWorkerPoolBody(t *testing.T, lf ledgerFactory) {
 	local, baseSHA, headSHA := setupReviewPRRepo(t)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet || r.URL.Path != "/repos/o/r/pulls/7" {
@@ -340,7 +361,7 @@ func TestReviewPRForwardsWorkerPool(t *testing.T) {
 
 	cfg := store.Config{Model: "m", Concurrency: 5, Repos: []store.RepoConfig{{Name: "o/r", Path: local}}}
 	ghClient := &gh.Client{BaseURL: ts.URL, Token: "t", HTTP: ts.Client()}
-	if _, err := ReviewPR(context.Background(), Deps{Config: cfg, DB: db, GitHub: ghClient, Pool: pool}, PRRequest{Owner: "o", Repo: "r", Number: 7}); err != nil {
+	if _, err := ReviewPR(context.Background(), Deps{Config: cfg, Ledger: db, GitHub: ghClient, Pool: pool}, PRRequest{Owner: "o", Repo: "r", Number: 7}); err != nil {
 		t.Fatal(err)
 	}
 	if gotPool != pool {
@@ -349,6 +370,14 @@ func TestReviewPRForwardsWorkerPool(t *testing.T) {
 }
 
 func TestReviewPRRunsFullAfterGroupLimitSkips(t *testing.T) {
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name, func(t *testing.T) {
+			testReviewPRRunsFullAfterGroupLimitSkipsBody(t, lf)
+		})
+	}
+}
+
+func testReviewPRRunsFullAfterGroupLimitSkipsBody(t *testing.T, lf ledgerFactory) {
 	local, baseSHA, headSHA := setupReviewPRRepo(t)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -362,13 +391,7 @@ func TestReviewPRRunsFullAfterGroupLimitSkips(t *testing.T) {
 		}
 	}))
 	defer ts.Close()
-	restore := store.SetCacheDirForTest(t.TempDir())
-	defer restore()
-	db, err := store.Open()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
+	db := lf.open(t)
 	baseDraft := store.Draft{Owner: "o", Repo: "r", Number: 7, HeadSHA: baseSHA, BaseSHA: baseSHA, Model: "fake", Language: "en", Findings: []finding.Finding{},
 		Excluded: []store.DraftExcluded{{Path: "big.go", Reason: diff.ExclusionGroupLimit}}}
 	if err := db.SaveDraft(&baseDraft); err != nil {
@@ -386,7 +409,7 @@ func TestReviewPRRunsFullAfterGroupLimitSkips(t *testing.T) {
 	}
 	defer func() { executeReview = oldExecuteReview }()
 	cfg := store.Config{Model: "fake", Repos: []store.RepoConfig{{Name: "o/r", Path: local}}}
-	prResult, err := ReviewPR(context.Background(), Deps{Config: cfg, DB: db, GitHub: &gh.Client{BaseURL: ts.URL, HTTP: ts.Client()}}, PRRequest{Owner: "o", Repo: "r", Number: 7})
+	prResult, err := ReviewPR(context.Background(), Deps{Config: cfg, Ledger: db, GitHub: &gh.Client{BaseURL: ts.URL, HTTP: ts.Client()}}, PRRequest{Owner: "o", Repo: "r", Number: 7})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -399,6 +422,14 @@ func TestReviewPRRunsFullAfterGroupLimitSkips(t *testing.T) {
 }
 
 func TestReviewPRRunsFullAfterTimedOutSkips(t *testing.T) {
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name, func(t *testing.T) {
+			testReviewPRRunsFullAfterTimedOutSkipsBody(t, lf)
+		})
+	}
+}
+
+func testReviewPRRunsFullAfterTimedOutSkipsBody(t *testing.T, lf ledgerFactory) {
 	local, baseSHA, headSHA := setupReviewPRRepo(t)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -412,13 +443,7 @@ func TestReviewPRRunsFullAfterTimedOutSkips(t *testing.T) {
 		}
 	}))
 	defer ts.Close()
-	restore := store.SetCacheDirForTest(t.TempDir())
-	defer restore()
-	db, err := store.Open()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
+	db := lf.open(t)
 	baseDraft := store.Draft{Owner: "o", Repo: "r", Number: 7, HeadSHA: baseSHA, BaseSHA: baseSHA, Model: "fake", Language: "en", Findings: []finding.Finding{},
 		Excluded: []store.DraftExcluded{{Path: "big.go", Reason: diff.ExclusionTimedOut}}}
 	if err := db.SaveDraft(&baseDraft); err != nil {
@@ -436,7 +461,7 @@ func TestReviewPRRunsFullAfterTimedOutSkips(t *testing.T) {
 	}
 	defer func() { executeReview = oldExecuteReview }()
 	cfg := store.Config{Model: "fake", Repos: []store.RepoConfig{{Name: "o/r", Path: local}}}
-	if _, err := ReviewPR(context.Background(), Deps{Config: cfg, DB: db, GitHub: &gh.Client{BaseURL: ts.URL, HTTP: ts.Client()}}, PRRequest{Owner: "o", Repo: "r", Number: 7}); err != nil {
+	if _, err := ReviewPR(context.Background(), Deps{Config: cfg, Ledger: db, GitHub: &gh.Client{BaseURL: ts.URL, HTTP: ts.Client()}}, PRRequest{Owner: "o", Repo: "r", Number: 7}); err != nil {
 		t.Fatal(err)
 	}
 	if gotInput.Since != "" || !strings.Contains(gotInput.FullReason, "timed out") {

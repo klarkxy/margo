@@ -187,7 +187,7 @@ func runPostIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 		return true
 	}
-	deps := runner.Deps{Config: cfg, DB: db, GitHub: client, Stderr: stderr}
+	deps := runner.Deps{Config: cfg, Ledger: db, GitHub: client, Stderr: stderr}
 	var result runner.PostResult
 	if *reconcile {
 		deps.RetryForbiddenPublishWrites = true
