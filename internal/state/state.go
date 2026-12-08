@@ -135,9 +135,19 @@ type Legacy struct {
 }
 
 const (
-	EvStarted  = "started"
-	EvFinished = "finished"
+	EvStarted   = "started"
+	EvFinished  = "finished"
+	EvPublished = "published"
 )
+
+// Publication is the outcome of one publish attempt of a draft.
+type Publication struct {
+	Status   string   `json:"status"` // posted|failed|skipped
+	ReviewID int64    `json:"review_id,omitempty"`
+	HTMLURL  string   `json:"html_url,omitempty"`
+	Error    string   `json:"error,omitempty"`
+	Warnings []string `json:"warnings,omitempty"`
+}
 
 const (
 	OutcomeSucceeded   = "succeeded"
@@ -172,6 +182,8 @@ type AttemptEvent struct {
 	Usage       *Usage           `json:"usage,omitempty"`
 	Perf        *Perf            `json:"perf,omitempty"`
 	Legacy      *Legacy          `json:"legacy,omitempty"`
+	// published
+	Publish *Publication `json:"publish,omitempty"`
 }
 
 type Settings struct {

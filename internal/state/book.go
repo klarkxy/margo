@@ -978,3 +978,132 @@ func (b *Book) DraftsVersion() string {
 	defer b.mu.Unlock()
 	return fmt.Sprintf("%d", b.version)
 }
+
+// Request returns the pending manual request of one PR, or nil.
+func (b *Book) Request(k PRKey) *Request {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	doc, ok := b.docs[k]
+	if !ok || doc.Request == nil {
+		return nil
+	}
+	r := *doc.Request
+	return &r
+}
+
+// SetRequest sets the pending manual request of one PR, creating the doc when
+// missing.
+func (b *Book) SetRequest(k PRKey, r Request) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	t := b.tx()
+	doc := t.doc(k)
+	req := r
+	doc.Request = &req
+	t.dirty[k] = true
+	return t.commit()
+}
+
+// ClearRequest drops the pending manual request of one PR. It is a no-op
+// when there is none.
+func (b *Book) ClearRequest(k PRKey) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	existing, ok := b.docs[k]
+	if !ok || existing.Request == nil {
+		return nil
+	}
+	t := b.tx()
+	doc := t.doc(k)
+	doc.Request = nil
+	t.dirty[k] = true
+	return t.commit()
+}
+
+// SetTracked marks the PR doc tracked; a no-op when already tracked or when
+// no doc exists.
+func (b *Book) SetTracked(k PRKey) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	existing, ok := b.docs[k]
+	if !ok || existing.Tracked {
+		return nil
+	}
+	t := b.tx()
+	doc := t.doc(k)
+	doc.Tracked = true
+	t.dirty[k] = true
+	return t.commit()
+}
+
+// Facts returns the durable decision facts of one PR: the tracked bit,
+// whether any draft is posted, and the lowercase heads with an open or
+// posted draft.
+func (b *Book) Facts(k PRKey) (tracked, hasPostedDraft bool, reviewedHeads map[string]bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	reviewedHeads = map[string]bool{}
+	doc, ok := b.docs[k]
+	if !ok {
+		return false, false, reviewedHeads
+	}
+	tracked = doc.Tracked
+	for _, d := range doc.Drafts {
+		if d.Status == store.DraftPosted {
+			hasPostedDraft = true
+		}
+		if d.Status == store.DraftOpen || d.Status == store.DraftPosted {
+			reviewedHeads[strings.ToLower(d.HeadSHA)] = true
+		}
+	}
+	return tracked, hasPostedDraft, reviewedHeads
+}
+
+// Keys returns the keys of all PR docs, sorted.
+func (b *Book) Keys() []PRKey {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	keys := make([]PRKey, 0, len(b.docs))
+	for k := range b.docs {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].FullName() != keys[j].FullName() {
+			return keys[i].FullName() < keys[j].FullName()
+		}
+		return keys[i].Number < keys[j].Number
+	})
+	return keys
+}
+
+// PendingIntents returns the IDs of drafts with a publish intent, sorted.
+func (b *Book) PendingIntents() []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var ids []string
+	for _, doc := range b.docs {
+		for _, d := range doc.Drafts {
+			if d.PublishIntent != nil {
+				ids = append(ids, d.ID)
+			}
+		}
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+// HasOpenDraft reports whether the PR has any draft in open status.
+func (b *Book) HasOpenDraft(k PRKey) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	doc, ok := b.docs[k]
+	if !ok {
+		return false
+	}
+	for _, d := range doc.Drafts {
+		if d.Status == store.DraftOpen {
+			return true
+		}
+	}
+	return false
+}
