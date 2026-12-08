@@ -79,6 +79,31 @@ func TestJobsLegacyIDRachesServiceAndShowsPublicationSeparately(t *testing.T) {
 	}
 }
 
+func TestJobsFormatsAttemptTimesInLocalZone(t *testing.T) {
+	oldLocal := time.Local
+	time.Local = time.FixedZone("MARGO-TEST+8", 8*60*60)
+	t.Cleanup(func() { time.Local = oldLocal })
+
+	attempt := engine.AttemptView{
+		ID: "0000000000004aaaaaaaa", PR: "o/r#1", Head: "abc", Trigger: "watch",
+		StartedAt:  time.Date(2026, 12, 8, 11, 44, 0, 0, time.UTC),
+		FinishedAt: time.Date(2026, 12, 8, 11, 45, 0, 0, time.UTC),
+		Outcome:    state.OutcomeSucceeded,
+	}
+	seedJobFixture(t, attempt)
+	var code int
+	out, _ := captureOutput(t, func() { code = runJobs([]string{attempt.ID}) })
+	if code != 0 {
+		t.Fatalf("detail exit=%d out=%q", code, out)
+	}
+	if !strings.Contains(out, "Started: 2026-12-08 19:44") || !strings.Contains(out, "Finished: 2026-12-08 19:45") {
+		t.Fatalf("times were not converted to the fixed local zone: %q", out)
+	}
+	if strings.Contains(out, "Started: 2026-12-08 11:44") {
+		t.Fatalf("UTC timestamp leaked into human output: %q", out)
+	}
+}
+
 func TestJobsShowsStageAndJSONContracts(t *testing.T) {
 	attempt := engine.AttemptView{
 		ID: "0000000000001aaaaaaaa", PR: "o/r#1", Head: "abc", Trigger: "manual",
@@ -95,6 +120,16 @@ func TestJobsShowsStageAndJSONContracts(t *testing.T) {
 	var detail engine.AttemptView
 	if err := json.Unmarshal([]byte(out), &detail); err != nil || detail.ID != attempt.ID || detail.Outcome != state.OutcomeFailed || detail.Error != "worker failure" {
 		t.Fatalf("detail json exit=%d out=%q err=%v", code, out, err)
+	}
+	for _, want := range []string{`"id"`, `"pr"`, `"started_at"`, `"finished_at"`, `"outcome"`, `"draft_id"`} {
+		if !strings.Contains(out, want) {
+			t.Errorf("detail json missing snake_case key %s: %q", want, out)
+		}
+	}
+	for _, unwanted := range []string{`"ID"`, `"PR"`, `"StartedAt"`, `"FinishedAt"`, `"Outcome"`, `"DraftID"`} {
+		if strings.Contains(out, unwanted) {
+			t.Errorf("detail json contains Go key %s: %q", unwanted, out)
+		}
 	}
 	out, _ = captureOutput(t, func() { code = runJobs([]string{"--json"}) })
 	var list []engine.AttemptView

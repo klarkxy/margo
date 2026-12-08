@@ -262,7 +262,7 @@ func runDoctorIO(args []string, stdout, stderr io.Writer) int {
 			reviewer = "reviewer: " + status.Reviewer + ", "
 		}
 		fmt.Fprintf(stdout, "GitHub %s (%schecked: %s): read pull requests: %s; submit review: %s\n",
-			status.Repo, reviewer, status.CheckedAt.Format(time.RFC3339), status.ReadPulls, status.WriteReview)
+			status.Repo, reviewer, status.CheckedAt.Local().Format(time.RFC3339), status.ReadPulls, status.WriteReview)
 		if status.Blocked {
 			fmt.Fprintln(stdout, "  Repository polling, scheduling and review publishing are paused.")
 		}

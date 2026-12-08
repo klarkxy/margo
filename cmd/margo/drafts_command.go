@@ -151,7 +151,7 @@ func runDrafts(args []string) int {
 			findings += n
 		}
 		fmt.Fprintf(w, "%s\t%s/%s#%d\t%s\t%d\t%s\t%s\t%s\n",
-			d.ID, d.Owner, d.Repo, d.Number, shortDraftSHA(d.HeadSHA), findings, summaryDisplayStatus(d), d.CreatedAt.Format("2006-01-02 15:04"), posted)
+			d.ID, d.Owner, d.Repo, d.Number, shortDraftSHA(d.HeadSHA), findings, summaryDisplayStatus(d), d.CreatedAt.Local().Format("2006-01-02 15:04"), posted)
 	}
 	if err := w.Flush(); err != nil {
 		fmt.Fprintln(os.Stderr, err)

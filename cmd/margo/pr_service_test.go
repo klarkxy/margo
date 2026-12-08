@@ -30,7 +30,7 @@ type prStubService struct {
 func newPRStubService(t *testing.T) *prStubService {
 	t.Helper()
 	writeCLIConfig(t, `{"model":"m"}`)
-	svc := &prStubService{draftPreview: "preview-body\n"}
+	svc := &prStubService{draftPreview: "preview-body\n", view: engine.PRView{Key: state.NewPRKey("o", "r", 7)}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/reviews", func(w http.ResponseWriter, r *http.Request) {
 		svc.reviewCalls.Add(1)

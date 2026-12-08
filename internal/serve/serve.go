@@ -206,7 +206,7 @@ func importLegacy(ctx context.Context, stateDir, dbPath, marker string, logf fun
 	for _, n := range report.AttemptsByOutcome {
 		attempts += n
 	}
-	logf("imported legacy state: %d PR docs, %d drafts, %d findings, %d attempts", report.Rows["pulls"], drafts, findings, attempts)
+	logf("imported legacy state: %d PR docs, %d drafts, %d findings, %d attempts", report.PRDocsWritten, drafts, findings, attempts)
 	suffix := ""
 	if _, err := os.Stat(dbPath + ".migrated"); err == nil {
 		suffix = fmt.Sprintf("-%d", time.Now().Unix())

@@ -57,6 +57,22 @@ func (k PRKey) String() string {
 	return k.Owner + "/" + k.Repo + "#" + strconv.Itoa(k.Number)
 }
 
+// MarshalText encodes PR keys in their canonical owner/repo#number form for
+// API JSON. Persistent PR documents do not encode Key directly.
+func (k PRKey) MarshalText() ([]byte, error) {
+	return []byte(k.String()), nil
+}
+
+// UnmarshalText accepts the canonical owner/repo#number form.
+func (k *PRKey) UnmarshalText(text []byte) error {
+	key, err := ParsePRKey(string(text))
+	if err != nil {
+		return err
+	}
+	*k = key
+	return nil
+}
+
 func (k PRKey) FullName() string {
 	return k.Owner + "/" + k.Repo
 }

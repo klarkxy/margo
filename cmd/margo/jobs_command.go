@@ -84,7 +84,7 @@ func runJobs(args []string) int {
 		}
 		started := "-"
 		if !a.StartedAt.IsZero() {
-			started = a.StartedAt.Format("2006-01-02 15:04")
+			started = a.StartedAt.Local().Format("2006-01-02 15:04")
 		}
 		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", a.ID, a.PR, a.Trigger, outcome, started, duration, emptyDash(a.DraftID))
 	}
@@ -106,10 +106,10 @@ func printAttemptDetail(a engine.AttemptView) {
 	fmt.Printf("ID: %s\nPR: %s\nHead: %s\nTrigger: %s\nRetry: %d\nOutcome: %s\nStage: %s\nModel: %s\nModel source: %s\nDraft: %s\nLog dir: %s\nError: %s\n",
 		a.ID, a.PR, emptyDash(a.Head), a.Trigger, a.Retry, emptyDash(a.Outcome), emptyDash(a.Stage), emptyDash(a.Model), emptyDash(a.ModelSource), emptyDash(a.DraftID), emptyDash(a.LogDir), emptyDash(a.Error))
 	if !a.StartedAt.IsZero() {
-		fmt.Printf("Started: %s\n", a.StartedAt.Format("2006-01-02 15:04"))
+		fmt.Printf("Started: %s\n", a.StartedAt.Local().Format("2006-01-02 15:04"))
 	}
 	if !a.FinishedAt.IsZero() {
-		fmt.Printf("Finished: %s\n", a.FinishedAt.Format("2006-01-02 15:04"))
+		fmt.Printf("Finished: %s\n", a.FinishedAt.Local().Format("2006-01-02 15:04"))
 	}
 	if a.Usage != nil {
 		fmt.Printf("Usage: uncached %d, cache read %d, cache write %d, output %d, reasoning %d\n",

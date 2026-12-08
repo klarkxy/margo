@@ -149,43 +149,43 @@ type Snapshot struct {
 }
 
 type PRView struct {
-	Key        state.PRKey
-	Title      string
-	HTMLURL    string
-	Author     string
-	Head       string
-	State      string
-	Tracked    bool
-	Eligible   bool
-	Action     policy.Action
-	Reason     policy.Reason
-	At         time.Time
-	Request    *state.Request
-	Running    *AttemptView
-	Last       *AttemptView
-	Publishing bool
+	Key        state.PRKey    `json:"pr"`
+	Title      string         `json:"title,omitempty"`
+	HTMLURL    string         `json:"html_url,omitempty"`
+	Author     string         `json:"author,omitempty"`
+	Head       string         `json:"head,omitempty"`
+	State      string         `json:"state,omitempty"`
+	Tracked    bool           `json:"tracked"`
+	Eligible   bool           `json:"eligible"`
+	Action     policy.Action  `json:"action,omitempty"`
+	Reason     policy.Reason  `json:"reason,omitempty"`
+	At         time.Time      `json:"at,omitempty,omitzero"`
+	Request    *state.Request `json:"request,omitempty"`
+	Running    *AttemptView   `json:"running,omitempty"`
+	Last       *AttemptView   `json:"last,omitempty"`
+	Publishing bool           `json:"publishing"`
 }
 
 type AttemptView struct {
-	ID          string
-	PR          string
-	Head        string
-	Trigger     policy.Trigger
-	Retry       int
-	Stage       string
-	StageAt     time.Time
-	StartedAt   time.Time
-	FinishedAt  time.Time
-	Outcome     string
-	ErrorClass  policy.ErrorClass
-	Error       string
-	DraftID     string
-	Model       string
-	ModelSource string
-	LogDir      string
-	Usage       *state.Usage
-	Perf        *state.Perf
-	Publish     *state.Publication
+	ID          string             `json:"id"`
+	PR          string             `json:"pr"`
+	Head        string             `json:"head,omitempty"`
+	Trigger     policy.Trigger     `json:"trigger,omitempty"`
+	Retry       int                `json:"retry,omitempty"`
+	Stage       string             `json:"stage,omitempty"`
+	StageAt     time.Time          `json:"stage_at,omitempty,omitzero"`
+	StartedAt   time.Time          `json:"started_at,omitempty,omitzero"`
+	FinishedAt  time.Time          `json:"finished_at,omitempty,omitzero"`
+	Outcome     string             `json:"outcome"`
+	ErrorClass  policy.ErrorClass  `json:"error_class,omitempty"`
+	Error       string             `json:"error,omitempty"`
+	DraftID     string             `json:"draft_id,omitempty"`
+	Model       string             `json:"model,omitempty"`
+	ModelSource string             `json:"model_source,omitempty"`
+	LogDir      string             `json:"log_dir,omitempty"`
+	Usage       *state.Usage       `json:"usage,omitempty"`
+	Perf        *state.Perf        `json:"perf,omitempty"`
+	Publish     *state.Publication `json:"publish,omitempty"`
 }
 
 // Engine is the runtime actor.

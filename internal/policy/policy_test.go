@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/gitx"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/runner"
@@ -590,6 +591,8 @@ func TestClassifyError(t *testing.T) {
 		{&llm.HTTPError{StatusCode: 400}, ErrClassProviderRejected},
 		{&llm.StreamClosedError{}, ErrClassProviderTransient},
 		{&llm.StreamIdleError{Idle: time.Minute}, ErrClassProviderTransient},
+		{&llm.TransportError{Err: errors.New("dial tcp: connection refused")}, ErrClassProviderTransient},
+		{&gitx.TransientError{Err: errors.New("git fetch: RPC failed")}, ErrClassGitHubTransient},
 		{io.ErrUnexpectedEOF, ErrClassGitHubTransient},
 		{&gh.APIError{Status: 502}, ErrClassGitHubTransient},
 		{&gh.APIError{Status: 422}, ErrClassInternal},

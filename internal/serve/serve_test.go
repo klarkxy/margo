@@ -171,7 +171,7 @@ func TestMigrateLegacyFirstImport(t *testing.T) {
 		t.Fatal(err)
 	}
 	joined := strings.Join(lines, "\n")
-	if !strings.Contains(joined, "imported legacy state:") || !strings.Contains(joined, "1 drafts") || !strings.Contains(joined, "1 attempts") {
+	if !strings.Contains(joined, "imported legacy state:") || !strings.Contains(joined, "1 PR docs") || !strings.Contains(joined, "1 drafts") || !strings.Contains(joined, "1 attempts") {
 		t.Fatalf("import log line missing: %q", joined)
 	}
 	for _, gone := range []string{"import-in-progress", "margo.db"} {

@@ -1,6 +1,7 @@
 package state
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -36,6 +37,28 @@ func TestPRKeyParseFormatLowercase(t *testing.T) {
 		if _, err := ParsePRKey(bad); err == nil {
 			t.Errorf("ParsePRKey(%q) did not fail", bad)
 		}
+	}
+}
+
+func TestPRKeyJSONTextForm(t *testing.T) {
+	key := NewPRKey("Owner", "Repo", 42)
+	data, err := json.Marshal(struct {
+		PR PRKey `json:"pr"`
+	}{PR: key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != `{"pr":"owner/repo#42"}` {
+		t.Fatalf("marshal = %s", data)
+	}
+	var decoded struct {
+		PR PRKey `json:"pr"`
+	}
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded.PR != key {
+		t.Fatalf("unmarshal = %#v, want %#v", decoded.PR, key)
 	}
 }
 

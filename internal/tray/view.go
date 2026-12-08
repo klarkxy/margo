@@ -1253,7 +1253,7 @@ func (m *Model) attemptRow(c *ui.Context, attempt engine.AttemptView, canManage 
 					}
 				}
 				if !attempt.StartedAt.IsZero() {
-					ui.Text(c, attempt.StartedAt.Format("15:04:05")).FontSize(11).TextColor(pal.Dim).NoWrap()
+					ui.Text(c, attempt.StartedAt.Local().Format("15:04:05")).FontSize(11).TextColor(pal.Dim).NoWrap()
 				}
 				ui.Spacer(c)
 				if canManage && repo != "" {

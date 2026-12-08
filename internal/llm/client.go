@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"iter"
+	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -177,6 +179,10 @@ func (c *Client) post(ctx context.Context, protocol string, payload any, session
 	}
 	resp, err := httpClient.Do(req)
 	if err != nil {
+		var netErr net.Error
+		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && errors.As(err, &netErr) {
+			return nil, &TransportError{Err: err}
+		}
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {

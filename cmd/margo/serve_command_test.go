@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -61,11 +62,19 @@ func TestServeStatusDaemonHealth(t *testing.T) {
 	if code := runServeStatus(context.Background(), &stdout, &stderr); code != 0 {
 		t.Fatalf("serve status exit = %d: %s", code, stderr.String())
 	}
+	lastPoll, err := time.Parse(time.RFC3339, "2026-01-01T00:00:00Z")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rateReset, err := time.Parse(time.RFC3339, "2026-01-01T01:00:00Z")
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, want := range []string{
 		"Service readiness: job recovery failed", "Discovery: paused (queued jobs can still run)",
-		"Last successful poll: 2026-01-01T00:00:00Z",
+		"Last successful poll: " + lastPoll.Local().Format(time.RFC3339),
 		"Poll summary: could not read open pull requests;",
-		"failed owners: 1, failed repos: 2, skipped repos: 3; GitHub rate limit (reset 2026-01-01T01:00:00Z)",
+		"failed owners: 1, failed repos: 2, skipped repos: 3; GitHub rate limit (reset " + rateReset.Local().Format(time.RFC3339) + ")",
 	} {
 		if !strings.Contains(stdout.String(), want) {
 			t.Errorf("serve status output %q missing %q", stdout.String(), want)

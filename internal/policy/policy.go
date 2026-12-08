@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/gitx"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/runner"
@@ -511,6 +512,13 @@ func ClassifyError(err error) ErrorClass {
 	var idle *llm.StreamIdleError
 	if errors.As(err, &idle) {
 		return ErrClassProviderTransient
+	}
+	var transport *llm.TransportError
+	if errors.As(err, &transport) {
+		return ErrClassProviderTransient
+	}
+	if gitx.IsTransient(err) {
+		return ErrClassGitHubTransient
 	}
 	if gh.IsTransient(err) {
 		return ErrClassGitHubTransient

@@ -314,6 +314,21 @@ func TestPullsEndpoints(t *testing.T) {
 	if len(prs) != 1 || prs[0].Key.Number != 1 || prs[0].Head != "aaa111" || prs[0].State != "open" {
 		t.Fatalf("prs: %+v", prs)
 	}
+	raw := f.request(t, "GET", "/api/pulls", "Bearer "+f.token, f.addr, "")
+	if raw.Code != 200 {
+		t.Fatalf("raw pulls status %d: %s", raw.Code, raw.Body)
+	}
+	body := raw.Body.String()
+	for _, want := range []string{`"pr":"o/r#1"`, `"html_url"`, `"tracked"`, `"eligible"`, `"publishing"`} {
+		if !strings.Contains(body, want) {
+			t.Errorf("pulls json missing %s: %s", want, body)
+		}
+	}
+	for _, unwanted := range []string{`"Key"`, `"HTMLURL"`, `"Tracked"`, `"Eligible"`, `"Publishing"`} {
+		if strings.Contains(body, unwanted) {
+			t.Errorf("pulls json contains Go key %s: %s", unwanted, body)
+		}
+	}
 	one, err := client.PR(context.Background(), state.NewPRKey("o", "r", 1))
 	if err != nil || one.Key.Number != 1 {
 		t.Fatalf("single pr: %+v %v", one, err)
@@ -399,6 +414,21 @@ func TestAttemptsPagingAndETag(t *testing.T) {
 	}
 	if len(page) != 2 {
 		t.Fatalf("page1 len %d", len(page))
+	}
+	raw := f.request(t, "GET", "/api/attempts?limit=1", "Bearer "+f.token, f.addr, "")
+	if raw.Code != 200 {
+		t.Fatalf("raw attempts status %d: %s", raw.Code, raw.Body)
+	}
+	body := raw.Body.String()
+	for _, want := range []string{`"id"`, `"pr"`, `"started_at"`, `"finished_at"`, `"outcome"`} {
+		if !strings.Contains(body, want) {
+			t.Errorf("attempts json missing %s: %s", want, body)
+		}
+	}
+	for _, unwanted := range []string{`"ID"`, `"PR"`, `"StartedAt"`, `"FinishedAt"`, `"Outcome"`} {
+		if strings.Contains(body, unwanted) {
+			t.Errorf("attempts json contains Go key %s: %s", unwanted, body)
+		}
 	}
 	// Newest first: the highest-numbered seeds come first.
 	if page[0].ID != "0000000000005aaa" || page[1].ID != "0000000000004aaa" {

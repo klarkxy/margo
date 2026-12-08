@@ -117,7 +117,7 @@ func printDaemonHealth(w io.Writer, health *api.DaemonHealth) {
 	fmt.Fprintf(w, "Discovery: %s\n", discovery)
 	lastSuccess := "not yet successful"
 	if health.LastSuccessfulPollAt != nil {
-		lastSuccess = health.LastSuccessfulPollAt.UTC().Format(time.RFC3339)
+		lastSuccess = health.LastSuccessfulPollAt.Local().Format(time.RFC3339)
 	}
 	fmt.Fprintf(w, "Last successful poll: %s\n", lastSuccess)
 	if summary := health.PollSummary; summary != nil {
@@ -134,7 +134,7 @@ func printDaemonHealth(w io.Writer, health *api.DaemonHealth) {
 		if summary.RateLimited {
 			fmt.Fprint(w, "; GitHub rate limit")
 			if summary.RateLimitResetAt != nil {
-				fmt.Fprintf(w, " (reset %s)", summary.RateLimitResetAt.UTC().Format(time.RFC3339))
+				fmt.Fprintf(w, " (reset %s)", summary.RateLimitResetAt.Local().Format(time.RFC3339))
 			}
 		}
 		fmt.Fprintln(w)

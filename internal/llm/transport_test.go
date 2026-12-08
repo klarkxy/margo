@@ -21,6 +21,34 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
+func TestProviderDialFailureIsTransportError(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := listener.Addr().String()
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	client := &Client{Provider: Provider{Name: "refused", Protocol: ProtocolOpenAIChat, BaseURL: "http://" + addr}}
+	got := error(nil)
+	for _, err := range client.Stream(context.Background(), Request{Model: "m", Messages: []Message{TextMessage("user", "hi")}}) {
+		got = err
+		break
+	}
+	if got == nil {
+		t.Fatal("expected dial failure")
+	}
+	var transportErr *TransportError
+	if !errors.As(got, &transportErr) {
+		t.Fatalf("dial failure type = %T (%v), want TransportError", got, got)
+	}
+	if errors.Is(got, context.Canceled) || errors.Is(got, context.DeadlineExceeded) {
+		t.Fatalf("dial failure unexpectedly classified as context error: %v", got)
+	}
+}
+
 func TestValidateBaseURLPolicy(t *testing.T) {
 	valid := []string{
 		"https://api.openai.com/v1",
