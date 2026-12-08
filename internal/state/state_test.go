@@ -1,0 +1,586 @@
+package state
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/klarkxy/margo/internal/finding"
+	"github.com/klarkxy/margo/internal/store"
+)
+
+func TestPRKeyParseFormatLowercase(t *testing.T) {
+	key := NewPRKey("Klarkxy", "Klarkxy.GitHub.io", 3)
+	if key.Owner != "klarkxy" || key.Repo != "klarkxy.github.io" || key.Number != 3 {
+		t.Errorf("NewPRKey did not lowercase: %#v", key)
+	}
+	if key.String() != "klarkxy/klarkxy.github.io#3" {
+		t.Errorf("String() = %q", key.String())
+	}
+	if key.FullName() != "klarkxy/klarkxy.github.io" {
+		t.Errorf("FullName() = %q", key.FullName())
+	}
+	parsed, err := ParsePRKey("Klarkxy/Klarkxy.github.io#3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsed != key {
+		t.Errorf("ParsePRKey = %#v, want %#v", parsed, key)
+	}
+	for _, bad := range []string{"", "o", "o/r", "o/r#", "o/r#x", "o/r#0", "o/r#-1", "/r#1", "o/#1", "o/r/x#1", "o/r#1x"} {
+		if _, err := ParsePRKey(bad); err == nil {
+			t.Errorf("ParsePRKey(%q) did not fail", bad)
+		}
+	}
+}
+
+func TestPRFileName(t *testing.T) {
+	key := NewPRKey("Klarkxy", "klarkxy.github.io", 3)
+	if got := key.fileName(); got != "klarkxy~klarkxy.github.io~3.json" {
+		t.Errorf("fileName = %q", got)
+	}
+}
+
+func openTestStore(t *testing.T) *Store {
+	t.Helper()
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func TestOpenEmptyDirWritesFormat(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Dir() != dir {
+		t.Errorf("Dir() = %q", s.Dir())
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "format.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"format": 1`) {
+		t.Errorf("format.json = %q", data)
+	}
+	// Reopening keeps the file.
+	if _, err := Open(dir); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestOpenUnsupportedFormat(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "format.json"), []byte(`{"format": 2}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := Open(dir)
+	if !errors.Is(err, ErrUnsupportedFormat) {
+		t.Errorf("err = %v, want ErrUnsupportedFormat", err)
+	}
+}
+
+func TestOpenUnknownLayout(t *testing.T) {
+	for _, sub := range []string{"prs", "attempts"} {
+		dir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(dir, sub), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		_, err := Open(dir)
+		if !errors.Is(err, ErrUnknownLayout) {
+			t.Errorf("%s: err = %v, want ErrUnknownLayout", sub, err)
+		}
+	}
+}
+
+func testDraft(id string, createdAt time.Time) store.Draft {
+	return store.Draft{
+		ID:         id,
+		Owner:      "Klarkxy",
+		Repo:       "klarkxy.github.io",
+		Number:     3,
+		Title:      "title",
+		Status:     store.DraftPosted,
+		CreatedAt:  createdAt,
+		Findings:   []finding.Finding{{ID: "f-1", Kind: finding.KindBug, Severity: finding.SeverityHigh, Path: "x.go", Title: "t", Scenario: "s", Status: "open"}},
+		RetryDrops: []string{},
+		Posted: &store.PostRecord{
+			ReviewID: 42,
+			HTMLURL:  "https://github.test/klarkxy/klarkxy.github.io/pull/3#review-42",
+			PostedAt: createdAt.Add(time.Hour),
+		},
+		PublishIntent: &store.PublishIntent{ID: "pub-1", Rechecks: []finding.Recheck{}},
+	}
+}
+
+func testDoc() PRDoc {
+	key := NewPRKey("Klarkxy", "klarkxy.github.io", 3)
+	createdAt := time.Date(2024, 1, 15, 10, 0, 0, 0, time.UTC)
+	return PRDoc{
+		Key:    key,
+		Repo:   key.FullName(),
+		Number: key.Number,
+		Request: &Request{
+			Params:      ReviewParams{Model: "m", Effort: "high", Full: true, Intensity: "medium"},
+			RequestedAt: createdAt,
+			Via:         "legacy",
+		},
+		Drafts: []store.Draft{testDraft("klarkxy.github.io-3-aaaaaaa-1", createdAt)},
+		Findings: []FindingEntry{{
+			PRFinding: store.PRFinding{
+				Repo:            "klarkxy/klarkxy.github.io",
+				Number:          3,
+				Finding:         finding.Finding{ID: "f-1", Kind: finding.KindBug, Severity: finding.SeverityMedium, Path: "x.go", Title: "t", Scenario: "s", Status: "open"},
+				Status:          store.PRFindingOpen,
+				CommentID:       100,
+				PostedDraftID:   "klarkxy.github.io-3-aaaaaaa-1",
+				LastCheckedHead: "aaaaaaa",
+			},
+			UpdatedAt:    createdAt,
+			LastReviewID: 7,
+		}},
+	}
+}
+
+func TestSaveLoadPRRoundtrip(t *testing.T) {
+	s := openTestStore(t)
+	doc := testDoc()
+	if err := s.SavePR(doc); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(s.Dir(), "prs", "klarkxy~klarkxy.github.io~3.json")
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("PR file missing: %v", err)
+	}
+	loaded, found, err := s.LoadPR(doc.Key)
+	if err != nil || !found {
+		t.Fatalf("LoadPR found=%v err=%v", found, err)
+	}
+	if loaded.Key != doc.Key {
+		t.Errorf("key = %#v", loaded.Key)
+	}
+	if len(loaded.Drafts) != 1 {
+		t.Fatalf("drafts = %d", len(loaded.Drafts))
+	}
+	draft := loaded.Drafts[0]
+	if draft.ID != "klarkxy.github.io-3-aaaaaaa-1" || draft.Status != store.DraftPosted {
+		t.Errorf("draft = %#v", draft)
+	}
+	if draft.Owner != "Klarkxy" || draft.Repo != "klarkxy.github.io" {
+		t.Errorf("draft owner/repo casing lost: %q %q", draft.Owner, draft.Repo)
+	}
+	if draft.PublishIntent == nil || draft.PublishIntent.ID != "pub-1" {
+		t.Errorf("publish intent = %#v", draft.PublishIntent)
+	}
+	if draft.Posted == nil || draft.Posted.ReviewID != 42 {
+		t.Errorf("posted = %#v", draft.Posted)
+	}
+	if !draft.CreatedAt.Equal(doc.Drafts[0].CreatedAt) {
+		t.Errorf("created at = %v, want %v", draft.CreatedAt, doc.Drafts[0].CreatedAt)
+	}
+	if len(loaded.Findings) != 1 {
+		t.Fatalf("findings = %d", len(loaded.Findings))
+	}
+	entry := loaded.Findings[0]
+	if entry.Finding.ID != "f-1" || entry.Status != store.PRFindingOpen || entry.CommentID != 100 || entry.LastReviewID != 7 || entry.LastCheckedHead != "aaaaaaa" {
+		t.Errorf("finding = %#v", entry)
+	}
+	if !entry.UpdatedAt.Equal(doc.Findings[0].UpdatedAt) {
+		t.Errorf("updated at = %v, want %v", entry.UpdatedAt, doc.Findings[0].UpdatedAt)
+	}
+	if loaded.Request == nil || loaded.Request.Via != "legacy" || loaded.Request.Params.Model != "m" || !loaded.Request.Params.Full {
+		t.Errorf("request = %#v", loaded.Request)
+	}
+
+	docs, report, err := s.LoadPRs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(docs) != 1 || report.Files != 1 {
+		t.Fatalf("LoadPRs docs=%d files=%d", len(docs), report.Files)
+	}
+
+	if _, found, err := s.LoadPR(NewPRKey("o", "r", 99)); err != nil || found {
+		t.Errorf("missing PR found=%v err=%v", found, err)
+	}
+}
+
+func TestSavePREmptyDocWritesEmptySlices(t *testing.T) {
+	s := openTestStore(t)
+	key := NewPRKey("o", "r", 1)
+	doc := PRDoc{Key: key, Repo: key.FullName(), Number: 1}
+	if err := s.SavePR(doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc.Drafts != nil || doc.Findings != nil {
+		t.Errorf("SavePR mutated the caller's doc: %#v", doc)
+	}
+	data, err := os.ReadFile(filepath.Join(s.Dir(), "prs", "o~r~1.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"drafts": []`, `"findings": []`} {
+		if !strings.Contains(string(data), want) {
+			t.Errorf("file missing %s:\n%s", want, data)
+		}
+	}
+	if strings.Contains(string(data), "null") {
+		t.Errorf("file contains null:\n%s", data)
+	}
+}
+
+func TestOpenRemovesLeftoverTempFiles(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := Open(dir); err != nil {
+		t.Fatal(err)
+	}
+	prs := filepath.Join(dir, "prs")
+	if err := os.MkdirAll(prs, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	temps := []string{
+		filepath.Join(dir, ".format.json-123.tmp"),
+		filepath.Join(dir, ".settings.json-456.tmp"),
+		filepath.Join(prs, ".o~r~1.json-789.tmp"),
+	}
+	for _, path := range temps {
+		if err := os.WriteFile(path, []byte("partial"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	decoys := []string{
+		filepath.Join(dir, "regular.tmp"), // does not start with "."
+		filepath.Join(dir, ".hidden.txt"), // does not end with ".tmp"
+		filepath.Join(dir, "format.json"), // real file
+	}
+	for _, path := range decoys[:2] {
+		if err := os.WriteFile(path, []byte("keep"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := Open(dir); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range temps {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Errorf("temp file %s survived Open", path)
+		}
+	}
+	for _, path := range decoys {
+		if _, err := os.Stat(path); err != nil {
+			t.Errorf("decoy %s removed: %v", path, err)
+		}
+	}
+}
+
+func TestSavePRRejectsMismatch(t *testing.T) {
+	s := openTestStore(t)
+	key := NewPRKey("o", "r", 1)
+	for _, doc := range []PRDoc{
+		{Key: key, Repo: "o/other", Number: 1},
+		{Key: key, Repo: "o/r", Number: 2},
+		{Key: PRKey{Owner: "O", Repo: "r", Number: 1}, Repo: "O/r", Number: 1},
+		{Key: PRKey{Owner: "o", Repo: "R", Number: 1}, Repo: "o/R", Number: 1},
+	} {
+		if err := s.SavePR(doc); err == nil {
+			t.Errorf("SavePR(%#v) did not fail", doc)
+		}
+	}
+	if entries, err := os.ReadDir(filepath.Join(s.Dir(), "prs")); err == nil && len(entries) != 0 {
+		t.Errorf("rejected saves left %d files", len(entries))
+	}
+}
+
+func TestLoadPRsCorruptFile(t *testing.T) {
+	s := openTestStore(t)
+	if err := s.SavePR(testDoc()); err != nil {
+		t.Fatal(err)
+	}
+	prs := filepath.Join(s.Dir(), "prs")
+	if err := os.WriteFile(filepath.Join(prs, "o~r~1.json"), []byte(`{"repo":`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.LoadPRs(); err == nil {
+		t.Error("LoadPRs did not fail on a corrupt file")
+	}
+	if err := os.Remove(filepath.Join(prs, "o~r~1.json")); err != nil {
+		t.Fatal(err)
+	}
+	// Valid JSON whose content belongs in a different file name.
+	if err := os.WriteFile(filepath.Join(prs, "o~r~1.json"), []byte(`{"repo":"o/r","number":2,"drafts":[],"findings":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.LoadPRs(); err == nil {
+		t.Error("LoadPRs did not fail on a misnamed file")
+	}
+	if _, _, err := s.LoadPR(NewPRKey("o", "r", 1)); err == nil {
+		t.Error("LoadPR did not fail on a misnamed file")
+	}
+}
+
+func TestNoTempFilesAfterSaves(t *testing.T) {
+	s := openTestStore(t)
+	for i := 1; i <= 3; i++ {
+		doc := testDoc()
+		doc.Key = NewPRKey("o", "r", i)
+		doc.Repo = doc.Key.FullName()
+		doc.Number = i
+		if err := s.SavePR(doc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.SaveSettings(Settings{Paused: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveWatchCache(WatchCache{OwnerWatch: map[string]store.OwnerWatchSnapshot{"o": {Private: []string{"o/r"}}}}); err != nil {
+		t.Fatal(err)
+	}
+	var temps []string
+	err := filepath.Walk(s.Dir(), func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() && strings.HasSuffix(info.Name(), ".tmp") {
+			temps = append(temps, path)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(temps) != 0 {
+		t.Errorf("temp files left behind: %v", temps)
+	}
+	settings, err := s.LoadSettings()
+	if err != nil || !settings.Paused {
+		t.Errorf("settings = %#v err=%v", settings, err)
+	}
+	cache, err := s.LoadWatchCache()
+	if err != nil || len(cache.OwnerWatch) != 1 || cache.OwnerWatch["o"].Private[0] != "o/r" {
+		t.Errorf("watch cache = %#v err=%v", cache, err)
+	}
+}
+
+func TestSettingsAndWatchCacheMissingAreZero(t *testing.T) {
+	s := openTestStore(t)
+	settings, err := s.LoadSettings()
+	if err != nil || settings != (Settings{}) {
+		t.Errorf("settings = %#v err=%v", settings, err)
+	}
+	cache, err := s.LoadWatchCache()
+	if err != nil || cache.OwnerWatch != nil {
+		t.Errorf("watch cache = %#v err=%v", cache, err)
+	}
+}
+
+func attemptEvent(id string, at time.Time) AttemptEvent {
+	return AttemptEvent{Ev: EvStarted, ID: id, At: at, PR: "o/r#1", Head: "aaaaaaa", Trigger: "watch"}
+}
+
+func TestAppendScanAttemptsAcrossMonths(t *testing.T) {
+	s := openTestStore(t)
+	jan1 := attemptEvent("a", time.Date(2024, 1, 15, 10, 0, 0, 0, time.UTC))
+	jan2 := attemptEvent("b", time.Date(2024, 1, 20, 10, 0, 0, 0, time.UTC))
+	feb := attemptEvent("c", time.Date(2024, 2, 15, 10, 0, 0, 0, time.UTC))
+	// Append out of order across months: the scan must follow the lexical
+	// file order first and the line order within each shard.
+	for _, ev := range []AttemptEvent{jan1, feb, jan2} {
+		if err := s.AppendAttempt(ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"2024-01.jsonl", "2024-02.jsonl"} {
+		if _, err := os.Stat(filepath.Join(s.Dir(), "attempts", name)); err != nil {
+			t.Errorf("shard %s missing: %v", name, err)
+		}
+	}
+	var ids []string
+	report, err := s.ScanAttempts(func(ev AttemptEvent) error {
+		ids = append(ids, ev.ID)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(ids, ",") != "a,b,c" {
+		t.Errorf("scan order = %v", ids)
+	}
+	if report.Files != 2 || report.Events != 3 || len(report.Skipped) != 0 {
+		t.Errorf("report = %#v", report)
+	}
+}
+
+func TestScanAttemptsTruncatedLastLine(t *testing.T) {
+	s := openTestStore(t)
+	at := time.Date(2024, 1, 15, 10, 0, 0, 0, time.UTC)
+	if err := s.AppendAttempt(attemptEvent("a", at)); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate an interrupted write: a partial line without a newline.
+	path := filepath.Join(s.Dir(), "attempts", "2024-01.jsonl")
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.WriteString(`{"ev":"star`); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var events int
+	report, err := s.ScanAttempts(func(AttemptEvent) error { events++; return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if events != 1 || len(report.Skipped) != 1 {
+		t.Fatalf("events=%d skipped=%v", events, report.Skipped)
+	}
+	if report.Skipped[0].File != "2024-01.jsonl" || report.Skipped[0].Line != 2 {
+		t.Errorf("skipped = %#v", report.Skipped[0])
+	}
+	// A new append terminates the partial line and starts on its own line.
+	if err := s.AppendAttempt(attemptEvent("b", at)); err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	report, err = s.ScanAttempts(func(ev AttemptEvent) error { ids = append(ids, ev.ID); return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(ids, ",") != "a,b" {
+		t.Errorf("ids = %v", ids)
+	}
+	if len(report.Skipped) != 1 {
+		t.Errorf("skipped = %v", report.Skipped)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), `{"ev":"star{`) {
+		t.Errorf("truncated line was not terminated before appending:\n%s", data)
+	}
+}
+
+func TestScanAttemptsCorruptMiddleLine(t *testing.T) {
+	s := openTestStore(t)
+	at := time.Date(2024, 1, 15, 10, 0, 0, 0, time.UTC)
+	if err := s.AppendAttempt(attemptEvent("a", at)); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(s.Dir(), "attempts", "2024-01.jsonl")
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.WriteString("not json\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AppendAttempt(attemptEvent("b", at)); err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	report, err := s.ScanAttempts(func(ev AttemptEvent) error { ids = append(ids, ev.ID); return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(ids, ",") != "a,b" {
+		t.Errorf("ids = %v", ids)
+	}
+	if len(report.Skipped) != 1 || report.Skipped[0].Line != 2 {
+		t.Errorf("skipped = %#v", report.Skipped)
+	}
+}
+
+func TestScanAttemptsFnErrorAborts(t *testing.T) {
+	s := openTestStore(t)
+	at := time.Date(2024, 1, 15, 10, 0, 0, 0, time.UTC)
+	for _, id := range []string{"a", "b"} {
+		if err := s.AppendAttempt(attemptEvent(id, at)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	boom := errors.New("boom")
+	if _, err := s.ScanAttempts(func(AttemptEvent) error { return boom }); !errors.Is(err, boom) {
+		t.Errorf("err = %v, want boom", err)
+	}
+}
+
+func TestAppendAttemptValidation(t *testing.T) {
+	s := openTestStore(t)
+	at := time.Date(2024, 1, 15, 10, 0, 0, 0, time.UTC)
+	if err := s.AppendAttempt(AttemptEvent{ID: "x", At: at}); err == nil {
+		t.Error("empty ev accepted")
+	}
+	if err := s.AppendAttempt(AttemptEvent{Ev: EvStarted, At: at}); err == nil {
+		t.Error("empty id accepted")
+	}
+}
+
+func TestConcurrentSaveAndAppend(t *testing.T) {
+	s := openTestStore(t)
+	at := time.Date(2024, 1, 15, 10, 0, 0, 0, time.UTC)
+	var wg sync.WaitGroup
+	errs := make(chan error, 200)
+	for g := 0; g < 4; g++ {
+		wg.Add(2)
+		go func(g int) {
+			defer wg.Done()
+			for i := 0; i < 25; i++ {
+				number := g*25 + i + 1
+				key := NewPRKey("o", "r", number)
+				doc := PRDoc{Key: key, Repo: key.FullName(), Number: number, Drafts: []store.Draft{}, Findings: []FindingEntry{}}
+				if err := s.SavePR(doc); err != nil {
+					errs <- err
+				}
+			}
+		}(g)
+		go func(g int) {
+			defer wg.Done()
+			for i := 0; i < 25; i++ {
+				if err := s.AppendAttempt(attemptEvent(fmt.Sprintf("g%d-%d", g, i), at)); err != nil {
+					errs <- err
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	docs, report, err := s.LoadPRs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(docs) != 100 || report.Files != 100 {
+		t.Errorf("docs=%d files=%d", len(docs), report.Files)
+	}
+	var events int
+	scan, err := s.ScanAttempts(func(AttemptEvent) error { events++; return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if events != 100 || len(scan.Skipped) != 0 {
+		t.Errorf("events=%d skipped=%v", events, scan.Skipped)
+	}
+	lines, err := os.ReadFile(filepath.Join(s.Dir(), "attempts", "2024-01.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Count(strings.TrimRight(string(lines), "\n"), "\n") + 1; got != 100 {
+		t.Errorf("lines = %d, want 100 intact lines", got)
+	}
+}

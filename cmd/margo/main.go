@@ -47,6 +47,8 @@ func run(args []string) int {
 		return runDoctor(args[1:])
 	case "config":
 		return runConfig(args[1:])
+	case "state-import":
+		return runStateImport(args[1:])
 	case "help", "--help", "-h":
 		if len(args) != 1 {
 			fmt.Fprintf(os.Stderr, "unexpected argument %q\n", args[1])
