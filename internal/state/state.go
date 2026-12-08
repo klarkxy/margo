@@ -95,6 +95,7 @@ type PRDoc struct {
 	Key      PRKey          `json:"-"`
 	Repo     string         `json:"repo"` // Key.FullName()
 	Number   int            `json:"number"`
+	Tracked  bool           `json:"tracked,omitempty"`
 	Request  *Request       `json:"request,omitempty"`
 	Drafts   []store.Draft  `json:"drafts"`   // sorted by CreatedAt asc, then ID
 	Findings []FindingEntry `json:"findings"` // sorted by Finding.ID
@@ -156,6 +157,7 @@ type AttemptEvent struct {
 	Head    string        `json:"head,omitempty"`
 	Gen     uint64        `json:"gen,omitempty"`
 	Trigger string        `json:"trigger,omitempty"` // watch|manual|retry
+	Retry   int           `json:"retry,omitempty"`
 	Params  *ReviewParams `json:"params,omitempty"`
 	// finished
 	Outcome     string           `json:"outcome,omitempty"`

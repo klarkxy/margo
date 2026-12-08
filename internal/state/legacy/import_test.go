@@ -148,8 +148,9 @@ func buildFixtureDB(t *testing.T) string {
 	// j12: never-started direct job in an unexpected state.
 	insertJob(12, store.JobKindDirect, "testowner/testrepo", 8, nil, store.JobStatusQueued, nil, nil, nil, nil, nil, nil, base.Add(110*time.Minute), nil, nil, "")
 
-	execRaw(t, raw, `INSERT INTO pulls(repo, number, state) VALUES ('testowner/testrepo', 1, 'open')`)
+	execRaw(t, raw, `INSERT INTO pulls(repo, number, tracked, state) VALUES ('testowner/testrepo', 1, 1, 'open')`)
 	execRaw(t, raw, `INSERT INTO pulls(repo, number, state) VALUES ('testowner/testrepo', 2, 'open')`)
+	execRaw(t, raw, `INSERT INTO pulls(repo, number, tracked, state) VALUES ('testowner/testrepo', 99, 1, 'open')`)
 	execRaw(t, raw, `INSERT INTO etags(repo, cache) VALUES ('testowner/testrepo', '{}')`)
 	execRaw(t, raw, `INSERT INTO watch_attempts(job_id, started_at) VALUES (6, ?)`, ms(base.Add(60*time.Minute)))
 
@@ -222,16 +223,19 @@ func TestImportReportCounts(t *testing.T) {
 	if report.Rows["drafts"] != 4 || report.Rows["pr_findings"] != 3 || report.Rows["jobs"] != 12 {
 		t.Errorf("rows = %#v", report.Rows)
 	}
-	if report.Rows["pulls"] != 2 || report.Rows["etags"] != 1 || report.Rows["watch_attempts"] != 1 {
+	if report.Rows["pulls"] != 3 || report.Rows["etags"] != 1 || report.Rows["watch_attempts"] != 1 {
 		t.Errorf("dropped rows = %#v", report.Rows)
 	}
 	if report.Rows["service_state"] == 0 {
 		t.Errorf("service_state rows missing in %#v", report.Rows)
 	}
+	if report.TrackedMarked != 1 {
+		t.Errorf("tracked marked = %d, want 1", report.TrackedMarked)
+	}
 	if report.JobsStarted != 7 {
 		t.Errorf("jobs started = %d, want 7", report.JobsStarted)
 	}
-	if report.PullsDropped != 2 || report.EtagsDropped != 1 || report.WatchAttemptsDropped != 1 {
+	if report.PullsDropped != 3 || report.EtagsDropped != 1 || report.WatchAttemptsDropped != 1 {
 		t.Errorf("dropped = %d %d %d", report.PullsDropped, report.EtagsDropped, report.WatchAttemptsDropped)
 	}
 	wantDrafts := map[string]int{store.DraftOpen: 1, store.DraftPosted: 1, store.DraftStale: 2}
@@ -300,6 +304,9 @@ func TestImportPRDocs(t *testing.T) {
 	}
 	if len(doc.Drafts) != 2 {
 		t.Fatalf("PR1 drafts = %d", len(doc.Drafts))
+	}
+	if !doc.Tracked {
+		t.Errorf("PR1 tracked bit missing")
 	}
 	if doc.Drafts[0].ID != "testrepo-1-aaaaaaa-1" || doc.Drafts[1].ID != "testrepo-1-aaaaaaa-2" {
 		t.Errorf("draft order = %q, %q", doc.Drafts[0].ID, doc.Drafts[1].ID)
@@ -623,5 +630,21 @@ func TestImportRejectsWrongSchemaVersion(t *testing.T) {
 	}
 	if _, err := Import(context.Background(), dbPath, dst, time.Now()); err == nil {
 		t.Error("import of a schema-12 database did not fail")
+	}
+}
+
+func TestImportTrackedOnlyMarksWrittenDocs(t *testing.T) {
+	_, dst, _, _ := runImportFixture(t)
+	key2 := state.NewPRKey("testowner", "testrepo", 2)
+	doc2, found, err := dst.LoadPR(key2)
+	if err != nil || !found {
+		t.Fatalf("PR2 found=%v err=%v", found, err)
+	}
+	if doc2.Tracked {
+		t.Errorf("PR2 tracked bit set without a tracked pull")
+	}
+	key99 := state.NewPRKey("testowner", "testrepo", 99)
+	if _, found, err := dst.LoadPR(key99); err != nil || found {
+		t.Errorf("PR99 doc created for tracked bit alone: found=%v err=%v", found, err)
 	}
 }

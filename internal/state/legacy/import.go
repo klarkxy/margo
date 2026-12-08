@@ -43,6 +43,7 @@ type Report struct {
 	NeverStartedCanceled   int            `json:"never_started_canceled"`
 	NotStartedSkipped      int            `json:"not_started_skipped"`
 	PostingClaimsDropped   int            `json:"posting_claims_dropped"`
+	TrackedMarked          int            `json:"tracked_marked"`
 	PullsDropped           int            `json:"pulls_dropped"`
 	EtagsDropped           int            `json:"etags_dropped"`
 	WatchAttemptsDropped   int            `json:"watch_attempts_dropped"`
@@ -183,6 +184,10 @@ func Import(ctx context.Context, dbPath string, dst *state.Store, now time.Time)
 		}
 		counts[table] = count
 	}
+	trackedPulls, err := readTrackedPulls(ctx, tx)
+	if err != nil {
+		return report, err
+	}
 	if err := tx.Commit(); err != nil {
 		return report, err
 	}
@@ -255,6 +260,17 @@ func Import(ctx context.Context, dbPath string, dst *state.Store, now time.Time)
 			continue
 		}
 		keys = append(keys, key)
+	}
+	written := map[state.PRKey]bool{}
+	for _, key := range keys {
+		written[key] = true
+	}
+	for key := range trackedPulls {
+		if !written[key] {
+			continue
+		}
+		docs[key].Tracked = true
+		report.TrackedMarked++
 	}
 	sort.Slice(keys, func(i, j int) bool {
 		if keys[i].Owner != keys[j].Owner {
@@ -424,6 +440,27 @@ func readServiceState(ctx context.Context, tx *sql.Tx) ([]stateRow, error) {
 		return nil, fmt.Errorf("read service_state: %w", err)
 	}
 	return out, nil
+}
+
+func readTrackedPulls(ctx context.Context, tx *sql.Tx) (map[state.PRKey]bool, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT repo, number FROM pulls WHERE tracked != 0`)
+	if err != nil {
+		return nil, fmt.Errorf("read pulls: %w", err)
+	}
+	defer rows.Close()
+	out := map[state.PRKey]bool{}
+	for rows.Next() {
+		var repo string
+		var number int
+		if err := rows.Scan(&repo, &number); err != nil {
+			return nil, err
+		}
+		owner, name, valid := splitFullName(repo)
+		if valid {
+			out[state.NewPRKey(owner, name, number)] = true
+		}
+	}
+	return out, rows.Err()
 }
 
 func nullValue(ns sql.NullString) string {
