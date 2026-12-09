@@ -161,7 +161,7 @@ func dohnaTheme(dark bool) *ui.Theme {
 	t.TextMuted = pal.Muted
 	t.Accent = dohnaMagenta
 	t.AccentHover = dohnaMagentaHover
-	t.AccentPressed = dohnaYellow
+	t.AccentPressed = dohnaMagenta
 	t.AccentText = dohnaPureWhite
 	t.InactiveAccent = dohnaCyan
 	t.Danger = dohnaCoral
@@ -280,10 +280,24 @@ func drawChamferSurface(p *ui.Painter, r ui.Rect, cut float32, bg, borderCol, ac
 	}
 }
 
+// drawSelectableChamferSurface keeps selection as a strong outline while the
+// accent bar continues to describe the item itself.
+func drawSelectableChamferSurface(p *ui.Painter, r ui.Rect, cut float32, bg, borderCol, accent ui.Color, selected bool) {
+	baseBorder := borderCol
+	if selected {
+		baseBorder = ui.Transparent
+	}
+	drawChamferSurface(p, r, cut, bg, baseBorder, accent, accentLeft, 4, false, false, ui.Transparent)
+	if selected {
+		poly := chamferTopRightPath(r, cut)
+		p.StrokePath(&poly, 1.5, borderCol)
+	}
+}
+
 func variantSpec(pal dohnaPalette, v dohnaVariant) (bg, hoverBg, fg, borderCol, shadowCol ui.Color) {
 	switch v {
 	case variantPrimary:
-		return dohnaYellow, dohnaYellowHover, dohnaInk, dohnaYellow, dohnaMagenta
+		return dohnaMagenta, dohnaMagentaHover, dohnaPureWhite, dohnaMagenta, dohnaCyan
 	case variantMagenta:
 		return dohnaMagenta, dohnaMagentaHover, dohnaPureWhite, dohnaMagenta, dohnaYellow
 	case variantCyan:

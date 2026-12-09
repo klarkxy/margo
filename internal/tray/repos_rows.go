@@ -4,6 +4,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -76,6 +77,10 @@ func repoRows(f configForm, discovered []string) []repoRow {
 		return out[i].Name < out[j].Name
 	})
 	return out
+}
+
+func effectiveRepoRows(f configForm, pulls []engine.PRView) []repoRow {
+	return repoRows(f, discoveredUnwatchedRepos(f.Repos, pulls))
 }
 
 func (m *Model) ensureRepoConfig(row repoRow) *store.RepoConfig {

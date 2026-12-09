@@ -18,6 +18,7 @@ const (
 	suggestLimits    suggestion = "limits"
 	suggestResume    suggestion = "resume"
 	suggestModel     suggestion = "model"
+	suggestPublish   suggestion = "publish"
 )
 
 type explanation struct {
@@ -103,6 +104,8 @@ func (m *Model) suggestionLabel(s suggestion) string {
 		return m.Text("resume")
 	case suggestModel:
 		return m.Text("suggestModel")
+	case suggestPublish:
+		return m.Text("suggestPublish")
 	}
 	return ""
 }
@@ -157,5 +160,7 @@ func (m *Model) runSuggestion(s suggestion, repo string, number int) {
 		m.Run(m.Resume)
 	case suggestModel:
 		m.JumpToModelSettings()
+	case suggestPublish:
+		m.JumpToPublishSettings()
 	}
 }

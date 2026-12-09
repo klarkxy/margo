@@ -932,11 +932,11 @@ func (m *Model) attentionCard(c *ui.Context, attention Attention, selected bool)
 		Gap(6).
 		Transition(dohnaCardTransition).
 		Draw(func(p *ui.Painter, r ui.Rect) {
-			bg, border, left := pal.Surface, pal.Border, attentionAccent(attention.Kind)
+			border := pal.Border
 			if selected {
-				bg, border, left = pal.SurfaceHover, dohnaMagenta, dohnaYellow
+				border = dohnaCyan
 			}
-			drawChamferSurface(p, r, 9, bg, border, left, accentLeft, 4, false, false, ui.Transparent)
+			drawSelectableChamferSurface(p, r, 9, pal.Surface, border, attentionAccent(attention.Kind), selected)
 		}).
 		Children(func() {
 			btn := ui.ButtonBase(c).FillWidth().Cursor(ui.CursorPointer)
@@ -1000,7 +1000,21 @@ func (m *Model) attentionCard(c *ui.Context, attention Attention, selected bool)
 	}
 }
 
+func (m *Model) setupRowsForPulls(cfgSnap api.ConfigSnapshot, prs []engine.PRView) []repoRow {
+	form := m.cfgForm
+	if !m.cfgFormInit {
+		form = newConfigForm(cfgSnap.Config)
+	}
+	return effectiveRepoRows(form, prs)
+}
+
 func (m *Model) sidebarInbox(c *ui.Context, attention []Attention, attempts []engine.AttemptView, prs []engine.PRView) {
+	if m.configReadySnapshot() {
+		status, _, _, _, _, online, _ := m.refreshSnapshot()
+		cfgSnap, _ := m.ConfigAndMetrics()
+		steps := m.setupSteps(online, cfgSnap, status, m.setupRowsForPulls(cfgSnap, prs))
+		m.setupChecklist(c, steps)
+	}
 	running, queued := 0, 0
 	for _, attempt := range attempts {
 		if attemptRunning(attempt) {
@@ -1156,15 +1170,11 @@ func (m *Model) sidebarItemCard(c *ui.Context, item PRItem, selected bool) {
 		Gap(6).
 		Transition(dohnaCardTransition).
 		Draw(func(p *ui.Painter, r ui.Rect) {
-			bg := pal.Surface
 			borderCol := pal.Border
-			lc := leftCol
 			if selected {
-				bg = pal.SurfaceHover
-				borderCol = dohnaMagenta
-				lc = dohnaYellow
+				borderCol = dohnaCyan
 			}
-			drawChamferSurface(p, r, 9, bg, borderCol, lc, accentLeft, 4, false, false, ui.Transparent)
+			drawSelectableChamferSurface(p, r, 9, pal.Surface, borderCol, leftCol, selected)
 		}).
 		Children(func() {
 			selBtn := ui.ButtonBase(c).

@@ -401,9 +401,9 @@ func (m *Model) renderConfigLoadState(c *ui.Context, freshness panelFreshness, p
 
 // --- STAGE 02: WATCHED REPOSITORIES & AUTHOR RULES ---
 
-func (m *Model) discoveredUnwatchedRepos(prs []engine.PRView) []string {
+func discoveredUnwatchedRepos(configured []store.RepoConfig, prs []engine.PRView) []string {
 	existing := map[string]bool{}
-	for _, r := range m.cfgForm.Repos {
+	for _, r := range configured {
 		if r.Name != "" {
 			existing[strings.ToLower(strings.TrimSpace(r.Name))] = true
 		}
@@ -511,7 +511,7 @@ func (m *Model) reposPage(c *ui.Context) {
 				return
 			}
 
-			discovered := m.discoveredUnwatchedRepos(pulls)
+			rowsInput := effectiveRepoRows(m.cfgForm, pulls)
 			grokModel := store.GrokPresetModel(m.cfgForm.Providers)
 
 			ui.Row(c).FillWidth().Gap(24).AlignItems(ui.Start).Wrap().IgnoreInput(!canSave).AccessDisabled(!canSave).Children(func() {
@@ -693,7 +693,7 @@ func (m *Model) reposPage(c *ui.Context) {
 				}
 
 				ui.Column(c).Grow(1).MinWidth(340).Gap(12).Children(func() {
-					rows := repoRows(m.cfgForm, discovered)
+					rows := rowsInput
 					watchedCount := 0
 					for _, row := range rows {
 						if row.Watched {
