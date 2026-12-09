@@ -320,6 +320,8 @@ var stringTable = map[string]map[string]string{
 
 		"reconcileDraft":        "核对发布结果",
 		"reconciliationPending": "发布结果待核对。核对只查询原审查，不会重新发布。",
+
+		"cfgSourceInheritedConcurrency": "继承自 Agent 并发",
 	},
 	"ja": {
 		"serviceOffline":     "サービスに接続できません",
@@ -635,6 +637,8 @@ var stringTable = map[string]map[string]string{
 
 		"reconcileDraft":        "投稿結果を照合",
 		"reconciliationPending": "投稿結果の照合が必要です。再投稿せず、元のレビューを確認します。",
+
+		"cfgSourceInheritedConcurrency": "Agent 並列数から継承",
 	},
 	"en": {
 		"serviceOffline":     "Service unreachable",
@@ -950,6 +954,8 @@ var stringTable = map[string]map[string]string{
 
 		"reconcileDraft":        "Reconcile review",
 		"reconciliationPending": "This review needs reconciliation. Margo will look up the original review without posting again.",
+
+		"cfgSourceInheritedConcurrency": "Inherited from concurrency",
 	},
 }
 

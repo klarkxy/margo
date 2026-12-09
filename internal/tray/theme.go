@@ -42,7 +42,6 @@ type dohnaPalette struct {
 	TickerText   ui.Color
 	TagBg        ui.Color
 	TagText      ui.Color
-	GhostText    ui.Color
 	StripeA      ui.Color
 	StripeB      ui.Color
 	HalftoneDot  ui.Color
@@ -67,7 +66,6 @@ var darkPalette = dohnaPalette{
 	TickerText:   ui.Hex("#C7C2E2"),
 	TagBg:        ui.Hex("#1D1A34"),
 	TagText:      ui.Hex("#00E5FF"),
-	GhostText:    ui.Hex("#FFFFFF").Alpha(0.055),
 	StripeA:      ui.Hex("#FCEE0A").Alpha(0.13),
 	StripeB:      ui.Hex("#FF1E7E").Alpha(0.13),
 	HalftoneDot:  ui.Hex("#FF1E7E").Alpha(0.14),
@@ -92,7 +90,6 @@ var lightPalette = dohnaPalette{
 	TickerText:   ui.Hex("#D8D4EE"),
 	TagBg:        ui.Hex("#211E38"),
 	TagText:      ui.Hex("#00E5FF"),
-	GhostText:    ui.Hex("#131124").Alpha(0.06),
 	StripeA:      ui.Hex("#131124").Alpha(0.06),
 	StripeB:      ui.Hex("#E8126E").Alpha(0.09),
 	HalftoneDot:  ui.Hex("#E8126E").Alpha(0.11),
@@ -824,9 +821,10 @@ func dohnaBarChart(c *ui.Context, items []dohnaBarItem, maxVal float64, height f
 }
 
 // dohnaChoiceTile renders a chamfered card with click-to-select slanted value pills.
-func dohnaChoiceTile(c *ui.Context, label string, value *string, fallback, source string, options [][2]string) bool {
+func dohnaChoiceTile(c *ui.Context, label string, value *string, fallback, subtitle string, options [][2]string) bool {
 	pal := dohnaPal(c)
-	cur := strings.TrimSpace(*value)
+	explicit := strings.TrimSpace(*value)
+	cur := explicit
 	if cur == "" {
 		cur = fallback
 	}
@@ -841,8 +839,8 @@ func dohnaChoiceTile(c *ui.Context, label string, value *string, fallback, sourc
 		}).
 		Children(func() {
 			ui.Text(c, label).FontSize(12).Bold().LetterSpacing(0.3).TextColor(pal.Muted).NoWrap()
-			if source != "" && source != "default" && source != "config" {
-				ui.Text(c, source).FontSize(10.5).TextColor(pal.Dim).MaxLines(1).Ellipsis("...")
+			if explicit == "" && subtitle != "" {
+				ui.Text(c, subtitle).FontSize(10.5).TextColor(pal.Dim).MaxLines(1).Ellipsis("...")
 			}
 			matched := false
 			for _, opt := range options {
@@ -854,11 +852,12 @@ func dohnaChoiceTile(c *ui.Context, label string, value *string, fallback, sourc
 			ui.Row(c).FillWidth().Wrap().Gap(6).Children(func() {
 				for _, opt := range options {
 					optVal, optLbl := opt[0], opt[1]
+					selected := choiceValuesEqual(cur, optVal)
 					variant := variantSecondary
-					if choiceValuesEqual(cur, optVal) {
+					if selected {
 						variant = variantMagenta
 					}
-					if dohnaButtonSmall(c, optLbl, variant).Clicked() && *value != optVal {
+					if dohnaButtonSmall(c, optLbl, variant).Clicked() && !selected {
 						*value = optVal
 						changed = true
 					}

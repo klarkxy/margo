@@ -1130,6 +1130,11 @@ func (m *Model) telemetryDoctorPanel(c *ui.Context, pal dohnaPalette, metrics ap
 			failed++
 		}
 	}
+	hasErr := failed > 0 || strings.TrimSpace(metrics.DoctorError) != ""
+	accent, summaryColor := dohnaLime, pal.Muted
+	if hasErr {
+		accent, summaryColor = dohnaCoral, dohnaCoral
+	}
 	summary := fmt.Sprintf(m.Text("ovDoctorCount"), len(metrics.Doctor))
 	if failed > 0 {
 		summary = fmt.Sprintf(m.Text("ovDoctorSummary"), len(metrics.Doctor), failed)
@@ -1140,9 +1145,19 @@ func (m *Model) telemetryDoctorPanel(c *ui.Context, pal dohnaPalette, metrics ap
 		Padding(14, 18, 14, 18).
 		Gap(10).
 		Draw(func(p *ui.Painter, r ui.Rect) {
-			drawChamferSurface(p, r, 14, pal.Surface, pal.Border, dohnaLime, accentTop, 3.5, false, true, pal.StripeA)
+			drawChamferSurface(p, r, 14, pal.Surface, pal.Border, accent, accentTop, 3.5, false, true, pal.StripeA)
 		}).
 		Children(func() {
+			if len(metrics.Doctor) == 0 {
+				ui.Text(c, m.Text("ovDoctorHealth")).FontSize(14).Bold().TextColor(pal.Text)
+				if strings.TrimSpace(metrics.DoctorError) != "" {
+					ui.Text(c, firstLine(llm.SanitizeErrorText(metrics.DoctorError))).FontSize(12).Bold().TextColor(dohnaCoral)
+				} else {
+					ui.Text(c, m.Text("ovNoDoctor")).FontSize(12.5).Bold().TextColor(pal.Dim)
+				}
+				return
+			}
+
 			cp := ui.CollapsibleBase(c, &m.doctorOpen)
 			cp.Trigger.
 				FillWidth().
@@ -1157,13 +1172,11 @@ func (m *Model) telemetryDoctorPanel(c *ui.Context, pal dohnaPalette, metrics ap
 					dohnaChevron(c, 90*cp.Progress())
 					ui.Text(c, m.Text("ovDoctorHealth")).FontSize(14).Bold().TextColor(pal.Text)
 					ui.Spacer(c)
-					ui.Text(c, summary).FontSize(11.5).Bold().TextColor(pal.Muted)
+					ui.Text(c, summary).FontSize(11.5).Bold().TextColor(summaryColor)
 				})
 
-			if metrics.DoctorError != "" {
+			if strings.TrimSpace(metrics.DoctorError) != "" {
 				ui.Text(c, firstLine(llm.SanitizeErrorText(metrics.DoctorError))).FontSize(12).Bold().TextColor(dohnaCoral)
-			} else if len(metrics.Doctor) == 0 {
-				ui.Text(c, m.Text("ovNoDoctor")).FontSize(12.5).Bold().TextColor(pal.Dim)
 			}
 
 			cp.Panel(func() {
@@ -1401,7 +1414,11 @@ func doctorPill(c *ui.Context, label string, ok bool) {
 
 func (m *Model) settingsPage(c *ui.Context) {
 	pal := dohnaPal(c)
-	status, _, _, _, _, _ := m.Snapshot()
+	status, _, _, _, lastErr, online, refresh := m.refreshSnapshot()
+	offlineLabel := ""
+	if !online {
+		offlineLabel = refresh.offlineLabel(lastErr)
+	}
 	cfgSnap, _ := m.ConfigAndMetrics()
 	ready, savedKey := m.syncConfigFormUI()
 	freshness, path := m.configLoadState()
@@ -1414,16 +1431,20 @@ func (m *Model) settingsPage(c *ui.Context) {
 
 	ui.Scroll(c).Fill().Grow(1).Background(pal.Canvas).Children(func() {
 		ui.Column(c).Key("page:settings").Padding(20, 24, 28, 24).Gap(20).Transition(dohnaPanelTransition).Children(func() {
-			activeUser := cfgSnap.ActiveGitHubUser
-			if activeUser == "" {
-				activeUser = m.Text("cfgGitHubDefault")
-			}
-			dohnaPageBar(c, func() {
-				ui.Text(c, fmt.Sprintf(m.Text("cfgGitHubActive"), activeUser)).TextColor(pal.Text)
-				if cfgSnap.RestartRequired {
-					ui.Text(c, m.Text("cfgRestartNeeded")).Bold().TextColor(dohnaCoral)
+			var leading func()
+			if ready {
+				activeUser := cfgSnap.ActiveGitHubUser
+				if activeUser == "" {
+					activeUser = m.Text("cfgGitHubDefault")
 				}
-			}, func() {
+				leading = func() {
+					ui.Text(c, fmt.Sprintf(m.Text("cfgGitHubActive"), activeUser)).TextColor(pal.Text)
+					if cfgSnap.RestartRequired {
+						ui.Text(c, m.Text("cfgRestartNeeded")).Bold().TextColor(dohnaCoral)
+					}
+				}
+			}
+			dohnaPageBar(c, leading, func() {
 				if ready {
 					m.renderConfigSaveActions(c, dirty, canSave, savedMsg)
 				}
@@ -1443,7 +1464,7 @@ func (m *Model) settingsPage(c *ui.Context) {
 					case ConfigSubPolling:
 						m.configSubPolling(c, status.Watch.Hour, status.Watch.HourLimit, status.Watch.Day, status.Watch.DayLimit)
 					case ConfigSubUI:
-						m.configSubUI(c, path, status)
+						m.configSubUI(c, path, status, online, offlineLabel)
 					default:
 						m.configSubModel(c)
 					}
@@ -1794,10 +1815,21 @@ func (m *Model) configSubModel(c *ui.Context) {
 		})
 }
 
+func (m *Model) choiceSourceLabel(source string) string {
+	switch source {
+	case "", "default", "config":
+		return ""
+	case "inherited from concurrency":
+		return m.Text("cfgSourceInheritedConcurrency")
+	default:
+		return source
+	}
+}
+
 func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay, effDayLimit int) {
 	pal := dohnaPal(c)
 	intervalFallback, intervalSource := m.EffectiveFallback("watch.interval", "2m")
-	debounceFallback, debounceSource := m.EffectiveFallback("watch.debounce", "3m")
+	debounceFallback, debounceSource := m.EffectiveFallback("watch.debounce", "5m")
 	jobTimeoutFallback, jobTimeoutSource := m.EffectiveFallback("watch.job_timeout", "45m")
 	hourFallback, _ := m.EffectiveFallback("watch.limits.per_hour", "3")
 	dayFallback, _ := m.EffectiveFallback("watch.limits.per_day", "20")
@@ -1832,7 +1864,7 @@ func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay,
 		})
 
 	ui.Row(c).FillWidth().Gap(14).Wrap().Children(func() {
-		if dohnaChoiceTile(c, m.Text("qInterval"), &m.cfgForm.WatchInterval, intervalFallback, intervalSource, [][2]string{
+		if dohnaChoiceTile(c, m.Text("qInterval"), &m.cfgForm.WatchInterval, intervalFallback, m.choiceSourceLabel(intervalSource), [][2]string{
 			{"1m", "1m"},
 			{"2m", "2m"},
 			{"5m", "5m"},
@@ -1840,7 +1872,7 @@ func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay,
 		}) {
 			m.autoSaveForm()
 		}
-		if dohnaChoiceTile(c, m.Text("qDebounce"), &m.cfgForm.WatchDebounce, debounceFallback, debounceSource, [][2]string{
+		if dohnaChoiceTile(c, m.Text("qDebounce"), &m.cfgForm.WatchDebounce, debounceFallback, m.choiceSourceLabel(debounceSource), [][2]string{
 			{"0s", "0s"},
 			{"1m", "1m"},
 			{"3m", "3m"},
@@ -1851,7 +1883,7 @@ func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay,
 	})
 
 	ui.Row(c).FillWidth().Gap(14).Wrap().Children(func() {
-		if dohnaChoiceTile(c, m.Text("qJobTimeout"), &m.cfgForm.WatchTimeout, jobTimeoutFallback, jobTimeoutSource, [][2]string{
+		if dohnaChoiceTile(c, m.Text("qJobTimeout"), &m.cfgForm.WatchTimeout, jobTimeoutFallback, m.choiceSourceLabel(jobTimeoutSource), [][2]string{
 			{"30m", "30m"},
 			{"45m", "45m"},
 			{"90m", "90m"},
@@ -1956,7 +1988,7 @@ func (m *Model) quotaPillCard(c *ui.Context, label string, value *string, defaul
 	}
 	matched := false
 	for _, opt := range options {
-		if activeVal == opt[0] {
+		if choiceValuesEqual(activeVal, opt[0]) {
 			matched = true
 			break
 		}
@@ -1979,11 +2011,12 @@ func (m *Model) quotaPillCard(c *ui.Context, label string, value *string, defaul
 			ui.Row(c).FillWidth().Wrap().Gap(6).Children(func() {
 				for _, opt := range options {
 					optVal, optLbl := opt[0], opt[1]
+					selected := choiceValuesEqual(activeVal, optVal)
 					v := variantSecondary
-					if activeVal == optVal {
+					if selected {
 						v = variantMagenta
 					}
-					if dohnaButtonSmall(c, optLbl, v).Clicked() && *value != optVal {
+					if dohnaButtonSmall(c, optLbl, v).Clicked() && !selected {
 						*value = optVal
 						changed = true
 					}
@@ -1997,7 +2030,7 @@ func (m *Model) quotaPillCard(c *ui.Context, label string, value *string, defaul
 	return changed
 }
 
-func (m *Model) configSubUI(c *ui.Context, cfgPath string, status api.Status) {
+func (m *Model) configSubUI(c *ui.Context, cfgPath string, status api.Status, online bool, offlineLabel string) {
 	pal := dohnaPal(c)
 
 	ui.Row(c).FillWidth().Gap(14).Wrap().AlignItems(ui.Start).Children(func() {
@@ -2059,6 +2092,15 @@ func (m *Model) configSubUI(c *ui.Context, cfgPath string, status api.Status) {
 					ui.Text(c, cfgPath).FontSize(13).Bold().TextColor(pal.Text).MaxLines(2).Ellipsis("...")
 				})
 		}
+		serviceText := m.serviceBuildLabel(status)
+		serviceColor := pal.Text
+		if !online {
+			if offlineLabel == "" {
+				offlineLabel = "serviceOffline"
+			}
+			serviceText = m.Text(offlineLabel)
+			serviceColor = pal.Muted
+		}
 		ui.Column(c).
 			Grow(1).
 			MinWidth(240).
@@ -2069,7 +2111,7 @@ func (m *Model) configSubUI(c *ui.Context, cfgPath string, status api.Status) {
 			}).
 			Children(func() {
 				ui.Text(c, m.Text("cfgServiceVersion")).FontSize(12).Bold().TextColor(pal.Muted)
-				ui.Text(c, m.serviceBuildLabel(status)).FontSize(13).Bold().TextColor(pal.Text).MaxLines(2).Ellipsis("...")
+				ui.Text(c, serviceText).FontSize(13).Bold().TextColor(serviceColor).MaxLines(2).Ellipsis("...")
 			})
 	})
 }

@@ -422,6 +422,7 @@ func (m *Model) tickerBar(c *ui.Context, status api.Status, attempts []engine.At
 
 	showHealth := online && status.Health != nil
 	ui.Row(c).
+		FillWidth().
 		Background(pal.TickerBg).
 		BorderWidth(0, 0, 1, 0).
 		BorderColor(ui.Hex("#FFFFFF").Alpha(0.08)).
@@ -429,6 +430,7 @@ func (m *Model) tickerBar(c *ui.Context, status api.Status, attempts []engine.At
 		PaddingY(5).
 		Gap(11).
 		AlignItems(ui.Center).
+		Wrap().
 		Shrink(0).
 		Children(func() {
 			dohnaStatusDot(c, dotColor, pulse)
