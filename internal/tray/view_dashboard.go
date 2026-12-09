@@ -305,21 +305,63 @@ func (m *Model) queueAttemptCard(c *ui.Context, attempt engine.AttemptView, canI
 		})
 }
 
-func (m *Model) renderConfigSaveActions(c *ui.Context, dirty, canSave bool, savedMsg string) {
-	reloadLabel := m.Text("cfgReload")
-	if dirty {
-		reloadLabel = m.Text("cfgDiscardReload")
-		dohnaSticker(c, m.Text("cfgUnsaved"), dohnaMagenta, dohnaPureWhite, -1.5)
-	} else if canSave && savedMsg != "" {
+func (m *Model) cfgField(c *ui.Context, key, label string, value *string, placeholder string, commit func()) ui.Element {
+	if commit == nil {
+		commit = m.autoSaveForm
+	}
+	if m.cfgFieldFocus == nil {
+		m.cfgFieldFocus = map[string]bool{}
+	}
+	if m.cfgFieldValue == nil {
+		m.cfgFieldValue = map[string]string{}
+	}
+	field := dohnaField(c, label, value, placeholder).OnSubmit(func() {
+		m.cfgFieldValue[key] = *value
+		commit()
+	})
+	changed := field.Changed()
+	focused := field.Focused()
+	wasFocused := m.cfgFieldFocus[key]
+	startValue, hadStart := m.cfgFieldValue[key]
+	if focused && !hadStart {
+		startValue = *value
+		m.cfgFieldValue[key] = startValue
+		hadStart = true
+	}
+	if changed {
+		m.markConfigEdited()
+	}
+	if wasFocused && !focused && hadStart && *value != startValue {
+		commit()
+	}
+	m.cfgFieldFocus[key] = focused
+	if !focused {
+		delete(m.cfgFieldValue, key)
+	}
+	return field
+}
+
+func (m *Model) renderConfigSaveActions(c *ui.Context, dirty bool, savedMsg string) {
+	switch {
+	case m.configSaveInFlight():
+		dohnaSticker(c, m.Text("cfgSaving"), dohnaMagenta, dohnaPureWhite, -1.5)
+	case dirty:
+		reason := ""
+		if m.hasIncompleteWatchedRepo() {
+			reason = m.Text("cfgRepoPathNeeded")
+		} else if err := m.ActionError(); err != nil {
+			reason = firstLine(err.Error())
+		}
+		if reason != "" {
+			dohnaSticker(c, fmt.Sprintf(m.Text("cfgUnsaved"), reason), dohnaMagenta, dohnaPureWhite, -1.5)
+		}
+	case savedMsg != "":
 		dohnaSticker(c, savedMsg, dohnaLime, dohnaInk, -1.5)
 	}
-	if dohnaButton(c, reloadLabel, variantSecondary).Clicked() {
+	if dirty && dohnaButton(c, m.Text("cfgDiscardReload"), variantSecondary).Clicked() {
 		if action := m.requestConfigReload(); action != nil {
 			m.Run(action)
 		}
-	}
-	if canSave && dohnaButtonStyled(c, m.Text("cfgSave"), variantPrimary, 18, 8.5, 13).Clicked() {
-		m.saveForm()
 	}
 }
 
@@ -457,7 +499,7 @@ func (m *Model) reposPage(c *ui.Context) {
 		ui.Column(c).Key("page:repos").Padding(20, 24, 28, 24).Gap(20).Transition(dohnaPanelTransition).Children(func() {
 			dohnaPageBar(c, nil, func() {
 				if ready {
-					m.renderConfigSaveActions(c, dirty, canSave, savedMsg)
+					m.renderConfigSaveActions(c, dirty, savedMsg)
 				}
 			})
 
@@ -580,9 +622,7 @@ func (m *Model) reposPage(c *ui.Context) {
 							ui.Box(c).FillWidth().Height(1).Background(pal.Border)
 
 							ui.Column(c).FillWidth().Gap(5).Children(func() {
-								if dohnaField(c, m.Text("cfgOwners"), &m.cfgForm.WatchOwners, "org-or-user").Changed() {
-									m.markConfigEdited()
-								}
+								m.cfgField(c, "watch.owners", m.Text("cfgOwners"), &m.cfgForm.WatchOwners, "org-or-user", nil)
 								ui.Text(c, m.Text("cfgOwnersHint")).FontSize(10.5).TextColor(pal.Muted).MaxLines(3)
 							})
 
@@ -737,15 +777,14 @@ func (m *Model) reposPage(c *ui.Context) {
 
 								if repo != nil && repo.EffectiveWatchMode() == store.RepoWatchInclude && (strings.TrimSpace(repo.Path) == "" || m.editingRepoPaths[repoKey]) {
 									ui.Row(c).FillWidth().Gap(8).AlignItems(ui.End).Children(func() {
-										if dohnaField(c, "", &repo.Path, m.Text("cfgRepoPath")).Changed() {
+										pathField := m.cfgField(c, "repo.path."+repoKey, "", &repo.Path, m.Text("cfgRepoPath"), func() {
+											m.saveRepoPath(*repo)
+										})
+										if pathField.Changed() {
 											if m.editingRepoPaths == nil {
 												m.editingRepoPaths = map[string]bool{}
 											}
 											m.editingRepoPaths[repoKey] = true
-											m.markConfigEdited()
-										}
-										if canSave && dohnaButtonSmall(c, m.Text("cfgSave"), variantPrimary).Clicked() {
-											m.saveRepoPath(*repo)
 										}
 									})
 								}
@@ -1398,22 +1437,9 @@ func (m *Model) settingsPage(c *ui.Context) {
 
 	ui.Scroll(c).Fill().Grow(1).Background(pal.Canvas).Children(func() {
 		ui.Column(c).Key("page:settings").Padding(20, 24, 28, 24).Gap(20).Transition(dohnaPanelTransition).Children(func() {
-			var leading func()
-			if ready {
-				activeUser := cfgSnap.ActiveGitHubUser
-				if activeUser == "" {
-					activeUser = m.Text("cfgGitHubDefault")
-				}
-				leading = func() {
-					ui.Text(c, fmt.Sprintf(m.Text("cfgGitHubActive"), activeUser)).TextColor(pal.Text)
-					if cfgSnap.RestartRequired {
-						ui.Text(c, m.Text("cfgRestartNeeded")).Bold().TextColor(dohnaCoral)
-					}
-				}
-			}
-			dohnaPageBar(c, leading, func() {
+			dohnaPageBar(c, nil, func() {
 				if ready {
-					m.renderConfigSaveActions(c, dirty, canSave, savedMsg)
+					m.renderConfigSaveActions(c, dirty, savedMsg)
 				}
 			})
 
@@ -1430,6 +1456,8 @@ func (m *Model) settingsPage(c *ui.Context) {
 					switch m.ConfigSubPage() {
 					case ConfigSubPolling:
 						m.configSubPolling(c, status.Watch.Hour, status.Watch.HourLimit, status.Watch.Day, status.Watch.DayLimit)
+					case ConfigSubPublish:
+						m.configSubPublish(c, cfgSnap)
 					case ConfigSubUI:
 						m.configSubUI(c, path, status, online, offlineLabel)
 					default:
@@ -1446,6 +1474,7 @@ func (m *Model) configLeftRail(c *ui.Context) {
 	subLabels := []string{
 		m.Text("subModel"),
 		m.Text("subPolling"),
+		m.Text("subPublish"),
 		m.Text("subUI"),
 	}
 
@@ -1595,9 +1624,7 @@ func (m *Model) configSubModel(c *ui.Context) {
 			})
 
 			if m.customModelOpen {
-				if dohnaField(c, "", &m.cfgForm.Model, "provider/model").Changed() {
-					m.markConfigEdited()
-				}
+				m.cfgField(c, "model", "", &m.cfgForm.Model, "provider/model", nil)
 			}
 		})
 
@@ -1675,21 +1702,6 @@ func (m *Model) configSubModel(c *ui.Context) {
 			{"3", "3x"},
 			{"5", "5x"},
 			{"8", "8x"},
-		}) {
-			m.autoSaveForm()
-		}
-		if dohnaChoiceTile(c, m.Text("qIdleTimeout"), &m.cfgForm.IdleTimeout, "2m", "", [][2]string{
-			{"1m", "1m"},
-			{"2m", "2m"},
-			{"5m", "5m"},
-		}) {
-			m.autoSaveForm()
-		}
-		if dohnaChoiceTile(c, m.Text("cfgTimeout"), &m.cfgForm.Timeout, "", "", [][2]string{
-			{"", m.Text("cfgTimeoutNone")},
-			{"10m", "10m"},
-			{"20m", "20m"},
-			{"45m", "45m"},
 		}) {
 			m.autoSaveForm()
 		}
@@ -1811,17 +1823,6 @@ func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay,
 			drawChamferSurface(p, r, 14, pal.Surface, pal.Border, dohnaLime, accentLeft, 4.5, false, true, pal.StripeA)
 		}).
 		Children(func() {
-			autoPost := m.cfgForm.WatchAutoPost
-			if dohnaSwitch(c, &autoPost, m.Text("cfgAutoPost")).Changed() {
-				if autoPost {
-					if action := m.prepareAutoPostConfirmation(); action != nil {
-						m.Run(action)
-					}
-				} else {
-					m.cfgForm.WatchAutoPost = false
-					m.autoSaveForm()
-				}
-			}
 			waitForChecks := m.cfgForm.WatchWaitForChecks
 			if dohnaSwitch(c, &waitForChecks, m.Text("cfgWaitForChecks")).Changed() {
 				m.cfgForm.WatchWaitForChecks = waitForChecks
@@ -1850,14 +1851,54 @@ func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay,
 	})
 
 	ui.Row(c).FillWidth().Gap(14).Wrap().Children(func() {
-		if dohnaChoiceTile(c, m.Text("qJobTimeout"), &m.cfgForm.WatchTimeout, jobTimeoutFallback, m.choiceSourceLabel(jobTimeoutSource), [][2]string{
-			{"30m", "30m"},
+		if dohnaChoiceTile(c, m.Text("cfgTimeout"), &m.cfgForm.Timeout, "", "", [][2]string{
+			{"", m.Text("cfgTimeoutNone")},
+			{"10m", "10m"},
+			{"20m", "20m"},
 			{"45m", "45m"},
-			{"90m", "90m"},
 		}) {
 			m.autoSaveForm()
 		}
 	})
+
+	ui.Column(c).
+		FillWidth().
+		Padding(12, 16, 12, 16).
+		Gap(10).
+		Draw(func(p *ui.Painter, r ui.Rect) {
+			drawChamferSurface(p, r, 10, pal.Surface, pal.Border, pal.BorderStrong, accentTop, 2, false, false, ui.Transparent)
+		}).
+		Children(func() {
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
+				ui.Text(c, m.Text("advancedToggle")).FontSize(12).Bold().TextColor(pal.Muted)
+				ui.Spacer(c)
+				av := variantSecondary
+				if m.advTimeoutsOpen {
+					av = variantCyan
+				}
+				if dohnaButtonStyled(c, m.Text("customToggle"), av, 8, 2.5, 10.5).Clicked() {
+					m.advTimeoutsOpen = !m.advTimeoutsOpen
+				}
+			})
+			if m.advTimeoutsOpen {
+				ui.Row(c).FillWidth().Gap(14).Wrap().Children(func() {
+					if dohnaChoiceTile(c, m.Text("qJobTimeout"), &m.cfgForm.WatchTimeout, jobTimeoutFallback, m.choiceSourceLabel(jobTimeoutSource), [][2]string{
+						{"30m", "30m"},
+						{"45m", "45m"},
+						{"90m", "90m"},
+					}) {
+						m.autoSaveForm()
+					}
+					if dohnaChoiceTile(c, m.Text("qIdleTimeout"), &m.cfgForm.IdleTimeout, "2m", "", [][2]string{
+						{"1m", "1m"},
+						{"2m", "2m"},
+						{"5m", "5m"},
+					}) {
+						m.autoSaveForm()
+					}
+				})
+			}
+		})
 
 	ui.Row(c).FillWidth().Gap(14).Wrap().Children(func() {
 		if m.quotaPillCard(c, m.Text("quotaHour"), &m.cfgForm.LimitPerHour, hourFallback, usedHour, effHourLimit, [][2]string{
@@ -1878,19 +1919,43 @@ func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay,
 		}
 	})
 
-	if keys := m.UnknownConfigKeys(); len(keys) > 0 {
-		paths := make([]string, 0, len(keys))
-		for _, key := range keys {
-			if key.Suggestion != "" {
-				paths = append(paths, key.Path+" (did you mean "+key.Suggestion+"?)")
-			} else {
-				paths = append(paths, key.Path)
-			}
-		}
-		ui.Row(c).FillWidth().Padding(4, 14, 4, 14).Children(func() {
-			ui.Text(c, fmt.Sprintf(m.Text("unknownKeysWarn"), strings.Join(paths, ", "))).FontSize(12).TextColor(dohnaYellow)
-		})
+}
+
+func (m *Model) configSubPublish(c *ui.Context, cfgSnap api.ConfigSnapshot) {
+	pal := dohnaPal(c)
+	activeUser := cfgSnap.ActiveGitHubUser
+	if activeUser == "" {
+		activeUser = m.Text("cfgGitHubDefault")
 	}
+
+	ui.Column(c).FillWidth().Gap(5).Children(func() {
+		ui.Text(c, fmt.Sprintf(m.Text("cfgGitHubActive"), activeUser)).TextColor(pal.Text)
+		if cfgSnap.RestartRequired {
+			ui.Text(c, m.Text("cfgRestartNeeded")).Bold().TextColor(dohnaCoral)
+		}
+	})
+
+	ui.Column(c).
+		FillWidth().
+		Padding(15, 18, 15, 18).
+		Gap(8).
+		Draw(func(p *ui.Painter, r ui.Rect) {
+			drawChamferSurface(p, r, 14, pal.Surface, pal.Border, dohnaLime, accentLeft, 4.5, false, true, pal.StripeA)
+		}).
+		Children(func() {
+			autoPost := m.cfgForm.WatchAutoPost
+			if dohnaSwitch(c, &autoPost, m.Text("cfgAutoPost")).Changed() {
+				if autoPost {
+					if action := m.prepareAutoPostConfirmation(); action != nil {
+						m.Run(action)
+					}
+				} else {
+					m.cfgForm.WatchAutoPost = false
+					m.autoSaveForm()
+				}
+			}
+			ui.Text(c, fmt.Sprintf(m.Text("cfgAutoPostDesc"), activeUser)).FontSize(11.5).TextColor(pal.Muted).MaxLines(3)
+		})
 
 	// Collapsible Custom GitHub Labels
 	ui.Column(c).
@@ -1914,21 +1979,11 @@ func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay,
 			})
 			if m.customLabelOpen {
 				ui.Row(c).FillWidth().Gap(10).Wrap().Children(func() {
-					if dohnaField(c, "Approved", &m.cfgForm.LabelApproved, "margo:approved").Changed() {
-						m.markConfigEdited()
-					}
-					if dohnaField(c, "Changes", &m.cfgForm.LabelChanges, "margo:changes-requested").Changed() {
-						m.markConfigEdited()
-					}
-					if dohnaField(c, "Decision", &m.cfgForm.LabelDecision, "margo:needs-decision").Changed() {
-						m.markConfigEdited()
-					}
-					if dohnaField(c, "Re-Review", &m.cfgForm.LabelReReview, "margo:re-review").Changed() {
-						m.markConfigEdited()
-					}
-					if dohnaField(c, "Reviewer", &m.cfgForm.LabelReviewer, "margo").Changed() {
-						m.markConfigEdited()
-					}
+					m.cfgField(c, "label.approved", "Approved", &m.cfgForm.LabelApproved, "margo:approved", nil)
+					m.cfgField(c, "label.changes", "Changes", &m.cfgForm.LabelChanges, "margo:changes-requested", nil)
+					m.cfgField(c, "label.decision", "Decision", &m.cfgForm.LabelDecision, "margo:needs-decision", nil)
+					m.cfgField(c, "label.rereview", "Re-Review", &m.cfgForm.LabelReReview, "margo:re-review", nil)
+					m.cfgField(c, "label.reviewer", "Reviewer", &m.cfgForm.LabelReviewer, "margo", nil)
 				})
 			}
 		})
@@ -2080,5 +2135,20 @@ func (m *Model) configSubUI(c *ui.Context, cfgPath string, status api.Status, on
 				ui.Text(c, m.Text("cfgServiceVersion")).FontSize(12).Bold().TextColor(pal.Muted)
 				ui.Text(c, serviceText).FontSize(13).Bold().TextColor(serviceColor).MaxLines(2).Ellipsis("...")
 			})
+
 	})
+
+	if keys := m.UnknownConfigKeys(); len(keys) > 0 {
+		paths := make([]string, 0, len(keys))
+		for _, key := range keys {
+			if key.Suggestion != "" {
+				paths = append(paths, key.Path+" (did you mean "+key.Suggestion+"?)")
+			} else {
+				paths = append(paths, key.Path)
+			}
+		}
+		ui.Row(c).FillWidth().Padding(4, 14, 4, 14).Children(func() {
+			ui.Text(c, fmt.Sprintf(m.Text("unknownKeysWarn"), strings.Join(paths, ", "))).FontSize(12).TextColor(dohnaYellow)
+		})
+	}
 }

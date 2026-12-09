@@ -522,9 +522,8 @@ func TestConfigPagesKeepDirtyFieldsVisibleDuringReadFailures(t *testing.T) {
 				}
 				_, discard := view.Find(m.Text("cfgDiscardReload"))
 				_, reload := view.Find(m.Text("cfgReload"))
-				_, save := view.Find(m.Text("cfgSave"))
-				if !found || !discard || reload || save {
-					t.Errorf("page %d: read-only edited field=%v discard and reload=%v plain reload=%v save=%v", page.id, found, discard, reload, save)
+				if !found || !discard || reload {
+					t.Errorf("page %d: read-only edited field=%v discard=%v plain reload=%v", page.id, found, discard, reload)
 				}
 			}
 		})
@@ -544,9 +543,8 @@ func TestFirstConfigRepairShowsReadErrorNotUnavailable(t *testing.T) {
 	}
 	view := ui.NewTester(m.View, 1180, 760)
 	_, warning := view.Find("Config read failed: invalid idle_timeout")
-	_, save := view.Find(m.Text("cfgSave"))
-	if !warning || !save || view.HasText("Config unavailable") {
-		t.Fatalf("first repair: read error=%v save=%v unavailable=%v", warning, save, view.HasText("Config unavailable"))
+	if !warning || view.HasText("Config unavailable") {
+		t.Fatalf("first repair: read error=%v unavailable=%v", warning, view.HasText("Config unavailable"))
 	}
 }
 
@@ -2781,7 +2779,7 @@ func TestAutoPostConfirmation(t *testing.T) {
 	f := &fakeClient{cfg: cfg, hasCfg: true, githubLogin: "service-bot", status: api.Status{Language: "en"}}
 	m := NewModel(f)
 	m.SetActivePage(PageConfig)
-	m.SetConfigSubPage(ConfigSubPolling)
+	m.SetConfigSubPage(ConfigSubPublish)
 	m.SetWindowVisible(true)
 	if _, err := m.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
@@ -3372,7 +3370,7 @@ func TestChoiceTileAndQuotaPillNoOpOnActiveOption(t *testing.T) {
 	}
 
 	pollView := ui.NewTester(m.View, 1180, 900)
-	for _, activeLbl := range []string{"2m", "45m", "3"} {
+	for _, activeLbl := range []string{"2m", "3"} {
 		if err := pollView.Click(activeLbl); err != nil {
 			t.Fatalf("click active %q: %v", activeLbl, err)
 		}
@@ -3477,9 +3475,16 @@ func TestSettingsPageHidesGitHubUserUntilReadyAndShowsOfflineService(t *testing.
 		t.Fatal(err)
 	}
 	onlineView := ui.NewTester(m.View, 1180, 760)
-	if !onlineView.HasText(fmt.Sprintf(m.Text("cfgGitHubActive"), "octocat")) || !onlineView.HasText(m.Text("cfgRestartNeeded")) {
-		t.Fatalf("ready settings page missing GitHub header: %v", onlineView.Texts())
+	if onlineView.HasText(fmt.Sprintf(m.Text("cfgGitHubActive"), "octocat")) {
+		t.Fatalf("GitHub header should not be on appearance page: %v", onlineView.Texts())
 	}
+	m.SetConfigSubPage(ConfigSubPublish)
+	onlineView.Frame()
+	if !onlineView.HasText(fmt.Sprintf(m.Text("cfgGitHubActive"), "octocat")) || !onlineView.HasText(m.Text("cfgRestartNeeded")) {
+		t.Fatalf("publish page missing GitHub header: %v", onlineView.Texts())
+	}
+	m.SetConfigSubPage(ConfigSubUI)
+	onlineView.Frame()
 	if !onlineView.HasText("0.2.0 · API v2") {
 		t.Fatalf("online ConfigSubUI missing service version: %v", onlineView.Texts())
 	}

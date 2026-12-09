@@ -221,6 +221,18 @@ func (m *Model) topBar(c *ui.Context, status api.Status, online bool, offlineLab
 					}
 				} else {
 					m.quotaBadge(c, status)
+					if m.configReadySnapshot() {
+						cfgSnap, _ := m.ConfigAndMetrics()
+						autoPostLabel := m.Text("topAutoPostOff")
+						autoPostVariant := variantSecondary
+						if cfgSnap.Config.Watch.AutoPost {
+							autoPostLabel = m.Text("topAutoPostOn")
+							autoPostVariant = variantCyan
+						}
+						if dohnaButtonSmall(c, autoPostLabel, autoPostVariant).Clicked() {
+							m.JumpToPublishSettings()
+						}
+					}
 				}
 				ui.Row(c).Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
 					pauseLabel := m.Text("pause")

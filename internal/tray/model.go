@@ -30,7 +30,8 @@ const (
 
 	ConfigSubModel   = 0
 	ConfigSubPolling = 1
-	ConfigSubUI      = 2
+	ConfigSubPublish = 2
+	ConfigSubUI      = 3
 
 	wbModeInbox = 0
 	wbModePRs   = 1
@@ -354,37 +355,38 @@ type WindowControls struct {
 }
 
 type Model struct {
-	mu             sync.Mutex
-	refreshMu      sync.Mutex
-	cfgOpMu        sync.Mutex
-	draftOpMu      sync.Mutex
-	client         Client
-	Redraw         func()
-	StartService   func()
-	WindowControls *WindowControls
-	status         api.Status
-	attempts       []engine.AttemptView
-	prs            []engine.PRView
-	drafts         []store.DraftSummary
-	fullDrafts     map[string]store.Draft
-	fullDraftKeys  map[string]string
-	fullDraftErr   map[string]error
-	fullDraftLoad  map[string]bool
-	configSnap     api.ConfigSnapshot
-	configReady    bool
-	configRepair   bool
-	cfgGen         uint64
-	cfgSaveSeq     uint64
-	cfgFormGen     uint64
-	cfgSaveFormGen uint64
-	cfgSaveTip     string
-	pendingCfg     *pendingConfig
-	metrics        api.Metrics
-	perf           perf.Snapshot
-	lastErr        error
-	actionErr      error
-	online         bool
-	windowVisible  bool
+	mu              sync.Mutex
+	refreshMu       sync.Mutex
+	cfgOpMu         sync.Mutex
+	draftOpMu       sync.Mutex
+	client          Client
+	Redraw          func()
+	StartService    func()
+	WindowControls  *WindowControls
+	status          api.Status
+	attempts        []engine.AttemptView
+	prs             []engine.PRView
+	drafts          []store.DraftSummary
+	fullDrafts      map[string]store.Draft
+	fullDraftKeys   map[string]string
+	fullDraftErr    map[string]error
+	fullDraftLoad   map[string]bool
+	configSnap      api.ConfigSnapshot
+	configReady     bool
+	configRepair    bool
+	cfgGen          uint64
+	cfgSaveSeq      uint64
+	cfgSaveInFlight int
+	cfgFormGen      uint64
+	cfgSaveFormGen  uint64
+	cfgSaveTip      string
+	pendingCfg      *pendingConfig
+	metrics         api.Metrics
+	perf            perf.Snapshot
+	lastErr         error
+	actionErr       error
+	online          bool
+	windowVisible   bool
 
 	configConnectionErr error
 	effectiveSettings   map[string]store.EffectiveSetting
@@ -439,7 +441,10 @@ type Model struct {
 	cfgRecovery      bool
 	cfgForm          configForm
 	editingRepoPaths map[string]bool
+	cfgFieldFocus    map[string]bool
+	cfgFieldValue    map[string]string
 	confirmReload    bool
+	advTimeoutsOpen  bool
 	confirmAutoPost  *autoPostConfirmation
 
 	confirmation       *publishConfirmation
@@ -460,6 +465,8 @@ func NewModel(client Client) *Model {
 		drops:                     map[string]map[string]bool{},
 		draftGenerations:          map[string]uint64{},
 		editingRepoPaths:          map[string]bool{},
+		cfgFieldFocus:             map[string]bool{},
+		cfgFieldValue:             map[string]string{},
 		expanded:                  map[string]bool{},
 		activePage:                PageWorkbench,
 		cfgSubPage:                ConfigSubModel,
@@ -1891,6 +1898,28 @@ func (m *Model) JumpToModelSettings() {
 	}
 }
 
+func (m *Model) JumpToPublishSettings() {
+	m.mu.Lock()
+	m.activePage = PageConfig
+	m.cfgSubPage = ConfigSubPublish
+	m.mu.Unlock()
+	if m.Redraw != nil {
+		m.Redraw()
+	}
+}
+
+func (m *Model) configReadySnapshot() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.configReady
+}
+
+func (m *Model) configSaveInFlight() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.cfgSaveInFlight > 0
+}
+
 func (m *Model) EnqueueCustom(ctx context.Context, pr, model, effort, intensity string, full bool) error {
 	m.beginAction()
 	params := state.ReviewParams{
@@ -1967,6 +1996,7 @@ func (m *Model) prepareConfigSave(cfg store.Config, revision string) func(contex
 	m.cfgSavedKey = ""
 	m.mu.Lock()
 	m.cfgSaveSeq++
+	m.cfgSaveInFlight++
 	seq := m.cfgSaveSeq
 	formGen := m.cfgFormGen
 	if m.pendingCfg != nil && m.pendingCfg.saved {
@@ -1977,6 +2007,13 @@ func (m *Model) prepareConfigSave(cfg store.Config, revision string) func(contex
 }
 
 func (m *Model) saveConfig(ctx context.Context, cfg store.Config, revision string, seq, formGen, editRev uint64) error {
+	defer func() {
+		m.mu.Lock()
+		if m.cfgSaveInFlight > 0 {
+			m.cfgSaveInFlight--
+		}
+		m.mu.Unlock()
+	}()
 	m.cfgOpMu.Lock()
 	defer m.cfgOpMu.Unlock()
 	m.mu.Lock()
