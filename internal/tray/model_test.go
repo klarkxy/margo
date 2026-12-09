@@ -913,7 +913,7 @@ func TestRefreshAutoPostFailure(t *testing.T) {
 			if !strings.Contains(body, "could not auto-post") || !strings.Contains(body, "GitHub unavailable") {
 				t.Fatalf("notification: %q", body)
 			}
-			if m.TrayState() != StateError || !strings.Contains(m.Tooltip(), "1 errors") {
+			if m.TrayState() != StateError || !strings.Contains(m.Tooltip(), "1 need attention") {
 				t.Fatalf("state=%v tooltip=%q", m.TrayState(), m.Tooltip())
 			}
 			groups := m.Groups()
@@ -958,7 +958,7 @@ func TestPostedDraftClearsActiveAutoPostFailure(t *testing.T) {
 	if _, err := m.Refresh(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if m.TrayState() != StateIdle || !strings.Contains(m.Tooltip(), "0 errors") || matchesQueueFilter(queueEntry{attempt: &attempt}, 3, resolvedDrafts(testSummaries(f.drafts))) {
+	if m.TrayState() != StateIdle || !strings.Contains(m.Tooltip(), "0 need attention") || matchesQueueFilter(queueEntry{attempt: &attempt}, 3, resolvedDrafts(testSummaries(f.drafts))) {
 		t.Fatalf("publication failure still active: state=%v tooltip=%q", m.TrayState(), m.Tooltip())
 	}
 	groups := m.Groups()
@@ -2221,7 +2221,7 @@ func TestClosedTrayDaemonHealth(t *testing.T) {
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.Local)
 	reset := now.Add(time.Hour)
 	issue := &api.PollSummary{FailedRepos: 2, SkippedRepos: 3, RateLimited: true, RateLimitResetAt: &reset}
-	counts := "Margo: 1 running, 0 queued, 0 pending, 0 errors"
+	counts := "Margo: 1 running, 0 queued, 0 need attention"
 	for _, tc := range []struct {
 		name   string
 		health *api.DaemonHealth
@@ -2275,7 +2275,7 @@ func TestDaemonTooltipFitsCriticalLinesWithinWindowsLimit(t *testing.T) {
 		t.Fatalf("fixture no longer exercises tooltip truncation: %q", m.Tooltip())
 	}
 	truncated := string(utf16.Decode(units[:127]))
-	for _, want := range []string{"JOB RECOVERY FAILED", "Margo: 1 running, 0 queued, 0 pending, 0 errors", "Discovery paused", "GitHub limit reset " + tickerLocalTime(reset)} {
+	for _, want := range []string{"JOB RECOVERY FAILED", "Margo: 1 running, 0 queued, 0 need attention", "Discovery paused", "GitHub limit reset " + tickerLocalTime(reset)} {
 		if !strings.Contains(truncated, want) {
 			t.Errorf("Windows tooltip %q missing %q", truncated, want)
 		}
@@ -2416,18 +2416,18 @@ func TestViewFourStagePagesSubpagesAndThemes(t *testing.T) {
 		t.Fatalf("JumpToLimits landed on page=%d sub=%d", m.ActivePage(), m.ConfigSubPage())
 	}
 	m.JumpToPR("o/r", 8)
-	if m.ActivePage() != PageWorkbench {
-		t.Fatalf("JumpToPR landed on page=%d", m.ActivePage())
+	if m.ActivePage() != PageWorkbench || m.WBMode() != wbModePRs {
+		t.Fatalf("JumpToPR landed on page=%d mode=%d", m.ActivePage(), m.WBMode())
 	}
 
 	// Exercise Workbench raw job queue mode & advanced enqueue panel
-	m.wbMode = 1
+	m.wbMode = wbModeJobs
 	m.enqueueAdvOpen = true
 	for qf := 0; qf < 5; qf++ {
 		m.queueFilter = qf
 		_ = ui.Render(m.View, 1180, 760, 1)
 	}
-	m.wbMode = 0
+	m.wbMode = wbModePRs
 	m.enqueueAdvOpen = false
 
 	// Exercise sidebar clamping, PR filters, and search

@@ -9,7 +9,6 @@ import (
 	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/state"
-	"github.com/klarkxy/margo/internal/store"
 )
 
 func exactTextCount(texts []string, want string) int {
@@ -353,22 +352,20 @@ func TestAttemptRowShowsStageOnlyWhileRunning(t *testing.T) {
 
 func TestNavWorkbenchBadgeCountsOnlyActionableWork(t *testing.T) {
 	m := &Model{status: api.Status{Language: "en"}}
-	errView := errorPRView("o/r", 7, "err-1")
-	queued := testPRView("o/r", 8)
-	queued.Action = policy.ActionRun
-	running := testRunningAttempt("run", "o/r", 9)
-	drafts := testSummaries([]store.Draft{draft("d1")})
+	groups := []RepoGroup{{Repo: "o/r", Items: []PRItem{
+		{Repo: "o/r", Number: 7, Badge: BadgeError},
+		{Repo: "o/r", Number: 8, Badge: BadgePending, HasDraft: true},
+		{Repo: "o/r", Number: 9, Badge: BadgeRunning},
+		{Repo: "o/r", Number: 10, Badge: BadgeQueued},
+	}}}
 
-	tt := ui.NewTester(func(c *ui.Context) {
-		m.navBar(c, []engine.AttemptView{running}, []engine.PRView{errView, queued}, drafts)
-	}, 800, 90)
+	tt := ui.NewTester(func(c *ui.Context) { m.navBar(c, groups, nil) }, 800, 90)
 	if got := exactTextCount(tt.Texts(), "2"); got != 1 {
 		t.Fatalf("workbench badge count 2 appears %d times: %q", got, tt.Texts())
 	}
 
-	tt = ui.NewTester(func(c *ui.Context) {
-		m.navBar(c, []engine.AttemptView{running}, []engine.PRView{queued}, nil)
-	}, 800, 90)
+	runningOnly := []RepoGroup{{Repo: "o/r", Items: []PRItem{{Repo: "o/r", Number: 9, Badge: BadgeRunning}}}}
+	tt = ui.NewTester(func(c *ui.Context) { m.navBar(c, runningOnly, nil) }, 800, 90)
 	for _, text := range tt.Texts() {
 		if text == "1" || text == "2" {
 			t.Fatalf("running or queued work still contributes to the badge: %q", tt.Texts())

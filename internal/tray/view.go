@@ -119,7 +119,7 @@ func (m *Model) View(c *ui.Context) {
 	if !online {
 		offlineLabel = refresh.offlineLabel(lastErr)
 	}
-	allGroups := m.Groups()
+	allGroups := m.groupsFor(attempts, prs, drafts)
 	if m.sidebarWidth <= 0 {
 		m.sidebarWidth = 350
 	} else if m.sidebarWidth < 240 {
@@ -162,7 +162,7 @@ func (m *Model) View(c *ui.Context) {
 				}
 			}
 			m.refreshWarnings(c, online, refresh)
-			m.navBar(c, attempts, prs, drafts)
+			m.navBar(c, allGroups, status.RepoAccess)
 			switch m.ActivePage() {
 			case PageRepos:
 				m.reposPage(c)
@@ -173,7 +173,7 @@ func (m *Model) View(c *ui.Context) {
 			default:
 				var filtered []RepoGroup
 				ui.Split(c, &m.sidebarWidth, func() {
-					filtered = m.sidebar(c, attempts, prs, allGroups, drafts)
+					filtered = m.sidebar(c, attempts, prs, allGroups, drafts, status.RepoAccess)
 				}, func() {
 					m.detail(c, allGroups, filtered)
 				}).Grow(1)
@@ -223,12 +223,6 @@ func (m *Model) topBar(c *ui.Context, status api.Status, online bool, offlineLab
 					m.quotaBadge(c, status)
 				}
 				ui.Row(c).Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
-					if m.hasRelevantErrorPR() {
-						if dohnaButtonSmall(c, m.Text("retryAll"), variantDanger).Clicked() {
-							m.Run(m.RetryAll)
-						}
-					}
-
 					pauseLabel := m.Text("pause")
 					pauseVariant := variantConsole
 					if status.Paused {
@@ -627,7 +621,7 @@ func (m *Model) tickerMetric(c *ui.Context, label string, count int, highlight u
 
 // --- STAGE 01: UNIFIED REVIEW WORKBENCH (Enqueue + Queue + PR Inspector) ---
 
-func (m *Model) sidebar(c *ui.Context, attempts []engine.AttemptView, prs []engine.PRView, allGroups []RepoGroup, drafts []store.DraftSummary) []RepoGroup {
+func (m *Model) sidebar(c *ui.Context, attempts []engine.AttemptView, prs []engine.PRView, allGroups []RepoGroup, drafts []store.DraftSummary, access []gh.RepoAccess) []RepoGroup {
 	pal := dohnaPal(c)
 	cfgSnap, _ := m.ConfigAndMetrics()
 	var filtered []RepoGroup
@@ -642,11 +636,14 @@ func (m *Model) sidebar(c *ui.Context, attempts []engine.AttemptView, prs []engi
 			// Manual PR Enqueue Box merged directly at top of Workbench sidebar
 			m.sidebarEnqueueBox(c, cfgSnap.Config)
 
-			// View switcher: PR Stream vs Raw Job Queue
+			attention := attentionItems(allGroups, access)
+
+			// View switcher: attention inbox, complete PR list, or raw job records
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Shrink(0).Children(func() {
 				wbMode := m.WBMode()
 				prevMode := wbMode
 				dohnaSegmented(c, &wbMode, []string{
+					fmt.Sprintf(m.Text("wbModeInbox"), len(attention)),
 					m.Text("wbModePRs"),
 					m.Text("wbModeJobs"),
 				}, "wb-mode-switch")
@@ -655,8 +652,13 @@ func (m *Model) sidebar(c *ui.Context, attempts []engine.AttemptView, prs []engi
 				}
 			})
 
-			if m.WBMode() == 1 {
+			switch m.WBMode() {
+			case wbModeJobs:
 				m.sidebarJobsQueue(c, attempts, prs, allGroups, resolvedDrafts(drafts))
+				filtered = allGroups
+				return
+			case wbModeInbox:
+				m.sidebarInbox(c, attention, attempts, prs)
 				filtered = allGroups
 				return
 			}
@@ -802,6 +804,223 @@ func (m *Model) sidebarEnqueueBox(c *ui.Context, cfg store.Config) {
 				})
 			}
 		})
+}
+
+func attentionKindKey(kind AttentionKind) string {
+	switch kind {
+	case AttentionFailed:
+		return "attnFailed"
+	case AttentionPublish:
+		return "attnPublish"
+	case AttentionDraft:
+		return "attnDraft"
+	case AttentionAccess:
+		return "attnAccess"
+	}
+	return ""
+}
+
+func attentionAccent(kind AttentionKind) ui.Color {
+	switch kind {
+	case AttentionFailed:
+		return dohnaCoral
+	case AttentionPublish:
+		return dohnaCyan
+	case AttentionDraft:
+		return dohnaYellow
+	case AttentionAccess:
+		return dohnaMagenta
+	}
+	return dohnaCyan
+}
+
+func (m *Model) inboxActiveStrip(c *ui.Context, running, queued int) {
+	pal := dohnaPal(c)
+	btn := ui.ButtonBase(c).
+		FillWidth().
+		Padding(8, 10, 8, 10).
+		Cursor(ui.CursorPointer).
+		Shrink(0)
+	bg, border := pal.Surface, pal.Border
+	if btn.Hovered() {
+		bg, border = pal.SurfaceHover, dohnaCyan
+	}
+	btn.Draw(func(p *ui.Painter, r ui.Rect) {
+		drawChamferSurface(p, r, 8, bg, border, dohnaCyan, accentLeft, 3, false, false, ui.Transparent)
+	}).Children(func() {
+		ui.Text(c, fmt.Sprintf(m.Text("inboxActive"), running, queued)).
+			FontSize(11.5).
+			Bold().
+			TextColor(pal.Text).
+			MaxLines(1).
+			Ellipsis("...")
+	})
+	if btn.Clicked() {
+		m.queueFilter = 1
+		m.SetWBMode(wbModeJobs)
+	}
+}
+
+func (m *Model) attentionGroupHeader(c *ui.Context, kind AttentionKind) {
+	pal := dohnaPal(c)
+	ui.Row(c).
+		Key("attention-kind:"+string(kind)).
+		FillWidth().
+		Gap(6).
+		AlignItems(ui.Center).
+		Padding(4, 0, 0, 0).
+		Children(func() {
+			ui.Box(c).Size(10, 3).Background(attentionAccent(kind)).Shrink(0)
+			ui.Text(c, m.Text(attentionKindKey(kind))).
+				FontSize(11.5).
+				Bold().
+				LetterSpacing(0.4).
+				TextColor(pal.Muted)
+			if kind == AttentionFailed && m.hasRelevantErrorPR() {
+				ui.Spacer(c)
+				if dohnaButtonSmall(c, m.Text("retryAll"), variantDanger).Clicked() {
+					m.Run(m.RetryAll)
+				}
+			}
+		})
+}
+
+func (m *Model) attentionLine(attention Attention) string {
+	item := attention.Item
+	switch attention.Kind {
+	case AttentionFailed:
+		if item.View.Last != nil {
+			return m.Text(explainAttemptError(*item.View.Last).key)
+		}
+	case AttentionPublish:
+		return m.Text("attnPublishLine")
+	case AttentionDraft:
+		kept, total := m.postableCountsSummary(item.Summary)
+		if total == 0 {
+			return m.Text("attnDraftNone")
+		}
+		return fmt.Sprintf(m.Text("attnDraftLine"), kept)
+	case AttentionAccess:
+		return m.repoAccessText(attention.Access)
+	}
+	return ""
+}
+
+func (m *Model) attentionCard(c *ui.Context, attention Attention, selected bool) {
+	pal := dohnaPal(c)
+	key := fmt.Sprintf("attention:%s:%s#%d", attention.Kind, attention.Repo, attention.Number)
+	if attention.Kind == AttentionAccess {
+		key = "attention:access:" + attention.Repo
+	}
+	var clicked bool
+	ui.Column(c).
+		Key(key).
+		FillWidth().
+		Padding(10, 12, 10, 12).
+		Gap(6).
+		Transition(dohnaCardTransition).
+		Draw(func(p *ui.Painter, r ui.Rect) {
+			bg, border, left := pal.Surface, pal.Border, attentionAccent(attention.Kind)
+			if selected {
+				bg, border, left = pal.SurfaceHover, dohnaMagenta, dohnaYellow
+			}
+			drawChamferSurface(p, r, 9, bg, border, left, accentLeft, 4, false, false, ui.Transparent)
+		}).
+		Children(func() {
+			btn := ui.ButtonBase(c).FillWidth().Cursor(ui.CursorPointer)
+			btn.Children(func() {
+				ui.Column(c).FillWidth().Gap(5).Children(func() {
+					ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+						if attention.Kind == AttentionAccess {
+							ui.Text(c, repoAccessHeading(attention.Access)).
+								FontSize(12.5).
+								Bold().
+								TextColor(pal.Text).
+								Grow(1).
+								Shrink(1).
+								MinWidth(0).
+								MaxLines(1).
+								Ellipsis("...")
+						} else {
+							ui.Text(c, fmt.Sprintf("%s#%d", attention.Repo, attention.Number)).
+								FontSize(11.5).
+								Bold().
+								TextColor(dohnaCyan).
+								Shrink(0).
+								MaxLines(1)
+							if attention.Item.Title != "" {
+								ui.Text(c, attention.Item.Title).
+									FontSize(12.5).
+									Bold().
+									TextColor(pal.Text).
+									Grow(1).
+									Shrink(1).
+									MinWidth(0).
+									MaxLines(1).
+									Ellipsis("...")
+							}
+						}
+					})
+					if line := m.attentionLine(attention); line != "" {
+						color := pal.Muted
+						if attention.Kind == AttentionFailed {
+							color = dohnaCoral
+						}
+						ui.Text(c, line).
+							FontSize(11).
+							TextColor(color).
+							MaxLines(2).
+							Ellipsis("...")
+					}
+				})
+			})
+			clicked = btn.Clicked()
+		})
+	if clicked {
+		if attention.Kind == AttentionAccess {
+			m.SetActivePage(PageRepos)
+		} else {
+			m.Select(attention.Repo, attention.Number)
+		}
+		if m.Redraw != nil {
+			m.Redraw()
+		}
+	}
+}
+
+func (m *Model) sidebarInbox(c *ui.Context, attention []Attention, attempts []engine.AttemptView, prs []engine.PRView) {
+	running, queued := 0, 0
+	for _, attempt := range attempts {
+		if attemptRunning(attempt) {
+			running++
+		}
+	}
+	for _, view := range prs {
+		if prQueuedOrRetrying(view) {
+			queued++
+		}
+	}
+	if running != 0 || queued != 0 {
+		m.inboxActiveStrip(c, running, queued)
+	}
+	if len(attention) == 0 {
+		m.sidebarEmpty(c, m.Text("inboxEmpty"))
+		return
+	}
+	selRepo, selNum := m.Selection()
+	ui.Scroll(c).Grow(1).Children(func() {
+		ui.Column(c).Gap(8).Padding(0, 4, 8, 0).Children(func() {
+			lastKind := AttentionKind("")
+			for _, attention := range attention {
+				if attention.Kind != lastKind {
+					m.attentionGroupHeader(c, attention.Kind)
+					lastKind = attention.Kind
+				}
+				selected := attention.Kind != AttentionAccess && attention.Repo == selRepo && attention.Number == selNum
+				m.attentionCard(c, attention, selected)
+			}
+		})
+	})
 }
 
 func (m *Model) sidebarJobsQueue(c *ui.Context, attempts []engine.AttemptView, prs []engine.PRView, allGroups []RepoGroup, resolved map[string]bool) {
@@ -1021,9 +1240,9 @@ func (m *Model) detail(c *ui.Context, allGroups, filtered []RepoGroup) {
 			item.HTMLURL = target.pullURL()
 		}
 	} else {
-		lookup := filtered
-		if m.WBMode() == 1 {
-			lookup = allGroups
+		lookup := allGroups
+		if m.WBMode() == wbModePRs {
+			lookup = filtered
 		}
 		var exact bool
 		item, exact = selectedItem(m, lookup)

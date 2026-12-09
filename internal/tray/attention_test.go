@@ -1,0 +1,231 @@
+package tray
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/egoist/mygo/ui"
+	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/engine"
+	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/policy"
+	"github.com/klarkxy/margo/internal/state"
+	"github.com/klarkxy/margo/internal/store"
+)
+
+func TestAttentionItemsPrecedenceAndOrdering(t *testing.T) {
+	combined := PRItem{Repo: "b/r", Number: 4, Badge: BadgeError, HasDraft: true, PendingDrafts: []store.DraftSummary{{ID: "pending"}}}
+	failedHigh := PRItem{Repo: "a/r", Number: 3, Badge: BadgeError}
+	failedLow := PRItem{Repo: "a/r", Number: 2, Badge: BadgeError}
+	publish := PRItem{Repo: "a/r", Number: 1, Badge: BadgePending, HasDraft: true, PendingDrafts: []store.DraftSummary{{ID: "publish"}}}
+	draftItem := PRItem{Repo: "z/r", Number: 9, Badge: BadgePending, HasDraft: true}
+	groups := []RepoGroup{{Repo: "z/r", Items: []PRItem{draftItem, combined, publish, failedLow, failedHigh}}}
+	access := []gh.RepoAccess{
+		{Repo: "quiet/r", ReadPulls: gh.AccessAvailable, WriteReview: gh.AccessAvailable},
+		{Repo: "x/r", ReadPulls: gh.AccessNoAccess, WriteReview: gh.AccessAvailable, Blocked: true},
+	}
+
+	got := attentionItems(groups, access)
+	type gotKey struct {
+		kind   AttentionKind
+		repo   string
+		number int
+	}
+	want := []gotKey{
+		{AttentionFailed, "a/r", 3},
+		{AttentionFailed, "a/r", 2},
+		{AttentionFailed, "b/r", 4},
+		{AttentionPublish, "a/r", 1},
+		{AttentionDraft, "z/r", 9},
+		{AttentionAccess, "x/r", 0},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("attention items = %#v, want %d entries", got, len(want))
+	}
+	for i, wantKey := range want {
+		if got[i].Kind != wantKey.kind || got[i].Repo != wantKey.repo || got[i].Number != wantKey.number {
+			t.Fatalf("attention[%d] = %s %s#%d, want %s %s#%d", i, got[i].Kind, got[i].Repo, got[i].Number, wantKey.kind, wantKey.repo, wantKey.number)
+		}
+	}
+	seen := 0
+	for _, attention := range got {
+		if attention.Repo == "b/r" && attention.Number == 4 {
+			seen++
+			if attention.Kind != AttentionFailed {
+				t.Fatalf("error+draft PR kind = %s, want failed", attention.Kind)
+			}
+		}
+	}
+	if seen != 1 {
+		t.Fatalf("error+draft PR appears %d times, want once", seen)
+	}
+	for _, attention := range got {
+		if attention.Repo == "quiet/r" {
+			t.Fatalf("non-actionable access entry appeared: %#v", attention)
+		}
+	}
+}
+
+func TestNavWorkbenchBadgeEqualsAttentionCount(t *testing.T) {
+	m := &Model{status: api.Status{Language: "en"}}
+	groups := []RepoGroup{{Repo: "o/r", Items: []PRItem{
+		{Repo: "o/r", Number: 7, Badge: BadgeError},
+		{Repo: "o/r", Number: 8, Badge: BadgePending, HasDraft: true},
+		{Repo: "o/r", Number: 9, Badge: BadgeRunning},
+	}}}
+	tt := ui.NewTester(func(c *ui.Context) { m.navBar(c, groups, nil) }, 800, 90)
+	if got := exactTextCount(tt.Texts(), "2"); got != 1 {
+		t.Fatalf("attention count 2 appears %d times: %q", got, tt.Texts())
+	}
+
+	runningOnly := []RepoGroup{{Repo: "o/r", Items: []PRItem{{Repo: "o/r", Number: 9, Badge: BadgeRunning}}}}
+	tt = ui.NewTester(func(c *ui.Context) { m.navBar(c, runningOnly, nil) }, 800, 90)
+	for _, text := range tt.Texts() {
+		if text == "1" || text == "2" {
+			t.Fatalf("running work contributes to the attention badge: %q", tt.Texts())
+		}
+	}
+}
+
+func attentionInboxFixture() []Attention {
+	failedAttempt := testAttempt("err-1", "o/r", 7, state.OutcomeFailed)
+	failedAttempt.ErrorClass = policy.ErrClassGitHubTransient
+	failedView := testPRView("o/r", 7)
+	failedView.Last = &failedAttempt
+	return []Attention{
+		{Kind: AttentionFailed, Repo: "o/r", Number: 7, Item: PRItem{Repo: "o/r", Number: 7, Title: "Broken PR", Badge: BadgeError, View: failedView}},
+		{Kind: AttentionPublish, Repo: "o/r", Number: 8, Item: PRItem{Repo: "o/r", Number: 8, Title: "Published PR", Badge: BadgePending, PendingDrafts: []store.DraftSummary{{ID: "publish"}}}},
+		{Kind: AttentionDraft, Repo: "o/r", Number: 9, Item: PRItem{Repo: "o/r", Number: 9, Title: "Draft PR", Badge: BadgePending, HasDraft: true, Summary: store.DraftSummary{ID: "draft", PostableCount: 2}}},
+		{Kind: AttentionAccess, Repo: "private/r", Access: gh.RepoAccess{Repo: "private/r", Reviewer: "reviewer", ReadPulls: gh.AccessAvailable, WriteReview: gh.AccessPending, Blocked: true}},
+	}
+}
+
+func TestWorkbenchSidebarDefaultsToAttentionInbox(t *testing.T) {
+	d := draft("draft-1")
+	d.Number = 8
+	f := &fakeClient{
+		status: api.Status{Language: "en"},
+		prs:    []engine.PRView{errorPRView("o/r", 7, "err-1")},
+		drafts: []store.Draft{d},
+	}
+	m := NewModel(f)
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if m.WBMode() != wbModeInbox {
+		t.Fatalf("default workbench mode = %d, want inbox", m.WBMode())
+	}
+	tt := ui.NewTester(m.View, 1180, 760)
+	for _, text := range []string{fmt.Sprintf(m.Text("wbModeInbox"), 2), m.Text("wbModePRs"), m.Text("wbModeJobs"), m.Text("attnFailed"), m.Text("attnDraft")} {
+		if !tt.HasText(text) {
+			t.Fatalf("default inbox missing %q: %q", text, tt.Texts())
+		}
+	}
+}
+
+func TestTooltipUsesSingleAttentionCount(t *testing.T) {
+	errorView := errorPRView("o/r", 7, "err-1")
+	queuedView := testPRView("o/r", 10)
+	queuedView.Action = policy.ActionRun
+	d := draft("draft-1")
+	d.Number = 8
+	access := gh.RepoAccess{Repo: "private/r", ReadPulls: gh.AccessNoAccess, WriteReview: gh.AccessAvailable, Blocked: true}
+	f := &fakeClient{
+		status:   api.Status{Language: "en", RepoAccess: []gh.RepoAccess{access}},
+		prs:      []engine.PRView{errorView, queuedView},
+		attempts: []engine.AttemptView{testRunningAttempt("run", "o/r", 9)},
+		drafts:   []store.Draft{d},
+	}
+	m := NewModel(f)
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	want := "Margo: 1 running, 1 queued, 3 need attention"
+	if !strings.Contains(m.Tooltip(), want) {
+		t.Fatalf("tooltip %q missing %q", m.Tooltip(), want)
+	}
+}
+
+func TestSidebarInboxRendersGroupsLinesAndEmptyState(t *testing.T) {
+	m := &Model{status: api.Status{Language: "en"}}
+	m.SetWindowVisible(true)
+	tt := ui.NewTester(func(c *ui.Context) { m.sidebarInbox(c, attentionInboxFixture(), nil, nil) }, 420, 700)
+	for _, key := range []string{"attnFailed", "attnPublish", "attnDraft", "attnAccess", "attnPublishLine"} {
+		if !tt.HasText(m.Text(key)) {
+			t.Fatalf("inbox missing %s (%q): %q", key, m.Text(key), tt.Texts())
+		}
+	}
+	if !tt.HasText(fmt.Sprintf(m.Text("attnDraftLine"), 2)) || !tt.HasText(repoAccessHeading(attentionInboxFixture()[3].Access)) {
+		t.Fatalf("inbox missing kind-specific lines: %q", tt.Texts())
+	}
+	zeroFindings := attentionInboxFixture()[2]
+	zeroFindings.Item.Summary.PostableCount = 0
+	if got := m.attentionLine(zeroFindings); got != m.Text("attnDraftNone") {
+		t.Fatalf("zero-finding draft line = %q, want %q", got, m.Text("attnDraftNone"))
+	}
+
+	empty := ui.NewTester(func(c *ui.Context) { m.sidebarInbox(c, nil, nil, nil) }, 420, 240)
+	if !empty.HasText(m.Text("inboxEmpty")) {
+		t.Fatalf("empty inbox missing message: %q", empty.Texts())
+	}
+}
+
+func TestInboxActiveStripOpensRunningRecords(t *testing.T) {
+	m := &Model{status: api.Status{Language: "en"}}
+	running := testRunningAttempt("run", "o/r", 7)
+	queued := testPRView("o/r", 8)
+	queued.Action = policy.ActionRun
+	tt := ui.NewTester(func(c *ui.Context) { m.sidebarInbox(c, nil, []engine.AttemptView{running}, []engine.PRView{queued}) }, 420, 240)
+	rect, ok := tt.Find(fmt.Sprintf(m.Text("inboxActive"), 1, 1))
+	if !ok {
+		t.Fatalf("active strip missing: %q", tt.Texts())
+	}
+	tt.ClickAt(rect.X+rect.W/2, rect.Y+rect.H/2)
+	if m.WBMode() != wbModeJobs || m.queueFilter != 1 {
+		t.Fatalf("active strip opened mode=%d filter=%d, want records mode with running filter", m.WBMode(), m.queueFilter)
+	}
+}
+
+func TestAttentionCardsSelectPRsAndOpenRepoSettings(t *testing.T) {
+	m := &Model{status: api.Status{Language: "en"}}
+	prAttention := attentionInboxFixture()[2]
+	tt := ui.NewTester(func(c *ui.Context) { m.attentionCard(c, prAttention, false) }, 420, 130)
+	rect, ok := tt.Find("o/r#9")
+	if !ok {
+		t.Fatalf("PR attention card missing ref: %q", tt.Texts())
+	}
+	tt.ClickAt(rect.X+rect.W/2, rect.Y+rect.H/2)
+	if repo, number := m.Selection(); repo != "o/r" || number != 9 {
+		t.Fatalf("PR attention click selected %s#%d", repo, number)
+	}
+
+	accessAttention := attentionInboxFixture()[3]
+	tt = ui.NewTester(func(c *ui.Context) { m.attentionCard(c, accessAttention, false) }, 420, 130)
+	rect, ok = tt.Find(repoAccessHeading(accessAttention.Access))
+	if !ok {
+		t.Fatalf("access attention card missing heading: %q", tt.Texts())
+	}
+	tt.ClickAt(rect.X+rect.W/2, rect.Y+rect.H/2)
+	if m.ActivePage() != PageRepos {
+		t.Fatalf("access attention opened page %d, want repos", m.ActivePage())
+	}
+}
+
+func TestRetryAllMovedFromTopBarToFailedGroupHeader(t *testing.T) {
+	view := errorPRView("o/r", 7, "err-1")
+	f := &fakeClient{status: api.Status{Language: "en"}, prs: []engine.PRView{view}}
+	m := NewModel(f)
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	header := ui.NewTester(func(c *ui.Context) { m.attentionGroupHeader(c, AttentionFailed) }, 420, 60)
+	if _, ok := header.AccessByRole(ui.RoleButton, m.Text("retryAll")); !ok {
+		t.Fatalf("failed group header does not offer retryAll: %q", header.Texts())
+	}
+	top := ui.NewTester(func(c *ui.Context) { m.topBar(c, api.Status{Language: "en"}, true, "") }, 900, 80)
+	if top.HasText(m.Text("retryAll")) {
+		t.Fatalf("top bar still offers retryAll: %q", top.Texts())
+	}
+}

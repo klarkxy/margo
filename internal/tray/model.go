@@ -31,6 +31,10 @@ const (
 	ConfigSubModel   = 0
 	ConfigSubPolling = 1
 	ConfigSubUI      = 2
+
+	wbModeInbox = 0
+	wbModePRs   = 1
+	wbModeJobs  = 2
 )
 
 type Client interface {
@@ -404,7 +408,7 @@ type Model struct {
 	sidebarWidth float32
 	searchQuery  string
 	filterTab    int
-	wbMode       int // 0=PR list, 1=All jobs queue
+	wbMode       int // 0=attention inbox, 1=PR list, 2=all jobs queue
 	queueFilter  int
 
 	enqueuePR      string
@@ -931,8 +935,7 @@ func (m *Model) Tooltip() string {
 		}
 		return tip
 	}
-	var running, queued, pending, errorsCount int
-	resolved := resolvedDrafts(drafts)
+	var running, queued int
 	for _, attempt := range attempts {
 		if attemptRunning(attempt) {
 			running++
@@ -942,16 +945,8 @@ func (m *Model) Tooltip() string {
 		if prQueuedOrRetrying(view) {
 			queued++
 		}
-		if relevantError(view, resolved) {
-			errorsCount++
-		}
 	}
-	publishing := m.publishingDraftIDs(prs, drafts)
-	for _, draft := range drafts {
-		if actionableDraft(draft, publishing) {
-			pending++
-		}
-	}
+	attentionCount := len(attentionItems(m.groupsFor(attempts, prs, drafts), status.RepoAccess))
 	var lines []string
 	health := status.Health
 	if health != nil {
@@ -959,7 +954,7 @@ func (m *Model) Tooltip() string {
 			lines = append(lines, m.Text(label))
 		}
 	}
-	lines = append(lines, fmt.Sprintf(m.Text("tipCounts"), running, queued, pending, errorsCount))
+	lines = append(lines, fmt.Sprintf(m.Text("tipCounts"), running, queued, attentionCount))
 	if health != nil {
 		lines = append(lines, m.discoveryHealthLabels(health)...)
 	}
@@ -972,6 +967,10 @@ func (m *Model) Tooltip() string {
 
 func (m *Model) Groups() []RepoGroup {
 	_, attempts, prs, drafts, _, _ := m.Snapshot()
+	return m.groupsFor(attempts, prs, drafts)
+}
+
+func (m *Model) groupsFor(attempts []engine.AttemptView, prs []engine.PRView, drafts []store.DraftSummary) []RepoGroup {
 	resolved := resolvedDrafts(drafts)
 	items := map[string]*PRItem{}
 	ensure := func(repo string, number int) *PRItem {
@@ -1854,8 +1853,8 @@ func (m *Model) WBMode() int {
 
 func (m *Model) SetWBMode(mode int) {
 	m.mu.Lock()
-	m.wbMode = max(0, min(1, mode))
-	if m.wbMode == 1 {
+	m.wbMode = max(0, min(wbModeJobs, mode))
+	if m.wbMode == wbModeJobs {
 		m.notification = m.notification.prOnly()
 	}
 	m.mu.Unlock()
@@ -1865,7 +1864,7 @@ func (m *Model) JumpToPR(repo string, number int) {
 	m.Select(repo, number)
 	m.mu.Lock()
 	m.activePage = PageWorkbench
-	m.wbMode = 0
+	m.wbMode = wbModePRs
 	m.mu.Unlock()
 	if m.Redraw != nil {
 		m.Redraw()

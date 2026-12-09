@@ -51,9 +51,17 @@ func (m *Model) OpenNotification(ctx context.Context, event Event) {
 		return
 	}
 	pending := &notificationDetail{repo: strings.ToLower(repo), number: number, loading: true}
+	mode := wbModePRs
+	status, attempts, prs, drafts, _, _, _ := m.refreshSnapshot()
+	for _, attention := range attentionItems(m.groupsFor(attempts, prs, drafts), status.RepoAccess) {
+		if attention.Kind != AttentionAccess && strings.EqualFold(attention.Repo, pending.repo) && attention.Number == pending.number {
+			mode = wbModeInbox
+			break
+		}
+	}
 	m.mu.Lock()
 	m.SelectedRepo, m.SelectedNumber = pending.repo, number
-	m.activePage, m.wbMode = PageWorkbench, 0
+	m.activePage, m.wbMode = PageWorkbench, mode
 	m.notification = pending
 	m.mu.Unlock()
 

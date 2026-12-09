@@ -47,7 +47,7 @@ func (c *notificationClient) Attempt(_ context.Context, id string) (engine.Attem
 func openTestNotification(t *testing.T, m *Model, event Event) *notificationDetail {
 	t.Helper()
 	m.SetActivePage(PageConfig)
-	m.SetWBMode(1)
+	m.SetWBMode(wbModeJobs)
 	done := make(chan struct{}, 1)
 	m.Redraw = func() { done <- struct{}{} }
 	m.OpenNotification(t.Context(), event)
@@ -56,7 +56,7 @@ func openTestNotification(t *testing.T, m *Model, event Event) *notificationDeta
 	case <-time.After(5 * time.Second):
 		t.Fatal("notification lookup did not complete")
 	}
-	if repo, number := m.Selection(); repo != "o/r" || number != 7 || m.ActivePage() != PageWorkbench || m.WBMode() != 0 {
+	if repo, number := m.Selection(); repo != "o/r" || number != 7 || m.ActivePage() != PageWorkbench || (m.WBMode() != wbModeInbox && m.WBMode() != wbModePRs) {
 		t.Fatalf("notification did not navigate to target PR: %s#%d, page=%d, mode=%d", repo, number, m.ActivePage(), m.WBMode())
 	}
 	result := m.notificationView()
@@ -312,6 +312,9 @@ func TestLeavingNotificationFocusRetainsPR(t *testing.T) {
 			}
 			m.Select("o/r", 7)
 			m.notification = &notificationDetail{repo: "o/r", number: 7, loading: true}
+			if control == "filterPending" {
+				m.SetWBMode(wbModePRs)
+			}
 			tt := ui.NewTester(m.View, 1180, 760)
 			tab, ok := tt.AccessByRole(ui.RoleTab, m.Text(control))
 			if !ok {
@@ -383,4 +386,39 @@ func TestNotificationAttemptFetchesViaClientOutsideCache(t *testing.T) {
 			t.Fatalf("status %d: got %+v, want notice %s", tc.status, got, tc.notice)
 		}
 	}
+}
+
+func TestOpenNotificationChoosesInboxOnlyForAttentionItems(t *testing.T) {
+	t.Run("target in inbox", func(t *testing.T) {
+		attempt := testAttempt("a1", "o/r", 7, state.OutcomeFailed)
+		view := errorPRView("o/r", 7, "a1")
+		f := &notificationClient{
+			fakeClient: &fakeClient{
+				status:   api.Status{Language: "en"},
+				prs:      []engine.PRView{view},
+				attempts: []engine.AttemptView{attempt},
+			},
+			attempt: attempt,
+		}
+		m := NewModel(f)
+		if _, err := m.Refresh(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		openTestNotification(t, m, EventReviewError{Repo: "o/r", Number: 7, AttemptID: "a1"})
+		if m.WBMode() != wbModeInbox {
+			t.Fatalf("notification for inbox item opened mode %d, want inbox", m.WBMode())
+		}
+	})
+
+	t.Run("target outside inbox", func(t *testing.T) {
+		f := &notificationClient{fakeClient: &fakeClient{status: api.Status{Language: "en"}}}
+		m := NewModel(f)
+		if _, err := m.Refresh(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		openTestNotification(t, m, EventReviewError{Repo: "o/r", Number: 7, AttemptID: "missing"})
+		if m.WBMode() != wbModePRs {
+			t.Fatalf("notification outside inbox opened mode %d, want all PRs", m.WBMode())
+		}
+	})
 }

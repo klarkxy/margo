@@ -65,22 +65,9 @@ func shortModelName(model string) string {
 
 // --- 4-STAGE DOHNA MAIN NAVIGATION ---
 
-func (m *Model) navBar(c *ui.Context, attempts []engine.AttemptView, prs []engine.PRView, drafts []store.DraftSummary) {
+func (m *Model) navBar(c *ui.Context, groups []RepoGroup, access []gh.RepoAccess) {
 	pal := dohnaPal(c)
-
-	wbBadge := 0
-	publishing := m.publishingDraftIDs(prs, drafts)
-	for _, d := range drafts {
-		if actionableDraft(d, publishing) {
-			wbBadge++
-		}
-	}
-	resolved := resolvedDrafts(drafts)
-	for _, view := range prs {
-		if relevantError(view, resolved) {
-			wbBadge++
-		}
-	}
+	wbBadge := len(attentionItems(groups, access))
 
 	items := []struct {
 		label string
