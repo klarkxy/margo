@@ -247,8 +247,10 @@ func (m *Model) queuePRCard(c *ui.Context, view engine.PRView, canInspect bool) 
 						m.JumpToPR(view.Key.FullName(), view.Key.Number)
 					}
 				}
-				if dohnaButtonSmall(c, m.Text("cancel"), variantDanger).Clicked() {
-					m.Run(func(ctx context.Context) error { return m.Cancel(ctx, view.Key.FullName(), view.Key.Number) })
+				if prCanCancel(view) {
+					if dohnaButtonSmall(c, m.Text("cancel"), variantDanger).Clicked() {
+						m.Run(func(ctx context.Context) error { return m.Cancel(ctx, view.Key.FullName(), view.Key.Number) })
+					}
 				}
 			})
 			if detail != "" {
@@ -257,10 +259,10 @@ func (m *Model) queuePRCard(c *ui.Context, view engine.PRView, canInspect bool) 
 		})
 }
 
-func (m *Model) queueAttemptCard(c *ui.Context, attempt engine.AttemptView, canInspect bool) {
+func (m *Model) queueAttemptCard(c *ui.Context, attempt engine.AttemptView, canInspect, canRetry bool) {
 	pal := dohnaPal(c)
 	now := time.Now()
-	detail := queueAttemptDetail(m, attempt, now)
+	detail := queueAttemptDetail(m, attempt, now, true, false)
 	accent, statusBg, statusFg := attemptColors(pal, attempt)
 	repo, number := attemptPRParts(attempt)
 
@@ -302,7 +304,7 @@ func (m *Model) queueAttemptCard(c *ui.Context, attempt engine.AttemptView, canI
 						m.Run(func(ctx context.Context) error { return m.Cancel(ctx, repo, number) })
 					}
 				}
-				if repo != "" && attemptError(attempt) {
+				if repo != "" && canRetry {
 					if dohnaButtonSmall(c, m.Text("retry"), variantPrimary).Clicked() {
 						m.Run(func(ctx context.Context) error { return m.Retry(ctx, repo, number) })
 					}
@@ -1077,11 +1079,12 @@ func (m *Model) telemetryLocalResources(c *ui.Context, pal dohnaPalette) {
 				var sysBars, margoBars []dohnaBarItem
 				for i, b := range buckets {
 					label := ""
-					if b.start.Minute()%15 == 0 {
-						label = b.start.Local().Format("15:04")
+					local := b.start.Local()
+					if local.Minute()%15 == 0 {
+						label = local.Format("15:04")
 					}
 					tooltip := fmt.Sprintf("%s · %s %s · margo %s · %s %d/%d · %s %d",
-						b.start.Local().Format("15:04"),
+						local.Format("15:04"),
 						m.Text("uSysCPU"), perfPercentText(b.sysPeak),
 						perfPercentText(b.margoPeak),
 						m.Text("uWorkerSlots"), b.workers, b.workerLimit,

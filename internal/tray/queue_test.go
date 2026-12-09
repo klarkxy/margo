@@ -15,22 +15,38 @@ func TestQueueAttemptDetail(t *testing.T) {
 	m := &Model{status: api.Status{Language: "en"}}
 	now := time.Date(2030, 1, 2, 3, 4, 5, 0, time.Local)
 	for _, tc := range []struct {
-		name    string
-		attempt engine.AttemptView
-		want    string
+		name           string
+		attempt        engine.AttemptView
+		includeStage   bool
+		includeElapsed bool
+		want           string
 	}{
 		{
-			name: "running stage and elapsed",
+			name: "queue card running omits elapsed shown in header",
 			attempt: func() engine.AttemptView {
 				a := testRunningAttempt("a1", "o/r", 7)
 				a.Stage = "review"
 				a.StartedAt = now.Add(-90 * time.Second)
 				return a
 			}(),
-			want: "review · 1m30s",
+			includeStage:   true,
+			includeElapsed: false,
+			want:           "review",
 		},
 		{
-			name: "failure outcome error retry model",
+			name: "attempt row running omits stage pill shown in header",
+			attempt: func() engine.AttemptView {
+				a := testRunningAttempt("a1", "o/r", 7)
+				a.Stage = "review"
+				a.StartedAt = now.Add(-90 * time.Second)
+				return a
+			}(),
+			includeStage:   false,
+			includeElapsed: true,
+			want:           "1m30s",
+		},
+		{
+			name: "failure omits duplicate error and outcome text",
 			attempt: func() engine.AttemptView {
 				a := testAttempt("a2", "o/r", 7, state.OutcomeFailed)
 				a.Error = "first line\nsecond line"
@@ -38,14 +54,27 @@ func TestQueueAttemptDetail(t *testing.T) {
 				a.Model = "provider/model-x"
 				return a
 			}(),
-			want: state.OutcomeFailed + " · first line · Retry: 2 · model-x",
+			includeStage:   true,
+			includeElapsed: false,
+			want:           "Retry: 2 · model-x",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := queueAttemptDetail(m, tc.attempt, now); got != tc.want {
+			if got := queueAttemptDetail(m, tc.attempt, now, tc.includeStage, tc.includeElapsed); got != tc.want {
 				t.Errorf("queue detail = %q, want %q", got, tc.want)
 			}
 		})
+	}
+
+	// Outcome labels are localized across languages instead of raw enum strings.
+	for _, lang := range []string{"en", "zh", "ja"} {
+		ml := &Model{status: api.Status{Language: lang}}
+		for _, outcome := range []string{state.OutcomeTimedOut, state.OutcomeSuperseded, state.OutcomeStopped, state.OutcomeInterrupted} {
+			got := attemptStatusText(ml, engine.AttemptView{Outcome: outcome})
+			if got == "" || got == outcome || got == "TIMED_OUT" || got == "SUPERSEDED" {
+				t.Errorf("lang=%s outcome=%s gave unlocalized %q", lang, outcome, got)
+			}
+		}
 	}
 }
 
@@ -92,22 +121,56 @@ func TestQueueEntriesAndFilters(t *testing.T) {
 	}
 }
 
-func TestAttemptRowShowsCancelForRunningAndRetryForError(t *testing.T) {
+func TestAttemptRowShowsCancelForRunningAndRetryOnlyForLatestRelevantError(t *testing.T) {
 	m := &Model{status: api.Status{Language: "en"}}
 	m.SetWindowVisible(true)
-	for _, tc := range []struct {
-		name    string
-		attempt engine.AttemptView
-		button  string
-	}{
-		{"running", testRunningAttempt("run", "o/r", 7), "cancel"},
-		{"error", testAttempt("err", "o/r", 7, state.OutcomeFailed), "retry"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			view := ui.NewTester(func(c *ui.Context) { m.attemptRow(c, tc.attempt, true) }, 640, 120)
-			if _, ok := view.AccessByRole(ui.RoleButton, m.Text(tc.button)); !ok {
-				t.Errorf("missing %s button", tc.button)
-			}
-		})
+	running := testRunningAttempt("run", "o/r", 7)
+	latestErr := testAttempt("err-latest", "o/r", 7, state.OutcomeFailed)
+	oldErr := testAttempt("err-old", "o/r", 7, state.OutcomeFailed)
+	succeeded := testAttempt("ok", "o/r", 7, state.OutcomeSucceeded)
+
+	// Running attempt shows cancel.
+	runView := ui.NewTester(func(c *ui.Context) { m.attemptRow(c, running, true, false) }, 640, 120)
+	if _, ok := runView.AccessByRole(ui.RoleButton, m.Text("cancel")); !ok {
+		t.Error("missing cancel button for running attempt")
+	}
+
+	// Latest relevant error shows retry; historical error does not.
+	errPR := testPRView("o/r", 7)
+	errPR.Last = &latestErr
+	itemWithLatestErr := PRItem{Repo: "o/r", Number: 7, View: errPR, Attempts: []engine.AttemptView{latestErr, oldErr}}
+	listView := ui.NewTester(func(c *ui.Context) { m.attemptList(c, itemWithLatestErr) }, 640, 260)
+	if _, ok := listView.AccessByRole(ui.RoleButton, m.Text("retry")); !ok {
+		t.Error("missing retry button on latest relevant error attempt")
+	}
+	if canRetryAttempt(oldErr, errPR, nil) {
+		t.Error("historical failed attempt should not be retryable")
+	}
+
+	// Once PR is running or succeeded, failed attempt is not retryable.
+	runningPR := testPRView("o/r", 7)
+	runningPR.Running = &running
+	runningPR.Last = &latestErr
+	if canRetryAttempt(latestErr, runningPR, nil) {
+		t.Error("failed attempt should not be retryable while PR is running")
+	}
+	succeededPR := testPRView("o/r", 7)
+	succeededPR.Last = &succeeded
+	if canRetryAttempt(latestErr, succeededPR, nil) {
+		t.Error("failed attempt should not be retryable after PR succeeded")
+	}
+
+	// queuePRCard gates Cancel on Running != nil || Request != nil.
+	watchQueued := testPRView("o/r", 8)
+	watchQueued.Action = policy.ActionRun
+	qWatchView := ui.NewTester(func(c *ui.Context) { m.queuePRCard(c, watchQueued, false) }, 640, 120)
+	if _, ok := qWatchView.AccessByRole(ui.RoleButton, m.Text("cancel")); ok {
+		t.Error("watch-queued PR should not show no-op cancel button in queue")
+	}
+	manualQueued := testPRView("o/r", 9)
+	manualQueued.Request = &state.Request{Via: "tray"}
+	qManualView := ui.NewTester(func(c *ui.Context) { m.queuePRCard(c, manualQueued, false) }, 640, 120)
+	if _, ok := qManualView.AccessByRole(ui.RoleButton, m.Text("cancel")); !ok {
+		t.Error("manual-requested PR should show cancel button in queue")
 	}
 }

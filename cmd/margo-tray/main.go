@@ -59,6 +59,13 @@ func (h *clientHolder) Attempts(ctx context.Context, limit int, before string) (
 	}
 	return c.Attempts(ctx, limit, before)
 }
+func (h *clientHolder) Attempt(ctx context.Context, id string) (engine.AttemptView, error) {
+	c, e := h.get()
+	if e != nil {
+		return engine.AttemptView{}, e
+	}
+	return c.Attempt(ctx, id)
+}
 func (h *clientHolder) RequestReview(ctx context.Context, pr string, params state.ReviewParams, via string) (state.PRKey, string, error) {
 	c, e := h.get()
 	if e != nil {

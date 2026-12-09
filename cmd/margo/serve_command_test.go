@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -102,21 +104,30 @@ func TestServeStatusReportsRunningBuildWithoutOpeningDatabase(t *testing.T) {
 
 func TestServeStatusDistinguishesLegacyAndUnreportedBuilds(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		version string
-		want    string
+		name string
+		body string
+		want string
 	}{
-		{"legacy", "0.1.0", "The running service build (0.1.0) predates this release."},
-		{"unreported", "", "The running service does not report its build."},
+		{"legacy", fmt.Sprintf(`{"version":"0.1.0","api_version":%d,"format_version":%d}`, api.APIVersion, state.FormatVersion), "The running service build (0.1.0) predates this release. Restart the service with the updated binary.\n"},
+		{"unreported", fmt.Sprintf(`{"version":"","api_version":%d,"format_version":%d}`, api.APIVersion, state.FormatVersion), "The running service does not report its build. Restart the service with the updated binary.\n"},
+		{"pre-v2 master", `{"version":"git-0123456789ab","schema_version":13}`, "The running service uses an older API or state format. Back up the Margo state directory before restarting with the updated binary.\n"},
+		{"newer api", fmt.Sprintf(`{"version":"v3.0.0","api_version":%d,"format_version":%d}`, api.APIVersion+1, state.FormatVersion), "The running service uses a newer API or state format than this CLI supports. Update the CLI and restart the service with a matching build.\n"},
+		{"current v2", fmt.Sprintf(`{"version":"v2.0.0","api_version":%d,"format_version":%d}`, api.APIVersion, state.FormatVersion), ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			serveStatusFixture(t, tc.version, 13)
+			serveStatusResponseFixture(t, tc.body)
 			var stdout, stderr bytes.Buffer
 			if code := runServeStatus(context.Background(), &stdout, &stderr); code != 0 {
 				t.Fatalf("serve status exit = %d: %s", code, stderr.String())
 			}
-			if got, want := stderr.String(), tc.want+" Restart the service with the updated binary.\n"; got != want {
-				t.Fatalf("serve status warning = %q, want %q", got, want)
+			if got := stderr.String(); got != tc.want {
+				t.Fatalf("serve status warning = %q, want %q", got, tc.want)
+			}
+			if tc.name == "current v2" {
+				if !strings.Contains(stdout.String(), fmt.Sprintf("API version: %d\n", api.APIVersion)) ||
+					!strings.Contains(stdout.String(), fmt.Sprintf("State format: %d\n", state.FormatVersion)) {
+					t.Fatalf("current v2 stdout missing api/format versions: %q", stdout.String())
+				}
 			}
 		})
 	}

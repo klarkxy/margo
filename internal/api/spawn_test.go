@@ -1,9 +1,14 @@
 package api
 
 import (
+	"context"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/klarkxy/margo/internal/store"
 )
 
 func TestStartServiceRefusesTestBinary(t *testing.T) {
@@ -29,5 +34,22 @@ func TestIsTestBinary(t *testing.T) {
 		if got := isTestBinary(exe); got != want {
 			t.Errorf("isTestBinary(%q) = %v, want %v", exe, got, want)
 		}
+	}
+}
+
+func TestEnsureServiceFailsFastWhenChildExits(t *testing.T) {
+	gitPath, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git not on PATH")
+	}
+	store.IsolateUserDirsForTest(t)
+	start := time.Now()
+	_, err = EnsureService(context.Background(), gitPath, 5*time.Second)
+	elapsed := time.Since(start)
+	if err == nil || !strings.Contains(err.Error(), "exited before becoming ready") {
+		t.Fatalf("EnsureService err = %v, want early-exit error", err)
+	}
+	if elapsed >= 2*time.Second {
+		t.Fatalf("EnsureService waited %v instead of failing fast on child exit", elapsed)
 	}
 }

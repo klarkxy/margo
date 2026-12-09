@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/margo/internal/engine"
+	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/state"
 )
 
@@ -20,6 +21,22 @@ const (
 	defaultJobWaitTimeout = 45 * time.Minute
 	jobWaitTimeoutExit    = 4
 )
+
+var jobsLocation *time.Location
+
+func attemptTimeLocation() *time.Location {
+	if jobsLocation != nil {
+		return jobsLocation
+	}
+	return time.Local
+}
+
+func formatAttemptTime(t time.Time, loc *time.Location) string {
+	if loc == nil {
+		loc = time.Local
+	}
+	return t.In(loc).Format("2006-01-02 15:04")
+}
 
 func runJobs(args []string) int {
 	if len(args) > 0 && (args[0] == "wait" || args[0] == "retry" || args[0] == "discard") {
@@ -42,9 +59,13 @@ func runJobs(args []string) int {
 		return reportJobError(*asJSON, fs.Arg(0), "", 2, fmt.Errorf("invalid attempt ID %q", fs.Arg(0)))
 	}
 	ctx := context.Background()
-	client, code := mustServiceClient(ctx, os.Stderr)
-	if client == nil {
-		return code
+	reqID := ""
+	if fs.NArg() == 1 {
+		reqID = fs.Arg(0)
+	}
+	client, err := serviceClient(ctx)
+	if err != nil {
+		return reportJobError(*asJSON, reqID, "", 1, serviceStartError(err))
 	}
 	if fs.NArg() == 1 {
 		attempt, err := client.Attempt(ctx, fs.Arg(0))
@@ -84,7 +105,7 @@ func runJobs(args []string) int {
 		}
 		started := "-"
 		if !a.StartedAt.IsZero() {
-			started = a.StartedAt.Local().Format("2006-01-02 15:04")
+			started = formatAttemptTime(a.StartedAt, attemptTimeLocation())
 		}
 		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", a.ID, a.PR, a.Trigger, outcome, started, duration, emptyDash(a.DraftID))
 	}
@@ -106,10 +127,10 @@ func printAttemptDetail(a engine.AttemptView) {
 	fmt.Printf("ID: %s\nPR: %s\nHead: %s\nTrigger: %s\nRetry: %d\nOutcome: %s\nStage: %s\nModel: %s\nModel source: %s\nDraft: %s\nLog dir: %s\nError: %s\n",
 		a.ID, a.PR, emptyDash(a.Head), a.Trigger, a.Retry, emptyDash(a.Outcome), emptyDash(a.Stage), emptyDash(a.Model), emptyDash(a.ModelSource), emptyDash(a.DraftID), emptyDash(a.LogDir), emptyDash(a.Error))
 	if !a.StartedAt.IsZero() {
-		fmt.Printf("Started: %s\n", a.StartedAt.Local().Format("2006-01-02 15:04"))
+		fmt.Printf("Started: %s\n", formatAttemptTime(a.StartedAt, attemptTimeLocation()))
 	}
 	if !a.FinishedAt.IsZero() {
-		fmt.Printf("Finished: %s\n", a.FinishedAt.Local().Format("2006-01-02 15:04"))
+		fmt.Printf("Finished: %s\n", formatAttemptTime(a.FinishedAt, attemptTimeLocation()))
 	}
 	if a.Usage != nil {
 		fmt.Printf("Usage: uncached %d, cache read %d, cache write %d, output %d, reasoning %d\n",
@@ -193,9 +214,9 @@ func runJobsActionContext(ctx context.Context, action string, args []string) int
 			return reportJobError(*asJSON, id, "", 2, errors.New("--timeout must be a positive duration (e.g. 10m)"))
 		}
 	}
-	client, code := mustServiceClient(ctx, os.Stderr)
-	if client == nil {
-		return code
+	client, err := serviceClient(ctx)
+	if err != nil {
+		return reportJobError(*asJSON, id, "", 1, serviceStartError(err))
 	}
 	switch action {
 	case "retry":
@@ -203,7 +224,14 @@ func runJobsActionContext(ctx context.Context, action string, args []string) int
 		if err != nil {
 			return reportJobError(*asJSON, id, "", exitCode(err), err)
 		}
-		key, attemptID, err := client.RequestReview(ctx, attempt.PR, state.ReviewParams{}, "cli")
+		if attempt.Outcome == "" {
+			return reportJobError(*asJSON, id, "", exitCode(runner.ErrRefused), fmt.Errorf("%w: attempt %s is still running", runner.ErrRefused, id))
+		}
+		var params state.ReviewParams
+		if attempt.Params != nil {
+			params = *attempt.Params
+		}
+		key, attemptID, err := client.RequestReview(ctx, attempt.PR, params, "cli")
 		if err != nil {
 			return reportJobError(*asJSON, id, "", exitCode(err), err)
 		}
@@ -229,7 +257,7 @@ func runJobsActionContext(ctx context.Context, action string, args []string) int
 	case err != nil:
 		return reportJobError(*asJSON, id, "", exitCode(err), err)
 	}
-	code, _ = attemptTerminalExit(attempt.Outcome)
+	code, _ := attemptTerminalExit(attempt.Outcome)
 	nextStep := ""
 	if attempt.Outcome == state.OutcomeSucceeded && attempt.DraftID != "" {
 		nextStep = "margo drafts "

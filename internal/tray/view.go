@@ -13,6 +13,7 @@ import (
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/runner"
+	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -326,11 +327,18 @@ func (m *Model) serviceBuildLabel(status api.Status) string {
 	if build == "" || build == "unknown" {
 		build = m.Text("serviceUnknownVersion")
 	}
+	if status.APIVersion > 0 {
+		return fmt.Sprintf(m.Text("serviceBuildAPI"), build, status.APIVersion)
+	}
 	return fmt.Sprintf(m.Text("serviceBuild"), build)
 }
 
 func (m *Model) serviceVersionWarning(status api.Status) string {
 	switch status.Compatibility() {
+	case api.ServiceSchemaOlder:
+		return m.Text("serviceOlderSchema")
+	case api.ServiceSchemaNewer:
+		return m.Text("serviceNewerSchema")
 	case api.LegacyServiceBuild:
 		return fmt.Sprintf(m.Text("serviceLegacyBuild"), status.Version)
 	case api.ServiceBuildUnreported:
@@ -805,6 +813,10 @@ func (m *Model) sidebarJobsQueue(c *ui.Context, attempts []engine.AttemptView, p
 			reviewable[prKeyForParts(it.Repo, it.Number)] = true
 		}
 	}
+	prByKey := make(map[string]engine.PRView, len(prs))
+	for _, view := range prs {
+		prByKey[prKeyForParts(view.Key.FullName(), view.Key.Number)] = view
+	}
 
 	dohnaSegmented(c, &m.queueFilter, []string{
 		m.Text("qAllJobs"),
@@ -830,8 +842,10 @@ func (m *Model) sidebarJobsQueue(c *ui.Context, attempts []engine.AttemptView, p
 				}
 				attempt := *entry.attempt
 				repo, number := attemptPRParts(attempt)
-				canInspect := reviewable[prKeyForParts(repo, number)]
-				m.queueAttemptCard(c, attempt, canInspect)
+				prKey := prKeyForParts(repo, number)
+				canInspect := reviewable[prKey]
+				canRetry := canRetryAttempt(attempt, prByKey[prKey], resolved)
+				m.queueAttemptCard(c, attempt, canInspect, canRetry)
 			}
 			if shown == 0 {
 				m.sidebarEmpty(c, m.Text("qNoJobs"))
@@ -1035,6 +1049,16 @@ func (m *Model) detail(c *ui.Context, allGroups, filtered []RepoGroup) {
 
 			key := fmt.Sprintf("detail:%s#%d", item.Repo, item.Number)
 			ui.Column(c).Key(key).Gap(16).Transition(dohnaPanelTransition).Children(func() {
+				var fullLoaded bool
+				var fullErr error
+				if item.HasDraft {
+					var full store.Draft
+					full, fullLoaded, fullErr = m.fullDraftFor(item.Summary)
+					if fullLoaded {
+						item.Draft = full
+						item.HasFullDraft = true
+					}
+				}
 				m.heroPRCard(c, item)
 				m.attemptList(c, item)
 				recentID, recent := m.recentPublishFeedback(item.Repo, item.Number)
@@ -1057,13 +1081,10 @@ func (m *Model) detail(c *ui.Context, allGroups, filtered []RepoGroup) {
 					}
 				}
 				if item.HasDraft {
-					full, loaded, ferr := m.fullDraftFor(item.Summary)
 					switch {
-					case ferr != nil:
-						ui.Text(c, ferr.Error()).FontSize(12).TextColor(dohnaCoral)
-					case loaded:
-						item.Draft = full
-						item.HasFullDraft = true
+					case fullErr != nil:
+						ui.Text(c, fullErr.Error()).FontSize(12).TextColor(dohnaCoral)
+					case fullLoaded:
 						m.draftView(c, item)
 					default:
 						ui.Text(c, m.Text("notificationLoading")).FontSize(12).TextColor(pal.Dim)
@@ -1110,15 +1131,19 @@ func (m *Model) heroPRCard(c *ui.Context, item PRItem) {
 				if item.Author != "" {
 					dohnaSticker(c, "@"+item.Author, pal.InputBg, pal.Muted, 0)
 				}
-				if item.HasDraft && item.Draft.FullReason != "" {
+				fullReason := item.Summary.FullReason
+				if fullReason == "" {
+					fullReason = item.Draft.FullReason
+				}
+				if item.HasDraft && fullReason != "" {
 					dohnaSticker(c, m.Text("fullReview"), dohnaMagenta, dohnaPureWhite, -1)
-					ui.Text(c, item.Draft.FullReason).FontSize(12).Bold().TextColor(pal.Muted)
+					ui.Text(c, fullReason).FontSize(12).Bold().TextColor(pal.Muted)
 				}
 				ui.Spacer(c)
 				if item.HasDraft {
 					m.publishButton(c, item.Summary.ID)
 				}
-				if item.View.Running != nil || prQueuedOrRetrying(item.View) {
+				if prCanCancel(item.View) {
 					if dohnaButtonSmall(c, m.Text("cancel"), variantDanger).Clicked() {
 						m.Run(func(ctx context.Context) error { return m.Cancel(ctx, item.Repo, item.Number) })
 					}
@@ -1165,42 +1190,43 @@ func (m *Model) attemptList(c *ui.Context, item PRItem) {
 	ui.Column(c).FillWidth().Gap(8).Children(func() {
 		for _, attempt := range item.Attempts {
 			attempt := attempt
-			m.attemptRow(c, attempt, true)
+			m.attemptRow(c, attempt, true, canRetryAttempt(attempt, item.View, nil))
 		}
 	})
 }
 
 func attemptStatusText(m *Model, attempt engine.AttemptView) string {
-	switch {
-	case attemptRunning(attempt):
+	switch attempt.Outcome {
+	case "":
 		return m.Text("running")
-	case attemptDone(attempt):
+	case state.OutcomeSucceeded:
 		return m.Text("qDone")
-	case attemptError(attempt):
+	case state.OutcomeFailed:
 		return m.Text("error")
-	case attemptCanceled(attempt):
-		return strings.ToUpper(attempt.Outcome)
+	case state.OutcomeTimedOut:
+		return m.Text("outcomeTimedOut")
+	case state.OutcomeSuperseded:
+		return m.Text("outcomeSuperseded")
+	case state.OutcomeStopped:
+		return m.Text("outcomeStopped")
+	case state.OutcomeInterrupted:
+		return m.Text("outcomeInterrupted")
 	default:
-		return strings.ToUpper(attempt.Outcome)
+		return attempt.Outcome
 	}
 }
 
-func queueAttemptDetail(m *Model, attempt engine.AttemptView, now time.Time) string {
+func queueAttemptDetail(m *Model, attempt engine.AttemptView, now time.Time, includeStage, includeElapsed bool) string {
 	var parts []string
 	if attemptRunning(attempt) {
-		if attempt.Stage != "" {
+		if includeStage && attempt.Stage != "" {
 			parts = append(parts, attempt.Stage)
 		}
-		if !attempt.StartedAt.IsZero() && !now.Before(attempt.StartedAt) {
+		if includeElapsed && !attempt.StartedAt.IsZero() && !now.Before(attempt.StartedAt) {
 			parts = append(parts, formatDurationSec(now.Sub(attempt.StartedAt).Seconds()))
 		}
-	} else {
-		if attempt.Outcome != "" {
-			parts = append(parts, attempt.Outcome)
-		}
-		if attempt.Error != "" {
-			parts = append(parts, firstLine(attempt.Error))
-		}
+	} else if includeElapsed && !attempt.StartedAt.IsZero() && attempt.FinishedAt.After(attempt.StartedAt) {
+		parts = append(parts, formatDurationSec(attempt.FinishedAt.Sub(attempt.StartedAt).Seconds()))
 	}
 	if attempt.Retry > 0 {
 		parts = append(parts, fmt.Sprintf(m.Text("qRetryCount"), attempt.Retry))
@@ -1225,9 +1251,9 @@ func attemptColors(pal dohnaPalette, attempt engine.AttemptView) (accent, status
 	return accent, statusBg, statusFg
 }
 
-func (m *Model) attemptRow(c *ui.Context, attempt engine.AttemptView, canManage bool) {
+func (m *Model) attemptRow(c *ui.Context, attempt engine.AttemptView, canCancel, canRetry bool) {
 	pal := dohnaPal(c)
-	detail := queueAttemptDetail(m, attempt, time.Now())
+	detail := queueAttemptDetail(m, attempt, time.Now(), false, true)
 	accent, statusBg, statusFg := attemptColors(pal, attempt)
 	repo, number := attemptPRParts(attempt)
 
@@ -1258,12 +1284,12 @@ func (m *Model) attemptRow(c *ui.Context, attempt engine.AttemptView, canManage 
 					ui.Text(c, attempt.StartedAt.Local().Format("15:04:05")).FontSize(11).TextColor(pal.Dim).NoWrap()
 				}
 				ui.Spacer(c)
-				if canManage && repo != "" {
-					if attemptRunning(attempt) {
+				if repo != "" {
+					if canCancel && attemptRunning(attempt) {
 						if dohnaButtonSmall(c, m.Text("cancel"), variantDanger).Clicked() {
 							m.Run(func(ctx context.Context) error { return m.Cancel(ctx, repo, number) })
 						}
-					} else if attemptError(attempt) {
+					} else if canRetry {
 						if dohnaButtonSmall(c, m.Text("retry"), variantPrimary).Clicked() {
 							m.Run(func(ctx context.Context) error { return m.Retry(ctx, repo, number) })
 						}

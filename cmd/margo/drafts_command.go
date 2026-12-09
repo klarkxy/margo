@@ -191,6 +191,7 @@ func runDraftsPreview(args []string, stdout, stderr io.Writer) int {
 	var unknown []string
 	fs.Visit(func(f *flag.Flag) {
 		if f.Name == "drop" {
+			drop = []string{}
 			var dropSet map[string]bool
 			dropSet, unknown = runner.ValidateDropIDs(draft, runner.ParseDropIDs(*dropFlag))
 			for id := range dropSet {

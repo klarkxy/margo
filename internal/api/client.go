@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -39,12 +41,14 @@ func (e *Error) ConfigPath() string { return e.configPath }
 func (e *Error) Config() *ConfigSnapshot { return e.config }
 
 type Status struct {
-	Version   string        `json:"version"`
-	Paused    bool          `json:"paused"`
-	Language  string        `json:"language"`
-	Readiness string        `json:"readiness"`
-	Health    *DaemonHealth `json:"health,omitempty"`
-	Watch     struct {
+	Version       string        `json:"version"`
+	APIVersion    int           `json:"api_version,omitempty"`
+	FormatVersion int           `json:"format_version,omitempty"`
+	Paused        bool          `json:"paused"`
+	Language      string        `json:"language"`
+	Readiness     string        `json:"readiness"`
+	Health        *DaemonHealth `json:"health,omitempty"`
+	Watch         struct {
 		Hour      int `json:"hour"`
 		HourLimit int `json:"hour_limit"`
 		Day       int `json:"day"`
@@ -81,6 +85,8 @@ type PollSummary struct {
 	RateLimited      bool       `json:"rate_limited"`
 	RateLimitResetAt *time.Time `json:"rate_limit_reset_at,omitempty"`
 }
+
+const maxClientETags = 256
 
 type clientCachedEntry struct {
 	etag string
@@ -217,6 +223,8 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any) err
 		c.cacheMu.Lock()
 		if c.etags == nil {
 			c.etags = map[string]clientCachedEntry{}
+		} else if _, exists := c.etags[path]; !exists && len(c.etags) >= maxClientETags {
+			clear(c.etags)
 		}
 		c.etags[path] = clientCachedEntry{etag: etag, data: data}
 		c.cacheMu.Unlock()
@@ -248,7 +256,7 @@ func (c *Client) PR(ctx context.Context, key state.PRKey) (engine.PRView, error)
 	var out struct {
 		Pull engine.PRView `json:"pull"`
 	}
-	path := fmt.Sprintf("/api/pulls/%s/%s/%d", key.Owner, key.Repo, key.Number)
+	path := fmt.Sprintf("/api/pulls/%s/%s/%d", url.PathEscape(key.Owner), url.PathEscape(key.Repo), key.Number)
 	return out.Pull, c.do(ctx, "GET", path, nil, &out)
 }
 
@@ -281,12 +289,16 @@ func (c *Client) CancelReview(ctx context.Context, pr string) error {
 // Attempts fetches one page of attempts newest first (ETag-cached); limit 0
 // uses the server default page size, before is the attempt ID cursor.
 func (c *Client) Attempts(ctx context.Context, limit int, before string) ([]engine.AttemptView, error) {
-	path := "/api/attempts?"
+	q := url.Values{}
 	if limit > 0 {
-		path += fmt.Sprintf("limit=%d&", limit)
+		q.Set("limit", strconv.Itoa(limit))
 	}
 	if before != "" {
-		path += "before=" + before
+		q.Set("before", before)
+	}
+	path := "/api/attempts"
+	if encoded := q.Encode(); encoded != "" {
+		path += "?" + encoded
 	}
 	var out struct {
 		Attempts []engine.AttemptView `json:"attempts"`
@@ -302,7 +314,7 @@ func (c *Client) Attempt(ctx context.Context, id string) (engine.AttemptView, er
 	var out struct {
 		Attempt engine.AttemptView `json:"attempt"`
 	}
-	return out.Attempt, c.do(ctx, "GET", "/api/attempts/"+id, nil, &out)
+	return out.Attempt, c.do(ctx, "GET", "/api/attempts/"+url.PathEscape(id), nil, &out)
 }
 
 func (c *Client) Drafts(ctx context.Context) ([]store.DraftSummary, error) {
@@ -310,12 +322,16 @@ func (c *Client) Drafts(ctx context.Context) ([]store.DraftSummary, error) {
 }
 
 func (c *Client) DraftsPaged(ctx context.Context, limit int, before string) ([]store.DraftSummary, error) {
-	path := "/api/drafts?"
+	q := url.Values{}
 	if limit > 0 {
-		path += fmt.Sprintf("limit=%d&", limit)
+		q.Set("limit", strconv.Itoa(limit))
 	}
 	if before != "" {
-		path += "before=" + before
+		q.Set("before", before)
+	}
+	path := "/api/drafts"
+	if encoded := q.Encode(); encoded != "" {
+		path += "?" + encoded
 	}
 	var out struct {
 		Drafts []store.DraftSummary `json:"drafts"`
@@ -335,9 +351,11 @@ func (c *Client) DraftPreview(ctx context.Context, id string, drop []string) (st
 }
 
 func (c *Client) draftPreview(ctx context.Context, id string, drop []string) (store.Draft, string, error) {
-	path := "/api/drafts/" + id
-	if len(drop) > 0 {
-		path += "?drop=" + joinDrop(drop)
+	path := "/api/drafts/" + url.PathEscape(id)
+	if drop != nil {
+		q := url.Values{}
+		q.Set("drop", strings.Join(drop, ","))
+		path += "?" + q.Encode()
 	}
 	var out struct {
 		Draft   draftResponse `json:"draft"`
@@ -347,17 +365,6 @@ func (c *Client) draftPreview(ctx context.Context, id string, drop []string) (st
 		return store.Draft{}, "", err
 	}
 	return out.Draft.toDraft(), out.Preview, nil
-}
-
-func joinDrop(drop []string) string {
-	out := ""
-	for i, d := range drop {
-		if i > 0 {
-			out += ","
-		}
-		out += d
-	}
-	return out
 }
 
 type DraftReview struct {
@@ -370,9 +377,11 @@ type DraftReview struct {
 }
 
 func (c *Client) DraftReview(ctx context.Context, id string, drop []string) (DraftReview, error) {
-	path := "/api/drafts/" + id + "/review"
-	if len(drop) > 0 {
-		path += "?drop=" + joinDrop(drop)
+	path := "/api/drafts/" + url.PathEscape(id) + "/review"
+	if drop != nil {
+		q := url.Values{}
+		q.Set("drop", strings.Join(drop, ","))
+		path += "?" + q.Encode()
 	}
 	var out DraftReview
 	err := c.do(ctx, "GET", path, nil, &out)
@@ -380,11 +389,11 @@ func (c *Client) DraftReview(ctx context.Context, id string, drop []string) (Dra
 }
 
 func (c *Client) PostDraft(ctx context.Context, id string, drop []string) (runner.PostResult, error) {
-	return c.publishDraft(ctx, "/api/drafts/"+id+"/post", map[string]any{"drop": drop, "confirm": true})
+	return c.publishDraft(ctx, "/api/drafts/"+url.PathEscape(id)+"/post", map[string]any{"drop": drop, "confirm": true})
 }
 
 func (c *Client) ReconcileDraft(ctx context.Context, id, intentID string) (runner.PostResult, error) {
-	return c.publishDraft(ctx, "/api/drafts/"+id+"/reconcile", map[string]any{"intent_id": intentID})
+	return c.publishDraft(ctx, "/api/drafts/"+url.PathEscape(id)+"/reconcile", map[string]any{"intent_id": intentID})
 }
 
 func (c *Client) publishDraft(ctx context.Context, path string, body any) (runner.PostResult, error) {
@@ -399,7 +408,7 @@ func (c *Client) publishDraft(ctx context.Context, path string, body any) (runne
 }
 
 func (c *Client) DiscardDraft(ctx context.Context, id string) error {
-	return c.do(ctx, "POST", "/api/drafts/"+id+"/discard", map[string]bool{}, nil)
+	return c.do(ctx, "POST", "/api/drafts/"+url.PathEscape(id)+"/discard", map[string]bool{}, nil)
 }
 
 // Perf returns the local resource snapshot of the service process.

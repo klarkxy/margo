@@ -203,6 +203,7 @@ func TestExitCodeMapping(t *testing.T) {
 	}{
 		{&api.Error{Status: 400}, 2},
 		{&api.Error{Status: 409}, 3},
+		{&api.Error{Status: 422}, 3},
 		{runner.ErrUsage, 2},
 		{runner.ErrRefused, 3},
 		{errors.New("other"), 1},

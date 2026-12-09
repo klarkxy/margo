@@ -15,19 +15,27 @@ import (
 
 // StartService launches `exe serve` detached, logging into the state dir.
 func StartService(exe string) error {
+	cmd, err := startServiceProcess(exe)
+	if err != nil {
+		return err
+	}
+	return cmd.Process.Release()
+}
+
+func startServiceProcess(exe string) (*exec.Cmd, error) {
 	if isTestBinary(exe) {
-		return fmt.Errorf("refusing to start the service from test binary %q", exe)
+		return nil, fmt.Errorf("refusing to start the service from test binary %q", exe)
 	}
-	state, err := store.StateDir()
+	dir, err := store.StateDir()
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if err := os.MkdirAll(state, 0o700); err != nil {
-		return err
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
 	}
-	logFile, err := os.OpenFile(filepath.Join(state, "serve.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	logFile, err := os.OpenFile(filepath.Join(dir, "serve.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer logFile.Close()
 	cmd := exec.Command(exe, "serve")
@@ -35,9 +43,9 @@ func StartService(exe string) error {
 	cmd.Stderr = logFile
 	configureServiceProcess(cmd)
 	if err := cmd.Start(); err != nil {
-		return err
+		return nil, err
 	}
-	return cmd.Process.Release()
+	return cmd, nil
 }
 
 // isTestBinary reports whether exe is a `go test` binary: it ignores the
@@ -55,9 +63,12 @@ func EnsureService(ctx context.Context, exe string, wait time.Duration) (*Client
 	if err == nil || !errors.Is(err, ErrNotRunning) {
 		return client, err
 	}
-	if err := StartService(exe); err != nil {
+	cmd, err := startServiceProcess(exe)
+	if err != nil {
 		return nil, err
 	}
+	exitCh := make(chan error, 1)
+	go func() { exitCh <- cmd.Wait() }()
 	deadline := time.Now().Add(wait)
 	for {
 		client, err := DiscoverContext(ctx)
@@ -67,13 +78,35 @@ func EnsureService(ctx context.Context, exe string, wait time.Duration) (*Client
 		if !errors.Is(err, ErrNotRunning) {
 			return nil, err
 		}
+		select {
+		case exitErr := <-exitCh:
+			if client, derr := DiscoverContext(ctx); derr == nil {
+				return client, nil
+			}
+			if exitErr != nil {
+				return nil, fmt.Errorf("margo serve exited before becoming ready: %w", exitErr)
+			}
+			return nil, errors.New("margo serve exited before becoming ready")
+		default:
+		}
 		if time.Now().After(deadline) {
 			return nil, ErrNotRunning
 		}
+		timer := time.NewTimer(150 * time.Millisecond)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return nil, ctx.Err()
-		case <-time.After(150 * time.Millisecond):
+		case exitErr := <-exitCh:
+			timer.Stop()
+			if client, derr := DiscoverContext(ctx); derr == nil {
+				return client, nil
+			}
+			if exitErr != nil {
+				return nil, fmt.Errorf("margo serve exited before becoming ready: %w", exitErr)
+			}
+			return nil, errors.New("margo serve exited before becoming ready")
+		case <-timer.C:
 		}
 	}
 }

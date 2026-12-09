@@ -20,6 +20,7 @@ import (
 	"github.com/klarkxy/margo/internal/engine/enginetest"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 	"github.com/klarkxy/margo/internal/watch"
@@ -88,7 +89,7 @@ func newAPIFixtureOpts(t *testing.T, engOpts enginetest.Options, info stubRepoIn
 		t.Fatal(err)
 	}
 	f.addr, f.token, f.state, f.cancel, f.stop = addr, infoJSON.Token, stateDir, cancel, stop
-	t.Cleanup(func() { cancel(); time.Sleep(20 * time.Millisecond) })
+	t.Cleanup(func() { stop(); cancel() })
 	return f
 }
 
@@ -254,8 +255,8 @@ func TestStatusV2Fields(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &st); err != nil {
 		t.Fatal(err)
 	}
-	if st.Version == "" || st.Language != "zh" || st.Readiness != "ready" {
-		t.Errorf("version/language/readiness: %+v", st)
+	if st.Version == "" || st.APIVersion != APIVersion || st.FormatVersion != state.FormatVersion || st.Language != "zh" || st.Readiness != "ready" {
+		t.Errorf("version/api/format/language/readiness: %+v", st)
 	}
 	if st.Attempts[state.OutcomeSucceeded] != 1 || st.Attempts[state.OutcomeFailed] != 1 {
 		t.Errorf("attempt counts: %v", st.Attempts)
@@ -972,4 +973,165 @@ func TestReconcileRefusesCanceledOrReplacedIntent(t *testing.T) {
 		t.Fatal(err)
 	}
 	refused()
+}
+
+func TestDraftPostingEmptyDropAndErrorStatuses(t *testing.T) {
+	f := newAPIFixture(t)
+	d := store.Draft{
+		Owner: "o", Repo: "r", Number: 7, HeadSHA: "h", RetryDrops: []string{"low"},
+		Findings: []finding.Finding{
+			{ID: "high", Kind: finding.KindBug, Path: "x.go", StartLine: 1, EndLine: 1, Title: "high", Inline: true},
+			{ID: "low", Kind: finding.KindBug, Path: "x.go", StartLine: 2, EndLine: 2, Title: "low", Inline: true},
+		},
+	}
+	if err := f.harness.Book.SaveDraft(&d); err != nil {
+		t.Fatal(err)
+	}
+	client, err := DiscoverIn(f.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	// nil drops keep saved RetryDrops; empty non-nil slice clears them.
+	_, defaultPreview, err := client.DraftPreview(ctx, d.ID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(defaultPreview, `<!-- margo {"id":"low",`) {
+		t.Fatalf("nil drop did not honor RetryDrops:\n%s", defaultPreview)
+	}
+	_, clearedPreview, err := client.DraftPreview(ctx, d.ID, []string{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(clearedPreview, `<!-- margo {"id":"low",`) {
+		t.Fatalf("empty drop slice did not clear RetryDrops in DraftPreview:\n%s", clearedPreview)
+	}
+	clearedReview, err := client.DraftReview(ctx, d.ID, []string{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(clearedReview.Comments) != 2 {
+		t.Fatalf("empty drop slice did not clear RetryDrops in DraftReview: %+v", clearedReview.Comments)
+	}
+
+	// Claimed draft reports Posting=true over HTTP.
+	_, leaseToken, err := f.harness.Book.ClaimDraft(d.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.harness.Book.ReleaseDraft(d.ID, leaseToken) })
+	loaded, _, err := client.Draft(ctx, d.ID)
+	if err != nil || !loaded.Posting {
+		t.Fatalf("claimed draft over HTTP: posting=%v err=%v", loaded.Posting, err)
+	}
+
+	// Limit=0 is rejected with 400 on /api/attempts and /api/drafts.
+	for _, path := range []string{"/api/attempts?limit=0", "/api/drafts?limit=0"} {
+		if w := f.request(t, "GET", path, "Bearer "+f.token, f.addr, ""); w.Code != http.StatusBadRequest {
+			t.Fatalf("%s status=%d, want 400", path, w.Code)
+		}
+	}
+
+	// Error status mappings.
+	for _, tc := range []struct {
+		err  error
+		want int
+	}{
+		{store.ErrInvalidDraftID, 400},
+		{store.ErrInvalidConfig, 400},
+		{runner.ErrRefused, 409},
+		{store.ErrDraftBusy, 409},
+		{store.ErrDraftNotOpen, 409},
+		{store.ErrDraftPosted, 409},
+		{store.ErrPublishPending, 409},
+		{store.ErrConfigConflict, 409},
+	} {
+		if got := errorStatus(tc.err); got != tc.want {
+			t.Errorf("errorStatus(%v) = %d, want %d", tc.err, got, tc.want)
+		}
+	}
+}
+
+func TestPullsRetainsRecentFailedUnwatchedPRAndTracksDraftVersionETag(t *testing.T) {
+	f := newAPIFixtureOpts(t, enginetest.Options{NoAutoStart: true}, stubRepoInfo{})
+	recent := time.Now().Add(-time.Hour)
+	old := time.Now().Add(-8 * 24 * time.Hour)
+	for _, seed := range []struct {
+		id, pr string
+		at     time.Time
+	}{
+		{"0000000000001aaa", "unwatched/repo#1", recent},
+		{"0000000000002aaa", "unwatched/repo#2", old},
+	} {
+		if err := f.harness.Store.AppendAttempt(state.AttemptEvent{
+			Ev: state.EvStarted, ID: seed.id, At: seed.at.Add(-time.Minute), PR: seed.pr, Head: "h", Trigger: "manual",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.harness.Store.AppendAttempt(state.AttemptEvent{
+			Ev: state.EvFinished, ID: seed.id, At: seed.at, Outcome: state.OutcomeFailed, Error: "boom",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.harness.Start()
+	f.harness.Barrier()
+
+	client, err := DiscoverIn(f.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prs, err := client.PRs(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(prs) != 1 || prs[0].Key.String() != "unwatched/repo#1" {
+		t.Fatalf("pulls = %+v, want only recent failed unwatched/repo#1", prs)
+	}
+
+	// Saving a draft updates Book.DraftsVersion and must invalidate /api/pulls ETag.
+	w1 := f.request(t, "GET", "/api/pulls", "Bearer "+f.token, f.addr, "")
+	etag1 := w1.Header().Get("ETag")
+	d := store.Draft{Owner: "unwatched", Repo: "repo", Number: 2, HeadSHA: "h"}
+	if err := f.harness.Book.SaveDraft(&d); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest("GET", "http://"+f.addr+"/api/pulls", nil)
+	req.Host = f.addr
+	req.Header.Set("Authorization", "Bearer "+f.token)
+	req.Header.Set("If-None-Match", etag1)
+	w2 := httptest.NewRecorder()
+	f.handler().ServeHTTP(w2, req)
+	if w2.Code != http.StatusOK || w2.Header().Get("ETag") == etag1 {
+		t.Fatalf("pulls ETag did not change after draft save: status=%d etag1=%q etag2=%q", w2.Code, etag1, w2.Header().Get("ETag"))
+	}
+}
+
+func TestClientETagCacheBoundedAndConfigNilSafe(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("ETag", `"`+r.URL.Path+`"`)
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	}))
+	defer server.Close()
+	c := NewClient(server.URL, "t")
+	for i := range maxClientETags + 20 {
+		var out map[string]bool
+		if err := c.do(context.Background(), http.MethodGet, fmt.Sprintf("/item/%d", i), nil, &out); err != nil {
+			t.Fatal(err)
+		}
+		if len(c.etags) > maxClientETags {
+			t.Fatalf("etags grew to %d, cap is %d", len(c.etags), maxClientETags)
+		}
+	}
+
+	store.IsolateUserDirsForTest(t)
+	harness := enginetest.New(t, enginetest.Options{})
+	h := NewServer(Backend{Engine: harness.Engine})
+	w := httptest.NewRecorder()
+	h.mux.ServeHTTP(w, httptest.NewRequest("GET", "/api/config/effective", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("nil Backend.Config effective status=%d body=%s", w.Code, w.Body)
+	}
 }

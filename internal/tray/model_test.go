@@ -47,6 +47,7 @@ type fakeClient struct {
 	effective         api.EffectiveConfig
 	effectiveErr      error
 	saveErr           error
+	saveCalls         int
 	statusErr         error
 	prsErr            error
 	attemptsErr       error
@@ -119,6 +120,17 @@ func (f *fakeClient) Attempts(_ context.Context, limit int, before string) ([]en
 	f.lastAttemptBefore = before
 	out := append([]engine.AttemptView(nil), f.attempts...)
 	return out, f.attemptsErr
+}
+func (f *fakeClient) Attempt(_ context.Context, id string) (engine.AttemptView, error) {
+	if f.attemptsErr != nil {
+		return engine.AttemptView{}, f.attemptsErr
+	}
+	for _, a := range f.attempts {
+		if a.ID == id {
+			return a, nil
+		}
+	}
+	return engine.AttemptView{}, &api.Error{Status: http.StatusNotFound, Message: "attempt not found"}
 }
 func (f *fakeClient) RequestReview(_ context.Context, pr string, params state.ReviewParams, via string) (state.PRKey, string, error) {
 	f.reviewRequests = append(f.reviewRequests, reviewRequest{pr: pr, params: params, via: via})
@@ -249,6 +261,7 @@ func (f *fakeClient) SaveConfig(_ context.Context, cfg store.Config, revision st
 	}
 	f.cfg = cfg
 	f.hasCfg = true
+	f.saveCalls++
 	return api.ConfigSnapshot{Config: cfg, Path: "/tmp/margo/config.json", Revision: "current"}, nil
 }
 func (f *fakeClient) Metrics(context.Context) (api.Metrics, error) {
@@ -688,7 +701,7 @@ func TestServiceStartupAndReachability(t *testing.T) {
 		t.Fatal("startup view exposes the raw probe error")
 	}
 	m.FinishServiceStart(errors.New("secret startup error detail"), true)
-	if label() != "serviceStartFailed" || !strings.Contains(m.Tooltip(), "state/serve.log") ||
+	if label() != "serviceStartFailed" || !strings.Contains(m.Tooltip(), "serve.log") || strings.Contains(m.Tooltip(), "state/serve.log") ||
 		strings.Contains(m.Tooltip(), "secret") || !hideStartupProbeErrors(label()) || m.tickerError(label(), f.statusErr) != m.Text("serviceStartHelp") {
 		t.Fatalf("startup failure: status=%q tooltip=%q", label(), m.Tooltip())
 	}
@@ -893,11 +906,7 @@ func TestRefreshAutoPostFailure(t *testing.T) {
 			view.Last = &finished
 			f.prs = []engine.PRView{view}
 			events, err := m.Refresh(ctx)
-			wantEvents := 1
-			if draftStatus == store.DraftOpen {
-				wantEvents = 2
-			}
-			if err != nil || len(events) != wantEvents {
+			if err != nil || len(events) != 1 {
 				t.Fatalf("events=%#v err=%v", events, err)
 			}
 			_, body, _ := NotificationText("en", events[0])
@@ -1752,7 +1761,7 @@ func TestStringsNotificationsAndIcon(t *testing.T) {
 		}
 	}
 	title, body, id := NotificationText("zh", EventDraftReady{Repo: "o/r", Number: 7, DraftID: "d", Findings: 2, AttemptID: "a1"})
-	if title != "Margo" || body != "Margo 对 o/r#7 有 2 条意见" || id != "attempt:a1" {
+	if title != "Margo" || body != "Margo 对 o/r#7 有 2 条意见" || id != "draft:d" {
 		t.Fatalf("zh %q %q %q", title, body, id)
 	}
 	_, body, _ = NotificationText("ja", EventDraftReady{Repo: "o/r", Number: 7, DraftID: "d", Findings: 2})
@@ -1772,7 +1781,7 @@ func TestStringsNotificationsAndIcon(t *testing.T) {
 		t.Fatalf("zero %q", body)
 	}
 	_, body, id = NotificationText("zh", EventDraftPosted{Repo: "o/r", Number: 7, DraftID: "d", Findings: 2, AttemptID: "a2"})
-	if body != "Margo 已在 o/r#7 发布了 2 条意见" || id != "attempt:a2" {
+	if body != "Margo 已在 o/r#7 发布了 2 条意见" || id != "posted:a2" {
 		t.Fatalf("posted zh %q %q", body, id)
 	}
 	_, body, _ = NotificationText("en", EventDraftPosted{Repo: "o/r", Number: 7, DraftID: "d", Findings: 1})
@@ -1784,8 +1793,14 @@ func TestStringsNotificationsAndIcon(t *testing.T) {
 		t.Fatalf("posted en zero %q", body)
 	}
 	_, body, id = NotificationText("en", EventReviewError{Repo: "o/r", Number: 7, AttemptID: "a4", Error: "first\nsecond"})
-	if body != "Margo could not review o/r#7: first" || id != "attempt:a4" {
+	if body != "Margo could not review o/r#7: first" || id != "error:a4" {
 		t.Fatalf("error %q %q", body, id)
+	}
+	_, _, readyID := NotificationText("en", EventDraftReady{Repo: "o/r", Number: 7, DraftID: "d1", AttemptID: "same"})
+	_, _, postedID := NotificationText("en", EventDraftPosted{Repo: "o/r", Number: 7, DraftID: "d1", AttemptID: "same"})
+	_, _, errID := NotificationText("en", EventReviewError{Repo: "o/r", Number: 7, AttemptID: "same", Error: "boom"})
+	if readyID == postedID || postedID == errID || readyID == errID {
+		t.Fatalf("notification IDs collided for same attempt: ready=%q posted=%q err=%q", readyID, postedID, errID)
 	}
 	for _, state := range []State{StateIdle, StateBusy, StatePending, StateError, StateOffline} {
 		img, err := png.Decode(bytes.NewReader(StatusIcon(state, false)))
@@ -2138,12 +2153,19 @@ func TestViewRenderStates(t *testing.T) {
 
 func TestServiceBuildLabelAndUpgradeWarning(t *testing.T) {
 	m := &Model{}
-	status := api.Status{Version: "0.1.0"}
-	if got := m.serviceBuildLabel(status); got != "0.1.0" {
-		t.Fatalf("service build label = %q", got)
+	legacy := api.Status{Version: "0.1.0"}
+	if got := m.serviceBuildLabel(legacy); got != "0.1.0" {
+		t.Fatalf("legacy service build label = %q", got)
 	}
-	if got := m.serviceVersionWarning(status); !strings.Contains(got, "重启服务") {
-		t.Fatalf("service warning = %q", got)
+	if got := m.serviceVersionWarning(legacy); !strings.Contains(got, "重启服务") {
+		t.Fatalf("legacy service warning = %q", got)
+	}
+	v2 := api.Status{Version: "v2.0.0", APIVersion: api.APIVersion, FormatVersion: state.FormatVersion}
+	if got := m.serviceBuildLabel(v2); got != "v2.0.0 · API v2" {
+		t.Fatalf("v2 service build label = %q", got)
+	}
+	if got := m.serviceVersionWarning(v2); got != "" {
+		t.Fatalf("v2 service warning = %q, want empty", got)
 	}
 }
 
@@ -2262,20 +2284,25 @@ func TestDaemonTooltipFitsCriticalLinesWithinWindowsLimit(t *testing.T) {
 
 func TestServiceVersionWarningDistinguishesLegacyAndUnreportedBuilds(t *testing.T) {
 	for _, tc := range []struct {
-		language string
-		version  string
-		want     string
+		name   string
+		status api.Status
+		want   string
 	}{
-		{"en", "0.1.0", "The running service build (0.1.0) predates this release. Restart the service with the updated binary."},
-		{"en", "", "The running service does not report its build. Restart the service with the updated binary."},
-		{"zh", "0.1.0", "运行中的服务构建版本（0.1.0）早于此发行版。请使用更新后的程序重启服务。"},
-		{"zh", "", "运行中的服务未报告构建版本。请使用更新后的程序重启服务。"},
+		{"en legacy v2", api.Status{Language: "en", Version: "0.1.0", APIVersion: api.APIVersion, FormatVersion: state.FormatVersion}, "The running service build (0.1.0) predates this release. Restart the service with the updated binary."},
+		{"en unreported v2", api.Status{Language: "en", Version: "", APIVersion: api.APIVersion, FormatVersion: state.FormatVersion}, "The running service does not report its build. Restart the service with the updated binary."},
+		{"en pre-v2 master", api.Status{Language: "en", Version: "git-0123456789ab"}, "The running service uses an older API or state format. Back up the state directory before restarting with the updated binary."},
+		{"en newer api", api.Status{Language: "en", Version: "v3.0.0", APIVersion: api.APIVersion + 1, FormatVersion: state.FormatVersion}, "The running service uses a newer API or state format than this tray supports. Update the tray and restart the service with a matching build."},
+		{"zh legacy v2", api.Status{Language: "zh", Version: "0.1.0", APIVersion: api.APIVersion, FormatVersion: state.FormatVersion}, "运行中的服务构建版本（0.1.0）早于此发行版。请使用更新后的程序重启服务。"},
+		{"zh unreported v2", api.Status{Language: "zh", Version: "", APIVersion: api.APIVersion, FormatVersion: state.FormatVersion}, "运行中的服务未报告构建版本。请使用更新后的程序重启服务。"},
+		{"zh pre-v2 master", api.Status{Language: "zh", Version: "git-0123456789ab"}, "运行中的服务使用的是旧版 API 或状态格式。请先备份状态目录，再用更新后的程序重启服务。"},
+		{"zh newer api", api.Status{Language: "zh", Version: "v3.0.0", APIVersion: api.APIVersion + 1, FormatVersion: state.FormatVersion}, "运行中的服务使用了比当前托盘更新的 API 或状态格式。请更新托盘，并使用匹配的版本重启服务。"},
 	} {
-		status := api.Status{Language: tc.language, Version: tc.version}
-		m := &Model{status: status}
-		if got := m.serviceVersionWarning(status); got != tc.want {
-			t.Errorf("service warning for %s build %q = %q, want %q", tc.language, tc.version, got, tc.want)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			m := &Model{status: tc.status}
+			if got := m.serviceVersionWarning(tc.status); got != tc.want {
+				t.Errorf("service warning = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -3252,5 +3279,455 @@ func TestChoiceValuesEqualNormalizesDurations(t *testing.T) {
 	}
 	if !choiceValuesEqual(" 5 ", "5") {
 		t.Fatal("trimmed strings should match")
+	}
+}
+
+func TestChoiceTileAndQuotaPillNoOpOnActiveOption(t *testing.T) {
+	val := ""
+	changes := 0
+	view := ui.NewTester(func(c *ui.Context) {
+		if dohnaChoiceTile(c, "Concurrency", &val, "2", "Inherited from concurrency", [][2]string{
+			{"1", "1"},
+			{"2", "2"},
+			{"4", "4"},
+		}) {
+			changes++
+		}
+	}, 420, 140)
+	if !view.HasText("Inherited from concurrency") {
+		t.Fatal("expected fallback source subtitle when value is unset")
+	}
+	if err := view.Click("2"); err != nil {
+		t.Fatalf("click active fallback pill: %v", err)
+	}
+	if changes != 0 || val != "" {
+		t.Fatalf("clicking active fallback mutated state: changes=%d val=%q", changes, val)
+	}
+	if !view.HasText("Inherited from concurrency") {
+		t.Fatal("source subtitle should remain while value is unset")
+	}
+	if err := view.Click("4"); err != nil {
+		t.Fatalf("click new pill: %v", err)
+	}
+	if changes != 1 || val != "4" {
+		t.Fatalf("clicking different pill = (changes=%d, val=%q), want (1, \"4\")", changes, val)
+	}
+	view.Frame()
+	if view.HasText("Inherited from concurrency") {
+		t.Fatal("source subtitle should disappear once explicit value is set")
+	}
+
+	durVal := "2m0s"
+	durChanges := 0
+	durView := ui.NewTester(func(c *ui.Context) {
+		if dohnaChoiceTile(c, "Interval", &durVal, "5m", "", [][2]string{
+			{"2m", "2m"},
+			{"5m", "5m"},
+		}) {
+			durChanges++
+		}
+	}, 420, 140)
+	if err := durView.Click("2m"); err != nil {
+		t.Fatalf("click equivalent duration pill: %v", err)
+	}
+	if durChanges != 0 || durVal != "2m0s" {
+		t.Fatalf("clicking equivalent duration mutated state: changes=%d val=%q", durChanges, durVal)
+	}
+	if err := durView.Click("5m"); err != nil {
+		t.Fatalf("click different duration pill: %v", err)
+	}
+	if durChanges != 1 || durVal != "5m" {
+		t.Fatalf("clicking different duration = (changes=%d, val=%q), want (1, \"5m\")", durChanges, durVal)
+	}
+
+	cfg := store.DefaultConfig()
+	cfg.Watch.JobTimeout = "45m0s"
+	cfg.Watch.Limits.PerHour = 0
+	status := api.Status{Language: "zh", APIVersion: api.APIVersion, FormatVersion: state.FormatVersion}
+	status.Watch.Hour, status.Watch.HourLimit = 1, 3
+	status.Watch.Day, status.Watch.DayLimit = 2, 20
+	f := &fakeClient{
+		status: status,
+		cfg:    cfg,
+		hasCfg: true,
+		effective: api.EffectiveConfig{Settings: []store.EffectiveSetting{
+			{Key: "watch.interval", Value: "2m", Source: "default"},
+			{Key: "watch.job_timeout", Value: "45m0s", Source: "config"},
+			{Key: "watch.limits.per_hour", Value: "3", Source: "default"},
+		}},
+	}
+	m := NewModel(f)
+	m.SetActivePage(PageConfig)
+	m.SetConfigSubPage(ConfigSubPolling)
+	m.SetWindowVisible(true)
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	redraw := make(chan struct{}, 8)
+	m.Redraw = func() {
+		select {
+		case redraw <- struct{}{}:
+		default:
+		}
+	}
+
+	pollView := ui.NewTester(m.View, 1180, 900)
+	for _, activeLbl := range []string{"2m", "45m", "3"} {
+		if err := pollView.Click(activeLbl); err != nil {
+			t.Fatalf("click active %q: %v", activeLbl, err)
+		}
+	}
+	if m.cfgForm.WatchInterval != "" || m.cfgForm.WatchTimeout != "45m0s" || m.cfgForm.LimitPerHour != "" {
+		t.Fatalf("clicking active options mutated form: interval=%q timeout=%q hour=%q", m.cfgForm.WatchInterval, m.cfgForm.WatchTimeout, m.cfgForm.LimitPerHour)
+	}
+	if m.cfgDirty || f.saveCalls != 0 {
+		t.Fatalf("clicking active options triggered save: dirty=%v saveCalls=%d", m.cfgDirty, f.saveCalls)
+	}
+
+	if err := pollView.Click("10"); err != nil {
+		t.Fatalf("click new hourly quota: %v", err)
+	}
+	select {
+	case <-redraw:
+	case <-time.After(time.Second):
+		t.Fatal("save after selecting hourly quota did not finish")
+	}
+	if m.cfgForm.LimitPerHour != "10" || f.saveCalls != 1 || f.cfg.Watch.Limits.PerHour != 10 {
+		t.Fatalf("after quota click: form=%q saveCalls=%d saved=%d", m.cfgForm.LimitPerHour, f.saveCalls, f.cfg.Watch.Limits.PerHour)
+	}
+
+	offlineCfg := store.DefaultConfig()
+	offlineCfg.Watch.Debounce = ""
+	fOffline := &fakeClient{
+		status:       api.Status{Language: "en", APIVersion: api.APIVersion, FormatVersion: state.FormatVersion},
+		cfg:          offlineCfg,
+		hasCfg:       true,
+		effectiveErr: errors.New("effective config unavailable"),
+	}
+	mOffline := NewModel(fOffline)
+	mOffline.SetActivePage(PageConfig)
+	mOffline.SetConfigSubPage(ConfigSubPolling)
+	mOffline.SetWindowVisible(true)
+	if _, err := mOffline.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	offlineRedraw := make(chan struct{}, 4)
+	mOffline.Redraw = func() {
+		select {
+		case offlineRedraw <- struct{}{}:
+		default:
+		}
+	}
+	offlinePollView := ui.NewTester(mOffline.View, 1180, 900)
+	if err := offlinePollView.Click("3m"); err != nil {
+		t.Fatalf("click watch.debounce 3m: %v", err)
+	}
+	select {
+	case <-offlineRedraw:
+	case <-time.After(time.Second):
+		t.Fatal("save after selecting 3m debounce did not finish")
+	}
+	if mOffline.cfgForm.WatchDebounce != "3m" || fOffline.saveCalls != 1 || fOffline.cfg.Watch.Debounce != "3m" {
+		t.Fatalf("watch.debounce offline fallback should be 5m so 3m triggers save: form=%q saveCalls=%d saved=%q", mOffline.cfgForm.WatchDebounce, fOffline.saveCalls, fOffline.cfg.Watch.Debounce)
+	}
+}
+
+func TestSettingsPageHidesGitHubUserUntilReadyAndShowsOfflineService(t *testing.T) {
+	hasTextContaining := func(view *ui.Tester, substr string) bool {
+		for _, txt := range view.Texts() {
+			if strings.Contains(txt, substr) {
+				return true
+			}
+		}
+		return false
+	}
+
+	mLoading := NewModel(&fakeClient{status: api.Status{Language: "en", APIVersion: api.APIVersion, FormatVersion: state.FormatVersion}})
+	mLoading.SetActivePage(PageConfig)
+	loadingView := ui.NewTester(mLoading.View, 1180, 760)
+	if !loadingView.HasText(mLoading.Text("cfgLoading")) {
+		t.Fatal("expected loading state on unrefreshed settings page")
+	}
+	if hasTextContaining(loadingView, "Active GitHub account") || loadingView.HasText(mLoading.Text("cfgGitHubDefault")) {
+		t.Fatalf("unready loading settings page rendered GitHub account: %v", loadingView.Texts())
+	}
+
+	f := &configReadClient{
+		fakeClient: fakeClient{status: api.Status{Language: "en", Version: "0.2.0", APIVersion: api.APIVersion, FormatVersion: state.FormatVersion}},
+		snapshot: api.ConfigSnapshot{
+			Config:           store.DefaultConfig(),
+			Path:             "/tmp/margo/config.json",
+			Revision:         "current",
+			ActiveGitHubUser: "octocat",
+			RestartRequired:  true,
+		},
+		err: api.ErrNotRunning,
+	}
+	m := NewModel(f)
+	m.SetActivePage(PageConfig)
+	m.SetConfigSubPage(ConfigSubUI)
+	_, _ = m.Refresh(context.Background())
+	errView := ui.NewTester(m.View, 1180, 760)
+	if hasTextContaining(errView, "Active GitHub account") || errView.HasText(m.Text("cfgGitHubDefault")) || errView.HasText(m.Text("cfgRestartNeeded")) {
+		t.Fatalf("unready error settings page rendered GitHub header: %v", errView.Texts())
+	}
+
+	f.err = nil
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	onlineView := ui.NewTester(m.View, 1180, 760)
+	if !onlineView.HasText(fmt.Sprintf(m.Text("cfgGitHubActive"), "octocat")) || !onlineView.HasText(m.Text("cfgRestartNeeded")) {
+		t.Fatalf("ready settings page missing GitHub header: %v", onlineView.Texts())
+	}
+	if !onlineView.HasText("0.2.0 · API v2") {
+		t.Fatalf("online ConfigSubUI missing service version: %v", onlineView.Texts())
+	}
+
+	f.statusErr = api.ErrNotRunning
+	_, _ = m.Refresh(context.Background())
+	offlineView := ui.NewTester(m.View, 1180, 760)
+	if !offlineView.HasText(m.Text("serviceOffline")) {
+		t.Fatalf("offline ConfigSubUI missing offline label %q: %v", m.Text("serviceOffline"), offlineView.Texts())
+	}
+	if offlineView.HasText("0.2.0 · API v2") {
+		t.Fatalf("offline ConfigSubUI should not show version label: %v", offlineView.Texts())
+	}
+}
+
+func TestTickerBarWrapsHealthLabelsWithoutCrushingError(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.Local)
+	reset := now.Add(time.Hour)
+	status := api.Status{
+		Language:      "en",
+		APIVersion:    api.APIVersion,
+		FormatVersion: state.FormatVersion,
+		Health: &api.DaemonHealth{
+			Readiness:            api.DaemonReady,
+			DiscoveryPaused:      true,
+			LastSuccessfulPollAt: &now,
+			PollSummary: &api.PollSummary{
+				FailedOwners:     1,
+				FailedRepos:      2,
+				SkippedRepos:     3,
+				RateLimited:      true,
+				RateLimitResetAt: &reset,
+			},
+		},
+	}
+	m := NewModel(&fakeClient{status: status})
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	const errMsg = "refresh failed: upstream gateway timeout"
+	running := []engine.AttemptView{testRunningAttempt("a1", "o/r", 7)}
+
+	view := ui.NewTester(func(c *ui.Context) {
+		m.tickerBar(c, status, running, nil, nil, true, "", errors.New(errMsg))
+	}, 640, 180)
+	for _, want := range m.discoveryHealthLabels(status.Health) {
+		if !view.HasText(want) {
+			t.Fatalf("ticker missing health label %q", want)
+		}
+	}
+	rect, ok := view.Find(errMsg)
+	if !ok {
+		t.Fatalf("ticker error %q not found in wrapped ticker bar", errMsg)
+	}
+	if rect.W < 120 || rect.X+rect.W > 640 {
+		t.Fatalf("ticker error squeezed or clipped on narrow window: rect=%+v", rect)
+	}
+
+	longErr := "refresh failed: upstream gateway timeout while fetching pull request metadata from GitHub API endpoint"
+	m.SetWindowVisible(true)
+	narrowView := ui.NewTester(func(c *ui.Context) {
+		m.tickerBar(c, status, running, nil, nil, true, "", errors.New(longErr))
+	}, 480, 220)
+	longRect, ok := narrowView.Find(longErr)
+	if !ok {
+		t.Fatalf("long ticker error not found on 480px window")
+	}
+	if longRect.W < 120 || longRect.X+longRect.W > 480 {
+		t.Fatalf("long ticker error squeezed or overflowed 480px window: rect=%+v", longRect)
+	}
+}
+
+func TestPublishFailureDoesNotEmitDraftReadyAndSkippedAutoPostNotifies(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Publish failure emits only EventReviewError (Publish=true), never also EventDraftReady.
+	f1 := &fakeClient{status: api.Status{Language: "en"}}
+	m1 := NewModel(f1)
+	if _, err := m1.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	failedPub := testAttempt("a1", "o/r", 7, state.OutcomeSucceeded)
+	failedPub.DraftID = "d1"
+	failedPub.Publish = &state.Publication{Status: "failed", Error: "GitHub 500"}
+	f1.attempts = []engine.AttemptView{failedPub}
+	f1.drafts = []store.Draft{draft("d1")}
+	events, err := m1.Refresh(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 1 {
+		t.Fatalf("publish failure emitted %d events (%#v), want only 1 EventReviewError", len(events), events)
+	}
+	if ev, ok := events[0].(EventReviewError); !ok || !ev.Publish || ev.AttemptID != "a1" {
+		t.Fatalf("got event %#v, want EventReviewError{Publish:true, AttemptID:a1}", events[0])
+	}
+
+	// 2. Attempt finishing while auto-post is publishing still emits EventDraftReady once skipped.
+	f2 := &fakeClient{status: api.Status{Language: "en"}}
+	m2 := NewModel(f2)
+	if _, err := m2.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	a2 := testAttempt("a2", "o/r", 7, state.OutcomeSucceeded)
+	a2.DraftID = "d2"
+	d2 := draft("d2")
+	d2.Posting = true
+	f2.attempts = []engine.AttemptView{a2}
+	f2.drafts = []store.Draft{d2}
+	events, err = m2.Refresh(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 0 {
+		t.Fatalf("publishing draft emitted premature events: %#v", events)
+	}
+	// Auto-post finishes as skipped and releases Posting.
+	a2.Publish = &state.Publication{Status: "skipped"}
+	d2.Posting = false
+	f2.attempts = []engine.AttemptView{a2}
+	f2.drafts = []store.Draft{d2}
+	events, err = m2.Refresh(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 1 {
+		t.Fatalf("skipped auto-post emitted %d events (%#v), want EventDraftReady", len(events), events)
+	}
+	if ev, ok := events[0].(EventDraftReady); !ok || ev.DraftID != "d2" || ev.AttemptID != "a2" {
+		t.Fatalf("got event %#v, want EventDraftReady{DraftID:d2, AttemptID:a2}", events[0])
+	}
+}
+
+func TestGroupsUnwatchedFailedPRDraftOnlyAttemptsAndPublishFailedRetention(t *testing.T) {
+	ctx := context.Background()
+
+	// Unwatched PR with recent failed manual review stays visible with BadgeError.
+	failedManual := testAttempt("m1", "unwatched/repo", 9, state.OutcomeFailed)
+	failedManual.Trigger = policy.TriggerManual
+	unwatched := engine.PRView{
+		Key:     state.NewPRKey("unwatched", "repo", 9),
+		Tracked: false,
+		State:   "",
+		Last:    &failedManual,
+	}
+	// Running PR with RetryBackoff reason is NOT retrying.
+	runningAttempt := testRunningAttempt("r1", "o/r", 10)
+	runningView := testPRView("o/r", 10)
+	runningView.Running = &runningAttempt
+	runningView.Reason = policy.ReasonRetryBackoff
+	if prRetrying(runningView) {
+		t.Fatal("prRetrying should be false while view.Running != nil")
+	}
+	// Zero FinishedAt is never a relevantError.
+	zeroFin := testAttempt("z1", "o/r", 11, state.OutcomeFailed)
+	zeroFin.FinishedAt = time.Time{}
+	zeroView := testPRView("o/r", 11)
+	zeroView.Last = &zeroFin
+	if relevantError(zeroView, nil) {
+		t.Fatal("relevantError should be false when FinishedAt is zero")
+	}
+
+	// Draft-only PR (not in prs) receives its attempts AND preserves unresolved publishFailed beyond history cap.
+	draftOnly := draft("draft-only")
+	draftOnly.Owner, draftOnly.Repo, draftOnly.Number = "draftonly", "repo", 5
+	pubFail := testAttempt("pf", "draftonly/repo", 5, state.OutcomeSucceeded)
+	pubFail.DraftID = draftOnly.ID
+	pubFail.Publish = &state.Publication{Status: "failed", Error: "500"}
+	attempts := []engine.AttemptView{
+		failedManual,
+		testAttempt("h1", "draftonly/repo", 5, state.OutcomeSucceeded),
+		testAttempt("h2", "draftonly/repo", 5, state.OutcomeSucceeded),
+		testAttempt("h3", "draftonly/repo", 5, state.OutcomeSucceeded),
+		testAttempt("h4", "draftonly/repo", 5, state.OutcomeSucceeded),
+		pubFail,
+	}
+	f := &fakeClient{
+		status:   api.Status{Language: "en"},
+		prs:      []engine.PRView{unwatched},
+		drafts:   []store.Draft{draftOnly},
+		attempts: attempts,
+	}
+	m := NewModel(f)
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	groups := m.Groups()
+	unwatchedItem, ok := findPRItem(groups, "unwatched/repo", 9)
+	if !ok || unwatchedItem.Badge != BadgeError || m.TrayState() != StateError {
+		t.Fatalf("unwatched failed PR missing or wrong badge: ok=%v item=%+v state=%v", ok, unwatchedItem, m.TrayState())
+	}
+	draftItem, ok := findPRItem(groups, "draftonly/repo", 5)
+	if !ok || len(draftItem.Attempts) == 0 {
+		t.Fatalf("draft-only PR did not attach attempts: ok=%v item=%+v", ok, draftItem)
+	}
+	foundPubFail := false
+	for _, a := range draftItem.Attempts {
+		if a.ID == "pf" {
+			foundPubFail = true
+		}
+	}
+	if !foundPubFail {
+		t.Fatalf("unresolved publishFailed attempt was pruned from draft-only PR: %+v", draftItem.Attempts)
+	}
+}
+
+func TestHeroPRCardRendersFullReasonAndGatesCancelButton(t *testing.T) {
+	d := draft("d-full")
+	d.FullReason = "base changed"
+	view := testPRView("o/r", 7)
+	f := &fakeClient{
+		status: api.Status{Language: "en", APIVersion: api.APIVersion, FormatVersion: state.FormatVersion},
+		prs:    []engine.PRView{view},
+		drafts: []store.Draft{d},
+	}
+	m := NewModel(f)
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	groups := m.Groups()
+	detailView := ui.NewTester(func(c *ui.Context) { m.detail(c, groups, groups) }, 900, 600)
+	if !detailView.HasText(m.Text("fullReview")) || !detailView.HasText("base changed") {
+		t.Fatalf("detail heroPRCard did not render fullReview/FullReason: %v", detailView.Texts())
+	}
+
+	// Cancel button gating in heroPRCard: visible for Running/Request, hidden for watch-queued/retry-backoff.
+	for _, tc := range []struct {
+		name       string
+		view       engine.PRView
+		wantCancel bool
+	}{
+		{"running", func() engine.PRView {
+			v := testPRView("o/r", 7)
+			a := testRunningAttempt("a1", "o/r", 7)
+			v.Running = &a
+			return v
+		}(), true},
+		{"manual request", func() engine.PRView { v := testPRView("o/r", 7); v.Request = &state.Request{Via: "tray"}; return v }(), true},
+		{"watch queued", func() engine.PRView { v := testPRView("o/r", 7); v.Action = policy.ActionRun; return v }(), false},
+		{"retry backoff", func() engine.PRView { v := testPRView("o/r", 7); v.Reason = policy.ReasonRetryBackoff; return v }(), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			item := PRItem{Repo: "o/r", Number: 7, Title: "PR", View: tc.view}
+			tt := ui.NewTester(func(c *ui.Context) { m.heroPRCard(c, item) }, 800, 200)
+			_, got := tt.AccessByRole(ui.RoleButton, m.Text("cancel"))
+			if got != tc.wantCancel {
+				t.Errorf("heroPRCard cancel button = %v, want %v", got, tc.wantCancel)
+			}
+		})
 	}
 }

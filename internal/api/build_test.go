@@ -3,6 +3,8 @@ package api
 import (
 	"runtime/debug"
 	"testing"
+
+	"github.com/klarkxy/margo/internal/state"
 )
 
 func TestVersionFromBuildInfo(t *testing.T) {
@@ -38,12 +40,17 @@ func TestServiceBuildAndSchemaCompatibility(t *testing.T) {
 		local  string
 		want   Compatibility
 	}{
-		{"same", Status{Version: "v1.2.3"}, "v1.2.3", NoVersionWarning},
-		{"different build formats", Status{Version: "v1.2.3"}, "git-0123456789ab", NoVersionWarning},
-		{"unknown", Status{Version: "unknown"}, "v1.2.3", NoVersionWarning},
-		{"legacy service", Status{Version: "0.1.0"}, "v1.2.3", LegacyServiceBuild},
-		{"legacy service with unknown local build", Status{Version: "0.1.0"}, "unknown", LegacyServiceBuild},
-		{"missing service build", Status{}, "v1.2.3", ServiceBuildUnreported},
+		{"same", Status{Version: "v1.2.3", APIVersion: APIVersion, FormatVersion: state.FormatVersion}, "v1.2.3", NoVersionWarning},
+		{"different build formats", Status{Version: "v1.2.3", APIVersion: APIVersion, FormatVersion: state.FormatVersion}, "git-0123456789ab", NoVersionWarning},
+		{"unknown", Status{Version: "unknown", APIVersion: APIVersion, FormatVersion: state.FormatVersion}, "v1.2.3", NoVersionWarning},
+		{"pre-v2 master sqlite service", Status{Version: "git-0123456789ab"}, "v2.0.0", ServiceSchemaOlder},
+		{"older api version", Status{Version: "v1.2.3", APIVersion: 1}, "v2.0.0", ServiceSchemaOlder},
+		{"newer api version", Status{Version: "v3.0.0", APIVersion: APIVersion + 1}, "v2.0.0", ServiceSchemaNewer},
+		{"newer format version", Status{Version: "v2.1.0", APIVersion: APIVersion, FormatVersion: state.FormatVersion + 1}, "v2.0.0", ServiceSchemaNewer},
+		{"legacy service build on v2", Status{Version: "0.1.0", APIVersion: APIVersion}, "v2.0.0", LegacyServiceBuild},
+		{"legacy service with unknown local build", Status{Version: "0.1.0", APIVersion: APIVersion}, "unknown", LegacyServiceBuild},
+		{"missing service build on v2", Status{APIVersion: APIVersion}, "v2.0.0", ServiceBuildUnreported},
+		{"empty status treated as pre-v2", Status{}, "v2.0.0", ServiceSchemaOlder},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			buildVersion = tc.local

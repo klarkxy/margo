@@ -4,9 +4,13 @@ import (
 	"runtime/debug"
 
 	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/state"
 )
 
-const unknownBuild = "unknown"
+const (
+	unknownBuild = "unknown"
+	APIVersion   = 2
+)
 
 var buildVersion = func() string {
 	info, _ := debug.ReadBuildInfo()
@@ -52,6 +56,10 @@ const (
 
 func (s Status) Compatibility() Compatibility {
 	switch {
+	case s.APIVersion > APIVersion || s.FormatVersion > state.FormatVersion:
+		return ServiceSchemaNewer
+	case s.APIVersion < APIVersion || (s.FormatVersion > 0 && s.FormatVersion < state.FormatVersion):
+		return ServiceSchemaOlder
 	case s.Version == llm.Version:
 		return LegacyServiceBuild
 	case s.Version == "":

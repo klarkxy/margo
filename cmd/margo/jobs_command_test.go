@@ -3,10 +3,12 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/engine/enginetest"
 	"github.com/klarkxy/margo/internal/state"
@@ -20,7 +22,7 @@ func seedAttemptEvents(t *testing.T, h *enginetest.Harness, attempt engine.Attem
 	}
 	if err := h.Store.AppendAttempt(state.AttemptEvent{
 		Ev: state.EvStarted, ID: attempt.ID, At: started, PR: attempt.PR, Head: attempt.Head,
-		Trigger: string(attempt.Trigger), Retry: attempt.Retry,
+		Trigger: string(attempt.Trigger), Retry: attempt.Retry, Params: attempt.Params,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -80,9 +82,9 @@ func TestJobsLegacyIDRachesServiceAndShowsPublicationSeparately(t *testing.T) {
 }
 
 func TestJobsFormatsAttemptTimesInLocalZone(t *testing.T) {
-	oldLocal := time.Local
-	time.Local = time.FixedZone("MARGO-TEST+8", 8*60*60)
-	t.Cleanup(func() { time.Local = oldLocal })
+	oldLoc := jobsLocation
+	jobsLocation = time.FixedZone("MARGO-TEST+8", 8*60*60)
+	t.Cleanup(func() { jobsLocation = oldLoc })
 
 	attempt := engine.AttemptView{
 		ID: "0000000000004aaaaaaaa", PR: "o/r#1", Head: "abc", Trigger: "watch",
@@ -101,6 +103,10 @@ func TestJobsFormatsAttemptTimesInLocalZone(t *testing.T) {
 	}
 	if strings.Contains(out, "Started: 2026-12-08 11:44") {
 		t.Fatalf("UTC timestamp leaked into human output: %q", out)
+	}
+	listOut, _ := captureOutput(t, func() { code = runJobs(nil) })
+	if code != 0 || !strings.Contains(listOut, "2026-12-08 19:44") || strings.Contains(listOut, "2026-12-08 11:44") {
+		t.Fatalf("list exit=%d out=%q", code, listOut)
 	}
 }
 
@@ -210,5 +216,65 @@ func TestJobsWaitCancellationLeavesAttemptRunning(t *testing.T) {
 	view, ok := fixture.harness.Engine.Attempt(running.ID)
 	if !ok || view.Outcome != "" {
 		t.Fatalf("wait changed the running attempt: %+v ok=%v", view, ok)
+	}
+}
+
+func TestJobsRetryPreservesParamsAndRefusesRunningAttempt(t *testing.T) {
+	origParams := state.ReviewParams{Model: "m", Effort: "high", Full: true, Intensity: "heavy"}
+	finished := engine.AttemptView{
+		ID: "0000000000005aaaaaaaa", PR: "o/r#3", Head: "abc", Trigger: "manual",
+		StartedAt: time.Now().Add(-time.Minute), FinishedAt: time.Now(), Outcome: state.OutcomeFailed,
+		Params: &origParams,
+	}
+	fixture := seedJobFixture(t, finished)
+
+	// Retry of a finished attempt preserves original ReviewParams.
+	var code int
+	out, stderr := captureOutput(t, func() { code = runJobs([]string{"retry", finished.ID, "--json"}) })
+	if code != 0 {
+		t.Fatalf("retry finished exit=%d out=%q stderr=%q", code, out, stderr)
+	}
+	var retried struct {
+		PR        string `json:"pr"`
+		AttemptID string `json:"attempt_id"`
+	}
+	if err := json.Unmarshal([]byte(out), &retried); err != nil || retried.PR != "o/r#3" || retried.AttemptID == "" {
+		t.Fatalf("retry json = %q err=%v", out, err)
+	}
+	newAttempt, ok := fixture.harness.Engine.Attempt(retried.AttemptID)
+	if !ok || newAttempt.Params == nil || *newAttempt.Params != origParams {
+		t.Fatalf("retried attempt params = %+v (ok=%v), want %+v", newAttempt.Params, ok, origParams)
+	}
+
+	// Retry of an already-running attempt is refused with exit 3 and JSON error.
+	out, _ = captureOutput(t, func() { code = runJobs([]string{"retry", retried.AttemptID, "--json"}) })
+	var errOut struct {
+		ID    string `json:"id"`
+		Error string `json:"error"`
+	}
+	if code != 3 || json.Unmarshal([]byte(out), &errOut) != nil || !strings.Contains(errOut.Error, "still running") {
+		t.Fatalf("retry running exit=%d out=%q", code, out)
+	}
+}
+
+func TestJobsJSONReportsServiceStartErrorAsJSONWithServeLog(t *testing.T) {
+	oldEnsure := ensureService
+	ensureService = func(context.Context, string, time.Duration) (*api.Client, error) {
+		return nil, errors.New("boom")
+	}
+	t.Cleanup(func() { ensureService = oldEnsure })
+
+	for _, args := range [][]string{
+		{"--json"},
+		{"retry", "0000000000001aaaaaaaa", "--json"},
+	} {
+		var code int
+		out, stderr := captureOutput(t, func() { code = runJobs(args) })
+		var payload struct {
+			Error string `json:"error"`
+		}
+		if code != 1 || stderr != "" || json.Unmarshal([]byte(out), &payload) != nil || !strings.Contains(payload.Error, "serve.log") {
+			t.Fatalf("%v: exit=%d stdout=%q stderr=%q", args, code, out, stderr)
+		}
 	}
 }

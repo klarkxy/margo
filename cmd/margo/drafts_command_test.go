@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 
+	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -68,5 +70,40 @@ func TestDraftsListShowAndDiscardThroughService(t *testing.T) {
 	loaded, err := fixture.harness.Book.LoadDraft(d.ID)
 	if err != nil || loaded.Status != store.DraftDiscarded {
 		t.Fatalf("discarded draft status=%q err=%v", loaded.Status, err)
+	}
+}
+
+func TestDropEmptyClearsRetryDropsInPreviewAndPost(t *testing.T) {
+	ghStub := &cliGitHubStub{}
+	fixture := newCLIServiceFixture(t, ghStub.handler(), nil)
+	d := seedPostDraft(t, fixture, func(d *store.Draft) { d.RetryDrops = []string{"low"} })
+
+	var code int
+	var preview struct {
+		Comments []gh.ReviewComment `json:"comments"`
+	}
+	// Default preview omits RetryDrops ("low").
+	defaultOut, _ := captureOutput(t, func() { code = runDrafts([]string{"preview", d.ID, "--json"}) })
+	if code != 0 || json.Unmarshal([]byte(defaultOut), &preview) != nil || len(preview.Comments) != 1 || !strings.Contains(preview.Comments[0].Body, `"id":"high"`) {
+		t.Fatalf("default preview should honor RetryDrops: exit=%d comments=%+v out=%q", code, preview.Comments, defaultOut)
+	}
+
+	// `margo drafts preview <id> --drop ""` clears RetryDrops so both findings appear.
+	preview.Comments = nil
+	clearedOut, stderr := captureOutput(t, func() { code = runDrafts([]string{"preview", d.ID, "--drop", "", "--json"}) })
+	if code != 0 || json.Unmarshal([]byte(clearedOut), &preview) != nil || len(preview.Comments) != 2 {
+		t.Fatalf("preview --drop '' exit=%d comments=%+v out=%q stderr=%q", code, preview.Comments, clearedOut, stderr)
+	}
+
+	// `margo post <id> --drop "" --yes` previews AND posts both findings consistently.
+	postCode, postOut, postErr := runPostCapture([]string{d.ID, "--drop", "", "--yes"})
+	if postCode != 0 || ghStub.posts.Load() != 1 {
+		t.Fatalf("post --drop '' exit=%d posts=%d out=%q err=%q", postCode, ghStub.posts.Load(), postOut, postErr)
+	}
+	if !strings.Contains(postOut, `<!-- margo {"id":"low",`) {
+		t.Fatalf("post --drop '' preview omitted previously dropped finding:\n%s", postOut)
+	}
+	if len(ghStub.review.Comments) != 2 {
+		t.Fatalf("post --drop '' posted %d comments, want 2: %+v", len(ghStub.review.Comments), ghStub.review.Comments)
 	}
 }

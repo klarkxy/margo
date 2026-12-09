@@ -54,6 +54,12 @@ func runServeStatus(ctx context.Context, stdout, stderr io.Writer) int {
 		build = "unknown"
 	}
 	fmt.Fprintf(stdout, "Service build: %s\n", build)
+	if status.APIVersion > 0 {
+		fmt.Fprintf(stdout, "API version: %d\n", status.APIVersion)
+	}
+	if status.FormatVersion > 0 {
+		fmt.Fprintf(stdout, "State format: %d\n", status.FormatVersion)
+	}
 	if snapshot, err := client.Perf(ctx); err == nil {
 		system := "n/a"
 		if snapshot.Live.SystemCPU >= 0 {
@@ -90,6 +96,10 @@ func runServeStatus(ctx context.Context, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "Repo %s: read pulls %s, write review %s\n", access.Repo, access.ReadPulls, access.WriteReview)
 	}
 	switch status.Compatibility() {
+	case api.ServiceSchemaOlder:
+		fmt.Fprintln(stderr, "The running service uses an older API or state format. Back up the Margo state directory before restarting with the updated binary.")
+	case api.ServiceSchemaNewer:
+		fmt.Fprintln(stderr, "The running service uses a newer API or state format than this CLI supports. Update the CLI and restart the service with a matching build.")
 	case api.LegacyServiceBuild:
 		fmt.Fprintf(stderr, "The running service build (%s) predates this release. Restart the service with the updated binary.\n", status.Version)
 	case api.ServiceBuildUnreported:

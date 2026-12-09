@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -98,7 +99,7 @@ func exitCode(err error) int {
 		switch apiErr.Status {
 		case 400:
 			return 2
-		case 409:
+		case 409, 422:
 			return 3
 		}
 		return 1
@@ -124,10 +125,17 @@ func serviceClient(ctx context.Context) (*api.Client, error) {
 	return ensureService(ctx, exe, 20*time.Second)
 }
 
+func serviceStartError(err error) error {
+	if dir, dirErr := store.StateDir(); dirErr == nil {
+		return fmt.Errorf("margo serve is not running and could not be started: %w (see %s)", err, filepath.Join(dir, "serve.log"))
+	}
+	return fmt.Errorf("margo serve is not running and could not be started: %w", err)
+}
+
 func mustServiceClient(ctx context.Context, stderr io.Writer) (*api.Client, int) {
 	client, err := serviceClient(ctx)
 	if err != nil {
-		fmt.Fprintf(stderr, "margo serve is not running and could not be started: %v\n", err)
+		fmt.Fprintln(stderr, serviceStartError(err))
 		return nil, 1
 	}
 	return client, 0

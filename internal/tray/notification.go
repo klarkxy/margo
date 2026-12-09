@@ -75,19 +75,14 @@ func (m *Model) OpenNotification(ctx context.Context, event Event) {
 				result.draft = &draft
 			}
 		case attemptID != "":
-			m.mu.Lock()
-			for _, attempt := range m.attempts {
-				if attempt.ID != attemptID {
-					continue
-				}
+			var attempt engine.AttemptView
+			attempt, err = m.client.Attempt(ctx, attemptID)
+			if err == nil && attempt.ID == attemptID {
 				attemptRepo, attemptNumber := attemptPRParts(attempt)
 				if strings.EqualFold(attemptRepo, repo) && attemptNumber == number {
-					copy := attempt
-					result.attempt = &copy
+					result.attempt = &attempt
 				}
-				break
 			}
-			m.mu.Unlock()
 		}
 		if result.draft == nil && result.attempt == nil {
 			result.notice = "notificationMissing"
@@ -140,7 +135,7 @@ func (m *Model) notificationObject(c *ui.Context, target *notificationDetail) {
 		case target.loading:
 			ui.Text(c, m.Text("notificationLoading")).TextColor(pal.Muted)
 		case target.attempt != nil:
-			m.attemptRow(c, *target.attempt, false)
+			m.attemptRow(c, *target.attempt, false, false)
 		case target.draft != nil:
 			draft := target.draft
 			ui.Text(c, fmt.Sprintf("%s: %s", m.Text("notificationDraft"), draft.ID)).FontSize(16).Bold().TextColor(pal.Text)

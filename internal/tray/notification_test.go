@@ -17,10 +17,11 @@ import (
 
 type notificationClient struct {
 	*fakeClient
-	draft        store.Draft
-	attempt      engine.AttemptView
-	err          error
-	previewCalls [][]string
+	draft          store.Draft
+	attempt        engine.AttemptView
+	err            error
+	previewCalls   [][]string
+	attemptLookups []string
 }
 
 func (c *notificationClient) DraftPreview(_ context.Context, id string, drop []string) (store.Draft, string, error) {
@@ -30,6 +31,17 @@ func (c *notificationClient) DraftPreview(_ context.Context, id string, drop []s
 		return c.draft, "exact draft preview", nil
 	}
 	return store.Draft{}, "", c.err
+}
+
+func (c *notificationClient) Attempt(_ context.Context, id string) (engine.AttemptView, error) {
+	c.attemptLookups = append(c.attemptLookups, id)
+	if id == c.attempt.ID && c.attempt.ID != "" {
+		return c.attempt, nil
+	}
+	if c.err != nil {
+		return engine.AttemptView{}, c.err
+	}
+	return engine.AttemptView{}, &api.Error{Status: http.StatusNotFound, Message: "attempt not found"}
 }
 
 func openTestNotification(t *testing.T, m *Model, event Event) *notificationDetail {
@@ -330,5 +342,46 @@ func TestViewNotificationPRRedrawsImmediately(t *testing.T) {
 	m.showNotificationPR(pending)
 	if redraws != 1 {
 		t.Fatalf("got %d redraws; want 1 without waiting for the lookup", redraws)
+	}
+}
+
+func TestNotificationAttemptFetchesViaClientOutsideCache(t *testing.T) {
+	archived := testAttempt("archived-999", "o/r", 7, state.OutcomeFailed)
+	archived.Error = "old error"
+	f := &notificationClient{
+		fakeClient: &fakeClient{
+			attempts: []engine.AttemptView{testAttempt("recent-1", "o/r", 8, state.OutcomeSucceeded)},
+		},
+		attempt: archived,
+	}
+	m := NewModel(f)
+	if _, err := m.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	target := openTestNotification(t, m, EventReviewError{Repo: "o/r", Number: 7, AttemptID: archived.ID})
+	if target.attempt == nil || target.attempt.ID != archived.ID || target.notice != "" {
+		t.Fatalf("target = %+v, want archived attempt loaded via client.Attempt", target)
+	}
+	if !slices.Equal(f.attemptLookups, []string{archived.ID}) {
+		t.Fatalf("attemptLookups = %v, want [%s]", f.attemptLookups, archived.ID)
+	}
+
+	// Verify 404 vs 503 fallback notices on client.Attempt errors.
+	for _, tc := range []struct {
+		status int
+		notice string
+	}{
+		{http.StatusNotFound, "notificationMissing"},
+		{http.StatusServiceUnavailable, "notificationLoadFailed"},
+	} {
+		fErr := &notificationClient{
+			fakeClient: &fakeClient{},
+			err:        &api.Error{Status: tc.status},
+		}
+		mErr := NewModel(fErr)
+		got := openTestNotification(t, mErr, EventReviewError{Repo: "o/r", Number: 7, AttemptID: "missing"})
+		if got.notice != tc.notice || got.attempt != nil {
+			t.Fatalf("status %d: got %+v, want notice %s", tc.status, got, tc.notice)
+		}
 	}
 }

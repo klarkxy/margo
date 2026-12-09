@@ -37,6 +37,7 @@ type Client interface {
 	Status(ctx context.Context) (api.Status, error)
 	PRs(ctx context.Context) ([]engine.PRView, error)
 	Attempts(ctx context.Context, limit int, before string) ([]engine.AttemptView, error)
+	Attempt(ctx context.Context, id string) (engine.AttemptView, error)
 	RequestReview(ctx context.Context, pr string, params state.ReviewParams, via string) (state.PRKey, string, error)
 	CancelReview(ctx context.Context, pr string) error
 	Drafts(ctx context.Context) ([]store.DraftSummary, error)
@@ -134,7 +135,11 @@ func prQueued(view engine.PRView) bool {
 }
 
 func prRetrying(view engine.PRView) bool {
-	return view.Reason == policy.ReasonRetryBackoff
+	return view.Running == nil && view.Reason == policy.ReasonRetryBackoff
+}
+
+func prCanCancel(view engine.PRView) bool {
+	return view.Running != nil || view.Request != nil
 }
 
 func prQueuedOrRetrying(view engine.PRView) bool {
@@ -157,10 +162,14 @@ func relevantError(view engine.PRView, resolved map[string]bool) bool {
 	if view.Head != "" && !strings.EqualFold(last.Head, view.Head) {
 		return false
 	}
-	if time.Since(last.FinishedAt) >= 7*24*time.Hour {
+	if last.FinishedAt.IsZero() || time.Since(last.FinishedAt) >= 7*24*time.Hour {
 		return false
 	}
 	return attemptError(*last) || (publishFailed(*last) && !resolved[last.DraftID])
+}
+
+func canRetryAttempt(attempt engine.AttemptView, view engine.PRView, resolved map[string]bool) bool {
+	return attemptError(attempt) && relevantError(view, resolved) && view.Last != nil && view.Last.ID == attempt.ID
 }
 
 func reviewedCurrentHead(view engine.PRView) bool {
@@ -595,6 +604,7 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 			if publishFailed(attempt) && (!draftSeen || !publishFailed(oldDraft)) && !resolved[attempt.DraftID] && !notified[errorKey] {
 				events = append(events, EventReviewError{Repo: repo, Number: number, AttemptID: attempt.ID, Error: attempt.Publish.Error, Publish: true})
 				mark(errorKey)
+				continue
 			}
 			if attemptDone(attempt) && (!draftSeen || !attemptDone(oldDraft)) && attempt.DraftID != "" {
 				if draft, ok := openDrafts[attempt.DraftID]; ok && !notified[draftKey] {
@@ -653,10 +663,17 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 		m.drafts = append([]store.DraftSummary(nil), drafts...)
 	}
 	if attemptsFresh && (!attemptNotificationsReady || (draftsFresh && draftNotificationsComplete)) {
-		m.draftNotificationAttempts = make(map[string]engine.AttemptView, len(attempts))
+		next := make(map[string]engine.AttemptView, len(attempts))
 		for _, attempt := range attempts {
-			m.draftNotificationAttempts[attempt.ID] = attempt
+			if attempt.DraftID != "" && publishing[attempt.DraftID] {
+				if prev, ok := draftNotificationAttempts[attempt.ID]; ok {
+					next[attempt.ID] = prev
+				}
+				continue
+			}
+			next[attempt.ID] = attempt
 		}
+		m.draftNotificationAttempts = next
 	}
 	if fetchConfig && m.cfgGen == cfgGen {
 		m.applyConfigReadLocked(cfgSnap, cfgErr, nil)
@@ -765,6 +782,9 @@ func (m *Model) publishingDraftIDs(prs []engine.PRView, drafts []store.DraftSumm
 	views := make(map[string]engine.PRView, len(prs))
 	for _, view := range prs {
 		views[prKeyForParts(view.Key.FullName(), view.Key.Number)] = view
+		if view.Publishing && view.Last != nil && view.Last.DraftID != "" {
+			ids[view.Last.DraftID] = true
+		}
 	}
 	for _, draft := range drafts {
 		if draft.Posting {
@@ -973,15 +993,6 @@ func (m *Model) Groups() []RepoGroup {
 		item.View = view
 		item.ReviewedCurrentHead = reviewedCurrentHead(view)
 	}
-	for _, attempt := range attempts {
-		repo, number := attemptPRParts(attempt)
-		if repo == "" {
-			continue
-		}
-		if item := items[prKeyForParts(repo, number)]; item != nil {
-			item.Attempts = append(item.Attempts, attempt)
-		}
-	}
 	publishing := m.publishingDraftIDs(prs, drafts)
 	for _, draft := range drafts {
 		if publishing[draft.ID] {
@@ -1012,6 +1023,15 @@ func (m *Model) Groups() []RepoGroup {
 			item.HTMLURL = draft.HTMLURL
 		}
 	}
+	for _, attempt := range attempts {
+		repo, number := attemptPRParts(attempt)
+		if repo == "" {
+			continue
+		}
+		if item := items[prKeyForParts(repo, number)]; item != nil {
+			item.Attempts = append(item.Attempts, attempt)
+		}
+	}
 	groups := map[string][]PRItem{}
 	const maxTrackedHistoryAttempts = 3
 	for key, item := range items {
@@ -1030,7 +1050,7 @@ func (m *Model) Groups() []RepoGroup {
 			filtered := item.Attempts[:0]
 			historyCount := 0
 			for _, attempt := range item.Attempts {
-				if attemptHistory(attempt) {
+				if attemptHistory(attempt) && !(publishFailed(attempt) && !resolved[attempt.DraftID]) {
 					if historyCount >= maxTrackedHistoryAttempts {
 						continue
 					}

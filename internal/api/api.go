@@ -108,34 +108,39 @@ func writePostResult(w http.ResponseWriter, result runner.PostResult, err error)
 		writeJSON(w, errorStatus(err), struct {
 			runner.PostResult
 			Error string `json:"error"`
-		}{result, err.Error()})
+		}{result, llm.SanitizeErrorText(err.Error())})
 	}
 }
 
 type draftResponse struct {
 	store.Draft
+	Posting bool `json:"posting"`
 }
 
 func draftForAPI(draft store.Draft) draftResponse {
-	return draftResponse{Draft: draft}
+	return draftResponse{Draft: draft, Posting: draft.Posting}
 }
 
 func (d draftResponse) toDraft() store.Draft {
-	return d.Draft
+	draft := d.Draft
+	draft.Posting = d.Posting
+	return draft
 }
 
 func errorStatus(err error) int {
 	var pendingPublish *store.PublishPendingError
 	switch {
-	case errors.Is(err, runner.ErrUsage):
+	case errors.Is(err, runner.ErrUsage), errors.Is(err, store.ErrInvalidDraftID), errors.Is(err, store.ErrInvalidConfig):
 		return 400
 	case errors.Is(err, store.ErrDraftNotFound), errors.Is(err, errNotFound):
 		return 404
-	case errors.Is(err, store.ErrConfigConflict):
-		return 409
-	case errors.Is(err, runner.ErrRefused):
-		return 422
-	case errors.As(err, &pendingPublish):
+	case errors.Is(err, runner.ErrRefused),
+		errors.Is(err, store.ErrDraftBusy),
+		errors.Is(err, store.ErrDraftNotOpen),
+		errors.Is(err, store.ErrDraftPosted),
+		errors.Is(err, store.ErrPublishPending),
+		errors.Is(err, store.ErrConfigConflict),
+		errors.As(err, &pendingPublish):
 		return 409
 	default:
 		return 500
@@ -143,8 +148,9 @@ func errorStatus(err error) int {
 }
 
 func decode(w http.ResponseWriter, r *http.Request, out any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	if err := json.NewDecoder(r.Body).Decode(out); err != nil {
-		writeJSON(w, 400, map[string]string{"error": "invalid json: " + err.Error()})
+		writeJSON(w, 400, map[string]string{"error": "invalid json: " + llm.SanitizeErrorText(err.Error())})
 		return false
 	}
 	return true
@@ -201,6 +207,9 @@ func NewServer(b Backend) *Handler {
 	}
 	eng := b.Engine
 	cfg := b.Config
+	if cfg == nil {
+		cfg = store.LoadConfig
+	}
 	h := &Handler{mux: http.NewServeMux(), engine: eng, watcher: b.Watcher, github: b.GitHub, cfg: cfg, sampler: b.Sampler}
 
 	h.mux.HandleFunc("GET /api/status", func(w http.ResponseWriter, r *http.Request) {
@@ -223,13 +232,15 @@ func NewServer(b Backend) *Handler {
 		}
 		now := time.Now()
 		status := Status{
-			Version:      buildVersion,
-			Paused:       snap.Paused,
-			Language:     language,
-			Readiness:    snap.Readiness,
-			WatchedRepos: watchedRepos,
-			Concurrency:  snap.Concurrency,
-			Running:      snap.Running,
+			Version:       buildVersion,
+			APIVersion:    APIVersion,
+			FormatVersion: state.FormatVersion,
+			Paused:        snap.Paused,
+			Language:      language,
+			Readiness:     snap.Readiness,
+			WatchedRepos:  watchedRepos,
+			Concurrency:   snap.Concurrency,
+			Running:       snap.Running,
 		}
 		if !snap.BreakerOpenUntil.IsZero() && snap.BreakerOpenUntil.After(now) {
 			until := snap.BreakerOpenUntil
@@ -295,13 +306,14 @@ func NewServer(b Backend) *Handler {
 
 	h.mux.HandleFunc("GET /api/pulls", func(w http.ResponseWriter, r *http.Request) {
 		snap := eng.Snapshot()
-		if checkETagMatch(w, r, fmt.Sprintf(`"p-%d"`, snap.Version)) {
+		book := eng.Book()
+		if checkETagMatch(w, r, fmt.Sprintf(`"p-%d-%s"`, snap.Version, book.DraftsVersion())) {
 			return
 		}
-		book := eng.Book()
+		now := time.Now()
 		pulls := []engine.PRView{}
 		for _, pv := range snap.PRs {
-			if pv.State == "open" || pv.Request != nil || pv.Running != nil || book.HasOpenDraft(pv.Key) {
+			if pv.State == "open" || pv.Request != nil || pv.Running != nil || book.HasOpenDraft(pv.Key) || hasRecentFailedAttempt(*pv, now) {
 				pulls = append(pulls, *pv)
 			}
 		}
@@ -390,7 +402,7 @@ func NewServer(b Backend) *Handler {
 		limit := 200
 		if rawLimit := r.URL.Query().Get("limit"); rawLimit != "" {
 			parsed, err := strconv.Atoi(rawLimit)
-			if err != nil || parsed < 0 {
+			if err != nil || parsed <= 0 {
 				writeError(w, fmt.Errorf("%w: invalid limit %q", runner.ErrUsage, rawLimit))
 				return
 			}
@@ -433,7 +445,7 @@ func NewServer(b Backend) *Handler {
 		limit := 200
 		if rawLimit := r.URL.Query().Get("limit"); rawLimit != "" {
 			parsed, err := strconv.Atoi(rawLimit)
-			if err != nil || parsed < 0 {
+			if err != nil || parsed <= 0 {
 				writeError(w, fmt.Errorf("%w: invalid limit %q", runner.ErrUsage, rawLimit))
 				return
 			}
@@ -541,10 +553,8 @@ func NewServer(b Backend) *Handler {
 		}
 		draftID := r.PathValue("id")
 		result, err := runner.Post(r.Context(), deps(config), draftID, body.Drop, func(store.Draft, string) bool { return true })
-		if err == nil || result.ReviewID != 0 {
-			if draft, derr := book.LoadDraft(draftID); derr == nil {
-				docChanged(draft)
-			}
+		if draft, derr := book.LoadDraft(draftID); derr == nil {
+			docChanged(draft)
 		}
 		writePostResult(w, result, err)
 	})
@@ -652,18 +662,17 @@ func NewServer(b Backend) *Handler {
 			writeJSON(w, http.StatusBadRequest, struct {
 				ConfigSnapshot
 				Error string `json:"error"`
-			}{snapshotCfg(config, revision), err.Error()})
+			}{snapshotCfg(config, revision), llm.SanitizeErrorText(err.Error())})
 			return
 		}
 		if err != nil {
 			path, _ := store.ConfigPath()
-			writeJSON(w, errorStatus(err), map[string]string{"error": err.Error(), "path": path})
+			writeJSON(w, errorStatus(err), map[string]string{"error": llm.SanitizeErrorText(err.Error()), "path": path})
 			return
 		}
 		writeJSON(w, 200, snapshotCfg(config, revision))
 	})
 	h.mux.HandleFunc("PUT "+configSavePath, func(w http.ResponseWriter, r *http.Request) {
-		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 		var update configUpdate
 		if !decode(w, r, &update) {
 			return
@@ -721,12 +730,14 @@ func NewServer(b Backend) *Handler {
 		if docErr == nil && computed.RunningJobs == 0 {
 			etag := fmt.Sprintf(`"m-%d-%x"`, snap.Version, docHash[:8])
 			h.metricsCache.mu.Lock()
-			h.metricsCache.valid = true
-			h.metricsCache.version = snap.Version
-			h.metricsCache.doctorExists = docExists
-			h.metricsCache.doctorHash = docHash
-			h.metricsCache.etag = etag
-			h.metricsCache.metrics = cloneMetrics(computed)
+			if !h.metricsCache.valid || snap.Version >= h.metricsCache.version {
+				h.metricsCache.valid = true
+				h.metricsCache.version = snap.Version
+				h.metricsCache.doctorExists = docExists
+				h.metricsCache.doctorHash = docHash
+				h.metricsCache.etag = etag
+				h.metricsCache.metrics = cloneMetrics(computed)
+			}
 			h.metricsCache.mu.Unlock()
 			if checkETagMatch(w, r, etag) {
 				return
@@ -735,6 +746,16 @@ func NewServer(b Backend) *Handler {
 		writeJSON(w, 200, computed)
 	})
 	return h
+}
+
+func hasRecentFailedAttempt(pv engine.PRView, now time.Time) bool {
+	if pv.Last == nil || pv.Last.FinishedAt.IsZero() || now.Sub(pv.Last.FinishedAt) >= 7*24*time.Hour {
+		return false
+	}
+	if pv.Last.Outcome == state.OutcomeFailed || pv.Last.Outcome == state.OutcomeTimedOut {
+		return true
+	}
+	return pv.Last.Publish != nil && pv.Last.Publish.Status == "failed"
 }
 
 func cloneTimePtr(t *time.Time) *time.Time {
@@ -775,11 +796,11 @@ func randomToken() (string, error) {
 }
 
 func Listen(ctx context.Context, handler *Handler, addr string) (string, func(), error) {
-	state, err := store.StateDir()
+	dir, err := store.StateDir()
 	if err != nil {
 		return "", nil, err
 	}
-	return ListenIn(ctx, handler, addr, state)
+	return ListenIn(ctx, handler, addr, dir)
 }
 
 func ListenIn(ctx context.Context, handler *Handler, addr, stateDir string) (string, func(), error) {
@@ -798,22 +819,22 @@ func ListenIn(ctx context.Context, handler *Handler, addr, stateDir string) (str
 	}
 	handler.token = token
 	handler.addr = actual
-	state := stateDir
-	if state == "" {
+	dir := stateDir
+	if dir == "" {
 		resolved, err := store.StateDir()
 		if err != nil {
 			_ = listener.Close()
 			return "", nil, err
 		}
-		state = resolved
+		dir = resolved
 	}
-	if err := os.MkdirAll(state, 0o700); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		_ = listener.Close()
 		return "", nil, err
 	}
-	infoPath := filepath.Join(state, "serve.json")
+	infoPath := filepath.Join(dir, "serve.json")
 	data, _ := json.Marshal(serveInfo{Addr: actual, PID: os.Getpid(), Version: buildVersion, Token: token})
-	tmp, err := os.CreateTemp(state, "serve-*.json")
+	tmp, err := os.CreateTemp(dir, "serve-*.json")
 	if err != nil {
 		_ = listener.Close()
 		return "", nil, err
@@ -830,23 +851,33 @@ func ListenIn(ctx context.Context, handler *Handler, addr, stateDir string) (str
 		_ = listener.Close()
 		return "", nil, err
 	}
-	if err := os.Rename(tmp.Name(), infoPath); err != nil {
+	if err := state.RenameFile(tmp.Name(), infoPath); err != nil {
 		_ = os.Remove(tmp.Name())
 		_ = listener.Close()
 		return "", nil, err
 	}
 	server := &http.Server{Handler: handler}
-	go func() { _ = server.Serve(listener) }()
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		_ = server.Serve(listener)
+	}()
 	var once sync.Once
-	stop := func() {
+	shutdown := func() {
 		once.Do(func() {
-			_ = server.Close()
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			if err := server.Shutdown(shutdownCtx); err != nil {
+				_ = server.Close()
+			}
+			<-serveDone
 			_ = os.Remove(infoPath)
 		})
 	}
-	go func() {
-		<-ctx.Done()
-		stop()
-	}()
+	stopCancel := context.AfterFunc(ctx, shutdown)
+	stop := func() {
+		stopCancel()
+		shutdown()
+	}
 	return actual, stop, nil
 }

@@ -118,7 +118,7 @@ func hasUsageContent(u llm.Usage) bool {
 }
 
 func usageTotal(u llm.Usage) int {
-	return u.UncachedInput + u.CacheRead + u.CacheWrite + u.Output + u.Reasoning
+	return u.Total()
 }
 
 // usageAgg mirrors the per-group SQL aggregation (metricsAggColumns).
