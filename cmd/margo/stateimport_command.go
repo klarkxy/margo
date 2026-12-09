@@ -19,8 +19,8 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
-// runStateImport is the hidden one-shot importer dry-run command. It is not
-// listed in the usage text; the runtime still reads the SQLite store.
+// runStateImport is the hidden one-shot importer dry-run command for migrating
+// a legacy SQLite database into a separate file-based state directory.
 func runStateImport(args []string) int {
 	return runStateImportIO(args, os.Stdout, os.Stderr)
 }

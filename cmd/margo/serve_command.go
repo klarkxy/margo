@@ -17,7 +17,7 @@ import (
 func runServe(args []string) int {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.Usage = func() {
-		fmt.Fprintln(fs.Output(), "Usage: margo serve [status]\n\nPausing discovery in the tray stops polling for new PR work. It does not stop the service or prevent it from processing queued jobs.")
+		fmt.Fprintln(fs.Output(), "Usage: margo serve [status]\n\nPausing discovery in the tray stops polling for new PR work. It does not stop the service or cancel requested or running review attempts.")
 	}
 	if err := fs.Parse(interspersedFlagArgs(args, nil)); err != nil {
 		return flagExitCode(err)
