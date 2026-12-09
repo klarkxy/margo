@@ -1,0 +1,161 @@
+package tray
+
+import (
+	"context"
+
+	"github.com/klarkxy/margo/internal/engine"
+	"github.com/klarkxy/margo/internal/policy"
+	"github.com/klarkxy/margo/internal/state"
+)
+
+type suggestion string
+
+const (
+	suggestNone      suggestion = ""
+	suggestRetry     suggestion = "retry"
+	suggestReviewNow suggestion = "reviewNow"
+	suggestRepos     suggestion = "repos"
+	suggestLimits    suggestion = "limits"
+	suggestResume    suggestion = "resume"
+	suggestModel     suggestion = "model"
+)
+
+type explanation struct {
+	key               string
+	primary           suggestion
+	secondary         suggestion
+	secondaryLabelKey string
+}
+
+var reasonExplanations = map[policy.Reason]explanation{
+	policy.ReasonClosed:           {key: "reason_closed", primary: suggestNone},
+	policy.ReasonAccessBlocked:    {key: "reason_access_blocked", primary: suggestRepos},
+	policy.ReasonHeld:             {key: "reason_held", primary: suggestReviewNow},
+	policy.ReasonNotWatched:       {key: "reason_not_watched", primary: suggestRepos},
+	policy.ReasonIdentityUnknown:  {key: "reason_identity_unknown", primary: suggestNone},
+	policy.ReasonWhoMismatch:      {key: "reason_who_mismatch", primary: suggestReviewNow, secondary: suggestRepos},
+	policy.ReasonDraftPR:          {key: "reason_draft_pr", primary: suggestReviewNow},
+	policy.ReasonAuthorNotAllowed: {key: "reason_author_not_allowed", primary: suggestReviewNow, secondary: suggestRepos},
+	policy.ReasonLockedNoAccess:   {key: "reason_locked_no_access", primary: suggestNone},
+	policy.ReasonAlreadyReviewed:  {key: "reason_already_reviewed", primary: suggestNone},
+	policy.ReasonFailed:           {key: "reason_failed", primary: suggestRetry},
+	policy.ReasonCanceled:         {key: "reason_canceled", primary: suggestReviewNow},
+	policy.ReasonRetryBackoff:     {key: "reason_retry_backoff", primary: suggestNone},
+	policy.ReasonDebounce:         {key: "reason_debounce", primary: suggestNone},
+	policy.ReasonChecksUnknown:    {key: "reason_checks_unknown", primary: suggestNone},
+	policy.ReasonChecksPending:    {key: "reason_checks_pending", primary: suggestNone},
+	policy.ReasonChecksFailed:     {key: "reason_checks_failed", primary: suggestReviewNow},
+	policy.ReasonPaused:           {key: "reason_paused", primary: suggestResume},
+	policy.ReasonBreakerOpen:      {key: "reason_breaker_open", primary: suggestModel},
+	policy.ReasonQuotaHour:        {key: "reason_quota_hour", primary: suggestLimits},
+	policy.ReasonQuotaDay:         {key: "reason_quota_day", primary: suggestLimits},
+}
+
+var errorExplanations = map[policy.ErrorClass]explanation{
+	policy.ErrClassProviderTransient: {key: "errClass_provider_transient", primary: suggestRetry},
+	policy.ErrClassGitHubTransient:   {key: "errClass_github_transient", primary: suggestRetry},
+	policy.ErrClassProviderRejected:  {key: "errClass_provider_rejected", primary: suggestModel, secondary: suggestRetry},
+	policy.ErrClassTimeout:           {key: "errClass_timeout", primary: suggestRetry, secondary: suggestModel, secondaryLabelKey: "suggestTimeout"},
+	policy.ErrClassRefused:           {key: "errClass_refused", primary: suggestModel, secondary: suggestRetry},
+	policy.ErrClassCanceled:          {key: "errClass_canceled", primary: suggestReviewNow},
+	policy.ErrClassInternal:          {key: "errClass_internal", primary: suggestRetry},
+}
+
+func explainPR(view engine.PRView) (explanation, bool) {
+	if view.Running != nil {
+		return explanation{}, false
+	}
+	switch view.Reason {
+	case "", policy.ReasonReady, policy.ReasonManualRequest:
+		return explanation{}, false
+	}
+	ex, ok := reasonExplanations[view.Reason]
+	return ex, ok
+}
+
+func explainAttemptError(a engine.AttemptView) explanation {
+	if a.ErrorClass != "" {
+		if ex, ok := errorExplanations[a.ErrorClass]; ok {
+			return ex
+		}
+	} else {
+		switch a.Outcome {
+		case state.OutcomeTimedOut:
+			return errorExplanations[policy.ErrClassTimeout]
+		case state.OutcomeInterrupted:
+			return explanation{key: "errOutcome_interrupted", primary: suggestRetry}
+		}
+	}
+	return errorExplanations[policy.ErrClassInternal]
+}
+
+func (m *Model) suggestionLabel(s suggestion) string {
+	switch s {
+	case suggestRetry:
+		return m.Text("retry")
+	case suggestReviewNow:
+		return m.Text("manualTrigger")
+	case suggestRepos:
+		return m.Text("suggestRepos")
+	case suggestLimits:
+		return m.Text("suggestLimits")
+	case suggestResume:
+		return m.Text("resume")
+	case suggestModel:
+		return m.Text("suggestModel")
+	}
+	return ""
+}
+
+func (m *Model) explanationSuggestionLabel(ex explanation, s suggestion) string {
+	if s == ex.secondary && ex.secondaryLabelKey != "" {
+		return m.Text(ex.secondaryLabelKey)
+	}
+	return m.suggestionLabel(s)
+}
+
+func (m *Model) validSuggestion(s suggestion, view engine.PRView) suggestion {
+	switch s {
+	case suggestRetry:
+		if view.Last != nil && canRetryAttempt(*view.Last, view, nil) {
+			return suggestRetry
+		}
+		return suggestReviewNow
+	case suggestResume:
+		status, _, _, _, _, _, _ := m.refreshSnapshot()
+		if !status.Paused {
+			return suggestNone
+		}
+	}
+	return s
+}
+
+func (m *Model) visibleSuggestions(ex explanation, view engine.PRView) (primary, secondary suggestion) {
+	primary = m.validSuggestion(ex.primary, view)
+	secondary = m.validSuggestion(ex.secondary, view)
+	if secondary == primary {
+		secondary = suggestNone
+	}
+	return primary, secondary
+}
+
+func (m *Model) runSuggestion(s suggestion, repo string, number int) {
+	switch s {
+	case suggestRetry:
+		m.Run(func(ctx context.Context) error { return m.Retry(ctx, repo, number) })
+	case suggestReviewNow:
+		intensity := intensityChoice(m.rerunIntensityIdx)
+		m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, repo, number, intensity) })
+	case suggestRepos:
+		m.SetActivePage(PageRepos)
+		if m.Redraw != nil {
+			m.Redraw()
+		}
+	case suggestLimits:
+		m.JumpToLimits()
+	case suggestResume:
+		m.Run(m.Resume)
+	case suggestModel:
+		m.JumpToModelSettings()
+	}
+}

@@ -357,7 +357,6 @@ type Model struct {
 	client         Client
 	Redraw         func()
 	StartService   func()
-	Quit           func()
 	WindowControls *WindowControls
 	status         api.Status
 	attempts       []engine.AttemptView
@@ -1877,6 +1876,16 @@ func (m *Model) JumpToLimits() {
 	m.mu.Lock()
 	m.activePage = PageConfig
 	m.cfgSubPage = ConfigSubPolling
+	m.mu.Unlock()
+	if m.Redraw != nil {
+		m.Redraw()
+	}
+}
+
+func (m *Model) JumpToModelSettings() {
+	m.mu.Lock()
+	m.activePage = PageConfig
+	m.cfgSubPage = ConfigSubModel
 	m.mu.Unlock()
 	if m.Redraw != nil {
 		m.Redraw()

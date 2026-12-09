@@ -76,13 +76,8 @@ func (m *Model) navBar(c *ui.Context, attempts []engine.AttemptView, prs []engin
 		}
 	}
 	resolved := resolvedDrafts(drafts)
-	for _, a := range attempts {
-		if attemptRunning(a) {
-			wbBadge++
-		}
-	}
 	for _, view := range prs {
-		if prQueuedOrRetrying(view) || relevantError(view, resolved) {
+		if relevantError(view, resolved) {
 			wbBadge++
 		}
 	}
@@ -285,8 +280,7 @@ func (m *Model) queueAttemptCard(c *ui.Context, attempt engine.AttemptView, canI
 		}).
 		Children(func() {
 			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
-				ui.Text(c, attempt.ID).FontSize(11).Bold().TextColor(pal.Muted).NoWrap()
-				dohnaSticker(c, attemptStatusText(m, attempt), statusBg, statusFg, 0)
+				dohnaSticker(c, attemptStatusText(m, attempt), statusBg, statusFg, 0).Tooltip(attempt.ID)
 				if repo != "" {
 					dohnaCodePill(c, fmt.Sprintf("%s#%d", repo, number))
 				}
@@ -306,15 +300,19 @@ func (m *Model) queueAttemptCard(c *ui.Context, attempt engine.AttemptView, canI
 				}
 				if repo != "" && canRetry {
 					if dohnaButtonSmall(c, m.Text("retry"), variantPrimary).Clicked() {
-						m.Run(func(ctx context.Context) error { return m.Retry(ctx, repo, number) })
+						m.runSuggestion(suggestRetry, repo, number)
 					}
 				}
 			})
 			if detail != "" {
 				ui.Text(c, detail).FontSize(11.5).TextColor(pal.Muted)
 			}
-			if attemptError(attempt) && attempt.Error != "" {
-				ui.Text(c, firstLine(attempt.Error)).FontSize(11.5).Bold().TextColor(dohnaCoral)
+			if attemptError(attempt) {
+				ex := explainAttemptError(attempt)
+				ui.Text(c, m.Text(ex.key)).FontSize(11.5).Bold().TextColor(dohnaCoral).MaxLines(2).Ellipsis("...")
+				if attempt.Error != "" {
+					ui.Text(c, firstLine(attempt.Error)).FontSize(10.5).TextColor(pal.Muted).MaxLines(1).Ellipsis("...")
+				}
 			}
 			m.attemptPublication(c, attempt)
 		})

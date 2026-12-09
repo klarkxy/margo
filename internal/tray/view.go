@@ -244,9 +244,6 @@ func (m *Model) topBar(c *ui.Context, status api.Status, online bool, offlineLab
 						})
 					}
 
-					if m.Quit != nil && dohnaButtonSmall(c, m.Text("quitTray"), variantConsole).Clicked() {
-						m.Quit()
-					}
 				})
 			})
 			m.windowButtons(c)
@@ -747,6 +744,7 @@ func (m *Model) sidebarEnqueueBox(c *ui.Context, cfg store.Config) {
 						m.Text("modeDeep"),
 						m.Text("modeFast"),
 					}, "wb-enq-mode")
+					ui.Text(c, m.Text("cfgIntensity")).FontSize(10.5).Bold().TextColor(pal.Muted).NoWrap()
 					dohnaSegmented(c, &m.enqueueIntensityIdx, m.intensityChoiceLabels(), "wb-enq-intensity")
 
 					if len(cfg.Repos) > 0 {
@@ -908,11 +906,6 @@ func (m *Model) sidebarEmpty(c *ui.Context, msg string) {
 func (m *Model) sidebarItemCard(c *ui.Context, item PRItem, selected bool) {
 	pal := dohnaPal(c)
 	key := fmt.Sprintf("pr:%s#%d", item.Repo, item.Number)
-	label := item.Title
-	if label == "" {
-		label = fmt.Sprintf("#%d", item.Number)
-	}
-
 	hasError := item.Badge == BadgeError
 
 	leftCol := pal.BorderStrong
@@ -963,12 +956,14 @@ func (m *Model) sidebarItemCard(c *ui.Context, item PRItem, selected bool) {
 							dohnaSticker(c, text, bBg, bFg, 0)
 						}
 					})
-					ui.Text(c, label).
-						FontSize(13).
-						Bold().
-						TextColor(pal.Text).
-						MaxLines(2).
-						Ellipsis("...")
+					if item.Title != "" {
+						ui.Text(c, item.Title).
+							FontSize(13).
+							Bold().
+							TextColor(pal.Text).
+							MaxLines(2).
+							Ellipsis("...")
+					}
 					if !hasError && item.HasDraft {
 						if kept, postable := m.postableCountsSummary(item.Summary); postable > 0 {
 							ui.Text(c, fmt.Sprintf(m.Text("keptCount"), kept, postable)).FontSize(10.5).Bold().TextColor(pal.Dim)
@@ -980,14 +975,31 @@ func (m *Model) sidebarItemCard(c *ui.Context, item PRItem, selected bool) {
 				selectClicked = true
 			}
 
-			if hasError {
+			if hasError && item.View.Last != nil {
+				ex := explainAttemptError(*item.View.Last)
+				primary, _ := m.visibleSuggestions(ex, item.View)
 				ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, "ERROR").FontSize(10.5).Bold().TextColor(dohnaCoral)
-					ui.Spacer(c)
-					if dohnaButtonSmall(c, m.Text("retry"), variantPrimary).Clicked() {
-						m.Run(func(ctx context.Context) error { return m.Retry(ctx, item.Repo, item.Number) })
+					ui.Text(c, m.Text(ex.key)).
+						FontSize(11).
+						Bold().
+						TextColor(dohnaCoral).
+						Grow(1).
+						Shrink(1).
+						MinWidth(0).
+						MaxLines(2).
+						Ellipsis("...")
+					if primary != suggestNone && dohnaButtonSmall(c, m.explanationSuggestionLabel(ex, primary), variantPrimary).Clicked() {
+						m.runSuggestion(primary, item.Repo, item.Number)
 					}
 				})
+			} else if item.Badge != BadgeRunning && item.Badge != BadgeQueued && item.Badge != BadgePending {
+				if ex, ok := explainPR(item.View); ok {
+					ui.Text(c, m.Text(ex.key)).
+						FontSize(11).
+						TextColor(pal.Muted).
+						MaxLines(2).
+						Ellipsis("...")
+				}
 			}
 		})
 
@@ -1112,6 +1124,43 @@ func (m *Model) detailEmptyHeroWithMsg(c *ui.Context, msg string) {
 		})
 }
 
+func (m *Model) explanationBlock(c *ui.Context, ex explanation, view engine.PRView, repo string, number int, isError bool) {
+	pal := dohnaPal(c)
+	primary, secondary := m.visibleSuggestions(ex, view)
+	// The rerun row below the hero already offers a manual review with intensity.
+	if primary == suggestReviewNow {
+		primary, secondary = secondary, suggestNone
+	}
+	if secondary == suggestReviewNow {
+		secondary = suggestNone
+	}
+	textColor := pal.Muted
+	if isError {
+		textColor = dohnaCoral
+	}
+	ui.Column(c).FillWidth().Gap(7).Children(func() {
+		sentence := ui.Text(c, m.Text(ex.key)).
+			FontSize(12.5).
+			TextColor(textColor).
+			MaxLines(2).
+			Ellipsis("...")
+		if isError {
+			sentence = sentence.Bold()
+		}
+		if primary == suggestNone && secondary == suggestNone {
+			return
+		}
+		ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
+			if primary != suggestNone && dohnaButton(c, m.explanationSuggestionLabel(ex, primary), variantPrimary).Clicked() {
+				m.runSuggestion(primary, repo, number)
+			}
+			if secondary != suggestNone && dohnaButtonSmall(c, m.explanationSuggestionLabel(ex, secondary), variantSecondary).Clicked() {
+				m.runSuggestion(secondary, repo, number)
+			}
+		})
+	})
+}
+
 func (m *Model) heroPRCard(c *ui.Context, item PRItem) {
 	pal := dohnaPal(c)
 	ui.Column(c).
@@ -1160,12 +1209,21 @@ func (m *Model) heroPRCard(c *ui.Context, item PRItem) {
 				}
 			})
 
-			title := orDefault(item.Title, fmt.Sprintf("%s#%d", item.Repo, item.Number))
-			ui.Text(c, title).
-				FontSize(21).
-				Bold().
-				TextColor(pal.Text).
-				ContentTransition(ui.ContentTransition{Morph: true})
+			if item.Title != "" {
+				ui.Text(c, item.Title).
+					FontSize(21).
+					Bold().
+					TextColor(pal.Text).
+					ContentTransition(ui.ContentTransition{Morph: true})
+			}
+
+			if item.Badge == BadgeError && item.View.Last != nil {
+				m.explanationBlock(c, explainAttemptError(*item.View.Last), item.View, item.Repo, item.Number, true)
+			} else if !item.hasCurrentHeadDraftWork() {
+				if ex, ok := explainPR(item.View); ok {
+					m.explanationBlock(c, ex, item.View, item.Repo, item.Number, false)
+				}
+			}
 
 			if !item.hasCurrentHeadDraftWork() {
 				ui.Row(c).Gap(10).Padding(4, 0, 0, 0).AlignItems(ui.Center).Children(func() {
@@ -1177,6 +1235,7 @@ func (m *Model) heroPRCard(c *ui.Context, item PRItem) {
 					} else if dohnaButton(c, m.Text("rerun"), variantMagenta).Clicked() {
 						m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, item.Repo, item.Number, intensity) })
 					}
+					ui.Text(c, m.Text("cfgIntensity")).FontSize(11).Bold().TextColor(pal.Muted).NoWrap()
 					dohnaSegmented(c, &m.rerunIntensityIdx, m.intensityChoiceLabels(), "pr-rerun-intensity")
 				})
 			}
@@ -1190,7 +1249,7 @@ func (m *Model) attemptList(c *ui.Context, item PRItem) {
 	ui.Column(c).FillWidth().Gap(8).Children(func() {
 		for _, attempt := range item.Attempts {
 			attempt := attempt
-			m.attemptRow(c, attempt, true, canRetryAttempt(attempt, item.View, nil))
+			m.attemptRow(c, attempt, true, false)
 		}
 	})
 }
@@ -1267,14 +1326,13 @@ func (m *Model) attemptRow(c *ui.Context, attempt engine.AttemptView, canCancel,
 		}).
 		Children(func() {
 			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, attempt.ID).FontSize(11.5).Bold().TextColor(pal.Muted).NoWrap()
 				ui.Row(c).Gap(5).AlignItems(ui.Center).Children(func() {
 					if attemptRunning(attempt) && m.WindowVisible() {
 						ui.Spinner(c).Size(11, 11).TextColor(dohnaCyan)
 					}
-					dohnaSticker(c, attemptStatusText(m, attempt), statusBg, statusFg, 0)
+					dohnaSticker(c, attemptStatusText(m, attempt), statusBg, statusFg, 0).Tooltip(attempt.ID)
 				})
-				if attempt.Stage != "" {
+				if attemptRunning(attempt) && attempt.Stage != "" {
 					stagePill := dohnaCodePill(c, attempt.Stage)
 					if !attempt.StageAt.IsZero() {
 						stagePill.Tooltip(fmt.Sprintf(m.Text("stageChangedAt"), attempt.StageAt.Local().Format("2006-01-02 15:04:05")))
@@ -1291,7 +1349,7 @@ func (m *Model) attemptRow(c *ui.Context, attempt engine.AttemptView, canCancel,
 						}
 					} else if canRetry {
 						if dohnaButtonSmall(c, m.Text("retry"), variantPrimary).Clicked() {
-							m.Run(func(ctx context.Context) error { return m.Retry(ctx, repo, number) })
+							m.runSuggestion(suggestRetry, repo, number)
 						}
 					}
 				}
@@ -1300,8 +1358,12 @@ func (m *Model) attemptRow(c *ui.Context, attempt engine.AttemptView, canCancel,
 			if detail != "" {
 				ui.Text(c, detail).FontSize(11.5).TextColor(pal.Muted)
 			}
-			if attemptError(attempt) && attempt.Error != "" {
-				ui.Text(c, firstLine(attempt.Error)).FontSize(12).Bold().TextColor(dohnaCoral)
+			if attemptError(attempt) {
+				ex := explainAttemptError(attempt)
+				ui.Text(c, m.Text(ex.key)).FontSize(12).Bold().TextColor(dohnaCoral).MaxLines(2).Ellipsis("...")
+				if attempt.Error != "" {
+					ui.Text(c, firstLine(attempt.Error)).FontSize(10.5).TextColor(pal.Muted).MaxLines(1).Ellipsis("...")
+				}
 			}
 			m.attemptPublication(c, attempt)
 		})
@@ -1518,6 +1580,7 @@ func (m *Model) rechecksAndButtons(c *ui.Context, item PRItem) {
 			intensity := intensityChoice(m.rerunIntensityIdx)
 			m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, item.Repo, item.Number, intensity) })
 		}
+		ui.Text(c, m.Text("cfgIntensity")).FontSize(11).Bold().TextColor(pal.Muted).NoWrap()
 		dohnaSegmented(c, &m.rerunIntensityIdx, m.intensityChoiceLabels(), "draft-rerun-intensity")
 		ui.Spacer(c)
 		if dohnaButton(c, m.Text("discardDraft"), variantDanger).Disabled(m.isPostingDraft(draft.ID)).Clicked() {

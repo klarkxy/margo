@@ -244,7 +244,6 @@ func main() {
 		default:
 		}
 	}
-	model.Quit = app.Quit
 	var win *mygo.Window
 	var trayIcon *mygo.Tray
 	var targetsMu sync.Mutex

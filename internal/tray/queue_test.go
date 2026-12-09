@@ -120,7 +120,7 @@ func TestQueueEntriesAndFilters(t *testing.T) {
 	}
 }
 
-func TestAttemptRowShowsCancelForRunningAndRetryOnlyForLatestRelevantError(t *testing.T) {
+func TestAttemptRowsMoveRetryFromPRDetailToQueue(t *testing.T) {
 	m := &Model{status: api.Status{Language: "en"}}
 	m.SetWindowVisible(true)
 	running := testRunningAttempt("run", "o/r", 7)
@@ -137,8 +137,12 @@ func TestAttemptRowShowsCancelForRunningAndRetryOnlyForLatestRelevantError(t *te
 	errPR.Last = &latestErr
 	itemWithLatestErr := PRItem{Repo: "o/r", Number: 7, View: errPR, Attempts: []engine.AttemptView{latestErr, oldErr}}
 	listView := ui.NewTester(func(c *ui.Context) { m.attemptList(c, itemWithLatestErr) }, 640, 260)
-	if _, ok := listView.AccessByRole(ui.RoleButton, m.Text("retry")); !ok {
-		t.Error("missing retry button on latest relevant error attempt")
+	if _, ok := listView.AccessByRole(ui.RoleButton, m.Text("retry")); ok {
+		t.Error("PR detail attempt history still shows a retry button")
+	}
+	queueView := ui.NewTester(func(c *ui.Context) { m.queueAttemptCard(c, latestErr, false, true) }, 640, 140)
+	if _, ok := queueView.AccessByRole(ui.RoleButton, m.Text("retry")); !ok {
+		t.Error("queue card lost the retry button for a retryable error attempt")
 	}
 	if canRetryAttempt(oldErr, errPR, nil) {
 		t.Error("historical failed attempt should not be retryable")
