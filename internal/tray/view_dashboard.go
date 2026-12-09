@@ -10,9 +10,11 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/perf"
+	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -50,21 +52,37 @@ func orDefault(v, fallback string) string {
 	return v
 }
 
+func shortModelName(model string) string {
+	m := strings.TrimSpace(model)
+	if m == "" {
+		return "auto"
+	}
+	if idx := strings.LastIndex(m, "/"); idx >= 0 && idx+1 < len(m) {
+		return m[idx+1:]
+	}
+	return m
+}
+
 // --- 4-STAGE DOHNA MAIN NAVIGATION ---
 
-func (m *Model) navBar(c *ui.Context, jobs []store.Job, drafts []store.DraftSummary) {
+func (m *Model) navBar(c *ui.Context, attempts []engine.AttemptView, prs []engine.PRView, drafts []store.DraftSummary) {
 	pal := dohnaPal(c)
 
 	wbBadge := 0
-	publishing := m.publishingDraftIDs(jobs, drafts)
+	publishing := m.publishingDraftIDs(prs, drafts)
 	for _, d := range drafts {
 		if actionableDraft(d, publishing) {
 			wbBadge++
 		}
 	}
 	resolved := resolvedDrafts(drafts)
-	for _, j := range jobs {
-		if j.Status == store.JobStatusRunning || j.Status == store.JobStatusQueued || relevantError(j, resolved) {
+	for _, a := range attempts {
+		if attemptRunning(a) {
+			wbBadge++
+		}
+	}
+	for _, view := range prs {
+		if prQueuedOrRetrying(view) || relevantError(view, resolved) {
 			wbBadge++
 		}
 	}
@@ -158,71 +176,58 @@ func (m *Model) navBar(c *ui.Context, jobs []store.Job, drafts []store.DraftSumm
 	}
 }
 
-func matchesQueueFilter(job store.Job, filter int, resolved map[string]bool) bool {
+type queueEntry struct {
+	pr      *engine.PRView
+	attempt *engine.AttemptView
+}
+
+func queueEntries(attempts []engine.AttemptView, prs []engine.PRView) []queueEntry {
+	out := make([]queueEntry, 0, len(attempts)+len(prs))
+	for i := range prs {
+		if prQueuedOrRetrying(prs[i]) {
+			out = append(out, queueEntry{pr: &prs[i]})
+		}
+	}
+	for i := range attempts {
+		out = append(out, queueEntry{attempt: &attempts[i]})
+	}
+	return out
+}
+
+func matchesQueueFilter(entry queueEntry, filter int, resolved map[string]bool) bool {
+	if entry.pr != nil {
+		return filter == 0 || filter == 2
+	}
+	if entry.attempt == nil {
+		return false
+	}
+	attempt := *entry.attempt
 	switch filter {
 	case 1:
-		return job.Status == store.JobStatusRunning
+		return attemptRunning(attempt)
 	case 2:
-		return job.Status == store.JobStatusQueued
+		return false
 	case 3:
-		return relevantError(job, resolved)
+		return attemptError(attempt) || (publishFailed(attempt) && !resolved[attempt.DraftID])
 	case 4:
-		return job.Status == store.JobStatusDone
+		return attemptDone(attempt)
 	default:
 		return true
 	}
 }
 
-func (m *Model) queueJobDetail(job store.Job, now time.Time) (text string, executionUnknown bool) {
-	if job.Status == store.JobStatusQueued {
-		if job.Attempts > 0 {
-			text = fmt.Sprintf(m.Text("qJobAttempts"), job.Attempts)
-		}
-		if notBefore := job.QueuedNotBefore(); notBefore != nil {
-			if text != "" {
-				text += " · "
-			}
-			text += fmt.Sprintf(m.Text("qNotBefore"), notBefore.Local().Format(time.DateTime))
-		}
-		return text, false
-	}
-	if job.DirectExecutionUnknown(now) {
-		if job.HeartbeatAt == nil {
-			return m.Text("qHeartbeatNone"), true
-		}
-		return m.Text("qHeartbeatOld"), true
-	}
-	return "", false
-}
-
-func (m *Model) queueJobCard(c *ui.Context, job store.Job, canInspect bool) {
+func (m *Model) queuePRCard(c *ui.Context, view engine.PRView, canInspect bool) {
 	pal := dohnaPal(c)
-	now := time.Now()
-	detail, executionUnknown := m.queueJobDetail(job, now)
-	accent := pal.BorderStrong
-	statusBg, statusFg := pal.InputBg, pal.Text
-	switch job.Status {
-	case store.JobStatusRunning:
-		accent, statusBg, statusFg = dohnaCyan, dohnaCyan, dohnaInk
-	case store.JobStatusQueued:
-		accent, statusBg, statusFg = dohnaMagenta, dohnaMagenta, dohnaPureWhite
-	case store.JobStatusDone:
-		accent, statusBg, statusFg = dohnaLime, dohnaLime, dohnaInk
-	case store.JobStatusError:
-		accent, statusBg, statusFg = dohnaCoral, dohnaCoral, dohnaPureWhite
-	}
-
-	var durText string
-	if job.StartedAt != nil {
-		if job.FinishedAt != nil && job.FinishedAt.After(*job.StartedAt) {
-			durText = formatDurationSec(job.FinishedAt.Sub(*job.StartedAt).Seconds())
-		} else if job.Status == store.JobStatusRunning && !executionUnknown {
-			durText = formatDurationSec(now.Sub(*job.StartedAt).Seconds())
-		}
+	accent := dohnaMagenta
+	statusBg, statusFg := dohnaMagenta, dohnaPureWhite
+	key := view.Key.String()
+	var detail string
+	if prRetrying(view) && !view.At.IsZero() {
+		detail = fmt.Sprintf(m.Text("qNotBefore"), view.At.Local().Format(time.DateTime))
 	}
 
 	ui.Column(c).
-		Key(fmt.Sprintf("qjob:%d", job.ID)).
+		Key("qpr:"+key).
 		FillWidth().
 		Padding(10, 12, 10, 12).
 		Gap(6).
@@ -231,36 +236,87 @@ func (m *Model) queueJobCard(c *ui.Context, job store.Job, canInspect bool) {
 		}).
 		Children(func() {
 			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
-				ui.Text(c, fmt.Sprintf("#%d", job.ID)).FontSize(11).Bold().TextColor(pal.Muted).NoWrap()
-				dohnaSticker(c, jobStatusText(m, job.Status), statusBg, statusFg, 0)
-				dohnaCodePill(c, fmt.Sprintf("%s#%d", job.Repo, job.Number))
-				if durText != "" {
-					ui.Text(c, durText).FontSize(11).Bold().TextColor(pal.Dim).NoWrap()
+				dohnaSticker(c, m.Text("queued"), statusBg, statusFg, 0)
+				dohnaCodePill(c, key)
+				if view.Title != "" {
+					ui.Text(c, view.Title).FontSize(11.5).Bold().TextColor(pal.Text).Shrink(1).MinWidth(0).MaxLines(1).Ellipsis("...")
 				}
 				ui.Spacer(c)
 				if canInspect {
 					if dohnaButtonSmall(c, m.Text("qInspectPR"), variantSecondary).Clicked() {
-						m.JumpToPR(job.Repo, job.Number)
+						m.JumpToPR(view.Key.FullName(), view.Key.Number)
 					}
 				}
-				if job.Status == store.JobStatusError {
-					if dohnaButtonSmall(c, m.Text("retry"), variantPrimary).Clicked() {
-						id := job.ID
-						m.Run(func(ctx context.Context) error { return m.RetryJob(ctx, id) })
-					}
-					if dohnaButtonSmall(c, m.Text("discard"), variantDanger).Clicked() {
-						id := job.ID
-						m.Run(func(ctx context.Context) error { return m.DiscardJob(ctx, id) })
+				if prCanCancel(view) {
+					if dohnaButtonSmall(c, m.Text("cancel"), variantDanger).Clicked() {
+						m.Run(func(ctx context.Context) error { return m.Cancel(ctx, view.Key.FullName(), view.Key.Number) })
 					}
 				}
 			})
 			if detail != "" {
 				ui.Text(c, detail).FontSize(11.5).TextColor(pal.Muted)
 			}
-			if job.Error != "" {
-				ui.Text(c, firstLine(job.Error)).FontSize(11.5).Bold().TextColor(dohnaCoral)
+		})
+}
+
+func (m *Model) queueAttemptCard(c *ui.Context, attempt engine.AttemptView, canInspect, canRetry bool) {
+	pal := dohnaPal(c)
+	now := time.Now()
+	detail := queueAttemptDetail(m, attempt, now, true, false)
+	accent, statusBg, statusFg := attemptColors(pal, attempt)
+	repo, number := attemptPRParts(attempt)
+
+	var durText string
+	if !attempt.StartedAt.IsZero() {
+		if attempt.FinishedAt.After(attempt.StartedAt) {
+			durText = formatDurationSec(attempt.FinishedAt.Sub(attempt.StartedAt).Seconds())
+		} else if attemptRunning(attempt) {
+			durText = formatDurationSec(now.Sub(attempt.StartedAt).Seconds())
+		}
+	}
+
+	ui.Column(c).
+		Key("qattempt:"+attempt.ID).
+		FillWidth().
+		Padding(10, 12, 10, 12).
+		Gap(6).
+		Draw(func(p *ui.Painter, r ui.Rect) {
+			drawChamferSurface(p, r, 8, pal.Surface, pal.Border, accent, accentLeft, 3.5, false, false, ui.Transparent)
+		}).
+		Children(func() {
+			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
+				ui.Text(c, attempt.ID).FontSize(11).Bold().TextColor(pal.Muted).NoWrap()
+				dohnaSticker(c, attemptStatusText(m, attempt), statusBg, statusFg, 0)
+				if repo != "" {
+					dohnaCodePill(c, fmt.Sprintf("%s#%d", repo, number))
+				}
+				if durText != "" {
+					ui.Text(c, durText).FontSize(11).Bold().TextColor(pal.Dim).NoWrap()
+				}
+				ui.Spacer(c)
+				if canInspect && repo != "" {
+					if dohnaButtonSmall(c, m.Text("qInspectPR"), variantSecondary).Clicked() {
+						m.JumpToPR(repo, number)
+					}
+				}
+				if repo != "" && attemptRunning(attempt) {
+					if dohnaButtonSmall(c, m.Text("cancel"), variantDanger).Clicked() {
+						m.Run(func(ctx context.Context) error { return m.Cancel(ctx, repo, number) })
+					}
+				}
+				if repo != "" && canRetry {
+					if dohnaButtonSmall(c, m.Text("retry"), variantPrimary).Clicked() {
+						m.Run(func(ctx context.Context) error { return m.Retry(ctx, repo, number) })
+					}
+				}
+			})
+			if detail != "" {
+				ui.Text(c, detail).FontSize(11.5).TextColor(pal.Muted)
 			}
-			m.jobPublication(c, job)
+			if attemptError(attempt) && attempt.Error != "" {
+				ui.Text(c, firstLine(attempt.Error)).FontSize(11.5).Bold().TextColor(dohnaCoral)
+			}
+			m.attemptPublication(c, attempt)
 		})
 }
 
@@ -318,7 +374,7 @@ func (m *Model) renderConfigLoadState(c *ui.Context, freshness panelFreshness, p
 
 // --- STAGE 02: WATCHED REPOSITORIES & AUTHOR RULES ---
 
-func (m *Model) discoveredUnwatchedRepos(pulls []store.Pull) []string {
+func (m *Model) discoveredUnwatchedRepos(prs []engine.PRView) []string {
 	existing := map[string]bool{}
 	for _, r := range m.cfgForm.Repos {
 		if r.Name != "" {
@@ -327,11 +383,12 @@ func (m *Model) discoveredUnwatchedRepos(pulls []store.Pull) []string {
 	}
 	seen := map[string]bool{}
 	var out []string
-	for _, p := range pulls {
-		k := strings.ToLower(strings.TrimSpace(p.Repo))
-		if k != "" && !existing[k] && !seen[k] {
+	for _, view := range prs {
+		repo := view.Key.FullName()
+		k := strings.ToLower(strings.TrimSpace(repo))
+		if k != "" && k != "/" && !existing[k] && !seen[k] {
 			seen[k] = true
-			out = append(out, p.Repo)
+			out = append(out, repo)
 		}
 	}
 	sort.Strings(out)
@@ -929,23 +986,34 @@ func bucketPerfTimeline(samples []perf.Sample, end time.Time, bucketCount int, w
 	return out
 }
 
-// jobPerfTooltipLine is the one-line local-CPU summary appended to the
+func perfSysCPUAvg(p state.Perf) float64 {
+	if p.Samples == 0 {
+		return 0
+	}
+	return p.SysCPUSum / float64(p.Samples)
+}
+
+func perfSubprocCPUSec(p state.Perf) float64 { return float64(p.SubprocCPUMs) / 1000 }
+
+func perfToolSec(p state.Perf) float64 { return float64(p.ToolMs) / 1000 }
+
+// attemptPerfTooltipLine is the one-line local-CPU summary appended to the
 // token tooltip of a recent run.
-func jobPerfTooltipLine(p store.JobPerf) string {
+func attemptPerfTooltipLine(p state.Perf) string {
 	line := fmt.Sprintf("CPU: subproc %.1fs (%d, peak %d) · tools %.1fs (%d)",
-		p.SubprocCPUSec(), p.Subprocs, p.PeakSubprocs, p.ToolSec(), p.ToolCalls)
+		perfSubprocCPUSec(p), p.Subprocs, p.PeakSubprocs, perfToolSec(p), p.ToolCalls)
 	if p.Samples > 0 {
-		line += fmt.Sprintf(" · sys avg %.0f%% peak %.0f%% · margo peak %.0f%%", p.SysCPUAvg(), p.SysCPUPeak, p.MargoCPUPeak)
+		line += fmt.Sprintf(" · sys avg %.0f%% peak %.0f%% · margo peak %.0f%%", perfSysCPUAvg(p), p.SysCPUPeak, p.MargoCPUPeak)
 	}
 	return line
 }
 
-// jobPerfTooltip is the multi-line local-CPU breakdown of one recent run.
-func jobPerfTooltip(p store.JobPerf) string {
+// attemptPerfTooltip is the multi-line local-CPU breakdown of one recent run.
+func attemptPerfTooltip(p state.Perf) string {
 	tip := fmt.Sprintf("Subprocess CPU: %.1fs (%d started, peak %d)\nTool time: %.1fs (%d calls)",
-		p.SubprocCPUSec(), p.Subprocs, p.PeakSubprocs, p.ToolSec(), p.ToolCalls)
+		perfSubprocCPUSec(p), p.Subprocs, p.PeakSubprocs, perfToolSec(p), p.ToolCalls)
 	if p.Samples > 0 {
-		tip += fmt.Sprintf("\nSystem CPU: avg %.0f%%, peak %.0f%% · margo peak %.0f%%", p.SysCPUAvg(), p.SysCPUPeak, p.MargoCPUPeak)
+		tip += fmt.Sprintf("\nSystem CPU: avg %.0f%%, peak %.0f%% · margo peak %.0f%%", perfSysCPUAvg(p), p.SysCPUPeak, p.MargoCPUPeak)
 	}
 	return tip
 }
@@ -1011,11 +1079,12 @@ func (m *Model) telemetryLocalResources(c *ui.Context, pal dohnaPalette) {
 				var sysBars, margoBars []dohnaBarItem
 				for i, b := range buckets {
 					label := ""
-					if b.start.Minute()%15 == 0 {
-						label = b.start.Local().Format("15:04")
+					local := b.start.Local()
+					if local.Minute()%15 == 0 {
+						label = local.Format("15:04")
 					}
 					tooltip := fmt.Sprintf("%s · %s %s · margo %s · %s %d/%d · %s %d",
-						b.start.Local().Format("15:04"),
+						local.Format("15:04"),
 						m.Text("uSysCPU"), perfPercentText(b.sysPeak),
 						perfPercentText(b.margoPeak),
 						m.Text("uWorkerSlots"), b.workers, b.workerLimit,
@@ -1243,7 +1312,7 @@ func (m *Model) telemetryPage(c *ui.Context) {
 					for i := len(metrics.Recent) - 1; i >= 0; i-- {
 						rm := metrics.Recent[i]
 						tokColor := dohnaMagenta
-						if rm.Status == store.JobStatusError {
+						if rm.Status == "error" {
 							tokColor = dohnaCoral
 						}
 						hasRunUsage := rm.HasUsage || hasLegacyUsage(rm.Usage) || rm.OutputTokSec > 0
@@ -1252,21 +1321,21 @@ func (m *Model) telemetryPage(c *ui.Context) {
 							tokTooltip = fmt.Sprintf("%s#%d (%s)\nTokens: %s | Cache: %s", rm.Repo, rm.Number, rm.Model, formatTokens(rm.Usage.Total()), formatPercent(rm.CacheHitRate))
 						}
 						if rm.Perf != nil {
-							tokTooltip += fmt.Sprintf("\n%s", jobPerfTooltipLine(*rm.Perf))
+							tokTooltip += fmt.Sprintf("\n%s", attemptPerfTooltipLine(*rm.Perf))
 						}
-						tokBars = append(tokBars, dohnaBarItem{Key: fmt.Sprintf("tok:%d", rm.JobID), Value: float64(rm.Usage.Total()), Tooltip: tokTooltip, Color: tokColor})
+						tokBars = append(tokBars, dohnaBarItem{Key: fmt.Sprintf("tok:%s", rm.AttemptID), Value: float64(rm.Usage.Total()), Tooltip: tokTooltip, Color: tokColor})
 						cpuTooltip := fmt.Sprintf("%s#%d\n%s", rm.Repo, rm.Number, m.Text("uPerfMiss"))
 						var cpuVal float64
 						if rm.Perf != nil {
-							cpuVal = rm.Perf.SubprocCPUSec()
-							cpuTooltip = fmt.Sprintf("%s#%d\n%s", rm.Repo, rm.Number, jobPerfTooltip(*rm.Perf))
+							cpuVal = perfSubprocCPUSec(*rm.Perf)
+							cpuTooltip = fmt.Sprintf("%s#%d\n%s", rm.Repo, rm.Number, attemptPerfTooltip(*rm.Perf))
 						}
-						cpuBars = append(cpuBars, dohnaBarItem{Key: fmt.Sprintf("cpu:%d", rm.JobID), Value: cpuVal, Tooltip: cpuTooltip, Color: dohnaYellow})
+						cpuBars = append(cpuBars, dohnaBarItem{Key: fmt.Sprintf("cpu:%s", rm.AttemptID), Value: cpuVal, Tooltip: cpuTooltip, Color: dohnaYellow})
 						durTooltip := fmt.Sprintf("%s#%d\nDuration: %s | E2E: --", rm.Repo, rm.Number, formatDurationSec(rm.DurationSec))
 						if hasRunUsage && rm.OutputTokSec > 0 {
 							durTooltip = fmt.Sprintf("%s#%d\nDuration: %s | E2E: %.1f tok/s", rm.Repo, rm.Number, formatDurationSec(rm.DurationSec), rm.OutputTokSec)
 						}
-						durBars = append(durBars, dohnaBarItem{Key: fmt.Sprintf("dur:%d", rm.JobID), Value: rm.DurationSec, Tooltip: durTooltip, Color: dohnaCyan})
+						durBars = append(durBars, dohnaBarItem{Key: fmt.Sprintf("dur:%s", rm.AttemptID), Value: rm.DurationSec, Tooltip: durTooltip, Color: dohnaCyan})
 					}
 
 					ui.Row(c).FillWidth().Gap(14).Wrap().Children(func() {
@@ -1764,7 +1833,6 @@ func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay,
 	pal := dohnaPal(c)
 	intervalFallback, intervalSource := m.EffectiveFallback("watch.interval", "2m")
 	debounceFallback, debounceSource := m.EffectiveFallback("watch.debounce", "5m")
-	maxJobsFallback, maxJobsSource := m.EffectiveFallback("watch.max_jobs", "2")
 	jobTimeoutFallback, jobTimeoutSource := m.EffectiveFallback("watch.job_timeout", "45m")
 	hourFallback, _ := m.EffectiveFallback("watch.limits.per_hour", "3")
 	dayFallback, _ := m.EffectiveFallback("watch.limits.per_day", "20")
@@ -1818,14 +1886,6 @@ func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay,
 	})
 
 	ui.Row(c).FillWidth().Gap(14).Wrap().Children(func() {
-		if dohnaChoiceTile(c, m.Text("qMaxJobs"), &m.cfgForm.WatchMaxJobs, maxJobsFallback, m.choiceSourceLabel(maxJobsSource), [][2]string{
-			{"1", "1"},
-			{"2", "2"},
-			{"4", "4"},
-			{"8", "8"},
-		}) {
-			m.autoSaveForm()
-		}
 		if dohnaChoiceTile(c, m.Text("qJobTimeout"), &m.cfgForm.WatchTimeout, jobTimeoutFallback, m.choiceSourceLabel(jobTimeoutSource), [][2]string{
 			{"30m", "30m"},
 			{"45m", "45m"},

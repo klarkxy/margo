@@ -21,6 +21,34 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
+func TestProviderDialFailureIsTransportError(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := listener.Addr().String()
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	client := &Client{Provider: Provider{Name: "refused", Protocol: ProtocolOpenAIChat, BaseURL: "http://" + addr}}
+	got := error(nil)
+	for _, err := range client.Stream(context.Background(), Request{Model: "m", Messages: []Message{TextMessage("user", "hi")}}) {
+		got = err
+		break
+	}
+	if got == nil {
+		t.Fatal("expected dial failure")
+	}
+	var transportErr *TransportError
+	if !errors.As(got, &transportErr) {
+		t.Fatalf("dial failure type = %T (%v), want TransportError", got, got)
+	}
+	if errors.Is(got, context.Canceled) || errors.Is(got, context.DeadlineExceeded) {
+		t.Fatalf("dial failure unexpectedly classified as context error: %v", got)
+	}
+}
+
 func TestValidateBaseURLPolicy(t *testing.T) {
 	valid := []string{
 		"https://api.openai.com/v1",
@@ -432,5 +460,74 @@ func TestVerifyMagpieIdentityTimeoutIsTransientNotDeadlineExceeded(t *testing.T)
 	err = verifyMagpieIdentity(parentCtx, srv.URL, "inst-1", srv.Client())
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected parent context.DeadlineExceeded, got %v", err)
+	}
+}
+
+func TestRedirectPolicyAndCertErrorsAreNotTransportErrors(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/v1/chat/completions", http.StatusTemporaryRedirect)
+	}))
+	defer origin.Close()
+
+	client := &Client{Provider: Provider{Name: "p", Protocol: ProtocolOpenAIChat, BaseURL: origin.URL}}
+	var redirectErr error
+	for _, err := range client.Stream(context.Background(), Request{Model: "m", Messages: []Message{TextMessage("user", "hi")}}) {
+		redirectErr = err
+		break
+	}
+	if redirectErr == nil {
+		t.Fatal("expected redirect error")
+	}
+	var te *TransportError
+	if errors.As(redirectErr, &te) {
+		t.Fatalf("redirect policy error wrapped in TransportError: %v", redirectErr)
+	}
+
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer tlsSrv.Close()
+	tlsClient := &Client{Provider: Provider{Name: "tls", Protocol: ProtocolOpenAIChat, BaseURL: tlsSrv.URL}}
+	var certErr error
+	for _, err := range tlsClient.Stream(context.Background(), Request{Model: "m", Messages: []Message{TextMessage("user", "hi")}}) {
+		certErr = err
+		break
+	}
+	if certErr == nil {
+		t.Fatal("expected TLS certificate error")
+	}
+	if errors.As(certErr, &te) {
+		t.Fatalf("x509 cert error wrapped in TransportError: %v", certErr)
+	}
+}
+
+func TestMagpieDialAndProbeErrorsAreTransportErrors(t *testing.T) {
+	ResetMagpieCache()
+	t.Cleanup(ResetMagpieCache)
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := listener.Addr().String()
+	_ = listener.Close()
+
+	probeErr := verifyMagpieIdentity(context.Background(), "http://"+addr, "inst-1", nil)
+	var te *TransportError
+	if !errors.As(probeErr, &te) {
+		t.Fatalf("verifyMagpieIdentity dial error = %T (%v), want TransportError", probeErr, probeErr)
+	}
+
+	origBackoff := listModelsRetryBackoff
+	listModelsRetryBackoff = time.Millisecond
+	t.Cleanup(func() { listModelsRetryBackoff = origBackoff })
+
+	_, listErr := ListMagpieModels(context.Background(), Provider{Name: "magpie", BaseURL: "http://" + addr})
+	if !errors.As(listErr, &te) {
+		t.Fatalf("ListMagpieModels dial error = %T (%v), want TransportError", listErr, listErr)
 	}
 }

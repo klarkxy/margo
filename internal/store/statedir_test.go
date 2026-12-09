@@ -107,6 +107,31 @@ func TestMigrateLegacyStateDirKeepsNewWhenPresent(t *testing.T) {
 	}
 }
 
+func TestMigrateLegacyStateDirKeepsNewWhenV2Present(t *testing.T) {
+	for _, marker := range []string{"format.json", "margo.db.migrated"} {
+		t.Run(marker, func(t *testing.T) {
+			legacy, newDir := setupStateMigrationDirs(t)
+			writeStateFiles(t, legacy)
+			if err := os.MkdirAll(newDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(newDir, marker), []byte(`{"format":1}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			got, err := migrateLegacyStateDir(newDir)
+			if err != nil || got != newDir {
+				t.Fatalf("dir = %q err %v", got, err)
+			}
+			if _, err := os.Stat(filepath.Join(newDir, "margo.db")); !os.IsNotExist(err) {
+				t.Errorf("legacy margo.db moved into v2 dir with %s", marker)
+			}
+			if _, err := os.Stat(filepath.Join(legacy, "margo.db")); err != nil {
+				t.Errorf("legacy db should stay untouched when %s exists", marker)
+			}
+		})
+	}
+}
+
 func TestMoveStateFileCrossDeviceFallback(t *testing.T) {
 	from := t.TempDir()
 	to := t.TempDir()

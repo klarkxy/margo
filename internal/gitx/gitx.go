@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -96,6 +97,78 @@ func IsAuthFailure(output string) bool {
 		}
 	}
 	return false
+}
+
+var (
+	permanentHTTP4xx = regexp.MustCompile(`(?:the requested url returned error:|returned error:|http)\s*(?:400|401|403|404|410|422|451)\b`)
+	transientHTTP5xx = regexp.MustCompile(`the requested url returned error:\s*5\d\d`)
+)
+
+// TransientError marks a git network operation failure that is worth an
+// automatic retry. The wrapped error keeps the original command context.
+type TransientError struct{ Err error }
+
+func (e *TransientError) Error() string { return e.Err.Error() }
+func (e *TransientError) Unwrap() error { return e.Err }
+
+// IsTransient reports whether err is a git network transient.
+func IsTransient(err error) bool {
+	var transient *TransientError
+	return errors.As(err, &transient)
+}
+
+// IsTransientOutput reports whether git stderr/stdout text has the shape of
+// a transport failure rather than an authentication or repository error.
+func IsTransientOutput(output string) bool {
+	s := strings.ToLower(output)
+	if IsAuthFailure(output) {
+		return false
+	}
+	if permanentHTTP4xx.MatchString(s) {
+		return false
+	}
+	for _, needle := range []string{
+		"repository not found",
+		"permission denied",
+		"access denied",
+		"forbidden",
+	} {
+		if strings.Contains(s, needle) {
+			return false
+		}
+	}
+	for _, needle := range []string{
+		"rpc failed",
+		"curl ",
+		"early eof",
+		"unexpected disconnect",
+		"the remote end hung up unexpectedly",
+		"could not resolve host",
+		"temporary failure in name resolution",
+		"connection reset",
+		"connection was reset",
+		"connection was aborted",
+		"connection closed by",
+		"broken pipe",
+		"network is unreachable",
+		"connection timed out",
+		"operation timed out",
+		"failed to connect",
+		"ssl_",
+		"tls_",
+		"tls handshake",
+		"tls:",
+		"schannel",
+		"gnutls",
+		"fetch-pack: unexpected",
+		"returned error: 429",
+		"http 429",
+	} {
+		if strings.Contains(s, needle) {
+			return true
+		}
+	}
+	return transientHTTP5xx.MatchString(s)
 }
 
 // IsCachedCloneDir reports whether dir lies inside Margo's managed cached-clone

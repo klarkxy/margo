@@ -189,7 +189,11 @@ func ensureCachedRepoClone(ctx context.Context, owner, repo string) (string, err
 		if message == "" {
 			message = runErr.Error()
 		}
-		return "", fmt.Errorf("git clone %s/%s: %s (credentials come from gh; run gh auth login or gh auth setup-git for private repositories)", owner, repo, message)
+		cloneErr := fmt.Errorf("git clone %s/%s: %s (credentials come from gh; run gh auth login or gh auth setup-git for private repositories)", owner, repo, message)
+		if ctx.Err() == nil && gitx.IsTransientOutput(message) {
+			return "", &gitx.TransientError{Err: cloneErr}
+		}
+		return "", cloneErr
 	}
 	if err := os.Rename(tmp, dir); err != nil {
 		_ = os.RemoveAll(tmp)

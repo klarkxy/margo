@@ -177,6 +177,9 @@ func (c *Client) post(ctx context.Context, protocol string, payload any, session
 	}
 	resp, err := httpClient.Do(req)
 	if err != nil {
+		if isTransientTransportError(err) {
+			return nil, &TransportError{Err: err}
+		}
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {

@@ -7,7 +7,6 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
-	"github.com/klarkxy/margo/internal/store"
 )
 
 func TestWindowControlsRemainReachableAndSeparateFromQuit(t *testing.T) {
@@ -16,7 +15,7 @@ func TestWindowControlsRemainReachableAndSeparateFromQuit(t *testing.T) {
 			t.Run(fmt.Sprintf("%s/%dx%d", language, size[0], size[1]), func(t *testing.T) {
 				m := NewModel(&fakeClient{status: api.Status{
 					Language: language, Version: "0.1.0",
-					Jobs: map[string]int{store.JobStatusError: 1},
+					Attempts: map[string]int{"failed": 1},
 				}})
 				client := m.client.(*fakeClient)
 				client.status.Watch.Hour, client.status.Watch.HourLimit = 12, 1000

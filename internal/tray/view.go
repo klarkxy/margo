@@ -8,9 +8,12 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/runner"
+	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -84,12 +87,7 @@ func matchesTab(item PRItem, tab int) bool {
 	case 1:
 		return item.hasDraftWork() || len(item.publishingDrafts) != 0
 	case 2:
-		for _, j := range item.Jobs {
-			if j.Status == store.JobStatusRunning || j.Status == store.JobStatusQueued {
-				return true
-			}
-		}
-		return false
+		return item.View.Running != nil || prQueuedOrRetrying(item.View)
 	case 3:
 		return item.Badge == BadgeError
 	default:
@@ -116,7 +114,7 @@ func matchesQuery(item PRItem, q string) bool {
 }
 
 func (m *Model) View(c *ui.Context) {
-	status, jobs, _, drafts, lastErr, online, refresh := m.refreshSnapshot()
+	status, attempts, prs, drafts, lastErr, online, refresh := m.refreshSnapshot()
 	offlineLabel := ""
 	if !online {
 		offlineLabel = refresh.offlineLabel(lastErr)
@@ -157,14 +155,14 @@ func (m *Model) View(c *ui.Context) {
 	}).Children(func() {
 		ui.Column(c).Fill().Children(func() {
 			m.topBar(c, status, online, offlineLabel)
-			m.tickerBar(c, status, jobs, drafts, online, offlineLabel, lastErr)
+			m.tickerBar(c, status, attempts, prs, drafts, online, offlineLabel, lastErr)
 			if online {
 				if warning := m.serviceVersionWarning(status); warning != "" {
 					ui.Text(c, warning).PaddingX(18).PaddingY(2).FontSize(11).Bold().TextColor(pal.Text)
 				}
 			}
 			m.refreshWarnings(c, online, refresh)
-			m.navBar(c, jobs, drafts)
+			m.navBar(c, attempts, prs, drafts)
 			switch m.ActivePage() {
 			case PageRepos:
 				m.reposPage(c)
@@ -175,9 +173,9 @@ func (m *Model) View(c *ui.Context) {
 			default:
 				var filtered []RepoGroup
 				ui.Split(c, &m.sidebarWidth, func() {
-					filtered = m.sidebar(c, jobs, allGroups, drafts)
+					filtered = m.sidebar(c, attempts, prs, allGroups, drafts)
 				}, func() {
-					m.detail(c, jobs, allGroups, filtered)
+					m.detail(c, allGroups, filtered)
 				}).Grow(1)
 			}
 			m.publishDialog(c)
@@ -225,7 +223,7 @@ func (m *Model) topBar(c *ui.Context, status api.Status, online bool, offlineLab
 					m.quotaBadge(c, status)
 				}
 				ui.Row(c).Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
-					if status.Jobs[store.JobStatusError] > 0 {
+					if m.hasRelevantErrorPR() {
 						if dohnaButtonSmall(c, m.Text("retryAll"), variantDanger).Clicked() {
 							m.Run(m.RetryAll)
 						}
@@ -329,11 +327,10 @@ func (m *Model) serviceBuildLabel(status api.Status) string {
 	if build == "" || build == "unknown" {
 		build = m.Text("serviceUnknownVersion")
 	}
-	schema := m.Text("serviceUnknownVersion")
-	if status.SchemaVersion > 0 {
-		schema = fmt.Sprint(status.SchemaVersion)
+	if status.APIVersion > 0 {
+		return fmt.Sprintf(m.Text("serviceBuildAPI"), build, status.APIVersion)
 	}
-	return fmt.Sprintf(m.Text("serviceBuild"), build, schema)
+	return fmt.Sprintf(m.Text("serviceBuild"), build)
 }
 
 func (m *Model) serviceVersionWarning(status api.Status) string {
@@ -396,21 +393,24 @@ func (m *Model) quotaMeterButton(c *ui.Context, label string, used, limit int, c
 	}
 }
 
-func (m *Model) tickerBar(c *ui.Context, status api.Status, jobs []store.Job, drafts []store.DraftSummary, online bool, offlineLabel string, lastErr error) {
+func (m *Model) tickerBar(c *ui.Context, status api.Status, attempts []engine.AttemptView, prs []engine.PRView, drafts []store.DraftSummary, online bool, offlineLabel string, lastErr error) {
 	pal := dohnaPal(c)
 	var running, queued, pending, errCount int
 	resolved := resolvedDrafts(drafts)
-	for _, job := range jobs {
-		switch {
-		case job.Status == store.JobStatusRunning:
+	for _, attempt := range attempts {
+		if attemptRunning(attempt) {
 			running++
-		case job.Status == store.JobStatusQueued:
+		}
+	}
+	for _, view := range prs {
+		if prQueuedOrRetrying(view) {
 			queued++
-		case relevantError(job, resolved):
+		}
+		if relevantError(view, resolved) {
 			errCount++
 		}
 	}
-	publishing := m.publishingDraftIDs(jobs, drafts)
+	publishing := m.publishingDraftIDs(prs, drafts)
 	for _, d := range drafts {
 		if actionableDraft(d, publishing) {
 			pending++
@@ -594,8 +594,8 @@ func (m *Model) refreshWarningMessages(online bool, refresh refreshState) []stri
 		label string
 		state panelFreshness
 	}{
-		{"jobs", refresh.jobs},
-		{"pull requests", refresh.pulls},
+		{"attempts", refresh.attempts},
+		{"prs", refresh.prs},
 		{"refreshDrafts", refresh.drafts},
 		{"navTelemetry", refresh.metrics},
 	} {
@@ -630,7 +630,7 @@ func (m *Model) tickerMetric(c *ui.Context, label string, count int, highlight u
 
 // --- STAGE 01: UNIFIED REVIEW WORKBENCH (Enqueue + Queue + PR Inspector) ---
 
-func (m *Model) sidebar(c *ui.Context, jobs []store.Job, allGroups []RepoGroup, drafts []store.DraftSummary) []RepoGroup {
+func (m *Model) sidebar(c *ui.Context, attempts []engine.AttemptView, prs []engine.PRView, allGroups []RepoGroup, drafts []store.DraftSummary) []RepoGroup {
 	pal := dohnaPal(c)
 	cfgSnap, _ := m.ConfigAndMetrics()
 	var filtered []RepoGroup
@@ -659,7 +659,7 @@ func (m *Model) sidebar(c *ui.Context, jobs []store.Job, allGroups []RepoGroup, 
 			})
 
 			if m.WBMode() == 1 {
-				m.sidebarJobsQueue(c, jobs, allGroups, resolvedDrafts(drafts))
+				m.sidebarJobsQueue(c, attempts, prs, allGroups, resolvedDrafts(drafts))
 				filtered = allGroups
 				return
 			}
@@ -806,13 +806,16 @@ func (m *Model) sidebarEnqueueBox(c *ui.Context, cfg store.Config) {
 		})
 }
 
-func (m *Model) sidebarJobsQueue(c *ui.Context, jobs []store.Job, allGroups []RepoGroup, resolved map[string]bool) {
-	pal := dohnaPal(c)
+func (m *Model) sidebarJobsQueue(c *ui.Context, attempts []engine.AttemptView, prs []engine.PRView, allGroups []RepoGroup, resolved map[string]bool) {
 	reviewable := map[string]bool{}
 	for _, g := range allGroups {
 		for _, it := range g.Items {
-			reviewable[strings.ToLower(it.Repo)+"#"+fmt.Sprint(it.Number)] = true
+			reviewable[prKeyForParts(it.Repo, it.Number)] = true
 		}
+	}
+	prByKey := make(map[string]engine.PRView, len(prs))
+	for _, view := range prs {
+		prByKey[prKeyForParts(view.Key.FullName(), view.Key.Number)] = view
 	}
 
 	dohnaSegmented(c, &m.queueFilter, []string{
@@ -826,18 +829,27 @@ func (m *Model) sidebarJobsQueue(c *ui.Context, jobs []store.Job, allGroups []Re
 	ui.Scroll(c).Grow(1).Children(func() {
 		ui.Column(c).Gap(8).Padding(0, 4, 8, 0).Children(func() {
 			shown := 0
-			for _, job := range jobs {
-				if !matchesQueueFilter(job, m.queueFilter, resolved) {
+			for _, entry := range queueEntries(attempts, prs) {
+				if !matchesQueueFilter(entry, m.queueFilter, resolved) {
 					continue
 				}
 				shown++
-				canInspect := reviewable[strings.ToLower(job.Repo)+"#"+fmt.Sprint(job.Number)]
-				m.queueJobCard(c, job, canInspect)
+				if entry.pr != nil {
+					view := *entry.pr
+					canInspect := reviewable[prKeyForParts(view.Key.FullName(), view.Key.Number)]
+					m.queuePRCard(c, view, canInspect)
+					continue
+				}
+				attempt := *entry.attempt
+				repo, number := attemptPRParts(attempt)
+				prKey := prKeyForParts(repo, number)
+				canInspect := reviewable[prKey]
+				canRetry := canRetryAttempt(attempt, prByKey[prKey], resolved)
+				m.queueAttemptCard(c, attempt, canInspect, canRetry)
 			}
 			if shown == 0 {
 				m.sidebarEmpty(c, m.Text("qNoJobs"))
 			}
-			_ = pal
 		})
 	})
 }
@@ -901,13 +913,7 @@ func (m *Model) sidebarItemCard(c *ui.Context, item PRItem, selected bool) {
 		label = fmt.Sprintf("#%d", item.Number)
 	}
 
-	var errJobID int64
-	for _, j := range item.Jobs {
-		if j.Status == store.JobStatusError && relevantError(j, nil) {
-			errJobID = j.ID
-			break
-		}
-	}
+	hasError := item.Badge == BadgeError
 
 	leftCol := pal.BorderStrong
 	if item.Badge == BadgePending {
@@ -963,7 +969,7 @@ func (m *Model) sidebarItemCard(c *ui.Context, item PRItem, selected bool) {
 						TextColor(pal.Text).
 						MaxLines(2).
 						Ellipsis("...")
-					if errJobID == 0 && item.HasDraft {
+					if !hasError && item.HasDraft {
 						if kept, postable := m.postableCountsSummary(item.Summary); postable > 0 {
 							ui.Text(c, fmt.Sprintf(m.Text("keptCount"), kept, postable)).FontSize(10.5).Bold().TextColor(pal.Dim)
 						}
@@ -974,17 +980,12 @@ func (m *Model) sidebarItemCard(c *ui.Context, item PRItem, selected bool) {
 				selectClicked = true
 			}
 
-			if errJobID > 0 {
+			if hasError {
 				ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
 					ui.Text(c, "ERROR").FontSize(10.5).Bold().TextColor(dohnaCoral)
 					ui.Spacer(c)
 					if dohnaButtonSmall(c, m.Text("retry"), variantPrimary).Clicked() {
-						id := errJobID
-						m.Run(func(ctx context.Context) error { return m.RetryJob(ctx, id) })
-					}
-					if dohnaButtonSmall(c, m.Text("discard"), variantDanger).Clicked() {
-						id := errJobID
-						m.Run(func(ctx context.Context) error { return m.DiscardJob(ctx, id) })
+						m.Run(func(ctx context.Context) error { return m.Retry(ctx, item.Repo, item.Number) })
 					}
 				})
 			}
@@ -998,7 +999,7 @@ func (m *Model) sidebarItemCard(c *ui.Context, item PRItem, selected bool) {
 	}
 }
 
-func (m *Model) detail(c *ui.Context, jobs []store.Job, allGroups, filtered []RepoGroup) {
+func (m *Model) detail(c *ui.Context, allGroups, filtered []RepoGroup) {
 	pal := dohnaPal(c)
 	target := m.notificationView()
 	var item PRItem
@@ -1018,7 +1019,7 @@ func (m *Model) detail(c *ui.Context, jobs []store.Job, allGroups, filtered []Re
 			m.Select(item.Repo, item.Number)
 		}
 	}
-	showObject := target != nil && (target.loading || target.draft != nil || target.job != nil)
+	showObject := target != nil && (target.loading || target.draft != nil || target.attempt != nil)
 
 	ui.Scroll(c).Fill().Background(pal.Canvas).Children(func() {
 		ui.Column(c).Padding(20, 24, 28, 24).Gap(18).Children(func() {
@@ -1048,8 +1049,18 @@ func (m *Model) detail(c *ui.Context, jobs []store.Job, allGroups, filtered []Re
 
 			key := fmt.Sprintf("detail:%s#%d", item.Repo, item.Number)
 			ui.Column(c).Key(key).Gap(16).Transition(dohnaPanelTransition).Children(func() {
+				var fullLoaded bool
+				var fullErr error
+				if item.HasDraft {
+					var full store.Draft
+					full, fullLoaded, fullErr = m.fullDraftFor(item.Summary)
+					if fullLoaded {
+						item.Draft = full
+						item.HasFullDraft = true
+					}
+				}
 				m.heroPRCard(c, item)
-				m.jobList(c, item)
+				m.attemptList(c, item)
 				recentID, recent := m.recentPublishFeedback(item.Repo, item.Number)
 				if len(item.PendingDrafts) != 0 {
 					ui.Text(c, m.Text("reconciliationPending")).FontSize(13).TextColor(pal.Text)
@@ -1070,13 +1081,10 @@ func (m *Model) detail(c *ui.Context, jobs []store.Job, allGroups, filtered []Re
 					}
 				}
 				if item.HasDraft {
-					full, loaded, ferr := m.fullDraftFor(item.Summary)
 					switch {
-					case ferr != nil:
-						ui.Text(c, ferr.Error()).FontSize(12).TextColor(dohnaCoral)
-					case loaded:
-						item.Draft = full
-						item.HasFullDraft = true
+					case fullErr != nil:
+						ui.Text(c, fullErr.Error()).FontSize(12).TextColor(dohnaCoral)
+					case fullLoaded:
 						m.draftView(c, item)
 					default:
 						ui.Text(c, m.Text("notificationLoading")).FontSize(12).TextColor(pal.Dim)
@@ -1123,13 +1131,22 @@ func (m *Model) heroPRCard(c *ui.Context, item PRItem) {
 				if item.Author != "" {
 					dohnaSticker(c, "@"+item.Author, pal.InputBg, pal.Muted, 0)
 				}
-				if item.HasDraft && item.Draft.FullReason != "" {
+				fullReason := item.Summary.FullReason
+				if fullReason == "" {
+					fullReason = item.Draft.FullReason
+				}
+				if item.HasDraft && fullReason != "" {
 					dohnaSticker(c, m.Text("fullReview"), dohnaMagenta, dohnaPureWhite, -1)
-					ui.Text(c, item.Draft.FullReason).FontSize(12).Bold().TextColor(pal.Muted)
+					ui.Text(c, fullReason).FontSize(12).Bold().TextColor(pal.Muted)
 				}
 				ui.Spacer(c)
 				if item.HasDraft {
 					m.publishButton(c, item.Summary.ID)
+				}
+				if prCanCancel(item.View) {
+					if dohnaButtonSmall(c, m.Text("cancel"), variantDanger).Clicked() {
+						m.Run(func(ctx context.Context) error { return m.Cancel(ctx, item.Repo, item.Number) })
+					}
 				}
 				if strings.HasPrefix(item.HTMLURL, "https://") || strings.HasPrefix(item.HTMLURL, "http://") {
 					ui.Link(c, m.Text("openGitHub")+" ->", item.HTMLURL).
@@ -1166,51 +1183,82 @@ func (m *Model) heroPRCard(c *ui.Context, item PRItem) {
 		})
 }
 
-func (m *Model) jobList(c *ui.Context, item PRItem) {
-	if len(item.Jobs) == 0 {
+func (m *Model) attemptList(c *ui.Context, item PRItem) {
+	if len(item.Attempts) == 0 {
 		return
 	}
 	ui.Column(c).FillWidth().Gap(8).Children(func() {
-		for _, job := range item.Jobs {
-			job := job
-			m.jobRow(c, job, true)
+		for _, attempt := range item.Attempts {
+			attempt := attempt
+			m.attemptRow(c, attempt, true, canRetryAttempt(attempt, item.View, nil))
 		}
 	})
 }
 
-func jobStatusText(m *Model, status string) string {
-	switch status {
-	case store.JobStatusRunning:
+func attemptStatusText(m *Model, attempt engine.AttemptView) string {
+	switch attempt.Outcome {
+	case "":
 		return m.Text("running")
-	case store.JobStatusQueued:
-		return m.Text("queued")
-	case store.JobStatusError:
-		return m.Text("error")
-	case store.JobStatusDone:
+	case state.OutcomeSucceeded:
 		return m.Text("qDone")
+	case state.OutcomeFailed:
+		return m.Text("error")
+	case state.OutcomeTimedOut:
+		return m.Text("outcomeTimedOut")
+	case state.OutcomeSuperseded:
+		return m.Text("outcomeSuperseded")
+	case state.OutcomeStopped:
+		return m.Text("outcomeStopped")
+	case state.OutcomeInterrupted:
+		return m.Text("outcomeInterrupted")
 	default:
-		return strings.ToUpper(status)
+		return attempt.Outcome
 	}
 }
 
-func (m *Model) jobRow(c *ui.Context, job store.Job, canManage bool) {
-	pal := dohnaPal(c)
-	detail, executionUnknown := m.queueJobDetail(job, time.Now())
-	accent := pal.BorderStrong
-	statusBg, statusFg := pal.InputBg, pal.Text
-	switch job.Status {
-	case store.JobStatusRunning:
-		accent, statusBg, statusFg = dohnaCyan, dohnaCyan, dohnaInk
-	case store.JobStatusQueued:
-		accent, statusBg, statusFg = dohnaMagenta, dohnaMagenta, dohnaPureWhite
-	case store.JobStatusDone:
-		accent, statusBg, statusFg = dohnaLime, dohnaLime, dohnaInk
-	case store.JobStatusError:
-		accent, statusBg, statusFg = dohnaCoral, dohnaCoral, dohnaPureWhite
+func queueAttemptDetail(m *Model, attempt engine.AttemptView, now time.Time, includeStage, includeElapsed bool) string {
+	var parts []string
+	if attemptRunning(attempt) {
+		if includeStage && attempt.Stage != "" {
+			parts = append(parts, attempt.Stage)
+		}
+		if includeElapsed && !attempt.StartedAt.IsZero() && !now.Before(attempt.StartedAt) {
+			parts = append(parts, formatDurationSec(now.Sub(attempt.StartedAt).Seconds()))
+		}
+	} else if includeElapsed && !attempt.StartedAt.IsZero() && attempt.FinishedAt.After(attempt.StartedAt) {
+		parts = append(parts, formatDurationSec(attempt.FinishedAt.Sub(attempt.StartedAt).Seconds()))
 	}
+	if attempt.Retry > 0 {
+		parts = append(parts, fmt.Sprintf(m.Text("qRetryCount"), attempt.Retry))
+	}
+	if attempt.Model != "" {
+		parts = append(parts, shortModelName(attempt.Model))
+	}
+	return strings.Join(parts, " · ")
+}
+
+func attemptColors(pal dohnaPalette, attempt engine.AttemptView) (accent, statusBg, statusFg ui.Color) {
+	accent = pal.BorderStrong
+	statusBg, statusFg = pal.InputBg, pal.Text
+	switch {
+	case attemptRunning(attempt):
+		return dohnaCyan, dohnaCyan, dohnaInk
+	case attemptDone(attempt):
+		return dohnaLime, dohnaLime, dohnaInk
+	case attemptError(attempt):
+		return dohnaCoral, dohnaCoral, dohnaPureWhite
+	}
+	return accent, statusBg, statusFg
+}
+
+func (m *Model) attemptRow(c *ui.Context, attempt engine.AttemptView, canCancel, canRetry bool) {
+	pal := dohnaPal(c)
+	detail := queueAttemptDetail(m, attempt, time.Now(), false, true)
+	accent, statusBg, statusFg := attemptColors(pal, attempt)
+	repo, number := attemptPRParts(attempt)
 
 	ui.Column(c).
-		Key(fmt.Sprintf("job:%d", job.ID)).
+		Key("attempt:"+attempt.ID).
 		FillWidth().
 		Padding(10, 14, 10, 14).
 		Gap(6).
@@ -1219,29 +1267,32 @@ func (m *Model) jobRow(c *ui.Context, job store.Job, canManage bool) {
 		}).
 		Children(func() {
 			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, fmt.Sprintf("#%d", job.ID)).FontSize(11.5).Bold().TextColor(pal.Muted).NoWrap()
+				ui.Text(c, attempt.ID).FontSize(11.5).Bold().TextColor(pal.Muted).NoWrap()
 				ui.Row(c).Gap(5).AlignItems(ui.Center).Children(func() {
-					if job.Status == store.JobStatusRunning && !executionUnknown && m.WindowVisible() {
+					if attemptRunning(attempt) && m.WindowVisible() {
 						ui.Spinner(c).Size(11, 11).TextColor(dohnaCyan)
 					}
-					dohnaSticker(c, jobStatusText(m, job.Status), statusBg, statusFg, 0)
+					dohnaSticker(c, attemptStatusText(m, attempt), statusBg, statusFg, 0)
 				})
-				if job.Stage != "" {
-					stagePill := dohnaCodePill(c, job.Stage)
-					if job.StageChangedAt != nil {
-						stagePill.Tooltip(fmt.Sprintf(m.Text("stageChangedAt"), job.StageChangedAt.Local().Format("2006-01-02 15:04:05")))
+				if attempt.Stage != "" {
+					stagePill := dohnaCodePill(c, attempt.Stage)
+					if !attempt.StageAt.IsZero() {
+						stagePill.Tooltip(fmt.Sprintf(m.Text("stageChangedAt"), attempt.StageAt.Local().Format("2006-01-02 15:04:05")))
 					}
 				}
-				if job.StartedAt != nil {
-					ui.Text(c, job.StartedAt.Format("15:04:05")).FontSize(11).TextColor(pal.Dim).NoWrap()
+				if !attempt.StartedAt.IsZero() {
+					ui.Text(c, attempt.StartedAt.Local().Format("15:04:05")).FontSize(11).TextColor(pal.Dim).NoWrap()
 				}
 				ui.Spacer(c)
-				if canManage && job.Status == store.JobStatusError && relevantError(job, nil) {
-					if dohnaButtonSmall(c, m.Text("retry"), variantPrimary).Clicked() {
-						m.Run(func(ctx context.Context) error { return m.RetryJob(ctx, job.ID) })
-					}
-					if dohnaButtonSmall(c, m.Text("discard"), variantDanger).Clicked() {
-						m.Run(func(ctx context.Context) error { return m.DiscardJob(ctx, job.ID) })
+				if repo != "" {
+					if canCancel && attemptRunning(attempt) {
+						if dohnaButtonSmall(c, m.Text("cancel"), variantDanger).Clicked() {
+							m.Run(func(ctx context.Context) error { return m.Cancel(ctx, repo, number) })
+						}
+					} else if canRetry {
+						if dohnaButtonSmall(c, m.Text("retry"), variantPrimary).Clicked() {
+							m.Run(func(ctx context.Context) error { return m.Retry(ctx, repo, number) })
+						}
 					}
 				}
 			})
@@ -1249,35 +1300,39 @@ func (m *Model) jobRow(c *ui.Context, job store.Job, canManage bool) {
 			if detail != "" {
 				ui.Text(c, detail).FontSize(11.5).TextColor(pal.Muted)
 			}
-			if job.Status == store.JobStatusError && job.Error != "" {
-				ui.Text(c, firstLine(job.Error)).FontSize(12).Bold().TextColor(dohnaCoral)
+			if attemptError(attempt) && attempt.Error != "" {
+				ui.Text(c, firstLine(attempt.Error)).FontSize(12).Bold().TextColor(dohnaCoral)
 			}
-			m.jobPublication(c, job)
+			m.attemptPublication(c, attempt)
 		})
 }
 
-func (m *Model) jobPublication(c *ui.Context, job store.Job) {
+func (m *Model) attemptPublication(c *ui.Context, attempt engine.AttemptView) {
 	pal := dohnaPal(c)
-	switch job.PublishStatus {
-	case store.JobPublishPosted:
-		ui.Text(c, m.Text("autoPostPosted")).FontSize(12).Bold().TextColor(pal.Text)
-	case store.JobPublishFailed:
-		ui.Text(c, m.Text("autoPostFailed")).FontSize(12).Bold().TextColor(dohnaCoral)
-		if job.PublishError != "" {
-			ui.Text(c, firstLine(job.PublishError)).FontSize(12).TextColor(dohnaCoral)
-		}
-	case store.JobPublishNone:
-		if showNoAutoPost(job) {
+	if attempt.Publish == nil {
+		if showNoAutoPost(attempt) {
 			ui.Text(c, m.Text("autoPostNone")).FontSize(12).TextColor(pal.Muted)
 		}
+		return
 	}
-	for _, warning := range job.PublishWarnings {
+	switch attempt.Publish.Status {
+	case "posted":
+		ui.Text(c, m.Text("autoPostPosted")).FontSize(12).Bold().TextColor(pal.Text)
+	case "failed":
+		ui.Text(c, m.Text("autoPostFailed")).FontSize(12).Bold().TextColor(dohnaCoral)
+		if attempt.Publish.Error != "" {
+			ui.Text(c, firstLine(attempt.Publish.Error)).FontSize(12).TextColor(dohnaCoral)
+		}
+	case "skipped":
+		ui.Text(c, m.Text("autoPostSkipped")).FontSize(12).TextColor(pal.Muted)
+	}
+	for _, warning := range attempt.Publish.Warnings {
 		ui.Text(c, warning).FontSize(12).TextColor(pal.Text)
 	}
 }
 
-func showNoAutoPost(job store.Job) bool {
-	return job.Kind == store.JobKindWatch && job.Status == store.JobStatusDone
+func showNoAutoPost(attempt engine.AttemptView) bool {
+	return attempt.Trigger == policy.TriggerWatch && attemptDone(attempt) && attempt.Publish == nil
 }
 
 func (m *Model) draftView(c *ui.Context, item PRItem) {

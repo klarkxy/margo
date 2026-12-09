@@ -503,8 +503,12 @@ func TestListModelsAttemptTimeoutRespectsCallerBudget(t *testing.T) {
 	defer func() { listModelsAttemptCap = short }()
 	if _, err := listMagpieModelsOnce(context.Background(), Provider{BaseURL: server2.URL, APIKey: "k"}); err == nil {
 		t.Fatal("expected the fixed cap to fire without a caller deadline")
-	} else if _, ok := err.(listModelsTimeoutError); !ok {
-		t.Fatalf("want listModelsTimeoutError, got %T %v", err, err)
+	} else {
+		var timeoutErr listModelsTimeoutError
+		var transportErr *TransportError
+		if !errors.As(err, &timeoutErr) || !errors.As(err, &transportErr) {
+			t.Fatalf("want TransportError wrapping listModelsTimeoutError, got %T %v", err, err)
+		}
 	}
 }
 
@@ -522,7 +526,9 @@ func TestListModelsAttemptCapAppliesDespiteGenerousCallerDeadline(t *testing.T) 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	_, err := listMagpieModelsOnce(ctx, Provider{BaseURL: server.URL, APIKey: "k"})
-	if _, ok := err.(listModelsTimeoutError); !ok {
-		t.Fatalf("want listModelsTimeoutError despite generous caller deadline, got %T %v", err, err)
+	var timeoutErr listModelsTimeoutError
+	var transportErr *TransportError
+	if !errors.As(err, &timeoutErr) || !errors.As(err, &transportErr) {
+		t.Fatalf("want TransportError wrapping listModelsTimeoutError despite generous caller deadline, got %T %v", err, err)
 	}
 }

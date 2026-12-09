@@ -54,6 +54,12 @@ func runServeStatus(ctx context.Context, stdout, stderr io.Writer) int {
 		build = "unknown"
 	}
 	fmt.Fprintf(stdout, "Service build: %s\n", build)
+	if status.APIVersion > 0 {
+		fmt.Fprintf(stdout, "API version: %d\n", status.APIVersion)
+	}
+	if status.FormatVersion > 0 {
+		fmt.Fprintf(stdout, "State format: %d\n", status.FormatVersion)
+	}
 	if snapshot, err := client.Perf(ctx); err == nil {
 		system := "n/a"
 		if snapshot.Live.SystemCPU >= 0 {
@@ -66,24 +72,40 @@ func runServeStatus(ctx context.Context, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "Load: system %s, margo %.0f%%, subprocesses %d active, workers %d/%d, memory %.0f MB, priority %s\n",
 			system, snapshot.Live.MargoCPU, snapshot.Live.SubprocsActive, snapshot.Live.Workers, snapshot.Live.WorkerLimit, snapshot.Live.MemoryMB, priority)
 	}
-	if status.SchemaVersion > 0 {
-		fmt.Fprintf(stdout, "Database schema: %d\n", status.SchemaVersion)
-	} else {
-		fmt.Fprintln(stdout, "Database schema: unknown")
+	fmt.Fprintf(stdout, "Readiness: %s\n", status.Readiness)
+	paused := "no"
+	if status.Paused {
+		paused = "yes (watch discovery paused)"
 	}
+	fmt.Fprintf(stdout, "Paused: %s\n", paused)
+	fmt.Fprintf(stdout, "Running: %d/%d, ready: %d\n", status.Running, status.Concurrency, status.Ready)
+	if len(status.Attempts) > 0 {
+		fmt.Fprint(stdout, "Attempts:")
+		for _, outcome := range []string{"succeeded", "failed", "timed_out", "stopped", "superseded", "interrupted", "running"} {
+			if n := status.Attempts[outcome]; n > 0 {
+				fmt.Fprintf(stdout, " %s=%d", outcome, n)
+			}
+		}
+		fmt.Fprintln(stdout)
+	}
+	fmt.Fprintf(stdout, "Watch quota: %d/%d this hour, %d/%d today\n", status.Watch.Hour, status.Watch.HourLimit, status.Watch.Day, status.Watch.DayLimit)
 	if health := status.Health; health != nil {
 		printDaemonHealth(stdout, health)
 	}
+	for _, access := range status.RepoAccess {
+		fmt.Fprintf(stdout, "Repo %s: read pulls %s, write review %s\n", access.Repo, access.ReadPulls, access.WriteReview)
+	}
 	switch status.Compatibility() {
 	case api.ServiceSchemaOlder:
-		fmt.Fprintln(stderr, "The service reports an older database schema. Back up the database before restarting with the updated CLI; a backup made after migration cannot be used to roll back the schema.")
+		fmt.Fprintln(stderr, "The running service uses an older API or state format. Back up the Margo state directory before restarting with the updated binary.")
 	case api.ServiceSchemaNewer:
-		fmt.Fprintln(stderr, "The database schema is newer than this CLI supports. Update the CLI and restart the service with a build that supports this schema.")
+		fmt.Fprintln(stderr, "The running service uses a newer API or state format than this CLI supports. Update the CLI and restart the service with a matching build.")
 	case api.LegacyServiceBuild:
 		fmt.Fprintf(stderr, "The running service build (%s) predates this release. Restart the service with the updated binary.\n", status.Version)
 	case api.ServiceBuildUnreported:
 		fmt.Fprintln(stderr, "The running service does not report its build. Restart the service with the updated binary.")
 	}
+
 	return 0
 }
 
@@ -105,7 +127,7 @@ func printDaemonHealth(w io.Writer, health *api.DaemonHealth) {
 	fmt.Fprintf(w, "Discovery: %s\n", discovery)
 	lastSuccess := "not yet successful"
 	if health.LastSuccessfulPollAt != nil {
-		lastSuccess = health.LastSuccessfulPollAt.UTC().Format(time.RFC3339)
+		lastSuccess = health.LastSuccessfulPollAt.Local().Format(time.RFC3339)
 	}
 	fmt.Fprintf(w, "Last successful poll: %s\n", lastSuccess)
 	if summary := health.PollSummary; summary != nil {
@@ -122,7 +144,7 @@ func printDaemonHealth(w io.Writer, health *api.DaemonHealth) {
 		if summary.RateLimited {
 			fmt.Fprint(w, "; GitHub rate limit")
 			if summary.RateLimitResetAt != nil {
-				fmt.Fprintf(w, " (reset %s)", summary.RateLimitResetAt.UTC().Format(time.RFC3339))
+				fmt.Fprintf(w, " (reset %s)", summary.RateLimitResetAt.Local().Format(time.RFC3339))
 			}
 		}
 		fmt.Fprintln(w)

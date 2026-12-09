@@ -4,7 +4,7 @@ import (
 	"runtime/debug"
 	"testing"
 
-	"github.com/klarkxy/margo/internal/store"
+	"github.com/klarkxy/margo/internal/state"
 )
 
 func TestVersionFromBuildInfo(t *testing.T) {
@@ -40,14 +40,17 @@ func TestServiceBuildAndSchemaCompatibility(t *testing.T) {
 		local  string
 		want   Compatibility
 	}{
-		{"same", Status{Version: "v1.2.3", SchemaVersion: store.SchemaVersion}, "v1.2.3", NoVersionWarning},
-		{"different build formats", Status{Version: "v1.2.3", SchemaVersion: store.SchemaVersion}, "git-0123456789ab", NoVersionWarning},
-		{"unknown", Status{Version: "unknown", SchemaVersion: store.SchemaVersion}, "v1.2.3", NoVersionWarning},
-		{"older schema", Status{Version: "0.1.0", SchemaVersion: 4}, "v1.2.3", ServiceSchemaOlder},
-		{"newer schema", Status{Version: "v1.2.3", SchemaVersion: store.SchemaVersion + 1}, "v1.2.3", ServiceSchemaNewer},
-		{"legacy service", Status{Version: "0.1.0", SchemaVersion: store.SchemaVersion}, "v1.2.3", LegacyServiceBuild},
-		{"legacy service with unknown local build", Status{Version: "0.1.0", SchemaVersion: store.SchemaVersion}, "unknown", LegacyServiceBuild},
-		{"missing service build", Status{SchemaVersion: store.SchemaVersion}, "v1.2.3", ServiceBuildUnreported},
+		{"same", Status{Version: "v1.2.3", APIVersion: APIVersion, FormatVersion: state.FormatVersion}, "v1.2.3", NoVersionWarning},
+		{"different build formats", Status{Version: "v1.2.3", APIVersion: APIVersion, FormatVersion: state.FormatVersion}, "git-0123456789ab", NoVersionWarning},
+		{"unknown", Status{Version: "unknown", APIVersion: APIVersion, FormatVersion: state.FormatVersion}, "v1.2.3", NoVersionWarning},
+		{"pre-v2 master sqlite service", Status{Version: "git-0123456789ab"}, "v2.0.0", ServiceSchemaOlder},
+		{"older api version", Status{Version: "v1.2.3", APIVersion: 1}, "v2.0.0", ServiceSchemaOlder},
+		{"newer api version", Status{Version: "v3.0.0", APIVersion: APIVersion + 1}, "v2.0.0", ServiceSchemaNewer},
+		{"newer format version", Status{Version: "v2.1.0", APIVersion: APIVersion, FormatVersion: state.FormatVersion + 1}, "v2.0.0", ServiceSchemaNewer},
+		{"legacy service build on v2", Status{Version: "0.1.0", APIVersion: APIVersion}, "v2.0.0", LegacyServiceBuild},
+		{"legacy service with unknown local build", Status{Version: "0.1.0", APIVersion: APIVersion}, "unknown", LegacyServiceBuild},
+		{"missing service build on v2", Status{APIVersion: APIVersion}, "v2.0.0", ServiceBuildUnreported},
+		{"empty status treated as pre-v2", Status{}, "v2.0.0", ServiceSchemaOlder},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			buildVersion = tc.local

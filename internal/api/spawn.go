@@ -1,0 +1,112 @@
+package api
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/klarkxy/margo/internal/store"
+)
+
+// StartService launches `exe serve` detached, logging into the state dir.
+func StartService(exe string) error {
+	cmd, err := startServiceProcess(exe)
+	if err != nil {
+		return err
+	}
+	return cmd.Process.Release()
+}
+
+func startServiceProcess(exe string) (*exec.Cmd, error) {
+	if isTestBinary(exe) {
+		return nil, fmt.Errorf("refusing to start the service from test binary %q", exe)
+	}
+	dir, err := store.StateDir()
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	logFile, err := os.OpenFile(filepath.Join(dir, "serve.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	defer logFile.Close()
+	cmd := exec.Command(exe, "serve")
+	cmd.Stdout = logFile
+	cmd.Stderr = logFile
+	configureServiceProcess(cmd)
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	return cmd, nil
+}
+
+// isTestBinary reports whether exe is a `go test` binary: it ignores the
+// "serve" argument and reruns its tests, so starting it as the service would
+// spawn detached copies of itself without bound.
+func isTestBinary(exe string) bool {
+	name := strings.ToLower(filepath.Base(filepath.Clean(exe)))
+	return strings.HasSuffix(name, ".test") || strings.HasSuffix(name, ".test.exe")
+}
+
+// EnsureService discovers the running service; when it is not running it
+// starts exe and polls discovery until the service answers or wait elapses.
+func EnsureService(ctx context.Context, exe string, wait time.Duration) (*Client, error) {
+	client, err := DiscoverContext(ctx)
+	if err == nil || !errors.Is(err, ErrNotRunning) {
+		return client, err
+	}
+	cmd, err := startServiceProcess(exe)
+	if err != nil {
+		return nil, err
+	}
+	exitCh := make(chan error, 1)
+	go func() { exitCh <- cmd.Wait() }()
+	deadline := time.Now().Add(wait)
+	for {
+		client, err := DiscoverContext(ctx)
+		if err == nil {
+			return client, nil
+		}
+		if !errors.Is(err, ErrNotRunning) {
+			return nil, err
+		}
+		select {
+		case exitErr := <-exitCh:
+			if client, derr := DiscoverContext(ctx); derr == nil {
+				return client, nil
+			}
+			if exitErr != nil {
+				return nil, fmt.Errorf("margo serve exited before becoming ready: %w", exitErr)
+			}
+			return nil, errors.New("margo serve exited before becoming ready")
+		default:
+		}
+		if time.Now().After(deadline) {
+			return nil, ErrNotRunning
+		}
+		timer := time.NewTimer(150 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case exitErr := <-exitCh:
+			timer.Stop()
+			if client, derr := DiscoverContext(ctx); derr == nil {
+				return client, nil
+			}
+			if exitErr != nil {
+				return nil, fmt.Errorf("margo serve exited before becoming ready: %w", exitErr)
+			}
+			return nil, errors.New("margo serve exited before becoming ready")
+		case <-timer.C:
+		}
+	}
+}

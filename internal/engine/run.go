@@ -1,0 +1,404 @@
+package engine
+
+import (
+	"context"
+	"time"
+
+	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/policy"
+	"github.com/klarkxy/margo/internal/source"
+	"github.com/klarkxy/margo/internal/state"
+	"github.com/klarkxy/margo/internal/store"
+)
+
+var reconcileBackoffs = []time.Duration{5 * time.Second, 15 * time.Second, 30 * time.Second}
+
+// Run performs startup recovery and then runs the actor loop until ctx is
+// canceled, draining running attempts and in-flight publishes before returning.
+func (e *Engine) Run(ctx context.Context) error {
+	e.bgCancel()
+	e.bgCtx, e.bgCancel = context.WithCancel(ctx)
+	defer e.bgCancel()
+	defer e.pubCancel()
+
+	readiness := e.recoverStartup(ctx)
+	e.recoveryFailed = readiness == "recovery_failed"
+	e.publishSnapshot(readiness)
+	if !e.recoveryFailed {
+		e.kickPoll(ctx)
+	}
+	e.loop(ctx)
+	e.bgCancel()
+	e.pubCancel()
+	e.waitBackground()
+	return nil
+}
+
+// recoverStartup loads the attempt log, appends interrupted for unfinished
+// attempts, builds PR entries and starts pending publish reconciliations. It
+// runs before the actor loop, so it may touch actor state directly.
+func (e *Engine) recoverStartup(ctx context.Context) string {
+	readiness := "ready"
+	now := e.clock.Now()
+	started := map[string]*AttemptView{}
+	finished := map[string]state.AttemptEvent{}
+	published := map[string]*state.Publication{}
+	requestIDs := map[string]string{}
+	appliedFinish := map[string]bool{}
+	recoverFailed := false
+
+	applyFinish := func(view *AttemptView, ev state.AttemptEvent) {
+		if appliedFinish[view.ID] {
+			return
+		}
+		appliedFinish[view.ID] = true
+		view.Outcome = ev.Outcome
+		view.ErrorClass = policy.ErrorClass(ev.ErrorClass)
+		view.Error = ev.Error
+		view.Stage = ev.Stage
+		view.FinishedAt = ev.At
+		if ev.Head != "" {
+			view.Head = ev.Head
+		}
+		view.Model = ev.Model
+		view.ModelSource = ev.ModelSource
+		view.DraftID = ev.DraftID
+		view.LogDir = ev.LogDir
+		view.Usage = ev.Usage
+		view.Perf = ev.Perf
+		delete(started, view.ID)
+		key, err := state.ParsePRKey(view.PR)
+		if err != nil {
+			return
+		}
+		pr := e.pr(key)
+		pr.summaries = append(pr.summaries, policy.AttemptSummary{
+			ID: view.ID, Head: view.Head, Trigger: view.Trigger, Retry: view.Retry,
+			RequestID: requestIDs[view.ID],
+			Outcome:   view.Outcome, UserCanceled: ev.UserCanceled, ErrorClass: view.ErrorClass,
+			StartedAt: view.StartedAt, FinishedAt: view.FinishedAt,
+		})
+	}
+
+	_, scanErr := e.store.ScanAttempts(func(ev state.AttemptEvent) error {
+		switch ev.Ev {
+		case state.EvStarted:
+			key, err := state.ParsePRKey(ev.PR)
+			if err != nil {
+				return nil
+			}
+			trigger := policy.Trigger(ev.Trigger)
+			if trigger != policy.TriggerManual {
+				trigger = policy.TriggerWatch
+			}
+			var paramsCopy *state.ReviewParams
+			if ev.Params != nil {
+				p := *ev.Params
+				paramsCopy = &p
+			}
+			view := &AttemptView{
+				ID:        ev.ID,
+				PR:        ev.PR,
+				Head:      ev.Head,
+				Trigger:   trigger,
+				Retry:     ev.Retry,
+				Params:    paramsCopy,
+				StartedAt: ev.At,
+			}
+			started[ev.ID] = view
+			e.attempts[ev.ID] = view
+			e.order = append(e.order, ev.ID)
+			requestIDs[ev.ID] = ev.RequestID
+			pr := e.pr(key)
+			pr.gen = 0
+			if trigger == policy.TriggerWatch && now.Sub(ev.At) < 24*time.Hour {
+				e.watchStarts = append(e.watchStarts, ev.At)
+			}
+			if finEv, ok := finished[ev.ID]; ok {
+				applyFinish(view, finEv)
+				delete(finished, ev.ID)
+			}
+			if pub, ok := published[ev.ID]; ok {
+				view.Publish = pub
+				delete(published, ev.ID)
+			}
+		case state.EvFinished:
+			if view, ok := e.attempts[ev.ID]; ok {
+				applyFinish(view, ev)
+			} else {
+				finished[ev.ID] = ev
+			}
+		case state.EvPublished:
+			if view, ok := e.attempts[ev.ID]; ok {
+				view.Publish = ev.Publish
+			} else {
+				published[ev.ID] = ev.Publish
+			}
+		}
+		return nil
+	})
+	if scanErr != nil {
+		e.logf("scan attempt log: %v", scanErr)
+		readiness = "recovery_failed"
+	}
+	for _, id := range e.order {
+		view, ok := started[id]
+		if !ok {
+			continue
+		}
+		ev := state.AttemptEvent{
+			Ev: state.EvFinished, ID: view.ID, At: now,
+			Head: view.Head, Outcome: state.OutcomeInterrupted,
+		}
+		if err := e.store.AppendAttempt(ev); err != nil {
+			e.logf("recover attempt %s: %v", view.ID, err)
+			recoverFailed = true
+			continue
+		}
+		view.Outcome = state.OutcomeInterrupted
+		view.FinishedAt = now
+		key, err := state.ParsePRKey(view.PR)
+		if err == nil {
+			pr := e.pr(key)
+			pr.summaries = append(pr.summaries, policy.AttemptSummary{
+				ID: view.ID, Head: view.Head, Trigger: view.Trigger, Retry: view.Retry,
+				RequestID: requestIDs[view.ID],
+				Outcome:   state.OutcomeInterrupted,
+				StartedAt: view.StartedAt, FinishedAt: now,
+			})
+		}
+	}
+	if recoverFailed {
+		readiness = "recovery_failed"
+	}
+
+	settings, err := e.store.LoadSettings()
+	if err != nil {
+		e.logf("load settings: %v", err)
+	}
+	e.paused = settings.Paused
+
+	for _, key := range e.book.Keys() {
+		e.pr(key)
+	}
+
+	// Reload config and size the worker pool.
+	e.reloadConfig()
+
+	// Reconcile interrupted publishes.
+	if readiness != "recovery_failed" && e.publisher != nil {
+		for _, draftID := range e.book.PendingIntents() {
+			draft, err := e.book.LoadDraft(draftID)
+			if err != nil || draft.PublishIntent == nil {
+				continue
+			}
+			intentID := draft.PublishIntent.ID
+			e.inFlightPubs++
+			e.pubWG.Add(1)
+			go e.reconcilePending(draftID, intentID)
+		}
+	}
+
+	if e.haveConfig {
+		for _, repo := range e.cfg.Repos {
+			if repo.Path != "" {
+				source.PruneWorktrees(ctx, repo.Path)
+			}
+		}
+	}
+	store.CleanupLogs(now, e.settings.Logs)
+	return readiness
+}
+
+func (e *Engine) reconcilePending(draftID, intentID string) {
+	defer e.pubWG.Done()
+	var lastErr error
+	for attempt := 0; attempt <= len(reconcileBackoffs); attempt++ {
+		if attempt > 0 {
+			timer := time.NewTimer(reconcileBackoffs[attempt-1])
+			select {
+			case <-e.bgCtx.Done():
+				timer.Stop()
+				lastErr = e.bgCtx.Err()
+				goto finish
+			case <-timer.C:
+			}
+		}
+		callCtx, cancel := context.WithTimeout(e.pubCtx, 2*time.Minute)
+		err := e.publisher.Reconcile(callCtx, draftID, intentID)
+		cancel()
+		lastErr = err
+		if err == nil || !gh.IsTransient(err) || e.bgCtx.Err() != nil {
+			break
+		}
+	}
+finish:
+	var posted *store.PostRecord
+	if lastErr == nil {
+		if draft, err := e.book.LoadDraft(draftID); err == nil && draft.Status == store.DraftPosted && draft.Posted != nil {
+			rec := *draft.Posted
+			posted = &rec
+		}
+	}
+	k, kerr := e.draftKey(draftID)
+	e.send(func() {
+		e.inFlightPubs--
+		if lastErr != nil {
+			e.logf("reconcile publish %s: %v", draftID, lastErr)
+		} else if posted != nil {
+			e.recordReconciledPublish(draftID, *posted)
+		}
+		if e.shutdown {
+			return
+		}
+		if kerr == nil {
+			e.decideAndDispatch([]state.PRKey{k})
+		} else {
+			e.decideAndDispatch(nil)
+		}
+	})
+}
+
+func (e *Engine) recordReconciledPublish(draftID string, rec store.PostRecord) {
+	for i := len(e.order) - 1; i >= 0; i-- {
+		v := e.attempts[e.order[i]]
+		if v == nil || v.DraftID != draftID {
+			continue
+		}
+		if v.Publish != nil && v.Publish.Status == "posted" {
+			return
+		}
+		pub := state.Publication{
+			Status:   "posted",
+			ReviewID: rec.ReviewID,
+			HTMLURL:  rec.HTMLURL,
+		}
+		pev := state.AttemptEvent{
+			Ev:      state.EvPublished,
+			ID:      v.ID,
+			At:      e.clock.Now(),
+			DraftID: draftID,
+			Publish: &pub,
+		}
+		if err := e.store.AppendAttempt(pev); err != nil {
+			e.logf("reconcile publish event %s: %v", v.ID, err)
+			return
+		}
+		pubCopy := pub
+		v.Publish = &pubCopy
+		if key, err := state.ParsePRKey(v.PR); err == nil {
+			if pr, ok := e.prs[key]; ok {
+				pr.dirty = true
+			}
+		}
+		return
+	}
+}
+
+// pr returns the actor state of one PR, creating it when missing.
+func (e *Engine) pr(key state.PRKey) *prState {
+	pr, ok := e.prs[key]
+	if !ok {
+		pr = &prState{key: key}
+		e.prs[key] = pr
+	}
+	return pr
+}
+
+// draftKey resolves a draft ID to its PR key via the book.
+func (e *Engine) draftKey(id string) (state.PRKey, error) {
+	draft, err := e.book.LoadDraft(id)
+	if err != nil {
+		return state.PRKey{}, err
+	}
+	return state.NewPRKey(draft.Owner, draft.Repo, draft.Number), nil
+}
+
+// send posts an event into the actor loop. Once the loop has exited the
+// event is dropped instead of blocking the caller forever.
+func (e *Engine) send(fn func()) {
+	select {
+	case e.events <- fn:
+	case <-e.loopDone:
+	}
+}
+
+// loop is the actor. Handlers re-decide and dispatch through
+// decideAndDispatch.
+func (e *Engine) loop(ctx context.Context) {
+	defer func() {
+		if e.shutdownGraceTimer != nil {
+			e.shutdownGraceTimer.Stop()
+		}
+		close(e.loopDone)
+	}()
+	done := ctx.Done()
+	for {
+		if e.shutdown && len(e.runningAttempts()) == 0 && (e.inFlightPubs == 0 || e.shutdownGraceExpired) {
+			return
+		}
+		select {
+		case fn := <-e.events:
+			fn()
+		case <-done:
+			e.beginShutdown()
+			done = nil
+		}
+	}
+}
+
+func (e *Engine) runningAttempts() []*runningAttempt {
+	var out []*runningAttempt
+	for _, pr := range e.prs {
+		if pr.running != nil {
+			out = append(out, pr.running)
+		}
+	}
+	return out
+}
+
+func (e *Engine) beginShutdown() {
+	e.shutdown = true
+	e.bgCancel()
+	if e.pollTimer != nil {
+		e.pollTimer()
+		e.pollTimer = nil
+	}
+	for _, pr := range e.prs {
+		if pr.timerStop != nil {
+			pr.timerStop()
+			pr.timerStop = nil
+		}
+		if pr.running != nil && pr.running.cause == "" {
+			pr.running.cause = causeShutdown
+			pr.running.cancel()
+		}
+	}
+	if e.inFlightPubs > 0 && e.shutdownGraceTimer == nil {
+		e.shutdownGraceTimer = time.AfterFunc(e.shutdownGrace, func() {
+			e.pubCancel()
+			e.send(func() {
+				e.shutdownGraceExpired = true
+			})
+		})
+	}
+}
+
+func (e *Engine) waitBackground() {
+	done := make(chan struct{})
+	go func() {
+		e.bgWG.Wait()
+		e.pubWG.Wait()
+		close(done)
+	}()
+	capWait := e.shutdownGrace
+	if e.shutdownGraceExpired && capWait > 200*time.Millisecond {
+		capWait = 200 * time.Millisecond
+	}
+	timer := time.NewTimer(capWait)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+	}
+}

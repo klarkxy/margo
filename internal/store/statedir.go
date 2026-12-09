@@ -138,7 +138,7 @@ func migrateLegacyStateDir(newDir string) (string, error) {
 	if samePath(legacy, newDir) {
 		return newDir, nil
 	}
-	if _, err := os.Stat(filepath.Join(newDir, "margo.db")); err == nil {
+	if hasStateDirData(newDir) {
 		return newDir, nil
 	}
 	if _, err := os.Stat(filepath.Join(legacy, "margo.db")); errors.Is(err, os.ErrNotExist) {
@@ -156,7 +156,7 @@ func migrateLegacyStateDir(newDir string) (string, error) {
 		return "", err
 	}
 	defer func() { _ = migrationLock.Unlock() }()
-	if _, err := os.Stat(filepath.Join(newDir, "margo.db")); err == nil {
+	if hasStateDirData(newDir) {
 		return newDir, nil
 	}
 	lock := flock.New(filepath.Join(legacy, "serve.lock"))
@@ -177,6 +177,15 @@ func migrateLegacyStateDir(newDir string) (string, error) {
 	}
 	_ = os.WriteFile(filepath.Join(legacy, "MOVED.txt"), []byte("margo state moved to "+newDir+"\n"), 0o600)
 	return newDir, nil
+}
+
+func hasStateDirData(dir string) bool {
+	for _, name := range []string{"format.json", "margo.db", "margo.db.migrated"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 func samePath(a, b string) bool {

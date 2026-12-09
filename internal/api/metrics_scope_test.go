@@ -7,32 +7,36 @@ import (
 	"testing"
 	"time"
 
+	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
 
+func metricAttempt(id, outcome, model string, started, finished time.Time, usage *state.Usage) engine.AttemptView {
+	return engine.AttemptView{
+		ID: id, PR: "o/r#1", Head: "h", Trigger: "watch", Model: model,
+		StartedAt: started, FinishedAt: finished, Outcome: outcome, Usage: usage,
+	}
+}
+
 func TestBuildMetricsSuccessRateAndUsageCoverage(t *testing.T) {
-	db, seed := seedMetricsDB(t)
 	now := time.Now().UTC()
 	started := now.Add(-10 * time.Second)
 	finished := now
-
-	seed(metricsJobSeed{ID: 1, Repo: "o/r", Number: 1, Model: "m1", Status: store.JobStatusDone, CreatedAt: now, StartedAt: &started, FinishedAt: &finished, Usage: store.JobUsage{UncachedInput: 100, CacheRead: 300, Output: 200}, Recorded: true})
-	seed(metricsJobSeed{ID: 2, Repo: "o/r", Number: 2, Model: "m1", Status: store.JobStatusDone, CreatedAt: now, StartedAt: &started, FinishedAt: &finished})
-	seed(metricsJobSeed{ID: 3, Repo: "o/r", Number: 3, Model: "m1", Status: store.JobStatusDone, CreatedAt: now})
-	seed(metricsJobSeed{ID: 4, Repo: "o/r", Number: 4, Model: "m1", Status: store.JobStatusError, CreatedAt: now})
-	seed(metricsJobSeed{ID: 5, Repo: "o/r", Number: 5, Model: "m1", Status: store.JobStatusQueued, CreatedAt: now})
-	seed(metricsJobSeed{ID: 6, Repo: "o/r", Number: 6, Model: "m1", Status: store.JobStatusRunning, CreatedAt: now})
-	seed(metricsJobSeed{ID: 7, Repo: "o/r", Number: 7, Model: "m1", Status: store.JobStatusCanceled, CreatedAt: now, Usage: store.JobUsage{UncachedInput: 50, Output: 50}, Recorded: true})
-	seed(metricsJobSeed{ID: 8, Repo: "o/r", Number: 8, Model: "m1", Status: store.JobStatusCanceled, CreatedAt: now})
-	seed(metricsJobSeed{ID: 9, Repo: "o/r", Number: 9, Model: "m1", Status: store.JobStatusDiscarded, CreatedAt: now})
-
-	m, err := buildMetrics(db, nil, nil)
-	if err != nil {
-		t.Fatal(err)
+	attempts := []engine.AttemptView{
+		metricAttempt("0000000000009aaa", state.OutcomeSucceeded, "m1", started, finished, &state.Usage{UncachedInput: 100, CacheRead: 300, Output: 200}),
+		metricAttempt("0000000000008aaa", state.OutcomeSucceeded, "m1", started, finished, nil),
+		metricAttempt("0000000000007aaa", state.OutcomeSucceeded, "m1", now, now, nil),
+		metricAttempt("0000000000006aaa", state.OutcomeFailed, "m1", now, now, nil),
+		metricAttempt("0000000000005aaa", "", "m1", now, time.Time{}, nil),
+		metricAttempt("0000000000004aaa", state.OutcomeStopped, "m1", now, now, &state.Usage{UncachedInput: 50, Output: 50}),
+		metricAttempt("0000000000003aaa", state.OutcomeSuperseded, "m1", now, now, nil),
 	}
 
-	if m.TotalJobs != 9 || m.DoneJobs != 3 || m.ErrorJobs != 1 || m.QueuedJobs != 1 || m.RunningJobs != 1 || m.CanceledJobs != 2 || m.DiscardedJobs != 1 {
+	m := buildMetrics(attempts, nil, nil, nil)
+
+	if m.TotalJobs != 7 || m.DoneJobs != 3 || m.ErrorJobs != 1 || m.RunningJobs != 1 || m.CanceledJobs != 2 || m.DiscardedJobs != 0 {
 		t.Fatalf("unexpected job counts: %+v", m)
 	}
 	wantRate := 3.0 / 4.0
@@ -48,23 +52,23 @@ func TestBuildMetricsSuccessRateAndUsageCoverage(t *testing.T) {
 	if len(m.ByRepo) != 1 || m.ByRepo[0].UsageRuns != 2 {
 		t.Fatalf("ByRepo usage runs = %+v, want UsageRuns=2", m.ByRepo)
 	}
+	// Recent: finished attempts plus canceled ones with usage content.
 	if len(m.Recent) != 5 {
 		t.Fatalf("len(Recent) = %d, want 5", len(m.Recent))
 	}
-	hasUsageByID := map[int64]bool{}
+	hasUsageByID := map[string]bool{}
 	for _, r := range m.Recent {
-		hasUsageByID[r.JobID] = r.HasUsage
+		hasUsageByID[r.AttemptID] = r.HasUsage
 	}
-	if !hasUsageByID[1] || !hasUsageByID[7] {
-		t.Fatalf("expected jobs 1 and 7 to have HasUsage=true: %+v", hasUsageByID)
+	if !hasUsageByID["0000000000009aaa"] || !hasUsageByID["0000000000004aaa"] {
+		t.Fatalf("expected first and stopped attempt to have HasUsage=true: %+v", hasUsageByID)
 	}
-	if hasUsageByID[2] || hasUsageByID[3] || hasUsageByID[4] {
-		t.Fatalf("expected jobs 2, 3, 4 to have HasUsage=false: %+v", hasUsageByID)
+	if hasUsageByID["0000000000008aaa"] || hasUsageByID["0000000000006aaa"] {
+		t.Fatalf("expected usage-less attempts to have HasUsage=false: %+v", hasUsageByID)
 	}
 }
 
 func TestBuildMetricsSanitizesDoctorErrorsAndPreservesMetadata(t *testing.T) {
-	db, _ := seedMetricsDB(t)
 	checked := time.Date(2026, 12, 6, 10, 30, 0, 0, time.UTC)
 	doctor := []store.DoctorResult{
 		{
@@ -79,10 +83,7 @@ func TestBuildMetricsSanitizesDoctorErrorsAndPreservesMetadata(t *testing.T) {
 		},
 	}
 
-	m, err := buildMetrics(db, doctor, errors.New("load doctor: api_key=sk-topsecret99999999"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	m := buildMetrics(nil, nil, doctor, errors.New("load doctor: api_key=sk-topsecret99999999"))
 
 	if len(m.Doctor) != 1 {
 		t.Fatalf("len(Doctor) = %d, want 1", len(m.Doctor))
@@ -96,5 +97,18 @@ func TestBuildMetricsSanitizesDoctorErrorsAndPreservesMetadata(t *testing.T) {
 	}
 	if strings.Contains(m.DoctorError, "sk-topsecret99999999") || !strings.Contains(m.DoctorError, "[REDACTED]") {
 		t.Fatalf("doctor load error not sanitized: %q", m.DoctorError)
+	}
+}
+
+func TestBuildMetricsDoesNotDoubleCountReasoningInModelSort(t *testing.T) {
+	now := time.Now().UTC()
+	started := now.Add(-10 * time.Second)
+	attempts := []engine.AttemptView{
+		metricAttempt("0000000000001aaa", state.OutcomeSucceeded, "model-a", started, now, &state.Usage{UncachedInput: 100, Output: 500, Reasoning: 400}),
+		metricAttempt("0000000000002aaa", state.OutcomeSucceeded, "model-b", started, now, &state.Usage{UncachedInput: 100, Output: 700, Reasoning: 0}),
+	}
+	m := buildMetrics(attempts, nil, nil, nil)
+	if len(m.ByModel) != 2 || m.ByModel[0].Model != "model-b" {
+		t.Fatalf("ByModel order = %+v, want model-b first (Total=800 > 600)", m.ByModel)
 	}
 }

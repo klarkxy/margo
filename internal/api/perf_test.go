@@ -7,9 +7,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/engine"
+	"github.com/klarkxy/margo/internal/engine/enginetest"
 	"github.com/klarkxy/margo/internal/perf"
-	"github.com/klarkxy/margo/internal/store"
+	"github.com/klarkxy/margo/internal/state"
 )
 
 func perfRequest(t *testing.T, h *Handler, addr, token, path string) *httptest.ResponseRecorder {
@@ -24,22 +25,20 @@ func perfRequest(t *testing.T, h *Handler, addr, token, path string) *httptest.R
 
 func TestPerfEndpoint(t *testing.T) {
 	f := newAPIFixture(t)
-	cfg := func() (store.Config, error) { return store.Config{Model: "m"}, nil }
 
 	// Without a sampler the endpoint reports unavailable.
-	h := NewServer(f.db, &gh.Client{}, cfg, nil)
-	h.token = f.token
-	h.addr = f.addr
+	h := f.handler()
 	if w := perfRequest(t, h, f.addr, f.token, "/api/perf"); w.Code != 503 {
 		t.Fatalf("no sampler status = %d, want 503", w.Code)
 	}
 
 	sampler := perf.NewSampler(5*time.Second, 8, func() (int, int, int) { return 1, 2, 3 })
 	sampler.SetPriority("low")
-	h2 := NewServer(f.db, &gh.Client{}, cfg, nil)
+	backend := f.backend
+	backend.Sampler = sampler
+	h2 := NewServer(backend)
 	h2.token = f.token
 	h2.addr = f.addr
-	h2.SetSampler(sampler)
 	w := perfRequest(t, h2, f.addr, f.token, "/api/perf")
 	if w.Code != 200 {
 		t.Fatalf("perf status = %d body %s", w.Code, w.Body)
@@ -54,31 +53,25 @@ func TestPerfEndpoint(t *testing.T) {
 }
 
 func TestMetricsRunPerfPresentAndAbsent(t *testing.T) {
-	f := newAPIFixture(t)
-	now := time.Now()
-	id, err := f.db.EnqueueJob(store.JobKindWatch, "o/r", 1, "aaa", "")
-	if err != nil {
-		t.Fatal(err)
+	f := newAPIFixtureOpts(t, enginetest.Options{NoAutoStart: true}, stubRepoInfo{})
+	base := f.harness.Clock.Now().Add(-time.Hour)
+	seed := func(id string, perfRow *state.Perf) {
+		if err := f.harness.Store.AppendAttempt(state.AttemptEvent{
+			Ev: state.EvStarted, ID: id, At: base, PR: "o/r#1", Head: "h", Trigger: "watch",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.harness.Store.AppendAttempt(state.AttemptEvent{
+			Ev: state.EvFinished, ID: id, At: base.Add(30 * time.Second), Outcome: state.OutcomeFailed,
+			Error: "x", Perf: perfRow,
+		}); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if _, ok, err := f.db.ClaimNextJob(now, true); err != nil || !ok {
-		t.Fatalf("claim: %v", err)
-	}
-	perfRow := store.JobPerf{Subprocs: 5, SubprocCPUMs: 2500, PeakSubprocs: 2, ToolCalls: 9, ToolMs: 4000, Samples: 2, SysCPUSum: 100, SysCPUPeak: 70, MargoCPUPeak: 6}
-	outcome := store.JobOutcome{Status: store.JobStatusError, Error: "x", Perf: perfRow, PerfRecorded: true}
-	if _, err := f.db.ResolveServiceJob(id, outcome, time.Minute); err != nil {
-		t.Fatal(err)
-	}
-	// A second job without perf.
-	id2, err := f.db.EnqueueJob(store.JobKindWatch, "o/r", 2, "bbb", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, ok, err := f.db.ClaimNextJob(now, true); err != nil || !ok {
-		t.Fatalf("claim 2: %v", err)
-	}
-	if _, err := f.db.ResolveServiceJob(id2, store.JobOutcome{Status: store.JobStatusDone}, time.Minute); err != nil {
-		t.Fatal(err)
-	}
+	seed("0000000000001aaa", &state.Perf{Subprocs: 5, SubprocCPUMs: 2500, PeakSubprocs: 2, ToolCalls: 9, ToolMs: 4000, Samples: 2, SysCPUSum: 100, SysCPUPeak: 70, MargoCPUPeak: 6})
+	seed("0000000000002aaa", nil)
+	f.harness.Start()
+	f.harness.Barrier()
 
 	w := f.request(t, "GET", "/api/metrics", "Bearer "+f.token, f.addr, "")
 	if w.Code != 200 {
@@ -108,4 +101,6 @@ func TestMetricsRunPerfPresentAndAbsent(t *testing.T) {
 	if !strings.Contains(w.Body.String(), `"perf"`) {
 		t.Fatal("metrics JSON missing perf key")
 	}
+	// Silence unused-import style guards for types referenced through seeds.
+	_ = engine.AttemptView{}
 }

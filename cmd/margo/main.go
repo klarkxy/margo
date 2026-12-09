@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -14,8 +15,8 @@ import (
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/runner"
-	"github.com/klarkxy/margo/internal/service"
 	"github.com/klarkxy/margo/internal/store"
+	"github.com/klarkxy/margo/internal/watch"
 )
 
 func main() {
@@ -47,6 +48,8 @@ func run(args []string) int {
 		return runDoctor(args[1:])
 	case "config":
 		return runConfig(args[1:])
+	case "state-import":
+		return runStateImport(args[1:])
 	case "help", "--help", "-h":
 		if len(args) != 1 {
 			fmt.Fprintf(os.Stderr, "unexpected argument %q\n", args[1])
@@ -72,10 +75,9 @@ func usage() {
   margo drafts preview <draft ID> [--drop finding-id[,finding-id...]] [--json]
   margo post <draft ID> [--reconcile | [--drop finding-id[,finding-id...]] [--yes]] [--json]
   margo discard <draft ID>
-  margo jobs [job ID] [--json]
-  margo jobs wait <job ID> [--json] [--timeout DURATION]
-  margo jobs retry <job ID> [--json]
-  margo jobs discard <job ID> [--json]
+  margo jobs [attempt ID] [--json]
+  margo jobs wait <attempt ID> [--json] [--timeout DURATION]
+  margo jobs retry <attempt ID> [--json]
   margo serve
   margo serve status
   margo models [--set ID] [--repo owner/repo|path]
@@ -92,13 +94,51 @@ func exitCode(err error) int {
 	if errors.Is(err, context.Canceled) {
 		return 3
 	}
+	var apiErr *api.Error
+	if errors.As(err, &apiErr) {
+		switch apiErr.Status {
+		case 400:
+			return 2
+		case 409, 422:
+			return 3
+		}
+		return 1
+	}
 	if errors.Is(err, runner.ErrUsage) || errors.Is(err, store.ErrInvalidDraftID) {
 		return 2
 	}
-	if errors.Is(err, runner.ErrRefused) || errors.Is(err, store.ErrJobNotRetryable) || errors.Is(err, store.ErrJobNotDiscardable) || errors.Is(err, store.ErrDraftPosted) || errors.Is(err, store.ErrDraftBusy) || errors.Is(err, store.ErrDraftNotOpen) || errors.Is(err, store.ErrPublishPending) {
+	if errors.Is(err, runner.ErrRefused) || errors.Is(err, store.ErrDraftPosted) || errors.Is(err, store.ErrDraftBusy) || errors.Is(err, store.ErrDraftNotOpen) || errors.Is(err, store.ErrPublishPending) {
 		return 3
 	}
 	return 1
+}
+
+var ensureService = api.EnsureService
+
+// serviceClient returns a client for the local service, starting it when it
+// is not running yet.
+func serviceClient(ctx context.Context) (*api.Client, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return nil, err
+	}
+	return ensureService(ctx, exe, 20*time.Second)
+}
+
+func serviceStartError(err error) error {
+	if dir, dirErr := store.StateDir(); dirErr == nil {
+		return fmt.Errorf("margo serve is not running and could not be started: %w (see %s)", err, filepath.Join(dir, "serve.log"))
+	}
+	return fmt.Errorf("margo serve is not running and could not be started: %w", err)
+}
+
+func mustServiceClient(ctx context.Context, stderr io.Writer) (*api.Client, int) {
+	client, err := serviceClient(ctx)
+	if err != nil {
+		fmt.Fprintln(stderr, serviceStartError(err))
+		return nil, 1
+	}
+	return client, 0
 }
 
 func interspersedFlagArgs(args []string, valueFlags map[string]bool) []string {
@@ -168,7 +208,7 @@ func doctorRepoAccess(ctx context.Context, cfg store.Config) ([]gh.RepoAccess, e
 	if err != nil {
 		return nil, err
 	}
-	return service.New(service.Options{GitHub: github}).CheckRepoAccess(ctx, cfg), nil
+	return watch.New(watch.Options{GitHub: github}).CheckRepoAccess(ctx, cfg), nil
 }
 
 func doctorAccessCovers(cfg store.Config, status api.Status) bool {
@@ -230,7 +270,7 @@ func runDoctorIO(args []string, stdout, stderr io.Writer) int {
 			reviewer = "reviewer: " + status.Reviewer + ", "
 		}
 		fmt.Fprintf(stdout, "GitHub %s (%schecked: %s): read pull requests: %s; submit review: %s\n",
-			status.Repo, reviewer, status.CheckedAt.Format(time.RFC3339), status.ReadPulls, status.WriteReview)
+			status.Repo, reviewer, status.CheckedAt.Local().Format(time.RFC3339), status.ReadPulls, status.WriteReview)
 		if status.Blocked {
 			fmt.Fprintln(stdout, "  Repository polling, scheduling and review publishing are paused.")
 		}

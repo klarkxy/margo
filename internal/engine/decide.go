@@ -1,0 +1,292 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"time"
+
+	"github.com/klarkxy/margo/internal/policy"
+	"github.com/klarkxy/margo/internal/state"
+	"github.com/klarkxy/margo/internal/store"
+)
+
+// reloadConfig loads the config into actor state, keeping the last good one
+// on error. It resizes the pool and applies the process priority hook.
+func (e *Engine) reloadConfig() {
+	cfg, err := e.loadConfig()
+	if err != nil {
+		e.logOnce("config", "load config: %v", err)
+		return
+	}
+	delete(e.loggedOnce, "config")
+	e.cfg = cfg
+	e.haveConfig = true
+	settings, err := store.ResolveWatch(cfg)
+	if err != nil {
+		e.logOnce("settings", "resolve watch settings: %v", err)
+	} else {
+		delete(e.loggedOnce, "settings")
+		e.settings = settings
+	}
+	concurrency := cfg.Concurrency
+	if concurrency <= 0 {
+		concurrency = 2
+	}
+	e.pool.Resize(concurrency)
+	if e.onPriority != nil {
+		e.onPriority(cfg)
+	}
+}
+
+func (e *Engine) concurrency() int {
+	if e.cfg.Concurrency > 0 {
+		return e.cfg.Concurrency
+	}
+	return 2
+}
+
+func (e *Engine) pruneWatchStarts(now time.Time) {
+	cutoff := now.Add(-24 * time.Hour)
+	kept := e.watchStarts[:0]
+	for _, at := range e.watchStarts {
+		if at.After(cutoff) {
+			kept = append(kept, at)
+		}
+	}
+	e.watchStarts = kept
+}
+
+// input assembles the policy input of one PR.
+func (e *Engine) input(pr *prState, now time.Time) policy.Input {
+	tracked, hasPosted, reviewedHeads := e.book.Facts(pr.key)
+	var watchStarts []time.Time
+	cutoff := now.Add(-24 * time.Hour)
+	for _, at := range e.watchStarts {
+		if at.After(cutoff) {
+			watchStarts = append(watchStarts, at)
+		}
+	}
+	var checks *policy.Checks
+	if pr.checks != nil && pr.obs != nil && strings.EqualFold(pr.checksSha, pr.obs.HeadSHA) {
+		checks = pr.checks
+	}
+	in := policy.Input{
+		Now:      now,
+		Settings: e.settings,
+		AutoPost: e.cfg.Watch.AutoPost,
+		Me:       e.me,
+		Paused:   e.paused,
+		Repo:     e.watcher.Scope(e.cfg, pr.key.FullName()),
+		Pull:     pr.obs,
+		Checks:   checks,
+		Doc: policy.DocFacts{
+			Tracked:        tracked,
+			HasPostedDraft: hasPosted,
+			ReviewedHeads:  reviewedHeads,
+		},
+		Attempts:         pr.summaries,
+		Request:          e.book.Request(pr.key),
+		WatchStarts:      watchStarts,
+		BreakerOpenUntil: e.breaker.OpenUntil(now),
+	}
+	return in
+}
+
+// decideAndDispatch re-decides the given PRs (nil = all), applies the
+// decisions, dispatches ready work and republishes the snapshot.
+func (e *Engine) decideAndDispatch(keys []state.PRKey) {
+	now := e.clock.Now()
+	e.pruneWatchStarts(now)
+	if keys == nil {
+		keys = make([]state.PRKey, 0, len(e.prs))
+		for k := range e.prs {
+			keys = append(keys, k)
+		}
+		prKeyOrder(keys)
+	}
+	for _, key := range keys {
+		pr, ok := e.prs[key]
+		if !ok {
+			continue
+		}
+		e.applyDecision(pr, policy.Decide(e.input(pr, now)), now)
+	}
+	e.dispatch(now)
+	e.publishSnapshot("")
+}
+
+// applyDecision applies one decision to the PR actor state.
+func (e *Engine) applyDecision(pr *prState, d policy.Decision, now time.Time) {
+	if pr.decision != d {
+		pr.dirty = true
+	}
+	pr.decision = d
+	if d.Tracked {
+		if err := e.book.SetTracked(pr.key); err != nil {
+			e.logf("track %s: %v", pr.key, err)
+		}
+	}
+	if d.ClearRequest {
+		if err := e.book.ClearRequest(pr.key); err != nil {
+			e.logf("clear request %s: %v", pr.key, err)
+		}
+	}
+	// Stop scopes.
+	if pr.running != nil && (pr.running.cause == "" || pr.running.cause == causeSuperseded) {
+		switch d.Stop {
+		case policy.StopAll:
+			pr.running.cause = causeStopped
+			pr.running.cancel()
+		case policy.StopWatch:
+			if pr.running.attempt.Trigger == policy.TriggerWatch {
+				pr.running.cause = causeStopped
+				pr.running.cancel()
+			}
+		}
+	}
+	// Supersede: running head differs from the observed head.
+	if pr.running != nil && pr.running.cause == "" && pr.obs != nil &&
+		pr.running.attempt.Head != "" && !strings.EqualFold(pr.running.attempt.Head, pr.obs.HeadSHA) {
+		pr.running.cause = causeSuperseded
+		pr.running.cancel()
+	}
+	// Re-decide timer.
+	if pr.timerStop != nil {
+		pr.timerStop()
+		pr.timerStop = nil
+	}
+	if !e.shutdown && d.Action == policy.ActionWait && d.At.After(now) {
+		key := pr.key
+		delay := d.At.Sub(now)
+		pr.timerStop = e.clock.AfterFunc(delay, func() {
+			e.send(func() {
+				if p, ok := e.prs[key]; ok {
+					p.timerStop = nil
+				}
+				e.decideAndDispatch([]state.PRKey{key})
+			})
+		})
+	}
+	// Checks fetch.
+	if !e.shutdown && d.NeedChecks && pr.obs != nil && !pr.checksInFlight {
+		stale := pr.checks == nil || !strings.EqualFold(pr.checksSha, pr.obs.HeadSHA) ||
+			(e.settings.Interval > 0 && now.Sub(pr.checksAt) >= e.settings.Interval)
+		if stale {
+			pr.checksInFlight = true
+			key := pr.key
+			owner, repo := pr.key.Owner, pr.key.Repo
+			sha := pr.obs.HeadSHA
+			interval := e.settings.Interval
+			checksCtx := e.bgCtx
+			e.bgWG.Add(1)
+			go func() {
+				defer e.bgWG.Done()
+				stateOut, err := e.watcher.HeadChecks(checksCtx, interval, owner, repo, sha)
+				e.send(func() {
+					p, ok := e.prs[key]
+					if !ok {
+						return
+					}
+					p.checksInFlight = false
+					if e.shutdown {
+						return
+					}
+					logKey := "checks:" + key.String()
+					if err != nil {
+						if !errors.Is(err, context.Canceled) {
+							e.logOnce(logKey, "head checks %s: %v", key, err)
+						}
+					} else {
+						delete(e.loggedOnce, logKey)
+					}
+					p.checks = &policy.Checks{State: stateOut, Failed: err != nil}
+					p.checksSha = sha
+					p.checksAt = e.clock.Now()
+					e.decideAndDispatch([]state.PRKey{key})
+				})
+			}()
+		}
+	}
+	// Ready queue.
+	if d.Action == policy.ActionRun && !pr.ready {
+		pr.ready = true
+		pr.readyAt = now
+	}
+	if d.Action != policy.ActionRun {
+		pr.ready = false
+	}
+}
+
+// dispatch starts ready attempts while slots are free: manual first, then
+// retries, then watch; FIFO inside one class by the time the PR became
+// ready.
+func (e *Engine) dispatch(now time.Time) {
+	if e.shutdown || e.recoveryFailed {
+		return
+	}
+	keys := make([]state.PRKey, 0, len(e.prs))
+	for k := range e.prs {
+		keys = append(keys, k)
+	}
+	prKeyOrder(keys)
+	watchStarted := false
+	for e.runningCount() < e.concurrency() {
+		var pick *prState
+		for class := 0; class < 3 && pick == nil; class++ {
+			for _, k := range keys {
+				pr := e.prs[k]
+				if !pr.ready || pr.running != nil || pr.publishing || attemptClass(pr.decision) != class {
+					continue
+				}
+				if pick == nil || pr.readyAt.Before(pick.readyAt) {
+					pick = pr
+				}
+			}
+		}
+		if pick == nil {
+			break
+		}
+		d := policy.Decide(e.input(pick, now))
+		e.applyDecision(pick, d, now)
+		if d.Action != policy.ActionRun {
+			continue
+		}
+		if !e.startAttempt(pick, now) {
+			pick.ready = false
+			continue
+		}
+		if d.Trigger == policy.TriggerWatch {
+			watchStarted = true
+		}
+	}
+	if watchStarted {
+		for _, k := range keys {
+			pr := e.prs[k]
+			if pr.running != nil {
+				continue
+			}
+			e.applyDecision(pr, policy.Decide(e.input(pr, now)), now)
+		}
+	}
+}
+
+func attemptClass(d policy.Decision) int {
+	if d.Trigger == policy.TriggerManual {
+		return 0
+	}
+	if d.Retry > 0 {
+		return 1
+	}
+	return 2
+}
+
+func (e *Engine) runningCount() int {
+	n := 0
+	for _, pr := range e.prs {
+		if pr.running != nil {
+			n++
+		}
+	}
+	return n
+}

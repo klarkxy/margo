@@ -10,7 +10,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -56,16 +59,24 @@ func TestServeStatusDaemonHealth(t *testing.T) {
 	serveStatusResponseFixture(t, fmt.Sprintf(`{"version":"test","schema_version":%d,"health":{
 		"readiness":"recovery_failed","discovery_paused":true,"last_successful_poll_at":"2026-01-01T00:00:00Z",
 		"poll_summary":{"failure_kind":"open_pulls","failed_owners":1,"failed_repos":2,"skipped_repos":3,"rate_limited":true,"rate_limit_reset_at":"2026-01-01T01:00:00Z"}
-	}}`, store.SchemaVersion))
+	}}`, 13))
 	var stdout, stderr bytes.Buffer
 	if code := runServeStatus(context.Background(), &stdout, &stderr); code != 0 {
 		t.Fatalf("serve status exit = %d: %s", code, stderr.String())
 	}
+	lastPoll, err := time.Parse(time.RFC3339, "2026-01-01T00:00:00Z")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rateReset, err := time.Parse(time.RFC3339, "2026-01-01T01:00:00Z")
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, want := range []string{
 		"Service readiness: job recovery failed", "Discovery: paused (queued jobs can still run)",
-		"Last successful poll: 2026-01-01T00:00:00Z",
+		"Last successful poll: " + lastPoll.Local().Format(time.RFC3339),
 		"Poll summary: could not read open pull requests;",
-		"failed owners: 1, failed repos: 2, skipped repos: 3; GitHub rate limit (reset 2026-01-01T01:00:00Z)",
+		"failed owners: 1, failed repos: 2, skipped repos: 3; GitHub rate limit (reset " + rateReset.Local().Format(time.RFC3339) + ")",
 	} {
 		if !strings.Contains(stdout.String(), want) {
 			t.Errorf("serve status output %q missing %q", stdout.String(), want)
@@ -79,12 +90,12 @@ func TestServeStatusReportsRunningBuildWithoutOpeningDatabase(t *testing.T) {
 	if code := runServeStatus(context.Background(), &stdout, &stderr); code != 0 {
 		t.Fatalf("serve status exit = %d: %s", code, stderr.String())
 	}
-	want := "Service build: 0.1.0\nLoad: system 41%, margo 3%, subprocesses 0 active, workers 1/2, memory 57 MB, priority low\nDatabase schema: 4\n"
+	want := "Service build: 0.1.0\n" +
+		"Load: system 41%, margo 3%, subprocesses 0 active, workers 1/2, memory 57 MB, priority low\n" +
+		"Readiness: \nPaused: no\nRunning: 0/0, ready: 0\n" +
+		"Watch quota: 0/0 this hour, 0/0 today\n"
 	if got := stdout.String(); got != want {
 		t.Fatalf("serve status output = %q", got)
-	}
-	if got := stderr.String(); !strings.Contains(got, "Back up the database before restarting") {
-		t.Fatalf("serve status warning = %q", got)
 	}
 	if _, err := os.Stat(filepath.Join(state, "margo.db")); !os.IsNotExist(err) {
 		t.Fatalf("serve status should not open the database; stat err = %v", err)
@@ -93,21 +104,30 @@ func TestServeStatusReportsRunningBuildWithoutOpeningDatabase(t *testing.T) {
 
 func TestServeStatusDistinguishesLegacyAndUnreportedBuilds(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		version string
-		want    string
+		name string
+		body string
+		want string
 	}{
-		{"legacy", "0.1.0", "The running service build (0.1.0) predates this release."},
-		{"unreported", "", "The running service does not report its build."},
+		{"legacy", fmt.Sprintf(`{"version":"0.1.0","api_version":%d,"format_version":%d}`, api.APIVersion, state.FormatVersion), "The running service build (0.1.0) predates this release. Restart the service with the updated binary.\n"},
+		{"unreported", fmt.Sprintf(`{"version":"","api_version":%d,"format_version":%d}`, api.APIVersion, state.FormatVersion), "The running service does not report its build. Restart the service with the updated binary.\n"},
+		{"pre-v2 master", `{"version":"git-0123456789ab","schema_version":13}`, "The running service uses an older API or state format. Back up the Margo state directory before restarting with the updated binary.\n"},
+		{"newer api", fmt.Sprintf(`{"version":"v3.0.0","api_version":%d,"format_version":%d}`, api.APIVersion+1, state.FormatVersion), "The running service uses a newer API or state format than this CLI supports. Update the CLI and restart the service with a matching build.\n"},
+		{"current v2", fmt.Sprintf(`{"version":"v2.0.0","api_version":%d,"format_version":%d}`, api.APIVersion, state.FormatVersion), ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			serveStatusFixture(t, tc.version, store.SchemaVersion)
+			serveStatusResponseFixture(t, tc.body)
 			var stdout, stderr bytes.Buffer
 			if code := runServeStatus(context.Background(), &stdout, &stderr); code != 0 {
 				t.Fatalf("serve status exit = %d: %s", code, stderr.String())
 			}
-			if got, want := stderr.String(), tc.want+" Restart the service with the updated binary.\n"; got != want {
-				t.Fatalf("serve status warning = %q, want %q", got, want)
+			if got := stderr.String(); got != tc.want {
+				t.Fatalf("serve status warning = %q, want %q", got, tc.want)
+			}
+			if tc.name == "current v2" {
+				if !strings.Contains(stdout.String(), fmt.Sprintf("API version: %d\n", api.APIVersion)) ||
+					!strings.Contains(stdout.String(), fmt.Sprintf("State format: %d\n", state.FormatVersion)) {
+					t.Fatalf("current v2 stdout missing api/format versions: %q", stdout.String())
+				}
 			}
 		})
 	}

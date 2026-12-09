@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -36,22 +37,25 @@ func writeJSON(value any) error {
 
 type draftCommandJSON struct {
 	store.Draft
-	Posting       bool   `json:"posting"`
 	DisplayStatus string `json:"display_status"`
 }
 
 func draftDisplayStatus(draft store.Draft) string {
-	if draft.Posting {
-		return "posting"
-	}
 	if draft.PublishIntent != nil {
 		return "reconciliation pending"
 	}
 	return draft.Status
 }
 
+func summaryDisplayStatus(d store.DraftSummary) string {
+	if d.HasPublishIntent {
+		return "reconciliation pending"
+	}
+	return d.Status
+}
+
 func draftJSONOutput(draft store.Draft) draftCommandJSON {
-	return draftCommandJSON{Draft: draft, Posting: draft.Posting, DisplayStatus: draftDisplayStatus(draft)}
+	return draftCommandJSON{Draft: draft, DisplayStatus: draftDisplayStatus(draft)}
 }
 
 func runDrafts(args []string) int {
@@ -61,22 +65,21 @@ func runDrafts(args []string) int {
 	fs := flag.NewFlagSet("drafts", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	asJSON := fs.Bool("json", false, "write JSON")
-	all := fs.Bool("all", false, "list every draft instead of the latest 200")
+	all := fs.Bool("all", false, "page through all drafts")
 	if err := fs.Parse(interspersedFlagArgs(args, map[string]bool{})); err != nil {
 		return flagExitCode(err)
 	}
 	if fs.NArg() > 1 {
-		fmt.Fprintln(os.Stderr, "usage: margo drafts [draft ID] [--json]")
+		fmt.Fprintln(os.Stderr, "usage: margo drafts [draft ID] [--json] [--all]")
 		return 2
 	}
-	db, err := store.Open()
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return exitCode(err)
+	ctx := context.Background()
+	client, code := mustServiceClient(ctx, os.Stderr)
+	if client == nil {
+		return code
 	}
-	defer db.Close()
 	if fs.NArg() == 1 {
-		draft, err := db.LoadDraft(fs.Arg(0))
+		draft, _, err := client.Draft(ctx, fs.Arg(0))
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return exitCode(err)
@@ -88,12 +91,10 @@ func runDrafts(args []string) int {
 			}
 			return 0
 		}
-		if draft.Posting {
-			fmt.Println("Publication is in progress (posting lease active).")
-		} else if draft.PublishIntent != nil {
+		if draft.PublishIntent != nil {
 			fmt.Printf("Publication needs reconciliation: run margo post %s --reconcile\n", draft.ID)
 		}
-		preview, err := runner.PreviewDraft(db, draft, nil)
+		_, preview, err := client.DraftPreview(ctx, fs.Arg(0), nil)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return exitCode(err)
@@ -101,21 +102,34 @@ func runDrafts(args []string) int {
 		fmt.Print(preview)
 		return 0
 	}
-	limit := 200
-	if *all {
-		limit = 0
+	drafts, err := client.DraftsPaged(ctx, 200, "")
+	if err == nil && *all && len(drafts) == 200 {
+		for len(drafts) > 0 {
+			last := drafts[len(drafts)-1]
+			before := fmt.Sprintf("%d:%s", last.CreatedAt.UnixMilli(), last.ID)
+			page, pageErr := client.DraftsPaged(ctx, 200, before)
+			if pageErr != nil {
+				err = pageErr
+				break
+			}
+			if len(page) == 0 {
+				break
+			}
+			drafts = append(drafts, page...)
+			if len(page) < 200 {
+				break
+			}
+		}
 	}
-	drafts, err := db.ListDraftsLimit(limit)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
 	if *asJSON {
-		output := make([]draftCommandJSON, 0, len(drafts))
-		for _, draft := range drafts {
-			output = append(output, draftJSONOutput(draft))
+		if drafts == nil {
+			drafts = []store.DraftSummary{}
 		}
-		if err := writeJSON(output); err != nil {
+		if err := writeJSON(drafts); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
 		}
@@ -129,11 +143,15 @@ func runDrafts(args []string) int {
 	fmt.Fprintln(w, "ID\tPR\tHEAD\tFINDINGS\tSTATUS\tCREATED\tPOSTED")
 	for _, d := range drafts {
 		posted := "-"
-		if d.Posted != nil && d.Posted.HTMLURL != "" {
-			posted = d.Posted.HTMLURL
+		if d.PostedHTMLURL != "" {
+			posted = d.PostedHTMLURL
 		}
-		fmt.Fprintf(w, "%s\t%s/%s#%d\t%s\t%d/%d\t%s\t%s\t%s\n",
-			d.ID, d.Owner, d.Repo, d.Number, shortDraftSHA(d.HeadSHA), len(d.Findings), postableFindings(d), draftDisplayStatus(d), d.CreatedAt.Format("2006-01-02 15:04"), posted)
+		findings := 0
+		for _, n := range d.FindingCounts {
+			findings += n
+		}
+		fmt.Fprintf(w, "%s\t%s/%s#%d\t%s\t%d\t%s\t%s\t%s\n",
+			d.ID, d.Owner, d.Repo, d.Number, shortDraftSHA(d.HeadSHA), findings, summaryDisplayStatus(d), d.CreatedAt.Local().Format("2006-01-02 15:04"), posted)
 	}
 	if err := w.Flush(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -158,29 +176,34 @@ func runDraftsPreview(args []string, stdout, stderr io.Writer) int {
 		fs.Usage()
 		return 2
 	}
-	db, err := store.Open()
+	ctx := context.Background()
+	client, code := mustServiceClient(ctx, stderr)
+	if client == nil {
+		return code
+	}
+	id := fs.Arg(0)
+	draft, _, err := client.Draft(ctx, id)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return exitCode(err)
 	}
-	defer db.Close()
-	draft, err := db.LoadDraft(fs.Arg(0))
-	if err != nil {
-		fmt.Fprintln(stderr, err)
-		return exitCode(err)
-	}
-	var drop map[string]bool
+	var drop []string
 	var unknown []string
 	fs.Visit(func(f *flag.Flag) {
 		if f.Name == "drop" {
-			drop, unknown = runner.ValidateDropIDs(draft, runner.ParseDropIDs(*dropFlag))
+			drop = []string{}
+			var dropSet map[string]bool
+			dropSet, unknown = runner.ValidateDropIDs(draft, runner.ParseDropIDs(*dropFlag))
+			for id := range dropSet {
+				drop = append(drop, id)
+			}
 		}
 	})
 	if len(unknown) > 0 {
 		fmt.Fprintf(stderr, "unknown drop ids: %s\n", strings.Join(unknown, ", "))
 		return 2
 	}
-	review, err := runner.PreviewDraftReview(db, draft, drop)
+	review, err := client.DraftReview(ctx, id, drop)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return exitCode(err)
@@ -193,7 +216,7 @@ func runDraftsPreview(args []string, stdout, stderr io.Writer) int {
 			HeadSHA  string             `json:"head_sha"`
 			Body     string             `json:"body"`
 			Comments []gh.ReviewComment `json:"comments"`
-		}{draft.Owner, draft.Repo, draft.Number, review.CommitID, review.Body, review.Comments}
+		}{review.Owner, review.Repo, review.Number, review.HeadSHA, review.Body, review.Comments}
 		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")
 		if err := enc.Encode(out); err != nil {
@@ -202,7 +225,7 @@ func runDraftsPreview(args []string, stdout, stderr io.Writer) int {
 		}
 		return 0
 	}
-	fmt.Fprintf(stdout, "Target: %s/%s#%d (head %s)\n", draft.Owner, draft.Repo, draft.Number, review.CommitID)
+	fmt.Fprintf(stdout, "Target: %s/%s#%d (head %s)\n", review.Owner, review.Repo, review.Number, review.HeadSHA)
 	if draft.HTMLURL != "" {
 		fmt.Fprintf(stdout, "URL: %s\n", draft.HTMLURL)
 	}
@@ -237,13 +260,12 @@ func runDiscard(args []string) int {
 		fmt.Fprintln(os.Stderr, "usage: margo discard <draft ID>")
 		return 2
 	}
-	db, err := store.Open()
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return exitCode(err)
+	ctx := context.Background()
+	client, code := mustServiceClient(ctx, os.Stderr)
+	if client == nil {
+		return code
 	}
-	defer db.Close()
-	if err := db.DiscardDraft(fs.Arg(0)); err != nil {
+	if err := client.DiscardDraft(ctx, fs.Arg(0)); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return exitCode(err)
 	}

@@ -7,19 +7,36 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
-	"strconv"
 	"strings"
 	"syscall"
 	"text/tabwriter"
 	"time"
 
-	"github.com/klarkxy/margo/internal/store"
+	"github.com/klarkxy/margo/internal/engine"
+	"github.com/klarkxy/margo/internal/runner"
+	"github.com/klarkxy/margo/internal/state"
 )
 
 const (
 	defaultJobWaitTimeout = 45 * time.Minute
 	jobWaitTimeoutExit    = 4
 )
+
+var jobsLocation *time.Location
+
+func attemptTimeLocation() *time.Location {
+	if jobsLocation != nil {
+		return jobsLocation
+	}
+	return time.Local
+}
+
+func formatAttemptTime(t time.Time, loc *time.Location) string {
+	if loc == nil {
+		loc = time.Local
+	}
+	return t.In(loc).Format("2006-01-02 15:04")
+}
 
 func runJobs(args []string) int {
 	if len(args) > 0 && (args[0] == "wait" || args[0] == "retry" || args[0] == "discard") {
@@ -29,128 +46,74 @@ func runJobs(args []string) int {
 	fs.SetOutput(os.Stderr)
 	asJSON := fs.Bool("json", false, "write JSON")
 	fs.Usage = func() {
-		fmt.Fprintln(fs.Output(), "Usage: margo jobs [job ID] [--json]\n       margo jobs <wait|retry|discard> --help")
+		fmt.Fprintln(fs.Output(), "Usage: margo jobs [attempt ID] [--json]\n       margo jobs <wait|retry> --help")
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(interspersedFlagArgs(args, nil)); err != nil {
 		return flagExitCode(err)
 	}
 	if fs.NArg() > 1 {
-		return reportJobError(*asJSON, 0, "", 2, errors.New("expected at most one job ID"))
+		return reportJobError(*asJSON, "", "", 2, errors.New("expected at most one attempt ID"))
 	}
-	var id int64
+	if fs.NArg() == 1 && !state.ValidAttemptID(fs.Arg(0)) {
+		return reportJobError(*asJSON, fs.Arg(0), "", 2, fmt.Errorf("invalid attempt ID %q", fs.Arg(0)))
+	}
+	ctx := context.Background()
+	reqID := ""
 	if fs.NArg() == 1 {
-		var err error
-		id, err = parseJobID(fs.Arg(0))
-		if err != nil {
-			return reportJobError(*asJSON, 0, "", 2, err)
-		}
+		reqID = fs.Arg(0)
 	}
-	db, err := store.Open()
+	client, err := serviceClient(ctx)
 	if err != nil {
-		return reportJobError(*asJSON, id, "", exitCode(err), err)
+		return reportJobError(*asJSON, reqID, "", 1, serviceStartError(err))
 	}
-	defer db.Close()
-	if id != 0 {
-		job, err := db.GetJob(id)
+	if fs.NArg() == 1 {
+		attempt, err := client.Attempt(ctx, fs.Arg(0))
 		if err != nil {
-			return reportJobError(*asJSON, id, "", exitCode(err), err)
-		}
-		perf, perfRecorded, perfErr := db.JobPerf(id)
-		if perfErr != nil {
-			return reportJobError(*asJSON, id, "", exitCode(perfErr), perfErr)
+			return reportJobError(*asJSON, fs.Arg(0), "", exitCode(err), err)
 		}
 		if *asJSON {
-			return writeJobJSON(struct {
-				store.Job
-				Perf         store.JobPerf `json:"perf"`
-				PerfRecorded bool          `json:"perf_recorded"`
-			}{job, perf, perfRecorded}, 0)
+			return writeJobJSON(attempt, 0)
 		}
-		printJobDetail(job, time.Now())
-		printJobPerf(perf, perfRecorded)
+		printAttemptDetail(attempt)
 		return 0
 	}
-	jobs, err := db.ListJobs(100)
+	attempts, err := client.Attempts(ctx, 50, "")
 	if err != nil {
-		return reportJobError(*asJSON, 0, "", 1, err)
+		return reportJobError(*asJSON, "", "", 1, err)
 	}
 	if *asJSON {
-		if jobs == nil {
-			jobs = []store.Job{}
+		if attempts == nil {
+			attempts = []engine.AttemptView{}
 		}
-		return writeJobJSON(jobs, 0)
+		return writeJobJSON(attempts, 0)
 	}
-	if len(jobs) == 0 {
-		fmt.Println("No jobs.")
+	if len(attempts) == 0 {
+		fmt.Println("No attempts.")
 		return 0
 	}
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(w, "ID\tKIND\tPR\tHEAD\tSTATUS\tPUBLISH\tSTAGE\tSTAGE CHANGED\tCREATED")
-	for _, job := range jobs {
-		head := shortDraftSHA(job.HeadSHA)
-		if head == "" {
-			head = "-"
+	fmt.Fprintln(w, "ID\tPR\tTRIGGER\tOUTCOME\tSTARTED\tDURATION\tDRAFT")
+	for _, a := range attempts {
+		outcome := a.Outcome
+		if outcome == "" {
+			outcome = emptyDash(a.Stage)
 		}
-		fmt.Fprintf(w, "%d\t%s\t%s#%d\t%s\t%s\t%s\t%s\t%s\t%s\n", job.ID, job.Kind, job.Repo, job.Number, head, job.Status, job.PublishStatus, emptyDash(job.Stage), jobStageTime(job.StageChangedAt), job.CreatedAt.Format("2006-01-02 15:04"))
+		duration := "-"
+		if !a.StartedAt.IsZero() && !a.FinishedAt.IsZero() {
+			duration = a.FinishedAt.Sub(a.StartedAt).Round(time.Second).String()
+		}
+		started := "-"
+		if !a.StartedAt.IsZero() {
+			started = formatAttemptTime(a.StartedAt, attemptTimeLocation())
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", a.ID, a.PR, a.Trigger, outcome, started, duration, emptyDash(a.DraftID))
 	}
 	if err := w.Flush(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
 	return 0
-}
-
-func jobStageTime(changedAt *time.Time) string {
-	if changedAt == nil {
-		return "-"
-	}
-	return changedAt.Local().Format("2006-01-02 15:04:05")
-}
-
-func printJobDetail(job store.Job, now time.Time) {
-	fmt.Printf("ID: %d\nKind: %s\nPR: %s#%d\nHead: %s\nStatus: %s\nStage: %s\nStage changed: %s\nAttempts: %d\nCancel requested: %v\nPID: %d\nModel: %s\nModel source: %s\nDraft: %s\nLog dir: %s\nError: %s\nCreated: %s\n",
-		job.ID, job.Kind, job.Repo, job.Number, emptyDash(job.HeadSHA), emptyDash(job.Status), emptyDash(job.Stage), jobStageTime(job.StageChangedAt), job.Attempts, job.CancelRequested, job.PID, emptyDash(job.Model), emptyDash(job.ModelSource), emptyDash(job.DraftID), emptyDash(job.LogDir), emptyDash(job.Error), job.CreatedAt.Format("2006-01-02 15:04"))
-	if notBefore := job.QueuedNotBefore(); notBefore != nil {
-		fmt.Printf("Not before: %s\n", notBefore.Local().Format(time.DateTime))
-	}
-	if job.StartedAt != nil {
-		fmt.Printf("Started: %s\n", job.StartedAt.Format("2006-01-02 15:04"))
-	}
-	if job.FinishedAt != nil {
-		fmt.Printf("Finished: %s\n", job.FinishedAt.Format("2006-01-02 15:04"))
-	}
-	switch unknown := job.DirectExecutionUnknown(now); {
-	case unknown && job.HeartbeatAt == nil:
-		fmt.Println("Heartbeat: missing (execution status unknown)")
-	case unknown:
-		fmt.Printf("Heartbeat: %s (expired; execution status unknown)\n", job.HeartbeatAt.Format("2006-01-02 15:04"))
-	case job.HeartbeatAt != nil:
-		fmt.Printf("Heartbeat: %s\n", job.HeartbeatAt.Format("2006-01-02 15:04"))
-	}
-	printJobPublication(job.JobPublication)
-}
-
-func printJobPerf(perf store.JobPerf, recorded bool) {
-	if !recorded {
-		return
-	}
-	fmt.Printf("Local CPU: subprocesses %.1fs (%d started, peak %d), tools %.1fs (%d calls)\n",
-		perf.SubprocCPUSec(), perf.Subprocs, perf.PeakSubprocs, perf.ToolSec(), perf.ToolCalls)
-	if perf.Samples > 0 {
-		fmt.Printf("System CPU during job: avg %.0f%%, peak %.0f%%; margo peak %.0f%%\n",
-			perf.SysCPUAvg(), perf.SysCPUPeak, perf.MargoCPUPeak)
-	}
-}
-
-func printJobPublication(publication store.JobPublication) {
-	fmt.Printf("Publish status: %s\n", publication.PublishStatus)
-	if publication.PublishError != "" {
-		fmt.Printf("Publish error: %s\n", publication.PublishError)
-	}
-	for _, warning := range publication.PublishWarnings {
-		fmt.Printf("Publish warning: %s\n", warning)
-	}
 }
 
 func emptyDash(s string) string {
@@ -160,13 +123,41 @@ func emptyDash(s string) string {
 	return s
 }
 
-func jobTerminalExit(status string) (int, bool) {
-	switch status {
-	case store.JobStatusDone:
+func printAttemptDetail(a engine.AttemptView) {
+	fmt.Printf("ID: %s\nPR: %s\nHead: %s\nTrigger: %s\nRetry: %d\nOutcome: %s\nStage: %s\nModel: %s\nModel source: %s\nDraft: %s\nLog dir: %s\nError: %s\n",
+		a.ID, a.PR, emptyDash(a.Head), a.Trigger, a.Retry, emptyDash(a.Outcome), emptyDash(a.Stage), emptyDash(a.Model), emptyDash(a.ModelSource), emptyDash(a.DraftID), emptyDash(a.LogDir), emptyDash(a.Error))
+	if !a.StartedAt.IsZero() {
+		fmt.Printf("Started: %s\n", formatAttemptTime(a.StartedAt, attemptTimeLocation()))
+	}
+	if !a.FinishedAt.IsZero() {
+		fmt.Printf("Finished: %s\n", formatAttemptTime(a.FinishedAt, attemptTimeLocation()))
+	}
+	if a.Usage != nil {
+		fmt.Printf("Usage: uncached %d, cache read %d, cache write %d, output %d, reasoning %d\n",
+			a.Usage.UncachedInput, a.Usage.CacheRead, a.Usage.CacheWrite, a.Usage.Output, a.Usage.Reasoning)
+	}
+	if a.Perf != nil {
+		fmt.Printf("Local CPU: subprocesses %.1fs (%d started, peak %d), tools %.1fs (%d calls)\n",
+			float64(a.Perf.SubprocCPUMs)/1000, a.Perf.Subprocs, a.Perf.PeakSubprocs, float64(a.Perf.ToolMs)/1000, a.Perf.ToolCalls)
+	}
+	if a.Publish != nil {
+		fmt.Printf("Publish status: %s\n", a.Publish.Status)
+		if a.Publish.Error != "" {
+			fmt.Printf("Publish error: %s\n", a.Publish.Error)
+		}
+		for _, warning := range a.Publish.Warnings {
+			fmt.Printf("Publish warning: %s\n", warning)
+		}
+	}
+}
+
+func attemptTerminalExit(outcome string) (int, bool) {
+	switch outcome {
+	case state.OutcomeSucceeded:
 		return 0, true
-	case store.JobStatusError:
+	case state.OutcomeFailed, state.OutcomeTimedOut:
 		return 1, true
-	case store.JobStatusCanceled, store.JobStatusDiscarded:
+	case state.OutcomeStopped, state.OutcomeSuperseded, state.OutcomeInterrupted:
 		return 3, true
 	}
 	return 0, false
@@ -183,14 +174,23 @@ func runJobsAction(action string, args []string) int {
 }
 
 func runJobsActionContext(ctx context.Context, action string, args []string) int {
+	if action == "discard" {
+		fmt.Fprintln(os.Stderr, "margo jobs discard was removed; discard a draft with margo discard <draft ID>")
+		for _, arg := range args {
+			if arg == "-h" || arg == "--help" {
+				return 0
+			}
+		}
+		return 2
+	}
 	fs := flag.NewFlagSet("jobs "+action, flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	asJSON := fs.Bool("json", false, "write JSON")
-	usage := fmt.Sprintf("Usage: margo jobs %s <job ID> [--json]", action)
+	usage := fmt.Sprintf("Usage: margo jobs %s <attempt ID> [--json]", action)
 	var timeoutFlag *string
 	if action == "wait" {
-		timeoutFlag = fs.String("timeout", defaultJobWaitTimeout.String(), "maximum time polling for the job (e.g. 10m)")
-		usage += " [--timeout DURATION]\n\nTimeout (exit 4) or Ctrl-C stops waiting without canceling the job."
+		timeoutFlag = fs.String("timeout", defaultJobWaitTimeout.String(), "maximum time polling for the attempt (e.g. 10m)")
+		usage += " [--timeout DURATION]\n\nTimeout (exit 4) or Ctrl-C stops waiting without canceling the attempt."
 	}
 	fs.Usage = func() {
 		fmt.Fprintln(fs.Output(), usage)
@@ -200,105 +200,122 @@ func runJobsActionContext(ctx context.Context, action string, args []string) int
 		return flagExitCode(err)
 	}
 	if fs.NArg() != 1 {
-		return reportJobError(*asJSON, 0, "", 2, errors.New("expected one job ID"))
+		return reportJobError(*asJSON, "", "", 2, errors.New("expected one attempt ID"))
 	}
-	id, err := parseJobID(fs.Arg(0))
-	if err != nil {
-		return reportJobError(*asJSON, 0, "", 2, err)
+	id := fs.Arg(0)
+	if !state.ValidAttemptID(id) {
+		return reportJobError(*asJSON, id, "", 2, fmt.Errorf("invalid attempt ID %q", id))
 	}
 	var timeout time.Duration
 	if timeoutFlag != nil {
+		var err error
 		timeout, err = time.ParseDuration(*timeoutFlag)
 		if err != nil || timeout <= 0 {
 			return reportJobError(*asJSON, id, "", 2, errors.New("--timeout must be a positive duration (e.g. 10m)"))
 		}
 	}
-	db, err := store.Open()
+	client, err := serviceClient(ctx)
 	if err != nil {
-		return reportJobError(*asJSON, id, "", exitCode(err), err)
+		return reportJobError(*asJSON, id, "", 1, serviceStartError(err))
 	}
-	defer db.Close()
 	switch action {
 	case "retry":
-		if err := db.RetryJob(id); err != nil {
+		attempt, err := client.Attempt(ctx, id)
+		if err != nil {
 			return reportJobError(*asJSON, id, "", exitCode(err), err)
 		}
-		return reportJobAction(*asJSON, id, store.JobStatusQueued, "Retried")
-	case "discard":
-		if err := db.DiscardJob(id); err != nil {
+		if attempt.Outcome == "" {
+			return reportJobError(*asJSON, id, "", exitCode(runner.ErrRefused), fmt.Errorf("%w: attempt %s is still running", runner.ErrRefused, id))
+		}
+		var params state.ReviewParams
+		if attempt.Params != nil {
+			params = *attempt.Params
+		}
+		key, attemptID, err := client.RequestReview(ctx, attempt.PR, params, "cli")
+		if err != nil {
 			return reportJobError(*asJSON, id, "", exitCode(err), err)
 		}
-		return reportJobAction(*asJSON, id, store.JobStatusDiscarded, "Discarded")
+		if *asJSON {
+			return writeJobJSON(map[string]string{"pr": key.String(), "attempt_id": attemptID}, 0)
+		}
+		fmt.Printf("Retried %s", attempt.PR)
+		if attemptID != "" {
+			fmt.Printf(" (attempt %s)", attemptID)
+		}
+		fmt.Println()
+		return 0
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	job, err := waitForJob(ctx, db, id)
+	attempt, err := waitForAttempt(ctx, client, id)
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
-		return reportJobError(*asJSON, id, "timeout", jobWaitTimeoutExit, fmt.Errorf("timed out waiting for job %d", id))
+		return reportJobError(*asJSON, id, "timeout", jobWaitTimeoutExit, fmt.Errorf("timed out waiting for attempt %s", id))
 	case errors.Is(err, context.Canceled):
-		return reportJobError(*asJSON, id, "interrupted", 3, fmt.Errorf("stopped waiting for job %d", id))
+		return reportJobError(*asJSON, id, "interrupted", 3, fmt.Errorf("stopped waiting for attempt %s", id))
 	case err != nil:
 		return reportJobError(*asJSON, id, "", exitCode(err), err)
 	}
-	code, _ := jobTerminalExit(job.Status)
+	code, _ := attemptTerminalExit(attempt.Outcome)
 	nextStep := ""
-	if job.Status == store.JobStatusDone && job.DraftID != "" {
+	if attempt.Outcome == state.OutcomeSucceeded && attempt.DraftID != "" {
 		nextStep = "margo drafts "
-		if strings.HasPrefix(job.DraftID, "-") {
+		if strings.HasPrefix(attempt.DraftID, "-") {
 			nextStep += "-- "
 		}
-		nextStep += job.DraftID
+		nextStep += attempt.DraftID
 	}
 	if *asJSON {
 		return writeJobJSON(struct {
-			store.Job
+			engine.AttemptView
 			NextStep string `json:"next_step,omitempty"`
-		}{job, nextStep}, code)
+		}{attempt, nextStep}, code)
 	}
-	fmt.Printf("Job %d %s\n", id, job.Status)
-	printJobPublication(job.JobPublication)
-	if job.Error != "" {
-		fmt.Fprintf(os.Stderr, "Error: %s\n", job.Error)
+	fmt.Printf("Attempt %s %s\n", id, emptyDash(attempt.Outcome))
+	if attempt.Publish != nil {
+		fmt.Printf("Publish status: %s\n", attempt.Publish.Status)
+		if attempt.Publish.Error != "" {
+			fmt.Printf("Publish error: %s\n", attempt.Publish.Error)
+		}
+		for _, warning := range attempt.Publish.Warnings {
+			fmt.Printf("Publish warning: %s\n", warning)
+		}
+	}
+	if attempt.Error != "" {
+		fmt.Fprintf(os.Stderr, "Error: %s\n", attempt.Error)
 	}
 	if nextStep != "" {
-		fmt.Printf("Draft: %s\nNext: %s\n", job.DraftID, nextStep)
+		fmt.Printf("Draft: %s\nNext: %s\n", attempt.DraftID, nextStep)
 	}
 	return code
 }
 
-func waitForJob(ctx context.Context, db *store.DB, id int64) (store.Job, error) {
-	ticker := time.NewTicker(2 * time.Second)
+func waitForAttempt(ctx context.Context, client interface {
+	Attempt(context.Context, string) (engine.AttemptView, error)
+}, id string) (engine.AttemptView, error) {
+	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
 		if err := ctx.Err(); err != nil {
-			return store.Job{}, err
+			return engine.AttemptView{}, err
 		}
-		job, err := db.GetJobContext(ctx, id)
+		attempt, err := client.Attempt(ctx, id)
 		if ctx.Err() != nil {
-			return store.Job{}, ctx.Err()
+			return engine.AttemptView{}, ctx.Err()
 		}
 		if err != nil {
-			return store.Job{}, err
+			return engine.AttemptView{}, err
 		}
-		if _, terminal := jobTerminalExit(job.Status); terminal {
-			return job, nil
+		if !attempt.FinishedAt.IsZero() {
+			return attempt, nil
 		}
 		select {
 		case <-ctx.Done():
-			return store.Job{}, ctx.Err()
+			return engine.AttemptView{}, ctx.Err()
 		case <-ticker.C:
 		}
 	}
-}
-
-func parseJobID(arg string) (int64, error) {
-	id, err := strconv.ParseInt(arg, 10, 64)
-	if err != nil || id <= 0 {
-		return 0, fmt.Errorf("invalid job id %q", arg)
-	}
-	return id, nil
 }
 
 func writeJobJSON(value any, code int) int {
@@ -309,25 +326,14 @@ func writeJobJSON(value any, code int) int {
 	return code
 }
 
-func reportJobError(asJSON bool, id int64, status string, code int, err error) int {
+func reportJobError(asJSON bool, id, status string, code int, err error) int {
 	if asJSON {
 		return writeJobJSON(struct {
-			ID     int64  `json:"id,omitempty"`
+			ID     string `json:"id,omitempty"`
 			Status string `json:"status,omitempty"`
 			Error  string `json:"error"`
 		}{id, status, err.Error()}, code)
 	}
 	fmt.Fprintln(os.Stderr, err)
 	return code
-}
-
-func reportJobAction(asJSON bool, id int64, status, verb string) int {
-	if asJSON {
-		return writeJobJSON(struct {
-			ID     int64  `json:"id"`
-			Status string `json:"status"`
-		}{id, status}, 0)
-	}
-	fmt.Printf("%s job %d\n", verb, id)
-	return 0
 }

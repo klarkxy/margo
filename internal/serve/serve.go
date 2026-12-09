@@ -7,34 +7,40 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/gofrs/flock"
 	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/gitx"
 	"github.com/klarkxy/margo/internal/perf"
-	"github.com/klarkxy/margo/internal/service"
+	"github.com/klarkxy/margo/internal/proc"
+	"github.com/klarkxy/margo/internal/review"
+	"github.com/klarkxy/margo/internal/state"
+	"github.com/klarkxy/margo/internal/state/legacy"
 	"github.com/klarkxy/margo/internal/store"
+	"github.com/klarkxy/margo/internal/watch"
 )
 
 var ErrAlreadyRunning = errors.New("margo serve is already running")
 
 func Run(ctx context.Context, logw io.Writer) error {
-	return run(ctx, logw, gh.NewClientFor, nil, 0)
+	return run(ctx, logw, gh.NewClientFor, nil)
 }
 
-func run(ctx context.Context, logw io.Writer, newGitHub func(context.Context, string) (*gh.Client, error), review service.ReviewFunc, workerTick time.Duration) error {
-	state, err := store.StateDir()
+func run(ctx context.Context, logw io.Writer, newGitHub func(context.Context, string) (*gh.Client, error), executor engine.Executor) error {
+	stateDir, err := store.StateDir()
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(state, 0o700); err != nil {
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
 		return err
 	}
-	lock := flock.New(filepath.Join(state, "serve.lock"))
+	lock := flock.New(filepath.Join(stateDir, "serve.lock"))
 	locked, err := lock.TryLock()
 	if err != nil {
 		return err
@@ -61,56 +67,319 @@ func run(ctx context.Context, logw io.Writer, newGitHub func(context.Context, st
 			fmt.Fprintf(logw, "warning: github.user is %q, so watch.who=mine compares PR authors against the bot account and matches nothing; set watch.who to \"all\" or \"requested\" in config.json\n", cfg.GitHub.User)
 		}
 	}
-	db, err := store.Open()
+	logf := func(format string, args ...any) {
+		fmt.Fprintf(logw, time.Now().Format("2006-01-02 15:04:05")+" "+format+"\n", args...)
+	}
+	if err := migrateLegacy(ctx, stateDir, logf); err != nil {
+		return err
+	}
+	st, err := state.Open(stateDir)
 	if err != nil {
 		return err
 	}
-	defer db.Close()
+	book, err := state.OpenBook(st, nil)
+	if err != nil {
+		return err
+	}
 	gitx.SetGitHubUser(cfg.GitHub.User)
 	loadRuntimeConfig, configFile, loadForPost := configLoaders(cfg, startupRevision, logw)
-	var svc *service.Service
+	openReposByOwner := func() (map[string][]string, error) {
+		grouped := map[string][]string{}
+		for _, key := range book.Keys() {
+			if book.Request(key) != nil || book.HasOpenDraft(key) {
+				name := key.FullName()
+				if !slices.Contains(grouped[key.Owner], name) {
+					grouped[key.Owner] = append(grouped[key.Owner], name)
+				}
+			}
+		}
+		return grouped, nil
+	}
+	w := watch.New(watch.Options{GitHub: github, Owners: st, Pulls: watch.NewMemoryPullsCache(), Logf: logf, OpenRepos: openReposByOwner})
+	pool := review.NewWorkerPool(2)
+	var eng *engine.Engine
 	sampler := perf.NewSampler(5*time.Second, 720, func() (workers, limit, running int) {
-		if svc == nil {
+		if eng == nil {
 			return 0, 0, 0
 		}
-		pool := svc.Pool()
-		return pool.InUse(), pool.Limit(), svc.RunningCount()
+		return pool.InUse(), pool.Limit(), eng.Snapshot().Running
 	})
-	svc = service.New(service.Options{DB: db, GitHub: github, LoadConfig: loadRuntimeConfig, LoadForPost: loadForPost, Review: review, WorkerTick: workerTick, Sampler: sampler, Logf: func(format string, args ...any) {
-		fmt.Fprintf(logw, time.Now().Format("2006-01-02 15:04:05")+" "+format+"\n", args...)
-	}})
-	go sampler.Run(ctx)
-	handler := api.NewServer(db, github, loadRuntimeConfig, configFile)
-	handler.SetSampler(sampler)
-	handler.SetWake(svc.Wake)
-	handler.SetHealth(func() api.DaemonHealth { return daemonHealth(svc.Health()) })
-	handler.SetRepoAccess(svc.RepoAccess, svc.CanWriteReview)
-	handler.SetWatchedRepos(svc.WatchedRepoNames)
+	if executor == nil {
+		executor = &engine.RunnerExecutor{GitHub: github, Book: book, Pool: pool, Sampler: sampler, Logf: logf, CanWriteReview: w.CanWriteReview}
+	}
+	lastPriority := ""
+	eng, err = engine.New(engine.Options{
+		Store:    st,
+		Book:     book,
+		Watcher:  w,
+		Executor: executor,
+		Publisher: &engine.RunnerPublisher{
+			GitHub: github, Book: book, LoadForPost: loadForPost,
+			CanWriteReview: w.CanWriteReview, WriteReviewAvailable: w.WriteReviewAvailable, Logf: logf,
+		},
+		LoadConfig: loadRuntimeConfig,
+		Pool:       pool,
+		Logf:       logf,
+		OnPriority: func(cfg store.Config) {
+			priority := cfg.ProcessPriority
+			if priority == "" {
+				priority = "low"
+			}
+			if priority == lastPriority {
+				return
+			}
+			if err := proc.SetLowPriority(priority == "low"); err != nil {
+				logf("set process priority %s: %v", priority, err)
+			}
+			lastPriority = priority
+			sampler.SetPriority(priority)
+		},
+	})
+	if err != nil {
+		return err
+	}
+	handler := api.NewServer(api.Backend{
+		Engine: eng, Watcher: w, GitHub: github,
+		Config: loadRuntimeConfig, ConfigFile: configFile, Sampler: sampler,
+	})
 	addr, stopServer, err := api.Listen(ctx, handler, "")
 	if err != nil {
 		return err
 	}
 	defer stopServer()
+	samplerCtx, cancelSampler := context.WithCancel(ctx)
+	var samplerWG sync.WaitGroup
+	samplerWG.Add(1)
+	go func() {
+		defer samplerWG.Done()
+		sampler.Run(samplerCtx)
+	}()
+	defer func() {
+		cancelSampler()
+		samplerWG.Wait()
+	}()
 	fmt.Fprintf(logw, "Margo service listening on %s\n", addr)
-	return svc.Run(ctx)
+	return eng.Run(ctx)
 }
 
-func daemonHealth(snapshot service.Health) api.DaemonHealth {
-	health := api.DaemonHealth{
-		Readiness:            string(snapshot.Readiness),
-		LastSuccessfulPollAt: snapshot.LastSuccessfulPollAt,
+var v2StateEntries = []string{
+	"format.json",
+	"prs",
+	"attempts",
+	"settings.json",
+	"watch-cache.json",
+	"legacy-import.json",
+}
+
+func pathExists(path string) (bool, error) {
+	_, err := os.Stat(path)
+	if err == nil {
+		return true, nil
 	}
-	if summary := snapshot.PollSummary; summary != nil {
-		health.PollSummary = &api.PollSummary{
-			FailureKind:      summary.FailureKind,
-			FailedOwners:     summary.FailedOwners,
-			FailedRepos:      summary.FailedRepos,
-			SkippedRepos:     summary.SkippedRepos,
-			RateLimited:      summary.RateLimited,
-			RateLimitResetAt: summary.RateLimitResetAt,
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return false, err
+}
+
+// migrateLegacy performs the first-start import of the legacy SQLite state
+// into the v2 file layout. The marker file import-in-progress makes crash
+// recovery possible: a leftover marker means a previous import was
+// interrupted and is redone from scratch.
+func migrateLegacy(ctx context.Context, stateDir string, logf func(format string, args ...any)) error {
+	marker := filepath.Join(stateDir, "import-in-progress")
+	dbPath := filepath.Join(stateDir, "margo.db")
+	markerExists, err := pathExists(marker)
+	if err != nil {
+		return fmt.Errorf("stat import marker: %w", err)
+	}
+	dbExists, err := pathExists(dbPath)
+	if err != nil {
+		return fmt.Errorf("stat legacy database: %w", err)
+	}
+	formatExists, err := pathExists(filepath.Join(stateDir, "format.json"))
+	if err != nil {
+		return fmt.Errorf("stat format.json: %w", err)
+	}
+
+	if markerExists {
+		if dbExists {
+			for _, victim := range v2StateEntries {
+				if err := os.RemoveAll(filepath.Join(stateDir, victim)); err != nil {
+					return fmt.Errorf("clear partial import %s: %w", victim, err)
+				}
+			}
+			return importLegacy(ctx, stateDir, dbPath, marker, logf)
+		}
+		for _, suffix := range []string{"wal", "shm"} {
+			leftover := dbPath + "-" + suffix
+			exists, err := pathExists(leftover)
+			if err != nil {
+				return fmt.Errorf("stat orphaned legacy %s: %w", suffix, err)
+			}
+			if exists {
+				orphan, err := uniqueOrphanPath(dbPath, suffix, time.Now())
+				if err != nil {
+					return fmt.Errorf("choose orphan path for legacy %s: %w", suffix, err)
+				}
+				if err := state.RenameFile(leftover, orphan); err != nil {
+					return fmt.Errorf("rename orphaned legacy %s: %w", suffix, err)
+				}
+				logf("renamed orphaned legacy database %s to %s", leftover, filepath.Base(orphan))
+			}
+		}
+		return os.Remove(marker)
+	}
+	if formatExists && dbExists {
+		logf("legacy margo.db ignored; state already migrated")
+		return nil
+	}
+	if !formatExists && dbExists {
+		for _, name := range v2StateEntries {
+			exists, err := pathExists(filepath.Join(stateDir, name))
+			if err != nil {
+				return fmt.Errorf("stat %s: %w", name, err)
+			}
+			if exists {
+				return fmt.Errorf("%w: %s exists alongside legacy margo.db without format.json", state.ErrUnknownLayout, filepath.Join(stateDir, name))
+			}
+		}
+		return importLegacy(ctx, stateDir, dbPath, marker, logf)
+	}
+	return nil
+}
+
+func importLegacy(ctx context.Context, stateDir, dbPath, marker string, logf func(format string, args ...any)) error {
+	if err := writeFileSync(marker, []byte("importing\n")); err != nil {
+		return fmt.Errorf("write import marker: %w", err)
+	}
+	st, err := state.Open(stateDir)
+	if err != nil {
+		return err
+	}
+	now := time.Now()
+	report, err := legacy.Import(ctx, dbPath, st, now)
+	if err != nil {
+		return fmt.Errorf("import legacy state: %w", err)
+	}
+	drafts, findings, attempts := 0, 0, 0
+	for _, n := range report.DraftsImported {
+		drafts += n
+	}
+	for _, n := range report.FindingsImported {
+		findings += n
+	}
+	for _, n := range report.AttemptsByOutcome {
+		attempts += n
+	}
+	logf("imported legacy state: %d PR docs, %d drafts, %d findings, %d attempts", report.PRDocsWritten, drafts, findings, attempts)
+	suffix, err := chooseMigratedSuffix(stateDir, now)
+	if err != nil {
+		return fmt.Errorf("choose migrated database name: %w", err)
+	}
+	for _, pair := range [][2]string{
+		{"margo.db", "margo.db.migrated" + suffix},
+		{"margo.db-wal", "margo.db.migrated" + suffix + "-wal"},
+		{"margo.db-shm", "margo.db.migrated" + suffix + "-shm"},
+	} {
+		from := filepath.Join(stateDir, pair[0])
+		exists, err := pathExists(from)
+		if err != nil {
+			return fmt.Errorf("stat %s: %w", pair[0], err)
+		}
+		if !exists {
+			continue
+		}
+		if err := state.RenameFile(from, filepath.Join(stateDir, pair[1])); err != nil {
+			return fmt.Errorf("rename %s: %w", pair[0], err)
 		}
 	}
-	return health
+	if err := os.Remove(marker); err != nil {
+		return fmt.Errorf("remove import marker: %w", err)
+	}
+	return nil
+}
+
+func migratedTargetsFree(stateDir, suffix string) (bool, error) {
+	for _, name := range []string{
+		"margo.db.migrated" + suffix,
+		"margo.db.migrated" + suffix + "-wal",
+		"margo.db.migrated" + suffix + "-shm",
+	} {
+		exists, err := pathExists(filepath.Join(stateDir, name))
+		if err != nil {
+			return false, err
+		}
+		if exists {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func chooseMigratedSuffix(stateDir string, now time.Time) (string, error) {
+	free, err := migratedTargetsFree(stateDir, "")
+	if err != nil {
+		return "", err
+	}
+	if free {
+		return "", nil
+	}
+	base := fmt.Sprintf("-%d", now.Unix())
+	free, err = migratedTargetsFree(stateDir, base)
+	if err != nil {
+		return "", err
+	}
+	if free {
+		return base, nil
+	}
+	for n := 1; ; n++ {
+		candidate := fmt.Sprintf("%s-%d", base, n)
+		free, err := migratedTargetsFree(stateDir, candidate)
+		if err != nil {
+			return "", err
+		}
+		if free {
+			return candidate, nil
+		}
+	}
+}
+
+func uniqueOrphanPath(dbPath, suffix string, now time.Time) (string, error) {
+	base := fmt.Sprintf("%s.migrated-orphan-%d-%s", dbPath, now.Unix(), suffix)
+	exists, err := pathExists(base)
+	if err != nil {
+		return "", err
+	}
+	if !exists {
+		return base, nil
+	}
+	for n := 1; ; n++ {
+		candidate := fmt.Sprintf("%s.migrated-orphan-%d-%d-%s", dbPath, now.Unix(), n, suffix)
+		exists, err := pathExists(candidate)
+		if err != nil {
+			return "", err
+		}
+		if !exists {
+			return candidate, nil
+		}
+	}
+}
+
+func writeFileSync(path string, data []byte) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 func configLoaders(startup store.Config, startupRevision string, logw io.Writer) (func() (store.Config, error), *api.ConfigFile, func() (store.Config, error)) {
@@ -172,6 +441,15 @@ func configLoaders(startup store.Config, startupRevision string, logw io.Writer)
 				hadConfigFile = true
 			}
 			return next, err
+		},
+		Raw: func() ([]byte, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			path, err := store.ConfigPath()
+			if err != nil {
+				return nil, err
+			}
+			return os.ReadFile(path)
 		},
 	}
 	return func() (store.Config, error) { return load(false) }, file, func() (store.Config, error) { return load(true) }

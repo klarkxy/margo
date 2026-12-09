@@ -54,7 +54,7 @@ func TestExplainConfigMatchesResolvers(t *testing.T) {
 	if got["timeout"].Value != "30m0s" || got["timeout"].Source != "config" {
 		t.Errorf("timeout %#v", got["timeout"])
 	}
-	if got["watch.max_jobs"].Value != "5" || got["watch.max_jobs"].Source != "inherited from concurrency" {
+	if got["watch.max_jobs"].Value != "5" || got["watch.max_jobs"].Source != "deprecated" {
 		t.Errorf("max_jobs %#v", got["watch.max_jobs"])
 	}
 
@@ -76,7 +76,7 @@ func TestExplainConfigDefaults(t *testing.T) {
 	got := explainMap(t, Config{Model: "m"}, ExplainScope{RepoIndex: -1, PersonIndex: -1})
 	checks := map[string][2]string{
 		"concurrency":           {"2", "default"},
-		"watch.max_jobs":        {"2", "default"},
+		"watch.max_jobs":        {"2", "deprecated"},
 		"watch.debounce":        {"5m0s", "default"},
 		"process_priority":      {"low", "default"},
 		"watch.job_timeout":     {"45m0s", "default"},
@@ -107,13 +107,13 @@ func TestExplainConfigDefaults(t *testing.T) {
 
 func TestExplainConfigMaxJobsInheritance(t *testing.T) {
 	got := explainMap(t, Config{Model: "m", Concurrency: 5}, ExplainScope{RepoIndex: -1, PersonIndex: -1})
-	if got["watch.max_jobs"].Value != "5" || got["watch.max_jobs"].Source != "inherited from concurrency" {
+	if got["watch.max_jobs"].Value != "5" || got["watch.max_jobs"].Source != "deprecated" {
 		t.Errorf("inherited %#v", got["watch.max_jobs"])
 	}
 	cfg := Config{Model: "m", Concurrency: 5}
 	cfg.Watch.MaxJobs = 2
 	got = explainMap(t, cfg, ExplainScope{RepoIndex: -1, PersonIndex: -1})
-	if got["watch.max_jobs"].Value != "2" || got["watch.max_jobs"].Source != "config" {
+	if got["watch.max_jobs"].Value != "2" || got["watch.max_jobs"].Source != "deprecated" {
 		t.Errorf("explicit %#v", got["watch.max_jobs"])
 	}
 }

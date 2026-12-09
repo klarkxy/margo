@@ -157,9 +157,13 @@ func verifyMagpieIdentityWithTimeout(ctx context.Context, baseURL, expectedInsta
 			return ctx.Err()
 		}
 		if errors.Is(err, context.DeadlineExceeded) || probeCtx.Err() == context.DeadlineExceeded {
-			return magpieProbeTimeoutError{timeout: timeout}
+			return &TransportError{Err: magpieProbeTimeoutError{timeout: timeout}}
 		}
-		return fmt.Errorf("verify local magpie identity: %w", err)
+		wrapped := fmt.Errorf("verify local magpie identity: %w", err)
+		if isTransientTransportError(err) {
+			return &TransportError{Err: wrapped}
+		}
+		return wrapped
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -174,7 +178,7 @@ func verifyMagpieIdentityWithTimeout(ctx context.Context, baseURL, expectedInsta
 			return ctx.Err()
 		}
 		if errors.Is(err, context.DeadlineExceeded) || probeCtx.Err() == context.DeadlineExceeded {
-			return magpieProbeTimeoutError{timeout: timeout}
+			return &TransportError{Err: magpieProbeTimeoutError{timeout: timeout}}
 		}
 		return errors.New("verify local magpie identity: endpoint is not a trusted magpie gateway")
 	}
@@ -365,8 +369,11 @@ func listMagpieModelsOnce(ctx context.Context, provider Provider) ([]MagpieModel
 	}
 	resp, err := defaultHTTPClient.Do(req)
 	if err != nil {
-		if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
-			return nil, listModelsTimeoutError{timeout}
+		if ctx.Err() == nil && (errors.Is(err, context.DeadlineExceeded) || child.Err() == context.DeadlineExceeded) {
+			return nil, &TransportError{Err: listModelsTimeoutError{timeout}}
+		}
+		if isTransientTransportError(err) {
+			return nil, &TransportError{Err: err}
 		}
 		return nil, err
 	}
@@ -379,8 +386,11 @@ func listMagpieModelsOnce(ctx context.Context, provider Provider) ([]MagpieModel
 		Data []MagpieModel `json:"data"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
-		if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
-			return nil, listModelsTimeoutError{timeout}
+		if ctx.Err() == nil && (errors.Is(err, context.DeadlineExceeded) || child.Err() == context.DeadlineExceeded) {
+			return nil, &TransportError{Err: listModelsTimeoutError{timeout}}
+		}
+		if isTransientTransportError(err) || (ctx.Err() == nil && errors.Is(err, io.ErrUnexpectedEOF)) {
+			return nil, &TransportError{Err: err}
 		}
 		return nil, err
 	}

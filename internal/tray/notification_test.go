@@ -9,16 +9,19 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/finding"
+	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
 
 type notificationClient struct {
 	*fakeClient
-	draft        store.Draft
-	job          store.Job
-	err          error
-	previewCalls [][]string
+	draft          store.Draft
+	attempt        engine.AttemptView
+	err            error
+	previewCalls   [][]string
+	attemptLookups []string
 }
 
 func (c *notificationClient) DraftPreview(_ context.Context, id string, drop []string) (store.Draft, string, error) {
@@ -30,11 +33,15 @@ func (c *notificationClient) DraftPreview(_ context.Context, id string, drop []s
 	return store.Draft{}, "", c.err
 }
 
-func (c *notificationClient) Job(_ context.Context, id int64) (store.Job, error) {
-	if id == c.job.ID {
-		return c.job, nil
+func (c *notificationClient) Attempt(_ context.Context, id string) (engine.AttemptView, error) {
+	c.attemptLookups = append(c.attemptLookups, id)
+	if id == c.attempt.ID && c.attempt.ID != "" {
+		return c.attempt, nil
 	}
-	return store.Job{}, c.err
+	if c.err != nil {
+		return engine.AttemptView{}, c.err
+	}
+	return engine.AttemptView{}, &api.Error{Status: http.StatusNotFound, Message: "attempt not found"}
 }
 
 func openTestNotification(t *testing.T, m *Model, event Event) *notificationDetail {
@@ -66,7 +73,7 @@ func TestNotificationDeepLinksToExactObject(t *testing.T) {
 	}{
 		{"ready draft", EventDraftReady{Repo: "O/R", Number: 7, DraftID: "older"}},
 		{"posted draft", EventDraftPosted{Repo: "o/r", Number: 7, DraftID: "older"}},
-		{"old job", EventJobError{Repo: "o/r", Number: 7, JobID: 1}},
+		{"old attempt", EventReviewError{Repo: "o/r", Number: 7, AttemptID: "a1"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			older := draft("older")
@@ -76,14 +83,12 @@ func TestNotificationDeepLinksToExactObject(t *testing.T) {
 			}
 			f := &notificationClient{
 				fakeClient: &fakeClient{
-					drafts: []store.Draft{draft("newer")},
-					jobs: []store.Job{
-						{ID: 2, Repo: "o/r", Number: 7, Status: store.JobStatusDone},
-					},
-					pulls: []store.Pull{{Repo: "o/r", Number: 8, Tracked: true, State: "open", Title: "other PR"}},
+					drafts:   []store.Draft{draft("newer")},
+					attempts: []engine.AttemptView{testAttempt("a2", "o/r", 7, state.OutcomeSucceeded), testAttempt("a1", "o/r", 7, state.OutcomeFailed)},
+					prs:      []engine.PRView{{Key: state.NewPRKey("o", "r", 8), Tracked: true, State: "open", Title: "other PR"}},
 				},
-				draft: older,
-				job:   store.Job{ID: 1, Repo: "o/r", Number: 7, Status: store.JobStatusError, Error: "older failure"},
+				draft:   older,
+				attempt: testAttempt("a1", "o/r", 7, state.OutcomeFailed),
 			}
 			m := NewModel(f)
 			if _, err := m.Refresh(t.Context()); err != nil {
@@ -94,9 +99,9 @@ func TestNotificationDeepLinksToExactObject(t *testing.T) {
 			if target.notice != "" {
 				t.Fatalf("unexpected fallback notice: %s", target.notice)
 			}
-			if _, job := tc.event.(EventJobError); job {
-				if target.job == nil || target.job.ID != 1 || target.job.Error != "older failure" {
-					t.Fatalf("target job = %+v; want older job", target.job)
+			if _, attempt := tc.event.(EventReviewError); attempt {
+				if target.attempt == nil || target.attempt.ID != "a1" {
+					t.Fatalf("target job = %+v; want older job", target.attempt)
 				}
 			} else if target.draft == nil || target.draft.ID != older.ID || target.draft.Status != older.Status || target.preview != "exact draft preview" {
 				t.Fatalf("target draft = %+v; want exact older draft and preview", target)
@@ -124,7 +129,7 @@ func TestNotificationFallbackKeepsExactPR(t *testing.T) {
 		{http.StatusServiceUnavailable, "notificationLoadFailed"},
 	} {
 		f := &notificationClient{
-			fakeClient: &fakeClient{pulls: []store.Pull{{Repo: "o/r", Number: 8, Tracked: true, State: "open"}}},
+			fakeClient: &fakeClient{prs: []engine.PRView{{Key: state.NewPRKey("o", "r", 8), Tracked: true, State: "open"}}},
 			err:        &api.Error{Status: tc.status},
 		}
 		m := NewModel(f)
@@ -132,7 +137,7 @@ func TestNotificationFallbackKeepsExactPR(t *testing.T) {
 			t.Fatal(err)
 		}
 		target := openTestNotification(t, m, EventDraftReady{Repo: "o/r", Number: 7, DraftID: "missing"})
-		if target.notice != tc.notice || target.draft != nil || target.job != nil {
+		if target.notice != tc.notice || target.draft != nil || target.attempt != nil {
 			t.Fatalf("fallback = %+v; want notice %s", target, tc.notice)
 		}
 		_ = ui.Render(m.View, 1180, 760, 1)
@@ -272,24 +277,27 @@ func TestNotificationDraftUsesSavedExclusions(t *testing.T) {
 	}
 }
 
-func TestNotificationJobPRShowsGitHubLinkWithoutPullRecord(t *testing.T) {
-	job := store.Job{ID: 1, Repo: "o/r", Number: 7, Status: store.JobStatusError}
-	m := NewModel(&fakeClient{jobs: []store.Job{job}})
+func TestNotificationAttemptPRShowsGitHubLinkWithoutPullRecord(t *testing.T) {
+	attempt := testAttempt("a1", "o/r", 7, state.OutcomeFailed)
+	view := testPRView("o/r", 7)
+	view.HTMLURL = ""
+	view.Last = &attempt
+	m := NewModel(&fakeClient{attempts: []engine.AttemptView{attempt}, prs: []engine.PRView{view}})
 	if _, err := m.Refresh(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	target := openTestNotification(t, m, EventJobError{Repo: "o/r", Number: 7, JobID: 1})
+	target := openTestNotification(t, m, EventReviewError{Repo: "o/r", Number: 7, AttemptID: "a1"})
 	m.showNotificationPR(target)
 	groups := m.Groups()
 	item, found := findPRItem(groups, "o/r", 7)
 	if !found || item.HTMLURL != "" {
-		t.Fatalf("expected a job-only PR without a stored URL, got %+v", item)
+		t.Fatalf("expected an attempt-only PR without a stored URL, got %+v", item)
 	}
 	tt := ui.NewTester(func(c *ui.Context) {
-		m.detail(c, []store.Job{job}, groups, groups)
+		m.detail(c, groups, groups)
 	}, 1180, 760)
 	if _, ok := tt.AccessByRole(ui.RoleLink, m.Text("openGitHub")+" ->"); !ok {
-		t.Error("job-only PR is missing its GitHub link")
+		t.Error("attempt-only PR is missing its GitHub link")
 	}
 }
 
@@ -334,5 +342,45 @@ func TestViewNotificationPRRedrawsImmediately(t *testing.T) {
 	m.showNotificationPR(pending)
 	if redraws != 1 {
 		t.Fatalf("got %d redraws; want 1 without waiting for the lookup", redraws)
+	}
+}
+
+func TestNotificationAttemptFetchesViaClientOutsideCache(t *testing.T) {
+	archived := testAttempt("archived-999", "o/r", 7, state.OutcomeFailed)
+	archived.Error = "old error"
+	f := &notificationClient{
+		fakeClient: &fakeClient{
+			attempts: []engine.AttemptView{testAttempt("recent-1", "o/r", 8, state.OutcomeSucceeded)},
+		},
+		attempt: archived,
+	}
+	m := NewModel(f)
+	if _, err := m.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	target := openTestNotification(t, m, EventReviewError{Repo: "o/r", Number: 7, AttemptID: archived.ID})
+	if target.attempt == nil || target.attempt.ID != archived.ID || target.notice != "" {
+		t.Fatalf("target = %+v, want archived attempt loaded via client.Attempt", target)
+	}
+	if !slices.Equal(f.attemptLookups, []string{archived.ID}) {
+		t.Fatalf("attemptLookups = %v, want [%s]", f.attemptLookups, archived.ID)
+	}
+
+	for _, tc := range []struct {
+		status int
+		notice string
+	}{
+		{http.StatusNotFound, "notificationMissing"},
+		{http.StatusServiceUnavailable, "notificationLoadFailed"},
+	} {
+		fErr := &notificationClient{
+			fakeClient: &fakeClient{},
+			err:        &api.Error{Status: tc.status},
+		}
+		mErr := NewModel(fErr)
+		got := openTestNotification(t, mErr, EventReviewError{Repo: "o/r", Number: 7, AttemptID: "missing"})
+		if got.notice != tc.notice || got.attempt != nil {
+			t.Fatalf("status %d: got %+v, want notice %s", tc.status, got, tc.notice)
+		}
 	}
 }

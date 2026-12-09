@@ -85,7 +85,7 @@ func TestDedupeMergesOverlappingSameKindAndPath(t *testing.T) {
 func TestDedupePR8HiddenAuthorRoles(t *testing.T) {
 	const model = "internal/tray/model.go"
 	const dashboard = "internal/tray/view_dashboard.go"
-	const service = "internal/service/service.go"
+	const service = "internal/serve/serve.go"
 
 	// Findings from klarkxy/margo PR #8, comments 4798679542 and 4798679647.
 	modelReport := Finding{
@@ -241,7 +241,7 @@ func TestDedupeBreaksAnchorTiesDeterministicallyAndKeepsExample(t *testing.T) {
 
 func TestDedupePreservesInlineAnchorOverHigherSeverityNonInline(t *testing.T) {
 	const dashboard = "internal/tray/view_dashboard.go"
-	const service = "internal/service/service.go"
+	const service = "internal/serve/serve.go"
 	evidence := []Ref{
 		{Path: dashboard, StartLine: 384, EndLine: 394},
 		{Path: service, StartLine: 225, EndLine: 230},

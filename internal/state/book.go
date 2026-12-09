@@ -1,0 +1,1139 @@
+package state
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/klarkxy/margo/internal/store"
+)
+
+const bookPostingLease = 5 * time.Minute
+
+type bookClaim struct {
+	token string
+	at    int64 // UnixMilli
+}
+
+// Book holds every PR document in memory, indexes drafts by ID, and persists
+// each mutation through Store.SavePR before it becomes visible. Goroutine-safe.
+type Book struct {
+	mu      sync.Mutex
+	store   *Store
+	now     func() time.Time
+	docs    map[PRKey]*PRDoc
+	ids     map[string]PRKey
+	claims  map[string]bookClaim
+	version int64
+}
+
+// OpenBook loads every PR document and builds the draft index. A draft ID
+// present in two documents is an error. now defaults to time.Now.
+func OpenBook(s *Store, now func() time.Time) (*Book, error) {
+	if now == nil {
+		now = time.Now
+	}
+	docs, _, err := s.LoadPRs()
+	if err != nil {
+		return nil, err
+	}
+	b := &Book{
+		store:  s,
+		now:    now,
+		docs:   map[PRKey]*PRDoc{},
+		ids:    map[string]PRKey{},
+		claims: map[string]bookClaim{},
+	}
+	for i := range docs {
+		doc := docs[i]
+		for j := range doc.Drafts {
+			normalizeBookDraftStatus(&doc.Drafts[j])
+			d := doc.Drafts[j]
+			if prev, dup := b.ids[d.ID]; dup {
+				return nil, fmt.Errorf("draft %s appears in both %s and %s", d.ID, prev, doc.Key)
+			}
+			b.ids[d.ID] = doc.Key
+		}
+		copy := doc
+		b.docs[doc.Key] = &copy
+	}
+	return b, nil
+}
+
+func clonePRDoc(doc *PRDoc) *PRDoc {
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		panic(err)
+	}
+	var out PRDoc
+	if err := json.Unmarshal(raw, &out); err != nil {
+		panic(err)
+	}
+	out.Key = doc.Key
+	return &out
+}
+
+func cloneDraft(d store.Draft) store.Draft {
+	raw, err := json.Marshal(d)
+	if err != nil {
+		panic(err)
+	}
+	var out store.Draft
+	if err := json.Unmarshal(raw, &out); err != nil {
+		panic(err)
+	}
+	out.Posting = d.Posting
+	return out
+}
+
+func clonePRFinding(p store.PRFinding) store.PRFinding {
+	raw, err := json.Marshal(p)
+	if err != nil {
+		panic(err)
+	}
+	var out store.PRFinding
+	if err := json.Unmarshal(raw, &out); err != nil {
+		panic(err)
+	}
+	return out
+}
+
+func splitRepo(repo string) (owner, name string) {
+	owner, name, _ = strings.Cut(repo, "/")
+	return owner, name
+}
+
+func validBookDraftID(id string) error {
+	if id == "" || strings.ContainsAny(id, `/\`) || strings.Contains(id, "..") {
+		return fmt.Errorf("%w %q", store.ErrInvalidDraftID, id)
+	}
+	return nil
+}
+
+func newBookToken() (string, error) {
+	var token [16]byte
+	if _, err := rand.Read(token[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(token[:]), nil
+}
+
+// bookTx accumulates clone mutations; commit persists each dirty document and
+// swaps it into memory only after the save succeeds.
+type bookTx struct {
+	book  *Book
+	docs  map[PRKey]*PRDoc
+	dirty map[PRKey]bool
+}
+
+func (b *Book) tx() *bookTx {
+	return &bookTx{book: b, docs: map[PRKey]*PRDoc{}, dirty: map[PRKey]bool{}}
+}
+
+func (t *bookTx) doc(key PRKey) *PRDoc {
+	if doc, ok := t.docs[key]; ok {
+		return doc
+	}
+	var doc *PRDoc
+	if orig, ok := t.book.docs[key]; ok {
+		doc = clonePRDoc(orig)
+	} else {
+		doc = &PRDoc{Key: key, Repo: key.FullName(), Number: key.Number, Drafts: []store.Draft{}, Findings: []FindingEntry{}}
+	}
+	t.docs[key] = doc
+	return doc
+}
+
+func (t *bookTx) commit() error {
+	keys := make([]PRKey, 0, len(t.docs))
+	for key := range t.docs {
+		if t.dirty[key] {
+			keys = append(keys, key)
+		}
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].FullName() != keys[j].FullName() {
+			return keys[i].FullName() < keys[j].FullName()
+		}
+		return keys[i].Number < keys[j].Number
+	})
+	for _, key := range keys {
+		doc := t.docs[key]
+		if err := t.book.store.SavePR(*doc); err != nil {
+			return err
+		}
+		t.book.docs[key] = clonePRDoc(doc)
+		t.book.version++
+	}
+	return nil
+}
+
+func sortDocDrafts(doc *PRDoc) {
+	sort.SliceStable(doc.Drafts, func(i, j int) bool {
+		a, c := doc.Drafts[i], doc.Drafts[j]
+		if !a.CreatedAt.Equal(c.CreatedAt) {
+			return a.CreatedAt.Before(c.CreatedAt)
+		}
+		return a.ID < c.ID
+	})
+}
+
+func sortDocFindings(doc *PRDoc) {
+	sort.Slice(doc.Findings, func(i, j int) bool { return doc.Findings[i].Finding.ID < doc.Findings[j].Finding.ID })
+}
+
+func normalizeBookDraftStatus(d *store.Draft) {
+	if d.Status != "" {
+		return
+	}
+	if d.Posted != nil {
+		d.Status = store.DraftPosted
+	} else {
+		d.Status = store.DraftOpen
+	}
+}
+
+func (b *Book) claimActive(id string, nowMs int64) bool {
+	c, ok := b.claims[id]
+	return ok && c.at >= nowMs-bookPostingLease.Milliseconds()
+}
+
+func (b *Book) findDraft(id string) (PRKey, *PRDoc, int) {
+	key, ok := b.ids[id]
+	if !ok {
+		return PRKey{}, nil, -1
+	}
+	doc := b.docs[key]
+	for i := range doc.Drafts {
+		if doc.Drafts[i].ID == id {
+			return key, doc, i
+		}
+	}
+	return PRKey{}, nil, -1
+}
+
+func findingKey(repo string, number int) PRKey {
+	owner, name := splitRepo(strings.ToLower(repo))
+	return NewPRKey(owner, name, number)
+}
+
+// LoadDraft returns a copy of the draft, with Posting set when an active
+// claim exists.
+func (b *Book) LoadDraft(id string) (store.Draft, error) {
+	if err := validBookDraftID(id); err != nil {
+		return store.Draft{}, err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	_, doc, idx := b.findDraft(id)
+	if doc == nil {
+		return store.Draft{}, fmt.Errorf("%w: %s", store.ErrDraftNotFound, id)
+	}
+	out := cloneDraft(doc.Drafts[idx])
+	out.Posting = b.claimActive(id, b.now().UnixMilli())
+	return out, nil
+}
+
+// PRFindings returns the ledger entries of one PR sorted by finding ID.
+func (b *Book) PRFindings(repo string, number int) ([]store.PRFinding, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := []store.PRFinding{}
+	doc, ok := b.docs[findingKey(repo, number)]
+	if !ok {
+		return out, nil
+	}
+	for _, entry := range doc.Findings {
+		out = append(out, clonePRFinding(entry.PRFinding))
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Finding.ID < out[j].Finding.ID })
+	return out, nil
+}
+
+// LatestPostedDraft returns the posted draft with the newest
+// (PostedAt, ReviewID) receipt.
+func (b *Book) LatestPostedDraft(owner, repo string, number int) (store.Draft, bool, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	doc, ok := b.docs[NewPRKey(owner, repo, number)]
+	if !ok {
+		return store.Draft{}, false, nil
+	}
+	var best store.Draft
+	found := false
+	for _, d := range doc.Drafts {
+		if d.Status != store.DraftPosted || d.Posted == nil {
+			continue
+		}
+		if !found || d.Posted.PostedAt.After(best.Posted.PostedAt) ||
+			(d.Posted.PostedAt.Equal(best.Posted.PostedAt) && d.Posted.ReviewID > best.Posted.ReviewID) {
+			best = d
+			found = true
+		}
+	}
+	if !found {
+		return store.Draft{}, false, nil
+	}
+	return cloneDraft(best), true, nil
+}
+
+// HasDraftForHead reports whether the PR has an open or posted draft for head.
+func (b *Book) HasDraftForHead(owner, repo string, number int, head string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	doc, ok := b.docs[NewPRKey(owner, repo, number)]
+	if !ok {
+		return false
+	}
+	for _, d := range doc.Drafts {
+		if strings.EqualFold(d.HeadSHA, head) && (d.Status == store.DraftOpen || d.Status == store.DraftPosted) {
+			return true
+		}
+	}
+	return false
+}
+
+// SaveDraft inserts or replaces a draft, replicating store.SaveDraft.
+func (b *Book) SaveDraft(d *store.Draft) error {
+	if d == nil {
+		return fmt.Errorf("draft is nil")
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	saved := cloneDraft(*d)
+	if err := b.saveDraft(&saved); err != nil {
+		return err
+	}
+	*d = saved
+	return nil
+}
+
+func (b *Book) saveDraft(d *store.Draft) error {
+	if d.CreatedAt.IsZero() {
+		d.CreatedAt = b.now()
+	}
+	normalizeBookDraftStatus(d)
+	if d.ID != "" {
+		if err := validBookDraftID(d.ID); err != nil {
+			return err
+		}
+	}
+	key := NewPRKey(d.Owner, d.Repo, d.Number)
+	if err := ValidatePRKey(key); err != nil {
+		return err
+	}
+	var existingKey PRKey
+	var existingDoc *PRDoc
+	existingIdx := -1
+	isNew := true
+	if d.ID != "" {
+		existingKey, existingDoc, existingIdx = b.findDraft(d.ID)
+		isNew = existingDoc == nil
+	}
+	if d.ID == "" {
+		head := d.HeadSHA
+		if len(head) > 7 {
+			head = head[:7]
+		}
+		base := fmt.Sprintf("%s-%d-%s", strings.ToLower(d.Repo), d.Number, head)
+		for k := 1; ; k++ {
+			id := fmt.Sprintf("%s-%d", base, k)
+			if _, used := b.ids[id]; !used {
+				d.ID = id
+				break
+			}
+		}
+	}
+	tx := b.tx()
+	doc := tx.doc(key)
+	if !isNew {
+		if existingKey != key {
+			return fmt.Errorf("draft %s belongs to %s, not %s", d.ID, existingKey, key)
+		}
+		existing := existingDoc.Drafts[existingIdx]
+		d.Status = existing.Status
+		if existing.Posted != nil {
+			posted := *existing.Posted
+			d.Posted = &posted
+		} else {
+			d.Posted = nil
+		}
+		if existing.PublishIntent != nil {
+			return fmt.Errorf("%w: %s", store.ErrPublishPending, d.ID)
+		}
+	}
+	if isNew && d.Status == store.DraftOpen {
+		for i := range doc.Drafts {
+			other := &doc.Drafts[i]
+			if other.ID != d.ID && other.Status == store.DraftOpen && other.PublishIntent == nil {
+				other.Status = store.DraftStale
+			}
+		}
+	}
+	replaced := false
+	for i := range doc.Drafts {
+		if doc.Drafts[i].ID == d.ID {
+			doc.Drafts[i] = cloneDraft(*d)
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		doc.Drafts = append(doc.Drafts, cloneDraft(*d))
+	}
+	sortDocDrafts(doc)
+	tx.dirty[key] = true
+	if err := tx.commit(); err != nil {
+		return err
+	}
+	b.ids[d.ID] = key
+	return nil
+}
+
+// ClaimDraft takes the posting lease of a draft.
+func (b *Book) ClaimDraft(id string) (store.Draft, string, error) {
+	if err := validBookDraftID(id); err != nil {
+		return store.Draft{}, "", err
+	}
+	token, err := newBookToken()
+	if err != nil {
+		return store.Draft{}, "", err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	nowMs := b.now().UnixMilli()
+	reclaimBefore := nowMs - bookPostingLease.Milliseconds()
+	_, doc, idx := b.findDraft(id)
+	if doc != nil {
+		draft := doc.Drafts[idx]
+		c, claimed := b.claims[id]
+		active := claimed && c.at >= reclaimBefore
+		if (draft.Status == store.DraftOpen || draft.PublishIntent != nil) && !active {
+			b.claims[id] = bookClaim{token: token, at: nowMs}
+			b.version++
+			out := cloneDraft(draft)
+			out.Posting = true
+			return out, token, nil
+		}
+	}
+	if doc == nil {
+		return store.Draft{}, "", fmt.Errorf("%w: %s", store.ErrDraftNotFound, id)
+	}
+	draft := doc.Drafts[idx]
+	if draft.PublishIntent != nil {
+		return store.Draft{}, "", fmt.Errorf("%w: %s", store.ErrDraftBusy, id)
+	}
+	if draft.Status == store.DraftPosted || draft.Posted != nil {
+		return store.Draft{}, "", fmt.Errorf("%w: %s", store.ErrDraftPosted, id)
+	}
+	if draft.Status != store.DraftOpen {
+		return store.Draft{}, "", fmt.Errorf("%w: %s is %s", store.ErrDraftNotOpen, id, draft.Status)
+	}
+	return store.Draft{}, "", fmt.Errorf("%w: %s", store.ErrDraftBusy, id)
+}
+
+// RenewClaim extends the posting lease when the token matches.
+func (b *Book) RenewClaim(id, token string) error {
+	if err := validBookDraftID(id); err != nil {
+		return err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if c, ok := b.claims[id]; ok && c.token == token {
+		b.claims[id] = bookClaim{token: token, at: b.now().UnixMilli()}
+		b.version++
+		return nil
+	}
+	if _, doc, _ := b.findDraft(id); doc == nil {
+		return fmt.Errorf("%w: %s", store.ErrDraftNotFound, id)
+	}
+	return fmt.Errorf("draft claim is not held: %s", id)
+}
+
+// ReleaseDraft drops the posting lease when the token matches.
+func (b *Book) ReleaseDraft(id, token string) error {
+	if err := validBookDraftID(id); err != nil {
+		return err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if c, ok := b.claims[id]; ok && c.token == token {
+		delete(b.claims, id)
+		b.version++
+	}
+	return nil
+}
+
+// MarkDraftStale marks an open draft without a publish intent stale.
+func (b *Book) MarkDraftStale(id string) error {
+	if err := validBookDraftID(id); err != nil {
+		return err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	key, doc, idx := b.findDraft(id)
+	if doc == nil {
+		return fmt.Errorf("%w: %s", store.ErrDraftNotFound, id)
+	}
+	draft := doc.Drafts[idx]
+	if draft.Status != store.DraftOpen || draft.PublishIntent != nil {
+		return nil
+	}
+	tx := b.tx()
+	clone := tx.doc(key)
+	for i := range clone.Drafts {
+		if clone.Drafts[i].ID == id {
+			clone.Drafts[i].Status = store.DraftStale
+		}
+	}
+	tx.dirty[key] = true
+	return tx.commit()
+}
+
+// MarkPRDraftsStale marks every open draft of the PR without a publish
+// intent stale.
+func (b *Book) MarkPRDraftsStale(owner, repo string, number int) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	key := NewPRKey(owner, repo, number)
+	doc, ok := b.docs[key]
+	if !ok {
+		return nil
+	}
+	any := false
+	for _, d := range doc.Drafts {
+		if d.Status == store.DraftOpen && d.PublishIntent == nil {
+			any = true
+		}
+	}
+	if !any {
+		return nil
+	}
+	tx := b.tx()
+	clone := tx.doc(key)
+	for i := range clone.Drafts {
+		if clone.Drafts[i].Status == store.DraftOpen && clone.Drafts[i].PublishIntent == nil {
+			clone.Drafts[i].Status = store.DraftStale
+		}
+	}
+	tx.dirty[key] = true
+	return tx.commit()
+}
+
+// MarkDraftPosted records an external publication receipt.
+func (b *Book) MarkDraftPosted(id string, record store.PostRecord) error {
+	if err := validBookDraftID(id); err != nil {
+		return err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	key, doc, _ := b.findDraft(id)
+	if doc == nil {
+		return fmt.Errorf("%w: %s", store.ErrDraftNotFound, id)
+	}
+	tx := b.tx()
+	clone := tx.doc(key)
+	for i := range clone.Drafts {
+		if clone.Drafts[i].ID == id {
+			clone.Drafts[i].Posted = &record
+			clone.Drafts[i].Status = store.DraftPosted
+		}
+	}
+	tx.dirty[key] = true
+	if err := tx.commit(); err != nil {
+		return err
+	}
+	delete(b.claims, id)
+	return nil
+}
+
+// DiscardDraft discards an open or stale draft without an active claim or a
+// publish intent; an expired claim is cleared.
+func (b *Book) DiscardDraft(id string) error {
+	if err := validBookDraftID(id); err != nil {
+		return err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	nowMs := b.now().UnixMilli()
+	key, doc, idx := b.findDraft(id)
+	if doc != nil {
+		draft := doc.Drafts[idx]
+		claimActive := b.claimActive(id, nowMs)
+		if (draft.Status == store.DraftOpen || draft.Status == store.DraftStale) && !claimActive && draft.PublishIntent == nil {
+			tx := b.tx()
+			clone := tx.doc(key)
+			for i := range clone.Drafts {
+				if clone.Drafts[i].ID == id {
+					clone.Drafts[i].Status = store.DraftDiscarded
+				}
+			}
+			tx.dirty[key] = true
+			if err := tx.commit(); err != nil {
+				return err
+			}
+			delete(b.claims, id)
+			return nil
+		}
+	}
+	if doc == nil {
+		return fmt.Errorf("%w: %s", store.ErrDraftNotFound, id)
+	}
+	draft := doc.Drafts[idx]
+	if b.claimActive(id, nowMs) {
+		return fmt.Errorf("%w: %s", store.ErrDraftBusy, id)
+	}
+	if draft.PublishIntent != nil {
+		return fmt.Errorf("%w: %s; run margo post %s --reconcile", store.ErrPublishPending, id, id)
+	}
+	if draft.Status == store.DraftPosted {
+		return fmt.Errorf("%w: %s", store.ErrDraftPosted, id)
+	}
+	if draft.Status != store.DraftOpen && draft.Status != store.DraftStale {
+		return fmt.Errorf("%w: %s is %s", store.ErrDraftNotOpen, id, draft.Status)
+	}
+	return fmt.Errorf("%w: %s", store.ErrDraftBusy, id)
+}
+
+// claimedBookDraft returns the draft when its claim token matches, regardless
+// of lease expiry.
+func (b *Book) claimedBookDraft(id, token string) (PRKey, store.Draft, error) {
+	c, ok := b.claims[id]
+	key, doc, idx := b.findDraft(id)
+	if !ok || doc == nil || c.token != token {
+		return PRKey{}, store.Draft{}, fmt.Errorf("%w: draft claim is not held: %s", store.ErrDraftBusy, id)
+	}
+	return key, doc.Drafts[idx], nil
+}
+
+// BeginPublish records the publish intent of a claimed draft.
+func (b *Book) BeginPublish(id, token string, intent store.PublishIntent) (store.PublishIntent, error) {
+	intentID, err := newBookToken()
+	if err != nil {
+		return store.PublishIntent{}, err
+	}
+	intent.ID = intentID
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	key, draft, err := b.claimedBookDraft(id, token)
+	if err != nil {
+		return store.PublishIntent{}, err
+	}
+	if draft.PublishIntent != nil {
+		return store.PublishIntent{}, &store.PublishPendingError{DraftID: id}
+	}
+	if draft.Status != store.DraftOpen || draft.Posted != nil {
+		return store.PublishIntent{}, store.ErrDraftNotOpen
+	}
+	doc := b.docs[key]
+	pendingID := ""
+	for _, other := range doc.Drafts {
+		if other.ID != id && other.PublishIntent != nil && strings.EqualFold(other.HeadSHA, draft.HeadSHA) {
+			pendingID = other.ID
+			break
+		}
+	}
+	if pendingID != "" {
+		return store.PublishIntent{}, &store.PublishPendingError{DraftID: pendingID, Cause: errors.New("reconcile before publishing this head again")}
+	}
+	tx := b.tx()
+	clone := tx.doc(key)
+	for i := range clone.Drafts {
+		if clone.Drafts[i].ID == id {
+			intentCopy := intent
+			clone.Drafts[i].PublishIntent = &intentCopy
+		}
+	}
+	tx.dirty[key] = true
+	if err := tx.commit(); err != nil {
+		return store.PublishIntent{}, err
+	}
+	return intent, nil
+}
+
+// updateUnconfirmedPublish applies fn to the draft when the claim token and
+// the unconfirmed publish intent match.
+func (b *Book) updateUnconfirmedPublish(id, token, publishID string, fn func(draft *store.Draft)) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	key, doc, idx := b.findDraft(id)
+	mismatch := true
+	if doc != nil {
+		if c, ok := b.claims[id]; ok && c.token == token {
+			draft := doc.Drafts[idx]
+			mismatch = draft.PublishIntent == nil || draft.PublishIntent.ID != publishID || draft.Posted != nil
+		}
+	}
+	if mismatch {
+		return fmt.Errorf("unconfirmed publish intent is not held: %s", id)
+	}
+	tx := b.tx()
+	clone := tx.doc(key)
+	for i := range clone.Drafts {
+		if clone.Drafts[i].ID == id {
+			fn(&clone.Drafts[i])
+		}
+	}
+	tx.dirty[key] = true
+	return tx.commit()
+}
+
+func (b *Book) MarkPublishRejected422(id, token, publishID string) error {
+	return b.updateUnconfirmedPublish(id, token, publishID, func(draft *store.Draft) {
+		draft.PublishIntent.Rejected422 = true
+	})
+}
+
+func (b *Book) MarkPublishRejectedWithoutReview(id, token, publishID string) error {
+	return b.updateUnconfirmedPublish(id, token, publishID, func(draft *store.Draft) {
+		draft.PublishIntent.RejectedWithoutReview = true
+	})
+}
+
+func (b *Book) MarkPublishRateLimited(id, token, publishID string) error {
+	return b.updateUnconfirmedPublish(id, token, publishID, func(draft *store.Draft) {
+		draft.PublishIntent.RateLimited = true
+	})
+}
+
+// CancelPublish drops the publish intent; a rejected intent first copies its
+// dropped findings into the retry drops.
+func (b *Book) CancelPublish(id, token, publishID string) error {
+	return b.updateUnconfirmedPublish(id, token, publishID, func(draft *store.Draft) {
+		intent := draft.PublishIntent
+		if intent.Rejected422 || intent.RejectedWithoutReview || intent.RateLimited {
+			if intent.Dropped == nil {
+				draft.RetryDrops = []string{}
+			} else {
+				draft.RetryDrops = append([]string(nil), intent.Dropped...)
+			}
+		}
+		draft.PublishIntent = nil
+	})
+}
+
+func tupleLessEqual(aU, aR, bU, bR int64) bool {
+	return aU < bU || (aU == bU && aR <= bR)
+}
+
+func upsertFindingEntry(doc *PRDoc, entry store.PRFinding, updatedAtMs, reviewID int64) {
+	entry.Repo = strings.ToLower(entry.Repo)
+	for i := range doc.Findings {
+		row := &doc.Findings[i]
+		if row.Finding.ID != entry.Finding.ID {
+			continue
+		}
+		oldUpdated := row.UpdatedAt.UnixMilli()
+		oldReview := row.LastReviewID
+		if reviewID != 0 && !tupleLessEqual(oldUpdated, oldReview, updatedAtMs, reviewID) {
+			return
+		}
+		row.Finding = entry.Finding
+		row.Status = entry.Status
+		row.CommentID = entry.CommentID
+		row.PostedDraftID = entry.PostedDraftID
+		row.LastCheckedHead = entry.LastCheckedHead
+		if updatedAtMs > oldUpdated {
+			row.UpdatedAt = time.UnixMilli(updatedAtMs).UTC()
+		}
+		if reviewID == 0 && updatedAtMs <= oldUpdated {
+			// keep last_review_id
+		} else {
+			row.LastReviewID = reviewID
+		}
+		return
+	}
+	doc.Findings = append(doc.Findings, FindingEntry{
+		PRFinding:    entry,
+		UpdatedAt:    time.UnixMilli(updatedAtMs).UTC(),
+		LastReviewID: reviewID,
+	})
+}
+
+func setFindingStatus(doc *PRDoc, findingID, status, head string, updatedAtMs, reviewID int64) {
+	for i := range doc.Findings {
+		row := &doc.Findings[i]
+		if row.Finding.ID != findingID {
+			continue
+		}
+		oldUpdated := row.UpdatedAt.UnixMilli()
+		oldReview := row.LastReviewID
+		if reviewID != 0 && !tupleLessEqual(oldUpdated, oldReview, updatedAtMs, reviewID) {
+			return
+		}
+		row.Status = status
+		row.LastCheckedHead = head
+		if updatedAtMs > oldUpdated {
+			row.UpdatedAt = time.UnixMilli(updatedAtMs).UTC()
+		}
+		if reviewID == 0 && updatedAtMs <= oldUpdated {
+			// keep last_review_id
+		} else {
+			row.LastReviewID = reviewID
+		}
+		return
+	}
+}
+
+// FinishPublish records the publication receipt and the finding ledger of a
+// claimed draft, replicating store.FinishPublish.
+func (b *Book) FinishPublish(id, token string, record store.PostRecord, entries []store.PRFinding, keepIntent bool) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	key, draft, err := b.claimedBookDraft(id, token)
+	if err != nil {
+		return err
+	}
+	if draft.PublishIntent == nil || draft.PublishIntent.ID != record.PublishID {
+		return fmt.Errorf("publish intent does not match receipt: %s", id)
+	}
+	for _, entry := range entries {
+		if findingKey(entry.Repo, entry.Number) != key {
+			return fmt.Errorf("finding entry %s#%d does not belong to draft %s", strings.ToLower(entry.Repo), entry.Number, id)
+		}
+	}
+	tx := b.tx()
+	clone := tx.doc(key)
+	publishedAt := record.PostedAt.UnixMilli()
+	cidx := -1
+	for i := range clone.Drafts {
+		if clone.Drafts[i].ID == id {
+			cidx = i
+		}
+	}
+	work := &clone.Drafts[cidx]
+	if work.Posted == nil {
+		for _, entry := range entries {
+			upsertFindingEntry(clone, entry, publishedAt, record.ReviewID)
+		}
+		for _, recheck := range work.Rechecks {
+			setFindingStatus(clone, recheck.ID, recheck.Status, work.HeadSHA, publishedAt, record.ReviewID)
+		}
+		rec := record
+		work.Posted = &rec
+	} else if work.Posted.ReviewID != record.ReviewID {
+		return fmt.Errorf("cannot repair findings for review %d", record.ReviewID)
+	}
+	for _, entry := range entries {
+		if entry.CommentID == 0 {
+			continue
+		}
+		if err := repairBookComment(clone, id, entry); err != nil {
+			return err
+		}
+	}
+	work.Status = store.DraftPosted
+	work.RetryDrops = nil
+	if !keepIntent {
+		work.PublishIntent = nil
+	}
+	sortDocFindings(clone)
+	tx.dirty[key] = true
+	return tx.commit()
+}
+
+func repairBookComment(doc *PRDoc, draftID string, entry store.PRFinding) error {
+	updated := false
+	hasThread := false
+	for i := range doc.Findings {
+		row := &doc.Findings[i]
+		if row.Finding.ID != entry.Finding.ID {
+			continue
+		}
+		if row.PostedDraftID == draftID || row.CommentID == 0 {
+			row.CommentID = entry.CommentID
+			updated = true
+		}
+		if row.CommentID > 0 {
+			hasThread = true
+		}
+	}
+	if updated {
+		return nil
+	}
+	if !hasThread {
+		return fmt.Errorf("cannot save comment %d for finding %s", entry.CommentID, entry.Finding.ID)
+	}
+	return nil
+}
+
+// SavePublishEffects records label and resolution reply progress of the
+// unconfirmed publish intent.
+func (b *Book) SavePublishEffects(id, token, publishID string, labelsSynced bool, pendingReplies map[string]int64, complete bool) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	key, draft, err := b.claimedBookDraft(id, token)
+	if err != nil {
+		return err
+	}
+	if draft.Posted == nil || draft.PublishIntent == nil || draft.PublishIntent.ID != publishID {
+		return fmt.Errorf("publish intent does not match saved receipt: %s", id)
+	}
+	tx := b.tx()
+	clone := tx.doc(key)
+	for i := range clone.Drafts {
+		if clone.Drafts[i].ID == id {
+			work := &clone.Drafts[i]
+			if complete {
+				work.PublishIntent = nil
+			} else {
+				work.PublishIntent.LabelsSynced = labelsSynced
+				work.PublishIntent.ResolutionCommentIDs = pendingReplies
+			}
+		}
+	}
+	tx.dirty[key] = true
+	return tx.commit()
+}
+
+// UpsertPRFindings inserts or replaces finding records with the current time
+// and no review association.
+func (b *Book) UpsertPRFindings(entries []store.PRFinding) error {
+	keys := make([]PRKey, len(entries))
+	for i, entry := range entries {
+		owner, name, ok := strings.Cut(strings.ToLower(entry.Repo), "/")
+		if !ok || strings.Contains(name, "/") {
+			return fmt.Errorf("invalid finding repo %q", entry.Repo)
+		}
+		key := NewPRKey(owner, name, entry.Number)
+		if err := ValidatePRKey(key); err != nil {
+			return err
+		}
+		keys[i] = key
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	updatedAtMs := b.now().UnixMilli()
+	tx := b.tx()
+	for i, entry := range entries {
+		key := keys[i]
+		doc := tx.doc(key)
+		upsertFindingEntry(doc, entry, updatedAtMs, 0)
+		tx.dirty[key] = true
+	}
+	for key := range tx.dirty {
+		sortDocFindings(tx.docs[key])
+	}
+	return tx.commit()
+}
+
+// SetPRFindingStatus updates the status of one ledger entry when present.
+func (b *Book) SetPRFindingStatus(repo string, number int, findingID, status, head string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	key := findingKey(repo, number)
+	doc, ok := b.docs[key]
+	if !ok {
+		return nil
+	}
+	found := false
+	for _, entry := range doc.Findings {
+		if entry.Finding.ID == findingID {
+			found = true
+		}
+	}
+	if !found {
+		return nil
+	}
+	tx := b.tx()
+	clone := tx.doc(key)
+	setFindingStatus(clone, findingID, status, head, b.now().UnixMilli(), 0)
+	tx.dirty[key] = true
+	return tx.commit()
+}
+
+// ListDraftSummaries returns bounded draft summaries newest first, in the
+// same order and cursor semantics as store.ListDraftSummaries.
+func (b *Book) ListDraftSummaries(limit int, beforeCreatedAt int64, beforeID string) ([]store.DraftSummary, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	type item struct {
+		draft   store.Draft
+		posting bool
+	}
+	var items []item
+	nowMs := b.now().UnixMilli()
+	for _, doc := range b.docs {
+		for _, d := range doc.Drafts {
+			ms := d.CreatedAt.UnixMilli()
+			if beforeCreatedAt > 0 && !(ms < beforeCreatedAt || (ms == beforeCreatedAt && d.ID > beforeID)) {
+				continue
+			}
+			items = append(items, item{draft: d, posting: b.claimActive(d.ID, nowMs)})
+		}
+	}
+	sort.Slice(items, func(i, j int) bool {
+		a, c := items[i].draft.CreatedAt.UnixMilli(), items[j].draft.CreatedAt.UnixMilli()
+		if a != c {
+			return a > c
+		}
+		return items[i].draft.ID < items[j].draft.ID
+	})
+	var out []store.DraftSummary
+	for _, it := range items {
+		if limit > 0 && len(out) >= limit {
+			break
+		}
+		sum := store.SummarizeDraft(it.draft, it.posting)
+		if sum.RetryDrops != nil {
+			drops := make([]string, len(sum.RetryDrops))
+			copy(drops, sum.RetryDrops)
+			sum.RetryDrops = drops
+		}
+		out = append(out, sum)
+	}
+	return out, nil
+}
+
+// DraftsVersion combines the mutation counter with the number of active
+// non-expired posting claims so callers observe lease expiry.
+func (b *Book) DraftsVersion() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	nowMs := b.now().UnixMilli()
+	activeCount := 0
+	for id := range b.claims {
+		if b.claimActive(id, nowMs) {
+			activeCount++
+		}
+	}
+	return fmt.Sprintf("%d-%d", b.version, activeCount)
+}
+
+// Request returns the pending manual request of one PR, or nil.
+func (b *Book) Request(k PRKey) *Request {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	doc, ok := b.docs[k]
+	if !ok || doc.Request == nil {
+		return nil
+	}
+	r := *doc.Request
+	return &r
+}
+
+// SetRequest sets the pending manual request of one PR, creating the doc when
+// missing.
+func (b *Book) SetRequest(k PRKey, r Request) error {
+	if err := ValidatePRKey(k); err != nil {
+		return err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	t := b.tx()
+	doc := t.doc(k)
+	req := r
+	doc.Request = &req
+	t.dirty[k] = true
+	return t.commit()
+}
+
+// ClearRequest drops the pending manual request of one PR. It is a no-op
+// when there is none.
+func (b *Book) ClearRequest(k PRKey) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	existing, ok := b.docs[k]
+	if !ok || existing.Request == nil {
+		return nil
+	}
+	t := b.tx()
+	doc := t.doc(k)
+	doc.Request = nil
+	t.dirty[k] = true
+	return t.commit()
+}
+
+// SetTracked marks the PR doc tracked; a no-op when already tracked or when
+// no doc exists.
+func (b *Book) SetTracked(k PRKey) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	existing, ok := b.docs[k]
+	if !ok || existing.Tracked {
+		return nil
+	}
+	t := b.tx()
+	doc := t.doc(k)
+	doc.Tracked = true
+	t.dirty[k] = true
+	return t.commit()
+}
+
+// Facts returns the durable decision facts of one PR: the tracked bit,
+// whether any draft is posted, and the lowercase heads with an open or
+// posted draft.
+func (b *Book) Facts(k PRKey) (tracked, hasPostedDraft bool, reviewedHeads map[string]bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	reviewedHeads = map[string]bool{}
+	doc, ok := b.docs[k]
+	if !ok {
+		return false, false, reviewedHeads
+	}
+	tracked = doc.Tracked
+	for _, d := range doc.Drafts {
+		if d.Status == store.DraftPosted {
+			hasPostedDraft = true
+		}
+		if d.Status == store.DraftOpen || d.Status == store.DraftPosted {
+			reviewedHeads[strings.ToLower(d.HeadSHA)] = true
+		}
+	}
+	return tracked, hasPostedDraft, reviewedHeads
+}
+
+// Keys returns the keys of all PR docs, sorted.
+func (b *Book) Keys() []PRKey {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	keys := make([]PRKey, 0, len(b.docs))
+	for k := range b.docs {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].FullName() != keys[j].FullName() {
+			return keys[i].FullName() < keys[j].FullName()
+		}
+		return keys[i].Number < keys[j].Number
+	})
+	return keys
+}
+
+// PendingIntents returns the IDs of drafts with a publish intent, sorted.
+func (b *Book) PendingIntents() []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var ids []string
+	for _, doc := range b.docs {
+		for _, d := range doc.Drafts {
+			if d.PublishIntent != nil {
+				ids = append(ids, d.ID)
+			}
+		}
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+// HasOpenDraft reports whether the PR has any draft in open status.
+func (b *Book) HasOpenDraft(k PRKey) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	doc, ok := b.docs[k]
+	if !ok {
+		return false
+	}
+	for _, d := range doc.Drafts {
+		if d.Status == store.DraftOpen {
+			return true
+		}
+	}
+	return false
+}

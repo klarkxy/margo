@@ -68,7 +68,7 @@ func printReviewSummary(w io.Writer, result review.Result, verbose bool) {
 func reviewProgress(w io.Writer, structured bool) func(string) {
 	return func(stage string) {
 		if !structured {
-			fmt.Fprintf(w, "Review progress [%s]: %s\n", time.Now().Format(time.RFC3339), stage)
+			fmt.Fprintf(w, "Review progress [%s]: %s\n", time.Now().Local().Format(time.RFC3339), stage)
 		}
 	}
 }

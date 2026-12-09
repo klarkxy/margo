@@ -18,46 +18,60 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/perf"
+	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/runner"
+	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
 
+type reviewRequest struct {
+	pr     string
+	params state.ReviewParams
+	via    string
+}
+
 type fakeClient struct {
-	status       api.Status
-	jobs         []store.Job
-	pulls        []store.Pull
-	drafts       []store.Draft
-	metrics      api.Metrics
-	cfg          store.Config
-	hasCfg       bool
-	cfgErr       error
-	effective    api.EffectiveConfig
-	effectiveErr error
-	saveErr      error
-	saveCalls    int
-	statusErr    error
-	jobsErr      error
-	pullsErr     error
-	draftsErr    error
-	metricsErr   error
-	perfSnap     perf.Snapshot
-	perfErr      error
-	perfCalls    int
-	previewDrops []string
-	previewIDs   []string
-	postDrops    []string
-	postCalls    int
-	reconciled   []string
-	retried      []int64
-	retryErrs    map[int64]error
-	postErr      error
-	postResult   *runner.PostResult
-	githubLogin  string
-	identityErr  error
+	status            api.Status
+	prs               []engine.PRView
+	attempts          []engine.AttemptView
+	drafts            []store.Draft
+	metrics           api.Metrics
+	cfg               store.Config
+	hasCfg            bool
+	cfgErr            error
+	effective         api.EffectiveConfig
+	effectiveErr      error
+	saveErr           error
+	saveCalls         int
+	statusErr         error
+	prsErr            error
+	attemptsErr       error
+	draftsErr         error
+	metricsErr        error
+	perfSnap          perf.Snapshot
+	perfErr           error
+	perfCalls         int
+	previewDrops      []string
+	previewIDs        []string
+	postDrops         []string
+	postCalls         int
+	reconciled        []string
+	reviewRequests    []reviewRequest
+	reviewErrs        map[string]error
+	reviewErr         error
+	cancelRequests    []string
+	cancelErr         error
+	lastAttemptLimit  int
+	lastAttemptBefore string
+	postErr           error
+	postResult        *runner.PostResult
+	githubLogin       string
+	identityErr       error
 }
 
 func TestRepoAccessPanelFromDaemonStatus(t *testing.T) {
@@ -97,19 +111,46 @@ func (f *fakeClient) ConfigEffective(context.Context) (api.EffectiveConfig, erro
 	return f.effective, f.effectiveErr
 }
 func (f *fakeClient) Status(context.Context) (api.Status, error) { return f.status, f.statusErr }
-func (f *fakeClient) Jobs(context.Context) ([]store.Job, error) {
-	return append([]store.Job(nil), f.jobs...), f.jobsErr
+func (f *fakeClient) PRs(context.Context) ([]engine.PRView, error) {
+	out := append([]engine.PRView(nil), f.prs...)
+	return out, f.prsErr
 }
-func (f *fakeClient) Job(_ context.Context, id int64) (store.Job, error) {
-	for _, job := range f.jobs {
-		if job.ID == id {
-			return job, nil
+func (f *fakeClient) Attempts(_ context.Context, limit int, before string) ([]engine.AttemptView, error) {
+	f.lastAttemptLimit = limit
+	f.lastAttemptBefore = before
+	out := append([]engine.AttemptView(nil), f.attempts...)
+	return out, f.attemptsErr
+}
+func (f *fakeClient) Attempt(_ context.Context, id string) (engine.AttemptView, error) {
+	if f.attemptsErr != nil {
+		return engine.AttemptView{}, f.attemptsErr
+	}
+	for _, a := range f.attempts {
+		if a.ID == id {
+			return a, nil
 		}
 	}
-	return store.Job{}, store.ErrJobNotFound
+	return engine.AttemptView{}, &api.Error{Status: http.StatusNotFound, Message: "attempt not found"}
 }
-func (f *fakeClient) Pulls(context.Context) ([]store.Pull, error) {
-	return append([]store.Pull(nil), f.pulls...), f.pullsErr
+func (f *fakeClient) RequestReview(_ context.Context, pr string, params state.ReviewParams, via string) (state.PRKey, string, error) {
+	f.reviewRequests = append(f.reviewRequests, reviewRequest{pr: pr, params: params, via: via})
+	key, err := state.ParsePRKey(pr)
+	if err != nil {
+		return state.PRKey{}, "", err
+	}
+	if f.reviewErr != nil {
+		return key, "", f.reviewErr
+	}
+	if f.reviewErrs != nil {
+		if err := f.reviewErrs[key.String()]; err != nil {
+			return key, "", err
+		}
+	}
+	return key, "requested-" + key.String(), nil
+}
+func (f *fakeClient) CancelReview(_ context.Context, pr string) error {
+	f.cancelRequests = append(f.cancelRequests, pr)
+	return f.cancelErr
 }
 func (f *fakeClient) Drafts(context.Context) ([]store.DraftSummary, error) {
 	out := make([]store.DraftSummary, 0, len(f.drafts))
@@ -126,6 +167,51 @@ func testSummaries(drafts []store.Draft) []store.DraftSummary {
 	return out
 }
 
+func testPRView(repo string, number int) engine.PRView {
+	owner, name, _ := strings.Cut(repo, "/")
+	key := state.NewPRKey(owner, name, number)
+	return engine.PRView{
+		Key:      key,
+		Title:    "pull " + key.String(),
+		HTMLURL:  "https://github.com/" + key.FullName() + "/pull/" + fmt.Sprint(number),
+		Author:   "author",
+		Head:     "head",
+		State:    "open",
+		Tracked:  true,
+		Eligible: true,
+	}
+}
+
+func errorPRView(repo string, number int, attemptID string) engine.PRView {
+	view := testPRView(repo, number)
+	attempt := testAttempt(attemptID, repo, number, state.OutcomeFailed)
+	attempt.Error = "failure"
+	view.Last = &attempt
+	return view
+}
+
+func testAttempt(id, repo string, number int, outcome string) engine.AttemptView {
+	owner, name, _ := strings.Cut(repo, "/")
+	key := state.NewPRKey(owner, name, number)
+	finish := time.Now()
+	attempt := engine.AttemptView{
+		ID:        id,
+		PR:        key.String(),
+		Head:      "head",
+		Trigger:   policy.TriggerWatch,
+		StartedAt: finish.Add(-time.Minute),
+		Outcome:   outcome,
+	}
+	if outcome != "" {
+		attempt.FinishedAt = finish
+	}
+	return attempt
+}
+
+func testRunningAttempt(id, repo string, number int) engine.AttemptView {
+	return testAttempt(id, repo, number, "")
+}
+
 func (f *fakeClient) DraftPreview(_ context.Context, id string, drop []string) (store.Draft, string, error) {
 	f.previewIDs = append(f.previewIDs, id)
 	f.previewDrops = append([]string(nil), drop...)
@@ -136,14 +222,6 @@ func (f *fakeClient) DraftPreview(_ context.Context, id string, drop []string) (
 	}
 	return store.Draft{ID: id}, "preview", nil
 }
-func (f *fakeClient) EnqueueJob(context.Context, string, string, string, string, string, string, bool) (int64, error) {
-	return 1, nil
-}
-func (f *fakeClient) RetryJob(_ context.Context, id int64) error {
-	f.retried = append(f.retried, id)
-	return f.retryErrs[id]
-}
-func (f *fakeClient) DiscardJob(context.Context, int64) error { return nil }
 func (f *fakeClient) PostDraft(_ context.Context, id string, drop []string) (runner.PostResult, error) {
 	f.postCalls++
 	f.postDrops = append([]string(nil), drop...)
@@ -194,59 +272,59 @@ func (f *fakeClient) Perf(context.Context) (perf.Snapshot, error) {
 	return f.perfSnap, f.perfErr
 }
 
-type stalledJobsClient struct {
+type stalledAttemptsClient struct {
 	*countingClient
-	stallJobs  bool
-	pullsCalls int
+	stallAttempts bool
+	prsCalls      int
 }
 
-func (c *stalledJobsClient) Jobs(ctx context.Context) ([]store.Job, error) {
-	if c.stallJobs {
+func (c *stalledAttemptsClient) Attempts(ctx context.Context, limit int, before string) ([]engine.AttemptView, error) {
+	if c.stallAttempts {
 		<-ctx.Done()
 		return nil, ctx.Err()
 	}
-	return c.fakeClient.Jobs(ctx)
+	return c.fakeClient.Attempts(ctx, limit, before)
 }
 
-func (c *stalledJobsClient) Pulls(ctx context.Context) ([]store.Pull, error) {
-	c.pullsCalls++
-	return c.fakeClient.Pulls(ctx)
+func (c *stalledAttemptsClient) PRs(ctx context.Context) ([]engine.PRView, error) {
+	c.prsCalls++
+	return c.fakeClient.PRs(ctx)
 }
 
 func TestRefreshDeadlineDoesNotStarveHealthyPanels(t *testing.T) {
-	f := &stalledJobsClient{countingClient: &countingClient{fakeClient: &fakeClient{
-		jobs:   []store.Job{{ID: 1}},
-		pulls:  []store.Pull{{Number: 2}},
-		drafts: []store.Draft{{ID: "last-good"}},
+	f := &stalledAttemptsClient{countingClient: &countingClient{fakeClient: &fakeClient{
+		attempts: []engine.AttemptView{testRunningAttempt("a1", "o/r", 7)},
+		prs:      []engine.PRView{testPRView("o/r", 2)},
+		drafts:   []store.Draft{{ID: "last-good"}},
 	}}}
 	m := NewModel(f)
 	m.SetWindowVisible(true)
 	if _, err := m.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	f.stallJobs = true
-	f.pulls = []store.Pull{{Number: 3}}
+	f.stallAttempts = true
+	f.prs = []engine.PRView{testPRView("o/r", 3)}
 	f.drafts = []store.Draft{{ID: "updated"}}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*refreshTimeout)
 	defer cancel()
 	if _, err := m.Refresh(ctx); err != nil || ctx.Err() != nil {
 		t.Fatalf("refresh used more than its own budget: err=%v caller=%v", err, ctx.Err())
 	}
-	_, jobs, pulls, drafts, _, online, refresh := m.refreshSnapshot()
-	if !online || f.pullsCalls != 2 || f.configCalls.Load() != 2 || f.metricsCalls.Load() != 2 ||
-		len(jobs) != 1 || jobs[0].ID != 1 || len(pulls) != 1 || pulls[0].Number != 3 || len(drafts) != 1 || drafts[0].ID != "updated" {
-		t.Fatalf("healthy panels did not refresh independently: online=%v jobs=%v pulls=%v drafts=%v calls=%d/%d/%d",
-			online, jobs, pulls, drafts, f.pullsCalls, f.configCalls.Load(), f.metricsCalls.Load())
+	_, attempts, prs, drafts, _, online, refresh := m.refreshSnapshot()
+	if !online || f.prsCalls != 2 || f.configCalls.Load() != 2 || f.metricsCalls.Load() != 2 ||
+		len(attempts) != 1 || attempts[0].ID != "a1" || len(prs) != 1 || prs[0].Key.Number != 3 || len(drafts) != 1 || drafts[0].ID != "updated" {
+		t.Fatalf("healthy panels did not refresh independently: online=%v attempts=%v prs=%v drafts=%v calls=%d/%d/%d",
+			online, attempts, prs, drafts, f.prsCalls, f.configCalls.Load(), f.metricsCalls.Load())
 	}
-	if !errors.Is(refresh.jobs.err, context.DeadlineExceeded) || refresh.jobs.lastSuccess.IsZero() {
-		t.Fatalf("timed-out jobs were not marked stale: %+v", refresh.jobs)
+	if !errors.Is(refresh.attempts.err, context.DeadlineExceeded) || refresh.attempts.lastSuccess.IsZero() {
+		t.Fatalf("timed-out attempts were not marked stale: %+v", refresh.attempts)
 	}
-	for _, freshness := range []panelFreshness{refresh.pulls, refresh.drafts, refresh.metrics} {
+	for _, freshness := range []panelFreshness{refresh.prs, refresh.drafts, refresh.metrics} {
 		if freshness.err != nil || freshness.lastSuccess.IsZero() {
 			t.Fatalf("healthy panel was marked stale: %+v", freshness)
 		}
 	}
-	f.stallJobs = false
+	f.stallAttempts = false
 	if _, err := m.Refresh(context.Background()); err != nil || strings.Contains(m.Tooltip(), m.Text("refreshDegraded")) {
 		t.Fatalf("next refresh did not recover: %v, %q", err, m.Tooltip())
 	}
@@ -254,8 +332,8 @@ func TestRefreshDeadlineDoesNotStarveHealthyPanels(t *testing.T) {
 
 type timedStatusClient struct {
 	*fakeClient
-	statusDeadline time.Time
-	jobsDeadline   time.Time
+	statusDeadline   time.Time
+	attemptsDeadline time.Time
 }
 
 func (c *timedStatusClient) Status(ctx context.Context) (api.Status, error) {
@@ -264,9 +342,9 @@ func (c *timedStatusClient) Status(ctx context.Context) (api.Status, error) {
 	return c.fakeClient.Status(ctx)
 }
 
-func (c *timedStatusClient) Jobs(ctx context.Context) ([]store.Job, error) {
-	c.jobsDeadline, _ = ctx.Deadline()
-	return c.fakeClient.Jobs(ctx)
+func (c *timedStatusClient) Attempts(ctx context.Context, limit int, before string) ([]engine.AttemptView, error) {
+	c.attemptsDeadline, _ = ctx.Deadline()
+	return c.fakeClient.Attempts(ctx, limit, before)
 }
 
 func TestRefreshGivesPanelsTheirOwnBudgetAfterStatus(t *testing.T) {
@@ -274,8 +352,8 @@ func TestRefreshGivesPanelsTheirOwnBudgetAfterStatus(t *testing.T) {
 	if _, err := NewModel(f).Refresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if f.statusDeadline.IsZero() || f.jobsDeadline.Sub(f.statusDeadline) < 20*time.Millisecond {
-		t.Fatalf("jobs inherited the probe deadline: status=%v jobs=%v", f.statusDeadline, f.jobsDeadline)
+	if f.statusDeadline.IsZero() || f.attemptsDeadline.Sub(f.statusDeadline) < 20*time.Millisecond {
+		t.Fatalf("attempts inherited the probe deadline: status=%v attempts=%v", f.statusDeadline, f.attemptsDeadline)
 	}
 }
 
@@ -560,10 +638,10 @@ func TestSaveRepoPathInRecoveryForm(t *testing.T) {
 func TestPartialRefreshKeepsLastGoodPanels(t *testing.T) {
 	ctx := context.Background()
 	f := &fakeClient{
-		status:  api.Status{Language: "en"},
-		jobsErr: errors.New("job DB failed"),
-		pulls:   []store.Pull{{Number: 1}},
-		drafts:  []store.Draft{{ID: "first"}},
+		status:      api.Status{Language: "en"},
+		attemptsErr: errors.New("job DB failed"),
+		prs:         []engine.PRView{testPRView("o/r", 1)},
+		drafts:      []store.Draft{{ID: "first"}},
 	}
 	m := NewModel(f)
 	m.SetWindowVisible(true)
@@ -571,35 +649,36 @@ func TestPartialRefreshKeepsLastGoodPanels(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, _, _, _, err, online, state := m.refreshSnapshot()
-	if !online || err != nil || m.panelWarning("jobs", state.jobs) != "Job queue unavailable: job DB failed" || m.panelWarning("pull requests", state.pulls) != "" {
+	if !online || err != nil || m.panelWarning("attempts", state.attempts) != "Review attempts unavailable: job DB failed" || m.panelWarning("prs", state.prs) != "" {
 		t.Fatalf("initial partial refresh: online=%v err=%v freshness=%+v", online, err, state)
 	}
 
-	lastPullSuccess := state.pulls.lastSuccess
-	f.jobs, f.jobsErr = []store.Job{{ID: 2}}, nil
-	f.pulls, f.pullsErr = []store.Pull{{Number: 2}}, errors.New("pull DB failed")
+	lastPullSuccess := state.prs.lastSuccess
+	f.attempts, f.attemptsErr = []engine.AttemptView{testRunningAttempt("a2", "o/r", 7)}, nil
+	f.attemptsErr = nil
+	f.prs, f.prsErr = []engine.PRView{testPRView("o/r", 2)}, errors.New("pull DB failed")
 	f.drafts, f.draftsErr = []store.Draft{{ID: "second"}}, errors.New("draft read failed")
 	f.metricsErr = errors.New("metrics read failed")
 	if _, err := m.Refresh(ctx); err != nil {
 		t.Fatal(err)
 	}
 	_, jobs, pulls, drafts, err, online, state := m.refreshSnapshot()
-	if !online || err != nil || len(jobs) != 1 || jobs[0].ID != 2 || len(pulls) != 1 || pulls[0].Number != 1 || len(drafts) != 1 || drafts[0].ID != "first" {
+	if !online || err != nil || len(jobs) != 1 || jobs[0].ID != "a2" || len(pulls) != 1 || pulls[0].Key.Number != 1 || len(drafts) != 1 || drafts[0].ID != "first" {
 		t.Fatalf("partial refresh did not apply panels independently: online=%v err=%v jobs=%v pulls=%v drafts=%v", online, err, jobs, pulls, drafts)
 	}
-	if state.pulls.lastSuccess != lastPullSuccess || state.drafts.err != f.draftsErr || state.metrics.err != f.metricsErr || state.jobs.err != nil {
+	if state.prs.lastSuccess != lastPullSuccess || state.drafts.err != f.draftsErr || state.metrics.err != f.metricsErr || state.attempts.err != nil {
 		t.Fatalf("wrong panel freshness: %+v", state)
 	}
-	if got := m.panelWarning("pull requests", state.pulls); !strings.Contains(got, "stale (last refreshed "+lastPullSuccess.Local().Format("2006-01-02 15:04:05")+")") || !strings.Contains(got, "pull DB failed") {
+	if got := m.panelWarning("prs", state.prs); !strings.Contains(got, "stale (last refreshed "+lastPullSuccess.Local().Format("2006-01-02 15:04:05")+")") || !strings.Contains(got, "pull DB failed") {
 		t.Fatalf("stale warning: %q", got)
 	}
 
-	f.pullsErr, f.draftsErr, f.metricsErr = nil, nil, nil
+	f.prsErr, f.draftsErr, f.metricsErr = nil, nil, nil
 	if _, err := m.Refresh(ctx); err != nil {
 		t.Fatal(err)
 	}
 	_, _, pulls, drafts, _, online, state = m.refreshSnapshot()
-	if !online || len(pulls) != 1 || pulls[0].Number != 2 || len(drafts) != 1 || drafts[0].ID != "second" || state.pulls.err != nil || state.drafts.err != nil || state.metrics.err != nil {
+	if !online || len(pulls) != 1 || pulls[0].Key.Number != 2 || len(drafts) != 1 || drafts[0].ID != "second" || state.prs.err != nil || state.drafts.err != nil || state.metrics.err != nil {
 		t.Fatalf("recovery: online=%v freshness=%+v pulls=%v drafts=%v", online, state, pulls, drafts)
 	}
 }
@@ -622,7 +701,7 @@ func TestServiceStartupAndReachability(t *testing.T) {
 		t.Fatal("startup view exposes the raw probe error")
 	}
 	m.FinishServiceStart(errors.New("secret startup error detail"), true)
-	if label() != "serviceStartFailed" || !strings.Contains(m.Tooltip(), "state/serve.log") ||
+	if label() != "serviceStartFailed" || !strings.Contains(m.Tooltip(), "serve.log") || strings.Contains(m.Tooltip(), "state/serve.log") ||
 		strings.Contains(m.Tooltip(), "secret") || !hideStartupProbeErrors(label()) || m.tickerError(label(), f.statusErr) != m.Text("serviceStartHelp") {
 		t.Fatalf("startup failure: status=%q tooltip=%q", label(), m.Tooltip())
 	}
@@ -641,19 +720,20 @@ func TestServiceStartupAndReachability(t *testing.T) {
 	f.statusErr = context.DeadlineExceeded
 	_, _ = m.Refresh(context.Background())
 	_, _, _, _, _, online, state := m.refreshSnapshot()
-	if label() != "serviceOffline" || online || state.jobs.lastSuccess.IsZero() || state.jobs.err != context.DeadlineExceeded {
+	if label() != "serviceOffline" || online || state.attempts.lastSuccess.IsZero() || state.attempts.err != context.DeadlineExceeded {
 		t.Fatalf("failed probe did not mark last good data stale: status=%q freshness=%+v", label(), state)
 	}
 }
 
 func TestRefreshDefersDraftNotificationsUntilDraftsRecover(t *testing.T) {
 	ctx := context.Background()
-	f := &fakeClient{jobs: []store.Job{{ID: 1, Status: store.JobStatusRunning}}}
+	f := &fakeClient{attempts: []engine.AttemptView{testRunningAttempt("1", "o/r", 7)}}
 	m := NewModel(f)
 	_, _ = m.Refresh(ctx)
 
-	f.jobs[0].Status = store.JobStatusDone
-	f.jobs[0].DraftID = "draft"
+	f.attempts[0].Outcome = state.OutcomeSucceeded
+	f.attempts[0].FinishedAt = time.Now()
+	f.attempts[0].DraftID = "draft"
 	f.draftsErr = errors.New("drafts unavailable")
 	if events, err := m.Refresh(ctx); len(events) != 0 || err != nil {
 		t.Fatalf("notified without a fresh draft list: %v, %v", events, err)
@@ -702,37 +782,45 @@ func TestInitialDiscoveryErrorRemainsVisibleUntilRecovery(t *testing.T) {
 
 func TestRefreshNotifiesRetriedJobErrorsEvenWhenDraftsFail(t *testing.T) {
 	ctx := context.Background()
-	f := &fakeClient{jobs: []store.Job{{ID: 1, Status: store.JobStatusRunning}}}
+	f := &fakeClient{attempts: []engine.AttemptView{testRunningAttempt("a1", "o/r", 7)}}
 	m := NewModel(f)
 	if _, err := m.Refresh(ctx); err != nil {
 		t.Fatal(err)
 	}
-	for i, failure := range []string{"first failure", "retry failure"} {
-		if i == 1 {
-			f.draftsErr = errors.New("drafts unavailable")
-			f.jobs[0].Status = store.JobStatusRunning
-			if events, err := m.Refresh(ctx); err != nil || len(events) != 0 {
-				t.Fatalf("retry running: events=%v err=%v", events, err)
-			}
-		}
-		f.jobs[0].Status = store.JobStatusError
-		f.jobs[0].Error = failure
-		events, err := m.Refresh(ctx)
-		if err != nil || len(events) != 1 {
-			t.Fatalf("%s: events=%v err=%v", failure, events, err)
-		}
-		if event, ok := events[0].(EventJobError); !ok || event.JobID != 1 || event.Error != failure {
-			t.Fatalf("unexpected job notification: %#v", events[0])
-		}
+	f.attempts[0].Outcome = state.OutcomeFailed
+	f.attempts[0].FinishedAt = time.Now()
+	f.attempts[0].Error = "first failure"
+	events, err := m.Refresh(ctx)
+	if err != nil || len(events) != 1 {
+		t.Fatalf("first failure: events=%v err=%v", events, err)
+	}
+	if event, ok := events[0].(EventReviewError); !ok || event.AttemptID != "a1" || event.Error != "first failure" {
+		t.Fatalf("unexpected first notification: %#v", events[0])
+	}
+
+	f.draftsErr = errors.New("drafts unavailable")
+	f.attempts = []engine.AttemptView{testRunningAttempt("a2", "o/r", 7)}
+	if events, err := m.Refresh(ctx); err != nil || len(events) != 0 {
+		t.Fatalf("retry running: events=%v err=%v", events, err)
+	}
+	f.attempts[0].Outcome = state.OutcomeFailed
+	f.attempts[0].FinishedAt = time.Now()
+	f.attempts[0].Error = "retry failure"
+	events, err = m.Refresh(ctx)
+	if err != nil || len(events) != 1 {
+		t.Fatalf("retry failure: events=%v err=%v", events, err)
+	}
+	if event, ok := events[0].(EventReviewError); !ok || event.AttemptID != "a2" || event.Error != "retry failure" {
+		t.Fatalf("unexpected retry notification: %#v", events[0])
 	}
 	f.draftsErr = nil
 	if events, err := m.Refresh(ctx); err != nil || len(events) != 0 {
-		t.Fatalf("draft recovery repeated job error: events=%v err=%v", events, err)
+		t.Fatalf("draft recovery repeated attempt error: events=%v err=%v", events, err)
 	}
 }
 
 func TestRefreshWarningsAreOnlyShownOnline(t *testing.T) {
-	f := &fakeClient{jobsErr: errors.New("jobs unavailable")}
+	f := &fakeClient{attemptsErr: errors.New("jobs unavailable")}
 	m := NewModel(f)
 	_, _ = m.Refresh(context.Background())
 	_, _, _, _, _, online, refresh := m.refreshSnapshot()
@@ -752,14 +840,15 @@ func draft(id string) store.Draft {
 }
 
 func TestRefreshEventsAndOffline(t *testing.T) {
-	f := &fakeClient{status: api.Status{Language: "zh"}, jobs: []store.Job{{ID: 1, Repo: "o/r", Number: 7, Status: store.JobStatusRunning}}}
+	f := &fakeClient{status: api.Status{Language: "zh"}, attempts: []engine.AttemptView{testRunningAttempt("1", "o/r", 7)}}
 	m := NewModel(f)
 	events, err := m.Refresh(context.Background())
 	if err != nil || len(events) != 0 {
 		t.Fatalf("first %#v %v", events, err)
 	}
-	f.jobs[0].Status = store.JobStatusDone
-	f.jobs[0].DraftID = "d1"
+	f.attempts[0].Outcome = state.OutcomeSucceeded
+	f.attempts[0].FinishedAt = time.Now()
+	f.attempts[0].DraftID = "d1"
 	f.drafts = []store.Draft{draft("d1")}
 	events, err = m.Refresh(context.Background())
 	if err != nil || len(events) != 1 {
@@ -774,17 +863,18 @@ func TestRefreshEventsAndOffline(t *testing.T) {
 		t.Fatalf("repeated %#v", events)
 	}
 
-	f.jobs = []store.Job{{ID: 2, Repo: "o/r", Number: 7, Status: store.JobStatusRunning}}
+	f.attempts = []engine.AttemptView{testRunningAttempt("2", "o/r", 7)}
 	m = NewModel(f)
 	_, _ = m.Refresh(context.Background())
-	f.jobs[0].Status = store.JobStatusError
-	f.jobs[0].Error = "boom\nmore"
+	f.attempts[0].Outcome = state.OutcomeFailed
+	f.attempts[0].FinishedAt = time.Now()
+	f.attempts[0].Error = "boom\nmore"
 	events, _ = m.Refresh(context.Background())
 	if len(events) != 1 {
 		t.Fatalf("error events %#v", events)
 	}
-	jerr, ok := events[0].(EventJobError)
-	if !ok || jerr.JobID != 2 || jerr.Error != "boom\nmore" {
+	jerr, ok := events[0].(EventReviewError)
+	if !ok || jerr.AttemptID != "2" || jerr.Error != "boom\nmore" {
 		t.Fatalf("error %#v", events[0])
 	}
 
@@ -798,19 +888,23 @@ func TestRefreshEventsAndOffline(t *testing.T) {
 func TestRefreshAutoPostFailure(t *testing.T) {
 	for _, draftStatus := range []string{store.DraftOpen, store.DraftStale} {
 		t.Run(draftStatus, func(t *testing.T) {
-			f := &fakeClient{status: api.Status{Language: "en"}, jobs: []store.Job{{ID: 1, Repo: "o/r", Number: 7, Status: store.JobStatusRunning}}}
+			f := &fakeClient{status: api.Status{Language: "en"}, attempts: []engine.AttemptView{testRunningAttempt("1", "o/r", 7)}}
 			m := NewModel(f)
 			ctx := context.Background()
 			if _, err := m.Refresh(ctx); err != nil {
 				t.Fatal(err)
 			}
-			f.jobs[0].Status = store.JobStatusDone
-			f.jobs[0].DraftID = "d1"
-			f.jobs[0].PublishStatus = store.JobPublishFailed
-			f.jobs[0].PublishError = "GitHub unavailable"
+			f.attempts[0].Outcome = state.OutcomeSucceeded
+			f.attempts[0].FinishedAt = time.Now()
+			f.attempts[0].DraftID = "d1"
+			f.attempts[0].Publish = &state.Publication{Status: "failed", Error: "GitHub unavailable"}
 			d := draft("d1")
 			d.Status = draftStatus
 			f.drafts = []store.Draft{d}
+			finished := f.attempts[0]
+			view := testPRView("o/r", 7)
+			view.Last = &finished
+			f.prs = []engine.PRView{view}
 			events, err := m.Refresh(ctx)
 			if err != nil || len(events) != 1 {
 				t.Fatalf("events=%#v err=%v", events, err)
@@ -835,22 +929,23 @@ func TestRefreshAutoPostFailure(t *testing.T) {
 
 func TestPostedDraftClearsActiveAutoPostFailure(t *testing.T) {
 	d := draft("d1")
-	job := store.Job{
-		ID: 1, Repo: "o/r", Number: 7, Status: store.JobStatusDone, DraftID: d.ID,
-		JobPublication: store.JobPublication{PublishStatus: store.JobPublishFailed, PublishError: "GitHub unavailable"},
-	}
+	attempt := testAttempt("1", "o/r", 7, state.OutcomeSucceeded)
+	attempt.DraftID = d.ID
+	attempt.Publish = &state.Publication{Status: "failed", Error: "GitHub unavailable"}
+	view := testPRView("o/r", 7)
+	view.Last = &attempt
 	f := &fakeClient{
-		status: api.Status{Language: "en"},
-		jobs:   []store.Job{job},
-		drafts: []store.Draft{d},
-		pulls:  []store.Pull{{Repo: "o/r", Number: 7, Tracked: true, State: "open", Eligible: true}},
+		status:   api.Status{Language: "en"},
+		attempts: []engine.AttemptView{attempt},
+		prs:      []engine.PRView{view},
+		drafts:   []store.Draft{d},
 	}
 	m := NewModel(f)
 	ctx := context.Background()
 	if _, err := m.Refresh(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if m.TrayState() != StateError || !matchesQueueFilter(job, 3, resolvedDrafts(testSummaries(f.drafts))) {
+	if m.TrayState() != StateError || !matchesQueueFilter(queueEntry{attempt: &attempt}, 3, resolvedDrafts(testSummaries(f.drafts))) {
 		t.Fatal("expected an active publication failure before posting")
 	}
 	if err := m.PreparePublish(ctx, d.ID); err != nil {
@@ -863,12 +958,12 @@ func TestPostedDraftClearsActiveAutoPostFailure(t *testing.T) {
 	if _, err := m.Refresh(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if m.TrayState() != StateIdle || !strings.Contains(m.Tooltip(), "0 errors") || matchesQueueFilter(job, 3, resolvedDrafts(testSummaries(f.drafts))) {
+	if m.TrayState() != StateIdle || !strings.Contains(m.Tooltip(), "0 errors") || matchesQueueFilter(queueEntry{attempt: &attempt}, 3, resolvedDrafts(testSummaries(f.drafts))) {
 		t.Fatalf("publication failure still active: state=%v tooltip=%q", m.TrayState(), m.Tooltip())
 	}
 	groups := m.Groups()
 	item := groups[0].Items[0]
-	if item.Badge == BadgeError || matchesTab(item, 3) || len(item.Jobs) != 1 || item.Jobs[0].JobPublication.PublishError != job.PublishError {
+	if item.Badge == BadgeError || matchesTab(item, 3) || len(item.Attempts) != 1 || item.Attempts[0].Publish.Error != attempt.Publish.Error {
 		t.Fatalf("expected a historical publication failure only: %+v", item)
 	}
 }
@@ -887,16 +982,20 @@ func (f *interruptedPreviewClient) DraftPreview(ctx context.Context, id string, 
 }
 
 func TestRefreshInterruptedPreviewDoesNotRepeatDraftNotification(t *testing.T) {
-	f := &interruptedPreviewClient{fakeClient: &fakeClient{jobs: []store.Job{
-		{ID: 1, Status: store.JobStatusRunning, DraftID: "ready"},
-		{ID: 2, Status: store.JobStatusRunning, DraftID: "blocked"},
-	}}}
+	ready := testAttempt("a1", "o/r", 7, state.OutcomeSucceeded)
+	ready.DraftID = "ready"
+	blocked := testAttempt("a2", "o/r", 7, state.OutcomeSucceeded)
+	blocked.DraftID = "blocked"
+	blocked.Publish = &state.Publication{Status: "posted"}
+	f := &interruptedPreviewClient{fakeClient: &fakeClient{attempts: []engine.AttemptView{ready, blocked}}}
 	m := NewModel(f)
 	if _, err := m.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	f.jobs[0].Status, f.jobs[1].Status = store.JobStatusDone, store.JobStatusDone
-	f.drafts = []store.Draft{{ID: "ready", Status: store.DraftOpen}, {ID: "blocked", Status: store.DraftPosted}}
+	// The baseline above only establishes state. Reintroduce the same attempt IDs as new attempts.
+	ready.ID, blocked.ID = "a3", "a4"
+	f.attempts = []engine.AttemptView{ready, blocked}
+	f.drafts = []store.Draft{{ID: "ready", Owner: "o", Repo: "r", Number: 7, Status: store.DraftOpen}}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	f.cancel = cancel
@@ -904,17 +1003,16 @@ func TestRefreshInterruptedPreviewDoesNotRepeatDraftNotification(t *testing.T) {
 	if err != nil || len(events) != 1 || ctx.Err() == nil {
 		t.Fatalf("first refresh: events=%v err=%v context=%v", events, err, ctx.Err())
 	}
-	if event, ok := events[0].(EventDraftReady); !ok || event.JobID != 1 {
+	if event, ok := events[0].(EventDraftReady); !ok || event.AttemptID != "a3" {
 		t.Fatalf("first event: %#v", events[0])
 	}
 
 	f.cancel = nil
-	f.drafts[0].Status = store.DraftPosted
 	events, err = m.Refresh(context.Background())
 	if err != nil || len(events) != 1 {
 		t.Fatalf("only the interrupted candidate should notify: events=%v err=%v", events, err)
 	}
-	if event, ok := events[0].(EventDraftPosted); !ok || event.JobID != 2 {
+	if event, ok := events[0].(EventDraftPosted); !ok || event.AttemptID != "a4" {
 		t.Fatalf("retried event: %#v", events[0])
 	}
 }
@@ -923,26 +1021,30 @@ func TestPostedDraftWithPendingIntentKeepsAutoPostFailureVisible(t *testing.T) {
 	d := draft("d1")
 	d.Status = store.DraftPosted
 	d.PublishIntent = &store.PublishIntent{ID: "original"}
-	job := store.Job{
-		ID: 1, Repo: "o/r", Number: 7, Status: store.JobStatusDone, DraftID: d.ID,
-		JobPublication: store.JobPublication{PublishStatus: store.JobPublishFailed, PublishError: "comment readback failed"},
-	}
+	attempt := testAttempt("1", "o/r", 7, state.OutcomeSucceeded)
+	attempt.DraftID = d.ID
+	attempt.Publish = &state.Publication{Status: "failed", Error: "comment readback failed"}
+	view := testPRView("o/r", 7)
+	view.Last = &attempt
 	f := &fakeClient{
 		status: api.Status{Language: "en"},
-		pulls:  []store.Pull{{Repo: "o/r", Number: 7, Tracked: true, State: "open", Eligible: true}},
+		prs:    []engine.PRView{view},
 	}
 	m := NewModel(f)
 	ctx := context.Background()
 	if _, err := m.Refresh(ctx); err != nil {
 		t.Fatal(err)
 	}
-	f.jobs = []store.Job{job}
+	f.attempts = []engine.AttemptView{attempt}
 	f.drafts = []store.Draft{d}
 	events, err := m.Refresh(ctx)
-	if err != nil || !reflect.DeepEqual(events, []Event{EventJobError{Repo: job.Repo, Number: job.Number, JobID: job.ID, Error: job.PublishError, Publish: true}}) {
+	if err != nil || len(events) == 0 {
 		t.Fatalf("events=%#v err=%v", events, err)
 	}
-	if m.TrayState() != StateError || !matchesQueueFilter(job, 3, resolvedDrafts(testSummaries(f.drafts))) || m.Groups()[0].Items[0].Badge != BadgeError {
+	if event, ok := events[0].(EventReviewError); !ok || event.AttemptID != attempt.ID || event.Error != attempt.Publish.Error || !event.Publish {
+		t.Fatalf("missing publish failure event: %#v", events)
+	}
+	if m.TrayState() != StateError || !matchesQueueFilter(queueEntry{attempt: &attempt}, 3, resolvedDrafts(testSummaries(f.drafts))) || m.Groups()[0].Items[0].Badge != BadgeError {
 		t.Fatal("pending reconciliation hid the auto-post failure")
 	}
 }
@@ -950,71 +1052,79 @@ func TestPostedDraftWithPendingIntentKeepsAutoPostFailureVisible(t *testing.T) {
 func TestRefreshPostedDraftEvent(t *testing.T) {
 	posted := draft("d1")
 	posted.Status = store.DraftPosted
-	f := &fakeClient{status: api.Status{Language: "zh"}, jobs: []store.Job{{ID: 1, Repo: "o/r", Number: 7, Status: store.JobStatusRunning}}}
+	f := &fakeClient{status: api.Status{Language: "zh"}, attempts: []engine.AttemptView{testRunningAttempt("1", "o/r", 7)}}
 	m := NewModel(f)
 	if _, err := m.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	f.jobs[0].Status = store.JobStatusDone
-	f.jobs[0].DraftID = "d1"
+	f.attempts[0].Outcome = state.OutcomeSucceeded
+	f.attempts[0].FinishedAt = time.Now()
+	f.attempts[0].DraftID = "d1"
+	f.attempts[0].Publish = &state.Publication{Status: "posted"}
 	f.drafts = []store.Draft{posted}
 	events, err := m.Refresh(context.Background())
 	if err != nil || len(events) != 1 {
 		t.Fatalf("posted events %#v %v", events, err)
 	}
 	postedEvent, ok := events[0].(EventDraftPosted)
-	if !ok || postedEvent.Findings != 2 || postedEvent.DraftID != "d1" || postedEvent.JobID != 1 {
+	if !ok || postedEvent.Findings != 2 || postedEvent.DraftID != "d1" || postedEvent.AttemptID != "1" {
 		t.Fatalf("posted event %#v", events[0])
 	}
-	if len(f.previewIDs) != 1 || f.previewIDs[0] != "d1" {
-		t.Fatalf("preview ids %#v", f.previewIDs)
+	if len(f.previewIDs) != 0 {
+		t.Fatalf("summary-backed posted notification unexpectedly fetched a preview: %#v", f.previewIDs)
 	}
 	events, err = m.Refresh(context.Background())
 	if err != nil || len(events) != 0 {
 		t.Fatalf("repeated posted events %#v %v", events, err)
 	}
-	if len(f.previewIDs) != 1 {
+	if len(f.previewIDs) != 0 {
 		t.Fatalf("repeated preview ids %#v", f.previewIDs)
 	}
 }
 
-func TestRetryAllReadsCurrentJobsAfterPartialRefresh(t *testing.T) {
+func TestRetryAllReadsCurrentPRsAfterPartialRefresh(t *testing.T) {
 	ctx := context.Background()
-	f := &fakeClient{jobs: []store.Job{{ID: 1, Status: store.JobStatusError}}}
+	f := &fakeClient{prs: []engine.PRView{errorPRView("o/r", 7, "a1")}}
 	m := NewModel(f)
 	if _, err := m.Refresh(ctx); err != nil {
 		t.Fatal(err)
 	}
 
-	f.status.Jobs = map[string]int{store.JobStatusError: 2}
-	f.jobs = []store.Job{{ID: 2, Status: store.JobStatusError}, {ID: 3, Status: store.JobStatusError}}
-	f.jobsErr = errors.New("job list unavailable")
+	f.prs = []engine.PRView{errorPRView("o/r", 7, "a2"), errorPRView("o/r", 8, "a3")}
+	f.prsErr = errors.New("pr list unavailable")
 	if _, err := m.Refresh(ctx); err != nil {
 		t.Fatal(err)
 	}
-	status, jobs, _, _, _, online := m.Snapshot()
-	if !online || status.Jobs[store.JobStatusError] != 2 || len(jobs) != 1 || jobs[0].ID != 1 {
-		t.Fatalf("expected fresh status and stale jobs: online=%v status=%+v jobs=%+v", online, status, jobs)
+	_, _, prs, _, _, online := m.Snapshot()
+	if !online || len(prs) != 1 || prs[0].Key.Number != 7 {
+		t.Fatalf("expected stale PRs: online=%v prs=%+v", online, prs)
 	}
-	if err := m.RetryAll(ctx); !errors.Is(err, f.jobsErr) || len(f.retried) != 0 {
-		t.Fatalf("Retry All used stale jobs: error=%v retried=%v", err, f.retried)
+	if err := m.RetryAll(ctx); !errors.Is(err, f.prsErr) || len(f.reviewRequests) != 0 {
+		t.Fatalf("Retry All used stale PRs: error=%v requests=%v", err, f.reviewRequests)
 	}
 
-	f.jobsErr = nil
-	if err := m.RetryAll(ctx); err != nil || !reflect.DeepEqual(f.retried, []int64{2, 3}) {
-		t.Fatalf("Retry All did not use the recovered job list: error=%v retried=%v", err, f.retried)
+	f.prsErr = nil
+	if err := m.RetryAll(ctx); err != nil || len(f.reviewRequests) != 2 || f.reviewRequests[0].pr != "o/r#7" || f.reviewRequests[1].pr != "o/r#8" {
+		t.Fatalf("Retry All did not use the recovered PR list: error=%v requests=%v", err, f.reviewRequests)
 	}
 }
 
 func TestTrayStatePriorityGroupsAndRetryAll(t *testing.T) {
-	f := &fakeClient{status: api.Status{Language: "zh"}, retryErrs: map[int64]error{3: errors.New("no")}}
-	m := NewModel(f)
-	if err := f.statusErr; err != nil {
-		t.Fatal(err)
+	running := testPRView("z/z", 2)
+	runningAttempt := testRunningAttempt("a1", "z/z", 2)
+	running.Running = &runningAttempt
+	seven := errorPRView("o/r", 7, "a2")
+	eight := errorPRView("o/r", 8, "a3")
+	manual := testPRView("m/m", 1)
+	manual.Title = "manual"
+	manual.Eligible = false
+	f := &fakeClient{
+		status:     api.Status{Language: "zh"},
+		prs:        []engine.PRView{running, seven, eight, manual},
+		drafts:     []store.Draft{draft("d1")},
+		reviewErrs: map[string]error{"o/r#8": errors.New("no")},
 	}
-	f.jobs = []store.Job{{ID: 1, Repo: "z/z", Number: 2, Status: store.JobStatusRunning}, {ID: 2, Repo: "o/r", Number: 7, Status: store.JobStatusError}, {ID: 3, Repo: "o/r", Number: 8, Status: store.JobStatusError}}
-	f.drafts = []store.Draft{draft("d1")}
-	f.pulls = []store.Pull{{Repo: "o/r", Number: 7, Title: "tracked", Tracked: true, State: "open", Eligible: true}, {Repo: "m/m", Number: 1, Title: "manual", Tracked: true, State: "open", Eligible: false}}
+	m := NewModel(f)
 	if _, err := m.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -1025,36 +1135,35 @@ func TestTrayStatePriorityGroupsAndRetryAll(t *testing.T) {
 	if len(groups) != 3 || groups[0].Repo != "o/r" {
 		t.Fatalf("groups %#v", groups)
 	}
-	var manual, direct PRItem
+	var manualItem, direct PRItem
 	for _, g := range groups {
 		for _, it := range g.Items {
 			if it.Repo == "m/m" {
-				manual = it
+				manualItem = it
 			}
 			if it.Repo == "z/z" {
 				direct = it
 			}
 		}
 	}
-	if manual.Badge != BadgeManual || direct.Badge != BadgeRunning {
-		t.Fatalf("badges %#v %#v", manual, direct)
+	if manualItem.Badge != BadgeManual || direct.Badge != BadgeRunning {
+		t.Fatalf("badges %#v %#v", manualItem, direct)
 	}
-	var seven PRItem
+	var sevenItem PRItem
 	for _, it := range groups[0].Items {
 		if it.Number == 7 {
-			seven = it
+			sevenItem = it
 		}
 	}
-	if seven.Badge != BadgeError || !seven.HasDraft {
-		t.Fatalf("seven %#v", seven)
+	if sevenItem.Badge != BadgeError || !sevenItem.HasDraft {
+		t.Fatalf("seven %#v", sevenItem)
 	}
 	err := m.RetryAll(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "job 3") || len(f.retried) != 2 {
-		t.Fatalf("retry all %v %#v", err, f.retried)
+	if err == nil || !strings.Contains(err.Error(), "o/r#8") || len(f.reviewRequests) != 2 {
+		t.Fatalf("retry all %v %#v", err, f.reviewRequests)
 	}
 
-	f.jobs = []store.Job{{ID: 1, Repo: "o/r", Number: 7, Status: store.JobStatusRunning}}
-	f.drafts = []store.Draft{draft("d1")}
+	f = &fakeClient{prs: []engine.PRView{running}, drafts: []store.Draft{draft("d1")}}
 	m = NewModel(f)
 	_, _ = m.Refresh(context.Background())
 	if m.TrayState() != StatePending {
@@ -1066,7 +1175,7 @@ func TestTrayStatePriorityGroupsAndRetryAll(t *testing.T) {
 	if m.TrayState() != StateBusy {
 		t.Fatalf("busy %v", m.TrayState())
 	}
-	f.jobs = nil
+	f.prs = nil
 	m = NewModel(f)
 	_, _ = m.Refresh(context.Background())
 	if m.TrayState() != StateIdle {
@@ -1078,7 +1187,7 @@ func TestTrayOffersPendingReconciliationBeforeNewDraft(t *testing.T) {
 	f := &fakeClient{status: api.Status{Language: "en"}}
 	m := NewModel(f)
 	ctx := context.Background()
-	f.jobs = []store.Job{{ID: 1, Repo: "o/r", Number: 7, Status: store.JobStatusRunning}}
+	f.attempts = []engine.AttemptView{testRunningAttempt("1", "o/r", 7)}
 	if _, err := m.Refresh(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -1088,8 +1197,9 @@ func TestTrayOffersPendingReconciliationBeforeNewDraft(t *testing.T) {
 	newer := draft("newer")
 	newer.CreatedAt = pending.CreatedAt.Add(time.Minute)
 	f.drafts = []store.Draft{newer, pending}
-	f.jobs[0].Status = store.JobStatusDone
-	f.jobs[0].DraftID = pending.ID
+	f.attempts[0].Outcome = state.OutcomeSucceeded
+	f.attempts[0].FinishedAt = time.Now()
+	f.attempts[0].DraftID = pending.ID
 	events, err := m.Refresh(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -1136,11 +1246,13 @@ func TestTrayOffersReconciliationOnlyAfterAutoPostStops(t *testing.T) {
 	ctx := context.Background()
 	d := draft("auto-posting")
 	d.PublishIntent = &store.PublishIntent{ID: "intent"}
-	f := &fakeClient{
-		drafts: []store.Draft{d},
-		jobs: []store.Job{{ID: 1, Kind: store.JobKindWatch, Status: store.JobStatusRunning,
-			Repo: "o/r", Number: d.Number, DraftID: d.ID}},
-	}
+	view := testPRView("o/r", 7)
+	publisher := testRunningAttempt("a1", "o/r", 7)
+	publisher.DraftID = d.ID
+	publisher.StartedAt = d.CreatedAt.Add(-time.Minute)
+	view.Running = &publisher
+	view.Publishing = true
+	f := &fakeClient{drafts: []store.Draft{d}, prs: []engine.PRView{view}, attempts: []engine.AttemptView{publisher}}
 	m := NewModel(f)
 	if _, err := m.Refresh(ctx); err != nil {
 		t.Fatal(err)
@@ -1149,15 +1261,23 @@ func TestTrayOffersReconciliationOnlyAfterAutoPostStops(t *testing.T) {
 	if m.TrayState() != StateBusy || item.Badge != BadgeRunning || item.hasDraftWork() {
 		t.Fatalf("in-flight auto-post presented as actionable: state=%v item=%#v", m.TrayState(), item)
 	}
-	restartedAt := d.CreatedAt.Add(time.Minute)
-	f.jobs[0].StartedAt = &restartedAt
+
+	reviewer := testRunningAttempt("a2", "o/r", 7)
+	reviewer.StartedAt = d.CreatedAt.Add(time.Minute)
+	view.Publishing = false
+	view.Running = &reviewer
+	f.prs = []engine.PRView{view}
+	f.attempts = []engine.AttemptView{reviewer}
 	if _, err := m.Refresh(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if item := m.Groups()[0].Items[0]; len(item.PendingDrafts) != 1 || item.PendingDrafts[0].ID != d.ID {
-		t.Fatalf("a restarted review job hid the older intent: %#v", item)
+		t.Fatalf("a restarted review attempt hid the older intent: %#v", item)
 	}
-	f.jobs[0].Status = store.JobStatusDone
+
+	view.Running = nil
+	f.prs = []engine.PRView{view}
+	f.attempts = nil
 	if _, err := m.Refresh(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -1166,15 +1286,16 @@ func TestTrayOffersReconciliationOnlyAfterAutoPostStops(t *testing.T) {
 		t.Fatalf("unfinished intent lost its recovery entry: state=%v item=%#v", m.TrayState(), item)
 	}
 }
-
 func TestTrayOldHeadIntentDoesNotBlockCurrentHeadReview(t *testing.T) {
 	pending := draft("pending")
 	pending.Status = store.DraftPosted
 	pending.HeadSHA = "old-head"
 	pending.PublishIntent = &store.PublishIntent{ID: "intent"}
+	view := testPRView("o/r", pending.Number)
+	view.Head = "new-head"
 	f := &fakeClient{
 		drafts: []store.Draft{pending},
-		pulls:  []store.Pull{{Repo: "o/r", Number: pending.Number, State: "open", Tracked: true, HeadSHA: "new-head"}},
+		prs:    []engine.PRView{view},
 	}
 	m := NewModel(f)
 	if _, err := m.Refresh(context.Background()); err != nil {
@@ -1639,7 +1760,7 @@ func TestStringsNotificationsAndIcon(t *testing.T) {
 			}
 		}
 	}
-	title, body, id := NotificationText("zh", EventDraftReady{Repo: "o/r", Number: 7, DraftID: "d", Findings: 2})
+	title, body, id := NotificationText("zh", EventDraftReady{Repo: "o/r", Number: 7, DraftID: "d", Findings: 2, AttemptID: "a1"})
 	if title != "Margo" || body != "Margo 对 o/r#7 有 2 条意见" || id != "draft:d" {
 		t.Fatalf("zh %q %q %q", title, body, id)
 	}
@@ -1659,8 +1780,8 @@ func TestStringsNotificationsAndIcon(t *testing.T) {
 	if body != "Margo 看过 o/r#7 了，没有意见" {
 		t.Fatalf("zero %q", body)
 	}
-	_, body, id = NotificationText("zh", EventDraftPosted{Repo: "o/r", Number: 7, DraftID: "d", Findings: 2})
-	if body != "Margo 已在 o/r#7 发布了 2 条意见" || id != "draft:d" {
+	_, body, id = NotificationText("zh", EventDraftPosted{Repo: "o/r", Number: 7, DraftID: "d", Findings: 2, AttemptID: "a2"})
+	if body != "Margo 已在 o/r#7 发布了 2 条意见" || id != "posted:a2" {
 		t.Fatalf("posted zh %q %q", body, id)
 	}
 	_, body, _ = NotificationText("en", EventDraftPosted{Repo: "o/r", Number: 7, DraftID: "d", Findings: 1})
@@ -1671,9 +1792,15 @@ func TestStringsNotificationsAndIcon(t *testing.T) {
 	if body != "Margo posted a review on o/r#7 with no new comments" {
 		t.Fatalf("posted en zero %q", body)
 	}
-	_, body, id = NotificationText("en", EventJobError{Repo: "o/r", Number: 7, JobID: 4, Error: "first\nsecond"})
-	if body != "Margo could not review o/r#7: first" || id != "job:4" {
+	_, body, id = NotificationText("en", EventReviewError{Repo: "o/r", Number: 7, AttemptID: "a4", Error: "first\nsecond"})
+	if body != "Margo could not review o/r#7: first" || id != "error:a4" {
 		t.Fatalf("error %q %q", body, id)
+	}
+	_, _, readyID := NotificationText("en", EventDraftReady{Repo: "o/r", Number: 7, DraftID: "d1", AttemptID: "same"})
+	_, _, postedID := NotificationText("en", EventDraftPosted{Repo: "o/r", Number: 7, DraftID: "d1", AttemptID: "same"})
+	_, _, errID := NotificationText("en", EventReviewError{Repo: "o/r", Number: 7, AttemptID: "same", Error: "boom"})
+	if readyID == postedID || postedID == errID || readyID == errID {
+		t.Fatalf("notification IDs collided for same attempt: ready=%q posted=%q err=%q", readyID, postedID, errID)
 	}
 	for _, state := range []State{StateIdle, StateBusy, StatePending, StateError, StateOffline} {
 		img, err := png.Decode(bytes.NewReader(StatusIcon(state, false)))
@@ -1685,16 +1812,19 @@ func TestStringsNotificationsAndIcon(t *testing.T) {
 
 func TestJobPublicationNoneOnlyShownForCompletedWatchJobs(t *testing.T) {
 	for _, tc := range []struct {
-		kind, status string
-		want         bool
+		trigger policy.Trigger
+		outcome string
+		want    bool
 	}{
-		{store.JobKindDirect, store.JobStatusDone, false},
-		{store.JobKindQueued, store.JobStatusDone, false},
-		{store.JobKindWatch, store.JobStatusRunning, false},
-		{store.JobKindWatch, store.JobStatusDone, true},
+		{policy.TriggerManual, state.OutcomeSucceeded, false},
+		{policy.TriggerWatch, "", false},
+		{policy.TriggerWatch, state.OutcomeFailed, false},
+		{policy.TriggerWatch, state.OutcomeSucceeded, true},
 	} {
-		if got := showNoAutoPost(store.Job{Kind: tc.kind, Status: tc.status}); got != tc.want {
-			t.Errorf("%s %s: showNoAutoPost=%v, want %v", tc.kind, tc.status, got, tc.want)
+		attempt := testAttempt("a", "o/r", 7, tc.outcome)
+		attempt.Trigger = tc.trigger
+		if got := showNoAutoPost(attempt); got != tc.want {
+			t.Errorf("%s %s: showNoAutoPost=%v, want %v", tc.trigger, tc.outcome, got, tc.want)
 		}
 	}
 }
@@ -2004,7 +2134,9 @@ func TestConfigLoadFailureStaleSnapshotAndRecovery(t *testing.T) {
 func TestViewRenderStates(t *testing.T) {
 	d := draft("d1")
 	d.Rechecks = []finding.Recheck{{ID: "b", Status: finding.RecheckResolved, Title: "bug", Note: "fixed"}}
-	f := &fakeClient{status: api.Status{Language: "zh", Version: "v"}, drafts: []store.Draft{d}, pulls: []store.Pull{{Repo: "o/r", Number: 7, Title: "t", Tracked: true, State: "open", Eligible: true}}}
+	view := testPRView("o/r", 7)
+	view.Title = "t"
+	f := &fakeClient{status: api.Status{Language: "zh", Version: "v"}, drafts: []store.Draft{d}, prs: []engine.PRView{view}}
 	m := NewModel(f)
 	_ = ui.Render(m.View, 900, 600, 1)
 	if _, err := m.Refresh(context.Background()); err != nil {
@@ -2021,12 +2153,19 @@ func TestViewRenderStates(t *testing.T) {
 
 func TestServiceBuildLabelAndUpgradeWarning(t *testing.T) {
 	m := &Model{}
-	status := api.Status{Version: "0.1.0", SchemaVersion: 4}
-	if got := m.serviceBuildLabel(status); got != "0.1.0 · 架构 4" {
-		t.Fatalf("service build label = %q", got)
+	legacy := api.Status{Version: "0.1.0"}
+	if got := m.serviceBuildLabel(legacy); got != "0.1.0" {
+		t.Fatalf("legacy service build label = %q", got)
 	}
-	if got := m.serviceVersionWarning(status); !strings.Contains(got, "重启服务") {
-		t.Fatalf("service warning = %q", got)
+	if got := m.serviceVersionWarning(legacy); !strings.Contains(got, "重启服务") {
+		t.Fatalf("legacy service warning = %q", got)
+	}
+	v2 := api.Status{Version: "v2.0.0", APIVersion: api.APIVersion, FormatVersion: state.FormatVersion}
+	if got := m.serviceBuildLabel(v2); got != "v2.0.0 · API v2" {
+		t.Fatalf("v2 service build label = %q", got)
+	}
+	if got := m.serviceVersionWarning(v2); got != "" {
+		t.Fatalf("v2 service warning = %q, want empty", got)
 	}
 }
 
@@ -2053,7 +2192,7 @@ func TestDaemonHealthTicker(t *testing.T) {
 		})
 	}
 	status := api.Status{Language: "en", Paused: true, Health: &api.DaemonHealth{Readiness: api.DaemonReady, DiscoveryPaused: true}}
-	f := &fakeClient{status: status, jobs: []store.Job{{ID: 1, Status: store.JobStatusRunning}}}
+	f := &fakeClient{status: status, attempts: []engine.AttemptView{testRunningAttempt("1", "o/r", 7)}}
 	m := NewModel(f)
 	m.SetWindowVisible(true)
 	if _, err := m.Refresh(context.Background()); err != nil {
@@ -2102,7 +2241,7 @@ func TestClosedTrayDaemonHealth(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := &fakeClient{status: api.Status{Language: "en", Health: tc.health}, jobs: []store.Job{{ID: 1, Status: store.JobStatusRunning}}}
+			f := &fakeClient{status: api.Status{Language: "en", Health: tc.health}, attempts: []engine.AttemptView{testRunningAttempt("1", "o/r", 7)}}
 			m := NewModel(f)
 			m.SetWindowVisible(false)
 			if _, err := m.Refresh(context.Background()); err != nil {
@@ -2126,7 +2265,7 @@ func TestDaemonTooltipFitsCriticalLinesWithinWindowsLimit(t *testing.T) {
 		Readiness: api.DaemonRecoveryFailed, DiscoveryPaused: true, LastSuccessfulPollAt: &now,
 		PollSummary: &api.PollSummary{SkippedRepos: 3, RateLimited: true, RateLimitResetAt: &reset},
 	}
-	f := &fakeClient{status: api.Status{Language: "en", Health: health}, jobs: []store.Job{{ID: 1, Status: store.JobStatusRunning}}}
+	f := &fakeClient{status: api.Status{Language: "en", Health: health}, attempts: []engine.AttemptView{testRunningAttempt("1", "o/r", 7)}}
 	m := NewModel(f)
 	if _, err := m.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
@@ -2145,20 +2284,25 @@ func TestDaemonTooltipFitsCriticalLinesWithinWindowsLimit(t *testing.T) {
 
 func TestServiceVersionWarningDistinguishesLegacyAndUnreportedBuilds(t *testing.T) {
 	for _, tc := range []struct {
-		language string
-		version  string
-		want     string
+		name   string
+		status api.Status
+		want   string
 	}{
-		{"en", "0.1.0", "The running service build (0.1.0) predates this release. Restart the service with the updated binary."},
-		{"en", "", "The running service does not report its build. Restart the service with the updated binary."},
-		{"zh", "0.1.0", "运行中的服务构建版本（0.1.0）早于此发行版。请使用更新后的程序重启服务。"},
-		{"zh", "", "运行中的服务未报告构建版本。请使用更新后的程序重启服务。"},
+		{"en legacy v2", api.Status{Language: "en", Version: "0.1.0", APIVersion: api.APIVersion, FormatVersion: state.FormatVersion}, "The running service build (0.1.0) predates this release. Restart the service with the updated binary."},
+		{"en unreported v2", api.Status{Language: "en", Version: "", APIVersion: api.APIVersion, FormatVersion: state.FormatVersion}, "The running service does not report its build. Restart the service with the updated binary."},
+		{"en pre-v2 master", api.Status{Language: "en", Version: "git-0123456789ab"}, "The running service uses an older API or state format. Back up the state directory before restarting with the updated binary."},
+		{"en newer api", api.Status{Language: "en", Version: "v3.0.0", APIVersion: api.APIVersion + 1, FormatVersion: state.FormatVersion}, "The running service uses a newer API or state format than this tray supports. Update the tray and restart the service with a matching build."},
+		{"zh legacy v2", api.Status{Language: "zh", Version: "0.1.0", APIVersion: api.APIVersion, FormatVersion: state.FormatVersion}, "运行中的服务构建版本（0.1.0）早于此发行版。请使用更新后的程序重启服务。"},
+		{"zh unreported v2", api.Status{Language: "zh", Version: "", APIVersion: api.APIVersion, FormatVersion: state.FormatVersion}, "运行中的服务未报告构建版本。请使用更新后的程序重启服务。"},
+		{"zh pre-v2 master", api.Status{Language: "zh", Version: "git-0123456789ab"}, "运行中的服务使用的是旧版 API 或状态格式。请先备份状态目录，再用更新后的程序重启服务。"},
+		{"zh newer api", api.Status{Language: "zh", Version: "v3.0.0", APIVersion: api.APIVersion + 1, FormatVersion: state.FormatVersion}, "运行中的服务使用了比当前托盘更新的 API 或状态格式。请更新托盘，并使用匹配的版本重启服务。"},
 	} {
-		status := api.Status{Language: tc.language, Version: tc.version, SchemaVersion: store.SchemaVersion}
-		m := &Model{status: status}
-		if got := m.serviceVersionWarning(status); got != tc.want {
-			t.Errorf("service warning for %s build %q = %q, want %q", tc.language, tc.version, got, tc.want)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			m := &Model{status: tc.status}
+			if got := m.serviceVersionWarning(tc.status); got != tc.want {
+				t.Errorf("service warning = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -2179,7 +2323,7 @@ func TestViewFourStagePagesSubpagesAndThemes(t *testing.T) {
 	st := api.Status{
 		Language: "zh",
 		Version:  "v0.1.0",
-		Jobs:     map[string]int{store.JobStatusError: 1},
+		Attempts: map[string]int{state.OutcomeFailed: 1},
 	}
 	st.Watch.Hour = 3
 	st.Watch.HourLimit = 10
@@ -2192,23 +2336,35 @@ func TestViewFourStagePagesSubpagesAndThemes(t *testing.T) {
 	baseCfg.Providers = []store.ProviderConfig{{Name: "magpie", Protocol: "openai-responses", BaseURL: "http://127.0.0.1:3425/v1"}}
 	baseCfg.People = []store.PersonConfig{{Login: "alice", Model: "claude-sonnet-4"}}
 
+	running10 := testRunningAttempt("10", "o/r", 7)
+	running10.Stage = "survey"
+	running10.StartedAt = now
+	failed11 := testAttempt("11", "o/r", 8, state.OutcomeFailed)
+	failed11.Error = "rate limit exceeded"
+	failed11.StartedAt = now
+	done12 := testAttempt("12", "o/r", 7, state.OutcomeSucceeded)
+	done12.Publish = &state.Publication{Status: "failed", Error: "GitHub returned 500", Warnings: []string{"Retry with: margo post d1"}}
+	view7 := testPRView("o/r", 7)
+	view7.Title = "Refactor tray UI"
+	view7.Author = "alice"
+	view7.HTMLURL = "https://github.com/o/r/pull/7"
+	view7.Running = &running10
+	view7.Last = &done12
+	view8 := testPRView("o/r", 8)
+	view8.Title = "Fix retry loop"
+	view8.Author = "bob"
+	view8.Last = &failed11
+	viewManual := testPRView("m/m", 2)
+	viewManual.Title = "Manual PR"
+	viewManual.Author = "carol"
+	viewManual.Eligible = false
 	f := &fakeClient{
-		status: st,
-		cfg:    baseCfg,
-		hasCfg: true,
-		jobs: []store.Job{
-			{ID: 10, Repo: "o/r", Number: 7, Kind: "review", Status: store.JobStatusRunning, Stage: "survey", StartedAt: &now},
-			{ID: 11, Repo: "o/r", Number: 8, Kind: "review", Status: store.JobStatusError, Error: "rate limit exceeded", StartedAt: &now},
-			{ID: 12, Repo: "o/r", Number: 7, Kind: store.JobKindWatch, Status: store.JobStatusDone, JobPublication: store.JobPublication{
-				PublishStatus: store.JobPublishFailed, PublishError: "GitHub returned 500", PublishWarnings: []string{"Retry with: margo post d1"},
-			}},
-		},
-		pulls: []store.Pull{
-			{Repo: "o/r", Number: 7, Title: "Refactor tray UI", Author: "alice", HTMLURL: "https://github.com/o/r/pull/7", Tracked: true, State: "open", Eligible: true},
-			{Repo: "o/r", Number: 8, Title: "Fix retry loop", Author: "bob", Tracked: true, State: "open", Eligible: true},
-			{Repo: "m/m", Number: 2, Title: "Manual PR", Author: "carol", Tracked: true, State: "open", Eligible: false},
-		},
-		drafts: []store.Draft{d},
+		status:   st,
+		cfg:      baseCfg,
+		hasCfg:   true,
+		attempts: []engine.AttemptView{done12, failed11, running10},
+		prs:      []engine.PRView{view7, view8, viewManual},
+		drafts:   []store.Draft{d},
 		metrics: api.Metrics{
 			TotalJobs:      5,
 			DoneJobs:       4,
@@ -2219,7 +2375,7 @@ func TestViewFourStagePagesSubpagesAndThemes(t *testing.T) {
 			AvgTokSec:      64.2,
 			ByModel:        []api.ModelMetrics{{Model: "auto/grok-4.7", Runs: 4, Usage: llm.Usage{CacheRead: 4800, Output: 600}, CacheHitRate: 0.8}},
 			ByRepo:         []api.RepoMetrics{{Repo: "o/r", Runs: 4, Usage: llm.Usage{CacheRead: 4800, Output: 600}, AvgDuration: 38.5}},
-			Recent:         []api.RunMetric{{JobID: 9, Repo: "o/r", Number: 7, Model: "auto/grok-4.7", Status: store.JobStatusDone, DurationSec: 38.5, Usage: llm.Usage{CacheRead: 4800, Output: 600}}},
+			Recent:         []api.RunMetric{{AttemptID: "a9", Repo: "o/r", Number: 7, Model: "auto/grok-4.7", Status: "done", DurationSec: 38.5, Usage: llm.Usage{CacheRead: 4800, Output: 600}}},
 		},
 	}
 	m := NewModel(f)
@@ -2946,11 +3102,12 @@ func TestNormalizePRRefRejectsSignedAndZeroNumbers(t *testing.T) {
 }
 
 func TestGroupsMarksReviewedCurrentHead(t *testing.T) {
+	view7 := testPRView("o/r", 7)
+	view7.Head = "abc"
+	view8 := testPRView("o/r", 8)
+	view8.Head = "def"
 	fc := &fakeClient{
-		pulls: []store.Pull{
-			{Repo: "o/r", Number: 7, HeadSHA: "abc", Tracked: true, Eligible: true, State: "open"},
-			{Repo: "o/r", Number: 8, HeadSHA: "def", Tracked: true, Eligible: true, State: "open"},
-		},
+		prs: []engine.PRView{view7, view8},
 		drafts: []store.Draft{
 			{ID: "d7", Owner: "o", Repo: "r", Number: 7, HeadSHA: "abc", Status: store.DraftPosted},
 		},
@@ -3129,7 +3286,7 @@ func TestChoiceTileAndQuotaPillNoOpOnActiveOption(t *testing.T) {
 	val := ""
 	changes := 0
 	view := ui.NewTester(func(c *ui.Context) {
-		if dohnaChoiceTile(c, "Max Jobs", &val, "2", "Inherited from concurrency", [][2]string{
+		if dohnaChoiceTile(c, "Concurrency", &val, "2", "Inherited from concurrency", [][2]string{
 			{"1", "1"},
 			{"2", "2"},
 			{"4", "4"},
@@ -3184,10 +3341,9 @@ func TestChoiceTileAndQuotaPillNoOpOnActiveOption(t *testing.T) {
 	}
 
 	cfg := store.DefaultConfig()
-	cfg.Watch.MaxJobs = 0
 	cfg.Watch.JobTimeout = "45m0s"
 	cfg.Watch.Limits.PerHour = 0
-	status := api.Status{Language: "zh"}
+	status := api.Status{Language: "zh", APIVersion: api.APIVersion, FormatVersion: state.FormatVersion}
 	status.Watch.Hour, status.Watch.HourLimit = 1, 3
 	status.Watch.Day, status.Watch.DayLimit = 2, 20
 	f := &fakeClient{
@@ -3195,7 +3351,7 @@ func TestChoiceTileAndQuotaPillNoOpOnActiveOption(t *testing.T) {
 		cfg:    cfg,
 		hasCfg: true,
 		effective: api.EffectiveConfig{Settings: []store.EffectiveSetting{
-			{Key: "watch.max_jobs", Value: "2", Source: "inherited from concurrency"},
+			{Key: "watch.interval", Value: "2m", Source: "default"},
 			{Key: "watch.job_timeout", Value: "45m0s", Source: "config"},
 			{Key: "watch.limits.per_hour", Value: "3", Source: "default"},
 		}},
@@ -3216,39 +3372,16 @@ func TestChoiceTileAndQuotaPillNoOpOnActiveOption(t *testing.T) {
 	}
 
 	pollView := ui.NewTester(m.View, 1180, 900)
-	if !pollView.HasText(m.Text("cfgSourceInheritedConcurrency")) {
-		t.Fatalf("expected localized inherited source %q", m.Text("cfgSourceInheritedConcurrency"))
-	}
-	if pollView.HasText("inherited from concurrency") {
-		t.Fatal("raw English inherited source should not be displayed")
-	}
-
-	for _, activeLbl := range []string{"2", "45m", "3"} {
+	for _, activeLbl := range []string{"2m", "45m", "3"} {
 		if err := pollView.Click(activeLbl); err != nil {
 			t.Fatalf("click active %q: %v", activeLbl, err)
 		}
 	}
-	if m.cfgForm.WatchMaxJobs != "" || m.cfgForm.WatchTimeout != "45m0s" || m.cfgForm.LimitPerHour != "" {
-		t.Fatalf("clicking active options mutated form: maxJobs=%q timeout=%q hour=%q", m.cfgForm.WatchMaxJobs, m.cfgForm.WatchTimeout, m.cfgForm.LimitPerHour)
+	if m.cfgForm.WatchInterval != "" || m.cfgForm.WatchTimeout != "45m0s" || m.cfgForm.LimitPerHour != "" {
+		t.Fatalf("clicking active options mutated form: interval=%q timeout=%q hour=%q", m.cfgForm.WatchInterval, m.cfgForm.WatchTimeout, m.cfgForm.LimitPerHour)
 	}
 	if m.cfgDirty || f.saveCalls != 0 {
 		t.Fatalf("clicking active options triggered save: dirty=%v saveCalls=%d", m.cfgDirty, f.saveCalls)
-	}
-
-	if err := pollView.Click("4"); err != nil {
-		t.Fatalf("click new max_jobs: %v", err)
-	}
-	select {
-	case <-redraw:
-	case <-time.After(time.Second):
-		t.Fatal("save after selecting max_jobs did not finish")
-	}
-	pollView.Frame()
-	if m.cfgForm.WatchMaxJobs != "4" || f.saveCalls != 1 || f.cfg.Watch.MaxJobs != 4 {
-		t.Fatalf("after max_jobs click: form=%q saveCalls=%d saved=%d", m.cfgForm.WatchMaxJobs, f.saveCalls, f.cfg.Watch.MaxJobs)
-	}
-	if pollView.HasText(m.Text("cfgSourceInheritedConcurrency")) {
-		t.Fatal("inherited source subtitle should disappear after selecting explicit max_jobs")
 	}
 
 	if err := pollView.Click("10"); err != nil {
@@ -3259,15 +3392,14 @@ func TestChoiceTileAndQuotaPillNoOpOnActiveOption(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("save after selecting hourly quota did not finish")
 	}
-	if m.cfgForm.LimitPerHour != "10" || f.saveCalls != 2 || f.cfg.Watch.Limits.PerHour != 10 {
+	if m.cfgForm.LimitPerHour != "10" || f.saveCalls != 1 || f.cfg.Watch.Limits.PerHour != 10 {
 		t.Fatalf("after quota click: form=%q saveCalls=%d saved=%d", m.cfgForm.LimitPerHour, f.saveCalls, f.cfg.Watch.Limits.PerHour)
 	}
 
 	offlineCfg := store.DefaultConfig()
-	offlineCfg.Watch.MaxJobs = 0
 	offlineCfg.Watch.Debounce = ""
 	fOffline := &fakeClient{
-		status:       api.Status{Language: "en"},
+		status:       api.Status{Language: "en", APIVersion: api.APIVersion, FormatVersion: state.FormatVersion},
 		cfg:          offlineCfg,
 		hasCfg:       true,
 		effectiveErr: errors.New("effective config unavailable"),
@@ -3287,12 +3419,6 @@ func TestChoiceTileAndQuotaPillNoOpOnActiveOption(t *testing.T) {
 		}
 	}
 	offlinePollView := ui.NewTester(mOffline.View, 1180, 900)
-	if err := offlinePollView.Click("2"); err != nil {
-		t.Fatalf("click offline default max_jobs 2: %v", err)
-	}
-	if mOffline.cfgForm.WatchMaxJobs != "" || fOffline.saveCalls != 0 {
-		t.Fatalf("watch.max_jobs offline fallback should be 2: form=%q saveCalls=%d", mOffline.cfgForm.WatchMaxJobs, fOffline.saveCalls)
-	}
 	if err := offlinePollView.Click("3m"); err != nil {
 		t.Fatalf("click watch.debounce 3m: %v", err)
 	}
@@ -3316,7 +3442,7 @@ func TestSettingsPageHidesGitHubUserUntilReadyAndShowsOfflineService(t *testing.
 		return false
 	}
 
-	mLoading := NewModel(&fakeClient{status: api.Status{Language: "en"}})
+	mLoading := NewModel(&fakeClient{status: api.Status{Language: "en", APIVersion: api.APIVersion, FormatVersion: state.FormatVersion}})
 	mLoading.SetActivePage(PageConfig)
 	loadingView := ui.NewTester(mLoading.View, 1180, 760)
 	if !loadingView.HasText(mLoading.Text("cfgLoading")) {
@@ -3327,7 +3453,7 @@ func TestSettingsPageHidesGitHubUserUntilReadyAndShowsOfflineService(t *testing.
 	}
 
 	f := &configReadClient{
-		fakeClient: fakeClient{status: api.Status{Language: "en", Version: "0.2.0", SchemaVersion: 5}},
+		fakeClient: fakeClient{status: api.Status{Language: "en", Version: "0.2.0", APIVersion: api.APIVersion, FormatVersion: state.FormatVersion}},
 		snapshot: api.ConfigSnapshot{
 			Config:           store.DefaultConfig(),
 			Path:             "/tmp/margo/config.json",
@@ -3354,7 +3480,7 @@ func TestSettingsPageHidesGitHubUserUntilReadyAndShowsOfflineService(t *testing.
 	if !onlineView.HasText(fmt.Sprintf(m.Text("cfgGitHubActive"), "octocat")) || !onlineView.HasText(m.Text("cfgRestartNeeded")) {
 		t.Fatalf("ready settings page missing GitHub header: %v", onlineView.Texts())
 	}
-	if !onlineView.HasText("0.2.0 · schema 5") {
+	if !onlineView.HasText("0.2.0 · API v2") {
 		t.Fatalf("online ConfigSubUI missing service version: %v", onlineView.Texts())
 	}
 
@@ -3364,7 +3490,7 @@ func TestSettingsPageHidesGitHubUserUntilReadyAndShowsOfflineService(t *testing.
 	if !offlineView.HasText(m.Text("serviceOffline")) {
 		t.Fatalf("offline ConfigSubUI missing offline label %q: %v", m.Text("serviceOffline"), offlineView.Texts())
 	}
-	if offlineView.HasText("unknown · schema unknown") || offlineView.HasText("0.2.0 · schema 5") {
+	if offlineView.HasText("0.2.0 · API v2") {
 		t.Fatalf("offline ConfigSubUI should not show version label: %v", offlineView.Texts())
 	}
 }
@@ -3373,7 +3499,9 @@ func TestTickerBarWrapsHealthLabelsWithoutCrushingError(t *testing.T) {
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.Local)
 	reset := now.Add(time.Hour)
 	status := api.Status{
-		Language: "en",
+		Language:      "en",
+		APIVersion:    api.APIVersion,
+		FormatVersion: state.FormatVersion,
 		Health: &api.DaemonHealth{
 			Readiness:            api.DaemonReady,
 			DiscoveryPaused:      true,
@@ -3392,9 +3520,10 @@ func TestTickerBarWrapsHealthLabelsWithoutCrushingError(t *testing.T) {
 		t.Fatal(err)
 	}
 	const errMsg = "refresh failed: upstream gateway timeout"
+	running := []engine.AttemptView{testRunningAttempt("a1", "o/r", 7)}
 
 	view := ui.NewTester(func(c *ui.Context) {
-		m.tickerBar(c, status, []store.Job{{ID: 1, Status: store.JobStatusRunning}}, nil, true, "", errors.New(errMsg))
+		m.tickerBar(c, status, running, nil, nil, true, "", errors.New(errMsg))
 	}, 640, 180)
 	for _, want := range m.discoveryHealthLabels(status.Health) {
 		if !view.HasText(want) {
@@ -3412,7 +3541,7 @@ func TestTickerBarWrapsHealthLabelsWithoutCrushingError(t *testing.T) {
 	longErr := "refresh failed: upstream gateway timeout while fetching pull request metadata from GitHub API endpoint"
 	m.SetWindowVisible(true)
 	narrowView := ui.NewTester(func(c *ui.Context) {
-		m.tickerBar(c, status, []store.Job{{ID: 1, Status: store.JobStatusRunning}}, nil, true, "", errors.New(longErr))
+		m.tickerBar(c, status, running, nil, nil, true, "", errors.New(longErr))
 	}, 480, 220)
 	longRect, ok := narrowView.Find(longErr)
 	if !ok {
@@ -3420,5 +3549,177 @@ func TestTickerBarWrapsHealthLabelsWithoutCrushingError(t *testing.T) {
 	}
 	if longRect.W < 120 || longRect.X+longRect.W > 480 {
 		t.Fatalf("long ticker error squeezed or overflowed 480px window: rect=%+v", longRect)
+	}
+}
+
+func TestPublishFailureDoesNotEmitDraftReadyAndSkippedAutoPostNotifies(t *testing.T) {
+	ctx := context.Background()
+
+	f1 := &fakeClient{status: api.Status{Language: "en"}}
+	m1 := NewModel(f1)
+	if _, err := m1.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	failedPub := testAttempt("a1", "o/r", 7, state.OutcomeSucceeded)
+	failedPub.DraftID = "d1"
+	failedPub.Publish = &state.Publication{Status: "failed", Error: "GitHub 500"}
+	f1.attempts = []engine.AttemptView{failedPub}
+	f1.drafts = []store.Draft{draft("d1")}
+	events, err := m1.Refresh(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 1 {
+		t.Fatalf("publish failure emitted %d events (%#v), want only 1 EventReviewError", len(events), events)
+	}
+	if ev, ok := events[0].(EventReviewError); !ok || !ev.Publish || ev.AttemptID != "a1" {
+		t.Fatalf("got event %#v, want EventReviewError{Publish:true, AttemptID:a1}", events[0])
+	}
+
+	f2 := &fakeClient{status: api.Status{Language: "en"}}
+	m2 := NewModel(f2)
+	if _, err := m2.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	a2 := testAttempt("a2", "o/r", 7, state.OutcomeSucceeded)
+	a2.DraftID = "d2"
+	d2 := draft("d2")
+	d2.Posting = true
+	f2.attempts = []engine.AttemptView{a2}
+	f2.drafts = []store.Draft{d2}
+	events, err = m2.Refresh(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 0 {
+		t.Fatalf("publishing draft emitted premature events: %#v", events)
+	}
+	a2.Publish = &state.Publication{Status: "skipped"}
+	d2.Posting = false
+	f2.attempts = []engine.AttemptView{a2}
+	f2.drafts = []store.Draft{d2}
+	events, err = m2.Refresh(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 1 {
+		t.Fatalf("skipped auto-post emitted %d events (%#v), want EventDraftReady", len(events), events)
+	}
+	if ev, ok := events[0].(EventDraftReady); !ok || ev.DraftID != "d2" || ev.AttemptID != "a2" {
+		t.Fatalf("got event %#v, want EventDraftReady{DraftID:d2, AttemptID:a2}", events[0])
+	}
+}
+
+func TestGroupsUnwatchedFailedPRDraftOnlyAttemptsAndPublishFailedRetention(t *testing.T) {
+	ctx := context.Background()
+
+	failedManual := testAttempt("m1", "unwatched/repo", 9, state.OutcomeFailed)
+	failedManual.Trigger = policy.TriggerManual
+	unwatched := engine.PRView{
+		Key:     state.NewPRKey("unwatched", "repo", 9),
+		Tracked: false,
+		State:   "",
+		Last:    &failedManual,
+	}
+	runningAttempt := testRunningAttempt("r1", "o/r", 10)
+	runningView := testPRView("o/r", 10)
+	runningView.Running = &runningAttempt
+	runningView.Reason = policy.ReasonRetryBackoff
+	if prRetrying(runningView) {
+		t.Fatal("prRetrying should be false while view.Running != nil")
+	}
+	zeroFin := testAttempt("z1", "o/r", 11, state.OutcomeFailed)
+	zeroFin.FinishedAt = time.Time{}
+	zeroView := testPRView("o/r", 11)
+	zeroView.Last = &zeroFin
+	if relevantError(zeroView, nil) {
+		t.Fatal("relevantError should be false when FinishedAt is zero")
+	}
+
+	draftOnly := draft("draft-only")
+	draftOnly.Owner, draftOnly.Repo, draftOnly.Number = "draftonly", "repo", 5
+	pubFail := testAttempt("pf", "draftonly/repo", 5, state.OutcomeSucceeded)
+	pubFail.DraftID = draftOnly.ID
+	pubFail.Publish = &state.Publication{Status: "failed", Error: "500"}
+	attempts := []engine.AttemptView{
+		failedManual,
+		testAttempt("h1", "draftonly/repo", 5, state.OutcomeSucceeded),
+		testAttempt("h2", "draftonly/repo", 5, state.OutcomeSucceeded),
+		testAttempt("h3", "draftonly/repo", 5, state.OutcomeSucceeded),
+		testAttempt("h4", "draftonly/repo", 5, state.OutcomeSucceeded),
+		pubFail,
+	}
+	f := &fakeClient{
+		status:   api.Status{Language: "en"},
+		prs:      []engine.PRView{unwatched},
+		drafts:   []store.Draft{draftOnly},
+		attempts: attempts,
+	}
+	m := NewModel(f)
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	groups := m.Groups()
+	unwatchedItem, ok := findPRItem(groups, "unwatched/repo", 9)
+	if !ok || unwatchedItem.Badge != BadgeError || m.TrayState() != StateError {
+		t.Fatalf("unwatched failed PR missing or wrong badge: ok=%v item=%+v state=%v", ok, unwatchedItem, m.TrayState())
+	}
+	draftItem, ok := findPRItem(groups, "draftonly/repo", 5)
+	if !ok || len(draftItem.Attempts) == 0 {
+		t.Fatalf("draft-only PR did not attach attempts: ok=%v item=%+v", ok, draftItem)
+	}
+	foundPubFail := false
+	for _, a := range draftItem.Attempts {
+		if a.ID == "pf" {
+			foundPubFail = true
+		}
+	}
+	if !foundPubFail {
+		t.Fatalf("unresolved publishFailed attempt was pruned from draft-only PR: %+v", draftItem.Attempts)
+	}
+}
+
+func TestHeroPRCardRendersFullReasonAndGatesCancelButton(t *testing.T) {
+	d := draft("d-full")
+	d.FullReason = "base changed"
+	view := testPRView("o/r", 7)
+	f := &fakeClient{
+		status: api.Status{Language: "en", APIVersion: api.APIVersion, FormatVersion: state.FormatVersion},
+		prs:    []engine.PRView{view},
+		drafts: []store.Draft{d},
+	}
+	m := NewModel(f)
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	groups := m.Groups()
+	detailView := ui.NewTester(func(c *ui.Context) { m.detail(c, groups, groups) }, 900, 600)
+	if !detailView.HasText(m.Text("fullReview")) || !detailView.HasText("base changed") {
+		t.Fatalf("detail heroPRCard did not render fullReview/FullReason: %v", detailView.Texts())
+	}
+
+	for _, tc := range []struct {
+		name       string
+		view       engine.PRView
+		wantCancel bool
+	}{
+		{"running", func() engine.PRView {
+			v := testPRView("o/r", 7)
+			a := testRunningAttempt("a1", "o/r", 7)
+			v.Running = &a
+			return v
+		}(), true},
+		{"manual request", func() engine.PRView { v := testPRView("o/r", 7); v.Request = &state.Request{Via: "tray"}; return v }(), true},
+		{"watch queued", func() engine.PRView { v := testPRView("o/r", 7); v.Action = policy.ActionRun; return v }(), false},
+		{"retry backoff", func() engine.PRView { v := testPRView("o/r", 7); v.Reason = policy.ReasonRetryBackoff; return v }(), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			item := PRItem{Repo: "o/r", Number: 7, Title: "PR", View: tc.view}
+			tt := ui.NewTester(func(c *ui.Context) { m.heroPRCard(c, item) }, 800, 200)
+			_, got := tt.AccessByRole(ui.RoleButton, m.Text("cancel"))
+			if got != tc.wantCancel {
+				t.Errorf("heroPRCard cancel button = %v, want %v", got, tc.wantCancel)
+			}
+		})
 	}
 }

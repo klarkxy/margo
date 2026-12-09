@@ -6,71 +6,43 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
 	"os/signal"
-	"strconv"
-	"sync"
 	"syscall"
 	"time"
 
 	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/gh"
-	"github.com/klarkxy/margo/internal/gitx"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/sink"
+	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
 
-type jobTracker struct {
-	db       *store.DB
-	id       int64
-	stderr   *os.File
-	once     sync.Once
-	progress func(string)
-}
+var prPollInterval = time.Second
 
-func (t *jobTracker) update(u store.JobUpdate) {
-	if err := t.db.UpdateJob(t.id, u); err != nil {
-		t.once.Do(func() {
-			fmt.Fprintf(t.stderr, "warning: could not update job %d: %v\n", t.id, err)
-		})
-	}
-}
+const maxPRPollErrors = 5
 
-func (t *jobTracker) Stage(stage string) {
-	t.update(store.JobUpdate{Stage: &stage})
-	t.progress(stage)
-}
-
-func (t *jobTracker) Head(sha string) {
-	t.update(store.JobUpdate{HeadSHA: &sha})
-}
-
-func startJobHeartbeat(db *store.DB, id int64) func() {
-	done := make(chan struct{})
-	stopped := make(chan struct{})
-	go func() {
-		defer close(stopped)
-		ticker := time.NewTicker(30 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ticker.C:
-				_ = db.HeartbeatJob(id)
-			case <-done:
-				return
-			}
+func isFatalPollError(err error) bool {
+	var apiErr *api.Error
+	if errors.As(err, &apiErr) {
+		switch apiErr.Status {
+		case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound:
+			return true
 		}
-	}()
-	return func() {
-		close(done)
-		<-stopped
 	}
+	return false
 }
 
 func runPR(args []string) int {
+	return runPRContext(context.Background(), args)
+}
+
+func runPRContext(parent context.Context, args []string) int {
 	fs := flag.NewFlagSet("pr", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	verbose := fs.Bool("v", false, "verbose output")
@@ -78,9 +50,9 @@ func runPR(args []string) int {
 	modelFlag := fs.String("model", "", "model id")
 	effortFlag := fs.String("effort", "", "reasoning effort")
 	planFlag := fs.String("plan", "", "planning mode: survey or groups")
-	timeoutFlag := fs.String("timeout", "", "active review time limit (time waiting for a worker slot does not count)")
+	timeoutFlag := fs.String("timeout", "", "active review time limit")
 	intensityFlag := fs.String("intensity", "", "review intensity: light, medium, or heavy")
-	queue := fs.Bool("queue", false, "queue review in margo serve")
+	queue := fs.Bool("queue", false, "queue review in margo serve and exit")
 	full := fs.Bool("full", false, "force a full review")
 	if err := fs.Parse(interspersedFlagArgs(args, map[string]bool{"model": true, "effort": true, "plan": true, "timeout": true, "intensity": true})); err != nil {
 		return flagExitCode(err)
@@ -89,7 +61,8 @@ func runPR(args []string) int {
 		fmt.Fprintln(os.Stderr, "usage: margo pr <owner/repo#N | PR URL> [--json] [--model ID] [--effort LEVEL] [--plan survey|groups] [--intensity light|medium|heavy] [--timeout DURATION] [--full] [--queue] [-v]")
 		return 2
 	}
-	owner, repo, number, err := gh.ParseRef(fs.Arg(0))
+	ref := fs.Arg(0)
+	owner, repo, number, err := gh.ParseRef(ref)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
@@ -99,98 +72,170 @@ func runPR(args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	logSettings, err := store.ResolveLogs(cfg)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 2
-	}
 	req := runner.PRRequest{Owner: owner, Repo: repo, Number: number, Model: *modelFlag, Effort: *effortFlag, Plan: *planFlag, Timeout: *timeoutFlag, Full: *full, Intensity: *intensityFlag}
 	if err := runner.ValidatePRRequest(cfg, req); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return exitCode(err)
 	}
-	if *queue {
-		client, err := api.Discover()
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "margo serve is not running; start it or run without --queue")
-			return 1
-		}
-		ctx := context.Background()
-		id, err := client.EnqueueJob(ctx, owner+"/"+repo+"#"+strconv.Itoa(number), *modelFlag, *effortFlag, *planFlag, *timeoutFlag, *intensityFlag, *full)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			var apiErr *api.Error
-			if errors.As(err, &apiErr) {
-				switch apiErr.Status {
-				case 400:
-					return 2
-				case 409:
-					return 3
-				}
+	params := state.ReviewParams{Model: *modelFlag, Effort: *effortFlag, Plan: *planFlag, Timeout: *timeoutFlag, Full: *full, Intensity: *intensityFlag}
+
+	ctx, stop := signal.NotifyContext(parent, os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	client, code := mustServiceClient(ctx, os.Stderr)
+	if client == nil {
+		return code
+	}
+	seenAttempts := map[string]bool{}
+	if !*queue {
+		if preView, preErr := client.PR(ctx, state.NewPRKey(owner, repo, number)); preErr == nil {
+			if preView.Last != nil && preView.Last.ID != "" {
+				seenAttempts[preView.Last.ID] = true
 			}
-			return 1
+			if preView.Running != nil && preView.Running.ID != "" {
+				seenAttempts[preView.Running.ID] = true
+			}
 		}
+	}
+	requestedAt := time.Now()
+	key, attemptID, err := client.RequestReview(ctx, ref, params, "cli")
+	if err != nil {
+		if ctx.Err() != nil {
+			cancelCtx, cancelTimeout := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = client.CancelReview(cancelCtx, state.NewPRKey(owner, repo, number).String())
+			cancelTimeout()
+			fmt.Fprintln(os.Stderr, "Canceled review request.")
+			return 3
+		}
+		fmt.Fprintln(os.Stderr, err)
+		return exitCode(err)
+	}
+	if *queue {
 		if *asJSON {
-			if err := writeJSON(map[string]int64{"job_id": id}); err != nil {
+			if err := writeJSON(map[string]string{"pr": key.String(), "attempt_id": attemptID}); err != nil {
 				fmt.Fprintln(os.Stderr, err)
 				return 1
 			}
 		} else {
-			fmt.Printf("Queued job %d\n", id)
+			fmt.Printf("Queued review of %s\n", key.String())
 		}
 		return 0
 	}
-	gitx.SetGitHubUser(cfg.GitHub.User)
-	db, err := store.Open()
+
+	progress := reviewProgress(os.Stderr, *asJSON)
+	lastStage := ""
+	pollErrors := 0
+	for {
+		if ctx.Err() != nil {
+			cancelCtx, cancelTimeout := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = client.CancelReview(cancelCtx, key.String())
+			cancelTimeout()
+			fmt.Fprintln(os.Stderr, "Canceled review request.")
+			return 3
+		}
+		if attemptID == "" {
+			view, err := client.PR(ctx, key)
+			if err != nil {
+				if ctx.Err() != nil {
+					continue
+				}
+				pollErrors++
+				if isFatalPollError(err) || pollErrors >= maxPRPollErrors {
+					fmt.Fprintln(os.Stderr, err)
+					return exitCode(err)
+				}
+			} else {
+				pollErrors = 0
+				matchesRequest := func(attempt *engine.AttemptView) bool {
+					return attempt != nil && !seenAttempts[attempt.ID] && attempt.Trigger == "manual" && !attempt.StartedAt.Before(requestedAt.Add(-time.Second))
+				}
+				if matchesRequest(view.Running) {
+					attemptID = view.Running.ID
+				} else if matchesRequest(view.Last) {
+					attemptID = view.Last.ID
+				}
+				if attemptID == "" && view.Request == nil && view.Running == nil {
+					fmt.Fprintln(os.Stderr, "Review request was cleared before an attempt started (the PR may be closed).")
+					return 3
+				}
+			}
+		} else {
+			attempt, err := client.Attempt(ctx, attemptID)
+			if err != nil {
+				if ctx.Err() != nil {
+					continue
+				}
+				pollErrors++
+				if isFatalPollError(err) || pollErrors >= maxPRPollErrors {
+					fmt.Fprintln(os.Stderr, err)
+					return exitCode(err)
+				}
+			} else {
+				pollErrors = 0
+				if attempt.Stage != "" && attempt.Stage != lastStage {
+					progress(attempt.Stage)
+					lastStage = attempt.Stage
+				}
+				if !attempt.FinishedAt.IsZero() {
+					switch attempt.Outcome {
+					case state.OutcomeSucceeded:
+						if attempt.DraftID == "" {
+							fmt.Fprintln(os.Stderr, "Review finished without a draft.")
+							return 1
+						}
+						return printPRResult(ctx, client, attempt, *asJSON, *verbose)
+					case state.OutcomeSuperseded, state.OutcomeInterrupted, state.OutcomeStopped:
+						seenAttempts[attempt.ID] = true
+						view, viewErr := client.PR(ctx, key)
+						if viewErr == nil && view.Request != nil {
+							fmt.Fprintf(os.Stderr, "Attempt %s ended (%s); waiting for the next attempt.\n", attempt.ID, attempt.Outcome)
+							attemptID = ""
+							lastStage = ""
+							break
+						}
+						fmt.Fprintf(os.Stderr, "Review attempt %s (%s).\n", attempt.Outcome, attemptID)
+						return 3
+					default:
+						message := llm.SanitizeErrorText(attempt.Error)
+						if message != "" {
+							fmt.Fprintln(os.Stderr, message)
+						}
+						if attempt.ErrorClass == "refused" {
+							return 3
+						}
+						if attempt.ErrorClass == "usage" {
+							return 2
+						}
+						return 1
+					}
+				}
+			}
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(prPollInterval):
+		}
+	}
+}
+
+func printPRResult(ctx context.Context, client interface {
+	Draft(context.Context, string) (store.Draft, string, error)
+}, attempt engine.AttemptView, asJSON, verbose bool) int {
+	draft, preview, err := client.Draft(ctx, attempt.DraftID)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return exitCode(err)
 	}
-	defer db.Close()
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	requestJSON, _ := json.Marshal(map[string]any{"model": *modelFlag, "effort": *effortFlag, "plan": *planFlag, "timeout": *timeoutFlag, "full": *full, "intensity": *intensityFlag})
-	jobID, err := db.StartDirectJob(owner+"/"+repo, number, string(requestJSON))
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
-	}
-	fmt.Fprintf(os.Stderr, "Job: %d\n", jobID)
-	stopHeartbeat := startJobHeartbeat(db, jobID)
-	tracker := &jobTracker{db: db, id: jobID, stderr: os.Stderr, progress: reviewProgress(os.Stderr, *asJSON)}
-	defer func() { store.CleanupLogs(time.Now(), logSettings) }()
-	result, err := runner.PreparePRReview(ctx, runner.Deps{Config: cfg, DB: db, Tracker: tracker, Stderr: os.Stderr}, req)
-	stopHeartbeat()
-	update := store.JobUpdate{Model: &result.Model, ModelSource: &result.ModelSource, LogDir: &result.Review.LogDir}
-	if err != nil {
-		if result.Review.LogDir != "" {
-			fmt.Fprintln(os.Stderr, "log artifacts: "+result.Review.LogDir)
-		}
-		status := store.JobStatusError
-		if errors.Is(err, context.Canceled) {
-			status = store.JobStatusCanceled
-		}
-		if finishErr := db.ResolveDirectJob(jobID, store.JobOutcome{Status: status, Error: llm.SanitizeErrorText(err.Error()), Update: update}); finishErr != nil {
-			fmt.Fprintf(os.Stderr, "warning: could not finish job %d: %v\n", jobID, finishErr)
-		}
-		fmt.Fprintln(os.Stderr, llm.SanitizeErrorText(err.Error()))
-		return exitCode(err)
-	}
-	if err := db.ResolveDirectJob(jobID, store.JobOutcome{Status: store.JobStatusDone, Update: update, Draft: &result.Draft}); err != nil {
-		fmt.Fprintf(os.Stderr, "could not finish job %d: %v\n", jobID, err)
-		return 1
-	}
-	meta := sink.Metadata{Model: result.Model, Effort: result.Effort, Usage: result.Review.Usage, Excluded: result.Review.Excluded, IncompleteDirections: result.Review.IncompleteDirections, LogDir: result.Review.LogDir}
-	if *asJSON {
+	meta := sink.Metadata{Model: attempt.Model, Usage: llmUsage(attempt.Usage), Excluded: sinkExcluded(draft.Excluded), IncompleteDirections: draft.IncompleteDirections, LogDir: attempt.LogDir}
+	if asJSON {
 		payload := struct {
 			DraftID    string            `json:"draft_id"`
-			JobID      int64             `json:"job_id"`
+			AttemptID  string            `json:"attempt_id"`
 			Findings   []finding.Finding `json:"findings"`
 			Metadata   sink.Metadata     `json:"metadata"`
 			Since      string            `json:"since,omitempty"`
 			FullReason string            `json:"full_reason,omitempty"`
 			Rechecks   []finding.Recheck `json:"rechecks,omitempty"`
-		}{DraftID: result.Draft.ID, JobID: jobID, Findings: result.Review.Findings, Metadata: meta, Since: result.Draft.Since, FullReason: result.Draft.FullReason, Rechecks: result.Review.Rechecks}
+		}{DraftID: draft.ID, AttemptID: attempt.ID, Findings: draft.Findings, Metadata: meta, Since: draft.Since, FullReason: draft.FullReason, Rechecks: draft.Rechecks}
 		data, err := json.MarshalIndent(payload, "", "  ")
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -199,23 +244,36 @@ func runPR(args []string) int {
 		fmt.Println(string(data))
 		return 0
 	}
-	fmt.Printf("Draft saved: %s\n\n", result.Draft.ID)
-	preview, err := runner.PreviewDraft(db, result.Draft, nil)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return exitCode(err)
-	}
+	fmt.Printf("Draft saved: %s\n\n", draft.ID)
 	fmt.Print(preview)
-	if len(result.Review.Rechecks) > 0 {
+	if len(draft.Rechecks) > 0 {
 		fmt.Println("\nRechecks:")
-		for _, recheck := range result.Review.Rechecks {
+		for _, recheck := range draft.Rechecks {
 			fmt.Printf("- %s %s: %s %s\n", recheck.Status, recheck.ID, recheck.Title, recheck.Note)
 		}
 	}
-	fmt.Printf("\nPost with: margo post %s\n", result.Draft.ID)
-	printExcluded(result.Review.Excluded)
-	printIncompleteDirections(result.Review.IncompleteDirections)
-	printFailures(result.Review)
-	printReviewSummary(os.Stdout, result.Review, *verbose)
+	fmt.Printf("\nPost with: margo post %s\n", draft.ID)
+	printExcluded(sinkExcluded(draft.Excluded))
+	printIncompleteDirections(draft.IncompleteDirections)
+	if verbose {
+		usage := llmUsage(attempt.Usage)
+		fmt.Printf("model=%s duration=%s usage: total=%d tokens (uncached_input=%d cache_read=%d cache_write=%d output=%d reasoning=%d)\n",
+			attempt.Model, attempt.FinishedAt.Sub(attempt.StartedAt).Round(time.Millisecond), usage.Total(), usage.UncachedInput, usage.CacheRead, usage.CacheWrite, usage.Output, usage.Reasoning)
+	}
 	return 0
+}
+
+func llmUsage(u *state.Usage) llm.Usage {
+	if u == nil {
+		return llm.Usage{}
+	}
+	return llm.Usage{UncachedInput: u.UncachedInput, CacheRead: u.CacheRead, CacheWrite: u.CacheWrite, Output: u.Output, Reasoning: u.Reasoning}
+}
+
+func sinkExcluded(excluded []store.DraftExcluded) []sink.ExcludedFile {
+	out := make([]sink.ExcludedFile, 0, len(excluded))
+	for _, e := range excluded {
+		out = append(out, sink.ExcludedFile{Path: e.Path, Reason: e.Reason})
+	}
+	return out
 }
