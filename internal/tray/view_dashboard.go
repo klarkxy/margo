@@ -315,6 +315,7 @@ func (m *Model) cfgField(c *ui.Context, key, label string, value *string, placeh
 	field := dohnaField(c, label, value, placeholder).OnSubmit(func() {
 		if entry := m.cfgActiveFields[key]; entry != nil {
 			entry.start = *value
+			entry.dirtyBefore = true
 		}
 		commit()
 	})
@@ -323,7 +324,7 @@ func (m *Model) cfgField(c *ui.Context, key, label string, value *string, placeh
 	entry := m.cfgActiveFields[key]
 	if focused {
 		if entry == nil {
-			entry = &cfgFieldEdit{key: key, start: *value}
+			entry = &cfgFieldEdit{key: key, start: *value, dirtyBefore: m.cfgDirty}
 			m.cfgActiveFields[key] = entry
 		}
 		entry.value = value
@@ -335,9 +336,7 @@ func (m *Model) cfgField(c *ui.Context, key, label string, value *string, placeh
 	}
 	if !focused && entry != nil {
 		delete(m.cfgActiveFields, key)
-		if !m.cfgDiscardPressed && !m.confirmReload && m.confirmAutoPost == nil && *value != entry.start {
-			commit()
-		}
+		m.finishCfgFieldEdit(entry, *value)
 	}
 	return field
 }

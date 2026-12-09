@@ -308,3 +308,27 @@ func TestCustomModelIsVisibleAndOpensEditor(t *testing.T) {
 		t.Fatal("clicking custom model pill did not open custom model input")
 	}
 }
+
+func TestCfgFieldRevertingToStartClearsDirtyOnBlur(t *testing.T) {
+	m := NewModel(&fakeClient{})
+	value := "alice"
+	commits := 0
+	view := ui.NewTester(func(c *ui.Context) {
+		ui.Column(c).Padding(20).Gap(10).Children(func() {
+			m.cfgField(c, "test.revert", "Field", &value, "placeholder", func() { commits++ })
+			dohnaButton(c, "outside", variantSecondary)
+		})
+	}, 500, 200)
+	clickTestField(t, view)
+	view.Type("x")
+	if !m.cfgDirty {
+		t.Fatal("editing field did not mark config dirty")
+	}
+	view.Key(0, ui.KeyBackspace)
+	if err := view.Click("outside"); err != nil {
+		t.Fatalf("blur field: %v", err)
+	}
+	if commits != 0 || m.cfgDirty {
+		t.Fatalf("reverting to original value left commits=%d dirty=%v, want 0/false", commits, m.cfgDirty)
+	}
+}

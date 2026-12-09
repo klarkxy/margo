@@ -146,6 +146,21 @@ func TestTooltipUsesSingleAttentionCount(t *testing.T) {
 	if !strings.Contains(m.Tooltip(), want) {
 		t.Fatalf("tooltip %q missing %q", m.Tooltip(), want)
 	}
+
+	accessOnly := NewModel(&fakeClient{status: api.Status{Language: "en", RepoAccess: []gh.RepoAccess{access}}})
+	if _, err := accessOnly.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := accessOnly.TrayState(); got != StatePending {
+		t.Fatalf("actionable repo access TrayState = %v, want StatePending", got)
+	}
+	quietOnly := NewModel(&fakeClient{status: api.Status{Language: "en", RepoAccess: []gh.RepoAccess{{Repo: "ok/r", ReadPulls: gh.AccessAvailable, WriteReview: gh.AccessUndetermined}}}})
+	if _, err := quietOnly.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := quietOnly.TrayState(); got != StateIdle {
+		t.Fatalf("non-actionable repo access TrayState = %v, want StateIdle", got)
+	}
 }
 
 func TestSidebarInboxRendersGroupsLinesAndEmptyState(t *testing.T) {

@@ -321,11 +321,12 @@ type pendingConfig struct {
 }
 
 type cfgFieldEdit struct {
-	key    string
-	start  string
-	value  *string
-	commit func()
-	seen   bool
+	key         string
+	start       string
+	value       *string
+	commit      func()
+	dirtyBefore bool
+	seen        bool
 }
 
 type autoPostConfirmation struct {
@@ -920,6 +921,11 @@ func (m *Model) TrayState() State {
 	publishing := m.publishingDraftIDs(prs, drafts)
 	for _, draft := range drafts {
 		if actionableDraft(draft, publishing) {
+			return StatePending
+		}
+	}
+	for _, access := range status.RepoAccess {
+		if repoAccessActionable(access) {
 			return StatePending
 		}
 	}
@@ -2356,14 +2362,24 @@ func (m *Model) beginCfgFieldsFrame() {
 	}
 }
 
+func (m *Model) finishCfgFieldEdit(entry *cfgFieldEdit, value string) {
+	if !m.cfgDiscardPressed && !m.confirmReload && m.confirmAutoPost == nil && value != entry.start {
+		entry.commit()
+		return
+	}
+	if value == entry.start && !entry.dirtyBefore && !m.hasIncompleteWatchedRepo() && !m.cfgRecovery {
+		m.cfgDirty = false
+	}
+}
+
 func (m *Model) flushUnmountedCfgFields() {
 	for key, entry := range m.cfgActiveFields {
 		if entry.seen {
 			continue
 		}
 		delete(m.cfgActiveFields, key)
-		if !m.cfgDiscardPressed && !m.confirmReload && m.confirmAutoPost == nil && entry.value != nil && *entry.value != entry.start {
-			entry.commit()
+		if entry.value != nil {
+			m.finishCfgFieldEdit(entry, *entry.value)
 		}
 	}
 }
