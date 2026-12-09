@@ -33,10 +33,47 @@ func TestPRKeyParseFormatLowercase(t *testing.T) {
 	if parsed != key {
 		t.Errorf("ParsePRKey = %#v, want %#v", parsed, key)
 	}
-	for _, bad := range []string{"", "o", "o/r", "o/r#", "o/r#x", "o/r#0", "o/r#-1", "/r#1", "o/#1", "o/r/x#1", "o/r#1x"} {
+	for _, bad := range []string{
+		"", "o", "o/r", "o/r#", "o/r#x", "o/r#0", "o/r#-1", "/r#1", "o/#1", "o/r/x#1", "o/r#1x",
+		"o~1/r#1", "o/r~1#1", "../r#1", "o/..#1", "./r#1", "o/.#1", "o/a..b#1",
+		`o\x/r#1`, `o/r\x#1`, "o x/r#1", "o/r\tx#1", "o/r:1#1", "o/r*#1", "o/r?#1", "o/r<1#1", "o/r>1#1", "o/r|1#1", `o/r"1#1`, "o/r\x00#1",
+	} {
 		if _, err := ParsePRKey(bad); err == nil {
 			t.Errorf("ParsePRKey(%q) did not fail", bad)
 		}
+	}
+	// Leading dot repos like .github are valid GitHub repositories.
+	if got, err := ParsePRKey("Org/.github#4"); err != nil || got != NewPRKey("org", ".github", 4) {
+		t.Errorf("ParsePRKey(.github) = %#v, %v", got, err)
+	}
+}
+
+func TestValidatePRKeyAndWriteFileAtomicValidation(t *testing.T) {
+	s := openTestStore(t)
+	for _, bad := range []PRKey{
+		{Owner: "", Repo: "r", Number: 1},
+		{Owner: "o", Repo: "", Number: 1},
+		{Owner: "O", Repo: "r", Number: 1},
+		{Owner: "o", Repo: "R", Number: 1},
+		{Owner: "o", Repo: "r", Number: 0},
+		{Owner: "o", Repo: "r", Number: -2},
+		{Owner: "..", Repo: "r", Number: 1},
+		{Owner: "o", Repo: "a~b", Number: 1},
+	} {
+		if err := ValidatePRKey(bad); err == nil {
+			t.Errorf("ValidatePRKey(%#v) did not fail", bad)
+		}
+		if _, _, err := s.LoadPR(bad); err == nil {
+			t.Errorf("LoadPR(%#v) did not fail", bad)
+		}
+	}
+	for _, badName := range []string{"", ".", "..", "a/b.json", `a\b.json`, "../escape.json", "foo..bar.json", "bad:name.json", "bad\x00.json"} {
+		if err := s.WriteFileAtomic(badName, []byte("x")); err == nil {
+			t.Errorf("WriteFileAtomic(%q) did not fail", badName)
+		}
+	}
+	if err := s.WriteFileAtomic("provenance.json", []byte("{}\n")); err != nil {
+		t.Fatalf("WriteFileAtomic valid name failed: %v", err)
 	}
 }
 
@@ -347,6 +384,25 @@ func TestLoadPRsCorruptFile(t *testing.T) {
 	if _, _, err := s.LoadPR(NewPRKey("o", "r", 1)); err == nil {
 		t.Error("LoadPR did not fail on a misnamed file")
 	}
+	// Non-positive number and non-lowercase repo in PR file must be rejected.
+	if err := os.Remove(filepath.Join(prs, "o~r~1.json")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(prs, "o~r~0.json"), []byte(`{"repo":"o/r","number":0,"drafts":[],"findings":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.LoadPRs(); err == nil {
+		t.Error("LoadPRs did not fail on number=0")
+	}
+	if err := os.Remove(filepath.Join(prs, "o~r~0.json")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(prs, "o~r~1.json"), []byte(`{"repo":"O/r","number":1,"drafts":[],"findings":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.LoadPRs(); err == nil {
+		t.Error("LoadPRs did not fail on non-lowercase repo")
+	}
 }
 
 func TestNoTempFilesAfterSaves(t *testing.T) {
@@ -549,6 +605,61 @@ func TestAppendAttemptValidation(t *testing.T) {
 	}
 	if err := s.AppendAttempt(AttemptEvent{Ev: EvStarted, At: at}); err == nil {
 		t.Error("empty id accepted")
+	}
+	if err := s.AppendAttempt(AttemptEvent{Ev: EvStarted, ID: "x"}); err == nil {
+		t.Error("zero At accepted")
+	}
+}
+
+func TestScanAttemptsSkipsBlankLines(t *testing.T) {
+	s := openTestStore(t)
+	at := time.Date(2024, 1, 15, 10, 0, 0, 0, time.UTC)
+	if err := s.AppendAttempt(attemptEvent("a", at)); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(s.Dir(), "attempts", "2024-01.jsonl")
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.WriteString("\n   \r\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AppendAttempt(attemptEvent("b", at)); err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	report, err := s.ScanAttempts(func(ev AttemptEvent) error {
+		ids = append(ids, ev.ID)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(ids, ",") != "a,b" || len(report.Skipped) != 0 {
+		t.Fatalf("ids=%v skipped=%v", ids, report.Skipped)
+	}
+}
+
+func TestRenameFile(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src.txt")
+	dst := filepath.Join(dir, "dst.txt")
+	if err := os.WriteFile(src, []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := RenameFile(src, dst); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(src); !os.IsNotExist(err) {
+		t.Fatalf("src still exists: %v", err)
+	}
+	data, err := os.ReadFile(dst)
+	if err != nil || string(data) != "hello" {
+		t.Fatalf("dst = %q, %v", data, err)
 	}
 }
 

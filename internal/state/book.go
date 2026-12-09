@@ -52,7 +52,9 @@ func OpenBook(s *Store, now func() time.Time) (*Book, error) {
 	}
 	for i := range docs {
 		doc := docs[i]
-		for _, d := range doc.Drafts {
+		for j := range doc.Drafts {
+			normalizeBookDraftStatus(&doc.Drafts[j])
+			d := doc.Drafts[j]
 			if prev, dup := b.ids[d.ID]; dup {
 				return nil, fmt.Errorf("draft %s appears in both %s and %s", d.ID, prev, doc.Key)
 			}
@@ -156,8 +158,8 @@ func (t *bookTx) commit() error {
 		}
 	}
 	sort.Slice(keys, func(i, j int) bool {
-		if keys[i].Repo != keys[j].Repo {
-			return keys[i].Repo < keys[j].Repo
+		if keys[i].FullName() != keys[j].FullName() {
+			return keys[i].FullName() < keys[j].FullName()
 		}
 		return keys[i].Number < keys[j].Number
 	})
@@ -290,7 +292,7 @@ func (b *Book) HasDraftForHead(owner, repo string, number int, head string) bool
 		return false
 	}
 	for _, d := range doc.Drafts {
-		if d.HeadSHA == head && (d.Status == store.DraftOpen || d.Status == store.DraftPosted) {
+		if strings.EqualFold(d.HeadSHA, head) && (d.Status == store.DraftOpen || d.Status == store.DraftPosted) {
 			return true
 		}
 	}
@@ -323,6 +325,9 @@ func (b *Book) saveDraft(d *store.Draft) error {
 		}
 	}
 	key := NewPRKey(d.Owner, d.Repo, d.Number)
+	if err := ValidatePRKey(key); err != nil {
+		return err
+	}
 	var existingKey PRKey
 	var existingDoc *PRDoc
 	existingIdx := -1
@@ -545,7 +550,6 @@ func (b *Book) MarkDraftPosted(id string, record store.PostRecord) error {
 		return err
 	}
 	delete(b.claims, id)
-	b.version++
 	return nil
 }
 
@@ -574,10 +578,7 @@ func (b *Book) DiscardDraft(id string) error {
 			if err := tx.commit(); err != nil {
 				return err
 			}
-			if _, ok := b.claims[id]; ok {
-				delete(b.claims, id)
-				b.version++
-			}
+			delete(b.claims, id)
 			return nil
 		}
 	}
@@ -894,12 +895,24 @@ func (b *Book) SavePublishEffects(id, token, publishID string, labelsSynced bool
 // UpsertPRFindings inserts or replaces finding records with the current time
 // and no review association.
 func (b *Book) UpsertPRFindings(entries []store.PRFinding) error {
+	keys := make([]PRKey, len(entries))
+	for i, entry := range entries {
+		owner, name, ok := strings.Cut(strings.ToLower(entry.Repo), "/")
+		if !ok || strings.Contains(name, "/") {
+			return fmt.Errorf("invalid finding repo %q", entry.Repo)
+		}
+		key := NewPRKey(owner, name, entry.Number)
+		if err := ValidatePRKey(key); err != nil {
+			return err
+		}
+		keys[i] = key
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	updatedAtMs := b.now().UnixMilli()
 	tx := b.tx()
-	for _, entry := range entries {
-		key := findingKey(entry.Repo, entry.Number)
+	for i, entry := range entries {
+		key := keys[i]
 		doc := tx.doc(key)
 		upsertFindingEntry(doc, entry, updatedAtMs, 0)
 		tx.dirty[key] = true
@@ -967,16 +980,30 @@ func (b *Book) ListDraftSummaries(limit int, beforeCreatedAt int64, beforeID str
 		if limit > 0 && len(out) >= limit {
 			break
 		}
-		out = append(out, store.SummarizeDraft(cloneDraft(it.draft), it.posting))
+		sum := store.SummarizeDraft(it.draft, it.posting)
+		if sum.RetryDrops != nil {
+			drops := make([]string, len(sum.RetryDrops))
+			copy(drops, sum.RetryDrops)
+			sum.RetryDrops = drops
+		}
+		out = append(out, sum)
 	}
 	return out, nil
 }
 
-// DraftsVersion is a counter bumped on every draft mutation and claim change.
+// DraftsVersion combines the mutation counter with the number of active
+// non-expired posting claims so callers observe lease expiry.
 func (b *Book) DraftsVersion() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return fmt.Sprintf("%d", b.version)
+	nowMs := b.now().UnixMilli()
+	activeCount := 0
+	for id := range b.claims {
+		if b.claimActive(id, nowMs) {
+			activeCount++
+		}
+	}
+	return fmt.Sprintf("%d-%d", b.version, activeCount)
 }
 
 // Request returns the pending manual request of one PR, or nil.
@@ -994,6 +1021,9 @@ func (b *Book) Request(k PRKey) *Request {
 // SetRequest sets the pending manual request of one PR, creating the doc when
 // missing.
 func (b *Book) SetRequest(k PRKey, r Request) error {
+	if err := ValidatePRKey(k); err != nil {
+		return err
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	t := b.tx()

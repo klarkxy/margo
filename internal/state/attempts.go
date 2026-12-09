@@ -2,6 +2,7 @@ package state
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"os"
@@ -25,6 +26,9 @@ func (s *Store) AppendAttempt(ev AttemptEvent) error {
 	if ev.ID == "" {
 		return errors.New("attempt event has no id")
 	}
+	if ev.At.IsZero() {
+		return errors.New("attempt event has zero timestamp")
+	}
 	data, err := json.Marshal(ev)
 	if err != nil {
 		return err
@@ -37,30 +41,53 @@ func (s *Store) AppendAttempt(ev AttemptEvent) error {
 		return err
 	}
 	path := filepath.Join(dir, attemptFileName(ev.At))
+	_, statErr := os.Stat(path)
+	created := errors.Is(statErr, os.ErrNotExist)
+	if statErr != nil && !created {
+		return statErr
+	}
 	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_APPEND, 0o600)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = file.Close() }()
+	closed := false
+	defer func() {
+		if !closed {
+			_ = file.Close()
+		}
+	}()
 	info, err := file.Stat()
 	if err != nil {
 		return err
 	}
+	payload := data
 	if info.Size() > 0 {
 		var last [1]byte
 		if _, err := file.ReadAt(last[:], info.Size()-1); err != nil {
 			return err
 		}
 		if last[0] != '\n' {
-			if _, err := file.Write([]byte{'\n'}); err != nil {
-				return err
-			}
+			payload = make([]byte, 1+len(data))
+			payload[0] = '\n'
+			copy(payload[1:], data)
 		}
 	}
-	if _, err := file.Write(data); err != nil {
+	if _, err := file.Write(payload); err != nil {
 		return err
 	}
-	return file.Sync()
+	if err := file.Sync(); err != nil {
+		return err
+	}
+	closed = true
+	if err := file.Close(); err != nil {
+		return err
+	}
+	if created {
+		if err := syncDir(dir); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ScanAttempts reads every attempt event in file and line order. Lines that
@@ -84,7 +111,7 @@ func (s *Store) ScanAttempts(fn func(AttemptEvent) error) (ScanReport, error) {
 	names := []string{}
 	for _, entry := range entries {
 		name := entry.Name()
-		if entry.IsDir() || !strings.HasSuffix(name, ".jsonl") || strings.HasSuffix(name, ".tmp") {
+		if entry.IsDir() || !strings.HasSuffix(name, ".jsonl") {
 			continue
 		}
 		names = append(names, name)
@@ -112,8 +139,12 @@ func (s *Store) scanAttemptFile(dir, name string, fn func(AttemptEvent) error, r
 	line := 0
 	for scanner.Scan() {
 		line++
+		raw := bytes.TrimSpace(scanner.Bytes())
+		if len(raw) == 0 {
+			continue
+		}
 		var ev AttemptEvent
-		if err := json.Unmarshal(scanner.Bytes(), &ev); err != nil {
+		if err := json.Unmarshal(raw, &ev); err != nil {
 			report.Skipped = append(report.Skipped, SkippedLine{File: name, Line: line, Reason: err.Error()})
 			continue
 		}

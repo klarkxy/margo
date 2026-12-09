@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -37,6 +38,40 @@ func NewPRKey(owner, repo string, number int) PRKey {
 	return PRKey{Owner: strings.ToLower(owner), Repo: strings.ToLower(repo), Number: number}
 }
 
+// ValidatePRKey checks that k has non-empty lowercase Owner and Repo, a
+// positive Number, and no path-separator, delimiter, control, whitespace, or
+// Windows-illegal characters.
+func ValidatePRKey(k PRKey) error {
+	if err := validatePRSegment("owner", k.Owner); err != nil {
+		return err
+	}
+	if err := validatePRSegment("repo", k.Repo); err != nil {
+		return err
+	}
+	if k.Number <= 0 {
+		return fmt.Errorf("invalid PR key %s: number must be positive", k)
+	}
+	return nil
+}
+
+func validatePRSegment(field, s string) error {
+	if s == "" {
+		return fmt.Errorf("invalid PR key: %s is empty", field)
+	}
+	if s != strings.ToLower(s) {
+		return fmt.Errorf("invalid PR key: %s %q is not lowercase", field, s)
+	}
+	if s == "." || s == ".." || strings.Contains(s, "..") {
+		return fmt.Errorf("invalid PR key: %s %q contains invalid path segment", field, s)
+	}
+	for _, r := range s {
+		if unicode.IsControl(r) || unicode.IsSpace(r) || strings.ContainsRune(`~/\<>:"|?*`, r) {
+			return fmt.Errorf("invalid PR key: %s %q contains invalid character %q", field, s, r)
+		}
+	}
+	return nil
+}
+
 func ParsePRKey(s string) (PRKey, error) {
 	owner, rest, ok := strings.Cut(s, "/")
 	if !ok || owner == "" {
@@ -50,7 +85,11 @@ func ParsePRKey(s string) (PRKey, error) {
 	if err != nil || number <= 0 {
 		return PRKey{}, fmt.Errorf("invalid PR key %q: bad number", s)
 	}
-	return NewPRKey(owner, repo, number), nil
+	key := NewPRKey(owner, repo, number)
+	if err := ValidatePRKey(key); err != nil {
+		return PRKey{}, fmt.Errorf("invalid PR key %q: %w", s, err)
+	}
+	return key, nil
 }
 
 func (k PRKey) String() string {
@@ -308,18 +347,36 @@ func (s *Store) Dir() string {
 	return s.dir
 }
 
+func validateStoreFileName(name string) error {
+	if name == "" || name == "." || name == ".." ||
+		strings.ContainsAny(name, `/\`) ||
+		strings.Contains(name, "..") ||
+		filepath.Base(name) != name {
+		return fmt.Errorf("invalid state file name %q", name)
+	}
+	for _, r := range name {
+		if unicode.IsControl(r) || strings.ContainsRune(`<>:"|?*`, r) {
+			return fmt.Errorf("invalid state file name %q", name)
+		}
+	}
+	return nil
+}
+
 // WriteFileAtomic writes data as the named file inside the state directory
 // atomically. It exists for one-off provenance files such as
 // legacy-import.json.
 func (s *Store) WriteFileAtomic(name string, data []byte) error {
+	if err := validateStoreFileName(name); err != nil {
+		return err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return writeFileAtomic(s.dir, name, data)
 }
 
 func validatePRDoc(doc PRDoc) error {
-	if doc.Key.Owner != strings.ToLower(doc.Key.Owner) || doc.Key.Repo != strings.ToLower(doc.Key.Repo) {
-		return fmt.Errorf("PR key %s is not lowercase", doc.Key)
+	if err := ValidatePRKey(doc.Key); err != nil {
+		return err
 	}
 	if doc.Repo != doc.Key.FullName() {
 		return fmt.Errorf("PR doc repo %q does not match key %s", doc.Repo, doc.Key)
@@ -339,7 +396,16 @@ func decodePRDoc(data []byte, name string) (PRDoc, error) {
 	if !ok || owner == "" || repo == "" || strings.Contains(repo, "/") {
 		return PRDoc{}, fmt.Errorf("parse %s: invalid repo %q", name, doc.Repo)
 	}
+	if doc.Number <= 0 {
+		return PRDoc{}, fmt.Errorf("parse %s: invalid number %d", name, doc.Number)
+	}
 	doc.Key = NewPRKey(owner, repo, doc.Number)
+	if err := ValidatePRKey(doc.Key); err != nil {
+		return PRDoc{}, fmt.Errorf("parse %s: %w", name, err)
+	}
+	if doc.Repo != doc.Key.FullName() {
+		return PRDoc{}, fmt.Errorf("parse %s: repo %q does not match key %s", name, doc.Repo, doc.Key)
+	}
 	if fileName := doc.Key.fileName(); fileName != name {
 		return PRDoc{}, fmt.Errorf("parse %s: content key %s belongs in %s", name, doc.Key, fileName)
 	}
@@ -376,6 +442,9 @@ func (s *Store) SavePR(doc PRDoc) error {
 // LoadPR reads one PR document; the second return value is false when no
 // document exists for the key.
 func (s *Store) LoadPR(k PRKey) (PRDoc, bool, error) {
+	if err := ValidatePRKey(k); err != nil {
+		return PRDoc{}, false, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	name := k.fileName()
@@ -415,7 +484,7 @@ func (s *Store) LoadPRs() ([]PRDoc, LoadReport, error) {
 	var docs []PRDoc
 	for _, entry := range entries {
 		name := entry.Name()
-		if entry.IsDir() || !strings.HasSuffix(name, ".json") || strings.HasSuffix(name, ".tmp") {
+		if entry.IsDir() || !strings.HasSuffix(name, ".json") {
 			continue
 		}
 		data, err := os.ReadFile(filepath.Join(dir, name))
@@ -476,9 +545,12 @@ func (s *Store) LoadWatchCache() (WatchCache, error) {
 }
 
 // loadWatchCacheLocked reads watch-cache.json; the caller holds s.mu.
+// Because watch-cache.json is a discardable cache, corrupt JSON is removed
+// and treated as an empty cache so callers recover cleanly.
 func (s *Store) loadWatchCacheLocked() (WatchCache, error) {
 	var cache WatchCache
-	data, err := os.ReadFile(filepath.Join(s.dir, "watch-cache.json"))
+	path := filepath.Join(s.dir, "watch-cache.json")
+	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return cache, nil
 	}
@@ -486,7 +558,8 @@ func (s *Store) loadWatchCacheLocked() (WatchCache, error) {
 		return cache, err
 	}
 	if err := json.Unmarshal(data, &cache); err != nil {
-		return cache, fmt.Errorf("parse watch-cache.json: %w", err)
+		_ = os.Remove(path)
+		return WatchCache{}, nil
 	}
 	return cache, nil
 }

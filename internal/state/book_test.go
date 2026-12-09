@@ -442,23 +442,54 @@ func TestBookFailedSaveLeavesMemoryUnchanged(t *testing.T) {
 	if err := book.SaveDraft(&d); err != nil {
 		t.Fatal(err)
 	}
-	// make the prs directory read-only so the atomic write fails
+	v0 := book.DraftsVersion()
 	prs := filepath.Join(dir, "prs")
-	if err := os.Chmod(prs, 0o500); err != nil {
+
+	// Obstruct a new PR file path with a directory so SavePR fails on every OS.
+	if err := os.Mkdir(filepath.Join(prs, "o~r~8.json"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	defer os.Chmod(prs, 0o700)
 	other := bookTestDraft()
 	other.Number = 8
 	if err := book.SaveDraft(&other); err == nil {
-		t.Skip("write succeeded despite read-only directory")
+		t.Fatal("expected SaveDraft for obstructed PR #8 to fail")
 	}
-	if _, err := book.LoadDraft(other.ID); !errors.Is(err, store.ErrDraftNotFound) {
-		t.Fatalf("memory mutated after failed save: %v", err)
+	if other.ID != "" {
+		t.Fatalf("failed save populated caller ID: %q", other.ID)
+	}
+	if _, err := book.LoadDraft("r-8-aaaaaaa-1"); !errors.Is(err, store.ErrDraftNotFound) {
+		t.Fatalf("memory mutated after failed PR #8 save: %v", err)
+	}
+	if got := book.DraftsVersion(); got != v0 {
+		t.Fatalf("version bumped after failed PR #8 save: %s -> %s", v0, got)
+	}
+
+	// Obstruct the same PR file path so a second open draft fails to persist
+	// and does not stale the original draft in memory.
+	pr7Path := filepath.Join(prs, "o~r~7.json")
+	if err := os.Remove(pr7Path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(pr7Path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	second := bookTestDraft()
+	second.HeadSHA = strings.Repeat("b", 40)
+	if err := book.SaveDraft(&second); err == nil {
+		t.Fatal("expected SaveDraft for obstructed PR #7 to fail")
+	}
+	if second.ID != "" {
+		t.Fatalf("failed same-PR save populated caller ID: %q", second.ID)
+	}
+	if _, err := book.LoadDraft("r-7-bbbbbbb-1"); !errors.Is(err, store.ErrDraftNotFound) {
+		t.Fatalf("memory mutated after failed PR #7 save: %v", err)
+	}
+	if got := book.DraftsVersion(); got != v0 {
+		t.Fatalf("version bumped after failed PR #7 save: %s -> %s", v0, got)
 	}
 	loaded, err := book.LoadDraft(d.ID)
 	if err != nil || loaded.Status != store.DraftOpen {
-		t.Fatalf("original draft: %q %v", loaded.Status, err)
+		t.Fatalf("original draft mutated after failed save: %q %v", loaded.Status, err)
 	}
 }
 
@@ -744,5 +775,128 @@ func TestBookFinishPublishRejectsForeignEntries(t *testing.T) {
 	same := store.PRFinding{Repo: "O/R", Number: 7, Finding: finding.Finding{ID: "f1"}, Status: store.PRFindingOpen}
 	if err := book.FinishPublish(d.ID, token, record, []store.PRFinding{same}, false); err != nil {
 		t.Fatalf("case-insensitive same-PR entry rejected: %v", err)
+	}
+}
+
+func TestBookDraftsVersionReflectsLeaseExpiry(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
+	clock := &now
+	book, err := OpenBook(st, func() time.Time { return *clock })
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := bookTestDraft()
+	if err := book.SaveDraft(&d); err != nil {
+		t.Fatal(err)
+	}
+	beforeClaim := book.DraftsVersion()
+	if !strings.HasSuffix(beforeClaim, "-0") {
+		t.Fatalf("before claim version = %q, want -0 suffix", beforeClaim)
+	}
+	if _, _, err := book.ClaimDraft(d.ID); err != nil {
+		t.Fatal(err)
+	}
+	whileActive := book.DraftsVersion()
+	if !strings.HasSuffix(whileActive, "-1") {
+		t.Fatalf("active claim version = %q, want -1 suffix", whileActive)
+	}
+	*clock = now.Add(bookPostingLease + time.Millisecond)
+	afterExpiry := book.DraftsVersion()
+	if afterExpiry == whileActive || !strings.HasSuffix(afterExpiry, "-0") {
+		t.Fatalf("expired claim version = %q (was %q), want -0 suffix", afterExpiry, whileActive)
+	}
+}
+
+func TestBookHasDraftForHeadCaseInsensitive(t *testing.T) {
+	book := openTestBook(t)
+	d := bookTestDraft()
+	d.HeadSHA = "abcdef0123456789abcdef0123456789abcdef01"
+	if err := book.SaveDraft(&d); err != nil {
+		t.Fatal(err)
+	}
+	if !book.HasDraftForHead("O", "R", 7, strings.ToUpper(d.HeadSHA)) {
+		t.Fatal("HasDraftForHead did not match uppercase SHA")
+	}
+}
+
+func TestBookOpenBookNormalizesEmptyDraftStatus(t *testing.T) {
+	st := openTestStore(t)
+	key := NewPRKey("o", "r", 1)
+	doc := PRDoc{
+		Key: key, Repo: key.FullName(), Number: 1,
+		Drafts: []store.Draft{
+			{ID: "r-1-aaaaaaa-1", Owner: "o", Repo: "r", Number: 1, HeadSHA: "aaaaaaa"},
+			{ID: "r-1-bbbbbbb-1", Owner: "o", Repo: "r", Number: 1, HeadSHA: "bbbbbbb", Posted: &store.PostRecord{ReviewID: 9}},
+		},
+		Findings: []FindingEntry{},
+	}
+	if err := st.SavePR(doc); err != nil {
+		t.Fatal(err)
+	}
+	book, err := OpenBook(st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d1, err := book.LoadDraft("r-1-aaaaaaa-1")
+	if err != nil || d1.Status != store.DraftOpen {
+		t.Fatalf("empty status draft = %q, %v", d1.Status, err)
+	}
+	d2, err := book.LoadDraft("r-1-bbbbbbb-1")
+	if err != nil || d2.Status != store.DraftPosted {
+		t.Fatalf("empty status posted draft = %q, %v", d2.Status, err)
+	}
+	if !book.HasOpenDraft(key) {
+		t.Fatal("normalized open draft not seen by HasOpenDraft")
+	}
+}
+
+func TestBookRejectsInvalidPRKeys(t *testing.T) {
+	book := openTestBook(t)
+	badDraft := bookTestDraft()
+	badDraft.Owner = ".."
+	if err := book.SaveDraft(&badDraft); err == nil {
+		t.Error("SaveDraft accepted invalid owner")
+	}
+	badDraft = bookTestDraft()
+	badDraft.Number = 0
+	if err := book.SaveDraft(&badDraft); err == nil {
+		t.Error("SaveDraft accepted non-positive number")
+	}
+	if err := book.SetRequest(PRKey{Owner: "o~x", Repo: "r", Number: 1}, Request{Via: "cli"}); err == nil {
+		t.Error("SetRequest accepted invalid key")
+	}
+	if err := book.UpsertPRFindings([]store.PRFinding{{Repo: "o/r~1", Number: 1, Finding: finding.Finding{ID: "f1"}}}); err == nil {
+		t.Error("UpsertPRFindings accepted invalid repo")
+	}
+	if err := book.UpsertPRFindings([]store.PRFinding{{Repo: "invalid", Number: 1, Finding: finding.Finding{ID: "f1"}}}); err == nil {
+		t.Error("UpsertPRFindings accepted repo without slash")
+	}
+	if len(book.Keys()) != 0 {
+		t.Fatalf("invalid writes left keys in book: %v", book.Keys())
+	}
+}
+
+func TestBookListDraftSummariesCopiesRetryDrops(t *testing.T) {
+	book := openTestBook(t)
+	d := bookTestDraft()
+	d.RetryDrops = []string{"f1"}
+	if err := book.SaveDraft(&d); err != nil {
+		t.Fatal(err)
+	}
+	summaries, err := book.ListDraftSummaries(0, 0, "")
+	if err != nil || len(summaries) != 1 {
+		t.Fatalf("summaries = %#v, %v", summaries, err)
+	}
+	summaries[0].RetryDrops[0] = "mutated"
+	loaded, err := book.LoadDraft(d.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(loaded.RetryDrops) != 1 || loaded.RetryDrops[0] != "f1" {
+		t.Fatalf("mutating summary aliased stored RetryDrops: %#v", loaded.RetryDrops)
 	}
 }

@@ -139,6 +139,26 @@ func run(ctx context.Context, logw io.Writer, newGitHub func(context.Context, st
 	return eng.Run(ctx)
 }
 
+var v2StateEntries = []string{
+	"format.json",
+	"prs",
+	"attempts",
+	"settings.json",
+	"watch-cache.json",
+	"legacy-import.json",
+}
+
+func pathExists(path string) (bool, error) {
+	_, err := os.Stat(path)
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return false, err
+}
+
 // migrateLegacy performs the first-start import of the legacy SQLite state
 // into the v2 file layout. The marker file import-in-progress makes crash
 // recovery possible: a leftover marker means a previous import was
@@ -146,16 +166,22 @@ func run(ctx context.Context, logw io.Writer, newGitHub func(context.Context, st
 func migrateLegacy(ctx context.Context, stateDir string, logf func(format string, args ...any)) error {
 	marker := filepath.Join(stateDir, "import-in-progress")
 	dbPath := filepath.Join(stateDir, "margo.db")
-	_, markerErr := os.Stat(marker)
-	markerExists := markerErr == nil
-	_, dbErr := os.Stat(dbPath)
-	dbExists := dbErr == nil
-	_, formatErr := os.Stat(filepath.Join(stateDir, "format.json"))
-	formatExists := formatErr == nil
+	markerExists, err := pathExists(marker)
+	if err != nil {
+		return fmt.Errorf("stat import marker: %w", err)
+	}
+	dbExists, err := pathExists(dbPath)
+	if err != nil {
+		return fmt.Errorf("stat legacy database: %w", err)
+	}
+	formatExists, err := pathExists(filepath.Join(stateDir, "format.json"))
+	if err != nil {
+		return fmt.Errorf("stat format.json: %w", err)
+	}
 
 	if markerExists {
 		if dbExists {
-			for _, victim := range []string{"format.json", "prs", "attempts", "settings.json", "watch-cache.json", "legacy-import.json"} {
+			for _, victim := range v2StateEntries {
 				if err := os.RemoveAll(filepath.Join(stateDir, victim)); err != nil {
 					return fmt.Errorf("clear partial import %s: %w", victim, err)
 				}
@@ -164,9 +190,16 @@ func migrateLegacy(ctx context.Context, stateDir string, logf func(format string
 		}
 		for _, suffix := range []string{"wal", "shm"} {
 			leftover := dbPath + "-" + suffix
-			if _, err := os.Stat(leftover); err == nil {
-				orphan := fmt.Sprintf("%s.migrated-orphan-%d-%s", dbPath, time.Now().Unix(), suffix)
-				if err := os.Rename(leftover, orphan); err != nil {
+			exists, err := pathExists(leftover)
+			if err != nil {
+				return fmt.Errorf("stat orphaned legacy %s: %w", suffix, err)
+			}
+			if exists {
+				orphan, err := uniqueOrphanPath(dbPath, suffix, time.Now())
+				if err != nil {
+					return fmt.Errorf("choose orphan path for legacy %s: %w", suffix, err)
+				}
+				if err := state.RenameFile(leftover, orphan); err != nil {
 					return fmt.Errorf("rename orphaned legacy %s: %w", suffix, err)
 				}
 				logf("renamed orphaned legacy database %s to %s", leftover, filepath.Base(orphan))
@@ -179,6 +212,15 @@ func migrateLegacy(ctx context.Context, stateDir string, logf func(format string
 		return nil
 	}
 	if !formatExists && dbExists {
+		for _, name := range v2StateEntries {
+			exists, err := pathExists(filepath.Join(stateDir, name))
+			if err != nil {
+				return fmt.Errorf("stat %s: %w", name, err)
+			}
+			if exists {
+				return fmt.Errorf("%w: %s exists alongside legacy margo.db without format.json", state.ErrUnknownLayout, filepath.Join(stateDir, name))
+			}
+		}
 		return importLegacy(ctx, stateDir, dbPath, marker, logf)
 	}
 	return nil
@@ -192,7 +234,8 @@ func importLegacy(ctx context.Context, stateDir, dbPath, marker string, logf fun
 	if err != nil {
 		return err
 	}
-	report, err := legacy.Import(ctx, dbPath, st, time.Now())
+	now := time.Now()
+	report, err := legacy.Import(ctx, dbPath, st, now)
 	if err != nil {
 		return fmt.Errorf("import legacy state: %w", err)
 	}
@@ -207,9 +250,9 @@ func importLegacy(ctx context.Context, stateDir, dbPath, marker string, logf fun
 		attempts += n
 	}
 	logf("imported legacy state: %d PR docs, %d drafts, %d findings, %d attempts", report.PRDocsWritten, drafts, findings, attempts)
-	suffix := ""
-	if _, err := os.Stat(dbPath + ".migrated"); err == nil {
-		suffix = fmt.Sprintf("-%d", time.Now().Unix())
+	suffix, err := chooseMigratedSuffix(stateDir, now)
+	if err != nil {
+		return fmt.Errorf("choose migrated database name: %w", err)
 	}
 	for _, pair := range [][2]string{
 		{"margo.db", "margo.db.migrated" + suffix},
@@ -217,10 +260,14 @@ func importLegacy(ctx context.Context, stateDir, dbPath, marker string, logf fun
 		{"margo.db-shm", "margo.db.migrated" + suffix + "-shm"},
 	} {
 		from := filepath.Join(stateDir, pair[0])
-		if _, err := os.Stat(from); err != nil {
+		exists, err := pathExists(from)
+		if err != nil {
+			return fmt.Errorf("stat %s: %w", pair[0], err)
+		}
+		if !exists {
 			continue
 		}
-		if err := os.Rename(from, filepath.Join(stateDir, pair[1])); err != nil {
+		if err := state.RenameFile(from, filepath.Join(stateDir, pair[1])); err != nil {
 			return fmt.Errorf("rename %s: %w", pair[0], err)
 		}
 	}
@@ -228,6 +275,72 @@ func importLegacy(ctx context.Context, stateDir, dbPath, marker string, logf fun
 		return fmt.Errorf("remove import marker: %w", err)
 	}
 	return nil
+}
+
+func migratedTargetsFree(stateDir, suffix string) (bool, error) {
+	for _, name := range []string{
+		"margo.db.migrated" + suffix,
+		"margo.db.migrated" + suffix + "-wal",
+		"margo.db.migrated" + suffix + "-shm",
+	} {
+		exists, err := pathExists(filepath.Join(stateDir, name))
+		if err != nil {
+			return false, err
+		}
+		if exists {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func chooseMigratedSuffix(stateDir string, now time.Time) (string, error) {
+	free, err := migratedTargetsFree(stateDir, "")
+	if err != nil {
+		return "", err
+	}
+	if free {
+		return "", nil
+	}
+	base := fmt.Sprintf("-%d", now.Unix())
+	free, err = migratedTargetsFree(stateDir, base)
+	if err != nil {
+		return "", err
+	}
+	if free {
+		return base, nil
+	}
+	for n := 1; ; n++ {
+		candidate := fmt.Sprintf("%s-%d", base, n)
+		free, err := migratedTargetsFree(stateDir, candidate)
+		if err != nil {
+			return "", err
+		}
+		if free {
+			return candidate, nil
+		}
+	}
+}
+
+func uniqueOrphanPath(dbPath, suffix string, now time.Time) (string, error) {
+	base := fmt.Sprintf("%s.migrated-orphan-%d-%s", dbPath, now.Unix(), suffix)
+	exists, err := pathExists(base)
+	if err != nil {
+		return "", err
+	}
+	if !exists {
+		return base, nil
+	}
+	for n := 1; ; n++ {
+		candidate := fmt.Sprintf("%s.migrated-orphan-%d-%d-%s", dbPath, now.Unix(), n, suffix)
+		exists, err := pathExists(candidate)
+		if err != nil {
+			return "", err
+		}
+		if !exists {
+			return candidate, nil
+		}
+	}
 }
 
 func writeFileSync(path string, data []byte) error {
@@ -305,6 +418,15 @@ func configLoaders(startup store.Config, startupRevision string, logw io.Writer)
 				hadConfigFile = true
 			}
 			return next, err
+		},
+		Raw: func() ([]byte, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			path, err := store.ConfigPath()
+			if err != nil {
+				return nil, err
+			}
+			return os.ReadFile(path)
 		},
 	}
 	return func() (store.Config, error) { return load(false) }, file, func() (store.Config, error) { return load(true) }

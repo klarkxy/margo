@@ -55,9 +55,17 @@ func stateImportFixtureDB(t *testing.T, stateDir string) string {
 func TestStateImportRefusesOutInsideStateDir(t *testing.T) {
 	stateDir := t.TempDir()
 	t.Cleanup(store.SetStateDirForTest(stateDir))
-	for _, out := range []string{stateDir, filepath.Join(stateDir, "sub")} {
+	for _, out := range []string{stateDir, filepath.Join(stateDir, "sub"), filepath.Join(stateDir, "a", "b")} {
 		if code := runStateImport([]string{"--out", out}); code != 2 {
 			t.Errorf("--out %s exited %d, want 2", out, code)
+		}
+	}
+	// Containment also holds when stateDir itself does not exist yet.
+	missingState := filepath.Join(t.TempDir(), "future-state")
+	t.Cleanup(store.SetStateDirForTest(missingState))
+	for _, out := range []string{missingState, filepath.Join(missingState, "sub")} {
+		if code := runStateImport([]string{"--out", out}); code != 2 {
+			t.Errorf("missing stateDir --out %s exited %d, want 2", out, code)
 		}
 	}
 }
@@ -71,9 +79,35 @@ func TestStateImportRefusesCaseChangedOutInsideStateDir(t *testing.T) {
 	// The not-yet-existing out dir keeps the typed letter case because
 	// EvalSymlinks cannot resolve it; without case folding the containment
 	// check slips through.
-	out := filepath.Join(strings.ToUpper(stateDir), "sub")
-	if code := runStateImport([]string{"--out", out}); code != 2 {
-		t.Errorf("case-changed --out inside the state dir exited %d, want 2", code)
+	for _, out := range []string{
+		strings.ToUpper(stateDir),
+		filepath.Join(strings.ToUpper(stateDir), "sub"),
+		filepath.Join(strings.ToUpper(stateDir), "nested", "dir"),
+	} {
+		if code := runStateImport([]string{"--out", out}); code != 2 {
+			t.Errorf("case-changed --out %s inside the state dir exited %d, want 2", out, code)
+		}
+	}
+}
+
+func TestStateImportMissingDBLeavesOutUntouched(t *testing.T) {
+	t.Cleanup(store.SetStateDirForTest(t.TempDir()))
+	missingDB := filepath.Join(t.TempDir(), "does-not-exist.db")
+
+	newOut := filepath.Join(t.TempDir(), "new-out")
+	if code := runStateImport([]string{"--db", missingDB, "--out", newOut}); code != 1 {
+		t.Fatalf("missing --db exited %d, want 1", code)
+	}
+	if _, err := os.Stat(newOut); !os.IsNotExist(err) {
+		t.Errorf("failed import created --out dir: %v", err)
+	}
+
+	emptyOut := t.TempDir()
+	if code := runStateImport([]string{"--db", missingDB, "--out", emptyOut}); code != 1 {
+		t.Fatalf("missing --db with existing empty --out exited %d, want 1", code)
+	}
+	if _, err := os.Stat(filepath.Join(emptyOut, "format.json")); !os.IsNotExist(err) {
+		t.Errorf("failed import left stray format.json: %v", err)
 	}
 }
 

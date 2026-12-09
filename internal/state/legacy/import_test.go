@@ -246,7 +246,7 @@ func TestImportReportCounts(t *testing.T) {
 			t.Errorf("findings imported %s = %d, want %d", status, report.FindingsImported[status], want)
 		}
 	}
-	wantOutcomes := map[string]int{state.OutcomeSucceeded: 2, state.OutcomeFailed: 2, state.OutcomeStopped: 1, state.OutcomeInterrupted: 2}
+	wantOutcomes := map[string]int{state.OutcomeSucceeded: 2, state.OutcomeFailed: 1, state.OutcomeStopped: 2, state.OutcomeInterrupted: 2}
 	for outcome, want := range wantOutcomes {
 		if report.AttemptsByOutcome[outcome] != want {
 			t.Errorf("outcome %s = %d, want %d (%#v)", outcome, report.AttemptsByOutcome[outcome], want, report.AttemptsByOutcome)
@@ -258,8 +258,8 @@ func TestImportReportCounts(t *testing.T) {
 			t.Errorf("legacy status %s = %d, want %d (%#v)", status, report.AttemptsByLegacyStatus[status], want, report.AttemptsByLegacyStatus)
 		}
 	}
-	if report.RequestsImported != 1 {
-		t.Errorf("requests imported = %d", report.RequestsImported)
+	if report.RequestsImported != 2 {
+		t.Errorf("requests imported = %d, want 2", report.RequestsImported)
 	}
 	if report.QueuedWatchDropped != 1 {
 		t.Errorf("queued watch dropped = %d", report.QueuedWatchDropped)
@@ -273,8 +273,8 @@ func TestImportReportCounts(t *testing.T) {
 	if report.PostingClaimsDropped != 1 {
 		t.Errorf("posting claims dropped = %d", report.PostingClaimsDropped)
 	}
-	if report.PRDocsWritten != 3 {
-		t.Errorf("PR docs written = %d", report.PRDocsWritten)
+	if report.PRDocsWritten != 4 {
+		t.Errorf("PR docs written = %d, want 4", report.PRDocsWritten)
 	}
 }
 
@@ -360,6 +360,15 @@ func TestImportPRDocs(t *testing.T) {
 		t.Errorf("params = %#v", doc5.Request.Params)
 	}
 
+	// A retried manual job (queued + started_at non-NULL) must also import as a pending request.
+	doc7, found, err := dst.LoadPR(state.NewPRKey("testowner", "testrepo", 7))
+	if err != nil || !found {
+		t.Fatalf("PR7 found=%v err=%v", found, err)
+	}
+	if doc7.Request == nil || doc7.Request.Via != "legacy" || !doc7.Request.RequestedAt.Equal(base.Add(99*time.Minute)) {
+		t.Errorf("PR7 request = %#v", doc7.Request)
+	}
+
 	// PRs that only ever had jobs get no document.
 	if _, found, err := dst.LoadPR(state.NewPRKey("testowner", "testrepo", 3)); err != nil || found {
 		t.Errorf("PR3 found=%v err=%v", found, err)
@@ -369,8 +378,8 @@ func TestImportPRDocs(t *testing.T) {
 func TestImportEvents(t *testing.T) {
 	_, dst, _, now := runImportFixture(t)
 	events := scanAll(t, dst)
-	if len(events) != 14 {
-		t.Fatalf("events = %d, want 14", len(events))
+	if len(events) != 15 {
+		t.Fatalf("events = %d, want 15", len(events))
 	}
 	for i := 1; i < len(events); i++ {
 		if events[i].At.Before(events[i-1].At) {
@@ -428,6 +437,13 @@ func TestImportEvents(t *testing.T) {
 	if finished1.Model != "m1" || finished1.ModelSource != "config" || finished1.DraftID != "testrepo-1-aaaaaaa-2" || finished1.LogDir != "/logs/1" || finished1.Stage != "save" {
 		t.Errorf("finished1 = %#v", finished1)
 	}
+	pub1, ok := byID["legacy-1"][state.EvPublished]
+	if !ok || pub1.Publish == nil {
+		t.Fatalf("legacy-1 missing EvPublished: %#v", byID["legacy-1"])
+	}
+	if pub1.DraftID != "testrepo-1-aaaaaaa-2" || pub1.Publish.Status != jobPublishPosted || len(pub1.Publish.Warnings) != 1 || pub1.Publish.Warnings[0] != "w1" {
+		t.Errorf("pub1 = %#v (publish=%#v)", pub1, pub1.Publish)
+	}
 
 	_, finished2 := pair("legacy-2")
 	if finished2.Outcome != state.OutcomeFailed || finished2.Error != "boom" || finished2.Stage != "review" {
@@ -437,9 +453,12 @@ func TestImportEvents(t *testing.T) {
 		t.Errorf("unrecorded usage/perf present: %#v %#v", finished2.Usage, finished2.Perf)
 	}
 
-	_, finished3 := pair("legacy-3")
-	if finished3.Outcome != state.OutcomeFailed || !finished3.Legacy.TimesUnreliable {
+	started3, finished3 := pair("legacy-3")
+	if finished3.Outcome != state.OutcomeStopped || !finished3.Legacy.TimesUnreliable {
 		t.Errorf("finished3 = %#v legacy %#v", finished3, finished3.Legacy)
+	}
+	if !finished3.At.Equal(started3.At) {
+		t.Errorf("discarded job duration not zeroed: started=%v finished=%v", started3.At, finished3.At)
 	}
 
 	_, finished4 := pair("legacy-4")
@@ -471,11 +490,15 @@ func TestImportEvents(t *testing.T) {
 		t.Errorf("missing finished_at did not fall back to started_at: %v vs %v", finished11.At, started11.At)
 	}
 
-	// Same-job pairs keep started before finished even at equal timestamps.
-	for i := 0; i+1 < len(events); i++ {
-		if events[i].ID == events[i+1].ID && events[i].Ev != state.EvStarted {
-			t.Errorf("pair %s out of order at %d", events[i].ID, i)
+	// Same-job events must keep started -> finished -> published order even at equal timestamps.
+	orderRank := map[string]int{state.EvStarted: 1, state.EvFinished: 2, state.EvPublished: 3}
+	lastRank := map[string]int{}
+	for i, ev := range events {
+		rank := orderRank[ev.Ev]
+		if rank <= lastRank[ev.ID] {
+			t.Errorf("event %s (%s) out of lifecycle order at %d", ev.ID, ev.Ev, i)
 		}
+		lastRank[ev.ID] = rank
 	}
 }
 
@@ -605,24 +628,403 @@ func TestImportRejectsNonEmptyDestination(t *testing.T) {
 	if _, err := Import(context.Background(), dbPath, dst2, time.Now()); err == nil {
 		t.Error("import into a destination with attempt files did not fail")
 	}
+
+	for _, existing := range []string{"settings.json", "watch-cache.json", "legacy-import.json"} {
+		dst3, err := state.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dst3.Dir(), existing), []byte("{}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Import(context.Background(), dbPath, dst3, time.Now()); err == nil {
+			t.Errorf("import into a destination with %s did not fail", existing)
+		}
+	}
 }
 
 func TestImportRejectsWrongSchemaVersion(t *testing.T) {
+	for _, badVersion := range []int{14, -1} {
+		dbPath := buildFixtureDB(t)
+		raw, err := sql.Open("sqlite", writableDSN(dbPath))
+		if err != nil {
+			t.Fatal(err)
+		}
+		execRaw(t, raw, `UPDATE schema_version SET version = ?`, badVersion)
+		if err := raw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		dst, err := state.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Import(context.Background(), dbPath, dst, time.Now()); err == nil {
+			t.Errorf("import of schema %d database did not fail", badVersion)
+		}
+	}
+}
+
+func TestImportOlderSchemas(t *testing.T) {
+	t.Run("schema11_without_perf_or_watch_attempts", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "margo.db")
+		raw, err := sql.Open("sqlite", writableDSN(dbPath))
+		if err != nil {
+			t.Fatal(err)
+		}
+		execRaw(t, raw, `CREATE TABLE schema_version(version INTEGER NOT NULL)`)
+		execRaw(t, raw, `INSERT INTO schema_version(version) VALUES (11)`)
+		execRaw(t, raw, `CREATE TABLE drafts(id TEXT PRIMARY KEY, owner TEXT, repo TEXT, number INTEGER, head_sha TEXT, status TEXT NOT NULL, posting INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, data TEXT NOT NULL)`)
+		execRaw(t, raw, `CREATE TABLE jobs(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, repo TEXT NOT NULL, number INTEGER NOT NULL, head_sha TEXT, status TEXT NOT NULL, stage TEXT, error TEXT, model TEXT, model_source TEXT, draft_id TEXT, log_dir TEXT, created_at INTEGER NOT NULL, started_at INTEGER, finished_at INTEGER, request TEXT, publish_status TEXT NOT NULL DEFAULT 'none', publish_error TEXT NOT NULL DEFAULT '', publish_warnings TEXT NOT NULL DEFAULT '[]', usage_uncached_input INTEGER NOT NULL DEFAULT 0, usage_cache_read INTEGER NOT NULL DEFAULT 0, usage_cache_write INTEGER NOT NULL DEFAULT 0, usage_output INTEGER NOT NULL DEFAULT 0, usage_reasoning INTEGER NOT NULL DEFAULT 0, usage_recorded INTEGER NOT NULL DEFAULT 0)`)
+		execRaw(t, raw, `CREATE TABLE pr_findings(repo TEXT NOT NULL, number INTEGER NOT NULL, finding_id TEXT NOT NULL, finding TEXT NOT NULL, status TEXT NOT NULL, comment_id INTEGER, posted_draft_id TEXT, last_checked_head TEXT, updated_at INTEGER NOT NULL, PRIMARY KEY(repo, number, finding_id))`)
+
+		d := store.Draft{ID: "r-1-aaaaaaa-1", Owner: "o", Repo: "r", Number: 1, Status: store.DraftOpen, CreatedAt: base}
+		execRaw(t, raw, `INSERT INTO drafts(id, owner, repo, number, head_sha, status, posting, created_at, data) VALUES (?, 'o', 'r', 1, 'aaaaaaa1', ?, 0, ?, ?)`,
+			d.ID, store.DraftOpen, ms(base), draftData(t, d))
+		execRaw(t, raw, `INSERT INTO jobs(id, kind, repo, number, head_sha, status, created_at, started_at, finished_at, usage_uncached_input, usage_recorded) VALUES (1, 'watch', 'o/r', 1, 'aaaaaaa1', 'done', ?, ?, ?, 42, 1)`,
+			ms(base), ms(base.Add(time.Minute)), ms(base.Add(2*time.Minute)))
+		execRaw(t, raw, `INSERT INTO pr_findings(repo, number, finding_id, finding, status, updated_at) VALUES ('o/r', 1, 'f-1', '{"kind":"bug","severity":"high"}', 'open', ?)`, ms(base))
+		if err := raw.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		dst, err := state.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		report, err := Import(context.Background(), dbPath, dst, base.Add(time.Hour))
+		if err != nil {
+			t.Fatalf("schema 11 import failed: %v", err)
+		}
+		if report.PRDocsWritten != 1 || report.DraftsImported[store.DraftOpen] != 1 || report.FindingsImported[store.PRFindingOpen] != 1 {
+			t.Fatalf("unexpected report: %+v", report)
+		}
+		doc, found, err := dst.LoadPR(state.NewPRKey("o", "r", 1))
+		if err != nil || !found || len(doc.Findings) != 1 || doc.Findings[0].LastReviewID != 0 {
+			t.Fatalf("doc = %+v, found=%v, err=%v", doc, found, err)
+		}
+		events := scanAll(t, dst)
+		if len(events) != 2 || events[1].Usage == nil || events[1].Usage.UncachedInput != 42 || events[1].Perf != nil {
+			t.Fatalf("events = %+v", events)
+		}
+		rawProv, err := os.ReadFile(filepath.Join(dst.Dir(), "legacy-import.json"))
+		if err != nil || !strings.Contains(string(rawProv), `"schema_version": 11`) {
+			t.Fatalf("provenance = %s, %v", rawProv, err)
+		}
+	})
+
+	t.Run("schema1_minimal_tables", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "margo.db")
+		raw, err := sql.Open("sqlite", writableDSN(dbPath))
+		if err != nil {
+			t.Fatal(err)
+		}
+		execRaw(t, raw, `CREATE TABLE schema_version(version INTEGER NOT NULL)`)
+		execRaw(t, raw, `INSERT INTO schema_version(version) VALUES (1)`)
+		execRaw(t, raw, `CREATE TABLE drafts(id TEXT PRIMARY KEY, owner TEXT, repo TEXT, number INTEGER, head_sha TEXT, status TEXT NOT NULL, posting INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, data TEXT NOT NULL)`)
+		execRaw(t, raw, `CREATE TABLE jobs(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, repo TEXT NOT NULL, number INTEGER NOT NULL, head_sha TEXT, status TEXT NOT NULL, created_at INTEGER NOT NULL, started_at INTEGER, finished_at INTEGER)`)
+		d := store.Draft{ID: "r-2-aaaaaaa-1", Owner: "o", Repo: "r", Number: 2, Status: store.DraftOpen, CreatedAt: base}
+		execRaw(t, raw, `INSERT INTO drafts(id, owner, repo, number, head_sha, status, posting, created_at, data) VALUES (?, 'o', 'r', 2, 'aaaaaaa1', ?, 0, ?, ?)`,
+			d.ID, store.DraftOpen, ms(base), draftData(t, d))
+		execRaw(t, raw, `INSERT INTO jobs(id, kind, repo, number, status, created_at, started_at, finished_at) VALUES (1, 'direct', 'o/r', 2, 'done', ?, ?, ?)`,
+			ms(base), ms(base.Add(time.Minute)), ms(base.Add(2*time.Minute)))
+		if err := raw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		dst, err := state.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		report, err := Import(context.Background(), dbPath, dst, base.Add(time.Hour))
+		if err != nil {
+			t.Fatalf("schema 1 import failed: %v", err)
+		}
+		if report.PRDocsWritten != 1 || report.JobsStarted != 1 {
+			t.Fatalf("report = %+v", report)
+		}
+	})
+}
+
+func TestImportEmptyAndUninitializedDB(t *testing.T) {
+	t.Run("zero_byte_file", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "margo.db")
+		if err := os.WriteFile(dbPath, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		dst, err := state.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		report, err := Import(context.Background(), dbPath, dst, base)
+		if err != nil {
+			t.Fatalf("0-byte db import failed: %v", err)
+		}
+		if report.PRDocsWritten != 0 || len(report.Warnings) == 0 {
+			t.Fatalf("report = %+v", report)
+		}
+	})
+
+	t.Run("empty_schema_version_table", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "margo.db")
+		raw, err := sql.Open("sqlite", writableDSN(dbPath))
+		if err != nil {
+			t.Fatal(err)
+		}
+		execRaw(t, raw, `CREATE TABLE schema_version(version INTEGER NOT NULL)`)
+		if err := raw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		dst, err := state.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		report, err := Import(context.Background(), dbPath, dst, base)
+		if err != nil {
+			t.Fatalf("empty schema_version import failed: %v", err)
+		}
+		if report.PRDocsWritten != 0 || len(report.Warnings) == 0 {
+			t.Fatalf("report = %+v", report)
+		}
+	})
+
+	t.Run("unrelated_nonempty_db_rejected", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "other.db")
+		raw, err := sql.Open("sqlite", writableDSN(dbPath))
+		if err != nil {
+			t.Fatal(err)
+		}
+		execRaw(t, raw, `CREATE TABLE unrelated(x INTEGER)`)
+		if err := raw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		dst, err := state.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Import(context.Background(), dbPath, dst, base); err == nil {
+			t.Fatal("expected unrelated db without schema_version to fail")
+		}
+	})
+}
+
+func TestImportRelativePathAndURIFormatting(t *testing.T) {
 	dbPath := buildFixtureDB(t)
-	raw, err := sql.Open("sqlite", writableDSN(dbPath))
-	if err != nil {
-		t.Fatal(err)
-	}
-	execRaw(t, raw, `UPDATE schema_version SET version = 12`)
-	if err := raw.Close(); err != nil {
-		t.Fatal(err)
-	}
+	t.Chdir(filepath.Dir(dbPath))
 	dst, err := state.Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Import(context.Background(), dbPath, dst, time.Now()); err == nil {
-		t.Error("import of a schema-12 database did not fail")
+	report, err := Import(context.Background(), "margo.db", dst, base.Add(5*time.Hour))
+	if err != nil {
+		t.Fatalf("relative path import failed: %v", err)
+	}
+	if report.PRDocsWritten != 4 {
+		t.Fatalf("PRDocsWritten = %d, want 4", report.PRDocsWritten)
+	}
+
+	uncURI := formatReadOnlyURI("//server/share/my dir/margo.db", false)
+	if !strings.HasPrefix(uncURI, "file:////server/share/my%20dir/margo.db?") || !strings.Contains(uncURI, "mode=ro") {
+		t.Errorf("UNC URI = %q", uncURI)
+	}
+	immURI := formatReadOnlyURI("/tmp/margo.db", true)
+	if !strings.Contains(immURI, "immutable=1") {
+		t.Errorf("immutable URI = %q", immURI)
+	}
+}
+
+func TestImportWALModeCleanAndUncheckpointed(t *testing.T) {
+	t.Run("clean_wal", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "margo.db")
+		legacytest.CreateFixtureDB(t, dbPath)
+		raw, err := sql.Open("sqlite", writableDSN(dbPath))
+		if err != nil {
+			t.Fatal(err)
+		}
+		execRaw(t, raw, `PRAGMA journal_mode=WAL`)
+		d := store.Draft{ID: "r-1-aaaaaaa-1", Owner: "o", Repo: "r", Number: 1, Status: store.DraftOpen, CreatedAt: base}
+		execRaw(t, raw, `INSERT INTO drafts(id, owner, repo, number, head_sha, status, posting, created_at, data) VALUES (?, 'o', 'r', 1, 'aaaaaaa1', ?, 0, ?, ?)`,
+			d.ID, store.DraftOpen, ms(base), draftData(t, d))
+		if err := raw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		beforeHash := hashFile(t, dbPath)
+		dst, err := state.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		report, err := Import(context.Background(), dbPath, dst, base.Add(time.Hour))
+		if err != nil {
+			t.Fatalf("clean WAL import failed: %v", err)
+		}
+		if report.DraftsImported[store.DraftOpen] != 1 {
+			t.Fatalf("report = %+v", report)
+		}
+		if after := hashFile(t, dbPath); after != beforeHash {
+			t.Error("WAL margo.db bytes modified by import")
+		}
+		// Verify immutable=1 read path directly on clean WAL DB.
+		snap, err := readLegacySnapshot(context.Background(), dbPath, true, &report)
+		if err != nil || len(snap.drafts) != 1 {
+			t.Fatalf("immutable read failed: %v, drafts=%d", err, len(snap.drafts))
+		}
+	})
+
+	t.Run("uncheckpointed_wal_rows", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "margo.db")
+		legacytest.CreateFixtureDB(t, dbPath)
+		raw, err := sql.Open("sqlite", writableDSN(dbPath))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer raw.Close()
+		execRaw(t, raw, `PRAGMA journal_mode=WAL`)
+		execRaw(t, raw, `PRAGMA wal_autocheckpoint=0`)
+		d := store.Draft{ID: "r-2-bbbbbbb-1", Owner: "o", Repo: "r", Number: 2, Status: store.DraftOpen, CreatedAt: base}
+		execRaw(t, raw, `INSERT INTO drafts(id, owner, repo, number, head_sha, status, posting, created_at, data) VALUES (?, 'o', 'r', 2, 'bbbbbbb1', ?, 0, ?, ?)`,
+			d.ID, store.DraftOpen, ms(base), draftData(t, d))
+		execRaw(t, raw, `INSERT INTO jobs(id, kind, repo, number, head_sha, status, created_at, started_at, finished_at) VALUES (1, 'watch', 'o/r', 2, 'bbbbbbb1', 'done', ?, ?, ?)`,
+			ms(base), ms(base.Add(time.Minute)), ms(base.Add(2*time.Minute)))
+		walInfo, err := os.Stat(dbPath + "-wal")
+		if err != nil || walInfo.Size() == 0 {
+			t.Fatalf("expected non-empty -wal, got info=%v err=%v", walInfo, err)
+		}
+		beforeDBHash := hashFile(t, dbPath)
+		beforeWALHash := hashFile(t, dbPath+"-wal")
+		dst, err := state.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		report, err := Import(context.Background(), dbPath, dst, base.Add(time.Hour))
+		if err != nil {
+			t.Fatalf("uncheckpointed WAL import failed: %v", err)
+		}
+		if report.DraftsImported[store.DraftOpen] != 1 || report.JobsStarted != 1 {
+			t.Fatalf("uncheckpointed WAL rows missed: %+v", report)
+		}
+		if hashFile(t, dbPath) != beforeDBHash || hashFile(t, dbPath+"-wal") != beforeWALHash {
+			t.Error("uncheckpointed WAL database bytes changed by import")
+		}
+	})
+
+	t.Run("readonly_wal_dir_fallback_and_guard", func(t *testing.T) {
+		dir := t.TempDir()
+		dbPath := filepath.Join(dir, "margo.db")
+		legacytest.CreateFixtureDB(t, dbPath)
+		raw, err := sql.Open("sqlite", writableDSN(dbPath))
+		if err != nil {
+			t.Fatal(err)
+		}
+		execRaw(t, raw, `PRAGMA journal_mode=WAL`)
+		d := store.Draft{ID: "r-3-ccccccc-1", Owner: "o", Repo: "r", Number: 3, Status: store.DraftOpen, CreatedAt: base}
+		execRaw(t, raw, `INSERT INTO drafts(id, owner, repo, number, head_sha, status, posting, created_at, data) VALUES (?, 'o', 'r', 3, 'ccccccc1', ?, 0, ?, ?)`,
+			d.ID, store.DraftOpen, ms(base), draftData(t, d))
+		if err := raw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Chmod(dir, 0o700)
+		// Check whether OS enforces directory read-only mode (Windows and root ignore 0500).
+		probe := filepath.Join(dir, "probe")
+		if f, err := os.Create(probe); err == nil {
+			_ = f.Close()
+			_ = os.Remove(probe)
+			t.Skip("OS ignores read-only directory permissions")
+		}
+		dst, err := state.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		report, err := Import(context.Background(), dbPath, dst, base.Add(time.Hour))
+		if err != nil {
+			t.Fatalf("read-only clean WAL fallback failed: %v", err)
+		}
+		if report.DraftsImported[store.DraftOpen] != 1 {
+			t.Fatalf("fallback report = %+v", report)
+		}
+		// Now place a non-empty -wal without write permissions: must error rather than dropping rows.
+		_ = os.Chmod(dir, 0o700)
+		if err := os.WriteFile(dbPath+"-wal", []byte("uncheckpointed-wal-bytes"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Chmod(dir, 0o500)
+		dst2, err := state.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Import(context.Background(), dbPath, dst2, base.Add(time.Hour)); err == nil || !strings.Contains(err.Error(), "-wal") {
+			t.Fatalf("expected actionable -wal error, got: %v", err)
+		}
+	})
+}
+
+func TestImportClockSkewAndFieldNormalization(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "margo.db")
+	legacytest.CreateFixtureDB(t, dbPath)
+	raw, err := sql.Open("sqlite", writableDSN(dbPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Clock skew: finished_at before started_at.
+	execRaw(t, raw, `INSERT INTO jobs(id, kind, repo, number, head_sha, status, created_at, started_at, finished_at) VALUES (1, 'watch', 'o/r', 1, 'aaaaaaa1', 'done', ?, ?, ?)`,
+		ms(base), ms(base.Add(10*time.Minute)), ms(base.Add(5*time.Minute)))
+	// Started job with invalid PR key must be skipped without inflating JobsStarted.
+	execRaw(t, raw, `INSERT INTO jobs(id, kind, repo, number, head_sha, status, created_at, started_at, finished_at) VALUES (2, 'watch', 'o/bad~repo', 1, 'aaaaaaa1', 'done', ?, ?, ?)`,
+		ms(base), ms(base.Add(10*time.Minute)), ms(base.Add(11*time.Minute)))
+	// Malformed draft (invalid PR key) must be skipped with warning.
+	badDraft := store.Draft{ID: "bad-1", Owner: "..", Repo: "r", Number: 1, Status: store.DraftOpen, CreatedAt: base}
+	execRaw(t, raw, `INSERT INTO drafts(id, owner, repo, number, head_sha, status, posting, created_at, data) VALUES (?, '..', 'r', 1, 'aaaaaaa1', ?, 0, ?, ?)`,
+		badDraft.ID, store.DraftOpen, ms(base), draftData(t, badDraft))
+	// Finding with empty "id" inside JSON and duplicate differing only in repo case.
+	execRaw(t, raw, `INSERT INTO pr_findings(repo, number, finding_id, finding, status, updated_at, last_review_id) VALUES ('O/R', 1, 'f-dup', '{"id":"","kind":"bug","severity":"low"}', 'open', ?, 1)`, ms(base))
+	execRaw(t, raw, `INSERT INTO pr_findings(repo, number, finding_id, finding, status, updated_at, last_review_id) VALUES ('o/r', 1, 'f-dup', '{"id":"","kind":"bug","severity":"high"}', 'resolved', ?, 2)`, ms(base.Add(time.Minute)))
+	// Mixed-case owner_watch key in service_state.
+	snapJSON, _ := json.Marshal(store.OwnerWatchSnapshot{Private: []string{"o/priv"}})
+	execRaw(t, raw, `INSERT INTO service_state(key, value) VALUES ('owner_watch:MixedOwner', ?)`, string(snapJSON))
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	dst, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err := Import(context.Background(), dbPath, dst, base.Add(time.Hour))
+	if err != nil {
+		t.Fatalf("import failed: %v", err)
+	}
+	if report.JobsStarted != 1 {
+		t.Errorf("JobsStarted = %d, want 1", report.JobsStarted)
+	}
+	events := scanAll(t, dst)
+	if len(events) != 2 || events[0].Ev != state.EvStarted || events[1].Ev != state.EvFinished {
+		t.Fatalf("events = %+v", events)
+	}
+	if !events[1].At.Equal(events[0].At) {
+		t.Errorf("clock skew not clamped: started=%v finished=%v", events[0].At, events[1].At)
+	}
+	doc, found, err := dst.LoadPR(state.NewPRKey("o", "r", 1))
+	if err != nil || !found {
+		t.Fatalf("doc found=%v err=%v", found, err)
+	}
+	if len(doc.Findings) != 1 || doc.Findings[0].Finding.ID != "f-dup" || doc.Findings[0].Status != store.PRFindingResolved || doc.Findings[0].Repo != "o/r" {
+		t.Fatalf("deduplicated finding = %+v", doc.Findings)
+	}
+	if report.FindingsImported[store.PRFindingResolved] != 1 || report.FindingsImported[store.PRFindingOpen] != 0 {
+		t.Errorf("FindingsImported = %+v", report.FindingsImported)
+	}
+	cache, err := dst.LoadWatchCache()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := cache.OwnerWatch["mixedowner"]; !ok {
+		t.Errorf("owner_watch key not lowercased: %+v", cache.OwnerWatch)
+	}
+	joined := strings.Join(report.Warnings, "\n")
+	for _, want := range []string{"clamping to started_at", "bad-1", "duplicate finding"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("warnings missing %q:\n%s", want, joined)
+		}
 	}
 }
 

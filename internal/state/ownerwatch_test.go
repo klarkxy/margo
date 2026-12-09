@@ -1,6 +1,8 @@
 package state
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -41,5 +43,27 @@ func TestOwnerWatchSnapshotRoundTrip(t *testing.T) {
 	after, err := reopened.LoadOwnerWatchSnapshot("o")
 	if err != nil || after == nil || len(after.Private) != 2 {
 		t.Fatalf("reopen load = %+v, %v", after, err)
+	}
+}
+
+func TestOwnerWatchCorruptCacheRecovers(t *testing.T) {
+	s := openTestStore(t)
+	path := filepath.Join(s.Dir(), "watch-cache.json")
+	if err := os.WriteFile(path, []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.LoadOwnerWatchSnapshot("o")
+	if err != nil || got != nil {
+		t.Fatalf("corrupt cache load = %+v, %v; want nil, nil", got, err)
+	}
+	if err := os.WriteFile(path, []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveOwnerWatchSnapshot("o", store.OwnerWatchSnapshot{Private: []string{"o/a"}}); err != nil {
+		t.Fatalf("SaveOwnerWatchSnapshot over corrupt cache: %v", err)
+	}
+	recovered, err := s.LoadOwnerWatchSnapshot("o")
+	if err != nil || recovered == nil || len(recovered.Private) != 1 || recovered.Private[0] != "o/a" {
+		t.Fatalf("recovered = %+v, %v", recovered, err)
 	}
 }

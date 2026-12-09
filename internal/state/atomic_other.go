@@ -3,8 +3,10 @@
 package state
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"syscall"
 )
 
 // replaceFile atomically replaces dst with the fully written temp file and
@@ -13,10 +15,26 @@ func replaceFile(tmp, dst string) error {
 	if err := os.Rename(tmp, dst); err != nil {
 		return err
 	}
-	dir, err := os.Open(filepath.Dir(dst))
+	return syncDir(filepath.Dir(dst))
+}
+
+// RenameFile renames src to dst and fsyncs the destination directory.
+func RenameFile(src, dst string) error {
+	return replaceFile(src, dst)
+}
+
+func syncDir(dirPath string) error {
+	dir, err := os.Open(dirPath)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = dir.Close() }()
-	return dir.Sync()
+	syncErr := dir.Sync()
+	closeErr := dir.Close()
+	if syncErr != nil {
+		if errors.Is(syncErr, syscall.EINVAL) || errors.Is(syncErr, syscall.ENOTSUP) {
+			return closeErr
+		}
+		return syncErr
+	}
+	return closeErr
 }

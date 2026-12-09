@@ -55,6 +55,10 @@ func runStateImportIO(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 2
 	}
+	if err := checkStateImportDB(*dbPath); err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
 	dst, err := state.Open(*outDir)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
@@ -89,12 +93,32 @@ func runStateImportIO(args []string, stdout, stderr io.Writer) int {
 	return 1
 }
 
+// checkStateImportDB verifies the source database exists and is readable
+// before creating the destination directory or writing format.json.
+func checkStateImportDB(dbPath string) error {
+	if dbPath == "" {
+		return errors.New("missing --db path")
+	}
+	info, err := os.Stat(dbPath)
+	if err != nil {
+		return err
+	}
+	if info.IsDir() {
+		return fmt.Errorf("--db %s is a directory", dbPath)
+	}
+	f, err := os.Open(dbPath)
+	if err != nil {
+		return err
+	}
+	return f.Close()
+}
+
 // checkStateImportOut refuses destinations inside the state directory and
 // non-empty directories.
 func checkStateImportOut(out, stateDir string) error {
-	resolvedOut := resolveStateImportPath(out)
-	resolvedState := resolveStateImportPath(stateDir)
-	if sameStateImportPath(resolvedOut, resolvedState) {
+	resolvedOut := normalizeStateImportPath(out)
+	resolvedState := normalizeStateImportPath(stateDir)
+	if resolvedOut == resolvedState {
 		return fmt.Errorf("--out %s is the state directory", out)
 	}
 	if rel, err := filepath.Rel(resolvedState, resolvedOut); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
@@ -113,22 +137,44 @@ func checkStateImportOut(out, stateDir string) error {
 	return nil
 }
 
+func normalizeStateImportPath(p string) string {
+	resolved := filepath.Clean(resolveStateImportPath(p))
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(resolved)
+	}
+	return resolved
+}
+
 func resolveStateImportPath(p string) string {
 	abs, err := filepath.Abs(p)
 	if err != nil {
-		return p
+		return filepath.Clean(p)
 	}
+	abs = filepath.Clean(abs)
 	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
-		return resolved
+		return filepath.Clean(resolved)
 	}
-	return abs
-}
-
-func sameStateImportPath(a, b string) bool {
-	if runtime.GOOS == "windows" {
-		return strings.EqualFold(a, b)
+	// Walk up to the deepest existing ancestor so symlinks, Windows 8.3 short
+	// paths (such as RUNNER~1 -> runneradmin), and on-disk casing resolve
+	// consistently even when the target path does not exist yet.
+	cur := abs
+	var tail []string
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := make([]string, 0, 1+len(tail))
+			parts = append(parts, resolved)
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Clean(filepath.Join(parts...))
+		}
 	}
-	return a == b
 }
 
 type stateImportCheck struct {

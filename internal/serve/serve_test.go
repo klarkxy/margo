@@ -314,3 +314,145 @@ func TestMigrateLegacyMigratedNameCollision(t *testing.T) {
 		t.Fatalf("suffixed migrated name missing: %v %v", matches, err)
 	}
 }
+
+func TestMigrateLegacyUnknownLayoutDoesNotWipeOnRetry(t *testing.T) {
+	stateDir := migrateStateDir(t)
+	buildLegacyDB(t, stateDir)
+	prsDir := filepath.Join(stateDir, "prs")
+	if err := os.MkdirAll(prsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sentinel := filepath.Join(prsDir, "o~r~99.json")
+	if err := os.WriteFile(sentinel, []byte(`{"repo":"o/r","number":99,"drafts":[],"findings":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var lines []string
+	for attempt := 1; attempt <= 2; attempt++ {
+		err := migrateLegacy(context.Background(), stateDir, testLogf(&lines))
+		if !errors.Is(err, state.ErrUnknownLayout) {
+			t.Fatalf("attempt %d err = %v, want state.ErrUnknownLayout", attempt, err)
+		}
+		if _, statErr := os.Stat(filepath.Join(stateDir, "import-in-progress")); !os.IsNotExist(statErr) {
+			t.Fatalf("attempt %d planted import-in-progress on unknown layout: %v", attempt, statErr)
+		}
+		if _, statErr := os.Stat(sentinel); statErr != nil {
+			t.Fatalf("attempt %d wiped existing v2 PR file: %v", attempt, statErr)
+		}
+	}
+}
+
+func TestMigrateLegacyWALModeAndSidecarCollision(t *testing.T) {
+	// Build an uncheckpointed WAL database in a staging dir and copy db + -wal
+	// into stateDir so the rows live only in -wal with no open handle.
+	stageDir := t.TempDir()
+	stageDB := filepath.Join(stageDir, "margo.db")
+	legacytest.CreateFixtureDB(t, stageDB)
+	raw, err := sql.Open("sqlite", stageDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`PRAGMA journal_mode=WAL`); err != nil {
+		raw.Close()
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`PRAGMA wal_autocheckpoint=0`); err != nil {
+		raw.Close()
+		t.Fatal(err)
+	}
+	base := time.Now().Add(-time.Hour).UTC().Truncate(time.Millisecond)
+	draft := store.Draft{ID: "walrepo-1-aaaaaaa-1", Owner: "WalOwner", Repo: "WalRepo", Number: 1, Title: "wal", Status: store.DraftOpen, CreatedAt: base,
+		Findings: []finding.Finding{}, RetryDrops: []string{}}
+	data, err := json.Marshal(draft)
+	if err != nil {
+		raw.Close()
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`INSERT INTO drafts(id, owner, repo, number, head_sha, status, posting, created_at, data) VALUES (?, 'walowner', 'walrepo', 1, 'aaaaaaa1', ?, 0, ?, ?)`,
+		draft.ID, store.DraftOpen, ms(base), string(data)); err != nil {
+		raw.Close()
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`INSERT INTO jobs(id, kind, repo, number, head_sha, status, created_at, started_at, finished_at) VALUES (1, 'watch', 'walowner/walrepo', 1, 'aaaaaaa1', 'done', ?, ?, ?)`,
+		ms(base), ms(base.Add(time.Minute)), ms(base.Add(2*time.Minute))); err != nil {
+		raw.Close()
+		t.Fatal(err)
+	}
+
+	stateDir := migrateStateDir(t)
+	dbBytes, err := os.ReadFile(stageDB)
+	if err != nil {
+		raw.Close()
+		t.Fatal(err)
+	}
+	walBytes, err := os.ReadFile(stageDB + "-wal")
+	if err != nil || len(walBytes) == 0 {
+		raw.Close()
+		t.Fatalf("expected non-empty staging -wal: len=%d err=%v", len(walBytes), err)
+	}
+	_ = raw.Close()
+
+	if err := os.WriteFile(filepath.Join(stateDir, "margo.db"), dbBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stateDir, "margo.db-wal"), walBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Pre-create a colliding -wal target only, verifying suffix collision checks all 3 files.
+	if err := os.WriteFile(filepath.Join(stateDir, "margo.db.migrated-wal"), []byte("prior-wal"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var lines []string
+	if err := migrateLegacy(context.Background(), stateDir, testLogf(&lines)); err != nil {
+		t.Fatalf("WAL migrateLegacy failed: %v", err)
+	}
+	st, err := state.Open(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc, found, err := st.LoadPR(state.NewPRKey("walowner", "walrepo", 1))
+	if err != nil || !found || len(doc.Drafts) != 1 || doc.Drafts[0].ID != draft.ID {
+		t.Fatalf("WAL draft not imported: found=%v err=%v doc=%+v", found, err, doc)
+	}
+	for _, gone := range []string{"margo.db", "margo.db-wal", "margo.db-shm", "import-in-progress"} {
+		if _, err := os.Stat(filepath.Join(stateDir, gone)); !os.IsNotExist(err) {
+			t.Errorf("%s left behind after WAL migration: %v", gone, err)
+		}
+	}
+	priorWal, err := os.ReadFile(filepath.Join(stateDir, "margo.db.migrated-wal"))
+	if err != nil || string(priorWal) != "prior-wal" {
+		t.Errorf("existing margo.db.migrated-wal clobbered: %q %v", priorWal, err)
+	}
+	matches, err := filepath.Glob(filepath.Join(stateDir, "margo.db.migrated-*-wal"))
+	if err != nil || len(matches) != 1 {
+		t.Errorf("expected suffixed -wal migration artifact, got %v %v", matches, err)
+	}
+}
+
+func TestConfigLoadersRaw(t *testing.T) {
+	configDir := t.TempDir()
+	t.Cleanup(store.SetConfigDirForTest(configDir))
+	rawContent := `{"model":"m","unknown_setting":true}`
+	if err := os.WriteFile(filepath.Join(configDir, "config.json"), []byte(rawContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, rev, err := store.LoadConfigRevision()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, configFile, _ := configLoaders(cfg, rev, io.Discard)
+	if configFile.Raw == nil {
+		t.Fatal("configFile.Raw is nil")
+	}
+	got, err := configFile.Raw()
+	if err != nil {
+		t.Fatalf("configFile.Raw() err: %v", err)
+	}
+	if string(got) != rawContent {
+		t.Fatalf("configFile.Raw() = %q, want %q", got, rawContent)
+	}
+	unknown, err := store.UnknownConfigKeys(got)
+	if err != nil || len(unknown) != 1 || unknown[0].Path != "unknown_setting" {
+		t.Fatalf("UnknownConfigKeys = %+v, %v", unknown, err)
+	}
+}
