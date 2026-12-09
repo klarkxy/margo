@@ -42,7 +42,6 @@ type dohnaPalette struct {
 	TickerText   ui.Color
 	TagBg        ui.Color
 	TagText      ui.Color
-	GhostText    ui.Color
 	StripeA      ui.Color
 	StripeB      ui.Color
 	HalftoneDot  ui.Color
@@ -67,7 +66,6 @@ var darkPalette = dohnaPalette{
 	TickerText:   ui.Hex("#C7C2E2"),
 	TagBg:        ui.Hex("#1D1A34"),
 	TagText:      ui.Hex("#00E5FF"),
-	GhostText:    ui.Hex("#FFFFFF").Alpha(0.055),
 	StripeA:      ui.Hex("#FCEE0A").Alpha(0.13),
 	StripeB:      ui.Hex("#FF1E7E").Alpha(0.13),
 	HalftoneDot:  ui.Hex("#FF1E7E").Alpha(0.14),
@@ -92,7 +90,6 @@ var lightPalette = dohnaPalette{
 	TickerText:   ui.Hex("#D8D4EE"),
 	TagBg:        ui.Hex("#211E38"),
 	TagText:      ui.Hex("#00E5FF"),
-	GhostText:    ui.Hex("#131124").Alpha(0.06),
 	StripeA:      ui.Hex("#131124").Alpha(0.06),
 	StripeB:      ui.Hex("#E8126E").Alpha(0.09),
 	HalftoneDot:  ui.Hex("#E8126E").Alpha(0.11),
@@ -472,31 +469,22 @@ func dohnaSlantMeter(c *ui.Context, ratio float32, width, height float32, accent
 	})
 }
 
-// dohnaPageHero builds a magazine-poster page header with tilted sticker, bold title,
-// ghost watermark word, and an optional right-side action group.
-func dohnaPageHero(c *ui.Context, sticker, title, ghost string, actions func()) {
+func dohnaPageBar(c *ui.Context, leading, actions func()) {
 	pal := dohnaPal(c)
 	ui.Row(c).
 		FillWidth().
 		Padding(0, 0, 14, 0).
 		BorderWidth(0, 0, 1, 0).
 		BorderColor(pal.Border).
-		AlignItems(ui.End).
+		AlignItems(ui.Center).
 		Gap(14).
 		Wrap().
 		Shrink(0).
 		Children(func() {
-			ui.Column(c).Gap(6).Shrink(0).Children(func() {
-				dohnaStickerShadow(c, sticker, dohnaYellow, dohnaInk, dohnaMagenta, -1.8)
-				ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, title).FontSize(26).Bold().LetterSpacing(-0.3).TextColor(pal.Text)
-					ui.Text(c, "//").FontSize(24).Bold().TextColor(dohnaMagenta)
-				})
-			})
-			ui.Spacer(c)
-			if ghost != "" {
-				ui.Text(c, ghost).FontSize(42).Bold().LetterSpacing(2).TextColor(pal.GhostText).NoWrap()
+			if leading != nil {
+				ui.Row(c).Gap(10).AlignItems(ui.Center).Wrap().Children(leading)
 			}
+			ui.Spacer(c)
 			if actions != nil {
 				ui.Row(c).Gap(10).AlignItems(ui.Center).Wrap().Children(actions)
 			}
@@ -833,9 +821,10 @@ func dohnaBarChart(c *ui.Context, items []dohnaBarItem, maxVal float64, height f
 }
 
 // dohnaChoiceTile renders a chamfered card with click-to-select slanted value pills.
-func dohnaChoiceTile(c *ui.Context, label string, value *string, fallback string, options [][2]string) bool {
+func dohnaChoiceTile(c *ui.Context, label string, value *string, fallback, subtitle string, options [][2]string) bool {
 	pal := dohnaPal(c)
-	cur := strings.TrimSpace(*value)
+	explicit := strings.TrimSpace(*value)
+	cur := explicit
 	if cur == "" {
 		cur = fallback
 	}
@@ -850,9 +839,12 @@ func dohnaChoiceTile(c *ui.Context, label string, value *string, fallback string
 		}).
 		Children(func() {
 			ui.Text(c, label).FontSize(12).Bold().LetterSpacing(0.3).TextColor(pal.Muted).NoWrap()
+			if explicit == "" && subtitle != "" {
+				ui.Text(c, subtitle).FontSize(10.5).TextColor(pal.Dim).MaxLines(1).Ellipsis("...")
+			}
 			matched := false
 			for _, opt := range options {
-				if cur == opt[0] {
+				if choiceValuesEqual(cur, opt[0]) {
 					matched = true
 					break
 				}
@@ -860,11 +852,12 @@ func dohnaChoiceTile(c *ui.Context, label string, value *string, fallback string
 			ui.Row(c).FillWidth().Wrap().Gap(6).Children(func() {
 				for _, opt := range options {
 					optVal, optLbl := opt[0], opt[1]
+					selected := choiceValuesEqual(cur, optVal)
 					variant := variantSecondary
-					if cur == optVal {
+					if selected {
 						variant = variantMagenta
 					}
-					if dohnaButtonSmall(c, optLbl, variant).Clicked() && *value != optVal {
+					if dohnaButtonSmall(c, optLbl, variant).Clicked() && !selected {
 						*value = optVal
 						changed = true
 					}
@@ -875,4 +868,15 @@ func dohnaChoiceTile(c *ui.Context, label string, value *string, fallback string
 			})
 		})
 	return changed
+}
+
+func choiceValuesEqual(a, b string) bool {
+	a = strings.TrimSpace(a)
+	b = strings.TrimSpace(b)
+	if ad, err := time.ParseDuration(a); err == nil {
+		if bd, err := time.ParseDuration(b); err == nil {
+			return ad == bd
+		}
+	}
+	return a == b
 }

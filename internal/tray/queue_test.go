@@ -25,6 +25,11 @@ func TestQueueJobDetail(t *testing.T) {
 		unknown bool
 	}{
 		{
+			name: "first retry",
+			job:  store.Job{Kind: store.JobKindQueued, Status: store.JobStatusQueued, Attempts: 1, NotBefore: &notBefore},
+			want: "Attempts: 1 · Not before: 2030-01-02 03:05:05",
+		},
+		{
 			name: "retry",
 			job:  store.Job{Kind: store.JobKindQueued, Status: store.JobStatusQueued, Attempts: 2, NotBefore: &notBefore},
 			want: "Attempts: 2 · Not before: 2030-01-02 03:05:05",
@@ -32,12 +37,11 @@ func TestQueueJobDetail(t *testing.T) {
 		{
 			name: "debounced watch",
 			job:  store.Job{Kind: store.JobKindWatch, Status: store.JobStatusQueued, NotBefore: &notBefore},
-			want: "Attempts: 0 · Not before: 2030-01-02 03:05:05",
+			want: "Not before: 2030-01-02 03:05:05",
 		},
 		{
 			name: "no persisted delay",
 			job:  store.Job{Kind: store.JobKindQueued, Status: store.JobStatusQueued},
-			want: "Attempts: 0",
 		},
 		{
 			name: "running service job with old delay and heartbeat",

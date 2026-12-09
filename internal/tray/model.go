@@ -350,6 +350,7 @@ type Model struct {
 	customProvOpen      bool
 	customLabelOpen     bool
 	advRepoRulesOpen    bool
+	doctorOpen          bool
 
 	// UI-thread-only config editor state (never mutated by background goroutines).
 	cfgFormInit      bool
@@ -2256,17 +2257,16 @@ func (m *Model) WindowVisible() bool {
 }
 
 // EffectiveFallback returns the effective value for an unset config form field,
-// annotated with its source, or the literal last-resort fallback when the
-// effective settings could not be loaded.
-func (m *Model) EffectiveFallback(key, literal string) string {
+// or the literal last-resort fallback when the effective settings could not be loaded.
+func (m *Model) EffectiveFallback(key, literal string) (value, source string) {
 	m.mu.Lock()
 	setting, ok := m.effectiveSettings[key]
 	err := m.effectiveErr
 	m.mu.Unlock()
 	if !ok || err != nil {
-		return literal
+		return literal, ""
 	}
-	return setting.Value + " (" + setting.Source + ")"
+	return setting.Value, setting.Source
 }
 
 // UnknownConfigKeys exposes the unknown keys reported by the service.

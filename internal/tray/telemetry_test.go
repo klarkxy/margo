@@ -3,10 +3,12 @@ package tray
 import (
 	"context"
 	"errors"
+	"image"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/store"
@@ -43,15 +45,20 @@ func TestTelemetryKPIScopeAndLabels(t *testing.T) {
 	if val != "75.0%" {
 		t.Fatalf("success value = %q, want 75.0%%", val)
 	}
-	for _, want := range []string{"3/4", "ERR 1", "RUN 1", "Q 2", "CXL 1"} {
+	for _, want := range []string{"3/4", "Failed 1"} {
 		if !strings.Contains(sub, want) {
 			t.Fatalf("success sub %q missing %q", sub, want)
+		}
+	}
+	for _, unwanted := range []string{"RUN 1", "Q 2", "CXL 1"} {
+		if strings.Contains(sub, unwanted) {
+			t.Fatalf("success sub %q should omit %q", sub, unwanted)
 		}
 	}
 
 	// Zero finished jobs with queued jobs must show "--", not 0%.
 	queuedOnlyVal, queuedOnlySub := m.telemetrySuccessKPI(api.Metrics{TotalJobs: 2, QueuedJobs: 2}, loaded)
-	if queuedOnlyVal != "--" || !strings.Contains(queuedOnlySub, "0/0") || !strings.Contains(queuedOnlySub, "Q 2") {
+	if queuedOnlyVal != "--" || !strings.Contains(queuedOnlySub, "0/0") || strings.Contains(queuedOnlySub, "Q 2") {
 		t.Fatalf("queued-only success KPI = (%q, %q)", queuedOnlyVal, queuedOnlySub)
 	}
 
@@ -60,13 +67,13 @@ func TestTelemetryKPIScopeAndLabels(t *testing.T) {
 		t.Fatalf("en uAvgSpeed = %q, want end-to-end label", m.Text("uAvgSpeed"))
 	}
 	speedVal, speedSub := m.telemetrySpeedKPI(metrics, loaded)
-	if speedVal != "32.0 tok/s" || !strings.Contains(speedSub, "E2E avg") {
+	if speedVal != "32.0 tok/s" || !strings.Contains(speedSub, "Avg duration") {
 		t.Fatalf("speed KPI = (%q, %q)", speedVal, speedSub)
 	}
 
 	// Partial usage coverage uses finished jobs (2/4) so canceled jobs with usage don't dilute the gap.
 	tokVal, tokSub := m.telemetryTokensKPI(metrics, loaded)
-	if tokVal != "2.4K" || !strings.Contains(tokSub, "2/4 (2 missing)") {
+	if tokVal != "2.4K" || !strings.Contains(tokSub, "In 2.0K · Out 400") || strings.Contains(tokSub, "2/4") {
 		t.Fatalf("partial tokens KPI = (%q, %q)", tokVal, tokSub)
 	}
 	gap := m.telemetryUsageGapLine(metrics)
@@ -85,7 +92,7 @@ func TestTelemetryKPIScopeAndLabels(t *testing.T) {
 		t.Fatalf("missing-usage cache KPI = %q, want '--'", missCacheVal)
 	}
 
-	// Unloaded initial state says loading instead of confirmed "no data" or "0/0 · ERR 0".
+	// Unloaded initial state says loading instead of confirmed "no data" or "0/0".
 	unloaded := panelFreshness{}
 	loadLine, loadStale := m.telemetryFreshnessLine(unloaded)
 	if loadStale || !strings.Contains(loadLine, "Loading") {
@@ -100,7 +107,7 @@ func TestTelemetryKPIScopeAndLabels(t *testing.T) {
 		t.Fatalf("unloaded success KPI = (%q, %q)", loadSuccVal, loadSuccSub)
 	}
 
-	// Initial fetch error before any load must show "--" (not "Loading" or "0/0 · ERR 0").
+	// Initial fetch error before any load must show "--" (not "Loading" or "0/0").
 	initErr := panelFreshness{err: errors.New("connection refused")}
 	errTokVal, errTokSub := m.telemetryTokensKPI(api.Metrics{}, initErr)
 	if errTokVal != "--" || errTokSub != "--" {
@@ -119,7 +126,7 @@ func TestTelemetryKPIScopeAndLabels(t *testing.T) {
 		CacheHitRate: 0.75,
 	}
 	legTokVal, legTokSub := m.telemetryTokensKPI(legacy, loaded)
-	if legTokVal != "2.4K" || !strings.Contains(legTokSub, "IN 2.0K / OUT 400") {
+	if legTokVal != "2.4K" || !strings.Contains(legTokSub, "In 2.0K · Out 400") {
 		t.Fatalf("legacy tokens KPI = (%q, %q)", legTokVal, legTokSub)
 	}
 	legCacheVal, _ := m.telemetryCacheKPI(legacy, loaded)
@@ -157,7 +164,7 @@ func TestTelemetryFreshnessStaleAndRecovery(t *testing.T) {
 		t.Fatalf("initial metricsLoadState = %+v, want fresh with timestamp", initial)
 	}
 	line, stale := m.telemetryFreshnessLine(initial)
-	if stale || !strings.Contains(line, "Recorded PR jobs only") || !strings.Contains(line, initial.lastSuccess.Local().Format("2006-01-02 15:04:05")) {
+	if stale || line != "" {
 		t.Fatalf("freshness line = (%q, stale=%v)", line, stale)
 	}
 
@@ -224,4 +231,123 @@ func TestDoctorRowMetaIncludesProtocolTimeAndSanitizedError(t *testing.T) {
 	if proto2 != "--" || checkedAt2 != "Probe time unknown" || errSummary2 != "" {
 		t.Fatalf("zero doctorRowMeta = (%q, %q, %q)", proto2, checkedAt2, errSummary2)
 	}
+}
+
+func imageHasApproxRGB(img *image.RGBA, r, g, b uint8) bool {
+	diff := func(a, b uint8) uint8 {
+		if a > b {
+			return a - b
+		}
+		return b - a
+	}
+	for i := 0; i < len(img.Pix); i += 4 {
+		if img.Pix[i+3] < 200 {
+			continue
+		}
+		if diff(img.Pix[i], r) <= 4 && diff(img.Pix[i+1], g) <= 4 && diff(img.Pix[i+2], b) <= 4 {
+			return true
+		}
+	}
+	return false
+}
+
+func TestTelemetryDoctorPanelCollapsedHighlightAndEmptyState(t *testing.T) {
+	newModel := func() *Model {
+		m := NewModel(&fakeClient{status: api.Status{Language: "en"}})
+		if _, err := m.Refresh(context.Background()); err != nil {
+			t.Fatalf("refresh: %v", err)
+		}
+		return m
+	}
+
+	t.Run("collapsed failure highlights coral and expands on click", func(t *testing.T) {
+		m := newModel()
+		metrics := api.Metrics{
+			Doctor: []store.DoctorResult{
+				{Provider: "openai", Model: "gpt-5", SystemOK: true, ToolsOK: true, CacheOK: true},
+				{Provider: "anthropic", Model: "claude-sonnet", SystemOK: true, ToolsOK: false, CacheOK: true, Error: "tool check failed"},
+			},
+		}
+		view := ui.NewTester(func(c *ui.Context) {
+			m.telemetryDoctorPanel(c, darkPalette, metrics)
+		}, 700, 320)
+		if !view.HasText("2 probes · 1 failed") {
+			t.Fatalf("collapsed failure summary missing: %v", view.Texts())
+		}
+		if view.HasText("gpt-5") {
+			t.Fatal("probe cards should stay hidden while collapsed")
+		}
+		img := view.Image()
+		if !imageHasApproxRGB(img, 0xFF, 0x2E, 0x55) {
+			t.Fatal("collapsed failure panel should render coral accent/summary highlight")
+		}
+		if imageHasApproxRGB(img, 0x2B, 0xFF, 0x88) {
+			t.Fatal("collapsed failure panel should not render lime accent")
+		}
+		if err := view.Click("2 probes · 1 failed"); err != nil {
+			t.Fatalf("expand doctor panel: %v", err)
+		}
+		if !m.doctorOpen || !view.HasText("gpt-5") || !view.HasText("claude-sonnet") {
+			t.Fatalf("clicking summary did not expand probe cards: open=%v texts=%v", m.doctorOpen, view.Texts())
+		}
+	})
+
+	t.Run("collapsed healthy uses lime accent without coral", func(t *testing.T) {
+		m := newModel()
+		metrics := api.Metrics{
+			Doctor: []store.DoctorResult{
+				{Provider: "openai", Model: "gpt-5", SystemOK: true, ToolsOK: true, CacheOK: true},
+			},
+		}
+		view := ui.NewTester(func(c *ui.Context) {
+			m.telemetryDoctorPanel(c, darkPalette, metrics)
+		}, 700, 260)
+		if !view.HasText("1 probes") {
+			t.Fatalf("collapsed healthy summary missing: %v", view.Texts())
+		}
+		img := view.Image()
+		if !imageHasApproxRGB(img, 0x2B, 0xFF, 0x88) {
+			t.Fatal("healthy panel should render lime accent")
+		}
+		if imageHasApproxRGB(img, 0xFF, 0x2E, 0x55) {
+			t.Fatal("healthy collapsed panel should not render coral highlight")
+		}
+	})
+
+	t.Run("empty doctor has no collapsible toggle", func(t *testing.T) {
+		m := newModel()
+		view := ui.NewTester(func(c *ui.Context) {
+			m.telemetryDoctorPanel(c, darkPalette, api.Metrics{})
+		}, 700, 200)
+		if !view.HasText(m.Text("ovDoctorHealth")) || !view.HasText(m.Text("ovNoDoctor")) {
+			t.Fatalf("empty doctor panel texts = %v", view.Texts())
+		}
+		if view.HasText("0 probes") {
+			t.Fatal("empty doctor panel should not render 0 probes summary")
+		}
+		for _, node := range view.AccessAll() {
+			if node.Role == ui.RoleButton {
+				t.Fatalf("empty doctor panel should not render an expandable button: %+v", node)
+			}
+		}
+	})
+
+	t.Run("empty doctor with error highlights coral without toggle", func(t *testing.T) {
+		m := newModel()
+		view := ui.NewTester(func(c *ui.Context) {
+			m.telemetryDoctorPanel(c, darkPalette, api.Metrics{DoctorError: "probe timeout"})
+		}, 700, 200)
+		if !view.HasText("probe timeout") || view.HasText(m.Text("ovNoDoctor")) {
+			t.Fatalf("empty doctor error texts = %v", view.Texts())
+		}
+		img := view.Image()
+		if !imageHasApproxRGB(img, 0xFF, 0x2E, 0x55) || imageHasApproxRGB(img, 0x2B, 0xFF, 0x88) {
+			t.Fatal("empty doctor error panel should highlight coral instead of lime")
+		}
+		for _, node := range view.AccessAll() {
+			if node.Role == ui.RoleButton {
+				t.Fatalf("empty doctor error panel should not render an expandable button: %+v", node)
+			}
+		}
+	})
 }
