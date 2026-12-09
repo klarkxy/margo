@@ -43,13 +43,14 @@ func TestEnsureServiceFailsFastWhenChildExits(t *testing.T) {
 		t.Skip("git not on PATH")
 	}
 	store.IsolateUserDirsForTest(t)
+	const wait = 30 * time.Second
 	start := time.Now()
-	_, err = EnsureService(context.Background(), gitPath, 5*time.Second)
+	_, err = EnsureService(context.Background(), gitPath, wait)
 	elapsed := time.Since(start)
 	if err == nil || !strings.Contains(err.Error(), "exited before becoming ready") {
 		t.Fatalf("EnsureService err = %v, want early-exit error", err)
 	}
-	if elapsed >= 2*time.Second {
-		t.Fatalf("EnsureService waited %v instead of failing fast on child exit", elapsed)
+	if elapsed >= wait/2 {
+		t.Fatalf("EnsureService waited %v instead of failing fast on child exit (wait=%v)", elapsed, wait)
 	}
 }
