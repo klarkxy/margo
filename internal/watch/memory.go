@@ -25,3 +25,14 @@ func (m *MemoryPullsCache) SavePullsCache(repo, cache string) error {
 	m.cache[repo] = cache
 	return nil
 }
+
+// Prune removes cached entries for repos not present in keep.
+func (m *MemoryPullsCache) Prune(keep map[string]bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for repo := range m.cache {
+		if !keep[repo] {
+			delete(m.cache, repo)
+		}
+	}
+}

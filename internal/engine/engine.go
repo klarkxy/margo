@@ -8,8 +8,10 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"sort"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -33,15 +35,19 @@ type Watcher interface {
 	BlockedInterval() time.Duration
 }
 
+// ErrStopped is returned by engine control calls made during or after shutdown.
+var ErrStopped = errors.New("engine stopped")
+
 // Attempt is one unit of review work.
 type Attempt struct {
-	ID      string
-	PR      state.PRKey
-	Head    string
-	Trigger policy.Trigger
-	Retry   int
-	Params  state.ReviewParams
-	Gen     uint64
+	ID        string
+	PR        state.PRKey
+	Head      string
+	Trigger   policy.Trigger
+	Retry     int
+	RequestID string
+	Params    state.ReviewParams
+	Gen       uint64
 }
 
 // Progress reports executor progress.
@@ -84,24 +90,26 @@ func (realClock) AfterFunc(d time.Duration, f func()) (stop func() bool) {
 }
 
 type Options struct {
-	Store      *state.Store
-	Book       *state.Book
-	Watcher    Watcher
-	Executor   Executor
-	Publisher  Publisher
-	LoadConfig func() (store.Config, error)
-	Pool       *review.WorkerPool
-	Clock      Clock
-	Logf       func(format string, args ...any)
-	OnPriority func(cfg store.Config)
+	Store         *state.Store
+	Book          *state.Book
+	Watcher       Watcher
+	Executor      Executor
+	Publisher     Publisher
+	LoadConfig    func() (store.Config, error)
+	Pool          *review.WorkerPool
+	Clock         Clock
+	Logf          func(format string, args ...any)
+	OnPriority    func(cfg store.Config)
+	ShutdownGrace time.Duration
 }
 
 type cancelCause string
 
 const (
-	causeStopped    cancelCause = "stopped"
-	causeSuperseded cancelCause = "superseded"
-	causeShutdown   cancelCause = "shutdown"
+	causeStopped      cancelCause = "stopped"
+	causeUserCanceled cancelCause = "user_canceled"
+	causeSuperseded   cancelCause = "superseded"
+	causeShutdown     cancelCause = "shutdown"
 )
 
 type runningAttempt struct {
@@ -167,61 +175,73 @@ type PRView struct {
 }
 
 type AttemptView struct {
-	ID          string             `json:"id"`
-	PR          string             `json:"pr"`
-	Head        string             `json:"head,omitempty"`
-	Trigger     policy.Trigger     `json:"trigger,omitempty"`
-	Retry       int                `json:"retry,omitempty"`
-	Stage       string             `json:"stage,omitempty"`
-	StageAt     time.Time          `json:"stage_at,omitempty,omitzero"`
-	StartedAt   time.Time          `json:"started_at,omitempty,omitzero"`
-	FinishedAt  time.Time          `json:"finished_at,omitempty,omitzero"`
-	Outcome     string             `json:"outcome"`
-	ErrorClass  policy.ErrorClass  `json:"error_class,omitempty"`
-	Error       string             `json:"error,omitempty"`
-	DraftID     string             `json:"draft_id,omitempty"`
-	Model       string             `json:"model,omitempty"`
-	ModelSource string             `json:"model_source,omitempty"`
-	LogDir      string             `json:"log_dir,omitempty"`
-	Usage       *state.Usage       `json:"usage,omitempty"`
-	Perf        *state.Perf        `json:"perf,omitempty"`
-	Publish     *state.Publication `json:"publish,omitempty"`
+	ID          string              `json:"id"`
+	PR          string              `json:"pr"`
+	Head        string              `json:"head,omitempty"`
+	Trigger     policy.Trigger      `json:"trigger,omitempty"`
+	Retry       int                 `json:"retry,omitempty"`
+	Params      *state.ReviewParams `json:"params,omitempty"`
+	Stage       string              `json:"stage,omitempty"`
+	StageAt     time.Time           `json:"stage_at,omitempty,omitzero"`
+	StartedAt   time.Time           `json:"started_at,omitempty,omitzero"`
+	FinishedAt  time.Time           `json:"finished_at,omitempty,omitzero"`
+	Outcome     string              `json:"outcome"`
+	ErrorClass  policy.ErrorClass   `json:"error_class,omitempty"`
+	Error       string              `json:"error,omitempty"`
+	DraftID     string              `json:"draft_id,omitempty"`
+	Model       string              `json:"model,omitempty"`
+	ModelSource string              `json:"model_source,omitempty"`
+	LogDir      string              `json:"log_dir,omitempty"`
+	Usage       *state.Usage        `json:"usage,omitempty"`
+	Perf        *state.Perf         `json:"perf,omitempty"`
+	Publish     *state.Publication  `json:"publish,omitempty"`
 }
 
 // Engine is the runtime actor.
 type Engine struct {
-	store      *state.Store
-	book       *state.Book
-	watcher    Watcher
-	executor   Executor
-	publisher  Publisher
-	loadConfig func() (store.Config, error)
-	pool       *review.WorkerPool
-	clock      Clock
-	logf       func(format string, args ...any)
-	onPriority func(cfg store.Config)
+	store         *state.Store
+	book          *state.Book
+	watcher       Watcher
+	executor      Executor
+	publisher     Publisher
+	loadConfig    func() (store.Config, error)
+	pool          *review.WorkerPool
+	clock         Clock
+	logf          func(format string, args ...any)
+	onPriority    func(cfg store.Config)
+	shutdownGrace time.Duration
 
 	events   chan func()
 	snapshot atomic.Pointer[Snapshot]
 
 	// actor-owned state
-	cfg         store.Config
-	settings    store.WatchSettings
-	haveConfig  bool
-	paused      bool
-	me          string
-	breaker     *policy.Breaker
-	prs         map[state.PRKey]*prState
-	ready       []state.PRKey
-	attempts    map[string]*AttemptView // all views by ID
-	order       []string                // attempt IDs in start order
-	watchStarts []time.Time
-	polling     bool
-	pollTimer   func() bool
-	version     uint64
-	loggedOnce  map[string]bool
-	shutdown    bool
-	loopDone    chan struct{}
+	cfg                  store.Config
+	settings             store.WatchSettings
+	haveConfig           bool
+	paused               bool
+	me                   string
+	breaker              *policy.Breaker
+	prs                  map[state.PRKey]*prState
+	attempts             map[string]*AttemptView // all views by ID
+	order                []string                // attempt IDs in start order
+	watchStarts          []time.Time
+	polling              bool
+	pollTimer            func() bool
+	loggedOnce           map[string]string
+	recoveryFailed       bool
+	shutdown             bool
+	shutdownGraceExpired bool
+	shutdownGraceTimer   *time.Timer
+	inFlightPubs         int
+	loopDone             chan struct{}
+
+	bgCtx        context.Context
+	bgCancel     context.CancelFunc
+	pubCtx       context.Context
+	pubCancel    context.CancelFunc
+	bgWG         sync.WaitGroup
+	pubWG        sync.WaitGroup
+	cleaningLogs atomic.Bool
 }
 
 func New(opts Options) (*Engine, error) {
@@ -240,23 +260,34 @@ func New(opts Options) (*Engine, error) {
 	if opts.Pool == nil {
 		opts.Pool = review.NewWorkerPool(2)
 	}
+	shutdownGrace := opts.ShutdownGrace
+	if shutdownGrace <= 0 {
+		shutdownGrace = 15 * time.Second
+	}
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+	pubCtx, pubCancel := context.WithCancel(context.Background())
 	e := &Engine{
-		store:      opts.Store,
-		book:       opts.Book,
-		watcher:    opts.Watcher,
-		executor:   opts.Executor,
-		publisher:  opts.Publisher,
-		loadConfig: opts.LoadConfig,
-		pool:       opts.Pool,
-		clock:      opts.Clock,
-		logf:       opts.Logf,
-		onPriority: opts.OnPriority,
-		events:     make(chan func(), 512),
-		breaker:    policy.NewBreaker(),
-		prs:        map[state.PRKey]*prState{},
-		attempts:   map[string]*AttemptView{},
-		loggedOnce: map[string]bool{},
-		loopDone:   make(chan struct{}),
+		store:         opts.Store,
+		book:          opts.Book,
+		watcher:       opts.Watcher,
+		executor:      opts.Executor,
+		publisher:     opts.Publisher,
+		loadConfig:    opts.LoadConfig,
+		pool:          opts.Pool,
+		clock:         opts.Clock,
+		logf:          opts.Logf,
+		onPriority:    opts.OnPriority,
+		shutdownGrace: shutdownGrace,
+		events:        make(chan func(), 512),
+		breaker:       policy.NewBreaker(),
+		prs:           map[state.PRKey]*prState{},
+		attempts:      map[string]*AttemptView{},
+		loggedOnce:    map[string]string{},
+		loopDone:      make(chan struct{}),
+		bgCtx:         bgCtx,
+		bgCancel:      bgCancel,
+		pubCtx:        pubCtx,
+		pubCancel:     pubCancel,
 	}
 	e.publishSnapshot("starting")
 	return e, nil
@@ -267,11 +298,12 @@ func (e *Engine) Book() *state.Book { return e.book }
 
 func (e *Engine) logOnce(key, format string, args ...any) {
 	// called from the actor only
-	if e.loggedOnce[key] {
+	msg := fmt.Sprintf(format, args...)
+	if e.loggedOnce[key] == msg {
 		return
 	}
-	e.loggedOnce[key] = true
-	e.logf(format, args...)
+	e.loggedOnce[key] = msg
+	e.logf("%s", msg)
 }
 
 // Snapshot returns the latest published snapshot; it never blocks.
@@ -281,6 +313,12 @@ func (e *Engine) Snapshot() *Snapshot {
 
 func newAttemptID(now time.Time) string {
 	var buf [4]byte
+	_, _ = rand.Read(buf[:])
+	return fmt.Sprintf("%013x%s", now.UnixMilli(), hex.EncodeToString(buf[:]))
+}
+
+func newRequestID(now time.Time) string {
+	var buf [8]byte
 	_, _ = rand.Read(buf[:])
 	return fmt.Sprintf("%013x%s", now.UnixMilli(), hex.EncodeToString(buf[:]))
 }

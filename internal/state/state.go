@@ -134,6 +134,7 @@ type ReviewParams struct {
 }
 
 type Request struct {
+	ID          string       `json:"id,omitempty"`
 	Params      ReviewParams `json:"params"`
 	RequestedAt time.Time    `json:"requested_at"`
 	Via         string       `json:"via"` // api|cli|tray|legacy
@@ -218,25 +219,27 @@ type AttemptEvent struct {
 	ID string    `json:"id"`
 	At time.Time `json:"at"`
 	// started
-	PR      string        `json:"pr,omitempty"`
-	Head    string        `json:"head,omitempty"`
-	Gen     uint64        `json:"gen,omitempty"`
-	Trigger string        `json:"trigger,omitempty"` // watch|manual|retry
-	Retry   int           `json:"retry,omitempty"`
-	Params  *ReviewParams `json:"params,omitempty"`
+	PR        string        `json:"pr,omitempty"`
+	Head      string        `json:"head,omitempty"`
+	Gen       uint64        `json:"gen,omitempty"`
+	Trigger   string        `json:"trigger,omitempty"` // watch|manual|retry
+	Retry     int           `json:"retry,omitempty"`
+	RequestID string        `json:"request_id,omitempty"`
+	Params    *ReviewParams `json:"params,omitempty"`
 	// finished
-	Outcome     string           `json:"outcome,omitempty"`
-	ErrorClass  string           `json:"error_class,omitempty"`
-	Error       string           `json:"error,omitempty"`
-	Stage       string           `json:"stage,omitempty"`
-	Stages      map[string]int64 `json:"stages,omitempty"`
-	Model       string           `json:"model,omitempty"`
-	ModelSource string           `json:"model_source,omitempty"`
-	DraftID     string           `json:"draft,omitempty"`
-	LogDir      string           `json:"log_dir,omitempty"`
-	Usage       *Usage           `json:"usage,omitempty"`
-	Perf        *Perf            `json:"perf,omitempty"`
-	Legacy      *Legacy          `json:"legacy,omitempty"`
+	Outcome      string           `json:"outcome,omitempty"`
+	UserCanceled bool             `json:"user_canceled,omitempty"`
+	ErrorClass   string           `json:"error_class,omitempty"`
+	Error        string           `json:"error,omitempty"`
+	Stage        string           `json:"stage,omitempty"`
+	Stages       map[string]int64 `json:"stages,omitempty"`
+	Model        string           `json:"model,omitempty"`
+	ModelSource  string           `json:"model_source,omitempty"`
+	DraftID      string           `json:"draft,omitempty"`
+	LogDir       string           `json:"log_dir,omitempty"`
+	Usage        *Usage           `json:"usage,omitempty"`
+	Perf         *Perf            `json:"perf,omitempty"`
+	Legacy       *Legacy          `json:"legacy,omitempty"`
 	// published
 	Publish *Publication `json:"publish,omitempty"`
 }

@@ -93,11 +93,12 @@ func New(t testing.TB, opts Options) *Harness {
 		Dir:       dir,
 	}
 	e, err := engine.New(engine.Options{
-		Store:     st,
-		Book:      book,
-		Watcher:   h.Watcher,
-		Executor:  h.Executor,
-		Publisher: h.Publisher,
+		Store:         st,
+		Book:          book,
+		Watcher:       h.Watcher,
+		Executor:      h.Executor,
+		Publisher:     h.Publisher,
+		ShutdownGrace: 100 * time.Millisecond,
 		LoadConfig: func() (store.Config, error) {
 			return h.Cfg, nil
 		},

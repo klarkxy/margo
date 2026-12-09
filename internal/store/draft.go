@@ -1,10 +1,7 @@
 package store
 
 import (
-	"encoding/json"
 	"errors"
-	"fmt"
-	"strings"
 	"time"
 
 	"github.com/klarkxy/margo/internal/diff"
@@ -84,45 +81,6 @@ type Draft struct {
 	Rechecks             []finding.Recheck `json:"rechecks,omitempty"`
 }
 
-func validDraftID(id string) error {
-	if id == "" || strings.ContainsAny(id, `/\`) || strings.Contains(id, "..") {
-		return fmt.Errorf("%w %q", ErrInvalidDraftID, id)
-	}
-	return nil
-}
-
-func normalizeDraftStatus(d *Draft) {
-	if d.Status != "" {
-		return
-	}
-	if d.Posted != nil {
-		d.Status = DraftPosted
-	} else {
-		d.Status = DraftOpen
-	}
-}
-
-func draftJSON(d *Draft) (string, error) {
-	normalizeDraftStatus(d)
-	data, err := json.Marshal(d)
-	if err != nil {
-		return "", err
-	}
-	return string(data), nil
-}
-
-func scanDraft(id string, data string) (Draft, error) {
-	var draft Draft
-	if err := json.Unmarshal([]byte(data), &draft); err != nil {
-		return Draft{}, fmt.Errorf("parse draft %s: %w", id, err)
-	}
-	if draft.ID == "" {
-		draft.ID = id
-	}
-	normalizeDraftStatus(&draft)
-	return draft, nil
-}
-
 type DraftSummary struct {
 	ID               string         `json:"id"`
 	Owner            string         `json:"owner"`
@@ -187,7 +145,3 @@ func SummarizeDraft(draft Draft, posting bool) DraftSummary {
 	}
 	return sum
 }
-
-// ListDraftSummaries returns bounded draft summaries newest first. Rows
-// before the (beforeCreatedAt, beforeID) cursor in the list order are
-// returned when beforeCreatedAt > 0.

@@ -109,6 +109,11 @@ func (w *Watcher) CheckWatchedRepoAccess(ctx context.Context, cfg store.Config, 
 	if w.ProbeAccess(ctx, cfg) {
 		w.RefreshDiscoveredRepos(ctx, cfg, outcome)
 	}
+	if ctx.Err() == nil {
+		w.mu.Lock()
+		w.initialAccessProbed = true
+		w.mu.Unlock()
+	}
 }
 
 func (w *Watcher) ProbeAccess(ctx context.Context, cfg store.Config) bool {
@@ -198,10 +203,14 @@ func (w *Watcher) ProbeRepoAccess(ctx context.Context, repos []store.RepoConfig,
 	if len(repos) == 0 {
 		return false
 	}
+	ghClient := w.GitHub()
+	if ghClient == nil {
+		return false
+	}
 	accessCheck := sync.OnceValue(func() *gh.AccessCheck {
 		identityCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
-		return w.github.NewAccessCheck(identityCtx)
+		return ghClient.NewAccessCheck(identityCtx)
 	})
 	var next atomic.Int64
 	var discoveryInvalidated atomic.Bool
@@ -226,7 +235,7 @@ func (w *Watcher) ProbeRepoAccess(ctx context.Context, repos []store.RepoConfig,
 				unknownVisibility := !unknownUntil.IsZero()
 				w.mu.Unlock()
 				rateLimited := func() bool {
-					remaining, reset, ok := w.github.RateLimit()
+					remaining, reset, ok := ghClient.RateLimit()
 					return ok && remaining < 10 && reset.After(now)
 				}
 				var check *gh.AccessCheck
@@ -279,7 +288,7 @@ func (w *Watcher) ProbeRepoAccess(ctx context.Context, repos []store.RepoConfig,
 				}
 				w.repoAccess[key] = status
 				canReview := status.ReadPulls == gh.AccessAvailable || status.WriteReview == gh.AccessAvailable
-				var visibilityErr error
+				savePrivateInvite := false
 				if explicitWatch[key] && (canReconcile || canReview) {
 					delete(w.pendingReconcile, key)
 				} else if canReconcile && (vanishedPrivate || unknownVisibility) {
@@ -297,7 +306,7 @@ func (w *Watcher) ProbeRepoAccess(ctx context.Context, repos []store.RepoConfig,
 					}
 					w.vanishedPrivate[key] = true
 					delete(w.vanishedUnknown, key)
-					visibilityErr = w.rememberPrivateInvitationLocked(owner, key)
+					savePrivateInvite = true
 				}
 				recovered := previous.Blocked && !status.Blocked
 				readableUnlistedPrivate := (vanishedPrivate || unknownVisibility) && !canReconcile && status.KnownPrivate && canReview
@@ -312,6 +321,10 @@ func (w *Watcher) ProbeRepoAccess(ctx context.Context, repos []store.RepoConfig,
 					}
 				}
 				w.mu.Unlock()
+				var visibilityErr error
+				if savePrivateInvite {
+					visibilityErr = w.rememberPrivateInvitation(owner, key)
+				}
 				w.logOnce("save private invitation for "+key, visibilityErr)
 				if recovered || readableUnlistedPrivate {
 					w.wake()
@@ -321,7 +334,7 @@ func (w *Watcher) ProbeRepoAccess(ctx context.Context, repos []store.RepoConfig,
 	}
 	wg.Wait()
 	if discoveryInvalidated.Load() {
-		w.github.InvalidateAffiliatedRepos()
+		ghClient.InvalidateAffiliatedRepos()
 		return true
 	}
 	return false

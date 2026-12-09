@@ -16,6 +16,33 @@ func (w *Watcher) RefreshDiscoveredRepos(ctx context.Context, cfg store.Config, 
 }
 
 func (w *Watcher) refreshDiscoveredRepos(ctx context.Context, cfg store.Config, outcome *PollOutcome, openReposFn func() (map[string][]string, error)) {
+	owners := WatchedOwners(cfg)
+	activeOwners := make(map[string]bool, len(owners))
+	for _, owner := range owners {
+		activeOwners[strings.ToLower(owner)] = true
+	}
+	w.mu.Lock()
+	for owner := range w.discovered {
+		if !activeOwners[owner] {
+			delete(w.discovered, owner)
+		}
+	}
+	for owner := range w.discoveryAt {
+		if !activeOwners[owner] {
+			delete(w.discoveryAt, owner)
+		}
+	}
+	for owner := range w.discoveryAuthoritative {
+		if !activeOwners[owner] {
+			delete(w.discoveryAuthoritative, owner)
+		}
+	}
+	w.mu.Unlock()
+
+	ghClient := w.GitHub()
+	if ghClient == nil {
+		return
+	}
 	openRepoNames := sync.OnceValues(func() (map[string][]string, error) {
 		if outcome != nil && outcome.OpenPullsErr != nil {
 			return nil, outcome.OpenPullsErr
@@ -25,7 +52,7 @@ func (w *Watcher) refreshDiscoveredRepos(ctx context.Context, cfg store.Config, 
 		}
 		return openReposFn()
 	})
-	for _, owner := range WatchedOwners(cfg) {
+	for _, owner := range owners {
 		key := strings.ToLower(owner)
 		w.mu.Lock()
 		last := w.discoveryAt[key]
@@ -35,7 +62,7 @@ func (w *Watcher) refreshDiscoveredRepos(ctx context.Context, cfg store.Config, 
 		if !due {
 			continue
 		}
-		repos, authoritative, err := w.github.ListOwnerRepos(ctx, owner)
+		repos, authoritative, err := ghClient.ListOwnerRepos(ctx, owner)
 		if err != nil {
 			w.logOnce("discover "+owner, err)
 			if outcome != nil {
@@ -43,6 +70,7 @@ func (w *Watcher) refreshDiscoveredRepos(ctx context.Context, cfg store.Config, 
 			}
 			continue
 		}
+		w.logOnce("discover "+owner, nil)
 		if authoritative && w.owners != nil {
 			byOwner, err := openRepoNames()
 			if err != nil {
@@ -53,6 +81,7 @@ func (w *Watcher) refreshDiscoveredRepos(ctx context.Context, cfg store.Config, 
 				}
 				continue
 			}
+			w.logOnce("read open pulls for "+owner, nil)
 			if err := w.recordOwnerVisibility(owner, repos, byOwner[key], wasAuthoritative); err != nil {
 				w.logOnce("save owner visibility for "+owner, err)
 				if outcome != nil {
@@ -60,6 +89,7 @@ func (w *Watcher) refreshDiscoveredRepos(ctx context.Context, cfg store.Config, 
 				}
 				continue
 			}
+			w.logOnce("save owner visibility for "+owner, nil)
 		}
 		w.mu.Lock()
 		w.discoveryAt[key] = w.now()
@@ -76,8 +106,8 @@ const unknownVisibilityGrace = 10 * time.Minute
 const UnknownVisibilityGrace = unknownVisibilityGrace
 
 func (w *Watcher) recordOwnerVisibility(owner string, repos []gh.Repo, openRepos []string, wasAuthoritative bool) error {
-	w.mu.Lock()
-	defer w.mu.Unlock()
+	w.ownersMu.Lock()
+	defer w.ownersMu.Unlock()
 	prior, err := w.owners.LoadOwnerWatchSnapshot(owner)
 	if err != nil {
 		return err
@@ -93,6 +123,9 @@ func (w *Watcher) recordOwnerVisibility(owner string, repos []gh.Repo, openRepos
 		}
 	}
 	known := map[string]bool{}
+	missingPrivate := map[string]bool{}
+	next := store.OwnerWatchSnapshot{UnknownUntil: map[string]time.Time{}}
+	w.mu.Lock()
 	for _, repo := range w.discovered[strings.ToLower(owner)] {
 		name := strings.ToLower(DiscoveredRepoName(owner, repo))
 		if name != "" {
@@ -104,8 +137,6 @@ func (w *Watcher) recordOwnerVisibility(owner string, repos []gh.Repo, openRepos
 			known[name] = true
 		}
 	}
-	missingPrivate := map[string]bool{}
-	next := store.OwnerWatchSnapshot{UnknownUntil: map[string]time.Time{}}
 	for _, name := range openRepos {
 		if seen[name] || w.pendingReconcile[name] {
 			continue
@@ -129,6 +160,7 @@ func (w *Watcher) recordOwnerVisibility(owner string, repos []gh.Repo, openRepos
 			next.UnknownUntil[name] = deadline
 		}
 	}
+	w.mu.Unlock()
 	for name := range private {
 		next.Private = append(next.Private, name)
 	}
@@ -136,6 +168,8 @@ func (w *Watcher) recordOwnerVisibility(owner string, repos []gh.Repo, openRepos
 	if err := w.owners.SaveOwnerWatchSnapshot(owner, next); err != nil {
 		return err
 	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	if w.vanishedPrivate == nil {
 		w.vanishedPrivate = map[string]bool{}
 	}
@@ -164,10 +198,12 @@ func (w *Watcher) recordOwnerVisibility(owner string, repos []gh.Repo, openRepos
 	return nil
 }
 
-func (w *Watcher) rememberPrivateInvitationLocked(owner, name string) error {
+func (w *Watcher) rememberPrivateInvitation(owner, name string) error {
 	if w.owners == nil {
 		return nil
 	}
+	w.ownersMu.Lock()
+	defer w.ownersMu.Unlock()
 	snapshot, err := w.owners.LoadOwnerWatchSnapshot(owner)
 	if err != nil {
 		return err
@@ -274,6 +310,12 @@ func (w *Watcher) effectiveWatchReposLocked(cfg store.Config) []store.RepoConfig
 }
 
 func (w *Watcher) ConfiguredWatchRepo(cfg store.Config, name string) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.configuredWatchRepoLocked(cfg, name)
+}
+
+func (w *Watcher) configuredWatchRepoLocked(cfg store.Config, name string) bool {
 	owner, _, ok := splitRepo(name)
 	if !ok {
 		return false
@@ -281,8 +323,6 @@ func (w *Watcher) ConfiguredWatchRepo(cfg store.Config, name string) bool {
 	if RepoExcluded(cfg, name) {
 		return false
 	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
 	for _, repo := range w.effectiveWatchReposLocked(cfg) {
 		if strings.EqualFold(repo.Name, name) {
 			return true

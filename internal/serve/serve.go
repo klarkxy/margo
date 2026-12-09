@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -82,7 +83,19 @@ func run(ctx context.Context, logw io.Writer, newGitHub func(context.Context, st
 	}
 	gitx.SetGitHubUser(cfg.GitHub.User)
 	loadRuntimeConfig, configFile, loadForPost := configLoaders(cfg, startupRevision, logw)
-	w := watch.New(watch.Options{GitHub: github, Owners: st, Pulls: watch.NewMemoryPullsCache(), Logf: logf})
+	openReposByOwner := func() (map[string][]string, error) {
+		grouped := map[string][]string{}
+		for _, key := range book.Keys() {
+			if book.Request(key) != nil || book.HasOpenDraft(key) {
+				name := key.FullName()
+				if !slices.Contains(grouped[key.Owner], name) {
+					grouped[key.Owner] = append(grouped[key.Owner], name)
+				}
+			}
+		}
+		return grouped, nil
+	}
+	w := watch.New(watch.Options{GitHub: github, Owners: st, Pulls: watch.NewMemoryPullsCache(), Logf: logf, OpenRepos: openReposByOwner})
 	pool := review.NewWorkerPool(2)
 	var eng *engine.Engine
 	sampler := perf.NewSampler(5*time.Second, 720, func() (workers, limit, running int) {
@@ -125,7 +138,6 @@ func run(ctx context.Context, logw io.Writer, newGitHub func(context.Context, st
 	if err != nil {
 		return err
 	}
-	go sampler.Run(ctx)
 	handler := api.NewServer(api.Backend{
 		Engine: eng, Watcher: w, GitHub: github,
 		Config: loadRuntimeConfig, ConfigFile: configFile, Sampler: sampler,
@@ -135,6 +147,17 @@ func run(ctx context.Context, logw io.Writer, newGitHub func(context.Context, st
 		return err
 	}
 	defer stopServer()
+	samplerCtx, cancelSampler := context.WithCancel(ctx)
+	var samplerWG sync.WaitGroup
+	samplerWG.Add(1)
+	go func() {
+		defer samplerWG.Done()
+		sampler.Run(samplerCtx)
+	}()
+	defer func() {
+		cancelSampler()
+		samplerWG.Wait()
+	}()
 	fmt.Fprintf(logw, "Margo service listening on %s\n", addr)
 	return eng.Run(ctx)
 }

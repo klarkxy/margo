@@ -159,7 +159,7 @@ func gitRun(ctx context.Context, dir string, args ...string) (string, error) {
 			msg = err.Error()
 		}
 		runErr := fmt.Errorf("git %s: %s", strings.Join(args, " "), msg)
-		if gitx.IsNetworkSubcommand(args) && gitx.IsTransientOutput(msg) {
+		if ctx.Err() == nil && gitx.IsNetworkSubcommand(args) && gitx.IsTransientOutput(msg) {
 			return stdout.String(), &gitx.TransientError{Err: runErr}
 		}
 		return stdout.String(), runErr

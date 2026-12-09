@@ -47,6 +47,7 @@ const (
 	ReasonLockedNoAccess   Reason = "locked_no_access"
 	ReasonAlreadyReviewed  Reason = "already_reviewed"
 	ReasonFailed           Reason = "failed"
+	ReasonCanceled         Reason = "canceled"
 	ReasonRetryBackoff     Reason = "retry_backoff"
 	ReasonDebounce         Reason = "debounce"
 	ReasonChecksUnknown    Reason = "checks_unknown"
@@ -109,14 +110,16 @@ type DocFacts struct {
 }
 
 type AttemptSummary struct {
-	ID         string
-	Head       string
-	Trigger    Trigger
-	Retry      int
-	Outcome    string
-	ErrorClass ErrorClass
-	StartedAt  time.Time
-	FinishedAt time.Time
+	ID           string
+	Head         string
+	Trigger      Trigger
+	Retry        int
+	RequestID    string
+	Outcome      string
+	UserCanceled bool
+	ErrorClass   ErrorClass
+	StartedAt    time.Time
+	FinishedAt   time.Time
 }
 
 type Input struct {
@@ -137,13 +140,14 @@ type Input struct {
 }
 
 type Decision struct {
-	Action  Action
-	Reason  Reason
-	Trigger Trigger
-	Head    string
-	Params  state.ReviewParams
-	Retry   int
-	At      time.Time
+	Action    Action
+	Reason    Reason
+	Trigger   Trigger
+	Head      string
+	RequestID string
+	Params    state.ReviewParams
+	Retry     int
+	At        time.Time
 
 	NeedChecks   bool
 	Tracked      bool
@@ -234,8 +238,13 @@ func analyzeSequence(seq []AttemptSummary) seqAnalysis {
 		return seqAnalysis{terminal: true, outcome: last.Outcome}
 	case state.OutcomeTimedOut:
 		return seqAnalysis{terminal: true, outcome: last.Outcome}
+	case state.OutcomeStopped:
+		if last.UserCanceled {
+			return seqAnalysis{terminal: true, outcome: last.Outcome}
+		}
+		return seqAnalysis{neutral: true}
 	default:
-		// stopped, superseded, interrupted: the work simply runs again.
+		// superseded, interrupted: the work simply runs again.
 		return seqAnalysis{neutral: true}
 	}
 }
@@ -254,10 +263,19 @@ func attemptsOnHead(attempts []AttemptSummary, head string, watchOnly bool) []At
 	return out
 }
 
-func manualAttempts(attempts []AttemptSummary, since time.Time) []AttemptSummary {
+func manualAttempts(attempts []AttemptSummary, req *state.Request) []AttemptSummary {
 	var out []AttemptSummary
 	for _, a := range attempts {
-		if a.Trigger == TriggerManual && !a.StartedAt.Before(since) {
+		if a.Trigger != TriggerManual {
+			continue
+		}
+		if req.ID != "" {
+			if a.RequestID == req.ID {
+				out = append(out, a)
+			}
+			continue
+		}
+		if !a.StartedAt.Before(req.RequestedAt) {
 			out = append(out, a)
 		}
 	}
@@ -291,13 +309,14 @@ func Decide(in Input) Decision {
 	}
 
 	if in.Request != nil {
-		seq := analyzeSequence(manualAttempts(in.Attempts, in.Request.RequestedAt))
+		seq := analyzeSequence(manualAttempts(in.Attempts, in.Request))
 		switch {
 		case seq.terminal:
 			d.ClearRequest = true
 			// fall through to the watch rules
 		case seq.retryPending:
 			d.Trigger = TriggerManual
+			d.RequestID = in.Request.ID
 			d.Params = in.Request.Params
 			if in.Now.Before(seq.due) {
 				d.Action, d.Reason = ActionWait, ReasonRetryBackoff
@@ -312,6 +331,7 @@ func Decide(in Input) Decision {
 		default:
 			d.Action, d.Reason = ActionRun, ReasonManualRequest
 			d.Trigger = TriggerManual
+			d.RequestID = in.Request.ID
 			d.Params = in.Request.Params
 			d.Head = head
 			return d
@@ -350,17 +370,33 @@ func Decide(in Input) Decision {
 
 	lowerHead := strings.ToLower(head)
 	headSeq := analyzeSequence(attemptsOnHead(in.Attempts, head, false))
-	if in.Doc.ReviewedHeads[lowerHead] || (headSeq.terminal && headSeq.outcome == state.OutcomeSucceeded) {
+	watchSeq := analyzeSequence(attemptsOnHead(in.Attempts, head, true))
+	if in.Doc.ReviewedHeads[lowerHead] ||
+		(headSeq.terminal && headSeq.outcome == state.OutcomeSucceeded) ||
+		(headSeq.neutral && watchSeq.terminal && watchSeq.outcome == state.OutcomeSucceeded) {
 		d.Action, d.Reason = ActionIdle, ReasonAlreadyReviewed
 		return d
 	}
 	if headSeq.terminal {
-		d.Action, d.Reason = ActionIdle, ReasonFailed
+		d.Action = ActionIdle
+		if headSeq.outcome == state.OutcomeStopped {
+			d.Reason = ReasonCanceled
+		} else {
+			d.Reason = ReasonFailed
+		}
+		return d
+	}
+	if headSeq.neutral && watchSeq.terminal {
+		d.Action = ActionIdle
+		if watchSeq.outcome == state.OutcomeStopped {
+			d.Reason = ReasonCanceled
+		} else {
+			d.Reason = ReasonFailed
+		}
 		return d
 	}
 
 	retry := 0
-	watchSeq := analyzeSequence(attemptsOnHead(in.Attempts, head, true))
 	if watchSeq.retryPending {
 		if in.Now.Before(watchSeq.due) {
 			d.Action, d.Reason = ActionWait, ReasonRetryBackoff
@@ -393,11 +429,15 @@ func Decide(in Input) Decision {
 					d.Action, d.Reason = ActionWait, ReasonChecksPending
 					d.NeedChecks = true
 					deadline := in.Pull.HeadSeenAt.Add(ChecksPendingLimit)
-					interval := in.Now.Add(in.Settings.Interval)
-					if deadline.Before(interval) {
-						d.At = deadline
+					if in.Settings.Interval > 0 {
+						interval := in.Now.Add(in.Settings.Interval)
+						if interval.Before(deadline) {
+							d.At = interval
+						} else {
+							d.At = deadline
+						}
 					} else {
-						d.At = interval
+						d.At = deadline
 					}
 					return d
 				}
@@ -433,6 +473,9 @@ func Decide(in Input) Decision {
 // quotaWait reports the time the earliest start inside the half-open window
 // (now-window, now] leaves it, when the window holds limit or more starts.
 func quotaWait(starts []time.Time, now time.Time, window time.Duration, limit int) (time.Time, bool) {
+	if limit <= 0 {
+		return time.Time{}, false
+	}
 	var earliest time.Time
 	count := 0
 	for _, start := range starts {
@@ -444,7 +487,7 @@ func quotaWait(starts []time.Time, now time.Time, window time.Duration, limit in
 			earliest = start
 		}
 	}
-	if count >= limit {
+	if count > 0 && count >= limit {
 		return earliest.Add(window), true
 	}
 	return time.Time{}, false
@@ -464,6 +507,15 @@ func ShouldAutoPost(in Input, trigger Trigger) (bool, Reason) {
 	}
 	if in.Pull.State == "closed" {
 		return false, ReasonClosed
+	}
+	if in.Repo.Blocked {
+		return false, ReasonAccessBlocked
+	}
+	if in.Repo.Hold {
+		return false, ReasonHeld
+	}
+	if in.Paused {
+		return false, ReasonPaused
 	}
 	if !in.Repo.Watched {
 		return false, ReasonNotWatched
@@ -579,9 +631,7 @@ func (b *Breaker) Record(class ErrorClass, at time.Time) {
 		}
 	}
 	b.failures = kept
-	if len(b.failures) >= b.Threshold {
-		b.open = true
-	}
+	b.open = b.Threshold > 0 && len(b.failures) >= b.Threshold
 }
 
 // OpenUntil returns the time the breaker closes again, or zero when closed.

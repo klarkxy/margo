@@ -1599,3 +1599,12 @@ func testPostLabelAPIErrorIsWarningAndDraftStillPostedBody(t *testing.T, lf ledg
 		t.Fatalf("review POSTs: %d", posts)
 	}
 }
+
+func TestPostAndReconcileNilLedgerReturnErrorWithoutPanic(t *testing.T) {
+	if _, err := Post(context.Background(), Deps{}, "draft-1", nil, confirmYes); err == nil {
+		t.Fatal("Post with nil Ledger succeeded, want error")
+	}
+	if _, err := Reconcile(context.Background(), Deps{}, "draft-1", "intent-1"); err == nil {
+		t.Fatal("Reconcile with nil Ledger succeeded, want error")
+	}
+}

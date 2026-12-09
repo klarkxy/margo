@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -29,8 +30,17 @@ func (w *Watcher) Poll(ctx context.Context, cfg store.Config, openRepos map[stri
 	if w.ProbeAccess(ctx, cfg) {
 		w.refreshDiscoveredRepos(ctx, cfg, outcome, byOwner)
 	}
+	if ctx.Err() == nil {
+		w.mu.Lock()
+		w.initialAccessProbed = true
+		w.mu.Unlock()
+	}
 	repos := w.EffectiveWatchRepos(cfg)
-	result := Result{Outcome: outcome}
+	watched := WatchedRepos(repos)
+	if pruner, ok := w.pulls.(interface{ Prune(map[string]bool) }); ok {
+		pruner.Prune(watched)
+	}
+	result := Result{Watched: watched, Outcome: outcome}
 	me, err := w.CurrentUser(ctx)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
@@ -57,8 +67,24 @@ func (w *Watcher) Poll(ctx context.Context, cfg store.Config, openRepos map[stri
 	return result, nil
 }
 
-// PausedPoll is what runs while paused: re-probe blocked repos only.
+// PausedPoll runs while paused: execute an initial bounded access probe once
+// so repoAccess and discovered are populated for manual commands, and
+// thereafter re-probe blocked repos only.
 func (w *Watcher) PausedPoll(ctx context.Context, cfg store.Config) {
+	w.mu.Lock()
+	needInitial := !w.initialAccessProbed
+	w.mu.Unlock()
+	if needInitial {
+		accessCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		w.CheckWatchedRepoAccess(accessCtx, cfg, nil)
+		cancel()
+		if ctx.Err() == nil {
+			w.mu.Lock()
+			w.initialAccessProbed = true
+			w.mu.Unlock()
+		}
+		return
+	}
 	w.RecheckBlockedAccess(ctx, cfg)
 }
 

@@ -3,6 +3,7 @@ package watch
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 	"strconv"
 	"strings"
@@ -33,19 +34,24 @@ type RepoPulls struct {
 // the caller records apply failures into it and then calls RecordPoll.
 type Result struct {
 	Me        string
-	Repos     []RepoPulls // one per effective watched repo that was fetched or skipped
-	Vanished  []string    // lowercase repos whose open pulls must be closed
-	Unwatched []string    // lowercase repos whose open pulls leave watch scope
+	Watched   map[string]bool // lowercase effective watched repos of this cycle
+	Repos     []RepoPulls     // one per effective watched repo that was fetched or skipped
+	Vanished  []string        // lowercase repos whose open pulls must be closed
+	Unwatched []string        // lowercase repos whose open pulls leave watch scope
 	Outcome   *PollOutcome
 }
 
 // FetchPulls lists the open pulls of one repo using the ETag cache.
 func (w *Watcher) FetchPulls(ctx context.Context, repoCfg store.RepoConfig) RepoPulls {
+	repo := strings.ToLower(repoCfg.Name)
 	owner, repoName, ok := splitRepo(repoCfg.Name)
 	if !ok {
-		return RepoPulls{Config: repoCfg, Err: errInvalidRepoName(repoCfg.Name)}
+		return RepoPulls{Config: repoCfg, Repo: repo, Err: errInvalidRepoName(repoCfg.Name)}
 	}
-	repo := strings.ToLower(repoCfg.Name)
+	ghClient := w.GitHub()
+	if ghClient == nil {
+		return RepoPulls{Config: repoCfg, Repo: repo, Owner: owner, RepoName: repoName, Err: errors.New("github client not configured")}
+	}
 	cache := gh.PullsCache{}
 	var oldCacheText string
 	if w.pulls != nil {
@@ -54,7 +60,7 @@ func (w *Watcher) FetchPulls(ctx context.Context, repoCfg store.RepoConfig) Repo
 			_ = json.Unmarshal([]byte(text), &cache)
 		}
 	}
-	pulls, updatedCache, err := w.github.ListOpenPulls(ctx, owner, repoName, cache)
+	pulls, updatedCache, err := ghClient.ListOpenPulls(ctx, owner, repoName, cache)
 	return RepoPulls{
 		Config:       repoCfg,
 		Repo:         repo,
@@ -99,12 +105,31 @@ func (w *Watcher) FetchAllPulls(ctx context.Context, repos []store.RepoConfig, o
 	if len(repos) == 0 {
 		return results, fetched
 	}
+	ghClient := w.GitHub()
+	rateLimit := func() (int, time.Time, bool) {
+		if ghClient == nil {
+			return 0, time.Time{}, false
+		}
+		return ghClient.RateLimit()
+	}
+	blocked := make([]bool, len(repos))
+	unblocked := 0
+	for i, repoCfg := range repos {
+		if w.AccessBlocked(repoCfg.Name) {
+			blocked[i] = true
+		} else {
+			unblocked++
+		}
+	}
+	if unblocked == 0 {
+		return results, fetched
+	}
 	if len(repos) == 1 {
 		for i, repoCfg := range repos {
-			if w.AccessBlocked(repoCfg.Name) {
+			if blocked[i] {
 				continue
 			}
-			if remaining, reset, ok := w.github.RateLimit(); ok && remaining < 10 && reset.After(w.now()) {
+			if remaining, reset, ok := rateLimit(); ok && remaining < 10 && reset.After(w.now()) {
 				if outcome != nil {
 					outcome.Summary.SkippedRepos++
 					outcome.RateLimited(reset, w.now())
@@ -119,11 +144,11 @@ func (w *Watcher) FetchAllPulls(ctx context.Context, repos []store.RepoConfig, o
 		return results, fetched
 	}
 	workers := maxPollConcurrency
-	if len(repos) < workers {
-		workers = len(repos)
+	if unblocked < workers {
+		workers = unblocked
 	}
 	var gateReset time.Time
-	if remaining, reset, ok := w.github.RateLimit(); ok && reset.After(w.now()) {
+	if remaining, reset, ok := rateLimit(); ok && reset.After(w.now()) {
 		budget := remaining - 10
 		if budget <= 0 {
 			workers = 0
@@ -145,19 +170,19 @@ func (w *Watcher) FetchAllPulls(ctx context.Context, repos []store.RepoConfig, o
 					if ctx.Err() != nil || rateLimited.Load() {
 						return
 					}
-					if remaining, reset, ok := w.github.RateLimit(); ok && remaining < 10 && reset.After(w.now()) {
+					i := int(nextIdx.Add(1) - 1)
+					if i >= len(repos) {
+						return
+					}
+					if blocked[i] {
+						continue
+					}
+					if remaining, reset, ok := rateLimit(); ok && remaining < 10 && reset.After(w.now()) {
 						gateOnce.Do(func() {
 							gateReset = reset
 							rateLimited.Store(true)
 						})
 						return
-					}
-					i := int(nextIdx.Add(1) - 1)
-					if i >= len(repos) {
-						return
-					}
-					if w.AccessBlocked(repos[i].Name) {
-						continue
 					}
 					results[i] = w.FetchPulls(ctx, repos[i])
 					fetched[i] = true
@@ -167,7 +192,7 @@ func (w *Watcher) FetchAllPulls(ctx context.Context, repos []store.RepoConfig, o
 		wg.Wait()
 	}
 	for i := range results {
-		if !fetched[i] && !gateReset.IsZero() {
+		if !fetched[i] && !blocked[i] && !gateReset.IsZero() {
 			if outcome != nil {
 				outcome.Summary.SkippedRepos++
 				outcome.RateLimited(gateReset, w.now())
@@ -247,15 +272,15 @@ func (w *Watcher) ReconcileDone(watched map[string]bool, openRepos map[string]bo
 func (w *Watcher) Scope(cfg store.Config, repo string) policy.RepoScope {
 	key := strings.ToLower(repo)
 	w.mu.Lock()
+	defer w.mu.Unlock()
 	status := w.repoAccess[key]
 	hold := w.pendingReconcile[key]
 	if !hold && !status.Blocked && status.ReadPulls != gh.AccessAvailable && status.WriteReview != gh.AccessAvailable &&
 		(w.vanishedPrivate[key] || !w.vanishedUnknown[key].IsZero()) {
 		hold = true
 	}
-	w.mu.Unlock()
 	return policy.RepoScope{
-		Watched:     w.ConfiguredWatchRepo(cfg, repo),
+		Watched:     w.configuredWatchRepoLocked(cfg, repo),
 		Blocked:     status.Blocked,
 		Hold:        hold,
 		WriteReview: status.WriteReview == gh.AccessAvailable,

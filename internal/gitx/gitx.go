@@ -99,7 +99,10 @@ func IsAuthFailure(output string) bool {
 	return false
 }
 
-var transientHTTP5xx = regexp.MustCompile(`the requested url returned error:\s*5\d\d`)
+var (
+	permanentHTTP4xx = regexp.MustCompile(`(?:the requested url returned error:|returned error:|http)\s*(?:400|401|403|404|410|422|451)\b`)
+	transientHTTP5xx = regexp.MustCompile(`the requested url returned error:\s*5\d\d`)
+)
 
 // TransientError marks a git network operation failure that is worth an
 // automatic retry. The wrapped error keeps the original command context.
@@ -121,15 +124,14 @@ func IsTransientOutput(output string) bool {
 	if IsAuthFailure(output) {
 		return false
 	}
+	if permanentHTTP4xx.MatchString(s) {
+		return false
+	}
 	for _, needle := range []string{
 		"repository not found",
 		"permission denied",
 		"access denied",
 		"forbidden",
-		"returned error: 403",
-		"http 403",
-		"returned error: 404",
-		"http 404",
 	} {
 		if strings.Contains(s, needle) {
 			return false
@@ -142,14 +144,25 @@ func IsTransientOutput(output string) bool {
 		"unexpected disconnect",
 		"the remote end hung up unexpectedly",
 		"could not resolve host",
+		"temporary failure in name resolution",
 		"connection reset",
+		"connection was reset",
+		"connection was aborted",
+		"connection closed by",
+		"broken pipe",
+		"network is unreachable",
 		"connection timed out",
 		"operation timed out",
 		"failed to connect",
 		"ssl_",
-		"tls",
+		"tls_",
+		"tls handshake",
+		"tls:",
+		"schannel",
 		"gnutls",
 		"fetch-pack: unexpected",
+		"returned error: 429",
+		"http 429",
 	} {
 		if strings.Contains(s, needle) {
 			return true

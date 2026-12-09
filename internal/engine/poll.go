@@ -43,16 +43,23 @@ func (e *Engine) schedulePoll(ctx context.Context) {
 
 // startPoll begins one poll cycle when none is running.
 func (e *Engine) startPoll(ctx context.Context) {
-	if e.shutdown || e.polling {
+	if e.shutdown || e.recoveryFailed || e.polling {
 		return
 	}
 	e.reloadConfig()
+	pollCtx := e.bgCtx
 	if e.paused {
+		cfg := e.cfg
 		e.polling = true
+		e.bgWG.Add(1)
 		go func() {
-			e.watcher.PausedPoll(ctx, e.cfg)
+			defer e.bgWG.Done()
+			e.watcher.PausedPoll(pollCtx, cfg)
 			e.send(func() {
 				e.polling = false
+				if e.shutdown {
+					return
+				}
 				e.schedulePoll(ctx)
 				e.decideAndDispatch(nil)
 			})
@@ -62,8 +69,10 @@ func (e *Engine) startPoll(ctx context.Context) {
 	openRepos := e.openRepos()
 	cfg := e.cfg
 	e.polling = true
+	e.bgWG.Add(1)
 	go func() {
-		result, err := e.watcher.Poll(ctx, cfg, openRepos)
+		defer e.bgWG.Done()
+		result, err := e.watcher.Poll(pollCtx, cfg, openRepos)
 		e.send(func() { e.handlePollResult(ctx, result, err) })
 	}()
 }
@@ -91,6 +100,9 @@ func (e *Engine) openRepos() map[string]bool {
 // handlePollResult applies one finished poll inside the actor.
 func (e *Engine) handlePollResult(ctx context.Context, result watch.Result, err error) {
 	e.polling = false
+	if e.shutdown {
+		return
+	}
 	now := e.clock.Now()
 	if err != nil {
 		e.logOnce("poll", "poll: %v", err)
@@ -109,16 +121,28 @@ func (e *Engine) handlePollResult(ctx context.Context, result watch.Result, err 
 	}
 	outcome := result.Outcome
 	watched := map[string]bool{}
+	for repo, ok := range result.Watched {
+		if ok {
+			watched[repo] = true
+		}
+	}
 	for _, res := range result.Repos {
-		watched[res.Repo] = true
+		if res.Repo != "" {
+			watched[res.Repo] = true
+		}
 		if res.Skipped {
 			continue
 		}
 		if res.Err != nil {
+			e.logOnce("pulls:"+res.Repo, "poll %s: %v", res.Repo, res.Err)
 			outcome.RepoFailure(res.Repo, res.Err, now)
 			continue
 		}
-		e.applyRepoPulls(res, now)
+		delete(e.loggedOnce, "pulls:"+res.Repo)
+		if err := e.applyRepoPulls(res, now); err != nil {
+			outcome.RepoFailure(res.Repo, err, now)
+			continue
+		}
 		if err := e.watcher.SavePullsCache(res); err != nil {
 			e.logf("save pulls cache %s: %v", res.Repo, err)
 		}
@@ -137,7 +161,7 @@ func (e *Engine) handlePollResult(ctx context.Context, result watch.Result, err 
 			if !observedOpen && !(pr.obs == nil && e.hasOpenWork(key)) {
 				continue
 			}
-			if err := e.closePull(ctx, key); err != nil {
+			if err := e.closePull(key); err != nil {
 				failed[repo] = err
 			}
 		}
@@ -162,7 +186,7 @@ func (e *Engine) hasOpenWork(key state.PRKey) bool {
 
 // applyRepoPulls upserts the observations of one repo fetch and closes PRs
 // that vanished from the open list.
-func (e *Engine) applyRepoPulls(res watch.RepoPulls, now time.Time) {
+func (e *Engine) applyRepoPulls(res watch.RepoPulls, now time.Time) error {
 	seen := map[int]bool{}
 	for _, pull := range res.Pulls {
 		seen[pull.Number] = true
@@ -189,6 +213,7 @@ func (e *Engine) applyRepoPulls(res watch.RepoPulls, now time.Time) {
 		pr.htmlURL = pull.HTMLURL
 		pr.dirty = true
 	}
+	var firstErr error
 	for key, pr := range e.prs {
 		if key.FullName() != res.Repo || seen[key.Number] {
 			continue
@@ -200,16 +225,21 @@ func (e *Engine) applyRepoPulls(res watch.RepoPulls, now time.Time) {
 		if !observedOpen && !(pr.obs == nil && e.hasOpenWork(key)) {
 			continue
 		}
-		if err := e.closePull(nil, key); err != nil {
+		if err := e.closePull(key); err != nil {
 			e.logf("close %s: %v", key, err)
+			if firstErr == nil {
+				firstErr = err
+			}
 		}
 	}
+	return firstErr
 }
 
 // closePull marks one PR closed: stops work, stales drafts, clears the
-// request, deletes the margo ref and the observation. It returns the first
-// durable-state failure so vanished repos can stay held for reconciliation.
-func (e *Engine) closePull(ctx context.Context, key state.PRKey) error {
+// request, schedules deletion of the margo ref and updates the observation.
+// It returns the first durable-state failure so vanished repos can stay held
+// for reconciliation and poll caches are not updated prematurely.
+func (e *Engine) closePull(key state.PRKey) error {
 	pr := e.prs[key]
 	if pr == nil {
 		return nil
@@ -217,7 +247,7 @@ func (e *Engine) closePull(ctx context.Context, key state.PRKey) error {
 	pr.obs = &policy.Observation{State: "closed"}
 	pr.checks = nil
 	pr.dirty = true
-	if pr.running != nil && pr.running.cause == "" {
+	if pr.running != nil && (pr.running.cause == "" || pr.running.cause == causeSuperseded) {
 		pr.running.cause = causeStopped
 		pr.running.cancel()
 	}
@@ -232,34 +262,36 @@ func (e *Engine) closePull(ctx context.Context, key state.PRKey) error {
 			firstErr = err
 		}
 	}
-	gitDir := e.repoGitDir(key)
-	if gitDir != "" {
-		refCtx := ctx
-		if refCtx == nil {
-			refCtx = context.Background()
+	configuredPath := e.configuredRepoPath(key)
+	baseCtx := e.bgCtx
+	e.bgWG.Add(1)
+	go func(key state.PRKey, path string) {
+		defer e.bgWG.Done()
+		gitDir := path
+		if gitDir == "" {
+			cached, err := runner.CachedRepoDir(key.Owner, key.Repo)
+			if err != nil {
+				return
+			}
+			if _, err := os.Stat(filepath.Join(cached, ".git")); err != nil {
+				return
+			}
+			gitDir = cached
 		}
+		refCtx, cancel := context.WithTimeout(baseCtx, 5*time.Second)
+		defer cancel()
 		if cmd, err := gitx.Command(refCtx, gitDir, "update-ref", "-d", fmt.Sprintf("refs/margo/pull/%d/head", key.Number)); err == nil {
 			_ = perf.Run(refCtx, cmd)
 		}
-	}
+	}(key, configuredPath)
 	return firstErr
 }
 
-// repoGitDir locates the clone whose refs track a watched repo: the
-// configured checkout when there is one, otherwise the cached discovery
-// clone when it exists.
-func (e *Engine) repoGitDir(key state.PRKey) string {
+func (e *Engine) configuredRepoPath(key state.PRKey) string {
 	for _, repoCfg := range e.cfg.Repos {
 		if strings.EqualFold(strings.TrimSpace(repoCfg.Name), key.FullName()) && strings.TrimSpace(repoCfg.Path) != "" {
 			return repoCfg.Path
 		}
 	}
-	cached, err := runner.CachedRepoDir(key.Owner, key.Repo)
-	if err != nil {
-		return ""
-	}
-	if _, err := os.Stat(filepath.Join(cached, ".git")); err != nil {
-		return ""
-	}
-	return cached
+	return ""
 }

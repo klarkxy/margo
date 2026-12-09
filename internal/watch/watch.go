@@ -53,9 +53,11 @@ type Watcher struct {
 	openRepos func() (map[string][]string, error)
 
 	mu                     sync.Mutex
+	ownersMu               sync.Mutex
 	checksCache            map[string]headChecksEntry
 	checksLogged           map[string]bool
 	user                   string
+	initialAccessProbed    bool
 	repoAccess             map[string]gh.RepoAccess
 	discovered             map[string][]gh.Repo
 	discoveryAt            map[string]time.Time
@@ -64,7 +66,7 @@ type Watcher struct {
 	vanishedUnknown        map[string]time.Time
 	pendingReconcile       map[string]bool
 	health                 Health
-	logged                 map[string]bool
+	logged                 map[string]string
 }
 
 func New(opts Options) *Watcher {
@@ -85,19 +87,23 @@ func New(opts Options) *Watcher {
 }
 
 func (w *Watcher) logOnce(key string, err error) {
+	w.mu.Lock()
 	if err == nil {
+		delete(w.logged, key)
+		w.mu.Unlock()
 		return
 	}
-	w.mu.Lock()
 	if w.logged == nil {
-		w.logged = map[string]bool{}
+		w.logged = map[string]string{}
 	}
-	seen := w.logged[key]
-	w.logged[key] = true
+	msg := err.Error()
+	if w.logged[key] == msg {
+		w.mu.Unlock()
+		return
+	}
+	w.logged[key] = msg
 	w.mu.Unlock()
-	if !seen {
-		w.logf("%v", err)
-	}
+	w.logf("%s", msg)
 }
 
 // BlockedInterval is the re-probe interval for blocked repos, for the legacy
@@ -129,19 +135,22 @@ func splitRepo(name string) (string, string, bool) {
 func (w *Watcher) CurrentUser(ctx context.Context) (string, error) {
 	w.mu.Lock()
 	user := w.user
+	ghClient := w.github
 	w.mu.Unlock()
 	if user != "" {
 		return user, nil
 	}
-	if w.github == nil {
+	if ghClient == nil {
 		return "", errors.New("github client not configured")
 	}
-	user, err := w.github.CurrentUser(ctx)
+	user, err := ghClient.CurrentUser(ctx)
 	if err != nil {
 		return "", err
 	}
 	w.mu.Lock()
-	w.user = user
+	if w.github == ghClient {
+		w.user = user
+	}
 	w.mu.Unlock()
 	return user, nil
 }

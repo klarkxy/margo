@@ -844,21 +844,21 @@ func reconcileReview(ctx context.Context, ledger Ledger, client *gh.Client, draf
 }
 
 func Post(ctx context.Context, d Deps, draftID string, drops []string, confirm func(draft store.Draft, preview string) bool) (PostResult, error) {
-	return post(ctx, d, draftID, drops, confirm, "", d.Ledger.ClaimDraft)
+	return post(ctx, d, draftID, drops, confirm, "")
 }
 
 func Reconcile(ctx context.Context, d Deps, draftID, intentID string) (PostResult, error) {
 	if intentID == "" {
 		return PostResult{}, usageErrorf("publish intent ID is required")
 	}
-	return post(ctx, d, draftID, nil, nil, intentID, d.Ledger.ClaimDraft)
+	return post(ctx, d, draftID, nil, nil, intentID)
 }
 
-func post(ctx context.Context, d Deps, draftID string, drops []string, confirm func(draft store.Draft, preview string) bool, intentID string, claim func(string) (store.Draft, string, error)) (PostResult, error) {
+func post(ctx context.Context, d Deps, draftID string, drops []string, confirm func(draft store.Draft, preview string) bool, intentID string) (PostResult, error) {
 	if d.Ledger == nil {
 		return PostResult{}, fmt.Errorf("runner ledger is nil")
 	}
-	draft, token, err := claim(draftID)
+	draft, token, err := d.Ledger.ClaimDraft(draftID)
 	if err != nil {
 		return PostResult{}, claimPostError(draftID, err)
 	}

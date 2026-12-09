@@ -187,6 +187,7 @@ func (w *fakeWatcher) HeadChecks(ctx context.Context, interval time.Duration, ow
 	w.checksCalls++
 	w.checksKeys = append(w.checksKeys, owner+"/"+repo+"@"+sha)
 	gate := w.checksGate
+	gateSHA := w.checksGateSHA
 	state := w.checksState
 	err := w.checksErr
 	w.mu.Unlock()
@@ -194,7 +195,7 @@ func (w *fakeWatcher) HeadChecks(ctx context.Context, interval time.Duration, ow
 	case w.checksStarted <- struct{}{}:
 	default:
 	}
-	if gate != nil && (w.checksGateSHA == "" || w.checksGateSHA == sha) {
+	if gate != nil && (gateSHA == "" || gateSHA == sha) {
 		select {
 		case <-gate:
 		case <-ctx.Done():
@@ -203,23 +204,39 @@ func (w *fakeWatcher) HeadChecks(ctx context.Context, interval time.Duration, ow
 	return state, err
 }
 
+func (w *fakeWatcher) pollsCount() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.polls
+}
+
+func (w *fakeWatcher) checksCallCount() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.checksCalls
+}
+
 func (w *fakeWatcher) BlockedInterval() time.Duration { return time.Minute }
 
 // fakeExecutor blocks each run until the test releases it or the attempt is
 // canceled.
 type fakeExecutor struct {
-	mu      sync.Mutex
-	started chan Attempt
-	release map[string]chan ExecResult
-	running map[string]bool
-	order   []string
+	mu       sync.Mutex
+	started  chan Attempt
+	release  map[string]chan ExecResult
+	canceled map[string]chan struct{}
+	progress map[string]func(Progress)
+	running  map[string]bool
+	order    []string
 }
 
 func newFakeExecutor() *fakeExecutor {
 	return &fakeExecutor{
-		started: make(chan Attempt, 64),
-		release: map[string]chan ExecResult{},
-		running: map[string]bool{},
+		started:  make(chan Attempt, 64),
+		release:  map[string]chan ExecResult{},
+		canceled: map[string]chan struct{}{},
+		progress: map[string]func(Progress){},
+		running:  map[string]bool{},
 	}
 }
 
@@ -230,6 +247,12 @@ func (x *fakeExecutor) Run(ctx context.Context, cfg store.Config, a Attempt, pro
 		ch = make(chan ExecResult, 1)
 		x.release[a.ID] = ch
 	}
+	cancelCh := x.canceled[a.ID]
+	if cancelCh == nil {
+		cancelCh = make(chan struct{})
+		x.canceled[a.ID] = cancelCh
+	}
+	x.progress[a.ID] = progress
 	x.running[a.ID] = true
 	x.order = append(x.order, a.ID)
 	x.mu.Unlock()
@@ -241,6 +264,7 @@ func (x *fakeExecutor) Run(ctx context.Context, cfg store.Config, a Attempt, pro
 		x.mu.Unlock()
 		return result
 	case <-ctx.Done():
+		close(cancelCh)
 		x.mu.Lock()
 		delete(x.running, a.ID)
 		x.mu.Unlock()
@@ -250,6 +274,31 @@ func (x *fakeExecutor) Run(ctx context.Context, cfg store.Config, a Attempt, pro
 		case <-time.After(2 * time.Second):
 			return ExecResult{Err: ctx.Err()}
 		}
+	}
+}
+
+func (x *fakeExecutor) emitProgress(id string, p Progress) {
+	x.mu.Lock()
+	fn := x.progress[id]
+	x.mu.Unlock()
+	if fn != nil {
+		fn(p)
+	}
+}
+
+func (x *fakeExecutor) waitCanceled(t *testing.T, id string) {
+	t.Helper()
+	x.mu.Lock()
+	ch := x.canceled[id]
+	if ch == nil {
+		ch = make(chan struct{})
+		x.canceled[id] = ch
+	}
+	x.mu.Unlock()
+	select {
+	case <-ch:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("attempt %s was not canceled", id)
 	}
 }
 
@@ -313,6 +362,7 @@ type fakePublisher struct {
 	reconciles   chan string
 	publication  state.Publication
 	reconcileErr error
+	reconcileFn  func(ctx context.Context, draftID, intentID string) error
 	postGate     chan struct{}
 }
 
@@ -342,8 +392,12 @@ func (p *fakePublisher) AutoPost(ctx context.Context, draftID string) state.Publ
 func (p *fakePublisher) Reconcile(ctx context.Context, draftID, intentID string) error {
 	p.reconciles <- draftID + "/" + intentID
 	p.mu.Lock()
+	fn := p.reconcileFn
 	err := p.reconcileErr
 	p.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, draftID, intentID)
+	}
 	return err
 }
 
@@ -401,11 +455,12 @@ func newHarness(t *testing.T) *harness {
 	h.cfg.Watch.Limits.PerHour = 20
 	h.cfg.Watch.Limits.PerDay = 100
 	e, err := New(Options{
-		Store:     st,
-		Book:      book,
-		Watcher:   h.watcher,
-		Executor:  h.exec,
-		Publisher: h.publisher,
+		Store:         st,
+		Book:          book,
+		Watcher:       h.watcher,
+		Executor:      h.exec,
+		Publisher:     h.publisher,
+		ShutdownGrace: 100 * time.Millisecond,
 		LoadConfig: func() (store.Config, error) {
 			return h.cfg, nil
 		},
@@ -429,9 +484,14 @@ func (h *harness) start() {
 func (h *harness) barrier() {
 	h.t.Helper()
 	done := make(chan struct{})
-	h.engine.events <- func() { close(done) }
+	select {
+	case h.engine.events <- func() { close(done) }:
+	case <-h.engine.loopDone:
+		return
+	}
 	select {
 	case <-done:
+	case <-h.engine.loopDone:
 	case <-time.After(10 * time.Second):
 		h.t.Fatal("engine barrier timeout")
 	}

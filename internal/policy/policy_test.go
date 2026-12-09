@@ -662,4 +662,132 @@ func TestBreaker(t *testing.T) {
 	if !b3.OpenUntil(at.Add(12 * time.Minute)).IsZero() {
 		t.Fatal("window not applied")
 	}
+	// breaker must not stay sticky-open after failures age out of the window
+	b4 := NewBreaker()
+	b4.Record(ErrClassProviderTransient, at)
+	b4.Record(ErrClassProviderTransient, at.Add(time.Minute))
+	b4.Record(ErrClassProviderTransient, at.Add(2*time.Minute))
+	if b4.OpenUntil(at.Add(2 * time.Minute)).IsZero() {
+		t.Fatal("breaker did not open at threshold")
+	}
+	later := at.Add(2 * time.Hour)
+	b4.Record(ErrClassProviderTransient, later)
+	if !b4.OpenUntil(later).IsZero() {
+		t.Fatalf("single failure hours after window expiry reopened breaker until %v", b4.OpenUntil(later))
+	}
+}
+
+func TestDecideZeroLimitsAndZeroIntervalNoSpin(t *testing.T) {
+	// Zero PerHour / PerDay must mean unlimited, never a 0-delay wait loop.
+	d := decideCase(t, func(in *Input) {
+		in.Settings.PerHour = 0
+		in.Settings.PerDay = 0
+		in.WatchStarts = []time.Time{testNow.Add(-time.Minute)}
+	})
+	if d.Action != ActionRun || d.Reason != ReasonReady {
+		t.Fatalf("zero limits blocked: %#v", d)
+	}
+	// ChecksPending with zero Interval must schedule strictly in the future.
+	d = decideCase(t, func(in *Input) {
+		in.Settings.WaitForChecks = true
+		in.Settings.Interval = 0
+		in.Checks = &Checks{State: gh.ChecksPending}
+		in.Pull.HeadSeenAt = testNow.Add(-10 * time.Minute)
+	})
+	if d.Action != ActionWait || d.Reason != ReasonChecksPending || !d.At.After(testNow) {
+		t.Fatalf("zero interval checks pending: %#v", d)
+	}
+}
+
+func TestDecideUserCanceledWatchTerminalUntilNewHeadOrManual(t *testing.T) {
+	// User-canceled watch attempt stops respawning on the same head.
+	d := decideCase(t, func(in *Input) {
+		in.Attempts = []AttemptSummary{
+			{Trigger: TriggerWatch, Head: "abc123", Outcome: state.OutcomeStopped, UserCanceled: true, StartedAt: testNow.Add(-2 * time.Minute), FinishedAt: testNow.Add(-time.Minute)},
+		}
+	})
+	if d.Action != ActionIdle || d.Reason != ReasonCanceled {
+		t.Fatalf("user-canceled watch respawned: %#v", d)
+	}
+	// New head runs again.
+	d = decideCase(t, func(in *Input) {
+		in.Pull.HeadSHA = "def456"
+		in.Attempts = []AttemptSummary{
+			{Trigger: TriggerWatch, Head: "abc123", Outcome: state.OutcomeStopped, UserCanceled: true, StartedAt: testNow.Add(-2 * time.Minute), FinishedAt: testNow.Add(-time.Minute)},
+		}
+	})
+	if d.Action != ActionRun || d.Trigger != TriggerWatch {
+		t.Fatalf("new head after user cancel: %#v", d)
+	}
+	// Manual request on same head still runs.
+	d = decideCase(t, func(in *Input) {
+		in.Request = &state.Request{ID: "req-1", RequestedAt: testNow}
+		in.Attempts = []AttemptSummary{
+			{Trigger: TriggerWatch, Head: "abc123", Outcome: state.OutcomeStopped, UserCanceled: true, StartedAt: testNow.Add(-2 * time.Minute), FinishedAt: testNow.Add(-time.Minute)},
+		}
+	})
+	if d.Action != ActionRun || d.Trigger != TriggerManual {
+		t.Fatalf("manual request after user cancel: %#v", d)
+	}
+}
+
+func TestDecideSameTickManualRequestID(t *testing.T) {
+	d := decideCase(t, func(in *Input) {
+		in.Request = &state.Request{ID: "req-2", RequestedAt: testNow}
+		in.Attempts = []AttemptSummary{
+			{Trigger: TriggerManual, RequestID: "req-1", Head: "abc123", Outcome: state.OutcomeSucceeded, StartedAt: testNow, FinishedAt: testNow},
+		}
+	})
+	if d.Action != ActionRun || d.Trigger != TriggerManual || d.RequestID != "req-2" || d.ClearRequest {
+		t.Fatalf("same-tick distinct request dropped: %#v", d)
+	}
+	// Legacy request without ID still matches by timestamp.
+	d = decideCase(t, func(in *Input) {
+		in.Request = &state.Request{RequestedAt: testNow}
+		in.Attempts = []AttemptSummary{
+			{Trigger: TriggerManual, Head: "abc123", Outcome: state.OutcomeSucceeded, StartedAt: testNow, FinishedAt: testNow},
+		}
+	})
+	if !d.ClearRequest {
+		t.Fatalf("legacy timestamp request not matched: %#v", d)
+	}
+}
+
+func TestDecideNeutralManualDoesNotResetPermanentWatchFailure(t *testing.T) {
+	d := decideCase(t, func(in *Input) {
+		in.Attempts = []AttemptSummary{
+			{Trigger: TriggerWatch, Head: "abc123", Outcome: state.OutcomeFailed, ErrorClass: ErrClassInternal, StartedAt: testNow.Add(-10 * time.Minute), FinishedAt: testNow.Add(-9 * time.Minute)},
+			{Trigger: TriggerManual, Head: "abc123", Outcome: state.OutcomeInterrupted, StartedAt: testNow.Add(-2 * time.Minute), FinishedAt: testNow.Add(-time.Minute)},
+		}
+	})
+	if d.Action != ActionIdle || d.Reason != ReasonFailed {
+		t.Fatalf("neutral manual reset permanent watch failure: %#v", d)
+	}
+	d = decideCase(t, func(in *Input) {
+		in.Attempts = []AttemptSummary{
+			{Trigger: TriggerWatch, Head: "abc123", Outcome: state.OutcomeSucceeded, StartedAt: testNow.Add(-10 * time.Minute), FinishedAt: testNow.Add(-9 * time.Minute)},
+			{Trigger: TriggerManual, Head: "abc123", Outcome: state.OutcomeStopped, StartedAt: testNow.Add(-2 * time.Minute), FinishedAt: testNow.Add(-time.Minute)},
+		}
+	})
+	if d.Action != ActionIdle || d.Reason != ReasonAlreadyReviewed {
+		t.Fatalf("neutral manual reset watch success: %#v", d)
+	}
+}
+
+func TestShouldAutoPostRespectsPausedBlockedAndHold(t *testing.T) {
+	in := baseInput()
+	in.Paused = true
+	if ok, reason := ShouldAutoPost(in, TriggerWatch); ok || reason != ReasonPaused {
+		t.Fatalf("paused autopost = %v %v", ok, reason)
+	}
+	in = baseInput()
+	in.Repo.Blocked = true
+	if ok, reason := ShouldAutoPost(in, TriggerWatch); ok || reason != ReasonAccessBlocked {
+		t.Fatalf("blocked autopost = %v %v", ok, reason)
+	}
+	in = baseInput()
+	in.Repo.Hold = true
+	if ok, reason := ShouldAutoPost(in, TriggerWatch); ok || reason != ReasonHeld {
+		t.Fatalf("held autopost = %v %v", ok, reason)
+	}
 }

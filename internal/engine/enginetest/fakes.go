@@ -199,6 +199,7 @@ func (w *Watcher) HeadChecks(ctx context.Context, interval time.Duration, owner,
 	w.ChecksCalls++
 	w.ChecksKeys = append(w.ChecksKeys, owner+"/"+repo+"@"+sha)
 	gate := w.ChecksGate
+	gateSHA := w.ChecksGateSHA
 	state := w.ChecksState
 	err := w.ChecksErr
 	w.Mu.Unlock()
@@ -206,7 +207,7 @@ func (w *Watcher) HeadChecks(ctx context.Context, interval time.Duration, owner,
 	case w.ChecksStarted <- struct{}{}:
 	default:
 	}
-	if gate != nil && (w.ChecksGateSHA == "" || w.ChecksGateSHA == sha) {
+	if gate != nil && (gateSHA == "" || gateSHA == sha) {
 		select {
 		case <-gate:
 		case <-ctx.Done():
@@ -245,9 +246,10 @@ func (x *Executor) Run(ctx context.Context, cfg store.Config, a engine.Attempt, 
 	}
 	x.Running[a.ID] = true
 	x.Order = append(x.Order, a.ID)
+	immediate := x.immediate
 	x.Mu.Unlock()
 	x.Started <- a
-	if x.immediate {
+	if immediate {
 		x.Mu.Lock()
 		delete(x.Running, a.ID)
 		x.Mu.Unlock()

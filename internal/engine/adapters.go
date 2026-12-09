@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"sync"
-	"time"
 
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/llm"
@@ -149,6 +148,9 @@ func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string) state.Pub
 	if err != nil {
 		return state.Publication{Status: "failed", Error: llm.SanitizeErrorText(err.Error())}
 	}
+	if !cfg.Watch.AutoPost {
+		return state.Publication{Status: "skipped"}
+	}
 	posted, err := runner.Post(ctx, runner.Deps{
 		Config: cfg, Ledger: p.Book, GitHub: p.GitHub, SkipDraft: true,
 		CanWriteReview: p.CanWriteReview, WriteReviewAvailable: p.WriteReviewAvailable,
@@ -197,5 +199,3 @@ func (p RunnerPublisher) loadForPost() (store.Config, error) {
 	}
 	return store.LoadConfig()
 }
-
-var _ = time.Minute

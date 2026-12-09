@@ -1,8 +1,11 @@
 package llm
 
 import (
+	"context"
+	"crypto/x509"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -40,25 +43,49 @@ func sameOrigin(a, b *url.URL) bool {
 		effectivePort(a) == effectivePort(b)
 }
 
+var errRedirectBlocked = errors.New("redirect blocked")
+
+type redirectPolicyError struct{ msg string }
+
+func (e *redirectPolicyError) Error() string { return e.msg }
+func (e *redirectPolicyError) Unwrap() error { return errRedirectBlocked }
+
+func isTransientTransportError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if errors.Is(err, errRedirectBlocked) {
+		return false
+	}
+	var unknownAuth x509.UnknownAuthorityError
+	var certInvalid x509.CertificateInvalidError
+	var hostErr x509.HostnameError
+	if errors.As(err, &unknownAuth) || errors.As(err, &certInvalid) || errors.As(err, &hostErr) {
+		return false
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr)
+}
+
 func checkRedirectPolicy(req *http.Request, via []*http.Request) error {
 	if len(via) == 0 {
 		return nil
 	}
 	if len(via) >= 10 {
-		return errors.New("stopped after 10 redirects")
+		return &redirectPolicyError{msg: "stopped after 10 redirects"}
 	}
 	origin := via[0].URL
 	if req.URL == nil || req.URL.Scheme == "" || req.URL.Hostname() == "" {
-		return errors.New("blocked redirect to invalid target URL")
+		return &redirectPolicyError{msg: "blocked redirect to invalid target URL"}
 	}
 	if strings.EqualFold(origin.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
-		return fmt.Errorf("blocked protocol downgrade redirect from %s to %s", origin.Scheme, req.URL.Scheme)
+		return &redirectPolicyError{msg: fmt.Sprintf("blocked protocol downgrade redirect from %s to %s", origin.Scheme, req.URL.Scheme)}
 	}
 	if !strings.EqualFold(req.URL.Scheme, "https") && !providerurl.IsLoopbackHost(req.URL.Hostname()) {
-		return fmt.Errorf("blocked insecure redirect to non-loopback host %s", req.URL.Host)
+		return &redirectPolicyError{msg: fmt.Sprintf("blocked insecure redirect to non-loopback host %s", req.URL.Host)}
 	}
 	if !sameOrigin(origin, req.URL) {
-		return fmt.Errorf("blocked cross-origin redirect from %s://%s to %s://%s", origin.Scheme, origin.Host, req.URL.Scheme, req.URL.Host)
+		return &redirectPolicyError{msg: fmt.Sprintf("blocked cross-origin redirect from %s://%s to %s://%s", origin.Scheme, origin.Host, req.URL.Scheme, req.URL.Host)}
 	}
 	return nil
 }

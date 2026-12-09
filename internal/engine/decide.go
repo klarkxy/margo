@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 
@@ -45,6 +46,17 @@ func (e *Engine) concurrency() int {
 	return 2
 }
 
+func (e *Engine) pruneWatchStarts(now time.Time) {
+	cutoff := now.Add(-24 * time.Hour)
+	kept := e.watchStarts[:0]
+	for _, at := range e.watchStarts {
+		if at.After(cutoff) {
+			kept = append(kept, at)
+		}
+	}
+	e.watchStarts = kept
+}
+
 // input assembles the policy input of one PR.
 func (e *Engine) input(pr *prState, now time.Time) policy.Input {
 	tracked, hasPosted, reviewedHeads := e.book.Facts(pr.key)
@@ -85,6 +97,7 @@ func (e *Engine) input(pr *prState, now time.Time) policy.Input {
 // decisions, dispatches ready work and republishes the snapshot.
 func (e *Engine) decideAndDispatch(keys []state.PRKey) {
 	now := e.clock.Now()
+	e.pruneWatchStarts(now)
 	if keys == nil {
 		keys = make([]state.PRKey, 0, len(e.prs))
 		for k := range e.prs {
@@ -120,7 +133,7 @@ func (e *Engine) applyDecision(pr *prState, d policy.Decision, now time.Time) {
 		}
 	}
 	// Stop scopes.
-	if pr.running != nil && pr.running.cause == "" {
+	if pr.running != nil && (pr.running.cause == "" || pr.running.cause == causeSuperseded) {
 		switch d.Stop {
 		case policy.StopAll:
 			pr.running.cause = causeStopped
@@ -143,12 +156,9 @@ func (e *Engine) applyDecision(pr *prState, d policy.Decision, now time.Time) {
 		pr.timerStop()
 		pr.timerStop = nil
 	}
-	if d.Action == policy.ActionWait && !d.At.IsZero() {
+	if !e.shutdown && d.Action == policy.ActionWait && d.At.After(now) {
 		key := pr.key
 		delay := d.At.Sub(now)
-		if delay < 0 {
-			delay = 0
-		}
 		pr.timerStop = e.clock.AfterFunc(delay, func() {
 			e.send(func() {
 				if p, ok := e.prs[key]; ok {
@@ -159,23 +169,37 @@ func (e *Engine) applyDecision(pr *prState, d policy.Decision, now time.Time) {
 		})
 	}
 	// Checks fetch.
-	if d.NeedChecks && pr.obs != nil && !pr.checksInFlight {
+	if !e.shutdown && d.NeedChecks && pr.obs != nil && !pr.checksInFlight {
 		stale := pr.checks == nil || !strings.EqualFold(pr.checksSha, pr.obs.HeadSHA) ||
-			e.clock.Now().Sub(pr.checksAt) >= e.settings.Interval
+			(e.settings.Interval > 0 && now.Sub(pr.checksAt) >= e.settings.Interval)
 		if stale {
 			pr.checksInFlight = true
 			key := pr.key
 			owner, repo := pr.key.Owner, pr.key.Repo
 			sha := pr.obs.HeadSHA
 			interval := e.settings.Interval
+			checksCtx := e.bgCtx
+			e.bgWG.Add(1)
 			go func() {
-				stateOut, err := e.watcher.HeadChecks(context.Background(), interval, owner, repo, sha)
+				defer e.bgWG.Done()
+				stateOut, err := e.watcher.HeadChecks(checksCtx, interval, owner, repo, sha)
 				e.send(func() {
 					p, ok := e.prs[key]
 					if !ok {
 						return
 					}
 					p.checksInFlight = false
+					if e.shutdown {
+						return
+					}
+					logKey := "checks:" + key.String()
+					if err != nil {
+						if !errors.Is(err, context.Canceled) {
+							e.logOnce(logKey, "head checks %s: %v", key, err)
+						}
+					} else {
+						delete(e.loggedOnce, logKey)
+					}
 					p.checks = &policy.Checks{State: stateOut, Failed: err != nil}
 					p.checksSha = sha
 					p.checksAt = e.clock.Now()
@@ -198,7 +222,7 @@ func (e *Engine) applyDecision(pr *prState, d policy.Decision, now time.Time) {
 // retries, then watch; FIFO inside one class by the time the PR became
 // ready.
 func (e *Engine) dispatch(now time.Time) {
-	if e.shutdown {
+	if e.shutdown || e.recoveryFailed {
 		return
 	}
 	keys := make([]state.PRKey, 0, len(e.prs))
@@ -206,6 +230,7 @@ func (e *Engine) dispatch(now time.Time) {
 		keys = append(keys, k)
 	}
 	prKeyOrder(keys)
+	watchStarted := false
 	for e.runningCount() < e.concurrency() {
 		var pick *prState
 		for class := 0; class < 3 && pick == nil; class++ {
@@ -220,9 +245,29 @@ func (e *Engine) dispatch(now time.Time) {
 			}
 		}
 		if pick == nil {
-			return
+			break
 		}
-		e.startAttempt(pick, now)
+		d := policy.Decide(e.input(pick, now))
+		e.applyDecision(pick, d, now)
+		if d.Action != policy.ActionRun {
+			continue
+		}
+		if !e.startAttempt(pick, now) {
+			pick.ready = false
+			continue
+		}
+		if d.Trigger == policy.TriggerWatch {
+			watchStarted = true
+		}
+	}
+	if watchStarted {
+		for _, k := range keys {
+			pr := e.prs[k]
+			if pr.running != nil {
+				continue
+			}
+			e.applyDecision(pr, policy.Decide(e.input(pr, now)), now)
+		}
 	}
 }
 
