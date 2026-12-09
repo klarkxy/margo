@@ -3200,8 +3200,8 @@ func TestReposPageWatchModeSourceAndSingleWhoEditor(t *testing.T) {
 		}
 	}
 	tester := ui.NewTester(m.View, 1180, 760)
-	if !tester.HasText(fmt.Sprintf(m.Text("repoSourceInheritOwner"), "acme")) {
-		t.Fatalf("expected inherited owner source label on repos page")
+	if !tester.HasText(fmt.Sprintf(m.Text("repoStatusOwner"), "acme")) {
+		t.Fatalf("expected owner-discovery status on repos page")
 	}
 	if err := tester.Click(m.Text("repoWatchExclude")); err != nil {
 		t.Fatalf("click exclude: %v", err)
@@ -3218,8 +3218,8 @@ func TestReposPageWatchModeSourceAndSingleWhoEditor(t *testing.T) {
 	if !f.hasCfg || len(f.cfg.Repos) != 1 || f.cfg.Repos[0].EffectiveWatchMode() != store.RepoWatchExclude || f.cfg.Repos[0].Watch {
 		t.Fatalf("saved repo = %#v, want explicit exclude", f.cfg.Repos)
 	}
-	if !tester.HasText(m.Text("repoSourceExcludeOwner")) {
-		t.Fatalf("expected explicit exclude (blocks owner discovery) source label")
+	if !tester.HasText(m.Text("repoStatusExcluded")) {
+		t.Fatalf("expected manual exclude status")
 	}
 
 	// Polling config page must not duplicate the watch.who editor.
