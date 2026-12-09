@@ -25,6 +25,11 @@ func TestQueueJobDetail(t *testing.T) {
 		unknown bool
 	}{
 		{
+			name: "first retry",
+			job:  store.Job{Kind: store.JobKindQueued, Status: store.JobStatusQueued, Attempts: 1, NotBefore: &notBefore},
+			want: "Attempts: 1 · Not before: 2030-01-02 03:05:05",
+		},
+		{
 			name: "retry",
 			job:  store.Job{Kind: store.JobKindQueued, Status: store.JobStatusQueued, Attempts: 2, NotBefore: &notBefore},
 			want: "Attempts: 2 · Not before: 2030-01-02 03:05:05",

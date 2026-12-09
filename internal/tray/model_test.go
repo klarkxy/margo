@@ -38,6 +38,7 @@ type fakeClient struct {
 	effective    api.EffectiveConfig
 	effectiveErr error
 	saveErr      error
+	saveCalls    int
 	statusErr    error
 	jobsErr      error
 	pullsErr     error
@@ -182,6 +183,7 @@ func (f *fakeClient) SaveConfig(_ context.Context, cfg store.Config, revision st
 	}
 	f.cfg = cfg
 	f.hasCfg = true
+	f.saveCalls++
 	return api.ConfigSnapshot{Config: cfg, Path: "/tmp/margo/config.json", Revision: "current"}, nil
 }
 func (f *fakeClient) Metrics(context.Context) (api.Metrics, error) {
@@ -3120,5 +3122,303 @@ func TestChoiceValuesEqualNormalizesDurations(t *testing.T) {
 	}
 	if !choiceValuesEqual(" 5 ", "5") {
 		t.Fatal("trimmed strings should match")
+	}
+}
+
+func TestChoiceTileAndQuotaPillNoOpOnActiveOption(t *testing.T) {
+	val := ""
+	changes := 0
+	view := ui.NewTester(func(c *ui.Context) {
+		if dohnaChoiceTile(c, "Max Jobs", &val, "2", "Inherited from concurrency", [][2]string{
+			{"1", "1"},
+			{"2", "2"},
+			{"4", "4"},
+		}) {
+			changes++
+		}
+	}, 420, 140)
+	if !view.HasText("Inherited from concurrency") {
+		t.Fatal("expected fallback source subtitle when value is unset")
+	}
+	if err := view.Click("2"); err != nil {
+		t.Fatalf("click active fallback pill: %v", err)
+	}
+	if changes != 0 || val != "" {
+		t.Fatalf("clicking active fallback mutated state: changes=%d val=%q", changes, val)
+	}
+	if !view.HasText("Inherited from concurrency") {
+		t.Fatal("source subtitle should remain while value is unset")
+	}
+	if err := view.Click("4"); err != nil {
+		t.Fatalf("click new pill: %v", err)
+	}
+	if changes != 1 || val != "4" {
+		t.Fatalf("clicking different pill = (changes=%d, val=%q), want (1, \"4\")", changes, val)
+	}
+	view.Frame()
+	if view.HasText("Inherited from concurrency") {
+		t.Fatal("source subtitle should disappear once explicit value is set")
+	}
+
+	durVal := "2m0s"
+	durChanges := 0
+	durView := ui.NewTester(func(c *ui.Context) {
+		if dohnaChoiceTile(c, "Interval", &durVal, "5m", "", [][2]string{
+			{"2m", "2m"},
+			{"5m", "5m"},
+		}) {
+			durChanges++
+		}
+	}, 420, 140)
+	if err := durView.Click("2m"); err != nil {
+		t.Fatalf("click equivalent duration pill: %v", err)
+	}
+	if durChanges != 0 || durVal != "2m0s" {
+		t.Fatalf("clicking equivalent duration mutated state: changes=%d val=%q", durChanges, durVal)
+	}
+	if err := durView.Click("5m"); err != nil {
+		t.Fatalf("click different duration pill: %v", err)
+	}
+	if durChanges != 1 || durVal != "5m" {
+		t.Fatalf("clicking different duration = (changes=%d, val=%q), want (1, \"5m\")", durChanges, durVal)
+	}
+
+	cfg := store.DefaultConfig()
+	cfg.Watch.MaxJobs = 0
+	cfg.Watch.JobTimeout = "45m0s"
+	cfg.Watch.Limits.PerHour = 0
+	status := api.Status{Language: "zh"}
+	status.Watch.Hour, status.Watch.HourLimit = 1, 3
+	status.Watch.Day, status.Watch.DayLimit = 2, 20
+	f := &fakeClient{
+		status: status,
+		cfg:    cfg,
+		hasCfg: true,
+		effective: api.EffectiveConfig{Settings: []store.EffectiveSetting{
+			{Key: "watch.max_jobs", Value: "2", Source: "inherited from concurrency"},
+			{Key: "watch.job_timeout", Value: "45m0s", Source: "config"},
+			{Key: "watch.limits.per_hour", Value: "3", Source: "default"},
+		}},
+	}
+	m := NewModel(f)
+	m.SetActivePage(PageConfig)
+	m.SetConfigSubPage(ConfigSubPolling)
+	m.SetWindowVisible(true)
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	redraw := make(chan struct{}, 8)
+	m.Redraw = func() {
+		select {
+		case redraw <- struct{}{}:
+		default:
+		}
+	}
+
+	pollView := ui.NewTester(m.View, 1180, 900)
+	if !pollView.HasText(m.Text("cfgSourceInheritedConcurrency")) {
+		t.Fatalf("expected localized inherited source %q", m.Text("cfgSourceInheritedConcurrency"))
+	}
+	if pollView.HasText("inherited from concurrency") {
+		t.Fatal("raw English inherited source should not be displayed")
+	}
+
+	for _, activeLbl := range []string{"2", "45m", "3"} {
+		if err := pollView.Click(activeLbl); err != nil {
+			t.Fatalf("click active %q: %v", activeLbl, err)
+		}
+	}
+	if m.cfgForm.WatchMaxJobs != "" || m.cfgForm.WatchTimeout != "45m0s" || m.cfgForm.LimitPerHour != "" {
+		t.Fatalf("clicking active options mutated form: maxJobs=%q timeout=%q hour=%q", m.cfgForm.WatchMaxJobs, m.cfgForm.WatchTimeout, m.cfgForm.LimitPerHour)
+	}
+	if m.cfgDirty || f.saveCalls != 0 {
+		t.Fatalf("clicking active options triggered save: dirty=%v saveCalls=%d", m.cfgDirty, f.saveCalls)
+	}
+
+	if err := pollView.Click("4"); err != nil {
+		t.Fatalf("click new max_jobs: %v", err)
+	}
+	select {
+	case <-redraw:
+	case <-time.After(time.Second):
+		t.Fatal("save after selecting max_jobs did not finish")
+	}
+	pollView.Frame()
+	if m.cfgForm.WatchMaxJobs != "4" || f.saveCalls != 1 || f.cfg.Watch.MaxJobs != 4 {
+		t.Fatalf("after max_jobs click: form=%q saveCalls=%d saved=%d", m.cfgForm.WatchMaxJobs, f.saveCalls, f.cfg.Watch.MaxJobs)
+	}
+	if pollView.HasText(m.Text("cfgSourceInheritedConcurrency")) {
+		t.Fatal("inherited source subtitle should disappear after selecting explicit max_jobs")
+	}
+
+	if err := pollView.Click("10"); err != nil {
+		t.Fatalf("click new hourly quota: %v", err)
+	}
+	select {
+	case <-redraw:
+	case <-time.After(time.Second):
+		t.Fatal("save after selecting hourly quota did not finish")
+	}
+	if m.cfgForm.LimitPerHour != "10" || f.saveCalls != 2 || f.cfg.Watch.Limits.PerHour != 10 {
+		t.Fatalf("after quota click: form=%q saveCalls=%d saved=%d", m.cfgForm.LimitPerHour, f.saveCalls, f.cfg.Watch.Limits.PerHour)
+	}
+
+	offlineCfg := store.DefaultConfig()
+	offlineCfg.Watch.MaxJobs = 0
+	offlineCfg.Watch.Debounce = ""
+	fOffline := &fakeClient{
+		status:       api.Status{Language: "en"},
+		cfg:          offlineCfg,
+		hasCfg:       true,
+		effectiveErr: errors.New("effective config unavailable"),
+	}
+	mOffline := NewModel(fOffline)
+	mOffline.SetActivePage(PageConfig)
+	mOffline.SetConfigSubPage(ConfigSubPolling)
+	mOffline.SetWindowVisible(true)
+	if _, err := mOffline.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	offlineRedraw := make(chan struct{}, 4)
+	mOffline.Redraw = func() {
+		select {
+		case offlineRedraw <- struct{}{}:
+		default:
+		}
+	}
+	offlinePollView := ui.NewTester(mOffline.View, 1180, 900)
+	if err := offlinePollView.Click("2"); err != nil {
+		t.Fatalf("click offline default max_jobs 2: %v", err)
+	}
+	if mOffline.cfgForm.WatchMaxJobs != "" || fOffline.saveCalls != 0 {
+		t.Fatalf("watch.max_jobs offline fallback should be 2: form=%q saveCalls=%d", mOffline.cfgForm.WatchMaxJobs, fOffline.saveCalls)
+	}
+	if err := offlinePollView.Click("3m"); err != nil {
+		t.Fatalf("click watch.debounce 3m: %v", err)
+	}
+	select {
+	case <-offlineRedraw:
+	case <-time.After(time.Second):
+		t.Fatal("save after selecting 3m debounce did not finish")
+	}
+	if mOffline.cfgForm.WatchDebounce != "3m" || fOffline.saveCalls != 1 || fOffline.cfg.Watch.Debounce != "3m" {
+		t.Fatalf("watch.debounce offline fallback should be 5m so 3m triggers save: form=%q saveCalls=%d saved=%q", mOffline.cfgForm.WatchDebounce, fOffline.saveCalls, fOffline.cfg.Watch.Debounce)
+	}
+}
+
+func TestSettingsPageHidesGitHubUserUntilReadyAndShowsOfflineService(t *testing.T) {
+	hasTextContaining := func(view *ui.Tester, substr string) bool {
+		for _, txt := range view.Texts() {
+			if strings.Contains(txt, substr) {
+				return true
+			}
+		}
+		return false
+	}
+
+	mLoading := NewModel(&fakeClient{status: api.Status{Language: "en"}})
+	mLoading.SetActivePage(PageConfig)
+	loadingView := ui.NewTester(mLoading.View, 1180, 760)
+	if !loadingView.HasText(mLoading.Text("cfgLoading")) {
+		t.Fatal("expected loading state on unrefreshed settings page")
+	}
+	if hasTextContaining(loadingView, "Active GitHub account") || loadingView.HasText(mLoading.Text("cfgGitHubDefault")) {
+		t.Fatalf("unready loading settings page rendered GitHub account: %v", loadingView.Texts())
+	}
+
+	f := &configReadClient{
+		fakeClient: fakeClient{status: api.Status{Language: "en", Version: "0.2.0", SchemaVersion: 5}},
+		snapshot: api.ConfigSnapshot{
+			Config:           store.DefaultConfig(),
+			Path:             "/tmp/margo/config.json",
+			Revision:         "current",
+			ActiveGitHubUser: "octocat",
+			RestartRequired:  true,
+		},
+		err: api.ErrNotRunning,
+	}
+	m := NewModel(f)
+	m.SetActivePage(PageConfig)
+	m.SetConfigSubPage(ConfigSubUI)
+	_, _ = m.Refresh(context.Background())
+	errView := ui.NewTester(m.View, 1180, 760)
+	if hasTextContaining(errView, "Active GitHub account") || errView.HasText(m.Text("cfgGitHubDefault")) || errView.HasText(m.Text("cfgRestartNeeded")) {
+		t.Fatalf("unready error settings page rendered GitHub header: %v", errView.Texts())
+	}
+
+	f.err = nil
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	onlineView := ui.NewTester(m.View, 1180, 760)
+	if !onlineView.HasText(fmt.Sprintf(m.Text("cfgGitHubActive"), "octocat")) || !onlineView.HasText(m.Text("cfgRestartNeeded")) {
+		t.Fatalf("ready settings page missing GitHub header: %v", onlineView.Texts())
+	}
+	if !onlineView.HasText("0.2.0 · schema 5") {
+		t.Fatalf("online ConfigSubUI missing service version: %v", onlineView.Texts())
+	}
+
+	f.statusErr = api.ErrNotRunning
+	_, _ = m.Refresh(context.Background())
+	offlineView := ui.NewTester(m.View, 1180, 760)
+	if !offlineView.HasText(m.Text("serviceOffline")) {
+		t.Fatalf("offline ConfigSubUI missing offline label %q: %v", m.Text("serviceOffline"), offlineView.Texts())
+	}
+	if offlineView.HasText("unknown · schema unknown") || offlineView.HasText("0.2.0 · schema 5") {
+		t.Fatalf("offline ConfigSubUI should not show version label: %v", offlineView.Texts())
+	}
+}
+
+func TestTickerBarWrapsHealthLabelsWithoutCrushingError(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.Local)
+	reset := now.Add(time.Hour)
+	status := api.Status{
+		Language: "en",
+		Health: &api.DaemonHealth{
+			Readiness:            api.DaemonReady,
+			DiscoveryPaused:      true,
+			LastSuccessfulPollAt: &now,
+			PollSummary: &api.PollSummary{
+				FailedOwners:     1,
+				FailedRepos:      2,
+				SkippedRepos:     3,
+				RateLimited:      true,
+				RateLimitResetAt: &reset,
+			},
+		},
+	}
+	m := NewModel(&fakeClient{status: status})
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	const errMsg = "refresh failed: upstream gateway timeout"
+
+	view := ui.NewTester(func(c *ui.Context) {
+		m.tickerBar(c, status, []store.Job{{ID: 1, Status: store.JobStatusRunning}}, nil, true, "", errors.New(errMsg))
+	}, 640, 180)
+	for _, want := range m.discoveryHealthLabels(status.Health) {
+		if !view.HasText(want) {
+			t.Fatalf("ticker missing health label %q", want)
+		}
+	}
+	rect, ok := view.Find(errMsg)
+	if !ok {
+		t.Fatalf("ticker error %q not found in wrapped ticker bar", errMsg)
+	}
+	if rect.W < 120 || rect.X+rect.W > 640 {
+		t.Fatalf("ticker error squeezed or clipped on narrow window: rect=%+v", rect)
+	}
+
+	longErr := "refresh failed: upstream gateway timeout while fetching pull request metadata from GitHub API endpoint"
+	m.SetWindowVisible(true)
+	narrowView := ui.NewTester(func(c *ui.Context) {
+		m.tickerBar(c, status, []store.Job{{ID: 1, Status: store.JobStatusRunning}}, nil, true, "", errors.New(longErr))
+	}, 480, 220)
+	longRect, ok := narrowView.Find(longErr)
+	if !ok {
+		t.Fatalf("long ticker error not found on 480px window")
+	}
+	if longRect.W < 120 || longRect.X+longRect.W > 480 {
+		t.Fatalf("long ticker error squeezed or overflowed 480px window: rect=%+v", longRect)
 	}
 }
