@@ -9,7 +9,7 @@ import (
 	"github.com/klarkxy/margo/internal/api"
 )
 
-func TestWindowControlsRemainReachableAndSeparateFromQuit(t *testing.T) {
+func TestWindowControlsRemainReachableWithoutQuitButton(t *testing.T) {
 	for _, language := range []string{"zh", "en", "ja"} {
 		for _, size := range [][2]int{{360, 450}, {480, 450}, {640, 450}, {800, 450}, {1000, 600}, {1180, 760}} {
 			t.Run(fmt.Sprintf("%s/%dx%d", language, size[0], size[1]), func(t *testing.T) {
@@ -23,8 +23,7 @@ func TestWindowControlsRemainReachableAndSeparateFromQuit(t *testing.T) {
 				if _, err := m.Refresh(context.Background()); err != nil {
 					t.Fatal(err)
 				}
-				minimized, closed, quit, maximized := 0, 0, 0, false
-				m.Quit = func() { quit++ }
+				minimized, closed, maximized := 0, 0, false
 				m.WindowControls = &WindowControls{
 					Minimize:       func() { minimized++ },
 					ToggleMaximize: func() { maximized = !maximized },
@@ -37,14 +36,11 @@ func TestWindowControlsRemainReachableAndSeparateFromQuit(t *testing.T) {
 						t.Fatalf("%s: %v", label, err)
 					}
 				}
-				if minimized != 1 || closed != 1 || quit != 0 || maximized {
-					t.Fatalf("minimize=%d close=%d quit=%d maximized=%v", minimized, closed, quit, maximized)
+				if minimized != 1 || closed != 1 || maximized {
+					t.Fatalf("minimize=%d close=%d maximized=%v", minimized, closed, maximized)
 				}
-				if err := view.Click(m.Text("quitTray")); err != nil {
-					t.Fatal(err)
-				}
-				if quit != 1 {
-					t.Fatal("explicit quit no longer exits the tray")
+				if _, ok := view.AccessByRole(ui.RoleButton, m.Text("quitTray")); ok {
+					t.Fatal("top bar still exposes a quit button")
 				}
 			})
 		}

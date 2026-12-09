@@ -30,7 +30,12 @@ const (
 
 	ConfigSubModel   = 0
 	ConfigSubPolling = 1
-	ConfigSubUI      = 2
+	ConfigSubPublish = 2
+	ConfigSubUI      = 3
+
+	wbModeInbox = 0
+	wbModePRs   = 1
+	wbModeJobs  = 2
 )
 
 type Client interface {
@@ -315,6 +320,15 @@ type pendingConfig struct {
 	editRev     uint64
 }
 
+type cfgFieldEdit struct {
+	key         string
+	start       string
+	value       *string
+	commit      func()
+	dirtyBefore bool
+	seen        bool
+}
+
 type autoPostConfirmation struct {
 	done       bool
 	login      string
@@ -350,38 +364,38 @@ type WindowControls struct {
 }
 
 type Model struct {
-	mu             sync.Mutex
-	refreshMu      sync.Mutex
-	cfgOpMu        sync.Mutex
-	draftOpMu      sync.Mutex
-	client         Client
-	Redraw         func()
-	StartService   func()
-	Quit           func()
-	WindowControls *WindowControls
-	status         api.Status
-	attempts       []engine.AttemptView
-	prs            []engine.PRView
-	drafts         []store.DraftSummary
-	fullDrafts     map[string]store.Draft
-	fullDraftKeys  map[string]string
-	fullDraftErr   map[string]error
-	fullDraftLoad  map[string]bool
-	configSnap     api.ConfigSnapshot
-	configReady    bool
-	configRepair   bool
-	cfgGen         uint64
-	cfgSaveSeq     uint64
-	cfgFormGen     uint64
-	cfgSaveFormGen uint64
-	cfgSaveTip     string
-	pendingCfg     *pendingConfig
-	metrics        api.Metrics
-	perf           perf.Snapshot
-	lastErr        error
-	actionErr      error
-	online         bool
-	windowVisible  bool
+	mu              sync.Mutex
+	refreshMu       sync.Mutex
+	cfgOpMu         sync.Mutex
+	draftOpMu       sync.Mutex
+	client          Client
+	Redraw          func()
+	StartService    func()
+	WindowControls  *WindowControls
+	status          api.Status
+	attempts        []engine.AttemptView
+	prs             []engine.PRView
+	drafts          []store.DraftSummary
+	fullDrafts      map[string]store.Draft
+	fullDraftKeys   map[string]string
+	fullDraftErr    map[string]error
+	fullDraftLoad   map[string]bool
+	configSnap      api.ConfigSnapshot
+	configReady     bool
+	configRepair    bool
+	cfgGen          uint64
+	cfgSaveSeq      uint64
+	cfgSaveInFlight int
+	cfgFormGen      uint64
+	cfgSaveFormGen  uint64
+	cfgSaveTip      string
+	pendingCfg      *pendingConfig
+	metrics         api.Metrics
+	perf            perf.Snapshot
+	lastErr         error
+	actionErr       error
+	online          bool
+	windowVisible   bool
 
 	configConnectionErr error
 	effectiveSettings   map[string]store.EffectiveSetting
@@ -405,7 +419,7 @@ type Model struct {
 	sidebarWidth float32
 	searchQuery  string
 	filterTab    int
-	wbMode       int // 0=PR list, 1=All jobs queue
+	wbMode       int
 	queueFilter  int
 
 	enqueuePR      string
@@ -427,17 +441,20 @@ type Model struct {
 	doctorOpen          bool
 
 	// UI-thread-only config editor state (never mutated by background goroutines).
-	cfgFormInit      bool
-	cfgDirty         bool
-	cfgEditRev       uint64
-	cfgSavedKey      string
-	cfgBase          store.Config
-	cfgRevision      string
-	cfgRecovery      bool
-	cfgForm          configForm
-	editingRepoPaths map[string]bool
-	confirmReload    bool
-	confirmAutoPost  *autoPostConfirmation
+	cfgFormInit       bool
+	cfgDirty          bool
+	cfgEditRev        uint64
+	cfgSavedKey       string
+	cfgBase           store.Config
+	cfgRevision       string
+	cfgRecovery       bool
+	cfgForm           configForm
+	editingRepoPaths  map[string]bool
+	cfgActiveFields   map[string]*cfgFieldEdit
+	cfgDiscardPressed bool
+	confirmReload     bool
+	advTimeoutsOpen   bool
+	confirmAutoPost   *autoPostConfirmation
 
 	confirmation       *publishConfirmation
 	posting            *publishConfirmation
@@ -457,6 +474,7 @@ func NewModel(client Client) *Model {
 		drops:                     map[string]map[string]bool{},
 		draftGenerations:          map[string]uint64{},
 		editingRepoPaths:          map[string]bool{},
+		cfgActiveFields:           map[string]*cfgFieldEdit{},
 		expanded:                  map[string]bool{},
 		activePage:                PageWorkbench,
 		cfgSubPage:                ConfigSubModel,
@@ -906,6 +924,11 @@ func (m *Model) TrayState() State {
 			return StatePending
 		}
 	}
+	for _, access := range status.RepoAccess {
+		if repoAccessActionable(access) {
+			return StatePending
+		}
+	}
 	for _, attempt := range attempts {
 		if attemptRunning(attempt) {
 			return StateBusy
@@ -932,8 +955,7 @@ func (m *Model) Tooltip() string {
 		}
 		return tip
 	}
-	var running, queued, pending, errorsCount int
-	resolved := resolvedDrafts(drafts)
+	var running, queued int
 	for _, attempt := range attempts {
 		if attemptRunning(attempt) {
 			running++
@@ -943,16 +965,8 @@ func (m *Model) Tooltip() string {
 		if prQueuedOrRetrying(view) {
 			queued++
 		}
-		if relevantError(view, resolved) {
-			errorsCount++
-		}
 	}
-	publishing := m.publishingDraftIDs(prs, drafts)
-	for _, draft := range drafts {
-		if actionableDraft(draft, publishing) {
-			pending++
-		}
-	}
+	attentionCount := len(attentionItems(m.groupsFor(attempts, prs, drafts), status.RepoAccess))
 	var lines []string
 	health := status.Health
 	if health != nil {
@@ -960,7 +974,7 @@ func (m *Model) Tooltip() string {
 			lines = append(lines, m.Text(label))
 		}
 	}
-	lines = append(lines, fmt.Sprintf(m.Text("tipCounts"), running, queued, pending, errorsCount))
+	lines = append(lines, fmt.Sprintf(m.Text("tipCounts"), running, queued, attentionCount))
 	if health != nil {
 		lines = append(lines, m.discoveryHealthLabels(health)...)
 	}
@@ -973,6 +987,10 @@ func (m *Model) Tooltip() string {
 
 func (m *Model) Groups() []RepoGroup {
 	_, attempts, prs, drafts, _, _ := m.Snapshot()
+	return m.groupsFor(attempts, prs, drafts)
+}
+
+func (m *Model) groupsFor(attempts []engine.AttemptView, prs []engine.PRView, drafts []store.DraftSummary) []RepoGroup {
 	resolved := resolvedDrafts(drafts)
 	items := map[string]*PRItem{}
 	ensure := func(repo string, number int) *PRItem {
@@ -1855,8 +1873,8 @@ func (m *Model) WBMode() int {
 
 func (m *Model) SetWBMode(mode int) {
 	m.mu.Lock()
-	m.wbMode = max(0, min(1, mode))
-	if m.wbMode == 1 {
+	m.wbMode = max(0, min(wbModeJobs, mode))
+	if m.wbMode == wbModeJobs {
 		m.notification = m.notification.prOnly()
 	}
 	m.mu.Unlock()
@@ -1866,7 +1884,7 @@ func (m *Model) JumpToPR(repo string, number int) {
 	m.Select(repo, number)
 	m.mu.Lock()
 	m.activePage = PageWorkbench
-	m.wbMode = 0
+	m.wbMode = wbModePRs
 	m.mu.Unlock()
 	if m.Redraw != nil {
 		m.Redraw()
@@ -1881,6 +1899,38 @@ func (m *Model) JumpToLimits() {
 	if m.Redraw != nil {
 		m.Redraw()
 	}
+}
+
+func (m *Model) JumpToModelSettings() {
+	m.mu.Lock()
+	m.activePage = PageConfig
+	m.cfgSubPage = ConfigSubModel
+	m.mu.Unlock()
+	if m.Redraw != nil {
+		m.Redraw()
+	}
+}
+
+func (m *Model) JumpToPublishSettings() {
+	m.mu.Lock()
+	m.activePage = PageConfig
+	m.cfgSubPage = ConfigSubPublish
+	m.mu.Unlock()
+	if m.Redraw != nil {
+		m.Redraw()
+	}
+}
+
+func (m *Model) configReadySnapshot() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.configReady
+}
+
+func (m *Model) configSaveInFlight() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.cfgSaveInFlight > 0
 }
 
 func (m *Model) EnqueueCustom(ctx context.Context, pr, model, effort, intensity string, full bool) error {
@@ -1941,6 +1991,7 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 			m.cfgForm.NewPersonModel = prev.NewPersonModel
 		}
 		m.cfgFormInit = true
+		clear(m.cfgActiveFields)
 		if pending.explicit || pending.recovered {
 			m.cfgDirty = false
 			clear(m.editingRepoPaths)
@@ -1959,6 +2010,7 @@ func (m *Model) prepareConfigSave(cfg store.Config, revision string) func(contex
 	m.cfgSavedKey = ""
 	m.mu.Lock()
 	m.cfgSaveSeq++
+	m.cfgSaveInFlight++
 	seq := m.cfgSaveSeq
 	formGen := m.cfgFormGen
 	if m.pendingCfg != nil && m.pendingCfg.saved {
@@ -1969,6 +2021,13 @@ func (m *Model) prepareConfigSave(cfg store.Config, revision string) func(contex
 }
 
 func (m *Model) saveConfig(ctx context.Context, cfg store.Config, revision string, seq, formGen, editRev uint64) error {
+	defer func() {
+		m.mu.Lock()
+		if m.cfgSaveInFlight > 0 {
+			m.cfgSaveInFlight--
+		}
+		m.mu.Unlock()
+	}()
 	m.cfgOpMu.Lock()
 	defer m.cfgOpMu.Unlock()
 	m.mu.Lock()
@@ -2284,6 +2343,44 @@ func (m *Model) saveRepoPath(repo store.RepoConfig) {
 	m.cfgDirty = true
 	if !m.hasIncompleteWatchedRepo() {
 		m.saveForm()
+	}
+}
+
+func (m *Model) saveRepoPathByName(name string) {
+	for _, repo := range m.cfgForm.Repos {
+		if strings.EqualFold(strings.TrimSpace(repo.Name), strings.TrimSpace(name)) {
+			m.saveRepoPath(repo)
+			return
+		}
+	}
+}
+
+func (m *Model) beginCfgFieldsFrame() {
+	m.cfgDiscardPressed = false
+	for _, entry := range m.cfgActiveFields {
+		entry.seen = false
+	}
+}
+
+func (m *Model) finishCfgFieldEdit(entry *cfgFieldEdit, value string) {
+	if !m.cfgDiscardPressed && !m.confirmReload && m.confirmAutoPost == nil && value != entry.start {
+		entry.commit()
+		return
+	}
+	if value == entry.start && !entry.dirtyBefore && !m.hasIncompleteWatchedRepo() && !m.cfgRecovery {
+		m.cfgDirty = false
+	}
+}
+
+func (m *Model) flushUnmountedCfgFields() {
+	for key, entry := range m.cfgActiveFields {
+		if entry.seen {
+			continue
+		}
+		delete(m.cfgActiveFields, key)
+		if entry.value != nil {
+			m.finishCfgFieldEdit(entry, *entry.value)
+		}
 	}
 }
 
