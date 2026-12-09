@@ -360,7 +360,6 @@ func TestImportPRDocs(t *testing.T) {
 		t.Errorf("params = %#v", doc5.Request.Params)
 	}
 
-	// A retried manual job (queued + started_at non-NULL) must also import as a pending request.
 	doc7, found, err := dst.LoadPR(state.NewPRKey("testowner", "testrepo", 7))
 	if err != nil || !found {
 		t.Fatalf("PR7 found=%v err=%v", found, err)
@@ -490,7 +489,6 @@ func TestImportEvents(t *testing.T) {
 		t.Errorf("missing finished_at did not fall back to started_at: %v vs %v", finished11.At, started11.At)
 	}
 
-	// Same-job events must keep started -> finished -> published order even at equal timestamps.
 	orderRank := map[string]int{state.EvStarted: 1, state.EvFinished: 2, state.EvPublished: 3}
 	lastRank := map[string]int{}
 	for i, ev := range events {
@@ -861,7 +859,6 @@ func TestImportWALModeCleanAndUncheckpointed(t *testing.T) {
 		if after := hashFile(t, dbPath); after != beforeHash {
 			t.Error("WAL margo.db bytes modified by import")
 		}
-		// Verify immutable=1 read path directly on clean WAL DB.
 		snap, err := readLegacySnapshot(context.Background(), dbPath, true, &report)
 		if err != nil || len(snap.drafts) != 1 {
 			t.Fatalf("immutable read failed: %v, drafts=%d", err, len(snap.drafts))
@@ -924,7 +921,6 @@ func TestImportWALModeCleanAndUncheckpointed(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer os.Chmod(dir, 0o700)
-		// Check whether OS enforces directory read-only mode (Windows and root ignore 0500).
 		probe := filepath.Join(dir, "probe")
 		if f, err := os.Create(probe); err == nil {
 			_ = f.Close()
@@ -942,7 +938,6 @@ func TestImportWALModeCleanAndUncheckpointed(t *testing.T) {
 		if report.DraftsImported[store.DraftOpen] != 1 {
 			t.Fatalf("fallback report = %+v", report)
 		}
-		// Now place a non-empty -wal without write permissions: must error rather than dropping rows.
 		_ = os.Chmod(dir, 0o700)
 		if err := os.WriteFile(dbPath+"-wal", []byte("uncheckpointed-wal-bytes"), 0o600); err != nil {
 			t.Fatal(err)
@@ -965,20 +960,15 @@ func TestImportClockSkewAndFieldNormalization(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Clock skew: finished_at before started_at.
 	execRaw(t, raw, `INSERT INTO jobs(id, kind, repo, number, head_sha, status, created_at, started_at, finished_at) VALUES (1, 'watch', 'o/r', 1, 'aaaaaaa1', 'done', ?, ?, ?)`,
 		ms(base), ms(base.Add(10*time.Minute)), ms(base.Add(5*time.Minute)))
-	// Started job with invalid PR key must be skipped without inflating JobsStarted.
 	execRaw(t, raw, `INSERT INTO jobs(id, kind, repo, number, head_sha, status, created_at, started_at, finished_at) VALUES (2, 'watch', 'o/bad~repo', 1, 'aaaaaaa1', 'done', ?, ?, ?)`,
 		ms(base), ms(base.Add(10*time.Minute)), ms(base.Add(11*time.Minute)))
-	// Malformed draft (invalid PR key) must be skipped with warning.
 	badDraft := store.Draft{ID: "bad-1", Owner: "..", Repo: "r", Number: 1, Status: store.DraftOpen, CreatedAt: base}
 	execRaw(t, raw, `INSERT INTO drafts(id, owner, repo, number, head_sha, status, posting, created_at, data) VALUES (?, '..', 'r', 1, 'aaaaaaa1', ?, 0, ?, ?)`,
 		badDraft.ID, store.DraftOpen, ms(base), draftData(t, badDraft))
-	// Finding with empty "id" inside JSON and duplicate differing only in repo case.
 	execRaw(t, raw, `INSERT INTO pr_findings(repo, number, finding_id, finding, status, updated_at, last_review_id) VALUES ('O/R', 1, 'f-dup', '{"id":"","kind":"bug","severity":"low"}', 'open', ?, 1)`, ms(base))
 	execRaw(t, raw, `INSERT INTO pr_findings(repo, number, finding_id, finding, status, updated_at, last_review_id) VALUES ('o/r', 1, 'f-dup', '{"id":"","kind":"bug","severity":"high"}', 'resolved', ?, 2)`, ms(base.Add(time.Minute)))
-	// Mixed-case owner_watch key in service_state.
 	snapJSON, _ := json.Marshal(store.OwnerWatchSnapshot{Private: []string{"o/priv"}})
 	execRaw(t, raw, `INSERT INTO service_state(key, value) VALUES ('owner_watch:MixedOwner', ?)`, string(snapJSON))
 	if err := raw.Close(); err != nil {

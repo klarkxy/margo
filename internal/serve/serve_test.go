@@ -342,8 +342,6 @@ func TestMigrateLegacyUnknownLayoutDoesNotWipeOnRetry(t *testing.T) {
 }
 
 func TestMigrateLegacyWALModeAndSidecarCollision(t *testing.T) {
-	// Build an uncheckpointed WAL database in a staging dir and copy db + -wal
-	// into stateDir so the rows live only in -wal with no open handle.
 	stageDir := t.TempDir()
 	stageDB := filepath.Join(stageDir, "margo.db")
 	legacytest.CreateFixtureDB(t, stageDB)
@@ -397,7 +395,6 @@ func TestMigrateLegacyWALModeAndSidecarCollision(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(stateDir, "margo.db-wal"), walBytes, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	// Pre-create a colliding -wal target only, verifying suffix collision checks all 3 files.
 	if err := os.WriteFile(filepath.Join(stateDir, "margo.db.migrated-wal"), []byte("prior-wal"), 0o600); err != nil {
 		t.Fatal(err)
 	}

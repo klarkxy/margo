@@ -93,8 +93,6 @@ func runStateImportIO(args []string, stdout, stderr io.Writer) int {
 	return 1
 }
 
-// checkStateImportDB verifies the source database exists and is readable
-// before creating the destination directory or writing format.json.
 func checkStateImportDB(dbPath string) error {
 	if dbPath == "" {
 		return errors.New("missing --db path")

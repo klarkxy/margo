@@ -662,7 +662,6 @@ func TestBreaker(t *testing.T) {
 	if !b3.OpenUntil(at.Add(12 * time.Minute)).IsZero() {
 		t.Fatal("window not applied")
 	}
-	// breaker must not stay sticky-open after failures age out of the window
 	b4 := NewBreaker()
 	b4.Record(ErrClassProviderTransient, at)
 	b4.Record(ErrClassProviderTransient, at.Add(time.Minute))
@@ -678,7 +677,6 @@ func TestBreaker(t *testing.T) {
 }
 
 func TestDecideZeroLimitsAndZeroIntervalNoSpin(t *testing.T) {
-	// Zero PerHour / PerDay must mean unlimited, never a 0-delay wait loop.
 	d := decideCase(t, func(in *Input) {
 		in.Settings.PerHour = 0
 		in.Settings.PerDay = 0
@@ -687,7 +685,6 @@ func TestDecideZeroLimitsAndZeroIntervalNoSpin(t *testing.T) {
 	if d.Action != ActionRun || d.Reason != ReasonReady {
 		t.Fatalf("zero limits blocked: %#v", d)
 	}
-	// ChecksPending with zero Interval must schedule strictly in the future.
 	d = decideCase(t, func(in *Input) {
 		in.Settings.WaitForChecks = true
 		in.Settings.Interval = 0
@@ -700,7 +697,6 @@ func TestDecideZeroLimitsAndZeroIntervalNoSpin(t *testing.T) {
 }
 
 func TestDecideUserCanceledWatchTerminalUntilNewHeadOrManual(t *testing.T) {
-	// User-canceled watch attempt stops respawning on the same head.
 	d := decideCase(t, func(in *Input) {
 		in.Attempts = []AttemptSummary{
 			{Trigger: TriggerWatch, Head: "abc123", Outcome: state.OutcomeStopped, UserCanceled: true, StartedAt: testNow.Add(-2 * time.Minute), FinishedAt: testNow.Add(-time.Minute)},
@@ -709,7 +705,6 @@ func TestDecideUserCanceledWatchTerminalUntilNewHeadOrManual(t *testing.T) {
 	if d.Action != ActionIdle || d.Reason != ReasonCanceled {
 		t.Fatalf("user-canceled watch respawned: %#v", d)
 	}
-	// New head runs again.
 	d = decideCase(t, func(in *Input) {
 		in.Pull.HeadSHA = "def456"
 		in.Attempts = []AttemptSummary{
@@ -719,7 +714,6 @@ func TestDecideUserCanceledWatchTerminalUntilNewHeadOrManual(t *testing.T) {
 	if d.Action != ActionRun || d.Trigger != TriggerWatch {
 		t.Fatalf("new head after user cancel: %#v", d)
 	}
-	// Manual request on same head still runs.
 	d = decideCase(t, func(in *Input) {
 		in.Request = &state.Request{ID: "req-1", RequestedAt: testNow}
 		in.Attempts = []AttemptSummary{
@@ -741,7 +735,6 @@ func TestDecideSameTickManualRequestID(t *testing.T) {
 	if d.Action != ActionRun || d.Trigger != TriggerManual || d.RequestID != "req-2" || d.ClearRequest {
 		t.Fatalf("same-tick distinct request dropped: %#v", d)
 	}
-	// Legacy request without ID still matches by timestamp.
 	d = decideCase(t, func(in *Input) {
 		in.Request = &state.Request{RequestedAt: testNow}
 		in.Attempts = []AttemptSummary{

@@ -525,7 +525,6 @@ func TestShutdownInterruptsAndSaves(t *testing.T) {
 	a1 := h.awaitStarted()
 	a2 := h.awaitStarted()
 	h.cancel()
-	// Wait until shutdown has canceled both attempts before finishing them.
 	h.exec.waitCanceled(t, a1.ID)
 	h.exec.waitCanceled(t, a2.ID)
 	// Both attempts observe cancellation; one finishes successfully, the
@@ -737,7 +736,6 @@ func TestQuotaNotBypassedAcrossConcurrentReadyPRs(t *testing.T) {
 	first := h.awaitStarted()
 	h.expectNoStart()
 
-	// The remaining PR must have transitioned to quota_hour with a future timer.
 	snap := h.engine.Snapshot()
 	var other *PRView
 	for _, pv := range snap.PRs {
@@ -752,7 +750,6 @@ func TestQuotaNotBypassedAcrossConcurrentReadyPRs(t *testing.T) {
 	h.finishAndWait(first.ID, ExecResult{Draft: draftFor("o", "r", first.PR.Number, first.Head)})
 	h.expectNoStart()
 
-	// Advancing past the 1h quota window fires the timer and starts the second PR.
 	h.advance(time.Hour + time.Second)
 	second := h.awaitStarted()
 	if second.PR != other.Key {
@@ -778,12 +775,10 @@ func TestBreakerOpenReDecidesOtherReadyPRs(t *testing.T) {
 	h.releasePoll()
 	h.advance(2 * time.Millisecond)
 
-	// Open the breaker with 3 provider_transient failures across 3 distinct PRs.
 	for range 3 {
 		a := h.awaitStarted()
 		h.finishAndWait(a.ID, ExecResult{Err: &llm.HTTPError{StatusCode: 500}})
 	}
-	// Breaker is now open; the 4th ready PR must transition to breaker_open and NOT start.
 	h.expectNoStart()
 	snap := h.engine.Snapshot()
 	foundBreakerOpen := false
@@ -798,7 +793,6 @@ func TestBreakerOpenReDecidesOtherReadyPRs(t *testing.T) {
 	if !foundBreakerOpen {
 		t.Fatalf("expected 4th ready PR to transition to breaker_open: %+v", snap.PRs)
 	}
-	// Advancing past cooldown lets waiting PRs resume.
 	h.advance(5*time.Minute + time.Second)
 	resumed := h.awaitStarted()
 	h.finishAndWait(resumed.ID, ExecResult{Draft: draftFor(resumed.PR.Owner, resumed.PR.Repo, resumed.PR.Number, resumed.Head)})
@@ -832,7 +826,6 @@ func TestCancelWatchDoesNotRespawnUntilNewHeadOrManual(t *testing.T) {
 		t.Fatalf("after user cancel: %+v", snap.PRs)
 	}
 
-	// A new head push runs watch again.
 	h.advance(10 * time.Minute)
 	h.releasePoll()
 	h.advance(2 * time.Millisecond)
@@ -861,8 +854,6 @@ func TestPreemptedAttemptDoesNotSaveDraftOrAutoPost(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.exec.waitCanceled(t, watchAttempt.ID)
-	// Even if the preempted watch attempt races to return a successful draft on the same head,
-	// it must be recorded as superseded with no draft saved and no auto-post.
 	view := h.finishAndWait(watchAttempt.ID, ExecResult{Draft: draftFor("o", "r", 1, "aaa111")})
 	if view.Outcome != state.OutcomeSuperseded || view.DraftID != "" {
 		t.Fatalf("preempted watch view = %+v, want superseded with no draft", view)
@@ -896,7 +887,6 @@ func TestRequestWhileManualRunningAndSameTickRetry(t *testing.T) {
 	}
 	m1 := h.awaitStarted()
 
-	// Second request while m1 is still running must return "" (not m1.ID).
 	id2, err := h.engine.Request(h.ctx, key, state.ReviewParams{Model: "m2"}, "api")
 	if err != nil {
 		t.Fatal(err)
@@ -913,7 +903,6 @@ func TestRequestWhileManualRunningAndSameTickRetry(t *testing.T) {
 	}
 	h.finishAndWait(m2.ID, ExecResult{Draft: draftFor("o", "r", 1, "aaa111")})
 
-	// Request again on the exact same fake-clock tick: must start a new attempt (not dropped).
 	id3, err := h.engine.Request(h.ctx, key, state.ReviewParams{Model: "m3"}, "api")
 	if err != nil || id3 == "" || id3 == m2.ID {
 		t.Fatalf("same-tick request = (%q, %v), want fresh attempt ID", id3, err)
@@ -955,7 +944,6 @@ func TestLiveStageProgressAndRecoveredHeadAndParams(t *testing.T) {
 	h.finishAndWait(a.ID, ExecResult{Draft: draftFor("o", "r", 9, "deadbeef")})
 	h.stop()
 
-	// Restart a fresh engine over the same store and verify Head and Params recover.
 	book2, err := state.OpenBook(h.store, h.clock.Now)
 	if err != nil {
 		t.Fatal(err)
@@ -982,7 +970,6 @@ func TestLiveStageProgressAndRecoveredHeadAndParams(t *testing.T) {
 		cancel2()
 		<-done2
 	}()
-	// Wait for recovery snapshot to be published.
 	deadline := time.Now().Add(3 * time.Second)
 	for e2.Snapshot().Readiness != "ready" && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
@@ -1015,7 +1002,6 @@ func TestShutdownWaitsForInFlightAutoPostAndRecordsPublished(t *testing.T) {
 	}
 
 	h.cancel()
-	// Shutdown must wait for the in-flight AutoPost instead of abandoning it immediately.
 	select {
 	case <-h.done:
 		t.Fatal("engine exited before in-flight AutoPost completed")
@@ -1078,7 +1064,6 @@ func TestStartupReconcileRetriesTransientAndRecordsPublished(t *testing.T) {
 	if err := h.book.SaveDraft(&draft); err != nil {
 		t.Fatal(err)
 	}
-	// Seed matching finished attempt for this draft.
 	if err := h.store.AppendAttempt(state.AttemptEvent{
 		Ev: state.EvStarted, ID: "0000000000001bbbb", At: h.clock.Now().Add(-2 * time.Minute),
 		PR: "o/r#1", Head: "aaa111", Trigger: "watch",
@@ -1120,7 +1105,6 @@ func TestStartupReconcileRetriesTransientAndRecordsPublished(t *testing.T) {
 	h.start()
 	defer h.stop()
 
-	// Expect two reconcile calls (first transient failure, second succeeds).
 	for i := range 2 {
 		select {
 		case <-h.publisher.reconciles:
@@ -1143,8 +1127,6 @@ func TestStartupReconcileRetriesTransientAndRecordsPublished(t *testing.T) {
 
 func TestRecoveryFailedSkipsPollingAndDispatch(t *testing.T) {
 	h := newHarness(t)
-	// Seed an unfinished attempt in the prior month shard, and place a directory at
-	// the current month shard path so AppendAttempt fails during startup recovery.
 	prevMonth := h.clock.Now().AddDate(0, -1, 0)
 	if err := h.store.AppendAttempt(state.AttemptEvent{
 		Ev: state.EvStarted, ID: "0000000000001cccc", At: prevMonth,

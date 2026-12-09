@@ -243,8 +243,9 @@ func analyzeSequence(seq []AttemptSummary) seqAnalysis {
 			return seqAnalysis{terminal: true, outcome: last.Outcome}
 		}
 		return seqAnalysis{neutral: true}
+	case state.OutcomeSuperseded, state.OutcomeInterrupted:
+		return seqAnalysis{neutral: true}
 	default:
-		// superseded, interrupted: the work simply runs again.
 		return seqAnalysis{neutral: true}
 	}
 }

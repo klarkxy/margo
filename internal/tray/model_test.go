@@ -3555,7 +3555,6 @@ func TestTickerBarWrapsHealthLabelsWithoutCrushingError(t *testing.T) {
 func TestPublishFailureDoesNotEmitDraftReadyAndSkippedAutoPostNotifies(t *testing.T) {
 	ctx := context.Background()
 
-	// 1. Publish failure emits only EventReviewError (Publish=true), never also EventDraftReady.
 	f1 := &fakeClient{status: api.Status{Language: "en"}}
 	m1 := NewModel(f1)
 	if _, err := m1.Refresh(ctx); err != nil {
@@ -3577,7 +3576,6 @@ func TestPublishFailureDoesNotEmitDraftReadyAndSkippedAutoPostNotifies(t *testin
 		t.Fatalf("got event %#v, want EventReviewError{Publish:true, AttemptID:a1}", events[0])
 	}
 
-	// 2. Attempt finishing while auto-post is publishing still emits EventDraftReady once skipped.
 	f2 := &fakeClient{status: api.Status{Language: "en"}}
 	m2 := NewModel(f2)
 	if _, err := m2.Refresh(ctx); err != nil {
@@ -3596,7 +3594,6 @@ func TestPublishFailureDoesNotEmitDraftReadyAndSkippedAutoPostNotifies(t *testin
 	if len(events) != 0 {
 		t.Fatalf("publishing draft emitted premature events: %#v", events)
 	}
-	// Auto-post finishes as skipped and releases Posting.
 	a2.Publish = &state.Publication{Status: "skipped"}
 	d2.Posting = false
 	f2.attempts = []engine.AttemptView{a2}
@@ -3616,7 +3613,6 @@ func TestPublishFailureDoesNotEmitDraftReadyAndSkippedAutoPostNotifies(t *testin
 func TestGroupsUnwatchedFailedPRDraftOnlyAttemptsAndPublishFailedRetention(t *testing.T) {
 	ctx := context.Background()
 
-	// Unwatched PR with recent failed manual review stays visible with BadgeError.
 	failedManual := testAttempt("m1", "unwatched/repo", 9, state.OutcomeFailed)
 	failedManual.Trigger = policy.TriggerManual
 	unwatched := engine.PRView{
@@ -3625,7 +3621,6 @@ func TestGroupsUnwatchedFailedPRDraftOnlyAttemptsAndPublishFailedRetention(t *te
 		State:   "",
 		Last:    &failedManual,
 	}
-	// Running PR with RetryBackoff reason is NOT retrying.
 	runningAttempt := testRunningAttempt("r1", "o/r", 10)
 	runningView := testPRView("o/r", 10)
 	runningView.Running = &runningAttempt
@@ -3633,7 +3628,6 @@ func TestGroupsUnwatchedFailedPRDraftOnlyAttemptsAndPublishFailedRetention(t *te
 	if prRetrying(runningView) {
 		t.Fatal("prRetrying should be false while view.Running != nil")
 	}
-	// Zero FinishedAt is never a relevantError.
 	zeroFin := testAttempt("z1", "o/r", 11, state.OutcomeFailed)
 	zeroFin.FinishedAt = time.Time{}
 	zeroView := testPRView("o/r", 11)
@@ -3642,7 +3636,6 @@ func TestGroupsUnwatchedFailedPRDraftOnlyAttemptsAndPublishFailedRetention(t *te
 		t.Fatal("relevantError should be false when FinishedAt is zero")
 	}
 
-	// Draft-only PR (not in prs) receives its attempts AND preserves unresolved publishFailed beyond history cap.
 	draftOnly := draft("draft-only")
 	draftOnly.Owner, draftOnly.Repo, draftOnly.Number = "draftonly", "repo", 5
 	pubFail := testAttempt("pf", "draftonly/repo", 5, state.OutcomeSucceeded)
@@ -3705,7 +3698,6 @@ func TestHeroPRCardRendersFullReasonAndGatesCancelButton(t *testing.T) {
 		t.Fatalf("detail heroPRCard did not render fullReview/FullReason: %v", detailView.Texts())
 	}
 
-	// Cancel button gating in heroPRCard: visible for Running/Request, hidden for watch-queued/retry-backoff.
 	for _, tc := range []struct {
 		name       string
 		view       engine.PRView

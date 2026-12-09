@@ -464,7 +464,6 @@ func TestVerifyMagpieIdentityTimeoutIsTransientNotDeadlineExceeded(t *testing.T)
 }
 
 func TestRedirectPolicyAndCertErrorsAreNotTransportErrors(t *testing.T) {
-	// Cross-origin redirect must not be wrapped as *TransportError.
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
@@ -488,8 +487,6 @@ func TestRedirectPolicyAndCertErrorsAreNotTransportErrors(t *testing.T) {
 		t.Fatalf("redirect policy error wrapped in TransportError: %v", redirectErr)
 	}
 
-	// Self-signed TLS server with default trust roots produces x509.UnknownAuthorityError,
-	// which must not be wrapped as *TransportError.
 	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))

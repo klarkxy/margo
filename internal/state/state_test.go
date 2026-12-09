@@ -42,7 +42,6 @@ func TestPRKeyParseFormatLowercase(t *testing.T) {
 			t.Errorf("ParsePRKey(%q) did not fail", bad)
 		}
 	}
-	// Leading dot repos like .github are valid GitHub repositories.
 	if got, err := ParsePRKey("Org/.github#4"); err != nil || got != NewPRKey("org", ".github", 4) {
 		t.Errorf("ParsePRKey(.github) = %#v, %v", got, err)
 	}
@@ -384,7 +383,6 @@ func TestLoadPRsCorruptFile(t *testing.T) {
 	if _, _, err := s.LoadPR(NewPRKey("o", "r", 1)); err == nil {
 		t.Error("LoadPR did not fail on a misnamed file")
 	}
-	// Non-positive number and non-lowercase repo in PR file must be rejected.
 	if err := os.Remove(filepath.Join(prs, "o~r~1.json")); err != nil {
 		t.Fatal(err)
 	}

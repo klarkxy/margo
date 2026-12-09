@@ -445,7 +445,6 @@ func TestBookFailedSaveLeavesMemoryUnchanged(t *testing.T) {
 	v0 := book.DraftsVersion()
 	prs := filepath.Join(dir, "prs")
 
-	// Obstruct a new PR file path with a directory so SavePR fails on every OS.
 	if err := os.Mkdir(filepath.Join(prs, "o~r~8.json"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -464,8 +463,6 @@ func TestBookFailedSaveLeavesMemoryUnchanged(t *testing.T) {
 		t.Fatalf("version bumped after failed PR #8 save: %s -> %s", v0, got)
 	}
 
-	// Obstruct the same PR file path so a second open draft fails to persist
-	// and does not stale the original draft in memory.
 	pr7Path := filepath.Join(prs, "o~r~7.json")
 	if err := os.Remove(pr7Path); err != nil {
 		t.Fatal(err)

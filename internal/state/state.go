@@ -539,8 +539,8 @@ func (s *Store) SaveSettings(settings Settings) error {
 	return writeFileAtomic(s.dir, "settings.json", append(data, '\n'))
 }
 
-// LoadWatchCache reads watch-cache.json; a missing file yields the zero
-// value.
+// LoadWatchCache reads watch-cache.json; a missing or corrupt file is discarded
+// and yields the zero value.
 func (s *Store) LoadWatchCache() (WatchCache, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -548,8 +548,6 @@ func (s *Store) LoadWatchCache() (WatchCache, error) {
 }
 
 // loadWatchCacheLocked reads watch-cache.json; the caller holds s.mu.
-// Because watch-cache.json is a discardable cache, corrupt JSON is removed
-// and treated as an empty cache so callers recover cleanly.
 func (s *Store) loadWatchCacheLocked() (WatchCache, error) {
 	var cache WatchCache
 	path := filepath.Join(s.dir, "watch-cache.json")

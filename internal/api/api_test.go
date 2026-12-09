@@ -993,7 +993,6 @@ func TestDraftPostingEmptyDropAndErrorStatuses(t *testing.T) {
 	}
 	ctx := context.Background()
 
-	// nil drops keep saved RetryDrops; empty non-nil slice clears them.
 	_, defaultPreview, err := client.DraftPreview(ctx, d.ID, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -1016,7 +1015,6 @@ func TestDraftPostingEmptyDropAndErrorStatuses(t *testing.T) {
 		t.Fatalf("empty drop slice did not clear RetryDrops in DraftReview: %+v", clearedReview.Comments)
 	}
 
-	// Claimed draft reports Posting=true over HTTP.
 	_, leaseToken, err := f.harness.Book.ClaimDraft(d.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -1027,14 +1025,12 @@ func TestDraftPostingEmptyDropAndErrorStatuses(t *testing.T) {
 		t.Fatalf("claimed draft over HTTP: posting=%v err=%v", loaded.Posting, err)
 	}
 
-	// Limit=0 is rejected with 400 on /api/attempts and /api/drafts.
 	for _, path := range []string{"/api/attempts?limit=0", "/api/drafts?limit=0"} {
 		if w := f.request(t, "GET", path, "Bearer "+f.token, f.addr, ""); w.Code != http.StatusBadRequest {
 			t.Fatalf("%s status=%d, want 400", path, w.Code)
 		}
 	}
 
-	// Error status mappings.
 	for _, tc := range []struct {
 		err  error
 		want int
@@ -1091,7 +1087,6 @@ func TestPullsRetainsRecentFailedUnwatchedPRAndTracksDraftVersionETag(t *testing
 		t.Fatalf("pulls = %+v, want only recent failed unwatched/repo#1", prs)
 	}
 
-	// Saving a draft updates Book.DraftsVersion and must invalidate /api/pulls ETag.
 	w1 := f.request(t, "GET", "/api/pulls", "Bearer "+f.token, f.addr, "")
 	etag1 := w1.Header().Get("ETag")
 	d := store.Draft{Owner: "unwatched", Repo: "repo", Number: 2, HeadSHA: "h"}

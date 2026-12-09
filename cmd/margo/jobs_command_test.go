@@ -228,7 +228,6 @@ func TestJobsRetryPreservesParamsAndRefusesRunningAttempt(t *testing.T) {
 	}
 	fixture := seedJobFixture(t, finished)
 
-	// Retry of a finished attempt preserves original ReviewParams.
 	var code int
 	out, stderr := captureOutput(t, func() { code = runJobs([]string{"retry", finished.ID, "--json"}) })
 	if code != 0 {
@@ -246,7 +245,6 @@ func TestJobsRetryPreservesParamsAndRefusesRunningAttempt(t *testing.T) {
 		t.Fatalf("retried attempt params = %+v (ok=%v), want %+v", newAttempt.Params, ok, origParams)
 	}
 
-	// Retry of an already-running attempt is refused with exit 3 and JSON error.
 	out, _ = captureOutput(t, func() { code = runJobs([]string{"retry", retried.AttemptID, "--json"}) })
 	var errOut struct {
 		ID    string `json:"id"`

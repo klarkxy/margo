@@ -12,8 +12,6 @@ type callResult[T any] struct {
 	err error
 }
 
-// callActor posts fn to the actor and waits for its result without mutating
-// caller-owned variables from the actor goroutine.
 func callActor[T any](e *Engine, ctx context.Context, fn func() (T, error)) (T, error) {
 	var zero T
 	if err := ctx.Err(); err != nil {
@@ -54,7 +52,6 @@ func callActor[T any](e *Engine, ctx context.Context, fn func() (T, error)) (T, 
 	}
 }
 
-// call posts fn to the actor and waits for it to run.
 func (e *Engine) call(ctx context.Context, fn func() error) error {
 	_, err := callActor(e, ctx, func() (struct{}, error) {
 		return struct{}{}, fn()

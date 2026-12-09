@@ -82,20 +82,17 @@ func TestDropEmptyClearsRetryDropsInPreviewAndPost(t *testing.T) {
 	var preview struct {
 		Comments []gh.ReviewComment `json:"comments"`
 	}
-	// Default preview omits RetryDrops ("low").
 	defaultOut, _ := captureOutput(t, func() { code = runDrafts([]string{"preview", d.ID, "--json"}) })
 	if code != 0 || json.Unmarshal([]byte(defaultOut), &preview) != nil || len(preview.Comments) != 1 || !strings.Contains(preview.Comments[0].Body, `"id":"high"`) {
 		t.Fatalf("default preview should honor RetryDrops: exit=%d comments=%+v out=%q", code, preview.Comments, defaultOut)
 	}
 
-	// `margo drafts preview <id> --drop ""` clears RetryDrops so both findings appear.
 	preview.Comments = nil
 	clearedOut, stderr := captureOutput(t, func() { code = runDrafts([]string{"preview", d.ID, "--drop", "", "--json"}) })
 	if code != 0 || json.Unmarshal([]byte(clearedOut), &preview) != nil || len(preview.Comments) != 2 {
 		t.Fatalf("preview --drop '' exit=%d comments=%+v out=%q stderr=%q", code, preview.Comments, clearedOut, stderr)
 	}
 
-	// `margo post <id> --drop "" --yes` previews AND posts both findings consistently.
 	postCode, postOut, postErr := runPostCapture([]string{d.ID, "--drop", "", "--yes"})
 	if postCode != 0 || ghStub.posts.Load() != 1 {
 		t.Fatalf("post --drop '' exit=%d posts=%d out=%q err=%q", postCode, ghStub.posts.Load(), postOut, postErr)

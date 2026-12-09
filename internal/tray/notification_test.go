@@ -366,7 +366,6 @@ func TestNotificationAttemptFetchesViaClientOutsideCache(t *testing.T) {
 		t.Fatalf("attemptLookups = %v, want [%s]", f.attemptLookups, archived.ID)
 	}
 
-	// Verify 404 vs 503 fallback notices on client.Attempt errors.
 	for _, tc := range []struct {
 		status int
 		notice string

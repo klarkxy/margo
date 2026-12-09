@@ -82,9 +82,6 @@ func newReport() Report {
 	}
 }
 
-// readOnlyDSN resolves path to an absolute path and builds a SQLite URI that
-// opens the database read-only. Unlike the old runtime DSN it sets no journal
-// or synchronous pragmas and never migrates: the file must not be modified.
 func readOnlyDSN(path string, immutable bool) (string, error) {
 	abs, err := filepath.Abs(path)
 	if err != nil {

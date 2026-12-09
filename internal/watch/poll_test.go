@@ -149,7 +149,6 @@ func TestPausedPollRunsInitialAccessProbeOnceWithoutFetchingPulls(t *testing.T) 
 	})
 	cfg := store.Config{Watch: store.WatchConfig{Owners: []string{"org"}}}
 
-	// First paused poll populates discovered repos and repo access without listing pulls.
 	w.PausedPoll(context.Background(), cfg)
 	if pullHits.Load() != 0 {
 		t.Fatalf("paused poll fetched pulls %d times, want 0", pullHits.Load())
@@ -163,7 +162,6 @@ func TestPausedPollRunsInitialAccessProbeOnceWithoutFetchingPulls(t *testing.T) 
 	firstGraphQL := graphqlHits.Load()
 	firstOwners := ownerHits.Load()
 
-	// Subsequent paused poll only rechecks blocked repos (none here).
 	now = now.Add(2 * time.Hour)
 	w.PausedPoll(context.Background(), cfg)
 	if graphqlHits.Load() != firstGraphQL || ownerHits.Load() != firstOwners || pullHits.Load() != 0 {
@@ -254,7 +252,6 @@ func TestCacheAndOwnerPruning(t *testing.T) {
 		t.Fatalf("checksCache pruning failed: sha1=%v sha2=%v", sha1Present, sha2Present)
 	}
 
-	// Removing an owner from config prunes its discovered maps.
 	w.UpdateDebugState(func(st *DebugState) {
 		st.Discovered["oldorg"] = []gh.Repo{{FullName: "oldorg/a"}}
 		st.DiscoveryAt["oldorg"] = now

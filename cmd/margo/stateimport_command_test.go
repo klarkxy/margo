@@ -60,7 +60,6 @@ func TestStateImportRefusesOutInsideStateDir(t *testing.T) {
 			t.Errorf("--out %s exited %d, want 2", out, code)
 		}
 	}
-	// Containment also holds when stateDir itself does not exist yet.
 	missingState := filepath.Join(t.TempDir(), "future-state")
 	t.Cleanup(store.SetStateDirForTest(missingState))
 	for _, out := range []string{missingState, filepath.Join(missingState, "sub")} {

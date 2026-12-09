@@ -66,7 +66,6 @@ func TestQueueAttemptDetail(t *testing.T) {
 		})
 	}
 
-	// Outcome labels are localized across languages instead of raw enum strings.
 	for _, lang := range []string{"en", "zh", "ja"} {
 		ml := &Model{status: api.Status{Language: lang}}
 		for _, outcome := range []string{state.OutcomeTimedOut, state.OutcomeSuperseded, state.OutcomeStopped, state.OutcomeInterrupted} {
@@ -129,13 +128,11 @@ func TestAttemptRowShowsCancelForRunningAndRetryOnlyForLatestRelevantError(t *te
 	oldErr := testAttempt("err-old", "o/r", 7, state.OutcomeFailed)
 	succeeded := testAttempt("ok", "o/r", 7, state.OutcomeSucceeded)
 
-	// Running attempt shows cancel.
 	runView := ui.NewTester(func(c *ui.Context) { m.attemptRow(c, running, true, false) }, 640, 120)
 	if _, ok := runView.AccessByRole(ui.RoleButton, m.Text("cancel")); !ok {
 		t.Error("missing cancel button for running attempt")
 	}
 
-	// Latest relevant error shows retry; historical error does not.
 	errPR := testPRView("o/r", 7)
 	errPR.Last = &latestErr
 	itemWithLatestErr := PRItem{Repo: "o/r", Number: 7, View: errPR, Attempts: []engine.AttemptView{latestErr, oldErr}}
@@ -147,7 +144,6 @@ func TestAttemptRowShowsCancelForRunningAndRetryOnlyForLatestRelevantError(t *te
 		t.Error("historical failed attempt should not be retryable")
 	}
 
-	// Once PR is running or succeeded, failed attempt is not retryable.
 	runningPR := testPRView("o/r", 7)
 	runningPR.Running = &running
 	runningPR.Last = &latestErr
@@ -160,7 +156,6 @@ func TestAttemptRowShowsCancelForRunningAndRetryOnlyForLatestRelevantError(t *te
 		t.Error("failed attempt should not be retryable after PR succeeded")
 	}
 
-	// queuePRCard gates Cancel on Running != nil || Request != nil.
 	watchQueued := testPRView("o/r", 8)
 	watchQueued.Action = policy.ActionRun
 	qWatchView := ui.NewTester(func(c *ui.Context) { m.queuePRCard(c, watchQueued, false) }, 640, 120)

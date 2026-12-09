@@ -103,9 +103,6 @@ func TestBuildMetricsSanitizesDoctorErrorsAndPreservesMetadata(t *testing.T) {
 func TestBuildMetricsDoesNotDoubleCountReasoningInModelSort(t *testing.T) {
 	now := time.Now().UTC()
 	started := now.Add(-10 * time.Second)
-	// model-a has 500 output (including 400 reasoning): Total() = 600.
-	// model-b has 700 output (0 reasoning): Total() = 800.
-	// Double-counting Reasoning would wrongly rank model-a (1000) ahead of model-b (800).
 	attempts := []engine.AttemptView{
 		metricAttempt("0000000000001aaa", state.OutcomeSucceeded, "model-a", started, now, &state.Usage{UncachedInput: 100, Output: 500, Reasoning: 400}),
 		metricAttempt("0000000000002aaa", state.OutcomeSucceeded, "model-b", started, now, &state.Usage{UncachedInput: 100, Output: 700, Reasoning: 0}),
