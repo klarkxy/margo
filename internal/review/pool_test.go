@@ -44,7 +44,6 @@ func TestWorkerPoolSharedMultiJobA2B3Cap5(t *testing.T) {
 	}
 
 	var wg sync.WaitGroup
-	// Job A spawns 2 workers; Job B spawns 5 workers; global limit is 5.
 	for i := 0; i < 2; i++ {
 		wg.Add(1)
 		go runWorker(&aRunning, &wg)
@@ -208,14 +207,12 @@ func TestWorkerPoolResizeClampAndOnReleaseBehavior(t *testing.T) {
 		}
 	})
 
-	// Extra Release at inUse == 0 must not underflow or fire onRelease.
 	pool.Release()
 	time.Sleep(20 * time.Millisecond)
 	if pool.InUse() != 0 || signalCount.Load() != 0 {
 		t.Fatalf("underflow Release: InUse=%d signals=%d", pool.InUse(), signalCount.Load())
 	}
 
-	// Grow to 2 -> fires onRelease because new idle slot opened.
 	pool.Resize(2)
 	select {
 	case <-signalCh:
@@ -223,7 +220,6 @@ func TestWorkerPoolResizeClampAndOnReleaseBehavior(t *testing.T) {
 		t.Fatal("expected onRelease on Resize growth")
 	}
 
-	// Same-size Resize must NOT fire onRelease.
 	before := signalCount.Load()
 	pool.Resize(2)
 	time.Sleep(20 * time.Millisecond)
@@ -238,7 +234,6 @@ func TestWorkerPoolResizeClampAndOnReleaseBehavior(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Queue 3rd waiter, grow to 4 -> wakes 3rd waiter and opens 4th idle slot.
 	acquired := make(chan struct{})
 	go func() {
 		if err := pool.Acquire(context.Background()); err == nil {
@@ -266,20 +261,17 @@ func TestWorkerPoolResizeClampAndOnReleaseBehavior(t *testing.T) {
 		t.Fatal("expected onRelease after Resize(4) opened idle slot")
 	}
 
-	// Shrink to 1 while 3 workers are active: no spurious onRelease.
 	before = signalCount.Load()
 	pool.Resize(1)
 	if pool.Available() != 0 {
 		t.Fatalf("Available after shrink = %d, want 0", pool.Available())
 	}
-	// First two releases still leave inUse >= limit (2, then 1): no onRelease.
 	pool.Release()
 	pool.Release()
 	time.Sleep(20 * time.Millisecond)
 	if signalCount.Load() != before {
 		t.Fatalf("shrink/over-limit releases fired onRelease (%d -> %d)", before, signalCount.Load())
 	}
-	// Final release drops inUse to 0 (< limit 1): fires onRelease.
 	pool.Release()
 	select {
 	case <-signalCh:
@@ -294,7 +286,6 @@ func TestWorkerPoolOnReleaseReentrantNoStackOverflow(t *testing.T) {
 	var calls atomic.Int32
 	pool.SetOnRelease(func() {
 		n := calls.Add(1)
-		// Re-entrant same-size Resize and extra Release must not recurse or hang.
 		pool.Resize(pool.Limit())
 		pool.Release()
 		if n == 1 {
@@ -334,7 +325,6 @@ func TestWorkerPoolUnconsumedReservationDoesNotFireOnRelease(t *testing.T) {
 			t.Fatalf("InUse = %d, want 1", pool.InUse())
 		}
 		release()
-		// Double-calling release must be a safe no-op.
 		release()
 		if pool.InUse() != 0 {
 			t.Fatalf("InUse = %d, want 0", pool.InUse())
@@ -345,7 +335,6 @@ func TestWorkerPoolUnconsumedReservationDoesNotFireOnRelease(t *testing.T) {
 		t.Fatalf("unconsumed reservations fired onRelease %d times, want 0", got)
 	}
 
-	// Verify FIFO waiter arriving while reservation is held still wakes when reservation is canceled.
 	_, releaseHeld, ok := pool.Admit(context.Background())
 	if !ok {
 		t.Fatal("expected Admit to succeed")
@@ -404,7 +393,6 @@ func waitForWaiters(t *testing.T, pool *WorkerPool, n int) {
 func TestWorkerPoolLaneFairnessPrefersLeastBusyLane(t *testing.T) {
 	pool := NewWorkerPool(2)
 
-	// Lane A holds both slots.
 	ctxA, closeA, ok := pool.Admit(context.Background())
 	if !ok {
 		t.Fatal("lane A admission failed")
@@ -417,7 +405,6 @@ func TestWorkerPoolLaneFairnessPrefersLeastBusyLane(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Lane A queues 10 waiters; lane B queues one waiter afterwards.
 	releaseA := make(chan error, 10)
 	for i := 0; i < 10; i++ {
 		go func() {
@@ -437,7 +424,6 @@ func TestWorkerPoolLaneFairnessPrefersLeastBusyLane(t *testing.T) {
 	}()
 	waitForWaiters(t, pool, 11)
 
-	// The next released slot must go to lane B despite arriving last.
 	pool.Release()
 	select {
 	case err := <-acquiredB:
@@ -448,7 +434,6 @@ func TestWorkerPoolLaneFairnessPrefersLeastBusyLane(t *testing.T) {
 		t.Fatal("lane B waiter did not get the next released slot")
 	}
 
-	// Drain: release everything and let lane A waiters consume the rest.
 	pool.Release()
 	for i := 0; i < 10; i++ {
 		if err := <-releaseA; err != nil {
@@ -470,7 +455,6 @@ func TestWorkerPoolLaneFairnessPrefersLeastBusyLane(t *testing.T) {
 func TestWorkerPoolAdmitLanesBeyondWaiters(t *testing.T) {
 	pool := NewWorkerPool(2)
 
-	// Saturate the pool and queue a waiter so plain slot admission is blocked.
 	if err := pool.Acquire(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -480,7 +464,6 @@ func TestWorkerPoolAdmitLanesBeyondWaiters(t *testing.T) {
 	go func() { _ = pool.Acquire(context.Background()) }()
 	waitForWaiters(t, pool, 1)
 
-	// Up to limit lanes are admitted even while waiters exist.
 	var closers []func()
 	for i := 0; i < 2; i++ {
 		_, closer, ok := pool.Admit(context.Background())
@@ -489,12 +472,10 @@ func TestWorkerPoolAdmitLanesBeyondWaiters(t *testing.T) {
 		}
 		closers = append(closers, closer)
 	}
-	// The next admission exceeds the open-lane limit and must be refused.
 	if _, _, ok := pool.Admit(context.Background()); ok {
 		t.Fatal("admission beyond the open-lane limit unexpectedly succeeded")
 	}
 
-	// Closing one lane reopens admission.
 	closers[0]()
 	_, closer, ok := pool.Admit(context.Background())
 	if !ok {
@@ -503,7 +484,6 @@ func TestWorkerPoolAdmitLanesBeyondWaiters(t *testing.T) {
 	closer()
 	closers[1]()
 
-	// Idempotent closer: double close must not corrupt counts.
 	closers[0]()
 	if got := pool.OpenLanes(); got != 0 {
 		t.Fatalf("OpenLanes = %d, want 0", got)
@@ -539,7 +519,6 @@ func TestWorkerPoolAdmitRefusedWakeOnLaneClose(t *testing.T) {
 		}
 	})
 
-	// Block slots so lane A admits without a reservation.
 	if err := pool.Acquire(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -550,11 +529,9 @@ func TestWorkerPoolAdmitRefusedWakeOnLaneClose(t *testing.T) {
 	if !ok {
 		t.Fatal("lane A admission failed")
 	}
-	// Second lane admission is refused at the open-lane limit.
 	if _, _, ok := pool.Admit(context.Background()); ok {
 		t.Fatal("second admission unexpectedly succeeded")
 	}
-	// Closing lane A must wake the scheduler exactly because admission was refused.
 	closeA()
 	select {
 	case <-signal:

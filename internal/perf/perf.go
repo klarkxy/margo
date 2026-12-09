@@ -1,7 +1,3 @@
-// Package perf records the local resource footprint of the margo service:
-// subprocess counts and CPU, agent tool time, and a sampled timeline of
-// system and service CPU use. The data powers the tray telemetry panel,
-// `margo jobs <id>`, `margo serve status` and GET /api/perf.
 package perf
 
 import (
@@ -15,15 +11,13 @@ import (
 
 type jobKey struct{}
 
-// Job accumulates the local resource cost of one review job. All methods are
-// nil-receiver safe so callers can use JobFrom(ctx) unconditionally.
 type Job struct {
 	subprocs     atomic.Int64
-	subprocCPU   atomic.Int64 // nanoseconds
+	subprocCPU   atomic.Int64
 	active       atomic.Int64
 	peak         atomic.Int64
 	toolCalls    atomic.Int64
-	toolTime     atomic.Int64 // nanoseconds
+	toolTime     atomic.Int64
 	mu           sync.Mutex
 	samples      int
 	sysCPUSum    float64
@@ -31,7 +25,6 @@ type Job struct {
 	margoCPUPeak float64
 }
 
-// Summary is the per-job footprint mirror stored on the jobs row.
 type Summary struct {
 	Subprocs      int64
 	SubprocCPU    time.Duration
@@ -44,12 +37,10 @@ type Summary struct {
 	MargoCPUPeak  float64
 }
 
-// WithJob attaches a job accumulator to ctx.
 func WithJob(ctx context.Context, j *Job) context.Context {
 	return context.WithValue(ctx, jobKey{}, j)
 }
 
-// JobFrom returns the job accumulator attached to ctx, or nil.
 func JobFrom(ctx context.Context) *Job {
 	if ctx == nil {
 		return nil
@@ -58,7 +49,6 @@ func JobFrom(ctx context.Context) *Job {
 	return j
 }
 
-// AddTool records one agent tool call's wall time.
 func (j *Job) AddTool(d time.Duration) {
 	if j == nil {
 		return
@@ -85,7 +75,6 @@ func (j *Job) addSample(systemCPU, margoCPU float64) {
 	j.mu.Unlock()
 }
 
-// Summary returns the accumulated footprint.
 func (j *Job) Summary() Summary {
 	if j == nil {
 		return Summary{}
@@ -149,7 +138,6 @@ func subprocDone(j *Job, cmd *exec.Cmd) {
 	}
 }
 
-// Run is exec.Cmd.Run with subprocess accounting.
 func Run(ctx context.Context, cmd *exec.Cmd) error {
 	j := subprocStart(ctx)
 	err := cmd.Run()
@@ -157,7 +145,6 @@ func Run(ctx context.Context, cmd *exec.Cmd) error {
 	return err
 }
 
-// Output is exec.Cmd.Output with subprocess accounting.
 func Output(ctx context.Context, cmd *exec.Cmd) ([]byte, error) {
 	j := subprocStart(ctx)
 	out, err := cmd.Output()
@@ -165,7 +152,6 @@ func Output(ctx context.Context, cmd *exec.Cmd) ([]byte, error) {
 	return out, err
 }
 
-// CombinedOutput is exec.Cmd.CombinedOutput with subprocess accounting.
 func CombinedOutput(ctx context.Context, cmd *exec.Cmd) ([]byte, error) {
 	j := subprocStart(ctx)
 	out, err := cmd.CombinedOutput()
@@ -173,9 +159,6 @@ func CombinedOutput(ctx context.Context, cmd *exec.Cmd) ([]byte, error) {
 	return out, err
 }
 
-// Start is exec.Cmd.Start with subprocess accounting for callers that use
-// Start/Wait directly. The returned done must be called after Wait (on every
-// exit path); it reads cmd.ProcessState when available.
 func Start(ctx context.Context, cmd *exec.Cmd) (done func(), err error) {
 	j := subprocStart(ctx)
 	if err := cmd.Start(); err != nil {
@@ -190,7 +173,6 @@ func Start(ctx context.Context, cmd *exec.Cmd) (done func(), err error) {
 	}, nil
 }
 
-// sysCPU holds cumulative system CPU time in arbitrary consistent units.
 type sysCPU struct {
 	busy, total float64
 	ok          bool
@@ -202,7 +184,6 @@ type osReaders struct {
 	memoryBytes func() uint64
 }
 
-// Sample is one point of the local resource timeline.
 type Sample struct {
 	At              time.Time `json:"at"`
 	SystemCPU       float64   `json:"system_cpu"`
@@ -216,7 +197,6 @@ type Sample struct {
 	MemoryMB        float64   `json:"memory_mb"`
 }
 
-// Snapshot is the /api/perf response: live values plus the ring timeline.
 type Snapshot struct {
 	Cores           int      `json:"cores"`
 	Priority        string   `json:"priority"`
@@ -229,7 +209,6 @@ type Snapshot struct {
 	ServiceCPUSec   float64  `json:"service_cpu_sec"`
 }
 
-// Sampler samples local resource use on a fixed interval into a ring buffer.
 type Sampler struct {
 	interval time.Duration
 	size     int
@@ -255,9 +234,6 @@ type Sampler struct {
 	serviceCPUAcc float64
 }
 
-// NewSampler constructs a sampler reading OS counters every interval and
-// keeping the newest size samples. gauges reports worker slots in use, the
-// worker limit and the number of running jobs.
 func NewSampler(interval time.Duration, size int, gauges func() (workers, limit, running int)) *Sampler {
 	if size < 1 {
 		size = 1
@@ -275,7 +251,6 @@ func NewSampler(interval time.Duration, size int, gauges func() (workers, limit,
 	}
 }
 
-// SetPriority records the process priority label reported in snapshots.
 func (s *Sampler) SetPriority(priority string) {
 	if s == nil {
 		return
@@ -285,8 +260,6 @@ func (s *Sampler) SetPriority(priority string) {
 	s.mu.Unlock()
 }
 
-// Track registers a job for per-tick system/margo CPU attribution until the
-// returned untrack function is called.
 func (s *Sampler) Track(j *Job) (untrack func()) {
 	if s == nil || j == nil {
 		return func() {}
@@ -304,7 +277,6 @@ func (s *Sampler) Track(j *Job) (untrack func()) {
 	}
 }
 
-// Run samples until ctx is canceled.
 func (s *Sampler) Run(ctx context.Context) {
 	if s == nil {
 		return
@@ -391,8 +363,6 @@ func (s *Sampler) tick() {
 	}
 }
 
-// Snapshot returns the live sample, the ring timeline oldest first, and the
-// cumulative totals.
 func (s *Sampler) Snapshot() Snapshot {
 	snap := Snapshot{
 		Live:     Sample{SystemCPU: -1},

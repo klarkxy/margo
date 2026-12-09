@@ -123,7 +123,6 @@ func TestDecideManualTerminalFallsThroughToWatch(t *testing.T) {
 	if !d.ClearRequest {
 		t.Fatal("ClearRequest missing")
 	}
-	// watch rules still decided in the same call: head is already reviewed
 	if d.Action != ActionIdle || d.Reason != ReasonAlreadyReviewed {
 		t.Fatalf("decision %#v", d)
 	}
@@ -208,12 +207,10 @@ func TestDecideIdentityUnknown(t *testing.T) {
 }
 
 func TestDecideWhoRules(t *testing.T) {
-	// mine: author mismatch
 	d := decideCase(t, func(in *Input) { in.Settings.Who = "mine" })
 	if d.Reason != ReasonWhoMismatch || d.Stop != StopWatch {
 		t.Fatalf("mine mismatch %#v", d)
 	}
-	// mine: author match case-insensitive
 	d = decideCase(t, func(in *Input) {
 		in.Settings.Who = "mine"
 		in.Pull.Author = "BOT"
@@ -221,7 +218,6 @@ func TestDecideWhoRules(t *testing.T) {
 	if d.Action != ActionRun {
 		t.Fatalf("mine match %#v", d)
 	}
-	// requested: in reviewers
 	d = decideCase(t, func(in *Input) {
 		in.Settings.Who = "requested"
 		in.Pull.RequestedReviewers = []string{"someone", "Bot"}
@@ -229,14 +225,12 @@ func TestDecideWhoRules(t *testing.T) {
 	if d.Action != ActionRun {
 		t.Fatalf("requested match %#v", d)
 	}
-	// requested: no match
 	d = decideCase(t, func(in *Input) {
 		in.Settings.Who = "requested"
 	})
 	if d.Reason != ReasonWhoMismatch {
 		t.Fatalf("requested mismatch %#v", d)
 	}
-	// requested exception: tracked + posted draft
 	d = decideCase(t, func(in *Input) {
 		in.Settings.Who = "requested"
 		in.Doc.Tracked = true
@@ -245,7 +239,6 @@ func TestDecideWhoRules(t *testing.T) {
 	if d.Action != ActionRun {
 		t.Fatalf("requested exception %#v", d)
 	}
-	// exception needs the posted draft
 	d = decideCase(t, func(in *Input) {
 		in.Settings.Who = "requested"
 		in.Doc.Tracked = true
@@ -256,7 +249,6 @@ func TestDecideWhoRules(t *testing.T) {
 }
 
 func TestDecideTrackedField(t *testing.T) {
-	// tracked persists once set even after who stops matching
 	d := decideCase(t, func(in *Input) {
 		in.Settings.Who = "requested"
 		in.Doc.Tracked = true
@@ -270,7 +262,6 @@ func TestDecideTrackedField(t *testing.T) {
 }
 
 func TestDecideEligibilityOrder(t *testing.T) {
-	// draft beats author
 	d := decideCase(t, func(in *Input) {
 		in.Pull.Draft = true
 		in.Pull.AuthorAssociation = "NONE"
@@ -278,7 +269,6 @@ func TestDecideEligibilityOrder(t *testing.T) {
 	if d.Reason != ReasonDraftPR {
 		t.Fatalf("order draft %#v", d)
 	}
-	// author beats locked
 	d = decideCase(t, func(in *Input) {
 		in.Pull.AuthorAssociation = "NONE"
 		in.Pull.Locked = true
@@ -286,14 +276,12 @@ func TestDecideEligibilityOrder(t *testing.T) {
 	if d.Reason != ReasonAuthorNotAllowed {
 		t.Fatalf("order author %#v", d)
 	}
-	// locked without write access
 	d = decideCase(t, func(in *Input) {
 		in.Pull.Locked = true
 	})
 	if d.Reason != ReasonLockedNoAccess {
 		t.Fatalf("locked %#v", d)
 	}
-	// locked with write access proceeds
 	d = decideCase(t, func(in *Input) {
 		in.Pull.Locked = true
 		in.Repo.WriteReview = true
@@ -301,7 +289,6 @@ func TestDecideEligibilityOrder(t *testing.T) {
 	if d.Action != ActionRun {
 		t.Fatalf("locked with access %#v", d)
 	}
-	// author association case-insensitive
 	d = decideCase(t, func(in *Input) {
 		in.Pull.AuthorAssociation = "owner"
 	})
@@ -311,7 +298,6 @@ func TestDecideEligibilityOrder(t *testing.T) {
 }
 
 func TestDecideAlreadyReviewed(t *testing.T) {
-	// doc heads, case-insensitive
 	d := decideCase(t, func(in *Input) {
 		in.Doc.ReviewedHeads = map[string]bool{"abc123": true}
 		in.Pull.HeadSHA = "ABC123"
@@ -319,7 +305,6 @@ func TestDecideAlreadyReviewed(t *testing.T) {
 	if d.Reason != ReasonAlreadyReviewed {
 		t.Fatalf("doc head %#v", d)
 	}
-	// terminal succeeded attempt on the head, any trigger, case-insensitive head
 	d = decideCase(t, func(in *Input) {
 		in.Attempts = []AttemptSummary{
 			{Trigger: TriggerManual, Head: "ABC123", Outcome: state.OutcomeSucceeded, StartedAt: testNow.Add(-time.Minute), FinishedAt: testNow.Add(-time.Minute)},
@@ -328,7 +313,6 @@ func TestDecideAlreadyReviewed(t *testing.T) {
 	if d.Reason != ReasonAlreadyReviewed {
 		t.Fatalf("succeeded head %#v", d)
 	}
-	// succeeded attempt on a DIFFERENT head does not count
 	d = decideCase(t, func(in *Input) {
 		in.Attempts = []AttemptSummary{
 			{Trigger: TriggerWatch, Head: "other", Outcome: state.OutcomeSucceeded, StartedAt: testNow.Add(-time.Minute), FinishedAt: testNow.Add(-time.Minute)},
@@ -380,18 +364,16 @@ func TestDecideWatchRetry(t *testing.T) {
 			{Trigger: TriggerWatch, Head: "abc123", Outcome: state.OutcomeFailed, ErrorClass: ErrClassGitHubTransient, Retry: 1, StartedAt: finished.Add(-time.Minute), FinishedAt: finished},
 		}
 	}
-	// not due: backoff(2) = 2m after finished
 	d := decideCase(t, setup)
 	if d.Action != ActionWait || d.Reason != ReasonRetryBackoff || !d.At.Equal(finished.Add(2*time.Minute)) {
 		t.Fatalf("backoff %#v at %v", d, d.At)
 	}
-	// due: runs with retry 2, skipping debounce and pending checks
 	d = decideCase(t, func(in *Input) {
 		setup(in)
 		in.Attempts[0].FinishedAt = testNow.Add(-3 * time.Minute)
-		in.Pull.HeadSeenAt = testNow // debounce not passed
+		in.Pull.HeadSeenAt = testNow
 		in.Settings.WaitForChecks = true
-		in.Checks = &Checks{State: gh.ChecksPending} // checks would block a first try
+		in.Checks = &Checks{State: gh.ChecksPending}
 	})
 	if d.Action != ActionRun || d.Retry != 2 || d.Reason != ReasonReady {
 		t.Fatalf("due retry %#v", d)
@@ -408,12 +390,10 @@ func TestDecideDebounce(t *testing.T) {
 
 func TestDecideChecksGating(t *testing.T) {
 	waitChecks := func(in *Input) { in.Settings.WaitForChecks = true }
-	// unknown
 	d := decideCase(t, func(in *Input) { waitChecks(in) })
 	if d.Action != ActionWait || d.Reason != ReasonChecksUnknown || !d.NeedChecks {
 		t.Fatalf("unknown %#v", d)
 	}
-	// API failure never blocks
 	d = decideCase(t, func(in *Input) {
 		waitChecks(in)
 		in.Checks = &Checks{Failed: true, State: gh.ChecksPending}
@@ -421,7 +401,6 @@ func TestDecideChecksGating(t *testing.T) {
 	if d.Action != ActionRun {
 		t.Fatalf("api failure %#v", d)
 	}
-	// failed state
 	d = decideCase(t, func(in *Input) {
 		waitChecks(in)
 		in.Checks = &Checks{State: gh.ChecksFailed}
@@ -429,7 +408,6 @@ func TestDecideChecksGating(t *testing.T) {
 	if d.Action != ActionIdle || d.Reason != ReasonChecksFailed {
 		t.Fatalf("failed %#v", d)
 	}
-	// pending within the limit: At = min(seen+30m, now+interval)
 	d = decideCase(t, func(in *Input) {
 		waitChecks(in)
 		in.Checks = &Checks{State: gh.ChecksPending}
@@ -438,11 +416,10 @@ func TestDecideChecksGating(t *testing.T) {
 	if d.Action != ActionWait || d.Reason != ReasonChecksPending || !d.NeedChecks {
 		t.Fatalf("pending %#v", d)
 	}
-	want := testNow.Add(5 * time.Minute) // now+interval is earlier than seen+30m
+	want := testNow.Add(5 * time.Minute)
 	if !d.At.Equal(want) {
 		t.Fatalf("at %v want %v", d.At, want)
 	}
-	// same but deadline is earlier than interval
 	d = decideCase(t, func(in *Input) {
 		waitChecks(in)
 		in.Checks = &Checks{State: gh.ChecksPending}
@@ -451,7 +428,6 @@ func TestDecideChecksGating(t *testing.T) {
 	if !d.At.Equal(testNow.Add(time.Minute)) {
 		t.Fatalf("at %v want seen+30m", d.At)
 	}
-	// pending past the limit proceeds
 	d = decideCase(t, func(in *Input) {
 		waitChecks(in)
 		in.Checks = &Checks{State: gh.ChecksPending}
@@ -460,7 +436,6 @@ func TestDecideChecksGating(t *testing.T) {
 	if d.Action != ActionRun {
 		t.Fatalf("expired pending %#v", d)
 	}
-	// passed and none proceed
 	for _, st := range []gh.ChecksState{gh.ChecksPassed, gh.ChecksNone} {
 		d = decideCase(t, func(in *Input) {
 			waitChecks(in)
@@ -485,7 +460,6 @@ func TestDecideBreaker(t *testing.T) {
 	if d.Action != ActionWait || d.Reason != ReasonBreakerOpen || !d.At.Equal(until) {
 		t.Fatalf("breaker %#v", d)
 	}
-	// expired breaker does not block
 	d = decideCase(t, func(in *Input) { in.BreakerOpenUntil = testNow.Add(-time.Second) })
 	if d.Action != ActionRun {
 		t.Fatalf("closed breaker %#v", d)
@@ -500,7 +474,6 @@ func TestDecideQuota(t *testing.T) {
 	if d.Action != ActionWait || d.Reason != ReasonQuotaHour || !d.At.Equal(hour1.Add(time.Hour)) {
 		t.Fatalf("hour quota %#v at %v", d, d.At)
 	}
-	// hour fine, day hit: starts spread across the day so no single hour hits 3
 	d = decideCase(t, func(in *Input) {
 		var starts []time.Time
 		for i := 0; i < 20; i++ {
@@ -514,14 +487,12 @@ func TestDecideQuota(t *testing.T) {
 	if !d.At.Equal(testNow.Add(-20 * time.Hour).Add(24 * time.Hour)) {
 		t.Fatalf("day at %v", d.At)
 	}
-	// starts outside the window do not count
 	d = decideCase(t, func(in *Input) {
 		in.WatchStarts = []time.Time{testNow.Add(-61 * time.Minute), testNow.Add(-62 * time.Minute), testNow.Add(-63 * time.Minute)}
 	})
 	if d.Action != ActionRun {
 		t.Fatalf("expired starts %#v", d)
 	}
-	// retries are still quota-limited
 	d = decideCase(t, func(in *Input) {
 		in.Attempts = []AttemptSummary{
 			{Trigger: TriggerWatch, Head: "abc123", Outcome: state.OutcomeFailed, ErrorClass: ErrClassProviderTransient, Retry: 0, StartedAt: testNow.Add(-3 * time.Minute), FinishedAt: testNow.Add(-2 * time.Minute)},
@@ -603,7 +574,6 @@ func TestClassifyError(t *testing.T) {
 			t.Errorf("case %d: %v -> %s want %s", i, tc.err, got, tc.want)
 		}
 	}
-	// canceled wins over wrapped transient content
 	wrapped := fmt.Errorf("x: %w", io.ErrUnexpectedEOF)
 	if got := ClassifyError(wrapped); got != ErrClassGitHubTransient {
 		t.Errorf("unexpectedEOF: %s", got)
@@ -623,7 +593,7 @@ func TestBreaker(t *testing.T) {
 		t.Fatal("open initially")
 	}
 	b.Record(ErrClassProviderTransient, at)
-	b.Record(ErrClassGitHubTransient, at.Add(time.Minute)) // ignored
+	b.Record(ErrClassGitHubTransient, at.Add(time.Minute))
 	b.Record(ErrClassProviderTransient, at.Add(2*time.Minute))
 	if !b.OpenUntil(at.Add(2 * time.Minute)).IsZero() {
 		t.Fatal("open before threshold")
@@ -633,16 +603,13 @@ func TestBreaker(t *testing.T) {
 	if !until.Equal(at.Add(3 * time.Minute).Add(5 * time.Minute)) {
 		t.Fatalf("until %v", until)
 	}
-	// a later failure extends the cooldown
 	b.Record(ErrClassProviderTransient, at.Add(4*time.Minute))
 	if !b.OpenUntil(at.Add(4 * time.Minute)).Equal(at.Add(4 * time.Minute).Add(5 * time.Minute)) {
 		t.Fatal("cooldown not extended")
 	}
-	// closes after cooldown
 	if !b.OpenUntil(at.Add(10 * time.Minute)).IsZero() {
 		t.Fatal("still open after cooldown")
 	}
-	// success resets
 	b2 := NewBreaker()
 	b2.Record(ErrClassProviderTransient, at)
 	b2.Record(ErrClassProviderTransient, at.Add(time.Minute))
@@ -654,7 +621,6 @@ func TestBreaker(t *testing.T) {
 	if !b2.OpenUntil(at.Add(3 * time.Minute)).IsZero() {
 		t.Fatal("success did not reset")
 	}
-	// failures outside the window do not count
 	b3 := NewBreaker()
 	b3.Record(ErrClassProviderTransient, at)
 	b3.Record(ErrClassProviderTransient, at.Add(11*time.Minute))

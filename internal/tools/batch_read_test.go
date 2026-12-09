@@ -54,7 +54,6 @@ func TestReadFilesBatchHeadBaseOutlineAndPartialMissing(t *testing.T) {
 		lastIdx = idx
 	}
 
-	// If every requested item fails, read_files returns an error instead of a success string.
 	if res, err := env.readFiles(context.Background(), json.RawMessage(`{"files":[{"path":"missing1.go"},{"path":"missing2.go","base":true}]}`)); err == nil || res != "" {
 		t.Fatalf("expected all-error batch to fail, got %q, err=%v", res, err)
 	}

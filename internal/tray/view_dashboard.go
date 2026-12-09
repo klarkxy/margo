@@ -63,8 +63,6 @@ func shortModelName(model string) string {
 	return m
 }
 
-// --- 4-STAGE DOHNA MAIN NAVIGATION ---
-
 func (m *Model) navBar(c *ui.Context, groups []RepoGroup, access []gh.RepoAccess) {
 	pal := dohnaPal(c)
 	wbBadge := len(attentionItems(groups, access))
@@ -411,8 +409,6 @@ func (m *Model) renderConfigLoadState(c *ui.Context, freshness panelFreshness, p
 		})
 }
 
-// --- STAGE 02: WATCHED REPOSITORIES & AUTHOR RULES ---
-
 func discoveredUnwatchedRepos(configured []store.RepoConfig, prs []engine.PRView) []string {
 	existing := map[string]bool{}
 	for _, r := range configured {
@@ -584,7 +580,6 @@ func (m *Model) reposPage(c *ui.Context) {
 							}
 						})
 
-					// Unified PR Scope + Localized Author Role Chips
 					ui.Column(c).
 						FillWidth().
 						Padding(14, 16, 14, 16).
@@ -836,8 +831,6 @@ func (m *Model) reposPage(c *ui.Context) {
 	})
 }
 
-// --- STAGE 03: TELEMETRY & DOCTOR HEALTH ---
-
 func hasLegacyUsage(u llm.Usage) bool {
 	return u.Total() > 0 || u.Reasoning > 0
 }
@@ -955,8 +948,6 @@ func (m *Model) doctorRowMeta(dr store.DoctorResult) (proto, checkedAt, errSumma
 	return proto, checkedAt, errSummary
 }
 
-// perfBucket is one width-sized bin of the local resource timeline. sysPeak
-// is -1 when no sample in the bucket reported a supported system CPU value.
 type perfBucket struct {
 	start       time.Time
 	sysPeak     float64
@@ -967,9 +958,6 @@ type perfBucket struct {
 	samples     int
 }
 
-// bucketPerfTimeline bins samples oldest-first into bucketCount buckets of
-// width ending at end, keeping the peak CPU of each bucket. worker/job
-// gauges come from the newest sample in the bucket.
 func bucketPerfTimeline(samples []perf.Sample, end time.Time, bucketCount int, width time.Duration) []perfBucket {
 	out := make([]perfBucket, bucketCount)
 	if bucketCount < 1 || width <= 0 {
@@ -1011,8 +999,6 @@ func perfSubprocCPUSec(p state.Perf) float64 { return float64(p.SubprocCPUMs) / 
 
 func perfToolSec(p state.Perf) float64 { return float64(p.ToolMs) / 1000 }
 
-// attemptPerfTooltipLine is the one-line local-CPU summary appended to the
-// token tooltip of a recent run.
 func attemptPerfTooltipLine(p state.Perf) string {
 	line := fmt.Sprintf("CPU: subproc %.1fs (%d, peak %d) · tools %.1fs (%d)",
 		perfSubprocCPUSec(p), p.Subprocs, p.PeakSubprocs, perfToolSec(p), p.ToolCalls)
@@ -1022,7 +1008,6 @@ func attemptPerfTooltipLine(p state.Perf) string {
 	return line
 }
 
-// attemptPerfTooltip is the multi-line local-CPU breakdown of one recent run.
 func attemptPerfTooltip(p state.Perf) string {
 	tip := fmt.Sprintf("Subprocess CPU: %.1fs (%d started, peak %d)\nTool time: %.1fs (%d calls)",
 		perfSubprocCPUSec(p), p.Subprocs, p.PeakSubprocs, perfToolSec(p), p.ToolCalls)
@@ -1046,8 +1031,6 @@ func perfMBText(mb float64) string {
 	return fmt.Sprintf("%.0f MB", mb)
 }
 
-// telemetryLocalResources renders the LOCAL RESOURCES panel: live KPI chips
-// plus the last-hour system and margo CPU peak timelines.
 func (m *Model) telemetryLocalResources(c *ui.Context, pal dohnaPalette) {
 	snap, freshness := m.perfSnapshot()
 	loaded := !freshness.lastSuccess.IsZero()
@@ -1427,8 +1410,6 @@ func doctorPill(c *ui.Context, label string, ok bool) {
 	dohnaSticker(c, label, bg, fg, 0)
 }
 
-// --- STAGE 04: SYSTEM CONFIG (1-Click Presets + Pill Selectors + Auto-Save) ---
-
 func (m *Model) settingsPage(c *ui.Context) {
 	pal := dohnaPal(c)
 	status, _, _, _, lastErr, online, refresh := m.refreshSnapshot()
@@ -1538,7 +1519,6 @@ func (m *Model) configSubModel(c *ui.Context) {
 	pal := dohnaPal(c)
 	grokModel := store.GrokPresetModel(m.cfgForm.Providers)
 
-	// 1. One-Click Scenario Preset Cards
 	presets := []struct {
 		id      string
 		title   string
@@ -1591,7 +1571,6 @@ func (m *Model) configSubModel(c *ui.Context) {
 		})
 	})
 
-	// 2. Click-to-Select Primary Model Cards + Collapsible Custom Input
 	modelOptions := [][2]string{
 		{grokModel, "Grok 4.7"},
 		{"claude-sonnet-4", "Claude Sonnet 4"},
@@ -1646,7 +1625,6 @@ func (m *Model) configSubModel(c *ui.Context) {
 			}
 		})
 
-	// 3. Effort & Planning Mode Segmented Selectors
 	ui.Row(c).FillWidth().Gap(14).Wrap().AlignItems(ui.Start).Children(func() {
 		ui.Column(c).
 			Grow(1).
@@ -1712,7 +1690,6 @@ func (m *Model) configSubModel(c *ui.Context) {
 			})
 	})
 
-	// 4. Concurrency & Total Timeout Pill Tiles
 	ui.Row(c).FillWidth().Gap(14).Wrap().Children(func() {
 		if dohnaChoiceTile(c, m.Text("cfgConcurrency"), &m.cfgForm.Concurrency, "2", "", [][2]string{
 			{"1", "1x"},
@@ -1725,7 +1702,6 @@ func (m *Model) configSubModel(c *ui.Context) {
 		}
 	})
 
-	// 5. 1-Click Provider Templates + Collapsible Custom Provider
 	ui.Column(c).
 		FillWidth().
 		Padding(14, 16, 14, 16).
@@ -1975,7 +1951,6 @@ func (m *Model) configSubPublish(c *ui.Context, cfgSnap api.ConfigSnapshot) {
 			ui.Text(c, fmt.Sprintf(m.Text("cfgAutoPostDesc"), activeUser)).FontSize(11.5).TextColor(pal.Muted).MaxLines(3)
 		})
 
-	// Collapsible Custom GitHub Labels
 	ui.Column(c).
 		FillWidth().
 		Padding(12, 16, 12, 16).

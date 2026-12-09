@@ -7,17 +7,10 @@ import (
 	"time"
 )
 
-// ErrReviewTimeout cancels a review when its accumulated active time (time
-// actually holding worker slots, excluding time spent waiting for one)
-// reaches Options.Timeout.
 var ErrReviewTimeout = errors.New("review timeout")
 
 type budgetKey struct{}
 
-// timeBudget measures the active review time during which this review holds
-// at least one worker slot. The countdown pauses while all of the review's
-// agents wait for a slot, so large shared pools never bill queueing time
-// against a review.
 type timeBudget struct {
 	mu      sync.Mutex
 	timeout time.Duration

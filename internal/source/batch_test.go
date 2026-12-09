@@ -36,7 +36,6 @@ func TestParseBatchBlobs(t *testing.T) {
 		paths := []string{"AGENTS.md", "docs/REVIEW.md", "CLAUDE.md"}
 		var buf bytes.Buffer
 		buf.WriteString("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa blob 5\nhello\n")
-		// Truncated stream after first record.
 
 		rules, consumed, err := parseBatchBlobs(&buf, paths)
 		if err == nil {

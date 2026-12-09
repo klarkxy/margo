@@ -30,10 +30,8 @@ func windowsExtendedPath(p string) string {
 	return `\\?\` + abs
 }
 
-// replaceFile atomically replaces dst with the fully written temp file.
-// MoveFileEx with MOVEFILE_WRITE_THROUGH flushes the rename through to disk;
-// transient sharing or locking violations from antivirus scanners and
-// indexers are retried with doubling backoff.
+// MoveFileEx with MOVEFILE_WRITE_THROUGH flushes to disk; Windows antivirus
+// scanners and indexers can cause transient sharing or lock violations.
 func replaceFile(tmp, dst string) error {
 	from, err := windows.UTF16PtrFromString(windowsExtendedPath(tmp))
 	if err != nil {
@@ -60,8 +58,6 @@ func replaceFile(tmp, dst string) error {
 	}
 }
 
-// RenameFile renames src to dst with Windows sharing-violation retries and
-// write-through durability.
 func RenameFile(src, dst string) error {
 	return replaceFile(src, dst)
 }

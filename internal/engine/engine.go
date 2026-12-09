@@ -1,7 +1,3 @@
-// Package engine is the single-owner reconciler of the margo runtime: one
-// actor goroutine owns all mutable runtime state, everything else enters as
-// events. Decisions come from policy.Decide, observations from watch, durable
-// state from state.Book and the attempt log.
 package engine
 
 import (
@@ -23,7 +19,6 @@ import (
 	"github.com/klarkxy/margo/internal/watch"
 )
 
-// Watcher is the observation seam of the engine.
 type Watcher interface {
 	Poll(ctx context.Context, cfg store.Config, openRepos map[string]bool) (watch.Result, error)
 	PausedPoll(ctx context.Context, cfg store.Config)
@@ -35,10 +30,8 @@ type Watcher interface {
 	BlockedInterval() time.Duration
 }
 
-// ErrStopped is returned by engine control calls made during or after shutdown.
 var ErrStopped = errors.New("engine stopped")
 
-// Attempt is one unit of review work.
 type Attempt struct {
 	ID        string
 	PR        state.PRKey
@@ -50,10 +43,8 @@ type Attempt struct {
 	Gen       uint64
 }
 
-// Progress reports executor progress.
 type Progress struct{ Stage, Head string }
 
-// ExecResult is the outcome of one executor run.
 type ExecResult struct {
 	Draft       *store.Draft
 	Usage       *state.Usage
@@ -64,18 +55,15 @@ type ExecResult struct {
 	Err         error
 }
 
-// Executor runs one attempt.
 type Executor interface {
 	Run(ctx context.Context, cfg store.Config, a Attempt, progress func(Progress)) ExecResult
 }
 
-// Publisher posts and reconciles drafts.
 type Publisher interface {
 	AutoPost(ctx context.Context, draftID string) state.Publication
 	Reconcile(ctx context.Context, draftID, intentID string) error
 }
 
-// Clock abstracts time for deterministic tests.
 type Clock interface {
 	Now() time.Time
 	AfterFunc(d time.Duration, f func()) (stop func() bool)
@@ -119,7 +107,7 @@ type runningAttempt struct {
 	stage     string
 	stageAt   time.Time
 	cause     cancelCause
-	causeCtx  context.Context // the attempt context, to detect wall timeout
+	causeCtx  context.Context
 }
 
 type prState struct {
@@ -144,10 +132,9 @@ type prState struct {
 	dirty      bool
 }
 
-// Snapshot is the immutable published view of the runtime.
 type Snapshot struct {
 	Version          uint64
-	Readiness        string // starting|ready|recovery_failed
+	Readiness        string
 	Paused           bool
 	Me               string
 	Concurrency      int
@@ -197,7 +184,6 @@ type AttemptView struct {
 	Publish     *state.Publication  `json:"publish,omitempty"`
 }
 
-// Engine is the runtime actor.
 type Engine struct {
 	store         *state.Store
 	book          *state.Book
@@ -214,7 +200,6 @@ type Engine struct {
 	events   chan func()
 	snapshot atomic.Pointer[Snapshot]
 
-	// actor-owned state
 	cfg                  store.Config
 	settings             store.WatchSettings
 	haveConfig           bool
@@ -222,8 +207,8 @@ type Engine struct {
 	me                   string
 	breaker              *policy.Breaker
 	prs                  map[state.PRKey]*prState
-	attempts             map[string]*AttemptView // all views by ID
-	order                []string                // attempt IDs in start order
+	attempts             map[string]*AttemptView
+	order                []string
 	watchStarts          []time.Time
 	polling              bool
 	pollTimer            func() bool
@@ -293,11 +278,9 @@ func New(opts Options) (*Engine, error) {
 	return e, nil
 }
 
-// Book returns the durable document store.
 func (e *Engine) Book() *state.Book { return e.book }
 
 func (e *Engine) logOnce(key, format string, args ...any) {
-	// called from the actor only
 	msg := fmt.Sprintf(format, args...)
 	if e.loggedOnce[key] == msg {
 		return
@@ -306,7 +289,6 @@ func (e *Engine) logOnce(key, format string, args ...any) {
 	e.logf("%s", msg)
 }
 
-// Snapshot returns the latest published snapshot; it never blocks.
 func (e *Engine) Snapshot() *Snapshot {
 	return e.snapshot.Load()
 }
@@ -323,7 +305,6 @@ func newRequestID(now time.Time) string {
 	return fmt.Sprintf("%013x%s", now.UnixMilli(), hex.EncodeToString(buf[:]))
 }
 
-// prKeyOrder sorts keys by repo then number.
 func prKeyOrder(keys []state.PRKey) {
 	sort.Slice(keys, func(i, j int) bool {
 		if keys[i].FullName() != keys[j].FullName() {

@@ -1,6 +1,3 @@
-// Package enginetest provides scripted fakes for the engine seams (clock,
-// watcher, executor, publisher) plus a harness wiring a real engine over a
-// fresh state store for integration-style tests.
 package enginetest
 
 import (
@@ -16,7 +13,6 @@ import (
 	"github.com/klarkxy/margo/internal/watch"
 )
 
-// Clock is a manual clock whose AfterFunc timers fire on Advance.
 type Clock struct {
 	mu     sync.Mutex
 	now    time.Time
@@ -41,7 +37,6 @@ func (c *Clock) Now() time.Time {
 	return c.now
 }
 
-// SetNow moves the clock without firing timers.
 func (c *Clock) SetNow(t time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -70,8 +65,6 @@ func (c *Clock) AfterFunc(d time.Duration, f func()) (stop func() bool) {
 	}
 }
 
-// Advance moves time forward, firing every due timer at its scheduled time
-// so decisions observe the clock as of the timer deadline.
 func (c *Clock) Advance(d time.Duration) {
 	c.mu.Lock()
 	target := c.now.Add(d)
@@ -100,7 +93,6 @@ func (c *Clock) Advance(d time.Duration) {
 	}
 }
 
-// Watcher scripts poll results.
 type Watcher struct {
 	Mu              sync.Mutex
 	Results         []watch.Result
@@ -218,8 +210,6 @@ func (w *Watcher) HeadChecks(ctx context.Context, interval time.Duration, owner,
 
 func (w *Watcher) BlockedInterval() time.Duration { return time.Minute }
 
-// Executor blocks each run until the test releases it or the attempt is
-// canceled.
 type Executor struct {
 	Mu           sync.Mutex
 	Started      chan engine.Attempt
@@ -274,7 +264,6 @@ func (x *Executor) Run(ctx context.Context, cfg store.Config, a engine.Attempt, 
 	}
 }
 
-// Finish completes one attempt with the result.
 func (x *Executor) Finish(id string, result engine.ExecResult) {
 	x.Mu.Lock()
 	ch := x.ReleaseChans[id]
@@ -284,7 +273,6 @@ func (x *Executor) Finish(id string, result engine.ExecResult) {
 	}
 }
 
-// Publisher records auto-posts and reconciles.
 type Publisher struct {
 	Mu           sync.Mutex
 	Posts        chan string
@@ -325,7 +313,6 @@ func (p *Publisher) Reconcile(ctx context.Context, draftID, intentID string) err
 	return err
 }
 
-// PullResult scripts one repo fetch in a poll result.
 func PullResult(repo, owner, repoName string, pulls ...gh.Pull) watch.Result {
 	return watch.Result{
 		Me: "me",

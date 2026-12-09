@@ -1,14 +1,3 @@
-// Package legacy imports the legacy SQLite store (schema versions 1..13) into
-// the file-based state store. The database is opened strictly read-only; a
-// running service is never disturbed.
-//
-// Opening a WAL-mode database never writes durable content through a
-// read-only connection: the database file and any write-ahead log stay
-// byte-identical. SQLite may still create the ephemeral -shm/-wal sidecar
-// files when they are missing (the wal stays empty; the shm is the derived
-// wal-index) — this is inherent to WAL and is what the live service already
-// has in place. When the directory is read-only and no non-empty -wal exists,
-// Import falls back to immutable=1.
 package legacy
 
 import (
@@ -50,8 +39,6 @@ const (
 	jobPublishFailed = "failed"
 )
 
-// Report summarizes one import. Counters keyed by status or outcome use the
-// legacy vocabulary so the mapping can be audited against the source rows.
 type Report struct {
 	Rows                   map[string]int `json:"rows"`
 	JobsStarted            int            `json:"jobs_started"`
@@ -329,10 +316,6 @@ func readSchemaVersion(ctx context.Context, tx *sql.Tx, tables map[string]bool, 
 	return version, nil
 }
 
-// Import copies the durable facts of the legacy database at dbPath into dst.
-// dst must be empty of PR documents, attempt files, settings, watch cache, and
-// prior import provenance. now is the import time, used as the finish time of
-// interrupted jobs and in the provenance.
 func Import(ctx context.Context, dbPath string, dst *state.Store, now time.Time) (Report, error) {
 	report := newReport()
 	snap, err := readLegacyDB(ctx, dbPath, &report)
@@ -828,8 +811,6 @@ func splitFullName(full string) (string, string, bool) {
 	return owner, repo, true
 }
 
-// decodeDraft replicates store.scanDraft, then reconciles the data JSON
-// status with the status column: the column wins and a warning is recorded.
 func decodeDraft(row draftRow, report *Report) (store.Draft, bool) {
 	var draft store.Draft
 	if err := json.Unmarshal([]byte(row.data), &draft); err != nil {
@@ -853,8 +834,6 @@ func decodeDraft(row draftRow, report *Report) (store.Draft, bool) {
 	return draft, true
 }
 
-// decodeFinding replicates store.scanPRFinding and converts the millisecond
-// updated_at column.
 func decodeFinding(row findingRow, report *Report) (state.FindingEntry, bool) {
 	var entry state.FindingEntry
 	if err := json.Unmarshal([]byte(row.finding), &entry.Finding); err != nil {
@@ -884,8 +863,6 @@ func decodeParams(raw string, context string, report *Report) *state.ReviewParam
 	return &params
 }
 
-// convertJobs maps every job row to either a pending request, skip counters
-// or attempt lifecycle events, in job id order.
 func convertJobs(jobs []jobRow, now time.Time, report *Report) ([]state.AttemptEvent, map[state.PRKey]*state.Request) {
 	var events []state.AttemptEvent
 	candidates := map[state.PRKey][]jobRow{}
@@ -901,8 +878,6 @@ func convertJobs(jobs []jobRow, now time.Time, report *Report) ([]state.AttemptE
 			continue
 		}
 		if job.kind == jobKindQueued && job.status == jobStatusQueued {
-			// Legacy RetryJob reset status to queued without clearing started_at,
-			// so a queued manual job always becomes a pending PRDoc.Request.
 			candidates[key] = append(candidates[key], job)
 			if !job.startedAt.Valid {
 				continue
@@ -982,8 +957,6 @@ func jobEvents(job jobRow, key state.PRKey, now time.Time, report *Report) []sta
 	var finishedAt time.Time
 	switch {
 	case job.status == jobStatusDiscarded:
-		// Legacy DiscardJob overwrote finished_at with discard time; clamp
-		// duration to zero so unreliable timestamps never skew metrics.
 		finishedAt = started.At
 	case job.status == jobStatusRunning:
 		finishedAt = now

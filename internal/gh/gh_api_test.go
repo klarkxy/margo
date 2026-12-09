@@ -819,9 +819,6 @@ func TestListOwnerReposProbeFailureIsFatal(t *testing.T) {
 }
 
 func TestVerifyIdentityRetriesAfterSelfRefresh401(t *testing.T) {
-	// GET /user itself may answer 401; doRaw then swaps the token and
-	// retries successfully. The verification must converge on the new
-	// token instead of giving up because the token changed in flight.
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Header.Get("Authorization") {
 		case "Bearer new-token":
@@ -851,9 +848,6 @@ func TestVerifyIdentityRetriesAfterSelfRefresh401(t *testing.T) {
 }
 
 func TestListOwnerReposRefusesRedirects(t *testing.T) {
-	// A renamed owner answers 301 to the new login. Following it would
-	// return repositories of a different owner, which the prefix filter
-	// then reads as "everything vanished". The request must fail instead.
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/user" {
 			fmt.Fprint(w, `{"login":"someoneelse"}`)

@@ -59,8 +59,6 @@ func (e *Engine) call(ctx context.Context, fn func() error) error {
 	return err
 }
 
-// Request records a manual review request for one PR. It returns the attempt
-// ID when dispatch started a new manual attempt immediately, or "".
 func (e *Engine) Request(ctx context.Context, k state.PRKey, p state.ReviewParams, via string) (string, error) {
 	return callActor(e, ctx, func() (string, error) {
 		now := e.clock.Now()
@@ -72,7 +70,6 @@ func (e *Engine) Request(ctx context.Context, k state.PRKey, p state.ReviewParam
 		pr := e.pr(k)
 		pr.dirty = true
 		prevRunning := pr.running
-		// A manual request preempts a running attempt, like legacy CancelStop.
 		if pr.running != nil && pr.running.cause == "" {
 			pr.running.cause = causeSuperseded
 			pr.running.cancel()
@@ -85,7 +82,6 @@ func (e *Engine) Request(ctx context.Context, k state.PRKey, p state.ReviewParam
 	})
 }
 
-// Cancel drops the manual request of one PR and stops a running attempt.
 func (e *Engine) Cancel(ctx context.Context, k state.PRKey) error {
 	return e.call(ctx, func() error {
 		if err := e.book.ClearRequest(k); err != nil {
@@ -104,7 +100,6 @@ func (e *Engine) Cancel(ctx context.Context, k state.PRKey) error {
 	})
 }
 
-// SetPaused persists and applies the paused setting.
 func (e *Engine) SetPaused(ctx context.Context, paused bool) error {
 	return e.call(ctx, func() error {
 		settings, err := e.store.LoadSettings()
@@ -123,7 +118,6 @@ func (e *Engine) SetPaused(ctx context.Context, paused bool) error {
 	})
 }
 
-// ConfigChanged reloads the config, resizes the pool and re-decides all PRs.
 func (e *Engine) ConfigChanged() {
 	e.send(func() {
 		e.reloadConfig()
@@ -131,7 +125,6 @@ func (e *Engine) ConfigChanged() {
 	})
 }
 
-// DocChanged re-decides one PR after the API changed its document.
 func (e *Engine) DocChanged(k state.PRKey) {
 	e.send(func() {
 		if pr, ok := e.prs[k]; ok {
@@ -141,7 +134,6 @@ func (e *Engine) DocChanged(k state.PRKey) {
 	})
 }
 
-// Attempts returns attempt views newest first, paging by ID.
 func (e *Engine) Attempts(beforeID string, limit int) []AttemptView {
 	reply := make(chan []AttemptView, 1)
 	select {
@@ -169,7 +161,6 @@ type attemptLookup struct {
 	ok   bool
 }
 
-// Attempt returns one attempt view by ID.
 func (e *Engine) Attempt(id string) (AttemptView, bool) {
 	reply := make(chan attemptLookup, 1)
 	select {

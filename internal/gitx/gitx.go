@@ -44,10 +44,6 @@ func ensureHooksDir(hooksDir string) error {
 	return nil
 }
 
-// IsNetworkSubcommand reports whether args invoke a git subcommand that may
-// talk to a remote over HTTPS and therefore requires cached-clone credentials.
-// Purely local commands (merge-base, ls-tree, show, diff, grep, blame, etc.)
-// skip credential resolution completely, avoiding repeated gh auth token spawns.
 func IsNetworkSubcommand(args []string) bool {
 	return isNetworkGitSubcommand(args)
 }
@@ -62,7 +58,6 @@ func isNetworkGitSubcommand(args []string) bool {
 			return false
 		}
 		if strings.HasPrefix(a, "-") {
-			// Skip option value for flags that take a separate argument.
 			switch a {
 			case "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env":
 				i++
@@ -79,8 +74,6 @@ func isNetworkGitSubcommand(args []string) bool {
 	return false
 }
 
-// IsAuthFailure reports whether git command output indicates an HTTP/credential
-// authentication failure that may be resolved by refreshing the cached token.
 func IsAuthFailure(output string) bool {
 	s := strings.ToLower(output)
 	for _, needle := range []string{
@@ -104,21 +97,16 @@ var (
 	transientHTTP5xx = regexp.MustCompile(`the requested url returned error:\s*5\d\d`)
 )
 
-// TransientError marks a git network operation failure that is worth an
-// automatic retry. The wrapped error keeps the original command context.
 type TransientError struct{ Err error }
 
 func (e *TransientError) Error() string { return e.Err.Error() }
 func (e *TransientError) Unwrap() error { return e.Err }
 
-// IsTransient reports whether err is a git network transient.
 func IsTransient(err error) bool {
 	var transient *TransientError
 	return errors.As(err, &transient)
 }
 
-// IsTransientOutput reports whether git stderr/stdout text has the shape of
-// a transport failure rather than an authentication or repository error.
 func IsTransientOutput(output string) bool {
 	s := strings.ToLower(output)
 	if IsAuthFailure(output) {
@@ -171,8 +159,6 @@ func IsTransientOutput(output string) bool {
 	return transientHTTP5xx.MatchString(s)
 }
 
-// IsCachedCloneDir reports whether dir lies inside Margo's managed cached-clone
-// tree (<CacheDir>/repos), where gitx injects cached GitHub credentials.
 func IsCachedCloneDir(dir string) bool {
 	cache, err := store.CacheDir()
 	if err != nil {
@@ -187,7 +173,6 @@ func isCachedCloneDir(cache, dir string) bool {
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
 }
 
-// Command returns a git command for dir with Margo's hardening (design 4.5).
 func Command(ctx context.Context, dir string, args ...string) (*exec.Cmd, error) {
 	cache, err := store.CacheDir()
 	if err != nil {
@@ -206,14 +191,6 @@ func Command(ctx context.Context, dir string, args ...string) (*exec.Cmd, error)
 	return cmd, nil
 }
 
-// credentialEnv authenticates git operations inside cached clones
-// (<CacheDir>/repos/<owner>/<repo>). Those clones back unattended service
-// work: they must never block on an interactive credential prompt, and the
-// token must match the identity the API client uses, because that identity
-// is what can see private discovered repositories. The extraheader key is
-// scoped to https://github.com/, so git never sends the token elsewhere.
-// Operations in regular working copies are untouched, so interactive CLI
-// use keeps git's normal credential prompting.
 func credentialEnv(ctx context.Context, cache, dir string, needsNetwork bool) []string {
 	if !isCachedCloneDir(cache, dir) {
 		return nil
@@ -244,17 +221,12 @@ func credentialEnv(ctx context.Context, cache, dir string, needsNetwork bool) []
 	return env
 }
 
-// githubUser is frozen at startup so git credentials and the API client
-// resolve the same identity even if config.json is edited or unreadable
-// later; github.user is documented as requiring a restart.
 var (
 	githubUserMu  sync.Mutex
 	githubUser    string
 	githubUserSet bool
 )
 
-// SetGitHubUser freezes the github.user value used for clone credentials.
-// It must be called once at startup after loading the configuration.
 func SetGitHubUser(user string) {
 	githubUserMu.Lock()
 	githubUser = strings.TrimSpace(user)
@@ -263,10 +235,6 @@ func SetGitHubUser(user string) {
 	InvalidateCloneTokenCache()
 }
 
-// cloneUser returns the frozen user; when startup never froze one (its
-// first config read failed), the first successful read here freezes it for
-// the rest of the process, so a transiently broken or edited config.json
-// cannot split or switch the git and API identities mid-process.
 func cloneUser() string {
 	githubUserMu.Lock()
 	if githubUserSet {
@@ -301,8 +269,6 @@ var (
 	cloneTokenInFlight *tokenFlight
 )
 
-// InvalidateCloneTokenCache drops the cached clone token and bumps the cache
-// generation so any in-flight resolution cannot write a stale token back.
 func InvalidateCloneTokenCache() {
 	cloneTokenMu.Lock()
 	cloneTokenGen++
@@ -315,8 +281,6 @@ func InvalidateCloneTokenCache() {
 
 func cachedCloneToken(ctx context.Context) string {
 	for attempt := 0; attempt < 3; attempt++ {
-		// Call cloneUser() outside cloneTokenMu because its cold-start path
-		// calls SetGitHubUser -> InvalidateCloneTokenCache (which locks cloneTokenMu).
 		user := cloneUser()
 		cloneTokenMu.Lock()
 		gen := cloneTokenGen
@@ -367,10 +331,6 @@ func cachedCloneToken(ctx context.Context) string {
 	return ""
 }
 
-// resolveCloneToken mirrors the API client's token chain: with github.user
-// configured the token comes only from that gh account, otherwise GH_TOKEN,
-// GITHUB_TOKEN and the active gh account are tried in order. It is a
-// variable so tests can stub it.
 var resolveCloneToken = func(ctx context.Context) string {
 	if user := cloneUser(); user != "" {
 		cmd := exec.CommandContext(ctx, "gh", "auth", "token", "--hostname", "github.com", "--user", user)

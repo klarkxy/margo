@@ -1,6 +1,3 @@
-// Package policy is the pure decision layer of the watch runtime: given one
-// PR's observation, durable facts, and attempt history, Decide says what the
-// engine should do next. It performs no IO and holds no state.
 package policy
 
 import (
@@ -211,10 +208,8 @@ func computeEligible(in Input) bool {
 	return eligible
 }
 
-// seqAnalysis is the retry state of one attempt sequence; the last attempt
-// decides.
 type seqAnalysis struct {
-	neutral      bool // empty, or stopped / superseded / interrupted
+	neutral      bool
 	terminal     bool
 	outcome      string
 	retryPending bool
@@ -283,8 +278,6 @@ func manualAttempts(attempts []AttemptSummary, req *state.Request) []AttemptSumm
 	return out
 }
 
-// Decide computes the next action for one PR. The rules run in the order
-// documented on the package; see the runtime design for details.
 func Decide(in Input) Decision {
 	var d Decision
 	head := ""
@@ -314,7 +307,6 @@ func Decide(in Input) Decision {
 		switch {
 		case seq.terminal:
 			d.ClearRequest = true
-			// fall through to the watch rules
 		case seq.retryPending:
 			d.Trigger = TriggerManual
 			d.RequestID = in.Request.ID
@@ -339,7 +331,6 @@ func Decide(in Input) Decision {
 		}
 	}
 
-	// watch rules
 	if in.Pull == nil {
 		d.Action, d.Reason = ActionIdle, ReasonNotWatched
 		return d
@@ -421,7 +412,6 @@ func Decide(in Input) Decision {
 				d.NeedChecks = true
 				return d
 			case in.Checks.Failed:
-				// a checks API failure never blocks reviews
 			case in.Checks.State == gh.ChecksFailed:
 				d.Action, d.Reason = ActionIdle, ReasonChecksFailed
 				return d
@@ -471,8 +461,6 @@ func Decide(in Input) Decision {
 	return d
 }
 
-// quotaWait reports the time the earliest start inside the half-open window
-// (now-window, now] leaves it, when the window holds limit or more starts.
 func quotaWait(starts []time.Time, now time.Time, window time.Duration, limit int) (time.Time, bool) {
 	if limit <= 0 {
 		return time.Time{}, false
@@ -494,8 +482,6 @@ func quotaWait(starts []time.Time, now time.Time, window time.Duration, limit in
 	return time.Time{}, false
 }
 
-// ShouldAutoPost reports whether a finished watch attempt's draft may be
-// auto-posted. Head equality is not checked: runner.Post refuses stale heads.
 func ShouldAutoPost(in Input, trigger Trigger) (bool, Reason) {
 	if trigger != TriggerWatch {
 		return false, ReasonManualRequest
@@ -539,8 +525,6 @@ func ShouldAutoPost(in Input, trigger Trigger) (bool, Reason) {
 	return true, ReasonReady
 }
 
-// ClassifyError maps an attempt error to its class. Canceled, deadline and
-// review timeouts are checked first and are never transient.
 func ClassifyError(err error) ErrorClass {
 	if errors.Is(err, context.Canceled) {
 		return ErrClassCanceled
@@ -579,12 +563,10 @@ func ClassifyError(err error) ErrorClass {
 	return ErrClassInternal
 }
 
-// Transient reports whether an error class is worth an automatic retry.
 func Transient(c ErrorClass) bool {
 	return c == ErrClassProviderTransient || c == ErrClassGitHubTransient
 }
 
-// Backoff is the delay before retry number retry (1-based).
 func Backoff(retry int) time.Duration {
 	switch retry {
 	case 1:
@@ -596,7 +578,6 @@ func Backoff(retry int) time.Duration {
 	}
 }
 
-// Breaker stops watch runs while the provider keeps failing transiently.
 type Breaker struct {
 	Threshold int
 	Window    time.Duration
@@ -611,8 +592,6 @@ func NewBreaker() *Breaker {
 	return &Breaker{Threshold: 3, Window: 10 * time.Minute, Cooldown: 5 * time.Minute}
 }
 
-// Record notes one finished attempt outcome. An empty class (success) resets
-// the count and closes the breaker; only provider_transient failures count.
 func (b *Breaker) Record(class ErrorClass, at time.Time) {
 	if class == "" {
 		b.failures = nil
@@ -635,7 +614,6 @@ func (b *Breaker) Record(class ErrorClass, at time.Time) {
 	b.open = b.Threshold > 0 && len(b.failures) >= b.Threshold
 }
 
-// OpenUntil returns the time the breaker closes again, or zero when closed.
 func (b *Breaker) OpenUntil(now time.Time) time.Time {
 	if !b.open {
 		return time.Time{}

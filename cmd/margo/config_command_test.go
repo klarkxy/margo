@@ -80,7 +80,6 @@ func TestConfigValidateUnknownKeys(t *testing.T) {
 	if paths["watch.max_job"] != "max_jobs" || paths["repos[0].modle"] != "model" {
 		t.Errorf("problems %#v", got.Problems)
 	}
-	// text output mentions the path and suggestion
 	code = 0
 	out = captureStdout(t, func() { code = runConfig([]string{"validate"}) })
 	if code != 1 || !strings.Contains(out, "watch.max_job") || !strings.Contains(out, "did you mean max_jobs") {
@@ -130,7 +129,6 @@ func TestConfigExplain(t *testing.T) {
 	if byKey["model"].Value != "repo-model" || !strings.HasPrefix(byKey["model"].Source, "repos[0]") {
 		t.Errorf("model %#v", byKey["model"])
 	}
-	// flag overrides repo
 	out = captureStdout(t, func() { code = runConfig([]string{"explain", "--repo", "o/r", "--model", "flag-model", "--json"}) })
 	if err := json.Unmarshal([]byte(out), &got); err != nil {
 		t.Fatal(err)

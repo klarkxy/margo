@@ -204,9 +204,6 @@ func (env Env) readFiles(ctx context.Context, raw json.RawMessage) (string, erro
 	return fitBudget(out.String(), totalBudget), nil
 }
 
-// waterFillBudgets distributes budget across items whose natural sizes exceed
-// budget: items that fit within the remaining fair share keep their exact size,
-// and remaining oversize items split the leftover budget evenly.
 func waterFillBudgets(sizes []int, budget int) []int {
 	n := len(sizes)
 	out := make([]int, n)
@@ -249,11 +246,6 @@ func waterFillBudgets(sizes []int, budget int) []int {
 	return out
 }
 
-// preloadBaseFiles reads multiple uncached base blobs in a single
-// `git cat-file --batch` subprocess, populating env.cache for hits and
-// returning deterministic per-path errors for missing or non-blob objects.
-// If the batch process itself fails to start or parse, it returns nil so
-// individual items fall back cleanly to readBaseContent.
 func (env Env) preloadBaseFiles(ctx context.Context, rels []string) map[string]error {
 	cmd, err := gitx.Command(ctx, env.RepoDir, "cat-file", "--batch")
 	if err != nil {
@@ -346,8 +338,6 @@ func (env Env) preloadBaseFiles(ctx context.Context, rels []string) map[string]e
 	return errs
 }
 
-// fitBudget truncates s so the returned string, including the truncation
-// marker, never exceeds limit bytes.
 func fitBudget(s string, limit int) string {
 	if limit <= 0 {
 		return ""

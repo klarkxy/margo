@@ -636,7 +636,6 @@ func TestPreparePRIncrementalLinearCommit(t *testing.T) {
 	}
 	mergeBase := input.MergeBase
 	cleanup()
-	// Advance the pull ref by one linear commit in the origin repository.
 	origin := strings.TrimSpace(gitOutput(t, clone, "config", "--get", "remote.origin.url"))
 	runGit(t, origin, "checkout", h0)
 	writeFile(t, origin, "b.txt", "new\n")
@@ -781,7 +780,6 @@ func TestPreparePRIncrementalForcePushFallback(t *testing.T) {
 	mergeBase := input.MergeBase
 	cleanup()
 	origin := strings.TrimSpace(gitOutput(t, clone, "config", "--get", "remote.origin.url"))
-	// The origin is still at base here. Committing a divergent replacement head makes h0 a non-ancestor.
 	writeFile(t, origin, "force.txt", "force pushed\n")
 	runGit(t, origin, "add", ".")
 	runGit(t, origin, "commit", "-m", "replacement head")
@@ -850,10 +848,6 @@ func TestLockRepoRespectsContextCancel(t *testing.T) {
 	}
 }
 
-// rebaseFixture builds a pull request whose base branch advanced after the
-// first review: base (mb1) -> head1 changes a.go+b.go; then base advances to
-// newbase changing c.go. mutateB controls whether the rebased head2 carries
-// an additional b.go edit on top of the rebased head1 changes.
 func rebaseFixture(t *testing.T, mutateB bool) (clone, base, head1, head2, mb1 string) {
 	t.Helper()
 	origin := initRepo(t)
@@ -868,14 +862,12 @@ func rebaseFixture(t *testing.T, mutateB bool) (clone, base, head1, head2, mb1 s
 	runGit(t, origin, "add", ".")
 	runGit(t, origin, "commit", "-m", "pr changes")
 	head1 = gitOutput(t, origin, "rev-parse", "HEAD")
-	// Keep head1 reachable so clones and SHA fetches can always resolve it.
 	runGit(t, origin, "branch", "keep-since", head1)
 	runGit(t, origin, "reset", "--hard", mb1)
 	writeFile(t, origin, "c.go", "package c\n\nfunc c() string { return \"c2\" }\n")
 	runGit(t, origin, "add", ".")
 	runGit(t, origin, "commit", "-m", "base advances")
 	base = gitOutput(t, origin, "rev-parse", "HEAD")
-	// Rebase the PR onto the new base, optionally editing b.go further.
 	writeFile(t, origin, "a.go", "package a\n\nfunc a() string { return \"a2\" }\n")
 	bContent := "package b\n\nfunc b() string { return \"b2\" }\n"
 	if mutateB {
@@ -935,8 +927,6 @@ func TestPreparePRIncrementalAfterMergeOfNewBase(t *testing.T) {
 	clone, base, head1, head2, mb1 := rebaseFixture(t, true)
 	_ = head2
 	origin := strings.TrimSpace(gitOutput(t, clone, "config", "--get", "remote.origin.url"))
-	// Merge the advanced base into the pull request instead of rebasing, then
-	// additionally change a.go.
 	runGit(t, origin, "checkout", head1)
 	runGit(t, origin, "merge", "--no-ff", base, "-m", "merge new base")
 	writeFile(t, origin, "a.go", "package a\n\nfunc a() string { return \"a3\" }\n")

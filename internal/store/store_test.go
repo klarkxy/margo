@@ -518,7 +518,6 @@ func TestRepoWatchModeCompatibilityAndValidation(t *testing.T) {
 	t.Cleanup(SetConfigDirForTest(dir))
 	watch := WatchConfig{Owners: []string{"acme"}}
 
-	// Legacy omission (watch omitted or false without watch_mode) stays inherit.
 	var omitted RepoConfig
 	if err := json.Unmarshal([]byte(`{"name":"acme/app","model":"m"}`), &omitted); err != nil {
 		t.Fatal(err)
@@ -553,7 +552,6 @@ func TestRepoWatchModeCompatibilityAndValidation(t *testing.T) {
 		t.Fatalf("excluded=%+v want exclude+unwatched", excluded)
 	}
 
-	// Explicit exclude does not require a local path.
 	cfg := DefaultConfig()
 	cfg.Watch.Owners = []string{"acme"}
 	cfg.Repos = []RepoConfig{excluded}
@@ -561,7 +559,6 @@ func TestRepoWatchModeCompatibilityAndValidation(t *testing.T) {
 		t.Fatalf("save excluded repo: %v", err)
 	}
 
-	// Conflicting watch=true with watch_mode=exclude or inherit is rejected.
 	for _, bad := range []RepoConfig{
 		{Name: "acme/app", Watch: true, WatchMode: RepoWatchExclude},
 		{Name: "acme/app", Watch: true, WatchMode: RepoWatchInherit},

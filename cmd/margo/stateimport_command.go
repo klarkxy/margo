@@ -19,8 +19,6 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
-// runStateImport is the hidden one-shot importer dry-run command for migrating
-// a legacy SQLite database into a separate file-based state directory.
 func runStateImport(args []string) int {
 	return runStateImportIO(args, os.Stdout, os.Stderr)
 }
@@ -111,8 +109,6 @@ func checkStateImportDB(dbPath string) error {
 	return f.Close()
 }
 
-// checkStateImportOut refuses destinations inside the state directory and
-// non-empty directories.
 func checkStateImportOut(out, stateDir string) error {
 	resolvedOut := normalizeStateImportPath(out)
 	resolvedState := normalizeStateImportPath(stateDir)

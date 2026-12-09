@@ -155,13 +155,9 @@ func resolveTokenForUser(ctx context.Context, user string) (string, error) {
 	return token, nil
 }
 
-// noRedirectClient refuses to follow redirects: GitHub answers requests
-// for renamed users, organizations and repositories with a 301 to the new
-// name, and silently following it would return data about a different
-// resource than the one asked for. Discovery would then filter the renamed
-// owner's listing down to empty and treat still-existing repositories as
-// vanished. Failing the request is safe: discovery keeps the previous
-// snapshot until the configured owner name is updated.
+// GitHub answers requests for renamed users, organizations and repositories
+// with a 301 to the new name, and silently following it would return data
+// about a different resource than the one asked for.
 var noRedirectClient = &http.Client{
 	CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		return http.ErrUseLastResponse
@@ -189,10 +185,6 @@ func (c *Client) VerifyIdentity(ctx context.Context) (string, error) {
 	if c.User == "" {
 		return c.CurrentUser(ctx)
 	}
-	// The lock must not be held across the GET /user call: a 401 inside it
-	// swaps the token and takes the same mutex to invalidate this cache,
-	// and sync.Mutex is not reentrant. Concurrent verifications may both
-	// hit the network, which is harmless.
 	c.identityMu.Lock()
 	if c.identityVerified && c.verifiedToken == c.currentToken() {
 		login := c.verifiedLogin
@@ -200,14 +192,6 @@ func (c *Client) VerifyIdentity(ctx context.Context) (string, error) {
 		return login, nil
 	}
 	c.identityMu.Unlock()
-	// Bind the login to the token the verification actually used. The
-	// token can change in flight in two ways: a concurrent request swaps
-	// it, or this very GET /user answers 401 and doRaw itself swaps the
-	// token before retrying. Either way the response cannot be trusted
-	// to describe the originally captured token, so verify again against
-	// the now-current token. The loop converges because a token swap
-	// after a 401 is stable; the bound only guards a pathological
-	// TokenFunc that keeps changing the token on every call.
 	var login string
 	var err error
 	verifiedWith := ""
@@ -335,13 +319,6 @@ func writeRequest(method, path string, body []byte) bool {
 	return true
 }
 
-// graphQLWrites reports whether a GraphQL document can mutate. Only the
-// mutation operation type writes, but operations may appear in any order
-// and a document may open with fragment definitions, so a prefix check is
-// not enough. Comments and string literals are stripped before scanning so
-// the word "mutation" inside them cannot trigger a false positive; a query
-// merely containing a field called "mutation" is misclassified as a write,
-// which is safe because the write path only adds an identity check.
 func graphQLWrites(query string) bool {
 	var b strings.Builder
 	i := 0
@@ -481,17 +458,9 @@ func (c *Client) doRawTracked(ctx context.Context, method, path string, payload 
 		return 0, nil, nil, err
 	}
 	for attempt := 0; attempt < 2; attempt++ {
-		// Verify inside the retry loop: a 401 may swap the token, and the
-		// retried write must be checked against the new account, not the
-		// identity the old token was verified as.
 		if err := c.verifyWriteIdentity(ctx, method, displayPath, body); err != nil {
 			return 0, nil, nil, err
 		}
-		// The token sent must be the token the identity was verified
-		// against: a concurrent 401 in another request may have swapped
-		// the token after verification. Re-reading and comparing keeps
-		// the invariant; a mismatch forces re-verification, bounded so a
-		// pathological token-flapping setup cannot spin forever.
 		token := ""
 		if writeRequest(method, displayPath, body) && c.User != "" {
 			for verify := 0; verify < 3; verify++ {
@@ -573,9 +542,6 @@ func (c *Client) doRawTracked(ctx context.Context, method, path string, payload 
 			if tokenErr == nil && newToken != "" && newToken != token {
 				c.setToken(newToken)
 				gitx.InvalidateCloneTokenCache()
-				// The refreshed token may belong to a different account, so
-				// the verified identity no longer binds to the token in use
-				// and writes must re-verify against GET /user.
 				c.identityMu.Lock()
 				c.identityVerified = false
 				c.verifiedLogin = ""
@@ -746,8 +712,6 @@ func (c *Client) ReviewAuthoredByViewer(ctx context.Context, nodeID string) (boo
 
 var issueRefPattern = regexp.MustCompile(`(?i)(?:https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/(?:issues|pull)/([0-9]+)\b|([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)#([0-9]+)\b|#([0-9]+)\b)`)
 
-// stripCodeSpans blanks out fenced code blocks and inline code spans so
-// issue references inside quoted code are not followed.
 func stripCodeSpans(body string) string {
 	var out strings.Builder
 	inFence := false
@@ -948,8 +912,6 @@ func linkNext(header http.Header) string {
 	return ""
 }
 
-// ListOpenPulls returns pulls and a cache that are valid only when err is nil.
-// On error the input cache is returned unchanged.
 func (c *Client) ListOpenPulls(ctx context.Context, owner, repo string, cache PullsCache) ([]Pull, PullsCache, error) {
 	inputCache := cache
 	if cache.Version != 1 {
@@ -1076,13 +1038,10 @@ type Repo struct {
 	Private  bool
 }
 
-// ownerReposPath picks the repository listing endpoint for an owner.
 // /users/{owner}/repos only returns public repositories, so organizations go
 // through /orgs/{owner}/repos and the token owner's own account through
 // /user/repos, both of which include the private repositories the token can
-// see. Probe failures are fatal: falling back to the public endpoint would
-// silently drop private repositories, and the incomplete list would then
-// close their open pulls and stale their drafts downstream.
+// see.
 func (c *Client) ownerReposPath(ctx context.Context, owner string) (string, error) {
 	escaped := url.PathEscape(owner)
 	login, err := c.CurrentUser(ctx)
@@ -1104,14 +1063,9 @@ func (c *Client) ownerReposPath(ctx context.Context, owner string) (string, erro
 	return fmt.Sprintf("/users/%s/repos?type=owner&per_page=100", escaped), nil
 }
 
-// ListOwnerRepos returns the repositories of an owner visible to the
-// token. The result unions two listings: the owner-type endpoint, which
-// covers public repositories whether or not the token is affiliated with
-// them, and /user/repos filtered to the owner, which by definition covers
-// every private repository the token can access. Anything visible is either
-// public or affiliated, so the union is always authoritative: a repository
-// missing from it is inaccessible or gone, and callers may use that to
-// decide it vanished.
+// Unions the owner-type endpoint, which covers public repositories whether
+// or not the token is affiliated with them, with /user/repos filtered to
+// the owner, which covers every private repository the token can access.
 func (c *Client) ListOwnerRepos(ctx context.Context, owner string) ([]Repo, bool, error) {
 	path, err := c.ownerReposPath(ctx, owner)
 	if err != nil {
@@ -1141,18 +1095,12 @@ func (c *Client) ListOwnerRepos(ctx context.Context, owner string) ([]Repo, bool
 	return repos, true, nil
 }
 
-// InvalidateAffiliatedRepos forces the next owner discovery to refresh the token's repository list.
 func (c *Client) InvalidateAffiliatedRepos() {
 	c.affiliatedMu.Lock()
 	c.affiliated = nil
 	c.affiliatedMu.Unlock()
 }
 
-// affiliatedRepos lists every repository the token owns, collaborates on or
-// accesses through organization membership. The answer is the same no
-// matter which owner is being discovered, so it is cached briefly: one
-// refresh cycle with several owners must not paginate the whole account
-// once per owner.
 func (c *Client) affiliatedRepos(ctx context.Context) ([]Repo, error) {
 	token := c.currentToken()
 	c.affiliatedMu.Lock()
@@ -1160,10 +1108,6 @@ func (c *Client) affiliatedRepos(ctx context.Context) ([]Repo, error) {
 	cachedAt := c.affiliatedAt
 	cachedToken := c.affiliatedTk
 	c.affiliatedMu.Unlock()
-	// The cached listing describes what ONE token can see. After a 401
-	// swap the new token may see a different set of private repositories,
-	// so a cache entry produced by another token must not decide that a
-	// repository vanished.
 	if cached != nil && cachedToken == token && time.Since(cachedAt) < 5*time.Minute {
 		return cached, nil
 	}
@@ -1172,8 +1116,6 @@ func (c *Client) affiliatedRepos(ctx context.Context) ([]Repo, error) {
 		return nil, err
 	}
 	if repos == nil {
-		// an empty JSON array unmarshals to a nil slice, which would read
-		// as a cache miss forever
 		repos = []Repo{}
 	}
 	c.affiliatedMu.Lock()

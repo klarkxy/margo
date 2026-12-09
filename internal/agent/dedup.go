@@ -72,9 +72,6 @@ func parseBatchReadCallArgs(args json.RawMessage) (batchReadCallArgs, bool) {
 	return a, true
 }
 
-// cleanDedupPath validates and normalizes a tool path argument for dedup
-// matching. Paths containing newlines or CR are rejected so a crafted filename
-// cannot forge a renderRead header line for another file.
 func cleanDedupPath(raw string) (string, bool) {
 	if raw == "" || strings.ContainsAny(raw, "\r\n\x00") {
 		return "", false
@@ -102,9 +99,6 @@ func headerMatchesCall(toolName, rawPath, prefix string) bool {
 	} else if strings.HasPrefix(prefix, baseVersionPrefix) {
 		return false
 	}
-	// If the call passed a relative path, require exact match with the header.
-	// Absolute paths may have been stripped to repo-relative by tools.cleanPath,
-	// so verify the cleaned path ends with the repo-relative header path.
 	isAbs := strings.HasPrefix(cleaned, "/") || (len(cleaned) >= 2 && cleaned[1] == ':')
 	if !isAbs {
 		return actual == cleaned
@@ -112,10 +106,6 @@ func headerMatchesCall(toolName, rawPath, prefix string) bool {
 	return actual == cleaned || strings.HasSuffix(cleaned, "/"+actual)
 }
 
-// parseReadHeader extracts (prefix, first, last, total) from a renderRead
-// output header. Outline outputs ("[outline]"), deduplication receipts, and
-// hard-truncated payloads ("[output truncated]") are ignored so they never
-// shadow unread lines.
 func parseReadHeader(content string) (prefix string, first, last, total int, ok bool) {
 	if strings.HasSuffix(content, hardTruncatedSuffix) {
 		return "", 0, 0, 0, false
@@ -164,8 +154,6 @@ func parseReadHeader(content string) (prefix string, first, last, total int, ok 
 	return "", 0, 0, 0, false
 }
 
-// splitBatchReadSections extracts the N bodies framed by "=== [i/N] ===\n"
-// headers in a read_files tool result.
 func splitBatchReadSections(content string, count int) ([]string, bool) {
 	if count <= 0 || strings.HasSuffix(content, hardTruncatedSuffix) {
 		return nil, false
@@ -210,7 +198,6 @@ func extractReadWindow(toolName, rawPath string, outline bool, body string) (con
 	}, true
 }
 
-// HeadReadWindow returns the repository-relative window from a full read_file result.
 func HeadReadWindow(raw json.RawMessage, output string) (path string, first, last int, ok bool) {
 	args, valid := parseReadCallArgs(raw)
 	if !valid || args.Outline {
@@ -220,9 +207,6 @@ func HeadReadWindow(raw json.RawMessage, output string) (path string, first, las
 	return path, first, last, ok && headerMatchesCall("read_file", args.Path, path)
 }
 
-// collectContextReads scans existing messages (including inherited history) for
-// successful non-outline read_file, read_base_file, and read_files results
-// without modifying any prior message.
 func collectContextReads(messages []llm.Message) []contextReadWindow {
 	type pendingCall struct {
 		name    string

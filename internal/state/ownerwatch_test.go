@@ -27,7 +27,6 @@ func TestOwnerWatchSnapshotRoundTrip(t *testing.T) {
 	if got == nil || len(got.Private) != 2 || got.Private[0] != "o/a" || !got.UnknownUntil["o/c"].Equal(deadline) {
 		t.Fatalf("round trip = %+v", got)
 	}
-	// A second owner does not clobber the first.
 	if err := s.SaveOwnerWatchSnapshot("p", store.OwnerWatchSnapshot{Private: []string{"p/x"}}); err != nil {
 		t.Fatal(err)
 	}
@@ -35,7 +34,6 @@ func TestOwnerWatchSnapshotRoundTrip(t *testing.T) {
 	if err != nil || again == nil || len(again.Private) != 2 {
 		t.Fatalf("first snapshot clobbered: %+v, %v", again, err)
 	}
-	// Persisted across reopen.
 	reopened, err := Open(s.Dir())
 	if err != nil {
 		t.Fatal(err)

@@ -11,7 +11,6 @@ import (
 func TestEnsurePrivateDirCreatesAndTightensPermissions(t *testing.T) {
 	base := t.TempDir()
 
-	// New directory gets 0700.
 	fresh := filepath.Join(base, "worktrees-fresh")
 	if err := ensurePrivateDir(fresh); err != nil {
 		t.Fatalf("ensurePrivateDir fresh: %v", err)
@@ -24,7 +23,6 @@ func TestEnsurePrivateDirCreatesAndTightensPermissions(t *testing.T) {
 		t.Fatalf("fresh dir perms = %#o, want 0700", got)
 	}
 
-	// Pre-existing 0755 directory is tightened to 0700.
 	loose := filepath.Join(base, "worktrees-loose")
 	if err := os.MkdirAll(loose, 0o755); err != nil {
 		t.Fatal(err)

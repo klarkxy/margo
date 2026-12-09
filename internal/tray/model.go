@@ -354,8 +354,6 @@ type publishConfirmation struct {
 	used       bool
 }
 
-// WindowControls keeps native window operations in the desktop host.
-// Close must take the normal close path so the host can hide to the tray.
 type WindowControls struct {
 	Minimize       func()
 	ToggleMaximize func()
@@ -415,21 +413,19 @@ type Model struct {
 
 	activePage   int
 	cfgSubPage   int
-	themeMode    int // 0=system, 1=light, 2=dark (Dohna Dark default)
+	themeMode    int
 	sidebarWidth float32
 	searchQuery  string
 	filterTab    int
 	wbMode       int
 	queueFilter  int
 
-	enqueuePR      string
-	enqueueModel   string
-	enqueueEffort  string
-	enqueueFull    bool
-	enqueueAdvOpen bool
-	enqueueModeIdx int
-	// enqueueIntensityIdx and rerunIntensityIdx index intensityChoices; 0
-	// follows the configured intensity.
+	enqueuePR           string
+	enqueueModel        string
+	enqueueEffort       string
+	enqueueFull         bool
+	enqueueAdvOpen      bool
+	enqueueModeIdx      int
 	enqueueIntensityIdx int
 	rerunIntensityIdx   int
 	selectedEnqRepo     string
@@ -440,7 +436,6 @@ type Model struct {
 	advRepoRulesOpen    bool
 	doctorOpen          bool
 
-	// UI-thread-only config editor state (never mutated by background goroutines).
 	cfgFormInit       bool
 	cfgDirty          bool
 	cfgEditRev        uint64
@@ -820,15 +815,11 @@ func (m *Model) publishingDraftIDs(prs []engine.PRView, drafts []store.DraftSumm
 	return ids
 }
 
-// fullDraftVersion is the cache-invalidation fingerprint of a summary: any
-// change in these fields means the full draft must be refetched.
 func fullDraftVersion(sum store.DraftSummary) string {
 	return strings.Join([]string{sum.Status, sum.HeadSHA, sum.PublishIntentID, sum.CreatedAt.String(),
 		strconv.FormatBool(sum.Posting), strconv.FormatBool(sum.HasPublishIntent), strconv.FormatInt(sum.PostedReviewID, 10)}, "|")
 }
 
-// cachedFullDraft returns the cached full draft when it matches the summary
-// version, and whether a fetch is in flight or failed.
 func (m *Model) cachedFullDraft(sum store.DraftSummary) (store.Draft, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -844,8 +835,6 @@ func (m *Model) cachedFullDraft(sum store.DraftSummary) (store.Draft, bool, erro
 	return store.Draft{}, false, m.fullDraftErr[sum.ID]
 }
 
-// requestFullDraft triggers an asynchronous fetch of the full draft unless
-// the cached copy already matches the summary version.
 func (m *Model) requestFullDraft(sum store.DraftSummary) {
 	version := fullDraftVersion(sum)
 	m.mu.Lock()
@@ -883,8 +872,6 @@ func (m *Model) requestFullDraft(sum store.DraftSummary) {
 	})
 }
 
-// fullDraftFor returns the full draft for a detail panel, triggering a fetch
-// on a cache miss; loaded is false while the fetch is in flight.
 func (m *Model) fullDraftFor(sum store.DraftSummary) (store.Draft, bool, error) {
 	draft, loaded, err := m.cachedFullDraft(sum)
 	if loaded || err != nil {
@@ -1213,8 +1200,6 @@ func (m *Model) summaryDropList(sum store.DraftSummary) []string {
 	return sum.RetryDrops
 }
 
-// postableCountsSummary approximates kept/total without finding bodies: drop
-// ids only ever target postable findings, so every drop hides one.
 func (m *Model) postableCountsSummary(sum store.DraftSummary) (kept, total int) {
 	total = sum.PostableCount
 	kept = total - len(dropSet(m.summaryDropList(sum)))
@@ -1551,15 +1536,15 @@ func (m *Model) ConfirmPublish(ctx context.Context, confirm *publishConfirmation
 
 type configForm struct {
 	Model              string
-	EffortIdx          int // 0=auto, 1=low, 2=medium, 3=high
-	LangIdx            int // 0=zh, 1=ja, 2=en
-	PlanIdx            int // 0=survey, 1=groups
-	IntensityIdx       int // 0=light, 1=medium, 2=heavy
+	EffortIdx          int
+	LangIdx            int
+	PlanIdx            int
+	IntensityIdx       int
 	Concurrency        string
 	IdleTimeout        string
 	Timeout            string
 	WatchInterval      string
-	WatchWhoIdx        int // 0=mine, 1=requested, 2=all
+	WatchWhoIdx        int
 	WatchAuthors       string
 	WatchOwners        string
 	WatchDebounce      string
@@ -1590,11 +1575,9 @@ type configForm struct {
 }
 
 var (
-	effortValues = []string{"", "low", "medium", "high"}
-	langValues   = []string{"zh", "ja", "en"}
-	planValues   = []string{"survey", "groups"}
-	// intensityValues is the global setting; intensityChoices adds the
-	// per-PR "follow config" option in front.
+	effortValues     = []string{"", "low", "medium", "high"}
+	langValues       = []string{"zh", "ja", "en"}
+	planValues       = []string{"survey", "groups"}
 	intensityValues  = []string{store.IntensityLight, store.IntensityMedium, store.IntensityHeavy}
 	intensityChoices = []string{"", store.IntensityLight, store.IntensityMedium, store.IntensityHeavy}
 	whoValues        = []string{"mine", "requested", "all"}
@@ -2275,20 +2258,20 @@ func (f *configForm) applyScenario(preset string) {
 	switch preset {
 	case "fast":
 		f.Model = store.GrokPresetModel(f.Providers)
-		f.EffortIdx = 1 // low
-		f.PlanIdx = 0   // survey
+		f.EffortIdx = 1
+		f.PlanIdx = 0
 		f.Concurrency = "2"
 		f.Timeout = "10m"
 	case "strict":
 		f.Model = "claude-sonnet-4"
-		f.EffortIdx = 3 // high
-		f.PlanIdx = 0   // survey
+		f.EffortIdx = 3
+		f.PlanIdx = 0
 		f.Concurrency = "3"
 		f.Timeout = "45m"
 	default:
 		f.Model = store.GrokPresetModel(f.Providers)
-		f.EffortIdx = 3 // high
-		f.PlanIdx = 0   // survey
+		f.EffortIdx = 3
+		f.PlanIdx = 0
 		f.Concurrency = "2"
 		f.Timeout = "20m"
 	}
@@ -2452,8 +2435,6 @@ func (m *Model) WindowVisible() bool {
 	return m.windowVisible
 }
 
-// EffectiveFallback returns the effective value for an unset config form field,
-// or the literal last-resort fallback when the effective settings could not be loaded.
 func (m *Model) EffectiveFallback(key, literal string) (value, source string) {
 	m.mu.Lock()
 	setting, ok := m.effectiveSettings[key]
@@ -2465,7 +2446,6 @@ func (m *Model) EffectiveFallback(key, literal string) (value, source string) {
 	return setting.Value, setting.Source
 }
 
-// UnknownConfigKeys exposes the unknown keys reported by the service.
 func (m *Model) UnknownConfigKeys() []store.UnknownKey {
 	m.mu.Lock()
 	defer m.mu.Unlock()

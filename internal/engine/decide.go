@@ -11,8 +11,6 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
-// reloadConfig loads the config into actor state, keeping the last good one
-// on error. It resizes the pool and applies the process priority hook.
 func (e *Engine) reloadConfig() {
 	cfg, err := e.loadConfig()
 	if err != nil {
@@ -57,7 +55,6 @@ func (e *Engine) pruneWatchStarts(now time.Time) {
 	e.watchStarts = kept
 }
 
-// input assembles the policy input of one PR.
 func (e *Engine) input(pr *prState, now time.Time) policy.Input {
 	tracked, hasPosted, reviewedHeads := e.book.Facts(pr.key)
 	var watchStarts []time.Time
@@ -93,8 +90,6 @@ func (e *Engine) input(pr *prState, now time.Time) policy.Input {
 	return in
 }
 
-// decideAndDispatch re-decides the given PRs (nil = all), applies the
-// decisions, dispatches ready work and republishes the snapshot.
 func (e *Engine) decideAndDispatch(keys []state.PRKey) {
 	now := e.clock.Now()
 	e.pruneWatchStarts(now)
@@ -116,7 +111,6 @@ func (e *Engine) decideAndDispatch(keys []state.PRKey) {
 	e.publishSnapshot("")
 }
 
-// applyDecision applies one decision to the PR actor state.
 func (e *Engine) applyDecision(pr *prState, d policy.Decision, now time.Time) {
 	if pr.decision != d {
 		pr.dirty = true
@@ -132,7 +126,6 @@ func (e *Engine) applyDecision(pr *prState, d policy.Decision, now time.Time) {
 			e.logf("clear request %s: %v", pr.key, err)
 		}
 	}
-	// Stop scopes.
 	if pr.running != nil && (pr.running.cause == "" || pr.running.cause == causeSuperseded) {
 		switch d.Stop {
 		case policy.StopAll:
@@ -145,13 +138,11 @@ func (e *Engine) applyDecision(pr *prState, d policy.Decision, now time.Time) {
 			}
 		}
 	}
-	// Supersede: running head differs from the observed head.
 	if pr.running != nil && pr.running.cause == "" && pr.obs != nil &&
 		pr.running.attempt.Head != "" && !strings.EqualFold(pr.running.attempt.Head, pr.obs.HeadSHA) {
 		pr.running.cause = causeSuperseded
 		pr.running.cancel()
 	}
-	// Re-decide timer.
 	if pr.timerStop != nil {
 		pr.timerStop()
 		pr.timerStop = nil
@@ -168,7 +159,6 @@ func (e *Engine) applyDecision(pr *prState, d policy.Decision, now time.Time) {
 			})
 		})
 	}
-	// Checks fetch.
 	if !e.shutdown && d.NeedChecks && pr.obs != nil && !pr.checksInFlight {
 		stale := pr.checks == nil || !strings.EqualFold(pr.checksSha, pr.obs.HeadSHA) ||
 			(e.settings.Interval > 0 && now.Sub(pr.checksAt) >= e.settings.Interval)
@@ -208,7 +198,6 @@ func (e *Engine) applyDecision(pr *prState, d policy.Decision, now time.Time) {
 			}()
 		}
 	}
-	// Ready queue.
 	if d.Action == policy.ActionRun && !pr.ready {
 		pr.ready = true
 		pr.readyAt = now
@@ -218,9 +207,6 @@ func (e *Engine) applyDecision(pr *prState, d policy.Decision, now time.Time) {
 	}
 }
 
-// dispatch starts ready attempts while slots are free: manual first, then
-// retries, then watch; FIFO inside one class by the time the PR became
-// ready.
 func (e *Engine) dispatch(now time.Time) {
 	if e.shutdown || e.recoveryFailed {
 		return

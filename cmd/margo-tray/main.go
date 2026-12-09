@@ -425,10 +425,7 @@ var (
 )
 
 func updateTray(t *mygo.Tray, model *trayapp.Model) {
-	// updateTray runs every few seconds; SetIcon/SetToolTip force explorer to
-	// redraw the tray area, so only push updates when something changed.
-	// OnAppearanceChange flips the dark flag, so the icon refresh there still
-	// goes through.
+	// SetIcon and SetToolTip force Windows Explorer to redraw the tray area.
 	trayUpdateMu.Lock()
 	defer trayUpdateMu.Unlock()
 	state := model.TrayState()

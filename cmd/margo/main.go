@@ -115,8 +115,6 @@ func exitCode(err error) int {
 
 var ensureService = api.EnsureService
 
-// serviceClient returns a client for the local service, starting it when it
-// is not running yet.
 func serviceClient(ctx context.Context) (*api.Client, error) {
 	exe, err := os.Executable()
 	if err != nil {

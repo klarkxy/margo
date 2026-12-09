@@ -10,15 +10,12 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
-// FinishImmediate configures the executor to complete every run at once with
-// a canned successful draft instead of blocking.
 func (x *Executor) FinishImmediate() {
 	x.Mu.Lock()
 	defer x.Mu.Unlock()
 	x.immediate = true
 }
 
-// Harness is a running engine wired to the fakes over a fresh state store.
 type Harness struct {
 	T         testing.TB
 	Engine    *engine.Engine
@@ -37,19 +34,12 @@ type Harness struct {
 	startFn func()
 }
 
-// Options customizes New.
 type Options struct {
-	// Config mutates the default config (debounce 5m, interval 10m, who all).
-	Config func(*store.Config)
-	// Now overrides the clock start.
-	Now time.Time
-	// NoAutoStart leaves the engine unstarted so the test can seed the
-	// attempt log first; call Start explicitly.
+	Config      func(*store.Config)
+	Now         time.Time
 	NoAutoStart bool
 }
 
-// New builds and starts an engine over a fresh state store in t.TempDir();
-// it is stopped via t.Cleanup.
 func New(t testing.TB, opts Options) *Harness {
 	t.Helper()
 	store.IsolateUserDirsForTest(t)
@@ -138,13 +128,11 @@ func New(t testing.TB, opts Options) *Harness {
 	return h
 }
 
-// Start launches the engine after a NoAutoStart construction.
 func (h *Harness) Start() {
 	h.T.Helper()
 	h.startFn()
 }
 
-// Stop halts the engine early; cleanup is idempotent.
 func (h *Harness) Stop() {
 	h.T.Helper()
 	h.cancel()
@@ -155,14 +143,11 @@ func (h *Harness) Stop() {
 	}
 }
 
-// Barrier waits until the actor processed everything posted so far: Attempt
-// is an actor round-trip.
 func (h *Harness) Barrier() {
 	h.T.Helper()
 	h.Engine.Attempt("__barrier__")
 }
 
-// ReleasePoll releases the in-flight poll and waits for its processing.
 func (h *Harness) ReleasePoll() {
 	h.T.Helper()
 	select {
@@ -179,14 +164,12 @@ func (h *Harness) ReleasePoll() {
 	h.Barrier()
 }
 
-// Advance moves the clock and waits for the actor to settle.
 func (h *Harness) Advance(d time.Duration) {
 	h.T.Helper()
 	h.Clock.Advance(d)
 	h.Barrier()
 }
 
-// SeedDraft saves one open draft for the PR.
 func (h *Harness) SeedDraft(owner, repo string, number int, head string) store.Draft {
 	h.T.Helper()
 	draft := store.Draft{Owner: owner, Repo: repo, Number: number, HeadSHA: head, Title: "review"}
@@ -196,8 +179,6 @@ func (h *Harness) SeedDraft(owner, repo string, number int, head string) store.D
 	return draft
 }
 
-// SeedAttempt appends one started event without a finish (interrupted at
-// recovery).
 func (h *Harness) SeedAttempt(id, pr, head, trigger string, at time.Time) {
 	h.T.Helper()
 	if err := h.Store.AppendAttempt(state.AttemptEvent{
@@ -207,7 +188,6 @@ func (h *Harness) SeedAttempt(id, pr, head, trigger string, at time.Time) {
 	}
 }
 
-// AwaitStarted waits for the next started attempt.
 func (h *Harness) AwaitStarted() engine.Attempt {
 	h.T.Helper()
 	select {
@@ -219,7 +199,6 @@ func (h *Harness) AwaitStarted() engine.Attempt {
 	}
 }
 
-// WaitFinish blocks until the attempt's finish event has been processed.
 func (h *Harness) WaitFinish(id string) engine.AttemptView {
 	h.T.Helper()
 	deadline := time.Now().Add(8 * time.Second)
@@ -234,7 +213,6 @@ func (h *Harness) WaitFinish(id string) engine.AttemptView {
 	return engine.AttemptView{}
 }
 
-// FinishAndWait releases one attempt and waits for its finish processing.
 func (h *Harness) FinishAndWait(id string, result engine.ExecResult) engine.AttemptView {
 	h.T.Helper()
 	h.Executor.Finish(id, result)

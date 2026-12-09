@@ -15,9 +15,6 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
-// TestPollFetchesReposAndSkipsOnRateLimit runs a full Poll against a fake
-// GitHub with two explicitly watched repos. The first pull fetch reports a
-// nearly exhausted rate budget, so the second repo is skipped.
 func TestPollFetchesReposAndSkipsOnRateLimit(t *testing.T) {
 	reset := time.Now().Add(time.Hour).Unix()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -77,9 +74,6 @@ func TestPollFetchesReposAndSkipsOnRateLimit(t *testing.T) {
 	}
 }
 
-// TestPollClassifiesVanishedRepos checks that open pulls of a repo owned by a
-// watched owner but absent from authoritative discovery are classified
-// vanished.
 func TestPollClassifiesVanishedRepos(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {

@@ -8,11 +8,8 @@ import (
 	"github.com/klarkxy/margo/internal/gh"
 )
 
-// BlockedAccessInterval is the re-probe interval for blocked repos.
 const BlockedAccessInterval = blockedAccessInterval
 
-// DebugState is a deep copy of the observer's internal state, for tests and
-// diagnostics.
 type DebugState struct {
 	User                   string
 	RepoAccess             map[string]gh.RepoAccess
@@ -24,7 +21,6 @@ type DebugState struct {
 	PendingReconcile       map[string]bool
 }
 
-// DebugState returns a deep copy of the observer's internal state.
 func (w *Watcher) DebugState() DebugState {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -48,8 +44,6 @@ func (w *Watcher) debugStateLocked() DebugState {
 	}
 }
 
-// UpdateDebugState copies the state out, applies fn, and writes the result
-// back under the lock.
 func (w *Watcher) UpdateDebugState(fn func(*DebugState)) {
 	w.mu.Lock()
 	defer w.mu.Unlock()

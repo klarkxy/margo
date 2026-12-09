@@ -285,8 +285,6 @@ func PlanTask(input *source.ReviewInput, language string) string {
 	})
 }
 
-// changeScale describes the size of the change under review, so the planner can
-// size the number of directions against it.
 func changeScale(input *source.ReviewInput) string {
 	files, added, deleted := 0, 0, 0
 	if input != nil && input.Diff != nil {
@@ -306,8 +304,6 @@ func plural(n int, word string) string {
 	return word + "s"
 }
 
-// DirectionTask gives one reviewer its own direction in full and only the
-// titles of the other directions.
 func DirectionTask(directions []Direction, index int, language string) string {
 	d := directions[index-1]
 	task := render(template("task-direction.md"), map[string]string{

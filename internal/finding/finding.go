@@ -378,9 +378,6 @@ type Recheck struct {
 	EndLine   int      `json:"end_line"`
 }
 
-// BaseID strips the trailing "-N" instance suffix added when several findings
-// in one review share the same fingerprint. Fingerprints themselves are hex
-// and never contain a dash, so the suffix is unambiguous.
 func BaseID(id string) string {
 	i := strings.LastIndexByte(id, '-')
 	if i < 0 || i == len(id)-1 {

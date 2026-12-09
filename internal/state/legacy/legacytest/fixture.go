@@ -1,4 +1,3 @@
-// Package legacytest builds frozen legacy SQLite fixtures for tests.
 package legacytest
 
 import (
@@ -24,7 +23,6 @@ func writableDSN(path string) string {
 	return u.String()
 }
 
-// CreateFixtureDB creates an empty schema-13 legacy database at path.
 func CreateFixtureDB(t testing.TB, path string) {
 	t.Helper()
 	_, file, _, ok := runtime.Caller(0)

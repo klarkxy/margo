@@ -43,7 +43,6 @@ const accessQuery = `query($owner:String!,$name:String!){
 	repository(owner:$owner,name:$name){nameWithOwner isPrivate isFork isArchived isDisabled viewerPermission pullRequests(first:1){totalCount}}
 }`
 
-// AccessCheck is a single scan. Account-wide results are shared across its repo probes.
 type AccessCheck struct {
 	client          *Client
 	token           string

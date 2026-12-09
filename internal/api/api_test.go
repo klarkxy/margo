@@ -226,8 +226,6 @@ func TestStatusV2Fields(t *testing.T) {
 		health: watch.Health{LastSuccessfulPollAt: &when},
 	}
 	f := newAPIFixtureOpts(t, enginetest.Options{NoAutoStart: true}, info)
-	// Seed one succeeded and one failed watch attempt. The status quota count
-	// uses real time, so seed relative to it.
 	started := time.Now().Add(-30 * time.Minute)
 	for _, seed := range []struct{ id, outcome, trigger string }{
 		{"0000000000001aaa", state.OutcomeSucceeded, "watch"},
@@ -352,7 +350,6 @@ func TestReviewsRequestValidationAndCancel(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	// Bad ref -> 400.
 	if _, _, err := client.RequestReview(ctx, "not-a-ref", state.ReviewParams{}, ""); err == nil {
 		t.Fatal("bad ref accepted")
 	} else {
@@ -361,7 +358,6 @@ func TestReviewsRequestValidationAndCancel(t *testing.T) {
 			t.Fatalf("bad ref error: %v", err)
 		}
 	}
-	// Bad params -> 400 (unknown effort).
 	if _, _, err := client.RequestReview(ctx, "o/r#1", state.ReviewParams{Intensity: "bogus"}, ""); err == nil {
 		t.Fatal("bad effort accepted")
 	}
@@ -431,7 +427,6 @@ func TestAttemptsPagingAndETag(t *testing.T) {
 			t.Errorf("attempts json contains Go key %s: %s", unwanted, body)
 		}
 	}
-	// Newest first: the highest-numbered seeds come first.
 	if page[0].ID != "0000000000005aaa" || page[1].ID != "0000000000004aaa" {
 		t.Fatalf("page1 order: %+v", page)
 	}
@@ -449,7 +444,6 @@ func TestAttemptsPagingAndETag(t *testing.T) {
 	if _, err := client.Attempt(ctx, "0000000000000zzz"); !errors.As(err, &apiErr) || apiErr.Status != 404 {
 		t.Fatalf("missing attempt: %v", err)
 	}
-	// ETag: repeated reads exercise the 304 cache path transparently.
 	before1, err := client.Attempts(ctx, 2, "")
 	if err != nil {
 		t.Fatal(err)
@@ -632,8 +626,6 @@ func TestConfigSaveTriggersConfigChanged(t *testing.T) {
 	if out.Config.Model != "changed-model" {
 		t.Fatalf("saved: %+v", out.Config)
 	}
-	// ConfigChanged is a fire-and-forget engine event; the fixture can only
-	// verify the endpoint succeeded without error here.
 }
 
 func TestMetricsMappingAndCache(t *testing.T) {
@@ -699,7 +691,6 @@ func TestMetricsMappingAndCache(t *testing.T) {
 	if m.Perf.Jobs != 1 || m.Perf.Subprocs != 2 || m.Perf.SysCPUPeak != 40 {
 		t.Errorf("perf totals: %+v", m.Perf)
 	}
-	// Cache: a second call must hit the ETag path (identical payload).
 	m2, err := client.Metrics(ctx)
 	if err != nil || m2.TotalJobs != m.TotalJobs {
 		t.Fatalf("cached metrics: %v", err)

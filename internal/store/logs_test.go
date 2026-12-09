@@ -83,7 +83,6 @@ func TestCleanupLogsExpiresOldDirsAndBoundsDebugArtifactsPreservingUsage(t *test
 	if _, err := os.Stat(expiredDir); !os.IsNotExist(err) {
 		t.Fatalf("expected expired dir to be removed, stat err = %v", err)
 	}
-	// Oldest debug run exceeds MaxDebugRuns=2: raw debug files removed, usage.json preserved.
 	if _, err := os.Stat(filepath.Join(oldDebugDir, "usage.json")); err != nil {
 		t.Fatalf("expected usage.json preserved in old debug dir: %v", err)
 	}
@@ -97,7 +96,6 @@ func TestCleanupLogsExpiresOldDirsAndBoundsDebugArtifactsPreservingUsage(t *test
 	} else if want := now.Add(-3 * time.Hour); !info.ModTime().Equal(want) {
 		t.Fatalf("old debug dir mtime = %v, want restored %v", info.ModTime(), want)
 	}
-	// Two newest debug runs retain their debug files.
 	for _, keptDir := range []string{midDebugDir, newDebugDir} {
 		if _, err := os.Stat(filepath.Join(keptDir, "reviewer-g1.jsonl")); err != nil {
 			t.Fatalf("expected reviewer-g1.jsonl retained in %s: %v", keptDir, err)

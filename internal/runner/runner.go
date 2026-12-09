@@ -28,8 +28,6 @@ type Tracker interface {
 	Head(sha string)
 }
 
-// Ledger is the draft and finding persistence runner depends on. state.Book
-// is the file-backed implementation.
 type Ledger interface {
 	PRFindings(repo string, number int) ([]store.PRFinding, error)
 	LatestPostedDraft(owner, repo string, number int) (store.Draft, bool, error)
@@ -58,21 +56,18 @@ type Deps struct {
 
 	CanWriteReview              func(owner, repo string) error
 	RetryForbiddenPublishWrites bool
-	// WriteReviewAvailable reports confirmed write access; when set, a locked pull
-	// request is only posted when access is confirmed. Nil leaves the decision to GitHub.
-	WriteReviewAvailable func(owner, repo string) bool
+	WriteReviewAvailable        func(owner, repo string) bool
 }
 
 type PRRequest struct {
-	Owner   string
-	Repo    string
-	Number  int
-	Model   string
-	Effort  string
-	Plan    string
-	Timeout string
-	Full    bool
-	// Intensity overrides the configured review intensity for this request.
+	Owner     string
+	Repo      string
+	Number    int
+	Model     string
+	Effort    string
+	Plan      string
+	Timeout   string
+	Full      bool
 	Intensity string
 }
 
@@ -171,8 +166,6 @@ func ReviewPR(ctx context.Context, d Deps, req PRRequest) (PRResult, error) {
 	return out, err
 }
 
-// PreparePRReview builds a draft without saving it so job owners can commit it
-// in the same transaction as job completion.
 func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, error) {
 	out := PRResult{}
 	if err := ValidatePRRequest(d.Config, req); err != nil {
@@ -257,8 +250,6 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 	}
 	plan := ResolvePlan(d.Config.Plan, req.Plan)
 	prRef := &source.PRRef{Owner: req.Owner, Repo: req.Repo, Number: req.Number, Title: pr.Title, Body: pr.Body, Author: pr.Author}
-	// Overlap GitHub metadata fetches (pull comments and linked issues) with
-	// local git fetch/worktree preparation.
 	metaCtx, cancelMeta := context.WithCancel(ctx)
 	defer cancelMeta()
 	var stderrMu sync.Mutex
@@ -1185,9 +1176,6 @@ func retryPublishWrite(write func() error) error {
 	return err
 }
 
-// skippedUnreviewedFiles reports whether d left files unreviewed (over the
-// reviewer group cap, timed out, or lost to an agent failure); an incremental
-// review would never cover them, so the next review must be full.
 func skippedUnreviewedFiles(d store.Draft) bool {
 	for _, item := range d.Excluded {
 		switch item.Reason {
@@ -1198,8 +1186,6 @@ func skippedUnreviewedFiles(d store.Draft) bool {
 	return false
 }
 
-// skippedUnreviewedReasons lists the distinct exclusion reasons that force a
-// full review, in stable order.
 func skippedUnreviewedReasons(d store.Draft) []diff.ExclusionReason {
 	order := []diff.ExclusionReason{diff.ExclusionGroupLimit, diff.ExclusionTimedOut, diff.ExclusionAgentFailed}
 	seen := map[diff.ExclusionReason]bool{}

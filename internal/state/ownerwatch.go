@@ -6,8 +6,6 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
-// LoadOwnerWatchSnapshot returns the visibility snapshot of one lowercase
-// owner, or nil when none was saved. It satisfies watch.OwnerSnapshots.
 func (s *Store) LoadOwnerWatchSnapshot(owner string) (*store.OwnerWatchSnapshot, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -22,8 +20,6 @@ func (s *Store) LoadOwnerWatchSnapshot(owner string) (*store.OwnerWatchSnapshot,
 	return &snapshot, nil
 }
 
-// SaveOwnerWatchSnapshot persists the visibility snapshot of one owner under
-// its lowercase key.
 func (s *Store) SaveOwnerWatchSnapshot(owner string, snapshot store.OwnerWatchSnapshot) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

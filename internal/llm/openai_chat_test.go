@@ -161,7 +161,6 @@ func TestStickySessionIDHeaderWithoutChatPromptCacheKey(t *testing.T) {
 }
 
 func TestUsageReasoningShare(t *testing.T) {
-	// Output already includes Reasoning across OpenAI Chat/Responses and Anthropic.
 	u := Usage{UncachedInput: 50, CacheRead: 30, Output: 120, Reasoning: 100}
 	if got := u.ReasoningShare(); got != 0.5 {
 		t.Fatalf("ReasoningShare = %v, want 0.5", got)

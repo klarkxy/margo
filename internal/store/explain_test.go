@@ -58,7 +58,6 @@ func TestExplainConfigMatchesResolvers(t *testing.T) {
 		t.Errorf("max_jobs %#v", got["watch.max_jobs"])
 	}
 
-	// Flags win over repo/person.
 	got = explainMap(t, cfg, ExplainScope{Repo: &cfg.Repos[0], RepoIndex: 0, Person: &cfg.People[0], PersonIndex: 0, Flags: RunFlags{Model: "gpt-flag", Effort: "flaglow", Timeout: "1h"}})
 	if got["model"].Value != "gpt-flag" || got["model"].Source != "flag" {
 		t.Errorf("flag model %#v", got["model"])
@@ -69,7 +68,6 @@ func TestExplainConfigMatchesResolvers(t *testing.T) {
 	if got["timeout"].Value != time.Hour.String() || got["timeout"].Explicit != "1h" {
 		t.Errorf("flag timeout %#v", got["timeout"])
 	}
-	// models["gpt-flag"] does not exist, so effort falls back past model layer only when repo/person unset.
 }
 
 func TestExplainConfigDefaults(t *testing.T) {
@@ -121,7 +119,6 @@ func TestExplainConfigMaxJobsInheritance(t *testing.T) {
 func TestExplainConfigModelLayers(t *testing.T) {
 	cfg := Config{Model: "m", Effort: "low"}
 	cfg.Models = map[string]ModelSettings{"m": {Effort: "high"}}
-	// No repo/person: model-settings effort beats config effort.
 	got := explainMap(t, cfg, ExplainScope{RepoIndex: -1, PersonIndex: -1})
 	if got["effort"].Value != "high" || got["effort"].Source != `models["m"]` {
 		t.Errorf("model effort %#v", got["effort"])

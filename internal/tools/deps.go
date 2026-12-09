@@ -311,7 +311,6 @@ func (env Env) grepDependencyFiles(ctx context.Context, o grepOptions, notes []s
 	}
 }
 
-// nearMatch reports whether a match sits within context lines of a line.
 func nearMatch(matched []bool, i, context int) bool {
 	for d := 1; d <= context; d++ {
 		if i-d >= 0 && matched[i-d] {

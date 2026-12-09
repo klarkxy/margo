@@ -32,15 +32,12 @@ func TestBucketPerfTimelinePeaks(t *testing.T) {
 	if b5.workers != 2 || b5.workerLimit != 2 || b5.jobs != 2 {
 		t.Fatalf("bucket 5 gauges = %+v (want newest sample in bucket)", b5)
 	}
-	// Unsupported system CPU keeps the bucket at -1.
 	if buckets[7].sysPeak != -1 {
 		t.Fatalf("bucket 7 sysPeak = %v, want -1", buckets[7].sysPeak)
 	}
-	// Empty buckets stay at the -1 sentinel with zero margo peak.
 	if buckets[10].sysPeak != -1 || buckets[10].margoPeak != 0 || buckets[10].samples != 0 {
 		t.Fatalf("empty bucket = %+v", buckets[10])
 	}
-	// Out-of-range samples are dropped.
 	old := []perf.Sample{{At: end.Add(-2 * time.Hour), SystemCPU: 99, MargoCPU: 99}}
 	buckets = bucketPerfTimeline(old, end, 60, time.Minute)
 	for i, b := range buckets {
@@ -54,7 +51,6 @@ func TestPerfFetchedOnlyOnTelemetryPageWhenVisible(t *testing.T) {
 	f := &fakeClient{status: api.Status{Language: "en"}}
 	m := NewModel(f)
 
-	// Hidden window: no perf fetch even on the telemetry page.
 	m.SetActivePage(PageTelemetry)
 	if _, err := m.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
@@ -63,7 +59,6 @@ func TestPerfFetchedOnlyOnTelemetryPageWhenVisible(t *testing.T) {
 		t.Fatalf("perf fetched while window hidden: %d", f.perfCalls)
 	}
 
-	// Visible but not on the telemetry page.
 	m.SetWindowVisible(true)
 	m.SetActivePage(PageWorkbench)
 	if _, err := m.Refresh(context.Background()); err != nil {
@@ -73,7 +68,6 @@ func TestPerfFetchedOnlyOnTelemetryPageWhenVisible(t *testing.T) {
 		t.Fatalf("perf fetched off telemetry page: %d", f.perfCalls)
 	}
 
-	// Visible on the telemetry page: fetched and stored.
 	m.SetActivePage(PageTelemetry)
 	f.perfSnap = perf.Snapshot{Priority: "low", Cores: 16}
 	if _, err := m.Refresh(context.Background()); err != nil {

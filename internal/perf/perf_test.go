@@ -66,7 +66,7 @@ func TestStartDoneAccounting(t *testing.T) {
 		t.Fatalf("wait: %v", err)
 	}
 	done()
-	done() // idempotent
+	done()
 	if active := global.active.Load(); active != 0 {
 		t.Fatalf("global active after done = %d", active)
 	}
@@ -116,7 +116,7 @@ func TestSamplerPercentages(t *testing.T) {
 	s.readers.systemCPU = func() sysCPU { return sysCPU{busy: 100, total: 400, ok: true} }
 	s.readers.processCPU = func() time.Duration { return time.Second }
 	s.readers.memoryBytes = func() uint64 { return 128 * 1024 * 1024 }
-	s.tick() // baseline tick: no deltas yet
+	s.tick()
 	if s.live.SystemCPU != -1 || s.live.MargoCPU != 0 {
 		t.Fatalf("baseline sample = %+v", s.live)
 	}
@@ -125,7 +125,6 @@ func TestSamplerPercentages(t *testing.T) {
 	busy, total, proc := 100.0, 400.0, time.Second
 	s.readers.systemCPU = func() sysCPU { return sysCPU{busy: busy, total: total, ok: true} }
 	s.readers.processCPU = func() time.Duration { return proc }
-	// Second tick: system busy 200/400 = 50%, service CPU 2s over 5s on 4 cores = 10%.
 	busy, total = 300, 800
 	proc = 3 * time.Second
 	s.tick()
@@ -184,12 +183,11 @@ func TestSamplerTrackAttribution(t *testing.T) {
 	if summary.Samples != 2 {
 		t.Fatalf("samples = %d, want 2", summary.Samples)
 	}
-	// Only the second tick had a computable system CPU (50%).
 	if summary.SystemCPUSum != 50 || summary.SystemCPUPeak != 50 {
 		t.Fatalf("system sum/peak = %v/%v, want 50/50", summary.SystemCPUSum, summary.SystemCPUPeak)
 	}
 	untrack()
-	untrack() // idempotent
+	untrack()
 	clock.now = clock.now.Add(5 * time.Second)
 	s.tick()
 	if got := j.Summary().Samples; got != 2 {

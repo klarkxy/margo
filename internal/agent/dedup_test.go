@@ -95,7 +95,6 @@ func TestExecuteCallsDeduplicatesIntraTurnAndReadFilesBidirectionally(t *testing
 	barBaseSub := makeBodyRead("base version of pkg/bar.go", 5, 25, 40)
 	bazFull := makeBodyRead("pkg/baz.go", 1, 30, 30)
 
-	// 1. Same-turn parallel read_file calls: call 0 (1..50) keeps full body, call 1 (15..35) deduplicates.
 	cfgSameTurn := RunConfig{
 		ToolOutputCap: 20000,
 		Tools: []Tool{
@@ -118,8 +117,6 @@ func TestExecuteCallsDeduplicatesIntraTurnAndReadFilesBidirectionally(t *testing
 		t.Fatalf("second overlapping call in same turn should deduplicate, got: %q", sameTurn[1].ToolResult.Content)
 	}
 
-	// 2. History has read_files([foo.go (head), bar.go (base)]).
-	// Subsequent turn calls read_file(foo.go sub), read_base_file(bar.go sub), and read_files([foo.go sub, baz.go]).
 	batchHistoryOut := "=== [1/2] ===\n" + fooFull + "=== [2/2] ===\n" + barBaseFull
 	history := []llm.Message{
 		{Role: "assistant", Parts: []llm.Part{{Kind: llm.PartToolUse, ToolUse: &llm.ToolUse{
@@ -213,7 +210,6 @@ func TestDedupRejectsNewlinePoisonedPathMismatchedTotalAndHardTruncatedBody(t *t
 		t.Fatalf("newline-poisoned path must not shadow victim.go, got: %q", res[0].ToolResult.Content)
 	}
 
-	// Mismatched total line count must also not deduplicate.
 	priorBody := makeBodyRead("pkg/foo.go", 1, 50, 100)
 	diffTotalBody := makeBodyRead("pkg/foo.go", 10, 30, 120)
 	history2 := []llm.Message{
@@ -231,7 +227,6 @@ func TestDedupRejectsNewlinePoisonedPathMismatchedTotalAndHardTruncatedBody(t *t
 		t.Fatalf("mismatched total lines should not deduplicate, got: %q", res2[0].ToolResult.Content)
 	}
 
-	// Hard-truncated output must never shadow subsequent reads.
 	truncatedPrior := priorBody[:600] + "\n[output truncated]\n"
 	subBody := makeBodyRead("pkg/foo.go", 10, 30, 100)
 	history3 := []llm.Message{
@@ -251,11 +246,7 @@ func TestDedupRejectsNewlinePoisonedPathMismatchedTotalAndHardTruncatedBody(t *t
 }
 
 func TestDedupIgnoresTruncatedSectionAndNumberedMarkerLineInReadFiles(t *testing.T) {
-	// A section truncated by fitBudget ends with "\n[output truncated]\n" while
-	// later sections stay intact. It must not shadow subsequent reads.
 	truncSec := makeBodyRead("pkg/a.go", 1, 50, 50)[:500] + "\n[output truncated]\n"
-	// A numbered source line whose content is literally "=== [2/2] ===" starts
-	// with line numbers + two spaces and must not break section splitting.
 	var bWithMarker strings.Builder
 	bWithMarker.WriteString("pkg/b.go (lines 1-20 of 20)\n")
 	for i := 1; i <= 20; i++ {

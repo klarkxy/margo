@@ -23,8 +23,6 @@ func IsLoopbackHost(host string) bool {
 	return addr.Unmap().IsLoopback()
 }
 
-// Validate enforces HTTPS for non-loopback provider endpoints and rejects
-// unsupported schemes, missing hosts, or embedded credentials.
 func Validate(rawURL string) (*url.URL, error) {
 	trimmed := strings.TrimSpace(rawURL)
 	if trimmed == "" {

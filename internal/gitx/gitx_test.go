@@ -87,7 +87,6 @@ func TestLocalGitCommandsSkipTokenResolutionAndNetworkCommandsCacheToken(t *test
 		InvalidateCloneTokenCache()
 	})
 
-	// Local read-only commands must make 0 calls to resolveCloneToken.
 	for _, args := range [][]string{
 		{"show", "HEAD:main.go"},
 		{"merge-base", "a", "b"},
@@ -115,7 +114,6 @@ func TestLocalGitCommandsSkipTokenResolutionAndNetworkCommandsCacheToken(t *test
 		t.Fatalf("expected 0 token resolutions for local commands, got %d", got)
 	}
 
-	// Consecutive network commands reuse cached token.
 	for i := 0; i < 3; i++ {
 		cmd, err := Command(context.Background(), dir, "fetch", "--no-tags", "origin")
 		if err != nil {
@@ -135,7 +133,6 @@ func TestLocalGitCommandsSkipTokenResolutionAndNetworkCommandsCacheToken(t *test
 		t.Fatalf("expected 1 cached token resolution across 3 fetches, got %d", got)
 	}
 
-	// Explicit invalidation forces a fresh resolution on the next network command.
 	InvalidateCloneTokenCache()
 	if _, err := Command(context.Background(), dir, "ls-remote", "origin"); err != nil {
 		t.Fatalf("Command(ls-remote): %v", err)

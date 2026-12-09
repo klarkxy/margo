@@ -50,7 +50,6 @@ func TestBookDraftIDGenerationAndCollisions(t *testing.T) {
 	if second.ID != "r-7-aaaaaaa-2" {
 		t.Fatalf("id %q", second.ID)
 	}
-	// a draft in another PR does not collide but shares the counter namespace
 	other := bookTestDraft()
 	other.Number = 8
 	if err := book.SaveDraft(&other); err != nil {
@@ -59,7 +58,6 @@ func TestBookDraftIDGenerationAndCollisions(t *testing.T) {
 	if other.ID != "r-8-aaaaaaa-1" {
 		t.Fatalf("id %q", other.ID)
 	}
-	// discard the first, then a new draft still takes the next free k
 	if err := book.DiscardDraft(d.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -97,7 +95,6 @@ func TestBookNewOpenDraftMarksOthersStale(t *testing.T) {
 	if loaded.Status != store.DraftOpen {
 		t.Fatalf("status %q", loaded.Status)
 	}
-	// a discarded draft is not revived; a draft with a publish intent is not staled
 	third := bookTestDraft()
 	third.HeadSHA = strings.Repeat("c", 40)
 	if err := book.SaveDraft(&third); err != nil {
@@ -146,7 +143,6 @@ func TestBookClaimLeaseExpiry(t *testing.T) {
 	if _, _, err := book.ClaimDraft(d.ID); !errors.Is(err, store.ErrDraftBusy) {
 		t.Fatalf("second claim: %v", err)
 	}
-	// renew keeps the lease alive
 	*clock = now.Add(4 * time.Minute)
 	if err := book.RenewClaim(d.ID, token); err != nil {
 		t.Fatal(err)
@@ -154,7 +150,6 @@ func TestBookClaimLeaseExpiry(t *testing.T) {
 	if _, _, err := book.ClaimDraft(d.ID); !errors.Is(err, store.ErrDraftBusy) {
 		t.Fatalf("claim after renew: %v", err)
 	}
-	// after the lease expires a new claim succeeds
 	*clock = now.Add(4*time.Minute + bookPostingLease + time.Millisecond)
 	_, token2, err := book.ClaimDraft(d.ID)
 	if err != nil {
@@ -163,11 +158,9 @@ func TestBookClaimLeaseExpiry(t *testing.T) {
 	if token2 == token {
 		t.Fatal("token not rotated")
 	}
-	// the old token no longer renews
 	if err := book.RenewClaim(d.ID, token); err == nil || !strings.Contains(err.Error(), "draft claim is not held") {
 		t.Fatalf("old token renew: %v", err)
 	}
-	// posting flag follows the lease
 	loaded, err := book.LoadDraft(d.ID)
 	if err != nil || !loaded.Posting {
 		t.Fatalf("posting %v err %v", loaded.Posting, err)
@@ -208,7 +201,6 @@ func TestBookDiscardDraftErrorOrder(t *testing.T) {
 	if err := book.DiscardDraft(d.ID); !errors.Is(err, store.ErrDraftNotOpen) {
 		t.Fatalf("discarded again: %v", err)
 	}
-	// posted drafts report posted
 	posted := bookTestDraft()
 	posted.Number = 9
 	if err := book.SaveDraft(&posted); err != nil {
@@ -220,7 +212,6 @@ func TestBookDiscardDraftErrorOrder(t *testing.T) {
 	if err := book.DiscardDraft(posted.ID); !errors.Is(err, store.ErrDraftPosted) {
 		t.Fatalf("posted: %v", err)
 	}
-	// a publish intent reports pending
 	pending := bookTestDraft()
 	pending.Number = 10
 	if err := book.SaveDraft(&pending); err != nil {
@@ -257,8 +248,6 @@ func TestBookBeginPublishPendingOtherDraft(t *testing.T) {
 	if err := book.ReleaseDraft(first.ID, token); err != nil {
 		t.Fatal(err)
 	}
-	// a second draft for the same head cannot begin while the first is pending;
-	// same head but case differs must still match
 	second := bookTestDraft()
 	second.ID = ""
 	second.HeadSHA = strings.ToUpper(strings.Repeat("a", 40))
@@ -275,7 +264,6 @@ func TestBookBeginPublishPendingOtherDraft(t *testing.T) {
 	if !errors.As(err, &pending) || pending.DraftID != first.ID {
 		t.Fatalf("pending err %v", err)
 	}
-	// the same draft cannot begin twice either
 	_, token, err = book.ClaimDraft(first.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -300,7 +288,6 @@ func TestBookCancelPublishRetryDrops(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// without a rejection flag cancel leaves retry drops alone
 	if err := book.CancelPublish(d.ID, token, intent.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -311,7 +298,6 @@ func TestBookCancelPublishRetryDrops(t *testing.T) {
 	if loaded.PublishIntent != nil || len(loaded.RetryDrops) != 0 {
 		t.Fatalf("cancel without rejection: intent %#v drops %#v", loaded.PublishIntent, loaded.RetryDrops)
 	}
-	// with a rejection the drops are copied
 	intent, err = book.BeginPublish(d.ID, token, store.PublishIntent{Dropped: []string{"f1"}})
 	if err != nil {
 		t.Fatal(err)
@@ -329,8 +315,6 @@ func TestBookCancelPublishRetryDrops(t *testing.T) {
 	if len(loaded.RetryDrops) != 1 || loaded.RetryDrops[0] != "f1" {
 		t.Fatalf("retry drops %#v", loaded.RetryDrops)
 	}
-	// a wrong publish id is rejected with the unconfirmed message; the claim
-	// is still held from before
 	intent, err = book.BeginPublish(d.ID, token, store.PublishIntent{})
 	if err != nil {
 		t.Fatal(err)
@@ -367,12 +351,9 @@ func TestBookFinishPublishUpsertTupleSemantics(t *testing.T) {
 	if loaded.Status != store.DraftPosted || loaded.PublishIntent == nil || loaded.Posted == nil || loaded.Posted.ReviewID != 100 {
 		t.Fatalf("posted %#v", loaded)
 	}
-	// a different review for the same draft is rejected
 	if err := book.FinishPublish(d.ID, token, store.PostRecord{ReviewID: 50, PostedAt: postedAt, PublishID: intent.ID}, nil, false); err == nil || !strings.Contains(err.Error(), "cannot repair findings for review 50") {
 		t.Fatalf("repair mismatch: %v", err)
 	}
-	// an older review publishing afterwards must not overwrite the newer row:
-	// second draft, lower review id, earlier posted_at
 	second := bookTestDraft()
 	second.HeadSHA = strings.Repeat("b", 40)
 	second.CreatedAt = d.CreatedAt.Add(time.Minute)
@@ -415,12 +396,10 @@ func TestBookFinishPublishRepairCommentFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// first publish without the ghost finding, keeping the intent for a repair pass
 	record := store.PostRecord{ReviewID: 100, PostedAt: time.Now(), PublishID: intent.ID}
 	if err := book.FinishPublish(d.ID, token, record, nil, true); err != nil {
 		t.Fatal(err)
 	}
-	// the repair pass reports a comment for a finding the ledger never saw
 	entry := store.PRFinding{Repo: "o/r", Number: 7, Finding: finding.Finding{ID: "ghost"}, Status: store.PRFindingOpen, CommentID: 42, PostedDraftID: "other"}
 	err = book.FinishPublish(d.ID, token, record, []store.PRFinding{entry}, false)
 	if err == nil || !strings.Contains(err.Error(), "cannot save comment 42 for finding ghost") {
@@ -544,7 +523,6 @@ func TestBookPersistenceAcrossReopen(t *testing.T) {
 	if err := book.FinishPublish(d.ID, token, record, []store.PRFinding{entry}, false); err != nil {
 		t.Fatal(err)
 	}
-	// reopen: drafts and findings survive, claims do not
 	st2, err := Open(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -596,7 +574,6 @@ func TestBookListDraftSummariesOrderAndCursor(t *testing.T) {
 	if len(out) != 3 || out[0].ID != ids[2] || out[2].ID != ids[0] {
 		t.Fatalf("order %#v", out)
 	}
-	// cursor: created_at equal falls back to id asc ordering
 	page, err := book.ListDraftSummaries(1, 0, "")
 	if err != nil {
 		t.Fatal(err)
@@ -611,7 +588,6 @@ func TestBookListDraftSummariesOrderAndCursor(t *testing.T) {
 	if len(rest) != 2 || rest[0].ID != ids[1] || rest[1].ID != ids[0] {
 		t.Fatalf("rest %#v", rest)
 	}
-	// posting flag
 	_, _, err = book.ClaimDraft(ids[0])
 	if err != nil {
 		t.Fatal(err)
@@ -639,7 +615,6 @@ func TestBookSaveDraftExistingKeepsStatusAndPosted(t *testing.T) {
 	if err := book.MarkDraftPosted(d.ID, store.PostRecord{ReviewID: 3, PostedAt: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
-	// re-saving with open status keeps the posted status and receipt
 	update := bookTestDraft()
 	update.ID = d.ID
 	update.CreatedAt = d.CreatedAt
@@ -654,7 +629,6 @@ func TestBookSaveDraftExistingKeepsStatusAndPosted(t *testing.T) {
 	if loaded.Status != store.DraftPosted || loaded.Posted == nil || loaded.Posted.ReviewID != 3 {
 		t.Fatalf("loaded %#v", loaded)
 	}
-	// a draft id from another PR cannot move
 	other := bookTestDraft()
 	other.Number = 8
 	if err := book.SaveDraft(&other); err != nil {
@@ -688,7 +662,6 @@ func TestBookDraftsVersionBumps(t *testing.T) {
 }
 
 func TestBookListDraftSummariesMillisecondOrdering(t *testing.T) {
-	// three drafts inside one millisecond; ns order is opposite to id order
 	ms := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	setup := func(save func(*store.Draft) error) []string {
 		var ids []string
@@ -760,7 +733,6 @@ func TestBookFinishPublishRejectsForeignEntries(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "finding entry o/other#7 does not belong to draft "+d.ID) {
 		t.Fatalf("foreign err %v", err)
 	}
-	// nothing mutated: the draft is still open with its intent
 	loaded, err := book.LoadDraft(d.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -768,7 +740,6 @@ func TestBookFinishPublishRejectsForeignEntries(t *testing.T) {
 	if loaded.Posted != nil || loaded.Status != store.DraftOpen || loaded.PublishIntent == nil {
 		t.Fatalf("mutated after rejection: %#v", loaded)
 	}
-	// case differences in the entry repo still match the draft PR
 	same := store.PRFinding{Repo: "O/R", Number: 7, Finding: finding.Finding{ID: "f1"}, Status: store.PRFindingOpen}
 	if err := book.FinishPublish(d.ID, token, record, []store.PRFinding{same}, false); err != nil {
 		t.Fatalf("case-insensitive same-PR entry rejected: %v", err)

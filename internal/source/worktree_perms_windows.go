@@ -10,8 +10,6 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// ensurePrivateDir creates dir, applies a protected DACL granting full control
-// only to the current user SID, and verifies the resulting security descriptor.
 func ensurePrivateDir(dir string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err

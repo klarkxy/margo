@@ -13,36 +13,28 @@ import (
 
 const maxPollConcurrency = 8
 
-// MaxPollConcurrency bounds concurrent repo fetches and access probes.
 const MaxPollConcurrency = maxPollConcurrency
 
-// OwnerSnapshots persists per-owner visibility snapshots.
 type OwnerSnapshots interface {
 	LoadOwnerWatchSnapshot(owner string) (*store.OwnerWatchSnapshot, error)
 	SaveOwnerWatchSnapshot(owner string, snapshot store.OwnerWatchSnapshot) error
 }
 
-// PullsCache keeps the GitHub ETag/page cache text per lowercase repo.
 type PullsCache interface {
 	GetPullsCache(repo string) (string, error)
 	SavePullsCache(repo, cache string) error
 }
 
 type Options struct {
-	GitHub *gh.Client
-	Owners OwnerSnapshots
-	Pulls  PullsCache
-	Now    func() time.Time
-	Logf   func(format string, args ...any)
-	// Wake is called when access recovery makes new work possible.
-	Wake func()
-	// OpenRepos lazily lists open-pull repos grouped by lowercase owner (used
-	// during owner discovery). Nil means none.
+	GitHub    *gh.Client
+	Owners    OwnerSnapshots
+	Pulls     PullsCache
+	Now       func() time.Time
+	Logf      func(format string, args ...any)
+	Wake      func()
 	OpenRepos func() (map[string][]string, error)
 }
 
-// Watcher observes GitHub: identity, owner discovery, repo access, open pull
-// lists and checks state. It holds no service or database dependencies.
 type Watcher struct {
 	github    *gh.Client
 	owners    OwnerSnapshots
@@ -106,12 +98,8 @@ func (w *Watcher) logOnce(key string, err error) {
 	w.logf("%s", msg)
 }
 
-// BlockedInterval is the re-probe interval for blocked repos, for the legacy
-// tick interval shortening.
 func (w *Watcher) BlockedInterval() time.Duration { return blockedAccessInterval }
 
-// SetGitHub replaces the GitHub client, e.g. in tests or after an identity
-// change, and resets the cached identity.
 func (w *Watcher) SetGitHub(c *gh.Client) {
 	w.mu.Lock()
 	w.github = c
@@ -119,7 +107,6 @@ func (w *Watcher) SetGitHub(c *gh.Client) {
 	w.mu.Unlock()
 }
 
-// GitHub returns the current client.
 func (w *Watcher) GitHub() *gh.Client {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -131,7 +118,6 @@ func splitRepo(name string) (string, string, bool) {
 	return owner, repo, ok && owner != "" && repo != ""
 }
 
-// CurrentUser returns the cached review-account login, fetching it once.
 func (w *Watcher) CurrentUser(ctx context.Context) (string, error) {
 	w.mu.Lock()
 	user := w.user

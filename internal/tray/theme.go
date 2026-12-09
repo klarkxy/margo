@@ -8,7 +8,6 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-// Dohna Dohna Cyber-Pop brand accents (shared across Dohna Dark & Pop Light).
 var (
 	dohnaInk          = ui.Hex("#090812")
 	dohnaPureWhite    = ui.Hex("#F7F6FF")
@@ -236,8 +235,6 @@ const (
 	accentTop
 )
 
-// drawChamferSurface renders a sleek box-free Dohna card with subtle 1px border,
-// chamfered corner, and a crisp neon edge bar (zero heavy double-framing).
 func drawChamferSurface(p *ui.Painter, r ui.Rect, cut float32, bg, borderCol, accent ui.Color, edge cardAccentEdge, accentW float32, bottomRight bool, stripes bool, stripeCol ui.Color) {
 	if r.W <= 2 || r.H <= 2 {
 		return
@@ -309,7 +306,6 @@ func variantSpec(pal dohnaPalette, v dohnaVariant) (bg, hoverBg, fg, borderCol, 
 	}
 }
 
-// dohnaButton builds a slanted Cyber-Pop parallelogram button with neon offset shadow.
 func dohnaButton(c *ui.Context, label string, v dohnaVariant) ui.Element {
 	return dohnaButtonStyled(c, label, v, 15, 7, 12.5)
 }
@@ -368,7 +364,6 @@ func dohnaButtonStyled(c *ui.Context, label string, v dohnaVariant, padX, padY, 
 	return btn
 }
 
-// dohnaSticker renders a slanted pop sticker tag with optional tilt and hard shadow.
 func dohnaSticker(c *ui.Context, label string, bg, fg ui.Color, tilt float32) ui.Element {
 	return dohnaStickerShadow(c, label, bg, fg, ui.Transparent, tilt)
 }
@@ -411,7 +406,6 @@ func dohnaBadgeColors(pal dohnaPalette, b Badge) (bg, fg ui.Color) {
 	}
 }
 
-// dohnaStarIcon draws a sharp 5-point Cyber-Pop star for the status ticker.
 func dohnaStarIcon(c *ui.Context, size float32, color ui.Color) ui.Element {
 	return ui.Box(c).Size(size, size).Shrink(0).Draw(func(p *ui.Painter, r ui.Rect) {
 		var path ui.Path
@@ -435,7 +429,6 @@ func dohnaStarIcon(c *ui.Context, size float32, color ui.Color) ui.Element {
 	})
 }
 
-// dohnaStatusDot draws a glowing neon indicator dot with subtle pulse when online.
 func dohnaStatusDot(c *ui.Context, color ui.Color, pulse bool) ui.Element {
 	return ui.Box(c).Size(13, 13).Shrink(0).Draw(func(p *ui.Painter, r ui.Rect) {
 		cx, cy := r.X+r.W/2, r.Y+r.H/2
@@ -454,7 +447,6 @@ func dohnaStatusDot(c *ui.Context, color ui.Color, pulse bool) ui.Element {
 	})
 }
 
-// dohnaSlantMeter renders a slanted arcade progress bar (magenta->yellow or cyan->lime).
 func dohnaSlantMeter(c *ui.Context, ratio float32, width, height float32, accentA, accentB ui.Color) ui.Element {
 	pal := dohnaPal(c)
 	clamped := max(float32(0), min(float32(1), ratio))
@@ -503,7 +495,6 @@ func dohnaPageBar(c *ui.Context, leading, actions func()) {
 		})
 }
 
-// dohnaSectionHeader renders a slanted numbered badge + bold title + Dohna neon connector line.
 func dohnaSectionHeader(c *ui.Context, num, title string, cyanVariant bool) {
 	pal := dohnaPal(c)
 	badgeBg, badgeFg, shadowCol := dohnaMagenta, dohnaPureWhite, dohnaYellow
@@ -530,7 +521,6 @@ func dohnaSectionHeader(c *ui.Context, num, title string, cyanVariant bool) {
 	})
 }
 
-// dohnaChevron draws a clean disclosure arrow rotated by deg degrees.
 func dohnaChevron(c *ui.Context, deg float32) ui.Element {
 	pal := dohnaPal(c)
 	return ui.Box(c).Size(14, 14).Shrink(0).Rotate(deg).Draw(func(p *ui.Painter, r ui.Rect) {
@@ -540,7 +530,6 @@ func dohnaChevron(c *ui.Context, deg float32) ui.Element {
 	})
 }
 
-// dohnaCodePill renders an acid-yellow code/location badge (high legibility on dark & light).
 func dohnaCodePill(c *ui.Context, text string) ui.Element {
 	pal := dohnaPal(c)
 	bg := dohnaYellow.Alpha(0.16)
@@ -563,7 +552,6 @@ func dohnaCodePill(c *ui.Context, text string) ui.Element {
 		})
 }
 
-// dohnaSwitch builds a slanted arcade toggle switch with neon lime active track.
 func dohnaSwitch(c *ui.Context, on *bool, label string) ui.Element {
 	pal := dohnaPal(c)
 	sw := ui.SwitchBase(c, on).
@@ -610,7 +598,6 @@ func dohnaSwitch(c *ui.Context, on *bool, label string) ui.Element {
 	return sw
 }
 
-// dohnaField renders a clean chamfered text input without heavy outer boxes.
 func dohnaField(c *ui.Context, label string, value *string, placeholder string) ui.Element {
 	pal := dohnaPal(c)
 	var input ui.Element
@@ -637,7 +624,6 @@ func dohnaField(c *ui.Context, label string, value *string, placeholder string) 
 	return input
 }
 
-// dohnaSegmented renders slanted Dohna skill-bar pills (active = magenta + yellow shadow).
 func dohnaSegmented(c *ui.Context, selected *int, labels []string, matchKey string) ui.Element {
 	pal := dohnaPal(c)
 	tabs := ui.TabsBase(c, selected, len(labels))
@@ -683,7 +669,6 @@ func dohnaSegmented(c *ui.Context, selected *int, labels []string, matchKey stri
 		})
 }
 
-// dohnaKPICard renders a high-impact chamfered telemetry metric tile.
 func dohnaKPICard(c *ui.Context, title, value, sub string, accent ui.Color, onClick func()) ui.Element {
 	pal := dohnaPal(c)
 	var card ui.Element
@@ -733,7 +718,6 @@ type dohnaSegment struct {
 	Color ui.Color
 }
 
-// dohnaStackedBar renders a slanted proportional token composition bar.
 func dohnaStackedBar(c *ui.Context, segments []dohnaSegment) ui.Element {
 	pal := dohnaPal(c)
 	var active []dohnaSegment
@@ -785,7 +769,6 @@ type dohnaBarItem struct {
 	Color   ui.Color
 }
 
-// dohnaBarChart renders a Cyber-Pop vertical bar chart with spring-animated heights.
 func dohnaBarChart(c *ui.Context, items []dohnaBarItem, maxVal float64, height float32) ui.Element {
 	pal := dohnaPal(c)
 	if maxVal <= 0 {
@@ -832,7 +815,6 @@ func dohnaBarChart(c *ui.Context, items []dohnaBarItem, maxVal float64, height f
 		})
 }
 
-// dohnaChoiceTile renders a chamfered card with click-to-select slanted value pills.
 func dohnaChoiceTile(c *ui.Context, label string, value *string, fallback, subtitle string, options [][2]string) bool {
 	pal := dohnaPal(c)
 	explicit := strings.TrimSpace(*value)

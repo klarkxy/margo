@@ -24,9 +24,6 @@ var (
 	activeLogDirs   = map[string]int{}
 )
 
-// AcquireLogDir marks dir as actively being written by a live review run (both
-// in-process and cross-process via flock) so CleanupLogs skips it until the
-// returned release function is called.
 func AcquireLogDir(dir string) func() {
 	clean := filepath.Clean(dir)
 	activeLogDirsMu.Lock()
@@ -85,8 +82,6 @@ type LogSettings struct {
 	MaxDebugRuns int
 }
 
-// ResolveLogs resolves log retention and debug-artifact settings from config
-// and the MARGO_DEBUG_LOGS environment variable.
 func ResolveLogs(cfg Config) (LogSettings, error) {
 	if cfg.Logs.KeepDays < 0 {
 		return LogSettings{}, fmt.Errorf("invalid logs.keep_days %d", cfg.Logs.KeepDays)
@@ -117,9 +112,6 @@ func envBool(key string) bool {
 	return err == nil && b
 }
 
-// CleanupLogs removes expired review log directories older than KeepDays and
-// bounds retained raw debug artifacts to at most MaxDebugRuns newest runs while
-// preserving usage.json for metrics and skipping any actively writing log dir.
 func CleanupLogs(now time.Time, settings LogSettings) {
 	cache, err := CacheDir()
 	if err != nil {

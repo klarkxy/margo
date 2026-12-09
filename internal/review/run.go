@@ -237,9 +237,6 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 				result.Failures = append(result.Failures, Failure{Agent: "planner", Error: llm.SanitizeErrorText(err.Error())})
 				if !budgetFired() {
 					plannerFallback = true
-					// Survey succeeded: preserve Survey's tool transcript and cache
-					// prefix by falling back to a single default direction instead of
-					// discarding surveyRes.Messages and restarting from scratch.
 					directions = []Direction{{
 						Name:      "Full Change Review",
 						Focus:     "Review all modified files, edge cases, and interactions introduced by this change.",
@@ -250,9 +247,6 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 			startRecheck(surveyRes.Messages)
 			reviewers, reviewerFailures, reviewerAgents, err = runDirectionReviewers(ctx, opts, common, directions, surveyRes, toolset, artifacts, addUsage, progress)
 			if err != nil && plannerFallback && !budgetFired() {
-				// If the single default direction also failed, fall back to grouped
-				// review so partial groups can still deliver findings and failed
-				// files are recorded in Excluded.
 				result.Failures = append(result.Failures, reviewerFailures...)
 				result.Agents = append(result.Agents, reviewerAgents...)
 				reviewers, reviewerFailures, reviewerAgents = nil, nil, nil
@@ -330,8 +324,6 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 			writeFailures()
 			return result, fmt.Errorf("%w: no reviewer finished within %s of active review time (timeout)", ErrReviewTimeout, opts.Timeout)
 		}
-		// Keep the partial result: findings of finished reviewers anchor below,
-		// unfinished groups are already recorded in Excluded/IncompleteDirections.
 		result.TimedOut = true
 	} else if err != nil {
 		writeFailures()
@@ -570,10 +562,6 @@ func surveyInitialParts(common CommonPrompts, task string) []llm.Part {
 	}
 }
 
-// markLastPartCache returns a shallow copy of messages with Cache=true set on
-// the final cacheable part so forked child sessions (Planner, Direction
-// Reviewers, Recheck) share a dedicated Anthropic cache breakpoint at the end
-// of the Survey transcript without exceeding the 4-breakpoint ceiling.
 func markLastPartCache(messages []llm.Message) []llm.Message {
 	if len(messages) == 0 {
 		return messages
@@ -638,8 +626,6 @@ func validateRebuttals(raw json.RawMessage) error {
 	return nil
 }
 
-// The planner picks the number of directions. One direction is a valid plan;
-// the upper bound is a safety valve against a runaway plan, not a target.
 const (
 	minDirections        = 1
 	maxDirections        = 12

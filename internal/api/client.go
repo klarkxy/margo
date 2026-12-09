@@ -34,10 +34,8 @@ type Error struct {
 
 func (e *Error) Error() string { return e.Message }
 
-// ConfigPath is the config file path the server reported, when present.
 func (e *Error) ConfigPath() string { return e.configPath }
 
-// ConfigSnapshot is the invalid config snapshot the server reported, when present.
 func (e *Error) Config() *ConfigSnapshot { return e.config }
 
 type Status struct {
@@ -102,7 +100,6 @@ type Client struct {
 	etags   map[string]clientCachedEntry
 }
 
-// NewClient returns a client for an in-process or test service listener.
 func NewClient(base, token string) *Client {
 	return &Client{base: strings.TrimSuffix(base, "/"), token: token, http: http.DefaultClient, etags: map[string]clientCachedEntry{}}
 }
@@ -133,8 +130,6 @@ func discoverIn(ctx context.Context, stateDir string) (*Client, error) {
 	}
 	var info serveInfo
 	if err := json.Unmarshal(data, &info); err != nil || info.Addr == "" || info.Token == "" {
-		// A partially written discovery file is the service still starting
-		// up, not a hard error.
 		return nil, ErrNotRunning
 	}
 	client := &Client{base: "http://" + info.Addr, token: info.Token, http: &http.Client{}, etags: map[string]clientCachedEntry{}}
@@ -240,7 +235,6 @@ func (c *Client) Status(ctx context.Context) (Status, error) {
 	return out, c.do(ctx, "GET", "/api/status", nil, &out)
 }
 
-// PRs fetches the current PR views (ETag-cached).
 func (c *Client) PRs(ctx context.Context) ([]engine.PRView, error) {
 	var out struct {
 		Pulls []engine.PRView `json:"pulls"`
@@ -251,7 +245,6 @@ func (c *Client) PRs(ctx context.Context) ([]engine.PRView, error) {
 	return out.Pulls, nil
 }
 
-// PR fetches one PR view by key.
 func (c *Client) PR(ctx context.Context, key state.PRKey) (engine.PRView, error) {
 	var out struct {
 		Pull engine.PRView `json:"pull"`
@@ -260,8 +253,6 @@ func (c *Client) PR(ctx context.Context, key state.PRKey) (engine.PRView, error)
 	return out.Pull, c.do(ctx, "GET", path, nil, &out)
 }
 
-// RequestReview asks for a manual review of one PR; the attempt id is empty
-// when the attempt did not start immediately.
 func (c *Client) RequestReview(ctx context.Context, pr string, params state.ReviewParams, via string) (state.PRKey, string, error) {
 	var out struct {
 		PR        string `json:"pr"`
@@ -281,13 +272,10 @@ func (c *Client) RequestReview(ctx context.Context, pr string, params state.Revi
 	return key, out.AttemptID, nil
 }
 
-// CancelReview drops the manual request of one PR and stops a running attempt.
 func (c *Client) CancelReview(ctx context.Context, pr string) error {
 	return c.do(ctx, "POST", "/api/reviews/cancel", map[string]string{"pr": pr}, nil)
 }
 
-// Attempts fetches one page of attempts newest first (ETag-cached); limit 0
-// uses the server default page size, before is the attempt ID cursor.
 func (c *Client) Attempts(ctx context.Context, limit int, before string) ([]engine.AttemptView, error) {
 	q := url.Values{}
 	if limit > 0 {
@@ -309,7 +297,6 @@ func (c *Client) Attempts(ctx context.Context, limit int, before string) ([]engi
 	return out.Attempts, nil
 }
 
-// Attempt fetches one attempt by ID.
 func (c *Client) Attempt(ctx context.Context, id string) (engine.AttemptView, error) {
 	var out struct {
 		Attempt engine.AttemptView `json:"attempt"`
@@ -411,7 +398,6 @@ func (c *Client) DiscardDraft(ctx context.Context, id string) error {
 	return c.do(ctx, "POST", "/api/drafts/"+url.PathEscape(id)+"/discard", map[string]bool{}, nil)
 }
 
-// Perf returns the local resource snapshot of the service process.
 func (c *Client) Perf(ctx context.Context) (perf.Snapshot, error) {
 	var out perf.Snapshot
 	err := c.do(ctx, "GET", "/api/perf", nil, &out)

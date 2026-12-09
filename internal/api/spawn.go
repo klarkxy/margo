@@ -13,7 +13,6 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
-// StartService launches `exe serve` detached, logging into the state dir.
 func StartService(exe string) error {
 	cmd, err := startServiceProcess(exe)
 	if err != nil {
@@ -56,8 +55,6 @@ func isTestBinary(exe string) bool {
 	return strings.HasSuffix(name, ".test") || strings.HasSuffix(name, ".test.exe")
 }
 
-// EnsureService discovers the running service; when it is not running it
-// starts exe and polls discovery until the service answers or wait elapses.
 func EnsureService(ctx context.Context, exe string, wait time.Duration) (*Client, error) {
 	client, err := DiscoverContext(ctx)
 	if err == nil || !errors.Is(err, ErrNotRunning) {

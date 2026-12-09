@@ -65,7 +65,6 @@ func TestParseDeletionOnlyHunk(t *testing.T) {
 }
 
 func TestParseGitPathMetadata(t *testing.T) {
-	// Captured from git -c core.quotepath=off diff --cached --no-color --no-ext-diff --find-renames -U3.
 	patch := "diff --git \"a/old \\t name\" \"b/a/new \\n name\"\n" +
 		"similarity index 100%\n" +
 		"rename from \"old \\t name\"\n" +

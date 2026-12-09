@@ -54,7 +54,6 @@ func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
 		return d.String()
 	}
 
-	// model, following ResolveRun precedence.
 	run, runErr := ResolveRun(cfg, repo, person, flags)
 	model := run.Model
 	modelSource := "config"
@@ -79,7 +78,6 @@ func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
 		modelSettings = cfg.Models[model]
 	}
 
-	// effort: flag > repo > person > models[id] > config.
 	effort, effortSource, effortExplicit := "", "default", ""
 	switch {
 	case flags.Effort != "":
@@ -95,7 +93,6 @@ func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
 	}
 	add("effort", effort, effortSource, effortExplicit)
 
-	// plan: flag > config > survey.
 	plan, planSource, planExplicit := "survey", "default", ""
 	switch {
 	case flags.Plan != "":
@@ -105,7 +102,6 @@ func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
 	}
 	add("plan", plan, planSource, planExplicit)
 
-	// intensity: flag > config > light.
 	intensity, intensitySource, intensityExplicit := IntensityLight, "default", ""
 	switch {
 	case flags.Intensity != "":
@@ -115,21 +111,18 @@ func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
 	}
 	add("intensity", intensity, intensitySource, intensityExplicit)
 
-	// concurrency: config > 2.
 	concurrency, concSource, concExplicit := 2, "default", ""
 	if cfg.Concurrency > 0 {
 		concurrency, concSource, concExplicit = cfg.Concurrency, "config", fmt.Sprintf("%d", cfg.Concurrency)
 	}
 	add("concurrency", fmt.Sprintf("%d", concurrency), concSource, concExplicit)
 
-	// process_priority: config > low.
 	priority, prioSource, prioExplicit := "low", "default", ""
 	if cfg.ProcessPriority != "" {
 		priority, prioSource, prioExplicit = cfg.ProcessPriority, "config", cfg.ProcessPriority
 	}
 	add("process_priority", priority, prioSource, prioExplicit)
 
-	// timeout: flag > config > 0 (no limit).
 	timeout, timeoutSource, timeoutExplicit := time.Duration(0), "default", ""
 	if flags.Timeout != "" {
 		timeout, timeoutSource, timeoutExplicit = run.Timeout, "flag", flags.Timeout
@@ -138,7 +131,6 @@ func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
 	}
 	add("timeout", duration(timeout, "no limit"), timeoutSource, timeoutExplicit)
 
-	// idle_timeout: models[id] > config > 2m.
 	idle, idleSource, idleExplicit := 2*time.Minute, "default", ""
 	switch {
 	case modelSettings.IdleTimeout != "":
@@ -148,7 +140,6 @@ func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
 	}
 	add("idle_timeout", duration(idle, "no limit"), idleSource, idleExplicit)
 
-	// language: config > zh.
 	language, langSource, langExplicit := "zh", "default", ""
 	if cfg.Language != "" {
 		language, langSource, langExplicit = cfg.Language, "config", cfg.Language
@@ -201,9 +192,6 @@ type UnknownKey struct {
 
 var configType = reflect.TypeOf(configOnDisk{})
 
-// UnknownConfigKeys walks raw config JSON against the json tags of Config and
-// reports keys that decoding would silently ignore. Suggestions name the
-// closest known key at the same level within edit distance 2.
 func UnknownConfigKeys(data []byte) ([]UnknownKey, error) {
 	var raw any
 	if err := json.Unmarshal(data, &raw); err != nil {

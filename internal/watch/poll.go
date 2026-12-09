@@ -9,12 +9,6 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
-// Poll runs one full cycle for the engine: discovery when due, access
-// probing, pull listing, and open-repo classification against openRepos
-// (lowercase repos the caller currently holds open pulls for). The caller
-// applies the repo results, records apply failures into Outcome, executes
-// the vanished/unwatched handling, and then calls RecordPoll and
-// ReconcileDone.
 func (w *Watcher) Poll(ctx context.Context, cfg store.Config, openRepos map[string]bool) (Result, error) {
 	outcome := &PollOutcome{}
 	byOwner := func() (map[string][]string, error) {
@@ -67,9 +61,6 @@ func (w *Watcher) Poll(ctx context.Context, cfg store.Config, openRepos map[stri
 	return result, nil
 }
 
-// PausedPoll runs while paused: execute an initial bounded access probe once
-// so repoAccess and discovered are populated for manual commands, and
-// thereafter re-probe blocked repos only.
 func (w *Watcher) PausedPoll(ctx context.Context, cfg store.Config) {
 	w.mu.Lock()
 	needInitial := !w.initialAccessProbed
@@ -88,7 +79,6 @@ func (w *Watcher) PausedPoll(ctx context.Context, cfg store.Config) {
 	w.RecheckBlockedAccess(ctx, cfg)
 }
 
-// WatchedRepos is a helper building the lowercase watched set of a cycle.
 func WatchedRepos(repos []store.RepoConfig) map[string]bool {
 	watched := map[string]bool{}
 	for _, repoCfg := range repos {

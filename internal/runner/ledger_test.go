@@ -10,8 +10,6 @@ import (
 
 var _ Ledger = (*state.Book)(nil)
 
-// testLedger is the union of the Ledger interface and the methods runner
-// tests use to inspect and seed state. state.Book implements it.
 type testLedger interface {
 	Ledger
 	LoadDraft(id string) (store.Draft, error)

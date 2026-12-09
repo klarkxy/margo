@@ -77,18 +77,15 @@ func TestCachedCloneTokenEmptyNotCachedAndTTLExpiry(t *testing.T) {
 	if got := cachedCloneToken(context.Background()); got != "" {
 		t.Fatalf("first call = %q, want empty", got)
 	}
-	// Empty token must not be cached.
 	if got := cachedCloneToken(context.Background()); got != "tok-1" {
 		t.Fatalf("second call = %q, want tok-1", got)
 	}
-	// Cached hit within TTL.
 	if got := cachedCloneToken(context.Background()); got != "tok-1" {
 		t.Fatalf("third call = %q, want tok-1", got)
 	}
 	if calls.Load() != 2 {
 		t.Fatalf("calls = %d, want 2", calls.Load())
 	}
-	// After TTL expiry, resolves again.
 	time.Sleep(60 * time.Millisecond)
 	if got := cachedCloneToken(context.Background()); got != "tok-2" {
 		t.Fatalf("post-TTL call = %q, want tok-2", got)

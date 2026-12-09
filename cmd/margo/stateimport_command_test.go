@@ -75,9 +75,6 @@ func TestStateImportRefusesCaseChangedOutInsideStateDir(t *testing.T) {
 	}
 	stateDir := t.TempDir()
 	t.Cleanup(store.SetStateDirForTest(stateDir))
-	// The not-yet-existing out dir keeps the typed letter case because
-	// EvalSymlinks cannot resolve it; without case folding the containment
-	// check slips through.
 	for _, out := range []string{
 		strings.ToUpper(stateDir),
 		filepath.Join(strings.ToUpper(stateDir), "sub"),

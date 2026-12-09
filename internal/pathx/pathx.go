@@ -1,5 +1,3 @@
-// Package pathx provides path resolution helpers shared by the model-facing
-// file tools and repository scanning code.
 package pathx
 
 import (
@@ -9,13 +7,9 @@ import (
 	"strings"
 )
 
-// EvalLinks resolves all symbolic links in path like filepath.EvalSymlinks,
-// but additionally resolves Windows junctions and mount points. On Windows a
-// directory junction Lstat's as ModeIrregular (not ModeSymlink) and
-// filepath.EvalSymlinks returns it unchanged even though os.Readlink resolves
-// it, so callers relying on EvalSymlinks alone misplace junction targets
-// inside the repository. Returns an error when the path does not exist or an
-// irregular component cannot be resolved, so callers can deny access.
+// On Windows a directory junction Lstat's as ModeIrregular (not ModeSymlink)
+// and filepath.EvalSymlinks returns it unchanged even though os.Readlink
+// resolves it.
 func EvalLinks(path string) (string, error) {
 	for depth := 0; depth < 16; depth++ {
 		p, err := resolveIrregulars(path)
@@ -34,8 +28,6 @@ func EvalLinks(path string) (string, error) {
 	return "", fmt.Errorf("EvalLinks: too many levels of links")
 }
 
-// resolveIrregulars substitutes every ModeIrregular path component (Windows
-// junctions and mount points) with its readlink target.
 func resolveIrregulars(path string) (string, error) {
 	var err error
 	for depth := 0; depth < 255; depth++ {

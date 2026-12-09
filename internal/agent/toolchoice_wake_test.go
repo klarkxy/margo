@@ -89,7 +89,6 @@ func TestOnFirstResponseFiresBeforeEventDone(t *testing.T) {
 		}, []llm.Part{{Kind: llm.PartText, Text: "go"}})
 		done <- err
 	}()
-	// Must wake BEFORE gate is closed (before EventDone).
 	<-woke
 	close(gate)
 	if err := <-done; err != nil {

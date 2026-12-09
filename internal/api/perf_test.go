@@ -26,7 +26,6 @@ func perfRequest(t *testing.T, h *Handler, addr, token, path string) *httptest.R
 func TestPerfEndpoint(t *testing.T) {
 	f := newAPIFixture(t)
 
-	// Without a sampler the endpoint reports unavailable.
 	h := f.handler()
 	if w := perfRequest(t, h, f.addr, f.token, "/api/perf"); w.Code != 503 {
 		t.Fatalf("no sampler status = %d, want 503", w.Code)
@@ -101,6 +100,5 @@ func TestMetricsRunPerfPresentAndAbsent(t *testing.T) {
 	if !strings.Contains(w.Body.String(), `"perf"`) {
 		t.Fatal("metrics JSON missing perf key")
 	}
-	// Silence unused-import style guards for types referenced through seeds.
 	_ = engine.AttemptView{}
 }

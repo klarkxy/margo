@@ -15,8 +15,6 @@ type headChecksEntry struct {
 	expiresAt time.Time
 }
 
-// HeadChecks returns the cached checks state of one commit, querying
-// GitHub at most once per watch interval for each (repo, sha).
 func (w *Watcher) HeadChecks(ctx context.Context, interval time.Duration, owner, repo, sha string) (gh.ChecksState, error) {
 	key := strings.ToLower(owner+"/"+repo) + "@" + strings.ToLower(sha)
 	now := w.now()

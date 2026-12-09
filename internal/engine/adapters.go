@@ -15,7 +15,6 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
-// RunnerExecutor runs attempts through runner.PreparePRReview.
 type RunnerExecutor struct {
 	GitHub         *gh.Client
 	Book           *state.Book
@@ -91,7 +90,6 @@ func hasUsage(u llm.Usage) bool {
 	return u.Total() > 0 || u.Reasoning > 0
 }
 
-// progressTracker adapts runner stage/head tracking to attempt progress.
 type progressTracker struct {
 	progress func(Progress)
 }
@@ -99,8 +97,6 @@ type progressTracker struct {
 func (t progressTracker) Stage(stage string) { t.progress(Progress{Stage: stage}) }
 func (t progressTracker) Head(head string)   { t.progress(Progress{Head: head}) }
 
-// lineWriter forwards stderr lines to logf with a tag, ported from the
-// legacy service logLineWriter.
 type lineWriter struct {
 	logf func(format string, args ...any)
 	tag  string
@@ -132,8 +128,6 @@ func (w *lineWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// RunnerPublisher posts drafts through runner.Post and reconciles through
-// runner.Reconcile.
 type RunnerPublisher struct {
 	GitHub               *gh.Client
 	Book                 *state.Book

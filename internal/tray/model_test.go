@@ -573,7 +573,6 @@ func TestConfigRepairSnapshotRequiresExplicitSave(t *testing.T) {
 		t.Fatal("editing a recovery form should mark it dirty without scheduling a save")
 	}
 
-	// A successful background read cannot replace a dirty form.
 	corrupt := f.snapshot
 	f.snapshot.Revision, f.err = "repaired", nil
 	if _, err := m.Refresh(ctx); err != nil {
@@ -990,7 +989,6 @@ func TestRefreshInterruptedPreviewDoesNotRepeatDraftNotification(t *testing.T) {
 	if _, err := m.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	// The baseline above only establishes state. Reintroduce the same attempt IDs as new attempts.
 	ready.ID, blocked.ID = "a3", "a4"
 	f.attempts = []engine.AttemptView{ready, blocked}
 	f.drafts = []store.Draft{{ID: "ready", Owner: "o", Repo: "r", Number: 7, Status: store.DraftOpen}}
@@ -2392,7 +2390,6 @@ func TestViewFourStagePagesSubpagesAndThemes(t *testing.T) {
 		t.Fatalf("unexpected render bounds %v", img.Bounds())
 	}
 
-	// Exercise all 4 main pages and all 3 config sub-pages in both Pop Light and Dohna Dark
 	for _, mode := range []int{1, 2} {
 		m.themeMode = mode
 		for page := PageWorkbench; page <= PageConfig; page++ {
@@ -2408,7 +2405,6 @@ func TestViewFourStagePagesSubpagesAndThemes(t *testing.T) {
 		}
 	}
 
-	// Verify JumpToLimits & JumpToPR navigation shortcuts
 	m.JumpToLimits()
 	if m.ActivePage() != PageConfig || m.ConfigSubPage() != ConfigSubPolling {
 		t.Fatalf("JumpToLimits landed on page=%d sub=%d", m.ActivePage(), m.ConfigSubPage())
@@ -2418,7 +2414,6 @@ func TestViewFourStagePagesSubpagesAndThemes(t *testing.T) {
 		t.Fatalf("JumpToPR landed on page=%d mode=%d", m.ActivePage(), m.WBMode())
 	}
 
-	// Exercise Workbench raw job queue mode & advanced enqueue panel
 	m.wbMode = wbModeJobs
 	m.enqueueAdvOpen = true
 	for qf := 0; qf < 5; qf++ {
@@ -2428,7 +2423,6 @@ func TestViewFourStagePagesSubpagesAndThemes(t *testing.T) {
 	m.wbMode = wbModePRs
 	m.enqueueAdvOpen = false
 
-	// Exercise sidebar clamping, PR filters, and search
 	m.sidebarWidth = 180
 	_ = ui.Render(m.View, 1180, 760, 1)
 	if m.sidebarWidth != 240 {
@@ -2950,7 +2944,6 @@ func TestSaveConfigNoDeadlockAndSync(t *testing.T) {
 	cfgInit.Watch.Owners = []string{"klarkxy"}
 	f := &fakeClient{status: api.Status{Language: "zh"}, cfg: cfgInit, hasCfg: true}
 	m := NewModel(f)
-	// Rendering settings or repos before Refresh must not mark configReady.
 	m.SetActivePage(PageConfig)
 	_ = ui.Render(m.View, 1180, 760, 1)
 	if ready, _ := m.syncConfigFormUI(); ready {
@@ -2984,7 +2977,6 @@ func TestSaveConfigNoDeadlockAndSync(t *testing.T) {
 		t.Fatalf("unexpected post-save state: savedKey=%q planIdx=%d", savedKey, m.cfgForm.PlanIdx)
 	}
 
-	// Non-forced background Refresh must preserve in-progress NewRepo/NewProv/NewPerson inputs.
 	m.cfgForm.NewRepoName = "acme/widget"
 	m.cfgForm.NewRepoPath = "/tmp/widget"
 	m.cfgForm.NewProvName = "openai"
@@ -3053,12 +3045,10 @@ func TestNormalizePRRefAndZeroTypingPresets(t *testing.T) {
 }
 
 func TestAuthorsClearedStaysEmptyAcrossFormAndResolveWatch(t *testing.T) {
-	// Unset (nil) falls back to default 3 roles.
 	unsetForm := newConfigForm(store.Config{})
 	if unsetForm.WatchAuthors != "OWNER, MEMBER, COLLABORATOR" {
 		t.Fatalf("unset WatchAuthors = %q", unsetForm.WatchAuthors)
 	}
-	// Explicitly cleared becomes non-nil empty slice and stays empty after reload & ResolveWatch.
 	unsetForm.WatchAuthors = ""
 	cfg, err := unsetForm.toConfig(store.Config{})
 	if err != nil {
@@ -3220,7 +3210,6 @@ func TestReposPageWatchModeSourceAndSingleWhoEditor(t *testing.T) {
 		t.Fatalf("expected manual exclude status")
 	}
 
-	// Polling config page must not duplicate the watch.who editor.
 	m.SetActivePage(PageConfig)
 	m.SetConfigSubPage(ConfigSubPolling)
 	tester.Frame()
@@ -3228,7 +3217,6 @@ func TestReposPageWatchModeSourceAndSingleWhoEditor(t *testing.T) {
 		t.Fatalf("polling config page should not render a duplicate watch.who editor")
 	}
 
-	// watchedRepoNames includes inherited repos matched by watch.owners and omits excluded repos.
 	form := configForm{
 		WatchOwners: "acme",
 		Repos: []store.RepoConfig{

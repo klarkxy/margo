@@ -87,7 +87,6 @@ func TestDedupePR8HiddenAuthorRoles(t *testing.T) {
 	const dashboard = "internal/tray/view_dashboard.go"
 	const service = "internal/serve/serve.go"
 
-	// Findings from klarkxy/margo PR #8, comments 4798679542 and 4798679647.
 	modelReport := Finding{
 		ID: "28a333da4659", Kind: KindBug, Severity: SeverityMedium, Inline: true,
 		Path: model, StartLine: 771, EndLine: 774,

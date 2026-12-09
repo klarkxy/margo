@@ -51,8 +51,6 @@ func cleanRel(input string) (string, error) {
 	return clean, nil
 }
 
-// repoRelative turns an absolute path that points inside the repository into
-// a repository-relative path. It reports whether the conversion happened.
 func (env Env) repoRelative(input string) (string, bool) {
 	slashed := strings.ReplaceAll(input, "\\", "/")
 	if !filepath.IsAbs(input) && !pathpkg.IsAbs(slashed) {
@@ -76,11 +74,6 @@ func (env Env) repoRelative(input string) (string, bool) {
 	return rel, true
 }
 
-// relativeInside returns the path of target relative to root when the target
-// lies inside the repository.
-//
-// Preserve the logical spelling once the repository directory is identified,
-// so that path policy can check both that spelling and the resolved target.
 func relativeInside(root, target string) (string, bool) {
 	root = filepath.Clean(root)
 	target = filepath.Clean(target)
@@ -93,7 +86,6 @@ func relativeInside(root, target string) (string, bool) {
 	return relativeResolved(root, target)
 }
 
-// relativeResolved compares the resolved forms of the two paths.
 func relativeResolved(root, target string) (string, bool) {
 	rel, err := filepath.Rel(resolvePath(root), resolvePath(target))
 	if err != nil {
@@ -106,9 +98,6 @@ func relativeResolved(root, target string) (string, bool) {
 	return rel, true
 }
 
-// relativeByIdentity compares the directories of the two paths by their
-// identity. A path that reaches the repository through a link is inside it,
-// even when the file system does not resolve the link.
 func relativeByIdentity(root, target string) (string, bool) {
 	root = filepath.Clean(root)
 	target = filepath.Clean(target)
@@ -138,9 +127,6 @@ func relativeByIdentity(root, target string) (string, bool) {
 	}
 }
 
-// resolvePath resolves the longest existing prefix of a path and keeps the
-// rest of it. A path that does not exist is compared with the repository
-// through the part of it that does exist.
 func resolvePath(path string) string {
 	path = filepath.Clean(path)
 	rest := ""
@@ -161,9 +147,6 @@ func resolvePath(path string) string {
 	}
 }
 
-// cleanPath normalizes a path argument. An absolute path inside the repository
-// becomes repository-relative and every other path goes through cleanRel, so
-// a path outside the repository is still rejected.
 func (env Env) cleanPath(input string) (string, string, error) {
 	if input == "" {
 		return "", "", policyErrorf("path is required")
@@ -179,9 +162,6 @@ func (env Env) cleanPath(input string) (string, string, error) {
 		if err != nil {
 			return "", "", err
 		}
-		// The original path is an absolute path of the machine and stays
-		// out of the result, so that the model never learns the layout of
-		// the file system.
 		note := fmt.Sprintf("[adjusted: path -> %s]", clean)
 		return clean, note, nil
 	}

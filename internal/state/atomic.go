@@ -5,9 +5,6 @@ import (
 	"path/filepath"
 )
 
-// writeFileAtomic writes data to dir/name atomically: a temp file in the
-// same directory is written, synced and closed, then replaces the target.
-// The temp file is removed on any failure.
 func writeFileAtomic(dir, name string, data []byte) error {
 	tmp, err := os.CreateTemp(dir, "."+name+"-*.tmp")
 	if err != nil {

@@ -16,32 +16,28 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
-// RepoPulls is the fetch result for one repo.
 type RepoPulls struct {
-	Repo     string // lowercase owner/name
+	Repo     string
 	Owner    string
 	RepoName string
 	Config   store.RepoConfig
-	Pulls    []gh.Pull // complete open list when Err == nil && !Skipped
+	Pulls    []gh.Pull
 	Err      error
-	Skipped  bool // rate-limit gate skipped it
+	Skipped  bool
 
 	OldCacheText string
 	UpdatedCache gh.PullsCache
 }
 
-// Result summarizes one Poll cycle. Outcome accumulates the health summary;
-// the caller records apply failures into it and then calls RecordPoll.
 type Result struct {
 	Me        string
-	Watched   map[string]bool // lowercase effective watched repos of this cycle
-	Repos     []RepoPulls     // one per effective watched repo that was fetched or skipped
-	Vanished  []string        // lowercase repos whose open pulls must be closed
-	Unwatched []string        // lowercase repos whose open pulls leave watch scope
+	Watched   map[string]bool
+	Repos     []RepoPulls
+	Vanished  []string
+	Unwatched []string
 	Outcome   *PollOutcome
 }
 
-// FetchPulls lists the open pulls of one repo using the ETag cache.
 func (w *Watcher) FetchPulls(ctx context.Context, repoCfg store.RepoConfig) RepoPulls {
 	repo := strings.ToLower(repoCfg.Name)
 	owner, repoName, ok := splitRepo(repoCfg.Name)
@@ -81,7 +77,6 @@ type invalidRepoError struct{ name string }
 
 func (e *invalidRepoError) Error() string { return "invalid repo name " + strconv.Quote(e.name) }
 
-// SavePullsCache persists the updated cache of a fetch result.
 func (w *Watcher) SavePullsCache(res RepoPulls) error {
 	if w.pulls == nil {
 		return nil
@@ -96,9 +91,6 @@ func (w *Watcher) SavePullsCache(res RepoPulls) error {
 	return w.pulls.SavePullsCache(res.Repo, string(text))
 }
 
-// FetchAllPulls runs the parallel, rate-limit-gated pull listing over repos,
-// recording skipped and failed repos into outcome. The returned slice is
-// parallel to repos; fetched reports which entries are valid.
 func (w *Watcher) FetchAllPulls(ctx context.Context, repos []store.RepoConfig, outcome *PollOutcome) ([]RepoPulls, []bool) {
 	results := make([]RepoPulls, len(repos))
 	fetched := make([]bool, len(repos))
@@ -206,9 +198,6 @@ func (w *Watcher) FetchAllPulls(ctx context.Context, repos []store.RepoConfig, o
 	return results, fetched
 }
 
-// ClassifyOpenRepos decides which repos with open pulls are vanished (their
-// pulls must be closed) or unwatched (their pulls leave watch scope). repos
-// are the effective watched repos of this cycle.
 func (w *Watcher) ClassifyOpenRepos(cfg store.Config, repos []store.RepoConfig, openRepos map[string]bool) (vanished, unwatched []string) {
 	watched := map[string]bool{}
 	for _, repoCfg := range repos {
@@ -252,10 +241,6 @@ func (w *Watcher) ClassifyOpenRepos(cfg store.Config, repos []store.RepoConfig, 
 	return vanished, unwatched
 }
 
-// ReconcileDone clears the reconciliation hold of repos the caller finished
-// handling, mirroring the legacy pendingReconcile cleanup. failed reports the
-// close failures per repo; watched and openRepos describe the final state of
-// the cycle.
 func (w *Watcher) ReconcileDone(watched map[string]bool, openRepos map[string]bool, vanished, unwatched map[string]bool, failed map[string]error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -268,7 +253,6 @@ func (w *Watcher) ReconcileDone(watched map[string]bool, openRepos map[string]bo
 	}
 }
 
-// Scope reports the watch scope of one repo for policy decisions.
 func (w *Watcher) Scope(cfg store.Config, repo string) policy.RepoScope {
 	key := strings.ToLower(repo)
 	w.mu.Lock()

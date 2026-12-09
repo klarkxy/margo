@@ -18,10 +18,6 @@ var (
 	urlUserInfoRe  = regexp.MustCompile(`(https?://)[^/\s@]+@`)
 )
 
-// SanitizeErrorBody extracts a short, safe error summary from a raw provider
-// HTTP or SSE JSON payload. Unstructured, malformed, or unrecognized payloads
-// return an empty string instead of falling back to raw response text so echoed
-// prompts, code snippets, or unknown credentials are never persisted.
 func SanitizeErrorBody(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -34,9 +30,6 @@ func SanitizeErrorBody(raw string) string {
 	return SanitizeErrorText(summary)
 }
 
-// SanitizeErrorText redacts credentials/tokens, collapses whitespace, and
-// truncates long error strings so raw provider payloads or code snippets are
-// not persisted in job status, stderr output, or failure summaries.
 func SanitizeErrorText(s string) string {
 	s = strings.TrimSpace(s)
 	if s == "" {

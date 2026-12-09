@@ -13,7 +13,6 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
-// startAttempt launches the ready attempt of one PR.
 func (e *Engine) startAttempt(pr *prState, now time.Time) bool {
 	d := pr.decision
 	head := d.Head
@@ -116,7 +115,6 @@ func (e *Engine) startAttempt(pr *prState, now time.Time) bool {
 	return true
 }
 
-// finishAttempt processes one executor result inside the actor.
 func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	pr, ok := e.prs[key]
 	if !ok || pr.running == nil || pr.running.attempt.ID != id {
@@ -232,7 +230,6 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		}()
 	}
 
-	// Auto-post.
 	if !e.shutdown && outcome == state.OutcomeSucceeded && draftID != "" {
 		in := e.input(pr, now)
 		if ok, _ := policy.ShouldAutoPost(in, ra.attempt.Trigger); ok {

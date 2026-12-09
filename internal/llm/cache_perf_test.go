@@ -70,7 +70,6 @@ func TestAnthropicCacheBreakpointBudgetWithSurveyHistory(t *testing.T) {
 	if got := countAnthropicBreakpoints(payload); got != 4 {
 		t.Fatalf("expected 4 breakpoints (system + L2 + survey tail + rolling last), got %d", got)
 	}
-	// Ensure Survey tail assistant text block actually carries cache_control
 	msgs := payload["messages"].([]any)
 	assistantBlocks := msgs[1].(map[string]any)["content"].([]any)
 	if _, has := assistantBlocks[0].(map[string]any)["cache_control"]; has {
@@ -80,7 +79,6 @@ func TestAnthropicCacheBreakpointBudgetWithSurveyHistory(t *testing.T) {
 		t.Fatalf("expected survey tail assistant text block to have cache_control")
 	}
 
-	// Even if caller marks >2 explicit breakpoints, total must stay <= 4
 	req.Messages[0].Parts[0].Cache = true
 	req.Messages[0].Parts[2].Cache = true
 	payload2 := anthropicPayload(req)
@@ -113,12 +111,10 @@ func TestListMagpieModelsTTLCacheAndUnknownModelPenetration(t *testing.T) {
 	cfg := store.Config{
 		Providers: []store.ProviderConfig{{Name: "magpie", BaseURL: srv.URL}},
 	}
-	// First call populates cache
 	r1, err := ClientForModel(context.Background(), cfg, "magpie/model-a")
 	if err != nil || r1.ContextWindow != 128000 || r1.Protocol != ProtocolOpenAIResponses {
 		t.Fatalf("unexpected first resolve: %+v, err=%v", r1, err)
 	}
-	// Second call hits cache without extra HTTP request
 	r2, err := ClientForModel(context.Background(), cfg, "magpie/model-a")
 	if err != nil || r2.ContextWindow != 128000 {
 		t.Fatalf("unexpected second resolve: %+v, err=%v", r2, err)
@@ -126,7 +122,6 @@ func TestListMagpieModelsTTLCacheAndUnknownModelPenetration(t *testing.T) {
 	if got := calls.Load(); got != 1 {
 		t.Fatalf("expected 1 HTTP call (cached), got %d", got)
 	}
-	// Unknown model penetrates cache once and picks up newly added model-b
 	r3, err := ClientForModel(context.Background(), cfg, "magpie/model-b")
 	if err != nil || r3.ContextWindow != 200000 || r3.Protocol != ProtocolAnthropic {
 		t.Fatalf("unexpected penetrated resolve: %+v, err=%v", r3, err)

@@ -4,9 +4,6 @@ import (
 	"github.com/klarkxy/margo/internal/state"
 )
 
-// publishSnapshot rebuilds the immutable snapshot copy-on-write: PRs whose
-// inputs did not change keep their previous *PRView pointer. readiness is
-// only set during startup; later calls pass "".
 func (e *Engine) publishSnapshot(readiness string) {
 	previous := e.snapshot.Load()
 	prevByKey := map[state.PRKey]*PRView{}
@@ -54,7 +51,6 @@ func (e *Engine) publishSnapshot(readiness string) {
 	e.snapshot.Store(snap)
 }
 
-// buildPRView assembles the immutable view of one PR.
 func (e *Engine) buildPRView(pr *prState) *PRView {
 	view := &PRView{
 		Key:        pr.key,
@@ -86,7 +82,6 @@ func (e *Engine) buildPRView(pr *prState) *PRView {
 	return view
 }
 
-// lastFinished returns the newest finished attempt view of one PR.
 func (e *Engine) lastFinished(key state.PRKey) *AttemptView {
 	keyText := key.String()
 	for i := len(e.order) - 1; i >= 0; i-- {
@@ -100,7 +95,6 @@ func (e *Engine) lastFinished(key state.PRKey) *AttemptView {
 	return nil
 }
 
-// attemptsPage pages attempt views newest first (actor only).
 func (e *Engine) attemptsPage(beforeID string, limit int) []AttemptView {
 	out := []AttemptView{}
 	started := beforeID == ""
@@ -119,7 +113,6 @@ func (e *Engine) attemptsPage(beforeID string, limit int) []AttemptView {
 	return out
 }
 
-// attemptByID returns one attempt view (actor only).
 func (e *Engine) attemptByID(id string) (AttemptView, bool) {
 	view, ok := e.attempts[id]
 	if !ok {

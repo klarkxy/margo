@@ -62,8 +62,6 @@ var (
 	magpieModelsFly = map[magpieModelsCacheKey]*magpieModelsCall{}
 )
 
-// ResetMagpieCache clears in-process Magpie model-list caches and advances
-// the cache generation so in-flight requests cannot write stale snapshots back.
 func ResetMagpieCache() {
 	magpieCacheMu.Lock()
 	magpieCacheGen++
@@ -117,10 +115,6 @@ func DetectMagpie(ctx context.Context) (Provider, bool) {
 
 var magpieProbeTimeout = 2 * time.Second
 
-// magpieProbeTimeoutError reports an internal /api/hello identity-probe timeout
-// while the caller's context is still valid. It implements net.Error so the
-// service classifies it as transient and retries, without unwrapping to
-// context.DeadlineExceeded.
 type magpieProbeTimeoutError struct{ timeout time.Duration }
 
 func (e magpieProbeTimeoutError) Error() string {
@@ -255,11 +249,6 @@ func listMagpieModels(ctx context.Context, provider Provider, forceRefresh bool)
 	magpieCacheMu.Unlock()
 
 	go func() {
-		// Decouple the shared in-flight request from the first caller's
-		// cancellation so aborting one review never poisons concurrent healthy
-		// callers awaiting the same /v1/models fetch. Per-attempt timeouts are
-		// governed by listModelsAttemptCap (2m) so cold startups succeed and
-		// timeouts remain classified as transient listModelsTimeoutError.
 		models, err := fetchMagpieModelsWithRetry(context.WithoutCancel(ctx), provider)
 		magpieCacheMu.Lock()
 		if magpieModelsFly[key] == call {
@@ -312,11 +301,6 @@ func fetchMagpieModelsWithRetry(ctx context.Context, provider Provider) ([]Magpi
 	return nil, lastErr
 }
 
-// listModelsTimeoutError reports the per-attempt cap expiring while the
-// caller's context is still valid. It implements net.Error so the service
-// classifies it as transient, and deliberately does not unwrap to
-// context.DeadlineExceeded, which the service treats as the job's own
-// deadline and never retries.
 type listModelsTimeoutError struct{ timeout time.Duration }
 
 func (e listModelsTimeoutError) Error() string {
@@ -325,18 +309,8 @@ func (e listModelsTimeoutError) Error() string {
 func (e listModelsTimeoutError) Timeout() bool   { return true }
 func (e listModelsTimeoutError) Temporary() bool { return true }
 
-// listModelsAttemptCap bounds one listing attempt even when the caller's
-// own deadline is further out. /v1/models is a small JSON listing: two
-// minutes covers very cold gateway startups, and a response taking longer
-// is indistinguishable from a hang. Bounding the attempt keeps a hung
-// gateway from consuming an entire service job timeout, so the failure
-// stays classified as transient and the job gets retried.
 var listModelsAttemptCap = 2 * time.Minute
 
-// attemptTimeout caps one listing attempt. The caller's deadline always
-// rules when it is tighter; otherwise the attempt may run up to
-// listModelsAttemptCap, so responses arriving well after the old fixed
-// 15 second cap but within a realistic gateway startup time are accepted.
 func attemptTimeout(ctx context.Context) time.Duration {
 	timeout := listModelsAttemptCap
 	if deadline, ok := ctx.Deadline(); ok {

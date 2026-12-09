@@ -25,8 +25,6 @@ func ms(t time.Time) int64 {
 	return t.UnixMilli()
 }
 
-// writableDSN mirrors store.sqliteDSN without journal pragmas; it is used
-// only to fill the fixture database.
 func writableDSN(path string) string {
 	query := url.Values{}
 	query.Add("_pragma", "busy_timeout(5000)")
@@ -60,8 +58,6 @@ func execRaw(t *testing.T, db *sql.DB, query string, args ...any) {
 	}
 }
 
-// buildFixtureDB creates an empty schema-13 database from the frozen DDL
-// fixture and fills it with rows covering every importer mapping rule.
 func buildFixtureDB(t *testing.T) string {
 	t.Helper()
 	stateDir := t.TempDir()
@@ -89,7 +85,6 @@ func buildFixtureDB(t *testing.T) string {
 	d3 := store.Draft{ID: "testrepo-2-bbbbbbb-1", Owner: "TestOwner", Repo: "TestRepo", Number: 2, Title: "t3", Status: store.DraftStale, CreatedAt: base.Add(2 * time.Hour)}
 	insertDraft(d3.ID, d3.Owner, d3.Repo, 2, store.DraftStale, 0, base.Add(2*time.Hour), draftData(t, d3))
 
-	// The status column disagrees with the data JSON: the column must win.
 	d4 := store.Draft{ID: "testrepo-2-bbbbbbb-2", Owner: "TestOwner", Repo: "TestRepo", Number: 2, Title: "t4", Status: store.DraftOpen, CreatedAt: base.Add(3 * time.Hour)}
 	insertDraft(d4.ID, d4.Owner, d4.Repo, 2, store.DraftStale, 0, base.Add(3*time.Hour), draftData(t, d4))
 
@@ -112,33 +107,21 @@ func buildFixtureDB(t *testing.T) string {
 			id, kind, repo, number, head, status, stage, errText, model, modelSource, draftID, logDir, ms(createdAt), startedAt, finishedAt, request)
 	}
 
-	// j1: done watch job with usage, perf, publication and request params.
 	insertJob(1, jobKindWatch, "testowner/testrepo", 1, "aaaaaaa1", jobStatusDone, "save", nil, "m1", "config", "testrepo-1-aaaaaaa-2", "/logs/1", base.Add(10*time.Minute), ms(base.Add(11*time.Minute)), ms(base.Add(12*time.Minute)), `{"model":"x","effort":"high"}`)
 	execRaw(t, raw, `UPDATE jobs SET publish_status = ?, publish_error = ?, publish_warnings = ? WHERE id = 1`, jobPublishPosted, "", `["w1"]`)
 	execRaw(t, raw, `UPDATE jobs SET usage_uncached_input = 100, usage_cache_read = 200, usage_cache_write = 300, usage_output = 400, usage_reasoning = 500, usage_recorded = 1 WHERE id = 1`)
 	execRaw(t, raw, `UPDATE jobs SET perf_subprocs = 3, perf_subproc_cpu_ms = 1500, perf_peak_subprocs = 2, perf_tool_calls = 9, perf_tool_ms = 800, perf_samples = 4, perf_sys_cpu_sum = 120.5, perf_sys_cpu_peak = 55.5, perf_margo_cpu_peak = 12.5, perf_recorded = 1 WHERE id = 1`)
 
-	// j2: error job without usage/perf.
 	insertJob(2, jobKindQueued, "testowner/testrepo", 2, "bbbbbbb1", jobStatusError, "review", "boom", nil, nil, nil, nil, base.Add(19*time.Minute), ms(base.Add(20*time.Minute)), ms(base.Add(21*time.Minute)), "")
-	// j3: discarded watch job.
 	insertJob(3, jobKindWatch, "testowner/testrepo", 2, "bbbbbbb1", jobStatusDiscarded, nil, nil, nil, nil, nil, nil, base.Add(29*time.Minute), ms(base.Add(30*time.Minute)), ms(base.Add(31*time.Minute)), "")
-	// j4: canceled after starting.
 	insertJob(4, jobKindQueued, "testowner/testrepo", 2, "bbbbbbb1", jobStatusCanceled, nil, nil, nil, nil, nil, nil, base.Add(39*time.Minute), ms(base.Add(40*time.Minute)), ms(base.Add(41*time.Minute)), "")
-	// j5: canceled before starting.
 	insertJob(5, jobKindQueued, "testowner/testrepo", 3, nil, jobStatusCanceled, nil, nil, nil, nil, nil, nil, base.Add(49*time.Minute), nil, ms(base.Add(50*time.Minute)), "")
-	// j6: still running at import time.
 	insertJob(6, jobKindWatch, "testowner/testrepo", 3, "ccccccc1", jobStatusRunning, "review", nil, nil, nil, nil, nil, base.Add(59*time.Minute), ms(base.Add(60*time.Minute)), nil, "")
-	// j7: queued watch job, dropped.
 	insertJob(7, jobKindWatch, "testowner/testrepo", 4, "ddddddd1", jobStatusQueued, nil, nil, nil, nil, nil, nil, base.Add(69*time.Minute), nil, nil, "")
-	// j8 + j9: two queued manual jobs for the same PR; the newer request wins.
-	// The case difference keeps the partial unique index satisfied.
 	insertJob(8, jobKindQueued, "testowner/testrepo", 5, nil, jobStatusQueued, nil, nil, nil, nil, nil, nil, base.Add(70*time.Minute), nil, nil, `{"model":"old"}`)
 	insertJob(9, jobKindQueued, "TestOwner/testrepo", 5, nil, jobStatusQueued, nil, nil, nil, nil, nil, nil, base.Add(80*time.Minute), nil, nil, `{"model":"new","full":true}`)
-	// j10: a direct job.
 	insertJob(10, jobKindDirect, "testowner/testrepo", 1, "aaaaaaa1", jobStatusDone, nil, nil, nil, nil, nil, nil, base.Add(89*time.Minute), ms(base.Add(90*time.Minute)), ms(base.Add(91*time.Minute)), "")
-	// j11: queued yet started, and finished_at missing on a non-running job.
 	insertJob(11, jobKindQueued, "testowner/testrepo", 7, "eeeeeee1", jobStatusQueued, nil, nil, nil, nil, nil, nil, base.Add(99*time.Minute), ms(base.Add(100*time.Minute)), nil, "")
-	// j12: never-started direct job in an unexpected state.
 	insertJob(12, jobKindDirect, "testowner/testrepo", 8, nil, jobStatusQueued, nil, nil, nil, nil, nil, nil, base.Add(110*time.Minute), nil, nil, "")
 
 	execRaw(t, raw, `INSERT INTO pulls(repo, number, tracked, state) VALUES ('testowner/testrepo', 1, 1, 'open')`)
@@ -342,7 +325,6 @@ func TestImportPRDocs(t *testing.T) {
 		t.Errorf("PR2 findings = %#v", doc2.Findings)
 	}
 
-	// The newer of the two queued manual requests wins.
 	doc5, found, err := dst.LoadPR(state.NewPRKey("testowner", "testrepo", 5))
 	if err != nil || !found {
 		t.Fatalf("PR5 found=%v err=%v", found, err)
@@ -368,7 +350,6 @@ func TestImportPRDocs(t *testing.T) {
 		t.Errorf("PR7 request = %#v", doc7.Request)
 	}
 
-	// PRs that only ever had jobs get no document.
 	if _, found, err := dst.LoadPR(state.NewPRKey("testowner", "testrepo", 3)); err != nil || found {
 		t.Errorf("PR3 found=%v err=%v", found, err)
 	}

@@ -28,7 +28,6 @@ import (
 type Mode int
 
 const (
-	// ModeWorktree captures a diff but leaves head-side tools on the live working tree.
 	ModeWorktree Mode = iota
 	ModeRange
 	ModePR
@@ -76,22 +75,20 @@ type PriorFinding struct {
 }
 
 type ReviewInput struct {
-	Mode       Mode
-	RepoDir    string
-	MainDir    string
-	Base       string
-	Head       string
-	Diff       *diff.Set
-	PR         *PRRef
-	Rules      []RuleFile
-	MergeBase  string
-	Prior      []PriorFinding
-	Known      []finding.Finding
-	Since      string
-	Anchor     *diff.Set
-	FullReason string
-	// IncrementalReason records why an incremental review after a rebase or
-	// base change was produced instead of a full review.
+	Mode              Mode
+	RepoDir           string
+	MainDir           string
+	Base              string
+	Head              string
+	Diff              *diff.Set
+	PR                *PRRef
+	Rules             []RuleFile
+	MergeBase         string
+	Prior             []PriorFinding
+	Known             []finding.Finding
+	Since             string
+	Anchor            *diff.Set
+	FullReason        string
 	IncrementalReason string
 }
 
@@ -446,11 +443,6 @@ func propagateSensitiveExclusions(dst, src *diff.Set, includeMissing bool) {
 	}
 }
 
-// interdiffAfterRebase computes the subset of newSet (the full merge-base
-// diff of the pull request) whose files effectively changed since the last
-// published review at opts.Since, even though the pull request was rebased,
-// its base moved, or merge commits appeared. Returns nil with an error when
-// the old diff cannot be computed, so callers keep the full review.
 func interdiffAfterRebase(ctx context.Context, dir, remote string, opts PROptions, newSet *diff.Set) (*diff.Set, error) {
 	if opts.SinceMergeBase == "" {
 		return nil, fmt.Errorf("last review merge base is not recorded")
@@ -492,9 +484,6 @@ func interdiffAfterRebase(ctx context.Context, dir, remote string, opts PROption
 	return changed, nil
 }
 
-// normalizedPatch renders the review-relevant content of a file diff (status,
-// paths, and ordered hunk lines) without hunk header line numbers, so a
-// rebase that only shifts line numbers does not count as a change.
 func normalizedPatch(f *diff.File) string {
 	var b strings.Builder
 	b.WriteString(string(f.Status))
@@ -536,7 +525,6 @@ func prepareRange(ctx context.Context, dir string, opts Options) (*ReviewInput, 
 	return prepareCommittedRange(ctx, dir, baseSHA, headSHA, ModeRange, nil)
 }
 
-// PruneWorktrees prunes git worktree metadata and removes stale margo worktrees.
 func PruneWorktrees(ctx context.Context, repoDir string) {
 	cache, err := store.CacheDir()
 	if err != nil {
@@ -583,16 +571,12 @@ func prepareCommittedRange(ctx context.Context, dir, baseSHA, headSHA string, mo
 	}
 	_ = os.Chmod(path, 0o700)
 	cleanup := func() {
-		// Acquire the per-repo lock BEFORE starting command timeouts so
-		// waiting behind a long git fetch never exhausts cleanup budgets.
 		unlockCleanup, _ := lockRepo(context.Background(), dir)
 		defer unlockCleanup()
 		removeCtx, cancelRemove := context.WithTimeout(context.Background(), 30*time.Second)
 		_, _ = gitRun(removeCtx, dir, "worktree", "remove", "--force", path)
 		cancelRemove()
 		_ = os.RemoveAll(path)
-		// Use a fresh timeout for prune so a slow remove or RemoveAll cannot
-		// leave stale .git/worktrees metadata behind.
 		pruneCtx, cancelPrune := context.WithTimeout(context.Background(), 30*time.Second)
 		_, _ = gitRun(pruneCtx, dir, "worktree", "prune")
 		cancelPrune()
@@ -921,9 +905,6 @@ func loadRules(ctx context.Context, dir, base string) ([]RuleFile, error) {
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	// Preserve any complete records already parsed from cat-file stdout and fall
-	// back to per-file git show for the remaining paths so a single bad object
-	// cannot wipe out other repository rules.
 	for _, p := range paths[consumed:] {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -984,7 +965,6 @@ func parseBatchBlobs(rd io.Reader, paths []string) ([]RuleFile, int, error) {
 		if _, err := io.ReadFull(r, buf); err != nil {
 			return rules, i, fmt.Errorf("short cat-file payload for %s: %w", p, err)
 		}
-		// Consume trailing LF after object payload.
 		if b, err := r.ReadByte(); err != nil || b != '\n' {
 			return rules, i, fmt.Errorf("missing cat-file trailing newline for %s", p)
 		}

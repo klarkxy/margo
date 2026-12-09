@@ -191,8 +191,6 @@ func TestClientForModelMagpieNativeEndpointsSkipsDoctor(t *testing.T) {
 }
 
 func TestChooseProtocolChatOnlyVendorWithoutCache(t *testing.T) {
-	// Chat-only vendor: system and tools pass on chat, cache reports nothing anywhere.
-	// The fallback must stay on chat instead of jumping to the guessed responses endpoint.
 	results := []store.DoctorResult{
 		doctorResultForProtocol(ProtocolOpenAIResponses, false, false, false),
 		doctorResultForProtocol(ProtocolAnthropic, false, false, false),
@@ -472,7 +470,6 @@ func TestListModelsAttemptTimeoutRespectsCallerBudget(t *testing.T) {
 	defer server.Close()
 	provider := Provider{BaseURL: server.URL, APIKey: "k"}
 
-	// A caller with a generous deadline must not be cut at the fixed cap.
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	done := make(chan error, 1)
@@ -491,7 +488,6 @@ func TestListModelsAttemptTimeoutRespectsCallerBudget(t *testing.T) {
 		t.Fatal("request did not finish")
 	}
 
-	// Without a caller deadline the fixed cap still applies.
 	server2mu := make(chan struct{})
 	server2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		<-server2mu
@@ -521,8 +517,6 @@ func TestListModelsAttemptCapAppliesDespiteGenerousCallerDeadline(t *testing.T) 
 	}))
 	defer server.Close()
 	defer close(release)
-	// The caller's budget is generous, but the attempt must still be cut at
-	// the cap; a regression to "use the full caller budget" hangs here.
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	_, err := listMagpieModelsOnce(ctx, Provider{BaseURL: server.URL, APIKey: "k"})

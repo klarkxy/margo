@@ -171,8 +171,6 @@ func (e *HTTPError) Retryable() bool {
 	return e.StatusCode == 429 || e.StatusCode >= 500
 }
 
-// TransportError marks a provider request that failed in the network layer
-// before an HTTP response status was received.
 type TransportError struct{ Err error }
 
 func (e *TransportError) Error() string {

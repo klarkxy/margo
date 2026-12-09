@@ -58,9 +58,8 @@ func anthropicPayload(req Request) map[string]any {
 	return payload
 }
 
-// Anthropic allows at most 4 cache_control breakpoints per request.
-// The system prompt consumes 1 breakpoint, leaving 3 for messages
-// (up to 2 explicit prefix/history breakpoints + 1 rolling tail breakpoint).
+// Anthropic allows at most 4 cache_control breakpoints per request; the system
+// prompt uses 1, leaving 3 for messages.
 const maxAnthropicMessageBreakpoints = 3
 
 func anthropicMessages(messages []Message) []any {
@@ -117,7 +116,6 @@ func anthropicMessages(messages []Message) []any {
 				}
 				var b map[string]any
 				if len(p.Reasoning.Raw) > 0 && json.Unmarshal(p.Reasoning.Raw, &b) == nil {
-					// use the raw block verbatim
 				} else {
 					b = map[string]any{"type": "thinking", "thinking": p.Reasoning.Text, "signature": p.Reasoning.Signature}
 				}
@@ -129,7 +127,6 @@ func anthropicMessages(messages []Message) []any {
 		}
 		out = append(out, map[string]any{"role": m.Role, "content": blocks})
 	}
-	// Reserve 1 message slot for lastCacheable; keep up to 2 most recent explicit breakpoints.
 	limit := maxAnthropicMessageBreakpoints
 	if lastCacheable != nil {
 		limit--

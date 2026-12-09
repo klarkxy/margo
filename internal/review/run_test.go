@@ -526,7 +526,6 @@ func TestSurveyPlannerInvalidFallsBackToGroups(t *testing.T) {
 	if !plannerFailed || !directionReviewer {
 		t.Fatalf("plannerFailed=%v directionReviewer=%v agents=%v", plannerFailed, directionReviewer, result.Agents)
 	}
-	// Verify the fallback reviewer inherited survey history instead of restarting from scratch.
 	if len(streamer.requests) < 5 {
 		t.Fatalf("expected 5 requests, got %d", len(streamer.requests))
 	}
@@ -707,8 +706,6 @@ func timeoutTestInput(t *testing.T) *source.ReviewInput {
 	return &source.ReviewInput{Mode: source.ModeWorktree, RepoDir: dir, MainDir: dir, Base: "base", Diff: &diff.Set{Files: []*diff.File{makeFile("a/a.go"), makeFile("z/z.go")}}}
 }
 
-// selectiveBlockStreamer blocks requests whose task mentions "review group 2 of "
-// until the context is canceled; other requests finish immediately with one finding.
 type selectiveBlockStreamer struct{}
 
 func (s *selectiveBlockStreamer) Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.Event, error] {
@@ -758,8 +755,6 @@ func TestReviewTimeoutWaitingForSlotDoesNotCount(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer artifacts.Close()
-	// The only slot is held by another lane for 400ms, far beyond the 150ms
-	// timeout; if queueing time counted, the review would die before starting.
 	streamer := &sequenceStreamer{responses: [][]llm.Event{terminalEvents("", `{"findings":[]}`)}}
 	result, err := Run(context.Background(), Options{Input: timeoutTestInput(t), Client: streamer, Model: "fake", Plan: "groups", Timeout: 150 * time.Millisecond, Pool: pool, Artifacts: artifacts})
 	if err != nil {

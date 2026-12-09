@@ -88,7 +88,6 @@ func TestDaemonSmoke(t *testing.T) {
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
-	// A second instance must refuse on the lock.
 	if err := run(ctx, io.Discard, newGitHub, executor); !errors.Is(err, ErrAlreadyRunning) {
 		t.Fatalf("run second instance: %v, want %v", err, ErrAlreadyRunning)
 	}
@@ -120,8 +119,6 @@ func TestDaemonSmoke(t *testing.T) {
 
 func ms(t time.Time) int64 { return t.UnixMilli() }
 
-// buildLegacyDB creates a schema-versioned legacy margo.db inside stateDir
-// with one open draft and one finished job, then closes it.
 func buildLegacyDB(t *testing.T, stateDir string) {
 	t.Helper()
 	t.Cleanup(store.SetStateDirForTest(stateDir))
@@ -189,7 +186,6 @@ func TestMigrateLegacyFirstImport(t *testing.T) {
 	if err != nil || len(entries) == 0 {
 		t.Errorf("prs docs missing: %v", err)
 	}
-	// Second call is a no-op: the migrated DB is ignored, v2 files untouched.
 	lines = nil
 	if err := migrateLegacy(context.Background(), stateDir, testLogf(&lines)); err != nil {
 		t.Fatal(err)
@@ -204,7 +200,6 @@ func TestMigrateLegacyFirstImport(t *testing.T) {
 func TestMigrateLegacyCrashRecoveryReimports(t *testing.T) {
 	stateDir := migrateStateDir(t)
 	buildLegacyDB(t, stateDir)
-	// Simulate a crashed import: marker present, partial v2 files.
 	if err := os.MkdirAll(filepath.Join(stateDir, "prs"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -268,7 +263,6 @@ func TestMigrateLegacyMarkerWithoutDB(t *testing.T) {
 func TestMigrateLegacyStrayDBIgnored(t *testing.T) {
 	stateDir := migrateStateDir(t)
 	buildLegacyDB(t, stateDir)
-	// Simulate post-migration state: format.json exists, stray db reappears.
 	if err := os.WriteFile(filepath.Join(stateDir, "format.json"), []byte(`{"version":1}`), 0o600); err != nil {
 		t.Fatal(err)
 	}

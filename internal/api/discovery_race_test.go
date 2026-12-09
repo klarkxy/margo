@@ -9,10 +9,6 @@ import (
 	"testing"
 )
 
-// TestDiscoverDuringConcurrentServeWrites hammers atomic serve.json
-// replacement while discovery reads it; discovery must treat sharing
-// violations and partially written files as not-running rather than hard
-// errors.
 func TestDiscoverDuringConcurrentServeWrites(t *testing.T) {
 	state := t.TempDir()
 	infoPath := filepath.Join(state, "serve.json")

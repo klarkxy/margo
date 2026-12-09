@@ -274,7 +274,6 @@ func TestClientBlocksProtocolDowngradeRedirect(t *testing.T) {
 		t.Fatalf("plaintext server was hit %d times after https downgrade", plainHits.Load())
 	}
 
-	// Direct policy check for same-host https -> http downgrade.
 	origURL, _ := url.Parse("https://api.example.com/v1/messages")
 	downURL, _ := url.Parse("http://api.example.com/v1/messages")
 	err := checkRedirectPolicy(
@@ -320,7 +319,6 @@ func TestMagpieRequiresExplicitAuthorizationAndVerifiedLocalSettings(t *testing.
 	t.Setenv("XDG_CONFIG_HOME", xdgDir)
 	t.Setenv("MARGO_ALLOW_LOCAL_MAGPIE", "")
 
-	// 1. Without explicit opt-in, empty providers must NOT probe or use local Magpie.
 	if _, err := ProvidersForConfig(context.Background(), store.Config{}); err == nil {
 		t.Fatal("expected ProvidersForConfig to reject implicit local magpie without opt-in")
 	}
@@ -328,12 +326,10 @@ func TestMagpieRequiresExplicitAuthorizationAndVerifiedLocalSettings(t *testing.
 		t.Fatalf("expected 0 /api/hello probes without opt-in, got %d", helloHits.Load())
 	}
 
-	// 2. Even with opt-in, missing magpie/settings.json must NOT trust an unverified port.
 	if _, err := ProvidersForConfig(context.Background(), store.Config{AllowLocalMagpie: true}); err == nil {
 		t.Fatal("expected ProvidersForConfig to reject local magpie when settings.json is absent")
 	}
 
-	// 3. Write settings.json with mismatched instance_id -> must reject.
 	magpieDir := filepath.Join(xdgDir, "magpie")
 	if err := os.MkdirAll(magpieDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -347,7 +343,6 @@ func TestMagpieRequiresExplicitAuthorizationAndVerifiedLocalSettings(t *testing.
 		}
 	}
 
-	// 3a. Empty/whitespace instance_id in settings.json -> must reject without probing.
 	writeSettings("   ", "local-secret-key")
 	if _, err := ProvidersForConfig(context.Background(), store.Config{AllowLocalMagpie: true}); err == nil {
 		t.Fatal("expected ProvidersForConfig to reject empty magpie instance_id")
@@ -356,13 +351,11 @@ func TestMagpieRequiresExplicitAuthorizationAndVerifiedLocalSettings(t *testing.
 		t.Fatalf("expected 0 /api/hello probes when settings instance_id is empty, got %d", helloHits.Load())
 	}
 
-	// 3b. Mismatched instance_id -> must reject.
 	writeSettings("inst-different", "local-secret-key")
 	if _, err := ProvidersForConfig(context.Background(), store.Config{AllowLocalMagpie: true}); err == nil {
 		t.Fatal("expected ProvidersForConfig to reject mismatched magpie instance_id")
 	}
 
-	// 4. Matching instance_id + explicit config opt-in -> succeeds and uses local key.
 	writeSettings("inst-valid-123", "local-secret-key")
 	providers, err := ProvidersForConfig(context.Background(), store.Config{AllowLocalMagpie: true})
 	if err != nil {
@@ -372,7 +365,6 @@ func TestMagpieRequiresExplicitAuthorizationAndVerifiedLocalSettings(t *testing.
 		t.Fatalf("unexpected resolved magpie provider: %+v", providers)
 	}
 
-	// 4b. Already-constructed Client and ListMagpieModels re-verify /api/hello before sending keys/body.
 	client := &Client{Provider: Provider{
 		Name:       providers[0].Name,
 		Protocol:   ProtocolAnthropic,
@@ -402,7 +394,6 @@ func TestMagpieRequiresExplicitAuthorizationAndVerifiedLocalSettings(t *testing.
 	}
 	servedInstanceID.Store("inst-valid-123")
 
-	// 5. Env var opt-in works when config field is false.
 	t.Setenv("MARGO_ALLOW_LOCAL_MAGPIE", "1")
 	ResetMagpieCache()
 	providers, err = ProvidersForConfig(context.Background(), store.Config{})
@@ -413,7 +404,6 @@ func TestMagpieRequiresExplicitAuthorizationAndVerifiedLocalSettings(t *testing.
 		t.Fatalf("unexpected provider from env opt-in: %+v", providers)
 	}
 
-	// 6. Explicitly configured loopback provider works without AllowLocalMagpie.
 	t.Setenv("MARGO_ALLOW_LOCAL_MAGPIE", "")
 	explicitCfg := store.Config{
 		Providers: []store.ProviderConfig{{Name: "magpie", BaseURL: srv.URL}},
@@ -453,7 +443,6 @@ func TestVerifyMagpieIdentityTimeoutIsTransientNotDeadlineExceeded(t *testing.T)
 		t.Fatalf("expected transient net.Error timeout, got %T: %v", err, err)
 	}
 
-	// When the parent context itself expires first, preserve context.DeadlineExceeded.
 	magpieProbeTimeout = 2 * time.Second
 	parentCtx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
 	defer cancel()

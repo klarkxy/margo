@@ -9,14 +9,6 @@ import (
 	"github.com/klarkxy/margo/internal/api"
 )
 
-// TestMain isolates the user configuration and cache directories for the
-// whole package: tests resolve repository worktrees and debug artifacts
-// through the user cache, and must never touch the real directories of a
-// running service.
-//
-// It also stubs ensureService: the test binary ignores the "serve" argument
-// and would rerun this suite as a detached process, so no test may start a
-// real service. Tests that need a service inject their own stub.
 func TestMain(m *testing.M) {
 	ensureService = func(context.Context, string, time.Duration) (*api.Client, error) {
 		return nil, api.ErrNotRunning

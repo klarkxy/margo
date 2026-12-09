@@ -129,7 +129,6 @@ func TestGoModExcludesWinres(t *testing.T) {
 	if goModHasModule(data, "github.com/tc-hib/go-winres") {
 		t.Fatalf("go.mod must not depend on github.com/tc-hib/go-winres; run it via `go run github.com/tc-hib/go-winres@...`")
 	}
-	// Comments mentioning go-winres must not trigger a false positive.
 	if goModHasModule([]byte("module example.com/x\n// not go-winres; use go run github.com/tc-hib/go-winres@v0.3.3\n"), "github.com/tc-hib/go-winres") {
 		t.Fatal("comment mentioning go-winres should not fail")
 	}

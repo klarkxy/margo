@@ -136,7 +136,6 @@ func (m *Model) View(c *ui.Context) {
 	pal := paletteFor(dark)
 
 	ui.Themed(c, dohnaTheme(dark)).Fill().Background(pal.Canvas).Draw(func(p *ui.Painter, r ui.Rect) {
-		// Subtle Cyber-Pop halftone dot matrix in top-right corner
 		const step float32 = 14
 		maxW := min(float32(360), r.W*0.4)
 		maxH := min(float32(280), r.H*0.45)
@@ -197,10 +196,7 @@ func (m *Model) topBar(c *ui.Context, status api.Status, online bool, offlineLab
 		AlignItems(ui.Center).
 		Shrink(0).
 		Children(func() {
-			// Identity, quota details, and app actions share the flexible area;
-			// only the native window controls must never wrap or shrink.
 			ui.Row(c).Grow(1).Basis(0).MinWidth(0).Wrap().Gap(12).AlignItems(ui.Center).Children(func() {
-				// Slanted Magenta 'M' emblem with Acid Yellow hard shadow
 				ui.Box(c).
 					Size(34, 32).
 					Center().
@@ -353,8 +349,6 @@ func (m *Model) serviceVersionWarning(status api.Status) string {
 	}
 }
 
-// quotaBadge renders clickable slanted hourly & daily quota meters that jump directly
-// to Stage 04 (System Config -> Polling & Limits), eliminating a dedicated limits page.
 func (m *Model) quotaBadge(c *ui.Context, status api.Status) {
 	ui.Row(c).Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
 		m.quotaMeterButton(c, m.Text("quotaHour"), status.Watch.Hour, status.Watch.HourLimit, dohnaMagenta, dohnaYellow)
@@ -633,8 +627,6 @@ func (m *Model) tickerMetric(c *ui.Context, label string, count int, highlight u
 	})
 }
 
-// --- STAGE 01: UNIFIED REVIEW WORKBENCH (Enqueue + Queue + PR Inspector) ---
-
 func (m *Model) sidebar(c *ui.Context, attempts []engine.AttemptView, prs []engine.PRView, allGroups []RepoGroup, drafts []store.DraftSummary, access []gh.RepoAccess) []RepoGroup {
 	pal := dohnaPal(c)
 	cfgSnap, _ := m.ConfigAndMetrics()
@@ -647,7 +639,6 @@ func (m *Model) sidebar(c *ui.Context, attempts []engine.AttemptView, prs []engi
 		Padding(14).
 		Gap(10).
 		Children(func() {
-			// Manual PR Enqueue Box merged directly at top of Workbench sidebar
 			m.sidebarEnqueueBox(c, cfgSnap.Config)
 
 			attention := attentionItems(allGroups, access)

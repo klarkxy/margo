@@ -47,7 +47,6 @@ type metricsCacheState struct {
 	metrics      Metrics
 }
 
-// RepoInfo is the watcher surface the status endpoint needs.
 type RepoInfo interface {
 	RepoAccess() []gh.RepoAccess
 	CanWriteReview(owner, repo string) error
@@ -56,14 +55,13 @@ type RepoInfo interface {
 	Health() watch.Health
 }
 
-// Backend wires the API server to the runtime.
 type Backend struct {
 	Engine     *engine.Engine
 	Watcher    RepoInfo
 	GitHub     *gh.Client
 	Config     func() (store.Config, error)
 	ConfigFile *ConfigFile
-	Sampler    *perf.Sampler // nil ok
+	Sampler    *perf.Sampler
 }
 
 type Handler struct {
@@ -188,8 +186,7 @@ func cloneMetrics(m Metrics) Metrics {
 type ConfigFile struct {
 	Load func() (store.Config, string, error)
 	Save func(store.Config, string) (string, error)
-	// Raw returns the on-disk config bytes for unknown-key checks; nil skips them.
-	Raw func() ([]byte, error)
+	Raw  func() ([]byte, error)
 }
 
 func readConfigFile() ([]byte, error) {

@@ -21,7 +21,6 @@ func TestTelemetryKPIScopeAndLabels(t *testing.T) {
 		t.Fatalf("refresh: %v", err)
 	}
 
-	// Queued/running/canceled jobs must not count as failures or pull success rate down.
 	metrics := api.Metrics{
 		TotalJobs:         8,
 		DoneJobs:          3,
@@ -56,13 +55,11 @@ func TestTelemetryKPIScopeAndLabels(t *testing.T) {
 		}
 	}
 
-	// Zero finished jobs with queued jobs must show "--", not 0%.
 	queuedOnlyVal, queuedOnlySub := m.telemetrySuccessKPI(api.Metrics{TotalJobs: 2, QueuedJobs: 2}, loaded)
 	if queuedOnlyVal != "--" || !strings.Contains(queuedOnlySub, "0/0") || strings.Contains(queuedOnlySub, "Q 2") {
 		t.Fatalf("queued-only success KPI = (%q, %q)", queuedOnlyVal, queuedOnlySub)
 	}
 
-	// Speed is explicitly labeled end-to-end.
 	if !strings.Contains(strings.ToLower(m.Text("uAvgSpeed")), "end-to-end") {
 		t.Fatalf("en uAvgSpeed = %q, want end-to-end label", m.Text("uAvgSpeed"))
 	}
@@ -71,7 +68,6 @@ func TestTelemetryKPIScopeAndLabels(t *testing.T) {
 		t.Fatalf("speed KPI = (%q, %q)", speedVal, speedSub)
 	}
 
-	// Partial usage coverage uses finished jobs (2/4) so canceled jobs with usage don't dilute the gap.
 	tokVal, tokSub := m.telemetryTokensKPI(metrics, loaded)
 	if tokVal != "2.4K" || !strings.Contains(tokSub, "In 2.0K · Out 400") || strings.Contains(tokSub, "2/4") {
 		t.Fatalf("partial tokens KPI = (%q, %q)", tokVal, tokSub)
@@ -81,7 +77,6 @@ func TestTelemetryKPIScopeAndLabels(t *testing.T) {
 		t.Fatalf("usage gap banner = %q", gap)
 	}
 
-	// Missing usage for all finished jobs must not masquerade as zero tokens or 0% cache hit.
 	noUsage := api.Metrics{TotalJobs: 2, DoneJobs: 2, UsageJobs: 0, MissingUsageJobs: 2}
 	missTokVal, missTokSub := m.telemetryTokensKPI(noUsage, loaded)
 	if missTokVal != "--" || !strings.Contains(missTokSub, "2") {
@@ -92,7 +87,6 @@ func TestTelemetryKPIScopeAndLabels(t *testing.T) {
 		t.Fatalf("missing-usage cache KPI = %q, want '--'", missCacheVal)
 	}
 
-	// Unloaded initial state says loading instead of confirmed "no data" or "0/0".
 	unloaded := panelFreshness{}
 	loadLine, loadStale := m.telemetryFreshnessLine(unloaded)
 	if loadStale || !strings.Contains(loadLine, "Loading") {
@@ -107,7 +101,6 @@ func TestTelemetryKPIScopeAndLabels(t *testing.T) {
 		t.Fatalf("unloaded success KPI = (%q, %q)", loadSuccVal, loadSuccSub)
 	}
 
-	// Initial fetch error before any load must show "--" (not "Loading" or "0/0").
 	initErr := panelFreshness{err: errors.New("connection refused")}
 	errTokVal, errTokSub := m.telemetryTokensKPI(api.Metrics{}, initErr)
 	if errTokVal != "--" || errTokSub != "--" {
@@ -118,7 +111,6 @@ func TestTelemetryKPIScopeAndLabels(t *testing.T) {
 		t.Fatalf("initial-error success KPI = (%q, %q), want ('--', '--')", errSuccVal, errSuccSub)
 	}
 
-	// Legacy service responses (no usage_jobs/missing_usage_jobs) still display non-zero usage and cache rate.
 	legacy := api.Metrics{
 		TotalJobs:    1,
 		DoneJobs:     1,
@@ -134,7 +126,6 @@ func TestTelemetryKPIScopeAndLabels(t *testing.T) {
 		t.Fatalf("legacy cache KPI = %q, want 75.0%%", legCacheVal)
 	}
 
-	// Model/repo rows show "--" when UsageRuns == 0 and no legacy usage, and values when usage is present.
 	mTok, mCache := telemetryModelUsage(api.ModelMetrics{Model: "m1", Runs: 2, UsageRuns: 0})
 	if mTok != "--" || mCache != "--" {
 		t.Fatalf("missing-usage model row = (%q, %q), want ('--', '--')", mTok, mCache)
@@ -168,7 +159,6 @@ func TestTelemetryFreshnessStaleAndRecovery(t *testing.T) {
 		t.Fatalf("freshness line = (%q, stale=%v)", line, stale)
 	}
 
-	// Partial refresh failure marks metrics stale while retaining last good snapshot.
 	f.metricsErr = errors.New("metrics query failed")
 	if _, err := m.Refresh(context.Background()); err != nil {
 		t.Fatalf("partial-failure refresh: %v", err)
@@ -186,7 +176,6 @@ func TestTelemetryFreshnessStaleAndRecovery(t *testing.T) {
 		t.Fatalf("expected cached metrics to be retained, got %+v", cached)
 	}
 
-	// Recovery clears stale state.
 	f.metricsErr = nil
 	if _, err := m.Refresh(context.Background()); err != nil {
 		t.Fatalf("recovery refresh: %v", err)

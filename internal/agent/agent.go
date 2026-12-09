@@ -28,14 +28,13 @@ type Streamer interface {
 }
 
 type RunConfig struct {
-	Model      string
-	Effort     string
-	SessionID  string
-	System     string
-	Tools      []Tool
-	ToolChoice string
-	Finish     func(text string) (json.RawMessage, error)
-	// RetryFinish validates a parsed reply only while format retries remain.
+	Model           string
+	Effort          string
+	SessionID       string
+	System          string
+	Tools           []Tool
+	ToolChoice      string
+	Finish          func(text string) (json.RawMessage, error)
 	RetryFinish     func(json.RawMessage) error
 	MaxTurns        int
 	MaxTokens       int

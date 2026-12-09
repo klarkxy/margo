@@ -51,7 +51,6 @@ func (env Env) git(ctx context.Context, dir string, args ...string) (string, err
 	return out, nil
 }
 
-// sanitize replaces the paths of the machine that the result must not show.
 func (env Env) sanitize(s string) string {
 	for _, root := range []string{env.RepoDir, env.MainDir} {
 		if root == "" {
@@ -98,8 +97,6 @@ func splitLines(text string) []string {
 	return strings.Split(text, "\n")
 }
 
-// trimIncompleteUTF8 backs end off a split multi-byte UTF-8 character at the
-// tail without scanning earlier bytes that may already be invalid UTF-8.
 func trimIncompleteUTF8(s string, end int) int {
 	if end <= 0 || end >= len(s) || utf8.RuneStart(s[end]) {
 		return end
@@ -115,8 +112,6 @@ func trimIncompleteUTF8(s string, end int) int {
 	return end
 }
 
-// cutLines cuts text to at most budget bytes. The cut lands on a line
-// boundary when one fits so that a line does not end in the middle.
 func cutLines(text string, budget int) (string, bool) {
 	if budget <= 0 {
 		return "", text != ""

@@ -12,9 +12,6 @@ type poolWaiter struct {
 	granted bool
 }
 
-// poolLane groups all worker slots of one review/job so the pool can hand
-// free slots to the lane with the fewest active slots instead of letting one
-// large job monopolize the FIFO queue.
 type poolLane struct {
 	pool      *WorkerPool
 	active    int
@@ -26,12 +23,6 @@ type laneKey struct {
 	pool *WorkerPool
 }
 
-// WorkerPool bounds total concurrent LLM agent workers across one or more
-// review runs. Unlike a per-job cap, multiple jobs share the same pool so
-// idle slots from a small job (e.g. 2 directions) can immediately be used by
-// another job (e.g. 3 of 5 directions) while keeping total concurrency capped.
-//
-// Always construct WorkerPool with NewWorkerPool; the zero value has limit 0.
 type WorkerPool struct {
 	mu            sync.Mutex
 	limit         int
@@ -45,7 +36,6 @@ type WorkerPool struct {
 	notifyPending bool
 }
 
-// NewWorkerPool returns a WorkerPool with at least 1 slot.
 func NewWorkerPool(limit int) *WorkerPool {
 	if limit < 1 {
 		limit = 1
@@ -53,9 +43,6 @@ func NewWorkerPool(limit int) *WorkerPool {
 	return &WorkerPool{limit: limit}
 }
 
-// SetOnRelease registers a callback invoked asynchronously (coalesced and
-// non-reentrant) when a slot becomes available with no waiting acquirers (for
-// example, so the service loop can wake and claim another queued job).
 func (p *WorkerPool) SetOnRelease(fn func()) {
 	p.mu.Lock()
 	p.onRelease = fn
@@ -74,16 +61,6 @@ func (r *slotReservation) take() bool {
 	return r != nil && r.held.CompareAndSwap(true, false)
 }
 
-// Admit opens a lane for one review/job and binds it to the returned context.
-// If a slot is free and no waiter is queued, one slot is reserved for the
-// lane's first Acquire (same semantics as the former TryReserve). Otherwise
-// the lane is admitted without a reservation as long as fewer than limit
-// lanes are open, so a large job that saturates the slot queue cannot block
-// admission of other jobs. The returned closer is idempotent, must be called
-// once at job end, and returns an unconsumed reservation without firing
-// onRelease (avoiding empty-queue scheduler spin loops); when admissions were
-// refused since the last wake, closing a lane fires onRelease so a queued job
-// can be claimed.
 func (p *WorkerPool) Admit(ctx context.Context) (context.Context, func(), bool) {
 	if ctx.Err() != nil {
 		return ctx, func() {}, false
@@ -123,10 +100,6 @@ func (p *WorkerPool) Admit(ctx context.Context) (context.Context, func(), bool) 
 	return laneCtx, closer, true
 }
 
-// EnsureLane returns ctx unchanged (with a no-op closer) when it already
-// carries a lane of this pool; otherwise it opens a lane without a slot
-// reservation and without applying the open-lane admission limit, so direct
-// CLI reviews also participate in lane fairness.
 func (p *WorkerPool) EnsureLane(ctx context.Context) (context.Context, func()) {
 	if lane, ok := ctx.Value(laneKey{p}).(*poolLane); ok && lane.pool == p {
 		return ctx, func() {}
@@ -200,9 +173,6 @@ func (p *WorkerPool) dropGrantLocked(lane *poolLane) {
 	}
 }
 
-// Acquire blocks until a worker slot is available or ctx is canceled.
-// Waiters are served lane-fair: the waiter whose lane holds the fewest active
-// slots is served first, with ties broken in FIFO arrival order.
 func (p *WorkerPool) Acquire(ctx context.Context) error {
 	_, err := p.acquireLane(ctx)
 	return err
@@ -233,8 +203,6 @@ func (p *WorkerPool) acquireLane(ctx context.Context) (*poolLane, error) {
 	select {
 	case <-w.ch:
 		if err := ctx.Err(); err != nil {
-			// Context was canceled concurrently with slot handoff; return the
-			// slot immediately so the next waiter is not blocked.
 			p.releaseLane(lane)
 			return nil, err
 		}
@@ -242,8 +210,6 @@ func (p *WorkerPool) acquireLane(ctx context.Context) (*poolLane, error) {
 	case <-ctx.Done():
 		p.mu.Lock()
 		if w.granted {
-			// A Release/Resize handed a slot to us concurrently with ctx
-			// cancellation; return it immediately so no slot leaks.
 			p.releaseLaneLocked(lane)
 		} else {
 			for i, cand := range p.waiters {
@@ -260,10 +226,6 @@ func (p *WorkerPool) acquireLane(ctx context.Context) (*poolLane, error) {
 	}
 }
 
-// Release returns one acquired worker slot to the pool. Slots acquired
-// through acquireLane are returned with releaseLane instead, which pairs the
-// release with the exact lane; plain Release pairs the oldest outstanding
-// grant and exists for compatibility with direct Acquire callers.
 func (p *WorkerPool) Release() {
 	p.mu.Lock()
 	var lane *poolLane
@@ -349,9 +311,6 @@ func (p *WorkerPool) drainNotify() {
 	}
 }
 
-// Resize updates the pool's maximum concurrency at runtime (e.g. after config
-// hot-reload). Shrinking lets currently active workers finish without
-// interruption; growing immediately wakes queued waiters.
 func (p *WorkerPool) Resize(limit int) {
 	if limit < 1 {
 		limit = 1
@@ -370,28 +329,24 @@ func (p *WorkerPool) Resize(limit int) {
 	p.mu.Unlock()
 }
 
-// Limit returns the current maximum concurrency.
 func (p *WorkerPool) Limit() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.limit
 }
 
-// InUse returns the number of currently acquired worker slots.
 func (p *WorkerPool) InUse() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.inUse
 }
 
-// OpenLanes returns the number of currently open admission lanes.
 func (p *WorkerPool) OpenLanes() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.openLanes
 }
 
-// Available returns the number of currently free worker slots (never negative).
 func (p *WorkerPool) Available() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()

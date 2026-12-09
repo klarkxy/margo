@@ -13,24 +13,17 @@ import (
 )
 
 const (
-	// defaultMaxResults and hardMaxResults bound one page of search results.
 	defaultMaxResults = 100
 	hardMaxResults    = 500
-	// defaultContext and hardMaxContext bound the context lines of a search.
-	defaultContext = 0
-	hardMaxContext = 10
-	// defaultReadLines is how many lines a read returns without an end_line.
-	defaultReadLines = 2000
-	// maxLineChars is how many characters one line may contribute.
-	maxLineChars = 2000
-	// readFooterReserve keeps room for the continuation note of a read.
+	defaultContext    = 0
+	hardMaxContext    = 10
+	defaultReadLines  = 2000
+	maxLineChars      = 2000
 	readFooterReserve = 128
-	// binaryMatchPrefix and binaryMatchSuffix frame git grep's binary notice.
 	binaryMatchPrefix = "Binary file "
 	binaryMatchSuffix = " matches"
 )
 
-// rangeArgs are the arguments of the tools that read a line range of a file.
 type rangeArgs struct {
 	Path      string `json:"path"`
 	StartLine *int   `json:"start_line"`
@@ -46,14 +39,10 @@ func decodeRange(args json.RawMessage) (rangeArgs, error) {
 	return a, nil
 }
 
-// adjust renders one repaired argument as a note line.
 func adjust(name string, from, to any) string {
 	return fmt.Sprintf("[adjusted: %s %v -> %v]", name, from, to)
 }
 
-// repairRange normalizes a line range. A start_line below 1 becomes 1 and an
-// end_line before start_line swaps the two. A missing or zero end_line leaves
-// the upper bound open.
 func repairRange(start, end *int) (int, int, []string) {
 	var notes []string
 	s, e := 0, 0
@@ -71,9 +60,6 @@ func repairRange(start, end *int) (int, int, []string) {
 		s = 1
 	}
 	if end != nil && e < 0 {
-		// A negative end_line names no line of the file. The end of the range
-		// becomes the start line, so that the read does not fall through to
-		// the end of the file.
 		notes = append(notes, adjust("end_line", e, s))
 		e = s
 	}
@@ -85,8 +71,6 @@ func repairRange(start, end *int) (int, int, []string) {
 	return s, e, notes
 }
 
-// readWindow resolves the requested window against the length of the file. It
-// reports whether the window was cut short by the default line limit.
 func readWindow(start, end int, given bool, total int) (int, int, bool, error) {
 	if total == 0 {
 		if given && start > 1 {
@@ -111,7 +95,6 @@ func readWindow(start, end int, given bool, total int) (int, int, bool, error) {
 	return start, end, false, nil
 }
 
-// clipLine cuts a line that is longer than the per-line limit.
 func clipLine(text string) string {
 	if len(text) <= maxLineChars {
 		return text
@@ -127,11 +110,6 @@ func clipLine(text string) string {
 	return text[:i] + fmt.Sprintf("... (line truncated to %d chars)", maxLineChars)
 }
 
-// renderRead builds the output of read_file and read_base_file.
-//
-// The first line names the path and the window that is shown, the body keeps
-// the numbered-line format and the last line reports either the end of the
-// file or the cut that stopped the output.
 func renderRead(prefix string, lines []string, lo, hi, limit int, atEOF, limited bool, notes, extra []string) string {
 	total := len(lines)
 	var out strings.Builder
@@ -182,7 +160,6 @@ func renderRead(prefix string, lines []string, lo, hi, limit int, atEOF, limited
 	return out.String()
 }
 
-// notesText renders the repaired-argument notes that prefix an output.
 func notesText(notes []string) string {
 	if len(notes) == 0 {
 		return ""
@@ -305,8 +282,6 @@ func (env Env) readBaseContent(ctx context.Context, rel string) (string, error) 
 	})
 }
 
-// readHeadFile reads a file of the head version. It reports whether the
-// content came from the committed comparison base instead.
 func (env Env) readHeadFile(ctx context.Context, rel string) (string, bool, error) {
 	entry, err := env.cache.loadHead(ctx, rel, func(lctx context.Context) (cachedHeadFile, error) {
 		root, err := fileRoot(env.RepoDir)
@@ -342,8 +317,6 @@ func (env Env) readHeadFile(ctx context.Context, rel string) (string, bool, erro
 	return entry.content, entry.fromBase, nil
 }
 
-// fileStats reports the size of a file. It exists so that the model never has
-// to count characters with a regular expression.
 func (env Env) fileStats(ctx context.Context, raw json.RawMessage) (string, error) {
 	var a struct {
 		Path      string `json:"path"`
@@ -521,7 +494,6 @@ func (env Env) blame(ctx context.Context, raw json.RawMessage) (string, error) {
 	return capOutput(notesText(notes)+out, env.cap()), nil
 }
 
-// grepOptions are the resolved arguments of a search.
 type grepOptions struct {
 	pattern    string
 	glob       string
@@ -542,8 +514,6 @@ type grepArgs struct {
 	Offset     *int   `json:"offset"`
 }
 
-// parseGrepArgs resolves the arguments of a search and repairs the ones that
-// are out of range.
 func parseGrepArgs(raw json.RawMessage) (grepOptions, []string, error) {
 	var a grepArgs
 	if err := json.Unmarshal(raw, &a); err != nil {
@@ -608,8 +578,6 @@ func parseGrepArgs(raw json.RawMessage) (grepOptions, []string, error) {
 	return o, notes, nil
 }
 
-// grepEntry is one line of a content-mode search. A match carries the text of
-// the line, a context line only carries the text around a match.
 type grepEntry struct {
 	path  string
 	line  int
@@ -617,14 +585,12 @@ type grepEntry struct {
 	match bool
 }
 
-// grepUnit is one match together with the context lines around it.
 type grepUnit struct {
 	path    string
 	line    int
 	entries []grepEntry
 }
 
-// pathCount is the number of matches of one file in count mode.
 type pathCount struct {
 	path  string
 	count int
@@ -638,8 +604,6 @@ func (env Env) grep(ctx context.Context, raw json.RawMessage) (string, error) {
 	if o.glob != "" && dependencyGlob(o.glob) {
 		return env.grepDependencyFiles(ctx, o, notes)
 	}
-	// The colour of git must not reach the output: a repository that turns
-	// the colour on would otherwise put escape codes into every match.
 	args := []string{"-c", "color.ui=false", "-c", "color.grep=false", "grep", "--no-color", "-n", "-E"}
 	if o.ignoreCase {
 		args = append(args, "-i")
@@ -719,8 +683,6 @@ func (env Env) filterAllowedEntries(entries []grepEntry) []grepEntry {
 	return kept
 }
 
-// knownPaths lists the files a search covers. The list tells the parser where
-// the path of a line of git grep output ends.
 func (env Env) knownPaths(ctx context.Context, glob string) map[string]bool {
 	args := []string{"ls-files", "--cached", "--others", "--exclude-standard"}
 	if glob != "" {
@@ -737,12 +699,7 @@ func (env Env) knownPaths(ctx context.Context, glob string) map[string]bool {
 	return known
 }
 
-// parseGrepCounts splits the "path:count" lines of a count-mode search.
 func parseGrepCounts(out string) []pathCount {
-	// git grep -c may print "path:count", or, on some git versions, the
-	// "Binary file <path> matches" notice instead of a count for a file
-	// that contains a NUL. The notice is treated as at least one match.
-	// A later path:count for the same file, if both appear, wins.
 	seen := map[string]int{}
 	order := []string{}
 	add := func(path string, n int, replace bool) {
@@ -780,10 +737,6 @@ func parseGrepCounts(out string) []pathCount {
 	return counts
 }
 
-// parseGrepContent splits the output of a content-mode search into entries. A
-// match line looks like "path:line:text", a context line like "path-line-text"
-// and a binary match like "Binary file path matches". It reports whether a
-// line had more than one possible path.
 func parseGrepContent(out string, known map[string]bool) ([]grepEntry, bool) {
 	var entries []grepEntry
 	ambiguous := false
@@ -806,9 +759,6 @@ func parseGrepContent(out string, known map[string]bool) ([]grepEntry, bool) {
 	return entries, ambiguous
 }
 
-// parseBinaryGrepLine recognizes git grep's "Binary file <path> matches"
-// notice and distinguishes it from a text match on a file whose name starts
-// with "Binary file ".
 func parseBinaryGrepLine(raw string, known map[string]bool) (grepEntry, bool, bool) {
 	if !strings.HasPrefix(raw, binaryMatchPrefix) || !strings.HasSuffix(raw, binaryMatchSuffix) {
 		return grepEntry{}, false, false
@@ -828,10 +778,6 @@ func parseBinaryGrepLine(raw string, known map[string]bool) (grepEntry, bool, bo
 	return grepEntry{}, false, false
 }
 
-// parseGrepLine splits one line of search output. known holds the paths the
-// search covered; it tells a path that contains the separator apart from a
-// separator that belongs to the text of the line. A line with more than one
-// possible path is reported as ambiguous.
 func parseGrepLine(raw string, known map[string]bool) (grepEntry, bool, bool) {
 	var candidates []grepEntry
 	for i := 0; i < len(raw); i++ {
@@ -869,10 +815,6 @@ func parseGrepLine(raw string, known map[string]bool) (grepEntry, bool, bool) {
 	return best, true, true
 }
 
-// buildGrepUnits groups the entries of a content-mode search into one unit per
-// match. The units are ordered by path and by line number. Every context line
-// joins the match whose window holds it and that lies closest to it, so that
-// the lines of a file keep their order and no line is left behind.
 func buildGrepUnits(entries []grepEntry, contextLines int) []grepUnit {
 	sort.SliceStable(entries, func(i, j int) bool {
 		a, b := entries[i], entries[j]
@@ -929,10 +871,6 @@ func buildGrepUnits(entries []grepEntry, contextLines int) []grepUnit {
 	return units
 }
 
-// closestMatch returns the index of the match whose window holds a context
-// line and that lies closest to it. A line that no window holds returns -1.
-// The closest match keeps the lines of a file in ascending order: a context
-// line above a later match joins that later match and never the earlier one.
 func closestMatch(matchLines []int, line, contextLines int) int {
 	best := -1
 	bestDist := 0
@@ -955,8 +893,6 @@ func closestMatch(matchLines []int, line, contextLines int) int {
 	return best
 }
 
-// fitItems returns how many of the items of a page fit into the limit. The
-// header and the hint are rendered for the number of items on the page.
 func fitItems(sizes []int, head string, header func(int) string, hint func(int) string, limit int) int {
 	prefix := make([]int, len(sizes)+1)
 	for i, size := range sizes {
@@ -971,12 +907,10 @@ func fitItems(sizes []int, head string, header func(int) string, hint func(int) 
 	return 0
 }
 
-// grepContentHeader renders the header of a content-mode search.
 func grepContentHeader(total, files, shown, offset int) string {
 	return fmt.Sprintf("Found %d matches in %d files (showing %d, offset %d)", total, files, shown, offset)
 }
 
-// grepContentHint renders the continuation hint of a content-mode search.
 func grepContentHint(offset, end, total int) string {
 	if end >= total {
 		return ""
@@ -984,10 +918,6 @@ func grepContentHint(offset, end, total int) string {
 	return fmt.Sprintf("Showing matches %d-%d of %d. Use offset=%d to continue.\n", offset+1, end, total, end)
 }
 
-// renderGrepContent renders a content-mode search. The header reports the
-// totals, the body lists the matches with their context lines and the last
-// line points at the next page. A page that has matches left always shows at
-// least one of them, even when a single match does not fit into the limit.
 func renderGrepContent(o grepOptions, units []grepUnit, notes []string, limit int) string {
 	total := len(units)
 	files := map[string]bool{}
@@ -1023,10 +953,6 @@ func renderGrepContent(o grepOptions, units []grepUnit, notes []string, limit in
 	return head + header + "\n" + renderGrepUnits(page[:shown]) + hint
 }
 
-// renderOversizeGrepUnit renders a single match unit that could not fit on a
-// page in full. When the match line itself fits, it is kept intact and as much
-// surrounding context as fits is kept around it; only when the match line
-// itself exceeds the page budget is the match line cut.
 func renderOversizeGrepUnit(u grepUnit, offset, total, budget int) string {
 	ctxNote := fmt.Sprintf("[note: context around %s:%d truncated to fit one page; read the file for full context", u.path, u.line)
 	if offset+1 < total {
@@ -1084,8 +1010,6 @@ func renderOversizeGrepUnit(u grepUnit, offset, total, budget int) string {
 	return renderGrepMatch(u, room) + note
 }
 
-// renderGrepMatch renders the match of a unit. The text of the match is cut
-// so that the line stays inside the budget.
 func renderGrepMatch(u grepUnit, budget int) string {
 	for _, e := range u.entries {
 		if !e.match {
@@ -1101,7 +1025,6 @@ func renderGrepMatch(u grepUnit, budget int) string {
 	return ""
 }
 
-// cutText cuts text to at most budget bytes and marks the cut.
 func cutText(text string, budget int) string {
 	if budget <= 0 {
 		return ""
@@ -1118,7 +1041,6 @@ func cutText(text string, budget int) string {
 	return text[:end] + mark
 }
 
-// renderGrepUnits renders the entries of one page of a content-mode search.
 func renderGrepUnits(page []grepUnit) string {
 	var b strings.Builder
 	for _, u := range page {
@@ -1133,12 +1055,10 @@ func renderGrepUnits(page []grepUnit) string {
 	return b.String()
 }
 
-// grepFilesHeader renders the header of a files-mode search.
 func grepFilesHeader(total, shown, offset int) string {
 	return fmt.Sprintf("Found %d files (showing %d, offset %d)", total, shown, offset)
 }
 
-// grepFilesHint renders the continuation hint of a files-mode search.
 func grepFilesHint(offset, end, total int) string {
 	if end >= total {
 		return ""
@@ -1146,8 +1066,6 @@ func grepFilesHint(offset, end, total int) string {
 	return fmt.Sprintf("Showing files %d-%d of %d. Use offset=%d to continue.\n", offset+1, end, total, end)
 }
 
-// renderGrepFiles renders a files-mode search. A page that has files left
-// always shows at least one of them.
 func renderGrepFiles(o grepOptions, files []string, notes []string, limit int) string {
 	total := len(files)
 	offset := o.offset
@@ -1185,12 +1103,10 @@ func renderGrepFiles(o grepOptions, files []string, notes []string, limit int) s
 	return head + header + "\n" + b.String() + hint
 }
 
-// grepCountHeader renders the header of a count-mode search.
 func grepCountHeader(total, files, shown, offset int) string {
 	return fmt.Sprintf("Found %d matches in %d files (showing %d files, offset %d)", total, files, shown, offset)
 }
 
-// grepCountHint renders the continuation hint of a count-mode search.
 func grepCountHint(offset, end, total int) string {
 	if end >= total {
 		return ""
@@ -1198,8 +1114,6 @@ func grepCountHint(offset, end, total int) string {
 	return fmt.Sprintf("Showing files %d-%d of %d. Use offset=%d to continue.\n", offset+1, end, total, end)
 }
 
-// renderGrepCount renders a count-mode search. A page that has files left
-// always shows at least one of them.
 func renderGrepCount(o grepOptions, counts []pathCount, notes []string, limit int) string {
 	total := 0
 	for _, c := range counts {

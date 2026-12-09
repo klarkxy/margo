@@ -14,7 +14,7 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
-const DefaultMaxDebugFileBytes int64 = 10 << 20 // 10 MiB per debug JSONL stream
+const DefaultMaxDebugFileBytes int64 = 10 << 20
 
 type ArtifactsOptions struct {
 	Debug             bool
@@ -160,7 +160,6 @@ func (a *Artifacts) WriteJSON(name string, value any) error {
 	return os.WriteFile(filepath.Join(a.Dir, name), data, 0o600)
 }
 
-// WriteDebugJSON writes JSON artifacts only when debug logging is explicitly enabled.
 func (a *Artifacts) WriteDebugJSON(name string, value any) error {
 	if a == nil || !a.Debug {
 		return nil

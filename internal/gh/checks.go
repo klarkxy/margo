@@ -10,12 +10,9 @@ import (
 	"sync"
 )
 
-// ChecksState summarizes the CI status of one commit.
 type ChecksState int
 
 const (
-	// ChecksNone means no check runs and no commit statuses exist (or they
-	// cannot be read with the token in use).
 	ChecksNone ChecksState = iota
 	ChecksPending
 	ChecksFailed
@@ -36,11 +33,8 @@ func (s ChecksState) String() string {
 
 var checksUnreadableLogged sync.Map
 
-// HeadChecks combines the check runs and commit statuses of one commit.
-// Failed takes precedence over Pending. GitHub reports a combined status of
-// "pending" with an empty statuses array when no statuses exist, so state
-// alone never decides. A 403 or 404 means the token cannot read checks for
-// the repository; that is ChecksNone so missing scopes never block reviews.
+// GitHub reports a combined status of "pending" with an empty statuses array
+// when no statuses exist, so state alone never decides.
 func (c *Client) HeadChecks(ctx context.Context, owner, repo, sha string) (ChecksState, error) {
 	runsPath := fmt.Sprintf("/repos/%s/%s/commits/%s/check-runs?per_page=100", url.PathEscape(owner), url.PathEscape(repo), url.PathEscape(sha))
 	var runsPayload struct {

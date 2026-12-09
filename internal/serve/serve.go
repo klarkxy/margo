@@ -182,10 +182,6 @@ func pathExists(path string) (bool, error) {
 	return false, err
 }
 
-// migrateLegacy performs the first-start import of the legacy SQLite state
-// into the v2 file layout. The marker file import-in-progress makes crash
-// recovery possible: a leftover marker means a previous import was
-// interrupted and is redone from scratch.
 func migrateLegacy(ctx context.Context, stateDir string, logf func(format string, args ...any)) error {
 	marker := filepath.Join(stateDir, "import-in-progress")
 	dbPath := filepath.Join(stateDir, "margo.db")

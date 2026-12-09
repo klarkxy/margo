@@ -32,7 +32,6 @@ func SetStateDirForTest(dir string) func() {
 	}
 }
 
-// stateDirRename is replaceable in tests to simulate cross-device moves.
 var stateDirRename = os.Rename
 
 var stateResolution struct {
@@ -52,11 +51,6 @@ func resetStateResolution() {
 	stateResolution.Unlock()
 }
 
-// StateDir returns the persistent state directory holding margo.db,
-// serve.json and doctor.json. Unlike the cache dir it must survive cache
-// cleanups: on Windows it stays inside the cache dir (the user cache dir
-// already is the non-roaming local app data dir), on macOS it lives in the
-// application support dir and elsewhere in the XDG data dir.
 func StateDir() (string, error) {
 	testStateDir.RLock()
 	override := testStateDir.dir
@@ -64,8 +58,6 @@ func StateDir() (string, error) {
 	if override != "" {
 		return override, nil
 	}
-	// A test that isolates the cache dir keeps its state beside it, so tests
-	// sharing a process-wide temporary HOME do not share one database.
 	testCacheDir.RLock()
 	cacheOverride := testCacheDir.dir
 	testCacheDir.RUnlock()
@@ -125,10 +117,6 @@ func resolveStateDir() (string, error) {
 	return dir, nil
 }
 
-// migrateLegacyStateDir moves the persistent files from the legacy
-// cache-dir state location into the new state dir exactly once. When a
-// service still running from the legacy location holds serve.lock the
-// legacy dir is used for this process instead, so the two never split.
 func migrateLegacyStateDir(newDir string) (string, error) {
 	cache, err := CacheDir()
 	if err != nil {
@@ -144,10 +132,6 @@ func migrateLegacyStateDir(newDir string) (string, error) {
 	if _, err := os.Stat(filepath.Join(legacy, "margo.db")); errors.Is(err, os.ErrNotExist) {
 		return newDir, nil
 	}
-	// Serialize concurrent new processes on a migration lock in the new
-	// dir so a process racing an in-progress migration waits for it
-	// instead of falling back to the legacy dir and recreating an empty
-	// database there.
 	if err := os.MkdirAll(newDir, 0o700); err != nil {
 		return "", err
 	}
@@ -200,9 +184,6 @@ func samePath(a, b string) bool {
 	return aa == bb
 }
 
-// moveStateDBSet moves margo.db together with its WAL and SHM companions;
-// if any piece fails the pieces already moved are moved back so a half
-// moved set never survives.
 func moveStateDBSet(legacy, newDir string) error {
 	names := []string{"margo.db", "margo.db-wal", "margo.db-shm"}
 	moved := []string{}

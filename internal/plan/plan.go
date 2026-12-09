@@ -193,11 +193,6 @@ func firstPath(g Group) string {
 	return paths[0]
 }
 
-// Capped groups files like Groups but returns at most maxGroups groups. Over
-// the cap, it packs neighbouring groups across directories and doubles the
-// per-group budget, up to maxBudget, until the groups fit; if they still do
-// not, it drops the largest groups and returns them separately.
-// maxGroups <= 0 means no limit.
 func Capped(files []*diff.File, budget, maxBudget, maxGroups int) (kept, dropped []Group) {
 	if budget <= 0 {
 		budget = DefaultGroupDiffBudget
@@ -238,8 +233,6 @@ func Capped(files []*diff.File, budget, maxBudget, maxGroups int) (kept, dropped
 	return kept, dropped
 }
 
-// pack merges neighbouring groups, in path order, while each merged group
-// stays within budget.
 func pack(groups []Group, budget int) []Group {
 	var out []Group
 	size := 0

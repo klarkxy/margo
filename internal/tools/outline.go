@@ -139,14 +139,12 @@ func isOutlineLine(line string, allowMarkdownHeading bool) bool {
 	rest, hadMod := stripOutlineModifiers(trimmed)
 	for _, kw := range outlineKeywords {
 		if kw == "const " && !hadMod {
-			// Match `export const ...` (via hadMod) without matching every local `const`.
 			continue
 		}
 		if strings.HasPrefix(rest, kw) {
 			return true
 		}
 	}
-	// Match Java/C#/Kotlin-style modified class methods like `public void save() {`.
 	if hadMod && strings.Contains(rest, "(") &&
 		(strings.HasSuffix(rest, "{") || strings.HasSuffix(rest, "}") || strings.HasSuffix(rest, ")")) &&
 		!strings.HasPrefix(rest, "if ") && !strings.HasPrefix(rest, "if(") &&
@@ -159,8 +157,6 @@ func isOutlineLine(line string, allowMarkdownHeading bool) bool {
 	return false
 }
 
-// renderOutline renders a compact line-numbered skeleton of top-level
-// declarations and headings in [lo..hi] without external AST dependencies.
 func renderOutline(prefix string, lines []string, lo, hi, limit int, notes, extra []string) string {
 	total := len(lines)
 	relPath := strings.TrimPrefix(prefix, "base version of ")
@@ -201,7 +197,6 @@ func renderOutline(prefix string, lines []string, lo, hi, limit int, notes, extr
 		extraBuf.WriteString(n + "\n")
 	}
 	extraStr := extraBuf.String()
-	// Reserve budget for the final header + notes + extra lines.
 	headerReserve := len(notesStr) + len(fmt.Sprintf("%s [outline] (lines %d-%d of %d)\n", prefix, lo, hi, total)) + len(extraStr)
 
 	var body strings.Builder

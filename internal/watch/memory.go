@@ -2,8 +2,6 @@ package watch
 
 import "sync"
 
-// MemoryPullsCache is an in-memory PullsCache for runtimes that do not need
-// GitHub ETag persistence.
 type MemoryPullsCache struct {
 	mu    sync.Mutex
 	cache map[string]string
@@ -26,7 +24,6 @@ func (m *MemoryPullsCache) SavePullsCache(repo, cache string) error {
 	return nil
 }
 
-// Prune removes cached entries for repos not present in keep.
 func (m *MemoryPullsCache) Prune(keep map[string]bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

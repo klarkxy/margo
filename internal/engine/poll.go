@@ -16,15 +16,12 @@ import (
 	"github.com/klarkxy/margo/internal/watch"
 )
 
-// kickPoll schedules the first poll immediately.
 func (e *Engine) kickPoll(ctx context.Context) {
 	e.pollTimer = e.clock.AfterFunc(0, func() {
 		e.send(func() { e.startPoll(ctx) })
 	})
 }
 
-// schedulePoll arms the next poll timer; interval is the watch interval, or
-// min(interval, blocked) while paused.
 func (e *Engine) schedulePoll(ctx context.Context) {
 	if e.shutdown {
 		return
@@ -41,7 +38,6 @@ func (e *Engine) schedulePoll(ctx context.Context) {
 	})
 }
 
-// startPoll begins one poll cycle when none is running.
 func (e *Engine) startPoll(ctx context.Context) {
 	if e.shutdown || e.recoveryFailed || e.polling {
 		return
@@ -77,8 +73,6 @@ func (e *Engine) startPoll(ctx context.Context) {
 	}()
 }
 
-// openRepos are the lowercase repos of PRs the engine holds with observed
-// state open, plus repos of docs that have open drafts or a request.
 func (e *Engine) openRepos() map[string]bool {
 	open := map[string]bool{}
 	for key, pr := range e.prs {
@@ -97,7 +91,6 @@ func (e *Engine) openRepos() map[string]bool {
 	return open
 }
 
-// handlePollResult applies one finished poll inside the actor.
 func (e *Engine) handlePollResult(ctx context.Context, result watch.Result, err error) {
 	e.polling = false
 	if e.shutdown {
@@ -147,8 +140,6 @@ func (e *Engine) handlePollResult(ctx context.Context, result watch.Result, err 
 			e.logf("save pulls cache %s: %v", res.Repo, err)
 		}
 	}
-	// Vanished: close every PR of the repo the engine knows, including PRs
-	// only known from docs when they hold open work.
 	vanishedSet := map[string]bool{}
 	failed := map[string]error{}
 	for _, repo := range result.Vanished {
@@ -174,18 +165,13 @@ func (e *Engine) handlePollResult(ctx context.Context, result watch.Result, err 
 	e.watcher.ReconcileDone(watched, openNow, vanishedSet, unwatchedSet, failed)
 	e.watcher.RecordPoll(ctx, *outcome)
 	e.schedulePoll(ctx)
-	// A poll can change scope for every PR (access, discovery), so decide all.
 	e.decideAndDispatch(nil)
 }
 
-// hasOpenWork reports whether durable state holds an open draft or a request
-// for the PR.
 func (e *Engine) hasOpenWork(key state.PRKey) bool {
 	return e.book.HasOpenDraft(key) || e.book.Request(key) != nil
 }
 
-// applyRepoPulls upserts the observations of one repo fetch and closes PRs
-// that vanished from the open list.
 func (e *Engine) applyRepoPulls(res watch.RepoPulls, now time.Time) error {
 	seen := map[int]bool{}
 	for _, pull := range res.Pulls {
@@ -219,9 +205,6 @@ func (e *Engine) applyRepoPulls(res watch.RepoPulls, now time.Time) error {
 			continue
 		}
 		observedOpen := pr.obs != nil && pr.obs.State == "open"
-		// The PR is missing from the open list: it closed. PRs known only
-		// from docs (never observed, e.g. after a restart) close too when
-		// they hold an open draft or a request.
 		if !observedOpen && !(pr.obs == nil && e.hasOpenWork(key)) {
 			continue
 		}
@@ -235,10 +218,6 @@ func (e *Engine) applyRepoPulls(res watch.RepoPulls, now time.Time) error {
 	return firstErr
 }
 
-// closePull marks one PR closed: stops work, stales drafts, clears the
-// request, schedules deletion of the margo ref and updates the observation.
-// It returns the first durable-state failure so vanished repos can stay held
-// for reconciliation and poll caches are not updated prematurely.
 func (e *Engine) closePull(key state.PRKey) error {
 	pr := e.prs[key]
 	if pr == nil {

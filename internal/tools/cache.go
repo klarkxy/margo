@@ -21,9 +21,6 @@ type cacheFlight[T any] struct {
 	err      error
 }
 
-// fileReadCache stores immutable read-only head and base file contents for the
-// duration of a single review run and coalesces concurrent uncached reads of
-// the same path into a single disk or git operation.
 type fileReadCache struct {
 	mu           sync.RWMutex
 	head         map[string]cachedHeadFile

@@ -20,7 +20,6 @@ func TestToolChoiceNonePreservesToolsAcrossProtocols(t *testing.T) {
 	noneReq := baseReq
 	noneReq.ToolChoice = ToolChoiceNone
 
-	// OpenAI Chat
 	c1, c2 := openAIChatPayload(baseReq), openAIChatPayload(noneReq)
 	if !reflect.DeepEqual(c1["tools"], c2["tools"]) {
 		t.Fatalf("openai chat tools changed when ToolChoice=none")
@@ -29,7 +28,6 @@ func TestToolChoiceNonePreservesToolsAcrossProtocols(t *testing.T) {
 		t.Fatalf("expected openai chat tool_choice=none, got %v", c2["tool_choice"])
 	}
 
-	// OpenAI Responses
 	r1, r2 := openAIResponsesPayload(baseReq), openAIResponsesPayload(noneReq)
 	if !reflect.DeepEqual(r1["tools"], r2["tools"]) {
 		t.Fatalf("openai responses tools changed when ToolChoice=none")
@@ -38,7 +36,6 @@ func TestToolChoiceNonePreservesToolsAcrossProtocols(t *testing.T) {
 		t.Fatalf("expected openai responses tool_choice=none, got %v", r2["tool_choice"])
 	}
 
-	// Anthropic
 	a1, a2 := anthropicPayload(baseReq), anthropicPayload(noneReq)
 	if !reflect.DeepEqual(a1["tools"], a2["tools"]) {
 		t.Fatalf("anthropic tools changed when ToolChoice=none")

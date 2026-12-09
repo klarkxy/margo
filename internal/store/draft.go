@@ -104,7 +104,6 @@ type DraftSummary struct {
 	FullReason       string         `json:"full_reason,omitempty"`
 }
 
-// SummarizeDraft reduces a full draft to its list representation.
 func SummarizeDraft(draft Draft, posting bool) DraftSummary {
 	sum := DraftSummary{
 		ID:            draft.ID,

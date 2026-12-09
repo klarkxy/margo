@@ -35,21 +35,18 @@ func TestRefreshSkipsMetricsAndConfigWhileWindowHidden(t *testing.T) {
 		},
 	}
 	m := NewModel(fc)
-	// First refresh populates initial config even while hidden.
 	if _, err := m.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if fc.configCalls.Load() != 1 || fc.metricsCalls.Load() != 1 {
 		t.Fatalf("initial refresh calls: config=%d metrics=%d", fc.configCalls.Load(), fc.metricsCalls.Load())
 	}
-	// Subsequent refreshes while hidden skip Config and Metrics.
 	if _, err := m.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if fc.configCalls.Load() != 1 || fc.metricsCalls.Load() != 1 {
 		t.Fatalf("hidden refresh should skip config/metrics, got config=%d metrics=%d", fc.configCalls.Load(), fc.metricsCalls.Load())
 	}
-	// Once window becomes visible, Config and Metrics resume on demand.
 	m.SetWindowVisible(true)
 	if _, err := m.Refresh(context.Background()); err != nil {
 		t.Fatal(err)

@@ -13,8 +13,6 @@ import (
 
 var reconcileBackoffs = []time.Duration{5 * time.Second, 15 * time.Second, 30 * time.Second}
 
-// Run performs startup recovery and then runs the actor loop until ctx is
-// canceled, draining running attempts and in-flight publishes before returning.
 func (e *Engine) Run(ctx context.Context) error {
 	e.bgCancel()
 	e.bgCtx, e.bgCancel = context.WithCancel(ctx)
@@ -34,9 +32,6 @@ func (e *Engine) Run(ctx context.Context) error {
 	return nil
 }
 
-// recoverStartup loads the attempt log, appends interrupted for unfinished
-// attempts, builds PR entries and starts pending publish reconciliations. It
-// runs before the actor loop, so it may touch actor state directly.
 func (e *Engine) recoverStartup(ctx context.Context) string {
 	readiness := "ready"
 	now := e.clock.Now()
@@ -182,10 +177,8 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 		e.pr(key)
 	}
 
-	// Reload config and size the worker pool.
 	e.reloadConfig()
 
-	// Reconcile interrupted publishes.
 	if readiness != "recovery_failed" && e.publisher != nil {
 		for _, draftID := range e.book.PendingIntents() {
 			draft, err := e.book.LoadDraft(draftID)
@@ -295,7 +288,6 @@ func (e *Engine) recordReconciledPublish(draftID string, rec store.PostRecord) {
 	}
 }
 
-// pr returns the actor state of one PR, creating it when missing.
 func (e *Engine) pr(key state.PRKey) *prState {
 	pr, ok := e.prs[key]
 	if !ok {
@@ -305,7 +297,6 @@ func (e *Engine) pr(key state.PRKey) *prState {
 	return pr
 }
 
-// draftKey resolves a draft ID to its PR key via the book.
 func (e *Engine) draftKey(id string) (state.PRKey, error) {
 	draft, err := e.book.LoadDraft(id)
 	if err != nil {
@@ -314,8 +305,6 @@ func (e *Engine) draftKey(id string) (state.PRKey, error) {
 	return state.NewPRKey(draft.Owner, draft.Repo, draft.Number), nil
 }
 
-// send posts an event into the actor loop. Once the loop has exited the
-// event is dropped instead of blocking the caller forever.
 func (e *Engine) send(fn func()) {
 	select {
 	case e.events <- fn:
@@ -323,8 +312,6 @@ func (e *Engine) send(fn func()) {
 	}
 }
 
-// loop is the actor. Handlers re-decide and dispatch through
-// decideAndDispatch.
 func (e *Engine) loop(ctx context.Context) {
 	defer func() {
 		if e.shutdownGraceTimer != nil {

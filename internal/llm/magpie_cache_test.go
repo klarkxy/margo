@@ -51,7 +51,6 @@ func TestListMagpieModelsSingleflightCancelIsolation(t *testing.T) {
 		defer wg.Done()
 		models2, err2 = ListMagpieModels(context.Background(), provider)
 	}()
-	// Give caller 2 time to join the in-flight call, then cancel caller 1.
 	time.Sleep(30 * time.Millisecond)
 	cancel1()
 	close(release)
@@ -143,8 +142,6 @@ func TestClientForModelMagpieMissAndPenetrationError(t *testing.T) {
 		},
 	}
 
-	// 1. Cold miss for unknown model with explicit protocol should NOT issue a
-	// duplicate penetration request because the initial fetch was already live.
 	cfgWithProto := store.Config{
 		Providers: []store.ProviderConfig{
 			{Name: "magpie", BaseURL: srv.URL, Protocol: "openai-responses"},
@@ -157,14 +154,11 @@ func TestClientForModelMagpieMissAndPenetrationError(t *testing.T) {
 		t.Fatalf("cold miss sent %d /v1/models requests, want 1", hits.Load())
 	}
 
-	// 2. Now cache is warm with model-a; looking up model-b triggers a
-	// penetration refresh which fails with 500 -> must error (not run doctor).
 	failRefresh.Store(true)
 	if _, err := ClientForModel(context.Background(), cfg, "magpie/model-b"); err == nil {
 		t.Fatal("expected error when penetration refresh fails and protocol is unset")
 	}
 
-	// 3. With explicit protocol, penetration refresh failure adds a warning.
 	resolved, err := ClientForModel(context.Background(), cfgWithProto, "magpie/model-b")
 	if err != nil {
 		t.Fatalf("expected warning with explicit protocol, got error: %v", err)

@@ -26,7 +26,6 @@ func TestToolsSharedHeadReadCache(t *testing.T) {
 	if err != nil || !strings.Contains(out1, "line1") {
 		t.Fatalf("unexpected first read: %q, err=%v", out1, err)
 	}
-	// Remove file from disk; shared read-only cache serves repeated reads without touching disk.
 	if err := os.Remove(file); err != nil {
 		t.Fatal(err)
 	}
@@ -77,7 +76,6 @@ func TestFileReadCacheCoalescesConcurrentLoadsAndIsolatesCancel(t *testing.T) {
 		}()
 	}
 
-	// Give surviving waiters a moment to join the in-flight entry before canceling the first caller.
 	time.Sleep(15 * time.Millisecond)
 	cancelOne()
 	close(release)
@@ -152,7 +150,6 @@ func TestFileReadCacheRecoversLoaderPanicWithoutHangingWaiters(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "panic: boom") {
 		t.Fatalf("expected recovered panic error, got %v", err)
 	}
-	// Subsequent load for the same key must succeed cleanly after inflight cleanup.
 	got, err := c.loadBase(context.Background(), "panic.go", func(context.Context) (string, error) {
 		return "recovered\n", nil
 	})

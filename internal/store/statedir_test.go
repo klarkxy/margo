@@ -160,7 +160,6 @@ func TestMoveStateDBSetRollsBackOnFailure(t *testing.T) {
 	writeStateFiles(t, legacy)
 	undo := swapStateDirRename(func(a, b string) error {
 		if strings.HasSuffix(a, "margo.db-wal") && strings.Contains(b, "data") {
-			// Force the WAL copy fallback to fail by removing write permission target.
 			return &os.LinkError{Op: "rename", Old: a, New: b, Err: os.ErrInvalid}
 		}
 		return os.Rename(a, b)
@@ -169,7 +168,6 @@ func TestMoveStateDBSetRollsBackOnFailure(t *testing.T) {
 	if err := os.MkdirAll(newDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	// Make the copy fallback fail for the WAL by pre-creating a directory at the destination.
 	if err := os.MkdirAll(filepath.Join(newDir, "margo.db-wal"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -223,8 +221,6 @@ func TestMigrateLegacyStateDirErrorsWhenMovedButLockHeld(t *testing.T) {
 	if err := os.MkdirAll(newDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	// Simulate a completed migration whose legacy db vanished while an old
-	// service process still holds the legacy lock.
 	if err := os.WriteFile(filepath.Join(legacy, "MOVED.txt"), []byte("margo state moved to "+newDir+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -234,12 +230,9 @@ func TestMigrateLegacyStateDirErrorsWhenMovedButLockHeld(t *testing.T) {
 		t.Fatalf("test lock: %v held=%v", err, held)
 	}
 	defer func() { _ = lock.Unlock() }()
-	// Remove the legacy db so the fallback would recreate an empty one.
 	for _, name := range []string{"margo.db", "margo.db-wal", "margo.db-shm"} {
 		_ = os.Remove(filepath.Join(legacy, name))
 	}
-	// Without a legacy db present migration is a no-op; place one back to
-	// reach the lock-held path and verify the MOVED.txt guard errors instead.
 	if err := os.WriteFile(filepath.Join(legacy, "margo.db"), []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}

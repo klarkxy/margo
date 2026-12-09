@@ -70,7 +70,6 @@ type Metrics struct {
 	Perf              PerfTotals           `json:"perf"`
 }
 
-// PerfTotals aggregates the local-resource footprint across all attempts.
 type PerfTotals struct {
 	Jobs          int     `json:"jobs"`
 	Subprocs      int64   `json:"subprocs"`
@@ -79,7 +78,6 @@ type PerfTotals struct {
 	SysCPUPeak    float64 `json:"sys_cpu_peak"`
 }
 
-// outcomeClass maps an attempt outcome onto the legacy job-status classes.
 func outcomeClass(outcome string) string {
 	switch outcome {
 	case state.OutcomeSucceeded:
@@ -121,7 +119,6 @@ func usageTotal(u llm.Usage) int {
 	return u.Total()
 }
 
-// usageAgg mirrors the per-group SQL aggregation (metricsAggColumns).
 type usageAgg struct {
 	runs, errors, usageRuns int
 	usage                   llm.Usage
@@ -156,8 +153,6 @@ func (g *usageAgg) add(a engine.AttemptView, class string) {
 	}
 }
 
-// buildMetrics computes the metrics payload in memory from all engine
-// attempts, replicating the legacy SQL aggregations.
 func buildMetrics(attempts []engine.AttemptView, snap *engine.Snapshot, doctor []store.DoctorResult, docErr error) Metrics {
 	m := Metrics{
 		Doctor: make([]store.DoctorResult, len(doctor)),

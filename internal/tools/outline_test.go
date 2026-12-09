@@ -51,7 +51,6 @@ func TestReadFileOutlineEdgeCases(t *testing.T) {
 	dir := t.TempDir()
 	env := Env{RepoDir: dir}
 
-	// 1. Python comments must not be treated as Markdown headings.
 	py := "# Copyright 2026\n# helpers\ndef load():\n    return 1\n"
 	if err := os.WriteFile(filepath.Join(dir, "app.py"), []byte(py), 0o600); err != nil {
 		t.Fatal(err)
@@ -67,7 +66,6 @@ func TestReadFileOutlineEdgeCases(t *testing.T) {
 		t.Fatalf("python def missing from outline:\n%s", pyOut)
 	}
 
-	// 2. Markdown headings outside code fences are included; inside code fences ignored.
 	md := "# Title\n```python\n# not a heading\n```\n## Section\n"
 	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte(md), 0o600); err != nil {
 		t.Fatal(err)
@@ -83,7 +81,6 @@ func TestReadFileOutlineEdgeCases(t *testing.T) {
 		t.Fatalf("fenced comment leaked into markdown outline:\n%s", mdOut)
 	}
 
-	// 3. Modifiers (Java public class/method, Rust async fn & pub(crate)) and TOML section with inline comment.
 	javaSrc := "public class User {\n    public void save() {}\n}\n"
 	if err := os.WriteFile(filepath.Join(dir, "User.java"), []byte(javaSrc), 0o600); err != nil {
 		t.Fatal(err)
@@ -120,7 +117,6 @@ func TestReadFileOutlineEdgeCases(t *testing.T) {
 		t.Fatalf("toml sections with trailing comments missing:\n%s", tomlOut)
 	}
 
-	// 4. >2000 lines without end_line includes Use start_line=2001.
 	var big strings.Builder
 	for i := 1; i <= 2500; i++ {
 		if i == 1 || i == 2400 {
@@ -140,7 +136,6 @@ func TestReadFileOutlineEdgeCases(t *testing.T) {
 		t.Fatalf("missing continuation hint for >2000-line outline:\n%s", bigOut)
 	}
 
-	// 5. Byte-capped outline updates header end line to lastShown.
 	var dense strings.Builder
 	for i := 1; i <= 100; i++ {
 		dense.WriteString("func LongFunctionNameToFillCapQuickly() {}\n")

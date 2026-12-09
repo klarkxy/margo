@@ -207,10 +207,6 @@ type Config struct {
 	GitHub           GitHubConfig             `json:"github,omitempty"`
 }
 
-// IsolateUserDirsForTest redirects every environment variable the user
-// configuration, cache and magpie settings resolution consults to a test
-// temporary directory, so the test satisfies the testUserDirGuard isolation
-// requirement.
 func IsolateUserDirsForTest(t testing.TB) {
 	t.Helper()
 	dir := t.TempDir()
@@ -219,10 +215,6 @@ func IsolateUserDirsForTest(t testing.TB) {
 	}
 }
 
-// testUserDirGuard panics when a test resolves the real user configuration
-// or cache directory. Tests must isolate themselves with SetConfigDirForTest
-// or SetCacheDirForTest, or with IsolateUserDirsForTest, so nothing reads or
-// migrates the configuration of a running service.
 func testUserDirGuard(kind, dir string) {
 	if !testing.Testing() {
 		return

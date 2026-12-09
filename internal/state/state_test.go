@@ -130,7 +130,6 @@ func TestOpenEmptyDirWritesFormat(t *testing.T) {
 	if !strings.Contains(string(data), `"format": 1`) {
 		t.Errorf("format.json = %q", data)
 	}
-	// Reopening keeps the file.
 	if _, err := Open(dir); err != nil {
 		t.Fatal(err)
 	}
@@ -316,9 +315,9 @@ func TestOpenRemovesLeftoverTempFiles(t *testing.T) {
 		}
 	}
 	decoys := []string{
-		filepath.Join(dir, "regular.tmp"), // does not start with "."
-		filepath.Join(dir, ".hidden.txt"), // does not end with ".tmp"
-		filepath.Join(dir, "format.json"), // real file
+		filepath.Join(dir, "regular.tmp"),
+		filepath.Join(dir, ".hidden.txt"),
+		filepath.Join(dir, "format.json"),
 	}
 	for _, path := range decoys[:2] {
 		if err := os.WriteFile(path, []byte("keep"), 0o600); err != nil {
@@ -373,7 +372,6 @@ func TestLoadPRsCorruptFile(t *testing.T) {
 	if err := os.Remove(filepath.Join(prs, "o~r~1.json")); err != nil {
 		t.Fatal(err)
 	}
-	// Valid JSON whose content belongs in a different file name.
 	if err := os.WriteFile(filepath.Join(prs, "o~r~1.json"), []byte(`{"repo":"o/r","number":2,"drafts":[],"findings":[]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -467,8 +465,6 @@ func TestAppendScanAttemptsAcrossMonths(t *testing.T) {
 	jan1 := attemptEvent("a", time.Date(2024, 1, 15, 10, 0, 0, 0, time.UTC))
 	jan2 := attemptEvent("b", time.Date(2024, 1, 20, 10, 0, 0, 0, time.UTC))
 	feb := attemptEvent("c", time.Date(2024, 2, 15, 10, 0, 0, 0, time.UTC))
-	// Append out of order across months: the scan must follow the lexical
-	// file order first and the line order within each shard.
 	for _, ev := range []AttemptEvent{jan1, feb, jan2} {
 		if err := s.AppendAttempt(ev); err != nil {
 			t.Fatal(err)
@@ -501,7 +497,6 @@ func TestScanAttemptsTruncatedLastLine(t *testing.T) {
 	if err := s.AppendAttempt(attemptEvent("a", at)); err != nil {
 		t.Fatal(err)
 	}
-	// Simulate an interrupted write: a partial line without a newline.
 	path := filepath.Join(s.Dir(), "attempts", "2024-01.jsonl")
 	file, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
@@ -524,7 +519,6 @@ func TestScanAttemptsTruncatedLastLine(t *testing.T) {
 	if report.Skipped[0].File != "2024-01.jsonl" || report.Skipped[0].Line != 2 {
 		t.Errorf("skipped = %#v", report.Skipped[0])
 	}
-	// A new append terminates the partial line and starts on its own line.
 	if err := s.AppendAttempt(attemptEvent("b", at)); err != nil {
 		t.Fatal(err)
 	}

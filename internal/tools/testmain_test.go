@@ -5,10 +5,6 @@ import (
 	"testing"
 )
 
-// TestMain isolates the user configuration and cache directories for the
-// whole package: tests resolve repository worktrees and debug artifacts
-// through the user cache, and must never touch the real directories of a
-// running service.
 func TestMain(m *testing.M) {
 	dir, err := os.MkdirTemp("", "margo-testhome")
 	if err == nil {

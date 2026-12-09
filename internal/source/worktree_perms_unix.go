@@ -8,9 +8,6 @@ import (
 	"syscall"
 )
 
-// ensurePrivateDir creates dir with 0700 permissions (tightening existing
-// directories if needed) and verifies it is a real directory owned by the
-// current effective user with no group/other access bits.
 func ensurePrivateDir(dir string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err

@@ -52,7 +52,6 @@ func TestBuildMetricsSuccessRateAndUsageCoverage(t *testing.T) {
 	if len(m.ByRepo) != 1 || m.ByRepo[0].UsageRuns != 2 {
 		t.Fatalf("ByRepo usage runs = %+v, want UsageRuns=2", m.ByRepo)
 	}
-	// Recent: finished attempts plus canceled ones with usage content.
 	if len(m.Recent) != 5 {
 		t.Fatalf("len(Recent) = %d, want 5", len(m.Recent))
 	}

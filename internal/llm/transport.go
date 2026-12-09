@@ -14,8 +14,6 @@ import (
 	"github.com/klarkxy/margo/internal/providerurl"
 )
 
-// ValidateBaseURL enforces HTTPS for non-loopback provider endpoints and
-// rejects unsupported schemes, missing hosts, or embedded credentials.
 func ValidateBaseURL(rawURL string) (*url.URL, error) {
 	return providerurl.Validate(rawURL)
 }

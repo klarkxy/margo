@@ -19,8 +19,6 @@ var iconCache struct {
 	icons map[iconKey][]byte
 }
 
-// StatusIcon draws a small, antialiased top hat with a contrasting ribbon.
-// The transparent gap around the status badge keeps it legible on any panel.
 func StatusIcon(state State, dark bool) []byte {
 	iconCache.Lock()
 	defer iconCache.Unlock()
@@ -45,8 +43,6 @@ func StatusIcon(state State, dark bool) []byte {
 	case StateError:
 		badge = color.NRGBA{239, 72, 88, 255}
 	}
-	// Supersample only on cache misses. Averaging premultiplied samples avoids
-	// dark fringes at the transparent silhouette and badge edges.
 	const samples = 4
 	for y := 0; y < 32; y++ {
 		for x := 0; x < 32; x++ {
@@ -56,7 +52,6 @@ func StatusIcon(state State, dark bool) []byte {
 					px := float64(x) + (float64(sx)+0.5)/samples
 					py := float64(y) + (float64(sy)+0.5)/samples
 					var col color.NRGBA
-					// Slightly tapered crown, rounded brim, and a vivid hatband.
 					if py >= 5 && py < 22 && px >= 7+(py-5)*0.12 && px < 25-(py-5)*0.12 {
 						col = ink
 						if py >= 16 && py < 20 {

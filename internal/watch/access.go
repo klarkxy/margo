@@ -60,8 +60,6 @@ func (w *Watcher) UnclaimableRepos() []string {
 		}
 	}
 	holdUntilAccessible := func(repo string) {
-		// Readable private repos can run jobs without treating their absence
-		// from owner discovery as a reason to close their pulls.
 		status := w.repoAccess[repo]
 		if !w.pendingReconcile[repo] && !status.Blocked && status.ReadPulls != gh.AccessAvailable && status.WriteReview != gh.AccessAvailable {
 			repos = append(repos, repo)
@@ -76,10 +74,6 @@ func (w *Watcher) UnclaimableRepos() []string {
 	return repos
 }
 
-// writeReviewAvailable reports whether the review account is confirmed to
-// have write access to the repo. Locked conversations can only be reviewed
-// by collaborators, so unconfirmed access must treat locked pull requests as
-// ineligible.
 func (w *Watcher) WriteReviewAvailable(owner, repo string) bool {
 	w.mu.Lock()
 	status := w.repoAccess[strings.ToLower(owner+"/"+repo)]
@@ -97,8 +91,6 @@ func (w *Watcher) CanWriteReview(owner, repo string) error {
 	return fmt.Errorf("%w: review access for %s is blocked; check %s", runner.ErrRefused, status.Repo, status.SettingsURL)
 }
 
-// CheckRepoAccess runs the same read-only diagnosis as the daemon without
-// fetching, scheduling or modifying pulls. It does not require a database.
 func (w *Watcher) CheckRepoAccess(ctx context.Context, cfg store.Config) []gh.RepoAccess {
 	w.CheckWatchedRepoAccess(ctx, cfg, nil)
 	return w.RepoAccess()

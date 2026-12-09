@@ -18,7 +18,6 @@ type Env struct {
 	cache          *fileReadCache
 }
 
-// cap is the size limit of one tool result.
 func (env Env) cap() int {
 	if env.OutputCap <= 0 {
 		return 20000
@@ -40,8 +39,6 @@ func (t simpleTool) Call(ctx context.Context, args json.RawMessage) (string, err
 	return t.call(ctx, args)
 }
 
-// All lists the read-only tools. The order and the schemas are part of the
-// cached prompt prefix, so a new tool is appended at the end.
 func All(env Env) []agent.Tool {
 	if len(env.SensitivePaths) != 0 {
 		env.sensitive = make(map[string]bool, len(env.SensitivePaths))

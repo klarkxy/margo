@@ -18,11 +18,9 @@ const bookPostingLease = 5 * time.Minute
 
 type bookClaim struct {
 	token string
-	at    int64 // UnixMilli
+	at    int64
 }
 
-// Book holds every PR document in memory, indexes drafts by ID, and persists
-// each mutation through Store.SavePR before it becomes visible. Goroutine-safe.
 type Book struct {
 	mu      sync.Mutex
 	store   *Store
@@ -33,8 +31,6 @@ type Book struct {
 	version int64
 }
 
-// OpenBook loads every PR document and builds the draft index. A draft ID
-// present in two documents is an error. now defaults to time.Now.
 func OpenBook(s *Store, now func() time.Time) (*Book, error) {
 	if now == nil {
 		now = time.Now
@@ -124,8 +120,6 @@ func newBookToken() (string, error) {
 	return hex.EncodeToString(token[:]), nil
 }
 
-// bookTx accumulates clone mutations; commit persists each dirty document and
-// swaps it into memory only after the save succeeds.
 type bookTx struct {
 	book  *Book
 	docs  map[PRKey]*PRDoc
@@ -223,8 +217,6 @@ func findingKey(repo string, number int) PRKey {
 	return NewPRKey(owner, name, number)
 }
 
-// LoadDraft returns a copy of the draft, with Posting set when an active
-// claim exists.
 func (b *Book) LoadDraft(id string) (store.Draft, error) {
 	if err := validBookDraftID(id); err != nil {
 		return store.Draft{}, err
@@ -240,7 +232,6 @@ func (b *Book) LoadDraft(id string) (store.Draft, error) {
 	return out, nil
 }
 
-// PRFindings returns the ledger entries of one PR sorted by finding ID.
 func (b *Book) PRFindings(repo string, number int) ([]store.PRFinding, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -256,8 +247,6 @@ func (b *Book) PRFindings(repo string, number int) ([]store.PRFinding, error) {
 	return out, nil
 }
 
-// LatestPostedDraft returns the posted draft with the newest
-// (PostedAt, ReviewID) receipt.
 func (b *Book) LatestPostedDraft(owner, repo string, number int) (store.Draft, bool, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -283,7 +272,6 @@ func (b *Book) LatestPostedDraft(owner, repo string, number int) (store.Draft, b
 	return cloneDraft(best), true, nil
 }
 
-// HasDraftForHead reports whether the PR has an open or posted draft for head.
 func (b *Book) HasDraftForHead(owner, repo string, number int, head string) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -299,7 +287,6 @@ func (b *Book) HasDraftForHead(owner, repo string, number int, head string) bool
 	return false
 }
 
-// SaveDraft inserts or replaces a draft, replicating store.SaveDraft.
 func (b *Book) SaveDraft(d *store.Draft) error {
 	if d == nil {
 		return fmt.Errorf("draft is nil")
@@ -396,7 +383,6 @@ func (b *Book) saveDraft(d *store.Draft) error {
 	return nil
 }
 
-// ClaimDraft takes the posting lease of a draft.
 func (b *Book) ClaimDraft(id string) (store.Draft, string, error) {
 	if err := validBookDraftID(id); err != nil {
 		return store.Draft{}, "", err
@@ -438,7 +424,6 @@ func (b *Book) ClaimDraft(id string) (store.Draft, string, error) {
 	return store.Draft{}, "", fmt.Errorf("%w: %s", store.ErrDraftBusy, id)
 }
 
-// RenewClaim extends the posting lease when the token matches.
 func (b *Book) RenewClaim(id, token string) error {
 	if err := validBookDraftID(id); err != nil {
 		return err
@@ -456,7 +441,6 @@ func (b *Book) RenewClaim(id, token string) error {
 	return fmt.Errorf("draft claim is not held: %s", id)
 }
 
-// ReleaseDraft drops the posting lease when the token matches.
 func (b *Book) ReleaseDraft(id, token string) error {
 	if err := validBookDraftID(id); err != nil {
 		return err
@@ -470,7 +454,6 @@ func (b *Book) ReleaseDraft(id, token string) error {
 	return nil
 }
 
-// MarkDraftStale marks an open draft without a publish intent stale.
 func (b *Book) MarkDraftStale(id string) error {
 	if err := validBookDraftID(id); err != nil {
 		return err
@@ -496,8 +479,6 @@ func (b *Book) MarkDraftStale(id string) error {
 	return tx.commit()
 }
 
-// MarkPRDraftsStale marks every open draft of the PR without a publish
-// intent stale.
 func (b *Book) MarkPRDraftsStale(owner, repo string, number int) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -526,7 +507,6 @@ func (b *Book) MarkPRDraftsStale(owner, repo string, number int) error {
 	return tx.commit()
 }
 
-// MarkDraftPosted records an external publication receipt.
 func (b *Book) MarkDraftPosted(id string, record store.PostRecord) error {
 	if err := validBookDraftID(id); err != nil {
 		return err
@@ -553,8 +533,6 @@ func (b *Book) MarkDraftPosted(id string, record store.PostRecord) error {
 	return nil
 }
 
-// DiscardDraft discards an open or stale draft without an active claim or a
-// publish intent; an expired claim is cleared.
 func (b *Book) DiscardDraft(id string) error {
 	if err := validBookDraftID(id); err != nil {
 		return err
@@ -601,8 +579,6 @@ func (b *Book) DiscardDraft(id string) error {
 	return fmt.Errorf("%w: %s", store.ErrDraftBusy, id)
 }
 
-// claimedBookDraft returns the draft when its claim token matches, regardless
-// of lease expiry.
 func (b *Book) claimedBookDraft(id, token string) (PRKey, store.Draft, error) {
 	c, ok := b.claims[id]
 	key, doc, idx := b.findDraft(id)
@@ -612,7 +588,6 @@ func (b *Book) claimedBookDraft(id, token string) (PRKey, store.Draft, error) {
 	return key, doc.Drafts[idx], nil
 }
 
-// BeginPublish records the publish intent of a claimed draft.
 func (b *Book) BeginPublish(id, token string, intent store.PublishIntent) (store.PublishIntent, error) {
 	intentID, err := newBookToken()
 	if err != nil {
@@ -657,8 +632,6 @@ func (b *Book) BeginPublish(id, token string, intent store.PublishIntent) (store
 	return intent, nil
 }
 
-// updateUnconfirmedPublish applies fn to the draft when the claim token and
-// the unconfirmed publish intent match.
 func (b *Book) updateUnconfirmedPublish(id, token, publishID string, fn func(draft *store.Draft)) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -702,8 +675,6 @@ func (b *Book) MarkPublishRateLimited(id, token, publishID string) error {
 	})
 }
 
-// CancelPublish drops the publish intent; a rejected intent first copies its
-// dropped findings into the retry drops.
 func (b *Book) CancelPublish(id, token, publishID string) error {
 	return b.updateUnconfirmedPublish(id, token, publishID, func(draft *store.Draft) {
 		intent := draft.PublishIntent
@@ -743,7 +714,6 @@ func upsertFindingEntry(doc *PRDoc, entry store.PRFinding, updatedAtMs, reviewID
 			row.UpdatedAt = time.UnixMilli(updatedAtMs).UTC()
 		}
 		if reviewID == 0 && updatedAtMs <= oldUpdated {
-			// keep last_review_id
 		} else {
 			row.LastReviewID = reviewID
 		}
@@ -773,7 +743,6 @@ func setFindingStatus(doc *PRDoc, findingID, status, head string, updatedAtMs, r
 			row.UpdatedAt = time.UnixMilli(updatedAtMs).UTC()
 		}
 		if reviewID == 0 && updatedAtMs <= oldUpdated {
-			// keep last_review_id
 		} else {
 			row.LastReviewID = reviewID
 		}
@@ -781,8 +750,6 @@ func setFindingStatus(doc *PRDoc, findingID, status, head string, updatedAtMs, r
 	}
 }
 
-// FinishPublish records the publication receipt and the finding ledger of a
-// claimed draft, replicating store.FinishPublish.
 func (b *Book) FinishPublish(id, token string, record store.PostRecord, entries []store.PRFinding, keepIntent bool) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -863,8 +830,6 @@ func repairBookComment(doc *PRDoc, draftID string, entry store.PRFinding) error 
 	return nil
 }
 
-// SavePublishEffects records label and resolution reply progress of the
-// unconfirmed publish intent.
 func (b *Book) SavePublishEffects(id, token, publishID string, labelsSynced bool, pendingReplies map[string]int64, complete bool) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -892,8 +857,6 @@ func (b *Book) SavePublishEffects(id, token, publishID string, labelsSynced bool
 	return tx.commit()
 }
 
-// UpsertPRFindings inserts or replaces finding records with the current time
-// and no review association.
 func (b *Book) UpsertPRFindings(entries []store.PRFinding) error {
 	keys := make([]PRKey, len(entries))
 	for i, entry := range entries {
@@ -923,7 +886,6 @@ func (b *Book) UpsertPRFindings(entries []store.PRFinding) error {
 	return tx.commit()
 }
 
-// SetPRFindingStatus updates the status of one ledger entry when present.
 func (b *Book) SetPRFindingStatus(repo string, number int, findingID, status, head string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -948,8 +910,6 @@ func (b *Book) SetPRFindingStatus(repo string, number int, findingID, status, he
 	return tx.commit()
 }
 
-// ListDraftSummaries returns bounded draft summaries newest first, in the
-// same order and cursor semantics as store.ListDraftSummaries.
 func (b *Book) ListDraftSummaries(limit int, beforeCreatedAt int64, beforeID string) ([]store.DraftSummary, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -991,8 +951,6 @@ func (b *Book) ListDraftSummaries(limit int, beforeCreatedAt int64, beforeID str
 	return out, nil
 }
 
-// DraftsVersion combines the mutation counter with the number of active
-// non-expired posting claims so callers observe lease expiry.
 func (b *Book) DraftsVersion() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -1006,7 +964,6 @@ func (b *Book) DraftsVersion() string {
 	return fmt.Sprintf("%d-%d", b.version, activeCount)
 }
 
-// Request returns the pending manual request of one PR, or nil.
 func (b *Book) Request(k PRKey) *Request {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -1018,8 +975,6 @@ func (b *Book) Request(k PRKey) *Request {
 	return &r
 }
 
-// SetRequest sets the pending manual request of one PR, creating the doc when
-// missing.
 func (b *Book) SetRequest(k PRKey, r Request) error {
 	if err := ValidatePRKey(k); err != nil {
 		return err
@@ -1034,8 +989,6 @@ func (b *Book) SetRequest(k PRKey, r Request) error {
 	return t.commit()
 }
 
-// ClearRequest drops the pending manual request of one PR. It is a no-op
-// when there is none.
 func (b *Book) ClearRequest(k PRKey) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -1050,8 +1003,6 @@ func (b *Book) ClearRequest(k PRKey) error {
 	return t.commit()
 }
 
-// SetTracked marks the PR doc tracked; a no-op when already tracked or when
-// no doc exists.
 func (b *Book) SetTracked(k PRKey) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -1066,9 +1017,6 @@ func (b *Book) SetTracked(k PRKey) error {
 	return t.commit()
 }
 
-// Facts returns the durable decision facts of one PR: the tracked bit,
-// whether any draft is posted, and the lowercase heads with an open or
-// posted draft.
 func (b *Book) Facts(k PRKey) (tracked, hasPostedDraft bool, reviewedHeads map[string]bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -1089,7 +1037,6 @@ func (b *Book) Facts(k PRKey) (tracked, hasPostedDraft bool, reviewedHeads map[s
 	return tracked, hasPostedDraft, reviewedHeads
 }
 
-// Keys returns the keys of all PR docs, sorted.
 func (b *Book) Keys() []PRKey {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -1106,7 +1053,6 @@ func (b *Book) Keys() []PRKey {
 	return keys
 }
 
-// PendingIntents returns the IDs of drafts with a publish intent, sorted.
 func (b *Book) PendingIntents() []string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -1122,7 +1068,6 @@ func (b *Book) PendingIntents() []string {
 	return ids
 }
 
-// HasOpenDraft reports whether the PR has any draft in open status.
 func (b *Book) HasOpenDraft(k PRKey) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()

@@ -27,7 +27,6 @@ func TestEvalLinksResolvesJunction(t *testing.T) {
 	mkJunction(t, outside, link)
 	got, err := EvalLinks(filepath.Join(link, "file.txt"))
 	if err != nil {
-		// file.txt does not exist; resolution must still fail at the target
 		if !strings.Contains(filepath.ToSlash(filepath.Dir(got)), filepath.ToSlash(outside)) {
 			t.Logf("resolution error is fine for missing leaf: %v", err)
 		}
@@ -75,7 +74,6 @@ func TestEvalLinksJunctionInsidePointsOutside(t *testing.T) {
 	mkJunction(t, outside, link)
 	resolved, err := EvalLinks(filepath.Join(link, "x"))
 	if err == nil {
-		// x does not exist; but if it resolved anyway the target must be outside
 		if !strings.HasPrefix(filepath.ToSlash(resolved), filepath.ToSlash(outside)) {
 			t.Fatalf("junction escape not resolved: %q", resolved)
 		}

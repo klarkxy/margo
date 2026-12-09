@@ -13,7 +13,6 @@ import (
 	"github.com/klarkxy/margo/internal/watch"
 )
 
-// fakeClock is a manual clock whose AfterFunc timers fire on Advance.
 type fakeClock struct {
 	mu     sync.Mutex
 	now    time.Time
@@ -60,8 +59,6 @@ func (c *fakeClock) AfterFunc(d time.Duration, f func()) (stop func() bool) {
 	}
 }
 
-// Advance moves time forward, firing every due timer at its scheduled time
-// so decisions observe the clock as of the timer deadline.
 func (c *fakeClock) Advance(d time.Duration) {
 	c.mu.Lock()
 	target := c.now.Add(d)
@@ -90,7 +87,6 @@ func (c *fakeClock) Advance(d time.Duration) {
 	}
 }
 
-// fakeWatcher scripts poll results.
 type fakeWatcher struct {
 	mu              sync.Mutex
 	results         []watch.Result
@@ -218,8 +214,6 @@ func (w *fakeWatcher) checksCallCount() int {
 
 func (w *fakeWatcher) BlockedInterval() time.Duration { return time.Minute }
 
-// fakeExecutor blocks each run until the test releases it or the attempt is
-// canceled.
 type fakeExecutor struct {
 	mu       sync.Mutex
 	started  chan Attempt
@@ -302,7 +296,6 @@ func (x *fakeExecutor) waitCanceled(t *testing.T, id string) {
 	}
 }
 
-// finish completes one attempt with the result.
 func (x *fakeExecutor) finish(id string, result ExecResult) {
 	x.mu.Lock()
 	ch := x.release[id]
@@ -312,7 +305,6 @@ func (x *fakeExecutor) finish(id string, result ExecResult) {
 	}
 }
 
-// awaitStarted waits for the next started attempt.
 func (h *harness) awaitStarted() Attempt {
 	h.t.Helper()
 	select {
@@ -333,7 +325,6 @@ func (h *harness) expectNoStart() {
 	}
 }
 
-// waitFinish blocks until the attempt's finish event has been processed.
 func (h *harness) waitFinish(id string) AttemptView {
 	h.t.Helper()
 	deadline := time.Now().Add(8 * time.Second)
@@ -348,14 +339,12 @@ func (h *harness) waitFinish(id string) AttemptView {
 	return AttemptView{}
 }
 
-// finishAndWait releases one attempt and waits for its finish processing.
 func (h *harness) finishAndWait(id string, result ExecResult) AttemptView {
 	h.t.Helper()
 	h.exec.finish(id, result)
 	return h.waitFinish(id)
 }
 
-// fakePublisher records auto-posts and reconciles.
 type fakePublisher struct {
 	mu           sync.Mutex
 	posts        chan string
@@ -401,7 +390,6 @@ func (p *fakePublisher) Reconcile(ctx context.Context, draftID, intentID string)
 	return err
 }
 
-// harness bundles an engine with fakes.
 type harness struct {
 	t         *testing.T
 	engine    *Engine
@@ -480,7 +468,6 @@ func (h *harness) start() {
 	go func() { h.done <- h.engine.Run(h.ctx) }()
 }
 
-// barrier waits until the actor processed everything posted so far.
 func (h *harness) barrier() {
 	h.t.Helper()
 	done := make(chan struct{})
@@ -497,8 +484,6 @@ func (h *harness) barrier() {
 	}
 }
 
-// releasePoll releases the in-flight poll and waits until its result event
-// is fully processed.
 func (h *harness) releasePoll() {
 	h.t.Helper()
 	select {
@@ -515,7 +500,6 @@ func (h *harness) releasePoll() {
 	h.barrier()
 }
 
-// awaitPollStarted waits for a poll to begin.
 func (h *harness) awaitPollStarted() {
 	h.t.Helper()
 	select {
@@ -525,7 +509,6 @@ func (h *harness) awaitPollStarted() {
 	}
 }
 
-// advance moves the clock and then waits for the actor to settle.
 func (h *harness) advance(d time.Duration) {
 	h.t.Helper()
 	h.clock.Advance(d)
@@ -546,7 +529,6 @@ func (h *harness) stop() {
 	}
 }
 
-// pullResult scripts one repo fetch in a poll result.
 func pullResult(repo, owner, repoName string, pulls ...gh.Pull) watch.Result {
 	return watch.Result{
 		Me: "me",

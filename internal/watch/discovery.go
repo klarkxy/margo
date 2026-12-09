@@ -101,8 +101,6 @@ func (w *Watcher) refreshDiscoveredRepos(ctx context.Context, cfg store.Config, 
 
 const unknownVisibilityGrace = 10 * time.Minute
 
-// UnknownVisibilityGrace bounds how long a repo of unknown visibility is
-// probed before its pulls are reconciled.
 const UnknownVisibilityGrace = unknownVisibilityGrace
 
 func (w *Watcher) recordOwnerVisibility(owner string, repos []gh.Repo, openRepos []string, wasAuthoritative bool) error {
@@ -290,7 +288,6 @@ func (w *Watcher) effectiveWatchReposLocked(cfg store.Config) []store.RepoConfig
 			}
 			out = append(out, entry)
 		}
-		// Owner listings only prove visibility, not deletion.
 		for key, status := range w.repoAccess {
 			repoOwner, _, ok := splitRepo(key)
 			if !ok || !status.Blocked || !strings.EqualFold(repoOwner, owner) || listed[key] || seen[key] || excluded[key] ||
@@ -328,9 +325,6 @@ func (w *Watcher) configuredWatchRepoLocked(cfg store.Config, name string) bool 
 			return true
 		}
 	}
-	// A recovered watch job can predate discovery in this process, or belong
-	// to a private repository whose access probe confirmed it is still alive
-	// even when owner listings omitted it.
 	repoKey := strings.ToLower(name)
 	for _, watched := range WatchedOwners(cfg) {
 		if !strings.EqualFold(watched, owner) {

@@ -14,7 +14,6 @@ import (
 	"testing"
 )
 
-// initRepo creates a git repository with one commit and returns its path.
 func initRepo(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -425,7 +424,6 @@ func TestReadFileChecksLogicalAndResolvedLinkPaths(t *testing.T) {
 	}
 }
 
-// grepRepo builds a repository with two files that hold the same pattern.
 func grepRepo(t *testing.T) string {
 	t.Helper()
 	dir := initRepo(t)
@@ -861,7 +859,6 @@ func linkJunction(target, link string) error {
 	return nil
 }
 
-// grepLineNumbers lists the line numbers of the search output of one file.
 func grepLineNumbers(t *testing.T, out, path string) []int {
 	t.Helper()
 	var got []int
@@ -1187,7 +1184,6 @@ func TestParseGrepCountsReadsBinaryMatchNotices(t *testing.T) {
 	if len(got) != 2 || got[0] != (pathCount{path: "assets/logo.bin", count: 1}) || got[1] != (pathCount{path: "ok.txt", count: 1}) {
 		t.Fatalf("binary notice was dropped: %#v", got)
 	}
-	// A path:count for the same file is more precise than the notice.
 	got = parseGrepCounts("Binary file assets/logo.bin matches\nassets/logo.bin:3\n")
 	if len(got) != 1 || got[0] != (pathCount{path: "assets/logo.bin", count: 3}) {
 		t.Fatalf("path:count should replace the notice: %#v", got)
