@@ -104,7 +104,7 @@ func TestExplanationTablesCoverPolicyStatesInAllLanguages(t *testing.T) {
 		}
 	}
 
-	for _, key := range []string{"errOutcome_interrupted", "suggestRepos", "suggestLimits", "suggestModel", "suggestTimeout"} {
+	for _, key := range []string{"errOutcome_interrupted", "errPublish_failed", "suggestRepos", "suggestLimits", "suggestModel", "suggestTimeout"} {
 		for _, lang := range []string{"zh", "ja", "en"} {
 			if stringTable[lang][key] == "" {
 				t.Errorf("missing %s text for %q", lang, key)
@@ -181,8 +181,36 @@ func TestHeroExplanationsUseValidActions(t *testing.T) {
 		view.Last = &attempt
 		item := PRItem{Repo: "o/r", Number: 7, View: view, Badge: BadgeError}
 		tt := ui.NewTester(func(c *ui.Context) { m.heroPRCard(c, item) }, 900, 360)
-		if _, ok := tt.AccessByRole(ui.RoleButton, m.Text("suggestTimeout")); !ok {
-			t.Error("timeout error does not offer the timeout adjustment action")
+		if err := tt.Click(m.Text("suggestTimeout")); err != nil {
+			t.Fatalf("timeout error does not offer the timeout adjustment action: %v", err)
+		}
+		if m.ActivePage() != PageConfig || m.ConfigSubPage() != ConfigSubPolling {
+			t.Fatalf("timeout suggestion opened page=%d sub=%d, want config/polling", m.ActivePage(), m.ConfigSubPage())
+		}
+	})
+
+	t.Run("publish failure explains auto-post error without bogus retry", func(t *testing.T) {
+		view := testPRView("o/r", 7)
+		attempt := testAttempt("pub-fail", "o/r", 7, state.OutcomeSucceeded)
+		attempt.Publish = &state.Publication{Status: "failed", Error: "403 Forbidden"}
+		view.Last = &attempt
+		item := PRItem{Repo: "o/r", Number: 7, View: view, Badge: BadgeError}
+		tt := ui.NewTester(func(c *ui.Context) { m.heroPRCard(c, item) }, 900, 360)
+		if !tt.HasText(m.Text("errPublish_failed")) {
+			t.Fatalf("hero did not explain auto-post failure: %q", tt.Texts())
+		}
+		if tt.HasText(m.Text("errClass_internal")) {
+			t.Fatalf("publish failure mislabeled as internal error: %q", tt.Texts())
+		}
+		sidebar := ui.NewTester(func(c *ui.Context) { m.sidebarItemCard(c, item, false) }, 420, 200)
+		if !sidebar.HasText(m.Text("errPublish_failed")) {
+			t.Fatalf("sidebar did not explain auto-post failure: %q", sidebar.Texts())
+		}
+		if _, ok := sidebar.AccessByRole(ui.RoleButton, m.Text("manualTrigger")); ok {
+			t.Fatal("sidebar publish failure offers bogus manual review trigger")
+		}
+		if got := m.attentionLine(Attention{Kind: AttentionFailed, Repo: "o/r", Number: 7, Item: item}); got != m.Text("errPublish_failed") {
+			t.Fatalf("attentionLine = %q, want %q", got, m.Text("errPublish_failed"))
 		}
 	})
 

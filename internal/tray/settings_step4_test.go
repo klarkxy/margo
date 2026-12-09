@@ -2,6 +2,7 @@ package tray
 
 import (
 	"context"
+	"net/http"
 	"testing"
 	"time"
 
@@ -185,5 +186,125 @@ func TestRepoPathFieldStaysOpenWhileEditingAndCommitsOnBlur(t *testing.T) {
 		if a.Role == ui.RoleTextField && a.Value == "x" {
 			t.Fatalf("path editor still rendered after save: %#v", a)
 		}
+	}
+}
+
+func TestDiscardChangesWhileEditingTextFieldDoesNotAutoSave(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Watch.Owners = []string{"alice"}
+	f := &fakeClient{status: api.Status{Language: "en", APIVersion: api.APIVersion}, cfg: cfg, hasCfg: true}
+	m := NewModel(f)
+	m.SetActivePage(PageRepos)
+	m.SetWindowVisible(true)
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	view := ui.NewTester(m.View, 1180, 760)
+	clickTestFieldPlaceholder(t, view, "org-or-user")
+	view.Type(", bob")
+	view.Frame()
+	if err := view.Click(m.Text("cfgDiscardReload")); err != nil {
+		t.Fatalf("click discard changes: %v", err)
+	}
+	view.Frame()
+	if !m.confirmReload {
+		t.Fatal("discard confirmation dialog did not open")
+	}
+	if f.saveCalls != 0 {
+		t.Fatalf("clicking discard changes auto-saved the edited field: saveCalls=%d owners=%v", f.saveCalls, f.cfg.Watch.Owners)
+	}
+}
+
+func TestNavigatingAwayFromFocusedCfgFieldAutoSaves(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Watch.Owners = []string{"alice"}
+	f := &fakeClient{status: api.Status{Language: "en", APIVersion: api.APIVersion}, cfg: cfg, hasCfg: true}
+	m := NewModel(f)
+	m.SetActivePage(PageRepos)
+	m.SetWindowVisible(true)
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	redraw := make(chan struct{}, 2)
+	m.Redraw = func() {
+		select {
+		case redraw <- struct{}{}:
+		default:
+		}
+	}
+	view := ui.NewTester(m.View, 1180, 760)
+	clickTestFieldPlaceholder(t, view, "org-or-user")
+	view.Type(", bob")
+	view.Frame()
+	if err := view.Click(m.Text("navWorkbench")); err != nil {
+		t.Fatalf("click workbench nav tab: %v", err)
+	}
+	select {
+	case <-redraw:
+	case <-time.After(time.Second):
+		t.Fatal("navigating away from edited field did not trigger auto-save")
+	}
+	if f.saveCalls != 1 || len(f.cfg.Watch.Owners) != 2 || f.cfg.Watch.Owners[1] != "bob" {
+		t.Fatalf("saveCalls=%d owners=%v, want [alice bob]", f.saveCalls, f.cfg.Watch.Owners)
+	}
+}
+
+func TestConfigRepairModeExposesAndSavesRepair(t *testing.T) {
+	cfg := store.DefaultConfig()
+	f := &configReadClient{
+		fakeClient: fakeClient{status: api.Status{Language: "en", APIVersion: api.APIVersion}},
+		snapshot:   api.ConfigSnapshot{Config: cfg, Revision: "current"},
+		err:        &api.Error{Status: http.StatusBadRequest, Message: "invalid idle_timeout"},
+	}
+	m := NewModel(f)
+	m.SetActivePage(PageConfig)
+	m.SetWindowVisible(true)
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	redraw := make(chan struct{}, 2)
+	m.Redraw = func() {
+		select {
+		case redraw <- struct{}{}:
+		default:
+		}
+	}
+	view := ui.NewTester(m.View, 1180, 760)
+	if !view.HasText(m.Text("cfgSaveRepair")) {
+		t.Fatalf("repair mode missing explicit save button: %q", view.Texts())
+	}
+	if err := view.Click(m.Text("cfgSaveRepair")); err != nil {
+		t.Fatalf("click save repair: %v", err)
+	}
+	select {
+	case <-redraw:
+	case <-time.After(time.Second):
+		t.Fatal("repair save did not complete")
+	}
+	if f.saveCalls != 1 {
+		t.Fatalf("repair saveCalls=%d, want 1", f.saveCalls)
+	}
+}
+
+func TestCustomModelIsVisibleAndOpensEditor(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Model = "//klarkxy/deepseek-v4.1-flash"
+	f := &fakeClient{status: api.Status{Language: "en", APIVersion: api.APIVersion}, cfg: cfg, hasCfg: true}
+	m := NewModel(f)
+	m.SetActivePage(PageConfig)
+	m.SetConfigSubPage(ConfigSubModel)
+	m.SetWindowVisible(true)
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	view := ui.NewTester(m.View, 1180, 760)
+	if !view.HasText("//klarkxy/deepseek-v4.1-flash") {
+		t.Fatalf("active custom model not visible on model settings page: %q", view.Texts())
+	}
+	if err := view.Click("//klarkxy/deepseek-v4.1-flash"); err != nil {
+		t.Fatalf("click custom model pill: %v", err)
+	}
+	if !m.customModelOpen {
+		t.Fatal("clicking custom model pill did not open custom model input")
 	}
 }

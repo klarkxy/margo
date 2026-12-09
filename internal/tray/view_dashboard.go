@@ -309,45 +309,49 @@ func (m *Model) cfgField(c *ui.Context, key, label string, value *string, placeh
 	if commit == nil {
 		commit = m.autoSaveForm
 	}
-	if m.cfgFieldFocus == nil {
-		m.cfgFieldFocus = map[string]bool{}
-	}
-	if m.cfgFieldValue == nil {
-		m.cfgFieldValue = map[string]string{}
+	if m.cfgActiveFields == nil {
+		m.cfgActiveFields = map[string]*cfgFieldEdit{}
 	}
 	field := dohnaField(c, label, value, placeholder).OnSubmit(func() {
-		m.cfgFieldValue[key] = *value
+		if entry := m.cfgActiveFields[key]; entry != nil {
+			entry.start = *value
+		}
 		commit()
 	})
 	changed := field.Changed()
 	focused := field.Focused()
-	wasFocused := m.cfgFieldFocus[key]
-	startValue, hadStart := m.cfgFieldValue[key]
-	if focused && !hadStart {
-		startValue = *value
-		m.cfgFieldValue[key] = startValue
-		hadStart = true
+	entry := m.cfgActiveFields[key]
+	if focused {
+		if entry == nil {
+			entry = &cfgFieldEdit{key: key, start: *value}
+			m.cfgActiveFields[key] = entry
+		}
+		entry.value = value
+		entry.commit = commit
+		entry.seen = true
 	}
 	if changed {
 		m.markConfigEdited()
 	}
-	if wasFocused && !focused && hadStart && *value != startValue {
-		commit()
-	}
-	m.cfgFieldFocus[key] = focused
-	if !focused {
-		delete(m.cfgFieldValue, key)
+	if !focused && entry != nil {
+		delete(m.cfgActiveFields, key)
+		if !m.cfgDiscardPressed && !m.confirmReload && m.confirmAutoPost == nil && *value != entry.start {
+			commit()
+		}
 	}
 	return field
 }
 
 func (m *Model) renderConfigSaveActions(c *ui.Context, dirty bool, savedMsg string) {
+	saving := m.configSaveInFlight()
+	repair := m.canRepairConfigForm()
+	incompleteRepo := m.hasIncompleteWatchedRepo()
 	switch {
-	case m.configSaveInFlight():
+	case saving:
 		dohnaSticker(c, m.Text("cfgSaving"), dohnaMagenta, dohnaPureWhite, -1.5)
 	case dirty:
 		reason := ""
-		if m.hasIncompleteWatchedRepo() {
+		if incompleteRepo {
 			reason = m.Text("cfgRepoPathNeeded")
 		} else if err := m.ActionError(); err != nil {
 			reason = firstLine(err.Error())
@@ -358,9 +362,18 @@ func (m *Model) renderConfigSaveActions(c *ui.Context, dirty bool, savedMsg stri
 	case savedMsg != "":
 		dohnaSticker(c, savedMsg, dohnaLime, dohnaInk, -1.5)
 	}
-	if dirty && dohnaButton(c, m.Text("cfgDiscardReload"), variantSecondary).Clicked() {
-		if action := m.requestConfigReload(); action != nil {
-			m.Run(action)
+	if repair && dohnaButton(c, m.Text("cfgSaveRepair"), variantPrimary).Disabled(saving || incompleteRepo).Clicked() {
+		m.saveForm()
+	}
+	if dirty {
+		discardBtn := dohnaButton(c, m.Text("cfgDiscardReload"), variantSecondary)
+		if discardBtn.Pressed() {
+			m.cfgDiscardPressed = true
+		}
+		if discardBtn.Clicked() {
+			if action := m.requestConfigReload(); action != nil {
+				m.Run(action)
+			}
 		}
 	}
 }
@@ -515,7 +528,6 @@ func (m *Model) reposPage(c *ui.Context) {
 			grokModel := store.GrokPresetModel(m.cfgForm.Providers)
 
 			ui.Row(c).FillWidth().Gap(24).AlignItems(ui.Start).Wrap().IgnoreInput(!canSave).AccessDisabled(!canSave).Children(func() {
-				// Left Control Rail: manual repo entry + scope and role rules
 				ui.Column(c).Width(340).MinWidth(280).Gap(16).Children(func() {
 					ui.Column(c).
 						FillWidth().
@@ -684,7 +696,6 @@ func (m *Model) reposPage(c *ui.Context) {
 						})
 				})
 
-				// Right Stream: effective repository state with per-repo overrides
 				repoModels := [][2]string{
 					{"", m.Text("followDefault")},
 					{grokModel, "Grok 4.7"},
@@ -776,9 +787,10 @@ func (m *Model) reposPage(c *ui.Context) {
 								})
 
 								if repo != nil && repo.EffectiveWatchMode() == store.RepoWatchInclude && (strings.TrimSpace(repo.Path) == "" || m.editingRepoPaths[repoKey]) {
+									repoName := row.Name
 									ui.Row(c).FillWidth().Gap(8).AlignItems(ui.End).Children(func() {
 										pathField := m.cfgField(c, "repo.path."+repoKey, "", &repo.Path, m.Text("cfgRepoPath"), func() {
-											m.saveRepoPath(*repo)
+											m.saveRepoPathByName(repoName)
 										})
 										if pathField.Changed() {
 											if m.editingRepoPaths == nil {
@@ -1609,16 +1621,23 @@ func (m *Model) configSubModel(c *ui.Context) {
 			})
 
 			ui.Row(c).FillWidth().Wrap().Gap(8).Children(func() {
-				curModel := m.cfgForm.Model
+				curModel := strings.TrimSpace(m.cfgForm.Model)
+				matched := false
 				for _, mo := range modelOptions {
 					mID, mLbl := mo[0], mo[1]
 					v := variantSecondary
 					if curModel == mID {
 						v = variantCyan
+						matched = true
 					}
 					if dohnaButton(c, mLbl, v).Clicked() && m.cfgForm.Model != mID {
 						m.cfgForm.Model = mID
 						m.autoSaveForm()
+					}
+				}
+				if curModel != "" && !matched {
+					if dohnaButton(c, curModel, variantCyan).Clicked() {
+						m.customModelOpen = !m.customModelOpen
 					}
 				}
 			})

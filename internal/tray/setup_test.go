@@ -3,6 +3,7 @@ package tray
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
@@ -21,7 +22,7 @@ func setupTestStep(t *testing.T, steps []setupStep, key string) setupStep {
 }
 
 func passingDoctorResults() []store.DoctorResult {
-	return []store.DoctorResult{{Provider: "auto", Model: "m", SystemOK: true, ToolsOK: true, CacheOK: true}}
+	return []store.DoctorResult{{Provider: "auto", Model: "grok-4.7", Protocol: "openai-responses", SystemOK: true, ToolsOK: true, CacheOK: true}}
 }
 
 func TestSetupStepsStates(t *testing.T) {
@@ -87,10 +88,40 @@ func TestSetupStepsStates(t *testing.T) {
 			t.Fatalf("no doctor results done=%v pending=%v, want pending", step.Done, step.Pending)
 		}
 
-		m.metrics = api.Metrics{Doctor: []store.DoctorResult{{SystemOK: true, ToolsOK: false, CacheOK: true}}}
+		m.metrics = api.Metrics{Doctor: []store.DoctorResult{
+			{Provider: "auto", Model: "grok-4.7", Protocol: "anthropic", SystemOK: false, ToolsOK: true, CacheOK: false},
+			{Provider: "auto", Model: "grok-4.7", Protocol: "openai-responses", SystemOK: true, ToolsOK: true, CacheOK: true},
+			{Provider: "magpie", Model: "other/model", Protocol: "openai-chat", SystemOK: false, ToolsOK: false, CacheOK: false},
+		}}
+		step = setupTestStep(t, m.setupSteps(true, cfg, status, rows), "setupDoctor")
+		if !step.Done || step.Pending {
+			t.Fatalf("active model with one passing protocol done=%v pending=%v, want done", step.Done, step.Pending)
+		}
+
+		m.metrics = api.Metrics{Doctor: []store.DoctorResult{
+			{Provider: "magpie", Model: "other/model", Protocol: "openai-chat", SystemOK: false, ToolsOK: false, CacheOK: false},
+		}}
+		step = setupTestStep(t, m.setupSteps(true, cfg, status, rows), "setupDoctor")
+		if step.Done || !step.Pending {
+			t.Fatalf("unprobed active model with unrelated failure done=%v pending=%v, want pending", step.Done, step.Pending)
+		}
+
+		m.metrics = api.Metrics{Doctor: []store.DoctorResult{
+			{Provider: "auto", Model: "grok-4.7", Protocol: "openai-responses", SystemOK: true, ToolsOK: false, CacheOK: true},
+		}}
 		step = setupTestStep(t, m.setupSteps(true, cfg, status, rows), "setupDoctor")
 		if step.Done || step.Pending {
-			t.Fatalf("failed doctor done=%v pending=%v", step.Done, step.Pending)
+			t.Fatalf("failed active model doctor done=%v pending=%v, want not done", step.Done, step.Pending)
+		}
+
+		cfg.Config.Model = "//klarkxy/deepseek-v4.1-flash"
+		m.metrics = api.Metrics{Doctor: []store.DoctorResult{
+			{Provider: "magpie", Model: "klarkxy/deepseek-v4.1-flash", Protocol: "anthropic", SystemOK: false, ToolsOK: true, CacheOK: false},
+			{Provider: "magpie", Model: "klarkxy/deepseek-v4.1-flash", Protocol: "openai-responses", SystemOK: true, ToolsOK: true, CacheOK: true},
+		}}
+		step = setupTestStep(t, m.setupSteps(true, cfg, status, rows), "setupDoctor")
+		if !step.Done || step.Pending {
+			t.Fatalf("double-slash model doctor done=%v pending=%v, want done", step.Done, step.Pending)
 		}
 
 		m.metrics = api.Metrics{DoctorError: "probe failed"}
@@ -104,14 +135,24 @@ func TestSetupStepsStates(t *testing.T) {
 		m, cfg, status, rows := base()
 		cfg.ActiveGitHubUser = ""
 		step := setupTestStep(t, m.setupSteps(true, cfg, status, rows), "setupGitHub")
-		if step.Done {
-			t.Fatal("missing active user marked done")
+		if step.Done || !step.Pending {
+			t.Fatalf("default credentials online without poll done=%v pending=%v, want pending", step.Done, step.Pending)
+		}
+		now := time.Now()
+		status.Health.LastSuccessfulPollAt = &now
+		step = setupTestStep(t, m.setupSteps(true, cfg, status, rows), "setupGitHub")
+		if !step.Done || step.Pending {
+			t.Fatalf("default credentials after successful poll done=%v pending=%v, want done", step.Done, step.Pending)
+		}
+		step = setupTestStep(t, m.setupSteps(false, cfg, status, rows), "setupGitHub")
+		if step.Done || step.Pending {
+			t.Fatalf("offline default credentials done=%v pending=%v, want not done", step.Done, step.Pending)
 		}
 		cfg.ActiveGitHubUser = "octocat"
 		status.Health.PollSummary = &api.PollSummary{FailureKind: "identity"}
 		step = setupTestStep(t, m.setupSteps(true, cfg, status, rows), "setupGitHub")
-		if step.Done {
-			t.Fatal("identity failure marked done")
+		if step.Done || step.Pending {
+			t.Fatal("identity failure marked done or pending")
 		}
 	})
 
@@ -121,6 +162,11 @@ func TestSetupStepsStates(t *testing.T) {
 		step := setupTestStep(t, m.setupSteps(true, cfg, status, rows), "setupRepo")
 		if step.Done {
 			t.Fatal("unwatched rows marked done")
+		}
+		cfg.Config.Watch.Owners = []string{"klarkxy"}
+		step = setupTestStep(t, m.setupSteps(true, cfg, status, nil), "setupRepo")
+		if !step.Done {
+			t.Fatal("auto-discovery watch.owners with zero open PRs not marked done")
 		}
 	})
 }

@@ -163,6 +163,7 @@ func (m *Model) View(c *ui.Context) {
 			}
 			m.refreshWarnings(c, online, refresh)
 			m.navBar(c, allGroups, status.RepoAccess)
+			m.beginCfgFieldsFrame()
 			switch m.ActivePage() {
 			case PageRepos:
 				m.reposPage(c)
@@ -178,6 +179,7 @@ func (m *Model) View(c *ui.Context) {
 					m.detail(c, allGroups, filtered)
 				}).Grow(1)
 			}
+			m.flushUnmountedCfgFields()
 			m.publishDialog(c)
 			m.configConfirmDialog(c)
 		})
@@ -650,7 +652,6 @@ func (m *Model) sidebar(c *ui.Context, attempts []engine.AttemptView, prs []engi
 
 			attention := attentionItems(allGroups, access)
 
-			// View switcher: attention inbox, complete PR list, or raw job records
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Shrink(0).Children(func() {
 				wbMode := m.WBMode()
 				prevMode := wbMode
@@ -1365,15 +1366,16 @@ func (m *Model) detailEmptyHeroWithMsg(c *ui.Context, msg string) {
 		})
 }
 
-func (m *Model) explanationBlock(c *ui.Context, ex explanation, view engine.PRView, repo string, number int, isError bool) {
+func (m *Model) explanationBlock(c *ui.Context, ex explanation, view engine.PRView, repo string, number int, isError, omitReviewNow bool) {
 	pal := dohnaPal(c)
 	primary, secondary := m.visibleSuggestions(ex, view)
-	// The rerun row below the hero already offers a manual review with intensity.
-	if primary == suggestReviewNow {
-		primary, secondary = secondary, suggestNone
-	}
-	if secondary == suggestReviewNow {
-		secondary = suggestNone
+	if omitReviewNow {
+		if primary == suggestReviewNow {
+			primary, secondary = secondary, suggestNone
+		}
+		if secondary == suggestReviewNow {
+			secondary = suggestNone
+		}
 	}
 	textColor := pal.Muted
 	if isError {
@@ -1458,15 +1460,16 @@ func (m *Model) heroPRCard(c *ui.Context, item PRItem) {
 					ContentTransition(ui.ContentTransition{Morph: true})
 			}
 
+			showRerunRow := !item.hasCurrentHeadDraftWork()
 			if item.Badge == BadgeError && item.View.Last != nil {
-				m.explanationBlock(c, explainAttemptError(*item.View.Last), item.View, item.Repo, item.Number, true)
-			} else if !item.hasCurrentHeadDraftWork() {
+				m.explanationBlock(c, explainAttemptError(*item.View.Last), item.View, item.Repo, item.Number, true, showRerunRow)
+			} else if showRerunRow {
 				if ex, ok := explainPR(item.View); ok {
-					m.explanationBlock(c, ex, item.View, item.Repo, item.Number, false)
+					m.explanationBlock(c, ex, item.View, item.Repo, item.Number, false, showRerunRow)
 				}
 			}
 
-			if !item.hasCurrentHeadDraftWork() {
+			if showRerunRow {
 				ui.Row(c).Gap(10).Padding(4, 0, 0, 0).AlignItems(ui.Center).Children(func() {
 					intensity := intensityChoice(m.rerunIntensityIdx)
 					if item.Badge == BadgeManual {

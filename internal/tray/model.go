@@ -320,6 +320,14 @@ type pendingConfig struct {
 	editRev     uint64
 }
 
+type cfgFieldEdit struct {
+	key    string
+	start  string
+	value  *string
+	commit func()
+	seen   bool
+}
+
 type autoPostConfirmation struct {
 	done       bool
 	login      string
@@ -410,7 +418,7 @@ type Model struct {
 	sidebarWidth float32
 	searchQuery  string
 	filterTab    int
-	wbMode       int // 0=attention inbox, 1=PR list, 2=all jobs queue
+	wbMode       int
 	queueFilter  int
 
 	enqueuePR      string
@@ -432,20 +440,20 @@ type Model struct {
 	doctorOpen          bool
 
 	// UI-thread-only config editor state (never mutated by background goroutines).
-	cfgFormInit      bool
-	cfgDirty         bool
-	cfgEditRev       uint64
-	cfgSavedKey      string
-	cfgBase          store.Config
-	cfgRevision      string
-	cfgRecovery      bool
-	cfgForm          configForm
-	editingRepoPaths map[string]bool
-	cfgFieldFocus    map[string]bool
-	cfgFieldValue    map[string]string
-	confirmReload    bool
-	advTimeoutsOpen  bool
-	confirmAutoPost  *autoPostConfirmation
+	cfgFormInit       bool
+	cfgDirty          bool
+	cfgEditRev        uint64
+	cfgSavedKey       string
+	cfgBase           store.Config
+	cfgRevision       string
+	cfgRecovery       bool
+	cfgForm           configForm
+	editingRepoPaths  map[string]bool
+	cfgActiveFields   map[string]*cfgFieldEdit
+	cfgDiscardPressed bool
+	confirmReload     bool
+	advTimeoutsOpen   bool
+	confirmAutoPost   *autoPostConfirmation
 
 	confirmation       *publishConfirmation
 	posting            *publishConfirmation
@@ -465,8 +473,7 @@ func NewModel(client Client) *Model {
 		drops:                     map[string]map[string]bool{},
 		draftGenerations:          map[string]uint64{},
 		editingRepoPaths:          map[string]bool{},
-		cfgFieldFocus:             map[string]bool{},
-		cfgFieldValue:             map[string]string{},
+		cfgActiveFields:           map[string]*cfgFieldEdit{},
 		expanded:                  map[string]bool{},
 		activePage:                PageWorkbench,
 		cfgSubPage:                ConfigSubModel,
@@ -1978,6 +1985,7 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 			m.cfgForm.NewPersonModel = prev.NewPersonModel
 		}
 		m.cfgFormInit = true
+		clear(m.cfgActiveFields)
 		if pending.explicit || pending.recovered {
 			m.cfgDirty = false
 			clear(m.editingRepoPaths)
@@ -2329,6 +2337,34 @@ func (m *Model) saveRepoPath(repo store.RepoConfig) {
 	m.cfgDirty = true
 	if !m.hasIncompleteWatchedRepo() {
 		m.saveForm()
+	}
+}
+
+func (m *Model) saveRepoPathByName(name string) {
+	for _, repo := range m.cfgForm.Repos {
+		if strings.EqualFold(strings.TrimSpace(repo.Name), strings.TrimSpace(name)) {
+			m.saveRepoPath(repo)
+			return
+		}
+	}
+}
+
+func (m *Model) beginCfgFieldsFrame() {
+	m.cfgDiscardPressed = false
+	for _, entry := range m.cfgActiveFields {
+		entry.seen = false
+	}
+}
+
+func (m *Model) flushUnmountedCfgFields() {
+	for key, entry := range m.cfgActiveFields {
+		if entry.seen {
+			continue
+		}
+		delete(m.cfgActiveFields, key)
+		if !m.cfgDiscardPressed && !m.confirmReload && m.confirmAutoPost == nil && entry.value != nil && *entry.value != entry.start {
+			entry.commit()
+		}
 	}
 }
 

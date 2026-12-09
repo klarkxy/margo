@@ -56,7 +56,7 @@ var errorExplanations = map[policy.ErrorClass]explanation{
 	policy.ErrClassProviderTransient: {key: "errClass_provider_transient", primary: suggestRetry},
 	policy.ErrClassGitHubTransient:   {key: "errClass_github_transient", primary: suggestRetry},
 	policy.ErrClassProviderRejected:  {key: "errClass_provider_rejected", primary: suggestModel, secondary: suggestRetry},
-	policy.ErrClassTimeout:           {key: "errClass_timeout", primary: suggestRetry, secondary: suggestModel, secondaryLabelKey: "suggestTimeout"},
+	policy.ErrClassTimeout:           {key: "errClass_timeout", primary: suggestRetry, secondary: suggestLimits, secondaryLabelKey: "suggestTimeout"},
 	policy.ErrClassRefused:           {key: "errClass_refused", primary: suggestModel, secondary: suggestRetry},
 	policy.ErrClassCanceled:          {key: "errClass_canceled", primary: suggestReviewNow},
 	policy.ErrClassInternal:          {key: "errClass_internal", primary: suggestRetry},
@@ -75,6 +75,9 @@ func explainPR(view engine.PRView) (explanation, bool) {
 }
 
 func explainAttemptError(a engine.AttemptView) explanation {
+	if !attemptError(a) && publishFailed(a) {
+		return explanation{key: "errPublish_failed", primary: suggestNone}
+	}
 	if a.ErrorClass != "" {
 		if ex, ok := errorExplanations[a.ErrorClass]; ok {
 			return ex

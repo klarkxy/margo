@@ -5,6 +5,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/store"
 )
 
 type setupStep struct {
@@ -16,6 +17,51 @@ type setupStep struct {
 
 func setupDone(step setupStep) bool { return step.Done || step.Pending }
 
+func doctorMatchesModel(result store.DoctorResult, configuredModel string) bool {
+	target := strings.TrimSpace(configuredModel)
+	if target == "" {
+		return true
+	}
+	resModel := strings.TrimSpace(result.Model)
+	resProv := strings.TrimSpace(result.Provider)
+	if resModel == "" {
+		return false
+	}
+	if strings.EqualFold(resModel, target) {
+		return true
+	}
+	if resProv != "" && strings.EqualFold(resProv+"/"+resModel, target) {
+		return true
+	}
+	if bare, ok := strings.CutPrefix(target, "//"); ok {
+		return strings.EqualFold(resModel, bare)
+	}
+	return false
+}
+
+func doctorStepState(model string, metrics api.Metrics) (done, pending bool) {
+	if strings.TrimSpace(metrics.DoctorError) != "" {
+		return false, false
+	}
+	if len(metrics.Doctor) == 0 {
+		return false, true
+	}
+	matched := 0
+	for _, result := range metrics.Doctor {
+		if !doctorMatchesModel(result, model) {
+			continue
+		}
+		matched++
+		if !doctorProbeFailed(result) {
+			return true, false
+		}
+	}
+	if matched > 0 {
+		return false, false
+	}
+	return false, true
+}
+
 func (m *Model) setupSteps(online bool, cfgSnap api.ConfigSnapshot, status api.Status, rows []repoRow) []setupStep {
 	model := strings.TrimSpace(cfgSnap.Config.Model)
 	if model == "" {
@@ -26,17 +72,20 @@ func (m *Model) setupSteps(online bool, cfgSnap api.ConfigSnapshot, status api.S
 	}
 
 	_, metrics := m.ConfigAndMetrics()
-	doctorDone := len(metrics.Doctor) > 0 && strings.TrimSpace(metrics.DoctorError) == ""
-	doctorFailed := strings.TrimSpace(metrics.DoctorError) != ""
-	for _, result := range metrics.Doctor {
-		if doctorProbeFailed(result) {
-			doctorDone = false
-			doctorFailed = true
-		}
-	}
-	doctorPending := len(metrics.Doctor) == 0 && !doctorFailed
+	doctorDone, doctorPending := doctorStepState(model, metrics)
 
 	identityFailed := status.Health != nil && status.Health.PollSummary != nil && status.Health.PollSummary.FailureKind == "identity"
+	githubDone := false
+	githubPending := false
+	if online && !identityFailed {
+		if strings.TrimSpace(cfgSnap.ActiveGitHubUser) != "" ||
+			(status.Health != nil && status.Health.LastSuccessfulPollAt != nil) {
+			githubDone = true
+		} else {
+			githubPending = true
+		}
+	}
+
 	watched := false
 	for _, row := range rows {
 		if row.Watched {
@@ -44,12 +93,24 @@ func (m *Model) setupSteps(online bool, cfgSnap api.ConfigSnapshot, status api.S
 			break
 		}
 	}
+	if !watched {
+		owners := cfgSnap.Config.Watch.Owners
+		if m.cfgFormInit {
+			owners = splitCSV(m.cfgForm.WatchOwners)
+		}
+		for _, owner := range owners {
+			if strings.TrimSpace(owner) != "" {
+				watched = true
+				break
+			}
+		}
+	}
 
 	return []setupStep{
 		{Key: "setupConnect", Done: online, Go: suggestNone},
 		{Key: "setupModel", Done: model != "", Go: suggestModel},
 		{Key: "setupDoctor", Done: doctorDone, Pending: doctorPending, Go: suggestModel},
-		{Key: "setupGitHub", Done: strings.TrimSpace(cfgSnap.ActiveGitHubUser) != "" && !identityFailed, Go: suggestPublish},
+		{Key: "setupGitHub", Done: githubDone, Pending: githubPending, Go: suggestPublish},
 		{Key: "setupRepo", Done: watched, Go: suggestRepos},
 	}
 }

@@ -280,8 +280,6 @@ func drawChamferSurface(p *ui.Painter, r ui.Rect, cut float32, bg, borderCol, ac
 	}
 }
 
-// drawSelectableChamferSurface keeps selection as a strong outline while the
-// accent bar continues to describe the item itself.
 func drawSelectableChamferSurface(p *ui.Painter, r ui.Rect, cut float32, bg, borderCol, accent ui.Color, selected bool) {
 	baseBorder := borderCol
 	if selected {

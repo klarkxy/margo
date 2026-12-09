@@ -183,6 +183,7 @@ var stringTable = map[string]map[string]string{
 		"errClass_canceled":           "审查已取消。",
 		"errClass_internal":           "Margo 内部出错。可以重试，反复出现请查看日志。",
 		"errOutcome_interrupted":      "审查被中断（服务重启或退出），可以重试。",
+		"errPublish_failed":           "自动发布失败，可在详情中查看错误并手动发布。",
 
 		"suggestRepos":   "去监控设置",
 		"suggestLimits":  "调整限额",
@@ -259,6 +260,7 @@ var stringTable = map[string]map[string]string{
 		"cfgServiceVersion":  "服务版本",
 		"cfgReload":          "重新加载",
 		"cfgDiscardReload":   "放弃修改",
+		"cfgSaveRepair":      "保存修复",
 
 		"cfgReloadConfirm":       "放弃未保存的更改？",
 		"cfgReloadWarning":       "重新加载将用已保存的设置替换当前编辑内容。",
@@ -567,6 +569,7 @@ var stringTable = map[string]map[string]string{
 		"errClass_canceled":           "レビューはキャンセルされました。",
 		"errClass_internal":           "Margo の内部エラーです。再試行でき、繰り返す場合はログを確認してください。",
 		"errOutcome_interrupted":      "レビューが中断されました（サービスの再起動または終了）。再試行できます。",
+		"errPublish_failed":           "自動投稿に失敗しました。詳細でエラーを確認し、手動で投稿してください。",
 
 		"suggestRepos":   "監視設定へ",
 		"suggestLimits":  "上限を調整",
@@ -643,6 +646,7 @@ var stringTable = map[string]map[string]string{
 		"cfgServiceVersion":  "サービスバージョン",
 		"cfgReload":          "再読込",
 		"cfgDiscardReload":   "変更を破棄",
+		"cfgSaveRepair":      "修復を保存",
 
 		"cfgReloadConfirm":       "未保存の変更を破棄しますか？",
 		"cfgReloadWarning":       "再読込すると、編集中の内容が保存済みの設定に置き換わります。",
@@ -951,6 +955,7 @@ var stringTable = map[string]map[string]string{
 		"errClass_canceled":           "The review was canceled.",
 		"errClass_internal":           "Margo hit an internal error. Retry, and check the logs if it keeps happening.",
 		"errOutcome_interrupted":      "The review was interrupted (the service restarted or exited); retry it.",
+		"errPublish_failed":           "Auto-post failed; check the error in details and post manually.",
 
 		"suggestRepos":   "Open watch settings",
 		"suggestLimits":  "Adjust limits",
@@ -1027,6 +1032,7 @@ var stringTable = map[string]map[string]string{
 		"cfgServiceVersion":  "Service version",
 		"cfgReload":          "Reload",
 		"cfgDiscardReload":   "Discard changes",
+		"cfgSaveRepair":      "Save repair",
 
 		"cfgReloadConfirm":       "Discard unsaved changes?",
 		"cfgReloadWarning":       "Reloading replaces your current edits with the saved settings.",
