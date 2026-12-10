@@ -38,6 +38,9 @@ func Validate(rawURL string) (*url.URL, error) {
 	if u.User != nil {
 		return nil, errors.New("invalid base_url: embedded credentials are not allowed")
 	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return nil, errors.New("invalid base_url: query strings and fragments are not allowed")
+	}
 	switch strings.ToLower(u.Scheme) {
 	case "https":
 		return u, nil

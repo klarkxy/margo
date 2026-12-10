@@ -127,24 +127,35 @@ func relativeByIdentity(root, target string) (string, bool) {
 	}
 }
 
-func resolvePath(path string) string {
+func resolvePathStrict(path string) (string, error) {
 	path = filepath.Clean(path)
 	rest := ""
 	for {
 		resolved, err := pathx.EvalLinks(path)
 		if err == nil {
 			if rest == "" {
-				return resolved
+				return resolved, nil
 			}
-			return filepath.Join(resolved, rest)
+			return filepath.Join(resolved, rest), nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
 		}
 		parent := filepath.Dir(path)
 		if parent == path {
-			return filepath.Join(path, rest)
+			return filepath.Join(path, rest), nil
 		}
 		rest = filepath.Join(filepath.Base(path), rest)
 		path = parent
 	}
+}
+
+func resolvePath(path string) string {
+	resolved, err := resolvePathStrict(path)
+	if err == nil {
+		return resolved
+	}
+	return filepath.Clean(path)
 }
 
 func (env Env) cleanPath(input string) (string, string, error) {
@@ -205,7 +216,11 @@ func (env Env) secureJoin(root, input string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return env.allowedTarget(root, resolvePath(filepath.Join(root, filepath.FromSlash(rel))))
+	target, err := resolvePathStrict(filepath.Join(root, filepath.FromSlash(rel)))
+	if err != nil {
+		return "", policyErrorf("failed to resolve path: %v", err)
+	}
+	return env.allowedTarget(root, target)
 }
 
 func (env Env) allowedTarget(root, target string) (string, error) {
