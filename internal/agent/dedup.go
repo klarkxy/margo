@@ -155,7 +155,7 @@ func parseReadHeader(content string) (prefix string, first, last, total int, ok 
 }
 
 func splitBatchReadSections(content string, count int) ([]string, bool) {
-	if count <= 0 || strings.HasSuffix(content, hardTruncatedSuffix) {
+	if count <= 0 {
 		return nil, false
 	}
 	firstHeader := fmt.Sprintf("=== [1/%d] ===\n", count)

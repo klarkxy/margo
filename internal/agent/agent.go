@@ -484,15 +484,17 @@ func log(logger Logger, kind string, value any) {
 }
 
 func trimIncompleteUTF8(s string, end int) int {
-	if end <= 0 || end >= len(s) || utf8.RuneStart(s[end]) {
-		return end
+	if end <= 0 {
+		return 0
+	}
+	if end >= len(s) {
+		return len(s)
 	}
 	start := end - 1
-	for start > 0 && end-start < utf8.UTFMax-1 && !utf8.RuneStart(s[start]) {
+	for start > 0 && end-start < utf8.UTFMax && !utf8.RuneStart(s[start]) {
 		start--
 	}
-	r, size := utf8.DecodeRuneInString(s[start:])
-	if r != utf8.RuneError && start+size > end {
+	if !utf8.FullRuneInString(s[start:end]) {
 		return start
 	}
 	return end

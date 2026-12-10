@@ -159,7 +159,7 @@ func TestListToolModelsQualifiesNamespacedIDs(t *testing.T) {
 		}
 		provider, modelID, err := llm.ResolveModel(models[1].ID, []llm.Provider{{Name: tc.provider}})
 		if err != nil || provider.Name != tc.provider || modelID != "vendor/model" {
-			t.Fatalf("resolving listed selection %q: %q, %q, %v", models[0].ID, provider.Name, modelID, err)
+			t.Fatalf("resolving listed selection %q: %q, %q, %v", models[1].ID, provider.Name, modelID, err)
 		}
 	}
 }

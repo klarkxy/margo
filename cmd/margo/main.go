@@ -185,7 +185,7 @@ func runDoctor(args []string) int {
 func doctorRepoAccess(ctx context.Context, cfg store.Config) ([]gh.RepoAccess, error) {
 	watching := len(cfg.Watch.Owners) > 0
 	for _, repo := range cfg.Repos {
-		watching = watching || (repo.Name != "" && repo.EffectivelyWatched(cfg.Watch))
+		watching = watching || (strings.TrimSpace(repo.Name) != "" && repo.EffectivelyWatched(cfg.Watch))
 	}
 	if !watching {
 		return nil, nil
