@@ -290,10 +290,7 @@ func executeOne(ctx context.Context, cfg RunConfig, call *llm.ToolUse) (part llm
 		return toolResultPart(*call, err.Error(), true)
 	}
 	if len(out) > cfg.ToolOutputCap {
-		end := cfg.ToolOutputCap
-		for end > 0 && !utf8.ValidString(out[:end]) {
-			end--
-		}
+		end := trimIncompleteUTF8(out, cfg.ToolOutputCap)
 		out = out[:end] + "\n[output truncated]\n"
 	}
 	return toolResultPart(*call, out, false)
@@ -484,4 +481,19 @@ func log(logger Logger, kind string, value any) {
 	if logger != nil {
 		logger.Log(kind, value)
 	}
+}
+
+func trimIncompleteUTF8(s string, end int) int {
+	if end <= 0 || end >= len(s) || utf8.RuneStart(s[end]) {
+		return end
+	}
+	start := end - 1
+	for start > 0 && end-start < utf8.UTFMax-1 && !utf8.RuneStart(s[start]) {
+		start--
+	}
+	r, size := utf8.DecodeRuneInString(s[start:])
+	if r != utf8.RuneError && start+size > end {
+		return start
+	}
+	return end
 }

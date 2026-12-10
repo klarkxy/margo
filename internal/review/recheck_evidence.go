@@ -41,14 +41,29 @@ type recheckFileReader struct {
 	reads []recheckRead
 }
 
+type recheckBatchFileReader struct {
+	agent.Tool
+	tracker *recheckFileReader
+}
+
 func trackRecheckReads(toolset []agent.Tool) ([]agent.Tool, *recheckFileReader) {
 	reader := &recheckFileReader{}
+	cloned := false
 	for i, tool := range toolset {
-		if tool.Name() == "read_file" {
+		switch tool.Name() {
+		case "read_file":
+			if !cloned {
+				toolset = slices.Clone(toolset)
+				cloned = true
+			}
 			reader.Tool = tool
-			toolset = slices.Clone(toolset)
 			toolset[i] = reader
-			break
+		case "read_files":
+			if !cloned {
+				toolset = slices.Clone(toolset)
+				cloned = true
+			}
+			toolset[i] = &recheckBatchFileReader{Tool: tool, tracker: reader}
 		}
 	}
 	return toolset, reader
@@ -63,6 +78,21 @@ func (r *recheckFileReader) Call(ctx context.Context, raw json.RawMessage) (stri
 		r.mu.Lock()
 		r.reads = append(r.reads, recheckRead{path: path, output: output, first: first, last: last})
 		r.mu.Unlock()
+	}
+	return output, nil
+}
+
+func (r *recheckBatchFileReader) Call(ctx context.Context, raw json.RawMessage) (string, error) {
+	output, err := r.Tool.Call(ctx, raw)
+	if err != nil {
+		return output, err
+	}
+	if windows := agent.BatchHeadReadWindows(raw, output); len(windows) > 0 {
+		r.tracker.mu.Lock()
+		for _, w := range windows {
+			r.tracker.reads = append(r.tracker.reads, recheckRead{path: w.Path, output: w.Output, first: w.First, last: w.Last})
+		}
+		r.tracker.mu.Unlock()
 	}
 	return output, nil
 }

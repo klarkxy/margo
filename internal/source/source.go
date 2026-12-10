@@ -564,6 +564,10 @@ func prepareCommittedRange(ctx context.Context, dir, baseSHA, headSHA string, mo
 	}
 	_, _ = gitRun(ctx, dir, "worktree", "prune")
 	_, wtErr := gitRun(ctx, dir, "worktree", "add", "--detach", path, headSHA)
+	if wtErr != nil {
+		_ = os.RemoveAll(path)
+		_, _ = gitRun(context.Background(), dir, "worktree", "prune")
+	}
 	unlock()
 	cleanStaleWorktrees(worktrees, 24*time.Hour)
 	if wtErr != nil {
