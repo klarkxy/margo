@@ -237,7 +237,18 @@ func providerStatuses(ctx context.Context, cfg store.Config) []ProviderStatus {
 	statuses := make([]ProviderStatus, 0, len(cfg.Providers))
 	if len(cfg.Providers) > 0 {
 		for _, provider := range cfg.Providers {
-			statuses = append(statuses, providerStatusForConfig(provider))
+			st := providerStatusForConfig(provider)
+			if st.KeySource == "none" && provider.Name == store.LocalMagpieProviderName && strings.TrimSpace(provider.APIKeyEnv) == "" {
+				if resolved, ok := llm.ApplyLocalMagpieAuth(ctx, cfg, llm.Provider{
+					Name:      provider.Name,
+					Protocol:  provider.Protocol,
+					BaseURL:   provider.BaseURL,
+					APIKeyEnv: provider.APIKeyEnv,
+				}); ok {
+					st = magpieProviderStatus(resolved)
+				}
+			}
+			statuses = append(statuses, st)
 		}
 		return statuses
 	}
