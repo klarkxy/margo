@@ -1805,6 +1805,7 @@ func (m *Model) configModelProviderDetail(c *ui.Context, pal dohnaPalette, selec
 		drawChamferSurface(p, r, 12, pal.Surface, pal.Border, dohnaMagenta, accentLeft, 4, false, false, ui.Transparent)
 	}).Children(func() {
 		// Provider Header
+		deleted := false
 		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
 			dohnaCodePill(c, selectedName)
 			keyLine, keyColor, keyExtra := m.providerKeyStatusLines(status)
@@ -1815,10 +1816,14 @@ func (m *Model) configModelProviderDetail(c *ui.Context, pal dohnaPalette, selec
 			ui.Spacer(c)
 			if provIdx >= 0 && dohnaButtonSmall(c, m.Text("cfgDelete"), variantDanger).Clicked() {
 				m.removeProvider(provIdx)
+				deleted = true
 				return
 			}
 			_ = keyExtra
 		})
+		if deleted {
+			return
+		}
 
 		// Invalid legacy model notice (if current default model points to an unconfigured provider)
 		if selection != "" && !validModelSelectionLocal(m.cfgForm.Providers, statuses, m.cfgBase.AllowLocalMagpie, selection) {
