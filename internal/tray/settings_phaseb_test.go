@@ -122,6 +122,7 @@ func TestInvalidLegacySelectionNoticeAndOneClickFix(t *testing.T) {
 	if m.cfgForm.Model != fixed {
 		t.Fatalf("fixed model %q", m.cfgForm.Model)
 	}
+	waitPhaseB(t, func() bool { return f.cfgSnapshot().Model == fixed })
 }
 
 func TestProbeProviderRendersResults(t *testing.T) {
@@ -132,7 +133,10 @@ func TestProbeProviderRendersResults(t *testing.T) {
 	f.probeResults = []store.DoctorResult{{Provider: "magpie", Model: "model-a", Protocol: llm.ProtocolAnthropic, Error: "anthropic unsupported"}, {Provider: "magpie", Model: "model-a", Protocol: llm.ProtocolOpenAIResponses, SystemOK: true, ToolsOK: true, CacheOK: true}}
 	f.probeSelected = llm.ProtocolOpenAIResponses
 	m.probeModel("magpie", "model-a")
-	waitPhaseB(t, func() bool { return len(f.probeCallsSnapshot()) == 1 })
+	waitPhaseB(t, func() bool {
+		results, _, _, running := m.probeSnapshot("magpie", "model-a")
+		return len(f.probeCallsSnapshot()) == 1 && !running && len(results) > 0
+	})
 	if got := f.probeCallsSnapshot(); len(got) != 1 || got[0] != "magpie/model-a" {
 		t.Fatalf("probe calls %#v", f.probeCallsSnapshot())
 	}
@@ -164,5 +168,75 @@ func TestSetupModelNotDoneForInvalidSelection(t *testing.T) {
 	steps := m.setupSteps(true, cfg, api.Status{}, nil)
 	if setupTestStep(t, steps, "setupModel").Done {
 		t.Fatal("invalid provider-prefixed model marked setup complete")
+	}
+}
+
+func TestSaveProviderKeyConcurrentViewNoRace(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Providers = []store.ProviderConfig{{Name: "openai", Protocol: llm.ProtocolOpenAIResponses, BaseURL: "https://api.openai.com/v1"}}
+	m, f := phaseBFixture(t, cfg)
+	m.SetConfigSubPage(ConfigSubModel)
+	m.providerKeyEditing["openai"] = true
+	m.providerKeyInputs["openai"] = "sk-concurrent-test"
+	m.saveProviderKey("openai", "sk-concurrent-test")
+	for range 20 {
+		_ = ui.Render(m.View, 1180, 1000, 1)
+	}
+	waitPhaseB(t, func() bool { return f.providerKeySnapshot("openai") == "sk-concurrent-test" })
+	waitPhaseB(t, func() bool {
+		_ = ui.Render(m.View, 1180, 1000, 1)
+		return !m.providerKeyEditing["openai"] && m.providerKeyInputs["openai"] == ""
+	})
+}
+
+func TestLocalMagpieAutoAuthModelSelectionValid(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.AllowLocalMagpie = true
+	cfg.Model = "magpie/gpt-5"
+	m, f := phaseBFixture(t, cfg)
+	f.providerStatuses = []api.ProviderStatus{{Name: store.LocalMagpieProviderName, KeySource: "magpie"}}
+	m.refreshProviderStatuses()
+	waitPhaseB(t, func() bool {
+		_, ok := m.providerStatus(store.LocalMagpieProviderName)
+		return ok
+	})
+	if notice := m.invalidModelSelectionNotice(); notice != "" {
+		t.Fatalf("unexpected invalid notice for local magpie: %q", notice)
+	}
+	statuses, _ := m.providerStateSnapshot()
+	prov, modelID := splitSelectionDefault(m.cfgForm.Providers, statuses, m.cfgBase.AllowLocalMagpie, cfg.Model)
+	if prov != store.LocalMagpieProviderName || modelID != "gpt-5" {
+		t.Fatalf("splitSelectionDefault = (%q, %q), want (magpie, gpt-5)", prov, modelID)
+	}
+	steps := m.setupSteps(true, api.ConfigSnapshot{Config: cfg}, api.Status{}, nil)
+	if !setupTestStep(t, steps, "setupModel").Done {
+		t.Fatal("local magpie model should mark setupModel done")
+	}
+}
+
+func TestQuickTemplatePreservesAPIKeyEnv(t *testing.T) {
+	cfg := store.DefaultConfig()
+	m, _ := phaseBFixture(t, cfg)
+	m.SetConfigSubPage(ConfigSubModel)
+	view := ui.NewTester(m.View, 1180, 1000)
+	if err := view.Click("+ OpenAI"); err != nil {
+		t.Fatalf("click + OpenAI: %v", err)
+	}
+	if m.cfgForm.NewProvKeyEnv != "OPENAI_API_KEY" {
+		t.Fatalf("NewProvKeyEnv = %q, want OPENAI_API_KEY", m.cfgForm.NewProvKeyEnv)
+	}
+}
+
+func TestChooseModelTrimsAndDoesNotAutoSaveDraft(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Providers = []store.ProviderConfig{{Name: "magpie"}}
+	m, f := phaseBFixture(t, cfg)
+	var picked string
+	m.chooseModel("person-new", " magpie ", " klarkxy/deepseek-v4.1-flash ", func(next string) { picked = next })
+	if picked != "magpie/klarkxy/deepseek-v4.1-flash" {
+		t.Fatalf("picked = %q", picked)
+	}
+	if len(f.actionOrderSnapshot()) != 0 {
+		t.Fatalf("draft chooseModel unexpectedly triggered save: %#v", f.actionOrderSnapshot())
 	}
 }

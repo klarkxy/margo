@@ -106,9 +106,10 @@ func (m *Model) setupSteps(online bool, cfgSnap api.ConfigSnapshot, status api.S
 		}
 	}
 
+	statuses, _ := m.providerStateSnapshot()
 	return []setupStep{
 		{Key: "setupConnect", Done: online, Go: suggestNone},
-		{Key: "setupModel", Done: model != "" && validModelSelectionLocal(cfgSnap.Config.Providers, model), Go: suggestModel},
+		{Key: "setupModel", Done: model != "" && validModelSelectionLocal(cfgSnap.Config.Providers, statuses, cfgSnap.Config.AllowLocalMagpie, model), Go: suggestModel},
 		{Key: "setupDoctor", Done: doctorDone, Pending: doctorPending, Go: suggestModel},
 		{Key: "setupGitHub", Done: githubDone, Pending: githubPending, Go: suggestPublish},
 		{Key: "setupRepo", Done: watched, Go: suggestRepos},

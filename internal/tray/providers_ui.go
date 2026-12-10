@@ -21,21 +21,39 @@ func providerConfigured(providers []store.ProviderConfig, name string) bool {
 	return false
 }
 
-func validModelSelectionLocal(providers []store.ProviderConfig, selection string) bool {
+func providerAvailable(providers []store.ProviderConfig, statuses []api.ProviderStatus, allowLocalMagpie bool, name string) bool {
+	if providerConfigured(providers, name) {
+		return true
+	}
+	if len(providers) == 0 && name == store.LocalMagpieProviderName {
+		if allowLocalMagpie {
+			return true
+		}
+		for _, status := range statuses {
+			if status.Name == store.LocalMagpieProviderName && status.KeySource == "magpie" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func validModelSelectionLocal(providers []store.ProviderConfig, statuses []api.ProviderStatus, allowLocalMagpie bool, selection string) bool {
 	provider, _, err := llm.ParseModelSelection(selection)
 	if err != nil || provider == "" {
 		return err == nil
 	}
-	return providerConfigured(providers, provider)
+	return providerAvailable(providers, statuses, allowLocalMagpie, provider)
 }
 
-func splitSelectionDefault(providers []store.ProviderConfig, statuses []api.ProviderStatus, selection string) (string, string) {
-	provider, modelID, err := llm.ParseModelSelection(strings.TrimSpace(selection))
+func splitSelectionDefault(providers []store.ProviderConfig, statuses []api.ProviderStatus, allowLocalMagpie bool, selection string) (string, string) {
+	trimmed := strings.TrimSpace(selection)
+	provider, modelID, err := llm.ParseModelSelection(trimmed)
 	if err != nil {
-		provider, modelID = "", strings.TrimSpace(selection)
+		provider, modelID = "", trimmed
 	}
-	if provider != "" && !providerConfigured(providers, provider) {
-		provider, modelID = "", strings.TrimSpace(selection)
+	if provider != "" && !providerAvailable(providers, statuses, allowLocalMagpie, provider) {
+		provider, modelID = "", trimmed
 	}
 	if provider == "" {
 		if len(providers) > 0 {
@@ -50,6 +68,15 @@ func splitSelectionDefault(providers []store.ProviderConfig, statuses []api.Prov
 		}
 	}
 	return provider, modelID
+}
+
+func containsString(list []string, target string) bool {
+	for _, item := range list {
+		if item == target {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *Model) providerStateSnapshot() ([]api.ProviderStatus, error) {
@@ -77,6 +104,45 @@ func (m *Model) refreshProviderStatuses() {
 		m.mu.Unlock()
 		return err
 	})
+}
+
+func (m *Model) consumeProviderUIUpdates() (bool, []string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	addDone := m.providerAddDone
+	m.providerAddDone = false
+	var savedKeys []string
+	if len(m.providerKeySaved) > 0 {
+		savedKeys = make([]string, 0, len(m.providerKeySaved))
+		for name := range m.providerKeySaved {
+			savedKeys = append(savedKeys, name)
+		}
+		clear(m.providerKeySaved)
+	}
+	return addDone, savedKeys
+}
+
+func (m *Model) clearProviderRuntimeCacheLocked(name string) {
+	delete(m.providerModelCache, name)
+	delete(m.providerModelErrs, name)
+	delete(m.providerModelRequested, name)
+	delete(m.providerModelLoading, name)
+	prefix := name + "\x00"
+	for key := range m.modelProbeResults {
+		if strings.HasPrefix(key, prefix) {
+			delete(m.modelProbeResults, key)
+			delete(m.modelProbeSelected, key)
+			delete(m.modelProbeErrs, key)
+			delete(m.modelProbeRunning, key)
+		}
+	}
+	m.providerStatusLoaded = false
+}
+
+func (m *Model) clearProviderRuntimeCache(name string) {
+	m.mu.Lock()
+	m.clearProviderRuntimeCacheLocked(name)
+	m.mu.Unlock()
 }
 
 func (m *Model) providerStatus(name string) (api.ProviderStatus, bool) {
@@ -119,9 +185,7 @@ func (m *Model) addProviderWithOptionalKey() {
 			return
 		}
 	}
-	m.mu.Lock()
 	key := m.providerAddKey
-	m.mu.Unlock()
 	cfg, err := m.cfgForm.toConfig(m.cfgBase)
 	if err != nil {
 		_ = m.record(err)
@@ -130,20 +194,48 @@ func (m *Model) addProviderWithOptionalKey() {
 	cfg.Providers = append(cfg.Providers, provider)
 	save := m.prepareConfigSave(cfg, m.cfgRevision)
 	m.Run(func(ctx context.Context) error {
-		err := save(ctx)
-		if err != nil {
+		if err := save(ctx); err != nil {
 			return err
 		}
+		var keyErr error
 		if strings.TrimSpace(key) != "" {
 			if _, err := m.client.SetProviderKey(ctx, provider.Name, key); err != nil {
-				return m.record(err)
+				keyErr = m.record(err)
 			}
 		}
 		m.mu.Lock()
-		m.providerStatusLoaded = false
-		m.providerModelRequested = map[string]bool{}
+		m.clearProviderRuntimeCacheLocked(provider.Name)
 		m.providerAddDone = true
 		m.mu.Unlock()
+		m.refreshProviderStatuses()
+		return keyErr
+	})
+}
+
+func (m *Model) removeProvider(index int) {
+	if index < 0 || index >= len(m.cfgForm.Providers) {
+		return
+	}
+	name := m.cfgForm.Providers[index].Name
+	m.cfgForm.Providers = append(m.cfgForm.Providers[:index], m.cfgForm.Providers[index+1:]...)
+	delete(m.providerKeyInputs, name)
+	delete(m.providerKeyEditing, name)
+	m.clearProviderRuntimeCache(name)
+	m.markConfigEdited()
+	if m.cfgRecovery || m.hasIncompleteWatchedRepo() {
+		return
+	}
+	cfg, err := m.cfgForm.toConfig(m.cfgBase)
+	if err != nil {
+		_ = m.record(err)
+		return
+	}
+	m.cfgDirty = true
+	save := m.prepareConfigSave(cfg, m.cfgRevision)
+	m.Run(func(ctx context.Context) error {
+		if err := save(ctx); err != nil {
+			return err
+		}
 		m.refreshProviderStatuses()
 		return nil
 	})
@@ -155,32 +247,35 @@ func (m *Model) saveProviderKey(name, key string) {
 		return
 	}
 	m.Run(func(ctx context.Context) error {
-		_, err := m.client.SetProviderKey(ctx, name, key)
+		if _, err := m.client.SetProviderKey(ctx, name, key); err != nil {
+			return m.record(err)
+		}
 		m.mu.Lock()
-		delete(m.providerKeyInputs, name)
-		delete(m.providerKeyEditing, name)
-		m.providerStatusLoaded = false
+		m.providerKeySaved[name] = true
+		m.clearProviderRuntimeCacheLocked(name)
 		m.mu.Unlock()
 		m.refreshProviderStatuses()
-		return err
+		return nil
 	})
 }
 
 func (m *Model) deleteProviderKey(name string) {
 	m.Run(func(ctx context.Context) error {
-		_, err := m.client.DeleteProviderKey(ctx, name)
+		if _, err := m.client.DeleteProviderKey(ctx, name); err != nil {
+			return m.record(err)
+		}
 		m.mu.Lock()
-		m.providerStatusLoaded = false
+		m.clearProviderRuntimeCacheLocked(name)
 		m.mu.Unlock()
 		m.refreshProviderStatuses()
-		return err
+		return nil
 	})
 }
 
 func (m *Model) providerModelsSnapshot(name string) ([]llm.ProviderModel, error, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return append([]llm.ProviderModel(nil), m.providerModelCache[name]...), m.providerModelErrs[name], m.providerModelRequested[name]
+	return append([]llm.ProviderModel(nil), m.providerModelCache[name]...), m.providerModelErrs[name], m.providerModelLoading[name]
 }
 
 func (m *Model) ensureProviderModels(name string, refresh bool) {
@@ -194,11 +289,13 @@ func (m *Model) ensureProviderModels(name string, refresh bool) {
 		return
 	}
 	m.providerModelRequested[name] = true
+	m.providerModelLoading[name] = true
 	m.providerModelErrs[name] = nil
 	m.mu.Unlock()
 	m.Run(func(ctx context.Context) error {
 		models, err := m.client.ProviderModels(ctx, name, refresh)
 		m.mu.Lock()
+		delete(m.providerModelLoading, name)
 		m.providerModelCache[name] = models
 		m.providerModelErrs[name] = err
 		m.mu.Unlock()
@@ -275,12 +372,17 @@ func (m *Model) providerConfigFor(name string) (store.ProviderConfig, bool) {
 }
 
 func (m *Model) chooseModel(target, provider, modelID string, apply func(string)) {
-	apply(llm.FormatModelSelection(provider, modelID))
-	m.mu.Lock()
+	provider, modelID = strings.TrimSpace(provider), strings.TrimSpace(modelID)
+	if provider == "" || modelID == "" {
+		return
+	}
+	selection := llm.FormatModelSelection(provider, modelID)
+	apply(selection)
 	delete(m.modelPickerOpen, target)
 	delete(m.modelPickerText, target)
-	m.mu.Unlock()
-	m.autoSaveForm()
+	delete(m.modelPickerText, target+":manual")
+	m.modelPickerText[target+":provider"] = provider
+	m.modelPickerText[target+":current"] = selection
 }
 
 func (m *Model) modelPicker(c *ui.Context, target, current string, compact bool, apply func(string)) {
@@ -288,16 +390,27 @@ func (m *Model) modelPicker(c *ui.Context, target, current string, compact bool,
 	m.ensureProviderStatuses()
 	statuses, _ := m.providerStateSnapshot()
 	providers := m.providerNames()
-	provider, modelID := splitSelectionDefault(m.cfgForm.Providers, statuses, current)
+	provider, modelID := splitSelectionDefault(m.cfgForm.Providers, statuses, m.cfgBase.AllowLocalMagpie, current)
 	if len(providers) == 0 {
 		ui.Text(c, m.Text("modelNoProviders")).FontSize(11.5).TextColor(dohnaCoral)
 		return
 	}
 	providerStateKey := target + ":provider"
+	currentStateKey := target + ":current"
+	if prev, ok := m.modelPickerText[currentStateKey]; !ok || prev != current {
+		m.modelPickerText[currentStateKey] = current
+		m.modelPickerText[providerStateKey] = provider
+		m.modelPickerText[target] = modelID
+	}
 	providerChoice := m.modelPickerText[providerStateKey]
-	if providerChoice == "" {
+	if providerChoice == "" || !containsString(providers, providerChoice) {
 		providerChoice = provider
 		m.modelPickerText[providerStateKey] = providerChoice
+		if providerChoice == provider {
+			m.modelPickerText[target] = modelID
+		} else {
+			m.modelPickerText[target] = ""
+		}
 	}
 	if !compact {
 		ui.Column(c).FillWidth().Gap(4).Children(func() {
@@ -305,22 +418,24 @@ func (m *Model) modelPicker(c *ui.Context, target, current string, compact bool,
 			sel := ui.Select(c, &providerChoice, providers).FillWidth()
 			if sel.Changed() {
 				m.modelPickerText[providerStateKey] = providerChoice
-				delete(m.modelPickerText, target)
+				m.modelPickerText[target] = ""
 			}
 		})
 	}
-	if providerChoice == "" {
+	if providerChoice == "" || !containsString(providers, providerChoice) {
 		providerChoice = provider
 	}
 	m.ensureProviderModels(providerChoice, false)
-	models, modelsErr, requested := m.providerModelsSnapshot(providerChoice)
+	models, modelsErr, loading := m.providerModelsSnapshot(providerChoice)
 	options := make([]string, 0, len(models))
 	for _, model := range models {
 		options = append(options, model.ID)
 	}
-	choice := m.modelPickerText[target]
-	if choice == "" {
-		choice = modelID
+	choice, hasChoice := m.modelPickerText[target]
+	if !hasChoice {
+		if providerChoice == provider {
+			choice = modelID
+		}
 		m.modelPickerText[target] = choice
 	}
 	ui.Column(c).FillWidth().Gap(5).Children(func() {
@@ -331,31 +446,37 @@ func (m *Model) modelPicker(c *ui.Context, target, current string, compact bool,
 				m.ensureProviderModels(providerChoice, true)
 			}
 		})
-		if len(options) > 0 {
-			combo := func() {
-				box := ui.Combobox(c, &choice, options).Grow(1).Label(m.Text("modelID"))
-				m.modelPickerText[target] = choice
-				if box.Changed() {
-					m.chooseModel(target, providerChoice, choice, apply)
+		if compact {
+			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+				sel := ui.Select(c, &providerChoice, providers).Width(130)
+				if sel.Changed() {
+					m.modelPickerText[providerStateKey] = providerChoice
+					m.modelPickerText[target] = ""
+					choice = ""
 				}
-			}
-			if compact {
-				ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-					sel := ui.Select(c, &providerChoice, providers).Width(130)
-					if sel.Changed() {
-						m.modelPickerText[providerStateKey] = providerChoice
-						delete(m.modelPickerText, target)
+				if len(options) > 0 {
+					box := ui.Combobox(c, &choice, options).Grow(1).Label(m.Text("modelID"))
+					m.modelPickerText[target] = choice
+					if box.Changed() {
+						m.chooseModel(target, providerChoice, choice, apply)
 					}
-					combo()
-				})
-			} else {
-				combo()
+				} else if loading {
+					ui.Text(c, m.Text("modelLoading")).FontSize(11.5).TextColor(pal.Muted)
+				}
+			})
+		} else if len(options) > 0 {
+			box := ui.Combobox(c, &choice, options).Grow(1).Label(m.Text("modelID"))
+			m.modelPickerText[target] = choice
+			if box.Changed() {
+				m.chooseModel(target, providerChoice, choice, apply)
 			}
-		} else if !requested {
+		} else if loading {
 			ui.Text(c, m.Text("modelLoading")).FontSize(11.5).TextColor(pal.Muted)
 		}
 		if modelsErr != nil {
 			ui.Text(c, firstLine(modelsErr.Error())).FontSize(11.5).TextColor(dohnaCoral).MaxLines(3)
+		}
+		if !loading && (modelsErr != nil || len(options) == 0) {
 			manualKey := target + ":manual"
 			manual := m.modelPickerText[manualKey]
 			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.End).Children(func() {
