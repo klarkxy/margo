@@ -251,6 +251,7 @@ func (m *Model) removeProvider(index int) {
 	m.cfgForm.Providers = append(m.cfgForm.Providers[:index], m.cfgForm.Providers[index+1:]...)
 	delete(m.providerKeyInputs, name)
 	delete(m.providerKeyEditing, name)
+	delete(m.cfgActiveFields, "provider.url."+name)
 	m.clearProviderRuntimeCache(name)
 	m.markConfigEdited()
 	if m.cfgRecovery || m.hasIncompleteWatchedRepo() {
