@@ -31,10 +31,8 @@ func listToolModels(ctx context.Context, cfg store.Config) ([]llm.MagpieModel, e
 		return nil, err
 	}
 	for i := range models {
-		if provider.Name == "" {
-			models[i].ID = llm.DefaultModelSelection(models[i].ID)
-		} else if strings.Contains(models[i].ID, "/") {
-			models[i].ID = provider.Name + "/" + models[i].ID
+		if provider.Name == "" || strings.Contains(models[i].ID, "/") {
+			models[i].ID = llm.FormatModelSelection(provider.Name, models[i].ID)
 		}
 	}
 	return models, nil

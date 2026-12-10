@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"reflect"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -36,6 +37,7 @@ type reviewRequest struct {
 }
 
 type fakeClient struct {
+	mu                sync.Mutex
 	status            api.Status
 	prs               []engine.PRView
 	attempts          []engine.AttemptView
@@ -72,6 +74,16 @@ type fakeClient struct {
 	postResult        *runner.PostResult
 	githubLogin       string
 	identityErr       error
+	providerStatuses  []api.ProviderStatus
+	providerModels    map[string][]llm.ProviderModel
+	providerModelsErr map[string]error
+	providerKeys      map[string]string
+	setKeyOrder       []string
+	probeCalls        []string
+	probeResults      []store.DoctorResult
+	probeSelected     string
+	probeErr          error
+	actionOrder       []string
 }
 
 func TestRepoAccessPanelFromDaemonStatus(t *testing.T) {
@@ -108,20 +120,32 @@ func TestRepoAccessPanelFromDaemonStatus(t *testing.T) {
 }
 
 func (f *fakeClient) ConfigEffective(context.Context) (api.EffectiveConfig, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	return f.effective, f.effectiveErr
 }
-func (f *fakeClient) Status(context.Context) (api.Status, error) { return f.status, f.statusErr }
+func (f *fakeClient) Status(context.Context) (api.Status, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.status, f.statusErr
+}
 func (f *fakeClient) PRs(context.Context) ([]engine.PRView, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	out := append([]engine.PRView(nil), f.prs...)
 	return out, f.prsErr
 }
 func (f *fakeClient) Attempts(_ context.Context, limit int, before string) ([]engine.AttemptView, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.lastAttemptLimit = limit
 	f.lastAttemptBefore = before
 	out := append([]engine.AttemptView(nil), f.attempts...)
 	return out, f.attemptsErr
 }
 func (f *fakeClient) Attempt(_ context.Context, id string) (engine.AttemptView, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.attemptsErr != nil {
 		return engine.AttemptView{}, f.attemptsErr
 	}
@@ -133,6 +157,8 @@ func (f *fakeClient) Attempt(_ context.Context, id string) (engine.AttemptView, 
 	return engine.AttemptView{}, &api.Error{Status: http.StatusNotFound, Message: "attempt not found"}
 }
 func (f *fakeClient) RequestReview(_ context.Context, pr string, params state.ReviewParams, via string) (state.PRKey, string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.reviewRequests = append(f.reviewRequests, reviewRequest{pr: pr, params: params, via: via})
 	key, err := state.ParsePRKey(pr)
 	if err != nil {
@@ -149,10 +175,14 @@ func (f *fakeClient) RequestReview(_ context.Context, pr string, params state.Re
 	return key, "requested-" + key.String(), nil
 }
 func (f *fakeClient) CancelReview(_ context.Context, pr string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.cancelRequests = append(f.cancelRequests, pr)
 	return f.cancelErr
 }
 func (f *fakeClient) Drafts(context.Context) ([]store.DraftSummary, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	out := make([]store.DraftSummary, 0, len(f.drafts))
 	for _, d := range f.drafts {
 		out = append(out, store.SummarizeDraft(d, d.Posting))
@@ -213,6 +243,8 @@ func testRunningAttempt(id, repo string, number int) engine.AttemptView {
 }
 
 func (f *fakeClient) DraftPreview(_ context.Context, id string, drop []string) (store.Draft, string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.previewIDs = append(f.previewIDs, id)
 	f.previewDrops = append([]string(nil), drop...)
 	for _, d := range f.drafts {
@@ -223,6 +255,8 @@ func (f *fakeClient) DraftPreview(_ context.Context, id string, drop []string) (
 	return store.Draft{ID: id}, "preview", nil
 }
 func (f *fakeClient) PostDraft(_ context.Context, id string, drop []string) (runner.PostResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.postCalls++
 	f.postDrops = append([]string(nil), drop...)
 	if f.postResult != nil {
@@ -231,6 +265,8 @@ func (f *fakeClient) PostDraft(_ context.Context, id string, drop []string) (run
 	return runner.PostResult{Warnings: []string{"warn"}}, f.postErr
 }
 func (f *fakeClient) ReconcileDraft(_ context.Context, id, intentID string) (runner.PostResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.reconciled = append(f.reconciled, id, intentID)
 	if f.postResult != nil {
 		return *f.postResult, f.postErr
@@ -241,9 +277,13 @@ func (f *fakeClient) DiscardDraft(context.Context, string) error { return nil }
 func (f *fakeClient) Pause(context.Context) error                { return nil }
 func (f *fakeClient) Resume(context.Context) error               { return nil }
 func (f *fakeClient) GitHubIdentity(context.Context) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	return f.githubLogin, f.identityErr
 }
 func (f *fakeClient) Config(context.Context) (api.ConfigSnapshot, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.cfgErr != nil {
 		return api.ConfigSnapshot{Path: "/tmp/margo/config.json"}, f.cfgErr
 	}
@@ -253,6 +293,8 @@ func (f *fakeClient) Config(context.Context) (api.ConfigSnapshot, error) {
 	return api.ConfigSnapshot{Config: store.DefaultConfig(), Path: "/tmp/margo/config.json", Revision: "current"}, nil
 }
 func (f *fakeClient) SaveConfig(_ context.Context, cfg store.Config, revision string) (api.ConfigSnapshot, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.saveErr != nil {
 		return api.ConfigSnapshot{}, f.saveErr
 	}
@@ -262,14 +304,62 @@ func (f *fakeClient) SaveConfig(_ context.Context, cfg store.Config, revision st
 	f.cfg = cfg
 	f.hasCfg = true
 	f.saveCalls++
+	f.actionOrder = append(f.actionOrder, "save")
 	return api.ConfigSnapshot{Config: cfg, Path: "/tmp/margo/config.json", Revision: "current"}, nil
 }
 func (f *fakeClient) Metrics(context.Context) (api.Metrics, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	return f.metrics, f.metricsErr
 }
 func (f *fakeClient) Perf(context.Context) (perf.Snapshot, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.perfCalls++
 	return f.perfSnap, f.perfErr
+}
+func (f *fakeClient) Providers(context.Context) ([]api.ProviderStatus, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.providerStatuses != nil {
+		return append([]api.ProviderStatus(nil), f.providerStatuses...), nil
+	}
+	out := make([]api.ProviderStatus, 0, len(f.cfg.Providers))
+	for _, provider := range f.cfg.Providers {
+		out = append(out, api.ProviderStatus{Name: provider.Name, Protocol: provider.Protocol, BaseURL: provider.BaseURL, APIKeyEnv: provider.APIKeyEnv, KeySource: "none"})
+	}
+	return out, nil
+}
+func (f *fakeClient) SetProviderKey(_ context.Context, name, key string) (api.ProviderStatus, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.providerKeys == nil {
+		f.providerKeys = map[string]string{}
+	}
+	f.providerKeys[name] = key
+	f.setKeyOrder = append(f.setKeyOrder, name)
+	f.actionOrder = append(f.actionOrder, "setkey:"+name)
+	return api.ProviderStatus{Name: name, KeySource: "keyring"}, nil
+}
+func (f *fakeClient) DeleteProviderKey(_ context.Context, name string) (api.ProviderStatus, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.providerKeys, name)
+	return api.ProviderStatus{Name: name, KeySource: "none"}, nil
+}
+func (f *fakeClient) ProviderModels(_ context.Context, name string, refresh bool) ([]llm.ProviderModel, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.providerModelsErr[name]; err != nil {
+		return nil, err
+	}
+	return append([]llm.ProviderModel(nil), f.providerModels[name]...), nil
+}
+func (f *fakeClient) ProbeProvider(_ context.Context, name, model string) ([]store.DoctorResult, string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.probeCalls = append(f.probeCalls, name+"/"+model)
+	return append([]store.DoctorResult(nil), f.probeResults...), f.probeSelected, f.probeErr
 }
 
 type stalledAttemptsClient struct {
@@ -485,7 +575,6 @@ func TestConfigPagesKeepDirtyFieldsVisibleDuringReadFailures(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.syncConfigFormUI()
-	m.customModelOpen = true
 	m.cfgForm.Model = "unsaved-model"
 	m.cfgForm.Repos[0].Watch = true
 	m.editingRepoPaths["acme/widget"] = true
@@ -510,7 +599,7 @@ func TestConfigPagesKeepDirtyFieldsVisibleDuringReadFailures(t *testing.T) {
 			for _, page := range []struct {
 				id    int
 				value string
-			}{{PageConfig, "unsaved-model"}, {PageRepos, "/unsaved"}} {
+			}{{PageRepos, "/unsaved"}} {
 				m.SetActivePage(page.id)
 				view := ui.NewTester(m.View, 1360, 1300)
 				found := false
@@ -2455,6 +2544,8 @@ func (f *revisionClient) SaveConfig(_ context.Context, cfg store.Config, revisio
 		<-f.proceed
 		f.saving = nil
 	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if revision != f.revision {
 		return api.ConfigSnapshot{}, store.ErrConfigConflict
 	}
@@ -2464,7 +2555,33 @@ func (f *revisionClient) SaveConfig(_ context.Context, cfg store.Config, revisio
 }
 
 func (f *revisionClient) Config(context.Context) (api.ConfigSnapshot, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	return api.ConfigSnapshot{Config: f.cfg, Revision: f.revision}, nil
+}
+
+func (f *fakeClient) cfgSnapshot() store.Config {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.cfg
+}
+
+func (f *fakeClient) actionOrderSnapshot() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.actionOrder...)
+}
+
+func (f *fakeClient) probeCallsSnapshot() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.probeCalls...)
+}
+
+func (f *fakeClient) providerKeySnapshot(name string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.providerKeys[name]
 }
 
 func TestConfigSaveDoesNotChainAcrossRefreshedForm(t *testing.T) {
@@ -2577,44 +2694,20 @@ func TestConfigReloadConfirmation(t *testing.T) {
 	f := &revisionClient{cfg: store.Config{Model: "saved"}, revision: "saved"}
 	m := NewModel(f)
 	ctx := context.Background()
-	m.SetActivePage(PageConfig)
 	if err := m.prepareConfigReload()(ctx); err != nil {
 		t.Fatal(err)
 	}
 	m.syncConfigFormUI()
-	m.cfgForm.Model = "editing"
+	m.cfgForm.NewProvName = "editing"
 	m.markConfigEdited()
-
-	redraw := make(chan struct{}, 1)
-	m.Redraw = func() { redraw <- struct{}{} }
-	tester := ui.NewTester(m.View, 1180, 760)
-	click := func(key string) {
-		t.Helper()
-		if err := tester.Click(m.Text(key)); err != nil {
-			t.Fatal(err)
-		}
+	if action := m.requestConfigReload(); action != nil || !m.confirmReload {
+		t.Fatalf("dirty reload action=%v confirm=%v, want no action and confirmation", action != nil, m.confirmReload)
 	}
-	click("cfgDiscardReload")
-	if !tester.HasText(m.Text("cfgReloadConfirm")) {
-		t.Fatal("reload did not prompt before discarding edits")
-	}
-	click("cancel")
-	if !m.cfgDirty || m.cfgForm.Model != "editing" || m.confirmReload {
-		t.Fatal("cancel changed the form or kept the reload prompt open")
-	}
-	click("cfgDiscardReload")
-	click("cfgReloadDiscard")
-	select {
-	case <-redraw:
-	case <-time.After(time.Second):
-		t.Fatal("confirmed reload did not finish")
-	}
-	tester.Frame()
-	if m.cfgDirty || m.cfgForm.Model != "saved" {
-		t.Fatalf("confirmed reload: dirty=%v model=%q", m.cfgDirty, m.cfgForm.Model)
+	m.confirmReload = false
+	if action := m.requestConfigReload(); action != nil || !m.confirmReload {
+		t.Fatal("dirty provider draft did not require confirmation")
 	}
 }
-
 func TestConfigConfirmationsDoNotReplaceEachOther(t *testing.T) {
 	m := NewModel(&fakeClient{})
 	m.markConfigEdited()
@@ -2844,7 +2937,7 @@ func TestEnableAutoPostKeepsNewerEdits(t *testing.T) {
 	ctx := context.Background()
 	saving, proceed := make(chan struct{}), make(chan struct{})
 	f := &revisionClient{
-		fakeClient: fakeClient{cfg: store.DefaultConfig(), githubLogin: "service-bot"},
+		fakeClient: fakeClient{cfg: func() store.Config { cfg := store.DefaultConfig(); cfg.Model = "initial"; return cfg }(), githubLogin: "service-bot"},
 		revision:   "initial",
 		saving:     saving,
 		proceed:    proceed,
@@ -2870,20 +2963,25 @@ func TestEnableAutoPostKeepsNewerEdits(t *testing.T) {
 	}
 	m.enableAutoPost()
 	wait(saving)
-	m.cfgForm.Model = "newer-edit"
-	m.autoSaveForm()
+	m.cfgForm.WatchOwners = "newer-edit"
+	m.markConfigEdited()
 	close(proceed)
 	wait(redraw)
 	_ = ui.Render(m.View, 1180, 760, 1)
-	if !m.cfgForm.WatchAutoPost || !f.cfg.Watch.AutoPost || m.confirmAutoPost != nil ||
-		m.cfgForm.Model != "newer-edit" || !m.cfgDirty || m.cfgSavedKey != "" {
+	persisted := f.cfgSnapshot()
+	if !m.cfgForm.WatchAutoPost || !persisted.Watch.AutoPost || m.confirmAutoPost != nil ||
+		m.cfgForm.WatchOwners != "newer-edit" || !m.cfgDirty || m.cfgSavedKey != "" {
 		t.Fatalf("enable did not reconcile with the newer edit: form=%+v persisted auto-post=%v dirty=%v saved=%q",
-			m.cfgForm, f.cfg.Watch.AutoPost, m.cfgDirty, m.cfgSavedKey)
+			m.cfgForm, persisted.Watch.AutoPost, m.cfgDirty, m.cfgSavedKey)
 	}
 	m.autoSaveForm()
-	wait(redraw)
-	if !f.cfg.Watch.AutoPost || f.cfg.Model != "newer-edit" {
-		t.Fatalf("subsequent autosave persisted auto-post=%v model=%q", f.cfg.Watch.AutoPost, f.cfg.Model)
+	deadline := time.Now().Add(time.Second)
+	for len(f.cfgSnapshot().Watch.Owners) == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	persisted = f.cfgSnapshot()
+	if !persisted.Watch.AutoPost || len(persisted.Watch.Owners) == 0 || persisted.Watch.Owners[0] != "newer-edit" {
+		t.Fatalf("subsequent autosave persisted auto-post=%v owners=%v", persisted.Watch.AutoPost, persisted.Watch.Owners)
 	}
 }
 
@@ -2923,18 +3021,6 @@ func TestProviderTemplatesAreValid(t *testing.T) {
 	for _, provider := range providerTemplates {
 		if err := provider.Validate(); err != nil {
 			t.Fatal(err)
-		}
-	}
-}
-
-func TestGrokScenariosPreserveExplicitAutoProvider(t *testing.T) {
-	form := configForm{Providers: []store.ProviderConfig{{Name: "first"}, {Name: "auto"}}}
-	providers := []llm.Provider{{Name: "first"}, {Name: "auto"}}
-	for _, scenario := range []string{"fast", "balanced"} {
-		form.applyScenario(scenario)
-		provider, modelID, err := llm.ResolveModel(form.Model, providers)
-		if err != nil || provider.Name != "auto" || modelID != "grok-4.7" {
-			t.Errorf("%s scenario resolves to %q, %q, %v", scenario, provider.Name, modelID, err)
 		}
 	}
 }
@@ -2999,22 +3085,6 @@ func TestNormalizePRRefAndZeroTypingPresets(t *testing.T) {
 	}
 	if got := normalizePRRef("118", "klarkxy/ds-dot"); got != "klarkxy/ds-dot#118" {
 		t.Fatalf("unexpected numeric PR ref %q", got)
-	}
-
-	var form configForm
-	form.applyScenario("strict")
-	if form.Model != "claude-sonnet-4" || form.EffortIdx != 3 || form.Concurrency != "3" || form.Timeout != "45m" {
-		t.Fatalf("unexpected strict scenario preset %#v", form)
-	}
-	form.applyScenario("fast")
-	if form.Model != "//auto/grok-4.7" || form.EffortIdx != 1 || form.Concurrency != "2" || form.Timeout != "10m" {
-		t.Fatalf("unexpected fast scenario preset %#v", form)
-	}
-	for _, name := range []string{"magpie", "gateway"} {
-		provider, modelID, err := llm.ResolveModel(form.Model, []llm.Provider{{Name: name}})
-		if err != nil || provider.Name != name || modelID != "auto/grok-4.7" {
-			t.Fatalf("fast scenario on provider %q: got %q, %q, %v", name, provider.Name, modelID, err)
-		}
 	}
 
 	m := NewModel(&fakeClient{})

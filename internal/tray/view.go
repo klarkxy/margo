@@ -11,6 +11,7 @@ import (
 	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/state"
@@ -470,21 +471,28 @@ func (m *Model) tickerBar(c *ui.Context, status api.Status, attempts []engine.At
 
 			errMsg := m.tickerError(offlineLabel, lastErr)
 			if errMsg != "" {
-				ui.Row(c).
+				invalidModel := m.invalidModelSelectionNotice() != ""
+				btn := ui.ButtonBase(c).
 					Shrink(1).
 					MinWidth(0).
 					PaddingX(8).
 					PaddingY(2).
-					Background(dohnaCoral).
-					Children(func() {
-						ui.Text(c, errMsg).
-							FontSize(11).
-							Bold().
-							TextColor(dohnaPureWhite).
-							Shrink(1).
-							MaxLines(1).
-							Ellipsis("...")
-					})
+					Background(dohnaCoral)
+				if invalidModel {
+					btn.Cursor(ui.CursorPointer)
+				}
+				btn.Children(func() {
+					ui.Text(c, errMsg).
+						FontSize(11).
+						Bold().
+						TextColor(dohnaPureWhite).
+						Shrink(1).
+						MaxLines(1).
+						Ellipsis("...")
+				})
+				if invalidModel && btn.Clicked() {
+					m.JumpToModelSettings()
+				}
 			}
 		})
 }
@@ -560,7 +568,26 @@ func hideStartupProbeErrors(offlineLabel string) bool {
 	return offlineLabel == "serviceStarting" || offlineLabel == "serviceStartFailed"
 }
 
+func (m *Model) invalidModelSelectionNotice() string {
+	if !m.cfgFormInit {
+		return ""
+	}
+	selection := strings.TrimSpace(m.cfgForm.Model)
+	statuses, _ := m.providerStateSnapshot()
+	if selection == "" || validModelSelectionLocal(m.cfgForm.Providers, statuses, m.cfgBase.AllowLocalMagpie, selection) {
+		return ""
+	}
+	provider, _, err := llm.ParseModelSelection(selection)
+	if err != nil || provider == "" {
+		provider = "(invalid)"
+	}
+	return fmt.Sprintf(m.Text("invalidModelSelection"), selection, provider)
+}
+
 func (m *Model) tickerError(offlineLabel string, lastErr error) string {
+	if notice := m.invalidModelSelectionNotice(); notice != "" {
+		return notice
+	}
 	if offlineLabel == "serviceStartFailed" {
 		return m.Text("serviceStartHelp")
 	}

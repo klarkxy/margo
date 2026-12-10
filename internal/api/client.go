@@ -18,6 +18,7 @@ import (
 
 	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/perf"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/state"
@@ -143,9 +144,13 @@ func discoverIn(ctx context.Context, stateDir string) (*Client, error) {
 }
 
 func (c *Client) doRaw(ctx context.Context, method, path string, body any, prevETag string) ([]byte, string, bool, error) {
-	if method == http.MethodGet {
+	return c.doRawWithReadTimeout(ctx, method, path, body, prevETag, readTimeout)
+}
+
+func (c *Client) doRawWithReadTimeout(ctx context.Context, method, path string, body any, prevETag string, timeout time.Duration) ([]byte, string, bool, error) {
+	if method == http.MethodGet && timeout > 0 {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, readTimeout)
+		ctx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
 	}
 	var reader io.Reader
@@ -455,6 +460,55 @@ func (c *Client) SaveConfig(ctx context.Context, cfg store.Config, revision stri
 	var out ConfigSnapshot
 	err := c.do(ctx, "PUT", configSavePath, configUpdate{Config: &cfg, Revision: revision}, &out)
 	return out, err
+}
+
+func (c *Client) Providers(ctx context.Context) ([]ProviderStatus, error) {
+	var out struct {
+		Providers []ProviderStatus `json:"providers"`
+	}
+	if err := c.do(ctx, http.MethodGet, "/api/providers", nil, &out); err != nil {
+		return nil, err
+	}
+	return out.Providers, nil
+}
+
+func (c *Client) SetProviderKey(ctx context.Context, name, key string) (ProviderStatus, error) {
+	var out ProviderStatus
+	err := c.do(ctx, http.MethodPut, "/api/providers/"+url.PathEscape(name)+"/key", map[string]string{"key": key}, &out)
+	return out, err
+}
+
+func (c *Client) DeleteProviderKey(ctx context.Context, name string) (ProviderStatus, error) {
+	var out ProviderStatus
+	err := c.do(ctx, http.MethodDelete, "/api/providers/"+url.PathEscape(name)+"/key", nil, &out)
+	return out, err
+}
+
+func (c *Client) ProviderModels(ctx context.Context, name string, refresh bool) ([]llm.ProviderModel, error) {
+	path := "/api/providers/" + url.PathEscape(name) + "/models"
+	if refresh {
+		path += "?refresh=1"
+	}
+	data, _, _, err := c.doRawWithReadTimeout(ctx, http.MethodGet, path, nil, "", 25*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	var out struct {
+		Models []llm.ProviderModel `json:"models"`
+	}
+	if err := json.Unmarshal(data, &out); err != nil {
+		return nil, err
+	}
+	return out.Models, nil
+}
+
+func (c *Client) ProbeProvider(ctx context.Context, name, model string) ([]store.DoctorResult, string, error) {
+	var out struct {
+		Results  []store.DoctorResult `json:"results"`
+		Selected string               `json:"selected"`
+	}
+	err := c.do(ctx, http.MethodPost, "/api/providers/"+url.PathEscape(name)+"/probe", map[string]string{"model": model}, &out)
+	return out.Results, out.Selected, err
 }
 
 func (c *Client) Metrics(ctx context.Context) (Metrics, error) {

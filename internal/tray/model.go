@@ -15,6 +15,7 @@ import (
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/finding"
+	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/perf"
 	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/runner"
@@ -29,9 +30,10 @@ const (
 	PageConfig    = 3
 
 	ConfigSubModel   = 0
-	ConfigSubPolling = 1
-	ConfigSubPublish = 2
-	ConfigSubUI      = 3
+	ConfigSubReview  = 1
+	ConfigSubPolling = 2
+	ConfigSubPublish = 3
+	ConfigSubUI      = 4
 
 	wbModeInbox = 0
 	wbModePRs   = 1
@@ -58,6 +60,11 @@ type Client interface {
 	SaveConfig(ctx context.Context, cfg store.Config, revision string) (api.ConfigSnapshot, error)
 	Metrics(ctx context.Context) (api.Metrics, error)
 	Perf(ctx context.Context) (perf.Snapshot, error)
+	Providers(ctx context.Context) ([]api.ProviderStatus, error)
+	SetProviderKey(ctx context.Context, name, key string) (api.ProviderStatus, error)
+	DeleteProviderKey(ctx context.Context, name string) (api.ProviderStatus, error)
+	ProviderModels(ctx context.Context, name string, refresh bool) ([]llm.ProviderModel, error)
+	ProbeProvider(ctx context.Context, name, model string) ([]store.DoctorResult, string, error)
 }
 
 var _ Client = (*api.Client)(nil)
@@ -430,8 +437,8 @@ type Model struct {
 	rerunIntensityIdx   int
 	selectedEnqRepo     string
 	manualRepoOpen      bool
-	customModelOpen     bool
 	customProvOpen      bool
+	providerAddAdvanced bool
 	customLabelOpen     bool
 	advRepoRulesOpen    bool
 	doctorOpen          bool
@@ -440,6 +447,7 @@ type Model struct {
 	cfgDirty          bool
 	cfgEditRev        uint64
 	cfgSavedKey       string
+	providerAddDone   bool
 	cfgBase           store.Config
 	cfgRevision       string
 	cfgRecovery       bool
@@ -459,6 +467,24 @@ type Model struct {
 	postFeedbackDraft  string
 	postFeedbackRepo   string
 	postFeedbackNumber int
+
+	providerStatuses       []api.ProviderStatus
+	providerStatusesErr    error
+	providerStatusLoaded   bool
+	providerKeyEditing     map[string]bool
+	providerKeyInputs      map[string]string
+	providerKeySaved       map[string]bool
+	providerAddKey         string
+	providerModelCache     map[string][]llm.ProviderModel
+	providerModelErrs      map[string]error
+	providerModelRequested map[string]bool
+	providerModelLoading   map[string]bool
+	modelPickerOpen        map[string]bool
+	modelPickerText        map[string]string
+	modelProbeResults      map[string][]store.DoctorResult
+	modelProbeSelected     map[string]string
+	modelProbeErrs         map[string]error
+	modelProbeRunning      map[string]bool
 }
 
 func NewModel(client Client) *Model {
@@ -470,6 +496,19 @@ func NewModel(client Client) *Model {
 		draftGenerations:          map[string]uint64{},
 		editingRepoPaths:          map[string]bool{},
 		cfgActiveFields:           map[string]*cfgFieldEdit{},
+		providerKeyEditing:        map[string]bool{},
+		providerKeyInputs:         map[string]string{},
+		providerKeySaved:          map[string]bool{},
+		providerModelCache:        map[string][]llm.ProviderModel{},
+		providerModelErrs:         map[string]error{},
+		providerModelRequested:    map[string]bool{},
+		providerModelLoading:      map[string]bool{},
+		modelPickerOpen:           map[string]bool{},
+		modelPickerText:           map[string]string{},
+		modelProbeResults:         map[string][]store.DoctorResult{},
+		modelProbeSelected:        map[string]string{},
+		modelProbeErrs:            map[string]error{},
+		modelProbeRunning:         map[string]bool{},
 		expanded:                  map[string]bool{},
 		activePage:                PageWorkbench,
 		cfgSubPage:                ConfigSubModel,
@@ -1894,6 +1933,16 @@ func (m *Model) JumpToModelSettings() {
 	}
 }
 
+func (m *Model) JumpToReviewSettings() {
+	m.mu.Lock()
+	m.activePage = PageConfig
+	m.cfgSubPage = ConfigSubReview
+	m.mu.Unlock()
+	if m.Redraw != nil {
+		m.Redraw()
+	}
+}
+
 func (m *Model) JumpToPublishSettings() {
 	m.mu.Lock()
 	m.activePage = PageConfig
@@ -2060,7 +2109,7 @@ func (m *Model) requestConfigReload() func(context.Context) error {
 	}
 	f := m.cfgForm
 	if m.cfgDirty || f.NewRepoName != "" || f.NewRepoPath != "" || (m.cfgFormInit && !f.NewRepoWatch) ||
-		f.NewProvName != "" || f.NewProvURL != "" || f.NewProvKeyEnv != "" || (m.cfgFormInit && f.NewProvProto != "openai-responses") ||
+		f.NewProvName != "" || f.NewProvURL != "" || f.NewProvKeyEnv != "" || (m.cfgFormInit && f.NewProvProto != "" && f.NewProvProto != "openai-responses") ||
 		f.NewPersonLogin != "" || f.NewPersonModel != "" {
 		m.confirmReload = true
 		return nil
@@ -2252,29 +2301,6 @@ func (m *Model) SetAllDroppedExceptBugs(draftID string, findings []finding.Findi
 		}
 	}
 	m.drops[draftID] = next
-}
-
-func (f *configForm) applyScenario(preset string) {
-	switch preset {
-	case "fast":
-		f.Model = store.GrokPresetModel(f.Providers)
-		f.EffortIdx = 1
-		f.PlanIdx = 0
-		f.Concurrency = "2"
-		f.Timeout = "10m"
-	case "strict":
-		f.Model = "claude-sonnet-4"
-		f.EffortIdx = 3
-		f.PlanIdx = 0
-		f.Concurrency = "3"
-		f.Timeout = "45m"
-	default:
-		f.Model = store.GrokPresetModel(f.Providers)
-		f.EffortIdx = 3
-		f.PlanIdx = 0
-		f.Concurrency = "2"
-		f.Timeout = "20m"
-	}
 }
 
 func isPostableKind(k finding.Kind) bool {

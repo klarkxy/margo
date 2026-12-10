@@ -2,9 +2,16 @@ package llm
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"sort"
+	"strings"
 	"time"
 
+	"github.com/klarkxy/margo/internal/secret"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -31,7 +38,14 @@ func ProvidersForConfig(ctx context.Context, cfg store.Config) ([]Provider, erro
 		}
 		out := make([]Provider, 0, len(cfg.Providers))
 		for _, p := range cfg.Providers {
-			out = append(out, Provider{Name: p.Name, Protocol: p.Protocol, BaseURL: p.BaseURL, APIKeyEnv: p.APIKeyEnv})
+			provider := Provider{Name: p.Name, Protocol: p.Protocol, BaseURL: p.BaseURL, APIKeyEnv: p.APIKeyEnv}
+			key, err := secret.Get(p.Name)
+			if err == nil {
+				if trimmed := strings.TrimSpace(key); trimmed != "" {
+					provider.APIKey = trimmed
+				}
+			}
+			out = append(out, provider)
 		}
 		return out, nil
 	}
@@ -46,6 +60,87 @@ func ProvidersForConfig(ctx context.Context, cfg store.Config) ([]Provider, erro
 
 func localMagpieAllowed(cfg store.Config) bool {
 	return cfg.AllowLocalMagpie || allowLocalMagpieEnv()
+}
+
+type ProviderModel struct {
+	ID            string `json:"id"`
+	ContextWindow int    `json:"context_window"`
+	ToolCall      *bool  `json:"tool_call,omitempty"`
+}
+
+func ListProviderModels(ctx context.Context, provider Provider, refresh bool) ([]ProviderModel, error) {
+	if provider.Name == store.LocalMagpieProviderName {
+		models, _, err := listMagpieModels(ctx, provider, refresh)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]ProviderModel, 0, len(models))
+		for _, model := range models {
+			toolCall := model.ToolCall
+			out = append(out, ProviderModel{ID: model.ID, ContextWindow: model.ContextWindow, ToolCall: &toolCall})
+		}
+		return out, nil
+	}
+	return listRemoteProviderModels(ctx, provider)
+}
+
+var listProviderModelsTimeout = 20 * time.Second
+
+func listRemoteProviderModels(ctx context.Context, provider Provider) ([]ProviderModel, error) {
+	if err := validateProviderCredentials(provider); err != nil {
+		return nil, err
+	}
+	if _, err := ValidateBaseURL(provider.BaseURL); err != nil {
+		return nil, fmt.Errorf("provider %q: %w", provider.Name, err)
+	}
+	timeout := listProviderModelsTimeout
+	child, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(child, http.MethodGet, endpoint(provider.BaseURL, "/v1/models"), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "Margo/"+Version)
+	key := apiKey(provider)
+	if provider.Protocol == ProtocolAnthropic {
+		if key != "" {
+			req.Header.Set("x-api-key", key)
+		}
+		req.Header.Set("anthropic-version", "2023-06-01")
+	} else if key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
+	resp, err := defaultHTTPClient.Do(req)
+	if err != nil {
+		if ctx.Err() == nil && (errors.Is(err, context.DeadlineExceeded) || child.Err() == context.DeadlineExceeded) {
+			return nil, &TransportError{Err: listModelsTimeoutError{timeout}}
+		}
+		if isTransientTransportError(err) {
+			return nil, &TransportError{Err: err}
+		}
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		return nil, fmt.Errorf("list models: %w", &HTTPError{StatusCode: resp.StatusCode, Body: SanitizeErrorBody(string(body))})
+	}
+	var payload struct {
+		Data []ProviderModel `json:"data"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		if ctx.Err() == nil && (errors.Is(err, context.DeadlineExceeded) || child.Err() == context.DeadlineExceeded) {
+			return nil, &TransportError{Err: listModelsTimeoutError{timeout}}
+		}
+		if isTransientTransportError(err) || (ctx.Err() == nil && errors.Is(err, io.ErrUnexpectedEOF)) {
+			return nil, &TransportError{Err: err}
+		}
+		return nil, err
+	}
+	out := make([]ProviderModel, len(payload.Data))
+	copy(out, payload.Data)
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
 }
 
 type ResolvedModel struct {

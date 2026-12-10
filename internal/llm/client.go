@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"iter"
@@ -99,9 +100,11 @@ func apiKey(p Provider) string {
 	return key
 }
 
+var ErrMissingAPIKey = errors.New("missing provider API key")
+
 func validateProviderCredentials(p Provider) error {
 	if p.APIKeyEnv != "" && apiKey(p) == "" {
-		return fmt.Errorf("provider %q: environment variable %q is not set or is empty", p.Name, p.APIKeyEnv)
+		return fmt.Errorf("%w: provider %q: no API key is stored in the OS credential store and environment variable %q is not set or is empty", ErrMissingAPIKey, p.Name, p.APIKeyEnv)
 	}
 	return nil
 }

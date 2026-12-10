@@ -520,7 +520,6 @@ func (m *Model) reposPage(c *ui.Context) {
 			}
 
 			rowsInput := effectiveRepoRows(m.cfgForm, pulls)
-			grokModel := store.GrokPresetModel(m.cfgForm.Providers)
 
 			ui.Row(c).FillWidth().Gap(24).AlignItems(ui.Start).Wrap().IgnoreInput(!canSave).AccessDisabled(!canSave).Children(func() {
 				ui.Column(c).Width(340).MinWidth(280).Gap(16).Children(func() {
@@ -668,13 +667,13 @@ func (m *Model) reposPage(c *ui.Context) {
 										if dohnaField(c, "", &m.cfgForm.NewPersonLogin, "@login").Changed() {
 											m.cfgEditRev++
 										}
-										if dohnaField(c, "", &m.cfgForm.NewPersonModel, orDefault(m.cfgForm.Model, grokModel)).Changed() {
-											m.cfgEditRev++
-										}
+										m.modelPicker(c, "person-new", orDefault(m.cfgForm.NewPersonModel, m.cfgForm.Model), true, func(next string) {
+											m.cfgForm.NewPersonModel = next
+										})
 										if dohnaButtonSmall(c, "+ "+m.Text("cfgAddPerson"), variantMagenta).Clicked() && strings.TrimSpace(m.cfgForm.NewPersonLogin) != "" {
 											pModel := strings.TrimSpace(m.cfgForm.NewPersonModel)
 											if pModel == "" {
-												pModel = orDefault(m.cfgForm.Model, grokModel)
+												pModel = strings.TrimSpace(m.cfgForm.Model)
 											}
 											m.cfgForm.People = append(m.cfgForm.People, store.PersonConfig{
 												Login: strings.TrimPrefix(strings.TrimSpace(m.cfgForm.NewPersonLogin), "@"),
@@ -689,13 +688,6 @@ func (m *Model) reposPage(c *ui.Context) {
 							}
 						})
 				})
-
-				repoModels := [][2]string{
-					{"", m.Text("followDefault")},
-					{grokModel, "Grok 4.7"},
-					{"claude-sonnet-4", "Sonnet 4"},
-					{"gemini-2.5-pro", "Gemini 2.5"},
-				}
 
 				ui.Column(c).Grow(1).MinWidth(340).Gap(12).Children(func() {
 					rows := rowsInput
@@ -801,22 +793,27 @@ func (m *Model) reposPage(c *ui.Context) {
 									if repo != nil {
 										currentModel = strings.TrimSpace(repo.Model)
 									}
-									for _, mc := range repoModels {
-										mVal, mLbl := mc[0], mc[1]
-										v := variantSecondary
-										if currentModel == mVal {
-											v = variantCyan
-										}
-										if dohnaButtonStyled(c, mLbl, v, 9, 3, 11).Clicked() {
+									if dohnaButtonStyled(c, m.Text("followDefault"), map[bool]dohnaVariant{true: variantCyan, false: variantSecondary}[currentModel == ""], 9, 3, 11).Clicked() && repo != nil && currentModel != "" {
+										repo.Model = ""
+										m.autoSaveForm()
+									}
+									label := currentModel
+									pickerKey := "repo:" + row.Name
+									if dohnaButtonStyled(c, m.Text("modelChange"), variantSecondary, 9, 3, 11).Clicked() {
+										m.modelPickerOpen[pickerKey] = !m.modelPickerOpen[pickerKey]
+									}
+									if label != "" {
+										ui.Text(c, label).FontSize(10.5).TextColor(pal.Muted).MaxLines(1).Ellipsis("...")
+									}
+									if m.modelPickerOpen[pickerKey] {
+										m.modelPicker(c, pickerKey, currentModel, true, func(next string) {
 											target := m.ensureRepoConfig(row)
 											if row.Index < 0 {
 												target.SetWatchMode(store.RepoWatchInherit)
 											}
-											if row.Index < 0 || target.Model != mVal {
-												target.Model = mVal
-												m.autoSaveForm()
-											}
-										}
+											target.Model = next
+											m.autoSaveForm()
+										})
 									}
 								})
 							})
@@ -1446,6 +1443,8 @@ func (m *Model) settingsPage(c *ui.Context) {
 
 				ui.Column(c).Grow(1).MinWidth(380).Gap(16).IgnoreInput(!canSave).AccessDisabled(!canSave).Children(func() {
 					switch m.ConfigSubPage() {
+					case ConfigSubReview:
+						m.configSubReview(c)
 					case ConfigSubPolling:
 						m.configSubPolling(c, status.Watch.Hour, status.Watch.HourLimit, status.Watch.Day, status.Watch.DayLimit)
 					case ConfigSubPublish:
@@ -1465,6 +1464,7 @@ func (m *Model) configLeftRail(c *ui.Context) {
 	pal := dohnaPal(c)
 	subLabels := []string{
 		m.Text("subModel"),
+		m.Text("subReview"),
 		m.Text("subPolling"),
 		m.Text("subPublish"),
 		m.Text("subUI"),
@@ -1517,275 +1517,332 @@ var providerTemplates = [...]store.ProviderConfig{
 
 func (m *Model) configSubModel(c *ui.Context) {
 	pal := dohnaPal(c)
-	grokModel := store.GrokPresetModel(m.cfgForm.Providers)
-
-	presets := []struct {
-		id      string
-		title   string
-		desc    string
-		model   string
-		eff     int
-		plan    int
-		conc    string
-		timeout string
-	}{
-		{"fast", m.Text("presetFast"), m.Text("presetFastDesc"), grokModel, 1, 0, "2", "10m"},
-		{"balanced", m.Text("presetBal"), m.Text("presetBalDesc"), grokModel, 3, 0, "2", "20m"},
-		{"strict", m.Text("presetStrict"), m.Text("presetStrictDesc"), "claude-sonnet-4", 3, 0, "3", "45m"},
+	m.ensureProviderStatuses()
+	addDone, savedKeys := m.consumeProviderUIUpdates()
+	if addDone {
+		m.providerAddKey = ""
+		m.customProvOpen = false
+		m.cfgForm.NewProvName, m.cfgForm.NewProvProto, m.cfgForm.NewProvURL, m.cfgForm.NewProvKeyEnv = "", "", "", ""
 	}
+	for _, name := range savedKeys {
+		delete(m.providerKeyInputs, name)
+		delete(m.providerKeyEditing, name)
+	}
+	statuses, statusErr := m.providerStateSnapshot()
 
-	ui.Column(c).FillWidth().Gap(8).Children(func() {
-		ui.Text(c, m.Text("presetSec")).FontSize(12).Bold().TextColor(pal.Muted)
-		ui.Row(c).FillWidth().Gap(12).Wrap().Children(func() {
-			for _, pr := range presets {
-				pr := pr
-				active := strings.TrimSpace(m.cfgForm.Model) == pr.model &&
-					m.cfgForm.EffortIdx == pr.eff &&
-					m.cfgForm.PlanIdx == pr.plan &&
-					orDefault(m.cfgForm.Concurrency, "2") == pr.conc &&
-					strings.TrimSpace(m.cfgForm.Timeout) == pr.timeout
-				topCol := pal.BorderStrong
-				bCol := pal.Border
-				if active {
-					topCol = dohnaYellow
-					bCol = dohnaMagenta
-				}
-				card := ui.ButtonBase(c).
-					Grow(1).
-					MinWidth(185).
-					Padding(12, 14, 12, 14).
-					Cursor(ui.CursorPointer)
-				card.Draw(func(p *ui.Painter, r ui.Rect) {
-					drawChamferSurface(p, r, 10, pal.Surface, bCol, topCol, accentTop, 3, false, active, pal.StripeB)
-				}).Children(func() {
-					ui.Column(c).FillWidth().Gap(4).Children(func() {
-						ui.Text(c, pr.title).FontSize(14).Bold().TextColor(pal.Text)
-						ui.Text(c, pr.desc).FontSize(11.5).TextColor(pal.Muted)
-					})
-				})
-				if card.Clicked() && !active {
-					m.cfgForm.applyScenario(pr.id)
-					m.autoSaveForm()
+	ui.Column(c).FillWidth().Padding(14, 16, 14, 16).Gap(10).Draw(func(p *ui.Painter, r ui.Rect) {
+		drawChamferSurface(p, r, 12, pal.Surface, pal.Border, dohnaYellow, accentTop, 2.5, false, false, ui.Transparent)
+	}).Children(func() {
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(6).Children(func() {
+			ui.Text(c, m.Text("cfgProvSec")).FontSize(12).Bold().TextColor(pal.Muted)
+			ui.Spacer(c)
+			labels := []string{"OpenAI", "Anthropic", "DeepSeek"}
+			for i, tpl := range providerTemplates {
+				tpl := tpl
+				if dohnaButtonStyled(c, "+ "+labels[i], variantSecondary, 8, 2.5, 10.5).Clicked() {
+					m.customProvOpen = true
+					m.cfgForm.NewProvName, m.cfgForm.NewProvProto, m.cfgForm.NewProvURL, m.cfgForm.NewProvKeyEnv = tpl.Name, tpl.Protocol, tpl.BaseURL, tpl.APIKeyEnv
 				}
 			}
-		})
-	})
-
-	modelOptions := [][2]string{
-		{grokModel, "Grok 4.7"},
-		{"claude-sonnet-4", "Claude Sonnet 4"},
-		{"gemini-2.5-pro", "Gemini 2.5 Pro"},
-		{"deepseek-v3", "DeepSeek V3"},
-	}
-
-	ui.Column(c).
-		FillWidth().
-		Padding(14, 16, 14, 16).
-		Gap(10).
-		Draw(func(p *ui.Painter, r ui.Rect) {
-			drawChamferSurface(p, r, 12, pal.Surface, pal.Border, dohnaMagenta, accentLeft, 4, false, false, ui.Transparent)
-		}).
-		Children(func() {
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-				ui.Text(c, m.Text("cfgModel")).FontSize(12).Bold().TextColor(pal.Muted)
-				ui.Spacer(c)
-				cv := variantSecondary
-				if m.customModelOpen {
-					cv = variantCyan
-				}
-				if dohnaButtonStyled(c, m.Text("customToggle"), cv, 8, 2.5, 10.5).Clicked() {
-					m.customModelOpen = !m.customModelOpen
-				}
-			})
-
-			ui.Row(c).FillWidth().Wrap().Gap(8).Children(func() {
-				curModel := strings.TrimSpace(m.cfgForm.Model)
-				matched := false
-				for _, mo := range modelOptions {
-					mID, mLbl := mo[0], mo[1]
-					v := variantSecondary
-					if curModel == mID {
-						v = variantCyan
-						matched = true
-					}
-					if dohnaButton(c, mLbl, v).Clicked() && m.cfgForm.Model != mID {
-						m.cfgForm.Model = mID
-						m.autoSaveForm()
-					}
-				}
-				if curModel != "" && !matched {
-					if dohnaButton(c, curModel, variantCyan).Clicked() {
-						m.customModelOpen = !m.customModelOpen
-					}
-				}
-			})
-
-			if m.customModelOpen {
-				m.cfgField(c, "model", "", &m.cfgForm.Model, "provider/model", nil)
+			customVariant := variantSecondary
+			if m.customProvOpen {
+				customVariant = variantCyan
 			}
-		})
-
-	ui.Row(c).FillWidth().Gap(14).Wrap().AlignItems(ui.Start).Children(func() {
-		ui.Column(c).
-			Grow(1).
-			MinWidth(210).
-			Padding(12, 14, 12, 14).
-			Gap(8).
-			Draw(func(p *ui.Painter, r ui.Rect) {
-				drawChamferSurface(p, r, 10, pal.Surface, pal.Border, pal.BorderStrong, accentTop, 2, false, false, ui.Transparent)
-			}).
-			Children(func() {
-				ui.Text(c, m.Text("cfgEffort")).FontSize(12).Bold().TextColor(pal.Muted)
-				prev := m.cfgForm.EffortIdx
-				dohnaSegmented(c, &m.cfgForm.EffortIdx, []string{
-					m.Text("cfgEffortAuto"),
-					m.Text("effortLow"),
-					m.Text("effortMed"),
-					m.Text("effortHigh"),
-				}, "cfg-effort")
-				if m.cfgForm.EffortIdx != prev {
-					m.autoSaveForm()
-				}
-			})
-
-		ui.Column(c).
-			Grow(1).
-			MinWidth(210).
-			Padding(12, 14, 12, 14).
-			Gap(8).
-			Draw(func(p *ui.Painter, r ui.Rect) {
-				drawChamferSurface(p, r, 10, pal.Surface, pal.Border, pal.BorderStrong, accentTop, 2, false, false, ui.Transparent)
-			}).
-			Children(func() {
-				ui.Text(c, m.Text("cfgPlan")).FontSize(12).Bold().TextColor(pal.Muted)
-				prev := m.cfgForm.PlanIdx
-				dohnaSegmented(c, &m.cfgForm.PlanIdx, []string{
-					m.Text("planSurvey"),
-					m.Text("planGroups"),
-				}, "cfg-plan")
-				if m.cfgForm.PlanIdx != prev {
-					m.autoSaveForm()
-				}
-			})
-
-		ui.Column(c).
-			Grow(1).
-			MinWidth(210).
-			Padding(12, 14, 12, 14).
-			Gap(8).
-			Draw(func(p *ui.Painter, r ui.Rect) {
-				drawChamferSurface(p, r, 10, pal.Surface, pal.Border, pal.BorderStrong, accentTop, 2, false, false, ui.Transparent)
-			}).
-			Children(func() {
-				ui.Text(c, m.Text("cfgIntensity")).FontSize(12).Bold().TextColor(pal.Muted)
-				prev := m.cfgForm.IntensityIdx
-				dohnaSegmented(c, &m.cfgForm.IntensityIdx, []string{
-					m.Text("intensityLight"),
-					m.Text("intensityMedium"),
-					m.Text("intensityHeavy"),
-				}, "cfg-intensity")
-				if m.cfgForm.IntensityIdx != prev {
-					m.autoSaveForm()
-				}
-			})
-	})
-
-	ui.Row(c).FillWidth().Gap(14).Wrap().Children(func() {
-		if dohnaChoiceTile(c, m.Text("cfgConcurrency"), &m.cfgForm.Concurrency, "2", "", [][2]string{
-			{"1", "1x"},
-			{"2", "2x"},
-			{"3", "3x"},
-			{"5", "5x"},
-			{"8", "8x"},
-		}) {
-			m.autoSaveForm()
-		}
-	})
-
-	ui.Column(c).
-		FillWidth().
-		Padding(14, 16, 14, 16).
-		Gap(10).
-		Draw(func(p *ui.Painter, r ui.Rect) {
-			drawChamferSurface(p, r, 12, pal.Surface, pal.Border, dohnaYellow, accentTop, 2.5, false, false, ui.Transparent)
-		}).
-		Children(func() {
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(6).Children(func() {
-				ui.Text(c, m.Text("cfgProvSec")).FontSize(12).Bold().TextColor(pal.Muted)
-				ui.Spacer(c)
-				for _, tpl := range providerTemplates {
-					tpl := tpl
-					if dohnaButtonStyled(c, "+ "+tpl.Name, variantSecondary, 8, 2.5, 10.5).Clicked() {
-						exists := false
-						for _, p := range m.cfgForm.Providers {
-							if strings.EqualFold(p.Name, tpl.Name) {
-								exists = true
-								break
-							}
-						}
-						if !exists {
-							m.cfgForm.Providers = append(m.cfgForm.Providers, tpl)
-							m.autoSaveForm()
-						}
-					}
-				}
-				pv := variantSecondary
+			if dohnaButtonStyled(c, "+ "+m.Text("customProvider"), customVariant, 8, 2.5, 10.5).Clicked() {
+				m.customProvOpen = !m.customProvOpen
 				if m.customProvOpen {
-					pv = variantCyan
+					m.cfgForm.NewProvName, m.cfgForm.NewProvProto, m.cfgForm.NewProvURL, m.cfgForm.NewProvKeyEnv = "", "", "", ""
 				}
-				if dohnaButtonStyled(c, m.Text("customToggle"), pv, 8, 2.5, 10.5).Clicked() {
-					m.customProvOpen = !m.customProvOpen
-				}
-			})
-
-			rm := -1
-			for i, p := range m.cfgForm.Providers {
-				ui.Row(c).FillWidth().Padding(8).Background(pal.CanvasDim).Gap(8).AlignItems(ui.Center).Children(func() {
-					dohnaCodePill(c, p.Name)
-					ui.Text(c, p.Protocol).FontSize(11.5).Bold().TextColor(dohnaCyan)
-					ui.Text(c, p.BaseURL).FontSize(11.5).TextColor(pal.Muted).MaxLines(1).Ellipsis("...").Grow(1)
+			}
+		})
+		if statusErr != nil {
+			ui.Text(c, firstLine(statusErr.Error())).FontSize(11.5).TextColor(dohnaCoral).MaxLines(2)
+		}
+		rm := -1
+		for i, provider := range m.cfgForm.Providers {
+			i, provider := i, provider
+			status, _ := m.providerStatus(provider.Name)
+			ui.Column(c).FillWidth().Padding(9, 10, 9, 10).Gap(5).Background(pal.CanvasDim).Children(func() {
+				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
+					dohnaCodePill(c, provider.Name)
+					ui.Text(c, m.providerProtocolLabel(provider.Protocol)).FontSize(11.5).Bold().TextColor(dohnaCyan)
+					ui.Text(c, provider.BaseURL).FontSize(11.5).TextColor(pal.Muted).MaxLines(1).Ellipsis("...").Grow(1)
+					keyLabel := m.Text("providerSetKey")
+					if status.KeySource == "keyring" {
+						keyLabel = m.Text("providerChangeKey")
+					}
+					if dohnaButtonSmall(c, keyLabel, variantSecondary).Clicked() {
+						m.providerKeyEditing[provider.Name] = !m.providerKeyEditing[provider.Name]
+					}
+					if status.KeySource == "keyring" && dohnaButtonSmall(c, m.Text("providerClearKey"), variantDanger).Clicked() {
+						m.deleteProviderKey(provider.Name)
+					}
 					if dohnaButtonSmall(c, m.Text("cfgDelete"), variantDanger).Clicked() {
 						rm = i
 					}
 				})
-			}
-			if rm >= 0 {
-				m.cfgForm.Providers = append(m.cfgForm.Providers[:rm], m.cfgForm.Providers[rm+1:]...)
-				m.autoSaveForm()
-			}
-
-			if m.customProvOpen {
+				line, color, extra := m.providerKeyStatusLines(status)
+				if status.KeySource == "none" && status.APIKeyEnv == "" {
+					color = pal.Muted
+				}
+				ui.Text(c, line).FontSize(11).TextColor(color)
+				if extra != "" {
+					ui.Text(c, extra).FontSize(10.5).TextColor(pal.Muted).MaxLines(2)
+				}
+				if m.providerKeyEditing[provider.Name] {
+					keyValue := m.providerKeyInputs[provider.Name]
+					ui.Row(c).FillWidth().Gap(6).AlignItems(ui.End).Children(func() {
+						field := dohnaField(c, m.Text("providerAPIKey"), &keyValue, "sk-...").Password()
+						if field.Changed() {
+							m.providerKeyInputs[provider.Name] = keyValue
+						}
+						if dohnaButtonSmall(c, m.Text("save"), variantPrimary).Clicked() {
+							m.saveProviderKey(provider.Name, keyValue)
+						}
+					})
+				}
+			})
+		}
+		if rm >= 0 {
+			m.removeProvider(rm)
+		}
+		if m.customProvOpen {
+			ui.Column(c).FillWidth().Gap(8).Padding(8).Background(pal.CanvasDim).Children(func() {
 				ui.Row(c).FillWidth().Gap(8).Wrap().Children(func() {
-					if dohnaField(c, "Name", &m.cfgForm.NewProvName, "openai").Changed() {
-						m.cfgEditRev++
-					}
-					if dohnaField(c, "Protocol", &m.cfgForm.NewProvProto, "openai-responses").Changed() {
+					if dohnaField(c, m.Text("providerName"), &m.cfgForm.NewProvName, "openai").Changed() {
 						m.cfgEditRev++
 					}
 					if dohnaField(c, "Base URL", &m.cfgForm.NewProvURL, "https://api.openai.com/v1").Changed() {
 						m.cfgEditRev++
 					}
-					if dohnaField(c, "API Key Env", &m.cfgForm.NewProvKeyEnv, "OPENAI_API_KEY").Changed() {
-						m.cfgEditRev++
+				})
+				protocols := []string{"", llm.ProtocolOpenAIResponses, llm.ProtocolOpenAIChat, llm.ProtocolAnthropic}
+				protoIdx := indexOfStr(protocols, m.cfgForm.NewProvProto)
+				prevProto := protoIdx
+				ui.Column(c).FillWidth().Gap(4).Children(func() {
+					ui.Text(c, m.Text("providerProtocol")).FontSize(11.5).Bold().TextColor(pal.Muted)
+					dohnaSegmented(c, &protoIdx, []string{m.Text("protocolAuto"), "openai-responses", "openai-chat", "anthropic"}, "provider-protocol")
+				})
+				if protoIdx != prevProto {
+					m.cfgForm.NewProvProto = protocols[protoIdx]
+					m.cfgEditRev++
+				}
+				addKey := m.providerAddKey
+				keyField := dohnaField(c, m.Text("providerAPIKeyOptional"), &addKey, "sk-...").Password()
+				if keyField.Changed() {
+					m.providerAddKey = addKey
+				}
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
+					ui.Text(c, m.Text("advancedToggle")).FontSize(11.5).Bold().TextColor(pal.Muted)
+					ui.Spacer(c)
+					if dohnaButtonStyled(c, m.Text("customToggle"), variantSecondary, 8, 2.5, 10.5).Clicked() {
+						m.providerAddAdvanced = !m.providerAddAdvanced
 					}
 				})
+				if m.providerAddAdvanced && dohnaField(c, m.Text("providerKeyEnvName"), &m.cfgForm.NewProvKeyEnv, "OPENAI_API_KEY").Changed() {
+					m.cfgEditRev++
+				}
 				ui.Row(c).FillWidth().Children(func() {
 					ui.Spacer(c)
-					if dohnaButtonSmall(c, "+ "+m.Text("cfgAddProv"), variantPrimary).Clicked() && strings.TrimSpace(m.cfgForm.NewProvName) != "" {
-						m.cfgForm.Providers = append(m.cfgForm.Providers, store.ProviderConfig{
-							Name:      strings.TrimSpace(m.cfgForm.NewProvName),
-							Protocol:  strings.TrimSpace(m.cfgForm.NewProvProto),
-							BaseURL:   strings.TrimSpace(m.cfgForm.NewProvURL),
-							APIKeyEnv: strings.TrimSpace(m.cfgForm.NewProvKeyEnv),
-						})
-						m.cfgForm.NewProvName = ""
-						m.cfgForm.NewProvURL = ""
-						m.cfgForm.NewProvKeyEnv = ""
-						m.autoSaveForm()
+					if dohnaButtonSmall(c, "+ "+m.Text("cfgAddProv"), variantPrimary).Clicked() {
+						m.addProviderWithOptionalKey()
 					}
 				})
+			})
+		}
+	})
+
+	ui.Column(c).FillWidth().Padding(14, 16, 14, 16).Gap(10).Draw(func(p *ui.Painter, r ui.Rect) {
+		drawChamferSurface(p, r, 12, pal.Surface, pal.Border, dohnaMagenta, accentLeft, 4, false, false, ui.Transparent)
+	}).Children(func() {
+		ui.Text(c, m.Text("defaultModelSec")).FontSize(12).Bold().TextColor(pal.Muted)
+		selection := strings.TrimSpace(m.cfgForm.Model)
+		providerName, modelID := splitSelectionDefault(m.cfgForm.Providers, statuses, m.cfgBase.AllowLocalMagpie, selection)
+		providerCfg, _ := m.providerConfigFor(providerName)
+		if selection != "" && !validModelSelectionLocal(m.cfgForm.Providers, statuses, m.cfgBase.AllowLocalMagpie, selection) {
+			badProvider, _, err := llm.ParseModelSelection(selection)
+			if err != nil || badProvider == "" {
+				badProvider = "(invalid)"
+			}
+			ui.Text(c, fmt.Sprintf(m.Text("invalidModelSelection"), selection, badProvider)).FontSize(11.5).Bold().TextColor(dohnaCoral).MaxLines(3)
+			for _, provider := range m.cfgForm.Providers {
+				m.ensureProviderModels(provider.Name, false)
+				models, _, _ := m.providerModelsSnapshot(provider.Name)
+				for _, model := range models {
+					if model.ID == selection {
+						fixed := llm.FormatModelSelection(provider.Name, selection)
+						if dohnaButtonSmall(c, fmt.Sprintf(m.Text("fixModelSelection"), fixed), variantPrimary).Clicked() {
+							m.cfgForm.Model = fixed
+							m.autoSaveForm()
+						}
+					}
+				}
+			}
+		}
+		m.modelPicker(c, "default", selection, false, func(next string) {
+			m.cfgForm.Model = next
+			m.autoSaveForm()
+		})
+		if modelID != "" {
+			ui.Text(c, providerName+" · "+m.providerProtocolLabel(providerCfg.Protocol)+" · "+modelID).FontSize(11).TextColor(pal.Muted)
+			results, selected, probeErr, running := m.probeSnapshot(providerName, modelID)
+			if len(results) == 0 {
+				_, metrics := m.ConfigAndMetrics()
+				for _, result := range metrics.Doctor {
+					if doctorMatchesModel(result, llm.FormatModelSelection(providerName, modelID)) {
+						results = append(results, result)
+					}
+				}
+			}
+			probeLine, probeColor := m.Text("probeNone"), pal.Muted
+			effectiveProtocol := providerCfg.Protocol
+			if effectiveProtocol == "" {
+				effectiveProtocol = selected
+			}
+			effectiveResult := -1
+			for i, result := range results {
+				if result.Protocol == effectiveProtocol {
+					effectiveResult = i
+					break
+				}
+			}
+			pass := false
+			if len(results) > 0 {
+				if effectiveResult >= 0 {
+					pass = !doctorProbeFailed(results[effectiveResult])
+				} else if selected == "" && providerCfg.Protocol == "" {
+					for _, result := range results {
+						if !doctorProbeFailed(result) {
+							pass = true
+							break
+						}
+					}
+				}
+			}
+			if running {
+				probeLine = m.Text("probeRunning")
+			} else if probeErr != nil {
+				probeLine, probeColor = fmt.Sprintf(m.Text("probeFailed"), firstLine(probeErr.Error())), dohnaCoral
+			} else if len(results) > 0 && (effectiveProtocol == "" || effectiveResult >= 0) {
+				if pass {
+					probeLine, probeColor = m.Text("probePassed"), dohnaLime
+				} else {
+					failed := results[0]
+					if effectiveResult >= 0 {
+						failed = results[effectiveResult]
+					}
+					msg := strings.TrimSpace(firstLine(failed.Error))
+					if msg == "" {
+						var checks []string
+						if !failed.SystemOK {
+							checks = append(checks, "SYS")
+						}
+						if !failed.ToolsOK {
+							checks = append(checks, "TOOLS")
+						}
+						if !failed.CacheOK {
+							checks = append(checks, "CACHE")
+						}
+						msg = strings.Join(checks, ", ")
+					}
+					probeLine, probeColor = fmt.Sprintf(m.Text("probeFailed"), msg), dohnaCoral
+				}
+			}
+			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, probeLine).FontSize(11.5).Bold().TextColor(probeColor).Grow(1).MaxLines(2)
+				if dohnaButtonSmall(c, m.Text("probe"), variantSecondary).Clicked() {
+					m.probeModel(providerName, modelID)
+				}
+			})
+			if len(results) > 0 {
+				order := make([]int, 0, len(results))
+				if effectiveResult >= 0 {
+					order = append(order, effectiveResult)
+				}
+				for i := range results {
+					if i != effectiveResult {
+						order = append(order, i)
+					}
+				}
+				for _, idx := range order {
+					result := results[idx]
+					ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
+						dohnaCodePill(c, result.Protocol)
+						doctorPill(c, "SYS", result.SystemOK)
+						doctorPill(c, "TOOLS", result.ToolsOK)
+						doctorPill(c, "CACHE", result.CacheOK)
+						if result.Error != "" {
+							ui.Text(c, firstLine(result.Error)).FontSize(10.5).TextColor(dohnaCoral).MaxLines(1).Ellipsis("...")
+						}
+					})
+				}
+			}
+			if selected != "" {
+				ui.Text(c, fmt.Sprintf(m.Text("probeSelected"), selected)).FontSize(10.5).TextColor(pal.Muted)
+			}
+		}
+		if err := m.ActionError(); err != nil {
+			ui.Text(c, firstLine(err.Error())).FontSize(11).TextColor(dohnaCoral).MaxLines(3)
+		}
+	})
+}
+
+func (m *Model) configSubReview(c *ui.Context) {
+	pal := dohnaPal(c)
+	card := func(title, desc string, body func()) {
+		ui.Column(c).Grow(1).MinWidth(210).Padding(12, 14, 12, 14).Gap(8).Draw(func(p *ui.Painter, r ui.Rect) {
+			drawChamferSurface(p, r, 10, pal.Surface, pal.Border, pal.BorderStrong, accentTop, 2, false, false, ui.Transparent)
+		}).Children(func() {
+			ui.Text(c, title).FontSize(12).Bold().TextColor(pal.Muted)
+			ui.Text(c, desc).FontSize(10.5).TextColor(pal.Muted)
+			body()
+		})
+	}
+	ui.Row(c).FillWidth().Gap(14).Wrap().AlignItems(ui.Start).Children(func() {
+		card(m.Text("cfgEffort"), m.Text("cfgEffortDesc"), func() {
+			prev := m.cfgForm.EffortIdx
+			dohnaSegmented(c, &m.cfgForm.EffortIdx, []string{m.Text("cfgEffortAuto"), m.Text("effortLow"), m.Text("effortMed"), m.Text("effortHigh")}, "cfg-effort")
+			if m.cfgForm.EffortIdx != prev {
+				m.autoSaveForm()
 			}
 		})
+		card(m.Text("cfgIntensity"), m.Text("cfgIntensityDesc"), func() {
+			prev := m.cfgForm.IntensityIdx
+			dohnaSegmented(c, &m.cfgForm.IntensityIdx, []string{m.Text("intensityLight"), m.Text("intensityMedium"), m.Text("intensityHeavy")}, "cfg-intensity")
+			if m.cfgForm.IntensityIdx != prev {
+				m.autoSaveForm()
+			}
+		})
+		card(m.Text("cfgPlan"), m.Text("cfgPlanDesc"), func() {
+			prev := m.cfgForm.PlanIdx
+			dohnaSegmented(c, &m.cfgForm.PlanIdx, []string{m.Text("planSurvey"), m.Text("planGroups")}, "cfg-plan")
+			if m.cfgForm.PlanIdx != prev {
+				m.autoSaveForm()
+			}
+		})
+	})
+	ui.Row(c).FillWidth().Gap(14).Wrap().Children(func() {
+		if dohnaChoiceTile(c, m.Text("cfgConcurrency"), &m.cfgForm.Concurrency, "2", m.Text("cfgConcurrencyDesc"), [][2]string{{"1", "1x"}, {"2", "2x"}, {"3", "3x"}, {"5", "5x"}, {"8", "8x"}}) {
+			m.autoSaveForm()
+		}
+		if dohnaChoiceTile(c, m.Text("cfgTimeout"), &m.cfgForm.Timeout, "", "", [][2]string{{"", m.Text("cfgTimeoutNone")}, {"10m", "10m"}, {"20m", "20m"}, {"45m", "45m"}}) {
+			m.autoSaveForm()
+		}
+	})
+	ui.Column(c).FillWidth().Padding(12, 16, 12, 16).Gap(10).Draw(func(p *ui.Painter, r ui.Rect) {
+		drawChamferSurface(p, r, 10, pal.Surface, pal.Border, pal.BorderStrong, accentTop, 2, false, false, ui.Transparent)
+	}).Children(func() {
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
+			ui.Text(c, m.Text("advancedToggle")).FontSize(12).Bold().TextColor(pal.Muted)
+			ui.Spacer(c)
+			if dohnaButtonStyled(c, m.Text("customToggle"), variantSecondary, 8, 2.5, 10.5).Clicked() {
+				m.advTimeoutsOpen = !m.advTimeoutsOpen
+			}
+		})
+		if m.advTimeoutsOpen && dohnaChoiceTile(c, m.Text("qIdleTimeout"), &m.cfgForm.IdleTimeout, "2m", "", [][2]string{{"1m", "1m"}, {"2m", "2m"}, {"5m", "5m"}}) {
+			m.autoSaveForm()
+		}
+	})
 }
 
 func (m *Model) choiceSourceLabel(source string) string {
@@ -1844,17 +1901,6 @@ func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay,
 		}
 	})
 
-	ui.Row(c).FillWidth().Gap(14).Wrap().Children(func() {
-		if dohnaChoiceTile(c, m.Text("cfgTimeout"), &m.cfgForm.Timeout, "", "", [][2]string{
-			{"", m.Text("cfgTimeoutNone")},
-			{"10m", "10m"},
-			{"20m", "20m"},
-			{"45m", "45m"},
-		}) {
-			m.autoSaveForm()
-		}
-	})
-
 	ui.Column(c).
 		FillWidth().
 		Padding(12, 16, 12, 16).
@@ -1880,13 +1926,6 @@ func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay,
 						{"30m", "30m"},
 						{"45m", "45m"},
 						{"90m", "90m"},
-					}) {
-						m.autoSaveForm()
-					}
-					if dohnaChoiceTile(c, m.Text("qIdleTimeout"), &m.cfgForm.IdleTimeout, "2m", "", [][2]string{
-						{"1m", "1m"},
-						{"2m", "2m"},
-						{"5m", "5m"},
 					}) {
 						m.autoSaveForm()
 					}

@@ -30,7 +30,7 @@ func TestSetupStepsStates(t *testing.T) {
 		m := NewModel(&fakeClient{})
 		m.metrics = api.Metrics{Doctor: passingDoctorResults()}
 		cfg := api.ConfigSnapshot{
-			Config:           store.Config{Model: "auto/grok-4.7"},
+			Config:           store.Config{Model: "auto/grok-4.7", Providers: []store.ProviderConfig{{Name: "auto"}}},
 			ActiveGitHubUser: "octocat",
 		}
 		status := api.Status{Health: &api.DaemonHealth{}}
@@ -174,6 +174,7 @@ func TestSetupStepsStates(t *testing.T) {
 func TestSetupChecklistHiddenWhenAllDone(t *testing.T) {
 	cfg := store.DefaultConfig()
 	cfg.Model = "auto/grok-4.7"
+	cfg.Providers = []store.ProviderConfig{{Name: "auto"}}
 	cfg.Repos = []store.RepoConfig{{Name: "o/r", WatchMode: store.RepoWatchInclude}}
 	f := &fakeClient{cfg: cfg, hasCfg: true}
 	m := NewModel(f)
@@ -184,10 +185,10 @@ func TestSetupChecklistHiddenWhenAllDone(t *testing.T) {
 	m.metrics = api.Metrics{Doctor: passingDoctorResults()}
 
 	tester := ui.NewTester(func(c *ui.Context) { m.sidebarInbox(c, nil, nil, nil) }, 420, 360)
-	if tester.HasText("开始使用前还差几步") {
+	if tester.HasText("初始配置") {
 		t.Fatal("setup checklist visible when every step is done")
 	}
-	if !tester.HasText("没有需要你处理的事。") {
+	if !tester.HasText("暂无待处理事项") {
 		t.Fatal("empty inbox missing")
 	}
 }
@@ -200,7 +201,7 @@ func TestSetupChecklistRendersAndNavigates(t *testing.T) {
 		t.Fatal(err)
 	}
 	tester := ui.NewTester(func(c *ui.Context) { m.sidebarInbox(c, nil, nil, nil) }, 420, 520)
-	for _, text := range []string{"开始使用前还差几步", "连接后台服务", "设置默认模型", "模型探测通过", "GitHub 账号可用", "至少一个仓库在审", "待确认", "未完成"} {
+	for _, text := range []string{"初始配置", "连接服务", "配置默认模型", "模型探测通过", "GitHub 账号可用", "至少监控一个仓库", "待确认", "未完成"} {
 		if !tester.HasText(text) {
 			t.Fatalf("setup checklist missing %q", text)
 		}

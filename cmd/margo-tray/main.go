@@ -16,6 +16,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/engine"
+	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/perf"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/serve"
@@ -171,6 +172,42 @@ func (h *clientHolder) Perf(ctx context.Context) (perf.Snapshot, error) {
 		return perf.Snapshot{}, e
 	}
 	return c.Perf(ctx)
+}
+
+func (h *clientHolder) Providers(ctx context.Context) ([]api.ProviderStatus, error) {
+	c, e := h.get()
+	if e != nil {
+		return nil, e
+	}
+	return c.Providers(ctx)
+}
+func (h *clientHolder) SetProviderKey(ctx context.Context, name, key string) (api.ProviderStatus, error) {
+	c, e := h.get()
+	if e != nil {
+		return api.ProviderStatus{}, e
+	}
+	return c.SetProviderKey(ctx, name, key)
+}
+func (h *clientHolder) DeleteProviderKey(ctx context.Context, name string) (api.ProviderStatus, error) {
+	c, e := h.get()
+	if e != nil {
+		return api.ProviderStatus{}, e
+	}
+	return c.DeleteProviderKey(ctx, name)
+}
+func (h *clientHolder) ProviderModels(ctx context.Context, name string, refresh bool) ([]llm.ProviderModel, error) {
+	c, e := h.get()
+	if e != nil {
+		return nil, e
+	}
+	return c.ProviderModels(ctx, name, refresh)
+}
+func (h *clientHolder) ProbeProvider(ctx context.Context, name, model string) ([]store.DoctorResult, string, error) {
+	c, e := h.get()
+	if e != nil {
+		return nil, "", e
+	}
+	return c.ProbeProvider(ctx, name, model)
 }
 
 func discoverOrStart(ctx context.Context) (*api.Client, bool, error) {

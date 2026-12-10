@@ -286,29 +286,6 @@ func TestConfigRepairModeExposesAndSavesRepair(t *testing.T) {
 	}
 }
 
-func TestCustomModelIsVisibleAndOpensEditor(t *testing.T) {
-	cfg := store.DefaultConfig()
-	cfg.Model = "//klarkxy/deepseek-v4.1-flash"
-	f := &fakeClient{status: api.Status{Language: "en", APIVersion: api.APIVersion}, cfg: cfg, hasCfg: true}
-	m := NewModel(f)
-	m.SetActivePage(PageConfig)
-	m.SetConfigSubPage(ConfigSubModel)
-	m.SetWindowVisible(true)
-	if _, err := m.Refresh(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	view := ui.NewTester(m.View, 1180, 760)
-	if !view.HasText("//klarkxy/deepseek-v4.1-flash") {
-		t.Fatalf("active custom model not visible on model settings page: %q", view.Texts())
-	}
-	if err := view.Click("//klarkxy/deepseek-v4.1-flash"); err != nil {
-		t.Fatalf("click custom model pill: %v", err)
-	}
-	if !m.customModelOpen {
-		t.Fatal("clicking custom model pill did not open custom model input")
-	}
-}
-
 func TestCfgFieldRevertingToStartClearsDirtyOnBlur(t *testing.T) {
 	m := NewModel(&fakeClient{})
 	value := "alice"

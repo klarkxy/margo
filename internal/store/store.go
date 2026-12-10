@@ -415,17 +415,6 @@ func normalizeLegacyDeepSeekProviders(providers []ProviderConfig) []ProviderConf
 	return providers
 }
 
-const legacyGrokSelection = "auto/grok-4.7"
-
-func GrokPresetModel(providers []ProviderConfig) string {
-	for _, provider := range providers {
-		if provider.Name == "auto" {
-			return legacyGrokSelection
-		}
-	}
-	return "//" + legacyGrokSelection
-}
-
 func migrateLegacyModelSelections(data []byte, providers []ProviderConfig) ([]byte, error) {
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.UseNumber()

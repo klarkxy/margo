@@ -184,8 +184,8 @@ func TestHeroExplanationsUseValidActions(t *testing.T) {
 		if err := tt.Click(m.Text("suggestTimeout")); err != nil {
 			t.Fatalf("timeout error does not offer the timeout adjustment action: %v", err)
 		}
-		if m.ActivePage() != PageConfig || m.ConfigSubPage() != ConfigSubPolling {
-			t.Fatalf("timeout suggestion opened page=%d sub=%d, want config/polling", m.ActivePage(), m.ConfigSubPage())
+		if m.ActivePage() != PageConfig || m.ConfigSubPage() != ConfigSubReview {
+			t.Fatalf("timeout suggestion opened page=%d sub=%d, want config/review", m.ActivePage(), m.ConfigSubPage())
 		}
 	})
 

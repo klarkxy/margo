@@ -7,9 +7,11 @@ import (
 	"time"
 
 	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/secret"
 )
 
 func TestMain(m *testing.M) {
+	secret.UseMemoryForTest(nil)
 	ensureService = func(context.Context, string, time.Duration) (*api.Client, error) {
 		return nil, api.ErrNotRunning
 	}
