@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -45,6 +47,9 @@ func ProvidersForConfig(ctx context.Context, cfg store.Config) ([]Provider, erro
 					provider.APIKey = trimmed
 				}
 			}
+			if resolved, ok := ApplyLocalMagpieAuth(ctx, cfg, provider); ok {
+				provider = resolved
+			}
 			out = append(out, provider)
 		}
 		return out, nil
@@ -60,6 +65,68 @@ func ProvidersForConfig(ctx context.Context, cfg store.Config) ([]Provider, erro
 
 func localMagpieAllowed(cfg store.Config) bool {
 	return cfg.AllowLocalMagpie || allowLocalMagpieEnv()
+}
+
+func ApplyLocalMagpieAuth(ctx context.Context, cfg store.Config, provider Provider) (Provider, bool) {
+	if !localMagpieAllowed(cfg) || provider.Name != store.LocalMagpieProviderName || provider.APIKey != "" || strings.TrimSpace(provider.APIKeyEnv) != "" {
+		return provider, false
+	}
+	magpie, ok := DetectMagpie(ctx)
+	if !ok {
+		return provider, false
+	}
+	raw := strings.TrimSpace(provider.BaseURL)
+	if raw == "" {
+		provider.BaseURL = magpie.BaseURL
+		provider.APIKey = magpie.APIKey
+		provider.InstanceID = magpie.InstanceID
+		return provider, true
+	}
+	if sameLoopbackOrigin(raw, magpie.BaseURL) {
+		provider.APIKey = magpie.APIKey
+		provider.InstanceID = magpie.InstanceID
+		return provider, true
+	}
+	return provider, false
+}
+
+func sameLoopbackOrigin(a, b string) bool {
+	ua, errA := url.Parse(a)
+	ub, errB := url.Parse(b)
+	if errA != nil || errB != nil || !strings.EqualFold(ua.Scheme, ub.Scheme) {
+		return false
+	}
+	ha, hb := strings.ToLower(ua.Hostname()), strings.ToLower(ub.Hostname())
+	if !isLoopbackHost(ha) || !isLoopbackHost(hb) {
+		return false
+	}
+	pa, pb := ua.Port(), ub.Port()
+	if pa == "" {
+		pa = defaultSchemePort(ua.Scheme)
+	}
+	if pb == "" {
+		pb = defaultSchemePort(ub.Scheme)
+	}
+	return pa != "" && pa == pb
+}
+
+func isLoopbackHost(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func defaultSchemePort(scheme string) string {
+	switch strings.ToLower(scheme) {
+	case "http":
+		return "80"
+	case "https":
+		return "443"
+	default:
+		return ""
+	}
 }
 
 type ProviderModel struct {

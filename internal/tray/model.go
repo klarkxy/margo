@@ -485,6 +485,9 @@ type Model struct {
 	modelProbeSelected     map[string]string
 	modelProbeErrs         map[string]error
 	modelProbeRunning      map[string]bool
+	selectedProvider       string
+	providerAddLastName    string
+	probeDetailsOpen       map[string]bool
 }
 
 func NewModel(client Client) *Model {
@@ -509,6 +512,7 @@ func NewModel(client Client) *Model {
 		modelProbeSelected:        map[string]string{},
 		modelProbeErrs:            map[string]error{},
 		modelProbeRunning:         map[string]bool{},
+		probeDetailsOpen:          map[string]bool{},
 		expanded:                  map[string]bool{},
 		activePage:                PageWorkbench,
 		cfgSubPage:                ConfigSubModel,
@@ -2027,6 +2031,12 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 		if pending.explicit || pending.recovered {
 			m.cfgDirty = false
 			clear(m.editingRepoPaths)
+		}
+		if pending.explicit && !pending.saved {
+			m.customProvOpen = false
+			m.providerAddKey = ""
+			clear(m.providerKeyEditing)
+			clear(m.providerKeyInputs)
 		}
 		if pending.saved {
 			m.cfgSavedKey = "configSaved"

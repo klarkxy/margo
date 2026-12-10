@@ -2,7 +2,9 @@ package tray
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -140,7 +142,13 @@ func TestProbeProviderRendersResults(t *testing.T) {
 	if got := f.probeCallsSnapshot(); len(got) != 1 || got[0] != "magpie/model-a" {
 		t.Fatalf("probe calls %#v", f.probeCallsSnapshot())
 	}
+	f.providerModels = map[string][]llm.ProviderModel{"magpie": {{ID: "model-a"}}}
 	m.SetConfigSubPage(ConfigSubModel)
+	_ = ui.Render(m.View, 1180, 1100, 1)
+	waitPhaseB(t, func() bool {
+		models, _, loading := m.providerModelsSnapshot("magpie")
+		return !loading && len(models) == 1
+	})
 	view := ui.NewTester(m.View, 1180, 1100)
 	for _, text := range []string{m.Text("probePassed"), "SYS"} {
 		if !view.HasText(text) {
@@ -238,5 +246,239 @@ func TestChooseModelTrimsAndDoesNotAutoSaveDraft(t *testing.T) {
 	}
 	if len(f.actionOrderSnapshot()) != 0 {
 		t.Fatalf("draft chooseModel unexpectedly triggered save: %#v", f.actionOrderSnapshot())
+	}
+}
+
+func TestWorkbenchEmptyHeroQuickActionsNavigate(t *testing.T) {
+	cfg := store.DefaultConfig()
+	f := &fakeClient{status: api.Status{Language: "zh", APIVersion: api.APIVersion}, cfg: cfg, hasCfg: true}
+	m := NewModel(f)
+	m.SetActivePage(PageWorkbench)
+	m.SetWindowVisible(true)
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	view := ui.NewTester(m.View, 1180, 900)
+	if !view.HasText(m.Text("emptyHint")) {
+		t.Fatalf("empty workbench hint missing: %q", view.Texts())
+	}
+	if err := view.Click(m.Text("customLinkToggle")); err != nil {
+		t.Fatalf("click manual review quick action: %v", err)
+	}
+	view.Frame()
+	if !m.enqueueAdvOpen {
+		t.Fatal("expected customLinkToggle to expand manual enqueue form")
+	}
+	if m.WBMode() != wbModeInbox {
+		t.Fatalf("WBMode = %d, want wbModeInbox (%d)", m.WBMode(), wbModeInbox)
+	}
+	if err := view.Click(m.Text("subModel")); err != nil {
+		t.Fatalf("click model services quick action: %v", err)
+	}
+	if m.ActivePage() != PageConfig || m.ConfigSubPage() != ConfigSubModel {
+		t.Fatalf("got page=%d sub=%d, want PageConfig/ConfigSubModel", m.ActivePage(), m.ConfigSubPage())
+	}
+}
+
+func TestReposPageAuthorRolesFoldedUnderMoreRules(t *testing.T) {
+	cfg := store.DefaultConfig()
+	m, _ := phaseBFixture(t, cfg)
+	m.SetActivePage(PageRepos)
+	view := ui.NewTester(m.View, 1180, 900)
+	if view.HasText(m.Text("cfgAuthors")) {
+		t.Fatal("author roles should be folded under More Rules by default")
+	}
+	if err := view.Click(m.Text("customToggle")); err != nil {
+		t.Fatalf("click More Rules toggle: %v", err)
+	}
+	view.Frame()
+	if !view.HasText(m.Text("cfgAuthors")) {
+		t.Fatalf("author roles missing after expanding More Rules: %q", view.Texts())
+	}
+}
+
+func TestProviderTemplateCancelResetsDraft(t *testing.T) {
+	cfg := store.DefaultConfig()
+	m, _ := phaseBFixture(t, cfg)
+	m.SetConfigSubPage(ConfigSubModel)
+	view := ui.NewTester(m.View, 1180, 1000)
+	if err := view.Click("+ OpenAI"); err != nil {
+		t.Fatalf("click + OpenAI: %v", err)
+	}
+	view.Frame()
+	if !m.customProvOpen || m.cfgForm.NewProvName != "openai" {
+		t.Fatalf("open=%v name=%q, want true/openai", m.customProvOpen, m.cfgForm.NewProvName)
+	}
+	if err := view.Click(m.Text("cancel")); err != nil {
+		t.Fatalf("click cancel: %v", err)
+	}
+	view.Frame()
+	if m.customProvOpen || m.cfgForm.NewProvName != "" {
+		t.Fatalf("after cancel open=%v name=%q, want false/empty", m.customProvOpen, m.cfgForm.NewProvName)
+	}
+}
+
+func TestInvalidModelSelectionNotDuplicatedInTickerOnModelSubpage(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Providers = []store.ProviderConfig{{Name: "magpie"}}
+	cfg.Model = "klarkxy/deepseek-v4.1-flash"
+	m, _ := phaseBFixture(t, cfg)
+	m.SetConfigSubPage(ConfigSubModel)
+	if got := m.tickerError("", nil); got != "" {
+		t.Fatalf("expected tickerError empty on ConfigSubModel, got %q", got)
+	}
+	m.SetActivePage(PageWorkbench)
+	if got := m.tickerError("", nil); got == "" {
+		t.Fatal("expected tickerError to surface invalid model notice on workbench")
+	}
+}
+
+func TestModelSettingsMasterDetailFriendlyNotFoundAndNoDuplicateLabel(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Providers = []store.ProviderConfig{{Name: "magpie", BaseURL: "http://127.0.0.1:3425/v1"}}
+	m, f := phaseBFixture(t, cfg)
+	f.providerModelsErr = map[string]error{"magpie": errors.New("Not Found")}
+	m.SetConfigSubPage(ConfigSubModel)
+	_ = ui.Render(m.View, 1180, 1100, 1)
+	waitPhaseB(t, func() bool {
+		_, err, loading := m.providerModelsSnapshot("magpie")
+		return !loading && err != nil
+	})
+	view := ui.NewTester(m.View, 1180, 1100)
+	if !view.HasText(m.Text("modelsErrNotFound")) {
+		t.Fatalf("expected friendly 404 hint %q in %q", m.Text("modelsErrNotFound"), view.Texts())
+	}
+	if view.HasText("Not Found") {
+		t.Fatalf("raw 'Not Found' should be translated, got %q", view.Texts())
+	}
+	modelIDCount := 0
+	for _, txt := range view.Texts() {
+		if txt == m.Text("modelID") {
+			modelIDCount++
+		}
+	}
+	if modelIDCount > 1 {
+		t.Fatalf("duplicate modelID labels rendered (%d): %q", modelIDCount, view.Texts())
+	}
+}
+
+func TestModelSettingsProbeDetailsFoldedUntilExpanded(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Providers = []store.ProviderConfig{{Name: "magpie", Protocol: llm.ProtocolOpenAIResponses, BaseURL: "http://127.0.0.1:3425/v1"}}
+	cfg.Model = "magpie/model-a"
+	m, f := phaseBFixture(t, cfg)
+	f.probeResults = []store.DoctorResult{
+		{Provider: "magpie", Model: "model-a", Protocol: llm.ProtocolOpenAIResponses, SystemOK: true, ToolsOK: true, CacheOK: true},
+		{Provider: "magpie", Model: "model-a", Protocol: llm.ProtocolAnthropic, Error: "anthropic unsupported"},
+	}
+	f.probeSelected = llm.ProtocolOpenAIResponses
+	f.providerModels = map[string][]llm.ProviderModel{"magpie": {{ID: "model-a"}}}
+	m.probeModel("magpie", "model-a")
+	waitPhaseB(t, func() bool {
+		results, _, _, running := m.probeSnapshot("magpie", "model-a")
+		return !running && len(results) == 2
+	})
+	m.SetConfigSubPage(ConfigSubModel)
+	_ = ui.Render(m.View, 1180, 1100, 1)
+	waitPhaseB(t, func() bool {
+		models, _, loading := m.providerModelsSnapshot("magpie")
+		return !loading && len(models) == 1
+	})
+	view := ui.NewTester(m.View, 1180, 1100)
+	if !view.HasText(m.Text("probePassed")) || !view.HasText("SYS") {
+		t.Fatalf("expected active protocol probe summary, got %q", view.Texts())
+	}
+	if view.HasText("anthropic unsupported") {
+		t.Fatalf("extra failed protocol error should be folded by default: %q", view.Texts())
+	}
+	if err := view.Click(fmt.Sprintf(m.Text("probeShowDetails"), 1)); err != nil {
+		t.Fatalf("click probe details toggle: %v", err)
+	}
+	view.Frame()
+	if !view.HasText("anthropic unsupported") {
+		t.Fatalf("expected extra protocol error after expanding details, got %q", view.Texts())
+	}
+}
+
+func TestModelSettingsMainstreamTemplatesIncludeMagpieAndGemini(t *testing.T) {
+	cfg := store.DefaultConfig()
+	m, _ := phaseBFixture(t, cfg)
+	m.SetConfigSubPage(ConfigSubModel)
+	view := ui.NewTester(m.View, 1180, 1000)
+	for _, label := range []string{"+ Magpie", "+ OpenAI", "+ Anthropic", "+ DeepSeek", "+ Gemini"} {
+		if !view.HasText(label) {
+			t.Fatalf("missing mainstream template %q in %q", label, view.Texts())
+		}
+	}
+}
+
+func TestProbeUnmatchedFixedProtocolShowsNotProbed(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Providers = []store.ProviderConfig{{Name: "openai", Protocol: llm.ProtocolOpenAIResponses, BaseURL: "https://api.openai.com/v1"}}
+	cfg.Model = "openai/gpt-4.1"
+	m, f := phaseBFixture(t, cfg)
+	f.providerModels = map[string][]llm.ProviderModel{"openai": {{ID: "gpt-4.1"}}}
+	m.mu.Lock()
+	m.metrics = api.Metrics{
+		Doctor: []store.DoctorResult{
+			{Provider: "openai", Model: "openai/gpt-4.1", Protocol: llm.ProtocolOpenAIChat, SystemOK: true, ToolsOK: true, CacheOK: true},
+		},
+	}
+	m.mu.Unlock()
+	m.SetConfigSubPage(ConfigSubModel)
+	_ = ui.Render(m.View, 1180, 1100, 1)
+	waitPhaseB(t, func() bool {
+		_, _, loading := m.providerModelsSnapshot("openai")
+		return !loading
+	})
+	view := ui.NewTester(m.View, 1180, 1100)
+	if !view.HasText(m.Text("probeNone")) {
+		t.Fatalf("expected probeNone when configured protocol has no doctor record, got %q", view.Texts())
+	}
+	if view.HasText(fmt.Sprintf(m.Text("probeFailed"), "")) {
+		t.Fatalf("must not render empty probeFailed for unmatched protocol: %q", view.Texts())
+	}
+}
+
+func TestFriendlyModelsErrorDistinguishesDaemon404FromUpstream404(t *testing.T) {
+	cfg := store.DefaultConfig()
+	m, _ := phaseBFixture(t, cfg)
+	if got := m.friendlyModelsError(&api.Error{Status: http.StatusNotFound, Message: "Not Found"}); got != m.Text("providerStatusNotFound") {
+		t.Fatalf("local daemon 404 = %q, want %q", got, m.Text("providerStatusNotFound"))
+	}
+	if got := m.friendlyModelsError(&api.Error{Status: http.StatusBadGateway, Message: "upstream 404 Not Found"}); got != m.Text("modelsErrNotFound") {
+		t.Fatalf("upstream 502/404 = %q, want %q", got, m.Text("modelsErrNotFound"))
+	}
+}
+
+func TestReposPageAuthorRolesAutoExpandedWhenCustomized(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Watch.Authors = []string{"OWNER"}
+	m, _ := phaseBFixture(t, cfg)
+	m.SetActivePage(PageRepos)
+	view := ui.NewTester(m.View, 1180, 900)
+	if !view.HasText(m.Text("cfgAuthors")) {
+		t.Fatalf("customized author roles should auto-expand under More Rules: %q", view.Texts())
+	}
+}
+
+func TestExplicitDiscardReloadClearsProviderDraftState(t *testing.T) {
+	cfg := store.DefaultConfig()
+	m, _ := phaseBFixture(t, cfg)
+	m.customProvOpen = true
+	m.providerAddKey = "sk-draft"
+	m.providerKeyEditing["openai"] = true
+	m.providerKeyInputs["openai"] = "sk-edit"
+	m.mu.Lock()
+	m.pendingCfg = &pendingConfig{
+		ConfigSnapshot: api.ConfigSnapshot{Config: cfg, Revision: "rev-2"},
+		explicit:       true,
+		saved:          false,
+		editRev:        m.cfgEditRev,
+	}
+	m.mu.Unlock()
+	m.syncConfigFormUI()
+	if m.customProvOpen || m.providerAddKey != "" || len(m.providerKeyEditing) != 0 || len(m.providerKeyInputs) != 0 {
+		t.Fatalf("expected transient provider draft state cleared on explicit discard")
 	}
 }
