@@ -447,7 +447,6 @@ type Model struct {
 	cfgDirty          bool
 	cfgEditRev        uint64
 	cfgSavedKey       string
-	cfgSaveErr        error
 	providerAddDone   bool
 	cfgBase           store.Config
 	cfgRevision       string
@@ -474,10 +473,12 @@ type Model struct {
 	providerStatusLoaded   bool
 	providerKeyEditing     map[string]bool
 	providerKeyInputs      map[string]string
+	providerKeySaved       map[string]bool
 	providerAddKey         string
 	providerModelCache     map[string][]llm.ProviderModel
 	providerModelErrs      map[string]error
 	providerModelRequested map[string]bool
+	providerModelLoading   map[string]bool
 	modelPickerOpen        map[string]bool
 	modelPickerText        map[string]string
 	modelProbeResults      map[string][]store.DoctorResult
@@ -497,9 +498,11 @@ func NewModel(client Client) *Model {
 		cfgActiveFields:           map[string]*cfgFieldEdit{},
 		providerKeyEditing:        map[string]bool{},
 		providerKeyInputs:         map[string]string{},
+		providerKeySaved:          map[string]bool{},
 		providerModelCache:        map[string][]llm.ProviderModel{},
 		providerModelErrs:         map[string]error{},
 		providerModelRequested:    map[string]bool{},
+		providerModelLoading:      map[string]bool{},
 		modelPickerOpen:           map[string]bool{},
 		modelPickerText:           map[string]string{},
 		modelProbeResults:         map[string][]store.DoctorResult{},
@@ -2034,12 +2037,6 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 	return ready, m.cfgSavedKey
 }
 
-func (m *Model) configSaveError() error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.cfgSaveErr
-}
-
 func (m *Model) prepareConfigSave(cfg store.Config, revision string) func(context.Context) error {
 	editRev := m.cfgEditRev
 	m.cfgSavedKey = ""
@@ -2082,9 +2079,6 @@ func (m *Model) saveConfig(ctx context.Context, cfg store.Config, revision strin
 		return m.record(loadErr)
 	}
 	snap, err := m.client.SaveConfig(ctx, cfg, expected)
-	m.mu.Lock()
-	m.cfgSaveErr = err
-	m.mu.Unlock()
 	if err != nil {
 		return m.record(err)
 	}
