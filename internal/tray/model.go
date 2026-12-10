@@ -2032,6 +2032,12 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 			m.cfgDirty = false
 			clear(m.editingRepoPaths)
 		}
+		if pending.explicit && !pending.saved {
+			m.customProvOpen = false
+			m.providerAddKey = ""
+			clear(m.providerKeyEditing)
+			clear(m.providerKeyInputs)
+		}
 		if pending.saved {
 			m.cfgSavedKey = "configSaved"
 		}
