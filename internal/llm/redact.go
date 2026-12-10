@@ -2,6 +2,7 @@ package llm
 
 import (
 	"encoding/json"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -19,6 +20,10 @@ var (
 )
 
 func SanitizeErrorBody(raw string) string {
+	return SanitizeErrorBodyWithSecrets(raw)
+}
+
+func SanitizeErrorBodyWithSecrets(raw string, secrets ...string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return ""
@@ -26,6 +31,16 @@ func SanitizeErrorBody(raw string) string {
 	summary, ok := extractJSONErrorSummary(trimmed)
 	if !ok {
 		return ""
+	}
+	for _, secret := range secrets {
+		secret = strings.TrimSpace(secret)
+		if secret == "" {
+			continue
+		}
+		summary = strings.ReplaceAll(summary, secret, "[REDACTED]")
+		if escaped := url.QueryEscape(secret); escaped != "" && escaped != secret {
+			summary = strings.ReplaceAll(summary, escaped, "[REDACTED]")
+		}
 	}
 	return SanitizeErrorText(summary)
 }

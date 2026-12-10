@@ -188,7 +188,7 @@ func (c *Client) post(ctx context.Context, protocol string, payload any, session
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		defer resp.Body.Close()
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		return nil, &HTTPError{StatusCode: resp.StatusCode, Body: SanitizeErrorBody(string(b))}
+		return nil, &HTTPError{StatusCode: resp.StatusCode, Body: SanitizeErrorBodyWithSecrets(string(b), apiKey(c.Provider))}
 	}
 	return resp, nil
 }

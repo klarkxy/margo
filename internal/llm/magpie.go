@@ -167,7 +167,7 @@ func verifyMagpieIdentityWithTimeout(ctx context.Context, baseURL, expectedInsta
 		Name       string `json:"name"`
 		InstanceID string `json:"instance_id"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&hello); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&hello); err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -354,12 +354,12 @@ func listMagpieModelsOnce(ctx context.Context, provider Provider) ([]MagpieModel
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		return nil, fmt.Errorf("list models: %w", &HTTPError{StatusCode: resp.StatusCode, Body: SanitizeErrorBody(string(body))})
+		return nil, fmt.Errorf("list models: %w", &HTTPError{StatusCode: resp.StatusCode, Body: SanitizeErrorBodyWithSecrets(string(body), apiKey(provider))})
 	}
 	var payload struct {
 		Data []MagpieModel `json:"data"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&payload); err != nil {
 		if ctx.Err() == nil && (errors.Is(err, context.DeadlineExceeded) || child.Err() == context.DeadlineExceeded) {
 			return nil, &TransportError{Err: listModelsTimeoutError{timeout}}
 		}

@@ -414,7 +414,11 @@ func GitHubReview(d store.Draft, drop map[string]bool, commentIDs map[string]int
 	reviewer := "Reviewer: [Margo](" + margoRepoURL + ")"
 	var model []string
 	if d.Model != "" {
-		model = append(model, d.Model[strings.LastIndex(d.Model, "/")+1:])
+		if _, modelID, ok := strings.Cut(d.Model, "/"); ok && modelID != "" {
+			model = append(model, modelID)
+		} else {
+			model = append(model, d.Model)
+		}
 	}
 	if d.Effort != "" {
 		model = append(model, "effort "+d.Effort)
