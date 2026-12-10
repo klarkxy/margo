@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/klarkxy/margo/internal/gh"
@@ -20,22 +21,63 @@ type modelTarget struct {
 	label string
 }
 
-func listToolModels(ctx context.Context, cfg store.Config) ([]llm.MagpieModel, error) {
+func listToolModels(ctx context.Context, cfg store.Config) ([]llm.ProviderModel, error) {
 	providers, err := llm.ProvidersForConfig(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
-	provider := providers[0]
-	models, err := llm.ListMagpieModels(ctx, provider)
-	if err != nil {
-		return nil, err
+	type providerResult struct {
+		provider llm.Provider
+		models   []llm.ProviderModel
+		err      error
 	}
-	for i := range models {
-		if provider.Name == "" || strings.Contains(models[i].ID, "/") {
-			models[i].ID = llm.FormatModelSelection(provider.Name, models[i].ID)
+	results := make([]providerResult, len(providers))
+	var wg sync.WaitGroup
+	for i, provider := range providers {
+		wg.Add(1)
+		go func(idx int, prov llm.Provider) {
+			defer wg.Done()
+			pCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+			defer cancel()
+			models, err := llm.ListProviderModels(pCtx, prov, false)
+			results[idx] = providerResult{provider: prov, models: models, err: err}
+		}(i, provider)
+	}
+	wg.Wait()
+
+	var all []llm.ProviderModel
+	var firstErr error
+	var warnings []string
+	multi := len(providers) > 1
+	for _, res := range results {
+		if res.err != nil {
+			if firstErr == nil {
+				firstErr = res.err
+			}
+			name := res.provider.Name
+			if name == "" {
+				name = "default"
+			}
+			warnings = append(warnings, fmt.Sprintf("%s: %v", name, res.err))
+			continue
+		}
+		for _, m := range res.models {
+			if m.ToolCall != nil && !*m.ToolCall {
+				continue
+			}
+			if multi || res.provider.Name == "" || strings.Contains(m.ID, "/") {
+				m.ID = llm.FormatModelSelection(res.provider.Name, m.ID)
+			}
+			all = append(all, m)
 		}
 	}
-	return models, nil
+	if len(all) == 0 && firstErr != nil {
+		return nil, firstErr
+	}
+	for _, w := range warnings {
+		fmt.Fprintf(os.Stderr, "warning: failed to list models from %s\n", w)
+	}
+	return all, nil
 }
 
 func resolveModelTarget(ctx context.Context, cfg *store.Config, value string) (modelTarget, error) {

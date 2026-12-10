@@ -321,7 +321,7 @@ func (e *Engine) loop(ctx context.Context) {
 	}()
 	done := ctx.Done()
 	for {
-		if e.shutdown && len(e.runningAttempts()) == 0 && (e.inFlightPubs == 0 || e.shutdownGraceExpired) {
+		if e.shutdown && ((len(e.runningAttempts()) == 0 && e.inFlightPubs == 0) || e.shutdownGraceExpired) {
 			return
 		}
 		select {
@@ -361,7 +361,7 @@ func (e *Engine) beginShutdown() {
 			pr.running.cancel()
 		}
 	}
-	if e.inFlightPubs > 0 && e.shutdownGraceTimer == nil {
+	if (e.inFlightPubs > 0 || len(e.runningAttempts()) > 0) && e.shutdownGraceTimer == nil {
 		e.shutdownGraceTimer = time.AfterFunc(e.shutdownGrace, func() {
 			e.pubCancel()
 			e.send(func() {

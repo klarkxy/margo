@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/gofrs/flock"
 	"github.com/klarkxy/margo/internal/gh"
@@ -139,8 +140,12 @@ func ensureCachedRepoClone(ctx context.Context, owner, repo string) (string, err
 		return "", err
 	}
 	lock := flock.New(dir + ".lock")
-	if err := lock.Lock(); err != nil {
+	locked, err := lock.TryLockContext(ctx, 100*time.Millisecond)
+	if err != nil {
 		return "", err
+	}
+	if !locked {
+		return "", fmt.Errorf("failed to acquire repo cache lock: %s", dir+".lock")
 	}
 	defer lock.Unlock()
 	if _, err := os.Stat(gitDir); err == nil {

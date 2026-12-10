@@ -106,11 +106,6 @@ func run(args []string) int {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if settings.Timeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, settings.Timeout)
-		defer cancel()
-	}
 	repoDir, err := prepareRepo(ctx, evalCase)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
