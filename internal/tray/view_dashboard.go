@@ -812,6 +812,7 @@ func (m *Model) reposPage(c *ui.Context) {
 												target.SetWatchMode(store.RepoWatchInherit)
 											}
 											target.Model = next
+											m.autoSaveForm()
 										})
 									}
 								})
@@ -1517,10 +1518,15 @@ var providerTemplates = [...]store.ProviderConfig{
 func (m *Model) configSubModel(c *ui.Context) {
 	pal := dohnaPal(c)
 	m.ensureProviderStatuses()
-	if m.providerAddDone {
-		m.providerAddDone = false
+	addDone, savedKeys := m.consumeProviderUIUpdates()
+	if addDone {
 		m.providerAddKey = ""
+		m.customProvOpen = false
 		m.cfgForm.NewProvName, m.cfgForm.NewProvProto, m.cfgForm.NewProvURL, m.cfgForm.NewProvKeyEnv = "", "", "", ""
+	}
+	for _, name := range savedKeys {
+		delete(m.providerKeyInputs, name)
+		delete(m.providerKeyEditing, name)
 	}
 	statuses, statusErr := m.providerStateSnapshot()
 
@@ -1535,11 +1541,18 @@ func (m *Model) configSubModel(c *ui.Context) {
 				tpl := tpl
 				if dohnaButtonStyled(c, "+ "+labels[i], variantSecondary, 8, 2.5, 10.5).Clicked() {
 					m.customProvOpen = true
-					m.cfgForm.NewProvName, m.cfgForm.NewProvProto, m.cfgForm.NewProvURL, m.cfgForm.NewProvKeyEnv = tpl.Name, tpl.Protocol, tpl.BaseURL, ""
+					m.cfgForm.NewProvName, m.cfgForm.NewProvProto, m.cfgForm.NewProvURL, m.cfgForm.NewProvKeyEnv = tpl.Name, tpl.Protocol, tpl.BaseURL, tpl.APIKeyEnv
 				}
 			}
-			if dohnaButtonStyled(c, "+ "+m.Text("customProvider"), variantSecondary, 8, 2.5, 10.5).Clicked() {
+			customVariant := variantSecondary
+			if m.customProvOpen {
+				customVariant = variantCyan
+			}
+			if dohnaButtonStyled(c, "+ "+m.Text("customProvider"), customVariant, 8, 2.5, 10.5).Clicked() {
 				m.customProvOpen = !m.customProvOpen
+				if m.customProvOpen {
+					m.cfgForm.NewProvName, m.cfgForm.NewProvProto, m.cfgForm.NewProvURL, m.cfgForm.NewProvKeyEnv = "", "", "", ""
+				}
 			}
 		})
 		if statusErr != nil {
@@ -1591,10 +1604,7 @@ func (m *Model) configSubModel(c *ui.Context) {
 			})
 		}
 		if rm >= 0 {
-			m.cfgForm.Providers = append(m.cfgForm.Providers[:rm], m.cfgForm.Providers[rm+1:]...)
-			m.providerStatusLoaded = false
-			m.autoSaveForm()
-			m.refreshProviderStatuses()
+			m.removeProvider(rm)
 		}
 		if m.customProvOpen {
 			ui.Column(c).FillWidth().Gap(8).Padding(8).Background(pal.CanvasDim).Children(func() {
@@ -1647,10 +1657,13 @@ func (m *Model) configSubModel(c *ui.Context) {
 	}).Children(func() {
 		ui.Text(c, m.Text("defaultModelSec")).FontSize(12).Bold().TextColor(pal.Muted)
 		selection := strings.TrimSpace(m.cfgForm.Model)
-		providerName, modelID := splitSelectionDefault(m.cfgForm.Providers, statuses, selection)
+		providerName, modelID := splitSelectionDefault(m.cfgForm.Providers, statuses, m.cfgBase.AllowLocalMagpie, selection)
 		providerCfg, _ := m.providerConfigFor(providerName)
-		if selection != "" && !validModelSelectionLocal(m.cfgForm.Providers, selection) {
-			badProvider, _, _ := llm.ParseModelSelection(selection)
+		if selection != "" && !validModelSelectionLocal(m.cfgForm.Providers, statuses, m.cfgBase.AllowLocalMagpie, selection) {
+			badProvider, _, err := llm.ParseModelSelection(selection)
+			if err != nil || badProvider == "" {
+				badProvider = "(invalid)"
+			}
 			ui.Text(c, fmt.Sprintf(m.Text("invalidModelSelection"), selection, badProvider)).FontSize(11.5).Bold().TextColor(dohnaCoral).MaxLines(3)
 			for _, provider := range m.cfgForm.Providers {
 				m.ensureProviderModels(provider.Name, false)
@@ -1666,7 +1679,10 @@ func (m *Model) configSubModel(c *ui.Context) {
 				}
 			}
 		}
-		m.modelPicker(c, "default", selection, false, func(next string) { m.cfgForm.Model = next })
+		m.modelPicker(c, "default", selection, false, func(next string) {
+			m.cfgForm.Model = next
+			m.autoSaveForm()
+		})
 		if modelID != "" {
 			ui.Text(c, providerName+" · "+m.providerProtocolLabel(providerCfg.Protocol)+" · "+modelID).FontSize(11).TextColor(pal.Muted)
 			results, selected, probeErr, running := m.probeSnapshot(providerName, modelID)
@@ -1707,17 +1723,29 @@ func (m *Model) configSubModel(c *ui.Context) {
 				probeLine = m.Text("probeRunning")
 			} else if probeErr != nil {
 				probeLine, probeColor = fmt.Sprintf(m.Text("probeFailed"), firstLine(probeErr.Error())), dohnaCoral
-			} else if len(results) > 0 {
+			} else if len(results) > 0 && (effectiveProtocol == "" || effectiveResult >= 0) {
 				if pass {
 					probeLine, probeColor = m.Text("probePassed"), dohnaLime
 				} else {
-					msg := ""
+					failed := results[0]
 					if effectiveResult >= 0 {
-						msg = results[effectiveResult].Error
-					} else if len(results) > 0 {
-						msg = results[0].Error
+						failed = results[effectiveResult]
 					}
-					probeLine, probeColor = fmt.Sprintf(m.Text("probeFailed"), firstLine(msg)), dohnaCoral
+					msg := strings.TrimSpace(firstLine(failed.Error))
+					if msg == "" {
+						var checks []string
+						if !failed.SystemOK {
+							checks = append(checks, "SYS")
+						}
+						if !failed.ToolsOK {
+							checks = append(checks, "TOOLS")
+						}
+						if !failed.CacheOK {
+							checks = append(checks, "CACHE")
+						}
+						msg = strings.Join(checks, ", ")
+					}
+					probeLine, probeColor = fmt.Sprintf(m.Text("probeFailed"), msg), dohnaCoral
 				}
 			}
 			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
