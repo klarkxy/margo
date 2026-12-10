@@ -240,3 +240,77 @@ func TestChooseModelTrimsAndDoesNotAutoSaveDraft(t *testing.T) {
 		t.Fatalf("draft chooseModel unexpectedly triggered save: %#v", f.actionOrderSnapshot())
 	}
 }
+
+func TestWorkbenchEmptyHeroQuickActionsNavigate(t *testing.T) {
+	cfg := store.DefaultConfig()
+	f := &fakeClient{status: api.Status{Language: "zh", APIVersion: api.APIVersion}, cfg: cfg, hasCfg: true}
+	m := NewModel(f)
+	m.SetActivePage(PageWorkbench)
+	m.SetWindowVisible(true)
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	view := ui.NewTester(m.View, 1180, 900)
+	if !view.HasText(m.Text("emptyHint")) {
+		t.Fatalf("empty workbench hint missing: %q", view.Texts())
+	}
+	if err := view.Click(m.Text("subModel")); err != nil {
+		t.Fatalf("click model services quick action: %v", err)
+	}
+	if m.ActivePage() != PageConfig || m.ConfigSubPage() != ConfigSubModel {
+		t.Fatalf("got page=%d sub=%d, want PageConfig/ConfigSubModel", m.ActivePage(), m.ConfigSubPage())
+	}
+}
+
+func TestReposPageAuthorRolesFoldedUnderMoreRules(t *testing.T) {
+	cfg := store.DefaultConfig()
+	m, _ := phaseBFixture(t, cfg)
+	m.SetActivePage(PageRepos)
+	view := ui.NewTester(m.View, 1180, 900)
+	if view.HasText(m.Text("cfgAuthors")) {
+		t.Fatal("author roles should be folded under More Rules by default")
+	}
+	if err := view.Click(m.Text("customToggle")); err != nil {
+		t.Fatalf("click More Rules toggle: %v", err)
+	}
+	view.Frame()
+	if !view.HasText(m.Text("cfgAuthors")) {
+		t.Fatalf("author roles missing after expanding More Rules: %q", view.Texts())
+	}
+}
+
+func TestProviderTemplateCancelResetsDraft(t *testing.T) {
+	cfg := store.DefaultConfig()
+	m, _ := phaseBFixture(t, cfg)
+	m.SetConfigSubPage(ConfigSubModel)
+	view := ui.NewTester(m.View, 1180, 1000)
+	if err := view.Click("+ OpenAI"); err != nil {
+		t.Fatalf("click + OpenAI: %v", err)
+	}
+	view.Frame()
+	if !m.customProvOpen || m.cfgForm.NewProvName != "openai" {
+		t.Fatalf("open=%v name=%q, want true/openai", m.customProvOpen, m.cfgForm.NewProvName)
+	}
+	if err := view.Click(m.Text("cancel")); err != nil {
+		t.Fatalf("click cancel: %v", err)
+	}
+	view.Frame()
+	if m.customProvOpen || m.cfgForm.NewProvName != "" {
+		t.Fatalf("after cancel open=%v name=%q, want false/empty", m.customProvOpen, m.cfgForm.NewProvName)
+	}
+}
+
+func TestInvalidModelSelectionNotDuplicatedInTickerOnModelSubpage(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Providers = []store.ProviderConfig{{Name: "magpie"}}
+	cfg.Model = "klarkxy/deepseek-v4.1-flash"
+	m, _ := phaseBFixture(t, cfg)
+	m.SetConfigSubPage(ConfigSubModel)
+	if got := m.tickerError("", nil); got != "" {
+		t.Fatalf("expected tickerError empty on ConfigSubModel, got %q", got)
+	}
+	m.SetActivePage(PageWorkbench)
+	if got := m.tickerError("", nil); got == "" {
+		t.Fatal("expected tickerError to surface invalid model notice on workbench")
+	}
+}
