@@ -205,6 +205,7 @@ func (m *Model) addProviderWithOptionalKey() {
 		}
 		m.mu.Lock()
 		m.clearProviderRuntimeCacheLocked(provider.Name)
+		m.providerAddLastName = provider.Name
 		m.providerAddDone = true
 		m.mu.Unlock()
 		m.refreshProviderStatuses()
@@ -474,13 +475,13 @@ func (m *Model) modelPicker(c *ui.Context, target, current string, compact bool,
 			ui.Text(c, m.Text("modelLoading")).FontSize(11.5).TextColor(pal.Muted)
 		}
 		if modelsErr != nil {
-			ui.Text(c, firstLine(modelsErr.Error())).FontSize(11.5).TextColor(dohnaCoral).MaxLines(3)
+			ui.Text(c, m.friendlyModelsError(modelsErr)).FontSize(11.5).TextColor(dohnaCoral).MaxLines(3)
 		}
 		if !loading && (modelsErr != nil || len(options) == 0) {
 			manualKey := target + ":manual"
 			manual := m.modelPickerText[manualKey]
-			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.End).Children(func() {
-				field := dohnaField(c, m.Text("modelID"), &manual, "model-id")
+			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+				field := dohnaField(c, "", &manual, "model-id")
 				if field.Changed() {
 					m.modelPickerText[manualKey] = manual
 				}
@@ -496,4 +497,66 @@ func (m *Model) modelPicker(c *ui.Context, target, current string, compact bool,
 			}
 		}
 	})
+}
+
+func (m *Model) friendlyModelsError(err error) string {
+	if err == nil {
+		return ""
+	}
+	line := strings.TrimSpace(firstLine(err.Error()))
+	lower := strings.ToLower(line)
+	switch {
+	case lower == "not found" || strings.Contains(lower, "404") || strings.Contains(lower, "not found"):
+		return m.Text("modelsErrNotFound")
+	case strings.Contains(lower, "unauthorized") || strings.Contains(lower, "401") ||
+		strings.Contains(lower, "forbidden") || strings.Contains(lower, "403") ||
+		strings.Contains(lower, "api key") || strings.Contains(lower, "missing key"):
+		return m.Text("modelsErrAuth")
+	case strings.Contains(lower, "connection refused") || strings.Contains(lower, "no such host") ||
+		strings.Contains(lower, "timeout") || strings.Contains(lower, "dial tcp"):
+		return m.Text("modelsErrConnect")
+	default:
+		return line
+	}
+}
+
+func (m *Model) friendlyStatusError(err error) string {
+	if err == nil {
+		return ""
+	}
+	line := strings.TrimSpace(firstLine(err.Error()))
+	lower := strings.ToLower(line)
+	if lower == "not found" || strings.Contains(lower, "404") {
+		return m.Text("providerStatusNotFound")
+	}
+	return line
+}
+
+func (m *Model) providerIndexByName(name string) int {
+	for i, provider := range m.cfgForm.Providers {
+		if provider.Name == name {
+			return i
+		}
+	}
+	return -1
+}
+
+func (m *Model) resolveSelectedProvider(providers []string, defaultProvider string) string {
+	if len(providers) == 0 {
+		m.selectedProvider = ""
+		return ""
+	}
+	if m.selectedProvider != "" && containsString(providers, m.selectedProvider) {
+		return m.selectedProvider
+	}
+	if defaultProvider != "" && containsString(providers, defaultProvider) {
+		m.selectedProvider = defaultProvider
+		return defaultProvider
+	}
+	if containsString(providers, store.LocalMagpieProviderName) {
+		m.selectedProvider = store.LocalMagpieProviderName
+		return store.LocalMagpieProviderName
+	}
+	m.selectedProvider = providers[0]
+	return providers[0]
 }

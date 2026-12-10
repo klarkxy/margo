@@ -2,6 +2,7 @@ package tray
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -140,7 +141,13 @@ func TestProbeProviderRendersResults(t *testing.T) {
 	if got := f.probeCallsSnapshot(); len(got) != 1 || got[0] != "magpie/model-a" {
 		t.Fatalf("probe calls %#v", f.probeCallsSnapshot())
 	}
+	f.providerModels = map[string][]llm.ProviderModel{"magpie": {{ID: "model-a"}}}
 	m.SetConfigSubPage(ConfigSubModel)
+	_ = ui.Render(m.View, 1180, 1100, 1)
+	waitPhaseB(t, func() bool {
+		models, _, loading := m.providerModelsSnapshot("magpie")
+		return !loading && len(models) == 1
+	})
 	view := ui.NewTester(m.View, 1180, 1100)
 	for _, text := range []string{m.Text("probePassed"), "SYS"} {
 		if !view.HasText(text) {
@@ -312,5 +319,84 @@ func TestInvalidModelSelectionNotDuplicatedInTickerOnModelSubpage(t *testing.T) 
 	m.SetActivePage(PageWorkbench)
 	if got := m.tickerError("", nil); got == "" {
 		t.Fatal("expected tickerError to surface invalid model notice on workbench")
+	}
+}
+
+func TestModelSettingsMasterDetailFriendlyNotFoundAndNoDuplicateLabel(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Providers = []store.ProviderConfig{{Name: "magpie", BaseURL: "http://127.0.0.1:3425/v1"}}
+	m, f := phaseBFixture(t, cfg)
+	f.providerModelsErr = map[string]error{"magpie": errors.New("Not Found")}
+	m.SetConfigSubPage(ConfigSubModel)
+	_ = ui.Render(m.View, 1180, 1100, 1)
+	waitPhaseB(t, func() bool {
+		_, err, loading := m.providerModelsSnapshot("magpie")
+		return !loading && err != nil
+	})
+	view := ui.NewTester(m.View, 1180, 1100)
+	if !view.HasText(m.Text("modelsErrNotFound")) {
+		t.Fatalf("expected friendly 404 hint %q in %q", m.Text("modelsErrNotFound"), view.Texts())
+	}
+	if view.HasText("Not Found") {
+		t.Fatalf("raw 'Not Found' should be translated, got %q", view.Texts())
+	}
+	modelIDCount := 0
+	for _, txt := range view.Texts() {
+		if txt == m.Text("modelID") {
+			modelIDCount++
+		}
+	}
+	if modelIDCount > 1 {
+		t.Fatalf("duplicate modelID labels rendered (%d): %q", modelIDCount, view.Texts())
+	}
+}
+
+func TestModelSettingsProbeDetailsFoldedUntilExpanded(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Providers = []store.ProviderConfig{{Name: "magpie", Protocol: llm.ProtocolOpenAIResponses, BaseURL: "http://127.0.0.1:3425/v1"}}
+	cfg.Model = "magpie/model-a"
+	m, f := phaseBFixture(t, cfg)
+	f.probeResults = []store.DoctorResult{
+		{Provider: "magpie", Model: "model-a", Protocol: llm.ProtocolOpenAIResponses, SystemOK: true, ToolsOK: true, CacheOK: true},
+		{Provider: "magpie", Model: "model-a", Protocol: llm.ProtocolAnthropic, Error: "anthropic unsupported"},
+	}
+	f.probeSelected = llm.ProtocolOpenAIResponses
+	f.providerModels = map[string][]llm.ProviderModel{"magpie": {{ID: "model-a"}}}
+	m.probeModel("magpie", "model-a")
+	waitPhaseB(t, func() bool {
+		results, _, _, running := m.probeSnapshot("magpie", "model-a")
+		return !running && len(results) == 2
+	})
+	m.SetConfigSubPage(ConfigSubModel)
+	_ = ui.Render(m.View, 1180, 1100, 1)
+	waitPhaseB(t, func() bool {
+		models, _, loading := m.providerModelsSnapshot("magpie")
+		return !loading && len(models) == 1
+	})
+	view := ui.NewTester(m.View, 1180, 1100)
+	if !view.HasText(m.Text("probePassed")) || !view.HasText("SYS") {
+		t.Fatalf("expected active protocol probe summary, got %q", view.Texts())
+	}
+	if view.HasText("anthropic unsupported") {
+		t.Fatalf("extra failed protocol error should be folded by default: %q", view.Texts())
+	}
+	if err := view.Click(fmt.Sprintf(m.Text("probeShowDetails"), 1)); err != nil {
+		t.Fatalf("click probe details toggle: %v", err)
+	}
+	view.Frame()
+	if !view.HasText("anthropic unsupported") {
+		t.Fatalf("expected extra protocol error after expanding details, got %q", view.Texts())
+	}
+}
+
+func TestModelSettingsMainstreamTemplatesIncludeMagpieAndGemini(t *testing.T) {
+	cfg := store.DefaultConfig()
+	m, _ := phaseBFixture(t, cfg)
+	m.SetConfigSubPage(ConfigSubModel)
+	view := ui.NewTester(m.View, 1180, 1000)
+	for _, label := range []string{"+ Magpie", "+ OpenAI", "+ Anthropic", "+ DeepSeek", "+ Gemini"} {
+		if !view.HasText(label) {
+			t.Fatalf("missing mainstream template %q in %q", label, view.Texts())
+		}
 	}
 }
