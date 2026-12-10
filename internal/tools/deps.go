@@ -30,18 +30,33 @@ func dependencyGlob(glob string) bool {
 }
 
 func matchGlobSegments(pattern, name string) bool {
-	pp := strings.Split(strings.ReplaceAll(pattern, "\\", "/"), "/")
+	rawPP := strings.Split(strings.ReplaceAll(pattern, "\\", "/"), "/")
+	pp := make([]string, 0, len(rawPP))
+	for _, seg := range rawPP {
+		if seg == "**" && len(pp) > 0 && pp[len(pp)-1] == "**" {
+			continue
+		}
+		pp = append(pp, seg)
+	}
 	np := strings.Split(strings.ReplaceAll(name, "\\", "/"), "/")
+	cols := len(np) + 1
+	visited := make([]bool, (len(pp)+1)*cols)
 	var match func(pi, ni int) bool
 	match = func(pi, ni int) bool {
 		if pi == len(pp) {
 			return ni == len(np)
 		}
+		idx := pi*cols + ni
+		if visited[idx] {
+			return false
+		}
+		visited[idx] = true
 		if pp[pi] == "**" {
-			for skip := 0; ni+skip <= len(np); skip++ {
-				if match(pi+1, ni+skip) {
-					return true
-				}
+			if match(pi+1, ni) {
+				return true
+			}
+			if ni < len(np) && match(pi, ni+1) {
+				return true
 			}
 			return false
 		}

@@ -56,7 +56,7 @@ func resolveOneIrregular(path string) (string, bool, error) {
 		cur = "."
 	}
 	comps := strings.FieldsFunc(rest, func(r rune) bool {
-		return r == '/' || r == '\\' || os.IsPathSeparator(byte(r))
+		return r == '/' || (filepath.Separator == '\\' && r == '\\')
 	})
 	for i, comp := range comps {
 		cur = filepath.Join(cur, comp)

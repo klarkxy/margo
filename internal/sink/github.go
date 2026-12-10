@@ -10,6 +10,7 @@ import (
 
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -414,7 +415,11 @@ func GitHubReview(d store.Draft, drop map[string]bool, commentIDs map[string]int
 	reviewer := "Reviewer: [Margo](" + margoRepoURL + ")"
 	var model []string
 	if d.Model != "" {
-		model = append(model, d.Model[strings.LastIndex(d.Model, "/")+1:])
+		if _, modelID, err := llm.ParseModelSelection(d.Model); err == nil && modelID != "" {
+			model = append(model, modelID)
+		} else {
+			model = append(model, d.Model)
+		}
 	}
 	if d.Effort != "" {
 		model = append(model, "effort "+d.Effort)

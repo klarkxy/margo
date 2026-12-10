@@ -190,12 +190,17 @@ func listRemoteProviderModels(ctx context.Context, provider Provider) ([]Provide
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		return nil, fmt.Errorf("list models: %w", &HTTPError{StatusCode: resp.StatusCode, Body: SanitizeErrorBody(string(body))})
+		return nil, fmt.Errorf("list models: %w", &HTTPError{StatusCode: resp.StatusCode, Body: SanitizeErrorBodyWithSecrets(string(body), apiKey(provider))})
 	}
 	var payload struct {
 		Data []ProviderModel `json:"data"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+	const maxModelsResponseBytes = 8 << 20
+	lr := &io.LimitedReader{R: resp.Body, N: maxModelsResponseBytes + 1}
+	if err := json.NewDecoder(lr).Decode(&payload); err != nil {
+		if lr.N <= 0 {
+			return nil, fmt.Errorf("list models: response exceeded %d bytes limit", maxModelsResponseBytes)
+		}
 		if ctx.Err() == nil && (errors.Is(err, context.DeadlineExceeded) || child.Err() == context.DeadlineExceeded) {
 			return nil, &TransportError{Err: listModelsTimeoutError{timeout}}
 		}
