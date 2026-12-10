@@ -1388,7 +1388,7 @@ func (m *Model) detailEmptyHeroWithMsg(c *ui.Context, msg string) {
 				ui.Text(c, m.Text("emptyHint")).FontSize(12.5).TextColor(pal.Muted).MaxLines(3)
 				ui.Row(c).FillWidth().Gap(10).Wrap().Padding(4, 0, 0, 0).Children(func() {
 					if dohnaButton(c, m.Text("customLinkToggle"), variantPrimary).Clicked() {
-						m.SetWBMode(wbModeJobs)
+						m.enqueueAdvOpen = true
 					}
 					if dohnaButton(c, m.Text("navRepos"), variantCyan).Clicked() {
 						m.SetActivePage(PageRepos)
