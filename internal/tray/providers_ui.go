@@ -2,7 +2,9 @@ package tray
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 
@@ -192,6 +194,9 @@ func (m *Model) addProviderWithOptionalKey() {
 		return
 	}
 	cfg.Providers = append(cfg.Providers, provider)
+	if provider.Name == store.LocalMagpieProviderName && strings.TrimSpace(key) == "" && strings.TrimSpace(provider.APIKeyEnv) == "" {
+		cfg.AllowLocalMagpie = true
+	}
 	save := m.prepareConfigSave(cfg, m.cfgRevision)
 	m.Run(func(ctx context.Context) error {
 		if err := save(ctx); err != nil {
@@ -238,6 +243,31 @@ func (m *Model) removeProvider(index int) {
 			return err
 		}
 		m.refreshProviderStatuses()
+		return nil
+	})
+}
+
+func (m *Model) saveProviderChange(name string, refreshModels bool) {
+	m.markConfigEdited()
+	if m.cfgRecovery || m.hasIncompleteWatchedRepo() {
+		return
+	}
+	cfg, err := m.cfgForm.toConfig(m.cfgBase)
+	if err != nil {
+		_ = m.record(err)
+		return
+	}
+	m.cfgDirty = true
+	save := m.prepareConfigSave(cfg, m.cfgRevision)
+	m.Run(func(ctx context.Context) error {
+		if err := save(ctx); err != nil {
+			return err
+		}
+		m.clearProviderRuntimeCache(name)
+		m.refreshProviderStatuses()
+		if refreshModels {
+			m.ensureProviderModels(name, true)
+		}
 		return nil
 	})
 }
@@ -503,10 +533,14 @@ func (m *Model) friendlyModelsError(err error) string {
 	if err == nil {
 		return ""
 	}
+	var apiErr *api.Error
+	if errors.As(err, &apiErr) && apiErr.Status == http.StatusNotFound {
+		return m.Text("providerStatusNotFound")
+	}
 	line := strings.TrimSpace(firstLine(err.Error()))
 	lower := strings.ToLower(line)
 	switch {
-	case lower == "not found" || strings.Contains(lower, "404") || strings.Contains(lower, "not found"):
+	case strings.Contains(lower, "404") || strings.Contains(lower, "not found"):
 		return m.Text("modelsErrNotFound")
 	case strings.Contains(lower, "unauthorized") || strings.Contains(lower, "401") ||
 		strings.Contains(lower, "forbidden") || strings.Contains(lower, "403") ||

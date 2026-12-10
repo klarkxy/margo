@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -261,6 +262,16 @@ func TestWorkbenchEmptyHeroQuickActionsNavigate(t *testing.T) {
 	if !view.HasText(m.Text("emptyHint")) {
 		t.Fatalf("empty workbench hint missing: %q", view.Texts())
 	}
+	if err := view.Click(m.Text("customLinkToggle")); err != nil {
+		t.Fatalf("click manual review quick action: %v", err)
+	}
+	view.Frame()
+	if !m.enqueueAdvOpen {
+		t.Fatal("expected customLinkToggle to expand manual enqueue form")
+	}
+	if m.WBMode() != wbModeInbox {
+		t.Fatalf("WBMode = %d, want wbModeInbox (%d)", m.WBMode(), wbModeInbox)
+	}
 	if err := view.Click(m.Text("subModel")); err != nil {
 		t.Fatalf("click model services quick action: %v", err)
 	}
@@ -398,5 +409,76 @@ func TestModelSettingsMainstreamTemplatesIncludeMagpieAndGemini(t *testing.T) {
 		if !view.HasText(label) {
 			t.Fatalf("missing mainstream template %q in %q", label, view.Texts())
 		}
+	}
+}
+
+func TestProbeUnmatchedFixedProtocolShowsNotProbed(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Providers = []store.ProviderConfig{{Name: "openai", Protocol: llm.ProtocolOpenAIResponses, BaseURL: "https://api.openai.com/v1"}}
+	cfg.Model = "openai/gpt-4.1"
+	m, f := phaseBFixture(t, cfg)
+	f.providerModels = map[string][]llm.ProviderModel{"openai": {{ID: "gpt-4.1"}}}
+	m.mu.Lock()
+	m.metrics = api.Metrics{
+		Doctor: []store.DoctorResult{
+			{Provider: "openai", Model: "openai/gpt-4.1", Protocol: llm.ProtocolOpenAIChat, SystemOK: true, ToolsOK: true, CacheOK: true},
+		},
+	}
+	m.mu.Unlock()
+	m.SetConfigSubPage(ConfigSubModel)
+	_ = ui.Render(m.View, 1180, 1100, 1)
+	waitPhaseB(t, func() bool {
+		_, _, loading := m.providerModelsSnapshot("openai")
+		return !loading
+	})
+	view := ui.NewTester(m.View, 1180, 1100)
+	if !view.HasText(m.Text("probeNone")) {
+		t.Fatalf("expected probeNone when configured protocol has no doctor record, got %q", view.Texts())
+	}
+	if view.HasText(fmt.Sprintf(m.Text("probeFailed"), "")) {
+		t.Fatalf("must not render empty probeFailed for unmatched protocol: %q", view.Texts())
+	}
+}
+
+func TestFriendlyModelsErrorDistinguishesDaemon404FromUpstream404(t *testing.T) {
+	cfg := store.DefaultConfig()
+	m, _ := phaseBFixture(t, cfg)
+	if got := m.friendlyModelsError(&api.Error{Status: http.StatusNotFound, Message: "Not Found"}); got != m.Text("providerStatusNotFound") {
+		t.Fatalf("local daemon 404 = %q, want %q", got, m.Text("providerStatusNotFound"))
+	}
+	if got := m.friendlyModelsError(&api.Error{Status: http.StatusBadGateway, Message: "upstream 404 Not Found"}); got != m.Text("modelsErrNotFound") {
+		t.Fatalf("upstream 502/404 = %q, want %q", got, m.Text("modelsErrNotFound"))
+	}
+}
+
+func TestReposPageAuthorRolesAutoExpandedWhenCustomized(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Watch.Authors = []string{"OWNER"}
+	m, _ := phaseBFixture(t, cfg)
+	m.SetActivePage(PageRepos)
+	view := ui.NewTester(m.View, 1180, 900)
+	if !view.HasText(m.Text("cfgAuthors")) {
+		t.Fatalf("customized author roles should auto-expand under More Rules: %q", view.Texts())
+	}
+}
+
+func TestExplicitDiscardReloadClearsProviderDraftState(t *testing.T) {
+	cfg := store.DefaultConfig()
+	m, _ := phaseBFixture(t, cfg)
+	m.customProvOpen = true
+	m.providerAddKey = "sk-draft"
+	m.providerKeyEditing["openai"] = true
+	m.providerKeyInputs["openai"] = "sk-edit"
+	m.mu.Lock()
+	m.pendingCfg = &pendingConfig{
+		ConfigSnapshot: api.ConfigSnapshot{Config: cfg, Revision: "rev-2"},
+		explicit:       true,
+		saved:          false,
+		editRev:        m.cfgEditRev,
+	}
+	m.mu.Unlock()
+	m.syncConfigFormUI()
+	if m.customProvOpen || m.providerAddKey != "" || len(m.providerKeyEditing) != 0 || len(m.providerKeyInputs) != 0 {
+		t.Fatalf("expected transient provider draft state cleared on explicit discard")
 	}
 }
