@@ -369,38 +369,39 @@ type WindowControls struct {
 }
 
 type Model struct {
-	mu              sync.Mutex
-	refreshMu       sync.Mutex
-	cfgOpMu         sync.Mutex
-	draftOpMu       sync.Mutex
-	client          Client
-	Redraw          func()
-	StartService    func()
-	WindowControls  *WindowControls
-	status          api.Status
-	attempts        []engine.AttemptView
-	prs             []engine.PRView
-	drafts          []store.DraftSummary
-	fullDrafts      map[string]store.Draft
-	fullDraftKeys   map[string]string
-	fullDraftErr    map[string]error
-	fullDraftLoad   map[string]bool
-	configSnap      api.ConfigSnapshot
-	configReady     bool
-	configRepair    bool
-	cfgGen          uint64
-	cfgSaveSeq      uint64
-	cfgSaveInFlight int
-	cfgFormGen      uint64
-	cfgSaveFormGen  uint64
-	cfgSaveTip      string
-	pendingCfg      *pendingConfig
-	metrics         api.Metrics
-	perf            perf.Snapshot
-	lastErr         error
-	actionErr       error
-	online          bool
-	windowVisible   bool
+	mu               sync.Mutex
+	refreshMu        sync.Mutex
+	cfgOpMu          sync.Mutex
+	draftOpMu        sync.Mutex
+	client           Client
+	Redraw           func()
+	StartService     func()
+	WindowControls   *WindowControls
+	status           api.Status
+	attempts         []engine.AttemptView
+	prs              []engine.PRView
+	drafts           []store.DraftSummary
+	fullDrafts       map[string]store.Draft
+	fullDraftKeys    map[string]string
+	fullDraftErr     map[string]error
+	fullDraftErrKeys map[string]string
+	fullDraftLoad    map[string]bool
+	configSnap       api.ConfigSnapshot
+	configReady      bool
+	configRepair     bool
+	cfgGen           uint64
+	cfgSaveSeq       uint64
+	cfgSaveInFlight  int
+	cfgFormGen       uint64
+	cfgSaveFormGen   uint64
+	cfgSaveTip       string
+	pendingCfg       *pendingConfig
+	metrics          api.Metrics
+	perf             perf.Snapshot
+	lastErr          error
+	actionErr        error
+	online           bool
+	windowVisible    bool
 
 	configConnectionErr error
 	effectiveSettings   map[string]store.EffectiveSetting
@@ -468,9 +469,16 @@ type Model struct {
 	postFeedbackRepo   string
 	postFeedbackNumber int
 
+	OnEvents      func([]Event)
+	pendingEvents []Event
+
 	providerStatuses       []api.ProviderStatus
 	providerStatusesErr    error
 	providerStatusLoaded   bool
+	providerStatusLoading  bool
+	providerStatusGen      uint64
+	providerModelGen       map[string]uint64
+	modelProbeGen          map[string]uint64
 	providerKeyEditing     map[string]bool
 	providerKeyInputs      map[string]string
 	providerKeySaved       map[string]bool
@@ -506,6 +514,8 @@ func NewModel(client Client) *Model {
 		providerModelErrs:         map[string]error{},
 		providerModelRequested:    map[string]bool{},
 		providerModelLoading:      map[string]bool{},
+		providerModelGen:          map[string]uint64{},
+		modelProbeGen:             map[string]uint64{},
 		modelPickerOpen:           map[string]bool{},
 		modelPickerText:           map[string]string{},
 		modelProbeResults:         map[string][]store.DoctorResult{},
@@ -529,7 +539,16 @@ func (m *Model) Run(action func(context.Context) error) {
 		if action != nil {
 			_ = action(context.Background())
 		}
-		_, _ = m.Refresh(context.Background())
+		events, _ := m.Refresh(context.Background())
+		if len(events) > 0 {
+			if m.OnEvents != nil {
+				m.OnEvents(events)
+			} else {
+				m.mu.Lock()
+				m.pendingEvents = append(m.pendingEvents, events...)
+				m.mu.Unlock()
+			}
+		}
 		if m.Redraw != nil {
 			m.Redraw()
 		}
@@ -755,12 +774,29 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 			m.perf = perfSnap
 		}
 	}
+	wasOnline := m.online
 	m.lastErr = nil
 	m.online = true
 	m.refresh.startFailed = false
 	if m.refresh.startDiscovered {
 		m.refresh.starting = false
 		m.refresh.startDiscovered = false
+	}
+	if !wasOnline {
+		if draftsFresh && len(m.fullDraftErr) > 0 {
+			clear(m.fullDraftErr)
+			clear(m.fullDraftErrKeys)
+		}
+		if m.providerStatusesErr != nil {
+			m.providerStatusLoaded = false
+		}
+	}
+	if len(m.pendingEvents) > 0 {
+		combined := make([]Event, 0, len(m.pendingEvents)+len(events))
+		combined = append(combined, m.pendingEvents...)
+		combined = append(combined, events...)
+		m.pendingEvents = nil
+		events = combined
 	}
 	return events, nil
 }
@@ -875,7 +911,10 @@ func (m *Model) cachedFullDraft(sum store.DraftSummary) (store.Draft, bool, erro
 			return draft, true, nil
 		}
 	}
-	return store.Draft{}, false, m.fullDraftErr[sum.ID]
+	if m.fullDraftErrKeys[sum.ID] == version {
+		return store.Draft{}, false, m.fullDraftErr[sum.ID]
+	}
+	return store.Draft{}, false, nil
 }
 
 func (m *Model) requestFullDraft(sum store.DraftSummary) {
@@ -885,6 +924,7 @@ func (m *Model) requestFullDraft(sum store.DraftSummary) {
 		m.fullDrafts = map[string]store.Draft{}
 		m.fullDraftKeys = map[string]string{}
 		m.fullDraftErr = map[string]error{}
+		m.fullDraftErrKeys = map[string]string{}
 		m.fullDraftLoad = map[string]bool{}
 	}
 	if m.fullDraftKeys[sum.ID] == version {
@@ -898,21 +938,29 @@ func (m *Model) requestFullDraft(sum store.DraftSummary) {
 		return
 	}
 	m.fullDraftLoad[sum.ID] = true
+	delete(m.fullDraftErr, sum.ID)
+	delete(m.fullDraftErrKeys, sum.ID)
 	m.mu.Unlock()
-	m.Run(func(ctx context.Context) error {
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), refreshTimeout)
 		draft, _, err := m.client.DraftPreview(ctx, sum.ID, nil)
+		cancel()
 		m.mu.Lock()
-		defer m.mu.Unlock()
 		delete(m.fullDraftLoad, sum.ID)
 		if err != nil {
 			m.fullDraftErr[sum.ID] = err
-			return err
+			m.fullDraftErrKeys[sum.ID] = version
+		} else {
+			m.fullDrafts[sum.ID] = draft
+			m.fullDraftKeys[sum.ID] = version
+			delete(m.fullDraftErr, sum.ID)
+			delete(m.fullDraftErrKeys, sum.ID)
 		}
-		m.fullDrafts[sum.ID] = draft
-		m.fullDraftKeys[sum.ID] = version
-		delete(m.fullDraftErr, sum.ID)
-		return nil
-	})
+		m.mu.Unlock()
+		if m.Redraw != nil {
+			m.Redraw()
+		}
+	}()
 }
 
 func (m *Model) fullDraftFor(sum store.DraftSummary) (store.Draft, bool, error) {

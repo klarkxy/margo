@@ -1,0 +1,299 @@
+package tray
+
+import (
+	"context"
+	"errors"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/engine"
+	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/state"
+	"github.com/klarkxy/margo/internal/store"
+)
+
+func TestModelRunPreservesRefreshNotifications(t *testing.T) {
+	f := &fakeClient{}
+	m := NewModel(f)
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatalf("baseline refresh: %v", err)
+	}
+	f.mu.Lock()
+	f.attempts = []engine.AttemptView{{
+		ID:      "att-1",
+		PR:      "acme/app#12",
+		Outcome: state.OutcomeSucceeded,
+		DraftID: "d-1",
+	}}
+	f.drafts = []store.Draft{{
+		ID: "d-1", Repo: "acme/app", Number: 12, Status: store.DraftOpen,
+	}}
+	f.mu.Unlock()
+
+	done := make(chan struct{}, 1)
+	m.Redraw = func() {
+		select {
+		case done <- struct{}{}:
+		default:
+		}
+	}
+	m.Run(nil)
+	<-done
+
+	events, err := m.Refresh(context.Background())
+	if err != nil {
+		t.Fatalf("poller refresh: %v", err)
+	}
+	if len(events) != 1 {
+		t.Fatalf("expected 1 buffered event, got %+v", events)
+	}
+	if _, ok := events[0].(EventDraftReady); !ok {
+		t.Fatalf("expected buffered EventDraftReady, got %+v", events)
+	}
+}
+
+func TestModelRunInvokesOnEventsCallback(t *testing.T) {
+	f := &fakeClient{}
+	m := NewModel(f)
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatalf("baseline refresh: %v", err)
+	}
+	f.mu.Lock()
+	f.attempts = []engine.AttemptView{{
+		ID:      "att-2",
+		PR:      "acme/app#13",
+		Outcome: state.OutcomeSucceeded,
+		DraftID: "d-2",
+	}}
+	f.drafts = []store.Draft{{
+		ID: "d-2", Repo: "acme/app", Number: 13, Status: store.DraftOpen,
+	}}
+	f.mu.Unlock()
+
+	gotEvents := make(chan []Event, 1)
+	m.OnEvents = func(ev []Event) {
+		gotEvents <- ev
+	}
+	m.Run(nil)
+	select {
+	case ev := <-gotEvents:
+		if len(ev) != 1 {
+			t.Fatalf("expected 1 event via OnEvents, got %+v", ev)
+		}
+		if _, ok := ev[0].(EventDraftReady); !ok {
+			t.Fatalf("expected EventDraftReady, got %+v", ev[0])
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for OnEvents")
+	}
+}
+
+type asyncLifecycleClient struct {
+	fakeClient
+	providersCalls   atomic.Int32
+	providersGate    chan struct{}
+	providersStarted chan struct{}
+	providersErrOnce atomic.Bool
+	modelsCalls      atomic.Int32
+	firstStarted     chan struct{}
+	releaseFirst     chan struct{}
+	firstReturned    chan struct{}
+	secondDone       chan struct{}
+	previewCalls     atomic.Int32
+	previewFailMode  atomic.Int32 // 0=succeed, 1=always fail, 2=fail first only
+}
+
+func (c *asyncLifecycleClient) Providers(ctx context.Context) ([]api.ProviderStatus, error) {
+	n := c.providersCalls.Add(1)
+	if n == 1 && c.providersStarted != nil {
+		close(c.providersStarted)
+	}
+	if c.providersGate != nil {
+		<-c.providersGate
+	}
+	if c.providersErrOnce.CompareAndSwap(true, false) {
+		return nil, api.ErrNotRunning
+	}
+	return []api.ProviderStatus{{Name: "openai", KeySource: "keyring"}}, nil
+}
+
+func (c *asyncLifecycleClient) ProviderModels(ctx context.Context, name string, refresh bool) ([]llm.ProviderModel, error) {
+	if c.modelsCalls.Add(1) == 1 {
+		close(c.firstStarted)
+		<-c.releaseFirst
+		defer close(c.firstReturned)
+		return nil, errors.New("401 unauthorized (stale)")
+	}
+	defer close(c.secondDone)
+	return []llm.ProviderModel{{ID: "gpt-5"}}, nil
+}
+
+func (c *asyncLifecycleClient) DraftPreview(ctx context.Context, id string, drop []string) (store.Draft, string, error) {
+	n := c.previewCalls.Add(1)
+	switch c.previewFailMode.Load() {
+	case 1:
+		return store.Draft{}, "", errors.New("corrupt draft 404")
+	case 2:
+		if n == 1 {
+			return store.Draft{}, "", api.ErrNotRunning
+		}
+	}
+	return store.Draft{ID: id}, "preview", nil
+}
+
+func TestEnsureProviderModelsIgnoresStaleResponse(t *testing.T) {
+	c := &asyncLifecycleClient{
+		firstStarted:  make(chan struct{}),
+		releaseFirst:  make(chan struct{}),
+		firstReturned: make(chan struct{}),
+		secondDone:    make(chan struct{}),
+	}
+	m := NewModel(c)
+	redraws := make(chan struct{}, 8)
+	m.Redraw = func() {
+		select {
+		case redraws <- struct{}{}:
+		default:
+		}
+	}
+	m.ensureProviderModels("openai", false)
+	<-c.firstStarted
+	m.clearProviderRuntimeCache("openai")
+	m.ensureProviderModels("openai", true)
+	<-c.secondDone
+
+	close(c.releaseFirst)
+	<-c.firstReturned
+	// Wait for the stale goroutine to finish its Redraw call as well.
+	<-redraws
+
+	models, err, loading := m.providerModelsSnapshot("openai")
+	if loading || err != nil || len(models) != 1 || models[0].ID != "gpt-5" {
+		t.Fatalf("expected fresh model list preserved, got models=%v err=%v loading=%v", models, err, loading)
+	}
+}
+
+func TestEnsureProviderStatusesSingleFlight(t *testing.T) {
+	c := &asyncLifecycleClient{
+		providersGate:    make(chan struct{}),
+		providersStarted: make(chan struct{}),
+	}
+	m := NewModel(c)
+	done := make(chan struct{}, 4)
+	m.Redraw = func() {
+		select {
+		case done <- struct{}{}:
+		default:
+		}
+	}
+	for i := 0; i < 10; i++ {
+		m.ensureProviderStatuses()
+	}
+	<-c.providersStarted
+	close(c.providersGate)
+	<-done
+
+	if got := c.providersCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 Providers() call, got %d", got)
+	}
+}
+
+func TestProviderStatusRecoversAfterOfflineTransition(t *testing.T) {
+	c := &asyncLifecycleClient{}
+	c.providersErrOnce.Store(true)
+	m := NewModel(c)
+	done := make(chan struct{}, 4)
+	m.Redraw = func() {
+		select {
+		case done <- struct{}{}:
+		default:
+		}
+	}
+	// Startup: daemon is still offline when settings page calls ensureProviderStatuses.
+	m.ensureProviderStatuses()
+	<-done
+	if _, err := m.providerStateSnapshot(); err == nil {
+		t.Fatal("expected initial startup error")
+	}
+
+	// Daemon comes online: Refresh transitions !wasOnline -> online and clears providerStatusLoaded.
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	m.ensureProviderStatuses()
+	<-done
+	statuses, err := m.providerStateSnapshot()
+	if err != nil || len(statuses) != 1 || statuses[0].Name != "openai" {
+		t.Fatalf("expected provider status recovery after online transition, got statuses=%+v err=%v", statuses, err)
+	}
+}
+
+func TestFullDraftErrorPersistsWhileOnlineAndRecoversOnReconnectOrVersionBump(t *testing.T) {
+	c := &asyncLifecycleClient{}
+	c.previewFailMode.Store(1)
+	m := NewModel(c)
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatalf("baseline refresh: %v", err)
+	}
+	done := make(chan struct{}, 4)
+	m.Redraw = func() {
+		select {
+		case done <- struct{}{}:
+		default:
+		}
+	}
+	sum := store.DraftSummary{ID: "d-1", Repo: "acme/app", Number: 7, Status: store.DraftOpen}
+	_, _, _ = m.fullDraftFor(sum)
+	<-done
+
+	// While still online, fullDraftFor must return the cached error and NOT trigger a retry storm.
+	_, loaded, err := m.fullDraftFor(sum)
+	if loaded || err == nil {
+		t.Fatalf("expected error to persist while online, got loaded=%v err=%v", loaded, err)
+	}
+	if calls := c.previewCalls.Load(); calls != 1 {
+		t.Fatalf("expected exactly 1 DraftPreview call (no retry storm), got %d", calls)
+	}
+
+	// Online Refresh must NOT wipe the error for the same version.
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatalf("online refresh: %v", err)
+	}
+	_, loaded, err = m.fullDraftFor(sum)
+	if loaded || err == nil {
+		t.Fatalf("expected error to remain visible after online refresh, got loaded=%v err=%v", loaded, err)
+	}
+
+	// Updating the draft summary version invalidates the old error and retries cleanly.
+	c.previewFailMode.Store(0)
+	sumV2 := sum
+	sumV2.HeadSHA = "newsha2"
+	_, _, _ = m.fullDraftFor(sumV2)
+	<-done
+	draft, loaded, err := m.fullDraftFor(sumV2)
+	if !loaded || err != nil || draft.ID != "d-1" {
+		t.Fatalf("expected recovery on version bump, got loaded=%v err=%v draft=%+v", loaded, err, draft)
+	}
+}
+
+func TestRemoveProviderClearsActiveURLField(t *testing.T) {
+	f := &fakeClient{}
+	m := NewModel(f)
+	m.cfgForm.Providers = []store.ProviderConfig{
+		{Name: "openai", BaseURL: "https://api.openai.com/v1"},
+		{Name: "deepseek", BaseURL: "https://api.deepseek.com/v1"},
+	}
+	m.cfgActiveFields = map[string]*cfgFieldEdit{
+		"provider.url.openai": {
+			key:   "provider.url.openai",
+			start: "https://api.openai.com/v1",
+			value: &m.cfgForm.Providers[0].BaseURL,
+		},
+	}
+	m.removeProvider(0)
+	if _, exists := m.cfgActiveFields["provider.url.openai"]; exists {
+		t.Fatal("expected removeProvider to delete active URL field entry")
+	}
+}
