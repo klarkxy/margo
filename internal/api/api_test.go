@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync/atomic"
@@ -20,7 +22,9 @@ import (
 	"github.com/klarkxy/margo/internal/engine/enginetest"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/runner"
+	"github.com/klarkxy/margo/internal/secret"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 	"github.com/klarkxy/margo/internal/watch"
@@ -1119,5 +1123,314 @@ func TestClientETagCacheBoundedAndConfigNilSafe(t *testing.T) {
 	h.mux.ServeHTTP(w, httptest.NewRequest("GET", "/api/config/effective", nil))
 	if w.Code != http.StatusOK {
 		t.Fatalf("nil Backend.Config effective status=%d body=%s", w.Code, w.Body)
+	}
+}
+
+func TestProvidersEndpointReportsKeySourcesWithoutLeakingKeys(t *testing.T) {
+	f := newAPIFixture(t)
+	t.Setenv("MARGO_TEST_ENV_PROVIDER_KEY", "env-secret-value")
+	t.Setenv("MARGO_TEST_EMPTY_PROVIDER_KEY", "")
+	if err := secret.Set("keyring-provider", "keyring-secret-value"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = secret.Delete("keyring-provider") })
+	cfg := store.DefaultConfig()
+	cfg.Providers = []store.ProviderConfig{
+		{Name: "keyring-provider", Protocol: llm.ProtocolOpenAIChat, BaseURL: "https://keyring.example/v1"},
+		{Name: "env-provider", Protocol: llm.ProtocolOpenAIChat, BaseURL: "https://env.example/v1", APIKeyEnv: "MARGO_TEST_ENV_PROVIDER_KEY"},
+		{Name: "none-provider", Protocol: llm.ProtocolOpenAIChat, BaseURL: "https://none.example/v1", APIKeyEnv: "MARGO_TEST_EMPTY_PROVIDER_KEY"},
+	}
+	if err := store.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	w := f.request(t, "GET", "/api/providers", "Bearer "+f.token, f.addr, "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", w.Code, w.Body)
+	}
+	body := w.Body.String()
+	for _, secretValue := range []string{"keyring-secret-value", "env-secret-value"} {
+		if strings.Contains(body, secretValue) {
+			t.Fatalf("provider response leaked a key: %s", body)
+		}
+	}
+	var response struct {
+		Providers []ProviderStatus `json:"providers"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if len(response.Providers) != 3 {
+		t.Fatalf("providers %#v", response.Providers)
+	}
+	byName := map[string]ProviderStatus{}
+	for _, provider := range response.Providers {
+		byName[provider.Name] = provider
+	}
+	if got := byName["keyring-provider"].KeySource; got != "keyring" {
+		t.Fatalf("keyring provider source %q", got)
+	}
+	envProvider := byName["env-provider"]
+	if envProvider.KeySource != "env" || !envProvider.EnvSet {
+		t.Fatalf("env provider status %#v", envProvider)
+	}
+	noneProvider := byName["none-provider"]
+	if noneProvider.KeySource != "none" || noneProvider.EnvSet {
+		t.Fatalf("missing-key provider status %#v", noneProvider)
+	}
+}
+
+func TestProviderKeyEndpointsStoreTrimDeleteAndRejectUnknownProvider(t *testing.T) {
+	f := newAPIFixture(t)
+	cfg := store.DefaultConfig()
+	cfg.Providers = []store.ProviderConfig{{Name: "gateway", Protocol: llm.ProtocolOpenAIChat, BaseURL: "https://gateway.example/v1"}}
+	if err := store.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = secret.Delete("gateway") })
+
+	missing := f.request(t, "PUT", "/api/providers/missing/key", "Bearer "+f.token, f.addr, `{"key":"test-key"}`)
+	if missing.Code != http.StatusNotFound {
+		t.Fatalf("unknown provider PUT status %d: %s", missing.Code, missing.Body)
+	}
+	empty := f.request(t, "PUT", "/api/providers/gateway/key", "Bearer "+f.token, f.addr, `{"key":"  "}`)
+	if empty.Code != http.StatusBadRequest {
+		t.Fatalf("empty key status %d: %s", empty.Code, empty.Body)
+	}
+
+	w := f.request(t, "PUT", "/api/providers/gateway/key", "Bearer "+f.token, f.addr, `{"key":"  stored-secret  "}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("PUT key status %d: %s", w.Code, w.Body)
+	}
+	if strings.Contains(w.Body.String(), "stored-secret") {
+		t.Fatalf("PUT response leaked the key: %s", w.Body)
+	}
+	key, err := secret.Get("gateway")
+	if err != nil || key != "stored-secret" {
+		t.Fatalf("stored key %q, %v", key, err)
+	}
+	var status ProviderStatus
+	if err := json.Unmarshal(w.Body.Bytes(), &status); err != nil {
+		t.Fatal(err)
+	}
+	if status.KeySource != "keyring" {
+		t.Fatalf("status after PUT %#v", status)
+	}
+
+	for i := range 2 {
+		w = f.request(t, "DELETE", "/api/providers/gateway/key", "Bearer "+f.token, f.addr, "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("DELETE key %d status %d: %s", i, w.Code, w.Body)
+		}
+	}
+	if _, err := secret.Get("gateway"); !errors.Is(err, secret.ErrNotFound) {
+		t.Fatalf("key after idempotent deletes: %v", err)
+	}
+}
+
+func TestSaveConfigRejectsOnlyChangedUnknownProviderSelections(t *testing.T) {
+	f := newAPIFixture(t)
+	cfg := store.DefaultConfig()
+	cfg.Model = "legacy/vendor/model"
+	cfg.Providers = []store.ProviderConfig{{Name: "known", Protocol: llm.ProtocolOpenAIChat, BaseURL: "https://known.example/v1"}}
+	cfg.Repos = []store.RepoConfig{{Name: "o/r", Model: "legacy/repo-model"}}
+	cfg.People = []store.PersonConfig{{Login: "alice", Model: "legacy/person-model"}}
+	if err := store.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	client, err := DiscoverIn(f.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	snap, err := client.Config(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := snap.Config
+	next.Language = "en"
+	snap, err = client.SaveConfig(ctx, next, snap.Revision)
+	if err != nil {
+		t.Fatalf("unchanged legacy invalid selections blocked an unrelated edit: %v", err)
+	}
+
+	next = snap.Config
+	next.Model = "unknown/new-model"
+	_, err = client.SaveConfig(ctx, next, snap.Revision)
+	var apiErr *Error
+	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusBadRequest {
+		t.Fatalf("changed unknown-provider model save error = %v, want HTTP 400", err)
+	}
+	if !strings.Contains(apiErr.Message, `unknown model provider "unknown"`) {
+		t.Fatalf("validation error %q", apiErr.Message)
+	}
+}
+
+func TestSaveConfigDeletesKeysForRemovedProviders(t *testing.T) {
+	f := newAPIFixture(t)
+	if err := secret.Set("removed-provider", "removed-secret"); err != nil {
+		t.Fatal(err)
+	}
+	if err := secret.Set("kept-provider", "kept-secret"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = secret.Delete("removed-provider")
+		_ = secret.Delete("kept-provider")
+	})
+	cfg := store.DefaultConfig()
+	cfg.Providers = []store.ProviderConfig{
+		{Name: "removed-provider", Protocol: llm.ProtocolOpenAIChat, BaseURL: "https://removed.example/v1"},
+		{Name: "kept-provider", Protocol: llm.ProtocolOpenAIChat, BaseURL: "https://kept.example/v1"},
+	}
+	if err := store.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	client, err := DiscoverIn(f.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	snap, err := client.Config(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := snap.Config
+	next.Providers = next.Providers[1:]
+	if _, err := client.SaveConfig(ctx, next, snap.Revision); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := secret.Get("removed-provider"); !errors.Is(err, secret.ErrNotFound) {
+		t.Fatalf("removed provider key still exists: %v", err)
+	}
+	if key, err := secret.Get("kept-provider"); err != nil || key != "kept-secret" {
+		t.Fatalf("kept provider key %q, %v", key, err)
+	}
+}
+
+var probeNoncePattern = regexp.MustCompile(`margo-[0-9a-f]{16}`)
+
+func writeAPIProbeSSE(w http.ResponseWriter, data string) {
+	_, _ = w.Write([]byte("data: " + data + "\n\n"))
+	if flusher, ok := w.(http.Flusher); ok {
+		flusher.Flush()
+	}
+}
+
+func writeSuccessfulProbeStream(t *testing.T, w http.ResponseWriter, path, text string) {
+	t.Helper()
+	w.Header().Set("Content-Type", "text/event-stream")
+	switch path {
+	case "/v1/chat/completions":
+		writeAPIProbeSSE(w, fmt.Sprintf(`{"choices":[{"delta":{"content":%q}}]}`, text))
+		writeAPIProbeSSE(w, `{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-1","type":"function","function":{"name":"echo","arguments":"{\"text\":\"doctor\"}"}}]}}]}`)
+		writeAPIProbeSSE(w, `{"choices":[{"finish_reason":"tool_calls"}]}`)
+		writeAPIProbeSSE(w, `{"usage":{"prompt_tokens":100,"completion_tokens":1,"prompt_tokens_details":{"cached_tokens":50}}}`)
+		writeAPIProbeSSE(w, `[DONE]`)
+	case "/v1/responses":
+		writeAPIProbeSSE(w, fmt.Sprintf(`{"type":"response.output_text.delta","output_index":0,"delta":%q}`, text))
+		writeAPIProbeSSE(w, `{"type":"response.output_item.added","output_index":1,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"echo"}}`)
+		writeAPIProbeSSE(w, `{"type":"response.function_call_arguments.delta","output_index":1,"item_id":"fc_1","delta":"{\"text\":\"doctor\"}"}`)
+		writeAPIProbeSSE(w, `{"type":"response.function_call_arguments.done","output_index":1,"item_id":"fc_1","arguments":"{\"text\":\"doctor\"}"}`)
+		writeAPIProbeSSE(w, `{"type":"response.completed","response":{"usage":{"input_tokens":100,"output_tokens":1,"input_tokens_details":{"cached_tokens":50}}}}`)
+	case "/v1/messages":
+		writeAPIProbeSSE(w, `{"type":"message_start","usage":{"input_tokens":50,"cache_read_input_tokens":50}}`)
+		writeAPIProbeSSE(w, `{"type":"content_block_start","index":0,"content_block":{"type":"text"}}`)
+		writeAPIProbeSSE(w, fmt.Sprintf(`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":%q}}`, text))
+		writeAPIProbeSSE(w, `{"type":"content_block_stop","index":0}`)
+		writeAPIProbeSSE(w, `{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"echo"}}`)
+		writeAPIProbeSSE(w, `{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"text\":\"doctor\"}"}}`)
+		writeAPIProbeSSE(w, `{"type":"content_block_stop","index":1}`)
+		writeAPIProbeSSE(w, `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}`)
+		writeAPIProbeSSE(w, `{"type":"message_stop"}`)
+	default:
+		t.Errorf("unexpected probe path %q", path)
+		http.Error(w, "unexpected probe path", http.StatusNotFound)
+	}
+}
+
+func TestProviderModelsAndProbeEndpoints(t *testing.T) {
+	f := newAPIFixture(t)
+	const key = "provider-keyring-secret"
+	if err := secret.Set("probe-provider", key); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = secret.Delete("probe-provider") })
+	var authenticatedRequests, probeRequests atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+key {
+			http.Error(w, "missing bearer", http.StatusUnauthorized)
+			return
+		}
+		authenticatedRequests.Add(1)
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/models" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"id":"z-model"},{"id":"a-model","context_window":64000,"tool_call":true}]}`))
+			return
+		}
+		if r.Method != http.MethodPost {
+			http.NotFound(w, r)
+			return
+		}
+		probeRequests.Add(1)
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read probe body: %v", err)
+		}
+		text := "ok"
+		if nonce := probeNoncePattern.FindString(string(body)); nonce != "" {
+			text = nonce
+		}
+		writeSuccessfulProbeStream(t, w, r.URL.Path, text)
+	}))
+	defer upstream.Close()
+
+	cfg := store.DefaultConfig()
+	cfg.Providers = []store.ProviderConfig{{Name: "probe-provider", BaseURL: upstream.URL}}
+	if err := store.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	client, err := DiscoverIn(f.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	models, err := client.ProviderModels(ctx, "probe-provider", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(models) != 2 || models[0].ID != "a-model" || models[1].ID != "z-model" {
+		t.Fatalf("provider models %#v", models)
+	}
+	if models[0].ContextWindow != 64000 || models[0].ToolCall == nil || !*models[0].ToolCall {
+		t.Fatalf("provider model metadata %#v", models[0])
+	}
+
+	results, selected, err := client.ProbeProvider(ctx, "probe-provider", "vendor/model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if selected != llm.ProtocolOpenAIResponses {
+		t.Fatalf("selected protocol %q", selected)
+	}
+	if len(results) != 3 {
+		t.Fatalf("probe results %#v", results)
+	}
+	for _, result := range results {
+		if !result.SystemOK || !result.ToolsOK || !result.CacheOK || result.Error != "" {
+			t.Fatalf("probe result was not fully successful: %#v", result)
+		}
+	}
+	if got := probeRequests.Load(); got != 12 {
+		t.Fatalf("probe upstream received %d requests, want 12", got)
+	}
+	if authenticatedRequests.Load() != 13 {
+		t.Fatalf("authenticated upstream requests %d, want 13", authenticatedRequests.Load())
+	}
+
+	var apiErr *Error
+	_, err = client.ProviderModels(ctx, "missing-provider", false)
+	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusNotFound {
+		t.Fatalf("missing provider models error = %v, want HTTP 404", err)
 	}
 }

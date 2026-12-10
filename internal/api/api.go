@@ -24,6 +24,7 @@ import (
 	"github.com/klarkxy/margo/internal/perf"
 	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/runner"
+	"github.com/klarkxy/margo/internal/secret"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 	"github.com/klarkxy/margo/internal/watch"
@@ -187,6 +188,165 @@ type ConfigFile struct {
 	Load func() (store.Config, string, error)
 	Save func(store.Config, string) (string, error)
 	Raw  func() ([]byte, error)
+}
+
+type ProviderStatus struct {
+	Name          string `json:"name"`
+	Protocol      string `json:"protocol"`
+	BaseURL       string `json:"base_url"`
+	APIKeyEnv     string `json:"api_key_env,omitempty"`
+	KeySource     string `json:"key_source"`
+	EnvSet        bool   `json:"env_set"`
+	KeyStoreError string `json:"key_store_error,omitempty"`
+}
+
+func providerStatusForConfig(provider store.ProviderConfig) ProviderStatus {
+	status := ProviderStatus{
+		Name:      provider.Name,
+		Protocol:  provider.Protocol,
+		BaseURL:   provider.BaseURL,
+		APIKeyEnv: provider.APIKeyEnv,
+		KeySource: "none",
+	}
+	if provider.APIKeyEnv != "" && strings.TrimSpace(os.Getenv(provider.APIKeyEnv)) != "" {
+		status.EnvSet = true
+		status.KeySource = "env"
+	}
+	key, err := secret.Get(provider.Name)
+	if err == nil {
+		if strings.TrimSpace(key) != "" {
+			status.KeySource = "keyring"
+		}
+	} else if !errors.Is(err, secret.ErrNotFound) {
+		status.KeyStoreError = llm.SanitizeErrorText(err.Error())
+	}
+	return status
+}
+
+func magpieProviderStatus(provider llm.Provider) ProviderStatus {
+	return ProviderStatus{
+		Name:      provider.Name,
+		Protocol:  provider.Protocol,
+		BaseURL:   provider.BaseURL,
+		APIKeyEnv: provider.APIKeyEnv,
+		KeySource: "magpie",
+	}
+}
+
+func providerStatuses(ctx context.Context, cfg store.Config) []ProviderStatus {
+	statuses := make([]ProviderStatus, 0, len(cfg.Providers))
+	if len(cfg.Providers) > 0 {
+		for _, provider := range cfg.Providers {
+			statuses = append(statuses, providerStatusForConfig(provider))
+		}
+		return statuses
+	}
+	providers, err := llm.ProvidersForConfig(ctx, cfg)
+	if err != nil {
+		return statuses
+	}
+	for _, provider := range providers {
+		if provider.Name == store.LocalMagpieProviderName {
+			statuses = append(statuses, magpieProviderStatus(provider))
+		}
+	}
+	return statuses
+}
+
+func configuredProvider(cfg store.Config, name string) (store.ProviderConfig, bool) {
+	for _, provider := range cfg.Providers {
+		if provider.Name == name {
+			return provider, true
+		}
+	}
+	return store.ProviderConfig{}, false
+}
+
+func resolveAPIProvider(ctx context.Context, cfg store.Config, name string) (llm.Provider, error) {
+	if len(cfg.Providers) > 0 {
+		if _, ok := configuredProvider(cfg, name); !ok {
+			return llm.Provider{}, fmt.Errorf("%w: provider %s", errNotFound, name)
+		}
+	}
+	providers, err := llm.ProvidersForConfig(ctx, cfg)
+	if err != nil {
+		return llm.Provider{}, err
+	}
+	for _, provider := range providers {
+		if provider.Name == name {
+			return provider, nil
+		}
+	}
+	return llm.Provider{}, fmt.Errorf("%w: provider %s", errNotFound, name)
+}
+
+func sameRepoConfigSlot(a, b store.RepoConfig) bool {
+	if a.Name != "" && b.Name != "" && strings.EqualFold(a.Name, b.Name) {
+		return true
+	}
+	return a.Path != "" && b.Path != "" && filepath.Clean(a.Path) == filepath.Clean(b.Path)
+}
+
+func validateChangedModelSelections(previous, next store.Config) error {
+	validate := func(slot, before, after string) error {
+		if after == "" || after == before {
+			return nil
+		}
+		if err := llm.ValidateModelSelection(next, after); err != nil {
+			return fmt.Errorf("%w: %s: %w", store.ErrInvalidConfig, slot, err)
+		}
+		return nil
+	}
+	if err := validate("model", previous.Model, next.Model); err != nil {
+		return err
+	}
+	for i := range next.Repos {
+		before := ""
+		if i < len(previous.Repos) {
+			before = previous.Repos[i].Model
+		}
+		if next.Repos[i].Model != before {
+			for _, old := range previous.Repos {
+				if sameRepoConfigSlot(old, next.Repos[i]) {
+					before = old.Model
+					break
+				}
+			}
+		}
+		if err := validate(fmt.Sprintf("repos[%d].model", i), before, next.Repos[i].Model); err != nil {
+			return err
+		}
+	}
+	for i := range next.People {
+		before := ""
+		if i < len(previous.People) {
+			before = previous.People[i].Model
+		}
+		if next.People[i].Model != before {
+			for _, old := range previous.People {
+				if strings.EqualFold(old.Login, next.People[i].Login) {
+					before = old.Model
+					break
+				}
+			}
+		}
+		if err := validate(fmt.Sprintf("people[%d].model", i), before, next.People[i].Model); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func deleteRemovedProviderKeys(previous, next store.Config) {
+	kept := make(map[string]bool, len(next.Providers))
+	for _, provider := range next.Providers {
+		kept[provider.Name] = true
+	}
+	for _, provider := range previous.Providers {
+		if !kept[provider.Name] {
+			_ = secret.Delete(provider.Name)
+		}
+	}
 }
 
 func readConfigFile() ([]byte, error) {
@@ -653,6 +813,119 @@ func NewServer(b Backend) *Handler {
 			RestartRequired: !strings.EqualFold(strings.TrimSpace(config.GitHub.User), activeGitHubUser),
 		}
 	}
+	loadSavedConfig := func(w http.ResponseWriter) (store.Config, bool) {
+		config, _, err := configFile.Load()
+		if err != nil {
+			writeError(w, err)
+			return store.Config{}, false
+		}
+		return config, true
+	}
+
+	h.mux.HandleFunc("GET /api/providers", func(w http.ResponseWriter, r *http.Request) {
+		config, ok := loadSavedConfig(w)
+		if !ok {
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"providers": providerStatuses(r.Context(), config)})
+	})
+
+	h.mux.HandleFunc("PUT /api/providers/{name}/key", func(w http.ResponseWriter, r *http.Request) {
+		config, ok := loadSavedConfig(w)
+		if !ok {
+			return
+		}
+		name := r.PathValue("name")
+		provider, found := configuredProvider(config, name)
+		if !found {
+			writeError(w, fmt.Errorf("%w: provider %s", errNotFound, name))
+			return
+		}
+		var body struct {
+			Key string `json:"key"`
+		}
+		if !decode(w, r, &body) {
+			return
+		}
+		key := strings.TrimSpace(body.Key)
+		if key == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "key must not be empty"})
+			return
+		}
+		if err := secret.Set(provider.Name, key); err != nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "could not store the API key in the OS credential store; configure api_key_env for this provider instead: " + llm.SanitizeErrorText(err.Error())})
+			return
+		}
+		llm.ResetMagpieCache()
+		writeJSON(w, http.StatusOK, providerStatusForConfig(provider))
+	})
+
+	h.mux.HandleFunc("DELETE /api/providers/{name}/key", func(w http.ResponseWriter, r *http.Request) {
+		config, ok := loadSavedConfig(w)
+		if !ok {
+			return
+		}
+		name := r.PathValue("name")
+		provider, found := configuredProvider(config, name)
+		if !found {
+			writeError(w, fmt.Errorf("%w: provider %s", errNotFound, name))
+			return
+		}
+		if err := secret.Delete(provider.Name); err != nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "could not delete the API key from the OS credential store: " + llm.SanitizeErrorText(err.Error())})
+			return
+		}
+		llm.ResetMagpieCache()
+		writeJSON(w, http.StatusOK, providerStatusForConfig(provider))
+	})
+
+	h.mux.HandleFunc("GET /api/providers/{name}/models", func(w http.ResponseWriter, r *http.Request) {
+		config, ok := loadSavedConfig(w)
+		if !ok {
+			return
+		}
+		provider, err := resolveAPIProvider(r.Context(), config, r.PathValue("name"))
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		models, err := llm.ListProviderModels(r.Context(), provider, r.URL.Query().Get("refresh") == "1")
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": llm.SanitizeErrorText(err.Error())})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"models": models})
+	})
+
+	h.mux.HandleFunc("POST /api/providers/{name}/probe", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Model string `json:"model"`
+		}
+		if !decode(w, r, &body) {
+			return
+		}
+		if strings.TrimSpace(body.Model) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "model must not be empty"})
+			return
+		}
+		config, ok := loadSavedConfig(w)
+		if !ok {
+			return
+		}
+		provider, err := resolveAPIProvider(r.Context(), config, r.PathValue("name"))
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		probeCtx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
+		defer cancel()
+		results, selected, err := llm.Reprobe(probeCtx, provider, body.Model)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"results": results, "selected": selected})
+	})
 	h.mux.HandleFunc("GET /api/config", func(w http.ResponseWriter, r *http.Request) {
 		config, revision, err := configFile.Load()
 		if revision != "" && errors.Is(err, store.ErrInvalidConfig) {
@@ -683,11 +956,17 @@ func NewServer(b Backend) *Handler {
 			next.Repos[i].Name = strings.TrimSpace(next.Repos[i].Name)
 			next.Repos[i].Path = strings.TrimSpace(next.Repos[i].Path)
 		}
+		previous, _, _ := configFile.Load()
+		if err := validateChangedModelSelections(previous, next); err != nil {
+			writeError(w, err)
+			return
+		}
 		revision, err := configFile.Save(next, update.Revision)
 		if err != nil {
 			writeError(w, err)
 			return
 		}
+		deleteRemovedProviderKeys(previous, next)
 		llm.ResetMagpieCache()
 		eng.ConfigChanged()
 		writeJSON(w, 200, snapshotCfg(next, revision))

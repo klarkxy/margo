@@ -145,25 +145,3 @@ func TestReposPageShowsEffectiveDiscoveredStateAndMaterializesExclude(t *testing
 		t.Fatalf("exclude materialization was not saved: %#v", f.cfg.Repos)
 	}
 }
-
-func TestReposPageModelChoiceMaterializesUnconfiguredRepo(t *testing.T) {
-	m, f := reposPageEffectiveFixture(t)
-	tester := ui.NewTester(m.View, 1180, 760)
-	redraw := make(chan struct{}, 2)
-	m.Redraw = func() {
-		select {
-		case redraw <- struct{}{}:
-		default:
-		}
-	}
-	if err := tester.Click("Sonnet 4"); err != nil {
-		t.Fatalf("click repo model: %v", err)
-	}
-	waitForRepoConfigSave(t, redraw)
-	if len(m.cfgForm.Repos) != 1 || m.cfgForm.Repos[0].Name != "klarkxy/ds-dot" || m.cfgForm.Repos[0].Model != "claude-sonnet-4" || m.cfgForm.Repos[0].EffectiveWatchMode() != store.RepoWatchInherit {
-		t.Fatalf("model choice did not materialize inherit repo config: %#v", m.cfgForm.Repos)
-	}
-	if len(f.cfg.Repos) != 1 || f.cfg.Repos[0].Model != "claude-sonnet-4" || f.cfg.Repos[0].EffectiveWatchMode() != store.RepoWatchInherit {
-		t.Fatalf("model materialization was not saved: %#v", f.cfg.Repos)
-	}
-}

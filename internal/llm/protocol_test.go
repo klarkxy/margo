@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/klarkxy/margo/internal/secret"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -124,6 +125,135 @@ func TestResolveModelProviderSelection(t *testing.T) {
 				t.Fatalf("ResolveModel = %q, %q, %v, want %q, %q", provider.Name, model, err, tc.provider, tc.model)
 			}
 		})
+	}
+}
+
+func TestFormatAndParseModelSelectionRoundTrip(t *testing.T) {
+	for _, tc := range []struct {
+		provider  string
+		modelID   string
+		selection string
+	}{
+		{modelID: "plain-model", selection: "plain-model"},
+		{modelID: "vendor/model", selection: "//vendor/model"},
+		{provider: "magpie", modelID: "klarkxy/deepseek-v4.1-flash", selection: "magpie/klarkxy/deepseek-v4.1-flash"},
+		{provider: "gateway", modelID: "plain-model", selection: "gateway/plain-model"},
+	} {
+		if got := FormatModelSelection(tc.provider, tc.modelID); got != tc.selection {
+			t.Errorf("FormatModelSelection(%q, %q) = %q, want %q", tc.provider, tc.modelID, got, tc.selection)
+		}
+		provider, modelID, err := ParseModelSelection(tc.selection)
+		if err != nil || provider != tc.provider || modelID != tc.modelID {
+			t.Errorf("ParseModelSelection(%q) = %q, %q, %v, want %q, %q", tc.selection, provider, modelID, err, tc.provider, tc.modelID)
+		}
+	}
+	if _, _, err := ParseModelSelection("gateway/"); err == nil {
+		t.Fatal("ParseModelSelection accepted an empty model ID")
+	}
+}
+
+func TestProvidersForConfigKeyringKeyBeatsEnvironment(t *testing.T) {
+	secret.UseMemoryForTest(t)
+	t.Setenv("MARGO_TEST_PROVIDER_KEY", "env-key")
+	if err := secret.Set("gateway", "keyring-key"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = secret.Delete("gateway") })
+	cfg := store.Config{Providers: []store.ProviderConfig{{
+		Name: "gateway", Protocol: ProtocolOpenAIChat, BaseURL: "http://127.0.0.1:3425", APIKeyEnv: "MARGO_TEST_PROVIDER_KEY",
+	}}}
+	providers, err := ProvidersForConfig(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(providers) != 1 || providers[0].APIKey != "keyring-key" {
+		t.Fatalf("providers %#v", providers)
+	}
+}
+
+func TestListProviderModelsOpenAIStyle(t *testing.T) {
+	var authorization, anthropicKey string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			t.Errorf("unexpected request path %q", r.URL.Path)
+		}
+		authorization = r.Header.Get("Authorization")
+		anthropicKey = r.Header.Get("x-api-key")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"z-model"},{"id":"a-model","context_window":32000,"tool_call":true}]}`))
+	}))
+	defer server.Close()
+	models, err := ListProviderModels(context.Background(), Provider{Name: "openai", BaseURL: server.URL + "/v1", APIKey: "test-key"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if authorization != "Bearer test-key" {
+		t.Fatalf("Authorization %q", authorization)
+	}
+	if anthropicKey != "" {
+		t.Fatalf("unexpected x-api-key %q", anthropicKey)
+	}
+	if len(models) != 2 || models[0].ID != "a-model" || models[1].ID != "z-model" {
+		t.Fatalf("models not sorted by ID: %#v", models)
+	}
+	if models[0].ContextWindow != 32000 || models[0].ToolCall == nil || !*models[0].ToolCall {
+		t.Fatalf("model metadata not decoded: %#v", models[0])
+	}
+	if models[1].ToolCall != nil {
+		t.Fatalf("missing tool_call should stay nil: %#v", models[1])
+	}
+}
+
+func TestListProviderModelsAnthropicHeaders(t *testing.T) {
+	var authorization, apiKey, version string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			t.Errorf("unexpected request path %q", r.URL.Path)
+		}
+		authorization = r.Header.Get("Authorization")
+		apiKey = r.Header.Get("x-api-key")
+		version = r.Header.Get("anthropic-version")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"claude-test"}]}`))
+	}))
+	defer server.Close()
+	models, err := ListProviderModels(context.Background(), Provider{Name: "anthropic", Protocol: ProtocolAnthropic, BaseURL: server.URL, APIKey: "anthropic-key"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(models) != 1 || models[0].ID != "claude-test" {
+		t.Fatalf("models %#v", models)
+	}
+	if apiKey != "anthropic-key" || version != "2023-06-01" {
+		t.Fatalf("anthropic headers x-api-key=%q version=%q", apiKey, version)
+	}
+	if authorization != "" {
+		t.Fatalf("unexpected Authorization header %q", authorization)
+	}
+}
+
+func TestListProviderModelsMagpieKeepsMagpieFilteringAndOrder(t *testing.T) {
+	ResetMagpieCache()
+	defer ResetMagpieCache()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			t.Errorf("unexpected request path %q", r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"z-tool","tool_call":true,"context_window":1},{"id":"a-no-tool","tool_call":false},{"id":"m-tool","tool_call":true,"context_window":2}]}`))
+	}))
+	defer server.Close()
+	models, err := ListProviderModels(context.Background(), Provider{Name: "magpie", BaseURL: server.URL}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(models) != 2 || models[0].ID != "z-tool" || models[1].ID != "m-tool" {
+		t.Fatalf("magpie models changed filtering or order: %#v", models)
+	}
+	for _, model := range models {
+		if model.ToolCall == nil || !*model.ToolCall {
+			t.Fatalf("magpie tool_call was not preserved: %#v", model)
+		}
 	}
 }
 

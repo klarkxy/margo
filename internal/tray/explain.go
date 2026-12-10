@@ -18,6 +18,7 @@ const (
 	suggestLimits    suggestion = "limits"
 	suggestResume    suggestion = "resume"
 	suggestModel     suggestion = "model"
+	suggestReview    suggestion = "review"
 	suggestPublish   suggestion = "publish"
 )
 
@@ -56,7 +57,7 @@ var errorExplanations = map[policy.ErrorClass]explanation{
 	policy.ErrClassProviderTransient: {key: "errClass_provider_transient", primary: suggestRetry},
 	policy.ErrClassGitHubTransient:   {key: "errClass_github_transient", primary: suggestRetry},
 	policy.ErrClassProviderRejected:  {key: "errClass_provider_rejected", primary: suggestModel, secondary: suggestRetry},
-	policy.ErrClassTimeout:           {key: "errClass_timeout", primary: suggestRetry, secondary: suggestLimits, secondaryLabelKey: "suggestTimeout"},
+	policy.ErrClassTimeout:           {key: "errClass_timeout", primary: suggestRetry, secondary: suggestReview, secondaryLabelKey: "suggestTimeout"},
 	policy.ErrClassRefused:           {key: "errClass_refused", primary: suggestModel, secondary: suggestRetry},
 	policy.ErrClassCanceled:          {key: "errClass_canceled", primary: suggestReviewNow},
 	policy.ErrClassInternal:          {key: "errClass_internal", primary: suggestRetry},
@@ -163,6 +164,8 @@ func (m *Model) runSuggestion(s suggestion, repo string, number int) {
 		m.Run(m.Resume)
 	case suggestModel:
 		m.JumpToModelSettings()
+	case suggestReview:
+		m.JumpToReviewSettings()
 	case suggestPublish:
 		m.JumpToPublishSettings()
 	}

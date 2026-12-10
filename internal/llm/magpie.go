@@ -384,6 +384,17 @@ func DefaultModelSelection(modelID string) string {
 	return modelID
 }
 
+func FormatModelSelection(provider, modelID string) string {
+	if provider == "" {
+		return DefaultModelSelection(modelID)
+	}
+	return provider + "/" + modelID
+}
+
+func ParseModelSelection(sel string) (provider, modelID string, err error) {
+	return splitModelSelection(sel)
+}
+
 func splitModelSelection(model string) (string, string, error) {
 	if model == "" || strings.TrimSpace(model) != model {
 		return "", "", fmt.Errorf("model ID must be nonempty with no surrounding whitespace")

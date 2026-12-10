@@ -214,6 +214,14 @@ func chooseProtocol(model string, results []store.DoctorResult) string {
 }
 
 func Doctor(ctx context.Context, provider Provider, model string) ([]store.DoctorResult, string, error) {
+	return doctor(ctx, provider, model, true)
+}
+
+func Reprobe(ctx context.Context, provider Provider, model string) ([]store.DoctorResult, string, error) {
+	return doctor(ctx, provider, model, false)
+}
+
+func doctor(ctx context.Context, provider Provider, model string, useCache bool) ([]store.DoctorResult, string, error) {
 	if err := validateProviderCredentials(provider); err != nil {
 		return nil, "", err
 	}
@@ -224,9 +232,11 @@ func Doctor(ctx context.Context, provider Provider, model string) ([]store.Docto
 	results := make([]store.DoctorResult, 0, len(allProtocols))
 	changed := false
 	for _, protocol := range allProtocols {
-		if cached, ok := store.FindDoctorResult(state, provider.Name, model, protocol, 7*24*time.Hour); ok {
-			results = append(results, cached)
-			continue
+		if useCache {
+			if cached, ok := store.FindDoctorResult(state, provider.Name, model, protocol, 7*24*time.Hour); ok {
+				results = append(results, cached)
+				continue
+			}
 		}
 		r := doctorChecks(ctx, provider, model, protocol)
 		store.UpsertDoctorResult(&state, r)

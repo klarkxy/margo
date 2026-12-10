@@ -6,6 +6,9 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/klarkxy/margo/internal/store"
 )
 
 func TestDoctorProbeOutputTokenLimits(t *testing.T) {
@@ -51,5 +54,54 @@ func TestDoctorProbeOutputTokenLimits(t *testing.T) {
 				t.Errorf("received %d requests, want 4 (system, tool, and two cache probes)", got)
 			}
 		})
+	}
+}
+
+func TestReprobeSkipsDoctorCache(t *testing.T) {
+	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
+	var seeded store.DoctorState
+	for _, protocol := range allProtocols {
+		seeded.Results = append(seeded.Results, store.DoctorResult{
+			Provider: "cached-provider", Model: "cached-model", Protocol: protocol,
+			SystemOK: true, ToolsOK: true, CacheOK: true, CheckedAt: time.Now(),
+		})
+	}
+	if err := store.SaveDoctorState(seeded); err != nil {
+		t.Fatal(err)
+	}
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		http.Error(w, "probe upstream unavailable", http.StatusBadGateway)
+	}))
+	defer server.Close()
+	provider := Provider{Name: "cached-provider", BaseURL: server.URL}
+
+	cached, cachedSelected, err := Doctor(t.Context(), provider, "cached-model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if requests.Load() != 0 {
+		t.Fatalf("Doctor ignored fresh cache entries: %d requests", requests.Load())
+	}
+	if cachedSelected == "" || len(cached) != len(allProtocols) || !cached[0].SystemOK {
+		t.Fatalf("cached doctor results %#v selected %q", cached, cachedSelected)
+	}
+
+	fresh, selected, err := Reprobe(t.Context(), provider, "cached-model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantRequests := int32(len(allProtocols) * 4)
+	if got := requests.Load(); got != wantRequests {
+		t.Fatalf("Reprobe made %d requests, want %d fresh probe requests", got, wantRequests)
+	}
+	if len(fresh) != len(allProtocols) || selected == "" {
+		t.Fatalf("fresh doctor results %#v selected %q", fresh, selected)
+	}
+	for _, result := range fresh {
+		if result.Error == "" {
+			t.Fatalf("fresh probe unexpectedly used a cached success: %#v", result)
+		}
 	}
 }

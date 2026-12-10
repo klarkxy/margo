@@ -1,0 +1,167 @@
+package tray
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/store"
+)
+
+func waitPhaseB(t *testing.T, ok func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if ok() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("timed out waiting for tray action")
+}
+
+func phaseBFixture(t *testing.T, cfg store.Config) (*Model, *fakeClient) {
+	t.Helper()
+	f := &fakeClient{status: api.Status{Language: "zh", APIVersion: api.APIVersion}, cfg: cfg, hasCfg: true}
+	m := NewModel(f)
+	m.SetActivePage(PageConfig)
+	m.SetWindowVisible(true)
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	m.syncConfigFormUI()
+	return m, f
+}
+
+func TestSettingsRailOrderAndProfessionalLabels(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Providers = []store.ProviderConfig{{Name: "magpie"}}
+	m, _ := phaseBFixture(t, cfg)
+	view := ui.NewTester(m.View, 1180, 900)
+	want := []string{"模型服务", "审查参数", "触发与调度", "发布", "通用"}
+	texts := strings.Join(view.Texts(), " | ")
+	pos := strings.Index(texts, "系统配置")
+	if pos < 0 {
+		t.Fatalf("config nav missing in %q", texts)
+	}
+	for _, label := range want {
+		next := strings.Index(texts[pos:], label) + pos
+		if next < 0 || next < pos {
+			t.Fatalf("rail labels missing or out of order %q in %q", label, texts)
+		}
+		pos = next
+	}
+	for _, old := range []string{"用什么模型审", "什么时候审", "审完之后", "运行档位"} {
+		if strings.Contains(texts, old) {
+			t.Fatalf("old colloquial/preset label %q still rendered", old)
+		}
+	}
+}
+
+func TestAddProviderWithKeySavesBeforeStoringKeyAndNeverRendersKey(t *testing.T) {
+	cfg := store.DefaultConfig()
+	m, f := phaseBFixture(t, cfg)
+	m.cfgForm.NewProvName = "openai"
+	m.cfgForm.NewProvProto = llm.ProtocolOpenAIResponses
+	m.cfgForm.NewProvURL = "https://api.openai.com/v1"
+	secret := "sk-phase-b-secret"
+	m.providerAddKey = secret
+	m.addProviderWithOptionalKey()
+	waitPhaseB(t, func() bool { return len(f.actionOrder) >= 2 })
+	if f.actionOrder[0] != "save" || f.actionOrder[1] != "setkey:openai" {
+		t.Fatalf("provider key action order %#v", f.actionOrder)
+	}
+	if f.providerKeys["openai"] != secret {
+		t.Fatal("provider key was not sent to the service")
+	}
+	if strings.Contains(fmt.Sprintf("%+v", f.cfg), secret) {
+		t.Fatal("key was persisted into config")
+	}
+	view := ui.NewTester(m.View, 1180, 1000)
+	if strings.Contains(strings.Join(view.Texts(), " | "), secret) {
+		t.Fatal("key appeared in rendered view")
+	}
+	if m.ActionError() != nil && strings.Contains(m.ActionError().Error(), secret) {
+		t.Fatal("key appeared in recorded error")
+	}
+}
+
+func TestModelPickerWritesProviderQualifiedSlashModelID(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Providers = []store.ProviderConfig{{Name: "magpie"}}
+	m, _ := phaseBFixture(t, cfg)
+	m.chooseModel("default", "magpie", "klarkxy/deepseek-v4.1-flash", func(next string) { m.cfgForm.Model = next })
+	if m.cfgForm.Model != "magpie/klarkxy/deepseek-v4.1-flash" {
+		t.Fatalf("selection %q", m.cfgForm.Model)
+	}
+}
+
+func TestInvalidLegacySelectionNoticeAndOneClickFix(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Providers = []store.ProviderConfig{{Name: "magpie"}}
+	cfg.Model = "klarkxy/deepseek-v4.1-flash"
+	m, f := phaseBFixture(t, cfg)
+	f.providerModels = map[string][]llm.ProviderModel{"magpie": {{ID: "klarkxy/deepseek-v4.1-flash"}}}
+	m.SetConfigSubPage(ConfigSubModel)
+	_ = ui.Render(m.View, 1180, 1100, 1)
+	waitPhaseB(t, func() bool { return len(m.providerModelCache["magpie"]) == 1 })
+	view := ui.NewTester(m.View, 1180, 1100)
+	if !view.HasText(fmt.Sprintf(m.Text("invalidModelSelection"), cfg.Model, "klarkxy")) {
+		t.Fatalf("invalid selection notice missing: %q", view.Texts())
+	}
+	fixed := "magpie/klarkxy/deepseek-v4.1-flash"
+	if err := view.Click(fmt.Sprintf(m.Text("fixModelSelection"), fixed)); err != nil {
+		t.Fatalf("click one-click fix: %v; texts %q", err, view.Texts())
+	}
+	if m.cfgForm.Model != fixed {
+		t.Fatalf("fixed model %q", m.cfgForm.Model)
+	}
+}
+
+func TestProbeProviderRendersResults(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Providers = []store.ProviderConfig{{Name: "magpie"}}
+	cfg.Model = "magpie/model-a"
+	m, f := phaseBFixture(t, cfg)
+	f.probeResults = []store.DoctorResult{{Provider: "magpie", Model: "model-a", Protocol: llm.ProtocolAnthropic, Error: "anthropic unsupported"}, {Provider: "magpie", Model: "model-a", Protocol: llm.ProtocolOpenAIResponses, SystemOK: true, ToolsOK: true, CacheOK: true}}
+	f.probeSelected = llm.ProtocolOpenAIResponses
+	m.probeModel("magpie", "model-a")
+	waitPhaseB(t, func() bool { return len(f.probeCalls) == 1 })
+	if f.probeCalls[0] != "magpie/model-a" {
+		t.Fatalf("probe calls %#v", f.probeCalls)
+	}
+	m.SetConfigSubPage(ConfigSubModel)
+	view := ui.NewTester(m.View, 1180, 1100)
+	for _, text := range []string{m.Text("probePassed"), "SYS"} {
+		if !view.HasText(text) {
+			t.Fatalf("probe result missing %q in %q", text, view.Texts())
+		}
+	}
+}
+
+func TestPresetAndHardcodedModelsNoLongerRender(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Providers = []store.ProviderConfig{{Name: "magpie"}}
+	m, _ := phaseBFixture(t, cfg)
+	m.SetConfigSubPage(ConfigSubModel)
+	view := ui.NewTester(m.View, 1180, 1000)
+	for _, text := range []string{"Grok 4.7", "Claude Sonnet 4", "Gemini 2.5 Pro", "DeepSeek V3", "运行档位"} {
+		if view.HasText(text) {
+			t.Fatalf("removed preset/model %q still rendered", text)
+		}
+	}
+}
+
+func TestSetupModelNotDoneForInvalidSelection(t *testing.T) {
+	m := NewModel(&fakeClient{})
+	cfg := api.ConfigSnapshot{Config: store.Config{Model: "unknown/model"}}
+	steps := m.setupSteps(true, cfg, api.Status{}, nil)
+	if setupTestStep(t, steps, "setupModel").Done {
+		t.Fatal("invalid provider-prefixed model marked setup complete")
+	}
+}
