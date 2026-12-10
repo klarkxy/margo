@@ -573,12 +573,13 @@ func (m *Model) invalidModelSelectionNotice() string {
 		return ""
 	}
 	selection := strings.TrimSpace(m.cfgForm.Model)
-	if selection == "" || validModelSelectionLocal(m.cfgForm.Providers, selection) {
+	statuses, _ := m.providerStateSnapshot()
+	if selection == "" || validModelSelectionLocal(m.cfgForm.Providers, statuses, m.cfgBase.AllowLocalMagpie, selection) {
 		return ""
 	}
 	provider, _, err := llm.ParseModelSelection(selection)
-	if err != nil {
-		provider = ""
+	if err != nil || provider == "" {
+		provider = "(invalid)"
 	}
 	return fmt.Sprintf(m.Text("invalidModelSelection"), selection, provider)
 }
