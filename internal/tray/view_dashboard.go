@@ -339,6 +339,20 @@ func (m *Model) cfgField(c *ui.Context, key, label string, value *string, placeh
 	return field
 }
 
+func (m *Model) hasConfigSaveActions(dirty bool, savedMsg string) bool {
+	return m.configSaveInFlight() || dirty || savedMsg != "" || m.canRepairConfigForm()
+}
+
+func (m *Model) configActionBarSlot(c *ui.Context, ready, dirty bool, savedMsg string) {
+	if ready && m.hasConfigSaveActions(dirty, savedMsg) {
+		dohnaPageBar(c, nil, func() {
+			m.renderConfigSaveActions(c, dirty, savedMsg)
+		})
+		return
+	}
+	ui.Row(c).FillWidth().Height(0).Shrink(0)
+}
+
 func (m *Model) renderConfigSaveActions(c *ui.Context, dirty bool, savedMsg string) {
 	saving := m.configSaveInFlight()
 	repair := m.canRepairConfigForm()
@@ -503,13 +517,15 @@ func (m *Model) reposPage(c *ui.Context) {
 		"NONE":                   m.Text("roleNone"),
 	}
 
+	showActionBar := ready && m.hasConfigSaveActions(dirty, savedMsg)
+	pageGap := float32(16)
+	pageTopPad := float32(16)
+	if !showActionBar {
+		pageTopPad = 4
+	}
 	ui.Scroll(c).Fill().Grow(1).Background(pal.Canvas).Children(func() {
-		ui.Column(c).Key("page:repos").Padding(20, 24, 28, 24).Gap(20).Transition(dohnaPanelTransition).Children(func() {
-			dohnaPageBar(c, nil, func() {
-				if ready {
-					m.renderConfigSaveActions(c, dirty, savedMsg)
-				}
-			})
+		ui.Column(c).Key("page:repos").Padding(pageTopPad, 24, 28, 24).Gap(pageGap).Transition(dohnaPanelTransition).Children(func() {
+			m.configActionBarSlot(c, ready, dirty, savedMsg)
 
 			m.repoAccessPanel(c, status.RepoAccess)
 			if !ready || freshness.err != nil {
@@ -521,7 +537,7 @@ func (m *Model) reposPage(c *ui.Context) {
 
 			rowsInput := effectiveRepoRows(m.cfgForm, pulls)
 
-			ui.Row(c).FillWidth().Gap(24).AlignItems(ui.Start).Wrap().IgnoreInput(!canSave).AccessDisabled(!canSave).Children(func() {
+			ui.Row(c).Key("repos:body").FillWidth().Gap(24).AlignItems(ui.Start).Wrap().IgnoreInput(!canSave).AccessDisabled(!canSave).Children(func() {
 				ui.Column(c).Width(340).MinWidth(280).Gap(16).Children(func() {
 					ui.Column(c).
 						FillWidth().
@@ -602,30 +618,6 @@ func (m *Model) reposPage(c *ui.Context) {
 
 							ui.Box(c).FillWidth().Height(1).Background(pal.Border)
 
-							ui.Column(c).FillWidth().Gap(7).Children(func() {
-								ui.Text(c, m.Text("cfgAuthors")).FontSize(12).Bold().TextColor(pal.Muted)
-								ui.Row(c).FillWidth().Wrap().Gap(6).Children(func() {
-									for _, role := range allDisplayRoles(m.cfgForm.WatchAuthors) {
-										role := role
-										lbl := roleLabelMap[role]
-										if lbl == "" {
-											lbl = role
-										}
-										active := hasCSVRole(m.cfgForm.WatchAuthors, role)
-										variant := variantSecondary
-										if active {
-											variant = variantCyan
-										}
-										if dohnaButtonSmall(c, lbl, variant).Clicked() {
-											m.cfgForm.WatchAuthors = toggleCSVRole(m.cfgForm.WatchAuthors, role)
-											m.autoSaveForm()
-										}
-									}
-								})
-							})
-
-							ui.Box(c).FillWidth().Height(1).Background(pal.Border)
-
 							ui.Column(c).FillWidth().Gap(5).Children(func() {
 								m.cfgField(c, "watch.owners", m.Text("cfgOwners"), &m.cfgForm.WatchOwners, "org-or-user", nil)
 								ui.Text(c, m.Text("cfgOwnersHint")).FontSize(10.5).TextColor(pal.Muted).MaxLines(3)
@@ -634,20 +626,45 @@ func (m *Model) reposPage(c *ui.Context) {
 							ui.Box(c).FillWidth().Height(1).Background(pal.Border)
 
 							showAdvRules := m.advRepoRulesOpen || len(m.cfgForm.People) > 0
-							ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-								ui.Text(c, m.Text("advRulesToggle")).FontSize(11.5).Bold().TextColor(pal.Muted)
-								ui.Spacer(c)
-								av := variantSecondary
-								if showAdvRules {
-									av = variantCyan
-								}
-								if dohnaButtonStyled(c, m.Text("customToggle"), av, 8, 2.5, 10.5).Clicked() {
-									m.advRepoRulesOpen = !m.advRepoRulesOpen
-								}
+							ui.Column(c).FillWidth().Gap(4).Children(func() {
+								ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
+									ui.Text(c, m.Text("advRulesToggle")).FontSize(11.5).Bold().TextColor(pal.Muted)
+									ui.Spacer(c)
+									av := variantSecondary
+									if showAdvRules {
+										av = variantCyan
+									}
+									if dohnaButtonStyled(c, m.Text("customToggle"), av, 8, 2.5, 10.5).Clicked() {
+										m.advRepoRulesOpen = !m.advRepoRulesOpen
+									}
+								})
+								ui.Text(c, m.Text("advRulesHint")).FontSize(10.5).TextColor(pal.Muted).MaxLines(2)
 							})
 
 							if showAdvRules {
-								ui.Column(c).FillWidth().Gap(6).Children(func() {
+								ui.Column(c).FillWidth().Gap(10).Children(func() {
+									ui.Column(c).FillWidth().Gap(7).Children(func() {
+										ui.Text(c, m.Text("cfgAuthors")).FontSize(11.5).Bold().TextColor(pal.Muted)
+										ui.Row(c).FillWidth().Wrap().Gap(6).Children(func() {
+											for _, role := range allDisplayRoles(m.cfgForm.WatchAuthors) {
+												role := role
+												lbl := roleLabelMap[role]
+												if lbl == "" {
+													lbl = role
+												}
+												active := hasCSVRole(m.cfgForm.WatchAuthors, role)
+												variant := variantSecondary
+												if active {
+													variant = variantCyan
+												}
+												if dohnaButtonSmall(c, lbl, variant).Clicked() {
+													m.cfgForm.WatchAuthors = toggleCSVRole(m.cfgForm.WatchAuthors, role)
+													m.autoSaveForm()
+												}
+											}
+										})
+									})
+									ui.Box(c).FillWidth().Height(1).Background(pal.Border)
 									ui.Text(c, m.Text("cfgPeopleSec")).FontSize(11.5).Bold().TextColor(pal.Muted)
 									rmP := -1
 									for i, p := range m.cfgForm.People {
@@ -1424,13 +1441,14 @@ func (m *Model) settingsPage(c *ui.Context) {
 	}
 	dirty := m.cfgDirty
 
+	showActionBar := ready && m.hasConfigSaveActions(dirty, savedMsg)
+	pageTopPad := float32(16)
+	if !showActionBar {
+		pageTopPad = 4
+	}
 	ui.Scroll(c).Fill().Grow(1).Background(pal.Canvas).Children(func() {
-		ui.Column(c).Key("page:settings").Padding(20, 24, 28, 24).Gap(20).Transition(dohnaPanelTransition).Children(func() {
-			dohnaPageBar(c, nil, func() {
-				if ready {
-					m.renderConfigSaveActions(c, dirty, savedMsg)
-				}
-			})
+		ui.Column(c).Key("page:settings").Padding(pageTopPad, 24, 28, 24).Gap(16).Transition(dohnaPanelTransition).Children(func() {
+			m.configActionBarSlot(c, ready, dirty, savedMsg)
 
 			if !ready || freshness.err != nil {
 				m.renderConfigLoadState(c, freshness, path, ready)
@@ -1438,7 +1456,7 @@ func (m *Model) settingsPage(c *ui.Context) {
 			if !ready {
 				return
 			}
-			ui.Row(c).FillWidth().Gap(28).AlignItems(ui.Start).Wrap().Children(func() {
+			ui.Row(c).Key("settings:body").FillWidth().Gap(28).AlignItems(ui.Start).Wrap().Children(func() {
 				m.configLeftRail(c)
 
 				ui.Column(c).Grow(1).MinWidth(380).Gap(16).IgnoreInput(!canSave).AccessDisabled(!canSave).Children(func() {
@@ -1510,16 +1528,27 @@ func (m *Model) configLeftRail(c *ui.Context) {
 }
 
 var providerTemplates = [...]store.ProviderConfig{
+	{Name: "magpie", Protocol: "", BaseURL: "http://127.0.0.1:3425/v1"},
 	{Name: "openai", Protocol: llm.ProtocolOpenAIResponses, BaseURL: "https://api.openai.com/v1", APIKeyEnv: "OPENAI_API_KEY"},
 	{Name: "anthropic", Protocol: llm.ProtocolAnthropic, BaseURL: "https://api.anthropic.com", APIKeyEnv: "ANTHROPIC_API_KEY"},
 	{Name: "deepseek", Protocol: llm.ProtocolOpenAIChat, BaseURL: "https://api.deepseek.com/v1", APIKeyEnv: "DEEPSEEK_API_KEY"},
+	{Name: "gemini", Protocol: llm.ProtocolOpenAIChat, BaseURL: "https://generativelanguage.googleapis.com/v1beta/openai", APIKeyEnv: "GEMINI_API_KEY"},
 }
+
+var providerTemplateLabels = [...]string{"Magpie", "OpenAI", "Anthropic", "DeepSeek", "Gemini"}
 
 func (m *Model) configSubModel(c *ui.Context) {
 	pal := dohnaPal(c)
 	m.ensureProviderStatuses()
 	addDone, savedKeys := m.consumeProviderUIUpdates()
 	if addDone {
+		m.mu.Lock()
+		lastAdded := m.providerAddLastName
+		m.providerAddLastName = ""
+		m.mu.Unlock()
+		if lastAdded != "" {
+			m.selectedProvider = lastAdded
+		}
 		m.providerAddKey = ""
 		m.customProvOpen = false
 		m.cfgForm.NewProvName, m.cfgForm.NewProvProto, m.cfgForm.NewProvURL, m.cfgForm.NewProvKeyEnv = "", "", "", ""
@@ -1529,260 +1558,560 @@ func (m *Model) configSubModel(c *ui.Context) {
 		delete(m.providerKeyEditing, name)
 	}
 	statuses, statusErr := m.providerStateSnapshot()
+	providers := m.providerNames()
+	// Keep magpie first when present so it acts as the default gateway.
+	orderedProviders := make([]string, 0, len(providers))
+	for _, name := range providers {
+		if name == store.LocalMagpieProviderName {
+			orderedProviders = append(orderedProviders, name)
+		}
+	}
+	for _, name := range providers {
+		if name != store.LocalMagpieProviderName {
+			orderedProviders = append(orderedProviders, name)
+		}
+	}
 
-	ui.Column(c).FillWidth().Padding(14, 16, 14, 16).Gap(10).Draw(func(p *ui.Painter, r ui.Rect) {
-		drawChamferSurface(p, r, 12, pal.Surface, pal.Border, dohnaYellow, accentTop, 2.5, false, false, ui.Transparent)
-	}).Children(func() {
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(6).Children(func() {
-			ui.Text(c, m.Text("cfgProvSec")).FontSize(12).Bold().TextColor(pal.Muted)
-			ui.Spacer(c)
-			labels := []string{"OpenAI", "Anthropic", "DeepSeek"}
-			for i, tpl := range providerTemplates {
-				tpl := tpl
-				if dohnaButtonStyled(c, "+ "+labels[i], variantSecondary, 8, 2.5, 10.5).Clicked() {
-					m.customProvOpen = true
-					m.cfgForm.NewProvName, m.cfgForm.NewProvProto, m.cfgForm.NewProvURL, m.cfgForm.NewProvKeyEnv = tpl.Name, tpl.Protocol, tpl.BaseURL, tpl.APIKeyEnv
-				}
-			}
-			customVariant := variantSecondary
+	selection := strings.TrimSpace(m.cfgForm.Model)
+	selectionValid := selection != "" && validModelSelectionLocal(m.cfgForm.Providers, statuses, m.cfgBase.AllowLocalMagpie, selection)
+	defaultProvider, defaultModelID := splitSelectionDefault(m.cfgForm.Providers, statuses, m.cfgBase.AllowLocalMagpie, selection)
+	activeDefaultProvider := ""
+	if selectionValid {
+		activeDefaultProvider = defaultProvider
+	}
+	selectedName := m.resolveSelectedProvider(orderedProviders, defaultProvider)
+
+	ui.Row(c).FillWidth().Gap(14).AlignItems(ui.Start).Children(func() {
+		// Left master column: provider list + mainstream official quick-add templates.
+		m.configModelProviderSidebar(c, pal, orderedProviders, selectedName, activeDefaultProvider, statusErr)
+
+		// Right detail column: add form or selected provider's linear 3-step config card.
+		ui.Column(c).Grow(1).MinWidth(320).Gap(12).Children(func() {
 			if m.customProvOpen {
-				customVariant = variantCyan
+				m.configModelAddForm(c, pal)
+			} else if selectedName == "" {
+				m.configModelEmptyCard(c, pal)
+			} else {
+				m.configModelProviderDetail(c, pal, selectedName, statuses, activeDefaultProvider, defaultModelID, selection)
 			}
-			if dohnaButtonStyled(c, "+ "+m.Text("customProvider"), customVariant, 8, 2.5, 10.5).Clicked() {
-				m.customProvOpen = !m.customProvOpen
-				if m.customProvOpen {
-					m.cfgForm.NewProvName, m.cfgForm.NewProvProto, m.cfgForm.NewProvURL, m.cfgForm.NewProvKeyEnv = "", "", "", ""
-				}
+			if err := m.ActionError(); err != nil {
+				ui.Text(c, firstLine(err.Error())).FontSize(11).TextColor(dohnaCoral).MaxLines(3)
 			}
 		})
-		if statusErr != nil {
-			ui.Text(c, firstLine(statusErr.Error())).FontSize(11.5).TextColor(dohnaCoral).MaxLines(2)
-		}
-		rm := -1
-		for i, provider := range m.cfgForm.Providers {
-			i, provider := i, provider
-			status, _ := m.providerStatus(provider.Name)
-			ui.Column(c).FillWidth().Padding(9, 10, 9, 10).Gap(5).Background(pal.CanvasDim).Children(func() {
-				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
-					dohnaCodePill(c, provider.Name)
-					ui.Text(c, m.providerProtocolLabel(provider.Protocol)).FontSize(11.5).Bold().TextColor(dohnaCyan)
-					ui.Text(c, provider.BaseURL).FontSize(11.5).TextColor(pal.Muted).MaxLines(1).Ellipsis("...").Grow(1)
-					keyLabel := m.Text("providerSetKey")
-					if status.KeySource == "keyring" {
-						keyLabel = m.Text("providerChangeKey")
-					}
-					if dohnaButtonSmall(c, keyLabel, variantSecondary).Clicked() {
-						m.providerKeyEditing[provider.Name] = !m.providerKeyEditing[provider.Name]
-					}
-					if status.KeySource == "keyring" && dohnaButtonSmall(c, m.Text("providerClearKey"), variantDanger).Clicked() {
-						m.deleteProviderKey(provider.Name)
-					}
-					if dohnaButtonSmall(c, m.Text("cfgDelete"), variantDanger).Clicked() {
-						rm = i
-					}
-				})
-				line, color, extra := m.providerKeyStatusLines(status)
-				if status.KeySource == "none" && status.APIKeyEnv == "" {
-					color = pal.Muted
-				}
-				ui.Text(c, line).FontSize(11).TextColor(color)
-				if extra != "" {
-					ui.Text(c, extra).FontSize(10.5).TextColor(pal.Muted).MaxLines(2)
-				}
-				if m.providerKeyEditing[provider.Name] {
-					keyValue := m.providerKeyInputs[provider.Name]
-					ui.Row(c).FillWidth().Gap(6).AlignItems(ui.End).Children(func() {
-						field := dohnaField(c, m.Text("providerAPIKey"), &keyValue, "sk-...").Password()
-						if field.Changed() {
-							m.providerKeyInputs[provider.Name] = keyValue
-						}
-						if dohnaButtonSmall(c, m.Text("save"), variantPrimary).Clicked() {
-							m.saveProviderKey(provider.Name, keyValue)
-						}
-					})
-				}
-			})
-		}
-		if rm >= 0 {
-			m.removeProvider(rm)
-		}
-		if m.customProvOpen {
-			ui.Column(c).FillWidth().Gap(8).Padding(8).Background(pal.CanvasDim).Children(func() {
-				ui.Row(c).FillWidth().Gap(8).Wrap().Children(func() {
-					if dohnaField(c, m.Text("providerName"), &m.cfgForm.NewProvName, "openai").Changed() {
-						m.cfgEditRev++
-					}
-					if dohnaField(c, "Base URL", &m.cfgForm.NewProvURL, "https://api.openai.com/v1").Changed() {
-						m.cfgEditRev++
-					}
-				})
-				protocols := []string{"", llm.ProtocolOpenAIResponses, llm.ProtocolOpenAIChat, llm.ProtocolAnthropic}
-				protoIdx := indexOfStr(protocols, m.cfgForm.NewProvProto)
-				prevProto := protoIdx
-				ui.Column(c).FillWidth().Gap(4).Children(func() {
-					ui.Text(c, m.Text("providerProtocol")).FontSize(11.5).Bold().TextColor(pal.Muted)
-					dohnaSegmented(c, &protoIdx, []string{m.Text("protocolAuto"), "openai-responses", "openai-chat", "anthropic"}, "provider-protocol")
-				})
-				if protoIdx != prevProto {
-					m.cfgForm.NewProvProto = protocols[protoIdx]
-					m.cfgEditRev++
-				}
-				addKey := m.providerAddKey
-				keyField := dohnaField(c, m.Text("providerAPIKeyOptional"), &addKey, "sk-...").Password()
-				if keyField.Changed() {
-					m.providerAddKey = addKey
-				}
-				ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-					ui.Text(c, m.Text("advancedToggle")).FontSize(11.5).Bold().TextColor(pal.Muted)
-					ui.Spacer(c)
-					if dohnaButtonStyled(c, m.Text("customToggle"), variantSecondary, 8, 2.5, 10.5).Clicked() {
-						m.providerAddAdvanced = !m.providerAddAdvanced
-					}
-				})
-				if m.providerAddAdvanced && dohnaField(c, m.Text("providerKeyEnvName"), &m.cfgForm.NewProvKeyEnv, "OPENAI_API_KEY").Changed() {
-					m.cfgEditRev++
-				}
-				ui.Row(c).FillWidth().Children(func() {
-					ui.Spacer(c)
-					if dohnaButtonSmall(c, "+ "+m.Text("cfgAddProv"), variantPrimary).Clicked() {
-						m.addProviderWithOptionalKey()
-					}
-				})
-			})
-		}
 	})
+}
 
-	ui.Column(c).FillWidth().Padding(14, 16, 14, 16).Gap(10).Draw(func(p *ui.Painter, r ui.Rect) {
+func (m *Model) configModelProviderSidebar(c *ui.Context, pal dohnaPalette, orderedProviders []string, selectedName, defaultProvider string, statusErr error) {
+	ui.Column(c).Width(220).Padding(12, 12, 12, 12).Gap(10).Draw(func(p *ui.Painter, r ui.Rect) {
+		drawChamferSurface(p, r, 12, pal.Surface, pal.Border, dohnaYellow, accentTop, 2.5, false, false, ui.Transparent)
+	}).Children(func() {
+		ui.Text(c, m.Text("cfgProvSec")).FontSize(12).Bold().TextColor(pal.Muted)
+		if statusErr != nil {
+			ui.Text(c, m.friendlyStatusError(statusErr)).FontSize(10.5).TextColor(dohnaCoral).MaxLines(3)
+		}
+		if len(orderedProviders) == 0 {
+			ui.Text(c, m.Text("modelNoProviders")).FontSize(11).TextColor(pal.Muted).MaxLines(2)
+		}
+		for _, name := range orderedProviders {
+			name := name
+			isSelected := !m.customProvOpen && name == selectedName
+			isDefault := name == defaultProvider
+			status, _ := m.providerStatus(name)
+			provCfg, _ := m.providerConfigFor(name)
+			dotColor := pal.Muted
+			switch status.KeySource {
+			case "keyring", "magpie":
+				dotColor = dohnaLime
+			case "env":
+				dotColor = dohnaCyan
+			case "none":
+				if status.APIKeyEnv != "" && !status.EnvSet {
+					dotColor = dohnaCoral
+				}
+			}
+			accent := pal.Border
+			accentW := float32(1)
+			bg := pal.CanvasDim
+			if isSelected {
+				accent = dohnaCyan
+				accentW = 3.5
+				bg = pal.SurfaceHover
+			}
+			if ui.Column(c).FillWidth().Padding(8, 10, 8, 10).Gap(3).Draw(func(p *ui.Painter, r ui.Rect) {
+				drawChamferSurface(p, r, 8, bg, pal.Border, accent, accentLeft, accentW, false, false, ui.Transparent)
+			}).Children(func() {
+				ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+					ui.Text(c, "●").FontSize(9).TextColor(dotColor)
+					ui.Text(c, name).FontSize(12).Bold().TextColor(pal.Text).Grow(1).MaxLines(1).Ellipsis("...")
+					if isDefault {
+						ui.Row(c).Padding(1, 5, 1, 5).Draw(func(p *ui.Painter, r ui.Rect) {
+							drawChamferSurface(p, r, 4, dohnaMagenta, dohnaMagenta, ui.Transparent, accentLeft, 0, false, false, ui.Transparent)
+						}).Children(func() {
+							ui.Text(c, m.Text("providerDefaultTag")).FontSize(9.5).Bold().TextColor(ui.RGB(255, 255, 255))
+						})
+					}
+				})
+				sub := m.providerProtocolLabel(provCfg.Protocol)
+				if status.KeySource == "magpie" {
+					sub = m.Text("providerKeyMagpie")
+				}
+				ui.Text(c, sub).FontSize(10).TextColor(pal.Muted).MaxLines(1).Ellipsis("...")
+			}).Clicked() {
+				m.selectedProvider = name
+				m.customProvOpen = false
+				m.ensureProviderModels(name, false)
+			}
+		}
+
+		ui.Column(c).FillWidth().Gap(6).Padding(6, 0, 0, 0).Children(func() {
+			ui.Text(c, m.Text("providerAddMainstream")).FontSize(11).Bold().TextColor(pal.Muted)
+			activeTemplate := ""
+			if m.customProvOpen {
+				for _, tpl := range providerTemplates {
+					if m.cfgForm.NewProvName == tpl.Name && m.cfgForm.NewProvURL == tpl.BaseURL {
+						activeTemplate = tpl.Name
+						break
+					}
+				}
+				if activeTemplate == "" {
+					activeTemplate = "custom"
+				}
+			}
+			ui.Row(c).FillWidth().Wrap().Gap(6).Children(func() {
+				for i, tpl := range providerTemplates {
+					tpl := tpl
+					if tpl.Name == store.LocalMagpieProviderName && containsString(orderedProviders, store.LocalMagpieProviderName) {
+						continue
+					}
+					tplVariant := variantSecondary
+					if activeTemplate == tpl.Name {
+						tplVariant = variantCyan
+					}
+					if dohnaButtonStyled(c, "+ "+providerTemplateLabels[i], tplVariant, 7, 2.5, 10.5).Clicked() {
+						if m.customProvOpen && activeTemplate == tpl.Name {
+							m.customProvOpen = false
+						} else {
+							m.customProvOpen = true
+							m.cfgForm.NewProvName, m.cfgForm.NewProvProto, m.cfgForm.NewProvURL, m.cfgForm.NewProvKeyEnv = tpl.Name, tpl.Protocol, tpl.BaseURL, tpl.APIKeyEnv
+						}
+					}
+				}
+				customVariant := variantSecondary
+				if activeTemplate == "custom" {
+					customVariant = variantCyan
+				}
+				if dohnaButtonStyled(c, "+ "+m.Text("customProvider"), customVariant, 7, 2.5, 10.5).Clicked() {
+					if m.customProvOpen && activeTemplate == "custom" {
+						m.customProvOpen = false
+					} else {
+						m.customProvOpen = true
+						m.cfgForm.NewProvName, m.cfgForm.NewProvProto, m.cfgForm.NewProvURL, m.cfgForm.NewProvKeyEnv = "", "", "", ""
+					}
+				}
+			})
+		})
+	})
+}
+
+func (m *Model) configModelEmptyCard(c *ui.Context, pal dohnaPalette) {
+	ui.Column(c).FillWidth().Padding(18, 20, 18, 20).Gap(10).Draw(func(p *ui.Painter, r ui.Rect) {
 		drawChamferSurface(p, r, 12, pal.Surface, pal.Border, dohnaMagenta, accentLeft, 4, false, false, ui.Transparent)
 	}).Children(func() {
-		ui.Text(c, m.Text("defaultModelSec")).FontSize(12).Bold().TextColor(pal.Muted)
-		selection := strings.TrimSpace(m.cfgForm.Model)
-		providerName, modelID := splitSelectionDefault(m.cfgForm.Providers, statuses, m.cfgBase.AllowLocalMagpie, selection)
-		providerCfg, _ := m.providerConfigFor(providerName)
+		ui.Text(c, m.Text("defaultModelSec")).FontSize(13).Bold().TextColor(pal.Text)
+		ui.Text(c, m.Text("providerEmptyGuide")).FontSize(11.5).TextColor(pal.Muted).MaxLines(3)
+	})
+}
+
+func (m *Model) configModelAddForm(c *ui.Context, pal dohnaPalette) {
+	ui.Column(c).FillWidth().Padding(14, 16, 14, 16).Gap(10).Draw(func(p *ui.Painter, r ui.Rect) {
+		drawChamferSurface(p, r, 12, pal.Surface, pal.Border, dohnaCyan, accentTop, 2.5, false, false, ui.Transparent)
+	}).Children(func() {
+		ui.Text(c, m.Text("cfgAddProv")).FontSize(12.5).Bold().TextColor(pal.Text)
+		ui.Row(c).FillWidth().Gap(8).Wrap().Children(func() {
+			if dohnaField(c, m.Text("providerName"), &m.cfgForm.NewProvName, "openai").Changed() {
+				m.cfgEditRev++
+			}
+			if dohnaField(c, "Base URL", &m.cfgForm.NewProvURL, "https://api.openai.com/v1").Changed() {
+				m.cfgEditRev++
+			}
+		})
+		addKey := m.providerAddKey
+		keyField := dohnaField(c, m.Text("providerAPIKeyOptional"), &addKey, "sk-...").Password()
+		if keyField.Changed() {
+			m.providerAddKey = addKey
+		}
+		protocols := []string{"", llm.ProtocolOpenAIResponses, llm.ProtocolOpenAIChat, llm.ProtocolAnthropic}
+		protoIdx := indexOfStr(protocols, m.cfgForm.NewProvProto)
+		prevProto := protoIdx
+		ui.Column(c).FillWidth().Gap(4).Children(func() {
+			ui.Text(c, m.Text("providerProtocol")).FontSize(11.5).Bold().TextColor(pal.Muted)
+			dohnaSegmented(c, &protoIdx, []string{m.Text("protocolAuto"), "openai-responses", "openai-chat", "anthropic"}, "provider-protocol-add")
+		})
+		if protoIdx != prevProto {
+			m.cfgForm.NewProvProto = protocols[protoIdx]
+			m.cfgEditRev++
+		}
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
+			ui.Text(c, m.Text("advancedToggle")).FontSize(11).Bold().TextColor(pal.Muted)
+			ui.Spacer(c)
+			if dohnaButtonStyled(c, m.Text("customToggle"), variantSecondary, 8, 2.5, 10.5).Clicked() {
+				m.providerAddAdvanced = !m.providerAddAdvanced
+			}
+		})
+		if m.providerAddAdvanced && dohnaField(c, m.Text("providerKeyEnvName"), &m.cfgForm.NewProvKeyEnv, "OPENAI_API_KEY").Changed() {
+			m.cfgEditRev++
+		}
+		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Spacer(c)
+			if dohnaButtonSmall(c, m.Text("cancel"), variantSecondary).Clicked() {
+				m.customProvOpen = false
+				m.providerAddKey = ""
+				m.cfgForm.NewProvName, m.cfgForm.NewProvProto, m.cfgForm.NewProvURL, m.cfgForm.NewProvKeyEnv = "", "", "", ""
+			}
+			if dohnaButtonSmall(c, "+ "+m.Text("cfgAddProv"), variantPrimary).Clicked() {
+				m.addProviderWithOptionalKey()
+			}
+		})
+	})
+}
+
+func (m *Model) configModelProviderDetail(c *ui.Context, pal dohnaPalette, selectedName string, statuses []api.ProviderStatus, defaultProvider, defaultModelID, selection string) {
+	status, _ := m.providerStatus(selectedName)
+	provIdx := m.providerIndexByName(selectedName)
+	provCfg, _ := m.providerConfigFor(selectedName)
+	isDefaultProvider := selectedName == defaultProvider
+
+	ui.Column(c).FillWidth().Padding(14, 16, 14, 16).Gap(12).Draw(func(p *ui.Painter, r ui.Rect) {
+		drawChamferSurface(p, r, 12, pal.Surface, pal.Border, dohnaMagenta, accentLeft, 4, false, false, ui.Transparent)
+	}).Children(func() {
+		// Provider Header
+		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
+			dohnaCodePill(c, selectedName)
+			keyLine, keyColor, keyExtra := m.providerKeyStatusLines(status)
+			if status.KeySource == "none" && status.APIKeyEnv == "" {
+				keyColor = pal.Muted
+			}
+			ui.Text(c, keyLine).FontSize(11).Bold().TextColor(keyColor)
+			ui.Spacer(c)
+			if provIdx >= 0 && dohnaButtonSmall(c, m.Text("cfgDelete"), variantDanger).Clicked() {
+				m.removeProvider(provIdx)
+				return
+			}
+			_ = keyExtra
+		})
+
+		// Invalid legacy model notice (if current default model points to an unconfigured provider)
 		if selection != "" && !validModelSelectionLocal(m.cfgForm.Providers, statuses, m.cfgBase.AllowLocalMagpie, selection) {
 			badProvider, _, err := llm.ParseModelSelection(selection)
 			if err != nil || badProvider == "" {
 				badProvider = "(invalid)"
 			}
-			ui.Text(c, fmt.Sprintf(m.Text("invalidModelSelection"), selection, badProvider)).FontSize(11.5).Bold().TextColor(dohnaCoral).MaxLines(3)
-			for _, provider := range m.cfgForm.Providers {
-				m.ensureProviderModels(provider.Name, false)
-				models, _, _ := m.providerModelsSnapshot(provider.Name)
-				for _, model := range models {
-					if model.ID == selection {
-						fixed := llm.FormatModelSelection(provider.Name, selection)
-						if dohnaButtonSmall(c, fmt.Sprintf(m.Text("fixModelSelection"), fixed), variantPrimary).Clicked() {
-							m.cfgForm.Model = fixed
-							m.autoSaveForm()
+			ui.Column(c).FillWidth().Padding(8, 10, 8, 10).Gap(6).Background(pal.CanvasDim).Children(func() {
+				ui.Text(c, fmt.Sprintf(m.Text("invalidModelSelection"), selection, badProvider)).FontSize(11.5).Bold().TextColor(dohnaCoral).MaxLines(3)
+				var fixCandidates []string
+				for _, provider := range m.cfgForm.Providers {
+					m.ensureProviderModels(provider.Name, false)
+					models, _, _ := m.providerModelsSnapshot(provider.Name)
+					for _, model := range models {
+						if model.ID == selection {
+							fixCandidates = append(fixCandidates, llm.FormatModelSelection(provider.Name, selection))
 						}
 					}
 				}
-			}
+				if len(fixCandidates) > 0 {
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(8).Children(func() {
+						for _, fixed := range fixCandidates {
+							fixed := fixed
+							if dohnaButtonSmall(c, fmt.Sprintf(m.Text("fixModelSelection"), fixed), variantPrimary).Clicked() {
+								m.cfgForm.Model = fixed
+								m.autoSaveForm()
+							}
+						}
+					})
+				}
+			})
 		}
-		m.modelPicker(c, "default", selection, false, func(next string) {
-			m.cfgForm.Model = next
-			m.autoSaveForm()
-		})
-		if modelID != "" {
-			ui.Text(c, providerName+" · "+m.providerProtocolLabel(providerCfg.Protocol)+" · "+modelID).FontSize(11).TextColor(pal.Muted)
-			results, selected, probeErr, running := m.probeSnapshot(providerName, modelID)
-			if len(results) == 0 {
-				_, metrics := m.ConfigAndMetrics()
-				for _, result := range metrics.Doctor {
-					if doctorMatchesModel(result, llm.FormatModelSelection(providerName, modelID)) {
-						results = append(results, result)
+
+		// Step 1: Gateway & API Key
+		ui.Column(c).FillWidth().Padding(10, 12, 10, 12).Gap(8).Background(pal.CanvasDim).Children(func() {
+			ui.Text(c, m.Text("providerStepGateway")).FontSize(11.5).Bold().TextColor(dohnaYellow)
+			if provIdx >= 0 {
+				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.End).Children(func() {
+					urlField := dohnaField(c, "Base URL", &m.cfgForm.Providers[provIdx].BaseURL, "https://api.openai.com/v1")
+					if urlField.Changed() {
+						m.markConfigEdited()
 					}
+					if dohnaButtonSmall(c, m.Text("providerSaveGateway"), variantSecondary).Clicked() {
+						m.clearProviderRuntimeCache(selectedName)
+						m.autoSaveForm()
+						m.ensureProviderModels(selectedName, true)
+					}
+				})
+			} else {
+				baseURL := status.BaseURL
+				if strings.TrimSpace(baseURL) == "" {
+					baseURL = "http://127.0.0.1:3425/v1"
+				}
+				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+					ui.Text(c, "Base URL").FontSize(11).Bold().TextColor(pal.Muted)
+					ui.Text(c, baseURL).FontSize(11.5).TextColor(pal.Text)
+				})
+			}
+
+			if status.KeySource != "magpie" {
+				if status.KeySource == "keyring" && !m.providerKeyEditing[selectedName] {
+					ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+						ui.Text(c, m.Text("providerAPIKey")).FontSize(11.5).Bold().TextColor(pal.Muted)
+						ui.Text(c, "••••••••").FontSize(11.5).TextColor(dohnaLime)
+						ui.Spacer(c)
+						if dohnaButtonSmall(c, m.Text("providerChangeKey"), variantSecondary).Clicked() {
+							m.providerKeyEditing[selectedName] = true
+						}
+						if dohnaButtonSmall(c, m.Text("providerClearKey"), variantDanger).Clicked() {
+							m.deleteProviderKey(selectedName)
+						}
+					})
+				} else {
+					keyValue := m.providerKeyInputs[selectedName]
+					ui.Row(c).FillWidth().Gap(6).AlignItems(ui.End).Children(func() {
+						field := dohnaField(c, m.Text("providerAPIKey"), &keyValue, "sk-...").Password()
+						if field.Changed() {
+							m.providerKeyInputs[selectedName] = keyValue
+						}
+						if dohnaButtonSmall(c, m.Text("save"), variantPrimary).Clicked() {
+							m.saveProviderKey(selectedName, keyValue)
+						}
+						if status.KeySource == "keyring" && dohnaButtonSmall(c, m.Text("cancel"), variantSecondary).Clicked() {
+							delete(m.providerKeyEditing, selectedName)
+							delete(m.providerKeyInputs, selectedName)
+						}
+					})
+				}
+				if status.KeyStoreError != "" {
+					ui.Text(c, status.KeyStoreError).FontSize(10.5).TextColor(dohnaCoral).MaxLines(2)
 				}
 			}
-			probeLine, probeColor := m.Text("probeNone"), pal.Muted
-			effectiveProtocol := providerCfg.Protocol
-			if effectiveProtocol == "" {
-				effectiveProtocol = selected
+		})
+
+		// Step 2: Fetch Models, Choose Model & Protocol
+		m.ensureProviderModels(selectedName, false)
+		models, modelsErr, loading := m.providerModelsSnapshot(selectedName)
+		options := make([]string, 0, len(models))
+		for _, model := range models {
+			options = append(options, model.ID)
+		}
+		target := "provider-detail:" + selectedName
+		currentForProvider := ""
+		if isDefaultProvider {
+			currentForProvider = defaultModelID
+		}
+		if prev, ok := m.modelPickerText[target+":current"]; !ok || prev != currentForProvider {
+			m.modelPickerText[target+":current"] = currentForProvider
+			m.modelPickerText[target] = currentForProvider
+		}
+		choice := m.modelPickerText[target]
+		applyDefault := func(next string) {
+			m.cfgForm.Model = next
+			m.autoSaveForm()
+		}
+
+		ui.Column(c).FillWidth().Padding(10, 12, 10, 12).Gap(8).Background(pal.CanvasDim).Children(func() {
+			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, m.Text("providerStepModel")).FontSize(11.5).Bold().TextColor(dohnaCyan)
+				ui.Spacer(c)
+				if dohnaButtonSmall(c, m.Text("providerFetchModels"), variantSecondary).Clicked() {
+					m.ensureProviderModels(selectedName, true)
+				}
+			})
+
+			if len(options) > 0 {
+				box := ui.Combobox(c, &choice, options).FillWidth().Label(m.Text("modelID"))
+				m.modelPickerText[target] = choice
+				if box.Changed() && strings.TrimSpace(choice) != "" {
+					m.chooseModel(target, selectedName, choice, applyDefault)
+				}
+			} else if loading {
+				ui.Text(c, m.Text("modelLoading")).FontSize(11.5).TextColor(pal.Muted)
+			} else {
+				if modelsErr != nil {
+					ui.Text(c, m.friendlyModelsError(modelsErr)).FontSize(11).TextColor(dohnaCoral).MaxLines(2)
+				}
+				manualKey := target + ":manual"
+				manual := m.modelPickerText[manualKey]
+				if manual == "" && currentForProvider != "" {
+					manual = currentForProvider
+				}
+				ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+					field := dohnaField(c, "", &manual, "model-id")
+					if field.Changed() {
+						m.modelPickerText[manualKey] = manual
+					}
+					if dohnaButtonSmall(c, m.Text("providerSetDefaultModel"), variantPrimary).Clicked() && strings.TrimSpace(manual) != "" {
+						m.chooseModel(target, selectedName, manual, applyDefault)
+					}
+				})
 			}
-			effectiveResult := -1
+
+			if isDefaultProvider && defaultModelID != "" {
+				info := fmt.Sprintf(m.Text("providerActiveModel"), selectedName+" / "+defaultModelID)
+				for _, model := range models {
+					if model.ID == defaultModelID && model.ContextWindow > 0 {
+						info += " · " + fmt.Sprintf(m.Text("modelContextWindow"), model.ContextWindow)
+						break
+					}
+				}
+				ui.Text(c, info).FontSize(10.5).Bold().TextColor(dohnaLime)
+			}
+
+			// Protocol selection right alongside model selection
+			if provIdx >= 0 {
+				protocols := []string{"", llm.ProtocolOpenAIResponses, llm.ProtocolOpenAIChat, llm.ProtocolAnthropic}
+				protoIdx := indexOfStr(protocols, m.cfgForm.Providers[provIdx].Protocol)
+				prevProto := protoIdx
+				ui.Column(c).FillWidth().Gap(4).Children(func() {
+					ui.Text(c, m.Text("providerProtocol")).FontSize(11).Bold().TextColor(pal.Muted)
+					dohnaSegmented(c, &protoIdx, []string{m.Text("protocolAuto"), "openai-responses", "openai-chat", "anthropic"}, "provider-protocol-edit-"+selectedName)
+				})
+				if protoIdx != prevProto {
+					m.cfgForm.Providers[provIdx].Protocol = protocols[protoIdx]
+					m.clearProviderRuntimeCache(selectedName)
+					m.autoSaveForm()
+				}
+			} else {
+				ui.Text(c, m.Text("providerMagpieAutoProto")).FontSize(10.5).TextColor(pal.Muted)
+			}
+		})
+
+		// Step 3: Compact Connectivity Probe
+		probeModelID := currentForProvider
+		if probeModelID == "" {
+			probeModelID = strings.TrimSpace(choice)
+		}
+		if probeModelID == "" {
+			probeModelID = strings.TrimSpace(m.modelPickerText[target+":manual"])
+		}
+		if probeModelID != "" {
+			m.configModelProbeSection(c, pal, selectedName, provCfg.Protocol, probeModelID)
+		}
+	})
+}
+
+func (m *Model) configModelProbeSection(c *ui.Context, pal dohnaPalette, providerName, configuredProtocol, modelID string) {
+	results, selected, probeErr, running := m.probeSnapshot(providerName, modelID)
+	if len(results) == 0 {
+		_, metrics := m.ConfigAndMetrics()
+		for _, result := range metrics.Doctor {
+			if doctorMatchesModel(result, llm.FormatModelSelection(providerName, modelID)) {
+				results = append(results, result)
+			}
+		}
+	}
+	probeLine, probeColor := m.Text("probeNone"), pal.Muted
+	effectiveProtocol := configuredProtocol
+	if effectiveProtocol == "" {
+		effectiveProtocol = selected
+	}
+	effectiveResult := -1
+	for i, result := range results {
+		if result.Protocol == effectiveProtocol {
+			effectiveResult = i
+			break
+		}
+	}
+	pass := false
+	if len(results) > 0 {
+		if effectiveResult >= 0 {
+			pass = !doctorProbeFailed(results[effectiveResult])
+		} else if selected == "" && configuredProtocol == "" {
 			for i, result := range results {
-				if result.Protocol == effectiveProtocol {
+				if !doctorProbeFailed(result) {
+					pass = true
 					effectiveResult = i
 					break
 				}
 			}
-			pass := false
-			if len(results) > 0 {
-				if effectiveResult >= 0 {
-					pass = !doctorProbeFailed(results[effectiveResult])
-				} else if selected == "" && providerCfg.Protocol == "" {
-					for _, result := range results {
-						if !doctorProbeFailed(result) {
-							pass = true
-							break
-						}
-					}
+		}
+	}
+	if effectiveResult < 0 && len(results) > 0 {
+		effectiveResult = 0
+	}
+	if running {
+		probeLine = m.Text("probeRunning")
+	} else if probeErr != nil {
+		probeLine, probeColor = fmt.Sprintf(m.Text("probeFailed"), firstLine(probeErr.Error())), dohnaCoral
+	} else if len(results) > 0 {
+		if pass {
+			probeLine, probeColor = m.Text("probePassed"), dohnaLime
+		} else {
+			failed := results[effectiveResult]
+			msg := strings.TrimSpace(firstLine(failed.Error))
+			if msg == "" {
+				var checks []string
+				if !failed.SystemOK {
+					checks = append(checks, "SYS")
+				}
+				if !failed.ToolsOK {
+					checks = append(checks, "TOOLS")
+				}
+				if !failed.CacheOK {
+					checks = append(checks, "CACHE")
+				}
+				msg = strings.Join(checks, ", ")
+			}
+			probeLine, probeColor = fmt.Sprintf(m.Text("probeFailed"), msg), dohnaCoral
+		}
+	}
+	probeBtnVariant := variantSecondary
+	if !pass && !running {
+		probeBtnVariant = variantPrimary
+	}
+	probeKey := providerName + "\x00" + modelID
+
+	ui.Column(c).FillWidth().Padding(10, 12, 10, 12).Gap(7).Background(pal.CanvasDim).Children(func() {
+		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, m.Text("providerStepProbe")).FontSize(11.5).Bold().TextColor(pal.Muted)
+			ui.Text(c, probeLine).FontSize(11.5).Bold().TextColor(probeColor).Grow(1).MaxLines(2)
+			if len(results) > 1 {
+				detailsLabel := fmt.Sprintf(m.Text("probeShowDetails"), len(results)-1)
+				if m.probeDetailsOpen[probeKey] {
+					detailsLabel = m.Text("probeHideDetails")
+				}
+				if dohnaButtonSmall(c, detailsLabel, variantSecondary).Clicked() {
+					m.probeDetailsOpen[probeKey] = !m.probeDetailsOpen[probeKey]
 				}
 			}
-			if running {
-				probeLine = m.Text("probeRunning")
-			} else if probeErr != nil {
-				probeLine, probeColor = fmt.Sprintf(m.Text("probeFailed"), firstLine(probeErr.Error())), dohnaCoral
-			} else if len(results) > 0 && (effectiveProtocol == "" || effectiveResult >= 0) {
-				if pass {
-					probeLine, probeColor = m.Text("probePassed"), dohnaLime
-				} else {
-					failed := results[0]
-					if effectiveResult >= 0 {
-						failed = results[effectiveResult]
-					}
-					msg := strings.TrimSpace(firstLine(failed.Error))
-					if msg == "" {
-						var checks []string
-						if !failed.SystemOK {
-							checks = append(checks, "SYS")
-						}
-						if !failed.ToolsOK {
-							checks = append(checks, "TOOLS")
-						}
-						if !failed.CacheOK {
-							checks = append(checks, "CACHE")
-						}
-						msg = strings.Join(checks, ", ")
-					}
-					probeLine, probeColor = fmt.Sprintf(m.Text("probeFailed"), msg), dohnaCoral
-				}
+			if dohnaButtonSmall(c, m.Text("probe"), probeBtnVariant).Clicked() {
+				m.probeModel(providerName, modelID)
 			}
-			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, probeLine).FontSize(11.5).Bold().TextColor(probeColor).Grow(1).MaxLines(2)
-				if dohnaButtonSmall(c, m.Text("probe"), variantSecondary).Clicked() {
-					m.probeModel(providerName, modelID)
+		})
+		if len(results) > 0 && effectiveResult >= 0 {
+			res := results[effectiveResult]
+			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
+				dohnaCodePill(c, res.Protocol)
+				doctorPill(c, "SYS", res.SystemOK)
+				doctorPill(c, "TOOLS", res.ToolsOK)
+				doctorPill(c, "CACHE", res.CacheOK)
+				if res.Error != "" && !pass {
+					ui.Text(c, firstLine(res.Error)).FontSize(10.5).TextColor(dohnaCoral).MaxLines(1).Ellipsis("...")
 				}
 			})
-			if len(results) > 0 {
-				order := make([]int, 0, len(results))
-				if effectiveResult >= 0 {
-					order = append(order, effectiveResult)
-				}
-				for i := range results {
-					if i != effectiveResult {
-						order = append(order, i)
+			if m.probeDetailsOpen[probeKey] {
+				for i, res := range results {
+					if i == effectiveResult {
+						continue
 					}
-				}
-				for _, idx := range order {
-					result := results[idx]
 					ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
-						dohnaCodePill(c, result.Protocol)
-						doctorPill(c, "SYS", result.SystemOK)
-						doctorPill(c, "TOOLS", result.ToolsOK)
-						doctorPill(c, "CACHE", result.CacheOK)
-						if result.Error != "" {
-							ui.Text(c, firstLine(result.Error)).FontSize(10.5).TextColor(dohnaCoral).MaxLines(1).Ellipsis("...")
+						dohnaCodePill(c, res.Protocol)
+						doctorPill(c, "SYS", res.SystemOK)
+						doctorPill(c, "TOOLS", res.ToolsOK)
+						doctorPill(c, "CACHE", res.CacheOK)
+						if res.Error != "" {
+							ui.Text(c, firstLine(res.Error)).FontSize(10.5).TextColor(dohnaCoral).MaxLines(1).Ellipsis("...")
 						}
 					})
 				}
+				ui.Text(c, m.Text("probeLegend")).FontSize(10.5).TextColor(pal.Muted)
 			}
-			if selected != "" {
-				ui.Text(c, fmt.Sprintf(m.Text("probeSelected"), selected)).FontSize(10.5).TextColor(pal.Muted)
-			}
-		}
-		if err := m.ActionError(); err != nil {
-			ui.Text(c, firstLine(err.Error())).FontSize(11).TextColor(dohnaCoral).MaxLines(3)
 		}
 	})
 }
