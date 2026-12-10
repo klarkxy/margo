@@ -72,14 +72,15 @@ func TestAddProviderWithKeySavesBeforeStoringKeyAndNeverRendersKey(t *testing.T)
 	secret := "sk-phase-b-secret"
 	m.providerAddKey = secret
 	m.addProviderWithOptionalKey()
-	waitPhaseB(t, func() bool { return len(f.actionOrder) >= 2 })
-	if f.actionOrder[0] != "save" || f.actionOrder[1] != "setkey:openai" {
-		t.Fatalf("provider key action order %#v", f.actionOrder)
+	waitPhaseB(t, func() bool { return len(f.actionOrderSnapshot()) >= 2 })
+	order := f.actionOrderSnapshot()
+	if order[0] != "save" || order[1] != "setkey:openai" {
+		t.Fatalf("provider key action order %#v", order)
 	}
-	if f.providerKeys["openai"] != secret {
+	if f.providerKeySnapshot("openai") != secret {
 		t.Fatal("provider key was not sent to the service")
 	}
-	if strings.Contains(fmt.Sprintf("%+v", f.cfg), secret) {
+	if strings.Contains(fmt.Sprintf("%+v", f.cfgSnapshot()), secret) {
 		t.Fatal("key was persisted into config")
 	}
 	view := ui.NewTester(m.View, 1180, 1000)
@@ -109,7 +110,7 @@ func TestInvalidLegacySelectionNoticeAndOneClickFix(t *testing.T) {
 	f.providerModels = map[string][]llm.ProviderModel{"magpie": {{ID: "klarkxy/deepseek-v4.1-flash"}}}
 	m.SetConfigSubPage(ConfigSubModel)
 	_ = ui.Render(m.View, 1180, 1100, 1)
-	waitPhaseB(t, func() bool { return len(m.providerModelCache["magpie"]) == 1 })
+	waitPhaseB(t, func() bool { models, _, _ := m.providerModelsSnapshot("magpie"); return len(models) == 1 })
 	view := ui.NewTester(m.View, 1180, 1100)
 	if !view.HasText(fmt.Sprintf(m.Text("invalidModelSelection"), cfg.Model, "klarkxy")) {
 		t.Fatalf("invalid selection notice missing: %q", view.Texts())
@@ -131,9 +132,9 @@ func TestProbeProviderRendersResults(t *testing.T) {
 	f.probeResults = []store.DoctorResult{{Provider: "magpie", Model: "model-a", Protocol: llm.ProtocolAnthropic, Error: "anthropic unsupported"}, {Provider: "magpie", Model: "model-a", Protocol: llm.ProtocolOpenAIResponses, SystemOK: true, ToolsOK: true, CacheOK: true}}
 	f.probeSelected = llm.ProtocolOpenAIResponses
 	m.probeModel("magpie", "model-a")
-	waitPhaseB(t, func() bool { return len(f.probeCalls) == 1 })
-	if f.probeCalls[0] != "magpie/model-a" {
-		t.Fatalf("probe calls %#v", f.probeCalls)
+	waitPhaseB(t, func() bool { return len(f.probeCallsSnapshot()) == 1 })
+	if got := f.probeCallsSnapshot(); len(got) != 1 || got[0] != "magpie/model-a" {
+		t.Fatalf("probe calls %#v", f.probeCallsSnapshot())
 	}
 	m.SetConfigSubPage(ConfigSubModel)
 	view := ui.NewTester(m.View, 1180, 1100)
