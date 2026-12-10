@@ -402,6 +402,20 @@ func main() {
 				updateTray(trayIcon, model)
 			}
 		}
+		notifyEvents := func(events []trayapp.Event) {
+			if pollCtx.Err() != nil || len(events) == 0 {
+				return
+			}
+			language := model.Language()
+			for _, event := range events {
+				title, body, id := trayapp.NotificationText(language, event)
+				targetsMu.Lock()
+				targets[id] = event
+				targetsMu.Unlock()
+				_ = mygo.NewNotification(mygo.NotificationOptions{ID: id, Title: title, Body: body}).Show()
+			}
+		}
+		model.OnEvents = notifyEvents
 		model.StartService = startService
 		go startService()
 		go func() {
@@ -418,14 +432,7 @@ func main() {
 				if pollCtx.Err() != nil {
 					return
 				}
-				language := model.Language()
-				for _, event := range events {
-					title, body, id := trayapp.NotificationText(language, event)
-					targetsMu.Lock()
-					targets[id] = event
-					targetsMu.Unlock()
-					_ = mygo.NewNotification(mygo.NotificationOptions{ID: id, Title: title, Body: body}).Show()
-				}
+				notifyEvents(events)
 				if trayIcon != nil {
 					updateTray(trayIcon, model)
 					if runtime.GOOS == "linux" {

@@ -89,20 +89,28 @@ func (m *Model) providerStateSnapshot() ([]api.ProviderStatus, error) {
 
 func (m *Model) ensureProviderStatuses() {
 	m.mu.Lock()
-	loaded := m.providerStatusLoaded
+	skip := m.providerStatusLoaded || m.providerStatusLoading
 	m.mu.Unlock()
-	if !loaded {
+	if !skip {
 		m.refreshProviderStatuses()
 	}
 }
 
 func (m *Model) refreshProviderStatuses() {
+	m.mu.Lock()
+	m.providerStatusLoading = true
+	m.providerStatusGen++
+	gen := m.providerStatusGen
+	m.mu.Unlock()
 	m.Run(func(ctx context.Context) error {
 		statuses, err := m.client.Providers(ctx)
 		m.mu.Lock()
-		m.providerStatusLoaded = true
-		m.providerStatuses = statuses
-		m.providerStatusesErr = err
+		if m.providerStatusGen == gen {
+			m.providerStatusLoading = false
+			m.providerStatusLoaded = true
+			m.providerStatuses = statuses
+			m.providerStatusesErr = err
+		}
 		m.mu.Unlock()
 		return err
 	})
@@ -129,16 +137,33 @@ func (m *Model) clearProviderRuntimeCacheLocked(name string) {
 	delete(m.providerModelErrs, name)
 	delete(m.providerModelRequested, name)
 	delete(m.providerModelLoading, name)
+	if m.providerModelGen == nil {
+		m.providerModelGen = map[string]uint64{}
+	}
+	m.providerModelGen[name]++
 	prefix := name + "\x00"
+	if m.modelProbeGen == nil {
+		m.modelProbeGen = map[string]uint64{}
+	}
 	for key := range m.modelProbeResults {
 		if strings.HasPrefix(key, prefix) {
 			delete(m.modelProbeResults, key)
 			delete(m.modelProbeSelected, key)
 			delete(m.modelProbeErrs, key)
 			delete(m.modelProbeRunning, key)
+			m.modelProbeGen[key]++
+		}
+	}
+	for key := range m.modelProbeRunning {
+		if strings.HasPrefix(key, prefix) {
+			delete(m.modelProbeRunning, key)
+			delete(m.modelProbeErrs, key)
+			m.modelProbeGen[key]++
 		}
 	}
 	m.providerStatusLoaded = false
+	m.providerStatusLoading = false
+	m.providerStatusGen++
 }
 
 func (m *Model) clearProviderRuntimeCache(name string) {
@@ -319,6 +344,11 @@ func (m *Model) ensureProviderModels(name string, refresh bool) {
 		m.mu.Unlock()
 		return
 	}
+	if m.providerModelGen == nil {
+		m.providerModelGen = map[string]uint64{}
+	}
+	m.providerModelGen[name]++
+	gen := m.providerModelGen[name]
 	m.providerModelRequested[name] = true
 	m.providerModelLoading[name] = true
 	m.providerModelErrs[name] = nil
@@ -326,9 +356,11 @@ func (m *Model) ensureProviderModels(name string, refresh bool) {
 	m.Run(func(ctx context.Context) error {
 		models, err := m.client.ProviderModels(ctx, name, refresh)
 		m.mu.Lock()
-		delete(m.providerModelLoading, name)
-		m.providerModelCache[name] = models
-		m.providerModelErrs[name] = err
+		if m.providerModelGen[name] == gen {
+			delete(m.providerModelLoading, name)
+			m.providerModelCache[name] = models
+			m.providerModelErrs[name] = err
+		}
 		m.mu.Unlock()
 		return err
 	})
@@ -345,6 +377,11 @@ func (m *Model) probeModel(provider, modelID string) {
 		m.mu.Unlock()
 		return
 	}
+	if m.modelProbeGen == nil {
+		m.modelProbeGen = map[string]uint64{}
+	}
+	m.modelProbeGen[key]++
+	gen := m.modelProbeGen[key]
 	m.modelProbeRunning[key] = true
 	m.modelProbeErrs[key] = nil
 	m.mu.Unlock()
@@ -353,10 +390,12 @@ func (m *Model) probeModel(provider, modelID string) {
 		defer cancel()
 		results, selected, err := m.client.ProbeProvider(ctx, provider, modelID)
 		m.mu.Lock()
-		delete(m.modelProbeRunning, key)
-		m.modelProbeResults[key] = results
-		m.modelProbeSelected[key] = selected
-		m.modelProbeErrs[key] = err
+		if m.modelProbeGen[key] == gen {
+			delete(m.modelProbeRunning, key)
+			m.modelProbeResults[key] = results
+			m.modelProbeSelected[key] = selected
+			m.modelProbeErrs[key] = err
+		}
 		m.mu.Unlock()
 		return err
 	})
