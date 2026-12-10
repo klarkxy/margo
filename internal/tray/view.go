@@ -585,8 +585,10 @@ func (m *Model) invalidModelSelectionNotice() string {
 }
 
 func (m *Model) tickerError(offlineLabel string, lastErr error) string {
-	if notice := m.invalidModelSelectionNotice(); notice != "" {
-		return notice
+	if !(m.ActivePage() == PageConfig && m.ConfigSubPage() == ConfigSubModel) {
+		if notice := m.invalidModelSelectionNotice(); notice != "" {
+			return notice
+		}
 	}
 	if offlineLabel == "serviceStartFailed" {
 		return m.Text("serviceStartHelp")
@@ -1381,6 +1383,30 @@ func (m *Model) detailEmptyHeroWithMsg(c *ui.Context, msg string) {
 		}).
 		Children(func() {
 			ui.Text(c, msg).FontSize(22).Bold().TextColor(pal.Text)
+			switch msg {
+			case m.Text("empty"):
+				ui.Text(c, m.Text("emptyHint")).FontSize(12.5).TextColor(pal.Muted).MaxLines(3)
+				ui.Row(c).FillWidth().Gap(10).Wrap().Padding(4, 0, 0, 0).Children(func() {
+					if dohnaButton(c, m.Text("customLinkToggle"), variantPrimary).Clicked() {
+						m.SetWBMode(wbModeJobs)
+					}
+					if dohnaButton(c, m.Text("navRepos"), variantCyan).Clicked() {
+						m.SetActivePage(PageRepos)
+					}
+					if dohnaButton(c, m.Text("subModel"), variantSecondary).Clicked() {
+						m.SetActivePage(PageConfig)
+						m.SetConfigSubPage(ConfigSubModel)
+					}
+				})
+			case m.Text("noMatches"):
+				ui.Text(c, m.Text("noMatchesHint")).FontSize(12.5).TextColor(pal.Muted).MaxLines(2)
+				ui.Row(c).FillWidth().Gap(10).Wrap().Padding(4, 0, 0, 0).Children(func() {
+					if dohnaButton(c, m.Text("clearFilters"), variantCyan).Clicked() {
+						m.searchQuery = ""
+						m.filterTab = 0
+					}
+				})
+			}
 		})
 }
 
