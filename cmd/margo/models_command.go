@@ -20,22 +20,33 @@ type modelTarget struct {
 	label string
 }
 
-func listToolModels(ctx context.Context, cfg store.Config) ([]llm.MagpieModel, error) {
+func listToolModels(ctx context.Context, cfg store.Config) ([]llm.ProviderModel, error) {
 	providers, err := llm.ProvidersForConfig(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
-	provider := providers[0]
-	models, err := llm.ListMagpieModels(ctx, provider)
-	if err != nil {
-		return nil, err
-	}
-	for i := range models {
-		if provider.Name == "" || strings.Contains(models[i].ID, "/") {
-			models[i].ID = llm.FormatModelSelection(provider.Name, models[i].ID)
+	var all []llm.ProviderModel
+	var firstErr error
+	multi := len(providers) > 1
+	for _, provider := range providers {
+		models, err := llm.ListProviderModels(ctx, provider, false)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
 		}
+		for i := range models {
+			if multi || provider.Name == "" || strings.Contains(models[i].ID, "/") {
+				models[i].ID = llm.FormatModelSelection(provider.Name, models[i].ID)
+			}
+		}
+		all = append(all, models...)
 	}
-	return models, nil
+	if len(all) == 0 && firstErr != nil {
+		return nil, firstErr
+	}
+	return all, nil
 }
 
 func resolveModelTarget(ctx context.Context, cfg *store.Config, value string) (modelTarget, error) {

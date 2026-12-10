@@ -154,10 +154,10 @@ func TestListToolModelsQualifiesNamespacedIDs(t *testing.T) {
 	} {
 		cfg := store.Config{Providers: []store.ProviderConfig{{Name: tc.provider, BaseURL: server.URL}}}
 		models, err := listToolModels(context.Background(), cfg)
-		if err != nil || len(models) != 2 || models[0].ID != tc.selection || models[1].ID != "simple" {
+		if err != nil || len(models) != 2 || models[0].ID != "simple" || models[1].ID != tc.selection {
 			t.Fatalf("listToolModels with provider %q = %#v, %v", tc.provider, models, err)
 		}
-		provider, modelID, err := llm.ResolveModel(models[0].ID, []llm.Provider{{Name: tc.provider}})
+		provider, modelID, err := llm.ResolveModel(models[1].ID, []llm.Provider{{Name: tc.provider}})
 		if err != nil || provider.Name != tc.provider || modelID != "vendor/model" {
 			t.Fatalf("resolving listed selection %q: %q, %q, %v", models[0].ID, provider.Name, modelID, err)
 		}
