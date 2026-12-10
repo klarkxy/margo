@@ -105,3 +105,24 @@ func TestReprobeSkipsDoctorCache(t *testing.T) {
 		}
 	}
 }
+
+func TestReprobeFixedProtocolProbesOnlyConfiguredProtocol(t *testing.T) {
+	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		http.Error(w, "probe upstream unavailable", http.StatusBadGateway)
+	}))
+	defer server.Close()
+	provider := Provider{Name: "fixed-provider", Protocol: ProtocolOpenAIChat, BaseURL: server.URL}
+	results, _, err := Reprobe(t.Context(), provider, "fixed-model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(results) != 1 || results[0].Protocol != ProtocolOpenAIChat {
+		t.Fatalf("results = %#v, want single %s entry", results, ProtocolOpenAIChat)
+	}
+	if got := requests.Load(); got != 4 {
+		t.Fatalf("fixed-protocol Reprobe made %d requests, want 4", got)
+	}
+}

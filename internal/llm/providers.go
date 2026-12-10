@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/klarkxy/margo/internal/secret"
@@ -39,8 +40,10 @@ func ProvidersForConfig(ctx context.Context, cfg store.Config) ([]Provider, erro
 		for _, p := range cfg.Providers {
 			provider := Provider{Name: p.Name, Protocol: p.Protocol, BaseURL: p.BaseURL, APIKeyEnv: p.APIKeyEnv}
 			key, err := secret.Get(p.Name)
-			if err == nil && key != "" {
-				provider.APIKey = key
+			if err == nil {
+				if trimmed := strings.TrimSpace(key); trimmed != "" {
+					provider.APIKey = trimmed
+				}
 			}
 			out = append(out, provider)
 		}

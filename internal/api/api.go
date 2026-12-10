@@ -129,7 +129,7 @@ func (d draftResponse) toDraft() store.Draft {
 func errorStatus(err error) int {
 	var pendingPublish *store.PublishPendingError
 	switch {
-	case errors.Is(err, runner.ErrUsage), errors.Is(err, store.ErrInvalidDraftID), errors.Is(err, store.ErrInvalidConfig):
+	case errors.Is(err, runner.ErrUsage), errors.Is(err, store.ErrInvalidDraftID), errors.Is(err, store.ErrInvalidConfig), errors.Is(err, llm.ErrMissingAPIKey):
 		return 400
 	case errors.Is(err, store.ErrDraftNotFound), errors.Is(err, errNotFound):
 		return 404
@@ -919,7 +919,7 @@ func NewServer(b Backend) *Handler {
 		}
 		probeCtx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
 		defer cancel()
-		results, selected, err := llm.Reprobe(probeCtx, provider, body.Model)
+		results, selected, err := llm.Reprobe(probeCtx, provider, strings.TrimSpace(body.Model))
 		if err != nil {
 			writeError(w, err)
 			return
@@ -956,7 +956,15 @@ func NewServer(b Backend) *Handler {
 			next.Repos[i].Name = strings.TrimSpace(next.Repos[i].Name)
 			next.Repos[i].Path = strings.TrimSpace(next.Repos[i].Path)
 		}
-		previous, _, _ := configFile.Load()
+		previous, _, loadErr := configFile.Load()
+		if loadErr != nil && configFile.Raw != nil {
+			if raw, rerr := configFile.Raw(); rerr == nil {
+				var rawCfg store.Config
+				if json.Unmarshal(raw, &rawCfg) == nil {
+					previous = rawCfg
+				}
+			}
+		}
 		if err := validateChangedModelSelections(previous, next); err != nil {
 			writeError(w, err)
 			return

@@ -229,9 +229,13 @@ func doctor(ctx context.Context, provider Provider, model string, useCache bool)
 	if err != nil {
 		return nil, "", err
 	}
-	results := make([]store.DoctorResult, 0, len(allProtocols))
+	protocols := allProtocols
+	if fixed := strings.TrimSpace(provider.Protocol); fixed != "" {
+		protocols = []string{fixed}
+	}
+	results := make([]store.DoctorResult, 0, len(protocols))
 	changed := false
-	for _, protocol := range allProtocols {
+	for _, protocol := range protocols {
 		if useCache {
 			if cached, ok := store.FindDoctorResult(state, provider.Name, model, protocol, 7*24*time.Hour); ok {
 				results = append(results, cached)
