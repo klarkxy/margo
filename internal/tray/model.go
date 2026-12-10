@@ -485,6 +485,9 @@ type Model struct {
 	modelProbeSelected     map[string]string
 	modelProbeErrs         map[string]error
 	modelProbeRunning      map[string]bool
+	selectedProvider       string
+	providerAddLastName    string
+	probeDetailsOpen       map[string]bool
 }
 
 func NewModel(client Client) *Model {
@@ -509,6 +512,7 @@ func NewModel(client Client) *Model {
 		modelProbeSelected:        map[string]string{},
 		modelProbeErrs:            map[string]error{},
 		modelProbeRunning:         map[string]bool{},
+		probeDetailsOpen:          map[string]bool{},
 		expanded:                  map[string]bool{},
 		activePage:                PageWorkbench,
 		cfgSubPage:                ConfigSubModel,
