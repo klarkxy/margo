@@ -209,7 +209,7 @@ func (c *Client) streamOpenAIResponses(ctx context.Context, req Request) iter.Se
 			}
 			return yield(Event{Kind: EventDone, StopReason: stopReason}, nil)
 		case "response.failed", "error":
-			summary := SanitizeErrorBody(msg.Data)
+			summary := SanitizeErrorBodyWithSecrets(msg.Data, apiKey(c.Provider))
 			if summary == "" {
 				summary = ev.Type
 			}

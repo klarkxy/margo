@@ -188,7 +188,7 @@ func (c *Client) streamAnthropic(ctx context.Context, req Request) iter.Seq2[Eve
 			return yield(Event{}, fmt.Errorf("decode anthropic stream event: %w", err))
 		}
 		if ev.Error != nil {
-			yield(Event{}, fmt.Errorf("anthropic stream error: %s", SanitizeErrorText(ev.Error.Message)))
+			yield(Event{}, fmt.Errorf("anthropic stream error: %s", SanitizeErrorTextWithSecrets(ev.Error.Message, apiKey(c.Provider))))
 			return false
 		}
 		switch ev.Type {

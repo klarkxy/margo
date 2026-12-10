@@ -17,10 +17,27 @@ var (
 	phraseSecretRe = regexp.MustCompile(`(?i)\b(api\s*key(?:\s+provided)?|secret(?:\s+key)?|access\s+token|refresh\s+token|auth\s+token)\s*([:=])\s*("[^"]*"|'[^']*'|[^\s,;}\]"']+)`)
 	tokenPrefixRe  = regexp.MustCompile(`\b(?:sk-ant-[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{12,}|gho_[A-Za-z0-9]{12,}|ghu_[A-Za-z0-9]{12,}|ghs_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|AIza[A-Za-z0-9_-]{16,})\b`)
 	urlUserInfoRe  = regexp.MustCompile(`(https?://)[^/\s@]+@`)
+	querySecretRe  = regexp.MustCompile(`(?i)([?&](?:api[_-]?key|key|token|access[_-]?token|refresh[_-]?token|client[_-]?secret)=)([^&\s,;}\]#]+)`)
 )
 
 func SanitizeErrorBody(raw string) string {
 	return SanitizeErrorBodyWithSecrets(raw)
+}
+
+const minRedactedSecretLen = 4
+
+func redactExplicitSecrets(s string, secrets ...string) string {
+	for _, secret := range secrets {
+		secret = strings.TrimSpace(secret)
+		if len(secret) < minRedactedSecretLen {
+			continue
+		}
+		s = strings.ReplaceAll(s, secret, "[REDACTED]")
+		if escaped := url.QueryEscape(secret); escaped != "" && escaped != secret {
+			s = strings.ReplaceAll(s, escaped, "[REDACTED]")
+		}
+	}
+	return s
 }
 
 func SanitizeErrorBodyWithSecrets(raw string, secrets ...string) string {
@@ -32,17 +49,12 @@ func SanitizeErrorBodyWithSecrets(raw string, secrets ...string) string {
 	if !ok {
 		return ""
 	}
-	for _, secret := range secrets {
-		secret = strings.TrimSpace(secret)
-		if secret == "" {
-			continue
-		}
-		summary = strings.ReplaceAll(summary, secret, "[REDACTED]")
-		if escaped := url.QueryEscape(secret); escaped != "" && escaped != secret {
-			summary = strings.ReplaceAll(summary, escaped, "[REDACTED]")
-		}
-	}
-	return SanitizeErrorText(summary)
+	return SanitizeErrorTextWithSecrets(summary, secrets...)
+}
+
+func SanitizeErrorTextWithSecrets(s string, secrets ...string) string {
+	s = redactExplicitSecrets(s, secrets...)
+	return SanitizeErrorText(s)
 }
 
 func SanitizeErrorText(s string) string {
@@ -51,6 +63,7 @@ func SanitizeErrorText(s string) string {
 		return ""
 	}
 	s = urlUserInfoRe.ReplaceAllString(s, `${1}[REDACTED]@`)
+	s = querySecretRe.ReplaceAllString(s, `${1}[REDACTED]`)
 	s = authSchemeRe.ReplaceAllString(s, `$1 [REDACTED]`)
 	s = tokenSchemeRe.ReplaceAllString(s, `$1 [REDACTED]`)
 	s = headerSecretRe.ReplaceAllString(s, `$1$2[REDACTED]`)

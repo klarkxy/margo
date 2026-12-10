@@ -128,6 +128,14 @@ func relativeByIdentity(root, target string) (string, bool) {
 }
 
 func resolvePathStrict(path string) (string, error) {
+	return resolvePathStrictDepth(path, 0)
+}
+
+func resolvePathStrictDepth(path string, depth int) (string, error) {
+	const maxSymlinkDepth = 40
+	if depth > maxSymlinkDepth {
+		return "", errors.New("too many levels of symbolic links")
+	}
 	path = filepath.Clean(path)
 	rest := ""
 	for {
@@ -140,6 +148,19 @@ func resolvePathStrict(path string) (string, error) {
 		}
 		if !errors.Is(err, os.ErrNotExist) {
 			return "", err
+		}
+		if info, lerr := os.Lstat(path); lerr == nil && (info.Mode()&os.ModeSymlink != 0 || info.Mode()&os.ModeIrregular != 0) {
+			linkTarget, rerr := os.Readlink(path)
+			if rerr != nil {
+				return "", rerr
+			}
+			if !filepath.IsAbs(linkTarget) {
+				linkTarget = filepath.Join(filepath.Dir(path), linkTarget)
+			}
+			if rest != "" {
+				linkTarget = filepath.Join(linkTarget, rest)
+			}
+			return resolvePathStrictDepth(linkTarget, depth+1)
 		}
 		parent := filepath.Dir(path)
 		if parent == path {
@@ -218,7 +239,7 @@ func (env Env) secureJoin(root, input string) (string, error) {
 	}
 	target, err := resolvePathStrict(filepath.Join(root, filepath.FromSlash(rel)))
 	if err != nil {
-		return "", policyErrorf("failed to resolve path: %v", err)
+		return "", policyErrorf("failed to resolve path: %s", env.sanitize(err.Error()))
 	}
 	return env.allowedTarget(root, target)
 }

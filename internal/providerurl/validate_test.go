@@ -22,3 +22,15 @@ func TestValidateRejectsQueryAndFragment(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateRejectsEmptyQueryAndFragment(t *testing.T) {
+	for _, raw := range []string{
+		"https://api.openai.com/v1?",
+		"https://api.openai.com/v1#",
+		"http://127.0.0.1:3425/v1?#",
+	} {
+		if _, err := Validate(raw); err == nil {
+			t.Fatalf("expected Validate(%q) to fail", raw)
+		}
+	}
+}
