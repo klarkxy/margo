@@ -127,15 +127,122 @@ func relativeByIdentity(root, target string) (string, bool) {
 	}
 }
 
-func resolvePathStrict(path string) (string, error) {
-	return resolvePathStrictDepth(path, 0)
+func isPathSep(c, sep byte) bool {
+	return c == '/' || c == sep
 }
 
-func resolvePathStrictDepth(path string, depth int) (string, error) {
-	const maxSymlinkDepth = 40
-	if depth > maxSymlinkDepth {
-		return "", errors.New("too many levels of symbolic links")
+func splitRawSegments(s string, sep byte) []string {
+	var segs []string
+	start := 0
+	for i := 0; i <= len(s); i++ {
+		if i == len(s) || isPathSep(s[i], sep) {
+			if i > start {
+				seg := s[start:i]
+				if seg != "." {
+					segs = append(segs, seg)
+				}
+			}
+			start = i + 1
+		}
 	}
+	return segs
+}
+
+// anchorUnresolvedPath resolves a raw path or symlink target against cur
+// without lexically collapsing ".." across unexpanded symlinks.
+func anchorUnresolvedPath(cur, raw string, sep byte, volFn func(string) string) (string, []string) {
+	vol := volFn(raw)
+	rest := raw[len(vol):]
+	rooted := len(rest) > 0 && isPathSep(rest[0], sep)
+
+	var base string
+	switch {
+	case vol != "":
+		if rooted || !strings.EqualFold(volFn(cur), vol) {
+			base = vol + string(sep)
+		} else {
+			base = cur
+		}
+	case rooted:
+		base = volFn(cur) + string(sep)
+	default:
+		base = cur
+	}
+	return base, splitRawSegments(rest, sep)
+}
+
+func resolvePathStrict(path string) (string, error) {
+	const maxSymlinkDepth = 40
+
+	vol := filepath.VolumeName(path)
+	rest := path[len(vol):]
+	rooted := len(rest) > 0 && isPathSep(rest[0], filepath.Separator)
+
+	var cur string
+	var queue []string
+	switch {
+	case vol != "" && rooted:
+		cur, queue = anchorUnresolvedPath("", path, filepath.Separator, filepath.VolumeName)
+	case vol == "" && rooted:
+		initBase := ""
+		if filepath.Separator == '\\' {
+			if wd, err := os.Getwd(); err == nil {
+				initBase = wd
+			}
+		}
+		cur, queue = anchorUnresolvedPath(initBase, path, filepath.Separator, filepath.VolumeName)
+	default:
+		wd, err := os.Getwd()
+		if err != nil {
+			return "", err
+		}
+		wdBase, wdSegs := anchorUnresolvedPath("", wd, filepath.Separator, filepath.VolumeName)
+		if vol != "" && !strings.EqualFold(filepath.VolumeName(wd), vol) {
+			cur, queue = anchorUnresolvedPath("", path, filepath.Separator, filepath.VolumeName)
+		} else {
+			cur = wdBase
+			queue = append(wdSegs, splitRawSegments(rest, filepath.Separator)...)
+		}
+	}
+
+	hops := 0
+	for len(queue) > 0 {
+		seg := queue[0]
+		queue = queue[1:]
+		if seg == ".." {
+			cur = filepath.Dir(cur)
+			continue
+		}
+		next := filepath.Join(cur, seg)
+		info, err := os.Lstat(next)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				cur = next
+				continue
+			}
+			return "", err
+		}
+		if info.Mode()&os.ModeSymlink != 0 || info.Mode()&os.ModeIrregular != 0 {
+			hops++
+			if hops > maxSymlinkDepth {
+				return "", errors.New("too many levels of symbolic links")
+			}
+			linkTarget, rerr := os.Readlink(next)
+			if rerr != nil {
+				return "", rerr
+			}
+			newCur, targetSegs := anchorUnresolvedPath(cur, linkTarget, filepath.Separator, filepath.VolumeName)
+			cur = newCur
+			queue = append(targetSegs, queue...)
+			continue
+		}
+		cur = next
+	}
+
+	return canonicalizeExistingPrefix(cur)
+}
+
+func canonicalizeExistingPrefix(path string) (string, error) {
 	path = filepath.Clean(path)
 	rest := ""
 	for {
@@ -148,19 +255,6 @@ func resolvePathStrictDepth(path string, depth int) (string, error) {
 		}
 		if !errors.Is(err, os.ErrNotExist) {
 			return "", err
-		}
-		if info, lerr := os.Lstat(path); lerr == nil && (info.Mode()&os.ModeSymlink != 0 || info.Mode()&os.ModeIrregular != 0) {
-			linkTarget, rerr := os.Readlink(path)
-			if rerr != nil {
-				return "", rerr
-			}
-			if !filepath.IsAbs(linkTarget) {
-				linkTarget = filepath.Join(filepath.Dir(path), linkTarget)
-			}
-			if rest != "" {
-				linkTarget = filepath.Join(linkTarget, rest)
-			}
-			return resolvePathStrictDepth(linkTarget, depth+1)
 		}
 		parent := filepath.Dir(path)
 		if parent == path {
