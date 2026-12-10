@@ -785,6 +785,7 @@ func (m *Model) reposPage(c *ui.Context) {
 									}
 									if row.Index >= 0 && dohnaButtonSmall(c, m.Text("repoRemoveSettings"), variantDanger).Clicked() {
 										delete(m.editingRepoPaths, repoKey)
+										delete(m.cfgActiveFields, "repo.path."+repoKey)
 										removeIdx = row.Index
 									}
 								})
