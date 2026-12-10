@@ -468,9 +468,16 @@ type Model struct {
 	postFeedbackRepo   string
 	postFeedbackNumber int
 
+	OnEvents      func([]Event)
+	pendingEvents []Event
+
 	providerStatuses       []api.ProviderStatus
 	providerStatusesErr    error
 	providerStatusLoaded   bool
+	providerStatusLoading  bool
+	providerStatusGen      uint64
+	providerModelGen       map[string]uint64
+	modelProbeGen          map[string]uint64
 	providerKeyEditing     map[string]bool
 	providerKeyInputs      map[string]string
 	providerKeySaved       map[string]bool
@@ -506,6 +513,8 @@ func NewModel(client Client) *Model {
 		providerModelErrs:         map[string]error{},
 		providerModelRequested:    map[string]bool{},
 		providerModelLoading:      map[string]bool{},
+		providerModelGen:          map[string]uint64{},
+		modelProbeGen:             map[string]uint64{},
 		modelPickerOpen:           map[string]bool{},
 		modelPickerText:           map[string]string{},
 		modelProbeResults:         map[string][]store.DoctorResult{},
@@ -529,7 +538,16 @@ func (m *Model) Run(action func(context.Context) error) {
 		if action != nil {
 			_ = action(context.Background())
 		}
-		_, _ = m.Refresh(context.Background())
+		events, _ := m.Refresh(context.Background())
+		if len(events) > 0 {
+			if m.OnEvents != nil {
+				m.OnEvents(events)
+			} else {
+				m.mu.Lock()
+				m.pendingEvents = append(m.pendingEvents, events...)
+				m.mu.Unlock()
+			}
+		}
 		if m.Redraw != nil {
 			m.Redraw()
 		}
@@ -761,6 +779,16 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 	if m.refresh.startDiscovered {
 		m.refresh.starting = false
 		m.refresh.startDiscovered = false
+	}
+	if draftsFresh && len(m.fullDraftErr) > 0 {
+		clear(m.fullDraftErr)
+	}
+	if len(m.pendingEvents) > 0 {
+		combined := make([]Event, 0, len(m.pendingEvents)+len(events))
+		combined = append(combined, m.pendingEvents...)
+		combined = append(combined, events...)
+		m.pendingEvents = nil
+		events = combined
 	}
 	return events, nil
 }
