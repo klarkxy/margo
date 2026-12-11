@@ -19,6 +19,7 @@ import (
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/plan"
+	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -153,7 +154,7 @@ func (s *CheckpointStore) Save(cp *Checkpoint) error {
 		return err
 	}
 	target := filepath.Join(s.dir, cp.Key+".json")
-	if err := os.Rename(tmpPath, target); err != nil {
+	if err := state.RenameFile(tmpPath, target); err != nil {
 		_ = os.Remove(tmpPath)
 		return err
 	}
