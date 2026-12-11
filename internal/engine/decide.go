@@ -85,7 +85,7 @@ func (e *Engine) input(pr *prState, now time.Time) policy.Input {
 		Attempts:         pr.summaries,
 		Request:          e.book.Request(pr.key),
 		WatchStarts:      watchStarts,
-		BreakerOpenUntil: e.breaker.OpenUntil(now),
+		BreakerOpenUntil: e.breakerOpenUntilForSelection(e.targetSelectionForPR(pr), now),
 	}
 	return in
 }
@@ -275,4 +275,50 @@ func (e *Engine) runningCount() int {
 		}
 	}
 	return n
+}
+
+func (e *Engine) targetSelectionForPR(pr *prState) string {
+	if pr == nil {
+		return e.cfg.Model
+	}
+	if req := e.book.Request(pr.key); req != nil && strings.TrimSpace(req.Params.Model) != "" {
+		return strings.TrimSpace(req.Params.Model)
+	}
+	repoFullName := pr.key.FullName()
+	var repoEntry *store.RepoConfig
+	for i := range e.cfg.Repos {
+		if strings.EqualFold(e.cfg.Repos[i].Name, repoFullName) {
+			repoEntry = &e.cfg.Repos[i]
+			break
+		}
+	}
+	author, assoc := "", ""
+	if pr.obs != nil {
+		author = pr.obs.Author
+		assoc = pr.obs.AuthorAssociation
+	}
+	person := store.FindPerson(e.cfg, author)
+	resolved, err := store.ResolveRunFor(e.cfg, store.RunScope{
+		Repo:              repoEntry,
+		Person:            person,
+		RepoName:          repoFullName,
+		Author:            author,
+		AuthorAssociation: assoc,
+	})
+	if err == nil && resolved.Model != "" {
+		return resolved.Model
+	}
+	return e.cfg.Model
+}
+
+func (e *Engine) breakerOpenUntilForSelection(selection string, now time.Time) time.Time {
+	selection = strings.TrimSpace(selection)
+	if selection == "" {
+		return e.breakers.OpenUntil("", now)
+	}
+	candidates, _, _, err := store.ExpandModelCandidates(e.cfg, selection)
+	if err != nil {
+		return e.breakers.OpenUntil(selection, now)
+	}
+	return e.breakers.OpenUntilForCandidates(candidates, now)
 }
