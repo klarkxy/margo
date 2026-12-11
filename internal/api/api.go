@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -342,6 +343,37 @@ func validateChangedModelSelections(previous, next store.Config) error {
 			}
 		}
 		if err := validate(fmt.Sprintf("people[%d].model", i), before, next.People[i].Model); err != nil {
+			return err
+		}
+	}
+	for name, pool := range next.Pools {
+		prevPool, existed := previous.Pools[name]
+		for j, member := range pool.Models {
+			before := ""
+			if existed && j < len(prevPool.Models) {
+				before = prevPool.Models[j]
+			} else if existed && slices.Contains(prevPool.Models, member) {
+				before = member
+			}
+			if err := validate(fmt.Sprintf("pools[%q].models[%d]", name, j), before, member); err != nil {
+				return err
+			}
+		}
+	}
+	for i := range next.Routes {
+		before := ""
+		if i < len(previous.Routes) {
+			before = previous.Routes[i].Model
+		}
+		if next.Routes[i].Model != before && next.Routes[i].Name != "" {
+			for _, old := range previous.Routes {
+				if strings.EqualFold(old.Name, next.Routes[i].Name) {
+					before = old.Model
+					break
+				}
+			}
+		}
+		if err := validate(fmt.Sprintf("routes[%d].model", i), before, next.Routes[i].Model); err != nil {
 			return err
 		}
 	}

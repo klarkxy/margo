@@ -57,6 +57,8 @@ type Deps struct {
 	CanWriteReview              func(owner, repo string) error
 	RetryForbiddenPublishWrites bool
 	WriteReviewAvailable        func(owner, repo string) bool
+	IsEndpointHealthy           func(model string) bool
+	OnFailover                  func(failedModel string, err error)
 }
 
 type PRRequest struct {
@@ -128,24 +130,34 @@ func ValidatePRRequest(cfg store.Config, req PRRequest) error {
 	if !store.ValidIntensity(req.Intensity) {
 		return usageErrorf("unknown intensity %q (must be light, medium, or heavy)", req.Intensity)
 	}
-	model := req.Model
-	if model == "" {
-		if repo := FindRepoEntryByName(cfg, req.Owner, req.Repo); repo != nil {
-			model = repo.Model
+	if req.Model != "" {
+		return validatePRModel(cfg, req.Model)
+	}
+	for _, r := range cfg.Routes {
+		if r.Model != "" && len(r.Authors) > 0 {
+			return nil
 		}
 	}
-	if model == "" {
+	resolved, err := store.ResolveRunFor(cfg, store.RunScope{
+		Repo:     FindRepoEntryByName(cfg, req.Owner, req.Repo),
+		RepoName: req.Owner + "/" + req.Repo,
+	})
+	if err != nil {
 		for _, person := range cfg.People {
 			if person.Model != "" {
 				return nil
 			}
 		}
-		model = cfg.Model
+		return nil
 	}
-	if model != "" {
-		return validatePRModel(cfg, model)
+	if resolved.ModelSource == "config" {
+		for _, person := range cfg.People {
+			if person.Model != "" {
+				return nil
+			}
+		}
 	}
-	return nil
+	return validatePRModel(cfg, resolved.Model)
 }
 
 func validatePRModel(cfg store.Config, model string) error {
@@ -216,7 +228,14 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 	}
 	repoEntry := FindRepoEntryByName(d.Config, req.Owner, req.Repo)
 	person := store.FindPerson(d.Config, pr.Author)
-	settings, err := store.ResolveRun(d.Config, repoEntry, person, store.RunFlags{Model: req.Model, Effort: req.Effort, Timeout: req.Timeout})
+	settings, err := store.ResolveRunFor(d.Config, store.RunScope{
+		Repo:              repoEntry,
+		Person:            person,
+		RepoName:          req.Owner + "/" + req.Repo,
+		Author:            pr.Author,
+		AuthorAssociation: pr.AuthorAssociation,
+		Flags:             store.RunFlags{Model: req.Model, Effort: req.Effort, Timeout: req.Timeout, Plan: req.Plan, Intensity: req.Intensity},
+	})
 	if err != nil {
 		return out, fmt.Errorf("%w: %v", ErrUsage, err)
 	}
@@ -248,7 +267,7 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 	if err != nil {
 		return out, err
 	}
-	plan := ResolvePlan(d.Config.Plan, req.Plan)
+	plan := settings.Plan
 	prRef := &source.PRRef{Owner: req.Owner, Repo: req.Repo, Number: req.Number, Title: pr.Title, Body: pr.Body, Author: pr.Author}
 	metaCtx, cancelMeta := context.WithCancel(ctx)
 	defer cancelMeta()
@@ -383,18 +402,28 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 		progress = d.Tracker.Stage
 	}
 	result, err := executeReview(ctx, d.Config, ReviewOptions{
-		Model:       settings.Model,
-		Effort:      settings.Effort,
-		Plan:        plan,
-		Intensity:   req.Intensity,
-		ModelSource: settings.ModelSource,
-		IdleTimeout: settings.IdleTimeout,
-		Timeout:     settings.Timeout,
-		Stderr:      stderr,
-		Progress:    progress,
-		Pool:        d.Pool,
+		Model:             settings.Model,
+		Effort:            settings.Effort,
+		EffortSource:      settings.EffortSource,
+		Plan:              plan,
+		Intensity:         settings.Intensity,
+		ModelSource:       settings.ModelSource,
+		IdleTimeout:       settings.IdleTimeout,
+		IdleSource:        settings.IdleSource,
+		Timeout:           settings.Timeout,
+		Stderr:            stderr,
+		Progress:          progress,
+		Pool:              d.Pool,
+		IsEndpointHealthy: d.IsEndpointHealthy,
+		OnFailover:        d.OnFailover,
 	}, input)
 	out.Review = result
+	if result.Model != "" {
+		out.Model = result.Model
+	}
+	if result.ModelSource != "" {
+		out.ModelSource = result.ModelSource
+	}
 	if err != nil {
 		return out, err
 	}
@@ -410,10 +439,10 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 		HTMLURL:              pr.HTMLURL,
 		BaseSHA:              input.MergeBase,
 		HeadSHA:              input.Head,
-		Model:                settings.Model,
+		Model:                out.Model,
 		Effort:               settings.Effort,
 		Plan:                 plan,
-		Intensity:            store.ResolveIntensity(d.Config.Intensity, req.Intensity),
+		Intensity:            settings.Intensity,
 		Language:             d.Config.Language,
 		Findings:             result.Findings,
 		Excluded:             excluded,
