@@ -49,8 +49,12 @@ func TestGuessProtocol(t *testing.T) {
 		{"minimax/minimax-m2", ProtocolAnthropic},
 		{"openai/gpt-6.2-astra", ProtocolOpenAIResponses},
 		{"openai/o1", ProtocolOpenAIResponses},
-		{"klarkxy/deepseek-v4.1-flash", ProtocolOpenAIResponses},
-		{"devin/swe-2-1", ProtocolOpenAIResponses},
+		{"openai/o3-mini", ProtocolOpenAIResponses},
+		{"openai/gpt-5.3-codex", ProtocolOpenAIResponses},
+		{"klarkxy/deepseek-v4.1-flash", ProtocolOpenAIChat},
+		{"a6api/glm-5.3-flash", ProtocolOpenAIChat},
+		{"a6api/qwen3-coder", ProtocolOpenAIChat},
+		{"devin/swe-2-1", ProtocolOpenAIChat},
 	}
 	for _, tt := range tests {
 		if got := GuessProtocol(tt.model); got != tt.want {
@@ -69,8 +73,11 @@ func TestChooseProtocolPrefersResponsesWhenAllPass(t *testing.T) {
 		doctorResultForProtocol(ProtocolOpenAIResponses, true, true, true),
 		doctorResultForProtocol(ProtocolAnthropic, true, true, true),
 	}
-	if got := chooseProtocol("klarkxy/deepseek-v4.1-flash", results); got != ProtocolOpenAIResponses {
-		t.Fatalf("chooseProtocol = %q, want %q", got, ProtocolOpenAIResponses)
+	if got := chooseProtocol("openai/gpt-5.4", results); got != ProtocolOpenAIResponses {
+		t.Fatalf("chooseProtocol(gpt) = %q, want %q", got, ProtocolOpenAIResponses)
+	}
+	if got := chooseProtocol("klarkxy/deepseek-v4.1-flash", results); got != ProtocolOpenAIChat {
+		t.Fatalf("chooseProtocol(deepseek) = %q, want %q", got, ProtocolOpenAIChat)
 	}
 }
 
@@ -80,8 +87,8 @@ func TestChooseProtocolToleratesSystemFailure(t *testing.T) {
 		doctorResultForProtocol(ProtocolAnthropic, false, false, false),
 		doctorResultForProtocol(ProtocolOpenAIChat, false, true, true),
 	}
-	if got := chooseProtocol("auto/grok-4.7", results); got != ProtocolOpenAIResponses {
-		t.Fatalf("chooseProtocol = %q, want %q", got, ProtocolOpenAIResponses)
+	if got := chooseProtocol("auto/grok-4.7", results); got != ProtocolOpenAIChat {
+		t.Fatalf("chooseProtocol = %q, want %q", got, ProtocolOpenAIChat)
 	}
 }
 

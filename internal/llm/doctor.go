@@ -82,6 +82,10 @@ func echoTool() ToolDef {
 }
 
 func doctorChecks(ctx context.Context, provider Provider, model, protocol string) store.DoctorResult {
+	return doctorChecksWithOptions(ctx, provider, model, protocol, true)
+}
+
+func doctorChecksWithOptions(ctx context.Context, provider Provider, model, protocol string, checkCache bool) store.DoctorResult {
 	result := store.DoctorResult{Provider: provider.Name, Model: model, Protocol: protocol, CheckedAt: time.Now().UTC()}
 	p := provider
 	p.Protocol = protocol
@@ -128,6 +132,12 @@ func doctorChecks(ctx context.Context, provider Provider, model, protocol string
 		if !result.ToolsOK {
 			problems = append(problems, "tool check: no complete valid JSON tool call")
 		}
+	}
+	if !checkCache {
+		if len(problems) > 0 {
+			result.Error = SanitizeErrorText(strings.Join(problems, "; "))
+		}
+		return result
 	}
 	prefix := cachePrefix()
 	cacheReq := Request{
@@ -214,14 +224,18 @@ func chooseProtocol(model string, results []store.DoctorResult) string {
 }
 
 func Doctor(ctx context.Context, provider Provider, model string) ([]store.DoctorResult, string, error) {
-	return doctor(ctx, provider, model, true)
+	return doctor(ctx, provider, model, true, true)
+}
+
+func QuickProbe(ctx context.Context, provider Provider, model string) ([]store.DoctorResult, string, error) {
+	return doctor(ctx, provider, model, false, false)
 }
 
 func Reprobe(ctx context.Context, provider Provider, model string) ([]store.DoctorResult, string, error) {
-	return doctor(ctx, provider, model, false)
+	return doctor(ctx, provider, model, false, true)
 }
 
-func doctor(ctx context.Context, provider Provider, model string, useCache bool) ([]store.DoctorResult, string, error) {
+func doctor(ctx context.Context, provider Provider, model string, useCache, checkCache bool) ([]store.DoctorResult, string, error) {
 	if err := validateProviderCredentials(provider); err != nil {
 		return nil, "", err
 	}
@@ -242,9 +256,11 @@ func doctor(ctx context.Context, provider Provider, model string, useCache bool)
 				continue
 			}
 		}
-		r := doctorChecks(ctx, provider, model, protocol)
-		store.UpsertDoctorResult(&state, r)
-		changed = true
+		r := doctorChecksWithOptions(ctx, provider, model, protocol, checkCache)
+		if checkCache {
+			store.UpsertDoctorResult(&state, r)
+			changed = true
+		}
 		results = append(results, r)
 	}
 	if changed {

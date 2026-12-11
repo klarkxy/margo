@@ -42,6 +42,8 @@ func run(args []string) int {
 		return runDiscard(args[1:])
 	case "jobs":
 		return runJobs(args[1:])
+	case "providers":
+		return runProviders(args[1:])
 	case "models":
 		return runModels(args[1:])
 	case "doctor":
@@ -80,11 +82,12 @@ func usage() {
   margo jobs retry <attempt ID> [--json]
   margo serve
   margo serve status
-  margo models [--set ID] [--repo owner/repo|path]
+  margo providers [list [--json] | add [name] [--preset NAME] [--url URL] [--protocol PROTO] [--key-stdin | --key-env ENV] [--model ID] | remove <name> | set-key <name> --key-stdin | clear-key <name> | test [name] [--model ID]]
+  margo models [--filter SUBSTR] [--provider NAME] [--json] [--set ID] [--repo owner/repo|path | --author LOGIN] [--protocol PROTO] [--effort LEVEL]
   margo config path
   margo config validate [--json]
   margo config explain [--repo owner/repo | --path DIR] [--author LOGIN] [--model ID] [--effort LEVEL] [--timeout DURATION] [--intensity LEVEL] [--json]
-  margo doctor [model]
+  margo doctor [--quick] [model]
 
 With no command, margo review is implied.
 `)
@@ -242,7 +245,8 @@ func doctorAccessCovers(cfg store.Config, status api.Status) bool {
 func runDoctorIO(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	fs.Usage = func() { fmt.Fprintln(fs.Output(), "Usage: margo doctor [model]") }
+	quick := fs.Bool("quick", false, "skip 260-line prompt cache double-probe for fast connectivity check")
+	fs.Usage = func() { fmt.Fprintln(fs.Output(), "Usage: margo doctor [--quick] [model]") }
 	if err := fs.Parse(interspersedFlagArgs(args, nil)); err != nil {
 		return flagExitCode(err)
 	}
@@ -312,7 +316,17 @@ func runDoctorIO(args []string, stdout, stderr io.Writer) int {
 			}
 		}
 	}
-	results, selected, err := llm.Doctor(ctx, provider, modelID)
+	modelSettings, _ := store.LookupModelSettings(cfg.Models, model, modelID)
+	if modelSettings.Protocol != "" {
+		provider.Protocol = modelSettings.Protocol
+	}
+	var results []store.DoctorResult
+	var selected string
+	if *quick {
+		results, selected, err = llm.QuickProbe(ctx, provider, modelID)
+	} else {
+		results, selected, err = llm.Doctor(ctx, provider, modelID)
+	}
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -329,7 +343,11 @@ func runDoctorIO(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "doctor probing would choose: %s\n", selected)
 	}
 	for _, r := range results {
-		fmt.Fprintf(stdout, "%s: system=%v tools=%v cache=%v", r.Protocol, r.SystemOK, r.ToolsOK, r.CacheOK)
+		if *quick {
+			fmt.Fprintf(stdout, "%s: system=%v tools=%v", r.Protocol, r.SystemOK, r.ToolsOK)
+		} else {
+			fmt.Fprintf(stdout, "%s: system=%v tools=%v cache=%v", r.Protocol, r.SystemOK, r.ToolsOK, r.CacheOK)
+		}
 		if r.Error != "" {
 			fmt.Fprintf(stdout, " (%s)", r.Error)
 		}

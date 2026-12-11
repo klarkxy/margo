@@ -30,6 +30,9 @@ func ValidateModelSelection(cfg store.Config, model string) error {
 			return nil
 		}
 	}
+	if len(cfg.Providers) == 1 && cfg.Providers[0].Name == "" {
+		return nil
+	}
 	return unknownModelProvider(name)
 }
 
@@ -237,7 +240,11 @@ func ClientForModel(ctx context.Context, cfg store.Config, model string) (*Resol
 	if err := validateProviderCredentials(provider); err != nil {
 		return nil, err
 	}
+	modelSettings, _ := store.LookupModelSettings(cfg.Models, model, modelID)
 	protocol := provider.Protocol
+	if modelSettings.Protocol != "" {
+		protocol = modelSettings.Protocol
+	}
 	contextWindow := 0
 	var warnings []string
 	if provider.Name == "magpie" {

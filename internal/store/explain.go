@@ -73,10 +73,7 @@ func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
 		out[len(out)-1].Value = "(unconfigured)"
 	}
 
-	var modelSettings ModelSettings
-	if cfg.Models != nil && model != "" {
-		modelSettings = cfg.Models[model]
-	}
+	modelSettings, modelKey := LookupModelSettings(cfg.Models, model, bareModelIDForSettings(model, cfg.Providers))
 
 	effort, effortSource, effortExplicit := "", "default", ""
 	switch {
@@ -87,7 +84,7 @@ func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
 	case person != nil && person.Effort != "":
 		effort, effortSource, effortExplicit = person.Effort, personSource, person.Effort
 	case modelSettings.Effort != "":
-		effort, effortSource, effortExplicit = modelSettings.Effort, fmt.Sprintf("models[%q]", model), modelSettings.Effort
+		effort, effortSource, effortExplicit = modelSettings.Effort, fmt.Sprintf("models[%q]", modelKey), modelSettings.Effort
 	case cfg.Effort != "":
 		effort, effortSource, effortExplicit = cfg.Effort, "config", cfg.Effort
 	}
@@ -134,7 +131,7 @@ func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
 	idle, idleSource, idleExplicit := 2*time.Minute, "default", ""
 	switch {
 	case modelSettings.IdleTimeout != "":
-		idle, idleSource, idleExplicit = run.IdleTimeout, fmt.Sprintf("models[%q]", model), modelSettings.IdleTimeout
+		idle, idleSource, idleExplicit = run.IdleTimeout, fmt.Sprintf("models[%q]", modelKey), modelSettings.IdleTimeout
 	case cfg.IdleTimeout != "":
 		idle, idleSource, idleExplicit = run.IdleTimeout, "config", cfg.IdleTimeout
 	}
