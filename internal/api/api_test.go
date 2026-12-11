@@ -365,7 +365,7 @@ func TestReviewsRequestValidationAndCancel(t *testing.T) {
 	if _, _, err := client.RequestReview(ctx, "o/r#1", state.ReviewParams{Intensity: "bogus"}, ""); err == nil {
 		t.Fatal("bad effort accepted")
 	}
-	key, id, err := client.RequestReview(ctx, "o/r#1", state.ReviewParams{}, "")
+	key, id, err := client.RequestReview(ctx, "o/r#1", state.ReviewParams{Fresh: true}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -376,8 +376,8 @@ func TestReviewsRequestValidationAndCancel(t *testing.T) {
 		t.Fatal("manual request did not start immediately")
 	}
 	attempt := f.harness.AwaitStarted()
-	if attempt.ID != id {
-		t.Fatalf("returned %q, started %q", id, attempt.ID)
+	if attempt.ID != id || !attempt.Params.Fresh {
+		t.Fatalf("returned %q, started %q, fresh=%v", id, attempt.ID, attempt.Params.Fresh)
 	}
 	f.harness.FinishAndWait(id, engine.ExecResult{})
 	if err := client.CancelReview(ctx, "o/r#1"); err != nil {

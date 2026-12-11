@@ -86,6 +86,7 @@ func runReview(args []string) int {
 	planFlag := fs.String("plan", "", "planning mode: survey or groups")
 	timeoutFlag := fs.String("timeout", "", "active review time limit (time waiting for a worker slot does not count)")
 	intensityFlag := fs.String("intensity", "", "review intensity: light, medium, or heavy")
+	freshFlag := fs.Bool("fresh", false, "ignore any saved review checkpoint and start from scratch")
 	if err := fs.Parse(args); err != nil {
 		return flagExitCode(err)
 	}
@@ -148,6 +149,7 @@ func runReview(args []string) int {
 		IdleTimeout:  settings.IdleTimeout,
 		IdleSource:   settings.IdleSource,
 		Timeout:      settings.Timeout,
+		Fresh:        *freshFlag,
 		Stderr:       os.Stderr,
 	}
 	reviewOpts.Progress = reviewProgress(os.Stderr, *asJSON || *asMarkdown)

@@ -73,15 +73,15 @@ func run(args []string) int {
 
 func usage() {
 	fmt.Fprint(os.Stderr, `Usage:
-  margo review [--base REV] [--head REV] [--json|--md] [-v] [--model ID] [--effort LEVEL] [--plan survey|groups] [--intensity light|medium|heavy] [--timeout DURATION]
-  margo pr <owner/repo#N | PR URL> [--queue] [--json] [-v] [--model ID] [--effort LEVEL] [--plan survey|groups] [--intensity light|medium|heavy] [--timeout DURATION] [--full]
+  margo review [--base REV] [--head REV] [--json|--md] [-v] [--model ID] [--effort LEVEL] [--plan survey|groups] [--intensity light|medium|heavy] [--timeout DURATION] [--fresh]
+  margo pr <owner/repo#N | PR URL> [--queue] [--json] [-v] [--model ID] [--effort LEVEL] [--plan survey|groups] [--intensity light|medium|heavy] [--timeout DURATION] [--full] [--fresh]
   margo drafts [--all] [draft ID] [--json]
   margo drafts preview <draft ID> [--drop finding-id[,finding-id...]] [--json]
   margo post <draft ID> [--reconcile | [--drop finding-id[,finding-id...]] [--yes]] [--json]
   margo discard <draft ID>
   margo jobs [attempt ID] [--json]
   margo jobs wait <attempt ID> [--json] [--timeout DURATION]
-  margo jobs retry <attempt ID> [--json]
+  margo jobs retry <attempt ID> [--fresh] [--json]
   margo serve
   margo serve status
   margo providers [list [--json] | add [name] [--preset NAME] [--url URL] [--protocol PROTO] [--key-stdin | --key-env ENV] [--model ID] | remove <name> | set-key <name> --key-stdin | clear-key <name> | test [name] [--model ID]]

@@ -188,9 +188,13 @@ func runJobsActionContext(ctx context.Context, action string, args []string) int
 	asJSON := fs.Bool("json", false, "write JSON")
 	usage := fmt.Sprintf("Usage: margo jobs %s <attempt ID> [--json]", action)
 	var timeoutFlag *string
+	var freshFlag *bool
 	if action == "wait" {
 		timeoutFlag = fs.String("timeout", defaultJobWaitTimeout.String(), "maximum time polling for the attempt (e.g. 10m)")
 		usage += " [--timeout DURATION]\n\nTimeout (exit 4) or Ctrl-C stops waiting without canceling the attempt."
+	} else if action == "retry" {
+		freshFlag = fs.Bool("fresh", false, "ignore any saved review checkpoint and start from scratch")
+		usage += " [--fresh]"
 	}
 	fs.Usage = func() {
 		fmt.Fprintln(fs.Output(), usage)
@@ -231,6 +235,7 @@ func runJobsActionContext(ctx context.Context, action string, args []string) int
 		if attempt.Params != nil {
 			params = *attempt.Params
 		}
+		params.Fresh = freshFlag != nil && *freshFlag
 		key, attemptID, err := client.RequestReview(ctx, attempt.PR, params, "cli")
 		if err != nil {
 			return reportJobError(*asJSON, id, "", exitCode(err), err)
