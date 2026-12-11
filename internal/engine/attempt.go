@@ -237,41 +237,61 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	if !e.shutdown && outcome == state.OutcomeSucceeded && draftID != "" {
 		in := e.input(pr, now)
 		if ok, _ := policy.ShouldAutoPost(in, ra.attempt.Trigger); ok {
-			pr.publishing = true
-			pr.dirty = true
-			draftIDC := draftID
-			attemptID := id
-			e.inFlightPubs++
-			e.pubWG.Add(1)
-			go func() {
-				defer e.pubWG.Done()
-				ctx, cancel := context.WithTimeout(e.pubCtx, 2*time.Minute)
-				publication := e.publisher.AutoPost(ctx, draftIDC)
-				cancel()
-				e.send(func() {
-					e.inFlightPubs--
-					if p, ok := e.prs[key]; ok {
-						p.publishing = false
-						p.dirty = true
-					}
-					pev := state.AttemptEvent{
-						Ev: state.EvPublished, ID: attemptID, At: e.clock.Now(),
-						DraftID: draftIDC, Publish: &publication,
-					}
-					if err := e.store.AppendAttempt(pev); err != nil {
-						e.logf("publish event %s: %v", attemptID, err)
-					}
-					if v, ok := e.attempts[attemptID]; ok {
-						pub := publication
-						v.Publish = &pub
-					}
-					if e.shutdown {
-						e.publishSnapshot("")
-						return
-					}
-					e.decideAndDispatch([]state.PRKey{key})
-				})
-			}()
+			if result.Draft != nil && result.Draft.IsIncomplete() {
+				warn := incompleteAutoPostWarning(draftID)
+				e.logf("attempt %s: %s", id, warn)
+				publication := state.Publication{
+					Status:   "skipped",
+					Warnings: []string{warn},
+				}
+				pev := state.AttemptEvent{
+					Ev: state.EvPublished, ID: id, At: now,
+					DraftID: draftID, Publish: &publication,
+				}
+				if err := e.store.AppendAttempt(pev); err != nil {
+					e.logf("publish event %s: %v", id, err)
+				}
+				if view != nil {
+					pub := publication
+					view.Publish = &pub
+				}
+			} else {
+				pr.publishing = true
+				pr.dirty = true
+				draftIDC := draftID
+				attemptID := id
+				e.inFlightPubs++
+				e.pubWG.Add(1)
+				go func() {
+					defer e.pubWG.Done()
+					ctx, cancel := context.WithTimeout(e.pubCtx, 2*time.Minute)
+					publication := e.publisher.AutoPost(ctx, draftIDC)
+					cancel()
+					e.send(func() {
+						e.inFlightPubs--
+						if p, ok := e.prs[key]; ok {
+							p.publishing = false
+							p.dirty = true
+						}
+						pev := state.AttemptEvent{
+							Ev: state.EvPublished, ID: attemptID, At: e.clock.Now(),
+							DraftID: draftIDC, Publish: &publication,
+						}
+						if err := e.store.AppendAttempt(pev); err != nil {
+							e.logf("publish event %s: %v", attemptID, err)
+						}
+						if v, ok := e.attempts[attemptID]; ok {
+							pub := publication
+							v.Publish = &pub
+						}
+						if e.shutdown {
+							e.publishSnapshot("")
+							return
+						}
+						e.decideAndDispatch([]state.PRKey{key})
+					})
+				}()
+			}
 		}
 	}
 	if breakerChanged {

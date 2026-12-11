@@ -778,3 +778,43 @@ func TestBreakerSetPerEndpointIsolationAndPoolAvailability(t *testing.T) {
 		t.Fatalf("all-open pool OpenUntil = %v, want earliest %v", until, wantEarliest)
 	}
 }
+
+func TestDecideClearsFreshAfterFirstAttemptAndClassifiesIncompleteError(t *testing.T) {
+	incErr := &review.IncompleteRetryableError{
+		FailedAgents: []string{"reviewer-d2"},
+		Cause:        &llm.HTTPError{StatusCode: 503, Body: "overloaded"},
+	}
+	if got := ClassifyError(incErr); got != ErrClassProviderTransient {
+		t.Fatalf("ClassifyError(IncompleteRetryableError) = %q, want %q", got, ErrClassProviderTransient)
+	}
+
+	// First attempt on manual request preserves Fresh: true.
+	d0 := decideCase(t, func(in *Input) {
+		in.Request = &state.Request{ID: "req-fresh", RequestedAt: testNow, Params: state.ReviewParams{Fresh: true}}
+	})
+	if d0.Action != ActionRun || !d0.Params.Fresh {
+		t.Fatalf("initial manual decision = %+v, want ActionRun with Fresh=true", d0)
+	}
+
+	// Interrupted attempt (Retry=0) must drop Fresh to false on restart so checkpoint is preserved.
+	dInterrupted := decideCase(t, func(in *Input) {
+		in.Request = &state.Request{ID: "req-fresh", RequestedAt: testNow.Add(-time.Minute), Params: state.ReviewParams{Fresh: true}}
+		in.Attempts = []AttemptSummary{
+			{Trigger: TriggerManual, RequestID: "req-fresh", Head: "abc123", Outcome: state.OutcomeInterrupted, StartedAt: testNow.Add(-time.Minute), FinishedAt: testNow},
+		}
+	})
+	if dInterrupted.Action != ActionRun || dInterrupted.Params.Fresh {
+		t.Fatalf("post-interrupt decision = %+v, want ActionRun with Fresh=false", dInterrupted)
+	}
+
+	// Transient failure retry (Retry=1) must also drop Fresh to false.
+	dRetry := decideCase(t, func(in *Input) {
+		in.Request = &state.Request{ID: "req-fresh", RequestedAt: testNow.Add(-5 * time.Minute), Params: state.ReviewParams{Fresh: true}}
+		in.Attempts = []AttemptSummary{
+			{Trigger: TriggerManual, RequestID: "req-fresh", Head: "abc123", Outcome: state.OutcomeFailed, ErrorClass: ErrClassProviderTransient, StartedAt: testNow.Add(-5 * time.Minute), FinishedAt: testNow.Add(-2 * time.Minute)},
+		}
+	})
+	if dRetry.Action != ActionRun || dRetry.Retry != 1 || dRetry.Params.Fresh {
+		t.Fatalf("retry decision = %+v, want ActionRun Retry=1 Fresh=false", dRetry)
+	}
+}
