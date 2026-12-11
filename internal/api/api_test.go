@@ -1410,8 +1410,8 @@ func TestProviderModelsAndProbeEndpoints(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if selected != llm.ProtocolOpenAIResponses {
-		t.Fatalf("selected protocol %q", selected)
+	if selected != llm.ProtocolOpenAIChat {
+		t.Fatalf("selected protocol %q, want %q", selected, llm.ProtocolOpenAIChat)
 	}
 	if len(results) != 3 {
 		t.Fatalf("probe results %#v", results)
