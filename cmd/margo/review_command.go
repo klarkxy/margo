@@ -119,12 +119,17 @@ func runReview(args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	repoEntry, err := runner.MatchRepoEntryForReview(ctx, cfg, cwd)
+	repoEntry, repoName, topDir, err := runner.ResolveLocalRepoIdentity(ctx, cfg, cwd)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	settings, err := store.ResolveRun(cfg, repoEntry, nil, store.RunFlags{Model: *modelFlag, Effort: *effortFlag, Timeout: *timeoutFlag})
+	settings, err := store.ResolveRunFor(cfg, store.RunScope{
+		Repo:     repoEntry,
+		RepoName: repoName,
+		RepoPath: topDir,
+		Flags:    store.RunFlags{Model: *modelFlag, Effort: *effortFlag, Timeout: *timeoutFlag, Plan: *planFlag, Intensity: *intensityFlag},
+	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
@@ -133,7 +138,18 @@ func runReview(args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
 	}
-	reviewOpts := runner.ReviewOptions{Model: settings.Model, Effort: settings.Effort, Plan: runner.ResolvePlan(cfg.Plan, *planFlag), Intensity: *intensityFlag, ModelSource: settings.ModelSource, IdleTimeout: settings.IdleTimeout, Timeout: settings.Timeout, Stderr: os.Stderr}
+	reviewOpts := runner.ReviewOptions{
+		Model:        settings.Model,
+		Effort:       settings.Effort,
+		EffortSource: settings.EffortSource,
+		Plan:         settings.Plan,
+		Intensity:    settings.Intensity,
+		ModelSource:  settings.ModelSource,
+		IdleTimeout:  settings.IdleTimeout,
+		IdleSource:   settings.IdleSource,
+		Timeout:      settings.Timeout,
+		Stderr:       os.Stderr,
+	}
 	reviewOpts.Progress = reviewProgress(os.Stderr, *asJSON || *asMarkdown)
 	reviewOpts.Progress("prepare")
 	input, cleanup, err := source.Prepare(ctx, source.Options{Base: *base, Head: *head})
@@ -151,7 +167,11 @@ func runReview(args []string) int {
 		}
 		return 1
 	}
-	meta := sink.Metadata{Model: reviewOpts.Model, Effort: reviewOpts.Effort, Usage: result.Usage, Excluded: result.Excluded, IncompleteDirections: result.IncompleteDirections, LogDir: result.LogDir, LiveInput: input.Mode == source.ModeWorktree}
+	actualModel := reviewOpts.Model
+	if result.Model != "" {
+		actualModel = result.Model
+	}
+	meta := sink.Metadata{Model: actualModel, Effort: reviewOpts.Effort, Usage: result.Usage, Excluded: result.Excluded, IncompleteDirections: result.IncompleteDirections, LogDir: result.LogDir, LiveInput: input.Mode == source.ModeWorktree}
 	return printLocalReview(result, meta, *asJSON, *asMarkdown, *verbose)
 }
 

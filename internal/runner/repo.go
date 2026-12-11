@@ -164,7 +164,7 @@ func ensureCachedRepoClone(ctx context.Context, owner, repo string) (string, err
 	}
 	var tmp string
 	for attempt := 0; attempt < 2; attempt++ {
-		tmp, err = os.MkdirTemp(parent, "." + strings.ToLower(repo) + ".clone-")
+		tmp, err = os.MkdirTemp(parent, "."+strings.ToLower(repo)+".clone-")
 		if err != nil {
 			return "", err
 		}

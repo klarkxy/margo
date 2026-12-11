@@ -44,6 +44,8 @@ func run(args []string) int {
 		return runJobs(args[1:])
 	case "providers":
 		return runProviders(args[1:])
+	case "pools":
+		return runPools(args[1:])
 	case "models":
 		return runModels(args[1:])
 	case "doctor":
@@ -83,10 +85,11 @@ func usage() {
   margo serve
   margo serve status
   margo providers [list [--json] | add [name] [--preset NAME] [--url URL] [--protocol PROTO] [--key-stdin | --key-env ENV] [--model ID] | remove <name> | set-key <name> --key-stdin | clear-key <name> | test [name] [--model ID]]
+  margo pools [list [--json] | add <name> <model>... [--strategy failover|round_robin] [--set-default] | remove <name>]
   margo models [--filter SUBSTR] [--provider NAME] [--json] [--set ID] [--repo owner/repo|path | --author LOGIN] [--protocol PROTO] [--effort LEVEL]
   margo config path
   margo config validate [--json]
-  margo config explain [--repo owner/repo | --path DIR] [--author LOGIN] [--model ID] [--effort LEVEL] [--timeout DURATION] [--intensity LEVEL] [--json]
+  margo config explain [--repo owner/repo | --path DIR] [--author LOGIN] [--role ROLE] [--model ID] [--effort LEVEL] [--timeout DURATION] [--intensity LEVEL] [--json]
   margo doctor [--quick] [model]
 
 With no command, margo review is implied.
@@ -297,61 +300,74 @@ func runDoctorIO(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	provider, modelID, err := llm.ResolveModel(model, providers)
+	candidates, pool, poolKey, err := store.ExpandModelCandidates(cfg, model)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	native := ""
-	if provider.Name == "magpie" {
-		models, err := llm.ListMagpieModels(ctx, provider)
+	if pool != nil {
+		fmt.Fprintf(stdout, "pool: @%s (strategy=%s, members=%d)\n", poolKey, pool.EffectiveStrategy(), len(candidates))
+	}
+	for idx, candidate := range candidates {
+		if idx > 0 {
+			fmt.Fprintln(stdout)
+		}
+		provider, modelID, err := llm.ResolveModel(candidate, providers)
 		if err != nil {
-			fmt.Fprintf(stderr, "warning: could not list magpie models: %v\n", err)
-		} else {
-			for _, item := range models {
-				if item.ID == modelID {
-					native = llm.NativeProtocol(modelID, item.NativeEndpoints)
-					break
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		native := ""
+		if provider.Name == "magpie" {
+			models, err := llm.ListMagpieModels(ctx, provider)
+			if err != nil {
+				fmt.Fprintf(stderr, "warning: could not list magpie models: %v\n", err)
+			} else {
+				for _, item := range models {
+					if item.ID == modelID {
+						native = llm.NativeProtocol(modelID, item.NativeEndpoints)
+						break
+					}
 				}
 			}
 		}
-	}
-	modelSettings, _ := store.LookupModelSettings(cfg.Models, model, modelID)
-	if modelSettings.Protocol != "" {
-		provider.Protocol = modelSettings.Protocol
-	}
-	var results []store.DoctorResult
-	var selected string
-	if *quick {
-		results, selected, err = llm.QuickProbe(ctx, provider, modelID)
-	} else {
-		results, selected, err = llm.Doctor(ctx, provider, modelID)
-	}
-	if err != nil {
-		fmt.Fprintln(stderr, err)
-		return 1
-	}
-	effective, source := selected, "doctor probing"
-	if native != "" {
-		effective, source = native, "magpie native_endpoints"
-	}
-	if provider.Protocol != "" {
-		effective, source = provider.Protocol, "configured protocol"
-	}
-	fmt.Fprintf(stdout, "model: %s\nprovider: %s\nselected protocol: %s (%s)\n", modelID, provider.Name, effective, source)
-	if effective != selected {
-		fmt.Fprintf(stdout, "doctor probing would choose: %s\n", selected)
-	}
-	for _, r := range results {
+		modelSettings, _ := store.LookupModelSettings(cfg.Models, candidate, modelID)
+		if modelSettings.Protocol != "" {
+			provider.Protocol = modelSettings.Protocol
+		}
+		var results []store.DoctorResult
+		var selected string
 		if *quick {
-			fmt.Fprintf(stdout, "%s: system=%v tools=%v", r.Protocol, r.SystemOK, r.ToolsOK)
+			results, selected, err = llm.QuickProbe(ctx, provider, modelID)
 		} else {
-			fmt.Fprintf(stdout, "%s: system=%v tools=%v cache=%v", r.Protocol, r.SystemOK, r.ToolsOK, r.CacheOK)
+			results, selected, err = llm.Doctor(ctx, provider, modelID)
 		}
-		if r.Error != "" {
-			fmt.Fprintf(stdout, " (%s)", r.Error)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
 		}
-		fmt.Fprintln(stdout)
+		effective, source := selected, "doctor probing"
+		if native != "" {
+			effective, source = native, "magpie native_endpoints"
+		}
+		if provider.Protocol != "" {
+			effective, source = provider.Protocol, "configured protocol"
+		}
+		fmt.Fprintf(stdout, "model: %s\nprovider: %s\nselected protocol: %s (%s)\n", modelID, provider.Name, effective, source)
+		if effective != selected {
+			fmt.Fprintf(stdout, "doctor probing would choose: %s\n", selected)
+		}
+		for _, r := range results {
+			if *quick {
+				fmt.Fprintf(stdout, "%s: system=%v tools=%v", r.Protocol, r.SystemOK, r.ToolsOK)
+			} else {
+				fmt.Fprintf(stdout, "%s: system=%v tools=%v cache=%v", r.Protocol, r.SystemOK, r.ToolsOK, r.CacheOK)
+			}
+			if r.Error != "" {
+				fmt.Fprintf(stdout, " (%s)", r.Error)
+			}
+			fmt.Fprintln(stdout)
+		}
 	}
 	if accessErr != nil {
 		return 1
