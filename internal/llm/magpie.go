@@ -440,6 +440,11 @@ func ResolveModel(model string, providers []Provider) (Provider, string, error) 
 			return p, modelID, nil
 		}
 	}
+	// When an unnamed single default provider is configured, treat vendor/model
+	// without a "//" escape directly as the upstream model ID.
+	if len(providers) == 1 && providers[0].Name == "" {
+		return providers[0], model, nil
+	}
 	return Provider{}, "", unknownModelProvider(name)
 }
 
@@ -479,9 +484,21 @@ func NativeProtocol(model string, endpoints []string) string {
 }
 
 func GuessProtocol(model string) string {
-	lower := strings.ToLower(model)
+	lower := strings.ToLower(strings.TrimSpace(model))
+	base := lower
+	if idx := strings.LastIndex(base, "/"); idx >= 0 {
+		base = base[idx+1:]
+	}
 	if strings.Contains(lower, "claude") || strings.Contains(lower, "minimax") {
 		return ProtocolAnthropic
 	}
-	return ProtocolOpenAIResponses
+	if strings.HasPrefix(base, "gpt-") || strings.HasPrefix(base, "chatgpt-") ||
+		strings.HasPrefix(base, "codex") || strings.Contains(base, "-codex") ||
+		base == "o1" || strings.HasPrefix(base, "o1-") ||
+		base == "o3" || strings.HasPrefix(base, "o3-") ||
+		base == "o4" || strings.HasPrefix(base, "o4-") ||
+		strings.HasPrefix(base, "computer-use") {
+		return ProtocolOpenAIResponses
+	}
+	return ProtocolOpenAIChat
 }

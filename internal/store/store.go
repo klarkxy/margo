@@ -182,8 +182,26 @@ type LabelsConfig struct {
 }
 
 type ModelSettings struct {
+	Protocol    string `json:"protocol,omitempty"`
 	Effort      string `json:"effort,omitempty"`
 	IdleTimeout string `json:"idle_timeout,omitempty"`
+}
+
+func LookupModelSettings(models map[string]ModelSettings, selection, bareModelID string) (ModelSettings, string) {
+	if len(models) == 0 {
+		return ModelSettings{}, ""
+	}
+	if selection != "" {
+		if ms, ok := models[selection]; ok {
+			return ms, selection
+		}
+	}
+	if bareModelID != "" && bareModelID != selection {
+		if ms, ok := models[bareModelID]; ok {
+			return ms, bareModelID
+		}
+	}
+	return ModelSettings{}, ""
 }
 
 type Config struct {
@@ -680,6 +698,14 @@ func validateConfig(cfg Config) error {
 		}
 	}
 	for model, settings := range cfg.Models {
+		switch settings.Protocol {
+		case "", ProtocolOpenAIChat, ProtocolOpenAIResponses, ProtocolAnthropic:
+		default:
+			return fmt.Errorf("models[%q]: unsupported protocol %q (use %s, %s, or %s)", model, settings.Protocol, ProtocolOpenAIChat, ProtocolOpenAIResponses, ProtocolAnthropic)
+		}
+		if settings.Effort != "" && settings.Effort != "low" && settings.Effort != "medium" && settings.Effort != "high" {
+			return fmt.Errorf("models[%q]: invalid effort %q (must be low, medium, or high)", model, settings.Effort)
+		}
 		if _, err := parseRunDuration(settings.IdleTimeout, fmt.Sprintf("models[%q].idle_timeout", model)); err != nil {
 			return err
 		}

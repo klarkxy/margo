@@ -2,6 +2,7 @@ package store
 
 import (
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -44,17 +45,14 @@ func ResolveRun(cfg Config, repo *RepoConfig, person *PersonConfig, flags RunFla
 		return RunSettings{}, fmt.Errorf("no model configured; run margo models or pass --model")
 	}
 
-	var modelSettings ModelSettings
-	if cfg.Models != nil {
-		modelSettings = cfg.Models[settings.Model]
-	}
+	modelSettings, modelKey := LookupModelSettings(cfg.Models, settings.Model, bareModelIDForSettings(settings.Model, cfg.Providers))
 	settings.Effort = firstRunString(flags.Effort, repoEffort(repo), personEffort(person), modelSettings.Effort, cfg.Effort)
 
 	idleValue := cfg.IdleTimeout
 	idleField := "idle_timeout"
 	if modelSettings.IdleTimeout != "" {
 		idleValue = modelSettings.IdleTimeout
-		idleField = fmt.Sprintf("models[%q].idle_timeout", settings.Model)
+		idleField = fmt.Sprintf("models[%q].idle_timeout", modelKey)
 	}
 	idle, err := parseRunDuration(idleValue, idleField)
 	if err != nil {
@@ -198,4 +196,23 @@ func ResolveWatch(cfg Config) (WatchSettings, error) {
 	settings.KeepDays = logs.KeepDays
 	settings.Logs = logs
 	return settings, nil
+}
+
+func bareModelIDForSettings(selection string, providers []ProviderConfig) string {
+	if trimmed, ok := strings.CutPrefix(selection, "//"); ok {
+		return trimmed
+	}
+	prefix, rest, ok := strings.Cut(selection, "/")
+	if !ok || prefix == "" || rest == "" {
+		return selection
+	}
+	if prefix == LocalMagpieProviderName && len(providers) == 0 {
+		return rest
+	}
+	for _, p := range providers {
+		if p.Name == prefix {
+			return rest
+		}
+	}
+	return selection
 }
