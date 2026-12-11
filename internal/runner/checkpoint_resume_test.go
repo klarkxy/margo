@@ -77,6 +77,7 @@ func writeOpenAIChatTextSSE(w http.ResponseWriter, text string, promptTokens, co
 }
 
 func TestExecuteReviewPoolPartialStageFailoverResumesAndAccumulatesUsage(t *testing.T) {
+	store.IsolateUserDirsForTest(t)
 	t.Cleanup(store.SetConfigDirForTest(t.TempDir()))
 	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
 	secret.UseMemoryForTest(t)
@@ -207,11 +208,13 @@ func TestExecuteReviewPoolPartialStageFailoverResumesAndAccumulatesUsage(t *test
 	}
 }
 
-func TestExecuteReviewFreshPurgesOnlyFirstCandidate(t *testing.T) {
+func TestExecuteReviewFreshPurgesFirstRunningCandidateAndPreservesLaterFailover(t *testing.T) {
+	store.IsolateUserDirsForTest(t)
 	t.Cleanup(store.SetConfigDirForTest(t.TempDir()))
 	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
 	secret.UseMemoryForTest(t)
 	llm.ResetPoolCursorsForTest()
+	t.Setenv("MARGO_UNSET_TEST_KEY", "")
 
 	cpDir := t.TempDir()
 	cpStore := review.NewCheckpointStore(cpDir)
@@ -219,11 +222,11 @@ func TestExecuteReviewFreshPurgesOnlyFirstCandidate(t *testing.T) {
 
 	var mu sync.Mutex
 	seedSurvey := 0
-	// Seed a partial checkpoint on disk (survey succeeds, planner fails).
+	// Seed a partial checkpoint on disk (survey succeeds, planner fails with non-retried failover-eligible HTTP error).
 	seedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
 		if strings.Contains(string(raw), "plan the review") {
-			http.Error(w, `{"error":{"message":"overloaded"}}`, http.StatusServiceUnavailable)
+			http.Error(w, `{"error":{"message":"quota exceeded"}}`, http.StatusPaymentRequired)
 			return
 		}
 		mu.Lock()
@@ -249,15 +252,16 @@ func TestExecuteReviewFreshPurgesOnlyFirstCandidate(t *testing.T) {
 		t.Fatalf("expected 1 seeded checkpoint file, got %d", len(entries))
 	}
 
-	// Now run ExecuteReview with Fresh: true across a 2-model pool:
-	// - Primary (i == 0) MUST wipe the stale checkpoint and re-run survey, then fail planner with 503.
-	// - Backup (i == 1) MUST NOT wipe Primary's new survey checkpoint (Fresh && i == 0 is false for i == 1)!
+	// Run ExecuteReview with Fresh: true across a 3-model pool:
+	// - Candidate 0 (unconfigured/m0) fails ClientForModel before review.Run is ever called.
+	// - Candidate 1 (p1/m1) is the FIRST candidate to enter review.Run: it MUST purge the stale checkpoint and re-run survey, then fail planner with 402.
+	// - Candidate 2 (p2/m2) MUST NOT purge Candidate 1's new survey checkpoint!
 	primarySurvey := 0
 	backupSurvey := 0
 	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
 		if strings.Contains(string(raw), "plan the review") {
-			http.Error(w, `{"error":{"message":"overloaded"}}`, http.StatusServiceUnavailable)
+			http.Error(w, `{"error":{"message":"quota exceeded"}}`, http.StatusPaymentRequired)
 			return
 		}
 		mu.Lock()
@@ -288,13 +292,14 @@ func TestExecuteReviewFreshPurgesOnlyFirstCandidate(t *testing.T) {
 	_ = secret.Set("p2", "sk-2")
 	cfg := store.DefaultConfig()
 	cfg.Providers = []store.ProviderConfig{
+		{Name: "unconfigured", Protocol: store.ProtocolOpenAIChat, BaseURL: "https://missing.example/v1", APIKeyEnv: "MARGO_UNSET_TEST_KEY"},
 		{Name: "p1", Protocol: store.ProtocolOpenAIChat, BaseURL: primary.URL + "/v1"},
 		{Name: "p2", Protocol: store.ProtocolOpenAIChat, BaseURL: backup.URL + "/v1"},
 	}
 	cfg.Pools = map[string]store.PoolConfig{
 		"freshpool": {
 			Strategy: store.PoolStrategyFailover,
-			Models:   []string{"p1/m1", "p2/m2"},
+			Models:   []string{"unconfigured/m0", "p1/m1", "p2/m2"},
 		},
 	}
 
@@ -309,6 +314,6 @@ func TestExecuteReviewFreshPurgesOnlyFirstCandidate(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	if primarySurvey != 1 || backupSurvey != 0 {
-		t.Fatalf("primarySurvey=%d backupSurvey=%d, want 1 and 0 (Fresh purges only candidate 0)", primarySurvey, backupSurvey)
+		t.Fatalf("primarySurvey=%d backupSurvey=%d, want 1 and 0 (Fresh purges first running candidate and preserves later failover)", primarySurvey, backupSurvey)
 	}
 }

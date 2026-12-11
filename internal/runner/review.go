@@ -99,6 +99,7 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 		}
 	}
 	var cumulativeUsage llm.Usage
+	freshPending := opts.Fresh
 
 	for i, candidate := range candidates {
 		activeSource := formatCandidateSource(opts.ModelSource, poolKey, candidate)
@@ -125,6 +126,8 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 			effort, idleTimeout = resolveMemberDefaults(cfg, candidate, opts)
 		}
 
+		runFresh := freshPending
+		freshPending = false
 		res, err := review.Run(ctx, review.Options{
 			Input:           input,
 			Client:          resolved.Client,
@@ -141,7 +144,7 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 			Timeout:         opts.Timeout,
 			Progress:        opts.Progress,
 			Checkpoints:     cpStore,
-			Fresh:           opts.Fresh && i == 0,
+			Fresh:           runFresh,
 			RetryIncomplete: (i+1 < len(candidates)) || opts.RetriesRemaining > 0,
 			DebugLogs:       logSettings.Debug,
 		})

@@ -181,6 +181,7 @@ func setupEngineCheckpointRepo(t *testing.T) (localDir, baseSHA, headSHA string)
 }
 
 func TestEngineRunnerExecutorResumesCheckpointAcrossRetryWithDeltaUsage(t *testing.T) {
+	store.IsolateUserDirsForTest(t)
 	t.Cleanup(store.SetConfigDirForTest(t.TempDir()))
 	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
 	secret.UseMemoryForTest(t)
@@ -317,9 +318,10 @@ func TestEngineRunnerExecutorResumesCheckpointAcrossRetryWithDeltaUsage(t *testi
 		t.Fatal(err)
 	}
 
-	// Wait for Attempt 0 to fail transiently on d2.
+	// Wait for Attempt 0 to fail transiently on d2 (agent.callWithRetries sleeps 2s+4s+8s=14s on 503,
+	// plus Windows git.exe worktree overhead, so allow a generous 60s ceiling).
 	var att0 AttemptView
-	deadline := time.Now().Add(15 * time.Second)
+	deadline := time.Now().Add(60 * time.Second)
 	for time.Now().Before(deadline) {
 		v, ok := eng.Attempt(att0ID)
 		if ok && v.Outcome != "" {
@@ -342,7 +344,7 @@ func TestEngineRunnerExecutorResumesCheckpointAcrossRetryWithDeltaUsage(t *testi
 	clock.Advance(policy.Backoff(1) + time.Second)
 
 	var att1 AttemptView
-	deadline = time.Now().Add(15 * time.Second)
+	deadline = time.Now().Add(60 * time.Second)
 	for time.Now().Before(deadline) {
 		snap := eng.Snapshot()
 		for _, pv := range snap.PRs {

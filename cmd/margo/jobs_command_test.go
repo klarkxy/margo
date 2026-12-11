@@ -297,6 +297,10 @@ func TestJobsRetryClearsFreshByDefaultAndHonorsFreshFlag(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &retried); err != nil {
 		t.Fatal(err)
 	}
+	started1 := fixture.harness.AwaitStarted()
+	if started1.ID != retried.AttemptID {
+		t.Fatalf("started %q, want %q", started1.ID, retried.AttemptID)
+	}
 	attDefault, ok := fixture.harness.Engine.Attempt(retried.AttemptID)
 	if !ok || attDefault.Params == nil || attDefault.Params.Fresh {
 		t.Fatalf("expected default jobs retry to clear Fresh=false so checkpoint resumes, got %+v", attDefault.Params)
@@ -313,8 +317,13 @@ func TestJobsRetryClearsFreshByDefaultAndHonorsFreshFlag(t *testing.T) {
 	if err := json.Unmarshal([]byte(out2), &retriedFresh); err != nil {
 		t.Fatal(err)
 	}
+	started2 := fixture.harness.AwaitStarted()
+	if started2.ID != retriedFresh.AttemptID {
+		t.Fatalf("started %q, want %q", started2.ID, retriedFresh.AttemptID)
+	}
 	attFresh, ok := fixture.harness.Engine.Attempt(retriedFresh.AttemptID)
 	if !ok || attFresh.Params == nil || !attFresh.Params.Fresh {
 		t.Fatalf("expected jobs retry --fresh to set Fresh=true, got %+v", attFresh.Params)
 	}
+	fixture.harness.FinishAndWait(retriedFresh.AttemptID, engine.ExecResult{})
 }
