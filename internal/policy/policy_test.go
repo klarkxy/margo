@@ -750,3 +750,31 @@ func TestShouldAutoPostRespectsPausedBlockedAndHold(t *testing.T) {
 		t.Fatalf("held autopost = %v %v", ok, reason)
 	}
 }
+
+func TestBreakerSetPerEndpointIsolationAndPoolAvailability(t *testing.T) {
+	set := NewBreakerSet()
+	at := testNow
+	for i := range 3 {
+		set.Record("p1/flaky", ErrClassProviderTransient, at.Add(time.Duration(i)*time.Minute))
+	}
+	checkAt := at.Add(2 * time.Minute)
+	if set.IsHealthy("p1/flaky", checkAt) {
+		t.Fatal("p1/flaky should be open after 3 transient failures")
+	}
+	if !set.IsHealthy("p2/healthy", checkAt) {
+		t.Fatal("p2/healthy must remain unaffected by p1/flaky")
+	}
+	// A pool containing both p1/flaky and p2/healthy stays dispatchable (zero OpenUntil)
+	if until := set.OpenUntilForCandidates([]string{"p1/flaky", "p2/healthy"}, checkAt); !until.IsZero() {
+		t.Fatalf("pool with healthy backup blocked until %v", until)
+	}
+	// If p2/healthy also trips 1 minute later, pool waits until the EARLIEST recovery (p1/flaky)
+	for i := range 3 {
+		set.Record("p2/healthy", ErrClassProviderTransient, at.Add(time.Duration(i+1)*time.Minute))
+	}
+	bothAt := at.Add(3 * time.Minute)
+	wantEarliest := at.Add(2 * time.Minute).Add(5 * time.Minute)
+	if until := set.OpenUntilForCandidates([]string{"p1/flaky", "p2/healthy"}, bothAt); !until.Equal(wantEarliest) {
+		t.Fatalf("all-open pool OpenUntil = %v, want earliest %v", until, wantEarliest)
+	}
+}

@@ -18,6 +18,22 @@ import (
 )
 
 func ValidateModelSelection(cfg store.Config, model string) error {
+	if store.IsPoolSyntax(model) {
+		members, _, _, err := store.ExpandModelCandidates(cfg, model)
+		if err != nil {
+			return err
+		}
+		for _, member := range members {
+			if err := validateConcreteModelSelection(cfg, member); err != nil {
+				return fmt.Errorf("pool %s member %q: %w", model, member, err)
+			}
+		}
+		return nil
+	}
+	return validateConcreteModelSelection(cfg, model)
+}
+
+func validateConcreteModelSelection(cfg store.Config, model string) error {
 	name, _, err := splitModelSelection(model)
 	if err != nil || name == "" {
 		return err

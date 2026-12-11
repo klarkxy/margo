@@ -10,11 +10,15 @@ import (
 )
 
 type ExplainScope struct {
-	Repo        *RepoConfig
-	RepoIndex   int
-	Person      *PersonConfig
-	PersonIndex int
-	Flags       RunFlags
+	Repo              *RepoConfig
+	RepoIndex         int
+	Person            *PersonConfig
+	PersonIndex       int
+	RepoName          string
+	RepoPath          string
+	Author            string
+	AuthorAssociation string
+	Flags             RunFlags
 }
 
 type EffectiveSetting struct {
@@ -26,22 +30,6 @@ type EffectiveSetting struct {
 }
 
 func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
-	repo := scope.Repo
-	person := scope.Person
-	flags := scope.Flags
-	repoSource := ""
-	if repo != nil {
-		label := repo.Name
-		if label == "" {
-			label = repo.Path
-		}
-		repoSource = fmt.Sprintf("repos[%d] (%s)", scope.RepoIndex, label)
-	}
-	personSource := ""
-	if person != nil {
-		personSource = fmt.Sprintf("people[%d] (%s)", scope.PersonIndex, person.Login)
-	}
-
 	var out []EffectiveSetting
 	add := func(key, value, source, explicit string) {
 		out = append(out, EffectiveSetting{Key: key, Value: value, Source: source, Explicit: explicit})
@@ -54,59 +42,47 @@ func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
 		return d.String()
 	}
 
-	run, runErr := ResolveRun(cfg, repo, person, flags)
-	model := run.Model
-	modelSource := "config"
-	modelExplicit := cfg.Model
-	switch {
-	case flags.Model != "":
-		modelSource, modelExplicit = "flag", flags.Model
-	case repo != nil && repo.Model != "":
-		modelSource, modelExplicit = repoSource, repo.Model
-	case person != nil && person.Model != "":
-		modelSource, modelExplicit = personSource, person.Model
-	case cfg.Model == "":
-		model, modelSource, modelExplicit = "", "default", ""
+	runScope := RunScope{
+		Repo:              scope.Repo,
+		RepoIndex:         scope.RepoIndex,
+		Person:            scope.Person,
+		PersonIndex:       scope.PersonIndex,
+		RepoName:          scope.RepoName,
+		RepoPath:          scope.RepoPath,
+		Author:            scope.Author,
+		AuthorAssociation: scope.AuthorAssociation,
+		Flags:             scope.Flags,
 	}
-	add("model", model, modelSource, modelExplicit)
-	if runErr != nil && model == "" {
-		out[len(out)-1].Value = "(unconfigured)"
+	run, runErr := ResolveRunFor(cfg, runScope)
+
+	if runErr != nil && run.Model == "" {
+		// Re-run with a synthetic fallback model so non-model settings still explain cleanly.
+		fallbackCfg := cfg
+		fallbackCfg.Model = "_unconfigured_"
+		fallbackRun, _ := ResolveRunFor(fallbackCfg, runScope)
+		add("model", "(unconfigured)", "default", "")
+		// Reset effort/idle if they only existed via fallback.
+		run = fallbackRun
+		run.Model = ""
+	} else {
+		modelNote := ""
+		if poolName, ok := ParsePoolRef(run.Model); ok {
+			if pool, _, found := LookupPool(cfg.Pools, poolName); found {
+				modelNote = fmt.Sprintf("pool strategy=%s: %s", pool.EffectiveStrategy(), strings.Join(pool.Models, " -> "))
+			}
+		}
+		out = append(out, EffectiveSetting{
+			Key:      "model",
+			Value:    run.Model,
+			Source:   run.ModelExplain,
+			Explicit: run.ModelExplicit,
+			Note:     modelNote,
+		})
 	}
 
-	modelSettings, modelKey := LookupModelSettings(cfg.Models, model, bareModelIDForSettings(model, cfg.Providers))
-
-	effort, effortSource, effortExplicit := "", "default", ""
-	switch {
-	case flags.Effort != "":
-		effort, effortSource, effortExplicit = flags.Effort, "flag", flags.Effort
-	case repo != nil && repo.Effort != "":
-		effort, effortSource, effortExplicit = repo.Effort, repoSource, repo.Effort
-	case person != nil && person.Effort != "":
-		effort, effortSource, effortExplicit = person.Effort, personSource, person.Effort
-	case modelSettings.Effort != "":
-		effort, effortSource, effortExplicit = modelSettings.Effort, fmt.Sprintf("models[%q]", modelKey), modelSettings.Effort
-	case cfg.Effort != "":
-		effort, effortSource, effortExplicit = cfg.Effort, "config", cfg.Effort
-	}
-	add("effort", effort, effortSource, effortExplicit)
-
-	plan, planSource, planExplicit := "survey", "default", ""
-	switch {
-	case flags.Plan != "":
-		plan, planSource, planExplicit = flags.Plan, "flag", flags.Plan
-	case cfg.Plan != "":
-		plan, planSource, planExplicit = cfg.Plan, "config", cfg.Plan
-	}
-	add("plan", plan, planSource, planExplicit)
-
-	intensity, intensitySource, intensityExplicit := IntensityLight, "default", ""
-	switch {
-	case flags.Intensity != "":
-		intensity, intensitySource, intensityExplicit = flags.Intensity, "flag", flags.Intensity
-	case cfg.Intensity != "":
-		intensity, intensitySource, intensityExplicit = cfg.Intensity, "config", cfg.Intensity
-	}
-	add("intensity", intensity, intensitySource, intensityExplicit)
+	add("effort", run.Effort, run.EffortSource, run.EffortExplicit)
+	add("plan", run.Plan, run.PlanSource, run.PlanExplicit)
+	add("intensity", run.Intensity, run.IntensitySource, run.IntensityExplicit)
 
 	concurrency, concSource, concExplicit := 2, "default", ""
 	if cfg.Concurrency > 0 {
@@ -120,22 +96,8 @@ func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
 	}
 	add("process_priority", priority, prioSource, prioExplicit)
 
-	timeout, timeoutSource, timeoutExplicit := time.Duration(0), "default", ""
-	if flags.Timeout != "" {
-		timeout, timeoutSource, timeoutExplicit = run.Timeout, "flag", flags.Timeout
-	} else if cfg.Timeout != "" {
-		timeout, timeoutSource, timeoutExplicit = run.Timeout, "config", cfg.Timeout
-	}
-	add("timeout", duration(timeout, "no limit"), timeoutSource, timeoutExplicit)
-
-	idle, idleSource, idleExplicit := 2*time.Minute, "default", ""
-	switch {
-	case modelSettings.IdleTimeout != "":
-		idle, idleSource, idleExplicit = run.IdleTimeout, fmt.Sprintf("models[%q]", modelKey), modelSettings.IdleTimeout
-	case cfg.IdleTimeout != "":
-		idle, idleSource, idleExplicit = run.IdleTimeout, "config", cfg.IdleTimeout
-	}
-	add("idle_timeout", duration(idle, "no limit"), idleSource, idleExplicit)
+	add("timeout", duration(run.Timeout, "no limit"), run.TimeoutSource, run.TimeoutExplicit)
+	add("idle_timeout", duration(run.IdleTimeout, "no limit"), run.IdleSource, run.IdleExplicit)
 
 	language, langSource, langExplicit := "zh", "default", ""
 	if cfg.Language != "" {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/klarkxy/margo/internal/gh"
@@ -623,4 +624,84 @@ func (b *Breaker) OpenUntil(now time.Time) time.Time {
 		return until
 	}
 	return time.Time{}
+}
+
+type BreakerSet struct {
+	mu       sync.Mutex
+	breakers map[string]*Breaker
+}
+
+func NewBreakerSet() *BreakerSet {
+	return &BreakerSet{breakers: map[string]*Breaker{}}
+}
+
+func normalizeEndpointKey(endpoint string) string {
+	key := strings.TrimSpace(endpoint)
+	if key == "" {
+		return "(default)"
+	}
+	return key
+}
+
+func (s *BreakerSet) Record(endpoint string, class ErrorClass, at time.Time) {
+	if s == nil {
+		return
+	}
+	key := normalizeEndpointKey(endpoint)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, ok := s.breakers[key]
+	if !ok {
+		if class == "" || class != ErrClassProviderTransient {
+			return
+		}
+		b = NewBreaker()
+		s.breakers[key] = b
+	}
+	b.Record(class, at)
+}
+
+func (s *BreakerSet) OpenUntil(endpoint string, now time.Time) time.Time {
+	if s == nil {
+		return time.Time{}
+	}
+	key := normalizeEndpointKey(endpoint)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, ok := s.breakers[key]
+	if !ok {
+		return time.Time{}
+	}
+	return b.OpenUntil(now)
+}
+
+func (s *BreakerSet) IsHealthy(endpoint string, now time.Time) bool {
+	return s.OpenUntil(endpoint, now).IsZero()
+}
+
+// OpenUntilForCandidates returns zero if at least one candidate endpoint is
+// healthy (closed breaker). If every candidate endpoint is currently open, it
+// returns the earliest cooldown expiry so scheduling wakes as soon as the
+// first candidate recovers.
+func (s *BreakerSet) OpenUntilForCandidates(endpoints []string, now time.Time) time.Time {
+	if s == nil || len(endpoints) == 0 {
+		return s.OpenUntil("", now)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var earliest time.Time
+	for _, ep := range endpoints {
+		b, ok := s.breakers[normalizeEndpointKey(ep)]
+		if !ok {
+			return time.Time{}
+		}
+		until := b.OpenUntil(now)
+		if until.IsZero() {
+			return time.Time{}
+		}
+		if earliest.IsZero() || until.Before(earliest) {
+			earliest = until
+		}
+	}
+	return earliest
 }
