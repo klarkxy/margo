@@ -665,45 +665,12 @@ func (m *Model) reposPage(c *ui.Context) {
 										})
 									})
 									ui.Box(c).FillWidth().Height(1).Background(pal.Border)
-									ui.Text(c, m.Text("cfgPeopleSec")).FontSize(11.5).Bold().TextColor(pal.Muted)
-									rmP := -1
-									for i, p := range m.cfgForm.People {
-										ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-											dohnaCodePill(c, "@"+p.Login)
-											ui.Text(c, p.Model).FontSize(11.5).Bold().TextColor(pal.Text).Grow(1)
-											if dohnaButtonSmall(c, m.Text("cfgDelete"), variantDanger).Clicked() {
-												rmP = i
-											}
-										})
-									}
-									if rmP >= 0 {
-										m.cfgForm.People = append(m.cfgForm.People[:rmP], m.cfgForm.People[rmP+1:]...)
-										m.autoSaveForm()
-									}
-									ui.Row(c).FillWidth().Gap(6).Wrap().Children(func() {
-										if dohnaField(c, "", &m.cfgForm.NewPersonLogin, "@login").Changed() {
-											m.cfgEditRev++
-										}
-										m.modelPicker(c, "person-new", orDefault(m.cfgForm.NewPersonModel, m.cfgForm.Model), true, func(next string) {
-											m.cfgForm.NewPersonModel = next
-										})
-										if dohnaButtonSmall(c, "+ "+m.Text("cfgAddPerson"), variantMagenta).Clicked() && strings.TrimSpace(m.cfgForm.NewPersonLogin) != "" {
-											pModel := strings.TrimSpace(m.cfgForm.NewPersonModel)
-											if pModel == "" {
-												pModel = strings.TrimSpace(m.cfgForm.Model)
-											}
-											m.cfgForm.People = append(m.cfgForm.People, store.PersonConfig{
-												Login: strings.TrimPrefix(strings.TrimSpace(m.cfgForm.NewPersonLogin), "@"),
-												Model: pModel,
-											})
-											m.cfgForm.NewPersonLogin = ""
-											m.cfgForm.NewPersonModel = ""
-											m.autoSaveForm()
-										}
-									})
+									m.configPeopleSection(c, pal)
 								})
 							}
 						})
+
+					m.configRoutesSection(c, pal)
 				})
 
 				ui.Column(c).Grow(1).MinWidth(340).Gap(12).Children(func() {
@@ -1594,31 +1561,34 @@ func (m *Model) configSubModel(c *ui.Context) {
 	}
 
 	selection := strings.TrimSpace(m.cfgForm.Model)
-	selectionValid := selection != "" && validModelSelectionLocal(m.cfgForm.Providers, statuses, m.cfgBase.AllowLocalMagpie, selection)
-	defaultProvider, defaultModelID := splitSelectionDefault(m.cfgForm.Providers, statuses, m.cfgBase.AllowLocalMagpie, selection)
+	selectionValid := selection != "" && validModelOrPoolSelectionLocal(m.cfgForm.Providers, m.cfgForm.Pools, statuses, m.cfgBase.AllowLocalMagpie, selection)
+	defaultProvider, defaultModelID, isPoolSelection := splitSelectionWithPools(m.cfgForm.Providers, m.cfgForm.Pools, statuses, m.cfgBase.AllowLocalMagpie, selection)
 	activeDefaultProvider := ""
-	if selectionValid {
+	if selectionValid && !isPoolSelection {
 		activeDefaultProvider = defaultProvider
 	}
 	selectedName := m.resolveSelectedProvider(orderedProviders, defaultProvider)
 
-	ui.Row(c).FillWidth().Gap(14).AlignItems(ui.Start).Children(func() {
-		// Left master column: provider list + mainstream official quick-add templates.
-		m.configModelProviderSidebar(c, pal, orderedProviders, selectedName, activeDefaultProvider, statusErr)
+	ui.Column(c).FillWidth().Gap(14).Children(func() {
+		ui.Row(c).FillWidth().Gap(14).AlignItems(ui.Start).Children(func() {
+			// Left master column: provider list + mainstream official quick-add templates.
+			m.configModelProviderSidebar(c, pal, orderedProviders, selectedName, activeDefaultProvider, statusErr)
 
-		// Right detail column: add form or selected provider's linear 3-step config card.
-		ui.Column(c).Grow(1).MinWidth(320).Gap(12).Children(func() {
-			if m.customProvOpen {
-				m.configModelAddForm(c, pal)
-			} else if selectedName == "" {
-				m.configModelEmptyCard(c, pal)
-			} else {
-				m.configModelProviderDetail(c, pal, selectedName, statuses, activeDefaultProvider, defaultModelID, selection)
-			}
-			if err := m.ActionError(); err != nil {
-				ui.Text(c, firstLine(err.Error())).FontSize(11).TextColor(dohnaCoral).MaxLines(3)
-			}
+			// Right detail column: add form or selected provider's linear 3-step config card.
+			ui.Column(c).Grow(1).MinWidth(320).Gap(12).Children(func() {
+				if m.customProvOpen {
+					m.configModelAddForm(c, pal)
+				} else if selectedName == "" {
+					m.configModelEmptyCard(c, pal)
+				} else {
+					m.configModelProviderDetail(c, pal, selectedName, statuses, activeDefaultProvider, defaultModelID, selection)
+				}
+				if err := m.ActionError(); err != nil {
+					ui.Text(c, firstLine(err.Error())).FontSize(11).TextColor(dohnaCoral).MaxLines(3)
+				}
+			})
 		})
+		m.configModelPoolsSection(c, pal)
 	})
 }
 
@@ -1827,7 +1797,7 @@ func (m *Model) configModelProviderDetail(c *ui.Context, pal dohnaPalette, selec
 		}
 
 		// Invalid legacy model notice (if current default model points to an unconfigured provider)
-		if selection != "" && !validModelSelectionLocal(m.cfgForm.Providers, statuses, m.cfgBase.AllowLocalMagpie, selection) {
+		if selection != "" && !validModelOrPoolSelectionLocal(m.cfgForm.Providers, m.cfgForm.Pools, statuses, m.cfgBase.AllowLocalMagpie, selection) {
 			badProvider, _, err := llm.ParseModelSelection(selection)
 			if err != nil || badProvider == "" {
 				badProvider = "(invalid)"
@@ -1967,22 +1937,28 @@ func (m *Model) configModelProviderDetail(c *ui.Context, pal dohnaPalette, selec
 				}
 			} else if loading {
 				ui.Text(c, m.Text("modelLoading")).FontSize(11.5).TextColor(pal.Muted)
-			} else {
-				if modelsErr != nil {
-					ui.Text(c, m.friendlyModelsError(modelsErr)).FontSize(11).TextColor(dohnaCoral).MaxLines(2)
-				}
-				manualKey := target + ":manual"
-				manual := m.modelPickerText[manualKey]
-				ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-					field := dohnaField(c, "", &manual, "model-id")
-					if field.Changed() {
-						m.modelPickerText[manualKey] = manual
-					}
-					if dohnaButtonSmall(c, m.Text("providerSetDefaultModel"), variantPrimary).Clicked() && strings.TrimSpace(manual) != "" {
-						m.chooseModel(target, selectedName, manual, applyDefault)
-					}
-				})
 			}
+			if !loading && modelsErr != nil {
+				ui.Text(c, m.friendlyModelsError(modelsErr)).FontSize(11).TextColor(dohnaCoral).MaxLines(2)
+			}
+			if len(options) > 0 {
+				ui.Text(c, m.Text("manualModelInputHint")).FontSize(10.5).TextColor(pal.Muted)
+			}
+			manualKey := target + ":manual"
+			manual := m.modelPickerText[manualKey]
+			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+				field := dohnaField(c, "", &manual, "model-id")
+				if field.Changed() {
+					m.modelPickerText[manualKey] = manual
+				}
+				btnVar := variantPrimary
+				if len(options) > 0 {
+					btnVar = variantSecondary
+				}
+				if dohnaButtonSmall(c, m.Text("providerSetDefaultModel"), btnVar).Clicked() && strings.TrimSpace(manual) != "" {
+					m.chooseModel(target, selectedName, manual, applyDefault)
+				}
+			})
 
 			if isDefaultProvider && defaultModelID != "" {
 				info := fmt.Sprintf(m.Text("providerActiveModel"), selectedName+" / "+defaultModelID)
@@ -2011,6 +1987,16 @@ func (m *Model) configModelProviderDetail(c *ui.Context, pal dohnaPalette, selec
 			} else {
 				ui.Text(c, m.Text("providerMagpieAutoProto")).FontSize(10.5).TextColor(pal.Muted)
 			}
+			activeModelForOverride := currentForProvider
+			if activeModelForOverride == "" {
+				activeModelForOverride = strings.TrimSpace(choice)
+			}
+			if activeModelForOverride == "" {
+				activeModelForOverride = strings.TrimSpace(m.modelPickerText[target+":manual"])
+			}
+			if activeModelForOverride != "" && status.KeySource != "magpie" {
+				m.configPerModelProtocolSection(c, pal, selectedName, activeModelForOverride)
+			}
 		})
 
 		// Step 3: Compact Connectivity Probe
@@ -2022,7 +2008,11 @@ func (m *Model) configModelProviderDetail(c *ui.Context, pal dohnaPalette, selec
 			probeModelID = strings.TrimSpace(m.modelPickerText[target+":manual"])
 		}
 		if probeModelID != "" {
-			m.configModelProbeSection(c, pal, selectedName, provCfg.Protocol, probeModelID)
+			effectiveProto := provCfg.Protocol
+			if override := m.getModelProtocolOverride(llm.FormatModelSelection(selectedName, probeModelID), probeModelID); override != "" {
+				effectiveProto = override
+			}
+			m.configModelProbeSection(c, pal, selectedName, effectiveProto, probeModelID)
 		}
 	})
 }

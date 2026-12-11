@@ -34,33 +34,86 @@ go install -ldflags=-H=windowsgui github.com/klarkxy/margo/cmd/margo-tray@latest
 go install github.com/klarkxy/margo/cmd/margo-tray@latest
 ```
 
-在本地源码目录执行 `go build ./cmd/margo` 与 `go build ./cmd/margo-tray`（Windows 加 `-ldflags -H=windowsgui`）可构建相同程序。Linux 下运行 `margo-tray` 需要 GTK 3 与图形会话，显示托盘图标还需 `libayatana-appindicator3-1`。图形启动器不会继承终端环境变量，请将模型密钥设为用户环境变量，或从已配置变量的终端启动 `margo-tray`。
+在本地源码目录执行 `go build ./cmd/margo` 与 `go build ./cmd/margo-tray`（Windows 加 `-ldflags -H=windowsgui`）可构建相同程序。Linux 下运行 `margo-tray` 需要 GTK 3 与图形会话，显示托盘图标还需 `libayatana-appindicator3-1`。图形启动器不会继承终端环境变量，可通过系统凭据库（`margo providers` 或 `margo-tray`）保存密钥、设置用户级环境变量，或从已配置变量的终端启动 `margo-tray`。
 
 ## 配置
 
-运行 `margo config path` 查看 `config.json` 路径，填入供应商与默认模型（格式为 `<供应商>/<模型 id>`；若首个供应商的模型 ID 本身含斜杠，前缀写 `//<模型 id>`）：
+通过 CLI 内置预设（`openai`、`anthropic`、`deepseek`、`gemini`、`openrouter`、`magpie`）或自定义网关地址即可接入模型供应商。Margo 不会把 API 密钥写入 `config.json`；可通过 `--key-stdin`（或 `margo-tray`）存入系统凭据库，或通过 `--key-env` 引用环境变量：
+
+```sh
+# 使用预设添加供应商并将密钥存入系统凭据库
+printf '%s\n' "$DEEPSEEK_API_KEY" | margo providers add --preset deepseek --key-stdin --model deepseek-chat
+
+# 添加多协议聚合网关（支持按模型家族自动推断协议）
+printf '%s\n' "$GATEWAY_KEY" | margo providers add upstream --url https://gateway.example.com/v1 --key-stdin
+
+# 检索模型、配置单仓库/单作者模型，或为特定模型指定协议覆盖
+margo models --filter claude
+margo models --set upstream/claude-sonnet-4-5 --protocol anthropic
+margo models --set upstream/deepseek-chat --repo owner/repo
+margo models --set upstream/deepseek-chat --author dependabot[bot]
+
+# 快速连通性探测（跳过 260 行提示词缓存双轮探测）或完整 doctor 检查
+margo doctor --quick
+margo doctor
+margo config validate
+```
+
+非回环地址供应商必须使用 `https://`。运行 `margo config path` 可查看 `config.json` 路径。
+
+### 模型池与声明式路由
+
+可将跨供应商的多个模型组合为 `@<池名称>` 模型池，支持主备容灾（`failover`）与均衡轮询（`round_robin`）。单轮审查内部固定使用同一个池成员以保持 L0-L2 提示词缓存命中；当上游报错或触发按端点隔离的熔断器时，会在尝试边界自动切换到健康备选模型：
+
+```sh
+margo pools add daily upstream/deepseek-chat deepseek/deepseek-chat --strategy failover --set-default
+margo pools add heavy upstream/claude-opus-4-1 --strategy failover --effort high
+margo doctor --quick @daily
+```
+
+针对多组织、多仓库与不同类型提交者的分流需求，`config.json` 中的 `routes`（也可在 `margo-tray` 可视化编辑）按从上到下顺序逐字段叠加匹配（`repos` 通配与 `!` 排除 x `authors` `@login*` 通配或 `OWNER`、`MEMBER`、`COLLABORATOR`、`CONTRIBUTOR`、`FIRST_TIME_CONTRIBUTOR` 等 GitHub 角色），优先级高于传统的 `repos[]` 与 `people[]`：
 
 ```json
 {
-  "model": "deepseek/deepseek-flash",
-  "providers": [
+  "model": "@daily",
+  "pools": {
+    "daily": {
+      "strategy": "failover",
+      "models": ["upstream/deepseek-chat", "deepseek/deepseek-chat"]
+    },
+    "heavy": {
+      "strategy": "failover",
+      "models": ["upstream/claude-opus-4-1"],
+      "effort": "high"
+    }
+  },
+  "routes": [
     {
-      "name": "deepseek",
-      "protocol": "openai-chat",
-      "base_url": "https://api.deepseek.com/v1",
-      "api_key_env": "DEEPSEEK_API_KEY"
+      "name": "bots-fast",
+      "authors": ["@*bot*"],
+      "model": "deepseek/deepseek-chat",
+      "intensity": "light",
+      "effort": "low"
+    },
+    {
+      "name": "external-contributors",
+      "authors": ["CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR"],
+      "intensity": "heavy",
+      "effort": "high"
+    },
+    {
+      "name": "core-org",
+      "repos": ["my-org/*", "!my-org/legacy-*"],
+      "model": "@heavy"
     }
   ]
 }
 ```
 
-Margo 不会把 API 密钥落盘，非回环地址供应商必须使用 `https://`。在环境变量中导出密钥后，检查模型连通性与有效配置：
+可通过 `margo config explain` 追踪任意仓库、作者与角色组合下的最终生效参数及规则来源：
 
 ```sh
-export DEEPSEEK_API_KEY=...
-margo doctor
-margo config validate
-margo config explain
+margo config explain --repo my-org/service --author guest-dev --role CONTRIBUTOR
 ```
 
 只有 `margo pr`、`margo post`、`margo serve` 与 `margo-tray` 需要 GitHub 凭据。未设置 `github.user` 时按 `GH_TOKEN`、`GITHUB_TOKEN`、`gh auth token` 顺序读取；设置 `github.user` 后仅使用 `gh auth token --hostname github.com --user <user>`，修改后需重启服务生效。

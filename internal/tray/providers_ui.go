@@ -457,11 +457,35 @@ func (m *Model) chooseModel(target, provider, modelID string, apply func(string)
 }
 
 func (m *Model) modelPicker(c *ui.Context, target, current string, compact bool, apply func(string)) {
+	m.modelPickerWithOptions(c, target, current, compact, true, apply)
+}
+
+func (m *Model) modelPickerWithoutPools(c *ui.Context, target, current string, compact bool, apply func(string)) {
+	m.modelPickerWithOptions(c, target, current, compact, false, apply)
+}
+
+func (m *Model) modelPickerWithOptions(c *ui.Context, target, current string, compact, allowPools bool, apply func(string)) {
 	pal := dohnaPal(c)
 	m.ensureProviderStatuses()
 	statuses, _ := m.providerStateSnapshot()
 	providers := m.providerNames()
-	provider, modelID := splitSelectionDefault(m.cfgForm.Providers, statuses, m.cfgBase.AllowLocalMagpie, current)
+	poolNames := sortedPoolNames(m.cfgForm.Pools)
+	if allowPools && len(poolNames) > 0 {
+		ui.Row(c).FillWidth().Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, m.Text("poolQuickPick")).FontSize(11).Bold().TextColor(pal.Muted)
+			for _, poolName := range poolNames {
+				ref := "@" + poolName
+				v := variantSecondary
+				if strings.EqualFold(strings.TrimSpace(current), ref) {
+					v = variantCyan
+				}
+				if dohnaButtonStyled(c, ref, v, 8, 2.5, 10.5).Clicked() {
+					m.choosePool(target, ref, apply)
+				}
+			}
+		})
+	}
+	provider, modelID, _ := splitSelectionWithPools(m.cfgForm.Providers, m.cfgForm.Pools, statuses, m.cfgBase.AllowLocalMagpie, current)
 	if len(providers) == 0 {
 		ui.Text(c, m.Text("modelNoProviders")).FontSize(11.5).TextColor(dohnaCoral)
 		return
@@ -472,6 +496,7 @@ func (m *Model) modelPicker(c *ui.Context, target, current string, compact bool,
 		m.modelPickerText[currentStateKey] = current
 		m.modelPickerText[providerStateKey] = provider
 		m.modelPickerText[target] = modelID
+		m.modelPickerText[target+":manual"] = modelID
 	}
 	providerChoice := m.modelPickerText[providerStateKey]
 	if providerChoice == "" || !containsString(providers, providerChoice) {
@@ -511,7 +536,9 @@ func (m *Model) modelPicker(c *ui.Context, target, current string, compact bool,
 	}
 	ui.Column(c).FillWidth().Gap(5).Children(func() {
 		ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, m.Text("modelID")).FontSize(11.5).Bold().TextColor(pal.Muted)
+			if !compact || len(options) == 0 {
+				ui.Text(c, m.Text("modelID")).FontSize(11.5).Bold().TextColor(pal.Muted)
+			}
 			ui.Spacer(c)
 			if dohnaButtonSmall(c, m.Text("refresh"), variantSecondary).Clicked() {
 				m.ensureProviderModels(providerChoice, true)
@@ -547,19 +574,21 @@ func (m *Model) modelPicker(c *ui.Context, target, current string, compact bool,
 		if modelsErr != nil {
 			ui.Text(c, m.friendlyModelsError(modelsErr)).FontSize(11.5).TextColor(dohnaCoral).MaxLines(3)
 		}
-		if !loading && (modelsErr != nil || len(options) == 0) {
-			manualKey := target + ":manual"
-			manual := m.modelPickerText[manualKey]
-			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-				field := dohnaField(c, "", &manual, "model-id")
-				if field.Changed() {
-					m.modelPickerText[manualKey] = manual
-				}
-				if dohnaButtonSmall(c, m.Text("useModel"), variantPrimary).Clicked() && strings.TrimSpace(manual) != "" {
-					m.chooseModel(target, providerChoice, manual, apply)
-				}
-			})
-		}
+		manualKey := target + ":manual"
+		manual := m.modelPickerText[manualKey]
+		ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+			field := dohnaField(c, "", &manual, "model-id")
+			if field.Changed() {
+				m.modelPickerText[manualKey] = manual
+			}
+			btnVar := variantPrimary
+			if len(options) > 0 {
+				btnVar = variantSecondary
+			}
+			if dohnaButtonSmall(c, m.Text("useModel"), btnVar).Clicked() && strings.TrimSpace(manual) != "" {
+				m.chooseModel(target, providerChoice, manual, apply)
+			}
+		})
 		for _, model := range models {
 			if model.ID == modelID && model.ContextWindow > 0 {
 				ui.Text(c, fmt.Sprintf(m.Text("modelContextWindow"), model.ContextWindow)).FontSize(10.5).TextColor(pal.Muted)
