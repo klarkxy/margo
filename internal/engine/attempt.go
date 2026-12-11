@@ -173,13 +173,17 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 			errText = llm.SanitizeErrorText(result.Err.Error())
 		}
 	}
-	prevBreaker := e.breaker.OpenUntil(now)
-	if outcome == state.OutcomeSucceeded {
-		e.breaker.Record("", now)
-	} else if outcome == state.OutcomeFailed || outcome == state.OutcomeTimedOut {
-		e.breaker.Record(errClass, now)
+	endpoint := strings.TrimSpace(result.Model)
+	if endpoint == "" {
+		endpoint = e.targetSelectionForPR(pr)
 	}
-	breakerChanged := !e.breaker.OpenUntil(now).Equal(prevBreaker)
+	prevBreaker := e.breakers.OpenUntil(endpoint, now)
+	if outcome == state.OutcomeSucceeded {
+		e.breakers.Record(endpoint, "", now)
+	} else if outcome == state.OutcomeFailed || outcome == state.OutcomeTimedOut {
+		e.breakers.Record(endpoint, errClass, now)
+	}
+	breakerChanged := !e.breakers.OpenUntil(endpoint, now).Equal(prevBreaker)
 
 	head := ra.attempt.Head
 	if head == "" && result.Draft != nil {

@@ -205,7 +205,7 @@ type Engine struct {
 	haveConfig           bool
 	paused               bool
 	me                   string
-	breaker              *policy.Breaker
+	breakers             *policy.BreakerSet
 	prs                  map[state.PRKey]*prState
 	attempts             map[string]*AttemptView
 	order                []string
@@ -264,7 +264,7 @@ func New(opts Options) (*Engine, error) {
 		onPriority:    opts.OnPriority,
 		shutdownGrace: shutdownGrace,
 		events:        make(chan func(), 512),
-		breaker:       policy.NewBreaker(),
+		breakers:      policy.NewBreakerSet(),
 		prs:           map[state.PRKey]*prState{},
 		attempts:      map[string]*AttemptView{},
 		loggedOnce:    map[string]string{},
@@ -273,6 +273,14 @@ func New(opts Options) (*Engine, error) {
 		bgCancel:      bgCancel,
 		pubCtx:        pubCtx,
 		pubCancel:     pubCancel,
+	}
+	if rx, ok := opts.Executor.(*RunnerExecutor); ok && rx != nil {
+		if rx.IsEndpointHealthy == nil {
+			rx.IsEndpointHealthy = e.IsEndpointHealthy
+		}
+		if rx.OnFailover == nil {
+			rx.OnFailover = e.RecordEndpointFailure
+		}
 	}
 	e.publishSnapshot("starting")
 	return e, nil
@@ -311,5 +319,27 @@ func prKeyOrder(keys []state.PRKey) {
 			return keys[i].FullName() < keys[j].FullName()
 		}
 		return keys[i].Number < keys[j].Number
+	})
+}
+
+func (e *Engine) IsEndpointHealthy(endpoint string) bool {
+	return e.breakers.IsHealthy(endpoint, e.clock.Now())
+}
+
+func (e *Engine) RecordEndpointFailure(endpoint string, err error) {
+	if err == nil {
+		return
+	}
+	class := policy.ClassifyError(err)
+	if class != policy.ErrClassProviderTransient {
+		return
+	}
+	e.send(func() {
+		now := e.clock.Now()
+		prev := e.breakers.OpenUntil(endpoint, now)
+		e.breakers.Record(endpoint, class, now)
+		if !e.breakers.OpenUntil(endpoint, now).Equal(prev) {
+			e.decideAndDispatch(nil)
+		}
 	})
 }

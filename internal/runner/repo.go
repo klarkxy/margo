@@ -302,3 +302,63 @@ func MatchRepoEntryForReview(ctx context.Context, cfg store.Config, dir string) 
 	}
 	return nil, nil
 }
+
+func ResolveLocalRepoIdentity(ctx context.Context, cfg store.Config, dir string) (*store.RepoConfig, string, string, error) {
+	top, err := GitTopLevel(ctx, dir)
+	if err != nil {
+		return nil, "", "", err
+	}
+	var matched *store.RepoConfig
+	for i := range cfg.Repos {
+		if cfg.Repos[i].Path != "" && SameRepoPath(cfg.Repos[i].Path, top) {
+			matched = &cfg.Repos[i]
+			break
+		}
+	}
+	remotes, err := GitRemoteEntries(ctx, top)
+	if err != nil {
+		return nil, "", "", err
+	}
+	if matched == nil {
+		for i := range cfg.Repos {
+			owner, repo, ok := SplitRepoName(cfg.Repos[i].Name)
+			if !ok {
+				continue
+			}
+			for _, remote := range remotes {
+				if gh.MatchRemote(remote.URL, owner, repo) {
+					matched = &cfg.Repos[i]
+					break
+				}
+			}
+			if matched != nil {
+				break
+			}
+		}
+	}
+	repoName := ""
+	if matched != nil {
+		if owner, repo, ok := SplitRepoName(matched.Name); ok {
+			repoName = owner + "/" + repo
+		}
+	}
+	if repoName == "" {
+		for _, remote := range remotes {
+			if remote.Name == "origin" {
+				if owner, repo, ok := gh.ParseRemote(remote.URL); ok {
+					repoName = owner + "/" + repo
+					break
+				}
+			}
+		}
+	}
+	if repoName == "" {
+		for _, remote := range remotes {
+			if owner, repo, ok := gh.ParseRemote(remote.URL); ok {
+				repoName = owner + "/" + repo
+				break
+			}
+		}
+	}
+	return matched, repoName, top, nil
+}

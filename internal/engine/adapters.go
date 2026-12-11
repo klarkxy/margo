@@ -16,12 +16,14 @@ import (
 )
 
 type RunnerExecutor struct {
-	GitHub         *gh.Client
-	Book           *state.Book
-	Pool           *review.WorkerPool
-	Sampler        *perf.Sampler
-	Logf           func(format string, args ...any)
-	CanWriteReview func(owner, repo string) error
+	GitHub            *gh.Client
+	Book              *state.Book
+	Pool              *review.WorkerPool
+	Sampler           *perf.Sampler
+	Logf              func(format string, args ...any)
+	CanWriteReview    func(owner, repo string) error
+	IsEndpointHealthy func(model string) bool
+	OnFailover        func(failedModel string, err error)
 }
 
 func (x RunnerExecutor) Run(ctx context.Context, cfg store.Config, a Attempt, progress func(Progress)) ExecResult {
@@ -38,13 +40,15 @@ func (x RunnerExecutor) Run(ctx context.Context, cfg store.Config, a Attempt, pr
 		logf = func(string, ...any) {}
 	}
 	deps := runner.Deps{
-		Config:         cfg,
-		Ledger:         x.Book,
-		GitHub:         x.GitHub,
-		Pool:           x.Pool,
-		Tracker:        progressTracker{progress: progress},
-		Stderr:         &lineWriter{logf: logf, tag: fmt.Sprintf("attempt %s", a.ID)},
-		CanWriteReview: x.CanWriteReview,
+		Config:            cfg,
+		Ledger:            x.Book,
+		GitHub:            x.GitHub,
+		Pool:              x.Pool,
+		Tracker:           progressTracker{progress: progress},
+		Stderr:            &lineWriter{logf: logf, tag: fmt.Sprintf("attempt %s", a.ID)},
+		CanWriteReview:    x.CanWriteReview,
+		IsEndpointHealthy: x.IsEndpointHealthy,
+		OnFailover:        x.OnFailover,
 	}
 	req := runner.PRRequest{
 		Owner: a.PR.Owner, Repo: a.PR.Repo, Number: a.PR.Number,

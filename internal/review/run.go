@@ -62,6 +62,8 @@ type AgentReport struct {
 }
 
 type Result struct {
+	Model                string
+	ModelSource          string
 	Findings             []finding.Finding
 	Candidates           []finding.Candidate
 	Failures             []Failure

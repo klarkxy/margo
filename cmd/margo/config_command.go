@@ -115,6 +115,7 @@ func runConfigExplain(args []string) int {
 	repoName := fs.String("repo", "", "owner/repo")
 	pathDir := fs.String("path", "", "local repository directory")
 	author := fs.String("author", "", "PR author login")
+	role := fs.String("role", "", "GitHub author association (e.g. OWNER, MEMBER, CONTRIBUTOR)")
 	model := fs.String("model", "", "model override")
 	effort := fs.String("effort", "", "effort override")
 	timeout := fs.String("timeout", "", "timeout override")
@@ -145,19 +146,22 @@ func runConfigExplain(args []string) int {
 			fmt.Fprintf(os.Stderr, "--repo value %q is not owner/repo\n", *repoName)
 			return 2
 		}
+		scope.RepoName = owner + "/" + repo
 		for i := range cfg.Repos {
-			if strings.EqualFold(cfg.Repos[i].Name, owner+"/"+repo) {
+			if strings.EqualFold(cfg.Repos[i].Name, scope.RepoName) {
 				scope.Repo = &cfg.Repos[i]
 				scope.RepoIndex = i
 			}
 		}
 	}
 	if *pathDir != "" {
-		matched, err := runner.MatchRepoEntryForReview(context.Background(), cfg, *pathDir)
+		matched, resolvedName, topDir, err := runner.ResolveLocalRepoIdentity(context.Background(), cfg, *pathDir)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
 		}
+		scope.RepoName = resolvedName
+		scope.RepoPath = topDir
 		if matched != nil {
 			for i := range cfg.Repos {
 				if &cfg.Repos[i] == matched {
@@ -168,12 +172,17 @@ func runConfigExplain(args []string) int {
 		}
 	}
 	if *author != "" {
+		cleanAuthor := strings.TrimPrefix(strings.TrimSpace(*author), "@")
+		scope.Author = cleanAuthor
 		for i := range cfg.People {
-			if strings.EqualFold(cfg.People[i].Login, *author) {
+			if strings.EqualFold(cfg.People[i].Login, cleanAuthor) {
 				scope.Person = &cfg.People[i]
 				scope.PersonIndex = i
 			}
 		}
+	}
+	if *role != "" {
+		scope.AuthorAssociation = strings.ToUpper(strings.TrimSpace(*role))
 	}
 	settings, err := store.ExplainConfig(cfg, scope)
 	if err != nil {

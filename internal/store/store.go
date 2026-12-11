@@ -215,8 +215,10 @@ type Config struct {
 	IdleTimeout      string                   `json:"idle_timeout,omitempty"`
 	Timeout          string                   `json:"timeout,omitempty"`
 	Models           map[string]ModelSettings `json:"models,omitempty"`
+	Pools            map[string]PoolConfig    `json:"pools,omitempty"`
 	Providers        []ProviderConfig         `json:"providers,omitempty"`
 	AllowLocalMagpie bool                     `json:"allow_local_magpie,omitempty"`
+	Routes           []RouteConfig            `json:"routes,omitempty"`
 	Repos            []RepoConfig             `json:"repos,omitempty"`
 	People           []PersonConfig           `json:"people,omitempty"`
 	Watch            WatchConfig              `json:"watch,omitempty"`
@@ -442,6 +444,9 @@ func migrateLegacyModelSelections(data []byte, providers []ProviderConfig) ([]by
 	}
 	found := false
 	migrateSelection := func(model string) string {
+		if IsPoolSyntax(model) {
+			return model
+		}
 		prefix, id, qualified := strings.Cut(model, "/")
 		if !qualified || prefix == "" || id == "" {
 			return model
@@ -467,7 +472,7 @@ func migrateLegacyModelSelections(data []byte, providers []ProviderConfig) ([]by
 	migrate(file)
 	for key, value := range file {
 		switch strings.ToLower(key) {
-		case "repos", "people":
+		case "repos", "people", "routes":
 			entries, _ := value.([]any)
 			for _, entry := range entries {
 				object, _ := entry.(map[string]any)
@@ -714,6 +719,12 @@ func validateConfig(cfg Config) error {
 		if d, err := time.ParseDuration(cfg.Timeout); err != nil || d < 0 {
 			return fmt.Errorf("invalid timeout %q", cfg.Timeout)
 		}
+	}
+	if err := ValidatePools(cfg.Pools); err != nil {
+		return err
+	}
+	if err := ValidateRoutes(cfg.Routes, cfg.Pools); err != nil {
+		return err
 	}
 	if _, err := ResolveWatch(cfg); err != nil {
 		return err

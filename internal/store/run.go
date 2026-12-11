@@ -22,80 +22,251 @@ type RunSettings struct {
 	Timeout     time.Duration
 }
 
+type RunScope struct {
+	Repo              *RepoConfig
+	RepoIndex         int
+	Person            *PersonConfig
+	PersonIndex       int
+	RepoName          string
+	RepoPath          string
+	Author            string
+	AuthorAssociation string
+	Flags             RunFlags
+}
+
+type ResolvedRun struct {
+	RunSettings
+	ModelExplain      string
+	ModelExplicit     string
+	EffortSource      string
+	EffortExplicit    string
+	Plan              string
+	PlanSource        string
+	PlanExplicit      string
+	Intensity         string
+	IntensitySource   string
+	IntensityExplicit string
+	IdleSource        string
+	IdleExplicit      string
+	TimeoutSource     string
+	TimeoutExplicit   string
+}
+
 func ResolveRun(cfg Config, repo *RepoConfig, person *PersonConfig, flags RunFlags) (RunSettings, error) {
-	settings := RunSettings{}
-	switch {
-	case flags.Model != "":
-		settings.Model = flags.Model
-		settings.ModelSource = "flag"
-	case repo != nil && repo.Model != "":
-		settings.Model = repo.Model
+	resolved, err := ResolveRunFor(cfg, RunScope{
+		Repo:        repo,
+		RepoIndex:   -1,
+		Person:      person,
+		PersonIndex: -1,
+		Flags:       flags,
+	})
+	if err != nil {
+		return RunSettings{}, err
+	}
+	return resolved.RunSettings, nil
+}
+
+func ResolveRunFor(cfg Config, scope RunScope) (ResolvedRun, error) {
+	repo := scope.Repo
+	person := scope.Person
+	flags := scope.Flags
+
+	repoName := strings.TrimSpace(scope.RepoName)
+	repoPath := strings.TrimSpace(scope.RepoPath)
+	if repo != nil {
+		if repoName == "" {
+			repoName = strings.TrimSpace(repo.Name)
+		}
+		if repoPath == "" {
+			repoPath = strings.TrimSpace(repo.Path)
+		}
+	}
+	author := strings.TrimSpace(scope.Author)
+	if author == "" && person != nil {
+		author = strings.TrimSpace(person.Login)
+	}
+
+	repoRunLabel, repoExplainLabel := "", ""
+	if repo != nil {
 		label := repo.Name
 		if label == "" {
 			label = repo.Path
 		}
-		settings.ModelSource = "repo " + label
+		repoRunLabel = "repo " + label
+		if scope.RepoIndex >= 0 {
+			repoExplainLabel = fmt.Sprintf("repos[%d] (%s)", scope.RepoIndex, label)
+		} else {
+			repoExplainLabel = repoRunLabel
+		}
+	}
+	personRunLabel, personExplainLabel := "", ""
+	if person != nil {
+		personRunLabel = "person " + person.Login
+		if scope.PersonIndex >= 0 {
+			personExplainLabel = fmt.Sprintf("people[%d] (%s)", scope.PersonIndex, person.Login)
+		} else {
+			personExplainLabel = personRunLabel
+		}
+	}
+
+	matchedRoutes := MatchRoutes(cfg, RouteContext{
+		RepoName:          repoName,
+		RepoPath:          repoPath,
+		Author:            author,
+		AuthorAssociation: scope.AuthorAssociation,
+	})
+
+	routeModel, routeModelRun, routeModelExplain := firstRouteField(matchedRoutes, func(r RouteConfig) string { return r.Model })
+	routeEffort, _, routeEffortExplain := firstRouteField(matchedRoutes, func(r RouteConfig) string { return r.Effort })
+	routePlan, _, routePlanExplain := firstRouteField(matchedRoutes, func(r RouteConfig) string { return r.Plan })
+	routeIntensity, _, routeIntensityExplain := firstRouteField(matchedRoutes, func(r RouteConfig) string { return r.Intensity })
+	routeTimeout, routeTimeoutRun, routeTimeoutExplain := firstRouteField(matchedRoutes, func(r RouteConfig) string { return r.Timeout })
+
+	settings := ResolvedRun{}
+	switch {
+	case flags.Model != "":
+		settings.Model = flags.Model
+		settings.ModelSource = "flag"
+		settings.ModelExplain = "flag"
+		settings.ModelExplicit = flags.Model
+	case routeModel != "":
+		settings.Model = routeModel
+		settings.ModelSource = routeModelRun
+		settings.ModelExplain = routeModelExplain
+		settings.ModelExplicit = routeModel
+	case repo != nil && repo.Model != "":
+		settings.Model = repo.Model
+		settings.ModelSource = repoRunLabel
+		settings.ModelExplain = repoExplainLabel
+		settings.ModelExplicit = repo.Model
 	case person != nil && person.Model != "":
 		settings.Model = person.Model
-		settings.ModelSource = "person " + person.Login
+		settings.ModelSource = personRunLabel
+		settings.ModelExplain = personExplainLabel
+		settings.ModelExplicit = person.Model
 	case cfg.Model != "":
 		settings.Model = cfg.Model
 		settings.ModelSource = "config"
+		settings.ModelExplain = "config"
+		settings.ModelExplicit = cfg.Model
 	default:
-		return RunSettings{}, fmt.Errorf("no model configured; run margo models or pass --model")
+		settings.ModelExplain = "default"
+		return settings, fmt.Errorf("no model configured; run margo models or pass --model")
 	}
 
+	var poolEffort, poolIdle, poolSource string
+	if poolName, ok := ParsePoolRef(settings.Model); ok {
+		if pool, key, found := LookupPool(cfg.Pools, poolName); found {
+			poolEffort = pool.Effort
+			poolIdle = pool.IdleTimeout
+			poolSource = fmt.Sprintf("pools[%q]", key)
+		}
+	}
 	modelSettings, modelKey := LookupModelSettings(cfg.Models, settings.Model, bareModelIDForSettings(settings.Model, cfg.Providers))
-	settings.Effort = firstRunString(flags.Effort, repoEffort(repo), personEffort(person), modelSettings.Effort, cfg.Effort)
+
+	switch {
+	case flags.Effort != "":
+		settings.Effort, settings.EffortSource, settings.EffortExplicit = flags.Effort, "flag", flags.Effort
+	case routeEffort != "":
+		settings.Effort, settings.EffortSource, settings.EffortExplicit = routeEffort, routeEffortExplain, routeEffort
+	case repo != nil && repo.Effort != "":
+		settings.Effort, settings.EffortSource, settings.EffortExplicit = repo.Effort, repoExplainLabel, repo.Effort
+	case person != nil && person.Effort != "":
+		settings.Effort, settings.EffortSource, settings.EffortExplicit = person.Effort, personExplainLabel, person.Effort
+	case poolEffort != "":
+		settings.Effort, settings.EffortSource, settings.EffortExplicit = poolEffort, poolSource, poolEffort
+	case modelSettings.Effort != "":
+		src := fmt.Sprintf("models[%q]", modelKey)
+		settings.Effort, settings.EffortSource, settings.EffortExplicit = modelSettings.Effort, src, modelSettings.Effort
+	case cfg.Effort != "":
+		settings.Effort, settings.EffortSource, settings.EffortExplicit = cfg.Effort, "config", cfg.Effort
+	default:
+		settings.Effort, settings.EffortSource, settings.EffortExplicit = "", "default", ""
+	}
+
+	switch {
+	case flags.Plan != "":
+		settings.Plan, settings.PlanSource, settings.PlanExplicit = flags.Plan, "flag", flags.Plan
+	case routePlan != "":
+		settings.Plan, settings.PlanSource, settings.PlanExplicit = routePlan, routePlanExplain, routePlan
+	case cfg.Plan != "":
+		settings.Plan, settings.PlanSource, settings.PlanExplicit = cfg.Plan, "config", cfg.Plan
+	default:
+		settings.Plan, settings.PlanSource, settings.PlanExplicit = "survey", "default", ""
+	}
+
+	switch {
+	case flags.Intensity != "":
+		settings.Intensity, settings.IntensitySource, settings.IntensityExplicit = flags.Intensity, "flag", flags.Intensity
+	case routeIntensity != "":
+		settings.Intensity, settings.IntensitySource, settings.IntensityExplicit = routeIntensity, routeIntensityExplain, routeIntensity
+	case cfg.Intensity != "":
+		settings.Intensity, settings.IntensitySource, settings.IntensityExplicit = cfg.Intensity, "config", cfg.Intensity
+	default:
+		settings.Intensity, settings.IntensitySource, settings.IntensityExplicit = IntensityLight, "default", ""
+	}
 
 	idleValue := cfg.IdleTimeout
 	idleField := "idle_timeout"
+	settings.IdleSource = "default"
+	if cfg.IdleTimeout != "" {
+		settings.IdleSource = "config"
+		settings.IdleExplicit = cfg.IdleTimeout
+	}
 	if modelSettings.IdleTimeout != "" {
 		idleValue = modelSettings.IdleTimeout
 		idleField = fmt.Sprintf("models[%q].idle_timeout", modelKey)
+		settings.IdleSource = fmt.Sprintf("models[%q]", modelKey)
+		settings.IdleExplicit = modelSettings.IdleTimeout
+	}
+	if poolIdle != "" {
+		idleValue = poolIdle
+		idleField = poolSource + ".idle_timeout"
+		settings.IdleSource = poolSource
+		settings.IdleExplicit = poolIdle
 	}
 	idle, err := parseRunDuration(idleValue, idleField)
 	if err != nil {
-		return RunSettings{}, err
+		return ResolvedRun{}, err
 	}
 	if idle == 0 {
 		idle = 2 * time.Minute
 	}
 	settings.IdleTimeout = idle
 
-	timeoutValue := flags.Timeout
-	if timeoutValue == "" {
+	timeoutValue := ""
+	timeoutField := "timeout"
+	settings.TimeoutSource = "default"
+	switch {
+	case flags.Timeout != "":
+		timeoutValue = flags.Timeout
+		settings.TimeoutSource = "flag"
+		settings.TimeoutExplicit = flags.Timeout
+	case routeTimeout != "":
+		timeoutValue = routeTimeout
+		timeoutField = routeTimeoutRun + ".timeout"
+		settings.TimeoutSource = routeTimeoutExplain
+		settings.TimeoutExplicit = routeTimeout
+	case cfg.Timeout != "":
 		timeoutValue = cfg.Timeout
+		settings.TimeoutSource = "config"
+		settings.TimeoutExplicit = cfg.Timeout
 	}
-	timeout, err := parseRunDuration(timeoutValue, "timeout")
+	timeout, err := parseRunDuration(timeoutValue, timeoutField)
 	if err != nil {
-		return RunSettings{}, err
+		return ResolvedRun{}, err
 	}
 	settings.Timeout = timeout
 	return settings, nil
 }
 
-func repoEffort(repo *RepoConfig) string {
-	if repo == nil {
-		return ""
-	}
-	return repo.Effort
-}
-
-func personEffort(person *PersonConfig) string {
-	if person == nil {
-		return ""
-	}
-	return person.Effort
-}
-
-func firstRunString(values ...string) string {
-	for _, value := range values {
-		if value != "" {
-			return value
+func firstRouteField(routes []MatchedRoute, pick func(RouteConfig) string) (value, runSource, explainSource string) {
+	for _, m := range routes {
+		if v := pick(m.Route); v != "" {
+			return v, RouteSourceLabel(m.Index, m.Route), RouteExplainLabel(m.Index, m.Route)
 		}
 	}
-	return ""
+	return "", "", ""
 }
 
 func parseRunDuration(value, field string) (time.Duration, error) {
@@ -199,6 +370,9 @@ func ResolveWatch(cfg Config) (WatchSettings, error) {
 }
 
 func bareModelIDForSettings(selection string, providers []ProviderConfig) string {
+	if IsPoolSyntax(selection) {
+		return selection
+	}
 	if trimmed, ok := strings.CutPrefix(selection, "//"); ok {
 		return trimmed
 	}

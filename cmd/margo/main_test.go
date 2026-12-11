@@ -20,7 +20,7 @@ func TestCLIHelpAndUsageBeforeStartup(t *testing.T) {
 		nil, {"review"}, {"pr", "o/r#1"}, {"drafts", "id"}, {"post", "id"},
 		{"drafts", "preview", "id"},
 		{"discard", "id"}, {"jobs"}, {"jobs", "wait", "1"}, {"jobs", "retry"}, {"jobs", "discard"},
-		{"serve"}, {"serve", "status"}, {"providers"}, {"providers", "add"}, {"providers", "test"}, {"models"}, {"doctor", "model"},
+		{"serve"}, {"serve", "status"}, {"providers"}, {"providers", "add"}, {"providers", "test"}, {"pools"}, {"pools", "add"}, {"pools", "remove"}, {"models"}, {"doctor", "model"},
 	} {
 		for _, help := range []string{"-h", "--help"} {
 			args := append(slices.Clone(command), help)
@@ -37,7 +37,7 @@ func TestCLIHelpAndUsageBeforeStartup(t *testing.T) {
 		{"review", "unexpected", "--bogus"}, {"review", "--bogus"}, {"models", "unexpected"},
 		{"doctor", "a", "b"}, {"doctor", "a", "--bogus"}, {"discard", "id", "--bogus"},
 		{"jobs", "invalid"}, {"jobs", "wait", "0"}, {"pr", "o/r#1", "--model"},
-		{"serve", "status", "extra"}, {"providers", "bogus"},
+		{"serve", "status", "extra"}, {"providers", "bogus"}, {"pools", "bogus"},
 	} {
 		if code := run(args); code != 2 {
 			t.Errorf("%v exited %d, want 2", args, code)

@@ -45,7 +45,7 @@ func (e *Engine) publishSnapshot(readiness string) {
 		Me:               e.me,
 		Concurrency:      concurrency,
 		Running:          e.runningCount(),
-		BreakerOpenUntil: e.breaker.OpenUntil(e.clock.Now()),
+		BreakerOpenUntil: e.breakerOpenUntilForSelection(e.cfg.Model, e.clock.Now()),
 		PRs:              views,
 	}
 	e.snapshot.Store(snap)

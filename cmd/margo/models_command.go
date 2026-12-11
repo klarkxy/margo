@@ -273,7 +273,23 @@ func runModels(args []string) int {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
 		}
-		if _, _, err := llm.ResolveModel(*setFlag, providers); err != nil {
+		if store.IsPoolSyntax(*setFlag) {
+			if strings.TrimSpace(*protocolFlag) != "" {
+				fmt.Fprintln(os.Stderr, "--protocol applies to concrete models, not @pool references")
+				return 2
+			}
+			members, _, _, perr := store.ExpandModelCandidates(cfg, *setFlag)
+			if perr != nil {
+				fmt.Fprintln(os.Stderr, perr)
+				return 2
+			}
+			for _, member := range members {
+				if _, _, err := llm.ResolveModel(member, providers); err != nil {
+					fmt.Fprintln(os.Stderr, err)
+					return 2
+				}
+			}
+		} else if _, _, err := llm.ResolveModel(*setFlag, providers); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 2
 		}

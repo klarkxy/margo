@@ -72,17 +72,18 @@ func (e *ReviewNotSentError) Error() string { return e.Err.Error() }
 func (e *ReviewNotSentError) Unwrap() error { return e.Err }
 
 type PR struct {
-	Number  int
-	Title   string
-	Body    string
-	Author  string
-	State   string
-	Draft   bool
-	Locked  bool
-	HTMLURL string
-	HeadSHA string
-	BaseSHA string
-	BaseRef string
+	Number            int
+	Title             string
+	Body              string
+	Author            string
+	AuthorAssociation string
+	State             string
+	Draft             bool
+	Locked            bool
+	HTMLURL           string
+	HeadSHA           string
+	BaseSHA           string
+	BaseRef           string
 }
 
 type ReviewComment struct {
@@ -578,14 +579,15 @@ func (c *Client) do(ctx context.Context, method, path string, payload any, out a
 func (c *Client) GetPR(ctx context.Context, owner, repo string, number int) (PR, error) {
 	path := fmt.Sprintf("/repos/%s/%s/pulls/%d", url.PathEscape(owner), url.PathEscape(repo), number)
 	var payload struct {
-		Number  int    `json:"number"`
-		Title   string `json:"title"`
-		Body    string `json:"body"`
-		State   string `json:"state"`
-		Draft   bool   `json:"draft"`
-		Locked  bool   `json:"locked"`
-		HTMLURL string `json:"html_url"`
-		User    struct {
+		Number            int    `json:"number"`
+		Title             string `json:"title"`
+		Body              string `json:"body"`
+		State             string `json:"state"`
+		Draft             bool   `json:"draft"`
+		Locked            bool   `json:"locked"`
+		HTMLURL           string `json:"html_url"`
+		AuthorAssociation string `json:"author_association"`
+		User              struct {
 			Login string `json:"login"`
 		} `json:"user"`
 		Head struct {
@@ -600,17 +602,18 @@ func (c *Client) GetPR(ctx context.Context, owner, repo string, number int) (PR,
 		return PR{}, err
 	}
 	return PR{
-		Number:  payload.Number,
-		Title:   payload.Title,
-		Body:    payload.Body,
-		Author:  payload.User.Login,
-		State:   payload.State,
-		Draft:   payload.Draft,
-		Locked:  payload.Locked,
-		HTMLURL: payload.HTMLURL,
-		HeadSHA: payload.Head.SHA,
-		BaseSHA: payload.Base.SHA,
-		BaseRef: payload.Base.Ref,
+		Number:            payload.Number,
+		Title:             payload.Title,
+		Body:              payload.Body,
+		Author:            payload.User.Login,
+		AuthorAssociation: payload.AuthorAssociation,
+		State:             payload.State,
+		Draft:             payload.Draft,
+		Locked:            payload.Locked,
+		HTMLURL:           payload.HTMLURL,
+		HeadSHA:           payload.Head.SHA,
+		BaseSHA:           payload.Base.SHA,
+		BaseRef:           payload.Base.Ref,
 	}, nil
 }
 
