@@ -63,7 +63,7 @@ Non-loopback providers must use `https://`. Run `margo config path` to locate `c
 
 ### Model Pools and Declarative Routing
 
-Combine models across providers into `@<pool>` aliases for sticky per-attempt execution and automatic failover (or `round_robin` load distribution). Within a single review attempt, Margo pins one pool member across all sub-agents to preserve L0-L2 prompt cache hits, failing over at the attempt boundary and isolating degraded endpoints with per-endpoint circuit breakers:
+Combine models across providers into `@<pool>` aliases for sticky per-attempt execution and automatic failover (or `round_robin` load distribution). Within a single review attempt, Margo pins one pool member across all sub-agents to preserve L0-L2 prompt cache hits, isolates degraded endpoints with per-endpoint circuit breakers, and reuses completed review stages from checkpoints when failing over to a backup model:
 
 ```sh
 margo pools add daily upstream/deepseek-chat deepseek/deepseek-chat --strategy failover --set-default
@@ -121,12 +121,14 @@ GitHub credentials are required only for `margo pr`, `margo post`, `margo serve`
 ## Usage
 
 ```sh
-# Local diff review
+# Local diff review (pass --fresh to ignore saved checkpoints)
 margo
 margo review --base main
+margo review --base main --fresh
 
 # GitHub PR draft workflow
 margo pr owner/repo#123
+margo pr owner/repo#123 --fresh
 margo drafts
 margo drafts preview <draft-id>
 margo post <draft-id>
@@ -136,13 +138,15 @@ margo discard <draft-id>
 margo serve
 margo serve status
 margo jobs
+margo jobs retry <attempt-id>
 ```
 
 Run `margo --help` for subcommands and flags, and `margo config explain` for effective defaults and precedence.
 
 Key invariants:
 
-- Manual reviews save local drafts only. Only watch-triggered reviews auto-post when `watch.auto_post` is enabled.
+- Reviews persist two-tier checkpoints keyed by input fingerprint (`survey`, `planner`, per-direction or per-group `reviewer`, and `recheck` stages, plus intra-agent turn state on the same model endpoint). Interrupted runs, transient retries, `margo serve` restarts, and `@pool` failovers resume from completed work automatically; pass `--fresh` on `margo review`, `margo pr`, or `margo jobs retry` to start from scratch, and any diff change invalidates old checkpoints automatically.
+- Manual reviews save local drafts only. Only watch-triggered reviews auto-post when `watch.auto_post` is enabled, and incomplete drafts (where any scheduled agent failed or timed out after exhausting retries) skip auto-post and stay open locally for manual inspection.
 - If a draft is marked reconciliation pending after an interrupted publish, run `margo post <draft-id> --reconcile` to look up the original review without posting a duplicate.
 - Stop `margo serve` and `margo-tray` and back up the state directory before upgrading. Verify the running build with `margo serve status`.
 

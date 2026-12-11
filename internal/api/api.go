@@ -544,6 +544,7 @@ func NewServer(b Backend) *Handler {
 			Plan      string `json:"plan"`
 			Timeout   string `json:"timeout"`
 			Full      bool   `json:"full"`
+			Fresh     bool   `json:"fresh"`
 			Intensity string `json:"intensity"`
 			Via       string `json:"via"`
 		}
@@ -560,7 +561,7 @@ func NewServer(b Backend) *Handler {
 			writeError(w, err)
 			return
 		}
-		req := runner.PRRequest{Owner: owner, Repo: repo, Number: number, Model: body.Model, Effort: body.Effort, Plan: body.Plan, Timeout: body.Timeout, Full: body.Full, Intensity: body.Intensity}
+		req := runner.PRRequest{Owner: owner, Repo: repo, Number: number, Model: body.Model, Effort: body.Effort, Plan: body.Plan, Timeout: body.Timeout, Full: body.Full, Fresh: body.Fresh, Intensity: body.Intensity}
 		if err := runner.ValidatePRRequest(config, req); err != nil {
 			writeError(w, err)
 			return
@@ -570,7 +571,7 @@ func NewServer(b Backend) *Handler {
 			via = "api"
 		}
 		key := state.NewPRKey(owner, repo, number)
-		params := state.ReviewParams{Model: body.Model, Effort: body.Effort, Plan: body.Plan, Timeout: body.Timeout, Full: body.Full, Intensity: body.Intensity}
+		params := state.ReviewParams{Model: body.Model, Effort: body.Effort, Plan: body.Plan, Timeout: body.Timeout, Full: body.Full, Fresh: body.Fresh, Intensity: body.Intensity}
 		id, err := eng.Request(r.Context(), key, params, via)
 		if err != nil {
 			writeError(w, err)

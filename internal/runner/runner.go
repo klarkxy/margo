@@ -46,13 +46,15 @@ type Ledger interface {
 }
 
 type Deps struct {
-	Config    store.Config
-	Ledger    Ledger
-	GitHub    *gh.Client
-	Pool      *review.WorkerPool
-	Tracker   Tracker
-	Stderr    io.Writer
-	SkipDraft bool
+	Config           store.Config
+	Ledger           Ledger
+	GitHub           *gh.Client
+	Pool             *review.WorkerPool
+	Checkpoints      *review.CheckpointStore
+	RetriesRemaining int
+	Tracker          Tracker
+	Stderr           io.Writer
+	SkipDraft        bool
 
 	CanWriteReview              func(owner, repo string) error
 	RetryForbiddenPublishWrites bool
@@ -70,6 +72,7 @@ type PRRequest struct {
 	Plan      string
 	Timeout   string
 	Full      bool
+	Fresh     bool
 	Intensity string
 }
 
@@ -414,6 +417,9 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 		Stderr:            stderr,
 		Progress:          progress,
 		Pool:              d.Pool,
+		Checkpoints:       d.Checkpoints,
+		Fresh:             req.Fresh,
+		RetriesRemaining:  d.RetriesRemaining,
 		IsEndpointHealthy: d.IsEndpointHealthy,
 		OnFailover:        d.OnFailover,
 	}, input)

@@ -26,6 +26,9 @@ type ReviewOptions struct {
 	Stderr            io.Writer
 	Progress          func(stage string)
 	Pool              *review.WorkerPool
+	Checkpoints       *review.CheckpointStore
+	Fresh             bool
+	RetriesRemaining  int
 	IsEndpointHealthy func(model string) bool
 	OnFailover        func(failedModel string, err error)
 }
@@ -89,6 +92,14 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 	if err != nil {
 		return review.Result{}, err
 	}
+	cpStore := opts.Checkpoints
+	if cpStore == nil {
+		if defaultStore, cerr := review.NewDefaultCheckpointStore(); cerr == nil {
+			cpStore = defaultStore
+		}
+	}
+	var cumulativeUsage llm.Usage
+	freshPending := opts.Fresh
 
 	for i, candidate := range candidates {
 		activeSource := formatCandidateSource(opts.ModelSource, poolKey, candidate)
@@ -104,7 +115,7 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 					poolKey, candidate, llm.SanitizeErrorText(err.Error()), candidates[i+1])
 				continue
 			}
-			return review.Result{Model: candidate, ModelSource: activeSource}, err
+			return review.Result{Model: candidate, ModelSource: activeSource, Usage: cumulativeUsage}, err
 		}
 		for _, warning := range resolved.Warnings {
 			fmt.Fprintf(stderr, "warning: %s\n", warning)
@@ -115,22 +126,30 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 			effort, idleTimeout = resolveMemberDefaults(cfg, candidate, opts)
 		}
 
+		runFresh := freshPending
+		freshPending = false
 		res, err := review.Run(ctx, review.Options{
-			Input:         input,
-			Client:        resolved.Client,
-			Model:         resolved.Model,
-			Effort:        effort,
-			Language:      cfg.Language,
-			Plan:          opts.Plan,
-			Concurrency:   cfg.Concurrency,
-			MaxGroups:     store.IntensityMaxGroups(store.ResolveIntensity(cfg.Intensity, opts.Intensity)),
-			Pool:          opts.Pool,
-			ContextWindow: resolved.ContextWindow,
-			IdleTimeout:   idleTimeout,
-			Timeout:       opts.Timeout,
-			Progress:      opts.Progress,
-			DebugLogs:     logSettings.Debug,
+			Input:           input,
+			Client:          resolved.Client,
+			Model:           resolved.Model,
+			EndpointModel:   candidate,
+			Effort:          effort,
+			Language:        cfg.Language,
+			Plan:            opts.Plan,
+			Concurrency:     cfg.Concurrency,
+			MaxGroups:       store.IntensityMaxGroups(store.ResolveIntensity(cfg.Intensity, opts.Intensity)),
+			Pool:            opts.Pool,
+			ContextWindow:   resolved.ContextWindow,
+			IdleTimeout:     idleTimeout,
+			Timeout:         opts.Timeout,
+			Progress:        opts.Progress,
+			Checkpoints:     cpStore,
+			Fresh:           runFresh,
+			RetryIncomplete: (i+1 < len(candidates)) || opts.RetriesRemaining > 0,
+			DebugLogs:       logSettings.Debug,
 		})
+		cumulativeUsage.Add(res.Usage)
+		res.Usage = cumulativeUsage
 		res.Model = candidate
 		res.ModelSource = activeSource
 		if err == nil {

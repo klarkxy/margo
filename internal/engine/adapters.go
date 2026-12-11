@@ -9,6 +9,7 @@ import (
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/perf"
+	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/review"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/state"
@@ -19,6 +20,7 @@ type RunnerExecutor struct {
 	GitHub            *gh.Client
 	Book              *state.Book
 	Pool              *review.WorkerPool
+	Checkpoints       *review.CheckpointStore
 	Sampler           *perf.Sampler
 	Logf              func(format string, args ...any)
 	CanWriteReview    func(owner, repo string) error
@@ -39,11 +41,14 @@ func (x RunnerExecutor) Run(ctx context.Context, cfg store.Config, a Attempt, pr
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
+	retriesRemaining := max(0, policy.MaxRetries-a.Retry)
 	deps := runner.Deps{
 		Config:            cfg,
 		Ledger:            x.Book,
 		GitHub:            x.GitHub,
 		Pool:              x.Pool,
+		Checkpoints:       x.Checkpoints,
+		RetriesRemaining:  retriesRemaining,
 		Tracker:           progressTracker{progress: progress},
 		Stderr:            &lineWriter{logf: logf, tag: fmt.Sprintf("attempt %s", a.ID)},
 		CanWriteReview:    x.CanWriteReview,
@@ -53,7 +58,8 @@ func (x RunnerExecutor) Run(ctx context.Context, cfg store.Config, a Attempt, pr
 	req := runner.PRRequest{
 		Owner: a.PR.Owner, Repo: a.PR.Repo, Number: a.PR.Number,
 		Model: a.Params.Model, Effort: a.Params.Effort, Plan: a.Params.Plan,
-		Timeout: a.Params.Timeout, Full: a.Params.Full, Intensity: a.Params.Intensity,
+		Timeout: a.Params.Timeout, Full: a.Params.Full,
+		Fresh: a.Params.Fresh && a.Retry == 0, Intensity: a.Params.Intensity,
 	}
 	result, err := runner.PreparePRReview(perf.WithJob(ctx, pj), deps, req)
 	out := ExecResult{
@@ -141,6 +147,10 @@ type RunnerPublisher struct {
 	Logf                 func(format string, args ...any)
 }
 
+func incompleteAutoPostWarning(draftID string) string {
+	return fmt.Sprintf("auto-post skipped: review draft %s is incomplete (one or more agents failed or timed out); inspect or publish manually with: margo post %s", draftID, draftID)
+}
+
 func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string) state.Publication {
 	cfg, err := p.loadForPost()
 	if err != nil {
@@ -148,6 +158,15 @@ func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string) state.Pub
 	}
 	if !cfg.Watch.AutoPost {
 		return state.Publication{Status: "skipped"}
+	}
+	if p.Book != nil {
+		if draft, derr := p.Book.LoadDraft(draftID); derr == nil && draft.IsIncomplete() {
+			warn := incompleteAutoPostWarning(draftID)
+			if p.Logf != nil {
+				p.Logf("auto-post draft %s: %s", draftID, warn)
+			}
+			return state.Publication{Status: "skipped", Warnings: []string{warn}}
+		}
 	}
 	posted, err := runner.Post(ctx, runner.Deps{
 		Config: cfg, Ledger: p.Book, GitHub: p.GitHub, SkipDraft: true,

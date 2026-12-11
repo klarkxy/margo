@@ -311,3 +311,29 @@ func TestPRPollErrorsFailFastOnAuthOrNotFoundAndCapTransient(t *testing.T) {
 		t.Fatalf("transient 500: exit=%d calls=%d, want non-zero exit after %d calls", code, svc.attemptCalls.Load(), maxPRPollErrors)
 	}
 }
+
+func TestPRFreshFlagForwardedToService(t *testing.T) {
+	writeCLIConfig(t, `{"model":"m"}`)
+	var gotFresh bool
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/reviews", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Fresh bool `json:"fresh"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		gotFresh = body.Fresh
+		_ = json.NewEncoder(w).Encode(map[string]string{"pr": "o/r#7", "attempt_id": "0000000000009aaaaaaaa"})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	client := api.NewClient(srv.URL, "token")
+	old := ensureService
+	ensureService = func(context.Context, string, time.Duration) (*api.Client, error) { return client, nil }
+	defer func() { ensureService = old }()
+
+	var code int
+	_, _ = captureOutput(t, func() { code = runPR([]string{"o/r#7", "--fresh", "--queue"}) })
+	if code != 0 || !gotFresh {
+		t.Fatalf("exit=%d gotFresh=%v, want 0 / true", code, gotFresh)
+	}
+}

@@ -81,6 +81,18 @@ type Draft struct {
 	Rechecks             []finding.Recheck `json:"rechecks,omitempty"`
 }
 
+func (d Draft) IsIncomplete() bool {
+	if len(d.IncompleteDirections) > 0 {
+		return true
+	}
+	for _, item := range d.Excluded {
+		if item.Reason == diff.ExclusionAgentFailed || item.Reason == diff.ExclusionTimedOut {
+			return true
+		}
+	}
+	return false
+}
+
 type DraftSummary struct {
 	ID               string         `json:"id"`
 	Owner            string         `json:"owner"`

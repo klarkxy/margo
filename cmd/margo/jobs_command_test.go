@@ -276,3 +276,54 @@ func TestJobsJSONReportsServiceStartErrorAsJSONWithServeLog(t *testing.T) {
 		}
 	}
 }
+
+func TestJobsRetryClearsFreshByDefaultAndHonorsFreshFlag(t *testing.T) {
+	origParams := state.ReviewParams{Model: "m", Effort: "high", Full: true, Fresh: true, Intensity: "heavy"}
+	finished := engine.AttemptView{
+		ID: "0000000000006aaaaaaaa", PR: "o/r#4", Head: "def", Trigger: "manual",
+		StartedAt: time.Now().Add(-time.Minute), FinishedAt: time.Now(), Outcome: state.OutcomeFailed,
+		Params: &origParams,
+	}
+	fixture := seedJobFixture(t, finished)
+
+	var code int
+	out, stderr := captureOutput(t, func() { code = runJobs([]string{"retry", finished.ID, "--json"}) })
+	if code != 0 {
+		t.Fatalf("retry exit=%d out=%q stderr=%q", code, out, stderr)
+	}
+	var retried struct {
+		AttemptID string `json:"attempt_id"`
+	}
+	if err := json.Unmarshal([]byte(out), &retried); err != nil {
+		t.Fatal(err)
+	}
+	started1 := fixture.harness.AwaitStarted()
+	if started1.ID != retried.AttemptID {
+		t.Fatalf("started %q, want %q", started1.ID, retried.AttemptID)
+	}
+	attDefault, ok := fixture.harness.Engine.Attempt(retried.AttemptID)
+	if !ok || attDefault.Params == nil || attDefault.Params.Fresh {
+		t.Fatalf("expected default jobs retry to clear Fresh=false so checkpoint resumes, got %+v", attDefault.Params)
+	}
+	fixture.harness.FinishAndWait(retried.AttemptID, engine.ExecResult{Err: errors.New("boom")})
+
+	out2, stderr2 := captureOutput(t, func() { code = runJobs([]string{"retry", finished.ID, "--fresh", "--json"}) })
+	if code != 0 {
+		t.Fatalf("retry --fresh exit=%d out=%q stderr=%q", code, out2, stderr2)
+	}
+	var retriedFresh struct {
+		AttemptID string `json:"attempt_id"`
+	}
+	if err := json.Unmarshal([]byte(out2), &retriedFresh); err != nil {
+		t.Fatal(err)
+	}
+	started2 := fixture.harness.AwaitStarted()
+	if started2.ID != retriedFresh.AttemptID {
+		t.Fatalf("started %q, want %q", started2.ID, retriedFresh.AttemptID)
+	}
+	attFresh, ok := fixture.harness.Engine.Attempt(retriedFresh.AttemptID)
+	if !ok || attFresh.Params == nil || !attFresh.Params.Fresh {
+		t.Fatalf("expected jobs retry --fresh to set Fresh=true, got %+v", attFresh.Params)
+	}
+	fixture.harness.FinishAndWait(retriedFresh.AttemptID, engine.ExecResult{})
+}

@@ -117,6 +117,7 @@ type ReviewParams struct {
 	Plan      string `json:"plan,omitempty"`
 	Timeout   string `json:"timeout,omitempty"`
 	Full      bool   `json:"full,omitempty"`
+	Fresh     bool   `json:"fresh,omitempty"`
 	Intensity string `json:"intensity,omitempty"`
 }
 

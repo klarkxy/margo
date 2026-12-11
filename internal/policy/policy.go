@@ -304,14 +304,19 @@ func Decide(in Input) Decision {
 	}
 
 	if in.Request != nil {
-		seq := analyzeSequence(manualAttempts(in.Attempts, in.Request))
+		manualSeq := manualAttempts(in.Attempts, in.Request)
+		seq := analyzeSequence(manualSeq)
+		params := in.Request.Params
+		if len(manualSeq) > 0 {
+			params.Fresh = false
+		}
 		switch {
 		case seq.terminal:
 			d.ClearRequest = true
 		case seq.retryPending:
 			d.Trigger = TriggerManual
 			d.RequestID = in.Request.ID
-			d.Params = in.Request.Params
+			d.Params = params
 			if in.Now.Before(seq.due) {
 				d.Action, d.Reason = ActionWait, ReasonRetryBackoff
 				d.At = seq.due
@@ -326,7 +331,7 @@ func Decide(in Input) Decision {
 			d.Action, d.Reason = ActionRun, ReasonManualRequest
 			d.Trigger = TriggerManual
 			d.RequestID = in.Request.ID
-			d.Params = in.Request.Params
+			d.Params = params
 			d.Head = head
 			return d
 		}

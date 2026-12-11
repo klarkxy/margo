@@ -356,6 +356,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 			_ = artifacts.WriteJSON("failures.json", result.Failures)
 		}
 		_ = artifacts.WriteDebugJSON("agents.json", result.Agents)
+		finalize()
 	}
 	if budgetFired() && parent.Err() == nil {
 		succeeded := 0

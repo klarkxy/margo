@@ -63,7 +63,7 @@ margo config validate
 
 ### 模型池与声明式路由
 
-可将跨供应商的多个模型组合为 `@<池名称>` 模型池，支持主备容灾（`failover`）与均衡轮询（`round_robin`）。单轮审查内部固定使用同一个池成员以保持 L0-L2 提示词缓存命中；当上游报错或触发按端点隔离的熔断器时，会在尝试边界自动切换到健康备选模型：
+可将跨供应商的多个模型组合为 `@<池名称>` 模型池，支持主备容灾（`failover`）与均衡轮询（`round_robin`）。单轮审查内部固定使用同一个池成员以保持 L0-L2 提示词缓存命中；当上游报错或触发按端点隔离的熔断器时，会自动切换到健康备选模型，并从检查点直接复用已完成的审查阶段：
 
 ```sh
 margo pools add daily upstream/deepseek-chat deepseek/deepseek-chat --strategy failover --set-default
@@ -121,12 +121,14 @@ margo config explain --repo my-org/service --author guest-dev --role CONTRIBUTOR
 ## 使用
 
 ```sh
-# 本地 diff 审查
+# 本地 diff 审查（传入 --fresh 可忽略已有检查点从头运行）
 margo
 margo review --base main
+margo review --base main --fresh
 
 # GitHub PR 草稿流程
 margo pr owner/repo#123
+margo pr owner/repo#123 --fresh
 margo drafts
 margo drafts preview <draft-id>
 margo post <draft-id>
@@ -136,13 +138,15 @@ margo discard <draft-id>
 margo serve
 margo serve status
 margo jobs
+margo jobs retry <attempt-id>
 ```
 
 完整子命令与参数见 `margo --help`，当前生效默认值与覆盖来源见 `margo config explain`。
 
 关键行为约定：
 
-- 手动审查只生成本地草稿；只有开启 `watch.auto_post` 后的自动轮询审查才会自动发布。
+- 审查过程按输入指纹持久化双层检查点（包含 `survey`、`planner`、各方向或各分组 `reviewer` 与 `recheck` 阶段结果，以及同一模型端点下的多轮工具调用进度）。任务中断、瞬时报错重试、`margo serve` 重启或 `@pool` 跨模型容灾切换时会自动断点续接；在 `margo review`、`margo pr` 或 `margo jobs retry` 中传入 `--fresh` 可强制从头重跑，代码 diff 一旦变化也会自动使旧检查点失效。
+- 手动审查只生成本地草稿；只有开启 `watch.auto_post` 后的自动轮询审查才会自动发布。若重试耗尽后仍存在失败或超时的子 agent（不完整草稿），系统会自动跳过自动发布并将草稿保留为本地 `open` 状态供人工核查。
 - 发布中断后若草稿标记为待核对，运行 `margo post <draft-id> --reconcile` 核对原审查结果，不会重复提交。
 - 升级前先停止 `margo serve` 与 `margo-tray` 并备份状态目录，重启后用 `margo serve status` 核对运行版本。
 
