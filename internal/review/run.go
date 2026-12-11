@@ -24,21 +24,25 @@ import (
 )
 
 type Options struct {
-	Input         *source.ReviewInput
-	Client        agent.Streamer
-	Model         string
-	Effort        string
-	Language      string
-	Plan          string
-	Concurrency   int
-	MaxGroups     int
-	Pool          *WorkerPool
-	ContextWindow int
-	IdleTimeout   time.Duration
-	Timeout       time.Duration
-	Progress      func(stage string)
-	Artifacts     *Artifacts
-	DebugLogs     bool
+	Input           *source.ReviewInput
+	Client          agent.Streamer
+	Model           string
+	EndpointModel   string
+	Effort          string
+	Language        string
+	Plan            string
+	Concurrency     int
+	MaxGroups       int
+	Pool            *WorkerPool
+	ContextWindow   int
+	IdleTimeout     time.Duration
+	Timeout         time.Duration
+	Progress        func(stage string)
+	Artifacts       *Artifacts
+	Checkpoints     *CheckpointStore
+	Fresh           bool
+	RetryIncomplete bool
+	DebugLogs       bool
 }
 
 type Failure struct {
@@ -79,12 +83,20 @@ type Result struct {
 }
 
 type reviewerOutcome struct {
+	agentName  string
 	group      int
 	direction  string
 	files      []string
 	candidates []finding.Candidate
 	usage      llm.Usage
 	err        error
+}
+
+func (opts Options) checkpointEndpoint() string {
+	if strings.TrimSpace(opts.EndpointModel) != "" {
+		return strings.TrimSpace(opts.EndpointModel)
+	}
+	return strings.TrimSpace(opts.Model)
 }
 
 func Run(ctx context.Context, opts Options) (Result, error) {
@@ -138,6 +150,17 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	defer artifacts.Close()
 	common := BuildCommon(opts.Input, opts.Language)
 	groups, droppedGroups := plan.Capped(opts.Input.Diff.Reviewed(), plan.DefaultGroupDiffBudget, fullDiffCap, opts.MaxGroups)
+	fastPath := shouldUseFastPath(opts, common)
+	if fastPath && len(groups) > 1 {
+		var items []plan.Item
+		for _, g := range groups {
+			items = append(items, g.Items...)
+		}
+		groups = []plan.Group{{Index: 1, Items: items}}
+	}
+	fingerprint := ComputeInputFingerprint(common, opts, groups, fastPath)
+	cp := newCheckpointCoordinator(opts.Checkpoints, fingerprint, opts.checkpointEndpoint(), opts.Fresh)
+
 	toolset := tools.All(tools.Env{RepoDir: opts.Input.RepoDir, MainDir: opts.Input.MainDir, Base: opts.Input.Base, Worktree: opts.Input.Mode == source.ModeWorktree, SensitivePaths: opts.Input.SensitivePaths()})
 	usageByAgent := map[string]llm.Usage{}
 	var usageMu sync.Mutex
@@ -163,7 +186,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		}
 		recheckStarted = true
 		go func() {
-			recheckCh <- runRecheck(recheckCtx, opts, common, toolset, artifacts, addUsage, history)
+			recheckCh <- runRecheckWithCheckpoint(recheckCtx, opts, common, toolset, artifacts, cp, addUsage, history)
 		}()
 	}
 	var finalizeOnce sync.Once
@@ -196,69 +219,86 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		_ = artifacts.WriteDebugJSON("candidates.json", []finding.Candidate{})
 		_ = artifacts.WriteDebugJSON("findings.json", empty)
 		result.Findings = empty
+		cp.clear()
 		finalize()
 		return result, nil
 	}
 	var reviewers []reviewerOutcome
 	var reviewerFailures []Failure
 	var reviewerAgents []AgentReport
-	fastPath := shouldUseFastPath(opts, common)
-	if fastPath && len(groups) > 1 {
-		var items []plan.Item
-		for _, g := range groups {
-			items = append(items, g.Items...)
-		}
-		groups = []plan.Group{{Index: 1, Items: items}}
-	}
 	fallbackToGroups := opts.Plan != "survey" || !common.FullDiff || fastPath
 	if len(groups) == 0 {
 		progress("recheck")
 		startRecheck(nil)
 	} else if !fallbackToGroups {
-		progress("survey")
 		var surveyRes agent.Result
 		var surveyReport AgentReport
-		surveyRes, surveyReport, err = runSurvey(ctx, opts, common, toolset, artifacts, addUsage)
-		result.Agents = append(result.Agents, surveyReport)
+		var surveyRestored bool
+		if surveyRes, surveyReport, surveyRestored = cp.surveyState(common, opts.Language); surveyRestored {
+			result.Agents = append(result.Agents, surveyReport)
+		} else {
+			progress("survey")
+			surveyRes, surveyReport, err = runSurvey(ctx, opts, common, toolset, artifacts, cp, addUsage)
+			result.Agents = append(result.Agents, surveyReport)
+			if err == nil {
+				surveyRes.Messages = markLastPartCache(surveyRes.Messages)
+				cp.recordSurveyDone(surveyRes, surveyReport)
+			}
+		}
 		if err != nil {
 			result.Failures = append(result.Failures, Failure{Agent: "survey", Error: llm.SanitizeErrorText(err.Error())})
-			if !budgetFired() {
+			if opts.RetryIncomplete && !budgetFired() && llm.IsFailoverEligibleError(err) {
+				// Preserve survey turn checkpoint on disk so a backup model or backoff retry can resume cleanly.
+			} else if !budgetFired() {
+				err = nil
 				fallbackToGroups = true
 			}
 		} else {
-			surveyRes.Messages = markLastPartCache(surveyRes.Messages)
-			progress("plan")
 			var directions []Direction
 			var plannerReport AgentReport
-			directions, plannerReport, err = runPlanner(ctx, opts, common, surveyRes, toolset, artifacts, addUsage, func() {
-				startRecheck(surveyRes.Messages)
-			})
-			result.Agents = append(result.Agents, plannerReport)
 			plannerFallback := false
-			if err != nil {
-				result.Failures = append(result.Failures, Failure{Agent: "planner", Error: llm.SanitizeErrorText(err.Error())})
-				if !budgetFired() {
-					plannerFallback = true
-					directions = []Direction{{
-						Name:      "Full Change Review",
-						Focus:     "Review all modified files, edge cases, and interactions introduced by this change.",
-						Questions: []string{"Are there any correctness, concurrency, resource-lifecycle, or security bugs in the changed code?"},
-					}}
+			if savedDirs, savedReport, ok := cp.directionsState(); ok {
+				directions = savedDirs
+				plannerReport = savedReport
+				result.Agents = append(result.Agents, plannerReport)
+			} else {
+				progress("plan")
+				directions, plannerReport, err = runPlanner(ctx, opts, common, surveyRes, toolset, artifacts, cp, addUsage, func() {
+					startRecheck(surveyRes.Messages)
+				})
+				result.Agents = append(result.Agents, plannerReport)
+				if err == nil {
+					cp.recordDirectionsDone(directions, plannerReport)
+				} else {
+					result.Failures = append(result.Failures, Failure{Agent: "planner", Error: llm.SanitizeErrorText(err.Error())})
+					if opts.RetryIncomplete && !budgetFired() && llm.IsFailoverEligibleError(err) {
+						// Return retryable planner error while preserving completed survey checkpoint.
+					} else if !budgetFired() {
+						err = nil
+						plannerFallback = true
+						directions = []Direction{{
+							Name:      "Full Change Review",
+							Focus:     "Review all modified files, edge cases, and interactions introduced by this change.",
+							Questions: []string{"Are there any correctness, concurrency, resource-lifecycle, or security bugs in the changed code?"},
+						}}
+					}
 				}
 			}
-			startRecheck(surveyRes.Messages)
-			reviewers, reviewerFailures, reviewerAgents, err = runDirectionReviewers(ctx, opts, common, directions, surveyRes, toolset, artifacts, addUsage, progress)
-			if err != nil && plannerFallback && !budgetFired() {
-				result.Failures = append(result.Failures, reviewerFailures...)
-				result.Agents = append(result.Agents, reviewerAgents...)
-				reviewers, reviewerFailures, reviewerAgents = nil, nil, nil
-				err = nil
-				fallbackToGroups = true
+			if err == nil {
+				startRecheck(surveyRes.Messages)
+				reviewers, reviewerFailures, reviewerAgents, err = runDirectionReviewersWithCheckpoint(ctx, opts, common, directions, surveyRes, toolset, artifacts, cp, !plannerFallback, addUsage, progress)
+				if err != nil && plannerFallback && !budgetFired() && !(opts.RetryIncomplete && llm.IsFailoverEligibleError(err)) {
+					result.Failures = append(result.Failures, reviewerFailures...)
+					result.Agents = append(result.Agents, reviewerAgents...)
+					reviewers, reviewerFailures, reviewerAgents = nil, nil, nil
+					err = nil
+					fallbackToGroups = true
+				}
 			}
 		}
 	}
 	if fallbackToGroups && len(groups) > 0 && !budgetFired() {
-		reviewers, reviewerFailures, reviewerAgents, err = runReviewers(ctx, opts, common, groups, toolset, artifacts, addUsage, progress, func() { startRecheck(nil) })
+		reviewers, reviewerFailures, reviewerAgents, err = runReviewers(ctx, opts, common, groups, toolset, artifacts, cp, addUsage, progress, func() { startRecheck(nil) })
 		dropped := map[string]bool{}
 		for _, g := range droppedGroups {
 			for _, path := range g.Paths() {
@@ -293,6 +333,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	if err != nil {
 		cancelRecheck()
 	}
+	var recheckErr error
 	if recheckStarted {
 		var recheck recheckOutcome
 		select {
@@ -305,6 +346,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		}
 		result.Rechecks = recheck.rechecks
 		result.Agents = append(result.Agents, recheck.report)
+		recheckErr = recheck.err
 		if recheck.failure != nil {
 			result.Failures = append(result.Failures, *recheck.failure)
 		}
@@ -334,6 +376,29 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		writeFailures()
 		return result, ctx.Err()
 	}
+
+	if opts.RetryIncomplete && !result.TimedOut {
+		var failedAgents []string
+		var retryCauses []error
+		for _, outcome := range reviewers {
+			if outcome.err != nil && llm.IsFailoverEligibleError(outcome.err) {
+				failedAgents = append(failedAgents, outcome.agentName)
+				retryCauses = append(retryCauses, outcome.err)
+			}
+		}
+		if recheckErr != nil && llm.IsFailoverEligibleError(recheckErr) {
+			failedAgents = append(failedAgents, "recheck")
+			retryCauses = append(retryCauses, recheckErr)
+		}
+		if len(failedAgents) > 0 {
+			writeFailures()
+			return result, &IncompleteRetryableError{
+				FailedAgents: failedAgents,
+				Cause:        errors.Join(retryCauses...),
+			}
+		}
+	}
+
 	anchorSet := opts.Input.Diff
 	if opts.Input.Anchor != nil {
 		anchorSet = opts.Input.Anchor
@@ -367,6 +432,9 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		_ = artifacts.WriteJSON("failures.json", result.Failures)
 	}
 	_ = artifacts.WriteDebugJSON("agents.json", result.Agents)
+	if len(result.Failures) == 0 && !result.TimedOut {
+		cp.clear()
+	}
 	finalize()
 	return result, nil
 }
@@ -397,6 +465,7 @@ type recheckOutcome struct {
 	rechecks []finding.Recheck
 	failure  *Failure
 	report   AgentReport
+	err      error
 }
 
 type recheckResponse struct {
@@ -448,10 +517,18 @@ func acquireWorkerSlot(ctx context.Context, pool *WorkerPool) (func(), error) {
 }
 
 func runRecheck(ctx context.Context, opts Options, common CommonPrompts, toolset []agent.Tool, artifacts *Artifacts, addUsage func(string, llm.Usage), history []llm.Message) recheckOutcome {
+	return runRecheckWithCheckpoint(ctx, opts, common, toolset, artifacts, nil, addUsage, history)
+}
+
+func runRecheckWithCheckpoint(ctx context.Context, opts Options, common CommonPrompts, toolset []agent.Tool, artifacts *Artifacts, cp *checkpointCoordinator, addUsage func(string, llm.Usage), history []llm.Message) recheckOutcome {
+	if savedRechecks, savedReport, ok := cp.recheckState(); ok {
+		return recheckOutcome{rechecks: savedRechecks, report: savedReport}
+	}
 	report := AgentReport{Name: "recheck", Kind: "recheck"}
 	out := recheckOutcome{report: report}
 	prior := opts.Input.Prior
 	finish := func(err error) {
+		out.err = err
 		for _, item := range prior {
 			f := item.Finding
 			out.rechecks = append(out.rechecks, finding.Recheck{ID: f.ID, Status: finding.RecheckUnclear, Kind: f.Kind, Severity: f.Severity, Title: f.Title, Path: f.Path, StartLine: f.StartLine, EndLine: f.EndLine})
@@ -476,7 +553,25 @@ func runRecheck(ctx context.Context, opts Options, common CommonPrompts, toolset
 	}
 	defer release()
 	toolset, fileReader := trackRecheckReads(toolset)
-	cfg := agent.RunConfig{Model: opts.Model, Effort: opts.Effort, SessionID: reviewSessionID(common), System: common.System, Tools: toolset, Finish: jsonFinish(rechecksSchema(), logger), RetryFinish: validateRebuttals, MaxTurns: 60, ContextWindow: opts.ContextWindow, IdleTimeout: opts.IdleTimeout, Logger: logger, History: history}
+	resume, onCheckpoint := cp.agentHooks("recheck", len(history))
+	fileReader.seedFromResumedTurnCheckpoint(ctx, resume)
+	cfg := agent.RunConfig{
+		Model:           opts.Model,
+		CheckpointModel: opts.checkpointEndpoint(),
+		Effort:          opts.Effort,
+		SessionID:       reviewSessionID(common),
+		System:          common.System,
+		Tools:           toolset,
+		Finish:          jsonFinish(rechecksSchema(), logger),
+		RetryFinish:     validateRebuttals,
+		MaxTurns:        60,
+		ContextWindow:   opts.ContextWindow,
+		IdleTimeout:     opts.IdleTimeout,
+		Logger:          logger,
+		History:         history,
+		Resume:          resume,
+		OnCheckpoint:    onCheckpoint,
+	}
 	initial := initialParts(common, RecheckTask(prior, opts.Language))
 	if history != nil {
 		initial = []llm.Part{{Kind: llm.PartText, Text: RecheckTask(prior, opts.Language)}}
@@ -527,6 +622,7 @@ func runRecheck(ctx context.Context, opts Options, common CommonPrompts, toolset
 		out.rechecks = append(out.rechecks, recheck)
 	}
 	out.report = report
+	cp.recordRecheckDone(out.rechecks, report)
 	return out
 }
 
@@ -684,7 +780,7 @@ func decodeDirections(raw json.RawMessage) ([]Direction, error) {
 	return payload.Directions, nil
 }
 
-func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset []agent.Tool, artifacts *Artifacts, addUsage func(string, llm.Usage)) (agent.Result, AgentReport, error) {
+func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset []agent.Tool, artifacts *Artifacts, cp *checkpointCoordinator, addUsage func(string, llm.Usage)) (agent.Result, AgentReport, error) {
 	report := AgentReport{Name: "survey", Kind: "survey"}
 	logger, err := artifacts.Logger("survey")
 	if err != nil {
@@ -704,16 +800,20 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 	if contextWindow > 0 {
 		contextWindow /= 2
 	}
+	resume, onCheckpoint := cp.agentHooks("survey", 0)
 	cfg := agent.RunConfig{
-		Model:         opts.Model,
-		Effort:        opts.Effort,
-		SessionID:     reviewSessionID(common),
-		System:        common.System,
-		Tools:         toolset,
-		MaxTurns:      60,
-		ContextWindow: contextWindow,
-		IdleTimeout:   opts.IdleTimeout,
-		Logger:        logger,
+		Model:           opts.Model,
+		CheckpointModel: opts.checkpointEndpoint(),
+		Effort:          opts.Effort,
+		SessionID:       reviewSessionID(common),
+		System:          common.System,
+		Tools:           toolset,
+		MaxTurns:        60,
+		ContextWindow:   contextWindow,
+		IdleTimeout:     opts.IdleTimeout,
+		Logger:          logger,
+		Resume:          resume,
+		OnCheckpoint:    onCheckpoint,
 	}
 	res, err := agent.Run(ctx, opts.Client, cfg, surveyInitialParts(common, SurveyTask(opts.Language)))
 	report.Stats = res.Stats
@@ -726,7 +826,7 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 	return res, report, err
 }
 
-func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey agent.Result, toolset []agent.Tool, artifacts *Artifacts, addUsage func(string, llm.Usage), onFirstResponse func()) ([]Direction, AgentReport, error) {
+func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey agent.Result, toolset []agent.Tool, artifacts *Artifacts, cp *checkpointCoordinator, addUsage func(string, llm.Usage), onFirstResponse func()) ([]Direction, AgentReport, error) {
 	report := AgentReport{Name: "planner", Kind: "planner"}
 	logger, err := artifacts.Logger("planner")
 	if err != nil {
@@ -742,8 +842,10 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 		return nil, report, err
 	}
 	defer release()
+	resume, onCheckpoint := cp.agentHooks("planner", len(survey.Messages))
 	cfg := agent.RunConfig{
 		Model:           opts.Model,
+		CheckpointModel: opts.checkpointEndpoint(),
 		Effort:          opts.Effort,
 		SessionID:       reviewSessionID(common),
 		System:          common.System,
@@ -754,6 +856,8 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 		IdleTimeout:     opts.IdleTimeout,
 		Logger:          logger,
 		History:         survey.Messages,
+		Resume:          resume,
+		OnCheckpoint:    onCheckpoint,
 		OnFirstResponse: onFirstResponse,
 		Finish:          directionsFinish(logger),
 	}
@@ -777,6 +881,10 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 }
 
 func runDirectionReviewers(ctx context.Context, opts Options, common CommonPrompts, directions []Direction, survey agent.Result, toolset []agent.Tool, artifacts *Artifacts, addUsage func(string, llm.Usage), progress func(string)) ([]reviewerOutcome, []Failure, []AgentReport, error) {
+	return runDirectionReviewersWithCheckpoint(ctx, opts, common, directions, survey, toolset, artifacts, nil, false, addUsage, progress)
+}
+
+func runDirectionReviewersWithCheckpoint(ctx context.Context, opts Options, common CommonPrompts, directions []Direction, survey agent.Result, toolset []agent.Tool, artifacts *Artifacts, cp *checkpointCoordinator, persistCheckpoints bool, addUsage func(string, llm.Usage), progress func(string)) ([]reviewerOutcome, []Failure, []AgentReport, error) {
 	outcomes := make([]reviewerOutcome, len(directions))
 	failures := make([]Failure, len(directions))
 	errs := make([]error, len(directions))
@@ -801,8 +909,17 @@ func runDirectionReviewers(ctx context.Context, opts Options, common CommonPromp
 			k := i + 1
 			directionLabel := fmt.Sprintf("%d. %s", k, direction.Name)
 			name := fmt.Sprintf("reviewer-d%d", k)
+			cpKey := fmt.Sprintf("d:%d", k)
+			outcomes[i].agentName = name
 			outcomes[i].group = k
 			outcomes[i].direction = directionLabel
+			if persistCheckpoints {
+				if saved, ok := cp.reviewerState(cpKey); ok {
+					outcomes[i].candidates = saved.Candidates
+					reports[i] = saved.Report
+					return
+				}
+			}
 			reports[i] = AgentReport{Name: name, Kind: "reviewer", Group: k, Direction: directionLabel}
 			fail := func(err error) {
 				reports[i].Failed = true
@@ -823,18 +940,26 @@ func runDirectionReviewers(ctx context.Context, opts Options, common CommonPromp
 				return
 			}
 			defer release()
+			var resume *agent.TurnCheckpoint
+			var onCheckpoint func(agent.TurnCheckpoint)
+			if persistCheckpoints {
+				resume, onCheckpoint = cp.agentHooks(name, len(survey.Messages))
+			}
 			cfg := agent.RunConfig{
-				Model:         opts.Model,
-				Effort:        opts.Effort,
-				SessionID:     reviewSessionID(common),
-				System:        common.System,
-				Tools:         toolset,
-				Finish:        jsonFinish(findingsSchema(), logger),
-				MaxTurns:      60,
-				ContextWindow: opts.ContextWindow,
-				IdleTimeout:   opts.IdleTimeout,
-				Logger:        logger,
-				History:       survey.Messages,
+				Model:           opts.Model,
+				CheckpointModel: opts.checkpointEndpoint(),
+				Effort:          opts.Effort,
+				SessionID:       reviewSessionID(common),
+				System:          common.System,
+				Tools:           toolset,
+				Finish:          jsonFinish(findingsSchema(), logger),
+				MaxTurns:        60,
+				ContextWindow:   opts.ContextWindow,
+				IdleTimeout:     opts.IdleTimeout,
+				Logger:          logger,
+				History:         survey.Messages,
+				Resume:          resume,
+				OnCheckpoint:    onCheckpoint,
 			}
 			initial := []llm.Part{{Kind: llm.PartText, Text: DirectionTask(directions, k, opts.Language)}}
 			res, err := agent.Run(ctx, opts.Client, cfg, initial)
@@ -855,6 +980,9 @@ func runDirectionReviewers(ctx context.Context, opts Options, common CommonPromp
 			}
 			reports[i].Findings = len(found)
 			outcomes[i].candidates = found
+			if persistCheckpoints {
+				cp.recordReviewerDone(cpKey, name, found, reports[i])
+			}
 		}()
 	}
 	wg.Wait()
@@ -874,7 +1002,7 @@ func runDirectionReviewers(ctx context.Context, opts Options, common CommonPromp
 	return outcomes, compactFailures, compactReports, nil
 }
 
-func runReviewers(ctx context.Context, opts Options, common CommonPrompts, groups []plan.Group, toolset []agent.Tool, artifacts *Artifacts, addUsage func(string, llm.Usage), progress func(string), afterWarm func()) ([]reviewerOutcome, []Failure, []AgentReport, error) {
+func runReviewers(ctx context.Context, opts Options, common CommonPrompts, groups []plan.Group, toolset []agent.Tool, artifacts *Artifacts, cp *checkpointCoordinator, addUsage func(string, llm.Usage), progress func(string), afterWarm func()) ([]reviewerOutcome, []Failure, []AgentReport, error) {
 	outcomes := make([]reviewerOutcome, len(groups))
 	failures := make([]Failure, len(groups))
 	errs := make([]error, len(groups))
@@ -895,9 +1023,16 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 		defer finished()
 		group := groups[i]
 		name := fmt.Sprintf("reviewer-g%d", group.Index)
+		cpKey := fmt.Sprintf("g:%d", group.Index)
 		files := group.Paths()
+		outcomes[i].agentName = name
 		outcomes[i].group = group.Index
 		outcomes[i].files = files
+		if saved, ok := cp.reviewerState(cpKey); ok {
+			outcomes[i].candidates = saved.Candidates
+			reports[i] = saved.Report
+			return
+		}
 		reports[i] = AgentReport{Name: name, Kind: "reviewer", Group: group.Index, Files: files}
 		fail := func(err error) {
 			reports[i].Failed = true
@@ -919,8 +1054,10 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 		}
 		defer release()
 		task := ReviewTask(group, len(groups), common.FullDiff, opts.Language)
+		resume, onCheckpoint := cp.agentHooks(name, 0)
 		cfg := agent.RunConfig{
 			Model:           opts.Model,
+			CheckpointModel: opts.checkpointEndpoint(),
 			Effort:          opts.Effort,
 			SessionID:       reviewSessionID(common),
 			System:          common.System,
@@ -930,6 +1067,8 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 			ContextWindow:   opts.ContextWindow,
 			IdleTimeout:     opts.IdleTimeout,
 			Logger:          logger,
+			Resume:          resume,
+			OnCheckpoint:    onCheckpoint,
 			OnFirstResponse: firstResponse,
 		}
 		res, err := agent.Run(ctx, opts.Client, cfg, initialParts(common, task))
@@ -950,6 +1089,7 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 		}
 		reports[i].Findings = len(found)
 		outcomes[i].candidates = found
+		cp.recordReviewerDone(cpKey, name, found, reports[i])
 	}
 	var warmOnce sync.Once
 	warmDone := make(chan struct{})

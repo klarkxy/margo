@@ -29,6 +29,7 @@ type Streamer interface {
 
 type RunConfig struct {
 	Model           string
+	CheckpointModel string
 	Effort          string
 	SessionID       string
 	System          string
@@ -42,6 +43,8 @@ type RunConfig struct {
 	ToolOutputCap   int
 	IdleTimeout     time.Duration
 	History         []llm.Message
+	Resume          *TurnCheckpoint
+	OnCheckpoint    func(TurnCheckpoint)
 	Logger          Logger
 	OnFirstResponse func()
 }
@@ -68,6 +71,13 @@ type Result struct {
 	Stats    Stats
 }
 
+func (cfg RunConfig) checkpointIdentity() string {
+	if strings.TrimSpace(cfg.CheckpointModel) != "" {
+		return strings.TrimSpace(cfg.CheckpointModel)
+	}
+	return strings.TrimSpace(cfg.Model)
+}
+
 func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part) (Result, error) {
 	if cfg.MaxTurns == 0 {
 		cfg.MaxTurns = 40
@@ -81,13 +91,42 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 	if hasDeadline {
 		totalTime = deadline.Sub(start)
 	}
-	messages := append([]llm.Message(nil), cfg.History...)
-	logged := len(messages)
-	if len(initial) > 0 {
-		messages = append(messages, llm.Message{Role: "user", Parts: append([]llm.Part(nil), initial...)})
-	}
-	var totalUsage llm.Usage
+	baseHistoryLen := len(cfg.History)
+	cpModel := cfg.checkpointIdentity()
+
+	var messages []llm.Message
+	var deltaUsage llm.Usage
+	var priorUsage llm.Usage
 	stats := Stats{ToolCalls: map[string]int{}}
+	limitReminderUsed := false
+	limitReminderActive := false
+	startTurn := 1
+
+	if cfg.Resume.ValidFor(cpModel, baseHistoryLen) {
+		messages = CloneMessagesWithCacheMarks(cfg.Resume.Messages, cfg.Resume.CacheMarks)
+		priorUsage = cfg.Resume.PriorUsage
+		stats.Turns = cfg.Resume.CompletedTurns
+		for k, v := range cfg.Resume.ToolCalls {
+			stats.ToolCalls[k] = v
+		}
+		stats.LimitReminderFired = cfg.Resume.LimitReminderFired
+		stats.FormatRetries = cfg.Resume.FormatRetries
+		limitReminderUsed = cfg.Resume.LimitReminderUsed
+		limitReminderActive = cfg.Resume.LimitReminderActive
+		startTurn = cfg.Resume.CompletedTurns + 1
+	} else {
+		messages = append([]llm.Message(nil), cfg.History...)
+		if len(initial) > 0 {
+			messages = append(messages, llm.Message{Role: "user", Parts: append([]llm.Part(nil), initial...)})
+		}
+	}
+
+	logged := len(messages)
+	cumulativeUsage := func() llm.Usage {
+		u := priorUsage
+		u.Add(deltaUsage)
+		return u
+	}
 	resultStats := func() Stats {
 		st := stats
 		calls := map[string]int{}
@@ -97,15 +136,30 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		st.ToolCalls = calls
 		return st
 	}
-	limitReminderUsed := false
-	limitReminderActive := false
-	var slowest time.Duration
-	for turn := 1; ; turn++ {
-		if turn > cfg.MaxTurns {
-			return Result{Usage: totalUsage, Messages: messages, Stats: resultStats()}, fmt.Errorf("agent reached turn limit without a final reply")
+	emitCheckpoint := func(completedTurn int) {
+		if cfg.OnCheckpoint == nil {
+			return
 		}
-		if cfg.MaxTokens > 0 && totalUsage.Total() >= cfg.MaxTokens && !limitReminderActive {
-			return Result{Usage: totalUsage, Messages: messages, Stats: resultStats()}, fmt.Errorf("agent reached token limit without a final reply")
+		cfg.OnCheckpoint(buildTurnCheckpoint(
+			cpModel,
+			completedTurn,
+			baseHistoryLen,
+			messages,
+			cumulativeUsage(),
+			stats,
+			limitReminderUsed,
+			limitReminderActive,
+		))
+	}
+
+	var slowest time.Duration
+	for turn := startTurn; ; turn++ {
+		if turn > cfg.MaxTurns {
+			return Result{Usage: deltaUsage, Messages: messages, Stats: resultStats()}, fmt.Errorf("agent reached turn limit without a final reply")
+		}
+		cum := cumulativeUsage()
+		if cfg.MaxTokens > 0 && cum.Total() >= cfg.MaxTokens && !limitReminderActive {
+			return Result{Usage: deltaUsage, Messages: messages, Stats: resultStats()}, fmt.Errorf("agent reached token limit without a final reply")
 		}
 		turnToolChoice := cfg.ToolChoice
 		if limitReminderActive || stats.FormatRetries > 0 || (cfg.MaxTurns > 0 && turn == cfg.MaxTurns) {
@@ -121,7 +175,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			SessionID:   cfg.SessionID,
 			IdleTimeout: cfg.IdleTimeout,
 		}
-		log(cfg.Logger, "request", map[string]any{"turn": turn, "new_messages": messages[logged:], "usage": totalUsage})
+		log(cfg.Logger, "request", map[string]any{"turn": turn, "new_messages": messages[logged:], "usage": cum})
 		logged = len(messages)
 		stats.Turns = turn
 		reqStart := time.Now()
@@ -134,17 +188,20 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 				})
 			}
 		}
+		if startTurn > 1 && turn == startTurn {
+			fireFirstResp()
+		}
 		events, retryUsage, err := callWithRetries(ctx, client, req, fireFirstResp)
-		totalUsage.Add(retryUsage)
+		deltaUsage.Add(retryUsage)
 		if elapsed := time.Since(reqStart); elapsed > slowest {
 			slowest = elapsed
 		}
 		if err != nil {
-			return Result{Usage: totalUsage, Messages: messages, Stats: resultStats()}, err
+			return Result{Usage: deltaUsage, Messages: messages, Stats: resultStats()}, err
 		}
 		fireFirstResp()
 		assistant, usage, stopReason := assembleAssistant(events)
-		totalUsage.Add(usage)
+		deltaUsage.Add(usage)
 		lastPromptTokens := usage.UncachedInput + usage.CacheRead + usage.CacheWrite
 		log(cfg.Logger, "stream_result", map[string]any{"turn": turn, "assistant": assistant, "usage": usage})
 		messages = append(messages, assistant)
@@ -179,13 +236,14 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 				}
 			}
 			if finishErr == nil {
-				return Result{Text: text, Raw: append(json.RawMessage(nil), raw...), Usage: totalUsage, Messages: messages, Stats: resultStats()}, nil
+				return Result{Text: text, Raw: append(json.RawMessage(nil), raw...), Usage: deltaUsage, Messages: messages, Stats: resultStats()}, nil
 			}
 			if stats.FormatRetries >= maxFormatRetries {
-				return Result{Usage: totalUsage, Messages: messages, Stats: resultStats()}, fmt.Errorf("final reply unusable after %d retries: %v", maxFormatRetries, finishErr)
+				return Result{Usage: deltaUsage, Messages: messages, Stats: resultStats()}, fmt.Errorf("final reply unusable after %d retries: %v", maxFormatRetries, finishErr)
 			}
 			stats.FormatRetries++
 			messages = append(messages, llm.TextMessage("user", feedback))
+			emitCheckpoint(turn)
 			continue
 		}
 		for _, call := range calls {
@@ -194,7 +252,8 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		results := executeCalls(ctx, cfg, messages, calls)
 		messages = append(messages, llm.Message{Role: "user", Parts: results})
 		turnsLeft := cfg.MaxTurns - turn
-		tokenNear := cfg.MaxTokens > 0 && float64(totalUsage.Total()) >= 0.9*float64(cfg.MaxTokens)
+		cumAfter := cumulativeUsage()
+		tokenNear := cfg.MaxTokens > 0 && float64(cumAfter.Total()) >= 0.9*float64(cfg.MaxTokens)
 		contextNear := cfg.ContextWindow > 0 && float64(lastPromptTokens) >= 0.9*float64(cfg.ContextWindow)
 		timeNear := false
 		if hasDeadline {
@@ -206,6 +265,7 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 			limitReminderActive = true
 			messages = append(messages, llm.TextMessage("user", "You are close to the limit for this task. Stop investigating and give your final reply now, in the format your task asks for."))
 		}
+		emitCheckpoint(turn)
 	}
 }
 
@@ -354,10 +414,18 @@ func consumeStream(ctx context.Context, client Streamer, req llm.Request, onFirs
 	return nil, usage, &llm.StreamClosedError{}
 }
 
+func IsRetryableError(err error) bool {
+	return retryable(err)
+}
+
 func retryable(err error) bool {
 	var httpErr *llm.HTTPError
 	if errors.As(err, &httpErr) {
 		return httpErr.Retryable()
+	}
+	var transportErr *llm.TransportError
+	if errors.As(err, &transportErr) {
+		return true
 	}
 	var idle *llm.StreamIdleError
 	if errors.As(err, &idle) {
