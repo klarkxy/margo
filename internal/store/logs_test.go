@@ -148,3 +148,36 @@ func TestCleanupLogsSkipsActiveLogDir(t *testing.T) {
 		t.Fatalf("expected released expired dir to be removed, stat err = %v", err)
 	}
 }
+
+func TestCleanupLogsExpiresOldCheckpoints(t *testing.T) {
+	cache := t.TempDir()
+	restore := SetCacheDirForTest(cache)
+	defer restore()
+
+	cpDir, err := CheckpointsDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(cpDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	expired := filepath.Join(cpDir, "expired.json")
+	fresh := filepath.Join(cpDir, "fresh.json")
+	if err := os.WriteFile(expired, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fresh, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldTS := now.Add(-15 * 24 * time.Hour)
+	_ = os.Chtimes(expired, oldTS, oldTS)
+
+	CleanupLogs(now, LogSettings{KeepDays: 14, MaxDebugRuns: 5})
+	if _, err := os.Stat(expired); !os.IsNotExist(err) {
+		t.Fatalf("expected expired checkpoint removed, err=%v", err)
+	}
+	if _, err := os.Stat(fresh); err != nil {
+		t.Fatalf("expected fresh checkpoint retained: %v", err)
+	}
+}

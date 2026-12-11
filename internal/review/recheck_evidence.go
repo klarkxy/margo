@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"github.com/klarkxy/margo/internal/agent"
+	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/source"
 )
 
@@ -37,8 +38,9 @@ type recheckRead struct {
 
 type recheckFileReader struct {
 	agent.Tool
-	mu    sync.Mutex
-	reads []recheckRead
+	batchTool agent.Tool
+	mu        sync.Mutex
+	reads     []recheckRead
 }
 
 type recheckBatchFileReader struct {
@@ -63,10 +65,65 @@ func trackRecheckReads(toolset []agent.Tool) ([]agent.Tool, *recheckFileReader) 
 				toolset = slices.Clone(toolset)
 				cloned = true
 			}
+			reader.batchTool = tool
 			toolset[i] = &recheckBatchFileReader{Tool: tool, tracker: reader}
 		}
 	}
 	return toolset, reader
+}
+
+func (r *recheckFileReader) seedFromResumedTurnCheckpoint(ctx context.Context, cp *agent.TurnCheckpoint) {
+	if r == nil || cp == nil || cp.BaseHistoryLen < 0 || cp.BaseHistoryLen >= len(cp.Messages) {
+		return
+	}
+	callsByID := map[string]*llm.ToolUse{}
+	for _, msg := range cp.Messages[cp.BaseHistoryLen:] {
+		for _, part := range msg.Parts {
+			switch part.Kind {
+			case llm.PartToolUse:
+				if part.ToolUse != nil && (part.ToolUse.Name == "read_file" || part.ToolUse.Name == "read_files") {
+					callsByID[part.ToolUse.ID] = part.ToolUse
+				}
+			case llm.PartToolResult:
+				if part.ToolResult == nil || part.ToolResult.IsError {
+					continue
+				}
+				tu, ok := callsByID[part.ToolResult.ToolUseID]
+				if !ok {
+					continue
+				}
+				content := part.ToolResult.Content
+				switch tu.Name {
+				case "read_file":
+					if p, first, last, ok := agent.HeadReadWindow(tu.Args, content); ok {
+						r.mu.Lock()
+						r.reads = append(r.reads, recheckRead{path: p, output: content, first: first, last: last})
+						r.mu.Unlock()
+					} else if strings.HasPrefix(content, "[Unchanged in context:") && r.Tool != nil {
+						_, _ = r.Call(ctx, tu.Args)
+					}
+				case "read_files":
+					if windows := agent.BatchHeadReadWindows(tu.Args, content); len(windows) > 0 {
+						r.mu.Lock()
+						for _, w := range windows {
+							r.reads = append(r.reads, recheckRead{path: w.Path, output: w.Output, first: w.First, last: w.Last})
+						}
+						r.mu.Unlock()
+					} else if strings.Contains(content, "[Unchanged in context:") && r.batchTool != nil {
+						if out, err := r.batchTool.Call(ctx, tu.Args); err == nil {
+							if windows := agent.BatchHeadReadWindows(tu.Args, out); len(windows) > 0 {
+								r.mu.Lock()
+								for _, w := range windows {
+									r.reads = append(r.reads, recheckRead{path: w.Path, output: w.Output, first: w.First, last: w.Last})
+								}
+								r.mu.Unlock()
+							}
+						}
+					}
+				}
+			}
+		}
+	}
 }
 
 func (r *recheckFileReader) Call(ctx context.Context, raw json.RawMessage) (string, error) {

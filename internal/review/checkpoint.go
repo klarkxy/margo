@@ -1,0 +1,444 @@
+package review
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/klarkxy/margo/internal/agent"
+	"github.com/klarkxy/margo/internal/finding"
+	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/plan"
+	"github.com/klarkxy/margo/internal/store"
+)
+
+const checkpointFormatVersion = 1
+
+type IncompleteRetryableError struct {
+	FailedAgents []string
+	Cause        error
+}
+
+func (e *IncompleteRetryableError) Error() string {
+	if e == nil {
+		return ""
+	}
+	return fmt.Sprintf("incomplete review (%s): %v", strings.Join(e.FailedAgents, ", "), e.Cause)
+}
+
+func (e *IncompleteRetryableError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Cause
+}
+
+type CompletedReviewer struct {
+	Candidates []finding.Candidate `json:"candidates"`
+	Report     AgentReport         `json:"report"`
+}
+
+type Checkpoint struct {
+	Version   int       `json:"version"`
+	Key       string    `json:"key"`
+	UpdatedAt time.Time `json:"updated_at"`
+
+	SurveyDone     bool          `json:"survey_done,omitempty"`
+	SurveyEndpoint string        `json:"survey_endpoint,omitempty"`
+	SurveyText     string        `json:"survey_text,omitempty"`
+	SurveyMessages []llm.Message `json:"survey_messages,omitempty"`
+	SurveyCache    [][2]int      `json:"survey_cache,omitempty"`
+	SurveyReport   *AgentReport  `json:"survey_report,omitempty"`
+
+	Directions    []Direction  `json:"directions,omitempty"`
+	PlannerReport *AgentReport `json:"planner_report,omitempty"`
+
+	CompletedReviewers map[string]CompletedReviewer `json:"completed_reviewers,omitempty"`
+
+	RecheckDone   bool              `json:"recheck_done,omitempty"`
+	Rechecks      []finding.Recheck `json:"rechecks,omitempty"`
+	RecheckReport *AgentReport      `json:"recheck_report,omitempty"`
+
+	InProgressAgents map[string]agent.TurnCheckpoint `json:"in_progress_agents,omitempty"`
+}
+
+type CheckpointStore struct {
+	dir string
+}
+
+func NewCheckpointStore(dir string) *CheckpointStore {
+	if strings.TrimSpace(dir) == "" {
+		return nil
+	}
+	return &CheckpointStore{dir: filepath.Clean(dir)}
+}
+
+func NewDefaultCheckpointStore() (*CheckpointStore, error) {
+	dir, err := store.CheckpointsDir()
+	if err != nil {
+		return nil, err
+	}
+	return NewCheckpointStore(dir), nil
+}
+
+func validateCheckpointKey(key string) error {
+	if len(key) != 64 {
+		return fmt.Errorf("invalid checkpoint key %q", key)
+	}
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return fmt.Errorf("invalid checkpoint key %q", key)
+		}
+	}
+	return nil
+}
+
+func (s *CheckpointStore) Load(key string) (*Checkpoint, error) {
+	if s == nil {
+		return nil, nil
+	}
+	if err := validateCheckpointKey(key); err != nil {
+		return nil, err
+	}
+	data, err := os.ReadFile(filepath.Join(s.dir, key+".json"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var cp Checkpoint
+	if err := json.Unmarshal(data, &cp); err != nil {
+		return nil, nil
+	}
+	if cp.Version != checkpointFormatVersion || cp.Key != key {
+		return nil, nil
+	}
+	return &cp, nil
+}
+
+func (s *CheckpointStore) Save(cp *Checkpoint) error {
+	if s == nil || cp == nil {
+		return nil
+	}
+	if err := validateCheckpointKey(cp.Key); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(s.dir, 0o700); err != nil {
+		return err
+	}
+	_ = os.Chmod(s.dir, 0o700)
+	data, err := json.Marshal(cp)
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	var rnd [6]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return err
+	}
+	tmpPath := filepath.Join(s.dir, fmt.Sprintf(".%s.%s.tmp", cp.Key, hex.EncodeToString(rnd[:])))
+	if err := os.WriteFile(tmpPath, data, 0o600); err != nil {
+		return err
+	}
+	target := filepath.Join(s.dir, cp.Key+".json")
+	if err := os.Rename(tmpPath, target); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
+}
+
+func (s *CheckpointStore) Delete(key string) error {
+	if s == nil {
+		return nil
+	}
+	if err := validateCheckpointKey(key); err != nil {
+		return err
+	}
+	err := os.Remove(filepath.Join(s.dir, key+".json"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+func ComputeInputFingerprint(common CommonPrompts, opts Options, groups []plan.Group, fastPath bool) string {
+	h := sha256.New()
+	writePart := func(val string) {
+		_, _ = fmt.Fprintf(h, "%d:", len(val))
+		_, _ = h.Write([]byte(val))
+		_, _ = h.Write([]byte{'\n'})
+	}
+	writePart("v1")
+	writePart(common.System)
+	writePart(common.Repository)
+	writePart(common.Change)
+	writePart(opts.Language)
+	writePart(opts.Plan)
+	writePart(strconv.Itoa(opts.MaxGroups))
+	writePart(strconv.FormatBool(fastPath))
+	if opts.Input != nil && len(opts.Input.Prior) > 0 {
+		writePart(RecheckTask(opts.Input.Prior, opts.Language))
+	} else {
+		writePart("")
+	}
+	writePart(strconv.Itoa(len(groups)))
+	for _, g := range groups {
+		writePart(strconv.Itoa(g.Index))
+		for _, p := range g.Paths() {
+			writePart(p)
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+type checkpointCoordinator struct {
+	store    *CheckpointStore
+	endpoint string
+	mu       sync.Mutex
+	cp       Checkpoint
+}
+
+func newCheckpointCoordinator(store *CheckpointStore, key, endpoint string, fresh bool) *checkpointCoordinator {
+	if store == nil {
+		return nil
+	}
+	if fresh {
+		_ = store.Delete(key)
+	}
+	var cp Checkpoint
+	if !fresh {
+		if loaded, err := store.Load(key); err == nil && loaded != nil {
+			cp = *loaded
+		}
+	}
+	if cp.Version != checkpointFormatVersion || cp.Key != key {
+		cp = Checkpoint{
+			Version: checkpointFormatVersion,
+			Key:     key,
+		}
+	}
+	if cp.CompletedReviewers == nil {
+		cp.CompletedReviewers = map[string]CompletedReviewer{}
+	}
+	if cp.InProgressAgents == nil {
+		cp.InProgressAgents = map[string]agent.TurnCheckpoint{}
+	}
+	return &checkpointCoordinator{
+		store:    store,
+		endpoint: strings.TrimSpace(endpoint),
+		cp:       cp,
+	}
+}
+
+func (c *checkpointCoordinator) persistLocked() {
+	if c == nil || c.store == nil {
+		return
+	}
+	c.cp.UpdatedAt = time.Now().UTC()
+	_ = c.store.Save(&c.cp)
+}
+
+func (c *checkpointCoordinator) clear() {
+	if c == nil || c.store == nil {
+		return
+	}
+	c.mu.Lock()
+	key := c.cp.Key
+	c.mu.Unlock()
+	_ = c.store.Delete(key)
+}
+
+func (c *checkpointCoordinator) agentHooks(agentName string, baseHistoryLen int) (*agent.TurnCheckpoint, func(agent.TurnCheckpoint)) {
+	if c == nil {
+		return nil, nil
+	}
+	c.mu.Lock()
+	var resume *agent.TurnCheckpoint
+	if existing, ok := c.cp.InProgressAgents[agentName]; ok && existing.ValidFor(c.endpoint, baseHistoryLen) {
+		copyCP := existing
+		copyCP.Messages = agent.CloneMessagesWithCacheMarks(existing.Messages, existing.CacheMarks)
+		resume = &copyCP
+	}
+	c.mu.Unlock()
+
+	onCheckpoint := func(next agent.TurnCheckpoint) {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.cp.InProgressAgents[agentName] = next
+		c.persistLocked()
+	}
+	return resume, onCheckpoint
+}
+
+func (c *checkpointCoordinator) surveyState(common CommonPrompts, language string) (agent.Result, AgentReport, bool) {
+	if c == nil {
+		return agent.Result{}, AgentReport{}, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.cp.SurveyDone {
+		return agent.Result{}, AgentReport{}, false
+	}
+	var msgs []llm.Message
+	if c.cp.SurveyEndpoint == c.endpoint && len(c.cp.SurveyMessages) > 0 {
+		msgs = agent.CloneMessagesWithCacheMarks(c.cp.SurveyMessages, c.cp.SurveyCache)
+	} else {
+		summaryText := strings.TrimSpace(c.cp.SurveyText)
+		if summaryText == "" {
+			return agent.Result{}, AgentReport{}, false
+		}
+		msgs = []llm.Message{
+			{Role: "user", Parts: surveyInitialParts(common, SurveyTask(language))},
+			{Role: "assistant", Parts: []llm.Part{{Kind: llm.PartText, Text: summaryText}}},
+		}
+		msgs = markLastPartCache(msgs)
+	}
+	var report AgentReport
+	if c.cp.SurveyReport != nil {
+		report = *c.cp.SurveyReport
+		report.Files = slices.Clone(report.Files)
+	} else {
+		report = AgentReport{Name: "survey", Kind: "survey"}
+	}
+	return agent.Result{Text: c.cp.SurveyText, Messages: msgs}, report, true
+}
+
+func (c *checkpointCoordinator) recordSurveyDone(res agent.Result, report AgentReport) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	marks := agent.ExtractCacheMarks(res.Messages)
+	repCopy := report
+	repCopy.Files = slices.Clone(report.Files)
+	c.cp.SurveyDone = true
+	c.cp.SurveyEndpoint = c.endpoint
+	c.cp.SurveyText = res.Text
+	c.cp.SurveyMessages = agent.CloneMessagesWithCacheMarks(res.Messages, marks)
+	c.cp.SurveyCache = marks
+	c.cp.SurveyReport = &repCopy
+	delete(c.cp.InProgressAgents, "survey")
+	c.persistLocked()
+}
+
+func (c *checkpointCoordinator) directionsState() ([]Direction, AgentReport, bool) {
+	if c == nil {
+		return nil, AgentReport{}, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.cp.Directions) == 0 {
+		return nil, AgentReport{}, false
+	}
+	dirs := make([]Direction, len(c.cp.Directions))
+	for i, d := range c.cp.Directions {
+		d.Questions = slices.Clone(d.Questions)
+		dirs[i] = d
+	}
+	var report AgentReport
+	if c.cp.PlannerReport != nil {
+		report = *c.cp.PlannerReport
+		report.Files = slices.Clone(report.Files)
+	} else {
+		report = AgentReport{Name: "planner", Kind: "planner"}
+	}
+	return dirs, report, true
+}
+
+func (c *checkpointCoordinator) recordDirectionsDone(directions []Direction, report AgentReport) {
+	if c == nil || len(directions) == 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	dirs := make([]Direction, len(directions))
+	for i, d := range directions {
+		d.Questions = slices.Clone(d.Questions)
+		dirs[i] = d
+	}
+	repCopy := report
+	repCopy.Files = slices.Clone(report.Files)
+	c.cp.Directions = dirs
+	c.cp.PlannerReport = &repCopy
+	delete(c.cp.InProgressAgents, "planner")
+	c.persistLocked()
+}
+
+func (c *checkpointCoordinator) reviewerState(key string) (CompletedReviewer, bool) {
+	if c == nil {
+		return CompletedReviewer{}, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	done, ok := c.cp.CompletedReviewers[key]
+	if !ok {
+		return CompletedReviewer{}, false
+	}
+	done.Candidates = slices.Clone(done.Candidates)
+	done.Report.Files = slices.Clone(done.Report.Files)
+	return done, true
+}
+
+func (c *checkpointCoordinator) recordReviewerDone(key, agentName string, candidates []finding.Candidate, report AgentReport) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	repCopy := report
+	repCopy.Files = slices.Clone(report.Files)
+	c.cp.CompletedReviewers[key] = CompletedReviewer{
+		Candidates: slices.Clone(candidates),
+		Report:     repCopy,
+	}
+	delete(c.cp.InProgressAgents, agentName)
+	c.persistLocked()
+}
+
+func (c *checkpointCoordinator) recheckState() ([]finding.Recheck, AgentReport, bool) {
+	if c == nil {
+		return nil, AgentReport{}, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.cp.RecheckDone {
+		return nil, AgentReport{}, false
+	}
+	var report AgentReport
+	if c.cp.RecheckReport != nil {
+		report = *c.cp.RecheckReport
+		report.Files = slices.Clone(report.Files)
+	} else {
+		report = AgentReport{Name: "recheck", Kind: "recheck"}
+	}
+	return slices.Clone(c.cp.Rechecks), report, true
+}
+
+func (c *checkpointCoordinator) recordRecheckDone(rechecks []finding.Recheck, report AgentReport) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	repCopy := report
+	repCopy.Files = slices.Clone(report.Files)
+	c.cp.RecheckDone = true
+	c.cp.Rechecks = slices.Clone(rechecks)
+	c.cp.RecheckReport = &repCopy
+	delete(c.cp.InProgressAgents, "recheck")
+	c.persistLocked()
+}

@@ -1,0 +1,355 @@
+package review
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"iter"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/klarkxy/margo/internal/diff"
+	"github.com/klarkxy/margo/internal/finding"
+	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/source"
+)
+
+type checkpointTestStreamer struct {
+	mu          sync.Mutex
+	surveyCalls int
+	planCalls   int
+	d1Calls     int
+	d2Turns     int
+	failD2Turn2 bool
+	protocol    string
+	requests    []llm.Request
+}
+
+func (s *checkpointTestStreamer) Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.Event, error] {
+	s.mu.Lock()
+	s.requests = append(s.requests, req)
+	last := req.Messages[len(req.Messages)-1]
+	text := ""
+	hasToolResult := false
+	for _, p := range last.Parts {
+		text += p.Text
+		if p.Kind == llm.PartToolResult {
+			hasToolResult = true
+		}
+	}
+
+	var events []llm.Event
+	var streamErr error
+	switch {
+	case strings.Contains(text, "plan the review"):
+		s.planCalls++
+		out := `{"directions":[{"name":"data flow","focus":"check data flow","questions":["q1?"]},{"name":"concurrency","focus":"check locks","questions":["q2?"]}]}`
+		events = terminalEvents("", out)
+	case strings.Contains(text, "review direction 1"):
+		s.d1Calls++
+		out := `{"findings":[{"kind":"bug","severity":"high","path":"x.go","start_line":1,"end_line":1,"title":"d1 bug","scenario":"broken x","evidence":[]}]}`
+		events = terminalEvents("", out)
+	case strings.Contains(text, "review direction 2") || (hasToolResult && s.d2Turns > 0):
+		s.d2Turns++
+		if !hasToolResult {
+			events = []llm.Event{
+				{Kind: llm.EventReasoningDelta, Reasoning: &llm.ReasoningBlock{Index: 0, Protocol: s.protocol, Text: "d2-think", Signature: "sig-d2", Complete: true}},
+				{Kind: llm.EventToolCallStart, ToolCall: &llm.ToolCallDelta{Index: 0, ID: "d2-read", Name: "list_dir"}},
+				{Kind: llm.EventToolCallArgsDelta, ToolCall: &llm.ToolCallDelta{Index: 0, Args: `{"path":"."}`}},
+				{Kind: llm.EventToolCallEnd, ToolCall: &llm.ToolCallDelta{Index: 0}},
+				{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 40, Output: 10}},
+				{Kind: llm.EventDone, StopReason: "tool_use"},
+			}
+		} else if s.failD2Turn2 {
+			streamErr = &llm.HTTPError{StatusCode: 503, Body: "upstream overloaded"}
+		} else {
+			out := `{"findings":[{"kind":"security","severity":"medium","path":"y.go","start_line":1,"end_line":1,"title":"d2 sec","scenario":"broken y","evidence":[]}]}`
+			events = terminalEvents("", out)
+		}
+	default:
+		s.surveyCalls++
+		events = []llm.Event{
+			{Kind: llm.EventReasoningDelta, Reasoning: &llm.ReasoningBlock{Index: 0, Protocol: s.protocol, Text: "survey-think", Signature: "sig-survey", Complete: true}},
+			{Kind: llm.EventTextDelta, Text: "survey architectural summary for downstream reviewers"},
+			{Kind: llm.EventUsage, Usage: &llm.Usage{UncachedInput: 100, CacheWrite: 80, Output: 20}},
+			{Kind: llm.EventDone, StopReason: "end_turn"},
+		}
+	}
+	s.mu.Unlock()
+
+	return func(yield func(llm.Event, error) bool) {
+		if streamErr != nil {
+			yield(llm.Event{}, streamErr)
+			return
+		}
+		for _, ev := range events {
+			if !yield(ev, nil) {
+				return
+			}
+		}
+	}
+}
+
+func TestCheckpointSameModelResumesFailedDirectionAtTurn2AndCleansUp(t *testing.T) {
+	cpDir := t.TempDir()
+	cpStore := NewCheckpointStore(cpDir)
+	input := surveyTestInput(t)
+
+	// Run 1: survey, planner, direction 1, and direction 2 turn 1 succeed; direction 2 turn 2 hits 503.
+	s1 := &checkpointTestStreamer{failD2Turn2: true, protocol: llm.ProtocolAnthropic}
+	_, err := Run(context.Background(), Options{
+		Input:           input,
+		Client:          s1,
+		Model:           "claude-sonnet-4-5",
+		EndpointModel:   "anthropic/claude-sonnet-4-5",
+		Plan:            "survey",
+		Checkpoints:     cpStore,
+		RetryIncomplete: true,
+	})
+	var incErr *IncompleteRetryableError
+	if !errors.As(err, &incErr) || !llm.IsFailoverEligibleError(err) {
+		t.Fatalf("expected failover-eligible IncompleteRetryableError, got %v", err)
+	}
+	if s1.surveyCalls != 1 || s1.planCalls != 1 || s1.d1Calls != 1 {
+		t.Fatalf("unexpected run 1 stage counts: survey=%d plan=%d d1=%d", s1.surveyCalls, s1.planCalls, s1.d1Calls)
+	}
+	entries, _ := os.ReadDir(cpDir)
+	if len(entries) != 1 {
+		t.Fatalf("expected 1 checkpoint file on disk after partial failure, got %d", len(entries))
+	}
+
+	// Run 2 on SAME EndpointModel: must skip survey, planner, direction 1, AND direction 2 turn 1,
+	// running ONLY direction 2 turn 2!
+	s2 := &checkpointTestStreamer{failD2Turn2: false, protocol: llm.ProtocolAnthropic}
+	s2.d2Turns = 1
+	res2, err := Run(context.Background(), Options{
+		Input:           input,
+		Client:          s2,
+		Model:           "claude-sonnet-4-5",
+		EndpointModel:   "anthropic/claude-sonnet-4-5",
+		Plan:            "survey",
+		Checkpoints:     cpStore,
+		RetryIncomplete: true,
+	})
+	if err != nil {
+		t.Fatalf("run 2 resume failed: %v", err)
+	}
+	if s2.surveyCalls != 0 || s2.planCalls != 0 || s2.d1Calls != 0 {
+		t.Fatalf("run 2 re-ran completed stages: survey=%d plan=%d d1=%d", s2.surveyCalls, s2.planCalls, s2.d1Calls)
+	}
+	if len(s2.requests) != 1 {
+		t.Fatalf("run 2 issued %d LLM requests, want exactly 1 (direction 2 turn 2)", len(s2.requests))
+	}
+	if len(res2.Findings) != 2 || len(res2.IncompleteDirections) != 0 {
+		t.Fatalf("merged findings = %+v, incomplete = %v", res2.Findings, res2.IncompleteDirections)
+	}
+	entriesAfter, _ := os.ReadDir(cpDir)
+	if len(entriesAfter) != 0 {
+		t.Fatalf("expected checkpoint deleted after clean completion, got %d files", len(entriesAfter))
+	}
+}
+
+func TestCheckpointCrossModelFailoverReusesCompletedStagesAndSanitizesSurveyHistory(t *testing.T) {
+	cpDir := t.TempDir()
+	cpStore := NewCheckpointStore(cpDir)
+	input := surveyTestInput(t)
+
+	// Run 1 on Anthropic primary: survey (with Anthropic thinking signature), planner, d1 succeed; d2 turn 2 fails 503.
+	s1 := &checkpointTestStreamer{failD2Turn2: true, protocol: llm.ProtocolAnthropic}
+	_, err := Run(context.Background(), Options{
+		Input:           input,
+		Client:          s1,
+		Model:           "claude-sonnet-4-5",
+		EndpointModel:   "anthropic/claude-sonnet-4-5",
+		Plan:            "survey",
+		Checkpoints:     cpStore,
+		RetryIncomplete: true,
+	})
+	if err == nil {
+		t.Fatal("expected run 1 partial failure")
+	}
+
+	// Run 2 fails over to OpenAI backup ("openai/gpt-5"):
+	// - Must NOT re-run survey, planner, or d1!
+	// - Must NOT send Anthropic PartReasoning blocks to OpenAI!
+	// - Must restart d2 cleanly from Turn 1 using the protocol-neutral survey summary handoff!
+	s2 := &checkpointTestStreamer{failD2Turn2: false, protocol: llm.ProtocolOpenAIResponses}
+	res2, err := Run(context.Background(), Options{
+		Input:           input,
+		Client:          s2,
+		Model:           "gpt-5",
+		EndpointModel:   "openai/gpt-5",
+		Plan:            "survey",
+		Checkpoints:     cpStore,
+		RetryIncomplete: false,
+	})
+	if err != nil {
+		t.Fatalf("cross-model resume failed: %v", err)
+	}
+	if s2.surveyCalls != 0 || s2.planCalls != 0 || s2.d1Calls != 0 {
+		t.Fatalf("cross-model failover re-ran completed stages: survey=%d plan=%d d1=%d", s2.surveyCalls, s2.planCalls, s2.d1Calls)
+	}
+	if len(s2.requests) != 2 {
+		t.Fatalf("expected d2 to run 2 clean turns on backup model, got %d requests", len(s2.requests))
+	}
+	for _, msg := range s2.requests[0].Messages {
+		for _, p := range msg.Parts {
+			if p.Kind == llm.PartReasoning {
+				t.Fatalf("foreign Anthropic PartReasoning leaked into OpenAI backup request: %+v", p.Reasoning)
+			}
+		}
+	}
+	if len(res2.Findings) != 2 {
+		t.Fatalf("expected both d1 (from primary) and d2 (from backup) findings, got %+v", res2.Findings)
+	}
+}
+
+func TestCheckpointInvalidatesOnDiffChangeAndRespectsFreshFlag(t *testing.T) {
+	cpDir := t.TempDir()
+	cpStore := NewCheckpointStore(cpDir)
+	input1 := surveyTestInput(t)
+
+	s1 := &checkpointTestStreamer{failD2Turn2: true, protocol: llm.ProtocolAnthropic}
+	_, _ = Run(context.Background(), Options{
+		Input:           input1,
+		Client:          s1,
+		Model:           "claude-sonnet-4-5",
+		EndpointModel:   "anthropic/claude-sonnet-4-5",
+		Plan:            "survey",
+		Checkpoints:     cpStore,
+		RetryIncomplete: true,
+	})
+
+	// Fresh: true forces a clean-slate run even on identical input!
+	sFresh := &checkpointTestStreamer{failD2Turn2: false, protocol: llm.ProtocolAnthropic}
+	if _, err := Run(context.Background(), Options{
+		Input:         input1,
+		Client:        sFresh,
+		Model:         "claude-sonnet-4-5",
+		EndpointModel: "anthropic/claude-sonnet-4-5",
+		Plan:          "survey",
+		Checkpoints:   cpStore,
+		Fresh:         true,
+	}); err != nil {
+		t.Fatalf("fresh run failed: %v", err)
+	}
+	if sFresh.surveyCalls != 1 || sFresh.planCalls != 1 || sFresh.d1Calls != 1 {
+		t.Fatalf("Fresh:true did not rerun from scratch: survey=%d plan=%d d1=%d", sFresh.surveyCalls, sFresh.planCalls, sFresh.d1Calls)
+	}
+
+	// Changing diff produces a distinct fingerprint.
+	input2 := surveyTestInput(t)
+	input2.Diff.Files[0].Hunks[0].Lines[0].Text = "package x_modified"
+	fp1 := ComputeInputFingerprint(BuildCommon(input1, "zh"), Options{Plan: "survey", Language: "zh"}, nil, false)
+	fp2 := ComputeInputFingerprint(BuildCommon(input2, "zh"), Options{Plan: "survey", Language: "zh"}, nil, false)
+	if fp1 == fp2 {
+		t.Fatalf("expected distinct fingerprints when diff changes, both=%s", fp1)
+	}
+}
+
+func TestRecheckTurnCheckpointPreservesDeduplicatedReadEvidence(t *testing.T) {
+	ctx := context.Background()
+	cpDir := t.TempDir()
+	cpStore := NewCheckpointStore(cpDir)
+	repoDir := t.TempDir()
+	content := "if ok { // " + strings.Repeat("guard", 100) + "\n"
+	if err := os.WriteFile(filepath.Join(repoDir, "caller.go"), []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	readArgs, _ := json.Marshal(map[string]any{"path": "caller.go", "start_line": 1, "end_line": 1})
+
+	file := &diff.File{Path: "caller.go", Status: diff.StatusModified, Added: 1, Hunks: []*diff.Hunk{{HeadStart: 1, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, Text: content, HeadLine: 1}}}}}
+	input := &source.ReviewInput{
+		Mode:    source.ModeWorktree,
+		RepoDir: repoDir,
+		MainDir: repoDir,
+		Base:    "base",
+		Diff:    &diff.Set{Files: []*diff.File{file}},
+		Prior: []source.PriorFinding{{
+			Finding: finding.Finding{ID: "f1", Kind: finding.KindBug, Severity: finding.SeverityHigh, Path: "caller.go", StartLine: 1, EndLine: 1, Title: "t", Scenario: "s"},
+			Replies: []source.ThreadReply{{Author: "dev", Body: "caller already checks ok"}},
+		}},
+	}
+
+	// Run 1: group reviewer succeeds; recheck Turn 1 calls read_file("caller.go"), Turn 2 fails 503.
+	failRecheck := true
+	streamer := &routeErrStreamer{handler: func(req llm.Request) ([]llm.Event, error) {
+		last := req.Messages[len(req.Messages)-1]
+		isRecheck := false
+		for _, m := range req.Messages {
+			for _, p := range m.Parts {
+				if strings.Contains(p.Text, "rechecker") {
+					isRecheck = true
+				}
+			}
+		}
+		if !isRecheck {
+			return terminalEvents("submit_findings", `{"findings":[]}`), nil
+		}
+		if last.Parts[0].Kind != llm.PartToolResult {
+			return []llm.Event{
+				{Kind: llm.EventToolCallStart, ToolCall: &llm.ToolCallDelta{Index: 0, ID: "rc-1", Name: "read_file"}},
+				{Kind: llm.EventToolCallArgsDelta, ToolCall: &llm.ToolCallDelta{Index: 0, Args: string(readArgs)}},
+				{Kind: llm.EventToolCallEnd, ToolCall: &llm.ToolCallDelta{Index: 0}},
+				{Kind: llm.EventDone, StopReason: "tool_use"},
+			}, nil
+		}
+		if failRecheck {
+			return nil, &llm.HTTPError{StatusCode: 503, Body: "recheck turn 2 failed"}
+		}
+		return terminalEvents("submit_rechecks", `{"rechecks":[{"id":"f1","status":"rebutted","note":"Guarded at caller.go:1.","evidence":{"path":"caller.go","line":1}}]}`), nil
+	}}
+
+	_, err := Run(ctx, Options{
+		Input:           input,
+		Client:          streamer,
+		Model:           "m1",
+		EndpointModel:   "p1/m1",
+		Plan:            "groups",
+		Checkpoints:     cpStore,
+		RetryIncomplete: true,
+	})
+	if err == nil {
+		t.Fatal("expected run 1 to fail on recheck turn 2")
+	}
+
+	// Run 2: group reviewer is skipped from L1 checkpoint; recheck resumes at Turn 2 and validates caller.go:1 evidence!
+	failRecheck = false
+	res2, err := Run(ctx, Options{
+		Input:           input,
+		Client:          streamer,
+		Model:           "m1",
+		EndpointModel:   "p1/m1",
+		Plan:            "groups",
+		Checkpoints:     cpStore,
+		RetryIncomplete: true,
+	})
+	if err != nil {
+		t.Fatalf("run 2 failed: %v", err)
+	}
+	if len(res2.Rechecks) != 1 || res2.Rechecks[0].Status != finding.RecheckRebutted {
+		t.Fatalf("expected rebutted status preserved across turn checkpoint resume, got %+v", res2.Rechecks)
+	}
+}
+
+type routeErrStreamer struct {
+	handler func(req llm.Request) ([]llm.Event, error)
+}
+
+func (s *routeErrStreamer) Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.Event, error] {
+	events, err := s.handler(req)
+	return func(yield func(llm.Event, error) bool) {
+		if err != nil {
+			yield(llm.Event{}, err)
+			return
+		}
+		for _, ev := range events {
+			if !yield(ev, nil) {
+				return
+			}
+		}
+	}
+}

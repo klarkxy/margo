@@ -112,18 +112,59 @@ func envBool(key string) bool {
 	return err == nil && b
 }
 
+func CheckpointsDir() (string, error) {
+	cache, err := CacheDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(cache, "checkpoints"), nil
+}
+
+func cleanupCheckpoints(cache string, cutoff time.Time) {
+	if cutoff.IsZero() {
+		return
+	}
+	cpRoot := filepath.Join(cache, "checkpoints")
+	entries, err := os.ReadDir(cpRoot)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if !strings.HasSuffix(name, ".json") && !strings.HasSuffix(name, ".tmp") {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		if info.ModTime().Before(cutoff) {
+			_ = os.Remove(filepath.Join(cpRoot, name))
+		}
+	}
+}
+
 func CleanupLogs(now time.Time, settings LogSettings) {
 	cache, err := CacheDir()
 	if err != nil {
 		return
 	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	var cutoff time.Time
+	if settings.KeepDays > 0 {
+		cutoff = now.Add(-time.Duration(settings.KeepDays) * 24 * time.Hour)
+	}
+	cleanupCheckpoints(cache, cutoff)
+
 	logsRoot := filepath.Join(cache, "logs")
 	entries, err := os.ReadDir(logsRoot)
 	if err != nil || len(entries) == 0 {
 		return
-	}
-	if now.IsZero() {
-		now = time.Now()
 	}
 	type debugDir struct {
 		path    string
@@ -132,10 +173,6 @@ func CleanupLogs(now time.Time, settings LogSettings) {
 		files   []string
 	}
 	var debugDirs []debugDir
-	var cutoff time.Time
-	if settings.KeepDays > 0 {
-		cutoff = now.Add(-time.Duration(settings.KeepDays) * 24 * time.Hour)
-	}
 	for _, entry := range entries {
 		if !entry.IsDir() {
 			continue
