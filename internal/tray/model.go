@@ -443,6 +443,9 @@ type Model struct {
 	customLabelOpen     bool
 	advRepoRulesOpen    bool
 	doctorOpen          bool
+	poolAddOpen         bool
+	routeAddOpen        bool
+	routeEditing        map[string]bool
 
 	cfgFormInit       bool
 	cfgDirty          bool
@@ -523,6 +526,7 @@ func NewModel(client Client) *Model {
 		modelProbeErrs:            map[string]error{},
 		modelProbeRunning:         map[string]bool{},
 		probeDetailsOpen:          map[string]bool{},
+		routeEditing:              map[string]bool{},
 		expanded:                  map[string]bool{},
 		activePage:                PageWorkbench,
 		cfgSubPage:                ConfigSubModel,
@@ -1654,6 +1658,8 @@ type configForm struct {
 	Providers          []store.ProviderConfig
 	People             []store.PersonConfig
 	Models             map[string]store.ModelSettings
+	Pools              map[string]store.PoolConfig
+	Routes             []store.RouteConfig
 	NewRepoName        string
 	NewRepoPath        string
 	NewRepoWatch       bool
@@ -1663,6 +1669,16 @@ type configForm struct {
 	NewProvKeyEnv      string
 	NewPersonLogin     string
 	NewPersonModel     string
+	NewPoolName        string
+	NewPoolStrategy    string
+	NewPoolMember      string
+	NewPoolMembers     []string
+	NewRouteName       string
+	NewRouteRepos      string
+	NewRouteAuthors    string
+	NewRouteModel      string
+	NewRouteIntensity  string
+	NewRouteEffort     string
 }
 
 var (
@@ -1763,8 +1779,11 @@ func newConfigForm(cfg store.Config) configForm {
 		Repos:              append([]store.RepoConfig(nil), cfg.Repos...),
 		Providers:          append([]store.ProviderConfig(nil), cfg.Providers...),
 		People:             append([]store.PersonConfig(nil), cfg.People...),
+		Pools:              clonePoolsMap(cfg.Pools),
+		Routes:             cloneRoutesSlice(cfg.Routes),
 		NewRepoWatch:       true,
 		NewProvProto:       "openai-responses",
+		NewPoolStrategy:    store.PoolStrategyFailover,
 	}
 	if len(cfg.Models) > 0 {
 		f.Models = make(map[string]store.ModelSettings, len(cfg.Models))
@@ -1831,7 +1850,11 @@ func (f configForm) toConfig(base store.Config) (store.Config, error) {
 		for k, v := range f.Models {
 			cfg.Models[k] = v
 		}
+	} else {
+		cfg.Models = nil
 	}
+	cfg.Pools = clonePoolsMap(f.Pools)
+	cfg.Routes = cloneRoutesSlice(f.Routes)
 	cfg.Providers = append([]store.ProviderConfig(nil), f.Providers...)
 	repos := make([]store.RepoConfig, len(f.Repos))
 	for i, r := range f.Repos {
@@ -2073,6 +2096,16 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 			m.cfgForm.NewProvKeyEnv = prev.NewProvKeyEnv
 			m.cfgForm.NewPersonLogin = prev.NewPersonLogin
 			m.cfgForm.NewPersonModel = prev.NewPersonModel
+			m.cfgForm.NewPoolName = prev.NewPoolName
+			m.cfgForm.NewPoolStrategy = prev.NewPoolStrategy
+			m.cfgForm.NewPoolMember = prev.NewPoolMember
+			m.cfgForm.NewPoolMembers = append([]string(nil), prev.NewPoolMembers...)
+			m.cfgForm.NewRouteName = prev.NewRouteName
+			m.cfgForm.NewRouteRepos = prev.NewRouteRepos
+			m.cfgForm.NewRouteAuthors = prev.NewRouteAuthors
+			m.cfgForm.NewRouteModel = prev.NewRouteModel
+			m.cfgForm.NewRouteIntensity = prev.NewRouteIntensity
+			m.cfgForm.NewRouteEffort = prev.NewRouteEffort
 		}
 		m.cfgFormInit = true
 		clear(m.cfgActiveFields)
@@ -2082,9 +2115,12 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 		}
 		if pending.explicit && !pending.saved {
 			m.customProvOpen = false
+			m.poolAddOpen = false
+			m.routeAddOpen = false
 			m.providerAddKey = ""
 			clear(m.providerKeyEditing)
 			clear(m.providerKeyInputs)
+			clear(m.routeEditing)
 		}
 		if pending.saved {
 			m.cfgSavedKey = "configSaved"

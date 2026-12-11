@@ -574,8 +574,11 @@ func (m *Model) invalidModelSelectionNotice() string {
 	}
 	selection := strings.TrimSpace(m.cfgForm.Model)
 	statuses, _ := m.providerStateSnapshot()
-	if selection == "" || validModelSelectionLocal(m.cfgForm.Providers, statuses, m.cfgBase.AllowLocalMagpie, selection) {
+	if selection == "" || validModelOrPoolSelectionLocal(m.cfgForm.Providers, m.cfgForm.Pools, statuses, m.cfgBase.AllowLocalMagpie, selection) {
 		return ""
+	}
+	if store.IsPoolSyntax(selection) {
+		return fmt.Sprintf(m.Text("invalidModelSelection"), selection, "(pool)")
 	}
 	provider, _, err := llm.ParseModelSelection(selection)
 	if err != nil || provider == "" {
