@@ -34,33 +34,86 @@ go install -ldflags=-H=windowsgui github.com/klarkxy/margo/cmd/margo-tray@latest
 go install github.com/klarkxy/margo/cmd/margo-tray@latest
 ```
 
-From a local checkout, `go build ./cmd/margo` and `go build ./cmd/margo-tray` (on Windows add `-ldflags -H=windowsgui`) produce the same binaries. On Linux, `margo-tray` requires GTK 3 and a graphical session; the tray icon also requires `libayatana-appindicator3-1`. GUI launchers do not inherit shell variables, so set model API keys as user environment variables or start `margo-tray` from a configured shell.
+From a local checkout, `go build ./cmd/margo` and `go build ./cmd/margo-tray` (on Windows add `-ldflags -H=windowsgui`) produce the same binaries. On Linux, `margo-tray` requires GTK 3 and a graphical session; the tray icon also requires `libayatana-appindicator3-1`. GUI launchers do not inherit shell variables, so store API keys in the OS credential keyring (`margo providers` or `margo-tray`), set user environment variables, or start `margo-tray` from a configured shell.
 
 ## Setup
 
-Run `margo config path` to locate `config.json`. Add a provider and default model (`<provider>/<model-id>`, or `//<model-id>` when a model ID on the first provider contains a slash):
+Onboard a provider from the CLI using built-in presets (`openai`, `anthropic`, `deepseek`, `gemini`, `openrouter`, `magpie`) or a custom gateway URL. API keys are never written to `config.json`; store them in the OS credential keyring via `--key-stdin` (or `margo-tray`), or reference an environment variable via `--key-env`:
+
+```sh
+# Add a preset provider and store its key in the OS keyring
+printf '%s\n' "$DEEPSEEK_API_KEY" | margo providers add --preset deepseek --key-stdin --model deepseek-chat
+
+# Add a custom multi-protocol aggregator with protocol auto-inference
+printf '%s\n' "$GATEWAY_KEY" | margo providers add upstream --url https://gateway.example.com/v1 --key-stdin
+
+# Search models, assign per-repo or per-author defaults, or set a per-model protocol override
+margo models --filter claude
+margo models --set upstream/claude-sonnet-4-5 --protocol anthropic
+margo models --set upstream/deepseek-chat --repo owner/repo
+margo models --set upstream/deepseek-chat --author dependabot[bot]
+
+# Fast connectivity check (skips the 260-line prompt cache double-probe) or full doctor check
+margo doctor --quick
+margo doctor
+margo config validate
+```
+
+Non-loopback providers must use `https://`. Run `margo config path` to locate `config.json`.
+
+### Model Pools and Declarative Routing
+
+Combine models across providers into `@<pool>` aliases for sticky per-attempt execution and automatic failover (or `round_robin` load distribution). Within a single review attempt, Margo pins one pool member across all sub-agents to preserve L0-L2 prompt cache hits, failing over at the attempt boundary and isolating degraded endpoints with per-endpoint circuit breakers:
+
+```sh
+margo pools add daily upstream/deepseek-chat deepseek/deepseek-chat --strategy failover --set-default
+margo pools add heavy upstream/claude-opus-4-1 --strategy failover --effort high
+margo doctor --quick @daily
+```
+
+For multi-repo and multi-organization setups, `routes` in `config.json` evaluates matching rules top-to-bottom per field (`repos` globs with `!` exclusions x `authors` `@login*` globs or GitHub roles such as `OWNER`, `MEMBER`, `COLLABORATOR`, `CONTRIBUTOR`, `FIRST_TIME_CONTRIBUTOR`), taking precedence over legacy `repos[]` and `people[]` entries:
 
 ```json
 {
-  "model": "deepseek/deepseek-flash",
-  "providers": [
+  "model": "@daily",
+  "pools": {
+    "daily": {
+      "strategy": "failover",
+      "models": ["upstream/deepseek-chat", "deepseek/deepseek-chat"]
+    },
+    "heavy": {
+      "strategy": "failover",
+      "models": ["upstream/claude-opus-4-1"],
+      "effort": "high"
+    }
+  },
+  "routes": [
     {
-      "name": "deepseek",
-      "protocol": "openai-chat",
-      "base_url": "https://api.deepseek.com/v1",
-      "api_key_env": "DEEPSEEK_API_KEY"
+      "name": "bots-fast",
+      "authors": ["@*bot*"],
+      "model": "deepseek/deepseek-chat",
+      "intensity": "light",
+      "effort": "low"
+    },
+    {
+      "name": "external-contributors",
+      "authors": ["CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR"],
+      "intensity": "heavy",
+      "effort": "high"
+    },
+    {
+      "name": "core-org",
+      "repos": ["my-org/*", "!my-org/legacy-*"],
+      "model": "@heavy"
     }
   ]
 }
 ```
 
-Margo never stores API keys. Non-loopback providers must use `https://`. Export the key in your environment and check connectivity and effective settings:
+Inspect effective settings and rule attribution for any repository, author, and role combination:
 
 ```sh
-export DEEPSEEK_API_KEY=...
-margo doctor
-margo config validate
-margo config explain
+margo config explain --repo my-org/service --author guest-dev --role CONTRIBUTOR
 ```
 
 GitHub credentials are required only for `margo pr`, `margo post`, `margo serve`, and `margo-tray`. When `github.user` is unset, Margo uses `GH_TOKEN`, `GITHUB_TOKEN`, or `gh auth token`. When `github.user` is set, Margo uses only `gh auth token --hostname github.com --user <user>`, and changing `github.user` requires restarting the service.
