@@ -41,7 +41,7 @@ func TestModelSettingsProviderPaneRespondsToWindowWidth(t *testing.T) {
 		t.Fatal("narrow window should start with the provider list collapsed")
 	}
 	disclosure := visibleLabel(t, view, show, 900, 650)
-	if button, ok := view.AccessByRole(ui.RoleButton, show); !ok || !button.Expandable || button.Expanded {
+	if button, ok := view.AccessByRole(ui.RoleDisclosure, show); !ok || button.Expanded {
 		t.Fatalf("disclosure must announce its collapsed state: %+v", button)
 	}
 	editor := visibleLabel(t, view, m.Text("providerStepGateway"), 900, 650)
@@ -57,7 +57,7 @@ func TestModelSettingsProviderPaneRespondsToWindowWidth(t *testing.T) {
 		t.Fatal("tab order never reached the provider disclosure")
 	}
 	view.Key(0, ui.KeyEnter)
-	if button, ok := view.AccessByRole(ui.RoleButton, hide); !ok || !button.Expandable || !button.Expanded {
+	if button, ok := view.AccessByRole(ui.RoleDisclosure, hide); !ok || !button.Expanded {
 		t.Fatalf("disclosure must announce its expanded state: %+v", button)
 	}
 	if !view.Focused(hide) {

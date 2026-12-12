@@ -1605,7 +1605,7 @@ func (m *Model) configSubModel(c *ui.Context) {
 			// One focus target survives the label change. The expanded provider
 			// list comes next in keyboard order, followed by the editor.
 			if dohnaButtonSmall(c, m.Text(key), variantSecondary).
-				Key("provider-pane-toggle").Role(ui.RoleButton).Label(m.Text(key)).
+				Key("provider-pane-toggle").Role(ui.RoleDisclosure).Label(m.Text(key)).
 				Expanded(m.providerPaneExpanded).FocusRing(true).Clicked() {
 				m.providerPaneExpanded = !m.providerPaneExpanded
 			}
