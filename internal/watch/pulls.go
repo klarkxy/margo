@@ -13,8 +13,17 @@ import (
 
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/policy"
+	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
+
+const maxPRProbeBatch = 16
+
+type ProbedPR struct {
+	Pull    gh.Pull
+	Closed  bool
+	Missing bool
+}
 
 type RepoPulls struct {
 	Repo     string
@@ -269,4 +278,90 @@ func (w *Watcher) Scope(cfg store.Config, repo string) policy.RepoScope {
 		Hold:        hold,
 		WriteReview: status.WriteReview == gh.AccessAvailable,
 	}
+}
+
+func (w *Watcher) ProbePRs(ctx context.Context, keys []state.PRKey) map[state.PRKey]ProbedPR {
+	if len(keys) == 0 {
+		return nil
+	}
+	ghClient := w.GitHub()
+	if ghClient == nil {
+		return nil
+	}
+	seen := make(map[state.PRKey]bool, len(keys))
+	batch := make([]state.PRKey, 0, min(len(keys), maxPRProbeBatch))
+	for _, key := range keys {
+		if seen[key] || w.AccessBlocked(key.FullName()) {
+			continue
+		}
+		seen[key] = true
+		batch = append(batch, key)
+		if len(batch) >= maxPRProbeBatch {
+			break
+		}
+	}
+	if len(batch) == 0 {
+		return nil
+	}
+	if remaining, reset, ok := ghClient.RateLimit(); ok && remaining < 10 && reset.After(w.now()) {
+		return nil
+	}
+	workers := min(len(batch), maxPollConcurrency)
+	out := make(map[state.PRKey]ProbedPR, len(batch))
+	var outMu sync.Mutex
+	var nextIdx atomic.Int64
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				if ctx.Err() != nil {
+					return
+				}
+				if remaining, reset, ok := ghClient.RateLimit(); ok && remaining < 10 && reset.After(w.now()) {
+					return
+				}
+				i := int(nextIdx.Add(1) - 1)
+				if i >= len(batch) {
+					return
+				}
+				key := batch[i]
+				pr, err := ghClient.GetPR(ctx, key.Owner, key.Repo, key.Number)
+				if err != nil {
+					var apiErr *gh.APIError
+					if errors.As(err, &apiErr) && (apiErr.Status == 404 || apiErr.Status == 410) {
+						outMu.Lock()
+						out[key] = ProbedPR{Closed: true, Missing: true}
+						outMu.Unlock()
+					}
+					continue
+				}
+				var probed ProbedPR
+				if pr.State != "open" {
+					probed = ProbedPR{Closed: true}
+				} else {
+					probed = ProbedPR{
+						Pull: gh.Pull{
+							Number:            pr.Number,
+							Title:             pr.Title,
+							Author:            pr.Author,
+							AuthorAssociation: pr.AuthorAssociation,
+							State:             pr.State,
+							HTMLURL:           pr.HTMLURL,
+							HeadSHA:           pr.HeadSHA,
+							BaseRef:           pr.BaseRef,
+							Draft:             pr.Draft,
+							Locked:            pr.Locked,
+						},
+					}
+				}
+				outMu.Lock()
+				out[key] = probed
+				outMu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	return out
 }

@@ -82,6 +82,8 @@ type PRResult struct {
 	Model       string
 	Effort      string
 	ModelSource string
+	PRClosed    bool
+	Pull        *gh.Pull
 }
 
 type PostResult struct {
@@ -212,13 +214,31 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 	}
 	pr, err := client.GetPR(ctx, req.Owner, req.Repo, req.Number)
 	if err != nil {
+		var apiErr *gh.APIError
+		if errors.As(err, &apiErr) && (apiErr.Status == 404 || apiErr.Status == 410) {
+			out.PRClosed = true
+			return out, refusedErrorf("PR %s/%s#%d not found on GitHub (HTTP %d)", req.Owner, req.Repo, req.Number, apiErr.Status)
+		}
 		return out, err
 	}
-	if d.Tracker != nil {
+	if d.Tracker != nil && pr.HeadSHA != "" {
 		d.Tracker.Head(pr.HeadSHA)
 	}
 	if pr.State != "open" {
+		out.PRClosed = true
 		return out, refusedErrorf("PR %s/%s#%d is %s; only open PRs can be reviewed", req.Owner, req.Repo, req.Number, pr.State)
+	}
+	out.Pull = &gh.Pull{
+		Number:            pr.Number,
+		Title:             pr.Title,
+		Author:            pr.Author,
+		AuthorAssociation: pr.AuthorAssociation,
+		State:             pr.State,
+		HTMLURL:           pr.HTMLURL,
+		HeadSHA:           pr.HeadSHA,
+		BaseRef:           pr.BaseRef,
+		Draft:             pr.Draft,
+		Locked:            pr.Locked,
 	}
 	if pr.Locked {
 		writable := false

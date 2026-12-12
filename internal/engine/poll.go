@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
+	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/gitx"
 	"github.com/klarkxy/margo/internal/perf"
 	"github.com/klarkxy/margo/internal/policy"
@@ -62,21 +64,94 @@ func (e *Engine) startPoll(ctx context.Context) {
 		}()
 		return
 	}
-	openRepos := e.openRepos()
+	now := e.clock.Now()
+	openRepos := e.openRepos(now)
+	probeCandidates := e.unwatchedProbeCandidates(now)
 	cfg := e.cfg
 	e.polling = true
 	e.bgWG.Add(1)
 	go func() {
 		defer e.bgWG.Done()
 		result, err := e.watcher.Poll(pollCtx, cfg, openRepos)
-		e.send(func() { e.handlePollResult(ctx, result, err) })
+		var probed map[state.PRKey]watch.ProbedPR
+		if err == nil && len(probeCandidates) > 0 {
+			if prober, ok := e.watcher.(PRProber); ok {
+				covered := make(map[string]bool, len(result.Watched)+len(result.Repos)+len(result.Vanished))
+				for repo, ok := range result.Watched {
+					if ok {
+						covered[repo] = true
+					}
+				}
+				for _, res := range result.Repos {
+					if res.Repo != "" {
+						covered[res.Repo] = true
+					}
+				}
+				for _, repo := range result.Vanished {
+					covered[repo] = true
+				}
+				unwatched := make([]state.PRKey, 0, len(probeCandidates))
+				for _, key := range probeCandidates {
+					if !covered[key.FullName()] {
+						unwatched = append(unwatched, key)
+					}
+				}
+				if len(unwatched) > 0 {
+					probed = prober.ProbePRs(pollCtx, unwatched)
+				}
+			}
+		}
+		e.send(func() { e.handlePollResult(ctx, result, probed, err) })
 	}()
 }
 
-func (e *Engine) openRepos() map[string]bool {
+func isClosedPRRefusalText(errText string) bool {
+	return strings.Contains(errText, " is closed; only open PRs can be reviewed") ||
+		strings.Contains(errText, " not found on GitHub (HTTP ")
+}
+
+func (e *Engine) hasRecentFailure(pr *prState, now time.Time) bool {
+	if pr == nil || len(pr.summaries) == 0 {
+		return false
+	}
+	last := pr.summaries[len(pr.summaries)-1]
+	if last.FinishedAt.IsZero() || now.Sub(last.FinishedAt) >= 7*24*time.Hour {
+		return false
+	}
+	if last.Outcome == state.OutcomeFailed || last.Outcome == state.OutcomeTimedOut {
+		return true
+	}
+	view := e.attempts[last.ID]
+	return view != nil && view.Publish != nil && view.Publish.Status == "failed"
+}
+
+func (e *Engine) unwatchedProbeCandidates(now time.Time) []state.PRKey {
+	var keys []state.PRKey
+	for key, pr := range e.prs {
+		if pr.obs != nil && pr.obs.State == "closed" {
+			continue
+		}
+		if pr.running != nil || e.hasOpenWork(key) || e.hasRecentFailure(pr, now) {
+			keys = append(keys, key)
+		}
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].FullName() != keys[j].FullName() {
+			return keys[i].FullName() < keys[j].FullName()
+		}
+		return keys[i].Number > keys[j].Number
+	})
+	return keys
+}
+
+func (e *Engine) openRepos(now time.Time) map[string]bool {
 	open := map[string]bool{}
 	for key, pr := range e.prs {
 		if pr.obs != nil && pr.obs.State == "open" {
+			open[key.FullName()] = true
+			continue
+		}
+		if pr.obs == nil && e.hasRecentFailure(pr, now) {
 			open[key.FullName()] = true
 		}
 	}
@@ -91,7 +166,7 @@ func (e *Engine) openRepos() map[string]bool {
 	return open
 }
 
-func (e *Engine) handlePollResult(ctx context.Context, result watch.Result, err error) {
+func (e *Engine) handlePollResult(ctx context.Context, result watch.Result, probed map[state.PRKey]watch.ProbedPR, err error) {
 	e.polling = false
 	if e.shutdown {
 		return
@@ -148,20 +223,35 @@ func (e *Engine) handlePollResult(ctx context.Context, result watch.Result, err 
 			if key.FullName() != repo {
 				continue
 			}
-			observedOpen := pr.obs != nil && pr.obs.State == "open"
-			if !observedOpen && !(pr.obs == nil && e.hasOpenWork(key)) {
+			if pr.obs != nil && pr.obs.State == "closed" {
 				continue
 			}
-			if err := e.closePull(key); err != nil {
-				failed[repo] = err
+			observedOpen := pr.obs != nil && pr.obs.State == "open"
+			if observedOpen || pr.running != nil || e.hasOpenWork(key) || e.hasRecentFailure(pr, now) {
+				if err := e.closePull(key); err != nil {
+					failed[repo] = err
+				}
+			} else {
+				markPullClosedState(pr)
 			}
+		}
+	}
+	for key, p := range probed {
+		if p.Closed {
+			if err := e.closePull(key); err != nil {
+				e.logf("close probed %s: %v", key, err)
+			}
+			continue
+		}
+		if p.Pull.State == "open" {
+			e.observeOpenPull(key, p.Pull, now)
 		}
 	}
 	unwatchedSet := map[string]bool{}
 	for _, repo := range result.Unwatched {
 		unwatchedSet[repo] = true
 	}
-	openNow := e.openRepos()
+	openNow := e.openRepos(now)
 	e.watcher.ReconcileDone(watched, openNow, vanishedSet, unwatchedSet, failed)
 	e.watcher.RecordPoll(ctx, *outcome)
 	e.schedulePoll(ctx)
@@ -172,50 +262,78 @@ func (e *Engine) hasOpenWork(key state.PRKey) bool {
 	return e.book.HasOpenDraft(key) || e.book.Request(key) != nil
 }
 
+func (e *Engine) observeOpenPull(key state.PRKey, pull gh.Pull, now time.Time) {
+	pr := e.pr(key)
+	headSeen := now
+	reviewers := pull.RequestedReviewers
+	if pr.obs != nil {
+		if strings.EqualFold(pr.obs.HeadSHA, pull.HeadSHA) && !pr.obs.HeadSeenAt.IsZero() {
+			headSeen = pr.obs.HeadSeenAt
+		}
+		if reviewers == nil {
+			reviewers = pr.obs.RequestedReviewers
+		}
+	}
+	if pr.obs == nil || pr.obs.State != "open" || !strings.EqualFold(pr.obs.HeadSHA, pull.HeadSHA) {
+		pr.gen++
+	}
+	pr.obs = &policy.Observation{
+		State:              "open",
+		Draft:              pull.Draft,
+		Locked:             pull.Locked,
+		Author:             pull.Author,
+		AuthorAssociation:  pull.AuthorAssociation,
+		RequestedReviewers: reviewers,
+		HeadSHA:            pull.HeadSHA,
+		HeadSeenAt:         headSeen,
+	}
+	if pull.Title != "" {
+		pr.title = pull.Title
+	}
+	if pull.HTMLURL != "" {
+		pr.htmlURL = pull.HTMLURL
+	}
+	pr.dirty = true
+}
+
 func (e *Engine) applyRepoPulls(res watch.RepoPulls, now time.Time) error {
 	seen := map[int]bool{}
 	for _, pull := range res.Pulls {
 		seen[pull.Number] = true
 		key := state.NewPRKey(res.Owner, res.RepoName, pull.Number)
-		pr := e.pr(key)
-		headSeen := now
-		if pr.obs != nil && strings.EqualFold(pr.obs.HeadSHA, pull.HeadSHA) {
-			headSeen = pr.obs.HeadSeenAt
-		}
-		if pr.obs == nil || !strings.EqualFold(pr.obs.HeadSHA, pull.HeadSHA) {
-			pr.gen++
-		}
-		pr.obs = &policy.Observation{
-			State:              "open",
-			Draft:              pull.Draft,
-			Locked:             pull.Locked,
-			Author:             pull.Author,
-			AuthorAssociation:  pull.AuthorAssociation,
-			RequestedReviewers: pull.RequestedReviewers,
-			HeadSHA:            pull.HeadSHA,
-			HeadSeenAt:         headSeen,
-		}
-		pr.title = pull.Title
-		pr.htmlURL = pull.HTMLURL
-		pr.dirty = true
+		e.observeOpenPull(key, pull, now)
 	}
 	var firstErr error
 	for key, pr := range e.prs {
 		if key.FullName() != res.Repo || seen[key.Number] {
 			continue
 		}
-		observedOpen := pr.obs != nil && pr.obs.State == "open"
-		if !observedOpen && !(pr.obs == nil && e.hasOpenWork(key)) {
+		if pr.obs != nil && pr.obs.State == "closed" {
 			continue
 		}
-		if err := e.closePull(key); err != nil {
-			e.logf("close %s: %v", key, err)
-			if firstErr == nil {
-				firstErr = err
+		observedOpen := pr.obs != nil && pr.obs.State == "open"
+		if observedOpen || pr.running != nil || e.hasOpenWork(key) || e.hasRecentFailure(pr, now) {
+			if err := e.closePull(key); err != nil {
+				e.logf("close %s: %v", key, err)
+				if firstErr == nil {
+					firstErr = err
+				}
 			}
+		} else {
+			markPullClosedState(pr)
 		}
 	}
 	return firstErr
+}
+
+func markPullClosedState(pr *prState) {
+	if pr == nil {
+		return
+	}
+	pr.obs = &policy.Observation{State: "closed"}
+	pr.decision = policy.Decision{Action: policy.ActionIdle, Reason: policy.ReasonClosed}
+	pr.checks = nil
+	pr.dirty = true
 }
 
 func (e *Engine) closePull(key state.PRKey) error {
@@ -223,9 +341,7 @@ func (e *Engine) closePull(key state.PRKey) error {
 	if pr == nil {
 		return nil
 	}
-	pr.obs = &policy.Observation{State: "closed"}
-	pr.checks = nil
-	pr.dirty = true
+	markPullClosedState(pr)
 	if pr.running != nil && (pr.running.cause == "" || pr.running.cause == causeSuperseded) {
 		pr.running.cause = causeStopped
 		pr.running.cancel()

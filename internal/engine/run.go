@@ -176,6 +176,15 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 	for _, key := range e.book.Keys() {
 		e.pr(key)
 	}
+	for _, pr := range e.prs {
+		if pr.obs != nil || len(pr.summaries) == 0 {
+			continue
+		}
+		last := pr.summaries[len(pr.summaries)-1]
+		if view := e.attempts[last.ID]; view != nil && view.ErrorClass == policy.ErrClassRefused && isClosedPRRefusalText(view.Error) {
+			markPullClosedState(pr)
+		}
+	}
 
 	e.reloadConfig()
 

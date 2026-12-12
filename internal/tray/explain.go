@@ -58,7 +58,7 @@ var errorExplanations = map[policy.ErrorClass]explanation{
 	policy.ErrClassGitHubTransient:   {key: "errClass_github_transient", primary: suggestRetry},
 	policy.ErrClassProviderRejected:  {key: "errClass_provider_rejected", primary: suggestModel, secondary: suggestRetry},
 	policy.ErrClassTimeout:           {key: "errClass_timeout", primary: suggestRetry, secondary: suggestReview, secondaryLabelKey: "suggestTimeout"},
-	policy.ErrClassRefused:           {key: "errClass_refused", primary: suggestModel, secondary: suggestRetry},
+	policy.ErrClassRefused:           {key: "errClass_refused", primary: suggestNone},
 	policy.ErrClassCanceled:          {key: "errClass_canceled", primary: suggestReviewNow},
 	policy.ErrClassInternal:          {key: "errClass_internal", primary: suggestRetry},
 }
@@ -124,10 +124,17 @@ func (m *Model) explanationSuggestionLabel(ex explanation, s suggestion) string 
 func (m *Model) validSuggestion(s suggestion, view engine.PRView) suggestion {
 	switch s {
 	case suggestRetry:
+		if prIsClosed(view) {
+			return suggestNone
+		}
 		if view.Last != nil && canRetryAttempt(*view.Last, view, nil) {
 			return suggestRetry
 		}
 		return suggestReviewNow
+	case suggestReviewNow:
+		if prIsClosed(view) {
+			return suggestNone
+		}
 	case suggestResume:
 		status, _, _, _, _, _, _ := m.refreshSnapshot()
 		if !status.Paused {

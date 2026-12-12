@@ -224,6 +224,11 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		Outcome:   outcome, UserCanceled: userCanceled, ErrorClass: errClass,
 		StartedAt: ra.startedAt, FinishedAt: now,
 	})
+	if result.PRClosed || (errClass == policy.ErrClassRefused && isClosedPRRefusalText(errText)) {
+		_ = e.closePull(key)
+	} else if result.Pull != nil && result.Pull.State == "open" && pr.obs == nil {
+		e.observeOpenPull(key, *result.Pull, now)
+	}
 	if !e.shutdown && e.cleaningLogs.CompareAndSwap(false, true) {
 		logSettings := e.settings.Logs
 		e.bgWG.Add(1)
@@ -283,6 +288,9 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 						if v, ok := e.attempts[attemptID]; ok {
 							pub := publication
 							v.Publish = &pub
+						}
+						if publication.Status == "failed" && isClosedPRRefusalText(publication.Error) {
+							_ = e.closePull(key)
 						}
 						if e.shutdown {
 							e.publishSnapshot("")

@@ -30,6 +30,10 @@ type Watcher interface {
 	BlockedInterval() time.Duration
 }
 
+type PRProber interface {
+	ProbePRs(ctx context.Context, keys []state.PRKey) map[state.PRKey]watch.ProbedPR
+}
+
 var ErrStopped = errors.New("engine stopped")
 
 type Attempt struct {
@@ -52,6 +56,8 @@ type ExecResult struct {
 	Model       string
 	ModelSource string
 	LogDir      string
+	PRClosed    bool
+	Pull        *gh.Pull
 	Err         error
 }
 

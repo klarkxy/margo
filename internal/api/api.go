@@ -513,7 +513,13 @@ func NewServer(b Backend) *Handler {
 		now := time.Now()
 		pulls := []engine.PRView{}
 		for _, pv := range snap.PRs {
-			if pv.State == "open" || pv.Request != nil || pv.Running != nil || book.HasOpenDraft(pv.Key) || hasRecentFailedAttempt(*pv, now) {
+			if pv.State == "closed" {
+				if pv.Running != nil || book.HasOpenDraft(pv.Key) {
+					pulls = append(pulls, *pv)
+				}
+				continue
+			}
+			if pv.State == "open" || pv.Request != nil || pv.Running != nil || book.HasOpenDraft(pv.Key) || hasRecentFailedAttempt(*pv, book, now) {
 				pulls = append(pulls, *pv)
 			}
 		}
@@ -571,6 +577,43 @@ func NewServer(b Backend) *Handler {
 			via = "api"
 		}
 		key := state.NewPRKey(owner, repo, number)
+		knownClosed := false
+		for _, pv := range eng.Snapshot().PRs {
+			if pv.Key == key {
+				knownClosed = pv.State == "closed"
+				break
+			}
+		}
+		if knownClosed && h.github != nil {
+			prCtx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+			livePR, prErr := h.github.GetPR(prCtx, owner, repo, number)
+			cancel()
+			if prErr == nil {
+				if livePR.State == "open" {
+					_ = eng.ObservePull(r.Context(), key, gh.Pull{
+						Number:            livePR.Number,
+						Title:             livePR.Title,
+						Author:            livePR.Author,
+						AuthorAssociation: livePR.AuthorAssociation,
+						State:             livePR.State,
+						HTMLURL:           livePR.HTMLURL,
+						HeadSHA:           livePR.HeadSHA,
+						BaseRef:           livePR.BaseRef,
+						Draft:             livePR.Draft,
+						Locked:            livePR.Locked,
+					})
+				} else {
+					writeError(w, fmt.Errorf("%w: PR %s/%s#%d is %s; only open PRs can be reviewed", runner.ErrRefused, owner, repo, number, livePR.State))
+					return
+				}
+			} else {
+				var apiErr *gh.APIError
+				if errors.As(prErr, &apiErr) && (apiErr.Status == 404 || apiErr.Status == 410) {
+					writeError(w, fmt.Errorf("%w: PR %s/%s#%d not found on GitHub (HTTP %d)", runner.ErrRefused, owner, repo, number, apiErr.Status))
+					return
+				}
+			}
+		}
 		params := state.ReviewParams{Model: body.Model, Effort: body.Effort, Plan: body.Plan, Timeout: body.Timeout, Full: body.Full, Fresh: body.Fresh, Intensity: body.Intensity}
 		id, err := eng.Request(r.Context(), key, params, via)
 		if err != nil {
@@ -1076,14 +1119,30 @@ func NewServer(b Backend) *Handler {
 	return h
 }
 
-func hasRecentFailedAttempt(pv engine.PRView, now time.Time) bool {
+func hasRecentFailedAttempt(pv engine.PRView, book *state.Book, now time.Time) bool {
+	if pv.State == "closed" || pv.Reason == policy.ReasonClosed {
+		return false
+	}
 	if pv.Last == nil || pv.Last.FinishedAt.IsZero() || now.Sub(pv.Last.FinishedAt) >= 7*24*time.Hour {
+		return false
+	}
+	if pv.Head != "" && pv.Last.Head != "" && !strings.EqualFold(pv.Last.Head, pv.Head) {
 		return false
 	}
 	if pv.Last.Outcome == state.OutcomeFailed || pv.Last.Outcome == state.OutcomeTimedOut {
 		return true
 	}
-	return pv.Last.Publish != nil && pv.Last.Publish.Status == "failed"
+	if pv.Last.Publish != nil && pv.Last.Publish.Status == "failed" {
+		if book != nil && pv.Last.DraftID != "" {
+			if draft, err := book.LoadDraft(pv.Last.DraftID); err == nil {
+				if (draft.Status == store.DraftPosted && draft.PublishIntent == nil) || draft.Status == store.DraftDiscarded {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	return false
 }
 
 func cloneTimePtr(t *time.Time) *time.Time {

@@ -2,8 +2,11 @@ package engine
 
 import (
 	"context"
+	"fmt"
 
+	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/policy"
+	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/state"
 )
 
@@ -59,8 +62,25 @@ func (e *Engine) call(ctx context.Context, fn func() error) error {
 	return err
 }
 
+func (e *Engine) ObservePull(ctx context.Context, k state.PRKey, pull gh.Pull) error {
+	return e.call(ctx, func() error {
+		if pull.State == "open" {
+			e.observeOpenPull(k, pull, e.clock.Now())
+		} else {
+			if err := e.closePull(k); err != nil {
+				return err
+			}
+		}
+		e.decideAndDispatch([]state.PRKey{k})
+		return nil
+	})
+}
+
 func (e *Engine) Request(ctx context.Context, k state.PRKey, p state.ReviewParams, via string) (string, error) {
 	return callActor(e, ctx, func() (string, error) {
+		if existing, ok := e.prs[k]; ok && existing.obs != nil && existing.obs.State == "closed" {
+			return "", fmt.Errorf("%w: PR %s is closed; only open PRs can be reviewed", runner.ErrRefused, k)
+		}
 		now := e.clock.Now()
 		req := state.Request{ID: newRequestID(now), Params: p, RequestedAt: now, Via: via}
 		if err := e.book.SetRequest(k, req); err != nil {
