@@ -86,11 +86,40 @@ func TestModelSettingsProviderPaneRespondsToWindowWidth(t *testing.T) {
 	}
 }
 
+func TestWideProviderCardKeepsLongNameAndDefaultBadgeInside(t *testing.T) {
+	const width = 1180
+	const height = 760
+	name := strings.Repeat("company-gateway-", 15) + "primary"
+	cfg := store.DefaultConfig()
+	cfg.Providers = []store.ProviderConfig{
+		{Name: name, Protocol: llm.ProtocolOpenAIResponses, BaseURL: "https://gateway.example"},
+	}
+	cfg.Model = llm.FormatModelSelection(name, "test-model")
+	m := NewModel(&fakeClient{cfg: cfg, hasCfg: true})
+	m.SetActivePage(PageConfig)
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	view := ui.NewTester(m.View, width, height)
+	card, found := view.AccessByRole(ui.RoleButton, name)
+	if !found || card.Bounds.W <= 0 || card.Bounds.W > 220-24 {
+		t.Fatalf("configured provider card exceeded the 220 DIP rail: %+v (found %t)", card.Bounds, found)
+	}
+	badge := visibleLabel(t, view, m.Text("providerDefaultTag"), width, height)
+	dot := visibleLabel(t, view, "●", width, height)
+	if badge.X <= dot.X+dot.W || badge.X+badge.W > card.Bounds.X+card.Bounds.W-10+0.5 ||
+		badge.Y < card.Bounds.Y || badge.Y+badge.H > card.Bounds.Y+card.Bounds.H {
+		t.Fatalf("default badge must fit in the provider card after the status dot: dot=%+v badge=%+v card=%+v", dot, badge, card.Bounds)
+	}
+}
+
 func TestPublishPreviewActionsFitAtWideAndScaledCompactSizes(t *testing.T) {
 	m := NewModel(&fakeClient{})
+	preview := strings.Repeat("Preview line that must scroll.\n", 150)
 	m.confirmation = &publishConfirmation{
 		draftID: "draft", repo: "owner/repository", number: 17, headSHA: "123456789",
-		kept: 2, total: 3, preview: strings.Repeat("Preview line that must scroll.\n", 150),
+		kept: 2, total: 3, preview: preview,
 	}
 	view := ui.NewTester(m.publishDialog, 1180, 760)
 	cancelLabel := m.Text("cancel")
@@ -101,10 +130,26 @@ func TestPublishPreviewActionsFitAtWideAndScaledCompactSizes(t *testing.T) {
 	view.SetSize(650, 420)
 	view.SetScale(1.5)
 	compact := visibleLabel(t, view, confirmLabel, 650, 420)
-	visibleLabel(t, view, cancelLabel, 650, 420)
+	cancel := visibleLabel(t, view, cancelLabel, 650, 420)
 	if compact.Y >= wide.Y {
 		t.Fatalf("actions did not move into the shorter viewport: wide=%+v compact=%+v", wide, compact)
 	}
+	before, found := view.Find(preview)
+	if !found || before.Y+30 >= cancel.Y {
+		t.Fatalf("compact dialog did not reserve space for the preview: %+v (found %t)", before, found)
+	}
+	view.Scroll(before.X+20, before.Y+20, 0, 150)
+	after, found := view.Find(preview)
+	if !found || after.Y >= before.Y {
+		t.Fatalf("long preview did not scroll: before=%+v after=%+v (found %t)", before, after, found)
+	}
+	if got := visibleLabel(t, view, confirmLabel, 650, 420); got != compact {
+		t.Fatalf("scrolling the preview moved the publish button: before=%+v after=%+v", compact, got)
+	}
+	if got := visibleLabel(t, view, cancelLabel, 650, 420); got != cancel {
+		t.Fatalf("scrolling the preview moved the cancel button: before=%+v after=%+v", cancel, got)
+	}
+
 	for taps := 0; taps < 5 && !view.Focused(cancelLabel); taps++ {
 		view.Key(0, ui.KeyTab)
 	}

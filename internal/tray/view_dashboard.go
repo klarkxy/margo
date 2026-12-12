@@ -1668,15 +1668,16 @@ func (m *Model) configModelProviderSidebar(c *ui.Context, pal dohnaPalette, orde
 			if ui.ButtonBase(c).Key(name).Role(ui.RoleButton).Label(name).FillWidth().Padding(8, 10, 8, 10).Cursor(ui.CursorPointer).FocusRing(true).Draw(func(p *ui.Painter, r ui.Rect) {
 				drawChamferSurface(p, r, 8, bg, pal.Border, accent, accentLeft, accentW, false, false, ui.Transparent)
 			}).Children(func() {
-				ui.Column(c).Grow(1).Gap(3).Children(func() {
+				ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(3).Children(func() {
 					ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
 						ui.Text(c, "●").FontSize(9).TextColor(dotColor)
-						ui.Text(c, name).FontSize(12).Bold().TextColor(pal.Text).Grow(1).MaxLines(1).Ellipsis("...")
+						ui.Text(c, name).FontSize(12).Bold().TextColor(pal.Text).
+							Grow(1).Shrink(1).MinWidth(0).MaxLines(1).Ellipsis("...")
 						if isDefault {
-							ui.Row(c).Padding(1, 5, 1, 5).Draw(func(p *ui.Painter, r ui.Rect) {
+							ui.Row(c).Shrink(0).Padding(1, 5, 1, 5).Draw(func(p *ui.Painter, r ui.Rect) {
 								drawChamferSurface(p, r, 4, dohnaMagenta, dohnaMagenta, ui.Transparent, accentLeft, 0, false, false, ui.Transparent)
 							}).Children(func() {
-								ui.Text(c, m.Text("providerDefaultTag")).FontSize(9.5).Bold().TextColor(ui.RGB(255, 255, 255))
+								ui.Text(c, m.Text("providerDefaultTag")).FontSize(9.5).Bold().NoWrap().TextColor(ui.RGB(255, 255, 255))
 							})
 						}
 					})
