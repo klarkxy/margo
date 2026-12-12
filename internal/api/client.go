@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -332,6 +333,82 @@ func (c *Client) DraftsPaged(ctx context.Context, limit int, before string) ([]s
 		return nil, err
 	}
 	return out.Drafts, nil
+}
+
+// PendingDraftPage is separate from draft history so terminal drafts cannot
+// displace review work or publication receipts that still need attention.
+type PendingDraftPage struct {
+	Drafts     []store.DraftSummary `json:"drafts"`
+	Total      int                  `json:"total"`
+	NextBefore string               `json:"next_before,omitempty"`
+}
+
+func (c *Client) PendingDraftsPaged(ctx context.Context, limit int, before string) (PendingDraftPage, error) {
+	q := url.Values{}
+	if limit > 0 {
+		q.Set("limit", strconv.Itoa(limit))
+	}
+	if before != "" {
+		q.Set("before", before)
+	}
+	path := "/api/pending-drafts"
+	if encoded := q.Encode(); encoded != "" {
+		path += "?" + encoded
+	}
+	var out PendingDraftPage
+	if err := c.do(ctx, "GET", path, nil, &out); err != nil {
+		return PendingDraftPage{}, err
+	}
+	return out, nil
+}
+
+// DraftsForTray retains recent history for receipts while taking pending work
+// from its own paginated listing. Older daemons retain their previous behavior.
+func (c *Client) DraftsForTray(ctx context.Context) ([]store.DraftSummary, error) {
+	recent, err := c.Drafts(ctx)
+	if err != nil {
+		return nil, err
+	}
+	byID := make(map[string]store.DraftSummary, len(recent))
+	for _, draft := range recent {
+		if !store.NeedsDraftAttention(draft.Status, draft.HasPublishIntent) {
+			byID[draft.ID] = draft
+		}
+	}
+	seenCursors := map[string]bool{"": true}
+	for before := ""; ; {
+		page, err := c.PendingDraftsPaged(ctx, 0, before)
+		if err != nil {
+			var apiErr *Error
+			if before == "" && errors.As(err, &apiErr) && apiErr.Status == http.StatusNotFound {
+				return recent, nil
+			}
+			return nil, err
+		}
+		for _, draft := range page.Drafts {
+			byID[draft.ID] = draft
+		}
+		if page.NextBefore == "" {
+			break
+		}
+		if seenCursors[page.NextBefore] {
+			return nil, fmt.Errorf("pending draft pagination repeated cursor %q", page.NextBefore)
+		}
+		seenCursors[page.NextBefore] = true
+		before = page.NextBefore
+	}
+	drafts := make([]store.DraftSummary, 0, len(byID))
+	for _, draft := range byID {
+		drafts = append(drafts, draft)
+	}
+	sort.Slice(drafts, func(i, j int) bool {
+		a, b := drafts[i].CreatedAt.UnixMilli(), drafts[j].CreatedAt.UnixMilli()
+		if a != b {
+			return a > b
+		}
+		return drafts[i].ID < drafts[j].ID
+	})
+	return drafts, nil
 }
 
 func (c *Client) Draft(ctx context.Context, id string) (store.Draft, string, error) {

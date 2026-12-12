@@ -13,7 +13,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -290,94 +289,6 @@ func resolveAPIProvider(ctx context.Context, cfg store.Config, name string) (llm
 		}
 	}
 	return llm.Provider{}, fmt.Errorf("%w: provider %s", errNotFound, name)
-}
-
-func sameRepoConfigSlot(a, b store.RepoConfig) bool {
-	if a.Name != "" && b.Name != "" && strings.EqualFold(a.Name, b.Name) {
-		return true
-	}
-	return a.Path != "" && b.Path != "" && filepath.Clean(a.Path) == filepath.Clean(b.Path)
-}
-
-func validateChangedModelSelections(previous, next store.Config) error {
-	validate := func(slot, before, after string) error {
-		if after == "" || after == before {
-			return nil
-		}
-		if err := llm.ValidateModelSelection(next, after); err != nil {
-			return fmt.Errorf("%w: %s: %w", store.ErrInvalidConfig, slot, err)
-		}
-		return nil
-	}
-	if err := validate("model", previous.Model, next.Model); err != nil {
-		return err
-	}
-	for i := range next.Repos {
-		before := ""
-		if i < len(previous.Repos) {
-			before = previous.Repos[i].Model
-		}
-		if next.Repos[i].Model != before {
-			for _, old := range previous.Repos {
-				if sameRepoConfigSlot(old, next.Repos[i]) {
-					before = old.Model
-					break
-				}
-			}
-		}
-		if err := validate(fmt.Sprintf("repos[%d].model", i), before, next.Repos[i].Model); err != nil {
-			return err
-		}
-	}
-	for i := range next.People {
-		before := ""
-		if i < len(previous.People) {
-			before = previous.People[i].Model
-		}
-		if next.People[i].Model != before {
-			for _, old := range previous.People {
-				if strings.EqualFold(old.Login, next.People[i].Login) {
-					before = old.Model
-					break
-				}
-			}
-		}
-		if err := validate(fmt.Sprintf("people[%d].model", i), before, next.People[i].Model); err != nil {
-			return err
-		}
-	}
-	for name, pool := range next.Pools {
-		prevPool, existed := previous.Pools[name]
-		for j, member := range pool.Models {
-			before := ""
-			if existed && j < len(prevPool.Models) {
-				before = prevPool.Models[j]
-			} else if existed && slices.Contains(prevPool.Models, member) {
-				before = member
-			}
-			if err := validate(fmt.Sprintf("pools[%q].models[%d]", name, j), before, member); err != nil {
-				return err
-			}
-		}
-	}
-	for i := range next.Routes {
-		before := ""
-		if i < len(previous.Routes) {
-			before = previous.Routes[i].Model
-		}
-		if next.Routes[i].Model != before && next.Routes[i].Name != "" {
-			for _, old := range previous.Routes {
-				if strings.EqualFold(old.Name, next.Routes[i].Name) {
-					before = old.Model
-					break
-				}
-			}
-		}
-		if err := validate(fmt.Sprintf("routes[%d].model", i), before, next.Routes[i].Model); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func deleteRemovedProviderKeys(previous, next store.Config) {
@@ -685,7 +596,8 @@ func NewServer(b Backend) *Handler {
 		eng.DocChanged(state.NewPRKey(draft.Owner, draft.Repo, draft.Number))
 	}
 
-	h.mux.HandleFunc("GET /api/drafts", func(w http.ResponseWriter, r *http.Request) {
+	draftSummaries := func(w http.ResponseWriter, r *http.Request) {
+		pendingOnly := r.URL.Path == "/api/pending-drafts"
 		limit := 200
 		if rawLimit := r.URL.Query().Get("limit"); rawLimit != "" {
 			parsed, err := strconv.Atoi(rawLimit)
@@ -707,12 +619,23 @@ func NewServer(b Backend) *Handler {
 				return
 			}
 			parsed, err := strconv.ParseInt(cursorParts[0], 10, 64)
-			if err != nil || parsed < 0 {
+			if err != nil || (!pendingOnly && parsed < 0) || (pendingOnly && cursorParts[1] == "") {
 				writeError(w, fmt.Errorf("%w: invalid before %q", runner.ErrUsage, rawBefore))
 				return
 			}
 			beforeCreated = parsed
 			beforeID = cursorParts[1]
+		}
+		if pendingOnly {
+			if checkETagMatch(w, r, fmt.Sprintf(`"pending-drafts-%s-%d-%d-%s"`, book.DraftsVersion(), limit, beforeCreated, beforeID)) {
+				return
+			}
+			summaries, total, next := book.ListPendingDraftSummaries(limit, beforeCreated, beforeID)
+			if summaries == nil {
+				summaries = []store.DraftSummary{}
+			}
+			writeJSON(w, 200, PendingDraftPage{Drafts: summaries, Total: total, NextBefore: next})
+			return
 		}
 		if checkETagMatch(w, r, fmt.Sprintf(`"d-%s-%d-%d-%s"`, book.DraftsVersion(), limit, beforeCreated, beforeID)) {
 			return
@@ -726,7 +649,9 @@ func NewServer(b Backend) *Handler {
 			return
 		}
 		writeJSON(w, 200, map[string]any{"drafts": summaries})
-	})
+	}
+	h.mux.HandleFunc("GET /api/drafts", draftSummaries)
+	h.mux.HandleFunc("GET /api/pending-drafts", draftSummaries)
 
 	h.mux.HandleFunc("GET /api/drafts/{id}", func(w http.ResponseWriter, r *http.Request) {
 		draft, err := book.LoadDraft(r.PathValue("id"))
@@ -1052,7 +977,7 @@ func NewServer(b Backend) *Handler {
 				}
 			}
 		}
-		if err := validateChangedModelSelections(previous, next); err != nil {
+		if err := store.ValidateModelTransition(previous, next); err != nil {
 			writeError(w, err)
 			return
 		}

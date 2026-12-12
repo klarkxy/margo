@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/margo/internal/agent"
+	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/plan"
@@ -182,7 +183,37 @@ func ComputeInputFingerprint(common CommonPrompts, opts Options, groups []plan.G
 		_, _ = h.Write([]byte(val))
 		_, _ = h.Write([]byte{'\n'})
 	}
-	writePart("v1")
+	// Version the identity separately from the persisted checkpoint layout.
+	writePart("v2")
+	if in := opts.Input; in != nil {
+		writePart("input")
+		root := in.MainDir
+		if root == "" {
+			root = in.RepoDir
+		}
+		if root != "" {
+			root = filepath.Clean(root)
+		}
+		// RepoDir may be a disposable worktree. MainDir is stable across retries.
+		writePart(root)
+		writePart(strconv.Itoa(int(in.Mode)))
+		writePart(in.Base)
+		writePart(in.Head)
+		writePart(in.MergeBase)
+		writePart(in.Since)
+		if in.PR == nil {
+			writePart("no-pr")
+		} else {
+			writePart("pr")
+			writePart(strings.ToLower(in.PR.Owner))
+			writePart(strings.ToLower(in.PR.Repo))
+			writePart(strconv.Itoa(in.PR.Number))
+		}
+		writeCheckpointDiff(writePart, in.Diff)
+		writeCheckpointDiff(writePart, in.Anchor)
+	} else {
+		writePart("no-input")
+	}
 	writePart(common.System)
 	writePart(common.Repository)
 	writePart(common.Change)
@@ -198,11 +229,60 @@ func ComputeInputFingerprint(common CommonPrompts, opts Options, groups []plan.G
 	writePart(strconv.Itoa(len(groups)))
 	for _, g := range groups {
 		writePart(strconv.Itoa(g.Index))
-		for _, p := range g.Paths() {
+		paths := g.Paths()
+		writePart(strconv.Itoa(len(paths)))
+		for _, p := range paths {
 			writePart(p)
 		}
 	}
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+// Hash the structured input before prompt truncation. Length framing preserves
+// file and hunk boundaries and hashes line text without normalizing its bytes.
+func writeCheckpointDiff(writePart func(string), set *diff.Set) {
+	if set == nil {
+		writePart("absent")
+		return
+	}
+	writePart(strconv.Itoa(len(set.Files)))
+	for _, f := range set.Files {
+		if f == nil {
+			writePart("absent")
+			continue
+		}
+		writePart("file")
+		writePart(f.Path)
+		writePart(f.OldPath)
+		writePart(string(f.Status))
+		writePart(strconv.Itoa(f.Added))
+		writePart(strconv.Itoa(f.Deleted))
+		writePart(string(f.ExcludedReason))
+		writePart(strconv.FormatBool(f.Binary))
+		writePart(strconv.FormatBool(f.Generated))
+		writePart(strconv.FormatBool(f.Lockfile))
+		writePart(strconv.Itoa(len(f.Hunks)))
+		for _, h := range f.Hunks {
+			if h == nil {
+				writePart("absent")
+				continue
+			}
+			writePart("hunk")
+			writePart(strconv.Itoa(h.BaseStart))
+			writePart(strconv.Itoa(h.BaseCount))
+			writePart(strconv.Itoa(h.HeadStart))
+			writePart(strconv.Itoa(h.HeadCount))
+			writePart(h.Section)
+			writePart(strconv.Itoa(len(h.Lines)))
+			for _, l := range h.Lines {
+				writePart(string(byte(l.Kind)))
+				writePart(strconv.Itoa(l.HeadLine))
+				writePart(strconv.Itoa(l.BaseLine))
+				writePart(strconv.FormatBool(l.NoEOL))
+				writePart(l.Text)
+			}
+		}
+	}
 }
 
 type checkpointCoordinator struct {

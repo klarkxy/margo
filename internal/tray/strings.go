@@ -7,6 +7,13 @@ import (
 
 var stringTable = map[string]map[string]string{
 	"zh": {
+		"discardDraftQuestion":       "丢弃这份草稿？",
+		"discardDraftTarget":         "此操作只丢弃本地草稿 %s（%s），不会修改 GitHub 上的审查。",
+		"discardDraftConfirm":        "确认丢弃",
+		"discardDraftWorking":        "正在丢弃草稿…",
+		"publishIdentityUnavailable": "无法验证本次操作所用的 GitHub 账号。",
+		"publishVerifiedAccount":     "预览时验证的 GitHub 账号：%s",
+
 		"serviceOffline":     "服务不可达",
 		"serviceNotReady":    "服务尚未就绪",
 		"serviceStarting":    "服务启动中",
@@ -64,7 +71,7 @@ var stringTable = map[string]map[string]string{
 		"publishClosed":    "草稿已不再开放，可能已发布或丢弃。",
 		"publishHead":      "提交 %s",
 		"cancel":           "取消",
-		"discardDraft":     "丢弃草稿",
+		"discardDraft":     "丢弃草稿…",
 		"rerun":            "重跑",
 		"manualTrigger":    "触发审查",
 		"retry":            "重试",
@@ -448,6 +455,13 @@ var stringTable = map[string]map[string]string{
 		"cfgSourceInheritedConcurrency": "继承自 Agent 并发",
 	},
 	"ja": {
+		"discardDraftQuestion":       "この下書きを破棄しますか？",
+		"discardDraftTarget":         "ローカルの下書き %s（%s）だけを破棄します。GitHub 上のレビューは変更しません。",
+		"discardDraftConfirm":        "破棄を確定",
+		"discardDraftWorking":        "下書きを破棄中…",
+		"publishIdentityUnavailable": "この操作に使用する GitHub アカウントを確認できません。",
+		"publishVerifiedAccount":     "プレビュー時に確認した GitHub アカウント: %s",
+
 		"serviceOffline":     "サービスに接続できません",
 		"serviceNotReady":    "サービスの準備ができていません",
 		"serviceStarting":    "サービス起動中",
@@ -505,7 +519,7 @@ var stringTable = map[string]map[string]string{
 		"publishClosed":    "この下書きは投稿済み、破棄済み、または無効です。",
 		"publishHead":      "コミット %s",
 		"cancel":           "キャンセル",
-		"discardDraft":     "下書き破棄",
+		"discardDraft":     "下書きを破棄…",
 		"rerun":            "再実行",
 		"manualTrigger":    "レビュー実行",
 		"retry":            "再試行",
@@ -889,6 +903,13 @@ var stringTable = map[string]map[string]string{
 		"cfgSourceInheritedConcurrency": "Agent 並列数から継承",
 	},
 	"en": {
+		"discardDraftQuestion":       "Discard this draft?",
+		"discardDraftTarget":         "This discards only the local draft %s (%s). It does not change reviews on GitHub.",
+		"discardDraftConfirm":        "Confirm discard",
+		"discardDraftWorking":        "Discarding draft…",
+		"publishIdentityUnavailable": "Could not verify the GitHub account for this action.",
+		"publishVerifiedAccount":     "GitHub account verified for this preview: %s",
+
 		"serviceOffline":     "Service unreachable",
 		"serviceNotReady":    "Service not ready",
 		"serviceStarting":    "Starting service",
@@ -946,7 +967,7 @@ var stringTable = map[string]map[string]string{
 		"publishClosed":    "This draft is no longer open; it may have been posted or discarded.",
 		"publishHead":      "Head %s",
 		"cancel":           "Cancel",
-		"discardDraft":     "Discard draft",
+		"discardDraft":     "Discard draft…",
 		"rerun":            "Rerun",
 		"manualTrigger":    "Trigger",
 		"retry":            "Retry",

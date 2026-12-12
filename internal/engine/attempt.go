@@ -140,18 +140,7 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		default:
 			saveDraft = true
 		}
-		if outcome == "" && saveDraft && result.Draft != nil {
-			draft := *result.Draft
-			if err := e.book.SaveDraft(&draft); err != nil {
-				outcome = state.OutcomeFailed
-				errClass = policy.ErrClassInternal
-				errText = fmt.Sprintf("save draft: %v", err)
-				saveDraft = false
-			} else {
-				outcome = state.OutcomeSucceeded
-				draftID = draft.ID
-			}
-		} else if outcome == "" && saveDraft {
+		if outcome == "" && saveDraft {
 			outcome = state.OutcomeSucceeded
 		}
 	} else {
@@ -172,6 +161,42 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 			errText = llm.SanitizeErrorText(result.Err.Error())
 		}
 	}
+	head := ra.attempt.Head
+	if head == "" && result.Draft != nil {
+		head = result.Draft.HeadSHA
+	}
+	userCanceled := ra.cause == causeUserCanceled
+	ev := state.AttemptEvent{
+		Ev: state.EvFinished, ID: id, At: now, PR: key.String(),
+		Head: head, Outcome: outcome, UserCanceled: userCanceled,
+		ErrorClass: string(errClass), Error: errText,
+		Stage: ra.stage, Model: result.Model, ModelSource: result.ModelSource,
+		LogDir: result.LogDir, Usage: result.Usage, Perf: result.Perf,
+	}
+	if outcome == state.OutcomeSucceeded && result.Draft != nil {
+		draft := *result.Draft
+		if err := e.book.SaveDraftWithAttemptFinish(&draft, ev); err != nil {
+			outcome = state.OutcomeFailed
+			errClass = policy.ErrClassInternal
+			errText = fmt.Sprintf("save draft: %v", err)
+			ev.Outcome, ev.ErrorClass, ev.Error = outcome, string(errClass), errText
+		} else {
+			draftID = draft.ID
+			ev.DraftID = draftID
+		}
+	}
+	if err := e.store.AppendAttempt(ev); err != nil {
+		e.logf("finish attempt %s: %v", id, err)
+		outcome = state.OutcomeInterrupted
+		errClass = policy.ErrClassInternal
+		errText = "could not save attempt completion; restart the service to recover"
+		e.recoveryFailed = true
+	} else if draftID != "" {
+		if err := e.book.AcknowledgeAttemptFinish(key, id); err != nil {
+			e.logf("acknowledge finish %s: %v", id, err)
+		}
+	}
+
 	endpoint := strings.TrimSpace(result.Model)
 	if endpoint == "" {
 		endpoint = e.targetSelectionForPR(pr)
@@ -183,12 +208,6 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		e.breakers.Record(endpoint, errClass, now)
 	}
 	breakerChanged := !e.breakers.OpenUntil(endpoint, now).Equal(prevBreaker)
-
-	head := ra.attempt.Head
-	if head == "" && result.Draft != nil {
-		head = result.Draft.HeadSHA
-	}
-	userCanceled := ra.cause == causeUserCanceled
 
 	view.Outcome = outcome
 	view.ErrorClass = errClass
@@ -206,24 +225,16 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	view.Usage = result.Usage
 	view.Perf = result.Perf
 	e.indexFinishedAttempt(pr, view)
-
-	ev := state.AttemptEvent{
-		Ev: state.EvFinished, ID: id, At: now,
-		Head: head, Outcome: outcome, UserCanceled: userCanceled,
-		ErrorClass: string(errClass), Error: errText,
-		Stage: ra.stage, Model: result.Model, ModelSource: result.ModelSource,
-		DraftID: draftID, LogDir: result.LogDir,
-		Usage: result.Usage, Perf: result.Perf,
-	}
-	if err := e.store.AppendAttempt(ev); err != nil {
-		e.logf("finish attempt %s: %v", id, err)
-	}
 	pr.summaries = append(pr.summaries, policy.AttemptSummary{
 		ID: id, Head: head, Trigger: ra.attempt.Trigger, Retry: ra.attempt.Retry,
 		RequestID: ra.attempt.RequestID,
 		Outcome:   outcome, UserCanceled: userCanceled, ErrorClass: errClass,
 		StartedAt: ra.startedAt, FinishedAt: now,
 	})
+	if e.recoveryFailed {
+		e.publishSnapshot("recovery_failed")
+		return
+	}
 	if result.PRClosed || (errClass == policy.ErrClassRefused && isClosedPRRefusalText(errText)) {
 		_ = e.closePull(key)
 	} else if result.Pull != nil && result.Pull.State == "open" && pr.obs == nil {
