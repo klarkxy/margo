@@ -232,9 +232,7 @@ func (e *Engine) handlePollResult(ctx context.Context, result watch.Result, prob
 					failed[repo] = err
 				}
 			} else {
-				pr.obs = &policy.Observation{State: "closed"}
-				pr.checks = nil
-				pr.dirty = true
+				markPullClosedState(pr)
 			}
 		}
 	}
@@ -322,12 +320,20 @@ func (e *Engine) applyRepoPulls(res watch.RepoPulls, now time.Time) error {
 				}
 			}
 		} else {
-			pr.obs = &policy.Observation{State: "closed"}
-			pr.checks = nil
-			pr.dirty = true
+			markPullClosedState(pr)
 		}
 	}
 	return firstErr
+}
+
+func markPullClosedState(pr *prState) {
+	if pr == nil {
+		return
+	}
+	pr.obs = &policy.Observation{State: "closed"}
+	pr.decision = policy.Decision{Action: policy.ActionIdle, Reason: policy.ReasonClosed}
+	pr.checks = nil
+	pr.dirty = true
 }
 
 func (e *Engine) closePull(key state.PRKey) error {
@@ -335,9 +341,7 @@ func (e *Engine) closePull(key state.PRKey) error {
 	if pr == nil {
 		return nil
 	}
-	pr.obs = &policy.Observation{State: "closed"}
-	pr.checks = nil
-	pr.dirty = true
+	markPullClosedState(pr)
 	if pr.running != nil && (pr.running.cause == "" || pr.running.cause == causeSuperseded) {
 		pr.running.cause = causeStopped
 		pr.running.cancel()

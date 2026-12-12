@@ -258,6 +258,9 @@ func (item PRItem) hasPublishWorkAt(head string) bool {
 }
 
 func (item PRItem) canRerunDraft() bool {
+	if prIsClosed(item.View) {
+		return false
+	}
 	if item.HeadSHA == "" {
 		return len(item.PendingDrafts) == 0 && len(item.publishingDrafts) == 0
 	}
