@@ -164,8 +164,12 @@ func attemptPRParts(a engine.AttemptView) (string, int) {
 	return key.FullName(), key.Number
 }
 
+func prIsClosed(view engine.PRView) bool {
+	return view.State == "closed" || view.Reason == policy.ReasonClosed
+}
+
 func relevantError(view engine.PRView, resolved map[string]bool) bool {
-	if view.Last == nil || view.Running != nil || view.Action == policy.ActionRun || view.Reason == policy.ReasonRetryBackoff {
+	if prIsClosed(view) || view.Last == nil || view.Running != nil || view.Action == policy.ActionRun || view.Reason == policy.ReasonRetryBackoff {
 		return false
 	}
 	last := view.Last
@@ -1221,7 +1225,7 @@ func badgeFor(item PRItem, resolved map[string]bool) Badge {
 	if prQueuedOrRetrying(item.View) {
 		return BadgeQueued
 	}
-	if !item.Eligible {
+	if !item.Eligible && !prIsClosed(item.View) {
 		return BadgeManual
 	}
 	return BadgeNone

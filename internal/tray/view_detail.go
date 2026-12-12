@@ -246,10 +246,11 @@ func (m *Model) heroPRCard(c *ui.Context, item PRItem) {
 					ContentTransition(ui.ContentTransition{Morph: true})
 			}
 
-			showRerunRow := !item.hasCurrentHeadDraftWork()
+			closed := prIsClosed(item.View)
+			showRerunRow := !closed && !item.hasCurrentHeadDraftWork()
 			if item.Badge == BadgeError && item.View.Last != nil {
 				m.explanationBlock(c, explainAttemptError(*item.View.Last), item.View, item.Repo, item.Number, true, showRerunRow)
-			} else if showRerunRow {
+			} else if closed || showRerunRow {
 				if ex, ok := explainPR(item.View); ok {
 					m.explanationBlock(c, ex, item.View, item.Repo, item.Number, false, showRerunRow)
 				}

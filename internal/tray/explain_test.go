@@ -78,7 +78,7 @@ func TestExplanationTablesCoverPolicyStatesInAllLanguages(t *testing.T) {
 		{policy.ErrClassGitHubTransient, "GitHub 暂时不可用或限流，通常重试即可。"},
 		{policy.ErrClassProviderRejected, "模型服务拒绝了请求，常见原因是 API Key、模型名或额度有误。"},
 		{policy.ErrClassTimeout, "审查超过了时间上限，没有产出意见。可以重试，或调长时限、换更轻的强度。"},
-		{policy.ErrClassRefused, "模型拒绝审查这段内容，可以换个模型再试。"},
+		{policy.ErrClassRefused, "当前无法执行该审查请求（例如 PR 已关闭、无仓库权限或参数无效）。"},
 		{policy.ErrClassCanceled, "审查已取消。"},
 		{policy.ErrClassInternal, "Margo 内部出错。可以重试，反复出现请查看日志。"},
 	}

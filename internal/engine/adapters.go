@@ -66,6 +66,8 @@ func (x RunnerExecutor) Run(ctx context.Context, cfg store.Config, a Attempt, pr
 		Model:       result.Model,
 		ModelSource: result.ModelSource,
 		LogDir:      result.Review.LogDir,
+		PRClosed:    result.PRClosed,
+		Pull:        result.Pull,
 		Err:         err,
 	}
 	if err == nil && (result.Draft.ID != "" || result.Draft.HeadSHA != "") {
