@@ -3,6 +3,7 @@ package tray
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -902,7 +903,7 @@ func (m *Model) inboxActiveStrip(c *ui.Context, running, queued int) {
 	}
 }
 
-func (m *Model) attentionGroupHeader(c *ui.Context, kind AttentionKind) {
+func (m *Model) attentionGroupHeader(c *ui.Context, kind AttentionKind, canRetryAll bool) {
 	pal := dohnaPal(c)
 	ui.Row(c).
 		Key("attention-kind:"+string(kind)).
@@ -917,7 +918,7 @@ func (m *Model) attentionGroupHeader(c *ui.Context, kind AttentionKind) {
 				Bold().
 				LetterSpacing(0.4).
 				TextColor(pal.Muted)
-			if kind == AttentionFailed && m.hasRelevantErrorPR() {
+			if kind == AttentionFailed && canRetryAll {
 				ui.Spacer(c)
 				if dohnaButtonSmall(c, m.Text("retryAll"), variantDanger).Clicked() {
 					m.Run(m.RetryAll)
@@ -947,13 +948,80 @@ func (m *Model) attentionLine(attention Attention) string {
 	return ""
 }
 
+func (m *Model) attentionActionLabel(kind AttentionKind, item PRItem) string {
+	switch kind {
+	case AttentionPublish:
+		return m.Text("attnDoPublish")
+	case AttentionDraft:
+		return m.Text("attnDoDraft")
+	case AttentionFailed:
+		if item.View.Last != nil && explainAttemptError(*item.View.Last).primary == suggestModel {
+			return m.Text("suggestModel")
+		}
+		return m.Text("attnDoFailure")
+	case AttentionAccess:
+		return m.Text("attnDoAccess")
+	}
+	return ""
+}
+
+func (m *Model) openAttentionCard(attention Attention) {
+	if attention.Kind == AttentionAccess {
+		m.SetActivePage(PageRepos)
+	} else {
+		m.Select(attention.Repo, attention.Number)
+	}
+	if m.Redraw != nil {
+		m.Redraw()
+	}
+}
+
+func (m *Model) runAttentionAction(attention Attention) {
+	m.openAttentionCard(attention)
+	switch attention.Kind {
+	case AttentionPublish:
+		// More than one uncertain publication: show the individual choices in
+		// the PR details instead of silently choosing one to reconcile.
+		if len(attention.Item.PendingDrafts) == 1 {
+			pending := attention.Item.PendingDrafts[0]
+			if pending.PublishIntentID != "" && !m.isPostingDraft(pending.ID) {
+				m.Run(m.publishPreviewAction(pending.ID, pending.PublishIntentID))
+			}
+		}
+	case AttentionFailed:
+		if attention.Item.View.Last != nil && explainAttemptError(*attention.Item.View.Last).primary == suggestModel {
+			m.JumpToModelSettings()
+		}
+	}
+}
+
+func (m *Model) attentionActionRow(c *ui.Context, attention Attention, kind AttentionKind, primary bool) {
+	pal := dohnaPal(c)
+	attention.Kind = kind
+	ui.Row(c).Key("next:" + string(kind)).FillWidth().Wrap().Gap(5).AlignItems(ui.Center).Children(func() {
+		style := variantSecondary
+		if primary {
+			style = variantPrimary
+		}
+		if dohnaButtonSmall(c, m.attentionActionLabel(kind, attention.Item), style).Clicked() {
+			m.runAttentionAction(attention)
+		}
+		if line := m.attentionLine(attention); line != "" {
+			color := pal.Muted
+			if kind == AttentionFailed {
+				color = dohnaCoral
+			}
+			ui.Text(c, line).Grow(1).MinWidth(0).FontSize(11).TextColor(color).MaxLines(2).Ellipsis("...")
+		}
+	})
+}
+
 func (m *Model) attentionCard(c *ui.Context, attention Attention, selected bool) {
 	pal := dohnaPal(c)
-	key := fmt.Sprintf("attention:%s:%s#%d", attention.Kind, attention.Repo, attention.Number)
+	key := fmt.Sprintf("attention:%s#%d", attention.Repo, attention.Number)
 	if attention.Kind == AttentionAccess {
 		key = "attention:access:" + attention.Repo
 	}
-	var clicked bool
 	ui.Column(c).
 		Key(key).
 		FillWidth().
@@ -968,65 +1036,31 @@ func (m *Model) attentionCard(c *ui.Context, attention Attention, selected bool)
 			drawSelectableChamferSurface(p, r, 9, pal.Surface, border, attentionAccent(attention.Kind), selected)
 		}).
 		Children(func() {
-			btn := ui.ButtonBase(c).FillWidth().Cursor(ui.CursorPointer)
-			btn.Children(func() {
-				ui.Column(c).FillWidth().Gap(5).Children(func() {
-					ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-						if attention.Kind == AttentionAccess {
-							ui.Text(c, repoAccessHeading(attention.Access)).
-								FontSize(12.5).
-								Bold().
-								TextColor(pal.Text).
-								Grow(1).
-								Shrink(1).
-								MinWidth(0).
-								MaxLines(1).
-								Ellipsis("...")
-						} else {
-							ui.Text(c, fmt.Sprintf("%s#%d", attention.Repo, attention.Number)).
-								FontSize(11.5).
-								Bold().
-								TextColor(dohnaCyan).
-								Shrink(0).
-								MaxLines(1)
-							if attention.Item.Title != "" {
-								ui.Text(c, attention.Item.Title).
-									FontSize(12.5).
-									Bold().
-									TextColor(pal.Text).
-									Grow(1).
-									Shrink(1).
-									MinWidth(0).
-									MaxLines(1).
-									Ellipsis("...")
-							}
-						}
-					})
-					if line := m.attentionLine(attention); line != "" {
-						color := pal.Muted
-						if attention.Kind == AttentionFailed {
-							color = dohnaCoral
-						}
-						ui.Text(c, line).
-							FontSize(11).
-							TextColor(color).
-							MaxLines(2).
-							Ellipsis("...")
+			title := ui.ButtonBase(c).FillWidth().Cursor(ui.CursorPointer)
+			title.Children(func() {
+				ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+					if attention.Kind == AttentionAccess {
+						ui.Text(c, repoAccessHeading(attention.Access)).
+							FontSize(12.5).Bold().TextColor(pal.Text).
+							Grow(1).Shrink(1).MinWidth(0).MaxLines(1).Ellipsis("...")
+						return
+					}
+					ui.Text(c, fmt.Sprintf("%s#%d", attention.Repo, attention.Number)).
+						FontSize(11.5).Bold().TextColor(dohnaCyan).Shrink(0).MaxLines(1)
+					if attention.Item.Title != "" {
+						ui.Text(c, attention.Item.Title).FontSize(12.5).Bold().TextColor(pal.Text).
+							Grow(1).Shrink(1).MinWidth(0).MaxLines(1).Ellipsis("...")
 					}
 				})
 			})
-			clicked = btn.Clicked()
+			if title.Clicked() {
+				m.openAttentionCard(attention)
+			}
+			m.attentionActionRow(c, attention, attention.Kind, true)
+			for _, kind := range attention.Secondary {
+				m.attentionActionRow(c, attention, kind, false)
+			}
 		})
-	if clicked {
-		if attention.Kind == AttentionAccess {
-			m.SetActivePage(PageRepos)
-		} else {
-			m.Select(attention.Repo, attention.Number)
-		}
-		if m.Redraw != nil {
-			m.Redraw()
-		}
-	}
 }
 
 func (m *Model) setupRowsForPulls(cfgSnap api.ConfigSnapshot, prs []engine.PRView) []repoRow {
@@ -1063,17 +1097,32 @@ func (m *Model) sidebarInbox(c *ui.Context, attention []Attention, attempts []en
 		return
 	}
 	selRepo, selNum := m.Selection()
+	canRetryAll := slices.ContainsFunc(prs, canRetryPR)
 	ui.Scroll(c).Grow(1).Children(func() {
 		ui.Column(c).Gap(8).Padding(0, 4, 8, 0).Children(func() {
 			lastKind := AttentionKind("")
+			failedGroup := false
+			retryHeader := func() {
+				// If every retryable error is on a card in an earlier group,
+				// offer the action under a failure header, not under repo access.
+				if !failedGroup && canRetryAll {
+					m.attentionGroupHeader(c, AttentionFailed, true)
+					failedGroup = true
+				}
+			}
 			for _, attention := range attention {
 				if attention.Kind != lastKind {
-					m.attentionGroupHeader(c, attention.Kind)
+					if attention.Kind == AttentionAccess {
+						retryHeader()
+					}
+					m.attentionGroupHeader(c, attention.Kind, canRetryAll)
 					lastKind = attention.Kind
+					failedGroup = failedGroup || lastKind == AttentionFailed
 				}
 				selected := attention.Kind != AttentionAccess && attention.Repo == selRepo && attention.Number == selNum
 				m.attentionCard(c, attention, selected)
 			}
+			retryHeader()
 		})
 	})
 }
@@ -1116,7 +1165,7 @@ func (m *Model) sidebarJobsQueue(c *ui.Context, attempts []engine.AttemptView, p
 				repo, number := attemptPRParts(attempt)
 				prKey := prKeyForParts(repo, number)
 				canInspect := reviewable[prKey]
-				canRetry := canRetryAttempt(attempt, prByKey[prKey], resolved)
+				canRetry := canRetryAttempt(attempt, prByKey[prKey])
 				m.queueAttemptCard(c, attempt, canInspect, canRetry)
 			}
 			if shown == 0 {

@@ -69,8 +69,10 @@ func TestClosedPRSuppressesErrorBadgeRetryAllAndRerunButton(t *testing.T) {
 	if got := m.TrayState(); got != StatePending {
 		t.Fatalf("TrayState() = %v, want StatePending (only reconcile draft #101 actionable, zero error PRs)", got)
 	}
-	if m.hasRelevantErrorPR() {
-		t.Fatal("hasRelevantErrorPR() = true for closed PRs, want false")
+	for _, view := range f.prs {
+		if canRetryPR(view) {
+			t.Fatalf("canRetryPR(%s) = true for closed PR, want false", view.Key.String())
+		}
 	}
 
 	groups := m.Groups()
