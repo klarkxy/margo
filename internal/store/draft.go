@@ -116,6 +116,11 @@ type DraftSummary struct {
 	FullReason       string         `json:"full_reason,omitempty"`
 }
 
+// NeedsDraftAttention includes unpublished drafts and any unresolved publish receipt.
+func NeedsDraftAttention(status string, hasPublishIntent bool) bool {
+	return status == DraftOpen || hasPublishIntent
+}
+
 func SummarizeDraft(draft Draft, posting bool) DraftSummary {
 	sum := DraftSummary{
 		ID:            draft.ID,

@@ -911,6 +911,17 @@ func (b *Book) SetPRFindingStatus(repo string, number int, findingID, status, he
 }
 
 func (b *Book) ListDraftSummaries(limit int, beforeCreatedAt int64, beforeID string) ([]store.DraftSummary, error) {
+	summaries, _, _ := b.listDraftSummaries(limit, beforeCreatedAt, beforeID, false)
+	return summaries, nil
+}
+
+// ListPendingDraftSummaries counts matching items before the cursor and page
+// limit are applied. The total is a point-in-time count of all pending drafts.
+func (b *Book) ListPendingDraftSummaries(limit int, beforeCreatedAt int64, beforeID string) ([]store.DraftSummary, int, string) {
+	return b.listDraftSummaries(limit, beforeCreatedAt, beforeID, true)
+}
+
+func (b *Book) listDraftSummaries(limit int, beforeCreatedAt int64, beforeID string, pendingOnly bool) ([]store.DraftSummary, int, string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	type item struct {
@@ -918,11 +929,19 @@ func (b *Book) ListDraftSummaries(limit int, beforeCreatedAt int64, beforeID str
 		posting bool
 	}
 	var items []item
+	totalPending := 0
 	nowMs := b.now().UnixMilli()
 	for _, doc := range b.docs {
 		for _, d := range doc.Drafts {
+			if pendingOnly {
+				if !store.NeedsDraftAttention(d.Status, d.PublishIntent != nil) {
+					continue
+				}
+				totalPending++
+			}
 			ms := d.CreatedAt.UnixMilli()
-			if beforeCreatedAt > 0 && !(ms < beforeCreatedAt || (ms == beforeCreatedAt && d.ID > beforeID)) {
+			if (beforeCreatedAt > 0 || pendingOnly && beforeID != "") &&
+				!(ms < beforeCreatedAt || (ms == beforeCreatedAt && d.ID > beforeID)) {
 				continue
 			}
 			items = append(items, item{draft: d, posting: b.claimActive(d.ID, nowMs)})
@@ -948,7 +967,12 @@ func (b *Book) ListDraftSummaries(limit int, beforeCreatedAt int64, beforeID str
 		}
 		out = append(out, sum)
 	}
-	return out, nil
+	var next string
+	if pendingOnly && limit > 0 && len(items) > limit {
+		last := out[len(out)-1]
+		next = fmt.Sprintf("%d:%s", last.CreatedAt.UnixMilli(), last.ID)
+	}
+	return out, totalPending, next
 }
 
 func (b *Book) DraftsVersion() string {
