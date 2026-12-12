@@ -285,7 +285,10 @@ func (m *Model) queueAttemptCard(c *ui.Context, attempt engine.AttemptView, canI
 				}
 				if repo != "" && canRetry {
 					if dohnaButtonSmall(c, m.Text("retry"), variantPrimary).Clicked() {
-						m.runSuggestion(suggestRetry, repo, number)
+						m.runRetry(repo, number, attempt.ID)
+					}
+					if dohnaButtonSmall(c, m.Text("rerunCurrentConfig"), variantSecondary).Clicked() {
+						m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, repo, number, "") })
 					}
 				}
 			})

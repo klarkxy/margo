@@ -380,7 +380,7 @@ func (m *Model) attemptRow(c *ui.Context, attempt engine.AttemptView, canCancel,
 						}
 					} else if canRetry {
 						if dohnaButtonSmall(c, m.Text("retry"), variantPrimary).Clicked() {
-							m.runSuggestion(suggestRetry, repo, number)
+							m.runRetry(repo, number, attempt.ID)
 						}
 					}
 				}
@@ -613,9 +613,12 @@ func (m *Model) rechecksAndButtons(c *ui.Context, item PRItem) {
 		}
 		ui.Text(c, m.Text("cfgIntensity")).FontSize(11).Bold().TextColor(pal.Muted).NoWrap()
 		dohnaSegmented(c, &m.rerunIntensityIdx, m.intensityChoiceLabels(), "draft-rerun-intensity")
+	})
+	// Keep destructive actions outside the publish and rerun action row.
+	ui.Row(c).FillWidth().Padding(8, 0, 0, 0).Children(func() {
 		ui.Spacer(c)
-		if dohnaButton(c, m.Text("discardDraft"), variantDanger).Disabled(m.isPostingDraft(draft.ID)).Clicked() {
-			m.Run(func(ctx context.Context) error { return m.DiscardDraft(ctx, draft.ID) })
+		if dohnaButtonSmall(c, m.Text("discardDraft"), variantSecondary).Disabled(m.isPostingDraft(draft.ID)).Clicked() {
+			m.requestDiscard(draft)
 		}
 	})
 }
@@ -715,6 +718,11 @@ func (m *Model) publishDialog(c *ui.Context) {
 					dohnaCodePill(c, fmt.Sprintf(m.Text("publishHead"), head))
 					ui.Text(c, fmt.Sprintf(m.Text("keptCount"), confirm.kept, confirm.total)).FontSize(12.5).Bold().TextColor(pal.Text)
 				})
+				if confirm.login == "" {
+					ui.Text(c, m.Text("publishIdentityUnavailable")).FontSize(12.5).TextColor(dohnaCoral)
+				} else {
+					ui.Text(c, fmt.Sprintf(m.Text("publishVerifiedAccount"), "@"+confirm.login)).FontSize(12.5).Bold().TextColor(pal.Text)
+				}
 				ui.Scroll(c).
 					Grow(1).
 					Background(pal.Canvas).

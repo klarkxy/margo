@@ -80,8 +80,9 @@ func runConfigValidate(args []string) int {
 	cfg, err := store.LoadConfig()
 	if err != nil {
 		problems = append(problems, problem{Path: "", Message: err.Error()})
+	} else if err := store.ValidateModelTransition(store.Config{}, cfg); err != nil {
+		problems = append(problems, problem{Path: "", Message: err.Error()})
 	}
-	_ = cfg
 	for _, key := range unknown {
 		message := "unknown key"
 		if key.Suggestion != "" {

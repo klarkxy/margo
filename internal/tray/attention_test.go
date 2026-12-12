@@ -342,11 +342,13 @@ func TestWorkbenchRetryAllOnlyRerunsRetryableReviewFailures(t *testing.T) {
 				prs:    []engine.PRView{failedPublish(uncertain), failedPublish(unsent), refused},
 				drafts: []store.Draft{uncertain, unsent, forReview},
 			}
+			params := state.ReviewParams{Model: "provider/original", Effort: "high", Intensity: "heavy", Fresh: true}
 			if retryable {
 				d := draft("draft-with-retryable-error")
 				d.Number, d.HeadSHA = 10, "head"
 				transient := errorPRView("o/r", 10, "transient")
 				transient.Last.ErrorClass = policy.ErrClassProviderTransient
+				transient.Last.Params = &params
 				f.prs = append(f.prs, transient)
 				f.drafts = append(f.drafts, d)
 			}
@@ -365,6 +367,12 @@ func TestWorkbenchRetryAllOnlyRerunsRetryableReviewFailures(t *testing.T) {
 				if canRetryAttempt(*pr.Last, pr) {
 					t.Fatalf("single-attempt retry offered for %s", pr.Key.String())
 				}
+				if err := m.Retry(ctx, pr.Key.FullName(), pr.Key.Number, pr.Last.ID); err == nil {
+					t.Fatalf("single-attempt retry accepted for %s", pr.Key.String())
+				}
+			}
+			if len(f.reviewRequests) != 0 {
+				t.Fatalf("single-attempt retry reran non-retryable failures: %+v", f.reviewRequests)
 			}
 			retry, hasRetry := tt.Find(m.Text("retryAll"))
 			if hasRetry != retryable {
@@ -394,8 +402,14 @@ func TestWorkbenchRetryAllOnlyRerunsRetryableReviewFailures(t *testing.T) {
 			f.mu.Lock()
 			requests := slices.Clone(f.reviewRequests)
 			f.mu.Unlock()
-			if len(requests) != 1 || requests[0].pr != "o/r#10" {
-				t.Fatalf("Retry All did not queue only the retryable PR: %+v", requests)
+			wantParams := params
+			wantParams.Fresh = false
+			want := reviewRequest{pr: "o/r#10", params: wantParams, via: "tray"}
+			if len(requests) != 1 || requests[0] != want {
+				t.Fatalf("Retry All did not queue only the retryable PR with its saved parameters: got %+v, want %+v", requests, want)
+			}
+			if !params.Fresh {
+				t.Fatal("Retry All mutated the prior attempt")
 			}
 		})
 	}

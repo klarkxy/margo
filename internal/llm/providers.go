@@ -18,38 +18,7 @@ import (
 )
 
 func ValidateModelSelection(cfg store.Config, model string) error {
-	if store.IsPoolSyntax(model) {
-		members, _, _, err := store.ExpandModelCandidates(cfg, model)
-		if err != nil {
-			return err
-		}
-		for _, member := range members {
-			if err := validateConcreteModelSelection(cfg, member); err != nil {
-				return fmt.Errorf("pool %s member %q: %w", model, member, err)
-			}
-		}
-		return nil
-	}
-	return validateConcreteModelSelection(cfg, model)
-}
-
-func validateConcreteModelSelection(cfg store.Config, model string) error {
-	name, _, err := splitModelSelection(model)
-	if err != nil || name == "" {
-		return err
-	}
-	if len(cfg.Providers) == 0 && name == store.LocalMagpieProviderName && localMagpieAllowed(cfg) {
-		return nil
-	}
-	for _, provider := range cfg.Providers {
-		if provider.Name == name {
-			return nil
-		}
-	}
-	if len(cfg.Providers) == 1 && cfg.Providers[0].Name == "" {
-		return nil
-	}
-	return unknownModelProvider(name)
+	return store.ValidateModelSelection(cfg, model)
 }
 
 func ProvidersForConfig(ctx context.Context, cfg store.Config) ([]Provider, error) {
@@ -83,7 +52,7 @@ func ProvidersForConfig(ctx context.Context, cfg store.Config) ([]Provider, erro
 }
 
 func localMagpieAllowed(cfg store.Config) bool {
-	return cfg.AllowLocalMagpie || allowLocalMagpieEnv()
+	return store.AllowsLocalMagpie(cfg)
 }
 
 func ApplyLocalMagpieAuth(ctx context.Context, cfg store.Config, provider Provider) (Provider, bool) {

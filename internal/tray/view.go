@@ -178,6 +178,7 @@ func (m *Model) View(c *ui.Context) {
 			}
 			m.flushUnmountedCfgFields()
 			m.publishDialog(c)
+			m.discardDialog(c)
 			m.configConfirmDialog(c)
 		})
 	})
@@ -774,6 +775,8 @@ func (m *Model) sidebarEnqueueBox(c *ui.Context, cfg store.Config) {
 
 			if m.enqueueAdvOpen {
 				ui.Column(c).FillWidth().Gap(6).Padding(4, 0, 0, 0).Children(func() {
+					before := m.manualEnqueueForm()
+					var enqueueErr error
 					dohnaSegmented(c, &m.enqueueModeIdx, []string{
 						m.Text("modeSmart"),
 						m.Text("modeDeep"),
@@ -811,29 +814,35 @@ func (m *Model) sidebarEnqueueBox(c *ui.Context, cfg store.Config) {
 							Background(pal.InputBg).
 							Border(1, pal.BorderStrong).
 							Children(func() {
-								ui.TextInputBase(c, &m.enqueuePR).
+								field := ui.TextInputBase(c, &m.enqueuePR).
 									Grow(1).
 									Placeholder("URL / #123").
 									FontSize(12.5).
 									TextColor(pal.Text)
+								// Consume the edit before applying a completed submit.
+								_ = field.Changed()
 							})
-						if dohnaButtonSmall(c, m.Text("qEnqueueBtn"), variantPrimary).Clicked() {
-							raw := strings.TrimSpace(m.enqueuePR)
-							if raw != "" {
-								ref := normalizePRRef(raw, m.selectedEnqRepo)
-								if _, _, _, err := gh.ParseRef(ref); err != nil {
-									_ = m.record(err)
-								} else {
-									eff, full := m.enqueueModeParams()
-									intensity := intensityChoice(m.enqueueIntensityIdx)
-									m.enqueuePR = ""
-									m.Run(func(ctx context.Context) error {
-										return m.EnqueueCustom(ctx, ref, "", eff, intensity, full)
-									})
-								}
+						if m.manualEnqueueForm() != before {
+							m.manualEnqueueEdited()
+						}
+						inFlight, err := m.applyManualEnqueueResult()
+						enqueueErr = err
+						label := m.Text("qEnqueueBtn")
+						if inFlight {
+							label = m.Text("qEnqueueSubmitting")
+						}
+						if dohnaButtonSmall(c, label, variantPrimary).
+							Disabled(inFlight || strings.TrimSpace(m.enqueuePR) == "").Clicked() {
+							if action := m.prepareManualEnqueue(); action != nil {
+								m.Run(action)
 							}
+							enqueueErr = m.enqueueFormError
 						}
 					})
+					if enqueueErr != nil {
+						ui.Text(c, fmt.Sprintf(m.Text("qEnqueueFailed"), firstLine(enqueueErr.Error()))).
+							FontSize(11.5).TextColor(dohnaCoral).MaxLines(2).Ellipsis("...")
+					}
 				})
 			}
 		})
