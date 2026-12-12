@@ -161,7 +161,7 @@ func (m *Model) runSuggestion(s suggestion, repo string, number int) {
 		intensity := intensityChoice(m.rerunIntensityIdx)
 		m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, repo, number, intensity) })
 	case suggestRepos:
-		m.SetActivePage(PageRepos)
+		m.openRepoList("")
 		if m.Redraw != nil {
 			m.Redraw()
 		}

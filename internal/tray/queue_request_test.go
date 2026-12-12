@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/egoist/mygo/ui"
@@ -74,8 +75,12 @@ func TestManualEnqueueFormShowsFailureAndRetainsDraftUntilSuccess(t *testing.T) 
 	m.enqueueModeIdx = 1
 	cfg := store.DefaultConfig()
 	cfg.Repos = append(cfg.Repos, store.RepoConfig{Name: "o/r"})
-	view := ui.NewTester(func(c *ui.Context) { m.sidebarEnqueueBox(c, cfg) }, 700, 300)
-	clickTestFieldPlaceholder(t, view, "URL / #123")
+	client.cfg, client.hasCfg = cfg, true
+	if _, err := m.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	view := ui.NewTester(m.manualReview, 700, 600)
+	clickTestFieldPlaceholder(t, view, m.Text("qPRPlaceholder"))
 	view.Type("#7")
 	if err := view.Click(m.Text("qEnqueueBtn")); err != nil {
 		t.Fatal(err)
@@ -116,10 +121,11 @@ type gatedEnqueueClient struct {
 	*fakeClient
 	started chan struct{}
 	release chan struct{}
+	once    sync.Once
 }
 
 func (f *gatedEnqueueClient) RequestReview(ctx context.Context, pr string, params state.ReviewParams, via string) (state.PRKey, string, error) {
-	close(f.started)
+	f.once.Do(func() { close(f.started) })
 	select {
 	case <-f.release:
 		return f.fakeClient.RequestReview(ctx, pr, params, via)
@@ -133,6 +139,7 @@ func TestManualEnqueueLateSuccessCannotClearNewerEdit(t *testing.T) {
 		fakeClient: &fakeClient{}, started: make(chan struct{}), release: make(chan struct{}),
 	}
 	m := NewModel(client)
+	m.setManualReviewOpen(true)
 	m.enqueuePR = "#7"
 	m.selectedEnqRepo = "o/r"
 	action := m.prepareManualEnqueue()
@@ -156,6 +163,9 @@ func TestManualEnqueueLateSuccessCannotClearNewerEdit(t *testing.T) {
 	close(client.release)
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+	if action := m.prepareManualEnqueue(); action != nil {
+		t.Fatal("a completed request was overwritten before the result was consumed")
 	}
 	if inFlight, err := m.applyManualEnqueueResult(); inFlight || err != nil || m.enqueuePR != "#7" {
 		t.Fatalf("late enqueue cleared newer draft: %+v, busy=%v, err=%v", m.manualEnqueueForm(), inFlight, err)

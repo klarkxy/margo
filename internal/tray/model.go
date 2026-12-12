@@ -434,37 +434,51 @@ type Model struct {
 	drops          map[string]map[string]bool
 	expanded       map[string]bool
 
-	activePage   int
-	cfgSubPage   int
-	themeMode    int
-	sidebarWidth float32
-	searchQuery  string
-	filterTab    int
-	wbMode       int
-	queueFilter  int
+	repoTab           int
+	modelTab          int
+	telemetryTab      int
+	lastSettingsSub   int
+	lastReviewMode    int
+	historyDraft      string
+	activePage        int
+	cfgSubPage        int
+	themeMode         int
+	sidebarWidth      float32
+	searchQuery       string
+	repoQuery         string
+	repoShortcutQuery bool
+	filterTab         int
+	wbMode            int
+	queueFilter       int
+	compactDetail     bool
+	dismissedReceipt  string
+	enqueueSuccess    string
 
-	enqueuePR           string
-	enqueueModel        string
-	enqueueEffort       string
-	enqueueFull         bool
-	enqueueAdvOpen      bool
-	enqueueModeIdx      int
-	enqueueIntensityIdx int
-	enqueueFormRevision uint64 // Owned by the view; async results are handed back under mu.
-	enqueueFormError    error
-	enqueueInFlight     bool
-	enqueueResult       *manualEnqueueResult
-	rerunIntensityIdx   int
-	selectedEnqRepo     string
-	manualRepoOpen      bool
-	customProvOpen      bool
-	providerAddAdvanced bool
-	customLabelOpen     bool
-	advRepoRulesOpen    bool
-	doctorOpen          bool
-	poolAddOpen         bool
-	routeAddOpen        bool
-	routeEditing        map[string]bool
+	enqueuePR              string
+	enqueueModel           string
+	enqueueEffort          string
+	enqueueFull            bool
+	enqueueAdvOpen         bool
+	enqueueModeIdx         int
+	enqueueIntensityIdx    int
+	enqueueFormSession     uint64 // Binds form results to one visible form session.
+	enqueueFormRevision    uint64 // Owned by the view; async results are handed back under mu.
+	enqueueFormError       error
+	enqueueEarlierAccepted state.PRKey
+	enqueueRepeatAllowed   bool // One explicit retry of the retained draft; owned by the view.
+	enqueueInFlight        bool
+	enqueueResult          *manualEnqueueResult
+	rerunIntensityIdx      int
+	selectedEnqRepo        string
+	manualRepoOpen         bool
+	customProvOpen         bool
+	providerAddAdvanced    bool
+	customLabelOpen        bool
+	advRepoRulesOpen       bool
+	doctorOpen             bool
+	poolAddOpen            bool
+	routeAddOpen           bool
+	routeEditing           map[string]bool
 
 	cfgFormInit       bool
 	cfgDirty          bool

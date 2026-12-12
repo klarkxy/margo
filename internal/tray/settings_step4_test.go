@@ -220,6 +220,10 @@ func TestDiscardChangesWhileEditingTextFieldDoesNotAutoSave(t *testing.T) {
 		t.Fatal(err)
 	}
 	view := ui.NewTester(m.View, 1180, 760)
+	if err := view.Click(m.Text("cfgWho")); err != nil {
+		t.Fatal(err)
+	}
+	view.Frame()
 	clickTestFieldPlaceholder(t, view, "org-or-user")
 	view.Type(", bob")
 	view.Frame()
@@ -253,6 +257,10 @@ func TestNavigatingAwayFromFocusedCfgFieldKeepsDraft(t *testing.T) {
 		}
 	}
 	view := ui.NewTester(m.View, 1180, 760)
+	if err := view.Click(m.Text("cfgWho")); err != nil {
+		t.Fatal(err)
+	}
+	view.Frame()
 	clickTestFieldPlaceholder(t, view, "org-or-user")
 	view.Type(", bob")
 	view.Frame()
@@ -455,27 +463,30 @@ func TestRevertingASettingsChoiceClearsDirty(t *testing.T) {
 }
 
 func TestUnchangedFocusedFieldDoesNotClearOtherDraftEdits(t *testing.T) {
-	m, f := settingsStep4Fixture(t, false)
+	cfg := store.DefaultConfig()
+	cfg.Repos = []store.RepoConfig{{Name: "acme/existing", Path: "/repos/existing", WatchMode: store.RepoWatchInclude}}
+	m, f := phaseBFixture(t, cfg)
 	m.SetActivePage(PageRepos)
+	m.editingRepoPaths["acme/existing"] = true
 	view := ui.NewTester(m.View, 1180, 1300)
 	if err := view.Click("+"); err != nil {
 		t.Fatal(err)
 	}
 	m.cfgForm.NewRepoName, m.cfgForm.NewRepoPath = "acme/added", "/repos/added"
 	view.Frame()
-	clickTestFieldPlaceholder(t, view, "org-or-user")
+	clickTestFieldPlaceholder(t, view, m.Text("cfgRepoPath"))
 	if err := view.Click("+ " + m.Text("cfgAddRepo")); err != nil {
 		t.Fatal(err)
 	}
 	view.Frame()
-	if !m.cfgDirty || !view.HasText(m.Text("cfgApplyChanges")) || len(m.cfgForm.Repos) != 1 || f.saveCalls != 0 {
+	if !m.cfgDirty || !view.HasText(m.Text("cfgApplyChanges")) || len(m.cfgForm.Repos) != 2 || f.saveCalls != 0 {
 		t.Fatalf("blur lost staged repository: dirty=%t repos=%#v", m.cfgDirty, m.cfgForm.Repos)
 	}
 	if _, err := m.Refresh(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	view.Frame()
-	if len(m.cfgForm.Repos) != 1 || m.cfgForm.Repos[0].Name != "acme/added" {
+	if len(m.cfgForm.Repos) != 2 || m.cfgForm.Repos[1].Name != "acme/added" {
 		t.Fatal("background refresh replaced the repository draft")
 	}
 }
@@ -537,6 +548,12 @@ func TestDetachedRepoFormDoesNotHideConfigApplyFailure(t *testing.T) {
 			}
 			m.SetActivePage(PageRepos)
 			view.Frame()
+			if err := view.Click(m.Text("cfgWho")); err != nil {
+				t.Fatal(err)
+			}
+			if m.repoTab != reposScope || m.cfgForm.NewRepoName != "acme" || !view.HasText(message) {
+				t.Fatal("switching to Scope lost the detached repo input or Apply failure")
+			}
 			clickTestFieldPlaceholder(t, view, "org-or-user")
 			view.Type("acme")
 			view.Frame()

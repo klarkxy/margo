@@ -178,8 +178,8 @@ func TestNotificationDraftShowsUnpublishedFindingDetails(t *testing.T) {
 			count++
 		}
 	}
-	if count != 2 {
-		t.Errorf("showing %d skipped markers; want 2 (dropped bug and investigation)", count)
+	if count != 1 || !tt.HasText(m.Text("localOnly")) {
+		t.Errorf("want one dropped bug and a separate local investigation, got %q", tt.Texts())
 	}
 	if _, ok := tt.AccessByRole(ui.RoleButton, skipped); ok {
 		t.Error("focused draft exposes a clickable skipped marker")

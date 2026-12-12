@@ -372,6 +372,9 @@ func (m *Model) WBMode() int {
 
 func (m *Model) SetWBMode(mode int) {
 	m.mu.Lock()
+	if mode >= wbModeJobs && m.wbMode != wbModeJobs {
+		m.lastReviewMode = m.wbMode
+	}
 	m.wbMode = max(0, min(wbModeJobs, mode))
 	if m.wbMode == wbModeJobs {
 		m.notification = m.notification.prOnly()
@@ -379,11 +382,15 @@ func (m *Model) SetWBMode(mode int) {
 	m.mu.Unlock()
 }
 
+// JumpToPR is a view action; OS notifications use OpenNotification instead.
 func (m *Model) JumpToPR(repo string, number int) {
 	m.Select(repo, number)
 	m.mu.Lock()
 	m.activePage = PageWorkbench
 	m.wbMode = wbModePRs
+	m.searchQuery, m.filterTab = "", 0
+	m.compactDetail = true
+	m.setManualReviewOpen(false)
 	m.mu.Unlock()
 	if m.Redraw != nil {
 		m.Redraw()
@@ -403,7 +410,11 @@ func (m *Model) JumpToLimits() {
 func (m *Model) JumpToModelSettings() {
 	m.mu.Lock()
 	m.activePage = PageConfig
+	if m.cfgSubPage != ConfigSubModel {
+		m.lastSettingsSub = m.cfgSubPage
+	}
 	m.cfgSubPage = ConfigSubModel
+	m.modelTab = modelsProviders
 	m.mu.Unlock()
 	if m.Redraw != nil {
 		m.Redraw()

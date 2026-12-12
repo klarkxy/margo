@@ -877,3 +877,11 @@ func choiceValuesEqual(a, b string) bool {
 	}
 	return a == b
 }
+
+// Cyan remains an accent on light surfaces. Dark teal keeps text readable.
+func (pal dohnaPalette) link() ui.Color {
+	if pal.Dark {
+		return dohnaCyan
+	}
+	return ui.Hex("#00627A")
+}

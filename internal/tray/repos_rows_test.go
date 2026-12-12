@@ -109,9 +109,20 @@ func TestReposPageShowsEffectiveDiscoveredStateAndMaterializesExclude(t *testing
 	if tester.HasText(m.Text("repoRemoveSettings")) {
 		t.Fatalf("unconfigured row exposes remove settings: %q", tester.Texts())
 	}
-	if !tester.HasText(fmt.Sprintf(m.Text("repoListCount"), 1, 1)) || !tester.HasText(m.Text("cfgOwners")) || !tester.HasText(m.Text("cfgOwnersHint")) {
-		t.Fatalf("effective count or owner field missing: %q", tester.Texts())
+	if !tester.HasText(fmt.Sprintf(m.Text("repoListCount"), 1, 1)) || tester.HasText(m.Text("cfgOwnersHint")) {
+		t.Fatalf("repository list should show count and keep owner fields in scope: %q", tester.Texts())
 	}
+	if err := tester.Click(m.Text("cfgWho")); err != nil {
+		t.Fatal(err)
+	}
+	tester.Frame()
+	if !tester.HasText(m.Text("cfgOwners")) || !tester.HasText(m.Text("cfgOwnersHint")) {
+		t.Fatalf("owner field missing: %q", tester.Texts())
+	}
+	if err := tester.Click(m.Text("repoListTab")); err != nil {
+		t.Fatal(err)
+	}
+	tester.Frame()
 	if exactTextCount(tester.Texts(), "+ "+m.Text("cfgAddRepo")) != 0 {
 		t.Fatalf("manual repository form should start collapsed: %q", tester.Texts())
 	}

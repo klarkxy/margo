@@ -120,6 +120,10 @@ func TestModelPoolsUICreateReorderDefaultSetupAndInUseGuard(t *testing.T) {
 	})
 
 	view := ui.NewTester(m.View, 1180, 2200)
+	if err := view.Click(m.Text("poolQuickPick")); err != nil {
+		t.Fatal(err)
+	}
+	view.Frame()
 	if err := view.Click("+ " + m.Text("poolAddToggle")); err != nil {
 		t.Fatalf("open pool creator: %v", err)
 	}
@@ -197,6 +201,7 @@ func TestDeclarativeRoutesAndEditablePeopleModelsOnReposPage(t *testing.T) {
 	f := &fakeClient{status: api.Status{Language: "en", APIVersion: api.APIVersion}, cfg: cfg, hasCfg: true}
 	m := NewModel(f)
 	m.SetActivePage(PageRepos)
+	m.repoTab = reposScope
 	m.SetWindowVisible(true)
 	if _, err := m.Refresh(t.Context()); err != nil {
 		t.Fatal(err)
@@ -225,6 +230,10 @@ func TestDeclarativeRoutesAndEditablePeopleModelsOnReposPage(t *testing.T) {
 	})
 
 	// 2. Add a declarative routing rule on PageRepos
+	view.Frame()
+	if err := view.Click(m.Text("routesTab")); err != nil {
+		t.Fatal(err)
+	}
 	view.Frame()
 	if err := view.Click("+ " + m.Text("routeAddToggle")); err != nil {
 		t.Fatalf("open route creator: %v", err)
@@ -264,6 +273,9 @@ func TestExistingRouteDoneWithoutEditsAndDraftSurvivesRefresh(t *testing.T) {
 	m, f := phaseBFixture(t, cfg)
 	m.SetActivePage(PageRepos)
 	view := ui.NewTester(m.View, 1180, 1800)
+	if err := view.Click(m.Text("routesTab")); err != nil {
+		t.Fatal(err)
+	}
 	if err := view.Click(m.Text("routeEditBtn")); err != nil {
 		t.Fatal(err)
 	}

@@ -1,0 +1,162 @@
+package tray
+
+import (
+	"context"
+	"image/png"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/engine"
+	"github.com/klarkxy/margo/internal/finding"
+	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/state"
+	"github.com/klarkxy/margo/internal/store"
+)
+
+func TestWorkbenchShots(t *testing.T) {
+	dir := os.Getenv("MARGO_WORKBENCH_SHOTS")
+	if dir == "" {
+		t.Skip()
+	}
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := store.DefaultConfig()
+	cfg.Repos = []store.RepoConfig{{Name: "klarkxy/margo", WatchMode: store.RepoWatchInclude}}
+	status := api.Status{Language: "zh", APIVersion: api.APIVersion, FormatVersion: state.FormatVersion, Version: "dev"}
+	status.Watch.Hour, status.Watch.HourLimit = 7, 20
+	status.Watch.Day, status.Watch.DayLimit = 32, 100
+	f := &fakeClient{status: status, cfg: cfg, hasCfg: true}
+	m := NewModel(f)
+	m.WindowControls = &WindowControls{Close: func() {}, Minimize: func() {}, ToggleMaximize: func() {}}
+	shot := func(name string, w, h int) {
+		t.Helper()
+		if _, err := m.Refresh(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		_ = ui.Render(m.View, w, h, 1)
+		time.Sleep(90 * time.Millisecond)
+		img := ui.Render(m.View, w, h, 1)
+		file, err := os.Create(filepath.Join(dir, name+".png"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer file.Close()
+		if err = png.Encode(file, img); err != nil {
+			t.Fatal(err)
+		}
+	}
+	shot("start", 1180, 760)
+	const repo = "klarkxy/margo"
+	cfg.Model = "magpie/klarkxy/deepseek-v4.1-flash"
+	cfg.Providers = []store.ProviderConfig{{Name: "magpie", Protocol: llm.ProtocolOpenAIResponses, BaseURL: "http://127.0.0.1:3425/v1"}}
+	cfg.Pools = map[string]store.PoolConfig{"daily": {Strategy: store.PoolStrategyFailover, Models: []string{cfg.Model, "magpie/qwen3-coder"}}}
+	cfg.Repos = append(cfg.Repos, store.RepoConfig{Name: "klarkxy/ds-dot", WatchMode: store.RepoWatchInclude})
+	f.cfg = cfg
+	f.providerStatuses = []api.ProviderStatus{{Name: "magpie", Protocol: llm.ProtocolOpenAIResponses, BaseURL: cfg.Providers[0].BaseURL, KeySource: "magpie"}}
+	f.providerModels = map[string][]llm.ProviderModel{"magpie": {{ID: "klarkxy/deepseek-v4.1-flash", ContextWindow: 131072}, {ID: "qwen3-coder", ContextWindow: 262144}}}
+	usage := llm.Usage{UncachedInput: 50000, CacheRead: 150000, Output: 40000}
+	f.metrics = api.Metrics{
+		TotalJobs: 16, DoneJobs: 15, ErrorJobs: 1, SuccessRate: 0.9375, UsageJobs: 16, FinishedUsageJobs: 16, Usage: usage, CacheHitRate: 0.75, AvgDurationSec: 12.5, AvgTokSec: 32.0,
+		ByModel: []api.ModelMetrics{{Model: cfg.Model, Runs: 16, UsageRuns: 16, Errors: 1, Usage: usage, CacheHitRate: 0.75, AvgDuration: 12.5, AvgTokSec: 32}},
+		ByRepo:  []api.RepoMetrics{{Repo: repo, Runs: 16, UsageRuns: 16, Errors: 1, Usage: usage, AvgDuration: 12.5}},
+		Doctor:  []store.DoctorResult{{Provider: "magpie", Model: "klarkxy/deepseek-v4.1-flash", Protocol: llm.ProtocolOpenAIResponses, SystemOK: true, ToolsOK: true, CacheOK: true, CheckedAt: time.Now()}},
+	}
+	m = NewModel(f)
+	m.SetWindowVisible(true)
+	m.WindowControls = &WindowControls{Close: func() {}, Minimize: func() {}, ToggleMaximize: func() {}}
+
+	d := draft("example")
+	d.Owner, d.Repo, d.Number, d.HeadSHA = "klarkxy", "margo", 154, "32cca84"
+	d.Findings = []finding.Finding{
+		{ID: "race", Kind: finding.KindBug, Severity: finding.SeverityHigh, Path: "internal/tray/model.go", StartLine: 983, EndLine: 991, Title: "切换仓库后，较早返回的请求可能覆盖当前草稿", Scenario: "前一个请求晚于新请求完成时，界面仍会写入旧结果。", Fix: "在写入前核对草稿 ID 和请求序号。"},
+		{ID: "cache", Kind: finding.KindBug, Severity: finding.SeverityMedium, Path: "internal/tray/view.go", StartLine: 218, EndLine: 223, Title: "刷新失败时清空了上次可用的结果"},
+		{ID: "timeout", Kind: finding.KindInvestigate, Severity: finding.SeverityLow, Path: "internal/api/client.go", StartLine: 77, EndLine: 80, Title: "确认慢速连接下的超时策略是否符合预期"},
+	}
+	other := draft("other")
+	other.Owner, other.Repo, other.Number = "klarkxy", "margo", 151
+	f.drafts = []store.Draft{d, other}
+	a := testAttempt("run-154", repo, 154, state.OutcomeSucceeded)
+	a.Head, a.DraftID = d.HeadSHA, d.ID
+	b := testRunningAttempt("run-155", repo, 155)
+	b.Stage = "review"
+	failed := errorPRView(repo, 152, "run-152")
+	failed.Title = "fix(api): restore offline state"
+	failed.Last.Error = "context deadline exceeded"
+	f.attempts = []engine.AttemptView{b, a, *failed.Last}
+	f.prs = []engine.PRView{testPRView(repo, 154), testPRView(repo, 151), failed, testPRView(repo, 155), testPRView(repo, 156)}
+	f.prs[0].Head, f.prs[0].Title, f.prs[0].Author = d.HeadSHA, "fix(tray): keep draft selection across refreshes", "klarkxy"
+	f.prs[1].Title = "feat(engine): reuse review checkpoints"
+	f.prs[3].Running = &b
+	f.prs[4].Request = &state.Request{Via: "tray"}
+	m.Select(repo, 154)
+	shot("review", 1180, 760)
+	m.historyDraft = d.ID
+	shot("history", 1180, 760)
+	m.historyDraft = ""
+	m.compactDetail = true
+	shot("compact", 480, 750)
+	m.compactDetail = false
+	shot("list", 360, 550)
+	m.themeMode = 1
+	shot("light", 1180, 760)
+	m.themeMode = 2
+	m.SetWBMode(wbModePRs)
+	shot("pulls", 1180, 760)
+	m.historyDraft = d.ID
+	shot("pullHistory", 1180, 760)
+	m.historyDraft = ""
+	for i, name := range []string{"pending", "active", "errors"} {
+		m.filterTab = i + 1
+		shot(name, 1180, 760)
+		if i == 0 {
+			m.historyDraft = d.ID
+			shot("pendingHistory", 1180, 760)
+			m.historyDraft = ""
+		}
+	}
+	m.filterTab = 0
+	m.Select(repo, 154)
+	m.navigate(navRuns)
+	shot("jobs", 1180, 760)
+	for i, name := range []string{"running", "queued", "failed", "done"} {
+		m.queueFilter = i + 1
+		shot(name, 1180, 760)
+	}
+	m.queueFilter = 0
+	m.navigate(navReviews)
+	m.enqueueAdvOpen = true
+	m.enqueuePR = "#154"
+	m.selectedEnqRepo = repo
+	shot("manual", 1180, 760)
+	m.enqueueAdvOpen = false
+	m.SetActivePage(PageRepos)
+	shot("repos", 1180, 760)
+	m.repoTab = reposScope
+	shot("scope", 1180, 760)
+	m.repoTab = reposRoutes
+	shot("routes", 1180, 760)
+	m.navigate(navModels)
+	shot("providers", 1180, 760)
+	m.modelTab = modelsPools
+	shot("pools", 1180, 760)
+	m.navigate(navTelemetry)
+
+	shot("usage", 1180, 760)
+	m.telemetryTab = telemetryResources
+	shot("resources", 1180, 760)
+	m.telemetryTab = telemetryProbes
+	m.doctorOpen = true
+	shot("probes", 1180, 760)
+	m.navigate(navSettings)
+	for i, name := range []string{"params", "poll", "publish", "general"} {
+		m.SetConfigSubPage(ConfigSubReview + i)
+		shot(name, 1180, 760)
+	}
+
+	shot("config", 740, 740)
+}

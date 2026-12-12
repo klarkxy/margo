@@ -115,3 +115,18 @@ func (m *Model) applyRepoWatchMode(repo *store.RepoConfig, modeIdx int) {
 		m.stageConfigEdit()
 	}
 }
+
+// Keep original config indices so edits on filtered rows target the same repository.
+func filterRepoRows(rows []repoRow, query string) []repoRow {
+	query = strings.ToLower(strings.TrimSpace(query))
+	if query == "" {
+		return rows
+	}
+	var matches []repoRow
+	for _, row := range rows {
+		if strings.Contains(strings.ToLower(row.Name), query) {
+			matches = append(matches, row)
+		}
+	}
+	return matches
+}

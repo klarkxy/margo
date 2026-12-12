@@ -53,7 +53,7 @@ func TestZZShots(t *testing.T) {
 		_ = f.Close()
 	}
 	shot("1-workbench", func() { m.SetActivePage(PageWorkbench); m.SetWBMode(0) })
-	shot("2-jobs", func() { m.SetWBMode(1) })
+	shot("2-jobs", func() { m.SetWBMode(wbModeJobs) })
 	shot("3-repos", func() { m.SetActivePage(PageRepos) })
 	shot("4-telemetry", func() { m.SetActivePage(PageTelemetry) })
 	shot("5-cfg-model", func() { m.SetActivePage(PageConfig); m.SetConfigSubPage(ConfigSubModel) })

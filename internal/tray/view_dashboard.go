@@ -73,28 +73,36 @@ func (m *Model) navBar(c *ui.Context, groups []RepoGroup, access []gh.RepoAccess
 		badge int
 	}{
 		{m.Text("navWorkbench"), wbBadge},
+		{m.Text("wbModeJobs"), 0},
 		{m.Text("navRepos"), 0},
+		{m.Text("subModel"), 0},
 		{m.Text("navTelemetry"), 0},
 		{m.Text("navConfig"), 0},
 	}
 
-	activePage := m.ActivePage()
+	original := m.destination()
+	activePage := original
 	tabs := ui.TabsBase(c, &activePage, len(items))
-	tabs.List.
+	width, _ := c.Size()
+	padding, gap := float32(16), float32(10)
+	if width < 960 {
+		padding, gap = 8, 6
+	}
+	tabs.List.Wrap().
 		FillWidth().
 		Background(pal.Canvas).
 		BorderWidth(0, 0, 1, 0).
 		BorderColor(pal.Border).
-		PaddingX(18).
+		PaddingX(padding).
 		PaddingY(9).
-		Gap(10).
+		Gap(gap).
 		AlignItems(ui.Center).
 		Shrink(0).
 		Children(func() {
 			for i, it := range items {
 				active := activePage == i
 				tab := tabs.Tab(i).
-					PaddingX(16).
+					PaddingX(padding).
 					PaddingY(7).
 					Gap(7).
 					AlignItems(ui.Center).
@@ -151,9 +159,18 @@ func (m *Model) navBar(c *ui.Context, groups []RepoGroup, access []gh.RepoAccess
 					}
 				})
 			}
+			if activePage == navReviews && !m.enqueueAdvOpen {
+				ui.Spacer(c)
+				if dohnaButton(c, m.Text("customLinkToggle"), variantCyan).Clicked() {
+					m.mu.Lock()
+					m.notification = nil
+					m.mu.Unlock()
+					m.setManualReviewOpen(true)
+				}
+			}
 		})
-	if activePage != m.ActivePage() {
-		m.SetActivePage(activePage)
+	if activePage != original {
+		m.navigate(activePage)
 	}
 }
 
@@ -241,6 +258,10 @@ func (m *Model) queuePRCard(c *ui.Context, view engine.PRView, canInspect bool) 
 }
 
 func (m *Model) queueAttemptCard(c *ui.Context, attempt engine.AttemptView, canInspect, canRetry bool) {
+	m.queueAttempt(c, attempt, "", canInspect, canRetry)
+}
+
+func (m *Model) queueAttempt(c *ui.Context, attempt engine.AttemptView, title string, canInspect, canRetry bool) {
 	pal := dohnaPal(c)
 	now := time.Now()
 	detail := queueAttemptDetail(m, attempt, now, true, false)
@@ -270,10 +291,16 @@ func (m *Model) queueAttemptCard(c *ui.Context, attempt engine.AttemptView, canI
 				if repo != "" {
 					dohnaCodePill(c, fmt.Sprintf("%s#%d", repo, number))
 				}
+				if title != "" {
+					ui.Text(c, title).FontSize(13).Bold().TextColor(pal.Text).Shrink(1).MinWidth(0).MaxLines(1).Ellipsis("...")
+				}
+				ui.Spacer(c)
+				if !attempt.StartedAt.IsZero() {
+					ui.Text(c, attempt.StartedAt.Local().Format("01-02 15:04")).FontSize(11.5).TextColor(pal.Muted)
+				}
 				if durText != "" {
 					ui.Text(c, durText).FontSize(11).Bold().TextColor(pal.Dim).NoWrap()
 				}
-				ui.Spacer(c)
 				if canInspect && repo != "" {
 					if dohnaButtonSmall(c, m.Text("qInspectPR"), variantSecondary).Clicked() {
 						m.JumpToPR(repo, number)
@@ -546,11 +573,13 @@ func (m *Model) reposPage(c *ui.Context) {
 	if !showActionBar {
 		pageTopPad = 4
 	}
-	ui.Scroll(c).Fill().Grow(1).Background(pal.Canvas).Children(func() {
+	ui.Scroll(c).Key(fmt.Sprintf("repos:%d", m.repoTab)).Fill().Grow(1).Background(pal.Canvas).Children(func() {
 		ui.Column(c).Key("page:repos").Padding(pageTopPad, 24, 28, 24).Gap(pageGap).Transition(dohnaPanelTransition).Children(func() {
 			m.configActionBarSlot(c, ready, dirty, canSave, savedMsg)
 
-			m.repoAccessPanel(c, status.RepoAccess)
+			if m.repoTab == reposList {
+				m.repoAccessPanel(c, status.RepoAccess)
+			}
 			if !ready || freshness.err != nil {
 				m.renderConfigLoadState(c, freshness, path, ready)
 			}
@@ -558,285 +587,307 @@ func (m *Model) reposPage(c *ui.Context) {
 				return
 			}
 
-			rowsInput := effectiveRepoRows(m.cfgForm, pulls)
-
-			ui.Row(c).Key("repos:body").FillWidth().Gap(24).AlignItems(ui.Start).Wrap().IgnoreInput(!canSave).AccessDisabled(!canSave).Children(func() {
-				ui.Column(c).Width(340).MinWidth(280).Gap(16).Children(func() {
-					ui.Column(c).
-						FillWidth().
-						Padding(14, 16, 14, 16).
-						Gap(10).
-						Draw(func(p *ui.Painter, r ui.Rect) {
-							drawChamferSurface(p, r, 12, pal.Surface, pal.Border, dohnaYellow, accentTop, 3, false, true, pal.StripeB)
-						}).
-						Children(func() {
-							ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-								ui.Text(c, m.Text("manualAddToggle")).FontSize(12).Bold().TextColor(pal.Muted)
-								ui.Spacer(c)
-								toggleLabel := "+"
-								mv := variantSecondary
-								if m.manualRepoOpen {
-									toggleLabel = "-"
-									mv = variantCyan
-								}
-								if dohnaButtonStyled(c, toggleLabel, mv, 8, 2.5, 10.5).Clicked() {
-									m.manualRepoOpen = !m.manualRepoOpen
-								}
-							})
-							if m.manualRepoOpen {
-								ui.Column(c).FillWidth().Gap(8).Padding(4, 0, 0, 0).Children(func() {
-									if dohnaField(c, "", &m.cfgForm.NewRepoName, "owner/repo").Changed() {
-										m.cfgEditRev++
-									}
-									if dohnaField(c, "", &m.cfgForm.NewRepoPath, m.Text("cfgRepoPath")).Changed() {
-										m.cfgEditRev++
-									}
-									ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-										if dohnaSwitch(c, &m.cfgForm.NewRepoWatch, m.Text("watchActive")).Changed() {
-											m.cfgEditRev++
-										}
-										ui.Spacer(c)
-										if dohnaButtonSmall(c, "+ "+m.Text("cfgAddRepo"), variantPrimary).Clicked() {
-											rName := strings.TrimSpace(m.cfgForm.NewRepoName)
-											rPath := strings.TrimSpace(m.cfgForm.NewRepoPath)
-											owner, repoPart, ok := strings.Cut(rName, "/")
-											repo := store.RepoConfig{Name: rName, Path: rPath}
-											if m.cfgForm.NewRepoWatch {
-												repo.SetWatchMode(store.RepoWatchInclude)
-											}
-											if ok && owner != "" && repoPart != "" && !strings.Contains(repoPart, "/") && !m.cfgForm.repoNeedsPath(repo) {
-												m.cfgForm.Repos = append(m.cfgForm.Repos, repo)
-												m.cfgForm.NewRepoName = ""
-												m.cfgForm.NewRepoPath = ""
-												m.stageConfigEdit()
-											} else {
-												_ = m.record(fmt.Errorf("watched repo requires owner/repo and local path"))
-											}
-										}
-									})
-								})
-							}
-						})
-
-					ui.Column(c).
-						FillWidth().
-						Padding(14, 16, 14, 16).
-						Gap(12).
-						Draw(func(p *ui.Painter, r ui.Rect) {
-							drawChamferSurface(p, r, 10, pal.Surface, pal.Border, dohnaMagenta, accentTop, 2.5, false, false, ui.Transparent)
-						}).
-						Children(func() {
-							ui.Column(c).FillWidth().Gap(7).Children(func() {
-								ui.Text(c, m.Text("cfgWho")).FontSize(12).Bold().TextColor(pal.Muted)
-								prevWho := m.cfgForm.WatchWhoIdx
-								dohnaSegmented(c, &m.cfgForm.WatchWhoIdx, []string{
-									m.Text("whoMine"),
-									m.Text("whoReq"),
-									m.Text("whoAll"),
-								}, "repos-who-seg")
-								if m.cfgForm.WatchWhoIdx != prevWho {
-									m.stageConfigEdit()
-								}
-							})
-
-							ui.Box(c).FillWidth().Height(1).Background(pal.Border)
-
-							ui.Column(c).FillWidth().Gap(5).Children(func() {
-								m.cfgField(c, "watch.owners", m.Text("cfgOwners"), &m.cfgForm.WatchOwners, "org-or-user", nil)
-								ui.Text(c, m.Text("cfgOwnersHint")).FontSize(10.5).TextColor(pal.Muted).MaxLines(3)
-							})
-
-							ui.Box(c).FillWidth().Height(1).Background(pal.Border)
-
-							showAdvRules := m.advRepoRulesOpen || len(m.cfgForm.People) > 0 || watchAuthorsCustomized(m.cfgForm.WatchAuthors)
-							ui.Column(c).FillWidth().Gap(4).Children(func() {
-								ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-									ui.Text(c, m.Text("advRulesToggle")).FontSize(11.5).Bold().TextColor(pal.Muted)
-									ui.Spacer(c)
-									av := variantSecondary
-									if showAdvRules {
-										av = variantCyan
-									}
-									if dohnaButtonStyled(c, m.Text("customToggle"), av, 8, 2.5, 10.5).Clicked() {
-										m.advRepoRulesOpen = !m.advRepoRulesOpen
-									}
-								})
-								ui.Text(c, m.Text("advRulesHint")).FontSize(10.5).TextColor(pal.Muted).MaxLines(2)
-							})
-
-							if showAdvRules {
-								ui.Column(c).FillWidth().Gap(10).Children(func() {
-									ui.Column(c).FillWidth().Gap(7).Children(func() {
-										ui.Text(c, m.Text("cfgAuthors")).FontSize(11.5).Bold().TextColor(pal.Muted)
-										ui.Row(c).FillWidth().Wrap().Gap(6).Children(func() {
-											for _, role := range allDisplayRoles(m.cfgForm.WatchAuthors) {
-												role := role
-												lbl := roleLabelMap[role]
-												if lbl == "" {
-													lbl = role
-												}
-												active := hasCSVRole(m.cfgForm.WatchAuthors, role)
-												variant := variantSecondary
-												if active {
-													variant = variantCyan
-												}
-												if dohnaButtonSmall(c, lbl, variant).Clicked() {
-													m.cfgForm.WatchAuthors = toggleCSVRole(m.cfgForm.WatchAuthors, role)
-													m.stageConfigEdit()
-												}
-											}
-										})
-									})
-									ui.Box(c).FillWidth().Height(1).Background(pal.Border)
-									m.configPeopleSection(c, pal)
-								})
-							}
-						})
-
+			ui.Column(c).Key("repos:body").FillWidth().Gap(16).IgnoreInput(!canSave).AccessDisabled(!canSave).Children(func() {
+				switch m.repoTab {
+				case reposScope:
+					m.repoWatchScope(c, pal, roleLabelMap)
+				case reposRoutes:
 					m.configRoutesSection(c, pal)
-				})
-
-				ui.Column(c).Grow(1).MinWidth(340).Gap(12).Children(func() {
-					rows := rowsInput
-					watchedCount := 0
-					for _, row := range rows {
-						if row.Watched {
-							watchedCount++
-						}
-					}
-					dohnaSectionHeader(c, fmt.Sprintf(m.Text("repoListCount"), len(rows), watchedCount), m.Text("cfgReposSec"), true)
-
-					if len(rows) == 0 {
-						m.sidebarEmpty(c, m.Text("emptyRepos"))
-						return
-					}
-
-					removeIdx := -1
-					for _, row := range rows {
-						row := row
-						repoKey := strings.ToLower(strings.TrimSpace(row.Name))
-						leftBar := pal.Dim
-						switch {
-						case row.Status == repoRowExcluded:
-							leftBar = dohnaCoral
-						case row.Watched:
-							leftBar = dohnaLime
-						}
-						statusKey := "repoStatusNotMatched"
-						switch row.Status {
-						case repoRowWatchedAlways:
-							statusKey = "repoStatusAlways"
-						case repoRowWatchedByOwner:
-							statusKey = "repoStatusOwner"
-						case repoRowExcluded:
-							statusKey = "repoStatusExcluded"
-						}
-						statusText := m.Text(statusKey)
-						if row.Status == repoRowWatchedByOwner {
-							statusText = fmt.Sprintf(statusText, row.Owner)
-						}
-
-						var repo *store.RepoConfig
-						if row.Index >= 0 && row.Index < len(m.cfgForm.Repos) {
-							repo = &m.cfgForm.Repos[row.Index]
-						}
-						ui.Column(c).
-							FillWidth().
-							Padding(14, 16, 14, 16).
-							Gap(10).
-							Draw(func(p *ui.Painter, r ui.Rect) {
-								drawChamferSurface(p, r, 12, pal.Surface, pal.Border, leftBar, accentLeft, 4, false, false, ui.Transparent)
-							}).
-							Children(func() {
-								ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Wrap().Children(func() {
-									ui.Column(c).Grow(1).Gap(2).Children(func() {
-										ui.Text(c, row.Name).FontSize(17).Bold().TextColor(pal.Text)
-										ui.Text(c, statusText).FontSize(11).TextColor(pal.Muted)
-										if repo != nil && repo.Path != "" {
-											ui.Text(c, repo.Path).FontSize(11.5).TextColor(pal.Muted)
-										}
-									})
-									modeIdx := 0
-									switch row.Mode {
-									case store.RepoWatchInclude:
-										modeIdx = 1
-									case store.RepoWatchExclude:
-										modeIdx = 2
-									}
-									prevModeIdx := modeIdx
-									dohnaSegmented(c, &modeIdx, []string{
-										m.Text("repoWatchInherit"),
-										m.Text("repoWatchInclude"),
-										m.Text("repoWatchExclude"),
-									}, "repo-watch-mode:"+row.Name)
-									if modeIdx != prevModeIdx {
-										repo = m.ensureRepoConfig(row)
-										m.applyRepoWatchMode(repo, modeIdx)
-									}
-									if row.Index >= 0 && dohnaButtonSmall(c, m.Text("repoRemoveSettings"), variantDanger).Clicked() {
-										delete(m.editingRepoPaths, repoKey)
-										delete(m.cfgActiveFields, "repo.path."+repoKey)
-										removeIdx = row.Index
-									}
-								})
-
-								if repo != nil && repo.EffectiveWatchMode() == store.RepoWatchInclude && (strings.TrimSpace(repo.Path) == "" || m.editingRepoPaths[repoKey]) {
-									repoName := row.Name
-									ui.Row(c).FillWidth().Gap(8).AlignItems(ui.End).Children(func() {
-										pathField := m.cfgField(c, "repo.path."+repoKey, "", &repo.Path, m.Text("cfgRepoPath"), func() {
-											m.finishRepoPathEditByName(repoName)
-										})
-										if pathField.Changed() {
-											if m.editingRepoPaths == nil {
-												m.editingRepoPaths = map[string]bool{}
-											}
-											m.editingRepoPaths[repoKey] = true
-										}
-									})
-									if m.cfgForm.repoNeedsPath(*repo) {
-										ui.Text(c, m.Text("cfgRepoPathNeeded")).FontSize(11).TextColor(dohnaCoral).MaxLines(2)
-									}
-								}
-
-								ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(6).Children(func() {
-									ui.Text(c, m.Text("repoModelLabel")).FontSize(11.5).Bold().TextColor(pal.Muted)
-									currentModel := ""
-									if repo != nil {
-										currentModel = strings.TrimSpace(repo.Model)
-									}
-									if dohnaButtonStyled(c, m.Text("followDefault"), map[bool]dohnaVariant{true: variantCyan, false: variantSecondary}[currentModel == ""], 9, 3, 11).Clicked() && repo != nil && currentModel != "" {
-										repo.Model = ""
-										m.stageConfigEdit()
-									}
-									label := currentModel
-									pickerKey := "repo:" + row.Name
-									if dohnaButtonStyled(c, m.Text("modelChange"), variantSecondary, 9, 3, 11).Clicked() {
-										m.modelPickerOpen[pickerKey] = !m.modelPickerOpen[pickerKey]
-									}
-									if label != "" {
-										ui.Text(c, label).FontSize(10.5).TextColor(pal.Muted).MaxLines(1).Ellipsis("...")
-									}
-									if m.modelPickerOpen[pickerKey] {
-										m.modelPicker(c, pickerKey, currentModel, true, func(next string) {
-											target := m.ensureRepoConfig(row)
-											if row.Index < 0 {
-												target.SetWatchMode(store.RepoWatchInherit)
-											}
-											target.Model = next
-											m.stageConfigEdit()
-										})
-									}
-								})
-							})
-					}
-					if removeIdx >= 0 {
-						m.cfgForm.Repos = append(m.cfgForm.Repos[:removeIdx], m.cfgForm.Repos[removeIdx+1:]...)
-						m.stageConfigEdit()
-					}
-				})
+				default:
+					m.addRepository(c, pal)
+					m.repositoryList(c, pal, effectiveRepoRows(m.cfgForm, pulls))
+				}
 			})
 		})
 	})
+}
+
+func (m *Model) addRepository(c *ui.Context, pal dohnaPalette) {
+	ui.Column(c).
+		FillWidth().
+		Padding(14, 16, 14, 16).
+		Gap(10).
+		Draw(func(p *ui.Painter, r ui.Rect) {
+			drawChamferSurface(p, r, 12, pal.Surface, pal.Border, dohnaYellow, accentTop, 3, false, true, pal.StripeB)
+		}).
+		Children(func() {
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
+				ui.Text(c, m.Text("manualAddToggle")).FontSize(12).Bold().TextColor(pal.Muted)
+				ui.Spacer(c)
+				toggleLabel := "+"
+				mv := variantSecondary
+				if m.manualRepoOpen {
+					toggleLabel = "-"
+					mv = variantCyan
+				}
+				if dohnaButtonStyled(c, toggleLabel, mv, 8, 2.5, 10.5).Clicked() {
+					m.manualRepoOpen = !m.manualRepoOpen
+				}
+			})
+			if m.manualRepoOpen {
+				ui.Column(c).FillWidth().Gap(8).Padding(4, 0, 0, 0).Children(func() {
+					if dohnaField(c, "", &m.cfgForm.NewRepoName, "owner/repo").Changed() {
+						m.cfgEditRev++
+					}
+					if dohnaField(c, "", &m.cfgForm.NewRepoPath, m.Text("cfgRepoPath")).Changed() {
+						m.cfgEditRev++
+					}
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
+						if dohnaSwitch(c, &m.cfgForm.NewRepoWatch, m.Text("watchActive")).Changed() {
+							m.cfgEditRev++
+						}
+						ui.Spacer(c)
+						if dohnaButtonSmall(c, "+ "+m.Text("cfgAddRepo"), variantPrimary).Clicked() {
+							rName := strings.TrimSpace(m.cfgForm.NewRepoName)
+							rPath := strings.TrimSpace(m.cfgForm.NewRepoPath)
+							owner, repoPart, ok := strings.Cut(rName, "/")
+							repo := store.RepoConfig{Name: rName, Path: rPath}
+							if m.cfgForm.NewRepoWatch {
+								repo.SetWatchMode(store.RepoWatchInclude)
+							}
+							if ok && owner != "" && repoPart != "" && !strings.Contains(repoPart, "/") && !m.cfgForm.repoNeedsPath(repo) {
+								m.cfgForm.Repos = append(m.cfgForm.Repos, repo)
+								m.cfgForm.NewRepoName = ""
+								m.cfgForm.NewRepoPath = ""
+								m.clearRepoQuery()
+								m.stageConfigEdit()
+							} else {
+								_ = m.record(fmt.Errorf("watched repo requires owner/repo and local path"))
+							}
+						}
+					})
+				})
+			}
+		})
+
+}
+
+func (m *Model) repoWatchScope(c *ui.Context, pal dohnaPalette, roleLabelMap map[string]string) {
+	ui.Column(c).
+		FillWidth().
+		Padding(14, 16, 14, 16).
+		Gap(12).
+		Draw(func(p *ui.Painter, r ui.Rect) {
+			drawChamferSurface(p, r, 10, pal.Surface, pal.Border, dohnaMagenta, accentTop, 2.5, false, false, ui.Transparent)
+		}).
+		Children(func() {
+			ui.Column(c).FillWidth().Gap(7).Children(func() {
+				ui.Text(c, m.Text("cfgWho")).FontSize(12).Bold().TextColor(pal.Muted)
+				prevWho := m.cfgForm.WatchWhoIdx
+				dohnaSegmented(c, &m.cfgForm.WatchWhoIdx, []string{
+					m.Text("whoMine"),
+					m.Text("whoReq"),
+					m.Text("whoAll"),
+				}, "repos-who-seg")
+				if m.cfgForm.WatchWhoIdx != prevWho {
+					m.stageConfigEdit()
+				}
+			})
+
+			ui.Box(c).FillWidth().Height(1).Background(pal.Border)
+
+			ui.Column(c).FillWidth().Gap(5).Children(func() {
+				m.cfgField(c, "watch.owners", m.Text("cfgOwners"), &m.cfgForm.WatchOwners, "org-or-user", nil)
+				ui.Text(c, m.Text("cfgOwnersHint")).FontSize(10.5).TextColor(pal.Muted).MaxLines(3)
+			})
+
+			ui.Box(c).FillWidth().Height(1).Background(pal.Border)
+
+			showAdvRules := m.advRepoRulesOpen || len(m.cfgForm.People) > 0 || watchAuthorsCustomized(m.cfgForm.WatchAuthors)
+			ui.Column(c).FillWidth().Gap(4).Children(func() {
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
+					ui.Text(c, m.Text("advRulesToggle")).FontSize(11.5).Bold().TextColor(pal.Muted)
+					ui.Spacer(c)
+					av := variantSecondary
+					if showAdvRules {
+						av = variantCyan
+					}
+					if dohnaButtonStyled(c, m.Text("customToggle"), av, 8, 2.5, 10.5).Clicked() {
+						m.advRepoRulesOpen = !m.advRepoRulesOpen
+					}
+				})
+				ui.Text(c, m.Text("advRulesHint")).FontSize(10.5).TextColor(pal.Muted).MaxLines(2)
+			})
+
+			if showAdvRules {
+				ui.Column(c).FillWidth().Gap(10).Children(func() {
+					ui.Column(c).FillWidth().Gap(7).Children(func() {
+						ui.Text(c, m.Text("cfgAuthors")).FontSize(11.5).Bold().TextColor(pal.Muted)
+						ui.Row(c).FillWidth().Wrap().Gap(6).Children(func() {
+							for _, role := range allDisplayRoles(m.cfgForm.WatchAuthors) {
+								role := role
+								lbl := roleLabelMap[role]
+								if lbl == "" {
+									lbl = role
+								}
+								active := hasCSVRole(m.cfgForm.WatchAuthors, role)
+								variant := variantSecondary
+								if active {
+									variant = variantCyan
+								}
+								if dohnaButtonSmall(c, lbl, variant).Clicked() {
+									m.cfgForm.WatchAuthors = toggleCSVRole(m.cfgForm.WatchAuthors, role)
+									m.stageConfigEdit()
+								}
+							}
+						})
+					})
+					ui.Box(c).FillWidth().Height(1).Background(pal.Border)
+					m.configPeopleSection(c, pal)
+				})
+			}
+		})
+
+}
+
+func (m *Model) repositoryList(c *ui.Context, pal dohnaPalette, rows []repoRow) {
+	empty := len(rows) == 0 && m.repoQuery == ""
+	if !empty {
+		before := m.repoQuery
+		m.searchBox(c, &m.repoQuery, "searchRepos")
+		if before != m.repoQuery {
+			m.repoShortcutQuery = false
+		}
+		rows = filterRepoRows(rows, m.repoQuery)
+	}
+	watchedCount := 0
+	for _, row := range rows {
+		if row.Watched {
+			watchedCount++
+		}
+	}
+	dohnaSectionHeader(c, fmt.Sprintf(m.Text("repoListCount"), len(rows), watchedCount), m.Text("cfgReposSec"), true)
+	if empty {
+		m.sidebarEmpty(c, m.Text("emptyRepos"))
+		return
+	}
+	if len(rows) == 0 {
+		m.sidebarEmpty(c, m.Text("noMatches"))
+		if m.repoQuery != "" && dohnaButtonSmall(c, m.Text("clearFilters"), variantCyan).Clicked() {
+			m.clearRepoQuery()
+		}
+		return
+	}
+	removeIdx := -1
+	for _, row := range rows {
+		row := row
+		repoKey := strings.ToLower(strings.TrimSpace(row.Name))
+		leftBar := pal.Dim
+		switch {
+		case row.Status == repoRowExcluded:
+			leftBar = dohnaCoral
+		case row.Watched:
+			leftBar = dohnaLime
+		}
+		statusKey := "repoStatusNotMatched"
+		switch row.Status {
+		case repoRowWatchedAlways:
+			statusKey = "repoStatusAlways"
+		case repoRowWatchedByOwner:
+			statusKey = "repoStatusOwner"
+		case repoRowExcluded:
+			statusKey = "repoStatusExcluded"
+		}
+		statusText := m.Text(statusKey)
+		if row.Status == repoRowWatchedByOwner {
+			statusText = fmt.Sprintf(statusText, row.Owner)
+		}
+
+		var repo *store.RepoConfig
+		if row.Index >= 0 && row.Index < len(m.cfgForm.Repos) {
+			repo = &m.cfgForm.Repos[row.Index]
+		}
+		ui.Column(c).Key("repo-card:"+repoKey).
+			FillWidth().Padding(14, 16, 14, 16).Gap(10).
+			Draw(func(p *ui.Painter, r ui.Rect) {
+				drawChamferSurface(p, r, 12, pal.Surface, pal.Border, leftBar, accentLeft, 4, false, false, ui.Transparent)
+			}).
+			Children(func() {
+				ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Wrap().Children(func() {
+					ui.Column(c).Grow(1).Gap(2).Children(func() {
+						ui.Text(c, row.Name).FontSize(17).Bold().TextColor(pal.Text)
+						ui.Text(c, statusText).FontSize(11).TextColor(pal.Muted)
+						if repo != nil && repo.Path != "" {
+							ui.Text(c, repo.Path).FontSize(11.5).TextColor(pal.Muted)
+						}
+					})
+					modeIdx := 0
+					switch row.Mode {
+					case store.RepoWatchInclude:
+						modeIdx = 1
+					case store.RepoWatchExclude:
+						modeIdx = 2
+					}
+					prevModeIdx := modeIdx
+					dohnaSegmented(c, &modeIdx, []string{
+						m.Text("repoWatchInherit"),
+						m.Text("repoWatchInclude"),
+						m.Text("repoWatchExclude"),
+					}, "repo-watch-mode:"+row.Name)
+					if modeIdx != prevModeIdx {
+						repo = m.ensureRepoConfig(row)
+						m.applyRepoWatchMode(repo, modeIdx)
+					}
+					if row.Index >= 0 && dohnaButtonSmall(c, m.Text("repoRemoveSettings"), variantDanger).Clicked() {
+						delete(m.editingRepoPaths, repoKey)
+						delete(m.cfgActiveFields, "repo.path."+repoKey)
+						removeIdx = row.Index
+					}
+				})
+
+				if repo != nil && repo.EffectiveWatchMode() == store.RepoWatchInclude && (strings.TrimSpace(repo.Path) == "" || m.editingRepoPaths[repoKey]) {
+					repoName := row.Name
+					ui.Row(c).FillWidth().Gap(8).AlignItems(ui.End).Children(func() {
+						pathField := m.cfgField(c, "repo.path."+repoKey, "", &repo.Path, m.Text("cfgRepoPath"), func() {
+							m.finishRepoPathEditByName(repoName)
+						})
+						if pathField.Changed() {
+							if m.editingRepoPaths == nil {
+								m.editingRepoPaths = map[string]bool{}
+							}
+							m.editingRepoPaths[repoKey] = true
+						}
+					})
+					if m.cfgForm.repoNeedsPath(*repo) {
+						ui.Text(c, m.Text("cfgRepoPathNeeded")).FontSize(11).TextColor(dohnaCoral).MaxLines(2)
+					}
+				}
+
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(6).Children(func() {
+					ui.Text(c, m.Text("repoModelLabel")).FontSize(11.5).Bold().TextColor(pal.Muted)
+					currentModel := ""
+					if repo != nil {
+						currentModel = strings.TrimSpace(repo.Model)
+					}
+					if dohnaButtonStyled(c, m.Text("followDefault"), map[bool]dohnaVariant{true: variantCyan, false: variantSecondary}[currentModel == ""], 9, 3, 11).Clicked() && repo != nil && currentModel != "" {
+						repo.Model = ""
+						m.stageConfigEdit()
+					}
+					label := currentModel
+					pickerKey := "repo:" + row.Name
+					if dohnaButtonStyled(c, m.Text("modelChange"), variantSecondary, 9, 3, 11).Clicked() {
+						m.modelPickerOpen[pickerKey] = !m.modelPickerOpen[pickerKey]
+					}
+					if label != "" {
+						ui.Text(c, label).FontSize(10.5).TextColor(pal.Muted).MaxLines(1).Ellipsis("...")
+					}
+					if m.modelPickerOpen[pickerKey] {
+						m.modelPicker(c, pickerKey, currentModel, true, func(next string) {
+							target := m.ensureRepoConfig(row)
+							if row.Index < 0 {
+								target.SetWatchMode(store.RepoWatchInherit)
+							}
+							target.Model = next
+							m.stageConfigEdit()
+						})
+					}
+				})
+			})
+	}
+	if removeIdx >= 0 {
+		m.cfgForm.Repos = append(m.cfgForm.Repos[:removeIdx], m.cfgForm.Repos[removeIdx+1:]...)
+		m.stageConfigEdit()
+	}
 }
 
 func hasLegacyUsage(u llm.Usage) bool {
@@ -1234,7 +1285,7 @@ func (m *Model) telemetryPage(c *ui.Context) {
 	successVal, successSub := m.telemetrySuccessKPI(metrics, freshness)
 	totalTok := metrics.Usage.Total()
 
-	ui.Scroll(c).Fill().Grow(1).Background(pal.Canvas).Children(func() {
+	ui.Scroll(c).Key(fmt.Sprintf("telemetry:%d", m.telemetryTab)).Fill().Grow(1).Background(pal.Canvas).Children(func() {
 		ui.Column(c).Key("page:telemetry").Padding(20, 24, 28, 24).Gap(18).Transition(dohnaPanelTransition).Children(func() {
 			if freshLine != "" || usageGapLine != "" {
 				bannerAccent := dohnaCyan
@@ -1258,6 +1309,18 @@ func (m *Model) telemetryPage(c *ui.Context) {
 							ui.Text(c, usageGapLine).FontSize(11).Bold().TextColor(dohnaYellow).MaxLines(2).Ellipsis("...")
 						}
 					})
+			}
+
+			switch m.telemetryTab {
+			case telemetryResources:
+				m.telemetryLocalResources(c, pal)
+				return
+			case telemetryProbes:
+				m.telemetryDoctorPanel(c, pal, metrics)
+				if dohnaButtonSmall(c, m.Text("subModel"), variantCyan).AlignSelf(ui.Start).Clicked() {
+					m.JumpToModelSettings()
+				}
+				return
 			}
 
 			ui.Row(c).FillWidth().Gap(14).Wrap().Children(func() {
@@ -1298,8 +1361,6 @@ func (m *Model) telemetryPage(c *ui.Context) {
 						})
 					})
 			}
-
-			m.telemetryLocalResources(c, pal)
 
 			if metrics.TotalJobs == 0 {
 				emptyMsg := m.Text("uNoMetrics")
@@ -1372,7 +1433,7 @@ func (m *Model) telemetryPage(c *ui.Context) {
 							ui.Text(c, m.Text("uByModel")).FontSize(12).Bold().TextColor(pal.Muted)
 							for _, mm := range metrics.ByModel {
 								tokText, cacheText := telemetryModelUsage(mm)
-								ui.Row(c).FillWidth().Padding(8).Background(pal.CanvasDim).Gap(8).AlignItems(ui.Center).Children(func() {
+								ui.Row(c).FillWidth().Wrap().Padding(8).Background(pal.CanvasDim).Gap(8).AlignItems(ui.Center).Children(func() {
 									dohnaCodePill(c, mm.Model)
 									ui.Text(c, fmt.Sprintf("%d %s", mm.Runs, m.Text("uRuns"))).FontSize(11).Bold().TextColor(pal.Dim)
 									ui.Spacer(c)
@@ -1393,8 +1454,10 @@ func (m *Model) telemetryPage(c *ui.Context) {
 						Children(func() {
 							ui.Text(c, m.Text("uByRepo")).FontSize(12).Bold().TextColor(pal.Muted)
 							for _, rm := range metrics.ByRepo {
-								ui.Row(c).FillWidth().Padding(8).Background(pal.CanvasDim).Gap(8).AlignItems(ui.Center).Children(func() {
-									dohnaCodePill(c, rm.Repo)
+								ui.Row(c).FillWidth().Wrap().Padding(8).Background(pal.CanvasDim).Gap(8).AlignItems(ui.Center).Children(func() {
+									if dohnaButtonSmall(c, rm.Repo, variantSecondary).Tooltip(m.Text("navRepos")).Clicked() {
+										m.openRepoList(rm.Repo)
+									}
 									ui.Text(c, fmt.Sprintf("%d %s", rm.Runs, m.Text("uRuns"))).FontSize(11).Bold().TextColor(pal.Dim)
 									ui.Spacer(c)
 									ui.Text(c, telemetryRepoUsage(rm)).FontSize(12).Bold().TextColor(pal.Text)
@@ -1405,7 +1468,6 @@ func (m *Model) telemetryPage(c *ui.Context) {
 				})
 			}
 
-			m.telemetryDoctorPanel(c, pal, metrics)
 		})
 	})
 }
@@ -1440,7 +1502,7 @@ func (m *Model) settingsPage(c *ui.Context) {
 	if !showActionBar {
 		pageTopPad = 4
 	}
-	ui.Scroll(c).Fill().Grow(1).Background(pal.Canvas).Children(func() {
+	ui.Scroll(c).Key(fmt.Sprintf("settings:%d:%d", m.ConfigSubPage(), m.modelTab)).Fill().Grow(1).Background(pal.Canvas).Children(func() {
 		ui.Column(c).Key("page:settings").Padding(pageTopPad, 24, 28, 24).Gap(16).Transition(dohnaPanelTransition).Children(func() {
 			m.configActionBarSlot(c, ready, dirty, canSave, savedMsg)
 
@@ -1450,74 +1512,29 @@ func (m *Model) settingsPage(c *ui.Context) {
 			if !ready {
 				return
 			}
-			ui.Row(c).Key("settings:body").FillWidth().Gap(28).AlignItems(ui.Start).Wrap().Children(func() {
-				m.configLeftRail(c)
-
-				ui.Column(c).Grow(1).MinWidth(380).Gap(16).IgnoreInput(!canSave).AccessDisabled(!canSave).Children(func() {
-					switch m.ConfigSubPage() {
-					case ConfigSubReview:
-						m.configSubReview(c)
-					case ConfigSubPolling:
-						m.configSubPolling(c, status.Watch.Hour, status.Watch.HourLimit, status.Watch.Day, status.Watch.DayLimit)
-					case ConfigSubPublish:
-						m.configSubPublish(c, cfgSnap)
-					case ConfigSubUI:
-						m.configSubUI(c, path, status, online, offlineLabel)
-					default:
+			ui.Column(c).Key("settings:body").FillWidth().Gap(16).IgnoreInput(!canSave).AccessDisabled(!canSave).Children(func() {
+				switch m.ConfigSubPage() {
+				case ConfigSubReview:
+					m.configSubReview(c)
+				case ConfigSubPolling:
+					m.configSubPolling(c, status.Watch.Hour, status.Watch.HourLimit, status.Watch.Day, status.Watch.DayLimit)
+				case ConfigSubPublish:
+					m.configSubPublish(c, cfgSnap)
+				case ConfigSubUI:
+					m.configSubUI(c, path, status, online, offlineLabel)
+				default:
+					if m.modelTab == modelsPools {
+						m.ensureProviderStatuses()
+						if notice := m.invalidModelSelectionNotice(); notice != "" {
+							ui.Text(c, notice).FontSize(11.5).Bold().TextColor(dohnaCoral).MaxLines(3)
+						}
+						m.configModelPoolsSection(c, pal)
+					} else {
 						m.configSubModel(c)
 					}
-				})
+				}
 			})
 		})
-	})
-}
-
-func (m *Model) configLeftRail(c *ui.Context) {
-	pal := dohnaPal(c)
-	subLabels := []string{
-		m.Text("subModel"),
-		m.Text("subReview"),
-		m.Text("subPolling"),
-		m.Text("subPublish"),
-		m.Text("subUI"),
-	}
-
-	activeSub := m.ConfigSubPage()
-	ui.Column(c).Width(200).MinWidth(180).Gap(7).Children(func() {
-		for i, title := range subLabels {
-			idx := i
-			active := activeSub == idx
-			btn := ui.ButtonBase(c).
-				FillWidth().
-				Padding(10, 14, 10, 14).
-				AlignItems(ui.Center).
-				Cursor(ui.CursorPointer)
-			hovered := btn.Hovered()
-			bg := pal.CanvasDim
-			fg := pal.Muted
-			bCol := pal.Border
-			shadowCol := ui.Transparent
-			var sx, sy float32
-			if active {
-				bg = dohnaMagenta
-				fg = dohnaPureWhite
-				bCol = dohnaMagenta
-				shadowCol = dohnaYellow
-				sx, sy = 3.5, 3.5
-			} else if hovered {
-				bg = pal.SurfaceHover
-				fg = pal.Text
-				bCol = dohnaMagenta
-			}
-			btn.Draw(func(p *ui.Painter, r ui.Rect) {
-				drawSlantBox(p, r, 5, bg, bCol, 1, shadowCol, sx, sy)
-			}).Children(func() {
-				ui.Text(c, title).FontSize(13).Bold().TextColor(fg).NoWrap()
-			})
-			if btn.Clicked() {
-				m.SetConfigSubPage(idx)
-			}
-		}
 	})
 }
 
@@ -1551,8 +1568,7 @@ var providerTemplates = [...]store.ProviderConfig{
 
 var providerTemplateLabels = [...]string{"Magpie", "OpenAI", "Anthropic", "DeepSeek", "Gemini"}
 
-// At this logical window width the settings navigation, 220-DIP provider rail,
-// and provider editor fit without crowding the form.
+// At this logical window width the provider rail and editor can sit side by side.
 const modelProviderRailBreakpoint = 960
 
 func (m *Model) configSubModel(c *ui.Context) {
@@ -1645,7 +1661,6 @@ func (m *Model) configSubModel(c *ui.Context) {
 				ui.Column(c).Grow(1).MinWidth(320).Gap(12).Children(renderDetail)
 			})
 		}
-		m.configModelPoolsSection(c, pal)
 	})
 }
 

@@ -23,7 +23,7 @@ func TestModelSettingsProviderPaneRespondsToWindowWidth(t *testing.T) {
 	}
 
 	view := ui.NewTester(m.View, 1180, 760)
-	providers, found := view.Find(m.Text("cfgProvSec"))
+	providers, found := view.Find(m.Text("providerAddMainstream"))
 	if !found {
 		t.Fatal("wide window did not render the provider rail")
 	}
@@ -37,7 +37,7 @@ func TestModelSettingsProviderPaneRespondsToWindowWidth(t *testing.T) {
 
 	view.SetSize(900, 650)
 	show, hide := m.Text("cfgProvShow"), m.Text("cfgProvHide")
-	if _, found := view.Find(m.Text("cfgProvSec")); found {
+	if _, found := view.Find(m.Text("providerAddMainstream")); found {
 		t.Fatal("narrow window should start with the provider list collapsed")
 	}
 	disclosure := visibleLabel(t, view, show, 900, 650)
@@ -78,7 +78,7 @@ func TestModelSettingsProviderPaneRespondsToWindowWidth(t *testing.T) {
 	if err := view.Click(hide); err != nil {
 		t.Fatal(err)
 	}
-	if _, found := view.Find(m.Text("cfgProvSec")); found {
+	if _, found := view.Find(m.Text("providerAddMainstream")); found {
 		t.Fatal("closing the disclosure did not remove the provider pane")
 	}
 	if m.selectedProvider != "Test Gateway B" {
