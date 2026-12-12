@@ -79,9 +79,11 @@ func (m *Model) filteredGroups(groups []RepoGroup) []RepoGroup {
 	return out
 }
 
+const pendingPRFilter = 1
+
 func matchesTab(item PRItem, tab int) bool {
 	switch tab {
-	case 1:
+	case pendingPRFilter:
 		return item.hasDraftWork() || len(item.publishingDrafts) != 0
 	case 2:
 		return item.View.Running != nil || prQueuedOrRetrying(item.View)
@@ -160,7 +162,11 @@ func (m *Model) View(c *ui.Context) {
 			m.navBar(c, allGroups, status.RepoAccess)
 			m.sectionTabs(c)
 			m.beginCfgFieldsFrame()
-			switch m.ActivePage() {
+			page := m.ActivePage()
+			if page != PageWorkbench {
+				m.setManualReviewOpen(false)
+			}
+			switch page {
 			case PageRepos:
 				m.reposPage(c)
 			case PageTelemetry:
@@ -170,7 +176,7 @@ func (m *Model) View(c *ui.Context) {
 			default:
 				m.workbench(c, attempts, prs, allGroups, drafts, status.RepoAccess)
 			}
-			m.tickerBar(c, status, attempts, prs, drafts, online, offlineLabel, lastErr)
+			m.tickerBar(c, status, attempts, prs, drafts, allGroups, online, offlineLabel, lastErr)
 			m.flushUnmountedCfgFields()
 			m.publishDialog(c)
 			m.discardDialog(c)
@@ -388,7 +394,7 @@ func (m *Model) quotaMeterButton(c *ui.Context, label string, used, limit int, c
 	}
 }
 
-func (m *Model) tickerBar(c *ui.Context, status api.Status, attempts []engine.AttemptView, prs []engine.PRView, drafts []store.DraftSummary, online bool, offlineLabel string, lastErr error) {
+func (m *Model) tickerBar(c *ui.Context, status api.Status, attempts []engine.AttemptView, prs []engine.PRView, drafts []store.DraftSummary, groups []RepoGroup, online bool, offlineLabel string, lastErr error) {
 	pal := dohnaPal(c)
 	var running, queued, pending, errCount int
 	resolved := resolvedDrafts(drafts)
@@ -405,10 +411,13 @@ func (m *Model) tickerBar(c *ui.Context, status api.Status, attempts []engine.At
 			errCount++
 		}
 	}
-	publishing := m.publishingDraftIDs(prs, drafts)
-	for _, d := range drafts {
-		if actionableDraft(d, publishing) {
-			pending++
+	// This metric opens the Pending PR filter. Count the same rows, not
+	// the individual drafts that may be grouped into one row.
+	for _, group := range groups {
+		for _, item := range group.Items {
+			if matchesTab(item, pendingPRFilter) {
+				pending++
+			}
 		}
 	}
 
@@ -662,7 +671,7 @@ func (m *Model) tickerMetric(c *ui.Context, key string, count int, highlight ui.
 			}
 			m.SetWBMode(wbModeJobs)
 		case "pending", "error":
-			m.searchQuery, m.filterTab = "", 1
+			m.searchQuery, m.filterTab = "", pendingPRFilter
 			if key == "error" {
 				m.filterTab = 3
 			}

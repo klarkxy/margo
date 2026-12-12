@@ -129,8 +129,9 @@ func TestCompactReviewAndBack(t *testing.T) {
 			t.Fatal(err)
 		}
 		v.Frame()
-		if m.compactDetail || !v.HasText(m.Text("wbModeJobs")) {
-			t.Fatal("back did not restore the list")
+		if m.compactDetail || v.HasText(m.Text("backToList")) ||
+			!v.HasText(m.Text("wbModePRs")) || !v.HasText("o/r#7") {
+			t.Fatalf("%s back did not restore the compact list: %q", lang, v.Texts())
 		}
 	}
 }
@@ -255,5 +256,127 @@ func TestPoolsPageShowsInvalidDefaultModel(t *testing.T) {
 	notice := fmt.Sprintf(m.Text("invalidModelSelection"), cfg.Model, "missing")
 	if !v.HasText(notice) {
 		t.Fatalf("missing default-model warning: %q", v.Texts())
+	}
+}
+
+func TestPendingTickerCountsSamePRsAsDestination(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		drafts []store.Draft
+		want   []string
+	}{
+		{
+			name: "draft and uncertain publication on one PR",
+			drafts: []store.Draft{
+				{ID: "review", Owner: "o", Repo: "r", Number: 7, Status: store.DraftOpen},
+				{ID: "uncertain", Owner: "o", Repo: "r", Number: 7, Status: store.DraftOpen, PublishIntent: &store.PublishIntent{ID: "receipt"}},
+			},
+			want: []string{"o/r#7"},
+		},
+		{
+			name:   "publishing PR remains in pending filter",
+			drafts: []store.Draft{{ID: "publishing", Owner: "o", Repo: "r", Number: 8, Status: store.DraftOpen, Posting: true}},
+			want:   []string{"o/r#8"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := NewModel(&fakeClient{
+				prs:    []engine.PRView{testPRView("o/r", 7), testPRView("o/r", 8), testPRView("o/r", 9)},
+				drafts: tc.drafts,
+			})
+			if _, err := m.Refresh(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			v := ui.NewTester(m.View, 690, 760)
+			ticker := fmt.Sprintf("%s %d", m.Text("pending"), len(tc.want))
+			if err := v.Click(ticker); err != nil {
+				t.Fatalf("ticker does not count exactly %d pending PR(s): %v", len(tc.want), err)
+			}
+			if m.WBMode() != wbModePRs || m.filterTab != 1 || v.HasText(m.Text("backToList")) {
+				t.Fatalf("pending ticker did not open the compact filtered list: %q", v.Texts())
+			}
+			for _, ref := range []string{"o/r#7", "o/r#8", "o/r#9"} {
+				want := 0
+				if ref == tc.want[0] {
+					want = 1
+				}
+				if got := exactTextCount(v.Texts(), "pull "+ref); got != want {
+					t.Fatalf("%s occurred %d times in pending list, want %d: %q", ref, got, want, v.Texts())
+				}
+			}
+		})
+	}
+}
+
+func TestManualReviewOldSuccessIsNotShownAfterReopening(t *testing.T) {
+	for _, route := range []string{"cancel", "navRepos"} {
+		t.Run(route, func(t *testing.T) {
+			f := &fakeClient{}
+			m := NewModel(f)
+			v := ui.NewTester(m.View, 1180, 760)
+			click := func(key string) {
+				t.Helper()
+				if err := v.Click(m.Text(key)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			click("customLinkToggle")
+			v.Type("o/r#7")
+			click("qEnqueueBtn")
+			receipt := fmt.Sprintf(m.Text("reviewRequested"), "o/r#7")
+			waitPhaseB(t, func() bool {
+				v.Frame()
+				return v.HasText(receipt)
+			})
+			click(route)
+			if route == "navRepos" {
+				click("navWorkbench")
+			}
+			click("customLinkToggle")
+			if m.enqueuePR != "" || v.HasText(receipt) || !v.HasText(m.Text("qEnqueueBtn")) {
+				t.Fatalf("new session showed previous success: %q", v.Texts())
+			}
+			f.mu.Lock()
+			calls := len(f.reviewRequests)
+			f.mu.Unlock()
+			if calls != 1 {
+				t.Fatalf("reopening made more than one request: %d", calls)
+			}
+		})
+	}
+}
+
+func TestClosingBusyManualReviewKeepsInputButNotLateReceipt(t *testing.T) {
+	f := &gatedEnqueueClient{
+		fakeClient: &fakeClient{}, started: make(chan struct{}), release: make(chan struct{}),
+	}
+	m := NewModel(f)
+	v := ui.NewTester(m.View, 1180, 760)
+	click := func(key string) {
+		t.Helper()
+		if err := v.Click(m.Text(key)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	click("customLinkToggle")
+	v.Type("o/r#7")
+	click("qEnqueueBtn")
+	select {
+	case <-f.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("request did not start")
+	}
+	click("cancel")
+	click("customLinkToggle")
+	if !m.manualEnqueueBusy() || m.enqueuePR != "o/r#7" {
+		t.Fatal("closing the busy form discarded its in-flight draft")
+	}
+	close(f.release)
+	waitPhaseB(t, func() bool {
+		v.Frame()
+		return !m.manualEnqueueBusy() && m.enqueuePR == ""
+	})
+	if v.HasText(fmt.Sprintf(m.Text("reviewRequested"), "o/r#7")) {
+		t.Fatal("late success receipt appeared in a different session")
 	}
 }

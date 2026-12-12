@@ -45,7 +45,8 @@ func (m *Model) openReview(repo string, number int) {
 }
 
 func (m *Model) returnToList() {
-	m.compactDetail, m.enqueueAdvOpen = false, false
+	m.compactDetail = false
+	m.setManualReviewOpen(false)
 	m.mu.Lock()
 	m.notification = nil
 	m.mu.Unlock()
@@ -66,8 +67,8 @@ func (m *Model) workbenchTabs(c *ui.Context, count int) {
 
 func (m *Model) workbench(c *ui.Context, attempts []engine.AttemptView, prs []engine.PRView, groups []RepoGroup, drafts []store.DraftSummary, access []gh.RepoAccess) {
 	width, _ := c.Size()
-	if m.notificationView() != nil {
-		m.enqueueAdvOpen = false
+	if m.notificationView() != nil || m.WBMode() == wbModeJobs {
+		m.setManualReviewOpen(false)
 	}
 	if m.enqueueAdvOpen {
 		m.manualReview(c)
@@ -249,7 +250,7 @@ func (m *Model) manualReview(c *ui.Context) {
 						if dohnaButtonSmall(c, m.Text("wbModeJobs"), variantCyan).Clicked() {
 							m.queueFilter = 0
 							m.SetWBMode(wbModeJobs)
-							m.enqueueAdvOpen = false
+							m.setManualReviewOpen(false)
 						}
 					})
 				case raw != "" && err != nil:
@@ -259,7 +260,7 @@ func (m *Model) manualReview(c *ui.Context) {
 				}
 				ui.Row(c).FillWidth().Wrap().Gap(12).AlignItems(ui.Center).Children(func() {
 					if dohnaButton(c, m.Text("cancel"), variantSecondary).Clicked() || c.Shortcut(0, ui.KeyEscape) {
-						m.enqueueAdvOpen = false
+						m.setManualReviewOpen(false)
 					}
 					ui.Spacer(c)
 					if busy {

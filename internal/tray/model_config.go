@@ -389,7 +389,8 @@ func (m *Model) JumpToPR(repo string, number int) {
 	m.activePage = PageWorkbench
 	m.wbMode = wbModePRs
 	m.searchQuery, m.filterTab = "", 0
-	m.compactDetail, m.enqueueAdvOpen = true, false
+	m.compactDetail = true
+	m.setManualReviewOpen(false)
 	m.mu.Unlock()
 	if m.Redraw != nil {
 		m.Redraw()

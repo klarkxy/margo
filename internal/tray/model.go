@@ -461,6 +461,7 @@ type Model struct {
 	enqueueAdvOpen      bool
 	enqueueModeIdx      int
 	enqueueIntensityIdx int
+	enqueueFormSession  uint64 // Binds a success receipt to one visible form session.
 	enqueueFormRevision uint64 // Owned by the view; async results are handed back under mu.
 	enqueueFormError    error
 	enqueueInFlight     bool

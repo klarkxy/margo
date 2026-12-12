@@ -69,7 +69,7 @@ func (m *Model) navigate(dest int) {
 		}
 		m.wbMode = wbModeJobs
 		m.notification = m.notification.prOnly()
-		m.enqueueAdvOpen = false
+		m.setManualReviewOpen(false)
 	case navRepositories:
 		if m.repoShortcutQuery {
 			m.clearRepoQuery()

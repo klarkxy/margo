@@ -165,7 +165,7 @@ func (m *Model) navBar(c *ui.Context, groups []RepoGroup, access []gh.RepoAccess
 					m.mu.Lock()
 					m.notification = nil
 					m.mu.Unlock()
-					m.enqueueAdvOpen = true
+					m.setManualReviewOpen(true)
 				}
 			}
 		})

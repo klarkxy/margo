@@ -3612,7 +3612,7 @@ func TestTickerBarWrapsHealthLabelsWithoutCrushingError(t *testing.T) {
 	running := []engine.AttemptView{testRunningAttempt("a1", "o/r", 7)}
 
 	view := ui.NewTester(func(c *ui.Context) {
-		m.tickerBar(c, status, running, nil, nil, true, "", errors.New(errMsg))
+		m.tickerBar(c, status, running, nil, nil, nil, true, "", errors.New(errMsg))
 	}, 640, 180)
 	for _, want := range m.discoveryHealthLabels(status.Health) {
 		if !view.HasText(want) {
@@ -3630,7 +3630,7 @@ func TestTickerBarWrapsHealthLabelsWithoutCrushingError(t *testing.T) {
 	longErr := "refresh failed: upstream gateway timeout while fetching pull request metadata from GitHub API endpoint"
 	m.SetWindowVisible(true)
 	narrowView := ui.NewTester(func(c *ui.Context) {
-		m.tickerBar(c, status, running, nil, nil, true, "", errors.New(longErr))
+		m.tickerBar(c, status, running, nil, nil, nil, true, "", errors.New(longErr))
 	}, 480, 220)
 	longRect, ok := narrowView.Find(longErr)
 	if !ok {

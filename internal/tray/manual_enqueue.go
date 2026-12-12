@@ -17,6 +17,7 @@ type manualEnqueueResult struct {
 	form     manualEnqueueForm
 	ref      string
 	revision uint64
+	session  uint64
 	err      error
 }
 
@@ -26,6 +27,16 @@ func (m *Model) manualEnqueueForm() manualEnqueueForm {
 	return manualEnqueueForm{
 		input: m.enqueuePR, repo: m.selectedEnqRepo,
 		mode: m.enqueueModeIdx, intensity: m.enqueueIntensityIdx,
+	}
+}
+
+// Changing the visible session dismisses its receipt without touching inputs
+// or invalidating the result of a request already in flight.
+func (m *Model) setManualReviewOpen(open bool) {
+	if m.enqueueAdvOpen != open {
+		m.enqueueAdvOpen = open
+		m.enqueueFormSession++
+		m.enqueueSuccess = ""
 	}
 }
 
@@ -50,7 +61,9 @@ func (m *Model) applyManualEnqueueResult() (inFlight bool, err error) {
 		m.enqueueFormError = result.err
 		if result.err == nil {
 			m.enqueuePR = ""
-			m.enqueueSuccess = result.ref
+			if m.enqueueAdvOpen && result.session == m.enqueueFormSession {
+				m.enqueueSuccess = result.ref
+			}
 		}
 	}
 	return inFlight, m.enqueueFormError
@@ -71,7 +84,7 @@ func (m *Model) prepareManualEnqueue() func(context.Context) error {
 	params := state.ReviewParams{
 		Effort: effort, Full: full, Intensity: intensityChoice(form.intensity),
 	}
-	result := manualEnqueueResult{form: form, ref: ref, revision: m.enqueueFormRevision}
+	result := manualEnqueueResult{form: form, ref: ref, revision: m.enqueueFormRevision, session: m.enqueueFormSession}
 	m.mu.Lock()
 	if m.enqueueInFlight {
 		m.mu.Unlock()
