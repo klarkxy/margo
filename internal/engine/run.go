@@ -67,6 +67,7 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 			return
 		}
 		pr := e.pr(key)
+		e.indexFinishedAttempt(pr, view)
 		pr.summaries = append(pr.summaries, policy.AttemptSummary{
 			ID: view.ID, Head: view.Head, Trigger: view.Trigger, Retry: view.Retry,
 			RequestID: requestIDs[view.ID],
@@ -101,8 +102,7 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 				StartedAt: ev.At,
 			}
 			started[ev.ID] = view
-			e.attempts[ev.ID] = view
-			e.order = append(e.order, ev.ID)
+			e.indexStartedAttempt(view)
 			requestIDs[ev.ID] = ev.RequestID
 			pr := e.pr(key)
 			pr.gen = 0
@@ -155,6 +155,7 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 		key, err := state.ParsePRKey(view.PR)
 		if err == nil {
 			pr := e.pr(key)
+			e.indexFinishedAttempt(pr, view)
 			pr.summaries = append(pr.summaries, policy.AttemptSummary{
 				ID: view.ID, Head: view.Head, Trigger: view.Trigger, Retry: view.Retry,
 				RequestID: requestIDs[view.ID],
@@ -262,38 +263,35 @@ finish:
 }
 
 func (e *Engine) recordReconciledPublish(draftID string, rec store.PostRecord) {
-	for i := len(e.order) - 1; i >= 0; i-- {
-		v := e.attempts[e.order[i]]
-		if v == nil || v.DraftID != draftID {
-			continue
-		}
-		if v.Publish != nil && v.Publish.Status == "posted" {
-			return
-		}
-		pub := state.Publication{
-			Status:   "posted",
-			ReviewID: rec.ReviewID,
-			HTMLURL:  rec.HTMLURL,
-		}
-		pev := state.AttemptEvent{
-			Ev:      state.EvPublished,
-			ID:      v.ID,
-			At:      e.clock.Now(),
-			DraftID: draftID,
-			Publish: &pub,
-		}
-		if err := e.store.AppendAttempt(pev); err != nil {
-			e.logf("reconcile publish event %s: %v", v.ID, err)
-			return
-		}
-		pubCopy := pub
-		v.Publish = &pubCopy
-		if key, err := state.ParsePRKey(v.PR); err == nil {
-			if pr, ok := e.prs[key]; ok {
-				pr.dirty = true
-			}
-		}
+	v := e.attempts[e.lastByDraft[draftID]]
+	if v == nil {
 		return
+	}
+	if v.Publish != nil && v.Publish.Status == "posted" {
+		return
+	}
+	pub := state.Publication{
+		Status:   "posted",
+		ReviewID: rec.ReviewID,
+		HTMLURL:  rec.HTMLURL,
+	}
+	pev := state.AttemptEvent{
+		Ev:      state.EvPublished,
+		ID:      v.ID,
+		At:      e.clock.Now(),
+		DraftID: draftID,
+		Publish: &pub,
+	}
+	if err := e.store.AppendAttempt(pev); err != nil {
+		e.logf("reconcile publish event %s: %v", v.ID, err)
+		return
+	}
+	pubCopy := pub
+	v.Publish = &pubCopy
+	if key, err := state.ParsePRKey(v.PR); err == nil {
+		if pr, ok := e.prs[key]; ok {
+			pr.dirty = true
+		}
 	}
 }
 

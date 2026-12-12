@@ -82,31 +82,61 @@ func (e *Engine) buildPRView(pr *prState) *PRView {
 	return view
 }
 
-func (e *Engine) lastFinished(key state.PRKey) *AttemptView {
-	keyText := key.String()
-	for i := len(e.order) - 1; i >= 0; i-- {
-		view := e.attempts[e.order[i]]
-		if view == nil || view.PR != keyText || view.Outcome == "" {
-			continue
-		}
-		out := *view
-		return &out
+// indexStartedAttempt maintains the position of the newest occurrence so
+// history cursors keep their original newest-start-first meaning.
+func (e *Engine) indexStartedAttempt(view *AttemptView) {
+	if e.attemptPositions == nil {
+		e.attemptPositions = make(map[string]int)
 	}
-	return nil
+	e.attemptPositions[view.ID] = len(e.order)
+	e.attempts[view.ID] = view
+	e.order = append(e.order, view.ID)
+}
+
+func (e *Engine) indexFinishedAttempt(pr *prState, view *AttemptView) {
+	if view.Outcome == "" {
+		return
+	}
+	position := e.attemptPositions[view.ID]
+	// Completions may be replayed out of order. Original history order is by
+	// started event position, not by completion timestamp.
+	if pr.lastFinishedID == "" || position > e.attemptPositions[pr.lastFinishedID] {
+		pr.lastFinishedID = view.ID
+	}
+	if view.DraftID != "" {
+		if e.lastByDraft == nil {
+			e.lastByDraft = make(map[string]string)
+		}
+		if prior := e.lastByDraft[view.DraftID]; prior == "" || position > e.attemptPositions[prior] {
+			e.lastByDraft[view.DraftID] = view.ID
+		}
+	}
+}
+
+func (e *Engine) lastFinished(key state.PRKey) *AttemptView {
+	pr := e.prs[key]
+	if pr == nil || pr.lastFinishedID == "" {
+		return nil
+	}
+	out := *e.attempts[pr.lastFinishedID]
+	return &out
 }
 
 func (e *Engine) attemptsPage(beforeID string, limit int) []AttemptView {
-	out := []AttemptView{}
-	started := beforeID == ""
-	for i := len(e.order) - 1; i >= 0 && (limit <= 0 || len(out) < limit); i-- {
-		id := e.order[i]
-		if !started {
-			if id == beforeID {
-				started = true
-			}
-			continue
+	end := len(e.order)
+	if beforeID != "" {
+		var ok bool
+		if end, ok = e.attemptPositions[beforeID]; !ok {
+			return []AttemptView{}
 		}
-		if view := e.attempts[id]; view != nil {
+	}
+	size := end
+	if limit > 0 {
+		size = min(size, limit)
+	}
+	out := make([]AttemptView, 0, size)
+	for i := end - 1; i >= 0 && (limit <= 0 || len(out) < limit); i-- {
+		if view := e.attempts[e.order[i]]; view != nil {
 			out = append(out, *view)
 		}
 	}

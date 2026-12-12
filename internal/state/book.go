@@ -22,13 +22,14 @@ type bookClaim struct {
 }
 
 type Book struct {
-	mu      sync.Mutex
-	store   *Store
-	now     func() time.Time
-	docs    map[PRKey]*PRDoc
-	ids     map[string]PRKey
-	claims  map[string]bookClaim
-	version int64
+	mu         sync.Mutex
+	store      *Store
+	now        func() time.Time
+	docs       map[PRKey]*PRDoc
+	ids        map[string]PRKey
+	claims     map[string]bookClaim
+	version    int64
+	draftIndex draftIndex
 }
 
 func OpenBook(s *Store, now func() time.Time) (*Book, error) {
@@ -59,6 +60,7 @@ func OpenBook(s *Store, now func() time.Time) (*Book, error) {
 		copy := doc
 		b.docs[doc.Key] = &copy
 	}
+	b.rebuildDraftIndex()
 	return b, nil
 }
 
@@ -162,7 +164,9 @@ func (t *bookTx) commit() error {
 		if err := t.book.store.SavePR(*doc); err != nil {
 			return err
 		}
-		t.book.docs[key] = clonePRDoc(doc)
+		saved := clonePRDoc(doc)
+		t.book.draftIndex.replaceDocument(t.book.docs[key], saved)
+		t.book.docs[key] = saved
 		t.book.version++
 	}
 	return nil
@@ -911,36 +915,15 @@ func (b *Book) SetPRFindingStatus(repo string, number int, findingID, status, he
 }
 
 func (b *Book) ListDraftSummaries(limit int, beforeCreatedAt int64, beforeID string) ([]store.DraftSummary, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	type item struct {
-		draft   store.Draft
-		posting bool
+	rows := b.draftHistoryPage(limit, beforeCreatedAt, beforeID)
+	if len(rows) == 0 {
+		return nil, nil
 	}
-	var items []item
-	nowMs := b.now().UnixMilli()
-	for _, doc := range b.docs {
-		for _, d := range doc.Drafts {
-			ms := d.CreatedAt.UnixMilli()
-			if beforeCreatedAt > 0 && !(ms < beforeCreatedAt || (ms == beforeCreatedAt && d.ID > beforeID)) {
-				continue
-			}
-			items = append(items, item{draft: d, posting: b.claimActive(d.ID, nowMs)})
-		}
-	}
-	sort.Slice(items, func(i, j int) bool {
-		a, c := items[i].draft.CreatedAt.UnixMilli(), items[j].draft.CreatedAt.UnixMilli()
-		if a != c {
-			return a > c
-		}
-		return items[i].draft.ID < items[j].draft.ID
-	})
-	var out []store.DraftSummary
-	for _, it := range items {
-		if limit > 0 && len(out) >= limit {
-			break
-		}
-		sum := store.SummarizeDraft(it.draft, it.posting)
+	// The saved documents are immutable, so only the page selection and the
+	// sampling of transient posting claims need the Book mutex.
+	out := make([]store.DraftSummary, 0, len(rows))
+	for _, row := range rows {
+		sum := store.SummarizeDraft(*row.draft, row.posting)
 		if sum.RetryDrops != nil {
 			drops := make([]string, len(sum.RetryDrops))
 			copy(drops, sum.RetryDrops)
