@@ -201,12 +201,12 @@ func TestTickerNavigatesToScopedWork(t *testing.T) {
 	m := NewModel(&fakeClient{})
 	m.SetActivePage(PageConfig)
 	m.searchQuery = "old"
-	m.enqueueAdvOpen = true
+	m.enqueueAdvOpen, m.enqueuePR = true, "other/repo#89"
 	v := ui.NewTester(func(c *ui.Context) { m.tickerMetric(c, "error", 3, dohnaCoral) }, 400, 60)
 	if err := v.Click(m.Text("error")); err != nil {
 		t.Fatal(err)
 	}
-	if m.ActivePage() != PageWorkbench || m.WBMode() != wbModePRs || m.filterTab != 3 || m.searchQuery != "" || m.enqueueAdvOpen {
+	if m.ActivePage() != PageWorkbench || m.WBMode() != wbModePRs || m.filterTab != 3 || m.searchQuery != "" || m.enqueueAdvOpen || m.enqueuePR != "other/repo#89" {
 		t.Fatal("status shortcut did not show failed PRs")
 	}
 }

@@ -137,6 +137,7 @@ func (m *Model) emptyReview(c *ui.Context, msg string) {
 			case "inboxEmpty":
 				if dohnaButton(c, m.Text("wbModePRs"), variantCyan).AlignSelf(ui.Start).Clicked() {
 					m.searchQuery, m.filterTab = "", 0
+					m.returnToList()
 					m.SetWBMode(wbModePRs)
 				}
 			}

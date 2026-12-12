@@ -507,9 +507,11 @@ func (m *Model) findingCard(c *ui.Context, draftID string, f finding.Finding, ke
 				}
 				if f.Path != "" {
 					ref := fmt.Sprintf("%s:%d-%d", f.Path, f.StartLine, f.EndLine)
-					ui.Text(c, ref).FontSize(11.5).Bold().TextColor(pal.link()).MaxLines(1).Ellipsis("...").Tooltip(ref)
+					ui.Text(c, ref).FontSize(11.5).Bold().TextColor(pal.link()).
+						Grow(1).Shrink(1).Basis(0).MinWidth(0).MaxLines(1).Ellipsis("...").Tooltip(ref)
+				} else {
+					ui.Spacer(c)
 				}
-				ui.Spacer(c)
 				if !isPostableKind(f.Kind) {
 					dohnaSticker(c, m.Text("localOnly"), pal.InputBg, pal.Muted, 0)
 				} else if canManage {
@@ -718,12 +720,15 @@ func (m *Model) publishDialog(c *ui.Context) {
 	if posting {
 		title = m.Text("publishingDraft")
 	}
+	// The preview gets the remaining space; keep the panel and its actions
+	// inside the usable window at both normal and scaled display sizes.
+	width, height := c.Size()
+	const margin = 16
 	ui.DialogBase(c, &open, func(backdrop, panel ui.Element) {
 		backdrop.Background(dohnaInk.Alpha(0.76))
-		w, h := c.Size()
 		panel.
-			Width(min(820, w-24)).
-			Height(min(600, h-24)).
+			Width(min(820, max(1, width-2*margin))).
+			Height(min(600, max(1, height-2*margin))).
 			Background(pal.Surface).
 			Border(2, dohnaMagenta).
 			Shadow(6, 6, 0, 0, dohnaYellow).
@@ -746,7 +751,7 @@ func (m *Model) publishDialog(c *ui.Context) {
 					ui.Text(c, title).FontSize(16).Bold().TextColor(dohnaPureWhite)
 				})
 
-			ui.Column(c).Grow(1).Padding(16).Gap(12).Children(func() {
+			ui.Column(c).Grow(1).MinHeight(0).Padding(16).Gap(12).Children(func() {
 				ui.Row(c).Gap(10).AlignItems(ui.Center).Wrap().Shrink(0).Children(func() {
 					dohnaCodePill(c, fmt.Sprintf("%s#%d", confirm.repo, confirm.number))
 					dohnaCodePill(c, fmt.Sprintf(m.Text("publishHead"), head))
@@ -759,6 +764,7 @@ func (m *Model) publishDialog(c *ui.Context) {
 				}
 				ui.Scroll(c).
 					Grow(1).
+					MinHeight(0).
 					Background(pal.Canvas).
 					Border(1, pal.BorderStrong).
 					Children(func() {
@@ -773,7 +779,7 @@ func (m *Model) publishDialog(c *ui.Context) {
 				id, url := m.publishDialogReceipt(confirm)
 				m.reviewReceiptLink(c, id, url)
 
-				ui.Row(c).Gap(10).AlignItems(ui.Center).Shrink(0).Children(func() {
+				ui.Row(c).Gap(10).AlignItems(ui.Center).Wrap().Shrink(0).Children(func() {
 					ui.Spacer(c)
 					if dohnaButton(c, m.Text("cancel"), variantSecondary).Disabled(posting && confirm.intentID == "").Clicked() {
 						m.cancelPublish(confirm)

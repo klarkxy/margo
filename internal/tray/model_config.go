@@ -368,13 +368,14 @@ func (m *Model) SetWBMode(mode int) {
 	m.mu.Unlock()
 }
 
+// JumpToPR is a view action; OS notifications use OpenNotification instead.
 func (m *Model) JumpToPR(repo string, number int) {
 	m.Select(repo, number)
 	m.mu.Lock()
 	m.activePage = PageWorkbench
 	m.wbMode = wbModePRs
 	m.searchQuery, m.filterTab = "", 0
-	m.compactDetail = true
+	m.compactDetail, m.enqueueAdvOpen = true, false
 	m.mu.Unlock()
 	if m.Redraw != nil {
 		m.Redraw()
