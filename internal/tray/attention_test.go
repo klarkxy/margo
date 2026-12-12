@@ -3,8 +3,10 @@ package tray
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
@@ -34,11 +36,11 @@ func TestAttentionItemsPrecedenceAndOrdering(t *testing.T) {
 		number int
 	}
 	want := []gotKey{
+		{AttentionPublish, "a/r", 1},
+		{AttentionPublish, "b/r", 4},
+		{AttentionDraft, "z/r", 9},
 		{AttentionFailed, "a/r", 3},
 		{AttentionFailed, "a/r", 2},
-		{AttentionFailed, "b/r", 4},
-		{AttentionPublish, "a/r", 1},
-		{AttentionDraft, "z/r", 9},
 		{AttentionAccess, "x/r", 0},
 	}
 	if len(got) != len(want) {
@@ -53,8 +55,8 @@ func TestAttentionItemsPrecedenceAndOrdering(t *testing.T) {
 	for _, attention := range got {
 		if attention.Repo == "b/r" && attention.Number == 4 {
 			seen++
-			if attention.Kind != AttentionFailed {
-				t.Fatalf("error+draft PR kind = %s, want failed", attention.Kind)
+			if attention.Kind != AttentionPublish || !slices.Equal(attention.Secondary, []AttentionKind{AttentionDraft, AttentionFailed}) {
+				t.Fatalf("PR = %s with secondary %v, want publishing then draft and failed", attention.Kind, attention.Secondary)
 			}
 		}
 	}
@@ -242,5 +244,72 @@ func TestRetryAllMovedFromTopBarToFailedGroupHeader(t *testing.T) {
 	top := ui.NewTester(func(c *ui.Context) { m.topBar(c, api.Status{Language: "en"}, true, "") }, 900, 80)
 	if top.HasText(m.Text("retryAll")) {
 		t.Fatalf("top bar still offers retryAll: %q", top.Texts())
+	}
+}
+
+func TestAttentionOrdersSameActionByRecency(t *testing.T) {
+	now := time.Now()
+	items := attentionItems([]RepoGroup{{Items: []PRItem{
+		{Repo: "a/r", Number: 99, HasDraft: true, Summary: store.DraftSummary{CreatedAt: now.Add(-time.Hour)}},
+		{Repo: "z/r", Number: 1, HasDraft: true, Summary: store.DraftSummary{CreatedAt: now}},
+	}}}, nil)
+	if len(items) != 2 || items[0].Repo != "z/r" {
+		t.Fatalf("latest draft review did not come first: %+v", items)
+	}
+}
+
+func TestWorkbenchOffersAllActionsOnOnePRWithoutPublishingOnClick(t *testing.T) {
+	pending, open := draft("pending-draft"), draft("open-draft")
+	pending.HeadSHA, open.HeadSHA = "previous-head", "head"
+	pending.PublishIntent = &store.PublishIntent{ID: "receipt-to-check"}
+	view := errorPRView("o/r", 7, "recent-failure")
+	view.Last.ErrorClass = policy.ErrClassProviderRejected
+	f := &fakeClient{
+		status: api.Status{Language: "en"},
+		prs:    []engine.PRView{view},
+		drafts: []store.Draft{pending, open},
+	}
+	m := NewModel(f)
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	status, attempts, prs, drafts, _, _, _ := m.refreshSnapshot()
+	got := attentionItems(m.groupsFor(attempts, prs, drafts), status.RepoAccess)
+	if len(got) != 1 || got[0].Kind != AttentionPublish ||
+		!slices.Equal(got[0].Secondary, []AttentionKind{AttentionDraft, AttentionFailed}) {
+		t.Fatalf("expected one PR with three actions: %+v", got)
+	}
+	tt := ui.NewTester(m.View, 1180, 760)
+	for _, key := range []string{"attnDoPublish", "attnDoDraft", "suggestModel", "errClass_provider_rejected", "retryAll"} {
+		if !tt.HasText(m.Text(key)) {
+			t.Fatalf("aggregated workbench missing %s (%q): %q", key, m.Text(key), tt.Texts())
+		}
+	}
+	const ref = "o/r#7"
+	click := func(label string) {
+		t.Helper()
+		rect, ok := tt.Find(label)
+		if !ok {
+			t.Fatalf("missing action %q: %q", label, tt.Texts())
+		}
+		tt.ClickAt(rect.X+rect.W/2, rect.Y+rect.H/2)
+	}
+	click(m.Text("attnDoDraft"))
+	if repo, number := m.Selection(); repo != "o/r" || number != 7 {
+		t.Fatalf("draft action did not select %s: %s#%d", ref, repo, number)
+	}
+	click(m.Text("attnDoPublish"))
+	waitPhaseB(t, func() bool {
+		opened, id, _, _ := m.ConfirmState()
+		return opened && id == pending.ID
+	})
+	if confirm := m.publishState(); confirm == nil || confirm.intentID != pending.PublishIntent.ID {
+		t.Fatalf("expected to preview the stored intent: %#v", confirm)
+	}
+	f.mu.Lock()
+	postCalls, reconciling := f.postCalls, len(f.reconciled)
+	f.mu.Unlock()
+	if postCalls != 0 || reconciling != 0 {
+		t.Fatalf("preview unexpectedly wrote a review: post=%d reconcile=%d", postCalls, reconciling)
 	}
 }
