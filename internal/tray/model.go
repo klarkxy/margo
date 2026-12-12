@@ -460,7 +460,8 @@ type Model struct {
 
 	cfgFormInit       bool
 	cfgDirty          bool
-	cfgEditRev        uint64
+	cfgEditRev        uint64 // protects all form inputs from stale snapshots
+	cfgDraftRev       uint64 // tracks only changes to the configuration submitted by Apply
 	cfgSavedKey       string
 	cfgApplyErr       error  // guarded by mu
 	cfgApplyErrRev    uint64 // guarded by mu

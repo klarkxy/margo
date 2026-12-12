@@ -2,6 +2,7 @@ package tray
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -179,6 +180,9 @@ func TestRepoPathFieldStaysOpenWhileEditingAndStagesOnBlur(t *testing.T) {
 	}
 	if err := view.Click("+"); err != nil {
 		t.Fatalf("blur by opening manual-add card: %v", err)
+	}
+	if m.editingRepoPaths["acme/app"] {
+		t.Fatal("blur did not finish editing the repository path before Apply")
 	}
 	if f.saveCalls != 0 || !m.cfgDirty || m.cfgForm.Repos[0].Path != "x" {
 		t.Fatalf("blur did not preserve the draft: calls=%d repos=%#v", f.saveCalls, m.cfgForm.Repos)
@@ -473,5 +477,72 @@ func TestUnchangedFocusedFieldDoesNotClearOtherDraftEdits(t *testing.T) {
 	view.Frame()
 	if len(m.cfgForm.Repos) != 1 || m.cfgForm.Repos[0].Name != "acme/added" {
 		t.Fatal("background refresh replaced the repository draft")
+	}
+}
+
+func TestDetachedRepoFormDoesNotHideConfigApplyFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name, concurrency, message string
+		serverError                bool
+	}{
+		{"validation", "-2", `invalid concurrency "-2": expected a non-negative integer`, false},
+		{"server", "3", "settings save rejected", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, f := settingsStep4Fixture(t, false)
+			m.SetActivePage(PageConfig)
+			m.SetConfigSubPage(ConfigSubReview)
+			redraw := make(chan struct{}, 1)
+			if tc.serverError {
+				f.saveErr = errors.New(tc.message)
+				m.Redraw = func() { redraw <- struct{}{} }
+			}
+			view := ui.NewTester(m.View, 1180, 1300)
+			m.cfgForm.Concurrency = tc.concurrency
+			m.stageConfigEdit()
+			clickConfigApply(t, m, view)
+			if tc.serverError {
+				select {
+				case <-redraw:
+				case <-time.After(time.Second):
+					t.Fatal("daemon Apply failure did not complete")
+				}
+			}
+			view.Frame()
+			message := fmt.Sprintf(m.Text("cfgApplyFailed"), tc.message)
+			if !view.HasText(message) {
+				t.Fatalf("Apply failure not visible: %q", view.Texts())
+			}
+			m.SetActivePage(PageRepos)
+			view.Frame()
+			if err := view.Click("+"); err != nil {
+				t.Fatal(err)
+			}
+			editRev, draftRev := m.cfgEditRev, m.cfgDraftRev
+			clickTestFieldPlaceholder(t, view, "owner/repo")
+			view.Type("acme")
+			view.Frame()
+			if m.cfgForm.NewRepoName != "acme" || m.cfgEditRev <= editRev || m.cfgDraftRev != draftRev {
+				t.Fatal("detached repo input must advance form protection but not the submitted draft")
+			}
+			if m.cfgForm.Concurrency != tc.concurrency || !view.HasText(message) {
+				t.Fatalf("unrelated typing hid a still-relevant Apply failure: %q", view.Texts())
+			}
+			if !tc.serverError {
+				m.SetActivePage(PageConfig)
+				view.Frame()
+				if !m.hasConfigFieldError("concurrency") || !view.HasText(tc.message) {
+					t.Fatal("unrelated typing hid the inline field validation message")
+				}
+			}
+			m.SetActivePage(PageRepos)
+			view.Frame()
+			clickTestFieldPlaceholder(t, view, "org-or-user")
+			view.Type("acme")
+			view.Frame()
+			if m.cfgDraftRev <= draftRev || m.configApplyError() != nil || view.HasText(message) {
+				t.Fatal("editing the submitted draft did not dismiss the previous Apply failure")
+			}
+		})
 	}
 }

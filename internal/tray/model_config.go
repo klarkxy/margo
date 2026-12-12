@@ -538,16 +538,16 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 func (m *Model) configApplyError() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.cfgApplyErrRev != m.cfgEditRev {
+	if m.cfgApplyErrRev != m.cfgDraftRev {
 		return nil
 	}
 	return m.cfgApplyErr
 }
 
-func (m *Model) recordConfigApplyError(err error, editRev uint64) {
+func (m *Model) recordConfigApplyError(err error, draftRev uint64) {
 	m.mu.Lock()
 	m.cfgApplyErr = err
-	m.cfgApplyErrRev = editRev
+	m.cfgApplyErrRev = draftRev
 	m.mu.Unlock()
 }
 
@@ -556,7 +556,7 @@ func (m *Model) prepareConfigSave(cfg store.Config, revision string) func(contex
 }
 
 func (m *Model) prepareConfigSaveWithFeedback(cfg store.Config, revision string, apply bool) func(context.Context) error {
-	editRev := m.cfgEditRev
+	editRev, draftRev := m.cfgEditRev, m.cfgDraftRev
 	m.cfgSavedKey = ""
 	m.mu.Lock()
 	m.cfgApplyErr = nil
@@ -568,14 +568,16 @@ func (m *Model) prepareConfigSaveWithFeedback(cfg store.Config, revision string,
 		m.pendingCfg = nil
 	}
 	m.mu.Unlock()
-	return func(ctx context.Context) error { return m.saveConfig(ctx, cfg, revision, seq, formGen, editRev, apply) }
+	return func(ctx context.Context) error {
+		return m.saveConfig(ctx, cfg, revision, seq, formGen, editRev, draftRev, apply)
+	}
 }
 
-func (m *Model) saveConfig(ctx context.Context, cfg store.Config, revision string, seq, formGen, editRev uint64, apply bool) (saveErr error) {
+func (m *Model) saveConfig(ctx context.Context, cfg store.Config, revision string, seq, formGen, editRev, draftRev uint64, apply bool) (saveErr error) {
 	defer func() {
 		m.mu.Lock()
 		if apply && saveErr != nil && seq == m.cfgSaveSeq && formGen == m.cfgFormGen {
-			m.cfgApplyErr, m.cfgApplyErrRev = saveErr, editRev
+			m.cfgApplyErr, m.cfgApplyErrRev = saveErr, draftRev
 		}
 		if m.cfgSaveInFlight > 0 {
 			m.cfgSaveInFlight--
@@ -875,6 +877,7 @@ func (m *Model) hasIncompleteWatchedRepo() bool {
 
 func (m *Model) markConfigEdited() {
 	m.cfgEditRev++
+	m.cfgDraftRev++
 	m.cfgDirty = true
 	m.cfgSavedKey = ""
 	m.mu.Lock()
@@ -986,9 +989,8 @@ func (m *Model) saveForm() {
 	if err == nil {
 		err = validateConfigDraft(cfg)
 	}
-	editRev := m.cfgEditRev
 	if err != nil {
-		m.recordConfigApplyError(err, editRev)
+		m.recordConfigApplyError(err, m.cfgDraftRev)
 		return
 	}
 	m.Run(m.prepareConfigSaveWithFeedback(cfg, m.cfgRevision, true))
