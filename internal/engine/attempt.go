@@ -71,8 +71,7 @@ func (e *Engine) startAttempt(pr *prState, now time.Time) bool {
 		ID: attempt.ID, PR: pr.key.String(), Head: head, Trigger: attempt.Trigger,
 		Retry: attempt.Retry, Params: paramsCopy, StartedAt: now,
 	}
-	e.attempts[attempt.ID] = view
-	e.order = append(e.order, attempt.ID)
+	e.indexStartedAttempt(view)
 	cfg := e.cfg
 	go func() {
 		result := e.executor.Run(attemptCtx, cfg, attempt, func(p Progress) {
@@ -225,6 +224,7 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	view.LogDir = result.LogDir
 	view.Usage = result.Usage
 	view.Perf = result.Perf
+	e.indexFinishedAttempt(pr, view)
 	pr.summaries = append(pr.summaries, policy.AttemptSummary{
 		ID: id, Head: head, Trigger: ra.attempt.Trigger, Retry: ra.attempt.Retry,
 		RequestID: ra.attempt.RequestID,

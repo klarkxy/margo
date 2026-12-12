@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -112,4 +113,60 @@ func TestTrayDraftsFallsBackOnlyWhenPendingEndpointIsMissing(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPendingDraftETagTracksMembershipAndPosting(t *testing.T) {
+	f := newAPIFixture(t)
+	book := f.harness.Book
+	draft := store.Draft{Owner: "o", Repo: "r", Number: 1, HeadSHA: strings.Repeat("a", 40)}
+	if err := book.SaveDraft(&draft); err != nil {
+		t.Fatal(err)
+	}
+	get := func(etag string, status, total int, posting bool) string {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "http://"+f.addr+"/api/pending-drafts?limit=1", nil)
+		req.Header.Set("Authorization", "Bearer "+f.token)
+		if etag != "" {
+			req.Header.Set("If-None-Match", etag)
+		}
+		w := httptest.NewRecorder()
+		f.handler().ServeHTTP(w, req)
+		if w.Code != status {
+			t.Fatalf("GET status=%d, want %d: %s", w.Code, status, w.Body)
+		}
+		if status == http.StatusNotModified {
+			if w.Body.Len() != 0 {
+				t.Fatalf("cached pending page has a response body: %s", w.Body)
+			}
+			return etag
+		}
+		gotTag := w.Header().Get("ETag")
+		if gotTag == "" || gotTag == etag {
+			t.Fatalf("changed draft snapshot has missing or unchanged ETag %q", gotTag)
+		}
+		var page PendingDraftPage
+		if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil {
+			t.Fatal(err)
+		}
+		if page.Total != total || len(page.Drafts) != total || (total != 0 && page.Drafts[0].Posting != posting) {
+			t.Fatalf("unexpected page %+v", page)
+		}
+		return gotTag
+	}
+	etag := get("", http.StatusOK, 1, false)
+	get(etag, http.StatusNotModified, 0, false)
+	_, token, err := book.ClaimDraft(draft.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	etag = get(etag, http.StatusOK, 1, true)
+	if err := book.ReleaseDraft(draft.ID, token); err != nil {
+		t.Fatal(err)
+	}
+	etag = get(etag, http.StatusOK, 1, false)
+	if err := book.DiscardDraft(draft.ID); err != nil {
+		t.Fatal(err)
+	}
+	etag = get(etag, http.StatusOK, 0, false)
+	get(etag, http.StatusNotModified, 0, false)
 }

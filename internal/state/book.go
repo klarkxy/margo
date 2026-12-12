@@ -22,13 +22,14 @@ type bookClaim struct {
 }
 
 type Book struct {
-	mu      sync.Mutex
-	store   *Store
-	now     func() time.Time
-	docs    map[PRKey]*PRDoc
-	ids     map[string]PRKey
-	claims  map[string]bookClaim
-	version int64
+	mu         sync.Mutex
+	store      *Store
+	now        func() time.Time
+	docs       map[PRKey]*PRDoc
+	ids        map[string]PRKey
+	claims     map[string]bookClaim
+	version    int64
+	draftIndex draftIndex
 }
 
 func OpenBook(s *Store, now func() time.Time) (*Book, error) {
@@ -59,6 +60,7 @@ func OpenBook(s *Store, now func() time.Time) (*Book, error) {
 		copy := doc
 		b.docs[doc.Key] = &copy
 	}
+	b.rebuildDraftIndex()
 	return b, nil
 }
 
@@ -162,7 +164,9 @@ func (t *bookTx) commit() error {
 		if err := t.book.store.SavePR(*doc); err != nil {
 			return err
 		}
-		t.book.docs[key] = clonePRDoc(doc)
+		saved := clonePRDoc(doc)
+		t.book.draftIndex.replaceDocument(t.book.docs[key], saved)
+		t.book.docs[key] = saved
 		t.book.version++
 	}
 	return nil
@@ -968,55 +972,32 @@ func (b *Book) SetPRFindingStatus(repo string, number int, findingID, status, he
 }
 
 func (b *Book) ListDraftSummaries(limit int, beforeCreatedAt int64, beforeID string) ([]store.DraftSummary, error) {
-	summaries, _, _ := b.listDraftSummaries(limit, beforeCreatedAt, beforeID, false)
-	return summaries, nil
+	rows, _, _ := b.draftPage(limit, beforeCreatedAt, beforeID, false)
+	return summarizeDraftPage(rows), nil
 }
 
 // ListPendingDraftSummaries counts matching items before the cursor and page
 // limit are applied. The total is a point-in-time count of all pending drafts.
 func (b *Book) ListPendingDraftSummaries(limit int, beforeCreatedAt int64, beforeID string) ([]store.DraftSummary, int, string) {
-	return b.listDraftSummaries(limit, beforeCreatedAt, beforeID, true)
+	rows, total, more := b.draftPage(limit, beforeCreatedAt, beforeID, true)
+	out := summarizeDraftPage(rows)
+	var next string
+	if more {
+		last := out[len(out)-1]
+		next = fmt.Sprintf("%d:%s", last.CreatedAt.UnixMilli(), last.ID)
+	}
+	return out, total, next
 }
 
-func (b *Book) listDraftSummaries(limit int, beforeCreatedAt int64, beforeID string, pendingOnly bool) ([]store.DraftSummary, int, string) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	type item struct {
-		draft   store.Draft
-		posting bool
+func summarizeDraftPage(rows []draftPageRow) []store.DraftSummary {
+	if len(rows) == 0 {
+		return nil
 	}
-	var items []item
-	totalPending := 0
-	nowMs := b.now().UnixMilli()
-	for _, doc := range b.docs {
-		for _, d := range doc.Drafts {
-			if pendingOnly {
-				if !store.NeedsDraftAttention(d.Status, d.PublishIntent != nil) {
-					continue
-				}
-				totalPending++
-			}
-			ms := d.CreatedAt.UnixMilli()
-			if (beforeCreatedAt > 0 || pendingOnly && beforeID != "") &&
-				!(ms < beforeCreatedAt || (ms == beforeCreatedAt && d.ID > beforeID)) {
-				continue
-			}
-			items = append(items, item{draft: d, posting: b.claimActive(d.ID, nowMs)})
-		}
-	}
-	sort.Slice(items, func(i, j int) bool {
-		a, c := items[i].draft.CreatedAt.UnixMilli(), items[j].draft.CreatedAt.UnixMilli()
-		if a != c {
-			return a > c
-		}
-		return items[i].draft.ID < items[j].draft.ID
-	})
-	var out []store.DraftSummary
-	for _, it := range items {
-		if limit > 0 && len(out) >= limit {
-			break
-		}
-		sum := store.SummarizeDraft(it.draft, it.posting)
+	// The saved documents are immutable, so summaries can be built without
+	// holding the Book mutex after the page and transient claims are selected.
+	out := make([]store.DraftSummary, 0, len(rows))
+	for _, row := range rows {
+		sum := store.SummarizeDraft(*row.draft, row.posting)
 		if sum.RetryDrops != nil {
 			drops := make([]string, len(sum.RetryDrops))
 			copy(drops, sum.RetryDrops)
@@ -1024,12 +1005,7 @@ func (b *Book) listDraftSummaries(limit int, beforeCreatedAt int64, beforeID str
 		}
 		out = append(out, sum)
 	}
-	var next string
-	if pendingOnly && limit > 0 && len(items) > limit {
-		last := out[len(out)-1]
-		next = fmt.Sprintf("%d:%s", last.CreatedAt.UnixMilli(), last.ID)
-	}
-	return out, totalPending, next
+	return out
 }
 
 func (b *Book) DraftsVersion() string {

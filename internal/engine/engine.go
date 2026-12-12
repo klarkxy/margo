@@ -127,15 +127,16 @@ type prState struct {
 	checksAt       time.Time
 	checksInFlight bool
 
-	summaries  []policy.AttemptSummary
-	decision   policy.Decision
-	running    *runningAttempt
-	publishing bool
-	ready      bool
-	readyAt    time.Time
-	timerStop  func() bool
-	view       *PRView
-	dirty      bool
+	summaries      []policy.AttemptSummary
+	lastFinishedID string
+	decision       policy.Decision
+	running        *runningAttempt
+	publishing     bool
+	ready          bool
+	readyAt        time.Time
+	timerStop      func() bool
+	view           *PRView
+	dirty          bool
 }
 
 type Snapshot struct {
@@ -215,6 +216,8 @@ type Engine struct {
 	prs                  map[state.PRKey]*prState
 	attempts             map[string]*AttemptView
 	order                []string
+	attemptPositions     map[string]int
+	lastByDraft          map[string]string
 	watchStarts          []time.Time
 	polling              bool
 	pollTimer            func() bool

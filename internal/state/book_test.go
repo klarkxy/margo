@@ -467,6 +467,10 @@ func TestBookFailedSaveLeavesMemoryUnchanged(t *testing.T) {
 	if err != nil || loaded.Status != store.DraftOpen {
 		t.Fatalf("original draft mutated after failed save: %q %v", loaded.Status, err)
 	}
+	pending, total, next := book.ListPendingDraftSummaries(1, 0, "")
+	if total != 1 || next != "" || len(pending) != 1 || pending[0].ID != d.ID {
+		t.Fatalf("failed save mutated pending index: %+v, total=%d, next=%q", pending, total, next)
+	}
 }
 
 func TestBookOpenBookDuplicateIDError(t *testing.T) {
