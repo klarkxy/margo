@@ -13,7 +13,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -290,94 +289,6 @@ func resolveAPIProvider(ctx context.Context, cfg store.Config, name string) (llm
 		}
 	}
 	return llm.Provider{}, fmt.Errorf("%w: provider %s", errNotFound, name)
-}
-
-func sameRepoConfigSlot(a, b store.RepoConfig) bool {
-	if a.Name != "" && b.Name != "" && strings.EqualFold(a.Name, b.Name) {
-		return true
-	}
-	return a.Path != "" && b.Path != "" && filepath.Clean(a.Path) == filepath.Clean(b.Path)
-}
-
-func validateChangedModelSelections(previous, next store.Config) error {
-	validate := func(slot, before, after string) error {
-		if after == "" || after == before {
-			return nil
-		}
-		if err := llm.ValidateModelSelection(next, after); err != nil {
-			return fmt.Errorf("%w: %s: %w", store.ErrInvalidConfig, slot, err)
-		}
-		return nil
-	}
-	if err := validate("model", previous.Model, next.Model); err != nil {
-		return err
-	}
-	for i := range next.Repos {
-		before := ""
-		if i < len(previous.Repos) {
-			before = previous.Repos[i].Model
-		}
-		if next.Repos[i].Model != before {
-			for _, old := range previous.Repos {
-				if sameRepoConfigSlot(old, next.Repos[i]) {
-					before = old.Model
-					break
-				}
-			}
-		}
-		if err := validate(fmt.Sprintf("repos[%d].model", i), before, next.Repos[i].Model); err != nil {
-			return err
-		}
-	}
-	for i := range next.People {
-		before := ""
-		if i < len(previous.People) {
-			before = previous.People[i].Model
-		}
-		if next.People[i].Model != before {
-			for _, old := range previous.People {
-				if strings.EqualFold(old.Login, next.People[i].Login) {
-					before = old.Model
-					break
-				}
-			}
-		}
-		if err := validate(fmt.Sprintf("people[%d].model", i), before, next.People[i].Model); err != nil {
-			return err
-		}
-	}
-	for name, pool := range next.Pools {
-		prevPool, existed := previous.Pools[name]
-		for j, member := range pool.Models {
-			before := ""
-			if existed && j < len(prevPool.Models) {
-				before = prevPool.Models[j]
-			} else if existed && slices.Contains(prevPool.Models, member) {
-				before = member
-			}
-			if err := validate(fmt.Sprintf("pools[%q].models[%d]", name, j), before, member); err != nil {
-				return err
-			}
-		}
-	}
-	for i := range next.Routes {
-		before := ""
-		if i < len(previous.Routes) {
-			before = previous.Routes[i].Model
-		}
-		if next.Routes[i].Model != before && next.Routes[i].Name != "" {
-			for _, old := range previous.Routes {
-				if strings.EqualFold(old.Name, next.Routes[i].Name) {
-					before = old.Model
-					break
-				}
-			}
-		}
-		if err := validate(fmt.Sprintf("routes[%d].model", i), before, next.Routes[i].Model); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func deleteRemovedProviderKeys(previous, next store.Config) {
@@ -1052,7 +963,7 @@ func NewServer(b Backend) *Handler {
 				}
 			}
 		}
-		if err := validateChangedModelSelections(previous, next); err != nil {
+		if err := store.ValidateModelTransition(previous, next); err != nil {
 			writeError(w, err)
 			return
 		}

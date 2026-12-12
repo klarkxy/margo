@@ -141,3 +141,13 @@ func TestConfigExplain(t *testing.T) {
 		t.Errorf("flag model %#v", byKey["model"])
 	}
 }
+
+func TestConfigValidateReportsDanglingPoolProvider(t *testing.T) {
+	isolateConfigTest(t)
+	writeTestConfig(t, `{"model":"@daily","model_selections_migrated":true,"pools":{"daily":{"models":["missing/model"]}}}`)
+	var code int
+	out := captureStdout(t, func() { code = runConfig([]string{"validate"}) })
+	if code != 1 || !strings.Contains(out, "unknown model provider") {
+		t.Fatalf("config validation = %d, %q", code, out)
+	}
+}

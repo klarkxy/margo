@@ -539,6 +539,29 @@ func SaveConfigAtRevision(cfg Config, revision string) (string, error) {
 	if revision == "" {
 		return "", ErrConfigConflict
 	}
+	previous, current, err := readConfigRevision(nil, false)
+	if current != "" && revision != current {
+		return "", ErrConfigConflict
+	}
+	if err != nil {
+		// Structurally invalid files can be repaired with their exact revision.
+		path, pathErr := ConfigPath()
+		if pathErr != nil {
+			return "", pathErr
+		}
+		raw, rawRevision, readErr := readConfigData(path)
+		if readErr != nil {
+			return "", readErr
+		}
+		if rawRevision != revision {
+			return "", ErrConfigConflict
+		}
+		previous = Config{}
+		_ = json.Unmarshal(raw, &previous)
+	}
+	if err := ValidateModelTransition(previous, cfg); err != nil {
+		return "", err
+	}
 	return saveConfig(cfg, revision)
 }
 
