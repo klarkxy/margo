@@ -182,8 +182,16 @@ func relevantError(view engine.PRView, resolved map[string]bool) bool {
 	return attemptError(*last) || (publishFailed(*last) && !resolved[last.DraftID])
 }
 
-func canRetryAttempt(attempt engine.AttemptView, view engine.PRView, resolved map[string]bool) bool {
-	return attemptError(attempt) && relevantError(view, resolved) && view.Last != nil && view.Last.ID == attempt.ID
+// A failure can need attention without another model run being appropriate.
+// Publishing recovery works on the existing draft; a refusal needs its cause fixed.
+func canRetryPR(view engine.PRView) bool {
+	last := view.Last
+	return last != nil && attemptError(*last) && !publishFailed(*last) &&
+		last.ErrorClass != policy.ErrClassRefused && !prQueuedOrRetrying(view) && relevantError(view, nil)
+}
+
+func canRetryAttempt(attempt engine.AttemptView, view engine.PRView) bool {
+	return canRetryPR(view) && view.Last.ID == attempt.ID
 }
 
 func reviewedCurrentHead(view engine.PRView) bool {
@@ -1393,28 +1401,15 @@ func (m *Model) Resume(ctx context.Context) error {
 	return m.record(m.client.Resume(ctx))
 }
 
-func (m *Model) hasRelevantErrorPR() bool {
-	_, _, prs, drafts, _, _, _ := m.refreshSnapshot()
-	resolved := resolvedDrafts(drafts)
-	for _, view := range prs {
-		if relevantError(view, resolved) {
-			return true
-		}
-	}
-	return false
-}
-
 func (m *Model) RetryAll(ctx context.Context) error {
 	m.beginAction()
 	prs, err := m.client.PRs(ctx)
 	if err != nil {
 		return m.record(err)
 	}
-	_, _, _, drafts, _, _, _ := m.refreshSnapshot()
-	resolved := resolvedDrafts(drafts)
 	var errs []error
 	for _, view := range prs {
-		if !relevantError(view, resolved) {
+		if !canRetryPR(view) {
 			continue
 		}
 		if _, _, err := m.client.RequestReview(ctx, view.Key.String(), state.ReviewParams{}, "tray"); err != nil {

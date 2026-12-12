@@ -3,6 +3,7 @@ package tray
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -893,7 +894,7 @@ func (m *Model) inboxActiveStrip(c *ui.Context, running, queued int) {
 	}
 }
 
-func (m *Model) attentionGroupHeader(c *ui.Context, kind AttentionKind) {
+func (m *Model) attentionGroupHeader(c *ui.Context, kind AttentionKind, canRetryAll bool) {
 	pal := dohnaPal(c)
 	ui.Row(c).
 		Key("attention-kind:"+string(kind)).
@@ -908,7 +909,7 @@ func (m *Model) attentionGroupHeader(c *ui.Context, kind AttentionKind) {
 				Bold().
 				LetterSpacing(0.4).
 				TextColor(pal.Muted)
-			if kind == AttentionFailed && m.hasRelevantErrorPR() {
+			if kind == AttentionFailed && canRetryAll {
 				ui.Spacer(c)
 				if dohnaButtonSmall(c, m.Text("retryAll"), variantDanger).Clicked() {
 					m.Run(m.RetryAll)
@@ -1087,26 +1088,32 @@ func (m *Model) sidebarInbox(c *ui.Context, attention []Attention, attempts []en
 		return
 	}
 	selRepo, selNum := m.Selection()
+	canRetryAll := slices.ContainsFunc(prs, canRetryPR)
 	ui.Scroll(c).Grow(1).Children(func() {
 		ui.Column(c).Gap(8).Padding(0, 4, 8, 0).Children(func() {
 			lastKind := AttentionKind("")
 			failedGroup := false
+			retryHeader := func() {
+				// If every retryable error is on a card in an earlier group,
+				// offer the action under a failure header, not under repo access.
+				if !failedGroup && canRetryAll {
+					m.attentionGroupHeader(c, AttentionFailed, true)
+					failedGroup = true
+				}
+			}
 			for _, attention := range attention {
 				if attention.Kind != lastKind {
-					m.attentionGroupHeader(c, attention.Kind)
+					if attention.Kind == AttentionAccess {
+						retryHeader()
+					}
+					m.attentionGroupHeader(c, attention.Kind, canRetryAll)
 					lastKind = attention.Kind
 					failedGroup = failedGroup || lastKind == AttentionFailed
 				}
 				selected := attention.Kind != AttentionAccess && attention.Repo == selRepo && attention.Number == selNum
 				m.attentionCard(c, attention, selected)
 			}
-			// Failed work can appear solely as secondary rows. Keep the
-			// existing bulk recovery action reachable in that case.
-			if !failedGroup && m.hasRelevantErrorPR() {
-				if dohnaButtonSmall(c, m.Text("retryAll"), variantDanger).Clicked() {
-					m.Run(m.RetryAll)
-				}
-			}
+			retryHeader()
 		})
 	})
 }
@@ -1149,7 +1156,7 @@ func (m *Model) sidebarJobsQueue(c *ui.Context, attempts []engine.AttemptView, p
 				repo, number := attemptPRParts(attempt)
 				prKey := prKeyForParts(repo, number)
 				canInspect := reviewable[prKey]
-				canRetry := canRetryAttempt(attempt, prByKey[prKey], resolved)
+				canRetry := canRetryAttempt(attempt, prByKey[prKey])
 				m.queueAttemptCard(c, attempt, canInspect, canRetry)
 			}
 			if shown == 0 {

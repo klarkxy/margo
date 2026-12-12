@@ -127,7 +127,7 @@ func (m *Model) validSuggestion(s suggestion, view engine.PRView) suggestion {
 		if prIsClosed(view) {
 			return suggestNone
 		}
-		if view.Last != nil && canRetryAttempt(*view.Last, view, nil) {
+		if canRetryPR(view) {
 			return suggestRetry
 		}
 		return suggestReviewNow

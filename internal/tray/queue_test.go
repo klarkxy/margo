@@ -144,19 +144,19 @@ func TestAttemptRowsMoveRetryFromPRDetailToQueue(t *testing.T) {
 	if _, ok := queueView.AccessByRole(ui.RoleButton, m.Text("retry")); !ok {
 		t.Error("queue card lost the retry button for a retryable error attempt")
 	}
-	if canRetryAttempt(oldErr, errPR, nil) {
+	if canRetryAttempt(oldErr, errPR) {
 		t.Error("historical failed attempt should not be retryable")
 	}
 
 	runningPR := testPRView("o/r", 7)
 	runningPR.Running = &running
 	runningPR.Last = &latestErr
-	if canRetryAttempt(latestErr, runningPR, nil) {
+	if canRetryAttempt(latestErr, runningPR) {
 		t.Error("failed attempt should not be retryable while PR is running")
 	}
 	succeededPR := testPRView("o/r", 7)
 	succeededPR.Last = &succeeded
-	if canRetryAttempt(latestErr, succeededPR, nil) {
+	if canRetryAttempt(latestErr, succeededPR) {
 		t.Error("failed attempt should not be retryable after PR succeeded")
 	}
 

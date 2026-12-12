@@ -237,7 +237,7 @@ func TestRetryAllMovedFromTopBarToFailedGroupHeader(t *testing.T) {
 	if _, err := m.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	header := ui.NewTester(func(c *ui.Context) { m.attentionGroupHeader(c, AttentionFailed) }, 420, 60)
+	header := ui.NewTester(func(c *ui.Context) { m.attentionGroupHeader(c, AttentionFailed, canRetryPR(view)) }, 420, 60)
 	if _, ok := header.AccessByRole(ui.RoleButton, m.Text("retryAll")); !ok {
 		t.Fatalf("failed group header does not offer retryAll: %q", header.Texts())
 	}
@@ -311,5 +311,92 @@ func TestWorkbenchOffersAllActionsOnOnePRWithoutPublishingOnClick(t *testing.T) 
 	f.mu.Unlock()
 	if postCalls != 0 || reconciling != 0 {
 		t.Fatalf("preview unexpectedly wrote a review: post=%d reconcile=%d", postCalls, reconciling)
+	}
+}
+
+func TestWorkbenchRetryAllOnlyRerunsRetryableReviewFailures(t *testing.T) {
+	for _, retryable := range []bool{false, true} {
+		t.Run(fmt.Sprintf("retryable=%t", retryable), func(t *testing.T) {
+			ctx := context.Background()
+			uncertain := draft("uncertain-publish")
+			uncertain.HeadSHA = "head"
+			uncertain.PublishIntent = &store.PublishIntent{ID: "uncertain-intent"}
+			unsent := draft("unsent-publish")
+			unsent.Number, unsent.HeadSHA = 8, "head"
+			forReview := draft("new-review")
+			forReview.Number, forReview.HeadSHA = 9, "head"
+			failedPublish := func(d store.Draft) engine.PRView {
+				pr := testPRView("o/r", d.Number)
+				a := testAttempt(d.ID, "o/r", d.Number, state.OutcomeSucceeded)
+				a.DraftID = d.ID
+				a.Publish = &state.Publication{Status: "failed"}
+				pr.Last = &a
+				return pr
+			}
+			refused := errorPRView("o/r", 9, "refused")
+			refused.Last.ErrorClass = policy.ErrClassRefused
+			f := &fakeClient{
+				status: api.Status{Language: "en", RepoAccess: []gh.RepoAccess{
+					{Repo: "access/r", ReadPulls: gh.AccessNoAccess, Blocked: true},
+				}},
+				prs:    []engine.PRView{failedPublish(uncertain), failedPublish(unsent), refused},
+				drafts: []store.Draft{uncertain, unsent, forReview},
+			}
+			if retryable {
+				d := draft("draft-with-retryable-error")
+				d.Number, d.HeadSHA = 10, "head"
+				transient := errorPRView("o/r", 10, "transient")
+				transient.Last.ErrorClass = policy.ErrClassProviderTransient
+				f.prs = append(f.prs, transient)
+				f.drafts = append(f.drafts, d)
+			}
+			m := NewModel(f)
+			if _, err := m.Refresh(ctx); err != nil {
+				t.Fatal(err)
+			}
+			tt := ui.NewTester(m.View, 1180, 1500)
+			texts := tt.Texts()
+			for _, label := range []string{"errPublish_failed", "errClass_refused", "attnAccess"} {
+				if !tt.HasText(m.Text(label)) {
+					t.Fatalf("missing attention %q: %q", label, texts)
+				}
+			}
+			for _, pr := range f.prs[:3] {
+				if canRetryAttempt(*pr.Last, pr) {
+					t.Fatalf("single-attempt retry offered for %s", pr.Key.String())
+				}
+			}
+			retry, hasRetry := tt.Find(m.Text("retryAll"))
+			if hasRetry != retryable {
+				t.Fatalf("Retry All visible=%v, want %v: %q", hasRetry, retryable, texts)
+			}
+			if !retryable {
+				if err := m.RetryAll(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if len(f.reviewRequests) != 0 {
+					t.Fatalf("Retry All reran reviews for non-retryable failures: %+v", f.reviewRequests)
+				}
+				return
+			}
+			failedAt := slices.Index(texts, m.Text("attnFailed"))
+			retryAt := slices.Index(texts, m.Text("retryAll"))
+			accessAt := slices.Index(texts, m.Text("attnAccess"))
+			if failedAt < 0 || retryAt <= failedAt || accessAt <= retryAt {
+				t.Fatalf("expected Retry All under Failed reviews, before Repository access issues: %q", texts)
+			}
+			tt.ClickAt(retry.X+retry.W/2, retry.Y+retry.H/2)
+			waitPhaseB(t, func() bool {
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				return len(f.reviewRequests) != 0
+			})
+			f.mu.Lock()
+			requests := slices.Clone(f.reviewRequests)
+			f.mu.Unlock()
+			if len(requests) != 1 || requests[0].pr != "o/r#10" {
+				t.Fatalf("Retry All did not queue only the retryable PR: %+v", requests)
+			}
+		})
 	}
 }
