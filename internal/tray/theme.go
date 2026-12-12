@@ -815,7 +815,7 @@ func dohnaBarChart(c *ui.Context, items []dohnaBarItem, maxVal float64, height f
 		})
 }
 
-func dohnaChoiceTile(c *ui.Context, label string, value *string, fallback, subtitle string, options [][2]string) bool {
+func dohnaChoiceTile(c *ui.Context, label string, value *string, fallback, subtitle string, options [][2]string, feedback ...func()) bool {
 	pal := dohnaPal(c)
 	explicit := strings.TrimSpace(*value)
 	cur := explicit
@@ -860,6 +860,9 @@ func dohnaChoiceTile(c *ui.Context, label string, value *string, fallback, subti
 					dohnaButtonSmall(c, cur, variantMagenta)
 				}
 			})
+			for _, render := range feedback {
+				render()
+			}
 		})
 	return changed
 }

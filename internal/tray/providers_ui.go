@@ -11,6 +11,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/providerurl"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -196,41 +197,75 @@ func (m *Model) providerNames() []string {
 	return names
 }
 
+func (m *Model) resetProviderAddError() uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.providerAddErr = nil
+	m.providerAddAttempt++
+	return m.providerAddAttempt
+}
+
+func (m *Model) recordProviderAddError(attempt uint64, field string, err error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if attempt == m.providerAddAttempt {
+		m.providerAddErr = fieldConfigError(field, err)
+	}
+}
+
+func (m *Model) renderProviderAddError(c *ui.Context, key string) {
+	m.mu.Lock()
+	err, _ := m.providerAddErr.(*configFieldError)
+	m.mu.Unlock()
+	if err != nil && err.field == key {
+		ui.Text(c, err.Error()).FontSize(11).TextColor(dohnaCoral).MaxLines(3)
+	}
+}
+
 func (m *Model) addProviderWithOptionalKey() {
+	if m.cfgDirty || m.configSaveInFlight() {
+		return
+	}
+	attempt := m.resetProviderAddError()
 	provider := store.ProviderConfig{
 		Name:      strings.TrimSpace(m.cfgForm.NewProvName),
 		Protocol:  strings.TrimSpace(m.cfgForm.NewProvProto),
 		BaseURL:   strings.TrimSpace(m.cfgForm.NewProvURL),
 		APIKeyEnv: strings.TrimSpace(m.cfgForm.NewProvKeyEnv),
 	}
-	if provider.Name == "" {
+	if provider.Name == "" || strings.Contains(provider.Name, "/") {
+		m.recordProviderAddError(attempt, "provider.add.name", errors.New(m.Text("cfgProviderNameInvalid")))
 		return
 	}
 	for _, existing := range m.cfgForm.Providers {
 		if strings.EqualFold(existing.Name, provider.Name) {
-			_ = m.record(fmt.Errorf("provider %q already exists", provider.Name))
+			m.recordProviderAddError(attempt, "provider.add.name", fmt.Errorf("provider %q already exists", provider.Name))
 			return
 		}
 	}
-	key := m.providerAddKey
-	cfg, err := m.cfgForm.toConfig(m.cfgBase)
-	if err != nil {
-		_ = m.record(err)
+	if _, err := providerurl.Validate(provider.BaseURL); err != nil {
+		m.recordProviderAddError(attempt, "provider.add.url", err)
 		return
 	}
-	cfg.Providers = append(cfg.Providers, provider)
+	key := m.providerAddKey
+	// Provider onboarding writes only this provider and its separately stored key.
+	cfg := m.cfgBase
+	cfg.Providers = append(append([]store.ProviderConfig(nil), cfg.Providers...), provider)
 	if provider.Name == store.LocalMagpieProviderName && strings.TrimSpace(key) == "" && strings.TrimSpace(provider.APIKeyEnv) == "" {
 		cfg.AllowLocalMagpie = true
 	}
 	save := m.prepareConfigSave(cfg, m.cfgRevision)
 	m.Run(func(ctx context.Context) error {
 		if err := save(ctx); err != nil {
+			m.recordProviderAddError(attempt, "provider.add", err)
 			return err
 		}
+		m.recordProviderKeyFailure(provider.Name, "")
 		var keyErr error
 		if strings.TrimSpace(key) != "" {
 			if _, err := m.client.SetProviderKey(ctx, provider.Name, key); err != nil {
-				keyErr = m.record(err)
+				m.recordProviderKeyFailure(provider.Name, "cfgKeySaveFailed")
+				keyErr = err
 			}
 		}
 		m.mu.Lock()
@@ -251,51 +286,46 @@ func (m *Model) removeProvider(index int) {
 	m.cfgForm.Providers = append(m.cfgForm.Providers[:index], m.cfgForm.Providers[index+1:]...)
 	delete(m.providerKeyInputs, name)
 	delete(m.providerKeyEditing, name)
+	m.recordProviderKeyFailure(name, "")
 	delete(m.cfgActiveFields, "provider.url."+name)
-	m.clearProviderRuntimeCache(name)
-	m.markConfigEdited()
-	if m.cfgRecovery || m.hasIncompleteWatchedRepo() {
-		return
-	}
-	cfg, err := m.cfgForm.toConfig(m.cfgBase)
-	if err != nil {
-		_ = m.record(err)
-		return
-	}
-	m.cfgDirty = true
-	save := m.prepareConfigSave(cfg, m.cfgRevision)
-	m.Run(func(ctx context.Context) error {
-		if err := save(ctx); err != nil {
-			return err
-		}
-		m.refreshProviderStatuses()
-		return nil
-	})
+	m.stageConfigEdit()
 }
 
-func (m *Model) saveProviderChange(name string, refreshModels bool) {
-	m.markConfigEdited()
-	if m.cfgRecovery || m.hasIncompleteWatchedRepo() {
-		return
+// Invalidate only applied provider changes, not edits to the settings draft.
+func changedProviderRuntime(before, after []store.ProviderConfig, invalidate func(string)) {
+	old := make(map[string]store.ProviderConfig, len(before))
+	for _, p := range before {
+		old[p.Name] = p
 	}
-	cfg, err := m.cfgForm.toConfig(m.cfgBase)
-	if err != nil {
-		_ = m.record(err)
-		return
+	for _, p := range after {
+		if previous, found := old[p.Name]; !found || previous != p {
+			invalidate(p.Name)
+		}
+		delete(old, p.Name)
 	}
-	m.cfgDirty = true
-	save := m.prepareConfigSave(cfg, m.cfgRevision)
-	m.Run(func(ctx context.Context) error {
-		if err := save(ctx); err != nil {
-			return err
-		}
-		m.clearProviderRuntimeCache(name)
-		m.refreshProviderStatuses()
-		if refreshModels {
-			m.ensureProviderModels(name, true)
-		}
-		return nil
-	})
+	for name := range old {
+		invalidate(name)
+	}
+}
+
+// Only display a scoped result here; never echo the key or the response body.
+func (m *Model) recordProviderKeyFailure(name, message string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.providerKeyFailures == nil {
+		m.providerKeyFailures = map[string]string{}
+	}
+	if message == "" {
+		delete(m.providerKeyFailures, name)
+	} else {
+		m.providerKeyFailures[name] = message
+	}
+}
+
+func (m *Model) providerKeyFailure(name string) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.providerKeyFailures[name]
 }
 
 func (m *Model) saveProviderKey(name, key string) {
@@ -303,9 +333,11 @@ func (m *Model) saveProviderKey(name, key string) {
 	if key == "" {
 		return
 	}
+	m.recordProviderKeyFailure(name, "")
 	m.Run(func(ctx context.Context) error {
 		if _, err := m.client.SetProviderKey(ctx, name, key); err != nil {
-			return m.record(err)
+			m.recordProviderKeyFailure(name, "cfgKeySaveFailed")
+			return err
 		}
 		m.mu.Lock()
 		m.providerKeySaved[name] = true
@@ -317,9 +349,11 @@ func (m *Model) saveProviderKey(name, key string) {
 }
 
 func (m *Model) deleteProviderKey(name string) {
+	m.recordProviderKeyFailure(name, "")
 	m.Run(func(ctx context.Context) error {
 		if _, err := m.client.DeleteProviderKey(ctx, name); err != nil {
-			return m.record(err)
+			m.recordProviderKeyFailure(name, "cfgKeyDeleteFailed")
+			return err
 		}
 		m.mu.Lock()
 		m.clearProviderRuntimeCacheLocked(name)

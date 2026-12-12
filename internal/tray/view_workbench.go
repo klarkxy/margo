@@ -97,13 +97,29 @@ func (m *Model) workbench(c *ui.Context, attempts []engine.AttemptView, prs []en
 		})
 		return
 	}
-	m.sidebarWidth = min(m.sidebarWidth, width-460)
+	// Split gets the width that fits this frame. Only an actual divider move
+	// changes the user's preferred width; resizing the window does not.
+	shownWidth := m.workbenchSidebarWidth(width)
+	splitWidth := shownWidth
 	var filtered []RepoGroup
-	ui.Split(c, &m.sidebarWidth, func() {
+	split := ui.Split(c, &splitWidth, func() {
 		filtered = m.sidebar(c, attempts, prs, groups, attention)
 	}, func() {
 		m.detail(c, groups, filtered)
 	}).Grow(1)
+	if split.Changed() {
+		if next := clampWorkbenchSidebarWidth(splitWidth, width); next != shownWidth {
+			m.sidebarWidth = next
+		}
+	}
+}
+
+func (m *Model) workbenchSidebarWidth(width float32) float32 {
+	return clampWorkbenchSidebarWidth(m.sidebarWidth, width)
+}
+
+func clampWorkbenchSidebarWidth(preferred, width float32) float32 {
+	return min(max(240, preferred), width-460)
 }
 
 var margoArtwork = sync.OnceValue(func() ui.ImageSource {
@@ -142,7 +158,7 @@ func (m *Model) emptyReview(c *ui.Context, msg string) {
 				}
 			}
 		})
-		if width >= 930 && width-m.sidebarWidth > 615 {
+		if width >= 930 && width-m.workbenchSidebarWidth(width) > 615 {
 			if img := margoArtwork(); img != nil {
 				ui.Image(c, img).Size(202, 187).Shrink(0)
 			}

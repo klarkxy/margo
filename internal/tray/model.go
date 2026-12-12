@@ -182,8 +182,16 @@ func relevantError(view engine.PRView, resolved map[string]bool) bool {
 	return attemptError(*last) || (publishFailed(*last) && !resolved[last.DraftID])
 }
 
-func canRetryAttempt(attempt engine.AttemptView, view engine.PRView, resolved map[string]bool) bool {
-	return attemptError(attempt) && relevantError(view, resolved) && view.Last != nil && view.Last.ID == attempt.ID
+// A failure can need attention without another model run being appropriate.
+// Publishing recovery works on the existing draft; a refusal needs its cause fixed.
+func canRetryPR(view engine.PRView) bool {
+	last := view.Last
+	return last != nil && attemptError(*last) && !publishFailed(*last) &&
+		last.ErrorClass != policy.ErrClassRefused && !prQueuedOrRetrying(view) && relevantError(view, nil)
+}
+
+func canRetryAttempt(attempt engine.AttemptView, view engine.PRView) bool {
+	return canRetryPR(view) && view.Last.ID == attempt.ID
 }
 
 func reviewedCurrentHead(view engine.PRView) bool {
@@ -338,6 +346,7 @@ type cfgFieldEdit struct {
 	value       *string
 	commit      func()
 	dirtyBefore bool
+	lastEditRev uint64
 	seen        bool
 }
 
@@ -470,8 +479,11 @@ type Model struct {
 
 	cfgFormInit       bool
 	cfgDirty          bool
-	cfgEditRev        uint64
+	cfgEditRev        uint64 // protects all form inputs from stale snapshots
+	cfgDraftRev       uint64 // tracks only changes to the configuration submitted by Apply
 	cfgSavedKey       string
+	cfgApplyErr       error  // guarded by mu
+	cfgApplyErrRev    uint64 // guarded by mu
 	providerAddDone   bool
 	cfgBase           store.Config
 	cfgRevision       string
@@ -507,6 +519,9 @@ type Model struct {
 	providerKeyEditing     map[string]bool
 	providerKeyInputs      map[string]string
 	providerKeySaved       map[string]bool
+	providerKeyFailures    map[string]string // guarded by mu
+	providerAddErr         error             // guarded by mu
+	providerAddAttempt     uint64            // guarded by mu
 	providerAddKey         string
 	providerModelCache     map[string][]llm.ProviderModel
 	providerModelErrs      map[string]error
@@ -1382,14 +1397,12 @@ func (m *Model) Retry(ctx context.Context, repo string, number int, expectedID s
 	if err != nil {
 		return m.record(err)
 	}
-	_, _, _, drafts, _, _, _ := m.refreshSnapshot()
-	resolved := resolvedDrafts(drafts)
 	for _, view := range prs {
 		if !strings.EqualFold(view.Key.FullName(), repo) || view.Key.Number != number {
 			continue
 		}
 		last := view.Last
-		if last == nil || expectedID != "" && last.ID != expectedID || !canRetryAttempt(*last, view, resolved) {
+		if !canRetryPR(view) || (expectedID != "" && last.ID != expectedID) {
 			break
 		}
 		_, _, err := m.client.RequestReview(ctx, view.Key.String(), retryReviewParams(*last), "tray")
@@ -1428,28 +1441,15 @@ func (m *Model) Resume(ctx context.Context) error {
 	return m.record(m.client.Resume(ctx))
 }
 
-func (m *Model) hasRelevantErrorPR() bool {
-	_, _, prs, drafts, _, _, _ := m.refreshSnapshot()
-	resolved := resolvedDrafts(drafts)
-	for _, view := range prs {
-		if view.Last != nil && canRetryAttempt(*view.Last, view, resolved) {
-			return true
-		}
-	}
-	return false
-}
-
 func (m *Model) RetryAll(ctx context.Context) error {
 	m.beginAction()
 	prs, err := m.client.PRs(ctx)
 	if err != nil {
 		return m.record(err)
 	}
-	_, _, _, drafts, _, _, _ := m.refreshSnapshot()
-	resolved := resolvedDrafts(drafts)
 	var errs []error
 	for _, view := range prs {
-		if view.Last == nil || !canRetryAttempt(*view.Last, view, resolved) {
+		if !canRetryPR(view) {
 			continue
 		}
 		if _, _, err := m.client.RequestReview(ctx, view.Key.String(), retryReviewParams(*view.Last), "tray"); err != nil {

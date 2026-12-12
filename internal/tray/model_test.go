@@ -657,7 +657,7 @@ func TestConfigRepairSnapshotRequiresExplicitSave(t *testing.T) {
 		t.Fatal("current repair form should be editable despite the read error")
 	}
 	m.cfgForm.Repos[0].Watch = false
-	m.autoSaveForm()
+	m.stageConfigEdit()
 	if !m.cfgDirty || m.cfgSaveSeq != 0 {
 		t.Fatal("editing a recovery form should mark it dirty without scheduling a save")
 	}
@@ -668,7 +668,7 @@ func TestConfigRepairSnapshotRequiresExplicitSave(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.syncConfigFormUI()
-	m.autoSaveForm()
+	m.stageConfigEdit()
 	if m.cfgRevision != corrupt.Revision || m.cfgSaveSeq != 0 {
 		t.Fatal("the dirty recovery form must still require explicit save")
 	}
@@ -686,7 +686,7 @@ func TestConfigRepairSnapshotRequiresExplicitSave(t *testing.T) {
 	}
 }
 
-func TestSaveRepoPathInRecoveryForm(t *testing.T) {
+func TestRepoPathDraftInRecoveryForm(t *testing.T) {
 	ctx := context.Background()
 	cfg := store.DefaultConfig()
 	cfg.Repos = []store.RepoConfig{{Name: "acme/widget", Path: "/old", Watch: true}}
@@ -707,17 +707,21 @@ func TestSaveRepoPathInRecoveryForm(t *testing.T) {
 	m.editingRepoPaths["acme/widget"] = true
 	done := make(chan struct{})
 	m.Redraw = func() { close(done) }
-	m.saveRepoPath(m.cfgForm.Repos[0])
+	m.finishRepoPathEdit(m.cfgForm.Repos[0])
+	if m.cfgSaveSeq != 0 || !m.cfgDirty {
+		t.Fatal("path blur must stage, not save")
+	}
+	m.saveForm()
 	if m.cfgSaveSeq == 0 {
-		t.Fatal("inline Save Config did not schedule a save")
+		t.Fatal("explicit repair did not schedule a save")
 	}
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for inline Save Config")
+		t.Fatal("timed out waiting for explicit repair")
 	}
 	if !f.hasCfg || len(f.cfg.Repos) != 1 || f.cfg.Repos[0].Path != "/new" {
-		t.Fatalf("inline Save Config did not write the edited path: %#v", f.cfg.Repos)
+		t.Fatalf("explicit repair did not write the edited path: %#v", f.cfg.Repos)
 	}
 }
 
@@ -2911,9 +2915,13 @@ func TestAutoPostConfirmation(t *testing.T) {
 		t.Fatal("confirm did not save auto-post")
 	}
 	click("cfgAutoPost")
+	if m.cfgForm.WatchAutoPost || !f.cfg.Watch.AutoPost || m.confirmAutoPost != nil || !tester.HasText(m.Text("cfgAutoPostPendingOff")) {
+		t.Fatal("disabling auto-post should stage a change and clearly indicate it is still on")
+	}
+	click("cfgApplyChanges")
 	wait()
-	if m.cfgForm.WatchAutoPost || f.cfg.Watch.AutoPost || m.confirmAutoPost != nil {
-		t.Fatal("disabling auto-post should not need confirmation")
+	if f.cfg.Watch.AutoPost {
+		t.Fatal("applying the staged change did not disable auto-post")
 	}
 	f.saveErr = errors.New("settings save rejected")
 	click("cfgAutoPost")
@@ -2924,6 +2932,15 @@ func TestAutoPostConfirmation(t *testing.T) {
 		t.Fatal("a failed save should leave auto-post off and display the reason")
 	}
 	click("cancel")
+	m.cfgForm.Concurrency = "5"
+	m.stageConfigEdit()
+	tester.Frame()
+	if m.configApplyError() != nil || m.ActionError() != nil || !tester.HasText(m.Text("cfgPendingChanges")) {
+		t.Fatal("cancelled auto-post failure leaked into the settings draft")
+	}
+	m.cfgForm.Concurrency = intToStr(m.cfgBase.Concurrency)
+	m.stageConfigEdit()
+	tester.Frame()
 	f.identityErr = errors.New("could not verify identity")
 	click("cfgAutoPost")
 	wait()
@@ -2974,14 +2991,14 @@ func TestEnableAutoPostKeepsNewerEdits(t *testing.T) {
 		t.Fatalf("enable did not reconcile with the newer edit: form=%+v persisted auto-post=%v dirty=%v saved=%q",
 			m.cfgForm, persisted.Watch.AutoPost, m.cfgDirty, m.cfgSavedKey)
 	}
-	m.autoSaveForm()
+	m.saveForm()
 	deadline := time.Now().Add(time.Second)
 	for len(f.cfgSnapshot().Watch.Owners) == 0 && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	persisted = f.cfgSnapshot()
 	if !persisted.Watch.AutoPost || len(persisted.Watch.Owners) == 0 || persisted.Watch.Owners[0] != "newer-edit" {
-		t.Fatalf("subsequent autosave persisted auto-post=%v owners=%v", persisted.Watch.AutoPost, persisted.Watch.Owners)
+		t.Fatalf("subsequent explicit apply persisted auto-post=%v owners=%v", persisted.Watch.AutoPost, persisted.Watch.Owners)
 	}
 }
 
@@ -2991,17 +3008,20 @@ func TestEnableAutoPostBlockedByIncompleteConfig(t *testing.T) {
 		recovery bool
 		path     string
 		pathEdit bool
+		dirty    bool
 		errorKey string
 	}{
 		{name: "recovery", recovery: true, path: "/repo", errorKey: "cfgAutoPostRecovery"},
 		{name: "unsaved path edit", path: "/repo", pathEdit: true, errorKey: "cfgAutoPostRepoPath"},
 		{name: "missing path", errorKey: "cfgAutoPostRepoPath"},
+		{name: "unapplied changes", path: "/repo", dirty: true, errorKey: "cfgAutoPostApplyFirst"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			f := &fakeClient{githubLogin: "octocat"}
 			m := NewModel(f)
 			m.cfgForm.Repos = []store.RepoConfig{{Name: "acme/app", Watch: true, Path: tt.path}}
 			m.cfgRecovery = tt.recovery
+			m.cfgDirty = tt.dirty
 			m.editingRepoPaths["acme/app"] = tt.pathEdit
 			if err := m.prepareAutoPostConfirmation()(context.Background()); err != nil {
 				t.Fatal(err)
@@ -3202,14 +3222,17 @@ func TestRepoNeedsPath(t *testing.T) {
 	}
 }
 
-func TestAutoSaveFormKeepsDirtyOnFailureAndSkipsIncompleteWatch(t *testing.T) {
+func TestStagedWatchPathsTrackCompletenessWithoutSaving(t *testing.T) {
 	fc := &fakeClient{}
 	m := NewModel(fc)
 	m.cfgFormInit = true
 	m.cfgForm = newConfigForm(store.Config{Model: "old"})
 	m.cfgForm.Repos = []store.RepoConfig{{Name: "o/r", Path: "/", Watch: true}}
 	m.editingRepoPaths["o/r"] = true
-	m.autoSaveForm()
+	m.stageConfigEdit()
+	if fc.saveCalls != 0 || m.cfgSaveSeq != 0 {
+		t.Fatal("staging should not persist the configuration")
+	}
 	if !m.cfgDirty {
 		t.Fatal("expected cfgDirty to remain true while repo path is being edited")
 	}
@@ -3228,12 +3251,12 @@ func TestAutoSaveFormKeepsDirtyOnFailureAndSkipsIncompleteWatch(t *testing.T) {
 	}
 	m.editingRepoPaths["o/r"] = true
 	if !m.hasIncompleteWatchedRepo() {
-		t.Fatal("expected an in-progress path edit to block autosave even for a discovered owner")
+		t.Fatal("expected an in-progress path edit to block auto-post enable even for a discovered owner")
 	}
 	delete(m.editingRepoPaths, "o/r")
 	m.cfgForm.WatchOwners = "other"
 	if !m.hasIncompleteWatchedRepo() {
-		t.Fatal("expected a watched repo without a local path or discovered owner to block autosave")
+		t.Fatal("expected a watched repo without a local path or discovered owner to block auto-post enable")
 	}
 }
 
@@ -3264,6 +3287,7 @@ func TestReposPageWatchModeSourceAndSingleWhoEditor(t *testing.T) {
 	if err := tester.Click(m.Text("repoWatchExclude")); err != nil {
 		t.Fatalf("click exclude: %v", err)
 	}
+	clickConfigApply(t, m, tester)
 	select {
 	case <-redraw:
 	case <-time.After(time.Second):
@@ -3443,6 +3467,7 @@ func TestChoiceTileAndQuotaPillNoOpOnActiveOption(t *testing.T) {
 	if err := pollView.Click("10"); err != nil {
 		t.Fatalf("click new hourly quota: %v", err)
 	}
+	clickConfigApply(t, m, pollView)
 	select {
 	case <-redraw:
 	case <-time.After(time.Second):
@@ -3478,6 +3503,7 @@ func TestChoiceTileAndQuotaPillNoOpOnActiveOption(t *testing.T) {
 	if err := offlinePollView.Click("3m"); err != nil {
 		t.Fatalf("click watch.debounce 3m: %v", err)
 	}
+	clickConfigApply(t, mOffline, offlinePollView)
 	select {
 	case <-offlineRedraw:
 	case <-time.After(time.Second):
