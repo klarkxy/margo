@@ -982,7 +982,7 @@ func (m *Model) fullDraftFor(sum store.DraftSummary) (store.Draft, bool, error) 
 }
 
 func actionableDraft(draft store.DraftSummary, publishing map[string]bool) bool {
-	return !publishing[draft.ID] && (draft.Status == store.DraftOpen || draft.HasPublishIntent)
+	return !publishing[draft.ID] && store.NeedsDraftAttention(draft.Status, draft.HasPublishIntent)
 }
 
 func (m *Model) TrayState() State {

@@ -596,7 +596,8 @@ func NewServer(b Backend) *Handler {
 		eng.DocChanged(state.NewPRKey(draft.Owner, draft.Repo, draft.Number))
 	}
 
-	h.mux.HandleFunc("GET /api/drafts", func(w http.ResponseWriter, r *http.Request) {
+	draftSummaries := func(w http.ResponseWriter, r *http.Request) {
+		pendingOnly := r.URL.Path == "/api/pending-drafts"
 		limit := 200
 		if rawLimit := r.URL.Query().Get("limit"); rawLimit != "" {
 			parsed, err := strconv.Atoi(rawLimit)
@@ -618,12 +619,23 @@ func NewServer(b Backend) *Handler {
 				return
 			}
 			parsed, err := strconv.ParseInt(cursorParts[0], 10, 64)
-			if err != nil || parsed < 0 {
+			if err != nil || (!pendingOnly && parsed < 0) || (pendingOnly && cursorParts[1] == "") {
 				writeError(w, fmt.Errorf("%w: invalid before %q", runner.ErrUsage, rawBefore))
 				return
 			}
 			beforeCreated = parsed
 			beforeID = cursorParts[1]
+		}
+		if pendingOnly {
+			if checkETagMatch(w, r, fmt.Sprintf(`"pending-drafts-%s-%d-%d-%s"`, book.DraftsVersion(), limit, beforeCreated, beforeID)) {
+				return
+			}
+			summaries, total, next := book.ListPendingDraftSummaries(limit, beforeCreated, beforeID)
+			if summaries == nil {
+				summaries = []store.DraftSummary{}
+			}
+			writeJSON(w, 200, PendingDraftPage{Drafts: summaries, Total: total, NextBefore: next})
+			return
 		}
 		if checkETagMatch(w, r, fmt.Sprintf(`"d-%s-%d-%d-%s"`, book.DraftsVersion(), limit, beforeCreated, beforeID)) {
 			return
@@ -637,7 +649,9 @@ func NewServer(b Backend) *Handler {
 			return
 		}
 		writeJSON(w, 200, map[string]any{"drafts": summaries})
-	})
+	}
+	h.mux.HandleFunc("GET /api/drafts", draftSummaries)
+	h.mux.HandleFunc("GET /api/pending-drafts", draftSummaries)
 
 	h.mux.HandleFunc("GET /api/drafts/{id}", func(w http.ResponseWriter, r *http.Request) {
 		draft, err := book.LoadDraft(r.PathValue("id"))
