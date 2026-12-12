@@ -136,9 +136,38 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 		e.logf("scan attempt log: %v", scanErr)
 		readiness = "recovery_failed"
 	}
+	// Replay the PR document's durable handoff before classifying a started
+	// attempt as interrupted. Already journaled events only need acknowledgement.
+	if scanErr == nil {
+		for _, ev := range e.book.PendingAttemptFinishes() {
+			view, ok := e.attempts[ev.ID]
+			key, keyErr := state.ParsePRKey(ev.PR)
+			if !ok || keyErr != nil || view.PR != ev.PR {
+				e.logf("recover finish %s: missing or mismatched attempt", ev.ID)
+				recoverFailed = true
+				continue
+			}
+			if !appliedFinish[ev.ID] {
+				if err := e.store.AppendAttempt(ev); err != nil {
+					e.logf("recover finish %s: %v", ev.ID, err)
+					delete(started, ev.ID) // A durable finish still awaits replay.
+					recoverFailed = true
+					continue
+				}
+				applyFinish(view, ev)
+			} else if view.Outcome != ev.Outcome || view.DraftID != ev.DraftID {
+				e.logf("recover finish %s: conflicting journal entry", ev.ID)
+				recoverFailed = true
+				continue
+			}
+			if err := e.book.AcknowledgeAttemptFinish(key, ev.ID); err != nil {
+				e.logf("acknowledge recovered finish %s: %v", ev.ID, err)
+			}
+		}
+	}
 	for _, id := range e.order {
 		view, ok := started[id]
-		if !ok {
+		if !ok || scanErr != nil {
 			continue
 		}
 		ev := state.AttemptEvent{

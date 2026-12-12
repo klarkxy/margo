@@ -288,20 +288,33 @@ func (b *Book) HasDraftForHead(owner, repo string, number int, head string) bool
 }
 
 func (b *Book) SaveDraft(d *store.Draft) error {
+	return b.saveDraftWithFinish(d, nil)
+}
+
+// SaveDraftWithAttemptFinish commits a successful draft and its journal handoff
+// in the same PR document. Recovery can replay an unacknowledged handoff.
+func (b *Book) SaveDraftWithAttemptFinish(d *store.Draft, finish AttemptEvent) error {
+	if finish.Ev != EvFinished || finish.ID == "" || finish.At.IsZero() || finish.Outcome != OutcomeSucceeded {
+		return fmt.Errorf("invalid draft completion event")
+	}
+	return b.saveDraftWithFinish(d, &finish)
+}
+
+func (b *Book) saveDraftWithFinish(d *store.Draft, finish *AttemptEvent) error {
 	if d == nil {
 		return fmt.Errorf("draft is nil")
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	saved := cloneDraft(*d)
-	if err := b.saveDraft(&saved); err != nil {
+	if err := b.saveDraft(&saved, finish); err != nil {
 		return err
 	}
 	*d = saved
 	return nil
 }
 
-func (b *Book) saveDraft(d *store.Draft) error {
+func (b *Book) saveDraft(d *store.Draft, finish *AttemptEvent) error {
 	if d.CreatedAt.IsZero() {
 		d.CreatedAt = b.now()
 	}
@@ -375,12 +388,56 @@ func (b *Book) saveDraft(d *store.Draft) error {
 		doc.Drafts = append(doc.Drafts, cloneDraft(*d))
 	}
 	sortDocDrafts(doc)
+	if finish != nil {
+		if doc.PendingAttemptFinishes == nil {
+			doc.PendingAttemptFinishes = make(map[string]AttemptEvent)
+		}
+		finish.PR = key.String()
+		finish.DraftID = d.ID
+		doc.PendingAttemptFinishes[finish.ID] = *finish
+	}
 	tx.dirty[key] = true
 	if err := tx.commit(); err != nil {
 		return err
 	}
 	b.ids[d.ID] = key
 	return nil
+}
+
+// PendingAttemptFinishes returns committed drafts whose completion journal write
+// may not have completed. The journal is reconciled before scheduling starts.
+func (b *Book) PendingAttemptFinishes() []AttemptEvent {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var events []AttemptEvent
+	for _, doc := range b.docs {
+		for _, event := range doc.PendingAttemptFinishes {
+			events = append(events, event)
+		}
+	}
+	sort.Slice(events, func(i, j int) bool {
+		if !events[i].At.Equal(events[j].At) {
+			return events[i].At.Before(events[j].At)
+		}
+		return events[i].ID < events[j].ID
+	})
+	return events
+}
+
+func (b *Book) AcknowledgeAttemptFinish(key PRKey, id string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	doc := b.docs[key]
+	if doc == nil {
+		return nil
+	}
+	if _, ok := doc.PendingAttemptFinishes[id]; !ok {
+		return nil
+	}
+	tx := b.tx()
+	delete(tx.doc(key).PendingAttemptFinishes, id)
+	tx.dirty[key] = true
+	return tx.commit()
 }
 
 func (b *Book) ClaimDraft(id string) (store.Draft, string, error) {
