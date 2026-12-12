@@ -346,10 +346,9 @@ func TestManualReviewOldSuccessIsNotShownAfterReopening(t *testing.T) {
 	}
 }
 
-func TestClosingBusyManualReviewKeepsInputButNotLateReceipt(t *testing.T) {
-	f := &gatedEnqueueClient{
-		fakeClient: &fakeClient{}, started: make(chan struct{}), release: make(chan struct{}),
-	}
+func TestManualReviewFailureIsDismissedWhenFormReopens(t *testing.T) {
+	const reason = "daemon refused the request"
+	f := &fakeClient{reviewErr: errors.New(reason)}
 	m := NewModel(f)
 	v := ui.NewTester(m.View, 1180, 760)
 	click := func(key string) {
@@ -361,22 +360,141 @@ func TestClosingBusyManualReviewKeepsInputButNotLateReceipt(t *testing.T) {
 	click("customLinkToggle")
 	v.Type("o/r#7")
 	click("qEnqueueBtn")
+	waitPhaseB(t, func() bool {
+		v.Frame()
+		return v.HasText(reason)
+	})
+	click("cancel")
+	click("customLinkToggle")
+	if m.enqueuePR != "o/r#7" || v.HasText(reason) {
+		t.Fatalf("reopening lost the draft or retained its old error: %q", v.Texts())
+	}
+	f.mu.Lock()
+	f.reviewErr = nil
+	f.mu.Unlock()
+	click("qEnqueueBtn")
+	waitPhaseB(t, func() bool {
+		v.Frame()
+		return v.HasText(fmt.Sprintf(m.Text("reviewRequested"), "o/r#7"))
+	})
+}
+
+func TestManualReviewResultAcrossSessionsPreservesDraft(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(fmt.Sprintf("failed=%t", fail), func(t *testing.T) {
+			const ref, reason = "o/r#7", "daemon returned an old failure"
+			f := &gatedEnqueueClient{
+				fakeClient: &fakeClient{}, started: make(chan struct{}), release: make(chan struct{}),
+			}
+			if fail {
+				f.fakeClient.reviewErr = errors.New(reason)
+			}
+			m := NewModel(f)
+			v := ui.NewTester(m.View, 1180, 760)
+			click := func(key string) {
+				t.Helper()
+				if err := v.Click(m.Text(key)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			click("customLinkToggle")
+			v.Type(ref)
+			click("qEnqueueBtn")
+			select {
+			case <-f.started:
+			case <-time.After(3 * time.Second):
+				t.Fatal("request did not start")
+			}
+			click("cancel")
+			click("customLinkToggle")
+			if !m.manualEnqueueBusy() || m.enqueuePR != ref {
+				t.Fatal("closing the busy form discarded its in-flight draft")
+			}
+			submitButton := func() ui.AccessInfo {
+				t.Helper()
+				submit, found := v.AccessByRole(ui.RoleButton, m.Text("qEnqueueBtn"))
+				if !found {
+					t.Fatal("submit button missing")
+				}
+				return submit
+			}
+			if !submitButton().Disabled {
+				t.Fatal("the reopened form allowed a second enqueue while busy")
+			}
+			close(f.release)
+			waitPhaseB(t, func() bool {
+				v.Frame()
+				return !m.manualEnqueueBusy()
+			})
+			v.Frame()
+			if m.enqueuePR != ref || v.HasText(reason) || v.HasText(fmt.Sprintf(m.Text("reviewRequested"), ref)) {
+				t.Fatalf("an old request changed the reopened draft or showed old feedback: %q", v.Texts())
+			}
+			if fail {
+				if submitButton().Disabled {
+					t.Fatal("an earlier failed request blocked retry")
+				}
+				return
+			}
+			if !v.HasText(fmt.Sprintf(m.Text("reviewAlreadyRequested"), ref)) || !submitButton().Disabled {
+				t.Fatalf("accepted earlier enqueue not distinguished or same target not guarded: %q", v.Texts())
+			}
+			v.Key(0, ui.KeyEnter)
+			f.mu.Lock()
+			calls := len(f.reviewRequests)
+			f.mu.Unlock()
+			if calls != 1 {
+				t.Fatalf("accepted request was submitted twice: %d calls", calls)
+			}
+			// Mode changes and alternate spellings cannot resubmit the same target.
+			m.enqueuePR = "https://github.com/O/R/pull/07"
+			m.enqueueModeIdx = 1
+			m.manualEnqueueEdited()
+			v.Frame()
+			if !submitButton().Disabled || m.prepareManualEnqueue() != nil {
+				t.Fatal("rewriting the accepted PR reference allowed a duplicate")
+			}
+			m.enqueuePR = "o/r#8"
+			m.manualEnqueueEdited()
+			v.Frame()
+			if submitButton().Disabled || v.HasText(fmt.Sprintf(m.Text("reviewAlreadyRequested"), ref)) {
+				t.Fatal("an earlier success leaked into the draft for another PR")
+			}
+		})
+	}
+}
+
+// An unrendered response and the click releasing Cancel can reach the same
+// frame. Closing must still take precedence over clearing or showing a result.
+func TestManualReviewCancelWinsOverUnrenderedSuccess(t *testing.T) {
+	const ref = "o/r#7"
+	f := &gatedEnqueueClient{
+		fakeClient: &fakeClient{}, started: make(chan struct{}), release: make(chan struct{}),
+	}
+	m := NewModel(f)
+	v := ui.NewTester(m.View, 1180, 760)
+	if err := v.Click(m.Text("customLinkToggle")); err != nil {
+		t.Fatal(err)
+	}
+	v.Type(ref)
+	if err := v.Click(m.Text("qEnqueueBtn")); err != nil {
+		t.Fatal(err)
+	}
 	select {
 	case <-f.started:
 	case <-time.After(3 * time.Second):
 		t.Fatal("request did not start")
 	}
-	click("cancel")
-	click("customLinkToggle")
-	if !m.manualEnqueueBusy() || m.enqueuePR != "o/r#7" {
-		t.Fatal("closing the busy form discarded its in-flight draft")
-	}
+	cancel := visibleLabel(t, v, m.Text("cancel"), 1180, 760)
+	x, y := cancel.X+cancel.W/2, cancel.Y+cancel.H/2
+	v.Press(x, y)
 	close(f.release)
-	waitPhaseB(t, func() bool {
-		v.Frame()
-		return !m.manualEnqueueBusy() && m.enqueuePR == ""
-	})
-	if v.HasText(fmt.Sprintf(m.Text("reviewRequested"), "o/r#7")) {
-		t.Fatal("late success receipt appeared in a different session")
+	waitPhaseB(t, func() bool { return !m.manualEnqueueBusy() })
+	v.Release(x, y)
+	if err := v.Click(m.Text("customLinkToggle")); err != nil {
+		t.Fatal(err)
+	}
+	if m.enqueuePR != ref || !v.HasText(fmt.Sprintf(m.Text("reviewAlreadyRequested"), ref)) {
+		t.Fatalf("Cancel lost to an unrendered success: %q", v.Texts())
 	}
 }

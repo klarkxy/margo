@@ -9,6 +9,7 @@ import (
 	"github.com/klarkxy/margo/docs/assets"
 	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -237,37 +238,49 @@ func (m *Model) manualReview(c *ui.Context) {
 				if m.manualEnqueueForm() != before {
 					m.manualEnqueueEdited()
 				}
-				busy, enqueueErr := m.applyManualEnqueueResult()
-				raw = strings.TrimSpace(m.enqueuePR)
-				ref := normalizePRRef(strings.TrimSpace(m.enqueuePR), m.selectedEnqRepo)
-				_, _, _, err := gh.ParseRef(ref)
-				switch {
-				case enqueueErr != nil:
-					ui.Text(c, firstLine(enqueueErr.Error())).FontSize(13).TextColor(dohnaCoral)
-				case m.enqueueSuccess != "":
-					ui.Row(c).Wrap().Gap(12).AlignItems(ui.Center).Children(func() {
-						ui.Text(c, fmt.Sprintf(m.Text("reviewRequested"), m.enqueueSuccess)).Bold().TextColor(pal.link())
-						if dohnaButtonSmall(c, m.Text("wbModeJobs"), variantCyan).Clicked() {
-							m.queueFilter = 0
-							m.SetWBMode(wbModeJobs)
-							m.setManualReviewOpen(false)
-						}
-					})
-				case raw != "" && err != nil:
-					ui.Text(c, m.Text("refInvalid")).FontSize(12.5).TextColor(dohnaCoral)
-				case raw != "":
-					ui.Text(c, ref).FontSize(13).Bold().TextColor(pal.link())
-				}
+				// The reply and Cancel can arrive in one frame. Let the close
+				// event end the session before settling the waiting result.
+				feedback := ui.Column(c).FillWidth()
 				ui.Row(c).FillWidth().Wrap().Gap(12).AlignItems(ui.Center).Children(func() {
 					if dohnaButton(c, m.Text("cancel"), variantSecondary).Clicked() || c.Shortcut(0, ui.KeyEscape) {
 						m.setManualReviewOpen(false)
 					}
+					busy, enqueueErr := m.applyManualEnqueueResult()
+					raw = strings.TrimSpace(m.enqueuePR)
+					ref := normalizePRRef(strings.TrimSpace(m.enqueuePR), m.selectedEnqRepo)
+					owner, repo, number, err := gh.ParseRef(ref)
+					key := state.NewPRKey(owner, repo, number)
+					earlierAccepted := err == nil && key == m.enqueueEarlierAccepted
+					feedback.Hidden(!m.enqueueAdvOpen || (raw == "" && enqueueErr == nil && m.enqueueSuccess == "")).Children(func() {
+						switch {
+						case enqueueErr != nil:
+							ui.Text(c, firstLine(enqueueErr.Error())).FontSize(13).TextColor(dohnaCoral)
+						case m.enqueueSuccess != "" || earlierAccepted:
+							label, target := "reviewRequested", m.enqueueSuccess
+							if earlierAccepted {
+								label, target = "reviewAlreadyRequested", key.String()
+							}
+							ui.Row(c).Wrap().Gap(12).AlignItems(ui.Center).Children(func() {
+								ui.Text(c, fmt.Sprintf(m.Text(label), target)).Bold().TextColor(pal.link())
+								if dohnaButtonSmall(c, m.Text("wbModeJobs"), variantCyan).Clicked() {
+									m.queueFilter = 0
+									m.SetWBMode(wbModeJobs)
+									m.setManualReviewOpen(false)
+								}
+							})
+						case raw != "" && err != nil:
+							ui.Text(c, m.Text("refInvalid")).FontSize(12.5).TextColor(dohnaCoral)
+						case raw != "":
+							ui.Text(c, ref).FontSize(13).Bold().TextColor(pal.link())
+						}
+					})
 					ui.Spacer(c)
 					if busy {
 						ui.Spinner(c).Size(14, 14).TextColor(pal.link())
 					}
-					submit := dohnaButton(c, m.Text("qEnqueueBtn"), variantPrimary).Disabled(err != nil || busy)
-					if !busy && err == nil && (submit.Clicked() || input.Submitted()) {
+					canSubmit := m.enqueueAdvOpen && err == nil && !busy && !earlierAccepted
+					submit := dohnaButton(c, m.Text("qEnqueueBtn"), variantPrimary).Disabled(!canSubmit)
+					if canSubmit && (submit.Clicked() || input.Submitted()) {
 						if action := m.prepareManualEnqueue(); action != nil {
 							m.Run(action)
 						}

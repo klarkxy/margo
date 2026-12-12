@@ -137,6 +137,7 @@ func TestManualEnqueueLateSuccessCannotClearNewerEdit(t *testing.T) {
 		fakeClient: &fakeClient{}, started: make(chan struct{}), release: make(chan struct{}),
 	}
 	m := NewModel(client)
+	m.setManualReviewOpen(true)
 	m.enqueuePR = "#7"
 	m.selectedEnqRepo = "o/r"
 	action := m.prepareManualEnqueue()
@@ -160,6 +161,9 @@ func TestManualEnqueueLateSuccessCannotClearNewerEdit(t *testing.T) {
 	close(client.release)
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+	if action := m.prepareManualEnqueue(); action != nil {
+		t.Fatal("a completed request was overwritten before the result was consumed")
 	}
 	if inFlight, err := m.applyManualEnqueueResult(); inFlight || err != nil || m.enqueuePR != "#7" {
 		t.Fatalf("late enqueue cleared newer draft: %+v, busy=%v, err=%v", m.manualEnqueueForm(), inFlight, err)

@@ -454,29 +454,30 @@ type Model struct {
 	dismissedReceipt  string
 	enqueueSuccess    string
 
-	enqueuePR           string
-	enqueueModel        string
-	enqueueEffort       string
-	enqueueFull         bool
-	enqueueAdvOpen      bool
-	enqueueModeIdx      int
-	enqueueIntensityIdx int
-	enqueueFormSession  uint64 // Binds a success receipt to one visible form session.
-	enqueueFormRevision uint64 // Owned by the view; async results are handed back under mu.
-	enqueueFormError    error
-	enqueueInFlight     bool
-	enqueueResult       *manualEnqueueResult
-	rerunIntensityIdx   int
-	selectedEnqRepo     string
-	manualRepoOpen      bool
-	customProvOpen      bool
-	providerAddAdvanced bool
-	customLabelOpen     bool
-	advRepoRulesOpen    bool
-	doctorOpen          bool
-	poolAddOpen         bool
-	routeAddOpen        bool
-	routeEditing        map[string]bool
+	enqueuePR              string
+	enqueueModel           string
+	enqueueEffort          string
+	enqueueFull            bool
+	enqueueAdvOpen         bool
+	enqueueModeIdx         int
+	enqueueIntensityIdx    int
+	enqueueFormSession     uint64 // Binds form results to one visible form session.
+	enqueueFormRevision    uint64 // Owned by the view; async results are handed back under mu.
+	enqueueFormError       error
+	enqueueEarlierAccepted state.PRKey
+	enqueueInFlight        bool
+	enqueueResult          *manualEnqueueResult
+	rerunIntensityIdx      int
+	selectedEnqRepo        string
+	manualRepoOpen         bool
+	customProvOpen         bool
+	providerAddAdvanced    bool
+	customLabelOpen        bool
+	advRepoRulesOpen       bool
+	doctorOpen             bool
+	poolAddOpen            bool
+	routeAddOpen           bool
+	routeEditing           map[string]bool
 
 	cfgFormInit       bool
 	cfgDirty          bool
