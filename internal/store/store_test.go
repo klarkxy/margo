@@ -573,3 +573,28 @@ func TestRepoWatchModeCompatibilityAndValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestTypedSaveDoesNotDiscardUnknownConfigFields(t *testing.T) {
+	t.Cleanup(SetConfigDirForTest(t.TempDir()))
+	path, err := ConfigPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := []byte(`{"model_selections_migrated":true,"future_field":true,"providers":[{"name":"p","base_url":"https://example.com/v1","future_option":"keep"}]}`)
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, rev, err := LoadConfigRevision()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Language = "en"
+	_, err = SaveConfigAtRevision(cfg, rev)
+	if !errors.Is(err, ErrInvalidConfig) || !strings.Contains(err.Error(), "future_field") || !strings.Contains(err.Error(), "future_option") {
+		t.Fatalf("save with unknown fields = %v", err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil || string(got) != string(raw) {
+		t.Fatalf("rejected write changed original content: %q, %v", got, err)
+	}
+}

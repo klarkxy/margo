@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -394,7 +395,7 @@ func readConfigRevision(lastGood *Config, persistMigration bool) (Config, string
 		return invalid(fmt.Errorf("%w: validate %s: %w", ErrInvalidConfig, path, err))
 	}
 	if migrated != nil && persistMigration {
-		newRevision, err := writeConfigData(path, migrated, revision)
+		newRevision, err := writeConfigData(path, migrated, revision, false)
 		if errors.Is(err, ErrConfigConflict) {
 			return invalid(err)
 		}
@@ -596,7 +597,7 @@ func saveConfig(cfg Config, revision string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return writeConfigData(path, data, revision)
+	return writeConfigData(path, data, revision, true)
 }
 
 func encodeConfigData(cfg any) ([]byte, error) {
@@ -607,7 +608,7 @@ func encodeConfigData(cfg any) ([]byte, error) {
 	return append(data, '\n'), nil
 }
 
-func writeConfigData(path string, data []byte, revision string) (string, error) {
+func writeConfigData(path string, data []byte, revision string, typedOverwrite bool) (string, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return "", err
 	}
@@ -616,6 +617,33 @@ func writeConfigData(path string, data []byte, revision string) (string, error) 
 		return "", err
 	}
 	defer lock.Unlock()
+	if typedOverwrite {
+		raw, current, err := readConfigData(path)
+		if err != nil {
+			return "", err
+		}
+		if revision != "" && revision != current {
+			return "", ErrConfigConflict
+		}
+		if current != MissingConfigRevision {
+			// Typed writes cannot round-trip fields from a newer or custom config.
+			// Leave those bytes untouched instead of silently dropping them.
+			if unknown, err := UnknownConfigKeys(raw); err == nil && len(unknown) != 0 {
+				const maxPaths = 5
+				paths := make([]string, 0, min(len(unknown), maxPaths))
+				for _, key := range unknown[:min(len(unknown), maxPaths)] {
+					paths = append(paths, strconv.Quote(key.Path))
+				}
+				more := ""
+				if len(unknown) > maxPaths {
+					more = fmt.Sprintf(" (+%d more)", len(unknown)-maxPaths)
+				}
+				return "", fmt.Errorf("%w: refusing to overwrite unrecognized config fields %s%s; run margo config validate and correct the file, or use a version that supports these fields", ErrInvalidConfig, strings.Join(paths, ", "), more)
+			}
+		}
+		// Also protect unconditional typed writes from an external edit after validation.
+		revision = current
+	}
 	info, err := os.Lstat(path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return "", err
