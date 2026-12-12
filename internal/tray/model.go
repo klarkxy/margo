@@ -502,6 +502,7 @@ type Model struct {
 	modelProbeErrs         map[string]error
 	modelProbeRunning      map[string]bool
 	selectedProvider       string
+	providerPaneExpanded   bool
 	providerAddLastName    string
 	probeDetailsOpen       map[string]bool
 }
