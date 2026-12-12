@@ -218,7 +218,7 @@ func TestProviderStatusRecoversAfterOfflineTransition(t *testing.T) {
 		t.Fatal("expected initial startup error")
 	}
 
-	// Daemon comes online: Refresh transitions !wasOnline -> online and clears providerStatusLoaded.
+	// Daemon comes online: Refresh transitions from offline to online and clears providerStatusLoaded.
 	if _, err := m.Refresh(context.Background()); err != nil {
 		t.Fatalf("refresh: %v", err)
 	}

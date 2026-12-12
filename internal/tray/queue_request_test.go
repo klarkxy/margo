@@ -72,7 +72,7 @@ func TestManualEnqueueFormShowsFailureAndRetainsDraftUntilSuccess(t *testing.T) 
 	client := &fakeClient{reviewErr: errors.New("daemon refused the request")}
 	m := NewModel(client)
 	m.enqueueAdvOpen = true
-	m.enqueueModeIdx = 1
+	m.enqueueEffortIdx = 1
 	cfg := store.DefaultConfig()
 	cfg.Repos = append(cfg.Repos, store.RepoConfig{Name: "o/r"})
 	client.cfg, client.hasCfg = cfg, true
@@ -99,7 +99,7 @@ func TestManualEnqueueFormShowsFailureAndRetainsDraftUntilSuccess(t *testing.T) 
 	if !foundError {
 		t.Fatal("daemon error is not displayed in the form")
 	}
-	if m.enqueuePR != "#7" || m.enqueueModeIdx != 1 || m.selectedEnqRepo != "o/r" {
+	if m.enqueuePR != "#7" || m.enqueueEffortIdx != 1 || m.selectedEnqRepo != "o/r" {
 		t.Fatalf("failed enqueue changed form: %+v", m.manualEnqueueForm())
 	}
 	client.mu.Lock()
@@ -112,7 +112,7 @@ func TestManualEnqueueFormShowsFailureAndRetainsDraftUntilSuccess(t *testing.T) 
 		view.Frame()
 		return m.enqueuePR == ""
 	})
-	if m.enqueuePR != "" || m.enqueueFormError != nil || m.enqueueModeIdx != 1 || m.selectedEnqRepo != "o/r" {
+	if m.enqueuePR != "" || m.enqueueFormError != nil || m.enqueueEffortIdx != 1 || m.selectedEnqRepo != "o/r" {
 		t.Fatalf("successful enqueue did not clear only input/error: %+v, err %v", m.manualEnqueueForm(), m.enqueueFormError)
 	}
 }

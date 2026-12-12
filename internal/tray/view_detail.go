@@ -93,6 +93,7 @@ func (m *Model) detail(c *ui.Context, allGroups, filtered []RepoGroup) {
 							item.HasFullDraft = true
 						}
 					}
+					m.resetRerunIntensityFor(item)
 					m.heroPRCard(c, item)
 					recentID, recent := m.recentPublishFeedback(item.Repo, item.Number)
 					if len(item.PendingDrafts) != 0 {
@@ -276,19 +277,71 @@ func (m *Model) heroPRCard(c *ui.Context, item PRItem) {
 
 			if showRerunRow {
 				ui.Row(c).FillWidth().Wrap().Gap(10).Padding(2, 0, 0, 0).AlignItems(ui.Center).Children(func() {
-					intensity := intensityChoice(m.rerunIntensityIdx)
-					if item.Badge == BadgeManual {
-						if uiButton(c, m.Text("manualTrigger")+" ->", btnPrimary).Clicked() {
-							m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, item.Repo, item.Number, intensity) })
-						}
-					} else if uiButton(c, m.Text("rerun"), btnPrimary).Clicked() {
-						m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, item.Repo, item.Number, intensity) })
-					}
 					ui.Text(c, m.Text("cfgIntensity")).FontSize(12).Bold().TextColor(colors.TextMuted).NoWrap()
 					uiSegmented(c, &m.rerunIntensityIdx, m.intensityChoiceLabels(), "pr-rerun-intensity")
+					intensity := intensityChoice(m.rerunIntensityIdx)
+					if item.Badge == BadgeManual {
+						if uiButtonSmall(c, m.Text("manualTrigger"), btnSecondary).Clicked() {
+							m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, item.Repo, item.Number, intensity) })
+						}
+					} else if uiButtonSmall(c, m.Text("rerun"), btnSecondary).Clicked() {
+						m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, item.Repo, item.Number, intensity) })
+					}
 				})
 			}
 		})
+}
+
+func (m *Model) resetRerunIntensityFor(item PRItem) {
+	key := prKeyForParts(item.Repo, item.Number)
+	if m.rerunIntensityPR != key {
+		m.rerunIntensityPR = key
+		m.rerunIntensityIdx = 0
+	}
+}
+
+func attemptTriggerText(m *Model, trigger policy.Trigger) string {
+	switch trigger {
+	case policy.TriggerManual:
+		return m.Text("triggerManual")
+	case policy.TriggerWatch:
+		return m.Text("triggerAuto")
+	default:
+		return string(trigger)
+	}
+}
+
+func splitModelSourcePoolSuffix(source string) (base, suffix string) {
+	if idx := strings.LastIndex(source, " ("); idx >= 0 && strings.HasSuffix(source, ")") {
+		return source[:idx], source[idx:]
+	}
+	return source, ""
+}
+
+func (m *Model) localizedModelSource(source string) string {
+	source = strings.TrimSpace(source)
+	if source == "" {
+		return ""
+	}
+	base, suffix := splitModelSourcePoolSuffix(source)
+	var text string
+	switch {
+	case base == "config":
+		text = m.Text("sourceGlobalDefault")
+	case base == "flag":
+		text = m.Text("sourceManual")
+	case strings.HasPrefix(base, "route "):
+		text = fmt.Sprintf(m.Text("sourceRoute"), strings.TrimSpace(strings.TrimPrefix(base, "route ")))
+	case strings.HasPrefix(base, "routes["):
+		text = fmt.Sprintf(m.Text("sourceRoute"), base)
+	case strings.HasPrefix(base, "repo "):
+		text = fmt.Sprintf(m.Text("sourceRepo"), strings.TrimSpace(strings.TrimPrefix(base, "repo ")))
+	case strings.HasPrefix(base, "person "):
+		text = fmt.Sprintf(m.Text("sourcePerson"), strings.TrimSpace(strings.TrimPrefix(base, "person ")))
+	default:
+		text = base
+	}
+	return text + suffix
 }
 
 func (m *Model) attemptList(c *ui.Context, item PRItem) {
@@ -324,27 +377,6 @@ func attemptStatusText(m *Model, attempt engine.AttemptView) string {
 	}
 }
 
-func queueAttemptDetail(m *Model, attempt engine.AttemptView, now time.Time, includeStage, includeElapsed bool) string {
-	var parts []string
-	if attemptRunning(attempt) {
-		if includeStage && attempt.Stage != "" {
-			parts = append(parts, attempt.Stage)
-		}
-		if includeElapsed && !attempt.StartedAt.IsZero() && !now.Before(attempt.StartedAt) {
-			parts = append(parts, formatDurationSec(now.Sub(attempt.StartedAt).Seconds()))
-		}
-	} else if includeElapsed && !attempt.StartedAt.IsZero() && attempt.FinishedAt.After(attempt.StartedAt) {
-		parts = append(parts, formatDurationSec(attempt.FinishedAt.Sub(attempt.StartedAt).Seconds()))
-	}
-	if attempt.Retry > 0 {
-		parts = append(parts, fmt.Sprintf(m.Text("qRetryCount"), attempt.Retry))
-	}
-	if attempt.Model != "" {
-		parts = append(parts, shortModelName(attempt.Model))
-	}
-	return strings.Join(parts, " · ")
-}
-
 func attemptTone(attempt engine.AttemptView) tone {
 	switch {
 	case attemptRunning(attempt):
@@ -360,8 +392,20 @@ func attemptTone(attempt engine.AttemptView) tone {
 
 func (m *Model) attemptRow(c *ui.Context, attempt engine.AttemptView, canCancel, canRetry bool) {
 	pal := pal(c)
-	detail := queueAttemptDetail(m, attempt, time.Now(), false, true)
 	repo, number := attemptPRParts(attempt)
+	now := time.Now()
+	durText := attemptDurationText(attempt, now)
+	source := m.localizedModelSource(attempt.ModelSource)
+	modelLine := shortModelName(attempt.Model)
+	if attempt.Model == "" {
+		modelLine = ""
+	}
+	if source != "" {
+		if modelLine != "" {
+			modelLine += " · "
+		}
+		modelLine += source
+	}
 
 	row := ui.Column(c).
 		Key("attempt:"+attempt.ID).
@@ -374,7 +418,7 @@ func (m *Model) attemptRow(c *ui.Context, attempt engine.AttemptView, canCancel,
 	}).
 		Children(func() {
 			ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Row(c).Gap(5).AlignItems(ui.Center).Children(func() {
+				ui.Row(c).Gap(5).AlignItems(ui.Center).Shrink(0).Children(func() {
 					if attemptRunning(attempt) && m.WindowVisible() {
 						ui.Spinner(c).Size(11, 11).TextColor(pal.Accent)
 					}
@@ -387,9 +431,28 @@ func (m *Model) attemptRow(c *ui.Context, attempt engine.AttemptView, canCancel,
 					}
 				}
 				if !attempt.StartedAt.IsZero() {
-					ui.Text(c, attempt.StartedAt.Local().Format("15:04:05")).FontSize(12).TextColor(pal.TextDim).NoWrap()
+					ui.Text(c, attempt.StartedAt.Local().Format("01-02 15:04")).FontSize(12).TextColor(pal.TextDim).NoWrap()
+				}
+				if durText != "" {
+					ui.Text(c, durText).FontSize(12).Bold().TextColor(pal.TextDim).NoWrap()
+				}
+				if trigger := attemptTriggerText(m, attempt.Trigger); trigger != "" {
+					ui.Text(c, trigger).FontSize(12).TextColor(pal.TextMuted).NoWrap()
+				}
+				if modelLine != "" {
+					ui.Text(c, modelLine).FontSize(12).TextColor(pal.TextMuted).Shrink(1).MinWidth(0).MaxLines(1).Ellipsis("...")
+				}
+				if attempt.Retry > 0 {
+					ui.Text(c, fmt.Sprintf(m.Text("qRetryCount"), attempt.Retry)).FontSize(12).TextColor(pal.TextDim).NoWrap()
 				}
 				ui.Spacer(c)
+				if attempt.LogDir != "" && m.OpenPath != nil {
+					if uiButtonSmall(c, m.Text("openLog"), btnQuiet).Clicked() {
+						if err := m.OpenPath(attempt.LogDir); err != nil {
+							_ = m.record(err)
+						}
+					}
+				}
 				if repo != "" {
 					if canCancel && attemptRunning(attempt) {
 						if uiButtonSmall(c, m.Text("cancel"), btnDanger).Clicked() {
@@ -403,9 +466,6 @@ func (m *Model) attemptRow(c *ui.Context, attempt engine.AttemptView, canCancel,
 				}
 			})
 
-			if detail != "" {
-				ui.Text(c, detail).FontSize(12).TextColor(pal.TextMuted)
-			}
 			if attemptError(attempt) {
 				ex := explainAttemptError(attempt)
 				ui.Text(c, m.Text(ex.key)).FontSize(12).Bold().TextColor(pal.Danger).MaxLines(2).Ellipsis("...")
@@ -449,7 +509,6 @@ func (m *Model) draftView(c *ui.Context, item PRItem) {
 	draft := item.Draft
 	droppedSet := dropSet(m.draftDropList(draft))
 	ui.Column(c).FillWidth().Gap(10).Children(func() {
-		uiSectionHeader(c, m.Text("findings"), fmt.Sprint(len(draft.Findings)))
 		for _, f := range draft.Findings {
 			f := f
 			kept := isPostableKind(f.Kind) && !droppedSet[f.ID]
@@ -535,14 +594,8 @@ func (m *Model) findingCard(c *ui.Context, draftID string, f finding.Finding, ke
 				if !isPostableKind(f.Kind) {
 					uiBadge(c, m.Text("localOnly"), toneNeutral)
 				} else if canManage {
-					keepLbl := m.Text("keepBtn")
-					keepVar := btnSecondary
-					if !kept {
-						keepLbl = m.Text("skippedBtn")
-						keepVar = btnSecondary
-					}
-					if uiButtonSmall(c, keepLbl, keepVar).Clicked() {
-						m.SetDropped(draftID, f.ID, kept)
+					if ui.Checkbox(c, &kept, m.Text("publish")).Changed() {
+						m.SetDropped(draftID, f.ID, !kept)
 					}
 				} else if !kept {
 					uiBadge(c, m.Text("skippedBtn"), toneNeutral)
@@ -661,7 +714,7 @@ func (m *Model) rechecksAndButtons(c *ui.Context, item PRItem) {
 	// Keep destructive actions outside the publish and rerun action row.
 	ui.Row(c).FillWidth().Padding(8, 0, 0, 0).Children(func() {
 		ui.Spacer(c)
-		if uiButtonSmall(c, m.Text("discardDraft"), btnSecondary).Disabled(m.isPostingDraft(draft.ID)).Clicked() {
+		if uiButtonSmall(c, m.Text("discardDraft"), btnDanger).Disabled(m.isPostingDraft(draft.ID)).Clicked() {
 			m.requestDiscard(draft)
 		}
 	})
@@ -678,7 +731,7 @@ func (m *Model) draftActions(c *ui.Context, item PRItem) {
 			m.SetAllDroppedExceptBugs(draft.ID, draft.Findings, false)
 		}
 		ui.Spacer(c)
-		if uiButton(c, m.Text("draftPreviewPublish")+" ->", btnPrimary).Disabled(busy).Clicked() {
+		if uiButton(c, m.Text("draftPreviewPublish"), btnPrimary).Disabled(busy).Clicked() {
 			m.Run(m.publishPreviewAction(draft.ID, ""))
 		}
 	})
@@ -797,7 +850,7 @@ func (m *Model) publishDialog(c *ui.Context) {
 					if uiButton(c, m.Text("cancel"), btnSecondary).Disabled(posting && confirm.intentID == "").Clicked() {
 						m.cancelPublish(confirm)
 					}
-					if uiButton(c, m.Text(label)+" ->", btnPrimary).Disabled(posting).Clicked() {
+					if uiButton(c, m.Text(label), btnPrimary).Disabled(posting).Clicked() {
 						m.Run(func(ctx context.Context) error { return m.ConfirmPublish(ctx, confirm) })
 					}
 				})

@@ -51,7 +51,7 @@ func TestSettingsTabOrderAndProfessionalLabels(t *testing.T) {
 	view.Frame()
 	texts := strings.Join(view.Texts(), " | ")
 	pos := 0
-	for _, label := range []string{"审查台", "运行记录", "监控仓库", "模型服务", "遥测看板", "系统配置", "审查参数", "触发与调度", "发布", "通用"} {
+	for _, label := range []string{"审查", "仓库", "模型", "用量", "设置", "审查默认值", "调度与额度", "发布", "通用"} {
 		next := strings.Index(texts[pos:], label)
 		if next < 0 {
 			t.Fatalf("tab missing or out of order %q in %q", label, texts)
@@ -291,14 +291,14 @@ func TestReposPageAuthorRolesFoldedUnderMoreRules(t *testing.T) {
 	m.repoTab = reposScope
 	view := ui.NewTester(m.View, 1180, 900)
 	if view.HasText(m.Text("cfgAuthors")) {
-		t.Fatal("author roles should be folded under More Rules by default")
+		t.Fatal("author roles should be folded under Advanced by default")
 	}
-	if err := view.Click(m.Text("customToggle")); err != nil {
-		t.Fatalf("click More Rules toggle: %v", err)
+	if err := view.Click(m.Text("advancedToggle")); err != nil {
+		t.Fatalf("click Advanced toggle: %v", err)
 	}
 	view.Frame()
 	if !view.HasText(m.Text("cfgAuthors")) {
-		t.Fatalf("author roles missing after expanding More Rules: %q", view.Texts())
+		t.Fatalf("author roles missing after expanding Advanced: %q", view.Texts())
 	}
 }
 

@@ -87,6 +87,21 @@ func clickConfigApply(t *testing.T, m *Model, view *ui.Tester) {
 	}
 }
 
+func clickLowestButton(t *testing.T, view *ui.Tester, label string) {
+	t.Helper()
+	var target *ui.AccessInfo
+	for _, a := range view.AccessAll() {
+		if a.Role == ui.RoleButton && a.Name == label && (target == nil || a.Bounds.Y > target.Bounds.Y) {
+			copy := a
+			target = &copy
+		}
+	}
+	if target == nil {
+		t.Fatalf("button %q missing: %q", label, view.Texts())
+	}
+	view.ClickAt(target.Bounds.X+target.Bounds.W/2, target.Bounds.Y+target.Bounds.H/2)
+}
+
 func settingsStep4Fixture(t *testing.T, autoPost bool) (*Model, *fakeClient) {
 	t.Helper()
 	cfg := store.DefaultConfig()
@@ -178,7 +193,7 @@ func TestRepoPathFieldStaysOpenWhileEditingAndStagesOnBlur(t *testing.T) {
 		default:
 		}
 	}
-	if err := view.Click("+"); err != nil {
+	if err := view.Click(m.Text("manualAddToggle")); err != nil {
 		t.Fatalf("blur by opening manual-add card: %v", err)
 	}
 	if m.editingRepoPaths["acme/app"] {
@@ -220,7 +235,7 @@ func TestDiscardChangesWhileEditingTextFieldDoesNotAutoSave(t *testing.T) {
 		t.Fatal(err)
 	}
 	view := ui.NewTester(m.View, 1180, 760)
-	if err := view.Click(m.Text("cfgWho")); err != nil {
+	if err := view.Click(m.Text("repoDiscoveryTab")); err != nil {
 		t.Fatal(err)
 	}
 	view.Frame()
@@ -257,7 +272,7 @@ func TestNavigatingAwayFromFocusedCfgFieldKeepsDraft(t *testing.T) {
 		}
 	}
 	view := ui.NewTester(m.View, 1180, 760)
-	if err := view.Click(m.Text("cfgWho")); err != nil {
+	if err := view.Click(m.Text("repoDiscoveryTab")); err != nil {
 		t.Fatal(err)
 	}
 	view.Frame()
@@ -469,15 +484,13 @@ func TestUnchangedFocusedFieldDoesNotClearOtherDraftEdits(t *testing.T) {
 	m.SetActivePage(PageRepos)
 	m.editingRepoPaths["acme/existing"] = true
 	view := ui.NewTester(m.View, 1180, 1300)
-	if err := view.Click("+"); err != nil {
+	if err := view.Click(m.Text("manualAddToggle")); err != nil {
 		t.Fatal(err)
 	}
 	m.cfgForm.NewRepoName, m.cfgForm.NewRepoPath = "acme/added", "/repos/added"
 	view.Frame()
 	clickTestFieldPlaceholder(t, view, m.Text("cfgRepoPath"))
-	if err := view.Click("+ " + m.Text("cfgAddRepo")); err != nil {
-		t.Fatal(err)
-	}
+	clickLowestButton(t, view, m.Text("cfgAddRepo"))
 	view.Frame()
 	if !m.cfgDirty || !view.HasText(m.Text("cfgApplyChanges")) || len(m.cfgForm.Repos) != 2 || f.saveCalls != 0 {
 		t.Fatalf("blur lost staged repository: dirty=%t repos=%#v", m.cfgDirty, m.cfgForm.Repos)
@@ -526,7 +539,7 @@ func TestDetachedRepoFormDoesNotHideConfigApplyFailure(t *testing.T) {
 			}
 			m.SetActivePage(PageRepos)
 			view.Frame()
-			if err := view.Click("+"); err != nil {
+			if err := view.Click(m.Text("manualAddToggle")); err != nil {
 				t.Fatal(err)
 			}
 			editRev, draftRev := m.cfgEditRev, m.cfgDraftRev
@@ -548,7 +561,7 @@ func TestDetachedRepoFormDoesNotHideConfigApplyFailure(t *testing.T) {
 			}
 			m.SetActivePage(PageRepos)
 			view.Frame()
-			if err := view.Click(m.Text("cfgWho")); err != nil {
+			if err := view.Click(m.Text("repoDiscoveryTab")); err != nil {
 				t.Fatal(err)
 			}
 			if m.repoTab != reposScope || m.cfgForm.NewRepoName != "acme" || !view.HasText(message) {

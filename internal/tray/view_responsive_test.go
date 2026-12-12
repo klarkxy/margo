@@ -122,7 +122,7 @@ func TestPublishPreviewActionsFitAtWideAndScaledCompactSizes(t *testing.T) {
 	}
 	view := ui.NewTester(m.publishDialog, 1180, 760)
 	cancelLabel := m.Text("cancel")
-	confirmLabel := m.Text("confirmPublish") + " ->"
+	confirmLabel := m.Text("confirmPublish")
 	wide := visibleLabel(t, view, confirmLabel, 1180, 760)
 	visibleLabel(t, view, cancelLabel, 1180, 760)
 

@@ -723,7 +723,55 @@ func uiBarChart(c *ui.Context, items []uiBarItem, maxVal float64, height float32
 		})
 }
 
+func uiDisclosure(c *ui.Context, label string, open bool) ui.Element {
+	colors := pal(c)
+	btn := ui.ButtonBase(c).
+		Role(ui.RoleDisclosure).
+		Label(label).
+		Expanded(open).
+		PaddingX(8).
+		PaddingY(3).
+		Gap(5).
+		AlignItems(ui.Center).
+		Cursor(ui.CursorPointer).
+		Radius(5)
+	if btn.Hovered() {
+		btn.Background(colors.SurfaceHover)
+	}
+	btn.Children(func() {
+		deg := float32(0)
+		if open {
+			deg = 90
+		}
+		uiChevron(c, deg)
+		ui.Text(c, label).FontSize(12).Bold().TextColor(colors.TextMuted).NoWrap()
+	})
+	return btn
+}
+
+func uiChoiceCurrentSegment(c *ui.Context, label string) {
+	colors := pal(c)
+	ui.Row(c).
+		PaddingX(9).
+		PaddingY(3.5).
+		AlignItems(ui.Center).
+		Background(colors.Surface).
+		Border(1, colors.BorderStrong).
+		Radius(5).
+		Children(func() {
+			ui.Text(c, label).FontSize(12.5).Bold().TextColor(colors.Text).NoWrap()
+		})
+}
+
 func uiChoiceTile(c *ui.Context, label string, value *string, fallback, subtitle string, options [][2]string, feedback ...func()) bool {
+	return uiChoiceTileSubtitle(c, label, value, fallback, subtitle, false, options, feedback...)
+}
+
+func uiChoiceTileDesc(c *ui.Context, label string, value *string, fallback, subtitle string, options [][2]string, feedback ...func()) bool {
+	return uiChoiceTileSubtitle(c, label, value, fallback, subtitle, true, options, feedback...)
+}
+
+func uiChoiceTileSubtitle(c *ui.Context, label string, value *string, fallback, subtitle string, alwaysSubtitle bool, options [][2]string, feedback ...func()) bool {
 	colors := pal(c)
 	explicit := strings.TrimSpace(*value)
 	cur := explicit
@@ -741,8 +789,8 @@ func uiChoiceTile(c *ui.Context, label string, value *string, fallback, subtitle
 		}).
 		Children(func() {
 			ui.Text(c, label).FontSize(12).Bold().TextColor(colors.TextMuted).NoWrap()
-			if explicit == "" && subtitle != "" {
-				ui.Text(c, subtitle).FontSize(12).TextColor(colors.TextDim).MaxLines(1).Ellipsis("...")
+			if (alwaysSubtitle || explicit == "") && subtitle != "" {
+				ui.Text(c, subtitle).FontSize(12).TextColor(colors.TextDim).MaxLines(2).Ellipsis("...")
 			}
 			matched := false
 			for _, opt := range options {
@@ -775,7 +823,7 @@ func uiChoiceTile(c *ui.Context, label string, value *string, fallback, subtitle
 					}
 				}
 				if !matched && cur != "" {
-					uiBadge(c, cur, toneAccent)
+					uiChoiceCurrentSegment(c, cur)
 				}
 			})
 			for _, render := range feedback {

@@ -34,28 +34,28 @@ func TestInboxOnlyDisplaysActionablePRs(t *testing.T) {
 	}
 }
 
-func TestQueuedOnlyNavigationAndInspection(t *testing.T) {
+func TestQueuedRunRecordOpensPRDetail(t *testing.T) {
+	other := testPRView("o/r", 7)
+	other.Title = "unrelated open PR"
 	pr := testPRView("o/r", 8)
 	pr.Request = &state.Request{Via: "tray"}
-	m := NewModel(&fakeClient{prs: []engine.PRView{pr}})
+	m := NewModel(&fakeClient{prs: []engine.PRView{other, pr}})
 	if _, err := m.Refresh(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	m.searchQuery, m.filterTab = "unrelated", 3
+	m.SetWBMode(wbModeJobs)
+	m.queueFilter = 1
+	m.Select("o/r", 7)
 	v := ui.NewTester(m.View, 1180, 760)
-	if err := v.Click(fmt.Sprintf(m.Text("inboxActive"), 0, 1)); err != nil {
+	if !v.HasText(pr.Title) {
+		t.Fatalf("active run records missing queued PR: %q", v.Texts())
+	}
+	if err := v.Click(pr.Title); err != nil {
 		t.Fatal(err)
 	}
 	v.Frame()
-	if m.WBMode() != wbModeJobs || m.queueFilter != 2 || !v.HasText(pr.Title) {
-		t.Fatalf("queued-only shortcut opened wrong filter: %q", v.Texts())
-	}
-	if err := v.Click(m.Text("qInspectPR")); err != nil {
-		t.Fatal(err)
-	}
-	v.Frame()
-	if repo, n := m.Selection(); repo != "o/r" || n != 8 || m.filterTab != 0 || m.searchQuery != "" || m.WBMode() != wbModePRs {
-		t.Fatal("inspect did not reveal its PR")
+	if repo, n := m.Selection(); repo != "o/r" || n != 8 || m.WBMode() != wbModeJobs {
+		t.Fatalf("run record did not reveal its PR without leaving records: %s#%d mode=%d", repo, n, m.WBMode())
 	}
 }
 
@@ -150,7 +150,7 @@ func TestDraftSelectionBarAndDiscardGuard(t *testing.T) {
 	if !v.HasText(m.Text("localOnly")) || v.HasText(m.Text("skippedBtn")) {
 		t.Fatalf("local investigation was misclassified: %q", v.Texts())
 	}
-	if err := v.Click(m.Text("keepBtn")); err != nil {
+	if err := v.Click(m.Text("publish")); err != nil {
 		t.Fatal(err)
 	}
 	v.Frame()
@@ -168,7 +168,7 @@ func TestDraftSelectionBarAndDiscardGuard(t *testing.T) {
 		t.Fatal(err)
 	}
 	v.Frame()
-	if prompt, _ := m.discardState(); prompt != nil || !v.HasText(m.Text("draftPreviewPublish")+" ->") {
+	if prompt, _ := m.discardState(); prompt != nil || !v.HasText(m.Text("draftPreviewPublish")) {
 		t.Fatal("cancel did not restore actions")
 	}
 }
@@ -455,7 +455,7 @@ func TestManualReviewResultAcrossSessionsPreservesDraft(t *testing.T) {
 			}
 			// Mode changes and alternate spellings cannot resubmit the same target.
 			m.enqueuePR = "https://github.com/O/R/pull/07"
-			m.enqueueModeIdx = 1
+			m.enqueueEffortIdx = 1
 			m.manualEnqueueEdited()
 			v.Frame()
 			if !submitButton().Disabled || m.prepareManualEnqueue() != nil {
@@ -561,7 +561,7 @@ func TestManualReviewCanIntentionallyRequestSamePRAgain(t *testing.T) {
 	click("customLinkToggle")
 	assertSubmit(false) // Previous permission belonged to the closed form.
 	click("reviewAgain")
-	click("modeDeep")
+	click("fullReviewCheckbox")
 	assertSubmit(false) // Changing the review draft requires a new explicit intent.
 	click("reviewAgain")
 	if m.enqueuePR != input {

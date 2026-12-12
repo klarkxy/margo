@@ -121,7 +121,7 @@ func (m *Model) View(c *ui.Context) {
 	}
 	allGroups := m.groupsFor(attempts, prs, drafts)
 	if m.sidebarWidth <= 0 {
-		m.sidebarWidth = 350
+		m.sidebarWidth = 380
 	} else if m.sidebarWidth < 240 {
 		m.sidebarWidth = 240
 	}
@@ -247,7 +247,6 @@ func (m *Model) primaryNav(c *ui.Context, groups []RepoGroup, access []gh.RepoAc
 		badge int
 	}{
 		{m.Text("navWorkbench"), wbBadge},
-		{m.Text("wbModeJobs"), 0},
 		{m.Text("navRepos"), 0},
 		{m.Text("subModel"), 0},
 		{m.Text("navTelemetry"), 0},
@@ -689,7 +688,7 @@ func (m *Model) warningsBanner(c *ui.Context, messages []string) {
 		})
 }
 
-func (m *Model) sidebar(c *ui.Context, attempts []engine.AttemptView, prs []engine.PRView, allGroups []RepoGroup, attention []Attention) []RepoGroup {
+func (m *Model) sidebar(c *ui.Context, attempts []engine.AttemptView, prs []engine.PRView, allGroups []RepoGroup, attention []Attention, drafts []store.DraftSummary) []RepoGroup {
 	pal := pal(c)
 	var filtered []RepoGroup
 
@@ -700,9 +699,14 @@ func (m *Model) sidebar(c *ui.Context, attempts []engine.AttemptView, prs []engi
 		Padding(20, 24).
 		Gap(10).
 		Children(func() {
-			m.workbenchTabs(c, len(attention))
+			m.workbenchTabs(c, len(attention), activeRunCount(attempts, prs))
 			if m.WBMode() == wbModeInbox {
-				filtered = m.sidebarInbox(c, attention, attempts, prs)
+				filtered = m.sidebarInbox(c, attention, prs)
+				return
+			}
+			if m.WBMode() == wbModeJobs {
+				filtered = allGroups
+				m.jobsQueue(c, attempts, prs, allGroups, resolvedDrafts(drafts))
 				return
 			}
 			query, filter := m.searchQuery, m.filterTab
@@ -747,17 +751,6 @@ func (m *Model) sidebar(c *ui.Context, attempts []engine.AttemptView, prs []engi
 	return filtered
 }
 
-func (m *Model) enqueueModeParams() (effort string, full bool) {
-	switch m.enqueueModeIdx {
-	case 1:
-		return "high", true
-	case 2:
-		return "low", false
-	default:
-		return "", false
-	}
-}
-
 func attentionKindKey(kind AttentionKind) string {
 	switch kind {
 	case AttentionFailed:
@@ -772,37 +765,7 @@ func attentionKindKey(kind AttentionKind) string {
 	return ""
 }
 
-func (m *Model) inboxActiveStrip(c *ui.Context, running, queued int) {
-	pal := pal(c)
-	btn := ui.ButtonBase(c).
-		FillWidth().
-		Padding(8, 10, 8, 10).
-		Cursor(ui.CursorPointer).
-		Shrink(0)
-	bg, border := pal.Surface, pal.Border
-	if btn.Hovered() {
-		bg = pal.SurfaceHover
-	}
-	btn.Draw(func(p *ui.Painter, r ui.Rect) {
-		drawRoundedSurface(p, r, bg, border, 6)
-	}).Children(func() {
-		ui.Text(c, fmt.Sprintf(m.Text("inboxActive"), running, queued)).
-			FontSize(12).
-			Bold().
-			TextColor(pal.Text).
-			MaxLines(1).
-			Ellipsis("...")
-	})
-	if btn.Clicked() {
-		m.queueFilter = 1
-		if running == 0 {
-			m.queueFilter = 2
-		}
-		m.SetWBMode(wbModeJobs)
-	}
-}
-
-func (m *Model) attentionGroupHeader(c *ui.Context, kind AttentionKind, canRetryAll bool) {
+func (m *Model) attentionGroupHeader(c *ui.Context, kind AttentionKind, canRetryAll bool, count int) {
 	pal := pal(c)
 	ui.Row(c).
 		Key("attention-kind:"+string(kind)).
@@ -811,7 +774,7 @@ func (m *Model) attentionGroupHeader(c *ui.Context, kind AttentionKind, canRetry
 		AlignItems(ui.Center).
 		Padding(4, 0, 0, 0).
 		Children(func() {
-			ui.Text(c, m.Text(attentionKindKey(kind))).
+			ui.Text(c, fmt.Sprintf("%s %d", m.Text(attentionKindKey(kind)), count)).
 				FontSize(12).
 				Bold().
 				TextColor(pal.TextMuted)
@@ -845,75 +808,31 @@ func (m *Model) attentionLine(attention Attention) string {
 	return ""
 }
 
-func (m *Model) attentionActionLabel(kind AttentionKind, item PRItem) string {
-	switch kind {
-	case AttentionPublish:
-		return m.Text("attnDoPublish")
-	case AttentionDraft:
-		return m.Text("attnDoDraft")
-	case AttentionFailed:
-		if item.View.Last != nil && explainAttemptError(*item.View.Last).primary == suggestModel {
-			return m.Text("suggestModel")
-		}
-		return m.Text("attnDoFailure")
-	case AttentionAccess:
-		return m.Text("attnDoAccess")
-	}
-	return ""
-}
-
 func (m *Model) openAttentionCard(attention Attention) {
 	if attention.Kind == AttentionAccess {
 		m.openRepoList(attention.Repo)
 	} else {
 		m.openReview(attention.Repo, attention.Number)
+		if attention.Kind == AttentionDraft || slices.Contains(attention.Secondary, AttentionDraft) {
+			m.historyDraft = ""
+		}
 	}
 	if m.Redraw != nil {
 		m.Redraw()
 	}
 }
 
-func (m *Model) runAttentionAction(attention Attention) {
-	m.openAttentionCard(attention)
-	switch attention.Kind {
-	case AttentionDraft:
-		// The draft action opens Results even if History was last selected.
-		m.historyDraft = ""
-	case AttentionPublish:
-		// More than one uncertain publication: show the individual choices in
-		// the PR details instead of silently choosing one to reconcile.
-		if len(attention.Item.PendingDrafts) == 1 {
-			pending := attention.Item.PendingDrafts[0]
-			if pending.PublishIntentID != "" && !m.isPostingDraft(pending.ID) {
-				m.Run(m.publishPreviewAction(pending.ID, pending.PublishIntentID))
-			}
-		}
+func attentionKindTone(kind AttentionKind) tone {
+	switch kind {
 	case AttentionFailed:
-		if attention.Item.View.Last != nil && explainAttemptError(*attention.Item.View.Last).primary == suggestModel {
-			m.JumpToModelSettings()
-		}
+		return toneDanger
+	case AttentionPublish:
+		return toneWarning
+	case AttentionDraft:
+		return toneAccent
+	default:
+		return toneNeutral
 	}
-}
-
-func (m *Model) attentionActionRow(c *ui.Context, attention Attention, kind AttentionKind, primary bool) {
-	pal := pal(c)
-	attention.Kind = kind
-	ui.Row(c).Key("next:" + string(kind)).FillWidth().Wrap().Gap(5).AlignItems(ui.Center).Children(func() {
-		style := btnSecondary
-		if primary {
-			style = btnPrimary
-		}
-		if uiButtonSmall(c, m.attentionActionLabel(kind, attention.Item), style).Clicked() {
-			m.runAttentionAction(attention)
-		}
-		if line := m.attentionLine(attention); line != "" {
-			color := pal.TextMuted
-			if kind == AttentionFailed {
-				color = pal.Danger
-			}
-			ui.Text(c, line).Grow(1).MinWidth(0).FontSize(12).TextColor(color).MaxLines(2).Ellipsis("...")
-		}
-	})
 }
 
 func (m *Model) attentionCard(c *ui.Context, attention Attention, selected bool) {
@@ -947,7 +866,11 @@ func (m *Model) attentionCard(c *ui.Context, attention Attention, selected bool)
 								MaxLines(1).
 								Ellipsis("...")
 						} else {
-							ui.Text(c, prRef(attention.Repo, attention.Number)).FontSize(12).Bold().TextColor(pal.Accent).Grow(1).MinWidth(0).MaxLines(1).Ellipsis("...")
+							ui.Text(c, prRef(attention.Repo, attention.Number)).FontSize(12).Bold().TextColor(pal.Accent).Shrink(0).MaxLines(1).Ellipsis("...")
+							for _, kind := range attention.Secondary {
+								uiBadge(c, m.Text(attentionKindKey(kind)), attentionKindTone(kind))
+							}
+							ui.Spacer(c)
 							if author := attention.Item.Author; author != "" {
 								ui.Text(c, "@"+author).FontSize(12).TextColor(pal.TextMuted).MaxWidthPercent(40).MaxLines(1).Ellipsis("...")
 							}
@@ -956,14 +879,17 @@ func (m *Model) attentionCard(c *ui.Context, attention Attention, selected bool)
 					if attention.Item.Title != "" {
 						ui.Text(c, attention.Item.Title).FontSize(14).Bold().TextColor(pal.Text).MaxLines(2).Ellipsis("...")
 					}
+					if line := m.attentionLine(attention); line != "" {
+						color := pal.TextMuted
+						if attention.Kind == AttentionFailed {
+							color = pal.Danger
+						}
+						ui.Text(c, line).FontSize(12).TextColor(color).MaxLines(2).Ellipsis("...")
+					}
 				})
 			})
 			if btn.Clicked() {
 				m.openAttentionCard(attention)
-			}
-			m.attentionActionRow(c, attention, attention.Kind, true)
-			for _, kind := range attention.Secondary {
-				m.attentionActionRow(c, attention, kind, false)
 			}
 		})
 }
@@ -976,30 +902,26 @@ func (m *Model) setupRowsForPulls(cfgSnap api.ConfigSnapshot, prs []engine.PRVie
 	return effectiveRepoRows(form, prs)
 }
 
-func (m *Model) sidebarInbox(c *ui.Context, attention []Attention, attempts []engine.AttemptView, prs []engine.PRView) []RepoGroup {
+func (m *Model) sidebarInbox(c *ui.Context, attention []Attention, prs []engine.PRView) []RepoGroup {
 	var steps []setupStep
 	if m.configReadySnapshot() {
 		status, _, _, _, _, online, _ := m.refreshSnapshot()
 		cfgSnap, _ := m.ConfigAndMetrics()
 		steps = m.setupSteps(online, cfgSnap, status, m.setupRowsForPulls(cfgSnap, prs))
 	}
-	running, queued := 0, 0
-	for _, attempt := range attempts {
-		if attemptRunning(attempt) {
-			running++
-		}
-	}
-	for _, view := range prs {
-		if prQueuedOrRetrying(view) {
-			queued++
-		}
-	}
-	if running != 0 || queued != 0 {
-		m.inboxActiveStrip(c, running, queued)
-	}
 	filtered := inboxGroups(attention)
 	selRepo, selNum := m.listSelection(filtered)
 	canRetryAll := slices.ContainsFunc(prs, canRetryPR)
+	retryableCount := 0
+	for _, view := range prs {
+		if canRetryPR(view) {
+			retryableCount++
+		}
+	}
+	kindCounts := map[AttentionKind]int{}
+	for _, item := range attention {
+		kindCounts[item.Kind]++
+	}
 	ui.Scroll(c).Grow(1).Children(func() {
 		ui.Column(c).Gap(10).Padding(0, 4, 8, 0).Children(func() {
 			if len(attention) == 0 {
@@ -1013,7 +935,7 @@ func (m *Model) sidebarInbox(c *ui.Context, attention []Attention, attempts []en
 				// If every retryable error is on a card in an earlier group,
 				// offer the action under a failure header, not under repo access.
 				if !failedGroup && canRetryAll {
-					m.attentionGroupHeader(c, AttentionFailed, true)
+					m.attentionGroupHeader(c, AttentionFailed, true, retryableCount)
 					failedGroup = true
 				}
 			}
@@ -1022,7 +944,7 @@ func (m *Model) sidebarInbox(c *ui.Context, attention []Attention, attempts []en
 					if attention.Kind == AttentionAccess {
 						retryHeader()
 					}
-					m.attentionGroupHeader(c, attention.Kind, canRetryAll)
+					m.attentionGroupHeader(c, attention.Kind, canRetryAll, kindCounts[attention.Kind])
 					lastKind = attention.Kind
 					failedGroup = failedGroup || lastKind == AttentionFailed
 				}
@@ -1043,6 +965,12 @@ func (m *Model) jobsQueue(c *ui.Context, attempts []engine.AttemptView, prs []en
 			reviewable[prKeyForParts(it.Repo, it.Number)] = true
 		}
 	}
+	selectedKey := ""
+	if target := m.notificationView(); target != nil {
+		selectedKey = prKeyForParts(target.repo, target.number)
+	} else if item, _ := selectedItem(m, allGroups); item.Repo != "" {
+		selectedKey = prKeyForParts(item.Repo, item.Number)
+	}
 	prByKey := make(map[string]engine.PRView, len(prs))
 	for _, view := range prs {
 		prByKey[prKeyForParts(view.Key.FullName(), view.Key.Number)] = view
@@ -1050,9 +978,8 @@ func (m *Model) jobsQueue(c *ui.Context, attempts []engine.AttemptView, prs []en
 
 	uiSegmented(c, &m.queueFilter, []string{
 		m.Text("qAllJobs"),
-		m.Text("running"),
-		m.Text("queued"),
-		m.Text("error"),
+		m.Text("filterActive"),
+		m.Text("filterError"),
 		m.Text("qDone"),
 	}, "wb-queue-filter")
 
@@ -1066,8 +993,9 @@ func (m *Model) jobsQueue(c *ui.Context, attempts []engine.AttemptView, prs []en
 				shown++
 				if entry.pr != nil {
 					view := *entry.pr
-					canInspect := reviewable[prKeyForParts(view.Key.FullName(), view.Key.Number)]
-					m.queuePRCard(c, view, canInspect)
+					prKey := prKeyForParts(view.Key.FullName(), view.Key.Number)
+					canInspect := reviewable[prKey]
+					m.queuePRCard(c, view, canInspect, prKey == selectedKey)
 					continue
 				}
 				attempt := *entry.attempt
@@ -1075,7 +1003,7 @@ func (m *Model) jobsQueue(c *ui.Context, attempts []engine.AttemptView, prs []en
 				prKey := prKeyForParts(repo, number)
 				canInspect := reviewable[prKey]
 				canRetry := canRetryAttempt(attempt, prByKey[prKey])
-				m.queueAttempt(c, attempt, prByKey[prKey].Title, canInspect, canRetry)
+				m.queueAttempt(c, attempt, prByKey[prKey].Title, canInspect, canRetry, prKey == selectedKey)
 			}
 			if shown == 0 {
 				m.sidebarEmpty(c, m.Text("qNoJobs"))
@@ -1100,7 +1028,6 @@ func (m *Model) searchBox(c *ui.Context, query *string, hint string) {
 			drawRoundedSurface(p, r, pal.SurfaceMuted, pal.BorderStrong, 6)
 		}).
 		Children(func() {
-			ui.Text(c, "/").FontSize(13).Bold().TextColor(pal.Accent).Shrink(0)
 			ui.TextInputBase(c, query).
 				Grow(1).
 				Placeholder(m.Text(hint)).

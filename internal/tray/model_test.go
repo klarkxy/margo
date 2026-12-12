@@ -739,7 +739,7 @@ func TestPartialRefreshKeepsLastGoodPanels(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, _, _, _, err, online, state := m.refreshSnapshot()
-	if !online || err != nil || m.panelWarning("attempts", state.attempts) != "Review attempts unavailable: job DB failed" || m.panelWarning("prs", state.prs) != "" {
+	if !online || err != nil || m.panelWarning("attempts", state.attempts) != fmt.Sprintf(m.Text("refreshUnavailable"), m.Text("attempts"), "job DB failed") || m.panelWarning("prs", state.prs) != "" {
 		t.Fatalf("initial partial refresh: online=%v err=%v freshness=%+v", online, err, state)
 	}
 
@@ -759,7 +759,7 @@ func TestPartialRefreshKeepsLastGoodPanels(t *testing.T) {
 	if state.prs.lastSuccess != lastPullSuccess || state.drafts.err != f.draftsErr || state.metrics.err != f.metricsErr || state.attempts.err != nil {
 		t.Fatalf("wrong panel freshness: %+v", state)
 	}
-	if got := m.panelWarning("prs", state.prs); !strings.Contains(got, "stale (last refreshed "+lastPullSuccess.Local().Format("2006-01-02 15:04:05")+")") || !strings.Contains(got, "pull DB failed") {
+	if got := m.panelWarning("prs", state.prs); got != fmt.Sprintf(m.Text("refreshStale"), m.Text("prs"), lastPullSuccess.Local().Format("2006-01-02 15:04:05"), "pull DB failed") {
 		t.Fatalf("stale warning: %q", got)
 	}
 
@@ -1035,7 +1035,7 @@ func TestPostedDraftClearsActiveAutoPostFailure(t *testing.T) {
 	if _, err := m.Refresh(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if m.TrayState() != StateError || !matchesQueueFilter(queueEntry{attempt: &attempt}, 3, resolvedDrafts(testSummaries(f.drafts))) {
+	if m.TrayState() != StateError || !matchesQueueFilter(queueEntry{attempt: &attempt}, 2, resolvedDrafts(testSummaries(f.drafts))) {
 		t.Fatal("expected an active publication failure before posting")
 	}
 	if err := m.PreparePublish(ctx, d.ID); err != nil {
@@ -1048,7 +1048,7 @@ func TestPostedDraftClearsActiveAutoPostFailure(t *testing.T) {
 	if _, err := m.Refresh(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if m.TrayState() != StateIdle || !strings.Contains(m.Tooltip(), "0 need attention") || matchesQueueFilter(queueEntry{attempt: &attempt}, 3, resolvedDrafts(testSummaries(f.drafts))) {
+	if m.TrayState() != StateIdle || !strings.Contains(m.Tooltip(), "0 need attention") || matchesQueueFilter(queueEntry{attempt: &attempt}, 2, resolvedDrafts(testSummaries(f.drafts))) {
 		t.Fatalf("publication failure still active: state=%v tooltip=%q", m.TrayState(), m.Tooltip())
 	}
 	groups := m.Groups()
@@ -2161,7 +2161,7 @@ func TestConfigLoadFailureStaleSnapshotAndRecovery(t *testing.T) {
 	}
 	_, _, _, _, _, online := m.Snapshot()
 	freshness, path = m.configLoadState()
-	if ready, _ := m.syncConfigFormUI(); ready || !online || path != "/tmp/margo/config.json" || m.panelWarning("navConfig", freshness) != "Config unavailable: invalid config JSON" {
+	if ready, _ := m.syncConfigFormUI(); ready || !online || path != "/tmp/margo/config.json" || m.panelWarning("navConfig", freshness) != fmt.Sprintf(m.Text("refreshUnavailable"), m.Text("navConfig"), "invalid config JSON") {
 		t.Fatalf("first failure: ready=%v online=%v path=%q freshness=%+v", ready, online, path, freshness)
 	}
 	for _, page := range []int{PageConfig, PageRepos} {
@@ -2189,7 +2189,7 @@ func TestConfigLoadFailureStaleSnapshotAndRecovery(t *testing.T) {
 	if ready, _ := m.syncConfigFormUI(); !ready || freshness.err != loadErr || freshness.lastSuccess != lastSuccess || path == "" || snap.Config.Model != "last-good" {
 		t.Fatalf("late failure: ready=%v path=%q freshness=%+v model=%q", ready, path, freshness, snap.Config.Model)
 	}
-	if got := m.panelWarning("navConfig", freshness); !strings.HasPrefix(got, "Config stale") {
+	if got := m.panelWarning("navConfig", freshness); !strings.HasPrefix(got, m.Text("navConfig")+" stale") {
 		t.Fatalf("stale warning: %q", got)
 	}
 	if err := m.prepareConfigSave(snap.Config, snap.Revision)(ctx); !errors.Is(err, loadErr) || f.cfg.Model != "repaired" {

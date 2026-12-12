@@ -9,8 +9,9 @@ import (
 )
 
 type manualEnqueueForm struct {
-	input, repo     string
-	mode, intensity int
+	input, repo       string
+	effort, intensity int
+	full              bool
 }
 
 type manualEnqueueResult struct {
@@ -26,7 +27,8 @@ type manualEnqueueResult struct {
 func (m *Model) manualEnqueueForm() manualEnqueueForm {
 	return manualEnqueueForm{
 		input: m.enqueuePR, repo: m.selectedEnqRepo,
-		mode: m.enqueueModeIdx, intensity: m.enqueueIntensityIdx,
+		effort: m.enqueueEffortIdx, intensity: m.enqueueIntensityIdx,
+		full: m.enqueueFull,
 	}
 }
 
@@ -97,9 +99,9 @@ func (m *Model) prepareManualEnqueue() func(context.Context) error {
 	if key == m.enqueueEarlierAccepted && !m.enqueueRepeatAllowed {
 		return nil
 	}
-	effort, full := m.enqueueModeParams()
+	effort := effortValues[max(0, min(form.effort, len(effortValues)-1))]
 	params := state.ReviewParams{
-		Effort: effort, Full: full, Intensity: intensityChoice(form.intensity),
+		Effort: effort, Full: form.full, Intensity: intensityChoice(form.intensity),
 	}
 	result := manualEnqueueResult{form: form, key: key, revision: m.enqueueFormRevision, session: m.enqueueFormSession}
 	m.mu.Lock()

@@ -100,7 +100,7 @@ func TestClosedPRSuppressesErrorBadgeRetryAllAndRerunButton(t *testing.T) {
 	if !hero.HasText(m.Text("reason_closed")) {
 		t.Fatalf("closed PR hero did not show reason_closed: %q", hero.Texts())
 	}
-	for _, forbidden := range []string{m.Text("rerun"), m.Text("retry"), m.Text("manualTrigger") + " ->"} {
+	for _, forbidden := range []string{m.Text("rerun"), m.Text("retry"), m.Text("manualTrigger")} {
 		if _, ok := hero.AccessByRole(ui.RoleButton, forbidden); ok {
 			t.Fatalf("closed PR hero rendered forbidden button %q: %q", forbidden, hero.Texts())
 		}

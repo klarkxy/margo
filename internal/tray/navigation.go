@@ -10,7 +10,6 @@ import (
 // share a snapshot, and models and settings share a single editable config.
 const (
 	navReviews = iota
-	navRuns
 	navRepositories
 	navModels
 	navTelemetry
@@ -29,7 +28,6 @@ const (
 const (
 	telemetryUsage = iota
 	telemetryResources
-	telemetryProbes
 )
 
 func (m *Model) destination() int {
@@ -46,9 +44,6 @@ func (m *Model) destination() int {
 		}
 		return navSettings
 	default:
-		if m.wbMode == wbModeJobs {
-			return navRuns
-		}
 		return navReviews
 	}
 }
@@ -59,17 +54,6 @@ func (m *Model) navigate(dest int) {
 	switch dest {
 	case navReviews:
 		m.activePage = PageWorkbench
-		if m.wbMode == wbModeJobs {
-			m.wbMode = m.lastReviewMode
-		}
-	case navRuns:
-		m.activePage = PageWorkbench
-		if m.wbMode != wbModeJobs {
-			m.lastReviewMode = m.wbMode
-		}
-		m.wbMode = wbModeJobs
-		m.notification = m.notification.prOnly()
-		m.setManualReviewOpen(false)
 	case navRepositories:
 		if m.repoShortcutQuery {
 			m.clearRepoQuery()
@@ -107,15 +91,11 @@ func (m *Model) clearRepoQuery() {
 func (m *Model) sectionTabs(c *ui.Context) {
 	switch m.destination() {
 	case navRepositories:
-		m.secondaryTabs(c, "repo-sections", &m.repoTab, []string{m.Text("repoListTab"), m.Text("cfgWho"), m.Text("routesTab")})
+		m.secondaryTabs(c, "repo-sections", &m.repoTab, []string{m.Text("repoListTab"), m.Text("repoDiscoveryTab"), m.Text("routesTab")})
 	case navModels:
 		m.secondaryTabs(c, "model-sections", &m.modelTab, []string{m.Text("cfgProvSec"), m.Text("poolQuickPick")})
 	case navTelemetry:
-		prev := m.telemetryTab
-		m.secondaryTabs(c, "metrics-sections", &m.telemetryTab, []string{m.Text("usageTab"), m.Text("uLocalResources"), m.Text("ovDoctorHealth")})
-		if prev != m.telemetryTab && m.telemetryTab == telemetryProbes {
-			m.doctorOpen = true
-		}
+		m.secondaryTabs(c, "metrics-sections", &m.telemetryTab, []string{m.Text("usageTab"), m.Text("uLocalResources")})
 	case navSettings:
 		sub := m.ConfigSubPage() - ConfigSubReview
 		old := sub
@@ -158,8 +138,22 @@ func (m *Model) secondaryTabs(c *ui.Context, key string, selected *int, labels [
 	})
 }
 
+func reviewFindingsCount(item PRItem) int {
+	if item.HasFullDraft {
+		return len(item.Draft.Findings)
+	}
+	total := 0
+	for _, count := range item.Summary.FindingCounts {
+		total += count
+	}
+	if total == 0 {
+		total = item.Summary.PostableCount
+	}
+	return total
+}
+
 func (m *Model) reviewSections(c *ui.Context, item PRItem) bool {
-	if len(item.Attempts) == 0 || !item.HasDraft {
+	if !item.HasDraft {
 		m.historyDraft = ""
 		return false
 	}
@@ -167,7 +161,10 @@ func (m *Model) reviewSections(c *ui.Context, item PRItem) bool {
 	if m.historyDraft == item.Summary.ID && item.Summary.ID != "" {
 		selected = 1
 	}
-	m.secondaryTabs(c, "review-sections", &selected, []string{m.Text("resultsTab"), fmt.Sprintf("%s · %d", m.Text("historyTab"), len(item.Attempts))})
+	m.secondaryTabs(c, "review-sections", &selected, []string{
+		fmt.Sprintf("%s %d", m.Text("resultsTab"), reviewFindingsCount(item)),
+		fmt.Sprintf("%s %d", m.Text("historyTab"), len(item.Attempts)),
+	})
 	if selected == 1 {
 		m.historyDraft = item.Summary.ID
 		m.attemptList(c, item)

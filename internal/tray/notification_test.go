@@ -168,8 +168,8 @@ func TestNotificationDraftShowsUnpublishedFindingDetails(t *testing.T) {
 			t.Errorf("focused draft is missing %q", detail)
 		}
 	}
-	if _, ok := tt.AccessByRole(ui.RoleButton, m.Text("keepBtn")); ok {
-		t.Error("focused draft exposes a keep action")
+	if _, ok := tt.AccessByRole(ui.RoleCheckBox, m.Text("publish")); ok {
+		t.Error("focused draft exposes a publish-toggle action")
 	}
 	skipped := m.Text("skippedBtn")
 	count := 0

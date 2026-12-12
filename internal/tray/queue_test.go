@@ -11,59 +11,21 @@ import (
 	"github.com/klarkxy/margo/internal/state"
 )
 
-func TestQueueAttemptDetail(t *testing.T) {
-	m := &Model{status: api.Status{Language: "en"}}
+func TestAttemptDurationAndStatusText(t *testing.T) {
 	now := time.Date(2030, 1, 2, 3, 4, 5, 0, time.Local)
-	for _, tc := range []struct {
-		name           string
-		attempt        engine.AttemptView
-		includeStage   bool
-		includeElapsed bool
-		want           string
-	}{
-		{
-			name: "queue card running omits elapsed shown in header",
-			attempt: func() engine.AttemptView {
-				a := testRunningAttempt("a1", "o/r", 7)
-				a.Stage = "review"
-				a.StartedAt = now.Add(-90 * time.Second)
-				return a
-			}(),
-			includeStage:   true,
-			includeElapsed: false,
-			want:           "review",
-		},
-		{
-			name: "attempt row running omits stage pill shown in header",
-			attempt: func() engine.AttemptView {
-				a := testRunningAttempt("a1", "o/r", 7)
-				a.Stage = "review"
-				a.StartedAt = now.Add(-90 * time.Second)
-				return a
-			}(),
-			includeStage:   false,
-			includeElapsed: true,
-			want:           "1m30s",
-		},
-		{
-			name: "failure omits duplicate error and outcome text",
-			attempt: func() engine.AttemptView {
-				a := testAttempt("a2", "o/r", 7, state.OutcomeFailed)
-				a.Error = "first line\nsecond line"
-				a.Retry = 2
-				a.Model = "provider/model-x"
-				return a
-			}(),
-			includeStage:   true,
-			includeElapsed: false,
-			want:           "Retry: 2 · model-x",
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := queueAttemptDetail(m, tc.attempt, now, tc.includeStage, tc.includeElapsed); got != tc.want {
-				t.Errorf("queue detail = %q, want %q", got, tc.want)
-			}
-		})
+	running := testRunningAttempt("a1", "o/r", 7)
+	running.StartedAt = now.Add(-90 * time.Second)
+	if got := attemptDurationText(running, now); got != "1m30s" {
+		t.Errorf("running duration = %q, want 1m30s", got)
+	}
+	finished := testAttempt("a2", "o/r", 7, state.OutcomeSucceeded)
+	finished.StartedAt = now.Add(-2 * time.Minute)
+	finished.FinishedAt = now.Add(-30 * time.Second)
+	if got := attemptDurationText(finished, now); got != "1m30s" {
+		t.Errorf("finished duration = %q, want 1m30s", got)
+	}
+	if got := attemptDurationText(engine.AttemptView{}, now); got != "" {
+		t.Errorf("attempt without a start time duration = %q, want empty", got)
 	}
 
 	for _, lang := range []string{"en", "zh", "ja"} {
@@ -102,7 +64,7 @@ func TestQueueEntriesAndFilters(t *testing.T) {
 		filter int
 		want   int
 	}{
-		{0, 6}, {1, 1}, {2, 2}, {3, 2}, {4, 2},
+		{0, 6}, {1, 3}, {2, 2}, {3, 2},
 	} {
 		got := 0
 		for _, entry := range entries {
@@ -115,7 +77,7 @@ func TestQueueEntriesAndFilters(t *testing.T) {
 		}
 	}
 	resolved["d1"] = true
-	if matchesQueueFilter(queueEntry{attempt: &publishFailedAttempt}, 3, resolved) {
+	if matchesQueueFilter(queueEntry{attempt: &publishFailedAttempt}, 2, resolved) {
 		t.Error("resolved publish failure still matched the error filter")
 	}
 }
@@ -140,7 +102,7 @@ func TestAttemptRowsMoveRetryFromPRDetailToQueue(t *testing.T) {
 	if _, ok := listView.AccessByRole(ui.RoleButton, m.Text("retry")); ok {
 		t.Error("PR detail attempt history still shows a retry button")
 	}
-	queueView := ui.NewTester(func(c *ui.Context) { m.queueAttemptCard(c, latestErr, false, true) }, 640, 140)
+	queueView := ui.NewTester(func(c *ui.Context) { m.queueAttemptCard(c, latestErr, false, true, false) }, 640, 140)
 	if _, ok := queueView.AccessByRole(ui.RoleButton, m.Text("retry")); !ok {
 		t.Error("queue card lost the retry button for a retryable error attempt")
 	}
@@ -162,13 +124,13 @@ func TestAttemptRowsMoveRetryFromPRDetailToQueue(t *testing.T) {
 
 	watchQueued := testPRView("o/r", 8)
 	watchQueued.Action = policy.ActionRun
-	qWatchView := ui.NewTester(func(c *ui.Context) { m.queuePRCard(c, watchQueued, false) }, 640, 120)
+	qWatchView := ui.NewTester(func(c *ui.Context) { m.queuePRCard(c, watchQueued, false, false) }, 640, 120)
 	if _, ok := qWatchView.AccessByRole(ui.RoleButton, m.Text("cancel")); ok {
 		t.Error("watch-queued PR should not show no-op cancel button in queue")
 	}
 	manualQueued := testPRView("o/r", 9)
 	manualQueued.Request = &state.Request{Via: "tray"}
-	qManualView := ui.NewTester(func(c *ui.Context) { m.queuePRCard(c, manualQueued, false) }, 640, 120)
+	qManualView := ui.NewTester(func(c *ui.Context) { m.queuePRCard(c, manualQueued, false, false) }, 640, 120)
 	if _, ok := qManualView.AccessByRole(ui.RoleButton, m.Text("cancel")); !ok {
 		t.Error("manual-requested PR should show cancel button in queue")
 	}

@@ -82,135 +82,175 @@ func queueEntries(attempts []engine.AttemptView, prs []engine.PRView) []queueEnt
 	return out
 }
 
+const (
+	queueFilterAll = iota
+	queueFilterActive
+	queueFilterFailed
+	queueFilterDone
+)
+
 func matchesQueueFilter(entry queueEntry, filter int, resolved map[string]bool) bool {
 	if entry.pr != nil {
-		return filter == 0 || filter == 2
+		return filter == queueFilterAll || filter == queueFilterActive
 	}
 	if entry.attempt == nil {
 		return false
 	}
 	attempt := *entry.attempt
 	switch filter {
-	case 1:
+	case queueFilterActive:
 		return attemptRunning(attempt)
-	case 2:
-		return false
-	case 3:
+	case queueFilterFailed:
 		return attemptError(attempt) || (publishFailed(attempt) && !resolved[attempt.DraftID])
-	case 4:
+	case queueFilterDone:
 		return attemptDone(attempt)
 	default:
 		return true
 	}
 }
 
-func (m *Model) queuePRCard(c *ui.Context, view engine.PRView, canInspect bool) {
+func (m *Model) queuePRCard(c *ui.Context, view engine.PRView, canInspect, selected bool) {
 	pal := pal(c)
 	key := view.Key.String()
-	var detail string
+	meta := ""
 	if prRetrying(view) && !view.At.IsZero() {
-		detail = fmt.Sprintf(m.Text("qNotBefore"), view.At.Local().Format(time.DateTime))
+		meta = fmt.Sprintf(m.Text("qNotBefore"), view.At.Local().Format(time.DateTime))
 	}
 
 	row := ui.Column(c).
 		Key("qpr:"+key).
 		FillWidth().
 		Padding(10, 12, 10, 12).
-		Gap(6).
+		Gap(5).
 		Transition(uiColorTransition)
 	row.Draw(func(p *ui.Painter, r ui.Rect) {
-		drawListRow(p, r, pal, row.Hovered(), false)
+		drawListRow(p, r, pal, row.Hovered(), selected)
 	}).
 		Children(func() {
-			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
-				uiBadge(c, m.Text("queued"), toneNeutral)
-				uiCodeChip(c, key)
-				if view.Title != "" {
-					ui.Text(c, view.Title).FontSize(14).Bold().TextColor(pal.Text).Shrink(1).MinWidth(0).MaxLines(1).Ellipsis("...")
-				}
-				ui.Spacer(c)
-				if canInspect {
-					if uiButtonSmall(c, m.Text("qInspectPR"), btnSecondary).Clicked() {
-						m.JumpToPR(view.Key.FullName(), view.Key.Number)
-					}
+			ui.Row(c).FillWidth().Gap(4).AlignItems(ui.Center).Children(func() {
+				openLine := ui.ButtonBase(c).Grow(1).Cursor(ui.CursorPointer)
+				openLine.Children(func() {
+					ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+						uiBadge(c, m.Text("queued"), toneNeutral)
+						ui.Text(c, key).FontSize(12).Bold().TextColor(pal.Accent).Shrink(1).MinWidth(0).MaxLines(1).Ellipsis("...")
+						ui.Spacer(c)
+					})
+				})
+				if openLine.Clicked() && canInspect {
+					m.openReview(view.Key.FullName(), view.Key.Number)
 				}
 				if prCanCancel(view) {
-					if uiButtonSmall(c, m.Text("cancel"), btnDanger).Clicked() {
+					if uiButtonSmall(c, m.Text("cancel"), btnQuiet).Shrink(0).Clicked() {
 						m.Run(func(ctx context.Context) error { return m.Cancel(ctx, view.Key.FullName(), view.Key.Number) })
 					}
 				}
 			})
-			if detail != "" {
-				ui.Text(c, detail).FontSize(12).TextColor(pal.TextMuted)
+			if view.Title != "" || meta != "" {
+				openBody := ui.ButtonBase(c).FillWidth().Cursor(ui.CursorPointer)
+				openBody.Children(func() {
+					ui.Column(c).FillWidth().Gap(3).Children(func() {
+						if view.Title != "" {
+							ui.Text(c, view.Title).FontSize(13).Bold().TextColor(pal.Text).MaxLines(1).Ellipsis("...")
+						}
+						if meta != "" {
+							ui.Text(c, meta).FontSize(12).TextColor(pal.TextDim).MaxLines(1).Ellipsis("...")
+						}
+					})
+				})
+				if openBody.Clicked() && canInspect {
+					m.openReview(view.Key.FullName(), view.Key.Number)
+				}
 			}
 		})
 }
 
-func (m *Model) queueAttemptCard(c *ui.Context, attempt engine.AttemptView, canInspect, canRetry bool) {
-	m.queueAttempt(c, attempt, "", canInspect, canRetry)
+func (m *Model) queueAttemptCard(c *ui.Context, attempt engine.AttemptView, canInspect, canRetry, selected bool) {
+	m.queueAttempt(c, attempt, "", canInspect, canRetry, selected)
 }
 
-func (m *Model) queueAttempt(c *ui.Context, attempt engine.AttemptView, title string, canInspect, canRetry bool) {
+func attemptDurationText(attempt engine.AttemptView, now time.Time) string {
+	if attempt.StartedAt.IsZero() {
+		return ""
+	}
+	if attempt.FinishedAt.After(attempt.StartedAt) {
+		return formatDurationSec(attempt.FinishedAt.Sub(attempt.StartedAt).Seconds())
+	}
+	if attemptRunning(attempt) && !now.Before(attempt.StartedAt) {
+		return formatDurationSec(now.Sub(attempt.StartedAt).Seconds())
+	}
+	return ""
+}
+
+func (m *Model) queueAttempt(c *ui.Context, attempt engine.AttemptView, title string, canInspect, canRetry, selected bool) {
 	pal := pal(c)
 	now := time.Now()
-	detail := queueAttemptDetail(m, attempt, now, true, false)
 	repo, number := attemptPRParts(attempt)
-
-	var durText string
+	durText := attemptDurationText(attempt, now)
+	ref := fmt.Sprintf("%s#%d", repo, number)
+	metaParts := make([]string, 0, 3)
 	if !attempt.StartedAt.IsZero() {
-		if attempt.FinishedAt.After(attempt.StartedAt) {
-			durText = formatDurationSec(attempt.FinishedAt.Sub(attempt.StartedAt).Seconds())
-		} else if attemptRunning(attempt) {
-			durText = formatDurationSec(now.Sub(attempt.StartedAt).Seconds())
-		}
+		metaParts = append(metaParts, attempt.StartedAt.Local().Format("01-02 15:04"))
 	}
+	if durText != "" {
+		metaParts = append(metaParts, durText)
+	}
+	if attemptRunning(attempt) && attempt.Stage != "" {
+		metaParts = append(metaParts, attempt.Stage)
+	}
+	meta := strings.Join(metaParts, " · ")
 
 	row := ui.Column(c).
 		Key("qattempt:"+attempt.ID).
 		FillWidth().
 		Padding(10, 12, 10, 12).
-		Gap(6).
+		Gap(5).
 		Transition(uiColorTransition)
 	row.Draw(func(p *ui.Painter, r ui.Rect) {
-		drawListRow(p, r, pal, row.Hovered(), false)
+		drawListRow(p, r, pal, row.Hovered(), selected)
 	}).
 		Children(func() {
-			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
-				uiBadge(c, attemptStatusText(m, attempt), attemptTone(attempt)).Tooltip(attempt.ID)
-				if repo != "" {
-					uiCodeChip(c, fmt.Sprintf("%s#%d", repo, number))
-				}
-				if title != "" {
-					ui.Text(c, title).FontSize(14).Bold().TextColor(pal.Text).Shrink(1).MinWidth(0).MaxLines(1).Ellipsis("...")
-				}
-				ui.Spacer(c)
-				if !attempt.StartedAt.IsZero() {
-					ui.Text(c, attempt.StartedAt.Local().Format("01-02 15:04")).FontSize(12).TextColor(pal.TextMuted)
-				}
-				if durText != "" {
-					ui.Text(c, durText).FontSize(12).Bold().TextColor(pal.TextDim).NoWrap()
-				}
-				if canInspect && repo != "" {
-					if uiButtonSmall(c, m.Text("qInspectPR"), btnSecondary).Clicked() {
-						m.JumpToPR(repo, number)
-					}
+			ui.Row(c).FillWidth().Gap(4).AlignItems(ui.Center).Children(func() {
+				openLine := ui.ButtonBase(c).Grow(1).Cursor(ui.CursorPointer)
+				openLine.Children(func() {
+					ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+						uiBadge(c, attemptStatusText(m, attempt), attemptTone(attempt)).Tooltip(attempt.ID)
+						if repo != "" {
+							ui.Text(c, ref).FontSize(12).Bold().TextColor(pal.Accent).Shrink(1).MinWidth(0).MaxLines(1).Ellipsis("...")
+						}
+						ui.Spacer(c)
+					})
+				})
+				if openLine.Clicked() && canInspect && repo != "" {
+					m.openReview(repo, number)
 				}
 				if repo != "" && attemptRunning(attempt) {
-					if uiButtonSmall(c, m.Text("cancel"), btnDanger).Clicked() {
+					if uiButtonSmall(c, m.Text("cancel"), btnQuiet).Shrink(0).Clicked() {
 						m.Run(func(ctx context.Context) error { return m.Cancel(ctx, repo, number) })
 					}
-				}
-				if repo != "" && canRetry {
-					if uiButtonSmall(c, m.Text("retry"), btnPrimary).Clicked() {
+				} else if repo != "" && canRetry {
+					if uiButtonSmall(c, m.Text("retry"), btnQuiet).Shrink(0).Clicked() {
 						m.runRetry(repo, number, attempt.ID)
 					}
-					if uiButtonSmall(c, m.Text("rerunCurrentConfig"), btnSecondary).Clicked() {
+					if uiButtonSmall(c, m.Text("rerunCurrentConfig"), btnQuiet).Shrink(0).Clicked() {
 						m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, repo, number, "") })
 					}
 				}
 			})
-			if detail != "" {
-				ui.Text(c, detail).FontSize(12).TextColor(pal.TextMuted)
+			if title != "" || meta != "" {
+				openBody := ui.ButtonBase(c).FillWidth().Cursor(ui.CursorPointer)
+				openBody.Children(func() {
+					ui.Column(c).FillWidth().Gap(3).Children(func() {
+						if title != "" {
+							ui.Text(c, title).FontSize(13).Bold().TextColor(pal.Text).MaxLines(1).Ellipsis("...")
+						}
+						if meta != "" {
+							ui.Text(c, meta).FontSize(12).TextColor(pal.TextDim).MaxLines(1).Ellipsis("...")
+						}
+					})
+				})
+				if openBody.Clicked() && canInspect && repo != "" {
+					m.openReview(repo, number)
+				}
 			}
 			if attemptError(attempt) {
 				ex := explainAttemptError(attempt)
@@ -292,7 +332,7 @@ func (m *Model) configFieldError(c *ui.Context, key string) {
 func (m *Model) renderConfigSaveActions(c *ui.Context, dirty, canSave bool, savedMsg string) {
 	saving := m.configSaveInFlight()
 	repair := m.canRepairConfigForm()
-	incompleteRepo := m.hasMissingWatchedRepoPath()
+	missingRepo, incompleteRepo := m.missingWatchedRepoPath()
 	err := m.configApplyError()
 	switch {
 	case saving:
@@ -300,11 +340,16 @@ func (m *Model) renderConfigSaveActions(c *ui.Context, dirty, canSave bool, save
 	case err != nil:
 		uiBadge(c, fmt.Sprintf(m.Text("cfgApplyFailed"), firstLine(err.Error())), toneDanger)
 	case dirty && incompleteRepo:
-		uiBadge(c, fmt.Sprintf(m.Text("cfgUnsaved"), m.Text("cfgRepoPathNeeded")), toneWarning)
+		uiBadge(c, fmt.Sprintf(m.Text("cfgRepoPathBlocker"), missingRepo.Name), toneWarning)
 	case dirty:
 		uiBadge(c, m.Text("cfgPendingChanges"), toneWarning)
 	case savedMsg != "":
 		uiBadge(c, savedMsg, toneSuccess)
+	}
+	if dirty && incompleteRepo {
+		if uiButtonSmall(c, m.Text("cfgGoFillRepo"), btnSecondary).Clicked() {
+			m.openRepoList(missingRepo.Name)
+		}
 	}
 	if repair || dirty {
 		label := m.Text("cfgApplyChanges")
@@ -483,8 +528,8 @@ func (m *Model) reposPage(c *ui.Context) {
 					m.repoWatchScope(c, pal, roleLabelMap)
 				case reposRoutes:
 					m.configRoutesSection(c, pal)
+					m.runPreviewPanel(c, pal)
 				default:
-					m.addRepository(c, pal)
 					m.repositoryList(c, pal, effectiveRepoRows(m.cfgForm, pulls))
 				}
 			})
@@ -493,63 +538,61 @@ func (m *Model) reposPage(c *ui.Context) {
 }
 
 func (m *Model) addRepository(c *ui.Context, pal palette) {
+	if !m.manualRepoOpen {
+		return
+	}
 	ui.Column(c).
 		FillWidth().
-		Padding(14, 16, 14, 16).
-		Gap(10).
+		Padding(12, 14, 12, 14).
+		Gap(8).
 		Draw(func(p *ui.Painter, r ui.Rect) {
-			drawPanel(p, r, pal.Surface, pal.Border)
+			drawPanel(p, r, pal.SurfaceMuted, pal.Border)
 		}).
 		Children(func() {
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-				ui.Text(c, m.Text("manualAddToggle")).FontSize(12).Bold().TextColor(pal.TextMuted)
-				ui.Spacer(c)
-				toggleLabel := "+"
-				mv := btnSecondary
-				if m.manualRepoOpen {
-					toggleLabel = "-"
-					mv = btnSecondary
+			ui.Row(c).FillWidth().Gap(8).Wrap().Children(func() {
+				ui.Column(c).Grow(1).MinWidth(180).Children(func() {
+					if uiField(c, m.Text("cfgReposSec"), &m.cfgForm.NewRepoName, "owner/repo").Changed() {
+						m.cfgEditRev++
+					}
+				})
+				ui.Column(c).Grow(1).MinWidth(180).Children(func() {
+					if uiField(c, m.Text("cfgRepoPath"), &m.cfgForm.NewRepoPath, m.Text("cfgRepoPath")).Changed() {
+						m.cfgEditRev++
+					}
+				})
+			})
+			ui.Text(c, m.Text("cfgRepoPathHint")).FontSize(12).TextColor(pal.TextMuted).MaxLines(3)
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(8).Children(func() {
+				if uiSwitch(c, &m.cfgForm.NewRepoWatch, m.Text("watchActive")).Changed() {
+					m.cfgEditRev++
 				}
-				if uiButtonStyled(c, toggleLabel, mv, 9, 3.5, 12.5).Clicked() {
-					m.manualRepoOpen = !m.manualRepoOpen
+				ui.Spacer(c)
+				if uiButtonSmall(c, m.Text("cancel"), btnSecondary).Clicked() {
+					m.manualRepoOpen = false
+					m.cfgForm.NewRepoName = ""
+					m.cfgForm.NewRepoPath = ""
+				}
+				if uiButtonSmall(c, m.Text("cfgAddRepo"), btnPrimary).Clicked() {
+					rName := strings.TrimSpace(m.cfgForm.NewRepoName)
+					rPath := strings.TrimSpace(m.cfgForm.NewRepoPath)
+					owner, repoPart, ok := strings.Cut(rName, "/")
+					repo := store.RepoConfig{Name: rName, Path: rPath}
+					if m.cfgForm.NewRepoWatch {
+						repo.SetWatchMode(store.RepoWatchInclude)
+					}
+					if ok && owner != "" && repoPart != "" && !strings.Contains(repoPart, "/") && !m.cfgForm.repoNeedsPath(repo) {
+						m.cfgForm.Repos = append(m.cfgForm.Repos, repo)
+						m.cfgForm.NewRepoName = ""
+						m.cfgForm.NewRepoPath = ""
+						m.manualRepoOpen = false
+						m.clearRepoQuery()
+						m.stageConfigEdit()
+					} else {
+						_ = m.record(fmt.Errorf("watched repo requires owner/repo and local path"))
+					}
 				}
 			})
-			if m.manualRepoOpen {
-				ui.Column(c).FillWidth().Gap(8).Padding(4, 0, 0, 0).Children(func() {
-					if uiField(c, "", &m.cfgForm.NewRepoName, "owner/repo").Changed() {
-						m.cfgEditRev++
-					}
-					if uiField(c, "", &m.cfgForm.NewRepoPath, m.Text("cfgRepoPath")).Changed() {
-						m.cfgEditRev++
-					}
-					ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-						if uiSwitch(c, &m.cfgForm.NewRepoWatch, m.Text("watchActive")).Changed() {
-							m.cfgEditRev++
-						}
-						ui.Spacer(c)
-						if uiButtonSmall(c, "+ "+m.Text("cfgAddRepo"), btnPrimary).Clicked() {
-							rName := strings.TrimSpace(m.cfgForm.NewRepoName)
-							rPath := strings.TrimSpace(m.cfgForm.NewRepoPath)
-							owner, repoPart, ok := strings.Cut(rName, "/")
-							repo := store.RepoConfig{Name: rName, Path: rPath}
-							if m.cfgForm.NewRepoWatch {
-								repo.SetWatchMode(store.RepoWatchInclude)
-							}
-							if ok && owner != "" && repoPart != "" && !strings.Contains(repoPart, "/") && !m.cfgForm.repoNeedsPath(repo) {
-								m.cfgForm.Repos = append(m.cfgForm.Repos, repo)
-								m.cfgForm.NewRepoName = ""
-								m.cfgForm.NewRepoPath = ""
-								m.clearRepoQuery()
-								m.stageConfigEdit()
-							} else {
-								_ = m.record(fmt.Errorf("watched repo requires owner/repo and local path"))
-							}
-						}
-					})
-				})
-			}
 		})
-
 }
 
 func (m *Model) repoWatchScope(c *ui.Context, pal palette, roleLabelMap map[string]string) {
@@ -583,51 +626,70 @@ func (m *Model) repoWatchScope(c *ui.Context, pal palette, roleLabelMap map[stri
 
 			ui.Box(c).FillWidth().Height(1).Background(pal.Border)
 
-			showAdvRules := m.advRepoRulesOpen || len(m.cfgForm.People) > 0 || watchAuthorsCustomized(m.cfgForm.WatchAuthors)
-			ui.Column(c).FillWidth().Gap(4).Children(func() {
-				ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-					ui.Text(c, m.Text("advRulesToggle")).FontSize(12).Bold().TextColor(pal.TextMuted)
-					ui.Spacer(c)
-					av := btnSecondary
-					if showAdvRules {
-						av = btnSecondary
-					}
-					if uiButtonStyled(c, m.Text("customToggle"), av, 9, 3.5, 12.5).Clicked() {
-						m.advRepoRulesOpen = !m.advRepoRulesOpen
-					}
-				})
-				ui.Text(c, m.Text("advRulesHint")).FontSize(12).TextColor(pal.TextMuted).MaxLines(2)
+			showAdvRules := m.advRepoRulesOpen || watchAuthorsCustomized(m.cfgForm.WatchAuthors)
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
+				if uiDisclosure(c, m.Text("advancedToggle"), showAdvRules).Clicked() {
+					m.advRepoRulesOpen = !m.advRepoRulesOpen
+				}
+				ui.Spacer(c)
 			})
 
 			if showAdvRules {
-				ui.Column(c).FillWidth().Gap(10).Children(func() {
-					ui.Column(c).FillWidth().Gap(7).Children(func() {
-						ui.Text(c, m.Text("cfgAuthors")).FontSize(12).Bold().TextColor(pal.TextMuted)
-						ui.Row(c).FillWidth().Wrap().Gap(6).Children(func() {
-							for _, role := range allDisplayRoles(m.cfgForm.WatchAuthors) {
-								role := role
-								lbl := roleLabelMap[role]
-								if lbl == "" {
-									lbl = role
-								}
-								active := hasCSVRole(m.cfgForm.WatchAuthors, role)
-								if uiButtonChoice(c, lbl, active).Clicked() {
-									m.cfgForm.WatchAuthors = toggleCSVRole(m.cfgForm.WatchAuthors, role)
-									m.stageConfigEdit()
-								}
+				ui.Column(c).FillWidth().Gap(7).Children(func() {
+					ui.Text(c, m.Text("cfgAuthors")).FontSize(12).Bold().TextColor(pal.TextMuted)
+					ui.Row(c).FillWidth().Wrap().Gap(6).Children(func() {
+						for _, role := range allDisplayRoles(m.cfgForm.WatchAuthors) {
+							role := role
+							lbl := roleLabelMap[role]
+							if lbl == "" {
+								lbl = role
 							}
-						})
+							active := hasCSVRole(m.cfgForm.WatchAuthors, role)
+							if uiButtonChoice(c, lbl, active).Clicked() {
+								m.cfgForm.WatchAuthors = toggleCSVRole(m.cfgForm.WatchAuthors, role)
+								m.stageConfigEdit()
+							}
+						}
 					})
-					ui.Box(c).FillWidth().Height(1).Background(pal.Border)
-					m.configPeopleSection(c, pal)
 				})
 			}
 		})
 
+	if len(m.cfgForm.People) > 0 {
+		ui.Column(c).
+			FillWidth().
+			Padding(14, 16, 14, 16).
+			Gap(10).
+			Draw(func(p *ui.Painter, r ui.Rect) {
+				drawPanel(p, r, pal.Surface, pal.Border)
+			}).
+			Children(func() {
+				m.configPeopleSection(c, pal)
+			})
+	}
 }
 
 func (m *Model) repositoryList(c *ui.Context, pal palette, rows []repoRow) {
 	empty := len(rows) == 0 && m.repoQuery == ""
+	filteredRows := rows
+	if !empty {
+		filteredRows = filterRepoRows(rows, m.repoQuery)
+	}
+	watchedCount := 0
+	for _, row := range filteredRows {
+		if row.Watched {
+			watchedCount++
+		}
+	}
+	ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+		ui.Text(c, m.Text("cfgReposSec")).FontSize(13.5).Bold().TextColor(pal.Text)
+		ui.Text(c, fmt.Sprintf(m.Text("repoListCount"), len(filteredRows), watchedCount)).FontSize(12).TextColor(pal.TextMuted)
+		ui.Spacer(c)
+		if uiButtonSmall(c, m.Text("manualAddToggle"), btnSecondary).Clicked() {
+			m.manualRepoOpen = !m.manualRepoOpen
+		}
+	})
+	m.addRepository(c, pal)
 	if !empty {
 		before := m.repoQuery
 		m.searchBox(c, &m.repoQuery, "searchRepos")
@@ -636,13 +698,6 @@ func (m *Model) repositoryList(c *ui.Context, pal palette, rows []repoRow) {
 		}
 		rows = filterRepoRows(rows, m.repoQuery)
 	}
-	watchedCount := 0
-	for _, row := range rows {
-		if row.Watched {
-			watchedCount++
-		}
-	}
-	uiSectionHeader(c, m.Text("cfgReposSec"), fmt.Sprintf(m.Text("repoListCount"), len(rows), watchedCount))
 	if empty {
 		m.sidebarEmpty(c, m.Text("emptyRepos"))
 		return
@@ -687,7 +742,16 @@ func (m *Model) repositoryList(c *ui.Context, pal palette, rows []repoRow) {
 						ui.Text(c, row.Name).FontSize(14).Bold().TextColor(pal.Text)
 						ui.Text(c, statusText).FontSize(12).TextColor(pal.TextMuted)
 						if repo != nil && repo.Path != "" {
-							ui.Text(c, repo.Path).FontSize(12).TextColor(pal.TextMuted)
+							pathButton := ui.ButtonBase(c).AlignSelf(ui.Start).Cursor(ui.CursorPointer)
+							pathButton.Children(func() {
+								ui.Text(c, repo.Path).FontSize(12).TextColor(pal.TextDim).MaxLines(1).Ellipsis("...")
+							})
+							if pathButton.Clicked() {
+								if m.editingRepoPaths == nil {
+									m.editingRepoPaths = map[string]bool{}
+								}
+								m.editingRepoPaths[repoKey] = true
+							}
 						}
 					})
 					modeIdx := 0
@@ -698,6 +762,7 @@ func (m *Model) repositoryList(c *ui.Context, pal palette, rows []repoRow) {
 						modeIdx = 2
 					}
 					prevModeIdx := modeIdx
+					ui.Text(c, m.Text("repoWatchMode")).FontSize(12).Bold().TextColor(pal.TextMuted).NoWrap()
 					uiSegmented(c, &modeIdx, []string{
 						m.Text("repoWatchInherit"),
 						m.Text("repoWatchInclude"),
@@ -707,7 +772,7 @@ func (m *Model) repositoryList(c *ui.Context, pal palette, rows []repoRow) {
 						repo = m.ensureRepoConfig(row)
 						m.applyRepoWatchMode(repo, modeIdx)
 					}
-					if row.Index >= 0 && uiButtonSmall(c, m.Text("repoRemoveSettings"), btnDanger).Clicked() {
+					if row.Index >= 0 && uiButtonSmall(c, m.Text("repoRemoveSettings"), btnDanger).Tooltip(m.Text("repoRemoveSettingsHint")).Clicked() {
 						delete(m.editingRepoPaths, repoKey)
 						delete(m.cfgActiveFields, "repo.path."+repoKey)
 						removeIdx = row.Index
@@ -727,6 +792,7 @@ func (m *Model) repositoryList(c *ui.Context, pal palette, rows []repoRow) {
 							m.editingRepoPaths[repoKey] = true
 						}
 					})
+					ui.Text(c, m.Text("cfgRepoPathHint")).FontSize(12).TextColor(pal.TextMuted).MaxLines(3)
 					if m.cfgForm.repoNeedsPath(*repo) {
 						ui.Text(c, m.Text("cfgRepoPathNeeded")).FontSize(12).TextColor(pal.Danger).MaxLines(2)
 					}
@@ -871,19 +937,6 @@ func (m *Model) telemetrySuccessKPI(metrics api.Metrics, freshness panelFreshnes
 		sub += " · " + fmt.Sprintf("%s %d", m.Text("uFailed"), metrics.ErrorJobs)
 	}
 	return val, sub
-}
-
-func (m *Model) doctorRowMeta(dr store.DoctorResult) (proto, checkedAt, errSummary string) {
-	proto = orDefault(dr.Protocol, "--")
-	if dr.CheckedAt.IsZero() {
-		checkedAt = m.Text("ovDoctorNoTime")
-	} else {
-		checkedAt = fmt.Sprintf(m.Text("ovDoctorAt"), dr.CheckedAt.Local().Format("2006-01-02 15:04:05"))
-	}
-	if strings.TrimSpace(dr.Error) != "" {
-		errSummary = firstLine(llm.SanitizeErrorText(dr.Error))
-	}
-	return proto, checkedAt, errSummary
 }
 
 type perfBucket struct {
@@ -1061,97 +1114,6 @@ func doctorProbeFailed(dr store.DoctorResult) bool {
 	return !dr.SystemOK || !dr.ToolsOK || !dr.CacheOK || strings.TrimSpace(dr.Error) != ""
 }
 
-func (m *Model) telemetryDoctorPanel(c *ui.Context, pal palette, metrics api.Metrics) {
-	failed := 0
-	for _, dr := range metrics.Doctor {
-		if doctorProbeFailed(dr) {
-			failed++
-		}
-	}
-	hasErr := failed > 0 || strings.TrimSpace(metrics.DoctorError) != ""
-	summaryColor := pal.Success
-	if hasErr {
-		summaryColor = pal.Danger
-	}
-	summary := fmt.Sprintf(m.Text("ovDoctorCount"), len(metrics.Doctor))
-	if failed > 0 {
-		summary = fmt.Sprintf(m.Text("ovDoctorSummary"), len(metrics.Doctor), failed)
-	}
-
-	ui.Column(c).
-		FillWidth().
-		Padding(14, 18, 14, 18).
-		Gap(10).
-		Draw(func(p *ui.Painter, r ui.Rect) {
-			drawPanel(p, r, pal.Surface, pal.Border)
-		}).
-		Children(func() {
-			if len(metrics.Doctor) == 0 {
-				ui.Text(c, m.Text("ovDoctorHealth")).FontSize(14).Bold().TextColor(pal.Text)
-				if strings.TrimSpace(metrics.DoctorError) != "" {
-					ui.Text(c, firstLine(llm.SanitizeErrorText(metrics.DoctorError))).FontSize(12).Bold().TextColor(pal.Danger)
-				} else {
-					ui.Text(c, m.Text("ovNoDoctor")).FontSize(13).Bold().TextColor(pal.TextDim)
-				}
-				return
-			}
-
-			cp := ui.CollapsibleBase(c, &m.doctorOpen)
-			cp.Trigger.
-				FillWidth().
-				AlignItems(ui.Center).
-				Gap(8).
-				PaddingX(8).
-				PaddingY(4).
-				Background(pal.SurfaceMuted).
-				Border(1, pal.Border).
-				Cursor(ui.CursorPointer).
-				Children(func() {
-					uiChevron(c, 90*cp.Progress())
-					ui.Text(c, m.Text("ovDoctorHealth")).FontSize(14).Bold().TextColor(pal.Text)
-					ui.Spacer(c)
-					ui.Text(c, summary).FontSize(12).Bold().TextColor(summaryColor)
-				})
-
-			if strings.TrimSpace(metrics.DoctorError) != "" {
-				ui.Text(c, firstLine(llm.SanitizeErrorText(metrics.DoctorError))).FontSize(12).Bold().TextColor(pal.Danger)
-			}
-
-			cp.Panel(func() {
-				ui.Row(c).FillWidth().Wrap().Gap(8).Padding(8, 0, 0, 0).Children(func() {
-					for _, dr := range metrics.Doctor {
-						proto, checkedAt, errSummary := m.doctorRowMeta(dr)
-						card := ui.Column(c).
-							Grow(1).
-							MinWidth(260).
-							Padding(10).
-							Background(pal.SurfaceMuted).
-							Border(1, pal.Border).
-							Gap(6)
-						if !dr.CheckedAt.IsZero() {
-							card.Tooltip(checkedAt)
-						}
-						card.Children(func() {
-							ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-								ui.Text(c, dr.Model).FontSize(13).Bold().TextColor(pal.Text).Grow(1).MinWidth(0).MaxLines(1).Ellipsis("...")
-								ui.Text(c, dr.Provider).FontSize(12).Bold().TextColor(pal.TextMuted)
-							})
-							ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
-								uiCodeChip(c, proto)
-								doctorPill(c, m.Text("probeSystem"), dr.SystemOK)
-								doctorPill(c, m.Text("probeTools"), dr.ToolsOK)
-								doctorPill(c, m.Text("probeCache"), dr.CacheOK)
-							})
-							if errSummary != "" {
-								ui.Text(c, errSummary).FontSize(12).TextColor(pal.Danger).MaxLines(2).Ellipsis("...")
-							}
-						})
-					}
-				})
-			})
-		})
-}
-
 func (m *Model) telemetryPage(c *ui.Context) {
 	pal := pal(c)
 	metrics, freshness := m.metricsSnapshot()
@@ -1191,12 +1153,6 @@ func (m *Model) telemetryPage(c *ui.Context) {
 			switch m.telemetryTab {
 			case telemetryResources:
 				m.telemetryLocalResources(c, pal)
-				return
-			case telemetryProbes:
-				m.telemetryDoctorPanel(c, pal, metrics)
-				if uiButtonSmall(c, m.Text("subModel"), btnSecondary).AlignSelf(ui.Start).Clicked() {
-					m.JumpToModelSettings()
-				}
 				return
 			}
 
@@ -1695,9 +1651,8 @@ func (m *Model) configModelAddForm(c *ui.Context, pal palette) {
 			m.resetProviderAddError()
 		}
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-			ui.Text(c, m.Text("advancedToggle")).FontSize(12).Bold().TextColor(pal.TextMuted)
 			ui.Spacer(c)
-			if uiButtonStyled(c, m.Text("customToggle"), btnSecondary, 9, 3.5, 12.5).Clicked() {
+			if uiDisclosure(c, m.Text("advancedToggle"), m.providerAddAdvanced).Clicked() {
 				m.providerAddAdvanced = !m.providerAddAdvanced
 			}
 		})
@@ -1809,7 +1764,6 @@ func (m *Model) configModelProviderDetail(c *ui.Context, pal palette, selectedNa
 			}
 
 			if status.KeySource != "magpie" {
-				ui.Text(c, m.Text("cfgKeyAppliesImmediately")).FontSize(12).TextColor(pal.TextMuted)
 				if status.KeySource == "keyring" && !m.providerKeyEditing[selectedName] {
 					ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
 						ui.Text(c, m.Text("providerAPIKey")).FontSize(12).Bold().TextColor(pal.TextMuted)
@@ -1838,6 +1792,7 @@ func (m *Model) configModelProviderDetail(c *ui.Context, pal palette, selectedNa
 						}
 					})
 				}
+				ui.Text(c, m.Text("cfgKeyAppliesImmediately")).FontSize(12).TextColor(pal.TextMuted)
 				if failure := m.providerKeyFailure(selectedName); failure != "" {
 					ui.Text(c, m.Text(failure)).FontSize(12).TextColor(pal.Danger).MaxLines(2)
 				}
@@ -1929,13 +1884,23 @@ func (m *Model) configModelProviderDetail(c *ui.Context, pal palette, selectedNa
 				ui.Text(c, info).FontSize(12).Bold().TextColor(pal.Success)
 			}
 
-			// Protocol selection right alongside model selection
+		})
+
+		// Step 3: Protocol Overrides
+		activeModelForOverride := currentForProvider
+		if activeModelForOverride == "" {
+			activeModelForOverride = strings.TrimSpace(choice)
+		}
+		if activeModelForOverride == "" {
+			activeModelForOverride = strings.TrimSpace(m.modelPickerText[target+":manual"])
+		}
+		ui.Column(c).FillWidth().Padding(10, 12, 10, 12).Gap(8).Background(pal.SurfaceMuted).Radius(6).Children(func() {
+			ui.Text(c, m.Text("providerStepProtocol")).FontSize(12).Bold().TextColor(pal.TextMuted)
 			if provIdx >= 0 && status.KeySource != "magpie" {
 				protocols := []string{"", llm.ProtocolOpenAIResponses, llm.ProtocolOpenAIChat, llm.ProtocolAnthropic}
 				protoIdx := indexOfStr(protocols, m.cfgForm.Providers[provIdx].Protocol)
 				prevProto := protoIdx
 				ui.Column(c).FillWidth().Gap(4).Children(func() {
-					ui.Text(c, m.Text("providerProtocol")).FontSize(12).Bold().TextColor(pal.TextMuted)
 					uiSegmented(c, &protoIdx, []string{m.Text("protocolAuto"), "openai-responses", "openai-chat", "anthropic"}, "provider-protocol-edit-"+selectedName)
 				})
 				if protoIdx != prevProto {
@@ -1945,19 +1910,12 @@ func (m *Model) configModelProviderDetail(c *ui.Context, pal palette, selectedNa
 			} else {
 				ui.Text(c, m.Text("providerMagpieAutoProto")).FontSize(12).TextColor(pal.TextMuted)
 			}
-			activeModelForOverride := currentForProvider
-			if activeModelForOverride == "" {
-				activeModelForOverride = strings.TrimSpace(choice)
-			}
-			if activeModelForOverride == "" {
-				activeModelForOverride = strings.TrimSpace(m.modelPickerText[target+":manual"])
-			}
 			if activeModelForOverride != "" && status.KeySource != "magpie" {
 				m.configPerModelProtocolSection(c, pal, selectedName, activeModelForOverride)
 			}
 		})
 
-		// Step 3: Compact Connectivity Probe
+		// Step 4: Compact Connectivity Probe
 		probeModelID := currentForProvider
 		if probeModelID == "" {
 			probeModelID = strings.TrimSpace(choice)
@@ -2134,10 +2092,10 @@ func (m *Model) configSubReview(c *ui.Context) {
 		})
 	})
 	ui.Row(c).FillWidth().Gap(14).Wrap().Children(func() {
-		if uiChoiceTile(c, m.Text("cfgConcurrency"), &m.cfgForm.Concurrency, "2", m.Text("cfgConcurrencyDesc"), [][2]string{{"1", "1x"}, {"2", "2x"}, {"3", "3x"}, {"5", "5x"}, {"8", "8x"}}, func() { m.configFieldError(c, "concurrency") }) {
+		if uiChoiceTileDesc(c, m.Text("cfgConcurrency"), &m.cfgForm.Concurrency, "2", m.Text("cfgConcurrencyDesc"), [][2]string{{"1", "1x"}, {"2", "2x"}, {"3", "3x"}, {"5", "5x"}, {"8", "8x"}}, func() { m.configFieldError(c, "concurrency") }) {
 			m.stageConfigEdit()
 		}
-		if uiChoiceTile(c, m.Text("cfgTimeout"), &m.cfgForm.Timeout, "", "", [][2]string{{"", m.Text("cfgTimeoutNone")}, {"10m", "10m"}, {"20m", "20m"}, {"45m", "45m"}}, func() { m.configFieldError(c, "timeout") }) {
+		if uiChoiceTileDesc(c, m.Text("cfgTimeout"), &m.cfgForm.Timeout, "", m.Text("cfgTimeoutDesc"), [][2]string{{"", m.Text("cfgTimeoutNone")}, {"10m", "10m"}, {"20m", "20m"}, {"45m", "45m"}}, func() { m.configFieldError(c, "timeout") }) {
 			m.stageConfigEdit()
 		}
 	})
@@ -2145,13 +2103,12 @@ func (m *Model) configSubReview(c *ui.Context) {
 		drawPanel(p, r, pal.Surface, pal.Border)
 	}).Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-			ui.Text(c, m.Text("advancedToggle")).FontSize(12).Bold().TextColor(pal.TextMuted)
-			ui.Spacer(c)
-			if uiButtonStyled(c, m.Text("customToggle"), btnSecondary, 9, 3.5, 12.5).Clicked() {
-				m.advTimeoutsOpen = !m.advTimeoutsOpen
+			if uiDisclosure(c, m.Text("advancedToggle"), m.advReviewOpen).Clicked() {
+				m.advReviewOpen = !m.advReviewOpen
 			}
+			ui.Spacer(c)
 		})
-		if (m.advTimeoutsOpen || m.hasConfigFieldError("idle_timeout")) && uiChoiceTile(c, m.Text("qIdleTimeout"), &m.cfgForm.IdleTimeout, "2m", "", [][2]string{{"1m", "1m"}, {"2m", "2m"}, {"5m", "5m"}}, func() { m.configFieldError(c, "idle_timeout") }) {
+		if (m.advReviewOpen || m.hasConfigFieldError("idle_timeout")) && uiChoiceTile(c, m.Text("qIdleTimeout"), &m.cfgForm.IdleTimeout, "2m", "", [][2]string{{"1m", "1m"}, {"2m", "2m"}, {"5m", "5m"}}, func() { m.configFieldError(c, "idle_timeout") }) {
 			m.stageConfigEdit()
 		}
 	})
@@ -2170,8 +2127,8 @@ func (m *Model) choiceSourceLabel(source string) string {
 
 func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay, effDayLimit int) {
 	pal := pal(c)
-	intervalFallback, intervalSource := m.EffectiveFallback("watch.interval", "2m")
-	debounceFallback, debounceSource := m.EffectiveFallback("watch.debounce", "5m")
+	intervalFallback, _ := m.EffectiveFallback("watch.interval", "2m")
+	debounceFallback, _ := m.EffectiveFallback("watch.debounce", "5m")
 	jobTimeoutFallback, jobTimeoutSource := m.EffectiveFallback("watch.job_timeout", "45m")
 	hourFallback, _ := m.EffectiveFallback("watch.limits.per_hour", "3")
 	dayFallback, _ := m.EffectiveFallback("watch.limits.per_day", "20")
@@ -2195,7 +2152,7 @@ func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay,
 		})
 
 	ui.Row(c).FillWidth().Gap(14).Wrap().Children(func() {
-		if uiChoiceTile(c, m.Text("qInterval"), &m.cfgForm.WatchInterval, intervalFallback, m.choiceSourceLabel(intervalSource), [][2]string{
+		if uiChoiceTileDesc(c, m.Text("qInterval"), &m.cfgForm.WatchInterval, intervalFallback, m.Text("qIntervalDesc"), [][2]string{
 			{"1m", "1m"},
 			{"2m", "2m"},
 			{"5m", "5m"},
@@ -2203,7 +2160,7 @@ func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay,
 		}, func() { m.configFieldError(c, "watch.interval") }) {
 			m.stageConfigEdit()
 		}
-		if uiChoiceTile(c, m.Text("qDebounce"), &m.cfgForm.WatchDebounce, debounceFallback, m.choiceSourceLabel(debounceSource), [][2]string{
+		if uiChoiceTileDesc(c, m.Text("qDebounce"), &m.cfgForm.WatchDebounce, debounceFallback, m.Text("qDebounceDesc"), [][2]string{
 			{"0s", "0s"},
 			{"1m", "1m"},
 			{"3m", "3m"},
@@ -2222,17 +2179,12 @@ func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay,
 		}).
 		Children(func() {
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-				ui.Text(c, m.Text("advancedToggle")).FontSize(12).Bold().TextColor(pal.TextMuted)
+				if uiDisclosure(c, m.Text("advancedToggle"), m.advPollingOpen).Clicked() {
+					m.advPollingOpen = !m.advPollingOpen
+				}
 				ui.Spacer(c)
-				av := btnSecondary
-				if m.advTimeoutsOpen {
-					av = btnSecondary
-				}
-				if uiButtonStyled(c, m.Text("customToggle"), av, 9, 3.5, 12.5).Clicked() {
-					m.advTimeoutsOpen = !m.advTimeoutsOpen
-				}
 			})
-			if m.advTimeoutsOpen || m.hasConfigFieldError("watch.job_timeout") {
+			if m.advPollingOpen || m.hasConfigFieldError("watch.job_timeout") {
 				ui.Row(c).FillWidth().Gap(14).Wrap().Children(func() {
 					if uiChoiceTile(c, m.Text("qJobTimeout"), &m.cfgForm.WatchTimeout, jobTimeoutFallback, m.choiceSourceLabel(jobTimeoutSource), [][2]string{
 						{"30m", "30m"},
@@ -2316,21 +2268,17 @@ func (m *Model) configSubPublish(c *ui.Context, cfgSnap api.ConfigSnapshot) {
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
 				ui.Text(c, m.Text("cfgLabelsSec")).FontSize(12).Bold().TextColor(pal.TextMuted)
 				ui.Spacer(c)
-				lv := btnSecondary
-				if m.customLabelOpen {
-					lv = btnSecondary
-				}
-				if uiButtonStyled(c, m.Text("customToggle"), lv, 9, 3.5, 12.5).Clicked() {
+				if uiDisclosure(c, m.Text("advancedToggle"), m.customLabelOpen).Clicked() {
 					m.customLabelOpen = !m.customLabelOpen
 				}
 			})
 			if m.customLabelOpen {
 				ui.Row(c).FillWidth().Gap(10).Wrap().Children(func() {
-					m.cfgField(c, "label.approved", "Approved", &m.cfgForm.LabelApproved, "margo:approved", nil)
-					m.cfgField(c, "label.changes", "Changes", &m.cfgForm.LabelChanges, "margo:changes-requested", nil)
-					m.cfgField(c, "label.decision", "Decision", &m.cfgForm.LabelDecision, "margo:needs-decision", nil)
-					m.cfgField(c, "label.rereview", "Re-Review", &m.cfgForm.LabelReReview, "margo:re-review", nil)
-					m.cfgField(c, "label.reviewer", "Reviewer", &m.cfgForm.LabelReviewer, "margo", nil)
+					m.cfgField(c, "label.approved", m.Text("publishLabelApproved"), &m.cfgForm.LabelApproved, "margo:approved", nil)
+					m.cfgField(c, "label.changes", m.Text("publishLabelChanges"), &m.cfgForm.LabelChanges, "margo:changes-requested", nil)
+					m.cfgField(c, "label.decision", m.Text("publishLabelDecision"), &m.cfgForm.LabelDecision, "margo:needs-decision", nil)
+					m.cfgField(c, "label.rereview", m.Text("publishLabelReReview"), &m.cfgForm.LabelReReview, "margo:re-review", nil)
+					m.cfgField(c, "label.reviewer", m.Text("publishLabelReviewer"), &m.cfgForm.LabelReviewer, "margo", nil)
 				})
 			}
 		})
@@ -2401,7 +2349,7 @@ func (m *Model) quotaPillCard(c *ui.Context, label string, value *string, defaul
 					}
 				}
 				if !matched && activeVal != "" {
-					uiBadge(c, activeVal, toneAccent)
+					uiChoiceCurrentSegment(c, activeVal)
 				}
 			})
 			uiMeter(c, ratio, 180, 4).FillWidth()
@@ -2424,11 +2372,16 @@ func (m *Model) configSubUI(c *ui.Context, cfgPath string, status api.Status, on
 			}).
 			Children(func() {
 				ui.Text(c, m.Text("cfgThemeMode")).FontSize(12).Bold().TextColor(pal.TextMuted)
-				uiSegmented(c, &m.themeMode, []string{
+				themeMode := m.themeMode
+				uiSegmented(c, &themeMode, []string{
 					m.Text("themeSystem"),
 					m.Text("themeLight"),
 					m.Text("themeDark"),
 				}, "cfg-theme")
+				if themeMode != m.themeMode {
+					m.SetThemeMode(themeMode)
+				}
+				ui.Text(c, m.Text("cfgThemeHint")).FontSize(12).TextColor(pal.TextDim).MaxLines(2)
 			})
 
 		ui.Column(c).

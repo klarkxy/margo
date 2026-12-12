@@ -53,54 +53,80 @@ func (m *Model) returnToList() {
 	m.mu.Unlock()
 }
 
-func (m *Model) workbenchTabs(c *ui.Context, count int) {
+func activeRunCount(attempts []engine.AttemptView, prs []engine.PRView) int {
+	count := 0
+	for _, attempt := range attempts {
+		if attemptRunning(attempt) {
+			count++
+		}
+	}
+	for _, view := range prs {
+		if prQueuedOrRetrying(view) {
+			count++
+		}
+	}
+	return count
+}
+
+func (m *Model) workbenchTabs(c *ui.Context, count, activeCount int) {
 	mode := m.WBMode()
 	next := mode
+	runsLabel := m.Text("wbModeJobs")
+	if activeCount > 0 {
+		runsLabel = fmt.Sprintf("%s %d", runsLabel, activeCount)
+	}
 	ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
 		uiSegmented(c, &next, []string{
 			fmt.Sprintf(m.Text("wbModeInbox"), count),
 			m.Text("wbModePRs"),
+			runsLabel,
 		}, "inbox-sections")
 		ui.Spacer(c)
-		if uiButtonSmall(c, m.Text("customLinkToggle"), btnSecondary).Clicked() {
+		if uiButtonSmall(c, m.Text("customLinkToggle"), btnSecondary).Shrink(0).Clicked() {
 			m.setManualReviewOpen(true)
 		}
 	})
 	if next != mode {
-		m.returnToList()
+		m.compactDetail = false
+		m.setManualReviewOpen(false)
 		m.SetWBMode(next)
+	}
+}
+
+func (m *Model) detailGroupsForMode(mode int, groups, filtered []RepoGroup, attention []Attention) []RepoGroup {
+	switch mode {
+	case wbModeInbox:
+		return inboxGroups(attention)
+	case wbModeJobs:
+		return groups
+	default:
+		return filtered
 	}
 }
 
 func (m *Model) workbench(c *ui.Context, attempts []engine.AttemptView, prs []engine.PRView, groups []RepoGroup, drafts []store.DraftSummary, access []gh.RepoAccess) {
 	width, _ := c.Size()
-	if m.notificationView() != nil || m.WBMode() == wbModeJobs {
+	if m.notificationView() != nil {
 		m.setManualReviewOpen(false)
 	}
-	if m.enqueueAdvOpen {
-		m.manualReview(c)
-		return
-	}
 	attention := attentionItems(groups, access)
-	if m.WBMode() == wbModeJobs {
-		ui.Column(c).Grow(1).MinHeight(0).Padding(20, 24).Gap(14).Children(func() {
-			m.jobsQueue(c, attempts, prs, groups, resolvedDrafts(drafts))
-		})
-		return
-	}
 	if width < compactWidth {
 		ui.Column(c).Grow(1).MinHeight(0).Children(func() {
+			if m.enqueueAdvOpen {
+				if uiButtonSmall(c, m.Text("backToList"), btnSecondary).AlignSelf(ui.Start).Margin(8, 12, 0, 12).Clicked() {
+					m.returnToList()
+				}
+				m.manualReview(c)
+				return
+			}
 			if !m.compactDetail && m.notificationView() == nil {
-				m.sidebar(c, attempts, prs, groups, attention)
+				m.sidebar(c, attempts, prs, groups, attention, drafts)
 				return
 			}
 			if uiButtonSmall(c, m.Text("backToList"), btnSecondary).AlignSelf(ui.Start).Margin(8, 12, 0, 12).Clicked() {
 				m.returnToList()
 			}
-			filtered := m.filteredGroups(groups)
-			if m.WBMode() == wbModeInbox {
-				filtered = inboxGroups(attention)
-			}
+			filtered := m.detailGroupsForMode(m.WBMode(), groups, m.filteredGroups(groups), attention)
 			m.detail(c, groups, filtered)
 		})
 		return
@@ -111,8 +137,12 @@ func (m *Model) workbench(c *ui.Context, attempts []engine.AttemptView, prs []en
 	splitWidth := shownWidth
 	var filtered []RepoGroup
 	split := ui.Split(c, &splitWidth, func() {
-		filtered = m.sidebar(c, attempts, prs, groups, attention)
+		filtered = m.sidebar(c, attempts, prs, groups, attention, drafts)
 	}, func() {
+		if m.enqueueAdvOpen {
+			m.manualReview(c)
+			return
+		}
 		m.detail(c, groups, filtered)
 	}).Grow(1)
 	if split.Changed() {
@@ -232,18 +262,20 @@ func (m *Model) manualReview(c *ui.Context) {
 					})
 				}
 				ui.Box(c).FillWidth().Height(1).Background(pal.Border)
-				ui.Text(c, m.Text("reviewMode")).FontSize(12).Bold().TextColor(pal.TextMuted)
-				uiSegmented(c, &m.enqueueModeIdx, []string{m.Text("modeSmart"), m.Text("modeDeep"), m.Text("modeFast")}, "wb-enq-mode")
+				ui.Text(c, m.Text("cfgEffort")).FontSize(12).Bold().TextColor(pal.TextMuted)
+				uiSegmented(c, &m.enqueueEffortIdx, m.effortChoiceLabels(), "wb-enq-effort")
+				ui.Checkbox(c, &m.enqueueFull, m.Text("fullReviewCheckbox"))
 				ui.Text(c, m.Text("cfgIntensity")).FontSize(12).Bold().TextColor(pal.TextMuted)
 				uiSegmented(c, &m.enqueueIntensityIdx, m.intensityChoiceLabels(), "wb-enq-intensity")
 				if m.manualEnqueueForm() != before {
 					m.manualEnqueueEdited()
 				}
-				// The reply and Cancel can arrive in one frame. Let the close
-				// event end the session before settling the waiting result.
+				// The reply and Cancel can arrive in one frame. Close on press:
+				// applying the receipt can rebuild this pane before the release is read,
+				// and closing still ends the session before settling the waiting result.
 				feedback := ui.Column(c).FillWidth()
 				ui.Row(c).FillWidth().Wrap().Gap(12).AlignItems(ui.Center).Children(func() {
-					if uiButton(c, m.Text("cancel"), btnSecondary).Clicked() || c.Shortcut(0, ui.KeyEscape) {
+					if uiButton(c, m.Text("cancel"), btnSecondary).Pressed() || c.Shortcut(0, ui.KeyEscape) {
 						m.setManualReviewOpen(false)
 					}
 					busy, enqueueErr := m.applyManualEnqueueResult()
@@ -302,7 +334,6 @@ func (m *Model) manualReview(c *ui.Context) {
 					}
 				})
 			})
-			m.setupLinks(c)
 		})
 	})
 }

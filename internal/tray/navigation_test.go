@@ -31,12 +31,12 @@ func TestSectionNavigationRestoresTabsAndHonorsShortcuts(t *testing.T) {
 	click("navWorkbench")
 	click("wbModePRs")
 	click("wbModeJobs")
-	if m.destination() != navRuns || v.HasText(m.Text("wbModePRs")) {
-		t.Fatal("runs should own the full workspace")
+	if m.destination() != navReviews || m.WBMode() != wbModeJobs || !v.HasText(m.Text("wbModePRs")) {
+		t.Fatal("runs should stay inside the review workspace")
 	}
 	click("navWorkbench")
-	if m.destination() != navReviews || m.WBMode() != wbModePRs {
-		t.Fatal("lost review list")
+	if m.destination() != navReviews || m.WBMode() != wbModeJobs {
+		t.Fatal("review navigation lost the runs mode")
 	}
 	click("navTelemetry")
 	if m.telemetryTab != telemetryResources {
@@ -84,12 +84,12 @@ func TestReviewHistoryKeepsSelectionAndHidesDraftActions(t *testing.T) {
 		}
 		v.Frame()
 	}
-	click(m.Text("keepBtn"))
-	click(fmt.Sprintf("%s · 1", m.Text("historyTab")))
-	if m.historyDraft != d.ID || v.HasText(m.Text("discardDraft")) || v.HasText(m.Text("draftPreviewPublish")+" ->") {
+	click(m.Text("publish"))
+	click(fmt.Sprintf("%s 1", m.Text("historyTab")))
+	if m.historyDraft != d.ID || v.HasText(m.Text("discardDraft")) || v.HasText(m.Text("draftPreviewPublish")) {
 		t.Fatal("history exposed draft actions")
 	}
-	click(m.Text("resultsTab"))
+	click(fmt.Sprintf("%s 3", m.Text("resultsTab")))
 	if !v.HasText(fmt.Sprintf(m.Text("draftWillPublish"), 1, 2)) || !v.HasText(m.Text("discardDraft")) {
 		t.Fatal("selection or actions lost on return")
 	}

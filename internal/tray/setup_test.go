@@ -184,7 +184,7 @@ func TestSetupChecklistHiddenWhenAllDone(t *testing.T) {
 	m.configSnap.ActiveGitHubUser = "octocat"
 	m.metrics = api.Metrics{Doctor: passingDoctorResults()}
 
-	tester := ui.NewTester(func(c *ui.Context) { m.sidebarInbox(c, nil, nil, nil) }, 420, 360)
+	tester := ui.NewTester(func(c *ui.Context) { m.sidebarInbox(c, nil, nil) }, 420, 360)
 	if tester.HasText("初始配置") {
 		t.Fatal("setup checklist visible when every step is done")
 	}
@@ -200,7 +200,7 @@ func TestSetupChecklistRendersAndNavigates(t *testing.T) {
 	if _, err := m.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	tester := ui.NewTester(func(c *ui.Context) { m.sidebarInbox(c, nil, nil, nil) }, 420, 520)
+	tester := ui.NewTester(func(c *ui.Context) { m.sidebarInbox(c, nil, nil) }, 420, 520)
 	for _, text := range []string{"初始配置", "连接服务", "配置默认模型", "模型探测通过", "GitHub 账号可用", "至少监控一个仓库", "待确认", "未完成"} {
 		if !tester.HasText(text) {
 			t.Fatalf("setup checklist missing %q", text)

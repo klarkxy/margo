@@ -364,6 +364,17 @@ func (m *Model) SetConfigSubPage(sub int) {
 	m.mu.Unlock()
 }
 
+func (m *Model) SetThemeMode(mode int) {
+	mode = max(0, min(2, mode))
+	if m.themeMode == mode {
+		return
+	}
+	m.themeMode = mode
+	if m.OnThemeChange != nil {
+		m.OnThemeChange(mode)
+	}
+}
+
 func (m *Model) WBMode() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -372,9 +383,6 @@ func (m *Model) WBMode() int {
 
 func (m *Model) SetWBMode(mode int) {
 	m.mu.Lock()
-	if mode >= wbModeJobs && m.wbMode != wbModeJobs {
-		m.lastReviewMode = m.wbMode
-	}
 	m.wbMode = max(0, min(wbModeJobs, mode))
 	if m.wbMode == wbModeJobs {
 		m.notification = m.notification.prOnly()
@@ -865,13 +873,18 @@ func (f configForm) repoNeedsPath(repo store.RepoConfig) bool {
 	return repo.EffectiveWatchMode() == store.RepoWatchInclude && strings.TrimSpace(repo.Path) == "" && !watch.HasOwner(owner)
 }
 
-func (m *Model) hasMissingWatchedRepoPath() bool {
+func (m *Model) missingWatchedRepoPath() (store.RepoConfig, bool) {
 	for _, r := range m.cfgForm.Repos {
 		if m.cfgForm.repoNeedsPath(r) {
-			return true
+			return r, true
 		}
 	}
-	return false
+	return store.RepoConfig{}, false
+}
+
+func (m *Model) hasMissingWatchedRepoPath() bool {
+	_, missing := m.missingWatchedRepoPath()
+	return missing
 }
 
 func (m *Model) hasIncompleteWatchedRepo() bool {
