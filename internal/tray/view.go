@@ -177,6 +177,7 @@ func (m *Model) View(c *ui.Context) {
 			}
 			m.flushUnmountedCfgFields()
 			m.publishDialog(c)
+			m.discardDialog(c)
 			m.configConfirmDialog(c)
 		})
 	})
