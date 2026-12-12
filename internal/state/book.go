@@ -972,12 +972,29 @@ func (b *Book) SetPRFindingStatus(repo string, number int, findingID, status, he
 }
 
 func (b *Book) ListDraftSummaries(limit int, beforeCreatedAt int64, beforeID string) ([]store.DraftSummary, error) {
-	rows := b.draftHistoryPage(limit, beforeCreatedAt, beforeID)
-	if len(rows) == 0 {
-		return nil, nil
+	rows, _, _ := b.draftPage(limit, beforeCreatedAt, beforeID, false)
+	return summarizeDraftPage(rows), nil
+}
+
+// ListPendingDraftSummaries counts matching items before the cursor and page
+// limit are applied. The total is a point-in-time count of all pending drafts.
+func (b *Book) ListPendingDraftSummaries(limit int, beforeCreatedAt int64, beforeID string) ([]store.DraftSummary, int, string) {
+	rows, total, more := b.draftPage(limit, beforeCreatedAt, beforeID, true)
+	out := summarizeDraftPage(rows)
+	var next string
+	if more {
+		last := out[len(out)-1]
+		next = fmt.Sprintf("%d:%s", last.CreatedAt.UnixMilli(), last.ID)
 	}
-	// The saved documents are immutable, so only the page selection and the
-	// sampling of transient posting claims need the Book mutex.
+	return out, total, next
+}
+
+func summarizeDraftPage(rows []draftPageRow) []store.DraftSummary {
+	if len(rows) == 0 {
+		return nil
+	}
+	// The saved documents are immutable, so summaries can be built without
+	// holding the Book mutex after the page and transient claims are selected.
 	out := make([]store.DraftSummary, 0, len(rows))
 	for _, row := range rows {
 		sum := store.SummarizeDraft(*row.draft, row.posting)
@@ -988,67 +1005,7 @@ func (b *Book) ListDraftSummaries(limit int, beforeCreatedAt int64, beforeID str
 		}
 		out = append(out, sum)
 	}
-	return out, nil
-}
-
-// ListPendingDraftSummaries counts matching items before the cursor and page
-// limit are applied. The total is a point-in-time count of all pending drafts.
-func (b *Book) ListPendingDraftSummaries(limit int, beforeCreatedAt int64, beforeID string) ([]store.DraftSummary, int, string) {
-	return b.listDraftSummaries(limit, beforeCreatedAt, beforeID, true)
-}
-
-func (b *Book) listDraftSummaries(limit int, beforeCreatedAt int64, beforeID string, pendingOnly bool) ([]store.DraftSummary, int, string) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	type item struct {
-		draft   store.Draft
-		posting bool
-	}
-	var items []item
-	totalPending := 0
-	nowMs := b.now().UnixMilli()
-	for _, doc := range b.docs {
-		for _, d := range doc.Drafts {
-			if pendingOnly {
-				if !store.NeedsDraftAttention(d.Status, d.PublishIntent != nil) {
-					continue
-				}
-				totalPending++
-			}
-			ms := d.CreatedAt.UnixMilli()
-			if (beforeCreatedAt > 0 || pendingOnly && beforeID != "") &&
-				!(ms < beforeCreatedAt || (ms == beforeCreatedAt && d.ID > beforeID)) {
-				continue
-			}
-			items = append(items, item{draft: d, posting: b.claimActive(d.ID, nowMs)})
-		}
-	}
-	sort.Slice(items, func(i, j int) bool {
-		a, c := items[i].draft.CreatedAt.UnixMilli(), items[j].draft.CreatedAt.UnixMilli()
-		if a != c {
-			return a > c
-		}
-		return items[i].draft.ID < items[j].draft.ID
-	})
-	var out []store.DraftSummary
-	for _, it := range items {
-		if limit > 0 && len(out) >= limit {
-			break
-		}
-		sum := store.SummarizeDraft(it.draft, it.posting)
-		if sum.RetryDrops != nil {
-			drops := make([]string, len(sum.RetryDrops))
-			copy(drops, sum.RetryDrops)
-			sum.RetryDrops = drops
-		}
-		out = append(out, sum)
-	}
-	var next string
-	if pendingOnly && limit > 0 && len(items) > limit {
-		last := out[len(out)-1]
-		next = fmt.Sprintf("%d:%s", last.CreatedAt.UnixMilli(), last.ID)
-	}
-	return out, totalPending, next
+	return out
 }
 
 func (b *Book) DraftsVersion() string {

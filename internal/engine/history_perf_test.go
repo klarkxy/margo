@@ -44,6 +44,8 @@ func TestAttemptHistoryIndexPreservesStartOrder(t *testing.T) {
 	e := &Engine{attempts: map[string]*AttemptView{}, prs: map[state.PRKey]*prState{}}
 	key := state.NewPRKey("owner", "repo", 1)
 	other := state.NewPRKey("owner", "repo", 2)
+	pr := e.pr(key)
+	e.pr(other)
 	first := &AttemptView{ID: "first", PR: key.String()}
 	second := &AttemptView{ID: "second", PR: key.String()}
 	third := &AttemptView{ID: "third", PR: other.String()}
@@ -56,7 +58,7 @@ func TestAttemptHistoryIndexPreservesStartOrder(t *testing.T) {
 	for _, a := range []*AttemptView{second, first} {
 		a.Outcome = state.OutcomeSucceeded
 		a.DraftID = "shared-draft"
-		e.indexFinishedAttempt(e.pr(key), a)
+		e.indexFinishedAttempt(pr, a)
 	}
 	if got := e.lastFinished(key); got == nil || got.ID != "second" {
 		t.Fatalf("latest follows completion rather than start order: %+v", got)
