@@ -29,6 +29,8 @@ var stringTable = map[string]map[string]string{
 		"reviewMode":             "审查模式",
 		"reviewRequested":        "已提交审查请求 · %s",
 		"reviewAlreadyRequested": "先前的审查请求已受理 · %s",
+		"reviewAgain":            "准备再次审查",
+		"reviewAgainReady":       "提交后将替换该 PR 正在运行的审查 · %s",
 
 		"serviceOffline":     "服务不可达",
 		"serviceNotReady":    "服务尚未就绪",
@@ -516,6 +518,8 @@ var stringTable = map[string]map[string]string{
 		"reviewMode":             "レビューモード",
 		"reviewRequested":        "レビューをリクエストしました · %s",
 		"reviewAlreadyRequested": "前回のレビューリクエストは受け付け済み · %s",
+		"reviewAgain":            "次のレビューを準備",
+		"reviewAgainReady":       "送信すると、この PR の実行中のレビューを置き換えます · %s",
 
 		"serviceOffline":     "サービスに接続できません",
 		"serviceNotReady":    "サービスの準備ができていません",
@@ -1003,6 +1007,8 @@ var stringTable = map[string]map[string]string{
 		"reviewMode":             "Review mode",
 		"reviewRequested":        "Review requested · %s",
 		"reviewAlreadyRequested": "Earlier review request accepted · %s",
+		"reviewAgain":            "Start another review",
+		"reviewAgainReady":       "Submitting again replaces any running review · %s",
 
 		"serviceOffline":     "Service unreachable",
 		"serviceNotReady":    "Service not ready",

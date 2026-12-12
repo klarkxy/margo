@@ -15,7 +15,6 @@ type manualEnqueueForm struct {
 
 type manualEnqueueResult struct {
 	form     manualEnqueueForm
-	ref      string
 	key      state.PRKey
 	revision uint64
 	session  uint64
@@ -39,6 +38,7 @@ func (m *Model) setManualReviewOpen(open bool) {
 		m.enqueueFormSession++
 		m.enqueueFormError = nil
 		m.enqueueSuccess = ""
+		m.enqueueRepeatAllowed = false
 	}
 }
 
@@ -46,6 +46,7 @@ func (m *Model) manualEnqueueEdited() {
 	m.enqueueFormRevision++
 	m.enqueueFormError = nil
 	m.enqueueSuccess = ""
+	m.enqueueRepeatAllowed = false
 }
 
 func (m *Model) manualEnqueueBusy() bool {
@@ -74,7 +75,7 @@ func (m *Model) applyManualEnqueueResult() (inFlight bool, err error) {
 	m.enqueueFormError = result.err
 	if result.err == nil {
 		m.enqueuePR = ""
-		m.enqueueSuccess = result.ref
+		m.enqueueSuccess = result.key.String()
 		m.enqueueEarlierAccepted = state.PRKey{}
 	}
 	return inFlight, m.enqueueFormError
@@ -93,14 +94,14 @@ func (m *Model) prepareManualEnqueue() func(context.Context) error {
 		return nil
 	}
 	key := state.NewPRKey(owner, repo, number)
-	if key == m.enqueueEarlierAccepted {
+	if key == m.enqueueEarlierAccepted && !m.enqueueRepeatAllowed {
 		return nil
 	}
 	effort, full := m.enqueueModeParams()
 	params := state.ReviewParams{
 		Effort: effort, Full: full, Intensity: intensityChoice(form.intensity),
 	}
-	result := manualEnqueueResult{form: form, ref: ref, key: key, revision: m.enqueueFormRevision, session: m.enqueueFormSession}
+	result := manualEnqueueResult{form: form, key: key, revision: m.enqueueFormRevision, session: m.enqueueFormSession}
 	m.mu.Lock()
 	// A finished response still owns its submission slot until the view
 	// consumes it and decides whether this draft has already been accepted.
@@ -112,6 +113,7 @@ func (m *Model) prepareManualEnqueue() func(context.Context) error {
 	m.mu.Unlock()
 	m.enqueueFormError = nil
 	m.enqueueSuccess = ""
+	m.enqueueRepeatAllowed = false
 	return func(ctx context.Context) error {
 		_, _, result.err = m.client.RequestReview(ctx, ref, params, "tray")
 		m.mu.Lock()

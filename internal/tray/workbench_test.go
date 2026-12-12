@@ -498,3 +498,116 @@ func TestManualReviewCancelWinsOverUnrenderedSuccess(t *testing.T) {
 		t.Fatalf("Cancel lost to an unrendered success: %q", v.Texts())
 	}
 }
+
+func TestManualReviewCanIntentionallyRequestSamePRAgain(t *testing.T) {
+	const input, key = "https://github.com/O/R/pull/07", "o/r#7"
+	f := &gatedEnqueueClient{
+		fakeClient: &fakeClient{status: api.Status{Language: "en", Version: "dev", APIVersion: api.APIVersion, FormatVersion: state.FormatVersion}},
+		started:    make(chan struct{}), release: make(chan struct{}),
+	}
+	m := NewModel(f)
+	if _, err := m.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	v := ui.NewTester(m.View, 1180, 760)
+	click := func(label string) {
+		t.Helper()
+		if err := v.Click(m.Text(label)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertSubmit := func(enabled bool) {
+		t.Helper()
+		button, ok := v.AccessByRole(ui.RoleButton, m.Text("qEnqueueBtn"))
+		if !ok || enabled == button.Disabled {
+			t.Fatalf("submit enabled=%t, want %t: %q", ok && !button.Disabled, enabled, v.Texts())
+		}
+	}
+	assertRequests := func(want int) {
+		t.Helper()
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if len(f.reviewRequests) != want {
+			t.Fatalf("got %d enqueue calls, want %d", len(f.reviewRequests), want)
+		}
+	}
+	click("customLinkToggle")
+	v.Type(input)
+	click("qEnqueueBtn")
+	select {
+	case <-f.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("first request did not start")
+	}
+	click("cancel")
+	click("customLinkToggle")
+	close(f.release)
+	waitPhaseB(t, func() bool {
+		v.Frame()
+		return v.HasText(fmt.Sprintf(m.Text("reviewAlreadyRequested"), key))
+	})
+	assertSubmit(false)
+	click("reviewAgain")
+	assertRequests(1) // Arming a new request must not enqueue it.
+	assertSubmit(true)
+	click("cancel")
+	click("customLinkToggle")
+	assertSubmit(false) // Previous permission belonged to the closed form.
+	click("reviewAgain")
+	click("modeDeep")
+	assertSubmit(false) // Changing the review draft requires a new explicit intent.
+	click("reviewAgain")
+	if m.enqueuePR != input {
+		t.Fatalf("starting another review changed the draft input: %q", m.enqueuePR)
+	}
+	assertRequests(1)
+	const rejected = "daemon rejected the repeat"
+	f.mu.Lock()
+	f.reviewErr = errors.New(rejected)
+	f.mu.Unlock()
+	click("qEnqueueBtn")
+	waitPhaseB(t, func() bool {
+		v.Frame()
+		return v.HasText(rejected)
+	})
+	assertSubmit(false) // The failed send consumed permission; it did not lock out retry.
+	assertRequests(2)
+	f.mu.Lock()
+	f.reviewErr = nil
+	f.mu.Unlock()
+	click("reviewAgain")
+	assertSubmit(true)
+	click("qEnqueueBtn")
+	waitPhaseB(t, func() bool {
+		v.Frame()
+		return v.HasText(fmt.Sprintf(m.Text("reviewRequested"), key))
+	})
+	if m.enqueuePR != "" {
+		t.Fatal("the successful new request did not clear its own draft")
+	}
+	assertRequests(3)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.reviewRequests[2].params.Full {
+		t.Fatalf("the explicit new request did not use the chosen review mode: %+v", f.reviewRequests[2])
+	}
+}
+
+func TestManualReviewReceiptUsesCanonicalPR(t *testing.T) {
+	m := NewModel(&fakeClient{})
+	v := ui.NewTester(m.View, 1180, 760)
+	if err := v.Click(m.Text("customLinkToggle")); err != nil {
+		t.Fatal(err)
+	}
+	v.Type("https://github.com/O/R/pull/07")
+	if err := v.Click(m.Text("qEnqueueBtn")); err != nil {
+		t.Fatal(err)
+	}
+	waitPhaseB(t, func() bool {
+		v.Frame()
+		return m.enqueuePR == ""
+	})
+	if !v.HasText(fmt.Sprintf(m.Text("reviewRequested"), "o/r#7")) {
+		t.Fatalf("manual review receipt did not show the canonical PR: %q", v.Texts())
+	}
+}

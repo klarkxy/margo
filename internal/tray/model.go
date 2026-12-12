@@ -465,6 +465,7 @@ type Model struct {
 	enqueueFormRevision    uint64 // Owned by the view; async results are handed back under mu.
 	enqueueFormError       error
 	enqueueEarlierAccepted state.PRKey
+	enqueueRepeatAllowed   bool // One explicit retry of the retained draft; owned by the view.
 	enqueueInFlight        bool
 	enqueueResult          *manualEnqueueResult
 	rerunIntensityIdx      int

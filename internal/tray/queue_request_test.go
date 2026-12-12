@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/egoist/mygo/ui"
@@ -120,10 +121,11 @@ type gatedEnqueueClient struct {
 	*fakeClient
 	started chan struct{}
 	release chan struct{}
+	once    sync.Once
 }
 
 func (f *gatedEnqueueClient) RequestReview(ctx context.Context, pr string, params state.ReviewParams, via string) (state.PRKey, string, error) {
-	close(f.started)
+	f.once.Do(func() { close(f.started) })
 	select {
 	case <-f.release:
 		return f.fakeClient.RequestReview(ctx, pr, params, via)

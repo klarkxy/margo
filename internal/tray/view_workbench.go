@@ -251,23 +251,37 @@ func (m *Model) manualReview(c *ui.Context) {
 					owner, repo, number, err := gh.ParseRef(ref)
 					key := state.NewPRKey(owner, repo, number)
 					earlierAccepted := err == nil && key == m.enqueueEarlierAccepted
+					repeatAllowed := m.enqueueRepeatAllowed
+					armedNow := false
 					feedback.Hidden(!m.enqueueAdvOpen || (raw == "" && enqueueErr == nil && m.enqueueSuccess == "")).Children(func() {
-						switch {
-						case enqueueErr != nil:
+						if enqueueErr != nil {
 							ui.Text(c, firstLine(enqueueErr.Error())).FontSize(13).TextColor(dohnaCoral)
+						}
+						switch {
 						case m.enqueueSuccess != "" || earlierAccepted:
 							label, target := "reviewRequested", m.enqueueSuccess
 							if earlierAccepted {
 								label, target = "reviewAlreadyRequested", key.String()
+								if repeatAllowed {
+									label = "reviewAgainReady"
+								}
 							}
 							ui.Row(c).Wrap().Gap(12).AlignItems(ui.Center).Children(func() {
 								ui.Text(c, fmt.Sprintf(m.Text(label), target)).Bold().TextColor(pal.link())
+								if earlierAccepted && !repeatAllowed && !busy &&
+									dohnaButtonSmall(c, m.Text("reviewAgain"), variantSecondary).Clicked() {
+									m.enqueueRepeatAllowed = true
+									m.enqueueFormError = nil
+									armedNow = true
+								}
 								if dohnaButtonSmall(c, m.Text("wbModeJobs"), variantCyan).Clicked() {
 									m.queueFilter = 0
 									m.SetWBMode(wbModeJobs)
 									m.setManualReviewOpen(false)
 								}
 							})
+						case enqueueErr != nil:
+							// The error already describes the current input.
 						case raw != "" && err != nil:
 							ui.Text(c, m.Text("refInvalid")).FontSize(12.5).TextColor(dohnaCoral)
 						case raw != "":
@@ -278,9 +292,9 @@ func (m *Model) manualReview(c *ui.Context) {
 					if busy {
 						ui.Spinner(c).Size(14, 14).TextColor(pal.link())
 					}
-					canSubmit := m.enqueueAdvOpen && err == nil && !busy && !earlierAccepted
+					canSubmit := m.enqueueAdvOpen && err == nil && !busy && (!earlierAccepted || m.enqueueRepeatAllowed)
 					submit := dohnaButton(c, m.Text("qEnqueueBtn"), variantPrimary).Disabled(!canSubmit)
-					if canSubmit && (submit.Clicked() || input.Submitted()) {
+					if canSubmit && !armedNow && (submit.Clicked() || input.Submitted()) {
 						if action := m.prepareManualEnqueue(); action != nil {
 							m.Run(action)
 						}
