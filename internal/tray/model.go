@@ -358,6 +358,7 @@ type publishConfirmation struct {
 	kept     int
 	total    int
 	preview  string
+	login    string
 	drops    []string
 	posted   *store.PostRecord
 
@@ -469,6 +470,7 @@ type Model struct {
 	confirmAutoPost   *autoPostConfirmation
 
 	confirmation       *publishConfirmation
+	discardPrompt      *discardConfirmation
 	posting            *publishConfirmation
 	draftGenerations   map[string]uint64
 	previewGeneration  uint64
@@ -1360,19 +1362,7 @@ func (m *Model) Cancel(ctx context.Context, repo string, number int) error {
 }
 
 func (m *Model) DiscardDraft(ctx context.Context, id string) error {
-	if m.isPostingDraft(id) {
-		return nil
-	}
-	m.draftOpMu.Lock()
-	defer m.draftOpMu.Unlock()
-	m.beginAction()
-	if err := m.client.DiscardDraft(ctx, id); err != nil {
-		return m.record(err)
-	}
-	m.mu.Lock()
-	m.finishDraftLocked(id)
-	m.mu.Unlock()
-	return nil
+	return m.discardDraft(ctx, id, nil)
 }
 
 func (m *Model) finishDraftLocked(id string) {
@@ -1380,6 +1370,9 @@ func (m *Model) finishDraftLocked(id string) {
 	m.draftGenerations[id]++
 	if m.confirmation != nil && m.confirmation.draftID == id {
 		m.confirmation = nil
+	}
+	if m.discardPrompt != nil && m.discardPrompt.draftID == id {
+		m.discardPrompt = nil
 	}
 }
 

@@ -20,6 +20,10 @@ func (m *Model) preparePublish(ctx context.Context, draftID, intentID string) er
 
 func (m *Model) publishPreviewAction(draftID, intentID string) func(context.Context) error {
 	m.mu.Lock()
+	if m.discardPrompt != nil {
+		m.mu.Unlock()
+		return func(context.Context) error { return nil }
+	}
 	m.actionErr = nil
 	m.confirmation = nil
 	m.previewGeneration++
@@ -34,6 +38,15 @@ func (m *Model) publishPreviewAction(draftID, intentID string) func(context.Cont
 func (m *Model) loadPublishPreview(ctx context.Context, draftID, intentID string, generation, draftGeneration uint64) error {
 	drop := m.DropList(draftID)
 	previewDraft, preview, err := m.client.DraftPreview(ctx, draftID, drop)
+	var login string
+	if err == nil {
+		identityCtx, cancel := context.WithTimeout(ctx, refreshTimeout)
+		verified, identityErr := m.client.GitHubIdentity(identityCtx)
+		cancel()
+		if identityErr == nil {
+			login = strings.TrimSpace(verified)
+		}
+	}
 	unavailable := errors.New(m.Text("publishClosed"))
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -67,7 +80,7 @@ func (m *Model) loadPublishPreview(ctx context.Context, draftID, intentID string
 	m.confirmation = &publishConfirmation{
 		draftID: draftID, intentID: intentID, repo: strings.ToLower(previewDraft.Owner + "/" + previewDraft.Repo),
 		number: previewDraft.Number, headSHA: previewDraft.HeadSHA, kept: kept, total: total,
-		preview: preview, drops: drop, generation: draftGeneration, posted: previewDraft.Posted,
+		preview: preview, login: login, drops: drop, generation: draftGeneration, posted: previewDraft.Posted,
 	}
 	return nil
 }
@@ -169,7 +182,7 @@ func (m *Model) ConfirmPublish(ctx context.Context, confirm *publishConfirmation
 		return fmt.Errorf("publish was not confirmed")
 	}
 	m.mu.Lock()
-	if confirm.canceled || confirm.used {
+	if confirm.canceled || confirm.used || m.discardPrompt != nil {
 		m.mu.Unlock()
 		return fmt.Errorf("publish confirmation is no longer available")
 	}
