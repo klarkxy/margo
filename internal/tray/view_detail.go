@@ -685,11 +685,15 @@ func (m *Model) publishDialog(c *ui.Context) {
 	if posting {
 		title = m.Text("publishingDraft")
 	}
+	// The preview gets the remaining space; keep the panel and its actions
+	// inside the usable window at both normal and scaled display sizes.
+	width, height := c.Size()
+	const margin = 16
 	ui.DialogBase(c, &open, func(backdrop, panel ui.Element) {
 		backdrop.Background(dohnaInk.Alpha(0.76))
 		panel.
-			Width(820).
-			Height(600).
+			Width(min(820, max(1, width-2*margin))).
+			Height(min(600, max(1, height-2*margin))).
 			Background(pal.Surface).
 			Border(2, dohnaMagenta).
 			Shadow(6, 6, 0, 0, dohnaYellow).
@@ -712,7 +716,7 @@ func (m *Model) publishDialog(c *ui.Context) {
 					ui.Text(c, title).FontSize(16).Bold().TextColor(dohnaPureWhite)
 				})
 
-			ui.Column(c).Grow(1).Padding(16).Gap(12).Children(func() {
+			ui.Column(c).Grow(1).MinHeight(0).Padding(16).Gap(12).Children(func() {
 				ui.Row(c).Gap(10).AlignItems(ui.Center).Wrap().Shrink(0).Children(func() {
 					dohnaCodePill(c, fmt.Sprintf("%s#%d", confirm.repo, confirm.number))
 					dohnaCodePill(c, fmt.Sprintf(m.Text("publishHead"), head))
@@ -725,6 +729,7 @@ func (m *Model) publishDialog(c *ui.Context) {
 				}
 				ui.Scroll(c).
 					Grow(1).
+					MinHeight(0).
 					Background(pal.Canvas).
 					Border(1, pal.BorderStrong).
 					Children(func() {
@@ -739,7 +744,7 @@ func (m *Model) publishDialog(c *ui.Context) {
 				id, url := m.publishDialogReceipt(confirm)
 				m.reviewReceiptLink(c, id, url)
 
-				ui.Row(c).Gap(10).AlignItems(ui.Center).Shrink(0).Children(func() {
+				ui.Row(c).Gap(10).AlignItems(ui.Center).Wrap().Shrink(0).Children(func() {
 					ui.Spacer(c)
 					if dohnaButton(c, m.Text("cancel"), variantSecondary).Disabled(posting && confirm.intentID == "").Clicked() {
 						m.cancelPublish(confirm)

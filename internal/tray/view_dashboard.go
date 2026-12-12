@@ -1528,6 +1528,10 @@ var providerTemplates = [...]store.ProviderConfig{
 
 var providerTemplateLabels = [...]string{"Magpie", "OpenAI", "Anthropic", "DeepSeek", "Gemini"}
 
+// At this logical window width the settings navigation, 220-DIP provider rail,
+// and provider editor fit without crowding the form.
+const modelProviderRailBreakpoint = 960
+
 func (m *Model) configSubModel(c *ui.Context) {
 	pal := dohnaPal(c)
 	m.ensureProviderStatuses()
@@ -1572,33 +1576,66 @@ func (m *Model) configSubModel(c *ui.Context) {
 	}
 	selectedName := m.resolveSelectedProvider(orderedProviders, defaultProvider)
 
-	ui.Column(c).FillWidth().Gap(14).Children(func() {
-		ui.Row(c).FillWidth().Gap(14).AlignItems(ui.Start).Children(func() {
-			// Left master column: provider list + mainstream official quick-add templates.
-			m.configModelProviderSidebar(c, pal, orderedProviders, selectedName, activeDefaultProvider, statusErr)
+	width, _ := c.Size()
+	compact := width < modelProviderRailBreakpoint
+	renderProviders := func() {
+		m.configModelProviderSidebar(c, pal, orderedProviders, selectedName, activeDefaultProvider, statusErr, compact)
+	}
+	renderDetail := func() {
+		if m.customProvOpen {
+			m.configModelAddForm(c, pal)
+		} else if selectedName == "" {
+			m.configModelEmptyCard(c, pal)
+		} else {
+			m.configModelProviderDetail(c, pal, selectedName, statuses, activeDefaultProvider, defaultModelID, selection)
+		}
+		if err := m.ActionError(); err != nil {
+			ui.Text(c, firstLine(err.Error())).FontSize(11).TextColor(dohnaCoral).MaxLines(3)
+		}
+	}
 
-			// Right detail column: add form or selected provider's linear 3-step config card.
-			ui.Column(c).Grow(1).MinWidth(320).Gap(12).Children(func() {
-				if m.customProvOpen {
-					m.configModelAddForm(c, pal)
-				} else if selectedName == "" {
-					m.configModelEmptyCard(c, pal)
-				} else {
-					m.configModelProviderDetail(c, pal, selectedName, statuses, activeDefaultProvider, defaultModelID, selection)
-				}
-				if err := m.ActionError(); err != nil {
-					ui.Text(c, firstLine(err.Error())).FontSize(11).TextColor(dohnaCoral).MaxLines(3)
-				}
+	ui.Column(c).FillWidth().Gap(14).Children(func() {
+		switch {
+		case compact && len(orderedProviders) == 0:
+			// Keep the add-provider actions discoverable for a fresh configuration.
+			renderProviders()
+			ui.Column(c).Key("provider-detail").FillWidth().Gap(12).Children(renderDetail)
+		case compact:
+			key := "cfgProvShow"
+			if m.providerPaneExpanded {
+				key = "cfgProvHide"
+			}
+			// One focus target survives the label change. The expanded provider
+			// list comes next in keyboard order, followed by the editor.
+			if dohnaButtonSmall(c, m.Text(key), variantSecondary).
+				Key("provider-pane-toggle").Role(ui.RoleDisclosure).Label(m.Text(key)).
+				Expanded(m.providerPaneExpanded).FocusRing(true).Clicked() {
+				m.providerPaneExpanded = !m.providerPaneExpanded
+			}
+			if m.providerPaneExpanded {
+				renderProviders()
+			}
+			ui.Column(c).Key("provider-detail").FillWidth().Gap(12).Children(renderDetail)
+		default:
+			ui.Row(c).FillWidth().Gap(14).AlignItems(ui.Start).Children(func() {
+				renderProviders()
+				ui.Column(c).Grow(1).MinWidth(320).Gap(12).Children(renderDetail)
 			})
-		})
+		}
 		m.configModelPoolsSection(c, pal)
 	})
 }
 
-func (m *Model) configModelProviderSidebar(c *ui.Context, pal dohnaPalette, orderedProviders []string, selectedName, defaultProvider string, statusErr error) {
-	ui.Column(c).Width(220).Padding(12, 12, 12, 12).Gap(10).Draw(func(p *ui.Painter, r ui.Rect) {
+func (m *Model) configModelProviderSidebar(c *ui.Context, pal dohnaPalette, orderedProviders []string, selectedName, defaultProvider string, statusErr error, compact bool) {
+	sidebar := ui.Column(c).Key("provider-pane").Padding(12, 12, 12, 12).Gap(10).Draw(func(p *ui.Painter, r ui.Rect) {
 		drawChamferSurface(p, r, 12, pal.Surface, pal.Border, dohnaYellow, accentTop, 2.5, false, false, ui.Transparent)
-	}).Children(func() {
+	})
+	if compact {
+		sidebar.FillWidth()
+	} else {
+		sidebar.Width(220)
+	}
+	sidebar.Children(func() {
 		ui.Text(c, m.Text("cfgProvSec")).FontSize(12).Bold().TextColor(pal.Muted)
 		if statusErr != nil {
 			ui.Text(c, m.friendlyStatusError(statusErr)).FontSize(10.5).TextColor(dohnaCoral).MaxLines(3)
@@ -1631,25 +1668,28 @@ func (m *Model) configModelProviderSidebar(c *ui.Context, pal dohnaPalette, orde
 				accentW = 3.5
 				bg = pal.SurfaceHover
 			}
-			if ui.Column(c).FillWidth().Padding(8, 10, 8, 10).Gap(3).Draw(func(p *ui.Painter, r ui.Rect) {
+			if ui.ButtonBase(c).Key(name).Role(ui.RoleButton).Label(name).FillWidth().Padding(8, 10, 8, 10).Cursor(ui.CursorPointer).FocusRing(true).Draw(func(p *ui.Painter, r ui.Rect) {
 				drawChamferSurface(p, r, 8, bg, pal.Border, accent, accentLeft, accentW, false, false, ui.Transparent)
 			}).Children(func() {
-				ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, "●").FontSize(9).TextColor(dotColor)
-					ui.Text(c, name).FontSize(12).Bold().TextColor(pal.Text).Grow(1).MaxLines(1).Ellipsis("...")
-					if isDefault {
-						ui.Row(c).Padding(1, 5, 1, 5).Draw(func(p *ui.Painter, r ui.Rect) {
-							drawChamferSurface(p, r, 4, dohnaMagenta, dohnaMagenta, ui.Transparent, accentLeft, 0, false, false, ui.Transparent)
-						}).Children(func() {
-							ui.Text(c, m.Text("providerDefaultTag")).FontSize(9.5).Bold().TextColor(ui.RGB(255, 255, 255))
-						})
+				ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(3).Children(func() {
+					ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+						ui.Text(c, "●").FontSize(9).TextColor(dotColor)
+						ui.Text(c, name).FontSize(12).Bold().TextColor(pal.Text).
+							Grow(1).Shrink(1).MinWidth(0).MaxLines(1).Ellipsis("...")
+						if isDefault {
+							ui.Row(c).Shrink(0).Padding(1, 5, 1, 5).Draw(func(p *ui.Painter, r ui.Rect) {
+								drawChamferSurface(p, r, 4, dohnaMagenta, dohnaMagenta, ui.Transparent, accentLeft, 0, false, false, ui.Transparent)
+							}).Children(func() {
+								ui.Text(c, m.Text("providerDefaultTag")).FontSize(9.5).Bold().NoWrap().TextColor(ui.RGB(255, 255, 255))
+							})
+						}
+					})
+					sub := m.providerProtocolLabel(provCfg.Protocol)
+					if status.KeySource == "magpie" {
+						sub = m.Text("providerKeyMagpie")
 					}
+					ui.Text(c, sub).FontSize(10).TextColor(pal.Muted).MaxLines(1).Ellipsis("...")
 				})
-				sub := m.providerProtocolLabel(provCfg.Protocol)
-				if status.KeySource == "magpie" {
-					sub = m.Text("providerKeyMagpie")
-				}
-				ui.Text(c, sub).FontSize(10).TextColor(pal.Muted).MaxLines(1).Ellipsis("...")
 			}).Clicked() {
 				m.selectedProvider = name
 				m.customProvOpen = false
