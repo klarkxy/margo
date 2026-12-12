@@ -76,6 +76,14 @@ func TestCfgFieldCommitsOnBlurAndEnterOnce(t *testing.T) {
 	}
 }
 
+func clickConfigApply(t *testing.T, m *Model, view *ui.Tester) {
+	t.Helper()
+	view.Frame()
+	if err := view.Click(m.Text("cfgApplyChanges")); err != nil {
+		t.Fatalf("apply draft: %v", err)
+	}
+}
+
 func settingsStep4Fixture(t *testing.T, autoPost bool) (*Model, *fakeClient) {
 	t.Helper()
 	cfg := store.DefaultConfig()
@@ -93,16 +101,16 @@ func TestSettingsSaveStatusAndTopBarAutoPostNavigation(t *testing.T) {
 	m, _ := settingsStep4Fixture(t, false)
 	m.SetActivePage(PageConfig)
 	view := ui.NewTester(m.View, 1180, 760)
-	if view.HasText("Save Config ->") {
-		t.Fatal("save button still rendered")
+	if view.HasText(m.Text("cfgApplyChanges")) {
+		t.Fatal("apply button rendered while clean")
 	}
 	if view.HasText("Discard changes") {
 		t.Fatal("discard rendered while clean")
 	}
 	m.cfgDirty = true
 	view.Frame()
-	if !view.HasText("Discard changes") {
-		t.Fatal("discard missing while dirty")
+	if !view.HasText("Discard changes") || !view.HasText(m.Text("cfgApplyChanges")) || !view.HasText(m.Text("cfgPendingChanges")) {
+		t.Fatal("apply, discard, or pending status missing while dirty")
 	}
 	if err := view.Click("Auto-post: off"); err != nil {
 		t.Fatalf("auto-post pill: %v", err)
@@ -133,7 +141,7 @@ func TestAutoPostSwitchOnlyOnPublishSubpage(t *testing.T) {
 	}
 }
 
-func TestRepoPathFieldStaysOpenWhileEditingAndCommitsOnBlur(t *testing.T) {
+func TestRepoPathFieldStaysOpenWhileEditingAndStagesOnBlur(t *testing.T) {
 	cfg := store.DefaultConfig()
 	cfg.Repos = []store.RepoConfig{{Name: "acme/app", WatchMode: store.RepoWatchInclude}}
 	f := &fakeClient{status: api.Status{Language: "en", APIVersion: api.APIVersion}, cfg: cfg, hasCfg: true}
@@ -170,6 +178,12 @@ func TestRepoPathFieldStaysOpenWhileEditingAndCommitsOnBlur(t *testing.T) {
 	if err := view.Click("+"); err != nil {
 		t.Fatalf("blur by opening manual-add card: %v", err)
 	}
+	if f.saveCalls != 0 || !m.cfgDirty || m.cfgForm.Repos[0].Path != "x" {
+		t.Fatalf("blur did not preserve the draft: calls=%d repos=%#v", f.saveCalls, m.cfgForm.Repos)
+	}
+	if err := view.Click(m.Text("cfgApplyChanges")); err != nil {
+		t.Fatalf("apply draft: %v", err)
+	}
 	select {
 	case <-redraw:
 	case <-time.After(time.Second):
@@ -177,7 +191,7 @@ func TestRepoPathFieldStaysOpenWhileEditingAndCommitsOnBlur(t *testing.T) {
 	}
 	view.Frame()
 	if f.saveCalls != 1 || len(f.cfg.Repos) != 1 || f.cfg.Repos[0].Path != "x" {
-		t.Fatalf("blur save calls=%d repos=%#v, want one saved path", f.saveCalls, f.cfg.Repos)
+		t.Fatalf("apply save calls=%d repos=%#v, want one saved path", f.saveCalls, f.cfg.Repos)
 	}
 	if m.editingRepoPaths["acme/app"] {
 		t.Fatal("editing flag remained after save")
@@ -215,7 +229,7 @@ func TestDiscardChangesWhileEditingTextFieldDoesNotAutoSave(t *testing.T) {
 	}
 }
 
-func TestNavigatingAwayFromFocusedCfgFieldAutoSaves(t *testing.T) {
+func TestNavigatingAwayFromFocusedCfgFieldKeepsDraft(t *testing.T) {
 	cfg := store.DefaultConfig()
 	cfg.Watch.Owners = []string{"alice"}
 	f := &fakeClient{status: api.Status{Language: "en", APIVersion: api.APIVersion}, cfg: cfg, hasCfg: true}
@@ -239,10 +253,22 @@ func TestNavigatingAwayFromFocusedCfgFieldAutoSaves(t *testing.T) {
 	if err := view.Click(m.Text("navWorkbench")); err != nil {
 		t.Fatalf("click workbench nav tab: %v", err)
 	}
+	if f.saveCalls != 0 || m.cfgForm.WatchOwners != "alice, bob" {
+		t.Fatalf("navigation wrote or lost the draft: calls=%d owners=%q", f.saveCalls, m.cfgForm.WatchOwners)
+	}
+	m.SetActivePage(PageRepos)
+	view.Frame()
+	if err := view.Click(m.Text("cfgApplyChanges")); err != nil {
+		t.Fatalf("apply draft: %v", err)
+	}
 	select {
 	case <-redraw:
 	case <-time.After(time.Second):
-		t.Fatal("navigating away from edited field did not trigger auto-save")
+		t.Fatal("explicit Apply did not finish")
+	}
+	view.Frame()
+	if !view.HasText(m.Text("cfgApplied")) {
+		t.Fatal("applied status is missing")
 	}
 	if f.saveCalls != 1 || len(f.cfg.Watch.Owners) != 2 || f.cfg.Watch.Owners[1] != "bob" {
 		t.Fatalf("saveCalls=%d owners=%v, want [alice bob]", f.saveCalls, f.cfg.Watch.Owners)
@@ -307,5 +333,36 @@ func TestCfgFieldRevertingToStartClearsDirtyOnBlur(t *testing.T) {
 	}
 	if commits != 0 || m.cfgDirty {
 		t.Fatalf("reverting to original value left commits=%d dirty=%v, want 0/false", commits, m.cfgDirty)
+	}
+}
+
+func TestConfigApplyShowsFieldErrorThenAppliesCorrection(t *testing.T) {
+	m, f := settingsStep4Fixture(t, false)
+	m.SetActivePage(PageConfig)
+	m.SetConfigSubPage(ConfigSubReview)
+	view := ui.NewTester(m.View, 1180, 900)
+
+	m.cfgForm.Concurrency = "-2"
+	m.stageConfigEdit()
+	clickConfigApply(t, m, view)
+	view.Frame()
+	want := `invalid concurrency "-2": expected a non-negative integer`
+	if f.saveCalls != 0 || !m.cfgDirty || !m.hasConfigFieldError("concurrency") || !view.HasText(want) {
+		t.Fatalf("invalid config did not produce inline feedback: calls=%d texts=%q", f.saveCalls, view.Texts())
+	}
+	redraw := make(chan struct{}, 1)
+	m.Redraw = func() { redraw <- struct{}{} }
+	if err := view.Click("3x"); err != nil {
+		t.Fatal(err)
+	}
+	clickConfigApply(t, m, view)
+	select {
+	case <-redraw:
+	case <-time.After(time.Second):
+		t.Fatal("corrected config was not applied")
+	}
+	view.Frame()
+	if f.saveCalls != 1 || f.cfg.Concurrency != 3 || m.cfgDirty || view.HasText(want) || !view.HasText(m.Text("cfgApplied")) {
+		t.Fatalf("unexpected post-save state: calls=%d concurrency=%d dirty=%v texts=%q", f.saveCalls, f.cfg.Concurrency, m.cfgDirty, view.Texts())
 	}
 }

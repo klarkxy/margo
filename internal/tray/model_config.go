@@ -13,6 +13,7 @@ import (
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/perf"
+	"github.com/klarkxy/margo/internal/providerurl"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -189,14 +190,26 @@ func intToStr(n int) string {
 	return strconv.Itoa(n)
 }
 
+type configFieldError struct {
+	field string
+	err   error
+}
+
+func (e *configFieldError) Error() string { return e.err.Error() }
+func (e *configFieldError) Unwrap() error { return e.err }
+
+func fieldConfigError(field string, err error) error {
+	return &configFieldError{field: field, err: err}
+}
+
 func parseOptInt(s, field string) (int, error) {
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return 0, nil
 	}
 	n, err := strconv.Atoi(s)
-	if err != nil {
-		return 0, fmt.Errorf("invalid %s %q", field, s)
+	if err != nil || n < 0 {
+		return 0, fieldConfigError(field, fmt.Errorf("invalid %s %q: expected a non-negative integer", field, s))
 	}
 	return n, nil
 }
@@ -519,10 +532,24 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 	return ready, m.cfgSavedKey
 }
 
+func (m *Model) configApplyError() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.cfgApplyErr
+}
+
+func (m *Model) recordConfigApplyError(err error) error {
+	m.mu.Lock()
+	m.cfgApplyErr = err
+	m.mu.Unlock()
+	return m.record(err)
+}
+
 func (m *Model) prepareConfigSave(cfg store.Config, revision string) func(context.Context) error {
 	editRev := m.cfgEditRev
 	m.cfgSavedKey = ""
 	m.mu.Lock()
+	m.cfgApplyErr = nil
 	m.cfgSaveSeq++
 	m.cfgSaveInFlight++
 	seq := m.cfgSaveSeq
@@ -558,13 +585,14 @@ func (m *Model) saveConfig(ctx context.Context, cfg store.Config, revision strin
 	repair := m.canRepairConfigLocked(expected)
 	m.mu.Unlock()
 	if loadErr != nil && !repair {
-		return m.record(loadErr)
+		return m.recordConfigApplyError(loadErr)
 	}
 	snap, err := m.client.SaveConfig(ctx, cfg, expected)
 	if err != nil {
-		return m.record(err)
+		return m.recordConfigApplyError(err)
 	}
 	m.mu.Lock()
+	previousProviders := m.configSnap.Config.Providers
 	m.cfgGen++
 	m.configSnap = snap
 	m.configReady = true
@@ -575,6 +603,14 @@ func (m *Model) saveConfig(ctx context.Context, cfg store.Config, revision strin
 	m.cfgSaveTip = snap.Revision
 	if seq == m.cfgSaveSeq && formGen == m.cfgFormGen {
 		m.pendingCfg = &pendingConfig{ConfigSnapshot: snap, explicit: true, saved: true, editRev: editRev}
+	}
+	if previousProviders != nil || snap.Config.Providers != nil {
+		changedProviderRuntime(previousProviders, snap.Config.Providers, func(name string) {
+			m.clearProviderRuntimeCacheLocked(name)
+			m.providerStatusGen++
+			m.providerStatusLoading = false
+			m.providerStatusLoaded = false
+		})
 	}
 	m.mu.Unlock()
 	return nil
@@ -641,8 +677,11 @@ func (m *Model) enableAutoPost() {
 		err = errors.New(m.Text("cfgAutoPostRecovery"))
 	case m.hasIncompleteWatchedRepo():
 		err = errors.New(m.Text("cfgAutoPostRepoPath"))
+	case m.cfgDirty || m.configSaveInFlight():
+		err = errors.New(m.Text("cfgAutoPostApplyFirst"))
 	default:
-		cfg, err = m.cfgForm.toConfig(m.cfgBase)
+		// Enabling auto-post is a standalone, confirmed change, not Apply.
+		cfg = m.cfgBase
 	}
 	m.mu.Lock()
 	confirmation.enableErr = err
@@ -692,6 +731,7 @@ func (m *Model) reloadConfig(ctx context.Context, editRev uint64) error {
 	}
 	m.cfgSaveSeq++
 	m.cfgSaveTip = ""
+	m.cfgApplyErr = nil
 	m.mu.Unlock()
 	return m.record(err)
 }
@@ -799,13 +839,21 @@ func (f configForm) repoNeedsPath(repo store.RepoConfig) bool {
 	return repo.EffectiveWatchMode() == store.RepoWatchInclude && strings.TrimSpace(repo.Path) == "" && !watch.HasOwner(owner)
 }
 
-func (m *Model) hasIncompleteWatchedRepo() bool {
+func (m *Model) hasMissingWatchedRepoPath() bool {
 	for _, r := range m.cfgForm.Repos {
-		if r.EffectiveWatchMode() != store.RepoWatchInclude {
-			continue
+		if m.cfgForm.repoNeedsPath(r) {
+			return true
 		}
-		name := strings.TrimSpace(r.Name)
-		if m.editingRepoPaths[strings.ToLower(name)] || m.cfgForm.repoNeedsPath(r) {
+	}
+	return false
+}
+
+func (m *Model) hasIncompleteWatchedRepo() bool {
+	if m.hasMissingWatchedRepoPath() {
+		return true
+	}
+	for _, r := range m.cfgForm.Repos {
+		if r.EffectiveWatchMode() == store.RepoWatchInclude && m.editingRepoPaths[strings.ToLower(strings.TrimSpace(r.Name))] {
 			return true
 		}
 	}
@@ -818,29 +866,25 @@ func (m *Model) markConfigEdited() {
 	m.cfgSavedKey = ""
 }
 
-func (m *Model) autoSaveForm() {
+// Stage edits without writing configuration, including on Enter, blur, and navigation.
+func (m *Model) stageConfigEdit() {
 	m.markConfigEdited()
-	if m.cfgRecovery || m.hasIncompleteWatchedRepo() {
-		return
-	}
-	m.saveForm()
 }
 
-func (m *Model) saveRepoPath(repo store.RepoConfig) {
+func (m *Model) finishRepoPathEdit(repo store.RepoConfig) {
 	if m.cfgForm.repoNeedsPath(repo) {
 		return
 	}
 	delete(m.editingRepoPaths, strings.ToLower(strings.TrimSpace(repo.Name)))
-	m.cfgDirty = true
-	if !m.hasIncompleteWatchedRepo() {
-		m.saveForm()
+	if !m.cfgDirty {
+		m.stageConfigEdit()
 	}
 }
 
-func (m *Model) saveRepoPathByName(name string) {
+func (m *Model) finishRepoPathEditByName(name string) {
 	for _, repo := range m.cfgForm.Repos {
 		if strings.EqualFold(strings.TrimSpace(repo.Name), strings.TrimSpace(name)) {
-			m.saveRepoPath(repo)
+			m.finishRepoPathEdit(repo)
 			return
 		}
 	}
@@ -875,16 +919,48 @@ func (m *Model) flushUnmountedCfgFields() {
 	}
 }
 
+func validateConfigDraft(cfg store.Config) error {
+	for _, entry := range []struct {
+		field, value string
+		positive     bool
+	}{
+		{"timeout", cfg.Timeout, false},
+		{"idle_timeout", cfg.IdleTimeout, false},
+		{"watch.interval", cfg.Watch.Interval, true},
+		{"watch.debounce", cfg.Watch.Debounce, false},
+		{"watch.job_timeout", cfg.Watch.JobTimeout, true},
+	} {
+		if entry.value == "" {
+			continue
+		}
+		if d, err := time.ParseDuration(entry.value); err != nil || d < 0 || entry.positive && d == 0 {
+			return fieldConfigError(entry.field, fmt.Errorf("invalid duration %q", entry.value))
+		}
+	}
+	for _, provider := range cfg.Providers {
+		if _, err := providerurl.Validate(provider.BaseURL); err != nil {
+			return fieldConfigError("provider.url."+provider.Name, err)
+		}
+	}
+	return nil
+}
+
 func (m *Model) saveForm() {
+	if m.configSaveInFlight() || m.hasMissingWatchedRepoPath() {
+		return
+	}
 	if state := m.autoPostState(); state.enabling || state.enableDone && state.enableErr == nil && !m.cfgForm.WatchAutoPost {
 		return
 	}
+	m.cfgDirty = true
 	cfg, err := m.cfgForm.toConfig(m.cfgBase)
+	if err == nil {
+		err = validateConfigDraft(cfg)
+	}
 	if err != nil {
-		_ = m.record(err)
+		_ = m.recordConfigApplyError(err)
 		return
 	}
-	m.cfgDirty = true
 	m.Run(m.prepareConfigSave(cfg, m.cfgRevision))
 }
 

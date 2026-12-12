@@ -2,6 +2,7 @@ package tray
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -305,7 +306,7 @@ func (m *Model) queueAttemptCard(c *ui.Context, attempt engine.AttemptView, canI
 
 func (m *Model) cfgField(c *ui.Context, key, label string, value *string, placeholder string, commit func()) ui.Element {
 	if commit == nil {
-		commit = m.autoSaveForm
+		commit = func() {}
 	}
 	if m.cfgActiveFields == nil {
 		m.cfgActiveFields = map[string]*cfgFieldEdit{}
@@ -343,45 +344,61 @@ func (m *Model) hasConfigSaveActions(dirty bool, savedMsg string) bool {
 	return m.configSaveInFlight() || dirty || savedMsg != "" || m.canRepairConfigForm()
 }
 
-func (m *Model) configActionBarSlot(c *ui.Context, ready, dirty bool, savedMsg string) {
+func (m *Model) configActionBarSlot(c *ui.Context, ready, dirty, canSave bool, savedMsg string) {
 	if ready && m.hasConfigSaveActions(dirty, savedMsg) {
 		dohnaPageBar(c, nil, func() {
-			m.renderConfigSaveActions(c, dirty, savedMsg)
+			m.renderConfigSaveActions(c, dirty, canSave, savedMsg)
 		})
 		return
 	}
 	ui.Row(c).FillWidth().Height(0).Shrink(0)
 }
 
-func (m *Model) renderConfigSaveActions(c *ui.Context, dirty bool, savedMsg string) {
+func (m *Model) hasConfigFieldError(key string) bool {
+	var err *configFieldError
+	return errors.As(m.configApplyError(), &err) && err.field == key
+}
+
+func (m *Model) configFieldError(c *ui.Context, key string) {
+	var err *configFieldError
+	if errors.As(m.configApplyError(), &err) && err.field == key {
+		ui.Text(c, err.Error()).FontSize(11).TextColor(dohnaCoral).MaxLines(3)
+	}
+}
+
+func (m *Model) renderConfigSaveActions(c *ui.Context, dirty, canSave bool, savedMsg string) {
 	saving := m.configSaveInFlight()
 	repair := m.canRepairConfigForm()
-	incompleteRepo := m.hasIncompleteWatchedRepo()
+	incompleteRepo := m.hasMissingWatchedRepoPath()
+	err := m.configApplyError()
 	switch {
 	case saving:
-		dohnaSticker(c, m.Text("cfgSaving"), dohnaMagenta, dohnaPureWhite, -1.5)
+		dohnaSticker(c, m.Text("cfgApplying"), dohnaMagenta, dohnaPureWhite, -1.5)
+	case err != nil:
+		dohnaSticker(c, fmt.Sprintf(m.Text("cfgApplyFailed"), firstLine(err.Error())), dohnaMagenta, dohnaPureWhite, -1.5)
+	case dirty && incompleteRepo:
+		dohnaSticker(c, fmt.Sprintf(m.Text("cfgUnsaved"), m.Text("cfgRepoPathNeeded")), dohnaMagenta, dohnaPureWhite, -1.5)
 	case dirty:
-		reason := ""
-		if incompleteRepo {
-			reason = m.Text("cfgRepoPathNeeded")
-		} else if err := m.ActionError(); err != nil {
-			reason = firstLine(err.Error())
-		}
-		if reason != "" {
-			dohnaSticker(c, fmt.Sprintf(m.Text("cfgUnsaved"), reason), dohnaMagenta, dohnaPureWhite, -1.5)
-		}
+		dohnaSticker(c, m.Text("cfgPendingChanges"), dohnaMagenta, dohnaPureWhite, -1.5)
 	case savedMsg != "":
 		dohnaSticker(c, savedMsg, dohnaLime, dohnaInk, -1.5)
 	}
-	if repair && dohnaButton(c, m.Text("cfgSaveRepair"), variantPrimary).Disabled(saving || incompleteRepo).Clicked() {
-		m.saveForm()
+	if repair || dirty {
+		label := m.Text("cfgApplyChanges")
+		if repair {
+			label = m.Text("cfgSaveRepair")
+		}
+		if dohnaButton(c, label, variantPrimary).Disabled(!canSave || saving || incompleteRepo).Clicked() {
+			m.saveForm()
+		}
 	}
+
 	if dirty {
 		discardBtn := dohnaButton(c, m.Text("cfgDiscardReload"), variantSecondary)
 		if discardBtn.Pressed() {
 			m.cfgDiscardPressed = true
 		}
-		if discardBtn.Clicked() {
+		if discardBtn.Disabled(saving).Clicked() {
 			if action := m.requestConfigReload(); action != nil {
 				m.Run(action)
 			}
@@ -503,7 +520,7 @@ func (m *Model) reposPage(c *ui.Context) {
 	canSave := ready && (freshness.err == nil || m.canRepairConfigForm())
 	savedMsg := ""
 	if savedKey != "" {
-		savedMsg = m.Text("autoSaved")
+		savedMsg = m.Text("cfgApplied")
 	}
 	dirty := m.cfgDirty
 
@@ -525,7 +542,7 @@ func (m *Model) reposPage(c *ui.Context) {
 	}
 	ui.Scroll(c).Fill().Grow(1).Background(pal.Canvas).Children(func() {
 		ui.Column(c).Key("page:repos").Padding(pageTopPad, 24, 28, 24).Gap(pageGap).Transition(dohnaPanelTransition).Children(func() {
-			m.configActionBarSlot(c, ready, dirty, savedMsg)
+			m.configActionBarSlot(c, ready, dirty, canSave, savedMsg)
 
 			m.repoAccessPanel(c, status.RepoAccess)
 			if !ready || freshness.err != nil {
@@ -585,7 +602,7 @@ func (m *Model) reposPage(c *ui.Context) {
 												m.cfgForm.Repos = append(m.cfgForm.Repos, repo)
 												m.cfgForm.NewRepoName = ""
 												m.cfgForm.NewRepoPath = ""
-												m.autoSaveForm()
+												m.stageConfigEdit()
 											} else {
 												_ = m.record(fmt.Errorf("watched repo requires owner/repo and local path"))
 											}
@@ -612,7 +629,7 @@ func (m *Model) reposPage(c *ui.Context) {
 									m.Text("whoAll"),
 								}, "repos-who-seg")
 								if m.cfgForm.WatchWhoIdx != prevWho {
-									m.autoSaveForm()
+									m.stageConfigEdit()
 								}
 							})
 
@@ -659,7 +676,7 @@ func (m *Model) reposPage(c *ui.Context) {
 												}
 												if dohnaButtonSmall(c, lbl, variant).Clicked() {
 													m.cfgForm.WatchAuthors = toggleCSVRole(m.cfgForm.WatchAuthors, role)
-													m.autoSaveForm()
+													m.stageConfigEdit()
 												}
 											}
 										})
@@ -761,7 +778,7 @@ func (m *Model) reposPage(c *ui.Context) {
 									repoName := row.Name
 									ui.Row(c).FillWidth().Gap(8).AlignItems(ui.End).Children(func() {
 										pathField := m.cfgField(c, "repo.path."+repoKey, "", &repo.Path, m.Text("cfgRepoPath"), func() {
-											m.saveRepoPathByName(repoName)
+											m.finishRepoPathEditByName(repoName)
 										})
 										if pathField.Changed() {
 											if m.editingRepoPaths == nil {
@@ -770,6 +787,9 @@ func (m *Model) reposPage(c *ui.Context) {
 											m.editingRepoPaths[repoKey] = true
 										}
 									})
+									if m.cfgForm.repoNeedsPath(*repo) {
+										ui.Text(c, m.Text("cfgRepoPathNeeded")).FontSize(11).TextColor(dohnaCoral).MaxLines(2)
+									}
 								}
 
 								ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(6).Children(func() {
@@ -780,7 +800,7 @@ func (m *Model) reposPage(c *ui.Context) {
 									}
 									if dohnaButtonStyled(c, m.Text("followDefault"), map[bool]dohnaVariant{true: variantCyan, false: variantSecondary}[currentModel == ""], 9, 3, 11).Clicked() && repo != nil && currentModel != "" {
 										repo.Model = ""
-										m.autoSaveForm()
+										m.stageConfigEdit()
 									}
 									label := currentModel
 									pickerKey := "repo:" + row.Name
@@ -797,7 +817,7 @@ func (m *Model) reposPage(c *ui.Context) {
 												target.SetWatchMode(store.RepoWatchInherit)
 											}
 											target.Model = next
-											m.autoSaveForm()
+											m.stageConfigEdit()
 										})
 									}
 								})
@@ -805,7 +825,7 @@ func (m *Model) reposPage(c *ui.Context) {
 					}
 					if removeIdx >= 0 {
 						m.cfgForm.Repos = append(m.cfgForm.Repos[:removeIdx], m.cfgForm.Repos[removeIdx+1:]...)
-						m.autoSaveForm()
+						m.stageConfigEdit()
 					}
 				})
 			})
@@ -1405,7 +1425,7 @@ func (m *Model) settingsPage(c *ui.Context) {
 	canSave := ready && (freshness.err == nil || m.canRepairConfigForm())
 	savedMsg := ""
 	if savedKey != "" {
-		savedMsg = m.Text("autoSaved")
+		savedMsg = m.Text("cfgApplied")
 	}
 	dirty := m.cfgDirty
 
@@ -1416,7 +1436,7 @@ func (m *Model) settingsPage(c *ui.Context) {
 	}
 	ui.Scroll(c).Fill().Grow(1).Background(pal.Canvas).Children(func() {
 		ui.Column(c).Key("page:settings").Padding(pageTopPad, 24, 28, 24).Gap(16).Transition(dohnaPanelTransition).Children(func() {
-			m.configActionBarSlot(c, ready, dirty, savedMsg)
+			m.configActionBarSlot(c, ready, dirty, canSave, savedMsg)
 
 			if !ready || freshness.err != nil {
 				m.renderConfigLoadState(c, freshness, path, ready)
@@ -1719,12 +1739,18 @@ func (m *Model) configModelAddForm(c *ui.Context, pal dohnaPalette) {
 	}).Children(func() {
 		ui.Text(c, m.Text("cfgAddProv")).FontSize(12.5).Bold().TextColor(pal.Text)
 		ui.Row(c).FillWidth().Gap(8).Wrap().Children(func() {
-			if dohnaField(c, m.Text("providerName"), &m.cfgForm.NewProvName, "openai").Changed() {
-				m.cfgEditRev++
-			}
-			if dohnaField(c, "Base URL", &m.cfgForm.NewProvURL, "https://api.openai.com/v1").Changed() {
-				m.cfgEditRev++
-			}
+			ui.Column(c).Grow(1).Gap(3).Children(func() {
+				if dohnaField(c, m.Text("providerName"), &m.cfgForm.NewProvName, "openai").Changed() {
+					m.cfgEditRev++
+				}
+				m.configFieldError(c, "provider.add.name")
+			})
+			ui.Column(c).Grow(1).Gap(3).Children(func() {
+				if dohnaField(c, "Base URL", &m.cfgForm.NewProvURL, "https://api.openai.com/v1").Changed() {
+					m.cfgEditRev++
+				}
+				m.configFieldError(c, "provider.add.url")
+			})
 		})
 		addKey := m.providerAddKey
 		keyField := dohnaField(c, m.Text("providerAPIKeyOptional"), &addKey, "sk-...").Password()
@@ -1752,6 +1778,10 @@ func (m *Model) configModelAddForm(c *ui.Context, pal dohnaPalette) {
 		if m.providerAddAdvanced && dohnaField(c, m.Text("providerKeyEnvName"), &m.cfgForm.NewProvKeyEnv, "OPENAI_API_KEY").Changed() {
 			m.cfgEditRev++
 		}
+		m.configFieldError(c, "provider.add")
+		if m.cfgDirty {
+			ui.Text(c, m.Text("cfgProviderApplyFirst")).FontSize(10.5).TextColor(pal.Muted).MaxLines(2)
+		}
 		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
 			ui.Spacer(c)
 			if dohnaButtonSmall(c, m.Text("cancel"), variantSecondary).Clicked() {
@@ -1759,7 +1789,7 @@ func (m *Model) configModelAddForm(c *ui.Context, pal dohnaPalette) {
 				m.providerAddKey = ""
 				m.cfgForm.NewProvName, m.cfgForm.NewProvProto, m.cfgForm.NewProvURL, m.cfgForm.NewProvKeyEnv = "", "", "", ""
 			}
-			if dohnaButtonSmall(c, "+ "+m.Text("cfgAddProv"), variantPrimary).Clicked() {
+			if dohnaButtonSmall(c, m.Text("cfgAddApplyProvider"), variantPrimary).Disabled(m.cfgDirty || m.configSaveInFlight()).Clicked() {
 				m.addProviderWithOptionalKey()
 			}
 		})
@@ -1820,7 +1850,7 @@ func (m *Model) configModelProviderDetail(c *ui.Context, pal dohnaPalette, selec
 							fixed := fixed
 							if dohnaButtonSmall(c, fmt.Sprintf(m.Text("fixModelSelection"), fixed), variantPrimary).Clicked() {
 								m.cfgForm.Model = fixed
-								m.autoSaveForm()
+								m.stageConfigEdit()
 							}
 						}
 					})
@@ -1837,16 +1867,8 @@ func (m *Model) configModelProviderDetail(c *ui.Context, pal dohnaPalette, selec
 					urlPlaceholder = orDefault(status.BaseURL, "http://127.0.0.1:3425")
 				}
 				urlFieldKey := "provider.url." + selectedName
-				commitURL := func() {
-					m.saveProviderChange(selectedName, true)
-				}
-				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.End).Children(func() {
-					m.cfgField(c, urlFieldKey, "Base URL", &m.cfgForm.Providers[provIdx].BaseURL, urlPlaceholder, commitURL)
-					if dohnaButtonSmall(c, m.Text("providerSaveGateway"), variantSecondary).Clicked() {
-						delete(m.cfgActiveFields, urlFieldKey)
-						commitURL()
-					}
-				})
+				m.cfgField(c, urlFieldKey, "Base URL", &m.cfgForm.Providers[provIdx].BaseURL, urlPlaceholder, nil)
+				m.configFieldError(c, urlFieldKey)
 			} else {
 				baseURL := status.BaseURL
 				if strings.TrimSpace(baseURL) == "" {
@@ -1859,6 +1881,7 @@ func (m *Model) configModelProviderDetail(c *ui.Context, pal dohnaPalette, selec
 			}
 
 			if status.KeySource != "magpie" {
+				ui.Text(c, m.Text("cfgKeyAppliesImmediately")).FontSize(10.5).TextColor(pal.Muted)
 				if status.KeySource == "keyring" && !m.providerKeyEditing[selectedName] {
 					ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
 						ui.Text(c, m.Text("providerAPIKey")).FontSize(11.5).Bold().TextColor(pal.Muted)
@@ -1886,6 +1909,9 @@ func (m *Model) configModelProviderDetail(c *ui.Context, pal dohnaPalette, selec
 							delete(m.providerKeyInputs, selectedName)
 						}
 					})
+				}
+				if failure := m.providerKeyFailure(selectedName); failure != "" {
+					ui.Text(c, m.Text(failure)).FontSize(10.5).TextColor(dohnaCoral).MaxLines(2)
 				}
 				if status.KeyStoreError != "" {
 					ui.Text(c, status.KeyStoreError).FontSize(10.5).TextColor(dohnaCoral).MaxLines(2)
@@ -1917,7 +1943,7 @@ func (m *Model) configModelProviderDetail(c *ui.Context, pal dohnaPalette, selec
 		choice := m.modelPickerText[target]
 		applyDefault := func(next string) {
 			m.cfgForm.Model = next
-			m.autoSaveForm()
+			m.stageConfigEdit()
 		}
 
 		ui.Column(c).FillWidth().Padding(10, 12, 10, 12).Gap(8).Background(pal.CanvasDim).Children(func() {
@@ -1961,7 +1987,11 @@ func (m *Model) configModelProviderDetail(c *ui.Context, pal dohnaPalette, selec
 			})
 
 			if isDefaultProvider && defaultModelID != "" {
-				info := fmt.Sprintf(m.Text("providerActiveModel"), selectedName+" / "+defaultModelID)
+				label := "providerActiveModel"
+				if m.cfgForm.Model != m.cfgBase.Model {
+					label = "cfgPendingDefault"
+				}
+				info := fmt.Sprintf(m.Text(label), selectedName+" / "+defaultModelID)
 				for _, model := range models {
 					if model.ID == defaultModelID && model.ContextWindow > 0 {
 						info += " · " + fmt.Sprintf(m.Text("modelContextWindow"), model.ContextWindow)
@@ -1982,7 +2012,7 @@ func (m *Model) configModelProviderDetail(c *ui.Context, pal dohnaPalette, selec
 				})
 				if protoIdx != prevProto {
 					m.cfgForm.Providers[provIdx].Protocol = protocols[protoIdx]
-					m.saveProviderChange(selectedName, true)
+					m.stageConfigEdit()
 				}
 			} else {
 				ui.Text(c, m.Text("providerMagpieAutoProto")).FontSize(10.5).TextColor(pal.Muted)
@@ -2157,30 +2187,30 @@ func (m *Model) configSubReview(c *ui.Context) {
 			prev := m.cfgForm.EffortIdx
 			dohnaSegmented(c, &m.cfgForm.EffortIdx, []string{m.Text("cfgEffortAuto"), m.Text("effortLow"), m.Text("effortMed"), m.Text("effortHigh")}, "cfg-effort")
 			if m.cfgForm.EffortIdx != prev {
-				m.autoSaveForm()
+				m.stageConfigEdit()
 			}
 		})
 		card(m.Text("cfgIntensity"), m.Text("cfgIntensityDesc"), func() {
 			prev := m.cfgForm.IntensityIdx
 			dohnaSegmented(c, &m.cfgForm.IntensityIdx, []string{m.Text("intensityLight"), m.Text("intensityMedium"), m.Text("intensityHeavy")}, "cfg-intensity")
 			if m.cfgForm.IntensityIdx != prev {
-				m.autoSaveForm()
+				m.stageConfigEdit()
 			}
 		})
 		card(m.Text("cfgPlan"), m.Text("cfgPlanDesc"), func() {
 			prev := m.cfgForm.PlanIdx
 			dohnaSegmented(c, &m.cfgForm.PlanIdx, []string{m.Text("planSurvey"), m.Text("planGroups")}, "cfg-plan")
 			if m.cfgForm.PlanIdx != prev {
-				m.autoSaveForm()
+				m.stageConfigEdit()
 			}
 		})
 	})
 	ui.Row(c).FillWidth().Gap(14).Wrap().Children(func() {
-		if dohnaChoiceTile(c, m.Text("cfgConcurrency"), &m.cfgForm.Concurrency, "2", m.Text("cfgConcurrencyDesc"), [][2]string{{"1", "1x"}, {"2", "2x"}, {"3", "3x"}, {"5", "5x"}, {"8", "8x"}}) {
-			m.autoSaveForm()
+		if dohnaChoiceTile(c, m.Text("cfgConcurrency"), &m.cfgForm.Concurrency, "2", m.Text("cfgConcurrencyDesc"), [][2]string{{"1", "1x"}, {"2", "2x"}, {"3", "3x"}, {"5", "5x"}, {"8", "8x"}}, func() { m.configFieldError(c, "concurrency") }) {
+			m.stageConfigEdit()
 		}
-		if dohnaChoiceTile(c, m.Text("cfgTimeout"), &m.cfgForm.Timeout, "", "", [][2]string{{"", m.Text("cfgTimeoutNone")}, {"10m", "10m"}, {"20m", "20m"}, {"45m", "45m"}}) {
-			m.autoSaveForm()
+		if dohnaChoiceTile(c, m.Text("cfgTimeout"), &m.cfgForm.Timeout, "", "", [][2]string{{"", m.Text("cfgTimeoutNone")}, {"10m", "10m"}, {"20m", "20m"}, {"45m", "45m"}}, func() { m.configFieldError(c, "timeout") }) {
+			m.stageConfigEdit()
 		}
 	})
 	ui.Column(c).FillWidth().Padding(12, 16, 12, 16).Gap(10).Draw(func(p *ui.Painter, r ui.Rect) {
@@ -2193,8 +2223,8 @@ func (m *Model) configSubReview(c *ui.Context) {
 				m.advTimeoutsOpen = !m.advTimeoutsOpen
 			}
 		})
-		if m.advTimeoutsOpen && dohnaChoiceTile(c, m.Text("qIdleTimeout"), &m.cfgForm.IdleTimeout, "2m", "", [][2]string{{"1m", "1m"}, {"2m", "2m"}, {"5m", "5m"}}) {
-			m.autoSaveForm()
+		if (m.advTimeoutsOpen || m.hasConfigFieldError("idle_timeout")) && dohnaChoiceTile(c, m.Text("qIdleTimeout"), &m.cfgForm.IdleTimeout, "2m", "", [][2]string{{"1m", "1m"}, {"2m", "2m"}, {"5m", "5m"}}, func() { m.configFieldError(c, "idle_timeout") }) {
+			m.stageConfigEdit()
 		}
 	})
 }
@@ -2231,7 +2261,7 @@ func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay,
 			waitForChecks := m.cfgForm.WatchWaitForChecks
 			if dohnaSwitch(c, &waitForChecks, m.Text("cfgWaitForChecks")).Changed() {
 				m.cfgForm.WatchWaitForChecks = waitForChecks
-				m.autoSaveForm()
+				m.stageConfigEdit()
 			}
 			ui.Spacer(c)
 		})
@@ -2242,16 +2272,16 @@ func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay,
 			{"2m", "2m"},
 			{"5m", "5m"},
 			{"15m", "15m"},
-		}) {
-			m.autoSaveForm()
+		}, func() { m.configFieldError(c, "watch.interval") }) {
+			m.stageConfigEdit()
 		}
 		if dohnaChoiceTile(c, m.Text("qDebounce"), &m.cfgForm.WatchDebounce, debounceFallback, m.choiceSourceLabel(debounceSource), [][2]string{
 			{"0s", "0s"},
 			{"1m", "1m"},
 			{"3m", "3m"},
 			{"5m", "5m"},
-		}) {
-			m.autoSaveForm()
+		}, func() { m.configFieldError(c, "watch.debounce") }) {
+			m.stageConfigEdit()
 		}
 	})
 
@@ -2274,14 +2304,14 @@ func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay,
 					m.advTimeoutsOpen = !m.advTimeoutsOpen
 				}
 			})
-			if m.advTimeoutsOpen {
+			if m.advTimeoutsOpen || m.hasConfigFieldError("watch.job_timeout") {
 				ui.Row(c).FillWidth().Gap(14).Wrap().Children(func() {
 					if dohnaChoiceTile(c, m.Text("qJobTimeout"), &m.cfgForm.WatchTimeout, jobTimeoutFallback, m.choiceSourceLabel(jobTimeoutSource), [][2]string{
 						{"30m", "30m"},
 						{"45m", "45m"},
 						{"90m", "90m"},
-					}) {
-						m.autoSaveForm()
+					}, func() { m.configFieldError(c, "watch.job_timeout") }) {
+						m.stageConfigEdit()
 					}
 				})
 			}
@@ -2293,16 +2323,16 @@ func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay,
 			{"5", "5"},
 			{"10", "10"},
 			{"30", "30"},
-		}, dohnaYellow, dohnaMagenta) {
-			m.autoSaveForm()
+		}, dohnaYellow, dohnaMagenta, "watch.limits.per_hour") {
+			m.stageConfigEdit()
 		}
 		if m.quotaPillCard(c, m.Text("quotaDay"), &m.cfgForm.LimitPerDay, dayFallback, usedDay, effDayLimit, [][2]string{
 			{"20", "20"},
 			{"50", "50"},
 			{"100", "100"},
 			{"300", "300"},
-		}, dohnaCyan, dohnaLime) {
-			m.autoSaveForm()
+		}, dohnaCyan, dohnaLime, "watch.limits.per_day") {
+			m.stageConfigEdit()
 		}
 	})
 
@@ -2332,16 +2362,19 @@ func (m *Model) configSubPublish(c *ui.Context, cfgSnap api.ConfigSnapshot) {
 		Children(func() {
 			autoPost := m.cfgForm.WatchAutoPost
 			if dohnaSwitch(c, &autoPost, m.Text("cfgAutoPost")).Changed() {
-				if autoPost {
+				if autoPost && !cfgSnap.Config.Watch.AutoPost {
 					if action := m.prepareAutoPostConfirmation(); action != nil {
 						m.Run(action)
 					}
 				} else {
-					m.cfgForm.WatchAutoPost = false
-					m.autoSaveForm()
+					m.cfgForm.WatchAutoPost = autoPost
+					m.stageConfigEdit()
 				}
 			}
 			ui.Text(c, fmt.Sprintf(m.Text("cfgAutoPostDesc"), activeUser)).FontSize(11.5).TextColor(pal.Muted).MaxLines(3)
+			if m.cfgForm.WatchAutoPost != cfgSnap.Config.Watch.AutoPost {
+				ui.Text(c, m.Text("cfgAutoPostPendingOff")).FontSize(11).Bold().TextColor(dohnaCoral).MaxLines(3)
+			}
 		})
 
 	ui.Column(c).
@@ -2375,7 +2408,7 @@ func (m *Model) configSubPublish(c *ui.Context, cfgSnap api.ConfigSnapshot) {
 		})
 }
 
-func (m *Model) quotaPillCard(c *ui.Context, label string, value *string, defaultStr string, used, effectiveLimit int, options [][2]string, accent, barB ui.Color) bool {
+func (m *Model) quotaPillCard(c *ui.Context, label string, value *string, defaultStr string, used, effectiveLimit int, options [][2]string, accent, barB ui.Color, field string) bool {
 	pal := dohnaPal(c)
 	trimmed := strings.TrimSpace(*value)
 	limitNum, _ := strconv.Atoi(trimmed)
@@ -2434,6 +2467,7 @@ func (m *Model) quotaPillCard(c *ui.Context, label string, value *string, defaul
 				}
 			})
 			dohnaSlantMeter(c, ratio, 180, 6, accent, barB).FillWidth()
+			m.configFieldError(c, field)
 		})
 	return changed
 }
@@ -2472,7 +2506,7 @@ func (m *Model) configSubUI(c *ui.Context, cfgPath string, status api.Status, on
 				prev := m.cfgForm.LangIdx
 				dohnaSegmented(c, &m.cfgForm.LangIdx, []string{"简体中文", "日本語", "English"}, "cfg-lang")
 				if m.cfgForm.LangIdx != prev {
-					m.autoSaveForm()
+					m.stageConfigEdit()
 				}
 			})
 	})
@@ -2483,8 +2517,8 @@ func (m *Model) configSubUI(c *ui.Context, cfgPath string, status api.Status, on
 			{"14", "14d"},
 			{"30", "30d"},
 			{"90", "90d"},
-		}) {
-			m.autoSaveForm()
+		}, func() { m.configFieldError(c, "logs.keep_days") }) {
+			m.stageConfigEdit()
 		}
 		if cfgPath != "" {
 			ui.Column(c).

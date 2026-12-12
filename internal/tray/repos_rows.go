@@ -97,7 +97,7 @@ func (m *Model) applyRepoWatchMode(repo *store.RepoConfig, modeIdx int) {
 	case 1:
 		repo.SetWatchMode(store.RepoWatchInclude)
 		if !m.cfgForm.repoNeedsPath(*repo) && !m.editingRepoPaths[repoKey] {
-			m.autoSaveForm()
+			m.stageConfigEdit()
 		} else {
 			if m.editingRepoPaths == nil {
 				m.editingRepoPaths = map[string]bool{}
@@ -108,10 +108,10 @@ func (m *Model) applyRepoWatchMode(repo *store.RepoConfig, modeIdx int) {
 	case 2:
 		repo.SetWatchMode(store.RepoWatchExclude)
 		delete(m.editingRepoPaths, repoKey)
-		m.autoSaveForm()
+		m.stageConfigEdit()
 	default:
 		repo.SetWatchMode(store.RepoWatchInherit)
 		delete(m.editingRepoPaths, repoKey)
-		m.autoSaveForm()
+		m.stageConfigEdit()
 	}
 }

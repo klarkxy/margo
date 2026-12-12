@@ -127,7 +127,7 @@ func (m *Model) setModelProtocolOverride(fullSelection, bareModelID, protocol st
 	} else {
 		m.cfgForm.Models[key] = ms
 	}
-	m.autoSaveForm()
+	m.stageConfigEdit()
 }
 
 func (m *Model) choosePool(target, poolRef string, apply func(string)) {
@@ -201,7 +201,7 @@ func (m *Model) saveNewPoolDraft() bool {
 	m.cfgForm.NewPoolMember = ""
 	m.cfgForm.NewPoolMembers = nil
 	m.poolAddOpen = false
-	m.autoSaveForm()
+	m.stageConfigEdit()
 	return true
 }
 
@@ -272,12 +272,12 @@ func (m *Model) configModelPoolsSection(c *ui.Context, pal dohnaPalette) {
 							pool.Strategy = store.PoolStrategyFailover
 						}
 						m.cfgForm.Pools[name] = pool
-						m.autoSaveForm()
+						m.stageConfigEdit()
 					}
 					ui.Spacer(c)
 					if !isDefault && dohnaButtonSmall(c, m.Text("poolSetDefaultBtn"), variantSecondary).Clicked() {
 						m.cfgForm.Model = ref
-						m.autoSaveForm()
+						m.stageConfigEdit()
 					}
 					if dohnaButtonSmall(c, m.Text("cfgDelete"), variantDanger).Clicked() {
 						deleteKey = name
@@ -305,11 +305,11 @@ func (m *Model) configModelPoolsSection(c *ui.Context, pal dohnaPalette) {
 				if moveFrom >= 0 && moveTo >= 0 {
 					pool.Models[moveFrom], pool.Models[moveTo] = pool.Models[moveTo], pool.Models[moveFrom]
 					m.cfgForm.Pools[name] = pool
-					m.autoSaveForm()
+					m.stageConfigEdit()
 				} else if removeMember >= 0 && len(pool.Models) > 1 {
 					pool.Models = append(pool.Models[:removeMember], pool.Models[removeMember+1:]...)
 					m.cfgForm.Pools[name] = pool
-					m.autoSaveForm()
+					m.stageConfigEdit()
 				}
 
 				addMemberKey := "pool-member-add:" + name
@@ -322,7 +322,7 @@ func (m *Model) configModelPoolsSection(c *ui.Context, pal dohnaPalette) {
 							if next != "" && !slices.Contains(pool.Models, next) {
 								pool.Models = append(pool.Models, next)
 								m.cfgForm.Pools[name] = pool
-								m.autoSaveForm()
+								m.stageConfigEdit()
 							}
 						})
 					}
@@ -336,7 +336,7 @@ func (m *Model) configModelPoolsSection(c *ui.Context, pal dohnaPalette) {
 				_ = m.record(fmt.Errorf(m.Text("poolInUseErr"), ref))
 			} else {
 				delete(m.cfgForm.Pools, deleteKey)
-				m.autoSaveForm()
+				m.stageConfigEdit()
 			}
 		}
 
@@ -425,14 +425,14 @@ func (m *Model) configPeopleSection(c *ui.Context, pal dohnaPalette) {
 			if m.modelPickerOpen[pickerKey] {
 				m.modelPicker(c, pickerKey, p.Model, true, func(next string) {
 					m.cfgForm.People[i].Model = next
-					m.autoSaveForm()
+					m.stageConfigEdit()
 				})
 			}
 		})
 	}
 	if rmP >= 0 {
 		m.cfgForm.People = append(m.cfgForm.People[:rmP], m.cfgForm.People[rmP+1:]...)
-		m.autoSaveForm()
+		m.stageConfigEdit()
 	}
 	ui.Row(c).FillWidth().Gap(6).Wrap().Children(func() {
 		if dohnaField(c, "", &m.cfgForm.NewPersonLogin, "@login").Changed() {
@@ -452,7 +452,7 @@ func (m *Model) configPeopleSection(c *ui.Context, pal dohnaPalette) {
 			})
 			m.cfgForm.NewPersonLogin = ""
 			m.cfgForm.NewPersonModel = ""
-			m.autoSaveForm()
+			m.stageConfigEdit()
 		}
 	})
 }
@@ -487,7 +487,7 @@ func (m *Model) saveNewRouteDraft() bool {
 	m.cfgForm.NewRouteIntensity = ""
 	m.cfgForm.NewRouteEffort = ""
 	m.routeAddOpen = false
-	m.autoSaveForm()
+	m.stageConfigEdit()
 	return true
 }
 
@@ -549,7 +549,7 @@ func (m *Model) configRoutesSection(c *ui.Context, pal dohnaPalette) {
 							}
 							if editing {
 								delete(m.routeEditing, editKey)
-								m.autoSaveForm()
+								m.stageConfigEdit()
 							} else {
 								m.routeEditing[editKey] = true
 							}
@@ -599,7 +599,7 @@ func (m *Model) configRoutesSection(c *ui.Context, pal dohnaPalette) {
 						}
 						m.routeRoleQuickChips(c, &authorsCSV, func(next string) {
 							route.Authors = splitCSV(next)
-							m.autoSaveForm()
+							m.stageConfigEdit()
 						})
 						m.routeOverridesEditor(c, pal, fmt.Sprintf("route:%d", idx), &route.Model, &route.Intensity, &route.Effort, true)
 					}
@@ -609,11 +609,11 @@ func (m *Model) configRoutesSection(c *ui.Context, pal dohnaPalette) {
 			if moveFrom >= 0 && moveTo >= 0 {
 				m.cfgForm.Routes[moveFrom], m.cfgForm.Routes[moveTo] = m.cfgForm.Routes[moveTo], m.cfgForm.Routes[moveFrom]
 				clear(m.routeEditing)
-				m.autoSaveForm()
+				m.stageConfigEdit()
 			} else if removeIdx >= 0 {
 				m.cfgForm.Routes = append(m.cfgForm.Routes[:removeIdx], m.cfgForm.Routes[removeIdx+1:]...)
 				clear(m.routeEditing)
-				m.autoSaveForm()
+				m.stageConfigEdit()
 			}
 
 			if m.routeAddOpen {
@@ -692,15 +692,15 @@ func (m *Model) routeRoleQuickChips(c *ui.Context, authorsCSV *string, onChange 
 	})
 }
 
-func (m *Model) routeOverridesEditor(c *ui.Context, pal dohnaPalette, keyPrefix string, modelVal, intensityVal, effortVal *string, autoSave bool) {
+func (m *Model) routeOverridesEditor(c *ui.Context, pal dohnaPalette, keyPrefix string, modelVal, intensityVal, effortVal *string, stagesChanges bool) {
 	ui.Column(c).FillWidth().Gap(6).Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(6).Children(func() {
 			ui.Text(c, m.Text("routeModelLabel")).FontSize(11).Bold().TextColor(pal.Muted)
 			current := strings.TrimSpace(*modelVal)
 			if dohnaButtonStyled(c, m.Text("followDefault"), map[bool]dohnaVariant{true: variantCyan, false: variantSecondary}[current == ""], 8, 2.5, 10.5).Clicked() && current != "" {
 				*modelVal = ""
-				if autoSave {
-					m.autoSaveForm()
+				if stagesChanges {
+					m.stageConfigEdit()
 				}
 			}
 			pickerKey := keyPrefix + ":model"
@@ -715,8 +715,8 @@ func (m *Model) routeOverridesEditor(c *ui.Context, pal dohnaPalette, keyPrefix 
 		if m.modelPickerOpen[pickerKey] {
 			m.modelPicker(c, pickerKey, *modelVal, true, func(next string) {
 				*modelVal = next
-				if autoSave {
-					m.autoSaveForm()
+				if stagesChanges {
+					m.stageConfigEdit()
 				}
 			})
 		}
@@ -729,8 +729,8 @@ func (m *Model) routeOverridesEditor(c *ui.Context, pal dohnaPalette, keyPrefix 
 		})
 		if intIdx != prevInt {
 			*intensityVal = intensityChoice(intIdx)
-			if autoSave {
-				m.autoSaveForm()
+			if stagesChanges {
+				m.stageConfigEdit()
 			}
 		}
 
@@ -742,8 +742,8 @@ func (m *Model) routeOverridesEditor(c *ui.Context, pal dohnaPalette, keyPrefix 
 		})
 		if effIdx != prevEff {
 			*effortVal = effortValues[max(0, min(effIdx, len(effortValues)-1))]
-			if autoSave {
-				m.autoSaveForm()
+			if stagesChanges {
+				m.stageConfigEdit()
 			}
 		}
 	})

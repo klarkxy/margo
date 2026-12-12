@@ -48,6 +48,7 @@ func TestManualModelInputAlwaysAvailableWhenProviderListsModels(t *testing.T) {
 	if err := view.Click(m.Text("providerSetDefaultModel")); err != nil {
 		t.Fatalf("click set default model: %v", err)
 	}
+	clickConfigApply(t, m, view)
 	waitPhaseB(t, func() bool {
 		return f.cfgSnapshot().Model == "upstream/deepseek-v4.1-flash"
 	})
@@ -64,6 +65,10 @@ func TestPerModelProtocolOverrideSavesAndClearsCleanly(t *testing.T) {
 	f.status.Language = "en"
 
 	m.setModelProtocolOverride("agg/claude-opus-5.5", "claude-opus-5.5", llm.ProtocolAnthropic)
+	if f.cfgSnapshot().Models["agg/claude-opus-5.5"].Protocol != "" {
+		t.Fatal("protocol override saved without applying")
+	}
+	m.saveForm()
 	waitPhaseB(t, func() bool {
 		saved := f.cfgSnapshot()
 		return saved.Models["agg/claude-opus-5.5"].Protocol == llm.ProtocolAnthropic
@@ -72,8 +77,11 @@ func TestPerModelProtocolOverrideSavesAndClearsCleanly(t *testing.T) {
 		t.Fatalf("override = %q, want anthropic", got)
 	}
 
-	// Clearing back to provider default removes empty ModelSettings map on save
+	// Clearing back to provider default removes empty ModelSettings map on save.
+	waitPhaseB(t, func() bool { return !m.configSaveInFlight() })
+	m.syncConfigFormUI()
 	m.setModelProtocolOverride("agg/claude-opus-5.5", "claude-opus-5.5", "")
+	m.saveForm()
 	waitPhaseB(t, func() bool {
 		return len(f.cfgSnapshot().Models) == 0
 	})
@@ -121,6 +129,7 @@ func TestModelPoolsUICreateReorderDefaultSetupAndInUseGuard(t *testing.T) {
 	if err := view.Click("+ " + m.Text("poolCreateBtn")); err != nil {
 		t.Fatalf("save pool: %v", err)
 	}
+	clickConfigApply(t, m, view)
 	waitPhaseB(t, func() bool {
 		_, ok := f.cfgSnapshot().Pools["daily"]
 		return ok
@@ -131,6 +140,7 @@ func TestModelPoolsUICreateReorderDefaultSetupAndInUseGuard(t *testing.T) {
 	if err := view.Click(m.Text("poolMoveDown")); err != nil {
 		t.Fatalf("reorder pool member down: %v", err)
 	}
+	clickConfigApply(t, m, view)
 	waitPhaseB(t, func() bool {
 		return reflect.DeepEqual(f.cfgSnapshot().Pools["daily"].Models, []string{"p2/m2", "p1/m1"})
 	})
@@ -140,6 +150,7 @@ func TestModelPoolsUICreateReorderDefaultSetupAndInUseGuard(t *testing.T) {
 	if err := view.Click(m.Text("poolSetDefaultBtn")); err != nil {
 		t.Fatalf("set pool default: %v", err)
 	}
+	clickConfigApply(t, m, view)
 	waitPhaseB(t, func() bool {
 		return f.cfgSnapshot().Model == "@daily"
 	})
@@ -207,6 +218,7 @@ func TestDeclarativeRoutesAndEditablePeopleModelsOnReposPage(t *testing.T) {
 	if err := view.Click("@heavy"); err != nil {
 		t.Fatalf("pick @heavy pool for alice: %v", err)
 	}
+	clickConfigApply(t, m, view)
 	waitPhaseB(t, func() bool {
 		saved := f.cfgSnapshot()
 		return len(saved.People) == 1 && saved.People[0].Model == "@heavy"
@@ -227,6 +239,7 @@ func TestDeclarativeRoutesAndEditablePeopleModelsOnReposPage(t *testing.T) {
 	if err := view.Click("+ " + m.Text("routeCreateBtn")); err != nil {
 		t.Fatalf("create route: %v", err)
 	}
+	clickConfigApply(t, m, view)
 	waitPhaseB(t, func() bool {
 		return len(f.cfgSnapshot().Routes) == 1
 	})

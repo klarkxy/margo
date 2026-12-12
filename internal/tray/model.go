@@ -456,6 +456,7 @@ type Model struct {
 	cfgDirty          bool
 	cfgEditRev        uint64
 	cfgSavedKey       string
+	cfgApplyErr       error // guarded by mu
 	providerAddDone   bool
 	cfgBase           store.Config
 	cfgRevision       string
@@ -490,6 +491,7 @@ type Model struct {
 	providerKeyEditing     map[string]bool
 	providerKeyInputs      map[string]string
 	providerKeySaved       map[string]bool
+	providerKeyFailures    map[string]string // guarded by mu
 	providerAddKey         string
 	providerModelCache     map[string][]llm.ProviderModel
 	providerModelErrs      map[string]error

@@ -137,6 +137,10 @@ func TestReposPageShowsEffectiveDiscoveredStateAndMaterializesExclude(t *testing
 	if err := tester.Click(m.Text("repoWatchExclude")); err != nil {
 		t.Fatalf("click never review: %v", err)
 	}
+	if len(f.cfg.Repos) != 0 {
+		t.Fatal("excluding repository saved without applying")
+	}
+	clickConfigApply(t, m, tester)
 	waitForRepoConfigSave(t, redraw)
 	if len(m.cfgForm.Repos) != 1 || m.cfgForm.Repos[0].Name != "klarkxy/ds-dot" || m.cfgForm.Repos[0].EffectiveWatchMode() != store.RepoWatchExclude {
 		t.Fatalf("exclude did not materialize exclude config: %#v", m.cfgForm.Repos)

@@ -106,7 +106,7 @@ func TestModelPickerWritesProviderQualifiedSlashModelID(t *testing.T) {
 
 func TestInvalidLegacySelectionNoticeAndOneClickFix(t *testing.T) {
 	cfg := store.DefaultConfig()
-	cfg.Providers = []store.ProviderConfig{{Name: "magpie"}}
+	cfg.Providers = []store.ProviderConfig{{Name: "magpie", BaseURL: "http://127.0.0.1:3425/v1"}}
 	cfg.Model = "klarkxy/deepseek-v4.1-flash"
 	m, f := phaseBFixture(t, cfg)
 	f.providerModels = map[string][]llm.ProviderModel{"magpie": {{ID: "klarkxy/deepseek-v4.1-flash"}}}
@@ -124,6 +124,10 @@ func TestInvalidLegacySelectionNoticeAndOneClickFix(t *testing.T) {
 	if m.cfgForm.Model != fixed {
 		t.Fatalf("fixed model %q", m.cfgForm.Model)
 	}
+	if f.cfgSnapshot().Model != cfg.Model {
+		t.Fatal("model fix saved without Apply")
+	}
+	clickConfigApply(t, m, view)
 	waitPhaseB(t, func() bool { return f.cfgSnapshot().Model == fixed })
 }
 
