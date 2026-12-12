@@ -380,7 +380,7 @@ func (m *Model) attemptRow(c *ui.Context, attempt engine.AttemptView, canCancel,
 						}
 					} else if canRetry {
 						if dohnaButtonSmall(c, m.Text("retry"), variantPrimary).Clicked() {
-							m.runSuggestion(suggestRetry, repo, number)
+							m.runRetry(repo, number, attempt.ID)
 						}
 					}
 				}
