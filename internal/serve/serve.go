@@ -394,6 +394,11 @@ func configLoaders(startup store.Config, startupRevision string, logw io.Writer)
 		if err == nil && revision == store.MissingConfigRevision && hadConfigFile {
 			return lastGood, revision, errors.New("config.json is missing")
 		}
+		if err == nil && hadConfigFile {
+			if checkErr := store.ValidateModelTransition(lastGood, cfg); checkErr != nil {
+				return lastGood, revision, checkErr
+			}
+		}
 		if err == nil {
 			lastGood = cfg
 			hadConfigFile = revision != store.MissingConfigRevision
@@ -431,6 +436,11 @@ func configLoaders(startup store.Config, startupRevision string, logw io.Writer)
 		Save: func(cfg store.Config, revision string) (string, error) {
 			mu.Lock()
 			defer mu.Unlock()
+			if hadConfigFile {
+				if err := store.ValidateModelTransition(lastGood, cfg); err != nil {
+					return "", err
+				}
+			}
 			next, err := store.SaveConfigAtRevision(cfg, revision)
 			if err == nil {
 				lastGood = cfg

@@ -150,3 +150,27 @@ func TestPoolsAndRoutesValidationAndMatching(t *testing.T) {
 		t.Fatalf("expected unknown pool error, got %v", err)
 	}
 }
+
+func TestRevisionSaveRejectsRemovingProviderUsedByUnchangedPool(t *testing.T) {
+	t.Cleanup(SetConfigDirForTest(t.TempDir()))
+	cfg := DefaultConfig()
+	cfg.Model = "@daily"
+	cfg.Providers = []ProviderConfig{{Name: "primary", BaseURL: "https://primary.example/v1"}}
+	cfg.Pools = map[string]PoolConfig{"daily": {Models: []string{"primary/model"}}}
+	if _, err := SaveConfigAtRevision(cfg, MissingConfigRevision); err != nil {
+		t.Fatal(err)
+	}
+	_, rev, err := LoadConfigRevision()
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := cfg
+	next.Providers = nil
+	if _, err := SaveConfigAtRevision(next, rev); err == nil || !strings.Contains(err.Error(), `unknown model provider "primary"`) {
+		t.Fatalf("provider removal error = %v", err)
+	}
+	got, after, err := LoadConfigRevision()
+	if err != nil || after != rev || len(got.Providers) != 1 {
+		t.Fatalf("rejected save changed storage: %v, %q, %v", got, after, err)
+	}
+}

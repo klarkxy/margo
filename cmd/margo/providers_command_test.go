@@ -146,7 +146,19 @@ func TestProvidersCLIAddSetKeyListTestAndRemove(t *testing.T) {
 		t.Fatalf("claude protocol override: %#v", cfg.Models)
 	}
 
-	// 5. Remove provider cleans up keyring
+	// 5. Refuse removal until the provider's active references are cleared.
+	out.Reset()
+	errBuf.Reset()
+	if code := runProvidersIO([]string{"remove", "upstream"}, nil, &out, &errBuf); code == 0 || !strings.Contains(errBuf.String(), "unknown model provider") {
+		t.Fatalf("referenced provider removal exit %d: %s", code, errBuf.String())
+	}
+	if _, err := secret.Get("upstream"); err != nil {
+		t.Fatalf("rejected removal lost the provider key: %v", err)
+	}
+	cfg.Model, cfg.People[0].Model = "", ""
+	if err := store.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
 	out.Reset()
 	errBuf.Reset()
 	if code := runProvidersIO([]string{"remove", "upstream"}, nil, &out, &errBuf); code != 0 {

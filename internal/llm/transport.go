@@ -8,7 +8,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
 
 	"github.com/klarkxy/margo/internal/providerurl"
@@ -86,13 +85,4 @@ func checkRedirectPolicy(req *http.Request, via []*http.Request) error {
 		return &redirectPolicyError{msg: fmt.Sprintf("blocked cross-origin redirect from %s://%s to %s://%s", origin.Scheme, origin.Host, req.URL.Scheme, req.URL.Host)}
 	}
 	return nil
-}
-
-func allowLocalMagpieEnv() bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv("MARGO_ALLOW_LOCAL_MAGPIE"))) {
-	case "1", "true", "yes":
-		return true
-	default:
-		return false
-	}
 }
