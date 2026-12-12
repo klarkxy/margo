@@ -60,6 +60,11 @@ var stringTable = map[string]map[string]string{
 		"pollRateLimited":       "GitHub API 限流",
 		"pollRateLimitReset":    "GitHub API 限流（%s 重置）",
 
+		"rerunCurrentConfig":     "按当前配置重跑",
+		"retryNoLongerAvailable": "原任务已不是当前可重试的任务，请刷新后再试。",
+		"qEnqueueSubmitting":     "正在入队…",
+		"qEnqueueFailed":         "入队失败：%s",
+
 		"startService":     "启动服务",
 		"pause":            "暂停轮询",
 		"resume":           "恢复轮询",
@@ -523,6 +528,11 @@ var stringTable = map[string]map[string]string{
 		"pollRateLimited":       "GitHub API レート制限",
 		"pollRateLimitReset":    "GitHub API レート制限（%s にリセット）",
 
+		"rerunCurrentConfig":     "現在の設定で再実行",
+		"retryNoLongerAvailable": "元のタスクは再試行できません。更新してからもう一度お試しください。",
+		"qEnqueueSubmitting":     "追加中…",
+		"qEnqueueFailed":         "追加できませんでした：%s",
+
 		"startService":     "サービス起動",
 		"pause":            "監視を一時停止",
 		"resume":           "監視を再開",
@@ -985,6 +995,11 @@ var stringTable = map[string]map[string]string{
 		"pollAffected":          "Failed owners: %d, failed repos: %d, skipped repos: %d",
 		"pollRateLimited":       "GitHub API rate limited",
 		"pollRateLimitReset":    "GitHub limit reset %s",
+
+		"rerunCurrentConfig":     "Rerun with current settings",
+		"retryNoLongerAvailable": "The original attempt is no longer the retryable attempt. Refresh and try again.",
+		"qEnqueueSubmitting":     "Queuing…",
+		"qEnqueueFailed":         "Could not enqueue: %s",
 
 		"startService":     "Start service",
 		"pause":            "Pause polling",

@@ -312,7 +312,10 @@ func (m *Model) queueAttempt(c *ui.Context, attempt engine.AttemptView, title st
 				}
 				if repo != "" && canRetry {
 					if dohnaButtonSmall(c, m.Text("retry"), variantPrimary).Clicked() {
-						m.runSuggestion(suggestRetry, repo, number)
+						m.runRetry(repo, number, attempt.ID)
+					}
+					if dohnaButtonSmall(c, m.Text("rerunCurrentConfig"), variantSecondary).Clicked() {
+						m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, repo, number, "") })
 					}
 				}
 			})
@@ -626,7 +629,7 @@ func (m *Model) addRepository(c *ui.Context, pal dohnaPalette) {
 								m.cfgForm.Repos = append(m.cfgForm.Repos, repo)
 								m.cfgForm.NewRepoName = ""
 								m.cfgForm.NewRepoPath = ""
-								m.repoQuery = ""
+								m.clearRepoQuery()
 								m.autoSaveForm()
 							} else {
 								_ = m.record(fmt.Errorf("watched repo requires owner/repo and local path"))
@@ -726,15 +729,22 @@ func (m *Model) repositoryList(c *ui.Context, pal dohnaPalette, rows []repoRow) 
 	}
 	dohnaSectionHeader(c, fmt.Sprintf(m.Text("repoListCount"), len(rows), watchedCount), m.Text("cfgReposSec"), true)
 
-	if len(rows) == 0 {
+	if len(rows) == 0 && m.repoQuery == "" {
 		m.sidebarEmpty(c, m.Text("emptyRepos"))
 		return
 	}
 
+	before := m.repoQuery
 	m.searchBox(c, &m.repoQuery, "searchRepos")
+	if before != m.repoQuery {
+		m.repoShortcutQuery = false
+	}
 	rows = filterRepoRows(rows, m.repoQuery)
 	if len(rows) == 0 {
 		m.sidebarEmpty(c, m.Text("noMatches"))
+		if m.repoQuery != "" && dohnaButtonSmall(c, m.Text("clearFilters"), variantCyan).Clicked() {
+			m.clearRepoQuery()
+		}
 		return
 	}
 	removeIdx := -1
@@ -1491,6 +1501,9 @@ func (m *Model) settingsPage(c *ui.Context) {
 				default:
 					if m.modelTab == modelsPools {
 						m.ensureProviderStatuses()
+						if notice := m.invalidModelSelectionNotice(); notice != "" {
+							ui.Text(c, notice).FontSize(11.5).Bold().TextColor(dohnaCoral).MaxLines(3)
+						}
 						m.configModelPoolsSection(c, pal)
 					} else {
 						m.configSubModel(c)

@@ -1,7 +1,6 @@
 package tray
 
 import (
-	"context"
 	"fmt"
 	"strings"
 	"sync"
@@ -161,34 +160,13 @@ func (m *Model) setupLinks(c *ui.Context) {
 	})
 }
 
-type reviewResult struct {
-	ref string
-	err error
-}
-
-// Only the view goroutine owns the form. A result can arrive after leaving
-// the page, so report it in place without navigating away from another PR.
-func (m *Model) submitReview(ref string) {
-	if m.enqueueResult != nil {
-		return
-	}
-	result := make(chan reviewResult, 1)
-	m.enqueueResult = result
-	m.enqueueError, m.enqueueSuccess = "", ""
-	effort, full := m.enqueueModeParams()
-	intensity := intensityChoice(m.enqueueIntensityIdx)
-	m.Run(func(ctx context.Context) error {
-		err := m.EnqueueCustom(ctx, ref, "", effort, intensity, full)
-		result <- reviewResult{ref: ref, err: err}
-		return err
-	})
-}
-
 func (m *Model) manualReview(c *ui.Context) {
 	pal := dohnaPal(c)
 	cfg, _ := m.ConfigAndMetrics()
 	repos := cfg.Config.Repos
-	if m.enqueueResult == nil {
+	before := m.manualEnqueueForm()
+	busy := m.manualEnqueueBusy()
+	if !busy {
 		valid := false
 		for _, r := range repos {
 			if r.Name == m.selectedEnqRepo {
@@ -203,33 +181,19 @@ func (m *Model) manualReview(c *ui.Context) {
 			}
 		}
 	}
-	select {
-	case result := <-m.enqueueResult:
-		m.enqueueResult = nil
-		if result.err != nil {
-			m.enqueueError = firstLine(result.err.Error())
-		} else {
-			m.enqueueSuccess = result.ref
-			m.enqueuePR = ""
-		}
-	default:
-	}
-	busy := m.enqueueResult != nil
 	ui.Scroll(c).Grow(1).Key("manual-review").Children(func() {
 		ui.Column(c).FillWidth().MaxWidth(820).AlignSelf(ui.Center).Padding(20).Gap(16).Children(func() {
 			dohnaSectionHeader(c, "PR", m.Text("qEnqueueTitle"), true)
 			ui.Column(c).FillWidth().Padding(20).Gap(14).Draw(func(p *ui.Painter, r ui.Rect) {
 				drawChamferSurface(p, r, 12, pal.Surface, pal.Border, dohnaYellow, accentTop, 3, false, true, pal.StripeB)
 			}).Children(func() {
-				old := m.enqueuePR
 				ui.Text(c, m.Text("refHint")).FontSize(13).Bold().TextColor(pal.Text)
 				input := ui.TextInputBase(c, &m.enqueuePR).
 					AutoFocus().ReadOnly(busy).FillWidth().Padding(12).
 					Placeholder(m.Text("qPRPlaceholder")).Background(pal.InputBg).
 					Border(1, pal.BorderStrong).FontSize(15).TextColor(pal.Text)
-				if old != m.enqueuePR {
-					m.enqueueError, m.enqueueSuccess = "", ""
-				}
+				// Consume typing and option edits before applying a completed request.
+				_ = input.Changed()
 				raw := strings.TrimSpace(m.enqueuePR)
 				if len(repos) > 0 && (raw == "" || isPositiveDigits(strings.TrimPrefix(raw, "#"))) {
 					ui.Row(c).Wrap().Gap(8).Children(func() {
@@ -243,16 +207,25 @@ func (m *Model) manualReview(c *ui.Context) {
 							}
 							if dohnaButtonSmall(c, r.Name, v).Disabled(busy).Clicked() {
 								m.selectedEnqRepo = r.Name
-								m.enqueueError = ""
 							}
 						}
 					})
 				}
-				ref := normalizePRRef(raw, m.selectedEnqRepo)
+				ui.Box(c).FillWidth().Height(1).Background(pal.Border)
+				ui.Text(c, m.Text("reviewMode")).FontSize(12).Bold().TextColor(pal.Muted)
+				dohnaSegmented(c, &m.enqueueModeIdx, []string{m.Text("modeSmart"), m.Text("modeDeep"), m.Text("modeFast")}, "wb-enq-mode")
+				ui.Text(c, m.Text("cfgIntensity")).FontSize(12).Bold().TextColor(pal.Muted)
+				dohnaSegmented(c, &m.enqueueIntensityIdx, m.intensityChoiceLabels(), "wb-enq-intensity")
+				if m.manualEnqueueForm() != before {
+					m.manualEnqueueEdited()
+				}
+				busy, enqueueErr := m.applyManualEnqueueResult()
+				raw = strings.TrimSpace(m.enqueuePR)
+				ref := normalizePRRef(strings.TrimSpace(m.enqueuePR), m.selectedEnqRepo)
 				_, _, _, err := gh.ParseRef(ref)
 				switch {
-				case m.enqueueError != "":
-					ui.Text(c, m.enqueueError).FontSize(13).TextColor(dohnaCoral)
+				case enqueueErr != nil:
+					ui.Text(c, firstLine(enqueueErr.Error())).FontSize(13).TextColor(dohnaCoral)
 				case m.enqueueSuccess != "":
 					ui.Row(c).Wrap().Gap(12).AlignItems(ui.Center).Children(func() {
 						ui.Text(c, fmt.Sprintf(m.Text("reviewRequested"), m.enqueueSuccess)).Bold().TextColor(pal.link())
@@ -267,11 +240,6 @@ func (m *Model) manualReview(c *ui.Context) {
 				case raw != "":
 					ui.Text(c, ref).FontSize(13).Bold().TextColor(pal.link())
 				}
-				ui.Box(c).FillWidth().Height(1).Background(pal.Border)
-				ui.Text(c, m.Text("reviewMode")).FontSize(12).Bold().TextColor(pal.Muted)
-				dohnaSegmented(c, &m.enqueueModeIdx, []string{m.Text("modeSmart"), m.Text("modeDeep"), m.Text("modeFast")}, "wb-enq-mode")
-				ui.Text(c, m.Text("cfgIntensity")).FontSize(12).Bold().TextColor(pal.Muted)
-				dohnaSegmented(c, &m.enqueueIntensityIdx, m.intensityChoiceLabels(), "wb-enq-intensity")
 				ui.Row(c).FillWidth().Wrap().Gap(12).AlignItems(ui.Center).Children(func() {
 					if dohnaButton(c, m.Text("cancel"), variantSecondary).Clicked() || c.Shortcut(0, ui.KeyEscape) {
 						m.enqueueAdvOpen = false
@@ -282,7 +250,9 @@ func (m *Model) manualReview(c *ui.Context) {
 					}
 					submit := dohnaButton(c, m.Text("qEnqueueBtn"), variantPrimary).Disabled(err != nil || busy)
 					if !busy && err == nil && (submit.Clicked() || input.Submitted()) {
-						m.submitReview(ref)
+						if action := m.prepareManualEnqueue(); action != nil {
+							m.Run(action)
+						}
 					}
 				})
 			})

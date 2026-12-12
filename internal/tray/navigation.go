@@ -71,6 +71,9 @@ func (m *Model) navigate(dest int) {
 		m.notification = m.notification.prOnly()
 		m.enqueueAdvOpen = false
 	case navRepositories:
+		if m.repoShortcutQuery {
+			m.clearRepoQuery()
+		}
 		m.activePage = PageRepos
 	case navModels:
 		m.activePage = PageConfig
@@ -91,7 +94,12 @@ func (m *Model) navigate(dest int) {
 func (m *Model) openRepoList(query string) {
 	m.repoTab = reposList
 	m.repoQuery = query
+	m.repoShortcutQuery = query != ""
 	m.SetActivePage(PageRepos)
+}
+
+func (m *Model) clearRepoQuery() {
+	m.repoQuery, m.repoShortcutQuery = "", false
 }
 
 // Keep page navigation outside scrollable content. Content has its own key

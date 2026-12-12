@@ -76,7 +76,7 @@ func TestManualReviewValidateRetryAndSubmit(t *testing.T) {
 	v.Frame()
 	v.Type("#42")
 	v.Key(0, ui.KeyEnter)
-	if !v.HasText(m.Text("refInvalid")) || m.enqueueResult != nil {
+	if !v.HasText(m.Text("refInvalid")) || m.manualEnqueueBusy() {
 		t.Fatalf("ambiguous repo was accepted: %q", v.Texts())
 	}
 	if err := v.Click("b/app"); err != nil {
@@ -99,8 +99,8 @@ func TestManualReviewValidateRetryAndSubmit(t *testing.T) {
 		v.Frame()
 	}
 	wait()
-	if m.enqueuePR != "#42" || m.enqueueError != "try again" || len(f.reviewRequests) != 1 {
-		t.Fatalf("failed request changed input or submitted twice: %q / %q / %d", m.enqueuePR, m.enqueueError, len(f.reviewRequests))
+	if m.enqueuePR != "#42" || m.enqueueFormError == nil || m.enqueueFormError.Error() != "try again" || len(f.reviewRequests) != 1 {
+		t.Fatalf("failed request changed input or submitted twice: %q / %q / %d", m.enqueuePR, m.enqueueFormError, len(f.reviewRequests))
 	}
 	f.reviewErr = nil
 	clickTestFieldPlaceholder(t, v, m.Text("qPRPlaceholder"))
@@ -208,5 +208,52 @@ func TestTickerNavigatesToScopedWork(t *testing.T) {
 	}
 	if m.ActivePage() != PageWorkbench || m.WBMode() != wbModePRs || m.filterTab != 3 || m.searchQuery != "" || m.enqueueAdvOpen {
 		t.Fatal("status shortcut did not show failed PRs")
+	}
+}
+
+func TestRepositoryShortcutFilterIsClearableAndDoesNotStick(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Repos = []store.RepoConfig{{Name: "o/current"}}
+	m := NewModel(&fakeClient{cfg: cfg, hasCfg: true})
+	if _, err := m.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	m.openRepoList("o/historical")
+	v := ui.NewTester(m.View, 1180, 760)
+	if !v.HasText(m.Text("noMatches")) {
+		t.Fatalf("expected missing historical repository: %q", v.Texts())
+	}
+	if err := v.Click(m.Text("clearFilters")); err != nil {
+		t.Fatal(err)
+	}
+	v.Frame()
+	if m.repoQuery != "" || !v.HasText("o/current") {
+		t.Fatalf("clearing filter did not restore repositories: %q", v.Texts())
+	}
+	m.openRepoList("o/historical")
+	m.navigate(navSettings)
+	m.navigate(navRepositories)
+	v.Frame()
+	if m.repoQuery != "" || !v.HasText("o/current") {
+		t.Fatalf("shortcut filter persisted across navigation: %q", v.Texts())
+	}
+	m.repoQuery = "current"
+	m.navigate(navSettings)
+	m.navigate(navRepositories)
+	if m.repoQuery != "current" {
+		t.Fatal("ordinary search was not retained")
+	}
+}
+
+func TestPoolsPageShowsInvalidDefaultModel(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Model = "missing/some-model"
+	m, _ := phaseBFixture(t, cfg)
+	m.navigate(navModels)
+	m.modelTab = modelsPools
+	v := ui.NewTester(m.View, 1180, 760)
+	notice := fmt.Sprintf(m.Text("invalidModelSelection"), cfg.Model, "missing")
+	if !v.HasText(notice) {
+		t.Fatalf("missing default-model warning: %q", v.Texts())
 	}
 }
