@@ -346,6 +346,7 @@ type cfgFieldEdit struct {
 	value       *string
 	commit      func()
 	dirtyBefore bool
+	lastEditRev uint64
 	seen        bool
 }
 
@@ -467,8 +468,11 @@ type Model struct {
 
 	cfgFormInit       bool
 	cfgDirty          bool
-	cfgEditRev        uint64
+	cfgEditRev        uint64 // protects all form inputs from stale snapshots
+	cfgDraftRev       uint64 // tracks only changes to the configuration submitted by Apply
 	cfgSavedKey       string
+	cfgApplyErr       error  // guarded by mu
+	cfgApplyErrRev    uint64 // guarded by mu
 	providerAddDone   bool
 	cfgBase           store.Config
 	cfgRevision       string
@@ -504,6 +508,9 @@ type Model struct {
 	providerKeyEditing     map[string]bool
 	providerKeyInputs      map[string]string
 	providerKeySaved       map[string]bool
+	providerKeyFailures    map[string]string // guarded by mu
+	providerAddErr         error             // guarded by mu
+	providerAddAttempt     uint64            // guarded by mu
 	providerAddKey         string
 	providerModelCache     map[string][]llm.ProviderModel
 	providerModelErrs      map[string]error
