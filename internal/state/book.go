@@ -288,20 +288,33 @@ func (b *Book) HasDraftForHead(owner, repo string, number int, head string) bool
 }
 
 func (b *Book) SaveDraft(d *store.Draft) error {
+	return b.saveDraftWithFinish(d, nil)
+}
+
+// SaveDraftWithAttemptFinish commits a successful draft and its journal handoff
+// in the same PR document. Recovery can replay an unacknowledged handoff.
+func (b *Book) SaveDraftWithAttemptFinish(d *store.Draft, finish AttemptEvent) error {
+	if finish.Ev != EvFinished || finish.ID == "" || finish.At.IsZero() || finish.Outcome != OutcomeSucceeded {
+		return fmt.Errorf("invalid draft completion event")
+	}
+	return b.saveDraftWithFinish(d, &finish)
+}
+
+func (b *Book) saveDraftWithFinish(d *store.Draft, finish *AttemptEvent) error {
 	if d == nil {
 		return fmt.Errorf("draft is nil")
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	saved := cloneDraft(*d)
-	if err := b.saveDraft(&saved); err != nil {
+	if err := b.saveDraft(&saved, finish); err != nil {
 		return err
 	}
 	*d = saved
 	return nil
 }
 
-func (b *Book) saveDraft(d *store.Draft) error {
+func (b *Book) saveDraft(d *store.Draft, finish *AttemptEvent) error {
 	if d.CreatedAt.IsZero() {
 		d.CreatedAt = b.now()
 	}
@@ -375,12 +388,56 @@ func (b *Book) saveDraft(d *store.Draft) error {
 		doc.Drafts = append(doc.Drafts, cloneDraft(*d))
 	}
 	sortDocDrafts(doc)
+	if finish != nil {
+		if doc.PendingAttemptFinishes == nil {
+			doc.PendingAttemptFinishes = make(map[string]AttemptEvent)
+		}
+		finish.PR = key.String()
+		finish.DraftID = d.ID
+		doc.PendingAttemptFinishes[finish.ID] = *finish
+	}
 	tx.dirty[key] = true
 	if err := tx.commit(); err != nil {
 		return err
 	}
 	b.ids[d.ID] = key
 	return nil
+}
+
+// PendingAttemptFinishes returns committed drafts whose completion journal write
+// may not have completed. The journal is reconciled before scheduling starts.
+func (b *Book) PendingAttemptFinishes() []AttemptEvent {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var events []AttemptEvent
+	for _, doc := range b.docs {
+		for _, event := range doc.PendingAttemptFinishes {
+			events = append(events, event)
+		}
+	}
+	sort.Slice(events, func(i, j int) bool {
+		if !events[i].At.Equal(events[j].At) {
+			return events[i].At.Before(events[j].At)
+		}
+		return events[i].ID < events[j].ID
+	})
+	return events
+}
+
+func (b *Book) AcknowledgeAttemptFinish(key PRKey, id string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	doc := b.docs[key]
+	if doc == nil {
+		return nil
+	}
+	if _, ok := doc.PendingAttemptFinishes[id]; !ok {
+		return nil
+	}
+	tx := b.tx()
+	delete(tx.doc(key).PendingAttemptFinishes, id)
+	tx.dirty[key] = true
+	return tx.commit()
 }
 
 func (b *Book) ClaimDraft(id string) (store.Draft, string, error) {
@@ -911,6 +968,17 @@ func (b *Book) SetPRFindingStatus(repo string, number int, findingID, status, he
 }
 
 func (b *Book) ListDraftSummaries(limit int, beforeCreatedAt int64, beforeID string) ([]store.DraftSummary, error) {
+	summaries, _, _ := b.listDraftSummaries(limit, beforeCreatedAt, beforeID, false)
+	return summaries, nil
+}
+
+// ListPendingDraftSummaries counts matching items before the cursor and page
+// limit are applied. The total is a point-in-time count of all pending drafts.
+func (b *Book) ListPendingDraftSummaries(limit int, beforeCreatedAt int64, beforeID string) ([]store.DraftSummary, int, string) {
+	return b.listDraftSummaries(limit, beforeCreatedAt, beforeID, true)
+}
+
+func (b *Book) listDraftSummaries(limit int, beforeCreatedAt int64, beforeID string, pendingOnly bool) ([]store.DraftSummary, int, string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	type item struct {
@@ -918,11 +986,19 @@ func (b *Book) ListDraftSummaries(limit int, beforeCreatedAt int64, beforeID str
 		posting bool
 	}
 	var items []item
+	totalPending := 0
 	nowMs := b.now().UnixMilli()
 	for _, doc := range b.docs {
 		for _, d := range doc.Drafts {
+			if pendingOnly {
+				if !store.NeedsDraftAttention(d.Status, d.PublishIntent != nil) {
+					continue
+				}
+				totalPending++
+			}
 			ms := d.CreatedAt.UnixMilli()
-			if beforeCreatedAt > 0 && !(ms < beforeCreatedAt || (ms == beforeCreatedAt && d.ID > beforeID)) {
+			if (beforeCreatedAt > 0 || pendingOnly && beforeID != "") &&
+				!(ms < beforeCreatedAt || (ms == beforeCreatedAt && d.ID > beforeID)) {
 				continue
 			}
 			items = append(items, item{draft: d, posting: b.claimActive(d.ID, nowMs)})
@@ -948,7 +1024,12 @@ func (b *Book) ListDraftSummaries(limit int, beforeCreatedAt int64, beforeID str
 		}
 		out = append(out, sum)
 	}
-	return out, nil
+	var next string
+	if pendingOnly && limit > 0 && len(items) > limit {
+		last := out[len(out)-1]
+		next = fmt.Sprintf("%d:%s", last.CreatedAt.UnixMilli(), last.ID)
+	}
+	return out, totalPending, next
 }
 
 func (b *Book) DraftsVersion() string {

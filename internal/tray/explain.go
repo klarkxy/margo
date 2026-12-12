@@ -156,7 +156,7 @@ func (m *Model) visibleSuggestions(ex explanation, view engine.PRView) (primary,
 func (m *Model) runSuggestion(s suggestion, repo string, number int) {
 	switch s {
 	case suggestRetry:
-		m.Run(func(ctx context.Context) error { return m.Retry(ctx, repo, number) })
+		m.runRetry(repo, number, "")
 	case suggestReviewNow:
 		intensity := intensityChoice(m.rerunIntensityIdx)
 		m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, repo, number, intensity) })
@@ -176,4 +176,8 @@ func (m *Model) runSuggestion(s suggestion, repo string, number int) {
 	case suggestPublish:
 		m.JumpToPublishSettings()
 	}
+}
+
+func (m *Model) runRetry(repo string, number int, attemptID string) {
+	m.Run(func(ctx context.Context) error { return m.Retry(ctx, repo, number, attemptID) })
 }

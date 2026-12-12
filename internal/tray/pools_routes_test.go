@@ -257,3 +257,38 @@ func TestDeclarativeRoutesAndEditablePeopleModelsOnReposPage(t *testing.T) {
 		t.Fatalf("route card summary missing in %q", joined)
 	}
 }
+
+func TestExistingRouteDoneWithoutEditsAndDraftSurvivesRefresh(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Routes = []store.RouteConfig{{Name: "route-before", Intensity: "light"}}
+	m, f := phaseBFixture(t, cfg)
+	m.SetActivePage(PageRepos)
+	view := ui.NewTester(m.View, 1180, 1800)
+	if err := view.Click(m.Text("routeEditBtn")); err != nil {
+		t.Fatal(err)
+	}
+	if err := view.Click(m.Text("routeDoneBtn")); err != nil {
+		t.Fatal(err)
+	}
+	view.Frame()
+	if m.cfgDirty || view.HasText(m.Text("cfgApplyChanges")) {
+		t.Fatal("opening a route and clicking Done marked the draft dirty")
+	}
+	if err := view.Click(m.Text("routeEditBtn")); err != nil {
+		t.Fatal(err)
+	}
+	clickTestFieldPlaceholder(t, view, "feicraft-ext")
+	view.Type("-edited")
+	view.Frame()
+	name := m.cfgForm.Routes[0].Name
+	if !m.cfgDirty || !strings.Contains(name, "-edited") || !view.HasText(m.Text("cfgApplyChanges")) {
+		t.Fatalf("route edit did not stage immediately: name=%q dirty=%v", name, m.cfgDirty)
+	}
+	if _, err := m.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	view.Frame()
+	if got := m.cfgForm.Routes[0].Name; got != name || f.cfgSnapshot().Routes[0].Name == name {
+		t.Fatalf("refresh lost or persisted a staged route edit: %q", got)
+	}
+}

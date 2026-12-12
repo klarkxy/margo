@@ -2932,6 +2932,15 @@ func TestAutoPostConfirmation(t *testing.T) {
 		t.Fatal("a failed save should leave auto-post off and display the reason")
 	}
 	click("cancel")
+	m.cfgForm.Concurrency = "5"
+	m.stageConfigEdit()
+	tester.Frame()
+	if m.configApplyError() != nil || m.ActionError() != nil || !tester.HasText(m.Text("cfgPendingChanges")) {
+		t.Fatal("cancelled auto-post failure leaked into the settings draft")
+	}
+	m.cfgForm.Concurrency = intToStr(m.cfgBase.Concurrency)
+	m.stageConfigEdit()
+	tester.Frame()
 	f.identityErr = errors.New("could not verify identity")
 	click("cfgAutoPost")
 	wait()
@@ -3221,6 +3230,9 @@ func TestStagedWatchPathsTrackCompletenessWithoutSaving(t *testing.T) {
 	m.cfgForm.Repos = []store.RepoConfig{{Name: "o/r", Path: "/", Watch: true}}
 	m.editingRepoPaths["o/r"] = true
 	m.stageConfigEdit()
+	if fc.saveCalls != 0 || m.cfgSaveSeq != 0 {
+		t.Fatal("staging should not persist the configuration")
+	}
 	if !m.cfgDirty {
 		t.Fatal("expected cfgDirty to remain true while repo path is being edited")
 	}

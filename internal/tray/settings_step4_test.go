@@ -2,7 +2,9 @@ package tray
 
 import (
 	"context"
+	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -355,6 +357,10 @@ func TestConfigApplyShowsFieldErrorThenAppliesCorrection(t *testing.T) {
 	if err := view.Click("3x"); err != nil {
 		t.Fatal(err)
 	}
+	view.Frame()
+	if view.HasText(want) || m.configApplyError() != nil || !view.HasText(m.Text("cfgPendingChanges")) {
+		t.Fatalf("correcting a field did not clear stale validation feedback: %q", view.Texts())
+	}
 	clickConfigApply(t, m, view)
 	select {
 	case <-redraw:
@@ -364,5 +370,108 @@ func TestConfigApplyShowsFieldErrorThenAppliesCorrection(t *testing.T) {
 	view.Frame()
 	if f.saveCalls != 1 || f.cfg.Concurrency != 3 || m.cfgDirty || view.HasText(want) || !view.HasText(m.Text("cfgApplied")) {
 		t.Fatalf("unexpected post-save state: calls=%d concurrency=%d dirty=%v texts=%q", f.saveCalls, f.cfg.Concurrency, m.cfgDirty, view.Texts())
+	}
+}
+
+func TestProviderOnboardingFailureStaysInItsForm(t *testing.T) {
+	m, f := settingsStep4Fixture(t, false)
+	m.SetActivePage(PageConfig)
+	m.SetConfigSubPage(ConfigSubModel)
+	_ = ui.Render(m.View, 1180, 1050, 1)
+	waitPhaseB(t, func() bool {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return m.providerStatusLoaded
+	})
+	m.cfgSavedKey = "configSaved"
+	view := ui.NewTester(m.View, 1180, 1050)
+	view.Frame()
+	if err := view.Click("+ " + m.Text("customProvider")); err != nil {
+		t.Fatal(err)
+	}
+	if err := view.Click(m.Text("cfgAddApplyProvider")); err != nil {
+		t.Fatal(err)
+	}
+	view.Frame()
+	errText := m.Text("cfgProviderNameInvalid")
+	if !view.HasText(errText) || !view.HasText(m.Text("cfgApplied")) || m.ActionError() != nil {
+		t.Fatalf("onboarding validation was not scoped: %q", view.Texts())
+	}
+	if err := view.Click(m.Text("cancel")); err != nil {
+		t.Fatal(err)
+	}
+	m.cfgForm.Concurrency = "5"
+	m.stageConfigEdit()
+	view.Frame()
+	if view.HasText(errText) || !view.HasText(m.Text("cfgPendingChanges")) || m.configApplyError() != nil {
+		t.Fatalf("onboarding error survived cancel: %q", view.Texts())
+	}
+	if f.saveCalls != 0 {
+		t.Fatal("invalid provider onboarding wrote configuration")
+	}
+}
+
+func TestConfigApplyIdentifiesInvalidProviderFromOtherSettingsPage(t *testing.T) {
+	m, f := settingsStep4Fixture(t, false)
+	m.SetActivePage(PageConfig)
+	m.SetConfigSubPage(ConfigSubReview)
+	view := ui.NewTester(m.View, 1180, 900)
+	m.cfgForm.Providers = []store.ProviderConfig{
+		{Name: "wrong-provider", BaseURL: "api.example.test/v1"},
+		{Name: "other-provider", BaseURL: "https://other.example.test/v1"},
+	}
+	m.stageConfigEdit()
+	clickConfigApply(t, m, view)
+	view.Frame()
+	want := fmt.Sprintf(m.Text("cfgApplyFailed"), `provider "wrong-provider": invalid base_url: missing host`)
+	if !strings.Contains(strings.Join(view.Texts(), " "), want) || !m.hasConfigFieldError("provider.url.wrong-provider") || f.saveCalls != 0 {
+		t.Fatalf("provider failure did not identify the field from another page: %q", view.Texts())
+	}
+}
+
+func TestRevertingASettingsChoiceClearsDirty(t *testing.T) {
+	m, f := settingsStep4Fixture(t, false)
+	m.SetActivePage(PageConfig)
+	m.SetConfigSubPage(ConfigSubReview)
+	view := ui.NewTester(m.View, 1180, 900)
+	if err := view.Click("3x"); err != nil {
+		t.Fatal(err)
+	}
+	view.Frame()
+	if !m.cfgDirty || !view.HasText(m.Text("cfgApplyChanges")) {
+		t.Fatal("new choice did not stage the edit")
+	}
+	if err := view.Click("2x"); err != nil {
+		t.Fatal(err)
+	}
+	view.Frame()
+	if m.cfgDirty || view.HasText(m.Text("cfgApplyChanges")) || f.saveCalls != 0 {
+		t.Fatal("reverting to baseline left the draft dirty or persisted it")
+	}
+}
+
+func TestUnchangedFocusedFieldDoesNotClearOtherDraftEdits(t *testing.T) {
+	m, f := settingsStep4Fixture(t, false)
+	m.SetActivePage(PageRepos)
+	view := ui.NewTester(m.View, 1180, 1300)
+	if err := view.Click("+"); err != nil {
+		t.Fatal(err)
+	}
+	m.cfgForm.NewRepoName, m.cfgForm.NewRepoPath = "acme/added", "/repos/added"
+	view.Frame()
+	clickTestFieldPlaceholder(t, view, "org-or-user")
+	if err := view.Click("+ " + m.Text("cfgAddRepo")); err != nil {
+		t.Fatal(err)
+	}
+	view.Frame()
+	if !m.cfgDirty || !view.HasText(m.Text("cfgApplyChanges")) || len(m.cfgForm.Repos) != 1 || f.saveCalls != 0 {
+		t.Fatalf("blur lost staged repository: dirty=%t repos=%#v", m.cfgDirty, m.cfgForm.Repos)
+	}
+	if _, err := m.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	view.Frame()
+	if len(m.cfgForm.Repos) != 1 || m.cfgForm.Repos[0].Name != "acme/added" {
+		t.Fatal("background refresh replaced the repository draft")
 	}
 }

@@ -338,6 +338,7 @@ type cfgFieldEdit struct {
 	value       *string
 	commit      func()
 	dirtyBefore bool
+	lastEditRev uint64
 	seen        bool
 }
 
@@ -358,6 +359,7 @@ type publishConfirmation struct {
 	kept     int
 	total    int
 	preview  string
+	login    string
 	drops    []string
 	posted   *store.PostRecord
 
@@ -440,6 +442,10 @@ type Model struct {
 	enqueueAdvOpen      bool
 	enqueueModeIdx      int
 	enqueueIntensityIdx int
+	enqueueFormRevision uint64 // Owned by the view; async results are handed back under mu.
+	enqueueFormError    error
+	enqueueInFlight     bool
+	enqueueResult       *manualEnqueueResult
 	rerunIntensityIdx   int
 	selectedEnqRepo     string
 	manualRepoOpen      bool
@@ -456,7 +462,8 @@ type Model struct {
 	cfgDirty          bool
 	cfgEditRev        uint64
 	cfgSavedKey       string
-	cfgApplyErr       error // guarded by mu
+	cfgApplyErr       error  // guarded by mu
+	cfgApplyErrRev    uint64 // guarded by mu
 	providerAddDone   bool
 	cfgBase           store.Config
 	cfgRevision       string
@@ -470,6 +477,7 @@ type Model struct {
 	confirmAutoPost   *autoPostConfirmation
 
 	confirmation       *publishConfirmation
+	discardPrompt      *discardConfirmation
 	posting            *publishConfirmation
 	draftGenerations   map[string]uint64
 	previewGeneration  uint64
@@ -492,6 +500,8 @@ type Model struct {
 	providerKeyInputs      map[string]string
 	providerKeySaved       map[string]bool
 	providerKeyFailures    map[string]string // guarded by mu
+	providerAddErr         error             // guarded by mu
+	providerAddAttempt     uint64            // guarded by mu
 	providerAddKey         string
 	providerModelCache     map[string][]llm.ProviderModel
 	providerModelErrs      map[string]error
@@ -984,7 +994,7 @@ func (m *Model) fullDraftFor(sum store.DraftSummary) (store.Draft, bool, error) 
 }
 
 func actionableDraft(draft store.DraftSummary, publishing map[string]bool) bool {
-	return !publishing[draft.ID] && (draft.Status == store.DraftOpen || draft.HasPublishIntent)
+	return !publishing[draft.ID] && store.NeedsDraftAttention(draft.Status, draft.HasPublishIntent)
 }
 
 func (m *Model) TrayState() State {
@@ -1350,10 +1360,36 @@ func (m *Model) Enqueue(ctx context.Context, repo string, number int, intensity 
 	return m.record(err)
 }
 
-func (m *Model) Retry(ctx context.Context, repo string, number int) error {
+func retryReviewParams(attempt engine.AttemptView) state.ReviewParams {
+	if attempt.Params == nil {
+		return state.ReviewParams{}
+	}
+	params := *attempt.Params
+	// Like CLI retry without --fresh, let the interrupted work resume.
+	params.Fresh = false
+	return params
+}
+
+func (m *Model) Retry(ctx context.Context, repo string, number int, expectedID string) error {
 	m.beginAction()
-	_, _, err := m.client.RequestReview(ctx, repo+"#"+fmt.Sprint(number), state.ReviewParams{}, "tray")
-	return m.record(err)
+	prs, err := m.client.PRs(ctx)
+	if err != nil {
+		return m.record(err)
+	}
+	_, _, _, drafts, _, _, _ := m.refreshSnapshot()
+	resolved := resolvedDrafts(drafts)
+	for _, view := range prs {
+		if !strings.EqualFold(view.Key.FullName(), repo) || view.Key.Number != number {
+			continue
+		}
+		last := view.Last
+		if last == nil || expectedID != "" && last.ID != expectedID || !canRetryAttempt(*last, view, resolved) {
+			break
+		}
+		_, _, err := m.client.RequestReview(ctx, view.Key.String(), retryReviewParams(*last), "tray")
+		return m.record(err)
+	}
+	return m.record(errors.New(m.Text("retryNoLongerAvailable")))
 }
 
 func (m *Model) Cancel(ctx context.Context, repo string, number int) error {
@@ -1362,19 +1398,7 @@ func (m *Model) Cancel(ctx context.Context, repo string, number int) error {
 }
 
 func (m *Model) DiscardDraft(ctx context.Context, id string) error {
-	if m.isPostingDraft(id) {
-		return nil
-	}
-	m.draftOpMu.Lock()
-	defer m.draftOpMu.Unlock()
-	m.beginAction()
-	if err := m.client.DiscardDraft(ctx, id); err != nil {
-		return m.record(err)
-	}
-	m.mu.Lock()
-	m.finishDraftLocked(id)
-	m.mu.Unlock()
-	return nil
+	return m.discardDraft(ctx, id, nil)
 }
 
 func (m *Model) finishDraftLocked(id string) {
@@ -1382,6 +1406,9 @@ func (m *Model) finishDraftLocked(id string) {
 	m.draftGenerations[id]++
 	if m.confirmation != nil && m.confirmation.draftID == id {
 		m.confirmation = nil
+	}
+	if m.discardPrompt != nil && m.discardPrompt.draftID == id {
+		m.discardPrompt = nil
 	}
 }
 
@@ -1399,7 +1426,7 @@ func (m *Model) hasRelevantErrorPR() bool {
 	_, _, prs, drafts, _, _, _ := m.refreshSnapshot()
 	resolved := resolvedDrafts(drafts)
 	for _, view := range prs {
-		if relevantError(view, resolved) {
+		if view.Last != nil && canRetryAttempt(*view.Last, view, resolved) {
 			return true
 		}
 	}
@@ -1416,10 +1443,10 @@ func (m *Model) RetryAll(ctx context.Context) error {
 	resolved := resolvedDrafts(drafts)
 	var errs []error
 	for _, view := range prs {
-		if !relevantError(view, resolved) {
+		if view.Last == nil || !canRetryAttempt(*view.Last, view, resolved) {
 			continue
 		}
-		if _, _, err := m.client.RequestReview(ctx, view.Key.String(), state.ReviewParams{}, "tray"); err != nil {
+		if _, _, err := m.client.RequestReview(ctx, view.Key.String(), retryReviewParams(*view.Last), "tray"); err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", view.Key.String(), err))
 		}
 	}

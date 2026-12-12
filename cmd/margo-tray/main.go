@@ -86,7 +86,7 @@ func (h *clientHolder) Drafts(ctx context.Context) ([]store.DraftSummary, error)
 	if e != nil {
 		return nil, e
 	}
-	return c.Drafts(ctx)
+	return c.DraftsForTray(ctx)
 }
 func (h *clientHolder) DraftPreview(ctx context.Context, id string, drop []string) (store.Draft, string, error) {
 	c, e := h.get()

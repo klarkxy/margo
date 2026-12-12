@@ -549,7 +549,6 @@ func (m *Model) configRoutesSection(c *ui.Context, pal dohnaPalette) {
 							}
 							if editing {
 								delete(m.routeEditing, editKey)
-								m.stageConfigEdit()
 							} else {
 								m.routeEditing[editKey] = true
 							}
@@ -587,15 +586,15 @@ func (m *Model) configRoutesSection(c *ui.Context, pal dohnaPalette) {
 						reposCSV := strings.Join(route.Repos, ", ")
 						authorsCSV := strings.Join(route.Authors, ", ")
 						if dohnaField(c, m.Text("routeNameLabel"), &route.Name, "feicraft-ext").Changed() {
-							m.cfgEditRev++
+							m.stageConfigEdit()
 						}
 						if dohnaField(c, m.Text("routeReposLabel"), &reposCSV, "Fei-Craft/*, !Fei-Craft/legacy-*").Changed() {
 							route.Repos = splitCSV(reposCSV)
-							m.cfgEditRev++
+							m.stageConfigEdit()
 						}
 						if dohnaField(c, m.Text("routeAuthorsLabel"), &authorsCSV, "CONTRIBUTOR, @*bot*").Changed() {
 							route.Authors = splitCSV(authorsCSV)
-							m.cfgEditRev++
+							m.stageConfigEdit()
 						}
 						m.routeRoleQuickChips(c, &authorsCSV, func(next string) {
 							route.Authors = splitCSV(next)

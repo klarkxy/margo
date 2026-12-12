@@ -286,7 +286,10 @@ func (m *Model) queueAttemptCard(c *ui.Context, attempt engine.AttemptView, canI
 				}
 				if repo != "" && canRetry {
 					if dohnaButtonSmall(c, m.Text("retry"), variantPrimary).Clicked() {
-						m.runSuggestion(suggestRetry, repo, number)
+						m.runRetry(repo, number, attempt.ID)
+					}
+					if dohnaButtonSmall(c, m.Text("rerunCurrentConfig"), variantSecondary).Clicked() {
+						m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, repo, number, "") })
 					}
 				}
 			})
@@ -332,6 +335,9 @@ func (m *Model) cfgField(c *ui.Context, key, label string, value *string, placeh
 	}
 	if changed {
 		m.markConfigEdited()
+		if entry != nil {
+			entry.lastEditRev = m.cfgEditRev
+		}
 	}
 	if !focused && entry != nil {
 		delete(m.cfgActiveFields, key)
@@ -1670,6 +1676,7 @@ func (m *Model) configModelProviderSidebar(c *ui.Context, pal dohnaPalette, orde
 			}).Clicked() {
 				m.selectedProvider = name
 				m.customProvOpen = false
+				m.resetProviderAddError()
 				m.ensureProviderModels(name, false)
 			}
 		}
@@ -1699,6 +1706,7 @@ func (m *Model) configModelProviderSidebar(c *ui.Context, pal dohnaPalette, orde
 						tplVariant = variantCyan
 					}
 					if dohnaButtonStyled(c, "+ "+providerTemplateLabels[i], tplVariant, 7, 2.5, 10.5).Clicked() {
+						m.resetProviderAddError()
 						if m.customProvOpen && activeTemplate == tpl.Name {
 							m.customProvOpen = false
 						} else {
@@ -1712,6 +1720,7 @@ func (m *Model) configModelProviderSidebar(c *ui.Context, pal dohnaPalette, orde
 					customVariant = variantCyan
 				}
 				if dohnaButtonStyled(c, "+ "+m.Text("customProvider"), customVariant, 7, 2.5, 10.5).Clicked() {
+					m.resetProviderAddError()
 					if m.customProvOpen && activeTemplate == "custom" {
 						m.customProvOpen = false
 					} else {
@@ -1742,14 +1751,16 @@ func (m *Model) configModelAddForm(c *ui.Context, pal dohnaPalette) {
 			ui.Column(c).Grow(1).Gap(3).Children(func() {
 				if dohnaField(c, m.Text("providerName"), &m.cfgForm.NewProvName, "openai").Changed() {
 					m.cfgEditRev++
+					m.resetProviderAddError()
 				}
-				m.configFieldError(c, "provider.add.name")
+				m.renderProviderAddError(c, "provider.add.name")
 			})
 			ui.Column(c).Grow(1).Gap(3).Children(func() {
 				if dohnaField(c, "Base URL", &m.cfgForm.NewProvURL, "https://api.openai.com/v1").Changed() {
 					m.cfgEditRev++
+					m.resetProviderAddError()
 				}
-				m.configFieldError(c, "provider.add.url")
+				m.renderProviderAddError(c, "provider.add.url")
 			})
 		})
 		addKey := m.providerAddKey
@@ -1767,6 +1778,7 @@ func (m *Model) configModelAddForm(c *ui.Context, pal dohnaPalette) {
 		if protoIdx != prevProto {
 			m.cfgForm.NewProvProto = protocols[protoIdx]
 			m.cfgEditRev++
+			m.resetProviderAddError()
 		}
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
 			ui.Text(c, m.Text("advancedToggle")).FontSize(11).Bold().TextColor(pal.Muted)
@@ -1777,8 +1789,9 @@ func (m *Model) configModelAddForm(c *ui.Context, pal dohnaPalette) {
 		})
 		if m.providerAddAdvanced && dohnaField(c, m.Text("providerKeyEnvName"), &m.cfgForm.NewProvKeyEnv, "OPENAI_API_KEY").Changed() {
 			m.cfgEditRev++
+			m.resetProviderAddError()
 		}
-		m.configFieldError(c, "provider.add")
+		m.renderProviderAddError(c, "provider.add")
 		if m.cfgDirty {
 			ui.Text(c, m.Text("cfgProviderApplyFirst")).FontSize(10.5).TextColor(pal.Muted).MaxLines(2)
 		}
@@ -1786,6 +1799,7 @@ func (m *Model) configModelAddForm(c *ui.Context, pal dohnaPalette) {
 			ui.Spacer(c)
 			if dohnaButtonSmall(c, m.Text("cancel"), variantSecondary).Clicked() {
 				m.customProvOpen = false
+				m.resetProviderAddError()
 				m.providerAddKey = ""
 				m.cfgForm.NewProvName, m.cfgForm.NewProvProto, m.cfgForm.NewProvURL, m.cfgForm.NewProvKeyEnv = "", "", "", ""
 			}

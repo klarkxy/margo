@@ -135,13 +135,14 @@ type FindingEntry struct {
 }
 
 type PRDoc struct {
-	Key      PRKey          `json:"-"`
-	Repo     string         `json:"repo"`
-	Number   int            `json:"number"`
-	Tracked  bool           `json:"tracked,omitempty"`
-	Request  *Request       `json:"request,omitempty"`
-	Drafts   []store.Draft  `json:"drafts"`
-	Findings []FindingEntry `json:"findings"`
+	Key                    PRKey                   `json:"-"`
+	Repo                   string                  `json:"repo"`
+	Number                 int                     `json:"number"`
+	Tracked                bool                    `json:"tracked,omitempty"`
+	Request                *Request                `json:"request,omitempty"`
+	Drafts                 []store.Draft           `json:"drafts"`
+	Findings               []FindingEntry          `json:"findings"`
+	PendingAttemptFinishes map[string]AttemptEvent `json:"pending_attempt_finishes,omitempty"`
 }
 
 type Usage struct {

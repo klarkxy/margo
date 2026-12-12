@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -470,6 +471,7 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 		!pending.explicit && (pending.recovered || !m.cfgFormInit || !m.cfgDirty))
 	if apply {
 		m.cfgFormGen++
+		m.cfgApplyErr = nil
 	}
 	m.mu.Unlock()
 
@@ -516,6 +518,7 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 		}
 		if pending.explicit && !pending.saved {
 			m.customProvOpen = false
+			m.resetProviderAddError()
 			m.poolAddOpen = false
 			m.routeAddOpen = false
 			m.providerAddKey = ""
@@ -535,17 +538,24 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 func (m *Model) configApplyError() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.cfgApplyErrRev != m.cfgEditRev {
+		return nil
+	}
 	return m.cfgApplyErr
 }
 
-func (m *Model) recordConfigApplyError(err error) error {
+func (m *Model) recordConfigApplyError(err error, editRev uint64) {
 	m.mu.Lock()
 	m.cfgApplyErr = err
+	m.cfgApplyErrRev = editRev
 	m.mu.Unlock()
-	return m.record(err)
 }
 
 func (m *Model) prepareConfigSave(cfg store.Config, revision string) func(context.Context) error {
+	return m.prepareConfigSaveWithFeedback(cfg, revision, false)
+}
+
+func (m *Model) prepareConfigSaveWithFeedback(cfg store.Config, revision string, apply bool) func(context.Context) error {
 	editRev := m.cfgEditRev
 	m.cfgSavedKey = ""
 	m.mu.Lock()
@@ -558,12 +568,15 @@ func (m *Model) prepareConfigSave(cfg store.Config, revision string) func(contex
 		m.pendingCfg = nil
 	}
 	m.mu.Unlock()
-	return func(ctx context.Context) error { return m.saveConfig(ctx, cfg, revision, seq, formGen, editRev) }
+	return func(ctx context.Context) error { return m.saveConfig(ctx, cfg, revision, seq, formGen, editRev, apply) }
 }
 
-func (m *Model) saveConfig(ctx context.Context, cfg store.Config, revision string, seq, formGen, editRev uint64) error {
+func (m *Model) saveConfig(ctx context.Context, cfg store.Config, revision string, seq, formGen, editRev uint64, apply bool) (saveErr error) {
 	defer func() {
 		m.mu.Lock()
+		if apply && saveErr != nil && seq == m.cfgSaveSeq && formGen == m.cfgFormGen {
+			m.cfgApplyErr, m.cfgApplyErrRev = saveErr, editRev
+		}
 		if m.cfgSaveInFlight > 0 {
 			m.cfgSaveInFlight--
 		}
@@ -585,11 +598,11 @@ func (m *Model) saveConfig(ctx context.Context, cfg store.Config, revision strin
 	repair := m.canRepairConfigLocked(expected)
 	m.mu.Unlock()
 	if loadErr != nil && !repair {
-		return m.recordConfigApplyError(loadErr)
+		return loadErr
 	}
 	snap, err := m.client.SaveConfig(ctx, cfg, expected)
 	if err != nil {
-		return m.recordConfigApplyError(err)
+		return err
 	}
 	m.mu.Lock()
 	previousProviders := m.configSnap.Config.Providers
@@ -864,11 +877,21 @@ func (m *Model) markConfigEdited() {
 	m.cfgEditRev++
 	m.cfgDirty = true
 	m.cfgSavedKey = ""
+	m.mu.Lock()
+	m.cfgApplyErr = nil
+	m.mu.Unlock()
 }
 
 // Stage edits without writing configuration, including on Enter, blur, and navigation.
 func (m *Model) stageConfigEdit() {
 	m.markConfigEdited()
+	if m.cfgFormInit && !m.cfgRecovery && !m.hasIncompleteWatchedRepo() && !m.configSaveInFlight() {
+		draft, draftErr := m.cfgForm.toConfig(m.cfgBase)
+		baseline, baselineErr := newConfigForm(m.cfgBase).toConfig(m.cfgBase)
+		if draftErr == nil && baselineErr == nil && reflect.DeepEqual(draft, baseline) {
+			m.cfgDirty = false
+		}
+	}
 }
 
 func (m *Model) finishRepoPathEdit(repo store.RepoConfig) {
@@ -902,8 +925,14 @@ func (m *Model) finishCfgFieldEdit(entry *cfgFieldEdit, value string) {
 		entry.commit()
 		return
 	}
-	if value == entry.start && !entry.dirtyBefore && !m.hasIncompleteWatchedRepo() && !m.cfgRecovery {
+	// Only clear dirtiness for this field's own reverted edit. An unchanged
+	// field losing focus must not undo another control's edit in the same frame.
+	if value == entry.start && !entry.dirtyBefore && entry.lastEditRev != 0 &&
+		entry.lastEditRev == m.cfgEditRev && !m.hasIncompleteWatchedRepo() && !m.cfgRecovery && !m.configSaveInFlight() {
 		m.cfgDirty = false
+		m.mu.Lock()
+		m.cfgApplyErr = nil
+		m.mu.Unlock()
 	}
 }
 
@@ -934,12 +963,12 @@ func validateConfigDraft(cfg store.Config) error {
 			continue
 		}
 		if d, err := time.ParseDuration(entry.value); err != nil || d < 0 || entry.positive && d == 0 {
-			return fieldConfigError(entry.field, fmt.Errorf("invalid duration %q", entry.value))
+			return fieldConfigError(entry.field, fmt.Errorf("invalid %s duration %q", entry.field, entry.value))
 		}
 	}
 	for _, provider := range cfg.Providers {
 		if _, err := providerurl.Validate(provider.BaseURL); err != nil {
-			return fieldConfigError("provider.url."+provider.Name, err)
+			return fieldConfigError("provider.url."+provider.Name, fmt.Errorf("provider %q: %w", provider.Name, err))
 		}
 	}
 	return nil
@@ -957,11 +986,12 @@ func (m *Model) saveForm() {
 	if err == nil {
 		err = validateConfigDraft(cfg)
 	}
+	editRev := m.cfgEditRev
 	if err != nil {
-		_ = m.recordConfigApplyError(err)
+		m.recordConfigApplyError(err, editRev)
 		return
 	}
-	m.Run(m.prepareConfigSave(cfg, m.cfgRevision))
+	m.Run(m.prepareConfigSaveWithFeedback(cfg, m.cfgRevision, true))
 }
 
 func allDisplayRoles(raw string) []string {

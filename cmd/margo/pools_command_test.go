@@ -135,6 +135,15 @@ func TestPoolsCLIRoutesExplainAndDoctorPoolProbe(t *testing.T) {
 	}
 	out.Reset()
 	errBuf.Reset()
+	if code := runPoolsIO([]string{"remove", "daily"}, &out, &errBuf); code == 0 || !strings.Contains(errBuf.String(), "repos[0].model") {
+		t.Fatalf("pool removal with repository reference exit %d: %s", code, errBuf.String())
+	}
+	cfg.Repos[0].Model = ""
+	if err := store.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
 	if code := runPoolsIO([]string{"remove", "daily"}, &out, &errBuf); code != 0 {
 		t.Fatalf("pools remove after unreferencing exit %d: %s", code, errBuf.String())
 	}

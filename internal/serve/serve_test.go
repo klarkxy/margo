@@ -447,3 +447,38 @@ func TestConfigLoadersRaw(t *testing.T) {
 		t.Fatalf("UnknownConfigKeys = %+v, %v", unknown, err)
 	}
 }
+
+func TestConfigReloadKeepsLastGoodWhenProviderReferenceBreaks(t *testing.T) {
+	dir := t.TempDir()
+	t.Cleanup(store.SetConfigDirForTest(dir))
+	path := filepath.Join(dir, "config.json")
+	valid := `{"model_selections_migrated":true,"model":"upstream/model","providers":[{"name":"upstream","base_url":"https://upstream.example/v1"}]}`
+	if err := os.WriteFile(path, []byte(valid), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	startup, rev, err := store.LoadConfigRevision()
+	if err != nil {
+		t.Fatal(err)
+	}
+	loadRuntime, file, loadForPost := configLoaders(startup, rev, io.Discard)
+	broken := `{"model_selections_migrated":true,"model":"upstream/model"}`
+	if err := os.WriteFile(path, []byte(broken), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := loadRuntime(); err != nil || len(got.Providers) != 1 {
+		t.Fatalf("runtime lost last good config: %v, %v", got, err)
+	}
+	got, brokenRev, err := file.Load()
+	if !errors.Is(err, store.ErrInvalidConfig) || brokenRev == rev || len(got.Providers) != 1 {
+		t.Fatalf("config view = %v, revision %q, error %v", got, brokenRev, err)
+	}
+	if _, err := loadForPost(); !errors.Is(err, store.ErrInvalidConfig) {
+		t.Fatalf("strict reload should reject broken reference: %v", err)
+	}
+	if _, err := file.Save(startup, brokenRev); err != nil {
+		t.Fatalf("repair did not save: %v", err)
+	}
+	if _, err := loadForPost(); err != nil {
+		t.Fatalf("strict reload did not recover: %v", err)
+	}
+}

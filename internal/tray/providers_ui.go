@@ -197,10 +197,36 @@ func (m *Model) providerNames() []string {
 	return names
 }
 
+func (m *Model) resetProviderAddError() uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.providerAddErr = nil
+	m.providerAddAttempt++
+	return m.providerAddAttempt
+}
+
+func (m *Model) recordProviderAddError(attempt uint64, field string, err error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if attempt == m.providerAddAttempt {
+		m.providerAddErr = fieldConfigError(field, err)
+	}
+}
+
+func (m *Model) renderProviderAddError(c *ui.Context, key string) {
+	m.mu.Lock()
+	err, _ := m.providerAddErr.(*configFieldError)
+	m.mu.Unlock()
+	if err != nil && err.field == key {
+		ui.Text(c, err.Error()).FontSize(11).TextColor(dohnaCoral).MaxLines(3)
+	}
+}
+
 func (m *Model) addProviderWithOptionalKey() {
 	if m.cfgDirty || m.configSaveInFlight() {
 		return
 	}
+	attempt := m.resetProviderAddError()
 	provider := store.ProviderConfig{
 		Name:      strings.TrimSpace(m.cfgForm.NewProvName),
 		Protocol:  strings.TrimSpace(m.cfgForm.NewProvProto),
@@ -208,17 +234,17 @@ func (m *Model) addProviderWithOptionalKey() {
 		APIKeyEnv: strings.TrimSpace(m.cfgForm.NewProvKeyEnv),
 	}
 	if provider.Name == "" || strings.Contains(provider.Name, "/") {
-		_ = m.recordConfigApplyError(fieldConfigError("provider.add.name", errors.New(m.Text("cfgProviderNameInvalid"))))
+		m.recordProviderAddError(attempt, "provider.add.name", errors.New(m.Text("cfgProviderNameInvalid")))
 		return
 	}
 	for _, existing := range m.cfgForm.Providers {
 		if strings.EqualFold(existing.Name, provider.Name) {
-			_ = m.recordConfigApplyError(fieldConfigError("provider.add.name", fmt.Errorf("provider %q already exists", provider.Name)))
+			m.recordProviderAddError(attempt, "provider.add.name", fmt.Errorf("provider %q already exists", provider.Name))
 			return
 		}
 	}
 	if _, err := providerurl.Validate(provider.BaseURL); err != nil {
-		_ = m.recordConfigApplyError(fieldConfigError("provider.add.url", err))
+		m.recordProviderAddError(attempt, "provider.add.url", err)
 		return
 	}
 	key := m.providerAddKey
@@ -231,8 +257,10 @@ func (m *Model) addProviderWithOptionalKey() {
 	save := m.prepareConfigSave(cfg, m.cfgRevision)
 	m.Run(func(ctx context.Context) error {
 		if err := save(ctx); err != nil {
-			return m.recordConfigApplyError(fieldConfigError("provider.add", err))
+			m.recordProviderAddError(attempt, "provider.add", err)
+			return err
 		}
+		m.recordProviderKeyFailure(provider.Name, "")
 		var keyErr error
 		if strings.TrimSpace(key) != "" {
 			if _, err := m.client.SetProviderKey(ctx, provider.Name, key); err != nil {
@@ -258,6 +286,7 @@ func (m *Model) removeProvider(index int) {
 	m.cfgForm.Providers = append(m.cfgForm.Providers[:index], m.cfgForm.Providers[index+1:]...)
 	delete(m.providerKeyInputs, name)
 	delete(m.providerKeyEditing, name)
+	m.recordProviderKeyFailure(name, "")
 	delete(m.cfgActiveFields, "provider.url."+name)
 	m.stageConfigEdit()
 }
