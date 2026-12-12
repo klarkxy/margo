@@ -200,6 +200,10 @@ func TestDiscardChangesWhileEditingTextFieldDoesNotAutoSave(t *testing.T) {
 		t.Fatal(err)
 	}
 	view := ui.NewTester(m.View, 1180, 760)
+	if err := view.Click(m.Text("cfgWho")); err != nil {
+		t.Fatal(err)
+	}
+	view.Frame()
 	clickTestFieldPlaceholder(t, view, "org-or-user")
 	view.Type(", bob")
 	view.Frame()
@@ -233,6 +237,10 @@ func TestNavigatingAwayFromFocusedCfgFieldAutoSaves(t *testing.T) {
 		}
 	}
 	view := ui.NewTester(m.View, 1180, 760)
+	if err := view.Click(m.Text("cfgWho")); err != nil {
+		t.Fatal(err)
+	}
+	view.Frame()
 	clickTestFieldPlaceholder(t, view, "org-or-user")
 	view.Type(", bob")
 	view.Frame()

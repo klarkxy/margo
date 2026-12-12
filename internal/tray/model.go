@@ -425,14 +425,26 @@ type Model struct {
 	drops          map[string]map[string]bool
 	expanded       map[string]bool
 
-	activePage   int
-	cfgSubPage   int
-	themeMode    int
-	sidebarWidth float32
-	searchQuery  string
-	filterTab    int
-	wbMode       int
-	queueFilter  int
+	repoTab          int
+	modelTab         int
+	telemetryTab     int
+	lastSettingsSub  int
+	lastReviewMode   int
+	historyDraft     string
+	activePage       int
+	cfgSubPage       int
+	themeMode        int
+	sidebarWidth     float32
+	searchQuery      string
+	repoQuery        string
+	filterTab        int
+	wbMode           int
+	queueFilter      int
+	compactDetail    bool
+	dismissedReceipt string
+	enqueueResult    chan reviewResult
+	enqueueError     string
+	enqueueSuccess   string
 
 	enqueuePR           string
 	enqueueModel        string

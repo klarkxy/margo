@@ -25,131 +25,154 @@ func (m *Model) detail(c *ui.Context, allGroups, filtered []RepoGroup) {
 			item.HTMLURL = target.pullURL()
 		}
 	} else {
-		lookup := allGroups
-		if m.WBMode() == wbModePRs {
-			lookup = filtered
-		}
 		var exact bool
-		item, exact = selectedItem(m, lookup)
+		item, exact = selectedItem(m, filtered)
 		if !exact && item.Repo != "" {
 			m.Select(item.Repo, item.Number)
 		}
 	}
 	showObject := target != nil && (target.loading || target.draft != nil || target.attempt != nil)
 
-	ui.Scroll(c).Fill().Background(pal.Canvas).Children(func() {
-		ui.Column(c).Padding(20, 24, 28, 24).Gap(18).Children(func() {
-			if showObject {
-				m.notificationObject(c, target)
-				return
-			}
-			if target != nil {
-				if target.notice != "" {
-					ui.Text(c, m.Text(target.notice)).Bold().TextColor(pal.Text)
-				}
-				if item.Repo == "" {
-					ui.Text(c, prRef(target.repo, target.number)).FontSize(16).Bold().TextColor(pal.Text)
-					ui.Link(c, m.Text("openGitHub"), item.HTMLURL).TextColor(dohnaCyan)
+	if item.Summary.ID != m.historyDraft || showObject {
+		m.historyDraft = ""
+	}
+	scrollKey := prRef(item.Repo, item.Number)
+	if showObject {
+		scrollKey = "notification:" + target.pullURL()
+	}
+	ui.Column(c).Fill().MinHeight(0).Children(func() {
+		ui.Scroll(c).Key("review:" + scrollKey).Grow(1).MinHeight(0).Background(pal.Canvas).Children(func() {
+			ui.Column(c).Padding(20, 24, 28, 24).Gap(18).Children(func() {
+				if showObject {
+					m.notificationObject(c, target)
 					return
 				}
-			}
-
-			if item.Repo == "" {
-				emptyMsg := m.Text("empty")
-				if len(allGroups) > 0 {
-					emptyMsg = m.Text("noMatches")
-				}
-				m.detailEmptyHeroWithMsg(c, emptyMsg)
-				return
-			}
-
-			key := fmt.Sprintf("detail:%s#%d", item.Repo, item.Number)
-			ui.Column(c).Key(key).Gap(16).Transition(dohnaPanelTransition).Children(func() {
-				var fullLoaded bool
-				var fullErr error
-				if item.HasDraft {
-					var full store.Draft
-					full, fullLoaded, fullErr = m.fullDraftFor(item.Summary)
-					if fullLoaded {
-						item.Draft = full
-						item.HasFullDraft = true
+				if target != nil {
+					if target.notice != "" {
+						ui.Text(c, m.Text(target.notice)).Bold().TextColor(pal.Text)
+					}
+					if item.Repo == "" {
+						ui.Text(c, prRef(target.repo, target.number)).FontSize(16).Bold().TextColor(pal.Text)
+						ui.Link(c, m.Text("openGitHub"), item.HTMLURL).TextColor(pal.link())
+						return
 					}
 				}
-				m.heroPRCard(c, item)
-				m.attemptList(c, item)
-				recentID, recent := m.recentPublishFeedback(item.Repo, item.Number)
-				if len(item.PendingDrafts) != 0 {
-					ui.Text(c, m.Text("reconciliationPending")).FontSize(13).TextColor(pal.Text)
-					for _, pending := range item.PendingDrafts {
-						feedback := m.publishFeedbackForDraft(pending)
-						ui.Row(c).Key("reconcile:" + pending.ID).Gap(8).AlignItems(ui.Center).Children(func() {
-							if dohnaButton(c, m.Text("reconcileDraft"), variantSecondary).Clicked() {
-								m.Run(m.publishPreviewAction(pending.ID, pending.PublishIntentID))
+
+				if target == nil && m.WBMode() == wbModeInbox {
+					m.previousReceipt(c, item)
+				}
+				if item.Repo == "" {
+					msg := "empty"
+					if m.WBMode() == wbModeInbox {
+						status, _, _, _, _, _ := m.Snapshot()
+						if len(allGroups) > 0 {
+							msg = "inboxEmpty"
+						}
+						for _, access := range status.RepoAccess {
+							if repoAccessActionable(access) {
+								msg = "attnAccess"
+								break
 							}
-							ui.Text(c, pending.ID).FontSize(12).TextColor(pal.Dim)
-							m.reviewReceiptLink(c, feedback.ReviewID, feedback.HTMLURL)
-						})
-						feedback.ReviewID = 0
-						m.warningsView(c, pending.ID, feedback)
-						if recentID == pending.ID {
-							recentID = ""
+						}
+					} else if len(allGroups) > 0 {
+						msg = "noMatches"
+					}
+					m.emptyReview(c, msg)
+					return
+				}
+
+				key := fmt.Sprintf("detail:%s#%d", item.Repo, item.Number)
+				ui.Column(c).Key(key).Gap(16).Transition(dohnaPanelTransition).Children(func() {
+					var fullLoaded bool
+					var fullErr error
+					if item.HasDraft {
+						var full store.Draft
+						full, fullLoaded, fullErr = m.fullDraftFor(item.Summary)
+						if fullLoaded {
+							item.Draft = full
+							item.HasFullDraft = true
 						}
 					}
-				}
-				if item.HasDraft {
-					switch {
-					case fullErr != nil:
-						ui.Text(c, fullErr.Error()).FontSize(12).TextColor(dohnaCoral)
-					case fullLoaded:
-						m.draftView(c, item)
-					default:
-						ui.Text(c, m.Text("notificationLoading")).FontSize(12).TextColor(pal.Dim)
+					m.heroPRCard(c, item)
+					recentID, recent := m.recentPublishFeedback(item.Repo, item.Number)
+					if len(item.PendingDrafts) != 0 {
+						ui.Text(c, m.Text("reconciliationPending")).FontSize(13).TextColor(pal.Text)
+						for _, pending := range item.PendingDrafts {
+							feedback := m.publishFeedbackForDraft(pending)
+							ui.Row(c).Key("reconcile:" + pending.ID).Gap(8).AlignItems(ui.Center).Children(func() {
+								if dohnaButton(c, m.Text("reconcileDraft"), variantSecondary).Clicked() {
+									m.Run(m.publishPreviewAction(pending.ID, pending.PublishIntentID))
+								}
+								ui.Text(c, pending.ID).FontSize(12).TextColor(pal.Dim)
+								m.reviewReceiptLink(c, feedback.ReviewID, feedback.HTMLURL)
+							})
+							feedback.ReviewID = 0
+							m.warningsView(c, pending.ID, feedback)
+							if recentID == pending.ID {
+								recentID = ""
+							}
+						}
 					}
-				}
-				if recentID != "" {
-					m.warningsView(c, recentID, recent)
-				}
+					if m.reviewSections(c, item) {
+						return
+					}
+					if item.HasDraft {
+						switch {
+						case fullErr != nil:
+							ui.Text(c, fullErr.Error()).FontSize(12).TextColor(dohnaCoral)
+							if dohnaButtonSmall(c, m.Text("retry"), variantCyan).AlignSelf(ui.Start).Clicked() {
+								m.requestFullDraft(item.Summary)
+							}
+						case fullLoaded:
+							m.draftView(c, item)
+						default:
+							ui.Text(c, m.Text("notificationLoading")).FontSize(12).TextColor(pal.Dim)
+						}
+					}
+					if recentID != "" {
+						m.warningsView(c, recentID, recent)
+					}
+					if len(item.Attempts) > 0 && !item.HasDraft {
+						dohnaSectionHeader(c, fmt.Sprint(len(item.Attempts)), m.Text("attempts"), true)
+						m.attemptList(c, item)
+					}
+				})
 			})
 		})
+		if item.HasFullDraft && !showObject && m.historyDraft != item.Summary.ID {
+			m.draftActions(c, item)
+		}
 	})
 }
 
-func (m *Model) detailEmptyHeroWithMsg(c *ui.Context, msg string) {
+// Publishing can remove a PR from the inbox. Keep the receipt attributed
+// to the original PR even when another item has taken its place.
+func (m *Model) previousReceipt(c *ui.Context, current PRItem) {
+	m.mu.Lock()
+	repo, number, id := m.postFeedbackRepo, m.postFeedbackNumber, m.postFeedbackDraft
+	if id == "" || id == m.dismissedReceipt || (repo == current.Repo && number == current.Number) {
+		m.mu.Unlock()
+		return
+	}
+	result := m.publishFeedbackLocked(id, nil)
+	m.mu.Unlock()
+	if result.ReviewID == 0 && len(result.Warnings) == 0 {
+		return
+	}
 	pal := dohnaPal(c)
-	ui.Column(c).
-		FillWidth().
-		Padding(26).
-		Gap(12).
-		Draw(func(p *ui.Painter, r ui.Rect) {
-			drawChamferSurface(p, r, 16, pal.Surface, pal.Border, dohnaMagenta, accentTop, 3, false, true, pal.StripeA)
-		}).
-		Children(func() {
-			ui.Text(c, msg).FontSize(22).Bold().TextColor(pal.Text)
-			switch msg {
-			case m.Text("empty"):
-				ui.Text(c, m.Text("emptyHint")).FontSize(12.5).TextColor(pal.Muted).MaxLines(3)
-				ui.Row(c).FillWidth().Gap(10).Wrap().Padding(4, 0, 0, 0).Children(func() {
-					if dohnaButton(c, m.Text("customLinkToggle"), variantPrimary).Clicked() {
-						m.enqueueAdvOpen = true
-					}
-					if dohnaButton(c, m.Text("navRepos"), variantCyan).Clicked() {
-						m.SetActivePage(PageRepos)
-					}
-					if dohnaButton(c, m.Text("subModel"), variantSecondary).Clicked() {
-						m.SetActivePage(PageConfig)
-						m.SetConfigSubPage(ConfigSubModel)
-					}
-				})
-			case m.Text("noMatches"):
-				ui.Text(c, m.Text("noMatchesHint")).FontSize(12.5).TextColor(pal.Muted).MaxLines(2)
-				ui.Row(c).FillWidth().Gap(10).Wrap().Padding(4, 0, 0, 0).Children(func() {
-					if dohnaButton(c, m.Text("clearFilters"), variantCyan).Clicked() {
-						m.searchQuery = ""
-						m.filterTab = 0
-					}
-				})
+	ui.Column(c).Key("receipt:"+id).FillWidth().Padding(12).Gap(6).Background(pal.Surface).BorderWidth(3, 0, 0, 0).BorderColor(dohnaCyan).Children(func() {
+		ui.Row(c).FillWidth().Wrap().AlignItems(ui.Center).Gap(10).Children(func() {
+			ui.Text(c, prRef(repo, number)).Bold().FontSize(12).TextColor(pal.Text)
+			m.reviewReceiptLink(c, result.ReviewID, result.HTMLURL)
+			ui.Spacer(c)
+			if dohnaButtonSmall(c, "X", variantSecondary).Label(m.Text("dismissReceipt")).Clicked() {
+				m.dismissedReceipt = id
 			}
 		})
+		for _, warning := range result.Warnings {
+			ui.Text(c, warning).FontSize(12).TextColor(pal.Text)
+		}
+	})
 }
 
 func (m *Model) explanationBlock(c *ui.Context, ex explanation, view engine.PRView, repo string, number int, isError, omitReviewNow bool) {
@@ -201,7 +224,7 @@ func (m *Model) heroPRCard(c *ui.Context, item PRItem) {
 		}).
 		Children(func() {
 			ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, fmt.Sprintf("%s#%d", item.Repo, item.Number)).FontSize(13).Bold().TextColor(dohnaCyan)
+				ui.Text(c, fmt.Sprintf("%s#%d", item.Repo, item.Number)).FontSize(13).Bold().TextColor(pal.link())
 				if text := badgeText(m, item.Badge); text != "" {
 					bBg, bFg := dohnaBadgeColors(pal, item.Badge)
 					dohnaSticker(c, text, bBg, bFg, -1.5)
@@ -218,8 +241,8 @@ func (m *Model) heroPRCard(c *ui.Context, item PRItem) {
 					ui.Text(c, fullReason).FontSize(12).Bold().TextColor(pal.Muted)
 				}
 				ui.Spacer(c)
-				if item.HasDraft {
-					m.publishButton(c, item.Summary.ID)
+				if item.HeadSHA != "" {
+					ui.Text(c, item.HeadSHA[:min(7, len(item.HeadSHA))]).FontSize(11.5).TextColor(pal.Muted).Tooltip(item.HeadSHA)
 				}
 				if prCanCancel(item.View) {
 					if dohnaButtonSmall(c, m.Text("cancel"), variantDanger).Clicked() {
@@ -234,7 +257,7 @@ func (m *Model) heroPRCard(c *ui.Context, item PRItem) {
 						Border(1, pal.BorderStrong).
 						FontSize(11.5).
 						Bold().
-						TextColor(dohnaCyan)
+						TextColor(pal.link())
 				}
 			})
 
@@ -247,7 +270,7 @@ func (m *Model) heroPRCard(c *ui.Context, item PRItem) {
 			}
 
 			closed := prIsClosed(item.View)
-			showRerunRow := !closed && !item.hasCurrentHeadDraftWork()
+			showRerunRow := !closed && !item.hasCurrentHeadDraftWork() && item.View.Running == nil && !prQueuedOrRetrying(item.View)
 			if item.Badge == BadgeError && item.View.Last != nil {
 				m.explanationBlock(c, explainAttemptError(*item.View.Last), item.View, item.Repo, item.Number, true, showRerunRow)
 			} else if closed || showRerunRow {
@@ -257,7 +280,7 @@ func (m *Model) heroPRCard(c *ui.Context, item PRItem) {
 			}
 
 			if showRerunRow {
-				ui.Row(c).Gap(10).Padding(4, 0, 0, 0).AlignItems(ui.Center).Children(func() {
+				ui.Row(c).FillWidth().Wrap().Gap(10).Padding(4, 0, 0, 0).AlignItems(ui.Center).Children(func() {
 					intensity := intensityChoice(m.rerunIntensityIdx)
 					if item.Badge == BadgeManual {
 						if dohnaButton(c, m.Text("manualTrigger")+" ->", variantPrimary).Clicked() {
@@ -356,10 +379,10 @@ func (m *Model) attemptRow(c *ui.Context, attempt engine.AttemptView, canCancel,
 			drawChamferSurface(p, r, 8, pal.Surface, pal.Border, accent, accentLeft, 3.5, false, false, ui.Transparent)
 		}).
 		Children(func() {
-			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
 				ui.Row(c).Gap(5).AlignItems(ui.Center).Children(func() {
 					if attemptRunning(attempt) && m.WindowVisible() {
-						ui.Spinner(c).Size(11, 11).TextColor(dohnaCyan)
+						ui.Spinner(c).Size(11, 11).TextColor(pal.link())
 					}
 					dohnaSticker(c, attemptStatusText(m, attempt), statusBg, statusFg, 0).Tooltip(attempt.ID)
 				})
@@ -431,19 +454,8 @@ func showNoAutoPost(attempt engine.AttemptView) bool {
 func (m *Model) draftView(c *ui.Context, item PRItem) {
 	draft := item.Draft
 	droppedSet := dropSet(m.draftDropList(draft))
-	keptCount, postableTotal := postableCounts(draft.Findings, droppedSet)
-
-	ui.Column(c).FillWidth().Gap(12).Children(func() {
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(8).Children(func() {
-			dohnaSectionHeader(c, fmt.Sprintf("#%d", item.Number), m.Text("findings"), false)
-			if postableTotal > 0 {
-				dohnaStickerShadow(c, fmt.Sprintf(m.Text("keptCount"), keptCount, postableTotal), dohnaYellow, dohnaInk, dohnaMagenta, 0)
-				if dohnaButtonSmall(c, m.Text("keepAll"), variantSecondary).Clicked() {
-					m.SetAllDroppedExceptBugs(draft.ID, draft.Findings, false)
-				}
-			}
-		})
-
+	ui.Column(c).FillWidth().Gap(10).Children(func() {
+		dohnaSectionHeader(c, fmt.Sprint(len(draft.Findings)), m.Text("findings"), false)
 		for _, f := range draft.Findings {
 			f := f
 			kept := isPostableKind(f.Kind) && !droppedSet[f.ID]
@@ -469,7 +481,7 @@ func (m *Model) findingCard(c *ui.Context, draftID string, f finding.Finding, ke
 	pal := dohnaPal(c)
 	kBg, kFg, barCol := findingKindColors(f.Kind)
 	cardBg := pal.Surface
-	if !kept {
+	if !kept && isPostableKind(f.Kind) {
 		cardBg = pal.CanvasDim
 		barCol = pal.Dim
 	}
@@ -484,19 +496,25 @@ func (m *Model) findingCard(c *ui.Context, draftID string, f finding.Finding, ke
 			drawChamferSurface(p, r, 10, cardBg, pal.Border, barCol, accentLeft, 4, false, false, ui.Transparent)
 		}).
 		Children(func() {
-			kindLabel := m.Text("kindTip")
+			kindLabel := m.Text("investigate")
 			if f.Kind == finding.KindBug || f.Kind == finding.KindSecurity {
 				kindLabel = m.Text("kindDefect")
 			}
 			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
 				dohnaSticker(c, kindLabel, kBg, kFg, 0)
+				if f.Severity != "" {
+					ui.Text(c, strings.ToUpper(string(f.Severity))).FontSize(10.5).Bold().TextColor(pal.Muted)
+				}
 				if f.Path != "" {
-					dohnaCodePill(c, fmt.Sprintf("%s:%d-%d", f.Path, f.StartLine, f.EndLine))
+					ref := fmt.Sprintf("%s:%d-%d", f.Path, f.StartLine, f.EndLine)
+					ui.Text(c, ref).FontSize(11.5).Bold().TextColor(pal.link()).MaxLines(1).Ellipsis("...").Tooltip(ref)
 				}
 				ui.Spacer(c)
-				if canManage && isPostableKind(f.Kind) {
+				if !isPostableKind(f.Kind) {
+					dohnaSticker(c, m.Text("localOnly"), pal.InputBg, pal.Muted, 0)
+				} else if canManage {
 					keepLbl := m.Text("keepBtn")
-					keepVar := variantPrimary
+					keepVar := variantCyan
 					if !kept {
 						keepLbl = m.Text("skippedBtn")
 						keepVar = variantSecondary
@@ -510,11 +528,14 @@ func (m *Model) findingCard(c *ui.Context, draftID string, f finding.Finding, ke
 			})
 
 			titleCol := pal.Text
-			if !kept {
+			if !kept && isPostableKind(f.Kind) {
 				titleCol = pal.Muted
 			}
 			ui.Text(c, f.Title).FontSize(14).Bold().TextColor(titleCol)
 
+			if f.Scenario == "" && len(f.Evidence) == 0 && f.Example == "" && f.Fix == "" {
+				return
+			}
 			open := m.IsExpanded(f.ID)
 			cp := ui.CollapsibleBase(c, &open)
 			cp.Trigger.
@@ -545,7 +566,7 @@ func (m *Model) findingCard(c *ui.Context, draftID string, f finding.Finding, ke
 						}
 						if len(f.Evidence) > 0 {
 							ui.Column(c).FillWidth().Gap(4).Children(func() {
-								ui.Text(c, m.Text("evidence")).FontSize(11).Bold().TextColor(dohnaCyan)
+								ui.Text(c, m.Text("evidence")).FontSize(11).Bold().TextColor(pal.link())
 								for _, ev := range f.Evidence {
 									ui.Row(c).Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
 										dohnaCodePill(c, fmt.Sprintf("%s:%d-%d", ev.Path, ev.StartLine, ev.EndLine))
@@ -605,15 +626,16 @@ func (m *Model) rechecksAndButtons(c *ui.Context, item PRItem) {
 			})
 	}
 
-	ui.Row(c).FillWidth().Gap(12).Padding(4, 0, 0, 0).AlignItems(ui.Center).Children(func() {
-		m.publishButton(c, draft.ID)
-		if item.canRerunDraft() && dohnaButtonStyled(c, m.Text("rerun"), variantMagenta, 16, 9, 13).Clicked() {
-			intensity := intensityChoice(m.rerunIntensityIdx)
-			m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, item.Repo, item.Number, intensity) })
-		}
-		ui.Text(c, m.Text("cfgIntensity")).FontSize(11).Bold().TextColor(pal.Muted).NoWrap()
-		dohnaSegmented(c, &m.rerunIntensityIdx, m.intensityChoiceLabels(), "draft-rerun-intensity")
-	})
+	if item.canRerunDraft() && item.hasCurrentHeadDraftWork() && item.View.Running == nil && !prQueuedOrRetrying(item.View) {
+		ui.Row(c).FillWidth().Wrap().Gap(10).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, m.Text("cfgIntensity")).FontSize(11).Bold().TextColor(pal.Muted)
+			dohnaSegmented(c, &m.rerunIntensityIdx, m.intensityChoiceLabels(), "draft-rerun-intensity")
+			if dohnaButtonSmall(c, m.Text("rerun"), variantSecondary).Clicked() {
+				intensity := intensityChoice(m.rerunIntensityIdx)
+				m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, item.Repo, item.Number, intensity) })
+			}
+		})
+	}
 	// Keep destructive actions outside the publish and rerun action row.
 	ui.Row(c).FillWidth().Padding(8, 0, 0, 0).Children(func() {
 		ui.Spacer(c)
@@ -623,10 +645,21 @@ func (m *Model) rechecksAndButtons(c *ui.Context, item PRItem) {
 	})
 }
 
-func (m *Model) publishButton(c *ui.Context, draftID string) {
-	if dohnaButtonStyled(c, m.Text("publish")+" ->", variantPrimary, 18, 9, 13).Disabled(m.isPostingDraft(draftID)).Clicked() {
-		m.Run(m.publishPreviewAction(draftID, ""))
-	}
+func (m *Model) draftActions(c *ui.Context, item PRItem) {
+	pal := dohnaPal(c)
+	draft := item.Draft
+	kept, total := m.postableCounts(draft)
+	busy := m.isPostingDraft(draft.ID)
+	ui.Row(c).Key("actions:"+draft.ID).FillWidth().Wrap().Shrink(0).AlignItems(ui.Center).Padding(12, 18, 15, 18).Gap(12).Background(pal.Surface).BorderWidth(1, 0, 0, 0).BorderColor(pal.BorderStrong).Children(func() {
+		dohnaStickerShadow(c, fmt.Sprintf(m.Text("keptCount"), kept, total), dohnaYellow, dohnaInk, dohnaMagenta, 0)
+		if kept < total && dohnaButtonSmall(c, m.Text("keepAll"), variantSecondary).Disabled(busy).Clicked() {
+			m.SetAllDroppedExceptBugs(draft.ID, draft.Findings, false)
+		}
+		ui.Spacer(c)
+		if dohnaButton(c, m.Text("previewHint")+" ->", variantPrimary).Disabled(busy).Clicked() {
+			m.Run(m.publishPreviewAction(draft.ID, ""))
+		}
+	})
 }
 
 func (m *Model) warningsView(c *ui.Context, draftID string, result runner.PostResult) {
@@ -687,9 +720,10 @@ func (m *Model) publishDialog(c *ui.Context) {
 	}
 	ui.DialogBase(c, &open, func(backdrop, panel ui.Element) {
 		backdrop.Background(dohnaInk.Alpha(0.76))
+		w, h := c.Size()
 		panel.
-			Width(820).
-			Height(600).
+			Width(min(820, w-24)).
+			Height(min(600, h-24)).
 			Background(pal.Surface).
 			Border(2, dohnaMagenta).
 			Shadow(6, 6, 0, 0, dohnaYellow).

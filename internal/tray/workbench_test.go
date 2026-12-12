@@ -1,0 +1,212 @@
+package tray
+
+import (
+	"errors"
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/engine"
+	"github.com/klarkxy/margo/internal/state"
+	"github.com/klarkxy/margo/internal/store"
+)
+
+func TestInboxOnlyDisplaysActionablePRs(t *testing.T) {
+	f := &fakeClient{prs: []engine.PRView{testPRView("o/r", 3)}}
+	m := NewModel(f)
+	if _, err := m.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	m.Select("o/r", 3)
+	view := ui.NewTester(m.View, 1180, 760)
+	if view.HasText(f.prs[0].Title) || !view.HasText(m.Text("inboxEmpty")) {
+		t.Fatalf("idle PR in inbox: %q", view.Texts())
+	}
+	f.prs = append(f.prs, errorPRView("another/repo", 7, "latest"))
+	if _, err := m.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	view.Frame()
+	if repo, n := m.Selection(); repo != "another/repo" || n != 7 {
+		t.Fatalf("selection %s#%d is not the first actionable PR", repo, n)
+	}
+}
+
+func TestQueuedOnlyNavigationAndInspection(t *testing.T) {
+	pr := testPRView("o/r", 8)
+	pr.Request = &state.Request{Via: "tray"}
+	m := NewModel(&fakeClient{prs: []engine.PRView{pr}})
+	if _, err := m.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	m.searchQuery, m.filterTab = "unrelated", 3
+	v := ui.NewTester(m.View, 1180, 760)
+	if err := v.Click(fmt.Sprintf(m.Text("inboxActive"), 0, 1)); err != nil {
+		t.Fatal(err)
+	}
+	v.Frame()
+	if m.WBMode() != wbModeJobs || m.queueFilter != 2 || !v.HasText(pr.Title) {
+		t.Fatalf("queued-only shortcut opened wrong filter: %q", v.Texts())
+	}
+	if err := v.Click(m.Text("qInspectPR")); err != nil {
+		t.Fatal(err)
+	}
+	v.Frame()
+	if repo, n := m.Selection(); repo != "o/r" || n != 8 || m.filterTab != 0 || m.searchQuery != "" || m.WBMode() != wbModePRs {
+		t.Fatal("inspect did not reveal its PR")
+	}
+}
+
+func TestManualReviewValidateRetryAndSubmit(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Repos = []store.RepoConfig{{Name: "a/app"}, {Name: "b/app"}}
+	f := &fakeClient{cfg: cfg, hasCfg: true, reviewErr: errors.New("try again")}
+	m := NewModel(f)
+	if _, err := m.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	redraw := make(chan struct{}, 4)
+	m.Redraw = func() { redraw <- struct{}{} }
+	v := ui.NewTester(m.View, 1180, 760)
+	if err := v.Click(m.Text("customLinkToggle")); err != nil {
+		t.Fatal(err)
+	}
+	v.Frame()
+	v.Type("#42")
+	v.Key(0, ui.KeyEnter)
+	if !v.HasText(m.Text("refInvalid")) || m.enqueueResult != nil {
+		t.Fatalf("ambiguous repo was accepted: %q", v.Texts())
+	}
+	if err := v.Click("b/app"); err != nil {
+		t.Fatal(err)
+	}
+	v.Frame()
+	if !v.HasText("b/app#42") {
+		t.Fatal("missing target preview")
+	}
+	if err := v.Click(m.Text("qEnqueueBtn")); err != nil {
+		t.Fatal(err)
+	}
+	wait := func() {
+		t.Helper()
+		select {
+		case <-redraw:
+		case <-time.After(3 * time.Second):
+			t.Fatal("no submit result")
+		}
+		v.Frame()
+	}
+	wait()
+	if m.enqueuePR != "#42" || m.enqueueError != "try again" || len(f.reviewRequests) != 1 {
+		t.Fatalf("failed request changed input or submitted twice: %q / %q / %d", m.enqueuePR, m.enqueueError, len(f.reviewRequests))
+	}
+	f.reviewErr = nil
+	clickTestFieldPlaceholder(t, v, m.Text("qPRPlaceholder"))
+	v.Key(0, ui.KeyEnter)
+	wait()
+	if m.enqueuePR != "" || m.enqueueSuccess != "b/app#42" || len(f.reviewRequests) != 2 {
+		t.Fatalf("retry failed: %q", v.Texts())
+	}
+}
+
+func TestCompactReviewAndBack(t *testing.T) {
+	for _, lang := range []string{"zh", "ja", "en"} {
+		m := NewModel(&fakeClient{status: api.Status{Language: lang, Version: "dev", APIVersion: api.APIVersion, FormatVersion: state.FormatVersion}, prs: []engine.PRView{errorPRView("o/r", 7, "err")}})
+		if _, err := m.Refresh(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		v := ui.NewTester(m.View, 480, 740)
+		if err := v.Click("o/r#7"); err != nil {
+			t.Fatal(err)
+		}
+		v.Frame()
+		if !m.compactDetail || !v.HasText(m.Text("backToList")) {
+			t.Fatalf("%s did not open detail", lang)
+		}
+		if err := v.Click(m.Text("backToList")); err != nil {
+			t.Fatal(err)
+		}
+		v.Frame()
+		if m.compactDetail || !v.HasText(m.Text("wbModeJobs")) {
+			t.Fatal("back did not restore the list")
+		}
+	}
+}
+
+func TestDraftSelectionBarAndDiscardGuard(t *testing.T) {
+	d := draft("focused")
+	m := NewModel(&fakeClient{drafts: []store.Draft{d}})
+	if _, err := m.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	v := ui.NewTester(m.View, 1180, 760)
+	for deadline := time.Now().Add(2 * time.Second); !v.HasText(m.Text("localOnly")) && time.Now().Before(deadline); {
+		time.Sleep(time.Millisecond)
+		v.Frame()
+	}
+	if !v.HasText(m.Text("localOnly")) || v.HasText(m.Text("skippedBtn")) {
+		t.Fatalf("local investigation was misclassified: %q", v.Texts())
+	}
+	if err := v.Click(m.Text("keepBtn")); err != nil {
+		t.Fatal(err)
+	}
+	v.Frame()
+	if !v.HasText(fmt.Sprintf(m.Text("keptCount"), 1, 2)) {
+		t.Fatalf("selection count stale: %q", v.Texts())
+	}
+	if err := v.Click(m.Text("discardDraft")); err != nil {
+		t.Fatal(err)
+	}
+	v.Frame()
+	if prompt, _ := m.discardState(); prompt == nil || prompt.draftID != d.ID || !v.HasText(m.Text("discardDraftQuestion")) {
+		t.Fatalf("discard did not request confirmation: %q", v.Texts())
+	}
+	if err := v.Click(m.Text("cancel")); err != nil {
+		t.Fatal(err)
+	}
+	v.Frame()
+	if prompt, _ := m.discardState(); prompt != nil || !v.HasText(m.Text("previewHint")+" ->") {
+		t.Fatal("cancel did not restore actions")
+	}
+}
+
+func TestRepositoryFilterPreservesOriginalIndex(t *testing.T) {
+	rows := []repoRow{{Name: "other/app", Index: 0}, {Name: "team/app", Index: 1}, {Name: "team/new", Index: -1}}
+	got := filterRepoRows(rows, " TEAM/ ")
+	if len(got) != 2 || got[0].Index != 1 || got[1].Index != -1 {
+		t.Fatalf("wrong rows: %+v", got)
+	}
+}
+
+func TestPreviousReceiptStaysWithOriginalPR(t *testing.T) {
+	m := NewModel(&fakeClient{})
+	m.postFeedbackDraft, m.postFeedbackRepo, m.postFeedbackNumber = "posted", "project/app", 90
+	m.postFeedback.ReviewID = 123
+	m.postFeedback.Warnings = []string{"example warning"}
+	v := ui.NewTester(func(c *ui.Context) { m.previousReceipt(c, PRItem{Repo: "other/app", Number: 2}) }, 760, 220)
+	if !v.HasText("project/app#90") || !v.HasText("example warning") {
+		t.Fatalf("receipt lost: %q", v.Texts())
+	}
+	if err := v.Click("X"); err != nil {
+		t.Fatal(err)
+	}
+	v.Frame()
+	if v.HasText("project/app#90") {
+		t.Fatal("receipt did not close")
+	}
+}
+func TestTickerNavigatesToScopedWork(t *testing.T) {
+	m := NewModel(&fakeClient{})
+	m.SetActivePage(PageConfig)
+	m.searchQuery = "old"
+	m.enqueueAdvOpen = true
+	v := ui.NewTester(func(c *ui.Context) { m.tickerMetric(c, "error", 3, dohnaCoral) }, 400, 60)
+	if err := v.Click(m.Text("error")); err != nil {
+		t.Fatal(err)
+	}
+	if m.ActivePage() != PageWorkbench || m.WBMode() != wbModePRs || m.filterTab != 3 || m.searchQuery != "" || m.enqueueAdvOpen {
+		t.Fatal("status shortcut did not show failed PRs")
+	}
+}

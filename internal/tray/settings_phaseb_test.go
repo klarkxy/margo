@@ -40,23 +40,23 @@ func phaseBFixture(t *testing.T, cfg store.Config) (*Model, *fakeClient) {
 	return m, f
 }
 
-func TestSettingsRailOrderAndProfessionalLabels(t *testing.T) {
+func TestSettingsTabOrderAndProfessionalLabels(t *testing.T) {
 	cfg := store.DefaultConfig()
 	cfg.Providers = []store.ProviderConfig{{Name: "magpie"}}
 	m, _ := phaseBFixture(t, cfg)
 	view := ui.NewTester(m.View, 1180, 900)
-	want := []string{"模型服务", "审查参数", "触发与调度", "发布", "通用"}
-	texts := strings.Join(view.Texts(), " | ")
-	pos := strings.Index(texts, "系统配置")
-	if pos < 0 {
-		t.Fatalf("config nav missing in %q", texts)
+	if err := view.Click(m.Text("navConfig")); err != nil {
+		t.Fatal(err)
 	}
-	for _, label := range want {
-		next := strings.Index(texts[pos:], label) + pos
-		if next < 0 || next < pos {
-			t.Fatalf("rail labels missing or out of order %q in %q", label, texts)
+	view.Frame()
+	texts := strings.Join(view.Texts(), " | ")
+	pos := 0
+	for _, label := range []string{"审查台", "运行记录", "监控仓库", "模型服务", "遥测看板", "系统配置", "审查参数", "触发与调度", "发布", "通用"} {
+		next := strings.Index(texts[pos:], label)
+		if next < 0 {
+			t.Fatalf("tab missing or out of order %q in %q", label, texts)
 		}
-		pos = next
+		pos += next + len(label)
 	}
 	for _, old := range []string{"用什么模型审", "什么时候审", "审完之后", "运行档位"} {
 		if strings.Contains(texts, old) {
@@ -284,6 +284,7 @@ func TestReposPageAuthorRolesFoldedUnderMoreRules(t *testing.T) {
 	cfg := store.DefaultConfig()
 	m, _ := phaseBFixture(t, cfg)
 	m.SetActivePage(PageRepos)
+	m.repoTab = reposScope
 	view := ui.NewTester(m.View, 1180, 900)
 	if view.HasText(m.Text("cfgAuthors")) {
 		t.Fatal("author roles should be folded under More Rules by default")
@@ -456,6 +457,7 @@ func TestReposPageAuthorRolesAutoExpandedWhenCustomized(t *testing.T) {
 	cfg.Watch.Authors = []string{"OWNER"}
 	m, _ := phaseBFixture(t, cfg)
 	m.SetActivePage(PageRepos)
+	m.repoTab = reposScope
 	view := ui.NewTester(m.View, 1180, 900)
 	if !view.HasText(m.Text("cfgAuthors")) {
 		t.Fatalf("customized author roles should auto-expand under More Rules: %q", view.Texts())
