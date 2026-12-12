@@ -787,12 +787,12 @@ func TestServiceStartupAndReachability(t *testing.T) {
 	if label() != "serviceStarting" {
 		t.Fatalf("probe obscured startup state: %q", label())
 	}
-	if !hideStartupProbeErrors(label()) || m.tickerError(label(), f.statusErr) != "" {
+	if !hideStartupProbeErrors(label()) || m.statusBarError(label(), f.statusErr) != "" {
 		t.Fatal("startup view exposes the raw probe error")
 	}
 	m.FinishServiceStart(errors.New("secret startup error detail"), true)
 	if label() != "serviceStartFailed" || !strings.Contains(m.Tooltip(), "serve.log") || strings.Contains(m.Tooltip(), "state/serve.log") ||
-		strings.Contains(m.Tooltip(), "secret") || !hideStartupProbeErrors(label()) || m.tickerError(label(), f.statusErr) != m.Text("serviceStartHelp") {
+		strings.Contains(m.Tooltip(), "secret") || !hideStartupProbeErrors(label()) || m.statusBarError(label(), f.statusErr) != m.Text("serviceStartHelp") {
 		t.Fatalf("startup failure: status=%q tooltip=%q", label(), m.Tooltip())
 	}
 
@@ -853,7 +853,7 @@ func TestInitialDiscoveryErrorRemainsVisibleUntilRecovery(t *testing.T) {
 	}
 	_, _, _, _, lastErr, online, state := m.refreshSnapshot()
 	label := state.offlineLabel(lastErr)
-	if online || label != "serviceOffline" || m.tickerError(label, lastErr) != discoveryErr.Error() {
+	if online || label != "serviceOffline" || m.statusBarError(label, lastErr) != discoveryErr.Error() {
 		t.Fatalf("discovery cause hidden: online=%v label=%q error=%v", online, label, lastErr)
 	}
 	if !m.BeginServiceStart() {
@@ -2258,7 +2258,7 @@ func TestServiceBuildLabelAndUpgradeWarning(t *testing.T) {
 	}
 }
 
-func TestDaemonHealthTicker(t *testing.T) {
+func TestDaemonHealthStatusState(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		health *api.DaemonHealth
@@ -2275,8 +2275,8 @@ func TestDaemonHealthTicker(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			status := api.Status{Paused: true, Health: tc.health}
-			if key, pulse := tickerServiceState(status, tc.online, "offline", true, true); key != tc.key || pulse != tc.pulse {
-				t.Fatalf("ticker = %q, pulse = %v; want %q, %v", key, pulse, tc.key, tc.pulse)
+			if key, pulse := statusServiceState(status, tc.online, "offline", true, true); key != tc.key || pulse != tc.pulse {
+				t.Fatalf("status state = %q, pulse = %v; want %q, %v", key, pulse, tc.key, tc.pulse)
 			}
 		})
 	}
@@ -2294,12 +2294,12 @@ func TestDaemonHealthTicker(t *testing.T) {
 	reset := now.Add(time.Hour)
 	status.Health.LastSuccessfulPollAt = &now
 	status.Health.PollSummary = &api.PollSummary{FailedOwners: 1, FailedRepos: 2, SkippedRepos: 3, RateLimited: true, RateLimitResetAt: &reset}
-	want := []string{"Discovery paused", "GitHub limit reset " + tickerLocalTime(reset), "Failed owners: 1, failed repos: 2, skipped repos: 3", "Last poll " + tickerLocalTime(now)}
+	want := []string{"Discovery paused", "GitHub limit reset " + statusLocalTime(reset), "Failed owners: 1, failed repos: 2, skipped repos: 3", "Last poll " + statusLocalTime(now)}
 	if got := m.discoveryHealthLabels(status.Health); !reflect.DeepEqual(got, want) {
 		t.Fatalf("degraded health labels = %v, want %v", got, want)
 	}
 	status.Health.PollSummary = &api.PollSummary{FailureKind: "open_pulls"}
-	want = []string{"Discovery paused", "Could not read open pull requests", "Last poll " + tickerLocalTime(now)}
+	want = []string{"Discovery paused", "Could not read open pull requests", "Last poll " + statusLocalTime(now)}
 	if got := m.discoveryHealthLabels(status.Health); !reflect.DeepEqual(got, want) {
 		t.Fatalf("open-pull DB failure labels = %v, want %v", got, want)
 	}
@@ -2321,12 +2321,12 @@ func TestClosedTrayDaemonHealth(t *testing.T) {
 		{"starting", &api.DaemonHealth{Readiness: api.DaemonStarting}, StateOffline, []string{"Daemon not ready", counts, "No successful poll yet"}},
 		{"unknown", &api.DaemonHealth{Readiness: "future"}, StateOffline, []string{"Daemon not ready", counts, "No successful poll yet"}},
 		{"recovery failed", &api.DaemonHealth{Readiness: api.DaemonRecoveryFailed, DiscoveryPaused: true}, StateError, []string{"JOB RECOVERY FAILED", counts, "Discovery paused", "No successful poll yet"}},
-		{"ready and paused", &api.DaemonHealth{Readiness: api.DaemonReady, DiscoveryPaused: true, LastSuccessfulPollAt: &now}, StateBusy, []string{counts, "Discovery paused", "Last poll " + tickerLocalTime(now)}},
+		{"ready and paused", &api.DaemonHealth{Readiness: api.DaemonReady, DiscoveryPaused: true, LastSuccessfulPollAt: &now}, StateBusy, []string{counts, "Discovery paused", "Last poll " + statusLocalTime(now)}},
 		{"ready with poll issues", &api.DaemonHealth{Readiness: api.DaemonReady, LastSuccessfulPollAt: &now, PollSummary: issue}, StateBusy, []string{
 			counts,
-			"GitHub limit reset " + tickerLocalTime(reset),
+			"GitHub limit reset " + statusLocalTime(reset),
 			"Failed owners: 0, failed repos: 2, skipped repos: 3",
-			"Last poll " + tickerLocalTime(now),
+			"Last poll " + statusLocalTime(now),
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2364,7 +2364,7 @@ func TestDaemonTooltipFitsCriticalLinesWithinWindowsLimit(t *testing.T) {
 		t.Fatalf("fixture no longer exercises tooltip truncation: %q", m.Tooltip())
 	}
 	truncated := string(utf16.Decode(units[:127]))
-	for _, want := range []string{"JOB RECOVERY FAILED", "Margo: 1 running, 0 queued, 0 need attention", "Discovery paused", "GitHub limit reset " + tickerLocalTime(reset)} {
+	for _, want := range []string{"JOB RECOVERY FAILED", "Margo: 1 running, 0 queued, 0 need attention", "Discovery paused", "GitHub limit reset " + statusLocalTime(reset)} {
 		if !strings.Contains(truncated, want) {
 			t.Errorf("Windows tooltip %q missing %q", truncated, want)
 		}
@@ -3366,7 +3366,7 @@ func TestChoiceTileAndQuotaPillNoOpOnActiveOption(t *testing.T) {
 	val := ""
 	changes := 0
 	view := ui.NewTester(func(c *ui.Context) {
-		if dohnaChoiceTile(c, "Concurrency", &val, "2", "Inherited from concurrency", [][2]string{
+		if uiChoiceTile(c, "Concurrency", &val, "2", "Inherited from concurrency", [][2]string{
 			{"1", "1"},
 			{"2", "2"},
 			{"4", "4"},
@@ -3400,7 +3400,7 @@ func TestChoiceTileAndQuotaPillNoOpOnActiveOption(t *testing.T) {
 	durVal := "2m0s"
 	durChanges := 0
 	durView := ui.NewTester(func(c *ui.Context) {
-		if dohnaChoiceTile(c, "Interval", &durVal, "5m", "", [][2]string{
+		if uiChoiceTile(c, "Interval", &durVal, "5m", "", [][2]string{
 			{"2m", "2m"},
 			{"5m", "5m"},
 		}) {
@@ -3584,7 +3584,7 @@ func TestSettingsPageHidesGitHubUserUntilReadyAndShowsOfflineService(t *testing.
 	}
 }
 
-func TestTickerBarWrapsHealthLabelsWithoutCrushingError(t *testing.T) {
+func TestStatusBarWrapsHealthLabelsWithoutCrushingError(t *testing.T) {
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.Local)
 	reset := now.Add(time.Hour)
 	status := api.Status{
@@ -3612,7 +3612,7 @@ func TestTickerBarWrapsHealthLabelsWithoutCrushingError(t *testing.T) {
 	running := []engine.AttemptView{testRunningAttempt("a1", "o/r", 7)}
 
 	view := ui.NewTester(func(c *ui.Context) {
-		m.tickerBar(c, status, running, nil, nil, nil, true, "", errors.New(errMsg))
+		m.statusBar(c, status, running, true, "", errors.New(errMsg))
 	}, 640, 180)
 	for _, want := range m.discoveryHealthLabels(status.Health) {
 		if !view.HasText(want) {
@@ -3630,7 +3630,7 @@ func TestTickerBarWrapsHealthLabelsWithoutCrushingError(t *testing.T) {
 	longErr := "refresh failed: upstream gateway timeout while fetching pull request metadata from GitHub API endpoint"
 	m.SetWindowVisible(true)
 	narrowView := ui.NewTester(func(c *ui.Context) {
-		m.tickerBar(c, status, running, nil, nil, nil, true, "", errors.New(longErr))
+		m.statusBar(c, status, running, true, "", errors.New(longErr))
 	}, 480, 220)
 	longRect, ok := narrowView.Find(longErr)
 	if !ok {

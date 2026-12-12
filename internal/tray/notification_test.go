@@ -296,7 +296,7 @@ func TestNotificationAttemptPRShowsGitHubLinkWithoutPullRecord(t *testing.T) {
 	tt := ui.NewTester(func(c *ui.Context) {
 		m.detail(c, groups, groups)
 	}, 1180, 760)
-	if _, ok := tt.AccessByRole(ui.RoleLink, m.Text("openGitHub")+" ->"); !ok {
+	if _, ok := tt.AccessByRole(ui.RoleLink, m.Text("openGitHub")); !ok {
 		t.Error("attempt-only PR is missing its GitHub link")
 	}
 }

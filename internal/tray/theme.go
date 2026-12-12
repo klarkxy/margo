@@ -1,149 +1,141 @@
 package tray
 
 import (
-	"math"
 	"strings"
 	"time"
 
 	"github.com/egoist/mygo/ui"
 )
 
-var (
-	dohnaInk          = ui.Hex("#090812")
-	dohnaPureWhite    = ui.Hex("#F7F6FF")
-	dohnaMagenta      = ui.Hex("#FF1E7E")
-	dohnaMagentaHover = ui.Hex("#FF4796")
-	dohnaYellow       = ui.Hex("#FCEE0A")
-	dohnaYellowHover  = ui.Hex("#FFF352")
-	dohnaCyan         = ui.Hex("#00E5FF")
-	dohnaCyanHover    = ui.Hex("#4DF0FF")
-	dohnaLime         = ui.Hex("#2BFF88")
-	dohnaCoral        = ui.Hex("#FF2E55")
-	dohnaCoralHover   = ui.Hex("#FF5978")
-)
-
-type dohnaPalette struct {
+type palette struct {
 	Dark         bool
 	Canvas       ui.Color
-	CanvasDim    ui.Color
 	Surface      ui.Color
+	SurfaceMuted ui.Color
 	SurfaceHover ui.Color
-	InputBg      ui.Color
 	Border       ui.Color
 	BorderStrong ui.Color
-	Shadow       ui.Color
 	Text         ui.Color
-	Muted        ui.Color
-	Dim          ui.Color
-	HeaderBg     ui.Color
-	HeaderBorder ui.Color
-	TickerBg     ui.Color
-	TickerText   ui.Color
-	TagBg        ui.Color
-	TagText      ui.Color
-	StripeA      ui.Color
-	StripeB      ui.Color
-	HalftoneDot  ui.Color
+	TextMuted    ui.Color
+	TextDim      ui.Color
+	Accent       ui.Color
+	AccentHover  ui.Color
+	AccentText   ui.Color
+	AccentSoft   ui.Color
+	Danger       ui.Color
+	Warning      ui.Color
+	Success      ui.Color
+	Info         ui.Color
 }
 
-var darkPalette = dohnaPalette{
-	Dark:         true,
-	Canvas:       ui.Hex("#090812"),
-	CanvasDim:    ui.Hex("#131124"),
-	Surface:      ui.Hex("#17142B"),
-	SurfaceHover: ui.Hex("#221E3D"),
-	InputBg:      ui.Hex("#1C1934"),
-	Border:       ui.Hex("#FFFFFF").Alpha(0.12),
-	BorderStrong: ui.Hex("#FFFFFF").Alpha(0.26),
-	Shadow:       ui.Hex("#04030A"),
-	Text:         ui.Hex("#F7F6FF"),
-	Muted:        ui.Hex("#A4A0C4"),
-	Dim:          ui.Hex("#6C688F"),
-	HeaderBg:     ui.Hex("#07060E"),
-	HeaderBorder: ui.Hex("#FF1E7E"),
-	TickerBg:     ui.Hex("#0E0C1D"),
-	TickerText:   ui.Hex("#C7C2E2"),
-	TagBg:        ui.Hex("#1D1A34"),
-	TagText:      ui.Hex("#00E5FF"),
-	StripeA:      ui.Hex("#FCEE0A").Alpha(0.13),
-	StripeB:      ui.Hex("#FF1E7E").Alpha(0.13),
-	HalftoneDot:  ui.Hex("#FF1E7E").Alpha(0.14),
+func tinted(color ui.Color, dark bool) ui.Color {
+	if dark {
+		return color.Alpha(0.18)
+	}
+	return color.Alpha(0.12)
 }
 
-var lightPalette = dohnaPalette{
-	Dark:         false,
-	Canvas:       ui.Hex("#F3F0E8"),
-	CanvasDim:    ui.Hex("#E7E2D5"),
-	Surface:      ui.Hex("#FFFFFF"),
-	SurfaceHover: ui.Hex("#FAF8F2"),
-	InputBg:      ui.Hex("#F7F4EC"),
-	Border:       ui.Hex("#131124").Alpha(0.14),
-	BorderStrong: ui.Hex("#131124").Alpha(0.32),
-	Shadow:       ui.Hex("#11101D"),
-	Text:         ui.Hex("#131124"),
-	Muted:        ui.Hex("#534F6E"),
-	Dim:          ui.Hex("#84809E"),
-	HeaderBg:     ui.Hex("#11101D"),
-	HeaderBorder: ui.Hex("#E8126E"),
-	TickerBg:     ui.Hex("#19172B"),
-	TickerText:   ui.Hex("#D8D4EE"),
-	TagBg:        ui.Hex("#211E38"),
-	TagText:      ui.Hex("#00E5FF"),
-	StripeA:      ui.Hex("#131124").Alpha(0.06),
-	StripeB:      ui.Hex("#E8126E").Alpha(0.09),
-	HalftoneDot:  ui.Hex("#E8126E").Alpha(0.11),
+func makePalette(dark bool, canvas, surface, surfaceMuted, surfaceHover, border, borderStrong, text, textMuted, textDim, accent, accentHover, accentText, danger, warning, success, info string) palette {
+	p := palette{
+		Dark:         dark,
+		Canvas:       ui.Hex(canvas),
+		Surface:      ui.Hex(surface),
+		SurfaceMuted: ui.Hex(surfaceMuted),
+		SurfaceHover: ui.Hex(surfaceHover),
+		Border:       ui.Hex(border),
+		BorderStrong: ui.Hex(borderStrong),
+		Text:         ui.Hex(text),
+		TextMuted:    ui.Hex(textMuted),
+		TextDim:      ui.Hex(textDim),
+		Accent:       ui.Hex(accent),
+		AccentHover:  ui.Hex(accentHover),
+		AccentText:   ui.Hex(accentText),
+		Danger:       ui.Hex(danger),
+		Warning:      ui.Hex(warning),
+		Success:      ui.Hex(success),
+		Info:         ui.Hex(info),
+	}
+	p.AccentSoft = tinted(p.Accent, dark)
+	return p
 }
 
-func paletteFor(dark bool) dohnaPalette {
+var darkPalette = makePalette(true,
+	"#15171B", "#1C1F24", "#181A1E", "#23272D", "#2C3138", "#3D434C",
+	"#E6E8EB", "#A1A8B2", "#6F7782",
+	"#9D8BFF", "#B0A1FF", "#16131F",
+	"#F07A7A", "#E2A947", "#57C690", "#73A9FF",
+)
+
+var lightPalette = makePalette(false,
+	"#F5F6F8", "#FFFFFF", "#EFF1F4", "#F2F4F7", "#DFE3E8", "#C5CCD5",
+	"#1C2026", "#5B6470", "#8C95A1",
+	"#5B3FD9", "#4C31C4", "#FFFFFF",
+	"#C53030", "#A86100", "#1E7F46", "#2563C9",
+)
+
+func paletteFor(dark bool) palette {
 	if dark {
 		return darkPalette
 	}
 	return lightPalette
 }
 
-func dohnaPal(c *ui.Context) dohnaPalette {
+func pal(c *ui.Context) palette {
 	if c != nil && c.Theme() != nil && c.Theme().Dark {
 		return darkPalette
 	}
 	return lightPalette
 }
 
+func dialogShadow(dark bool) ui.Color {
+	if dark {
+		return ui.Hex("#000000").Alpha(0.35)
+	}
+	return ui.Hex("#000000").Alpha(0.12)
+}
+
 var (
-	dohnaCardTransition = ui.ElementTransition{
+	uiCardTransition = ui.ElementTransition{
 		Position:  true,
 		Colors:    true,
 		Shadows:   true,
 		Animation: &ui.Snappy,
-		Enter:     &ui.Motion{Y: 6, Opacity: 0},
 	}
-	dohnaShadowTransition = ui.ElementTransition{
+	uiShadowTransition = ui.ElementTransition{
 		Colors:    true,
 		Shadows:   true,
 		Animation: &ui.Snappy,
 	}
-	dohnaDialogTransition = ui.ElementTransition{
-		Animation: &ui.Bouncy,
-		Enter:     &ui.Motion{Y: 14, Scale: 0.95, Opacity: 0},
-	}
-	dohnaPanelTransition = ui.ElementTransition{
+	uiDialogTransition = ui.ElementTransition{
 		Animation: &ui.Snappy,
-		Enter:     &ui.Motion{Y: 8, Opacity: 0},
+		Enter:     &ui.Motion{Scale: 0.98, Opacity: 0},
+	}
+	uiPanelTransition = ui.ElementTransition{
+		Colors:    true,
+		Animation: &ui.Snappy,
+	}
+	uiColorTransition = ui.ElementTransition{
+		Colors:    true,
+		Animation: &ui.Snappy,
 	}
 )
 
-type dohnaVariant int
+func applyDialogChrome(backdrop, panel ui.Element, colors palette) {
+	scrim := ui.Hex("#000000").Alpha(0.32)
+	if colors.Dark {
+		scrim = ui.Hex("#000000").Alpha(0.48)
+	}
+	backdrop.Background(scrim)
+	panel.
+		Background(colors.Surface).
+		Border(1, colors.Border).
+		Radius(10).
+		Shadow(0, 8, 24, 0, dialogShadow(colors.Dark)).
+		Transition(uiDialogTransition)
+}
 
-const (
-	variantSecondary dohnaVariant = iota
-	variantPrimary
-	variantMagenta
-	variantCyan
-	variantDanger
-	variantConsole
-)
-
-func dohnaTheme(dark bool) *ui.Theme {
-	pal := paletteFor(dark)
+func uiTheme(dark bool) *ui.Theme {
+	colors := paletteFor(dark)
 	var t *ui.Theme
 	if dark {
 		t = ui.DarkTheme()
@@ -151,337 +143,302 @@ func dohnaTheme(dark bool) *ui.Theme {
 		t = ui.LightTheme()
 	}
 	t.Dark = dark
-	t.Background = pal.Canvas
-	t.Surface = pal.Surface
-	t.SurfaceHover = pal.SurfaceHover
-	t.SurfacePressed = dohnaMagenta
-	t.Border = pal.BorderStrong
-	t.Text = pal.Text
-	t.TextMuted = pal.Muted
-	t.Accent = dohnaMagenta
-	t.AccentHover = dohnaMagentaHover
-	t.AccentPressed = dohnaMagenta
-	t.AccentText = dohnaPureWhite
-	t.InactiveAccent = dohnaCyan
-	t.Danger = dohnaCoral
-	t.Warning = dohnaYellow
-	t.Success = dohnaLime
-	t.Focus = dohnaCyan
+	t.Background = colors.Canvas
+	t.Surface = colors.Surface
+	t.SurfaceHover = colors.SurfaceHover
+	t.SurfacePressed = colors.SurfaceHover
+	t.Border = colors.BorderStrong
+	t.Text = colors.Text
+	t.TextMuted = colors.TextMuted
+	t.Accent = colors.Accent
+	t.AccentHover = colors.AccentHover
+	t.AccentPressed = colors.AccentHover
+	t.AccentText = colors.AccentText
+	t.InactiveAccent = colors.Accent
+	t.Danger = colors.Danger
+	t.Warning = colors.Warning
+	t.Success = colors.Success
+	t.Focus = colors.Accent
 	t.FocusRingWidth = 1.5
 	t.FocusRingOffset = 1
-	t.Inverse = pal.TickerBg
-	t.InverseText = pal.TickerText
-	t.Scrollbar = pal.BorderStrong
-	t.ScrollbarWidth = 7
-	t.Radius = 2
-	t.FontSize = 13.5
+	t.Scrollbar = colors.BorderStrong
+	t.ScrollbarWidth = 6
+	t.Radius = 6
+	t.FontSize = 13
 	return t
 }
 
-func slantPath(r ui.Rect, slant float32) ui.Path {
-	var path ui.Path
-	s := min(slant, r.W*0.32)
-	path.MoveTo(r.X+s, r.Y)
-	path.LineTo(r.X+r.W, r.Y)
-	path.LineTo(r.X+r.W-s, r.Y+r.H)
-	path.LineTo(r.X, r.Y+r.H)
-	path.Close()
-	return path
-}
-
-func drawSlantBox(p *ui.Painter, r ui.Rect, slant float32, bg, borderCol ui.Color, borderW float32, shadowCol ui.Color, sx, sy float32) {
-	if r.W <= 2 || r.H <= 2 {
+func drawRoundedSurface(p *ui.Painter, r ui.Rect, bg, border ui.Color, radius float32) {
+	if r.W <= 0 || r.H <= 0 {
 		return
 	}
-	if sx != 0 || sy != 0 {
-		sp := slantPath(ui.Rect{X: r.X + sx, Y: r.Y + sy, W: r.W, H: r.H}, slant)
-		p.FillPath(&sp, shadowCol)
-	}
-	mainPath := slantPath(r, slant)
-	p.FillPath(&mainPath, bg)
-	if borderW > 0 {
-		p.StrokePath(&mainPath, borderW, borderCol)
+	p.Fill(r, bg, radius)
+	if border != ui.Transparent {
+		p.Stroke(r, border, radius, 1)
 	}
 }
 
-func chamferTopRightPath(r ui.Rect, cut float32) ui.Path {
-	var path ui.Path
-	c := min(cut, min(r.W*0.35, r.H*0.45))
-	path.MoveTo(r.X, r.Y)
-	path.LineTo(r.X+r.W-c, r.Y)
-	path.LineTo(r.X+r.W, r.Y+c)
-	path.LineTo(r.X+r.W, r.Y+r.H)
-	path.LineTo(r.X, r.Y+r.H)
-	path.Close()
-	return path
+func drawPanel(p *ui.Painter, r ui.Rect, bg, border ui.Color) {
+	drawRoundedSurface(p, r, bg, border, 8)
 }
 
-func chamferBottomRightPath(r ui.Rect, cut float32) ui.Path {
-	var path ui.Path
-	c := min(cut, min(r.W*0.35, r.H*0.35))
-	path.MoveTo(r.X, r.Y)
-	path.LineTo(r.X+r.W, r.Y)
-	path.LineTo(r.X+r.W, r.Y+r.H-c)
-	path.LineTo(r.X+r.W-c, r.Y+r.H)
-	path.LineTo(r.X, r.Y+r.H)
-	path.Close()
-	return path
+func drawListRow(p *ui.Painter, r ui.Rect, colors palette, hovered, selected bool) {
+	bg, border := colors.Surface, colors.Border
+	if hovered {
+		bg = colors.SurfaceHover
+	}
+	if selected {
+		bg, border = colors.AccentSoft, colors.Accent
+	}
+	drawRoundedSurface(p, r, bg, border, 6)
 }
 
-type cardAccentEdge int
+func uiPanel(c *ui.Context) ui.Element {
+	colors := pal(c)
+	return ui.Column(c).Background(colors.Surface).Border(1, colors.Border).Radius(8)
+}
+
+type btnVariant int
 
 const (
-	accentLeft cardAccentEdge = iota
-	accentTop
+	btnPrimary btnVariant = iota
+	btnSecondary
+	btnQuiet
+	btnDanger
+	btnDangerSolid
 )
 
-func drawChamferSurface(p *ui.Painter, r ui.Rect, cut float32, bg, borderCol, accent ui.Color, edge cardAccentEdge, accentW float32, bottomRight bool, stripes bool, stripeCol ui.Color) {
-	if r.W <= 2 || r.H <= 2 {
-		return
-	}
-	var poly ui.Path
-	if bottomRight {
-		poly = chamferBottomRightPath(r, cut)
-	} else {
-		poly = chamferTopRightPath(r, cut)
-	}
-	p.FillPath(&poly, bg)
-
-	if stripes {
-		bandH := min(float32(9), r.H)
-		step := float32(14)
-		for x := r.X - bandH; x < r.X+r.W; x += step {
-			x0 := max(r.X, x)
-			x1 := min(r.X+r.W-cut, x+6)
-			if x1 > x0 {
-				p.Line(x0, r.Y+bandH, min(r.X+r.W-cut, x0+bandH*0.8), r.Y+1, 3, stripeCol)
-			}
-		}
-	}
-
-	p.StrokePath(&poly, 1, borderCol)
-
-	if accentW > 0 {
-		switch edge {
-		case accentTop:
-			w := r.W - cut
-			if bottomRight {
-				w = r.W
-			}
-			if w > 0 {
-				p.Fill(ui.Rect{X: r.X, Y: r.Y, W: w, H: accentW}, accent, 0)
-			}
-		default:
-			p.Fill(ui.Rect{X: r.X, Y: r.Y, W: accentW, H: r.H}, accent, 0)
-		}
-	}
+func uiButton(c *ui.Context, label string, v btnVariant) ui.Element {
+	return uiButtonStyled(c, label, v, 12, 6, 13)
 }
 
-func drawSelectableChamferSurface(p *ui.Painter, r ui.Rect, cut float32, bg, borderCol, accent ui.Color, selected bool) {
-	baseBorder := borderCol
-	if selected {
-		baseBorder = ui.Transparent
-	}
-	drawChamferSurface(p, r, cut, bg, baseBorder, accent, accentLeft, 4, false, false, ui.Transparent)
-	if selected {
-		poly := chamferTopRightPath(r, cut)
-		p.StrokePath(&poly, 1.5, borderCol)
-	}
+func uiButtonSmall(c *ui.Context, label string, v btnVariant) ui.Element {
+	return uiButtonStyled(c, label, v, 9, 3.5, 12.5)
 }
 
-func variantSpec(pal dohnaPalette, v dohnaVariant) (bg, hoverBg, fg, borderCol, shadowCol ui.Color) {
-	switch v {
-	case variantPrimary:
-		return dohnaMagenta, dohnaMagentaHover, dohnaPureWhite, dohnaMagenta, dohnaCyan
-	case variantMagenta:
-		return dohnaMagenta, dohnaMagentaHover, dohnaPureWhite, dohnaMagenta, dohnaYellow
-	case variantCyan:
-		return dohnaCyan, dohnaCyanHover, dohnaInk, dohnaCyan, dohnaMagenta
-	case variantDanger:
-		return pal.InputBg, dohnaCoral, pal.Text, dohnaCoral, dohnaCoral
-	case variantConsole:
-		return ui.Hex("#1B1830"), ui.Hex("#262244"), dohnaPureWhite, ui.Hex("#FFFFFF").Alpha(0.28), dohnaCyan
-	default:
-		return pal.Surface, pal.SurfaceHover, pal.Text, pal.BorderStrong, dohnaCyan
-	}
-}
-
-func dohnaButton(c *ui.Context, label string, v dohnaVariant) ui.Element {
-	return dohnaButtonStyled(c, label, v, 15, 7, 12.5)
-}
-
-func dohnaButtonSmall(c *ui.Context, label string, v dohnaVariant) ui.Element {
-	return dohnaButtonStyled(c, label, v, 11, 4.5, 11.5)
-}
-
-func dohnaButtonStyled(c *ui.Context, label string, v dohnaVariant, padX, padY, fontSize float32) ui.Element {
-	pal := dohnaPal(c)
-	bg, hoverBg, fg, borderCol, shadowCol := variantSpec(pal, v)
+func uiButtonStyled(c *ui.Context, label string, v btnVariant, padX, padY, fontSize float32) ui.Element {
+	colors := pal(c)
 	btn := ui.ButtonBase(c).
 		PaddingX(padX).
 		PaddingY(padY).
 		Cursor(ui.CursorPointer).
+		Transition(uiColorTransition).
 		Shrink(0)
-
 	hovered := btn.Hovered()
 	pressed := btn.Pressed()
 
+	bg, hoverBg, fg, hoverFg, border := buttonColors(colors, v)
 	fill := bg
 	textCol := fg
-	var dx, dy float32
-	var sx, sy float32
-	if v == variantPrimary || v == variantMagenta {
-		sx, sy = 3.5, 3.5
-	}
-	if pressed {
+	borderCol := border
+	if hovered || pressed {
 		fill = hoverBg
-		if v == variantDanger {
-			textCol = dohnaPureWhite
-		}
-		dx, dy = 1.5, 1.5
-		sx, sy = 1.5, 1.5
-	} else if hovered {
-		fill = hoverBg
-		if v == variantDanger {
-			textCol = dohnaPureWhite
-		}
-		dx, dy = -1, -1
-		sx, sy = 4, 4
+		textCol = hoverFg
 	}
 
-	bCol := borderCol
-	if hovered && v == variantSecondary {
-		bCol = dohnaCyan
-	}
-
-	btn.AnimatePose(ui.Pose{X: dx, Y: dy}, ui.Snappy).
-		Draw(func(p *ui.Painter, r ui.Rect) {
-			drawSlantBox(p, r, 6, fill, bCol, 1.5, shadowCol, sx, sy)
-		}).
-		Children(func() {
-			ui.Text(c, label).FontSize(fontSize).Bold().LetterSpacing(0.4).TextColor(textCol).NoWrap()
-		})
+	btn.Draw(func(p *ui.Painter, r ui.Rect) {
+		drawFill, drawBorder := fill, borderCol
+		if btn.IsDisabled() {
+			drawFill = colors.SurfaceMuted
+			drawBorder = colors.Border
+		}
+		drawRoundedSurface(p, r, drawFill, drawBorder, 6)
+	}).Children(func() {
+		textColor := textCol
+		if btn.IsDisabled() {
+			textColor = colors.TextDim
+		}
+		ui.Text(c, label).FontSize(fontSize).TextColor(textColor).NoWrap()
+	})
 	return btn
 }
 
-func dohnaSticker(c *ui.Context, label string, bg, fg ui.Color, tilt float32) ui.Element {
-	return dohnaStickerShadow(c, label, bg, fg, ui.Transparent, tilt)
+func buttonColors(colors palette, v btnVariant) (bg, hoverBg, fg, hoverFg, border ui.Color) {
+	switch v {
+	case btnPrimary:
+		return colors.Accent, colors.AccentHover, colors.AccentText, colors.AccentText, colors.Accent
+	case btnQuiet:
+		return ui.Transparent, colors.SurfaceHover, colors.TextMuted, colors.Text, ui.Transparent
+	case btnDanger:
+		return colors.Surface, tinted(colors.Danger, colors.Dark), colors.Danger, colors.Danger, colors.Danger.Alpha(0.5)
+	case btnDangerSolid:
+		return colors.Danger, colors.Danger.Alpha(0.86), ui.Hex("#FFFFFF"), ui.Hex("#FFFFFF"), colors.Danger
+	default:
+		return colors.Surface, colors.SurfaceHover, colors.Text, colors.Text, colors.BorderStrong
+	}
 }
 
-func dohnaStickerShadow(c *ui.Context, label string, bg, fg, shadowCol ui.Color, tilt float32) ui.Element {
-	var sx, sy float32
-	if shadowCol != ui.Transparent {
-		sx, sy = 2.5, 2.5
-	}
-	el := ui.Row(c).
+func uiButtonSmallText(c *ui.Context, label string, v btnVariant, text ui.Color) ui.Element {
+	colors := pal(c)
+	btn := ui.ButtonBase(c).
 		PaddingX(9).
-		PaddingY(2.5).
+		PaddingY(3.5).
+		Cursor(ui.CursorPointer).
+		Transition(uiColorTransition).
+		Shrink(0)
+	bg, hoverBg, _, _, border := buttonColors(colors, v)
+	fill := bg
+	if btn.Hovered() || btn.Pressed() {
+		fill = hoverBg
+	}
+	btn.Draw(func(p *ui.Painter, r ui.Rect) {
+		drawFill, drawBorder := fill, border
+		if btn.IsDisabled() {
+			drawFill = colors.SurfaceMuted
+			drawBorder = colors.Border
+		}
+		drawRoundedSurface(p, r, drawFill, drawBorder, 6)
+	}).Children(func() {
+		textColor := text
+		if btn.IsDisabled() {
+			textColor = colors.TextDim
+		}
+		ui.Text(c, label).FontSize(12.5).TextColor(textColor).NoWrap()
+	})
+	return btn
+}
+
+func uiButtonChoice(c *ui.Context, label string, selected bool) ui.Element {
+	colors := pal(c)
+	btn := ui.ButtonBase(c).
+		PaddingX(9).
+		PaddingY(3.5).
+		Cursor(ui.CursorPointer).
+		Transition(uiColorTransition).
+		Shrink(0)
+	btn.Draw(func(p *ui.Painter, r ui.Rect) {
+		bg, border := colors.Surface, colors.BorderStrong
+		if selected {
+			bg, border = colors.AccentSoft, colors.Accent
+		} else if btn.Hovered() || btn.Pressed() {
+			bg = colors.SurfaceHover
+		}
+		if btn.IsDisabled() {
+			bg, border = colors.SurfaceMuted, colors.Border
+		}
+		drawRoundedSurface(p, r, bg, border, 6)
+	}).Children(func() {
+		fg := colors.Text
+		if btn.IsDisabled() {
+			fg = colors.TextDim
+		}
+		text := ui.Text(c, label).FontSize(12.5).TextColor(fg).NoWrap()
+		if selected {
+			text.Bold()
+		}
+	})
+	return btn
+}
+
+type tone int
+
+const (
+	toneNeutral tone = iota
+	toneInfo
+	toneSuccess
+	toneWarning
+	toneDanger
+	toneAccent
+)
+
+func toneColor(colors palette, t tone) ui.Color {
+	switch t {
+	case toneInfo:
+		return colors.Info
+	case toneSuccess:
+		return colors.Success
+	case toneWarning:
+		return colors.Warning
+	case toneDanger:
+		return colors.Danger
+	case toneAccent:
+		return colors.Accent
+	default:
+		return colors.TextMuted
+	}
+}
+
+func toneBackground(colors palette, t tone) ui.Color {
+	if t == toneNeutral {
+		return colors.SurfaceMuted
+	}
+	return tinted(toneColor(colors, t), colors.Dark)
+}
+
+func uiBadge(c *ui.Context, text string, t tone) ui.Element {
+	colors := pal(c)
+	return ui.Row(c).
+		PaddingX(6).
+		PaddingY(1.5).
 		AlignItems(ui.Center).
 		Shrink(0).
-		Draw(func(p *ui.Painter, r ui.Rect) {
-			drawSlantBox(p, r, 5, bg, ui.Transparent, 0, shadowCol, sx, sy)
+		Background(toneBackground(colors, t)).
+		Radius(4).
+		Children(func() {
+			ui.Text(c, text).FontSize(11.5).Bold().TextColor(toneColor(colors, t)).NoWrap()
 		})
-	if tilt != 0 {
-		el.Rotate(tilt)
-	}
-	return el.Children(func() {
-		ui.Text(c, label).FontSize(10.5).Bold().LetterSpacing(0.6).TextColor(fg).NoWrap()
-	})
 }
 
-func dohnaBadgeColors(pal dohnaPalette, b Badge) (bg, fg ui.Color) {
+func badgeTone(b Badge) tone {
 	switch b {
 	case BadgeError:
-		return dohnaCoral, dohnaPureWhite
+		return toneDanger
 	case BadgePending:
-		return dohnaYellow, dohnaInk
+		return toneWarning
 	case BadgeRunning:
-		return dohnaCyan, dohnaInk
-	case BadgeQueued:
-		return dohnaMagenta, dohnaPureWhite
-	case BadgeManual:
-		return pal.InputBg, pal.Muted
+		return toneInfo
+	case BadgeQueued, BadgeManual:
+		return toneNeutral
 	default:
-		return pal.Surface, pal.Text
+		return toneNeutral
 	}
 }
 
-func dohnaStarIcon(c *ui.Context, size float32, color ui.Color) ui.Element {
-	return ui.Box(c).Size(size, size).Shrink(0).Draw(func(p *ui.Painter, r ui.Rect) {
-		var path ui.Path
-		cx, cy := r.X+r.W/2, r.Y+r.H/2
-		outer, inner := r.W*0.48, r.W*0.21
-		for i := range 10 {
-			rad := outer
-			if i%2 == 1 {
-				rad = inner
-			}
-			a := float64(i)*math.Pi/5 - math.Pi/2
-			x, y := cx+rad*float32(math.Cos(a)), cy+rad*float32(math.Sin(a))
-			if i == 0 {
-				path.MoveTo(x, y)
-			} else {
-				path.LineTo(x, y)
-			}
-		}
-		path.Close()
-		p.FillPath(&path, color)
-	})
-}
-
-func dohnaStatusDot(c *ui.Context, color ui.Color, pulse bool) ui.Element {
-	return ui.Box(c).Size(13, 13).Shrink(0).Draw(func(p *ui.Painter, r ui.Rect) {
+func uiStatusDot(c *ui.Context, color ui.Color, pulse bool) ui.Element {
+	return ui.Box(c).Size(12, 12).Shrink(0).Draw(func(p *ui.Painter, r ui.Rect) {
 		cx, cy := r.X+r.W/2, r.Y+r.H/2
 		if pulse {
 			const period = 1600
 			ms := float64(p.Now().UnixMilli() % period)
 			t := float32(ms / period)
 			p.After(120 * time.Millisecond)
-			ringR := 3.5 + t*3
+			ringR := 4 + t*3
 			ringRect := ui.Rect{X: cx - ringR, Y: cy - ringR, W: ringR * 2, H: ringR * 2}
-			p.Stroke(ringRect, color.Alpha(1-t), ringR, 1.5)
+			p.Stroke(ringRect, color.Alpha(1-t), ringR, 1.4)
 		}
-		const d float32 = 7.5
+		const d float32 = 8
 		dotRect := ui.Rect{X: cx - d/2, Y: cy - d/2, W: d, H: d}
 		p.Fill(dotRect, color, d/2)
 	})
 }
 
-func dohnaSlantMeter(c *ui.Context, ratio float32, width, height float32, accentA, accentB ui.Color) ui.Element {
-	pal := dohnaPal(c)
+func uiMeter(c *ui.Context, ratio float32, width, height float32) ui.Element {
+	colors := pal(c)
 	clamped := max(float32(0), min(float32(1), ratio))
 	return ui.Box(c).Size(width, height).Shrink(0).Draw(func(p *ui.Painter, r ui.Rect) {
-		s := min(float32(4), r.W*0.32)
-		track := slantPath(r, s)
-		p.FillPath(&track, pal.InputBg)
-		p.StrokePath(&track, 1, pal.BorderStrong)
-		innerW := max(float32(0), r.W-s)
-		fillW := innerW * clamped
+		p.Fill(r, colors.SurfaceMuted, 2)
+		fillW := r.W * clamped
 		if fillW > 0 {
-			var fp ui.Path
-			fp.MoveTo(r.X+s, r.Y)
-			fp.LineTo(r.X+s+fillW, r.Y)
-			fp.LineTo(r.X+fillW, r.Y+r.H)
-			fp.LineTo(r.X, r.Y+r.H)
-			fp.Close()
-			col := accentA
-			if clamped > 0.75 {
-				col = accentB
+			fill := colors.Accent
+			if clamped >= 1 {
+				fill = colors.Danger
+			} else if clamped > 0.75 {
+				fill = colors.Warning
 			}
-			p.FillPath(&fp, col)
+			p.Fill(ui.Rect{X: r.X, Y: r.Y, W: fillW, H: r.H}, fill, 2)
 		}
 	})
 }
 
-func dohnaPageBar(c *ui.Context, leading, actions func()) {
-	pal := dohnaPal(c)
+func uiPageBar(c *ui.Context, leading, actions func()) {
+	colors := pal(c)
 	ui.Row(c).
 		FillWidth().
-		Padding(0, 0, 14, 0).
+		Padding(0, 0, 12, 0).
 		BorderWidth(0, 0, 1, 0).
-		BorderColor(pal.Border).
+		BorderColor(colors.Border).
 		AlignItems(ui.Center).
-		Gap(14).
+		Gap(12).
 		Wrap().
 		Shrink(0).
 		Children(func() {
@@ -495,67 +452,43 @@ func dohnaPageBar(c *ui.Context, leading, actions func()) {
 		})
 }
 
-func dohnaSectionHeader(c *ui.Context, num, title string, cyanVariant bool) {
-	pal := dohnaPal(c)
-	badgeBg, badgeFg, shadowCol := dohnaMagenta, dohnaPureWhite, dohnaYellow
-	lineAccent := dohnaMagenta
-	if cyanVariant {
-		badgeBg, badgeFg, shadowCol = dohnaCyan, dohnaInk, dohnaMagenta
-		lineAccent = dohnaCyan
-	}
-	ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
-		dohnaStickerShadow(c, num, badgeBg, badgeFg, shadowCol, 0)
-		ui.Text(c, title).FontSize(17).Bold().LetterSpacing(0.2).TextColor(pal.Text).NoWrap()
-		ui.Box(c).Grow(1).Height(8).Draw(func(p *ui.Painter, r ui.Rect) {
-			cy := r.Y + r.H/2
-			p.Line(r.X, cy, r.X+r.W, cy, 1.5, pal.Border)
-			accentW := min(float32(96), r.W*0.45)
-			if accentW > 0 {
-				p.Line(r.X, cy, r.X+accentW, cy, 2, lineAccent)
-			}
-			if r.W > 24 {
-				tick := slantPath(ui.Rect{X: r.X, Y: cy - 2.5, W: 20, H: 5}, 3)
-				p.FillPath(&tick, dohnaYellow)
-			}
-		})
+func uiSectionHeader(c *ui.Context, title, count string) {
+	colors := pal(c)
+	ui.Row(c).FillWidth().Gap(7).AlignItems(ui.Center).Children(func() {
+		ui.Text(c, title).FontSize(15).Bold().TextColor(colors.Text).NoWrap()
+		if count != "" {
+			ui.Text(c, count).FontSize(12).TextColor(colors.TextDim).NoWrap()
+		}
 	})
 }
 
-func dohnaChevron(c *ui.Context, deg float32) ui.Element {
-	pal := dohnaPal(c)
+func uiChevron(c *ui.Context, deg float32) ui.Element {
+	colors := pal(c)
 	return ui.Box(c).Size(14, 14).Shrink(0).Rotate(deg).Draw(func(p *ui.Painter, r ui.Rect) {
 		var path ui.Path
 		path.MoveTo(r.X+4.5, r.Y+3).LineTo(r.X+10, r.Y+7).LineTo(r.X+4.5, r.Y+11)
-		p.StrokePath(&path, 2, pal.Text)
+		p.StrokePath(&path, 1.6, colors.TextMuted)
 	})
 }
 
-func dohnaCodePill(c *ui.Context, text string) ui.Element {
-	pal := dohnaPal(c)
-	bg := dohnaYellow.Alpha(0.16)
-	fg := dohnaYellow
-	bCol := dohnaYellow.Alpha(0.45)
-	if !pal.Dark {
-		bg = ui.Hex("#FFF59D")
-		fg = dohnaInk
-		bCol = dohnaInk.Alpha(0.5)
-	}
+func uiCodeChip(c *ui.Context, text string) ui.Element {
+	colors := pal(c)
 	return ui.Box(c).
-		PaddingX(7).
-		PaddingY(2).
-		Radius(2).
-		Background(bg).
-		Border(1, bCol).
+		PaddingX(6).
+		PaddingY(1.5).
+		Radius(4).
+		Background(colors.SurfaceMuted).
+		Border(1, colors.Border).
 		Shrink(0).
 		Children(func() {
-			ui.Text(c, text).FontSize(11).Bold().TextColor(fg).NoWrap()
+			ui.Text(c, text).FontSize(12).TextColor(colors.TextMuted).NoWrap()
 		})
 }
 
-func dohnaSwitch(c *ui.Context, on *bool, label string) ui.Element {
-	pal := dohnaPal(c)
+func uiSwitch(c *ui.Context, on *bool, label string) ui.Element {
+	colors := pal(c)
 	sw := ui.SwitchBase(c, on).
-		Gap(12).
+		Gap(10).
 		AlignItems(ui.Center).
 		Cursor(ui.CursorPointer)
 	target := float32(0)
@@ -564,144 +497,130 @@ func dohnaSwitch(c *ui.Context, on *bool, label string) ui.Element {
 	}
 	pos := sw.AnimateTo("sw", target, ui.Snappy)
 	sw.Children(func() {
-		trackBg := pal.InputBg
-		borderCol := pal.BorderStrong
-		thumbCol := dohnaPureWhite
-		thumbBorder := pal.BorderStrong
-		if !pal.Dark {
-			thumbCol = dohnaInk
-		}
-		if *on {
-			trackBg = dohnaLime
-			borderCol = dohnaLime
-			thumbCol = dohnaInk
-			thumbBorder = dohnaInk
-		}
 		ui.Box(c).
-			Size(48, 24).
+			Size(34, 18).
 			Shrink(0).
 			Draw(func(p *ui.Painter, r ui.Rect) {
-				drawSlantBox(p, r, 5, trackBg, borderCol, 1.5, pal.Shadow, 2.5*pos, 2.5*pos)
-				thumbW := float32(16)
-				thumbH := float32(16)
-				travel := r.W - thumbW - 10
-				tx := r.X + 5 + travel*pos
-				ty := r.Y + (r.H-thumbH)/2
-				tp := slantPath(ui.Rect{X: tx, Y: ty, W: thumbW, H: thumbH}, 3)
-				p.FillPath(&tp, thumbCol)
-				p.StrokePath(&tp, 1.2, thumbBorder)
+				track := colors.SurfaceMuted
+				if *on {
+					track = colors.Accent
+				}
+				p.Fill(r, track, 9)
+				if !*on {
+					p.Stroke(r, colors.BorderStrong, 9, 1)
+				}
+				const thumb = float32(14)
+				travel := r.W - thumb - 4
+				tx := r.X + 2 + travel*pos
+				ty := r.Y + (r.H-thumb)/2
+				p.Fill(ui.Rect{X: tx, Y: ty, W: thumb, H: thumb}, ui.Hex("#FFFFFF"), thumb/2)
 			})
 		if label != "" {
-			ui.Text(c, label).FontSize(13.5).Bold().TextColor(pal.Text)
+			ui.Text(c, label).FontSize(13).TextColor(colors.Text)
 		}
 	})
 	return sw
 }
 
-func dohnaField(c *ui.Context, label string, value *string, placeholder string) ui.Element {
-	pal := dohnaPal(c)
+func uiField(c *ui.Context, label string, value *string, placeholder string) ui.Element {
+	colors := pal(c)
 	var input ui.Element
 	ui.Column(c).Grow(1).MinWidth(130).Gap(5).Children(func() {
 		if label != "" {
-			ui.Text(c, label).FontSize(11.5).Bold().LetterSpacing(0.3).TextColor(pal.Muted)
+			ui.Text(c, label).FontSize(12).Bold().TextColor(colors.TextMuted)
 		}
 		ui.Row(c).
 			FillWidth().
-			PaddingX(11).
-			PaddingY(7).
+			PaddingX(10).
+			PaddingY(6).
 			AlignItems(ui.Center).
-			Draw(func(p *ui.Painter, r ui.Rect) {
-				drawChamferSurface(p, r, 8, pal.InputBg, pal.BorderStrong, dohnaCyan, accentLeft, 3, false, false, ui.Transparent)
-			}).
+			Background(colors.Surface).
+			Border(1, colors.BorderStrong).
+			Radius(6).
 			Children(func() {
 				input = ui.TextInputBase(c, value).
 					Grow(1).
 					Placeholder(placeholder).
 					FontSize(13).
-					TextColor(pal.Text)
+					TextColor(colors.Text)
 			})
 	})
 	return input
 }
 
-func dohnaSegmented(c *ui.Context, selected *int, labels []string, matchKey string) ui.Element {
-	pal := dohnaPal(c)
+func uiSegmented(c *ui.Context, selected *int, labels []string, matchKey string) ui.Element {
+	colors := pal(c)
 	tabs := ui.TabsBase(c, selected, len(labels))
 	return tabs.List.
-		Gap(6).
+		Gap(2).
 		Wrap().
+		Padding(2).
+		Background(colors.SurfaceMuted).
+		Border(1, colors.Border).
+		Radius(7).
 		Children(func() {
 			for i, lbl := range labels {
 				active := *selected == i
 				tab := tabs.Tab(i).
-					PaddingX(13).
-					PaddingY(6).
+					PaddingX(10).
+					PaddingY(4).
 					Center().
-					Cursor(ui.CursorPointer)
-				hovered := tab.Hovered()
-				bg := pal.InputBg
-				fg := pal.Muted
-				bCol := pal.Border
-				shadowCol := ui.Transparent
-				var sx, sy float32
+					Cursor(ui.CursorPointer).
+					Radius(5)
+				fg := colors.TextMuted
 				if active {
-					bg = dohnaMagenta
-					fg = dohnaPureWhite
-					bCol = dohnaMagenta
-					shadowCol = dohnaYellow
-					sx, sy = 3, 3
+					fg = colors.Text
+					tab.Background(colors.Surface).Border(1, colors.BorderStrong)
 					tab.Transition(ui.ElementTransition{
 						Match:     matchKey,
 						Colors:    true,
 						Animation: &ui.Snappy,
 					})
-				} else if hovered {
-					bg = pal.SurfaceHover
-					fg = pal.Text
-					bCol = pal.BorderStrong
+				} else if tab.Hovered() {
+					fg = colors.Text
 				}
-				tab.Draw(func(p *ui.Painter, r ui.Rect) {
-					drawSlantBox(p, r, 5, bg, bCol, 1, shadowCol, sx, sy)
-				}).Children(func() {
-					ui.Text(c, lbl).FontSize(12).Bold().TextColor(fg).NoWrap()
+				tab.Children(func() {
+					text := ui.Text(c, lbl).FontSize(12.5).TextColor(fg).NoWrap()
+					if active {
+						text.Bold()
+					}
 				})
 			}
 		})
 }
 
-func dohnaKPICard(c *ui.Context, title, value, sub string, accent ui.Color, onClick func()) ui.Element {
-	pal := dohnaPal(c)
+func uiKPICard(c *ui.Context, title, value, sub string, onClick func()) ui.Element {
+	colors := pal(c)
 	var card ui.Element
 	if onClick != nil {
 		card = ui.ButtonBase(c).
 			Grow(1).
 			MinWidth(180).
-			Padding(14, 16, 14, 16).
+			Padding(13, 14, 13, 14).
 			Cursor(ui.CursorPointer)
-		var dx, dy float32
-		if card.Hovered() {
-			dx, dy = -1, -1
-		}
-		card.AnimatePose(ui.Pose{X: dx, Y: dy}, ui.Snappy)
 	} else {
 		card = ui.Column(c).
 			Grow(1).
 			MinWidth(180).
-			Padding(14, 16, 14, 16)
+			Padding(13, 14, 13, 14)
 	}
 
 	card.Draw(func(p *ui.Painter, r ui.Rect) {
-		drawChamferSurface(p, r, 12, pal.Surface, pal.Border, accent, accentTop, 3, false, false, ui.Transparent)
+		bg := colors.Surface
+		if onClick != nil && card.Hovered() {
+			bg = colors.SurfaceHover
+		}
+		drawPanel(p, r, bg, colors.Border)
 	}).Children(func() {
-		ui.Column(c).FillWidth().Gap(5).Children(func() {
-			ui.Text(c, title).FontSize(11.5).Bold().LetterSpacing(0.4).TextColor(pal.Muted).NoWrap()
+		ui.Column(c).FillWidth().Gap(4).Children(func() {
+			ui.Text(c, title).FontSize(12).TextColor(colors.TextMuted).NoWrap()
 			ui.Text(c, value).
-				FontSize(26).
+				FontSize(24).
 				Bold().
-				TextColor(pal.Text).
+				TextColor(colors.Text).
 				ContentTransition(ui.ContentTransition{Numeric: true})
 			if sub != "" {
-				ui.Text(c, sub).FontSize(11).Bold().TextColor(pal.Dim).MaxLines(1).Ellipsis("...")
+				ui.Text(c, sub).FontSize(12).TextColor(colors.TextDim).MaxLines(1).Ellipsis("...")
 			}
 		})
 	})
@@ -712,15 +631,15 @@ func dohnaKPICard(c *ui.Context, title, value, sub string, accent ui.Color, onCl
 	return card
 }
 
-type dohnaSegment struct {
+type uiSegment struct {
 	Label string
 	Value float64
 	Color ui.Color
 }
 
-func dohnaStackedBar(c *ui.Context, segments []dohnaSegment) ui.Element {
-	pal := dohnaPal(c)
-	var active []dohnaSegment
+func uiStackedBar(c *ui.Context, segments []uiSegment) ui.Element {
+	colors := pal(c)
+	var active []uiSegment
 	total := 0.0
 	for _, seg := range segments {
 		if seg.Value > 0 {
@@ -730,38 +649,29 @@ func dohnaStackedBar(c *ui.Context, segments []dohnaSegment) ui.Element {
 	}
 	return ui.Box(c).
 		FillWidth().
-		Height(16).
+		Height(10).
 		Draw(func(p *ui.Painter, r ui.Rect) {
-			s := min(float32(6), r.W*0.32)
-			bgPath := slantPath(r, s)
-			p.FillPath(&bgPath, pal.InputBg)
+			p.Fill(r, colors.SurfaceMuted, 4)
 			if total <= 0 || len(active) == 0 {
-				p.StrokePath(&bgPath, 1, pal.BorderStrong)
 				return
 			}
-			innerW := max(float32(0), r.W-s)
-			u0 := float32(0)
-			for i, seg := range active {
-				u1 := u0 + innerW*float32(seg.Value/total)
-				if i == len(active)-1 || u1 > innerW {
-					u1 = innerW
+			p.Clip(r, 4, func() {
+				x := r.X
+				for i, seg := range active {
+					w := r.W * float32(seg.Value/total)
+					if i == len(active)-1 || x+w > r.X+r.W {
+						w = r.X + r.W - x
+					}
+					if w > 0 {
+						p.Fill(ui.Rect{X: x, Y: r.Y, W: w, H: r.H}, seg.Color, 0)
+					}
+					x += w
 				}
-				if u1 > u0 {
-					var segP ui.Path
-					segP.MoveTo(r.X+s+u0, r.Y)
-					segP.LineTo(r.X+s+u1, r.Y)
-					segP.LineTo(r.X+u1, r.Y+r.H)
-					segP.LineTo(r.X+u0, r.Y+r.H)
-					segP.Close()
-					p.FillPath(&segP, seg.Color)
-				}
-				u0 = u1
-			}
-			p.StrokePath(&bgPath, 1, pal.BorderStrong)
+			})
 		})
 }
 
-type dohnaBarItem struct {
+type uiBarItem struct {
 	Key     string
 	Label   string
 	Value   float64
@@ -769,8 +679,8 @@ type dohnaBarItem struct {
 	Color   ui.Color
 }
 
-func dohnaBarChart(c *ui.Context, items []dohnaBarItem, maxVal float64, height float32) ui.Element {
-	pal := dohnaPal(c)
+func uiBarChart(c *ui.Context, items []uiBarItem, maxVal float64, height float32) ui.Element {
+	colors := pal(c)
 	if maxVal <= 0 {
 		for _, it := range items {
 			if it.Value > maxVal {
@@ -784,13 +694,10 @@ func dohnaBarChart(c *ui.Context, items []dohnaBarItem, maxVal float64, height f
 	return ui.Row(c).
 		FillWidth().
 		Height(height).
-		Padding(12, 10, 6, 10).
+		Padding(12, 8, 4, 8).
 		Gap(6).
 		AlignItems(ui.End).
 		Clip().
-		Draw(func(p *ui.Painter, r ui.Rect) {
-			drawChamferSurface(p, r, 10, pal.CanvasDim, pal.Border, dohnaMagenta, accentLeft, 2, false, false, ui.Transparent)
-		}).
 		Children(func() {
 			availH := max(float32(40), height-40)
 			for _, it := range items {
@@ -808,15 +715,16 @@ func dohnaBarChart(c *ui.Context, items []dohnaBarItem, maxVal float64, height f
 					ui.Box(c).
 						FillWidth().
 						Height(barH).
-						Background(it.Color)
-					ui.Text(c, it.Label).FontSize(10).Bold().TextColor(pal.Dim).MaxLines(1).Ellipsis("")
+						Background(it.Color).
+						Radius(2)
+					ui.Text(c, it.Label).FontSize(12).TextColor(colors.TextDim).MaxLines(1).Ellipsis("")
 				})
 			}
 		})
 }
 
-func dohnaChoiceTile(c *ui.Context, label string, value *string, fallback, subtitle string, options [][2]string, feedback ...func()) bool {
-	pal := dohnaPal(c)
+func uiChoiceTile(c *ui.Context, label string, value *string, fallback, subtitle string, options [][2]string, feedback ...func()) bool {
+	colors := pal(c)
 	explicit := strings.TrimSpace(*value)
 	cur := explicit
 	if cur == "" {
@@ -829,12 +737,12 @@ func dohnaChoiceTile(c *ui.Context, label string, value *string, fallback, subti
 		Padding(12, 14, 12, 14).
 		Gap(8).
 		Draw(func(p *ui.Painter, r ui.Rect) {
-			drawChamferSurface(p, r, 10, pal.Surface, pal.Border, pal.BorderStrong, accentTop, 2, false, false, ui.Transparent)
+			drawPanel(p, r, colors.Surface, colors.Border)
 		}).
 		Children(func() {
-			ui.Text(c, label).FontSize(12).Bold().LetterSpacing(0.3).TextColor(pal.Muted).NoWrap()
+			ui.Text(c, label).FontSize(12).Bold().TextColor(colors.TextMuted).NoWrap()
 			if explicit == "" && subtitle != "" {
-				ui.Text(c, subtitle).FontSize(10.5).TextColor(pal.Dim).MaxLines(1).Ellipsis("...")
+				ui.Text(c, subtitle).FontSize(12).TextColor(colors.TextDim).MaxLines(1).Ellipsis("...")
 			}
 			matched := false
 			for _, opt := range options {
@@ -843,21 +751,31 @@ func dohnaChoiceTile(c *ui.Context, label string, value *string, fallback, subti
 					break
 				}
 			}
-			ui.Row(c).FillWidth().Wrap().Gap(6).Children(func() {
+			ui.Row(c).FillWidth().Wrap().Gap(4).Padding(2).Background(colors.SurfaceMuted).Border(1, colors.Border).Radius(7).Children(func() {
 				for _, opt := range options {
 					optVal, optLbl := opt[0], opt[1]
 					selected := choiceValuesEqual(cur, optVal)
-					variant := variantSecondary
+					choice := ui.ButtonBase(c).PaddingX(9).PaddingY(3.5).Cursor(ui.CursorPointer).Radius(5)
+					fg := colors.TextMuted
 					if selected {
-						variant = variantMagenta
+						fg = colors.Text
+						choice.Background(colors.Surface).Border(1, colors.BorderStrong)
+					} else if choice.Hovered() {
+						fg = colors.Text
 					}
-					if dohnaButtonSmall(c, optLbl, variant).Clicked() && !selected {
+					choice.Children(func() {
+						text := ui.Text(c, optLbl).FontSize(12.5).TextColor(fg).NoWrap()
+						if selected {
+							text.Bold()
+						}
+					})
+					if choice.Clicked() && !selected {
 						*value = optVal
 						changed = true
 					}
 				}
 				if !matched && cur != "" {
-					dohnaButtonSmall(c, cur, variantMagenta)
+					uiBadge(c, cur, toneAccent)
 				}
 			})
 			for _, render := range feedback {
@@ -876,12 +794,4 @@ func choiceValuesEqual(a, b string) bool {
 		}
 	}
 	return a == b
-}
-
-// Cyan remains an accent on light surfaces. Dark teal keeps text readable.
-func (pal dohnaPalette) link() ui.Color {
-	if pal.Dark {
-		return dohnaCyan
-	}
-	return ui.Hex("#00627A")
 }

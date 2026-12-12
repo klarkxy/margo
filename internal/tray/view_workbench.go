@@ -56,9 +56,15 @@ func (m *Model) returnToList() {
 func (m *Model) workbenchTabs(c *ui.Context, count int) {
 	mode := m.WBMode()
 	next := mode
-	m.secondaryTabs(c, "inbox-sections", &next, []string{
-		fmt.Sprintf(m.Text("wbModeInbox"), count),
-		m.Text("wbModePRs"),
+	ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
+		uiSegmented(c, &next, []string{
+			fmt.Sprintf(m.Text("wbModeInbox"), count),
+			m.Text("wbModePRs"),
+		}, "inbox-sections")
+		ui.Spacer(c)
+		if uiButtonSmall(c, m.Text("customLinkToggle"), btnSecondary).Clicked() {
+			m.setManualReviewOpen(true)
+		}
 	})
 	if next != mode {
 		m.returnToList()
@@ -77,7 +83,7 @@ func (m *Model) workbench(c *ui.Context, attempts []engine.AttemptView, prs []en
 	}
 	attention := attentionItems(groups, access)
 	if m.WBMode() == wbModeJobs {
-		ui.Column(c).Grow(1).MinHeight(0).Padding(16, 20).Gap(14).Children(func() {
+		ui.Column(c).Grow(1).MinHeight(0).Padding(20, 24).Gap(14).Children(func() {
 			m.jobsQueue(c, attempts, prs, groups, resolvedDrafts(drafts))
 		})
 		return
@@ -88,7 +94,7 @@ func (m *Model) workbench(c *ui.Context, attempts []engine.AttemptView, prs []en
 				m.sidebar(c, attempts, prs, groups, attention)
 				return
 			}
-			if dohnaButtonSmall(c, m.Text("backToList"), variantSecondary).AlignSelf(ui.Start).Margin(8, 12, 0, 12).Clicked() {
+			if uiButtonSmall(c, m.Text("backToList"), btnSecondary).AlignSelf(ui.Start).Margin(8, 12, 0, 12).Clicked() {
 				m.returnToList()
 			}
 			filtered := m.filteredGroups(groups)
@@ -130,30 +136,29 @@ var margoArtwork = sync.OnceValue(func() ui.ImageSource {
 })
 
 func (m *Model) emptyReview(c *ui.Context, msg string) {
-	pal := dohnaPal(c)
+	pal := pal(c)
 	width, _ := c.Size()
 	ui.Row(c).FillWidth().AlignItems(ui.Center).Padding(22).Gap(18).
 		Draw(func(p *ui.Painter, r ui.Rect) {
-			drawChamferSurface(p, r, 16, pal.Surface, pal.Border, dohnaMagenta, accentTop, 3, false, true, pal.StripeA)
+			drawPanel(p, r, pal.Surface, pal.Border)
 		}).Children(func() {
 		ui.Column(c).Grow(1).Basis(0).MinWidth(0).Gap(14).Children(func() {
-			dohnaStickerShadow(c, "MARGO", dohnaYellow, dohnaInk, dohnaMagenta, -2).AlignSelf(ui.Start)
-			ui.Text(c, m.Text(msg)).FontSize(23).Bold().TextColor(pal.Text)
+			ui.Text(c, m.Text(msg)).FontSize(15).Bold().TextColor(pal.Text)
 			switch msg {
 			case "empty":
-				ui.Text(c, m.Text("emptyHint")).FontSize(13).TextColor(pal.Muted)
+				ui.Text(c, m.Text("emptyHint")).FontSize(13).TextColor(pal.TextMuted)
 				m.setupLinks(c)
 			case "noMatches":
-				ui.Text(c, m.Text("noMatchesHint")).FontSize(13).TextColor(pal.Muted)
-				if dohnaButton(c, m.Text("clearFilters"), variantCyan).AlignSelf(ui.Start).Clicked() {
+				ui.Text(c, m.Text("noMatchesHint")).FontSize(13).TextColor(pal.TextMuted)
+				if uiButton(c, m.Text("clearFilters"), btnSecondary).AlignSelf(ui.Start).Clicked() {
 					m.searchQuery, m.filterTab = "", 0
 				}
 			case "attnAccess":
-				if dohnaButton(c, m.Text("navRepos"), variantCyan).AlignSelf(ui.Start).Clicked() {
+				if uiButton(c, m.Text("navRepos"), btnSecondary).AlignSelf(ui.Start).Clicked() {
 					m.openRepoList("")
 				}
 			case "inboxEmpty":
-				if dohnaButton(c, m.Text("wbModePRs"), variantCyan).AlignSelf(ui.Start).Clicked() {
+				if uiButton(c, m.Text("wbModePRs"), btnSecondary).AlignSelf(ui.Start).Clicked() {
 					m.searchQuery, m.filterTab = "", 0
 					m.returnToList()
 					m.SetWBMode(wbModePRs)
@@ -170,17 +175,17 @@ func (m *Model) emptyReview(c *ui.Context, msg string) {
 
 func (m *Model) setupLinks(c *ui.Context) {
 	ui.Row(c).Wrap().Gap(10).Children(func() {
-		if dohnaButtonSmall(c, m.Text("navRepos"), variantSecondary).Clicked() {
+		if uiButtonSmall(c, m.Text("navRepos"), btnSecondary).Clicked() {
 			m.openRepoList("")
 		}
-		if dohnaButtonSmall(c, m.Text("subModel"), variantSecondary).Clicked() {
+		if uiButtonSmall(c, m.Text("subModel"), btnSecondary).Clicked() {
 			m.JumpToModelSettings()
 		}
 	})
 }
 
 func (m *Model) manualReview(c *ui.Context) {
-	pal := dohnaPal(c)
+	pal := pal(c)
 	cfg, _ := m.ConfigAndMetrics()
 	repos := cfg.Config.Repos
 	before := m.manualEnqueueForm()
@@ -202,15 +207,15 @@ func (m *Model) manualReview(c *ui.Context) {
 	}
 	ui.Scroll(c).Grow(1).Key("manual-review").Children(func() {
 		ui.Column(c).FillWidth().MaxWidth(820).AlignSelf(ui.Center).Padding(20).Gap(16).Children(func() {
-			dohnaSectionHeader(c, "PR", m.Text("qEnqueueTitle"), true)
+			uiSectionHeader(c, m.Text("qEnqueueTitle"), "")
 			ui.Column(c).FillWidth().Padding(20).Gap(14).Draw(func(p *ui.Painter, r ui.Rect) {
-				drawChamferSurface(p, r, 12, pal.Surface, pal.Border, dohnaYellow, accentTop, 3, false, true, pal.StripeB)
+				drawPanel(p, r, pal.Surface, pal.Border)
 			}).Children(func() {
 				ui.Text(c, m.Text("refHint")).FontSize(13).Bold().TextColor(pal.Text)
 				input := ui.TextInputBase(c, &m.enqueuePR).
 					AutoFocus().ReadOnly(busy).FillWidth().Padding(12).
-					Placeholder(m.Text("qPRPlaceholder")).Background(pal.InputBg).
-					Border(1, pal.BorderStrong).FontSize(15).TextColor(pal.Text)
+					Placeholder(m.Text("qPRPlaceholder")).Background(pal.SurfaceMuted).Radius(6).
+					Border(1, pal.BorderStrong).FontSize(13).TextColor(pal.Text)
 				// Consume typing and option edits before applying a completed request.
 				_ = input.Changed()
 				raw := strings.TrimSpace(m.enqueuePR)
@@ -220,21 +225,17 @@ func (m *Model) manualReview(c *ui.Context) {
 							if r.Name == "" {
 								continue
 							}
-							v := variantSecondary
-							if r.Name == m.selectedEnqRepo {
-								v = variantCyan
-							}
-							if dohnaButtonSmall(c, r.Name, v).Disabled(busy).Clicked() {
+							if uiButtonChoice(c, r.Name, r.Name == m.selectedEnqRepo).Disabled(busy).Clicked() {
 								m.selectedEnqRepo = r.Name
 							}
 						}
 					})
 				}
 				ui.Box(c).FillWidth().Height(1).Background(pal.Border)
-				ui.Text(c, m.Text("reviewMode")).FontSize(12).Bold().TextColor(pal.Muted)
-				dohnaSegmented(c, &m.enqueueModeIdx, []string{m.Text("modeSmart"), m.Text("modeDeep"), m.Text("modeFast")}, "wb-enq-mode")
-				ui.Text(c, m.Text("cfgIntensity")).FontSize(12).Bold().TextColor(pal.Muted)
-				dohnaSegmented(c, &m.enqueueIntensityIdx, m.intensityChoiceLabels(), "wb-enq-intensity")
+				ui.Text(c, m.Text("reviewMode")).FontSize(12).Bold().TextColor(pal.TextMuted)
+				uiSegmented(c, &m.enqueueModeIdx, []string{m.Text("modeSmart"), m.Text("modeDeep"), m.Text("modeFast")}, "wb-enq-mode")
+				ui.Text(c, m.Text("cfgIntensity")).FontSize(12).Bold().TextColor(pal.TextMuted)
+				uiSegmented(c, &m.enqueueIntensityIdx, m.intensityChoiceLabels(), "wb-enq-intensity")
 				if m.manualEnqueueForm() != before {
 					m.manualEnqueueEdited()
 				}
@@ -242,7 +243,7 @@ func (m *Model) manualReview(c *ui.Context) {
 				// event end the session before settling the waiting result.
 				feedback := ui.Column(c).FillWidth()
 				ui.Row(c).FillWidth().Wrap().Gap(12).AlignItems(ui.Center).Children(func() {
-					if dohnaButton(c, m.Text("cancel"), variantSecondary).Clicked() || c.Shortcut(0, ui.KeyEscape) {
+					if uiButton(c, m.Text("cancel"), btnSecondary).Clicked() || c.Shortcut(0, ui.KeyEscape) {
 						m.setManualReviewOpen(false)
 					}
 					busy, enqueueErr := m.applyManualEnqueueResult()
@@ -255,7 +256,7 @@ func (m *Model) manualReview(c *ui.Context) {
 					armedNow := false
 					feedback.Hidden(!m.enqueueAdvOpen || (raw == "" && enqueueErr == nil && m.enqueueSuccess == "")).Children(func() {
 						if enqueueErr != nil {
-							ui.Text(c, firstLine(enqueueErr.Error())).FontSize(13).TextColor(dohnaCoral)
+							ui.Text(c, firstLine(enqueueErr.Error())).FontSize(13).TextColor(pal.Danger)
 						}
 						switch {
 						case m.enqueueSuccess != "" || earlierAccepted:
@@ -267,14 +268,14 @@ func (m *Model) manualReview(c *ui.Context) {
 								}
 							}
 							ui.Row(c).Wrap().Gap(12).AlignItems(ui.Center).Children(func() {
-								ui.Text(c, fmt.Sprintf(m.Text(label), target)).Bold().TextColor(pal.link())
+								ui.Text(c, fmt.Sprintf(m.Text(label), target)).Bold().TextColor(pal.Accent)
 								if earlierAccepted && !repeatAllowed && !busy &&
-									dohnaButtonSmall(c, m.Text("reviewAgain"), variantSecondary).Clicked() {
+									uiButtonSmall(c, m.Text("reviewAgain"), btnSecondary).Clicked() {
 									m.enqueueRepeatAllowed = true
 									m.enqueueFormError = nil
 									armedNow = true
 								}
-								if dohnaButtonSmall(c, m.Text("wbModeJobs"), variantCyan).Clicked() {
+								if uiButtonSmall(c, m.Text("wbModeJobs"), btnSecondary).Clicked() {
 									m.queueFilter = 0
 									m.SetWBMode(wbModeJobs)
 									m.setManualReviewOpen(false)
@@ -283,17 +284,17 @@ func (m *Model) manualReview(c *ui.Context) {
 						case enqueueErr != nil:
 							// The error already describes the current input.
 						case raw != "" && err != nil:
-							ui.Text(c, m.Text("refInvalid")).FontSize(12.5).TextColor(dohnaCoral)
+							ui.Text(c, m.Text("refInvalid")).FontSize(13).TextColor(pal.Danger)
 						case raw != "":
-							ui.Text(c, ref).FontSize(13).Bold().TextColor(pal.link())
+							ui.Text(c, ref).FontSize(13).Bold().TextColor(pal.Accent)
 						}
 					})
 					ui.Spacer(c)
 					if busy {
-						ui.Spinner(c).Size(14, 14).TextColor(pal.link())
+						ui.Spinner(c).Size(14, 14).TextColor(pal.Accent)
 					}
 					canSubmit := m.enqueueAdvOpen && err == nil && !busy && (!earlierAccepted || m.enqueueRepeatAllowed)
-					submit := dohnaButton(c, m.Text("qEnqueueBtn"), variantPrimary).Disabled(!canSubmit)
+					submit := uiButton(c, m.Text("qEnqueueBtn"), btnPrimary).Disabled(!canSubmit)
 					if canSubmit && !armedNow && (submit.Clicked() || input.Submitted()) {
 						if action := m.prepareManualEnqueue(); action != nil {
 							m.Run(action)

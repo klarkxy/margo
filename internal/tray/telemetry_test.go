@@ -249,7 +249,7 @@ func TestTelemetryDoctorPanelCollapsedHighlightAndEmptyState(t *testing.T) {
 		return m
 	}
 
-	t.Run("collapsed failure highlights coral and expands on click", func(t *testing.T) {
+	t.Run("collapsed failure highlights danger color and expands on click", func(t *testing.T) {
 		m := newModel()
 		metrics := api.Metrics{
 			Doctor: []store.DoctorResult{
@@ -267,11 +267,11 @@ func TestTelemetryDoctorPanelCollapsedHighlightAndEmptyState(t *testing.T) {
 			t.Fatal("probe cards should stay hidden while collapsed")
 		}
 		img := view.Image()
-		if !imageHasApproxRGB(img, 0xFF, 0x2E, 0x55) {
-			t.Fatal("collapsed failure panel should render coral accent/summary highlight")
+		if !imageHasApproxRGB(img, 0xF0, 0x7A, 0x7A) {
+			t.Fatal("collapsed failure panel should render danger summary highlight")
 		}
-		if imageHasApproxRGB(img, 0x2B, 0xFF, 0x88) {
-			t.Fatal("collapsed failure panel should not render lime accent")
+		if imageHasApproxRGB(img, 0x57, 0xC6, 0x90) {
+			t.Fatal("collapsed failure panel should not render success summary color")
 		}
 		if err := view.Click("2 probes · 1 failed"); err != nil {
 			t.Fatalf("expand doctor panel: %v", err)
@@ -281,7 +281,7 @@ func TestTelemetryDoctorPanelCollapsedHighlightAndEmptyState(t *testing.T) {
 		}
 	})
 
-	t.Run("collapsed healthy uses lime accent without coral", func(t *testing.T) {
+	t.Run("collapsed healthy uses success color without danger", func(t *testing.T) {
 		m := newModel()
 		metrics := api.Metrics{
 			Doctor: []store.DoctorResult{
@@ -295,11 +295,11 @@ func TestTelemetryDoctorPanelCollapsedHighlightAndEmptyState(t *testing.T) {
 			t.Fatalf("collapsed healthy summary missing: %v", view.Texts())
 		}
 		img := view.Image()
-		if !imageHasApproxRGB(img, 0x2B, 0xFF, 0x88) {
-			t.Fatal("healthy panel should render lime accent")
+		if !imageHasApproxRGB(img, 0x57, 0xC6, 0x90) {
+			t.Fatal("healthy panel should render success summary color")
 		}
-		if imageHasApproxRGB(img, 0xFF, 0x2E, 0x55) {
-			t.Fatal("healthy collapsed panel should not render coral highlight")
+		if imageHasApproxRGB(img, 0xF0, 0x7A, 0x7A) {
+			t.Fatal("healthy collapsed panel should not render danger highlight")
 		}
 	})
 
@@ -321,7 +321,7 @@ func TestTelemetryDoctorPanelCollapsedHighlightAndEmptyState(t *testing.T) {
 		}
 	})
 
-	t.Run("empty doctor with error highlights coral without toggle", func(t *testing.T) {
+	t.Run("empty doctor with error highlights danger without toggle", func(t *testing.T) {
 		m := newModel()
 		view := ui.NewTester(func(c *ui.Context) {
 			m.telemetryDoctorPanel(c, darkPalette, api.Metrics{DoctorError: "probe timeout"})
@@ -330,8 +330,8 @@ func TestTelemetryDoctorPanelCollapsedHighlightAndEmptyState(t *testing.T) {
 			t.Fatalf("empty doctor error texts = %v", view.Texts())
 		}
 		img := view.Image()
-		if !imageHasApproxRGB(img, 0xFF, 0x2E, 0x55) || imageHasApproxRGB(img, 0x2B, 0xFF, 0x88) {
-			t.Fatal("empty doctor error panel should highlight coral instead of lime")
+		if !imageHasApproxRGB(img, 0xF0, 0x7A, 0x7A) || imageHasApproxRGB(img, 0x57, 0xC6, 0x90) {
+			t.Fatal("empty doctor error panel should highlight danger instead of success")
 		}
 		for _, node := range view.AccessAll() {
 			if node.Role == ui.RoleButton {

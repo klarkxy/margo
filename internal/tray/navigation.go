@@ -127,29 +127,33 @@ func (m *Model) sectionTabs(c *ui.Context) {
 }
 
 func (m *Model) secondaryTabs(c *ui.Context, key string, selected *int, labels []string) {
-	pal := dohnaPal(c)
+	colors := pal(c)
 	width, _ := c.Size()
-	inset := float32(18)
+	inset := float32(20)
 	if width < 700 || key == "review-sections" || key == "inbox-sections" {
-		inset = 6
+		inset = 8
 	}
 	tabs := ui.TabsBase(c.Key(key), selected, len(labels))
-	tabs.List.FillWidth().Wrap().AlignItems(ui.Center).PaddingX(inset).Gap(5).
-		Background(pal.CanvasDim).BorderWidth(0, 0, 1, 0).BorderColor(pal.Border).Shrink(0).Children(func() {
+	tabs.List.FillWidth().Wrap().AlignItems(ui.End).PaddingX(inset).Gap(8).
+		Background(colors.Canvas).BorderWidth(0, 0, 1, 0).BorderColor(colors.Border).Shrink(0).Children(func() {
 		for i, label := range labels {
-			tab := tabs.Tab(i).Padding(9, 11).AlignItems(ui.Center).Cursor(ui.CursorPointer)
-			fg := pal.Muted
-			if i == *selected {
-				fg = pal.link()
-				tab.Background(pal.link().Alpha(0.08)).Draw(func(p *ui.Painter, r ui.Rect) {
-					bar := slantPath(ui.Rect{X: r.X + 3, Y: r.Y + r.H - 3, W: r.W - 6, H: 3}, 1.5)
-					p.FillPath(&bar, pal.link())
+			active := i == *selected
+			tab := tabs.Tab(i).Padding(8, 10, 8, 10).AlignItems(ui.Center).Cursor(ui.CursorPointer)
+			fg := colors.TextMuted
+			if active {
+				fg = colors.Text
+				tab.Draw(func(p *ui.Painter, r ui.Rect) {
+					p.Fill(ui.Rect{X: r.X, Y: r.Y + r.H - 2, W: r.W, H: 2}, colors.Accent, 0)
 				})
 			} else if tab.Hovered() {
-				fg = pal.Text
-				tab.Background(pal.SurfaceHover)
+				fg = colors.Text
 			}
-			tab.Children(func() { ui.Text(c, label).Bold().FontSize(12.5).NoWrap().TextColor(fg) })
+			tab.Children(func() {
+				text := ui.Text(c, label).FontSize(13).NoWrap().TextColor(fg)
+				if active {
+					text.Bold()
+				}
+			})
 		}
 	})
 }

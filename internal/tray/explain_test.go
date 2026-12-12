@@ -343,7 +343,7 @@ func TestAttemptRowsExplainErrorsAndMoveIDsToTooltips(t *testing.T) {
 	}
 	statusRect, ok := row.Find(m.Text("error"))
 	if !ok {
-		t.Fatal("missing error status sticker")
+		t.Fatal("missing error status badge")
 	}
 	row.Move(statusRect.X+statusRect.W/2, statusRect.Y+statusRect.H/2)
 	row.Advance(700 * time.Millisecond)
@@ -387,13 +387,13 @@ func TestNavWorkbenchBadgeCountsOnlyActionableWork(t *testing.T) {
 		{Repo: "o/r", Number: 10, Badge: BadgeQueued},
 	}}}
 
-	tt := ui.NewTester(func(c *ui.Context) { m.navBar(c, groups, nil) }, 800, 90)
+	tt := ui.NewTester(func(c *ui.Context) { m.primaryNav(c, groups, nil, 44) }, 800, 90)
 	if got := exactTextCount(tt.Texts(), "2"); got != 1 {
 		t.Fatalf("workbench badge count 2 appears %d times: %q", got, tt.Texts())
 	}
 
 	runningOnly := []RepoGroup{{Repo: "o/r", Items: []PRItem{{Repo: "o/r", Number: 9, Badge: BadgeRunning}}}}
-	tt = ui.NewTester(func(c *ui.Context) { m.navBar(c, runningOnly, nil) }, 800, 90)
+	tt = ui.NewTester(func(c *ui.Context) { m.primaryNav(c, runningOnly, nil, 44) }, 800, 90)
 	for _, text := range tt.Texts() {
 		if text == "1" || text == "2" {
 			t.Fatalf("running or queued work still contributes to the badge: %q", tt.Texts())

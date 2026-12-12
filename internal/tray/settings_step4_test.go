@@ -44,7 +44,7 @@ func TestCfgFieldCommitsOnBlurAndEnterOnce(t *testing.T) {
 		view := ui.NewTester(func(c *ui.Context) {
 			ui.Column(c).Padding(20).Gap(10).Children(func() {
 				m.cfgField(c, "test.field", "Field", &value, "placeholder", func() { commits++ })
-				dohnaButton(c, "outside", variantSecondary)
+				uiButton(c, "outside", btnSecondary)
 			})
 		}, 500, 200)
 		return m, &value, &commits, view
@@ -333,7 +333,7 @@ func TestCfgFieldRevertingToStartClearsDirtyOnBlur(t *testing.T) {
 	view := ui.NewTester(func(c *ui.Context) {
 		ui.Column(c).Padding(20).Gap(10).Children(func() {
 			m.cfgField(c, "test.revert", "Field", &value, "placeholder", func() { commits++ })
-			dohnaButton(c, "outside", variantSecondary)
+			uiButton(c, "outside", btnSecondary)
 		})
 	}, 500, 200)
 	clickTestField(t, view)

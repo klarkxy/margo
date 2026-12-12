@@ -214,11 +214,12 @@ func (m *Model) recordProviderAddError(attempt uint64, field string, err error) 
 }
 
 func (m *Model) renderProviderAddError(c *ui.Context, key string) {
+	colors := pal(c)
 	m.mu.Lock()
 	err, _ := m.providerAddErr.(*configFieldError)
 	m.mu.Unlock()
 	if err != nil && err.field == key {
-		ui.Text(c, err.Error()).FontSize(11).TextColor(dohnaCoral).MaxLines(3)
+		ui.Text(c, err.Error()).FontSize(12).TextColor(colors.Danger).MaxLines(3)
 	}
 }
 
@@ -450,21 +451,21 @@ func (m *Model) providerProtocolLabel(protocol string) string {
 	return protocol
 }
 
-func (m *Model) providerKeyStatusLines(status api.ProviderStatus) (string, ui.Color, string) {
+func (m *Model) providerKeyStatusLines(status api.ProviderStatus, colors palette) (string, ui.Color, string) {
 	extra := status.KeyStoreError
 	switch status.KeySource {
 	case "keyring":
-		return m.Text("providerKeyStored"), dohnaLime, extra
+		return m.Text("providerKeyStored"), colors.Success, extra
 	case "env":
-		return fmt.Sprintf(m.Text("providerKeyEnv"), status.APIKeyEnv), dohnaCyan, extra
+		return fmt.Sprintf(m.Text("providerKeyEnv"), status.APIKeyEnv), colors.Info, extra
 	case "magpie":
-		return m.Text("providerKeyMagpie"), dohnaLime, extra
+		return m.Text("providerKeyMagpie"), colors.Success, extra
 	case "none":
 		if status.APIKeyEnv != "" && !status.EnvSet {
-			return fmt.Sprintf(m.Text("providerKeyEnvMissing"), status.APIKeyEnv), dohnaCoral, extra
+			return fmt.Sprintf(m.Text("providerKeyEnvMissing"), status.APIKeyEnv), colors.Danger, extra
 		}
 	}
-	return m.Text("providerKeyMissing"), dohnaPal(nil).Muted, extra
+	return m.Text("providerKeyMissing"), colors.TextMuted, extra
 }
 
 func (m *Model) providerConfigFor(name string) (store.ProviderConfig, bool) {
@@ -499,21 +500,17 @@ func (m *Model) modelPickerWithoutPools(c *ui.Context, target, current string, c
 }
 
 func (m *Model) modelPickerWithOptions(c *ui.Context, target, current string, compact, allowPools bool, apply func(string)) {
-	pal := dohnaPal(c)
+	pal := pal(c)
 	m.ensureProviderStatuses()
 	statuses, _ := m.providerStateSnapshot()
 	providers := m.providerNames()
 	poolNames := sortedPoolNames(m.cfgForm.Pools)
 	if allowPools && len(poolNames) > 0 {
 		ui.Row(c).FillWidth().Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, m.Text("poolQuickPick")).FontSize(11).Bold().TextColor(pal.Muted)
+			ui.Text(c, m.Text("poolQuickPick")).FontSize(12).Bold().TextColor(pal.TextMuted)
 			for _, poolName := range poolNames {
 				ref := "@" + poolName
-				v := variantSecondary
-				if strings.EqualFold(strings.TrimSpace(current), ref) {
-					v = variantCyan
-				}
-				if dohnaButtonStyled(c, ref, v, 8, 2.5, 10.5).Clicked() {
+				if uiButtonChoice(c, ref, strings.EqualFold(strings.TrimSpace(current), ref)).Clicked() {
 					m.choosePool(target, ref, apply)
 				}
 			}
@@ -521,7 +518,7 @@ func (m *Model) modelPickerWithOptions(c *ui.Context, target, current string, co
 	}
 	provider, modelID, _ := splitSelectionWithPools(m.cfgForm.Providers, m.cfgForm.Pools, statuses, m.cfgBase.AllowLocalMagpie, current)
 	if len(providers) == 0 {
-		ui.Text(c, m.Text("modelNoProviders")).FontSize(11.5).TextColor(dohnaCoral)
+		ui.Text(c, m.Text("modelNoProviders")).FontSize(12).TextColor(pal.Danger)
 		return
 	}
 	providerStateKey := target + ":provider"
@@ -544,7 +541,7 @@ func (m *Model) modelPickerWithOptions(c *ui.Context, target, current string, co
 	}
 	if !compact {
 		ui.Column(c).FillWidth().Gap(4).Children(func() {
-			ui.Text(c, m.Text("modelProvider")).FontSize(11.5).Bold().TextColor(pal.Muted)
+			ui.Text(c, m.Text("modelProvider")).FontSize(12).Bold().TextColor(pal.TextMuted)
 			sel := ui.Select(c, &providerChoice, providers).FillWidth()
 			if sel.Changed() {
 				m.modelPickerText[providerStateKey] = providerChoice
@@ -571,10 +568,10 @@ func (m *Model) modelPickerWithOptions(c *ui.Context, target, current string, co
 	ui.Column(c).FillWidth().Gap(5).Children(func() {
 		ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
 			if !compact || len(options) == 0 {
-				ui.Text(c, m.Text("modelID")).FontSize(11.5).Bold().TextColor(pal.Muted)
+				ui.Text(c, m.Text("modelID")).FontSize(12).Bold().TextColor(pal.TextMuted)
 			}
 			ui.Spacer(c)
-			if dohnaButtonSmall(c, m.Text("refresh"), variantSecondary).Clicked() {
+			if uiButtonSmall(c, m.Text("refresh"), btnSecondary).Clicked() {
 				m.ensureProviderModels(providerChoice, true)
 			}
 		})
@@ -593,7 +590,7 @@ func (m *Model) modelPickerWithOptions(c *ui.Context, target, current string, co
 						m.chooseModel(target, providerChoice, choice, apply)
 					}
 				} else if loading {
-					ui.Text(c, m.Text("modelLoading")).FontSize(11.5).TextColor(pal.Muted)
+					ui.Text(c, m.Text("modelLoading")).FontSize(12).TextColor(pal.TextMuted)
 				}
 			})
 		} else if len(options) > 0 {
@@ -603,29 +600,29 @@ func (m *Model) modelPickerWithOptions(c *ui.Context, target, current string, co
 				m.chooseModel(target, providerChoice, choice, apply)
 			}
 		} else if loading {
-			ui.Text(c, m.Text("modelLoading")).FontSize(11.5).TextColor(pal.Muted)
+			ui.Text(c, m.Text("modelLoading")).FontSize(12).TextColor(pal.TextMuted)
 		}
 		if modelsErr != nil {
-			ui.Text(c, m.friendlyModelsError(modelsErr)).FontSize(11.5).TextColor(dohnaCoral).MaxLines(3)
+			ui.Text(c, m.friendlyModelsError(modelsErr)).FontSize(12).TextColor(pal.Danger).MaxLines(3)
 		}
 		manualKey := target + ":manual"
 		manual := m.modelPickerText[manualKey]
 		ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-			field := dohnaField(c, "", &manual, "model-id")
+			field := uiField(c, "", &manual, "model-id")
 			if field.Changed() {
 				m.modelPickerText[manualKey] = manual
 			}
-			btnVar := variantPrimary
+			btnVar := btnPrimary
 			if len(options) > 0 {
-				btnVar = variantSecondary
+				btnVar = btnSecondary
 			}
-			if dohnaButtonSmall(c, m.Text("useModel"), btnVar).Clicked() && strings.TrimSpace(manual) != "" {
+			if uiButtonSmall(c, m.Text("useModel"), btnVar).Clicked() && strings.TrimSpace(manual) != "" {
 				m.chooseModel(target, providerChoice, manual, apply)
 			}
 		})
 		for _, model := range models {
 			if model.ID == modelID && model.ContextWindow > 0 {
-				ui.Text(c, fmt.Sprintf(m.Text("modelContextWindow"), model.ContextWindow)).FontSize(10.5).TextColor(pal.Muted)
+				ui.Text(c, fmt.Sprintf(m.Text("modelContextWindow"), model.ContextWindow)).FontSize(12).TextColor(pal.TextMuted)
 				break
 			}
 		}

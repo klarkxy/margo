@@ -571,7 +571,7 @@ func NewModel(client Client) *Model {
 		expanded:                  map[string]bool{},
 		activePage:                PageWorkbench,
 		cfgSubPage:                ConfigSubModel,
-		themeMode:                 2,
+		themeMode:                 0,
 		sidebarWidth:              350,
 	}
 }

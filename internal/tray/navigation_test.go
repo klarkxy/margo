@@ -86,11 +86,11 @@ func TestReviewHistoryKeepsSelectionAndHidesDraftActions(t *testing.T) {
 	}
 	click(m.Text("keepBtn"))
 	click(fmt.Sprintf("%s · 1", m.Text("historyTab")))
-	if m.historyDraft != d.ID || v.HasText(m.Text("discardDraft")) || v.HasText(m.Text("previewHint")+" ->") {
+	if m.historyDraft != d.ID || v.HasText(m.Text("discardDraft")) || v.HasText(m.Text("draftPreviewPublish")+" ->") {
 		t.Fatal("history exposed draft actions")
 	}
 	click(m.Text("resultsTab"))
-	if !v.HasText(fmt.Sprintf(m.Text("keptCount"), 1, 2)) || !v.HasText(m.Text("discardDraft")) {
+	if !v.HasText(fmt.Sprintf(m.Text("draftWillPublish"), 1, 2)) || !v.HasText(m.Text("discardDraft")) {
 		t.Fatal("selection or actions lost on return")
 	}
 }

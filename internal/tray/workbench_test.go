@@ -154,7 +154,7 @@ func TestDraftSelectionBarAndDiscardGuard(t *testing.T) {
 		t.Fatal(err)
 	}
 	v.Frame()
-	if !v.HasText(fmt.Sprintf(m.Text("keptCount"), 1, 2)) {
+	if !v.HasText(fmt.Sprintf(m.Text("draftWillPublish"), 1, 2)) {
 		t.Fatalf("selection count stale: %q", v.Texts())
 	}
 	if err := v.Click(m.Text("discardDraft")); err != nil {
@@ -168,7 +168,7 @@ func TestDraftSelectionBarAndDiscardGuard(t *testing.T) {
 		t.Fatal(err)
 	}
 	v.Frame()
-	if prompt, _ := m.discardState(); prompt != nil || !v.HasText(m.Text("previewHint")+" ->") {
+	if prompt, _ := m.discardState(); prompt != nil || !v.HasText(m.Text("draftPreviewPublish")+" ->") {
 		t.Fatal("cancel did not restore actions")
 	}
 }
@@ -198,17 +198,22 @@ func TestPreviousReceiptStaysWithOriginalPR(t *testing.T) {
 		t.Fatal("receipt did not close")
 	}
 }
-func TestTickerNavigatesToScopedWork(t *testing.T) {
+func TestStatusBarQuotaShortcutNavigatesToLimits(t *testing.T) {
 	m := NewModel(&fakeClient{})
 	m.SetActivePage(PageConfig)
-	m.searchQuery = "old"
-	m.enqueueAdvOpen, m.enqueuePR = true, "other/repo#89"
-	v := ui.NewTester(func(c *ui.Context) { m.tickerMetric(c, "error", 3, dohnaCoral) }, 400, 60)
-	if err := v.Click(m.Text("error")); err != nil {
-		t.Fatal(err)
+	m.SetConfigSubPage(ConfigSubUI)
+	status := api.Status{Language: "en"}
+	status.Watch.Hour = 7
+	status.Watch.HourLimit = 20
+	status.Watch.Day = 32
+	status.Watch.DayLimit = 100
+	v := ui.NewTester(func(c *ui.Context) { m.statusBar(c, status, nil, true, "", nil) }, 640, 60)
+	label := fmt.Sprintf("%s 7/20", m.Text("statusQuotaHour"))
+	if err := v.Click(label); err != nil {
+		t.Fatalf("status bar quota shortcut %q not clickable: %v", label, err)
 	}
-	if m.ActivePage() != PageWorkbench || m.WBMode() != wbModePRs || m.filterTab != 3 || m.searchQuery != "" || m.enqueueAdvOpen || m.enqueuePR != "other/repo#89" {
-		t.Fatal("status shortcut did not show failed PRs")
+	if m.ActivePage() != PageConfig || m.ConfigSubPage() != ConfigSubPolling {
+		t.Fatalf("quota shortcut landed on page=%d sub=%d", m.ActivePage(), m.ConfigSubPage())
 	}
 }
 
@@ -259,7 +264,7 @@ func TestPoolsPageShowsInvalidDefaultModel(t *testing.T) {
 	}
 }
 
-func TestPendingTickerCountsSamePRsAsDestination(t *testing.T) {
+func TestPendingFilterCountsSamePRsAsDestination(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		drafts []store.Draft
@@ -288,12 +293,14 @@ func TestPendingTickerCountsSamePRsAsDestination(t *testing.T) {
 				t.Fatal(err)
 			}
 			v := ui.NewTester(m.View, 690, 760)
-			ticker := fmt.Sprintf("%s %d", m.Text("pending"), len(tc.want))
-			if err := v.Click(ticker); err != nil {
-				t.Fatalf("ticker does not count exactly %d pending PR(s): %v", len(tc.want), err)
+			if err := v.Click(m.Text("wbModePRs")); err != nil {
+				t.Fatalf("open compact PR list: %v", err)
+			}
+			if err := v.Click(m.Text("filterPending")); err != nil {
+				t.Fatalf("pending filter is not clickable: %v", err)
 			}
 			if m.WBMode() != wbModePRs || m.filterTab != 1 || v.HasText(m.Text("backToList")) {
-				t.Fatalf("pending ticker did not open the compact filtered list: %q", v.Texts())
+				t.Fatalf("pending filter did not keep the compact filtered list: %q", v.Texts())
 			}
 			for _, ref := range []string{"o/r#7", "o/r#8", "o/r#9"} {
 				want := 0

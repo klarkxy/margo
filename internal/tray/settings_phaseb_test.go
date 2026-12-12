@@ -154,7 +154,7 @@ func TestProbeProviderRendersResults(t *testing.T) {
 		return !loading && len(models) == 1
 	})
 	view := ui.NewTester(m.View, 1180, 1100)
-	for _, text := range []string{m.Text("probePassed"), "SYS"} {
+	for _, text := range []string{m.Text("probePassed"), m.Text("probeSystem")} {
 		if !view.HasText(text) {
 			t.Fatalf("probe result missing %q in %q", text, view.Texts())
 		}
@@ -323,18 +323,18 @@ func TestProviderTemplateCancelResetsDraft(t *testing.T) {
 	}
 }
 
-func TestInvalidModelSelectionNotDuplicatedInTickerOnModelSubpage(t *testing.T) {
+func TestInvalidModelSelectionNotDuplicatedInStatusBarOnModelSubpage(t *testing.T) {
 	cfg := store.DefaultConfig()
 	cfg.Providers = []store.ProviderConfig{{Name: "magpie"}}
 	cfg.Model = "klarkxy/deepseek-v4.1-flash"
 	m, _ := phaseBFixture(t, cfg)
 	m.SetConfigSubPage(ConfigSubModel)
-	if got := m.tickerError("", nil); got != "" {
-		t.Fatalf("expected tickerError empty on ConfigSubModel, got %q", got)
+	if got := m.statusBarError("", nil); got != "" {
+		t.Fatalf("expected statusBarError empty on ConfigSubModel, got %q", got)
 	}
 	m.SetActivePage(PageWorkbench)
-	if got := m.tickerError("", nil); got == "" {
-		t.Fatal("expected tickerError to surface invalid model notice on workbench")
+	if got := m.statusBarError("", nil); got == "" {
+		t.Fatal("expected statusBarError to surface invalid model notice on workbench")
 	}
 }
 
@@ -390,7 +390,7 @@ func TestModelSettingsProbeDetailsFoldedUntilExpanded(t *testing.T) {
 		return !loading && len(models) == 1
 	})
 	view := ui.NewTester(m.View, 1180, 1100)
-	if !view.HasText(m.Text("probePassed")) || !view.HasText("SYS") {
+	if !view.HasText(m.Text("probePassed")) || !view.HasText(m.Text("probeSystem")) {
 		t.Fatalf("expected active protocol probe summary, got %q", view.Texts())
 	}
 	if view.HasText("anthropic unsupported") {
