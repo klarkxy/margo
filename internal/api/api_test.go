@@ -229,7 +229,7 @@ func TestStatusV2Fields(t *testing.T) {
 		access: []gh.RepoAccess{{Repo: "o/r"}},
 		health: watch.Health{LastSuccessfulPollAt: &when},
 	}
-	f := newAPIFixtureOpts(t, enginetest.Options{NoAutoStart: true}, info)
+	f := newAPIFixtureOpts(t, enginetest.Options{NoAutoStart: true, Config: func(c *store.Config) { c.Repos = []store.RepoConfig{{Name: "o/r", Watch: true}} }}, info)
 	started := time.Now().Add(-30 * time.Minute)
 	for _, seed := range []struct{ id, outcome, trigger string }{
 		{"0000000000001aaa", state.OutcomeSucceeded, "watch"},

@@ -13,7 +13,15 @@ import (
 )
 
 func (e *Engine) reloadConfig() {
-	cfg, err := e.loadConfig()
+	previous, hadConfig := e.cfg, e.haveConfig
+	var cfg store.Config
+	var revision string
+	var err error
+	if e.loadActive != nil {
+		cfg, revision, err = e.loadActive()
+	} else {
+		cfg, err = e.loadConfig()
+	}
 	if err != nil {
 		e.logOnce("config", "load config: %v", err)
 		return
@@ -22,8 +30,10 @@ func (e *Engine) reloadConfig() {
 	if !e.haveConfig || !reflect.DeepEqual(cfg, e.cfg) {
 		e.scopeRevision++
 	}
+	e.discovery.revision = revision
 	e.cfg = cfg
 	e.haveConfig = true
+	e.reconfigureWatch(previous, hadConfig)
 	settings, err := store.ResolveWatch(cfg)
 	if err != nil {
 		e.logOnce("settings", "resolve watch settings: %v", err)
@@ -72,6 +82,10 @@ func (e *Engine) input(pr *prState, now time.Time) policy.Input {
 	if pr.checks != nil && pr.obs != nil && strings.EqualFold(pr.checksSha, pr.obs.HeadSHA) {
 		checks = pr.checks
 	}
+	scope := e.watcher.Scope(e.cfg, pr.key.FullName())
+	if e.discovery.awaitingCoverage && scope.AutoHoldReason == "" {
+		scope.AutoHoldReason = "scan_unverified"
+	}
 	in := policy.Input{
 		VerificationPending: pr.verificationPending,
 		Now:                 now,
@@ -79,7 +93,7 @@ func (e *Engine) input(pr *prState, now time.Time) policy.Input {
 		AutoPost:            e.cfg.Watch.AutoPost,
 		Me:                  e.me,
 		Paused:              e.paused,
-		Repo:                e.watcher.Scope(e.cfg, pr.key.FullName()),
+		Repo:                scope,
 		Pull:                pr.obs,
 		Checks:              checks,
 		Doc: policy.DocFacts{

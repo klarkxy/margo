@@ -40,6 +40,7 @@ func (e *Engine) publishSnapshot(readiness string) {
 	}
 	concurrency := e.concurrency()
 	snap := &Snapshot{
+		Watch: e.inventorySnapshot(views), config: e.cfg,
 		Version:          prevVersion + 1,
 		Readiness:        readiness,
 		Paused:           e.paused,
@@ -62,6 +63,7 @@ func (e *Engine) buildPRView(pr *prState) *PRView {
 		view.State = pr.obs.State
 		view.Head = pr.obs.HeadSHA
 		view.Author = pr.obs.Author
+		view.AuthorAssociation = pr.obs.AuthorAssociation
 	}
 	view.Title = pr.title
 	view.HTMLURL = pr.htmlURL
