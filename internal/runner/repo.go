@@ -72,13 +72,7 @@ func MatchingRemote(ctx context.Context, dir, owner, repo string) (string, error
 }
 
 func FindRepoEntryByName(cfg store.Config, owner, repo string) *store.RepoConfig {
-	name := owner + "/" + repo
-	for i := range cfg.Repos {
-		if strings.EqualFold(cfg.Repos[i].Name, name) {
-			return &cfg.Repos[i]
-		}
-	}
-	return nil
+	return store.FindRepo(cfg, owner+"/"+repo)
 }
 
 var repoCloneURL = func(owner, repo string) string {
@@ -268,7 +262,7 @@ func SameRepoPath(a, b string) bool {
 }
 
 func SplitRepoName(name string) (string, string, bool) {
-	owner, repo, ok := strings.Cut(name, "/")
+	owner, repo, ok := strings.Cut(strings.TrimSpace(name), "/")
 	if !ok || owner == "" || repo == "" || strings.Contains(repo, "/") {
 		return "", "", false
 	}
@@ -281,8 +275,12 @@ func ResolveLocalRepoIdentity(ctx context.Context, cfg store.Config, dir string)
 		return nil, "", "", err
 	}
 	var matched *store.RepoConfig
+	index := store.RepoIndex(cfg)
+	usable := func(name string) bool {
+		return store.RepoKey(name) == "" || (store.ValidRepoName(name) && len(index[store.RepoKey(name)]) == 1)
+	}
 	for i := range cfg.Repos {
-		if cfg.Repos[i].Path != "" && SameRepoPath(cfg.Repos[i].Path, top) {
+		if usable(cfg.Repos[i].Name) && cfg.Repos[i].Path != "" && SameRepoPath(cfg.Repos[i].Path, top) {
 			matched = &cfg.Repos[i]
 			break
 		}
@@ -293,6 +291,9 @@ func ResolveLocalRepoIdentity(ctx context.Context, cfg store.Config, dir string)
 	}
 	if matched == nil {
 		for i := range cfg.Repos {
+			if !usable(cfg.Repos[i].Name) {
+				continue
+			}
 			owner, repo, ok := SplitRepoName(cfg.Repos[i].Name)
 			if !ok {
 				continue

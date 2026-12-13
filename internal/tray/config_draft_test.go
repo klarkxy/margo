@@ -35,7 +35,9 @@ func TestLogOnlyApplyPreservesInheritance(t *testing.T) {
 				cfg.Watch.WaitForChecks = &wait
 			case "explicit":
 				cfg.Intensity, cfg.Watch.Who = store.IntensityLight, "mine"
-				cfg.Watch.Authors = []string{"OWNER", "MEMBER", "COLLABORATOR"}
+				cfg.Watch.Authors = []string{"owner", "Member", "COLLABORATOR"}
+				cfg.Watch.Owners = []string{" AcMe ", "acme"}
+				cfg.Repos = []store.RepoConfig{{Name: "Acme/app", Path: " /repo ", Model: "custom", Effort: "high"}}
 				wait := true
 				cfg.Watch.WaitForChecks = &wait
 			}
@@ -65,6 +67,12 @@ func TestLogOnlyApplyPreservesInheritance(t *testing.T) {
 			want.Logs.KeepDays = 30
 			if client.saveCalls != 1 || !reflect.DeepEqual(client.cfg, want) || !reflect.DeepEqual(m.cfgBase, want) {
 				t.Fatalf("log-only Apply: calls=%d cfg=%#v; want %#v", client.saveCalls, client.cfg, want)
+			}
+			if mode == "explicit" {
+				w, err := store.ResolveWatch(client.cfg)
+				if err != nil || !slices.Equal(w.Authors, store.DefaultWatchAuthors()) || !client.cfg.Repos[0].EffectivelyWatched(client.cfg.Watch) {
+					t.Fatalf("preserving literals changed runtime scope: %+v, %v", w, err)
+				}
 			}
 		})
 	}
@@ -310,5 +318,60 @@ func TestProviderSaveDuringNewDraftDoesNotUndoOnApply(t *testing.T) {
 	got, err := m.cfgForm.toConfig(m.cfgBase)
 	if err != nil || !slices.Equal(got.Providers, client.cfg.Providers) {
 		t.Fatalf("next Apply would remove the just-saved provider: %#v, %v", got.Providers, err)
+	}
+}
+
+func TestRoleModeSelectionAndChipUndo(t *testing.T) {
+	m, client := phaseBFixture(t, store.DefaultConfig())
+	m.SetActivePage(PageRepos)
+	m.repoTab = reposScope
+	m.advRepoRulesOpen = true
+	v := ui.NewTester(m.View, 1180, 1300)
+	click := func(key string) {
+		t.Helper()
+		if err := v.Click(m.Text(key)); err != nil {
+			t.Fatal(err)
+		}
+		v.Frame()
+	}
+	click("roleMember")
+	if m.cfgForm.usesDefaultAuthors() {
+		t.Fatal("modified defaults still shown as inherited")
+	}
+	click("roleMember")
+	checkDraftFields(t, m)
+	if !m.cfgForm.usesDefaultAuthors() {
+		t.Fatal("chip undo did not restore inherited mode")
+	}
+	click("repoRolesCustom")
+	checkDraftFields(t, m, "watch.authors")
+	click("roleMember")
+	click("roleMember")
+	checkDraftFields(t, m, "watch.authors")
+	next, err := m.cfgForm.toConfig(m.cfgBase)
+	if err != nil || m.cfgForm.usesDefaultAuthors() || next.Watch.Authors == nil || watchAuthorsCustomized(m.cfgForm.WatchAuthors) {
+		t.Fatalf("explicit custom mode lost after undo: %#v, %v", next.Watch.Authors, err)
+	}
+	click("repoRolesDefault")
+	checkDraftFields(t, m)
+	if client.saveCalls != 0 {
+		t.Fatal("mode change saved the draft")
+	}
+}
+
+func TestRepoRepairPreservesSelectedLiterals(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Repos = []store.RepoConfig{{Name: "bad", Path: " keep this path ", Model: "custom"}, {Name: "BAD", Effort: "high"}, {Path: " local one "}, {Path: " local two "}}
+	m, client := phaseBFixture(t, cfg)
+	m.resolveRepoConflict([]int{0, 1}, repoChoices{Name: 1, Mode: 2, Path: 1, Model: 1, Effort: 2})
+	if _, err := m.cfgForm.toConfig(cfg); err == nil {
+		t.Fatal("invalid merged name bypassed scope validation")
+	}
+	m.cfgForm.Repos[0].Name = "org/app"
+	m.stageConfigEdit()
+	got, err := m.cfgForm.toConfig(cfg)
+	want := []store.RepoConfig{{Name: "org/app", Path: " keep this path ", Model: "custom", Effort: "high"}, cfg.Repos[2], cfg.Repos[3]}
+	if err != nil || !slices.Equal(got.Repos, want) || client.saveCalls != 0 {
+		t.Fatalf("rename rewrote selected or local fields: %#v, %v", got.Repos, err)
 	}
 }

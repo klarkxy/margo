@@ -83,6 +83,9 @@ func runConfigValidate(args []string) int {
 	} else if err := store.ValidateModelTransition(store.Config{}, cfg); err != nil {
 		problems = append(problems, problem{Path: "", Message: err.Error()})
 	}
+	for _, issue := range store.ConfigIssues(cfg) {
+		problems = append(problems, problem{Path: issue.Field, Message: issue.Message})
+	}
 	for _, key := range unknown {
 		message := "unknown key"
 		if key.Suggestion != "" {
@@ -143,16 +146,14 @@ func runConfigExplain(args []string) int {
 	scope.Flags = store.RunFlags{Model: *model, Effort: *effort, Timeout: *timeout, Plan: *plan, Intensity: *intensity}
 	if *repoName != "" {
 		owner, repo, ok := runner.SplitRepoName(*repoName)
-		if !ok {
+		if !ok || !store.ValidRepoName(*repoName) {
 			fmt.Fprintf(os.Stderr, "--repo value %q is not owner/repo\n", *repoName)
 			return 2
 		}
 		scope.RepoName = owner + "/" + repo
-		for i := range cfg.Repos {
-			if strings.EqualFold(cfg.Repos[i].Name, scope.RepoName) {
-				scope.Repo = &cfg.Repos[i]
-				scope.RepoIndex = i
-			}
+		if matches := store.RepoIndices(cfg, scope.RepoName); len(matches) == 1 {
+			scope.RepoIndex = matches[0]
+			scope.Repo = &cfg.Repos[matches[0]]
 		}
 	}
 	if *pathDir != "" {

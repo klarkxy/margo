@@ -10,7 +10,6 @@ import (
 
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/gh"
-	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -413,19 +412,15 @@ func GitHubReview(d store.Draft, drop map[string]bool, commentIDs map[string]int
 	}
 	summary := fmt.Sprintf(labels.summaryFormat, shortSHA(d.HeadSHA), len(posted), inlineCount, resolvedCount)
 	reviewer := "Reviewer: [Margo](" + margoRepoURL + ")"
-	var model []string
-	if d.Model != "" {
-		if _, modelID, err := llm.ParseModelSelection(d.Model); err == nil && modelID != "" {
-			model = append(model, modelID)
-		} else {
-			model = append(model, d.Model)
-		}
+	// Provider and group names belong to routing, not public attribution.
+	selection := strings.TrimRight(strings.TrimSpace(d.Model), "/")
+	model := strings.TrimSpace(selection[strings.LastIndexByte(selection, '/')+1:])
+	effort := strings.TrimSpace(d.Effort)
+	if model == "" && effort != "" {
+		effort = "effort " + effort
 	}
-	if d.Effort != "" {
-		model = append(model, "effort "+d.Effort)
-	}
-	if len(model) > 0 {
-		reviewer += " (" + strings.Join(model, ", ") + ")"
+	if attribution := strings.TrimSpace(model + " " + effort); attribution != "" {
+		reviewer += " (" + attribution + ")"
 	}
 	reviewer += " @ `" + shortSHA(d.HeadSHA) + "`"
 	header := fmt.Sprintf("<!-- margo %s -->\nReview: %s\n%s\n\n%s\n\n> %s", headMetadata(d.HeadSHA), Verdict(d, drop), reviewer, summary, labels.disclaimer)

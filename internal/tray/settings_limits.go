@@ -15,6 +15,15 @@ type quotaUsage struct {
 	used, current int
 }
 
+func (f *configForm) clearEmptyLimit(field string) {
+	delete(f.emptyLimits, field)
+	// A legacy config can fail projection even when untouched, so undo
+	// must also match the original editor state for the raw comparison.
+	if len(f.emptyLimits) == 0 {
+		f.emptyLimits = nil
+	}
+}
+
 // A blank stored value inherits the default. A user clearing the editor is
 // still typing; only the reset button (or a supported zero) opts into default.
 func (m *Model) limitTile(c *ui.Context, field, title string, value *string, original, fallback, unit, description string, options [][2]string, usage *quotaUsage) {
@@ -43,7 +52,7 @@ func (m *Model) limitTile(c *ui.Context, field, title string, value *string, ori
 					}
 					m.cfgForm.emptyLimits[field] = true
 				} else {
-					delete(m.cfgForm.emptyLimits, field)
+					m.cfgForm.clearEmptyLimit(field)
 				}
 				m.stageConfigEdit()
 			}
@@ -62,12 +71,12 @@ func (m *Model) limitTile(c *ui.Context, field, title string, value *string, ori
 	})
 	if reset {
 		*value = ""
-		delete(m.cfgForm.emptyLimits, field)
+		m.cfgForm.clearEmptyLimit(field)
 		m.stageConfigEdit()
 	} else if changed {
 		// A preset round trip restores the original provenance. Typing
 		// the same literal in the editor still creates an explicit override.
-		delete(m.cfgForm.emptyLimits, field)
+		m.cfgForm.clearEmptyLimit(field)
 		m.stagePresetEdit(value, original, presetDefault)
 	}
 }

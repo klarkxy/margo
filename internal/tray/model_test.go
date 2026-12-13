@@ -3331,7 +3331,7 @@ func TestReposPageWatchModeSourceAndSingleWhoEditor(t *testing.T) {
 	cfg.Repos = []store.RepoConfig{
 		{Name: "acme/inherited"},
 	}
-	f := &fakeClient{cfg: cfg, hasCfg: true, status: api.Status{Language: "en"}}
+	f := &fakeClient{cfg: cfg, hasCfg: true, status: api.Status{Language: "en", WatchedRepos: []string{"acme/inherited"}}}
 	m := NewModel(f)
 	m.SetActivePage(PageRepos)
 	m.SetWindowVisible(true)
@@ -3385,7 +3385,13 @@ func TestReposPageWatchModeSourceAndSingleWhoEditor(t *testing.T) {
 		},
 	}
 	wantNames := []string{"acme/inherited", "other/explicit"}
-	if got := form.watchedRepoNames(); !reflect.DeepEqual(got, wantNames) {
+	var got []string
+	for _, row := range repoRows(form, wantNames) {
+		if row.Watched {
+			got = append(got, row.Name)
+		}
+	}
+	if !reflect.DeepEqual(got, wantNames) {
 		t.Fatalf("watchedRepoNames = %v, want %v", got, wantNames)
 	}
 }
