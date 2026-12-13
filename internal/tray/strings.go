@@ -321,7 +321,6 @@ var stringTable = map[string]map[string]string{
 		"ovDoctorCount":           "%d 项",
 		"ovDoctorAt":              "探测于 %s",
 		"ovDoctorNoTime":          "探测时间未知",
-		"ovDoctor":                "",
 		"ovNoDoctor":              "暂无诊断数据",
 		"qEnqueueTitle":           "手动触发 PR 审查",
 		"qPRPlaceholder":          "owner/repo#123",
