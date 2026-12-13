@@ -627,7 +627,7 @@ type previewRow struct {
 	label, value, source string
 }
 
-func (m *Model) previewRows(p runPreview) []previewRow {
+func (m *Model) runPreviewRows(p runPreview) []previewRow {
 	row := func(key string, f previewField, value string) previewRow {
 		if f.Unknown != "" {
 			return previewRow{label: m.Text(key), value: m.Text(f.Unknown)}
@@ -695,7 +695,7 @@ func (m *Model) runPreviewPanel(c *ui.Context, pal palette) {
 			ui.Text(c, firstLine(err.Error())).FontSize(12).TextColor(pal.Danger).MaxLines(3)
 			return
 		}
-		for _, row := range m.previewRows(resolved) {
+		for _, row := range m.runPreviewRows(resolved) {
 			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
 				ui.Text(c, row.label).FontSize(12).Bold().TextColor(pal.TextMuted).Width(106).MaxLines(2)
 				ui.Text(c, row.value).FontSize(12).Bold().TextColor(pal.Text).Grow(1).MinWidth(0).MaxLines(2).Ellipsis("...")
