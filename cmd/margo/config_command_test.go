@@ -151,3 +151,28 @@ func TestConfigValidateReportsDanglingPoolProvider(t *testing.T) {
 		t.Fatalf("config validation = %d, %q", code, out)
 	}
 }
+
+func TestDiscovery_T06ValidateAndExplain(t *testing.T) {
+	isolateConfigTest(t)
+	writeTestConfig(t, `{"watch":{"owners":["acme"]},"repos":[{"name":" Acme/R ","watch":true},{"path":"local"},{"name":"acme/r","watch_mode":"exclude"}]}`)
+	var code int
+	out := captureStdout(t, func() { code = runConfig([]string{"validate", "--json"}) })
+	var result struct {
+		Valid    bool
+		Problems []struct{ Path string }
+	}
+	if err := json.Unmarshal([]byte(out), &result); err != nil || code != 1 || result.Valid || len(result.Problems) != 2 || result.Problems[0].Path != "repos[0].name" || result.Problems[1].Path != "repos[2].name" {
+		t.Fatal(code, out)
+	}
+	out = captureStdout(t, func() { code = runConfig([]string{"explain", "--repo", "acme/R"}) })
+	if code != 0 || !strings.Contains(out, "[0 2]") || !strings.Contains(out, "config_conflict") {
+		t.Fatal(code, out)
+	}
+	writeTestConfig(t, `{"watch":{"owners":["acme"]},"repos":[{"name":" Acme/R ","watch":false,"effort":"high"}]}`)
+	out = captureStdout(t, func() { code = runConfig([]string{"explain", "--repo", "acme/R"}) })
+	for _, want := range []string{"watch.owners", "repo.indices", "[0]", "inherit", "repos[0].watch", "repo.path_required", "watch.who", "watch.authors", "须由服务确认发现结果", "high"} {
+		if code != 0 || !strings.Contains(out, want) {
+			t.Fatalf("missing %s: %s", want, out)
+		}
+	}
+}

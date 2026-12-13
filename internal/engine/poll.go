@@ -15,6 +15,7 @@ import (
 	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/state"
+	"github.com/klarkxy/margo/internal/store"
 	"github.com/klarkxy/margo/internal/watch"
 )
 
@@ -383,10 +384,8 @@ func (e *Engine) closePull(key state.PRKey) error {
 }
 
 func (e *Engine) configuredRepoPath(key state.PRKey) string {
-	for _, repoCfg := range e.cfg.Repos {
-		if strings.EqualFold(strings.TrimSpace(repoCfg.Name), key.FullName()) && strings.TrimSpace(repoCfg.Path) != "" {
-			return repoCfg.Path
-		}
+	if r := store.FindRepo(e.cfg, key.FullName()); r != nil && strings.TrimSpace(r.Path) != "" {
+		return r.Path
 	}
 	return ""
 }
