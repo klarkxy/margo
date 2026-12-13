@@ -16,6 +16,12 @@ import (
 )
 
 func TestClosedPRSuppressesErrorBadgeRetryAllAndRerunButton(t *testing.T) {
+	for _, status := range []string{store.DraftOpen, store.DraftPosted} {
+		t.Run(status, func(t *testing.T) { checkClosedPRReceipt(t, status) })
+	}
+}
+
+func checkClosedPRReceipt(t *testing.T, status string) {
 	closedRefused := testAttempt("err-221", "klarkxy/ds-dot", 221, state.OutcomeFailed)
 	closedRefused.ErrorClass = policy.ErrClassRefused
 	closedRefused.Error = "refused: PR klarkxy/ds-dot#221 is closed; only open PRs can be reviewed"
@@ -44,11 +50,14 @@ func TestClosedPRSuppressesErrorBadgeRetryAllAndRerunButton(t *testing.T) {
 		Repo:    "dsh-plugins",
 		Number:  101,
 		HeadSHA: "1fc437f",
-		Status:  store.DraftOpen,
+		Status:  status,
 		Title:   "feat(dsh-tool-graph): show tool call graph",
 		PublishIntent: &store.PublishIntent{
 			ID: "intent-101",
 		},
+	}
+	if status == store.DraftPosted {
+		reconcileDraft.Posted = &store.PostRecord{PublishID: reconcileDraft.PublishIntent.ID, ReviewID: 10101}
 	}
 	reconcileView := testPRView("klarkxy/dsh-plugins", 101)
 	reconcileView.State = "closed"

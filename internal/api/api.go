@@ -425,12 +425,12 @@ func NewServer(b Backend) *Handler {
 		pulls := []engine.PRView{}
 		for _, pv := range snap.PRs {
 			if pv.State == "closed" {
-				if pv.Running != nil || book.HasOpenDraft(pv.Key) {
+				if pv.Running != nil || book.HasPendingDraft(pv.Key) {
 					pulls = append(pulls, *pv)
 				}
 				continue
 			}
-			if pv.State == "open" || pv.Request != nil || pv.Running != nil || book.HasOpenDraft(pv.Key) || hasRecentFailedAttempt(*pv, book, now) {
+			if pv.State == "open" || pv.Request != nil || pv.Running != nil || book.HasPendingDraft(pv.Key) || hasRecentFailedAttempt(*pv, book, now) {
 				pulls = append(pulls, *pv)
 			}
 		}

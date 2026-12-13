@@ -106,6 +106,62 @@ func TestPullsExcludesClosedAndSupersededFailedPRsAndReviewsChecksReopen(t *test
 	if state101, ok := byNum[101]; !ok || state101 != "closed" {
 		t.Fatalf("closed PR #101 with pending PublishIntent should remain in /api/pulls with state=closed, got %+v", prs)
 	}
+	t.Run("posted receipt stays visible until reconciliation", func(t *testing.T) {
+		book := f.harness.Book
+		draft, token, err := book.ClaimDraft(d101.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		receipt := store.PostRecord{PublishID: draft.PublishIntent.ID, ReviewID: 10101, PostedAt: time.Now().UTC()}
+		if err := book.FinishPublish(d101.ID, token, receipt, nil, true); err != nil {
+			t.Fatal(err)
+		}
+		if err := book.ReleaseDraft(d101.ID, token); err != nil {
+			t.Fatal(err)
+		}
+		key := state.NewPRKey("o", "r", 101)
+		if book.HasOpenDraft(key) || !book.HasPendingDraft(key) {
+			t.Fatal("a partial receipt needs reconciliation, not an open draft")
+		}
+		page, err := client.PendingDraftsPaged(ctx, 10, "")
+		if err != nil || len(page.Drafts) != 1 || page.Drafts[0].Status != store.DraftPosted ||
+			page.Drafts[0].ID != d101.ID || page.Drafts[0].PublishIntentID != receipt.PublishID {
+			t.Fatalf("partial receipt missing from pending drafts: %+v, %v", page, err)
+		}
+		visible := func() bool {
+			t.Helper()
+			pulls, err := client.PRs(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, pull := range pulls {
+				if pull.Key == key {
+					if pull.State != "closed" || pull.Reason != policy.ReasonClosed {
+						t.Fatalf("lost close evidence: %+v", pull)
+					}
+					return true
+				}
+			}
+			return false
+		}
+		if !visible() {
+			t.Fatal("closed PR with posted receipt missing from /api/pulls")
+		}
+		partial, token, err := book.ClaimDraft(d101.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer book.ReleaseDraft(d101.ID, token)
+		if partial.Posted == nil || partial.Posted.ReviewID != receipt.ReviewID || partial.PublishIntent == nil || partial.PublishIntent.ID != receipt.PublishID {
+			t.Fatal("lost the original receipt")
+		}
+		if err := book.FinishPublish(d101.ID, token, receipt, nil, false); err != nil {
+			t.Fatal(err)
+		}
+		if visible() {
+			t.Fatal("fully reconciled closed PR remained in /api/pulls")
+		}
+	})
 	if state104, ok := byNum[104]; !ok || state104 != "open" {
 		t.Fatalf("open PR #104 should remain open at new head, got %+v", prs)
 	}
