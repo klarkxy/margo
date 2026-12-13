@@ -211,3 +211,46 @@ func TestWorkerPoolNoSlotLeakUnderCancel(t *testing.T) {
 		t.Fatalf("leaked state: waiters=%d inUse=%v", len(p.waiters), p.inUse)
 	}
 }
+
+func TestWorkerPoolCanonicalBucketsAndIdleLimit(t *testing.T) {
+	p := NewWorkerPool(8)
+	p.SetModelPolicy(
+		func(ep string) string {
+			if ep == "m1" {
+				return "p1/m1"
+			}
+			return ep
+		},
+		func(ep string) int {
+			if ep == "p1/m1" {
+				return 1
+			}
+			return 4
+		},
+		1,
+	)
+	if got := p.Limit(); got != 1 {
+		t.Fatalf("idle Limit() = %d, want 1", got)
+	}
+	lane := &poolLane{}
+	if ep := mustGrant(t, acquireAsync(p, context.Background(), slotRequest{lane: lane, home: "p1/m1"})); ep != "p1/m1" {
+		t.Fatalf("granted %q, want p1/m1", ep)
+	}
+	// Bare alias "m1" resolves to the same bucket and must wait rather than exceeding max_concurrency=1.
+	aliasWaiter := acquireAsync(p, context.Background(), slotRequest{lane: lane, home: "m1"})
+	mustWait(t, aliasWaiter)
+	// Overflow candidate that aliases home must not be treated as idle spare capacity.
+	aliasSpill := acquireAsync(p, context.Background(), slotRequest{lane: lane, home: "p1/m1", overflow: []string{"m1"}})
+	mustWait(t, aliasSpill)
+
+	p.release(lane, "p1/m1")
+	if ep := mustGrant(t, aliasWaiter); ep != "m1" {
+		t.Fatalf("granted %q, want m1", ep)
+	}
+	if p.InUseFor("p1/m1") != 1 || p.InUseFor("m1") != 1 {
+		t.Fatalf("InUseFor canonical/bare = %d/%d, want 1/1", p.InUseFor("p1/m1"), p.InUseFor("m1"))
+	}
+	p.release(lane, "m1")
+	_ = mustGrant(t, aliasSpill)
+	p.release(lane, "p1/m1")
+}

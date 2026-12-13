@@ -28,6 +28,23 @@ type EndpointError struct {
 func (e *EndpointError) Error() string { return e.Err.Error() }
 func (e *EndpointError) Unwrap() error { return e.Err }
 
+func hasNestedEndpointOrJoin(e error) bool {
+	for cur := e; cur != nil; {
+		if _, ok := cur.(*EndpointError); ok {
+			return true
+		}
+		if _, ok := cur.(interface{ Unwrap() []error }); ok {
+			return true
+		}
+		u, ok := cur.(interface{ Unwrap() error })
+		if !ok {
+			return false
+		}
+		cur = u.Unwrap()
+	}
+	return false
+}
+
 func EndpointFailures(err error, home string) map[string]error {
 	out := map[string]error{}
 	var walk func(error)
@@ -43,7 +60,7 @@ func EndpointFailures(err error, home string) map[string]error {
 				walk(inner)
 			}
 		case interface{ Unwrap() error }:
-			if inner := x.Unwrap(); inner != nil {
+			if inner := x.Unwrap(); inner != nil && hasNestedEndpointOrJoin(inner) {
 				walk(inner)
 			} else if _, ok := out[home]; !ok {
 				out[home] = e

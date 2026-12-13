@@ -158,3 +158,31 @@ func TestPoolsCLIRoutesExplainAndDoctorPoolProbe(t *testing.T) {
 		t.Fatalf("pools remove after unreferencing exit %d: %s", code, errBuf.String())
 	}
 }
+
+func TestSaveModelSelectionCanonicalizesBareSingleProviderSettingsKey(t *testing.T) {
+	t.Cleanup(store.SetConfigDirForTest(t.TempDir()))
+	cfg := store.DefaultConfig()
+	cfg.Providers = []store.ProviderConfig{{Name: "p1", Protocol: store.ProtocolOpenAIChat, BaseURL: "https://api.example.com/v1"}}
+	cfg.Models = map[string]store.ModelSettings{"p1/m1": {Protocol: store.ProtocolAnthropic}}
+	if err := store.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	cfg, rev, err := store.LoadConfigRevision()
+	if err != nil {
+		t.Fatal(err)
+	}
+	limit := 2
+	if err := saveModelSelection(cfg, rev, modelTarget{kind: targetGlobal}, "m1", "", "", &limit); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := store.LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := store.ModelConcurrency(saved, "p1/m1"); got != 2 {
+		t.Fatalf("ModelConcurrency(p1/m1) = %d, want 2; models=%+v", got, saved.Models)
+	}
+	if saved.Models["p1/m1"].Protocol != store.ProtocolAnthropic {
+		t.Fatalf("existing protocol lost on p1/m1: %+v", saved.Models)
+	}
+}

@@ -3,6 +3,8 @@ package review
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"iter"
 	"strings"
 	"sync"
@@ -184,5 +186,25 @@ func TestResumedAgentReturnsToItsCheckpointModel(t *testing.T) {
 	defer other.release()
 	if other.Name != "home" || other.spilled {
 		t.Fatalf("other = %+v, want home", other)
+	}
+}
+
+func TestEndpointFailuresPreservesTransportErrorWrappers(t *testing.T) {
+	homeTransport := &llm.TransportError{Err: io.ErrUnexpectedEOF}
+	spareTransport := &llm.TransportError{Err: io.EOF}
+	wrapped := &IncompleteRetryableError{
+		FailedAgents: []string{"reviewer-d1", "reviewer-d2"},
+		Cause: errors.Join(
+			fmt.Errorf("direction 1: %w", homeTransport),
+			fmt.Errorf("direction 2: %w", &EndpointError{Endpoint: "spare", Err: spareTransport}),
+		),
+	}
+	got := EndpointFailures(wrapped, "home")
+	var gotHome, gotSpare *llm.TransportError
+	if !errors.As(got["home"], &gotHome) || gotHome != homeTransport {
+		t.Fatalf("home cause lost *llm.TransportError wrapper: %#v", got["home"])
+	}
+	if !errors.As(got["spare"], &gotSpare) || gotSpare != spareTransport {
+		t.Fatalf("spare cause lost *llm.TransportError wrapper: %#v", got["spare"])
 	}
 }

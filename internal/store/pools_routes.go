@@ -368,3 +368,25 @@ func wildcardMatchFold(pattern, value string) bool {
 	}
 	return px == len(p)
 }
+
+func validatePoolMemberUniqueness(cfg Config) error {
+	if len(cfg.Pools) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(cfg.Pools))
+	for name := range cfg.Pools {
+		keys = append(keys, name)
+	}
+	slices.Sort(keys)
+	for _, name := range keys {
+		seen := make(map[string]string, len(cfg.Pools[name].Models))
+		for _, member := range cfg.Pools[name].Models {
+			canon := CanonicalModelEndpoint(cfg, member)
+			if prev, dup := seen[canon]; dup {
+				return fmt.Errorf("pools[%q]: duplicate model member %q (resolves to same endpoint as %q)", name, member, prev)
+			}
+			seen[canon] = member
+		}
+	}
+	return nil
+}

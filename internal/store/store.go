@@ -192,9 +192,17 @@ type ModelSettings struct {
 const DefaultModelConcurrency = 8
 
 func ModelConcurrency(cfg Config, selection string) int {
-	ms, _ := LookupModelSettings(cfg.Models, selection, bareModelIDForSettings(selection, cfg.Providers))
-	if ms.MaxConcurrency > 0 {
-		return ms.MaxConcurrency
+	if len(cfg.Models) > 0 {
+		canon := CanonicalModelEndpoint(cfg, selection)
+		bare := bareModelIDForSettings(canon, cfg.Providers)
+		for _, key := range []string{selection, canon, bare} {
+			if key == "" {
+				continue
+			}
+			if ms, ok := cfg.Models[key]; ok && ms.MaxConcurrency > 0 {
+				return ms.MaxConcurrency
+			}
+		}
 	}
 	return DefaultModelConcurrency
 }
@@ -779,6 +787,9 @@ func validateConfig(cfg Config) error {
 		if settings.MaxConcurrency < 0 {
 			return fmt.Errorf("models[%q]: max_concurrency must not be negative", model)
 		}
+		if IsPoolSyntax(model) && (settings.Protocol != "" || settings.MaxConcurrency != 0) {
+			return fmt.Errorf("models[%q]: protocol and max_concurrency apply to concrete models, not @pool references", model)
+		}
 	}
 	if cfg.Timeout != "" {
 		if d, err := time.ParseDuration(cfg.Timeout); err != nil || d < 0 {
@@ -786,6 +797,9 @@ func validateConfig(cfg Config) error {
 		}
 	}
 	if err := ValidatePools(cfg.Pools); err != nil {
+		return err
+	}
+	if err := validatePoolMemberUniqueness(cfg); err != nil {
 		return err
 	}
 	if err := ValidateRoutes(cfg.Routes, cfg.Pools); err != nil {

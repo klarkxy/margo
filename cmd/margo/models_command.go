@@ -202,7 +202,28 @@ func saveModelSelection(cfg store.Config, revision string, target modelTarget, m
 		if cfg.Models == nil {
 			cfg.Models = map[string]store.ModelSettings{}
 		}
-		ms := cfg.Models[model]
+		settingsKey := store.CanonicalModelEndpoint(cfg, model)
+		if settingsKey == "" {
+			settingsKey = model
+		}
+		ms := cfg.Models[settingsKey]
+		if settingsKey != model {
+			if legacy, ok := cfg.Models[model]; ok {
+				if ms.Protocol == "" {
+					ms.Protocol = legacy.Protocol
+				}
+				if ms.Effort == "" {
+					ms.Effort = legacy.Effort
+				}
+				if ms.IdleTimeout == "" {
+					ms.IdleTimeout = legacy.IdleTimeout
+				}
+				if ms.MaxConcurrency == 0 {
+					ms.MaxConcurrency = legacy.MaxConcurrency
+				}
+				delete(cfg.Models, model)
+			}
+		}
 		if strings.EqualFold(protocol, "auto") {
 			ms.Protocol = ""
 		} else if protocol != "" {
@@ -212,9 +233,9 @@ func saveModelSelection(cfg store.Config, revision string, target modelTarget, m
 			ms.MaxConcurrency = *maxConcurrency
 		}
 		if ms == (store.ModelSettings{}) {
-			delete(cfg.Models, model)
+			delete(cfg.Models, settingsKey)
 		} else {
-			cfg.Models[model] = ms
+			cfg.Models[settingsKey] = ms
 		}
 	}
 	if _, err := store.SaveConfigAtRevision(cfg, revision); err != nil {

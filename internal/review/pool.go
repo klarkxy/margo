@@ -33,13 +33,15 @@ type poolWaiter struct {
 }
 
 type WorkerPool struct {
-	mu       sync.Mutex
-	limit    int
-	limitFor func(endpoint string) int
-	inUse    map[string]int
-	total    int
-	waiters  []*poolWaiter
-	seq      uint64
+	mu        sync.Mutex
+	limit     int
+	idleLimit int
+	keyFor    func(endpoint string) string
+	limitFor  func(endpoint string) int
+	inUse     map[string]int
+	total     int
+	waiters   []*poolWaiter
+	seq       uint64
 }
 
 func NewWorkerPool(limit int) *WorkerPool {
@@ -50,15 +52,30 @@ func NewWorkerPool(limit int) *WorkerPool {
 }
 
 func (p *WorkerPool) SetModelLimits(limitFor func(endpoint string) int) {
+	p.SetModelPolicy(nil, limitFor, 0)
+}
+
+func (p *WorkerPool) SetModelPolicy(keyFor func(endpoint string) string, limitFor func(endpoint string) int, idleLimit int) {
 	p.mu.Lock()
+	p.keyFor = keyFor
 	p.limitFor = limitFor
+	p.idleLimit = max(0, idleLimit)
 	p.wakeLocked()
 	p.mu.Unlock()
 }
 
-func (p *WorkerPool) limitLocked(endpoint string) int {
+func (p *WorkerPool) bucketLocked(endpoint string) string {
+	if p.keyFor != nil {
+		if k := p.keyFor(endpoint); k != "" {
+			return k
+		}
+	}
+	return endpoint
+}
+
+func (p *WorkerPool) limitLocked(bucket string) int {
 	if p.limitFor != nil {
-		if n := p.limitFor(endpoint); n > 0 {
+		if n := p.limitFor(bucket); n > 0 {
 			return n
 		}
 	}
@@ -66,7 +83,8 @@ func (p *WorkerPool) limitLocked(endpoint string) int {
 }
 
 func (p *WorkerPool) freeLocked(endpoint string) bool {
-	return p.inUse[endpoint] < p.limitLocked(endpoint)
+	bucket := p.bucketLocked(endpoint)
+	return p.inUse[bucket] < p.limitLocked(bucket)
 }
 
 func (p *WorkerPool) acquire(ctx context.Context, req slotRequest) (string, error) {
@@ -108,12 +126,13 @@ func (p *WorkerPool) release(lane *poolLane, endpoint string) {
 }
 
 func (p *WorkerPool) releaseLocked(lane *poolLane, endpoint string) {
-	if p.inUse[endpoint] <= 0 {
+	bucket := p.bucketLocked(endpoint)
+	if p.inUse[bucket] <= 0 {
 		return
 	}
-	p.inUse[endpoint]--
-	if p.inUse[endpoint] == 0 {
-		delete(p.inUse, endpoint)
+	p.inUse[bucket]--
+	if p.inUse[bucket] == 0 {
+		delete(p.inUse, bucket)
 	}
 	p.total--
 	if lane != nil && lane.active > 0 {
@@ -131,8 +150,9 @@ func (p *WorkerPool) wakeLocked() {
 		if w == nil {
 			return
 		}
+		bucket := p.bucketLocked(endpoint)
 		p.waiters = slices.DeleteFunc(p.waiters, func(c *poolWaiter) bool { return c == w })
-		p.inUse[endpoint]++
+		p.inUse[bucket]++
 		p.total++
 		w.req.lane.active++
 		w.granted = true
@@ -147,7 +167,11 @@ func (p *WorkerPool) pickLocked(overflow bool) (*poolWaiter, string) {
 	for _, w := range p.waiters {
 		endpoint, ok := w.req.home, false
 		if overflow {
+			homeBucket := p.bucketLocked(w.req.home)
 			for _, candidate := range w.req.overflow {
+				if p.bucketLocked(candidate) == homeBucket {
+					continue
+				}
 				if p.freeLocked(candidate) {
 					endpoint, ok = candidate, true
 					break
@@ -182,7 +206,7 @@ func (p *WorkerPool) InUse() int {
 func (p *WorkerPool) InUseFor(endpoint string) int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.inUse[endpoint]
+	return p.inUse[p.bucketLocked(endpoint)]
 }
 
 func (p *WorkerPool) Limit() int {
@@ -190,20 +214,26 @@ func (p *WorkerPool) Limit() int {
 	defer p.mu.Unlock()
 	seen := map[string]bool{}
 	total := 0
-	add := func(endpoint string) {
-		if !seen[endpoint] {
-			seen[endpoint] = true
-			total += p.limitLocked(endpoint)
+	add := func(bucket string) {
+		if !seen[bucket] {
+			seen[bucket] = true
+			total += p.limitLocked(bucket)
 		}
 	}
-	for endpoint := range p.inUse {
-		add(endpoint)
+	for bucket := range p.inUse {
+		add(bucket)
 	}
 	for _, w := range p.waiters {
-		add(w.req.home)
+		add(p.bucketLocked(w.req.home))
 	}
 	if total == 0 {
+		if p.idleLimit > 0 {
+			return p.idleLimit
+		}
 		return p.limit
+	}
+	if total < p.total {
+		return p.total
 	}
 	return total
 }
