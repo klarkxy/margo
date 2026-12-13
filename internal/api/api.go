@@ -185,9 +185,13 @@ func cloneMetrics(m Metrics) Metrics {
 }
 
 type ConfigFile struct {
-	Load func() (store.Config, string, error)
-	Save func(store.Config, string) (string, error)
-	Raw  func() ([]byte, error)
+	// LoadActive reads the runtime config and its matching last-good revision.
+	LoadActive func() (store.Config, string, error)
+	// LoadSnapshot pins both revisions to the same read even on a failed reload.
+	LoadSnapshot func() (store.Config, string, string, error)
+	Load         func() (store.Config, string, error)
+	Save         func(store.Config, string) (string, error)
+	Raw          func() ([]byte, error)
 }
 
 type ProviderStatus struct {
@@ -497,32 +501,11 @@ func NewServer(b Backend) *Handler {
 		}
 		if knownClosed && h.github != nil {
 			prCtx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-			livePR, prErr := h.github.GetPR(prCtx, owner, repo, number)
+			err := eng.RecheckClosed(prCtx, key, h.github)
 			cancel()
-			if prErr == nil {
-				if livePR.State == "open" {
-					_ = eng.ObservePull(r.Context(), key, gh.Pull{
-						Number:            livePR.Number,
-						Title:             livePR.Title,
-						Author:            livePR.Author,
-						AuthorAssociation: livePR.AuthorAssociation,
-						State:             livePR.State,
-						HTMLURL:           livePR.HTMLURL,
-						HeadSHA:           livePR.HeadSHA,
-						BaseRef:           livePR.BaseRef,
-						Draft:             livePR.Draft,
-						Locked:            livePR.Locked,
-					})
-				} else {
-					writeError(w, fmt.Errorf("%w: PR %s/%s#%d is %s; only open PRs can be reviewed", runner.ErrRefused, owner, repo, number, livePR.State))
-					return
-				}
-			} else {
-				var apiErr *gh.APIError
-				if errors.As(prErr, &apiErr) && (apiErr.Status == 404 || apiErr.Status == 410) {
-					writeError(w, fmt.Errorf("%w: PR %s/%s#%d not found on GitHub (HTTP %d)", runner.ErrRefused, owner, repo, number, apiErr.Status))
-					return
-				}
+			if err != nil {
+				writeError(w, err)
+				return
 			}
 		}
 		params := state.ReviewParams{Model: body.Model, Effort: body.Effort, Plan: body.Plan, Timeout: body.Timeout, Full: body.Full, Fresh: body.Fresh, Intensity: body.Intensity}
@@ -821,7 +804,7 @@ func NewServer(b Backend) *Handler {
 	snapshotCfg := func(config store.Config, revision string) ConfigSnapshot {
 		path, _ := store.ConfigPath()
 		return ConfigSnapshot{
-			Config: config, Path: path, Revision: revision, ActiveGitHubUser: activeGitHubUser,
+			Config: config, Path: path, Revision: revision, ActiveGitHubUser: activeGitHubUser, Issues: store.ConfigIssues(config), ActiveRevision: revision,
 			RestartRequired: !strings.EqualFold(strings.TrimSpace(config.GitHub.User), activeGitHubUser),
 		}
 	}
@@ -939,12 +922,24 @@ func NewServer(b Backend) *Handler {
 		writeJSON(w, http.StatusOK, map[string]any{"results": results, "selected": selected})
 	})
 	h.mux.HandleFunc("GET /api/config", func(w http.ResponseWriter, r *http.Request) {
-		config, revision, err := configFile.Load()
+		var config store.Config
+		var revision, active string
+		var err error
+		if configFile.LoadSnapshot != nil {
+			config, revision, active, err = configFile.LoadSnapshot()
+		} else {
+			config, revision, err = configFile.Load()
+			if err == nil {
+				active = revision
+			}
+		}
+		snapshot := snapshotCfg(config, revision)
+		snapshot.ActiveRevision = active
 		if revision != "" && errors.Is(err, store.ErrInvalidConfig) {
 			writeJSON(w, http.StatusBadRequest, struct {
 				ConfigSnapshot
 				Error string `json:"error"`
-			}{snapshotCfg(config, revision), llm.SanitizeErrorText(err.Error())})
+			}{snapshot, llm.SanitizeErrorText(err.Error())})
 			return
 		}
 		if err != nil {
@@ -952,7 +947,7 @@ func NewServer(b Backend) *Handler {
 			writeJSON(w, errorStatus(err), map[string]string{"error": llm.SanitizeErrorText(err.Error()), "path": path})
 			return
 		}
-		writeJSON(w, 200, snapshotCfg(config, revision))
+		writeJSON(w, 200, snapshot)
 	})
 	h.mux.HandleFunc("PUT "+configSavePath, func(w http.ResponseWriter, r *http.Request) {
 		var update configUpdate

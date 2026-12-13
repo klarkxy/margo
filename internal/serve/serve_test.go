@@ -482,3 +482,45 @@ func TestConfigReloadKeepsLastGoodWhenProviderReferenceBreaks(t *testing.T) {
 		t.Fatalf("strict reload did not recover: %v", err)
 	}
 }
+
+func TestDiscovery_T06LegacyIssuesStayEditable(t *testing.T) {
+	dir := t.TempDir()
+	t.Cleanup(store.SetConfigDirForTest(dir))
+	path := filepath.Join(dir, "config.json")
+	raw := `{"watch":{"owners":["acme","a,b"],"authors":["OWNER"," MEMBER "]},"repos":[{"name":" ACME/R ","watch":true},{"path":"a"},{"name":"acme/r","watch_mode":"exclude"},{"path":"b"}]}`
+	if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, rev, err := store.LoadConfigRevision()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, file, _ := configLoaders(cfg, rev, io.Discard)
+	active, version, err := file.LoadActive()
+	if err != nil || version != rev || len(store.ConfigIssues(active)) != 4 {
+		t.Fatal(active, version, err)
+	}
+	if s, err := store.ResolveWatch(active); err != nil || len(s.Authors) != 0 {
+		t.Fatal("unconfirmed roles were allowed", s, err)
+	}
+	if _, err = file.Save(cfg, rev); !errors.Is(err, store.ErrInvalidConfig) {
+		t.Fatal("accepted duplicates")
+	}
+	if got, err := file.Raw(); err != nil || string(got) != raw {
+		t.Fatal("changed on load or failed save", err)
+	}
+	cfg.Repos = append(cfg.Repos[:2], cfg.Repos[3:]...)
+	cfg.Watch.Authors = nil
+	cfg.Watch.Owners = []string{"acme"}
+	next, err := file.Save(cfg, rev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fallback, disk, version, err := file.LoadSnapshot()
+	if err == nil || disk == version || version != next || len(fallback.Repos) != 3 {
+		t.Fatal("fallback revision", disk, version, err)
+	}
+}

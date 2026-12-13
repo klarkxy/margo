@@ -119,6 +119,32 @@ func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
 		add(key, value, source, explicit)
 	}
 	wadd("watch.interval", watch.Interval.String(), cfg.Watch.Interval != "", cfg.Watch.Interval)
+	wadd("watch.owners", strings.Join(cfg.Watch.Owners, ","), cfg.Watch.Owners != nil, strings.Join(cfg.Watch.Owners, ","))
+	if scope.RepoName != "" {
+		ids := RepoIndices(cfg, scope.RepoName)
+		add("repo.indices", fmt.Sprint(ids), "repos", "")
+		mode, source := RepoWatchInherit, "default"
+		switch len(ids) {
+		case 0:
+		case 1:
+			repo := cfg.Repos[ids[0]]
+			mode = repo.EffectiveWatchMode()
+			field := "watch_mode"
+			if strings.TrimSpace(repo.WatchMode) == "" {
+				field = "watch (legacy)"
+			}
+			source = fmt.Sprintf("repos[%d].%s", ids[0], field)
+		default:
+			mode = "config_conflict"
+			source = "repos"
+		}
+		add("repo.watch_mode", mode, source, "")
+		owner, _, _ := strings.Cut(strings.TrimSpace(scope.RepoName), "/")
+		add("repo.path_required", fmt.Sprint(mode == RepoWatchInclude && !cfg.Watch.HasOwner(owner)), "watch.owners + repo.watch_mode", "")
+		if mode == RepoWatchInherit {
+			add("repo.discovery", "须由服务确认发现结果", "offline", "")
+		}
+	}
 	wadd("watch.who", watch.Who, cfg.Watch.Who != "", cfg.Watch.Who)
 	wadd("watch.authors", strings.Join(watch.Authors, ","), cfg.Watch.Authors != nil, strings.Join(cfg.Watch.Authors, ","))
 	wadd("watch.debounce", watch.Debounce.String(), cfg.Watch.Debounce != "", cfg.Watch.Debounce)

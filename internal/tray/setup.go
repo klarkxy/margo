@@ -109,18 +109,16 @@ func (m *Model) setupSteps(online bool, cfgSnap api.ConfigSnapshot, status api.S
 
 	watched := false
 	for _, row := range rows {
-		if row.Watched {
+		// Setup measures saved configuration, not live discovery success.
+		if row.Watched || row.Mode == store.RepoWatchInclude {
 			watched = true
 			break
 		}
 	}
 	if !watched {
 		owners := cfgSnap.Config.Watch.Owners
-		if m.cfgFormInit {
-			owners = splitCSV(m.cfgForm.WatchOwners)
-		}
 		for _, owner := range owners {
-			if strings.TrimSpace(owner) != "" {
+			if store.ValidOwner(strings.TrimSpace(owner)) {
 				watched = true
 				break
 			}

@@ -110,10 +110,27 @@ func (m *Model) jumpToConfigField(key string) {
 	m.focusConfigKey = key
 	sub := ConfigSubPolling
 	switch {
+	case key == "watch.authors" || key == "watch.owners":
+		m.focusConfigKey = ""
+		m.repoTab = reposScope
+		if key == "watch.authors" {
+			m.advRepoRulesOpen = true
+		}
+		m.SetActivePage(PageRepos)
+		return
+	case strings.HasPrefix(key, "repos["):
+		m.focusConfigKey = ""
+		m.openRepoList("")
+		return
 	case strings.HasPrefix(key, "provider.url."):
-		m.selectedProvider = strings.TrimPrefix(key, "provider.url.")
+		name := strings.TrimPrefix(key, "provider.url.")
+		// Match a sidebar selection even when returning to the same detail
+		// target: the dismissed add form can still own a pending key.
+		if m.customProvOpen || m.selectedProvider != name {
+			m.closeProviderAdd()
+		}
+		m.selectedProvider = name
 		m.modelTab = modelsProviders
-		m.customProvOpen = false
 		m.providerPaneExpanded = false
 		sub = ConfigSubModel
 	case key == "idle_timeout" || key == "timeout":
@@ -180,7 +197,7 @@ func (m *Model) configChangeList(c *ui.Context, fields []string, editable bool) 
 	})
 	if undo != nil {
 		undo()
-		delete(m.cfgForm.emptyLimits, key)
+		m.cfgForm.clearEmptyLimit(key)
 		m.stageConfigEdit()
 	}
 }

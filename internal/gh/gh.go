@@ -72,6 +72,7 @@ func (e *ReviewNotSentError) Error() string { return e.Err.Error() }
 func (e *ReviewNotSentError) Unwrap() error { return e.Err }
 
 type PR struct {
+	BaseRepo          string
 	Number            int
 	Title             string
 	Body              string
@@ -84,6 +85,27 @@ type PR struct {
 	HeadSHA           string
 	BaseSHA           string
 	BaseRef           string
+}
+
+// Matches requires the target repository, never the fork that supplied the head.
+// Older fixtures and GitHub-compatible responses may only supply html_url.
+func (pr PR) Matches(owner, repo string, number int) bool {
+	if pr.Number != number || number <= 0 {
+		return false
+	}
+	fullName := owner + "/" + repo
+	if pr.BaseRepo != "" {
+		return strings.EqualFold(pr.BaseRepo, fullName)
+	}
+	return strings.EqualFold(pr.HTMLURL, fmt.Sprintf("https://github.com/%s/pull/%d", fullName, number))
+}
+
+func (pr PR) Pull() Pull {
+	return Pull{
+		Number: pr.Number, Title: pr.Title, Author: pr.Author, AuthorAssociation: pr.AuthorAssociation,
+		State: pr.State, HTMLURL: pr.HTMLURL, HeadSHA: pr.HeadSHA, BaseRef: pr.BaseRef,
+		Draft: pr.Draft, Locked: pr.Locked,
+	}
 }
 
 type ReviewComment struct {
@@ -594,6 +616,9 @@ func (c *Client) GetPR(ctx context.Context, owner, repo string, number int) (PR,
 			SHA string `json:"sha"`
 		} `json:"head"`
 		Base struct {
+			Repo struct {
+				FullName string `json:"full_name"`
+			} `json:"repo"`
 			SHA string `json:"sha"`
 			Ref string `json:"ref"`
 		} `json:"base"`
@@ -602,6 +627,7 @@ func (c *Client) GetPR(ctx context.Context, owner, repo string, number int) (PR,
 		return PR{}, err
 	}
 	return PR{
+		BaseRepo:          payload.Base.Repo.FullName,
 		Number:            payload.Number,
 		Title:             payload.Title,
 		Body:              payload.Body,

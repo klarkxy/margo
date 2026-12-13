@@ -209,3 +209,116 @@ func TestChangeBarLocateProviderFromReviewPage(t *testing.T) {
 		t.Fatalf("failed to reveal the right provider: %q, focus=%q", m.selectedProvider, m.focusConfigKey)
 	}
 }
+
+func TestChangeUndoRestoresRouteProvenance(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Routes = []store.RouteConfig{{Name: " keep "}, {Name: "other"}}
+	m, client := phaseBFixture(t, cfg)
+	f := &m.cfgForm
+	f.Routes = slices.Delete(f.Routes, 0, 1)
+	f.routeOriginalNames = slices.Delete(f.routeOriginalNames, 0, 1)
+	m.stageConfigEdit()
+	checkDraftFields(t, m, "routes")
+	base := newConfigForm(m.cfgBase)
+	m.configChange("routes", &base).undo()
+	m.stageConfigEdit()
+	checkDraftFields(t, m)
+	if !slices.Equal(f.routeOriginalNames, []string{" keep ", "other"}) || client.saveCalls != 0 {
+		t.Fatal("undo must restore both route names without saving")
+	}
+	f.swapRoutes(0, 1)
+	m.stageConfigEdit()
+	after, err := f.toConfig(m.cfgBase)
+	if err != nil || after.Routes[1].Name != " keep " {
+		t.Fatal("reordering after undo must preserve untouched route names")
+	}
+}
+
+func TestChangeUndoRestoresRoleAndOwnerMode(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Watch.Owners = []string{" AcMe ", "acme"}
+	cfg.Repos = []store.RepoConfig{{Name: "org/app", Path: " /literal "}}
+	m, client := phaseBFixture(t, cfg)
+	base := newConfigForm(cfg)
+	m.cfgForm.UseDefaultAuthors = false
+	m.cfgForm.ConfirmRoleRepair = true
+	m.cfgForm.ConfirmOwnerRepair = true
+	m.cfgForm.WatchOwners = "other"
+	m.cfgForm.Timeout = "10m"
+	m.stageConfigEdit()
+	checkDraftFields(t, m, "timeout", "watch.authors", "watch.owners")
+	for _, field := range []string{"watch.authors", "watch.owners"} {
+		m.configChange(field, &base).undo()
+		m.stageConfigEdit()
+	}
+	checkDraftFields(t, m, "timeout")
+	got, err := m.cfgForm.toConfig(cfg)
+	if err != nil || !m.cfgForm.usesDefaultAuthors() || m.cfgForm.ConfirmRoleRepair || m.cfgForm.ConfirmOwnerRepair ||
+		got.Watch.Authors != nil || !slices.Equal(got.Watch.Owners, cfg.Watch.Owners) || got.Repos[0] != cfg.Repos[0] || client.saveCalls != 0 {
+		t.Fatal("undo changed raw scope values, retained a repair decision or wrote the draft")
+	}
+}
+
+func TestChangeBarLegacyLimitUndoAndLocateRole(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Watch.Authors = []string{" owner "}
+	m, client := phaseBFixture(t, cfg)
+	m.SetConfigSubPage(ConfigSubPolling)
+	v := ui.NewTester(m.View, 1164, 900)
+	editLimit(t, v, m.Text("cfgConcurrency"), "")
+	if got := m.pendingConfigFields(); !slices.Equal(got, []string{"concurrency"}) {
+		t.Fatalf("legacy role is not a new change: %v", got)
+	}
+	click := func(label string) {
+		t.Helper()
+		if err := v.Click(label); err != nil {
+			t.Fatal(err)
+		}
+		v.Frame()
+	}
+	click(fmt.Sprintf(m.Text("cfgChangeCount"), 1))
+	click(m.Text("cfgRevertOne"))
+	if m.cfgDirty || m.cfgForm.emptyLimits != nil || client.saveCalls != 0 {
+		t.Fatal("undo did not restore original empty-limit state")
+	}
+	editLimit(t, v, m.Text("cfgConcurrency"), "9")
+	clickConfigApply(t, m, v)
+	v.Frame()
+	if !m.hasConfigFieldError("watch.authors") || client.saveCalls != 0 {
+		t.Fatal("legacy role must block Apply")
+	}
+	click(m.Text("cfgLocate"))
+	if m.ActivePage() != PageRepos || m.repoTab != reposScope || !v.HasText(m.Text("repoConfirmRoles")) || m.cfgForm.ConfirmRoleRepair || m.cfgForm.Concurrency != "9" {
+		t.Fatal("role repair must open without losing the draft or granting consent")
+	}
+}
+
+func TestChangeBarLocateClosesProviderTemplate(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Providers = []store.ProviderConfig{{Name: "fake", BaseURL: "https://example.org/v1"}}
+	m, f := phaseBFixture(t, cfg)
+	v := ui.NewTester(m.View, 1180, 1100)
+	waitPhaseB(t, m.providerStatusReady)
+	v.Frame()
+	clickTestFieldPlaceholder(t, v, "https://api.openai.com/v1")
+	v.Key(ui.Cmd, ui.KeyA)
+	v.Type("invalid")
+	v.Frame()
+	clickOnboarding(t, v, "+ OpenAI")
+	clickTestFieldPlaceholder(t, v, "sk-...")
+	v.Type("synthetic-input")
+	v.Frame()
+	if m.providerAddKey == "" || !m.customProvOpen || m.providerDetailTarget.BaseURL != "invalid" {
+		t.Fatal("expected a pending key beside an invalid provider draft")
+	}
+	generation := m.providerKeyGeneration
+	clickConfigApply(t, m, v)
+	v.Frame()
+	clickOnboarding(t, v, m.Text("cfgLocate"))
+	if m.selectedProvider != "fake" || m.customProvOpen || !m.cfgDirty || m.cfgForm.Providers[0].BaseURL != "invalid" {
+		t.Fatal("locate must keep the invalid address and return to its editor")
+	}
+	if m.providerAddKey != "" || m.providerKeyGeneration == generation || len(f.actionOrderSnapshot()) != 0 {
+		t.Fatal("locating the previous target retained or saved a dismissed template key")
+	}
+}

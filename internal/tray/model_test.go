@@ -2061,7 +2061,7 @@ func testConfigReconnectPreservesUnsavedEdits(t *testing.T, connErr error) {
 	}
 }
 
-func TestConfigRecoveryReplacesDirtyFormAndClearsTooltipWarning(t *testing.T) {
+func TestConfigRecoveryKeepsDirtyFormAndClearsTooltipWarning(t *testing.T) {
 	ctx := context.Background()
 	f := &fakeClient{status: api.Status{Language: "en"}, hasCfg: true, cfg: store.DefaultConfig()}
 	f.cfg.Model = "original"
@@ -2072,7 +2072,7 @@ func TestConfigRecoveryReplacesDirtyFormAndClearsTooltipWarning(t *testing.T) {
 	}
 	m.syncConfigFormUI()
 	m.cfgForm.Model = "unsaved"
-	m.cfgDirty = true
+	m.stageConfigEdit()
 	m.cfgForm.NewRepoName = "acme/widget"
 	m.cfgForm.NewRepoPath = "/tmp/widget"
 	m.cfgForm.NewRepoWatch = false
@@ -2093,8 +2093,8 @@ func TestConfigRecoveryReplacesDirtyFormAndClearsTooltipWarning(t *testing.T) {
 		t.Fatalf("config recovery did not clear tooltip warning: err=%v tip=%q", err, m.Tooltip())
 	}
 	m.syncConfigFormUI()
-	if m.cfgDirty || m.cfgForm.Model != "repaired" || m.cfgBase.Model != "repaired" {
-		t.Fatalf("recovery kept stale editor state: dirty=%v form=%q baseline=%q", m.cfgDirty, m.cfgForm.Model, m.cfgBase.Model)
+	if !m.cfgDirty || m.cfgForm.Model != "unsaved" || m.cfgBase.Model != "original" {
+		t.Fatalf("recovery discarded unsaved edits: dirty=%v form=%q baseline=%q", m.cfgDirty, m.cfgForm.Model, m.cfgBase.Model)
 	}
 	fm := m.cfgForm
 	if fm.NewRepoName != "acme/widget" || fm.NewRepoPath != "/tmp/widget" || fm.NewRepoWatch ||
@@ -2118,8 +2118,7 @@ func TestBackgroundRepairDoesNotReplacePendingRecovery(t *testing.T) {
 	}
 	refresh()
 	m.syncConfigFormUI()
-	m.cfgForm.Model = "unsaved"
-	m.markConfigEdited()
+	// With no staged changes the latest healthy recovery should be applied.
 
 	f.snapshot.Revision = ""
 	f.err = errors.New("read failed")
@@ -3332,7 +3331,7 @@ func TestReposPageWatchModeSourceAndSingleWhoEditor(t *testing.T) {
 	cfg.Repos = []store.RepoConfig{
 		{Name: "acme/inherited"},
 	}
-	f := &fakeClient{cfg: cfg, hasCfg: true, status: api.Status{Language: "en"}}
+	f := &fakeClient{cfg: cfg, hasCfg: true, status: api.Status{Language: "en", WatchedRepos: []string{"acme/inherited"}}}
 	m := NewModel(f)
 	m.SetActivePage(PageRepos)
 	m.SetWindowVisible(true)
@@ -3386,7 +3385,13 @@ func TestReposPageWatchModeSourceAndSingleWhoEditor(t *testing.T) {
 		},
 	}
 	wantNames := []string{"acme/inherited", "other/explicit"}
-	if got := form.watchedRepoNames(); !reflect.DeepEqual(got, wantNames) {
+	var got []string
+	for _, row := range repoRows(form, wantNames) {
+		if row.Watched {
+			got = append(got, row.Name)
+		}
+	}
+	if !reflect.DeepEqual(got, wantNames) {
 		t.Fatalf("watchedRepoNames = %v, want %v", got, wantNames)
 	}
 }

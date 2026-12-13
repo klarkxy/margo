@@ -63,12 +63,13 @@ func (x RunnerExecutor) Run(ctx context.Context, cfg store.Config, a Attempt, pr
 	}
 	result, err := runner.PreparePRReview(perf.WithJob(ctx, pj), deps, req)
 	out := ExecResult{
-		Model:       result.Model,
-		ModelSource: result.ModelSource,
-		LogDir:      result.Review.LogDir,
-		PRClosed:    result.PRClosed,
-		Pull:        result.Pull,
-		Err:         err,
+		Model:        result.Model,
+		ModelSource:  result.ModelSource,
+		LogDir:       result.Review.LogDir,
+		ClosedPR:     result.ClosedPR,
+		PRUnverified: result.PRUnverified,
+		Pull:         result.Pull,
+		Err:          err,
 	}
 	if err == nil && (result.Draft.ID != "" || result.Draft.HeadSHA != "") {
 		draft := result.Draft

@@ -278,6 +278,7 @@ func TestRunPreviewRouteOverridesRepoModelWithLocalizedSource(t *testing.T) {
 	cfg := store.DefaultConfig()
 	cfg.Language = "zh"
 	cfg.Model = "p/global"
+	cfg.Providers = []store.ProviderConfig{{Name: "p", BaseURL: "https://p.example/v1"}}
 	cfg.Repos = []store.RepoConfig{{Name: "Owner/App", Model: "p/repo"}}
 	cfg.Routes = []store.RouteConfig{{
 		Name:      "heavy-route",
@@ -302,11 +303,11 @@ func TestRunPreviewRouteOverridesRepoModelWithLocalizedSource(t *testing.T) {
 	if err != nil {
 		t.Fatalf("resolve preview: %v", err)
 	}
-	if resolved.Model != "p/route" {
-		t.Fatalf("preview model = %q, want route model over repo model", resolved.Model)
+	if resolved.Model.Value != "p/route" {
+		t.Fatalf("preview model = %q, want route model over repo model", resolved.Model.Value)
 	}
 	wantSource := fmt.Sprintf(m.Text("sourceRoute"), "heavy-route")
-	if got := m.localizedResolutionSource(resolved.ModelExplain); got != wantSource {
+	if got := m.localizedResolutionSource(resolved.Model.Source); got != wantSource {
 		t.Fatalf("preview model source = %q, want %q", got, wantSource)
 	}
 	view := ui.NewTester(func(c *ui.Context) { m.runPreviewPanel(c, lightPalette) }, 900, 520)

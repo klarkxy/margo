@@ -50,15 +50,16 @@ type Attempt struct {
 type Progress struct{ Stage, Head string }
 
 type ExecResult struct {
-	Draft       *store.Draft
-	Usage       *state.Usage
-	Perf        *state.Perf
-	Model       string
-	ModelSource string
-	LogDir      string
-	PRClosed    bool
-	Pull        *gh.Pull
-	Err         error
+	Draft        *store.Draft
+	Usage        *state.Usage
+	Perf         *state.Perf
+	Model        string
+	ModelSource  string
+	LogDir       string
+	ClosedPR     *gh.PR
+	PRUnverified bool
+	Pull         *gh.Pull
+	Err          error
 }
 
 type Executor interface {
@@ -107,6 +108,7 @@ const (
 )
 
 type runningAttempt struct {
+	version   pullVersion
 	attempt   Attempt
 	cancel    context.CancelFunc
 	startedAt time.Time
@@ -117,15 +119,20 @@ type runningAttempt struct {
 }
 
 type prState struct {
-	key            state.PRKey
-	title          string
-	htmlURL        string
-	obs            *policy.Observation
-	gen            uint64
-	checks         *policy.Checks
-	checksSha      string
-	checksAt       time.Time
-	checksInFlight bool
+	observationSeq      uint64
+	verificationPending bool
+	verificationReason  string
+	lastProbe           time.Time
+	cleanup             *closeCleanup
+	key                 state.PRKey
+	title               string
+	htmlURL             string
+	obs                 *policy.Observation
+	gen                 uint64
+	checks              *policy.Checks
+	checksSha           string
+	checksAt            time.Time
+	checksInFlight      bool
 
 	summaries      []policy.AttemptSummary
 	lastFinishedID string
@@ -151,21 +158,23 @@ type Snapshot struct {
 }
 
 type PRView struct {
-	Key        state.PRKey    `json:"pr"`
-	Title      string         `json:"title,omitempty"`
-	HTMLURL    string         `json:"html_url,omitempty"`
-	Author     string         `json:"author,omitempty"`
-	Head       string         `json:"head,omitempty"`
-	State      string         `json:"state,omitempty"`
-	Tracked    bool           `json:"tracked"`
-	Eligible   bool           `json:"eligible"`
-	Action     policy.Action  `json:"action,omitempty"`
-	Reason     policy.Reason  `json:"reason,omitempty"`
-	At         time.Time      `json:"at,omitempty,omitzero"`
-	Request    *state.Request `json:"request,omitempty"`
-	Running    *AttemptView   `json:"running,omitempty"`
-	Last       *AttemptView   `json:"last,omitempty"`
-	Publishing bool           `json:"publishing"`
+	VerificationPending bool           `json:"verification_pending,omitempty"`
+	VerificationReason  string         `json:"verification_reason,omitempty"`
+	Key                 state.PRKey    `json:"pr"`
+	Title               string         `json:"title,omitempty"`
+	HTMLURL             string         `json:"html_url,omitempty"`
+	Author              string         `json:"author,omitempty"`
+	Head                string         `json:"head,omitempty"`
+	State               string         `json:"state,omitempty"`
+	Tracked             bool           `json:"tracked"`
+	Eligible            bool           `json:"eligible"`
+	Action              policy.Action  `json:"action,omitempty"`
+	Reason              policy.Reason  `json:"reason,omitempty"`
+	At                  time.Time      `json:"at,omitempty,omitzero"`
+	Request             *state.Request `json:"request,omitempty"`
+	Running             *AttemptView   `json:"running,omitempty"`
+	Last                *AttemptView   `json:"last,omitempty"`
+	Publishing          bool           `json:"publishing"`
 }
 
 type AttemptView struct {
@@ -192,6 +201,7 @@ type AttemptView struct {
 }
 
 type Engine struct {
+	scopeRevision uint64
 	store         *state.Store
 	book          *state.Book
 	watcher       Watcher

@@ -115,7 +115,7 @@ func newPostTestServer(t *testing.T, headSHA, state string) *postTestServer {
 				"html_url": "https://example.test/o/r/pull/7",
 				"user":     map[string]any{"login": "alice"},
 				"head":     map[string]any{"sha": headSHA},
-				"base":     map[string]any{"sha": strings.Repeat("c", 40), "ref": "main"},
+				"base":     map[string]any{"repo": map[string]any{"full_name": "o/r"}, "sha": strings.Repeat("c", 40), "ref": "main"},
 			}
 			data, _ := json.Marshal(payload)
 			_, _ = w.Write(data)
@@ -1168,6 +1168,38 @@ type readbackDeadlineContext struct {
 }
 
 func (ctx readbackDeadlineContext) Err() error { return context.Cause(ctx.Context) }
+
+func TestPostOnlyShortensPublicModelAttribution(t *testing.T) {
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name, func(t *testing.T) {
+			d := store.Draft{
+				Owner: "o", Repo: "r", Number: 7, Language: "en",
+				HeadSHA: "6fc2327" + strings.Repeat("a", 33), BaseSHA: strings.Repeat("c", 40),
+				Model: "remote-magpie/group/deepseek-v4.1-flash", Effort: "medium",
+			}
+			db := lf.open(t)
+			if err := db.SaveDraft(&d); err != nil {
+				t.Fatal(err)
+			}
+			ts := newPostTestServer(t, d.HeadSHA, "open")
+			if _, err := Post(t.Context(), postDeps(db, ts), d.ID, nil, confirmYes); err != nil {
+				t.Fatal(err)
+			}
+			var payload struct{ Body string }
+			if err := json.Unmarshal(ts.requestPayload(), &payload); err != nil {
+				t.Fatal(err)
+			}
+			want := "Reviewer: [Margo](https://github.com/klarkxy/margo) (deepseek-v4.1-flash medium) @ `6fc2327`"
+			if !strings.Contains(payload.Body, want) || strings.Contains(payload.Body, "remote-magpie") {
+				t.Fatalf("unexpected public review:\n%s", payload.Body)
+			}
+			saved, err := db.LoadDraft(d.ID)
+			if err != nil || saved.Model != d.Model || saved.Effort != d.Effort {
+				t.Fatalf("stored model = %q, effort = %q, error = %v", saved.Model, saved.Effort, err)
+			}
+		})
+	}
+}
 
 func TestPostZeroFindingsPostsBodyOnlyApprovedReview(t *testing.T) {
 	for _, lf := range ledgerFactories {
