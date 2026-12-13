@@ -62,6 +62,7 @@ func (m *Model) consumeFolderSelection() {
 		if repo != nil && repo.Path == result.previous && repo.EffectiveWatchMode() == store.RepoWatchInclude {
 			repo.Path = result.path
 			delete(m.editingRepoPaths, result.key)
+			delete(m.cfgActiveFields, "repo.path."+result.key)
 			m.stageConfigEdit()
 		}
 	default:
@@ -70,7 +71,9 @@ func (m *Model) consumeFolderSelection() {
 
 func (m *Model) repoPathNotice(c *ui.Context, pal palette, name, path string) {
 	if strings.TrimSpace(path) == "" {
-		ui.Text(c, m.Text("cfgRepoPathNeeded")).FontSize(12).TextColor(pal.Danger)
+		if m.cfgForm.repoNeedsPath(store.RepoConfig{Name: name, WatchMode: store.RepoWatchInclude}) {
+			ui.Text(c, m.Text("cfgRepoPathNeeded")).FontSize(12).TextColor(pal.Danger)
+		}
 		return
 	}
 	// A clone can be renamed. The service exposes no remote-verification API,

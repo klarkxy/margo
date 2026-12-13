@@ -142,8 +142,7 @@ func (m *Model) addRepoDraft() error {
 		f.Repos = append(f.Repos, r)
 		m.stageConfigEdit()
 	}
-	f.NewRepoName = ""
-	f.NewRepoPath = ""
+	f.NewRepoName, f.NewRepoPath, f.NewRepoMode = "", "", 0
 	m.manualRepoOpen = false
 	return nil
 }

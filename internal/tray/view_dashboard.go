@@ -765,9 +765,11 @@ func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
 					}
 				})
 				m.repoPathNotice(c, pal, row.Name, repo.Path)
-			} else if repo != nil && repo.EffectiveWatchMode() == store.RepoWatchInclude && repo.Path != "" {
+			} else if repo != nil && repo.EffectiveWatchMode() == store.RepoWatchInclude {
 				ui.Row(c).FillWidth().Gap(8).Wrap().AlignItems(ui.Center).Children(func() {
-					ui.Text(c, repo.Path).FontSize(12).TextColor(pal.TextMuted)
+					if strings.TrimSpace(repo.Path) != "" {
+						ui.Text(c, repo.Path).FontSize(12).TextColor(pal.TextMuted)
+					}
 					if uiButtonSmall(c, m.Text("cfgRepoPath"), btnSecondary).Clicked() {
 						if m.editingRepoPaths == nil {
 							m.editingRepoPaths = map[string]bool{}

@@ -3,6 +3,8 @@ package tray
 import (
 	"fmt"
 	"net/url"
+	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/egoist/mygo/ui"
@@ -11,12 +13,24 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
+var pickerCommit = regexp.MustCompile(`^[a-fA-F0-9]{3,40}$`)
+
+func pickerIdentity(name string) string {
+	if strings.HasSuffix(strings.ToLower(name), ".git") {
+		name = name[:len(name)-len(".git")]
+	}
+	if name != strings.TrimSpace(name) || !store.ValidRepoName(name) {
+		return ""
+	}
+	return name
+}
+
 // Never fetch a pasted URL. Accept only GitHub repository and pull-request
 // references, then use the service's repository identity rules.
 func pickerRepoName(input string) string {
 	raw := strings.TrimSpace(input)
-	if store.ValidRepoName(raw) {
-		return raw
+	if name := pickerIdentity(raw); name != "" {
+		return name
 	}
 	if strings.HasPrefix(raw, "https://") {
 		u, err := url.Parse(raw)
@@ -24,22 +38,26 @@ func pickerRepoName(input string) string {
 			return ""
 		}
 		path := strings.TrimSuffix(strings.TrimPrefix(u.Path, "/"), "/")
-		if store.ValidRepoName(path) {
-			return path
+		if name := pickerIdentity(path); name != "" {
+			return name
 		}
 		parts := strings.Split(path, "/")
-		if len(parts) < 4 || len(parts) > 5 || parts[2] != "pull" {
+		if len(parts) < 4 || len(parts) > 6 || parts[2] != "pull" {
 			return ""
 		}
 		if len(parts) == 5 && parts[4] != "files" && parts[4] != "commits" && parts[4] != "checks" {
 			return ""
 		}
+		// ParseRef validates the PR number, but ignores arbitrary trailing paths.
+		if len(parts) == 6 && ((parts[4] != "files" && parts[4] != "commits") || !pickerCommit.MatchString(parts[5])) {
+			return ""
+		}
 	}
 	owner, repo, n, err := gh.ParseRef(raw)
-	if err != nil || n <= 0 || !store.ValidRepoName(owner+"/"+repo) {
+	if err != nil || n <= 0 {
 		return ""
 	}
-	return owner + "/" + repo
+	return pickerIdentity(owner + "/" + repo)
 }
 
 func (m *Model) openRepositoryPicker() {
@@ -126,9 +144,9 @@ func (m *Model) repositoryCandidates(c *ui.Context, pal palette, d discoveryRead
 		} else {
 			ui.Text(c, label).FontSize(12).TextColor(pal.TextMuted)
 		}
-		return
-	}
-	if name != "" && inv.State == "complete" {
+		// An exact match may still be a prefix of the intended repository.
+		matches = slices.DeleteFunc(matches, func(r api.WatchRepo) bool { return strings.EqualFold(r.Name, name) })
+	} else if name != "" && inv.State == "complete" {
 		ui.Text(c, m.Text("discovery_not_attempted")).FontSize(12).TextColor(pal.TextMuted)
 	}
 	if len(matches) == 0 {
@@ -209,7 +227,6 @@ func (m *Model) addRepository(c *ui.Context, pal palette) {
 				if err := m.addRepoDraft(); err != nil {
 					_ = m.record(err)
 				} else {
-					f.NewRepoMode = 0
 					m.openRepoList(name)
 				}
 			}
