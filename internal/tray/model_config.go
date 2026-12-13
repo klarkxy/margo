@@ -503,7 +503,10 @@ func (m *Model) configReadySnapshot() bool {
 func (m *Model) configSaveInFlight() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.cfgSaveInFlight > 0
+	// Do not let Apply replace a provider save between the response and
+	// the next UI sync. The key write can finish on either side of that sync.
+	return m.cfgSaveInFlight > 0 || m.providerAddingName != "" ||
+		m.providerAddLastName != "" && m.pendingCfg != nil && (m.pendingCfg.saved || m.pendingCfg.matchesSave)
 }
 
 func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
