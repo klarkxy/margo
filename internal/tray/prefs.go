@@ -8,7 +8,8 @@ import (
 )
 
 type Prefs struct {
-	Theme string `json:"theme"`
+	Theme string        `json:"theme"`
+	Setup SetupProgress `json:"setup,omitzero"`
 }
 
 func (p Prefs) ThemeMode() int {
@@ -108,4 +109,35 @@ func SavePrefs(path string, prefs Prefs) error {
 	}
 	ok = true
 	return nil
+}
+
+// SetupProgress records only local onboarding decisions. It has no authority
+// over model selection, repository scope, credentials or auto-post settings.
+type SetupProgress struct {
+	SkipModel   bool `json:"skip_model,omitempty"`
+	SkipScope   bool `json:"skip_scope,omitempty"`
+	SkipPublish bool `json:"skip_publish,omitempty"`
+	ManualOnly  bool `json:"manual_only,omitempty"`
+	KeepLocal   bool `json:"keep_local,omitempty"`
+	Hidden      bool `json:"hidden,omitempty"`
+}
+
+// BindPrefs installs both UI callbacks over the same loaded preferences.
+// Loading, opening and escaping a guide must not create a preferences file.
+func (m *Model) BindPrefs(prefs Prefs, save func(Prefs) error) {
+	m.SetThemeMode(prefs.ThemeMode())
+	m.setup.progress = prefs.Setup
+	m.OnThemeChange = func(mode int) {
+		prefs.Theme = PrefsForThemeMode(mode).Theme
+		_ = save(prefs)
+	}
+	m.setup.persist = func(progress SetupProgress) error {
+		next := prefs
+		next.Setup = progress
+		if err := save(next); err != nil {
+			return err
+		}
+		prefs = next
+		return nil
+	}
 }

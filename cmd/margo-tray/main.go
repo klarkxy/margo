@@ -307,12 +307,16 @@ func main() {
 		if err != nil {
 			log.Println("tray prefs:", err)
 		}
-		model.SetThemeMode(prefs.ThemeMode())
-		model.OnThemeChange = func(mode int) {
-			if err := trayapp.SavePrefs(prefsPath, trayapp.PrefsForThemeMode(mode)); err != nil {
-				log.Println("save tray prefs:", err)
+		model.BindPrefs(prefs, func(next trayapp.Prefs) error {
+			if err != nil {
+				return err // never replace preferences that could not be read
 			}
-		}
+			saveErr := trayapp.SavePrefs(prefsPath, next)
+			if saveErr != nil {
+				log.Println("save tray prefs:", saveErr)
+			}
+			return saveErr
+		})
 	}
 	model.OpenPath = mygo.Shell.OpenPath
 	pollCtx, stopPoll := context.WithCancel(context.Background())

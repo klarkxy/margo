@@ -206,7 +206,7 @@ func TestSetupChecklistRendersAndNavigates(t *testing.T) {
 		t.Fatal(err)
 	}
 	tester := ui.NewTester(func(c *ui.Context) { m.sidebarInbox(c, nil, nil) }, 420, 520)
-	for _, text := range []string{"初始配置", "连接服务", "配置默认模型", "模型探测通过", "GitHub 账号可用", "至少监控一个仓库", "待确认", "未完成"} {
+	for _, text := range []string{"初始配置", "1  默认模型", "2  审查范围", "3  发布方式", "仅手动", "选择仓库", "保留草稿", "待确认", "未完成"} {
 		if !tester.HasText(text) {
 			t.Fatalf("setup checklist missing %q", text)
 		}
@@ -222,19 +222,26 @@ func TestSetupChecklistRendersAndNavigates(t *testing.T) {
 func TestSetupChecklistPublishAndRepoNavigation(t *testing.T) {
 	for _, tc := range []struct {
 		name string
-		step setupStep
 		want string
 		page int
 		sub  int
 	}{
-		{"publish", setupStep{Key: "setupGitHub", Go: suggestPublish}, "查看账号", PageConfig, ConfigSubPublish},
-		{"repos", setupStep{Key: "setupRepo", Go: suggestRepos}, "去监控设置", PageRepos, ConfigSubModel},
+		{"publish", "账号与发布", PageConfig, ConfigSubPublish},
+		{"repos", "选择仓库", PageRepos, ConfigSubModel},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			m := NewModel(&fakeClient{})
-			tester := ui.NewTester(func(c *ui.Context) { m.setupChecklist(c, []setupStep{tc.step}) }, 420, 180)
+			f := &fakeClient{cfg: store.DefaultConfig(), hasCfg: true}
+			m := NewModel(f)
+			if _, err := m.Refresh(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			tester := ui.NewTester(func(c *ui.Context) { m.sidebarInbox(c, nil, nil) }, 420, 700)
 			if err := tester.Click(tc.want); err != nil {
 				t.Fatalf("click %q: %v", tc.want, err)
+			}
+			assertSetupReadOnly(t, m, f)
+			if tc.page == PageRepos && (!m.manualRepoOpen || len(m.cfgForm.Repos) > 0) {
+				t.Fatal("expected empty repository picker")
 			}
 			if m.ActivePage() != tc.page {
 				t.Fatalf("page=%v, want %v", m.ActivePage(), tc.page)

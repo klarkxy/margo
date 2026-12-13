@@ -3,7 +3,6 @@ package tray
 import (
 	"strings"
 
-	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -15,8 +14,6 @@ type setupStep struct {
 	Pending bool
 	Go      suggestion
 }
-
-func setupDone(step setupStep) bool { return step.Done || step.Pending }
 
 func doctorMatchesModel(result store.DoctorResult, configuredModel string) bool {
 	target := strings.TrimSpace(configuredModel)
@@ -112,55 +109,9 @@ func (m *Model) setupSteps(online bool, cfgSnap api.ConfigSnapshot, status api.S
 	statuses, _ := m.providerStateSnapshot()
 	return []setupStep{
 		{Key: "setupConnect", Done: online, Go: suggestNone},
-		{Key: "setupModel", Done: model != "" && validModelOrPoolSelectionLocal(cfgSnap.Config.Providers, cfgSnap.Config.Pools, statuses, cfgSnap.Config.AllowLocalMagpie, model), Go: suggestModel},
+		{Key: "setupModel", Detail: model, Done: model != "" && validModelOrPoolSelectionLocal(cfgSnap.Config.Providers, cfgSnap.Config.Pools, statuses, cfgSnap.Config.AllowLocalMagpie, model), Go: suggestModel},
 		{Key: "setupDoctor", Done: doctorDone, Pending: doctorPending, Go: suggestModel},
 		{Key: "setupGitHub", Done: githubDone, Pending: githubPending, Go: suggestPublish},
 		repoStep,
 	}
-}
-
-func anySetupStepIncomplete(steps []setupStep) bool {
-	for _, step := range steps {
-		if !setupDone(step) {
-			return true
-		}
-	}
-	return false
-}
-
-func (m *Model) setupChecklist(c *ui.Context, steps []setupStep) {
-	if len(steps) == 0 || !anySetupStepIncomplete(steps) {
-		return
-	}
-	pal := pal(c)
-	ui.Column(c).
-		Key("setup-checklist").
-		FillWidth().
-		Padding(10, 12, 10, 12).
-		Gap(7).
-		Shrink(0).
-		Draw(func(p *ui.Painter, r ui.Rect) {
-			drawPanel(p, r, pal.Surface, pal.Border)
-		}).
-		Children(func() {
-			ui.Text(c, m.Text("setupTitle")).FontSize(12).Bold().TextColor(pal.Text)
-			for _, step := range steps {
-				step := step
-				ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-					stateKey, stateColor := "setupStateNotDone", pal.Danger
-					if step.Done {
-						stateKey, stateColor = "setupStateDone", pal.Success
-					} else if step.Pending {
-						stateKey, stateColor = "setupStatePending", pal.TextDim
-					}
-					ui.Text(c, m.Text(stateKey)).FontSize(12).Bold().TextColor(stateColor).Shrink(0).NoWrap()
-					ui.Text(c, orDefault(step.Detail, m.Text(step.Key))).FontSize(12).TextColor(pal.Text).Grow(1).Shrink(1).MinWidth(0).MaxLines(1).Ellipsis("...")
-					if !step.Done && step.Go != suggestNone {
-						if uiButtonSmall(c, m.suggestionLabel(step.Go), btnSecondary).Clicked() {
-							m.runSuggestion(step.Go, "", 0)
-						}
-					}
-				})
-			}
-		})
 }

@@ -490,6 +490,8 @@ type Model struct {
 	attemptNotificationsReady bool
 	draftNotificationAttempts map[string]engine.AttemptView
 
+	setup firstRunState
+
 	SelectedRepo   string
 	SelectedNumber int
 	notification   *notificationDetail
