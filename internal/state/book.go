@@ -276,21 +276,6 @@ func (b *Book) LatestPostedDraft(owner, repo string, number int) (store.Draft, b
 	return cloneDraft(best), true, nil
 }
 
-func (b *Book) HasDraftForHead(owner, repo string, number int, head string) bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	doc, ok := b.docs[NewPRKey(owner, repo, number)]
-	if !ok {
-		return false
-	}
-	for _, d := range doc.Drafts {
-		if strings.EqualFold(d.HeadSHA, head) && (d.Status == store.DraftOpen || d.Status == store.DraftPosted) {
-			return true
-		}
-	}
-	return false
-}
-
 func (b *Book) SaveDraft(d *store.Draft) error {
 	return b.saveDraftWithFinish(d, nil)
 }

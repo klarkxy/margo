@@ -174,15 +174,6 @@ func validatePRModel(cfg store.Config, model string) error {
 
 var executeReview = ExecuteReview
 
-func ReviewPR(ctx context.Context, d Deps, req PRRequest) (PRResult, error) {
-	out, err := PreparePRReview(ctx, d, req)
-	if err != nil {
-		return out, err
-	}
-	err = d.Ledger.SaveDraft(&out.Draft)
-	return out, err
-}
-
 func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, error) {
 	out := PRResult{}
 	if err := ValidatePRRequest(d.Config, req); err != nil {

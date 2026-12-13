@@ -783,18 +783,6 @@ func TestBookDraftsVersionReflectsLeaseExpiry(t *testing.T) {
 	}
 }
 
-func TestBookHasDraftForHeadCaseInsensitive(t *testing.T) {
-	book := openTestBook(t)
-	d := bookTestDraft()
-	d.HeadSHA = "abcdef0123456789abcdef0123456789abcdef01"
-	if err := book.SaveDraft(&d); err != nil {
-		t.Fatal(err)
-	}
-	if !book.HasDraftForHead("O", "R", 7, strings.ToUpper(d.HeadSHA)) {
-		t.Fatal("HasDraftForHead did not match uppercase SHA")
-	}
-}
-
 func TestBookOpenBookNormalizesEmptyDraftStatus(t *testing.T) {
 	st := openTestStore(t)
 	key := NewPRKey("o", "r", 1)

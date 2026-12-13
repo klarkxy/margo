@@ -36,7 +36,6 @@ const (
 
 	jobPublishNone   = "none"
 	jobPublishPosted = "posted"
-	jobPublishFailed = "failed"
 )
 
 type Report struct {

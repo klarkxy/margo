@@ -407,7 +407,7 @@ func TestDirectionReviewersRespectWorkerPool(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		_, failures, _, err := runDirectionReviewers(ctx, Options{Client: streamer, Model: "fake", Pool: pool}, CommonPrompts{}, directions, agent.Result{}, nil, artifacts, func(string, llm.Usage) {}, func(string) {})
+		_, failures, _, err := runDirectionReviewersWithCheckpoint(ctx, Options{Client: streamer, Model: "fake", Pool: pool}, CommonPrompts{}, directions, agent.Result{}, nil, artifacts, nil, false, func(string, llm.Usage) {}, func(string) {})
 		if err != nil {
 			done <- err
 			return
@@ -467,11 +467,11 @@ func TestSharedWorkerPoolMultiJobDirectionsA2B3Cap5(t *testing.T) {
 	defer cancel()
 	errCh := make(chan error, 2)
 	go func() {
-		_, _, _, err := runDirectionReviewers(ctx, Options{Client: streamer, Model: "fake", Pool: pool}, CommonPrompts{}, dirsA, agent.Result{}, nil, artA, func(string, llm.Usage) {}, func(string) {})
+		_, _, _, err := runDirectionReviewersWithCheckpoint(ctx, Options{Client: streamer, Model: "fake", Pool: pool}, CommonPrompts{}, dirsA, agent.Result{}, nil, artA, nil, false, func(string, llm.Usage) {}, func(string) {})
 		errCh <- err
 	}()
 	go func() {
-		_, _, _, err := runDirectionReviewers(ctx, Options{Client: streamer, Model: "fake", Pool: pool}, CommonPrompts{}, dirsB, agent.Result{}, nil, artB, func(string, llm.Usage) {}, func(string) {})
+		_, _, _, err := runDirectionReviewersWithCheckpoint(ctx, Options{Client: streamer, Model: "fake", Pool: pool}, CommonPrompts{}, dirsB, agent.Result{}, nil, artB, nil, false, func(string, llm.Usage) {}, func(string) {})
 		errCh <- err
 	}()
 	select {
@@ -1049,7 +1049,7 @@ func TestRecheckPreservesValidItemsAfterRebuttalRetries(t *testing.T) {
 		{Finding: findingForTest("fixed")},
 	}}
 	client := &sequenceStreamer{responses: [][]llm.Event{final, final, final}}
-	result := runRecheck(context.Background(), Options{Input: input, Client: client, Model: "fake"}, CommonPrompts{}, nil, &Artifacts{}, func(string, llm.Usage) {}, nil)
+	result := runRecheckWithCheckpoint(context.Background(), Options{Input: input, Client: client, Model: "fake"}, CommonPrompts{}, nil, &Artifacts{}, nil, func(string, llm.Usage) {}, nil)
 	if result.failure != nil || result.report.Stats.FormatRetries != 2 || len(result.rechecks) != 2 {
 		t.Fatalf("expected a successful batch after two retries: %#v", result)
 	}
@@ -1126,7 +1126,7 @@ func TestRecheckAcceptsReadDeduplicatedAgainstSurvey(t *testing.T) {
 	input := &source.ReviewInput{Prior: []source.PriorFinding{{
 		Finding: findingForTest("f1"), Replies: []source.ThreadReply{{Body: "The caller already checks ok."}},
 	}}}
-	result := runRecheck(ctx, Options{Input: input, Client: client, Model: "fake"}, CommonPrompts{}, toolset, &Artifacts{}, func(string, llm.Usage) {}, history)
+	result := runRecheckWithCheckpoint(ctx, Options{Input: input, Client: client, Model: "fake"}, CommonPrompts{}, toolset, &Artifacts{}, nil, func(string, llm.Usage) {}, func(Endpoint) []llm.Message { return history })
 	if len(result.rechecks) != 1 || result.rechecks[0].Status != finding.RecheckRebutted {
 		t.Fatalf("deduplicated read rejected: %#v; failure: %#v", result.rechecks, result.failure)
 	}
@@ -1461,7 +1461,7 @@ func TestPlannerRetriesFormatBeforeFallback(t *testing.T) {
 	if len(streamer.requests) != 4 {
 		t.Fatalf("expected 4 requests (survey + 2 planner turns + 1 reviewer), got %d", len(streamer.requests))
 	}
-	if streamer.requests[1].ToolChoice != llm.ToolChoiceAuto || streamer.requests[2].ToolChoice != llm.ToolChoiceNone {
+	if streamer.requests[1].ToolChoice != "" || streamer.requests[2].ToolChoice != llm.ToolChoiceNone {
 		t.Fatalf("planner ToolChoice = %q, retry = %q; want auto then none", streamer.requests[1].ToolChoice, streamer.requests[2].ToolChoice)
 	}
 }
