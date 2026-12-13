@@ -453,6 +453,9 @@ func (m *Model) reposPage(c *ui.Context) {
 	pal := pal(c)
 	status, _, pulls, _, _, _ := m.Snapshot()
 	ready, savedKey := m.syncConfigFormUI()
+	if ready {
+		m.consumeFolderSelection()
+	}
 	freshness, path := m.configLoadState()
 	canSave := ready && (freshness.err == nil || m.canRepairConfigForm())
 	savedMsg := ""
@@ -520,62 +523,6 @@ func (m *Model) reposPage(c *ui.Context) {
 	})
 }
 
-func (m *Model) addRepository(c *ui.Context, pal palette) {
-	if !m.manualRepoOpen {
-		return
-	}
-	ui.Column(c).
-		FillWidth().
-		Padding(12, 14, 12, 14).
-		Gap(8).
-		Draw(func(p *ui.Painter, r ui.Rect) {
-			drawPanel(p, r, pal.SurfaceMuted, pal.Border)
-		}).
-		Children(func() {
-			ui.Row(c).FillWidth().Gap(8).Wrap().Children(func() {
-				ui.Column(c).Grow(1).MinWidth(180).Children(func() {
-					if uiField(c, m.Text("cfgReposSec"), &m.cfgForm.NewRepoName, "owner/repo").Changed() {
-						m.cfgEditRev++
-					}
-				})
-				ui.Column(c).Grow(1).MinWidth(180).Children(func() {
-					if uiField(c, m.Text("cfgRepoPath"), &m.cfgForm.NewRepoPath, m.Text("cfgRepoPath")).Changed() {
-						m.cfgEditRev++
-					}
-				})
-			})
-			if name := strings.TrimSpace(m.cfgForm.NewRepoName); store.ValidRepoName(name) {
-				ui.Text(c, m.Text("discoveryAfter")+": "+m.newRepoEffect(name)).FontSize(12).TextColor(pal.Accent)
-			}
-			ui.Text(c, m.Text("cfgRepoPathHint")).FontSize(12).TextColor(pal.TextMuted).MaxLines(3)
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(8).Children(func() {
-				before := m.cfgForm.NewRepoMode
-				uiSegmented(c, &m.cfgForm.NewRepoMode, []string{m.Text("repoWatchInherit"), m.Text("repoWatchInclude"), m.Text("repoWatchExclude")}, "repo-add-mode")
-				if before != m.cfgForm.NewRepoMode {
-					m.cfgEditRev++
-				}
-				ui.Spacer(c)
-				if uiButtonSmall(c, m.Text("cancel"), btnSecondary).Clicked() {
-					m.manualRepoOpen = false
-					m.cfgForm.NewRepoName = ""
-					m.cfgForm.NewRepoPath = ""
-					m.cfgForm.NewRepoMode = 0
-				}
-				if uiButtonSmall(c, m.Text("cfgAddRepo"), btnPrimary).Clicked() {
-					name := strings.TrimSpace(m.cfgForm.NewRepoName)
-					if err := m.addRepoDraft(); err != nil {
-						_ = m.record(err)
-					} else {
-						m.cfgForm.NewRepoMode = 0
-						m.inventoryFilter = inventoryAll
-						m.repoQuery = name
-						m.SetExpanded("inventory:"+store.RepoKey(name), true)
-					}
-				}
-			})
-		})
-}
-
 func (m *Model) repoWatchScope(c *ui.Context, pal palette, roleLabelMap map[string]string) {
 	ui.Column(c).
 		FillWidth().
@@ -598,6 +545,7 @@ func (m *Model) repoWatchScope(c *ui.Context, pal palette, roleLabelMap map[stri
 				}
 			})
 
+			ui.Text(c, m.repoScopeSummary()).FontSize(12).TextColor(pal.TextMuted)
 			ui.Box(c).FillWidth().Height(1).Background(pal.Border)
 
 			ui.Column(c).FillWidth().Gap(5).Children(func() {
@@ -802,12 +750,13 @@ func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
 				}
 				ui.Text(c, m.Text(key)).FontSize(12).TextColor(pal.TextMuted)
 			}
-			if repo != nil && repo.EffectiveWatchMode() == store.RepoWatchInclude && (strings.TrimSpace(repo.Path) == "" || m.editingRepoPaths[repoKey]) {
+			if repo != nil && repo.EffectiveWatchMode() == store.RepoWatchInclude && (m.cfgForm.repoNeedsPath(*repo) || m.editingRepoPaths[repoKey]) {
 				repoName := row.Name
-				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.End).Children(func() {
+				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.End).Wrap().Children(func() {
 					pathField := m.cfgField(c, "repo.path."+repoKey, "", &repo.Path, m.Text("cfgRepoPath"), func() {
 						m.finishRepoPathEditByName(repoName)
 					})
+					m.browseRepository(c, repoName, repo.Path, false)
 					if pathField.Changed() {
 						if m.editingRepoPaths == nil {
 							m.editingRepoPaths = map[string]bool{}
@@ -815,12 +764,19 @@ func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
 						m.editingRepoPaths[repoKey] = true
 					}
 				})
-				ui.Text(c, m.Text("cfgRepoPathHint")).FontSize(12).TextColor(pal.TextMuted).MaxLines(3)
-				if m.cfgForm.repoNeedsPath(*repo) {
-					ui.Text(c, m.Text("cfgRepoPathNeeded")).FontSize(12).TextColor(pal.Danger).MaxLines(2)
-				}
+				m.repoPathNotice(c, pal, row.Name, repo.Path)
+			} else if repo != nil && repo.EffectiveWatchMode() == store.RepoWatchInclude && repo.Path != "" {
+				ui.Row(c).FillWidth().Gap(8).Wrap().AlignItems(ui.Center).Children(func() {
+					ui.Text(c, repo.Path).FontSize(12).TextColor(pal.TextMuted)
+					if uiButtonSmall(c, m.Text("cfgRepoPath"), btnSecondary).Clicked() {
+						if m.editingRepoPaths == nil {
+							m.editingRepoPaths = map[string]bool{}
+						}
+						m.editingRepoPaths[repoKey] = true
+					}
+				})
+				m.repoPathNotice(c, pal, row.Name, repo.Path)
 			}
-
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(6).Children(func() {
 				ui.Text(c, m.Text("repoModelLabel")).FontSize(12).Bold().TextColor(pal.TextMuted)
 				currentModel := ""

@@ -537,6 +537,11 @@ type Model struct {
 	repoChoices            map[string]*repoChoices
 	customProvOpen         bool
 	providerAddAdvanced    bool
+	providerAddTemplate    string
+	providerAddBusy        bool // guarded by mu
+	providerDetailAdvanced bool
+	providerDetailTarget   store.ProviderConfig
+	providerKeyGeneration  uint64
 	customLabelOpen        bool
 	advRepoRulesOpen       bool
 	poolAddOpen            bool
@@ -553,7 +558,6 @@ type Model struct {
 	cfgSavedKey       string
 	cfgApplyErr       error  // guarded by mu
 	cfgApplyErrRev    uint64 // guarded by mu
-	providerAddDone   bool
 	cfgBase           store.Config
 	cfgRevision       string
 	cfgRecovery       bool
@@ -576,10 +580,12 @@ type Model struct {
 	postFeedbackRepo   string
 	postFeedbackNumber int
 
-	OnEvents      func([]Event)
-	OnThemeChange func(int)
-	OpenPath      func(string) error
-	pendingEvents []Event
+	OnEvents          func([]Event)
+	OnThemeChange     func(int)
+	OpenPath          func(string) error
+	PickRepoDirectory func(string) (string, error)
+	folderResult      <-chan folderSelection
+	pendingEvents     []Event
 
 	providerStatuses       []api.ProviderStatus
 	providerStatusesErr    error
@@ -607,7 +613,7 @@ type Model struct {
 	modelProbeRunning      map[string]bool
 	selectedProvider       string
 	providerPaneExpanded   bool
-	providerAddLastName    string
+	providerAddLastName    string // guarded by mu
 	probeDetailsOpen       map[string]bool
 }
 
@@ -1452,6 +1458,9 @@ func (m *Model) IsExpanded(id string) bool {
 func (m *Model) SetExpanded(id string, open bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.expanded == nil {
+		m.expanded = make(map[string]bool)
+	}
 	m.expanded[id] = open
 }
 
