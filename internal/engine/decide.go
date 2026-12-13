@@ -285,13 +285,7 @@ func (e *Engine) targetSelectionForPR(pr *prState) string {
 		return strings.TrimSpace(req.Params.Model)
 	}
 	repoFullName := pr.key.FullName()
-	var repoEntry *store.RepoConfig
-	for i := range e.cfg.Repos {
-		if strings.EqualFold(e.cfg.Repos[i].Name, repoFullName) {
-			repoEntry = &e.cfg.Repos[i]
-			break
-		}
-	}
+	repoEntry := store.FindRepo(e.cfg, repoFullName)
 	author, assoc := "", ""
 	if pr.obs != nil {
 		author = pr.obs.Author

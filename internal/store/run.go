@@ -297,6 +297,8 @@ type WatchSettings struct {
 	Logs          LogSettings
 }
 
+func DefaultWatchAuthors() []string { return []string{"OWNER", "MEMBER", "COLLABORATOR"} }
+
 func ResolveWatch(cfg Config) (WatchSettings, error) {
 	defaultMaxJobs := cfg.Concurrency
 	if defaultMaxJobs <= 0 {
@@ -305,7 +307,7 @@ func ResolveWatch(cfg Config) (WatchSettings, error) {
 	settings := WatchSettings{
 		Interval:      2 * time.Minute,
 		Who:           "mine",
-		Authors:       []string{"OWNER", "MEMBER", "COLLABORATOR"},
+		Authors:       DefaultWatchAuthors(),
 		Debounce:      5 * time.Minute,
 		MaxJobs:       defaultMaxJobs,
 		JobTimeout:    45 * time.Minute,
@@ -327,7 +329,15 @@ func ResolveWatch(cfg Config) (WatchSettings, error) {
 		return settings, fmt.Errorf("invalid watch.who %q", settings.Who)
 	}
 	if cfg.Watch.Authors != nil {
-		settings.Authors = append([]string(nil), cfg.Watch.Authors...)
+		settings.Authors = make([]string, 0, len(cfg.Watch.Authors))
+		for _, a := range cfg.Watch.Authors {
+			if a != strings.TrimSpace(a) || !IsGitHubAuthorRole(a) {
+				// Treat a malformed list as deny-all, not the default allow list.
+				settings.Authors = settings.Authors[:0]
+				break
+			}
+			settings.Authors = append(settings.Authors, strings.ToUpper(a))
+		}
 	}
 	if cfg.Watch.Debounce != "" {
 		if settings.Debounce, err = parseRunDuration(cfg.Watch.Debounce, "watch.debounce"); err != nil {

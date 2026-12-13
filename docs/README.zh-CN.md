@@ -131,6 +131,8 @@ margo config explain --repo my-org/service --author guest-dev --role CONTRIBUTOR
 
 只有 `margo pr`、`margo post`、`margo serve` 与 `margo-tray` 需要 GitHub 凭据。未设置 `github.user` 时按 `GH_TOKEN`、`GITHUB_TOKEN`、`gh auth token` 顺序读取；设置 `github.user` 后仅使用 `gh auth token --hostname github.com --user <user>`，修改后需重启服务生效。
 
+自动初筛中，省略 `watch.authors` 或设为 `null` 时，默认允许 `OWNER`、`MEMBER` 和 `COLLABORATOR`。`CONTRIBUTOR` 是合法角色，但并非默认值。显式空列表不匹配任何人。角色未知或首尾带空白时，自动初筛暂停，直至修正并确认；托盘不会静默丢弃角色。
+
 ## 使用
 
 ```sh

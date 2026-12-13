@@ -134,16 +134,8 @@ func (w *Watcher) CurrentUser(ctx context.Context) (string, error) {
 }
 
 func RepoExcluded(cfg store.Config, name string) bool {
-	name = strings.TrimSpace(name)
-	if name == "" {
-		return false
-	}
-	for _, repo := range cfg.Repos {
-		if strings.EqualFold(strings.TrimSpace(repo.Name), name) && repo.EffectiveWatchMode() == store.RepoWatchExclude {
-			return true
-		}
-	}
-	return false
+	repo := store.FindRepo(cfg, name)
+	return repo != nil && repo.EffectiveWatchMode() == store.RepoWatchExclude
 }
 
 func WatchedOwners(cfg store.Config) []string {
@@ -152,7 +144,7 @@ func WatchedOwners(cfg store.Config) []string {
 	for _, raw := range cfg.Watch.Owners {
 		owner := strings.TrimSpace(raw)
 		key := strings.ToLower(owner)
-		if owner == "" || seen[key] {
+		if !store.ValidOwner(owner) || seen[key] {
 			continue
 		}
 		seen[key] = true
