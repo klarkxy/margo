@@ -138,6 +138,29 @@ func hasCSVRole(raw, role string) bool {
 	return false
 }
 
+// Add-item editors are not part of Apply until the user stages an item.
+func (f *configForm) keepPendingAdditions(prev configForm) {
+	f.NewRepoName = prev.NewRepoName
+	f.NewRepoPath = prev.NewRepoPath
+	f.NewRepoWatch = prev.NewRepoWatch
+	f.NewProvName = prev.NewProvName
+	f.NewProvProto = prev.NewProvProto
+	f.NewProvURL = prev.NewProvURL
+	f.NewProvKeyEnv = prev.NewProvKeyEnv
+	f.NewPersonLogin = prev.NewPersonLogin
+	f.NewPersonModel = prev.NewPersonModel
+	f.NewPoolName = prev.NewPoolName
+	f.NewPoolStrategy = prev.NewPoolStrategy
+	f.NewPoolMember = prev.NewPoolMember
+	f.NewPoolMembers = append([]string(nil), prev.NewPoolMembers...)
+	f.NewRouteName = prev.NewRouteName
+	f.NewRouteRepos = prev.NewRouteRepos
+	f.NewRouteAuthors = prev.NewRouteAuthors
+	f.NewRouteModel = prev.NewRouteModel
+	f.NewRouteIntensity = prev.NewRouteIntensity
+	f.NewRouteEffort = prev.NewRouteEffort
+}
+
 func newConfigForm(cfg store.Config) configForm {
 	authors := cfg.Watch.Authors
 	if authors == nil {
@@ -508,25 +531,7 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 		m.cfgForm = newConfigForm(pending.Config)
 		m.repoChoices = nil
 		if hadInit && (!pending.explicit || pending.saved) {
-			m.cfgForm.NewRepoName = prev.NewRepoName
-			m.cfgForm.NewRepoPath = prev.NewRepoPath
-			m.cfgForm.NewRepoWatch = prev.NewRepoWatch
-			m.cfgForm.NewProvName = prev.NewProvName
-			m.cfgForm.NewProvProto = prev.NewProvProto
-			m.cfgForm.NewProvURL = prev.NewProvURL
-			m.cfgForm.NewProvKeyEnv = prev.NewProvKeyEnv
-			m.cfgForm.NewPersonLogin = prev.NewPersonLogin
-			m.cfgForm.NewPersonModel = prev.NewPersonModel
-			m.cfgForm.NewPoolName = prev.NewPoolName
-			m.cfgForm.NewPoolStrategy = prev.NewPoolStrategy
-			m.cfgForm.NewPoolMember = prev.NewPoolMember
-			m.cfgForm.NewPoolMembers = append([]string(nil), prev.NewPoolMembers...)
-			m.cfgForm.NewRouteName = prev.NewRouteName
-			m.cfgForm.NewRouteRepos = prev.NewRouteRepos
-			m.cfgForm.NewRouteAuthors = prev.NewRouteAuthors
-			m.cfgForm.NewRouteModel = prev.NewRouteModel
-			m.cfgForm.NewRouteIntensity = prev.NewRouteIntensity
-			m.cfgForm.NewRouteEffort = prev.NewRouteEffort
+			m.cfgForm.keepPendingAdditions(prev)
 		}
 		m.cfgFormInit = true
 		clear(m.cfgActiveFields)
@@ -901,9 +906,20 @@ func (m *Model) markConfigEdited() {
 // Stage edits without writing configuration, including on Enter, blur, and navigation.
 func (m *Model) stageConfigEdit() {
 	m.markConfigEdited()
-	if m.cfgFormInit && !m.cfgRecovery && !m.hasIncompleteWatchedRepo() && !m.configSaveInFlight() {
+	if m.cfgFormInit && !m.cfgRecovery && !m.configSaveInFlight() {
+		original := newConfigForm(m.cfgBase)
+		original.keepPendingAdditions(m.cfgForm)
+		// A legacy baseline can fail strict validation even when untouched.
+		// Compare inputs before serialization, never relax the write gate.
+		if reflect.DeepEqual(m.cfgForm, original) {
+			m.cfgDirty = false
+			return
+		}
+		if m.hasIncompleteWatchedRepo() {
+			return
+		}
 		draft, draftErr := m.cfgForm.toConfig(m.cfgBase)
-		baseline, baselineErr := newConfigForm(m.cfgBase).toConfig(m.cfgBase)
+		baseline, baselineErr := original.toConfig(m.cfgBase)
 		if draftErr == nil && baselineErr == nil && reflect.DeepEqual(draft, baseline) {
 			m.cfgDirty = false
 		}

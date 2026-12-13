@@ -609,6 +609,7 @@ func (m *Model) repoWatchScope(c *ui.Context, pal palette, roleLabelMap map[stri
 							}
 							active := hasCSVRole(m.cfgForm.WatchAuthors, role)
 							if uiButtonChoice(c, lbl, active).Clicked() {
+								m.cfgForm.ConfirmRoleRepair = false
 								m.cfgForm.UseDefaultAuthors = false
 								m.cfgForm.WatchAuthors = toggleCSVRole(m.cfgForm.WatchAuthors, role)
 								m.stageConfigEdit()
@@ -695,6 +696,12 @@ func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
 	if len(ids) > 1 {
 		return m.conflictEditor(c, pal, row.Name, ids)
 	}
+	invalidName := !store.ValidRepoName(row.Name)
+	if invalidName && len(ids) == 0 {
+		// Do not resurrect a saved invalid row after its draft was renamed.
+		return nil
+	}
+	var rename func()
 	row.Index = -1
 	row.Mode = store.RepoWatchInherit
 	if len(ids) == 1 {
@@ -776,6 +783,9 @@ func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
 				}
 			})
 
+			if invalidName {
+				rename = m.repoNameRepair(c, pal, row.Index)
+			}
 			if repo != nil && repo.EffectiveWatchMode() == store.RepoWatchExclude {
 				key := "repoRemovalOutside"
 				if m.cfgForm.repoWatchConfig().HasOwner(row.Owner) {
@@ -832,6 +842,9 @@ func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
 				}
 			})
 		})
+	if rename != nil {
+		return rename
+	}
 	if removeIdx >= 0 {
 		return func() {
 			m.cfgForm.Repos = append(m.cfgForm.Repos[:removeIdx], m.cfgForm.Repos[removeIdx+1:]...)
