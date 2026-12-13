@@ -470,6 +470,8 @@ var stringsJA = map[string]string{
 	"cfgStopAutoPost":          "自動投稿を今すぐ停止",
 	"cfgStopAutoPostHint":      "停止のみを保存し、他の編集は保持します。送信済みの投稿リクエストは取り消せません。",
 	"cfgStopAutoPostFailed":    "停止を確認できませんでした：%s。再試行するか設定を再読み込みしてください。",
+	"cfgStopAutoPostRepair":    "設定の修復が必要です。ここでオフにして、修復と一緒にすべての変更を保存してください。",
+	"cfgStopAutoPostUnknown":   "不明な設定 %s があるため保存できません。ファイルを修正するかサービスを更新し、再読み込みしてください。",
 	"cfgStopAutoPostLegacy":    "このサービスでは単独で停止できません。オフにして全変更を適用するか、先にサービスを更新してください。",
 	"cfgAutoPostPendingOff":    "変更を適用するまで、自動投稿は続きます。",
 	"cfgKeySaveFailed":         "OS のキーチェーンにキーを保存できませんでした。",

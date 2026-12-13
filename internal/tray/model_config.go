@@ -7,7 +7,6 @@ import (
 	"io"
 	"maps"
 	"net"
-	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -643,9 +642,15 @@ func (m *Model) saveConfig(ctx context.Context, cfg store.Config, revision strin
 	m.cfgOpMu.Lock()
 	defer m.cfgOpMu.Unlock()
 	m.mu.Lock()
-	if write.stopAutoPost && (seq != m.cfgSaveSeq || formGen != m.cfgFormGen || !m.canStopAutoPostLocked(revision)) {
-		m.mu.Unlock()
-		return store.ErrConfigConflict
+	if write.stopAutoPost {
+		if err := m.stopAutoPostBlockerLocked(revision); err != nil {
+			m.mu.Unlock()
+			return err
+		}
+		if seq != m.cfgSaveSeq || formGen != m.cfgFormGen {
+			m.mu.Unlock()
+			return store.ErrConfigConflict
+		}
 	}
 	if seq != m.cfgSaveSeq {
 		m.mu.Unlock()
@@ -671,7 +676,7 @@ func (m *Model) saveConfig(ctx context.Context, cfg store.Config, revision strin
 	if err != nil {
 		return err
 	}
-	if write.stopAutoPost && (snap.Revision == "" || !reflect.DeepEqual(snap.Config, cfg)) {
+	if write.stopAutoPost && !confirmsAutoPostStop(snap, cfg) {
 		return store.ErrConfigConflict
 	}
 	m.mu.Lock()
@@ -702,7 +707,19 @@ func (m *Model) saveConfig(ctx context.Context, cfg store.Config, revision strin
 
 func (m *Model) prepareConfigReload() func(context.Context) error {
 	editRev := m.cfgEditRev
-	return func(ctx context.Context) error { return m.reloadConfig(ctx, editRev) }
+	// Reserve the reload before dispatch: a stop queued behind it would
+	// otherwise see its own save sequence invalidated by this reload.
+	m.mu.Lock()
+	m.cfgReloads++
+	m.mu.Unlock()
+	return func(ctx context.Context) error {
+		defer func() {
+			m.mu.Lock()
+			m.cfgReloads--
+			m.mu.Unlock()
+		}()
+		return m.reloadConfig(ctx, editRev)
+	}
 }
 
 func (m *Model) requestConfigReload() func(context.Context) error {

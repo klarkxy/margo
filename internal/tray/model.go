@@ -467,6 +467,7 @@ type Model struct {
 	cfgFailDraftRev  uint64 // draft generation when configuration reads first failed
 	cfgSaveSeq       uint64
 	cfgSaveInFlight  int
+	cfgReloads       int
 	stopAutoPostBusy bool
 	stopAutoPostErr  error
 	cfgFormGen       uint64

@@ -476,6 +476,8 @@ var stringTable = map[string]map[string]string{
 		"cfgStopAutoPost":          "立即停用自动发布",
 		"cfgStopAutoPostHint":      "仅保存停用操作，其他编辑保留。已发出的发布请求无法撤回。",
 		"cfgStopAutoPostFailed":    "未能确认停用：%s。请重试或重新加载配置。",
+		"cfgStopAutoPostRepair":    "配置需要修复。可先关闭开关，再随修复一起保存全部更改。",
+		"cfgStopAutoPostUnknown":   "未知配置键 %s 阻止保存。请先在配置文件中修正它，或更新服务后重新加载。",
 		"cfgStopAutoPostLegacy":    "当前服务不支持单独停用。请关闭开关并应用全部更改，或先更新服务。",
 		"cfgAutoPostPendingOff":    "应用更改前，自动发布仍会继续。",
 		"cfgKeySaveFailed":         "无法将密钥保存到系统钥匙串。",

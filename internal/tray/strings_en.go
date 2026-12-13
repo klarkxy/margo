@@ -470,6 +470,8 @@ var stringsEN = map[string]string{
 	"cfgStopAutoPost":          "Disable auto-post now",
 	"cfgStopAutoPostHint":      "Only this change is saved. Other edits stay pending. Requests already sent cannot be recalled.",
 	"cfgStopAutoPostFailed":    "Could not confirm deactivation: %s. Retry or reload your settings.",
+	"cfgStopAutoPostRepair":    "This configuration needs repair. Switch off here, then apply all changes with the repair.",
+	"cfgStopAutoPostUnknown":   "Unknown setting %s prevents saving. Correct the file or update the service, then reload.",
 	"cfgStopAutoPostLegacy":    "This service does not support disabling separately. Switch off and apply all changes, or update the service first.",
 	"cfgAutoPostPendingOff":    "Auto-post stays on until you apply this change.",
 	"cfgKeySaveFailed":         "Could not save the key to the OS keyring.",
