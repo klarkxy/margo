@@ -360,7 +360,7 @@ func (e *Engine) handlePollResult(ctx context.Context, result watch.Result, prob
 }
 
 func (e *Engine) hasOpenWork(key state.PRKey) bool {
-	return e.book.HasOpenDraft(key) || e.book.Request(key) != nil
+	return e.book.HasPendingDraft(key) || e.book.Request(key) != nil
 }
 
 func (e *Engine) observeOpenPull(key state.PRKey, pull gh.Pull, now time.Time) {
