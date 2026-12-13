@@ -112,8 +112,8 @@ func TestManualEnqueueFormShowsFailureAndRetainsDraftUntilSuccess(t *testing.T) 
 		view.Frame()
 		return m.enqueuePR == ""
 	})
-	if m.enqueuePR != "" || m.enqueueFormError != nil || m.enqueueEffortIdx != 1 || m.selectedEnqRepo != "o/r" {
-		t.Fatalf("successful enqueue did not clear only input/error: %+v, err %v", m.manualEnqueueForm(), m.enqueueFormError)
+	if m.enqueuePR != "" || m.enqueueFormError != nil || m.manualInput != (manualInput{}) {
+		t.Fatalf("successful enqueue did not consume its one-off options: %+v, err %v", m.manualEnqueueForm(), m.enqueueFormError)
 	}
 }
 

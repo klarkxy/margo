@@ -30,6 +30,8 @@ type explanation struct {
 }
 
 var reasonExplanations = map[policy.Reason]explanation{
+	policy.ReasonVerificationPending: {key: "reason_verification_pending", primary: suggestNone},
+
 	policy.ReasonClosed:            {key: "reason_closed", primary: suggestNone},
 	policy.ReasonAccessBlocked:     {key: "reason_access_blocked", primary: suggestRepos},
 	policy.ReasonHeld:              {key: "reason_held", primary: suggestReviewNow},
@@ -68,12 +70,11 @@ var errorExplanations = map[policy.ErrorClass]explanation{
 }
 
 func explainPR(view engine.PRView) (explanation, bool) {
-	if verifyingPR(view) {
-		return explanation{key: "discoveryVerify"}, true
-	}
-
 	if view.Running != nil {
 		return explanation{}, false
+	}
+	if verifyingPR(view) && view.Reason != policy.ReasonAccessBlocked {
+		return reasonExplanations[policy.ReasonVerificationPending], true
 	}
 	switch view.Reason {
 	case "", policy.ReasonReady, policy.ReasonManualRequest:
@@ -166,8 +167,7 @@ func (m *Model) runSuggestion(s suggestion, repo string, number int) {
 	case suggestRetry:
 		m.runRetry(repo, number, "")
 	case suggestReviewNow:
-		intensity := intensityChoice(m.rerunIntensityIdx)
-		m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, repo, number, intensity) })
+		m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, repo, number, "") })
 	case suggestRepos:
 		m.openRepoList("")
 		if m.Redraw != nil {

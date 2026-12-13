@@ -13,6 +13,7 @@ import (
 	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -51,6 +52,18 @@ func TestWorkbenchShots(t *testing.T) {
 		}
 	}
 	shot("start", 1180, 760)
+
+	receipt := draft("unconfirmed-review")
+	receipt.PublishIntent = &store.PublishIntent{ID: "verify-only"}
+	closed := testPRView("o/r", receipt.Number)
+	closed.State, closed.Reason, closed.Eligible = "closed", policy.ReasonClosed, false
+	closed.Title = "fix: handle partial responses"
+	f.prs, f.drafts = []engine.PRView{closed}, []store.Draft{receipt}
+	shot("closed-inbox", 1180, 760)
+	m.SetWBMode(wbModePRs)
+	shot("closed-reconcile", 1180, 760)
+	f.prs, f.drafts = nil, nil
+
 	const repo = "klarkxy/margo"
 	cfg.Model = "magpie/klarkxy/deepseek-v4.1-flash"
 	cfg.Providers = []store.ProviderConfig{{Name: "magpie", Protocol: llm.ProtocolOpenAIResponses, BaseURL: "http://127.0.0.1:3425/v1"}}

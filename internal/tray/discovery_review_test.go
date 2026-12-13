@@ -93,6 +93,44 @@ func TestDiscoveryManualDraftAcrossRefresh(t *testing.T) {
 	}
 }
 
+func TestDiscoveryManualRowCannotRetargetSuspendedDraft(t *testing.T) {
+	m, f := manualTestModel(t)
+	inv := &api.WatchInventory{Login: "first", State: "complete", Repos: []api.WatchRepo{{Name: "old/private", InScope: true}}}
+	f.inventory = inv
+	m.setManualReviewOpen(true)
+	m.enqueuePR, m.enqueueFull = "#17", true
+	refresh := func() {
+		t.Helper()
+		if _, err := m.Refresh(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	refresh()
+	page := ui.NewTester(m.manualReview, 880, 700)
+	if !page.HasText("old/private#17") {
+		t.Fatal(page.Texts())
+	}
+	m.manualRepoQuery = "old/private"
+	m.setManualReviewOpen(false)
+	m.openManualOverrides(PRItem{Repo: "other/row", Number: 7})
+	inv.Login, inv.Repos = "second", []api.WatchRepo{{Name: "new/only", InScope: true}}
+	refresh()
+	page.Frame()
+	m.setManualReviewOpen(true)
+	page.Frame()
+	page.Frame()
+	if m.enqueuePR != "#17" || !m.enqueueFull || m.manualRepoQuery != "" || m.selectedEnqRepo != "" || strings.Contains(fmt.Sprint(page.Texts()), "old/private") || m.prepareManualEnqueue() != nil {
+		t.Fatal("retargeted suspended draft", page.Texts())
+	}
+	if err := page.Click("new/only"); err != nil {
+		t.Fatal(err)
+	}
+	page.Frame()
+	if !page.HasText("new/only#17") || f.postCalls != 0 || len(f.reviewRequests) != 0 || f.saveCalls != 0 {
+		t.Fatal("manual selection must not submit or publish", page.Texts())
+	}
+}
+
 func TestDiscoveryVerificationDoesNotOfferRetry(t *testing.T) {
 	v := errorPRView("o/r", 7, "failed")
 	v.Last.ErrorClass = policy.ErrClassUnverified
@@ -105,7 +143,7 @@ func TestDiscoveryVerificationDoesNotOfferRetry(t *testing.T) {
 	}
 	m.SetWBMode(wbModePRs)
 	page := ui.NewTester(m.View, 1180, 760)
-	if m.Groups()[0].Items[0].Badge == BadgeManual || !page.HasText(m.Text("discoveryVerify")) || !page.HasText(m.Text("errClass_pr_unverified")) || page.HasText(m.Text("errClass_internal")) || len(attentionItems(m.Groups(), nil)) > 0 {
+	if m.Groups()[0].Items[0].Badge == BadgeManual || !page.HasText(m.Text("reason_verification_pending")) || !page.HasText(m.Text("errClass_pr_unverified")) || page.HasText(m.Text("errClass_internal")) || len(attentionItems(m.Groups(), nil)) > 0 {
 		t.Fatal(page.Texts())
 	}
 	for _, key := range []string{"retry", "retryAll", "manualTrigger", "rerun"} {

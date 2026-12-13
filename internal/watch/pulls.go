@@ -307,6 +307,9 @@ func (w *Watcher) ReconcileDone(watched map[string]bool, openRepos map[string]bo
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	for repo := range w.pendingReconcile {
+		if failed[repo] != nil {
+			continue
+		}
 		// A staged poll classified these repos before committing visibility.
 		// Do not clear a restored hold using that speculative classification.
 		owner, _, _ := splitRepo(repo)
@@ -315,7 +318,7 @@ func (w *Watcher) ReconcileDone(watched map[string]bool, openRepos map[string]bo
 		}
 		inventoryMissing := vanished[repo]
 		wasUnwatched := unwatched[repo]
-		if watched[repo] || !openRepos[repo] || wasUnwatched || (inventoryMissing && failed[repo] == nil) {
+		if watched[repo] || !openRepos[repo] || wasUnwatched || inventoryMissing {
 			delete(w.pendingReconcile, repo)
 		}
 	}

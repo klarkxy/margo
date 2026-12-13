@@ -752,29 +752,7 @@ func uiDisclosure(c *ui.Context, label string, open bool) ui.Element {
 	return btn
 }
 
-func uiChoiceCurrentSegment(c *ui.Context, label string) {
-	colors := pal(c)
-	ui.Row(c).
-		PaddingX(9).
-		PaddingY(3.5).
-		AlignItems(ui.Center).
-		Background(colors.Surface).
-		Border(1, colors.BorderStrong).
-		Radius(5).
-		Children(func() {
-			ui.Text(c, label).FontSize(12.5).Bold().TextColor(colors.Text).NoWrap()
-		})
-}
-
-func uiChoiceTile(c *ui.Context, label string, value *string, fallback, subtitle string, options [][2]string, feedback ...func()) bool {
-	return uiChoiceTileSubtitle(c, label, value, fallback, subtitle, false, options, feedback...)
-}
-
-func uiChoiceTileDesc(c *ui.Context, label string, value *string, fallback, subtitle string, options [][2]string, feedback ...func()) bool {
-	return uiChoiceTileSubtitle(c, label, value, fallback, subtitle, true, options, feedback...)
-}
-
-func uiChoiceTileSubtitle(c *ui.Context, label string, value *string, fallback, subtitle string, alwaysSubtitle bool, options [][2]string, feedback ...func()) bool {
+func uiChoiceTile(c *ui.Context, label string, value *string, fallback, subtitle string, options [][2]string, controls ...func()) bool {
 	colors := pal(c)
 	explicit := strings.TrimSpace(*value)
 	cur := explicit
@@ -784,52 +762,27 @@ func uiChoiceTileSubtitle(c *ui.Context, label string, value *string, fallback, 
 	changed := false
 	ui.Column(c).
 		Grow(1).
-		MinWidth(210).
+		MinWidth(240).
 		Padding(12, 14, 12, 14).
 		Gap(8).
 		Draw(func(p *ui.Painter, r ui.Rect) {
 			drawPanel(p, r, colors.Surface, colors.Border)
 		}).
 		Children(func() {
-			ui.Text(c, label).FontSize(12).Bold().TextColor(colors.TextMuted).NoWrap()
-			if (alwaysSubtitle || explicit == "") && subtitle != "" {
-				ui.Text(c, subtitle).FontSize(12).TextColor(colors.TextDim).MaxLines(2).Ellipsis("...")
+			ui.Text(c, label).FontSize(12).Bold().TextColor(colors.TextMuted)
+			if explicit == "" && subtitle != "" {
+				ui.Text(c, subtitle).FontSize(12).TextColor(colors.TextDim)
 			}
-			matched := false
-			for _, opt := range options {
-				if choiceValuesEqual(cur, opt[0]) {
-					matched = true
-					break
-				}
-			}
-			ui.Row(c).FillWidth().Wrap().Gap(4).Padding(2).Background(colors.SurfaceMuted).Border(1, colors.Border).Radius(7).Children(func() {
+			ui.Row(c).FillWidth().Wrap().Gap(4).Children(func() {
 				for _, opt := range options {
-					optVal, optLbl := opt[0], opt[1]
-					selected := choiceValuesEqual(cur, optVal)
-					choice := ui.ButtonBase(c).PaddingX(9).PaddingY(3.5).Cursor(ui.CursorPointer).Radius(5)
-					fg := colors.TextMuted
-					if selected {
-						fg = colors.Text
-						choice.Background(colors.Surface).Border(1, colors.BorderStrong)
-					} else if choice.Hovered() {
-						fg = colors.Text
-					}
-					choice.Children(func() {
-						text := ui.Text(c, optLbl).FontSize(12.5).TextColor(fg).NoWrap()
-						if selected {
-							text.Bold()
-						}
-					})
-					if choice.Clicked() && !selected {
-						*value = optVal
+					selected := choiceValuesEqual(cur, opt[0])
+					if uiButtonChoice(c, opt[1], selected).Clicked() && !selected {
+						*value = opt[0]
 						changed = true
 					}
 				}
-				if !matched && cur != "" {
-					uiChoiceCurrentSegment(c, cur)
-				}
 			})
-			for _, render := range feedback {
+			for _, render := range controls {
 				render()
 			}
 		})

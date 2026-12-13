@@ -218,9 +218,13 @@ func (m *Model) manualChoices(cfg store.Config) ([]api.WatchRepo, discoveryRead)
 		}
 	}
 	out := make([]api.WatchRepo, 0, len(repos))
+	seen := make(map[string]bool, len(repos))
 	for _, watched := range []bool{true, false} {
 		for _, repo := range repos {
-			if repo.InScope == watched {
+			repo.Name = strings.TrimSpace(repo.Name)
+			key := store.RepoKey(repo.Name)
+			if repo.InScope == watched && !seen[key] && store.ValidRepoName(repo.Name) {
+				seen[key] = true
 				out = append(out, repo)
 			}
 		}

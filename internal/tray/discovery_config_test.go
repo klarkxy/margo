@@ -77,8 +77,14 @@ func TestDiscovery_T09OwnersAndRoleRoundTrip(t *testing.T) {
 		if err != nil || (cfg.Watch.Authors == nil) != (next.Watch.Authors == nil) || len(next.Watch.Authors) != len(cfg.Watch.Authors) || len(next.Watch.Owners) != 2 {
 			t.Fatal(raw, next, err)
 		}
-		if len(next.Watch.Authors) > 0 && next.Watch.Authors[0] != "OWNER" {
-			t.Fatal(next)
+		if !slices.Equal(next.Watch.Authors, cfg.Watch.Authors) {
+			t.Fatalf("unrelated owner edit rewrote raw roles: %#v", next.Watch.Authors)
+		}
+		if len(next.Watch.Authors) > 0 {
+			resolved, err := store.ResolveWatch(next)
+			if err != nil || !slices.Equal(resolved.Authors, []string{"OWNER"}) {
+				t.Fatalf("runtime roles=%#v, err=%v", resolved.Authors, err)
+			}
 		}
 	}
 	cfg := store.DefaultConfig()
