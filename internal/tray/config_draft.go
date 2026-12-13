@@ -1,0 +1,170 @@
+package tray
+
+import (
+	"maps"
+	"reflect"
+	"slices"
+	"strings"
+
+	"github.com/klarkxy/margo/internal/store"
+)
+
+func displayAuthors(authors []string) []string {
+	if authors == nil {
+		return []string{"OWNER", "MEMBER", "COLLABORATOR"}
+	}
+	return authors
+}
+
+// An unset option can have the same selected segment as an explicit value.
+// Returning to the initial segment also restores the original provenance.
+func draftChoice(original string, choices []string, selected int) string {
+	if selected == indexOfStr(choices, original) {
+		return original
+	}
+	return choices[max(0, min(selected, len(choices)-1))]
+}
+
+func draftText(original, input string) string {
+	if input == original {
+		return original
+	}
+	return strings.TrimSpace(input)
+}
+
+func repoDraftKey(name string) string {
+	return strings.ToLower(strings.TrimSpace(name))
+}
+
+func draftRepos(base, edited []store.RepoConfig) []store.RepoConfig {
+	out := slices.Clone(edited)
+	if slices.Equal(base, edited) {
+		return out
+	}
+	byName := make(map[string]store.RepoConfig, len(base))
+	for _, repo := range base {
+		byName[repoDraftKey(repo.Name)] = repo
+	}
+	for i, repo := range out {
+		original := byName[repoDraftKey(repo.Name)]
+		out[i].Name = draftText(original.Name, repo.Name)
+		out[i].Path = draftText(original.Path, repo.Path)
+	}
+	return out
+}
+
+// Compute the change set from the same candidate that Apply will send. Do not
+// journal UI events: a later edit can undo just one of several staged changes.
+// Order-sensitive lists such as routes are one setting; repositories have
+// stable names, so moving a row does not attribute edits to another repository.
+func (f configForm) changedFields(base store.Config) ([]string, error) {
+	next, err := f.toConfig(base)
+	if err != nil {
+		return nil, err
+	}
+	var fields []string
+	add := func(key string, changed bool) {
+		if changed {
+			fields = append(fields, key)
+		}
+	}
+	add("model", base.Model != next.Model)
+	add("effort", base.Effort != next.Effort)
+	add("language", base.Language != next.Language)
+	add("plan", base.Plan != next.Plan)
+	add("intensity", base.Intensity != next.Intensity)
+	add("concurrency", base.Concurrency != next.Concurrency)
+	add("idle_timeout", base.IdleTimeout != next.IdleTimeout)
+	add("timeout", base.Timeout != next.Timeout)
+	add("models", !maps.Equal(base.Models, next.Models))
+	add("pools", !maps.EqualFunc(base.Pools, next.Pools, func(a, b store.PoolConfig) bool { return reflect.DeepEqual(a, b) }))
+	add("routes", !slices.EqualFunc(base.Routes, next.Routes, func(a, b store.RouteConfig) bool { return reflect.DeepEqual(a, b) }))
+	add("providers", !slices.Equal(base.Providers, next.Providers))
+	add("people", !slices.Equal(base.People, next.People))
+	if !slices.Equal(base.Repos, next.Repos) {
+		fields = append(fields, changedRepoFields(base.Repos, next.Repos)...)
+	}
+	a, b := base.Watch, next.Watch
+	add("watch.interval", a.Interval != b.Interval)
+	add("watch.who", a.Who != b.Who)
+	add("watch.authors", !reflect.DeepEqual(a.Authors, b.Authors))
+	add("watch.owners", !slices.Equal(a.Owners, b.Owners))
+	add("watch.debounce", a.Debounce != b.Debounce)
+	add("watch.job_timeout", a.JobTimeout != b.JobTimeout)
+	add("watch.auto_post", a.AutoPost != b.AutoPost)
+	add("watch.wait_for_checks", !reflect.DeepEqual(a.WaitForChecks, b.WaitForChecks))
+	add("watch.limits.per_hour", a.Limits.PerHour != b.Limits.PerHour)
+	add("watch.limits.per_day", a.Limits.PerDay != b.Limits.PerDay)
+	add("logs.keep_days", base.Logs.KeepDays != next.Logs.KeepDays)
+	add("labels.approved", base.Labels.Approved != next.Labels.Approved)
+	add("labels.changes_requested", base.Labels.ChangesRequested != next.Labels.ChangesRequested)
+	add("labels.needs_decision", base.Labels.NeedsDecision != next.Labels.NeedsDecision)
+	add("labels.re_review", base.Labels.ReReview != next.Labels.ReReview)
+	add("labels.reviewer", base.Labels.Reviewer != next.Labels.Reviewer)
+	slices.Sort(fields)
+	return slices.Compact(fields), nil
+}
+
+func changedRepoFields(before, after []store.RepoConfig) []string {
+	index := make(map[string]int, len(before))
+	for i, repo := range before {
+		key := repoDraftKey(repo.Name)
+		if _, duplicate := index[key]; duplicate || key == "" {
+			return []string{"repos"} // do not hide an invalid or ambiguous edit
+		}
+		index[key] = i
+	}
+	var fields []string
+	last := -1
+	for _, repo := range after {
+		key := repoDraftKey(repo.Name)
+		prefix := "repos." + key
+		i, exists := index[key]
+		if !exists {
+			fields = append(fields, prefix)
+			continue
+		}
+		delete(index, key)
+		if i < last {
+			fields = append(fields, "repos.order")
+		}
+		last = i
+		old := before[i]
+		if old.Path != repo.Path {
+			fields = append(fields, prefix+".path")
+		}
+		if old.Name != repo.Name {
+			fields = append(fields, prefix+".name")
+		}
+		if old.Watch != repo.Watch || old.WatchMode != repo.WatchMode {
+			fields = append(fields, prefix+".watch")
+		}
+		if old.Model != repo.Model {
+			fields = append(fields, prefix+".model")
+		}
+		if old.Effort != repo.Effort {
+			fields = append(fields, prefix+".effort")
+		}
+	}
+	for key := range index {
+		fields = append(fields, "repos."+key)
+	}
+	return fields
+}
+
+func (f *configForm) adoptAddedProviders(before, saved []store.ProviderConfig) {
+	if len(saved) <= len(before) {
+		return
+	}
+	seen := make(map[string]bool, len(before)+len(f.Providers))
+	for _, providers := range [][]store.ProviderConfig{before, f.Providers} {
+		for _, provider := range providers {
+			seen[provider.Name] = true
+		}
+	}
+	for _, provider := range saved {
+		if !seen[provider.Name] {
+			f.Providers = append(f.Providers, provider)
+		}
+	}
+}
