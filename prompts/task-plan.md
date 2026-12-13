@@ -6,7 +6,7 @@ A direction is a falsifiable risk hypothesis: what could break here, under what 
 
 Change scale: {{CHANGE_SCALE}}.
 
-Size the plan against that scale. Do not review. A direction says where to look and what to check, not what the answer is; do not decide whether anything is a defect. Do not investigate further either: the reviewers will not see anything you read in this task. Use a tool only if you need a single fact to divide the work. You have up to 5 model turns for this task.
+Size the plan against that scale. Do not review. A direction says where to look and what to check, not what the answer is; do not decide whether anything is a defect. Do not investigate further either: the reviewers will not see anything you read in this task. Use a tool only if you need a single fact to divide the work. You have up to 3 model turns for this task.
 
 Reply without calling a tool, with JSON in this format and nothing else:
 

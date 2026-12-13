@@ -851,7 +851,6 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 		SessionID:       reviewSessionID(common),
 		System:          common.System,
 		Tools:           toolset,
-		ToolChoice:      "none",
 		MaxTurns:        3,
 		ContextWindow:   opts.ContextWindow,
 		IdleTimeout:     opts.IdleTimeout,
