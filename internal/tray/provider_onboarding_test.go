@@ -182,3 +182,126 @@ func TestProviderOnboardingRetryOnlyKey(t *testing.T) {
 		t.Fatal("retry must not save a second provider")
 	}
 }
+
+func TestProviderOnboardingPreservesConcurrentDraft(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Providers = []store.ProviderConfig{{Name: "existing", BaseURL: "https://existing.example"}}
+	m, f := phaseBFixture(t, cfg)
+	m.toggleProviderTemplate(providerTemplates[1])
+	m.providerAddKey = "synthetic-key"
+	m.addProviderWithOptionalKey()
+	waitPhaseB(t, func() bool {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return m.providerAddingName == "" && m.providerAddLastName == "openai"
+	})
+	// Save has returned but the settings UI hasn't consumed the pending snapshot.
+	m.SetConfigSubPage(ConfigSubReview)
+	m.cfgForm.EffortIdx = indexOfStr(effortValues, "high")
+	m.stageConfigEdit()
+	if name, _ := m.consumeProviderUIUpdates(); name != "" {
+		t.Fatal("consumed provider before its row was available")
+	}
+	m.saveForm()
+	if !slices.Equal(f.actionOrderSnapshot(), []string{"save", "setkey:openai"}) {
+		t.Fatal("Apply raced the unsynced provider save")
+	}
+	view := ui.NewTester(m.View, 1180, 1100)
+	view.Frame()
+	expected := []store.ProviderConfig{cfg.Providers[0], providerTemplates[1]}
+	if !m.cfgDirty || !slices.Equal(m.cfgForm.Providers, expected) || m.cfgForm.EffortIdx != indexOfStr(effortValues, "high") {
+		t.Fatal("add must preserve the provider row and unrelated edits")
+	}
+	m.SetConfigSubPage(ConfigSubModel)
+	view.Frame()
+	if m.selectedProvider != "openai" || m.customProvOpen || m.providerAdding() || m.providerAddKey != "" {
+		t.Fatal("provider did not become selectable after sync")
+	}
+	clickOnboarding(t, view, m.Text("cfgApplyChanges"))
+	waitPhaseB(t, func() bool { return f.cfgSnapshot().Effort == "high" })
+	if !slices.Equal(f.cfgSnapshot().Providers, expected) || f.providerKeySnapshot("openai") != "synthetic-key" {
+		t.Fatal("applying the draft lost the new provider")
+	}
+}
+
+func TestProviderOnboardingEditSavedAddress(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Providers = []store.ProviderConfig{providerTemplates[1]}
+	m, f := phaseBFixture(t, cfg)
+	view := ui.NewTester(m.View, 1180, 1100)
+	view.Frame()
+	waitPhaseB(t, m.providerStatusReady)
+	clickOnboarding(t, view, m.Text("advancedToggle"))
+	if !view.HasText(m.Text("providerKeyEnvName")) {
+		t.Fatal("expected editable environment reference")
+	}
+	clickTestFieldPlaceholder(t, view, "https://api.openai.com/v1")
+	view.Key(ui.Cmd, ui.KeyA)
+	view.Type("https://gateway.example")
+	view.Frame()
+	if p := m.cfgForm.Providers[0]; p.APIKeyEnv != "" || p.BaseURL != "https://gateway.example" || !m.cfgDirty {
+		t.Fatal("changed address must not inherit the previous environment credential")
+	}
+	clickTestFieldPlaceholder(t, view, "OPENAI_API_KEY")
+	view.Type("TEST_GATEWAY_ENV")
+	clickOnboarding(t, view, m.Text("cfgApplyChanges"))
+	waitPhaseB(t, func() bool { return f.cfgSnapshot().Providers[0].APIKeyEnv == "TEST_GATEWAY_ENV" })
+	if !slices.Equal(f.actionOrderSnapshot(), []string{"save"}) {
+		t.Fatal("editing an environment reference must not write to the keyring")
+	}
+}
+
+func TestProviderOnboardingStoredKeyAddress(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Providers = []store.ProviderConfig{providerTemplates[1]}
+	m, f := phaseBFixture(t, cfg)
+	f.mu.Lock()
+	f.providerStatuses = []api.ProviderStatus{{Name: "openai", KeySource: "keyring"}}
+	f.mu.Unlock()
+	view := ui.NewTester(m.View, 1180, 1100)
+	view.Frame()
+	waitPhaseB(t, m.providerStatusReady)
+	clickOnboarding(t, view, m.Text("advancedToggle"))
+	if !view.HasText(m.Text("providerClearBeforeURL")) || !view.HasText(m.Text("providerClearKey")) || view.HasText("Base URL") {
+		t.Fatal("address changes require explicit removal of the stored key")
+	}
+}
+
+func TestProviderOnboardingMagpieHintFollowsKey(t *testing.T) {
+	m, _ := phaseBFixture(t, store.DefaultConfig())
+	view := ui.NewTester(m.View, 1180, 1100)
+	clickOnboarding(t, view, "+ Magpie")
+	clickOnboarding(t, view, m.Text("advancedToggle"))
+	clickTestFieldPlaceholder(t, view, "sk-...")
+	view.Type("synthetic")
+	view.Frame()
+	if view.HasText(m.Text("providerTryMagpie")) {
+		t.Fatal("a supplied key overrides local Magpie auth")
+	}
+	clickOnboarding(t, view, "+ "+m.Text("customProvider"))
+	clickTestFieldPlaceholder(t, view, "openai")
+	view.Type("magpie")
+	view.Frame()
+	if !view.HasText(m.Text("providerTryMagpie")) {
+		t.Fatal("manual Magpie provider needs the same local-auth disclosure")
+	}
+}
+
+func TestProviderOnboardingVisibleProtocolOverrides(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Providers = []store.ProviderConfig{providerTemplates[1]}
+	cfg.Model = "openai/current"
+	cfg.Models = map[string]store.ModelSettings{
+		"current":             {Protocol: llm.ProtocolOpenAIChat},
+		"openai/other":        {Protocol: llm.ProtocolAnthropic},
+		"elsewhere/unrelated": {Protocol: llm.ProtocolOpenAIChat},
+	}
+	m, _ := phaseBFixture(t, cfg)
+	view := ui.NewTester(m.View, 1180, 1100)
+	view.Frame()
+	if m.providerDetailAdvanced || !view.HasText(m.Text("providerStepProtocol")) ||
+		!view.HasText(fmt.Sprintf(m.Text("modelProtocolOverride"), "current")) ||
+		!view.HasText("other · "+llm.ProtocolAnthropic) || view.HasText("unrelated · "+llm.ProtocolOpenAIChat) {
+		t.Fatal("collapsed template must show its effective protocol overrides only")
+	}
+}

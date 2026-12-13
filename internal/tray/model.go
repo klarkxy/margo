@@ -523,7 +523,7 @@ type Model struct {
 	customProvOpen         bool
 	providerAddAdvanced    bool
 	providerAddTemplate    string
-	providerAddBusy        bool // guarded by mu
+	providerAddingName     string // guarded by mu
 	providerDetailAdvanced bool
 	providerDetailTarget   store.ProviderConfig
 	providerKeyGeneration  uint64
@@ -580,6 +580,7 @@ type Model struct {
 	providerKeyEditing     map[string]bool
 	providerKeyInputs      map[string]string
 	providerKeySaved       map[string]bool
+	providerKeySaving      map[string]bool   // guarded by mu
 	providerKeyFailures    map[string]string // guarded by mu
 	providerAddErr         error             // guarded by mu
 	providerAddAttempt     uint64            // guarded by mu
@@ -612,6 +613,7 @@ func NewModel(client Client) *Model {
 		providerKeyEditing:        map[string]bool{},
 		providerKeyInputs:         map[string]string{},
 		providerKeySaved:          map[string]bool{},
+		providerKeySaving:         map[string]bool{},
 		providerModelCache:        map[string][]llm.ProviderModel{},
 		providerModelErrs:         map[string]error{},
 		providerModelRequested:    map[string]bool{},

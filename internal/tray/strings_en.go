@@ -252,6 +252,7 @@ var stringsEN = map[string]string{
 	"providerAPIKey":          "API Key",
 	"providerTryEnv":          "Leave blank to check %s after adding the provider. You can add a key later.",
 	"providerTryMagpie":       "Margo will try local Magpie authentication after adding the provider.",
+	"providerClearBeforeURL":  "Clear the stored key before changing the address.",
 	"providerApplyTarget":     "Apply the address change before saving a key.",
 	"providerAPIKeyOptional":  "API Key (optional)",
 	"providerKeyEnvName":      "API key environment variable",

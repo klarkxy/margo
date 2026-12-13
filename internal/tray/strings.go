@@ -258,6 +258,7 @@ var stringTable = map[string]map[string]string{
 		"providerAPIKey":          "API Key",
 		"providerTryEnv":          "留空时，服务会在添加后检查环境变量 %s。也可稍后补填密钥。",
 		"providerTryMagpie":       "添加后将尝试本机 Magpie 认证。",
+		"providerClearBeforeURL":  "请先清除已保存的密钥，再修改地址。",
 		"providerApplyTarget":     "请先应用地址更改，再保存密钥。",
 		"providerAPIKeyOptional":  "API Key（可选）",
 		"providerKeyEnvName":      "API Key 环境变量",

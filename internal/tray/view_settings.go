@@ -304,11 +304,9 @@ func (m *Model) configModelAddForm(c *ui.Context, pal palette) {
 			}
 			m.renderProviderAddError(c, "provider.add.name")
 			if uiField(c, "Base URL", &f.NewProvURL, "https://api.openai.com/v1").Changed() {
-				// A template's environment credential is for its original endpoint only.
-				if !custom {
-					f.NewProvKeyEnv = ""
-					m.providerAddTemplate = ""
-				}
+				// Environment credentials belong to the original endpoint only.
+				f.NewProvKeyEnv = ""
+				m.providerAddTemplate = ""
 				m.editProviderTarget()
 			}
 			m.renderProviderAddError(c, "provider.add.url")
@@ -330,7 +328,7 @@ func (m *Model) configModelAddForm(c *ui.Context, pal palette) {
 			m.editProviderTarget()
 		}
 		// Only the daemon can report credential availability, after the provider is saved.
-		local := m.providerAddTemplate == store.LocalMagpieProviderName && f.NewProvName == store.LocalMagpieProviderName && f.NewProvKeyEnv == ""
+		local := useLocalMagpie(f.NewProvName, m.providerAddKey, f.NewProvKeyEnv)
 		if local {
 			ui.Text(c, m.Text("providerTryMagpie")).FontSize(12).TextColor(pal.TextMuted)
 		} else if f.NewProvKeyEnv != "" {
@@ -448,11 +446,29 @@ func (m *Model) configModelProviderDetail(c *ui.Context, pal palette, selectedNa
 				if selectedName == store.LocalMagpieProviderName {
 					urlPlaceholder = orDefault(status.BaseURL, "http://127.0.0.1:3425")
 				}
+				p := &m.cfgForm.Providers[provIdx]
 				urlFieldKey := "provider.url." + selectedName
-				if m.cfgField(c, urlFieldKey, "Base URL", &m.cfgForm.Providers[provIdx].BaseURL, urlPlaceholder, nil).Changed() {
+				// Stored keys are scoped by provider name, not by URL. Never
+				// silently reuse one at a new destination or delete it on edit.
+				if !m.providerAddressEditable(selectedName) {
+					ui.Text(c, p.BaseURL).FontSize(13).TextColor(pal.Text)
+					if status.KeySource == "keyring" {
+						ui.Text(c, m.Text("providerClearBeforeURL")).FontSize(12).TextColor(pal.TextMuted)
+					}
+				} else if m.cfgField(c, urlFieldKey, "Base URL", &p.BaseURL, urlPlaceholder, nil).Changed() {
+					if p.APIKeyEnv != "" {
+						p.APIKeyEnv = ""
+						// Reverting just the URL does not restore the removed reference.
+						if entry := m.cfgActiveFields[urlFieldKey]; entry != nil {
+							entry.dirtyBefore = true
+						}
+					}
 					m.clearProviderSecrets()
 				}
 				m.configFieldError(c, urlFieldKey)
+				if m.cfgField(c, "provider.env."+selectedName, m.Text("providerKeyEnvName"), &p.APIKeyEnv, "OPENAI_API_KEY", nil).Changed() {
+					m.clearProviderSecrets()
+				}
 			} else {
 				baseURL := status.BaseURL
 				if strings.TrimSpace(baseURL) == "" {
@@ -601,7 +617,16 @@ func (m *Model) configModelProviderDetail(c *ui.Context, pal palette, selectedNa
 		if activeModelForOverride == "" {
 			activeModelForOverride = strings.TrimSpace(m.modelPickerText[target+":manual"])
 		}
-		if !builtin || m.providerDetailAdvanced {
+		override := m.getModelProtocolOverride(llm.FormatModelSelection(selectedName, activeModelForOverride), activeModelForOverride)
+		var otherOverrides []string
+		for selection, settings := range m.cfgForm.Models {
+			id, ok := strings.CutPrefix(selection, selectedName+"/")
+			if ok && id != activeModelForOverride && strings.TrimSpace(settings.Protocol) != "" {
+				otherOverrides = append(otherOverrides, id+" · "+settings.Protocol)
+			}
+		}
+		sort.Strings(otherOverrides)
+		if !builtin || m.providerDetailAdvanced || override != "" || len(otherOverrides) > 0 {
 			ui.Column(c).FillWidth().Padding(10, 12, 10, 12).Gap(8).Background(pal.SurfaceMuted).Radius(6).Children(func() {
 				ui.Text(c, m.Text("providerStepProtocol")).FontSize(12).Bold().TextColor(pal.TextMuted)
 				if provIdx >= 0 && status.KeySource != "magpie" {
@@ -620,6 +645,11 @@ func (m *Model) configModelProviderDetail(c *ui.Context, pal palette, selectedNa
 				}
 				if activeModelForOverride != "" && status.KeySource != "magpie" {
 					m.configPerModelProtocolSection(c, pal, selectedName, activeModelForOverride)
+				} else if override != "" {
+					ui.Text(c, activeModelForOverride+" · "+override).FontSize(12).TextColor(pal.TextMuted)
+				}
+				for _, line := range otherOverrides {
+					ui.Text(c, line).FontSize(12).TextColor(pal.TextMuted)
 				}
 			})
 		}

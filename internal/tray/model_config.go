@@ -461,13 +461,20 @@ func (m *Model) configReadySnapshot() bool {
 func (m *Model) configSaveInFlight() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.cfgSaveInFlight > 0
+	// Do not let Apply replace a provider save between the response and
+	// the next UI sync. The key write can finish on either side of that sync.
+	return m.cfgSaveInFlight > 0 || m.providerAddingName != "" ||
+		m.providerAddLastName != "" && m.pendingCfg != nil && (m.pendingCfg.saved || m.pendingCfg.matchesSave)
 }
 
 func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 	m.mu.Lock()
 	ready = m.configReady
 	pending := m.pendingCfg
+	addingProvider := m.providerAddingName
+	if addingProvider == "" {
+		addingProvider = m.providerAddLastName
+	}
 	confirmation := m.confirmAutoPost
 	enabling := confirmation != nil && confirmation.enabling
 	if enabling && pending != nil && !pending.explicit {
@@ -489,6 +496,16 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 		m.cfgSavedKey = ""
 	}
 	if apply || (pending != nil && (pending.saved || pending.matchesSave)) {
+		if !apply && addingProvider != "" && !providerConfigured(m.cfgForm.Providers, addingProvider) {
+			// A different tab changed the draft during onboarding. Incorporate
+			// only the newly committed row; never reset the user's later edits.
+			for _, p := range pending.Config.Providers {
+				if p.Name == addingProvider {
+					m.cfgForm.Providers = append(m.cfgForm.Providers, p)
+					break
+				}
+			}
+		}
 		m.cfgBase = pending.Config
 		m.cfgRevision = pending.Revision
 		if apply || pending.saved {

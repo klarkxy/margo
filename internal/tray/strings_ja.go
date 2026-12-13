@@ -252,6 +252,7 @@ var stringsJA = map[string]string{
 	"providerAPIKey":          "API Key",
 	"providerTryEnv":          "空欄の場合、追加後に環境変数 %s を確認します。キーは後から入力できます。",
 	"providerTryMagpie":       "追加後にローカルの Magpie 認証を試みます。",
+	"providerClearBeforeURL":  "アドレスを変更する前に保存済みのキーを削除してください。",
 	"providerApplyTarget":     "キーの保存前にアドレスの変更を適用してください。",
 	"providerAPIKeyOptional":  "API Key（任意）",
 	"providerKeyEnvName":      "API Key 環境変数",
