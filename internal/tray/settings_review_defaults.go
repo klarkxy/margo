@@ -1,0 +1,186 @@
+package tray
+
+import (
+	"fmt"
+	"maps"
+	"strings"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+	"github.com/klarkxy/margo/internal/store"
+)
+
+func init() {
+	maps.Copy(stringTable["zh"], map[string]string{
+		"cfgProviderHidden": "连接信息有变更（已隐藏路径和凭据）",
+		"cfgExecution":      "执行细节",
+		"cfgAdvancedLimits": "高级限制",
+		"cfgTotalLimit":     "后台任务总时限：%s",
+		"cfgEditTotal":      "调整总时限",
+		"cfgTotalWarning":   "后台任务还要等待模型名额，可能在审查预算用完前就截止。",
+		"cfgInvalidTotal":   "请检查后台任务总时限",
+		"cfgChangeCount":    "查看更改 (%d)",
+		"cfgRevertOne":      "撤回",
+		"cfgLocate":         "定位错误",
+		"cfgOn":             "开",
+		"cfgOff":            "关",
+		"cfgEmpty":          "空",
+		"cfgUnfinished":     "未填完",
+		"cfgMissing":        "未配置",
+		"cfgRepoOrder":      "仓库顺序",
+		"cfgModelOverrides": "模型覆盖",
+	})
+	maps.Copy(stringTable["ja"], map[string]string{
+		"cfgProviderHidden": "接続設定を変更（パスと認証情報は非表示）",
+		"cfgExecution":      "実行の詳細",
+		"cfgAdvancedLimits": "詳細な制限",
+		"cfgTotalLimit":     "タスク全体の制限：%s",
+		"cfgEditTotal":      "制限時間を変更",
+		"cfgTotalWarning":   "モデル枠の待ち時間も含むため、実働時間の上限より先に終了する場合があります。",
+		"cfgInvalidTotal":   "タスク全体の制限時間を確認してください",
+		"cfgChangeCount":    "変更内容 (%d)",
+		"cfgRevertOne":      "元に戻す",
+		"cfgLocate":         "エラーへ移動",
+		"cfgOn":             "オン",
+		"cfgOff":            "オフ",
+		"cfgEmpty":          "空",
+		"cfgUnfinished":     "未入力",
+		"cfgMissing":        "未設定",
+		"cfgRepoOrder":      "リポジトリの順序",
+		"cfgModelOverrides": "モデルの上書き",
+	})
+	maps.Copy(stringTable["en"], map[string]string{
+		"cfgProviderHidden": "Connection changed (path and credentials hidden)",
+		"cfgExecution":      "Execution details",
+		"cfgAdvancedLimits": "Advanced limits",
+		"cfgTotalLimit":     "Overall job limit: %s",
+		"cfgEditTotal":      "Edit job limit",
+		"cfgTotalWarning":   "Time waiting for a model slot counts toward the job limit. The job may end before the review budget runs out.",
+		"cfgInvalidTotal":   "Check the overall job limit",
+		"cfgChangeCount":    "Changes (%d)",
+		"cfgRevertOne":      "Undo",
+		"cfgLocate":         "Go to field",
+		"cfgOn":             "On",
+		"cfgOff":            "Off",
+		"cfgEmpty":          "Empty",
+		"cfgUnfinished":     "Incomplete",
+		"cfgMissing":        "Not set",
+		"cfgRepoOrder":      "Repository order",
+		"cfgModelOverrides": "Model overrides",
+	})
+}
+
+func (m *Model) reviewJobLimit(c *ui.Context) {
+	colors := pal(c)
+	raw := strings.TrimSpace(m.cfgForm.WatchTimeout)
+	if raw == "" && !m.cfgForm.emptyLimits["watch.job_timeout"] {
+		defaults, _ := store.ResolveWatch(store.Config{})
+		raw = defaults.JobTimeout.String()
+		if strings.HasSuffix(raw, "m0s") {
+			raw = strings.TrimSuffix(raw, "0s")
+		}
+	}
+	total, err := time.ParseDuration(raw)
+	label := fmt.Sprintf(m.Text("cfgTotalLimit"), raw)
+	if err != nil || total <= 0 {
+		label = m.Text("cfgInvalidTotal")
+	}
+	ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
+		ui.Text(c, label).FontSize(12).Bold().TextColor(colors.TextMuted)
+		if uiButtonSmall(c, m.Text("cfgEditTotal"), btnSecondary).Clicked() {
+			m.jumpToConfigField("watch.job_timeout")
+		}
+	})
+	if budget, e := time.ParseDuration(strings.TrimSpace(m.cfgForm.Timeout)); e == nil && total > 0 && budget >= total {
+		ui.Text(c, m.Text("cfgTotalWarning")).FontSize(12).TextColor(colors.Warning)
+	}
+}
+
+// Focus once, after the destination page and any disclosure have mounted.
+// The UI scrolls the focused editor into view, even in compact windows.
+func (m *Model) focusConfigEditor(key string, editor ui.Element) {
+	if m.focusConfigKey == key && key != "" {
+		m.focusConfigKey = ""
+		editor.Focus()
+	}
+}
+
+func (m *Model) jumpToConfigField(key string) {
+	m.changesOpen = false
+	m.focusConfigKey = key
+	sub := ConfigSubPolling
+	switch {
+	case strings.HasPrefix(key, "provider.url."):
+		m.selectedProvider = strings.TrimPrefix(key, "provider.url.")
+		m.modelTab = modelsProviders
+		m.customProvOpen = false
+		m.providerPaneExpanded = false
+		sub = ConfigSubModel
+	case key == "idle_timeout" || key == "timeout":
+		sub = ConfigSubReview
+		if key == "idle_timeout" {
+			m.advReviewOpen = true
+		}
+	case key == "logs.keep_days":
+		sub = ConfigSubUI
+	case key == "watch.job_timeout":
+		m.advPollingOpen = true
+	}
+	m.SetActivePage(PageConfig)
+	m.SetConfigSubPage(sub)
+}
+
+func (m *Model) configActionBarSlot(c *ui.Context, ready, dirty, canSave bool, savedMsg string) {
+	if !dirty {
+		m.changesOpen = false
+	}
+	if !ready || !m.hasConfigSaveActions(dirty, savedMsg) {
+		return
+	}
+	colors := pal(c)
+	var fields []string
+	if dirty {
+		fields = m.pendingConfigFields()
+	}
+	ui.Column(c).Key("settings:fixed-actions").FillWidth().Shrink(0).Padding(8, 16).Gap(6).
+		Background(colors.Surface).BorderWidth(1, 0, 0, 0).BorderColor(colors.Border).Children(func() {
+		if m.changesOpen && len(fields) > 0 {
+			m.configChangeList(c, fields, canSave && !m.configSaveInFlight())
+		}
+		ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
+			if len(fields) > 0 && uiDisclosure(c, fmt.Sprintf(m.Text("cfgChangeCount"), len(fields)), m.changesOpen).Clicked() {
+				m.changesOpen = !m.changesOpen
+			}
+			m.renderConfigSaveActions(c, dirty, canSave, savedMsg)
+		})
+	})
+}
+
+func (m *Model) configChangeList(c *ui.Context, fields []string, editable bool) {
+	colors := pal(c)
+	_, height := c.Size()
+	base := newConfigForm(m.cfgBase)
+	var undo func()
+	var key string
+	ui.Scroll(c).Key("settings:change-list").FillWidth().Height(min(height/4, float32(min(len(fields), 3))*56)).Children(func() {
+		ui.Column(c).FillWidth().Gap(6).Children(func() {
+			for _, field := range fields {
+				change := m.configChange(field, &base)
+				ui.Row(c).Key("change:"+field).FillWidth().Padding(6, 10).Gap(8).AlignItems(ui.Center).Background(colors.SurfaceMuted).Radius(6).Children(func() {
+					ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+						ui.Text(c, change.title).FontSize(12).Bold().TextColor(colors.Text)
+						ui.Text(c, change.from+" → "+change.to).FontSize(12).TextColor(colors.TextMuted)
+					})
+					if uiButtonSmall(c, m.Text("cfgRevertOne"), btnSecondary).Label(m.Text("cfgRevertOne") + " · " + change.title).Disabled(!editable || change.undo == nil).Clicked() {
+						undo, key = change.undo, field
+					}
+				})
+			}
+		})
+	})
+	if undo != nil {
+		undo()
+		delete(m.cfgForm.emptyLimits, key)
+		m.stageConfigEdit()
+	}
+}

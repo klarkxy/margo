@@ -171,7 +171,7 @@ func TestSetThemeModeClampsAndNotifies(t *testing.T) {
 func TestAdvancedReviewAndPollingDisclosuresAreIndependent(t *testing.T) {
 	m := &Model{status: api.Status{Language: "en"}, cfgForm: newConfigForm(store.DefaultConfig())}
 	review := ui.NewTester(func(c *ui.Context) { m.configSubReview(c) }, 900, 600)
-	if err := review.Click(m.Text("advancedToggle")); err != nil {
+	if err := review.Click(m.Text("cfgAdvancedLimits")); err != nil {
 		t.Fatalf("open review advanced controls: %v", err)
 	}
 	if !m.advReviewOpen || m.advPollingOpen {
@@ -185,7 +185,7 @@ func TestAdvancedReviewAndPollingDisclosuresAreIndependent(t *testing.T) {
 	if !m.advReviewOpen || !m.advPollingOpen {
 		t.Fatalf("polling disclosure did not stay independent: review=%v polling=%v", m.advReviewOpen, m.advPollingOpen)
 	}
-	if err := review.Click(m.Text("advancedToggle")); err != nil {
+	if err := review.Click(m.Text("cfgAdvancedLimits")); err != nil {
 		t.Fatalf("close review advanced controls: %v", err)
 	}
 	if m.advReviewOpen || !m.advPollingOpen {

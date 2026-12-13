@@ -80,6 +80,15 @@ var stringsJA = map[string]string{
 	"discovery_private":            "非公開",
 	"discovery_open_work":          "進行中",
 
+	"limitStarts":    "回",
+	"limitDays":      "日",
+	"limitDefault":   "既定：%s",
+	"limitReset":     "既定に戻す",
+	"limitRequired":  "値を入力",
+	"limitUsage":     "使用済み %d · 現在の上限 %s",
+	"limitCandidate": "適用後の上限：%d",
+	"limitWait":      "この上限では、空きができるまで新規の自動レビューは待機します。実行中のレビューは続行します。",
+
 	"discardDraftQuestion":       "この下書きを破棄しますか？",
 	"discardDraftTarget":         "ローカルの下書き %s（%s）だけを破棄します。GitHub 上のレビューは変更しません。",
 	"discardDraftConfirm":        "破棄を確定",
@@ -591,6 +600,4 @@ var stringsJA = map[string]string{
 
 	"reconcileDraft":        "投稿結果を照合",
 	"reconciliationPending": "投稿結果の照合が必要です。再投稿せず、元のレビューを確認します。",
-
-	"cfgSourceInheritedConcurrency": "同時レビュー数から継承",
 }

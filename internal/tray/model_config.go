@@ -20,6 +20,9 @@ import (
 )
 
 type configForm struct {
+	// Deleting text is an unfinished edit, not a request to restore defaults.
+	emptyLimits map[string]bool
+
 	Model              string
 	EffortIdx          int
 	LangIdx            int
@@ -215,6 +218,10 @@ func parseOptInt(s, field string) (int, error) {
 }
 
 func (f configForm) toConfig(base store.Config) (store.Config, error) {
+	if len(f.emptyLimits) > 0 {
+		key := slices.Min(slices.Collect(maps.Keys(f.emptyLimits)))
+		return store.Config{}, fieldConfigError(key, fmt.Errorf("invalid %s: enter a value or restore the default", key))
+	}
 	concurrency, err := parseOptInt(f.Concurrency, "concurrency")
 	if err != nil {
 		return store.Config{}, err
@@ -234,6 +241,12 @@ func (f configForm) toConfig(base store.Config) (store.Config, error) {
 	authors, owners, err := f.watchInputs(base)
 	if err != nil {
 		return store.Config{}, err
+	}
+	// CleanupLogs converts days to a time.Duration. Never let a new value
+	// wrap that multiplication into a future cutoff and purge recent logs.
+	const maxDays = int((1<<63 - 1) / (24 * time.Hour))
+	if keepDays != base.Logs.KeepDays && keepDays > maxDays {
+		return store.Config{}, fieldConfigError("logs.keep_days", fmt.Errorf("invalid logs.keep_days: maximum %d", maxDays))
 	}
 	if !f.ConfirmOwnerRepair && f.WatchOwners == strings.Join(base.Watch.Owners, ", ") {
 		owners = slices.Clone(base.Watch.Owners)

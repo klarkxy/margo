@@ -80,6 +80,15 @@ var stringsEN = map[string]string{
 	"discovery_private":            "Private",
 	"discovery_open_work":          "Open work",
 
+	"limitStarts":    "starts",
+	"limitDays":      "days",
+	"limitDefault":   "Default: %s",
+	"limitReset":     "Reset to default",
+	"limitRequired":  "Enter a value",
+	"limitUsage":     "Used: %d · Current limit: %s",
+	"limitCandidate": "Limit after applying: %d",
+	"limitWait":      "At this limit, new automatic reviews wait for quota. Running reviews continue.",
+
 	"discardDraftQuestion":       "Discard this draft?",
 	"discardDraftTarget":         "This discards only the local draft %s (%s). It does not change reviews on GitHub.",
 	"discardDraftConfirm":        "Confirm discard",
@@ -591,6 +600,4 @@ var stringsEN = map[string]string{
 
 	"reconcileDraft":        "Reconcile review",
 	"reconciliationPending": "This review needs reconciliation. Margo will look up the original review without posting again.",
-
-	"cfgSourceInheritedConcurrency": "Inherited from concurrency",
 }
