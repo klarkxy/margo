@@ -2,6 +2,7 @@ package tray
 
 import (
 	"errors"
+	"fmt"
 	"reflect"
 	"slices"
 	"testing"
@@ -245,7 +246,7 @@ func TestPresetUndoRestoresInitialValue(t *testing.T) {
 		page                int
 		field, other, start string
 	}{
-		{ConfigSubReview, "concurrency", "3x", "2x"},
+		{ConfigSubReview, "concurrency", "3", "2"},
 		{ConfigSubPolling, "watch.interval", "15m", "2m"},
 		{ConfigSubPolling, "watch.job_timeout", "30m", "45m"},
 		{ConfigSubPolling, "watch.limits.per_hour", "10", "3"},
@@ -258,6 +259,10 @@ func TestPresetUndoRestoresInitialValue(t *testing.T) {
 			m, client := phaseBFixture(t, cfg)
 			m.SetConfigSubPage(tc.page)
 			m.advPollingOpen = true
+			if tc.field == "concurrency" {
+				tc.other = fmt.Sprintf(m.Text("cfgPRCount"), tc.other)
+				tc.start = fmt.Sprintf(m.Text("cfgPRCount"), tc.start)
+			}
 			view := ui.NewTester(m.View, 1180, 1300)
 			if err := view.Click(tc.other); err != nil {
 				t.Fatal(err)

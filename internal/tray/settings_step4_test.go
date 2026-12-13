@@ -381,7 +381,7 @@ func TestConfigApplyShowsFieldErrorThenAppliesCorrection(t *testing.T) {
 	}
 	redraw := make(chan struct{}, 1)
 	m.Redraw = func() { redraw <- struct{}{} }
-	if err := view.Click("3x"); err != nil {
+	if err := view.Click(fmt.Sprintf(m.Text("cfgPRCount"), "3")); err != nil {
 		t.Fatal(err)
 	}
 	view.Frame()
@@ -459,14 +459,14 @@ func TestRevertingASettingsChoiceClearsDirty(t *testing.T) {
 	m.SetActivePage(PageConfig)
 	m.SetConfigSubPage(ConfigSubReview)
 	view := ui.NewTester(m.View, 1180, 900)
-	if err := view.Click("3x"); err != nil {
+	if err := view.Click(fmt.Sprintf(m.Text("cfgPRCount"), "3")); err != nil {
 		t.Fatal(err)
 	}
 	view.Frame()
 	if !m.cfgDirty || !view.HasText(m.Text("cfgApplyChanges")) {
 		t.Fatal("new choice did not stage the edit")
 	}
-	if err := view.Click("2x"); err != nil {
+	if err := view.Click(fmt.Sprintf(m.Text("cfgPRCount"), "2")); err != nil {
 		t.Fatal(err)
 	}
 	view.Frame()
