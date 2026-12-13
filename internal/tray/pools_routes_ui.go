@@ -65,7 +65,7 @@ func sortedPoolNames(pools map[string]store.PoolConfig) []string {
 }
 
 func clonePoolsMap(src map[string]store.PoolConfig) map[string]store.PoolConfig {
-	if len(src) == 0 {
+	if src == nil {
 		return nil
 	}
 	out := make(map[string]store.PoolConfig, len(src))
@@ -77,19 +77,13 @@ func clonePoolsMap(src map[string]store.PoolConfig) map[string]store.PoolConfig 
 }
 
 func cloneRoutesSlice(src []store.RouteConfig) []store.RouteConfig {
-	if len(src) == 0 {
+	if src == nil {
 		return nil
 	}
 	out := make([]store.RouteConfig, len(src))
 	for i, r := range src {
-		r.Name = strings.TrimSpace(r.Name)
 		r.Repos = slices.Clone(r.Repos)
 		r.Authors = slices.Clone(r.Authors)
-		r.Model = strings.TrimSpace(r.Model)
-		r.Effort = strings.TrimSpace(r.Effort)
-		r.Intensity = strings.TrimSpace(r.Intensity)
-		r.Plan = strings.TrimSpace(r.Plan)
-		r.Timeout = strings.TrimSpace(r.Timeout)
 		out[i] = r
 	}
 	return out
