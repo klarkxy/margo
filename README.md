@@ -71,6 +71,19 @@ margo pools add heavy upstream/claude-opus-4-1 --strategy failover --effort high
 margo doctor --quick @daily
 ```
 
+`concurrency` caps how many reviews run at once. Agents inside reviews share per-model slots: each concrete model runs at most `max_concurrency` agents at a time (default 8) across every running review, and survey and planner stages go ahead of reviewer fan-out when a model is busy. A pool with `overflow` (`margo pools add --overflow`) lets a reviewer or recheck agent start on a later pool member when the attempt's model has no free slot; the agent stays on that member for its whole run and starts from the survey summary, while survey and planner always stay on the attempt's model:
+
+```json
+{
+  "models": {
+    "upstream/deepseek-chat": { "max_concurrency": 4 }
+  },
+  "pools": {
+    "daily": { "models": ["upstream/deepseek-chat", "deepseek/deepseek-chat"], "overflow": true }
+  }
+}
+```
+
 For multi-repo and multi-organization setups, `routes` in `config.json` evaluates matching rules top-to-bottom per field (`repos` globs with `!` exclusions x `authors` `@login*` globs or GitHub roles such as `OWNER`, `MEMBER`, `COLLABORATOR`, `CONTRIBUTOR`, `FIRST_TIME_CONTRIBUTOR`), taking precedence over legacy `repos[]` and `people[]` entries:
 
 ```json

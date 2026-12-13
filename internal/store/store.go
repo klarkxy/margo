@@ -183,9 +183,28 @@ type LabelsConfig struct {
 }
 
 type ModelSettings struct {
-	Protocol    string `json:"protocol,omitempty"`
-	Effort      string `json:"effort,omitempty"`
-	IdleTimeout string `json:"idle_timeout,omitempty"`
+	Protocol       string `json:"protocol,omitempty"`
+	Effort         string `json:"effort,omitempty"`
+	IdleTimeout    string `json:"idle_timeout,omitempty"`
+	MaxConcurrency int    `json:"max_concurrency,omitempty"`
+}
+
+const DefaultModelConcurrency = 8
+
+func ModelConcurrency(cfg Config, selection string) int {
+	if len(cfg.Models) > 0 {
+		canon := CanonicalModelEndpoint(cfg, selection)
+		bare := bareModelIDForSettings(canon, cfg.Providers)
+		for _, key := range []string{selection, canon, bare} {
+			if key == "" {
+				continue
+			}
+			if ms, ok := cfg.Models[key]; ok && ms.MaxConcurrency > 0 {
+				return ms.MaxConcurrency
+			}
+		}
+	}
+	return DefaultModelConcurrency
 }
 
 func LookupModelSettings(models map[string]ModelSettings, selection, bareModelID string) (ModelSettings, string) {
@@ -765,6 +784,12 @@ func validateConfig(cfg Config) error {
 		if _, err := parseRunDuration(settings.IdleTimeout, fmt.Sprintf("models[%q].idle_timeout", model)); err != nil {
 			return err
 		}
+		if settings.MaxConcurrency < 0 {
+			return fmt.Errorf("models[%q]: max_concurrency must not be negative", model)
+		}
+		if IsPoolSyntax(model) && (settings.Protocol != "" || settings.MaxConcurrency != 0) {
+			return fmt.Errorf("models[%q]: protocol and max_concurrency apply to concrete models, not @pool references", model)
+		}
 	}
 	if cfg.Timeout != "" {
 		if d, err := time.ParseDuration(cfg.Timeout); err != nil || d < 0 {
@@ -772,6 +797,9 @@ func validateConfig(cfg Config) error {
 		}
 	}
 	if err := ValidatePools(cfg.Pools); err != nil {
+		return err
+	}
+	if err := validatePoolMemberUniqueness(cfg); err != nil {
 		return err
 	}
 	if err := ValidateRoutes(cfg.Routes, cfg.Pools); err != nil {

@@ -1,0 +1,170 @@
+package review
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/klarkxy/margo/internal/agent"
+	"github.com/klarkxy/margo/internal/llm"
+)
+
+type Endpoint struct {
+	Name          string
+	Client        agent.Streamer
+	Model         string
+	Effort        string
+	IdleTimeout   time.Duration
+	ContextWindow int
+}
+
+type EndpointError struct {
+	Endpoint string
+	Err      error
+}
+
+func (e *EndpointError) Error() string { return e.Err.Error() }
+func (e *EndpointError) Unwrap() error { return e.Err }
+
+func hasNestedEndpointOrJoin(e error) bool {
+	for cur := e; cur != nil; {
+		if _, ok := cur.(*EndpointError); ok {
+			return true
+		}
+		if _, ok := cur.(interface{ Unwrap() []error }); ok {
+			return true
+		}
+		u, ok := cur.(interface{ Unwrap() error })
+		if !ok {
+			return false
+		}
+		cur = u.Unwrap()
+	}
+	return false
+}
+
+func EndpointFailures(err error, home string) map[string]error {
+	out := map[string]error{}
+	var walk func(error)
+	walk = func(e error) {
+		switch x := e.(type) {
+		case nil:
+		case *EndpointError:
+			if _, ok := out[x.Endpoint]; !ok {
+				out[x.Endpoint] = x.Err
+			}
+		case interface{ Unwrap() []error }:
+			for _, inner := range x.Unwrap() {
+				walk(inner)
+			}
+		case interface{ Unwrap() error }:
+			if inner := x.Unwrap(); inner != nil && hasNestedEndpointOrJoin(inner) {
+				walk(inner)
+			} else if _, ok := out[home]; !ok {
+				out[home] = e
+			}
+		default:
+			if _, ok := out[home]; !ok {
+				out[home] = e
+			}
+		}
+	}
+	walk(err)
+	return out
+}
+
+func (opts Options) homeEndpoint() Endpoint {
+	return Endpoint{
+		Name:          opts.checkpointEndpoint(),
+		Client:        opts.Client,
+		Model:         opts.Model,
+		Effort:        opts.Effort,
+		IdleTimeout:   opts.IdleTimeout,
+		ContextWindow: opts.ContextWindow,
+	}
+}
+
+func (opts Options) endpointNamed(name string) Endpoint {
+	for _, ep := range opts.Overflow {
+		if ep.Name == name {
+			return ep
+		}
+	}
+	return opts.homeEndpoint()
+}
+
+func sanitizeOverflow(opts Options) []Endpoint {
+	home := opts.checkpointEndpoint()
+	var out []Endpoint
+	for _, ep := range opts.Overflow {
+		ep.Name = strings.TrimSpace(ep.Name)
+		if ep.Client == nil || ep.Name == "" || ep.Name == home || slices.ContainsFunc(out, func(o Endpoint) bool { return o.Name == ep.Name }) {
+			continue
+		}
+		if ep.IdleTimeout == 0 {
+			ep.IdleTimeout = opts.IdleTimeout
+		}
+		out = append(out, ep)
+	}
+	return out
+}
+
+type agentSlot struct {
+	Endpoint
+	spilled bool
+	release func()
+}
+
+func (s agentSlot) wrap(err error) error {
+	if err == nil || !s.spilled || errors.As(err, new(*EndpointError)) {
+		return err
+	}
+	return &EndpointError{Endpoint: s.Name, Err: err}
+}
+
+func (s agentSlot) report(r *AgentReport) {
+	if s.spilled {
+		r.Model = s.Name
+	}
+}
+
+func acquireAgentSlot(ctx context.Context, opts Options, cp *checkpointCoordinator, agentName string, priority slotPriority, spill bool) (agentSlot, error) {
+	home := opts.homeEndpoint()
+	req := slotRequest{lane: opts.lane, priority: priority, home: home.Name}
+	if spill && len(opts.Overflow) > 0 {
+		names := []string{home.Name}
+		for _, ep := range opts.Overflow {
+			names = append(names, ep.Name)
+		}
+		if pinned := cp.inProgressEndpoint(agentName); pinned != "" && slices.Contains(names, pinned) {
+			req.home = pinned
+		}
+		for _, name := range names {
+			if name != req.home {
+				req.overflow = append(req.overflow, name)
+			}
+		}
+	}
+	name, release, err := acquireWorkerSlot(ctx, opts.Pool, req)
+	if err != nil {
+		return agentSlot{}, err
+	}
+	ep := opts.endpointNamed(name)
+	return agentSlot{Endpoint: ep, spilled: ep.Name != home.Name, release: release}, nil
+}
+
+func surveyHistoryFor(opts Options, common CommonPrompts, survey agent.Result, ep Endpoint) []llm.Message {
+	if ep.Name == opts.checkpointEndpoint() || strings.TrimSpace(survey.Text) == "" {
+		return survey.Messages
+	}
+	return syntheticSurveyHistory(common, opts.Language, survey.Text)
+}
+
+func syntheticSurveyHistory(common CommonPrompts, language, text string) []llm.Message {
+	return markLastPartCache([]llm.Message{
+		{Role: "user", Parts: surveyInitialParts(common, SurveyTask(language))},
+		{Role: "assistant", Parts: []llm.Part{{Kind: llm.PartText, Text: strings.TrimSpace(text)}}},
+	})
+}

@@ -174,3 +174,57 @@ func ValidateModelTransition(previous, next Config) error {
 	}
 	return nil
 }
+
+func CanonicalModelEndpoint(cfg Config, selection string) string {
+	trimmed := strings.TrimSpace(selection)
+	if trimmed == "" || IsPoolSyntax(trimmed) {
+		return trimmed
+	}
+	name, modelID, err := ParseModelSelection(trimmed)
+	if err != nil {
+		return trimmed
+	}
+	if name != "" {
+		if len(cfg.Providers) == 1 && cfg.Providers[0].Name == "" {
+			return trimmed
+		}
+		return name + "/" + modelID
+	}
+	if len(cfg.Providers) > 0 {
+		if cfg.Providers[0].Name == "" {
+			return modelID
+		}
+		return cfg.Providers[0].Name + "/" + modelID
+	}
+	if AllowsLocalMagpie(cfg) {
+		return LocalMagpieProviderName + "/" + modelID
+	}
+	return modelID
+}
+
+func DefaultWorkerLimit(cfg Config) int {
+	sel := strings.TrimSpace(cfg.Model)
+	if sel == "" {
+		return DefaultModelConcurrency
+	}
+	members, poolCfg, _, err := ExpandModelCandidates(cfg, sel)
+	if err != nil || len(members) == 0 {
+		return ModelConcurrency(cfg, sel)
+	}
+	if poolCfg != nil && !poolCfg.Overflow {
+		return ModelConcurrency(cfg, members[0])
+	}
+	seen := make(map[string]bool, len(members))
+	total := 0
+	for _, member := range members {
+		canon := CanonicalModelEndpoint(cfg, member)
+		if !seen[canon] {
+			seen[canon] = true
+			total += ModelConcurrency(cfg, canon)
+		}
+	}
+	if total <= 0 {
+		return DefaultModelConcurrency
+	}
+	return total
+}

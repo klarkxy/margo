@@ -492,8 +492,8 @@ func TestSharedWorkerPoolMultiJobDirectionsA2B3Cap5(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if pool.InUse() != 0 || pool.Available() != 5 {
-		t.Fatalf("final pool state InUse=%d Available=%d, want 0/5", pool.InUse(), pool.Available())
+	if pool.InUse() != 0 {
+		t.Fatalf("final pool state InUse=%d, want 0", pool.InUse())
 	}
 }
 
@@ -738,17 +738,13 @@ func (s *blockAllStreamer) Stream(ctx context.Context, req llm.Request) iter.Seq
 
 func TestReviewTimeoutWaitingForSlotDoesNotCount(t *testing.T) {
 	pool := NewWorkerPool(1)
-	otherCtx, closeOther, ok := pool.Admit(context.Background())
-	if !ok {
-		t.Fatal("other lane admission failed")
-	}
-	defer closeOther()
-	if err := pool.Acquire(otherCtx); err != nil {
+	other := &poolLane{}
+	if _, err := pool.acquire(context.Background(), slotRequest{lane: other, home: "fake"}); err != nil {
 		t.Fatal(err)
 	}
 	go func() {
 		time.Sleep(400 * time.Millisecond)
-		pool.Release()
+		pool.release(other, "fake")
 	}()
 	artifacts, err := NewArtifacts()
 	if err != nil {

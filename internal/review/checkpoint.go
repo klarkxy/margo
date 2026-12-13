@@ -342,13 +342,13 @@ func (c *checkpointCoordinator) clear() {
 	_ = c.store.Delete(key)
 }
 
-func (c *checkpointCoordinator) agentHooks(agentName string, baseHistoryLen int) (*agent.TurnCheckpoint, func(agent.TurnCheckpoint)) {
+func (c *checkpointCoordinator) agentHooks(agentName string, baseHistoryLen int, endpoint string) (*agent.TurnCheckpoint, func(agent.TurnCheckpoint)) {
 	if c == nil {
 		return nil, nil
 	}
 	c.mu.Lock()
 	var resume *agent.TurnCheckpoint
-	if existing, ok := c.cp.InProgressAgents[agentName]; ok && existing.ValidFor(c.endpoint, baseHistoryLen) {
+	if existing, ok := c.cp.InProgressAgents[agentName]; ok && existing.ValidFor(strings.TrimSpace(endpoint), baseHistoryLen) {
 		copyCP := existing
 		copyCP.Messages = agent.CloneMessagesWithCacheMarks(existing.Messages, existing.CacheMarks)
 		resume = &copyCP
@@ -381,11 +381,7 @@ func (c *checkpointCoordinator) surveyState(common CommonPrompts, language strin
 		if summaryText == "" {
 			return agent.Result{}, AgentReport{}, false
 		}
-		msgs = []llm.Message{
-			{Role: "user", Parts: surveyInitialParts(common, SurveyTask(language))},
-			{Role: "assistant", Parts: []llm.Part{{Kind: llm.PartText, Text: summaryText}}},
-		}
-		msgs = markLastPartCache(msgs)
+		msgs = syntheticSurveyHistory(common, language, summaryText)
 	}
 	var report AgentReport
 	if c.cp.SurveyReport != nil {
@@ -522,4 +518,13 @@ func (c *checkpointCoordinator) recordRecheckDone(rechecks []finding.Recheck, re
 	c.cp.RecheckReport = &repCopy
 	delete(c.cp.InProgressAgents, "recheck")
 	c.persistLocked()
+}
+
+func (c *checkpointCoordinator) inProgressEndpoint(agentName string) string {
+	if c == nil {
+		return ""
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return strings.TrimSpace(c.cp.InProgressAgents[agentName].Model)
 }

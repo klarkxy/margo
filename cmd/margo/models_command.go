@@ -180,7 +180,7 @@ func resolveModelTarget(ctx context.Context, cfg *store.Config, repoValue, autho
 	return modelTarget{kind: targetRepo, index: len(cfg.Repos) - 1, label: "repo " + label}, nil
 }
 
-func saveModelSelection(cfg store.Config, revision string, target modelTarget, model, protocol, effort string) error {
+func saveModelSelection(cfg store.Config, revision string, target modelTarget, model, protocol, effort string, maxConcurrency *int) error {
 	switch target.kind {
 	case targetRepo:
 		cfg.Repos[target.index].Model = model
@@ -198,20 +198,44 @@ func saveModelSelection(cfg store.Config, revision string, target modelTarget, m
 			cfg.Effort = effort
 		}
 	}
-	if protocol != "" {
+	if protocol != "" || maxConcurrency != nil {
 		if cfg.Models == nil {
 			cfg.Models = map[string]store.ModelSettings{}
 		}
-		ms := cfg.Models[model]
+		settingsKey := store.CanonicalModelEndpoint(cfg, model)
+		if settingsKey == "" {
+			settingsKey = model
+		}
+		ms := cfg.Models[settingsKey]
+		if settingsKey != model {
+			if legacy, ok := cfg.Models[model]; ok {
+				if ms.Protocol == "" {
+					ms.Protocol = legacy.Protocol
+				}
+				if ms.Effort == "" {
+					ms.Effort = legacy.Effort
+				}
+				if ms.IdleTimeout == "" {
+					ms.IdleTimeout = legacy.IdleTimeout
+				}
+				if ms.MaxConcurrency == 0 {
+					ms.MaxConcurrency = legacy.MaxConcurrency
+				}
+				delete(cfg.Models, model)
+			}
+		}
 		if strings.EqualFold(protocol, "auto") {
 			ms.Protocol = ""
-		} else {
+		} else if protocol != "" {
 			ms.Protocol = protocol
 		}
+		if maxConcurrency != nil {
+			ms.MaxConcurrency = *maxConcurrency
+		}
 		if ms == (store.ModelSettings{}) {
-			delete(cfg.Models, model)
+			delete(cfg.Models, settingsKey)
 		} else {
-			cfg.Models[model] = ms
+			cfg.Models[settingsKey] = ms
 		}
 	}
 	if _, err := store.SaveConfigAtRevision(cfg, revision); err != nil {
@@ -239,8 +263,9 @@ func runModels(args []string) int {
 	providerFlag := fs.String("provider", "", "filter listed models to a specific provider")
 	protocolFlag := fs.String("protocol", "", "optional protocol override for this model (auto, openai-chat, openai-responses, anthropic)")
 	effortFlag := fs.String("effort", "", "optional effort override (low, medium, high)")
+	concurrencyFlag := fs.Int("max-concurrency", 0, "optional cap on concurrent agents for this model (0 restores the default of 8)")
 	jsonOut := fs.Bool("json", false, "write JSON model list")
-	valueFlags := map[string]bool{"set": true, "repo": true, "author": true, "filter": true, "provider": true, "protocol": true, "effort": true}
+	valueFlags := map[string]bool{"set": true, "repo": true, "author": true, "filter": true, "provider": true, "protocol": true, "effort": true, "max-concurrency": true}
 	if err := fs.Parse(interspersedFlagArgs(args, valueFlags)); err != nil {
 		return flagExitCode(err)
 	}
@@ -250,7 +275,17 @@ func runModels(args []string) int {
 	}
 	query := strings.TrimSpace(*filterFlag)
 	var setRequested bool
-	fs.Visit(func(f *flag.Flag) { setRequested = setRequested || f.Name == "set" })
+	var maxConcurrency *int
+	fs.Visit(func(f *flag.Flag) {
+		setRequested = setRequested || f.Name == "set"
+		if f.Name == "max-concurrency" {
+			maxConcurrency = concurrencyFlag
+		}
+	})
+	if maxConcurrency != nil && *maxConcurrency < 0 {
+		fmt.Fprintln(os.Stderr, "--max-concurrency must not be negative")
+		return 2
+	}
 	cfg, revision, err := store.LoadConfigRevision()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -274,8 +309,8 @@ func runModels(args []string) int {
 			return 1
 		}
 		if store.IsPoolSyntax(*setFlag) {
-			if strings.TrimSpace(*protocolFlag) != "" {
-				fmt.Fprintln(os.Stderr, "--protocol applies to concrete models, not @pool references")
+			if strings.TrimSpace(*protocolFlag) != "" || maxConcurrency != nil {
+				fmt.Fprintln(os.Stderr, "--protocol and --max-concurrency apply to concrete models, not @pool references")
 				return 2
 			}
 			members, _, _, perr := store.ExpandModelCandidates(cfg, *setFlag)
@@ -293,7 +328,7 @@ func runModels(args []string) int {
 			fmt.Fprintln(os.Stderr, err)
 			return 2
 		}
-		if err := saveModelSelection(cfg, revision, target, *setFlag, strings.TrimSpace(*protocolFlag), strings.TrimSpace(*effortFlag)); err != nil {
+		if err := saveModelSelection(cfg, revision, target, *setFlag, strings.TrimSpace(*protocolFlag), strings.TrimSpace(*effortFlag), maxConcurrency); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
 		}
@@ -339,7 +374,7 @@ func runModels(args []string) int {
 		fmt.Fprintln(os.Stderr, "invalid selection")
 		return 2
 	}
-	if err := saveModelSelection(cfg, revision, target, models[choice-1].ID, strings.TrimSpace(*protocolFlag), strings.TrimSpace(*effortFlag)); err != nil {
+	if err := saveModelSelection(cfg, revision, target, models[choice-1].ID, strings.TrimSpace(*protocolFlag), strings.TrimSpace(*effortFlag), maxConcurrency); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
