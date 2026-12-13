@@ -242,3 +242,58 @@ func TestPRPreviewDoesNotPromiseAutomaticReview(t *testing.T) {
 		t.Fatal("stale draft reused")
 	}
 }
+
+func TestPRPreviewDecisionUsesPolicyAndDiscoveryLabels(t *testing.T) {
+	for _, lang := range []string{"zh", "en", "ja"} {
+		m, f := prPreviewFixture(t, lang)
+		pr := f.prs[1]
+		v := ui.NewTester(func(c *ui.Context) { m.prCurrentDecision(c, pr) }, 480, 320)
+		if v.HasText(m.Text("prCurrent")+":") || v.HasText(m.Text("serviceUnknownVersion")) {
+			t.Errorf("%s empty action: %q", lang, v.Texts())
+		}
+		for _, reason := range []policy.Reason{"scan_unverified", "partial_discovery", "persistence_failed"} {
+			pr.Reason = reason
+			v.Frame()
+			want := m.Text("discovery_" + string(reason))
+			if want == "" || !v.HasText(m.Text("prCurrent")+": "+want) || v.HasText(string(reason)) {
+				t.Errorf("%s %s: %q", lang, reason, v.Texts())
+			}
+		}
+		pr.Reason = "future_hold"
+		v.Frame()
+		if !v.HasText(m.Text("prCurrent") + ": future_hold") {
+			t.Errorf("lost unknown reason: %q", v.Texts())
+		}
+	}
+}
+
+func TestPRPreviewHighlightsOnlyComparableValues(t *testing.T) {
+	m, f := prPreviewFixture(t, "en")
+	result := m.comparePR(m.prPreviewSnapshot(), f.prs[0], false)
+	// Render just the comparison. Only changed cells may use the accent,
+	// regardless of whether a header or one-sided error is visible.
+	check := func(wantAccent bool) {
+		t.Helper()
+		var accent ui.Color
+		v := ui.NewTester(func(c *ui.Context) {
+			accent = pal(c).Accent
+			m.renderPRComparison(c, result)
+		}, 540, 680)
+		img := v.Image()
+		hasAccent := false
+		for i := 0; i < len(img.Pix); i += 4 {
+			if img.Pix[i] == accent.R && img.Pix[i+1] == accent.G && img.Pix[i+2] == accent.B && img.Pix[i+3] == accent.A {
+				hasAccent = true
+				break
+			}
+		}
+		if hasAccent != wantAccent {
+			t.Errorf("accent present = %v, want %v: %q", hasAccent, wantAccent, v.Texts())
+		}
+	}
+	check(false)
+	result.draft.Model.Value = "modified-model"
+	check(true)
+	result.applied, result.appliedErr = runPreview{}, errors.New("bad config")
+	check(false)
+}

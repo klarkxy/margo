@@ -113,9 +113,12 @@ func (m *Model) prCurrentDecision(c *ui.Context, pr engine.PRView) {
 		role = m.roleLabel(a)
 	}
 	ui.Text(c, author+" · "+role+" · "+pr.Head[:min(len(pr.Head), 8)]).FontSize(12).TextColor(colors.TextMuted)
-	status := []string{m.discoveryLabel(string(pr.Action))}
+	var status []string
+	if pr.Action != "" {
+		status = append(status, m.discoveryLabel(string(pr.Action)))
+	}
 	if pr.Reason != "" {
-		reason := string(pr.Reason)
+		reason := m.discoveryLabel(string(pr.Reason))
 		if ex, ok := reasonExplanations[pr.Reason]; ok {
 			reason = m.Text(ex.key)
 		}
@@ -124,7 +127,9 @@ func (m *Model) prCurrentDecision(c *ui.Context, pr engine.PRView) {
 	if !pr.At.IsZero() {
 		status = append(status, pr.At.Local().Format(time.DateTime))
 	}
-	ui.Text(c, m.Text("prCurrent")+": "+strings.Join(status, " · ")).FontSize(12).TextColor(colors.Text)
+	if len(status) > 0 {
+		ui.Text(c, m.Text("prCurrent")+": "+strings.Join(status, " · ")).FontSize(12).TextColor(colors.Text)
+	}
 }
 
 func (m *Model) renderPRComparison(c *ui.Context, result prCompareResult) {
@@ -156,21 +161,21 @@ func (m *Model) renderPRComparison(c *ui.Context, result prCompareResult) {
 				}
 			})
 		}
-		line := func(a, b previewRow) {
+		line := func(a, b previewRow, compare bool) {
 			ui.Row(c).FillWidth().AlignItems(ui.Start).Gap(8).Children(func() {
 				ui.Text(c, a.label).Width(82).FontSize(12).TextColor(colors.TextMuted)
 				if result.appliedErr == nil {
 					cell(a, false)
 				}
 				if result.draftErr == nil {
-					cell(b, a != b)
+					cell(b, compare && a != b)
 				}
 			})
 		}
-		line(previewRow{value: m.Text("prApplied")}, previewRow{value: m.Text("prDraft")})
+		line(previewRow{value: m.Text("prApplied")}, previewRow{value: m.Text("prDraft")}, false)
 		for i, a := range applied {
 			ui.Box(c).FillWidth().Height(1).Background(colors.Border)
-			line(a, draft[i])
+			line(a, draft[i], result.appliedErr == nil && result.draftErr == nil)
 		}
 	})
 }
