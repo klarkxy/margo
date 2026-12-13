@@ -905,6 +905,9 @@ func (m *Model) finishCfgFieldEdit(entry *cfgFieldEdit, value string) {
 }
 
 func (m *Model) flushUnmountedCfgFields() {
+	if m.openRepoPath != "" && (m.ActivePage() != PageRepos || m.repoTab != reposList) {
+		m.openRepoPath = ""
+	}
 	for key, entry := range m.cfgActiveFields {
 		if entry.seen {
 			continue

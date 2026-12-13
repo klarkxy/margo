@@ -712,11 +712,8 @@ func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
 						pathButton.Children(func() {
 							ui.Text(c, repo.Path).FontSize(12).TextColor(pal.TextDim).MaxLines(1).Ellipsis("...")
 						})
-						if pathButton.Clicked() {
-							if m.editingRepoPaths == nil {
-								m.editingRepoPaths = map[string]bool{}
-							}
-							m.editingRepoPaths[repoKey] = true
+						if pathButton.Clicked() && repo.EffectiveWatchMode() == store.RepoWatchInclude {
+							m.openRepoPath = repoKey
 						}
 					}
 				})
@@ -750,18 +747,31 @@ func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
 				}
 				ui.Text(c, m.Text(key)).FontSize(12).TextColor(pal.TextMuted)
 			}
-			if repo != nil && repo.EffectiveWatchMode() == store.RepoWatchInclude && (m.cfgForm.repoNeedsPath(*repo) || m.editingRepoPaths[repoKey]) {
+			if repo != nil && repo.EffectiveWatchMode() == store.RepoWatchInclude && (m.openRepoPath == repoKey || m.cfgForm.repoNeedsPath(*repo) || m.editingRepoPaths[repoKey]) {
 				repoName := row.Name
 				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.End).Wrap().Children(func() {
-					pathField := m.cfgField(c, "repo.path."+repoKey, "", &repo.Path, m.Text("cfgRepoPath"), func() {
-						m.finishRepoPathEditByName(repoName)
+					fieldKey := "repo.path." + repoKey
+					wasFocused := m.cfgActiveFields[fieldKey] != nil
+					pathField := m.cfgField(c, fieldKey, "", &repo.Path, m.Text("cfgRepoPath"), func() {
+						if m.editingRepoPaths[repoKey] {
+							m.finishRepoPathEditByName(repoName)
+						} else {
+							m.closeRepoPathEditor(repoKey)
+						}
 					})
-					m.browseRepository(c, repoName, repo.Path, false)
+					browsing := m.browseRepository(c, repoName, repo.Path, false)
 					if pathField.Changed() {
+						m.openRepoPath = ""
 						if m.editingRepoPaths == nil {
 							m.editingRepoPaths = map[string]bool{}
 						}
 						m.editingRepoPaths[repoKey] = true
+					}
+					if !m.cfgForm.repoNeedsPath(*repo) {
+						collapse := uiButtonSmall(c, m.Text("pickerCollapse"), btnSecondary).Disabled(m.folderResult != nil)
+						if collapse.Clicked() || wasFocused && !pathField.Focused() && !browsing {
+							m.closeRepoPathEditor(repoKey)
+						}
 					}
 				})
 				m.repoPathNotice(c, pal, row.Name, repo.Path)
@@ -771,10 +781,7 @@ func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
 						ui.Text(c, repo.Path).FontSize(12).TextColor(pal.TextMuted)
 					}
 					if uiButtonSmall(c, m.Text("cfgRepoPath"), btnSecondary).Clicked() {
-						if m.editingRepoPaths == nil {
-							m.editingRepoPaths = map[string]bool{}
-						}
-						m.editingRepoPaths[repoKey] = true
+						m.openRepoPath = repoKey
 					}
 				})
 				m.repoPathNotice(c, pal, row.Name, repo.Path)

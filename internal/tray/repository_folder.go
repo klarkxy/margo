@@ -16,12 +16,28 @@ type folderSelection struct {
 	err                 error
 }
 
+func (m *Model) closeRepoPathEditor(key string) {
+	if m.openRepoPath == key {
+		m.openRepoPath = ""
+	}
+	delete(m.cfgActiveFields, "repo.path."+key)
+	if m.editingRepoPaths[key] {
+		delete(m.editingRepoPaths, key)
+		m.reconcileConfigDirty()
+	}
+}
+
 // The native modal is invoked off the render stack. Only the UI goroutine
 // mutates the form, after matching the result to its original draft and target.
-func (m *Model) browseRepository(c *ui.Context, name, previous string, adding bool) {
+// Report interaction with Browse so field blur cannot unmount it mid-click.
+func (m *Model) browseRepository(c *ui.Context, name, previous string, adding bool) bool {
 	pick := m.PickRepoDirectory
-	if pick == nil || !uiButtonSmall(c, m.Text("pickerBrowse"), btnSecondary).Disabled(m.folderResult != nil).Clicked() {
-		return
+	if pick == nil {
+		return false
+	}
+	button := uiButtonSmall(c, m.Text("pickerBrowse"), btnSecondary).Disabled(m.folderResult != nil)
+	if !button.Clicked() {
+		return button.Pressed() || button.Focused()
 	}
 	result := folderSelection{key: store.RepoKey(name), previous: previous, adding: adding, edit: m.cfgEditRev, revision: m.cfgRevision}
 	done := make(chan folderSelection, 1)
@@ -34,6 +50,7 @@ func (m *Model) browseRepository(c *ui.Context, name, previous string, adding bo
 			redraw()
 		}
 	}()
+	return true
 }
 
 func (m *Model) consumeFolderSelection() {
@@ -47,12 +64,9 @@ func (m *Model) consumeFolderSelection() {
 			_ = m.record(fmt.Errorf("%s", m.Text("pickerFailed")))
 			return
 		}
-		if result.path == "" {
-			return
-		}
 		f := &m.cfgForm
 		if result.adding {
-			if m.manualRepoOpen && store.RepoKey(pickerRepoName(f.NewRepoName)) == result.key && f.NewRepoPath == result.previous && f.newRepoNeedsPath(result.key) {
+			if result.path != "" && m.manualRepoOpen && store.RepoKey(pickerRepoName(f.NewRepoName)) == result.key && f.NewRepoPath == result.previous && f.newRepoNeedsPath(result.key) {
 				f.NewRepoPath = result.path
 				m.cfgEditRev++
 			}
@@ -60,9 +74,14 @@ func (m *Model) consumeFolderSelection() {
 		}
 		repo := store.FindRepo(store.Config{Repos: f.Repos}, result.key)
 		if repo != nil && repo.Path == result.previous && repo.EffectiveWatchMode() == store.RepoWatchInclude {
+			if result.path == "" || result.path == repo.Path {
+				if !f.repoNeedsPath(*repo) {
+					m.closeRepoPathEditor(result.key)
+				}
+				return
+			}
 			repo.Path = result.path
-			delete(m.editingRepoPaths, result.key)
-			delete(m.cfgActiveFields, "repo.path."+result.key)
+			m.closeRepoPathEditor(result.key)
 			m.stageConfigEdit()
 		}
 	default:

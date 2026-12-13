@@ -8,6 +8,7 @@ func init() {
 		"pickerBlockers":      {"定位阻塞项", "Show blockers", "問題箇所へ"},
 		"pickerLocate":        {"查看仓库", "View repository", "リポジトリを表示"},
 		"pickerManual":        {"仍可手动输入仓库。", "You can still enter a repository manually.", "手入力もできます。"},
+		"pickerCollapse":      {"收起", "Collapse", "閉じる"},
 		"pickerBrowse":        {"选择目录", "Browse…", "フォルダー選択"},
 		"pickerUnverified":    {"远端未验证，请确认目录对应 %s。", "Remote unverified. Check that this folder is for %s.", "リモート未確認。%s のフォルダーか確認してください。"},
 		"pickerDifferent":     {"目录名与仓库名不同，远端未验证。请确认此目录对应 %s。", "The folder name differs. The remote is unverified. Check that this is a clone of %s.", "フォルダー名が異なります。リモート未確認のため、%s のクローンか確認してください。"},

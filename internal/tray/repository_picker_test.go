@@ -351,3 +351,97 @@ func TestPickerFolderCollapseForgetsActiveEditor(t *testing.T) {
 		t.Fatal("folder selection did not stage just the binding")
 	}
 }
+
+func TestPickerOptionalPathIdleExit(t *testing.T) {
+	for _, exit := range []string{"collapse", "blur", "browseCancel", "browseFromField", "navigate", "enter", "otherDraft"} {
+		t.Run(exit, func(t *testing.T) {
+			const name = "klarkxy/margo"
+			m, f := repoPickerFixture(t, discoveryF58(true))
+			m.manualRepoOpen = false
+			m.openRepoList(name)
+			m.cfgBase.Repos = []store.RepoConfig{{Name: name, WatchMode: store.RepoWatchInclude}}
+			m.cfgForm = newConfigForm(m.cfgBase)
+			if exit == "otherDraft" {
+				m.cfgForm.LimitPerDay = "23"
+				m.stageConfigEdit()
+			}
+			dirty, edit, draft := m.cfgDirty, m.cfgEditRev, m.cfgDraftRev
+			picked := false
+			m.PickRepoDirectory = func(string) (string, error) {
+				if exit == "browseFromField" {
+					return "/chosen", nil
+				}
+				return "", nil
+			}
+			v := ui.NewTester(m.View, 1164, 1100)
+			click := func(key string) {
+				t.Helper()
+				if err := v.Click(m.Text(key)); err != nil {
+					t.Fatal(err)
+				}
+				v.Frame()
+			}
+			click("cfgRepoPath")
+			if !v.HasText(m.Text("pickerBrowse")) {
+				t.Fatal("path editor did not open")
+			}
+			switch exit {
+			case "collapse", "otherDraft":
+				click("pickerCollapse")
+			case "navigate":
+				click("navConfig")
+				if m.hasIncompleteWatchedRepo() {
+					t.Fatal("navigation left a path gate")
+				}
+				click("navRepos")
+			case "blur", "enter":
+				clickTestFieldPlaceholder(t, v, m.Text("cfgRepoPath"))
+				if exit == "blur" {
+					click("manualAddToggle")
+				} else {
+					v.Key(0, ui.KeyEnter)
+					v.Frame()
+				}
+			case "browseCancel", "browseFromField":
+				if exit == "browseFromField" {
+					clickTestFieldPlaceholder(t, v, m.Text("cfgRepoPath"))
+				}
+				click("pickerBrowse")
+				waitPhaseB(t, func() bool { v.Frame(); return m.folderResult == nil })
+				picked = exit == "browseFromField"
+			}
+			v.Frame()
+			if m.hasIncompleteWatchedRepo() || m.editingRepoPaths[name] || m.cfgActiveFields["repo.path."+name] != nil || v.HasText(m.Text("pickerBrowse")) || f.saveCalls != 0 {
+				t.Fatal("path editor stayed active or blocked auto-post")
+			}
+			if picked {
+				if !m.cfgDirty || m.cfgForm.Repos[0].Path != "/chosen" {
+					t.Fatal("blur swallowed browse selection")
+				}
+				return
+			}
+			if m.cfgForm.Repos[0].Path != "" || m.cfgDirty != dirty || m.cfgEditRev != edit || m.cfgDraftRev != draft || v.HasText(m.Text("cfgPendingChanges")) != dirty {
+				t.Fatal("idle exit altered draft or pending status")
+			}
+			if dirty && m.cfgForm.LimitPerDay != "23" {
+				t.Fatal("unrelated edit lost")
+			}
+		})
+	}
+}
+
+func TestPickerRequiredPathStaysBlockedOnCancel(t *testing.T) {
+	m, f := repoPickerFixture(t, discoveryF58(true))
+	m.manualRepoOpen = false
+	m.openRepoList("outside/app")
+	m.cfgForm.Repos = []store.RepoConfig{{Name: "outside/app", WatchMode: store.RepoWatchInclude}}
+	m.PickRepoDirectory = func(string) (string, error) { return "", nil }
+	v := ui.NewTester(m.View, 1164, 1100)
+	if err := v.Click(m.Text("pickerBrowse")); err != nil {
+		t.Fatal(err)
+	}
+	waitPhaseB(t, func() bool { v.Frame(); return m.folderResult == nil })
+	if !m.hasIncompleteWatchedRepo() || !v.HasText(m.Text("cfgRepoPathNeeded")) || v.HasText(m.Text("pickerCollapse")) || f.saveCalls != 0 {
+		t.Fatal("required path gate bypassed")
+	}
+}
