@@ -60,14 +60,21 @@ func ClassifyPR(key state.PRKey, pr gh.PR, err error) ProbedPR {
 	return ProbedPR{State: ProbeUnknown, Reason: "invalid_state"}
 }
 
+type identityPullsCache struct {
+	Reviewer string `json:"reviewer"`
+	gh.PullsCache
+}
+
 type RepoPulls struct {
-	Repo     string
-	Owner    string
-	RepoName string
-	Config   store.RepoConfig
-	Pulls    []gh.Pull
-	Err      error
-	Skipped  bool
+	AttemptedAt time.Time
+	Reviewer    string
+	Repo        string
+	Owner       string
+	RepoName    string
+	Config      store.RepoConfig
+	Pulls       []gh.Pull
+	Err         error
+	Skipped     bool
 
 	OldCacheText string
 	UpdatedCache gh.PullsCache
@@ -92,14 +99,23 @@ func (w *Watcher) FetchPulls(ctx context.Context, repoCfg store.RepoConfig) Repo
 	if ghClient == nil {
 		return RepoPulls{Config: repoCfg, Repo: repo, Owner: owner, RepoName: repoName, Err: errors.New("github client not configured")}
 	}
+	ctx = w.readContext(ctx)
+	w.mu.Lock()
+	reviewer := w.user
+	previous := w.discovery.scans[repo]
+	w.mu.Unlock()
 	cache := gh.PullsCache{}
 	var oldCacheText string
-	if w.pulls != nil {
+	if w.pulls != nil && previous.State != "blocked" {
 		if text, err := w.pulls.GetPullsCache(repo); err == nil && text != "" {
 			oldCacheText = text
-			_ = json.Unmarshal([]byte(text), &cache)
+			var saved identityPullsCache
+			if json.Unmarshal([]byte(text), &saved) == nil && reviewer != "" && strings.EqualFold(saved.Reviewer, reviewer) {
+				cache = saved.PullsCache
+			}
 		}
 	}
+	at := w.now()
 	pulls, updatedCache, err := ghClient.ListOpenPulls(ctx, owner, repoName, cache)
 	return RepoPulls{
 		Config:       repoCfg,
@@ -107,6 +123,8 @@ func (w *Watcher) FetchPulls(ctx context.Context, repoCfg store.RepoConfig) Repo
 		Owner:        owner,
 		RepoName:     repoName,
 		OldCacheText: oldCacheText,
+		Reviewer:     reviewer,
+		AttemptedAt:  at,
 		Pulls:        pulls,
 		UpdatedCache: updatedCache,
 		Err:          err,
@@ -125,7 +143,16 @@ func (w *Watcher) SavePullsCache(res RepoPulls) error {
 	if w.pulls == nil {
 		return nil
 	}
-	text, err := json.Marshal(res.UpdatedCache)
+	if res.Err != nil || res.Skipped {
+		return nil
+	}
+	w.mu.Lock()
+	current := strings.EqualFold(w.user, res.Reviewer)
+	w.mu.Unlock()
+	if !current {
+		return nil
+	}
+	text, err := json.Marshal(identityPullsCache{res.Reviewer, res.UpdatedCache})
 	if err != nil {
 		return err
 	}
@@ -148,94 +175,62 @@ func (w *Watcher) FetchAllPulls(ctx context.Context, repos []store.RepoConfig, o
 		}
 		return ghClient.RateLimit()
 	}
-	blocked := make([]bool, len(repos))
-	unblocked := 0
-	for i, repoCfg := range repos {
-		if w.AccessBlocked(repoCfg.Name) {
-			blocked[i] = true
-		} else {
-			unblocked++
+	var queue []int
+	w.mu.Lock()
+	for i, repo := range repos {
+		if !w.repoAccess[store.RepoKey(repo.Name)].Blocked {
+			queue = append(queue, i)
 		}
 	}
-	if unblocked == 0 {
-		return results, fetched
+	slices.SortFunc(queue, func(i, j int) int {
+		a, b := store.RepoKey(repos[i].Name), store.RepoKey(repos[j].Name)
+		first, second := w.discovery.scans[a], w.discovery.scans[b]
+		untriedA, untriedB := first.State == "not_attempted" || first.LastAttemptAt.IsZero(), second.State == "not_attempted" || second.LastAttemptAt.IsZero()
+		if untriedA != untriedB {
+			if untriedA {
+				return -1
+			}
+			return 1
+		}
+		if cmp := first.LastAttemptAt.Compare(second.LastAttemptAt); cmp != 0 {
+			return cmp
+		}
+		return strings.Compare(a, b)
+	})
+	w.mu.Unlock()
+	workers := min(len(queue), maxPollConcurrency)
+	if remaining, reset, ok := rateLimit(); ok && reset.After(w.now()) {
+		workers = min(workers, max(0, remaining-10))
 	}
-	if len(repos) == 1 {
-		for i, repoCfg := range repos {
-			if blocked[i] {
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			for ctx.Err() == nil {
+				idx := int(next.Add(1) - 1)
+				if idx >= len(queue) {
+					return
+				}
+				if remaining, reset, ok := rateLimit(); ok && remaining <= 10 && reset.After(w.now()) {
+					return
+				}
+				i := queue[idx]
+				results[i] = w.FetchPulls(ctx, repos[i])
+				fetched[i] = true
+			}
+		})
+	}
+	wg.Wait()
+	if remaining, reset, ok := rateLimit(); ok && remaining <= 10 && reset.After(w.now()) {
+		for _, i := range queue {
+			if fetched[i] {
 				continue
 			}
-			if remaining, reset, ok := rateLimit(); ok && remaining < 10 && reset.After(w.now()) {
-				if outcome != nil {
-					outcome.Summary.SkippedRepos++
-					outcome.RateLimited(reset, w.now())
-				}
-				results[i] = RepoPulls{Config: repoCfg, Repo: strings.ToLower(repoCfg.Name), Skipped: true}
-				fetched[i] = true
-				break
-			}
-			results[i] = w.FetchPulls(ctx, repoCfg)
-			fetched[i] = true
-		}
-		return results, fetched
-	}
-	workers := maxPollConcurrency
-	if unblocked < workers {
-		workers = unblocked
-	}
-	var gateReset time.Time
-	if remaining, reset, ok := rateLimit(); ok && reset.After(w.now()) {
-		budget := remaining - 10
-		if budget <= 0 {
-			workers = 0
-			gateReset = reset
-		} else if budget < workers {
-			workers = budget
-		}
-	}
-	if workers > 0 {
-		var nextIdx atomic.Int64
-		var rateLimited atomic.Bool
-		var gateOnce sync.Once
-		var wg sync.WaitGroup
-		for range workers {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				for {
-					if ctx.Err() != nil || rateLimited.Load() {
-						return
-					}
-					i := int(nextIdx.Add(1) - 1)
-					if i >= len(repos) {
-						return
-					}
-					if blocked[i] {
-						continue
-					}
-					if remaining, reset, ok := rateLimit(); ok && remaining < 10 && reset.After(w.now()) {
-						gateOnce.Do(func() {
-							gateReset = reset
-							rateLimited.Store(true)
-						})
-						return
-					}
-					results[i] = w.FetchPulls(ctx, repos[i])
-					fetched[i] = true
-				}
-			}()
-		}
-		wg.Wait()
-	}
-	for i := range results {
-		if !fetched[i] && !blocked[i] && !gateReset.IsZero() {
 			if outcome != nil {
 				outcome.Summary.SkippedRepos++
-				outcome.RateLimited(gateReset, w.now())
+				outcome.RateLimited(reset, w.now())
 			}
-			results[i].Skipped = true
-			results[i].Config = repos[i]
-			results[i].Repo = strings.ToLower(repos[i].Name)
+			results[i] = RepoPulls{Skipped: true, Config: repos[i], Repo: store.RepoKey(repos[i].Name)}
 			fetched[i] = true
 		}
 	}
@@ -320,14 +315,17 @@ func (w *Watcher) Scope(cfg store.Config, repo string) policy.RepoScope {
 		hold = true
 	}
 	return policy.RepoScope{
-		Watched:     w.configuredWatchRepoLocked(cfg, repo),
-		Blocked:     status.Blocked,
-		Hold:        hold,
-		WriteReview: status.WriteReview == gh.AccessAvailable,
+		AutoHoldReason: w.autoHoldLocked(key),
+		Watched:        w.configuredWatchRepoLocked(cfg, repo),
+		Blocked:        status.Blocked,
+		Hold:           hold,
+		WriteReview:    status.WriteReview == gh.AccessAvailable,
 	}
 }
 
 func (w *Watcher) ProbePRs(ctx context.Context, keys []state.PRKey) map[state.PRKey]ProbedPR {
+	ctx, cancel := context.WithTimeout(w.readContext(ctx), w.probeReserve)
+	defer cancel()
 	if len(keys) == 0 {
 		return nil
 	}

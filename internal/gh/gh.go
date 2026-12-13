@@ -39,13 +39,15 @@ type Client struct {
 
 	mu            sync.Mutex
 	rateRemaining int
+	activeReads   int
 	rateReset     time.Time
 	rateOK        bool
 
-	affiliatedMu sync.Mutex
-	affiliated   []Repo
-	affiliatedAt time.Time
-	affiliatedTk string
+	affiliatedMu         sync.Mutex
+	affiliated           RepoSource
+	affiliatedLogin      string
+	affiliatedGeneration uint64
+	affiliatedTk         string
 }
 
 type APIError struct {
@@ -283,6 +285,10 @@ func (c *Client) recordRateLimit(header http.Header) {
 		}
 	}
 	c.mu.Lock()
+	if c.rateOK && reset.Equal(c.rateReset) && !reset.IsZero() && remaining > c.rateRemaining {
+		c.mu.Unlock()
+		return
+	}
 	c.rateRemaining = remaining
 	c.rateReset = reset
 	c.rateOK = true
@@ -297,6 +303,9 @@ func (c *Client) currentToken() string {
 
 func (c *Client) setToken(token string) {
 	c.mu.Lock()
+	if c.Token != token {
+		c.rateOK = false
+	}
 	c.Token = token
 	c.mu.Unlock()
 }
@@ -458,7 +467,31 @@ func parseAPIError(method, path string, status int, header http.Header, data []b
 }
 
 func (c *Client) doRaw(ctx context.Context, method, path string, payload any, headers map[string]string) (int, http.Header, []byte, error) {
-	return c.doRawTracked(ctx, method, path, payload, headers, nil)
+	if limits, ok := ctx.Value(limitsKey{}).(readLimits); ok && (method == http.MethodGet || path == "/graphql") {
+		if method == http.MethodGet {
+			if err := c.reserveRead(limits.now()); err != nil {
+				return 0, nil, nil, err
+			}
+			defer c.finishRead()
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, limits.timeout)
+		defer cancel()
+	}
+	status, header, data, err := c.doRawTracked(ctx, method, path, payload, headers, nil)
+	if _, limited := ctx.Value(limitsKey{}).(readLimits); limited && method == http.MethodGet && (status == http.StatusTooManyRequests || status == http.StatusForbidden) {
+		if retry := parseAPIError(method, path, status, header, data, c.currentToken()).RetryAfter; retry > 0 {
+			reset := readTime(ctx).Add(retry)
+			c.mu.Lock()
+			if !c.rateOK || c.rateRemaining > 10 || reset.After(c.rateReset) {
+				c.rateRemaining = 0
+				c.rateOK = true
+				c.rateReset = reset
+			}
+			c.mu.Unlock()
+		}
+	}
+	return status, header, data, err
 }
 
 func (c *Client) doRawTracked(ctx context.Context, method, path string, payload any, headers map[string]string, attempted *bool) (int, http.Header, []byte, error) {
@@ -872,6 +905,7 @@ type Pull struct {
 }
 
 type PullsPage struct {
+	Path  string `json:"path,omitempty"`
 	ETag  string `json:"etag"`
 	Next  string `json:"next,omitempty"`
 	Pulls []Pull `json:"pulls"`
@@ -948,6 +982,7 @@ func (c *Client) ListOpenPulls(ctx context.Context, owner, repo string, cache Pu
 	}
 	path := fmt.Sprintf("/repos/%s/%s/pulls?state=open&per_page=100", url.PathEscape(owner), url.PathEscape(repo))
 	var pulls []Pull
+	seen := map[int]bool{}
 	updated := PullsCache{Version: 1}
 	for pageIndex := 0; path != ""; pageIndex++ {
 		headers := map[string]string{}
@@ -955,7 +990,7 @@ func (c *Client) ListOpenPulls(ctx context.Context, owner, repo string, cache Pu
 		hasCache := false
 		if pageIndex < len(cache.Pages) {
 			candidate := cache.Pages[pageIndex]
-			valid := true
+			valid := candidate.ETag != "" && candidate.Path == path && nextPage(candidate.Next, pageIndex+2) && (candidate.Next == "") == (pageIndex+1 == len(cache.Pages))
 			for _, pull := range candidate.Pulls {
 				if pull.Number == 0 || pull.HeadSHA == "" {
 					valid = false
@@ -974,7 +1009,13 @@ func (c *Client) ListOpenPulls(ctx context.Context, owner, repo string, cache Pu
 		if err != nil {
 			return nil, inputCache, err
 		}
-		page := PullsPage{}
+		if status == http.StatusNotModified && !hasCache {
+			status, header, data, err = c.doRaw(ctx, http.MethodGet, path, nil, nil)
+			if err != nil {
+				return nil, inputCache, err
+			}
+		}
+		page := PullsPage{Path: path}
 		next := linkNext(header)
 		switch {
 		case status == http.StatusNotModified && hasCache:
@@ -990,6 +1031,9 @@ func (c *Client) ListOpenPulls(ctx context.Context, owner, repo string, cache Pu
 			if err := json.Unmarshal(data, &payload); err != nil {
 				return nil, inputCache, fmt.Errorf("decode GitHub response: %w", err)
 			}
+			if payload == nil {
+				return nil, inputCache, errors.New("invalid null pull page")
+			}
 			page.ETag = header.Get("ETag")
 			page.Next = next
 			for _, item := range payload {
@@ -1000,7 +1044,15 @@ func (c *Client) ListOpenPulls(ctx context.Context, owner, repo string, cache Pu
 		default:
 			return nil, inputCache, parseAPIError(http.MethodGet, path, status, header, data, c.currentToken())
 		}
-		pulls = append(pulls, page.Pulls...)
+		if !nextPage(next, pageIndex+2) {
+			return nil, inputCache, fmt.Errorf("invalid next pull page after %d", pageIndex+1)
+		}
+		for _, pull := range page.Pulls {
+			if !seen[pull.Number] {
+				pulls = append(pulls, pull)
+				seen[pull.Number] = true
+			}
+		}
 		updated.Pages = append(updated.Pages, page)
 		path = next
 	}
@@ -1071,12 +1123,8 @@ type Repo struct {
 // through /orgs/{owner}/repos and the token owner's own account through
 // /user/repos, both of which include the private repositories the token can
 // see.
-func (c *Client) ownerReposPath(ctx context.Context, owner string) (string, error) {
+func (c *Client) ownerReposPath(ctx context.Context, owner, login string) (string, error) {
 	escaped := url.PathEscape(owner)
-	login, err := c.CurrentUser(ctx)
-	if err != nil {
-		return "", fmt.Errorf("probe token identity before listing %q repositories: %w", owner, err)
-	}
 	if strings.EqualFold(login, owner) {
 		return "/user/repos?type=owner&per_page=100", nil
 	}
@@ -1090,98 +1138,6 @@ func (c *Client) ownerReposPath(ctx context.Context, owner string) (string, erro
 		return fmt.Sprintf("/orgs/%s/repos?type=all&per_page=100", escaped), nil
 	}
 	return fmt.Sprintf("/users/%s/repos?type=owner&per_page=100", escaped), nil
-}
-
-// Unions the owner-type endpoint, which covers public repositories whether
-// or not the token is affiliated with them, with /user/repos filtered to
-// the owner, which covers every private repository the token can access.
-func (c *Client) ListOwnerRepos(ctx context.Context, owner string) ([]Repo, bool, error) {
-	path, err := c.ownerReposPath(ctx, owner)
-	if err != nil {
-		return nil, false, err
-	}
-	publicList, err := c.listReposAt(ctx, path)
-	if err != nil {
-		return nil, false, err
-	}
-	affiliated, err := c.affiliatedRepos(ctx)
-	if err != nil {
-		return nil, false, err
-	}
-	seen := map[string]bool{}
-	var repos []Repo
-	prefix := strings.ToLower(owner) + "/"
-	for _, list := range [][]Repo{publicList, affiliated} {
-		for _, repo := range list {
-			key := strings.ToLower(repo.FullName)
-			if !strings.HasPrefix(key, prefix) || seen[key] {
-				continue
-			}
-			seen[key] = true
-			repos = append(repos, repo)
-		}
-	}
-	return repos, true, nil
-}
-
-func (c *Client) InvalidateAffiliatedRepos() {
-	c.affiliatedMu.Lock()
-	c.affiliated = nil
-	c.affiliatedMu.Unlock()
-}
-
-func (c *Client) affiliatedRepos(ctx context.Context) ([]Repo, error) {
-	token := c.currentToken()
-	c.affiliatedMu.Lock()
-	cached := c.affiliated
-	cachedAt := c.affiliatedAt
-	cachedToken := c.affiliatedTk
-	c.affiliatedMu.Unlock()
-	if cached != nil && cachedToken == token && time.Since(cachedAt) < 5*time.Minute {
-		return cached, nil
-	}
-	repos, err := c.listReposAt(ctx, "/user/repos?affiliation=owner,collaborator,organization_member&per_page=100")
-	if err != nil {
-		return nil, err
-	}
-	if repos == nil {
-		repos = []Repo{}
-	}
-	c.affiliatedMu.Lock()
-	c.affiliated = repos
-	c.affiliatedAt = time.Now()
-	c.affiliatedTk = c.currentToken()
-	c.affiliatedMu.Unlock()
-	return repos, nil
-}
-
-func (c *Client) listReposAt(ctx context.Context, path string) ([]Repo, error) {
-	var repos []Repo
-	for path != "" {
-		status, header, data, err := c.doRaw(ctx, http.MethodGet, path, nil, nil)
-		if err != nil {
-			return nil, err
-		}
-		if status < 200 || status >= 300 {
-			return nil, parseAPIError(http.MethodGet, path, status, header, data, c.currentToken())
-		}
-		var payload []struct {
-			Name     string `json:"name"`
-			FullName string `json:"full_name"`
-			Fork     bool   `json:"fork"`
-			Archived bool   `json:"archived"`
-			Disabled bool   `json:"disabled"`
-			Private  bool   `json:"private"`
-		}
-		if err := json.Unmarshal(data, &payload); err != nil {
-			return nil, fmt.Errorf("decode GitHub response: %w", err)
-		}
-		for _, item := range payload {
-			repos = append(repos, Repo{Name: item.Name, FullName: item.FullName, Fork: item.Fork, Archived: item.Archived, Disabled: item.Disabled, Private: item.Private})
-		}
-		path = linkNext(header)
-	}
-	return repos, nil
 }
 
 func (c *Client) CurrentUser(ctx context.Context) (string, error) {

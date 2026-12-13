@@ -47,10 +47,34 @@ type AccessCheck struct {
 	client          *Client
 	token           string
 	login           string
+	affiliatedOnce  sync.Once
+	listed          atomic.Bool
+	affiliated      RepoSource
 	inviteMu        sync.Mutex
 	invitations     map[string]accessInvite
 	invitesComplete bool
 	rateLimited     atomic.Bool
+}
+
+func (a *AccessCheck) Valid() bool { return a.login != "" && a.token == a.client.currentToken() }
+
+// Invitations loads all pages once for the round, even when no repository
+// was visible to the primary or affiliated endpoints.
+func (a *AccessCheck) Invitations(ctx context.Context) ([]string, bool) {
+	if !a.Valid() {
+		return nil, false
+	}
+	a.invitation(ctx, "")
+	a.inviteMu.Lock()
+	defer a.inviteMu.Unlock()
+	if a.invitations == nil {
+		a.invitations = map[string]accessInvite{}
+	}
+	var names []string
+	for name := range a.invitations {
+		names = append(names, name)
+	}
+	return names, a.invitesComplete
 }
 
 func (a *AccessCheck) RateLimited() bool { return a.rateLimited.Load() }

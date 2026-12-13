@@ -81,10 +81,11 @@ const (
 )
 
 type RepoScope struct {
-	Watched     bool
-	Blocked     bool
-	Hold        bool
-	WriteReview bool
+	AutoHoldReason string
+	Watched        bool
+	Blocked        bool
+	Hold           bool
+	WriteReview    bool
 }
 
 type Observation struct {
@@ -372,6 +373,10 @@ func Decide(in Input) Decision {
 		d.Stop = StopWatch
 		return d
 	}
+	if in.Repo.AutoHoldReason != "" {
+		d.Action, d.Reason = ActionWait, Reason(in.Repo.AutoHoldReason)
+		return d
+	}
 	if in.Me == "" && whoNeedsIdentity(in.Settings.Who) {
 		d.Action, d.Reason = ActionWait, ReasonIdentityUnknown
 		return d
@@ -541,6 +546,9 @@ func ShouldAutoPost(in Input, trigger Trigger) (bool, Reason) {
 	}
 	if !in.Repo.Watched {
 		return false, ReasonNotWatched
+	}
+	if in.Repo.AutoHoldReason != "" {
+		return false, Reason(in.Repo.AutoHoldReason)
 	}
 	if in.Me == "" && whoNeedsIdentity(in.Settings.Who) {
 		return false, ReasonIdentityUnknown

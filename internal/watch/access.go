@@ -58,13 +58,23 @@ func (w *Watcher) CheckRepoAccess(ctx context.Context, cfg store.Config) []gh.Re
 }
 
 func (w *Watcher) CheckWatchedRepoAccess(ctx context.Context, cfg store.Config, outcome *PollOutcome) {
-	w.RefreshDiscoveredRepos(ctx, cfg, outcome)
+	ctx, err := w.startRound(ctx, cfg)
+	if err != nil {
+		if outcome != nil {
+			outcome.OwnerFailure(err, w.now())
+		}
+		return
+	}
+	w.refreshDiscoveredRepos(ctx, cfg, outcome, w.openRepos)
 	if w.ProbeAccess(ctx, cfg) {
-		w.RefreshDiscoveredRepos(ctx, cfg, outcome)
+		w.refreshDiscoveredRepos(ctx, cfg, outcome, w.openRepos)
 	}
 	if ctx.Err() == nil {
 		w.mu.Lock()
-		w.initialAccessProbed = true
+		if w.currentLocked(checkFor(ctx)) {
+			w.initialAccessProbed = true
+			w.discovery.force = false
+		}
 		w.mu.Unlock()
 	}
 }
@@ -74,6 +84,10 @@ func (w *Watcher) ProbeAccess(ctx context.Context, cfg store.Config) bool {
 	explicitWatch := explicitlyWatchedRepos(cfg)
 	confirmMissing := make(map[string]bool)
 	w.mu.Lock()
+	if !w.currentLocked(checkFor(ctx)) {
+		w.mu.Unlock()
+		return false
+	}
 	owners := map[string]bool{}
 	for _, owner := range WatchedOwners(cfg) {
 		owners[strings.ToLower(owner)] = true
@@ -161,8 +175,12 @@ func (w *Watcher) ProbeRepoAccess(ctx context.Context, repos []store.RepoConfig,
 	if ghClient == nil {
 		return false
 	}
+	ctx = w.readContext(ctx)
 	accessCheck := sync.OnceValue(func() *gh.AccessCheck {
-		identityCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		if check := checkFor(ctx); check != nil {
+			return check
+		}
+		identityCtx, cancel := context.WithTimeout(ctx, w.readTimeout)
 		defer cancel()
 		return ghClient.NewAccessCheck(identityCtx)
 	})
@@ -183,6 +201,7 @@ func (w *Watcher) ProbeRepoAccess(ctx context.Context, repos []store.RepoConfig,
 				key := strings.ToLower(repos[i].Name)
 				now := w.now()
 				w.mu.Lock()
+				force := w.discovery.force
 				previous := w.repoAccess[key]
 				vanishedPrivate := w.vanishedPrivate[key]
 				unknownUntil := w.vanishedUnknown[key]
@@ -190,7 +209,7 @@ func (w *Watcher) ProbeRepoAccess(ctx context.Context, repos []store.RepoConfig,
 				w.mu.Unlock()
 				rateLimited := func() bool {
 					remaining, reset, ok := ghClient.RateLimit()
-					return ok && remaining < 10 && reset.After(now)
+					return ok && remaining <= 10 && reset.After(now)
 				}
 				var check *gh.AccessCheck
 				if !rateLimited() {
@@ -199,23 +218,27 @@ func (w *Watcher) ProbeRepoAccess(ctx context.Context, repos []store.RepoConfig,
 				sameReviewer := check == nil || check.Reviewer() == "" || previous.Reviewer == "" ||
 					strings.EqualFold(previous.Reviewer, check.Reviewer())
 				wasBlocked := previous.Blocked && sameReviewer
-				if wasBlocked && now.Sub(previous.CheckedAt) < blockedAccessInterval {
+				if wasBlocked && !force && now.Sub(previous.CheckedAt) < blockedAccessInterval {
 					continue
 				}
 				if check == nil || rateLimited() || check.RateLimited() {
 					if wasBlocked {
 						previous.CheckedAt = now
 						w.mu.Lock()
-						w.repoAccess[key] = previous
+						if w.currentLocked(checkFor(ctx)) {
+							w.repoAccess[key] = previous
+						}
 						w.mu.Unlock()
 					} else if !sameReviewer {
 						w.mu.Lock()
-						delete(w.repoAccess, key)
+						if w.currentLocked(checkFor(ctx)) {
+							delete(w.repoAccess, key)
+						}
 						w.mu.Unlock()
 					}
 					continue
 				}
-				probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				probeCtx, cancel := context.WithTimeout(ctx, w.readTimeout)
 				unknownOwnerRepo := unknownVisibility && !explicitWatch[key]
 				confirm := explicitWatch[key] || confirmMissing[key]
 				if wasBlocked {
@@ -223,6 +246,10 @@ func (w *Watcher) ProbeRepoAccess(ctx context.Context, repos []store.RepoConfig,
 				}
 				status := check.Repo(probeCtx, owner, repo, now, confirm)
 				cancel()
+				// A rename is not authorization to read or publish at the target.
+				if status.RenamedTo != "" {
+					status.Blocked = true
+				}
 				invitationGone := unknownOwnerRepo && status.MissingWithoutInvite
 				canReconcile := status.KnownPublic || status.ExcludedFromOwnerWatch || status.RenamedTo != "" ||
 					(invitationGone && !now.Before(unknownUntil))
@@ -237,6 +264,10 @@ func (w *Watcher) ProbeRepoAccess(ctx context.Context, repos []store.RepoConfig,
 					}
 				}
 				w.mu.Lock()
+				if !w.currentLocked(checkFor(ctx)) {
+					w.mu.Unlock()
+					return
+				}
 				if w.repoAccess == nil {
 					w.repoAccess = make(map[string]gh.RepoAccess)
 				}
@@ -270,6 +301,10 @@ func (w *Watcher) ProbeRepoAccess(ctx context.Context, repos []store.RepoConfig,
 						return strings.EqualFold(DiscoveredRepoName(owner, repo), status.Repo)
 					}) {
 						delete(w.discoveryAt, ownerKey)
+						row := w.discovery.owners[ownerKey]
+						row.NextDiscoveryAt = now
+						row.State = "partial"
+						w.discovery.owners[ownerKey] = row
 						w.discoveryAuthoritative[ownerKey] = false
 						discoveryInvalidated.Store(true)
 					}
@@ -277,7 +312,7 @@ func (w *Watcher) ProbeRepoAccess(ctx context.Context, repos []store.RepoConfig,
 				w.mu.Unlock()
 				var visibilityErr error
 				if savePrivateInvite {
-					visibilityErr = w.rememberPrivateInvitation(owner, key)
+					visibilityErr = w.rememberPrivateInvitation(checkFor(ctx), owner, key)
 				}
 				w.logOnce("save private invitation for "+key, visibilityErr)
 				if recovered || readableUnlistedPrivate {
@@ -289,7 +324,10 @@ func (w *Watcher) ProbeRepoAccess(ctx context.Context, repos []store.RepoConfig,
 	wg.Wait()
 	if discoveryInvalidated.Load() {
 		ghClient.InvalidateAffiliatedRepos()
-		return true
+		// An access recovery after the shared source was already read must
+		// not mark the stale list authoritative again. Retry on the next poll.
+		check := checkFor(ctx)
+		return check == nil || !check.AffiliatedRead()
 	}
 	return false
 }

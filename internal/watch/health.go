@@ -11,6 +11,7 @@ import (
 )
 
 type Health struct {
+	LastFullCoverageAt   *time.Time
 	LastSuccessfulPollAt *time.Time
 	PollSummary          *PollSummary
 }
@@ -28,6 +29,9 @@ func (w *Watcher) Health() Health {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	health := w.health
+	if at := w.discovery.lastFullCoverage; !at.IsZero() {
+		health.LastFullCoverageAt = &at
+	}
 	if health.LastSuccessfulPollAt != nil {
 		at := *health.LastSuccessfulPollAt
 		health.LastSuccessfulPollAt = &at

@@ -1,0 +1,274 @@
+package watch
+
+import (
+	"context"
+	"errors"
+	"maps"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/store"
+)
+
+type OwnerDiscovery struct {
+	Name, State, Persistence                       string
+	LastAttemptAt, LastCompleteAt, NextDiscoveryAt time.Time
+	Errors, Conflicts                              []string
+	Primary, Affiliated                            SourceStatus
+}
+
+type SourceStatus struct {
+	Pages     int
+	Complete  bool
+	ErrorCode string
+	At        time.Time
+}
+
+type RepoScan struct {
+	State, ErrorCode             string
+	LastAttemptAt, LastSuccessAt time.Time
+	LastOpenCount                int
+}
+
+type DiscoverySnapshot struct {
+	Owners                            map[string]OwnerDiscovery
+	Repositories                      map[string]gh.Repo
+	Invited                           map[string]bool
+	InvitationError                   string
+	Access                            map[string]gh.RepoAccess
+	Scans                             map[string]RepoScan
+	AutoHolds                         map[string]string
+	LastAttemptAt, LastFullCoverageAt time.Time
+}
+
+type discoveryState struct {
+	owners                                      map[string]OwnerDiscovery
+	confirmed, invited, explicit                map[string]bool
+	scans                                       map[string]RepoScan
+	lastAttempt, lastFullCoverage, invitationAt time.Time
+	invitationError                             string
+	round                                       *gh.AccessCheck
+	force                                       bool
+}
+
+func newDiscoveryState() discoveryState {
+	return discoveryState{owners: map[string]OwnerDiscovery{}, confirmed: map[string]bool{}, invited: map[string]bool{}, scans: map[string]RepoScan{}}
+}
+
+func (w *Watcher) copyDiscoveryLocked() discoveryState {
+	d := w.discovery
+	d.owners = maps.Clone(d.owners)
+	for k, row := range d.owners {
+		row.Errors = slices.Clone(row.Errors)
+		row.Conflicts = slices.Clone(row.Conflicts)
+		d.owners[k] = row
+	}
+	d.scans = maps.Clone(d.scans)
+	d.confirmed = maps.Clone(d.confirmed)
+	d.invited = maps.Clone(d.invited)
+	d.explicit = maps.Clone(d.explicit)
+	return d
+}
+
+func (w *Watcher) DiscoverySnapshot() DiscoverySnapshot {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	d := w.copyDiscoveryLocked()
+	out := DiscoverySnapshot{
+		Owners: d.owners, Repositories: map[string]gh.Repo{},
+		Invited: d.invited, InvitationError: d.invitationError,
+		Access: maps.Clone(w.repoAccess), Scans: d.scans, AutoHolds: map[string]string{},
+		LastAttemptAt: d.lastAttempt, LastFullCoverageAt: d.lastFullCoverage,
+	}
+	for owner, repos := range w.discovered {
+		for _, repo := range repos {
+			key := store.RepoKey(DiscoveredRepoName(owner, repo))
+			out.Repositories[key] = repo
+			if reason := w.autoHoldLocked(key); reason != "" {
+				out.AutoHolds[key] = reason
+			}
+		}
+	}
+	for key := range d.scans {
+		if reason := w.autoHoldLocked(key); reason != "" {
+			out.AutoHolds[key] = reason
+		}
+	}
+	for key, s := range w.repoAccess {
+		if s.Blocked {
+			out.AutoHolds[key] = "access_blocked"
+		}
+	}
+	return out
+}
+
+func (w *Watcher) AutoHoldReason(repo string) string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.autoHoldLocked(store.RepoKey(repo))
+}
+
+func (w *Watcher) autoHoldLocked(key string) string {
+	if w.repoAccess[key].Blocked {
+		return "access_blocked"
+	}
+	owner, _, _ := splitRepo(key)
+	d := &w.discovery
+	if !d.explicit[key] {
+		row := d.owners[owner]
+		expired := row.State == "complete" && !row.LastCompleteAt.IsZero() && w.now().Sub(row.LastCompleteAt) >= time.Hour
+		if expired || row.State == "stale" || row.State == "failed" || (row.State == "partial" && !d.confirmed[key]) {
+			return "partial_discovery"
+		}
+		if row.Persistence == "failed" && !d.confirmed[key] {
+			return "persistence_failed"
+		}
+	}
+	if scan, ok := d.scans[key]; ok && scan.State != "success" {
+		return "scan_unverified"
+	}
+	return ""
+}
+
+func (w *Watcher) InvalidateDiscovery() {
+	w.mu.Lock()
+	w.discovery.force = true
+	w.discovery.round = nil
+	clear(w.discoveryAt)
+	w.discovery.invitationAt = time.Time{}
+	client := w.github
+	w.mu.Unlock()
+	if client != nil {
+		client.InvalidateAffiliatedRepos()
+	}
+}
+
+func (w *Watcher) readContext(ctx context.Context) context.Context {
+	return gh.WithReadLimits(ctx, w.readTimeout, w.now)
+}
+
+type roundKey struct{}
+
+func checkFor(ctx context.Context) *gh.AccessCheck {
+	check, _ := ctx.Value(roundKey{}).(*gh.AccessCheck)
+	return check
+}
+
+func (w *Watcher) currentLocked(check *gh.AccessCheck) bool {
+	return check == nil || (check == w.discovery.round && check.Valid())
+}
+
+func (w *Watcher) clearIdentityLocked() {
+	w.user = ""
+	w.discovery = newDiscoveryState()
+	clear(w.discovered)
+	clear(w.discoveryAt)
+	clear(w.discoveryAuthoritative)
+	clear(w.repoAccess)
+	clear(w.vanishedPrivate)
+	clear(w.vanishedUnknown)
+	clear(w.pendingReconcile)
+	clear(w.checksCache)
+	w.health = Health{}
+	w.initialAccessProbed = false
+}
+
+func (w *Watcher) startRound(ctx context.Context, cfg store.Config) (context.Context, error) {
+	ctx = w.readContext(ctx)
+	client := w.GitHub()
+	if client == nil {
+		return ctx, errors.New("github client not configured")
+	}
+	w.mu.Lock()
+	previous := w.discovery.round
+	w.mu.Unlock()
+	check := client.NewAccessCheck(ctx)
+	if !check.Valid() {
+		if ctx.Err() != nil {
+			return ctx, ctx.Err()
+		}
+		if remaining, reset, ok := client.RateLimit(); ok && remaining <= 10 && reset.After(w.now()) && previous != nil && previous.Valid() {
+			check = previous
+		} else {
+			w.mu.Lock()
+			if previous != nil && previous == w.discovery.round && !previous.Valid() {
+				w.clearIdentityLocked()
+			}
+			w.mu.Unlock()
+			return ctx, errors.New("unable to verify GitHub identity")
+		}
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if client != w.github || previous != w.discovery.round || !check.Valid() {
+		return ctx, context.Canceled
+	}
+	if w.user != "" && !strings.EqualFold(w.user, check.Reviewer()) || previous != nil && !previous.Valid() {
+		w.clearIdentityLocked()
+		client.InvalidateAffiliatedRepos()
+	}
+	w.user = check.Reviewer()
+	w.discovery.round = check
+	w.discovery.explicit = explicitlyWatchedRepos(cfg)
+	w.discovery.lastAttempt = w.now()
+	return context.WithValue(ctx, roundKey{}, check), nil
+}
+
+func (w *Watcher) recordScans(ctx context.Context, cfg store.Config, repos []store.RepoConfig, fetched []RepoPulls, valid []bool) {
+	complete := len(repos) > 0 && len(store.ConfigIssues(cfg)) == 0 && ctx.Err() == nil
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.currentLocked(checkFor(ctx)) {
+		return
+	}
+	now := w.now()
+	for _, o := range WatchedOwners(cfg) {
+		row := w.discovery.owners[strings.ToLower(o)]
+		if row.State != "complete" || row.Persistence == "failed" || !now.Before(row.NextDiscoveryAt) {
+			complete = false
+		}
+	}
+	next := map[string]RepoScan{}
+	for i, repo := range repos {
+		key := store.RepoKey(repo.Name)
+		scan := w.discovery.scans[key]
+		scan.ErrorCode = ""
+		res := fetched[i]
+		switch {
+		case w.repoAccess[key].Blocked:
+			scan.State = "blocked"
+		case !valid[i]:
+			scan.State = "not_attempted"
+		case res.Skipped:
+			scan.State = "rate_limited"
+		case res.Err != nil:
+			scan.State = "failed"
+			scan.ErrorCode = gh.ReadErrorCode(res.Err)
+			if scan.ErrorCode == "rate_limited" {
+				scan.State = "rate_limited"
+			}
+		default:
+			scan.State = "success"
+			scan.LastSuccessAt = now
+			scan.LastOpenCount = len(res.Pulls)
+			access := w.repoAccess[key]
+			if access.Repo != "" {
+				access.ReadPulls = gh.AccessAvailable
+				w.repoAccess[key] = access
+			}
+		}
+		if !res.AttemptedAt.IsZero() {
+			scan.LastAttemptAt = res.AttemptedAt
+		}
+		if scan.State != "success" {
+			complete = false
+		}
+		next[key] = scan
+	}
+	w.discovery.scans = next
+	if complete {
+		w.discovery.lastFullCoverage = now
+	}
+}
