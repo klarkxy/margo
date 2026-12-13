@@ -2,6 +2,8 @@ package tray
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -53,11 +55,15 @@ func TestClosedPRSuppressesErrorBadgeRetryAllAndRerunButton(t *testing.T) {
 	reconcileView.Head = "1fc437f"
 	reconcileView.Eligible = false
 	reconcileView.Reason = policy.ReasonClosed
+	attempt := testAttempt("review", reconcileView.Key.FullName(), reconcileView.Key.Number, state.OutcomeSucceeded)
+	attempt.DraftID = reconcileDraft.ID
+	attempt.Publish = &state.Publication{Status: "failed", Error: "EOF"}
+	reconcileView.Last = &attempt
 
 	f := &fakeClient{
 		status:   api.Status{Language: "zh"},
 		prs:      []engine.PRView{closedView, mergedView, reconcileView},
-		attempts: []engine.AttemptView{closedRefused, rejectedOnMerged},
+		attempts: []engine.AttemptView{closedRefused, rejectedOnMerged, attempt},
 		drafts:   []store.Draft{reconcileDraft},
 	}
 	m := NewModel(f)
@@ -66,8 +72,8 @@ func TestClosedPRSuppressesErrorBadgeRetryAllAndRerunButton(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if got := m.TrayState(); got != StatePending {
-		t.Fatalf("TrayState() = %v, want StatePending (only reconcile draft #101 actionable, zero error PRs)", got)
+	if got := m.TrayState(); got != StateIdle {
+		t.Fatalf("TrayState() = %v, closed PR receipts should not light the tray", got)
 	}
 	for _, view := range f.prs {
 		if canRetryPR(view) {
@@ -85,8 +91,39 @@ func TestClosedPRSuppressesErrorBadgeRetryAllAndRerunButton(t *testing.T) {
 	}
 
 	attn := attentionItems(groups, nil)
-	if len(attn) != 1 || attn[0].Kind != AttentionPublish || attn[0].Number != 101 {
-		t.Fatalf("attentionItems = %+v, want single AttentionPublish for #101", attn)
+	if len(attn) != 0 || !strings.Contains(m.Tooltip(), fmt.Sprintf(m.Text("tipCounts"), 0, 0, 0)) {
+		t.Fatalf("closed PR left in attention: %+v, tooltip %q", attn, m.Tooltip())
+	}
+
+	inbox := ui.NewTester(m.View, 1180, 760)
+	if !inbox.HasText(fmt.Sprintf(m.Text("wbModeInbox"), 0)) || !inbox.HasText(m.Text("inboxEmpty")) || inbox.HasText(reconcileDraft.ID) {
+		t.Fatalf("closed receipt leaked into the inbox: %q", inbox.Texts())
+	}
+	m.SetWBMode(wbModePRs)
+	m.filterTab = pendingPRFilter
+	all := ui.NewTester(m.View, 1180, 760)
+	if !all.HasText(reconcileDraft.ID) || !all.HasText(m.Text("reconciliationPending")) || !all.HasText(m.Text("reason_closed")) {
+		t.Fatalf("closed receipt missing from All PRs: %q", all.Texts())
+	}
+	if _, ok := all.AccessByRole(ui.RoleButton, m.Text("reconcileDraft")); !ok {
+		t.Fatalf("All PRs missing the reconciliation action: %q", all.Texts())
+	}
+	if len(item101.Attempts) != 1 || item101.Attempts[0].ID != attempt.ID {
+		t.Fatalf("lost review history: %+v", item101.Attempts)
+	}
+	if len(item101.PendingDrafts) != 1 || item101.PendingDrafts[0].PublishIntentID != reconcileDraft.PublishIntent.ID {
+		t.Fatalf("lost original receipt: %+v", item101.PendingDrafts)
+	}
+
+	receipt := item101.PendingDrafts[0]
+	if err := m.preparePublish(ctx, receipt.ID, receipt.PublishIntentID); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.ConfirmPublish(ctx, m.publishState()); err != nil {
+		t.Fatal(err)
+	}
+	if f.postCalls != 0 || len(f.reconciled) != 2 || f.reconciled[0] != receipt.ID || f.reconciled[1] != receipt.PublishIntentID {
+		t.Fatalf("expected only the original receipt lookup, got posts=%d reconciliation=%v", f.postCalls, f.reconciled)
 	}
 
 	if err := m.RetryAll(ctx); err != nil {
@@ -132,5 +169,50 @@ func TestRefusedErrorExplanationDoesNotBlameModelSafetyOrSuggestModelSwitch(t *t
 	}
 	if _, ok := hero.AccessByRole(ui.RoleButton, m.Text("retry")); ok {
 		t.Fatalf("ErrClassRefused should not offer retry button: %q", hero.Texts())
+	}
+}
+
+func TestClosedReceiptReturnsToInboxWhenClosureNoLongerApplies(t *testing.T) {
+	d := draft("old-receipt")
+	d.CreatedAt = time.Now().AddDate(-1, 0, 0)
+	d.PublishIntent = &store.PublishIntent{ID: "verify-only"}
+	d.Owner, d.Repo = "O", "R"
+	view := testPRView("o/r", 7)
+	view.State, view.Reason = "closed", policy.ReasonClosed
+	f := &fakeClient{drafts: []store.Draft{d}}
+	m := NewModel(f)
+	check := func(label string, views []engine.PRView, count int, want State) {
+		t.Helper()
+		f.prs = views
+		if _, err := m.Refresh(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if got := attentionItems(m.Groups(), nil); len(got) != count || m.TrayState() != want {
+			t.Fatalf("%s: attention=%+v, tray=%v, want %d/%v", label, got, m.TrayState(), count, want)
+		}
+	}
+	check("closed", []engine.PRView{view}, 0, StateIdle)
+	check("missing observation", nil, 1, StatePending)
+	view.State = ""
+	check("reason alone", []engine.PRView{view}, 1, StatePending)
+	view.State = "closed"
+	view.Request = &state.Request{Via: "tray"}
+	check("manual request", []engine.PRView{view}, 1, StatePending)
+	view.Request = nil
+	running := testRunningAttempt("run", "o/r", 7)
+	view.Running = &running
+	check("running", []engine.PRView{view}, 1, StatePending)
+	view.Running = nil
+	view.Publishing = true
+	check("publishing", []engine.PRView{view}, 0, StateBusy)
+	check("reopened", []engine.PRView{testPRView("o/r", 7)}, 1, StatePending)
+
+	live := draft("new-draft")
+	live.Number = 8
+	f.drafts = append(f.drafts, live)
+	view.Publishing = false
+	check("unrelated open draft", []engine.PRView{view}, 1, StatePending)
+	if got := attentionItems(m.Groups(), nil)[0]; got.Kind != AttentionDraft || got.Number != live.Number {
+		t.Fatalf("expected only the live draft, got %+v", got)
 	}
 }

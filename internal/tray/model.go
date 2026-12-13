@@ -208,6 +208,14 @@ func prIsClosed(view engine.PRView) bool {
 	return view.State == "closed" || view.Reason == policy.ReasonClosed
 }
 
+// A closed PR can still carry an uncertain publish receipt. Keep it in All PRs
+// for reconciliation, but not in the inbox. Require both lifecycle signals:
+// a missing observation, an old error or a stale decision alone is not closure.
+func closedForInbox(view engine.PRView) bool {
+	return view.State == "closed" && view.Reason == policy.ReasonClosed &&
+		!prCanCancel(view) && !prQueuedOrRetrying(view) && !view.Publishing
+}
+
 func relevantError(view engine.PRView, resolved map[string]bool) bool {
 	if prIsClosed(view) || view.Last == nil || view.Running != nil || view.Action == policy.ActionRun || view.Reason == policy.ReasonRetryBackoff {
 		return false
@@ -1090,14 +1098,18 @@ func (m *Model) TrayState() State {
 		}
 	}
 	resolved := resolvedDrafts(drafts)
+	closed := make(map[state.PRKey]bool)
 	for _, view := range prs {
 		if relevantError(view, resolved) {
 			return StateError
 		}
+		if closedForInbox(view) {
+			closed[view.Key] = true
+		}
 	}
 	publishing := m.publishingDraftIDs(prs, drafts)
 	for _, draft := range drafts {
-		if actionableDraft(draft, publishing) {
+		if actionableDraft(draft, publishing) && !closed[state.NewPRKey(draft.Owner, draft.Repo, draft.Number)] {
 			return StatePending
 		}
 	}
