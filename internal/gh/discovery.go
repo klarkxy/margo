@@ -1,0 +1,251 @@
+package gh
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+)
+
+type readLimits struct {
+	timeout time.Duration
+	now     func() time.Time
+}
+
+type limitsKey struct{}
+
+// WithReadLimits applies only to the watcher's GitHub reads. Each page has
+// its own deadline, including reading the response body.
+func WithReadLimits(ctx context.Context, timeout time.Duration, now func() time.Time) context.Context {
+	return context.WithValue(ctx, limitsKey{}, readLimits{timeout, now})
+}
+
+func readTime(ctx context.Context) time.Time {
+	if limits, ok := ctx.Value(limitsKey{}).(readLimits); ok {
+		return limits.now()
+	}
+	return time.Now()
+}
+
+// IsLocalRateReserve distinguishes a skipped read from a GitHub 429.
+func IsLocalRateReserve(err error) bool {
+	var api *APIError
+	return errors.As(err, &api) && api.localReserve
+}
+
+func (c *Client) reserveRead(now time.Time) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.rateOK && c.rateReset.After(now) && c.rateRemaining-c.activeReads <= 10 {
+		return &APIError{Status: 429, RateLimited: true, localReserve: true, ResetAt: c.rateReset, Message: "poll rate reserve reached"}
+	}
+	c.activeReads++
+	return nil
+}
+
+func (c *Client) finishRead() {
+	c.mu.Lock()
+	c.activeReads--
+	c.mu.Unlock()
+}
+
+func ReadErrorCode(err error) string {
+	var api *APIError
+	switch {
+	case err == nil:
+		return ""
+	case errors.Is(err, context.Canceled):
+		return "cancelled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.As(err, &api):
+		if api.RateLimited {
+			return "rate_limited"
+		}
+		return "http_" + strconv.Itoa(api.Status)
+	default:
+		return "read_failed"
+	}
+}
+
+type RepoSource struct {
+	Repos     []Repo
+	Pages     int
+	Complete  bool
+	ErrorCode string
+	At        time.Time
+	Err       error
+}
+
+func (s *RepoSource) failed(ctx context.Context, err error) {
+	s.Err = err
+	s.ErrorCode = ReadErrorCode(err)
+	s.At = readTime(ctx)
+}
+
+type OwnerRepos struct {
+	Primary, Affiliated RepoSource
+	Repos               []Repo
+	Conflicts           []string
+}
+
+func (r OwnerRepos) Complete() bool { return r.Primary.Complete && r.Affiliated.Complete }
+func (r OwnerRepos) Err() error     { return errors.Join(r.Primary.Err, r.Affiliated.Err) }
+
+// MergeRepos never widens an exclusion on the strength of a duplicated or
+// partial observation. A subsequent complete round starts with no old list.
+func MergeRepos(lists ...[]Repo) ([]Repo, []string) {
+	index := map[string]int{}
+	var repos []Repo
+	var conflicts []string
+	for _, list := range lists {
+		for _, repo := range list {
+			key := strings.ToLower(repo.FullName)
+			i, ok := index[key]
+			if !ok {
+				index[key] = len(repos)
+				repos = append(repos, repo)
+				continue
+			}
+			old := &repos[i]
+			if old.Archived != repo.Archived || old.Disabled != repo.Disabled || old.Fork != repo.Fork || old.Private != repo.Private {
+				conflicts = append(conflicts, key)
+				old.Archived = old.Archived || repo.Archived
+				old.Disabled = old.Disabled || repo.Disabled
+				old.Fork = old.Fork || repo.Fork
+				old.Private = old.Private || repo.Private
+			}
+		}
+	}
+	slices.Sort(conflicts)
+	return repos, slices.Compact(conflicts)
+}
+
+func (c *Client) ListOwnerRepos(ctx context.Context, owner string) OwnerRepos {
+	return c.NewAccessCheck(ctx).ListOwnerRepos(ctx, owner)
+}
+
+// One AccessCheck belongs to one round. Even a partial affiliated response
+// is shared by all owners, but only complete responses may cross rounds.
+func (a *AccessCheck) ListOwnerRepos(ctx context.Context, owner string) OwnerRepos {
+	invalid := func() OwnerRepos {
+		var source RepoSource
+		source.failed(ctx, errors.New("unverified GitHub identity"))
+		return OwnerRepos{Primary: source, Affiliated: source}
+	}
+	if !a.Valid() {
+		return invalid()
+	}
+	var result OwnerRepos
+	path, err := a.client.ownerReposPath(ctx, owner, a.login)
+	if err != nil {
+		result.Primary.failed(ctx, err)
+	} else {
+		result.Primary = a.client.listReposAt(ctx, path)
+	}
+	a.affiliatedOnce.Do(func() { a.affiliated = a.client.affiliatedRepos(ctx, a.login); a.listed.Store(true) })
+	if !a.Valid() {
+		return invalid()
+	}
+	result.Affiliated = a.affiliated
+	for _, s := range []*RepoSource{&result.Primary, &result.Affiliated} {
+		var filtered []Repo
+		for _, repo := range s.Repos {
+			who, name, ok := strings.Cut(repo.FullName, "/")
+			if ok && strings.EqualFold(who, owner) && name != "" && !strings.Contains(name, "/") {
+				filtered = append(filtered, repo)
+			}
+		}
+		s.Repos = filtered
+	}
+	result.Repos, result.Conflicts = MergeRepos(result.Primary.Repos, result.Affiliated.Repos)
+	return result
+}
+
+// AffiliatedRead distinguishes a recovery detected after this round's
+// shared listing from one that can still refresh it immediately.
+func (a *AccessCheck) AffiliatedRead() bool { return a.listed.Load() }
+
+func (c *Client) InvalidateAffiliatedRepos() {
+	c.affiliatedMu.Lock()
+	c.affiliated = RepoSource{}
+	c.affiliatedGeneration++
+	c.affiliatedMu.Unlock()
+}
+
+func (c *Client) affiliatedRepos(ctx context.Context, login string) RepoSource {
+	token := c.currentToken()
+	c.affiliatedMu.Lock()
+	cached := c.affiliated
+	generation := c.affiliatedGeneration
+	hit := cached.Complete && c.affiliatedTk == token && strings.EqualFold(c.affiliatedLogin, login) && readTime(ctx).Sub(cached.At) < 5*time.Minute
+	c.affiliatedMu.Unlock()
+	if hit {
+		return cached
+	}
+	result := c.listReposAt(ctx, "/user/repos?affiliation=owner,collaborator,organization_member&per_page=100")
+	if result.Complete && token == c.currentToken() {
+		c.affiliatedMu.Lock()
+		if generation == c.affiliatedGeneration {
+			c.affiliated = result
+			c.affiliatedTk = token
+			c.affiliatedLogin = login
+		}
+		c.affiliatedMu.Unlock()
+	}
+	return result
+}
+
+func nextPage(path string, page int) bool {
+	if path == "" {
+		return true
+	}
+	u, err := url.Parse(path)
+	return err == nil && u.Query().Get("page") == strconv.Itoa(page)
+}
+
+func (c *Client) listReposAt(ctx context.Context, path string) RepoSource {
+	var src RepoSource
+	for path != "" {
+		status, header, data, err := c.doRaw(ctx, http.MethodGet, path, nil, nil)
+		if err != nil {
+			src.failed(ctx, err)
+			return src
+		}
+		if status != http.StatusOK {
+			src.failed(ctx, parseAPIError(http.MethodGet, path, status, header, data, c.currentToken()))
+			return src
+		}
+		var payload []struct {
+			Name                              string
+			FullName                          string `json:"full_name"`
+			Fork, Archived, Disabled, Private bool
+		}
+		if err := json.Unmarshal(data, &payload); err != nil || payload == nil {
+			src.failed(ctx, errors.New("invalid GitHub repository page"))
+			return src
+		}
+		for _, r := range payload {
+			if r.FullName == "" {
+				src.failed(ctx, errors.New("missing repository full name"))
+				return src
+			}
+			src.Repos = append(src.Repos, Repo{Name: r.Name, FullName: r.FullName, Fork: r.Fork, Archived: r.Archived, Disabled: r.Disabled, Private: r.Private})
+		}
+		src.Pages++
+		path = linkNext(header)
+		if !nextPage(path, src.Pages+1) {
+			src.failed(ctx, fmt.Errorf("invalid next repository page after %d", src.Pages))
+			return src
+		}
+	}
+	src.At = readTime(ctx)
+	src.Complete = true
+	return src
+}

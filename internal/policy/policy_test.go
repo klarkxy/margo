@@ -853,3 +853,36 @@ func TestVerificationRetryBudget(t *testing.T) {
 		}
 	}
 }
+
+func TestDiscoveryHoldPreservesEligibilityAndCompletedDecisions(t *testing.T) {
+	for _, hold := range []Reason{ReasonPartialDiscovery, ReasonPersistenceFailed, ReasonScanUnverified} {
+		in := baseInput()
+		in.Repo.AutoHoldReason = string(hold)
+		if d := Decide(in); d.Action != ActionWait || d.Reason != hold {
+			t.Fatalf("missing %s hold: %+v", hold, d)
+		}
+		if ok, reason := ShouldAutoPost(in, TriggerWatch); ok || reason != hold {
+			t.Fatalf("auto-post %s = %t, %s", hold, ok, reason)
+		}
+		in.Request = &state.Request{RequestedAt: testNow}
+		if d := Decide(in); d.Action != ActionRun || d.Trigger != TriggerManual {
+			t.Fatalf("manual request blocked: %+v", d)
+		}
+	}
+	for _, tc := range []struct {
+		reason Reason
+		setup  func(*Input)
+	}{
+		{ReasonDraftPR, func(in *Input) { in.Pull.Draft = true }},
+		{ReasonAuthorNotAllowed, func(in *Input) { in.Pull.AuthorAssociation = "CONTRIBUTOR" }},
+		{ReasonWhoMismatch, func(in *Input) { in.Settings.Who = "mine" }},
+		{ReasonAlreadyReviewed, func(in *Input) { in.Doc.ReviewedHeads = map[string]bool{in.Pull.HeadSHA: true} }},
+	} {
+		in := baseInput()
+		tc.setup(&in)
+		in.Repo.AutoHoldReason = string(ReasonScanUnverified)
+		if d := Decide(in); d.Action != ActionIdle || d.Reason != tc.reason {
+			t.Fatalf("hold obscured %s: %+v", tc.reason, d)
+		}
+	}
+}

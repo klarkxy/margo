@@ -38,6 +38,9 @@ const (
 	ReasonClosed              Reason = "closed"
 	ReasonAccessBlocked       Reason = "access_blocked"
 	ReasonHeld                Reason = "held"
+	ReasonPartialDiscovery    Reason = "partial_discovery"
+	ReasonPersistenceFailed   Reason = "persistence_failed"
+	ReasonScanUnverified      Reason = "scan_unverified"
 	ReasonNotWatched          Reason = "not_watched"
 	ReasonIdentityUnknown     Reason = "identity_unknown"
 	ReasonWhoMismatch         Reason = "who_mismatch"
@@ -81,10 +84,11 @@ const (
 )
 
 type RepoScope struct {
-	Watched     bool
-	Blocked     bool
-	Hold        bool
-	WriteReview bool
+	AutoHoldReason string
+	Watched        bool
+	Blocked        bool
+	Hold           bool
+	WriteReview    bool
 }
 
 type Observation struct {
@@ -422,6 +426,10 @@ func Decide(in Input) Decision {
 		return d
 	}
 
+	if in.Repo.AutoHoldReason != "" {
+		d.Action, d.Reason = ActionWait, Reason(in.Repo.AutoHoldReason)
+		return d
+	}
 	retry := 0
 	if watchSeq.retryPending {
 		if in.Now.Before(watchSeq.due) {
@@ -543,6 +551,9 @@ func ShouldAutoPost(in Input, trigger Trigger) (bool, Reason) {
 	}
 	if !in.Repo.Watched {
 		return false, ReasonNotWatched
+	}
+	if in.Repo.AutoHoldReason != "" {
+		return false, Reason(in.Repo.AutoHoldReason)
 	}
 	if in.Me == "" && whoNeedsIdentity(in.Settings.Who) {
 		return false, ReasonIdentityUnknown
