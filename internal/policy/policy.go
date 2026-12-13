@@ -233,7 +233,9 @@ func analyzeSequence(seq []AttemptSummary) seqAnalysis {
 	case state.OutcomeSucceeded:
 		return seqAnalysis{terminal: true, outcome: last.Outcome}
 	case state.OutcomeFailed:
-		if Transient(last.ErrorClass) && last.Retry < MaxRetries {
+		// While verification is pending Decide holds the request. A later
+		// open observation must not reset the same head/request's retry budget.
+		if (Transient(last.ErrorClass) || last.ErrorClass == ErrClassUnverified) && last.Retry < MaxRetries {
 			next := last.Retry + 1
 			return seqAnalysis{retryPending: true, nextRetry: next, due: last.FinishedAt.Add(Backoff(next))}
 		}
@@ -255,7 +257,7 @@ func analyzeSequence(seq []AttemptSummary) seqAnalysis {
 func attemptsOnHead(attempts []AttemptSummary, head string, watchOnly bool) []AttemptSummary {
 	var out []AttemptSummary
 	for _, a := range attempts {
-		if a.ErrorClass == ErrClassUnverified || !strings.EqualFold(a.Head, head) {
+		if !strings.EqualFold(a.Head, head) {
 			continue
 		}
 		if watchOnly && a.Trigger != TriggerWatch {
@@ -269,7 +271,7 @@ func attemptsOnHead(attempts []AttemptSummary, head string, watchOnly bool) []At
 func manualAttempts(attempts []AttemptSummary, req *state.Request) []AttemptSummary {
 	var out []AttemptSummary
 	for _, a := range attempts {
-		if a.ErrorClass == ErrClassUnverified || a.Trigger != TriggerManual {
+		if a.Trigger != TriggerManual {
 			continue
 		}
 		if req.ID != "" {
@@ -313,15 +315,15 @@ func Decide(in Input) Decision {
 		d.ClearRequest = in.Request != nil
 		return d
 	}
+	if in.Repo.Blocked {
+		d.Action, d.Reason = ActionWait, ReasonAccessBlocked
+		return d
+	}
 	if in.VerificationPending && (in.Request == nil || awaitingAccess(in.Attempts, in.Request)) {
 		d.Action, d.Reason = ActionWait, ReasonVerificationPending
 		if !in.Repo.Watched {
 			d.Stop = StopWatch
 		}
-		return d
-	}
-	if in.Repo.Blocked {
-		d.Action, d.Reason = ActionWait, ReasonAccessBlocked
 		return d
 	}
 	if in.Repo.Hold {

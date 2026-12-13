@@ -546,7 +546,7 @@ func migrateLegacyModelSelections(data []byte, providers []ProviderConfig) ([]by
 }
 
 func SaveConfig(cfg Config) error {
-	_, err := saveConfig(cfg, "")
+	_, err := saveConfig(cfg, "", nil)
 	return err
 }
 
@@ -582,7 +582,7 @@ func SaveConfigAtRevision(cfg Config, revision string) (string, error) {
 	if err := ValidateModelTransition(previous, cfg); err != nil {
 		return "", err
 	}
-	return saveConfig(cfg, revision)
+	return saveConfig(cfg, revision, previous.Watch.Authors)
 }
 
 func readConfigData(path string) ([]byte, string, error) {
@@ -603,7 +603,7 @@ func configRevision(data []byte) string {
 	return hex.EncodeToString(hash[:])
 }
 
-func saveConfig(cfg Config, revision string) (string, error) {
+func saveConfig(cfg Config, revision string, previousAuthors []string) (string, error) {
 	if issues := ConfigIssues(cfg); len(issues) > 0 {
 		details := make([]string, 0, len(issues))
 		for _, issue := range issues {
@@ -611,7 +611,9 @@ func saveConfig(cfg Config, revision string) (string, error) {
 		}
 		return "", fmt.Errorf("%w: %s", ErrInvalidConfig, strings.Join(details, "; "))
 	}
-	if cfg.Watch.Authors != nil {
+	// Keep validated, untouched role literals on revisioned saves. New or
+	// edited roles are still canonicalized, as are all roles at runtime.
+	if cfg.Watch.Authors != nil && !slices.Equal(cfg.Watch.Authors, previousAuthors) {
 		authors := make([]string, len(cfg.Watch.Authors))
 		for i, a := range cfg.Watch.Authors {
 			authors[i] = strings.ToUpper(a)

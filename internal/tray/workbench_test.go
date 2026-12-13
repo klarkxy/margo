@@ -76,7 +76,7 @@ func TestManualReviewValidateRetryAndSubmit(t *testing.T) {
 	v.Frame()
 	v.Type("#42")
 	v.Key(0, ui.KeyEnter)
-	if !v.HasText(m.Text("refInvalid")) || m.manualEnqueueBusy() {
+	if !v.HasText(m.Text("manualPickRepo")) || m.manualEnqueueBusy() {
 		t.Fatalf("ambiguous repo was accepted: %q", v.Texts())
 	}
 	if err := v.Click("b/app"); err != nil {
@@ -561,6 +561,7 @@ func TestManualReviewCanIntentionallyRequestSamePRAgain(t *testing.T) {
 	click("customLinkToggle")
 	assertSubmit(false) // Previous permission belonged to the closed form.
 	click("reviewAgain")
+	click("manualAdjust")
 	click("fullReviewCheckbox")
 	assertSubmit(false) // Changing the review draft requires a new explicit intent.
 	click("reviewAgain")

@@ -208,8 +208,21 @@ func prIsClosed(view engine.PRView) bool {
 	return view.State == "closed" || view.Reason == policy.ReasonClosed
 }
 
+func verifyingPR(view engine.PRView) bool {
+	return view.VerificationPending || view.Reason == policy.ReasonVerificationPending
+}
+
+// A closed PR can still carry an uncertain publish receipt. Keep it in All PRs
+// for reconciliation, but not in the inbox. Require both lifecycle signals:
+// a missing observation, an old error or a stale decision alone is not closure.
+func closedForInbox(view engine.PRView) bool {
+	return view.State == "closed" && view.Reason == policy.ReasonClosed &&
+		!prCanCancel(view) && !prQueuedOrRetrying(view) && !view.Publishing
+}
+
 func relevantError(view engine.PRView, resolved map[string]bool) bool {
-	if prIsClosed(view) || view.Last == nil || view.Running != nil || view.Action == policy.ActionRun || view.Reason == policy.ReasonRetryBackoff {
+	if prIsClosed(view) || verifyingPR(view) || view.Last == nil || view.Last.ErrorClass == policy.ErrClassUnverified ||
+		view.Running != nil || view.Action == policy.ActionRun || view.Reason == policy.ReasonRetryBackoff {
 		return false
 	}
 	last := view.Last
@@ -317,7 +330,7 @@ func (item PRItem) hasPublishWorkAt(head string) bool {
 }
 
 func (item PRItem) canRerunDraft() bool {
-	if prIsClosed(item.View) {
+	if prIsClosed(item.View) || verifyingPR(item.View) {
 		return false
 	}
 	if item.HeadSHA == "" {
@@ -504,25 +517,26 @@ type Model struct {
 	dismissedReceipt  string
 	enqueueSuccess    string
 
-	enqueuePR              string
-	enqueueEffortIdx       int
-	enqueueFull            bool
+	manualInput
+	suspendedInput         *manualInput
 	enqueueAdvOpen         bool
-	enqueueIntensityIdx    int
 	enqueueFormSession     uint64 // Binds form results to one visible form session.
 	enqueueFormRevision    uint64 // Owned by the view; async results are handed back under mu.
 	enqueueFormError       error
 	enqueueEarlierAccepted state.PRKey
+	enqueueRowAccepted     state.PRKey
 	enqueueRepeatAllowed   bool // One explicit retry of the retained draft; owned by the view.
 	enqueueInFlight        bool
 	enqueueResult          *manualEnqueueResult
-	rerunIntensityIdx      int
-	rerunIntensityPR       string
-	selectedEnqRepo        string
 	manualRepoOpen         bool
 	repoChoices            map[string]*repoChoices
 	customProvOpen         bool
 	providerAddAdvanced    bool
+	providerAddTemplate    string
+	providerAddingName     string // guarded by mu
+	providerDetailAdvanced bool
+	providerDetailTarget   store.ProviderConfig
+	providerKeyGeneration  uint64
 	customLabelOpen        bool
 	advRepoRulesOpen       bool
 	poolAddOpen            bool
@@ -539,7 +553,6 @@ type Model struct {
 	cfgSavedKey       string
 	cfgApplyErr       error  // guarded by mu
 	cfgApplyErrRev    uint64 // guarded by mu
-	providerAddDone   bool
 	cfgBase           store.Config
 	cfgRevision       string
 	cfgRecovery       bool
@@ -548,6 +561,9 @@ type Model struct {
 	cfgActiveFields   map[string]*cfgFieldEdit
 	cfgDiscardPressed bool
 	confirmReload     bool
+	executionOpen     bool
+	changesOpen       bool
+	focusConfigKey    string
 	advReviewOpen     bool
 	advPollingOpen    bool
 	confirmAutoPost   *autoPostConfirmation
@@ -577,6 +593,7 @@ type Model struct {
 	providerKeyEditing     map[string]bool
 	providerKeyInputs      map[string]string
 	providerKeySaved       map[string]bool
+	providerKeySaving      map[string]bool   // guarded by mu
 	providerKeyFailures    map[string]string // guarded by mu
 	providerAddErr         error             // guarded by mu
 	providerAddAttempt     uint64            // guarded by mu
@@ -593,7 +610,7 @@ type Model struct {
 	modelProbeRunning      map[string]bool
 	selectedProvider       string
 	providerPaneExpanded   bool
-	providerAddLastName    string
+	providerAddLastName    string // guarded by mu
 	probeDetailsOpen       map[string]bool
 }
 
@@ -609,6 +626,7 @@ func NewModel(client Client) *Model {
 		providerKeyEditing:        map[string]bool{},
 		providerKeyInputs:         map[string]string{},
 		providerKeySaved:          map[string]bool{},
+		providerKeySaving:         map[string]bool{},
 		providerModelCache:        map[string][]llm.ProviderModel{},
 		providerModelErrs:         map[string]error{},
 		providerModelRequested:    map[string]bool{},
@@ -1091,14 +1109,18 @@ func (m *Model) TrayState() State {
 		}
 	}
 	resolved := resolvedDrafts(drafts)
+	closed := make(map[state.PRKey]bool)
 	for _, view := range prs {
 		if relevantError(view, resolved) {
 			return StateError
 		}
+		if closedForInbox(view) {
+			closed[view.Key] = true
+		}
 	}
 	publishing := m.publishingDraftIDs(prs, drafts)
 	for _, draft := range drafts {
-		if actionableDraft(draft, publishing) {
+		if actionableDraft(draft, publishing) && !closed[state.NewPRKey(draft.Owner, draft.Repo, draft.Number)] {
 			return StatePending
 		}
 	}
@@ -1232,7 +1254,7 @@ func (m *Model) groupsFor(attempts []engine.AttemptView, prs []engine.PRView, dr
 	const maxTrackedHistoryAttempts = 3
 	for key, item := range items {
 		trackedOpen := item.View.Tracked && item.View.State == "open"
-		include := trackedOpen || item.View.Running != nil || prQueuedOrRetrying(item.View) || relevantError(item.View, resolved) ||
+		include := trackedOpen || verifyingPR(item.View) || item.View.Running != nil || prQueuedOrRetrying(item.View) || relevantError(item.View, resolved) ||
 			item.hasDraftWork() || len(item.publishingDrafts) != 0
 		if !include {
 			delete(items, key)
@@ -1327,7 +1349,7 @@ func badgeFor(item PRItem, resolved map[string]bool) Badge {
 	if prQueuedOrRetrying(item.View) {
 		return BadgeQueued
 	}
-	if !item.Eligible && !prIsClosed(item.View) {
+	if !item.Eligible && !prIsClosed(item.View) && !verifyingPR(item.View) {
 		return BadgeManual
 	}
 	return BadgeNone

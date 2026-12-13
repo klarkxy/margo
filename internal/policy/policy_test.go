@@ -819,6 +819,41 @@ func TestDecideClearsFreshAfterFirstAttemptAndClassifiesIncompleteError(t *testi
 	}
 }
 
+func TestVerificationRetryBudget(t *testing.T) {
+	for _, trigger := range []Trigger{TriggerWatch, TriggerManual} {
+		in := baseInput()
+		if trigger == TriggerManual {
+			in.Request = &state.Request{ID: "manual", RequestedAt: testNow}
+		}
+		for i := 0; i <= MaxRetries; i++ {
+			in.Attempts = append(in.Attempts, AttemptSummary{Trigger: trigger, RequestID: "manual", Head: in.Pull.HeadSHA, Retry: i, Outcome: state.OutcomeFailed, ErrorClass: ErrClassUnverified, FinishedAt: in.Now})
+			in.VerificationPending = true
+			if d := Decide(in); d.Reason != ReasonVerificationPending || d.ClearRequest {
+				t.Fatalf("pending %s %d: %+v", trigger, i, d)
+			}
+			in.Repo.Blocked = true
+			if d := Decide(in); d.Reason != ReasonAccessBlocked || d.ClearRequest {
+				t.Fatalf("blocked %s: %+v", trigger, d)
+			}
+			in.Repo.Blocked = false
+			in.VerificationPending = false
+			if i == MaxRetries {
+				if d := Decide(in); d.Reason != ReasonFailed || d.Action != ActionIdle {
+					t.Fatalf("exhausted %s: %+v", trigger, d)
+				}
+				break
+			}
+			if d := Decide(in); d.Reason != ReasonRetryBackoff || d.Retry != i+1 || !d.At.Equal(in.Now.Add(Backoff(i+1))) {
+				t.Fatalf("retry %s: %+v", trigger, d)
+			}
+			in.Now = in.Now.Add(Backoff(i + 1))
+			if d := Decide(in); d.Action != ActionRun || d.Trigger != trigger || d.Retry != i+1 {
+				t.Fatalf("due %s: %+v", trigger, d)
+			}
+		}
+	}
+}
+
 func TestDiscoveryHoldPreservesEligibilityAndCompletedDecisions(t *testing.T) {
 	for _, hold := range []Reason{ReasonPartialDiscovery, ReasonPersistenceFailed, ReasonScanUnverified} {
 		in := baseInput()
