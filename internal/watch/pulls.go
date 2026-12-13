@@ -221,17 +221,28 @@ func (w *Watcher) FetchAllPulls(ctx context.Context, repos []store.RepoConfig, o
 		})
 	}
 	wg.Wait()
-	if remaining, reset, ok := rateLimit(); ok && remaining <= 10 && reset.After(w.now()) {
-		for _, i := range queue {
-			if fetched[i] {
-				continue
-			}
+	remaining, reset, ok := rateLimit()
+	reserved := ok && remaining <= 10 && reset.After(w.now())
+	for _, i := range queue {
+		switch {
+		case gh.IsLocalRateReserve(results[i].Err):
+			// A page was withheld locally. Retain the attempt for fair rotation.
 			if outcome != nil {
-				outcome.Summary.SkippedRepos++
+				outcome.RecordRateError(results[i].Err, w.now())
+			}
+			results[i].Err = nil
+			results[i].Skipped = true
+		case !fetched[i] && reserved:
+			if outcome != nil {
 				outcome.RateLimited(reset, w.now())
 			}
 			results[i] = RepoPulls{Skipped: true, Config: repos[i], Repo: store.RepoKey(repos[i].Name)}
 			fetched[i] = true
+		default:
+			continue
+		}
+		if outcome != nil {
+			outcome.Summary.SkippedRepos++
 		}
 	}
 	return results, fetched

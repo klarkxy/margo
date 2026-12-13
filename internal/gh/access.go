@@ -82,10 +82,20 @@ func (a *AccessCheck) RateLimited() bool { return a.rateLimited.Load() }
 func (a *AccessCheck) Reviewer() string { return a.login }
 
 func (c *Client) NewAccessCheck(ctx context.Context) *AccessCheck {
+	return c.NewRoundAccessCheck(ctx, nil)
+}
+
+// NewRoundAccessCheck carries only verified identity across a local read
+// reserve. Neither failed affiliation pages nor invitation results may cross
+// the round boundary. An actual identity request failure never falls back.
+func (c *Client) NewRoundAccessCheck(ctx context.Context, previous *AccessCheck) *AccessCheck {
 	for range 2 {
 		token := c.currentToken()
 		login, err := c.VerifyIdentity(ctx)
 		if err != nil {
+			if IsLocalRateReserve(err) && ctx.Err() == nil && previous != nil && previous.client == c && previous.Valid() {
+				return &AccessCheck{client: c, token: previous.token, login: previous.login}
+			}
 			break
 		}
 		if c.currentToken() == token {

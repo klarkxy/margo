@@ -33,11 +33,17 @@ func readTime(ctx context.Context) time.Time {
 	return time.Now()
 }
 
+// IsLocalRateReserve distinguishes a skipped read from a GitHub 429.
+func IsLocalRateReserve(err error) bool {
+	var api *APIError
+	return errors.As(err, &api) && api.localReserve
+}
+
 func (c *Client) reserveRead(now time.Time) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.rateOK && c.rateReset.After(now) && c.rateRemaining-c.activeReads <= 10 {
-		return &APIError{Status: 429, RateLimited: true, ResetAt: c.rateReset, Message: "poll rate reserve reached"}
+		return &APIError{Status: 429, RateLimited: true, localReserve: true, ResetAt: c.rateReset, Message: "poll rate reserve reached"}
 	}
 	c.activeReads++
 	return nil
