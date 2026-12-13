@@ -456,7 +456,6 @@ type Model struct {
 	configReady      bool
 	configRepair     bool
 	cfgGen           uint64
-	cfgFailDraftRev  uint64 // draft generation when configuration reads first failed
 	cfgSaveSeq       uint64
 	cfgSaveInFlight  int
 	cfgFormGen       uint64
@@ -517,6 +516,7 @@ type Model struct {
 	enqueueInFlight        bool
 	enqueueResult          *manualEnqueueResult
 	manualRepoOpen         bool
+	repoChoices            map[string]*repoChoices
 	customProvOpen         bool
 	providerAddAdvanced    bool
 	customLabelOpen        bool

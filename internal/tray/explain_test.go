@@ -40,13 +40,13 @@ func TestExplanationTablesCoverPolicyStatesInAllLanguages(t *testing.T) {
 		{policy.ReasonCanceled, "上次审查已取消。"},
 		{policy.ReasonRetryBackoff, "上次审查失败，稍后会自动重试。"},
 		{policy.ReasonDebounce, "刚有新推送，稍等片刻再审，避免重复审查。"},
-		{policy.ReasonChecksUnknown, "正在确认 CI 状态，CI 通过后才开始审查。"},
-		{policy.ReasonChecksPending, "等待 CI 完成后再审查。"},
-		{policy.ReasonChecksFailed, "CI 未通过，按设置不自动审查。"},
+		{policy.ReasonChecksUnknown, "正在查询当前提交的 CI 状态。"},
+		{policy.ReasonChecksPending, "CI 仍在进行中。自发现当前提交起最多等待 30 分钟。"},
+		{policy.ReasonChecksFailed, "CI 明确失败，暂不自动审查。"},
 		{policy.ReasonPaused, "自动审查已暂停。"},
 		{policy.ReasonBreakerOpen, "模型服务连续出错，自动审查暂停一会儿再试。"},
-		{policy.ReasonQuotaHour, "本小时的自动审查次数已用完，下个小时继续。"},
-		{policy.ReasonQuotaDay, "今天的自动审查次数已用完，明天继续。"},
+		{policy.ReasonQuotaHour, "近 1 小时的自动启动次数已达上限，等待额度释放。"},
+		{policy.ReasonQuotaDay, "近 24 小时的自动启动次数已达上限，等待额度释放。"},
 	}
 	if len(reasonExplanations) != len(reasons) {
 		t.Fatalf("reason explanation count = %d, want %d", len(reasonExplanations), len(reasons))

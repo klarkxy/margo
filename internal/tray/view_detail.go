@@ -886,7 +886,14 @@ func (m *Model) configConfirmDialog(c *ui.Context) {
 			default:
 				ui.Text(c, m.Text("cfgAutoPostWarning")).TextColor(pal.Text)
 				ui.Text(c, fmt.Sprintf(m.Text("cfgGitHubActive"), "@"+identity.login)).Bold().TextColor(pal.Text)
-				owners := splitCSV(m.cfgForm.WatchOwners)
+				owners := m.cfgForm.repoWatchConfig().Owners
+				status, _, _, _, _, _ := m.Snapshot()
+				var explicit []string
+				for _, r := range repoRows(m.cfgForm, nil) {
+					if r.Mode == store.RepoWatchInclude {
+						explicit = append(explicit, r.Name)
+					}
+				}
 				ui.Scroll(c).FillWidth().Height(136).Children(func() {
 					f := m.cfgForm
 					who := []string{m.Text("whoMine"), m.Text("whoReq"), m.Text("whoAll")}
@@ -894,7 +901,8 @@ func (m *Model) configConfirmDialog(c *ui.Context) {
 					ui.Column(c).FillWidth().Gap(5).Children(func() {
 						ui.Text(c, m.Text("cfgWho")+": "+who[max(0, min(f.WatchWhoIdx, len(who)-1))]).TextColor(pal.Text)
 						ui.Text(c, m.Text("cfgAuthors")+": "+orDefault(strings.Join(splitCSV(f.WatchAuthors), ", "), empty)).TextColor(pal.Text)
-						ui.Text(c, m.Text("cfgReposSec")+": "+orDefault(strings.Join(f.watchedRepoNames(), ", "), empty)).TextColor(pal.Text)
+						ui.Text(c, m.Text("repoWatchInclude")+": "+orDefault(strings.Join(explicit, ", "), empty)).TextColor(pal.Text)
+						ui.Text(c, m.Text("cfgReposSec")+": "+orDefault(strings.Join(status.WatchedRepos, ", "), m.Text("repoUnconfirmed"))).TextColor(pal.Text)
 						ui.Text(c, m.Text("cfgOwners")+": "+orDefault(strings.Join(owners, ", "), empty)).TextColor(pal.Text)
 					})
 				})

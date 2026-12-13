@@ -234,115 +234,69 @@ func (w *Watcher) WatchedRepoNames(cfg store.Config) []string {
 }
 
 func (w *Watcher) effectiveWatchReposLocked(cfg store.Config) []store.RepoConfig {
-	explicit := map[string]store.RepoConfig{}
-	excluded := map[string]bool{}
-	for _, repo := range cfg.Repos {
-		name := strings.TrimSpace(repo.Name)
-		if name == "" {
-			continue
-		}
-		if repo.EffectiveWatchMode() == store.RepoWatchExclude {
-			excluded[strings.ToLower(name)] = true
-		}
-	}
-	out := make([]store.RepoConfig, 0, len(cfg.Repos))
+	resolver := NewScopeResolver(cfg)
 	seen := map[string]bool{}
+	var out []store.RepoConfig
+	add := func(name string, facts RepoFacts) {
+		key := store.RepoKey(name)
+		if key == "" || seen[key] {
+			return
+		}
+		d := resolver.Resolve(name, facts)
+		if !d.InScope {
+			return
+		}
+		seen[key] = true
+		entry := store.RepoConfig{Name: name}
+		if len(d.ConfigIndices) == 1 {
+			entry = cfg.Repos[d.ConfigIndices[0]]
+		}
+		entry.Name = strings.TrimSpace(entry.Name)
+		entry.Watch = true
+		out = append(out, entry)
+	}
 	for _, repo := range cfg.Repos {
-		name := strings.TrimSpace(repo.Name)
-		if name == "" {
-			continue
-		}
-		key := strings.ToLower(name)
-		if excluded[key] {
-			continue
-		}
-		switch repo.EffectiveWatchMode() {
-		case store.RepoWatchInclude:
-			if seen[key] {
-				continue
-			}
-			repo.Watch = true
-			seen[key] = true
-			out = append(out, repo)
-		default:
-			explicit[key] = repo
+		if repo.EffectiveWatchMode() == store.RepoWatchInclude {
+			add(repo.Name, RepoFacts{})
 		}
 	}
+	listed := map[string]bool{}
 	for _, owner := range WatchedOwners(cfg) {
-		listed := map[string]bool{}
 		for _, repo := range w.discovered[strings.ToLower(owner)] {
-			fullName := DiscoveredRepoName(owner, repo)
-			key := strings.ToLower(fullName)
-			listed[key] = true
-			if repo.Fork || repo.Archived || repo.Disabled {
-				continue
-			}
-			if fullName == "" || seen[key] || excluded[key] {
-				continue
-			}
-			seen[key] = true
-			entry := store.RepoConfig{Name: fullName, Watch: true}
-			if configured, ok := explicit[key]; ok {
-				entry = configured
-				entry.Watch = true
-			}
-			out = append(out, entry)
+			name := DiscoveredRepoName(owner, repo)
+			listed[store.RepoKey(name)] = true
+			add(name, listingFacts(repo))
 		}
-		for key, status := range w.repoAccess {
-			repoOwner, _, ok := splitRepo(key)
-			if !ok || !status.Blocked || !strings.EqualFold(repoOwner, owner) || listed[key] || seen[key] || excluded[key] ||
-				status.RenamedTo != "" || status.ExcludedFromOwnerWatch || !w.vanishedUnknown[key].IsZero() {
-				continue
-			}
-			entry := store.RepoConfig{Name: status.Repo, Watch: true}
-			if configured, ok := explicit[key]; ok {
-				entry = configured
-				entry.Watch = true
-			}
-			seen[key] = true
-			out = append(out, entry)
+	}
+	for key, status := range w.repoAccess {
+		if !listed[key] && status.Blocked {
+			add(status.Repo, w.retainedFactsLocked(key))
 		}
 	}
 	return out
 }
 
+func listingFacts(repo gh.Repo) RepoFacts {
+	return RepoFacts{Listed: true, Disabled: repo.Disabled, Archived: repo.Archived, Fork: repo.Fork}
+}
+
+func (w *Watcher) retainedFactsLocked(key string) RepoFacts {
+	s := w.repoAccess[key]
+	// Access probes are scheduled only for prior targets or missing PRs.
+	// Unknown-visibility probes are not evidence of prior inclusion.
+	return RepoFacts{Blocked: s.Blocked, PreviouslyInScope: w.vanishedUnknown[key].IsZero() && !w.pendingReconcile[key],
+		Invitation: s.InviteURL != "", ExcludedFromOwnerWatch: s.ExcludedFromOwnerWatch, RenamedTo: s.RenamedTo}
+}
+
 func (w *Watcher) configuredWatchRepoLocked(cfg store.Config, name string) bool {
-	owner, _, ok := splitRepo(name)
-	if !ok {
-		return false
-	}
-	if RepoExcluded(cfg, name) {
-		return false
-	}
-	for _, repo := range w.effectiveWatchReposLocked(cfg) {
-		if strings.EqualFold(repo.Name, name) {
-			return true
+	key := store.RepoKey(name)
+	owner, _, _ := splitRepo(key)
+	facts := w.retainedFactsLocked(key)
+	for _, repo := range w.discovered[owner] {
+		if store.RepoKey(DiscoveredRepoName(owner, repo)) == key {
+			facts = listingFacts(repo)
+			break
 		}
 	}
-	repoKey := strings.ToLower(name)
-	for _, watched := range WatchedOwners(cfg) {
-		if !strings.EqualFold(watched, owner) {
-			continue
-		}
-		key := strings.ToLower(watched)
-		if w.discoveryAuthoritative[key] {
-			if w.vanishedPrivate[repoKey] || !w.vanishedUnknown[repoKey].IsZero() {
-				return true
-			}
-			if status, ok := w.repoAccess[repoKey]; ok &&
-				!status.ExcludedFromOwnerWatch &&
-				status.RenamedTo == "" &&
-				status.WriteReview == gh.AccessAvailable {
-				return true
-			}
-			return false
-		}
-		for _, repo := range w.discovered[key] {
-			if strings.EqualFold(DiscoveredRepoName(watched, repo), name) {
-				return false
-			}
-		}
-		return true
-	}
-	return false
+	return ResolveRepoScope(cfg, name, facts).InScope
 }

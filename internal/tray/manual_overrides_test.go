@@ -71,7 +71,7 @@ func TestManualOverridesOnlyApplyOnce(t *testing.T) {
 	v.Type("o/r#7")
 	click(m.Text("manualAdjust"))
 	click(m.Text("effortLow"))
-	click("6")
+	click(m.Text("intensityLight"))
 	click(m.Text("fullReviewCheckbox"))
 	click(m.Text("manualReset"))
 	if m.manualEnqueueForm().params() != (state.ReviewParams{}) {
@@ -139,7 +139,7 @@ func TestManualListEntryAndExplicitAdjustment(t *testing.T) {
 				if m.enqueuePR != "o/r#7" || !m.enqueueOverridesOpen {
 					t.Fatal("missing prefilled target")
 				}
-				click("6")
+				click(m.Text("intensityLight"))
 				want.Intensity = store.IntensityLight
 				click(m.Text("qEnqueueBtn"))
 			} else {

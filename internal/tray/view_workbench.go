@@ -348,8 +348,8 @@ func (m *Model) manualOverridePanel(c *ui.Context, raw string, busy bool) {
 		ui.Column(c).FillWidth().Gap(6).IgnoreInput(busy).AccessDisabled(busy).Children(func() {
 			ui.Text(c, m.Text("runPreviewEffort")).FontSize(12).Bold().TextColor(pal.TextMuted)
 			uiSegmented(c, &m.enqueueEffortIdx, m.effortChoiceLabels(), "wb-enq-effort")
-			ui.Text(c, m.Text("previewGroups")).FontSize(12).Bold().TextColor(pal.TextMuted)
-			uiSegmented(c, &m.enqueueIntensityIdx, []string{m.Text("intensityDefault"), "6", "12", m.Text("previewUncapped")}, "wb-enq-intensity")
+			ui.Text(c, m.Text("cfgIntensity")).FontSize(12).Bold().TextColor(pal.TextMuted)
+			uiSegmented(c, &m.enqueueIntensityIdx, m.intensityChoiceLabels(), "wb-enq-intensity")
 			ui.Checkbox(c, &m.enqueueFull, m.Text("fullReviewCheckbox"))
 			ui.Text(c, m.Text("manualFullHint")).FontSize(12).TextColor(pal.TextMuted)
 		})

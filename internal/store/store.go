@@ -413,7 +413,7 @@ func readConfigRevision(lastGood *Config, persistMigration bool) (Config, string
 	if err := validateConfig(cfg); err != nil {
 		return invalid(fmt.Errorf("%w: validate %s: %w", ErrInvalidConfig, path, err))
 	}
-	if migrated != nil && persistMigration {
+	if migrated != nil && persistMigration && len(ConfigIssues(cfg)) == 0 {
 		newRevision, err := writeConfigData(path, migrated, revision, false)
 		if errors.Is(err, ErrConfigConflict) {
 			return invalid(err)
@@ -546,7 +546,7 @@ func migrateLegacyModelSelections(data []byte, providers []ProviderConfig) ([]by
 }
 
 func SaveConfig(cfg Config) error {
-	_, err := saveConfig(cfg, "")
+	_, err := saveConfig(cfg, "", nil)
 	return err
 }
 
@@ -582,7 +582,7 @@ func SaveConfigAtRevision(cfg Config, revision string) (string, error) {
 	if err := ValidateModelTransition(previous, cfg); err != nil {
 		return "", err
 	}
-	return saveConfig(cfg, revision)
+	return saveConfig(cfg, revision, previous.Watch.Authors)
 }
 
 func readConfigData(path string) ([]byte, string, error) {
@@ -603,7 +603,24 @@ func configRevision(data []byte) string {
 	return hex.EncodeToString(hash[:])
 }
 
-func saveConfig(cfg Config, revision string) (string, error) {
+func saveConfig(cfg Config, revision string, previousAuthors []string) (string, error) {
+	if issues := ConfigIssues(cfg); len(issues) > 0 {
+		details := make([]string, 0, len(issues))
+		for _, issue := range issues {
+			details = append(details, issue.Field+": "+issue.Message)
+		}
+		return "", fmt.Errorf("%w: %s", ErrInvalidConfig, strings.Join(details, "; "))
+	}
+	// Keep validated, untouched role literals on revisioned saves. New or
+	// edited roles are still canonicalized, as are all roles at runtime.
+	if cfg.Watch.Authors != nil && !slices.Equal(cfg.Watch.Authors, previousAuthors) {
+		authors := make([]string, len(cfg.Watch.Authors))
+		for i, a := range cfg.Watch.Authors {
+			authors[i] = strings.ToUpper(a)
+		}
+		cfg.Watch.Authors = authors
+	}
+
 	cfg.Providers = normalizeLegacyDeepSeekProviders(cfg.Providers)
 	if err := validateConfig(cfg); err != nil {
 		return "", fmt.Errorf("%w: %w", ErrInvalidConfig, err)

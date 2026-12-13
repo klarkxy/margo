@@ -81,4 +81,12 @@ func TestZZShots(t *testing.T) {
 		m.SetActivePage(PageRepos)
 		m.modelPickerOpen["repo:klarkxy/margo"] = true
 	})
+	shot("discovery-empty-roles", func() {
+		client.cfg.Watch.Authors = []string{}
+		client.cfg.Watch.Owners = []string{"klarkxy", "acme"}
+		m = NewModel(client)
+		m.SetWindowVisible(true)
+		m.SetActivePage(PageRepos)
+		m.repoTab = reposScope
+	})
 }

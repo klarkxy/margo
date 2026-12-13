@@ -23,7 +23,7 @@ func TestRepoRowsEffectiveStateDedupeAndSort(t *testing.T) {
 			{Name: "Klarkxy/Configured"},
 		},
 	}
-	discovered := []string{"other/unconfigured", "klarkxy/discovered", "klarkxy/configured"}
+	discovered := []string{"other/unconfigured", "klarkxy/discovered", "klarkxy/configured", "other/explicit", "acme/inherited"}
 	rows := repoRows(form, discovered)
 	if len(rows) != 7 {
 		t.Fatalf("rows = %#v, want 7 deduplicated rows", rows)
@@ -55,7 +55,7 @@ func TestRepoRowsEffectiveStateDedupeAndSort(t *testing.T) {
 		"acme/excluded":      {repoRowExcluded, false, 3},
 		"Klarkxy/Configured": {repoRowWatchedByOwner, true, 4},
 		"klarkxy/discovered": {repoRowWatchedByOwner, true, -1},
-		"other/unconfigured": {repoRowNotMatched, false, -1},
+		"other/unconfigured": {repoRowWatchedByOwner, true, -1},
 	} {
 		row, ok := byName[name]
 		if !ok {
@@ -74,7 +74,7 @@ func reposPageEffectiveFixture(t *testing.T) (*Model, *fakeClient) {
 	cfg.Repos = nil
 	view := testPRView("klarkxy/ds-dot", 7)
 	f := &fakeClient{
-		status: api.Status{Language: "en"},
+		status: api.Status{Language: "en", WatchedRepos: []string{"klarkxy/ds-dot"}},
 		cfg:    cfg,
 		hasCfg: true,
 		prs:    []engine.PRView{view},

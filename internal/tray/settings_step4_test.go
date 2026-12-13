@@ -331,13 +331,26 @@ func TestConfigRepairModeExposesAndSavesRepair(t *testing.T) {
 	if err := view.Click(m.Text("cfgSaveRepair")); err != nil {
 		t.Fatalf("click save repair: %v", err)
 	}
-	select {
-	case <-redraw:
-	case <-time.After(time.Second):
-		t.Fatal("repair save did not complete")
-	}
-	if f.saveCalls != 1 {
-		t.Fatalf("repair saveCalls=%d, want 1", f.saveCalls)
+	// Provider status also triggers a redraw on the default settings tab.
+	// The click registers an in-flight save synchronously; only inspect
+	// the result after that operation has finished.
+	deadline := time.After(time.Second)
+	for {
+		select {
+		case <-redraw:
+			if m.configSaveInFlight() {
+				continue
+			}
+			f.mu.Lock()
+			calls := f.saveCalls
+			f.mu.Unlock()
+			if calls != 1 {
+				t.Fatalf("repair saveCalls=%d, want 1", calls)
+			}
+			return
+		case <-deadline:
+			t.Fatal("repair save did not complete")
+		}
 	}
 }
 
@@ -381,7 +394,7 @@ func TestConfigApplyShowsFieldErrorThenAppliesCorrection(t *testing.T) {
 	}
 	redraw := make(chan struct{}, 1)
 	m.Redraw = func() { redraw <- struct{}{} }
-	if err := view.Click("3x"); err != nil {
+	if err := view.Click(fmt.Sprintf(m.Text("cfgPRCount"), "3")); err != nil {
 		t.Fatal(err)
 	}
 	view.Frame()
@@ -459,14 +472,14 @@ func TestRevertingASettingsChoiceClearsDirty(t *testing.T) {
 	m.SetActivePage(PageConfig)
 	m.SetConfigSubPage(ConfigSubReview)
 	view := ui.NewTester(m.View, 1180, 900)
-	if err := view.Click("3x"); err != nil {
+	if err := view.Click(fmt.Sprintf(m.Text("cfgPRCount"), "3")); err != nil {
 		t.Fatal(err)
 	}
 	view.Frame()
 	if !m.cfgDirty || !view.HasText(m.Text("cfgApplyChanges")) {
 		t.Fatal("new choice did not stage the edit")
 	}
-	if err := view.Click("2x"); err != nil {
+	if err := view.Click(fmt.Sprintf(m.Text("cfgPRCount"), "2")); err != nil {
 		t.Fatal(err)
 	}
 	view.Frame()

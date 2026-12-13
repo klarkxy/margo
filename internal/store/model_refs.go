@@ -80,8 +80,8 @@ func validateConcreteModelSelection(cfg Config, model string) error {
 }
 
 func sameRepoConfigSlot(a, b RepoConfig) bool {
-	if a.Name != "" && b.Name != "" && strings.EqualFold(a.Name, b.Name) {
-		return true
+	if RepoKey(a.Name) != "" && RepoKey(b.Name) != "" {
+		return RepoKey(a.Name) == RepoKey(b.Name)
 	}
 	return a.Path != "" && b.Path != "" && filepath.Clean(a.Path) == filepath.Clean(b.Path)
 }
