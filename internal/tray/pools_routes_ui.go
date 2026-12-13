@@ -542,7 +542,7 @@ func (m *Model) routeSummary(route store.RouteConfig) string {
 		overrides = append(overrides, m.Text("runPreviewModel")+" "+route.Model)
 	}
 	if route.Intensity != "" {
-		overrides = append(overrides, m.Text("runPreviewIntensity")+" "+m.intensityValueLabel(route.Intensity))
+		overrides = append(overrides, m.Text("cfgIntensity")+" "+m.intensityValueLabel(route.Intensity))
 	}
 	if route.Effort != "" {
 		overrides = append(overrides, m.Text("runPreviewEffort")+" "+m.effortValueLabel(route.Effort))
@@ -623,12 +623,9 @@ func (m *Model) runPreviewScope() store.RunScope {
 		RepoName:    repoName,
 		Author:      author,
 	}
-	for i := range m.cfgForm.Repos {
-		if repoName != "" && strings.EqualFold(strings.TrimSpace(m.cfgForm.Repos[i].Name), repoName) {
-			scope.Repo = &m.cfgForm.Repos[i]
-			scope.RepoIndex = i
-			break
-		}
+	if ids := store.RepoIndices(store.Config{Repos: m.cfgForm.Repos}, repoName); len(ids) == 1 {
+		scope.Repo = &m.cfgForm.Repos[ids[0]]
+		scope.RepoIndex = ids[0]
 	}
 	for i := range m.cfgForm.People {
 		if author != "" && strings.EqualFold(strings.TrimSpace(m.cfgForm.People[i].Login), author) {
@@ -695,7 +692,7 @@ func (m *Model) runPreviewPanel(c *ui.Context, pal palette) {
 		}{
 			{m.Text("runPreviewModel"), resolved.Model, resolved.ModelExplain},
 			{m.Text("runPreviewEffort"), m.effortValueLabel(resolved.Effort), resolved.EffortSource},
-			{m.Text("runPreviewIntensity"), m.intensityValueLabel(resolved.Intensity), resolved.IntensitySource},
+			{m.Text("cfgIntensity"), m.intensityValueLabel(resolved.Intensity), resolved.IntensitySource},
 			{m.Text("runPreviewPlan"), m.planValueLabel(resolved.Plan), resolved.PlanSource},
 		}
 		for _, row := range rows {
@@ -917,7 +914,7 @@ func (m *Model) routeOverridesEditor(c *ui.Context, pal palette, keyPrefix strin
 		intIdx := indexOfStr(intensityChoices, *intensityVal)
 		prevInt := intIdx
 		ui.Column(c).FillWidth().Gap(4).Children(func() {
-			ui.Text(c, m.Text("routeIntensityLabel")).FontSize(12).Bold().TextColor(pal.TextMuted)
+			ui.Text(c, m.Text("cfgIntensity")).FontSize(12).Bold().TextColor(pal.TextMuted)
 			uiSegmented(c, &intIdx, m.intensityChoiceLabels(), keyPrefix+":intensity")
 		})
 		if intIdx != prevInt {

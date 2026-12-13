@@ -436,6 +436,7 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 	out.Review = result
 	if result.Model != "" {
 		out.Model = result.Model
+		out.Effort = result.Effort
 	}
 	if result.ModelSource != "" {
 		out.ModelSource = result.ModelSource
@@ -456,7 +457,7 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 		BaseSHA:              input.MergeBase,
 		HeadSHA:              input.Head,
 		Model:                out.Model,
-		Effort:               settings.Effort,
+		Effort:               out.Effort,
 		Plan:                 plan,
 		Intensity:            settings.Intensity,
 		Language:             d.Config.Language,
