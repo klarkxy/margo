@@ -7,6 +7,7 @@ import (
 	"io"
 	"maps"
 	"net"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -458,16 +459,29 @@ func (m *Model) configReadySnapshot() bool {
 func (m *Model) configSaveInFlight() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.cfgSaveInFlight > 0
+	return m.cfgSaveInFlight > 0 || m.autoPostStopPendingLocked()
 }
 
 func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 	m.mu.Lock()
 	ready = m.configReady
 	pending := m.pendingCfg
+	if pending != nil && pending.disabledAutoPost {
+		// Rebase the live form, including unfinished text and edits made during
+		// the request. Neither rebuild it nor acknowledge an ordinary Apply.
+		m.pendingCfg = nil
+		m.cfgFormGen++
+		m.mu.Unlock()
+		m.cfgBase, m.cfgRevision = pending.Config, pending.Revision
+		m.cfgForm.WatchAutoPost = false
+		m.cfgEditRev++
+		m.cfgSavedKey = ""
+		m.reconcileConfigDirty()
+		return ready, ""
+	}
 	confirmation := m.confirmAutoPost
 	enabling := confirmation != nil && confirmation.enabling
-	if enabling && pending != nil && !pending.explicit {
+	if (enabling || m.stopAutoPostBusy) && pending != nil && !pending.explicit {
 		pending = nil
 	} else {
 		m.pendingCfg = nil
@@ -575,10 +589,29 @@ func (m *Model) prepareConfigSaveWithFeedback(cfg store.Config, revision string,
 	return m.prepareConfigSaveChecked(cfg, revision, apply, nil)
 }
 func (m *Model) prepareConfigSaveChecked(cfg store.Config, revision string, apply bool, guard func(context.Context, string) error) func(context.Context) error {
+	return m.prepareConfigWrite(cfg, revision, configWrite{apply: apply, guard: guard})
+}
+
+type configWrite struct {
+	apply        bool
+	stopAutoPost bool
+	guard        func(context.Context, string) error
+}
+
+func (m *Model) prepareConfigWrite(cfg store.Config, revision string, write configWrite) func(context.Context) error {
 	editRev, draftRev := m.cfgEditRev, m.cfgDraftRev
-	m.cfgSavedKey = ""
 	m.mu.Lock()
-	m.cfgApplyErr = nil
+	if m.autoPostStopPendingLocked() {
+		m.mu.Unlock()
+		return func(context.Context) error { return store.ErrConfigConflict }
+	}
+	if write.stopAutoPost {
+		m.stopAutoPostBusy = true
+		m.stopAutoPostErr = nil
+	} else {
+		m.cfgApplyErr = nil
+	}
+	m.cfgSavedKey = ""
 	m.cfgSaveSeq++
 	m.cfgSaveInFlight++
 	seq := m.cfgSaveSeq
@@ -588,14 +621,18 @@ func (m *Model) prepareConfigSaveChecked(cfg store.Config, revision string, appl
 	}
 	m.mu.Unlock()
 	return func(ctx context.Context) error {
-		return m.saveConfig(ctx, cfg, revision, seq, formGen, editRev, draftRev, apply, guard)
+		return m.saveConfig(ctx, cfg, revision, seq, formGen, editRev, draftRev, write)
 	}
 }
 
-func (m *Model) saveConfig(ctx context.Context, cfg store.Config, revision string, seq, formGen, editRev, draftRev uint64, apply bool, guard func(context.Context, string) error) (saveErr error) {
+func (m *Model) saveConfig(ctx context.Context, cfg store.Config, revision string, seq, formGen, editRev, draftRev uint64, write configWrite) (saveErr error) {
 	defer func() {
 		m.mu.Lock()
-		if apply && saveErr != nil && seq == m.cfgSaveSeq && formGen == m.cfgFormGen {
+		if write.stopAutoPost {
+			m.stopAutoPostBusy = false
+			m.stopAutoPostErr = saveErr
+		}
+		if write.apply && saveErr != nil && seq == m.cfgSaveSeq && formGen == m.cfgFormGen {
 			m.cfgApplyErr, m.cfgApplyErrRev = saveErr, draftRev
 		}
 		if m.cfgSaveInFlight > 0 {
@@ -606,12 +643,16 @@ func (m *Model) saveConfig(ctx context.Context, cfg store.Config, revision strin
 	m.cfgOpMu.Lock()
 	defer m.cfgOpMu.Unlock()
 	m.mu.Lock()
+	if write.stopAutoPost && (seq != m.cfgSaveSeq || formGen != m.cfgFormGen || !m.canStopAutoPostLocked(revision)) {
+		m.mu.Unlock()
+		return store.ErrConfigConflict
+	}
 	if seq != m.cfgSaveSeq {
 		m.mu.Unlock()
 		return nil
 	}
 	expected := revision
-	if m.cfgSaveTip != "" && m.cfgSaveFormGen == formGen {
+	if !write.stopAutoPost && m.cfgSaveTip != "" && m.cfgSaveFormGen == formGen {
 		expected = m.cfgSaveTip
 	}
 	m.actionErr = nil
@@ -621,8 +662,8 @@ func (m *Model) saveConfig(ctx context.Context, cfg store.Config, revision strin
 	if loadErr != nil && !repair {
 		return loadErr
 	}
-	if guard != nil {
-		if err := guard(ctx, expected); err != nil {
+	if write.guard != nil {
+		if err := write.guard(ctx, expected); err != nil {
 			return err
 		}
 	}
@@ -630,18 +671,22 @@ func (m *Model) saveConfig(ctx context.Context, cfg store.Config, revision strin
 	if err != nil {
 		return err
 	}
+	if write.stopAutoPost && (snap.Revision == "" || !reflect.DeepEqual(snap.Config, cfg)) {
+		return store.ErrConfigConflict
+	}
 	m.mu.Lock()
 	previousProviders := m.configSnap.Config.Providers
 	m.cfgGen++
 	m.configSnap = snap
 	m.configReady = true
+	m.stopAutoPostErr = nil
 	m.configRepair = false
 	m.configConnectionErr = nil
 	m.refresh.config.record(nil)
 	m.cfgSaveFormGen = formGen
 	m.cfgSaveTip = snap.Revision
 	if seq == m.cfgSaveSeq && formGen == m.cfgFormGen {
-		m.pendingCfg = &pendingConfig{ConfigSnapshot: snap, explicit: true, saved: true, editRev: editRev}
+		m.pendingCfg = &pendingConfig{ConfigSnapshot: snap, explicit: true, saved: true, editRev: editRev, disabledAutoPost: write.stopAutoPost}
 	}
 	if previousProviders != nil || snap.Config.Providers != nil {
 		changedProviderRuntime(previousProviders, snap.Config.Providers, func(name string) {
@@ -686,6 +731,12 @@ func (m *Model) autoPostState() autoPostConfirmation {
 func (m *Model) reloadConfig(ctx context.Context, editRev uint64) error {
 	m.cfgOpMu.Lock()
 	defer m.cfgOpMu.Unlock()
+	m.mu.Lock()
+	stopping := m.autoPostStopPendingLocked()
+	m.mu.Unlock()
+	if stopping {
+		return store.ErrConfigConflict
+	}
 	m.beginAction()
 	snap, err := m.client.Config(ctx)
 	m.mu.Lock()
@@ -697,6 +748,7 @@ func (m *Model) reloadConfig(ctx context.Context, editRev uint64) error {
 	m.cfgSaveSeq++
 	m.cfgSaveTip = ""
 	m.cfgApplyErr = nil
+	m.stopAutoPostErr = nil
 	m.mu.Unlock()
 	return m.record(err)
 }
@@ -708,6 +760,11 @@ func isConfigConnectionError(err error) bool {
 }
 
 func (m *Model) applyConfigReadLocked(snap api.ConfigSnapshot, err error, reloadRev *uint64) bool {
+	if reloadRev == nil && m.stopAutoPostBusy {
+		// Ignore intermediate reads; the save response (or subsequent refresh)
+		// is authoritative. Never replace a dirty form mid-transaction.
+		return false
+	}
 	if isConfigConnectionError(err) {
 		m.configConnectionErr = err
 		return false

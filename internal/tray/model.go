@@ -386,12 +386,13 @@ func (s refreshState) offlineLabel(err error) string {
 
 type pendingConfig struct {
 	api.ConfigSnapshot
-	recovery    bool
-	recovered   bool
-	explicit    bool
-	saved       bool
-	matchesSave bool
-	editRev     uint64
+	recovery         bool
+	recovered        bool
+	explicit         bool
+	saved            bool
+	matchesSave      bool
+	disabledAutoPost bool
+	editRev          uint64
 }
 
 type cfgFieldEdit struct {
@@ -466,6 +467,8 @@ type Model struct {
 	cfgFailDraftRev  uint64 // draft generation when configuration reads first failed
 	cfgSaveSeq       uint64
 	cfgSaveInFlight  int
+	stopAutoPostBusy bool
+	stopAutoPostErr  error
 	cfgFormGen       uint64
 	cfgSaveFormGen   uint64
 	cfgSaveTip       string
