@@ -183,3 +183,52 @@ func TestRunPreviewRoleOnlyModelDoesNotInventFallback(t *testing.T) {
 		t.Fatalf("%+v, %v", got, err)
 	}
 }
+
+func TestRunPreviewExactRepoPatternsWithoutLocalPath(t *testing.T) {
+	cfg := store.Config{Model: "global", Routes: []store.RouteConfig{
+		{Repos: []string{"org/other"}, Model: "other", Effort: "low"},
+		{Repos: []string{"org/*", "!org/Old"}, Model: "team", Effort: "high"},
+	}}
+	for _, repo := range []string{"org/app", "org/OLD", "org/Other", "else/app"} {
+		s := store.RunScope{RepoName: repo}
+		run, err := store.ResolveRunFor(cfg, s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := resolveRunPreview(cfg, s)
+		if err != nil || got.Model != (previewField{Value: run.Model, Source: run.ModelExplain}) || got.Effort != (previewField{Value: run.Effort, Source: run.EffortSource}) {
+			t.Fatalf("%s: %+v, %v; want %+v", repo, got, err, run)
+		}
+	}
+	for _, pat := range []string{"/work/app", "./work", "../app", "~/repo", "C:\\work\\app", "\\\\server\\share", "!/work/app"} {
+		if got := uncertainRoute(store.RouteConfig{Repos: []string{pat}}, store.RunScope{RepoName: "org/app"}); got != "previewPath" {
+			t.Errorf("%s: got %q, want previewPath", pat, got)
+		}
+	}
+}
+
+func TestRunPreviewRebindsPointerIdentitiesAndIndices(t *testing.T) {
+	cfg := store.Config{
+		Model:  "global",
+		Repos:  []store.RepoConfig{{Name: "org/other"}, {Name: " Org/App ", Path: " /new/app ", Model: "repo"}},
+		People: []store.PersonConfig{{Login: "bob"}, {Login: " @Alex ", Effort: "high"}},
+	}
+	old := store.RunScope{
+		Repo: &store.RepoConfig{Name: " org/app ", Path: "/old/app", Model: "stale"}, RepoIndex: -1,
+		Person: &store.PersonConfig{Login: " @alex ", Effort: "low"}, PersonIndex: -1,
+	}
+	for _, s := range []store.RunScope{old, {RepoName: " org/app ", Author: " @alex "}} {
+		actual := previewScope(cfg, s)
+		if actual.Repo != &cfg.Repos[1] || actual.RepoIndex != 1 || actual.Person != &cfg.People[1] || actual.PersonIndex != 1 || actual.RepoPath != "/new/app" || actual.Author != "alex" || actual.RepoName != "org/app" {
+			t.Fatalf("unexpected binding: %+v", actual)
+		}
+		got, err := resolveRunPreview(cfg, s)
+		if err != nil || got.Model.Value != "repo" || got.Effort.Value != "high" || !strings.HasPrefix(got.Model.Source, "repos[1]") || !strings.HasPrefix(got.Effort.Source, "people[1]") {
+			t.Fatalf("%+v, %v", got, err)
+		}
+	}
+	got, err := resolveRunPreview(store.Config{Model: "global"}, old)
+	if err != nil || got.Model.Value != "global" || got.Effort.Source != "default" {
+		t.Fatalf("removed overrides survived: %+v, %v", got, err)
+	}
+}
