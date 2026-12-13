@@ -3179,6 +3179,72 @@ func TestNormalizePRRefRejectsSignedAndZeroNumbers(t *testing.T) {
 	}
 }
 
+func TestDraftOriginFor(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		trigger    policy.Trigger
+		publish    *state.Publication
+		incomplete bool
+		want       draftOrigin
+	}{
+		{name: "manual trigger with nil publish", trigger: policy.TriggerManual, want: draftOriginManual},
+		{name: "watch failed", trigger: policy.TriggerWatch, publish: &state.Publication{Status: "failed"}, want: draftOriginAutoFailed},
+		{name: "watch skipped incomplete", trigger: policy.TriggerWatch, publish: &state.Publication{Status: "skipped"}, incomplete: true, want: draftOriginIncomplete},
+		{name: "watch nil publish", trigger: policy.TriggerWatch, want: draftOriginNotPosted},
+		{name: "watch skipped complete", trigger: policy.TriggerWatch, publish: &state.Publication{Status: "skipped"}, want: draftOriginNotPosted},
+		{name: "watch posted", trigger: policy.TriggerWatch, publish: &state.Publication{Status: "posted"}, want: draftOriginUnknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			attempt := engine.AttemptView{Trigger: tc.trigger, Publish: tc.publish}
+			summary := store.DraftSummary{Incomplete: tc.incomplete}
+			if got := draftOriginFor(attempt, summary); got != tc.want {
+				t.Fatalf("draftOriginFor() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestGroupsDraftOriginUsesAttemptsBeforeHistoryTruncation(t *testing.T) {
+	d := draft("draft-origin")
+	producer := testAttempt("draft-producer", "o/r", d.Number, state.OutcomeSucceeded)
+	producer.Trigger = policy.TriggerManual
+	producer.DraftID = d.ID
+	attempts := make([]engine.AttemptView, 0, 4)
+	for i := 0; i < 3; i++ {
+		attempts = append(attempts, testAttempt(fmt.Sprintf("newer-%d", i), "o/r", d.Number, state.OutcomeSucceeded))
+	}
+	attempts = append(attempts, producer)
+	m := &Model{}
+	groups := m.groupsFor(attempts, nil, testSummaries([]store.Draft{d}))
+	item, ok := findPRItem(groups, "o/r", d.Number)
+	if !ok || !item.HasDraft {
+		t.Fatalf("draft item missing: %#v", groups)
+	}
+	if item.DraftOrigin != draftOriginManual {
+		t.Fatalf("DraftOrigin = %v, want %v", item.DraftOrigin, draftOriginManual)
+	}
+	if len(item.Attempts) != 3 {
+		t.Fatalf("history attempts len = %d, want truncation to 3: %#v", len(item.Attempts), item.Attempts)
+	}
+	for _, attempt := range item.Attempts {
+		if attempt.ID == producer.ID {
+			t.Fatalf("draft-producing attempt was not truncated: %#v", item.Attempts)
+		}
+	}
+
+	unrelated := testAttempt("unrelated-draft", "o/r", d.Number, state.OutcomeSucceeded)
+	unrelated.Trigger = policy.TriggerManual
+	unrelated.DraftID = "other-draft"
+	groups = m.groupsFor([]engine.AttemptView{unrelated}, nil, testSummaries([]store.Draft{d}))
+	item, ok = findPRItem(groups, "o/r", d.Number)
+	if !ok || !item.HasDraft {
+		t.Fatalf("draft item without attempts missing: %#v", groups)
+	}
+	if item.DraftOrigin != draftOriginUnknown {
+		t.Fatalf("DraftOrigin without matching attempt = %v, want %v", item.DraftOrigin, draftOriginUnknown)
+	}
+}
+
 func TestGroupsMarksReviewedCurrentHead(t *testing.T) {
 	view7 := testPRView("o/r", 7)
 	view7.Head = "abc"
@@ -3765,6 +3831,15 @@ func TestGroupsUnwatchedFailedPRDraftOnlyAttemptsAndPublishFailedRetention(t *te
 	}
 	if !foundPubFail {
 		t.Fatalf("unresolved publishFailed attempt was pruned from draft-only PR: %+v", draftItem.Attempts)
+	}
+}
+
+func TestHeroPRCardRendersDraftOriginBadge(t *testing.T) {
+	m := &Model{status: api.Status{Language: "en"}}
+	item := PRItem{Repo: "o/r", Number: 7, Badge: BadgePending, HasDraft: true, DraftOrigin: draftOriginAutoFailed}
+	tester := ui.NewTester(func(c *ui.Context) { m.heroPRCard(c, item) }, 900, 240)
+	if !tester.HasText(m.Text("draftOriginAutoFailed")) {
+		t.Fatalf("heroPRCard missing draft origin badge: %q", tester.Texts())
 	}
 }
 

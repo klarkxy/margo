@@ -140,6 +140,46 @@ func publishPosted(a engine.AttemptView) bool {
 	return a.Publish != nil && a.Publish.Status == "posted"
 }
 
+func draftOriginFor(attempt engine.AttemptView, summary store.DraftSummary) draftOrigin {
+	if publishPosted(attempt) {
+		return draftOriginUnknown
+	}
+	if attempt.Trigger != policy.TriggerWatch {
+		return draftOriginManual
+	}
+	if publishFailed(attempt) {
+		return draftOriginAutoFailed
+	}
+	if summary.Incomplete {
+		return draftOriginIncomplete
+	}
+	return draftOriginNotPosted
+}
+
+func (m *Model) draftOriginLabel(origin draftOrigin) string {
+	switch origin {
+	case draftOriginManual:
+		return m.Text("draftOriginManual")
+	case draftOriginAutoFailed:
+		return m.Text("draftOriginAutoFailed")
+	case draftOriginIncomplete:
+		return m.Text("draftOriginIncomplete")
+	case draftOriginNotPosted:
+		return m.Text("draftOriginNotPosted")
+	}
+	return ""
+}
+
+func draftOriginTone(origin draftOrigin) tone {
+	switch origin {
+	case draftOriginAutoFailed:
+		return toneDanger
+	case draftOriginIncomplete:
+		return toneWarning
+	}
+	return toneNeutral
+}
+
 func prQueued(view engine.PRView) bool {
 	return view.Running == nil && (view.Action == policy.ActionRun || (view.Request != nil && view.Reason != policy.ReasonRetryBackoff))
 }
@@ -219,6 +259,16 @@ const (
 	BadgeManual  Badge = "manual"
 )
 
+type draftOrigin int
+
+const (
+	draftOriginUnknown    draftOrigin = iota
+	draftOriginManual                 // producing attempt Trigger != policy.TriggerWatch
+	draftOriginAutoFailed             // watch, Publish != nil && Status == "failed"
+	draftOriginIncomplete             // watch, not failed, summary.Incomplete
+	draftOriginNotPosted              // watch, anything else (Publish nil or "skipped" for other reasons)
+)
+
 type PRItem struct {
 	Repo                string
 	Number              int
@@ -235,6 +285,7 @@ type PRItem struct {
 	Summary             store.DraftSummary
 	Draft               store.Draft
 	HasDraft            bool
+	DraftOrigin         draftOrigin
 	HasFullDraft        bool
 	PendingDrafts       []store.DraftSummary
 	publishingDrafts    []store.DraftSummary
@@ -1189,6 +1240,14 @@ func (m *Model) groupsFor(attempts []engine.AttemptView, prs []engine.PRView, dr
 		if item.HasDraft && item.hasPublishWorkAt(item.Summary.HeadSHA) {
 			item.Summary = store.DraftSummary{}
 			item.HasDraft = false
+		}
+		if item.HasDraft {
+			for _, attempt := range item.Attempts {
+				if attempt.DraftID == item.Summary.ID {
+					item.DraftOrigin = draftOriginFor(attempt, item.Summary)
+					break
+				}
+			}
 		}
 		if len(item.Attempts) > maxTrackedHistoryAttempts {
 			filtered := item.Attempts[:0]

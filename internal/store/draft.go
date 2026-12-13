@@ -108,6 +108,7 @@ type DraftSummary struct {
 	PostableCount    int            `json:"postable_count"`
 	FindingCounts    map[string]int `json:"finding_counts,omitempty"`
 	ExcludedCount    int            `json:"excluded_count,omitempty"`
+	Incomplete       bool           `json:"incomplete,omitempty"`
 	PostedReviewID   int64          `json:"posted_review_id,omitempty"`
 	PostedHTMLURL    string         `json:"posted_html_url,omitempty"`
 	PublishIntentID  string         `json:"publish_intent_id,omitempty"`
@@ -135,6 +136,7 @@ func SummarizeDraft(draft Draft, posting bool) DraftSummary {
 		Posting:       posting,
 		CreatedAt:     draft.CreatedAt,
 		ExcludedCount: len(draft.Excluded),
+		Incomplete:    draft.IsIncomplete(),
 		RetryDrops:    draft.RetryDrops,
 		FullReason:    draft.FullReason,
 	}

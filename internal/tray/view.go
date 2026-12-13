@@ -798,10 +798,14 @@ func (m *Model) attentionLine(attention Attention) string {
 		return m.Text("attnPublishLine")
 	case AttentionDraft:
 		kept, total := m.postableCountsSummary(item.Summary)
-		if total == 0 {
-			return m.Text("attnDraftNone")
+		line := m.Text("attnDraftNone")
+		if total != 0 {
+			line = fmt.Sprintf(m.Text("attnDraftLine"), kept)
 		}
-		return fmt.Sprintf(m.Text("attnDraftLine"), kept)
+		if label := m.draftOriginLabel(item.DraftOrigin); label != "" {
+			return label + " · " + line
+		}
+		return line
 	case AttentionAccess:
 		return m.repoAccessText(attention.Access)
 	}
