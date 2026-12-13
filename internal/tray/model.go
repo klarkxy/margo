@@ -523,6 +523,11 @@ type Model struct {
 	repoChoices            map[string]*repoChoices
 	customProvOpen         bool
 	providerAddAdvanced    bool
+	providerAddTemplate    string
+	providerAddingName     string // guarded by mu
+	providerDetailAdvanced bool
+	providerDetailTarget   store.ProviderConfig
+	providerKeyGeneration  uint64
 	customLabelOpen        bool
 	advRepoRulesOpen       bool
 	poolAddOpen            bool
@@ -539,7 +544,6 @@ type Model struct {
 	cfgSavedKey       string
 	cfgApplyErr       error  // guarded by mu
 	cfgApplyErrRev    uint64 // guarded by mu
-	providerAddDone   bool
 	cfgBase           store.Config
 	cfgRevision       string
 	cfgRecovery       bool
@@ -577,6 +581,7 @@ type Model struct {
 	providerKeyEditing     map[string]bool
 	providerKeyInputs      map[string]string
 	providerKeySaved       map[string]bool
+	providerKeySaving      map[string]bool   // guarded by mu
 	providerKeyFailures    map[string]string // guarded by mu
 	providerAddErr         error             // guarded by mu
 	providerAddAttempt     uint64            // guarded by mu
@@ -593,7 +598,7 @@ type Model struct {
 	modelProbeRunning      map[string]bool
 	selectedProvider       string
 	providerPaneExpanded   bool
-	providerAddLastName    string
+	providerAddLastName    string // guarded by mu
 	probeDetailsOpen       map[string]bool
 }
 
@@ -609,6 +614,7 @@ func NewModel(client Client) *Model {
 		providerKeyEditing:        map[string]bool{},
 		providerKeyInputs:         map[string]string{},
 		providerKeySaved:          map[string]bool{},
+		providerKeySaving:         map[string]bool{},
 		providerModelCache:        map[string][]llm.ProviderModel{},
 		providerModelErrs:         map[string]error{},
 		providerModelRequested:    map[string]bool{},
