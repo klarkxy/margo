@@ -153,7 +153,7 @@ func TestRepoScopeEditsStayDraftAcrossTabsUntilApply(t *testing.T) {
 	m.navigate(navRepositories)
 	m.repoTab = reposScope
 	v := ui.NewTester(m.View, 1180, 760)
-	if err := v.Click(m.Text("whoAll")); err != nil {
+	if err := v.Click(m.Text("discoveryAllAuthors")); err != nil {
 		t.Fatal(err)
 	}
 	if err := v.Click(m.Text("routesTab")); err != nil {

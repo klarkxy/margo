@@ -181,4 +181,49 @@ func TestWorkbenchShots(t *testing.T) {
 	m.SetActivePage(PageRepos)
 	m.SetWindowVisible(true)
 	shot("discovery-conflict", 1180, 760)
+	f.cfg.Repos = nil
+	f.cfg.Watch.Owners = []string{"klarkxy"}
+	f.inventory = discoveryF58(false)
+	m = NewModel(f)
+	m.SetActivePage(PageRepos)
+	m.SetWindowVisible(true)
+	shot("discovery-f58", 1180, 760)
+	m.repoQuery = "DeepSeek"
+	m.inventoryFilter = inventoryAll
+	shot("discovery-fork", 480, 750)
+	m.repoQuery = ""
+	m.inventoryFilter = inventoryWatched
+	f.inventory.Summary.Success = 0
+	f.inventory.Summary.Blocked = 22
+	f.inventory.State = "partial"
+	for i, r := range f.inventory.Repos {
+		if r.InScope {
+			r.Scan = "blocked"
+			r.ReadPulls = "no_access"
+			r.LastOpenCount = r.OpenCount
+			r.OpenCount = nil
+			r.Stale = true
+			f.inventory.Repos[i] = r
+		}
+	}
+	shot("discovery-blocked", 820, 740)
+	f.inventory = discoveryF58(true)
+	f.inventory.Repos = nil
+	f.inventory.Summary = api.WatchSummary{}
+	shot("discovery-empty", 820, 740)
+	f.inventory = discoveryF58(false)
+	f.prs = []engine.PRView{{Key: state.NewPRKey("klarkxy", "dsh-spaces", 61), Title: "Verify discovery status", State: "open", VerificationPending: true}}
+	f.attempts = nil
+	f.drafts = nil
+	m.JumpToPR("klarkxy/dsh-spaces", 61)
+	shot("discovery-verification", 1180, 760)
+	m.SetActivePage(PageConfig)
+	m.SetConfigSubPage(ConfigSubPublish)
+	shot("discovery-settings", 1180, 760)
+	if err := m.prepareAutoPostConfirmation()(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	shot("discovery-confirm", 1180, 760)
+	shot("discovery-confirm-compact", 480, 660)
+
 }

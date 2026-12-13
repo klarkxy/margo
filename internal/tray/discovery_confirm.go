@@ -1,0 +1,224 @@
+package tray
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"reflect"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/store"
+)
+
+type watchConfirmation struct {
+	cfg            store.Config
+	revision       string
+	editRev        uint64
+	apply          bool
+	preview        api.WatchPreview
+	current, after []string
+}
+
+// Keep the local gate conservative even if the server has no inventory
+// for a new owner yet. Turning auto-post off never needs a working preview.
+func watchMayExpand(base, next store.Config) bool {
+	if !next.Watch.AutoPost {
+		return false
+	}
+	a, ae := store.ResolveWatch(base)
+	b, be := store.ResolveWatch(next)
+	if !base.Watch.AutoPost || ae != nil || be != nil || a.Who != b.Who || !strings.EqualFold(base.GitHub.User, next.GitHub.User) {
+		return true
+	}
+	for _, owner := range next.Watch.Owners {
+		if !base.Watch.HasOwner(owner) {
+			return true
+		}
+	}
+	for _, role := range b.Authors {
+		if !slices.Contains(a.Authors, role) {
+			return true
+		}
+	}
+	modes := func(repos []store.RepoConfig) map[string]string {
+		result := map[string]string{}
+		for _, r := range repos {
+			key := store.RepoKey(r.Name)
+			if key == "" {
+				continue
+			}
+			if _, duplicate := result[key]; duplicate {
+				return nil
+			}
+			result[key] = r.EffectiveWatchMode()
+		}
+		return result
+	}
+	was, now := modes(base.Repos), modes(next.Repos)
+	if was == nil || now == nil {
+		return true
+	}
+	for key, mode := range was {
+		if mode == store.RepoWatchExclude && now[key] != mode {
+			return true
+		}
+	}
+	for key, mode := range now {
+		if mode == store.RepoWatchInclude && was[key] != mode {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Model) prepareAutoPostConfirmation() func(context.Context) error {
+	cfg := m.cfgBase
+	cfg.Watch.AutoPost = true
+	return m.prepareWatchConfirmation(cfg, false)
+}
+
+func (m *Model) watchPreview(ctx context.Context, scope watchConfirmation) (watchConfirmation, error) {
+	inv, err := m.client.WatchRepos(ctx)
+	if err != nil {
+		return scope, err
+	}
+	p, err := m.client.PreviewWatch(ctx, scope.cfg, scope.revision)
+	if err != nil {
+		return scope, err
+	}
+	if strings.TrimSpace(p.Login) == "" || !strings.EqualFold(p.Login, inv.Login) {
+		return scope, errors.New(m.Text("cfgIdentityUnavailable"))
+	}
+	if p.InventoryVersion == "" || p.InventoryVersion != inv.InventoryVersion || p.Revision != scope.revision ||
+		scope.revision == "" || inv.ConfigRevision != scope.revision {
+		return scope, errors.New(m.Text("discoveryChanged"))
+	}
+	scope.preview = p
+	added := map[string]string{}
+	for _, r := range inv.Repos {
+		if r.InScope {
+			scope.current = append(scope.current, r.Name)
+			added[store.RepoKey(r.Name)] = r.Name
+		}
+	}
+	for _, name := range p.Removed {
+		delete(added, store.RepoKey(name))
+	}
+	for _, name := range p.Added {
+		added[store.RepoKey(name)] = name
+	}
+	for _, name := range added {
+		scope.after = append(scope.after, name)
+	}
+	slices.Sort(scope.after)
+	return scope, nil
+}
+
+func (m *Model) prepareWatchConfirmation(cfg store.Config, apply bool) func(context.Context) error {
+	if m.confirmReload || m.confirmAutoPost != nil {
+		return nil
+	}
+	scope := watchConfirmation{cfg: cfg, revision: m.cfgRevision, editRev: m.cfgEditRev, apply: apply}
+	confirmation := &autoPostConfirmation{scope: scope}
+	m.confirmAutoPost = confirmation
+	return func(ctx context.Context) error {
+		ctx, cancel := context.WithTimeout(ctx, refreshTimeout)
+		defer cancel()
+		result, err := m.watchPreview(ctx, scope)
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		confirmation.scope = result
+		confirmation.login = result.preview.Login
+		confirmation.previewErr = err
+		confirmation.done = true
+		return err
+	}
+}
+
+func (m *Model) enableAutoPost() {
+	state := m.autoPostState()
+	if !state.done || state.enabling || state.enableDone {
+		return
+	}
+	confirmation := m.confirmAutoPost
+	scope := state.scope
+	var err error
+	switch {
+	case m.cfgRecovery && !scope.apply:
+		err = errors.New(m.Text("cfgAutoPostRecovery"))
+	case m.hasIncompleteWatchedRepo():
+		err = errors.New(m.Text("cfgAutoPostRepoPath"))
+	case m.cfgDirty && !scope.apply || m.configSaveInFlight():
+		err = errors.New(m.Text("cfgAutoPostApplyFirst"))
+	case state.previewErr != nil:
+		err = state.previewErr
+	case state.login == "" || scope.editRev != m.cfgEditRev || scope.revision != m.cfgRevision:
+		err = errors.New(m.Text("discoveryChanged"))
+	}
+	m.mu.Lock()
+	confirmation.enableErr = err
+	confirmation.enabling = err == nil
+	confirmation.enableDone = false
+	m.mu.Unlock()
+	if err != nil {
+		return
+	}
+
+	// Recheck under cfgOpMu immediately before the revision-guarded PUT.
+	// Only immutable copies cross the goroutine boundary.
+	guard := func(ctx context.Context, expected string) error {
+		// Keep the existing live identity check separate from the read-only preview.
+		login, err := m.client.GitHubIdentity(ctx)
+		if err != nil || !strings.EqualFold(login, scope.preview.Login) {
+			return errors.New(m.Text("cfgIdentityUnavailable"))
+		}
+		next, err := m.watchPreview(ctx, watchConfirmation{cfg: scope.cfg, revision: expected})
+		if err != nil {
+			return err
+		}
+		if !reflect.DeepEqual(next.preview, scope.preview) || !slices.Equal(next.current, scope.current) || !slices.Equal(next.after, scope.after) {
+			return errors.New(m.Text("discoveryChanged"))
+		}
+		return nil
+	}
+	save := m.prepareConfigSaveChecked(scope.cfg, scope.revision, scope.apply, guard)
+	m.Run(func(ctx context.Context) error {
+		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		err := save(ctx)
+		m.mu.Lock()
+		confirmation.enabling = false
+		confirmation.enableDone = true
+		confirmation.enableErr = err
+		m.mu.Unlock()
+		return err
+	})
+}
+
+func (m *Model) scopeDetails(c *ui.Context, scope watchConfirmation) {
+	colors := pal(c)
+	cfg := scope.cfg
+	settings, _ := store.ResolveWatch(cfg)
+	who := map[string]string{"mine": "whoMine", "requested": "whoReq", "all": "discoveryAllAuthors"}
+	list := func(key string, names []string) {
+		ui.Text(c, fmt.Sprintf("%s (%d): %s", m.Text(key), len(names), orDefault(strings.Join(names, ", "), m.Text("cfgScopeNone")))).FontSize(13).TextColor(colors.Text)
+	}
+
+	ui.Column(c).FillWidth().Gap(6).Children(func() {
+		ui.Text(c, m.Text("cfgWho")+": "+m.Text(who[settings.Who])).TextColor(colors.Text)
+		list("cfgAuthors", settings.Authors)
+		list("cfgOwners", cfg.Watch.Owners)
+		if len(cfg.Watch.Owners) > 0 {
+			ui.Text(c, m.Text("cfgAutoPostDiscovered")).TextColor(colors.Text)
+		}
+		list("discoveryUnknownOwners", scope.preview.UnknownOwners)
+		list("discoveryAdded", scope.preview.Added)
+		list("discoveryRemoved", scope.preview.Removed)
+		list("discoveryCurrent", scope.current)
+		list("discoveryAfter", scope.after)
+	})
+}

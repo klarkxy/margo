@@ -39,6 +39,9 @@ const (
 )
 
 type Client interface {
+	WatchRepos(context.Context) (api.WatchInventory, error)
+	RefreshWatch(context.Context) (api.WatchRefresh, error)
+	PreviewWatch(context.Context, store.Config, string) (api.WatchPreview, error)
 	Status(ctx context.Context) (api.Status, error)
 	PRs(ctx context.Context) ([]engine.PRView, error)
 	Attempts(ctx context.Context, limit int, before string) ([]engine.AttemptView, error)
@@ -402,6 +405,8 @@ type cfgFieldEdit struct {
 }
 
 type autoPostConfirmation struct {
+	scope      watchConfirmation
+	previewErr error
 	done       bool
 	login      string
 	enabling   bool
@@ -444,6 +449,8 @@ type Model struct {
 	StartService     func()
 	WindowControls   *WindowControls
 	status           api.Status
+	discovery        discoveryRead
+	rediscovery      api.WatchRefresh
 	attempts         []engine.AttemptView
 	prs              []engine.PRView
 	drafts           []store.DraftSummary
@@ -496,6 +503,9 @@ type Model struct {
 	sidebarWidth      float32
 	searchQuery       string
 	repoQuery         string
+	inventoryFilter   int
+	manualRepoQuery   string
+	removeRepo        *store.RepoConfig
 	repoShortcutQuery bool
 	filterTab         int
 	wbMode            int
@@ -685,12 +695,14 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 	m.mu.Unlock()
 	var attempts []engine.AttemptView
 	var prs []engine.PRView
+	var pullsVersion string
 	var drafts []store.DraftSummary
 	var cfgSnap api.ConfigSnapshot
 	var metrics api.Metrics
 	var perfSnap perf.Snapshot
 	var effSnap api.EffectiveConfig
 	var attemptsErr, prsErr, draftsErr, cfgErr, metricsErr, perfErr, effErr error
+	var discovery discoveryRead
 	var reads sync.WaitGroup
 	reads.Go(func() {
 		attempts, attemptsErr = refreshRead(ctx, func(ctx context.Context) ([]engine.AttemptView, error) {
@@ -698,7 +710,13 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 		})
 	})
 	reads.Go(func() {
-		prs, prsErr = refreshRead(ctx, m.client.PRs)
+		if versioned, ok := m.client.(interface {
+			PRsWithInventory(context.Context) ([]engine.PRView, string, error)
+		}); ok {
+			prs, pullsVersion, prsErr = versioned.PRsWithInventory(ctx)
+		} else {
+			prs, prsErr = refreshRead(ctx, m.client.PRs)
+		}
 	})
 	reads.Go(func() {
 		drafts, draftsErr = refreshRead(ctx, m.client.Drafts)
@@ -712,6 +730,9 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 		})
 	}
 	if fetchDetails {
+		reads.Go(func() {
+			discovery.inventory, discovery.err = refreshRead(ctx, m.client.WatchRepos)
+		})
 		reads.Go(func() {
 			metrics, metricsErr = refreshRead(ctx, m.client.Metrics)
 		})
@@ -822,6 +843,15 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 		m.notified[key] = true
 	}
 	m.status = status
+	if fetchDetails {
+		discovery.updating = prsErr != nil || pullsVersion != "" && pullsVersion != discovery.inventory.InventoryVersion
+		m.discovery = discovery
+		if progress := discovery.inventory.Refresh; progress != nil && progress.RefreshID == m.rediscovery.RefreshID {
+			m.rediscovery = *progress
+		}
+	} else if m.discovery.inventory.InventoryVersion != status.InventoryVersion {
+		m.discovery = discoveryRead{}
+	}
 	m.refresh.attempts.record(attemptsErr)
 	m.refresh.prs.record(prsErr)
 	m.refresh.drafts.record(draftsErr)
@@ -932,6 +962,7 @@ func (m *Model) setOffline(err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.online = false
+	m.discovery = discoveryRead{err: err}
 	if !errors.Is(err, api.ErrNotRunning) || m.lastErr == nil {
 		m.lastErr = err
 	}
@@ -1231,8 +1262,8 @@ func (m *Model) groupsFor(attempts []engine.AttemptView, prs []engine.PRView, dr
 	groups := map[string][]PRItem{}
 	const maxTrackedHistoryAttempts = 3
 	for key, item := range items {
-		trackedOpen := item.View.Tracked && item.View.State == "open"
-		include := trackedOpen || item.View.Running != nil || prQueuedOrRetrying(item.View) || relevantError(item.View, resolved) ||
+		// Visibility must not promote an observation into tracked work.
+		include := item.View.State == "open" || item.View.VerificationPending || item.View.Running != nil || prQueuedOrRetrying(item.View) || relevantError(item.View, resolved) ||
 			item.hasDraftWork() || len(item.publishingDrafts) != 0
 		if !include {
 			delete(items, key)

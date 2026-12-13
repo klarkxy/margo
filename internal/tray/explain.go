@@ -64,6 +64,10 @@ var errorExplanations = map[policy.ErrorClass]explanation{
 }
 
 func explainPR(view engine.PRView) (explanation, bool) {
+	if view.VerificationPending {
+		return explanation{key: "discoveryVerify"}, true
+	}
+
 	if view.Running != nil {
 		return explanation{}, false
 	}

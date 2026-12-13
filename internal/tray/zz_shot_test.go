@@ -89,4 +89,18 @@ func TestZZShots(t *testing.T) {
 		m.SetActivePage(PageRepos)
 		m.repoTab = reposScope
 	})
+	for _, lang := range []string{"zh", "en", "ja"} {
+		shot("discovery-"+lang, func() {
+			client.status.Language = lang
+			client.cfg = cfg
+			client.cfg.Watch.Owners = []string{"klarkxy"}
+			client.cfg.Repos = nil
+			client.inventory = discoveryF58(false)
+			m = NewModel(client)
+			m.SetWindowVisible(true)
+			m.SetActivePage(PageRepos)
+			m.repoQuery = "margo"
+			m.SetExpanded("inventory:klarkxy/margo", true)
+		})
+	}
 }

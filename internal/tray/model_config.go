@@ -54,7 +54,7 @@ type configForm struct {
 	Routes             []store.RouteConfig
 	NewRepoName        string
 	NewRepoPath        string
-	NewRepoWatch       bool
+	NewRepoMode        int
 	NewProvName        string
 	NewProvProto       string
 	NewProvURL         string
@@ -174,9 +174,9 @@ func newConfigForm(cfg store.Config) configForm {
 		People:             append([]store.PersonConfig(nil), cfg.People...),
 		Pools:              clonePoolsMap(cfg.Pools),
 		Routes:             cloneRoutesSlice(cfg.Routes),
-		NewRepoWatch:       true,
-		NewProvProto:       "openai-responses",
-		NewPoolStrategy:    store.PoolStrategyFailover,
+
+		NewProvProto:    "openai-responses",
+		NewPoolStrategy: store.PoolStrategyFailover,
 	}
 	if len(cfg.Models) > 0 {
 		f.Models = make(map[string]store.ModelSettings, len(cfg.Models))
@@ -510,7 +510,7 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 		if hadInit && (!pending.explicit || pending.saved) {
 			m.cfgForm.NewRepoName = prev.NewRepoName
 			m.cfgForm.NewRepoPath = prev.NewRepoPath
-			m.cfgForm.NewRepoWatch = prev.NewRepoWatch
+			m.cfgForm.NewRepoMode = prev.NewRepoMode
 			m.cfgForm.NewProvName = prev.NewProvName
 			m.cfgForm.NewProvProto = prev.NewProvProto
 			m.cfgForm.NewProvURL = prev.NewProvURL
@@ -574,6 +574,9 @@ func (m *Model) prepareConfigSave(cfg store.Config, revision string) func(contex
 }
 
 func (m *Model) prepareConfigSaveWithFeedback(cfg store.Config, revision string, apply bool) func(context.Context) error {
+	return m.prepareConfigSaveChecked(cfg, revision, apply, nil)
+}
+func (m *Model) prepareConfigSaveChecked(cfg store.Config, revision string, apply bool, guard func(context.Context, string) error) func(context.Context) error {
 	editRev, draftRev := m.cfgEditRev, m.cfgDraftRev
 	m.cfgSavedKey = ""
 	m.mu.Lock()
@@ -587,11 +590,11 @@ func (m *Model) prepareConfigSaveWithFeedback(cfg store.Config, revision string,
 	}
 	m.mu.Unlock()
 	return func(ctx context.Context) error {
-		return m.saveConfig(ctx, cfg, revision, seq, formGen, editRev, draftRev, apply)
+		return m.saveConfig(ctx, cfg, revision, seq, formGen, editRev, draftRev, apply, guard)
 	}
 }
 
-func (m *Model) saveConfig(ctx context.Context, cfg store.Config, revision string, seq, formGen, editRev, draftRev uint64, apply bool) (saveErr error) {
+func (m *Model) saveConfig(ctx context.Context, cfg store.Config, revision string, seq, formGen, editRev, draftRev uint64, apply bool, guard func(context.Context, string) error) (saveErr error) {
 	defer func() {
 		m.mu.Lock()
 		if apply && saveErr != nil && seq == m.cfgSaveSeq && formGen == m.cfgFormGen {
@@ -619,6 +622,11 @@ func (m *Model) saveConfig(ctx context.Context, cfg store.Config, revision strin
 	m.mu.Unlock()
 	if loadErr != nil && !repair {
 		return loadErr
+	}
+	if guard != nil {
+		if err := guard(ctx, expected); err != nil {
+			return err
+		}
 	}
 	snap, err := m.client.SaveConfig(ctx, cfg, expected)
 	if err != nil {
@@ -659,33 +667,13 @@ func (m *Model) requestConfigReload() func(context.Context) error {
 		return nil
 	}
 	f := m.cfgForm
-	if m.cfgDirty || f.NewRepoName != "" || f.NewRepoPath != "" || (m.cfgFormInit && !f.NewRepoWatch) ||
+	if m.cfgDirty || f.NewRepoName != "" || f.NewRepoPath != "" || (m.cfgFormInit && f.NewRepoMode != 0) ||
 		f.NewProvName != "" || f.NewProvURL != "" || f.NewProvKeyEnv != "" || (m.cfgFormInit && f.NewProvProto != "" && f.NewProvProto != "openai-responses") ||
 		f.NewPersonLogin != "" || f.NewPersonModel != "" {
 		m.confirmReload = true
 		return nil
 	}
 	return m.prepareConfigReload()
-}
-
-func (m *Model) prepareAutoPostConfirmation() func(context.Context) error {
-	if m.confirmReload || m.confirmAutoPost != nil {
-		return nil
-	}
-	identity := &autoPostConfirmation{}
-	m.confirmAutoPost = identity
-	return func(ctx context.Context) error {
-		ctx, cancel := context.WithTimeout(ctx, refreshTimeout)
-		defer cancel()
-		login, err := m.client.GitHubIdentity(ctx)
-		m.mu.Lock()
-		if err == nil {
-			identity.login = login
-		}
-		identity.done = true
-		m.mu.Unlock()
-		return nil
-	}
 }
 
 func (m *Model) autoPostState() autoPostConfirmation {
@@ -695,49 +683,6 @@ func (m *Model) autoPostState() autoPostConfirmation {
 		return autoPostConfirmation{}
 	}
 	return *m.confirmAutoPost
-}
-
-func (m *Model) enableAutoPost() {
-	state := m.autoPostState()
-	if state.login == "" || state.enabling {
-		return
-	}
-	confirmation := m.confirmAutoPost
-	var cfg store.Config
-	var err error
-	switch {
-	case m.cfgRecovery:
-		err = errors.New(m.Text("cfgAutoPostRecovery"))
-	case m.hasIncompleteWatchedRepo():
-		err = errors.New(m.Text("cfgAutoPostRepoPath"))
-	case m.cfgDirty || m.configSaveInFlight():
-		err = errors.New(m.Text("cfgAutoPostApplyFirst"))
-	default:
-		// Enabling auto-post is a standalone, confirmed change, not Apply.
-		cfg = m.cfgBase
-	}
-	m.mu.Lock()
-	confirmation.enableErr = err
-	confirmation.enabling = err == nil
-	confirmation.enableDone = false
-	m.mu.Unlock()
-	if err != nil {
-		return
-	}
-
-	cfg.Watch.AutoPost = true
-	save := m.prepareConfigSave(cfg, m.cfgRevision)
-	m.Run(func(ctx context.Context) error {
-		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		defer cancel()
-		err := save(ctx)
-		m.mu.Lock()
-		confirmation.enabling = false
-		confirmation.enableDone = true
-		confirmation.enableErr = err
-		m.mu.Unlock()
-		return err
-	})
 }
 
 func (m *Model) reloadConfig(ctx context.Context, editRev uint64) error {
@@ -1004,6 +949,12 @@ func (m *Model) saveForm() {
 	}
 	if err != nil {
 		m.recordConfigApplyError(err, m.cfgDraftRev)
+		return
+	}
+	if watchMayExpand(m.cfgBase, cfg) {
+		if action := m.prepareWatchConfirmation(cfg, true); action != nil {
+			m.Run(action)
+		}
 		return
 	}
 	m.Run(m.prepareConfigSaveWithFeedback(cfg, m.cfgRevision, true))

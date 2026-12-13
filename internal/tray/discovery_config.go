@@ -127,8 +127,11 @@ func (m *Model) addRepoDraft() error {
 		m.repoQuery = name
 	} else {
 		r := store.RepoConfig{Name: name, Path: strings.TrimSpace(f.NewRepoPath)}
-		if f.NewRepoWatch {
+		switch f.NewRepoMode {
+		case 1:
 			r.SetWatchMode(store.RepoWatchInclude)
+		case 2:
+			r.SetWatchMode(store.RepoWatchExclude)
 		}
 		if f.repoNeedsPath(r) {
 			return fmt.Errorf("watched repository requires a local path")

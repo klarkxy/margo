@@ -217,7 +217,7 @@ func (m *Model) setupLinks(c *ui.Context) {
 func (m *Model) manualReview(c *ui.Context) {
 	pal := pal(c)
 	cfg, _ := m.ConfigAndMetrics()
-	repos := cfg.Config.Repos
+	repos := m.manualChoices(cfg.Config)
 	before := m.manualEnqueueForm()
 	busy := m.manualEnqueueBusy()
 	if !busy {
@@ -230,7 +230,7 @@ func (m *Model) manualReview(c *ui.Context) {
 		}
 		if !valid {
 			m.selectedEnqRepo = ""
-			if len(repos) == 1 {
+			if len(repos) == 1 && (repos[0].InScope || repos[0].Scan == "legacy") && repos[0].Scan != "blocked" && m.enqueuePR == "" {
 				m.selectedEnqRepo = repos[0].Name
 			}
 		}
@@ -250,12 +250,18 @@ func (m *Model) manualReview(c *ui.Context) {
 				_ = input.Changed()
 				raw := strings.TrimSpace(m.enqueuePR)
 				if len(repos) > 0 && (raw == "" || isPositiveDigits(strings.TrimPrefix(raw, "#"))) {
+					if len(repos) > 8 || m.manualRepoQuery != "" {
+						m.searchBox(c, &m.manualRepoQuery, "searchRepos")
+					}
 					ui.Row(c).Wrap().Gap(8).Children(func() {
 						for _, r := range repos {
+							if r.Name != m.selectedEnqRepo && !strings.Contains(store.RepoKey(r.Name), store.RepoKey(m.manualRepoQuery)) {
+								continue
+							}
 							if r.Name == "" {
 								continue
 							}
-							if uiButtonChoice(c, r.Name, r.Name == m.selectedEnqRepo).Disabled(busy).Clicked() {
+							if uiButtonChoice(c, m.manualChoiceLabel(r), r.Name == m.selectedEnqRepo).Disabled(busy).Clicked() {
 								m.selectedEnqRepo = r.Name
 							}
 						}
