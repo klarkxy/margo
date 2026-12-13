@@ -434,7 +434,15 @@ func TestFairScanRotationAndRateReserveAppliesToPages(t *testing.T) {
 	cfg := store.Config{Repos: []store.RepoConfig{{Name: "o/b", Watch: true}, {Name: "o/a", Watch: true}}}
 	for _, want := range []string{"a", "b"} {
 		granted.Store(false)
-		roundPoll(t, w, cfg)
+		res := roundPoll(t, w, cfg)
+		if summary := res.Outcome.Summary; !summary.RateLimited || summary.SkippedRepos != 2 || summary.FailedRepos != 0 || len(res.Repos) != 2 {
+			t.Fatalf("rate reserve summary: %+v", summary)
+		}
+		for _, repo := range res.Repos {
+			if !repo.Skipped || repo.Err != nil {
+				t.Fatalf("local reserve should skip %s: %+v", repo.Repo, repo)
+			}
+		}
 		s := w.DiscoverySnapshot()
 		if secondPage.Load() || first.Load() != "/repos/o/"+want+"/pulls" || s.Scans["o/a"].State != "rate_limited" || s.Scans["o/b"].State != "rate_limited" {
 			t.Fatalf("first=%v; scans=%+v", first.Load(), s.Scans)
@@ -512,7 +520,11 @@ func TestBudgetLeavesUnstartedReposForNextRound(t *testing.T) {
 	for i := 0; i <= maxPollConcurrency; i++ {
 		cfg.Repos = append(cfg.Repos, store.RepoConfig{Name: fmt.Sprintf("o/r%d", i), Watch: true})
 	}
-	roundPoll(t, w, cfg)
+	res := roundPoll(t, w, cfg)
+	w.RecordPoll(t.Context(), *res.Outcome)
+	if health := w.Health(); health.LastSuccessfulPollAt != nil || health.PollSummary == nil || health.PollSummary.SkippedRepos != 1 || health.PollSummary.FailureKind != "timeout" {
+		t.Fatalf("round timeout: %+v", health)
+	}
 	s := w.DiscoverySnapshot()
 	if reads.Load() != maxPollConcurrency || s.Scans["o/r8"].State != "not_attempted" || !s.Scans["o/r8"].LastAttemptAt.IsZero() || len(s.Scans) != 9 {
 		t.Fatalf("unattempted: %+v", s.Scans)
@@ -523,7 +535,11 @@ func TestBudgetLeavesUnstartedReposForNextRound(t *testing.T) {
 		}
 	}
 	stalled.Store(false)
-	roundPoll(t, w, cfg)
+	res = roundPoll(t, w, cfg)
+	w.RecordPoll(t.Context(), *res.Outcome)
+	if health := w.Health(); health.LastSuccessfulPollAt == nil || health.PollSummary != nil {
+		t.Fatalf("health after recovery: %+v", health)
+	}
 	if s := w.DiscoverySnapshot(); s.LastFullCoverageAt.IsZero() || len(s.AutoHolds) > 0 {
 		t.Fatalf("recovery: %+v", s.Scans)
 	}
@@ -564,5 +580,158 @@ func TestFailedAffiliationSharedPerRoundAndScopedByOwner(t *testing.T) {
 	}
 	if shared.Load() != 2 || primary.Load() != 4 {
 		t.Fatalf("shared=%d primary=%d", shared.Load(), primary.Load())
+	}
+}
+
+func TestPrepareTimeoutKeepsKnownPullsWithoutReportingSuccess(t *testing.T) {
+	w := roundWatcher(t, Options{ReadTimeout: 3 * time.Second, RoundBudget: 1200 * time.Millisecond, ProbeReserve: 200 * time.Millisecond}, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/user":
+			fmt.Fprint(w, `{"login":"viewer"}`)
+		case "/user/repository_invitations":
+			fmt.Fprint(w, "[")
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+		case "/repos/o/app/pulls":
+			fmt.Fprint(w, `[{"number":1,"state":"open"}]`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	w.RecordPoll(t.Context(), PollOutcome{Summary: PollSummary{FailureKind: "identity"}})
+	cfg := store.Config{Repos: []store.RepoConfig{{Name: "o/app", Watch: true}}}
+	res := roundPoll(t, w, cfg)
+	if len(res.Repos) != 1 || len(res.Repos[0].Pulls) != 1 || res.Outcome.Cancelled {
+		t.Fatalf("partial results lost: %+v", res)
+	}
+	w.RecordPoll(t.Context(), *res.Outcome)
+	if health := w.Health(); health.LastFullCoverageAt != nil || health.LastSuccessfulPollAt != nil || health.PollSummary == nil || health.PollSummary.FailureKind != "timeout" {
+		t.Fatalf("prepare timeout: %+v", health)
+	}
+}
+
+func TestLocalReservePreservesIdentityNotRoundCaches(t *testing.T) {
+	now := time.Unix(1733000000, 0)
+	reset := now.Add(2 * time.Hour)
+	var invites, affiliated atomic.Int32
+	w := roundWatcher(t, Options{Now: func() time.Time { return now }}, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/user":
+			fmt.Fprint(w, `{"login":"viewer"}`)
+		case "/users/a":
+			fmt.Fprint(w, `{"type":"User"}`)
+		case "/user/repos":
+			if affiliated.Add(1) == 1 {
+				w.WriteHeader(500)
+				return
+			}
+			fmt.Fprint(w, `[{"full_name":"a/new"}]`)
+		case "/user/repository_invitations":
+			invites.Add(1)
+			fmt.Fprint(w, "[]")
+		case "/repos/a/app/pulls":
+			w.Header().Set("X-RateLimit-Remaining", "10")
+			w.Header().Set("X-RateLimit-Reset", fmt.Sprint(reset.Unix()))
+			fmt.Fprint(w, "[]")
+		default:
+			fmt.Fprint(w, "[]")
+		}
+	})
+	cfg := store.Config{Watch: store.WatchConfig{Owners: []string{"a"}}}
+	w.RefreshDiscoveredRepos(t.Context(), cfg, &PollOutcome{})
+	first := w.discovery.round
+	at := w.discovery.invitationAt
+	if !first.AffiliatedRead() || w.discovery.owners["a"].State != "partial" || at.IsZero() {
+		t.Fatal("expected incomplete affiliation and fresh invitations")
+	}
+	if pulls := w.FetchPulls(t.Context(), store.RepoConfig{Name: "a/app"}); pulls.Err != nil {
+		t.Fatal(pulls.Err)
+	}
+	now = now.Add(61 * time.Minute)
+	ctx, err := w.startRound(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := checkFor(ctx)
+	if check == first || check.Reviewer() != "viewer" || check.AffiliatedRead() {
+		t.Fatal("reserve reused a previous round")
+	}
+	w.refreshDiscoveredRepos(ctx, cfg, &PollOutcome{}, nil)
+	if !w.discovery.invitationAt.Equal(at) || w.discovery.invitationError == "" || invites.Load() != 1 {
+		t.Fatal("stale invitations treated as fresh")
+	}
+	now = reset.Add(time.Second)
+	if got := check.ListOwnerRepos(ctx, "a"); !got.Complete() || len(got.Repos) != 1 || affiliated.Load() != 2 {
+		t.Fatalf("affiliation after reset: %+v", got)
+	}
+	w.RefreshDiscoveredRepos(t.Context(), cfg, &PollOutcome{})
+	if invites.Load() != 2 || w.discovery.invitationError != "" || !w.discovery.invitationAt.Equal(now) {
+		t.Fatal("invitations did not recover")
+	}
+}
+
+func TestOpenPullsReadFailureNotOwnerWriteFailure(t *testing.T) {
+	disk := &failingVisibility{}
+	readErr := errors.New("local PR list unavailable")
+	reads, logs := 0, 0
+	w := roundWatcher(t, Options{Owners: disk, OpenRepos: func() (map[string][]string, error) {
+		reads++
+		if reads == 1 {
+			return nil, readErr
+		}
+		return nil, nil
+	}, Logf: func(string, ...any) { logs++ }}, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/user":
+			fmt.Fprint(w, `{"login":"viewer"}`)
+		case "/users/a", "/users/b":
+			fmt.Fprint(w, `{"type":"User"}`)
+		case "/user/repos":
+			fmt.Fprint(w, `[{"full_name":"a/app","private":true},{"full_name":"b/app","private":true}]`)
+		default:
+			fmt.Fprint(w, "[]")
+		}
+	})
+	cfg := store.Config{Watch: store.WatchConfig{Owners: []string{"a", "b"}}}
+	var outcome PollOutcome
+	w.RefreshDiscoveredRepos(t.Context(), cfg, &outcome)
+	if !errors.Is(outcome.OpenPullsErr, readErr) || outcome.Summary != (PollSummary{FailureKind: "open_pulls"}) || logs != 1 || reads != 1 || disk.writes != 0 {
+		t.Fatalf("outcome=%+v reads=%d logs=%d writes=%d", outcome, reads, logs, disk.writes)
+	}
+	for _, owner := range []string{"a", "b"} {
+		if row := w.discovery.owners[owner]; row.Persistence != "" || w.discoveryAuthoritative[owner] || w.discovery.confirmed[owner+"/app"] || w.AutoHoldReason(owner+"/app") != string(policy.ReasonPartialDiscovery) {
+			t.Fatalf("unexpected visibility: %+v", row)
+		}
+	}
+	w.RefreshDiscoveredRepos(t.Context(), cfg, &PollOutcome{})
+	if reads != 2 || disk.writes != 2 || !w.discoveryAuthoritative["a"] || !w.discoveryAuthoritative["b"] || len(w.discovery.confirmed) != 2 {
+		t.Fatalf("incomplete recovery: %+v", w.DiscoverySnapshot())
+	}
+}
+
+func TestServerRateLimitIsNotLocalReserve(t *testing.T) {
+	now := time.Unix(1733000000, 0)
+	var identityReads atomic.Int32
+	w := roundWatcher(t, Options{Now: func() time.Time { return now }}, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/user" && identityReads.Add(1) == 1 {
+			fmt.Fprint(w, `{"login":"viewer"}`)
+			return
+		}
+		w.Header().Set("Retry-After", "60")
+		w.WriteHeader(http.StatusTooManyRequests)
+	})
+	cfg := store.Config{Repos: []store.RepoConfig{{Name: "a/app", Watch: true}}}
+	ctx, err := w.startRound(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var outcome PollOutcome
+	results, _ := w.FetchAllPulls(ctx, cfg.Repos, &outcome)
+	if results[0].Skipped || gh.ReadErrorCode(results[0].Err) != "rate_limited" || outcome.Summary.SkippedRepos != 0 {
+		t.Fatalf("server 429 was skipped: %+v", results[0])
+	}
+	now = now.Add(2 * time.Minute)
+	if _, err := w.startRound(t.Context(), cfg); err == nil || identityReads.Load() != 2 {
+		t.Fatalf("identity verification fell back on actual server failure: %v", err)
 	}
 }

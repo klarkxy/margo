@@ -189,9 +189,7 @@ func (m *Model) resolveRepoConflict(ids []int, choice repoChoices) {
 	r.SetWatchMode(repos[choice.Mode-1].EffectiveWatchMode())
 	repos[ids[0]] = r
 	for i := len(ids) - 1; i > 0; i-- {
-		repos = append(repos[:ids[i]], repos[ids[i]+1:]...)
+		m.deleteRepoRule(ids[i])
 	}
-	m.cfgForm.Repos = repos
-	m.repoChoices = nil
 	m.stageConfigEdit()
 }

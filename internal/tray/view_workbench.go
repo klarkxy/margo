@@ -2,11 +2,13 @@ package tray
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/docs/assets"
+	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/state"
@@ -217,21 +219,36 @@ func (m *Model) setupLinks(c *ui.Context) {
 func (m *Model) manualReview(c *ui.Context) {
 	pal := pal(c)
 	cfg, _ := m.ConfigAndMetrics()
-	repos := m.manualChoices(cfg.Config)
+	repos, discovery := m.manualChoices(cfg.Config)
 	before := m.manualEnqueueForm()
 	busy := m.manualEnqueueBusy()
 	if !busy {
+		login := discovery.inventory.Login
+		changed := login != "" && m.manualRepoLogin != "" && !strings.EqualFold(login, m.manualRepoLogin)
+		if login != "" {
+			m.manualRepoLogin = login
+		}
+		if changed {
+			m.selectedEnqRepo = ""
+		}
 		valid := false
 		for _, r := range repos {
-			if r.Name == m.selectedEnqRepo {
+			if strings.EqualFold(r.Name, m.selectedEnqRepo) {
 				valid = true
+				m.selectedEnqRepo = r.Name
 				break
 			}
 		}
 		if !valid {
-			m.selectedEnqRepo = ""
-			if len(repos) == 1 && (repos[0].InScope || repos[0].Scan == "legacy") && repos[0].Scan != "blocked" && m.enqueuePR == "" {
-				m.selectedEnqRepo = repos[0].Name
+			// Keep the user's explicit draft reference during a transient read
+			// failure. Never silently retarget a #number to another repository.
+			if m.selectedEnqRepo != "" && !discoveryDenied(discovery.err) && (discovery.err != nil || discovery.inventory.State != "complete") {
+				repos = append(slices.Clone(repos), api.WatchRepo{Name: m.selectedEnqRepo, Scan: "unknown"})
+			} else {
+				m.selectedEnqRepo = ""
+				if !changed && len(repos) == 1 && (repos[0].InScope || repos[0].Scan == "legacy") && repos[0].Scan != "blocked" && repos[0].Scan != "unknown" && m.enqueuePR == "" {
+					m.selectedEnqRepo = repos[0].Name
+				}
 			}
 		}
 	}
@@ -249,6 +266,16 @@ func (m *Model) manualReview(c *ui.Context) {
 				// Consume typing and option edits before applying a completed request.
 				_ = input.Changed()
 				raw := strings.TrimSpace(m.enqueuePR)
+				if discovery.err != nil || discovery.inventory.State != "complete" && len(discovery.inventory.Repos) == 0 {
+					color := pal.TextMuted
+					if discovery.err != nil && !missingWatchRoute(discovery.err) {
+						color = pal.Danger
+					}
+					ui.Text(c, m.discoveryState(discovery)).FontSize(12).TextColor(color)
+					if !missingWatchRoute(discovery.err) {
+						ui.Text(c, m.Text("discoveryShortcuts")).FontSize(12).TextColor(pal.TextMuted)
+					}
+				}
 				if len(repos) > 0 && (raw == "" || isPositiveDigits(strings.TrimPrefix(raw, "#"))) {
 					if len(repos) > 8 || m.manualRepoQuery != "" {
 						m.searchBox(c, &m.manualRepoQuery, "searchRepos")

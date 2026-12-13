@@ -211,8 +211,13 @@ func prIsClosed(view engine.PRView) bool {
 	return view.State == "closed" || view.Reason == policy.ReasonClosed
 }
 
+func verifyingPR(view engine.PRView) bool {
+	return view.VerificationPending || view.Reason == policy.ReasonVerificationPending
+}
+
 func relevantError(view engine.PRView, resolved map[string]bool) bool {
-	if prIsClosed(view) || view.Last == nil || view.Running != nil || view.Action == policy.ActionRun || view.Reason == policy.ReasonRetryBackoff {
+	if prIsClosed(view) || verifyingPR(view) || view.Last == nil || view.Last.ErrorClass == policy.ErrClassUnverified ||
+		view.Running != nil || view.Action == policy.ActionRun || view.Reason == policy.ReasonRetryBackoff {
 		return false
 	}
 	last := view.Last
@@ -320,7 +325,7 @@ func (item PRItem) hasPublishWorkAt(head string) bool {
 }
 
 func (item PRItem) canRerunDraft() bool {
-	if prIsClosed(item.View) {
+	if prIsClosed(item.View) || verifyingPR(item.View) {
 		return false
 	}
 	if item.HeadSHA == "" {
@@ -529,6 +534,7 @@ type Model struct {
 	rerunIntensityIdx      int
 	rerunIntensityPR       string
 	selectedEnqRepo        string
+	manualRepoLogin        string
 	manualRepoOpen         bool
 	repoChoices            map[string]*repoChoices
 	customProvOpen         bool
@@ -690,6 +696,11 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 	m.mu.Lock()
 	cfgGen := m.cfgGen
 	fetchDetails := m.windowVisible || !m.configReady
+	// A changed generation can also mean a different account. Refresh the
+	// inventory once rather than reusing old private names or blanking the
+	// first frame after the window becomes visible.
+	fetchInventory := fetchDetails || status.InventoryVersion != "" && status.InventoryVersion != m.discovery.inventory.InventoryVersion
+	refreshID := m.rediscovery.RefreshID
 	fetchConfig := fetchDetails || m.configConnectionErr != nil
 	fetchPerf := m.windowVisible && m.activePage == PageTelemetry
 	m.mu.Unlock()
@@ -729,10 +740,12 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 			effSnap, effErr = refreshRead(ctx, m.client.ConfigEffective)
 		})
 	}
-	if fetchDetails {
+	if fetchInventory {
 		reads.Go(func() {
 			discovery.inventory, discovery.err = refreshRead(ctx, m.client.WatchRepos)
 		})
+	}
+	if fetchDetails {
 		reads.Go(func() {
 			metrics, metricsErr = refreshRead(ctx, m.client.Metrics)
 		})
@@ -843,11 +856,11 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 		m.notified[key] = true
 	}
 	m.status = status
-	if fetchDetails {
+	if fetchInventory {
 		discovery.updating = prsErr != nil || pullsVersion != "" && pullsVersion != discovery.inventory.InventoryVersion
 		m.discovery = discovery
-		if progress := discovery.inventory.Refresh; progress != nil && progress.RefreshID == m.rediscovery.RefreshID {
-			m.rediscovery = *progress
+		if discovery.err == nil && refreshID == m.rediscovery.RefreshID {
+			m.updateRefreshProgress(discovery.inventory)
 		}
 	} else if m.discovery.inventory.InventoryVersion != status.InventoryVersion {
 		m.discovery = discoveryRead{}
@@ -963,6 +976,7 @@ func (m *Model) setOffline(err error) {
 	defer m.mu.Unlock()
 	m.online = false
 	m.discovery = discoveryRead{err: err}
+	m.rediscovery = api.WatchRefresh{}
 	if !errors.Is(err, api.ErrNotRunning) || m.lastErr == nil {
 		m.lastErr = err
 	}
@@ -1358,7 +1372,7 @@ func badgeFor(item PRItem, resolved map[string]bool) Badge {
 	if prQueuedOrRetrying(item.View) {
 		return BadgeQueued
 	}
-	if !item.Eligible && !prIsClosed(item.View) {
+	if !item.Eligible && !prIsClosed(item.View) && !verifyingPR(item.View) {
 		return BadgeManual
 	}
 	return BadgeNone

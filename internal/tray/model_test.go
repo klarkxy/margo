@@ -2306,6 +2306,11 @@ func TestDaemonHealthStatusState(t *testing.T) {
 	if got := m.discoveryHealthLabels(status.Health); !reflect.DeepEqual(got, want) {
 		t.Fatalf("open-pull DB failure labels = %v, want %v", got, want)
 	}
+	status.Health.PollSummary = &api.PollSummary{FailureKind: "timeout"}
+	want = []string{"Discovery paused", "Poll timed out before completion", "Last poll " + statusLocalTime(now)}
+	if got := m.discoveryHealthLabels(status.Health); !reflect.DeepEqual(got, want) {
+		t.Fatalf("poll timeout labels = %v, want %v", got, want)
+	}
 	_ = ui.Render(m.View, 900, 600, 1)
 }
 

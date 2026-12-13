@@ -236,8 +236,8 @@ func (e *Engine) inventorySnapshot(views []*PRView) WatchInventory {
 	return inv
 }
 
-// WatchStatus returns the committed configuration fields and permissions;
-// no file loads or network probes are necessary on the HTTP read path.
+// WatchStatus returns snapshot permissions and the last committed display
+// settings, used if the live configuration is unavailable.
 func (s *Snapshot) WatchStatus() (string, store.WatchSettings, []gh.RepoAccess) {
 	settings, _ := store.ResolveWatch(s.config)
 	language := s.config.Language

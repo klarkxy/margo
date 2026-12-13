@@ -34,6 +34,29 @@ func missingWatchRoute(err error) bool {
 	return errors.As(err, &e) && e.Status == http.StatusNotFound
 }
 
+func watchConflict(err error) bool {
+	var e *api.Error
+	return errors.Is(err, store.ErrConfigConflict) || errors.As(err, &e) && e.Status == http.StatusConflict
+}
+
+// Called with m.mu held. Show the terminal state for one refresh only;
+// the service retains its last refresh ID until the next manual request.
+func (m *Model) updateRefreshProgress(inv api.WatchInventory) {
+	current := m.rediscovery
+	if current.RefreshID == "" {
+		return
+	}
+	if current.State != "queued" && current.State != "running" {
+		m.rediscovery = api.WatchRefresh{}
+		return
+	}
+	if progress := inv.Refresh; progress != nil && progress.RefreshID == current.RefreshID {
+		m.rediscovery = *progress
+	} else {
+		m.rediscovery = api.WatchRefresh{}
+	}
+}
+
 func (m *Model) rediscover(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, refreshTimeout)
 	defer cancel()
@@ -101,7 +124,24 @@ func (m *Model) discoveryLabel(code string) string {
 	if label := m.Text("discovery_" + code); label != "" {
 		return label
 	}
-	return orDefault(code, m.Text("serviceUnknownVersion"))
+	return m.Text("serviceUnknownVersion")
+}
+
+func (m *Model) discoveryReadError(code string) string {
+	if source, detail, ok := strings.Cut(code, ":"); ok && (source == "primary" || source == "affiliated") {
+		return m.discoveryLabel(source) + ": " + m.discoveryReadError(detail)
+	}
+	if status, ok := strings.CutPrefix(code, "http_"); ok && len(status) == 3 && isPositiveDigits(status) {
+		return fmt.Sprintf(m.Text("discoveryHTTP"), status)
+	}
+	switch code {
+	case "open_pulls":
+		return m.Text("pollOpenPullsFailed")
+	case "timeout", "cancelled", "rate_limited", "persistence_failed", "metadata_conflict":
+		return m.discoveryLabel(code)
+	default:
+		return m.Text("discovery_read_failed")
+	}
 }
 
 func (m *Model) discoveryState(d discoveryRead) string {
@@ -155,13 +195,26 @@ func (m *Model) decisionLabel(view engine.PRView) string {
 	return strings.Join(parts, " · ")
 }
 
-func (m *Model) manualChoices(cfg store.Config) []api.WatchRepo {
-	d := m.discoverySnapshot()
+func (m *Model) manualChoices(cfg store.Config) ([]api.WatchRepo, discoveryRead) {
+	m.mu.Lock()
+	d, watched, online := m.discovery, m.status.WatchedRepos, m.online
+	m.mu.Unlock()
 	repos := d.inventory.Repos
-	if missingWatchRoute(d.err) {
-		status, _, _, _, _, _ := m.Snapshot()
-		for _, row := range repoRows(newConfigForm(cfg), status.WatchedRepos) {
-			repos = append(repos, api.WatchRepo{Name: row.Name, InScope: row.Watched, Scan: "legacy", WatchMode: row.Mode})
+	if d.err != nil || len(repos) == 0 && d.inventory.State != "complete" {
+		// Fallback shortcuts are not inventory facts. Never merge a previous
+		// account's rows into an error response or a confirmed empty list.
+		repos = nil
+		if !online || discoveryDenied(d.err) {
+			watched = nil
+		}
+		scan := "unknown"
+		if missingWatchRoute(d.err) {
+			scan = "legacy"
+		}
+		for _, row := range repoRows(configForm{Repos: cfg.Repos}, watched) {
+			if store.ValidRepoName(row.Name) {
+				repos = append(repos, api.WatchRepo{Name: row.Name, InScope: row.Watched, Scan: scan, WatchMode: row.Mode})
+			}
 		}
 	}
 	out := make([]api.WatchRepo, 0, len(repos))
@@ -172,14 +225,19 @@ func (m *Model) manualChoices(cfg store.Config) []api.WatchRepo {
 			}
 		}
 	}
-	return out
+	return out, d
+}
+
+func discoveryDenied(err error) bool {
+	var e *api.Error
+	return errors.As(err, &e) && (e.Status == http.StatusForbidden || e.Status == http.StatusUnauthorized)
 }
 
 func (m *Model) manualChoiceLabel(r api.WatchRepo) string {
 	if r.Scan == "blocked" || r.ReadPulls == "no_access" || r.ReadPulls == "pending_invitation" {
 		return r.Name + " · " + m.Text("discovery_blocked")
 	}
-	if !r.InScope && (r.Scan != "legacy" || r.WatchMode == store.RepoWatchExclude) {
+	if !r.InScope && (r.Scan != "legacy" && r.Scan != "unknown" || r.WatchMode == store.RepoWatchExclude) {
 		return r.Name + " · " + m.Text("discoveryExcluded")
 	}
 	return r.Name

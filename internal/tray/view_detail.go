@@ -274,10 +274,10 @@ func (m *Model) heroPRCard(c *ui.Context, item PRItem) {
 				ui.Text(c, decision).FontSize(12).TextColor(colors.TextMuted)
 			}
 			closed := prIsClosed(item.View)
-			showRerunRow := !closed && !item.hasCurrentHeadDraftWork() && item.View.Running == nil && !prQueuedOrRetrying(item.View)
+			showRerunRow := !closed && !verifyingPR(item.View) && !item.hasCurrentHeadDraftWork() && item.View.Running == nil && !prQueuedOrRetrying(item.View)
 			if item.Badge == BadgeError && item.View.Last != nil {
 				m.explanationBlock(c, explainAttemptError(*item.View.Last), item.View, item.Repo, item.Number, true, showRerunRow)
-			} else if closed || showRerunRow {
+			} else if closed || verifyingPR(item.View) || showRerunRow {
 				if ex, ok := explainPR(item.View); ok {
 					m.explanationBlock(c, ex, item.View, item.Repo, item.Number, false, showRerunRow)
 				}
@@ -906,6 +906,8 @@ func (m *Model) configConfirmDialog(c *ui.Context) {
 						ui.Text(c, m.Text("cfgReloadWarning")).TextColor(pal.Text)
 					case !identity.done:
 						ui.Text(c, m.Text("cfgCheckingIdentity")).TextColor(pal.Text)
+					case watchConflict(identity.previewErr):
+						ui.Text(c, m.Text("discoveryConflict")).TextColor(pal.Danger)
 					case identity.previewErr != nil:
 						ui.Text(c, m.Text("discoveryPreviewError")).TextColor(pal.Danger)
 						if !missingWatchRoute(identity.previewErr) {
@@ -919,6 +921,8 @@ func (m *Model) configConfirmDialog(c *ui.Context) {
 						switch {
 						case identity.enabling:
 							ui.Text(c, m.Text("cfgAutoPostSaving")).TextColor(pal.Text)
+						case watchConflict(identity.enableErr):
+							ui.Text(c, m.Text("discoveryConflict")).TextColor(pal.Danger)
 						case identity.enableErr != nil:
 							ui.Text(c, firstLine(identity.enableErr.Error())).TextColor(pal.Danger)
 						case identity.enableDone:
