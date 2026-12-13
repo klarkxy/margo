@@ -573,10 +573,12 @@ type Model struct {
 	postFeedbackRepo   string
 	postFeedbackNumber int
 
-	OnEvents      func([]Event)
-	OnThemeChange func(int)
-	OpenPath      func(string) error
-	pendingEvents []Event
+	OnEvents          func([]Event)
+	OnThemeChange     func(int)
+	OpenPath          func(string) error
+	PickRepoDirectory func(string) (string, error)
+	folderResult      <-chan folderSelection
+	pendingEvents     []Event
 
 	providerStatuses       []api.ProviderStatus
 	providerStatusesErr    error
@@ -1449,6 +1451,9 @@ func (m *Model) IsExpanded(id string) bool {
 func (m *Model) SetExpanded(id string, open bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.expanded == nil {
+		m.expanded = make(map[string]bool)
+	}
 	m.expanded[id] = open
 }
 

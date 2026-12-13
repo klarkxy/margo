@@ -2,6 +2,24 @@ package tray
 
 func init() {
 	for key, labels := range map[string][3]string{
+		"pickerInput":         {"从清单选择，或粘贴 GitHub 仓库 / PR 链接", "Choose from discovery or paste a GitHub repository or PR link", "一覧から選択、または GitHub のリポジトリ・PR リンクを貼り付け"},
+		"pickerInvalid":       {"请输入 owner/repo 或有效的 GitHub 仓库、PR 链接。", "Enter owner/repo or a valid GitHub repository or PR link.", "owner/repo または有効な GitHub リポジトリ・PR リンクを入力してください。"},
+		"pickerLimit":         {"显示前 %d 个匹配项，输入名称可缩小范围。", "Showing the first %d matches. Type to narrow the list.", "先頭 %d 件を表示中。名前を入力して絞り込めます。"},
+		"pickerBlockers":      {"定位阻塞项", "Show blockers", "問題箇所へ"},
+		"pickerLocate":        {"查看仓库", "View repository", "リポジトリを表示"},
+		"pickerManual":        {"仍可手动输入仓库。", "You can still enter a repository manually.", "手入力もできます。"},
+		"pickerBrowse":        {"选择目录", "Browse…", "フォルダー選択"},
+		"pickerUnverified":    {"远端未验证，请确认目录对应 %s。", "Remote unverified. Check that this folder is for %s.", "リモート未確認。%s のフォルダーか確認してください。"},
+		"pickerDifferent":     {"目录名与仓库名不同，远端未验证。请确认此目录对应 %s。", "The folder name differs. The remote is unverified. Check that this is a clone of %s.", "フォルダー名が異なります。リモート未確認のため、%s のクローンか確認してください。"},
+		"pickerFailed":        {"无法打开目录选择器，请手动输入路径。", "Folder picker unavailable. Enter the path manually.", "フォルダーを選べません。パスを直接入力してください。"},
+		"pickerIntersection":  {"自动初筛：生效仓库 ∩ %s ∩ 作者角色（%s）", "Automatic screening: in-scope repositories ∩ %s ∩ author roles (%s)", "自動選別：対象リポジトリ ∩ %s ∩ 作成者の役割（%s）"},
+		"pickerDefaultFilter": {"即使选了全部 PR，默认角色也不含普通贡献者（CONTRIBUTOR）。", "Even with all PRs selected, the default roles exclude ordinary contributors (CONTRIBUTOR).", "すべての PR を選んでも、既定の役割には一般の貢献者（CONTRIBUTOR）が含まれません。"},
+		"pickerRoleUnknown":   {"存在未知角色，请在发现范围中检查：%s", "Unknown roles. Check discovery scope: %s", "不明な役割があります。検出範囲を確認してください：%s"},
+		"pickerRoleDefault":   {"默认", "Default", "既定"},
+		"pickerEditScope":     {"查看筛选条件", "View filters", "条件を確認"},
+		"pickerPathOnly":      {"只补这个仓库的路径，不会添加整个账号。", "This path applies only to this repository. It won’t add the owner.", "このリポジトリのパスのみ設定します。所有者は追加しません。"},
+		"pickerReadFailed":    {"清单读取失败，扫描结果未知。", "Inventory read failed. Scan results are unknown.", "一覧の取得に失敗しました。スキャン結果は不明です。"},
+
 		"repoUnconfirmed":     {"未确认", "Unconfirmed", "未確認"},
 		"repoObserved":        {"已观测 %d 个 PR", "Observed PRs: %d", "観測済み PR: %d"},
 		"repoPreview":         {"暂存设置预览", "Staged settings preview", "未適用の設定プレビュー"},

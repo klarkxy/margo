@@ -2,6 +2,7 @@ package tray
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/egoist/mygo/ui"
 )
@@ -80,6 +81,7 @@ func (m *Model) openRepoList(query string) {
 	m.repoQuery = query
 	if query != "" {
 		m.inventoryFilter = inventoryAll
+		m.SetExpanded("inventory:"+strings.ToLower(strings.TrimSpace(query)), true)
 	}
 	m.repoShortcutQuery = query != ""
 	m.SetActivePage(PageRepos)

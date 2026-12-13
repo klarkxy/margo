@@ -109,7 +109,7 @@ func (m *Model) inventoryList(c *ui.Context, pal palette, d discoveryRead, acces
 		key := store.RepoKey(row.Name)
 		editors[key] = row
 		if !known[key] && strings.Contains(key, store.RepoKey(m.repoQuery)) {
-			ui.Text(c, m.Text("discovery_pending_discovery")).FontSize(12).TextColor(pal.TextMuted)
+			ui.Text(c, m.Text("discovery_pending_discovery")+" · "+m.Text("discovery_not_attempted")).FontSize(12).TextColor(pal.TextMuted)
 			if edit := m.repoEditor(c, pal, row); edit != nil {
 				action = edit
 			}
@@ -155,6 +155,7 @@ func (m *Model) inventoryList(c *ui.Context, pal palette, d discoveryRead, acces
 				return
 			}
 			m.inventoryDetails(c, pal, r)
+			m.pickerScope(c, pal)
 			if a, ok := accessByKey[key]; ok {
 				m.repoAccessPanel(c, []gh.RepoAccess{a})
 			}
@@ -337,7 +338,11 @@ func (m *Model) newRepoEffect(name string) string {
 	if !m.cfgForm.repoWatchConfig().HasOwner(owner) {
 		return m.Text("discovery_owner_unconfigured")
 	}
-	for _, r := range m.discoverySnapshot().inventory.Repos {
+	d := m.discoverySnapshot()
+	if d.err != nil || d.inventory.State == "failed" || d.inventory.ConfigRevision != "" && d.inventory.ConfigRevision != m.cfgRevision {
+		return m.Text("discovery_pending_discovery")
+	}
+	for _, r := range d.inventory.Repos {
 		if strings.EqualFold(name, r.Name) && r.WatchMode == store.RepoWatchInherit && slices.Contains(r.Sources, "owner") {
 			return m.discoveryLabel(r.ScopeReason)
 		}
