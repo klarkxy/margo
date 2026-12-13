@@ -13,7 +13,7 @@ func TestGitHubRenderModelDisplayDoubleSlashSelection(t *testing.T) {
 		Model:   "//klarkxy/deepseek-v4.1-flash",
 	}
 	body, _, _, _ := GitHubReview(d, nil, nil)
-	if !strings.Contains(body, "(klarkxy/deepseek-v4.1-flash)") {
-		t.Fatalf("expected canonical model ID without leading slash, got body:\n%s", body)
+	if !strings.Contains(body, "(deepseek-v4.1-flash)") {
+		t.Fatalf("expected public model name without a vendor prefix, got body:\n%s", body)
 	}
 }
