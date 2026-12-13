@@ -509,21 +509,17 @@ type Model struct {
 	dismissedReceipt  string
 	enqueueSuccess    string
 
-	enqueuePR              string
-	enqueueEffortIdx       int
-	enqueueFull            bool
+	manualInput
+	suspendedInput         *manualInput
 	enqueueAdvOpen         bool
-	enqueueIntensityIdx    int
 	enqueueFormSession     uint64 // Binds form results to one visible form session.
 	enqueueFormRevision    uint64 // Owned by the view; async results are handed back under mu.
 	enqueueFormError       error
 	enqueueEarlierAccepted state.PRKey
+	enqueueRowAccepted     state.PRKey
 	enqueueRepeatAllowed   bool // One explicit retry of the retained draft; owned by the view.
 	enqueueInFlight        bool
 	enqueueResult          *manualEnqueueResult
-	rerunIntensityIdx      int
-	rerunIntensityPR       string
-	selectedEnqRepo        string
 	manualRepoOpen         bool
 	repoChoices            map[string]*repoChoices
 	customProvOpen         bool

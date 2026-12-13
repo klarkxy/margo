@@ -164,8 +164,7 @@ func (m *Model) runSuggestion(s suggestion, repo string, number int) {
 	case suggestRetry:
 		m.runRetry(repo, number, "")
 	case suggestReviewNow:
-		intensity := intensityChoice(m.rerunIntensityIdx)
-		m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, repo, number, intensity) })
+		m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, repo, number, "") })
 	case suggestRepos:
 		m.openRepoList("")
 		if m.Redraw != nil {

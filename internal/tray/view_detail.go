@@ -93,7 +93,6 @@ func (m *Model) detail(c *ui.Context, allGroups, filtered []RepoGroup) {
 							item.HasFullDraft = true
 						}
 					}
-					m.resetRerunIntensityFor(item)
 					m.heroPRCard(c, item)
 					recentID, recent := m.recentPublishFeedback(item.Repo, item.Number)
 					if len(item.PendingDrafts) != 0 {
@@ -281,28 +280,24 @@ func (m *Model) heroPRCard(c *ui.Context, item PRItem) {
 			}
 
 			if showRerunRow {
-				ui.Row(c).FillWidth().Wrap().Gap(10).Padding(2, 0, 0, 0).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, m.Text("cfgIntensity")).FontSize(12).Bold().TextColor(colors.TextMuted).NoWrap()
-					uiSegmented(c, &m.rerunIntensityIdx, m.intensityChoiceLabels(), "pr-rerun-intensity")
-					intensity := intensityChoice(m.rerunIntensityIdx)
-					if item.Badge == BadgeManual {
-						if uiButtonSmall(c, m.Text("manualTrigger"), btnSecondary).Clicked() {
-							m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, item.Repo, item.Number, intensity) })
-						}
-					} else if uiButtonSmall(c, m.Text("rerun"), btnSecondary).Clicked() {
-						m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, item.Repo, item.Number, intensity) })
-					}
-				})
+				label := "rerun"
+				if item.Badge == BadgeManual {
+					label = "manualTrigger"
+				}
+				m.manualActions(c, item, label)
 			}
 		})
 }
 
-func (m *Model) resetRerunIntensityFor(item PRItem) {
-	key := prKeyForParts(item.Repo, item.Number)
-	if m.rerunIntensityPR != key {
-		m.rerunIntensityPR = key
-		m.rerunIntensityIdx = 0
-	}
+func (m *Model) manualActions(c *ui.Context, item PRItem, label string) {
+	ui.Row(c).FillWidth().Wrap().Gap(10).AlignItems(ui.Center).Children(func() {
+		if uiButtonSmall(c, m.Text(label), btnSecondary).Tooltip(m.Text("qManualDraft")).Clicked() {
+			m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, item.Repo, item.Number, "") })
+		}
+		if uiButtonSmall(c, m.Text("manualAdjust"), btnQuiet).Disabled(m.manualEnqueueBusy()).Clicked() {
+			m.openManualOverrides(item)
+		}
+	})
 }
 
 func attemptTriggerText(m *Model, trigger policy.Trigger) string {
@@ -707,14 +702,7 @@ func (m *Model) rechecksAndButtons(c *ui.Context, item PRItem) {
 	}
 
 	if item.canRerunDraft() && item.hasCurrentHeadDraftWork() && item.View.Running == nil && !prQueuedOrRetrying(item.View) {
-		ui.Row(c).FillWidth().Wrap().Gap(10).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, m.Text("cfgIntensity")).FontSize(12).Bold().TextColor(pal.TextMuted)
-			uiSegmented(c, &m.rerunIntensityIdx, m.intensityChoiceLabels(), "draft-rerun-intensity")
-			if uiButtonSmall(c, m.Text("rerun"), btnSecondary).Clicked() {
-				intensity := intensityChoice(m.rerunIntensityIdx)
-				m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, item.Repo, item.Number, intensity) })
-			}
-		})
+		m.manualActions(c, item, "rerun")
 	}
 	// Keep destructive actions outside the publish and rerun action row.
 	ui.Row(c).FillWidth().Padding(8, 0, 0, 0).Children(func() {

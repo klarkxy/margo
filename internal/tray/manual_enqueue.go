@@ -2,11 +2,33 @@ package tray
 
 import (
 	"context"
+	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/state"
+	"github.com/klarkxy/margo/internal/store"
 )
+
+// manualInput belongs to the view. A review started from a list row can
+// temporarily use the same editor without consuming a pasted-link draft.
+type manualInput struct {
+	enqueuePR, selectedEnqRepo            string
+	enqueueEffortIdx, enqueueIntensityIdx int
+	enqueueFull, enqueueOverridesOpen     bool
+	autoRepo                              bool
+}
+
+func (m *Model) openManualOverrides(item PRItem) {
+	if m.enqueueAdvOpen || m.manualEnqueueBusy() {
+		return
+	}
+	m.setManualReviewOpen(true)
+	draft := m.manualInput
+	m.suspendedInput = &draft
+	m.manualInput = manualInput{enqueuePR: prRef(item.Repo, item.Number), enqueueOverridesOpen: true}
+}
 
 type manualEnqueueForm struct {
 	input, repo       string
@@ -19,6 +41,7 @@ type manualEnqueueResult struct {
 	key      state.PRKey
 	revision uint64
 	session  uint64
+	fromRow  bool
 	err      error
 }
 
@@ -32,16 +55,21 @@ func (m *Model) manualEnqueueForm() manualEnqueueForm {
 	}
 }
 
-// Changing the visible session dismisses its receipt without touching inputs
-// or invalidating the result of a request already in flight.
+// Opening the link editor from a row is also a session change. Cancel or
+// navigation can still leave a busy session; its result is settled later.
 func (m *Model) setManualReviewOpen(open bool) {
-	if m.enqueueAdvOpen != open {
-		m.enqueueAdvOpen = open
-		m.enqueueFormSession++
-		m.enqueueFormError = nil
-		m.enqueueSuccess = ""
-		m.enqueueRepeatAllowed = false
+	if m.enqueueAdvOpen == open && (!open || m.suspendedInput == nil || m.manualEnqueueBusy()) {
+		return
 	}
+	m.enqueueAdvOpen = open
+	if m.suspendedInput != nil {
+		m.manualInput = *m.suspendedInput
+		m.suspendedInput = nil
+	}
+	m.enqueueFormSession++
+	m.enqueueFormError = nil
+	m.enqueueSuccess = ""
+	m.enqueueRepeatAllowed = false
 }
 
 func (m *Model) manualEnqueueEdited() {
@@ -70,17 +98,31 @@ func (m *Model) applyManualEnqueueResult() (inFlight bool, err error) {
 		// An earlier success must not clear the current draft. Remember its
 		// PR so pressing Submit again cannot replace the accepted request.
 		if result.err == nil {
-			m.enqueueEarlierAccepted = result.key
+			if result.fromRow {
+				m.enqueueRowAccepted = result.key
+			} else {
+				m.enqueueEarlierAccepted = result.key
+			}
 		}
 		return inFlight, m.enqueueFormError
 	}
 	m.enqueueFormError = result.err
 	if result.err == nil {
-		m.enqueuePR = ""
+		m.manualInput = manualInput{}
 		m.enqueueSuccess = result.key.String()
-		m.enqueueEarlierAccepted = state.PRKey{}
+		if !result.fromRow {
+			m.enqueueEarlierAccepted = state.PRKey{}
+			m.enqueueRowAccepted = state.PRKey{}
+		}
 	}
 	return inFlight, m.enqueueFormError
+}
+
+// A row receipt can arrive after navigation, when a different, already
+// accepted link is back in the editor. Guard both canonical targets until
+// the pasted draft is consumed; switching editors never grants a repeat.
+func (m *Model) manualAlreadyAccepted(key state.PRKey) bool {
+	return key == m.enqueueEarlierAccepted || key == m.enqueueRowAccepted
 }
 
 func (m *Model) prepareManualEnqueue() func(context.Context) error {
@@ -96,14 +138,14 @@ func (m *Model) prepareManualEnqueue() func(context.Context) error {
 		return nil
 	}
 	key := state.NewPRKey(owner, repo, number)
-	if key == m.enqueueEarlierAccepted && !m.enqueueRepeatAllowed {
+	if m.manualAlreadyAccepted(key) && !m.enqueueRepeatAllowed {
 		return nil
 	}
-	effort := effortValues[max(0, min(form.effort, len(effortValues)-1))]
-	params := state.ReviewParams{
-		Effort: effort, Full: form.full, Intensity: intensityChoice(form.intensity),
+	params := form.params()
+	result := manualEnqueueResult{
+		form: form, key: key, revision: m.enqueueFormRevision, session: m.enqueueFormSession,
+		fromRow: m.suspendedInput != nil,
 	}
-	result := manualEnqueueResult{form: form, key: key, revision: m.enqueueFormRevision, session: m.enqueueFormSession}
 	m.mu.Lock()
 	// A finished response still owns its submission slot until the view
 	// consumes it and decides whether this draft has already been accepted.
@@ -124,4 +166,99 @@ func (m *Model) prepareManualEnqueue() func(context.Context) error {
 		m.mu.Unlock()
 		return result.err
 	}
+}
+
+// Never send a resolved value as an override. An empty request is resolved
+// by the engine at execution time, using the then-current configuration.
+func (f manualEnqueueForm) params() state.ReviewParams {
+	return state.ReviewParams{
+		Effort: effortValues[max(0, min(f.effort, len(effortValues)-1))],
+		Full:   f.full, Intensity: intensityChoice(f.intensity),
+	}
+}
+
+// Only a bare PR number needs a repository. A previous single-repo default
+// isn't an explicit choice if the set of configured repositories expands.
+func (m *Model) manualRepoChoices(repos []store.RepoConfig, raw string, busy bool) []string {
+	if !isPositiveDigits(strings.TrimPrefix(raw, "#")) {
+		m.selectedEnqRepo, m.autoRepo = "", false
+		return nil
+	}
+	var choices []string
+	seen := make(map[string]bool, len(repos))
+	for _, repo := range repos {
+		name := strings.TrimSpace(repo.Name)
+		key, err := state.ParsePRKey(name + "#1")
+		if err == nil && !seen[key.FullName()] {
+			seen[key.FullName()] = true
+			choices = append(choices, name)
+		}
+	}
+	if busy {
+		return choices
+	}
+	if len(choices) == 1 {
+		m.selectedEnqRepo, m.autoRepo = choices[0], true
+		return nil
+	}
+	if m.autoRepo || !seen[strings.ToLower(m.selectedEnqRepo)] {
+		m.selectedEnqRepo, m.autoRepo = "", false
+	}
+	return choices
+}
+
+// Use only the applied snapshot, never staged settings or another selected
+// PR. A missing author, role or model is not a reason to block submission.
+func (m *Model) manualSummary(raw string) string {
+	key, err := state.ParsePRKey(normalizePRRef(raw, m.selectedEnqRepo))
+	m.mu.Lock()
+	cfg := m.configSnap.Config
+	ready := m.configReady && m.configLoadErrorLocked() == nil
+	scope := store.RunScope{}
+	if err == nil {
+		scope.RepoName = key.FullName()
+		if m.refresh.prs.err == nil {
+			for _, pr := range m.prs {
+				if pr.Key == key {
+					scope.Author = pr.Author
+					break
+				}
+			}
+		}
+	}
+	m.mu.Unlock()
+	params := m.manualEnqueueForm().params()
+	scope.Flags = store.RunFlags{Effort: params.Effort, Intensity: params.Intensity}
+	var parts []string
+	if ready && err == nil {
+		if p, err := resolveRunPreview(cfg, scope); err == nil {
+			if p.Model.Unknown == "" && p.Model.Value != "" {
+				model := p.Model.Value
+				if store.IsPoolSyntax(model) {
+					model = fmt.Sprintf(m.Text("previewPool"), model)
+				}
+				parts = append(parts, model)
+			} else if p.Model.Unknown != "" {
+				parts = append(parts, m.Text(p.Model.Unknown))
+			}
+			params.Effort, params.Intensity = p.Effort.Value, p.Intensity.Value
+		}
+	}
+	if params.Effort != "" {
+		parts = append(parts, m.Text("runPreviewEffort")+" "+m.effortValueLabel(params.Effort))
+	}
+	if params.Intensity != "" {
+		groups := m.Text("previewUncapped")
+		if n := store.IntensityMaxGroups(params.Intensity); n > 0 {
+			groups = strconv.Itoa(n)
+		}
+		parts = append(parts, m.Text("previewGroups")+" "+groups)
+	}
+	if params.Full {
+		parts = append(parts, m.Text("fullReviewCheckbox"))
+	}
+	if len(parts) == 0 {
+		return m.Text("manualInherit")
+	}
+	return strings.Join(parts, " · ")
 }
