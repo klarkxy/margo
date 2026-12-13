@@ -106,22 +106,15 @@ const modelProviderRailBreakpoint = 960
 func (m *Model) configSubModel(c *ui.Context) {
 	pal := pal(c)
 	m.ensureProviderStatuses()
-	addDone, savedKeys := m.consumeProviderUIUpdates()
-	if addDone {
-		m.mu.Lock()
-		lastAdded := m.providerAddLastName
-		m.providerAddLastName = ""
-		m.mu.Unlock()
-		if lastAdded != "" {
-			m.selectedProvider = lastAdded
-		}
-		m.providerAddKey = ""
-		m.customProvOpen = false
-		m.cfgForm.NewProvName, m.cfgForm.NewProvProto, m.cfgForm.NewProvURL, m.cfgForm.NewProvKeyEnv = "", "", "", ""
+	lastAdded, savedKeys := m.consumeProviderUIUpdates()
+	if lastAdded != "" {
+		m.selectedProvider = lastAdded
+		m.closeProviderAdd()
 	}
 	for _, name := range savedKeys {
 		delete(m.providerKeyInputs, name)
 		delete(m.providerKeyEditing, name)
+		m.providerKeyGeneration++
 	}
 	statuses, statusErr := m.providerStateSnapshot()
 	providers := m.providerNames()
@@ -165,7 +158,8 @@ func (m *Model) configSubModel(c *ui.Context) {
 		}
 	}
 
-	ui.Column(c).FillWidth().Gap(14).Children(func() {
+	adding := m.providerAdding()
+	ui.Column(c).FillWidth().Gap(14).IgnoreInput(adding).AccessDisabled(adding).Children(func() {
 		switch {
 		case compact && len(orderedProviders) == 0:
 			// Keep the add-provider actions discoverable for a fresh configuration.
@@ -251,51 +245,28 @@ func (m *Model) configModelProviderSidebar(c *ui.Context, pal palette, orderedPr
 				})
 			})
 			if row.Clicked() {
+				if m.customProvOpen || m.selectedProvider != name {
+					m.closeProviderAdd()
+				}
 				m.selectedProvider = name
-				m.customProvOpen = false
-				m.resetProviderAddError()
 				m.ensureProviderModels(name, false)
 			}
 		}
 
 		ui.Column(c).FillWidth().Gap(6).Padding(6, 0, 0, 0).Children(func() {
 			ui.Text(c, m.Text("providerAddMainstream")).FontSize(12).Bold().TextColor(pal.TextMuted)
-			activeTemplate := ""
-			if m.customProvOpen {
-				for _, tpl := range providerTemplates {
-					if m.cfgForm.NewProvName == tpl.Name && m.cfgForm.NewProvURL == tpl.BaseURL {
-						activeTemplate = tpl.Name
-						break
-					}
-				}
-				if activeTemplate == "" {
-					activeTemplate = "custom"
-				}
-			}
 			ui.Row(c).FillWidth().Wrap().Gap(6).Children(func() {
 				for i, tpl := range providerTemplates {
 					tpl := tpl
 					if tpl.Name == store.LocalMagpieProviderName && containsString(orderedProviders, store.LocalMagpieProviderName) {
 						continue
 					}
-					if uiButtonChoice(c, "+ "+providerTemplateLabels[i], activeTemplate == tpl.Name).Clicked() {
-						m.resetProviderAddError()
-						if m.customProvOpen && activeTemplate == tpl.Name {
-							m.customProvOpen = false
-						} else {
-							m.customProvOpen = true
-							m.cfgForm.NewProvName, m.cfgForm.NewProvProto, m.cfgForm.NewProvURL, m.cfgForm.NewProvKeyEnv = tpl.Name, tpl.Protocol, tpl.BaseURL, tpl.APIKeyEnv
-						}
+					if uiButtonChoice(c, "+ "+providerTemplateLabels[i], m.customProvOpen && m.providerAddTemplate == tpl.Name).Clicked() {
+						m.toggleProviderTemplate(tpl)
 					}
 				}
-				if uiButtonChoice(c, "+ "+m.Text("customProvider"), activeTemplate == "custom").Clicked() {
-					m.resetProviderAddError()
-					if m.customProvOpen && activeTemplate == "custom" {
-						m.customProvOpen = false
-					} else {
-						m.customProvOpen = true
-						m.cfgForm.NewProvName, m.cfgForm.NewProvProto, m.cfgForm.NewProvURL, m.cfgForm.NewProvKeyEnv = "", "", "", ""
-					}
+				if uiButtonChoice(c, "+ "+m.Text("customProvider"), m.customProvOpen && m.providerAddTemplate == "").Clicked() {
+					m.toggleProviderTemplate(store.ProviderConfig{})
 				}
 			})
 		})
@@ -315,49 +286,61 @@ func (m *Model) configModelAddForm(c *ui.Context, pal palette) {
 	ui.Column(c).FillWidth().Padding(14, 16, 14, 16).Gap(10).Draw(func(p *ui.Painter, r ui.Rect) {
 		drawPanel(p, r, pal.Surface, pal.Border)
 	}).Children(func() {
-		ui.Text(c, m.Text("cfgAddProv")).FontSize(13.5).Bold().TextColor(pal.Text)
-		ui.Row(c).FillWidth().Gap(8).Wrap().Children(func() {
-			ui.Column(c).Grow(1).Gap(3).Children(func() {
-				if uiField(c, m.Text("providerName"), &m.cfgForm.NewProvName, "openai").Changed() {
-					m.cfgEditRev++
-					m.resetProviderAddError()
-				}
-				m.renderProviderAddError(c, "provider.add.name")
-			})
-			ui.Column(c).Grow(1).Gap(3).Children(func() {
-				if uiField(c, "Base URL", &m.cfgForm.NewProvURL, "https://api.openai.com/v1").Changed() {
-					m.cfgEditRev++
-					m.resetProviderAddError()
-				}
-				m.renderProviderAddError(c, "provider.add.url")
-			})
-		})
-		addKey := m.providerAddKey
-		keyField := uiField(c, m.Text("providerAPIKeyOptional"), &addKey, "sk-...").Password()
-		if keyField.Changed() {
-			m.providerAddKey = addKey
-		}
-		protocols := []string{"", llm.ProtocolOpenAIResponses, llm.ProtocolOpenAIChat, llm.ProtocolAnthropic}
-		protoIdx := indexOfStr(protocols, m.cfgForm.NewProvProto)
-		prevProto := protoIdx
-		ui.Column(c).FillWidth().Gap(4).Children(func() {
-			ui.Text(c, m.Text("providerProtocol")).FontSize(12).Bold().TextColor(pal.TextMuted)
-			uiSegmented(c, &protoIdx, []string{m.Text("protocolAuto"), "openai-responses", "openai-chat", "anthropic"}, "provider-protocol-add")
-		})
-		if protoIdx != prevProto {
-			m.cfgForm.NewProvProto = protocols[protoIdx]
-			m.cfgEditRev++
-			m.resetProviderAddError()
-		}
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
+		f := &m.cfgForm
+		custom := m.providerAddTemplate == ""
+		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
+			ui.Text(c, m.Text("cfgAddProv")).FontSize(13.5).Bold().TextColor(pal.Text)
+			if !custom {
+				uiCodeChip(c, f.NewProvName)
+			}
 			ui.Spacer(c)
 			if uiDisclosure(c, m.Text("advancedToggle"), m.providerAddAdvanced).Clicked() {
 				m.providerAddAdvanced = !m.providerAddAdvanced
 			}
 		})
-		if m.providerAddAdvanced && uiField(c, m.Text("providerKeyEnvName"), &m.cfgForm.NewProvKeyEnv, "OPENAI_API_KEY").Changed() {
-			m.cfgEditRev++
-			m.resetProviderAddError()
+		if custom || m.providerAddAdvanced {
+			if uiField(c, m.Text("providerName"), &f.NewProvName, "openai").Changed() {
+				m.editProviderTarget()
+			}
+			m.renderProviderAddError(c, "provider.add.name")
+			if uiField(c, "Base URL", &f.NewProvURL, "https://api.openai.com/v1").Changed() {
+				// Environment credentials belong to the original endpoint only.
+				f.NewProvKeyEnv = ""
+				m.providerAddTemplate = ""
+				m.editProviderTarget()
+			}
+			m.renderProviderAddError(c, "provider.add.url")
+			protocols := []string{"", llm.ProtocolOpenAIResponses, llm.ProtocolOpenAIChat, llm.ProtocolAnthropic}
+			idx := indexOfStr(protocols, f.NewProvProto)
+			prev := idx
+			ui.Text(c, m.Text("providerProtocol")).FontSize(12).Bold().TextColor(pal.TextMuted)
+			uiSegmented(c, &idx, []string{m.Text("protocolAuto"), "openai-responses", "openai-chat", "anthropic"}, "provider-protocol-add")
+			if idx != prev {
+				f.NewProvProto = protocols[idx]
+				m.editProviderTarget()
+			}
+		} else {
+			ui.Text(c, f.NewProvURL).FontSize(13).TextColor(pal.Text)
+			m.renderProviderAddError(c, "provider.add.name")
+			m.renderProviderAddError(c, "provider.add.url")
+		}
+		if m.providerAddAdvanced && uiField(c, m.Text("providerKeyEnvName"), &f.NewProvKeyEnv, "OPENAI_API_KEY").Changed() {
+			m.editProviderTarget()
+		}
+		// Only the daemon can report credential availability, after the provider is saved.
+		local := useLocalMagpie(f.NewProvName, m.providerAddKey, f.NewProvKeyEnv)
+		if local {
+			ui.Text(c, m.Text("providerTryMagpie")).FontSize(12).TextColor(pal.TextMuted)
+		} else if f.NewProvKeyEnv != "" {
+			ui.Text(c, fmt.Sprintf(m.Text("providerTryEnv"), f.NewProvKeyEnv)).FontSize(12).TextColor(pal.TextMuted)
+		}
+		if !local || m.providerAddAdvanced || m.providerAddKey != "" {
+			ui.Column(c).Key(fmt.Sprintf("provider-add-key:%d", m.providerKeyGeneration)).FillWidth().Children(func() {
+				key := m.providerAddKey
+				if uiField(c, m.Text("providerAPIKeyOptional"), &key, "sk-...").Password().Changed() {
+					m.providerAddKey = key
+				}
+			})
 		}
 		m.renderProviderAddError(c, "provider.add")
 		if m.cfgDirty {
@@ -366,12 +349,9 @@ func (m *Model) configModelAddForm(c *ui.Context, pal palette) {
 		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
 			ui.Spacer(c)
 			if uiButtonSmall(c, m.Text("cancel"), btnSecondary).Clicked() {
-				m.customProvOpen = false
-				m.resetProviderAddError()
-				m.providerAddKey = ""
-				m.cfgForm.NewProvName, m.cfgForm.NewProvProto, m.cfgForm.NewProvURL, m.cfgForm.NewProvKeyEnv = "", "", "", ""
+				m.closeProviderAdd()
 			}
-			if uiButtonSmall(c, m.Text("cfgAddApplyProvider"), btnPrimary).Disabled(m.cfgDirty || m.configSaveInFlight()).Clicked() {
+			if uiButtonSmall(c, m.Text("cfgAddApplyProvider"), btnPrimary).Disabled(m.cfgDirty || m.configSaveInFlight() || m.providerAdding()).Clicked() {
 				m.addProviderWithOptionalKey()
 			}
 		})
@@ -383,6 +363,14 @@ func (m *Model) configModelProviderDetail(c *ui.Context, pal palette, selectedNa
 	provIdx := m.providerIndexByName(selectedName)
 	provCfg, _ := m.providerConfigFor(selectedName)
 	isDefaultProvider := selectedName == defaultProvider
+	if m.providerDetailTarget != provCfg {
+		if m.providerDetailTarget.Name != selectedName {
+			m.providerDetailAdvanced = false
+		}
+		m.clearProviderSecrets()
+		m.providerDetailTarget = provCfg
+	}
+	builtin := isProviderTemplate(provCfg)
 
 	ui.Column(c).FillWidth().Padding(14, 16, 14, 16).Gap(12).Draw(func(p *ui.Painter, r ui.Rect) {
 		drawPanel(p, r, pal.Surface, pal.Border)
@@ -442,15 +430,45 @@ func (m *Model) configModelProviderDetail(c *ui.Context, pal palette, selectedNa
 
 		// Step 1: Gateway & API Key
 		ui.Column(c).FillWidth().Padding(10, 12, 10, 12).Gap(8).Background(pal.SurfaceMuted).Radius(6).Children(func() {
-			ui.Text(c, m.Text("providerStepGateway")).FontSize(12).Bold().TextColor(pal.TextMuted)
-			if provIdx >= 0 {
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
+				ui.Text(c, m.Text("providerStepGateway")).FontSize(12).Bold().TextColor(pal.TextMuted)
+				if builtin {
+					ui.Spacer(c)
+					if uiDisclosure(c, m.Text("advancedToggle"), m.providerDetailAdvanced).Clicked() {
+						m.providerDetailAdvanced = !m.providerDetailAdvanced
+					}
+				}
+			})
+			if builtin && !m.providerDetailAdvanced {
+				ui.Text(c, provCfg.BaseURL).FontSize(13).TextColor(pal.Text)
+			} else if provIdx >= 0 {
 				urlPlaceholder := "https://api.openai.com/v1"
 				if selectedName == store.LocalMagpieProviderName {
 					urlPlaceholder = orDefault(status.BaseURL, "http://127.0.0.1:3425")
 				}
+				p := &m.cfgForm.Providers[provIdx]
 				urlFieldKey := "provider.url." + selectedName
-				m.cfgField(c, urlFieldKey, "Base URL", &m.cfgForm.Providers[provIdx].BaseURL, urlPlaceholder, nil)
+				// Stored keys are scoped by provider name, not by URL. Never
+				// silently reuse one at a new destination or delete it on edit.
+				if !m.providerAddressEditable(selectedName) {
+					ui.Text(c, p.BaseURL).FontSize(13).TextColor(pal.Text)
+					if status.KeySource == "keyring" {
+						ui.Text(c, m.Text("providerClearBeforeURL")).FontSize(12).TextColor(pal.TextMuted)
+					}
+				} else if m.cfgField(c, urlFieldKey, "Base URL", &p.BaseURL, urlPlaceholder, nil).Changed() {
+					if p.APIKeyEnv != "" {
+						p.APIKeyEnv = ""
+						// Reverting just the URL does not restore the removed reference.
+						if entry := m.cfgActiveFields[urlFieldKey]; entry != nil {
+							entry.dirtyBefore = true
+						}
+					}
+					m.clearProviderSecrets()
+				}
 				m.configFieldError(c, urlFieldKey)
+				if m.cfgField(c, "provider.env."+selectedName, m.Text("providerKeyEnvName"), &p.APIKeyEnv, "OPENAI_API_KEY", nil).Changed() {
+					m.clearProviderSecrets()
+				}
 			} else {
 				baseURL := status.BaseURL
 				if strings.TrimSpace(baseURL) == "" {
@@ -462,37 +480,43 @@ func (m *Model) configModelProviderDetail(c *ui.Context, pal palette, selectedNa
 				})
 			}
 
-			if status.KeySource != "magpie" {
-				if status.KeySource == "keyring" && !m.providerKeyEditing[selectedName] {
+			failure := m.providerKeyFailure(selectedName)
+			if provIdx >= 0 && (status.KeySource != "magpie" || failure != "") {
+				usable := status.KeySource == "keyring" || status.KeySource == "env"
+				if !m.providerTargetApplied(m.cfgForm.Providers[provIdx]) {
+					ui.Text(c, m.Text("providerApplyTarget")).FontSize(12).TextColor(pal.TextMuted)
+				} else if usable && !m.providerKeyEditing[selectedName] && failure == "" {
 					ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-						ui.Text(c, m.Text("providerAPIKey")).FontSize(12).Bold().TextColor(pal.TextMuted)
-						ui.Text(c, "••••••••").FontSize(12).TextColor(pal.Success)
+						if status.KeySource == "keyring" {
+							ui.Text(c, m.Text("providerAPIKey")).FontSize(12).Bold().TextColor(pal.TextMuted)
+							ui.Text(c, "••••••••").FontSize(12).TextColor(pal.Success)
+						}
 						ui.Spacer(c)
 						if uiButtonSmall(c, m.Text("providerChangeKey"), btnSecondary).Clicked() {
 							m.providerKeyEditing[selectedName] = true
 						}
-						if uiButtonSmall(c, m.Text("providerClearKey"), btnDanger).Clicked() {
+						if status.KeySource == "keyring" && uiButtonSmall(c, m.Text("providerClearKey"), btnDanger).Clicked() {
 							m.deleteProviderKey(selectedName)
 						}
 					})
 				} else {
 					keyValue := m.providerKeyInputs[selectedName]
-					ui.Row(c).FillWidth().Gap(6).AlignItems(ui.End).Children(func() {
+					ui.Row(c).Key(fmt.Sprintf("provider-key:%d", m.providerKeyGeneration)).FillWidth().Gap(6).AlignItems(ui.End).Wrap().Children(func() {
 						field := uiField(c, m.Text("providerAPIKey"), &keyValue, "sk-...").Password()
 						if field.Changed() {
 							m.providerKeyInputs[selectedName] = keyValue
 						}
-						if uiButtonSmall(c, m.Text("save"), btnPrimary).Clicked() {
+						if uiButtonSmall(c, m.Text("save"), btnPrimary).Disabled(strings.TrimSpace(keyValue) == "").Clicked() {
 							m.saveProviderKey(selectedName, keyValue)
 						}
-						if status.KeySource == "keyring" && uiButtonSmall(c, m.Text("cancel"), btnSecondary).Clicked() {
-							delete(m.providerKeyEditing, selectedName)
-							delete(m.providerKeyInputs, selectedName)
+						if usable && uiButtonSmall(c, m.Text("cancel"), btnSecondary).Clicked() {
+							m.clearProviderSecrets()
+							m.recordProviderKeyFailure(selectedName, "")
 						}
 					})
+					ui.Text(c, m.Text("cfgKeyAppliesImmediately")).FontSize(12).TextColor(pal.TextMuted)
 				}
-				ui.Text(c, m.Text("cfgKeyAppliesImmediately")).FontSize(12).TextColor(pal.TextMuted)
-				if failure := m.providerKeyFailure(selectedName); failure != "" {
+				if failure != "" {
 					ui.Text(c, m.Text(failure)).FontSize(12).TextColor(pal.Danger).MaxLines(2)
 				}
 				if status.KeyStoreError != "" {
@@ -593,26 +617,42 @@ func (m *Model) configModelProviderDetail(c *ui.Context, pal palette, selectedNa
 		if activeModelForOverride == "" {
 			activeModelForOverride = strings.TrimSpace(m.modelPickerText[target+":manual"])
 		}
-		ui.Column(c).FillWidth().Padding(10, 12, 10, 12).Gap(8).Background(pal.SurfaceMuted).Radius(6).Children(func() {
-			ui.Text(c, m.Text("providerStepProtocol")).FontSize(12).Bold().TextColor(pal.TextMuted)
-			if provIdx >= 0 && status.KeySource != "magpie" {
-				protocols := []string{"", llm.ProtocolOpenAIResponses, llm.ProtocolOpenAIChat, llm.ProtocolAnthropic}
-				protoIdx := indexOfStr(protocols, m.cfgForm.Providers[provIdx].Protocol)
-				prevProto := protoIdx
-				ui.Column(c).FillWidth().Gap(4).Children(func() {
-					uiSegmented(c, &protoIdx, []string{m.Text("protocolAuto"), "openai-responses", "openai-chat", "anthropic"}, "provider-protocol-edit-"+selectedName)
-				})
-				if protoIdx != prevProto {
-					m.cfgForm.Providers[provIdx].Protocol = protocols[protoIdx]
-					m.stageConfigEdit()
+		override := m.getModelProtocolOverride(llm.FormatModelSelection(selectedName, activeModelForOverride), activeModelForOverride)
+		var otherOverrides []string
+		for selection, settings := range m.cfgForm.Models {
+			id, ok := strings.CutPrefix(selection, selectedName+"/")
+			if ok && id != activeModelForOverride && strings.TrimSpace(settings.Protocol) != "" {
+				otherOverrides = append(otherOverrides, id+" · "+settings.Protocol)
+			}
+		}
+		sort.Strings(otherOverrides)
+		if !builtin || m.providerDetailAdvanced || override != "" || len(otherOverrides) > 0 {
+			ui.Column(c).FillWidth().Padding(10, 12, 10, 12).Gap(8).Background(pal.SurfaceMuted).Radius(6).Children(func() {
+				ui.Text(c, m.Text("providerStepProtocol")).FontSize(12).Bold().TextColor(pal.TextMuted)
+				if provIdx >= 0 && status.KeySource != "magpie" {
+					protocols := []string{"", llm.ProtocolOpenAIResponses, llm.ProtocolOpenAIChat, llm.ProtocolAnthropic}
+					protoIdx := indexOfStr(protocols, m.cfgForm.Providers[provIdx].Protocol)
+					prevProto := protoIdx
+					ui.Column(c).FillWidth().Gap(4).Children(func() {
+						uiSegmented(c, &protoIdx, []string{m.Text("protocolAuto"), "openai-responses", "openai-chat", "anthropic"}, "provider-protocol-edit-"+selectedName)
+					})
+					if protoIdx != prevProto {
+						m.cfgForm.Providers[provIdx].Protocol = protocols[protoIdx]
+						m.stageConfigEdit()
+					}
+				} else {
+					ui.Text(c, m.Text("providerMagpieAutoProto")).FontSize(12).TextColor(pal.TextMuted)
 				}
-			} else {
-				ui.Text(c, m.Text("providerMagpieAutoProto")).FontSize(12).TextColor(pal.TextMuted)
-			}
-			if activeModelForOverride != "" && status.KeySource != "magpie" {
-				m.configPerModelProtocolSection(c, pal, selectedName, activeModelForOverride)
-			}
-		})
+				if activeModelForOverride != "" && status.KeySource != "magpie" {
+					m.configPerModelProtocolSection(c, pal, selectedName, activeModelForOverride)
+				} else if override != "" {
+					ui.Text(c, activeModelForOverride+" · "+override).FontSize(12).TextColor(pal.TextMuted)
+				}
+				for _, line := range otherOverrides {
+					ui.Text(c, line).FontSize(12).TextColor(pal.TextMuted)
+				}
+			})
+		}
 
 		// Step 4: Compact Connectivity Probe
 		probeModelID := currentForProvider
