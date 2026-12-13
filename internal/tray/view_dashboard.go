@@ -767,6 +767,11 @@ func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
 						}
 						m.editingRepoPaths[repoKey] = true
 					}
+					// Blur may have just committed the text. Keep the button
+					// mounted through pointer-up without reopening an edit.
+					if browsing {
+						m.openRepoPath = repoKey
+					}
 					if !m.cfgForm.repoNeedsPath(*repo) {
 						collapse := uiButtonSmall(c, m.Text("pickerCollapse"), btnSecondary).Disabled(m.folderResult != nil)
 						if collapse.Clicked() || wasFocused && !pathField.Focused() && !browsing {

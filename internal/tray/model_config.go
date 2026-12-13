@@ -861,10 +861,10 @@ func (m *Model) finishRepoPathEdit(repo store.RepoConfig) {
 	if m.cfgForm.repoNeedsPath(repo) {
 		return
 	}
-	delete(m.editingRepoPaths, strings.ToLower(strings.TrimSpace(repo.Name)))
 	if !m.cfgDirty {
 		m.stageConfigEdit()
 	}
+	m.closeRepoPathEditor(store.RepoKey(repo.Name))
 }
 
 func (m *Model) finishRepoPathEditByName(name string) {
@@ -883,8 +883,12 @@ func (m *Model) beginCfgFieldsFrame() {
 	}
 }
 
+func (m *Model) canCommitCfgField() bool {
+	return !m.cfgDiscardPressed && !m.confirmReload && m.confirmAutoPost == nil
+}
+
 func (m *Model) finishCfgFieldEdit(entry *cfgFieldEdit, value string) {
-	if !m.cfgDiscardPressed && !m.confirmReload && m.confirmAutoPost == nil && value != entry.start {
+	if m.canCommitCfgField() && value != entry.start {
 		entry.commit()
 		m.reconcileConfigDirty()
 		return
@@ -915,6 +919,14 @@ func (m *Model) flushUnmountedCfgFields() {
 		delete(m.cfgActiveFields, key)
 		if entry.value != nil {
 			m.finishCfgFieldEdit(entry, *entry.value)
+		}
+		// A reverted edit skips commit, and an unmounted row cannot run
+		// its normal blur cleanup. Keep mandatory missing paths blocked.
+		if name, ok := strings.CutPrefix(key, "repo.path."); ok && m.canCommitCfgField() {
+			repo := store.FindRepo(store.Config{Repos: m.cfgForm.Repos}, name)
+			if repo != nil && !m.cfgForm.repoNeedsPath(*repo) {
+				m.closeRepoPathEditor(name)
+			}
 		}
 	}
 }

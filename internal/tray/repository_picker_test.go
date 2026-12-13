@@ -445,3 +445,100 @@ func TestPickerRequiredPathStaysBlockedOnCancel(t *testing.T) {
 		t.Fatal("required path gate bypassed")
 	}
 }
+
+func TestPickerRevertedPathUnmount(t *testing.T) {
+	const name = "klarkxy/margo"
+	for _, leave := range []string{"page", "tab", "filter"} {
+		t.Run(leave, func(t *testing.T) {
+			m, f := repoPickerFixture(t, discoveryF58(true))
+			m.manualRepoOpen = false
+			m.openRepoList(name)
+			m.cfgBase.Repos = []store.RepoConfig{{Name: name, WatchMode: store.RepoWatchInclude}}
+			m.cfgForm = newConfigForm(m.cfgBase)
+			m.PickRepoDirectory = func(string) (string, error) { return "", nil }
+			v := ui.NewTester(m.View, 1164, 1100)
+			if err := v.Click(m.Text("cfgRepoPath")); err != nil {
+				t.Fatal(err)
+			}
+			v.Frame()
+			clickTestFieldPlaceholder(t, v, m.Text("cfgRepoPath"))
+			v.Type("x")
+			v.Key(0, ui.KeyBackspace)
+			v.Frame()
+			if m.cfgForm.Repos[0].Path != "" || m.cfgActiveFields["repo.path."+name] == nil || !m.editingRepoPaths[name] {
+				t.Fatal("expected an active reverted edit")
+			}
+			// Unmount without a preceding pointer-down blur frame.
+			switch leave {
+			case "page":
+				m.SetActivePage(PageConfig)
+			case "tab":
+				m.repoTab = reposScope
+			case "filter":
+				m.repoQuery = "other/repo"
+			}
+			v.Frame()
+			v.Frame()
+			if m.hasIncompleteWatchedRepo() || m.cfgDirty || v.HasText(m.Text("cfgPendingChanges")) || m.cfgActiveFields["repo.path."+name] != nil {
+				t.Fatalf("reverted field left a path gate or pending changes: editing=%v dirty=%v", m.editingRepoPaths, m.cfgDirty)
+			}
+			// A missing identity must still block, but not a nonexistent path edit.
+			m.confirmAutoPost = &autoPostConfirmation{done: true}
+			m.enableAutoPost()
+			if err := m.confirmAutoPost.enableErr; err == nil || err.Error() != m.Text("discoveryChanged") || f.saveCalls != 0 {
+				t.Fatalf("unexpected auto-post gate: %v, writes=%d", err, f.saveCalls)
+			}
+		})
+	}
+}
+
+func TestPickerBrowseAfterTyping(t *testing.T) {
+	for _, tc := range []struct{ name, choice, want string }{
+		{"klarkxy/margo", "/chosen", "/chosen"},
+		{"klarkxy/margo", "", "/typed"},
+		{"outside/app", "/chosen", "/chosen"},
+	} {
+		t.Run(tc.name+tc.choice, func(t *testing.T) {
+			m, f := repoPickerFixture(t, discoveryF58(true))
+			m.manualRepoOpen = false
+			m.openRepoList(tc.name)
+			m.cfgBase.Repos = []store.RepoConfig{{Name: tc.name, WatchMode: store.RepoWatchInclude}}
+			m.cfgForm = newConfigForm(m.cfgBase)
+			picked := make(chan string, 1)
+			m.PickRepoDirectory = func(name string) (string, error) {
+				picked <- name
+				return tc.choice, nil
+			}
+			v := ui.NewTester(m.View, 1164, 1100)
+			if !m.cfgForm.repoNeedsPath(m.cfgForm.Repos[0]) {
+				if err := v.Click(m.Text("cfgRepoPath")); err != nil {
+					t.Fatal(err)
+				}
+				v.Frame()
+			}
+			clickTestFieldPlaceholder(t, v, m.Text("cfgRepoPath"))
+			v.Type("/typed")
+			v.Frame()
+			r := visibleLabel(t, v, m.Text("pickerBrowse"), 1164, 1100)
+			x, y := r.X+r.W/2, r.Y+r.H/2
+			v.Press(x, y)
+			v.Frame()
+			if !v.HasText(m.Text("pickerBrowse")) || m.folderResult != nil || m.cfgForm.Repos[0].Path != "/typed" {
+				t.Fatal("browse or draft did not survive pointer down")
+			}
+			v.Release(x, y)
+			waitPhaseB(t, func() bool { v.Frame(); return m.folderResult == nil })
+			select {
+			case got := <-picked:
+				if got != tc.name {
+					t.Fatalf("picker target = %q, want %q", got, tc.name)
+				}
+			default:
+				t.Fatal("blur swallowed browse release")
+			}
+			if got := m.cfgForm.Repos[0].Path; got != tc.want || !m.cfgDirty || m.hasIncompleteWatchedRepo() || m.openRepoPath != "" || f.saveCalls != 0 {
+				t.Fatalf("path = %q, want %q staged only", got, tc.want)
+			}
+		})
+	}
+}
