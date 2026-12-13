@@ -50,6 +50,7 @@ type configForm struct {
 	Models             map[string]store.ModelSettings
 	Pools              map[string]store.PoolConfig
 	Routes             []store.RouteConfig
+	routeOriginalNames []string // follows each row through moves and deletions
 	NewRepoName        string
 	NewRepoPath        string
 	NewRepoWatch       bool
@@ -173,6 +174,9 @@ func newConfigForm(cfg store.Config) configForm {
 		NewProvProto:       "openai-responses",
 		NewPoolStrategy:    store.PoolStrategyFailover,
 	}
+	for _, route := range cfg.Routes {
+		f.routeOriginalNames = append(f.routeOriginalNames, route.Name)
+	}
 	return f
 }
 
@@ -225,7 +229,8 @@ func (f configForm) toConfig(base store.Config) (store.Config, error) {
 		return store.Config{}, err
 	}
 	authors := splitCSV(f.WatchAuthors)
-	if f.WatchAuthors == strings.Join(displayAuthors(base.Watch.Authors), ", ") {
+	// Role chips edit membership, not order, casing or duplicate entries.
+	if normalizeCSVRoles(f.WatchAuthors) == normalizeCSVRoles(strings.Join(displayAuthors(base.Watch.Authors), ", ")) {
 		authors = slices.Clone(base.Watch.Authors)
 	} else if authors == nil {
 		authors = []string{}
@@ -249,6 +254,13 @@ func (f configForm) toConfig(base store.Config) (store.Config, error) {
 	cfg.Models = maps.Clone(f.Models)
 	cfg.Pools = clonePoolsMap(f.Pools)
 	cfg.Routes = cloneRoutesSlice(f.Routes)
+	for i := range cfg.Routes {
+		original := ""
+		if i < len(f.routeOriginalNames) {
+			original = f.routeOriginalNames[i]
+		}
+		cfg.Routes[i].Name = draftText(original, cfg.Routes[i].Name)
+	}
 	cfg.Providers = slices.Clone(f.Providers)
 	cfg.Repos = draftRepos(base.Repos, f.Repos)
 	cfg.People = slices.Clone(f.People)
@@ -466,8 +478,10 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 	}
 	enabled := pending != nil && pending.saved && pending.Config.Watch.AutoPost &&
 		confirmation != nil && (enabling || confirmation.enableDone && confirmation.enableErr == nil)
+	// A healthy read clears the load error, but is not consent to discard a
+	// draft. Keep the original revision with it so stale saves still conflict.
 	apply := pending != nil && (pending.explicit && pending.editRev == m.cfgEditRev ||
-		!pending.explicit && (!m.cfgFormInit || !m.cfgDirty || pending.recovered && m.cfgFailDraftRev == m.cfgDraftRev))
+		!pending.explicit && (!m.cfgFormInit || !m.cfgDirty))
 	if apply {
 		m.cfgFormGen++
 		m.cfgApplyErr = nil
@@ -768,9 +782,6 @@ func (m *Model) applyConfigReadLocked(snap api.ConfigSnapshot, err error, reload
 	if isConfigConnectionError(err) {
 		m.configConnectionErr = err
 		return false
-	}
-	if err != nil && m.refresh.config.err == nil {
-		m.cfgFailDraftRev = m.cfgDraftRev
 	}
 	repair := err != nil && snap.Revision != ""
 	recovered := err == nil && !m.configRepair && m.refresh.config.err != nil

@@ -25,6 +25,24 @@ func draftChoice(original string, choices []string, selected int) string {
 	return choices[max(0, min(selected, len(choices)-1))]
 }
 
+// Returning to the highlighted preset restores an inherited value or the
+// original spelling of an equivalent duration, rather than pinning the label.
+func (m *Model) stagePresetEdit(input *string, original, fallback string) {
+	selected := original
+	if strings.TrimSpace(selected) == "" {
+		selected = fallback
+	}
+	if choiceValuesEqual(*input, selected) {
+		*input = original
+	}
+	m.stageConfigEdit()
+}
+
+func (f *configForm) swapRoutes(i, j int) {
+	f.Routes[i], f.Routes[j] = f.Routes[j], f.Routes[i]
+	f.routeOriginalNames[i], f.routeOriginalNames[j] = f.routeOriginalNames[j], f.routeOriginalNames[i]
+}
+
 func draftText(original, input string) string {
 	if input == original {
 		return original

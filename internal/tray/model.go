@@ -456,7 +456,6 @@ type Model struct {
 	configReady      bool
 	configRepair     bool
 	cfgGen           uint64
-	cfgFailDraftRev  uint64 // draft generation when configuration reads first failed
 	cfgSaveSeq       uint64
 	cfgSaveInFlight  int
 	cfgFormGen       uint64

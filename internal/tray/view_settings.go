@@ -792,10 +792,10 @@ func (m *Model) configSubReview(c *ui.Context) {
 	})
 	ui.Row(c).FillWidth().Gap(14).Wrap().Children(func() {
 		if uiChoiceTileDesc(c, m.Text("cfgConcurrency"), &m.cfgForm.Concurrency, "2", m.Text("cfgConcurrencyDesc"), [][2]string{{"1", "1x"}, {"2", "2x"}, {"3", "3x"}, {"5", "5x"}, {"8", "8x"}}, func() { m.configFieldError(c, "concurrency") }) {
-			m.stageConfigEdit()
+			m.stagePresetEdit(&m.cfgForm.Concurrency, intToStr(m.cfgBase.Concurrency), "2")
 		}
 		if uiChoiceTileDesc(c, m.Text("cfgTimeout"), &m.cfgForm.Timeout, "", m.Text("cfgTimeoutDesc"), [][2]string{{"", m.Text("cfgTimeoutNone")}, {"10m", "10m"}, {"20m", "20m"}, {"45m", "45m"}}, func() { m.configFieldError(c, "timeout") }) {
-			m.stageConfigEdit()
+			m.stagePresetEdit(&m.cfgForm.Timeout, m.cfgBase.Timeout, "")
 		}
 	})
 	ui.Column(c).FillWidth().Padding(12, 16, 12, 16).Gap(10).Draw(func(p *ui.Painter, r ui.Rect) {
@@ -808,7 +808,7 @@ func (m *Model) configSubReview(c *ui.Context) {
 			ui.Spacer(c)
 		})
 		if (m.advReviewOpen || m.hasConfigFieldError("idle_timeout")) && uiChoiceTile(c, m.Text("qIdleTimeout"), &m.cfgForm.IdleTimeout, "2m", "", [][2]string{{"1m", "1m"}, {"2m", "2m"}, {"5m", "5m"}}, func() { m.configFieldError(c, "idle_timeout") }) {
-			m.stageConfigEdit()
+			m.stagePresetEdit(&m.cfgForm.IdleTimeout, m.cfgBase.IdleTimeout, "2m")
 		}
 	})
 }
@@ -831,6 +831,12 @@ func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay,
 	jobTimeoutFallback, jobTimeoutSource := m.EffectiveFallback("watch.job_timeout", "45m")
 	hourFallback, _ := m.EffectiveFallback("watch.limits.per_hour", "3")
 	dayFallback, _ := m.EffectiveFallback("watch.limits.per_day", "20")
+	if effHourLimit > 0 {
+		hourFallback = strconv.Itoa(effHourLimit)
+	}
+	if effDayLimit > 0 {
+		dayFallback = strconv.Itoa(effDayLimit)
+	}
 
 	ui.Row(c).
 		FillWidth().
@@ -857,7 +863,7 @@ func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay,
 			{"5m", "5m"},
 			{"15m", "15m"},
 		}, func() { m.configFieldError(c, "watch.interval") }) {
-			m.stageConfigEdit()
+			m.stagePresetEdit(&m.cfgForm.WatchInterval, m.cfgBase.Watch.Interval, intervalFallback)
 		}
 		if uiChoiceTileDesc(c, m.Text("qDebounce"), &m.cfgForm.WatchDebounce, debounceFallback, m.Text("qDebounceDesc"), [][2]string{
 			{"0s", "0s"},
@@ -865,7 +871,7 @@ func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay,
 			{"3m", "3m"},
 			{"5m", "5m"},
 		}, func() { m.configFieldError(c, "watch.debounce") }) {
-			m.stageConfigEdit()
+			m.stagePresetEdit(&m.cfgForm.WatchDebounce, m.cfgBase.Watch.Debounce, debounceFallback)
 		}
 	})
 
@@ -890,7 +896,7 @@ func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay,
 						{"45m", "45m"},
 						{"90m", "90m"},
 					}, func() { m.configFieldError(c, "watch.job_timeout") }) {
-						m.stageConfigEdit()
+						m.stagePresetEdit(&m.cfgForm.WatchTimeout, m.cfgBase.Watch.JobTimeout, jobTimeoutFallback)
 					}
 				})
 			}
@@ -903,7 +909,7 @@ func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay,
 			{"10", "10"},
 			{"30", "30"},
 		}, "watch.limits.per_hour") {
-			m.stageConfigEdit()
+			m.stagePresetEdit(&m.cfgForm.LimitPerHour, intToStr(m.cfgBase.Watch.Limits.PerHour), hourFallback)
 		}
 		if m.quotaPillCard(c, m.Text("quotaDay"), &m.cfgForm.LimitPerDay, dayFallback, usedDay, effDayLimit, [][2]string{
 			{"20", "20"},
@@ -911,7 +917,7 @@ func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay,
 			{"100", "100"},
 			{"300", "300"},
 		}, "watch.limits.per_day") {
-			m.stageConfigEdit()
+			m.stagePresetEdit(&m.cfgForm.LimitPerDay, intToStr(m.cfgBase.Watch.Limits.PerDay), dayFallback)
 		}
 	})
 
@@ -1109,7 +1115,7 @@ func (m *Model) configSubUI(c *ui.Context, cfgPath string, status api.Status, on
 			{"30", "30d"},
 			{"90", "90d"},
 		}, func() { m.configFieldError(c, "logs.keep_days") }) {
-			m.stageConfigEdit()
+			m.stagePresetEdit(&m.cfgForm.LogsKeepDays, intToStr(m.cfgBase.Logs.KeepDays), "14")
 		}
 		if cfgPath != "" {
 			ui.Column(c).
