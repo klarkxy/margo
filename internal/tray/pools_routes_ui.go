@@ -609,39 +609,53 @@ func (m *Model) localizedResolutionSource(source string) string {
 	return source
 }
 
-func (m *Model) runPreviewScope() store.RunScope {
-	repoName := strings.TrimSpace(m.runPreviewRepo)
-	author := strings.TrimPrefix(strings.TrimSpace(m.runPreviewAuthor), "@")
-	scope := store.RunScope{
-		RepoIndex:   -1,
-		PersonIndex: -1,
-		RepoName:    repoName,
-		Author:      author,
-	}
-	if ids := store.RepoIndices(store.Config{Repos: m.cfgForm.Repos}, repoName); len(ids) == 1 {
-		scope.Repo = &m.cfgForm.Repos[ids[0]]
-		scope.RepoIndex = ids[0]
-	}
-	for i := range m.cfgForm.People {
-		if author != "" && strings.EqualFold(strings.TrimSpace(m.cfgForm.People[i].Login), author) {
-			scope.Person = &m.cfgForm.People[i]
-			scope.PersonIndex = i
-			break
-		}
-	}
-	roles := append([]string{""}, knownRoles...)
-	if m.runPreviewRoleIdx >= 0 && m.runPreviewRoleIdx < len(roles) {
-		scope.AuthorAssociation = roles[m.runPreviewRoleIdx]
-	}
-	return scope
-}
-
-func (m *Model) resolveRunPreview() (store.ResolvedRun, error) {
+func (m *Model) resolveRunPreview() (runPreview, error) {
 	cfg, err := m.cfgForm.toConfig(m.cfgBase)
 	if err != nil {
-		return store.ResolvedRun{}, err
+		return runPreview{}, err
 	}
-	return store.ResolveRunFor(cfg, m.runPreviewScope())
+	if err := store.ValidateModelTransition(m.cfgBase, cfg); err != nil {
+		return runPreview{}, fieldConfigError("model", err)
+	}
+	scope := store.RunScope{RepoName: m.runPreviewRepo, Author: m.runPreviewAuthor}
+	if i := m.runPreviewRoleIdx - 1; i >= 0 && i < len(knownRoles) {
+		scope.AuthorAssociation = knownRoles[i]
+	}
+	return resolveRunPreview(cfg, scope)
+}
+
+type previewRow struct {
+	label, value, source string
+}
+
+func (m *Model) runPreviewRows(p runPreview) []previewRow {
+	row := func(key string, f previewField, value string) previewRow {
+		if f.Unknown != "" {
+			return previewRow{label: m.Text(key), value: m.Text(f.Unknown)}
+		}
+		return previewRow{label: m.Text(key), value: value, source: m.localizedResolutionSource(f.Source)}
+	}
+	groups := m.Text("previewUncapped")
+	if n := store.IntensityMaxGroups(p.Intensity.Value); n > 0 {
+		groups = strconv.Itoa(n)
+	}
+	budget := p.Timeout.Value
+	if budget == "0s" {
+		budget = m.Text("cfgTimeoutNone")
+	}
+	model := p.Model.Value
+	if store.IsPoolSyntax(model) {
+		model = fmt.Sprintf(m.Text("previewPool"), model)
+	}
+	return []previewRow{
+		row("runPreviewModel", p.Model, model),
+		row("runPreviewEffort", p.Effort, m.effortValueLabel(p.Effort.Value)),
+		row("runPreviewPlan", p.Plan, m.planValueLabel(p.Plan.Value)),
+		row("previewGroups", p.Intensity, groups),
+		row("previewBudget", p.Timeout, budget),
+		row("previewIdle", p.IdleTimeout, p.IdleTimeout.Value),
+		row("previewJob", p.JobTimeout, p.JobTimeout.Value),
+	}
 }
 
 func (m *Model) runPreviewPanel(c *ui.Context, pal palette) {
@@ -682,25 +696,12 @@ func (m *Model) runPreviewPanel(c *ui.Context, pal palette) {
 			ui.Text(c, firstLine(err.Error())).FontSize(12).TextColor(pal.Danger).MaxLines(3)
 			return
 		}
-		rows := []struct {
-			label, value, source string
-		}{
-			{m.Text("runPreviewModel"), resolved.Model, resolved.ModelExplain},
-			{m.Text("runPreviewEffort"), m.effortValueLabel(resolved.Effort), resolved.EffortSource},
-			{m.Text("cfgIntensity"), m.intensityValueLabel(resolved.Intensity), resolved.IntensitySource},
-			{m.Text("runPreviewPlan"), m.planValueLabel(resolved.Plan), resolved.PlanSource},
-		}
-		for _, row := range rows {
-			row := row
-			value := strings.TrimSpace(row.value)
-			if value == "" {
-				value = "—"
-			}
+		for _, row := range m.runPreviewRows(resolved) {
 			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, row.label).FontSize(12).Bold().TextColor(pal.TextMuted).Width(104)
-				ui.Text(c, value).FontSize(12).Bold().TextColor(pal.Text).Grow(1).MinWidth(0).MaxLines(1).Ellipsis("...")
-				if source := m.localizedResolutionSource(row.source); source != "" {
-					ui.Text(c, source).FontSize(12).TextColor(pal.TextDim).MaxWidthPercent(45).MaxLines(1).Ellipsis("...")
+				ui.Text(c, row.label).FontSize(12).Bold().TextColor(pal.TextMuted).Width(106).MaxLines(2)
+				ui.Text(c, row.value).FontSize(12).Bold().TextColor(pal.Text).Grow(1).MinWidth(0).MaxLines(2).Ellipsis("...")
+				if row.source != "" {
+					ui.Text(c, row.source).FontSize(12).TextColor(pal.TextDim).MaxWidthPercent(38).MaxLines(2).Ellipsis("...")
 				}
 			})
 		}
