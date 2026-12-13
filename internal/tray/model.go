@@ -539,6 +539,7 @@ type Model struct {
 	poolAddOpen            bool
 	routeAddOpen           bool
 	routeEditing           map[string]bool
+	routeMove              routeReorder
 	runPreviewRepo         string
 	runPreviewAuthor       string
 	runPreviewRoleIdx      int
