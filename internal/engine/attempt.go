@@ -59,6 +59,7 @@ func (e *Engine) startAttempt(pr *prState, now time.Time) bool {
 		attemptCtx, cancel = context.WithCancel(context.Background())
 	}
 	ra := &runningAttempt{
+		version:   e.pullVersion(pr.key),
 		attempt:   attempt,
 		cancel:    cancel,
 		startedAt: now,
@@ -161,6 +162,12 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 			errText = llm.SanitizeErrorText(result.Err.Error())
 		}
 	}
+	current := ra.version == e.pullVersion(key) && ra.cause == ""
+	verifiedClosed := current && result.ClosedPR != nil && result.ClosedPR.State == "closed" && result.ClosedPR.Matches(key.Owner, key.Repo, key.Number)
+	if (outcome == state.OutcomeFailed || outcome == state.OutcomeTimedOut) && !verifiedClosed &&
+		(result.PRUnverified || result.ClosedPR != nil || (errClass == policy.ErrClassRefused && needsVerification(errText))) {
+		errClass = policy.ErrClassUnverified
+	}
 	head := ra.attempt.Head
 	if head == "" && result.Draft != nil {
 		head = result.Draft.HeadSHA
@@ -235,9 +242,11 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		e.publishSnapshot("recovery_failed")
 		return
 	}
-	if result.PRClosed || (errClass == policy.ErrClassRefused && isClosedPRRefusalText(errText)) {
+	if verifiedClosed {
 		_ = e.closePull(key)
-	} else if result.Pull != nil && result.Pull.State == "open" && pr.obs == nil {
+	} else if errClass == policy.ErrClassUnverified && (current || (ra.version.requested && ra.version.requestID == e.pullVersion(key).requestID)) {
+		pr.awaitVerification("execution_unverified")
+	} else if current && result.Pull != nil && result.Pull.Number == key.Number && result.Pull.State == "open" && result.Pull.HeadSHA != "" {
 		e.observeOpenPull(key, *result.Pull, now)
 	}
 	if !e.shutdown && e.cleaningLogs.CompareAndSwap(false, true) {
@@ -276,12 +285,24 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 				pr.dirty = true
 				draftIDC := draftID
 				attemptID := id
+				version := e.pullVersion(key)
 				e.inFlightPubs++
 				e.pubWG.Add(1)
 				go func() {
 					defer e.pubWG.Done()
 					ctx, cancel := context.WithTimeout(e.pubCtx, 2*time.Minute)
-					publication := e.publisher.AutoPost(ctx, draftIDC)
+					publication := state.Publication{Status: "skipped"}
+					// Conditions may have changed between dispatch and the publisher goroutine.
+					allowed, err := callActor(e, ctx, func() (bool, error) {
+						if version != e.pullVersion(key) {
+							return false, nil
+						}
+						ok, _ := policy.ShouldAutoPost(e.input(pr, e.clock.Now()), ra.attempt.Trigger)
+						return ok, nil
+					})
+					if err == nil && allowed {
+						publication = e.publisher.AutoPost(ctx, draftIDC)
+					}
 					cancel()
 					e.send(func() {
 						e.inFlightPubs--
@@ -300,8 +321,8 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 							pub := publication
 							v.Publish = &pub
 						}
-						if publication.Status == "failed" && isClosedPRRefusalText(publication.Error) {
-							_ = e.closePull(key)
+						if publication.Status == "failed" && version == e.pullVersion(key) && needsVerification(publication.Error) {
+							pr.awaitVerification("publication_unverified")
 						}
 						if e.shutdown {
 							e.publishSnapshot("")

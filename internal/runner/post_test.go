@@ -115,7 +115,7 @@ func newPostTestServer(t *testing.T, headSHA, state string) *postTestServer {
 				"html_url": "https://example.test/o/r/pull/7",
 				"user":     map[string]any{"login": "alice"},
 				"head":     map[string]any{"sha": headSHA},
-				"base":     map[string]any{"sha": strings.Repeat("c", 40), "ref": "main"},
+				"base":     map[string]any{"repo": map[string]any{"full_name": "o/r"}, "sha": strings.Repeat("c", 40), "ref": "main"},
 			}
 			data, _ := json.Marshal(payload)
 			_, _ = w.Write(data)

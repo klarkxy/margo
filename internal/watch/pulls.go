@@ -19,10 +19,45 @@ import (
 
 const maxPRProbeBatch = 16
 
+type ProbeState string
+
+const (
+	ProbeUnknown ProbeState = "unknown"
+	ProbeOpen    ProbeState = "open"
+	ProbeClosed  ProbeState = "closed"
+)
+
+// ProbedPR is a direct GET result. Absence from the map means not attempted.
 type ProbedPR struct {
-	Pull    gh.Pull
-	Closed  bool
-	Missing bool
+	State  ProbeState
+	Reason string
+	Pull   gh.Pull
+}
+
+func ClassifyPR(key state.PRKey, pr gh.PR, err error) ProbedPR {
+	if err != nil {
+		reason := "read_error"
+		var apiErr *gh.APIError
+		switch {
+		case errors.Is(err, context.DeadlineExceeded):
+			reason = "timeout"
+		case errors.As(err, &apiErr):
+			reason = "http_" + strconv.Itoa(apiErr.Status)
+		}
+		return ProbedPR{State: ProbeUnknown, Reason: reason}
+	}
+	if !pr.Matches(key.Owner, key.Repo, key.Number) {
+		return ProbedPR{State: ProbeUnknown, Reason: "identity_mismatch"}
+	}
+	switch pr.State {
+	case "closed":
+		return ProbedPR{State: ProbeClosed, Reason: "confirmed_closed", Pull: pr.Pull()}
+	case "open":
+		if pr.HeadSHA != "" {
+			return ProbedPR{State: ProbeOpen, Reason: "confirmed_open", Pull: pr.Pull()}
+		}
+	}
+	return ProbedPR{State: ProbeUnknown, Reason: "invalid_state"}
 }
 
 type RepoPulls struct {
@@ -207,12 +242,15 @@ func (w *Watcher) FetchAllPulls(ctx context.Context, repos []store.RepoConfig, o
 	return results, fetched
 }
 
+// ClassifyOpenRepos classifies inventory visibility only. Vanished is a
+// reconciliation hint, never evidence that a repository or PR was closed.
 func (w *Watcher) ClassifyOpenRepos(cfg store.Config, repos []store.RepoConfig, openRepos map[string]bool) (vanished, unwatched []string) {
 	watched := map[string]bool{}
 	for _, repoCfg := range repos {
 		watched[strings.ToLower(repoCfg.Name)] = true
 	}
 	knownOwner := map[string]bool{}
+	listed := map[string]bool{}
 	configuredOwners := map[string]bool{}
 	for _, owner := range WatchedOwners(cfg) {
 		configuredOwners[strings.ToLower(owner)] = true
@@ -221,6 +259,9 @@ func (w *Watcher) ClassifyOpenRepos(cfg store.Config, repos []store.RepoConfig, 
 	for owner := range configuredOwners {
 		if _, ok := w.discovered[owner]; ok && w.discoveryAuthoritative[owner] {
 			knownOwner[owner] = true
+			for _, repo := range w.discovered[owner] {
+				listed[strings.ToLower(DiscoveredRepoName(owner, repo))] = true
+			}
 		}
 	}
 	index := store.RepoIndex(cfg)
@@ -232,7 +273,8 @@ func (w *Watcher) ClassifyOpenRepos(cfg store.Config, repos []store.RepoConfig, 
 		if watched[key] {
 			continue
 		}
-		if RepoExcluded(cfg, key) {
+		// A listed fork or archive that was filtered out never vanished.
+		if listed[key] || RepoExcluded(cfg, key) {
 			unwatched = append(unwatched, key)
 			continue
 		}
@@ -259,9 +301,12 @@ func (w *Watcher) ReconcileDone(watched map[string]bool, openRepos map[string]bo
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	for repo := range w.pendingReconcile {
-		wasClosed := vanished[repo]
+		if failed[repo] != nil {
+			continue
+		}
+		inventoryMissing := vanished[repo]
 		wasUnwatched := unwatched[repo]
-		if watched[repo] || !openRepos[repo] || wasUnwatched || (wasClosed && failed[repo] == nil) {
+		if watched[repo] || !openRepos[repo] || wasUnwatched || inventoryMissing {
 			delete(w.pendingReconcile, repo)
 		}
 	}
@@ -308,8 +353,8 @@ func (w *Watcher) ProbePRs(ctx context.Context, keys []state.PRKey) map[state.PR
 	if len(batch) == 0 {
 		return nil
 	}
-	if remaining, reset, ok := ghClient.RateLimit(); ok && remaining < 10 && reset.After(w.now()) {
-		return nil
+	if remaining, reset, ok := ghClient.RateLimit(); ok && reset.After(w.now()) {
+		batch = batch[:min(len(batch), max(0, remaining-10))]
 	}
 	workers := min(len(batch), maxPollConcurrency)
 	out := make(map[state.PRKey]ProbedPR, len(batch))
@@ -324,7 +369,7 @@ func (w *Watcher) ProbePRs(ctx context.Context, keys []state.PRKey) map[state.PR
 				if ctx.Err() != nil {
 					return
 				}
-				if remaining, reset, ok := ghClient.RateLimit(); ok && remaining < 10 && reset.After(w.now()) {
+				if remaining, reset, ok := ghClient.RateLimit(); ok && remaining <= 10 && reset.After(w.now()) {
 					return
 				}
 				i := int(nextIdx.Add(1) - 1)
@@ -333,34 +378,7 @@ func (w *Watcher) ProbePRs(ctx context.Context, keys []state.PRKey) map[state.PR
 				}
 				key := batch[i]
 				pr, err := ghClient.GetPR(ctx, key.Owner, key.Repo, key.Number)
-				if err != nil {
-					var apiErr *gh.APIError
-					if errors.As(err, &apiErr) && (apiErr.Status == 404 || apiErr.Status == 410) {
-						outMu.Lock()
-						out[key] = ProbedPR{Closed: true, Missing: true}
-						outMu.Unlock()
-					}
-					continue
-				}
-				var probed ProbedPR
-				if pr.State != "open" {
-					probed = ProbedPR{Closed: true}
-				} else {
-					probed = ProbedPR{
-						Pull: gh.Pull{
-							Number:            pr.Number,
-							Title:             pr.Title,
-							Author:            pr.Author,
-							AuthorAssociation: pr.AuthorAssociation,
-							State:             pr.State,
-							HTMLURL:           pr.HTMLURL,
-							HeadSHA:           pr.HeadSHA,
-							BaseRef:           pr.BaseRef,
-							Draft:             pr.Draft,
-							Locked:            pr.Locked,
-						},
-					}
-				}
+				probed := ClassifyPR(key, pr, err)
 				outMu.Lock()
 				out[key] = probed
 				outMu.Unlock()

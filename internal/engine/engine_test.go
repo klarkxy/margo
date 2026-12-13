@@ -133,6 +133,7 @@ func TestClosedWhileRunning(t *testing.T) {
 		pullResult("o/r", "o", "r", openPull(1, "me", "aaa111")),
 		pullResult("o/r", "o", "r"),
 	}
+	h.verifyClosed(key)
 	h.start()
 	defer h.stop()
 	h.releasePoll()
@@ -531,6 +532,7 @@ func TestRestartClosesDocOnlyPR(t *testing.T) {
 	h.watcher.results = []watch.Result{
 		pullResult("o/r", "o", "r", openPull(6, "me", "aaa666")),
 	}
+	h.verifyClosed(state.NewPRKey("o", "r", 5))
 	h.start()
 	defer h.stop()
 	h.releasePoll()
@@ -579,6 +581,7 @@ func TestVanishedCloseFailureHeld(t *testing.T) {
 	h.watcher.results = []watch.Result{
 		{Me: "me", Outcome: &watch.PollOutcome{}, Vanished: []string{"o/r"}},
 	}
+	h.verifyClosed(state.NewPRKey("o", "r", 5))
 	h.start()
 	defer h.stop()
 	h.releasePoll()
@@ -592,6 +595,23 @@ func TestVanishedCloseFailureHeld(t *testing.T) {
 	h.watcher.mu.Unlock()
 	if n == 0 || failed["o/r"] == nil {
 		t.Fatalf("reconcile failed captures: %v", failed)
+	}
+	h.advance(10 * time.Minute)
+	h.releasePoll()
+	h.watcher.mu.Lock()
+	failures := h.watcher.reconcileFailed
+	h.watcher.mu.Unlock()
+	if len(failures) != 2 || failures[1]["o/r"] == nil {
+		t.Fatalf("second cleanup failure lost: %v", failures)
+	}
+
+	if err := os.Remove(files[0]); err != nil {
+		t.Fatal(err)
+	}
+	h.advance(10 * time.Minute)
+	h.releasePoll()
+	if d, err := h.book.LoadDraft(draft.ID); err != nil || d.Status != store.DraftStale {
+		t.Fatalf("failed cleanup was not retried: %+v %v", d, err)
 	}
 }
 

@@ -221,6 +221,8 @@ var stringsEN = map[string]string{
 	"reason_quota_hour":         "The auto-start limit for the last hour was reached. Waiting for a slot to free up.",
 	"reason_quota_day":          "The auto-start limit for the last 24 hours was reached. Waiting for a slot to free up.",
 
+	"reason_verification_pending": "Waiting to verify PR state",
+	"errClass_pr_unverified":      "Could not verify the PR state during review.",
 	"errClass_provider_transient": "The model service is temporarily unavailable (network or rate limit); retrying usually works.",
 	"errClass_github_transient":   "GitHub is temporarily unavailable or rate limited; retrying usually works.",
 	"errClass_provider_rejected":  "The model service rejected the request; the API key, model name, or quota is often the cause.",

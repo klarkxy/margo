@@ -227,6 +227,8 @@ var stringTable = map[string]map[string]string{
 		"reason_quota_hour":         "近 1 小时的自动启动次数已达上限，等待额度释放。",
 		"reason_quota_day":          "近 24 小时的自动启动次数已达上限，等待额度释放。",
 
+		"reason_verification_pending": "等待复核 PR 状态",
+		"errClass_pr_unverified":      "审查时未能核实 PR 状态。",
 		"errClass_provider_transient": "模型服务暂时不可用（网络或限流），通常重试即可。",
 		"errClass_github_transient":   "GitHub 暂时不可用或限流，通常重试即可。",
 		"errClass_provider_rejected":  "模型服务拒绝了请求，常见原因是 API Key、模型名或额度有误。",
