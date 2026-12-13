@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"sync"
 	"testing"
 	"time"
@@ -37,6 +39,16 @@ func (w *probingFakeWatcher) ProbePRs(_ context.Context, keys []state.PRKey) map
 	return out
 }
 
+func closedProbe(key state.PRKey) watch.ProbedPR {
+	return watch.ClassifyPR(key, gh.PR{BaseRepo: key.FullName(), Number: key.Number, State: "closed"}, nil)
+}
+
+func (h *harness) verifyClosed(key state.PRKey) *probingFakeWatcher {
+	pw := &probingFakeWatcher{fakeWatcher: h.watcher, probed: map[state.PRKey]watch.ProbedPR{key: closedProbe(key)}}
+	h.engine.watcher = pw
+	return pw
+}
+
 func findPRView(snap *Snapshot, key state.PRKey) (PRView, bool) {
 	for _, pv := range snap.PRs {
 		if pv.Key == key {
@@ -66,9 +78,20 @@ func TestStartupPollClosesRecoveredFailedPRWithoutOpenDrafts(t *testing.T) {
 	h.watcher.results = []watch.Result{
 		pullResult("o/r", "o", "r"),
 	}
+	pw := h.verifyClosed(key)
+	delete(pw.probed, key)
+	h.watcher.results = append(h.watcher.results, pullResult("o/r", "o", "r"))
 	h.start()
 	defer h.stop()
 
+	h.releasePoll()
+	if pv, _ := findPRView(h.engine.Snapshot(), key); !pv.VerificationPending || pv.State == "closed" {
+		t.Fatalf("empty list closed PR: %+v", pv)
+	}
+	pw.probeMu.Lock()
+	pw.probed[key] = closedProbe(key)
+	pw.probeMu.Unlock()
+	h.advance(10 * time.Minute)
 	h.releasePoll()
 	h.advance(2 * time.Millisecond)
 
@@ -78,7 +101,7 @@ func TestStartupPollClosesRecoveredFailedPRWithoutOpenDrafts(t *testing.T) {
 	}
 }
 
-func TestStartupRecoversClosedPRRefusalImmediatelyEvenWhilePaused(t *testing.T) {
+func TestStartupKeepsRefusalPendingWhilePaused(t *testing.T) {
 	h := newHarness(t)
 	now := h.clock.Now()
 	key := state.NewPRKey("o", "r", 221)
@@ -95,7 +118,7 @@ func TestStartupRecoversClosedPRRefusalImmediatelyEvenWhilePaused(t *testing.T) 
 		Ev: state.EvFinished, ID: "0000000000001221", At: now.Add(-4 * time.Minute),
 		Head: "abc221", Outcome: state.OutcomeFailed,
 		ErrorClass: string(policy.ErrClassRefused),
-		Error:      "refused: PR o/r#221 is closed; only open PRs can be reviewed",
+		Error:      "refused: PR o/r#221 not found on GitHub (HTTP 404)",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -104,8 +127,8 @@ func TestStartupRecoversClosedPRRefusalImmediatelyEvenWhilePaused(t *testing.T) 
 	h.barrier()
 
 	pv, ok := findPRView(h.engine.Snapshot(), key)
-	if !ok || pv.State != "closed" || pv.Reason != policy.ReasonClosed {
-		t.Fatalf("PRView while paused = %+v (ok=%v), want State=closed Reason=closed", pv, ok)
+	if !ok || pv.State == "closed" || !pv.VerificationPending {
+		t.Fatalf("expected paused refusal to remain pending: %+v", pv)
 	}
 }
 
@@ -131,7 +154,7 @@ func TestExecutionClosedPRImmediatelyTransitionsPRToClosedAndRefusesRetry(t *tes
 	}
 	started := h.awaitStarted()
 	h.finishAndWait(started.ID, ExecResult{
-		PRClosed: true,
+		ClosedPR: &gh.PR{BaseRepo: key.FullName(), Number: key.Number, State: "closed"},
 		Err:      fmt.Errorf("%w: PR unwatched/repo#77 is closed; only open PRs can be reviewed", runner.ErrRefused),
 	})
 
@@ -190,8 +213,8 @@ func TestPollProbesUnwatchedFailedPRAndClosesOrUpdatesHead(t *testing.T) {
 	pw := &probingFakeWatcher{
 		fakeWatcher: baseWatcher,
 		probed: map[state.PRKey]watch.ProbedPR{
-			closedKey: {Closed: true},
-			movedKey:  {Pull: gh.Pull{Number: 11, State: "open", HeadSHA: "newhead999", Title: "Moved"}},
+			closedKey: closedProbe(closedKey),
+			movedKey:  {State: watch.ProbeOpen, Pull: gh.Pull{Number: 11, State: "open", HeadSHA: "newhead999", Title: "Moved"}},
 		},
 	}
 	exec := newFakeExecutor()
@@ -235,5 +258,366 @@ func TestPollProbesUnwatchedFailedPRAndClosesOrUpdatesHead(t *testing.T) {
 	pvMoved, ok := findPRView(snap, movedKey)
 	if !ok || pvMoved.State != "open" || pvMoved.Head != "newhead999" || pvMoved.Reason != policy.ReasonNotWatched {
 		t.Fatalf("movedKey PRView = %+v (ok=%v), want open at newhead999 with ReasonNotWatched", pvMoved, ok)
+	}
+}
+
+// F58 inventory after owner-source deduplication. This test covers PR
+// reconciliation, not source pagination or assignment eligibility.
+func forkInventory() []gh.Repo {
+	repos := []gh.Repo{{Name: "DeepSeek-Bot", Fork: true}, {Name: "margo"}, {Name: "dsh-spaces"}, {Name: "ds-dot"}, {Name: "dsh-plugins"}}
+	for i := 1; i <= 20; i++ {
+		repos = append(repos, gh.Repo{Name: fmt.Sprintf("archive-%02d", i), Archived: true, Fork: i == 1})
+	}
+	for i := 1; i <= 15; i++ {
+		repos = append(repos, gh.Repo{Name: fmt.Sprintf("fork-%02d", i), Fork: true})
+	}
+	for i := 1; i <= 18; i++ {
+		repos = append(repos, gh.Repo{Name: fmt.Sprintf("empty-%02d", i), Private: i > 14})
+	}
+	return repos
+}
+
+// T01: synthetic DeepSeek-Bot #13. All execution and publication are fake.
+func TestForkRemovedKeepsManualReview(t *testing.T) {
+	key := state.NewPRKey("klarkxy", "DeepSeek-Bot", 13)
+	for _, scenario := range []string{"new_fork", "include_removed", "excluded"} {
+		t.Run(scenario, func(t *testing.T) {
+			h := newHarness(t)
+			h.cfg.Watch.Owners = []string{key.Owner}
+			h.cfg.Watch.Who = "mine"
+			h.cfg.Watch.AutoPost = false
+			if scenario != "new_fork" {
+				h.cfg.Repos = []store.RepoConfig{{Name: key.FullName(), Watch: true}}
+			}
+			after := h.cfg
+			after.Repos = nil
+			if scenario == "excluded" {
+				after.Repos = []store.RepoConfig{{Name: key.FullName(), WatchMode: store.RepoWatchExclude}}
+			}
+			inventory := watch.New(watch.Options{Now: h.clock.Now})
+			inventory.UpdateDebugState(func(st *watch.DebugState) {
+				repos := forkInventory()
+				if scenario == "new_fork" {
+					repos = repos[1:]
+				}
+				st.Discovered = map[string][]gh.Repo{key.Owner: repos}
+				st.DiscoveryAuthoritative = map[string]bool{key.Owner: true}
+			})
+			watched := inventory.EffectiveWatchRepos(after)
+			if len(watched) != 22 {
+				t.Fatalf("watching %d repos", len(watched))
+			}
+			next := watch.Result{Me: key.Owner, Watched: watch.WatchedRepos(watched)}
+			next.Vanished, next.Unwatched = inventory.ClassifyOpenRepos(after, watched, map[string]bool{key.FullName(): true})
+			if (len(next.Vanished) == 1) != (scenario == "new_fork") || len(next.Vanished)+len(next.Unwatched) != 1 {
+				t.Fatal("filtered fork misclassified")
+			}
+			pull := openPull(13, key.Owner, "e38fde92")
+			pull.AuthorAssociation = "OWNER"
+			pull.HTMLURL = "https://github.com/klarkxy/DeepSeek-Bot/pull/13"
+			pw := &probingFakeWatcher{fakeWatcher: h.watcher, probed: map[state.PRKey]watch.ProbedPR{key: {State: watch.ProbeOpen, Pull: pull}}}
+			h.engine.watcher = pw
+			first := pullResult(key.FullName(), key.Owner, key.Repo, pull)
+			first.Me = key.Owner
+			h.watcher.results = []watch.Result{first, next}
+			h.start()
+			defer h.stop()
+			h.releasePoll()
+			ctx := context.Background()
+			if err := h.book.SaveDraft(draftFor(key.Owner, key.Repo, key.Number, pull.HeadSHA)); err != nil {
+				t.Fatal(err)
+			}
+			id, err := h.engine.Request(ctx, key, state.ReviewParams{}, "tray")
+			if err != nil || id == "" {
+				t.Fatalf("request: %s %v", id, err)
+			}
+			h.awaitStarted()
+			req := h.book.Request(key)
+			if err := h.engine.call(ctx, func() error {
+				h.cfg = after
+				h.watcher.mu.Lock()
+				defer h.watcher.mu.Unlock()
+				h.watcher.scopes[key.FullName()] = inventory.Scope(after, key.FullName())
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			h.advance(10 * time.Minute)
+			h.releasePoll()
+			pv, _ := findPRView(h.engine.Snapshot(), key)
+			got := h.book.Request(key)
+			if len(pw.probeCalls) != 1 || len(pw.probeCalls[0]) != 1 || pw.probeCalls[0][0] != key {
+				t.Fatalf("wrong probe calls: %v", pw.probeCalls)
+			}
+			if pv.State != "open" || got == nil || got.ID != req.ID || !h.book.HasOpenDraft(key) {
+				t.Fatalf("after fork left watch: state=%s request=%v openDraft=%v", pv.State, got, h.book.HasOpenDraft(key))
+			}
+			if err := h.engine.call(ctx, func() error {
+				if h.engine.pr(key).cleanup != nil {
+					return errors.New("unexpected closure cleanup")
+				}
+				if r := h.engine.pr(key).running; r == nil || r.cause != "" {
+					return errors.New("manual review interrupted")
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if len(h.publisher.posts) != 0 {
+				t.Fatal("unexpected automatic publication")
+			}
+		})
+	}
+}
+
+// T02 and T03: unavailable access must not finalize a manual request.
+func TestUnverifiedManualReviewWaitsForAccessAndRecovers(t *testing.T) {
+	h := newHarness(t)
+	key := state.NewPRKey("o", "r", 1)
+	other := state.NewPRKey("o", "r", 2)
+	h.cfg.Watch.Debounce = "24h"
+	old := openPull(1, "me", "oldhead")
+	live := openPull(2, "me", "other")
+	h.watcher.results = []watch.Result{pullResult("o/r", "o", "r", old, live)}
+	reasons := []string{"http_404", "http_410", "http_403", "timeout", "invalid_state", ""}
+	for range reasons {
+		h.watcher.results = append(h.watcher.results, pullResult("o/r", "o", "r", live))
+	}
+	pw := h.verifyClosed(key)
+	h.start()
+	defer h.stop()
+	h.releasePoll()
+	if _, err := h.engine.Request(h.ctx, key, state.ReviewParams{}, "tray"); err != nil {
+		t.Fatal(err)
+	}
+	started := h.awaitStarted()
+	req := h.book.Request(key)
+	h.finishAndWait(started.ID, ExecResult{Err: fmt.Errorf("%w: PR o/r#1 not found on GitHub (HTTP 404)", runner.ErrRefused)})
+	for _, reason := range reasons {
+		pw.probeMu.Lock()
+		pw.probed[key] = watch.ProbedPR{State: watch.ProbeUnknown, Reason: reason}
+		if reason == "" {
+			pw.probed[key] = watch.ProbedPR{State: watch.ProbeOpen, Pull: openPull(1, "me", "newhead")}
+		}
+		pw.probeMu.Unlock()
+		h.advance(10 * time.Minute)
+		h.releasePoll()
+		pv, _ := findPRView(h.engine.Snapshot(), key)
+		if got := h.book.Request(key); got == nil || got.ID != req.ID {
+			t.Fatalf("lost request for %s", reason)
+		}
+		if reason != "" {
+			if !pv.VerificationPending || pv.VerificationReason != reason || pv.Head != "oldhead" || pv.Reason != policy.ReasonVerificationPending {
+				t.Fatalf("%s: %+v", reason, pv)
+			}
+			if sibling, _ := findPRView(h.engine.Snapshot(), other); sibling.VerificationPending || sibling.Head != "other" {
+				t.Fatalf("unrelated PR affected: %+v", sibling)
+			}
+			if len(h.exec.started) != 0 || pv.Running != nil {
+				t.Fatalf("unexpected immediate retry for %s", reason)
+			}
+		} else if pv.VerificationPending || pv.Head != "newhead" {
+			t.Fatalf("recovered observation: %+v", pv)
+		}
+	}
+	if a := h.awaitStarted(); a.RequestID != req.ID || a.Head != "newhead" {
+		t.Fatalf("wrong resumed attempt: %+v", a)
+	}
+}
+
+func TestPublicationNotFoundLeavesDraftPending(t *testing.T) {
+	h := newHarness(t)
+	key := state.NewPRKey("o", "r", 1)
+	h.cfg.Watch.AutoPost = true
+	h.cfg.Watch.Debounce = "1ms"
+	h.publisher.publication = state.Publication{Status: "failed", Error: "GitHub GET /repos/o/r/pulls/1: HTTP 404: Not Found"}
+	h.watcher.results = []watch.Result{pullResult("o/r", "o", "r", openPull(1, "me", "abc123"))}
+	h.start()
+	defer h.stop()
+	h.releasePoll()
+	h.advance(2 * time.Millisecond)
+	a := h.awaitStarted()
+	h.finishAndWait(a.ID, ExecResult{Draft: draftFor("o", "r", 1, "abc123")})
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		pv, _ := findPRView(h.engine.Snapshot(), key)
+		if pv.Last != nil && pv.Last.Publish != nil {
+			if pv.State != "open" || !pv.VerificationPending || !h.book.HasOpenDraft(key) {
+				t.Fatalf("publication cleared work: %+v", pv)
+			}
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("publication callback missing")
+}
+
+// T04: verify once, preserve publication intents, and allow a later real reopen.
+func TestConfirmedClosePreservesIntentAndAllowsReopen(t *testing.T) {
+	h := newHarness(t)
+	key := state.NewPRKey("o", "r", 13)
+	intent := draftFor("o", "r", 13, "abc123")
+	if err := h.book.SaveDraft(intent); err != nil {
+		t.Fatal(err)
+	}
+	_, tok, err := h.book.ClaimDraft(intent.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = h.book.BeginPublish(intent.ID, tok, store.PublishIntent{}); err != nil {
+		t.Fatal(err)
+	}
+	if err = h.book.ReleaseDraft(intent.ID, tok); err != nil {
+		t.Fatal(err)
+	}
+	ordinary := draftFor("o", "r", 13, "abc123")
+	if err = h.book.SaveDraft(ordinary); err != nil {
+		t.Fatal(err)
+	}
+	if err = h.book.SetRequest(key, state.Request{ID: "manual", RequestedAt: h.clock.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	h.watcher.results = []watch.Result{pullResult("o/r", "o", "r"), pullResult("o/r", "o", "r"), pullResult("o/r", "o", "r", openPull(13, "me", "abc123"))}
+	pw := h.verifyClosed(key)
+	delete(pw.probed, key)
+	h.start()
+	defer h.stop()
+	h.releasePoll()
+	h.awaitStarted()
+	if req := h.book.Request(key); req == nil || !h.book.HasOpenDraft(key) {
+		t.Fatal("lost work before verification")
+	}
+	pw.probeMu.Lock()
+	pw.probed[key] = closedProbe(key)
+	pw.probeMu.Unlock()
+	h.advance(10 * time.Minute)
+	h.releasePoll()
+	if err := h.engine.call(h.ctx, func() error {
+		seq := h.engine.pr(key).observationSeq
+		if err := h.engine.closePull(key); err != nil {
+			return err
+		}
+		if h.engine.pr(key).observationSeq != seq {
+			return errors.New("duplicate closure repeated cleanup")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	a, err := h.book.LoadDraft(ordinary.ID)
+	if err != nil || a.Status != store.DraftStale || h.book.Request(key) != nil {
+		t.Fatalf("normal cleanup: %v %+v", err, a)
+	}
+	b, err := h.book.LoadDraft(intent.ID)
+	if err != nil || b.Status != store.DraftOpen || b.PublishIntent == nil {
+		t.Fatalf("lost intent: %v %+v", err, b)
+	}
+	select {
+	case <-h.publisher.reconciles:
+	case <-time.After(3 * time.Second):
+		t.Fatal("intent not reconciled")
+	}
+	h.advance(10 * time.Minute)
+	h.releasePoll()
+	if _, err := h.engine.Request(h.ctx, key, state.ReviewParams{}, "tray"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type httpProbeWatcher struct {
+	*fakeWatcher
+	probe *watch.Watcher
+}
+
+func (w *httpProbeWatcher) ProbePRs(ctx context.Context, keys []state.PRKey) map[state.PRKey]watch.ProbedPR {
+	return w.probe.ProbePRs(ctx, keys)
+}
+
+// T05: production probe batch with an actual local HTTP barrier. All 17
+// requests have work. The late closed response must not erase new work.
+func TestProbeBudgetRotationAndStaleResult(t *testing.T) {
+	h := newHarness(t)
+	key := state.NewPRKey("o", "r", 1)
+	for n := 1; n <= 17; n++ {
+		if err := h.book.SaveDraft(draftFor("o", "r", n, "samehead")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.watcher.scopes["o/r"] = policy.RepoScope{WriteReview: true}
+	var mu sync.Mutex
+	calls := map[int]int{}
+	first := make(chan struct{})
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var n int
+		if _, err := fmt.Sscanf(r.URL.Path, "/repos/o/r/pulls/%d", &n); err != nil || r.Method != "GET" {
+			http.NotFound(w, r)
+			return
+		}
+		mu.Lock()
+		calls[n]++
+		delayed := n == 1 && calls[n] == 1
+		mu.Unlock()
+		state := "open"
+		if delayed {
+			close(first)
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			}
+			state = "closed"
+		}
+		fmt.Fprintf(w, `{"number":%d,"base":{"repo":{"full_name":"o/r"}},"head":{"sha":"samehead"},"state":%q}`, n, state)
+	}))
+	defer srv.Close()
+	h.engine.watcher = &httpProbeWatcher{fakeWatcher: h.watcher, probe: watch.New(watch.Options{GitHub: &gh.Client{BaseURL: srv.URL, HTTP: srv.Client()}})}
+	h.start()
+	defer h.stop()
+	h.awaitPollStarted()
+	h.watcher.release <- struct{}{}
+	select {
+	case <-first:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no probe")
+	}
+	if err := h.engine.call(h.ctx, func() error {
+		h.engine.observeOpenPull(key, openPull(1, "me", "samehead"), h.clock.Now())
+		h.cfg.Watch.Debounce = "8m"
+		h.engine.reloadConfig()
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.engine.Request(h.ctx, key, state.ReviewParams{}, "tray"); err != nil {
+		t.Fatal(err)
+	}
+	req := h.book.Request(key)
+	close(release)
+	h.awaitPollStarted()
+	mu.Lock()
+	count := len(calls)
+	mu.Unlock()
+	if count != 16 {
+		t.Fatalf("first round: %d, want 16", count)
+	}
+	h.watcher.release <- struct{}{}
+	select {
+	case <-h.watcher.recorded:
+	case <-time.After(5 * time.Second):
+		t.Fatal("second poll")
+	}
+	h.barrier()
+	mu.Lock()
+	defer mu.Unlock()
+	total := 0
+	for _, n := range calls {
+		total += n
+	}
+	if len(calls) != 17 || total > 32 {
+		t.Fatalf("total %d; coverage %v", total, calls)
+	}
+	if got := h.book.Request(key); got == nil || got.ID != req.ID || !h.book.HasOpenDraft(key) {
+		t.Fatal("stale close removed request or draft")
 	}
 }

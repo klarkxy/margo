@@ -62,8 +62,8 @@ func TestPreparePRReviewMarksClosedAndMissingPRsRefused(t *testing.T) {
 		if !errors.Is(err, ErrRefused) {
 			t.Fatalf("PR #%d err = %v, want errors.Is(ErrRefused)", num, err)
 		}
-		if !res.PRClosed {
-			t.Fatalf("PR #%d res.PRClosed = false, want true", num)
+		if (res.ClosedPR != nil) != (num == 221) || res.PRUnverified != (num == 404) {
+			t.Fatalf("unexpected closure evidence for PR #%d", num)
 		}
 	}
 }

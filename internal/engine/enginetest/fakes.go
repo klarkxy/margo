@@ -93,7 +93,20 @@ func (c *Clock) Advance(d time.Duration) {
 	}
 }
 
+func (w *Watcher) ProbePRs(ctx context.Context, keys []state.PRKey) map[state.PRKey]watch.ProbedPR {
+	w.Mu.Lock()
+	defer w.Mu.Unlock()
+	out := map[state.PRKey]watch.ProbedPR{}
+	for _, k := range keys {
+		if p, ok := w.Probes[k]; ok {
+			out[k] = p
+		}
+	}
+	return out
+}
+
 type Watcher struct {
+	Probes          map[state.PRKey]watch.ProbedPR
 	Mu              sync.Mutex
 	Results         []watch.Result
 	Err             error
@@ -318,7 +331,7 @@ func PullResult(repo, owner, repoName string, pulls ...gh.Pull) watch.Result {
 
 func OpenPull(number int, author, head string) gh.Pull {
 	return gh.Pull{
-		Number: number, Author: author, AuthorAssociation: "MEMBER",
+		State: "open", Number: number, Author: author, AuthorAssociation: "MEMBER",
 		HeadSHA: head, Title: "pull", HTMLURL: "https://x",
 	}
 }

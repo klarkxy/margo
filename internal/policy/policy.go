@@ -34,29 +34,30 @@ const (
 type Reason string
 
 const (
-	ReasonClosed           Reason = "closed"
-	ReasonAccessBlocked    Reason = "access_blocked"
-	ReasonHeld             Reason = "held"
-	ReasonNotWatched       Reason = "not_watched"
-	ReasonIdentityUnknown  Reason = "identity_unknown"
-	ReasonWhoMismatch      Reason = "who_mismatch"
-	ReasonDraftPR          Reason = "draft_pr"
-	ReasonAuthorNotAllowed Reason = "author_not_allowed"
-	ReasonLockedNoAccess   Reason = "locked_no_access"
-	ReasonAlreadyReviewed  Reason = "already_reviewed"
-	ReasonFailed           Reason = "failed"
-	ReasonCanceled         Reason = "canceled"
-	ReasonRetryBackoff     Reason = "retry_backoff"
-	ReasonDebounce         Reason = "debounce"
-	ReasonChecksUnknown    Reason = "checks_unknown"
-	ReasonChecksPending    Reason = "checks_pending"
-	ReasonChecksFailed     Reason = "checks_failed"
-	ReasonPaused           Reason = "paused"
-	ReasonBreakerOpen      Reason = "breaker_open"
-	ReasonQuotaHour        Reason = "quota_hour"
-	ReasonQuotaDay         Reason = "quota_day"
-	ReasonReady            Reason = "ready"
-	ReasonManualRequest    Reason = "manual_request"
+	ReasonVerificationPending Reason = "verification_pending"
+	ReasonClosed              Reason = "closed"
+	ReasonAccessBlocked       Reason = "access_blocked"
+	ReasonHeld                Reason = "held"
+	ReasonNotWatched          Reason = "not_watched"
+	ReasonIdentityUnknown     Reason = "identity_unknown"
+	ReasonWhoMismatch         Reason = "who_mismatch"
+	ReasonDraftPR             Reason = "draft_pr"
+	ReasonAuthorNotAllowed    Reason = "author_not_allowed"
+	ReasonLockedNoAccess      Reason = "locked_no_access"
+	ReasonAlreadyReviewed     Reason = "already_reviewed"
+	ReasonFailed              Reason = "failed"
+	ReasonCanceled            Reason = "canceled"
+	ReasonRetryBackoff        Reason = "retry_backoff"
+	ReasonDebounce            Reason = "debounce"
+	ReasonChecksUnknown       Reason = "checks_unknown"
+	ReasonChecksPending       Reason = "checks_pending"
+	ReasonChecksFailed        Reason = "checks_failed"
+	ReasonPaused              Reason = "paused"
+	ReasonBreakerOpen         Reason = "breaker_open"
+	ReasonQuotaHour           Reason = "quota_hour"
+	ReasonQuotaDay            Reason = "quota_day"
+	ReasonReady               Reason = "ready"
+	ReasonManualRequest       Reason = "manual_request"
 )
 
 type StopScope string
@@ -73,6 +74,7 @@ const (
 	ErrClassGitHubTransient   ErrorClass = "github_transient"
 	ErrClassProviderRejected  ErrorClass = "provider_rejected"
 	ErrClassTimeout           ErrorClass = "timeout"
+	ErrClassUnverified        ErrorClass = "pr_unverified"
 	ErrClassRefused           ErrorClass = "refused"
 	ErrClassCanceled          ErrorClass = "canceled"
 	ErrClassInternal          ErrorClass = "internal"
@@ -120,17 +122,18 @@ type AttemptSummary struct {
 }
 
 type Input struct {
-	Now      time.Time
-	Settings store.WatchSettings
-	AutoPost bool
-	Me       string
-	Paused   bool
-	Repo     RepoScope
-	Pull     *Observation
-	Checks   *Checks
-	Doc      DocFacts
-	Attempts []AttemptSummary
-	Request  *state.Request
+	VerificationPending bool
+	Now                 time.Time
+	Settings            store.WatchSettings
+	AutoPost            bool
+	Me                  string
+	Paused              bool
+	Repo                RepoScope
+	Pull                *Observation
+	Checks              *Checks
+	Doc                 DocFacts
+	Attempts            []AttemptSummary
+	Request             *state.Request
 
 	WatchStarts      []time.Time
 	BreakerOpenUntil time.Time
@@ -248,7 +251,7 @@ func analyzeSequence(seq []AttemptSummary) seqAnalysis {
 func attemptsOnHead(attempts []AttemptSummary, head string, watchOnly bool) []AttemptSummary {
 	var out []AttemptSummary
 	for _, a := range attempts {
-		if !strings.EqualFold(a.Head, head) {
+		if a.ErrorClass == ErrClassUnverified || !strings.EqualFold(a.Head, head) {
 			continue
 		}
 		if watchOnly && a.Trigger != TriggerWatch {
@@ -262,7 +265,7 @@ func attemptsOnHead(attempts []AttemptSummary, head string, watchOnly bool) []At
 func manualAttempts(attempts []AttemptSummary, req *state.Request) []AttemptSummary {
 	var out []AttemptSummary
 	for _, a := range attempts {
-		if a.Trigger != TriggerManual {
+		if a.ErrorClass == ErrClassUnverified || a.Trigger != TriggerManual {
 			continue
 		}
 		if req.ID != "" {
@@ -278,6 +281,19 @@ func manualAttempts(attempts []AttemptSummary, req *state.Request) []AttemptSumm
 	return out
 }
 
+func awaitingAccess(attempts []AttemptSummary, req *state.Request) bool {
+	for i := len(attempts) - 1; i >= 0; i-- {
+		a := attempts[i]
+		if a.Trigger != TriggerManual {
+			continue
+		}
+		if (req.ID != "" && a.RequestID == req.ID) || (req.ID == "" && !a.StartedAt.Before(req.RequestedAt)) {
+			return a.ErrorClass == ErrClassUnverified
+		}
+	}
+	return false
+}
+
 func Decide(in Input) Decision {
 	var d Decision
 	head := ""
@@ -291,6 +307,13 @@ func Decide(in Input) Decision {
 		d.Action, d.Reason = ActionIdle, ReasonClosed
 		d.Stop = StopAll
 		d.ClearRequest = in.Request != nil
+		return d
+	}
+	if in.VerificationPending && (in.Request == nil || awaitingAccess(in.Attempts, in.Request)) {
+		d.Action, d.Reason = ActionWait, ReasonVerificationPending
+		if !in.Repo.Watched {
+			d.Stop = StopWatch
+		}
 		return d
 	}
 	if in.Repo.Blocked {
@@ -336,6 +359,10 @@ func Decide(in Input) Decision {
 		}
 	}
 
+	if in.VerificationPending {
+		d.Action, d.Reason = ActionWait, ReasonVerificationPending
+		return d
+	}
 	if in.Pull == nil {
 		d.Action, d.Reason = ActionIdle, ReasonNotWatched
 		return d
@@ -490,6 +517,9 @@ func quotaWait(starts []time.Time, now time.Time, window time.Duration, limit in
 func ShouldAutoPost(in Input, trigger Trigger) (bool, Reason) {
 	if trigger != TriggerWatch {
 		return false, ReasonManualRequest
+	}
+	if in.VerificationPending {
+		return false, ReasonVerificationPending
 	}
 	if !in.AutoPost {
 		return false, ""

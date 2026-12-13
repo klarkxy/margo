@@ -211,8 +211,11 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 			continue
 		}
 		last := pr.summaries[len(pr.summaries)-1]
-		if view := e.attempts[last.ID]; view != nil && view.ErrorClass == policy.ErrClassRefused && isClosedPRRefusalText(view.Error) {
-			markPullClosedState(pr)
+		if view := e.attempts[last.ID]; view != nil && (view.ErrorClass == policy.ErrClassUnverified || (view.ErrorClass == policy.ErrClassRefused && needsVerification(view.Error)) || (view.Publish != nil && needsVerification(view.Publish.Error))) {
+			pr.awaitVerification("recovered_refusal")
+			if view.ErrorClass == policy.ErrClassRefused {
+				pr.summaries[len(pr.summaries)-1].ErrorClass = policy.ErrClassUnverified
+			}
 		}
 	}
 

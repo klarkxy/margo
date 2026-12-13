@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"reflect"
 	"strings"
 	"time"
 
@@ -18,6 +19,9 @@ func (e *Engine) reloadConfig() {
 		return
 	}
 	delete(e.loggedOnce, "config")
+	if !e.haveConfig || !reflect.DeepEqual(cfg, e.cfg) {
+		e.scopeRevision++
+	}
 	e.cfg = cfg
 	e.haveConfig = true
 	settings, err := store.ResolveWatch(cfg)
@@ -69,14 +73,15 @@ func (e *Engine) input(pr *prState, now time.Time) policy.Input {
 		checks = pr.checks
 	}
 	in := policy.Input{
-		Now:      now,
-		Settings: e.settings,
-		AutoPost: e.cfg.Watch.AutoPost,
-		Me:       e.me,
-		Paused:   e.paused,
-		Repo:     e.watcher.Scope(e.cfg, pr.key.FullName()),
-		Pull:     pr.obs,
-		Checks:   checks,
+		VerificationPending: pr.verificationPending,
+		Now:                 now,
+		Settings:            e.settings,
+		AutoPost:            e.cfg.Watch.AutoPost,
+		Me:                  e.me,
+		Paused:              e.paused,
+		Repo:                e.watcher.Scope(e.cfg, pr.key.FullName()),
+		Pull:                pr.obs,
+		Checks:              checks,
 		Doc: policy.DocFacts{
 			Tracked:        tracked,
 			HasPostedDraft: hasPosted,
@@ -121,7 +126,7 @@ func (e *Engine) applyDecision(pr *prState, d policy.Decision, now time.Time) {
 			e.logf("track %s: %v", pr.key, err)
 		}
 	}
-	if d.ClearRequest {
+	if d.ClearRequest && d.Reason != policy.ReasonClosed {
 		if err := e.book.ClearRequest(pr.key); err != nil {
 			e.logf("clear request %s: %v", pr.key, err)
 		}

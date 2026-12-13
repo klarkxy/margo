@@ -866,7 +866,7 @@ func TestPublicationErrorsReturnKnownReceipt(t *testing.T) {
 	github := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/repos/o/r/pulls/7":
-			fmt.Fprint(w, `{"state":"open","head":{"sha":"h"}}`)
+			fmt.Fprint(w, `{"number":7,"base":{"repo":{"full_name":"o/r"}},"state":"open","head":{"sha":"h"}}`)
 		case "/repos/o/r/pulls/7/reviews":
 			if r.Method != http.MethodPost {
 				t.Errorf("unexpected review listing: %s", r.Method)

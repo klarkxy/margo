@@ -497,32 +497,11 @@ func NewServer(b Backend) *Handler {
 		}
 		if knownClosed && h.github != nil {
 			prCtx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-			livePR, prErr := h.github.GetPR(prCtx, owner, repo, number)
+			err := eng.RecheckClosed(prCtx, key, h.github)
 			cancel()
-			if prErr == nil {
-				if livePR.State == "open" {
-					_ = eng.ObservePull(r.Context(), key, gh.Pull{
-						Number:            livePR.Number,
-						Title:             livePR.Title,
-						Author:            livePR.Author,
-						AuthorAssociation: livePR.AuthorAssociation,
-						State:             livePR.State,
-						HTMLURL:           livePR.HTMLURL,
-						HeadSHA:           livePR.HeadSHA,
-						BaseRef:           livePR.BaseRef,
-						Draft:             livePR.Draft,
-						Locked:            livePR.Locked,
-					})
-				} else {
-					writeError(w, fmt.Errorf("%w: PR %s/%s#%d is %s; only open PRs can be reviewed", runner.ErrRefused, owner, repo, number, livePR.State))
-					return
-				}
-			} else {
-				var apiErr *gh.APIError
-				if errors.As(prErr, &apiErr) && (apiErr.Status == 404 || apiErr.Status == 410) {
-					writeError(w, fmt.Errorf("%w: PR %s/%s#%d not found on GitHub (HTTP %d)", runner.ErrRefused, owner, repo, number, apiErr.Status))
-					return
-				}
+			if err != nil {
+				writeError(w, err)
+				return
 			}
 		}
 		params := state.ReviewParams{Model: body.Model, Effort: body.Effort, Plan: body.Plan, Timeout: body.Timeout, Full: body.Full, Fresh: body.Fresh, Intensity: body.Intensity}

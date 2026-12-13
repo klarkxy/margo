@@ -39,7 +39,7 @@ func (s *cliGitHubStub) handler() http.HandlerFunc {
 		case r.Method == "GET" && r.URL.Path == "/user":
 			fmt.Fprint(w, `{"login":"bot"}`)
 		case r.Method == "GET" && r.URL.Path == "/repos/o/r/pulls/7":
-			fmt.Fprint(w, `{"number":7,"state":"open","user":{"login":"alice"},"head":{"sha":"head"},"base":{"sha":"base","ref":"main"}}`)
+			fmt.Fprint(w, `{"number":7,"state":"open","user":{"login":"alice"},"head":{"sha":"head"},"base":{"repo":{"full_name":"o/r"},"sha":"base","ref":"main"}}`)
 		case r.Method == "POST" && r.URL.Path == "/repos/o/r/pulls/7/reviews":
 			s.posts.Add(1)
 			if err := json.NewDecoder(r.Body).Decode(&s.review); err != nil {
