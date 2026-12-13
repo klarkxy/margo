@@ -75,14 +75,14 @@ func (m *Model) workbenchTabs(c *ui.Context, count, activeCount int) {
 	if activeCount > 0 {
 		runsLabel = fmt.Sprintf("%s %d", runsLabel, activeCount)
 	}
-	ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
-		uiSegmented(c, &next, []string{
+	ui.Row(c).FillWidth().Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
+		uiSegmentedCompact(c, &next, []string{
 			fmt.Sprintf(m.Text("wbModeInbox"), count),
 			m.Text("wbModePRs"),
 			runsLabel,
 		}, "inbox-sections")
 		ui.Spacer(c)
-		if uiButtonSmall(c, m.Text("customLinkToggle"), btnSecondary).Shrink(0).Clicked() {
+		if uiButtonStyled(c, m.Text("customLinkToggle"), btnSecondary, 7.5, 3.5, 12).Shrink(0).Clicked() {
 			m.setManualReviewOpen(true)
 		}
 	})

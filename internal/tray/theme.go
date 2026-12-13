@@ -549,6 +549,14 @@ func uiField(c *ui.Context, label string, value *string, placeholder string) ui.
 }
 
 func uiSegmented(c *ui.Context, selected *int, labels []string, matchKey string) ui.Element {
+	return uiSegmentedStyled(c, selected, labels, matchKey, 10, 4, 12.5)
+}
+
+func uiSegmentedCompact(c *ui.Context, selected *int, labels []string, matchKey string) ui.Element {
+	return uiSegmentedStyled(c, selected, labels, matchKey, 6.5, 3.5, 12)
+}
+
+func uiSegmentedStyled(c *ui.Context, selected *int, labels []string, matchKey string, padX, padY, fontSize float32) ui.Element {
 	colors := pal(c)
 	tabs := ui.TabsBase(c, selected, len(labels))
 	return tabs.List.
@@ -562,8 +570,8 @@ func uiSegmented(c *ui.Context, selected *int, labels []string, matchKey string)
 			for i, lbl := range labels {
 				active := *selected == i
 				tab := tabs.Tab(i).
-					PaddingX(10).
-					PaddingY(4).
+					PaddingX(padX).
+					PaddingY(padY).
 					Center().
 					Cursor(ui.CursorPointer).
 					Radius(5)
@@ -580,7 +588,7 @@ func uiSegmented(c *ui.Context, selected *int, labels []string, matchKey string)
 					fg = colors.Text
 				}
 				tab.Children(func() {
-					text := ui.Text(c, lbl).FontSize(12.5).TextColor(fg).NoWrap()
+					text := ui.Text(c, lbl).FontSize(fontSize).TextColor(fg).NoWrap()
 					if active {
 						text.Bold()
 					}
