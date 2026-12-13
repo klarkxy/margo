@@ -7,6 +7,15 @@ import (
 
 var stringTable = map[string]map[string]string{
 	"zh": {
+		"limitStarts":    "次",
+		"limitDays":      "天",
+		"limitDefault":   "默认：%s",
+		"limitReset":     "恢复默认",
+		"limitRequired":  "请输入数值",
+		"limitUsage":     "已用 %d · 当前上限 %s",
+		"limitCandidate": "应用后上限：%d",
+		"limitWait":      "按此上限，新自动任务需要等待额度恢复，进行中的任务不受影响。",
+
 		"discardDraftQuestion":       "丢弃这份草稿？",
 		"discardDraftTarget":         "此操作只丢弃本地草稿 %s（%s），不会修改 GitHub 上的审查。",
 		"discardDraftConfirm":        "确认丢弃",
@@ -514,8 +523,6 @@ var stringTable = map[string]map[string]string{
 
 		"reconcileDraft":        "核对发布结果",
 		"reconciliationPending": "发布结果待核对。核对只查询原审查，不会重新发布。",
-
-		"cfgSourceInheritedConcurrency": "继承自同时审查数",
 	},
 	"ja": stringsJA,
 	"en": stringsEN,
