@@ -481,11 +481,13 @@ func (c *Client) Resume(ctx context.Context) error {
 }
 
 type ConfigSnapshot struct {
-	Config           store.Config `json:"config"`
-	Path             string       `json:"path"`
-	Revision         string       `json:"revision"`
-	ActiveGitHubUser string       `json:"active_github_user"`
-	RestartRequired  bool         `json:"restart_required"`
+	Issues           []store.ConfigIssue `json:"issues"`
+	ActiveRevision   string              `json:"active_revision,omitempty"`
+	Config           store.Config        `json:"config"`
+	Path             string              `json:"path"`
+	Revision         string              `json:"revision"`
+	ActiveGitHubUser string              `json:"active_github_user"`
+	RestartRequired  bool                `json:"restart_required"`
 }
 
 type configUpdate struct {

@@ -120,11 +120,8 @@ func previewScope(cfg store.Config, s store.RunScope) store.RunScope {
 	s.Repo, s.RepoIndex = nil, -1
 	s.Person, s.PersonIndex = nil, -1
 	if s.RepoName != "" {
-		for i := range cfg.Repos {
-			if strings.EqualFold(strings.TrimSpace(cfg.Repos[i].Name), s.RepoName) {
-				s.Repo, s.RepoIndex = &cfg.Repos[i], i
-				break
-			}
+		if ids := store.RepoIndices(cfg, s.RepoName); len(ids) == 1 {
+			s.Repo, s.RepoIndex = &cfg.Repos[ids[0]], ids[0]
 		}
 	} else if s.RepoPath != "" {
 		for i := range cfg.Repos {

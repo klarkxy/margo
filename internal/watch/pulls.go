@@ -223,7 +223,12 @@ func (w *Watcher) ClassifyOpenRepos(cfg store.Config, repos []store.RepoConfig, 
 			knownOwner[owner] = true
 		}
 	}
+	index := store.RepoIndex(cfg)
 	for key := range openRepos {
+		// A configuration conflict is not proof of removal or PR closure.
+		if len(index[store.RepoKey(key)]) > 1 {
+			continue
+		}
 		if watched[key] {
 			continue
 		}
@@ -263,7 +268,7 @@ func (w *Watcher) ReconcileDone(watched map[string]bool, openRepos map[string]bo
 }
 
 func (w *Watcher) Scope(cfg store.Config, repo string) policy.RepoScope {
-	key := strings.ToLower(repo)
+	key := store.RepoKey(repo)
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	status := w.repoAccess[key]
