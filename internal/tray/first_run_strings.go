@@ -4,7 +4,7 @@ func init() {
 	for key, labels := range map[string][3]string{
 		"setupReopen":          {"重新打开初始配置", "Reopen setup", "初期設定を再表示"},
 		"setupHide":            {"隐藏引导", "Hide guide", "非表示"},
-		"setupSaveFailed":      {"无法保存本地进度，请重试", "Could not save progress locally. Try again.", "進行状況を保存できません。もう一度お試しください。"},
+		"setupSaveFailed":      {"无法保存本地进度，请检查 tray.json 后重试", "Could not save progress. Check tray.json and retry.", "進行状況を保存できません。tray.json を確認して再試行してください。"},
 		"setupReadFailed":      {"无法确认当前配置", "Unable to verify settings", "現在の設定を確認できません"},
 		"setupSkip":            {"跳过", "Skip", "スキップ"},
 		"setupResume":          {"继续", "Resume", "再開"},

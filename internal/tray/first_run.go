@@ -12,7 +12,8 @@ import (
 
 type firstRunState struct {
 	progress                SetupProgress
-	persist                 func(SetupProgress) error
+	persist                 func(func(*SetupProgress)) (SetupProgress, error)
+	started                 bool // A step was followed; only an explicit Settings reopen pins the guide.
 	opened, escaped, failed bool
 }
 
@@ -23,12 +24,20 @@ func (m *Model) openSetupGuide() {
 	m.navigate(navReviews)
 }
 
-func (m *Model) chooseSetup(next SetupProgress) {
-	m.setup.failed = m.setup.persist != nil && m.setup.persist(next) != nil
-	if !m.setup.failed {
-		m.setup.progress = next
-		m.setup.opened = !next.Hidden
+func (m *Model) chooseSetup(change func(*SetupProgress)) bool {
+	next := m.setup.progress
+	if m.setup.persist != nil {
+		var err error
+		next, err = m.setup.persist(change)
+		if err != nil {
+			m.setup.failed = true
+			return false
+		}
+	} else {
+		change(&next)
 	}
+	m.setup.progress, m.setup.failed = next, false
+	return true
 }
 
 type setupDecision struct {
@@ -49,6 +58,7 @@ func (m *Model) setupGuide() *firstRunGuide {
 	// Use one coherent status/config snapshot, not the staged settings form.
 	m.mu.Lock()
 	status, online, lastErr := m.status, m.online, m.lastErr
+	providersReady := m.providerStatusLoaded && !m.providerStatusLoading
 	snap, ready, loadErr := m.configSnap, m.configReady, m.configLoadErrorLocked()
 	m.mu.Unlock()
 	cfg := snap.Config
@@ -57,7 +67,7 @@ func (m *Model) setupGuide() *firstRunGuide {
 		slices.ContainsFunc(cfg.Repos, func(r store.RepoConfig) bool { return r.EffectiveWatchMode() == store.RepoWatchInclude })
 	// Existing installations can explicitly open the guide but are never
 	// enrolled just because a credential or an inventory is temporarily stale.
-	if !m.setup.opened && p == (SetupProgress{}) && (cfg.Watch.AutoPost || watching && strings.TrimSpace(cfg.Model) != "") {
+	if !m.setup.opened && !m.setup.started && p == (SetupProgress{}) && (cfg.Watch.AutoPost || watching && strings.TrimSpace(cfg.Model) != "") {
 		return nil
 	}
 	g := &firstRunGuide{watching: watching, autoPost: cfg.Watch.AutoPost}
@@ -82,6 +92,10 @@ func (m *Model) setupGuide() *firstRunGuide {
 		checks[step.Key] = step
 	}
 	g.model, g.modelProvider = m.setupModelDecision(cfg, checks["setupModel"])
+	// A previous successful doctor run cannot attest to today's credentials.
+	if !providersReady && g.model.state == "setupStateDone" {
+		g.model.state = "setupStatePending"
+	}
 	g.scope, g.issueRepo = m.setupScopeDecision(snap, watching, checks["setupRepo"])
 	g.publish = setupDecision{"setupStatePending", m.Text("setupDraftDefault")}
 	if cfg.Watch.AutoPost {
@@ -113,6 +127,9 @@ func (m *Model) setupGuide() *firstRunGuide {
 	}
 	if p.SkipPublish {
 		g.publish.state = "setupSkipped"
+	}
+	if !m.setup.opened && g.model.state == "setupStateDone" && g.scope.state == "setupStateDone" && g.publish.state == "setupStateDone" {
+		return nil
 	}
 	return g
 }
@@ -189,6 +206,13 @@ func (m *Model) setupScopeDecision(snap api.ConfigSnapshot, watching bool, repo 
 	}
 	d := m.discoverySnapshot()
 	inv := d.inventory
+	if missingWatchRoute(d.err) {
+		state := "setupStateNotDone"
+		if repo.Done {
+			state = "setupStateDone"
+		}
+		return setupDecision{state, m.Text("discoveryLegacy")}, ""
+	}
 	if d.err != nil {
 		return setupDecision{"setupStateNotDone", m.Text("discoverySetupFailed")}, ""
 	}
@@ -228,16 +252,19 @@ func (m *Model) setupChecklist(c *ui.Context) {
 		m.setup.escaped, m.setup.opened = true, false
 		return
 	}
+	if g.warning == "" {
+		m.ensureProviderStatuses()
+	}
 	colors := pal(c)
 	p := m.setup.progress
-	p.Hidden = false
 	ui.Column(c).Key("setup-checklist").FillWidth().Padding(10).Gap(7).Shrink(0).
 		Draw(func(p *ui.Painter, r ui.Rect) { drawPanel(p, r, colors.Surface, colors.Border) }).Children(func() {
 		ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
 			ui.Text(c, m.Text("setupTitle")).FontSize(13).Bold().TextColor(colors.Text).Grow(1)
 			if uiButtonSmall(c, m.Text("setupHide"), btnSecondary).Clicked() {
-				p.Hidden = true
-				m.chooseSetup(p)
+				if m.chooseSetup(func(p *SetupProgress) { p.Hidden = true }) {
+					m.setup.opened = false
+				}
 			}
 		})
 		if m.setup.failed {
@@ -247,7 +274,7 @@ func (m *Model) setupChecklist(c *ui.Context) {
 			ui.Text(c, m.Text(g.warning)).TextColor(colors.TextMuted).FontSize(12)
 			return
 		}
-		row := func(title string, decision setupDecision, toggle func(bool), actions func()) {
+		row := func(title string, decision setupDecision, toggle func(*SetupProgress, bool), actions func()) {
 			skipped := decision.state == "setupSkipped"
 			ui.Column(c).Key(title).FillWidth().Gap(4).Children(func() {
 				ui.Row(c).FillWidth().Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
@@ -273,15 +300,14 @@ func (m *Model) setupChecklist(c *ui.Context) {
 						label = "setupResume"
 					}
 					if uiButtonSmall(c, m.Text(label), btnSecondary).Clicked() {
-						toggle(!skipped)
-						m.chooseSetup(p)
+						m.chooseSetup(func(p *SetupProgress) { toggle(p, !skipped) })
 					}
 				})
 			})
 		}
-		row("setupModelTitle", g.model, func(skip bool) { p.SkipModel = skip }, func() {
+		row("setupModelTitle", g.model, func(p *SetupProgress, skip bool) { p.SkipModel = skip }, func() {
 			if uiButtonSmall(c, m.suggestionLabel(suggestModel), btnSecondary).Clicked() {
-				m.setup.opened = true
+				m.setup.started = true
 				m.JumpToModelSettings()
 				if m.customProvOpen || len(m.providerKeyInputs) > 0 {
 					// Never switch the destination of a pending credential edit.
@@ -295,13 +321,12 @@ func (m *Model) setupChecklist(c *ui.Context) {
 				}
 			}
 		})
-		row("setupScopeTitle", g.scope, func(skip bool) { p.SkipScope = skip }, func() {
+		row("setupScopeTitle", g.scope, func(p *SetupProgress, skip bool) { p.SkipScope = skip }, func() {
 			if !g.watching && !p.ManualOnly && uiButtonSmall(c, m.Text("setupManual"), btnSecondary).Clicked() {
-				p.ManualOnly = true
-				m.chooseSetup(p)
+				m.chooseSetup(func(p *SetupProgress) { p.ManualOnly = true })
 			}
 			if uiButtonSmall(c, m.Text("setupPicker"), btnSecondary).Clicked() {
-				m.setup.opened = true
+				m.setup.started = true
 				if g.watching {
 					m.openRepoList(g.issueRepo)
 				} else {
@@ -309,13 +334,12 @@ func (m *Model) setupChecklist(c *ui.Context) {
 				}
 			}
 		})
-		row("setupPublishTitle", g.publish, func(skip bool) { p.SkipPublish = skip }, func() {
+		row("setupPublishTitle", g.publish, func(p *SetupProgress, skip bool) { p.SkipPublish = skip }, func() {
 			if !g.autoPost && !p.KeepLocal && uiButtonSmall(c, m.Text("setupKeepLocal"), btnSecondary).Clicked() {
-				p.KeepLocal = true
-				m.chooseSetup(p)
+				m.chooseSetup(func(p *SetupProgress) { p.KeepLocal = true })
 			}
 			if uiButtonSmall(c, m.Text("setupPosting"), btnSecondary).Clicked() {
-				m.setup.opened = true
+				m.setup.started = true
 				m.JumpToPublishSettings()
 			}
 		})

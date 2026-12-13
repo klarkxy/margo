@@ -96,32 +96,43 @@ func (m *Model) providerStateSnapshot() ([]api.ProviderStatus, error) {
 }
 
 func (m *Model) ensureProviderStatuses() {
-	m.mu.Lock()
-	skip := m.providerStatusLoaded || m.providerStatusLoading
-	m.mu.Unlock()
-	if !skip {
-		m.refreshProviderStatuses()
-	}
+	m.loadProviderStatuses(false)
 }
 
 func (m *Model) refreshProviderStatuses() {
+	m.loadProviderStatuses(true)
+}
+
+// This is a passive local read. Unlike Run, it must not clear action errors
+// or trigger a refresh of the entire inbox every time a status is loaded.
+func (m *Model) loadProviderStatuses(force bool) {
 	m.mu.Lock()
+	if !force && (m.providerStatusLoaded || m.providerStatusLoading) {
+		m.mu.Unlock()
+		return
+	}
 	m.providerStatusLoading = true
 	m.providerStatusGen++
 	gen := m.providerStatusGen
 	m.mu.Unlock()
-	m.Run(func(ctx context.Context) error {
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), refreshTimeout)
+		defer cancel()
 		statuses, err := m.client.Providers(ctx)
 		m.mu.Lock()
-		if m.providerStatusGen == gen {
-			m.providerStatusLoading = false
-			m.providerStatusLoaded = true
-			m.providerStatuses = statuses
-			m.providerStatusesErr = err
+		if m.providerStatusGen != gen {
+			m.mu.Unlock()
+			return
 		}
+		m.providerStatusLoading = false
+		m.providerStatusLoaded = true
+		m.providerStatuses = statuses
+		m.providerStatusesErr = err
 		m.mu.Unlock()
-		return err
-	})
+		if m.Redraw != nil {
+			m.Redraw()
+		}
+	}()
 }
 
 func (m *Model) consumeProviderUIUpdates() (string, []string) {

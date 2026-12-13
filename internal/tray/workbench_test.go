@@ -91,12 +91,19 @@ func TestManualReviewValidateRetryAndSubmit(t *testing.T) {
 	}
 	wait := func() {
 		t.Helper()
-		select {
-		case <-redraw:
-		case <-time.After(3 * time.Second):
-			t.Fatal("no submit result")
+		// A cold inbox can redraw for a provider read before the submission.
+		timeout := time.After(3 * time.Second)
+		for {
+			select {
+			case <-redraw:
+				if !m.manualEnqueueBusy() {
+					v.Frame()
+					return
+				}
+			case <-timeout:
+				t.Fatal("no submit result")
+			}
 		}
-		v.Frame()
 	}
 	wait()
 	if m.enqueuePR != "#42" || m.enqueueFormError == nil || m.enqueueFormError.Error() != "try again" || len(f.reviewRequests) != 1 {

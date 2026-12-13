@@ -87,6 +87,23 @@ func TestGuideLocalChoicesAndResume(t *testing.T) {
 	if !read().Setup.Hidden || m.setupGuide() != nil {
 		t.Fatal("explicit hide should survive restart")
 	}
+	m.SetActivePage(PageConfig)
+	m.SetConfigSubPage(ConfigSubUI)
+	v = ui.NewTester(m.View, 1164, 751)
+	clickSetup(t, m, v, "setupReopen")
+	clickSetup(t, m, v, "setupSkip")
+	if !read().Setup.Hidden || !read().Setup.SkipModel || !v.HasText(m.Text("setupTitle")) {
+		t.Fatal("temporary reopen changed the hidden preference or closed on skip")
+	}
+	clickSetup(t, m, v, "setupResume")
+	clickSetup(t, m, v, "setupHide")
+	assertSetupReadOnly(t, m, f)
+	m, f = phaseBFixture(t, store.DefaultConfig())
+	m.BindPrefs(read(), save)
+	m.SetActivePage(PageWorkbench)
+	if ui.NewTester(m.View, 480, 750).HasText(m.Text("setupTitle")) || !read().Setup.Hidden || read().Setup.SkipModel {
+		t.Fatal("hidden guide reappeared after restart")
+	}
 	assertSetupReadOnly(t, m, f)
 }
 
@@ -165,6 +182,7 @@ func TestGuidePartialPoolCredentialsAndIdentity(t *testing.T) {
 	m, f := phaseBFixture(t, cfg)
 	m.openSetupGuide()
 	m.metrics.Doctor = passingDoctorResults()
+	m.providerStatusLoaded = true
 	g := m.setupGuide()
 	if g.model.state != "setupStatePending" || !strings.Contains(g.model.detail, "1/2") {
 		t.Fatalf("partial pool: %+v", g.model)
@@ -243,6 +261,159 @@ func TestGuideEscapingFreshInstallDoesNotCreatePrefs(t *testing.T) {
 	v.Frame()
 	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("unexpected prefs file: %v", err)
+	}
+	assertSetupReadOnly(t, m, f)
+}
+
+func TestGuideCompletedChoicesDismissUntilReopened(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "tray.json")
+	cfg := store.DefaultConfig()
+	cfg.Model = "auto/grok-4.7"
+	cfg.Providers = []store.ProviderConfig{{Name: "auto"}}
+	start := func() (*Model, *fakeClient, *ui.Tester) {
+		t.Helper()
+		m, f := phaseBFixture(t, cfg)
+		m.BindPrefsFile(path)
+		m.metrics.Doctor = passingDoctorResults()
+		m.configSnap.ActiveGitHubUser = "octocat"
+		m.SetActivePage(PageWorkbench)
+		v := ui.NewTester(m.View, 1164, 751)
+		waitPhaseB(t, m.providerStatusReady)
+		v.Frame()
+		return m, f, v
+	}
+	m, f, v := start()
+	clickSetup(t, m, v, "setupPosting")
+	if m.ConfigSubPage() != ConfigSubPublish || m.setup.opened {
+		t.Fatal("following a step pinned the guide")
+	}
+	m.SetActivePage(PageWorkbench)
+	v.Frame()
+	clickSetup(t, m, v, "setupManual")
+	clickSetup(t, m, v, "setupKeepLocal")
+	if v.HasText(m.Text("setupTitle")) || m.setupGuide() != nil || m.setup.opened {
+		t.Error("completed guide stayed pinned to inbox")
+	}
+	assertSetupReadOnly(t, m, f)
+	m, f, v = start()
+	if v.HasText(m.Text("setupTitle")) || m.setupGuide() != nil {
+		t.Error("completed guide reappeared after restart")
+	}
+	m.SetActivePage(PageConfig)
+	m.SetConfigSubPage(ConfigSubUI)
+	v.Frame()
+	clickSetup(t, m, v, "setupReopen")
+	if !v.HasText(m.Text("setupTitle")) {
+		t.Fatal("explicit reopen hid completed guide")
+	}
+	v.Key(0, ui.KeyEscape)
+	v.Frame()
+	if v.HasText(m.Text("setupTitle")) {
+		t.Fatal("could not dismiss reopened guide")
+	}
+	assertSetupReadOnly(t, m, f)
+}
+
+func TestGuideColdInboxLoadsProviderStatus(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Model = "auto/grok-4.7"
+	cfg.Providers = []store.ProviderConfig{{Name: "auto"}}
+	m, f := phaseBFixture(t, cfg)
+	m.metrics.Doctor = passingDoctorResults()
+	m.configSnap.ActiveGitHubUser = "octocat"
+	m.setup.progress = SetupProgress{ManualOnly: true, KeepLocal: true}
+	f.providerStatuses = []api.ProviderStatus{{Name: "auto", KeySource: "none", APIKeyEnv: "TEST_KEY"}}
+	m.SetActivePage(PageWorkbench)
+	m.actionErr = errors.New("previous action")
+	v := ui.NewTester(m.View, 1164, 751)
+	waitPhaseB(t, m.providerStatusReady)
+	for range 3 {
+		v.Frame()
+	}
+	g := m.setupGuide()
+	if g == nil || g.modelProvider != "auto" || g.model.state != "setupStateNotDone" || !strings.Contains(strings.Join(v.Texts(), " "), m.Text("providerKeyMissing")) {
+		t.Fatalf("cold guide ignored missing key: %+v", g)
+	}
+	m.mu.Lock()
+	gen, actionErr := m.providerStatusGen, m.actionErr
+	m.mu.Unlock()
+	if gen != 1 || actionErr == nil {
+		t.Fatalf("status refreshes=%d or lost action error: %v", gen, actionErr)
+	}
+	assertSetupReadOnly(t, m, f)
+}
+
+func TestGuideLegacyDiscovery(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Repos = []store.RepoConfig{{Name: "org/repo", WatchMode: store.RepoWatchInclude}}
+	cfg.Watch.AutoPost = true
+	m, f := phaseBFixture(t, cfg)
+	m.configSnap.ActiveGitHubUser = "octocat"
+	m.openSetupGuide()
+	if g := m.setupGuide(); g.scope.state != "setupStateDone" || g.scope.detail != m.Text("discoveryLegacy") || g.publish.state != "setupStateDone" {
+		t.Errorf("legacy explicit scope: %+v", g)
+	}
+	m.configSnap.Config.Repos = nil
+	m.configSnap.Config.Watch.Owners = []string{"org"}
+	if g := m.setupGuide(); g.scope.state == "setupStateDone" || g.scope.detail != m.Text("discoveryLegacy") {
+		t.Errorf("unverified legacy owner: %+v", g)
+	}
+	m.discovery.err = &api.Error{Status: 500}
+	if g := m.setupGuide(); g.scope.state != "setupStateNotDone" || g.scope.detail != m.Text("discoverySetupFailed") {
+		t.Errorf("real failure was masked: %+v", g)
+	}
+	assertSetupReadOnly(t, m, f)
+}
+
+func TestGuideFileRecoveryMergesOnlyExplicitChange(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "tray.json")
+	write := func(data string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	broken := `{"theme":"dark","setup":{"hidden":"yes"}}`
+	write(broken)
+	m, f := phaseBFixture(t, store.DefaultConfig())
+	m.BindPrefsFile(path)
+	m.SetActivePage(PageWorkbench)
+	v := ui.NewTester(m.View, 480, 750)
+	m.SetThemeMode(1)
+	clickSetup(t, m, v, "setupHide")
+	if data, err := os.ReadFile(path); err != nil || string(data) != broken || !v.HasText(m.Text("setupSaveFailed")) || m.setup.progress.Hidden {
+		t.Fatalf("unreadable file overwritten or hide reported success: %v", err)
+	}
+	write(`{"theme":"dark","setup":{"skip_model":true}}`)
+	clickSetup(t, m, v, "setupHide")
+	p, err := LoadPrefs(path)
+	if err != nil || p.Theme != "dark" || p.Setup != (SetupProgress{Hidden: true, SkipModel: true}) || v.HasText(m.Text("setupTitle")) {
+		t.Fatalf("repair lost restored choices: %+v %v", p, err)
+	}
+	write(`{"theme":"auto"}`)
+	m.SetThemeMode(2)
+	if data, err := os.ReadFile(path); err != nil || string(data) != `{"theme":"auto"}` {
+		t.Fatalf("unrecognized theme overwritten: %v", err)
+	}
+	write(`{"theme":"system","setup":{"hidden":true,"manual_only":true}}`)
+	m.SetThemeMode(1)
+	p, err = LoadPrefs(path)
+	if err != nil || p.Theme != "light" || p.Setup != (SetupProgress{Hidden: true, ManualOnly: true}) {
+		t.Fatalf("theme recovery lost restored choices: %+v %v", p, err)
+	}
+	assertSetupReadOnly(t, m, f)
+}
+
+func TestGuideOfflineSkipsProviderRead(t *testing.T) {
+	m, f := phaseBFixture(t, store.DefaultConfig())
+	m.setOffline(api.ErrNotRunning)
+	m.SetActivePage(PageWorkbench)
+	v := ui.NewTester(m.View, 1164, 751)
+	m.mu.Lock()
+	gen := m.providerStatusGen
+	m.mu.Unlock()
+	if !v.HasText(m.Text("serviceOffline")) || gen != 0 {
+		t.Fatalf("offline guide loaded providers: %d, %v", gen, v.Texts())
 	}
 	assertSetupReadOnly(t, m, f)
 }

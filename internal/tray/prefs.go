@@ -3,6 +3,7 @@ package tray
 import (
 	"encoding/json"
 	"errors"
+	"log"
 	"os"
 	"path/filepath"
 )
@@ -122,22 +123,51 @@ type SetupProgress struct {
 	Hidden      bool `json:"hidden,omitempty"`
 }
 
+// BindPrefsFile reloads before each explicit edit. Never replace unreadable
+// preferences; once repaired, apply only the user's change to the current file.
+func (m *Model) BindPrefsFile(path string) {
+	m.bindPrefs(func() (Prefs, error) {
+		prefs, err := LoadPrefs(path)
+		if err != nil {
+			log.Printf("read tray preferences %s: %v", path, err)
+		}
+		return prefs, err
+	}, func(p Prefs) error {
+		err := SavePrefs(path, p)
+		if err != nil {
+			log.Printf("save tray preferences %s: %v", path, err)
+		}
+		return err
+	})
+}
+
 // BindPrefs installs both UI callbacks over the same loaded preferences.
-// Loading, opening and escaping a guide must not create a preferences file.
 func (m *Model) BindPrefs(prefs Prefs, save func(Prefs) error) {
-	m.SetThemeMode(prefs.ThemeMode())
-	m.setup.progress = prefs.Setup
-	m.OnThemeChange = func(mode int) {
-		prefs.Theme = PrefsForThemeMode(mode).Theme
-		_ = save(prefs)
-	}
-	m.setup.persist = func(progress SetupProgress) error {
-		next := prefs
-		next.Setup = progress
+	m.bindPrefs(func() (Prefs, error) { return prefs, nil }, func(next Prefs) error {
 		if err := save(next); err != nil {
 			return err
 		}
 		prefs = next
 		return nil
+	})
+}
+
+func (m *Model) bindPrefs(load func() (Prefs, error), save func(Prefs) error) {
+	prefs, _ := load()
+	m.SetThemeMode(prefs.ThemeMode())
+	m.setup.progress = prefs.Setup
+	m.OnThemeChange = func(mode int) {
+		if next, err := load(); err == nil {
+			next.Theme = PrefsForThemeMode(mode).Theme
+			_ = save(next)
+		}
+	}
+	m.setup.persist = func(change func(*SetupProgress)) (SetupProgress, error) {
+		next, err := load()
+		if err != nil {
+			return SetupProgress{}, err
+		}
+		change(&next.Setup)
+		return next.Setup, save(next)
 	}
 }
