@@ -381,7 +381,7 @@ func TestCfgFieldRevertingToStartClearsDirtyOnBlur(t *testing.T) {
 func TestConfigApplyShowsFieldErrorThenAppliesCorrection(t *testing.T) {
 	m, f := settingsStep4Fixture(t, false)
 	m.SetActivePage(PageConfig)
-	m.SetConfigSubPage(ConfigSubReview)
+	m.SetConfigSubPage(ConfigSubPolling)
 	view := ui.NewTester(m.View, 1180, 900)
 
 	m.cfgForm.Concurrency = "-2"
@@ -470,7 +470,7 @@ func TestConfigApplyIdentifiesInvalidProviderFromOtherSettingsPage(t *testing.T)
 func TestRevertingASettingsChoiceClearsDirty(t *testing.T) {
 	m, f := settingsStep4Fixture(t, false)
 	m.SetActivePage(PageConfig)
-	m.SetConfigSubPage(ConfigSubReview)
+	m.SetConfigSubPage(ConfigSubPolling)
 	view := ui.NewTester(m.View, 1180, 900)
 	if err := view.Click(fmt.Sprintf(m.Text("cfgPRCount"), "3")); err != nil {
 		t.Fatal(err)
@@ -526,7 +526,7 @@ func TestDetachedRepoFormDoesNotHideConfigApplyFailure(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			m, f := settingsStep4Fixture(t, false)
 			m.SetActivePage(PageConfig)
-			m.SetConfigSubPage(ConfigSubReview)
+			m.SetConfigSubPage(ConfigSubPolling)
 			redraw := make(chan struct{}, 1)
 			if tc.serverError {
 				f.saveErr = errors.New(tc.message)

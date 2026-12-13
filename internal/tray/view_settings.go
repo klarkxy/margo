@@ -26,16 +26,9 @@ func (m *Model) settingsPage(c *ui.Context) {
 	if savedKey != "" {
 		savedMsg = m.Text("cfgApplied")
 	}
-	dirty := m.cfgDirty
 
-	showActionBar := ready && m.hasConfigSaveActions(dirty, savedMsg)
-	pageTopPad := float32(16)
-	if !showActionBar {
-		pageTopPad = 4
-	}
 	ui.Scroll(c).Key(fmt.Sprintf("settings:%d:%d", m.ConfigSubPage(), m.modelTab)).Fill().Grow(1).Background(pal.Canvas).Children(func() {
-		ui.Column(c).Key("page:settings").FillWidth().MaxWidth(960).Padding(pageTopPad, 24, 24, 24).Gap(16).Transition(uiPanelTransition).Children(func() {
-			m.configActionBarSlot(c, ready, dirty, canSave, savedMsg)
+		ui.Column(c).Key("page:settings").FillWidth().MaxWidth(960).Padding(16, 24, 24, 24).Gap(16).Transition(uiPanelTransition).Children(func() {
 
 			if !ready || freshness.err != nil {
 				m.renderConfigLoadState(c, freshness, path, ready)
@@ -67,6 +60,7 @@ func (m *Model) settingsPage(c *ui.Context) {
 			})
 		})
 	})
+	m.configActionBarSlot(c, ready, m.cfgDirty, canSave, savedMsg)
 }
 
 func watchAuthorsCustomized(authors string) bool {
@@ -814,6 +808,7 @@ func (m *Model) configSubReview(c *ui.Context) {
 			body()
 		})
 	}
+
 	ui.Row(c).FillWidth().Gap(14).Wrap().AlignItems(ui.Start).Children(func() {
 		card(m.Text("cfgEffort"), m.Text("cfgEffortDesc"), func() {
 			prev := m.cfgForm.EffortIdx
@@ -822,32 +817,50 @@ func (m *Model) configSubReview(c *ui.Context) {
 				m.stageConfigEdit()
 			}
 		})
-		card(m.Text("cfgIntensity"), m.Text("cfgIntensityDesc"), func() {
-			prev := m.cfgForm.IntensityIdx
-			uiSegmented(c, &m.cfgForm.IntensityIdx, []string{m.Text("intensityLight"), m.Text("intensityMedium"), m.Text("intensityHeavy")}, "cfg-intensity")
-			if m.cfgForm.IntensityIdx != prev {
-				m.stageConfigEdit()
-			}
-		})
-		card(m.Text("cfgPlan"), m.Text("cfgPlanDesc"), func() {
-			prev := m.cfgForm.PlanIdx
-			uiSegmented(c, &m.cfgForm.PlanIdx, []string{m.Text("planSurvey"), m.Text("planGroups")}, "cfg-plan")
-			if m.cfgForm.PlanIdx != prev {
-				m.stageConfigEdit()
-			}
+
+		ui.Column(c).Grow(1).MinWidth(300).Gap(6).Children(func() {
+			m.limitTile(c, "timeout", "cfgTimeout", &m.cfgForm.Timeout, m.cfgBase.Timeout, m.Text("cfgTimeoutNone"), durationUnits, m.Text("cfgTimeoutDesc"),
+				[][2]string{{"0s", m.Text("cfgTimeoutNone")}, {"10m", "10m"}, {"20m", "20m"}, {"45m", "45m"}}, nil)
+			m.reviewJobLimit(c)
 		})
 	})
-	ui.Row(c).FillWidth().Gap(14).Wrap().Children(func() {
-		m.limitTile(c, "concurrency", "cfgConcurrency", &m.cfgForm.Concurrency, intToStr(m.cfgBase.Concurrency), "2", "PR", m.Text("cfgConcurrencyDesc"),
-			m.concurrencyOptions(), nil)
-		m.limitTile(c, "timeout", "cfgTimeout", &m.cfgForm.Timeout, m.cfgBase.Timeout, m.Text("cfgTimeoutNone"), durationUnits, m.Text("cfgTimeoutDesc"),
-			[][2]string{{"0s", m.Text("cfgTimeoutNone")}, {"10m", "10m"}, {"20m", "20m"}, {"45m", "45m"}}, nil)
+	ui.Column(c).FillWidth().Padding(12, 16, 12, 16).Gap(10).Draw(func(p *ui.Painter, r ui.Rect) {
+		drawPanel(p, r, pal.Surface, pal.Border)
+	}).Children(func() {
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Wrap().Children(func() {
+			if uiDisclosure(c, m.Text("cfgExecution"), m.executionOpen).Clicked() {
+				m.executionOpen = !m.executionOpen
+			}
+			if !m.executionOpen {
+				plan := m.planValueLabel(planValues[m.cfgForm.PlanIdx])
+				limit := m.intensityValueLabel(intensityValues[m.cfgForm.IntensityIdx])
+				ui.Text(c, plan+" · "+m.Text("cfgIntensity")+" "+limit).FontSize(12).TextColor(pal.TextMuted)
+			}
+		})
+		if m.executionOpen {
+			ui.Row(c).FillWidth().Gap(14).Wrap().AlignItems(ui.Start).Children(func() {
+				card(m.Text("cfgIntensity"), m.Text("cfgIntensityDesc"), func() {
+					prev := m.cfgForm.IntensityIdx
+					uiSegmented(c, &m.cfgForm.IntensityIdx, []string{m.Text("intensityLight"), m.Text("intensityMedium"), m.Text("intensityHeavy")}, "cfg-intensity")
+					if m.cfgForm.IntensityIdx != prev {
+						m.stageConfigEdit()
+					}
+				})
+				card(m.Text("cfgPlan"), m.Text("cfgPlanDesc"), func() {
+					prev := m.cfgForm.PlanIdx
+					uiSegmented(c, &m.cfgForm.PlanIdx, []string{m.Text("planSurvey"), m.Text("planGroups")}, "cfg-plan")
+					if m.cfgForm.PlanIdx != prev {
+						m.stageConfigEdit()
+					}
+				})
+			})
+		}
 	})
 	ui.Column(c).FillWidth().Padding(12, 16, 12, 16).Gap(10).Draw(func(p *ui.Painter, r ui.Rect) {
 		drawPanel(p, r, pal.Surface, pal.Border)
 	}).Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-			if uiDisclosure(c, m.Text("advancedToggle"), m.advReviewOpen).Clicked() {
+			if uiDisclosure(c, m.Text("cfgAdvancedLimits"), m.advReviewOpen).Clicked() {
 				m.advReviewOpen = !m.advReviewOpen
 			}
 			ui.Spacer(c)
@@ -863,6 +876,10 @@ func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay,
 	pal := pal(c)
 	defaults, _ := store.ResolveWatch(store.Config{})
 
+	ui.Row(c).FillWidth().Gap(14).Wrap().Children(func() {
+		m.limitTile(c, "concurrency", "cfgConcurrency", &m.cfgForm.Concurrency, intToStr(m.cfgBase.Concurrency), "2", "PR", m.Text("cfgConcurrencyDesc"),
+			m.concurrencyOptions(), nil)
+	})
 	ui.Column(c).
 		FillWidth().
 		Padding(15, 18, 15, 18).

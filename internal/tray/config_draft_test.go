@@ -254,7 +254,7 @@ func TestPresetUndoRestoresInitialValue(t *testing.T) {
 		page                int
 		field, other, start string
 	}{
-		{ConfigSubReview, "concurrency", "3", "2"},
+		{ConfigSubPolling, "concurrency", "3", "2"},
 		{ConfigSubPolling, "watch.interval", "15m", "2m"},
 		{ConfigSubPolling, "watch.job_timeout", "30m", "45m"},
 		{ConfigSubPolling, "watch.limits.per_hour", "10", "3"},

@@ -111,8 +111,8 @@ func TestEditableLimitErrorsBlockApply(t *testing.T) {
 		page              int
 		key, label, value string
 	}{
-		{ConfigSubReview, "concurrency", "cfgConcurrency", ""},
-		{ConfigSubReview, "concurrency", "cfgConcurrency", "4.5"},
+		{ConfigSubPolling, "concurrency", "cfgConcurrency", ""},
+		{ConfigSubPolling, "concurrency", "cfgConcurrency", "4.5"},
 		{ConfigSubReview, "timeout", "cfgTimeout", "90days"},
 		{ConfigSubReview, "idle_timeout", "qIdleTimeout", "-1s"},
 		{ConfigSubPolling, "watch.interval", "qInterval", "0s"},
@@ -144,7 +144,7 @@ func TestLimitResetAndExplicitDefault(t *testing.T) {
 	cfg := store.DefaultConfig()
 	cfg.Concurrency = 0
 	m, f := phaseBFixture(t, cfg)
-	m.SetConfigSubPage(ConfigSubReview)
+	m.SetConfigSubPage(ConfigSubPolling)
 	v := ui.NewTester(m.View, 1164, 900)
 	editLimit(t, v, m.Text("cfgConcurrency"), "4")
 	checkDraftFields(t, m, "concurrency")
@@ -158,6 +158,7 @@ func TestLimitResetAndExplicitDefault(t *testing.T) {
 	if f.saveCalls != 0 || m.cfgForm.Concurrency != "" {
 		t.Fatal("reset should restore inheritance without saving")
 	}
+	m.SetConfigSubPage(ConfigSubReview)
 	editLimit(t, v, m.Text("cfgTimeout"), "90s")
 	editLimit(t, v, m.Text("cfgTimeout"), "0")
 	checkDraftFields(t, m, "timeout")
@@ -175,7 +176,7 @@ func TestLimitKeyboardRestoreOriginal(t *testing.T) {
 	cfg := store.DefaultConfig()
 	cfg.Concurrency = 4
 	m, f := phaseBFixture(t, cfg)
-	m.SetConfigSubPage(ConfigSubReview)
+	m.SetConfigSubPage(ConfigSubPolling)
 	v := ui.NewTester(m.View, 480, 750)
 	for range 60 {
 		v.Key(0, ui.KeyTab)
@@ -231,7 +232,7 @@ func TestLimitUndoKeepsLegacyRoleGate(t *testing.T) {
 	cfg := store.DefaultConfig()
 	cfg.Watch.Authors = []string{" owner "}
 	m, f := phaseBFixture(t, cfg)
-	m.SetConfigSubPage(ConfigSubReview)
+	m.SetConfigSubPage(ConfigSubPolling)
 	v := ui.NewTester(m.View, 1164, 900)
 	editLimit(t, v, m.Text("cfgConcurrency"), "")
 	if !m.cfgDirty || !m.cfgForm.emptyLimits["concurrency"] {

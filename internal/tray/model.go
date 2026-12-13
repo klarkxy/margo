@@ -557,6 +557,9 @@ type Model struct {
 	cfgActiveFields   map[string]*cfgFieldEdit
 	cfgDiscardPressed bool
 	confirmReload     bool
+	executionOpen     bool
+	changesOpen       bool
+	focusConfigKey    string
 	advReviewOpen     bool
 	advPollingOpen    bool
 	confirmAutoPost   *autoPostConfirmation
