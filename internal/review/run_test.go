@@ -529,8 +529,8 @@ func TestSurveyPlannerInvalidFallsBackToGroups(t *testing.T) {
 	if len(streamer.requests) < 5 {
 		t.Fatalf("expected 5 requests, got %d", len(streamer.requests))
 	}
-	if streamer.requests[1].ToolChoice != "none" {
-		t.Fatalf("planner ToolChoice = %q, want none", streamer.requests[1].ToolChoice)
+	if streamer.requests[1].ToolChoice != streamer.requests[0].ToolChoice {
+		t.Fatalf("planner ToolChoice = %q, want survey's %q so the cached prefix is reused", streamer.requests[1].ToolChoice, streamer.requests[0].ToolChoice)
 	}
 	fallbackMsgs := streamer.requests[len(streamer.requests)-1].Messages
 	if len(fallbackMsgs) < 3 {
@@ -1465,8 +1465,8 @@ func TestPlannerRetriesFormatBeforeFallback(t *testing.T) {
 	if len(streamer.requests) != 4 {
 		t.Fatalf("expected 4 requests (survey + 2 planner turns + 1 reviewer), got %d", len(streamer.requests))
 	}
-	if streamer.requests[1].ToolChoice != "none" || streamer.requests[2].ToolChoice != "none" {
-		t.Fatalf("planner ToolChoice not preserved on retry: %q / %q", streamer.requests[1].ToolChoice, streamer.requests[2].ToolChoice)
+	if streamer.requests[1].ToolChoice != llm.ToolChoiceAuto || streamer.requests[2].ToolChoice != llm.ToolChoiceNone {
+		t.Fatalf("planner ToolChoice = %q, retry = %q; want auto then none", streamer.requests[1].ToolChoice, streamer.requests[2].ToolChoice)
 	}
 }
 
