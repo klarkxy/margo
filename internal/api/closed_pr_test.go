@@ -21,9 +21,13 @@ import (
 
 func TestPullsExcludesClosedAndSupersededFailedPRsAndReviewsChecksReopen(t *testing.T) {
 	f := newAPIFixtureOpts(t, enginetest.Options{NoAutoStart: true}, stubRepoInfo{})
-	var reopen atomic.Bool
+	var reopen, missing atomic.Bool
 	prServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/repos/o/r/pulls/221" {
+			if missing.Load() {
+				http.NotFound(w, r)
+				return
+			}
 			prState := "closed"
 			if reopen.Load() {
 				prState = "open"
@@ -82,6 +86,11 @@ func TestPullsExcludesClosedAndSupersededFailedPRsAndReviewsChecksReopen(t *test
 			},
 		}},
 	})
+	f.harness.Watcher.Probes = map[state.PRKey]watch.ProbedPR{}
+	for _, n := range []int{101, 221} {
+		k := state.NewPRKey("o", "r", n)
+		f.harness.Watcher.Probes[k] = watch.ClassifyPR(k, gh.PR{Number: n, State: "closed", BaseRepo: "o/r"}, nil)
+	}
 	f.harness.Start()
 	f.harness.ReleasePoll()
 	f.harness.Barrier()
@@ -172,6 +181,11 @@ func TestPullsExcludesClosedAndSupersededFailedPRsAndReviewsChecksReopen(t *test
 		t.Fatalf("RequestReview on still-closed PR #221 = %v, want HTTP 409 Conflict", err)
 	}
 
+	missing.Store(true)
+	if _, _, err = client.RequestReview(ctx, "o/r#221", state.ReviewParams{}, "tray"); !errors.As(err, &apiErr) || apiErr.Status != http.StatusConflict {
+		t.Fatalf("retry after 404 should preserve verified closed state; got %v", err)
+	}
+	missing.Store(false)
 	reopen.Store(true)
 	_, id, err := client.RequestReview(ctx, "o/r#221", state.ReviewParams{}, "tray")
 	if err != nil || id == "" {

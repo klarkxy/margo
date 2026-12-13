@@ -132,10 +132,14 @@ func resolveModelTarget(ctx context.Context, cfg *store.Config, repoValue, autho
 		if _, _, ok := runner.SplitRepoName(repoValue); !ok {
 			return modelTarget{}, fmt.Errorf("--repo value %q is not owner/repo", repoValue)
 		}
-		for i := range cfg.Repos {
-			if strings.EqualFold(cfg.Repos[i].Name, repoValue) {
-				return modelTarget{kind: targetRepo, index: i, label: "repo " + cfg.Repos[i].Name}, nil
-			}
+		if !store.ValidRepoName(repoValue) {
+			return modelTarget{}, fmt.Errorf("invalid repository %q", repoValue)
+		}
+		if matches := store.RepoIndices(*cfg, repoValue); len(matches) > 1 {
+			return modelTarget{}, fmt.Errorf("conflicting repository indices %v", matches)
+		} else if len(matches) == 1 {
+			i := matches[0]
+			return modelTarget{kind: targetRepo, index: i, label: "repo " + cfg.Repos[i].Name}, nil
 		}
 		cfg.Repos = append(cfg.Repos, store.RepoConfig{Name: repoValue})
 		return modelTarget{kind: targetRepo, index: len(cfg.Repos) - 1, label: "repo " + repoValue}, nil

@@ -71,14 +71,18 @@ func TestZZShots(t *testing.T) {
 		m.SetConfigSubPage(ConfigSubModel)
 	})
 	shot("11-cfg-provider-add-openai", func() {
-		m.customProvOpen = true
-		m.cfgForm.NewProvName = "openai"
-		m.cfgForm.NewProvProto = llm.ProtocolOpenAIResponses
-		m.cfgForm.NewProvURL = "https://api.openai.com/v1"
-		m.cfgForm.NewProvKeyEnv = ""
+		m.toggleProviderTemplate(providerTemplates[1])
 	})
 	shot("12-repos-picker-open", func() {
 		m.SetActivePage(PageRepos)
 		m.modelPickerOpen["repo:klarkxy/margo"] = true
+	})
+	shot("discovery-empty-roles", func() {
+		client.cfg.Watch.Authors = []string{}
+		client.cfg.Watch.Owners = []string{"klarkxy", "acme"}
+		m = NewModel(client)
+		m.SetWindowVisible(true)
+		m.SetActivePage(PageRepos)
+		m.repoTab = reposScope
 	})
 }

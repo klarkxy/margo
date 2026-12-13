@@ -62,16 +62,24 @@ func (e *Engine) call(ctx context.Context, fn func() error) error {
 	return err
 }
 
-func (e *Engine) ObservePull(ctx context.Context, k state.PRKey, pull gh.Pull) error {
+// RecheckClosed issues a live read outside the actor; an old open response
+// must not reopen a subsequently closed PR or supersede a new request.
+func (e *Engine) RecheckClosed(ctx context.Context, k state.PRKey, client *gh.Client) error {
+	version, err := callActor(e, ctx, func() (pullVersion, error) { return e.pullVersion(k), nil })
+	if err != nil {
+		return err
+	}
+	live, err := client.GetPR(ctx, k.Owner, k.Repo, k.Number)
+	if err != nil || !live.Matches(k.Owner, k.Repo, k.Number) || live.State != "open" || live.HeadSHA == "" {
+		return fmt.Errorf("%w: cannot verify that PR %s is open", runner.ErrRefused, k)
+	}
 	return e.call(ctx, func() error {
-		if pull.State == "open" {
-			e.observeOpenPull(k, pull, e.clock.Now())
-		} else {
-			if err := e.closePull(k); err != nil {
-				return err
-			}
+		pr := e.prs[k]
+		if pr == nil || pr.obs == nil || pr.obs.State != "closed" || e.pullVersion(k) != version {
+			return fmt.Errorf("%w: PR %s changed while checking it; retry", runner.ErrRefused, k)
 		}
-		e.decideAndDispatch([]state.PRKey{k})
+		e.observeOpenPull(k, live.Pull(), e.clock.Now())
+		e.publishSnapshot("")
 		return nil
 	})
 }

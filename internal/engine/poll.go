@@ -15,6 +15,7 @@ import (
 	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/state"
+	"github.com/klarkxy/margo/internal/store"
 	"github.com/klarkxy/margo/internal/watch"
 )
 
@@ -66,7 +67,8 @@ func (e *Engine) startPoll(ctx context.Context) {
 	}
 	now := e.clock.Now()
 	openRepos := e.openRepos(now)
-	probeCandidates := e.unwatchedProbeCandidates(now)
+	revision := e.scopeRevision
+	candidates, versions := e.probeSnapshot(now)
 	cfg := e.cfg
 	e.polling = true
 	e.bgWG.Add(1)
@@ -74,40 +76,61 @@ func (e *Engine) startPoll(ctx context.Context) {
 		defer e.bgWG.Done()
 		result, err := e.watcher.Poll(pollCtx, cfg, openRepos)
 		var probed map[state.PRKey]watch.ProbedPR
-		if err == nil && len(probeCandidates) > 0 {
-			if prober, ok := e.watcher.(PRProber); ok {
-				covered := make(map[string]bool, len(result.Watched)+len(result.Repos)+len(result.Vanished))
-				for repo, ok := range result.Watched {
-					if ok {
-						covered[repo] = true
+		if err == nil {
+			missing := missingPulls(result, candidates)
+			if len(missing) > 0 {
+				// Freeze automatic work for these keys while the direct reads are in flight.
+				e.send(func() {
+					if e.shutdown || e.scopeRevision != revision {
+						return
 					}
-				}
-				for _, res := range result.Repos {
-					if res.Repo != "" {
-						covered[res.Repo] = true
+					for _, key := range missing {
+						if e.pullVersion(key) == versions[key] {
+							e.pr(key).awaitVerification("awaiting_probe")
+						}
 					}
-				}
-				for _, repo := range result.Vanished {
-					covered[repo] = true
-				}
-				unwatched := make([]state.PRKey, 0, len(probeCandidates))
-				for _, key := range probeCandidates {
-					if !covered[key.FullName()] {
-						unwatched = append(unwatched, key)
-					}
-				}
-				if len(unwatched) > 0 {
-					probed = prober.ProbePRs(pollCtx, unwatched)
+					e.publishSnapshot("")
+				})
+				if prober, ok := e.watcher.(PRProber); ok {
+					probed = prober.ProbePRs(pollCtx, missing)
 				}
 			}
 		}
-		e.send(func() { e.handlePollResult(ctx, result, probed, err) })
+		e.send(func() { e.handlePollResult(ctx, result, probed, err, revision, versions) })
 	}()
 }
 
-func isClosedPRRefusalText(errText string) bool {
-	return strings.Contains(errText, " is closed; only open PRs can be reviewed") ||
-		strings.Contains(errText, " not found on GitHub (HTTP ")
+// A refusal is only a hint to verify, never closure evidence.
+func needsVerification(text string) bool {
+	return strings.Contains(text, " is closed; only open PRs can be reviewed") ||
+		strings.Contains(strings.ToLower(text), "not found") || strings.Contains(text, "cannot verify PR")
+}
+
+type pullVersion struct {
+	scope, seq uint64
+	requestID  string
+	requested  bool
+}
+
+func (e *Engine) pullVersion(key state.PRKey) pullVersion {
+	v := pullVersion{scope: e.scopeRevision}
+	if pr := e.prs[key]; pr != nil {
+		v.seq = pr.observationSeq
+	}
+	if req := e.book.Request(key); req != nil {
+		v.requestID = req.ID
+		v.requested = true
+	}
+	return v
+}
+
+func (pr *prState) awaitVerification(reason string) {
+	if pr.obs != nil && pr.obs.State == "closed" {
+		return
+	}
+	pr.verificationPending = true
+	pr.verificationReason = reason
+	pr.dirty = true
 }
 
 func (e *Engine) hasRecentFailure(pr *prState, now time.Time) bool {
@@ -125,23 +148,87 @@ func (e *Engine) hasRecentFailure(pr *prState, now time.Time) bool {
 	return view != nil && view.Publish != nil && view.Publish.Status == "failed"
 }
 
-func (e *Engine) unwatchedProbeCandidates(now time.Time) []state.PRKey {
-	var keys []state.PRKey
+type probeCandidate struct {
+	key       state.PRKey
+	localWork bool
+}
+
+// Freeze work and versions on the actor. The background poll never reads e.prs.
+func (e *Engine) probeSnapshot(now time.Time) ([]probeCandidate, map[state.PRKey]pullVersion) {
+	for _, key := range e.book.Keys() {
+		if e.hasOpenWork(key) {
+			e.pr(key)
+		}
+	}
+	versions := make(map[state.PRKey]pullVersion, len(e.prs))
+	var keys []probeCandidate
+	scopes := make(map[string]policy.RepoScope)
 	for key, pr := range e.prs {
+		versions[key] = e.pullVersion(key)
 		if pr.obs != nil && pr.obs.State == "closed" {
+			if pr.cleanup != nil {
+				_ = e.retryCloseCleanup(pr)
+			}
 			continue
 		}
-		if pr.running != nil || e.hasOpenWork(key) || e.hasRecentFailure(pr, now) {
-			keys = append(keys, key)
+		repo := key.FullName()
+		scope, ok := scopes[repo]
+		if !ok {
+			scope = e.watcher.Scope(e.cfg, repo)
+			scopes[repo] = scope
+		}
+		if scope.Blocked {
+			continue
+		}
+		local := pr.running != nil || pr.verificationPending || e.hasOpenWork(key) || e.hasRecentFailure(pr, now)
+		if local || (pr.obs != nil && scope.Watched) {
+			keys = append(keys, probeCandidate{key: key, localWork: local})
 		}
 	}
 	sort.Slice(keys, func(i, j int) bool {
-		if keys[i].FullName() != keys[j].FullName() {
-			return keys[i].FullName() < keys[j].FullName()
+		a, b := keys[i].key, keys[j].key
+		if x, y := e.prs[a].lastProbe, e.prs[b].lastProbe; !x.Equal(y) {
+			return x.Before(y)
 		}
-		return keys[i].Number > keys[j].Number
+		if a.FullName() != b.FullName() {
+			return a.FullName() < b.FullName()
+		}
+		return a.Number < b.Number
 	})
-	return keys
+	return keys, versions
+}
+
+func missingPulls(result watch.Result, candidates []probeCandidate) []state.PRKey {
+	listed := make(map[string]bool, len(result.Repos))
+	seen := make(map[state.PRKey]bool)
+	for _, res := range result.Repos {
+		repo := store.RepoKey(res.Repo)
+		listed[repo] = !res.Skipped && res.Err == nil
+		if !listed[repo] {
+			continue
+		}
+		for _, p := range res.Pulls {
+			if p.State == "open" && p.HeadSHA != "" {
+				seen[state.NewPRKey(res.Owner, res.RepoName, p.Number)] = true
+			}
+		}
+	}
+	var missing []state.PRKey
+	for _, candidate := range candidates {
+		key := candidate.key
+		if seen[key] {
+			continue
+		}
+		// The inventory can change during Poll. Only real local work warrants
+		// a probe outside it. A failed, skipped or access-blocked watched list
+		// is not evidence that any individual PR went missing.
+		repo := key.FullName()
+		complete, attempted := listed[repo]
+		if complete || (!attempted && !result.Watched[repo] && candidate.localWork) {
+			missing = append(missing, key)
+		}
+	}
+	return missing
 }
 
 func (e *Engine) openRepos(now time.Time) map[string]bool {
@@ -166,12 +253,23 @@ func (e *Engine) openRepos(now time.Time) map[string]bool {
 	return open
 }
 
-func (e *Engine) handlePollResult(ctx context.Context, result watch.Result, probed map[state.PRKey]watch.ProbedPR, err error) {
+func (e *Engine) handlePollResult(ctx context.Context, result watch.Result, probed map[state.PRKey]watch.ProbedPR, err error, revision uint64, versions map[state.PRKey]pullVersion) {
 	e.polling = false
 	if e.shutdown {
 		return
 	}
 	now := e.clock.Now()
+	// Advance fairness for actual attempts even if their observations are
+	// discarded. A configuration edit must not starve the tail of the queue.
+	for key := range probed {
+		if pr := e.prs[key]; pr != nil {
+			pr.lastProbe = now
+		}
+	}
+	if revision != e.scopeRevision {
+		e.kickPoll(ctx)
+		return
+	}
 	if err != nil {
 		e.logOnce("poll", "poll: %v", err)
 		if result.Outcome != nil {
@@ -182,6 +280,12 @@ func (e *Engine) handlePollResult(ctx context.Context, result watch.Result, prob
 	}
 	delete(e.loggedOnce, "poll")
 	if result.Me != "" {
+		if e.me != "" && !strings.EqualFold(e.me, result.Me) {
+			e.scopeRevision++
+			e.me = result.Me
+			e.kickPoll(ctx)
+			return
+		}
 		e.me = result.Me
 	}
 	if result.Outcome == nil {
@@ -207,10 +311,7 @@ func (e *Engine) handlePollResult(ctx context.Context, result watch.Result, prob
 			continue
 		}
 		delete(e.loggedOnce, "pulls:"+res.Repo)
-		if err := e.applyRepoPulls(res, now); err != nil {
-			outcome.RepoFailure(res.Repo, err, now)
-			continue
-		}
+		e.applyRepoPulls(res, now, versions)
 		if err := e.watcher.SavePullsCache(res); err != nil {
 			e.logf("save pulls cache %s: %v", res.Repo, err)
 		}
@@ -219,37 +320,37 @@ func (e *Engine) handlePollResult(ctx context.Context, result watch.Result, prob
 	failed := map[string]error{}
 	for _, repo := range result.Vanished {
 		vanishedSet[repo] = true
-		for key, pr := range e.prs {
-			if key.FullName() != repo {
-				continue
-			}
-			if pr.obs != nil && pr.obs.State == "closed" {
-				continue
-			}
-			observedOpen := pr.obs != nil && pr.obs.State == "open"
-			if observedOpen || pr.running != nil || e.hasOpenWork(key) || e.hasRecentFailure(pr, now) {
-				if err := e.closePull(key); err != nil {
-					failed[repo] = err
-				}
-			} else {
-				markPullClosedState(pr)
-			}
-		}
 	}
 	for key, p := range probed {
-		if p.Closed {
-			if err := e.closePull(key); err != nil {
-				e.logf("close probed %s: %v", key, err)
-			}
+		version, ok := versions[key]
+		if !ok || version != e.pullVersion(key) {
 			continue
 		}
-		if p.Pull.State == "open" {
+		pr := e.pr(key)
+		if !pr.verificationPending {
+			continue
+		}
+		switch {
+		case p.State == watch.ProbeClosed && p.Pull.State == "closed" && p.Pull.Number == key.Number:
+			if err := e.closePull(key); err != nil {
+				failed[key.FullName()] = err
+			}
+		case p.State == watch.ProbeOpen && p.Pull.State == "open" && p.Pull.Number == key.Number && p.Pull.HeadSHA != "":
 			e.observeOpenPull(key, p.Pull, now)
+		default:
+			pr.awaitVerification(p.Reason)
 		}
 	}
 	unwatchedSet := map[string]bool{}
 	for _, repo := range result.Unwatched {
 		unwatchedSet[repo] = true
+	}
+	// The snapshot retries closed PRs without probing them again. Keep the
+	// reconciliation hold through repeated I/O failures and asynchronous ref cleanup.
+	for key, pr := range e.prs {
+		if pr.cleanup != nil && failed[key.FullName()] == nil {
+			failed[key.FullName()] = fmt.Errorf("close cleanup pending for %s", key)
+		}
 	}
 	openNow := e.openRepos(now)
 	e.watcher.ReconcileDone(watched, openNow, vanishedSet, unwatchedSet, failed)
@@ -264,6 +365,13 @@ func (e *Engine) hasOpenWork(key state.PRKey) bool {
 
 func (e *Engine) observeOpenPull(key state.PRKey, pull gh.Pull, now time.Time) {
 	pr := e.pr(key)
+	pr.observationSeq++
+	pr.verificationPending = false
+	pr.verificationReason = ""
+	if pr.cleanup != nil && pr.cleanup.cancelRef != nil {
+		pr.cleanup.cancelRef()
+	}
+	pr.cleanup = nil
 	headSeen := now
 	reviewers := pull.RequestedReviewers
 	if pr.obs != nil {
@@ -296,97 +404,120 @@ func (e *Engine) observeOpenPull(key state.PRKey, pull gh.Pull, now time.Time) {
 	pr.dirty = true
 }
 
-func (e *Engine) applyRepoPulls(res watch.RepoPulls, now time.Time) error {
-	seen := map[int]bool{}
+func (e *Engine) applyRepoPulls(res watch.RepoPulls, now time.Time, versions map[state.PRKey]pullVersion) {
 	for _, pull := range res.Pulls {
-		seen[pull.Number] = true
+		if pull.State != "open" || pull.HeadSHA == "" || pull.Number <= 0 {
+			continue
+		}
 		key := state.NewPRKey(res.Owner, res.RepoName, pull.Number)
+		if e.prs[key] != nil && versions[key] != e.pullVersion(key) {
+			continue
+		}
 		e.observeOpenPull(key, pull, now)
 	}
-	var firstErr error
-	for key, pr := range e.prs {
-		if key.FullName() != res.Repo || seen[key.Number] {
-			continue
-		}
-		if pr.obs != nil && pr.obs.State == "closed" {
-			continue
-		}
-		observedOpen := pr.obs != nil && pr.obs.State == "open"
-		if observedOpen || pr.running != nil || e.hasOpenWork(key) || e.hasRecentFailure(pr, now) {
-			if err := e.closePull(key); err != nil {
-				e.logf("close %s: %v", key, err)
-				if firstErr == nil {
-					firstErr = err
-				}
-			}
-		} else {
-			markPullClosedState(pr)
-		}
-	}
-	return firstErr
 }
 
-func markPullClosedState(pr *prState) {
-	if pr == nil {
-		return
+type closeCleanup struct {
+	drafts, request, ref bool
+	cancelRef            context.CancelFunc
+}
+
+// Called only with confirmed, version-matched closure. Retry failed operations
+// individually; drafts carrying a publication intent belong to reconciliation.
+func (e *Engine) closePull(key state.PRKey) error {
+	pr := e.pr(key)
+	if pr.obs != nil && pr.obs.State == "closed" {
+		return nil
 	}
+	pr.observationSeq++
+	pr.verificationPending = false
+	pr.verificationReason = ""
 	pr.obs = &policy.Observation{State: "closed"}
 	pr.decision = policy.Decision{Action: policy.ActionIdle, Reason: policy.ReasonClosed}
 	pr.checks = nil
 	pr.dirty = true
-}
-
-func (e *Engine) closePull(key state.PRKey) error {
-	pr := e.prs[key]
-	if pr == nil {
-		return nil
-	}
-	markPullClosedState(pr)
 	if pr.running != nil && (pr.running.cause == "" || pr.running.cause == causeSuperseded) {
 		pr.running.cause = causeStopped
 		pr.running.cancel()
 	}
+	pr.cleanup = &closeCleanup{drafts: true, request: e.book.Request(key) != nil, ref: true}
+	return e.retryCloseCleanup(pr)
+}
+
+func (e *Engine) retryCloseCleanup(pr *prState) error {
+	key, c := pr.key, pr.cleanup
 	var firstErr error
-	if err := e.book.MarkPRDraftsStale(key.Owner, key.Repo, key.Number); err != nil {
-		e.logf("stale drafts %s: %v", key, err)
-		firstErr = err
-	}
-	if err := e.book.ClearRequest(key); err != nil {
-		e.logf("clear request %s: %v", key, err)
-		if firstErr == nil {
+	if c.drafts {
+		if err := e.book.MarkPRDraftsStale(key.Owner, key.Repo, key.Number); err != nil {
+			e.logf("stale drafts %s: %v", key, err)
 			firstErr = err
+		} else {
+			c.drafts = false
 		}
 	}
-	configuredPath := e.configuredRepoPath(key)
-	baseCtx := e.bgCtx
-	e.bgWG.Add(1)
-	go func(key state.PRKey, path string) {
-		defer e.bgWG.Done()
-		gitDir := path
-		if gitDir == "" {
-			cached, err := runner.CachedRepoDir(key.Owner, key.Repo)
-			if err != nil {
-				return
+	if c.request {
+		if err := e.book.ClearRequest(key); err != nil {
+			e.logf("clear request %s: %v", key, err)
+			if firstErr == nil {
+				firstErr = err
 			}
-			if _, err := os.Stat(filepath.Join(cached, ".git")); err != nil {
-				return
-			}
-			gitDir = cached
+		} else {
+			c.request = false
+			pr.dirty = true
 		}
-		refCtx, cancel := context.WithTimeout(baseCtx, 5*time.Second)
-		defer cancel()
-		if cmd, err := gitx.Command(refCtx, gitDir, "update-ref", "-d", fmt.Sprintf("refs/margo/pull/%d/head", key.Number)); err == nil {
-			_ = perf.Run(refCtx, cmd)
-		}
-	}(key, configuredPath)
+	}
+	if c.ref && c.cancelRef == nil {
+		path := e.configuredRepoPath(key)
+		ctx, cancel := context.WithTimeout(e.bgCtx, 5*time.Second)
+		c.cancelRef = cancel
+		e.bgWG.Add(1)
+		go func() {
+			defer e.bgWG.Done()
+			defer cancel()
+			err := removePullRef(ctx, key, path)
+			e.send(func() {
+				if pr.cleanup != c {
+					return
+				}
+				c.cancelRef = nil
+				c.ref = err != nil
+				if err != nil {
+					e.logf("remove pull ref %s: %v", key, err)
+				}
+				if !c.drafts && !c.request && !c.ref {
+					pr.cleanup = nil
+				}
+			})
+		}()
+	} else if !c.drafts && !c.request && !c.ref {
+		pr.cleanup = nil
+	}
 	return firstErr
 }
 
-func (e *Engine) configuredRepoPath(key state.PRKey) string {
-	for _, repoCfg := range e.cfg.Repos {
-		if strings.EqualFold(strings.TrimSpace(repoCfg.Name), key.FullName()) && strings.TrimSpace(repoCfg.Path) != "" {
-			return repoCfg.Path
+func removePullRef(ctx context.Context, key state.PRKey, path string) error {
+	if path == "" {
+		cached, err := runner.CachedRepoDir(key.Owner, key.Repo)
+		if err != nil {
+			return err
 		}
+		if _, err := os.Stat(filepath.Join(cached, ".git")); os.IsNotExist(err) {
+			return nil
+		} else if err != nil {
+			return err
+		}
+		path = cached
+	}
+	cmd, err := gitx.Command(ctx, path, "update-ref", "-d", fmt.Sprintf("refs/margo/pull/%d/head", key.Number))
+	if err != nil {
+		return err
+	}
+	return perf.Run(ctx, cmd)
+}
+
+func (e *Engine) configuredRepoPath(key state.PRKey) string {
+	if r := store.FindRepo(e.cfg, key.FullName()); r != nil && strings.TrimSpace(r.Path) != "" {
+		return r.Path
 	}
 	return ""
 }

@@ -187,4 +187,11 @@ func TestWorkbenchShots(t *testing.T) {
 	}
 
 	shot("config", 740, 740)
+
+	f.cfg.Watch.Owners = []string{"klarkxy"}
+	f.cfg.Repos = []store.RepoConfig{{Name: "klarkxy/margo", Watch: true, Model: "local", Effort: "high"}, {Name: " Klarkxy/Margo ", WatchMode: store.RepoWatchExclude, Path: "/work/margo"}}
+	m = NewModel(f)
+	m.SetActivePage(PageRepos)
+	m.SetWindowVisible(true)
+	shot("discovery-conflict", 1180, 760)
 }
