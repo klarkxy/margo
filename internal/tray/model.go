@@ -522,6 +522,11 @@ type Model struct {
 	manualRepoOpen         bool
 	customProvOpen         bool
 	providerAddAdvanced    bool
+	providerAddTemplate    string
+	providerAddBusy        bool // guarded by mu
+	providerDetailAdvanced bool
+	providerDetailTarget   store.ProviderConfig
+	providerKeyGeneration  uint64
 	customLabelOpen        bool
 	advRepoRulesOpen       bool
 	poolAddOpen            bool
@@ -538,7 +543,6 @@ type Model struct {
 	cfgSavedKey       string
 	cfgApplyErr       error  // guarded by mu
 	cfgApplyErrRev    uint64 // guarded by mu
-	providerAddDone   bool
 	cfgBase           store.Config
 	cfgRevision       string
 	cfgRecovery       bool
@@ -592,7 +596,7 @@ type Model struct {
 	modelProbeRunning      map[string]bool
 	selectedProvider       string
 	providerPaneExpanded   bool
-	providerAddLastName    string
+	providerAddLastName    string // guarded by mu
 	probeDetailsOpen       map[string]bool
 }
 
