@@ -217,56 +217,42 @@ func (m *Model) setupLinks(c *ui.Context) {
 func (m *Model) manualReview(c *ui.Context) {
 	pal := pal(c)
 	cfg, _ := m.ConfigAndMetrics()
-	repos := cfg.Config.Repos
 	before := m.manualEnqueueForm()
 	busy := m.manualEnqueueBusy()
-	if !busy {
-		valid := false
-		for _, r := range repos {
-			if r.Name == m.selectedEnqRepo {
-				valid = true
-				break
-			}
-		}
-		if !valid {
-			m.selectedEnqRepo = ""
-			if len(repos) == 1 {
-				m.selectedEnqRepo = repos[0].Name
-			}
-		}
-	}
 	ui.Scroll(c).Grow(1).Key("manual-review").Children(func() {
 		ui.Column(c).FillWidth().MaxWidth(820).AlignSelf(ui.Center).Padding(20).Gap(16).Children(func() {
 			uiSectionHeader(c, m.Text("qEnqueueTitle"), "")
-			ui.Column(c).FillWidth().Padding(20).Gap(14).Draw(func(p *ui.Painter, r ui.Rect) {
+			ui.Text(c, m.Text("qManualDraft")).FontSize(12).TextColor(pal.TextMuted)
+			ui.Column(c).FillWidth().Padding(18).Gap(10).Draw(func(p *ui.Painter, r ui.Rect) {
 				drawPanel(p, r, pal.Surface, pal.Border)
 			}).Children(func() {
-				ui.Text(c, m.Text("refHint")).FontSize(13).Bold().TextColor(pal.Text)
-				input := ui.TextInputBase(c, &m.enqueuePR).
-					AutoFocus().ReadOnly(busy).FillWidth().Padding(12).
-					Placeholder(m.Text("qPRPlaceholder")).Background(pal.SurfaceMuted).Radius(6).
-					Border(1, pal.BorderStrong).FontSize(13).TextColor(pal.Text)
-				// Consume typing and option edits before applying a completed request.
-				_ = input.Changed()
+				submitted := false
+				if m.suspendedInput == nil {
+					ui.Text(c, m.Text("refHint")).FontSize(13).Bold().TextColor(pal.Text)
+					input := ui.TextInputBase(c, &m.enqueuePR).
+						AutoFocus().ReadOnly(busy).FillWidth().Padding(12).
+						Placeholder(m.Text("qPRPlaceholder")).Background(pal.SurfaceMuted).Radius(6).
+						Border(1, pal.BorderStrong).FontSize(13).TextColor(pal.Text)
+					// Consume typing and option edits before applying a completed request.
+					_ = input.Changed()
+					submitted = input.Submitted()
+				} else if m.enqueuePR != "" {
+					ui.Text(c, m.enqueuePR).FontSize(15).Bold().TextColor(pal.Accent)
+				}
 				raw := strings.TrimSpace(m.enqueuePR)
-				if len(repos) > 0 && (raw == "" || isPositiveDigits(strings.TrimPrefix(raw, "#"))) {
+				choices := m.manualRepoChoices(cfg.Config.Repos, raw, busy)
+				if len(choices) > 1 {
 					ui.Row(c).Wrap().Gap(8).Children(func() {
-						for _, r := range repos {
-							if r.Name == "" {
-								continue
-							}
-							if uiButtonChoice(c, r.Name, r.Name == m.selectedEnqRepo).Disabled(busy).Clicked() {
-								m.selectedEnqRepo = r.Name
+						for _, name := range choices {
+							if uiButtonChoice(c, name, name == m.selectedEnqRepo).Disabled(busy).Clicked() {
+								m.selectedEnqRepo = name
 							}
 						}
 					})
 				}
-				ui.Box(c).FillWidth().Height(1).Background(pal.Border)
-				ui.Text(c, m.Text("cfgEffort")).FontSize(12).Bold().TextColor(pal.TextMuted)
-				uiSegmented(c, &m.enqueueEffortIdx, m.effortChoiceLabels(), "wb-enq-effort")
-				ui.Checkbox(c, &m.enqueueFull, m.Text("fullReviewCheckbox"))
-				ui.Text(c, m.Text("cfgIntensity")).FontSize(12).Bold().TextColor(pal.TextMuted)
-				uiSegmented(c, &m.enqueueIntensityIdx, m.intensityChoiceLabels(), "wb-enq-intensity")
+				if m.suspendedInput == nil || m.enqueuePR != "" {
+					m.manualOverridePanel(c, raw, busy)
+				}
 				if m.manualEnqueueForm() != before {
 					m.manualEnqueueEdited()
 				}
@@ -315,9 +301,11 @@ func (m *Model) manualReview(c *ui.Context) {
 							})
 						case enqueueErr != nil:
 							// The error already describes the current input.
+						case len(choices) > 1 && m.selectedEnqRepo == "":
+							ui.Text(c, m.Text("manualPickRepo")).FontSize(13).TextColor(pal.TextMuted)
 						case raw != "" && err != nil:
 							ui.Text(c, m.Text("refInvalid")).FontSize(13).TextColor(pal.Danger)
-						case raw != "":
+						case raw != "" && m.suspendedInput == nil:
 							ui.Text(c, ref).FontSize(13).Bold().TextColor(pal.Accent)
 						}
 					})
@@ -325,9 +313,12 @@ func (m *Model) manualReview(c *ui.Context) {
 					if busy {
 						ui.Spinner(c).Size(14, 14).TextColor(pal.Accent)
 					}
+					if m.suspendedInput != nil && m.enqueueSuccess != "" {
+						return
+					}
 					canSubmit := m.enqueueAdvOpen && err == nil && !busy && (!earlierAccepted || m.enqueueRepeatAllowed)
 					submit := uiButton(c, m.Text("qEnqueueBtn"), btnPrimary).Disabled(!canSubmit)
-					if canSubmit && !armedNow && (submit.Clicked() || input.Submitted()) {
+					if canSubmit && !armedNow && (submit.Clicked() || submitted) {
 						if action := m.prepareManualEnqueue(); action != nil {
 							m.Run(action)
 						}
@@ -336,4 +327,28 @@ func (m *Model) manualReview(c *ui.Context) {
 			})
 		})
 	})
+}
+
+func (m *Model) manualOverridePanel(c *ui.Context, raw string, busy bool) {
+	pal := pal(c)
+	ui.Box(c).FillWidth().Height(1).Background(pal.Border)
+	ui.Row(c).FillWidth().Wrap().AlignItems(ui.Center).Gap(10).Children(func() {
+		if uiButtonChoice(c, m.Text("manualAdjust"), m.enqueueOverridesOpen).Disabled(busy).Clicked() {
+			m.enqueueOverridesOpen = !m.enqueueOverridesOpen
+		}
+		if m.manualEnqueueForm().params() != (state.ReviewParams{}) && uiButtonSmall(c, m.Text("manualReset"), btnQuiet).Disabled(busy).Clicked() {
+			m.enqueueEffortIdx, m.enqueueIntensityIdx, m.enqueueFull = 0, 0, false
+		}
+	})
+	if m.enqueueOverridesOpen {
+		ui.Column(c).FillWidth().Gap(6).IgnoreInput(busy).AccessDisabled(busy).Children(func() {
+			ui.Text(c, m.Text("runPreviewEffort")).FontSize(12).Bold().TextColor(pal.TextMuted)
+			uiSegmented(c, &m.enqueueEffortIdx, m.effortChoiceLabels(), "wb-enq-effort")
+			ui.Text(c, m.Text("previewGroups")).FontSize(12).Bold().TextColor(pal.TextMuted)
+			uiSegmented(c, &m.enqueueIntensityIdx, []string{m.Text("intensityDefault"), "6", "12", m.Text("previewUncapped")}, "wb-enq-intensity")
+			ui.Checkbox(c, &m.enqueueFull, m.Text("fullReviewCheckbox"))
+			ui.Text(c, m.Text("manualFullHint")).FontSize(12).TextColor(pal.TextMuted)
+		})
+	}
+	ui.Text(c, m.manualSummary(raw)).FillWidth().FontSize(13).TextColor(pal.Text)
 }
