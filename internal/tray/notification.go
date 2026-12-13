@@ -131,25 +131,25 @@ func (m *Model) showNotificationPR(target *notificationDetail) {
 }
 
 func (m *Model) notificationObject(c *ui.Context, target *notificationDetail) {
-	pal := dohnaPal(c)
+	pal := pal(c)
 	ui.Column(c).FillWidth().Gap(12).Children(func() {
 		ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, prRef(target.repo, target.number)).FontSize(16).Bold().TextColor(pal.Text)
-			if dohnaButtonSmall(c, m.Text("notificationViewPR"), variantSecondary).Clicked() {
+			ui.Text(c, prRef(target.repo, target.number)).FontSize(15).Bold().TextColor(pal.Text)
+			if uiButtonSmall(c, m.Text("notificationViewPR"), btnSecondary).Clicked() {
 				m.showNotificationPR(target)
 			}
 		})
 		switch {
 		case target.loading:
-			ui.Text(c, m.Text("notificationLoading")).TextColor(pal.Muted)
+			ui.Text(c, m.Text("notificationLoading")).TextColor(pal.TextMuted)
 		case target.attempt != nil:
 			m.attemptRow(c, *target.attempt, false, false)
 		case target.draft != nil:
 			draft := target.draft
-			ui.Text(c, fmt.Sprintf("%s: %s", m.Text("notificationDraft"), draft.ID)).FontSize(16).Bold().TextColor(pal.Text)
-			ui.Text(c, fmt.Sprintf("%s · %s · %s", draft.Status, draft.CreatedAt.Local().Format(time.DateTime), draft.HeadSHA)).TextColor(pal.Muted)
+			ui.Text(c, fmt.Sprintf("%s: %s", m.Text("notificationDraft"), draft.ID)).FontSize(15).Bold().TextColor(pal.Text)
+			ui.Text(c, fmt.Sprintf("%s · %s · %s", draft.Status, draft.CreatedAt.Local().Format(time.DateTime), draft.HeadSHA)).TextColor(pal.TextMuted)
 			if draft.Posted != nil && strings.HasPrefix(draft.Posted.HTMLURL, "https://") {
-				ui.Link(c, m.Text("notificationPostedReview"), draft.Posted.HTMLURL).TextColor(dohnaCyan)
+				ui.Link(c, m.Text("notificationPostedReview"), draft.Posted.HTMLURL).TextColor(pal.Accent)
 			}
 			if len(draft.Findings) > 0 {
 				var dropped []string
@@ -160,13 +160,13 @@ func (m *Model) notificationObject(c *ui.Context, target *notificationDetail) {
 				} else {
 					dropped = m.draftDropList(*draft)
 				}
-				dohnaSectionHeader(c, fmt.Sprintf("#%d", draft.Number), m.Text("findings"), false)
+				uiSectionHeader(c, m.Text("findings"), fmt.Sprint(len(draft.Findings)))
 				for _, f := range draft.Findings {
 					kept := isPostableKind(f.Kind) && !slices.Contains(dropped, f.ID)
 					m.findingCard(c, draft.ID, f, kept, false)
 				}
 			}
-			ui.Text(c, target.preview).FontSize(12.5).LineHeight(1.45).TextColor(pal.Text)
+			ui.Text(c, target.preview).FontSize(13).LineHeight(1.45).TextColor(pal.Text)
 		}
 	})
 }

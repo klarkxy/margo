@@ -116,7 +116,7 @@ func TestModelPoolsUICreateReorderDefaultSetupAndInUseGuard(t *testing.T) {
 	_ = ui.Render(m.View, 1180, 2200, 1)
 	waitPhaseB(t, func() bool {
 		_, _, loading := m.providerModelsSnapshot("p1")
-		return !loading && m.providerStatusLoaded
+		return !loading && m.providerStatusReady()
 	})
 
 	view := ui.NewTester(m.View, 1180, 2200)
@@ -177,7 +177,7 @@ func TestModelPoolsUICreateReorderDefaultSetupAndInUseGuard(t *testing.T) {
 		t.Fatal("poolReferenceUsed mismatch")
 	}
 	view.Frame()
-	expectedBanner := fmt.Sprintf(m.Text("poolActiveDefaultBanner"), "@daily", "p2/m2 -> p1/m1")
+	expectedBanner := fmt.Sprintf(m.Text("poolActiveDefaultBanner"), "@daily", "p2/m2 · p1/m1")
 	if !view.HasText(expectedBanner) {
 		t.Fatalf("missing active default pool banner %q in %q", expectedBanner, view.Texts())
 	}
@@ -208,18 +208,18 @@ func TestDeclarativeRoutesAndEditablePeopleModelsOnReposPage(t *testing.T) {
 	}
 	m.syncConfigFormUI()
 	_ = ui.Render(m.View, 1180, 2200, 1)
-	waitPhaseB(t, func() bool {
-		_, _, loading := m.providerModelsSnapshot("p1")
-		return !loading && m.providerStatusLoaded
-	})
 
 	view := ui.NewTester(m.View, 1180, 2200)
 
-	// 1. Edit existing Person (@alice) to use @heavy pool via quick-pick pill!
+	// 1. Edit existing Person (@alice) to use @heavy pool via quick-pick pill.
 	if err := view.Click(m.Text("modelChange")); err != nil {
 		t.Fatalf("open alice model picker: %v", err)
 	}
 	view.Frame()
+	waitPhaseB(t, func() bool {
+		_, _, loading := m.providerModelsSnapshot("p1")
+		return !loading && m.providerStatusReady()
+	})
 	if err := view.Click("@heavy"); err != nil {
 		t.Fatalf("pick @heavy pool for alice: %v", err)
 	}
@@ -238,8 +238,8 @@ func TestDeclarativeRoutesAndEditablePeopleModelsOnReposPage(t *testing.T) {
 	if err := view.Click("+ " + m.Text("routeAddToggle")); err != nil {
 		t.Fatalf("open route creator: %v", err)
 	}
-	m.cfgForm.NewRouteName = "feicraft-ext"
-	m.cfgForm.NewRouteRepos = "Fei-Craft/*, !Fei-Craft/legacy-*"
+	m.cfgForm.NewRouteName = "acme-ext"
+	m.cfgForm.NewRouteRepos = "acme/*, !acme/legacy-*"
 	m.cfgForm.NewRouteAuthors = "CONTRIBUTOR"
 	m.cfgForm.NewRouteModel = "@heavy"
 	m.cfgForm.NewRouteIntensity = store.IntensityHeavy
@@ -253,16 +253,16 @@ func TestDeclarativeRoutesAndEditablePeopleModelsOnReposPage(t *testing.T) {
 		return len(f.cfgSnapshot().Routes) == 1
 	})
 	savedRoute := f.cfgSnapshot().Routes[0]
-	if savedRoute.Name != "feicraft-ext" || savedRoute.Model != "@heavy" || savedRoute.Intensity != "heavy" || savedRoute.Effort != "high" {
+	if savedRoute.Name != "acme-ext" || savedRoute.Model != "@heavy" || savedRoute.Intensity != "heavy" || savedRoute.Effort != "high" {
 		t.Fatalf("saved route = %+v", savedRoute)
 	}
-	if !reflect.DeepEqual(savedRoute.Repos, []string{"Fei-Craft/*", "!Fei-Craft/legacy-*"}) {
+	if !reflect.DeepEqual(savedRoute.Repos, []string{"acme/*", "!acme/legacy-*"}) {
 		t.Fatalf("saved route repos = %#v", savedRoute.Repos)
 	}
 
 	view.Frame()
 	joined := strings.Join(view.Texts(), " | ")
-	if !strings.Contains(joined, "#1 feicraft-ext") || !strings.Contains(joined, "model=@heavy") {
+	if !strings.Contains(joined, "#1 acme-ext") || !strings.Contains(joined, m.Text("runPreviewModel")+" @heavy") {
 		t.Fatalf("route card summary missing in %q", joined)
 	}
 }
@@ -289,7 +289,7 @@ func TestExistingRouteDoneWithoutEditsAndDraftSurvivesRefresh(t *testing.T) {
 	if err := view.Click(m.Text("routeEditBtn")); err != nil {
 		t.Fatal(err)
 	}
-	clickTestFieldPlaceholder(t, view, "feicraft-ext")
+	clickTestFieldPlaceholder(t, view, "external-contributors")
 	view.Type("-edited")
 	view.Frame()
 	name := m.cfgForm.Routes[0].Name

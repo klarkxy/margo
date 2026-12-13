@@ -34,28 +34,28 @@ func TestInboxOnlyDisplaysActionablePRs(t *testing.T) {
 	}
 }
 
-func TestQueuedOnlyNavigationAndInspection(t *testing.T) {
+func TestQueuedRunRecordOpensPRDetail(t *testing.T) {
+	other := testPRView("o/r", 7)
+	other.Title = "unrelated open PR"
 	pr := testPRView("o/r", 8)
 	pr.Request = &state.Request{Via: "tray"}
-	m := NewModel(&fakeClient{prs: []engine.PRView{pr}})
+	m := NewModel(&fakeClient{prs: []engine.PRView{other, pr}})
 	if _, err := m.Refresh(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	m.searchQuery, m.filterTab = "unrelated", 3
+	m.SetWBMode(wbModeJobs)
+	m.queueFilter = 1
+	m.Select("o/r", 7)
 	v := ui.NewTester(m.View, 1180, 760)
-	if err := v.Click(fmt.Sprintf(m.Text("inboxActive"), 0, 1)); err != nil {
+	if !v.HasText(pr.Title) {
+		t.Fatalf("active run records missing queued PR: %q", v.Texts())
+	}
+	if err := v.Click(pr.Title); err != nil {
 		t.Fatal(err)
 	}
 	v.Frame()
-	if m.WBMode() != wbModeJobs || m.queueFilter != 2 || !v.HasText(pr.Title) {
-		t.Fatalf("queued-only shortcut opened wrong filter: %q", v.Texts())
-	}
-	if err := v.Click(m.Text("qInspectPR")); err != nil {
-		t.Fatal(err)
-	}
-	v.Frame()
-	if repo, n := m.Selection(); repo != "o/r" || n != 8 || m.filterTab != 0 || m.searchQuery != "" || m.WBMode() != wbModePRs {
-		t.Fatal("inspect did not reveal its PR")
+	if repo, n := m.Selection(); repo != "o/r" || n != 8 || m.WBMode() != wbModeJobs {
+		t.Fatalf("run record did not reveal its PR without leaving records: %s#%d mode=%d", repo, n, m.WBMode())
 	}
 }
 
@@ -150,11 +150,11 @@ func TestDraftSelectionBarAndDiscardGuard(t *testing.T) {
 	if !v.HasText(m.Text("localOnly")) || v.HasText(m.Text("skippedBtn")) {
 		t.Fatalf("local investigation was misclassified: %q", v.Texts())
 	}
-	if err := v.Click(m.Text("keepBtn")); err != nil {
+	if err := v.Click(m.Text("publish")); err != nil {
 		t.Fatal(err)
 	}
 	v.Frame()
-	if !v.HasText(fmt.Sprintf(m.Text("keptCount"), 1, 2)) {
+	if !v.HasText(fmt.Sprintf(m.Text("draftWillPublish"), 1, 2)) {
 		t.Fatalf("selection count stale: %q", v.Texts())
 	}
 	if err := v.Click(m.Text("discardDraft")); err != nil {
@@ -168,7 +168,7 @@ func TestDraftSelectionBarAndDiscardGuard(t *testing.T) {
 		t.Fatal(err)
 	}
 	v.Frame()
-	if prompt, _ := m.discardState(); prompt != nil || !v.HasText(m.Text("previewHint")+" ->") {
+	if prompt, _ := m.discardState(); prompt != nil || !v.HasText(m.Text("draftPreviewPublish")) {
 		t.Fatal("cancel did not restore actions")
 	}
 }
@@ -198,17 +198,22 @@ func TestPreviousReceiptStaysWithOriginalPR(t *testing.T) {
 		t.Fatal("receipt did not close")
 	}
 }
-func TestTickerNavigatesToScopedWork(t *testing.T) {
+func TestStatusBarQuotaShortcutNavigatesToLimits(t *testing.T) {
 	m := NewModel(&fakeClient{})
 	m.SetActivePage(PageConfig)
-	m.searchQuery = "old"
-	m.enqueueAdvOpen, m.enqueuePR = true, "other/repo#89"
-	v := ui.NewTester(func(c *ui.Context) { m.tickerMetric(c, "error", 3, dohnaCoral) }, 400, 60)
-	if err := v.Click(m.Text("error")); err != nil {
-		t.Fatal(err)
+	m.SetConfigSubPage(ConfigSubUI)
+	status := api.Status{Language: "en"}
+	status.Watch.Hour = 7
+	status.Watch.HourLimit = 20
+	status.Watch.Day = 32
+	status.Watch.DayLimit = 100
+	v := ui.NewTester(func(c *ui.Context) { m.statusBar(c, status, nil, true, "", nil) }, 640, 60)
+	label := fmt.Sprintf("%s 7/20", m.Text("statusQuotaHour"))
+	if err := v.Click(label); err != nil {
+		t.Fatalf("status bar quota shortcut %q not clickable: %v", label, err)
 	}
-	if m.ActivePage() != PageWorkbench || m.WBMode() != wbModePRs || m.filterTab != 3 || m.searchQuery != "" || m.enqueueAdvOpen || m.enqueuePR != "other/repo#89" {
-		t.Fatal("status shortcut did not show failed PRs")
+	if m.ActivePage() != PageConfig || m.ConfigSubPage() != ConfigSubPolling {
+		t.Fatalf("quota shortcut landed on page=%d sub=%d", m.ActivePage(), m.ConfigSubPage())
 	}
 }
 
@@ -259,7 +264,7 @@ func TestPoolsPageShowsInvalidDefaultModel(t *testing.T) {
 	}
 }
 
-func TestPendingTickerCountsSamePRsAsDestination(t *testing.T) {
+func TestPendingFilterCountsSamePRsAsDestination(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		drafts []store.Draft
@@ -288,12 +293,14 @@ func TestPendingTickerCountsSamePRsAsDestination(t *testing.T) {
 				t.Fatal(err)
 			}
 			v := ui.NewTester(m.View, 690, 760)
-			ticker := fmt.Sprintf("%s %d", m.Text("pending"), len(tc.want))
-			if err := v.Click(ticker); err != nil {
-				t.Fatalf("ticker does not count exactly %d pending PR(s): %v", len(tc.want), err)
+			if err := v.Click(m.Text("wbModePRs")); err != nil {
+				t.Fatalf("open compact PR list: %v", err)
+			}
+			if err := v.Click(m.Text("filterPending")); err != nil {
+				t.Fatalf("pending filter is not clickable: %v", err)
 			}
 			if m.WBMode() != wbModePRs || m.filterTab != 1 || v.HasText(m.Text("backToList")) {
-				t.Fatalf("pending ticker did not open the compact filtered list: %q", v.Texts())
+				t.Fatalf("pending filter did not keep the compact filtered list: %q", v.Texts())
 			}
 			for _, ref := range []string{"o/r#7", "o/r#8", "o/r#9"} {
 				want := 0
@@ -448,7 +455,7 @@ func TestManualReviewResultAcrossSessionsPreservesDraft(t *testing.T) {
 			}
 			// Mode changes and alternate spellings cannot resubmit the same target.
 			m.enqueuePR = "https://github.com/O/R/pull/07"
-			m.enqueueModeIdx = 1
+			m.enqueueEffortIdx = 1
 			m.manualEnqueueEdited()
 			v.Frame()
 			if !submitButton().Disabled || m.prepareManualEnqueue() != nil {
@@ -554,7 +561,7 @@ func TestManualReviewCanIntentionallyRequestSamePRAgain(t *testing.T) {
 	click("customLinkToggle")
 	assertSubmit(false) // Previous permission belonged to the closed form.
 	click("reviewAgain")
-	click("modeDeep")
+	click("fullReviewCheckbox")
 	assertSubmit(false) // Changing the review draft requires a new explicit intent.
 	click("reviewAgain")
 	if m.enqueuePR != input {

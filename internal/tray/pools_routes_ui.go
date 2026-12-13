@@ -3,6 +3,7 @@ package tray
 import (
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/egoist/mygo/ui"
@@ -189,13 +190,14 @@ func (m *Model) saveNewPoolDraft() bool {
 	if m.cfgForm.Pools == nil {
 		m.cfgForm.Pools = map[string]store.PoolConfig{}
 	}
-	if _, existingKey, exists := store.LookupPool(m.cfgForm.Pools, name); exists {
+	var next store.PoolConfig
+	if existing, existingKey, exists := store.LookupPool(m.cfgForm.Pools, name); exists {
 		name = existingKey
+		next = existing
 	}
-	m.cfgForm.Pools[name] = store.PoolConfig{
-		Strategy: strategy,
-		Models:   members,
-	}
+	next.Strategy = strategy
+	next.Models = members
+	m.cfgForm.Pools[name] = next
 	m.cfgForm.NewPoolName = ""
 	m.cfgForm.NewPoolStrategy = store.PoolStrategyFailover
 	m.cfgForm.NewPoolMember = ""
@@ -205,40 +207,36 @@ func (m *Model) saveNewPoolDraft() bool {
 	return true
 }
 
-func (m *Model) configModelPoolsSection(c *ui.Context, pal dohnaPalette) {
+func (m *Model) configModelPoolsSection(c *ui.Context, pal palette) {
 	poolNames := sortedPoolNames(m.cfgForm.Pools)
 	currentDefault := strings.TrimSpace(m.cfgForm.Model)
 
 	ui.Column(c).FillWidth().Padding(14, 16, 14, 16).Gap(10).Draw(func(p *ui.Painter, r ui.Rect) {
-		drawChamferSurface(p, r, 12, pal.Surface, pal.Border, dohnaCyan, accentTop, 2.5, false, false, ui.Transparent)
+		drawPanel(p, r, pal.Surface, pal.Border)
 	}).Children(func() {
 		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
-			ui.Text(c, m.Text("poolsSectionTitle")).FontSize(12.5).Bold().TextColor(pal.Text)
+			ui.Text(c, m.Text("poolsSectionTitle")).FontSize(13.5).Bold().TextColor(pal.Text)
 			ui.Spacer(c)
-			btnVariant := variantSecondary
-			if m.poolAddOpen {
-				btnVariant = variantCyan
-			}
-			if dohnaButtonSmall(c, "+ "+m.Text("poolAddToggle"), btnVariant).Clicked() {
+			if uiButtonSmall(c, "+ "+m.Text("poolAddToggle"), btnSecondary).Clicked() {
 				m.poolAddOpen = !m.poolAddOpen
 				if m.cfgForm.NewPoolStrategy == "" {
 					m.cfgForm.NewPoolStrategy = store.PoolStrategyFailover
 				}
 			}
 		})
-		ui.Text(c, m.Text("poolsSectionHint")).FontSize(10.5).TextColor(pal.Muted).MaxLines(3)
+		ui.Text(c, m.Text("poolsSectionHint")).FontSize(12).TextColor(pal.TextMuted).MaxLines(3)
 
 		if store.IsPoolSyntax(currentDefault) {
 			if name, ok := store.ParsePoolRef(currentDefault); ok {
 				if pool, exactKey, found := store.LookupPool(m.cfgForm.Pools, name); found {
-					banner := fmt.Sprintf(m.Text("poolActiveDefaultBanner"), "@"+exactKey, strings.Join(pool.Models, " -> "))
-					ui.Text(c, banner).FontSize(11).Bold().TextColor(dohnaLime).MaxLines(2)
+					banner := fmt.Sprintf(m.Text("poolActiveDefaultBanner"), "@"+exactKey, strings.Join(pool.Models, " · "))
+					ui.Text(c, banner).FontSize(12).TextColor(pal.Success).MaxLines(2)
 				}
 			}
 		}
 
 		if len(poolNames) == 0 && !m.poolAddOpen {
-			ui.Text(c, m.Text("poolsEmpty")).FontSize(11).TextColor(pal.Muted).MaxLines(2)
+			ui.Text(c, m.Text("poolsEmpty")).FontSize(12).TextColor(pal.TextMuted).MaxLines(2)
 		}
 
 		var deleteKey string
@@ -247,24 +245,20 @@ func (m *Model) configModelPoolsSection(c *ui.Context, pal dohnaPalette) {
 			pool := m.cfgForm.Pools[name]
 			ref := "@" + name
 			isDefault := strings.EqualFold(currentDefault, ref)
-			accent := pal.Border
-			if isDefault {
-				accent = dohnaLime
-			}
 			ui.Column(c).FillWidth().Padding(10, 12, 10, 12).Gap(8).Draw(func(p *ui.Painter, r ui.Rect) {
-				drawChamferSurface(p, r, 8, pal.CanvasDim, pal.Border, accent, accentLeft, 3, false, false, ui.Transparent)
+				drawPanel(p, r, pal.SurfaceMuted, pal.Border)
 			}).Children(func() {
 				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
-					dohnaCodePill(c, ref)
+					uiCodeChip(c, ref)
 					if isDefault {
-						ui.Text(c, m.Text("providerDefaultTag")).FontSize(10).Bold().TextColor(dohnaLime)
+						uiBadge(c, m.Text("providerDefaultTag"), toneSuccess)
 					}
 					stratIdx := 0
 					if pool.EffectiveStrategy() == store.PoolStrategyRoundRobin {
 						stratIdx = 1
 					}
 					prevStrat := stratIdx
-					dohnaSegmented(c, &stratIdx, []string{m.Text("poolStrategyFailover"), m.Text("poolStrategyRoundRobin")}, "pool-strat:"+name)
+					uiSegmented(c, &stratIdx, []string{m.Text("poolStrategyFailover"), m.Text("poolStrategyRoundRobin")}, "pool-strat:"+name)
 					if stratIdx != prevStrat {
 						if stratIdx == 1 {
 							pool.Strategy = store.PoolStrategyRoundRobin
@@ -275,11 +269,11 @@ func (m *Model) configModelPoolsSection(c *ui.Context, pal dohnaPalette) {
 						m.stageConfigEdit()
 					}
 					ui.Spacer(c)
-					if !isDefault && dohnaButtonSmall(c, m.Text("poolSetDefaultBtn"), variantSecondary).Clicked() {
+					if !isDefault && uiButtonSmall(c, m.Text("poolSetDefaultBtn"), btnSecondary).Clicked() {
 						m.cfgForm.Model = ref
 						m.stageConfigEdit()
 					}
-					if dohnaButtonSmall(c, m.Text("cfgDelete"), variantDanger).Clicked() {
+					if uiButtonSmall(c, m.Text("cfgDelete"), btnDanger).Clicked() {
 						deleteKey = name
 					}
 				})
@@ -289,15 +283,15 @@ func (m *Model) configModelPoolsSection(c *ui.Context, pal dohnaPalette) {
 				for idx, member := range pool.Models {
 					idx, member := idx, member
 					ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-						ui.Text(c, fmt.Sprintf("%d.", idx+1)).FontSize(11).Bold().TextColor(pal.Muted)
-						ui.Text(c, member).FontSize(11.5).TextColor(pal.Text).Grow(1).MaxLines(1).Ellipsis("...")
-						if idx > 0 && dohnaButtonStyled(c, m.Text("poolMoveUp"), variantSecondary, 7, 2, 10).Clicked() {
+						ui.Text(c, fmt.Sprintf("%d.", idx+1)).FontSize(12).TextColor(pal.TextMuted)
+						ui.Text(c, member).FontSize(12).TextColor(pal.Text).Grow(1).MaxLines(1).Ellipsis("...")
+						if idx > 0 && uiButtonStyled(c, m.Text("poolMoveUp"), btnSecondary, 9, 3.5, 12.5).Clicked() {
 							moveFrom, moveTo = idx, idx-1
 						}
-						if idx+1 < len(pool.Models) && dohnaButtonStyled(c, m.Text("poolMoveDown"), variantSecondary, 7, 2, 10).Clicked() {
+						if idx+1 < len(pool.Models) && uiButtonStyled(c, m.Text("poolMoveDown"), btnSecondary, 9, 3.5, 12.5).Clicked() {
 							moveFrom, moveTo = idx, idx+1
 						}
-						if len(pool.Models) > 1 && dohnaButtonStyled(c, m.Text("cfgDelete"), variantDanger, 7, 2, 10).Clicked() {
+						if len(pool.Models) > 1 && uiButtonStyled(c, m.Text("cfgDelete"), btnDanger, 9, 3.5, 12.5).Clicked() {
 							removeMember = idx
 						}
 					})
@@ -314,7 +308,7 @@ func (m *Model) configModelPoolsSection(c *ui.Context, pal dohnaPalette) {
 
 				addMemberKey := "pool-member-add:" + name
 				ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
-					if dohnaButtonStyled(c, "+ "+m.Text("poolAddMemberBtn"), variantSecondary, 8, 2.5, 10.5).Clicked() {
+					if uiButtonStyled(c, "+ "+m.Text("poolAddMemberBtn"), btnSecondary, 9, 3.5, 12.5).Clicked() {
 						m.modelPickerOpen[addMemberKey] = !m.modelPickerOpen[addMemberKey]
 					}
 					if m.modelPickerOpen[addMemberKey] {
@@ -341,9 +335,9 @@ func (m *Model) configModelPoolsSection(c *ui.Context, pal dohnaPalette) {
 		}
 
 		if m.poolAddOpen {
-			ui.Column(c).FillWidth().Padding(10, 12, 10, 12).Gap(8).Background(pal.CanvasDim).Children(func() {
+			ui.Column(c).FillWidth().Padding(10, 12, 10, 12).Gap(8).Background(pal.SurfaceMuted).Radius(6).Children(func() {
 				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.End).Wrap().Children(func() {
-					if dohnaField(c, m.Text("poolNameLabel"), &m.cfgForm.NewPoolName, "daily").Changed() {
+					if uiField(c, m.Text("poolNameLabel"), &m.cfgForm.NewPoolName, "daily").Changed() {
 						m.cfgEditRev++
 					}
 					stratIdx := 0
@@ -352,8 +346,8 @@ func (m *Model) configModelPoolsSection(c *ui.Context, pal dohnaPalette) {
 					}
 					prevStrat := stratIdx
 					ui.Column(c).Gap(4).Children(func() {
-						ui.Text(c, m.Text("poolStrategyLabel")).FontSize(11).Bold().TextColor(pal.Muted)
-						dohnaSegmented(c, &stratIdx, []string{m.Text("poolStrategyFailover"), m.Text("poolStrategyRoundRobin")}, "pool-strat-new")
+						ui.Text(c, m.Text("poolStrategyLabel")).FontSize(12).Bold().TextColor(pal.TextMuted)
+						uiSegmented(c, &stratIdx, []string{m.Text("poolStrategyFailover"), m.Text("poolStrategyRoundRobin")}, "pool-strat-new")
 					})
 					if stratIdx != prevStrat {
 						if stratIdx == 1 {
@@ -365,13 +359,13 @@ func (m *Model) configModelPoolsSection(c *ui.Context, pal dohnaPalette) {
 					}
 				})
 
-				ui.Text(c, m.Text("poolMembersLabel")).FontSize(11).Bold().TextColor(pal.Muted)
+				ui.Text(c, m.Text("poolMembersLabel")).FontSize(12).Bold().TextColor(pal.TextMuted)
 				rmDraft := -1
 				for idx, member := range m.cfgForm.NewPoolMembers {
 					idx, member := idx, member
 					ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-						ui.Text(c, fmt.Sprintf("%d. %s", idx+1, member)).FontSize(11.5).TextColor(pal.Text).Grow(1)
-						if dohnaButtonStyled(c, m.Text("cfgDelete"), variantDanger, 7, 2, 10).Clicked() {
+						ui.Text(c, fmt.Sprintf("%d. %s", idx+1, member)).FontSize(12).TextColor(pal.Text).Grow(1)
+						if uiButtonStyled(c, m.Text("cfgDelete"), btnDanger, 9, 3.5, 12.5).Clicked() {
 							rmDraft = idx
 						}
 					})
@@ -390,13 +384,13 @@ func (m *Model) configModelPoolsSection(c *ui.Context, pal dohnaPalette) {
 
 				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
 					ui.Spacer(c)
-					if dohnaButtonSmall(c, m.Text("cancel"), variantSecondary).Clicked() {
+					if uiButtonSmall(c, m.Text("cancel"), btnSecondary).Clicked() {
 						m.poolAddOpen = false
 						m.cfgForm.NewPoolName = ""
 						m.cfgForm.NewPoolMember = ""
 						m.cfgForm.NewPoolMembers = nil
 					}
-					if dohnaButtonSmall(c, "+ "+m.Text("poolCreateBtn"), variantPrimary).Clicked() {
+					if uiButtonSmall(c, "+ "+m.Text("poolCreateBtn"), btnPrimary).Clicked() {
 						m.saveNewPoolDraft()
 					}
 				})
@@ -405,20 +399,21 @@ func (m *Model) configModelPoolsSection(c *ui.Context, pal dohnaPalette) {
 	})
 }
 
-func (m *Model) configPeopleSection(c *ui.Context, pal dohnaPalette) {
-	ui.Text(c, m.Text("cfgPeopleSec")).FontSize(11.5).Bold().TextColor(pal.Muted)
+func (m *Model) configPeopleSection(c *ui.Context, pal palette) {
+	ui.Text(c, m.Text("cfgPeopleSec")).FontSize(12).Bold().TextColor(pal.TextMuted)
+	ui.Text(c, m.Text("legacyPeopleNote")).FontSize(12).TextColor(pal.TextMuted).MaxLines(2)
 	rmP := -1
 	for i, p := range m.cfgForm.People {
 		i, p := i, p
 		pickerKey := "person-edit:" + p.Login
 		ui.Column(c).FillWidth().Gap(4).Children(func() {
 			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
-				dohnaCodePill(c, "@"+p.Login)
-				ui.Text(c, p.Model).FontSize(11.5).Bold().TextColor(pal.Text).Grow(1).MaxLines(1).Ellipsis("...")
-				if dohnaButtonStyled(c, m.Text("modelChange"), variantSecondary, 8, 2.5, 10.5).Clicked() {
+				uiCodeChip(c, "@"+p.Login)
+				ui.Text(c, p.Model).FontSize(12).TextColor(pal.Text).Grow(1).MaxLines(1).Ellipsis("...")
+				if uiButtonStyled(c, m.Text("modelChange"), btnSecondary, 9, 3.5, 12.5).Clicked() {
 					m.modelPickerOpen[pickerKey] = !m.modelPickerOpen[pickerKey]
 				}
-				if dohnaButtonSmall(c, m.Text("cfgDelete"), variantDanger).Clicked() {
+				if uiButtonSmall(c, m.Text("cfgDelete"), btnDanger).Clicked() {
 					rmP = i
 				}
 			})
@@ -434,31 +429,10 @@ func (m *Model) configPeopleSection(c *ui.Context, pal dohnaPalette) {
 		m.cfgForm.People = append(m.cfgForm.People[:rmP], m.cfgForm.People[rmP+1:]...)
 		m.stageConfigEdit()
 	}
-	ui.Row(c).FillWidth().Gap(6).Wrap().Children(func() {
-		if dohnaField(c, "", &m.cfgForm.NewPersonLogin, "@login").Changed() {
-			m.cfgEditRev++
-		}
-		m.modelPicker(c, "person-new", orDefault(m.cfgForm.NewPersonModel, m.cfgForm.Model), true, func(next string) {
-			m.cfgForm.NewPersonModel = next
-		})
-		if dohnaButtonSmall(c, "+ "+m.Text("cfgAddPerson"), variantMagenta).Clicked() && strings.TrimSpace(m.cfgForm.NewPersonLogin) != "" {
-			pModel := strings.TrimSpace(m.cfgForm.NewPersonModel)
-			if pModel == "" {
-				pModel = strings.TrimSpace(m.cfgForm.Model)
-			}
-			m.cfgForm.People = append(m.cfgForm.People, store.PersonConfig{
-				Login: strings.TrimPrefix(strings.TrimSpace(m.cfgForm.NewPersonLogin), "@"),
-				Model: pModel,
-			})
-			m.cfgForm.NewPersonLogin = ""
-			m.cfgForm.NewPersonModel = ""
-			m.stageConfigEdit()
-		}
-	})
 }
 
 func (m *Model) effortChoiceLabels() []string {
-	return []string{m.Text("effortFollowDefault"), "low", "medium", "high"}
+	return []string{m.Text("effortFollowDefault"), m.Text("effortLow"), m.Text("effortMed"), m.Text("effortHigh")}
 }
 
 func (m *Model) saveNewRouteDraft() bool {
@@ -491,30 +465,276 @@ func (m *Model) saveNewRouteDraft() bool {
 	return true
 }
 
-func (m *Model) configRoutesSection(c *ui.Context, pal dohnaPalette) {
+func (m *Model) effortValueLabel(value string) string {
+	switch strings.TrimSpace(value) {
+	case "low":
+		return m.Text("effortLow")
+	case "medium":
+		return m.Text("effortMed")
+	case "high":
+		return m.Text("effortHigh")
+	case "":
+		return m.Text("effortFollowDefault")
+	default:
+		return value
+	}
+}
+
+func (m *Model) intensityValueLabel(value string) string {
+	switch strings.TrimSpace(value) {
+	case store.IntensityLight:
+		return m.Text("intensityLight")
+	case store.IntensityMedium:
+		return m.Text("intensityMedium")
+	case store.IntensityHeavy:
+		return m.Text("intensityHeavy")
+	case "":
+		return m.Text("intensityDefault")
+	default:
+		return value
+	}
+}
+
+func (m *Model) planValueLabel(value string) string {
+	switch strings.TrimSpace(value) {
+	case "survey":
+		return m.Text("planSurvey")
+	case "groups":
+		return m.Text("planGroups")
+	default:
+		return value
+	}
+}
+
+func (m *Model) localizedAuthorToken(token string) string {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return token
+	}
+	prefix := ""
+	core := token
+	if strings.HasPrefix(core, "!") {
+		prefix = "!"
+		core = strings.TrimPrefix(core, "!")
+	}
+	if label := m.roleLabel(core); label != core {
+		return prefix + label
+	}
+	return token
+}
+
+func (m *Model) routeSummary(route store.RouteConfig) string {
+	reposSummary := strings.Join(route.Repos, ", ")
+	if reposSummary == "" {
+		reposSummary = m.Text("routeAllRepos")
+	}
+	authors := make([]string, 0, len(route.Authors))
+	for _, author := range route.Authors {
+		authors = append(authors, m.localizedAuthorToken(author))
+	}
+	authorsSummary := strings.Join(authors, ", ")
+	if authorsSummary == "" {
+		authorsSummary = m.Text("routeAllAuthors")
+	}
+	summaryLine := fmt.Sprintf(m.Text("routeSummaryFormat"), m.Text("routeSummaryRepos"), reposSummary, m.Text("routeSummaryAuthors"), authorsSummary)
+	var overrides []string
+	if route.Model != "" {
+		overrides = append(overrides, m.Text("runPreviewModel")+" "+route.Model)
+	}
+	if route.Intensity != "" {
+		overrides = append(overrides, m.Text("runPreviewIntensity")+" "+m.intensityValueLabel(route.Intensity))
+	}
+	if route.Effort != "" {
+		overrides = append(overrides, m.Text("runPreviewEffort")+" "+m.effortValueLabel(route.Effort))
+	}
+	if len(overrides) > 0 {
+		summaryLine += " → " + strings.Join(overrides, " · ")
+	}
+	return summaryLine
+}
+
+func parseIndexedResolutionSource(source, prefix string) (index int, label string, ok bool) {
+	if !strings.HasPrefix(source, prefix+"[") {
+		return 0, "", false
+	}
+	rest := strings.TrimPrefix(source, prefix+"[")
+	end := strings.Index(rest, "]")
+	if end < 0 {
+		return 0, "", false
+	}
+	idx, err := strconv.Atoi(rest[:end])
+	if err != nil {
+		return 0, "", false
+	}
+	rest = strings.TrimSpace(rest[end+1:])
+	if strings.HasPrefix(rest, "(") && strings.HasSuffix(rest, ")") {
+		label = strings.TrimSpace(rest[1 : len(rest)-1])
+	}
+	return idx, label, true
+}
+
+func parseQuotedResolutionSource(source, prefix string) (string, bool) {
+	if !strings.HasPrefix(source, prefix+"[\"") || !strings.HasSuffix(source, "\"]") {
+		return "", false
+	}
+	return strings.TrimSuffix(strings.TrimPrefix(source, prefix+"[\""), "\"]"), true
+}
+
+func (m *Model) localizedResolutionSource(source string) string {
+	source = strings.TrimSpace(source)
+	if source == "" {
+		return ""
+	}
+	switch source {
+	case "config":
+		return m.Text("sourceGlobalDefault")
+	case "default":
+		return m.Text("sourceBuiltinDefault")
+	case "flag":
+		return m.Text("sourceManual")
+	}
+	if idx, label, ok := parseIndexedResolutionSource(source, "routes"); ok {
+		if label != "" {
+			return fmt.Sprintf(m.Text("sourceRoute"), label)
+		}
+		return fmt.Sprintf(m.Text("sourceRouteIndex"), idx+1)
+	}
+	if _, _, ok := parseIndexedResolutionSource(source, "repos"); ok {
+		return m.Text("sourceRepoShort")
+	}
+	if _, _, ok := parseIndexedResolutionSource(source, "people"); ok {
+		return m.Text("sourcePersonShort")
+	}
+	if name, ok := parseQuotedResolutionSource(source, "pools"); ok {
+		return fmt.Sprintf(m.Text("sourcePool"), name)
+	}
+	if _, ok := parseQuotedResolutionSource(source, "models"); ok {
+		return m.Text("sourceModelSettings")
+	}
+	return source
+}
+
+func (m *Model) runPreviewScope() store.RunScope {
+	repoName := strings.TrimSpace(m.runPreviewRepo)
+	author := strings.TrimPrefix(strings.TrimSpace(m.runPreviewAuthor), "@")
+	scope := store.RunScope{
+		RepoIndex:   -1,
+		PersonIndex: -1,
+		RepoName:    repoName,
+		Author:      author,
+	}
+	for i := range m.cfgForm.Repos {
+		if repoName != "" && strings.EqualFold(strings.TrimSpace(m.cfgForm.Repos[i].Name), repoName) {
+			scope.Repo = &m.cfgForm.Repos[i]
+			scope.RepoIndex = i
+			break
+		}
+	}
+	for i := range m.cfgForm.People {
+		if author != "" && strings.EqualFold(strings.TrimSpace(m.cfgForm.People[i].Login), author) {
+			scope.Person = &m.cfgForm.People[i]
+			scope.PersonIndex = i
+			break
+		}
+	}
+	roles := append([]string{""}, knownRoles...)
+	if m.runPreviewRoleIdx >= 0 && m.runPreviewRoleIdx < len(roles) {
+		scope.AuthorAssociation = roles[m.runPreviewRoleIdx]
+	}
+	return scope
+}
+
+func (m *Model) resolveRunPreview() (store.ResolvedRun, error) {
+	cfg, err := m.cfgForm.toConfig(m.cfgBase)
+	if err != nil {
+		return store.ResolvedRun{}, err
+	}
+	return store.ResolveRunFor(cfg, m.runPreviewScope())
+}
+
+func (m *Model) runPreviewPanel(c *ui.Context, pal palette) {
+	ui.Column(c).FillWidth().Padding(14, 16, 14, 16).Gap(10).Draw(func(p *ui.Painter, r ui.Rect) {
+		drawPanel(p, r, pal.Surface, pal.Border)
+	}).Children(func() {
+		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, m.Text("runPreviewTitle")).FontSize(13.5).Bold().TextColor(pal.Text)
+			ui.Spacer(c)
+			if m.cfgDirty {
+				ui.Text(c, m.Text("runPreviewDirty")).FontSize(12).Bold().TextColor(pal.Warning)
+			}
+		})
+		ui.Row(c).FillWidth().Gap(8).Wrap().Children(func() {
+			uiField(c, m.Text("runPreviewRepo"), &m.runPreviewRepo, "owner/repo")
+			uiField(c, m.Text("runPreviewAuthor"), &m.runPreviewAuthor, "@login")
+		})
+
+		roles := append([]string{""}, knownRoles...)
+		if m.runPreviewRoleIdx < 0 || m.runPreviewRoleIdx >= len(roles) {
+			m.runPreviewRoleIdx = 0
+		}
+		roleLabels := make([]string, 0, len(roles))
+		for _, role := range roles {
+			if role == "" {
+				roleLabels = append(roleLabels, m.Text("runPreviewUnspecified"))
+			} else {
+				roleLabels = append(roleLabels, m.roleLabel(role))
+			}
+		}
+		ui.Column(c).FillWidth().Gap(5).Children(func() {
+			ui.Text(c, m.Text("runPreviewRole")).FontSize(12).Bold().TextColor(pal.TextMuted)
+			uiSegmented(c, &m.runPreviewRoleIdx, roleLabels, "run-preview-role")
+		})
+
+		resolved, err := m.resolveRunPreview()
+		if err != nil {
+			ui.Text(c, firstLine(err.Error())).FontSize(12).TextColor(pal.Danger).MaxLines(3)
+			return
+		}
+		rows := []struct {
+			label, value, source string
+		}{
+			{m.Text("runPreviewModel"), resolved.Model, resolved.ModelExplain},
+			{m.Text("runPreviewEffort"), m.effortValueLabel(resolved.Effort), resolved.EffortSource},
+			{m.Text("runPreviewIntensity"), m.intensityValueLabel(resolved.Intensity), resolved.IntensitySource},
+			{m.Text("runPreviewPlan"), m.planValueLabel(resolved.Plan), resolved.PlanSource},
+		}
+		for _, row := range rows {
+			row := row
+			value := strings.TrimSpace(row.value)
+			if value == "" {
+				value = "—"
+			}
+			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, row.label).FontSize(12).Bold().TextColor(pal.TextMuted).Width(104)
+				ui.Text(c, value).FontSize(12).Bold().TextColor(pal.Text).Grow(1).MinWidth(0).MaxLines(1).Ellipsis("...")
+				if source := m.localizedResolutionSource(row.source); source != "" {
+					ui.Text(c, source).FontSize(12).TextColor(pal.TextDim).MaxWidthPercent(45).MaxLines(1).Ellipsis("...")
+				}
+			})
+		}
+	})
+}
+
+func (m *Model) configRoutesSection(c *ui.Context, pal palette) {
 	ui.Column(c).
 		FillWidth().
 		Padding(14, 16, 14, 16).
 		Gap(10).
 		Draw(func(p *ui.Painter, r ui.Rect) {
-			drawChamferSurface(p, r, 10, pal.Surface, pal.Border, dohnaCyan, accentTop, 2.5, false, false, ui.Transparent)
+			drawPanel(p, r, pal.Surface, pal.Border)
 		}).
 		Children(func() {
 			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
-				ui.Text(c, m.Text("routesSectionTitle")).FontSize(12).Bold().TextColor(pal.Text)
+				ui.Text(c, m.Text("routesSectionTitle")).FontSize(13.5).Bold().TextColor(pal.Text)
 				ui.Spacer(c)
-				addVariant := variantSecondary
-				if m.routeAddOpen {
-					addVariant = variantCyan
-				}
-				if dohnaButtonSmall(c, "+ "+m.Text("routeAddToggle"), addVariant).Clicked() {
+				if uiButtonSmall(c, "+ "+m.Text("routeAddToggle"), btnSecondary).Clicked() {
 					m.routeAddOpen = !m.routeAddOpen
 				}
 			})
-			ui.Text(c, m.Text("routesSectionHint")).FontSize(10.5).TextColor(pal.Muted).MaxLines(3)
+			ui.Text(c, m.Text("routesSectionHint")).FontSize(12).TextColor(pal.TextMuted).MaxLines(3)
 
 			if len(m.cfgForm.Routes) == 0 && !m.routeAddOpen {
-				ui.Text(c, m.Text("routesEmpty")).FontSize(11).TextColor(pal.Muted)
+				ui.Text(c, m.Text("routesEmpty")).FontSize(12).TextColor(pal.TextMuted)
 			}
 
 			moveFrom, moveTo := -1, -1
@@ -525,25 +745,25 @@ func (m *Model) configRoutesSection(c *ui.Context, pal dohnaPalette) {
 				editKey := fmt.Sprintf("route-edit:%d", idx)
 				editing := m.routeEditing[editKey]
 
-				ui.Column(c).FillWidth().Padding(10, 12, 10, 12).Gap(7).Background(pal.CanvasDim).Children(func() {
+				ui.Column(c).FillWidth().Padding(10, 12, 10, 12).Gap(7).Background(pal.SurfaceMuted).Radius(6).Children(func() {
 					title := strings.TrimSpace(route.Name)
 					if title == "" {
 						title = fmt.Sprintf("routes[%d]", idx)
 					}
 					ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
-						dohnaCodePill(c, fmt.Sprintf("#%d %s", idx+1, title))
+						uiCodeChip(c, fmt.Sprintf("#%d %s", idx+1, title))
 						ui.Spacer(c)
-						if idx > 0 && dohnaButtonStyled(c, m.Text("poolMoveUp"), variantSecondary, 7, 2, 10).Clicked() {
+						if idx > 0 && uiButtonStyled(c, m.Text("poolMoveUp"), btnSecondary, 9, 3.5, 12.5).Clicked() {
 							moveFrom, moveTo = idx, idx-1
 						}
-						if idx+1 < len(m.cfgForm.Routes) && dohnaButtonStyled(c, m.Text("poolMoveDown"), variantSecondary, 7, 2, 10).Clicked() {
+						if idx+1 < len(m.cfgForm.Routes) && uiButtonStyled(c, m.Text("poolMoveDown"), btnSecondary, 9, 3.5, 12.5).Clicked() {
 							moveFrom, moveTo = idx, idx+1
 						}
 						editLabel := m.Text("routeEditBtn")
 						if editing {
 							editLabel = m.Text("routeDoneBtn")
 						}
-						if dohnaButtonStyled(c, editLabel, variantSecondary, 8, 2.5, 10.5).Clicked() {
+						if uiButtonStyled(c, editLabel, btnSecondary, 9, 3.5, 12.5).Clicked() {
 							if m.routeEditing == nil {
 								m.routeEditing = map[string]bool{}
 							}
@@ -553,46 +773,24 @@ func (m *Model) configRoutesSection(c *ui.Context, pal dohnaPalette) {
 								m.routeEditing[editKey] = true
 							}
 						}
-						if dohnaButtonStyled(c, m.Text("cfgDelete"), variantDanger, 8, 2.5, 10.5).Clicked() {
+						if uiButtonStyled(c, m.Text("cfgDelete"), btnDanger, 9, 3.5, 12.5).Clicked() {
 							removeIdx = idx
 						}
 					})
 
-					reposSummary := strings.Join(route.Repos, ", ")
-					if reposSummary == "" {
-						reposSummary = m.Text("routeAllRepos")
-					}
-					authorsSummary := strings.Join(route.Authors, ", ")
-					if authorsSummary == "" {
-						authorsSummary = m.Text("routeAllAuthors")
-					}
-					var overrides []string
-					if route.Model != "" {
-						overrides = append(overrides, "model="+route.Model)
-					}
-					if route.Intensity != "" {
-						overrides = append(overrides, "intensity="+route.Intensity)
-					}
-					if route.Effort != "" {
-						overrides = append(overrides, "effort="+route.Effort)
-					}
-					summaryLine := fmt.Sprintf("repos: %s | authors: %s", reposSummary, authorsSummary)
-					if len(overrides) > 0 {
-						summaryLine += " -> " + strings.Join(overrides, ", ")
-					}
-					ui.Text(c, summaryLine).FontSize(11).TextColor(pal.Text).MaxLines(3)
+					ui.Text(c, m.routeSummary(*route)).FontSize(12).TextColor(pal.Text).MaxLines(3)
 
 					if editing {
 						reposCSV := strings.Join(route.Repos, ", ")
 						authorsCSV := strings.Join(route.Authors, ", ")
-						if dohnaField(c, m.Text("routeNameLabel"), &route.Name, "feicraft-ext").Changed() {
+						if uiField(c, m.Text("routeNameLabel"), &route.Name, "external-contributors").Changed() {
 							m.stageConfigEdit()
 						}
-						if dohnaField(c, m.Text("routeReposLabel"), &reposCSV, "Fei-Craft/*, !Fei-Craft/legacy-*").Changed() {
+						if uiField(c, m.Text("routeReposLabel"), &reposCSV, "my-org/*, !my-org/legacy-*").Changed() {
 							route.Repos = splitCSV(reposCSV)
 							m.stageConfigEdit()
 						}
-						if dohnaField(c, m.Text("routeAuthorsLabel"), &authorsCSV, "CONTRIBUTOR, @*bot*").Changed() {
+						if uiField(c, m.Text("routeAuthorsLabel"), &authorsCSV, "CONTRIBUTOR, @*bot*").Changed() {
 							route.Authors = splitCSV(authorsCSV)
 							m.stageConfigEdit()
 						}
@@ -616,14 +814,14 @@ func (m *Model) configRoutesSection(c *ui.Context, pal dohnaPalette) {
 			}
 
 			if m.routeAddOpen {
-				ui.Column(c).FillWidth().Padding(10, 12, 10, 12).Gap(8).Background(pal.CanvasDim).Children(func() {
-					if dohnaField(c, m.Text("routeNameLabel"), &m.cfgForm.NewRouteName, "feicraft-ext").Changed() {
+				ui.Column(c).FillWidth().Padding(10, 12, 10, 12).Gap(8).Background(pal.SurfaceMuted).Radius(6).Children(func() {
+					if uiField(c, m.Text("routeNameLabel"), &m.cfgForm.NewRouteName, "external-contributors").Changed() {
 						m.cfgEditRev++
 					}
-					if dohnaField(c, m.Text("routeReposLabel"), &m.cfgForm.NewRouteRepos, "Fei-Craft/*, !Fei-Craft/legacy-*").Changed() {
+					if uiField(c, m.Text("routeReposLabel"), &m.cfgForm.NewRouteRepos, "my-org/*, !my-org/legacy-*").Changed() {
 						m.cfgEditRev++
 					}
-					if dohnaField(c, m.Text("routeAuthorsLabel"), &m.cfgForm.NewRouteAuthors, "CONTRIBUTOR, @*bot*").Changed() {
+					if uiField(c, m.Text("routeAuthorsLabel"), &m.cfgForm.NewRouteAuthors, "CONTRIBUTOR, @*bot*").Changed() {
 						m.cfgEditRev++
 					}
 					m.routeRoleQuickChips(c, &m.cfgForm.NewRouteAuthors, func(next string) {
@@ -633,7 +831,7 @@ func (m *Model) configRoutesSection(c *ui.Context, pal dohnaPalette) {
 					m.routeOverridesEditor(c, pal, "route-new", &m.cfgForm.NewRouteModel, &m.cfgForm.NewRouteIntensity, &m.cfgForm.NewRouteEffort, false)
 					ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
 						ui.Spacer(c)
-						if dohnaButtonSmall(c, m.Text("cancel"), variantSecondary).Clicked() {
+						if uiButtonSmall(c, m.Text("cancel"), btnSecondary).Clicked() {
 							m.routeAddOpen = false
 							m.cfgForm.NewRouteName = ""
 							m.cfgForm.NewRouteRepos = ""
@@ -642,7 +840,7 @@ func (m *Model) configRoutesSection(c *ui.Context, pal dohnaPalette) {
 							m.cfgForm.NewRouteIntensity = ""
 							m.cfgForm.NewRouteEffort = ""
 						}
-						if dohnaButtonSmall(c, "+ "+m.Text("routeCreateBtn"), variantPrimary).Clicked() {
+						if uiButtonSmall(c, "+ "+m.Text("routeCreateBtn"), btnPrimary).Clicked() {
 							m.saveNewRouteDraft()
 						}
 					})
@@ -678,11 +876,7 @@ func (m *Model) routeRoleQuickChips(c *ui.Context, authorsCSV *string, onChange 
 			role := role
 			lbl := m.roleLabel(role)
 			active := hasCSVRole(*authorsCSV, role)
-			variant := variantSecondary
-			if active {
-				variant = variantCyan
-			}
-			if dohnaButtonStyled(c, lbl, variant, 7, 2, 10).Clicked() {
+			if uiButtonChoice(c, lbl, active).Clicked() {
 				next := toggleCSVRole(*authorsCSV, role)
 				*authorsCSV = next
 				onChange(next)
@@ -691,23 +885,23 @@ func (m *Model) routeRoleQuickChips(c *ui.Context, authorsCSV *string, onChange 
 	})
 }
 
-func (m *Model) routeOverridesEditor(c *ui.Context, pal dohnaPalette, keyPrefix string, modelVal, intensityVal, effortVal *string, stagesChanges bool) {
+func (m *Model) routeOverridesEditor(c *ui.Context, pal palette, keyPrefix string, modelVal, intensityVal, effortVal *string, stagesChanges bool) {
 	ui.Column(c).FillWidth().Gap(6).Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(6).Children(func() {
-			ui.Text(c, m.Text("routeModelLabel")).FontSize(11).Bold().TextColor(pal.Muted)
+			ui.Text(c, m.Text("routeModelLabel")).FontSize(12).Bold().TextColor(pal.TextMuted)
 			current := strings.TrimSpace(*modelVal)
-			if dohnaButtonStyled(c, m.Text("followDefault"), map[bool]dohnaVariant{true: variantCyan, false: variantSecondary}[current == ""], 8, 2.5, 10.5).Clicked() && current != "" {
+			if uiButtonChoice(c, m.Text("followDefault"), current == "").Clicked() && current != "" {
 				*modelVal = ""
 				if stagesChanges {
 					m.stageConfigEdit()
 				}
 			}
 			pickerKey := keyPrefix + ":model"
-			if dohnaButtonStyled(c, m.Text("modelChange"), variantSecondary, 8, 2.5, 10.5).Clicked() {
+			if uiButtonStyled(c, m.Text("modelChange"), btnSecondary, 9, 3.5, 12.5).Clicked() {
 				m.modelPickerOpen[pickerKey] = !m.modelPickerOpen[pickerKey]
 			}
 			if current != "" {
-				ui.Text(c, current).FontSize(10.5).Bold().TextColor(pal.Text)
+				ui.Text(c, current).FontSize(12).TextColor(pal.Text)
 			}
 		})
 		pickerKey := keyPrefix + ":model"
@@ -723,8 +917,8 @@ func (m *Model) routeOverridesEditor(c *ui.Context, pal dohnaPalette, keyPrefix 
 		intIdx := indexOfStr(intensityChoices, *intensityVal)
 		prevInt := intIdx
 		ui.Column(c).FillWidth().Gap(4).Children(func() {
-			ui.Text(c, m.Text("routeIntensityLabel")).FontSize(11).Bold().TextColor(pal.Muted)
-			dohnaSegmented(c, &intIdx, m.intensityChoiceLabels(), keyPrefix+":intensity")
+			ui.Text(c, m.Text("routeIntensityLabel")).FontSize(12).Bold().TextColor(pal.TextMuted)
+			uiSegmented(c, &intIdx, m.intensityChoiceLabels(), keyPrefix+":intensity")
 		})
 		if intIdx != prevInt {
 			*intensityVal = intensityChoice(intIdx)
@@ -736,8 +930,8 @@ func (m *Model) routeOverridesEditor(c *ui.Context, pal dohnaPalette, keyPrefix 
 		effIdx := indexOfStr(effortValues, *effortVal)
 		prevEff := effIdx
 		ui.Column(c).FillWidth().Gap(4).Children(func() {
-			ui.Text(c, m.Text("routeEffortLabel")).FontSize(11).Bold().TextColor(pal.Muted)
-			dohnaSegmented(c, &effIdx, m.effortChoiceLabels(), keyPrefix+":effort")
+			ui.Text(c, m.Text("routeEffortLabel")).FontSize(12).Bold().TextColor(pal.TextMuted)
+			uiSegmented(c, &effIdx, m.effortChoiceLabels(), keyPrefix+":effort")
 		})
 		if effIdx != prevEff {
 			*effortVal = effortValues[max(0, min(effIdx, len(effortValues)-1))]
@@ -750,7 +944,7 @@ func (m *Model) routeOverridesEditor(c *ui.Context, pal dohnaPalette, keyPrefix 
 
 var modelProtocolChoices = []string{"", llm.ProtocolOpenAIResponses, llm.ProtocolOpenAIChat, llm.ProtocolAnthropic}
 
-func (m *Model) configPerModelProtocolSection(c *ui.Context, pal dohnaPalette, providerName, modelID string) {
+func (m *Model) configPerModelProtocolSection(c *ui.Context, pal palette, providerName, modelID string) {
 	modelID = strings.TrimSpace(modelID)
 	if providerName == "" || modelID == "" {
 		return
@@ -760,8 +954,8 @@ func (m *Model) configPerModelProtocolSection(c *ui.Context, pal dohnaPalette, p
 	protoIdx := indexOfStr(modelProtocolChoices, currentOverride)
 	prevProto := protoIdx
 	ui.Column(c).FillWidth().Gap(4).Children(func() {
-		ui.Text(c, fmt.Sprintf(m.Text("modelProtocolOverride"), modelID)).FontSize(11).Bold().TextColor(pal.Muted)
-		dohnaSegmented(c, &protoIdx, []string{m.Text("protocolInheritProvider"), "openai-responses", "openai-chat", "anthropic"}, "model-proto-override:"+fullSelection)
+		ui.Text(c, fmt.Sprintf(m.Text("modelProtocolOverride"), modelID)).FontSize(12).Bold().TextColor(pal.TextMuted)
+		uiSegmented(c, &protoIdx, []string{m.Text("protocolInheritProvider"), "openai-responses", "openai-chat", "anthropic"}, "model-proto-override:"+fullSelection)
 	})
 	if protoIdx != prevProto {
 		m.setModelProtocolOverride(fullSelection, modelID, modelProtocolChoices[protoIdx])

@@ -107,10 +107,9 @@ func TestWideProviderCardKeepsLongNameAndDefaultBadgeInside(t *testing.T) {
 		t.Fatalf("configured provider card exceeded the 220 DIP rail: %+v (found %t)", card.Bounds, found)
 	}
 	badge := visibleLabel(t, view, m.Text("providerDefaultTag"), width, height)
-	dot := visibleLabel(t, view, "●", width, height)
-	if badge.X <= dot.X+dot.W || badge.X+badge.W > card.Bounds.X+card.Bounds.W-10+0.5 ||
+	if badge.X < card.Bounds.X+20 || badge.X+badge.W > card.Bounds.X+card.Bounds.W-10+0.5 ||
 		badge.Y < card.Bounds.Y || badge.Y+badge.H > card.Bounds.Y+card.Bounds.H {
-		t.Fatalf("default badge must fit in the provider card after the status dot: dot=%+v badge=%+v card=%+v", dot, badge, card.Bounds)
+		t.Fatalf("default badge must fit in the provider card after the status dot: badge=%+v card=%+v", badge, card.Bounds)
 	}
 }
 
@@ -123,7 +122,7 @@ func TestPublishPreviewActionsFitAtWideAndScaledCompactSizes(t *testing.T) {
 	}
 	view := ui.NewTester(m.publishDialog, 1180, 760)
 	cancelLabel := m.Text("cancel")
-	confirmLabel := m.Text("confirmPublish") + " ->"
+	confirmLabel := m.Text("confirmPublish")
 	wide := visibleLabel(t, view, confirmLabel, 1180, 760)
 	visibleLabel(t, view, cancelLabel, 1180, 760)
 

@@ -55,6 +55,14 @@ func TestWorkbenchShots(t *testing.T) {
 	cfg.Model = "magpie/klarkxy/deepseek-v4.1-flash"
 	cfg.Providers = []store.ProviderConfig{{Name: "magpie", Protocol: llm.ProtocolOpenAIResponses, BaseURL: "http://127.0.0.1:3425/v1"}}
 	cfg.Pools = map[string]store.PoolConfig{"daily": {Strategy: store.PoolStrategyFailover, Models: []string{cfg.Model, "magpie/qwen3-coder"}}}
+	cfg.Routes = []store.RouteConfig{{
+		Name:      "external-contributors",
+		Repos:     []string{"klarkxy/*"},
+		Authors:   []string{"CONTRIBUTOR"},
+		Model:     "magpie/qwen3-coder",
+		Intensity: store.IntensityHeavy,
+		Effort:    "high",
+	}}
 	cfg.Repos = append(cfg.Repos, store.RepoConfig{Name: "klarkxy/ds-dot", WatchMode: store.RepoWatchInclude})
 	f.cfg = cfg
 	f.providerStatuses = []api.ProviderStatus{{Name: "magpie", Protocol: llm.ProtocolOpenAIResponses, BaseURL: cfg.Providers[0].BaseURL, KeySource: "magpie"}}
@@ -121,24 +129,34 @@ func TestWorkbenchShots(t *testing.T) {
 	}
 	m.filterTab = 0
 	m.Select(repo, 154)
-	m.navigate(navRuns)
+	m.navigate(navReviews)
+	m.SetWBMode(wbModeJobs)
 	shot("jobs", 1180, 760)
-	for i, name := range []string{"running", "queued", "failed", "done"} {
+	for i, name := range []string{"jobsActive", "jobsFailed", "jobsDone"} {
 		m.queueFilter = i + 1
 		shot(name, 1180, 760)
 	}
 	m.queueFilter = 0
 	m.navigate(navReviews)
+	m.SetWBMode(wbModeInbox)
 	m.enqueueAdvOpen = true
 	m.enqueuePR = "#154"
 	m.selectedEnqRepo = repo
 	shot("manual", 1180, 760)
+	shot("manualCompact", 480, 750)
 	m.enqueueAdvOpen = false
 	m.SetActivePage(PageRepos)
 	shot("repos", 1180, 760)
 	m.repoTab = reposScope
 	shot("scope", 1180, 760)
 	m.repoTab = reposRoutes
+	m.runPreviewRepo = "klarkxy/margo"
+	m.runPreviewAuthor = "alice"
+	for i, role := range knownRoles {
+		if role == "CONTRIBUTOR" {
+			m.runPreviewRoleIdx = i + 1
+		}
+	}
 	shot("routes", 1180, 760)
 	m.navigate(navModels)
 	shot("providers", 1180, 760)
@@ -149,9 +167,6 @@ func TestWorkbenchShots(t *testing.T) {
 	shot("usage", 1180, 760)
 	m.telemetryTab = telemetryResources
 	shot("resources", 1180, 760)
-	m.telemetryTab = telemetryProbes
-	m.doctorOpen = true
-	shot("probes", 1180, 760)
 	m.navigate(navSettings)
 	for i, name := range []string{"params", "poll", "publish", "general"} {
 		m.SetConfigSubPage(ConfigSubReview + i)

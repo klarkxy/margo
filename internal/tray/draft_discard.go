@@ -96,26 +96,25 @@ func (m *Model) discardDialog(c *ui.Context) {
 	if prompt == nil {
 		return
 	}
-	pal := dohnaPal(c)
+	pal := pal(c)
 	open := true
 	ui.DialogBase(c, &open, func(backdrop, panel ui.Element) {
-		backdrop.Background(dohnaInk.Alpha(0.76))
-		panel.Width(460).Background(pal.Surface).Border(2, dohnaCoral).
-			Shadow(6, 6, 0, 0, dohnaYellow).Radius(2).Transition(dohnaDialogTransition)
+		applyDialogChrome(backdrop, panel, pal)
+		panel.Width(460)
 		ui.Column(c).FillWidth().Padding(18).Gap(12).Children(func() {
-			ui.Text(c, m.Text("discardDraftQuestion")).FontSize(16).Bold().TextColor(pal.Text)
+			ui.Text(c, m.Text("discardDraftQuestion")).FontSize(15).Bold().TextColor(pal.Text)
 			ui.Text(c, fmt.Sprintf(m.Text("discardDraftTarget"), prompt.draftID, prompt.target)).TextColor(pal.Text)
 			if working {
 				ui.Text(c, m.Text("discardDraftWorking")).TextColor(pal.Text)
 			} else if err := m.ActionError(); err != nil {
-				ui.Text(c, firstLine(err.Error())).TextColor(dohnaCoral)
+				ui.Text(c, firstLine(err.Error())).TextColor(pal.Danger)
 			}
 			ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
 				ui.Spacer(c)
-				if dohnaButton(c, m.Text("cancel"), variantSecondary).Disabled(working).Clicked() {
+				if uiButton(c, m.Text("cancel"), btnSecondary).Disabled(working).Clicked() {
 					open = false
 				}
-				if dohnaButton(c, m.Text("discardDraftConfirm"), variantDanger).Disabled(working).Clicked() && open {
+				if uiButton(c, m.Text("discardDraftConfirm"), btnDangerSolid).Disabled(working).Clicked() && open {
 					m.startDiscard(prompt)
 				}
 			})

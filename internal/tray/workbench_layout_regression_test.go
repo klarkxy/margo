@@ -61,7 +61,7 @@ func TestNarrowFindingKeepsLongPathAndActionWithinCard(t *testing.T) {
 		Path: strings.Repeat("long-directory-name/", 18) + "example.go", StartLine: 45, EndLine: 50}
 	v := ui.NewTester(func(c *ui.Context) { m.findingCard(c, "", f, true, true) }, width, height)
 	path := visibleLabel(t, v, fmt.Sprintf("%s:%d-%d", f.Path, f.StartLine, f.EndLine), width, height)
-	action := visibleLabel(t, v, m.Text("keepBtn"), width, height)
+	action := visibleLabel(t, v, m.Text("publish"), width, height)
 	if path.X < 16 || action.X+action.W > width-16+0.5 || path.X+path.W > action.X+0.5 || action.Y >= path.Y+path.H {
 		t.Fatalf("long path must truncate inside the header without moving the action: path=%+v action=%+v", path, action)
 	}
@@ -88,19 +88,18 @@ func TestModelPoolControlsOnlyRenderOnPoolsTab(t *testing.T) {
 	}
 }
 
-func TestCompactAttentionActionsOpenIntendedPR(t *testing.T) {
-	for _, action := range []string{"attnDoDraft", "attnDoFailure"} {
-		t.Run(action, func(t *testing.T) {
+func TestCompactAttentionRowsOpenIntendedPR(t *testing.T) {
+	for _, kind := range []string{"draft", "failure"} {
+		t.Run(kind, func(t *testing.T) {
 			earlier := errorPRView("a/r", 3, "failed-earlier")
 			target := errorPRView("o/r", 7, "failed-target")
 			f := &fakeClient{prs: []engine.PRView{earlier, target}}
-			if action == "attnDoDraft" {
+			if kind == "draft" {
 				d := draft("compact-attention")
 				d.HeadSHA = target.Head
 				f.drafts = []store.Draft{d}
 				f.attempts = []engine.AttemptView{*target.Last}
 			} else {
-				// The earlier PR has no action label matching the target.
 				f.prs[0].Last.ErrorClass = policy.ErrClassProviderRejected
 			}
 			m := NewModel(f)
@@ -108,18 +107,18 @@ func TestCompactAttentionActionsOpenIntendedPR(t *testing.T) {
 				t.Fatal(err)
 			}
 			m.Select("a/r", 3)
-			if action == "attnDoDraft" {
+			if kind == "draft" {
 				m.historyDraft = f.drafts[0].ID
 			}
 			v := ui.NewTester(m.View, 620, 760)
-			if err := v.Click(m.Text(action)); err != nil {
+			if err := v.Click(target.Title); err != nil {
 				t.Fatal(err)
 			}
 			if repo, n := m.Selection(); repo != "o/r" || n != 7 || !m.compactDetail || !v.HasText(m.Text("backToList")) {
-				t.Fatalf("attention action selected %s#%d without showing its compact details: %q", repo, n, v.Texts())
+				t.Fatalf("attention row selected %s#%d without showing its compact details: %q", repo, n, v.Texts())
 			}
-			if action == "attnDoDraft" && m.historyDraft != "" {
-				t.Fatal("draft action left the detail on History")
+			if kind == "draft" && m.historyDraft != "" {
+				t.Fatal("draft row left the detail on History")
 			}
 		})
 	}
@@ -138,7 +137,7 @@ func TestAttentionAccessActionOpensFilteredRepositories(t *testing.T) {
 	}
 	m.repoTab = reposRoutes
 	v := ui.NewTester(m.View, 650, 720)
-	if err := v.Click(m.Text("attnDoAccess")); err != nil {
+	if err := v.Click(repo); err != nil {
 		t.Fatal(err)
 	}
 	if m.ActivePage() != PageRepos || m.repoTab != reposList || m.repoQuery != repo ||
@@ -202,8 +201,8 @@ func TestWorkbenchSidebarRestoresDraggedWidthAfterResize(t *testing.T) {
 		v.Move(x+dx, y)
 		v.Release(x+dx, y)
 	}
-	assertSplit(350)
-	drag(250)
+	assertSplit(380)
+	drag(220)
 	assertSplit(600)
 	v.SetSize(900, 760)
 	assertSplit(440)

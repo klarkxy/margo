@@ -150,7 +150,7 @@ func (m *Model) setupChecklist(c *ui.Context, steps []setupStep) {
 	if len(steps) == 0 || !anySetupStepIncomplete(steps) {
 		return
 	}
-	pal := dohnaPal(c)
+	pal := pal(c)
 	ui.Column(c).
 		Key("setup-checklist").
 		FillWidth().
@@ -158,23 +158,23 @@ func (m *Model) setupChecklist(c *ui.Context, steps []setupStep) {
 		Gap(7).
 		Shrink(0).
 		Draw(func(p *ui.Painter, r ui.Rect) {
-			drawChamferSurface(p, r, 9, pal.Surface, pal.Border, dohnaMagenta, accentTop, 3, false, false, ui.Transparent)
+			drawPanel(p, r, pal.Surface, pal.Border)
 		}).
 		Children(func() {
 			ui.Text(c, m.Text("setupTitle")).FontSize(12).Bold().TextColor(pal.Text)
 			for _, step := range steps {
 				step := step
 				ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-					stateKey, stateColor := "setupStateNotDone", dohnaCoral
+					stateKey, stateColor := "setupStateNotDone", pal.Danger
 					if step.Done {
-						stateKey, stateColor = "setupStateDone", dohnaLime
+						stateKey, stateColor = "setupStateDone", pal.Success
 					} else if step.Pending {
-						stateKey, stateColor = "setupStatePending", pal.Dim
+						stateKey, stateColor = "setupStatePending", pal.TextDim
 					}
-					ui.Text(c, m.Text(stateKey)).FontSize(10).Bold().TextColor(stateColor).Shrink(0).NoWrap()
-					ui.Text(c, m.Text(step.Key)).FontSize(11.5).TextColor(pal.Text).Grow(1).Shrink(1).MinWidth(0).MaxLines(1).Ellipsis("...")
+					ui.Text(c, m.Text(stateKey)).FontSize(12).Bold().TextColor(stateColor).Shrink(0).NoWrap()
+					ui.Text(c, m.Text(step.Key)).FontSize(12).TextColor(pal.Text).Grow(1).Shrink(1).MinWidth(0).MaxLines(1).Ellipsis("...")
 					if !step.Done && step.Go != suggestNone {
-						if dohnaButtonSmall(c, m.suggestionLabel(step.Go), variantSecondary).Clicked() {
+						if uiButtonSmall(c, m.suggestionLabel(step.Go), btnSecondary).Clicked() {
 							m.runSuggestion(step.Go, "", 0)
 						}
 					}

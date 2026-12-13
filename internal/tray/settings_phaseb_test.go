@@ -51,7 +51,7 @@ func TestSettingsTabOrderAndProfessionalLabels(t *testing.T) {
 	view.Frame()
 	texts := strings.Join(view.Texts(), " | ")
 	pos := 0
-	for _, label := range []string{"审查台", "运行记录", "监控仓库", "模型服务", "遥测看板", "系统配置", "审查参数", "触发与调度", "发布", "通用"} {
+	for _, label := range []string{"审查", "仓库", "模型", "用量", "设置", "审查默认值", "调度与额度", "发布", "通用"} {
 		next := strings.Index(texts[pos:], label)
 		if next < 0 {
 			t.Fatalf("tab missing or out of order %q in %q", label, texts)
@@ -154,7 +154,7 @@ func TestProbeProviderRendersResults(t *testing.T) {
 		return !loading && len(models) == 1
 	})
 	view := ui.NewTester(m.View, 1180, 1100)
-	for _, text := range []string{m.Text("probePassed"), "SYS"} {
+	for _, text := range []string{m.Text("probePassed"), m.Text("probeSystem")} {
 		if !view.HasText(text) {
 			t.Fatalf("probe result missing %q in %q", text, view.Texts())
 		}
@@ -291,14 +291,14 @@ func TestReposPageAuthorRolesFoldedUnderMoreRules(t *testing.T) {
 	m.repoTab = reposScope
 	view := ui.NewTester(m.View, 1180, 900)
 	if view.HasText(m.Text("cfgAuthors")) {
-		t.Fatal("author roles should be folded under More Rules by default")
+		t.Fatal("author roles should be folded under Advanced by default")
 	}
-	if err := view.Click(m.Text("customToggle")); err != nil {
-		t.Fatalf("click More Rules toggle: %v", err)
+	if err := view.Click(m.Text("advancedToggle")); err != nil {
+		t.Fatalf("click Advanced toggle: %v", err)
 	}
 	view.Frame()
 	if !view.HasText(m.Text("cfgAuthors")) {
-		t.Fatalf("author roles missing after expanding More Rules: %q", view.Texts())
+		t.Fatalf("author roles missing after expanding Advanced: %q", view.Texts())
 	}
 }
 
@@ -323,18 +323,18 @@ func TestProviderTemplateCancelResetsDraft(t *testing.T) {
 	}
 }
 
-func TestInvalidModelSelectionNotDuplicatedInTickerOnModelSubpage(t *testing.T) {
+func TestInvalidModelSelectionNotDuplicatedInStatusBarOnModelSubpage(t *testing.T) {
 	cfg := store.DefaultConfig()
 	cfg.Providers = []store.ProviderConfig{{Name: "magpie"}}
 	cfg.Model = "klarkxy/deepseek-v4.1-flash"
 	m, _ := phaseBFixture(t, cfg)
 	m.SetConfigSubPage(ConfigSubModel)
-	if got := m.tickerError("", nil); got != "" {
-		t.Fatalf("expected tickerError empty on ConfigSubModel, got %q", got)
+	if got := m.statusBarError("", nil); got != "" {
+		t.Fatalf("expected statusBarError empty on ConfigSubModel, got %q", got)
 	}
 	m.SetActivePage(PageWorkbench)
-	if got := m.tickerError("", nil); got == "" {
-		t.Fatal("expected tickerError to surface invalid model notice on workbench")
+	if got := m.statusBarError("", nil); got == "" {
+		t.Fatal("expected statusBarError to surface invalid model notice on workbench")
 	}
 }
 
@@ -390,7 +390,7 @@ func TestModelSettingsProbeDetailsFoldedUntilExpanded(t *testing.T) {
 		return !loading && len(models) == 1
 	})
 	view := ui.NewTester(m.View, 1180, 1100)
-	if !view.HasText(m.Text("probePassed")) || !view.HasText("SYS") {
+	if !view.HasText(m.Text("probePassed")) || !view.HasText(m.Text("probeSystem")) {
 		t.Fatalf("expected active protocol probe summary, got %q", view.Texts())
 	}
 	if view.HasText("anthropic unsupported") {

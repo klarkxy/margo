@@ -168,8 +168,8 @@ func TestNotificationDraftShowsUnpublishedFindingDetails(t *testing.T) {
 			t.Errorf("focused draft is missing %q", detail)
 		}
 	}
-	if _, ok := tt.AccessByRole(ui.RoleButton, m.Text("keepBtn")); ok {
-		t.Error("focused draft exposes a keep action")
+	if _, ok := tt.AccessByRole(ui.RoleCheckBox, m.Text("publish")); ok {
+		t.Error("focused draft exposes a publish-toggle action")
 	}
 	skipped := m.Text("skippedBtn")
 	count := 0
@@ -296,7 +296,7 @@ func TestNotificationAttemptPRShowsGitHubLinkWithoutPullRecord(t *testing.T) {
 	tt := ui.NewTester(func(c *ui.Context) {
 		m.detail(c, groups, groups)
 	}, 1180, 760)
-	if _, ok := tt.AccessByRole(ui.RoleLink, m.Text("openGitHub")+" ->"); !ok {
+	if _, ok := tt.AccessByRole(ui.RoleLink, m.Text("openGitHub")); !ok {
 		t.Error("attempt-only PR is missing its GitHub link")
 	}
 }

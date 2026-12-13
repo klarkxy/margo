@@ -97,6 +97,15 @@ func waitForRepoConfigSave(t *testing.T, redraw <-chan struct{}) {
 	}
 }
 
+func testerHasPlaceholder(view *ui.Tester, placeholder string) bool {
+	for _, a := range view.AccessAll() {
+		if a.Role == ui.RoleTextField && a.Placeholder == placeholder {
+			return true
+		}
+	}
+	return false
+}
+
 func TestReposPageShowsEffectiveDiscoveredStateAndMaterializesExclude(t *testing.T) {
 	m, f := reposPageEffectiveFixture(t)
 	tester := ui.NewTester(m.View, 1180, 760)
@@ -112,27 +121,35 @@ func TestReposPageShowsEffectiveDiscoveredStateAndMaterializesExclude(t *testing
 	if !tester.HasText(fmt.Sprintf(m.Text("repoListCount"), 1, 1)) || tester.HasText(m.Text("cfgOwnersHint")) {
 		t.Fatalf("repository list should show count and keep owner fields in scope: %q", tester.Texts())
 	}
-	if err := tester.Click(m.Text("cfgWho")); err != nil {
+	if err := tester.Click(m.Text("repoDiscoveryTab")); err != nil {
 		t.Fatal(err)
 	}
 	tester.Frame()
 	if !tester.HasText(m.Text("cfgOwners")) || !tester.HasText(m.Text("cfgOwnersHint")) {
 		t.Fatalf("owner field missing: %q", tester.Texts())
 	}
-	if err := tester.Click(m.Text("repoListTab")); err != nil {
-		t.Fatal(err)
+	var listTab *ui.AccessInfo
+	for _, a := range tester.AccessAll() {
+		if a.Role == ui.RoleTab && a.Name == m.Text("repoListTab") && (listTab == nil || a.Bounds.Y > listTab.Bounds.Y) {
+			copy := a
+			listTab = &copy
+		}
 	}
+	if listTab == nil {
+		t.Fatalf("repository list tab missing: %q", tester.Texts())
+	}
+	tester.ClickAt(listTab.Bounds.X+listTab.Bounds.W/2, listTab.Bounds.Y+listTab.Bounds.H/2)
 	tester.Frame()
-	if exactTextCount(tester.Texts(), "+ "+m.Text("cfgAddRepo")) != 0 {
+	if testerHasPlaceholder(tester, "owner/repo") {
 		t.Fatalf("manual repository form should start collapsed: %q", tester.Texts())
 	}
-	if err := tester.Click("+"); err != nil {
-		t.Fatalf("open manual repository form: %v", err)
+	if err := tester.Click(m.Text("manualAddToggle")); err != nil {
+		t.Fatalf("open manual repository form: %v in %q", err, tester.Texts())
 	}
-	if exactTextCount(tester.Texts(), "+ "+m.Text("cfgAddRepo")) == 0 {
+	if !testerHasPlaceholder(tester, "owner/repo") {
 		t.Fatalf("manual repository form did not open: %q", tester.Texts())
 	}
-	if err := tester.Click("-"); err != nil {
+	if err := tester.Click(m.Text("cancel")); err != nil {
 		t.Fatalf("close manual repository form: %v", err)
 	}
 	if len(m.cfgForm.Repos) != 0 {

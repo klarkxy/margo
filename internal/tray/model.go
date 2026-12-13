@@ -438,7 +438,6 @@ type Model struct {
 	modelTab          int
 	telemetryTab      int
 	lastSettingsSub   int
-	lastReviewMode    int
 	historyDraft      string
 	activePage        int
 	cfgSubPage        int
@@ -455,11 +454,9 @@ type Model struct {
 	enqueueSuccess    string
 
 	enqueuePR              string
-	enqueueModel           string
-	enqueueEffort          string
+	enqueueEffortIdx       int
 	enqueueFull            bool
 	enqueueAdvOpen         bool
-	enqueueModeIdx         int
 	enqueueIntensityIdx    int
 	enqueueFormSession     uint64 // Binds form results to one visible form session.
 	enqueueFormRevision    uint64 // Owned by the view; async results are handed back under mu.
@@ -469,16 +466,19 @@ type Model struct {
 	enqueueInFlight        bool
 	enqueueResult          *manualEnqueueResult
 	rerunIntensityIdx      int
+	rerunIntensityPR       string
 	selectedEnqRepo        string
 	manualRepoOpen         bool
 	customProvOpen         bool
 	providerAddAdvanced    bool
 	customLabelOpen        bool
 	advRepoRulesOpen       bool
-	doctorOpen             bool
 	poolAddOpen            bool
 	routeAddOpen           bool
 	routeEditing           map[string]bool
+	runPreviewRepo         string
+	runPreviewAuthor       string
+	runPreviewRoleIdx      int
 
 	cfgFormInit       bool
 	cfgDirty          bool
@@ -496,7 +496,8 @@ type Model struct {
 	cfgActiveFields   map[string]*cfgFieldEdit
 	cfgDiscardPressed bool
 	confirmReload     bool
-	advTimeoutsOpen   bool
+	advReviewOpen     bool
+	advPollingOpen    bool
 	confirmAutoPost   *autoPostConfirmation
 
 	confirmation       *publishConfirmation
@@ -510,6 +511,8 @@ type Model struct {
 	postFeedbackNumber int
 
 	OnEvents      func([]Event)
+	OnThemeChange func(int)
+	OpenPath      func(string) error
 	pendingEvents []Event
 
 	providerStatuses       []api.ProviderStatus
@@ -571,8 +574,8 @@ func NewModel(client Client) *Model {
 		expanded:                  map[string]bool{},
 		activePage:                PageWorkbench,
 		cfgSubPage:                ConfigSubModel,
-		themeMode:                 2,
-		sidebarWidth:              350,
+		themeMode:                 0,
+		sidebarWidth:              380,
 	}
 }
 

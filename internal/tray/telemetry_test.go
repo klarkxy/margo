@@ -3,7 +3,6 @@ package tray
 import (
 	"context"
 	"errors"
-	"image"
 	"strings"
 	"testing"
 	"time"
@@ -11,7 +10,6 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/llm"
-	"github.com/klarkxy/margo/internal/store"
 )
 
 func TestTelemetryKPIScopeAndLabels(t *testing.T) {
@@ -190,153 +188,16 @@ func TestTelemetryFreshnessStaleAndRecovery(t *testing.T) {
 	}
 }
 
-func TestDoctorRowMetaIncludesProtocolTimeAndSanitizedError(t *testing.T) {
-	f := &fakeClient{status: api.Status{Language: "en"}}
-	m := NewModel(f)
-	if _, err := m.Refresh(context.Background()); err != nil {
-		t.Fatalf("refresh: %v", err)
-	}
-
-	checked := time.Date(2026, 12, 6, 15, 4, 5, 0, time.UTC)
-	proto, checkedAt, errSummary := m.doctorRowMeta(store.DoctorResult{
-		Provider:  "openai",
-		Model:     "gpt-5",
-		Protocol:  llm.ProtocolOpenAIResponses,
-		CheckedAt: checked,
-		Error:     "tool check: Bearer sk-secret1234567890abcdef failed\nstack trace",
-	})
-	if proto != llm.ProtocolOpenAIResponses {
-		t.Fatalf("proto = %q, want %q", proto, llm.ProtocolOpenAIResponses)
-	}
-	wantTime := checked.Local().Format("2006-01-02 15:04:05")
-	if !strings.Contains(checkedAt, wantTime) {
-		t.Fatalf("checkedAt = %q, want %q", checkedAt, wantTime)
-	}
-	if strings.Contains(errSummary, "sk-secret1234567890abcdef") || !strings.Contains(errSummary, "[REDACTED]") {
-		t.Fatalf("errSummary not sanitized: %q", errSummary)
-	}
-
-	proto2, checkedAt2, errSummary2 := m.doctorRowMeta(store.DoctorResult{})
-	if proto2 != "--" || checkedAt2 != "Probe time unknown" || errSummary2 != "" {
-		t.Fatalf("zero doctorRowMeta = (%q, %q, %q)", proto2, checkedAt2, errSummary2)
-	}
-}
-
-func imageHasApproxRGB(img *image.RGBA, r, g, b uint8) bool {
-	diff := func(a, b uint8) uint8 {
-		if a > b {
-			return a - b
-		}
-		return b - a
-	}
-	for i := 0; i < len(img.Pix); i += 4 {
-		if img.Pix[i+3] < 200 {
-			continue
-		}
-		if diff(img.Pix[i], r) <= 4 && diff(img.Pix[i+1], g) <= 4 && diff(img.Pix[i+2], b) <= 4 {
-			return true
+func TestTelemetryTabsOmitModelProbes(t *testing.T) {
+	m := NewModel(&fakeClient{status: api.Status{Language: "en"}})
+	m.navigate(navTelemetry)
+	view := ui.NewTester(m.View, 1180, 760)
+	for _, key := range []string{"usageTab", "uLocalResources"} {
+		if !view.HasText(m.Text(key)) {
+			t.Fatalf("usage page missing tab %q: %q", m.Text(key), view.Texts())
 		}
 	}
-	return false
-}
-
-func TestTelemetryDoctorPanelCollapsedHighlightAndEmptyState(t *testing.T) {
-	newModel := func() *Model {
-		m := NewModel(&fakeClient{status: api.Status{Language: "en"}})
-		if _, err := m.Refresh(context.Background()); err != nil {
-			t.Fatalf("refresh: %v", err)
-		}
-		return m
+	if view.HasText(m.Text("ovDoctorHealth")) {
+		t.Fatalf("usage page still exposes the removed probes tab: %q", view.Texts())
 	}
-
-	t.Run("collapsed failure highlights coral and expands on click", func(t *testing.T) {
-		m := newModel()
-		metrics := api.Metrics{
-			Doctor: []store.DoctorResult{
-				{Provider: "openai", Model: "gpt-5", SystemOK: true, ToolsOK: true, CacheOK: true},
-				{Provider: "anthropic", Model: "claude-sonnet", SystemOK: true, ToolsOK: false, CacheOK: true, Error: "tool check failed"},
-			},
-		}
-		view := ui.NewTester(func(c *ui.Context) {
-			m.telemetryDoctorPanel(c, darkPalette, metrics)
-		}, 700, 320)
-		if !view.HasText("2 probes · 1 failed") {
-			t.Fatalf("collapsed failure summary missing: %v", view.Texts())
-		}
-		if view.HasText("gpt-5") {
-			t.Fatal("probe cards should stay hidden while collapsed")
-		}
-		img := view.Image()
-		if !imageHasApproxRGB(img, 0xFF, 0x2E, 0x55) {
-			t.Fatal("collapsed failure panel should render coral accent/summary highlight")
-		}
-		if imageHasApproxRGB(img, 0x2B, 0xFF, 0x88) {
-			t.Fatal("collapsed failure panel should not render lime accent")
-		}
-		if err := view.Click("2 probes · 1 failed"); err != nil {
-			t.Fatalf("expand doctor panel: %v", err)
-		}
-		if !m.doctorOpen || !view.HasText("gpt-5") || !view.HasText("claude-sonnet") {
-			t.Fatalf("clicking summary did not expand probe cards: open=%v texts=%v", m.doctorOpen, view.Texts())
-		}
-	})
-
-	t.Run("collapsed healthy uses lime accent without coral", func(t *testing.T) {
-		m := newModel()
-		metrics := api.Metrics{
-			Doctor: []store.DoctorResult{
-				{Provider: "openai", Model: "gpt-5", SystemOK: true, ToolsOK: true, CacheOK: true},
-			},
-		}
-		view := ui.NewTester(func(c *ui.Context) {
-			m.telemetryDoctorPanel(c, darkPalette, metrics)
-		}, 700, 260)
-		if !view.HasText("1 probes") {
-			t.Fatalf("collapsed healthy summary missing: %v", view.Texts())
-		}
-		img := view.Image()
-		if !imageHasApproxRGB(img, 0x2B, 0xFF, 0x88) {
-			t.Fatal("healthy panel should render lime accent")
-		}
-		if imageHasApproxRGB(img, 0xFF, 0x2E, 0x55) {
-			t.Fatal("healthy collapsed panel should not render coral highlight")
-		}
-	})
-
-	t.Run("empty doctor has no collapsible toggle", func(t *testing.T) {
-		m := newModel()
-		view := ui.NewTester(func(c *ui.Context) {
-			m.telemetryDoctorPanel(c, darkPalette, api.Metrics{})
-		}, 700, 200)
-		if !view.HasText(m.Text("ovDoctorHealth")) || !view.HasText(m.Text("ovNoDoctor")) {
-			t.Fatalf("empty doctor panel texts = %v", view.Texts())
-		}
-		if view.HasText("0 probes") {
-			t.Fatal("empty doctor panel should not render 0 probes summary")
-		}
-		for _, node := range view.AccessAll() {
-			if node.Role == ui.RoleButton {
-				t.Fatalf("empty doctor panel should not render an expandable button: %+v", node)
-			}
-		}
-	})
-
-	t.Run("empty doctor with error highlights coral without toggle", func(t *testing.T) {
-		m := newModel()
-		view := ui.NewTester(func(c *ui.Context) {
-			m.telemetryDoctorPanel(c, darkPalette, api.Metrics{DoctorError: "probe timeout"})
-		}, 700, 200)
-		if !view.HasText("probe timeout") || view.HasText(m.Text("ovNoDoctor")) {
-			t.Fatalf("empty doctor error texts = %v", view.Texts())
-		}
-		img := view.Image()
-		if !imageHasApproxRGB(img, 0xFF, 0x2E, 0x55) || imageHasApproxRGB(img, 0x2B, 0xFF, 0x88) {
-			t.Fatal("empty doctor error panel should highlight coral instead of lime")
-		}
-		for _, node := range view.AccessAll() {
-			if node.Role == ui.RoleButton {
-				t.Fatalf("empty doctor error panel should not render an expandable button: %+v", node)
-			}
-		}
-	})
 }

@@ -77,13 +77,13 @@ func TestNavWorkbenchBadgeEqualsAttentionCount(t *testing.T) {
 		{Repo: "o/r", Number: 8, Badge: BadgePending, HasDraft: true},
 		{Repo: "o/r", Number: 9, Badge: BadgeRunning},
 	}}}
-	tt := ui.NewTester(func(c *ui.Context) { m.navBar(c, groups, nil) }, 800, 90)
+	tt := ui.NewTester(func(c *ui.Context) { m.primaryNav(c, groups, nil, 44) }, 800, 90)
 	if got := exactTextCount(tt.Texts(), "2"); got != 1 {
 		t.Fatalf("attention count 2 appears %d times: %q", got, tt.Texts())
 	}
 
 	runningOnly := []RepoGroup{{Repo: "o/r", Items: []PRItem{{Repo: "o/r", Number: 9, Badge: BadgeRunning}}}}
-	tt = ui.NewTester(func(c *ui.Context) { m.navBar(c, runningOnly, nil) }, 800, 90)
+	tt = ui.NewTester(func(c *ui.Context) { m.primaryNav(c, runningOnly, nil, 44) }, 800, 90)
 	for _, text := range tt.Texts() {
 		if text == "1" || text == "2" {
 			t.Fatalf("running work contributes to the attention badge: %q", tt.Texts())
@@ -168,7 +168,7 @@ func TestTooltipUsesSingleAttentionCount(t *testing.T) {
 func TestSidebarInboxRendersGroupsLinesAndEmptyState(t *testing.T) {
 	m := &Model{status: api.Status{Language: "en"}}
 	m.SetWindowVisible(true)
-	tt := ui.NewTester(func(c *ui.Context) { m.sidebarInbox(c, attentionInboxFixture(), nil, nil) }, 420, 700)
+	tt := ui.NewTester(func(c *ui.Context) { m.sidebarInbox(c, attentionInboxFixture(), nil) }, 420, 700)
 	for _, key := range []string{"attnFailed", "attnPublish", "attnDraft", "attnAccess", "attnPublishLine"} {
 		if !tt.HasText(m.Text(key)) {
 			t.Fatalf("inbox missing %s (%q): %q", key, m.Text(key), tt.Texts())
@@ -183,25 +183,19 @@ func TestSidebarInboxRendersGroupsLinesAndEmptyState(t *testing.T) {
 		t.Fatalf("zero-finding draft line = %q, want %q", got, m.Text("attnDraftNone"))
 	}
 
-	empty := ui.NewTester(func(c *ui.Context) { m.sidebarInbox(c, nil, nil, nil) }, 420, 240)
+	empty := ui.NewTester(func(c *ui.Context) { m.sidebarInbox(c, nil, nil) }, 420, 240)
 	if !empty.HasText(m.Text("inboxEmpty")) {
 		t.Fatalf("empty inbox missing message: %q", empty.Texts())
 	}
 }
 
-func TestInboxActiveStripOpensRunningRecords(t *testing.T) {
+func TestInboxOmitsActiveStrip(t *testing.T) {
 	m := &Model{status: api.Status{Language: "en"}}
-	running := testRunningAttempt("run", "o/r", 7)
 	queued := testPRView("o/r", 8)
 	queued.Action = policy.ActionRun
-	tt := ui.NewTester(func(c *ui.Context) { m.sidebarInbox(c, nil, []engine.AttemptView{running}, []engine.PRView{queued}) }, 420, 240)
-	rect, ok := tt.Find(fmt.Sprintf(m.Text("inboxActive"), 1, 1))
-	if !ok {
-		t.Fatalf("active strip missing: %q", tt.Texts())
-	}
-	tt.ClickAt(rect.X+rect.W/2, rect.Y+rect.H/2)
-	if m.WBMode() != wbModeJobs || m.queueFilter != 1 {
-		t.Fatalf("active strip opened mode=%d filter=%d, want records mode with running filter", m.WBMode(), m.queueFilter)
+	tt := ui.NewTester(func(c *ui.Context) { m.sidebarInbox(c, nil, []engine.PRView{queued}) }, 420, 240)
+	if tt.HasText(fmt.Sprintf(m.Text("inboxActive"), 0, 1)) {
+		t.Fatalf("inbox still renders the removed active strip: %q", tt.Texts())
 	}
 }
 
@@ -237,11 +231,11 @@ func TestRetryAllMovedFromTopBarToFailedGroupHeader(t *testing.T) {
 	if _, err := m.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	header := ui.NewTester(func(c *ui.Context) { m.attentionGroupHeader(c, AttentionFailed, canRetryPR(view)) }, 420, 60)
+	header := ui.NewTester(func(c *ui.Context) { m.attentionGroupHeader(c, AttentionFailed, canRetryPR(view), 1) }, 420, 60)
 	if _, ok := header.AccessByRole(ui.RoleButton, m.Text("retryAll")); !ok {
 		t.Fatalf("failed group header does not offer retryAll: %q", header.Texts())
 	}
-	top := ui.NewTester(func(c *ui.Context) { m.topBar(c, api.Status{Language: "en"}, true, "") }, 900, 80)
+	top := ui.NewTester(func(c *ui.Context) { m.topBar(c, api.Status{Language: "en"}, true, "", nil) }, 900, 80)
 	if top.HasText(m.Text("retryAll")) {
 		t.Fatalf("top bar still offers retryAll: %q", top.Texts())
 	}
@@ -258,7 +252,7 @@ func TestAttentionOrdersSameActionByRecency(t *testing.T) {
 	}
 }
 
-func TestWorkbenchOffersAllActionsOnOnePRWithoutPublishingOnClick(t *testing.T) {
+func TestWorkbenchAggregatesAttentionKindsWithoutInlineActions(t *testing.T) {
 	pending, open := draft("pending-draft"), draft("open-draft")
 	pending.HeadSHA, open.HeadSHA = "previous-head", "head"
 	pending.PublishIntent = &store.PublishIntent{ID: "receipt-to-check"}
@@ -277,40 +271,36 @@ func TestWorkbenchOffersAllActionsOnOnePRWithoutPublishingOnClick(t *testing.T) 
 	got := attentionItems(m.groupsFor(attempts, prs, drafts), status.RepoAccess)
 	if len(got) != 1 || got[0].Kind != AttentionPublish ||
 		!slices.Equal(got[0].Secondary, []AttentionKind{AttentionDraft, AttentionFailed}) {
-		t.Fatalf("expected one PR with three actions: %+v", got)
+		t.Fatalf("expected one PR with three attention kinds: %+v", got)
 	}
-	tt := ui.NewTester(m.View, 1180, 760)
-	for _, key := range []string{"attnDoPublish", "attnDoDraft", "suggestModel", "errClass_provider_rejected", "retryAll"} {
+
+	tt := ui.NewTester(func(c *ui.Context) { m.attentionCard(c, got[0], false) }, 520, 150)
+	for _, key := range []string{"attnDoPublish", "attnDoDraft", "attnDoFailure"} {
+		if tt.HasText(m.Text(key)) {
+			t.Fatalf("attention row still renders removed inline action %s: %q", key, tt.Texts())
+		}
+	}
+	for _, key := range []string{"attnDraft", "attnFailed"} {
 		if !tt.HasText(m.Text(key)) {
-			t.Fatalf("aggregated workbench missing %s (%q): %q", key, m.Text(key), tt.Texts())
+			t.Fatalf("attention row missing kind badge %s (%q): %q", key, m.Text(key), tt.Texts())
 		}
 	}
-	const ref = "o/r#7"
-	click := func(label string) {
-		t.Helper()
-		rect, ok := tt.Find(label)
-		if !ok {
-			t.Fatalf("missing action %q: %q", label, tt.Texts())
-		}
-		tt.ClickAt(rect.X+rect.W/2, rect.Y+rect.H/2)
+	rect, ok := tt.Find("o/r#7")
+	if !ok {
+		t.Fatalf("attention row missing PR ref: %q", tt.Texts())
 	}
-	click(m.Text("attnDoDraft"))
+	tt.ClickAt(rect.X+rect.W/2, rect.Y+rect.H/2)
 	if repo, number := m.Selection(); repo != "o/r" || number != 7 {
-		t.Fatalf("draft action did not select %s: %s#%d", ref, repo, number)
+		t.Fatalf("attention click selected %s#%d", repo, number)
 	}
-	click(m.Text("attnDoPublish"))
-	waitPhaseB(t, func() bool {
-		opened, id, _, _ := m.ConfirmState()
-		return opened && id == pending.ID
-	})
-	if confirm := m.publishState(); confirm == nil || confirm.intentID != pending.PublishIntent.ID {
-		t.Fatalf("expected to preview the stored intent: %#v", confirm)
+	if opened, id, _, _ := m.ConfirmState(); opened || id != "" {
+		t.Fatalf("attention click opened publish confirmation %q", id)
 	}
 	f.mu.Lock()
 	postCalls, reconciling := f.postCalls, len(f.reconciled)
 	f.mu.Unlock()
 	if postCalls != 0 || reconciling != 0 {
-		t.Fatalf("preview unexpectedly wrote a review: post=%d reconcile=%d", postCalls, reconciling)
+		t.Fatalf("attention click wrote a review: post=%d reconcile=%d", postCalls, reconciling)
 	}
 }
 
@@ -358,10 +348,8 @@ func TestWorkbenchRetryAllOnlyRerunsRetryableReviewFailures(t *testing.T) {
 			}
 			tt := ui.NewTester(m.View, 1180, 1500)
 			texts := tt.Texts()
-			for _, label := range []string{"errPublish_failed", "errClass_refused", "attnAccess"} {
-				if !tt.HasText(m.Text(label)) {
-					t.Fatalf("missing attention %q: %q", label, texts)
-				}
+			if !tt.HasText(m.Text("attnAccess")) {
+				t.Fatalf("missing access attention: %q", texts)
 			}
 			for _, pr := range f.prs[:3] {
 				if canRetryAttempt(*pr.Last, pr) {
@@ -387,11 +375,10 @@ func TestWorkbenchRetryAllOnlyRerunsRetryableReviewFailures(t *testing.T) {
 				}
 				return
 			}
-			failedAt := slices.Index(texts, m.Text("attnFailed"))
 			retryAt := slices.Index(texts, m.Text("retryAll"))
-			accessAt := slices.Index(texts, m.Text("attnAccess"))
-			if failedAt < 0 || retryAt <= failedAt || accessAt <= retryAt {
-				t.Fatalf("expected Retry All under Failed reviews, before Repository access issues: %q", texts)
+			accessAt := slices.Index(texts, "access/r")
+			if retryAt < 0 || accessAt <= retryAt {
+				t.Fatalf("expected Retry All before Repository access issues: %q", texts)
 			}
 			tt.ClickAt(retry.X+retry.W/2, retry.Y+retry.H/2)
 			waitPhaseB(t, func() bool {
