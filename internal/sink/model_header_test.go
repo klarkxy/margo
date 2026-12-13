@@ -13,6 +13,9 @@ func TestGitHubReviewCompactAttribution(t *testing.T) {
 		{"magpie/klarkxy/deepseek-v4.1-flash", "", "deepseek-v4.1-flash"},
 		{"//vendor/model", "  ", "model"},
 		{"model", "high", "model high"},
+		{" remote-magpie/deepseek-v4.1-flash///  ", " medium ", "deepseek-v4.1-flash medium"},
+		{"provider/ ", "", "provider"},
+		{"  ", "high", "effort high"},
 	} {
 		d := store.Draft{HeadSHA: "6fc2327abcdef", Model: tc.model, Effort: tc.effort}
 		body, _, _, _ := GitHubReview(d, nil, nil)

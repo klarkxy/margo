@@ -413,8 +413,12 @@ func GitHubReview(d store.Draft, drop map[string]bool, commentIDs map[string]int
 	summary := fmt.Sprintf(labels.summaryFormat, shortSHA(d.HeadSHA), len(posted), inlineCount, resolvedCount)
 	reviewer := "Reviewer: [Margo](" + margoRepoURL + ")"
 	// Provider and group names belong to routing, not public attribution.
-	model := strings.TrimSpace(d.Model[strings.LastIndexByte(d.Model, '/')+1:])
+	selection := strings.TrimRight(strings.TrimSpace(d.Model), "/")
+	model := strings.TrimSpace(selection[strings.LastIndexByte(selection, '/')+1:])
 	effort := strings.TrimSpace(d.Effort)
+	if model == "" && effort != "" {
+		effort = "effort " + effort
+	}
 	if attribution := strings.TrimSpace(model + " " + effort); attribution != "" {
 		reviewer += " (" + attribution + ")"
 	}

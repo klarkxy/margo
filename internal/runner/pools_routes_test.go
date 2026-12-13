@@ -3,6 +3,8 @@ package runner
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -10,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/klarkxy/margo/internal/diff"
+	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/secret"
 	"github.com/klarkxy/margo/internal/source"
@@ -112,12 +115,15 @@ index 0000000..1111111
 
 	// Second run when primary breaker is marked open: primary receives ZERO new requests!
 	beforePrimary := primaryCalls.Load()
+	cfg.Models = map[string]store.ModelSettings{"backup/glm-5.3-flash": {Effort: "medium"}}
 	stderr.Reset()
 	res2, err := ExecuteReview(context.Background(), cfg, ReviewOptions{
-		Model:       "@daily",
-		Plan:        "groups",
-		ModelSource: "route feicraft",
-		Stderr:      &stderr,
+		Effort:       "high",
+		EffortSource: "flag",
+		Model:        "@daily",
+		Plan:         "groups",
+		ModelSource:  "route feicraft",
+		Stderr:       &stderr,
 		IsEndpointHealthy: func(model string) bool {
 			return model != "primary/deepseek-v4.1-flash"
 		},
@@ -128,7 +134,72 @@ index 0000000..1111111
 	if primaryCalls.Load() != beforePrimary {
 		t.Fatalf("primary received %d calls while marked unhealthy, want 0 new calls", primaryCalls.Load()-beforePrimary)
 	}
+	if res2.Effort != "high" {
+		t.Fatalf("explicit effort lost: %q", res2.Effort)
+	}
 	if res2.Model != "backup/glm-5.3-flash" {
 		t.Fatalf("res2.Model = %q", res2.Model)
+	}
+}
+
+func TestPreparePRReviewRecordsSelectedMemberEffort(t *testing.T) {
+	t.Cleanup(store.SetConfigDirForTest(t.TempDir()))
+	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
+	secret.UseMemoryForTest(t)
+	llm.ResetPoolCursorsForTest()
+	local, base, head := setupReviewPRRepo(t)
+	var primary, backup atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/o/r/pulls/7":
+			fmt.Fprintf(w, `{"number":7,"state":"open","user":{"login":"reviewer"},"head":{"sha":%q},"base":{"sha":%q,"ref":"main"}}`, head, base)
+		case "/v1/chat/completions":
+			var payload struct {
+				Model  string `json:"model"`
+				Effort string `json:"reasoning_effort"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Error(err)
+			}
+			if payload.Model == "primary" {
+				primary.Add(1)
+				if payload.Effort != "low" {
+					t.Errorf("primary effort: %q", payload.Effort)
+				}
+				http.Error(w, "unavailable", http.StatusBadRequest)
+				return
+			}
+			backup.Add(1)
+			if payload.Model != "backup" || payload.Effort != "medium" {
+				t.Errorf("unexpected backup request: %+v", payload)
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprintln(w, `data: {"choices":[{"delta":{"content":"{\"findings\":[]}"}}]}`)
+			fmt.Fprint(w, "\ndata: [DONE]\n\n")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	cfg := store.DefaultConfig()
+	cfg.Repos = []store.RepoConfig{{Name: "o/r", Path: local}}
+	cfg.Providers = []store.ProviderConfig{{Name: "test", Protocol: store.ProtocolOpenAIChat, BaseURL: server.URL + "/v1"}}
+	cfg.Model, cfg.Effort, cfg.Plan = "@daily", "high", "groups"
+	cfg.Pools = map[string]store.PoolConfig{"daily": {Strategy: store.PoolStrategyFailover, Models: []string{"test/primary", "test/backup"}}}
+	cfg.Models = map[string]store.ModelSettings{"test/primary": {Effort: "low"}, "test/backup": {Effort: "medium"}}
+	db := openBookLedger(t)
+	result, err := reviewPRForTest(t.Context(), Deps{Config: cfg, Ledger: db, GitHub: &gh.Client{BaseURL: server.URL, HTTP: server.Client()}}, PRRequest{Owner: "o", Repo: "r", Number: 7})
+	if err != nil {
+		t.Fatal(err)
+	}
+	draft, err := db.LoadDraft(result.Draft.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if primary.Load() == 0 || backup.Load() == 0 {
+		t.Fatalf("expected failover: %d / %d calls", primary.Load(), backup.Load())
+	}
+	if draft.Model != "test/backup" || draft.Effort != "medium" || result.Effort != "medium" || result.Review.Effort != "medium" {
+		t.Fatalf("actual backup requested medium, got draft %s %s and result effort %q", draft.Model, draft.Effort, result.Effort)
 	}
 }

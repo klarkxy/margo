@@ -612,7 +612,7 @@ func TestGitHubReviewHeaderLines(t *testing.T) {
 	d.Effort = "high"
 	body, _, _, _ = GitHubReview(d, nil, nil)
 	lines = strings.Split(body, "\n")
-	if lines[2] != "Reviewer: [Margo](https://github.com/klarkxy/margo) (high) @ `abcdef1`" {
+	if lines[2] != "Reviewer: [Margo](https://github.com/klarkxy/margo) (effort high) @ `abcdef1`" {
 		t.Fatalf("effort-only header line:\n%s", strings.Join(lines[:5], "\n"))
 	}
 }
