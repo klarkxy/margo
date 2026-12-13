@@ -35,45 +35,6 @@ func (w *Watcher) AccessBlocked(repo string) bool {
 	return w.repoAccess[strings.ToLower(repo)].Blocked
 }
 
-func (w *Watcher) BlockedRepos() []string {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	var repos []string
-	for repo, status := range w.repoAccess {
-		if status.Blocked {
-			repos = append(repos, repo)
-		}
-	}
-	return repos
-}
-
-func (w *Watcher) UnclaimableRepos() []string {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	var repos []string
-	for repo := range w.pendingReconcile {
-		repos = append(repos, repo)
-	}
-	for repo, status := range w.repoAccess {
-		if status.Blocked && !w.pendingReconcile[repo] {
-			repos = append(repos, repo)
-		}
-	}
-	holdUntilAccessible := func(repo string) {
-		status := w.repoAccess[repo]
-		if !w.pendingReconcile[repo] && !status.Blocked && status.ReadPulls != gh.AccessAvailable && status.WriteReview != gh.AccessAvailable {
-			repos = append(repos, repo)
-		}
-	}
-	for repo := range w.vanishedPrivate {
-		holdUntilAccessible(repo)
-	}
-	for repo := range w.vanishedUnknown {
-		holdUntilAccessible(repo)
-	}
-	return repos
-}
-
 func (w *Watcher) WriteReviewAvailable(owner, repo string) bool {
 	w.mu.Lock()
 	status := w.repoAccess[strings.ToLower(owner+"/"+repo)]

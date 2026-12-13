@@ -81,10 +81,6 @@ func echoTool() ToolDef {
 	}
 }
 
-func doctorChecks(ctx context.Context, provider Provider, model, protocol string) store.DoctorResult {
-	return doctorChecksWithOptions(ctx, provider, model, protocol, true)
-}
-
 func doctorChecksWithOptions(ctx context.Context, provider Provider, model, protocol string, checkCache bool) store.DoctorResult {
 	result := store.DoctorResult{Provider: provider.Name, Model: model, Protocol: protocol, CheckedAt: time.Now().UTC()}
 	p := provider

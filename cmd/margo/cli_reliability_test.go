@@ -24,7 +24,7 @@ func TestListToolModelsSupportsStandardOpenAIProvider(t *testing.T) {
 			{Name: "deepseek", BaseURL: srv.URL + "/v1", APIKeyEnv: "TEST_DEEPSEEK_KEY"},
 		},
 	}
-	models, err := listToolModels(context.Background(), cfg)
+	models, err := listToolModelsFiltered(context.Background(), cfg, "", "")
 	if err != nil {
 		t.Fatalf("listToolModels error: %v", err)
 	}

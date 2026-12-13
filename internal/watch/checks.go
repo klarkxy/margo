@@ -50,16 +50,3 @@ func (w *Watcher) HeadChecks(ctx context.Context, interval time.Duration, owner,
 	w.mu.Unlock()
 	return state, nil
 }
-
-func (w *Watcher) LogChecksOnce(key, format string, args ...any) {
-	w.mu.Lock()
-	if w.checksLogged == nil {
-		w.checksLogged = map[string]bool{}
-	}
-	seen := w.checksLogged[key]
-	w.checksLogged[key] = true
-	w.mu.Unlock()
-	if !seen {
-		w.logf(format, args...)
-	}
-}

@@ -2,7 +2,6 @@ package llm
 
 import (
 	"context"
-	"errors"
 	"net/http"
 	"time"
 )
@@ -49,5 +48,3 @@ func iterateSSE(ctx context.Context, resp *http.Response, idle time.Duration, do
 		}
 	}
 }
-
-var errStreamEvent = errors.New("stream event error")

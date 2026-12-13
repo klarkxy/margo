@@ -333,18 +333,6 @@ func (f *File) DisplayStatus() string {
 	return string(f.Status)
 }
 
-func (f *File) CommentableLines() map[int]bool {
-	m := map[int]bool{}
-	for _, h := range f.Hunks {
-		for _, l := range h.Lines {
-			if l.Kind == LineContext || l.Kind == LineAdded {
-				m[l.HeadLine] = true
-			}
-		}
-	}
-	return m
-}
-
 func IsBinaryData(data []byte) bool {
 	if len(data) > 8192 {
 		data = data[:8192]

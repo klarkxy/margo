@@ -104,10 +104,7 @@ type ToolDef struct {
 	Schema      json.RawMessage `json:"schema"`
 }
 
-const (
-	ToolChoiceAuto = ""
-	ToolChoiceNone = "none"
-)
+const ToolChoiceNone = "none"
 
 type Request struct {
 	Model       string

@@ -48,15 +48,6 @@ func (c *fileReadCache) getHead(rel string) (cachedHeadFile, bool) {
 	return v, ok
 }
 
-func (c *fileReadCache) putHead(rel string, v cachedHeadFile) {
-	if c == nil {
-		return
-	}
-	c.mu.Lock()
-	c.head[rel] = v
-	c.mu.Unlock()
-}
-
 func (c *fileReadCache) getBase(rel string) (string, bool) {
 	if c == nil {
 		return "", false

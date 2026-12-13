@@ -10,12 +10,6 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
-func (x *Executor) FinishImmediate() {
-	x.Mu.Lock()
-	defer x.Mu.Unlock()
-	x.immediate = true
-}
-
 type Harness struct {
 	T         testing.TB
 	Engine    *engine.Engine
@@ -30,7 +24,6 @@ type Harness struct {
 
 	cancel  context.CancelFunc
 	done    chan error
-	ctx     context.Context
 	startFn func()
 }
 
@@ -101,7 +94,6 @@ func New(t testing.TB, opts Options) *Harness {
 	ctx, cancel := context.WithCancel(context.Background())
 	h.cancel = cancel
 	h.done = make(chan error, 1)
-	h.ctx = ctx
 	started := false
 	h.startFn = func() {
 		if started {
@@ -133,16 +125,6 @@ func (h *Harness) Start() {
 	h.startFn()
 }
 
-func (h *Harness) Stop() {
-	h.T.Helper()
-	h.cancel()
-	select {
-	case <-h.done:
-	case <-time.After(10 * time.Second):
-		h.T.Fatal("engine did not stop")
-	}
-}
-
 func (h *Harness) Barrier() {
 	h.T.Helper()
 	h.Engine.Attempt("__barrier__")
@@ -162,30 +144,6 @@ func (h *Harness) ReleasePoll() {
 		h.T.Fatal("poll result was not processed")
 	}
 	h.Barrier()
-}
-
-func (h *Harness) Advance(d time.Duration) {
-	h.T.Helper()
-	h.Clock.Advance(d)
-	h.Barrier()
-}
-
-func (h *Harness) SeedDraft(owner, repo string, number int, head string) store.Draft {
-	h.T.Helper()
-	draft := store.Draft{Owner: owner, Repo: repo, Number: number, HeadSHA: head, Title: "review"}
-	if err := h.Book.SaveDraft(&draft); err != nil {
-		h.T.Fatal(err)
-	}
-	return draft
-}
-
-func (h *Harness) SeedAttempt(id, pr, head, trigger string, at time.Time) {
-	h.T.Helper()
-	if err := h.Store.AppendAttempt(state.AttemptEvent{
-		Ev: state.EvStarted, ID: id, At: at, PR: pr, Head: head, Trigger: trigger,
-	}); err != nil {
-		h.T.Fatal(err)
-	}
 }
 
 func (h *Harness) AwaitStarted() engine.Attempt {

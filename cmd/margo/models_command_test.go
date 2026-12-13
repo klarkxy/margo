@@ -153,7 +153,7 @@ func TestListToolModelsQualifiesNamespacedIDs(t *testing.T) {
 		{selection: "//vendor/model"},
 	} {
 		cfg := store.Config{Providers: []store.ProviderConfig{{Name: tc.provider, BaseURL: server.URL}}}
-		models, err := listToolModels(context.Background(), cfg)
+		models, err := listToolModelsFiltered(context.Background(), cfg, "", "")
 		if err != nil || len(models) != 2 || models[0].ID != "simple" || models[1].ID != tc.selection {
 			t.Fatalf("listToolModels with provider %q = %#v, %v", tc.provider, models, err)
 		}
@@ -209,4 +209,14 @@ func TestModelsSetRepoByPathCreatesEntryFromRemote(t *testing.T) {
 	if !strings.Contains(out, "model saved: model-a") || !strings.Contains(out, "repo Owner/Repo") {
 		t.Fatalf("output does not say what was saved and where: %q", out)
 	}
+}
+
+func initRepoWithRemote(t *testing.T, remote string) string {
+	t.Helper()
+	dir := t.TempDir()
+	runGitCommand(t, dir, "init")
+	if remote != "" {
+		runGitCommand(t, dir, "remote", "add", "origin", remote)
+	}
+	return dir
 }

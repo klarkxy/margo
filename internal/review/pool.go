@@ -51,10 +51,6 @@ func NewWorkerPool(limit int) *WorkerPool {
 	return &WorkerPool{limit: limit, inUse: map[string]int{}}
 }
 
-func (p *WorkerPool) SetModelLimits(limitFor func(endpoint string) int) {
-	p.SetModelPolicy(nil, limitFor, 0)
-}
-
 func (p *WorkerPool) SetModelPolicy(keyFor func(endpoint string) string, limitFor func(endpoint string) int, idleLimit int) {
 	p.mu.Lock()
 	p.keyFor = keyFor
