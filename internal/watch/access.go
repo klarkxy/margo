@@ -144,9 +144,10 @@ func (w *Watcher) RecheckBlockedAccess(ctx context.Context, cfg store.Config) {
 
 func explicitlyWatchedRepos(cfg store.Config) map[string]bool {
 	explicitWatch := map[string]bool{}
+	resolver := NewScopeResolver(cfg)
 	for _, repo := range cfg.Repos {
-		if repo.EffectiveWatchMode() == store.RepoWatchInclude {
-			explicitWatch[strings.ToLower(repo.Name)] = true
+		if resolver.Resolve(repo.Name, RepoFacts{}).ScopeReason == "explicit_include" {
+			explicitWatch[store.RepoKey(repo.Name)] = true
 		}
 	}
 	return explicitWatch

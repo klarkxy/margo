@@ -30,6 +30,9 @@ type configForm struct {
 	WatchInterval      string
 	WatchWhoIdx        int
 	WatchAuthors       string
+	UseDefaultAuthors  bool
+	ConfirmRoleRepair  bool
+	ConfirmOwnerRepair bool
 	WatchOwners        string
 	WatchDebounce      string
 	WatchTimeout       string
@@ -138,7 +141,7 @@ func hasCSVRole(raw, role string) bool {
 func newConfigForm(cfg store.Config) configForm {
 	authors := cfg.Watch.Authors
 	if authors == nil {
-		authors = []string{"OWNER", "MEMBER", "COLLABORATOR"}
+		authors = store.DefaultWatchAuthors()
 	}
 	f := configForm{
 		Model:              cfg.Model,
@@ -152,6 +155,7 @@ func newConfigForm(cfg store.Config) configForm {
 		WatchInterval:      cfg.Watch.Interval,
 		WatchWhoIdx:        indexOfStr(whoValues, cfg.Watch.Who),
 		WatchAuthors:       strings.Join(authors, ", "),
+		UseDefaultAuthors:  cfg.Watch.Authors == nil,
 		WatchOwners:        strings.Join(cfg.Watch.Owners, ", "),
 		WatchDebounce:      cfg.Watch.Debounce,
 		WatchTimeout:       cfg.Watch.JobTimeout,
@@ -231,11 +235,10 @@ func (f configForm) toConfig(base store.Config) (store.Config, error) {
 	if err != nil {
 		return store.Config{}, err
 	}
-	authors := splitCSV(f.WatchAuthors)
-	if authors == nil {
-		authors = []string{}
+	authors, owners, err := f.watchInputs(base)
+	if err != nil {
+		return store.Config{}, err
 	}
-	owners := splitCSV(f.WatchOwners)
 
 	cfg := base
 	cfg.Model = strings.TrimSpace(f.Model)
@@ -283,6 +286,10 @@ func (f configForm) toConfig(base store.Config) (store.Config, error) {
 		NeedsDecision:    strings.TrimSpace(f.LabelDecision),
 		ReReview:         strings.TrimSpace(f.LabelReReview),
 		Reviewer:         strings.TrimSpace(f.LabelReviewer),
+	}
+	if issues := store.ConfigIssues(cfg); len(issues) > 0 {
+		issue := issues[0]
+		return store.Config{}, fieldConfigError(issue.Field, fmt.Errorf("%s: %s", issue.Field, issue.Message))
 	}
 	return cfg, nil
 }
@@ -499,6 +506,7 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 		prev := m.cfgForm
 		hadInit := m.cfgFormInit
 		m.cfgForm = newConfigForm(pending.Config)
+		m.repoChoices = nil
 		if hadInit && (!pending.explicit || pending.saved) {
 			m.cfgForm.NewRepoName = prev.NewRepoName
 			m.cfgForm.NewRepoPath = prev.NewRepoPath
@@ -732,17 +740,6 @@ func (m *Model) enableAutoPost() {
 	})
 }
 
-func (f configForm) watchedRepoNames() []string {
-	watch := f.repoWatchConfig()
-	var repos []string
-	for _, repo := range f.Repos {
-		if name := strings.TrimSpace(repo.Name); repo.EffectivelyWatched(watch) && name != "" {
-			repos = append(repos, name)
-		}
-	}
-	return repos
-}
-
 func (m *Model) reloadConfig(ctx context.Context, editRev uint64) error {
 	m.cfgOpMu.Lock()
 	defer m.cfgOpMu.Unlock()
@@ -855,7 +852,8 @@ func isPostableKind(k finding.Kind) bool {
 }
 
 func (f configForm) repoWatchConfig() store.WatchConfig {
-	return store.WatchConfig{Owners: splitCSV(f.WatchOwners)}
+	owners, _, _ := parseWatchOwners(f.WatchOwners)
+	return store.WatchConfig{Owners: owners}
 }
 
 func (f configForm) repoNeedsPath(repo store.RepoConfig) bool {

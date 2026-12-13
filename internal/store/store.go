@@ -413,7 +413,7 @@ func readConfigRevision(lastGood *Config, persistMigration bool) (Config, string
 	if err := validateConfig(cfg); err != nil {
 		return invalid(fmt.Errorf("%w: validate %s: %w", ErrInvalidConfig, path, err))
 	}
-	if migrated != nil && persistMigration {
+	if migrated != nil && persistMigration && len(ConfigIssues(cfg)) == 0 {
 		newRevision, err := writeConfigData(path, migrated, revision, false)
 		if errors.Is(err, ErrConfigConflict) {
 			return invalid(err)
@@ -604,6 +604,21 @@ func configRevision(data []byte) string {
 }
 
 func saveConfig(cfg Config, revision string) (string, error) {
+	if issues := ConfigIssues(cfg); len(issues) > 0 {
+		details := make([]string, 0, len(issues))
+		for _, issue := range issues {
+			details = append(details, issue.Field+": "+issue.Message)
+		}
+		return "", fmt.Errorf("%w: %s", ErrInvalidConfig, strings.Join(details, "; "))
+	}
+	if cfg.Watch.Authors != nil {
+		authors := make([]string, len(cfg.Watch.Authors))
+		for i, a := range cfg.Watch.Authors {
+			authors[i] = strings.ToUpper(a)
+		}
+		cfg.Watch.Authors = authors
+	}
+
 	cfg.Providers = normalizeLegacyDeepSeekProviders(cfg.Providers)
 	if err := validateConfig(cfg); err != nil {
 		return "", fmt.Errorf("%w: %w", ErrInvalidConfig, err)

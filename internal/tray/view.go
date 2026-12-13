@@ -899,11 +899,8 @@ func (m *Model) attentionCard(c *ui.Context, attention Attention, selected bool)
 }
 
 func (m *Model) setupRowsForPulls(cfgSnap api.ConfigSnapshot, prs []engine.PRView) []repoRow {
-	form := m.cfgForm
-	if !m.cfgFormInit {
-		form = newConfigForm(cfgSnap.Config)
-	}
-	return effectiveRepoRows(form, prs)
+	status, _, _, _, _, _ := m.Snapshot()
+	return legacyRepoRows(cfgSnap.Config, status.WatchedRepos, prs)
 }
 
 func (m *Model) sidebarInbox(c *ui.Context, attention []Attention, prs []engine.PRView) []RepoGroup {

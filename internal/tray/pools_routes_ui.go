@@ -623,12 +623,9 @@ func (m *Model) runPreviewScope() store.RunScope {
 		RepoName:    repoName,
 		Author:      author,
 	}
-	for i := range m.cfgForm.Repos {
-		if repoName != "" && strings.EqualFold(strings.TrimSpace(m.cfgForm.Repos[i].Name), repoName) {
-			scope.Repo = &m.cfgForm.Repos[i]
-			scope.RepoIndex = i
-			break
-		}
+	if ids := store.RepoIndices(store.Config{Repos: m.cfgForm.Repos}, repoName); len(ids) == 1 {
+		scope.Repo = &m.cfgForm.Repos[ids[0]]
+		scope.RepoIndex = ids[0]
 	}
 	for i := range m.cfgForm.People {
 		if author != "" && strings.EqualFold(strings.TrimSpace(m.cfgForm.People[i].Login), author) {
