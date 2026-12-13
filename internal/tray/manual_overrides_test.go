@@ -160,3 +160,121 @@ func TestManualListEntryAndExplicitAdjustment(t *testing.T) {
 		})
 	}
 }
+
+func TestManualRowEditorRestoresPastedDraftOnNavigation(t *testing.T) {
+	for _, action := range []string{"link", "sidebar"} {
+		t.Run(action, func(t *testing.T) {
+			m, client := manualTestModel(t)
+			other := testPRView("o/r", 8)
+			client.prs = append(client.prs, other)
+			if _, err := m.Refresh(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			m.SetWBMode(wbModePRs)
+			m.Select("o/r", 7)
+			original := manualInput{enqueuePR: "another/r#19", enqueueEffortIdx: 2, enqueueFull: true}
+			m.manualInput = original
+			v := ui.NewTester(m.View, 1164, 751)
+			if err := v.Click(m.Text("manualAdjust")); err != nil {
+				t.Fatal(err)
+			}
+			session := m.enqueueFormSession
+			label := m.Text("customLinkToggle")
+			if action == "sidebar" {
+				label = other.Title
+			}
+			if err := v.Click(label); err != nil {
+				t.Fatal(err)
+			}
+			v.Frame()
+			if m.suspendedInput != nil || m.manualInput != original || m.enqueueFormSession == session {
+				t.Fatalf("navigation did not restore the draft: %+v", m.manualInput)
+			}
+			if action == "sidebar" {
+				if repo, n := m.Selection(); repo != "o/r" || n != 8 || m.enqueueAdvOpen {
+					t.Fatalf("selected %s#%d with editor open=%t", repo, n, m.enqueueAdvOpen)
+				}
+			} else if !m.enqueueAdvOpen || !v.HasText(m.Text("refHint")) {
+				t.Fatal("link editor missing")
+			}
+		})
+	}
+}
+
+func TestManualRowReceiptPreservesPastedDraftGuard(t *testing.T) {
+	for _, late := range []bool{false, true} {
+		t.Run(fmt.Sprintf("late=%t", late), func(t *testing.T) {
+			m, client := manualTestModel(t)
+			m.SetWBMode(wbModePRs)
+			m.Select("o/r", 7)
+			m.setManualReviewOpen(true)
+			m.enqueuePR = "https://github.com/Another/R/pull/019"
+			m.enqueueFull = true
+			original := m.manualInput
+			submit := m.prepareManualEnqueue()
+			if submit == nil {
+				t.Fatal("missing pasted-link request")
+			}
+			m.setManualReviewOpen(false)
+			if err := submit(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			m.applyManualEnqueueResult()
+			gate := &gatedEnqueueClient{fakeClient: client, started: make(chan struct{}), release: make(chan struct{})}
+			m.client = gate
+			v := ui.NewTester(m.View, 1164, 751)
+			click := func(key string) {
+				t.Helper()
+				if err := v.Click(m.Text(key)); err != nil {
+					t.Fatal(err)
+				}
+				v.Frame()
+			}
+			click("manualAdjust")
+			click("qEnqueueBtn")
+			select {
+			case <-gate.started:
+			case <-time.After(3 * time.Second):
+				t.Fatal("missing row request")
+			}
+			if late {
+				click("customLinkToggle")
+				if m.suspendedInput == nil {
+					t.Error("switched editors during submission")
+				}
+				click("cancel")
+			}
+			close(gate.release)
+			waitPhaseB(t, func() bool { v.Frame(); return !m.manualEnqueueBusy() })
+			v.Frame()
+			if !late {
+				if m.enqueueSuccess != "o/r#7" {
+					t.Fatal("row success missing")
+				}
+				click("cancel")
+			}
+			click("customLinkToggle")
+			submitButton, ok := v.AccessByRole(ui.RoleButton, m.Text("qEnqueueBtn"))
+			if m.manualInput != original || !ok || !submitButton.Disabled || !v.HasText(m.Text("reviewAgain")) {
+				t.Fatalf("pasted draft lost its repeat guard: %q", v.Texts())
+			}
+			v.Key(0, ui.KeyEnter)
+			if m.prepareManualEnqueue() != nil || m.manualEnqueueBusy() {
+				t.Fatal("unguarded repeat submitted")
+			}
+			if late {
+				m.enqueuePR = "O/R#07"
+				m.manualEnqueueEdited()
+				v.Frame()
+				if !v.HasText(m.Text("reviewAgain")) || m.prepareManualEnqueue() != nil {
+					t.Fatal("late row success was not guarded")
+				}
+			}
+			client.mu.Lock()
+			defer client.mu.Unlock()
+			if len(client.reviewRequests) != 2 || client.saveCalls != 0 || client.postCalls != 0 {
+				t.Fatalf("unexpected requests=%+v saves=%d posts=%d", client.reviewRequests, client.saveCalls, client.postCalls)
+			}
+		})
+	}
+}

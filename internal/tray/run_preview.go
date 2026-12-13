@@ -101,37 +101,50 @@ func resolveRunPreview(cfg store.Config, scope store.RunScope) (runPreview, erro
 }
 
 func previewScope(cfg store.Config, s store.RunScope) store.RunScope {
+	// A caller can hold pointers into an older snapshot. Use those only
+	// for identity; the candidate supplies overrides, paths and indices.
+	login := func(raw string) string { return strings.TrimPrefix(strings.TrimSpace(raw), "@") }
 	s.RepoName = strings.TrimSpace(s.RepoName)
 	s.RepoPath = strings.TrimSpace(s.RepoPath)
-	s.Author = strings.TrimPrefix(strings.TrimSpace(s.Author), "@")
+	s.Author = login(s.Author)
 	s.AuthorAssociation = strings.TrimSpace(s.AuthorAssociation)
+	if s.RepoName == "" && s.Repo != nil {
+		s.RepoName = strings.TrimSpace(s.Repo.Name)
+		if s.RepoName == "" && s.RepoPath == "" {
+			s.RepoPath = strings.TrimSpace(s.Repo.Path)
+		}
+	}
+	if s.Author == "" && s.Person != nil {
+		s.Author = login(s.Person.Login)
+	}
+	s.Repo, s.RepoIndex = nil, -1
+	s.Person, s.PersonIndex = nil, -1
 	if s.RepoName != "" {
-		s.Repo, s.RepoIndex = nil, -1
 		for i := range cfg.Repos {
-			if strings.EqualFold(cfg.Repos[i].Name, s.RepoName) {
+			if strings.EqualFold(strings.TrimSpace(cfg.Repos[i].Name), s.RepoName) {
 				s.Repo, s.RepoIndex = &cfg.Repos[i], i
 				break
 			}
 		}
+	} else if s.RepoPath != "" {
+		for i := range cfg.Repos {
+			if strings.TrimSpace(cfg.Repos[i].Path) == s.RepoPath {
+				s.Repo, s.RepoIndex = &cfg.Repos[i], i
+				s.RepoName = strings.TrimSpace(s.Repo.Name)
+				break
+			}
+		}
 	}
-	if s.Repo != nil {
-		if s.RepoName == "" {
-			s.RepoName = strings.TrimSpace(s.Repo.Name)
-		}
-		if s.RepoPath == "" {
-			s.RepoPath = strings.TrimSpace(s.Repo.Path)
-		}
+	if s.Repo != nil && s.RepoPath == "" {
+		s.RepoPath = strings.TrimSpace(s.Repo.Path)
 	}
 	if s.Author != "" {
-		s.Person, s.PersonIndex = nil, -1
 		for i := range cfg.People {
-			if strings.EqualFold(cfg.People[i].Login, s.Author) {
+			if strings.EqualFold(login(cfg.People[i].Login), s.Author) {
 				s.Person, s.PersonIndex = &cfg.People[i], i
 				break
 			}
 		}
-	} else if s.Person != nil {
-		s.Author = s.Person.Login
 	}
 	return s
 }
@@ -199,6 +212,17 @@ func (p *runPreview) maskMissingContext(cfg store.Config, s store.RunScope) {
 	}
 }
 
+// Only explicit filesystem literals can make a named repo's match uncertain.
+// Recognize Windows drives and UNC names even when previewing on another OS.
+func previewLocalPath(pat string) bool {
+	if pat == "" || strings.ContainsAny(pat, "*?") {
+		return false
+	}
+	return strings.Contains(pat, "\\") || strings.HasPrefix(pat, "/") ||
+		strings.HasPrefix(pat, "./") || strings.HasPrefix(pat, "../") ||
+		strings.HasPrefix(pat, "~") || len(pat) > 1 && pat[1] == ':'
+}
+
 func uncertainRoute(r store.RouteConfig, s store.RunScope) string {
 	possible, repo := previewPatterns(r.Repos, func(pat string) (bool, string) {
 		if store.MatchRepoPattern(pat, s.RepoName, s.RepoPath) {
@@ -207,8 +231,8 @@ func uncertainRoute(r store.RouteConfig, s store.RunScope) string {
 		if s.RepoName == "" {
 			return false, "previewRepo"
 		}
-		// MatchRepoPattern also treats any literal as a possible local path.
-		if s.RepoPath == "" && !strings.ContainsAny(pat, "*?") {
+		// A different owner/repo is a definite miss, even in an exclusion.
+		if s.RepoPath == "" && previewLocalPath(pat) {
 			return false, "previewPath"
 		}
 		return false, ""

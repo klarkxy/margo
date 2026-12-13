@@ -24,10 +24,10 @@ func (m *Model) openManualOverrides(item PRItem) {
 	if m.enqueueAdvOpen || m.manualEnqueueBusy() {
 		return
 	}
+	m.setManualReviewOpen(true)
 	draft := m.manualInput
 	m.suspendedInput = &draft
 	m.manualInput = manualInput{enqueuePR: prRef(item.Repo, item.Number), enqueueOverridesOpen: true}
-	m.setManualReviewOpen(true)
 }
 
 type manualEnqueueForm struct {
@@ -41,6 +41,7 @@ type manualEnqueueResult struct {
 	key      state.PRKey
 	revision uint64
 	session  uint64
+	fromRow  bool
 	err      error
 }
 
@@ -54,20 +55,21 @@ func (m *Model) manualEnqueueForm() manualEnqueueForm {
 	}
 }
 
-// Changing the visible session dismisses its receipt without touching inputs
-// or invalidating the result of a request already in flight.
+// Opening the link editor from a row is also a session change. Cancel or
+// navigation can still leave a busy session; its result is settled later.
 func (m *Model) setManualReviewOpen(open bool) {
-	if m.enqueueAdvOpen != open {
-		m.enqueueAdvOpen = open
-		if !open && m.suspendedInput != nil {
-			m.manualInput = *m.suspendedInput
-			m.suspendedInput = nil
-		}
-		m.enqueueFormSession++
-		m.enqueueFormError = nil
-		m.enqueueSuccess = ""
-		m.enqueueRepeatAllowed = false
+	if m.enqueueAdvOpen == open && (!open || m.suspendedInput == nil || m.manualEnqueueBusy()) {
+		return
 	}
+	m.enqueueAdvOpen = open
+	if m.suspendedInput != nil {
+		m.manualInput = *m.suspendedInput
+		m.suspendedInput = nil
+	}
+	m.enqueueFormSession++
+	m.enqueueFormError = nil
+	m.enqueueSuccess = ""
+	m.enqueueRepeatAllowed = false
 }
 
 func (m *Model) manualEnqueueEdited() {
@@ -96,7 +98,11 @@ func (m *Model) applyManualEnqueueResult() (inFlight bool, err error) {
 		// An earlier success must not clear the current draft. Remember its
 		// PR so pressing Submit again cannot replace the accepted request.
 		if result.err == nil {
-			m.enqueueEarlierAccepted = result.key
+			if result.fromRow {
+				m.enqueueRowAccepted = result.key
+			} else {
+				m.enqueueEarlierAccepted = result.key
+			}
 		}
 		return inFlight, m.enqueueFormError
 	}
@@ -104,9 +110,19 @@ func (m *Model) applyManualEnqueueResult() (inFlight bool, err error) {
 	if result.err == nil {
 		m.manualInput = manualInput{}
 		m.enqueueSuccess = result.key.String()
-		m.enqueueEarlierAccepted = state.PRKey{}
+		if !result.fromRow {
+			m.enqueueEarlierAccepted = state.PRKey{}
+			m.enqueueRowAccepted = state.PRKey{}
+		}
 	}
 	return inFlight, m.enqueueFormError
+}
+
+// A row receipt can arrive after navigation, when a different, already
+// accepted link is back in the editor. Guard both canonical targets until
+// the pasted draft is consumed; switching editors never grants a repeat.
+func (m *Model) manualAlreadyAccepted(key state.PRKey) bool {
+	return key == m.enqueueEarlierAccepted || key == m.enqueueRowAccepted
 }
 
 func (m *Model) prepareManualEnqueue() func(context.Context) error {
@@ -122,11 +138,14 @@ func (m *Model) prepareManualEnqueue() func(context.Context) error {
 		return nil
 	}
 	key := state.NewPRKey(owner, repo, number)
-	if key == m.enqueueEarlierAccepted && !m.enqueueRepeatAllowed {
+	if m.manualAlreadyAccepted(key) && !m.enqueueRepeatAllowed {
 		return nil
 	}
 	params := form.params()
-	result := manualEnqueueResult{form: form, key: key, revision: m.enqueueFormRevision, session: m.enqueueFormSession}
+	result := manualEnqueueResult{
+		form: form, key: key, revision: m.enqueueFormRevision, session: m.enqueueFormSession,
+		fromRow: m.suspendedInput != nil,
+	}
 	m.mu.Lock()
 	// A finished response still owns its submission slot until the view
 	// consumes it and decides whether this draft has already been accepted.

@@ -41,6 +41,9 @@ func (m *Model) listSelection(groups []RepoGroup) (string, int) {
 }
 
 func (m *Model) openReview(repo string, number int) {
+	if m.suspendedInput != nil && !strings.EqualFold(m.enqueuePR, prRef(repo, number)) {
+		m.setManualReviewOpen(false)
+	}
 	m.Select(repo, number)
 	m.compactDetail = true
 }
@@ -82,7 +85,8 @@ func (m *Model) workbenchTabs(c *ui.Context, count, activeCount int) {
 			runsLabel,
 		}, "inbox-sections")
 		ui.Spacer(c)
-		if uiButtonStyled(c, m.Text("customLinkToggle"), btnSecondary, 7.5, 3.5, 12).Shrink(0).Clicked() {
+		if uiButtonStyled(c, m.Text("customLinkToggle"), btnSecondary, 7.5, 3.5, 12).Shrink(0).
+			Disabled(m.suspendedInput != nil && m.manualEnqueueBusy()).Clicked() {
 			m.setManualReviewOpen(true)
 		}
 	})
@@ -269,7 +273,7 @@ func (m *Model) manualReview(c *ui.Context) {
 					ref := normalizePRRef(strings.TrimSpace(m.enqueuePR), m.selectedEnqRepo)
 					owner, repo, number, err := gh.ParseRef(ref)
 					key := state.NewPRKey(owner, repo, number)
-					earlierAccepted := err == nil && key == m.enqueueEarlierAccepted
+					earlierAccepted := err == nil && m.manualAlreadyAccepted(key)
 					repeatAllowed := m.enqueueRepeatAllowed
 					armedNow := false
 					feedback.Hidden(!m.enqueueAdvOpen || (raw == "" && enqueueErr == nil && m.enqueueSuccess == "")).Children(func() {
