@@ -15,6 +15,12 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
+func (m *Model) providerStatusReady() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.providerStatusLoaded && !m.providerStatusLoading
+}
+
 func providerConfigured(providers []store.ProviderConfig, name string) bool {
 	for _, provider := range providers {
 		if provider.Name == name {

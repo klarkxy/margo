@@ -127,7 +127,7 @@ func (m *Model) View(c *ui.Context) {
 	}
 
 	dark := c.Theme() != nil && c.Theme().Dark
-	switch m.themeMode {
+	switch m.ThemeMode() {
 	case 1:
 		dark = false
 	case 2:
@@ -1036,6 +1036,7 @@ func (m *Model) searchBox(c *ui.Context, query *string, hint string) {
 			if *query != "" {
 				if uiButtonStyled(c, "X", btnSecondary, 9, 3.5, 12.5).Label(m.Text("clearFilters")).Clicked() {
 					*query = ""
+					c.Invalidate()
 				}
 			}
 		})

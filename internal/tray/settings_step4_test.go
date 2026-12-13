@@ -406,9 +406,7 @@ func TestProviderOnboardingFailureStaysInItsForm(t *testing.T) {
 	m.SetConfigSubPage(ConfigSubModel)
 	_ = ui.Render(m.View, 1180, 1050, 1)
 	waitPhaseB(t, func() bool {
-		m.mu.Lock()
-		defer m.mu.Unlock()
-		return m.providerStatusLoaded
+		return m.providerStatusReady()
 	})
 	m.cfgSavedKey = "configSaved"
 	view := ui.NewTester(m.View, 1180, 1050)

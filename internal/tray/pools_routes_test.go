@@ -116,7 +116,7 @@ func TestModelPoolsUICreateReorderDefaultSetupAndInUseGuard(t *testing.T) {
 	_ = ui.Render(m.View, 1180, 2200, 1)
 	waitPhaseB(t, func() bool {
 		_, _, loading := m.providerModelsSnapshot("p1")
-		return !loading && m.providerStatusLoaded
+		return !loading && m.providerStatusReady()
 	})
 
 	view := ui.NewTester(m.View, 1180, 2200)
@@ -218,7 +218,7 @@ func TestDeclarativeRoutesAndEditablePeopleModelsOnReposPage(t *testing.T) {
 	view.Frame()
 	waitPhaseB(t, func() bool {
 		_, _, loading := m.providerModelsSnapshot("p1")
-		return !loading && m.providerStatusLoaded
+		return !loading && m.providerStatusReady()
 	})
 	if err := view.Click("@heavy"); err != nil {
 		t.Fatalf("pick @heavy pool for alice: %v", err)

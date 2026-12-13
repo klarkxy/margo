@@ -364,14 +364,24 @@ func (m *Model) SetConfigSubPage(sub int) {
 	m.mu.Unlock()
 }
 
+func (m *Model) ThemeMode() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.themeMode
+}
+
 func (m *Model) SetThemeMode(mode int) {
 	mode = max(0, min(2, mode))
+	m.mu.Lock()
 	if m.themeMode == mode {
+		m.mu.Unlock()
 		return
 	}
 	m.themeMode = mode
-	if m.OnThemeChange != nil {
-		m.OnThemeChange(mode)
+	onChange := m.OnThemeChange
+	m.mu.Unlock()
+	if onChange != nil {
+		onChange(mode)
 	}
 }
 

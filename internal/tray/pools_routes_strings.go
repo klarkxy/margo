@@ -39,6 +39,7 @@ func init() {
 		"routeAllAuthors":         "全部",
 		"routeSummaryRepos":       "仓库",
 		"routeSummaryAuthors":     "作者",
+		"routeSummaryFormat":      "%s：%s · %s：%s",
 		"effortFollowDefault":     "默认",
 	})
 
@@ -80,6 +81,7 @@ func init() {
 		"routeAllAuthors":         "すべて",
 		"routeSummaryRepos":       "リポジトリ",
 		"routeSummaryAuthors":     "作者",
+		"routeSummaryFormat":      "%s: %s · %s: %s",
 		"effortFollowDefault":     "デフォルト",
 	})
 
@@ -121,6 +123,7 @@ func init() {
 		"routeAllAuthors":         "all",
 		"routeSummaryRepos":       "Repos",
 		"routeSummaryAuthors":     "Authors",
+		"routeSummaryFormat":      "%s: %s · %s: %s",
 		"effortFollowDefault":     "Default",
 	})
 }

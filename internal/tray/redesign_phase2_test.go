@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -159,8 +160,8 @@ func TestSetThemeModeClampsAndNotifies(t *testing.T) {
 	m.SetThemeMode(2)
 	m.SetThemeMode(-1)
 	m.SetThemeMode(99)
-	if m.themeMode != 2 {
-		t.Fatalf("clamped theme mode = %d, want 2", m.themeMode)
+	if got := m.ThemeMode(); got != 2 {
+		t.Fatalf("clamped theme mode = %d, want 2", got)
 	}
 	if len(calls) != 3 || calls[0] != 2 || calls[1] != 0 || calls[2] != 2 {
 		t.Fatalf("theme change calls = %v, want [2 0 2] without duplicates", calls)
@@ -437,5 +438,66 @@ func TestMissingPathApplyBarNamesRepoAndOpensFilteredList(t *testing.T) {
 	}
 	if m.ActivePage() != PageRepos || m.repoTab != reposList || m.repoQuery != "acme/app" {
 		t.Fatalf("go-fill opened page=%d tab=%d query=%q", m.ActivePage(), m.repoTab, m.repoQuery)
+	}
+}
+
+func TestRepositoryListSearchClearUpdatesHeaderCount(t *testing.T) {
+	m := &Model{status: api.Status{Language: "zh"}, repoQuery: "alpha"}
+	rows := []repoRow{
+		{Name: "klarkxy/alpha", Watched: true, Status: repoRowWatchedAlways},
+		{Name: "klarkxy/beta", Watched: true, Status: repoRowWatchedAlways},
+	}
+	view := ui.NewTester(func(c *ui.Context) {
+		ui.Column(c).Fill().Padding(20, 24).Children(func() {
+			m.repositoryList(c, pal(c), rows)
+		})
+	}, 960, 600)
+	if !view.HasText(fmt.Sprintf(m.Text("repoListCount"), 1, 1)) {
+		t.Fatalf("expected filtered count 1/1 before clear, texts=%v", view.Texts())
+	}
+	if err := view.Click(m.Text("clearFilters")); err != nil {
+		t.Fatalf("click clearFilters: %v", err)
+	}
+	if !view.HasText(fmt.Sprintf(m.Text("repoListCount"), 2, 2)) {
+		t.Fatalf("expected header count 2/2 immediately after clear click, texts=%v", view.Texts())
+	}
+}
+
+func TestSaveNewPoolDraftPreservesExistingFieldsAndLocalizedRouteSummary(t *testing.T) {
+	m := &Model{status: api.Status{Language: "en"}}
+	m.cfgForm.Pools = map[string]store.PoolConfig{
+		"daily": {
+			Strategy:    store.PoolStrategyFailover,
+			Models:      []string{"p1/old"},
+			Effort:      "high",
+			IdleTimeout: "3m",
+		},
+	}
+	m.cfgForm.NewPoolName = "daily"
+	m.cfgForm.NewPoolStrategy = store.PoolStrategyRoundRobin
+	m.cfgForm.NewPoolMembers = []string{"p1/new-a", "p2/new-b"}
+	if !m.saveNewPoolDraft() {
+		t.Fatal("saveNewPoolDraft returned false")
+	}
+	gotPool := m.cfgForm.Pools["daily"]
+	if gotPool.Effort != "high" || gotPool.IdleTimeout != "3m" || gotPool.Strategy != store.PoolStrategyRoundRobin {
+		t.Fatalf("existing PoolConfig fields were not preserved: %+v", gotPool)
+	}
+
+	route := store.RouteConfig{Repos: []string{"org/*"}, Authors: []string{"MEMBER"}}
+	if gotEN := m.routeSummary(route); !strings.Contains(gotEN, "Repos: org/* · Authors: ") {
+		t.Fatalf("en routeSummary should use ASCII colon+space, got %q", gotEN)
+	}
+	m.mu.Lock()
+	m.status.Language = "ja"
+	m.mu.Unlock()
+	if gotJA := m.routeSummary(route); !strings.Contains(gotJA, "リポジトリ: org/* · 作者: ") {
+		t.Fatalf("ja routeSummary should use ASCII colon+space, got %q", gotJA)
+	}
+	m.mu.Lock()
+	m.status.Language = "zh"
+	m.mu.Unlock()
+	if gotZH := m.routeSummary(route); !strings.Contains(gotZH, "仓库：org/* · 作者：") {
+		t.Fatalf("zh routeSummary should use full-width colon, got %q", gotZH)
 	}
 }

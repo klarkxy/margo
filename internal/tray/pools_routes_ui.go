@@ -190,13 +190,14 @@ func (m *Model) saveNewPoolDraft() bool {
 	if m.cfgForm.Pools == nil {
 		m.cfgForm.Pools = map[string]store.PoolConfig{}
 	}
-	if _, existingKey, exists := store.LookupPool(m.cfgForm.Pools, name); exists {
+	var next store.PoolConfig
+	if existing, existingKey, exists := store.LookupPool(m.cfgForm.Pools, name); exists {
 		name = existingKey
+		next = existing
 	}
-	m.cfgForm.Pools[name] = store.PoolConfig{
-		Strategy: strategy,
-		Models:   members,
-	}
+	next.Strategy = strategy
+	next.Models = members
+	m.cfgForm.Pools[name] = next
 	m.cfgForm.NewPoolName = ""
 	m.cfgForm.NewPoolStrategy = store.PoolStrategyFailover
 	m.cfgForm.NewPoolMember = ""
@@ -535,7 +536,7 @@ func (m *Model) routeSummary(route store.RouteConfig) string {
 	if authorsSummary == "" {
 		authorsSummary = m.Text("routeAllAuthors")
 	}
-	summaryLine := fmt.Sprintf("%s：%s · %s：%s", m.Text("routeSummaryRepos"), reposSummary, m.Text("routeSummaryAuthors"), authorsSummary)
+	summaryLine := fmt.Sprintf(m.Text("routeSummaryFormat"), m.Text("routeSummaryRepos"), reposSummary, m.Text("routeSummaryAuthors"), authorsSummary)
 	var overrides []string
 	if route.Model != "" {
 		overrides = append(overrides, m.Text("runPreviewModel")+" "+route.Model)
