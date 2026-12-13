@@ -27,8 +27,16 @@ func (m *Model) settingsPage(c *ui.Context) {
 		savedMsg = m.Text("cfgApplied")
 	}
 
-	ui.Scroll(c).Key(fmt.Sprintf("settings:%d:%d", m.ConfigSubPage(), m.modelTab)).Fill().Grow(1).Background(pal.Canvas).Children(func() {
-		ui.Column(c).Key("page:settings").FillWidth().MaxWidth(960).Padding(16, 24, 24, 24).Gap(16).Transition(uiPanelTransition).Children(func() {
+	sub := m.ConfigSubPage()
+	preview := sub == ConfigSubReview || sub == ConfigSubPolling
+	width, _ := c.Size()
+	wide := preview && width >= 1080
+	maxWidth := float32(960)
+	if wide {
+		maxWidth = 1370
+	}
+	ui.Scroll(c).Key(fmt.Sprintf("settings:%d:%d", sub, m.modelTab)).Fill().Grow(1).Background(pal.Canvas).Children(func() {
+		ui.Column(c).Key("page:settings").FillWidth().MaxWidth(maxWidth).Padding(16, 24, 24, 24).Gap(16).Transition(uiPanelTransition).Children(func() {
 
 			if !ready || freshness.err != nil {
 				m.renderConfigLoadState(c, freshness, path, ready)
@@ -36,28 +44,52 @@ func (m *Model) settingsPage(c *ui.Context) {
 			if !ready {
 				return
 			}
-			ui.Column(c).Key("settings:body").FillWidth().Gap(16).IgnoreInput(!canSave).AccessDisabled(!canSave).Children(func() {
-				switch m.ConfigSubPage() {
-				case ConfigSubReview:
-					m.configSubReview(c)
-				case ConfigSubPolling:
-					m.configSubPolling(c, status.Watch.Hour, status.Watch.HourLimit, status.Watch.Day, status.Watch.DayLimit)
-				case ConfigSubPublish:
-					m.configSubPublish(c, cfgSnap)
-				case ConfigSubUI:
-					m.configSubUI(c, path, status, online, offlineLabel)
-				default:
-					if m.modelTab == modelsPools {
-						m.ensureProviderStatuses()
-						if notice := m.invalidModelSelectionNotice(); notice != "" {
-							ui.Text(c, notice).FontSize(12).Bold().TextColor(pal.Danger).MaxLines(3)
+			editor := func() {
+				body := ui.Column(c).Key("settings:body").Gap(16).IgnoreInput(!canSave).AccessDisabled(!canSave)
+				if wide {
+					body.Grow(1).MinWidth(0)
+				} else {
+					body.FillWidth()
+				}
+				body.Children(func() {
+					switch sub {
+					case ConfigSubReview:
+						m.configSubReview(c)
+					case ConfigSubPolling:
+						m.configSubPolling(c, status.Watch.Hour, status.Watch.HourLimit, status.Watch.Day, status.Watch.DayLimit)
+					case ConfigSubPublish:
+						m.configSubPublish(c, cfgSnap)
+					case ConfigSubUI:
+						m.configSubUI(c, path, status, online, offlineLabel)
+					default:
+						if m.modelTab == modelsPools {
+							m.ensureProviderStatuses()
+							if notice := m.invalidModelSelectionNotice(); notice != "" {
+								ui.Text(c, notice).FontSize(12).Bold().TextColor(pal.Danger).MaxLines(3)
+							}
+							m.configModelPoolsSection(c, pal)
+						} else {
+							m.configSubModel(c)
 						}
-						m.configModelPoolsSection(c, pal)
-					} else {
-						m.configSubModel(c)
+					}
+				})
+			}
+			if wide {
+				ui.Row(c).FillWidth().Gap(16).AlignItems(ui.Start).Children(func() {
+					editor()
+					ui.Column(c).Width(364).Shrink(0).Children(func() { m.prPreviewPanel(c) })
+				})
+			} else {
+				editor()
+				if preview {
+					if uiDisclosure(c, m.Text("prCompare"), m.prPreview.open).Clicked() {
+						m.prPreview.open = !m.prPreview.open
+					}
+					if m.prPreview.open {
+						m.prPreviewPanel(c)
 					}
 				}
-			})
+			}
 		})
 	})
 	m.configActionBarSlot(c, ready, m.cfgDirty, canSave, savedMsg)
@@ -778,7 +810,12 @@ func (m *Model) configSubReview(c *ui.Context) {
 			}
 		})
 
-		ui.Column(c).Grow(1).MinWidth(300).Gap(6).Children(func() {
+		budgetWidth := float32(300)
+		if w, _ := c.Size(); w >= 1080 {
+			// Leave room for the localized no-limit placeholder beside the preview.
+			budgetWidth = 416
+		}
+		ui.Column(c).Grow(1).MinWidth(budgetWidth).Gap(6).Children(func() {
 			m.limitTile(c, "timeout", "cfgTimeout", &m.cfgForm.Timeout, m.Text("cfgTimeoutNone"), durationUnits, m.Text("cfgTimeoutDesc"),
 				[][2]string{{"0s", m.Text("cfgTimeoutNone")}, {"10m", "10m"}, {"20m", "20m"}, {"45m", "45m"}}, nil)
 			m.reviewJobLimit(c)

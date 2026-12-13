@@ -616,11 +616,15 @@ func (m *Model) resolveRunPreview() (runPreview, error) {
 	if err := store.ValidateModelTransition(m.cfgBase, cfg); err != nil {
 		return runPreview{}, fieldConfigError("model", err)
 	}
+	return resolveRunPreview(cfg, m.sampleScope())
+}
+
+func (m *Model) sampleScope() store.RunScope {
 	scope := store.RunScope{RepoName: m.runPreviewRepo, Author: m.runPreviewAuthor}
 	if i := m.runPreviewRoleIdx - 1; i >= 0 && i < len(knownRoles) {
 		scope.AuthorAssociation = knownRoles[i]
 	}
-	return resolveRunPreview(cfg, scope)
+	return scope
 }
 
 type previewRow struct {
@@ -657,6 +661,31 @@ func (m *Model) runPreviewRows(p runPreview) []previewRow {
 	}
 }
 
+func (m *Model) runPreviewInputs(c *ui.Context, pal palette, roleKey string) {
+	ui.Row(c).FillWidth().Gap(8).Wrap().Children(func() {
+		uiField(c, m.Text("runPreviewRepo"), &m.runPreviewRepo, "owner/repo")
+		uiField(c, m.Text("runPreviewAuthor"), &m.runPreviewAuthor, "@login")
+	})
+
+	roles := append([]string{""}, knownRoles...)
+	if m.runPreviewRoleIdx < 0 || m.runPreviewRoleIdx >= len(roles) {
+		m.runPreviewRoleIdx = 0
+	}
+	roleLabels := make([]string, 0, len(roles))
+	for _, role := range roles {
+		if role == "" {
+			roleLabels = append(roleLabels, m.Text("runPreviewUnspecified"))
+		} else {
+			roleLabels = append(roleLabels, m.roleLabel(role))
+		}
+	}
+	ui.Column(c).FillWidth().Gap(5).Children(func() {
+		ui.Text(c, m.Text("runPreviewRole")).FontSize(12).Bold().TextColor(pal.TextMuted)
+		uiSegmented(c, &m.runPreviewRoleIdx, roleLabels, roleKey)
+	})
+
+}
+
 func (m *Model) runPreviewPanel(c *ui.Context, pal palette) {
 	ui.Column(c).FillWidth().Padding(14, 16, 14, 16).Gap(10).Draw(func(p *ui.Painter, r ui.Rect) {
 		drawPanel(p, r, pal.Surface, pal.Border)
@@ -668,28 +697,7 @@ func (m *Model) runPreviewPanel(c *ui.Context, pal palette) {
 				ui.Text(c, m.Text("runPreviewDirty")).FontSize(12).Bold().TextColor(pal.Warning)
 			}
 		})
-		ui.Row(c).FillWidth().Gap(8).Wrap().Children(func() {
-			uiField(c, m.Text("runPreviewRepo"), &m.runPreviewRepo, "owner/repo")
-			uiField(c, m.Text("runPreviewAuthor"), &m.runPreviewAuthor, "@login")
-		})
-
-		roles := append([]string{""}, knownRoles...)
-		if m.runPreviewRoleIdx < 0 || m.runPreviewRoleIdx >= len(roles) {
-			m.runPreviewRoleIdx = 0
-		}
-		roleLabels := make([]string, 0, len(roles))
-		for _, role := range roles {
-			if role == "" {
-				roleLabels = append(roleLabels, m.Text("runPreviewUnspecified"))
-			} else {
-				roleLabels = append(roleLabels, m.roleLabel(role))
-			}
-		}
-		ui.Column(c).FillWidth().Gap(5).Children(func() {
-			ui.Text(c, m.Text("runPreviewRole")).FontSize(12).Bold().TextColor(pal.TextMuted)
-			uiSegmented(c, &m.runPreviewRoleIdx, roleLabels, "run-preview-role")
-		})
-
+		m.runPreviewInputs(c, pal, "run-preview-role")
 		resolved, err := m.resolveRunPreview()
 		if err != nil {
 			ui.Text(c, firstLine(err.Error())).FontSize(12).TextColor(pal.Danger).MaxLines(3)

@@ -450,6 +450,7 @@ type Model struct {
 	WindowControls   *WindowControls
 	status           api.Status
 	discovery        discoveryRead
+	pullsVersion     string
 	rediscovery      api.WatchRefresh
 	attempts         []engine.AttemptView
 	prs              []engine.PRView
@@ -539,6 +540,7 @@ type Model struct {
 	poolAddOpen            bool
 	routeAddOpen           bool
 	routeEditing           map[string]bool
+	prPreview              prPreviewPicker
 	runPreviewRepo         string
 	runPreviewAuthor       string
 	runPreviewRoleIdx      int
@@ -867,6 +869,7 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 	}
 	if prsErr == nil {
 		m.prs = append([]engine.PRView(nil), prs...)
+		m.pullsVersion = pullsVersion
 	}
 	if draftsErr == nil {
 		m.drafts = append([]store.DraftSummary(nil), drafts...)
