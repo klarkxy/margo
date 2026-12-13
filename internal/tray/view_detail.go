@@ -230,6 +230,11 @@ func (m *Model) heroPRCard(c *ui.Context, item PRItem) {
 				if text := badgeText(m, item.Badge); text != "" {
 					uiBadge(c, text, badgeTone(item.Badge))
 				}
+				if item.HasDraft {
+					if label := m.draftOriginLabel(item.DraftOrigin); label != "" {
+						uiBadge(c, label, draftOriginTone(item.DraftOrigin))
+					}
+				}
 				if item.Author != "" {
 					ui.Text(c, "@"+item.Author).FontSize(12).TextColor(colors.TextMuted).MaxLines(1).Ellipsis("...")
 				}

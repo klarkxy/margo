@@ -7,6 +7,21 @@ import (
 	"github.com/klarkxy/margo/internal/finding"
 )
 
+func TestSummarizeDraftIncomplete(t *testing.T) {
+	incomplete := Draft{ID: "d-incomplete", IncompleteDirections: []string{"2. concurrency"}}
+	if sum := SummarizeDraft(incomplete, false); !sum.Incomplete {
+		t.Fatal("SummarizeDraft did not mark a draft with incomplete directions as incomplete")
+	}
+	complete := Draft{
+		ID:       "d-complete",
+		Findings: []finding.Finding{{ID: "f1", Kind: finding.KindBug, Severity: finding.SeverityMedium}},
+		Excluded: []DraftExcluded{{Path: "big.lock", Reason: diff.ExclusionSizeLimit}},
+	}
+	if sum := SummarizeDraft(complete, false); sum.Incomplete {
+		t.Fatal("SummarizeDraft marked a complete draft as incomplete")
+	}
+}
+
 func TestDraftIsIncomplete(t *testing.T) {
 	complete := Draft{
 		ID:       "d-complete",

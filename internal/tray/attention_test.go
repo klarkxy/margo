@@ -182,6 +182,12 @@ func TestSidebarInboxRendersGroupsLinesAndEmptyState(t *testing.T) {
 	if got := m.attentionLine(zeroFindings); got != m.Text("attnDraftNone") {
 		t.Fatalf("zero-finding draft line = %q, want %q", got, m.Text("attnDraftNone"))
 	}
+	manualDraft := attentionInboxFixture()[2]
+	manualDraft.Item.DraftOrigin = draftOriginManual
+	wantManual := m.Text("draftOriginManual") + " · " + fmt.Sprintf(m.Text("attnDraftLine"), 2)
+	if got := m.attentionLine(manualDraft); got != wantManual {
+		t.Fatalf("manual draft line = %q, want %q", got, wantManual)
+	}
 
 	empty := ui.NewTester(func(c *ui.Context) { m.sidebarInbox(c, nil, nil) }, 420, 240)
 	if !empty.HasText(m.Text("inboxEmpty")) {
