@@ -17,14 +17,16 @@ type quotaUsage struct {
 
 // A blank stored value inherits the default. A user clearing the editor is
 // still typing; only the reset button (or a supported zero) opts into default.
-func (m *Model) limitTile(c *ui.Context, field, title string, value *string, fallback, unit, description string, options [][2]string, usage *quotaUsage) {
+func (m *Model) limitTile(c *ui.Context, field, title string, value *string, original, fallback, unit, description string, options [][2]string, usage *quotaUsage) {
 	colors := pal(c)
 	label := m.Text(title)
-	selected := fallback
+	presetDefault := fallback
+	if field == "timeout" {
+		presetDefault = "0s"
+	}
+	selected := presetDefault
 	if m.cfgForm.emptyLimits[field] {
 		selected = ""
-	} else if field == "timeout" {
-		selected = "0s"
 	}
 	reset := false
 	changed := uiChoiceTile(c, label, value, selected, "", options, func() {
@@ -60,10 +62,13 @@ func (m *Model) limitTile(c *ui.Context, field, title string, value *string, fal
 	})
 	if reset {
 		*value = ""
-	}
-	if reset || changed {
 		delete(m.cfgForm.emptyLimits, field)
 		m.stageConfigEdit()
+	} else if changed {
+		// A preset round trip restores the original provenance. Typing
+		// the same literal in the editor still creates an explicit override.
+		delete(m.cfgForm.emptyLimits, field)
+		m.stagePresetEdit(value, original, presetDefault)
 	}
 }
 

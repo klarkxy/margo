@@ -203,3 +203,26 @@ func TestLimitKeyboardRestoreOriginal(t *testing.T) {
 	}
 	t.Fatal("Tab never reached the concurrency editor")
 }
+
+func TestTimeoutPresetRestoresInheritanceAfterEmptyInput(t *testing.T) {
+	m, client := phaseBFixture(t, store.DefaultConfig())
+	m.SetConfigSubPage(ConfigSubReview)
+	v := ui.NewTester(m.View, 1164, 900)
+	if err := v.Click("10m"); err != nil {
+		t.Fatal(err)
+	}
+	v.Frame()
+	checkDraftFields(t, m, "timeout")
+	editLimit(t, v, m.Text("cfgTimeout"), "")
+	if !m.cfgForm.emptyLimits["timeout"] {
+		t.Fatal("clearing text was treated as reset")
+	}
+	if err := v.Click(m.Text("cfgTimeoutNone")); err != nil {
+		t.Fatal(err)
+	}
+	v.Frame()
+	checkDraftFields(t, m)
+	if m.cfgForm.Timeout != "" || client.saveCalls != 0 {
+		t.Fatalf("preset undo pinned a literal or saved: %q calls=%d", m.cfgForm.Timeout, client.saveCalls)
+	}
+}

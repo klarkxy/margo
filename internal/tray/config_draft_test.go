@@ -2,12 +2,14 @@ package tray
 
 import (
 	"errors"
+	"fmt"
 	"reflect"
 	"slices"
 	"testing"
 	"time"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -171,24 +173,125 @@ func TestConfigDraftRejectsStaleApplyAndRetainsInput(t *testing.T) {
 	}
 }
 
-func TestReadRecoveryDoesNotDiscardEditsMadeDuringFailure(t *testing.T) {
-	m, client := phaseBFixture(t, store.DefaultConfig())
-	client.cfgErr = errors.New("invalid configuration")
-	if _, err := m.Refresh(t.Context()); err != nil {
-		t.Fatal(err)
+func TestReadRecoveryDoesNotDiscardEdits(t *testing.T) {
+	for _, when := range []string{"before failure", "during failure", "after recovery read"} {
+		t.Run(when, func(t *testing.T) {
+			client := &configReadClient{snapshot: api.ConfigSnapshot{Config: store.DefaultConfig(), Revision: "original"}}
+			m := NewModel(client)
+			m.SetWindowVisible(true)
+			refresh := func() {
+				t.Helper()
+				if _, err := m.Refresh(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			edit := func(at string) {
+				if at == when {
+					m.cfgForm.LogsKeepDays = "30"
+					m.stageConfigEdit()
+				}
+			}
+			refresh()
+			m.syncConfigFormUI()
+			edit("before failure")
+			client.err = errors.New("invalid configuration")
+			client.snapshot = api.ConfigSnapshot{}
+			refresh()
+			m.syncConfigFormUI()
+			edit("during failure")
+			refresh() // A repeated failure must not make this draft disposable either.
+			m.syncConfigFormUI()
+			client.err = nil
+			client.snapshot = api.ConfigSnapshot{Config: store.DefaultConfig(), Revision: "repaired"}
+			client.snapshot.Config.Logs.KeepDays = 90
+			refresh()
+			edit("after recovery read")
+			m.syncConfigFormUI()
+			checkDraftFields(t, m, "logs.keep_days")
+			if m.cfgForm.LogsKeepDays != "30" || m.cfgBase.Logs.KeepDays != 0 || m.cfgRevision != "original" || m.configLoadError() != nil {
+				t.Fatalf("recovery replaced or rebased edits: input=%q base=%d revision=%q err=%v", m.cfgForm.LogsKeepDays, m.cfgBase.Logs.KeepDays, m.cfgRevision, m.configLoadError())
+			}
+		})
 	}
-	m.syncConfigFormUI()
-	client.cfgErr = nil
-	client.cfg.Logs.KeepDays = 90
-	if _, err := m.Refresh(t.Context()); err != nil {
-		t.Fatal(err)
+}
+
+func TestAuthorChipRoundTripRestoresOriginal(t *testing.T) {
+	for _, authors := range [][]string{nil, {}, {"owner", "Member", "MEMBER", "collaborator"}} {
+		cfg := store.DefaultConfig()
+		cfg.Watch.Authors = authors
+		m, client := phaseBFixture(t, cfg)
+		m.SetActivePage(PageRepos)
+		m.repoTab = reposScope
+		m.advRepoRulesOpen = true
+		view := ui.NewTester(m.View, 1180, 1300)
+		for i := 0; i < 2; i++ {
+			if err := view.Click(m.Text("roleMember")); err != nil {
+				t.Fatal(err)
+			}
+			view.Frame()
+			if i == 0 {
+				checkDraftFields(t, m, "watch.authors")
+			}
+		}
+		checkDraftFields(t, m)
+		got, err := m.cfgForm.toConfig(m.cfgBase)
+		if err != nil || !reflect.DeepEqual(got.Watch.Authors, authors) || client.saveCalls != 0 {
+			t.Fatalf("authors=%#v want %#v err=%v saves=%d", got.Watch.Authors, authors, err, client.saveCalls)
+		}
 	}
-	m.cfgForm.LogsKeepDays = "30"
+}
+
+func TestPresetUndoRestoresInitialValue(t *testing.T) {
+	for _, tc := range []struct {
+		page                int
+		field, other, start string
+	}{
+		{ConfigSubReview, "concurrency", "3", "2"},
+		{ConfigSubPolling, "watch.interval", "15m", "2m"},
+		{ConfigSubPolling, "watch.job_timeout", "30m", "45m"},
+		{ConfigSubPolling, "watch.limits.per_hour", "10", "3"},
+		{ConfigSubUI, "logs.keep_days", "30d", "14d"},
+	} {
+		t.Run(tc.field, func(t *testing.T) {
+			cfg := store.DefaultConfig()
+			cfg.Concurrency = 0
+			cfg.Watch.JobTimeout = "45m0s"
+			m, client := phaseBFixture(t, cfg)
+			m.SetConfigSubPage(tc.page)
+			m.advPollingOpen = true
+			if tc.field == "concurrency" {
+				tc.other = fmt.Sprintf(m.Text("cfgPRCount"), tc.other)
+				tc.start = fmt.Sprintf(m.Text("cfgPRCount"), tc.start)
+			}
+			view := ui.NewTester(m.View, 1180, 1300)
+			if err := view.Click(tc.other); err != nil {
+				t.Fatal(err)
+			}
+			view.Frame()
+			checkDraftFields(t, m, tc.field)
+			if err := view.Click(tc.start); err != nil {
+				t.Fatal(err)
+			}
+			view.Frame()
+			checkDraftFields(t, m)
+			if client.saveCalls != 0 {
+				t.Fatal("preset selection wrote configuration")
+			}
+		})
+	}
+}
+
+func TestDraftRouteNameTrimsOnlyEdits(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Routes = []store.RouteConfig{{Name: " keep "}, {Name: "other"}}
+	m, _ := phaseBFixture(t, cfg)
+	m.cfgForm.Routes[1].Name = " new name "
+	m.cfgForm.swapRoutes(0, 1)
 	m.stageConfigEdit()
-	m.syncConfigFormUI()
-	checkDraftFields(t, m, "logs.keep_days")
-	if m.cfgForm.LogsKeepDays != "30" || m.cfgBase.Logs.KeepDays != 0 {
-		t.Fatal("a late recovery replaced or rebased newer edits")
+	checkDraftFields(t, m, "routes")
+	next, err := m.cfgForm.toConfig(m.cfgBase)
+	if err != nil || next.Routes[1].Name != " keep " || next.Routes[0].Name != "new name" || m.cfgForm.Routes[0].Name != " new name " {
+		t.Fatalf("projected routes=%+v err=%v", next.Routes, err)
 	}
 }
 

@@ -238,6 +238,7 @@ func (m *Model) manualReview(c *ui.Context) {
 	ui.Scroll(c).Grow(1).Key("manual-review").Children(func() {
 		ui.Column(c).FillWidth().MaxWidth(820).AlignSelf(ui.Center).Padding(20).Gap(16).Children(func() {
 			uiSectionHeader(c, m.Text("qEnqueueTitle"), "")
+			ui.Text(c, m.Text("qManualDraft")).FontSize(12).TextColor(pal.TextMuted)
 			ui.Column(c).FillWidth().Padding(20).Gap(14).Draw(func(p *ui.Painter, r ui.Rect) {
 				drawPanel(p, r, pal.Surface, pal.Border)
 			}).Children(func() {

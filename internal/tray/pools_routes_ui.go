@@ -448,6 +448,7 @@ func (m *Model) saveNewRouteDraft() bool {
 		Effort:    effort,
 	}
 	m.cfgForm.Routes = append(m.cfgForm.Routes, route)
+	m.cfgForm.routeOriginalNames = append(m.cfgForm.routeOriginalNames, route.Name)
 	m.cfgForm.NewRouteName = ""
 	m.cfgForm.NewRouteRepos = ""
 	m.cfgForm.NewRouteAuthors = ""
@@ -536,7 +537,7 @@ func (m *Model) routeSummary(route store.RouteConfig) string {
 		overrides = append(overrides, m.Text("runPreviewModel")+" "+route.Model)
 	}
 	if route.Intensity != "" {
-		overrides = append(overrides, m.Text("runPreviewIntensity")+" "+m.intensityValueLabel(route.Intensity))
+		overrides = append(overrides, m.Text("cfgIntensity")+" "+m.intensityValueLabel(route.Intensity))
 	}
 	if route.Effort != "" {
 		overrides = append(overrides, m.Text("runPreviewEffort")+" "+m.effortValueLabel(route.Effort))
@@ -689,7 +690,7 @@ func (m *Model) runPreviewPanel(c *ui.Context, pal palette) {
 		}{
 			{m.Text("runPreviewModel"), resolved.Model, resolved.ModelExplain},
 			{m.Text("runPreviewEffort"), m.effortValueLabel(resolved.Effort), resolved.EffortSource},
-			{m.Text("runPreviewIntensity"), m.intensityValueLabel(resolved.Intensity), resolved.IntensitySource},
+			{m.Text("cfgIntensity"), m.intensityValueLabel(resolved.Intensity), resolved.IntensitySource},
 			{m.Text("runPreviewPlan"), m.planValueLabel(resolved.Plan), resolved.PlanSource},
 		}
 		for _, row := range rows {
@@ -798,11 +799,12 @@ func (m *Model) configRoutesSection(c *ui.Context, pal palette) {
 			}
 
 			if moveFrom >= 0 && moveTo >= 0 {
-				m.cfgForm.Routes[moveFrom], m.cfgForm.Routes[moveTo] = m.cfgForm.Routes[moveTo], m.cfgForm.Routes[moveFrom]
+				m.cfgForm.swapRoutes(moveFrom, moveTo)
 				clear(m.routeEditing)
 				m.stageConfigEdit()
 			} else if removeIdx >= 0 {
-				m.cfgForm.Routes = append(m.cfgForm.Routes[:removeIdx], m.cfgForm.Routes[removeIdx+1:]...)
+				m.cfgForm.Routes = slices.Delete(m.cfgForm.Routes, removeIdx, removeIdx+1)
+				m.cfgForm.routeOriginalNames = slices.Delete(m.cfgForm.routeOriginalNames, removeIdx, removeIdx+1)
 				clear(m.routeEditing)
 				m.stageConfigEdit()
 			}
@@ -911,7 +913,7 @@ func (m *Model) routeOverridesEditor(c *ui.Context, pal palette, keyPrefix strin
 		intIdx := indexOfStr(intensityChoices, *intensityVal)
 		prevInt := intIdx
 		ui.Column(c).FillWidth().Gap(4).Children(func() {
-			ui.Text(c, m.Text("routeIntensityLabel")).FontSize(12).Bold().TextColor(pal.TextMuted)
+			ui.Text(c, m.Text("cfgIntensity")).FontSize(12).Bold().TextColor(pal.TextMuted)
 			uiSegmented(c, &intIdx, m.intensityChoiceLabels(), keyPrefix+":intensity")
 		})
 		if intIdx != prevInt {
