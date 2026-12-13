@@ -161,3 +161,98 @@ func TestRouteBuilderOrderPreviewUsesSameSample(t *testing.T) {
 		t.Fatal("stale comparison survived a later edit")
 	}
 }
+
+func TestRouteBuilderUndoPatternEdit(t *testing.T) {
+	for _, tc := range []struct {
+		label string
+		rule  store.RouteConfig
+	}{
+		{"routeRepoPatterns", store.RouteConfig{Authors: []string{"@*bot*"}, Model: "bot"}},
+		{"routeAuthorPatterns", store.RouteConfig{Repos: []string{"/workspace/Repo,One", "!org/old"}, Plan: "groups", Timeout: "13m"}},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			cfg := store.Config{Model: "global", Routes: []store.RouteConfig{tc.rule}}
+			m := NewModel(&fakeClient{})
+			m.cfgBase, m.cfgForm, m.cfgFormInit = cfg, newConfigForm(cfg), true
+			v := ui.NewTester(func(c *ui.Context) { m.configRoutesSection(c, lightPalette) }, 900, 1300)
+			click := func(label string) {
+				t.Helper()
+				if err := v.Click(label); err != nil {
+					t.Fatal(err)
+				}
+				v.Frame()
+			}
+			click(m.Text("routeEditBtn"))
+			click(m.Text(tc.label) + " +")
+			if !m.cfgDirty {
+				t.Fatal("new pattern was not staged")
+			}
+			click(m.Text(tc.label) + " 1 −")
+			fields, err := m.cfgForm.changedFields(cfg)
+			if err != nil || len(fields) != 0 || m.cfgDirty || !reflect.DeepEqual(m.cfgForm.Routes, cfg.Routes) {
+				t.Fatalf("undo left routes=%#v dirty=%v fields=%q err=%v", m.cfgForm.Routes, m.cfgDirty, fields, err)
+			}
+			click(m.Text("routeDoneBtn"))
+			if len(m.routeEditing) != 0 {
+				t.Fatalf("editor state survived close: %v", m.routeEditing)
+			}
+		})
+	}
+}
+
+func TestRouteBuilderEmptyDraftEquivalence(t *testing.T) {
+	cfg := store.Config{Model: "global", Routes: []store.RouteConfig{{Repos: []string{}, Authors: []string{}, Model: "default"}}}
+	m := NewModel(&fakeClient{})
+	m.cfgBase, m.cfgForm, m.cfgFormInit = cfg, newConfigForm(cfg), true
+	r := &m.cfgForm.Routes[0]
+	r.Repos, r.Authors = nil, nil // Selecting "all" in both menus.
+	m.stageConfigEdit()
+	if m.cfgDirty {
+		t.Fatal("empty lists and omitted matchers should both match all")
+	}
+	r.Timeout = "1m"
+	m.stageConfigEdit()
+	if !m.cfgDirty {
+		t.Fatal("comparison lost an unrelated change")
+	}
+}
+
+func TestRouteBuilderBotOrderPreview(t *testing.T) {
+	cfg := store.Config{Model: "global", Routes: []store.RouteConfig{
+		{Name: "team", Repos: []string{"org/app"}, Model: "first"},
+		{Name: "bots", Authors: []string{"@dependabot[bot]"}, Model: "second"},
+	}}
+	m := NewModel(&fakeClient{})
+	m.cfgBase, m.cfgForm, m.cfgFormInit = cfg, newConfigForm(cfg), true
+	m.status.Language = "en"
+	m.prs = []engine.PRView{{Author: "dependabot[bot]"}}
+	if !m.routeChoices().simple(cfg.Routes[1]) {
+		t.Fatal("bot login not selectable")
+	}
+	v := ui.NewTester(func(c *ui.Context) {
+		ui.Column(c).FillWidth().Children(func() { m.configRoutesSection(c, lightPalette); m.runPreviewPanel(c, lightPalette) })
+	}, 900, 1300)
+	if err := v.Click(m.Text("poolMoveUp")); err != nil {
+		t.Fatal(err)
+	}
+	v.Frame()
+	if m.runPreviewAuthor != "dependabot[bot]" || m.runPreviewRepo != "org/app" || !strings.Contains(strings.Join(v.Texts(), " | "), "first (Routing rule team) → second (Routing rule bots)") {
+		t.Fatalf("repo=%q author=%q rows=%q", m.runPreviewRepo, m.runPreviewAuthor, v.Texts())
+	}
+}
+
+func TestRouteBuilderResetOnlyIndexedEditors(t *testing.T) {
+	m := NewModel(&fakeClient{})
+	m.routeEditing["route-edit:1:advanced"] = true
+	m.routeEditing["route-new:advanced"] = true
+	m.modelPickerOpen["route:1:model"] = true
+	m.modelPickerOpen["route-new:model"] = true
+	m.modelPickerText["route:1:model:manual"] = "stale"
+	m.modelPickerText["other"] = "keep"
+	m.clearIndexedRouteEditors()
+	if len(m.routeEditing) != 1 || !m.routeEditing["route-new:advanced"] ||
+		len(m.modelPickerOpen) != 1 || !m.modelPickerOpen["route-new:model"] ||
+		len(m.modelPickerText) != 1 || m.modelPickerText["other"] != "keep" {
+		t.Fatalf("editors=%v pickers=%v text=%v", m.routeEditing, m.modelPickerOpen, m.modelPickerText)
+	}
+}

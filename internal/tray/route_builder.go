@@ -2,6 +2,7 @@ package tray
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -13,6 +14,10 @@ import (
 // inventory and observed authors, never call discovery or edit Repos/People.
 type routeChoices struct {
 	repos, authors []string
+}
+
+func validRouteLogin(login string) bool {
+	return store.ValidOwner(strings.TrimSuffix(login, "[bot]"))
 }
 
 func (m *Model) routeChoices() routeChoices {
@@ -28,7 +33,7 @@ func (m *Model) routeChoices() routeChoices {
 	addAuthor := func(login string) {
 		login = strings.TrimPrefix(strings.TrimSpace(login), "@")
 		key := "@" + strings.ToLower(login)
-		if !seen[key] && store.ValidOwner(strings.TrimSuffix(login, "[bot]")) {
+		if !seen[key] && validRouteLogin(login) {
 			out.authors = append(out.authors, "@"+login)
 			seen[key] = true
 		}
@@ -167,6 +172,9 @@ func (m *Model) routePatterns(c *ui.Context, label, hint string, patterns *[]str
 	}
 	if remove >= 0 {
 		*patterns = slices.Delete(*patterns, remove, remove+1)
+		if len(*patterns) == 0 {
+			*patterns = nil
+		}
 		m.stageConfigEdit()
 	}
 }
@@ -226,10 +234,18 @@ type routeReorder struct {
 	generation, edit uint64
 }
 
+// Row keys are positional. A different rule must not inherit an open
+// editor or partially typed model from a row that moved or disappeared.
+func (m *Model) clearIndexedRouteEditors() {
+	maps.DeleteFunc(m.routeEditing, func(k string, _ bool) bool { return strings.HasPrefix(k, "route-edit:") })
+	maps.DeleteFunc(m.modelPickerOpen, func(k string, _ bool) bool { return strings.HasPrefix(k, "route:") })
+	maps.DeleteFunc(m.modelPickerText, func(k, _ string) bool { return strings.HasPrefix(k, "route:") })
+}
+
 func (m *Model) moveRoute(from, to int) {
 	routes := m.cfgForm.Routes
 	routes[from], routes[to] = routes[to], routes[from]
-	clear(m.routeEditing)
+	m.clearIndexedRouteEditors()
 	m.stageConfigEdit()
 	m.routeMove = routeReorder{from: from, to: to, generation: m.cfgFormGen, edit: m.cfgEditRev}
 	// Seed only an empty simulator. Never replace a manually entered sample.
@@ -244,7 +260,7 @@ func (m *Model) moveRoute(from, to int) {
 				if i := slices.Index(knownRoles, strings.ToUpper(a)); i >= 0 && m.runPreviewRoleIdx == 0 {
 					m.runPreviewRoleIdx = i + 1
 				}
-				if login, ok := strings.CutPrefix(a, "@"); ok && store.ValidOwner(login) && m.runPreviewAuthor == "" {
+				if login, ok := strings.CutPrefix(a, "@"); ok && validRouteLogin(login) && m.runPreviewAuthor == "" {
 					m.runPreviewAuthor = login
 				}
 			}

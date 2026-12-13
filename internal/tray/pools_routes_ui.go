@@ -728,6 +728,9 @@ func (m *Model) configRoutesSection(c *ui.Context, pal palette) {
 				ui.Spacer(c)
 				if uiButtonSmall(c, "+ "+m.Text("routeAddToggle"), btnSecondary).Clicked() {
 					m.routeAddOpen = !m.routeAddOpen
+					if !m.routeAddOpen {
+						delete(m.routeEditing, "route-new:advanced")
+					}
 				}
 			})
 			ui.Text(c, m.Text("routesSectionHint")).FontSize(12).TextColor(pal.TextMuted).MaxLines(3)
@@ -771,6 +774,7 @@ func (m *Model) configRoutesSection(c *ui.Context, pal palette) {
 								m.routeEditing = map[string]bool{}
 							}
 							if editing {
+								editing = false
 								delete(m.routeEditing, editKey)
 								delete(m.routeEditing, editKey+":advanced")
 							} else {
@@ -799,7 +803,7 @@ func (m *Model) configRoutesSection(c *ui.Context, pal palette) {
 				m.moveRoute(moveFrom, moveTo)
 			} else if removeIdx >= 0 {
 				m.cfgForm.Routes = append(m.cfgForm.Routes[:removeIdx], m.cfgForm.Routes[removeIdx+1:]...)
-				clear(m.routeEditing)
+				m.clearIndexedRouteEditors()
 				m.stageConfigEdit()
 			}
 
