@@ -193,11 +193,6 @@ func drawListRow(p *ui.Painter, r ui.Rect, colors palette, hovered, selected boo
 	drawRoundedSurface(p, r, bg, border, 6)
 }
 
-func uiPanel(c *ui.Context) ui.Element {
-	colors := pal(c)
-	return ui.Column(c).Background(colors.Surface).Border(1, colors.Border).Radius(8)
-}
-
 type btnVariant int
 
 const (

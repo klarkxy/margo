@@ -160,7 +160,9 @@ func TestEnsureProviderModelsIgnoresStaleResponse(t *testing.T) {
 	}
 	m.ensureProviderModels("openai", false)
 	<-c.firstStarted
-	m.clearProviderRuntimeCache("openai")
+	m.mu.Lock()
+	m.clearProviderRuntimeCacheLocked("openai")
+	m.mu.Unlock()
 	m.ensureProviderModels("openai", true)
 	<-c.secondDone
 

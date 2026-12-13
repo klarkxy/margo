@@ -148,7 +148,7 @@ func TestTelemetryFreshnessStaleAndRecovery(t *testing.T) {
 	if _, err := m.Refresh(context.Background()); err != nil {
 		t.Fatalf("initial refresh: %v", err)
 	}
-	initial := m.metricsLoadState()
+	_, initial := m.metricsSnapshot()
 	if initial.err != nil || initial.lastSuccess.IsZero() {
 		t.Fatalf("initial metricsLoadState = %+v, want fresh with timestamp", initial)
 	}
@@ -161,7 +161,7 @@ func TestTelemetryFreshnessStaleAndRecovery(t *testing.T) {
 	if _, err := m.Refresh(context.Background()); err != nil {
 		t.Fatalf("partial-failure refresh: %v", err)
 	}
-	degraded := m.metricsLoadState()
+	_, degraded := m.metricsSnapshot()
 	if !errors.Is(degraded.err, f.metricsErr) || degraded.lastSuccess != initial.lastSuccess {
 		t.Fatalf("degraded metricsLoadState = %+v", degraded)
 	}
@@ -178,7 +178,7 @@ func TestTelemetryFreshnessStaleAndRecovery(t *testing.T) {
 	if _, err := m.Refresh(context.Background()); err != nil {
 		t.Fatalf("recovery refresh: %v", err)
 	}
-	recovered := m.metricsLoadState()
+	_, recovered := m.metricsSnapshot()
 	if recovered.err != nil {
 		t.Fatalf("recovered metricsLoadState still has err: %+v", recovered)
 	}

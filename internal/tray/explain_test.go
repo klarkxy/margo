@@ -275,7 +275,7 @@ func TestHeroSuggestionButtonsRunTheirNavigationActions(t *testing.T) {
 
 	m.runSuggestion(suggestModel, "o/r", 7)
 	if got := m.ActivePage(); got != PageConfig {
-		t.Fatalf("model suggestion opened page %d, want %d", got, PageConfig)
+		t.Fatalf("model suggestion opened page %d, want %d", got, ConfigSubModel)
 	}
 	if got := m.ConfigSubPage(); got != ConfigSubModel {
 		t.Fatalf("model suggestion opened config subpage %d, want %d", got, ConfigSubModel)
@@ -351,7 +351,7 @@ func TestAttemptRowsExplainErrorsAndMoveIDsToTooltips(t *testing.T) {
 		t.Fatalf("attempt ID tooltip did not appear: %q", row.Texts())
 	}
 
-	queue := ui.NewTester(func(c *ui.Context) { m.queueAttemptCard(c, failed, false, false, false) }, 640, 170)
+	queue := ui.NewTester(func(c *ui.Context) { m.queueAttempt(c, failed, "", false, false, false) }, 640, 170)
 	if queue.HasText(failed.ID) {
 		t.Fatal("attempt ID is still visible in the queue card")
 	}

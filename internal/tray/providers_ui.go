@@ -173,12 +173,6 @@ func (m *Model) clearProviderRuntimeCacheLocked(name string) {
 	m.providerStatusGen++
 }
 
-func (m *Model) clearProviderRuntimeCache(name string) {
-	m.mu.Lock()
-	m.clearProviderRuntimeCacheLocked(name)
-	m.mu.Unlock()
-}
-
 func (m *Model) providerStatus(name string) (api.ProviderStatus, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
