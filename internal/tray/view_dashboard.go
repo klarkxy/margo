@@ -588,7 +588,7 @@ func (m *Model) repoWatchScope(c *ui.Context, pal palette, roleLabelMap map[stri
 
 			ui.Box(c).FillWidth().Height(1).Background(pal.Border)
 
-			showAdvRules := m.advRepoRulesOpen || !m.cfgForm.UseDefaultAuthors || watchAuthorsCustomized(m.cfgForm.WatchAuthors)
+			showAdvRules := m.advRepoRulesOpen || !m.cfgForm.usesDefaultAuthors()
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
 				if uiDisclosure(c, m.Text("advancedToggle"), showAdvRules).Clicked() {
 					m.advRepoRulesOpen = !m.advRepoRulesOpen
@@ -610,8 +610,10 @@ func (m *Model) repoWatchScope(c *ui.Context, pal palette, roleLabelMap map[stri
 							active := hasCSVRole(m.cfgForm.WatchAuthors, role)
 							if uiButtonChoice(c, lbl, active).Clicked() {
 								m.cfgForm.ConfirmRoleRepair = false
-								m.cfgForm.UseDefaultAuthors = false
 								m.cfgForm.WatchAuthors = toggleCSVRole(m.cfgForm.WatchAuthors, role)
+								if m.cfgForm.usesDefaultAuthors() {
+									m.cfgForm.WatchAuthors = strings.Join(store.DefaultWatchAuthors(), ", ")
+								}
 								m.stageConfigEdit()
 							}
 						}

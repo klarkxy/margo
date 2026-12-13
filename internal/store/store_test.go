@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -596,5 +597,71 @@ func TestTypedSaveDoesNotDiscardUnknownConfigFields(t *testing.T) {
 	got, err := os.ReadFile(path)
 	if err != nil || string(got) != string(raw) {
 		t.Fatalf("rejected write changed original content: %q, %v", got, err)
+	}
+}
+
+func TestRevisionSavePreservesUnchangedRoleLiterals(t *testing.T) {
+	dir := t.TempDir()
+	t.Cleanup(SetConfigDirForTest(dir))
+	path := filepath.Join(dir, "config.json")
+	raw := []byte(`{"model_selections_migrated":true,"watch":{"owners":[" AcMe ","acme"],"authors":["owner","Member"]}}`)
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, rev, err := LoadConfigRevision()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Logs.KeepDays = 30
+	saved, err := SaveConfigAtRevision(cfg, rev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	current, gotRev, err := LoadConfigRevision()
+	if err != nil || gotRev != saved || current.Logs.KeepDays != 30 || !slices.Equal(current.Watch.Authors, []string{"owner", "Member"}) || !slices.Equal(current.Watch.Owners, []string{" AcMe ", "acme"}) {
+		t.Fatalf("unrelated change rewrote scope: %+v, %v", current.Watch, err)
+	}
+	resolved, err := ResolveWatch(current)
+	if err != nil || !slices.Equal(resolved.Authors, []string{"OWNER", "MEMBER"}) || !current.Watch.HasOwner("acme") {
+		t.Fatalf("runtime scope=%+v, %v", resolved, err)
+	}
+	cfg.Watch.Authors = []string{"contributor"}
+	if _, err := SaveConfigAtRevision(cfg, rev); !errors.Is(err, ErrConfigConflict) {
+		t.Fatalf("stale edit: %v", err)
+	}
+	if _, err := SaveConfigAtRevision(cfg, saved); err != nil {
+		t.Fatal(err)
+	}
+	got, err := LoadConfig()
+	if err != nil || !slices.Equal(got.Watch.Authors, []string{"CONTRIBUTOR"}) {
+		t.Fatalf("new role not canonical: %#v, %v", got.Watch.Authors, err)
+	}
+}
+
+func TestRevisionSaveRequiresLegacyRoleRepair(t *testing.T) {
+	dir := t.TempDir()
+	t.Cleanup(SetConfigDirForTest(dir))
+	path := filepath.Join(dir, "config.json")
+	raw := []byte(`{"model_selections_migrated":true,"watch":{"owners":[" AcMe "],"authors":[" member "]},"logs":{"keep_days":30}}`)
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, rev, err := LoadConfigRevision()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SaveConfigAtRevision(cfg, rev); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("unrepaired role: %v", err)
+	}
+	if after, err := os.ReadFile(path); err != nil || string(after) != string(raw) {
+		t.Fatalf("invalid write changed file: %q, %v", after, err)
+	}
+	cfg.Watch.Authors = []string{strings.TrimSpace(cfg.Watch.Authors[0])}
+	if _, err := SaveConfigAtRevision(cfg, rev); err != nil {
+		t.Fatal(err)
+	}
+	got, err := LoadConfig()
+	if err != nil || !slices.Equal(got.Watch.Authors, []string{"MEMBER"}) || !slices.Equal(got.Watch.Owners, []string{" AcMe "}) || got.Logs.KeepDays != 30 {
+		t.Fatalf("unexpected repair: %+v %d %v", got.Watch, got.Logs.KeepDays, err)
 	}
 }

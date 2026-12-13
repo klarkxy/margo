@@ -65,7 +65,7 @@ func sortedPoolNames(pools map[string]store.PoolConfig) []string {
 }
 
 func clonePoolsMap(src map[string]store.PoolConfig) map[string]store.PoolConfig {
-	if len(src) == 0 {
+	if src == nil {
 		return nil
 	}
 	out := make(map[string]store.PoolConfig, len(src))
@@ -77,19 +77,13 @@ func clonePoolsMap(src map[string]store.PoolConfig) map[string]store.PoolConfig 
 }
 
 func cloneRoutesSlice(src []store.RouteConfig) []store.RouteConfig {
-	if len(src) == 0 {
+	if src == nil {
 		return nil
 	}
 	out := make([]store.RouteConfig, len(src))
 	for i, r := range src {
-		r.Name = strings.TrimSpace(r.Name)
 		r.Repos = slices.Clone(r.Repos)
 		r.Authors = slices.Clone(r.Authors)
-		r.Model = strings.TrimSpace(r.Model)
-		r.Effort = strings.TrimSpace(r.Effort)
-		r.Intensity = strings.TrimSpace(r.Intensity)
-		r.Plan = strings.TrimSpace(r.Plan)
-		r.Timeout = strings.TrimSpace(r.Timeout)
 		out[i] = r
 	}
 	return out
@@ -454,6 +448,7 @@ func (m *Model) saveNewRouteDraft() bool {
 		Effort:    effort,
 	}
 	m.cfgForm.Routes = append(m.cfgForm.Routes, route)
+	m.cfgForm.routeOriginalNames = append(m.cfgForm.routeOriginalNames, route.Name)
 	m.cfgForm.NewRouteName = ""
 	m.cfgForm.NewRouteRepos = ""
 	m.cfgForm.NewRouteAuthors = ""
@@ -801,11 +796,12 @@ func (m *Model) configRoutesSection(c *ui.Context, pal palette) {
 			}
 
 			if moveFrom >= 0 && moveTo >= 0 {
-				m.cfgForm.Routes[moveFrom], m.cfgForm.Routes[moveTo] = m.cfgForm.Routes[moveTo], m.cfgForm.Routes[moveFrom]
+				m.cfgForm.swapRoutes(moveFrom, moveTo)
 				clear(m.routeEditing)
 				m.stageConfigEdit()
 			} else if removeIdx >= 0 {
-				m.cfgForm.Routes = append(m.cfgForm.Routes[:removeIdx], m.cfgForm.Routes[removeIdx+1:]...)
+				m.cfgForm.Routes = slices.Delete(m.cfgForm.Routes, removeIdx, removeIdx+1)
+				m.cfgForm.routeOriginalNames = slices.Delete(m.cfgForm.routeOriginalNames, removeIdx, removeIdx+1)
 				clear(m.routeEditing)
 				m.stageConfigEdit()
 			}

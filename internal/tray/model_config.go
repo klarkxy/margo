@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -30,7 +32,7 @@ type configForm struct {
 	WatchInterval      string
 	WatchWhoIdx        int
 	WatchAuthors       string
-	UseDefaultAuthors  bool
+	UseDefaultAuthors  bool // explicit mode choice, independent of reversible chip edits
 	ConfirmRoleRepair  bool
 	ConfirmOwnerRepair bool
 	WatchOwners        string
@@ -52,6 +54,7 @@ type configForm struct {
 	Models             map[string]store.ModelSettings
 	Pools              map[string]store.PoolConfig
 	Routes             []store.RouteConfig
+	routeOriginalNames []string // follows each row through moves and deletions
 	NewRepoName        string
 	NewRepoPath        string
 	NewRepoWatch       bool
@@ -192,20 +195,18 @@ func newConfigForm(cfg store.Config) configForm {
 		LabelDecision:      cfg.Labels.NeedsDecision,
 		LabelReReview:      cfg.Labels.ReReview,
 		LabelReviewer:      cfg.Labels.Reviewer,
-		Repos:              append([]store.RepoConfig(nil), cfg.Repos...),
-		Providers:          append([]store.ProviderConfig(nil), cfg.Providers...),
-		People:             append([]store.PersonConfig(nil), cfg.People...),
+		Repos:              slices.Clone(cfg.Repos),
+		Providers:          slices.Clone(cfg.Providers),
+		People:             slices.Clone(cfg.People),
+		Models:             maps.Clone(cfg.Models),
 		Pools:              clonePoolsMap(cfg.Pools),
 		Routes:             cloneRoutesSlice(cfg.Routes),
 		NewRepoWatch:       true,
 		NewProvProto:       "openai-responses",
 		NewPoolStrategy:    store.PoolStrategyFailover,
 	}
-	if len(cfg.Models) > 0 {
-		f.Models = make(map[string]store.ModelSettings, len(cfg.Models))
-		for k, v := range cfg.Models {
-			f.Models[k] = v
-		}
+	for _, route := range cfg.Routes {
+		f.routeOriginalNames = append(f.routeOriginalNames, route.Name)
 	}
 	return f
 }
@@ -263,52 +264,50 @@ func (f configForm) toConfig(base store.Config) (store.Config, error) {
 		return store.Config{}, err
 	}
 
+	// Start from the confirmed snapshot, not the display defaults. Keep this
+	// projection shared by preview, staged changes and the full Apply request.
 	cfg := base
-	cfg.Model = strings.TrimSpace(f.Model)
-	cfg.Effort = effortValues[max(0, min(f.EffortIdx, len(effortValues)-1))]
-	cfg.Language = langValues[max(0, min(f.LangIdx, len(langValues)-1))]
-	cfg.Plan = planValues[max(0, min(f.PlanIdx, len(planValues)-1))]
-	cfg.Intensity = intensityValues[max(0, min(f.IntensityIdx, len(intensityValues)-1))]
+	cfg.Model = draftText(base.Model, f.Model)
+	cfg.Effort = draftChoice(base.Effort, effortValues, f.EffortIdx)
+	cfg.Language = draftChoice(base.Language, langValues, f.LangIdx)
+	cfg.Plan = draftChoice(base.Plan, planValues, f.PlanIdx)
+	cfg.Intensity = draftChoice(base.Intensity, intensityValues, f.IntensityIdx)
 	cfg.Concurrency = concurrency
-	cfg.IdleTimeout = strings.TrimSpace(f.IdleTimeout)
-	cfg.Timeout = strings.TrimSpace(f.Timeout)
-	if len(f.Models) > 0 {
-		cfg.Models = make(map[string]store.ModelSettings, len(f.Models))
-		for k, v := range f.Models {
-			cfg.Models[k] = v
-		}
-	} else {
-		cfg.Models = nil
-	}
+	cfg.IdleTimeout = draftText(base.IdleTimeout, f.IdleTimeout)
+	cfg.Timeout = draftText(base.Timeout, f.Timeout)
+	cfg.Models = maps.Clone(f.Models)
 	cfg.Pools = clonePoolsMap(f.Pools)
 	cfg.Routes = cloneRoutesSlice(f.Routes)
-	cfg.Providers = append([]store.ProviderConfig(nil), f.Providers...)
-	repos := make([]store.RepoConfig, len(f.Repos))
-	for i, r := range f.Repos {
-		r.Name = strings.TrimSpace(r.Name)
-		r.Path = strings.TrimSpace(r.Path)
-		repos[i] = r
+	for i := range cfg.Routes {
+		original := ""
+		if i < len(f.routeOriginalNames) {
+			original = f.routeOriginalNames[i]
+		}
+		cfg.Routes[i].Name = draftText(original, cfg.Routes[i].Name)
 	}
-	cfg.Repos = repos
-	cfg.People = append([]store.PersonConfig(nil), f.People...)
-	cfg.Watch.Interval = strings.TrimSpace(f.WatchInterval)
-	cfg.Watch.Who = whoValues[max(0, min(f.WatchWhoIdx, len(whoValues)-1))]
+	cfg.Providers = slices.Clone(f.Providers)
+	cfg.Repos = draftRepos(base.Repos, f.Repos)
+	cfg.People = slices.Clone(f.People)
+	cfg.Watch.Interval = draftText(base.Watch.Interval, f.WatchInterval)
+	cfg.Watch.Who = draftChoice(base.Watch.Who, whoValues, f.WatchWhoIdx)
 	cfg.Watch.Authors = authors
 	cfg.Watch.Owners = owners
-	cfg.Watch.Debounce = strings.TrimSpace(f.WatchDebounce)
-	cfg.Watch.JobTimeout = strings.TrimSpace(f.WatchTimeout)
+	cfg.Watch.Debounce = draftText(base.Watch.Debounce, f.WatchDebounce)
+	cfg.Watch.JobTimeout = draftText(base.Watch.JobTimeout, f.WatchTimeout)
 	cfg.Watch.AutoPost = f.WatchAutoPost
-	waitForChecks := f.WatchWaitForChecks
-	cfg.Watch.WaitForChecks = &waitForChecks
+	if base.Watch.WaitForChecks != nil || !f.WatchWaitForChecks {
+		wait := f.WatchWaitForChecks
+		cfg.Watch.WaitForChecks = &wait
+	}
 	cfg.Watch.Limits.PerHour = perHour
 	cfg.Watch.Limits.PerDay = perDay
 	cfg.Logs.KeepDays = keepDays
 	cfg.Labels = store.LabelsConfig{
-		Approved:         strings.TrimSpace(f.LabelApproved),
-		ChangesRequested: strings.TrimSpace(f.LabelChanges),
-		NeedsDecision:    strings.TrimSpace(f.LabelDecision),
-		ReReview:         strings.TrimSpace(f.LabelReReview),
-		Reviewer:         strings.TrimSpace(f.LabelReviewer),
+		Approved:         draftText(base.Labels.Approved, f.LabelApproved),
+		ChangesRequested: draftText(base.Labels.ChangesRequested, f.LabelChanges),
+		NeedsDecision:    draftText(base.Labels.NeedsDecision, f.LabelDecision),
+		ReReview:         draftText(base.Labels.ReReview, f.LabelReReview),
+		Reviewer:         draftText(base.Labels.Reviewer, f.LabelReviewer),
 	}
 	if issues := store.ConfigIssues(cfg); len(issues) > 0 {
 		issue := issues[0]
@@ -501,10 +500,6 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 	m.mu.Lock()
 	ready = m.configReady
 	pending := m.pendingCfg
-	addingProvider := m.providerAddingName
-	if addingProvider == "" {
-		addingProvider = m.providerAddLastName
-	}
 	confirmation := m.confirmAutoPost
 	enabling := confirmation != nil && confirmation.enabling
 	if enabling && pending != nil && !pending.explicit {
@@ -514,8 +509,10 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 	}
 	enabled := pending != nil && pending.saved && pending.Config.Watch.AutoPost &&
 		confirmation != nil && (enabling || confirmation.enableDone && confirmation.enableErr == nil)
+	// A healthy read clears the load error, but is not consent to discard a
+	// draft. Keep the original revision with it so stale saves still conflict.
 	apply := pending != nil && (pending.explicit && pending.editRev == m.cfgEditRev ||
-		!pending.explicit && (pending.recovered || !m.cfgFormInit || !m.cfgDirty))
+		!pending.explicit && (!m.cfgFormInit || !m.cfgDirty))
 	if apply {
 		m.cfgFormGen++
 		m.cfgApplyErr = nil
@@ -526,15 +523,10 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 		m.cfgSavedKey = ""
 	}
 	if apply || (pending != nil && (pending.saved || pending.matchesSave)) {
-		if !apply && addingProvider != "" && !providerConfigured(m.cfgForm.Providers, addingProvider) {
-			// A different tab changed the draft during onboarding. Incorporate
-			// only the newly committed row; never reset the user's later edits.
-			for _, p := range pending.Config.Providers {
-				if p.Name == addingProvider {
-					m.cfgForm.Providers = append(m.cfgForm.Providers, p)
-					break
-				}
-			}
+		if !apply {
+			// A provider can be added by a standalone save while the user
+			// starts a new draft. Do not remove that provider on the next Apply.
+			m.cfgForm.adoptAddedProviders(m.cfgBase.Providers, pending.Config.Providers)
 		}
 		m.cfgBase = pending.Config
 		m.cfgRevision = pending.Revision
@@ -569,8 +561,11 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 		if pending.saved {
 			m.cfgSavedKey = "configSaved"
 		}
-	} else if enabled {
-		m.cfgForm.WatchAutoPost = true
+	} else if pending != nil && (pending.saved || pending.matchesSave) {
+		if enabled {
+			m.cfgForm.WatchAutoPost = true
+		}
+		m.reconcileConfigDirty()
 	}
 	return ready, m.cfgSavedKey
 }
@@ -912,10 +907,10 @@ func (m *Model) hasIncompleteWatchedRepo() bool {
 
 func (m *Model) markConfigEdited() {
 	m.cfgEditRev++
-	m.cfgDraftRev++
 	m.cfgDirty = true
 	m.cfgSavedKey = ""
 	m.mu.Lock()
+	m.cfgDraftRev++
 	m.cfgApplyErr = nil
 	m.mu.Unlock()
 }
@@ -923,22 +918,22 @@ func (m *Model) markConfigEdited() {
 // Stage edits without writing configuration, including on Enter, blur, and navigation.
 func (m *Model) stageConfigEdit() {
 	m.markConfigEdited()
+	m.reconcileConfigDirty()
+}
+
+func (m *Model) reconcileConfigDirty() {
 	if m.cfgFormInit && !m.cfgRecovery && !m.configSaveInFlight() {
-		original := newConfigForm(m.cfgBase)
-		original.keepPendingAdditions(m.cfgForm)
-		// A legacy baseline can fail strict validation even when untouched.
-		// Compare inputs before serialization, never relax the write gate.
-		if reflect.DeepEqual(m.cfgForm, original) {
-			m.cfgDirty = false
+		fields, err := m.cfgForm.changedFields(m.cfgBase)
+		if err != nil {
+			// Legacy inputs may fail strict validation even when untouched.
+			// A literal undo is clean but never bypasses the Apply gate.
+			original := newConfigForm(m.cfgBase)
+			original.keepPendingAdditions(m.cfgForm)
+			m.cfgDirty = !reflect.DeepEqual(m.cfgForm, original)
 			return
 		}
-		if m.hasIncompleteWatchedRepo() {
-			return
-		}
-		draft, draftErr := m.cfgForm.toConfig(m.cfgBase)
-		baseline, baselineErr := original.toConfig(m.cfgBase)
-		if draftErr == nil && baselineErr == nil && reflect.DeepEqual(draft, baseline) {
-			m.cfgDirty = false
+		if !m.hasIncompleteWatchedRepo() {
+			m.cfgDirty = len(fields) != 0
 		}
 	}
 }
@@ -972,10 +967,15 @@ func (m *Model) beginCfgFieldsFrame() {
 func (m *Model) finishCfgFieldEdit(entry *cfgFieldEdit, value string) {
 	if !m.cfgDiscardPressed && !m.confirmReload && m.confirmAutoPost == nil && value != entry.start {
 		entry.commit()
+		m.reconcileConfigDirty()
 		return
 	}
 	// Only clear dirtiness for this field's own reverted edit. An unchanged
 	// field losing focus must not undo another control's edit in the same frame.
+	if m.cfgFormInit && value == entry.start && entry.lastEditRev != 0 {
+		m.reconcileConfigDirty()
+		return
+	}
 	if value == entry.start && !entry.dirtyBefore && entry.lastEditRev != 0 &&
 		entry.lastEditRev == m.cfgEditRev && !m.hasIncompleteWatchedRepo() && !m.cfgRecovery && !m.configSaveInFlight() {
 		m.cfgDirty = false

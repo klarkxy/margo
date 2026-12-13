@@ -2,6 +2,7 @@ package tray
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/egoist/mygo/ui"
@@ -40,6 +41,12 @@ func parseWatchOwners(raw string) (owners, duplicates []string, err error) {
 	return owners, duplicates, err
 }
 
+// Chips edit membership, not the explicit mode choice. Restoring all the
+// default roles by chip should inherit again unless Custom was selected.
+func (f configForm) usesDefaultAuthors() bool {
+	return f.UseDefaultAuthors && !watchAuthorsCustomized(f.WatchAuthors)
+}
+
 func (f configForm) watchInputs(base store.Config) ([]string, []string, error) {
 	for _, issue := range store.ConfigIssues(base) {
 		if issue.Code == "invalid_owner" && !f.ConfirmOwnerRepair {
@@ -53,12 +60,21 @@ func (f configForm) watchInputs(base store.Config) ([]string, []string, error) {
 	if err != nil {
 		return nil, nil, fieldConfigError("watch.owners", err)
 	}
-	if f.UseDefaultAuthors && f.WatchAuthors == strings.Join(store.DefaultWatchAuthors(), ", ") {
+	// Validate before restoring any original representation, and never
+	// restore malformed literals over an explicitly confirmed repair.
+	if !f.ConfirmOwnerRepair && f.WatchOwners == strings.Join(base.Watch.Owners, ", ") {
+		owners = slices.Clone(base.Watch.Owners)
+	}
+	if f.usesDefaultAuthors() {
 		return nil, owners, nil
 	}
 	authors, invalid := parseAuthorRoles(f.WatchAuthors)
 	if invalid != "" {
 		return nil, nil, fieldConfigError("watch.authors", fmt.Errorf("invalid GitHub role %q", invalid))
+	}
+	if !f.ConfirmRoleRepair && base.Watch.Authors != nil &&
+		normalizeCSVRoles(f.WatchAuthors) == normalizeCSVRoles(strings.Join(base.Watch.Authors, ", ")) {
+		authors = slices.Clone(base.Watch.Authors)
 	}
 	return authors, owners, nil
 }
@@ -105,14 +121,14 @@ func (m *Model) ownerField(c *ui.Context, pal palette) {
 func (m *Model) roleMode(c *ui.Context, pal palette) {
 	f := &m.cfgForm
 	ui.Row(c).FillWidth().Gap(6).Wrap().Children(func() {
-		if uiButtonChoice(c, m.Text("repoRolesDefault"), f.UseDefaultAuthors).Clicked() {
+		if uiButtonChoice(c, m.Text("repoRolesDefault"), f.usesDefaultAuthors()).Clicked() {
 			f.ConfirmRoleRepair = false
 			m.advRepoRulesOpen = true // Keep any pending repair confirmation visible.
 			f.UseDefaultAuthors = true
 			f.WatchAuthors = strings.Join(store.DefaultWatchAuthors(), ", ")
 			m.stageConfigEdit()
 		}
-		if uiButtonChoice(c, m.Text("repoRolesCustom"), !f.UseDefaultAuthors).Clicked() {
+		if uiButtonChoice(c, m.Text("repoRolesCustom"), !f.usesDefaultAuthors()).Clicked() {
 			f.ConfirmRoleRepair = false
 			f.UseDefaultAuthors = false
 			m.stageConfigEdit()
@@ -123,7 +139,7 @@ func (m *Model) roleMode(c *ui.Context, pal palette) {
 		ui.Text(c, fmt.Sprintf(m.Text("repoInvalidRole"), invalid)).FontSize(12).TextColor(pal.Danger)
 		return
 	}
-	if !f.UseDefaultAuthors && len(roles) == 0 {
+	if !f.usesDefaultAuthors() && len(roles) == 0 {
 		ui.Text(c, m.Text("repoRolesEmpty")).FontSize(12).TextColor(pal.Danger)
 	}
 	for _, issue := range store.ConfigIssues(m.cfgBase) {
