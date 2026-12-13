@@ -131,6 +131,8 @@ margo config explain --repo my-org/service --author guest-dev --role CONTRIBUTOR
 
 GitHub credentials are required only for `margo pr`, `margo post`, `margo serve`, and `margo-tray`. When `github.user` is unset, Margo uses `GH_TOKEN`, `GITHUB_TOKEN`, or `gh auth token`. When `github.user` is set, Margo uses only `gh auth token --hostname github.com --user <user>`, and changing `github.user` requires restarting the service.
 
+For automatic screening, omitted or null `watch.authors` uses `OWNER`, `MEMBER` and `COLLABORATOR`. `CONTRIBUTOR` is valid but not a default. An explicit empty list matches nobody. An unknown role or surrounding whitespace pauses automatic screening until the list is corrected and confirmed; the tray never silently drops a role.
+
 ## Usage
 
 ```sh

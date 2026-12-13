@@ -71,6 +71,7 @@ type AgentReport struct {
 
 type Result struct {
 	Model                string
+	Effort               string // Requested effort of the selected home model, not overflow workers.
 	ModelSource          string
 	Findings             []finding.Finding
 	Candidates           []finding.Candidate

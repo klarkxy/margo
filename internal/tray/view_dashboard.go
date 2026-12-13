@@ -588,7 +588,7 @@ func (m *Model) repoWatchScope(c *ui.Context, pal palette, roleLabelMap map[stri
 
 			ui.Box(c).FillWidth().Height(1).Background(pal.Border)
 
-			showAdvRules := m.advRepoRulesOpen || !m.cfgForm.UseDefaultAuthors || watchAuthorsCustomized(m.cfgForm.WatchAuthors)
+			showAdvRules := m.advRepoRulesOpen || !m.cfgForm.usesDefaultAuthors()
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
 				if uiDisclosure(c, m.Text("advancedToggle"), showAdvRules).Clicked() {
 					m.advRepoRulesOpen = !m.advRepoRulesOpen
@@ -609,8 +609,11 @@ func (m *Model) repoWatchScope(c *ui.Context, pal palette, roleLabelMap map[stri
 							}
 							active := hasCSVRole(m.cfgForm.WatchAuthors, role)
 							if uiButtonChoice(c, lbl, active).Clicked() {
-								m.cfgForm.UseDefaultAuthors = false
+								m.cfgForm.ConfirmRoleRepair = false
 								m.cfgForm.WatchAuthors = toggleCSVRole(m.cfgForm.WatchAuthors, role)
+								if m.cfgForm.usesDefaultAuthors() {
+									m.cfgForm.WatchAuthors = strings.Join(store.DefaultWatchAuthors(), ", ")
+								}
 								m.stageConfigEdit()
 							}
 						}
@@ -695,6 +698,12 @@ func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
 	if len(ids) > 1 {
 		return m.conflictEditor(c, pal, row.Name, ids)
 	}
+	invalidName := !store.ValidRepoName(row.Name)
+	if invalidName && len(ids) == 0 {
+		// Do not resurrect a saved invalid row after its draft was renamed.
+		return nil
+	}
+	var rename func()
 	row.Index = -1
 	row.Mode = store.RepoWatchInherit
 	if len(ids) == 1 {
@@ -776,6 +785,9 @@ func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
 				}
 			})
 
+			if invalidName {
+				rename = m.repoNameRepair(c, pal, row.Index)
+			}
 			if repo != nil && repo.EffectiveWatchMode() == store.RepoWatchExclude {
 				key := "repoRemovalOutside"
 				if m.cfgForm.repoWatchConfig().HasOwner(row.Owner) {
@@ -832,6 +844,9 @@ func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
 				}
 			})
 		})
+	if rename != nil {
+		return rename
+	}
 	if removeIdx >= 0 {
 		return func() {
 			m.cfgForm.Repos = append(m.cfgForm.Repos[:removeIdx], m.cfgForm.Repos[removeIdx+1:]...)

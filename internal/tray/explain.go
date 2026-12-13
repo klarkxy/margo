@@ -30,6 +30,8 @@ type explanation struct {
 }
 
 var reasonExplanations = map[policy.Reason]explanation{
+	policy.ReasonVerificationPending: {key: "reason_verification_pending", primary: suggestNone},
+
 	policy.ReasonClosed:            {key: "reason_closed", primary: suggestNone},
 	policy.ReasonAccessBlocked:     {key: "reason_access_blocked", primary: suggestRepos},
 	policy.ReasonHeld:              {key: "reason_held", primary: suggestReviewNow},
@@ -61,6 +63,7 @@ var errorExplanations = map[policy.ErrorClass]explanation{
 	policy.ErrClassGitHubTransient:   {key: "errClass_github_transient", primary: suggestRetry},
 	policy.ErrClassProviderRejected:  {key: "errClass_provider_rejected", primary: suggestModel, secondary: suggestRetry},
 	policy.ErrClassTimeout:           {key: "errClass_timeout", primary: suggestRetry, secondary: suggestReview, secondaryLabelKey: "suggestTimeout"},
+	policy.ErrClassUnverified:        {key: "errClass_pr_unverified", primary: suggestNone},
 	policy.ErrClassRefused:           {key: "errClass_refused", primary: suggestNone},
 	policy.ErrClassCanceled:          {key: "errClass_canceled", primary: suggestReviewNow},
 	policy.ErrClassInternal:          {key: "errClass_internal", primary: suggestRetry},
@@ -69,6 +72,9 @@ var errorExplanations = map[policy.ErrorClass]explanation{
 func explainPR(view engine.PRView) (explanation, bool) {
 	if view.Running != nil {
 		return explanation{}, false
+	}
+	if verifyingPR(view) && view.Reason != policy.ReasonAccessBlocked {
+		return reasonExplanations[policy.ReasonVerificationPending], true
 	}
 	switch view.Reason {
 	case "", policy.ReasonReady, policy.ReasonManualRequest:
@@ -127,7 +133,7 @@ func (m *Model) explanationSuggestionLabel(ex explanation, s suggestion) string 
 func (m *Model) validSuggestion(s suggestion, view engine.PRView) suggestion {
 	switch s {
 	case suggestRetry:
-		if prIsClosed(view) {
+		if prIsClosed(view) || verifyingPR(view) {
 			return suggestNone
 		}
 		if canRetryPR(view) {
@@ -135,7 +141,7 @@ func (m *Model) validSuggestion(s suggestion, view engine.PRView) suggestion {
 		}
 		return suggestReviewNow
 	case suggestReviewNow:
-		if prIsClosed(view) {
+		if prIsClosed(view) || verifyingPR(view) {
 			return suggestNone
 		}
 	case suggestResume:
