@@ -268,6 +268,7 @@ func (m *Model) cfgField(c *ui.Context, key, label string, value *string, placeh
 		}
 		commit()
 	})
+	m.focusConfigEditor(key, field)
 	changed := field.Changed()
 	focused := field.Focused()
 	entry := m.cfgActiveFields[key]
@@ -297,16 +298,6 @@ func (m *Model) hasConfigSaveActions(dirty bool, savedMsg string) bool {
 	return m.configSaveInFlight() || dirty || savedMsg != "" || m.canRepairConfigForm()
 }
 
-func (m *Model) configActionBarSlot(c *ui.Context, ready, dirty, canSave bool, savedMsg string) {
-	if ready && m.hasConfigSaveActions(dirty, savedMsg) {
-		uiPageBar(c, nil, func() {
-			m.renderConfigSaveActions(c, dirty, canSave, savedMsg)
-		})
-		return
-	}
-	ui.Row(c).FillWidth().Height(0).Shrink(0)
-}
-
 func (m *Model) hasConfigFieldError(key string) bool {
 	var err *configFieldError
 	return errors.As(m.configApplyError(), &err) && err.field == key
@@ -329,9 +320,13 @@ func (m *Model) renderConfigSaveActions(c *ui.Context, dirty, canSave bool, save
 	case saving:
 		uiBadge(c, m.Text("cfgApplying"), toneInfo)
 	case err != nil:
-		uiBadge(c, fmt.Sprintf(m.Text("cfgApplyFailed"), firstLine(err.Error())), toneDanger)
+		ui.Text(c, fmt.Sprintf(m.Text("cfgApplyFailed"), firstLine(err.Error()))).FontSize(12).TextColor(pal(c).Danger).MaxLines(3).Ellipsis("...")
+		var field *configFieldError
+		if errors.As(err, &field) && uiButtonSmall(c, m.Text("cfgLocate"), btnSecondary).Clicked() {
+			m.jumpToConfigField(field.field)
+		}
 	case dirty && incompleteRepo:
-		uiBadge(c, fmt.Sprintf(m.Text("cfgRepoPathBlocker"), missingRepo.Name), toneWarning)
+		ui.Text(c, fmt.Sprintf(m.Text("cfgRepoPathBlocker"), missingRepo.Name)).FontSize(12).TextColor(pal(c).Warning)
 	case dirty:
 		uiBadge(c, m.Text("cfgPendingChanges"), toneWarning)
 	case savedMsg != "":
@@ -339,6 +334,8 @@ func (m *Model) renderConfigSaveActions(c *ui.Context, dirty, canSave bool, save
 	}
 	if dirty && incompleteRepo {
 		if uiButtonSmall(c, m.Text("cfgGoFillRepo"), btnSecondary).Clicked() {
+			m.changesOpen = false
+			m.focusConfigKey = "repo.path." + repoDraftKey(missingRepo.Name)
 			m.openRepoList(missingRepo.Name)
 		}
 	}
@@ -481,7 +478,6 @@ func (m *Model) reposPage(c *ui.Context) {
 	if savedKey != "" {
 		savedMsg = m.Text("cfgApplied")
 	}
-	dirty := m.cfgDirty
 
 	roleLabelMap := map[string]string{
 		"OWNER":                  m.Text("roleOwner"),
@@ -493,15 +489,8 @@ func (m *Model) reposPage(c *ui.Context) {
 		"NONE":                   m.Text("roleNone"),
 	}
 
-	showActionBar := ready && m.hasConfigSaveActions(dirty, savedMsg)
-	pageGap := float32(16)
-	pageTopPad := float32(16)
-	if !showActionBar {
-		pageTopPad = 4
-	}
 	ui.Scroll(c).Key(fmt.Sprintf("repos:%d", m.repoTab)).Fill().Grow(1).Background(pal.Canvas).Children(func() {
-		ui.Column(c).Key("page:repos").Padding(pageTopPad, 24, 24, 24).Gap(pageGap).Transition(uiPanelTransition).Children(func() {
-			m.configActionBarSlot(c, ready, dirty, canSave, savedMsg)
+		ui.Column(c).Key("page:repos").Padding(16, 24, 24, 24).Gap(16).Transition(uiPanelTransition).Children(func() {
 
 			if m.repoTab == reposList {
 				m.repoAccessPanel(c, status.RepoAccess)
@@ -526,6 +515,7 @@ func (m *Model) reposPage(c *ui.Context) {
 			})
 		})
 	})
+	m.configActionBarSlot(c, ready, m.cfgDirty, canSave, savedMsg)
 }
 
 func (m *Model) addRepository(c *ui.Context, pal palette) {

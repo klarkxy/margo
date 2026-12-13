@@ -34,6 +34,7 @@ func (m *Model) limitTile(c *ui.Context, field, title string, value *string, fal
 				placeholder = m.Text("limitRequired")
 			}
 			input := uiField(c, "", value, placeholder).Label(label)
+			m.focusConfigEditor(field, input)
 			if input.Changed() {
 				if strings.TrimSpace(*value) == "" {
 					if m.cfgForm.emptyLimits == nil {

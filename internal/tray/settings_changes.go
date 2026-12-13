@@ -1,0 +1,303 @@
+package tray
+
+import (
+	"errors"
+	"fmt"
+	"maps"
+	"net/url"
+	"slices"
+	"strings"
+
+	"github.com/klarkxy/margo/internal/store"
+)
+
+// Count what Apply would actually submit. If a number cannot be parsed,
+// set that field aside in a scratch projection so other changes can still
+// be inspected and undone. Never repair the live draft this way.
+func (m *Model) pendingConfigFields() []string {
+	draft := m.cfgForm
+	var invalid []string
+	for key := range draft.emptyLimits {
+		invalid = append(invalid, key)
+	}
+	draft.emptyLimits = nil
+	for {
+		fields, err := draft.changedFields(m.cfgBase)
+		if err == nil {
+			if len(invalid) == 0 {
+				return fields
+			}
+			fields = append(fields, invalid...)
+			slices.Sort(fields)
+			return slices.Compact(fields)
+		}
+		var e *configFieldError
+		if !errors.As(err, &e) || slices.Contains(invalid, e.field) {
+			return invalid
+		}
+		invalid = append(invalid, e.field)
+		switch e.field {
+		case "concurrency":
+			draft.Concurrency = intToStr(m.cfgBase.Concurrency)
+		case "watch.limits.per_hour":
+			draft.LimitPerHour = intToStr(m.cfgBase.Watch.Limits.PerHour)
+		case "watch.limits.per_day":
+			draft.LimitPerDay = intToStr(m.cfgBase.Watch.Limits.PerDay)
+		case "logs.keep_days":
+			draft.LogsKeepDays = intToStr(m.cfgBase.Logs.KeepDays)
+		default:
+			return invalid
+		}
+	}
+}
+
+type draftChange struct {
+	title, from, to string
+	undo            func()
+}
+
+func (m *Model) configChange(key string, b *configForm) draftChange {
+	f := &m.cfgForm
+	unset := m.Text("cfgMissing")
+	value := func(s string) string {
+		if s == "" {
+			return unset
+		}
+		return s
+	}
+	text := func(label, old string, now *string) draftChange {
+		to := value(*now)
+		if f.emptyLimits[key] {
+			to = m.Text("cfgUnfinished")
+		}
+		return draftChange{m.Text(label), value(old), to, func() { *now = old }}
+	}
+	choice := func(label string, old int, now *int, labels []string) draftChange {
+		return draftChange{m.Text(label), labels[old], labels[*now], func() { *now = old }}
+	}
+	toggle := func(label string, old bool, now *bool) draftChange {
+		show := func(on bool) string {
+			if on {
+				return m.Text("cfgOn")
+			}
+			return m.Text("cfgOff")
+		}
+		return draftChange{m.Text(label), show(old), show(*now), func() { *now = old }}
+	}
+	// Only allowlisted, non-credential configuration values reach this view.
+	// Provider URLs are projected separately; never stringify the whole form.
+	group := func(label string, old, now any, undo func()) draftChange {
+		render := m.configGroupSummary
+		return draftChange{m.Text(label), render(old), render(now), undo}
+	}
+	switch key {
+	case "model":
+		return text("runPreviewModel", b.Model, &f.Model)
+	case "effort":
+		return choice("cfgEffort", b.EffortIdx, &f.EffortIdx, m.effortChoiceLabels())
+	case "language":
+		return choice("cfgLanguage", b.LangIdx, &f.LangIdx, langValues)
+	case "plan":
+		return choice("cfgPlan", b.PlanIdx, &f.PlanIdx, []string{m.Text("planSurvey"), m.Text("planGroups")})
+	case "intensity":
+		return choice("cfgIntensity", b.IntensityIdx, &f.IntensityIdx, m.intensityChoiceLabels()[1:])
+	case "concurrency":
+		return text("cfgConcurrency", b.Concurrency, &f.Concurrency)
+	case "timeout":
+		return text("cfgTimeout", b.Timeout, &f.Timeout)
+	case "idle_timeout":
+		return text("qIdleTimeout", b.IdleTimeout, &f.IdleTimeout)
+	case "watch.interval":
+		return text("qInterval", b.WatchInterval, &f.WatchInterval)
+	case "watch.debounce":
+		return text("qDebounce", b.WatchDebounce, &f.WatchDebounce)
+	case "watch.job_timeout":
+		return text("qJobTimeout", b.WatchTimeout, &f.WatchTimeout)
+	case "watch.limits.per_hour":
+		return text("quotaHour", b.LimitPerHour, &f.LimitPerHour)
+	case "watch.limits.per_day":
+		return text("quotaDay", b.LimitPerDay, &f.LimitPerDay)
+	case "watch.wait_for_checks":
+		return toggle("cfgWaitForChecks", b.WatchWaitForChecks, &f.WatchWaitForChecks)
+	case "watch.auto_post":
+		return toggle("cfgAutoPost", b.WatchAutoPost, &f.WatchAutoPost)
+	case "watch.authors":
+		change := text("cfgAuthors", b.WatchAuthors, &f.WatchAuthors)
+		if m.cfgBase.Watch.Authors == nil {
+			change.from = m.Text("cfgEffortAuto") + " · " + b.WatchAuthors
+		}
+		if f.WatchAuthors == "" {
+			change.to = m.Text("cfgEmpty")
+		}
+		return change
+	case "watch.owners":
+		return text("cfgOwners", b.WatchOwners, &f.WatchOwners)
+	case "watch.who":
+		return choice("cfgWho", b.WatchWhoIdx, &f.WatchWhoIdx, []string{m.Text("whoMine"), m.Text("whoReq"), m.Text("whoAll")})
+	case "logs.keep_days":
+		return text("qKeepDays", b.LogsKeepDays, &f.LogsKeepDays)
+	case "labels.approved":
+		return text("publishLabelApproved", b.LabelApproved, &f.LabelApproved)
+	case "labels.changes_requested":
+		return text("publishLabelChanges", b.LabelChanges, &f.LabelChanges)
+	case "labels.needs_decision":
+		return text("publishLabelDecision", b.LabelDecision, &f.LabelDecision)
+	case "labels.re_review":
+		return text("publishLabelReReview", b.LabelReReview, &f.LabelReReview)
+	case "labels.reviewer":
+		return text("publishLabelReviewer", b.LabelReviewer, &f.LabelReviewer)
+	case "providers":
+		old, next := providerSummary(b.Providers), providerSummary(f.Providers)
+		if old == next {
+			next += " · " + m.Text("cfgProviderHidden")
+		}
+		return draftChange{m.Text("cfgProvSec"), old, next, func() { f.Providers = b.Providers }}
+	case "people":
+		return group("cfgPeopleSec", b.People, f.People, func() { f.People = b.People })
+	case "pools":
+		return group("poolsSectionTitle", b.Pools, f.Pools, func() { f.Pools = b.Pools })
+	case "models":
+		return group("cfgModelOverrides", b.Models, f.Models, func() { f.Models = b.Models })
+	case "routes":
+		return group("routesTab", b.Routes, f.Routes, func() { f.Routes = b.Routes; clear(m.routeEditing) })
+	case "repos":
+		return group("cfgReposSec", b.Repos, f.Repos, func() { f.Repos = b.Repos; clear(m.editingRepoPaths) })
+	}
+	return m.repoChange(key, b.Repos)
+}
+
+// Collections are one setting in changedFields. Show their editable values,
+// in priority order where it matters, instead of raw storage JSON.
+func (m *Model) configGroupSummary(group any) string {
+	var parts []string
+	switch v := group.(type) {
+	case []store.RouteConfig:
+		for _, route := range v {
+			parts = append(parts, strings.TrimSpace(route.Name+" "+m.routeSummary(route)+" "+m.planValueLabel(route.Plan)+" "+route.Timeout))
+		}
+	case []store.PersonConfig:
+		for _, person := range v {
+			parts = append(parts, strings.TrimSpace("@"+person.Login+" · "+person.Model+" "+m.effortValueLabel(person.Effort)))
+		}
+	case map[string]store.PoolConfig:
+		for _, name := range slices.Sorted(maps.Keys(v)) {
+			pool := v[name]
+			parts = append(parts, strings.TrimSpace("@"+name+" · "+pool.EffectiveStrategy()+" · "+strings.Join(pool.Models, ", ")+" "+m.effortValueLabel(pool.Effort)+" "+pool.IdleTimeout))
+		}
+	case map[string]store.ModelSettings:
+		for _, name := range slices.Sorted(maps.Keys(v)) {
+			model := v[name]
+			parts = append(parts, strings.TrimSpace(fmt.Sprintf("%s · %s %s %s %s", name, model.Protocol, m.effortValueLabel(model.Effort), model.IdleTimeout, intToStr(model.MaxConcurrency))))
+		}
+	case []store.RepoConfig:
+		for _, repo := range v {
+			parts = append(parts, strings.TrimSpace(repo.Name+" · "+repo.EffectiveWatchMode()+" "+repo.Path+" "+repo.Model+" "+repo.Effort))
+		}
+	}
+	if len(parts) == 0 {
+		return m.Text("cfgEmpty")
+	}
+	return strings.Join(parts, "\n")
+}
+
+func providerSummary(providers []store.ProviderConfig) string {
+	var parts []string
+	for _, p := range providers {
+		host := "…"
+		if u, err := url.Parse(p.BaseURL); err == nil && u.Host != "" && (u.Scheme == "https" || u.Scheme == "http") {
+			host = u.Scheme + "://" + u.Host
+		}
+		parts = append(parts, strings.TrimSpace(p.Name+" · "+host+" "+p.Protocol))
+	}
+	if len(parts) == 0 {
+		return "–"
+	}
+	return strings.Join(parts, ", ")
+}
+
+func (m *Model) repoChange(key string, before []store.RepoConfig) draftChange {
+	f := &m.cfgForm
+	name := strings.TrimPrefix(key, "repos.")
+	index := func(rows []store.RepoConfig, id string) int {
+		return slices.IndexFunc(rows, func(r store.RepoConfig) bool { return repoDraftKey(r.Name) == id })
+	}
+	if name == "order" {
+		var sorted []store.RepoConfig
+		after := slices.Clone(f.Repos)
+		names := func(rows []store.RepoConfig) string {
+			var list []string
+			for _, r := range rows {
+				list = append(list, r.Name)
+			}
+			return strings.Join(list, ", ")
+		}
+		for _, r := range before {
+			if i := index(after, repoDraftKey(r.Name)); i >= 0 {
+				sorted = append(sorted, after[i])
+			}
+		}
+		for i, r := range after {
+			if index(before, repoDraftKey(r.Name)) >= 0 && len(sorted) > 0 {
+				after[i], sorted = sorted[0], sorted[1:]
+			}
+		}
+		return draftChange{m.Text("cfgRepoOrder"), names(after), names(f.Repos), func() { f.Repos = after }}
+	}
+	a, z := index(before, name), index(f.Repos, name)
+	if a < 0 && z >= 0 {
+		return draftChange{m.Text("cfgReposSec"), "–", f.Repos[z].Name, func() {
+			delete(m.editingRepoPaths, name)
+			f.Repos = slices.Delete(f.Repos, z, z+1)
+		}}
+	}
+	if a >= 0 && z < 0 {
+		return draftChange{m.Text("cfgReposSec"), before[a].Name, "–", func() {
+			// Keep the relative position of the restored row even when earlier
+			// rows have also been deleted.
+			pos := len(f.Repos)
+			for _, next := range before[a+1:] {
+				if i := index(f.Repos, repoDraftKey(next.Name)); i >= 0 {
+					pos = i
+					break
+				}
+			}
+			f.Repos = slices.Insert(f.Repos, pos, before[a])
+		}}
+	}
+	// A repository name can itself contain dots.
+	i := strings.LastIndexByte(name, '.')
+	if i < 0 {
+		return draftChange{title: key}
+	}
+	name, part := name[:i], name[i+1:]
+	a, z = index(before, name), index(f.Repos, name)
+	if a < 0 || z < 0 {
+		return draftChange{title: key}
+	}
+	old, r := before[a], &f.Repos[z]
+	show := func(value string) string {
+		if value == "" {
+			return m.Text("cfgMissing")
+		}
+		return value
+	}
+	change := func(label, from, to string, undo func()) draftChange {
+		return draftChange{old.Name + " · " + m.Text(label), show(from), show(to), undo}
+	}
+	switch part {
+	case "name":
+		return change("cfgReposSec", old.Name, r.Name, func() { r.Name = old.Name })
+	case "path":
+		return change("cfgRepoPath", old.Path, r.Path, func() { r.Path = old.Path; delete(m.editingRepoPaths, name) })
+	case "model":
+		return change("repoModelLabel", old.Model, r.Model, func() { r.Model = old.Model })
+	case "effort":
+		return change("cfgEffort", old.Effort, r.Effort, func() { r.Effort = old.Effort })
+	case "watch":
+		return change("cfgWho", old.EffectiveWatchMode(), r.EffectiveWatchMode(), func() {
+			r.Watch, r.WatchMode = old.Watch, old.WatchMode
+			delete(m.editingRepoPaths, name)
+		})
+	}
+	return draftChange{title: key}
+}
