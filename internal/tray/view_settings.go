@@ -756,6 +756,14 @@ func (m *Model) configModelProbeSection(c *ui.Context, pal palette, providerName
 	})
 }
 
+func (m *Model) concurrencyOptions() [][2]string {
+	options := [][2]string{{"1", m.Text("cfgOnePR")}}
+	for _, value := range []string{"2", "3", "5", "8"} {
+		options = append(options, [2]string{value, fmt.Sprintf(m.Text("cfgPRCount"), value)})
+	}
+	return options
+}
+
 func (m *Model) configSubReview(c *ui.Context) {
 	pal := pal(c)
 	card := func(title, desc string, body func()) {
@@ -791,7 +799,7 @@ func (m *Model) configSubReview(c *ui.Context) {
 		})
 	})
 	ui.Row(c).FillWidth().Gap(14).Wrap().Children(func() {
-		if uiChoiceTileDesc(c, m.Text("cfgConcurrency"), &m.cfgForm.Concurrency, "2", m.Text("cfgConcurrencyDesc"), [][2]string{{"1", "1x"}, {"2", "2x"}, {"3", "3x"}, {"5", "5x"}, {"8", "8x"}}, func() { m.configFieldError(c, "concurrency") }) {
+		if uiChoiceTileDesc(c, m.Text("cfgConcurrency"), &m.cfgForm.Concurrency, "2", m.Text("cfgConcurrencyDesc"), m.concurrencyOptions(), func() { m.configFieldError(c, "concurrency") }) {
 			m.stageConfigEdit()
 		}
 		if uiChoiceTileDesc(c, m.Text("cfgTimeout"), &m.cfgForm.Timeout, "", m.Text("cfgTimeoutDesc"), [][2]string{{"", m.Text("cfgTimeoutNone")}, {"10m", "10m"}, {"20m", "20m"}, {"45m", "45m"}}, func() { m.configFieldError(c, "timeout") }) {
@@ -807,7 +815,7 @@ func (m *Model) configSubReview(c *ui.Context) {
 			}
 			ui.Spacer(c)
 		})
-		if (m.advReviewOpen || m.hasConfigFieldError("idle_timeout")) && uiChoiceTile(c, m.Text("qIdleTimeout"), &m.cfgForm.IdleTimeout, "2m", "", [][2]string{{"1m", "1m"}, {"2m", "2m"}, {"5m", "5m"}}, func() { m.configFieldError(c, "idle_timeout") }) {
+		if (m.advReviewOpen || m.hasConfigFieldError("idle_timeout")) && uiChoiceTileDesc(c, m.Text("qIdleTimeout"), &m.cfgForm.IdleTimeout, "2m", m.Text("qIdleTimeoutDesc"), [][2]string{{"1m", "1m"}, {"2m", "2m"}, {"5m", "5m"}}, func() { m.configFieldError(c, "idle_timeout") }) {
 			m.stageConfigEdit()
 		}
 	})
@@ -832,12 +840,10 @@ func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay,
 	hourFallback, _ := m.EffectiveFallback("watch.limits.per_hour", "3")
 	dayFallback, _ := m.EffectiveFallback("watch.limits.per_day", "20")
 
-	ui.Row(c).
+	ui.Column(c).
 		FillWidth().
 		Padding(15, 18, 15, 18).
-		Gap(18).
-		AlignItems(ui.Center).
-		Wrap().
+		Gap(8).
 		Draw(func(p *ui.Painter, r ui.Rect) {
 			drawPanel(p, r, pal.Surface, pal.Border)
 		}).
@@ -847,7 +853,7 @@ func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay,
 				m.cfgForm.WatchWaitForChecks = waitForChecks
 				m.stageConfigEdit()
 			}
-			ui.Spacer(c)
+			ui.Text(c, m.Text("cfgWaitForChecksDesc")).FontSize(12).TextColor(pal.TextMuted)
 		})
 
 	ui.Row(c).FillWidth().Gap(14).Wrap().Children(func() {
@@ -950,7 +956,7 @@ func (m *Model) configSubPublish(c *ui.Context, cfgSnap api.ConfigSnapshot) {
 					m.stageConfigEdit()
 				}
 			}
-			ui.Text(c, fmt.Sprintf(m.Text("cfgAutoPostDesc"), activeUser)).FontSize(12).TextColor(pal.TextMuted).MaxLines(3)
+			ui.Text(c, fmt.Sprintf(m.Text("cfgAutoPostDesc"), activeUser)).FontSize(12).TextColor(pal.TextMuted)
 			if m.cfgForm.WatchAutoPost != cfgSnap.Config.Watch.AutoPost {
 				ui.Text(c, m.Text("cfgAutoPostPendingOff")).FontSize(12).Bold().TextColor(pal.Danger).MaxLines(3)
 			}
