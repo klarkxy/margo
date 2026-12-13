@@ -38,6 +38,9 @@ const (
 	ReasonClosed              Reason = "closed"
 	ReasonAccessBlocked       Reason = "access_blocked"
 	ReasonHeld                Reason = "held"
+	ReasonPartialDiscovery    Reason = "partial_discovery"
+	ReasonPersistenceFailed   Reason = "persistence_failed"
+	ReasonScanUnverified      Reason = "scan_unverified"
 	ReasonNotWatched          Reason = "not_watched"
 	ReasonIdentityUnknown     Reason = "identity_unknown"
 	ReasonWhoMismatch         Reason = "who_mismatch"
@@ -373,10 +376,6 @@ func Decide(in Input) Decision {
 		d.Stop = StopWatch
 		return d
 	}
-	if in.Repo.AutoHoldReason != "" {
-		d.Action, d.Reason = ActionWait, Reason(in.Repo.AutoHoldReason)
-		return d
-	}
 	if in.Me == "" && whoNeedsIdentity(in.Settings.Who) {
 		d.Action, d.Reason = ActionWait, ReasonIdentityUnknown
 		return d
@@ -425,6 +424,10 @@ func Decide(in Input) Decision {
 		return d
 	}
 
+	if in.Repo.AutoHoldReason != "" {
+		d.Action, d.Reason = ActionWait, Reason(in.Repo.AutoHoldReason)
+		return d
+	}
 	retry := 0
 	if watchSeq.retryPending {
 		if in.Now.Before(watchSeq.due) {
