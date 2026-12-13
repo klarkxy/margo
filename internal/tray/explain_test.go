@@ -275,7 +275,7 @@ func TestHeroSuggestionButtonsRunTheirNavigationActions(t *testing.T) {
 
 	m.runSuggestion(suggestModel, "o/r", 7)
 	if got := m.ActivePage(); got != PageConfig {
-		t.Fatalf("model suggestion opened page %d, want %d", got, ConfigSubModel)
+		t.Fatalf("model suggestion opened page %d, want %d", got, PageConfig)
 	}
 	if got := m.ConfigSubPage(); got != ConfigSubModel {
 		t.Fatalf("model suggestion opened config subpage %d, want %d", got, ConfigSubModel)
