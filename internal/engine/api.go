@@ -140,7 +140,21 @@ func (e *Engine) SetPaused(ctx context.Context, paused bool) error {
 			e.logf("save settings: %v", err)
 			return err
 		}
-		e.paused = paused
+		if e.paused != paused {
+			e.paused = paused
+			e.discovery.pausedGeneration++
+			if !paused {
+				e.discovery.awaitingCoverage = true
+				e.queueDiscovery()
+			} else {
+				e.rebuildInventory(true, false)
+				// An in-flight generation already schedules its replacement.
+				// Pausing alone must not invalidate discovery caches.
+				if !e.polling {
+					e.configSchedule()
+				}
+			}
+		}
 		e.decideAndDispatch(nil)
 		return nil
 	})
@@ -149,6 +163,7 @@ func (e *Engine) SetPaused(ctx context.Context, paused bool) error {
 func (e *Engine) ConfigChanged() {
 	e.send(func() {
 		e.reloadConfig()
+		e.configSchedule()
 		e.decideAndDispatch(nil)
 	})
 }

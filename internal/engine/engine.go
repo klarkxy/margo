@@ -85,6 +85,7 @@ func (realClock) AfterFunc(d time.Duration, f func()) (stop func() bool) {
 }
 
 type Options struct {
+	LoadActive    func() (store.Config, string, error)
 	Store         *state.Store
 	Book          *state.Book
 	Watcher       Watcher
@@ -147,6 +148,9 @@ type prState struct {
 }
 
 type Snapshot struct {
+	Watch  WatchInventory
+	config store.Config
+
 	Version          uint64
 	Readiness        string
 	Paused           bool
@@ -175,6 +179,7 @@ type PRView struct {
 	Running             *AttemptView   `json:"running,omitempty"`
 	Last                *AttemptView   `json:"last,omitempty"`
 	Publishing          bool           `json:"publishing"`
+	AuthorAssociation   string         `json:"author_association,omitempty"`
 }
 
 type AttemptView struct {
@@ -202,6 +207,8 @@ type AttemptView struct {
 
 type Engine struct {
 	scopeRevision uint64
+	discovery     discoveryCoordinator
+	loadActive    func() (store.Config, string, error)
 	store         *state.Store
 	book          *state.Book
 	watcher       Watcher
@@ -277,6 +284,7 @@ func New(opts Options) (*Engine, error) {
 		executor:      opts.Executor,
 		publisher:     opts.Publisher,
 		loadConfig:    opts.LoadConfig,
+		loadActive:    opts.LoadActive,
 		pool:          opts.Pool,
 		clock:         opts.Clock,
 		logf:          opts.Logf,

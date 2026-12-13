@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -179,6 +180,27 @@ func (c *Client) InvalidateAffiliatedRepos() {
 	c.affiliatedMu.Unlock()
 }
 
+// A service poll may be superseded while listing repositories. Keep its
+// cache write local until the engine accepts the entire round. The rate
+// limiter and identity checks still run on the shared client.
+type affiliatedBatchKey struct{}
+type affiliatedBatch struct {
+	mu    sync.Mutex
+	apply func()
+}
+
+func StageAffiliatedRepos(ctx context.Context) (context.Context, func()) {
+	batch := &affiliatedBatch{}
+	return context.WithValue(ctx, affiliatedBatchKey{}, batch), func() {
+		batch.mu.Lock()
+		defer batch.mu.Unlock()
+		if batch.apply != nil {
+			batch.apply()
+			batch.apply = nil
+		}
+	}
+}
+
 func (c *Client) affiliatedRepos(ctx context.Context, login string) RepoSource {
 	token := c.currentToken()
 	c.affiliatedMu.Lock()
@@ -191,13 +213,25 @@ func (c *Client) affiliatedRepos(ctx context.Context, login string) RepoSource {
 	}
 	result := c.listReposAt(ctx, "/user/repos?affiliation=owner,collaborator,organization_member&per_page=100")
 	if result.Complete && token == c.currentToken() {
-		c.affiliatedMu.Lock()
-		if generation == c.affiliatedGeneration {
-			c.affiliated = result
-			c.affiliatedTk = token
-			c.affiliatedLogin = login
+		apply := func() {
+			if token != c.currentToken() {
+				return
+			}
+			c.affiliatedMu.Lock()
+			if generation == c.affiliatedGeneration {
+				c.affiliated = result
+				c.affiliatedTk = token
+				c.affiliatedLogin = login
+			}
+			c.affiliatedMu.Unlock()
 		}
-		c.affiliatedMu.Unlock()
+		if batch, _ := ctx.Value(affiliatedBatchKey{}).(*affiliatedBatch); batch != nil {
+			batch.mu.Lock()
+			batch.apply = apply
+			batch.mu.Unlock()
+		} else {
+			apply()
+		}
 	}
 	return result
 }

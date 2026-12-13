@@ -118,6 +118,7 @@ func run(ctx context.Context, logw io.Writer, newGitHub func(context.Context, st
 			CanWriteReview: w.CanWriteReview, WriteReviewAvailable: w.WriteReviewAvailable, Logf: logf,
 		},
 		LoadConfig: loadRuntimeConfig,
+		LoadActive: configFile.LoadActive,
 		Pool:       pool,
 		Logf:       logf,
 		OnPriority: func(cfg store.Config) {

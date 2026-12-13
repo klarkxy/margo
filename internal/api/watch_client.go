@@ -1,0 +1,30 @@
+package api
+
+import (
+	"context"
+
+	"github.com/klarkxy/margo/internal/engine"
+	"github.com/klarkxy/margo/internal/store"
+)
+
+type WatchInventory = engine.WatchInventory
+type WatchSummary = engine.WatchSummary
+type WatchOwner = engine.WatchOwner
+type WatchRepo = engine.WatchRepo
+type WatchPreview = engine.WatchPreview
+type WatchRefresh = engine.WatchRefresh
+
+func (c *Client) WatchRepos(ctx context.Context) (WatchInventory, error) {
+	var out WatchInventory
+	return out, c.do(ctx, "GET", "/api/watch/repos", nil, &out)
+}
+
+func (c *Client) PreviewWatch(ctx context.Context, cfg store.Config, revision string) (WatchPreview, error) {
+	var out WatchPreview
+	return out, c.do(ctx, "POST", "/api/watch/preview", configUpdate{Config: &cfg, Revision: revision}, &out)
+}
+
+func (c *Client) RefreshWatch(ctx context.Context) (WatchRefresh, error) {
+	var out WatchRefresh
+	return out, c.do(ctx, "POST", "/api/watch/refresh", struct{}{}, &out)
+}

@@ -310,6 +310,12 @@ func (w *Watcher) ReconcileDone(watched map[string]bool, openRepos map[string]bo
 		if failed[repo] != nil {
 			continue
 		}
+		// A staged poll classified these repos before committing visibility.
+		// Do not clear a restored hold using that speculative classification.
+		owner, _, _ := splitRepo(repo)
+		if openRepos[repo] && w.discovery.owners[owner].Persistence == "failed" {
+			continue
+		}
 		inventoryMissing := vanished[repo]
 		wasUnwatched := unwatched[repo]
 		if watched[repo] || !openRepos[repo] || wasUnwatched || inventoryMissing {

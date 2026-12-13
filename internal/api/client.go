@@ -27,6 +27,7 @@ import (
 )
 
 type Error struct {
+	Issues  []store.ConfigIssue
 	Status  int
 	Message string
 
@@ -38,14 +39,15 @@ func (e *Error) Error() string { return e.Message }
 func (e *Error) ConfigPath() string { return e.configPath }
 
 type Status struct {
-	Version       string        `json:"version"`
-	APIVersion    int           `json:"api_version,omitempty"`
-	FormatVersion int           `json:"format_version,omitempty"`
-	Paused        bool          `json:"paused"`
-	Language      string        `json:"language"`
-	Readiness     string        `json:"readiness"`
-	Health        *DaemonHealth `json:"health,omitempty"`
-	Watch         struct {
+	InventoryVersion string        `json:"inventory_version,omitempty"`
+	Version          string        `json:"version"`
+	APIVersion       int           `json:"api_version,omitempty"`
+	FormatVersion    int           `json:"format_version,omitempty"`
+	Paused           bool          `json:"paused"`
+	Language         string        `json:"language"`
+	Readiness        string        `json:"readiness"`
+	Health           *DaemonHealth `json:"health,omitempty"`
+	Watch            struct {
 		Hour      int `json:"hour"`
 		HourLimit int `json:"hour_limit"`
 		Day       int `json:"day"`
@@ -68,6 +70,7 @@ const (
 )
 
 type DaemonHealth struct {
+	LastFullCoverageAt   *time.Time   `json:"last_full_coverage_at,omitempty"`
 	Readiness            string       `json:"readiness"`
 	DiscoveryPaused      bool         `json:"discovery_paused"`
 	LastSuccessfulPollAt *time.Time   `json:"last_successful_poll_at"`
@@ -177,14 +180,15 @@ func (c *Client) doRawWithReadTimeout(ctx context.Context, method, path string, 
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		var failure struct {
-			Error string `json:"error"`
-			Path  string `json:"path"`
+			Issues []store.ConfigIssue `json:"issues"`
+			Error  string              `json:"error"`
+			Path   string              `json:"path"`
 		}
 		_ = json.Unmarshal(data, &failure)
 		if failure.Error == "" {
 			failure.Error = http.StatusText(resp.StatusCode)
 		}
-		return data, "", false, &Error{Status: resp.StatusCode, Message: failure.Error, configPath: failure.Path}
+		return data, "", false, &Error{Status: resp.StatusCode, Message: failure.Error, configPath: failure.Path, Issues: failure.Issues}
 	}
 	return data, resp.Header.Get("ETag"), false, nil
 }
@@ -228,13 +232,19 @@ func (c *Client) Status(ctx context.Context) (Status, error) {
 }
 
 func (c *Client) PRs(ctx context.Context) ([]engine.PRView, error) {
+	pulls, _, err := c.PRsWithInventory(ctx)
+	return pulls, err
+}
+
+func (c *Client) PRsWithInventory(ctx context.Context) ([]engine.PRView, string, error) {
 	var out struct {
-		Pulls []engine.PRView `json:"pulls"`
+		InventoryVersion string          `json:"inventory_version"`
+		Pulls            []engine.PRView `json:"pulls"`
 	}
 	if err := c.do(ctx, "GET", "/api/pulls", nil, &out); err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	return out.Pulls, nil
+	return out.Pulls, out.InventoryVersion, nil
 }
 
 func (c *Client) PR(ctx context.Context, key state.PRKey) (engine.PRView, error) {
