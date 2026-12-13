@@ -1,6 +1,15 @@
 package tray
 
 var stringsJA = map[string]string{
+	"limitStarts":    "回",
+	"limitDays":      "日",
+	"limitDefault":   "既定：%s",
+	"limitReset":     "既定に戻す",
+	"limitRequired":  "値を入力",
+	"limitUsage":     "使用済み %d · 現在の上限 %s",
+	"limitCandidate": "適用後の上限：%d",
+	"limitWait":      "この上限では、空きができるまで新規の自動レビューは待機します。実行中のレビューは続行します。",
+
 	"discardDraftQuestion":       "この下書きを破棄しますか？",
 	"discardDraftTarget":         "ローカルの下書き %s（%s）だけを破棄します。GitHub 上のレビューは変更しません。",
 	"discardDraftConfirm":        "破棄を確定",
@@ -217,6 +226,8 @@ var stringsJA = map[string]string{
 	"reason_quota_hour":         "直近 1 時間の自動開始上限に達しました。空きが出るまで待機します。",
 	"reason_quota_day":          "直近 24 時間の自動開始上限に達しました。空きが出るまで待機します。",
 
+	"reason_verification_pending": "PR 状態の再確認待ち",
+	"errClass_pr_unverified":      "レビュー時に PR の状態を確認できませんでした。",
 	"errClass_provider_transient": "モデルサービスが一時的に利用できません（ネットワークまたはレート制限）。通常は再試行で解決します。",
 	"errClass_github_transient":   "GitHub が一時的に利用できないかレート制限中です。通常は再試行で解決します。",
 	"errClass_provider_rejected":  "モデルサービスがリクエストを拒否しました。API キー、モデル名、またはクォータの誤りがよくある原因です。",
@@ -254,6 +265,10 @@ var stringsJA = map[string]string{
 	"providerProtocol":        "プロトコル",
 	"protocolAuto":            "自動検出",
 	"providerAPIKey":          "API Key",
+	"providerTryEnv":          "空欄の場合、追加後に環境変数 %s を確認します。キーは後から入力できます。",
+	"providerTryMagpie":       "追加後にローカルの Magpie 認証を試みます。",
+	"providerClearBeforeURL":  "アドレスを変更する前に保存済みのキーを削除してください。",
+	"providerApplyTarget":     "キーの保存前にアドレスの変更を適用してください。",
 	"providerAPIKeyOptional":  "API Key（任意）",
 	"providerKeyEnvName":      "API Key 環境変数",
 	"providerChangeKey":       "キーを変更",
@@ -517,6 +532,4 @@ var stringsJA = map[string]string{
 
 	"reconcileDraft":        "投稿結果を照合",
 	"reconciliationPending": "投稿結果の照合が必要です。再投稿せず、元のレビューを確認します。",
-
-	"cfgSourceInheritedConcurrency": "同時レビュー数から継承",
 }

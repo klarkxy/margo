@@ -1,6 +1,15 @@
 package tray
 
 var stringsEN = map[string]string{
+	"limitStarts":    "starts",
+	"limitDays":      "days",
+	"limitDefault":   "Default: %s",
+	"limitReset":     "Reset to default",
+	"limitRequired":  "Enter a value",
+	"limitUsage":     "Used: %d · Current limit: %s",
+	"limitCandidate": "Limit after applying: %d",
+	"limitWait":      "At this limit, new automatic reviews wait for quota. Running reviews continue.",
+
 	"discardDraftQuestion":       "Discard this draft?",
 	"discardDraftTarget":         "This discards only the local draft %s (%s). It does not change reviews on GitHub.",
 	"discardDraftConfirm":        "Confirm discard",
@@ -217,6 +226,8 @@ var stringsEN = map[string]string{
 	"reason_quota_hour":         "The auto-start limit for the last hour was reached. Waiting for a slot to free up.",
 	"reason_quota_day":          "The auto-start limit for the last 24 hours was reached. Waiting for a slot to free up.",
 
+	"reason_verification_pending": "Waiting to verify PR state",
+	"errClass_pr_unverified":      "Could not verify the PR state during review.",
 	"errClass_provider_transient": "The model service is temporarily unavailable (network or rate limit); retrying usually works.",
 	"errClass_github_transient":   "GitHub is temporarily unavailable or rate limited; retrying usually works.",
 	"errClass_provider_rejected":  "The model service rejected the request; the API key, model name, or quota is often the cause.",
@@ -254,6 +265,10 @@ var stringsEN = map[string]string{
 	"providerProtocol":        "Protocol",
 	"protocolAuto":            "Auto-detect",
 	"providerAPIKey":          "API Key",
+	"providerTryEnv":          "Leave blank to check %s after adding the provider. You can add a key later.",
+	"providerTryMagpie":       "Margo will try local Magpie authentication after adding the provider.",
+	"providerClearBeforeURL":  "Clear the stored key before changing the address.",
+	"providerApplyTarget":     "Apply the address change before saving a key.",
 	"providerAPIKeyOptional":  "API Key (optional)",
 	"providerKeyEnvName":      "API key environment variable",
 	"providerChangeKey":       "Change key",
@@ -517,6 +532,4 @@ var stringsEN = map[string]string{
 
 	"reconcileDraft":        "Reconcile review",
 	"reconciliationPending": "This review needs reconciliation. Margo will look up the original review without posting again.",
-
-	"cfgSourceInheritedConcurrency": "Inherited from concurrency",
 }

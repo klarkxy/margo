@@ -152,7 +152,7 @@ func TestPreparePRReviewRecordsSelectedMemberEffort(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/repos/o/r/pulls/7":
-			fmt.Fprintf(w, `{"number":7,"state":"open","user":{"login":"reviewer"},"head":{"sha":%q},"base":{"sha":%q,"ref":"main"}}`, head, base)
+			fmt.Fprintf(w, `{"number":7,"state":"open","user":{"login":"reviewer"},"head":{"sha":%q},"base":{"repo":{"full_name":"o/r"},"sha":%q,"ref":"main"}}`, head, base)
 		case "/v1/chat/completions":
 			var payload struct {
 				Model  string `json:"model"`

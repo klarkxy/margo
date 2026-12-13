@@ -71,11 +71,7 @@ func TestZZShots(t *testing.T) {
 		m.SetConfigSubPage(ConfigSubModel)
 	})
 	shot("11-cfg-provider-add-openai", func() {
-		m.customProvOpen = true
-		m.cfgForm.NewProvName = "openai"
-		m.cfgForm.NewProvProto = llm.ProtocolOpenAIResponses
-		m.cfgForm.NewProvURL = "https://api.openai.com/v1"
-		m.cfgForm.NewProvKeyEnv = ""
+		m.toggleProviderTemplate(providerTemplates[1])
 	})
 	shot("12-repos-picker-open", func() {
 		m.SetActivePage(PageRepos)

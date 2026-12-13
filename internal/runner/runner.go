@@ -77,13 +77,14 @@ type PRRequest struct {
 }
 
 type PRResult struct {
-	Draft       store.Draft
-	Review      review.Result
-	Model       string
-	Effort      string
-	ModelSource string
-	PRClosed    bool
-	Pull        *gh.Pull
+	Draft        store.Draft
+	Review       review.Result
+	Model        string
+	Effort       string
+	ModelSource  string
+	ClosedPR     *gh.PR
+	PRUnverified bool
+	Pull         *gh.Pull
 }
 
 type PostResult struct {
@@ -205,32 +206,37 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 	}
 	pr, err := client.GetPR(ctx, req.Owner, req.Repo, req.Number)
 	if err != nil {
+		// Access failures can conceal a PR. Transport errors and throttling
+		// (including secondary limits reported as 403) use normal retry policy.
 		var apiErr *gh.APIError
-		if errors.As(err, &apiErr) && (apiErr.Status == 404 || apiErr.Status == 410) {
-			out.PRClosed = true
-			return out, refusedErrorf("PR %s/%s#%d not found on GitHub (HTTP %d)", req.Owner, req.Repo, req.Number, apiErr.Status)
+		if errors.As(err, &apiErr) && !apiErr.RateLimited {
+			switch apiErr.Status {
+			case 401, 403:
+				out.PRUnverified = true
+			case 404, 410:
+				out.PRUnverified = true
+				return out, refusedErrorf("PR %s/%s#%d not found on GitHub (HTTP %d)", req.Owner, req.Repo, req.Number, apiErr.Status)
+			}
 		}
 		return out, err
+	}
+	if !pr.Matches(req.Owner, req.Repo, req.Number) || (pr.State == "open" && pr.HeadSHA == "") {
+		out.PRUnverified = true
+		return out, refusedErrorf("cannot verify PR %s/%s#%d", req.Owner, req.Repo, req.Number)
 	}
 	if d.Tracker != nil && pr.HeadSHA != "" {
 		d.Tracker.Head(pr.HeadSHA)
 	}
 	if pr.State != "open" {
-		out.PRClosed = true
+		if pr.State == "closed" {
+			out.ClosedPR = &pr
+		} else {
+			out.PRUnverified = true
+		}
 		return out, refusedErrorf("PR %s/%s#%d is %s; only open PRs can be reviewed", req.Owner, req.Repo, req.Number, pr.State)
 	}
-	out.Pull = &gh.Pull{
-		Number:            pr.Number,
-		Title:             pr.Title,
-		Author:            pr.Author,
-		AuthorAssociation: pr.AuthorAssociation,
-		State:             pr.State,
-		HTMLURL:           pr.HTMLURL,
-		HeadSHA:           pr.HeadSHA,
-		BaseRef:           pr.BaseRef,
-		Draft:             pr.Draft,
-		Locked:            pr.Locked,
-	}
+	pull := pr.Pull()
+	out.Pull = &pull
 	if pr.Locked {
 		writable := false
 		if d.CanWriteReview != nil {
@@ -970,10 +976,16 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 	} else {
 		pr, err := client.GetPR(ctx, draft.Owner, draft.Repo, draft.Number)
 		if err != nil {
-			return PostResult{}, err
+			return PostResult{}, fmt.Errorf("cannot verify PR %s/%s#%d: %w", draft.Owner, draft.Repo, draft.Number, err)
+		}
+		if !pr.Matches(draft.Owner, draft.Repo, draft.Number) || (pr.State != "closed" && (pr.State != "open" || pr.HeadSHA == "")) {
+			return PostResult{}, refusedErrorf("cannot verify PR %s/%s#%d", draft.Owner, draft.Repo, draft.Number)
 		}
 		if pr.State != "open" {
-			_ = d.Ledger.MarkDraftStale(draftID)
+			// Automatic publication must defer closure cleanup to the versioned engine.
+			if !d.SkipDraft && pr.State == "closed" {
+				_ = d.Ledger.MarkDraftStale(draftID)
+			}
 			return PostResult{}, refusedErrorf("PR %s/%s#%d is %s; only open PRs can be reviewed", draft.Owner, draft.Repo, draft.Number, pr.State)
 		}
 		if !strings.EqualFold(pr.HeadSHA, draft.HeadSHA) {

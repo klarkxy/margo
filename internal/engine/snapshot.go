@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/state"
 )
 
@@ -53,6 +54,7 @@ func (e *Engine) publishSnapshot(readiness string) {
 
 func (e *Engine) buildPRView(pr *prState) *PRView {
 	view := &PRView{
+		VerificationPending: pr.verificationPending, VerificationReason: pr.verificationReason,
 		Key:        pr.key,
 		Publishing: pr.publishing,
 	}
@@ -69,6 +71,9 @@ func (e *Engine) buildPRView(pr *prState) *PRView {
 	view.Action = pr.decision.Action
 	view.Reason = pr.decision.Reason
 	view.At = pr.decision.At
+	if pr.verificationPending && pr.decision.Reason == policy.ReasonVerificationPending && !pr.lastProbe.IsZero() {
+		view.At = pr.lastProbe.Add(e.settings.Interval)
+	}
 	view.Request = e.book.Request(pr.key)
 	if pr.running != nil {
 		if v, ok := e.attempts[pr.running.attempt.ID]; ok {

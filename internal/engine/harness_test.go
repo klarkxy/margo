@@ -542,7 +542,7 @@ func pullResult(repo, owner, repoName string, pulls ...gh.Pull) watch.Result {
 
 func openPull(number int, author, head string) gh.Pull {
 	return gh.Pull{
-		Number: number, Author: author, AuthorAssociation: "MEMBER",
+		State: "open", Number: number, Author: author, AuthorAssociation: "MEMBER",
 		HeadSHA: head, Title: "pull", HTMLURL: "https://x",
 	}
 }

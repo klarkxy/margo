@@ -7,6 +7,15 @@ import (
 
 var stringTable = map[string]map[string]string{
 	"zh": {
+		"limitStarts":    "次",
+		"limitDays":      "天",
+		"limitDefault":   "默认：%s",
+		"limitReset":     "恢复默认",
+		"limitRequired":  "请输入数值",
+		"limitUsage":     "已用 %d · 当前上限 %s",
+		"limitCandidate": "应用后上限：%d",
+		"limitWait":      "按此上限，新自动任务需要等待额度恢复，进行中的任务不受影响。",
+
 		"discardDraftQuestion":       "丢弃这份草稿？",
 		"discardDraftTarget":         "此操作只丢弃本地草稿 %s（%s），不会修改 GitHub 上的审查。",
 		"discardDraftConfirm":        "确认丢弃",
@@ -223,6 +232,8 @@ var stringTable = map[string]map[string]string{
 		"reason_quota_hour":         "近 1 小时的自动启动次数已达上限，等待额度释放。",
 		"reason_quota_day":          "近 24 小时的自动启动次数已达上限，等待额度释放。",
 
+		"reason_verification_pending": "等待复核 PR 状态",
+		"errClass_pr_unverified":      "审查时未能核实 PR 状态。",
 		"errClass_provider_transient": "模型服务暂时不可用（网络或限流），通常重试即可。",
 		"errClass_github_transient":   "GitHub 暂时不可用或限流，通常重试即可。",
 		"errClass_provider_rejected":  "模型服务拒绝了请求，常见原因是 API Key、模型名或额度有误。",
@@ -260,6 +271,10 @@ var stringTable = map[string]map[string]string{
 		"providerProtocol":        "协议",
 		"protocolAuto":            "自动探测",
 		"providerAPIKey":          "API Key",
+		"providerTryEnv":          "留空时，服务会在添加后检查环境变量 %s。也可稍后补填密钥。",
+		"providerTryMagpie":       "添加后将尝试本机 Magpie 认证。",
+		"providerClearBeforeURL":  "请先清除已保存的密钥，再修改地址。",
+		"providerApplyTarget":     "请先应用地址更改，再保存密钥。",
 		"providerAPIKeyOptional":  "API Key（可选）",
 		"providerKeyEnvName":      "API Key 环境变量",
 		"providerChangeKey":       "更换密钥",
@@ -523,8 +538,6 @@ var stringTable = map[string]map[string]string{
 
 		"reconcileDraft":        "核对发布结果",
 		"reconciliationPending": "发布结果待核对。核对只查询原审查，不会重新发布。",
-
-		"cfgSourceInheritedConcurrency": "继承自同时审查数",
 	},
 	"ja": stringsJA,
 	"en": stringsEN,
