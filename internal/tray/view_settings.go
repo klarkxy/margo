@@ -72,7 +72,7 @@ func (m *Model) settingsPage(c *ui.Context) {
 
 func watchAuthorsCustomized(authors string) bool {
 	cur := normalizeCSVRoles(authors)
-	def := normalizeCSVRoles(newConfigForm(store.DefaultConfig()).WatchAuthors)
+	def := normalizeCSVRoles(strings.Join(store.DefaultWatchAuthors(), ", "))
 	return cur != def
 }
 

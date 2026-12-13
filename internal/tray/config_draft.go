@@ -9,13 +9,6 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
-func displayAuthors(authors []string) []string {
-	if authors == nil {
-		return []string{"OWNER", "MEMBER", "COLLABORATOR"}
-	}
-	return authors
-}
-
 // An unset option can have the same selected segment as an explicit value.
 // Returning to the initial segment also restores the original provenance.
 func draftChoice(original string, choices []string, selected int) string {
@@ -50,23 +43,26 @@ func draftText(original, input string) string {
 	return strings.TrimSpace(input)
 }
 
-func repoDraftKey(name string) string {
-	return strings.ToLower(strings.TrimSpace(name))
-}
-
 func draftRepos(base, edited []store.RepoConfig) []store.RepoConfig {
 	out := slices.Clone(edited)
 	if slices.Equal(base, edited) {
 		return out
 	}
-	byName := make(map[string]store.RepoConfig, len(base))
+	// Repair may combine fields from several rows or rename a repository.
+	// Path-only entries have no key at all. Preserve selected literals rather
+	// than choosing an arbitrary source row by name, and trim new input.
+	names, paths := make(map[string]bool, len(base)), make(map[string]bool, len(base))
 	for _, repo := range base {
-		byName[repoDraftKey(repo.Name)] = repo
+		names[repo.Name] = true
+		paths[repo.Path] = true
 	}
 	for i, repo := range out {
-		original := byName[repoDraftKey(repo.Name)]
-		out[i].Name = draftText(original.Name, repo.Name)
-		out[i].Path = draftText(original.Path, repo.Path)
+		if !names[repo.Name] {
+			out[i].Name = strings.TrimSpace(repo.Name)
+		}
+		if !paths[repo.Path] {
+			out[i].Path = strings.TrimSpace(repo.Path)
+		}
 	}
 	return out
 }
@@ -126,7 +122,7 @@ func (f configForm) changedFields(base store.Config) ([]string, error) {
 func changedRepoFields(before, after []store.RepoConfig) []string {
 	index := make(map[string]int, len(before))
 	for i, repo := range before {
-		key := repoDraftKey(repo.Name)
+		key := store.RepoKey(repo.Name)
 		if _, duplicate := index[key]; duplicate || key == "" {
 			return []string{"repos"} // do not hide an invalid or ambiguous edit
 		}
@@ -135,7 +131,7 @@ func changedRepoFields(before, after []store.RepoConfig) []string {
 	var fields []string
 	last := -1
 	for _, repo := range after {
-		key := repoDraftKey(repo.Name)
+		key := store.RepoKey(repo.Name)
 		prefix := "repos." + key
 		i, exists := index[key]
 		if !exists {

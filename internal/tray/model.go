@@ -520,6 +520,7 @@ type Model struct {
 	rerunIntensityPR       string
 	selectedEnqRepo        string
 	manualRepoOpen         bool
+	repoChoices            map[string]*repoChoices
 	customProvOpen         bool
 	providerAddAdvanced    bool
 	customLabelOpen        bool

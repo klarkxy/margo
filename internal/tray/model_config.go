@@ -7,6 +7,7 @@ import (
 	"io"
 	"maps"
 	"net"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -31,6 +32,9 @@ type configForm struct {
 	WatchInterval      string
 	WatchWhoIdx        int
 	WatchAuthors       string
+	UseDefaultAuthors  bool // explicit mode choice, independent of reversible chip edits
+	ConfirmRoleRepair  bool
+	ConfirmOwnerRepair bool
 	WatchOwners        string
 	WatchDebounce      string
 	WatchTimeout       string
@@ -137,8 +141,34 @@ func hasCSVRole(raw, role string) bool {
 	return false
 }
 
+// Add-item editors are not part of Apply until the user stages an item.
+func (f *configForm) keepPendingAdditions(prev configForm) {
+	f.NewRepoName = prev.NewRepoName
+	f.NewRepoPath = prev.NewRepoPath
+	f.NewRepoWatch = prev.NewRepoWatch
+	f.NewProvName = prev.NewProvName
+	f.NewProvProto = prev.NewProvProto
+	f.NewProvURL = prev.NewProvURL
+	f.NewProvKeyEnv = prev.NewProvKeyEnv
+	f.NewPersonLogin = prev.NewPersonLogin
+	f.NewPersonModel = prev.NewPersonModel
+	f.NewPoolName = prev.NewPoolName
+	f.NewPoolStrategy = prev.NewPoolStrategy
+	f.NewPoolMember = prev.NewPoolMember
+	f.NewPoolMembers = append([]string(nil), prev.NewPoolMembers...)
+	f.NewRouteName = prev.NewRouteName
+	f.NewRouteRepos = prev.NewRouteRepos
+	f.NewRouteAuthors = prev.NewRouteAuthors
+	f.NewRouteModel = prev.NewRouteModel
+	f.NewRouteIntensity = prev.NewRouteIntensity
+	f.NewRouteEffort = prev.NewRouteEffort
+}
+
 func newConfigForm(cfg store.Config) configForm {
-	authors := displayAuthors(cfg.Watch.Authors)
+	authors := cfg.Watch.Authors
+	if authors == nil {
+		authors = store.DefaultWatchAuthors()
+	}
 	f := configForm{
 		Model:              cfg.Model,
 		EffortIdx:          indexOfStr(effortValues, cfg.Effort),
@@ -151,6 +181,7 @@ func newConfigForm(cfg store.Config) configForm {
 		WatchInterval:      cfg.Watch.Interval,
 		WatchWhoIdx:        indexOfStr(whoValues, cfg.Watch.Who),
 		WatchAuthors:       strings.Join(authors, ", "),
+		UseDefaultAuthors:  cfg.Watch.Authors == nil,
 		WatchOwners:        strings.Join(cfg.Watch.Owners, ", "),
 		WatchDebounce:      cfg.Watch.Debounce,
 		WatchTimeout:       cfg.Watch.JobTimeout,
@@ -228,16 +259,9 @@ func (f configForm) toConfig(base store.Config) (store.Config, error) {
 	if err != nil {
 		return store.Config{}, err
 	}
-	authors := splitCSV(f.WatchAuthors)
-	// Role chips edit membership, not order, casing or duplicate entries.
-	if normalizeCSVRoles(f.WatchAuthors) == normalizeCSVRoles(strings.Join(displayAuthors(base.Watch.Authors), ", ")) {
-		authors = slices.Clone(base.Watch.Authors)
-	} else if authors == nil {
-		authors = []string{}
-	}
-	owners := splitCSV(f.WatchOwners)
-	if f.WatchOwners == strings.Join(base.Watch.Owners, ", ") {
-		owners = slices.Clone(base.Watch.Owners)
+	authors, owners, err := f.watchInputs(base)
+	if err != nil {
+		return store.Config{}, err
 	}
 
 	// Start from the confirmed snapshot, not the display defaults. Keep this
@@ -284,6 +308,10 @@ func (f configForm) toConfig(base store.Config) (store.Config, error) {
 		NeedsDecision:    draftText(base.Labels.NeedsDecision, f.LabelDecision),
 		ReReview:         draftText(base.Labels.ReReview, f.LabelReReview),
 		Reviewer:         draftText(base.Labels.Reviewer, f.LabelReviewer),
+	}
+	if issues := store.ConfigIssues(cfg); len(issues) > 0 {
+		issue := issues[0]
+		return store.Config{}, fieldConfigError(issue.Field, fmt.Errorf("%s: %s", issue.Field, issue.Message))
 	}
 	return cfg, nil
 }
@@ -507,26 +535,9 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 		prev := m.cfgForm
 		hadInit := m.cfgFormInit
 		m.cfgForm = newConfigForm(pending.Config)
+		m.repoChoices = nil
 		if hadInit && (!pending.explicit || pending.saved) {
-			m.cfgForm.NewRepoName = prev.NewRepoName
-			m.cfgForm.NewRepoPath = prev.NewRepoPath
-			m.cfgForm.NewRepoWatch = prev.NewRepoWatch
-			m.cfgForm.NewProvName = prev.NewProvName
-			m.cfgForm.NewProvProto = prev.NewProvProto
-			m.cfgForm.NewProvURL = prev.NewProvURL
-			m.cfgForm.NewProvKeyEnv = prev.NewProvKeyEnv
-			m.cfgForm.NewPersonLogin = prev.NewPersonLogin
-			m.cfgForm.NewPersonModel = prev.NewPersonModel
-			m.cfgForm.NewPoolName = prev.NewPoolName
-			m.cfgForm.NewPoolStrategy = prev.NewPoolStrategy
-			m.cfgForm.NewPoolMember = prev.NewPoolMember
-			m.cfgForm.NewPoolMembers = append([]string(nil), prev.NewPoolMembers...)
-			m.cfgForm.NewRouteName = prev.NewRouteName
-			m.cfgForm.NewRouteRepos = prev.NewRouteRepos
-			m.cfgForm.NewRouteAuthors = prev.NewRouteAuthors
-			m.cfgForm.NewRouteModel = prev.NewRouteModel
-			m.cfgForm.NewRouteIntensity = prev.NewRouteIntensity
-			m.cfgForm.NewRouteEffort = prev.NewRouteEffort
+			m.cfgForm.keepPendingAdditions(prev)
 		}
 		m.cfgFormInit = true
 		clear(m.cfgActiveFields)
@@ -743,17 +754,6 @@ func (m *Model) enableAutoPost() {
 	})
 }
 
-func (f configForm) watchedRepoNames() []string {
-	watch := f.repoWatchConfig()
-	var repos []string
-	for _, repo := range f.Repos {
-		if name := strings.TrimSpace(repo.Name); repo.EffectivelyWatched(watch) && name != "" {
-			repos = append(repos, name)
-		}
-	}
-	return repos
-}
-
 func (m *Model) reloadConfig(ctx context.Context, editRev uint64) error {
 	m.cfgOpMu.Lock()
 	defer m.cfgOpMu.Unlock()
@@ -866,7 +866,8 @@ func isPostableKind(k finding.Kind) bool {
 }
 
 func (f configForm) repoWatchConfig() store.WatchConfig {
-	return store.WatchConfig{Owners: splitCSV(f.WatchOwners)}
+	owners, _, _ := parseWatchOwners(f.WatchOwners)
+	return store.WatchConfig{Owners: owners}
 }
 
 func (f configForm) repoNeedsPath(repo store.RepoConfig) bool {
@@ -918,9 +919,19 @@ func (m *Model) stageConfigEdit() {
 }
 
 func (m *Model) reconcileConfigDirty() {
-	if m.cfgFormInit && !m.cfgRecovery && !m.hasIncompleteWatchedRepo() && !m.configSaveInFlight() {
+	if m.cfgFormInit && !m.cfgRecovery && !m.configSaveInFlight() {
 		fields, err := m.cfgForm.changedFields(m.cfgBase)
-		m.cfgDirty = err != nil || len(fields) != 0
+		if err != nil {
+			// Legacy inputs may fail strict validation even when untouched.
+			// A literal undo is clean but never bypasses the Apply gate.
+			original := newConfigForm(m.cfgBase)
+			original.keepPendingAdditions(m.cfgForm)
+			m.cfgDirty = !reflect.DeepEqual(m.cfgForm, original)
+			return
+		}
+		if !m.hasIncompleteWatchedRepo() {
+			m.cfgDirty = len(fields) != 0
+		}
 	}
 }
 

@@ -221,6 +221,7 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 			cumulativeUsage.Add(res.Usage)
 			res.Usage = cumulativeUsage
 			res.Model = candidate
+			res.Effort = effort
 			res.ModelSource = activeSource
 			if err == nil {
 				return res, nil
