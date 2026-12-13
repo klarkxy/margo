@@ -206,10 +206,17 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 	}
 	pr, err := client.GetPR(ctx, req.Owner, req.Repo, req.Number)
 	if err != nil {
-		out.PRUnverified = true
+		// Access failures can conceal a PR. Transport errors and throttling
+		// (including secondary limits reported as 403) use normal retry policy.
 		var apiErr *gh.APIError
-		if errors.As(err, &apiErr) && (apiErr.Status == 404 || apiErr.Status == 410) {
-			return out, refusedErrorf("PR %s/%s#%d not found on GitHub (HTTP %d)", req.Owner, req.Repo, req.Number, apiErr.Status)
+		if errors.As(err, &apiErr) && !apiErr.RateLimited {
+			switch apiErr.Status {
+			case 401, 403:
+				out.PRUnverified = true
+			case 404, 410:
+				out.PRUnverified = true
+				return out, refusedErrorf("PR %s/%s#%d not found on GitHub (HTTP %d)", req.Owner, req.Repo, req.Number, apiErr.Status)
+			}
 		}
 		return out, err
 	}

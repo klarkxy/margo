@@ -212,6 +212,8 @@ var stringsJA = map[string]string{
 	"reason_quota_hour":         "直近 1 時間の自動開始上限に達しました。空きが出るまで待機します。",
 	"reason_quota_day":          "直近 24 時間の自動開始上限に達しました。空きが出るまで待機します。",
 
+	"reason_verification_pending": "PR 状態の再確認待ち",
+	"errClass_pr_unverified":      "レビュー時に PR の状態を確認できませんでした。",
 	"errClass_provider_transient": "モデルサービスが一時的に利用できません（ネットワークまたはレート制限）。通常は再試行で解決します。",
 	"errClass_github_transient":   "GitHub が一時的に利用できないかレート制限中です。通常は再試行で解決します。",
 	"errClass_provider_rejected":  "モデルサービスがリクエストを拒否しました。API キー、モデル名、またはクォータの誤りがよくある原因です。",

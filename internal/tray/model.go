@@ -208,8 +208,13 @@ func prIsClosed(view engine.PRView) bool {
 	return view.State == "closed" || view.Reason == policy.ReasonClosed
 }
 
+func verifyingPR(view engine.PRView) bool {
+	return view.VerificationPending || view.Reason == policy.ReasonVerificationPending
+}
+
 func relevantError(view engine.PRView, resolved map[string]bool) bool {
-	if prIsClosed(view) || view.Last == nil || view.Running != nil || view.Action == policy.ActionRun || view.Reason == policy.ReasonRetryBackoff {
+	if prIsClosed(view) || verifyingPR(view) || view.Last == nil || view.Last.ErrorClass == policy.ErrClassUnverified ||
+		view.Running != nil || view.Action == policy.ActionRun || view.Reason == policy.ReasonRetryBackoff {
 		return false
 	}
 	last := view.Last
@@ -317,7 +322,7 @@ func (item PRItem) hasPublishWorkAt(head string) bool {
 }
 
 func (item PRItem) canRerunDraft() bool {
-	if prIsClosed(item.View) {
+	if prIsClosed(item.View) || verifyingPR(item.View) {
 		return false
 	}
 	if item.HeadSHA == "" {
@@ -1232,7 +1237,7 @@ func (m *Model) groupsFor(attempts []engine.AttemptView, prs []engine.PRView, dr
 	const maxTrackedHistoryAttempts = 3
 	for key, item := range items {
 		trackedOpen := item.View.Tracked && item.View.State == "open"
-		include := trackedOpen || item.View.Running != nil || prQueuedOrRetrying(item.View) || relevantError(item.View, resolved) ||
+		include := trackedOpen || verifyingPR(item.View) || item.View.Running != nil || prQueuedOrRetrying(item.View) || relevantError(item.View, resolved) ||
 			item.hasDraftWork() || len(item.publishingDrafts) != 0
 		if !include {
 			delete(items, key)
@@ -1327,7 +1332,7 @@ func badgeFor(item PRItem, resolved map[string]bool) Badge {
 	if prQueuedOrRetrying(item.View) {
 		return BadgeQueued
 	}
-	if !item.Eligible && !prIsClosed(item.View) {
+	if !item.Eligible && !prIsClosed(item.View) && !verifyingPR(item.View) {
 		return BadgeManual
 	}
 	return BadgeNone

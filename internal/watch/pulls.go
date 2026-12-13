@@ -301,9 +301,12 @@ func (w *Watcher) ReconcileDone(watched map[string]bool, openRepos map[string]bo
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	for repo := range w.pendingReconcile {
+		if failed[repo] != nil {
+			continue
+		}
 		inventoryMissing := vanished[repo]
 		wasUnwatched := unwatched[repo]
-		if watched[repo] || !openRepos[repo] || wasUnwatched || (inventoryMissing && failed[repo] == nil) {
+		if watched[repo] || !openRepos[repo] || wasUnwatched || inventoryMissing {
 			delete(w.pendingReconcile, repo)
 		}
 	}
