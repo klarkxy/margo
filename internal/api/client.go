@@ -31,14 +31,11 @@ type Error struct {
 	Message string
 
 	configPath string
-	config     *ConfigSnapshot
 }
 
 func (e *Error) Error() string { return e.Message }
 
 func (e *Error) ConfigPath() string { return e.configPath }
-
-func (e *Error) Config() *ConfigSnapshot { return e.config }
 
 type Status struct {
 	Version       string        `json:"version"`
@@ -104,10 +101,6 @@ type Client struct {
 
 func NewClient(base, token string) *Client {
 	return &Client{base: strings.TrimSuffix(base, "/"), token: token, http: http.DefaultClient, etags: map[string]clientCachedEntry{}}
-}
-
-func Discover() (*Client, error) {
-	return DiscoverContext(context.Background())
 }
 
 func DiscoverContext(ctx context.Context) (*Client, error) {
@@ -191,14 +184,7 @@ func (c *Client) doRawWithReadTimeout(ctx context.Context, method, path string, 
 		if failure.Error == "" {
 			failure.Error = http.StatusText(resp.StatusCode)
 		}
-		apiErr := &Error{Status: resp.StatusCode, Message: failure.Error, configPath: failure.Path}
-		if method == http.MethodGet && path == "/api/config" && resp.StatusCode == http.StatusBadRequest {
-			var snap ConfigSnapshot
-			if json.Unmarshal(data, &snap) == nil && snap.Revision != "" {
-				apiErr.config = &snap
-			}
-		}
-		return data, "", false, apiErr
+		return data, "", false, &Error{Status: resp.StatusCode, Message: failure.Error, configPath: failure.Path}
 	}
 	return data, resp.Header.Get("ETag"), false, nil
 }

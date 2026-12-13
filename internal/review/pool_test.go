@@ -62,12 +62,12 @@ func waitQueued(t *testing.T, p *WorkerPool, n int) {
 
 func TestWorkerPoolLimitsEachModelSeparately(t *testing.T) {
 	p := NewWorkerPool(1)
-	p.SetModelLimits(func(endpoint string) int {
+	p.SetModelPolicy(nil, func(endpoint string) int {
 		if endpoint == "a" {
 			return 2
 		}
 		return 0
-	})
+	}, 0)
 	ctx := context.Background()
 	lane := &poolLane{}
 	for i := 0; i < 2; i++ {
@@ -151,7 +151,7 @@ func TestWorkerPoolRaisingLimitWakesWaiters(t *testing.T) {
 	mustGrant(t, acquireAsync(p, ctx, slotRequest{lane: lane, home: "m"}))
 	waiting := acquireAsync(p, ctx, slotRequest{lane: lane, home: "m"})
 	mustWait(t, waiting)
-	p.SetModelLimits(func(string) int { return 2 })
+	p.SetModelPolicy(nil, func(string) int { return 2 }, 0)
 	mustGrant(t, waiting)
 }
 
@@ -178,12 +178,12 @@ func TestWorkerPoolCancelRemovesWaiter(t *testing.T) {
 
 func TestWorkerPoolNoSlotLeakUnderCancel(t *testing.T) {
 	p := NewWorkerPool(2)
-	p.SetModelLimits(func(endpoint string) int {
+	p.SetModelPolicy(nil, func(endpoint string) int {
 		if endpoint == "b" {
 			return 1
 		}
 		return 0
-	})
+	}, 0)
 	var wg sync.WaitGroup
 	for i := 0; i < 200; i++ {
 		wg.Add(1)

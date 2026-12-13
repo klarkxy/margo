@@ -275,34 +275,6 @@ func SplitRepoName(name string) (string, string, bool) {
 	return owner, repo, true
 }
 
-func MatchRepoEntryForReview(ctx context.Context, cfg store.Config, dir string) (*store.RepoConfig, error) {
-	top, err := GitTopLevel(ctx, dir)
-	if err != nil {
-		return nil, err
-	}
-	for i := range cfg.Repos {
-		if cfg.Repos[i].Path != "" && SameRepoPath(cfg.Repos[i].Path, top) {
-			return &cfg.Repos[i], nil
-		}
-	}
-	remotes, err := GitRemoteEntries(ctx, top)
-	if err != nil {
-		return nil, err
-	}
-	for i := range cfg.Repos {
-		owner, repo, ok := SplitRepoName(cfg.Repos[i].Name)
-		if !ok {
-			continue
-		}
-		for _, remote := range remotes {
-			if gh.MatchRemote(remote.URL, owner, repo) {
-				return &cfg.Repos[i], nil
-			}
-		}
-	}
-	return nil, nil
-}
-
 func ResolveLocalRepoIdentity(ctx context.Context, cfg store.Config, dir string) (*store.RepoConfig, string, string, error) {
 	top, err := GitTopLevel(ctx, dir)
 	if err != nil {

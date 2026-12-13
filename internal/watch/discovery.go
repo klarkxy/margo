@@ -306,12 +306,6 @@ func (w *Watcher) effectiveWatchReposLocked(cfg store.Config) []store.RepoConfig
 	return out
 }
 
-func (w *Watcher) ConfiguredWatchRepo(cfg store.Config, name string) bool {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.configuredWatchRepoLocked(cfg, name)
-}
-
 func (w *Watcher) configuredWatchRepoLocked(cfg store.Config, name string) bool {
 	owner, _, ok := splitRepo(name)
 	if !ok {

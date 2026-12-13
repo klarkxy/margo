@@ -62,7 +62,6 @@ const (
 type StopScope string
 
 const (
-	StopNone  StopScope = ""
 	StopWatch StopScope = "watch"
 	StopAll   StopScope = "all"
 )

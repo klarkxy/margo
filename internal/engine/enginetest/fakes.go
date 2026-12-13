@@ -216,7 +216,6 @@ type Executor struct {
 	ReleaseChans map[string]chan engine.ExecResult
 	Running      map[string]bool
 	Order        []string
-	immediate    bool
 }
 
 func NewExecutor() *Executor {
@@ -236,15 +235,8 @@ func (x *Executor) Run(ctx context.Context, cfg store.Config, a engine.Attempt, 
 	}
 	x.Running[a.ID] = true
 	x.Order = append(x.Order, a.ID)
-	immediate := x.immediate
 	x.Mu.Unlock()
 	x.Started <- a
-	if immediate {
-		x.Mu.Lock()
-		delete(x.Running, a.ID)
-		x.Mu.Unlock()
-		return engine.ExecResult{Draft: &store.Draft{Owner: a.PR.Owner, Repo: a.PR.Repo, Number: a.PR.Number, HeadSHA: a.Head, Title: "review"}}
-	}
 	select {
 	case result := <-ch:
 		x.Mu.Lock()
@@ -328,11 +320,5 @@ func OpenPull(number int, author, head string) gh.Pull {
 	return gh.Pull{
 		Number: number, Author: author, AuthorAssociation: "MEMBER",
 		HeadSHA: head, Title: "pull", HTMLURL: "https://x",
-	}
-}
-
-func successResult(head string) engine.ExecResult {
-	return engine.ExecResult{
-		Draft: &store.Draft{Owner: "o", Repo: "r", HeadSHA: head},
 	}
 }

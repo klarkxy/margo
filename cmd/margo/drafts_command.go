@@ -10,21 +10,10 @@ import (
 	"strings"
 	"text/tabwriter"
 
-	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/store"
 )
-
-func postableFindings(d store.Draft) int {
-	count := 0
-	for _, f := range d.Findings {
-		if f.Kind == finding.KindBug || f.Kind == finding.KindSecurity {
-			count++
-		}
-	}
-	return count
-}
 
 func writeJSON(value any) error {
 	data, err := json.MarshalIndent(value, "", "  ")

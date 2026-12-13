@@ -47,7 +47,6 @@ type Watcher struct {
 	mu                     sync.Mutex
 	ownersMu               sync.Mutex
 	checksCache            map[string]headChecksEntry
-	checksLogged           map[string]bool
 	user                   string
 	initialAccessProbed    bool
 	repoAccess             map[string]gh.RepoAccess
@@ -99,13 +98,6 @@ func (w *Watcher) logOnce(key string, err error) {
 }
 
 func (w *Watcher) BlockedInterval() time.Duration { return blockedAccessInterval }
-
-func (w *Watcher) SetGitHub(c *gh.Client) {
-	w.mu.Lock()
-	w.github = c
-	w.user = ""
-	w.mu.Unlock()
-}
 
 func (w *Watcher) GitHub() *gh.Client {
 	w.mu.Lock()

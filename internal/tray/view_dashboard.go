@@ -159,10 +159,6 @@ func (m *Model) queuePRCard(c *ui.Context, view engine.PRView, canInspect, selec
 		})
 }
 
-func (m *Model) queueAttemptCard(c *ui.Context, attempt engine.AttemptView, canInspect, canRetry, selected bool) {
-	m.queueAttempt(c, attempt, "", canInspect, canRetry, selected)
-}
-
 func attemptDurationText(attempt engine.AttemptView, now time.Time) string {
 	if attempt.StartedAt.IsZero() {
 		return ""

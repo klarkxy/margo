@@ -529,10 +529,6 @@ func acquireWorkerSlot(ctx context.Context, pool *WorkerPool, req slotRequest) (
 	}, nil
 }
 
-func runRecheck(ctx context.Context, opts Options, common CommonPrompts, toolset []agent.Tool, artifacts *Artifacts, addUsage func(string, llm.Usage), history []llm.Message) recheckOutcome {
-	return runRecheckWithCheckpoint(ctx, opts, common, toolset, artifacts, nil, addUsage, func(Endpoint) []llm.Message { return history })
-}
-
 func runRecheckWithCheckpoint(ctx context.Context, opts Options, common CommonPrompts, toolset []agent.Tool, artifacts *Artifacts, cp *checkpointCoordinator, addUsage func(string, llm.Usage), historyFor func(Endpoint) []llm.Message) recheckOutcome {
 	if savedRechecks, savedReport, ok := cp.recheckState(); ok {
 		return recheckOutcome{rechecks: savedRechecks, report: savedReport}
@@ -895,10 +891,6 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 		return nil, report, err
 	}
 	return directions, report, nil
-}
-
-func runDirectionReviewers(ctx context.Context, opts Options, common CommonPrompts, directions []Direction, survey agent.Result, toolset []agent.Tool, artifacts *Artifacts, addUsage func(string, llm.Usage), progress func(string)) ([]reviewerOutcome, []Failure, []AgentReport, error) {
-	return runDirectionReviewersWithCheckpoint(ctx, opts, common, directions, survey, toolset, artifacts, nil, false, addUsage, progress)
 }
 
 func runDirectionReviewersWithCheckpoint(ctx context.Context, opts Options, common CommonPrompts, directions []Direction, survey agent.Result, toolset []agent.Tool, artifacts *Artifacts, cp *checkpointCoordinator, persistCheckpoints bool, addUsage func(string, llm.Usage), progress func(string)) ([]reviewerOutcome, []Failure, []AgentReport, error) {

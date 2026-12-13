@@ -351,7 +351,7 @@ func TestAttemptRowsExplainErrorsAndMoveIDsToTooltips(t *testing.T) {
 		t.Fatalf("attempt ID tooltip did not appear: %q", row.Texts())
 	}
 
-	queue := ui.NewTester(func(c *ui.Context) { m.queueAttemptCard(c, failed, false, false, false) }, 640, 170)
+	queue := ui.NewTester(func(c *ui.Context) { m.queueAttempt(c, failed, "", false, false, false) }, 640, 170)
 	if queue.HasText(failed.ID) {
 		t.Fatal("attempt ID is still visible in the queue card")
 	}

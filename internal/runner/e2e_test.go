@@ -93,7 +93,7 @@ func FirstPositive(values []int) int {
 	}
 	model := os.Getenv("MARGO_E2E_MODEL")
 	deps := Deps{Config: cfg, Ledger: db, Stderr: os.Stderr}
-	first, err := ReviewPR(ctx, deps, PRRequest{Owner: "klarkxy", Repo: "dot-test", Number: number, Model: model})
+	first, err := reviewPRForTest(ctx, deps, PRRequest{Owner: "klarkxy", Repo: "dot-test", Number: number, Model: model})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,7 +152,7 @@ func FirstPositive(values []int) int {
 		}
 		time.Sleep(2 * time.Second)
 	}
-	second, err := ReviewPR(ctx, deps, PRRequest{Owner: "klarkxy", Repo: "dot-test", Number: number, Model: model})
+	second, err := reviewPRForTest(ctx, deps, PRRequest{Owner: "klarkxy", Repo: "dot-test", Number: number, Model: model})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -31,10 +31,6 @@ type modelTarget struct {
 	label string
 }
 
-func listToolModels(ctx context.Context, cfg store.Config) ([]llm.ProviderModel, error) {
-	return listToolModelsFiltered(ctx, cfg, "", "")
-}
-
 func listToolModelsFiltered(ctx context.Context, cfg store.Config, providerFilter, query string) ([]llm.ProviderModel, error) {
 	providers, err := llm.ProvidersForConfig(ctx, cfg)
 	if err != nil {

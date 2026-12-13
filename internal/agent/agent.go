@@ -414,10 +414,6 @@ func consumeStream(ctx context.Context, client Streamer, req llm.Request, onFirs
 	return nil, usage, &llm.StreamClosedError{}
 }
 
-func IsRetryableError(err error) bool {
-	return retryable(err)
-}
-
 func retryable(err error) bool {
 	var httpErr *llm.HTTPError
 	if errors.As(err, &httpErr) {

@@ -49,7 +49,7 @@ func TestDoctorProbeOutputTokenLimits(t *testing.T) {
 			}))
 			defer server.Close()
 
-			doctorChecks(t.Context(), Provider{Name: "test", BaseURL: server.URL}, "model", tc.protocol)
+			doctorChecksWithOptions(t.Context(), Provider{Name: "test", BaseURL: server.URL}, "model", tc.protocol, true)
 			if got := requests.Load(); got != 4 {
 				t.Errorf("received %d requests, want 4 (system, tool, and two cache probes)", got)
 			}
