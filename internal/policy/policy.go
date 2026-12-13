@@ -40,6 +40,7 @@ const (
 	ReasonHeld                Reason = "held"
 	ReasonNotWatched          Reason = "not_watched"
 	ReasonIdentityUnknown     Reason = "identity_unknown"
+	ReasonReviewersUnknown    Reason = "reviewers_unknown"
 	ReasonWhoMismatch         Reason = "who_mismatch"
 	ReasonDraftPR             Reason = "draft_pr"
 	ReasonAuthorNotAllowed    Reason = "author_not_allowed"
@@ -92,6 +93,7 @@ type Observation struct {
 	Draft, Locked      bool
 	Author             string
 	AuthorAssociation  string
+	ReviewersKnown     bool
 	RequestedReviewers []string
 	HeadSHA            string
 	HeadSeenAt         time.Time
@@ -99,7 +101,8 @@ type Observation struct {
 
 type Checks struct {
 	State  gh.ChecksState
-	Failed bool
+	Failed bool      // query failed, not a failed CI conclusion
+	At     time.Time // last result or retryable lookup failure
 }
 
 type DocFacts struct {
@@ -169,7 +172,7 @@ func matchesWho(in Input) bool {
 	case "mine":
 		match = in.Me != "" && strings.EqualFold(in.Pull.Author, in.Me)
 	case "requested":
-		if in.Me != "" {
+		if in.Me != "" && in.Pull.ReviewersKnown {
 			for _, reviewer := range in.Pull.RequestedReviewers {
 				if strings.EqualFold(reviewer, in.Me) {
 					match = true
@@ -185,6 +188,10 @@ func matchesWho(in Input) bool {
 		match = true
 	}
 	return match
+}
+
+func reviewersUnknown(in Input) bool {
+	return in.Settings.Who == "requested" && !in.Pull.ReviewersKnown && !(in.Doc.Tracked && in.Doc.HasPostedDraft)
 }
 
 func whoNeedsIdentity(who string) bool {
@@ -301,6 +308,11 @@ func Decide(in Input) Decision {
 		head = in.Pull.HeadSHA
 		d.Tracked = matchesWho(in) || in.Doc.Tracked
 		d.Eligible = computeEligible(in)
+		// A new manual request or a repository hold must not keep an
+		// existing automatic attempt alive after an explicit revocation.
+		if in.Settings.Who == "requested" && in.Me != "" && in.Pull.ReviewersKnown && !matchesWho(in) {
+			d.Stop = StopWatch
+		}
 	}
 
 	if in.Pull != nil && in.Pull.State == "closed" {
@@ -376,6 +388,10 @@ func Decide(in Input) Decision {
 		d.Action, d.Reason = ActionWait, ReasonIdentityUnknown
 		return d
 	}
+	if reviewersUnknown(in) {
+		d.Action, d.Reason, d.Stop = ActionWait, ReasonReviewersUnknown, StopWatch
+		return d
+	}
 	if !d.Eligible {
 		d.Action = ActionIdle
 		d.Stop = StopWatch
@@ -443,10 +459,19 @@ func Decide(in Input) Decision {
 				d.Action, d.Reason = ActionWait, ReasonChecksUnknown
 				d.NeedChecks = true
 				return d
-			case in.Checks.Failed:
 			case in.Checks.State == gh.ChecksFailed:
-				d.Action, d.Reason = ActionIdle, ReasonChecksFailed
+				// A failed lookup after an explicit failure is not a green CI
+				// signal. Recheck the same head without a busy retry loop.
+				d.Action, d.Reason = ActionWait, ReasonChecksFailed
+				interval := in.Settings.Interval
+				if interval <= 0 {
+					interval = time.Minute
+				}
+				d.At = in.Checks.At.Add(interval)
+				d.NeedChecks = !in.Now.Before(d.At)
 				return d
+			case in.Checks.Failed:
+				// Preserve best-effort checks when no failure was established.
 			case in.Checks.State == gh.ChecksPending:
 				if in.Now.Sub(in.Pull.HeadSeenAt) < ChecksPendingLimit {
 					d.Action, d.Reason = ActionWait, ReasonChecksPending
@@ -544,6 +569,9 @@ func ShouldAutoPost(in Input, trigger Trigger) (bool, Reason) {
 	}
 	if in.Me == "" && whoNeedsIdentity(in.Settings.Who) {
 		return false, ReasonIdentityUnknown
+	}
+	if reviewersUnknown(in) {
+		return false, ReasonReviewersUnknown
 	}
 	if !computeEligible(in) {
 		switch {

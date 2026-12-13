@@ -154,7 +154,7 @@ func incompleteAutoPostWarning(draftID string) string {
 	return fmt.Sprintf("auto-post skipped: review draft %s is incomplete (one or more agents failed or timed out); inspect or publish manually with: margo post %s", draftID, draftID)
 }
 
-func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string) state.Publication {
+func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow func(gh.PR) bool) state.Publication {
 	cfg, err := p.loadForPost()
 	if err != nil {
 		return state.Publication{Status: "failed", Error: llm.SanitizeErrorText(err.Error())}
@@ -172,11 +172,11 @@ func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string) state.Pub
 		}
 	}
 	posted, err := runner.Post(ctx, runner.Deps{
-		Config: cfg, Ledger: p.Book, GitHub: p.GitHub, SkipDraft: true,
+		Config: cfg, Ledger: p.Book, GitHub: p.GitHub, SkipDraft: true, AllowAutoPost: allow,
 		CanWriteReview: p.CanWriteReview, WriteReviewAvailable: p.WriteReviewAvailable,
 	}, draftID, nil, func(store.Draft, string) bool { return true })
 	out := state.Publication{Status: "posted", ReviewID: posted.ReviewID, HTMLURL: posted.HTMLURL, Warnings: posted.Warnings}
-	if errors.Is(err, runner.ErrDraftPR) {
+	if errors.Is(err, runner.ErrDraftPR) || errors.Is(err, runner.ErrAutoPostSkipped) {
 		return state.Publication{Status: "skipped"}
 	}
 	if err != nil {

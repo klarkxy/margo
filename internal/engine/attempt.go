@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/state"
@@ -292,16 +293,28 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 					defer e.pubWG.Done()
 					ctx, cancel := context.WithTimeout(e.pubCtx, 2*time.Minute)
 					publication := state.Publication{Status: "skipped"}
-					// Conditions may have changed between dispatch and the publisher goroutine.
-					allowed, err := callActor(e, ctx, func() (bool, error) {
-						if version != e.pullVersion(key) {
-							return false, nil
-						}
-						ok, _ := policy.ShouldAutoPost(e.input(pr, e.clock.Now()), ra.attempt.Trigger)
-						return ok, nil
-					})
-					if err == nil && allowed {
-						publication = e.publisher.AutoPost(ctx, draftIDC)
+					// Check before dispatch and again with the runner's live GetPR
+					// before starting a new publish intent. No extra network read.
+					allow := func(live *gh.PR) bool {
+						ok, err := callActor(e, ctx, func() (bool, error) {
+							if version != e.pullVersion(key) || e.prs[key] != pr {
+								return false, nil
+							}
+							if live != nil {
+								if !live.Matches(key.Owner, key.Repo, key.Number) || live.State != "open" ||
+									pr.obs == nil || !strings.EqualFold(live.HeadSHA, pr.obs.HeadSHA) {
+									return false, nil
+								}
+								e.observeOpenPull(key, live.Pull(), e.clock.Now())
+								version = e.pullVersion(key)
+							}
+							ok, _ := policy.ShouldAutoPost(e.input(pr, e.clock.Now()), ra.attempt.Trigger)
+							return ok, nil
+						})
+						return err == nil && ok
+					}
+					if allow(nil) {
+						publication = e.publisher.AutoPost(ctx, draftIDC, func(live gh.PR) bool { return allow(&live) })
 					}
 					cancel()
 					e.send(func() {

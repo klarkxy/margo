@@ -221,7 +221,7 @@ func TestCacheAndOwnerPruning(t *testing.T) {
 		case strings.HasSuffix(r.URL.Path, "/check-runs"):
 			fmt.Fprint(w, `{"check_runs":[]}`)
 		case strings.HasSuffix(r.URL.Path, "/status"):
-			fmt.Fprint(w, `{"state":"success","total_count":1}`)
+			fmt.Fprint(w, `{"state":"success","total_count":1,"statuses":[{"state":"success"}]}`)
 		default:
 			http.NotFound(w, r)
 		}

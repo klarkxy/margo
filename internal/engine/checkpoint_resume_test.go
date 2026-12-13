@@ -97,7 +97,7 @@ func TestEngineAutoPostSkipsIncompleteDraftsAndLeavesOpen(t *testing.T) {
 			Book:        h.book,
 			LoadForPost: func() (store.Config, error) { return h.cfg, nil },
 		}
-		direct := rpub.AutoPost(context.Background(), vid)
+		direct := rpub.AutoPost(context.Background(), vid, nil)
 		if direct.Status != "skipped" || len(direct.Warnings) == 0 {
 			t.Fatalf("RunnerPublisher.AutoPost(%s) = %+v, want skipped with warning", vid, direct)
 		}

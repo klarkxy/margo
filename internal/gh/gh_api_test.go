@@ -244,7 +244,7 @@ func TestListOpenPullsPaginationCacheAndFields(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(pulls) != 2 || cache.Version != 1 || len(cache.Pages) != 2 || cache.Pages[0].ETag != "e1" || cache.Pages[1].ETag != "e2" {
+	if len(pulls) != 2 || cache.Version != PullsCacheVersion || len(cache.Pages) != 2 || cache.Pages[0].ETag != "e1" || cache.Pages[1].ETag != "e2" {
 		t.Fatalf("first result pulls=%#v cache=%#v", pulls, cache)
 	}
 	first := pulls[0]
@@ -258,7 +258,7 @@ func TestListOpenPullsPaginationCacheAndFields(t *testing.T) {
 	if len(pulls) != 2 || pulls[0].Number != 1 || pulls[1].Number != 3 {
 		t.Fatalf("merged pulls %#v", pulls)
 	}
-	if cache2.Version != 1 || len(cache2.Pages) != 2 || cache2.Pages[1].ETag != "e2-new" {
+	if cache2.Version != PullsCacheVersion || len(cache2.Pages) != 2 || cache2.Pages[1].ETag != "e2-new" {
 		t.Fatalf("new cache %#v", cache2)
 	}
 	if len(ifNone) != 4 || ifNone[2] != "e1" || ifNone[3] != "e2" {
@@ -438,7 +438,7 @@ func TestListOpenPullsSkipsInvalidCachedPageETag(t *testing.T) {
 		fmt.Fprint(w, `[]`)
 	}))
 	defer server.Close()
-	cache := PullsCache{Version: 1, Pages: []PullsPage{{ETag: "bad", Pulls: []Pull{{Number: 1, HeadSHA: ""}}}}}
+	cache := PullsCache{Version: PullsCacheVersion, Pages: []PullsPage{{ETag: "bad", Pulls: []Pull{{Number: 1, HeadSHA: ""}}}}}
 	_, _, err := testClient(server).ListOpenPulls(context.Background(), "o", "r", cache)
 	if err != nil {
 		t.Fatal(err)

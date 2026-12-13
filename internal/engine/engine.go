@@ -67,7 +67,7 @@ type Executor interface {
 }
 
 type Publisher interface {
-	AutoPost(ctx context.Context, draftID string) state.Publication
+	AutoPost(ctx context.Context, draftID string, allow func(gh.PR) bool) state.Publication
 	Reconcile(ctx context.Context, draftID, intentID string) error
 }
 
@@ -131,8 +131,8 @@ type prState struct {
 	gen                 uint64
 	checks              *policy.Checks
 	checksSha           string
-	checksAt            time.Time
-	checksInFlight      bool
+	checksEpoch         uint64
+	checksCancel        context.CancelFunc
 
 	summaries      []policy.AttemptSummary
 	lastFinishedID string

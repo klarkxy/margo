@@ -10,6 +10,8 @@ import (
 )
 
 type headChecksEntry struct {
+	user      string
+	client    *gh.Client
 	state     gh.ChecksState
 	at        time.Time
 	expiresAt time.Time
@@ -19,12 +21,12 @@ func (w *Watcher) HeadChecks(ctx context.Context, interval time.Duration, owner,
 	key := strings.ToLower(owner+"/"+repo) + "@" + strings.ToLower(sha)
 	now := w.now()
 	w.mu.Lock()
+	user, ghClient := w.user, w.github
 	entry, ok := w.checksCache[key]
 	w.mu.Unlock()
-	if ok && now.Sub(entry.at) < interval {
+	if ok && entry.client == ghClient && entry.user == user && now.Sub(entry.at) < interval {
 		return entry.state, nil
 	}
-	ghClient := w.GitHub()
 	if ghClient == nil {
 		return gh.ChecksNone, errors.New("github client not configured")
 	}
@@ -38,6 +40,10 @@ func (w *Watcher) HeadChecks(ctx context.Context, interval time.Duration, owner,
 		expiresAt = now.Add(interval)
 	}
 	w.mu.Lock()
+	if ctx.Err() != nil || w.user != user || w.github != ghClient {
+		w.mu.Unlock()
+		return gh.ChecksNone, context.Canceled
+	}
 	if w.checksCache == nil {
 		w.checksCache = map[string]headChecksEntry{}
 	}
@@ -46,7 +52,7 @@ func (w *Watcher) HeadChecks(ctx context.Context, interval time.Duration, owner,
 			delete(w.checksCache, k)
 		}
 	}
-	w.checksCache[key] = headChecksEntry{state: state, at: now, expiresAt: expiresAt}
+	w.checksCache[key] = headChecksEntry{user: user, client: ghClient, state: state, at: now, expiresAt: expiresAt}
 	w.mu.Unlock()
 	return state, nil
 }

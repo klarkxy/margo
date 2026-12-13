@@ -35,6 +35,7 @@ var reasonExplanations = map[policy.Reason]explanation{
 	policy.ReasonHeld:             {key: "reason_held", primary: suggestReviewNow},
 	policy.ReasonNotWatched:       {key: "reason_not_watched", primary: suggestRepos},
 	policy.ReasonIdentityUnknown:  {key: "reason_identity_unknown", primary: suggestNone},
+	policy.ReasonReviewersUnknown: {key: "reason_reviewers_unknown"},
 	policy.ReasonWhoMismatch:      {key: "reason_who_mismatch", primary: suggestReviewNow, secondary: suggestRepos},
 	policy.ReasonDraftPR:          {key: "reason_draft_pr", primary: suggestReviewNow},
 	policy.ReasonAuthorNotAllowed: {key: "reason_author_not_allowed", primary: suggestReviewNow, secondary: suggestRepos},

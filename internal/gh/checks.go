@@ -4,10 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"log"
 	"net/http"
 	"net/url"
-	"sync"
 )
 
 type ChecksState int
@@ -31,8 +29,6 @@ func (s ChecksState) String() string {
 	return "none"
 }
 
-var checksUnreadableLogged sync.Map
-
 // GitHub reports a combined status of "pending" with an empty statuses array
 // when no statuses exist, so state alone never decides.
 func (c *Client) HeadChecks(ctx context.Context, owner, repo, sha string) (ChecksState, error) {
@@ -47,18 +43,33 @@ func (c *Client) HeadChecks(ctx context.Context, owner, repo, sha string) (Check
 	if err != nil {
 		return ChecksNone, err
 	}
-	if status == http.StatusForbidden || status == http.StatusNotFound {
-		key := owner + "/" + repo
-		if _, loaded := checksUnreadableLogged.LoadOrStore(key, true); !loaded {
-			log.Printf("cannot read checks for %s (HTTP %d); reviews will not wait for checks", key, status)
-		}
-		return ChecksNone, nil
-	}
 	if status < 200 || status >= 300 {
 		return ChecksNone, parseAPIError(http.MethodGet, runsPath, status, nil, data, c.currentToken())
 	}
 	if err := json.Unmarshal(data, &runsPayload); err != nil {
 		return ChecksNone, fmt.Errorf("decode check runs: %w", err)
+	}
+
+	if runsPayload.CheckRuns == nil {
+		return ChecksNone, fmt.Errorf("decode check runs: missing check_runs")
+	}
+
+	pending := false
+	any := false
+	for _, run := range runsPayload.CheckRuns {
+		any = true
+		if run.Status == "" || (run.Status == "completed" && run.Conclusion == "") {
+			return ChecksNone, fmt.Errorf("decode check runs: incomplete run")
+		}
+		if run.Status != "completed" {
+			pending = true
+			continue
+		}
+		switch run.Conclusion {
+		case "failure", "timed_out", "cancelled", "action_required", "startup_failure":
+			// A definite failure wins even if commit statuses are inaccessible.
+			return ChecksFailed, nil
+		}
 	}
 
 	statusPath := fmt.Sprintf("/repos/%s/%s/commits/%s/status", url.PathEscape(owner), url.PathEscape(repo), url.PathEscape(sha))
@@ -71,13 +82,6 @@ func (c *Client) HeadChecks(ctx context.Context, owner, repo, sha string) (Check
 	if err != nil {
 		return ChecksNone, err
 	}
-	if status == http.StatusForbidden || status == http.StatusNotFound {
-		key := owner + "/" + repo
-		if _, loaded := checksUnreadableLogged.LoadOrStore(key, true); !loaded {
-			log.Printf("cannot read checks for %s (HTTP %d); reviews will not wait for checks", key, status)
-		}
-		return ChecksNone, nil
-	}
 	if status < 200 || status >= 300 {
 		return ChecksNone, parseAPIError(http.MethodGet, statusPath, status, nil, data, c.currentToken())
 	}
@@ -85,34 +89,24 @@ func (c *Client) HeadChecks(ctx context.Context, owner, repo, sha string) (Check
 		return ChecksNone, fmt.Errorf("decode commit status: %w", err)
 	}
 
-	pending := false
-	failed := false
-	any := false
-	for _, run := range runsPayload.CheckRuns {
-		any = true
-		if run.Status != "completed" {
-			pending = true
-			continue
-		}
-		switch run.Conclusion {
-		case "failure", "timed_out", "cancelled", "action_required", "startup_failure":
-			failed = true
-		}
+	if statusPayload.Statuses == nil {
+		return ChecksNone, fmt.Errorf("decode commit status: missing statuses")
 	}
+
 	for _, st := range statusPayload.Statuses {
 		any = true
 		switch st.State {
 		case "pending":
 			pending = true
 		case "failure", "error":
-			failed = true
+			return ChecksFailed, nil
+		case "success":
+		default:
+			return ChecksNone, fmt.Errorf("decode commit status: missing or invalid state")
 		}
 	}
 	if !any {
 		return ChecksNone, nil
-	}
-	if failed {
-		return ChecksFailed, nil
 	}
 	if pending {
 		return ChecksPending, nil

@@ -220,6 +220,7 @@ func TestDecideWhoRules(t *testing.T) {
 	}
 	d = decideCase(t, func(in *Input) {
 		in.Settings.Who = "requested"
+		in.Pull.ReviewersKnown = true
 		in.Pull.RequestedReviewers = []string{"someone", "Bot"}
 	})
 	if d.Action != ActionRun {
@@ -227,12 +228,14 @@ func TestDecideWhoRules(t *testing.T) {
 	}
 	d = decideCase(t, func(in *Input) {
 		in.Settings.Who = "requested"
+		in.Pull.ReviewersKnown = true
 	})
 	if d.Reason != ReasonWhoMismatch {
 		t.Fatalf("requested mismatch %#v", d)
 	}
 	d = decideCase(t, func(in *Input) {
 		in.Settings.Who = "requested"
+		in.Pull.ReviewersKnown = true
 		in.Doc.Tracked = true
 		in.Doc.HasPostedDraft = true
 	})
@@ -241,6 +244,7 @@ func TestDecideWhoRules(t *testing.T) {
 	}
 	d = decideCase(t, func(in *Input) {
 		in.Settings.Who = "requested"
+		in.Pull.ReviewersKnown = true
 		in.Doc.Tracked = true
 	})
 	if d.Reason != ReasonWhoMismatch {
@@ -251,6 +255,7 @@ func TestDecideWhoRules(t *testing.T) {
 func TestDecideTrackedField(t *testing.T) {
 	d := decideCase(t, func(in *Input) {
 		in.Settings.Who = "requested"
+		in.Pull.ReviewersKnown = true
 		in.Doc.Tracked = true
 	})
 	if !d.Tracked {
@@ -405,7 +410,7 @@ func TestDecideChecksGating(t *testing.T) {
 		waitChecks(in)
 		in.Checks = &Checks{State: gh.ChecksFailed}
 	})
-	if d.Action != ActionIdle || d.Reason != ReasonChecksFailed {
+	if d.Action != ActionWait || d.Reason != ReasonChecksFailed || !d.NeedChecks {
 		t.Fatalf("failed %#v", d)
 	}
 	d = decideCase(t, func(in *Input) {

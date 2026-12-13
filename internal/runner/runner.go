@@ -55,6 +55,7 @@ type Deps struct {
 	Tracker          Tracker
 	Stderr           io.Writer
 	SkipDraft        bool
+	AllowAutoPost    func(gh.PR) bool
 
 	CanWriteReview              func(owner, repo string) error
 	RetryForbiddenPublishWrites bool
@@ -97,6 +98,7 @@ type PostResult struct {
 
 var ErrRefused = errors.New("refused")
 var ErrUsage = errors.New("usage")
+var ErrAutoPostSkipped = errors.New("automatic review no longer eligible")
 var ErrDraftPR = errors.New("pull request is draft")
 
 func usageErrorf(format string, args ...any) error {
@@ -1003,6 +1005,11 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 			if commentID := commentIDs[recheck.ID]; recheck.Status == finding.RecheckResolved && commentID > 0 {
 				resolutionCommentIDs[recheck.ID] = commentID
 			}
+		}
+		// Only a fresh automatic publication is subject to this gate. A
+		// manual post or reconciliation of an existing intent is unchanged.
+		if d.SkipDraft && (d.AllowAutoPost == nil || !d.AllowAutoPost(pr)) {
+			return PostResult{}, ErrAutoPostSkipped
 		}
 		intent, err := d.Ledger.BeginPublish(draftID, token, store.PublishIntent{
 			Dropped: drops, Verdict: sink.Verdict(publication, drop), ResolutionCommentIDs: resolutionCommentIDs,
