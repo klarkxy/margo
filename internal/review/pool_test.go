@@ -2,598 +2,212 @@ package review
 
 import (
 	"context"
+	"fmt"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 )
 
-func TestWorkerPoolSharedMultiJobA2B3Cap5(t *testing.T) {
-	pool := NewWorkerPool(5)
+func acquireAsync(p *WorkerPool, ctx context.Context, req slotRequest) chan acquireResult {
+	ch := make(chan acquireResult, 1)
+	go func() {
+		ep, err := p.acquire(ctx, req)
+		ch <- acquireResult{endpoint: ep, err: err}
+	}()
+	return ch
+}
 
-	var active atomic.Int32
-	var peak atomic.Int32
-	var aRunning atomic.Int32
-	var bRunning atomic.Int32
-	fiveReached := make(chan struct{})
-	var fiveOnce sync.Once
-	release := make(chan struct{})
+type acquireResult struct {
+	endpoint string
+	err      error
+}
 
-	runWorker := func(counter *atomic.Int32, wg *sync.WaitGroup) {
-		defer wg.Done()
-		if err := pool.Acquire(context.Background()); err != nil {
-			t.Errorf("Acquire failed: %v", err)
-			return
-		}
-		defer pool.Release()
-
-		cur := active.Add(1)
-		counter.Add(1)
-		for {
-			prev := peak.Load()
-			if cur <= prev || peak.CompareAndSwap(prev, cur) {
-				break
-			}
-		}
-		if cur == 5 {
-			fiveOnce.Do(func() { close(fiveReached) })
-		}
-		<-release
-		counter.Add(-1)
-		active.Add(-1)
-	}
-
-	var wg sync.WaitGroup
-	for i := 0; i < 2; i++ {
-		wg.Add(1)
-		go runWorker(&aRunning, &wg)
-	}
-	for i := 0; i < 5; i++ {
-		wg.Add(1)
-		go runWorker(&bRunning, &wg)
-	}
-
+func mustGrant(t *testing.T, ch chan acquireResult) string {
+	t.Helper()
 	select {
-	case <-fiveReached:
+	case r := <-ch:
+		if r.err != nil {
+			t.Fatalf("acquire: %v", r.err)
+		}
+		return r.endpoint
 	case <-time.After(2 * time.Second):
-		t.Fatalf("timed out waiting for 5 concurrent workers (active=%d)", active.Load())
-	}
-	time.Sleep(30 * time.Millisecond)
-	if got := peak.Load(); got != 5 {
-		t.Fatalf("peak concurrency = %d, want 5", got)
-	}
-	if aRunning.Load()+bRunning.Load() != 5 {
-		t.Fatalf("expected A+B active = 5, got A=%d B=%d", aRunning.Load(), bRunning.Load())
-	}
-
-	close(release)
-	wg.Wait()
-
-	if pool.InUse() != 0 || pool.Available() != 5 {
-		t.Fatalf("after completion InUse=%d Available=%d, want 0/5", pool.InUse(), pool.Available())
+		t.Fatal("acquire did not complete")
+		return ""
 	}
 }
 
-func TestWorkerPoolFIFOOrderAndMiddleCancel(t *testing.T) {
-	pool := NewWorkerPool(1)
-	if err := pool.Acquire(context.Background()); err != nil {
-		t.Fatal(err)
+func mustWait(t *testing.T, ch chan acquireResult) {
+	t.Helper()
+	select {
+	case r := <-ch:
+		t.Fatalf("acquire completed early: %+v", r)
+	case <-time.After(50 * time.Millisecond):
 	}
+}
 
-	order := make(chan int, 3)
-	ctx2, cancel2 := context.WithCancel(context.Background())
-	err2Ch := make(chan error, 1)
+func waitQueued(t *testing.T, p *WorkerPool, n int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		p.mu.Lock()
+		got := len(p.waiters)
+		p.mu.Unlock()
+		if got >= n {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("waiters never reached %d", n)
+}
 
-	waiterQueued := func(n int) {
-		deadline := time.Now().Add(time.Second)
-		for time.Now().Before(deadline) {
-			pool.mu.Lock()
-			got := len(pool.waiters)
-			pool.mu.Unlock()
-			if got == n {
+func TestWorkerPoolLimitsEachModelSeparately(t *testing.T) {
+	p := NewWorkerPool(1)
+	p.SetModelLimits(func(endpoint string) int {
+		if endpoint == "a" {
+			return 2
+		}
+		return 0
+	})
+	ctx := context.Background()
+	lane := &poolLane{}
+	for i := 0; i < 2; i++ {
+		if ep := mustGrant(t, acquireAsync(p, ctx, slotRequest{lane: lane, home: "a"})); ep != "a" {
+			t.Fatalf("endpoint = %q", ep)
+		}
+	}
+	if ep := mustGrant(t, acquireAsync(p, ctx, slotRequest{lane: lane, home: "b"})); ep != "b" {
+		t.Fatalf("endpoint = %q", ep)
+	}
+	blockedA := acquireAsync(p, ctx, slotRequest{lane: lane, home: "a"})
+	blockedB := acquireAsync(p, ctx, slotRequest{lane: lane, home: "b"})
+	mustWait(t, blockedA)
+	mustWait(t, blockedB)
+	if p.InUse() != 3 || p.InUseFor("a") != 2 || p.Limit() != 3 {
+		t.Fatalf("InUse=%d a=%d Limit=%d", p.InUse(), p.InUseFor("a"), p.Limit())
+	}
+	p.release(lane, "b")
+	mustGrant(t, blockedB)
+	mustWait(t, blockedA)
+	p.release(lane, "a")
+	mustGrant(t, blockedA)
+}
+
+func TestWorkerPoolCriticalStagesJumpTheQueue(t *testing.T) {
+	p := NewWorkerPool(1)
+	ctx := context.Background()
+	holder := &poolLane{}
+	mustGrant(t, acquireAsync(p, ctx, slotRequest{lane: holder, home: "m"}))
+	fanout := acquireAsync(p, ctx, slotRequest{lane: &poolLane{}, priority: priorityFanout, home: "m"})
+	waitQueued(t, p, 1)
+	critical := acquireAsync(p, ctx, slotRequest{lane: &poolLane{}, priority: priorityCritical, home: "m"})
+	waitQueued(t, p, 2)
+	p.release(holder, "m")
+	mustGrant(t, critical)
+	mustWait(t, fanout)
+}
+
+func TestWorkerPoolPrefersLeastBusyReview(t *testing.T) {
+	p := NewWorkerPool(2)
+	ctx := context.Background()
+	busy, idle := &poolLane{}, &poolLane{}
+	mustGrant(t, acquireAsync(p, ctx, slotRequest{lane: busy, home: "m"}))
+	mustGrant(t, acquireAsync(p, ctx, slotRequest{lane: busy, home: "m"}))
+	busyNext := acquireAsync(p, ctx, slotRequest{lane: busy, priority: priorityFanout, home: "m"})
+	waitQueued(t, p, 1)
+	idleNext := acquireAsync(p, ctx, slotRequest{lane: idle, priority: priorityFanout, home: "m"})
+	waitQueued(t, p, 2)
+	p.release(busy, "m")
+	mustGrant(t, idleNext)
+	mustWait(t, busyNext)
+}
+
+func TestWorkerPoolOverflowTakesOnlyIdleCapacity(t *testing.T) {
+	p := NewWorkerPool(1)
+	ctx := context.Background()
+	lane := &poolLane{}
+	mustGrant(t, acquireAsync(p, ctx, slotRequest{lane: lane, home: "a"}))
+	if ep := mustGrant(t, acquireAsync(p, ctx, slotRequest{lane: lane, priority: priorityFanout, home: "a", overflow: []string{"b"}})); ep != "b" {
+		t.Fatalf("spilled endpoint = %q, want b", ep)
+	}
+	noSpill := acquireAsync(p, ctx, slotRequest{lane: lane, priority: priorityFanout, home: "a"})
+	mustWait(t, noSpill)
+
+	pinned := acquireAsync(p, ctx, slotRequest{lane: &poolLane{}, priority: priorityFanout, home: "b"})
+	waitQueued(t, p, 2)
+	spill := acquireAsync(p, ctx, slotRequest{lane: &poolLane{}, priority: priorityCritical, home: "a", overflow: []string{"b"}})
+	waitQueued(t, p, 3)
+	p.release(lane, "b")
+	if ep := mustGrant(t, pinned); ep != "b" {
+		t.Fatalf("pinned endpoint = %q", ep)
+	}
+	mustWait(t, spill)
+	mustWait(t, noSpill)
+}
+
+func TestWorkerPoolRaisingLimitWakesWaiters(t *testing.T) {
+	p := NewWorkerPool(1)
+	ctx := context.Background()
+	lane := &poolLane{}
+	mustGrant(t, acquireAsync(p, ctx, slotRequest{lane: lane, home: "m"}))
+	waiting := acquireAsync(p, ctx, slotRequest{lane: lane, home: "m"})
+	mustWait(t, waiting)
+	p.SetModelLimits(func(string) int { return 2 })
+	mustGrant(t, waiting)
+}
+
+func TestWorkerPoolCancelRemovesWaiter(t *testing.T) {
+	p := NewWorkerPool(1)
+	lane := &poolLane{}
+	mustGrant(t, acquireAsync(p, context.Background(), slotRequest{lane: lane, home: "m"}))
+	ctx, cancel := context.WithCancel(context.Background())
+	canceled := acquireAsync(p, ctx, slotRequest{lane: &poolLane{}, home: "m"})
+	next := acquireAsync(p, context.Background(), slotRequest{lane: &poolLane{}, home: "m"})
+	waitQueued(t, p, 2)
+	cancel()
+	select {
+	case r := <-canceled:
+		if r.err == nil {
+			t.Fatal("canceled acquire succeeded")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("canceled acquire did not return")
+	}
+	p.release(lane, "m")
+	mustGrant(t, next)
+}
+
+func TestWorkerPoolNoSlotLeakUnderCancel(t *testing.T) {
+	p := NewWorkerPool(2)
+	p.SetModelLimits(func(endpoint string) int {
+		if endpoint == "b" {
+			return 1
+		}
+		return 0
+	})
+	var wg sync.WaitGroup
+	for i := 0; i < 200; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), time.Duration(i%5)*time.Millisecond)
+			defer cancel()
+			lane := &poolLane{}
+			req := slotRequest{lane: lane, priority: slotPriority(i % 2), home: fmt.Sprintf("%c", 'a'+i%2), overflow: []string{"b"}}
+			ep, err := p.acquire(ctx, req)
+			if err != nil {
 				return
 			}
 			time.Sleep(time.Millisecond)
-		}
-		t.Fatalf("timed out waiting for %d queued waiters", n)
+			p.release(lane, ep)
+		}(i)
 	}
-
-	go func() {
-		if err := pool.Acquire(context.Background()); err == nil {
-			order <- 1
-			pool.Release()
-		}
-	}()
-	waiterQueued(1)
-
-	go func() {
-		err2Ch <- pool.Acquire(ctx2)
-	}()
-	waiterQueued(2)
-
-	go func() {
-		if err := pool.Acquire(context.Background()); err == nil {
-			order <- 3
-			pool.Release()
-		}
-	}()
-	waiterQueued(3)
-
-	cancel2()
-	if err := <-err2Ch; err == nil {
-		t.Fatal("expected middle waiter to fail with context.Canceled")
+	wg.Wait()
+	if p.InUse() != 0 {
+		t.Fatalf("leaked slots: InUse=%d", p.InUse())
 	}
-
-	pool.Release()
-	first := <-order
-	second := <-order
-	if first != 1 || second != 3 {
-		t.Fatalf("FIFO order = [%d, %d], want [1, 3]", first, second)
-	}
-	if pool.InUse() != 0 || pool.Available() != 1 {
-		t.Fatalf("final InUse=%d Available=%d, want 0/1", pool.InUse(), pool.Available())
-	}
-}
-
-func TestWorkerPoolCanceledGrantHandoffRace(t *testing.T) {
-	pool := NewWorkerPool(1)
-	for i := 0; i < 200; i++ {
-		if err := pool.Acquire(context.Background()); err != nil {
-			t.Fatal(err)
-		}
-		ctxB, cancelB := context.WithCancel(context.Background())
-		bDone := make(chan error, 1)
-		cDone := make(chan error, 1)
-
-		go func() { bDone <- pool.Acquire(ctxB) }()
-		for {
-			pool.mu.Lock()
-			n := len(pool.waiters)
-			pool.mu.Unlock()
-			if n >= 1 {
-				break
-			}
-			time.Sleep(time.Microsecond)
-		}
-		go func() { cDone <- pool.Acquire(context.Background()) }()
-		for {
-			pool.mu.Lock()
-			n := len(pool.waiters)
-			pool.mu.Unlock()
-			if n >= 2 {
-				break
-			}
-			time.Sleep(time.Microsecond)
-		}
-
-		go cancelB()
-		pool.Release()
-
-		if errB := <-bDone; errB == nil {
-			pool.Release()
-		}
-		select {
-		case errC := <-cDone:
-			if errC != nil {
-				t.Fatalf("iter %d: C Acquire failed: %v", i, errC)
-			}
-			pool.Release()
-		case <-time.After(time.Second):
-			t.Fatalf("iter %d: C deadlocked (InUse=%d)", i, pool.InUse())
-		}
-		if pool.InUse() != 0 {
-			t.Fatalf("iter %d: slot leak InUse=%d", i, pool.InUse())
-		}
-	}
-}
-
-func TestWorkerPoolResizeClampAndOnReleaseBehavior(t *testing.T) {
-	pool := NewWorkerPool(0)
-	if pool.Limit() != 1 {
-		t.Fatalf("NewWorkerPool(0).Limit() = %d, want 1", pool.Limit())
-	}
-	pool.Resize(0)
-	if pool.Limit() != 1 {
-		t.Fatalf("Resize(0).Limit() = %d, want 1", pool.Limit())
-	}
-
-	signalCh := make(chan struct{}, 10)
-	var signalCount atomic.Int32
-	pool.SetOnRelease(func() {
-		signalCount.Add(1)
-		select {
-		case signalCh <- struct{}{}:
-		default:
-		}
-	})
-
-	pool.Release()
-	time.Sleep(20 * time.Millisecond)
-	if pool.InUse() != 0 || signalCount.Load() != 0 {
-		t.Fatalf("underflow Release: InUse=%d signals=%d", pool.InUse(), signalCount.Load())
-	}
-
-	pool.Resize(2)
-	select {
-	case <-signalCh:
-	case <-time.After(time.Second):
-		t.Fatal("expected onRelease on Resize growth")
-	}
-
-	before := signalCount.Load()
-	pool.Resize(2)
-	time.Sleep(20 * time.Millisecond)
-	if signalCount.Load() != before {
-		t.Fatalf("no-op Resize fired onRelease (%d -> %d)", before, signalCount.Load())
-	}
-
-	if err := pool.Acquire(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if err := pool.Acquire(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-
-	acquired := make(chan struct{})
-	go func() {
-		if err := pool.Acquire(context.Background()); err == nil {
-			close(acquired)
-		}
-	}()
-	for {
-		pool.mu.Lock()
-		n := len(pool.waiters)
-		pool.mu.Unlock()
-		if n == 1 {
-			break
-		}
-		time.Sleep(time.Millisecond)
-	}
-	pool.Resize(4)
-	select {
-	case <-acquired:
-	case <-time.After(time.Second):
-		t.Fatal("Resize(4) did not wake queued waiter")
-	}
-	select {
-	case <-signalCh:
-	case <-time.After(time.Second):
-		t.Fatal("expected onRelease after Resize(4) opened idle slot")
-	}
-
-	before = signalCount.Load()
-	pool.Resize(1)
-	if pool.Available() != 0 {
-		t.Fatalf("Available after shrink = %d, want 0", pool.Available())
-	}
-	pool.Release()
-	pool.Release()
-	time.Sleep(20 * time.Millisecond)
-	if signalCount.Load() != before {
-		t.Fatalf("shrink/over-limit releases fired onRelease (%d -> %d)", before, signalCount.Load())
-	}
-	pool.Release()
-	select {
-	case <-signalCh:
-	case <-time.After(time.Second):
-		t.Fatal("expected onRelease once inUse dropped below shrunk limit")
-	}
-}
-
-func TestWorkerPoolOnReleaseReentrantNoStackOverflow(t *testing.T) {
-	pool := NewWorkerPool(5)
-	done := make(chan struct{})
-	var calls atomic.Int32
-	pool.SetOnRelease(func() {
-		n := calls.Add(1)
-		pool.Resize(pool.Limit())
-		pool.Release()
-		if n == 1 {
-			close(done)
-		}
-	})
-
-	if err := pool.Acquire(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	pool.Release()
-
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("re-entrant onRelease did not complete")
-	}
-	time.Sleep(20 * time.Millisecond)
-	if got := calls.Load(); got != 1 {
-		t.Fatalf("expected 1 onRelease call, got %d", got)
-	}
-}
-
-func TestWorkerPoolUnconsumedReservationDoesNotFireOnRelease(t *testing.T) {
-	pool := NewWorkerPool(1)
-	var releases atomic.Int32
-	pool.SetOnRelease(func() {
-		releases.Add(1)
-	})
-
-	for range 50 {
-		_, release, ok := pool.Admit(context.Background())
-		if !ok {
-			t.Fatal("expected Admit to succeed")
-		}
-		if pool.InUse() != 1 {
-			t.Fatalf("InUse = %d, want 1", pool.InUse())
-		}
-		release()
-		release()
-		if pool.InUse() != 0 {
-			t.Fatalf("InUse = %d, want 0", pool.InUse())
-		}
-	}
-	time.Sleep(25 * time.Millisecond)
-	if got := releases.Load(); got != 0 {
-		t.Fatalf("unconsumed reservations fired onRelease %d times, want 0", got)
-	}
-
-	_, releaseHeld, ok := pool.Admit(context.Background())
-	if !ok {
-		t.Fatal("expected Admit to succeed")
-	}
-	waiterDone := make(chan error, 1)
-	go func() {
-		waiterDone <- pool.Acquire(context.Background())
-	}()
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		pool.mu.Lock()
-		n := len(pool.waiters)
-		pool.mu.Unlock()
-		if n == 1 {
-			break
-		}
-		time.Sleep(time.Millisecond)
-	}
-	releaseHeld()
-	select {
-	case err := <-waiterDone:
-		if err != nil {
-			t.Fatalf("waiter Acquire failed: %v", err)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("waiter did not wake when unconsumed reservation was returned")
-	}
-	if got := releases.Load(); got != 0 {
-		t.Fatalf("expected 0 onRelease before real worker Release, got %d", got)
-	}
-	pool.Release()
-	deadline = time.Now().Add(time.Second)
-	for time.Now().Before(deadline) && releases.Load() == 0 {
-		time.Sleep(time.Millisecond)
-	}
-	if got := releases.Load(); got != 1 {
-		t.Fatalf("expected 1 onRelease after real worker Release, got %d", got)
-	}
-}
-
-func waitForWaiters(t *testing.T, pool *WorkerPool, n int) {
-	t.Helper()
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		pool.mu.Lock()
-		got := len(pool.waiters)
-		pool.mu.Unlock()
-		if got == n {
-			return
-		}
-		time.Sleep(time.Millisecond)
-	}
-	t.Fatalf("timed out waiting for %d queued waiters", n)
-}
-
-func TestWorkerPoolLaneFairnessPrefersLeastBusyLane(t *testing.T) {
-	pool := NewWorkerPool(2)
-
-	ctxA, closeA, ok := pool.Admit(context.Background())
-	if !ok {
-		t.Fatal("lane A admission failed")
-	}
-	defer closeA()
-	if err := pool.Acquire(ctxA); err != nil {
-		t.Fatal(err)
-	}
-	if err := pool.Acquire(ctxA); err != nil {
-		t.Fatal(err)
-	}
-
-	releaseA := make(chan error, 10)
-	for i := 0; i < 10; i++ {
-		go func() {
-			releaseA <- pool.Acquire(ctxA)
-		}()
-	}
-	waitForWaiters(t, pool, 10)
-
-	ctxB, closeB, ok := pool.Admit(context.Background())
-	if !ok {
-		t.Fatal("lane B admission failed")
-	}
-	defer closeB()
-	acquiredB := make(chan error, 1)
-	go func() {
-		acquiredB <- pool.Acquire(ctxB)
-	}()
-	waitForWaiters(t, pool, 11)
-
-	pool.Release()
-	select {
-	case err := <-acquiredB:
-		if err != nil {
-			t.Fatalf("lane B acquire: %v", err)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("lane B waiter did not get the next released slot")
-	}
-
-	pool.Release()
-	for i := 0; i < 10; i++ {
-		if err := <-releaseA; err != nil {
-			t.Fatalf("lane A waiter: %v", err)
-		}
-		pool.Release()
-	}
-	pool.Release()
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		if pool.InUse() == 0 {
-			return
-		}
-		time.Sleep(time.Millisecond)
-	}
-	t.Fatalf("slot leak: InUse=%d", pool.InUse())
-}
-
-func TestWorkerPoolAdmitLanesBeyondWaiters(t *testing.T) {
-	pool := NewWorkerPool(2)
-
-	if err := pool.Acquire(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if err := pool.Acquire(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	go func() { _ = pool.Acquire(context.Background()) }()
-	waitForWaiters(t, pool, 1)
-
-	var closers []func()
-	for i := 0; i < 2; i++ {
-		_, closer, ok := pool.Admit(context.Background())
-		if !ok {
-			t.Fatalf("admission %d refused while open lanes below limit", i)
-		}
-		closers = append(closers, closer)
-	}
-	if _, _, ok := pool.Admit(context.Background()); ok {
-		t.Fatal("admission beyond the open-lane limit unexpectedly succeeded")
-	}
-
-	closers[0]()
-	_, closer, ok := pool.Admit(context.Background())
-	if !ok {
-		t.Fatal("admission after lane close failed")
-	}
-	closer()
-	closers[1]()
-
-	closers[0]()
-	if got := pool.OpenLanes(); got != 0 {
-		t.Fatalf("OpenLanes = %d, want 0", got)
-	}
-}
-
-func TestWorkerPoolAdmitCloserReturnsUnconsumedReservation(t *testing.T) {
-	pool := NewWorkerPool(1)
-	_, closer, ok := pool.Admit(context.Background())
-	if !ok {
-		t.Fatal("admission failed")
-	}
-	if pool.InUse() != 1 {
-		t.Fatalf("InUse = %d, want 1 (reservation)", pool.InUse())
-	}
-	closer()
-	if pool.InUse() != 0 {
-		t.Fatalf("InUse = %d after close, want 0", pool.InUse())
-	}
-	closer()
-	if pool.InUse() != 0 || pool.OpenLanes() != 0 {
-		t.Fatalf("double close corrupted state: InUse=%d OpenLanes=%d", pool.InUse(), pool.OpenLanes())
-	}
-}
-
-func TestWorkerPoolAdmitRefusedWakeOnLaneClose(t *testing.T) {
-	pool := NewWorkerPool(1)
-	signal := make(chan struct{}, 4)
-	pool.SetOnRelease(func() {
-		select {
-		case signal <- struct{}{}:
-		default:
-		}
-	})
-
-	if err := pool.Acquire(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	go func() { _ = pool.Acquire(context.Background()) }()
-	waitForWaiters(t, pool, 1)
-
-	_, closeA, ok := pool.Admit(context.Background())
-	if !ok {
-		t.Fatal("lane A admission failed")
-	}
-	if _, _, ok := pool.Admit(context.Background()); ok {
-		t.Fatal("second admission unexpectedly succeeded")
-	}
-	closeA()
-	select {
-	case <-signal:
-	case <-time.After(time.Second):
-		t.Fatal("lane close after refused admission did not fire onRelease")
-	}
-}
-
-func TestWorkerPoolEnsureLaneNoopWhenPresent(t *testing.T) {
-	pool := NewWorkerPool(2)
-	ctx, closer, ok := pool.Admit(context.Background())
-	if !ok {
-		t.Fatal("admission failed")
-	}
-	ctx2, noop := pool.EnsureLane(ctx)
-	if ctx2 != ctx {
-		t.Fatal("EnsureLane replaced an existing lane context")
-	}
-	noop()
-	if pool.OpenLanes() != 1 {
-		t.Fatalf("OpenLanes = %d, want 1 (noop closer)", pool.OpenLanes())
-	}
-	closer()
-	if pool.OpenLanes() != 0 {
-		t.Fatalf("OpenLanes = %d after close, want 0", pool.OpenLanes())
-	}
-
-	ctx3, close3 := pool.EnsureLane(context.Background())
-	if ctx3 == context.Background() {
-		t.Fatal("EnsureLane did not bind a lane")
-	}
-	if pool.OpenLanes() != 1 {
-		t.Fatalf("OpenLanes = %d, want 1", pool.OpenLanes())
-	}
-	close3()
-	if pool.OpenLanes() != 0 {
-		t.Fatalf("OpenLanes = %d after close, want 0", pool.OpenLanes())
-	}
-}
-
-func TestWorkerPoolNoSlotLeakUnderCancelWithLanes(t *testing.T) {
-	pool := NewWorkerPool(1)
-	for i := 0; i < 100; i++ {
-		ctxA, closeA, ok := pool.Admit(context.Background())
-		if !ok {
-			t.Fatal("admission failed")
-		}
-		if err := pool.Acquire(ctxA); err != nil {
-			t.Fatal(err)
-		}
-		ctxB, cancelB := context.WithCancel(context.Background())
-		done := make(chan error, 1)
-		go func() { done <- pool.Acquire(ctxB) }()
-		waitForWaiters(t, pool, 1)
-		go cancelB()
-		pool.Release()
-		if err := <-done; err == nil {
-			pool.Release()
-		}
-		closeA()
-		if pool.InUse() != 0 {
-			t.Fatalf("iter %d: slot leak InUse=%d", i, pool.InUse())
-		}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.waiters) != 0 || len(p.inUse) != 0 {
+		t.Fatalf("leaked state: waiters=%d inUse=%v", len(p.waiters), p.inUse)
 	}
 }

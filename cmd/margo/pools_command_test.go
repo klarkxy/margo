@@ -63,7 +63,7 @@ func TestPoolsCLIRoutesExplainAndDoctorPoolProbe(t *testing.T) {
 	out.Reset()
 	errBuf.Reset()
 	if code := runPoolsIO(
-		[]string{"add", "daily", "p1/deepseek-v4.1-flash", "p2/glm-5.3-flash", "--strategy", "failover", "--effort", "medium", "--set-default"},
+		[]string{"add", "daily", "p1/deepseek-v4.1-flash", "p2/glm-5.3-flash", "--strategy", "failover", "--effort", "medium", "--overflow", "--set-default"},
 		&out, &errBuf,
 	); code != 0 {
 		t.Fatalf("pools add exit %d: %s", code, errBuf.String())
@@ -75,8 +75,18 @@ func TestPoolsCLIRoutesExplainAndDoctorPoolProbe(t *testing.T) {
 	if code := runPoolsIO([]string{"list", "--json"}, &out, &errBuf); code != 0 {
 		t.Fatalf("pools list exit %d: %s", code, errBuf.String())
 	}
-	if !strings.Contains(out.String(), `"ref": "@daily"`) || !strings.Contains(out.String(), `"default": true`) {
+	if !strings.Contains(out.String(), `"ref": "@daily"`) || !strings.Contains(out.String(), `"default": true`) || !strings.Contains(out.String(), `"overflow": true`) {
 		t.Fatalf("pools list json: %s", out.String())
+	}
+
+	if code := runModels([]string{"--set", "@daily", "--max-concurrency", "3"}); code != 2 {
+		t.Fatalf("models --set @daily --max-concurrency exit %d, want 2", code)
+	}
+	if code := runModels([]string{"--set", "p2/glm-5.3-flash", "--repo", "klarkxy/margo", "--max-concurrency", "3"}); code != 0 {
+		t.Fatalf("models --max-concurrency exit %d", code)
+	}
+	if cfg, err := store.LoadConfig(); err != nil || cfg.Models["p2/glm-5.3-flash"].MaxConcurrency != 3 {
+		t.Fatalf("max_concurrency not saved: %+v %v", cfg.Models, err)
 	}
 
 	// 3. Assign @daily to a repo via margo models --set @daily --repo klarkxy/margo

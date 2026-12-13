@@ -252,7 +252,7 @@ func New(opts Options) (*Engine, error) {
 		opts.LoadConfig = store.LoadConfig
 	}
 	if opts.Pool == nil {
-		opts.Pool = review.NewWorkerPool(2)
+		opts.Pool = review.NewWorkerPool(store.DefaultModelConcurrency)
 	}
 	shutdownGrace := opts.ShutdownGrace
 	if shutdownGrace <= 0 {

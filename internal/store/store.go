@@ -183,9 +183,20 @@ type LabelsConfig struct {
 }
 
 type ModelSettings struct {
-	Protocol    string `json:"protocol,omitempty"`
-	Effort      string `json:"effort,omitempty"`
-	IdleTimeout string `json:"idle_timeout,omitempty"`
+	Protocol       string `json:"protocol,omitempty"`
+	Effort         string `json:"effort,omitempty"`
+	IdleTimeout    string `json:"idle_timeout,omitempty"`
+	MaxConcurrency int    `json:"max_concurrency,omitempty"`
+}
+
+const DefaultModelConcurrency = 8
+
+func ModelConcurrency(cfg Config, selection string) int {
+	ms, _ := LookupModelSettings(cfg.Models, selection, bareModelIDForSettings(selection, cfg.Providers))
+	if ms.MaxConcurrency > 0 {
+		return ms.MaxConcurrency
+	}
+	return DefaultModelConcurrency
 }
 
 func LookupModelSettings(models map[string]ModelSettings, selection, bareModelID string) (ModelSettings, string) {
@@ -764,6 +775,9 @@ func validateConfig(cfg Config) error {
 		}
 		if _, err := parseRunDuration(settings.IdleTimeout, fmt.Sprintf("models[%q].idle_timeout", model)); err != nil {
 			return err
+		}
+		if settings.MaxConcurrency < 0 {
+			return fmt.Errorf("models[%q]: max_concurrency must not be negative", model)
 		}
 	}
 	if cfg.Timeout != "" {

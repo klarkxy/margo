@@ -84,7 +84,7 @@ func formatCandidateSource(baseSource, poolKey, candidate string) string {
 
 func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, input *source.ReviewInput) (review.Result, error) {
 	stderr := writerOrDiscard(opts.Stderr)
-	candidates, _, poolKey, err := llm.NextPoolCandidates(cfg, opts.Model, opts.IsEndpointHealthy)
+	candidates, poolCfg, poolKey, err := llm.NextPoolCandidates(cfg, opts.Model, opts.IsEndpointHealthy)
 	if err != nil {
 		return review.Result{}, err
 	}
@@ -98,6 +98,23 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 			cpStore = defaultStore
 		}
 	}
+	pool := opts.Pool
+	if pool == nil {
+		pool = review.NewWorkerPool(store.DefaultModelConcurrency)
+		pool.SetModelLimits(func(endpoint string) int { return store.ModelConcurrency(cfg, endpoint) })
+	}
+	overflowEnabled := poolCfg != nil && poolCfg.Overflow
+	resolvedClients := map[string]*llm.ResolvedModel{}
+	resolve := func(candidate string) (*llm.ResolvedModel, error) {
+		if r, ok := resolvedClients[candidate]; ok {
+			return r, nil
+		}
+		r, err := llm.ClientForModel(ctx, cfg, candidate)
+		if err == nil {
+			resolvedClients[candidate] = r
+		}
+		return r, err
+	}
 	var cumulativeUsage llm.Usage
 	freshPending := opts.Fresh
 
@@ -105,7 +122,7 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 		activeSource := formatCandidateSource(opts.ModelSource, poolKey, candidate)
 		fmt.Fprintf(stderr, "model: %s (%s)\n", candidate, activeSource)
 
-		resolved, err := llm.ClientForModel(ctx, cfg, candidate)
+		resolved, err := resolve(candidate)
 		if err != nil {
 			if i+1 < len(candidates) && ctx.Err() == nil {
 				if opts.OnFailover != nil {
@@ -126,6 +143,22 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 			effort, idleTimeout = resolveMemberDefaults(cfg, candidate, opts)
 		}
 
+		var overflow []review.Endpoint
+		if overflowEnabled {
+			for _, member := range candidates[i+1:] {
+				if opts.IsEndpointHealthy != nil && !opts.IsEndpointHealthy(member) {
+					continue
+				}
+				r, rerr := resolve(member)
+				if rerr != nil {
+					fmt.Fprintf(stderr, "warning: pool @%s member %s unavailable for overflow (%s)\n", poolKey, member, llm.SanitizeErrorText(rerr.Error()))
+					continue
+				}
+				memberEffort, memberIdle := resolveMemberDefaults(cfg, member, opts)
+				overflow = append(overflow, review.Endpoint{Name: member, Client: r.Client, Model: r.Model, Effort: memberEffort, IdleTimeout: memberIdle, ContextWindow: r.ContextWindow})
+			}
+		}
+
 		runFresh := freshPending
 		freshPending = false
 		res, err := review.Run(ctx, review.Options{
@@ -136,9 +169,9 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 			Effort:          effort,
 			Language:        cfg.Language,
 			Plan:            opts.Plan,
-			Concurrency:     cfg.Concurrency,
 			MaxGroups:       store.IntensityMaxGroups(store.ResolveIntensity(cfg.Intensity, opts.Intensity)),
-			Pool:            opts.Pool,
+			Pool:            pool,
+			Overflow:        overflow,
 			ContextWindow:   resolved.ContextWindow,
 			IdleTimeout:     idleTimeout,
 			Timeout:         opts.Timeout,
@@ -157,7 +190,9 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 		}
 		if i+1 < len(candidates) && ctx.Err() == nil && !errors.Is(err, review.ErrReviewTimeout) && llm.IsFailoverEligibleError(err) {
 			if opts.OnFailover != nil {
-				opts.OnFailover(candidate, err)
+				for endpoint, cause := range review.EndpointFailures(err, candidate) {
+					opts.OnFailover(endpoint, cause)
+				}
 			}
 			fmt.Fprintf(stderr, "warning: pool @%s member %s failed (%s); failing over to %s\n",
 				poolKey, candidate, llm.SanitizeErrorText(err.Error()), candidates[i+1])

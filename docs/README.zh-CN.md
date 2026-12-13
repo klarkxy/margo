@@ -71,6 +71,19 @@ margo pools add heavy upstream/claude-opus-4-1 --strategy failover --effort high
 margo doctor --quick @daily
 ```
 
+`concurrency` 限制同时进行的审查数量。审查内的 Agent 按模型共享并发槽：每个具体模型在所有进行中的审查里最多同时运行 `max_concurrency` 个 Agent（默认 8），模型繁忙时 survey 与 planner 阶段优先于 reviewer 扇出。为模型池开启 `overflow`（`margo pools add --overflow`）后，当本轮审查的模型没有空闲槽，reviewer 与 recheck Agent 可以改在池里靠后的成员上启动；该 Agent 全程留在这个成员上，并从 survey 摘要开始，survey 与 planner 始终留在本轮审查的模型上：
+
+```json
+{
+  "models": {
+    "upstream/deepseek-chat": { "max_concurrency": 4 }
+  },
+  "pools": {
+    "daily": { "models": ["upstream/deepseek-chat", "deepseek/deepseek-chat"], "overflow": true }
+  }
+}
+```
+
 针对多组织、多仓库与不同类型提交者的分流需求，`config.json` 中的 `routes`（也可在 `margo-tray` 可视化编辑）按从上到下顺序逐字段叠加匹配（`repos` 通配与 `!` 排除 x `authors` `@login*` 通配或 `OWNER`、`MEMBER`、`COLLABORATOR`、`CONTRIBUTOR`、`FIRST_TIME_CONTRIBUTOR` 等 GitHub 角色），优先级高于传统的 `repos[]` 与 `people[]`：
 
 ```json

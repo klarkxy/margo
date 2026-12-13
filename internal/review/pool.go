@@ -2,356 +2,208 @@ package review
 
 import (
 	"context"
+	"slices"
 	"sync"
-	"sync/atomic"
 )
 
-type poolWaiter struct {
-	ch      chan struct{}
-	lane    *poolLane
-	granted bool
+type slotPriority int
+
+const (
+	priorityCritical slotPriority = iota
+	priorityFanout
+)
+
+type slotRequest struct {
+	lane     *poolLane
+	priority slotPriority
+	home     string
+	overflow []string
 }
 
 type poolLane struct {
-	pool      *WorkerPool
-	active    int
-	closed    bool
-	throwaway bool
+	active int
 }
 
-type laneKey struct {
-	pool *WorkerPool
+type poolWaiter struct {
+	req      slotRequest
+	seq      uint64
+	ch       chan struct{}
+	granted  bool
+	endpoint string
 }
 
 type WorkerPool struct {
-	mu            sync.Mutex
-	limit         int
-	inUse         int
-	waiters       []*poolWaiter
-	grants        []*poolLane
-	openLanes     int
-	admitDirty    bool
-	onRelease     func()
-	notifying     bool
-	notifyPending bool
+	mu       sync.Mutex
+	limit    int
+	limitFor func(endpoint string) int
+	inUse    map[string]int
+	total    int
+	waiters  []*poolWaiter
+	seq      uint64
 }
 
 func NewWorkerPool(limit int) *WorkerPool {
 	if limit < 1 {
 		limit = 1
 	}
-	return &WorkerPool{limit: limit}
+	return &WorkerPool{limit: limit, inUse: map[string]int{}}
 }
 
-func (p *WorkerPool) SetOnRelease(fn func()) {
+func (p *WorkerPool) SetModelLimits(limitFor func(endpoint string) int) {
 	p.mu.Lock()
-	p.onRelease = fn
+	p.limitFor = limitFor
+	p.wakeLocked()
 	p.mu.Unlock()
 }
 
-type reservationKey struct{}
-
-type slotReservation struct {
-	pool *WorkerPool
-	lane *poolLane
-	held atomic.Bool
-}
-
-func (r *slotReservation) take() bool {
-	return r != nil && r.held.CompareAndSwap(true, false)
-}
-
-func (p *WorkerPool) Admit(ctx context.Context) (context.Context, func(), bool) {
-	if ctx.Err() != nil {
-		return ctx, func() {}, false
-	}
-	lane := &poolLane{pool: p}
-	p.mu.Lock()
-	reserved := false
-	switch {
-	case p.inUse < p.limit && len(p.waiters) == 0:
-		p.grantLocked(lane)
-		reserved = true
-	case p.openLanes < p.limit:
-	default:
-		p.admitDirty = true
-		p.mu.Unlock()
-		return ctx, func() {}, false
-	}
-	p.openLanes++
-	p.mu.Unlock()
-
-	laneCtx := context.WithValue(ctx, laneKey{p}, lane)
-	var res *slotReservation
-	if reserved {
-		res = &slotReservation{pool: p, lane: lane}
-		res.held.Store(true)
-		laneCtx = context.WithValue(laneCtx, reservationKey{}, res)
-	}
-	var once sync.Once
-	closer := func() {
-		once.Do(func() {
-			if res != nil && res.take() {
-				p.returnReservation(lane)
-			}
-			p.closeLane(lane)
-		})
-	}
-	return laneCtx, closer, true
-}
-
-func (p *WorkerPool) EnsureLane(ctx context.Context) (context.Context, func()) {
-	if lane, ok := ctx.Value(laneKey{p}).(*poolLane); ok && lane.pool == p {
-		return ctx, func() {}
-	}
-	lane := &poolLane{pool: p}
-	p.mu.Lock()
-	p.openLanes++
-	p.mu.Unlock()
-	var once sync.Once
-	closer := func() {
-		once.Do(func() {
-			p.closeLane(lane)
-		})
-	}
-	return context.WithValue(ctx, laneKey{p}, lane), closer
-}
-
-func (p *WorkerPool) closeLane(lane *poolLane) {
-	p.mu.Lock()
-	if lane.closed {
-		p.mu.Unlock()
-		return
-	}
-	lane.closed = true
-	if p.openLanes > 0 {
-		p.openLanes--
-	}
-	if p.admitDirty && p.openLanes < p.limit {
-		p.admitDirty = false
-		p.scheduleNotifyLocked()
-	}
-	p.mu.Unlock()
-}
-
-func (p *WorkerPool) returnReservation(lane *poolLane) {
-	p.mu.Lock()
-	if p.inUse > 0 {
-		p.inUse--
-		if lane.active > 0 {
-			lane.active--
-		}
-		p.dropGrantLocked(lane)
-		p.wakeWaitersLocked()
-	}
-	p.mu.Unlock()
-}
-
-func (p *WorkerPool) laneFor(ctx context.Context) *poolLane {
-	if lane, ok := ctx.Value(laneKey{p}).(*poolLane); ok && lane.pool == p {
-		return lane
-	}
-	return &poolLane{pool: p, throwaway: true}
-}
-
-func (p *WorkerPool) grantLocked(lane *poolLane) {
-	p.inUse++
-	if lane != nil {
-		lane.active++
-	}
-	p.grants = append(p.grants, lane)
-}
-
-func (p *WorkerPool) dropGrantLocked(lane *poolLane) {
-	for i, g := range p.grants {
-		if g == lane {
-			copy(p.grants[i:], p.grants[i+1:])
-			p.grants[len(p.grants)-1] = nil
-			p.grants = p.grants[:len(p.grants)-1]
-			return
+func (p *WorkerPool) limitLocked(endpoint string) int {
+	if p.limitFor != nil {
+		if n := p.limitFor(endpoint); n > 0 {
+			return n
 		}
 	}
+	return p.limit
 }
 
-func (p *WorkerPool) Acquire(ctx context.Context) error {
-	_, err := p.acquireLane(ctx)
-	return err
+func (p *WorkerPool) freeLocked(endpoint string) bool {
+	return p.inUse[endpoint] < p.limitLocked(endpoint)
 }
 
-func (p *WorkerPool) acquireLane(ctx context.Context) (*poolLane, error) {
+func (p *WorkerPool) acquire(ctx context.Context, req slotRequest) (string, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return "", err
 	}
-	if res, ok := ctx.Value(reservationKey{}).(*slotReservation); ok && res.pool == p && res.take() {
-		return res.lane, nil
+	if req.lane == nil {
+		req.lane = &poolLane{}
 	}
-	lane := p.laneFor(ctx)
 	p.mu.Lock()
-	if err := ctx.Err(); err != nil {
-		p.mu.Unlock()
-		return nil, err
-	}
-	if p.inUse < p.limit && len(p.waiters) == 0 {
-		p.grantLocked(lane)
-		p.mu.Unlock()
-		return lane, nil
-	}
-	w := &poolWaiter{ch: make(chan struct{}), lane: lane}
+	w := &poolWaiter{req: req, seq: p.seq, ch: make(chan struct{})}
+	p.seq++
 	p.waiters = append(p.waiters, w)
+	p.wakeLocked()
 	p.mu.Unlock()
-
 	select {
 	case <-w.ch:
 		if err := ctx.Err(); err != nil {
-			p.releaseLane(lane)
-			return nil, err
+			p.release(req.lane, w.endpoint)
+			return "", err
 		}
-		return lane, nil
+		return w.endpoint, nil
 	case <-ctx.Done():
 		p.mu.Lock()
 		if w.granted {
-			p.releaseLaneLocked(lane)
+			p.releaseLocked(req.lane, w.endpoint)
 		} else {
-			for i, cand := range p.waiters {
-				if cand == w {
-					copy(p.waiters[i:], p.waiters[i+1:])
-					p.waiters[len(p.waiters)-1] = nil
-					p.waiters = p.waiters[:len(p.waiters)-1]
-					break
-				}
-			}
+			p.waiters = slices.DeleteFunc(p.waiters, func(c *poolWaiter) bool { return c == w })
 		}
 		p.mu.Unlock()
-		return nil, ctx.Err()
+		return "", ctx.Err()
 	}
 }
 
-func (p *WorkerPool) Release() {
+func (p *WorkerPool) release(lane *poolLane, endpoint string) {
 	p.mu.Lock()
-	var lane *poolLane
-	if len(p.grants) > 0 {
-		lane = p.grants[0]
-	}
-	p.releaseLaneLocked(lane)
+	p.releaseLocked(lane, endpoint)
 	p.mu.Unlock()
 }
 
-func (p *WorkerPool) releaseLane(lane *poolLane) {
-	p.mu.Lock()
-	p.releaseLaneLocked(lane)
-	p.mu.Unlock()
-}
-
-func (p *WorkerPool) releaseLaneLocked(lane *poolLane) {
-	if p.inUse <= 0 {
+func (p *WorkerPool) releaseLocked(lane *poolLane, endpoint string) {
+	if p.inUse[endpoint] <= 0 {
 		return
 	}
-	p.inUse--
-	if lane != nil {
-		if lane.active > 0 {
-			lane.active--
-		}
-		p.dropGrantLocked(lane)
+	p.inUse[endpoint]--
+	if p.inUse[endpoint] == 0 {
+		delete(p.inUse, endpoint)
 	}
-	p.wakeWaitersLocked()
-	if p.inUse < p.limit && len(p.waiters) == 0 {
-		p.scheduleNotifyLocked()
+	p.total--
+	if lane != nil && lane.active > 0 {
+		lane.active--
 	}
+	p.wakeLocked()
 }
 
-func (p *WorkerPool) wakeWaitersLocked() {
-	for p.inUse < p.limit && len(p.waiters) > 0 {
-		best := 0
-		bestActive := -1
-		for i, w := range p.waiters {
-			active := 0
-			if w.lane != nil {
-				active = w.lane.active
-			}
-			if bestActive < 0 || active < bestActive {
-				bestActive = active
-				best = i
-			}
+func (p *WorkerPool) wakeLocked() {
+	for len(p.waiters) > 0 {
+		w, endpoint := p.pickLocked(false)
+		if w == nil {
+			w, endpoint = p.pickLocked(true)
 		}
-		w := p.waiters[best]
-		copy(p.waiters[best:], p.waiters[best+1:])
-		p.waiters[len(p.waiters)-1] = nil
-		p.waiters = p.waiters[:len(p.waiters)-1]
+		if w == nil {
+			return
+		}
+		p.waiters = slices.DeleteFunc(p.waiters, func(c *poolWaiter) bool { return c == w })
+		p.inUse[endpoint]++
+		p.total++
+		w.req.lane.active++
 		w.granted = true
-		p.grantLocked(w.lane)
+		w.endpoint = endpoint
 		close(w.ch)
 	}
 }
 
-func (p *WorkerPool) scheduleNotifyLocked() {
-	if p.onRelease == nil {
-		return
-	}
-	p.notifyPending = true
-	if p.notifying {
-		return
-	}
-	p.notifying = true
-	go p.drainNotify()
-}
-
-func (p *WorkerPool) drainNotify() {
-	for {
-		p.mu.Lock()
-		if !p.notifyPending || p.onRelease == nil {
-			p.notifyPending = false
-			p.notifying = false
-			p.mu.Unlock()
-			return
+func (p *WorkerPool) pickLocked(overflow bool) (*poolWaiter, string) {
+	var best *poolWaiter
+	bestEndpoint := ""
+	for _, w := range p.waiters {
+		endpoint, ok := w.req.home, false
+		if overflow {
+			for _, candidate := range w.req.overflow {
+				if p.freeLocked(candidate) {
+					endpoint, ok = candidate, true
+					break
+				}
+			}
+		} else {
+			ok = p.freeLocked(endpoint)
 		}
-		fn := p.onRelease
-		p.notifyPending = false
-		p.mu.Unlock()
-		fn()
+		if ok && (best == nil || waiterBefore(w, best)) {
+			best, bestEndpoint = w, endpoint
+		}
 	}
+	return best, bestEndpoint
 }
 
-func (p *WorkerPool) Resize(limit int) {
-	if limit < 1 {
-		limit = 1
+func waiterBefore(a, b *poolWaiter) bool {
+	if a.req.priority != b.req.priority {
+		return a.req.priority < b.req.priority
 	}
-	p.mu.Lock()
-	oldLimit := p.limit
-	p.limit = limit
-	p.wakeWaitersLocked()
-	if p.limit > oldLimit && p.inUse < p.limit && len(p.waiters) == 0 {
-		p.scheduleNotifyLocked()
+	if a.req.lane.active != b.req.lane.active {
+		return a.req.lane.active < b.req.lane.active
 	}
-	if p.admitDirty && p.openLanes < p.limit {
-		p.admitDirty = false
-		p.scheduleNotifyLocked()
-	}
-	p.mu.Unlock()
-}
-
-func (p *WorkerPool) Limit() int {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.limit
+	return a.seq < b.seq
 }
 
 func (p *WorkerPool) InUse() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.inUse
+	return p.total
 }
 
-func (p *WorkerPool) OpenLanes() int {
+func (p *WorkerPool) InUseFor(endpoint string) int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.openLanes
+	return p.inUse[endpoint]
 }
 
-func (p *WorkerPool) Available() int {
+func (p *WorkerPool) Limit() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.inUse >= p.limit {
-		return 0
+	seen := map[string]bool{}
+	total := 0
+	add := func(endpoint string) {
+		if !seen[endpoint] {
+			seen[endpoint] = true
+			total += p.limitLocked(endpoint)
+		}
 	}
-	return p.limit - p.inUse
+	for endpoint := range p.inUse {
+		add(endpoint)
+	}
+	for _, w := range p.waiters {
+		add(w.req.home)
+	}
+	if total == 0 {
+		return p.limit
+	}
+	return total
 }

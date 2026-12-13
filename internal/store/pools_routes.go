@@ -18,6 +18,7 @@ type PoolConfig struct {
 	Models      []string `json:"models"`
 	Effort      string   `json:"effort,omitempty"`
 	IdleTimeout string   `json:"idle_timeout,omitempty"`
+	Overflow    bool     `json:"overflow,omitempty"`
 }
 
 func (p PoolConfig) EffectiveStrategy() string {

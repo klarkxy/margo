@@ -27,11 +27,7 @@ func (e *Engine) reloadConfig() {
 		delete(e.loggedOnce, "settings")
 		e.settings = settings
 	}
-	concurrency := cfg.Concurrency
-	if concurrency <= 0 {
-		concurrency = 2
-	}
-	e.pool.Resize(concurrency)
+	e.pool.SetModelLimits(func(endpoint string) int { return store.ModelConcurrency(cfg, endpoint) })
 	if e.onPriority != nil {
 		e.onPriority(cfg)
 	}

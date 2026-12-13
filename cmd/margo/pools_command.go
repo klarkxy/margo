@@ -46,6 +46,7 @@ type poolListEntry struct {
 	Models      []string `json:"models"`
 	Effort      string   `json:"effort,omitempty"`
 	IdleTimeout string   `json:"idle_timeout,omitempty"`
+	Overflow    bool     `json:"overflow,omitempty"`
 	Default     bool     `json:"default,omitempty"`
 }
 
@@ -81,6 +82,7 @@ func runPoolsList(args []string, stdout, stderr io.Writer) int {
 			Models:      slices.Clone(p.Models),
 			Effort:      p.Effort,
 			IdleTimeout: p.IdleTimeout,
+			Overflow:    p.Overflow,
 			Default:     strings.EqualFold(strings.TrimSpace(cfg.Model), ref),
 		})
 	}
@@ -105,6 +107,9 @@ func runPoolsList(args []string, stdout, stderr io.Writer) int {
 		if e.IdleTimeout != "" {
 			extras += "  idle=" + e.IdleTimeout
 		}
+		if e.Overflow {
+			extras += "  overflow"
+		}
 		fmt.Fprintf(stdout, "%s %-14s  strategy=%-11s  models=%s%s\n", mark, e.Ref, e.Strategy, strings.Join(e.Models, " -> "), extras)
 	}
 	return 0
@@ -116,6 +121,7 @@ func runPoolsAdd(args []string, stdout, stderr io.Writer) int {
 	strategy := fs.String("strategy", store.PoolStrategyFailover, "pool routing strategy: failover or round_robin")
 	effort := fs.String("effort", "", "optional pool effort override: low, medium, or high")
 	idleTimeout := fs.String("idle-timeout", "", "optional pool idle timeout (e.g. 2m)")
+	overflow := fs.Bool("overflow", false, "let agents start on another member when the attempt's model is at its max_concurrency")
 	setDefault := fs.Bool("set-default", false, "set global default model to @<name>")
 	replace := fs.Bool("replace", false, "overwrite existing pool if it already exists")
 	valueFlags := map[string]bool{"strategy": true, "effort": true, "idle-timeout": true}
@@ -123,7 +129,7 @@ func runPoolsAdd(args []string, stdout, stderr io.Writer) int {
 		return flagExitCode(err)
 	}
 	if fs.NArg() < 2 {
-		fmt.Fprintln(stderr, "usage: margo pools add <name> <model>... [--strategy failover|round_robin] [--effort LEVEL] [--idle-timeout DUR] [--set-default] [--replace]")
+		fmt.Fprintln(stderr, "usage: margo pools add <name> <model>... [--strategy failover|round_robin] [--effort LEVEL] [--idle-timeout DUR] [--overflow] [--set-default] [--replace]")
 		return 2
 	}
 	name := strings.TrimPrefix(strings.TrimSpace(fs.Arg(0)), "@")
@@ -182,6 +188,7 @@ func runPoolsAdd(args []string, stdout, stderr io.Writer) int {
 		Models:      members,
 		Effort:      strings.TrimSpace(*effort),
 		IdleTimeout: strings.TrimSpace(*idleTimeout),
+		Overflow:    *overflow,
 	}
 	if *setDefault {
 		cfg.Model = "@" + name
