@@ -67,6 +67,16 @@ func draftRepos(base, edited []store.RepoConfig) []store.RepoConfig {
 	return out
 }
 
+// Omitted and empty matchers both mean "all". Compare copies so a draft
+// can return to its saved state without normalizing the original config.
+func equalDraftRoute(a, b store.RouteConfig) bool {
+	if !slices.Equal(a.Repos, b.Repos) || !slices.Equal(a.Authors, b.Authors) {
+		return false
+	}
+	a.Repos, a.Authors = b.Repos, b.Authors
+	return reflect.DeepEqual(a, b)
+}
+
 // Compute the change set from the same candidate that Apply will send. Do not
 // journal UI events: a later edit can undo just one of several staged changes.
 // Order-sensitive lists such as routes are one setting; repositories have
@@ -92,7 +102,7 @@ func (f configForm) changedFields(base store.Config) ([]string, error) {
 	add("timeout", base.Timeout != next.Timeout)
 	add("models", !maps.Equal(base.Models, next.Models))
 	add("pools", !maps.EqualFunc(base.Pools, next.Pools, func(a, b store.PoolConfig) bool { return reflect.DeepEqual(a, b) }))
-	add("routes", !slices.EqualFunc(base.Routes, next.Routes, func(a, b store.RouteConfig) bool { return reflect.DeepEqual(a, b) }))
+	add("routes", !slices.EqualFunc(base.Routes, next.Routes, equalDraftRoute))
 	add("providers", !slices.Equal(base.Providers, next.Providers))
 	add("people", !slices.Equal(base.People, next.People))
 	if !slices.Equal(base.Repos, next.Repos) {
