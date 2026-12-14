@@ -49,7 +49,14 @@ func openTestNotification(t *testing.T, m *Model, event Event) *notificationDeta
 	m.SetActivePage(PageConfig)
 	m.SetWBMode(wbModeJobs)
 	done := make(chan struct{}, 1)
-	m.Redraw = func() { done <- struct{}{} }
+	// The inbox may redraw independently as provider status arrives. Coalesce
+	// those requests just like the application; never block the UI goroutine.
+	m.Redraw = func() {
+		select {
+		case done <- struct{}{}:
+		default:
+		}
+	}
 	m.OpenNotification(t.Context(), event)
 	select {
 	case <-done:

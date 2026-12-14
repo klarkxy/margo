@@ -1026,6 +1026,9 @@ func (m *Model) configSubPublish(c *ui.Context, cfgSnap api.ConfigSnapshot) {
 
 func (m *Model) configSubUI(c *ui.Context, cfgPath string, status api.Status, online bool, offlineLabel string) {
 	pal := pal(c)
+	if uiButtonSmall(c, m.Text("setupReopen"), btnSecondary).AlignSelf(ui.Start).Clicked() {
+		m.openSetupGuide()
+	}
 
 	ui.Row(c).FillWidth().Gap(14).Wrap().AlignItems(ui.Start).Children(func() {
 		ui.Column(c).

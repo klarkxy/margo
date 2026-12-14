@@ -900,18 +900,7 @@ func (m *Model) attentionCard(c *ui.Context, attention Attention, selected bool)
 		})
 }
 
-func (m *Model) setupRowsForPulls(cfgSnap api.ConfigSnapshot, prs []engine.PRView) []repoRow {
-	status, _, _, _, _, _ := m.Snapshot()
-	return legacyRepoRows(cfgSnap.Config, status.WatchedRepos, prs)
-}
-
 func (m *Model) sidebarInbox(c *ui.Context, attention []Attention, prs []engine.PRView) []RepoGroup {
-	var steps []setupStep
-	if m.configReadySnapshot() {
-		status, _, _, _, _, online, _ := m.refreshSnapshot()
-		cfgSnap, _ := m.ConfigAndMetrics()
-		steps = m.setupSteps(online, cfgSnap, status, m.setupRowsForPulls(cfgSnap, prs))
-	}
 	filtered := inboxGroups(attention)
 	selRepo, selNum := m.listSelection(filtered)
 	canRetryAll := slices.ContainsFunc(prs, canRetryPR)
@@ -927,8 +916,11 @@ func (m *Model) sidebarInbox(c *ui.Context, attention []Attention, prs []engine.
 	}
 	ui.Scroll(c).Grow(1).Children(func() {
 		ui.Column(c).Gap(10).Padding(0, 4, 8, 0).Children(func() {
+			guideFirst := len(attention) == 0 || m.setup.opened
+			if guideFirst {
+				m.setupChecklist(c)
+			}
 			if len(attention) == 0 {
-				m.setupChecklist(c, steps)
 				m.sidebarEmpty(c, m.Text("inboxEmpty"))
 				return
 			}
@@ -955,7 +947,9 @@ func (m *Model) sidebarInbox(c *ui.Context, attention []Attention, prs []engine.
 				m.attentionCard(c, attention, selected)
 			}
 			retryHeader()
-			m.setupChecklist(c, steps)
+			if !guideFirst {
+				m.setupChecklist(c)
+			}
 		})
 	})
 	return filtered

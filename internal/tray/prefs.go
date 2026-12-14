@@ -3,12 +3,14 @@ package tray
 import (
 	"encoding/json"
 	"errors"
+	"log"
 	"os"
 	"path/filepath"
 )
 
 type Prefs struct {
-	Theme string `json:"theme"`
+	Theme string        `json:"theme"`
+	Setup SetupProgress `json:"setup,omitzero"`
 }
 
 func (p Prefs) ThemeMode() int {
@@ -108,4 +110,64 @@ func SavePrefs(path string, prefs Prefs) error {
 	}
 	ok = true
 	return nil
+}
+
+// SetupProgress records only local onboarding decisions. It has no authority
+// over model selection, repository scope, credentials or auto-post settings.
+type SetupProgress struct {
+	SkipModel   bool `json:"skip_model,omitempty"`
+	SkipScope   bool `json:"skip_scope,omitempty"`
+	SkipPublish bool `json:"skip_publish,omitempty"`
+	ManualOnly  bool `json:"manual_only,omitempty"`
+	KeepLocal   bool `json:"keep_local,omitempty"`
+	Hidden      bool `json:"hidden,omitempty"`
+}
+
+// BindPrefsFile reloads before each explicit edit. Never replace unreadable
+// preferences; once repaired, apply only the user's change to the current file.
+func (m *Model) BindPrefsFile(path string) {
+	m.bindPrefs(func() (Prefs, error) {
+		prefs, err := LoadPrefs(path)
+		if err != nil {
+			log.Printf("read tray preferences %s: %v", path, err)
+		}
+		return prefs, err
+	}, func(p Prefs) error {
+		err := SavePrefs(path, p)
+		if err != nil {
+			log.Printf("save tray preferences %s: %v", path, err)
+		}
+		return err
+	})
+}
+
+// BindPrefs installs both UI callbacks over the same loaded preferences.
+func (m *Model) BindPrefs(prefs Prefs, save func(Prefs) error) {
+	m.bindPrefs(func() (Prefs, error) { return prefs, nil }, func(next Prefs) error {
+		if err := save(next); err != nil {
+			return err
+		}
+		prefs = next
+		return nil
+	})
+}
+
+func (m *Model) bindPrefs(load func() (Prefs, error), save func(Prefs) error) {
+	prefs, _ := load()
+	m.SetThemeMode(prefs.ThemeMode())
+	m.setup.progress = prefs.Setup
+	m.OnThemeChange = func(mode int) {
+		if next, err := load(); err == nil {
+			next.Theme = PrefsForThemeMode(mode).Theme
+			_ = save(next)
+		}
+	}
+	m.setup.persist = func(change func(*SetupProgress)) (SetupProgress, error) {
+		next, err := load()
+		if err != nil {
+			return SetupProgress{}, err
+		}
+		change(&next.Setup)
+		return next.Setup, save(next)
+	}
 }

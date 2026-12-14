@@ -301,18 +301,8 @@ func main() {
 	}
 	holder := &clientHolder{}
 	model := trayapp.NewModel(holder)
-	prefsPath := trayapp.DefaultPrefsPath()
-	if prefsPath != "" {
-		prefs, err := trayapp.LoadPrefs(prefsPath)
-		if err != nil {
-			log.Println("tray prefs:", err)
-		}
-		model.SetThemeMode(prefs.ThemeMode())
-		model.OnThemeChange = func(mode int) {
-			if err := trayapp.SavePrefs(prefsPath, trayapp.PrefsForThemeMode(mode)); err != nil {
-				log.Println("save tray prefs:", err)
-			}
-		}
+	if prefsPath := trayapp.DefaultPrefsPath(); prefsPath != "" {
+		model.BindPrefsFile(prefsPath)
 	}
 	model.OpenPath = mygo.Shell.OpenPath
 	pollCtx, stopPoll := context.WithCancel(context.Background())
