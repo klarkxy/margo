@@ -331,13 +331,26 @@ func TestConfigRepairModeExposesAndSavesRepair(t *testing.T) {
 	if err := view.Click(m.Text("cfgSaveRepair")); err != nil {
 		t.Fatalf("click save repair: %v", err)
 	}
-	select {
-	case <-redraw:
-	case <-time.After(time.Second):
-		t.Fatal("repair save did not complete")
-	}
-	if f.saveCalls != 1 {
-		t.Fatalf("repair saveCalls=%d, want 1", f.saveCalls)
+	// Provider status also triggers a redraw on the default settings tab.
+	// The click registers an in-flight save synchronously; only inspect
+	// the result after that operation has finished.
+	deadline := time.After(time.Second)
+	for {
+		select {
+		case <-redraw:
+			if m.configSaveInFlight() {
+				continue
+			}
+			f.mu.Lock()
+			calls := f.saveCalls
+			f.mu.Unlock()
+			if calls != 1 {
+				t.Fatalf("repair saveCalls=%d, want 1", calls)
+			}
+			return
+		case <-deadline:
+			t.Fatal("repair save did not complete")
+		}
 	}
 }
 
@@ -368,7 +381,7 @@ func TestCfgFieldRevertingToStartClearsDirtyOnBlur(t *testing.T) {
 func TestConfigApplyShowsFieldErrorThenAppliesCorrection(t *testing.T) {
 	m, f := settingsStep4Fixture(t, false)
 	m.SetActivePage(PageConfig)
-	m.SetConfigSubPage(ConfigSubReview)
+	m.SetConfigSubPage(ConfigSubPolling)
 	view := ui.NewTester(m.View, 1180, 900)
 
 	m.cfgForm.Concurrency = "-2"
@@ -457,7 +470,7 @@ func TestConfigApplyIdentifiesInvalidProviderFromOtherSettingsPage(t *testing.T)
 func TestRevertingASettingsChoiceClearsDirty(t *testing.T) {
 	m, f := settingsStep4Fixture(t, false)
 	m.SetActivePage(PageConfig)
-	m.SetConfigSubPage(ConfigSubReview)
+	m.SetConfigSubPage(ConfigSubPolling)
 	view := ui.NewTester(m.View, 1180, 900)
 	if err := view.Click(fmt.Sprintf(m.Text("cfgPRCount"), "3")); err != nil {
 		t.Fatal(err)
@@ -513,7 +526,7 @@ func TestDetachedRepoFormDoesNotHideConfigApplyFailure(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			m, f := settingsStep4Fixture(t, false)
 			m.SetActivePage(PageConfig)
-			m.SetConfigSubPage(ConfigSubReview)
+			m.SetConfigSubPage(ConfigSubPolling)
 			redraw := make(chan struct{}, 1)
 			if tc.serverError {
 				f.saveErr = errors.New(tc.message)

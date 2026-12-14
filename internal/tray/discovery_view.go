@@ -37,9 +37,9 @@ func (m *Model) inventoryList(c *ui.Context, pal palette, d discoveryRead, acces
 		}
 		ui.Text(c, m.discoveryState(d)).FontSize(13).Bold().TextColor(color)
 	}
-	if progress.RefreshID != "" {
+	if d.err == nil && progress.RefreshID != "" {
 		key := orDefault(progress.State, "queued")
-		if key == "complete" && progress.Mode == "discovery_only" {
+		if key == "complete" && progress.Mode == "discovery_only" && inv.Paused {
 			key = "paused_complete"
 		}
 		ui.Text(c, m.Text("discoveryRefresh")+" · "+m.discoveryLabel(key)).FontSize(12).TextColor(pal.TextMuted)
@@ -60,11 +60,12 @@ func (m *Model) inventoryList(c *ui.Context, pal palette, d discoveryRead, acces
 	if inv.ConfigRevision != "" && inv.ConfigRevision != m.cfgRevision {
 		ui.Text(c, m.Text("discoverySync")).FontSize(13).TextColor(pal.Accent)
 	}
-	s := selectInventory(inv.Repos, m.inventoryFilter, m.repoQuery)
+	filter := m.inventoryFilter
+	s := selectInventory(inv.Repos, filter, m.repoQuery)
 	if inv.State != "" && inv.State != "loading" && (len(inv.Repos) > 0 || inv.State == "complete") {
 		sum := inv.Summary
 		ui.Column(c).FillWidth().Gap(6).Children(func() {
-			ui.Text(c, fmt.Sprintf(m.Text("discoverySummary"), sum.Discovered, sum.InScope, sum.Success, s.issues)).FontSize(14).Bold().TextColor(pal.Text)
+			ui.Text(c, fmt.Sprintf(m.Text("discoverySummary"), len(inv.Repos), sum.InScope, sum.Success, s.issues)).FontSize(14).Bold().TextColor(pal.Text)
 			if s.excluded > 0 {
 				ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
 					ui.Text(c, fmt.Sprintf(m.Text("discoverySkipSummary"), s.excluded, s.forks, s.archived)).FontSize(12).TextColor(pal.TextMuted)
@@ -82,10 +83,35 @@ func (m *Model) inventoryList(c *ui.Context, pal palette, d discoveryRead, acces
 			}
 		}
 	})
-	if strings.TrimSpace(m.repoQuery) != "" {
-		ui.Text(c, fmt.Sprintf(m.Text("discoveryMatches"), len(s.rows), s.filtered)).FontSize(12).TextColor(pal.TextMuted)
+	// Join the editable rows by key. Drafts affect search and preview filters,
+	// never the server's live coverage or exclusion totals.
+	if m.inventoryFilter != filter {
+		s = selectInventory(inv.Repos, m.inventoryFilter, m.repoQuery)
 	}
-	if len(s.rows) == 0 && len(inv.Repos) > 0 {
+	known := map[string]bool{}
+	names := make([]string, 0, len(inv.Repos))
+	for _, r := range inv.Repos {
+		names = append(names, r.Name)
+		known[store.RepoKey(r.Name)] = true
+	}
+	editors := map[string]repoRow{}
+	var staged []repoRow
+	for _, row := range repoRows(m.cfgForm, names) {
+		key := store.RepoKey(row.Name)
+		editors[key] = row
+		if known[key] || !stagedMatches(row, m.inventoryFilter) {
+			continue
+		}
+		s.filtered++
+		if strings.Contains(key, store.RepoKey(m.repoQuery)) {
+			staged = append(staged, row)
+		}
+	}
+	matches := len(s.rows) + len(staged)
+	if strings.TrimSpace(m.repoQuery) != "" {
+		ui.Text(c, fmt.Sprintf(m.Text("discoveryMatches"), matches, s.filtered)).FontSize(12).TextColor(pal.TextMuted)
+	}
+	if matches == 0 && len(editors) > 0 {
 		ui.Row(c).Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
 			ui.Text(c, m.Text("noMatches")).FontSize(13).TextColor(pal.TextMuted)
 			if m.inventoryFilter != inventoryAll && uiButtonSmall(c, m.Text("discoverySearchAll"), btnSecondary).Clicked() {
@@ -96,23 +122,11 @@ func (m *Model) inventoryList(c *ui.Context, pal palette, d discoveryRead, acces
 			}
 		})
 	}
-	// Join the editable rows by key, never by position or a PR count.
-	known := map[string]bool{}
-	names := make([]string, 0, len(inv.Repos))
-	for _, r := range inv.Repos {
-		names = append(names, r.Name)
-		known[store.RepoKey(r.Name)] = true
-	}
-	editors := map[string]repoRow{}
 	var action func()
-	for _, row := range repoRows(m.cfgForm, names) {
-		key := store.RepoKey(row.Name)
-		editors[key] = row
-		if !known[key] && strings.Contains(key, store.RepoKey(m.repoQuery)) {
-			ui.Text(c, m.Text("discovery_pending_discovery")).FontSize(12).TextColor(pal.TextMuted)
-			if edit := m.repoEditor(c, pal, row); edit != nil {
-				action = edit
-			}
+	for _, row := range staged {
+		ui.Text(c, m.Text("discovery_pending_discovery")).FontSize(12).TextColor(pal.TextMuted)
+		if edit := m.repoEditor(c, pal, row); edit != nil {
+			action = edit
 		}
 	}
 	accessByKey := map[string]gh.RepoAccess{}
@@ -124,6 +138,10 @@ func (m *Model) inventoryList(c *ui.Context, pal palette, d discoveryRead, acces
 		row := editors[key]
 		row.Inventory = true
 		openKey := "inventory:" + key
+		// Keep the editor mounted after cfgField consumes the one-shot focus request.
+		if m.focusConfigKey == "repo.path."+key {
+			m.SetExpanded(openKey, true)
+		}
 		expanded := m.IsExpanded(openKey) || m.editingRepoPaths[key] || len(row.ConfigIndices) > 1
 		ui.Column(c).Key(openKey).FillWidth().Padding(12, 16, 12, 16).Gap(6).Draw(func(p *ui.Painter, r ui.Rect) { drawPanel(p, r, pal.Surface, pal.Border) }).Children(func() {
 			ui.Row(c).FillWidth().Gap(8).Wrap().AlignItems(ui.Center).Children(func() {
@@ -168,14 +186,28 @@ func (m *Model) inventoryList(c *ui.Context, pal palette, d discoveryRead, acces
 	}
 }
 
+func stagedMatches(row repoRow, filter int) bool {
+	if filter == inventoryAll {
+		return true
+	}
+	if len(row.ConfigIndices) > 1 || !store.ValidRepoName(row.Name) {
+		return filter == inventoryIssues
+	}
+	// An inherited rule has no known scope until discovery confirms it.
+	return filter == inventoryWatched && row.Mode == store.RepoWatchInclude ||
+		filter == inventoryExcluded && row.Mode == store.RepoWatchExclude
+}
+
 func (m *Model) modeLabel(mode string) string {
 	switch mode {
 	case store.RepoWatchInclude:
 		return m.Text("repoWatchInclude")
 	case store.RepoWatchExclude:
 		return m.Text("repoWatchExclude")
-	default:
+	case store.RepoWatchInherit:
 		return m.Text("repoWatchInherit")
+	default:
+		return m.Text("discovery_config_conflict")
 	}
 }
 
@@ -184,8 +216,9 @@ func (m *Model) undoMode(row repoRow, mode string) {
 	repo.SetWatchMode(mode)
 	key := store.RepoKey(row.Name)
 	delete(m.editingRepoPaths, key)
+	delete(m.cfgActiveFields, "repo.path."+key)
 	if mode == store.RepoWatchInherit && store.FindRepo(m.cfgBase, row.Name) == nil && repo.Path == "" && repo.Model == "" && repo.Effort == "" && row.Index >= 0 {
-		m.cfgForm.Repos = slices.Delete(m.cfgForm.Repos, row.Index, row.Index+1)
+		m.deleteRepoRule(row.Index)
 	}
 	m.stageConfigEdit()
 }
@@ -211,7 +244,7 @@ func (m *Model) inventoryDetails(c *ui.Context, pal palette, r api.WatchRepo) {
 	line(fmt.Sprintf(m.Text("repoAccessOperations"), m.Text("repoAccess_"+orDefault(r.ReadPulls, "undetermined")), m.Text("repoAccess_"+orDefault(r.WriteReview, "undetermined"))))
 	line(fmt.Sprintf(m.Text("discoveryTimes"), watchTime(r.LastSuccessAt), watchTime(r.NextRetryAt)))
 	if r.ErrorCode != nil {
-		ui.Text(c, m.discoveryLabel(*r.ErrorCode)).FontSize(12).TextColor(pal.Danger)
+		ui.Text(c, m.discoveryReadError(*r.ErrorCode)).FontSize(12).TextColor(pal.Danger)
 	}
 	if r.AutoHoldReason != "" {
 		ui.Text(c, m.Text("discoveryHeld")+": "+m.discoveryLabel(r.AutoHoldReason)).FontSize(12).TextColor(pal.Danger)
@@ -241,10 +274,26 @@ func (m *Model) ownerPanel(c *ui.Context, pal palette, d discoveryRead) {
 				ui.Text(c, m.Text("discovery_persistence_failed")).TextColor(pal.Danger)
 			}
 			for _, code := range o.Errors {
-				ui.Text(c, m.discoveryLabel(code)).FontSize(12).TextColor(pal.Danger)
+				ui.Text(c, m.discoveryReadError(code)).FontSize(12).TextColor(pal.Danger)
 			}
 		}
 	})
+}
+
+// Path edits hold pointers into Repos. Drop the removed editor and rebind
+// any later editor before flushUnmountedCfgFields observes the shifted slice.
+func (m *Model) deleteRepoRule(idx int) {
+	key := store.RepoKey(m.cfgForm.Repos[idx].Name)
+	delete(m.cfgActiveFields, "repo.path."+key)
+	delete(m.editingRepoPaths, key)
+	m.cfgForm.Repos = slices.Delete(m.cfgForm.Repos, idx, idx+1)
+	m.repoChoices = nil
+	for i := idx; i < len(m.cfgForm.Repos); i++ {
+		r := &m.cfgForm.Repos[i]
+		if field := m.cfgActiveFields["repo.path."+store.RepoKey(r.Name)]; field != nil {
+			field.value = &r.Path
+		}
+	}
 }
 
 func (m *Model) removeDialog(c *ui.Context) {
@@ -269,9 +318,7 @@ func (m *Model) removeDialog(c *ui.Context) {
 				if uiButton(c, m.Text("cfgDelete"), btnDangerSolid).Clicked() && open {
 					idx := slices.Index(m.cfgForm.Repos, repo)
 					if idx >= 0 {
-						m.cfgForm.Repos = slices.Delete(m.cfgForm.Repos, idx, idx+1)
-						delete(m.editingRepoPaths, store.RepoKey(repo.Name))
-						m.repoChoices = nil
+						m.deleteRepoRule(idx)
 						m.stageConfigEdit()
 					}
 					open = false
@@ -301,7 +348,7 @@ func (m *Model) discoverySetup(online bool, snap api.ConfigSnapshot, rows []repo
 	case !online:
 		step.Detail = m.Text("serviceOffline")
 	case missingWatchRoute(d.err):
-		step.Done = watched || explicit
+		step.Done = watched || explicit || owners
 	case d.err != nil:
 		step.Detail = m.Text("discoverySetupFailed")
 	case inv.State == "" && !owners && (explicit || watched):
@@ -312,7 +359,7 @@ func (m *Model) discoverySetup(online bool, snap api.ConfigSnapshot, rows []repo
 		step.Detail = m.Text("discoverySetupFailed")
 	case inv.State == "complete":
 		step.Done = true
-		step.Detail = fmt.Sprintf(m.Text("discoverySetupOK"), inv.Summary.Discovered)
+		step.Detail = fmt.Sprintf(m.Text("discoverySetupOK"), len(inv.Repos))
 	case inv.Paused:
 		step.Detail = m.Text("discoveryPaused")
 	default:

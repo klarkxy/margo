@@ -36,6 +36,25 @@ type stagedPulls struct {
 
 func (s *stagedPulls) Prune(keep map[string]bool) { s.keep = maps.Clone(keep) }
 
+// restoreOwnerEntries rolls back only the failed owner's speculative changes.
+func restoreOwnerEntries[V any](staged, current map[string]V, owner string) map[string]V {
+	prefix := owner + "/"
+	for key := range staged {
+		if strings.HasPrefix(key, prefix) {
+			delete(staged, key)
+		}
+	}
+	for key, value := range current {
+		if strings.HasPrefix(key, prefix) {
+			if staged == nil {
+				staged = make(map[string]V)
+			}
+			staged[key] = value
+		}
+	}
+	return staged
+}
+
 // StageDiscovery is called on the engine loop, then the returned watcher is
 // exclusively owned by the polling goroutine. Only the loop may commit and
 // only after validating the generation. Drop the callback to abort the batch.
@@ -69,25 +88,26 @@ func (w *Watcher) StageDiscovery() (*Watcher, func(*PollOutcome) bool) {
 			return false
 		}
 		for owner, value := range owners.pending {
-			if err := w.owners.SaveOwnerWatchSnapshot(owner, value); err != nil {
+			err := w.owners.SaveOwnerWatchSnapshot(owner, value)
+			copy.logOnce("commit owner visibility for "+owner, err)
+			if err != nil {
 				// Preserve the new listing for diagnostics, but never call failed
 				// persistence authoritative or advance the coverage timestamp.
 				row := copy.discovery.owners[owner]
 				row.Persistence = "failed"
 				copy.discovery.owners[owner] = row
-				for k := range copy.discovery.confirmed {
-					if strings.HasPrefix(k, owner+"/") {
-						delete(copy.discovery.confirmed, k)
-					}
-				}
 				w.mu.Lock()
-				for k, v := range w.discovery.confirmed {
-					if strings.HasPrefix(k, owner+"/") {
-						copy.discovery.confirmed[k] = v
-					}
+				prior := w
+				if !strings.EqualFold(w.user, copy.user) {
+					// Never transfer visibility facts across reviewer identities.
+					prior = &Watcher{}
 				}
+				copy.discovery.confirmed = restoreOwnerEntries(copy.discovery.confirmed, prior.discovery.confirmed, owner)
+				copy.vanishedPrivate = restoreOwnerEntries(copy.vanishedPrivate, prior.vanishedPrivate, owner)
+				copy.vanishedUnknown = restoreOwnerEntries(copy.vanishedUnknown, prior.vanishedUnknown, owner)
+				copy.pendingReconcile = restoreOwnerEntries(copy.pendingReconcile, prior.pendingReconcile, owner)
 				copy.discoveryAuthoritative[owner] = false
-				copy.discovery.lastFullCoverage = w.discovery.lastFullCoverage
+				copy.discovery.lastFullCoverage = prior.discovery.lastFullCoverage
 				w.mu.Unlock()
 				if outcome != nil {
 					outcome.OwnerFailure(err, w.now())
@@ -109,7 +129,7 @@ func (w *Watcher) StageDiscovery() (*Watcher, func(*PollOutcome) bool) {
 		w.discovery, w.repoAccess, w.discovered = copy.discovery, copy.repoAccess, copy.discovered
 		w.discoveryAt, w.discoveryAuthoritative = copy.discoveryAt, copy.discoveryAuthoritative
 		w.vanishedPrivate, w.vanishedUnknown, w.pendingReconcile = copy.vanishedPrivate, copy.vanishedUnknown, copy.pendingReconcile
-		w.health = copy.health
+		w.health, w.logged = copy.health, copy.logged
 		return true
 	}
 }

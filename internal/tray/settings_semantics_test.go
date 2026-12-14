@@ -29,10 +29,17 @@ func TestReviewLimitsAcrossTray(t *testing.T) {
 			m.navigate(navSettings)
 			m.SetConfigSubPage(ConfigSubReview)
 			v := ui.NewTester(m.View, 1164, 751)
+			if v.HasText(m.Text("cfgIntensityDesc")) || v.HasText(m.Text("cfgConcurrency")) {
+				t.Fatal("execution controls must start collapsed; concurrency belongs to scheduling")
+			}
+			if err := v.Click(m.Text("cfgExecution")); err != nil {
+				t.Fatal(err)
+			}
+			v.Frame()
 			for _, key := range []string{"cfgIntensity", "cfgPlanDesc", "cfgTimeout", "cfgTimeoutNone"} {
 				visibleLabel(t, v, m.Text(key), 1164, 751)
 			}
-			visibleLabel(t, v, fmt.Sprintf(m.Text("cfgPRCount"), "2"), 1164, 751)
+
 			for i, value := range intensityValues {
 				label := m.intensityValueLabel(value)
 				visibleLabel(t, v, label, 1164, 751)
@@ -49,10 +56,19 @@ func TestReviewLimitsAcrossTray(t *testing.T) {
 			}
 			v.Frame()
 			visibleLabel(t, v, m.Text("cfgWaitForChecksDesc"), 480, 750)
+			visibleLabel(t, v, fmt.Sprintf(m.Text("cfgPRCount"), "2"), 480, 750)
 			m.navigate(navReviews)
 			m.Select("o/r", 7)
 			m.compactDetail = true
 			v.Frame()
+			visibleLabel(t, v, m.Text("manualAdjust"), 480, 750)
+			if err := v.Click(m.Text("manualAdjust")); err != nil {
+				t.Fatal(err)
+			}
+			v.Frame()
+			if m.enqueuePR != "o/r#7" || m.manualEnqueueForm().params() != (state.ReviewParams{}) {
+				t.Fatalf("opening the panel changed the target or inherited options: %+v", m.manualEnqueueForm())
+			}
 			visibleLabel(t, v, m.Text("cfgIntensity"), 480, 750)
 			for _, label := range m.intensityChoiceLabels() {
 				visibleLabel(t, v, label, 480, 750)

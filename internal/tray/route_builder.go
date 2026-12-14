@@ -244,7 +244,7 @@ func (m *Model) clearIndexedRouteEditors() {
 
 func (m *Model) moveRoute(from, to int) {
 	routes := m.cfgForm.Routes
-	routes[from], routes[to] = routes[to], routes[from]
+	m.cfgForm.swapRoutes(from, to)
 	m.clearIndexedRouteEditors()
 	m.stageConfigEdit()
 	m.routeMove = routeReorder{from: from, to: to, generation: m.cfgFormGen, edit: m.cfgEditRev}

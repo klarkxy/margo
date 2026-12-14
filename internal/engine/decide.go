@@ -27,13 +27,16 @@ func (e *Engine) reloadConfig() {
 		return
 	}
 	delete(e.loggedOnce, "config")
-	if !e.haveConfig || !reflect.DeepEqual(cfg, e.cfg) {
+	changed := !e.haveConfig || !reflect.DeepEqual(cfg, e.cfg)
+	if changed {
 		e.scopeRevision++
 	}
 	e.discovery.revision = revision
 	e.cfg = cfg
 	e.haveConfig = true
-	e.reconfigureWatch(previous, hadConfig)
+	if changed {
+		e.reconfigureWatch(previous, hadConfig)
+	}
 	settings, err := store.ResolveWatch(cfg)
 	if err != nil {
 		e.logOnce("settings", "resolve watch settings: %v", err)
@@ -178,7 +181,7 @@ func (e *Engine) applyDecision(pr *prState, d policy.Decision, now time.Time) {
 			})
 		})
 	}
-	if !e.shutdown && d.NeedChecks && pr.obs != nil && !pr.checksInFlight {
+	if !e.shutdown && !e.paused && d.NeedChecks && pr.obs != nil && !pr.checksInFlight {
 		stale := pr.checks == nil || !strings.EqualFold(pr.checksSha, pr.obs.HeadSHA) ||
 			(e.settings.Interval > 0 && now.Sub(pr.checksAt) >= e.settings.Interval)
 		if stale {

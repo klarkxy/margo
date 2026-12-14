@@ -581,7 +581,7 @@ func TestGitHubReviewHeaderLines(t *testing.T) {
 	want := []string{
 		`<!-- margo {"head":"abcdef1234567890"} -->`,
 		"Review: changes-requested",
-		"Reviewer: [Margo](https://github.com/klarkxy/margo) (deepseek-flash, effort max) @ `abcdef1`",
+		"Reviewer: [Margo](https://github.com/klarkxy/margo) (deepseek-flash max) @ `abcdef1`",
 		"",
 		"Margo 审查 abcdef1：4 条意见，其中 3 条为行内评论；0 条已解决。",
 		"",

@@ -256,3 +256,31 @@ func TestRouteBuilderResetOnlyIndexedEditors(t *testing.T) {
 		t.Fatalf("editors=%v pickers=%v text=%v", m.routeEditing, m.modelPickerOpen, m.modelPickerText)
 	}
 }
+
+func TestRouteBuilderTracksOriginalNamesThroughMoveAndDelete(t *testing.T) {
+	cfg := store.Config{Model: "global", Routes: []store.RouteConfig{{Name: " keep ", Model: "first"}}}
+	m := NewModel(&fakeClient{})
+	m.cfgBase, m.cfgForm, m.cfgFormInit = cfg, newConfigForm(cfg), true
+	m.cfgForm.NewRouteName, m.cfgForm.NewRouteModel = "new", "second"
+	if !m.saveNewRouteDraft() {
+		t.Fatal("new route not staged")
+	}
+	v := ui.NewTester(func(c *ui.Context) { m.configRoutesSection(c, lightPalette) }, 900, 900)
+	click := func(label string) {
+		t.Helper()
+		if err := v.Click(m.Text(label)); err != nil {
+			t.Fatal(err)
+		}
+		v.Frame()
+	}
+	click("poolMoveUp")
+	next, err := m.cfgForm.toConfig(cfg)
+	if err != nil || len(next.Routes) != 2 || next.Routes[0].Name != "new" || next.Routes[1].Name != " keep " {
+		t.Fatalf("reorder changed names: %+v, %v", next.Routes, err)
+	}
+	m.modelPickerText["route:0:model:manual"] = "stale"
+	click("cfgDelete")
+	if m.cfgDirty || !slices.Equal(m.cfgForm.routeOriginalNames, []string{" keep "}) || len(m.modelPickerText) != 0 {
+		t.Fatalf("delete did not restore draft: dirty=%v names=%q pickers=%v", m.cfgDirty, m.cfgForm.routeOriginalNames, m.modelPickerText)
+	}
+}

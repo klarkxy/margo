@@ -150,7 +150,9 @@ func (m *Model) enableAutoPost() {
 	switch {
 	case m.cfgRecovery && !scope.apply:
 		err = errors.New(m.Text("cfgAutoPostRecovery"))
-	case m.hasIncompleteWatchedRepo():
+	// Apply already includes the validated path draft; an open editor is
+	// only a blocker when enabling auto-post from the saved configuration.
+	case scope.apply && m.hasMissingWatchedRepoPath(), !scope.apply && m.hasIncompleteWatchedRepo():
 		err = errors.New(m.Text("cfgAutoPostRepoPath"))
 	case m.cfgDirty && !scope.apply || m.configSaveInFlight():
 		err = errors.New(m.Text("cfgAutoPostApplyFirst"))
