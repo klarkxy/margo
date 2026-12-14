@@ -154,7 +154,7 @@ func TestDiscovery_T23(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.syncConfigFormUI()
-	repos := m.manualChoices(cfg)
+	repos, _ := m.manualChoices(cfg)
 	if len(repos) != 58 {
 		t.Fatal(len(repos))
 	}

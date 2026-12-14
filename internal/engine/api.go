@@ -145,11 +145,14 @@ func (e *Engine) SetPaused(ctx context.Context, paused bool) error {
 			e.discovery.pausedGeneration++
 			if !paused {
 				e.discovery.awaitingCoverage = true
-			}
-			if !paused || e.polling {
 				e.queueDiscovery()
 			} else {
-				e.configSchedule()
+				e.rebuildInventory(true, false)
+				// An in-flight generation already schedules its replacement.
+				// Pausing alone must not invalidate discovery caches.
+				if !e.polling {
+					e.configSchedule()
+				}
 			}
 		}
 		e.decideAndDispatch(nil)

@@ -54,6 +54,13 @@ type PollOutcome struct {
 	Cancelled    bool
 }
 
+// Budget expiry preserves incremental results, but is not a successful poll.
+func (o *PollOutcome) recordDeadline(ctx context.Context) {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) && o.Summary.FailureKind == "" {
+		o.Summary.FailureKind = "timeout"
+	}
+}
+
 func (o *PollOutcome) RateLimited(reset, now time.Time) {
 	o.Summary.RateLimited = true
 	if reset.After(now) && (o.Summary.RateLimitResetAt == nil || reset.After(*o.Summary.RateLimitResetAt)) {

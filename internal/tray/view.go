@@ -580,6 +580,8 @@ func (m *Model) discoveryHealthLabels(health *api.DaemonHealth) []string {
 			labels = append(labels, m.Text("pollSettingsFailed"))
 		case "identity":
 			labels = append(labels, m.Text("pollIdentityFailed"))
+		case "timeout":
+			labels = append(labels, m.Text("pollTimeout"))
 		case "open_pulls":
 			labels = append(labels, m.Text("pollOpenPullsFailed"))
 		}

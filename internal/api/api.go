@@ -331,6 +331,18 @@ func NewServer(b Backend) *Handler {
 	h.mux.HandleFunc("GET /api/status", func(w http.ResponseWriter, r *http.Request) {
 		snap := eng.Snapshot()
 		language, settings, access := snap.WatchStatus()
+		// CLI edits can predate the next poll. Only display settings come
+		// from the live loader; discovery facts stay on one generation.
+		if b.Config != nil {
+			if live, err := cfg(); err == nil {
+				if current, err := store.ResolveWatch(live); err == nil {
+					language, settings = live.Language, current
+					if language == "" {
+						language = "zh"
+					}
+				}
+			}
+		}
 		watchedRepos := []string{}
 		for _, repo := range snap.Watch.Repos {
 			if repo.InScope {
@@ -354,7 +366,11 @@ func NewServer(b Backend) *Handler {
 			until := snap.BreakerOpenUntil
 			status.BreakerOpenUntil = &until
 		}
-		attempts := eng.Attempts("", 0)
+		// Startup recovery runs before the actor can serve requests.
+		var attempts []engine.AttemptView
+		if snap.Readiness != "starting" {
+			attempts = eng.Attempts("", 0)
+		}
 		counts := map[string]int{}
 		publish := map[string]int{}
 		var watchHour, watchDay int
@@ -426,12 +442,12 @@ func NewServer(b Backend) *Handler {
 		pulls := []engine.PRView{}
 		for _, pv := range snap.PRs {
 			if pv.State == "closed" {
-				if pv.Running != nil || book.HasOpenDraft(pv.Key) {
+				if pv.Running != nil || book.HasPendingDraft(pv.Key) {
 					pulls = append(pulls, *pv)
 				}
 				continue
 			}
-			if pv.State == "open" || pv.Request != nil || pv.Running != nil || book.HasOpenDraft(pv.Key) || hasRecentFailedAttempt(*pv, book, now) {
+			if pv.State == "open" || pv.Request != nil || pv.Running != nil || book.HasPendingDraft(pv.Key) || hasRecentFailedAttempt(*pv, book, now) {
 				pulls = append(pulls, *pv)
 			}
 		}

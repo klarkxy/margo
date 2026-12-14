@@ -818,3 +818,71 @@ func TestDecideClearsFreshAfterFirstAttemptAndClassifiesIncompleteError(t *testi
 		t.Fatalf("retry decision = %+v, want ActionRun Retry=1 Fresh=false", dRetry)
 	}
 }
+
+func TestVerificationRetryBudget(t *testing.T) {
+	for _, trigger := range []Trigger{TriggerWatch, TriggerManual} {
+		in := baseInput()
+		if trigger == TriggerManual {
+			in.Request = &state.Request{ID: "manual", RequestedAt: testNow}
+		}
+		for i := 0; i <= MaxRetries; i++ {
+			in.Attempts = append(in.Attempts, AttemptSummary{Trigger: trigger, RequestID: "manual", Head: in.Pull.HeadSHA, Retry: i, Outcome: state.OutcomeFailed, ErrorClass: ErrClassUnverified, FinishedAt: in.Now})
+			in.VerificationPending = true
+			if d := Decide(in); d.Reason != ReasonVerificationPending || d.ClearRequest {
+				t.Fatalf("pending %s %d: %+v", trigger, i, d)
+			}
+			in.Repo.Blocked = true
+			if d := Decide(in); d.Reason != ReasonAccessBlocked || d.ClearRequest {
+				t.Fatalf("blocked %s: %+v", trigger, d)
+			}
+			in.Repo.Blocked = false
+			in.VerificationPending = false
+			if i == MaxRetries {
+				if d := Decide(in); d.Reason != ReasonFailed || d.Action != ActionIdle {
+					t.Fatalf("exhausted %s: %+v", trigger, d)
+				}
+				break
+			}
+			if d := Decide(in); d.Reason != ReasonRetryBackoff || d.Retry != i+1 || !d.At.Equal(in.Now.Add(Backoff(i+1))) {
+				t.Fatalf("retry %s: %+v", trigger, d)
+			}
+			in.Now = in.Now.Add(Backoff(i + 1))
+			if d := Decide(in); d.Action != ActionRun || d.Trigger != trigger || d.Retry != i+1 {
+				t.Fatalf("due %s: %+v", trigger, d)
+			}
+		}
+	}
+}
+
+func TestDiscoveryHoldPreservesEligibilityAndCompletedDecisions(t *testing.T) {
+	for _, hold := range []Reason{ReasonPartialDiscovery, ReasonPersistenceFailed, ReasonScanUnverified} {
+		in := baseInput()
+		in.Repo.AutoHoldReason = string(hold)
+		if d := Decide(in); d.Action != ActionWait || d.Reason != hold {
+			t.Fatalf("missing %s hold: %+v", hold, d)
+		}
+		if ok, reason := ShouldAutoPost(in, TriggerWatch); ok || reason != hold {
+			t.Fatalf("auto-post %s = %t, %s", hold, ok, reason)
+		}
+		in.Request = &state.Request{RequestedAt: testNow}
+		if d := Decide(in); d.Action != ActionRun || d.Trigger != TriggerManual {
+			t.Fatalf("manual request blocked: %+v", d)
+		}
+	}
+	for _, tc := range []struct {
+		reason Reason
+		setup  func(*Input)
+	}{
+		{ReasonDraftPR, func(in *Input) { in.Pull.Draft = true }},
+		{ReasonAuthorNotAllowed, func(in *Input) { in.Pull.AuthorAssociation = "CONTRIBUTOR" }},
+		{ReasonWhoMismatch, func(in *Input) { in.Settings.Who = "mine" }},
+		{ReasonAlreadyReviewed, func(in *Input) { in.Doc.ReviewedHeads = map[string]bool{in.Pull.HeadSHA: true} }},
+	} {
+		in := baseInput()
+		tc.setup(&in)
+		in.Repo.AutoHoldReason = string(ReasonScanUnverified)
+		if d := Decide(in); d.Action != ActionIdle || d.Reason != tc.reason {
+			t.Fatalf("hold obscured %s: %+v", tc.reason, d)
+		}
+	}
+}

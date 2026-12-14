@@ -51,13 +51,14 @@ type Client struct {
 }
 
 type APIError struct {
-	Method      string
-	Path        string
-	Status      int
-	Message     string
-	RetryAfter  time.Duration
-	RateLimited bool
-	ResetAt     time.Time
+	Method       string
+	Path         string
+	Status       int
+	Message      string
+	RetryAfter   time.Duration
+	RateLimited  bool
+	localReserve bool
+	ResetAt      time.Time
 }
 
 func (e *APIError) Error() string {

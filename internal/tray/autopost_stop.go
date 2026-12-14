@@ -65,7 +65,7 @@ func confirmsAutoPostStop(snap api.ConfigSnapshot, expected store.Config) bool {
 
 func (m *Model) prepareStopAutoPost() func(context.Context) error {
 	m.mu.Lock()
-	if m.confirmAutoPost != nil || m.confirmReload || m.cfgReloads > 0 || m.cfgSaveInFlight > 0 || m.autoPostStopPendingLocked() {
+	if m.confirmAutoPost != nil || m.confirmReload || m.cfgReloads > 0 || m.configSaveInFlightLocked() {
 		m.mu.Unlock()
 		return nil
 	}

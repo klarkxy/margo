@@ -70,11 +70,11 @@ func (r ScopeResolver) Resolve(name string, f RepoFacts) ScopeDecision {
 	case f.Listed:
 		d.ScopeReason = "owner"
 		d.InScope = true
+	case f.Invitation:
+		d.ScopeReason = "invitation_only"
 	case f.Blocked && f.PreviouslyInScope && f.RenamedTo == "" && !f.ExcludedFromOwnerWatch:
 		d.ScopeReason = "retained_blocked"
 		d.InScope = true
-	case f.Invitation:
-		d.ScopeReason = "invitation_only"
 	case f.History || f.Authoritative:
 		d.ScopeReason = "not_listed"
 	default:

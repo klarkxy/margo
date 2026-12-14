@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -98,7 +99,7 @@ func (w *Watcher) DiscoverySnapshot() DiscoverySnapshot {
 	}
 	for key, s := range w.repoAccess {
 		if s.Blocked {
-			out.AutoHolds[key] = "access_blocked"
+			out.AutoHolds[key] = string(policy.ReasonAccessBlocked)
 		}
 	}
 	return out
@@ -112,7 +113,7 @@ func (w *Watcher) AutoHoldReason(repo string) string {
 
 func (w *Watcher) autoHoldLocked(key string) string {
 	if w.repoAccess[key].Blocked {
-		return "access_blocked"
+		return string(policy.ReasonAccessBlocked)
 	}
 	owner, _, _ := splitRepo(key)
 	d := &w.discovery
@@ -120,14 +121,14 @@ func (w *Watcher) autoHoldLocked(key string) string {
 		row := d.owners[owner]
 		expired := row.State == "complete" && !row.LastCompleteAt.IsZero() && w.now().Sub(row.LastCompleteAt) >= time.Hour
 		if expired || row.State == "stale" || row.State == "failed" || (row.State == "partial" && !d.confirmed[key]) {
-			return "partial_discovery"
+			return string(policy.ReasonPartialDiscovery)
 		}
 		if row.Persistence == "failed" && !d.confirmed[key] {
-			return "persistence_failed"
+			return string(policy.ReasonPersistenceFailed)
 		}
 	}
 	if scan, ok := d.scans[key]; ok && scan.State != "success" {
-		return "scan_unverified"
+		return string(policy.ReasonScanUnverified)
 	}
 	return ""
 }
@@ -184,21 +185,17 @@ func (w *Watcher) startRound(ctx context.Context, cfg store.Config) (context.Con
 	w.mu.Lock()
 	previous := w.discovery.round
 	w.mu.Unlock()
-	check := client.NewAccessCheck(ctx)
+	check := client.NewRoundAccessCheck(ctx, previous)
 	if !check.Valid() {
 		if ctx.Err() != nil {
 			return ctx, ctx.Err()
 		}
-		if remaining, reset, ok := client.RateLimit(); ok && remaining <= 10 && reset.After(w.now()) && previous != nil && previous.Valid() {
-			check = previous
-		} else {
-			w.mu.Lock()
-			if previous != nil && previous == w.discovery.round && !previous.Valid() {
-				w.clearIdentityLocked()
-			}
-			w.mu.Unlock()
-			return ctx, errors.New("unable to verify GitHub identity")
+		w.mu.Lock()
+		if previous != nil && previous == w.discovery.round && !previous.Valid() {
+			w.clearIdentityLocked()
 		}
+		w.mu.Unlock()
+		return ctx, errors.New("unable to verify GitHub identity")
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -216,8 +213,9 @@ func (w *Watcher) startRound(ctx context.Context, cfg store.Config) (context.Con
 	return context.WithValue(ctx, roundKey{}, check), nil
 }
 
-func (w *Watcher) recordScans(ctx context.Context, cfg store.Config, repos []store.RepoConfig, fetched []RepoPulls, valid []bool) {
-	complete := len(repos) > 0 && len(store.ConfigIssues(cfg)) == 0 && ctx.Err() == nil
+func (w *Watcher) recordScans(ctx context.Context, cfg store.Config, repos []store.RepoConfig, fetched []RepoPulls, valid []bool, outcome *PollOutcome) {
+	outcome.recordDeadline(ctx)
+	complete := len(repos) > 0 && len(store.ConfigIssues(cfg)) == 0 && ctx.Err() == nil && outcome.Summary.FailureKind == ""
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if !w.currentLocked(checkFor(ctx)) {
@@ -241,6 +239,7 @@ func (w *Watcher) recordScans(ctx context.Context, cfg store.Config, repos []sto
 			scan.State = "blocked"
 		case !valid[i]:
 			scan.State = "not_attempted"
+			outcome.Summary.SkippedRepos++
 		case res.Skipped:
 			scan.State = "rate_limited"
 		case res.Err != nil:

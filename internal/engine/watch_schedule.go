@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"time"
 
@@ -125,6 +126,13 @@ func (e *Engine) reconfigureWatch(previous store.Config, hadConfig bool) {
 			d.refresh.State = "queued"
 		}
 		return
+	}
+	// A repaired legacy issue or spelling change affects the inventory
+	// even when no new enumeration is needed.
+	if len(store.ConfigIssues(previous)) != len(store.ConfigIssues(e.cfg)) ||
+		!slices.Equal(previous.Watch.Owners, e.cfg.Watch.Owners) ||
+		!slices.EqualFunc(previous.Repos, e.cfg.Repos, func(a, b store.RepoConfig) bool { return a.Name == b.Name }) {
+		e.rebuildInventory(d.awaitingCoverage || e.paused, d.inventory.State == "failed" || d.inventory.State == "stale")
 	}
 }
 
@@ -256,7 +264,9 @@ func (e *Engine) startPoll(ctx context.Context) {
 					return
 				}
 				e.schedulePoll(ctx)
-				e.publishSnapshot("")
+				// Recovered access can release a queued manual request. Policy
+				// still forbids watch attempts and auto-posting while paused.
+				e.decideAndDispatch(nil)
 			})
 		}()
 		return

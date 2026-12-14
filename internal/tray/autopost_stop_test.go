@@ -104,7 +104,7 @@ func TestStopAutoPostFailureAndRetry(t *testing.T) {
 }
 
 func TestStopAutoPostPreconditionsAndLegacy(t *testing.T) {
-	for _, scenario := range []string{"unknown", "repair", "offline", "stale", "missing", "legacy", "unsupported"} {
+	for _, scenario := range []string{"unknown", "repair", "offline", "stale", "missing", "provider-key", "provider-sync", "legacy", "unsupported"} {
 		t.Run(scenario, func(t *testing.T) {
 			m, f := stopFixture(t)
 			switch scenario {
@@ -120,6 +120,11 @@ func TestStopAutoPostPreconditionsAndLegacy(t *testing.T) {
 			case "missing":
 				m.configSnap.Revision = ""
 				m.cfgRevision = ""
+			case "provider-key":
+				m.providerAddingName = "new"
+			case "provider-sync":
+				m.providerAddLastName = "new"
+				m.pendingCfg = &pendingConfig{saved: true}
 			case "legacy":
 				m.status.APIVersion = 1
 			case "unsupported":

@@ -7,6 +7,7 @@ import (
 	"io"
 	"maps"
 	"net"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -20,6 +21,9 @@ import (
 )
 
 type configForm struct {
+	// Deleting text is an unfinished edit, not a request to restore defaults.
+	emptyLimits map[string]bool
+
 	Model              string
 	EffortIdx          int
 	LangIdx            int
@@ -31,7 +35,7 @@ type configForm struct {
 	WatchInterval      string
 	WatchWhoIdx        int
 	WatchAuthors       string
-	UseDefaultAuthors  bool
+	UseDefaultAuthors  bool // explicit mode choice, independent of reversible chip edits
 	ConfirmRoleRepair  bool
 	ConfirmOwnerRepair bool
 	WatchOwners        string
@@ -53,6 +57,7 @@ type configForm struct {
 	Models             map[string]store.ModelSettings
 	Pools              map[string]store.PoolConfig
 	Routes             []store.RouteConfig
+	routeOriginalNames []string // follows each row through moves and deletions
 	NewRepoName        string
 	NewRepoPath        string
 	NewRepoMode        int
@@ -139,6 +144,29 @@ func hasCSVRole(raw, role string) bool {
 	return false
 }
 
+// Add-item editors are not part of Apply until the user stages an item.
+func (f *configForm) keepPendingAdditions(prev configForm) {
+	f.NewRepoName = prev.NewRepoName
+	f.NewRepoPath = prev.NewRepoPath
+	f.NewRepoMode = prev.NewRepoMode
+	f.NewProvName = prev.NewProvName
+	f.NewProvProto = prev.NewProvProto
+	f.NewProvURL = prev.NewProvURL
+	f.NewProvKeyEnv = prev.NewProvKeyEnv
+	f.NewPersonLogin = prev.NewPersonLogin
+	f.NewPersonModel = prev.NewPersonModel
+	f.NewPoolName = prev.NewPoolName
+	f.NewPoolStrategy = prev.NewPoolStrategy
+	f.NewPoolMember = prev.NewPoolMember
+	f.NewPoolMembers = append([]string(nil), prev.NewPoolMembers...)
+	f.NewRouteName = prev.NewRouteName
+	f.NewRouteRepos = prev.NewRouteRepos
+	f.NewRouteAuthors = prev.NewRouteAuthors
+	f.NewRouteModel = prev.NewRouteModel
+	f.NewRouteIntensity = prev.NewRouteIntensity
+	f.NewRouteEffort = prev.NewRouteEffort
+}
+
 func newConfigForm(cfg store.Config) configForm {
 	authors := cfg.Watch.Authors
 	if authors == nil {
@@ -180,6 +208,9 @@ func newConfigForm(cfg store.Config) configForm {
 		NewProvProto:    "openai-responses",
 		NewPoolStrategy: store.PoolStrategyFailover,
 	}
+	for _, route := range cfg.Routes {
+		f.routeOriginalNames = append(f.routeOriginalNames, route.Name)
+	}
 	return f
 }
 
@@ -215,6 +246,10 @@ func parseOptInt(s, field string) (int, error) {
 }
 
 func (f configForm) toConfig(base store.Config) (store.Config, error) {
+	if len(f.emptyLimits) > 0 {
+		key := slices.Min(slices.Collect(maps.Keys(f.emptyLimits)))
+		return store.Config{}, fieldConfigError(key, fmt.Errorf("invalid %s: enter a value or restore the default", key))
+	}
 	concurrency, err := parseOptInt(f.Concurrency, "concurrency")
 	if err != nil {
 		return store.Config{}, err
@@ -231,12 +266,15 @@ func (f configForm) toConfig(base store.Config) (store.Config, error) {
 	if err != nil {
 		return store.Config{}, err
 	}
+	// CleanupLogs converts days to a time.Duration. Never let a new value
+	// wrap that multiplication into a future cutoff and purge recent logs.
+	const maxDays = int((1<<63 - 1) / (24 * time.Hour))
+	if keepDays != base.Logs.KeepDays && keepDays > maxDays {
+		return store.Config{}, fieldConfigError("logs.keep_days", fmt.Errorf("invalid logs.keep_days: maximum %d", maxDays))
+	}
 	authors, owners, err := f.watchInputs(base)
 	if err != nil {
 		return store.Config{}, err
-	}
-	if !f.ConfirmOwnerRepair && f.WatchOwners == strings.Join(base.Watch.Owners, ", ") {
-		owners = slices.Clone(base.Watch.Owners)
 	}
 
 	// Start from the confirmed snapshot, not the display defaults. Keep this
@@ -253,6 +291,13 @@ func (f configForm) toConfig(base store.Config) (store.Config, error) {
 	cfg.Models = maps.Clone(f.Models)
 	cfg.Pools = clonePoolsMap(f.Pools)
 	cfg.Routes = cloneRoutesSlice(f.Routes)
+	for i := range cfg.Routes {
+		original := ""
+		if i < len(f.routeOriginalNames) {
+			original = f.routeOriginalNames[i]
+		}
+		cfg.Routes[i].Name = draftText(original, cfg.Routes[i].Name)
+	}
 	cfg.Providers = slices.Clone(f.Providers)
 	cfg.Repos = draftRepos(base.Repos, f.Repos)
 	cfg.People = slices.Clone(f.People)
@@ -458,7 +503,14 @@ func (m *Model) configReadySnapshot() bool {
 func (m *Model) configSaveInFlight() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.cfgSaveInFlight > 0 || m.autoPostStopPendingLocked()
+	return m.configSaveInFlightLocked()
+}
+
+func (m *Model) configSaveInFlightLocked() bool {
+	// Do not let Apply replace a provider save between the response and
+	// the next UI sync. The key write can finish on either side of that sync.
+	return m.cfgSaveInFlight > 0 || m.autoPostStopPendingLocked() || m.providerAddingName != "" ||
+		m.providerAddLastName != "" && m.pendingCfg != nil && (m.pendingCfg.saved || m.pendingCfg.matchesSave)
 }
 
 func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
@@ -487,8 +539,10 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 	}
 	enabled := pending != nil && pending.saved && pending.Config.Watch.AutoPost &&
 		confirmation != nil && (enabling || confirmation.enableDone && confirmation.enableErr == nil)
+	// A healthy read clears the load error, but is not consent to discard a
+	// draft. Keep the original revision with it so stale saves still conflict.
 	apply := pending != nil && (pending.explicit && pending.editRev == m.cfgEditRev ||
-		!pending.explicit && (!m.cfgFormInit || !m.cfgDirty || pending.recovered && m.cfgFailDraftRev == m.cfgDraftRev))
+		!pending.explicit && (!m.cfgFormInit || !m.cfgDirty))
 	if apply {
 		m.cfgFormGen++
 		m.cfgApplyErr = nil
@@ -516,25 +570,7 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 		m.cfgForm = newConfigForm(pending.Config)
 		m.repoChoices = nil
 		if hadInit && (!pending.explicit || pending.saved) {
-			m.cfgForm.NewRepoName = prev.NewRepoName
-			m.cfgForm.NewRepoPath = prev.NewRepoPath
-			m.cfgForm.NewRepoMode = prev.NewRepoMode
-			m.cfgForm.NewProvName = prev.NewProvName
-			m.cfgForm.NewProvProto = prev.NewProvProto
-			m.cfgForm.NewProvURL = prev.NewProvURL
-			m.cfgForm.NewProvKeyEnv = prev.NewProvKeyEnv
-			m.cfgForm.NewPersonLogin = prev.NewPersonLogin
-			m.cfgForm.NewPersonModel = prev.NewPersonModel
-			m.cfgForm.NewPoolName = prev.NewPoolName
-			m.cfgForm.NewPoolStrategy = prev.NewPoolStrategy
-			m.cfgForm.NewPoolMember = prev.NewPoolMember
-			m.cfgForm.NewPoolMembers = append([]string(nil), prev.NewPoolMembers...)
-			m.cfgForm.NewRouteName = prev.NewRouteName
-			m.cfgForm.NewRouteRepos = prev.NewRouteRepos
-			m.cfgForm.NewRouteAuthors = prev.NewRouteAuthors
-			m.cfgForm.NewRouteModel = prev.NewRouteModel
-			m.cfgForm.NewRouteIntensity = prev.NewRouteIntensity
-			m.cfgForm.NewRouteEffort = prev.NewRouteEffort
+			m.cfgForm.keepPendingAdditions(prev)
 		}
 		m.cfgFormInit = true
 		clear(m.cfgActiveFields)
@@ -786,9 +822,6 @@ func (m *Model) applyConfigReadLocked(snap api.ConfigSnapshot, err error, reload
 		m.configConnectionErr = err
 		return false
 	}
-	if err != nil && m.refresh.config.err == nil {
-		m.cfgFailDraftRev = m.cfgDraftRev
-	}
 	repair := err != nil && snap.Revision != ""
 	recovered := err == nil && !m.configRepair && m.refresh.config.err != nil
 	m.configRepair = repair
@@ -925,9 +958,19 @@ func (m *Model) stageConfigEdit() {
 }
 
 func (m *Model) reconcileConfigDirty() {
-	if m.cfgFormInit && !m.cfgRecovery && !m.hasIncompleteWatchedRepo() && !m.configSaveInFlight() {
+	if m.cfgFormInit && !m.cfgRecovery && !m.configSaveInFlight() {
 		fields, err := m.cfgForm.changedFields(m.cfgBase)
-		m.cfgDirty = err != nil || len(fields) != 0
+		if err != nil {
+			// Legacy inputs may fail strict validation even when untouched.
+			// A literal undo is clean but never bypasses the Apply gate.
+			original := newConfigForm(m.cfgBase)
+			original.keepPendingAdditions(m.cfgForm)
+			m.cfgDirty = !reflect.DeepEqual(m.cfgForm, original)
+			return
+		}
+		if !m.hasIncompleteWatchedRepo() {
+			m.cfgDirty = len(fields) != 0
+		}
 	}
 }
 

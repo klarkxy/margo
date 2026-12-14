@@ -34,6 +34,29 @@ func missingWatchRoute(err error) bool {
 	return errors.As(err, &e) && e.Status == http.StatusNotFound
 }
 
+func watchConflict(err error) bool {
+	var e *api.Error
+	return errors.Is(err, store.ErrConfigConflict) || errors.As(err, &e) && e.Status == http.StatusConflict
+}
+
+// Called with m.mu held. Show the terminal state for one refresh only;
+// the service retains its last refresh ID until the next manual request.
+func (m *Model) updateRefreshProgress(inv api.WatchInventory) {
+	current := m.rediscovery
+	if current.RefreshID == "" {
+		return
+	}
+	if current.State != "queued" && current.State != "running" {
+		m.rediscovery = api.WatchRefresh{}
+		return
+	}
+	if progress := inv.Refresh; progress != nil && progress.RefreshID == current.RefreshID {
+		m.rediscovery = *progress
+	} else {
+		m.rediscovery = api.WatchRefresh{}
+	}
+}
+
 func (m *Model) rediscover(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, refreshTimeout)
 	defer cancel()
@@ -59,9 +82,13 @@ const (
 
 func issueRepo(r api.WatchRepo) bool {
 	denied := func(state string) bool { return state == "no_access" || state == "pending_invitation" }
-	return r.ErrorCode != nil || r.AutoHoldReason != "" || r.ScopeReason == "config_conflict" ||
+	// A paused or newly invalidated scan can carry historical counts and a
+	// verification hold without any failed read or actionable error.
+	pending := r.Scan == "not_attempted" && r.ErrorCode == nil
+	hold := r.AutoHoldReason != "" && !(pending && r.AutoHoldReason == "scan_unverified")
+	return r.ErrorCode != nil || hold || r.ScopeReason == "config_conflict" ||
 		denied(r.ReadPulls) || denied(r.WriteReview) || slices.Contains(r.Sources, "invitation") ||
-		r.Scan == "blocked" || r.Scan == "failed" || r.Scan == "rate_limited" || (r.InScope && r.Stale)
+		r.Scan == "blocked" || r.Scan == "failed" || r.Scan == "rate_limited" || (r.InScope && r.Stale && !pending)
 }
 
 type inventorySelection struct {
@@ -101,7 +128,24 @@ func (m *Model) discoveryLabel(code string) string {
 	if label := m.Text("discovery_" + code); label != "" {
 		return label
 	}
-	return orDefault(code, m.Text("serviceUnknownVersion"))
+	return m.Text("serviceUnknownVersion")
+}
+
+func (m *Model) discoveryReadError(code string) string {
+	if source, detail, ok := strings.Cut(code, ":"); ok && (source == "primary" || source == "affiliated") {
+		return m.discoveryLabel(source) + ": " + m.discoveryReadError(detail)
+	}
+	if status, ok := strings.CutPrefix(code, "http_"); ok && len(status) == 3 && isPositiveDigits(status) {
+		return fmt.Sprintf(m.Text("discoveryHTTP"), status)
+	}
+	switch code {
+	case "open_pulls":
+		return m.Text("pollOpenPullsFailed")
+	case "timeout", "cancelled", "rate_limited", "persistence_failed", "metadata_conflict":
+		return m.discoveryLabel(code)
+	default:
+		return m.Text("discovery_read_failed")
+	}
 }
 
 func (m *Model) discoveryState(d discoveryRead) string {
@@ -155,31 +199,53 @@ func (m *Model) decisionLabel(view engine.PRView) string {
 	return strings.Join(parts, " · ")
 }
 
-func (m *Model) manualChoices(cfg store.Config) []api.WatchRepo {
-	d := m.discoverySnapshot()
+func (m *Model) manualChoices(cfg store.Config) ([]api.WatchRepo, discoveryRead) {
+	m.mu.Lock()
+	d, watched, online := m.discovery, m.status.WatchedRepos, m.online
+	m.mu.Unlock()
 	repos := d.inventory.Repos
-	if missingWatchRoute(d.err) {
-		status, _, _, _, _, _ := m.Snapshot()
-		for _, row := range repoRows(newConfigForm(cfg), status.WatchedRepos) {
-			repos = append(repos, api.WatchRepo{Name: row.Name, InScope: row.Watched, Scan: "legacy", WatchMode: row.Mode})
+	if d.err != nil || len(repos) == 0 && d.inventory.State != "complete" {
+		// Fallback shortcuts are not inventory facts. Never merge a previous
+		// account's rows into an error response or a confirmed empty list.
+		repos = nil
+		if !online || discoveryDenied(d.err) {
+			watched = nil
+		}
+		scan := "unknown"
+		if missingWatchRoute(d.err) {
+			scan = "legacy"
+		}
+		for _, row := range repoRows(configForm{Repos: cfg.Repos}, watched) {
+			if store.ValidRepoName(row.Name) {
+				repos = append(repos, api.WatchRepo{Name: row.Name, InScope: row.Watched, Scan: scan, WatchMode: row.Mode})
+			}
 		}
 	}
 	out := make([]api.WatchRepo, 0, len(repos))
+	seen := make(map[string]bool, len(repos))
 	for _, watched := range []bool{true, false} {
 		for _, repo := range repos {
-			if repo.InScope == watched {
+			repo.Name = strings.TrimSpace(repo.Name)
+			key := store.RepoKey(repo.Name)
+			if repo.InScope == watched && !seen[key] && store.ValidRepoName(repo.Name) {
+				seen[key] = true
 				out = append(out, repo)
 			}
 		}
 	}
-	return out
+	return out, d
+}
+
+func discoveryDenied(err error) bool {
+	var e *api.Error
+	return errors.As(err, &e) && (e.Status == http.StatusForbidden || e.Status == http.StatusUnauthorized)
 }
 
 func (m *Model) manualChoiceLabel(r api.WatchRepo) string {
 	if r.Scan == "blocked" || r.ReadPulls == "no_access" || r.ReadPulls == "pending_invitation" {
 		return r.Name + " · " + m.Text("discovery_blocked")
 	}
-	if !r.InScope && (r.Scan != "legacy" || r.WatchMode == store.RepoWatchExclude) {
+	if !r.InScope && (r.Scan != "legacy" && r.Scan != "unknown" || r.WatchMode == store.RepoWatchExclude) {
 		return r.Name + " · " + m.Text("discoveryExcluded")
 	}
 	return r.Name

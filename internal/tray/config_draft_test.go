@@ -2,12 +2,14 @@ package tray
 
 import (
 	"errors"
+	"fmt"
 	"reflect"
 	"slices"
 	"testing"
 	"time"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -33,7 +35,9 @@ func TestLogOnlyApplyPreservesInheritance(t *testing.T) {
 				cfg.Watch.WaitForChecks = &wait
 			case "explicit":
 				cfg.Intensity, cfg.Watch.Who = store.IntensityLight, "mine"
-				cfg.Watch.Authors = []string{"OWNER", "MEMBER", "COLLABORATOR"}
+				cfg.Watch.Authors = []string{"owner", "Member", "COLLABORATOR"}
+				cfg.Watch.Owners = []string{" AcMe ", "acme"}
+				cfg.Repos = []store.RepoConfig{{Name: "Acme/app", Path: " /repo ", Model: "custom", Effort: "high"}}
 				wait := true
 				cfg.Watch.WaitForChecks = &wait
 			}
@@ -63,6 +67,12 @@ func TestLogOnlyApplyPreservesInheritance(t *testing.T) {
 			want.Logs.KeepDays = 30
 			if client.saveCalls != 1 || !reflect.DeepEqual(client.cfg, want) || !reflect.DeepEqual(m.cfgBase, want) {
 				t.Fatalf("log-only Apply: calls=%d cfg=%#v; want %#v", client.saveCalls, client.cfg, want)
+			}
+			if mode == "explicit" {
+				w, err := store.ResolveWatch(client.cfg)
+				if err != nil || !slices.Equal(w.Authors, store.DefaultWatchAuthors()) || !client.cfg.Repos[0].EffectivelyWatched(client.cfg.Watch) {
+					t.Fatalf("preserving literals changed runtime scope: %+v, %v", w, err)
+				}
 			}
 		})
 	}
@@ -171,24 +181,125 @@ func TestConfigDraftRejectsStaleApplyAndRetainsInput(t *testing.T) {
 	}
 }
 
-func TestReadRecoveryDoesNotDiscardEditsMadeDuringFailure(t *testing.T) {
-	m, client := phaseBFixture(t, store.DefaultConfig())
-	client.cfgErr = errors.New("invalid configuration")
-	if _, err := m.Refresh(t.Context()); err != nil {
-		t.Fatal(err)
+func TestReadRecoveryDoesNotDiscardEdits(t *testing.T) {
+	for _, when := range []string{"before failure", "during failure", "after recovery read"} {
+		t.Run(when, func(t *testing.T) {
+			client := &configReadClient{snapshot: api.ConfigSnapshot{Config: store.DefaultConfig(), Revision: "original"}}
+			m := NewModel(client)
+			m.SetWindowVisible(true)
+			refresh := func() {
+				t.Helper()
+				if _, err := m.Refresh(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			edit := func(at string) {
+				if at == when {
+					m.cfgForm.LogsKeepDays = "30"
+					m.stageConfigEdit()
+				}
+			}
+			refresh()
+			m.syncConfigFormUI()
+			edit("before failure")
+			client.err = errors.New("invalid configuration")
+			client.snapshot = api.ConfigSnapshot{}
+			refresh()
+			m.syncConfigFormUI()
+			edit("during failure")
+			refresh() // A repeated failure must not make this draft disposable either.
+			m.syncConfigFormUI()
+			client.err = nil
+			client.snapshot = api.ConfigSnapshot{Config: store.DefaultConfig(), Revision: "repaired"}
+			client.snapshot.Config.Logs.KeepDays = 90
+			refresh()
+			edit("after recovery read")
+			m.syncConfigFormUI()
+			checkDraftFields(t, m, "logs.keep_days")
+			if m.cfgForm.LogsKeepDays != "30" || m.cfgBase.Logs.KeepDays != 0 || m.cfgRevision != "original" || m.configLoadError() != nil {
+				t.Fatalf("recovery replaced or rebased edits: input=%q base=%d revision=%q err=%v", m.cfgForm.LogsKeepDays, m.cfgBase.Logs.KeepDays, m.cfgRevision, m.configLoadError())
+			}
+		})
 	}
-	m.syncConfigFormUI()
-	client.cfgErr = nil
-	client.cfg.Logs.KeepDays = 90
-	if _, err := m.Refresh(t.Context()); err != nil {
-		t.Fatal(err)
+}
+
+func TestAuthorChipRoundTripRestoresOriginal(t *testing.T) {
+	for _, authors := range [][]string{nil, {}, {"owner", "Member", "MEMBER", "collaborator"}} {
+		cfg := store.DefaultConfig()
+		cfg.Watch.Authors = authors
+		m, client := phaseBFixture(t, cfg)
+		m.SetActivePage(PageRepos)
+		m.repoTab = reposScope
+		m.advRepoRulesOpen = true
+		view := ui.NewTester(m.View, 1180, 1300)
+		for i := 0; i < 2; i++ {
+			if err := view.Click(m.Text("roleMember")); err != nil {
+				t.Fatal(err)
+			}
+			view.Frame()
+			if i == 0 {
+				checkDraftFields(t, m, "watch.authors")
+			}
+		}
+		checkDraftFields(t, m)
+		got, err := m.cfgForm.toConfig(m.cfgBase)
+		if err != nil || !reflect.DeepEqual(got.Watch.Authors, authors) || client.saveCalls != 0 {
+			t.Fatalf("authors=%#v want %#v err=%v saves=%d", got.Watch.Authors, authors, err, client.saveCalls)
+		}
 	}
-	m.cfgForm.LogsKeepDays = "30"
+}
+
+func TestPresetUndoRestoresInitialValue(t *testing.T) {
+	for _, tc := range []struct {
+		page                int
+		field, other, start string
+	}{
+		{ConfigSubPolling, "concurrency", "3", "2"},
+		{ConfigSubPolling, "watch.interval", "15m", "2m"},
+		{ConfigSubPolling, "watch.job_timeout", "30m", "45m"},
+		{ConfigSubPolling, "watch.limits.per_hour", "10", "3"},
+		{ConfigSubUI, "logs.keep_days", "30d", "14d"},
+	} {
+		t.Run(tc.field, func(t *testing.T) {
+			cfg := store.DefaultConfig()
+			cfg.Concurrency = 0
+			cfg.Watch.JobTimeout = "45m0s"
+			m, client := phaseBFixture(t, cfg)
+			m.SetConfigSubPage(tc.page)
+			m.advPollingOpen = true
+			if tc.field == "concurrency" {
+				tc.other = fmt.Sprintf(m.Text("cfgPRCount"), tc.other)
+				tc.start = fmt.Sprintf(m.Text("cfgPRCount"), tc.start)
+			}
+			view := ui.NewTester(m.View, 1180, 1300)
+			if err := view.Click(tc.other); err != nil {
+				t.Fatal(err)
+			}
+			view.Frame()
+			checkDraftFields(t, m, tc.field)
+			if err := view.Click(tc.start); err != nil {
+				t.Fatal(err)
+			}
+			view.Frame()
+			checkDraftFields(t, m)
+			if client.saveCalls != 0 {
+				t.Fatal("preset selection wrote configuration")
+			}
+		})
+	}
+}
+
+func TestDraftRouteNameTrimsOnlyEdits(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Routes = []store.RouteConfig{{Name: " keep "}, {Name: "other"}}
+	m, _ := phaseBFixture(t, cfg)
+	m.cfgForm.Routes[1].Name = " new name "
+	m.cfgForm.swapRoutes(0, 1)
 	m.stageConfigEdit()
-	m.syncConfigFormUI()
-	checkDraftFields(t, m, "logs.keep_days")
-	if m.cfgForm.LogsKeepDays != "30" || m.cfgBase.Logs.KeepDays != 0 {
-		t.Fatal("a late recovery replaced or rebased newer edits")
+	checkDraftFields(t, m, "routes")
+	next, err := m.cfgForm.toConfig(m.cfgBase)
+	if err != nil || next.Routes[1].Name != " keep " || next.Routes[0].Name != "new name" || m.cfgForm.Routes[0].Name != " new name " {
+		t.Fatalf("projected routes=%+v err=%v", next.Routes, err)
 	}
 }
 
@@ -207,5 +318,60 @@ func TestProviderSaveDuringNewDraftDoesNotUndoOnApply(t *testing.T) {
 	got, err := m.cfgForm.toConfig(m.cfgBase)
 	if err != nil || !slices.Equal(got.Providers, client.cfg.Providers) {
 		t.Fatalf("next Apply would remove the just-saved provider: %#v, %v", got.Providers, err)
+	}
+}
+
+func TestRoleModeSelectionAndChipUndo(t *testing.T) {
+	m, client := phaseBFixture(t, store.DefaultConfig())
+	m.SetActivePage(PageRepos)
+	m.repoTab = reposScope
+	m.advRepoRulesOpen = true
+	v := ui.NewTester(m.View, 1180, 1300)
+	click := func(key string) {
+		t.Helper()
+		if err := v.Click(m.Text(key)); err != nil {
+			t.Fatal(err)
+		}
+		v.Frame()
+	}
+	click("roleMember")
+	if m.cfgForm.usesDefaultAuthors() {
+		t.Fatal("modified defaults still shown as inherited")
+	}
+	click("roleMember")
+	checkDraftFields(t, m)
+	if !m.cfgForm.usesDefaultAuthors() {
+		t.Fatal("chip undo did not restore inherited mode")
+	}
+	click("repoRolesCustom")
+	checkDraftFields(t, m, "watch.authors")
+	click("roleMember")
+	click("roleMember")
+	checkDraftFields(t, m, "watch.authors")
+	next, err := m.cfgForm.toConfig(m.cfgBase)
+	if err != nil || m.cfgForm.usesDefaultAuthors() || next.Watch.Authors == nil || watchAuthorsCustomized(m.cfgForm.WatchAuthors) {
+		t.Fatalf("explicit custom mode lost after undo: %#v, %v", next.Watch.Authors, err)
+	}
+	click("repoRolesDefault")
+	checkDraftFields(t, m)
+	if client.saveCalls != 0 {
+		t.Fatal("mode change saved the draft")
+	}
+}
+
+func TestRepoRepairPreservesSelectedLiterals(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Repos = []store.RepoConfig{{Name: "bad", Path: " keep this path ", Model: "custom"}, {Name: "BAD", Effort: "high"}, {Path: " local one "}, {Path: " local two "}}
+	m, client := phaseBFixture(t, cfg)
+	m.resolveRepoConflict([]int{0, 1}, repoChoices{Name: 1, Mode: 2, Path: 1, Model: 1, Effort: 2})
+	if _, err := m.cfgForm.toConfig(cfg); err == nil {
+		t.Fatal("invalid merged name bypassed scope validation")
+	}
+	m.cfgForm.Repos[0].Name = "org/app"
+	m.stageConfigEdit()
+	got, err := m.cfgForm.toConfig(cfg)
+	want := []store.RepoConfig{{Name: "org/app", Path: " keep this path ", Model: "custom", Effort: "high"}, cfg.Repos[2], cfg.Repos[3]}
+	if err != nil || !slices.Equal(got.Repos, want) || client.saveCalls != 0 {
+		t.Fatalf("rename rewrote selected or local fields: %#v, %v", got.Repos, err)
 	}
 }
