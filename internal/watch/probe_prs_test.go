@@ -72,3 +72,17 @@ func TestProbePRsRequiresPositiveClosureEvidence(t *testing.T) {
 		t.Fatal("lost open head")
 	}
 }
+
+func TestReconcileKeepsIncompleteCleanup(t *testing.T) {
+	w := New(Options{})
+	w.pendingReconcile = map[string]bool{"o/r": true}
+	vanished := map[string]bool{"o/r": true}
+	w.ReconcileDone(nil, nil, vanished, nil, map[string]error{"o/r": fmt.Errorf("pending cleanup")})
+	if !w.pendingReconcile["o/r"] {
+		t.Fatal("last open work disappeared before reference cleanup completed")
+	}
+	w.ReconcileDone(nil, nil, vanished, nil, nil)
+	if w.pendingReconcile["o/r"] {
+		t.Fatal("reconciliation did not complete")
+	}
+}

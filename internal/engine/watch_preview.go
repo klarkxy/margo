@@ -83,13 +83,31 @@ func (s *Snapshot) PreviewWatch(next store.Config, revision string) (WatchPrevie
 	if old.Watch.AutoPost != next.Watch.AutoPost {
 		p.PolicyChanges = append(p.PolicyChanges, "watch.auto_post")
 	}
-	if old.Watch.Who != next.Watch.Who {
-		p.PolicyChanges = append(p.PolicyChanges, "watch.who")
-		expand = true
+	before, err := store.ResolveWatch(old)
+	if err != nil {
+		return WatchPreview{}, err
 	}
-	if !slices.Equal(old.Watch.Authors, next.Watch.Authors) {
+	after, err := store.ResolveWatch(next)
+	if err != nil {
+		return WatchPreview{}, err
+	}
+	if before.Who != after.Who {
+		p.PolicyChanges = append(p.PolicyChanges, "watch.who")
+		// mine and requested are not subsets of one another.
+		expand = expand || before.Who != "all"
+	}
+	addsRole := func(from, to []string) bool {
+		for _, role := range to {
+			if !slices.Contains(from, role) {
+				return true
+			}
+		}
+		return false
+	}
+	addedRole := addsRole(before.Authors, after.Authors)
+	if addedRole || addsRole(after.Authors, before.Authors) {
 		p.PolicyChanges = append(p.PolicyChanges, "watch.authors")
-		expand = true
+		expand = expand || addedRole
 	}
 	if !strings.EqualFold(old.GitHub.User, next.GitHub.User) {
 		p.PolicyChanges = append(p.PolicyChanges, "github.user")

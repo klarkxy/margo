@@ -55,6 +55,7 @@ type Deps struct {
 	Tracker          Tracker
 	Stderr           io.Writer
 	SkipDraft        bool
+	AllowAutoPost    func(gh.PR) bool
 
 	CanWriteReview              func(owner, repo string) error
 	RetryForbiddenPublishWrites bool
@@ -97,6 +98,7 @@ type PostResult struct {
 
 var ErrRefused = errors.New("refused")
 var ErrUsage = errors.New("usage")
+var ErrAutoPostSkipped = errors.New("automatic review no longer eligible")
 var ErrDraftPR = errors.New("pull request is draft")
 
 func usageErrorf(format string, args ...any) error {
@@ -206,10 +208,17 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 	}
 	pr, err := client.GetPR(ctx, req.Owner, req.Repo, req.Number)
 	if err != nil {
-		out.PRUnverified = true
+		// Access failures can conceal a PR. Transport errors and throttling
+		// (including secondary limits reported as 403) use normal retry policy.
 		var apiErr *gh.APIError
-		if errors.As(err, &apiErr) && (apiErr.Status == 404 || apiErr.Status == 410) {
-			return out, refusedErrorf("PR %s/%s#%d not found on GitHub (HTTP %d)", req.Owner, req.Repo, req.Number, apiErr.Status)
+		if errors.As(err, &apiErr) && !apiErr.RateLimited {
+			switch apiErr.Status {
+			case 401, 403:
+				out.PRUnverified = true
+			case 404, 410:
+				out.PRUnverified = true
+				return out, refusedErrorf("PR %s/%s#%d not found on GitHub (HTTP %d)", req.Owner, req.Repo, req.Number, apiErr.Status)
+			}
 		}
 		return out, err
 	}
@@ -436,6 +445,7 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 	out.Review = result
 	if result.Model != "" {
 		out.Model = result.Model
+		out.Effort = result.Effort
 	}
 	if result.ModelSource != "" {
 		out.ModelSource = result.ModelSource
@@ -456,7 +466,7 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 		BaseSHA:              input.MergeBase,
 		HeadSHA:              input.Head,
 		Model:                out.Model,
-		Effort:               settings.Effort,
+		Effort:               out.Effort,
 		Plan:                 plan,
 		Intensity:            settings.Intensity,
 		Language:             d.Config.Language,
@@ -1003,6 +1013,11 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 			if commentID := commentIDs[recheck.ID]; recheck.Status == finding.RecheckResolved && commentID > 0 {
 				resolutionCommentIDs[recheck.ID] = commentID
 			}
+		}
+		// Only a fresh automatic publication is subject to this gate. A
+		// manual post or reconciliation of an existing intent is unchanged.
+		if d.SkipDraft && (d.AllowAutoPost == nil || !d.AllowAutoPost(pr)) {
+			return PostResult{}, ErrAutoPostSkipped
 		}
 		intent, err := d.Ledger.BeginPublish(draftID, token, store.PublishIntent{
 			Dropped: drops, Verdict: sink.Verdict(publication, drop), ResolutionCommentIDs: resolutionCommentIDs,

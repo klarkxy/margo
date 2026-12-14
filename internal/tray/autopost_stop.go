@@ -1,10 +1,14 @@
 package tray
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/egoist/mygo/ui"
@@ -18,24 +22,60 @@ func (m *Model) autoPostStopPendingLocked() bool {
 
 // The v2 config PUT is conditional on the exact saved revision. Never use
 // repair mode, a different save's tip, or a draft as the source for a stop.
-func (m *Model) canStopAutoPostLocked(revision string) bool {
-	return m.status.APIVersion >= 2 && m.configReady && !m.configRepair &&
-		m.configLoadErrorLocked() == nil && len(m.configSnap.Issues) == 0 && m.configSnap.Config.Watch.AutoPost &&
-		revision != "" && revision == m.configSnap.Revision && len(m.unknownConfigKeys) == 0
+func (m *Model) stopAutoPostBlockerLocked(revision string) error {
+	if err := m.configLoadErrorLocked(); err != nil {
+		return err
+	}
+	if len(m.unknownConfigKeys) > 0 {
+		return fmt.Errorf("%w: %s", store.ErrInvalidConfig, m.unknownConfigKeys[0].Path)
+	}
+	if len(m.configSnap.Issues) > 0 {
+		issue := m.configSnap.Issues[0]
+		return fmt.Errorf("%w: %s: %s", store.ErrInvalidConfig, issue.Field, issue.Message)
+	}
+	if m.configRepair || m.status.APIVersion < 2 || !m.configReady {
+		return store.ErrInvalidConfig
+	}
+	if !m.configSnap.Config.Watch.AutoPost || revision == "" || revision != m.configSnap.Revision {
+		return store.ErrConfigConflict
+	}
+	return nil
+}
+
+// Compare the expected v2 wire representation. The PUT handler trims repository
+// names and paths, and omitempty drops empty optional collections. In particular,
+// watch.authors is not optional: [] and null select different policies.
+func confirmsAutoPostStop(snap api.ConfigSnapshot, expected store.Config) bool {
+	if snap.Revision == "" || snap.Config.Watch.AutoPost || len(snap.Issues) != 0 ||
+		snap.ActiveRevision != "" && snap.ActiveRevision != snap.Revision {
+		return false
+	}
+	expected.Repos = slices.Clone(expected.Repos)
+	for i := range expected.Repos {
+		expected.Repos[i].Name = strings.TrimSpace(expected.Repos[i].Name)
+		expected.Repos[i].Path = strings.TrimSpace(expected.Repos[i].Path)
+	}
+	want, err := json.Marshal(expected)
+	if err != nil {
+		return false
+	}
+	got, err := json.Marshal(snap.Config)
+	return err == nil && bytes.Equal(got, want)
 }
 
 func (m *Model) prepareStopAutoPost() func(context.Context) error {
-	unknownKeys := m.Text("unknownKeysWarn")
 	m.mu.Lock()
-	if m.confirmAutoPost != nil || m.confirmReload || m.cfgSaveInFlight > 0 || m.autoPostStopPendingLocked() {
+	if m.confirmAutoPost != nil || m.confirmReload || m.cfgReloads > 0 || m.configSaveInFlightLocked() {
 		m.mu.Unlock()
 		return nil
 	}
-	if !m.cfgBase.Watch.AutoPost || m.cfgRecovery || !m.canStopAutoPostLocked(m.cfgRevision) || m.pendingCfg != nil && m.pendingCfg.explicit {
+	if err := m.stopAutoPostBlockerLocked(m.cfgRevision); err != nil {
+		m.stopAutoPostErr = err
+		m.mu.Unlock()
+		return nil
+	}
+	if !m.cfgBase.Watch.AutoPost || m.cfgRecovery || m.pendingCfg != nil && m.pendingCfg.explicit {
 		m.stopAutoPostErr = store.ErrConfigConflict
-		if len(m.unknownConfigKeys) > 0 {
-			m.stopAutoPostErr = fmt.Errorf(unknownKeys, m.unknownConfigKeys[0].Path)
-		}
 		m.mu.Unlock()
 		return nil
 	}
@@ -56,12 +96,15 @@ func (m *Model) autoPostControls(c *ui.Context, on bool) {
 	err := m.stopAutoPostErr
 	stopping := m.autoPostStopPendingLocked()
 	legacy := m.status.APIVersion < 2
+	reloading := m.cfgReloads > 0
+	repair := m.configRepair || m.cfgRecovery
+	issues, unknown := m.configSnap.Issues, m.unknownConfigKeys
 	m.mu.Unlock()
 	var apiErr *api.Error
 	if errors.As(err, &apiErr) && (apiErr.Status == http.StatusNotFound || apiErr.Status == http.StatusMethodNotAllowed) {
 		legacy = true
 	}
-	if on && !legacy {
+	if on && !legacy && !repair && len(issues) == 0 && len(unknown) == 0 {
 		ui.Row(c).FillWidth().Gap(8).Wrap().AlignItems(ui.Center).Children(func() {
 			uiBadge(c, m.Text("topAutoPostOn"), toneWarning)
 			ui.Spacer(c)
@@ -69,7 +112,7 @@ func (m *Model) autoPostControls(c *ui.Context, on bool) {
 			if stopping {
 				label = m.Text("cfgAutoPostSaving")
 			}
-			if uiButton(c, label, btnDanger).Disabled(m.configSaveInFlight() || m.cfgRecovery).Clicked() {
+			if uiButton(c, label, btnDanger).Disabled(m.configSaveInFlight() || reloading).Clicked() {
 				if action := m.prepareStopAutoPost(); action != nil {
 					m.Run(action)
 				}
@@ -78,7 +121,7 @@ func (m *Model) autoPostControls(c *ui.Context, on bool) {
 		ui.Text(c, m.Text("cfgStopAutoPostHint")).FontSize(12).TextColor(colors.TextMuted)
 		if err != nil {
 			ui.Text(c, fmt.Sprintf(m.Text("cfgStopAutoPostFailed"), firstLine(err.Error()))).FontSize(12).Bold().TextColor(colors.Danger)
-			if uiButtonSmall(c, m.Text("cfgReload"), btnSecondary).Disabled(m.configSaveInFlight()).Clicked() {
+			if uiButtonSmall(c, m.Text("cfgReload"), btnSecondary).Disabled(m.configSaveInFlight() || reloading).Clicked() {
 				if action := m.requestConfigReload(); action != nil {
 					m.Run(action)
 				}
@@ -86,12 +129,21 @@ func (m *Model) autoPostControls(c *ui.Context, on bool) {
 		}
 		return
 	}
-	// Legacy daemons keep the original explicit Apply path. Enabling always
-	// goes through the identity, inventory and revision confirmation.
+	// A typed stop cannot safely overwrite a broken or unknown configuration.
+	// Keep a staged off switch so a repair need not save auto-post as enabled.
 	value := on
-	if on && legacy {
+	if on {
 		value = m.cfgForm.WatchAutoPost
-		ui.Text(c, m.Text("cfgStopAutoPostLegacy")).FontSize(12).TextColor(colors.TextMuted)
+		hint := m.Text("cfgStopAutoPostLegacy")
+		switch {
+		case len(unknown) > 0:
+			hint = fmt.Sprintf(m.Text("cfgStopAutoPostUnknown"), unknown[0].Path)
+		case len(issues) > 0:
+			hint = m.Text("cfgStopAutoPostRepair") + " " + issues[0].Field + ": " + firstLine(issues[0].Message)
+		case repair:
+			hint = m.Text("cfgStopAutoPostRepair")
+		}
+		ui.Text(c, hint).FontSize(12).TextColor(colors.TextMuted)
 	}
 	if uiSwitch(c, &value, m.Text("cfgAutoPost")).Changed() && !m.configSaveInFlight() {
 		if value && !on {

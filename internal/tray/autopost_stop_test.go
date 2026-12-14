@@ -5,11 +5,13 @@ import (
 	"errors"
 	"net/http"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/engine/enginetest"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -102,7 +104,7 @@ func TestStopAutoPostFailureAndRetry(t *testing.T) {
 }
 
 func TestStopAutoPostPreconditionsAndLegacy(t *testing.T) {
-	for _, scenario := range []string{"unknown", "repair", "offline", "stale", "missing", "legacy", "unsupported"} {
+	for _, scenario := range []string{"unknown", "repair", "offline", "stale", "missing", "provider-key", "provider-sync", "legacy", "unsupported"} {
 		t.Run(scenario, func(t *testing.T) {
 			m, f := stopFixture(t)
 			switch scenario {
@@ -118,6 +120,11 @@ func TestStopAutoPostPreconditionsAndLegacy(t *testing.T) {
 			case "missing":
 				m.configSnap.Revision = ""
 				m.cfgRevision = ""
+			case "provider-key":
+				m.providerAddingName = "new"
+			case "provider-sync":
+				m.providerAddLastName = "new"
+				m.pendingCfg = &pendingConfig{saved: true}
 			case "legacy":
 				m.status.APIVersion = 1
 			case "unsupported":
@@ -248,5 +255,156 @@ func TestStopAutoPostIgnoresDelayedRead(t *testing.T) {
 	snapshot, _ := m.ConfigAndMetrics()
 	if snapshot.Config.Watch.AutoPost || m.cfgForm.WatchAutoPost || m.cfgBase.Watch.AutoPost {
 		t.Fatal("pre-save read re-enabled auto-post")
+	}
+}
+
+func TestStopAutoPostStagesWithRepairs(t *testing.T) {
+	for _, scenario := range []string{"issue", "repair", "unknown"} {
+		t.Run(scenario, func(t *testing.T) {
+			m, f := stopFixture(t)
+			var reason string
+			switch scenario {
+			case "issue":
+				reason = "watch.owners[0]"
+				m.cfgBase.Watch.Owners = []string{"@invalid"}
+				m.cfgForm = newConfigForm(m.cfgBase)
+				m.configSnap.Config = m.cfgBase
+				m.configSnap.Issues = store.ConfigIssues(m.cfgBase)
+			case "repair":
+				reason = "invalid idle_timeout"
+				m.configRepair, m.cfgRecovery = true, true
+				m.refresh.config.record(&api.Error{Status: http.StatusBadRequest, Message: reason})
+			case "unknown":
+				reason = "future.flag"
+				m.unknownConfigKeys = []store.UnknownKey{{Path: reason}}
+			}
+			if m.prepareStopAutoPost() != nil || errors.Is(m.stopAutoPostErr, store.ErrConfigConflict) {
+				t.Fatal("allowed independent write or reported a spurious revision conflict")
+			}
+			view := ui.NewTester(m.View, 1040, 1050)
+			if view.HasText(m.Text("cfgStopAutoPost")) || !strings.Contains(strings.Join(view.Texts(), " "), reason) {
+				t.Fatalf("missing blocker: %v", view.Texts())
+			}
+			if err := view.Click(m.Text("cfgAutoPost")); err != nil {
+				t.Fatal(err)
+			}
+			view.Frame()
+			if !view.HasText(m.Text("cfgAutoPostPendingOff")) || !m.cfgDirty || m.cfgForm.WatchAutoPost || !f.cfgSnapshot().Watch.AutoPost || len(f.actionOrderSnapshot()) != 0 {
+				t.Fatal("must stage without saving or claiming auto-post has stopped")
+			}
+			if scenario == "unknown" {
+				// Only a compatible file/service can permit a typed save.
+				return
+			}
+			if scenario == "issue" {
+				m.cfgForm.WatchOwners = "example"
+				m.cfgForm.ConfirmOwnerRepair = true
+				m.stageConfigEdit()
+			}
+			label := "cfgApplyChanges"
+			if scenario == "repair" {
+				label = "cfgSaveRepair"
+			}
+			if err := view.Click(m.Text(label)); err != nil {
+				t.Fatal(err)
+			}
+			waitPhaseB(t, func() bool { return !m.configSaveInFlight() })
+			if f.cfgSnapshot().Watch.AutoPost || len(f.actionOrderSnapshot()) != 1 {
+				t.Fatalf("repair must also stop auto-post: %v", m.configApplyError())
+			}
+		})
+	}
+}
+
+func TestStopAutoPostHTTPNormalization(t *testing.T) {
+	h := enginetest.New(t, enginetest.Options{})
+	cfg := store.DefaultConfig()
+	cfg.Watch.AutoPost = true
+	cfg.Watch.Authors = []string{}
+	cfg.Repos = []store.RepoConfig{{Name: " Acme/R ", Path: " /saved ", WatchMode: store.RepoWatchInclude}}
+	if err := store.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	_, stop, err := api.ListenIn(t.Context(), api.NewServer(api.Backend{Engine: h.Engine}), "", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(stop)
+	c, err := api.DiscoverIn(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := NewModel(c)
+	m.status.APIVersion = api.APIVersion
+	if err := m.prepareConfigReload()(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	m.syncConfigFormUI()
+	before := m.cfgBase
+	revision := m.cfgRevision
+	// These optional empty collections vanish from the v2 request on encoding.
+	m.cfgBase.Watch.Owners = []string{}
+	m.cfgBase.Pools = map[string]store.PoolConfig{}
+	m.cfgForm.LimitPerHour = "23"
+	m.stageConfigEdit()
+	if err := m.prepareStopAutoPost()(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	m.syncConfigFormUI()
+	got, rev, err := store.LoadConfigRevision()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Watch.AutoPost || got.Watch.Authors == nil || got.Watch.Limits.PerHour != cfg.Watch.Limits.PerHour ||
+		len(got.Repos) != 1 || got.Repos[0].Name != "Acme/R" || got.Repos[0].Path != "/saved" {
+		t.Fatal("expected only the stop and v2 repository normalization on disk")
+	}
+	if m.cfgRevision != rev || rev == revision || m.cfgBase.Watch.AutoPost || m.cfgForm.WatchAutoPost ||
+		m.cfgForm.LimitPerHour != "23" || !m.cfgDirty || before.Repos[0].Name != " Acme/R " {
+		t.Fatal("did not rebase the normalized stop independently of the live draft")
+	}
+	next, err := m.cfgForm.toConfig(m.cfgBase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.prepareConfigSave(next, m.cfgRevision)(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := store.LoadConfig(); err != nil || got.Watch.AutoPost || got.Watch.Limits.PerHour != 23 {
+		t.Fatalf("subsequent Apply failed: %v", err)
+	}
+}
+
+func TestStopAutoPostRejectsChangedPolicyAndStaleActiveRevision(t *testing.T) {
+	m, _ := stopFixture(t)
+	want := m.cfgBase
+	want.Watch.AutoPost = false
+	reply := api.ConfigSnapshot{Revision: "new", ActiveRevision: "old", Config: want}
+	if confirmsAutoPostStop(reply, want) {
+		t.Fatal("accepted inactive revision")
+	}
+	reply.ActiveRevision = reply.Revision
+	reply.Config.Watch.Authors = nil
+	if confirmsAutoPostStop(reply, want) {
+		t.Fatal("accepted default authors instead of explicit empty list")
+	}
+}
+
+func TestStopAutoPostWaitsForExplicitReload(t *testing.T) {
+	m, f := stopFixture(t)
+	reload := m.prepareConfigReload()
+	if m.prepareStopAutoPost() != nil {
+		t.Fatal("queued stop behind an outstanding reload")
+	}
+	if err := reload(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	m.syncConfigFormUI()
+	if err := m.prepareStopAutoPost()(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if f.cfgSnapshot().Watch.AutoPost {
+		t.Fatal("stop still blocked after reload")
 	}
 }

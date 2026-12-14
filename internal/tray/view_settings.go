@@ -3,7 +3,6 @@ package tray
 import (
 	"fmt"
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/egoist/mygo/ui"
@@ -27,16 +26,17 @@ func (m *Model) settingsPage(c *ui.Context) {
 	if savedKey != "" {
 		savedMsg = m.Text("cfgApplied")
 	}
-	dirty := m.cfgDirty
 
-	showActionBar := ready && m.hasConfigSaveActions(dirty, savedMsg)
-	pageTopPad := float32(16)
-	if !showActionBar {
-		pageTopPad = 4
+	sub := m.ConfigSubPage()
+	preview := sub == ConfigSubReview || sub == ConfigSubPolling
+	width, _ := c.Size()
+	wide := preview && width >= 1080
+	maxWidth := float32(960)
+	if wide {
+		maxWidth = 1370
 	}
-	ui.Scroll(c).Key(fmt.Sprintf("settings:%d:%d", m.ConfigSubPage(), m.modelTab)).Fill().Grow(1).Background(pal.Canvas).Children(func() {
-		ui.Column(c).Key("page:settings").FillWidth().MaxWidth(960).Padding(pageTopPad, 24, 24, 24).Gap(16).Transition(uiPanelTransition).Children(func() {
-			m.configActionBarSlot(c, ready, dirty, canSave, savedMsg)
+	ui.Scroll(c).Key(fmt.Sprintf("settings:%d:%d", sub, m.modelTab)).Fill().Grow(1).Background(pal.Canvas).Children(func() {
+		ui.Column(c).Key("page:settings").FillWidth().MaxWidth(maxWidth).Padding(16, 24, 24, 24).Gap(16).Transition(uiPanelTransition).Children(func() {
 
 			if !ready || freshness.err != nil {
 				m.renderConfigLoadState(c, freshness, path, ready)
@@ -44,35 +44,60 @@ func (m *Model) settingsPage(c *ui.Context) {
 			if !ready {
 				return
 			}
-			ui.Column(c).Key("settings:body").FillWidth().Gap(16).IgnoreInput(!canSave).AccessDisabled(!canSave).Children(func() {
-				switch m.ConfigSubPage() {
-				case ConfigSubReview:
-					m.configSubReview(c)
-				case ConfigSubPolling:
-					m.configSubPolling(c, status.Watch.Hour, status.Watch.HourLimit, status.Watch.Day, status.Watch.DayLimit)
-				case ConfigSubPublish:
-					m.configSubPublish(c, cfgSnap)
-				case ConfigSubUI:
-					m.configSubUI(c, path, status, online, offlineLabel)
-				default:
-					if m.modelTab == modelsPools {
-						m.ensureProviderStatuses()
-						if notice := m.invalidModelSelectionNotice(); notice != "" {
-							ui.Text(c, notice).FontSize(12).Bold().TextColor(pal.Danger).MaxLines(3)
+			editor := func() {
+				body := ui.Column(c).Key("settings:body").Gap(16).IgnoreInput(!canSave).AccessDisabled(!canSave)
+				if wide {
+					body.Grow(1).MinWidth(0)
+				} else {
+					body.FillWidth()
+				}
+				body.Children(func() {
+					switch sub {
+					case ConfigSubReview:
+						m.configSubReview(c)
+					case ConfigSubPolling:
+						m.configSubPolling(c, status.Watch.Hour, status.Watch.HourLimit, status.Watch.Day, status.Watch.DayLimit)
+					case ConfigSubPublish:
+						m.configSubPublish(c, cfgSnap)
+					case ConfigSubUI:
+						m.configSubUI(c, path, status, online, offlineLabel)
+					default:
+						if m.modelTab == modelsPools {
+							m.ensureProviderStatuses()
+							if notice := m.invalidModelSelectionNotice(); notice != "" {
+								ui.Text(c, notice).FontSize(12).Bold().TextColor(pal.Danger).MaxLines(3)
+							}
+							m.configModelPoolsSection(c, pal)
+						} else {
+							m.configSubModel(c)
 						}
-						m.configModelPoolsSection(c, pal)
-					} else {
-						m.configSubModel(c)
+					}
+				})
+			}
+			if wide {
+				ui.Row(c).FillWidth().Gap(16).AlignItems(ui.Start).Children(func() {
+					editor()
+					ui.Column(c).Width(364).Shrink(0).Children(func() { m.prPreviewPanel(c) })
+				})
+			} else {
+				editor()
+				if preview {
+					if uiDisclosure(c, m.Text("prCompare"), m.prPreview.open).Clicked() {
+						m.prPreview.open = !m.prPreview.open
+					}
+					if m.prPreview.open {
+						m.prPreviewPanel(c)
 					}
 				}
-			})
+			}
 		})
 	})
+	m.configActionBarSlot(c, ready, m.cfgDirty, canSave, savedMsg)
 }
 
 func watchAuthorsCustomized(authors string) bool {
 	cur := normalizeCSVRoles(authors)
-	def := normalizeCSVRoles(newConfigForm(store.DefaultConfig()).WatchAuthors)
+	def := normalizeCSVRoles(strings.Join(store.DefaultWatchAuthors(), ", "))
 	return cur != def
 }
 
@@ -304,11 +329,9 @@ func (m *Model) configModelAddForm(c *ui.Context, pal palette) {
 			}
 			m.renderProviderAddError(c, "provider.add.name")
 			if uiField(c, "Base URL", &f.NewProvURL, "https://api.openai.com/v1").Changed() {
-				// A template's environment credential is for its original endpoint only.
-				if !custom {
-					f.NewProvKeyEnv = ""
-					m.providerAddTemplate = ""
-				}
+				// Environment credentials belong to the original endpoint only.
+				f.NewProvKeyEnv = ""
+				m.providerAddTemplate = ""
 				m.editProviderTarget()
 			}
 			m.renderProviderAddError(c, "provider.add.url")
@@ -330,7 +353,7 @@ func (m *Model) configModelAddForm(c *ui.Context, pal palette) {
 			m.editProviderTarget()
 		}
 		// Only the daemon can report credential availability, after the provider is saved.
-		local := m.providerAddTemplate == store.LocalMagpieProviderName && f.NewProvName == store.LocalMagpieProviderName && f.NewProvKeyEnv == ""
+		local := useLocalMagpie(f.NewProvName, m.providerAddKey, f.NewProvKeyEnv)
 		if local {
 			ui.Text(c, m.Text("providerTryMagpie")).FontSize(12).TextColor(pal.TextMuted)
 		} else if f.NewProvKeyEnv != "" {
@@ -448,11 +471,29 @@ func (m *Model) configModelProviderDetail(c *ui.Context, pal palette, selectedNa
 				if selectedName == store.LocalMagpieProviderName {
 					urlPlaceholder = orDefault(status.BaseURL, "http://127.0.0.1:3425")
 				}
+				p := &m.cfgForm.Providers[provIdx]
 				urlFieldKey := "provider.url." + selectedName
-				if m.cfgField(c, urlFieldKey, "Base URL", &m.cfgForm.Providers[provIdx].BaseURL, urlPlaceholder, nil).Changed() {
+				// Stored keys are scoped by provider name, not by URL. Never
+				// silently reuse one at a new destination or delete it on edit.
+				if !m.providerAddressEditable(selectedName) {
+					ui.Text(c, p.BaseURL).FontSize(13).TextColor(pal.Text)
+					if status.KeySource == "keyring" {
+						ui.Text(c, m.Text("providerClearBeforeURL")).FontSize(12).TextColor(pal.TextMuted)
+					}
+				} else if m.cfgField(c, urlFieldKey, "Base URL", &p.BaseURL, urlPlaceholder, nil).Changed() {
+					if p.APIKeyEnv != "" {
+						p.APIKeyEnv = ""
+						// Reverting just the URL does not restore the removed reference.
+						if entry := m.cfgActiveFields[urlFieldKey]; entry != nil {
+							entry.dirtyBefore = true
+						}
+					}
 					m.clearProviderSecrets()
 				}
 				m.configFieldError(c, urlFieldKey)
+				if m.cfgField(c, "provider.env."+selectedName, m.Text("providerKeyEnvName"), &p.APIKeyEnv, "OPENAI_API_KEY", nil).Changed() {
+					m.clearProviderSecrets()
+				}
 			} else {
 				baseURL := status.BaseURL
 				if strings.TrimSpace(baseURL) == "" {
@@ -601,7 +642,16 @@ func (m *Model) configModelProviderDetail(c *ui.Context, pal palette, selectedNa
 		if activeModelForOverride == "" {
 			activeModelForOverride = strings.TrimSpace(m.modelPickerText[target+":manual"])
 		}
-		if !builtin || m.providerDetailAdvanced {
+		override := m.getModelProtocolOverride(llm.FormatModelSelection(selectedName, activeModelForOverride), activeModelForOverride)
+		var otherOverrides []string
+		for selection, settings := range m.cfgForm.Models {
+			id, ok := strings.CutPrefix(selection, selectedName+"/")
+			if ok && id != activeModelForOverride && strings.TrimSpace(settings.Protocol) != "" {
+				otherOverrides = append(otherOverrides, id+" · "+settings.Protocol)
+			}
+		}
+		sort.Strings(otherOverrides)
+		if !builtin || m.providerDetailAdvanced || override != "" || len(otherOverrides) > 0 {
 			ui.Column(c).FillWidth().Padding(10, 12, 10, 12).Gap(8).Background(pal.SurfaceMuted).Radius(6).Children(func() {
 				ui.Text(c, m.Text("providerStepProtocol")).FontSize(12).Bold().TextColor(pal.TextMuted)
 				if provIdx >= 0 && status.KeySource != "magpie" {
@@ -620,6 +670,11 @@ func (m *Model) configModelProviderDetail(c *ui.Context, pal palette, selectedNa
 				}
 				if activeModelForOverride != "" && status.KeySource != "magpie" {
 					m.configPerModelProtocolSection(c, pal, selectedName, activeModelForOverride)
+				} else if override != "" {
+					ui.Text(c, activeModelForOverride+" · "+override).FontSize(12).TextColor(pal.TextMuted)
+				}
+				for _, line := range otherOverrides {
+					ui.Text(c, line).FontSize(12).TextColor(pal.TextMuted)
 				}
 			})
 		}
@@ -766,6 +821,14 @@ func (m *Model) configModelProbeSection(c *ui.Context, pal palette, providerName
 	})
 }
 
+func (m *Model) concurrencyOptions() [][2]string {
+	options := [][2]string{{"1", m.Text("cfgOnePR")}}
+	for _, value := range []string{"2", "3", "5", "8"} {
+		options = append(options, [2]string{value, fmt.Sprintf(m.Text("cfgPRCount"), value)})
+	}
+	return options
+}
+
 func (m *Model) configSubReview(c *ui.Context) {
 	pal := pal(c)
 	card := func(title, desc string, body func()) {
@@ -777,6 +840,7 @@ func (m *Model) configSubReview(c *ui.Context) {
 			body()
 		})
 	}
+
 	ui.Row(c).FillWidth().Gap(14).Wrap().AlignItems(ui.Start).Children(func() {
 		card(m.Text("cfgEffort"), m.Text("cfgEffortDesc"), func() {
 			prev := m.cfgForm.EffortIdx
@@ -785,69 +849,78 @@ func (m *Model) configSubReview(c *ui.Context) {
 				m.stageConfigEdit()
 			}
 		})
-		card(m.Text("cfgIntensity"), m.Text("cfgIntensityDesc"), func() {
-			prev := m.cfgForm.IntensityIdx
-			uiSegmented(c, &m.cfgForm.IntensityIdx, []string{m.Text("intensityLight"), m.Text("intensityMedium"), m.Text("intensityHeavy")}, "cfg-intensity")
-			if m.cfgForm.IntensityIdx != prev {
-				m.stageConfigEdit()
-			}
-		})
-		card(m.Text("cfgPlan"), m.Text("cfgPlanDesc"), func() {
-			prev := m.cfgForm.PlanIdx
-			uiSegmented(c, &m.cfgForm.PlanIdx, []string{m.Text("planSurvey"), m.Text("planGroups")}, "cfg-plan")
-			if m.cfgForm.PlanIdx != prev {
-				m.stageConfigEdit()
-			}
+
+		budgetWidth := float32(300)
+		if w, _ := c.Size(); w >= 1080 {
+			// Leave room for the localized no-limit placeholder beside the preview.
+			budgetWidth = 416
+		}
+		ui.Column(c).Grow(1).MinWidth(budgetWidth).Gap(6).Children(func() {
+			m.limitTile(c, "timeout", "cfgTimeout", &m.cfgForm.Timeout, m.cfgBase.Timeout, m.Text("cfgTimeoutNone"), durationUnits, m.Text("cfgTimeoutDesc"),
+				[][2]string{{"0s", m.Text("cfgTimeoutNone")}, {"10m", "10m"}, {"20m", "20m"}, {"45m", "45m"}}, nil)
+			m.reviewJobLimit(c)
 		})
 	})
-	ui.Row(c).FillWidth().Gap(14).Wrap().Children(func() {
-		if uiChoiceTileDesc(c, m.Text("cfgConcurrency"), &m.cfgForm.Concurrency, "2", m.Text("cfgConcurrencyDesc"), [][2]string{{"1", "1x"}, {"2", "2x"}, {"3", "3x"}, {"5", "5x"}, {"8", "8x"}}, func() { m.configFieldError(c, "concurrency") }) {
-			m.stageConfigEdit()
-		}
-		if uiChoiceTileDesc(c, m.Text("cfgTimeout"), &m.cfgForm.Timeout, "", m.Text("cfgTimeoutDesc"), [][2]string{{"", m.Text("cfgTimeoutNone")}, {"10m", "10m"}, {"20m", "20m"}, {"45m", "45m"}}, func() { m.configFieldError(c, "timeout") }) {
-			m.stageConfigEdit()
+	ui.Column(c).FillWidth().Padding(12, 16, 12, 16).Gap(10).Draw(func(p *ui.Painter, r ui.Rect) {
+		drawPanel(p, r, pal.Surface, pal.Border)
+	}).Children(func() {
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Wrap().Children(func() {
+			if uiDisclosure(c, m.Text("cfgExecution"), m.executionOpen).Clicked() {
+				m.executionOpen = !m.executionOpen
+			}
+			if !m.executionOpen {
+				plan := m.planValueLabel(planValues[m.cfgForm.PlanIdx])
+				limit := m.intensityValueLabel(intensityValues[m.cfgForm.IntensityIdx])
+				ui.Text(c, plan+" · "+m.Text("cfgIntensity")+" "+limit).FontSize(12).TextColor(pal.TextMuted)
+			}
+		})
+		if m.executionOpen {
+			ui.Row(c).FillWidth().Gap(14).Wrap().AlignItems(ui.Start).Children(func() {
+				card(m.Text("cfgIntensity"), m.Text("cfgIntensityDesc"), func() {
+					prev := m.cfgForm.IntensityIdx
+					uiSegmented(c, &m.cfgForm.IntensityIdx, []string{m.Text("intensityLight"), m.Text("intensityMedium"), m.Text("intensityHeavy")}, "cfg-intensity")
+					if m.cfgForm.IntensityIdx != prev {
+						m.stageConfigEdit()
+					}
+				})
+				card(m.Text("cfgPlan"), m.Text("cfgPlanDesc"), func() {
+					prev := m.cfgForm.PlanIdx
+					uiSegmented(c, &m.cfgForm.PlanIdx, []string{m.Text("planSurvey"), m.Text("planGroups")}, "cfg-plan")
+					if m.cfgForm.PlanIdx != prev {
+						m.stageConfigEdit()
+					}
+				})
+			})
 		}
 	})
 	ui.Column(c).FillWidth().Padding(12, 16, 12, 16).Gap(10).Draw(func(p *ui.Painter, r ui.Rect) {
 		drawPanel(p, r, pal.Surface, pal.Border)
 	}).Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-			if uiDisclosure(c, m.Text("advancedToggle"), m.advReviewOpen).Clicked() {
+			if uiDisclosure(c, m.Text("cfgAdvancedLimits"), m.advReviewOpen).Clicked() {
 				m.advReviewOpen = !m.advReviewOpen
 			}
 			ui.Spacer(c)
 		})
-		if (m.advReviewOpen || m.hasConfigFieldError("idle_timeout")) && uiChoiceTile(c, m.Text("qIdleTimeout"), &m.cfgForm.IdleTimeout, "2m", "", [][2]string{{"1m", "1m"}, {"2m", "2m"}, {"5m", "5m"}}, func() { m.configFieldError(c, "idle_timeout") }) {
-			m.stageConfigEdit()
+		if m.advReviewOpen || m.hasConfigFieldError("idle_timeout") {
+			m.limitTile(c, "idle_timeout", "qIdleTimeout", &m.cfgForm.IdleTimeout, m.cfgBase.IdleTimeout, "2m", durationUnits, m.Text("qIdleTimeoutDesc"),
+				[][2]string{{"1m", "1m"}, {"2m", "2m"}, {"5m", "5m"}}, nil)
 		}
 	})
 }
 
-func (m *Model) choiceSourceLabel(source string) string {
-	switch source {
-	case "", "default", "config":
-		return ""
-	case "inherited from concurrency":
-		return m.Text("cfgSourceInheritedConcurrency")
-	default:
-		return source
-	}
-}
-
 func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay, effDayLimit int) {
 	pal := pal(c)
-	intervalFallback, _ := m.EffectiveFallback("watch.interval", "2m")
-	debounceFallback, _ := m.EffectiveFallback("watch.debounce", "5m")
-	jobTimeoutFallback, jobTimeoutSource := m.EffectiveFallback("watch.job_timeout", "45m")
-	hourFallback, _ := m.EffectiveFallback("watch.limits.per_hour", "3")
-	dayFallback, _ := m.EffectiveFallback("watch.limits.per_day", "20")
+	defaults, _ := store.ResolveWatch(store.Config{})
 
-	ui.Row(c).
+	ui.Row(c).FillWidth().Gap(14).Wrap().Children(func() {
+		m.limitTile(c, "concurrency", "cfgConcurrency", &m.cfgForm.Concurrency, intToStr(m.cfgBase.Concurrency), "2", "PR", m.Text("cfgConcurrencyDesc"),
+			m.concurrencyOptions(), nil)
+	})
+	ui.Column(c).
 		FillWidth().
 		Padding(15, 18, 15, 18).
-		Gap(18).
-		AlignItems(ui.Center).
-		Wrap().
+		Gap(8).
 		Draw(func(p *ui.Painter, r ui.Rect) {
 			drawPanel(p, r, pal.Surface, pal.Border)
 		}).
@@ -857,26 +930,14 @@ func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay,
 				m.cfgForm.WatchWaitForChecks = waitForChecks
 				m.stageConfigEdit()
 			}
-			ui.Spacer(c)
+			ui.Text(c, m.Text("cfgWaitForChecksDesc")).FontSize(12).TextColor(pal.TextMuted)
 		})
 
 	ui.Row(c).FillWidth().Gap(14).Wrap().Children(func() {
-		if uiChoiceTileDesc(c, m.Text("qInterval"), &m.cfgForm.WatchInterval, intervalFallback, m.Text("qIntervalDesc"), [][2]string{
-			{"1m", "1m"},
-			{"2m", "2m"},
-			{"5m", "5m"},
-			{"15m", "15m"},
-		}, func() { m.configFieldError(c, "watch.interval") }) {
-			m.stageConfigEdit()
-		}
-		if uiChoiceTileDesc(c, m.Text("qDebounce"), &m.cfgForm.WatchDebounce, debounceFallback, m.Text("qDebounceDesc"), [][2]string{
-			{"0s", "0s"},
-			{"1m", "1m"},
-			{"3m", "3m"},
-			{"5m", "5m"},
-		}, func() { m.configFieldError(c, "watch.debounce") }) {
-			m.stageConfigEdit()
-		}
+		m.limitTile(c, "watch.interval", "qInterval", &m.cfgForm.WatchInterval, m.cfgBase.Watch.Interval, "2m", durationUnits, m.Text("qIntervalDesc"),
+			[][2]string{{"1m", "1m"}, {"2m", "2m"}, {"5m", "5m"}, {"15m", "15m"}}, nil)
+		m.limitTile(c, "watch.debounce", "qDebounce", &m.cfgForm.WatchDebounce, m.cfgBase.Watch.Debounce, "5m", durationUnits, m.Text("qDebounceDesc"),
+			[][2]string{{"0s", "0s"}, {"1m", "1m"}, {"3m", "3m"}, {"5m", "5m"}}, nil)
 	})
 
 	ui.Column(c).
@@ -895,34 +956,17 @@ func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay,
 			})
 			if m.advPollingOpen || m.hasConfigFieldError("watch.job_timeout") {
 				ui.Row(c).FillWidth().Gap(14).Wrap().Children(func() {
-					if uiChoiceTile(c, m.Text("qJobTimeout"), &m.cfgForm.WatchTimeout, jobTimeoutFallback, m.choiceSourceLabel(jobTimeoutSource), [][2]string{
-						{"30m", "30m"},
-						{"45m", "45m"},
-						{"90m", "90m"},
-					}, func() { m.configFieldError(c, "watch.job_timeout") }) {
-						m.stageConfigEdit()
-					}
+					m.limitTile(c, "watch.job_timeout", "qJobTimeout", &m.cfgForm.WatchTimeout, m.cfgBase.Watch.JobTimeout, "45m", durationUnits, "",
+						[][2]string{{"30m", "30m"}, {"45m", "45m"}, {"90m", "90m"}}, nil)
 				})
 			}
 		})
 
 	ui.Row(c).FillWidth().Gap(14).Wrap().Children(func() {
-		if m.quotaPillCard(c, m.Text("quotaHour"), &m.cfgForm.LimitPerHour, hourFallback, usedHour, effHourLimit, [][2]string{
-			{"3", "3"},
-			{"5", "5"},
-			{"10", "10"},
-			{"30", "30"},
-		}, "watch.limits.per_hour") {
-			m.stageConfigEdit()
-		}
-		if m.quotaPillCard(c, m.Text("quotaDay"), &m.cfgForm.LimitPerDay, dayFallback, usedDay, effDayLimit, [][2]string{
-			{"20", "20"},
-			{"50", "50"},
-			{"100", "100"},
-			{"300", "300"},
-		}, "watch.limits.per_day") {
-			m.stageConfigEdit()
-		}
+		m.limitTile(c, "watch.limits.per_hour", "quotaHour", &m.cfgForm.LimitPerHour, intToStr(m.cfgBase.Watch.Limits.PerHour), intToStr(defaults.PerHour), m.Text("limitStarts"), "",
+			[][2]string{{"3", "3"}, {"5", "5"}, {"10", "10"}, {"30", "30"}}, &quotaUsage{usedHour, effHourLimit})
+		m.limitTile(c, "watch.limits.per_day", "quotaDay", &m.cfgForm.LimitPerDay, intToStr(m.cfgBase.Watch.Limits.PerDay), intToStr(defaults.PerDay), m.Text("limitStarts"), "",
+			[][2]string{{"20", "20"}, {"50", "50"}, {"100", "100"}, {"300", "300"}}, &quotaUsage{usedDay, effDayLimit})
 	})
 
 }
@@ -980,80 +1024,6 @@ func (m *Model) configSubPublish(c *ui.Context, cfgSnap api.ConfigSnapshot) {
 		})
 }
 
-func (m *Model) quotaPillCard(c *ui.Context, label string, value *string, defaultStr string, used, effectiveLimit int, options [][2]string, field string) bool {
-	pal := pal(c)
-	trimmed := strings.TrimSpace(*value)
-	limitNum, _ := strconv.Atoi(trimmed)
-	if limitNum <= 0 {
-		if effectiveLimit > 0 {
-			limitNum = effectiveLimit
-		} else {
-			limitNum, _ = strconv.Atoi(defaultStr)
-		}
-	}
-	activeVal := trimmed
-	if activeVal == "" {
-		activeVal = fmt.Sprint(limitNum)
-	}
-	ratio := float32(0)
-	if limitNum > 0 {
-		ratio = float32(used) / float32(limitNum)
-	}
-	matched := false
-	for _, opt := range options {
-		if choiceValuesEqual(activeVal, opt[0]) {
-			matched = true
-			break
-		}
-	}
-	changed := false
-	ui.Column(c).
-		Grow(1).
-		MinWidth(220).
-		Padding(14, 16, 14, 16).
-		Gap(8).
-		Draw(func(p *ui.Painter, r ui.Rect) {
-			drawPanel(p, r, pal.Surface, pal.Border)
-		}).
-		Children(func() {
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-				ui.Text(c, label).FontSize(12).Bold().TextColor(pal.TextMuted)
-				ui.Spacer(c)
-				ui.Text(c, fmt.Sprintf("%d / %d", used, limitNum)).FontSize(12).Bold().TextColor(pal.TextDim)
-			})
-			ui.Row(c).FillWidth().Wrap().Gap(2).Padding(2).Background(pal.SurfaceMuted).Border(1, pal.Border).Radius(7).Children(func() {
-				for _, opt := range options {
-					optVal, optLbl := opt[0], opt[1]
-					selected := choiceValuesEqual(activeVal, optVal)
-					choice := ui.ButtonBase(c).PaddingX(9).PaddingY(3.5).Cursor(ui.CursorPointer).Radius(5)
-					fg := pal.TextMuted
-					if selected {
-						fg = pal.Text
-						choice.Background(pal.Surface).Border(1, pal.BorderStrong)
-					} else if choice.Hovered() {
-						fg = pal.Text
-					}
-					choice.Children(func() {
-						text := ui.Text(c, optLbl).FontSize(12.5).TextColor(fg).NoWrap()
-						if selected {
-							text.Bold()
-						}
-					})
-					if choice.Clicked() && !selected {
-						*value = optVal
-						changed = true
-					}
-				}
-				if !matched && activeVal != "" {
-					uiChoiceCurrentSegment(c, activeVal)
-				}
-			})
-			uiMeter(c, ratio, 180, 4).FillWidth()
-			m.configFieldError(c, field)
-		})
-	return changed
-}
-
 func (m *Model) configSubUI(c *ui.Context, cfgPath string, status api.Status, online bool, offlineLabel string) {
 	pal := pal(c)
 	if uiButtonSmall(c, m.Text("setupReopen"), btnSecondary).AlignSelf(ui.Start).Clicked() {
@@ -1103,14 +1073,8 @@ func (m *Model) configSubUI(c *ui.Context, cfgPath string, status api.Status, on
 	})
 
 	ui.Row(c).FillWidth().Gap(14).Wrap().Children(func() {
-		if uiChoiceTile(c, m.Text("qKeepDays"), &m.cfgForm.LogsKeepDays, "14", "", [][2]string{
-			{"7", "7d"},
-			{"14", "14d"},
-			{"30", "30d"},
-			{"90", "90d"},
-		}, func() { m.configFieldError(c, "logs.keep_days") }) {
-			m.stageConfigEdit()
-		}
+		m.limitTile(c, "logs.keep_days", "qKeepDays", &m.cfgForm.LogsKeepDays, intToStr(m.cfgBase.Logs.KeepDays), intToStr(store.DefaultLogKeepDays), m.Text("limitDays"), "",
+			[][2]string{{"7", "7d"}, {"14", "14d"}, {"30", "30d"}, {"90", "90d"}}, nil)
 		if cfgPath != "" {
 			ui.Column(c).
 				Grow(1).

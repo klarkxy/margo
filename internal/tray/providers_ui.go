@@ -141,7 +141,7 @@ func (m *Model) consumeProviderUIUpdates() (string, []string) {
 	// If the save arrived after syncConfigFormUI in this frame, select the
 	// provider next frame, when its row (and key retry, if needed) exists.
 	var added string
-	if m.providerAddLastName != "" && (m.pendingCfg == nil || providerConfigured(m.cfgForm.Providers, m.providerAddLastName)) {
+	if m.providerAddLastName != "" && providerConfigured(m.cfgForm.Providers, m.providerAddLastName) {
 		added = m.providerAddLastName
 		m.providerAddLastName = ""
 	}
@@ -193,12 +193,24 @@ func (m *Model) clearProviderRuntimeCacheLocked(name string) {
 func (m *Model) providerStatus(name string) (api.ProviderStatus, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.providerStatusLocked(name)
+}
+
+func (m *Model) providerStatusLocked(name string) (api.ProviderStatus, bool) {
 	for _, status := range m.providerStatuses {
 		if status.Name == name {
 			return status, true
 		}
 	}
 	return api.ProviderStatus{}, false
+}
+
+func (m *Model) providerAddressEditable(name string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	status, ok := m.providerStatusLocked(name)
+	return ok && m.providerStatusLoaded && !m.providerStatusLoading && m.providerStatusesErr == nil &&
+		!m.providerKeySaving[name] && status.KeyStoreError == "" && status.KeySource != "keyring"
 }
 
 func (m *Model) providerNames() []string {
@@ -290,7 +302,7 @@ func (m *Model) providerTargetApplied(target store.ProviderConfig) bool {
 func (m *Model) providerAdding() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.providerAddBusy || m.providerAddLastName != ""
+	return m.providerAddingName != "" || m.providerAddLastName != ""
 }
 
 func (m *Model) resetProviderAddError() uint64 {
@@ -317,6 +329,11 @@ func (m *Model) renderProviderAddError(c *ui.Context, key string) {
 	if err != nil && err.field == key {
 		ui.Text(c, err.Error()).FontSize(12).TextColor(colors.Danger).MaxLines(3)
 	}
+}
+
+func useLocalMagpie(name, key, keyEnv string) bool {
+	return strings.TrimSpace(name) == store.LocalMagpieProviderName &&
+		strings.TrimSpace(key) == "" && strings.TrimSpace(keyEnv) == ""
 }
 
 func (m *Model) addProviderWithOptionalKey() {
@@ -348,17 +365,17 @@ func (m *Model) addProviderWithOptionalKey() {
 	// Provider onboarding writes only this provider and its separately stored key.
 	cfg := m.cfgBase
 	cfg.Providers = append(append([]store.ProviderConfig(nil), cfg.Providers...), provider)
-	if provider.Name == store.LocalMagpieProviderName && strings.TrimSpace(key) == "" && strings.TrimSpace(provider.APIKeyEnv) == "" {
+	if useLocalMagpie(provider.Name, key, provider.APIKeyEnv) {
 		cfg.AllowLocalMagpie = true
 	}
 	save := m.prepareConfigSave(cfg, m.cfgRevision)
 	m.mu.Lock()
-	m.providerAddBusy = true
+	m.providerAddingName = provider.Name
 	m.mu.Unlock()
 	m.Run(func(ctx context.Context) error {
 		defer func() {
 			m.mu.Lock()
-			m.providerAddBusy = false
+			m.providerAddingName = ""
 			m.mu.Unlock()
 		}()
 		if err := save(ctx); err != nil {
@@ -397,6 +414,7 @@ func (m *Model) removeProvider(index int) {
 	delete(m.providerKeyEditing, name)
 	m.recordProviderKeyFailure(name, "")
 	delete(m.cfgActiveFields, "provider.url."+name)
+	delete(m.cfgActiveFields, "provider.env."+name)
 	m.stageConfigEdit()
 }
 
@@ -442,8 +460,20 @@ func (m *Model) saveProviderKey(name, key string) {
 	if key == "" {
 		return
 	}
+	m.mu.Lock()
+	if m.providerKeySaving[name] {
+		m.mu.Unlock()
+		return
+	}
+	m.providerKeySaving[name] = true
+	m.mu.Unlock()
 	m.recordProviderKeyFailure(name, "")
 	m.Run(func(ctx context.Context) error {
+		defer func() {
+			m.mu.Lock()
+			delete(m.providerKeySaving, name)
+			m.mu.Unlock()
+		}()
 		if _, err := m.client.SetProviderKey(ctx, name, key); err != nil {
 			m.recordProviderKeyFailure(name, "cfgKeySaveFailed")
 			return nil
@@ -462,7 +492,7 @@ func (m *Model) deleteProviderKey(name string) {
 	m.Run(func(ctx context.Context) error {
 		if _, err := m.client.DeleteProviderKey(ctx, name); err != nil {
 			m.recordProviderKeyFailure(name, "cfgKeyDeleteFailed")
-			return err
+			return nil
 		}
 		m.mu.Lock()
 		m.clearProviderRuntimeCacheLocked(name)

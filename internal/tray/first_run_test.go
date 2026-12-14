@@ -355,8 +355,8 @@ func TestGuideLegacyDiscovery(t *testing.T) {
 	}
 	m.configSnap.Config.Repos = nil
 	m.configSnap.Config.Watch.Owners = []string{"org"}
-	if g := m.setupGuide(); g.scope.state == "setupStateDone" || g.scope.detail != m.Text("discoveryLegacy") {
-		t.Errorf("unverified legacy owner: %+v", g)
+	if g := m.setupGuide(); g.scope.state != "setupStateDone" || g.scope.detail != m.Text("discoveryLegacy") {
+		t.Errorf("legacy owner-only scope: %+v", g)
 	}
 	m.discovery.err = &api.Error{Status: 500}
 	if g := m.setupGuide(); g.scope.state != "setupStateNotDone" || g.scope.detail != m.Text("discoverySetupFailed") {

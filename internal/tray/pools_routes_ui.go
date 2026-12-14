@@ -430,24 +430,12 @@ func (m *Model) effortChoiceLabels() []string {
 }
 
 func (m *Model) saveNewRouteDraft() bool {
-	repos := splitCSV(m.cfgForm.NewRouteRepos)
-	authors := splitCSV(m.cfgForm.NewRouteAuthors)
-	name := strings.TrimSpace(m.cfgForm.NewRouteName)
-	model := strings.TrimSpace(m.cfgForm.NewRouteModel)
-	intensity := strings.TrimSpace(m.cfgForm.NewRouteIntensity)
-	effort := strings.TrimSpace(m.cfgForm.NewRouteEffort)
-	if len(repos) == 0 && len(authors) == 0 && model == "" && intensity == "" && effort == "" {
+	route := m.cfgForm.newRouteDraft()
+	if !routeHasOverrides(route) {
 		return false
 	}
-	route := store.RouteConfig{
-		Name:      name,
-		Repos:     repos,
-		Authors:   authors,
-		Model:     model,
-		Intensity: intensity,
-		Effort:    effort,
-	}
 	m.cfgForm.Routes = append(m.cfgForm.Routes, route)
+	m.cfgForm.routeOriginalNames = append(m.cfgForm.routeOriginalNames, route.Name)
 	m.cfgForm.NewRouteName = ""
 	m.cfgForm.NewRouteRepos = ""
 	m.cfgForm.NewRouteAuthors = ""
@@ -455,6 +443,7 @@ func (m *Model) saveNewRouteDraft() bool {
 	m.cfgForm.NewRouteIntensity = ""
 	m.cfgForm.NewRouteEffort = ""
 	m.routeAddOpen = false
+	delete(m.routeEditing, "route-new:advanced")
 	m.stageConfigEdit()
 	return true
 }
@@ -536,10 +525,16 @@ func (m *Model) routeSummary(route store.RouteConfig) string {
 		overrides = append(overrides, m.Text("runPreviewModel")+" "+route.Model)
 	}
 	if route.Intensity != "" {
-		overrides = append(overrides, m.Text("runPreviewIntensity")+" "+m.intensityValueLabel(route.Intensity))
+		overrides = append(overrides, m.Text("cfgIntensity")+" "+m.intensityValueLabel(route.Intensity))
 	}
 	if route.Effort != "" {
 		overrides = append(overrides, m.Text("runPreviewEffort")+" "+m.effortValueLabel(route.Effort))
+	}
+	if route.Plan != "" {
+		overrides = append(overrides, m.Text("runPreviewPlan")+" "+m.planValueLabel(route.Plan))
+	}
+	if route.Timeout != "" {
+		overrides = append(overrides, m.Text("previewBudget")+" "+route.Timeout)
 	}
 	if len(overrides) > 0 {
 		summaryLine += " → " + strings.Join(overrides, " · ")
@@ -608,39 +603,91 @@ func (m *Model) localizedResolutionSource(source string) string {
 	return source
 }
 
-func (m *Model) runPreviewScope() store.RunScope {
-	repoName := strings.TrimSpace(m.runPreviewRepo)
-	author := strings.TrimPrefix(strings.TrimSpace(m.runPreviewAuthor), "@")
-	scope := store.RunScope{
-		RepoIndex:   -1,
-		PersonIndex: -1,
-		RepoName:    repoName,
-		Author:      author,
+func (m *Model) resolveRunPreview() (runPreview, error) {
+	cfg, err := m.cfgForm.toConfig(m.cfgBase)
+	if err != nil {
+		return runPreview{}, err
 	}
-	if ids := store.RepoIndices(store.Config{Repos: m.cfgForm.Repos}, repoName); len(ids) == 1 {
-		scope.Repo = &m.cfgForm.Repos[ids[0]]
-		scope.RepoIndex = ids[0]
-	}
-	for i := range m.cfgForm.People {
-		if author != "" && strings.EqualFold(strings.TrimSpace(m.cfgForm.People[i].Login), author) {
-			scope.Person = &m.cfgForm.People[i]
-			scope.PersonIndex = i
-			break
+	return m.resolveRoutePreview(cfg)
+}
+
+func (m *Model) resolveRoutePreview(cfg store.Config) (runPreview, error) {
+	if m.routeAddOpen {
+		if r := m.cfgForm.newRouteDraft(); routeHasOverrides(r) {
+			cfg.Routes = append(cfg.Routes, r)
 		}
 	}
-	roles := append([]string{""}, knownRoles...)
-	if m.runPreviewRoleIdx >= 0 && m.runPreviewRoleIdx < len(roles) {
-		scope.AuthorAssociation = roles[m.runPreviewRoleIdx]
+	if err := store.ValidateModelTransition(m.cfgBase, cfg); err != nil {
+		return runPreview{}, fieldConfigError("model", err)
+	}
+	return resolveRunPreview(cfg, m.sampleScope())
+}
+
+func (m *Model) sampleScope() store.RunScope {
+	scope := store.RunScope{RepoName: m.runPreviewRepo, Author: m.runPreviewAuthor}
+	if i := m.runPreviewRoleIdx - 1; i >= 0 && i < len(knownRoles) {
+		scope.AuthorAssociation = knownRoles[i]
 	}
 	return scope
 }
 
-func (m *Model) resolveRunPreview() (store.ResolvedRun, error) {
-	cfg, err := m.cfgForm.toConfig(m.cfgBase)
-	if err != nil {
-		return store.ResolvedRun{}, err
+type previewRow struct {
+	label, value, source string
+}
+
+func (m *Model) runPreviewRows(p runPreview) []previewRow {
+	row := func(key string, f previewField, value string) previewRow {
+		if f.Unknown != "" {
+			return previewRow{label: m.Text(key), value: m.Text(f.Unknown)}
+		}
+		return previewRow{label: m.Text(key), value: value, source: m.localizedResolutionSource(f.Source)}
 	}
-	return store.ResolveRunFor(cfg, m.runPreviewScope())
+	groups := m.Text("previewUncapped")
+	if n := store.IntensityMaxGroups(p.Intensity.Value); n > 0 {
+		groups = strconv.Itoa(n)
+	}
+	budget := p.Timeout.Value
+	if budget == "0s" {
+		budget = m.Text("cfgTimeoutNone")
+	}
+	model := p.Model.Value
+	if store.IsPoolSyntax(model) {
+		model = fmt.Sprintf(m.Text("previewPool"), model)
+	}
+	return []previewRow{
+		row("runPreviewModel", p.Model, model),
+		row("runPreviewEffort", p.Effort, m.effortValueLabel(p.Effort.Value)),
+		row("runPreviewPlan", p.Plan, m.planValueLabel(p.Plan.Value)),
+		row("previewGroups", p.Intensity, groups),
+		row("previewBudget", p.Timeout, budget),
+		row("previewIdle", p.IdleTimeout, p.IdleTimeout.Value),
+		row("previewJob", p.JobTimeout, p.JobTimeout.Value),
+	}
+}
+
+func (m *Model) runPreviewInputs(c *ui.Context, pal palette, roleKey string) {
+	ui.Row(c).FillWidth().Gap(8).Wrap().Children(func() {
+		uiField(c, m.Text("runPreviewRepo"), &m.runPreviewRepo, "owner/repo")
+		uiField(c, m.Text("runPreviewAuthor"), &m.runPreviewAuthor, "@login")
+	})
+
+	roles := append([]string{""}, knownRoles...)
+	if m.runPreviewRoleIdx < 0 || m.runPreviewRoleIdx >= len(roles) {
+		m.runPreviewRoleIdx = 0
+	}
+	roleLabels := make([]string, 0, len(roles))
+	for _, role := range roles {
+		if role == "" {
+			roleLabels = append(roleLabels, m.Text("runPreviewUnspecified"))
+		} else {
+			roleLabels = append(roleLabels, m.roleLabel(role))
+		}
+	}
+	ui.Column(c).FillWidth().Gap(5).Children(func() {
+		ui.Text(c, m.Text("runPreviewRole")).FontSize(12).Bold().TextColor(pal.TextMuted)
+		uiSegmented(c, &m.runPreviewRoleIdx, roleLabels, roleKey)
+	})
+
 }
 
 func (m *Model) runPreviewPanel(c *ui.Context, pal palette) {
@@ -654,52 +701,22 @@ func (m *Model) runPreviewPanel(c *ui.Context, pal palette) {
 				ui.Text(c, m.Text("runPreviewDirty")).FontSize(12).Bold().TextColor(pal.Warning)
 			}
 		})
-		ui.Row(c).FillWidth().Gap(8).Wrap().Children(func() {
-			uiField(c, m.Text("runPreviewRepo"), &m.runPreviewRepo, "owner/repo")
-			uiField(c, m.Text("runPreviewAuthor"), &m.runPreviewAuthor, "@login")
-		})
-
-		roles := append([]string{""}, knownRoles...)
-		if m.runPreviewRoleIdx < 0 || m.runPreviewRoleIdx >= len(roles) {
-			m.runPreviewRoleIdx = 0
+		m.runPreviewInputs(c, pal, "run-preview-role")
+		if m.routeAddOpen && routeHasOverrides(m.cfgForm.newRouteDraft()) {
+			ui.Text(c, m.Text("routePendingPreview")).FontSize(12).TextColor(pal.Warning)
 		}
-		roleLabels := make([]string, 0, len(roles))
-		for _, role := range roles {
-			if role == "" {
-				roleLabels = append(roleLabels, m.Text("runPreviewUnspecified"))
-			} else {
-				roleLabels = append(roleLabels, m.roleLabel(role))
-			}
-		}
-		ui.Column(c).FillWidth().Gap(5).Children(func() {
-			ui.Text(c, m.Text("runPreviewRole")).FontSize(12).Bold().TextColor(pal.TextMuted)
-			uiSegmented(c, &m.runPreviewRoleIdx, roleLabels, "run-preview-role")
-		})
-
 		resolved, err := m.resolveRunPreview()
 		if err != nil {
 			ui.Text(c, firstLine(err.Error())).FontSize(12).TextColor(pal.Danger).MaxLines(3)
 			return
 		}
-		rows := []struct {
-			label, value, source string
-		}{
-			{m.Text("runPreviewModel"), resolved.Model, resolved.ModelExplain},
-			{m.Text("runPreviewEffort"), m.effortValueLabel(resolved.Effort), resolved.EffortSource},
-			{m.Text("runPreviewIntensity"), m.intensityValueLabel(resolved.Intensity), resolved.IntensitySource},
-			{m.Text("runPreviewPlan"), m.planValueLabel(resolved.Plan), resolved.PlanSource},
-		}
-		for _, row := range rows {
-			row := row
-			value := strings.TrimSpace(row.value)
-			if value == "" {
-				value = "—"
-			}
+		m.routeComparison(c, pal, resolved)
+		for _, row := range m.runPreviewRows(resolved) {
 			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, row.label).FontSize(12).Bold().TextColor(pal.TextMuted).Width(104)
-				ui.Text(c, value).FontSize(12).Bold().TextColor(pal.Text).Grow(1).MinWidth(0).MaxLines(1).Ellipsis("...")
-				if source := m.localizedResolutionSource(row.source); source != "" {
-					ui.Text(c, source).FontSize(12).TextColor(pal.TextDim).MaxWidthPercent(45).MaxLines(1).Ellipsis("...")
+				ui.Text(c, row.label).FontSize(12).Bold().TextColor(pal.TextMuted).Width(106).MaxLines(2)
+				ui.Text(c, row.value).FontSize(12).Bold().TextColor(pal.Text).Grow(1).MinWidth(0).MaxLines(2).Ellipsis("...")
+				if row.source != "" {
+					ui.Text(c, row.source).FontSize(12).TextColor(pal.TextDim).MaxWidthPercent(38).MaxLines(2).Ellipsis("...")
 				}
 			})
 		}
@@ -720,6 +737,9 @@ func (m *Model) configRoutesSection(c *ui.Context, pal palette) {
 				ui.Spacer(c)
 				if uiButtonSmall(c, "+ "+m.Text("routeAddToggle"), btnSecondary).Clicked() {
 					m.routeAddOpen = !m.routeAddOpen
+					if !m.routeAddOpen {
+						delete(m.routeEditing, "route-new:advanced")
+					}
 				}
 			})
 			ui.Text(c, m.Text("routesSectionHint")).FontSize(12).TextColor(pal.TextMuted).MaxLines(3)
@@ -728,6 +748,10 @@ func (m *Model) configRoutesSection(c *ui.Context, pal palette) {
 				ui.Text(c, m.Text("routesEmpty")).FontSize(12).TextColor(pal.TextMuted)
 			}
 
+			var choices routeChoices
+			if m.routeAddOpen || len(m.routeEditing) > 0 {
+				choices = m.routeChoices()
+			}
 			moveFrom, moveTo := -1, -1
 			removeIdx := -1
 			for i := range m.cfgForm.Routes {
@@ -742,7 +766,7 @@ func (m *Model) configRoutesSection(c *ui.Context, pal palette) {
 						title = fmt.Sprintf("routes[%d]", idx)
 					}
 					ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
-						uiCodeChip(c, fmt.Sprintf("#%d %s", idx+1, title))
+						ui.Text(c, fmt.Sprintf("#%d %s", idx+1, title)).FontSize(12).Bold().TextColor(pal.Text).MaxWidthPercent(100).MaxLines(2).Ellipsis("...")
 						ui.Spacer(c)
 						if idx > 0 && uiButtonStyled(c, m.Text("poolMoveUp"), btnSecondary, 9, 3.5, 12.5).Clicked() {
 							moveFrom, moveTo = idx, idx-1
@@ -759,7 +783,9 @@ func (m *Model) configRoutesSection(c *ui.Context, pal palette) {
 								m.routeEditing = map[string]bool{}
 							}
 							if editing {
+								editing = false
 								delete(m.routeEditing, editKey)
+								delete(m.routeEditing, editKey+":advanced")
 							} else {
 								m.routeEditing[editKey] = true
 							}
@@ -769,61 +795,42 @@ func (m *Model) configRoutesSection(c *ui.Context, pal palette) {
 						}
 					})
 
-					ui.Text(c, m.routeSummary(*route)).FontSize(12).TextColor(pal.Text).MaxLines(3)
+					ui.Text(c, m.routeSummary(*route)).FontSize(12).TextColor(pal.Text)
 
+					m.routeWarning(c, pal, *route)
 					if editing {
-						reposCSV := strings.Join(route.Repos, ", ")
-						authorsCSV := strings.Join(route.Authors, ", ")
 						if uiField(c, m.Text("routeNameLabel"), &route.Name, "external-contributors").Changed() {
 							m.stageConfigEdit()
 						}
-						if uiField(c, m.Text("routeReposLabel"), &reposCSV, "my-org/*, !my-org/legacy-*").Changed() {
-							route.Repos = splitCSV(reposCSV)
-							m.stageConfigEdit()
-						}
-						if uiField(c, m.Text("routeAuthorsLabel"), &authorsCSV, "CONTRIBUTOR, @*bot*").Changed() {
-							route.Authors = splitCSV(authorsCSV)
-							m.stageConfigEdit()
-						}
-						m.routeRoleQuickChips(c, &authorsCSV, func(next string) {
-							route.Authors = splitCSV(next)
-							m.stageConfigEdit()
-						})
+						m.routeConditions(c, editKey, route, false, choices)
 						m.routeOverridesEditor(c, pal, fmt.Sprintf("route:%d", idx), &route.Model, &route.Intensity, &route.Effort, true)
 					}
 				})
 			}
 
 			if moveFrom >= 0 && moveTo >= 0 {
-				m.cfgForm.Routes[moveFrom], m.cfgForm.Routes[moveTo] = m.cfgForm.Routes[moveTo], m.cfgForm.Routes[moveFrom]
-				clear(m.routeEditing)
-				m.stageConfigEdit()
+				m.moveRoute(moveFrom, moveTo)
 			} else if removeIdx >= 0 {
-				m.cfgForm.Routes = append(m.cfgForm.Routes[:removeIdx], m.cfgForm.Routes[removeIdx+1:]...)
-				clear(m.routeEditing)
+				m.cfgForm.Routes = slices.Delete(m.cfgForm.Routes, removeIdx, removeIdx+1)
+				m.cfgForm.routeOriginalNames = slices.Delete(m.cfgForm.routeOriginalNames, removeIdx, removeIdx+1)
+				m.clearIndexedRouteEditors()
 				m.stageConfigEdit()
 			}
 
 			if m.routeAddOpen {
 				ui.Column(c).FillWidth().Padding(10, 12, 10, 12).Gap(8).Background(pal.SurfaceMuted).Radius(6).Children(func() {
-					if uiField(c, m.Text("routeNameLabel"), &m.cfgForm.NewRouteName, "external-contributors").Changed() {
+					r := m.cfgForm.newRouteDraft()
+					if uiField(c, m.Text("routeNameLabel"), &m.cfgForm.NewRouteName, r.Name).Changed() {
 						m.cfgEditRev++
 					}
-					if uiField(c, m.Text("routeReposLabel"), &m.cfgForm.NewRouteRepos, "my-org/*, !my-org/legacy-*").Changed() {
-						m.cfgEditRev++
-					}
-					if uiField(c, m.Text("routeAuthorsLabel"), &m.cfgForm.NewRouteAuthors, "CONTRIBUTOR, @*bot*").Changed() {
-						m.cfgEditRev++
-					}
-					m.routeRoleQuickChips(c, &m.cfgForm.NewRouteAuthors, func(next string) {
-						m.cfgForm.NewRouteAuthors = next
-						m.cfgEditRev++
-					})
+					m.routeConditions(c, "route-new", &r, true, choices)
+					m.routeWarning(c, pal, r)
 					m.routeOverridesEditor(c, pal, "route-new", &m.cfgForm.NewRouteModel, &m.cfgForm.NewRouteIntensity, &m.cfgForm.NewRouteEffort, false)
 					ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
 						ui.Spacer(c)
 						if uiButtonSmall(c, m.Text("cancel"), btnSecondary).Clicked() {
 							m.routeAddOpen = false
+							delete(m.routeEditing, "route-new:advanced")
 							m.cfgForm.NewRouteName = ""
 							m.cfgForm.NewRouteRepos = ""
 							m.cfgForm.NewRouteAuthors = ""
@@ -831,7 +838,7 @@ func (m *Model) configRoutesSection(c *ui.Context, pal palette) {
 							m.cfgForm.NewRouteIntensity = ""
 							m.cfgForm.NewRouteEffort = ""
 						}
-						if uiButtonSmall(c, "+ "+m.Text("routeCreateBtn"), btnPrimary).Clicked() {
+						if uiButtonSmall(c, "+ "+m.Text("routeCreateBtn"), btnPrimary).Disabled(!routeHasOverrides(r)).Clicked() {
 							m.saveNewRouteDraft()
 						}
 					})
@@ -861,31 +868,21 @@ func (m *Model) roleLabel(role string) string {
 	}
 }
 
-func (m *Model) routeRoleQuickChips(c *ui.Context, authorsCSV *string, onChange func(string)) {
-	ui.Row(c).FillWidth().Wrap().Gap(5).Children(func() {
-		for _, role := range knownRoles {
-			role := role
-			lbl := m.roleLabel(role)
-			active := hasCSVRole(*authorsCSV, role)
-			if uiButtonChoice(c, lbl, active).Clicked() {
-				next := toggleCSVRole(*authorsCSV, role)
-				*authorsCSV = next
-				onChange(next)
-			}
-		}
-	})
-}
-
 func (m *Model) routeOverridesEditor(c *ui.Context, pal palette, keyPrefix string, modelVal, intensityVal, effortVal *string, stagesChanges bool) {
+	changed := func() {
+		if stagesChanges {
+			m.stageConfigEdit()
+		} else {
+			m.cfgEditRev++
+		}
+	}
 	ui.Column(c).FillWidth().Gap(6).Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(6).Children(func() {
 			ui.Text(c, m.Text("routeModelLabel")).FontSize(12).Bold().TextColor(pal.TextMuted)
 			current := strings.TrimSpace(*modelVal)
-			if uiButtonChoice(c, m.Text("followDefault"), current == "").Clicked() && current != "" {
+			if uiButtonChoice(c, m.Text("routeInherit"), current == "").Clicked() && current != "" {
 				*modelVal = ""
-				if stagesChanges {
-					m.stageConfigEdit()
-				}
+				changed()
 			}
 			pickerKey := keyPrefix + ":model"
 			if uiButtonStyled(c, m.Text("modelChange"), btnSecondary, 9, 3.5, 12.5).Clicked() {
@@ -899,23 +896,19 @@ func (m *Model) routeOverridesEditor(c *ui.Context, pal palette, keyPrefix strin
 		if m.modelPickerOpen[pickerKey] {
 			m.modelPicker(c, pickerKey, *modelVal, true, func(next string) {
 				*modelVal = next
-				if stagesChanges {
-					m.stageConfigEdit()
-				}
+				changed()
 			})
 		}
 
 		intIdx := indexOfStr(intensityChoices, *intensityVal)
 		prevInt := intIdx
 		ui.Column(c).FillWidth().Gap(4).Children(func() {
-			ui.Text(c, m.Text("routeIntensityLabel")).FontSize(12).Bold().TextColor(pal.TextMuted)
+			ui.Text(c, m.Text("cfgIntensity")).FontSize(12).Bold().TextColor(pal.TextMuted)
 			uiSegmented(c, &intIdx, m.intensityChoiceLabels(), keyPrefix+":intensity")
 		})
 		if intIdx != prevInt {
 			*intensityVal = intensityChoice(intIdx)
-			if stagesChanges {
-				m.stageConfigEdit()
-			}
+			changed()
 		}
 
 		effIdx := indexOfStr(effortValues, *effortVal)
@@ -926,9 +919,7 @@ func (m *Model) routeOverridesEditor(c *ui.Context, pal palette, keyPrefix strin
 		})
 		if effIdx != prevEff {
 			*effortVal = effortValues[max(0, min(effIdx, len(effortValues)-1))]
-			if stagesChanges {
-				m.stageConfigEdit()
-			}
+			changed()
 		}
 	})
 }

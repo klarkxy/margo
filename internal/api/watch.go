@@ -73,7 +73,12 @@ func (h *Handler) registerWatch() {
 			writeConfigIssues(w, issues)
 			return
 		}
-		preview, err := h.engine.Snapshot().PreviewWatch(next, update.Revision)
+		snap := h.engine.Snapshot()
+		if snap.Readiness != "ready" || snap.Watch.ConfigRevision == "" {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "discovery is unavailable"})
+			return
+		}
+		preview, err := snap.PreviewWatch(next, update.Revision)
 		if err == store.ErrConfigConflict {
 			writeError(w, err)
 			return

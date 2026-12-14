@@ -51,13 +51,14 @@ type Client struct {
 }
 
 type APIError struct {
-	Method      string
-	Path        string
-	Status      int
-	Message     string
-	RetryAfter  time.Duration
-	RateLimited bool
-	ResetAt     time.Time
+	Method       string
+	Path         string
+	Status       int
+	Message      string
+	RetryAfter   time.Duration
+	RateLimited  bool
+	localReserve bool
+	ResetAt      time.Time
 }
 
 func (e *APIError) Error() string {
@@ -74,19 +75,21 @@ func (e *ReviewNotSentError) Error() string { return e.Err.Error() }
 func (e *ReviewNotSentError) Unwrap() error { return e.Err }
 
 type PR struct {
-	BaseRepo          string
-	Number            int
-	Title             string
-	Body              string
-	Author            string
-	AuthorAssociation string
-	State             string
-	Draft             bool
-	Locked            bool
-	HTMLURL           string
-	HeadSHA           string
-	BaseSHA           string
-	BaseRef           string
+	ReviewersKnown     bool
+	RequestedReviewers []string
+	BaseRepo           string
+	Number             int
+	Title              string
+	Body               string
+	Author             string
+	AuthorAssociation  string
+	State              string
+	Draft              bool
+	Locked             bool
+	HTMLURL            string
+	HeadSHA            string
+	BaseSHA            string
+	BaseRef            string
 }
 
 // Matches requires the target repository, never the fork that supplied the head.
@@ -107,6 +110,7 @@ func (pr PR) Pull() Pull {
 		Number: pr.Number, Title: pr.Title, Author: pr.Author, AuthorAssociation: pr.AuthorAssociation,
 		State: pr.State, HTMLURL: pr.HTMLURL, HeadSHA: pr.HeadSHA, BaseRef: pr.BaseRef,
 		Draft: pr.Draft, Locked: pr.Locked,
+		ReviewersKnown: pr.ReviewersKnown, RequestedReviewers: pr.RequestedReviewers,
 	}
 }
 
@@ -634,15 +638,16 @@ func (c *Client) do(ctx context.Context, method, path string, payload any, out a
 func (c *Client) GetPR(ctx context.Context, owner, repo string, number int) (PR, error) {
 	path := fmt.Sprintf("/repos/%s/%s/pulls/%d", url.PathEscape(owner), url.PathEscape(repo), number)
 	var payload struct {
-		Number            int    `json:"number"`
-		Title             string `json:"title"`
-		Body              string `json:"body"`
-		State             string `json:"state"`
-		Draft             bool   `json:"draft"`
-		Locked            bool   `json:"locked"`
-		HTMLURL           string `json:"html_url"`
-		AuthorAssociation string `json:"author_association"`
-		User              struct {
+		RequestedReviewers []reviewerPayload `json:"requested_reviewers"`
+		Number             int               `json:"number"`
+		Title              string            `json:"title"`
+		Body               string            `json:"body"`
+		State              string            `json:"state"`
+		Draft              bool              `json:"draft"`
+		Locked             bool              `json:"locked"`
+		HTMLURL            string            `json:"html_url"`
+		AuthorAssociation  string            `json:"author_association"`
+		User               struct {
 			Login string `json:"login"`
 		} `json:"user"`
 		Head struct {
@@ -660,7 +665,8 @@ func (c *Client) GetPR(ctx context.Context, owner, repo string, number int) (PR,
 		return PR{}, err
 	}
 	return PR{
-		BaseRepo:          payload.Base.Repo.FullName,
+		ReviewersKnown:     payload.RequestedReviewers != nil,
+		RequestedReviewers: reviewerLogins(payload.RequestedReviewers), BaseRepo: payload.Base.Repo.FullName,
 		Number:            payload.Number,
 		Title:             payload.Title,
 		Body:              payload.Body,
@@ -900,7 +906,8 @@ type Pull struct {
 	BaseRef            string    `json:"base_ref"`
 	Draft              bool      `json:"draft"`
 	Locked             bool      `json:"locked"`
-	RequestedReviewers []string  `json:"requested_reviewers,omitempty"`
+	ReviewersKnown     bool      `json:"reviewers_known"`
+	RequestedReviewers []string  `json:"requested_reviewers"`
 	UpdatedAt          time.Time `json:"updated_at"`
 }
 
@@ -911,9 +918,27 @@ type PullsPage struct {
 	Pulls []Pull `json:"pulls"`
 }
 
+// v1 lost the distinction between an absent reviewer field and explicit [].
+const PullsCacheVersion = 2
+
 type PullsCache struct {
 	Version int         `json:"version"`
 	Pages   []PullsPage `json:"pages"`
+}
+
+type reviewerPayload struct {
+	Login string `json:"login"`
+}
+
+func reviewerLogins(reviewers []reviewerPayload) []string {
+	if reviewers == nil {
+		return nil
+	}
+	out := make([]string, len(reviewers))
+	for i, reviewer := range reviewers {
+		out[i] = reviewer.Login
+	}
+	return out
 }
 
 type pullPayload struct {
@@ -934,29 +959,25 @@ type pullPayload struct {
 	Base struct {
 		Ref string `json:"ref"`
 	} `json:"base"`
-	RequestedReviewers []struct {
-		Login string `json:"login"`
-	} `json:"requested_reviewers"`
+	RequestedReviewers []reviewerPayload `json:"requested_reviewers"`
 }
 
 func pullFromPayload(payload pullPayload) Pull {
-	pull := Pull{
-		Number:            payload.Number,
-		Title:             payload.Title,
-		Author:            payload.User.Login,
-		AuthorAssociation: payload.AuthorAssociation,
-		State:             payload.State,
-		HTMLURL:           payload.HTMLURL,
-		HeadSHA:           payload.Head.SHA,
-		BaseRef:           payload.Base.Ref,
-		Draft:             payload.Draft,
-		Locked:            payload.Locked,
-		UpdatedAt:         payload.UpdatedAt,
+	return Pull{
+		ReviewersKnown:     payload.RequestedReviewers != nil,
+		RequestedReviewers: reviewerLogins(payload.RequestedReviewers),
+		Number:             payload.Number,
+		Title:              payload.Title,
+		Author:             payload.User.Login,
+		AuthorAssociation:  payload.AuthorAssociation,
+		State:              payload.State,
+		HTMLURL:            payload.HTMLURL,
+		HeadSHA:            payload.Head.SHA,
+		BaseRef:            payload.Base.Ref,
+		Draft:              payload.Draft,
+		Locked:             payload.Locked,
+		UpdatedAt:          payload.UpdatedAt,
 	}
-	for _, reviewer := range payload.RequestedReviewers {
-		pull.RequestedReviewers = append(pull.RequestedReviewers, reviewer.Login)
-	}
-	return pull
 }
 
 func linkNext(header http.Header) string {
@@ -977,13 +998,13 @@ func linkNext(header http.Header) string {
 
 func (c *Client) ListOpenPulls(ctx context.Context, owner, repo string, cache PullsCache) ([]Pull, PullsCache, error) {
 	inputCache := cache
-	if cache.Version != 1 {
+	if cache.Version != PullsCacheVersion {
 		cache = PullsCache{}
 	}
 	path := fmt.Sprintf("/repos/%s/%s/pulls?state=open&per_page=100", url.PathEscape(owner), url.PathEscape(repo))
 	var pulls []Pull
 	seen := map[int]bool{}
-	updated := PullsCache{Version: 1}
+	updated := PullsCache{Version: PullsCacheVersion}
 	for pageIndex := 0; path != ""; pageIndex++ {
 		headers := map[string]string{}
 		var cached PullsPage
@@ -992,7 +1013,7 @@ func (c *Client) ListOpenPulls(ctx context.Context, owner, repo string, cache Pu
 			candidate := cache.Pages[pageIndex]
 			valid := candidate.ETag != "" && candidate.Path == path && nextPage(candidate.Next, pageIndex+2) && (candidate.Next == "") == (pageIndex+1 == len(cache.Pages))
 			for _, pull := range candidate.Pulls {
-				if pull.Number == 0 || pull.HeadSHA == "" {
+				if pull.Number == 0 || pull.HeadSHA == "" || pull.ReviewersKnown != (pull.RequestedReviewers != nil) {
 					valid = false
 					break
 				}

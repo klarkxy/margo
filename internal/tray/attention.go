@@ -80,7 +80,7 @@ func attentionItems(groups []RepoGroup, access []gh.RepoAccess) []Attention {
 	for _, group := range groups {
 		for _, item := range group.Items {
 			key := prKeyForParts(item.Repo, item.Number)
-			if seen[key] {
+			if seen[key] || closedForInbox(item.View) {
 				continue
 			}
 			entry := Attention{Repo: item.Repo, Number: item.Number, Item: item}
