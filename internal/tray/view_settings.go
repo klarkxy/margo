@@ -956,21 +956,8 @@ func (m *Model) configSubPublish(c *ui.Context, cfgSnap api.ConfigSnapshot) {
 			drawPanel(p, r, pal.Surface, pal.Border)
 		}).
 		Children(func() {
-			autoPost := m.cfgForm.WatchAutoPost
-			if uiSwitch(c, &autoPost, m.Text("cfgAutoPost")).Changed() {
-				if autoPost && !cfgSnap.Config.Watch.AutoPost {
-					if action := m.prepareAutoPostConfirmation(); action != nil {
-						m.Run(action)
-					}
-				} else {
-					m.cfgForm.WatchAutoPost = autoPost
-					m.stageConfigEdit()
-				}
-			}
-			ui.Text(c, fmt.Sprintf(m.Text("cfgAutoPostDesc"), activeUser)).FontSize(12).TextColor(pal.TextMuted)
-			if m.cfgForm.WatchAutoPost != cfgSnap.Config.Watch.AutoPost {
-				ui.Text(c, m.Text("cfgAutoPostPendingOff")).FontSize(12).Bold().TextColor(pal.Danger).MaxLines(3)
-			}
+			m.autoPostControls(c, cfgSnap.Config.Watch.AutoPost)
+			ui.Text(c, fmt.Sprintf(m.Text("cfgAutoPostDesc"), activeUser)).FontSize(12).TextColor(pal.TextMuted).MaxLines(3)
 		})
 
 	ui.Column(c).
