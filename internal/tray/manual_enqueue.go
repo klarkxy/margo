@@ -20,6 +20,7 @@ type manualInput struct {
 	enqueueFull, enqueueOverridesOpen     bool
 	autoRepo, requireRepoChoice           bool
 	manualRepoLogin, manualRepoQuery      string
+	pendingAutoRepo                       string
 }
 
 func (m *Model) openManualOverrides(item PRItem) {
@@ -185,7 +186,7 @@ func (m *Model) manualRepoChoices(cfg store.Config, raw string, busy bool) ([]ap
 	if !isPositiveDigits(strings.TrimPrefix(raw, "#")) {
 		if !busy {
 			m.selectedEnqRepo, m.autoRepo, m.requireRepoChoice = "", false, false
-			m.manualRepoLogin, m.manualRepoQuery = "", ""
+			m.manualRepoLogin, m.manualRepoQuery, m.pendingAutoRepo = "", "", ""
 		}
 		return nil, discoveryRead{}
 	}
@@ -194,7 +195,7 @@ func (m *Model) manualRepoChoices(cfg store.Config, raw string, busy bool) ([]ap
 	changed := login != "" && m.manualRepoLogin != "" && !strings.EqualFold(login, m.manualRepoLogin)
 	if changed || discoveryDenied(d.err) {
 		m.selectedEnqRepo, m.autoRepo, m.manualRepoQuery = "", false, ""
-		m.requireRepoChoice = true
+		m.requireRepoChoice, m.pendingAutoRepo = true, ""
 	}
 	if login != "" {
 		m.manualRepoLogin = login
@@ -202,6 +203,17 @@ func (m *Model) manualRepoChoices(cfg store.Config, raw string, busy bool) ([]ap
 	if busy {
 		return repos, d
 	}
+	// An unavailable shortcut must not be submittable. Retain the old name
+	// only as a guard: a new unique repository is not the same target.
+	authoritative := d.err == nil && d.inventory.State == "complete" && (login != "" || m.manualRepoLogin == "") ||
+		missingWatchRoute(d.err) && m.manualRepoLogin == ""
+	if m.pendingAutoRepo != "" && m.selectedEnqRepo == "" {
+		if !authoritative {
+			return repos, d
+		}
+		m.selectedEnqRepo, m.autoRepo = m.pendingAutoRepo, true
+	}
+	m.pendingAutoRepo = ""
 	if m.selectedEnqRepo != "" && !m.autoRepo {
 		for _, r := range repos {
 			if strings.EqualFold(r.Name, m.selectedEnqRepo) {
@@ -227,7 +239,12 @@ func (m *Model) manualRepoChoices(cfg store.Config, raw string, busy bool) ([]ap
 		}
 	}
 	if m.selectedEnqRepo != "" {
-		m.selectedEnqRepo, m.autoRepo, m.requireRepoChoice = "", false, true
+		if m.autoRepo && !authoritative {
+			m.pendingAutoRepo = m.selectedEnqRepo
+		} else {
+			m.requireRepoChoice = true
+		}
+		m.selectedEnqRepo, m.autoRepo = "", false
 	}
 	return repos, d
 }

@@ -138,6 +138,10 @@ func (m *Model) inventoryList(c *ui.Context, pal palette, d discoveryRead, acces
 		row := editors[key]
 		row.Inventory = true
 		openKey := "inventory:" + key
+		// Keep the editor mounted after cfgField consumes the one-shot focus request.
+		if m.focusConfigKey == "repo.path."+key {
+			m.SetExpanded(openKey, true)
+		}
 		expanded := m.IsExpanded(openKey) || m.editingRepoPaths[key] || len(row.ConfigIndices) > 1
 		ui.Column(c).Key(openKey).FillWidth().Padding(12, 16, 12, 16).Gap(6).Draw(func(p *ui.Painter, r ui.Rect) { drawPanel(p, r, pal.Surface, pal.Border) }).Children(func() {
 			ui.Row(c).FillWidth().Gap(8).Wrap().AlignItems(ui.Center).Children(func() {
@@ -344,7 +348,7 @@ func (m *Model) discoverySetup(online bool, snap api.ConfigSnapshot, rows []repo
 	case !online:
 		step.Detail = m.Text("serviceOffline")
 	case missingWatchRoute(d.err):
-		step.Done = watched || explicit
+		step.Done = watched || explicit || owners
 	case d.err != nil:
 		step.Detail = m.Text("discoverySetupFailed")
 	case inv.State == "" && !owners && (explicit || watched):

@@ -82,9 +82,13 @@ const (
 
 func issueRepo(r api.WatchRepo) bool {
 	denied := func(state string) bool { return state == "no_access" || state == "pending_invitation" }
-	return r.ErrorCode != nil || r.AutoHoldReason != "" || r.ScopeReason == "config_conflict" ||
+	// A paused or newly invalidated scan can carry historical counts and a
+	// verification hold without any failed read or actionable error.
+	pending := r.Scan == "not_attempted" && r.ErrorCode == nil
+	hold := r.AutoHoldReason != "" && !(pending && r.AutoHoldReason == "scan_unverified")
+	return r.ErrorCode != nil || hold || r.ScopeReason == "config_conflict" ||
 		denied(r.ReadPulls) || denied(r.WriteReview) || slices.Contains(r.Sources, "invitation") ||
-		r.Scan == "blocked" || r.Scan == "failed" || r.Scan == "rate_limited" || (r.InScope && r.Stale)
+		r.Scan == "blocked" || r.Scan == "failed" || r.Scan == "rate_limited" || (r.InScope && r.Stale && !pending)
 }
 
 type inventorySelection struct {
