@@ -360,6 +360,13 @@ func main() {
 			TitleBarStyle: mygo.TitleBarHidden, HideWindowButtons: true, Hidden: true,
 			Content: ui.View(model.View),
 		})
+		model.PickRepoDirectory = func(name string) (string, error) {
+			paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: win, Title: name, Directory: true})
+			if err != nil || len(paths) == 0 {
+				return "", err
+			}
+			return paths[0], nil
+		}
 		model.WindowControls = &trayapp.WindowControls{
 			Minimize: win.Minimize,
 			ToggleMaximize: func() {

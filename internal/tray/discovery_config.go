@@ -156,15 +156,18 @@ func (m *Model) roleMode(c *ui.Context, pal palette) {
 
 func (m *Model) addRepoDraft() error {
 	f := &m.cfgForm
-	name := strings.TrimSpace(f.NewRepoName)
+	name := pickerRepoName(f.NewRepoName)
 	if !store.ValidRepoName(name) {
-		return fmt.Errorf("expected GitHub owner/repo")
+		return fmt.Errorf("%s", m.Text("pickerInvalid"))
 	}
 	m.clearRepoQuery()
 	if len(store.RepoIndices(store.Config{Repos: f.Repos}, name)) > 0 {
 		m.repoQuery = name
 	} else {
-		r := store.RepoConfig{Name: name, Path: strings.TrimSpace(f.NewRepoPath)}
+		r := store.RepoConfig{Name: name}
+		if f.newRepoNeedsPath(name) {
+			r.Path = strings.TrimSpace(f.NewRepoPath)
+		}
 		switch f.NewRepoMode {
 		case 1:
 			r.SetWatchMode(store.RepoWatchInclude)
@@ -172,13 +175,12 @@ func (m *Model) addRepoDraft() error {
 			r.SetWatchMode(store.RepoWatchExclude)
 		}
 		if f.repoNeedsPath(r) {
-			return fmt.Errorf("watched repository requires a local path")
+			return fmt.Errorf("%s", m.Text("cfgRepoPathNeeded"))
 		}
 		f.Repos = append(f.Repos, r)
 		m.stageConfigEdit()
 	}
-	f.NewRepoName = ""
-	f.NewRepoPath = ""
+	f.NewRepoName, f.NewRepoPath, f.NewRepoMode = "", "", 0
 	m.manualRepoOpen = false
 	return nil
 }
