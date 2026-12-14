@@ -67,15 +67,21 @@ func (e *Engine) hasRecentFailure(pr *prState, now time.Time) bool {
 	return view != nil && view.Publish != nil && view.Publish.Status == "failed"
 }
 
+type probeCandidate struct {
+	key       state.PRKey
+	localWork bool
+}
+
 // Freeze work and versions on the actor. The background poll never reads e.prs.
-func (e *Engine) probeSnapshot(now time.Time) ([]state.PRKey, map[state.PRKey]pullVersion) {
+func (e *Engine) probeSnapshot(now time.Time) ([]probeCandidate, map[state.PRKey]pullVersion) {
 	for _, key := range e.book.Keys() {
 		if e.hasOpenWork(key) {
 			e.pr(key)
 		}
 	}
 	versions := make(map[state.PRKey]pullVersion, len(e.prs))
-	var keys []state.PRKey
+	var keys []probeCandidate
+	scopes := make(map[string]policy.RepoScope)
 	for key, pr := range e.prs {
 		versions[key] = e.pullVersion(key)
 		if pr.obs != nil && pr.obs.State == "closed" {
@@ -84,12 +90,22 @@ func (e *Engine) probeSnapshot(now time.Time) ([]state.PRKey, map[state.PRKey]pu
 			}
 			continue
 		}
-		if pr.obs != nil || pr.running != nil || pr.verificationPending || e.hasOpenWork(key) || e.hasRecentFailure(pr, now) {
-			keys = append(keys, key)
+		repo := key.FullName()
+		scope, ok := scopes[repo]
+		if !ok {
+			scope = e.watcher.Scope(e.cfg, repo)
+			scopes[repo] = scope
+		}
+		if scope.Blocked {
+			continue
+		}
+		local := pr.running != nil || pr.verificationPending || e.hasOpenWork(key) || e.hasRecentFailure(pr, now)
+		if local || (pr.obs != nil && scope.Watched) {
+			keys = append(keys, probeCandidate{key: key, localWork: local})
 		}
 	}
 	sort.Slice(keys, func(i, j int) bool {
-		a, b := keys[i], keys[j]
+		a, b := keys[i].key, keys[j].key
 		if x, y := e.prs[a].lastProbe, e.prs[b].lastProbe; !x.Equal(y) {
 			return x.Before(y)
 		}
@@ -101,10 +117,13 @@ func (e *Engine) probeSnapshot(now time.Time) ([]state.PRKey, map[state.PRKey]pu
 	return keys, versions
 }
 
-func missingPulls(result watch.Result, candidates []state.PRKey) []state.PRKey {
+func missingPulls(result watch.Result, candidates []probeCandidate) []state.PRKey {
+	listed := make(map[string]bool, len(result.Repos))
 	seen := make(map[state.PRKey]bool)
 	for _, res := range result.Repos {
-		if res.Skipped || res.Err != nil {
+		repo := store.RepoKey(res.Repo)
+		listed[repo] = !res.Skipped && res.Err == nil
+		if !listed[repo] {
 			continue
 		}
 		for _, p := range res.Pulls {
@@ -114,8 +133,17 @@ func missingPulls(result watch.Result, candidates []state.PRKey) []state.PRKey {
 		}
 	}
 	var missing []state.PRKey
-	for _, key := range candidates {
-		if !seen[key] {
+	for _, candidate := range candidates {
+		key := candidate.key
+		if seen[key] {
+			continue
+		}
+		// The inventory can change during Poll. Only real local work warrants
+		// a probe outside it. A failed, skipped or access-blocked watched list
+		// is not evidence that any individual PR went missing.
+		repo := key.FullName()
+		complete, attempted := listed[repo]
+		if complete || (!attempted && !result.Watched[repo] && candidate.localWork) {
 			missing = append(missing, key)
 		}
 	}
@@ -142,6 +170,18 @@ func (e *Engine) openRepos(now time.Time) map[string]bool {
 		}
 	}
 	return open
+}
+
+// A paused refresh can replace the discovery identity without passing
+// through handlePollResult. Neither checks nor invitations may follow it.
+func (e *Engine) clearReviewerFacts() {
+	for _, pr := range e.prs {
+		pr.invalidateChecks()
+		if pr.obs != nil {
+			pr.obs.ReviewersKnown = false
+			pr.obs.RequestedReviewers = nil
+		}
+	}
 }
 
 func (e *Engine) handlePollResult(ctx context.Context, result watch.Result, probed map[state.PRKey]watch.ProbedPR, err error, revision uint64, versions map[state.PRKey]pullVersion) {
@@ -172,6 +212,7 @@ func (e *Engine) handlePollResult(ctx context.Context, result watch.Result, prob
 	delete(e.loggedOnce, "poll")
 	if result.Me != "" {
 		if e.me != "" && !strings.EqualFold(e.me, result.Me) {
+			e.clearReviewerFacts()
 			e.scopeRevision++
 			e.me = result.Me
 			e.kickPoll(ctx)
@@ -236,6 +277,13 @@ func (e *Engine) handlePollResult(ctx context.Context, result watch.Result, prob
 	for _, repo := range result.Unwatched {
 		unwatchedSet[repo] = true
 	}
+	// The snapshot retries closed PRs without probing them again. Keep the
+	// reconciliation hold through repeated I/O failures and asynchronous ref cleanup.
+	for key, pr := range e.prs {
+		if pr.cleanup != nil && failed[key.FullName()] == nil {
+			failed[key.FullName()] = fmt.Errorf("close cleanup pending for %s", key)
+		}
+	}
 	openNow := e.openRepos(now)
 	e.watcher.ReconcileDone(watched, openNow, vanishedSet, unwatchedSet, failed)
 	e.watcher.RecordPoll(ctx, *outcome)
@@ -244,7 +292,7 @@ func (e *Engine) handlePollResult(ctx context.Context, result watch.Result, prob
 }
 
 func (e *Engine) hasOpenWork(key state.PRKey) bool {
-	return e.book.HasOpenDraft(key) || e.book.Request(key) != nil
+	return e.book.HasPendingDraft(key) || e.book.Request(key) != nil
 }
 
 func (e *Engine) observeOpenPull(key state.PRKey, pull gh.Pull, now time.Time) {
@@ -257,16 +305,16 @@ func (e *Engine) observeOpenPull(key state.PRKey, pull gh.Pull, now time.Time) {
 	}
 	pr.cleanup = nil
 	headSeen := now
-	reviewers := pull.RequestedReviewers
-	if pr.obs != nil {
-		if strings.EqualFold(pr.obs.HeadSHA, pull.HeadSHA) && !pr.obs.HeadSeenAt.IsZero() {
+	reviewers, known := pull.RequestedReviewers, pull.ReviewersKnown
+	if pr.obs != nil && pr.obs.State == "open" && strings.EqualFold(pr.obs.HeadSHA, pull.HeadSHA) {
+		if !pr.obs.HeadSeenAt.IsZero() {
 			headSeen = pr.obs.HeadSeenAt
 		}
-		if reviewers == nil {
-			reviewers = pr.obs.RequestedReviewers
+		if !known && pr.obs.ReviewersKnown {
+			reviewers, known = pr.obs.RequestedReviewers, true
 		}
-	}
-	if pr.obs == nil || pr.obs.State != "open" || !strings.EqualFold(pr.obs.HeadSHA, pull.HeadSHA) {
+	} else {
+		pr.invalidateChecks()
 		pr.gen++
 	}
 	pr.obs = &policy.Observation{
@@ -275,6 +323,7 @@ func (e *Engine) observeOpenPull(key state.PRKey, pull gh.Pull, now time.Time) {
 		Locked:             pull.Locked,
 		Author:             pull.Author,
 		AuthorAssociation:  pull.AuthorAssociation,
+		ReviewersKnown:     known,
 		RequestedReviewers: reviewers,
 		HeadSHA:            pull.HeadSHA,
 		HeadSeenAt:         headSeen,
@@ -318,7 +367,7 @@ func (e *Engine) closePull(key state.PRKey) error {
 	pr.verificationReason = ""
 	pr.obs = &policy.Observation{State: "closed"}
 	pr.decision = policy.Decision{Action: policy.ActionIdle, Reason: policy.ReasonClosed}
-	pr.checks = nil
+	pr.invalidateChecks()
 	pr.dirty = true
 	if pr.running != nil && (pr.running.cause == "" || pr.running.cause == causeSuperseded) {
 		pr.running.cause = causeStopped

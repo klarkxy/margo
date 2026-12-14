@@ -11,18 +11,18 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
-// Count what Apply would actually submit. If a number cannot be parsed,
-// set that field aside in a scratch projection so other changes can still
-// be inspected and undone. Never repair the live draft this way.
+// Temporarily set aside invalid fields in a scratch projection so other
+// changes can still be inspected and undone. A preexisting scope problem
+// is not itself a new edit. Apply always validates the untouched live draft.
 func (m *Model) pendingConfigFields() []string {
-	draft := m.cfgForm
+	draft, base := m.cfgForm, m.cfgBase
 	var invalid []string
 	for key := range draft.emptyLimits {
 		invalid = append(invalid, key)
 	}
 	draft.emptyLimits = nil
 	for {
-		fields, err := draft.changedFields(m.cfgBase)
+		fields, err := draft.changedFields(base)
 		if err == nil {
 			if len(invalid) == 0 {
 				return fields
@@ -34,6 +34,30 @@ func (m *Model) pendingConfigFields() []string {
 		var e *configFieldError
 		if !errors.As(err, &e) || slices.Contains(invalid, e.field) {
 			return invalid
+		}
+		switch {
+		case e.field == "watch.authors":
+			original := newConfigForm(base)
+			if draft.WatchAuthors != original.WatchAuthors || draft.UseDefaultAuthors != original.UseDefaultAuthors || draft.ConfirmRoleRepair {
+				invalid = append(invalid, e.field)
+			}
+			base.Watch.Authors = nil
+			draft.WatchAuthors = strings.Join(store.DefaultWatchAuthors(), ", ")
+			draft.UseDefaultAuthors, draft.ConfirmRoleRepair = true, false
+			continue
+		case e.field == "watch.owners":
+			if draft.WatchOwners != strings.Join(base.Watch.Owners, ", ") || draft.ConfirmOwnerRepair {
+				invalid = append(invalid, e.field)
+			}
+			base.Watch.Owners = nil
+			draft.WatchOwners, draft.ConfirmOwnerRepair = "", false
+			continue
+		case strings.HasPrefix(e.field, "repos["):
+			if !slices.Equal(draft.Repos, base.Repos) {
+				invalid = append(invalid, "repos")
+			}
+			base.Repos, draft.Repos = nil, nil
+			continue
 		}
 		invalid = append(invalid, e.field)
 		switch e.field {
@@ -126,12 +150,19 @@ func (m *Model) configChange(key string, b *configForm) draftChange {
 		if m.cfgBase.Watch.Authors == nil {
 			change.from = m.Text("cfgEffortAuto") + " · " + b.WatchAuthors
 		}
-		if f.WatchAuthors == "" {
+		if f.usesDefaultAuthors() {
+			change.to = m.Text("cfgEffortAuto") + " · " + f.WatchAuthors
+		} else if f.WatchAuthors == "" {
 			change.to = m.Text("cfgEmpty")
+		}
+		change.undo = func() {
+			f.WatchAuthors, f.UseDefaultAuthors, f.ConfirmRoleRepair = b.WatchAuthors, b.UseDefaultAuthors, b.ConfirmRoleRepair
 		}
 		return change
 	case "watch.owners":
-		return text("cfgOwners", b.WatchOwners, &f.WatchOwners)
+		change := text("cfgOwners", b.WatchOwners, &f.WatchOwners)
+		change.undo = func() { f.WatchOwners, f.ConfirmOwnerRepair = b.WatchOwners, b.ConfirmOwnerRepair }
+		return change
 	case "watch.who":
 		return choice("cfgWho", b.WatchWhoIdx, &f.WatchWhoIdx, []string{m.Text("whoMine"), m.Text("whoReq"), m.Text("whoAll")})
 	case "logs.keep_days":
@@ -159,7 +190,11 @@ func (m *Model) configChange(key string, b *configForm) draftChange {
 	case "models":
 		return group("cfgModelOverrides", b.Models, f.Models, func() { f.Models = b.Models })
 	case "routes":
-		return group("routesTab", b.Routes, f.Routes, func() { f.Routes = b.Routes; clear(m.routeEditing) })
+		return group("routesTab", b.Routes, f.Routes, func() {
+			f.Routes = b.Routes
+			f.routeOriginalNames = b.routeOriginalNames
+			clear(m.routeEditing)
+		})
 	case "repos":
 		return group("cfgReposSec", b.Repos, f.Repos, func() { f.Repos = b.Repos; clear(m.editingRepoPaths) })
 	}
@@ -219,7 +254,7 @@ func (m *Model) repoChange(key string, before []store.RepoConfig) draftChange {
 	f := &m.cfgForm
 	name := strings.TrimPrefix(key, "repos.")
 	index := func(rows []store.RepoConfig, id string) int {
-		return slices.IndexFunc(rows, func(r store.RepoConfig) bool { return repoDraftKey(r.Name) == id })
+		return slices.IndexFunc(rows, func(r store.RepoConfig) bool { return store.RepoKey(r.Name) == id })
 	}
 	if name == "order" {
 		var sorted []store.RepoConfig
@@ -232,12 +267,12 @@ func (m *Model) repoChange(key string, before []store.RepoConfig) draftChange {
 			return strings.Join(list, ", ")
 		}
 		for _, r := range before {
-			if i := index(after, repoDraftKey(r.Name)); i >= 0 {
+			if i := index(after, store.RepoKey(r.Name)); i >= 0 {
 				sorted = append(sorted, after[i])
 			}
 		}
 		for i, r := range after {
-			if index(before, repoDraftKey(r.Name)) >= 0 && len(sorted) > 0 {
+			if index(before, store.RepoKey(r.Name)) >= 0 && len(sorted) > 0 {
 				after[i], sorted = sorted[0], sorted[1:]
 			}
 		}
@@ -246,8 +281,7 @@ func (m *Model) repoChange(key string, before []store.RepoConfig) draftChange {
 	a, z := index(before, name), index(f.Repos, name)
 	if a < 0 && z >= 0 {
 		return draftChange{m.Text("cfgReposSec"), "–", f.Repos[z].Name, func() {
-			delete(m.editingRepoPaths, name)
-			f.Repos = slices.Delete(f.Repos, z, z+1)
+			m.deleteRepoRule(z)
 		}}
 	}
 	if a >= 0 && z < 0 {
@@ -256,7 +290,7 @@ func (m *Model) repoChange(key string, before []store.RepoConfig) draftChange {
 			// rows have also been deleted.
 			pos := len(f.Repos)
 			for _, next := range before[a+1:] {
-				if i := index(f.Repos, repoDraftKey(next.Name)); i >= 0 {
+				if i := index(f.Repos, store.RepoKey(next.Name)); i >= 0 {
 					pos = i
 					break
 				}

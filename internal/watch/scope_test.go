@@ -84,6 +84,7 @@ func TestDiscovery_T08ScopeReasons(t *testing.T) {
 		{RepoFacts{Listed: true}, "owner", true},
 		{RepoFacts{Blocked: true, PreviouslyInScope: true}, "retained_blocked", true},
 		{RepoFacts{Blocked: true, Invitation: true}, "invitation_only", false},
+		{RepoFacts{Blocked: true, PreviouslyInScope: true, Invitation: true}, "invitation_only", false},
 		{RepoFacts{Blocked: true, PreviouslyInScope: true, RenamedTo: "a/b", History: true}, "not_listed", false},
 		{RepoFacts{Blocked: true, PreviouslyInScope: true, ExcludedFromOwnerWatch: true, History: true}, "not_listed", false},
 		{RepoFacts{}, "pending_discovery", false},

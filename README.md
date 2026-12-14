@@ -131,6 +131,8 @@ margo config explain --repo my-org/service --author guest-dev --role CONTRIBUTOR
 
 GitHub credentials are required only for `margo pr`, `margo post`, `margo serve`, and `margo-tray`. When `github.user` is unset, Margo uses `GH_TOKEN`, `GITHUB_TOKEN`, or `gh auth token`. When `github.user` is set, Margo uses only `gh auth token --hostname github.com --user <user>`, and changing `github.user` requires restarting the service.
 
+For automatic screening, omitted or null `watch.authors` uses `OWNER`, `MEMBER` and `COLLABORATOR`. `CONTRIBUTOR` is valid but not a default. An explicit empty list matches nobody. An unknown role or surrounding whitespace pauses automatic screening until the list is corrected and confirmed; the tray never silently drops a role.
+
 ## Usage
 
 ```sh
@@ -159,6 +161,8 @@ Run `margo --help` for subcommands and flags, and `margo config explain` for eff
 Key invariants:
 
 - Reviews persist two-tier checkpoints keyed by input fingerprint (`survey`, `planner`, per-direction or per-group `reviewer`, and `recheck` stages, plus intra-agent turn state on the same model endpoint). Interrupted runs, transient retries, `margo serve` restarts, and `@pool` failovers resume from completed work automatically; pass `--fresh` on `margo review`, `margo pr`, or `margo jobs retry` to start from scratch, and any diff change invalidates old checkpoints automatically.
+- With `watch.wait_for_checks` enabled, automatic reviews distinguish a confirmed empty CI result from an unreadable one (including 403/404). Failed or unreadable checks block the review. The same head is rechecked with exponential backoff for up to 24 hours in the running service, starting at the watch interval and doubling up to an hour. Longer configured intervals and rate-limit delays are respected. Pausing suspends these reads. After retries end, request a manual review or push a new commit. Confirmed pending CI retains its separate 30-minute wait from first seeing the head.
+- `watch.who: requested` tracks individual reviewer requests, not team membership. If eligibility is lost before auto-post, the draft stays local. Restoring the request does not automatically repost an existing draft.
 - Manual reviews save local drafts only. Only watch-triggered reviews auto-post when `watch.auto_post` is enabled, and incomplete drafts (where any scheduled agent failed or timed out after exhausting retries) skip auto-post and stay open locally for manual inspection.
 - If a draft is marked reconciliation pending after an interrupted publish, run `margo post <draft-id> --reconcile` to look up the original review without posting a duplicate.
 - Stop `margo serve` and `margo-tray` and back up the state directory before upgrading. Verify the running build with `margo serve status`.

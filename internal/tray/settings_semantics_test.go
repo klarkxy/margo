@@ -61,6 +61,14 @@ func TestReviewLimitsAcrossTray(t *testing.T) {
 			m.Select("o/r", 7)
 			m.compactDetail = true
 			v.Frame()
+			visibleLabel(t, v, m.Text("manualAdjust"), 480, 750)
+			if err := v.Click(m.Text("manualAdjust")); err != nil {
+				t.Fatal(err)
+			}
+			v.Frame()
+			if m.enqueuePR != "o/r#7" || m.manualEnqueueForm().params() != (state.ReviewParams{}) {
+				t.Fatalf("opening the panel changed the target or inherited options: %+v", m.manualEnqueueForm())
+			}
 			visibleLabel(t, v, m.Text("cfgIntensity"), 480, 750)
 			for _, label := range m.intensityChoiceLabels() {
 				visibleLabel(t, v, label, 480, 750)

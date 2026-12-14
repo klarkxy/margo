@@ -363,7 +363,7 @@ func newFakePublisher() *fakePublisher {
 	}
 }
 
-func (p *fakePublisher) AutoPost(ctx context.Context, draftID string) state.Publication {
+func (p *fakePublisher) AutoPost(ctx context.Context, draftID string, allow func(gh.PR) bool) state.Publication {
 	p.mu.Lock()
 	pub := p.publication
 	gate := p.postGate

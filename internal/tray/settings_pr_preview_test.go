@@ -251,18 +251,21 @@ func TestPRPreviewDecisionUsesPolicyAndDiscoveryLabels(t *testing.T) {
 		if v.HasText(m.Text("prCurrent")+":") || v.HasText(m.Text("serviceUnknownVersion")) {
 			t.Errorf("%s empty action: %q", lang, v.Texts())
 		}
-		for _, reason := range []policy.Reason{"scan_unverified", "partial_discovery", "persistence_failed"} {
+		// Policy explanations take precedence over inventory labels. Codes
+		// unknown to both layers must remain localized, never shown raw.
+		for reason, key := range map[policy.Reason]string{
+			policy.ReasonScanUnverified:    "reason_scan_unverified",
+			policy.ReasonPartialDiscovery:  "reason_partial_discovery",
+			policy.ReasonPersistenceFailed: "reason_persistence_failed",
+			"config_conflict":              "discovery_config_conflict",
+			"future_hold":                  "serviceUnknownVersion",
+		} {
 			pr.Reason = reason
 			v.Frame()
-			want := m.Text("discovery_" + string(reason))
-			if want == "" || !v.HasText(m.Text("prCurrent")+": "+want) || v.HasText(string(reason)) {
+			want := m.Text(key)
+			if want == "" || !v.HasText(m.Text("prCurrent")+": "+want) || strings.Contains(strings.Join(v.Texts(), " "), string(reason)) {
 				t.Errorf("%s %s: %q", lang, reason, v.Texts())
 			}
-		}
-		pr.Reason = "future_hold"
-		v.Frame()
-		if !v.HasText(m.Text("prCurrent") + ": future_hold") {
-			t.Errorf("lost unknown reason: %q", v.Texts())
 		}
 	}
 }

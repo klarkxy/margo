@@ -204,3 +204,45 @@ func TestLimitKeyboardRestoreOriginal(t *testing.T) {
 	}
 	t.Fatal("Tab never reached the concurrency editor")
 }
+
+func TestTimeoutPresetRestoresInheritanceAfterEmptyInput(t *testing.T) {
+	m, client := phaseBFixture(t, store.DefaultConfig())
+	m.SetConfigSubPage(ConfigSubReview)
+	v := ui.NewTester(m.View, 1164, 900)
+	if err := v.Click("10m"); err != nil {
+		t.Fatal(err)
+	}
+	v.Frame()
+	checkDraftFields(t, m, "timeout")
+	editLimit(t, v, m.Text("cfgTimeout"), "")
+	if !m.cfgForm.emptyLimits["timeout"] {
+		t.Fatal("clearing text was treated as reset")
+	}
+	if err := v.Click(m.Text("cfgTimeoutNone")); err != nil {
+		t.Fatal(err)
+	}
+	v.Frame()
+	checkDraftFields(t, m)
+	if m.cfgForm.Timeout != "" || client.saveCalls != 0 {
+		t.Fatalf("preset undo pinned a literal or saved: %q calls=%d", m.cfgForm.Timeout, client.saveCalls)
+	}
+}
+
+func TestLimitUndoKeepsLegacyRoleGate(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Watch.Authors = []string{" owner "}
+	m, f := phaseBFixture(t, cfg)
+	m.SetConfigSubPage(ConfigSubPolling)
+	v := ui.NewTester(m.View, 1164, 900)
+	editLimit(t, v, m.Text("cfgConcurrency"), "")
+	if !m.cfgDirty || !m.cfgForm.emptyLimits["concurrency"] {
+		t.Fatal("cleared input not staged")
+	}
+	editLimit(t, v, m.Text("cfgConcurrency"), "2")
+	if m.cfgDirty || f.saveCalls != 0 {
+		t.Fatal("restoring original input should be clean without writing")
+	}
+	if _, err := m.cfgForm.toConfig(m.cfgBase); err == nil {
+		t.Fatal("undo bypassed the legacy role repair gate")
+	}
+}

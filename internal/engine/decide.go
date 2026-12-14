@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
@@ -27,13 +28,16 @@ func (e *Engine) reloadConfig() {
 		return
 	}
 	delete(e.loggedOnce, "config")
-	if !e.haveConfig || !reflect.DeepEqual(cfg, e.cfg) {
+	changed := !e.haveConfig || !reflect.DeepEqual(cfg, e.cfg)
+	if changed {
 		e.scopeRevision++
 	}
 	e.discovery.revision = revision
 	e.cfg = cfg
 	e.haveConfig = true
-	e.reconfigureWatch(previous, hadConfig)
+	if changed {
+		e.reconfigureWatch(previous, hadConfig)
+	}
 	settings, err := store.ResolveWatch(cfg)
 	if err != nil {
 		e.logOnce("settings", "resolve watch settings: %v", err)
@@ -178,43 +182,10 @@ func (e *Engine) applyDecision(pr *prState, d policy.Decision, now time.Time) {
 			})
 		})
 	}
-	if !e.shutdown && d.NeedChecks && pr.obs != nil && !pr.checksInFlight {
-		stale := pr.checks == nil || !strings.EqualFold(pr.checksSha, pr.obs.HeadSHA) ||
-			(e.settings.Interval > 0 && now.Sub(pr.checksAt) >= e.settings.Interval)
-		if stale {
-			pr.checksInFlight = true
-			key := pr.key
-			owner, repo := pr.key.Owner, pr.key.Repo
-			sha := pr.obs.HeadSHA
-			interval := e.settings.Interval
-			checksCtx := e.bgCtx
-			e.bgWG.Add(1)
-			go func() {
-				defer e.bgWG.Done()
-				stateOut, err := e.watcher.HeadChecks(checksCtx, interval, owner, repo, sha)
-				e.send(func() {
-					p, ok := e.prs[key]
-					if !ok {
-						return
-					}
-					p.checksInFlight = false
-					if e.shutdown {
-						return
-					}
-					logKey := "checks:" + key.String()
-					if err != nil {
-						if !errors.Is(err, context.Canceled) {
-							e.logOnce(logKey, "head checks %s: %v", key, err)
-						}
-					} else {
-						delete(e.loggedOnce, logKey)
-					}
-					p.checks = &policy.Checks{State: stateOut, Failed: err != nil}
-					p.checksSha = sha
-					p.checksAt = e.clock.Now()
-					e.decideAndDispatch([]state.PRKey{key})
-				})
-			}()
+	if !e.shutdown && !e.paused && d.NeedChecks && pr.obs != nil && pr.checksCancel == nil {
+		if pr.checks == nil || !strings.EqualFold(pr.checksSha, pr.obs.HeadSHA) ||
+			!now.Before(pr.checks.At.Add(policy.CheckInterval(e.settings.Interval))) {
+			e.fetchChecks(pr)
 		}
 	}
 	if d.Action == policy.ActionRun && !pr.ready {
@@ -224,6 +195,58 @@ func (e *Engine) applyDecision(pr *prState, d policy.Decision, now time.Time) {
 	if d.Action != policy.ActionRun {
 		pr.ready = false
 	}
+}
+
+func (pr *prState) invalidateChecks() {
+	pr.checks = nil
+	pr.cancelChecks()
+}
+
+// A pause cancels pending reads without forgetting a failed head or its backoff.
+func (pr *prState) cancelChecks() {
+	pr.checksEpoch++
+	if pr.checksCancel != nil {
+		pr.checksCancel()
+		pr.checksCancel = nil
+	}
+}
+
+func (e *Engine) fetchChecks(pr *prState) {
+	key, sha, me := pr.key, pr.obs.HeadSHA, e.me
+	epoch, interval := pr.checksEpoch, policy.CheckInterval(e.settings.Interval)
+	ctx, cancel := context.WithCancel(e.bgCtx)
+	pr.checksCancel = cancel
+	e.bgWG.Add(1)
+	go func() {
+		defer e.bgWG.Done()
+		defer cancel()
+		result, err := e.watcher.HeadChecks(ctx, interval, key.Owner, key.Repo, sha)
+		e.send(func() {
+			p := e.prs[key]
+			if e.shutdown || p != pr || p.checksEpoch != epoch {
+				return
+			}
+			p.checksCancel = nil
+			if !strings.EqualFold(me, e.me) || p.obs == nil || !strings.EqualFold(p.obs.HeadSHA, sha) {
+				e.decideAndDispatch([]state.PRKey{key})
+				return
+			}
+			logKey := "checks:" + key.String()
+			if err != nil {
+				if !errors.Is(err, context.Canceled) {
+					e.logOnce(logKey, "head checks %s: %v", key, err)
+				}
+				if p.checks != nil && strings.EqualFold(p.checksSha, sha) && p.checks.State == gh.ChecksFailed {
+					result = gh.ChecksFailed
+				}
+			} else {
+				delete(e.loggedOnce, logKey)
+			}
+			p.checks = policy.RecordChecks(p.checks, result, err, e.clock.Now())
+			p.checksSha = sha
+			e.decideAndDispatch([]state.PRKey{key})
+		})
+	}()
 }
 
 func (e *Engine) dispatch(now time.Time) {
