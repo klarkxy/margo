@@ -43,6 +43,7 @@ const (
 	ReasonScanUnverified      Reason = "scan_unverified"
 	ReasonNotWatched          Reason = "not_watched"
 	ReasonIdentityUnknown     Reason = "identity_unknown"
+	ReasonReviewersUnknown    Reason = "reviewers_unknown"
 	ReasonWhoMismatch         Reason = "who_mismatch"
 	ReasonDraftPR             Reason = "draft_pr"
 	ReasonAuthorNotAllowed    Reason = "author_not_allowed"
@@ -96,14 +97,19 @@ type Observation struct {
 	Draft, Locked      bool
 	Author             string
 	AuthorAssociation  string
+	ReviewersKnown     bool
 	RequestedReviewers []string
 	HeadSHA            string
 	HeadSeenAt         time.Time
 }
 
 type Checks struct {
-	State  gh.ChecksState
-	Failed bool
+	State          gh.ChecksState
+	Failed         bool      // query failed, not a failed CI conclusion
+	At             time.Time // last result or retryable lookup failure
+	Failures       int
+	FirstFailure   time.Time
+	RetryNotBefore time.Time
 }
 
 type DocFacts struct {
@@ -163,6 +169,58 @@ type Decision struct {
 const MaxRetries = 3
 const ChecksPendingLimit = 30 * time.Minute
 
+// CheckInterval keeps even an invalid/zero polling interval from busy-looping.
+func CheckInterval(interval time.Duration) time.Duration {
+	if interval <= 0 {
+		return time.Minute
+	}
+	return interval
+}
+
+// RecordChecks records consecutive failures for one head and identity only.
+// An API error never means GitHub confirmed the absence of checks.
+func RecordChecks(previous *Checks, result gh.ChecksState, err error, now time.Time) *Checks {
+	c := &Checks{State: result, Failed: err != nil, At: now}
+	if err == nil && result != gh.ChecksFailed {
+		return c
+	}
+	c.FirstFailure, c.Failures = now, 1
+	if previous != nil && previous.Failures > 0 {
+		c.FirstFailure, c.Failures = previous.FirstFailure, previous.Failures+1
+	}
+	var api *gh.APIError
+	if errors.As(err, &api) {
+		c.RetryNotBefore = now.Add(api.RetryAfter)
+		if api.RateLimited && api.ResetAt.After(c.RetryNotBefore) {
+			c.RetryNotBefore = api.ResetAt
+		}
+	}
+	return c
+}
+
+func (c *Checks) retryChecks(d Decision, now time.Time, interval time.Duration) Decision {
+	d.Action, d.Reason = ActionWait, ReasonChecksUnknown
+	if c.State == gh.ChecksFailed {
+		d.Reason = ReasonChecksFailed
+	}
+	delay := CheckInterval(interval)
+	for i := 1; i < c.Failures && delay < time.Hour; i++ {
+		delay = min(2*delay, time.Hour)
+	}
+	due := c.At.Add(delay)
+	if c.RetryNotBefore.After(due) {
+		due = c.RetryNotBefore
+	}
+	// Avoid polling a permanently failing head for the lifetime of the PR.
+	deadline := c.FirstFailure.Add(24 * time.Hour)
+	if !c.FirstFailure.IsZero() && (!now.Before(deadline) || !due.Before(deadline)) {
+		d.Action = ActionIdle
+		return d
+	}
+	d.At, d.NeedChecks = due, !now.Before(due)
+	return d
+}
+
 func matchesWho(in Input) bool {
 	if in.Pull == nil {
 		return false
@@ -173,7 +231,7 @@ func matchesWho(in Input) bool {
 	case "mine":
 		match = in.Me != "" && strings.EqualFold(in.Pull.Author, in.Me)
 	case "requested":
-		if in.Me != "" {
+		if in.Me != "" && in.Pull.ReviewersKnown {
 			for _, reviewer := range in.Pull.RequestedReviewers {
 				if strings.EqualFold(reviewer, in.Me) {
 					match = true
@@ -189,6 +247,10 @@ func matchesWho(in Input) bool {
 		match = true
 	}
 	return match
+}
+
+func reviewersUnknown(in Input) bool {
+	return in.Settings.Who == "requested" && !in.Pull.ReviewersKnown && !(in.Doc.Tracked && in.Doc.HasPostedDraft)
 }
 
 func whoNeedsIdentity(who string) bool {
@@ -307,6 +369,11 @@ func Decide(in Input) Decision {
 		head = in.Pull.HeadSHA
 		d.Tracked = matchesWho(in) || in.Doc.Tracked
 		d.Eligible = computeEligible(in)
+		// A new manual request or a repository hold must not keep an
+		// existing automatic attempt alive after an explicit revocation.
+		if in.Settings.Who == "requested" && in.Me != "" && in.Pull.ReviewersKnown && !matchesWho(in) {
+			d.Stop = StopWatch
+		}
 	}
 
 	if in.Pull != nil && in.Pull.State == "closed" {
@@ -382,6 +449,10 @@ func Decide(in Input) Decision {
 		d.Action, d.Reason = ActionWait, ReasonIdentityUnknown
 		return d
 	}
+	if reviewersUnknown(in) {
+		d.Action, d.Reason, d.Stop = ActionWait, ReasonReviewersUnknown, StopWatch
+		return d
+	}
 	if !d.Eligible {
 		d.Action = ActionIdle
 		d.Stop = StopWatch
@@ -426,6 +497,10 @@ func Decide(in Input) Decision {
 		return d
 	}
 
+	if in.Paused {
+		d.Action, d.Reason = ActionWait, ReasonPaused
+		return d
+	}
 	if in.Repo.AutoHoldReason != "" {
 		d.Action, d.Reason = ActionWait, Reason(in.Repo.AutoHoldReason)
 		return d
@@ -453,33 +528,21 @@ func Decide(in Input) Decision {
 				d.Action, d.Reason = ActionWait, ReasonChecksUnknown
 				d.NeedChecks = true
 				return d
-			case in.Checks.Failed:
-			case in.Checks.State == gh.ChecksFailed:
-				d.Action, d.Reason = ActionIdle, ReasonChecksFailed
-				return d
+			case in.Checks.State == gh.ChecksFailed || in.Checks.Failed:
+				return in.Checks.retryChecks(d, in.Now, in.Settings.Interval)
 			case in.Checks.State == gh.ChecksPending:
 				if in.Now.Sub(in.Pull.HeadSeenAt) < ChecksPendingLimit {
 					d.Action, d.Reason = ActionWait, ReasonChecksPending
 					d.NeedChecks = true
 					deadline := in.Pull.HeadSeenAt.Add(ChecksPendingLimit)
-					if in.Settings.Interval > 0 {
-						interval := in.Now.Add(in.Settings.Interval)
-						if interval.Before(deadline) {
-							d.At = interval
-						} else {
-							d.At = deadline
-						}
-					} else {
+					d.At = in.Now.Add(CheckInterval(in.Settings.Interval))
+					if deadline.Before(d.At) {
 						d.At = deadline
 					}
 					return d
 				}
 			}
 		}
-	}
-	if in.Paused {
-		d.Action, d.Reason = ActionWait, ReasonPaused
-		return d
 	}
 	if in.BreakerOpenUntil.After(in.Now) {
 		d.Action, d.Reason = ActionWait, ReasonBreakerOpen
@@ -557,6 +620,9 @@ func ShouldAutoPost(in Input, trigger Trigger) (bool, Reason) {
 	}
 	if in.Me == "" && whoNeedsIdentity(in.Settings.Who) {
 		return false, ReasonIdentityUnknown
+	}
+	if reviewersUnknown(in) {
+		return false, ReasonReviewersUnknown
 	}
 	if !computeEligible(in) {
 		switch {

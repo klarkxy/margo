@@ -999,7 +999,7 @@ func TestRunnerPublisherAutoPostSkipsWhenDisabledOnDisk(t *testing.T) {
 			return store.Config{Watch: store.WatchConfig{AutoPost: false}}, nil
 		},
 	}
-	res := pub.AutoPost(context.Background(), "draft-1")
+	res := pub.AutoPost(context.Background(), "draft-1", nil)
 	if res.Status != "skipped" {
 		t.Fatalf("AutoPost when disabled on disk = %+v, want skipped", res)
 	}

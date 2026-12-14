@@ -193,6 +193,7 @@ func (e *Engine) startPoll(ctx context.Context) {
 		}
 		if w, ok := e.watcher.(*watch.Watcher); ok && (w.DiscoveryIdentityExpired() || (login != "" && e.me != "" && !strings.EqualFold(login, e.me))) {
 			w.ForgetDiscoveryIdentity()
+			e.clearReviewerFacts()
 			e.me = ""
 			e.scopeRevision++
 			d.awaitingCoverage = true

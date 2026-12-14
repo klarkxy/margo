@@ -220,6 +220,7 @@ func TestDecideWhoRules(t *testing.T) {
 	}
 	d = decideCase(t, func(in *Input) {
 		in.Settings.Who = "requested"
+		in.Pull.ReviewersKnown = true
 		in.Pull.RequestedReviewers = []string{"someone", "Bot"}
 	})
 	if d.Action != ActionRun {
@@ -227,12 +228,14 @@ func TestDecideWhoRules(t *testing.T) {
 	}
 	d = decideCase(t, func(in *Input) {
 		in.Settings.Who = "requested"
+		in.Pull.ReviewersKnown = true
 	})
 	if d.Reason != ReasonWhoMismatch {
 		t.Fatalf("requested mismatch %#v", d)
 	}
 	d = decideCase(t, func(in *Input) {
 		in.Settings.Who = "requested"
+		in.Pull.ReviewersKnown = true
 		in.Doc.Tracked = true
 		in.Doc.HasPostedDraft = true
 	})
@@ -241,6 +244,7 @@ func TestDecideWhoRules(t *testing.T) {
 	}
 	d = decideCase(t, func(in *Input) {
 		in.Settings.Who = "requested"
+		in.Pull.ReviewersKnown = true
 		in.Doc.Tracked = true
 	})
 	if d.Reason != ReasonWhoMismatch {
@@ -251,6 +255,7 @@ func TestDecideWhoRules(t *testing.T) {
 func TestDecideTrackedField(t *testing.T) {
 	d := decideCase(t, func(in *Input) {
 		in.Settings.Who = "requested"
+		in.Pull.ReviewersKnown = true
 		in.Doc.Tracked = true
 	})
 	if !d.Tracked {
@@ -398,14 +403,14 @@ func TestDecideChecksGating(t *testing.T) {
 		waitChecks(in)
 		in.Checks = &Checks{Failed: true, State: gh.ChecksPending}
 	})
-	if d.Action != ActionRun {
+	if d.Action != ActionWait || d.Reason != ReasonChecksUnknown {
 		t.Fatalf("api failure %#v", d)
 	}
 	d = decideCase(t, func(in *Input) {
 		waitChecks(in)
 		in.Checks = &Checks{State: gh.ChecksFailed}
 	})
-	if d.Action != ActionIdle || d.Reason != ReasonChecksFailed {
+	if d.Action != ActionWait || d.Reason != ReasonChecksFailed || !d.NeedChecks {
 		t.Fatalf("failed %#v", d)
 	}
 	d = decideCase(t, func(in *Input) {
@@ -883,6 +888,57 @@ func TestDiscoveryHoldPreservesEligibilityAndCompletedDecisions(t *testing.T) {
 		in.Repo.AutoHoldReason = string(ReasonScanUnverified)
 		if d := Decide(in); d.Action != ActionIdle || d.Reason != tc.reason {
 			t.Fatalf("hold obscured %s: %+v", tc.reason, d)
+		}
+	}
+}
+
+func TestChecksBoundedRetriesAndPause(t *testing.T) {
+	now := testNow
+	var previous *Checks
+	for i, want := range []time.Duration{5, 10, 20, 40, 60, 60} {
+		c := RecordChecks(previous, gh.ChecksFailed, nil, now)
+		d := decideCase(t, func(in *Input) { in.Settings.WaitForChecks = true; in.Now = now; in.Checks = c })
+		if !d.At.Equal(now.Add(want*time.Minute)) || d.NeedChecks || !d.Eligible {
+			t.Fatalf("failed retry %d: %+v", i, d)
+		}
+		now, previous = d.At, c
+	}
+	for _, c := range []*Checks{nil, previous, {State: gh.ChecksPending}, {Failed: true}} {
+		d := decideCase(t, func(in *Input) { in.Settings.WaitForChecks = true; in.Paused = true; in.Checks = c })
+		if d.Reason != ReasonPaused || !d.At.IsZero() || d.NeedChecks {
+			t.Fatalf("paused: %+v", d)
+		}
+	}
+	d := decideCase(t, func(in *Input) {
+		in.Settings.WaitForChecks = true
+		in.Now = testNow.Add(24 * time.Hour)
+		in.Checks = previous
+	})
+	if d.Action != ActionIdle || d.Reason != ReasonChecksFailed || d.NeedChecks || !d.At.IsZero() {
+		t.Fatalf("expired: %+v", d)
+	}
+	for _, st := range []gh.ChecksState{gh.ChecksNone, gh.ChecksPassed} {
+		if c := RecordChecks(previous, st, nil, now); c.Failures != 0 || !c.FirstFailure.IsZero() {
+			t.Fatalf("retained retry after %v", st)
+		}
+	}
+}
+
+func TestChecksUnavailableIsNotAPass(t *testing.T) {
+	for _, tc := range []struct {
+		api   *gh.APIError
+		delay time.Duration
+	}{
+		{&gh.APIError{Status: 403}, time.Minute},
+		{&gh.APIError{Status: 404}, time.Minute},
+		{&gh.APIError{Status: 502}, time.Minute},
+		{&gh.APIError{Status: 429, RateLimited: true, RetryAfter: time.Hour, ResetAt: testNow.Add(2 * time.Hour)}, 2 * time.Hour},
+		{&gh.APIError{Status: 429, RateLimited: true, RetryAfter: time.Hour, ResetAt: testNow.Add(5 * time.Minute)}, time.Hour},
+	} {
+		c := RecordChecks(nil, gh.ChecksNone, tc.api, testNow)
+		d := decideCase(t, func(in *Input) { in.Settings.WaitForChecks = true; in.Settings.Interval = 0; in.Checks = c })
+		if d.Action != ActionWait || d.Reason != ReasonChecksUnknown || d.NeedChecks || !d.At.Equal(testNow.Add(tc.delay)) {
+			t.Fatalf("API %d: %+v", tc.api.Status, d)
 		}
 	}
 }
