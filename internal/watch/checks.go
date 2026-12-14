@@ -30,7 +30,9 @@ func (w *Watcher) HeadChecks(ctx context.Context, interval time.Duration, owner,
 	if ghClient == nil {
 		return gh.ChecksNone, errors.New("github client not configured")
 	}
-	state, err := ghClient.HeadChecks(ctx, owner, repo, sha)
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	state, err := ghClient.HeadChecks(w.readContext(ctx), owner, repo, sha)
 	if err != nil {
 		return gh.ChecksNone, err
 	}

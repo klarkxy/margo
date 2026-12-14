@@ -12,35 +12,69 @@ import (
 )
 
 func (w *Watcher) RefreshDiscoveredRepos(ctx context.Context, cfg store.Config, outcome *PollOutcome) {
+	if len(WatchedOwners(cfg)) != 0 || len(cfg.Repos) != 0 {
+		var err error
+		ctx, err = w.startRound(ctx, cfg)
+		if err != nil {
+			if outcome != nil {
+				outcome.OwnerFailure(err, w.now())
+			}
+			return
+		}
+	}
 	w.refreshDiscoveredRepos(ctx, cfg, outcome, w.openRepos)
 }
 
 func (w *Watcher) refreshDiscoveredRepos(ctx context.Context, cfg store.Config, outcome *PollOutcome, openReposFn func() (map[string][]string, error)) {
 	owners := WatchedOwners(cfg)
-	activeOwners := make(map[string]bool, len(owners))
+	active := map[string]bool{}
 	for _, owner := range owners {
-		activeOwners[strings.ToLower(owner)] = true
+		active[strings.ToLower(owner)] = true
 	}
+	configured := store.RepoIndex(cfg)
+	relevant := func(name string) bool {
+		owner, _, ok := splitRepo(name)
+		return ok && (active[owner] || len(configured[name]) > 0)
+	}
+	check := checkFor(ctx)
 	w.mu.Lock()
+	if !w.currentLocked(check) {
+		w.mu.Unlock()
+		return
+	}
 	for owner := range w.discovered {
-		if !activeOwners[owner] {
+		if !active[owner] {
 			delete(w.discovered, owner)
-		}
-	}
-	for owner := range w.discoveryAt {
-		if !activeOwners[owner] {
 			delete(w.discoveryAt, owner)
-		}
-	}
-	for owner := range w.discoveryAuthoritative {
-		if !activeOwners[owner] {
 			delete(w.discoveryAuthoritative, owner)
 		}
 	}
+	for owner := range w.discovery.owners {
+		if !active[owner] {
+			delete(w.discovery.owners, owner)
+		}
+	}
+	for key := range w.discovery.confirmed {
+		owner, _, _ := splitRepo(key)
+		if !active[owner] {
+			delete(w.discovery.confirmed, key)
+		}
+	}
+	for key := range w.discovery.invited {
+		if !relevant(key) {
+			delete(w.discovery.invited, key)
+		}
+	}
+	slices.SortFunc(owners, func(a, b string) int {
+		a, b = strings.ToLower(a), strings.ToLower(b)
+		if c := w.discovery.owners[a].LastAttemptAt.Compare(w.discovery.owners[b].LastAttemptAt); c != 0 {
+			return c
+		}
+		return strings.Compare(a, b)
+	})
+	refreshInvites := w.discovery.invitationAt.IsZero() || w.now().Sub(w.discovery.invitationAt) >= time.Hour || w.discovery.invitationError != ""
 	w.mu.Unlock()
-
-	ghClient := w.GitHub()
-	if ghClient == nil {
+	if check == nil {
 		return
 	}
 	openRepoNames := sync.OnceValues(func() (map[string][]string, error) {
@@ -50,52 +84,151 @@ func (w *Watcher) refreshDiscoveredRepos(ctx context.Context, cfg store.Config, 
 		if openReposFn == nil {
 			return map[string][]string{}, nil
 		}
-		return openReposFn()
+		names, err := openReposFn()
+		w.logOnce("read open pulls", err)
+		return names, err
 	})
 	for _, owner := range owners {
+		if ctx.Err() != nil {
+			break
+		}
 		key := strings.ToLower(owner)
+		now := w.now()
 		w.mu.Lock()
-		last := w.discoveryAt[key]
-		due := last.IsZero() || w.now().Sub(last) >= time.Hour
+		row := w.discovery.owners[key]
+		old := w.discovered[key]
 		wasAuthoritative := w.discoveryAuthoritative[key]
+		at := w.discoveryAt[key]
+		due := at.IsZero() || now.Sub(at) >= time.Hour || row.State != "complete"
 		w.mu.Unlock()
-		if !due {
+		if !due && row.Persistence != "failed" {
 			continue
 		}
-		repos, authoritative, err := ghClient.ListOwnerRepos(ctx, owner)
-		if err != nil {
-			w.logOnce("discover "+owner, err)
-			if outcome != nil {
-				outcome.OwnerFailure(err, w.now())
+		repos := old
+		if due {
+			if remaining, reset, ok := w.GitHub().RateLimit(); ok && remaining <= 10 && reset.After(now) {
+				if outcome != nil {
+					outcome.RateLimited(reset, now)
+				}
+				break
 			}
-			continue
+			refreshInvites = true
+			row.Name = owner
+			row.LastAttemptAt = now
+			result := check.ListOwnerRepos(ctx, owner)
+			if !check.Valid() || ctx.Err() == context.Canceled {
+				return
+			}
+			repos = result.Repos
+			row.Errors = nil
+			row.Conflicts = result.Conflicts
+			status := func(name string, s gh.RepoSource) SourceStatus {
+				if s.ErrorCode != "" {
+					row.Errors = append(row.Errors, name+":"+s.ErrorCode)
+				}
+				return SourceStatus{Pages: s.Pages, Complete: s.Complete, ErrorCode: s.ErrorCode, At: s.At}
+			}
+			row.Primary = status("primary", result.Primary)
+			row.Affiliated = status("affiliated", result.Affiliated)
+			if len(row.Conflicts) > 0 {
+				row.Errors = append(row.Errors, "metadata_conflict")
+			}
+			if !result.Complete() {
+				row.State = "partial"
+				if result.Primary.Pages == 0 && result.Affiliated.Pages == 0 {
+					row.State = "failed"
+					if len(old) > 0 || !row.LastCompleteAt.IsZero() {
+						row.State = "stale"
+					}
+				}
+				repos, _ = gh.MergeRepos(old, repos)
+				row.NextDiscoveryAt = w.now()
+				if remaining, reset, ok := w.GitHub().RateLimit(); ok && remaining <= 10 && reset.After(w.now()) {
+					row.NextDiscoveryAt = reset
+				}
+				if outcome != nil {
+					outcome.OwnerFailure(result.Err(), w.now())
+				}
+			} else {
+				row.State = "complete"
+				row.LastCompleteAt = w.now()
+				row.NextDiscoveryAt = row.LastCompleteAt.Add(time.Hour)
+			}
 		}
-		w.logOnce("discover "+owner, nil)
-		if authoritative && w.owners != nil {
-			byOwner, err := openRepoNames()
-			if err != nil {
-				w.logOnce("read open pulls for "+owner, err)
-				if outcome != nil {
-					outcome.OpenPullsErr = err
-					outcome.Summary.FailureKind = "open_pulls"
+		// A failed private visibility write is not a failed listing. Retry only
+		// the snapshot on the next pass, and do not reconcile absences until then.
+		if row.State == "complete" {
+			row.Persistence = "ok"
+			row.NextDiscoveryAt = row.LastCompleteAt.Add(time.Hour)
+			row.Errors = slices.DeleteFunc(slices.Clone(row.Errors), func(code string) bool { return code == "persistence_failed" })
+			if w.owners != nil {
+				byOwner, err := openRepoNames()
+				if err != nil {
+					// Shared input failed before any write. Keep the inventory
+					// non-authoritative and retry without blaming each owner.
+					row.State, row.Persistence = "partial", ""
+					row.Errors = append(row.Errors, "open_pulls")
+					row.NextDiscoveryAt = w.now()
+					if outcome != nil {
+						outcome.OpenPullsErr = err
+						outcome.Summary.FailureKind = "open_pulls"
+					}
+				} else {
+					err = w.recordOwnerVisibility(check, owner, repos, byOwner[key], wasAuthoritative)
+					if err != nil {
+						row.Persistence = "failed"
+						if outcome != nil {
+							outcome.OwnerFailure(err, w.now())
+						}
+					}
+					w.logOnce("save owner visibility for "+owner, err)
 				}
-				continue
 			}
-			w.logOnce("read open pulls for "+owner, nil)
-			if err := w.recordOwnerVisibility(owner, repos, byOwner[key], wasAuthoritative); err != nil {
-				w.logOnce("save owner visibility for "+owner, err)
-				if outcome != nil {
-					outcome.OwnerFailure(err, w.now())
-				}
-				continue
-			}
-			w.logOnce("save owner visibility for "+owner, nil)
 		}
 		w.mu.Lock()
-		w.discoveryAt[key] = w.now()
+		if !w.currentLocked(check) {
+			w.mu.Unlock()
+			return
+		}
+		if row.State == "complete" {
+			w.discoveryAt[key] = row.LastCompleteAt
+			if row.Persistence == "ok" {
+				for k := range w.discovery.confirmed {
+					if strings.HasPrefix(k, key+"/") {
+						delete(w.discovery.confirmed, k)
+					}
+				}
+				for _, repo := range repos {
+					if !repo.Fork && !repo.Archived && !repo.Disabled {
+						w.discovery.confirmed[store.RepoKey(repo.FullName)] = true
+					}
+				}
+			}
+		}
 		w.discovered[key] = repos
-		w.discoveryAuthoritative[key] = authoritative
+		w.discovery.owners[key] = row
+		w.discoveryAuthoritative[key] = row.State == "complete" && row.Persistence == "ok"
 		w.mu.Unlock()
+	}
+	if refreshInvites && ctx.Err() == nil && (len(configured) > 0 || len(active) > 0) {
+		names, ok := check.Invitations(ctx)
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		if !w.currentLocked(check) {
+			return
+		}
+		if !ok {
+			w.discovery.invitationError = "invitations_unknown"
+			return
+		}
+		w.discovery.invitationAt = w.now()
+		w.discovery.invitationError = ""
+		w.discovery.invited = map[string]bool{}
+		for _, name := range names {
+			if relevant(name) {
+				w.discovery.invited[name] = true
+			}
+		}
 	}
 }
 
@@ -103,12 +236,15 @@ const unknownVisibilityGrace = 10 * time.Minute
 
 const UnknownVisibilityGrace = unknownVisibilityGrace
 
-func (w *Watcher) recordOwnerVisibility(owner string, repos []gh.Repo, openRepos []string, wasAuthoritative bool) error {
+func (w *Watcher) recordOwnerVisibility(check *gh.AccessCheck, owner string, repos []gh.Repo, openRepos []string, wasAuthoritative bool) error {
 	w.ownersMu.Lock()
 	defer w.ownersMu.Unlock()
 	prior, err := w.owners.LoadOwnerWatchSnapshot(owner)
 	if err != nil {
 		return err
+	}
+	if prior != nil && prior.Reviewer != "" && !strings.EqualFold(prior.Reviewer, check.Reviewer()) {
+		prior = nil
 	}
 	now := w.now()
 	seen := make(map[string]bool, len(repos))
@@ -122,8 +258,12 @@ func (w *Watcher) recordOwnerVisibility(owner string, repos []gh.Repo, openRepos
 	}
 	known := map[string]bool{}
 	missingPrivate := map[string]bool{}
-	next := store.OwnerWatchSnapshot{UnknownUntil: map[string]time.Time{}}
+	next := store.OwnerWatchSnapshot{Reviewer: check.Reviewer(), UnknownUntil: map[string]time.Time{}}
 	w.mu.Lock()
+	if !w.currentLocked(check) {
+		w.mu.Unlock()
+		return context.Canceled
+	}
 	for _, repo := range w.discovered[strings.ToLower(owner)] {
 		name := strings.ToLower(DiscoveredRepoName(owner, repo))
 		if name != "" {
@@ -168,6 +308,9 @@ func (w *Watcher) recordOwnerVisibility(owner string, repos []gh.Repo, openRepos
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if !w.currentLocked(check) {
+		return context.Canceled
+	}
 	if w.vanishedPrivate == nil {
 		w.vanishedPrivate = map[string]bool{}
 	}
@@ -196,7 +339,7 @@ func (w *Watcher) recordOwnerVisibility(owner string, repos []gh.Repo, openRepos
 	return nil
 }
 
-func (w *Watcher) rememberPrivateInvitation(owner, name string) error {
+func (w *Watcher) rememberPrivateInvitation(check *gh.AccessCheck, owner, name string) error {
 	if w.owners == nil {
 		return nil
 	}
@@ -206,9 +349,17 @@ func (w *Watcher) rememberPrivateInvitation(owner, name string) error {
 	if err != nil {
 		return err
 	}
-	if snapshot == nil {
+	w.mu.Lock()
+	current := w.currentLocked(check)
+	reviewer := w.user
+	w.mu.Unlock()
+	if !current {
+		return context.Canceled
+	}
+	if snapshot == nil || snapshot.Reviewer != "" && !strings.EqualFold(snapshot.Reviewer, reviewer) {
 		snapshot = &store.OwnerWatchSnapshot{}
 	}
+	snapshot.Reviewer = reviewer
 	if !slices.Contains(snapshot.Private, name) {
 		snapshot.Private = append(snapshot.Private, name)
 		slices.Sort(snapshot.Private)
@@ -234,115 +385,69 @@ func (w *Watcher) WatchedRepoNames(cfg store.Config) []string {
 }
 
 func (w *Watcher) effectiveWatchReposLocked(cfg store.Config) []store.RepoConfig {
-	explicit := map[string]store.RepoConfig{}
-	excluded := map[string]bool{}
-	for _, repo := range cfg.Repos {
-		name := strings.TrimSpace(repo.Name)
-		if name == "" {
-			continue
-		}
-		if repo.EffectiveWatchMode() == store.RepoWatchExclude {
-			excluded[strings.ToLower(name)] = true
-		}
-	}
-	out := make([]store.RepoConfig, 0, len(cfg.Repos))
+	resolver := NewScopeResolver(cfg)
 	seen := map[string]bool{}
+	var out []store.RepoConfig
+	add := func(name string, facts RepoFacts) {
+		key := store.RepoKey(name)
+		if key == "" || seen[key] {
+			return
+		}
+		d := resolver.Resolve(name, facts)
+		if !d.InScope {
+			return
+		}
+		seen[key] = true
+		entry := store.RepoConfig{Name: name}
+		if len(d.ConfigIndices) == 1 {
+			entry = cfg.Repos[d.ConfigIndices[0]]
+		}
+		entry.Name = strings.TrimSpace(entry.Name)
+		entry.Watch = true
+		out = append(out, entry)
+	}
 	for _, repo := range cfg.Repos {
-		name := strings.TrimSpace(repo.Name)
-		if name == "" {
-			continue
-		}
-		key := strings.ToLower(name)
-		if excluded[key] {
-			continue
-		}
-		switch repo.EffectiveWatchMode() {
-		case store.RepoWatchInclude:
-			if seen[key] {
-				continue
-			}
-			repo.Watch = true
-			seen[key] = true
-			out = append(out, repo)
-		default:
-			explicit[key] = repo
+		if repo.EffectiveWatchMode() == store.RepoWatchInclude {
+			add(repo.Name, RepoFacts{})
 		}
 	}
+	listed := map[string]bool{}
 	for _, owner := range WatchedOwners(cfg) {
-		listed := map[string]bool{}
 		for _, repo := range w.discovered[strings.ToLower(owner)] {
-			fullName := DiscoveredRepoName(owner, repo)
-			key := strings.ToLower(fullName)
-			listed[key] = true
-			if repo.Fork || repo.Archived || repo.Disabled {
-				continue
-			}
-			if fullName == "" || seen[key] || excluded[key] {
-				continue
-			}
-			seen[key] = true
-			entry := store.RepoConfig{Name: fullName, Watch: true}
-			if configured, ok := explicit[key]; ok {
-				entry = configured
-				entry.Watch = true
-			}
-			out = append(out, entry)
+			name := DiscoveredRepoName(owner, repo)
+			listed[store.RepoKey(name)] = true
+			add(name, listingFacts(repo))
 		}
-		for key, status := range w.repoAccess {
-			repoOwner, _, ok := splitRepo(key)
-			if !ok || !status.Blocked || !strings.EqualFold(repoOwner, owner) || listed[key] || seen[key] || excluded[key] ||
-				status.RenamedTo != "" || status.ExcludedFromOwnerWatch || !w.vanishedUnknown[key].IsZero() {
-				continue
-			}
-			entry := store.RepoConfig{Name: status.Repo, Watch: true}
-			if configured, ok := explicit[key]; ok {
-				entry = configured
-				entry.Watch = true
-			}
-			seen[key] = true
-			out = append(out, entry)
+	}
+	for key, status := range w.repoAccess {
+		if !listed[key] && status.Blocked {
+			add(status.Repo, w.retainedFactsLocked(key))
 		}
 	}
 	return out
 }
 
+func listingFacts(repo gh.Repo) RepoFacts {
+	return RepoFacts{Listed: true, Disabled: repo.Disabled, Archived: repo.Archived, Fork: repo.Fork}
+}
+
+func (w *Watcher) retainedFactsLocked(key string) RepoFacts {
+	s := w.repoAccess[key]
+	// Access probes are scheduled only for prior targets or missing PRs.
+	// Unknown-visibility probes are not evidence of prior inclusion.
+	return RepoFacts{Blocked: s.Blocked, PreviouslyInScope: w.vanishedUnknown[key].IsZero() && !w.pendingReconcile[key],
+		Invitation: s.InviteURL != "", ExcludedFromOwnerWatch: s.ExcludedFromOwnerWatch, RenamedTo: s.RenamedTo}
+}
+
 func (w *Watcher) configuredWatchRepoLocked(cfg store.Config, name string) bool {
-	owner, _, ok := splitRepo(name)
-	if !ok {
-		return false
-	}
-	if RepoExcluded(cfg, name) {
-		return false
-	}
-	for _, repo := range w.effectiveWatchReposLocked(cfg) {
-		if strings.EqualFold(repo.Name, name) {
-			return true
+	key := store.RepoKey(name)
+	owner, _, _ := splitRepo(key)
+	facts := w.retainedFactsLocked(key)
+	for _, repo := range w.discovered[owner] {
+		if store.RepoKey(DiscoveredRepoName(owner, repo)) == key {
+			facts = listingFacts(repo)
+			break
 		}
 	}
-	repoKey := strings.ToLower(name)
-	for _, watched := range WatchedOwners(cfg) {
-		if !strings.EqualFold(watched, owner) {
-			continue
-		}
-		key := strings.ToLower(watched)
-		if w.discoveryAuthoritative[key] {
-			if w.vanishedPrivate[repoKey] || !w.vanishedUnknown[repoKey].IsZero() {
-				return true
-			}
-			if status, ok := w.repoAccess[repoKey]; ok &&
-				!status.ExcludedFromOwnerWatch &&
-				status.RenamedTo == "" &&
-				status.WriteReview == gh.AccessAvailable {
-				return true
-			}
-			return false
-		}
-		for _, repo := range w.discovered[key] {
-			if strings.EqualFold(DiscoveredRepoName(watched, repo), name) {
-				return false
-			}
-		}
-		return true
-	}
-	return false
+	return ResolveRepoScope(cfg, name, facts).InScope
 }

@@ -153,7 +153,7 @@ func TestRepoScopeEditsStayDraftAcrossTabsUntilApply(t *testing.T) {
 	m.navigate(navRepositories)
 	m.repoTab = reposScope
 	v := ui.NewTester(m.View, 1180, 760)
-	if err := v.Click(m.Text("whoAll")); err != nil {
+	if err := v.Click(m.Text("discoveryAllAuthors")); err != nil {
 		t.Fatal(err)
 	}
 	if err := v.Click(m.Text("routesTab")); err != nil {
@@ -225,6 +225,7 @@ func TestRepositoryListBadgeCountsOnlyMatchingRows(t *testing.T) {
 		{Name: "other/one"}, {Name: "other/two"}, {Name: "other/three", WatchMode: store.RepoWatchExclude},
 	}
 	m, _ := phaseBFixture(t, cfg)
+	m.status.WatchedRepos = []string{"team/alpha", "other/one", "other/two"}
 	m.navigate(navRepositories)
 	v := ui.NewTester(m.View, 1180, 1000)
 	count := func(total, watched int) string { return fmt.Sprintf(m.Text("repoListCount"), total, watched) }

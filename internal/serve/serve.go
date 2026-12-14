@@ -118,6 +118,7 @@ func run(ctx context.Context, logw io.Writer, newGitHub func(context.Context, st
 			CanWriteReview: w.CanWriteReview, WriteReviewAvailable: w.WriteReviewAvailable, Logf: logf,
 		},
 		LoadConfig: loadRuntimeConfig,
+		LoadActive: configFile.LoadActive,
 		Pool:       pool,
 		Logf:       logf,
 		OnPriority: func(cfg store.Config) {
@@ -381,6 +382,7 @@ func writeFileSync(path string, data []byte) error {
 func configLoaders(startup store.Config, startupRevision string, logw io.Writer) (func() (store.Config, error), *api.ConfigFile, func() (store.Config, error)) {
 	var mu sync.Mutex
 	lastGood := startup
+	lastGoodRevision := startupRevision
 	hadConfigFile := startupRevision != store.MissingConfigRevision
 	lastError := ""
 	read := func() (store.Config, string, error) {
@@ -401,18 +403,19 @@ func configLoaders(startup store.Config, startupRevision string, logw io.Writer)
 		}
 		if err == nil {
 			lastGood = cfg
+			lastGoodRevision = revision
 			hadConfigFile = revision != store.MissingConfigRevision
 			lastError = ""
 		}
 		return cfg, revision, err
 	}
-	load := func(strict bool) (store.Config, error) {
+	load := func(strict bool) (store.Config, string, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		_, _, err := read()
 		if err != nil {
 			if strict {
-				return store.Config{}, err
+				return store.Config{}, "", err
 			}
 			if err.Error() != lastError {
 				fmt.Fprintf(logw, "reload config.json failed; using last valid configuration: %v\n", err)
@@ -421,17 +424,23 @@ func configLoaders(startup store.Config, startupRevision string, logw io.Writer)
 		}
 		cfg := lastGood
 		cfg.GitHub = startup.GitHub
-		return cfg, nil
+		return cfg, lastGoodRevision, nil
+	}
+	snapshot := func() (store.Config, string, string, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		cfg, revision, err := read()
+		if revision == store.MissingConfigRevision {
+			err = nil
+		}
+		return cfg, revision, lastGoodRevision, err
 	}
 	file := &api.ConfigFile{
+		LoadActive:   func() (store.Config, string, error) { return load(false) },
+		LoadSnapshot: snapshot,
 		Load: func() (store.Config, string, error) {
-			mu.Lock()
-			defer mu.Unlock()
-			cfg, revision, err := read()
-			if revision == store.MissingConfigRevision {
-				err = nil
-			}
-			return cfg, revision, err
+			cfg, rev, _, err := snapshot()
+			return cfg, rev, err
 		},
 		Save: func(cfg store.Config, revision string) (string, error) {
 			mu.Lock()
@@ -444,6 +453,7 @@ func configLoaders(startup store.Config, startupRevision string, logw io.Writer)
 			next, err := store.SaveConfigAtRevision(cfg, revision)
 			if err == nil {
 				lastGood = cfg
+				lastGoodRevision = next
 				hadConfigFile = true
 			}
 			return next, err
@@ -458,5 +468,8 @@ func configLoaders(startup store.Config, startupRevision string, logw io.Writer)
 			return os.ReadFile(path)
 		},
 	}
-	return func() (store.Config, error) { return load(false) }, file, func() (store.Config, error) { return load(true) }
+	loader := func(strict bool) func() (store.Config, error) {
+		return func() (store.Config, error) { cfg, _, err := load(strict); return cfg, err }
+	}
+	return loader(false), file, loader(true)
 }

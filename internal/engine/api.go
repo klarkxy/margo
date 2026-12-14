@@ -16,6 +16,12 @@ type callResult[T any] struct {
 }
 
 func callActor[T any](e *Engine, ctx context.Context, fn func() (T, error)) (T, error) {
+	return callActorDuringDrain(e, ctx, false, fn)
+}
+
+// Only the live revalidation of an already admitted publication may run
+// during graceful shutdown. All new requests continue to fail with ErrStopped.
+func callActorDuringDrain[T any](e *Engine, ctx context.Context, admitted bool, fn func() (T, error)) (T, error) {
 	var zero T
 	if err := ctx.Err(); err != nil {
 		return zero, err
@@ -26,7 +32,7 @@ func callActor[T any](e *Engine, ctx context.Context, fn func() (T, error)) (T, 
 			reply <- callResult[T]{err: err}
 			return
 		}
-		if e.shutdown {
+		if e.shutdown && (!admitted || e.shutdownGraceExpired) {
 			reply <- callResult[T]{err: ErrStopped}
 			return
 		}
@@ -140,7 +146,24 @@ func (e *Engine) SetPaused(ctx context.Context, paused bool) error {
 			e.logf("save settings: %v", err)
 			return err
 		}
-		e.paused = paused
+		if e.paused != paused {
+			e.paused = paused
+			e.discovery.pausedGeneration++
+			if !paused {
+				e.discovery.awaitingCoverage = true
+				e.queueDiscovery()
+			} else {
+				for _, pr := range e.prs {
+					pr.cancelChecks()
+				}
+				e.rebuildInventory(true, false)
+				// An in-flight generation already schedules its replacement.
+				// Pausing alone must not invalidate discovery caches.
+				if !e.polling {
+					e.configSchedule()
+				}
+			}
+		}
 		e.decideAndDispatch(nil)
 		return nil
 	})
@@ -149,6 +172,7 @@ func (e *Engine) SetPaused(ctx context.Context, paused bool) error {
 func (e *Engine) ConfigChanged() {
 	e.send(func() {
 		e.reloadConfig()
+		e.configSchedule()
 		e.decideAndDispatch(nil)
 	})
 }

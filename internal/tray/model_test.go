@@ -37,6 +37,9 @@ type reviewRequest struct {
 }
 
 type fakeClient struct {
+	inventory         *api.WatchInventory
+	preview           api.WatchPreview
+	watchErr          error
 	mu                sync.Mutex
 	status            api.Status
 	prs               []engine.PRView
@@ -2061,7 +2064,7 @@ func testConfigReconnectPreservesUnsavedEdits(t *testing.T, connErr error) {
 	}
 }
 
-func TestConfigRecoveryReplacesDirtyFormAndClearsTooltipWarning(t *testing.T) {
+func TestConfigRecoveryKeepsDirtyFormAndClearsTooltipWarning(t *testing.T) {
 	ctx := context.Background()
 	f := &fakeClient{status: api.Status{Language: "en"}, hasCfg: true, cfg: store.DefaultConfig()}
 	f.cfg.Model = "original"
@@ -2072,10 +2075,10 @@ func TestConfigRecoveryReplacesDirtyFormAndClearsTooltipWarning(t *testing.T) {
 	}
 	m.syncConfigFormUI()
 	m.cfgForm.Model = "unsaved"
-	m.cfgDirty = true
+	m.stageConfigEdit()
 	m.cfgForm.NewRepoName = "acme/widget"
 	m.cfgForm.NewRepoPath = "/tmp/widget"
-	m.cfgForm.NewRepoWatch = false
+	m.cfgForm.NewRepoMode = 2
 	m.cfgForm.NewPersonLogin = "octocat"
 	m.cfgForm.NewPersonModel = "custom-model"
 	m.cfgForm.NewProvName = "custom-provider"
@@ -2093,11 +2096,11 @@ func TestConfigRecoveryReplacesDirtyFormAndClearsTooltipWarning(t *testing.T) {
 		t.Fatalf("config recovery did not clear tooltip warning: err=%v tip=%q", err, m.Tooltip())
 	}
 	m.syncConfigFormUI()
-	if m.cfgDirty || m.cfgForm.Model != "repaired" || m.cfgBase.Model != "repaired" {
-		t.Fatalf("recovery kept stale editor state: dirty=%v form=%q baseline=%q", m.cfgDirty, m.cfgForm.Model, m.cfgBase.Model)
+	if !m.cfgDirty || m.cfgForm.Model != "unsaved" || m.cfgBase.Model != "original" {
+		t.Fatalf("recovery discarded unsaved edits: dirty=%v form=%q baseline=%q", m.cfgDirty, m.cfgForm.Model, m.cfgBase.Model)
 	}
 	fm := m.cfgForm
-	if fm.NewRepoName != "acme/widget" || fm.NewRepoPath != "/tmp/widget" || fm.NewRepoWatch ||
+	if fm.NewRepoName != "acme/widget" || fm.NewRepoPath != "/tmp/widget" || fm.NewRepoMode != 2 ||
 		fm.NewPersonLogin != "octocat" || fm.NewPersonModel != "custom-model" ||
 		fm.NewProvName != "custom-provider" || fm.NewProvProto != "custom-protocol" ||
 		fm.NewProvURL != "https://example.com/v1" || fm.NewProvKeyEnv != "CUSTOM_API_KEY" {
@@ -2118,8 +2121,7 @@ func TestBackgroundRepairDoesNotReplacePendingRecovery(t *testing.T) {
 	}
 	refresh()
 	m.syncConfigFormUI()
-	m.cfgForm.Model = "unsaved"
-	m.markConfigEdited()
+	// With no staged changes the latest healthy recovery should be applied.
 
 	f.snapshot.Revision = ""
 	f.err = errors.New("read failed")
@@ -2302,6 +2304,11 @@ func TestDaemonHealthStatusState(t *testing.T) {
 	want = []string{"Discovery paused", "Could not read open pull requests", "Last poll " + statusLocalTime(now)}
 	if got := m.discoveryHealthLabels(status.Health); !reflect.DeepEqual(got, want) {
 		t.Fatalf("open-pull DB failure labels = %v, want %v", got, want)
+	}
+	status.Health.PollSummary = &api.PollSummary{FailureKind: "timeout"}
+	want = []string{"Discovery paused", "Poll timed out before completion", "Last poll " + statusLocalTime(now)}
+	if got := m.discoveryHealthLabels(status.Health); !reflect.DeepEqual(got, want) {
+		t.Fatalf("poll timeout labels = %v, want %v", got, want)
 	}
 	_ = ui.Render(m.View, 900, 600, 1)
 }
@@ -2868,6 +2875,7 @@ func TestAutoPostConfirmation(t *testing.T) {
 		{Name: "discover-org/unchecked"},
 	}
 	f := &fakeClient{cfg: cfg, hasCfg: true, githubLogin: "service-bot", status: api.Status{Language: "en"}}
+	f.inventory = &api.WatchInventory{State: "complete", InventoryVersion: "a", ConfigRevision: "current", Login: "service-bot", Repos: []api.WatchRepo{{Name: "team/watched", InScope: true}}}
 	m := NewModel(f)
 	m.SetActivePage(PageConfig)
 	m.SetConfigSubPage(ConfigSubPublish)
@@ -2959,6 +2967,7 @@ func TestEnableAutoPostKeepsNewerEdits(t *testing.T) {
 		saving:     saving,
 		proceed:    proceed,
 	}
+	f.inventory = &api.WatchInventory{State: "complete", InventoryVersion: "a", ConfigRevision: "initial", Login: "service-bot"}
 	m := NewModel(f)
 	m.SetActivePage(PageConfig)
 	if err := m.prepareConfigReload()(ctx); err != nil {
@@ -2968,7 +2977,7 @@ func TestEnableAutoPostKeepsNewerEdits(t *testing.T) {
 	if err := m.prepareAutoPostConfirmation()(ctx); err != nil {
 		t.Fatal(err)
 	}
-	redraw := make(chan struct{}, 1)
+	redraw := make(chan struct{}, 8)
 	m.Redraw = func() { redraw <- struct{}{} }
 	wait := func(ch <-chan struct{}) {
 		t.Helper()
@@ -2992,6 +3001,15 @@ func TestEnableAutoPostKeepsNewerEdits(t *testing.T) {
 			m.cfgForm, persisted.Watch.AutoPost, m.cfgDirty, m.cfgSavedKey)
 	}
 	m.saveForm()
+	waitPhaseB(t, func() bool { return m.autoPostState().done })
+	if len(f.cfgSnapshot().Watch.Owners) != 0 {
+		t.Fatal("owner expansion bypassed confirmation")
+	}
+	m.enableAutoPost()
+	waitPhaseB(t, func() bool { return m.autoPostState().enableDone })
+	if err := m.autoPostState().enableErr; err != nil {
+		t.Fatal(err)
+	}
 	deadline := time.Now().Add(time.Second)
 	for len(f.cfgSnapshot().Watch.Owners) == 0 && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
@@ -3017,8 +3035,9 @@ func TestEnableAutoPostBlockedByIncompleteConfig(t *testing.T) {
 		{name: "unapplied changes", path: "/repo", dirty: true, errorKey: "cfgAutoPostApplyFirst"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			f := &fakeClient{githubLogin: "octocat"}
+			f := &fakeClient{githubLogin: "octocat", inventory: &api.WatchInventory{State: "complete", InventoryVersion: "a", ConfigRevision: "current", Login: "octocat"}}
 			m := NewModel(f)
+			m.cfgRevision = "current"
 			m.cfgForm.Repos = []store.RepoConfig{{Name: "acme/app", Watch: true, Path: tt.path}}
 			m.cfgRecovery = tt.recovery
 			m.cfgDirty = tt.dirty
@@ -3332,7 +3351,7 @@ func TestReposPageWatchModeSourceAndSingleWhoEditor(t *testing.T) {
 	cfg.Repos = []store.RepoConfig{
 		{Name: "acme/inherited"},
 	}
-	f := &fakeClient{cfg: cfg, hasCfg: true, status: api.Status{Language: "en"}}
+	f := &fakeClient{cfg: cfg, hasCfg: true, status: api.Status{Language: "en", WatchedRepos: []string{"acme/inherited"}}}
 	m := NewModel(f)
 	m.SetActivePage(PageRepos)
 	m.SetWindowVisible(true)
@@ -3373,7 +3392,7 @@ func TestReposPageWatchModeSourceAndSingleWhoEditor(t *testing.T) {
 	m.SetActivePage(PageConfig)
 	m.SetConfigSubPage(ConfigSubPolling)
 	tester.Frame()
-	if tester.HasText(m.Text("whoReq")) || tester.HasText(m.Text("whoAll")) {
+	if tester.HasText(m.Text("whoReq")) || tester.HasText(m.Text("discoveryAllAuthors")) {
 		t.Fatalf("polling config page should not render a duplicate watch.who editor")
 	}
 
@@ -3386,7 +3405,13 @@ func TestReposPageWatchModeSourceAndSingleWhoEditor(t *testing.T) {
 		},
 	}
 	wantNames := []string{"acme/inherited", "other/explicit"}
-	if got := form.watchedRepoNames(); !reflect.DeepEqual(got, wantNames) {
+	var got []string
+	for _, row := range repoRows(form, wantNames) {
+		if row.Watched {
+			got = append(got, row.Name)
+		}
+	}
+	if !reflect.DeepEqual(got, wantNames) {
 		t.Fatalf("watchedRepoNames = %v, want %v", got, wantNames)
 	}
 }

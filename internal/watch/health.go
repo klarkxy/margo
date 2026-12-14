@@ -11,6 +11,7 @@ import (
 )
 
 type Health struct {
+	LastFullCoverageAt   *time.Time
 	LastSuccessfulPollAt *time.Time
 	PollSummary          *PollSummary
 }
@@ -28,6 +29,9 @@ func (w *Watcher) Health() Health {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	health := w.health
+	if at := w.discovery.lastFullCoverage; !at.IsZero() {
+		health.LastFullCoverageAt = &at
+	}
 	if health.LastSuccessfulPollAt != nil {
 		at := *health.LastSuccessfulPollAt
 		health.LastSuccessfulPollAt = &at
@@ -48,6 +52,13 @@ type PollOutcome struct {
 	Summary      PollSummary
 	FailedRepos  map[string]struct{}
 	Cancelled    bool
+}
+
+// Budget expiry preserves incremental results, but is not a successful poll.
+func (o *PollOutcome) recordDeadline(ctx context.Context) {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) && o.Summary.FailureKind == "" {
+		o.Summary.FailureKind = "timeout"
+	}
 }
 
 func (o *PollOutcome) RateLimited(reset, now time.Time) {

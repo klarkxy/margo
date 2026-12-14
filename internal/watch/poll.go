@@ -20,35 +20,53 @@ func (w *Watcher) Poll(ctx context.Context, cfg store.Config, openRepos map[stri
 		}
 		return grouped, nil
 	}
-	w.refreshDiscoveredRepos(ctx, cfg, outcome, byOwner)
-	if w.ProbeAccess(ctx, cfg) {
-		w.refreshDiscoveredRepos(ctx, cfg, outcome, byOwner)
+	ctx, cancel := context.WithTimeout(ctx, w.roundBudget-w.probeReserve)
+	defer cancel()
+	ctx, err := w.startRound(ctx, cfg)
+	if err != nil {
+		outcome.Cancelled = errors.Is(err, context.Canceled)
+		outcome.Summary.FailureKind = "identity"
+		outcome.RecordRateError(err, w.now())
+		return Result{Outcome: outcome}, err
 	}
-	if ctx.Err() == nil {
-		w.mu.Lock()
-		w.initialAccessProbed = true
+	// Bound preparatory work as well, so repeatedly slow enumeration or
+	// permission checks cannot consume every chance to read known PR lists.
+	prepare, done := context.WithTimeout(ctx, (w.roundBudget-w.probeReserve)/2)
+	w.refreshDiscoveredRepos(prepare, cfg, outcome, byOwner)
+	if w.ProbeAccess(prepare, cfg) {
+		w.refreshDiscoveredRepos(prepare, cfg, outcome, byOwner)
+	}
+	w.mu.Lock()
+	if !w.currentLocked(checkFor(ctx)) {
 		w.mu.Unlock()
+		done()
+		outcome.Cancelled = true
+		return Result{Outcome: outcome}, context.Canceled
 	}
+	outcome.recordDeadline(prepare)
+	if prepare.Err() == nil {
+		w.initialAccessProbed = true
+		w.discovery.force = false
+	}
+	w.mu.Unlock()
+	done()
 	repos := w.EffectiveWatchRepos(cfg)
 	watched := WatchedRepos(repos)
 	if pruner, ok := w.pulls.(interface{ Prune(map[string]bool) }); ok {
 		pruner.Prune(watched)
 	}
 	result := Result{Watched: watched, Outcome: outcome}
-	me, err := w.CurrentUser(ctx)
-	if err != nil {
-		if errors.Is(err, context.Canceled) {
-			outcome.Cancelled = true
-		} else {
-			if outcome.Summary.FailureKind == "" {
-				outcome.Summary.FailureKind = "identity"
-			}
-			outcome.RecordRateError(err, w.now())
-		}
-		return result, err
-	}
-	result.Me = me
+	check := checkFor(ctx)
+	result.Me = check.Reviewer()
 	fetched, valid := w.FetchAllPulls(ctx, repos, outcome)
+	w.mu.Lock()
+	current := w.currentLocked(check)
+	w.mu.Unlock()
+	if !current || errors.Is(ctx.Err(), context.Canceled) {
+		outcome.Cancelled = true
+		return Result{Outcome: outcome}, context.Canceled
+	}
+	w.recordScans(ctx, cfg, repos, fetched, valid, outcome)
 	result.Repos = make([]RepoPulls, 0, len(repos))
 	for i := range fetched {
 		if valid[i] {
@@ -59,6 +77,29 @@ func (w *Watcher) Poll(ctx context.Context, cfg store.Config, openRepos map[stri
 		result.Vanished, result.Unwatched = w.ClassifyOpenRepos(cfg, repos, openRepos)
 	}
 	return result, nil
+}
+
+// PollDiscoveryOnly refreshes metadata and permissions without opening a
+// PR list, dispatching work or advancing coverage while paused.
+func (w *Watcher) PollDiscoveryOnly(ctx context.Context, cfg store.Config) error {
+	ctx, cancel := context.WithTimeout(ctx, w.roundBudget)
+	defer cancel()
+	ctx, err := w.startRound(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	w.refreshDiscoveredRepos(ctx, cfg, nil, w.openRepos)
+	if w.ProbeAccess(ctx, cfg) {
+		w.refreshDiscoveredRepos(ctx, cfg, nil, w.openRepos)
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.currentLocked(checkFor(ctx)) {
+		return context.Canceled
+	}
+	w.discovery.force = false
+	w.initialAccessProbed = true
+	return ctx.Err()
 }
 
 func (w *Watcher) PausedPoll(ctx context.Context, cfg store.Config) {

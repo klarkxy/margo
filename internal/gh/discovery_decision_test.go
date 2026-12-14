@@ -3,12 +3,15 @@ package gh
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path"
 	"slices"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestDiscovery_T27ReviewerPresence(t *testing.T) {
@@ -85,5 +88,52 @@ func TestDiscovery_T26MalformedChecksAreNotSuccess(t *testing.T) {
 		if _, err := checksServer(t, tc[0], tc[1], 0).HeadChecks(context.Background(), "o", "r", "sha1"); err == nil {
 			t.Fatal("incomplete response was accepted as empty CI")
 		}
+	}
+}
+
+func TestDiscovery_T26LaterPageCanBlockChecks(t *testing.T) {
+	for _, late := range []string{"check-runs", "status"} {
+		t.Run(late, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Query().Get("per_page") != "100" {
+					t.Error("expected a full page")
+				}
+				endpoint := path.Base(r.URL.Path)
+				if endpoint != late {
+					fmt.Fprint(w, `{"check_runs":[]}`)
+					return
+				}
+				if r.URL.Query().Get("page") != "2" {
+					w.Header().Set("Link", "<"+r.URL.Path+"?per_page=100&page=2>; rel=\"next\"")
+					fmt.Fprint(w, `{"total_count":2,"check_runs":[{"status":"completed","conclusion":"success"}],"statuses":[{"state":"success"}]}`)
+					return
+				}
+				fmt.Fprint(w, `{"total_count":2,"check_runs":[{"status":"completed","conclusion":"failure"}],"statuses":[{"state":"failure"}]}`)
+			}))
+			defer server.Close()
+			if state, err := testClient(server).HeadChecks(t.Context(), "o", "r", "sha1"); err != nil || state != ChecksFailed {
+				t.Fatalf("late failure missed: %v, %v", state, err)
+			}
+		})
+	}
+}
+
+func TestDiscovery_T26RejectTruncatedChecksAndRetainRateInfo(t *testing.T) {
+	for _, runs := range []string{`{"total_count":1,"check_runs":[]}`, `{"check_runs":[{"status":"completed","conclusion":"unknown"}]}`} {
+		if _, err := checksServer(t, runs, `{"statuses":[]}`, 0).HeadChecks(t.Context(), "o", "r", "sha1"); err == nil {
+			t.Fatalf("unsafe payload passed: %s", runs)
+		}
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "180")
+		w.Header().Set("X-RateLimit-Remaining", "0")
+		w.Header().Set("X-RateLimit-Reset", "1900000000")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer server.Close()
+	_, err := testClient(server).HeadChecks(t.Context(), "o", "r", "sha1")
+	var api *APIError
+	if !errors.As(err, &api) || api.RetryAfter != 3*time.Minute || api.ResetAt.Unix() != 1900000000 {
+		t.Fatalf("lost rate metadata: %+v", err)
 	}
 }

@@ -78,6 +78,9 @@ func (m *Model) navigate(dest int) {
 func (m *Model) openRepoList(query string) {
 	m.repoTab = reposList
 	m.repoQuery = query
+	if query != "" {
+		m.inventoryFilter = inventoryAll
+	}
 	m.repoShortcutQuery = query != ""
 	m.SetActivePage(PageRepos)
 }

@@ -93,7 +93,6 @@ func (m *Model) detail(c *ui.Context, allGroups, filtered []RepoGroup) {
 							item.HasFullDraft = true
 						}
 					}
-					m.resetRerunIntensityFor(item)
 					m.heroPRCard(c, item)
 					recentID, recent := m.recentPublishFeedback(item.Repo, item.Number)
 					if len(item.PendingDrafts) != 0 {
@@ -270,39 +269,38 @@ func (m *Model) heroPRCard(c *ui.Context, item PRItem) {
 					ContentTransition(ui.ContentTransition{Morph: true})
 			}
 
+			if decision := m.decisionLabel(item.View); decision != "" {
+				ui.Text(c, decision).FontSize(12).TextColor(colors.TextMuted)
+			}
 			closed := prIsClosed(item.View)
-			showRerunRow := !closed && !item.hasCurrentHeadDraftWork() && item.View.Running == nil && !prQueuedOrRetrying(item.View)
+			showRerunRow := !closed && !verifyingPR(item.View) && !item.hasCurrentHeadDraftWork() && item.View.Running == nil && !prQueuedOrRetrying(item.View)
 			if item.Badge == BadgeError && item.View.Last != nil {
 				m.explanationBlock(c, explainAttemptError(*item.View.Last), item.View, item.Repo, item.Number, true, showRerunRow)
-			} else if closed || showRerunRow {
+			} else if closed || verifyingPR(item.View) || showRerunRow {
 				if ex, ok := explainPR(item.View); ok {
 					m.explanationBlock(c, ex, item.View, item.Repo, item.Number, false, showRerunRow)
 				}
 			}
 
 			if showRerunRow {
-				ui.Row(c).FillWidth().Wrap().Gap(10).Padding(2, 0, 0, 0).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, m.Text("cfgIntensity")).FontSize(12).Bold().TextColor(colors.TextMuted).NoWrap()
-					uiSegmented(c, &m.rerunIntensityIdx, m.intensityChoiceLabels(), "pr-rerun-intensity")
-					intensity := intensityChoice(m.rerunIntensityIdx)
-					if item.Badge == BadgeManual {
-						if uiButtonSmall(c, m.Text("manualTrigger"), btnSecondary).Clicked() {
-							m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, item.Repo, item.Number, intensity) })
-						}
-					} else if uiButtonSmall(c, m.Text("rerun"), btnSecondary).Clicked() {
-						m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, item.Repo, item.Number, intensity) })
-					}
-				})
+				label := "rerun"
+				if item.Badge == BadgeManual {
+					label = "manualTrigger"
+				}
+				m.manualActions(c, item, label)
 			}
 		})
 }
 
-func (m *Model) resetRerunIntensityFor(item PRItem) {
-	key := prKeyForParts(item.Repo, item.Number)
-	if m.rerunIntensityPR != key {
-		m.rerunIntensityPR = key
-		m.rerunIntensityIdx = 0
-	}
+func (m *Model) manualActions(c *ui.Context, item PRItem, label string) {
+	ui.Row(c).FillWidth().Wrap().Gap(10).AlignItems(ui.Center).Children(func() {
+		if uiButtonSmall(c, m.Text(label), btnSecondary).Tooltip(m.Text("qManualDraft")).Clicked() {
+			m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, item.Repo, item.Number, "") })
+		}
+		if uiButtonSmall(c, m.Text("manualAdjust"), btnQuiet).Disabled(m.manualEnqueueBusy()).Clicked() {
+			m.openManualOverrides(item)
+		}
+	})
 }
 
 func attemptTriggerText(m *Model, trigger policy.Trigger) string {
@@ -707,14 +705,7 @@ func (m *Model) rechecksAndButtons(c *ui.Context, item PRItem) {
 	}
 
 	if item.canRerunDraft() && item.hasCurrentHeadDraftWork() && item.View.Running == nil && !prQueuedOrRetrying(item.View) {
-		ui.Row(c).FillWidth().Wrap().Gap(10).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, m.Text("cfgIntensity")).FontSize(12).Bold().TextColor(pal.TextMuted)
-			uiSegmented(c, &m.rerunIntensityIdx, m.intensityChoiceLabels(), "draft-rerun-intensity")
-			if uiButtonSmall(c, m.Text("rerun"), btnSecondary).Clicked() {
-				intensity := intensityChoice(m.rerunIntensityIdx)
-				m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, item.Repo, item.Number, intensity) })
-			}
-		})
+		m.manualActions(c, item, "rerun")
 	}
 	// Keep destructive actions outside the publish and rerun action row.
 	ui.Row(c).FillWidth().Padding(8, 0, 0, 0).Children(func() {
@@ -868,62 +859,67 @@ func (m *Model) publishDialog(c *ui.Context) {
 }
 
 func (m *Model) configConfirmDialog(c *ui.Context) {
+	if m.removeRepo != nil {
+		m.removeDialog(c)
+		return
+	}
 	reload := m.confirmReload
 	if !reload && m.confirmAutoPost == nil {
 		return
 	}
 	identity := m.autoPostState()
-	if !reload && identity.enableDone && m.cfgForm.WatchAutoPost {
+	if !reload && identity.enableDone && identity.enableErr == nil && m.cfgForm.WatchAutoPost {
 		m.confirmAutoPost = nil
 		return
 	}
 	pal := pal(c)
 	title, confirm := m.Text("cfgAutoPostConfirm"), m.Text("cfgAutoPostEnable")
+	if identity.scope.apply {
+		title, confirm = m.Text("discoveryConfirm"), m.Text("cfgApplyChanges")
+	}
 	if reload {
 		title, confirm = m.Text("cfgReloadConfirm"), m.Text("cfgReloadDiscard")
 	}
 	open := true
 	ui.DialogBase(c, &open, func(backdrop, panel ui.Element) {
 		applyDialogChrome(backdrop, panel, pal)
-		panel.Width(550)
-		ui.Column(c).FillWidth().Padding(18).Gap(12).Children(func() {
+		width, height := c.Size()
+		panel.Width(min(590, max(1, width-32))).Height(min(505, max(1, height-32)))
+		ui.Column(c).Fill().Padding(18).Gap(10).Children(func() {
 			ui.Text(c, title).FontSize(15).Bold().TextColor(pal.Text)
-			switch {
-			case reload:
-				ui.Text(c, m.Text("cfgReloadWarning")).TextColor(pal.Text)
-			case !identity.done:
-				ui.Text(c, m.Text("cfgCheckingIdentity")).TextColor(pal.Text)
-			case identity.login == "":
-				ui.Text(c, m.Text("cfgIdentityUnavailable")).TextColor(pal.Danger)
-			default:
-				ui.Text(c, m.Text("cfgAutoPostWarning")).TextColor(pal.Text)
-				ui.Text(c, fmt.Sprintf(m.Text("cfgGitHubActive"), "@"+identity.login)).Bold().TextColor(pal.Text)
-				owners := splitCSV(m.cfgForm.WatchOwners)
-				ui.Scroll(c).FillWidth().Height(136).Children(func() {
-					f := m.cfgForm
-					who := []string{m.Text("whoMine"), m.Text("whoReq"), m.Text("whoAll")}
-					empty := m.Text("cfgScopeNone")
-					ui.Column(c).FillWidth().Gap(5).Children(func() {
-						ui.Text(c, m.Text("cfgWho")+": "+who[max(0, min(f.WatchWhoIdx, len(who)-1))]).TextColor(pal.Text)
-						ui.Text(c, m.Text("cfgAuthors")+": "+orDefault(strings.Join(splitCSV(f.WatchAuthors), ", "), empty)).TextColor(pal.Text)
-						ui.Text(c, m.Text("cfgReposSec")+": "+orDefault(strings.Join(f.watchedRepoNames(), ", "), empty)).TextColor(pal.Text)
-						ui.Text(c, m.Text("cfgOwners")+": "+orDefault(strings.Join(owners, ", "), empty)).TextColor(pal.Text)
-					})
+			ui.Scroll(c).FillWidth().Grow(1).Children(func() {
+				ui.Column(c).FillWidth().Gap(8).Children(func() {
+					switch {
+					case reload:
+						ui.Text(c, m.Text("cfgReloadWarning")).TextColor(pal.Text)
+					case !identity.done:
+						ui.Text(c, m.Text("cfgCheckingIdentity")).TextColor(pal.Text)
+					case watchConflict(identity.previewErr):
+						ui.Text(c, m.Text("discoveryConflict")).TextColor(pal.Danger)
+					case identity.previewErr != nil:
+						ui.Text(c, m.Text("discoveryPreviewError")).TextColor(pal.Danger)
+						if !missingWatchRoute(identity.previewErr) {
+							ui.Text(c, firstLine(identity.previewErr.Error())).TextColor(pal.Text)
+						}
+					default:
+						ui.Text(c, m.Text("cfgAutoPostWarning")).TextColor(pal.Text)
+						ui.Text(c, fmt.Sprintf(m.Text("cfgGitHubActive"), "@"+identity.login)).Bold().TextColor(pal.Text)
+						m.scopeDetails(c, identity.scope)
+						ui.Text(c, m.Text("cfgAutoPostExisting")).TextColor(pal.Text)
+						switch {
+						case identity.enabling:
+							ui.Text(c, m.Text("cfgAutoPostSaving")).TextColor(pal.Text)
+						case watchConflict(identity.enableErr):
+							ui.Text(c, m.Text("discoveryConflict")).TextColor(pal.Danger)
+						case identity.enableErr != nil:
+							ui.Text(c, firstLine(identity.enableErr.Error())).TextColor(pal.Danger)
+						case identity.enableDone:
+							ui.Text(c, m.Text("cfgAutoPostNotSaved")).TextColor(pal.Danger)
+						}
+					}
 				})
-				if len(owners) > 0 {
-					ui.Text(c, m.Text("cfgAutoPostDiscovered")).TextColor(pal.Text)
-				}
-				ui.Text(c, m.Text("cfgAutoPostExisting")).TextColor(pal.Text)
-				switch {
-				case identity.enabling:
-					ui.Text(c, m.Text("cfgAutoPostSaving")).TextColor(pal.Text)
-				case identity.enableErr != nil:
-					ui.Text(c, firstLine(identity.enableErr.Error())).TextColor(pal.Danger)
-				case identity.enableDone:
-					ui.Text(c, m.Text("cfgAutoPostNotSaved")).TextColor(pal.Danger)
-				}
-			}
-			ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
+			})
+			ui.Row(c).FillWidth().Wrap().Shrink(0).Gap(10).AlignItems(ui.Center).Children(func() {
 				ui.Spacer(c)
 				if !identity.enabling && uiButton(c, m.Text("cancel"), btnSecondary).Clicked() {
 					open = false
@@ -932,7 +928,7 @@ func (m *Model) configConfirmDialog(c *ui.Context) {
 				if reload {
 					confirmVariant = btnDangerSolid
 				}
-				if (reload || identity.login != "" && !identity.enabling) && uiButton(c, confirm, confirmVariant).Clicked() && open {
+				if (reload || identity.login != "" && !identity.enabling && identity.enableErr == nil) && uiButton(c, confirm, confirmVariant).Clicked() && open {
 					if reload {
 						m.Run(m.prepareConfigReload())
 						open = false

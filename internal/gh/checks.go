@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
 )
 
 type ChecksState int
@@ -32,84 +33,119 @@ func (s ChecksState) String() string {
 // GitHub reports a combined status of "pending" with an empty statuses array
 // when no statuses exist, so state alone never decides.
 func (c *Client) HeadChecks(ctx context.Context, owner, repo, sha string) (ChecksState, error) {
-	runsPath := fmt.Sprintf("/repos/%s/%s/commits/%s/check-runs?per_page=100", url.PathEscape(owner), url.PathEscape(repo), url.PathEscape(sha))
-	var runsPayload struct {
-		CheckRuns []struct {
-			Status     string `json:"status"`
-			Conclusion string `json:"conclusion"`
-		} `json:"check_runs"`
-	}
-	status, _, data, err := c.doRaw(ctx, http.MethodGet, runsPath, nil, nil)
-	if err != nil {
-		return ChecksNone, err
-	}
-	if status < 200 || status >= 300 {
-		return ChecksNone, parseAPIError(http.MethodGet, runsPath, status, nil, data, c.currentToken())
-	}
-	if err := json.Unmarshal(data, &runsPayload); err != nil {
-		return ChecksNone, fmt.Errorf("decode check runs: %w", err)
-	}
-
-	if runsPayload.CheckRuns == nil {
-		return ChecksNone, fmt.Errorf("decode check runs: missing check_runs")
-	}
-
-	pending := false
-	any := false
-	for _, run := range runsPayload.CheckRuns {
-		any = true
-		if run.Status == "" || (run.Status == "completed" && run.Conclusion == "") {
-			return ChecksNone, fmt.Errorf("decode check runs: incomplete run")
+	base := fmt.Sprintf("/repos/%s/%s/commits/%s/", url.PathEscape(owner), url.PathEscape(repo), url.PathEscape(sha))
+	state := ChecksNone
+	for _, endpoint := range []string{"check-runs", "status"} {
+		received, expected := 0, 0
+		for page := 1; ; page++ {
+			if page > 20 {
+				return ChecksNone, fmt.Errorf("too many %s pages", endpoint)
+			}
+			path := base + endpoint + "?per_page=100"
+			if page > 1 {
+				path += "&page=" + strconv.Itoa(page)
+			}
+			status, header, data, err := c.doRaw(ctx, http.MethodGet, path, nil, nil)
+			if err != nil {
+				return ChecksNone, err
+			}
+			if status != http.StatusOK {
+				return ChecksNone, parseAPIError(http.MethodGet, path, status, header, data, c.currentToken())
+			}
+			var payload checksPage
+			if err := json.Unmarshal(data, &payload); err != nil {
+				return ChecksNone, fmt.Errorf("decode %s: %w", endpoint, err)
+			}
+			count, result, err := payload.evaluate(endpoint)
+			if err != nil {
+				return ChecksNone, err
+			}
+			// An explicit failure wins even if later pages are unavailable.
+			if result == ChecksFailed {
+				return ChecksFailed, nil
+			}
+			if result == ChecksPending || state == ChecksNone {
+				state = result
+			}
+			received += count
+			if payload.TotalCount != nil {
+				if *payload.TotalCount < 0 {
+					return ChecksNone, fmt.Errorf("invalid %s total_count", endpoint)
+				}
+				expected = max(expected, *payload.TotalCount)
+			}
+			next := linkNext(header)
+			if next == "" {
+				if received < expected {
+					return ChecksNone, fmt.Errorf("incomplete %s result", endpoint)
+				}
+				break
+			}
+			// Reconstruct the next page on the original endpoint. Do not forward
+			// credentials to an arbitrary URL from a Link header.
+			u, err := url.Parse(next)
+			if err != nil || u.Query().Get("page") != strconv.Itoa(page+1) || count == 0 {
+				return ChecksNone, fmt.Errorf("invalid %s next page", endpoint)
+			}
 		}
-		if run.Status != "completed" {
-			pending = true
-			continue
+	}
+	return state, nil
+}
+
+type checksPage struct {
+	TotalCount *int `json:"total_count"`
+	CheckRuns  []struct {
+		Status     string `json:"status"`
+		Conclusion string `json:"conclusion"`
+	} `json:"check_runs"`
+	Statuses []struct {
+		State string `json:"state"`
+	} `json:"statuses"`
+}
+
+func (p *checksPage) evaluate(endpoint string) (int, ChecksState, error) {
+	result := ChecksPassed
+	if endpoint == "check-runs" {
+		if p.CheckRuns == nil {
+			return 0, ChecksNone, fmt.Errorf("decode check runs: missing check_runs")
 		}
-		switch run.Conclusion {
-		case "failure", "timed_out", "cancelled", "action_required", "startup_failure":
-			// A definite failure wins even if commit statuses are inaccessible.
-			return ChecksFailed, nil
+		if len(p.CheckRuns) == 0 {
+			return 0, ChecksNone, nil
 		}
+		for _, run := range p.CheckRuns {
+			switch run.Status {
+			case "queued", "requested", "waiting", "pending", "in_progress":
+				result = ChecksPending
+			case "completed":
+				switch run.Conclusion {
+				case "success", "skipped", "neutral":
+				case "failure", "timed_out", "cancelled", "action_required", "startup_failure", "stale":
+					return 0, ChecksFailed, nil
+				default:
+					return 0, ChecksNone, fmt.Errorf("decode check runs: missing or invalid conclusion")
+				}
+			default:
+				return 0, ChecksNone, fmt.Errorf("decode check runs: missing or invalid status")
+			}
+		}
+		return len(p.CheckRuns), result, nil
 	}
-
-	statusPath := fmt.Sprintf("/repos/%s/%s/commits/%s/status", url.PathEscape(owner), url.PathEscape(repo), url.PathEscape(sha))
-	var statusPayload struct {
-		Statuses []struct {
-			State string `json:"state"`
-		} `json:"statuses"`
+	if p.Statuses == nil {
+		return 0, ChecksNone, fmt.Errorf("decode commit status: missing statuses")
 	}
-	status, _, data, err = c.doRaw(ctx, http.MethodGet, statusPath, nil, nil)
-	if err != nil {
-		return ChecksNone, err
+	if len(p.Statuses) == 0 {
+		return 0, ChecksNone, nil
 	}
-	if status < 200 || status >= 300 {
-		return ChecksNone, parseAPIError(http.MethodGet, statusPath, status, nil, data, c.currentToken())
-	}
-	if err := json.Unmarshal(data, &statusPayload); err != nil {
-		return ChecksNone, fmt.Errorf("decode commit status: %w", err)
-	}
-
-	if statusPayload.Statuses == nil {
-		return ChecksNone, fmt.Errorf("decode commit status: missing statuses")
-	}
-
-	for _, st := range statusPayload.Statuses {
-		any = true
+	for _, st := range p.Statuses {
 		switch st.State {
 		case "pending":
-			pending = true
+			result = ChecksPending
 		case "failure", "error":
-			return ChecksFailed, nil
+			return 0, ChecksFailed, nil
 		case "success":
 		default:
-			return ChecksNone, fmt.Errorf("decode commit status: missing or invalid state")
+			return 0, ChecksNone, fmt.Errorf("decode commit status: missing or invalid state")
 		}
 	}
-	if !any {
-		return ChecksNone, nil
-	}
-	if pending {
-		return ChecksPending, nil
-	}
-	return ChecksPassed, nil
+	return len(p.Statuses), result, nil
 }

@@ -18,74 +18,92 @@ const (
 )
 
 type repoRow struct {
-	Name    string
-	Index   int
-	Mode    string
-	Watched bool
-	Status  repoRowStatus
-	Owner   string
+	Inventory     bool
+	Name          string
+	ConfigIndices []int
+	Observed      int
+	Preview       bool
+	Index         int
+	Mode          string
+	Watched       bool
+	Status        repoRowStatus
+	Owner         string
 }
 
-func repoRows(f configForm, discovered []string) []repoRow {
-	watchCfg := f.repoWatchConfig()
-	rowsByKey := map[string]repoRow{}
-	for i, repo := range f.Repos {
-		name := strings.TrimSpace(repo.Name)
-		key := strings.ToLower(name)
-		if name == "" {
-			continue
-		}
-		owner, _, _ := strings.Cut(name, "/")
-		watched := repo.EffectivelyWatched(watchCfg)
-		status := repoRowNotMatched
-		switch repo.EffectiveWatchMode() {
-		case store.RepoWatchInclude:
-			status = repoRowWatchedAlways
-		case store.RepoWatchExclude:
-			status = repoRowExcluded
-		default:
-			if watched {
-				status = repoRowWatchedByOwner
-			}
-		}
-		rowsByKey[key] = repoRow{Name: name, Index: i, Mode: repo.EffectiveWatchMode(), Watched: watched, Status: status, Owner: owner}
+// A legacy service has no per-repo proof of a successful scan. PR records
+// supply observed counts only, never membership or a confirmed zero.
+func legacyRepoRows(saved store.Config, watched []string, pulls []engine.PRView) []repoRow {
+	rows := repoRows(configForm{Repos: saved.Repos}, watched)
+	counts := map[string]int{}
+	for _, pr := range pulls {
+		counts[store.RepoKey(pr.Key.FullName())]++
 	}
-	for _, name := range discovered {
-		name = strings.TrimSpace(name)
-		key := strings.ToLower(name)
-		if name == "" || rowsByKey[key].Name != "" {
-			continue
-		}
-		repo := store.RepoConfig{Name: name}
-		owner, _, _ := strings.Cut(name, "/")
-		watched := repo.EffectivelyWatched(watchCfg)
-		status := repoRowNotMatched
-		if watched {
-			status = repoRowWatchedByOwner
-		}
-		rowsByKey[key] = repoRow{Name: name, Index: -1, Mode: store.RepoWatchInherit, Watched: watched, Status: status, Owner: owner}
+	for i := range rows {
+		rows[i].Observed = counts[store.RepoKey(rows[i].Name)]
 	}
-	out := make([]repoRow, 0, len(rowsByKey))
-	for _, row := range rowsByKey {
-		out = append(out, row)
-	}
-	sort.Slice(out, func(i, j int) bool {
-		li, lj := strings.ToLower(out[i].Name), strings.ToLower(out[j].Name)
-		if li != lj {
-			return li < lj
-		}
-		return out[i].Name < out[j].Name
-	})
-	return out
+	return rows
 }
 
-func effectiveRepoRows(f configForm, pulls []engine.PRView) []repoRow {
-	return repoRows(f, discoveredUnwatchedRepos(f.Repos, pulls))
+func repoRows(saved configForm, watched []string) []repoRow {
+	names := map[string]string{}
+	active := map[string]bool{}
+	for _, name := range watched {
+		if key := store.RepoKey(name); key != "" {
+			names[key] = strings.TrimSpace(name)
+			active[key] = true
+		}
+	}
+	for _, repo := range saved.Repos {
+		if key := store.RepoKey(repo.Name); key != "" {
+			names[key] = strings.TrimSpace(repo.Name)
+		}
+	}
+	index := store.RepoIndex(store.Config{Repos: saved.Repos})
+	rows := make([]repoRow, 0, len(names))
+	for key, name := range names {
+		owner, _, _ := strings.Cut(name, "/")
+		row := repoRow{Name: name, Owner: owner, Index: -1, ConfigIndices: index[key], Mode: store.RepoWatchInherit, Status: repoRowNotMatched, Watched: active[key]}
+		if len(index[key]) == 1 {
+			row.Index = index[key][0]
+			row.Mode = saved.Repos[row.Index].EffectiveWatchMode()
+		}
+		switch {
+		case len(index[key]) > 1:
+			row.Watched = false
+		case row.Mode == store.RepoWatchExclude:
+			row.Status = repoRowExcluded
+		case row.Watched && row.Mode == store.RepoWatchInclude:
+			row.Status = repoRowWatchedAlways
+		case row.Watched:
+			row.Status = repoRowWatchedByOwner
+		}
+		rows = append(rows, row)
+	}
+	sort.Slice(rows, func(i, j int) bool { return store.RepoKey(rows[i].Name) < store.RepoKey(rows[j].Name) })
+	return rows
+}
+
+// Draft controls use their own indices; they do not alter live membership.
+func (m *Model) previewRows(rows []repoRow) []repoRow {
+	if !m.cfgDirty {
+		return rows
+	}
+	seen := map[string]bool{}
+	for _, r := range rows {
+		seen[store.RepoKey(r.Name)] = true
+	}
+	for _, r := range repoRows(m.cfgForm, nil) {
+		if !seen[store.RepoKey(r.Name)] {
+			r.Preview = true
+			rows = append(rows, r)
+		}
+	}
+	return rows
 }
 
 func (m *Model) ensureRepoConfig(row repoRow) *store.RepoConfig {
-	if row.Index >= 0 && row.Index < len(m.cfgForm.Repos) {
-		return &m.cfgForm.Repos[row.Index]
+	if ids := store.RepoIndices(store.Config{Repos: m.cfgForm.Repos}, row.Name); len(ids) == 1 {
+		return &m.cfgForm.Repos[ids[0]]
 	}
 	m.cfgForm.Repos = append(m.cfgForm.Repos, store.RepoConfig{Name: row.Name})
 	return &m.cfgForm.Repos[len(m.cfgForm.Repos)-1]

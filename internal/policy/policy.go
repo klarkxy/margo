@@ -38,6 +38,9 @@ const (
 	ReasonClosed              Reason = "closed"
 	ReasonAccessBlocked       Reason = "access_blocked"
 	ReasonHeld                Reason = "held"
+	ReasonPartialDiscovery    Reason = "partial_discovery"
+	ReasonPersistenceFailed   Reason = "persistence_failed"
+	ReasonScanUnverified      Reason = "scan_unverified"
 	ReasonNotWatched          Reason = "not_watched"
 	ReasonIdentityUnknown     Reason = "identity_unknown"
 	ReasonReviewersUnknown    Reason = "reviewers_unknown"
@@ -82,10 +85,11 @@ const (
 )
 
 type RepoScope struct {
-	Watched     bool
-	Blocked     bool
-	Hold        bool
-	WriteReview bool
+	AutoHoldReason string
+	Watched        bool
+	Blocked        bool
+	Hold           bool
+	WriteReview    bool
 }
 
 type Observation struct {
@@ -100,9 +104,12 @@ type Observation struct {
 }
 
 type Checks struct {
-	State  gh.ChecksState
-	Failed bool      // query failed, not a failed CI conclusion
-	At     time.Time // last result or retryable lookup failure
+	State          gh.ChecksState
+	Failed         bool      // query failed, not a failed CI conclusion
+	At             time.Time // last result or retryable lookup failure
+	Failures       int
+	FirstFailure   time.Time
+	RetryNotBefore time.Time
 }
 
 type DocFacts struct {
@@ -161,6 +168,58 @@ type Decision struct {
 
 const MaxRetries = 3
 const ChecksPendingLimit = 30 * time.Minute
+
+// CheckInterval keeps even an invalid/zero polling interval from busy-looping.
+func CheckInterval(interval time.Duration) time.Duration {
+	if interval <= 0 {
+		return time.Minute
+	}
+	return interval
+}
+
+// RecordChecks records consecutive failures for one head and identity only.
+// An API error never means GitHub confirmed the absence of checks.
+func RecordChecks(previous *Checks, result gh.ChecksState, err error, now time.Time) *Checks {
+	c := &Checks{State: result, Failed: err != nil, At: now}
+	if err == nil && result != gh.ChecksFailed {
+		return c
+	}
+	c.FirstFailure, c.Failures = now, 1
+	if previous != nil && previous.Failures > 0 {
+		c.FirstFailure, c.Failures = previous.FirstFailure, previous.Failures+1
+	}
+	var api *gh.APIError
+	if errors.As(err, &api) {
+		c.RetryNotBefore = now.Add(api.RetryAfter)
+		if api.RateLimited && api.ResetAt.After(c.RetryNotBefore) {
+			c.RetryNotBefore = api.ResetAt
+		}
+	}
+	return c
+}
+
+func (c *Checks) retryChecks(d Decision, now time.Time, interval time.Duration) Decision {
+	d.Action, d.Reason = ActionWait, ReasonChecksUnknown
+	if c.State == gh.ChecksFailed {
+		d.Reason = ReasonChecksFailed
+	}
+	delay := CheckInterval(interval)
+	for i := 1; i < c.Failures && delay < time.Hour; i++ {
+		delay = min(2*delay, time.Hour)
+	}
+	due := c.At.Add(delay)
+	if c.RetryNotBefore.After(due) {
+		due = c.RetryNotBefore
+	}
+	// Avoid polling a permanently failing head for the lifetime of the PR.
+	deadline := c.FirstFailure.Add(24 * time.Hour)
+	if !c.FirstFailure.IsZero() && (!now.Before(deadline) || !due.Before(deadline)) {
+		d.Action = ActionIdle
+		return d
+	}
+	d.At, d.NeedChecks = due, !now.Before(due)
+	return d
+}
 
 func matchesWho(in Input) bool {
 	if in.Pull == nil {
@@ -236,7 +295,9 @@ func analyzeSequence(seq []AttemptSummary) seqAnalysis {
 	case state.OutcomeSucceeded:
 		return seqAnalysis{terminal: true, outcome: last.Outcome}
 	case state.OutcomeFailed:
-		if Transient(last.ErrorClass) && last.Retry < MaxRetries {
+		// While verification is pending Decide holds the request. A later
+		// open observation must not reset the same head/request's retry budget.
+		if (Transient(last.ErrorClass) || last.ErrorClass == ErrClassUnverified) && last.Retry < MaxRetries {
 			next := last.Retry + 1
 			return seqAnalysis{retryPending: true, nextRetry: next, due: last.FinishedAt.Add(Backoff(next))}
 		}
@@ -258,7 +319,7 @@ func analyzeSequence(seq []AttemptSummary) seqAnalysis {
 func attemptsOnHead(attempts []AttemptSummary, head string, watchOnly bool) []AttemptSummary {
 	var out []AttemptSummary
 	for _, a := range attempts {
-		if a.ErrorClass == ErrClassUnverified || !strings.EqualFold(a.Head, head) {
+		if !strings.EqualFold(a.Head, head) {
 			continue
 		}
 		if watchOnly && a.Trigger != TriggerWatch {
@@ -272,7 +333,7 @@ func attemptsOnHead(attempts []AttemptSummary, head string, watchOnly bool) []At
 func manualAttempts(attempts []AttemptSummary, req *state.Request) []AttemptSummary {
 	var out []AttemptSummary
 	for _, a := range attempts {
-		if a.ErrorClass == ErrClassUnverified || a.Trigger != TriggerManual {
+		if a.Trigger != TriggerManual {
 			continue
 		}
 		if req.ID != "" {
@@ -321,15 +382,15 @@ func Decide(in Input) Decision {
 		d.ClearRequest = in.Request != nil
 		return d
 	}
+	if in.Repo.Blocked {
+		d.Action, d.Reason = ActionWait, ReasonAccessBlocked
+		return d
+	}
 	if in.VerificationPending && (in.Request == nil || awaitingAccess(in.Attempts, in.Request)) {
 		d.Action, d.Reason = ActionWait, ReasonVerificationPending
 		if !in.Repo.Watched {
 			d.Stop = StopWatch
 		}
-		return d
-	}
-	if in.Repo.Blocked {
-		d.Action, d.Reason = ActionWait, ReasonAccessBlocked
 		return d
 	}
 	if in.Repo.Hold {
@@ -436,6 +497,14 @@ func Decide(in Input) Decision {
 		return d
 	}
 
+	if in.Paused {
+		d.Action, d.Reason = ActionWait, ReasonPaused
+		return d
+	}
+	if in.Repo.AutoHoldReason != "" {
+		d.Action, d.Reason = ActionWait, Reason(in.Repo.AutoHoldReason)
+		return d
+	}
 	retry := 0
 	if watchSeq.retryPending {
 		if in.Now.Before(watchSeq.due) {
@@ -459,42 +528,21 @@ func Decide(in Input) Decision {
 				d.Action, d.Reason = ActionWait, ReasonChecksUnknown
 				d.NeedChecks = true
 				return d
-			case in.Checks.State == gh.ChecksFailed:
-				// A failed lookup after an explicit failure is not a green CI
-				// signal. Recheck the same head without a busy retry loop.
-				d.Action, d.Reason = ActionWait, ReasonChecksFailed
-				interval := in.Settings.Interval
-				if interval <= 0 {
-					interval = time.Minute
-				}
-				d.At = in.Checks.At.Add(interval)
-				d.NeedChecks = !in.Now.Before(d.At)
-				return d
-			case in.Checks.Failed:
-				// Preserve best-effort checks when no failure was established.
+			case in.Checks.State == gh.ChecksFailed || in.Checks.Failed:
+				return in.Checks.retryChecks(d, in.Now, in.Settings.Interval)
 			case in.Checks.State == gh.ChecksPending:
 				if in.Now.Sub(in.Pull.HeadSeenAt) < ChecksPendingLimit {
 					d.Action, d.Reason = ActionWait, ReasonChecksPending
 					d.NeedChecks = true
 					deadline := in.Pull.HeadSeenAt.Add(ChecksPendingLimit)
-					if in.Settings.Interval > 0 {
-						interval := in.Now.Add(in.Settings.Interval)
-						if interval.Before(deadline) {
-							d.At = interval
-						} else {
-							d.At = deadline
-						}
-					} else {
+					d.At = in.Now.Add(CheckInterval(in.Settings.Interval))
+					if deadline.Before(d.At) {
 						d.At = deadline
 					}
 					return d
 				}
 			}
 		}
-	}
-	if in.Paused {
-		d.Action, d.Reason = ActionWait, ReasonPaused
-		return d
 	}
 	if in.BreakerOpenUntil.After(in.Now) {
 		d.Action, d.Reason = ActionWait, ReasonBreakerOpen
@@ -566,6 +614,9 @@ func ShouldAutoPost(in Input, trigger Trigger) (bool, Reason) {
 	}
 	if !in.Repo.Watched {
 		return false, ReasonNotWatched
+	}
+	if in.Repo.AutoHoldReason != "" {
+		return false, Reason(in.Repo.AutoHoldReason)
 	}
 	if in.Me == "" && whoNeedsIdentity(in.Settings.Who) {
 		return false, ReasonIdentityUnknown

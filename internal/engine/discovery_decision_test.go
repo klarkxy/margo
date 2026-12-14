@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -302,4 +303,231 @@ func TestDiscovery_T27LiveWithdrawalBeforeFreshPublish(t *testing.T) {
 		return
 	}
 	t.Fatal("publication decision did not complete")
+}
+
+func TestDiscovery_T27PausedAccountSwitchDropsReviewerFacts(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/user" {
+			t.Errorf("unexpected paused request: %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		fmt.Fprint(w, `{"login":"other"}`)
+	}))
+	defer server.Close()
+	h := newHarness(t)
+	h.cfg.Watch.Who = "requested"
+	h.watcher.results = []watch.Result{pullResult("o/r", "o", "r", requestedPull(1, "me", "other"))}
+	h.start()
+	defer h.stop()
+	h.releasePoll()
+	if err := h.engine.SetPaused(h.ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	key := state.NewPRKey("o", "r", 1)
+	if err := h.engine.call(h.ctx, func() error {
+		p := h.engine.pr(key)
+		p.checks = &policy.Checks{State: gh.ChecksPassed, At: h.clock.Now()}
+		p.checksSha = p.obs.HeadSHA
+		h.engine.watcher = watch.New(watch.Options{GitHub: &gh.Client{BaseURL: server.URL, HTTP: server.Client()}})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.engine.RefreshWatch(h.ctx); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for h.engine.Snapshot().Me != "other" {
+		if time.Now().After(deadline) {
+			t.Fatalf("replacement account not observed: %+v", h.engine.Snapshot())
+		}
+		time.Sleep(time.Millisecond)
+	}
+	stale, err := callActor(h.engine, h.ctx, func() (bool, error) {
+		p := h.engine.pr(key)
+		return p.checks != nil || p.obs.ReviewersKnown || p.obs.RequestedReviewers != nil, nil
+	})
+	if err != nil || stale {
+		t.Fatalf("retained reviewer facts after paused account switch: stale=%v err=%v", stale, err)
+	}
+}
+
+func TestDiscovery_T27ShutdownDrainsLiveApproval(t *testing.T) {
+	for _, withdraw := range []bool{false, true} {
+		t.Run(fmt.Sprint("withdraw=", withdraw), func(t *testing.T) {
+			h := newHarness(t)
+			h.engine.shutdownGrace = 4 * time.Second
+			h.cfg.Watch.Who = "requested"
+			h.cfg.Watch.Debounce = "1ms"
+			h.cfg.Watch.AutoPost = true
+			h.watcher.results = []watch.Result{pullResult("o/r", "o", "r", requestedPull(1, "me"))}
+			reading, release := make(chan struct{}), make(chan struct{})
+			var posts atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == "GET" && r.URL.Path == "/repos/o/r/pulls/1":
+					close(reading)
+					select {
+					case <-release:
+					case <-r.Context().Done():
+						return
+					}
+					reviewers := `[{"login":"me"}]`
+					if withdraw {
+						reviewers = "[]"
+					}
+					fmt.Fprintf(w, `{"number":1,"state":"open","base":{"repo":{"full_name":"o/r"}},"head":{"sha":"abc"},"user":{"login":"author"},"author_association":"MEMBER","requested_reviewers":%s}`, reviewers)
+				case r.Method == "POST" && r.URL.Path == "/repos/o/r/pulls/1/reviews":
+					posts.Add(1)
+					fmt.Fprint(w, `{"id":42,"submitted_at":"2026-12-10T00:00:00Z"}`)
+				default:
+					t.Errorf("unexpected fake request: %s %s", r.Method, r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			h.engine.publisher = RunnerPublisher{GitHub: &gh.Client{BaseURL: server.URL, HTTP: server.Client()}, Book: h.book, LoadForPost: func() (store.Config, error) { return h.cfg, nil }}
+			h.start()
+			defer h.stop()
+			h.releasePoll()
+			h.advance(time.Millisecond)
+			a := h.awaitStarted()
+			h.finishAndWait(a.ID, ExecResult{Draft: draftFor("o", "r", 1, "abc")})
+			select {
+			case <-reading:
+			case <-time.After(3 * time.Second):
+				t.Fatal("no live read")
+			}
+			h.cancel()
+			deadline := time.Now().Add(2 * time.Second)
+			for !errors.Is(h.engine.call(t.Context(), func() error { return nil }), ErrStopped) {
+				if time.Now().After(deadline) {
+					close(release)
+					t.Fatal("actor failed to stop new work")
+				}
+				time.Sleep(time.Millisecond)
+			}
+			close(release)
+			h.stop()
+			v, _ := h.engine.Attempt(a.ID)
+			if v.Publish == nil {
+				t.Fatal("missing publication receipt")
+			}
+			if withdraw {
+				if v.Publish.Status != "skipped" || posts.Load() != 0 || len(v.Publish.Warnings) == 0 {
+					t.Fatalf("withdrawal during drain: %+v posts=%d", v.Publish, posts.Load())
+				}
+			} else if v.Publish.Status != "posted" || v.Publish.ReviewID != 42 || posts.Load() != 1 {
+				t.Fatalf("admitted publication lost: %+v posts=%d", v.Publish, posts.Load())
+			}
+		})
+	}
+}
+
+func TestDiscovery_T27FirstIdentityPreservesLiveReviewer(t *testing.T) {
+	h := newHarness(t)
+	h.cfg.Watch.Who = "requested"
+	h.watcher.results = []watch.Result{pullResult("o/r", "o", "r")}
+	h.start()
+	defer h.stop()
+	h.awaitPollStarted()
+	key := state.NewPRKey("o", "r", 1)
+	if err := h.injectOpenPull(key, requestedPull(1, "me")); err != nil {
+		t.Fatal(err)
+	}
+	h.watcher.release <- struct{}{}
+	select {
+	case <-h.watcher.recorded:
+	case <-time.After(3 * time.Second):
+		t.Fatal("poll not applied")
+	}
+	h.barrier()
+	if got := h.engine.Snapshot().PRs[0].Reason; got != policy.ReasonDebounce {
+		t.Fatalf("first login lost reviewer: %v", got)
+	}
+}
+
+func TestDiscovery_T26PauseCancelsInflightAndRefreshesOnResume(t *testing.T) {
+	h := newHarness(t)
+	h.cfg.Watch.WaitForChecks = new(true)
+	h.cfg.Watch.Debounce = "1ms"
+	h.watcher.checksGate = make(chan struct{})
+	h.watcher.checksState = gh.ChecksPassed
+	h.watcher.results = []watch.Result{pullResult("o/r", "o", "r", openPull(1, "me", "abc"))}
+	h.watcher.results = append(h.watcher.results, h.watcher.results[0])
+	h.start()
+	defer h.stop()
+	h.releasePoll()
+	h.advance(time.Millisecond)
+	select {
+	case <-h.watcher.checksStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("no initial checks")
+	}
+	if err := h.engine.SetPaused(h.ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	if v := h.engine.Snapshot().PRs[0]; v.Reason != policy.ReasonPaused || !v.At.IsZero() {
+		t.Fatalf("pause did not suspend checks: %+v", v)
+	}
+	key := state.NewPRKey("o", "r", 1)
+	active, err := callActor(h.engine, h.ctx, func() (bool, error) { return h.engine.pr(key).checksCancel != nil, nil })
+	if err != nil || active {
+		t.Fatalf("in-flight check not canceled: %v %v", active, err)
+	}
+	close(h.watcher.checksGate)
+	h.advance(20 * time.Minute)
+	h.expectNoStart()
+	if calls := h.watcher.checksCallCount(); calls != 1 {
+		t.Fatalf("paused check calls=%d", calls)
+	}
+	if err := h.engine.SetPaused(h.ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	h.releasePoll()
+	a := h.awaitStarted()
+	if calls := h.watcher.checksCallCount(); calls != 2 {
+		t.Fatalf("stale pass accepted, calls=%d", calls)
+	}
+	h.finishAndWait(a.ID, ExecResult{Draft: draftFor("o", "r", 1, a.Head)})
+}
+
+func TestDiscovery_T26FirstUnreadableDoesNotRun(t *testing.T) {
+	h := newHarness(t)
+	h.cfg.Watch.WaitForChecks = new(true)
+	h.cfg.Watch.Debounce = "1ms"
+	h.watcher.checksErr = &gh.APIError{Status: 429, RateLimited: true, RetryAfter: 25 * time.Minute}
+	h.watcher.results = []watch.Result{pullResult("o/r", "o", "r", openPull(1, "me", "abc"))}
+	h.start()
+	defer h.stop()
+	h.releasePoll()
+	h.advance(time.Millisecond)
+	due := h.clock.Now().Add(25 * time.Minute)
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		v := h.engine.Snapshot().PRs[0]
+		if v.Reason == policy.ReasonChecksUnknown && v.At.Equal(due) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("missing safe retry after 429: %+v", v)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	h.watcher.mu.Lock()
+	h.watcher.checksErr = nil
+	h.watcher.checksState = gh.ChecksNone
+	h.watcher.mu.Unlock()
+	h.advance(25*time.Minute - time.Nanosecond)
+	h.expectNoStart()
+	if n := h.watcher.checksCallCount(); n != 1 {
+		t.Fatalf("early calls: %d", n)
+	}
+	h.advance(time.Nanosecond)
+	a := h.awaitStarted()
+	if n := h.watcher.checksCallCount(); n != 2 {
+		t.Fatalf("missed confirmed empty response: %d", n)
+	}
+	h.finishAndWait(a.ID, ExecResult{Draft: draftFor("o", "r", 1, a.Head)})
 }

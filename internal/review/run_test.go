@@ -259,6 +259,7 @@ func TestReviewerFailureIsIsolated(t *testing.T) {
 }
 
 type surveyRoleStreamer struct {
+	planSize int
 	mu       sync.Mutex
 	requests []llm.Request
 }
@@ -276,9 +277,12 @@ func (s *surveyRoleStreamer) Stream(ctx context.Context, req llm.Request) iter.S
 	switch {
 	case strings.Contains(text, "plan the review"):
 		out = `{"directions":[{"name":"data flow","focus":"check data flow","questions":["does input reach output?"]},{"name":"errors","focus":"check errors","questions":["are errors handled?"]}]}`
+		if s.planSize > 0 {
+			out = directionsJSON(s.planSize)
+		}
 	case strings.Contains(text, "review direction 1"):
 		out = `{"findings":[{"kind":"bug","severity":"low","path":"x.go","start_line":1,"end_line":1,"title":"title","scenario":"scenario","evidence":[]}]}`
-	case strings.Contains(text, "review direction 2"):
+	case strings.Contains(text, "review direction "):
 		out = `{"findings":[]}`
 	}
 	return func(yield func(llm.Event, error) bool) {
@@ -305,6 +309,21 @@ func surveyTestInput(t *testing.T) *source.ReviewInput {
 		{Path: "w.go", Status: diff.StatusModified, Added: 1, Hunks: []*diff.Hunk{{HeadStart: 1, HeadCount: 1, Lines: []diff.Line{{Kind: diff.LineAdded, Text: "package w", HeadLine: 1}}}}},
 	}
 	return &source.ReviewInput{Mode: source.ModeWorktree, RepoDir: dir, MainDir: dir, Base: "base", Diff: &diff.Set{Files: files}}
+}
+
+func TestSurveyDirectionsIndependentOfGroupLimit(t *testing.T) {
+	const directions = 8
+	streamer := &surveyRoleStreamer{planSize: directions}
+	result, err := Run(t.Context(), Options{
+		Input: surveyTestInput(t), Client: streamer, Model: "fake", MaxGroups: 6,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// One survey, one planner, then a reviewer for each planned direction.
+	if len(streamer.requests) != directions+2 || len(result.IncompleteDirections) != 0 {
+		t.Fatalf("requests=%d incomplete=%v", len(streamer.requests), result.IncompleteDirections)
+	}
 }
 
 func TestSurveyPipelineAndForkedPrefixes(t *testing.T) {

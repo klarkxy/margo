@@ -296,7 +296,7 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 					// Check before dispatch and again with the runner's live GetPR
 					// before starting a new publish intent. No extra network read.
 					allow := func(live *gh.PR) bool {
-						ok, err := callActor(e, ctx, func() (bool, error) {
+						ok, err := callActorDuringDrain(e, ctx, live != nil, func() (bool, error) {
 							if version != e.pullVersion(key) || e.prs[key] != pr {
 								return false, nil
 							}

@@ -580,6 +580,8 @@ func (m *Model) discoveryHealthLabels(health *api.DaemonHealth) []string {
 			labels = append(labels, m.Text("pollSettingsFailed"))
 		case "identity":
 			labels = append(labels, m.Text("pollIdentityFailed"))
+		case "timeout":
+			labels = append(labels, m.Text("pollTimeout"))
 		case "open_pulls":
 			labels = append(labels, m.Text("pollOpenPullsFailed"))
 		}
@@ -899,11 +901,8 @@ func (m *Model) attentionCard(c *ui.Context, attention Attention, selected bool)
 }
 
 func (m *Model) setupRowsForPulls(cfgSnap api.ConfigSnapshot, prs []engine.PRView) []repoRow {
-	form := m.cfgForm
-	if !m.cfgFormInit {
-		form = newConfigForm(cfgSnap.Config)
-	}
-	return effectiveRepoRows(form, prs)
+	status, _, _, _, _, _ := m.Snapshot()
+	return legacyRepoRows(cfgSnap.Config, status.WatchedRepos, prs)
 }
 
 func (m *Model) sidebarInbox(c *ui.Context, attention []Attention, prs []engine.PRView) []RepoGroup {

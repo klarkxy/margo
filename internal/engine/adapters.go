@@ -176,7 +176,10 @@ func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow fun
 		CanWriteReview: p.CanWriteReview, WriteReviewAvailable: p.WriteReviewAvailable,
 	}, draftID, nil, func(store.Draft, string) bool { return true })
 	out := state.Publication{Status: "posted", ReviewID: posted.ReviewID, HTMLURL: posted.HTMLURL, Warnings: posted.Warnings}
-	if errors.Is(err, runner.ErrDraftPR) || errors.Is(err, runner.ErrAutoPostSkipped) {
+	if errors.Is(err, runner.ErrAutoPostSkipped) {
+		return state.Publication{Status: "skipped", Warnings: []string{"Auto-post skipped: review eligibility could not be confirmed. The draft remains local."}}
+	}
+	if errors.Is(err, runner.ErrDraftPR) {
 		return state.Publication{Status: "skipped"}
 	}
 	if err != nil {

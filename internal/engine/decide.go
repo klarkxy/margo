@@ -14,17 +14,30 @@ import (
 )
 
 func (e *Engine) reloadConfig() {
-	cfg, err := e.loadConfig()
+	previous, hadConfig := e.cfg, e.haveConfig
+	var cfg store.Config
+	var revision string
+	var err error
+	if e.loadActive != nil {
+		cfg, revision, err = e.loadActive()
+	} else {
+		cfg, err = e.loadConfig()
+	}
 	if err != nil {
 		e.logOnce("config", "load config: %v", err)
 		return
 	}
 	delete(e.loggedOnce, "config")
-	if !e.haveConfig || !reflect.DeepEqual(cfg, e.cfg) {
+	changed := !e.haveConfig || !reflect.DeepEqual(cfg, e.cfg)
+	if changed {
 		e.scopeRevision++
 	}
+	e.discovery.revision = revision
 	e.cfg = cfg
 	e.haveConfig = true
+	if changed {
+		e.reconfigureWatch(previous, hadConfig)
+	}
 	settings, err := store.ResolveWatch(cfg)
 	if err != nil {
 		e.logOnce("settings", "resolve watch settings: %v", err)
@@ -73,6 +86,10 @@ func (e *Engine) input(pr *prState, now time.Time) policy.Input {
 	if pr.checks != nil && pr.obs != nil && strings.EqualFold(pr.checksSha, pr.obs.HeadSHA) {
 		checks = pr.checks
 	}
+	scope := e.watcher.Scope(e.cfg, pr.key.FullName())
+	if e.discovery.awaitingCoverage && scope.AutoHoldReason == "" {
+		scope.AutoHoldReason = "scan_unverified"
+	}
 	in := policy.Input{
 		VerificationPending: pr.verificationPending,
 		Now:                 now,
@@ -80,7 +97,7 @@ func (e *Engine) input(pr *prState, now time.Time) policy.Input {
 		AutoPost:            e.cfg.Watch.AutoPost,
 		Me:                  e.me,
 		Paused:              e.paused,
-		Repo:                e.watcher.Scope(e.cfg, pr.key.FullName()),
+		Repo:                scope,
 		Pull:                pr.obs,
 		Checks:              checks,
 		Doc: policy.DocFacts{
@@ -165,9 +182,9 @@ func (e *Engine) applyDecision(pr *prState, d policy.Decision, now time.Time) {
 			})
 		})
 	}
-	if !e.shutdown && d.NeedChecks && pr.obs != nil && pr.checksCancel == nil {
+	if !e.shutdown && !e.paused && d.NeedChecks && pr.obs != nil && pr.checksCancel == nil {
 		if pr.checks == nil || !strings.EqualFold(pr.checksSha, pr.obs.HeadSHA) ||
-			!now.Before(pr.checks.At.Add(e.settings.Interval)) {
+			!now.Before(pr.checks.At.Add(policy.CheckInterval(e.settings.Interval))) {
 			e.fetchChecks(pr)
 		}
 	}
@@ -182,6 +199,11 @@ func (e *Engine) applyDecision(pr *prState, d policy.Decision, now time.Time) {
 
 func (pr *prState) invalidateChecks() {
 	pr.checks = nil
+	pr.cancelChecks()
+}
+
+// A pause cancels pending reads without forgetting a failed head or its backoff.
+func (pr *prState) cancelChecks() {
 	pr.checksEpoch++
 	if pr.checksCancel != nil {
 		pr.checksCancel()
@@ -191,7 +213,7 @@ func (pr *prState) invalidateChecks() {
 
 func (e *Engine) fetchChecks(pr *prState) {
 	key, sha, me := pr.key, pr.obs.HeadSHA, e.me
-	epoch, interval := pr.checksEpoch, e.settings.Interval
+	epoch, interval := pr.checksEpoch, policy.CheckInterval(e.settings.Interval)
 	ctx, cancel := context.WithCancel(e.bgCtx)
 	pr.checksCancel = cancel
 	e.bgWG.Add(1)
@@ -220,7 +242,7 @@ func (e *Engine) fetchChecks(pr *prState) {
 			} else {
 				delete(e.loggedOnce, logKey)
 			}
-			p.checks = &policy.Checks{State: result, Failed: err != nil, At: e.clock.Now()}
+			p.checks = policy.RecordChecks(p.checks, result, err, e.clock.Now())
 			p.checksSha = sha
 			e.decideAndDispatch([]state.PRKey{key})
 		})
@@ -305,13 +327,7 @@ func (e *Engine) targetSelectionForPR(pr *prState) string {
 		return strings.TrimSpace(req.Params.Model)
 	}
 	repoFullName := pr.key.FullName()
-	var repoEntry *store.RepoConfig
-	for i := range e.cfg.Repos {
-		if strings.EqualFold(e.cfg.Repos[i].Name, repoFullName) {
-			repoEntry = &e.cfg.Repos[i]
-			break
-		}
-	}
+	repoEntry := store.FindRepo(e.cfg, repoFullName)
 	author, assoc := "", ""
 	if pr.obs != nil {
 		author = pr.obs.Author

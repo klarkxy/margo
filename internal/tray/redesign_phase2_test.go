@@ -171,7 +171,7 @@ func TestSetThemeModeClampsAndNotifies(t *testing.T) {
 func TestAdvancedReviewAndPollingDisclosuresAreIndependent(t *testing.T) {
 	m := &Model{status: api.Status{Language: "en"}, cfgForm: newConfigForm(store.DefaultConfig())}
 	review := ui.NewTester(func(c *ui.Context) { m.configSubReview(c) }, 900, 600)
-	if err := review.Click(m.Text("advancedToggle")); err != nil {
+	if err := review.Click(m.Text("cfgAdvancedLimits")); err != nil {
 		t.Fatalf("open review advanced controls: %v", err)
 	}
 	if !m.advReviewOpen || m.advPollingOpen {
@@ -185,7 +185,7 @@ func TestAdvancedReviewAndPollingDisclosuresAreIndependent(t *testing.T) {
 	if !m.advReviewOpen || !m.advPollingOpen {
 		t.Fatalf("polling disclosure did not stay independent: review=%v polling=%v", m.advReviewOpen, m.advPollingOpen)
 	}
-	if err := review.Click(m.Text("advancedToggle")); err != nil {
+	if err := review.Click(m.Text("cfgAdvancedLimits")); err != nil {
 		t.Fatalf("close review advanced controls: %v", err)
 	}
 	if m.advReviewOpen || !m.advPollingOpen {
@@ -193,38 +193,24 @@ func TestAdvancedReviewAndPollingDisclosuresAreIndependent(t *testing.T) {
 	}
 }
 
-func TestRerunIntensityResetsWhenSwitchingPR(t *testing.T) {
-	m := &Model{}
-	first := PRItem{Repo: "o/r", Number: 1}
-	second := PRItem{Repo: "o/r", Number: 2}
-	m.resetRerunIntensityFor(first)
-	m.rerunIntensityIdx = 2
-	m.resetRerunIntensityFor(first)
-	if m.rerunIntensityIdx != 2 {
-		t.Fatalf("same PR reset rerun intensity to %d", m.rerunIntensityIdx)
-	}
-	m.resetRerunIntensityFor(second)
-	if m.rerunIntensityIdx != 0 {
-		t.Fatalf("switching PR left rerun intensity at %d", m.rerunIntensityIdx)
-	}
-}
-
-func TestDetailSwitchingPRResetsRerunIntensityWithoutRerunRow(t *testing.T) {
-	first := testPRView("o/r", 1)
-	second := testPRView("o/r", 2)
-	m := &Model{status: api.Status{Language: "en"}}
-	groups := m.groupsFor(nil, []engine.PRView{first, second}, nil)
-	m.Select("o/r", 1)
-	view := ui.NewTester(func(c *ui.Context) { m.detail(c, groups, groups) }, 800, 700)
-	view.Frame()
-	if m.rerunIntensityPR != "o/r#1" {
-		t.Fatalf("first detail did not bind rerun intensity to o/r#1: %q", m.rerunIntensityPR)
-	}
-	m.rerunIntensityIdx = 2
-	m.Select("o/r", 2)
-	view.Frame()
-	if m.rerunIntensityPR != "o/r#2" || m.rerunIntensityIdx != 0 {
-		t.Fatalf("second detail left rerun intensity key=%q index=%d", m.rerunIntensityPR, m.rerunIntensityIdx)
+func TestDetailOverridesAreScopedToOnePRAndPreservePastedDraft(t *testing.T) {
+	m := NewModel(&fakeClient{})
+	m.manualInput = manualInput{enqueuePR: "pasted/repo#42", enqueueEffortIdx: 2, enqueueFull: true}
+	original := m.manualInput
+	for _, number := range []int{1, 2} {
+		item := PRItem{Repo: "o/r", Number: number, View: testPRView("o/r", number)}
+		view := ui.NewTester(func(c *ui.Context) { m.heroPRCard(c, item) }, 800, 500)
+		if err := view.Click(m.Text("manualAdjust")); err != nil {
+			t.Fatal(err)
+		}
+		if !m.enqueueAdvOpen || !m.enqueueOverridesOpen || m.enqueuePR != prRef("o/r", number) || m.manualEnqueueForm().params() != (state.ReviewParams{}) {
+			t.Fatalf("incorrect prefilled draft: %+v", m.manualInput)
+		}
+		m.enqueueIntensityIdx = 2
+		m.setManualReviewOpen(false)
+		if m.manualInput != original {
+			t.Fatalf("one-off review overwrote pasted draft: %+v", m.manualInput)
+		}
 	}
 }
 
@@ -278,6 +264,7 @@ func TestRunPreviewRouteOverridesRepoModelWithLocalizedSource(t *testing.T) {
 	cfg := store.DefaultConfig()
 	cfg.Language = "zh"
 	cfg.Model = "p/global"
+	cfg.Providers = []store.ProviderConfig{{Name: "p", BaseURL: "https://p.example/v1"}}
 	cfg.Repos = []store.RepoConfig{{Name: "Owner/App", Model: "p/repo"}}
 	cfg.Routes = []store.RouteConfig{{
 		Name:      "heavy-route",
@@ -302,11 +289,11 @@ func TestRunPreviewRouteOverridesRepoModelWithLocalizedSource(t *testing.T) {
 	if err != nil {
 		t.Fatalf("resolve preview: %v", err)
 	}
-	if resolved.Model != "p/route" {
-		t.Fatalf("preview model = %q, want route model over repo model", resolved.Model)
+	if resolved.Model.Value != "p/route" {
+		t.Fatalf("preview model = %q, want route model over repo model", resolved.Model.Value)
 	}
 	wantSource := fmt.Sprintf(m.Text("sourceRoute"), "heavy-route")
-	if got := m.localizedResolutionSource(resolved.ModelExplain); got != wantSource {
+	if got := m.localizedResolutionSource(resolved.Model.Source); got != wantSource {
 		t.Fatalf("preview model source = %q, want %q", got, wantSource)
 	}
 	view := ui.NewTester(func(c *ui.Context) { m.runPreviewPanel(c, lightPalette) }, 900, 520)

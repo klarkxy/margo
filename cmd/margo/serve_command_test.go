@@ -93,7 +93,9 @@ func TestServeStatusReportsRunningBuildWithoutOpeningDatabase(t *testing.T) {
 	want := "Service build: 0.1.0\n" +
 		"Load: system 41%, margo 3%, subprocesses 0 active, workers 1/2, memory 57 MB, priority low\n" +
 		"Readiness: \nPaused: no\nRunning: 0/0, ready: 0\n" +
-		"Watch quota: 0/0 this hour, 0/0 today\n"
+		"Watch quota: 0/0 this hour, 0/0 today\n" +
+		"Last full coverage: unknown\n" +
+		"Scan buckets: unknown; pending probes: unknown\n"
 	if got := stdout.String(); got != want {
 		t.Fatalf("serve status output = %q", got)
 	}

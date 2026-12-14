@@ -738,7 +738,8 @@ func TestListOwnerReposPagination(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	repos, _, err := testClient(server).ListOwnerRepos(context.Background(), "o")
+	report := testClient(server).ListOwnerRepos(context.Background(), "o")
+	repos, err := report.Repos, report.Err()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -778,8 +779,9 @@ func TestListOwnerReposEndpointSelection(t *testing.T) {
 	check := func(owner, wantPath string) {
 		t.Helper()
 		paths = nil
-		c.affiliated = nil
-		_, authoritative, err := c.ListOwnerRepos(ctx, owner)
+		c.InvalidateAffiliatedRepos()
+		report := c.ListOwnerRepos(ctx, owner)
+		authoritative, err := report.Complete(), report.Err()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -813,7 +815,7 @@ func TestListOwnerReposProbeFailureIsFatal(t *testing.T) {
 	}))
 	defer server.Close()
 	c := testClient(server)
-	if _, _, err := c.ListOwnerRepos(context.Background(), "flaky"); err == nil {
+	if err := c.ListOwnerRepos(context.Background(), "flaky").Err(); err == nil {
 		t.Fatal("probe failure must fail the listing instead of using the public endpoint")
 	}
 }
@@ -861,7 +863,7 @@ func TestListOwnerReposRefusesRedirects(t *testing.T) {
 		Transport:     rewriteHostTransport{target: u},
 		CheckRedirect: func(req *http.Request, via []*http.Request) error { return http.ErrUseLastResponse },
 	}}
-	_, _, err := c.ListOwnerRepos(context.Background(), "oldname")
+	err := c.ListOwnerRepos(context.Background(), "oldname").Err()
 	if err == nil {
 		t.Fatal("redirected listing must fail, not silently produce an empty authoritative result")
 	}
@@ -881,17 +883,17 @@ func TestAffiliatedCacheDiesWithTokenSwap(t *testing.T) {
 	c.TokenFunc = func(ctx context.Context) (string, error) { return token, nil }
 	c.Token = token
 	ctx := context.Background()
-	if _, err := c.affiliatedRepos(ctx); err != nil {
+	if err := c.affiliatedRepos(ctx, "me").Err; err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.affiliatedRepos(ctx); err != nil {
+	if err := c.affiliatedRepos(ctx, "me").Err; err != nil {
 		t.Fatal(err)
 	}
 	if calls != 1 {
 		t.Fatalf("cache hit expected, calls=%d", calls)
 	}
 	c.setToken("token-b")
-	if _, err := c.affiliatedRepos(ctx); err != nil {
+	if err := c.affiliatedRepos(ctx, "me").Err; err != nil {
 		t.Fatal(err)
 	}
 	if calls != 2 {

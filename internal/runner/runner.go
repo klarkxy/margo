@@ -208,10 +208,17 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 	}
 	pr, err := client.GetPR(ctx, req.Owner, req.Repo, req.Number)
 	if err != nil {
-		out.PRUnverified = true
+		// Access failures can conceal a PR. Transport errors and throttling
+		// (including secondary limits reported as 403) use normal retry policy.
 		var apiErr *gh.APIError
-		if errors.As(err, &apiErr) && (apiErr.Status == 404 || apiErr.Status == 410) {
-			return out, refusedErrorf("PR %s/%s#%d not found on GitHub (HTTP %d)", req.Owner, req.Repo, req.Number, apiErr.Status)
+		if errors.As(err, &apiErr) && !apiErr.RateLimited {
+			switch apiErr.Status {
+			case 401, 403:
+				out.PRUnverified = true
+			case 404, 410:
+				out.PRUnverified = true
+				return out, refusedErrorf("PR %s/%s#%d not found on GitHub (HTTP %d)", req.Owner, req.Repo, req.Number, apiErr.Status)
+			}
 		}
 		return out, err
 	}
@@ -438,6 +445,7 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 	out.Review = result
 	if result.Model != "" {
 		out.Model = result.Model
+		out.Effort = result.Effort
 	}
 	if result.ModelSource != "" {
 		out.ModelSource = result.ModelSource
@@ -458,7 +466,7 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 		BaseSHA:              input.MergeBase,
 		HeadSHA:              input.Head,
 		Model:                out.Model,
-		Effort:               settings.Effort,
+		Effort:               out.Effort,
 		Plan:                 plan,
 		Intensity:            settings.Intensity,
 		Language:             d.Config.Language,

@@ -1111,14 +1111,25 @@ func (b *Book) PendingIntents() []string {
 }
 
 func (b *Book) HasOpenDraft(k PRKey) bool {
+	return b.hasMatchingDraft(k, func(d *store.Draft) bool { return d.Status == store.DraftOpen })
+}
+
+// HasPendingDraft retains the same receipts as the pending-drafts index for
+// PR visibility and close verification. A posted review with an unresolved
+// intent needs reconciliation, but does not make the repository active.
+func (b *Book) HasPendingDraft(k PRKey) bool {
+	return b.hasMatchingDraft(k, draftNeedsAttention)
+}
+
+func (b *Book) hasMatchingDraft(k PRKey, matches func(*store.Draft) bool) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	doc, ok := b.docs[k]
 	if !ok {
 		return false
 	}
-	for _, d := range doc.Drafts {
-		if d.Status == store.DraftOpen {
+	for i := range doc.Drafts {
+		if matches(&doc.Drafts[i]) {
 			return true
 		}
 	}

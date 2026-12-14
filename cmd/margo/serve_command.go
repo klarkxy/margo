@@ -92,6 +92,14 @@ func runServeStatus(ctx context.Context, stdout, stderr io.Writer) int {
 	if health := status.Health; health != nil {
 		printDaemonHealth(stdout, health)
 	}
+	var inventory api.WatchInventory
+	if status.InventoryVersion != "" {
+		inventory, err = client.WatchRepos(ctx)
+		if err != nil {
+			fmt.Fprintf(stderr, "Discovery inventory: %v\n", err)
+		}
+	}
+	printDiscoveryCoverage(stdout, status, inventory)
 	for _, access := range status.RepoAccess {
 		fmt.Fprintf(stdout, "Repo %s: read pulls %s, write review %s\n", access.Repo, access.ReadPulls, access.WriteReview)
 	}
@@ -107,6 +115,22 @@ func runServeStatus(ctx context.Context, stdout, stderr io.Writer) int {
 	}
 
 	return 0
+}
+
+func printDiscoveryCoverage(w io.Writer, status api.Status, inventory api.WatchInventory) {
+	coverage := "unknown"
+	if status.Health != nil && status.Health.LastFullCoverageAt != nil {
+		coverage = status.Health.LastFullCoverageAt.Local().Format(time.RFC3339)
+	}
+	fmt.Fprintf(w, "Last full coverage: %s\n", coverage)
+	// A poll success is not evidence of complete coverage. Never stitch
+	// together status and scan counters from different generations.
+	if status.InventoryVersion == "" || status.InventoryVersion != inventory.InventoryVersion || inventory.State == "loading" {
+		fmt.Fprintln(w, "Scan buckets: unknown; pending probes: unknown")
+		return
+	}
+	s := inventory.Summary
+	fmt.Fprintf(w, "Scan buckets: success: %d, blocked: %d, rate limited: %d, failed: %d, not attempted: %d; pending probes: %d\n", s.Success, s.Blocked, s.RateLimited, s.Failed, s.NotAttempted, s.PendingProbes)
 }
 
 func printDaemonHealth(w io.Writer, health *api.DaemonHealth) {

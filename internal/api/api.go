@@ -185,9 +185,13 @@ func cloneMetrics(m Metrics) Metrics {
 }
 
 type ConfigFile struct {
-	Load func() (store.Config, string, error)
-	Save func(store.Config, string) (string, error)
-	Raw  func() ([]byte, error)
+	// LoadActive reads the runtime config and its matching last-good revision.
+	LoadActive func() (store.Config, string, error)
+	// LoadSnapshot pins both revisions to the same read even on a failed reload.
+	LoadSnapshot func() (store.Config, string, string, error)
+	Load         func() (store.Config, string, error)
+	Save         func(store.Config, string) (string, error)
+	Raw          func() ([]byte, error)
 }
 
 type ProviderStatus struct {
@@ -323,41 +327,50 @@ func NewServer(b Backend) *Handler {
 	}
 	h := &Handler{mux: http.NewServeMux(), engine: eng, watcher: b.Watcher, github: b.GitHub, cfg: cfg, sampler: b.Sampler}
 
+	h.registerWatch()
 	h.mux.HandleFunc("GET /api/status", func(w http.ResponseWriter, r *http.Request) {
 		snap := eng.Snapshot()
-		settings := store.WatchSettings{PerHour: 3, PerDay: 20}
-		language := "zh"
-		var watchedRepos []string
-		if cfg != nil {
-			if config, err := cfg(); err == nil {
-				if h.watcher != nil {
-					watchedRepos = h.watcher.WatchedRepoNames(config)
+		language, settings, access := snap.WatchStatus()
+		// CLI edits can predate the next poll. Only display settings come
+		// from the live loader; discovery facts stay on one generation.
+		if b.Config != nil {
+			if live, err := cfg(); err == nil {
+				if current, err := store.ResolveWatch(live); err == nil {
+					language, settings = live.Language, current
+					if language == "" {
+						language = "zh"
+					}
 				}
-				if config.Language != "" {
-					language = config.Language
-				}
-				if resolved, err := store.ResolveWatch(config); err == nil {
-					settings = resolved
-				}
+			}
+		}
+		watchedRepos := []string{}
+		for _, repo := range snap.Watch.Repos {
+			if repo.InScope {
+				watchedRepos = append(watchedRepos, repo.Name)
 			}
 		}
 		now := time.Now()
 		status := Status{
-			Version:       buildVersion,
-			APIVersion:    APIVersion,
-			FormatVersion: state.FormatVersion,
-			Paused:        snap.Paused,
-			Language:      language,
-			Readiness:     snap.Readiness,
-			WatchedRepos:  watchedRepos,
-			Concurrency:   snap.Concurrency,
-			Running:       snap.Running,
+			InventoryVersion: snap.Watch.InventoryVersion,
+			Version:          buildVersion,
+			APIVersion:       APIVersion,
+			FormatVersion:    state.FormatVersion,
+			Paused:           snap.Paused,
+			Language:         language,
+			Readiness:        snap.Readiness,
+			WatchedRepos:     watchedRepos,
+			Concurrency:      snap.Concurrency,
+			Running:          snap.Running,
 		}
 		if !snap.BreakerOpenUntil.IsZero() && snap.BreakerOpenUntil.After(now) {
 			until := snap.BreakerOpenUntil
 			status.BreakerOpenUntil = &until
 		}
-		attempts := eng.Attempts("", 0)
+		// Startup recovery runs before the actor can serve requests.
+		var attempts []engine.AttemptView
+		if snap.Readiness != "starting" {
+			attempts = eng.Attempts("", 0)
+		}
 		counts := map[string]int{}
 		publish := map[string]int{}
 		var watchHour, watchDay int
@@ -395,6 +408,7 @@ func NewServer(b Backend) *Handler {
 		if h.watcher != nil {
 			wh := h.watcher.Health()
 			health := DaemonHealth{
+				LastFullCoverageAt:   snap.Watch.LastFullCoverageAt,
 				Readiness:            snap.Readiness,
 				DiscoveryPaused:      snap.Paused,
 				LastSuccessfulPollAt: cloneTimePtr(wh.LastSuccessfulPollAt),
@@ -410,7 +424,10 @@ func NewServer(b Backend) *Handler {
 				}
 			}
 			status.Health = &health
-			status.RepoAccess = h.watcher.RepoAccess()
+			status.RepoAccess = access
+			if access == nil {
+				status.RepoAccess = h.watcher.RepoAccess()
+			}
 		}
 		writeJSON(w, 200, status)
 	})
@@ -418,23 +435,23 @@ func NewServer(b Backend) *Handler {
 	h.mux.HandleFunc("GET /api/pulls", func(w http.ResponseWriter, r *http.Request) {
 		snap := eng.Snapshot()
 		book := eng.Book()
-		if checkETagMatch(w, r, fmt.Sprintf(`"p-%d-%s"`, snap.Version, book.DraftsVersion())) {
+		if checkETagMatch(w, r, fmt.Sprintf(`"p-%d-%s-%s"`, snap.Version, book.DraftsVersion(), snap.Watch.InventoryVersion)) {
 			return
 		}
 		now := time.Now()
 		pulls := []engine.PRView{}
 		for _, pv := range snap.PRs {
 			if pv.State == "closed" {
-				if pv.Running != nil || book.HasOpenDraft(pv.Key) {
+				if pv.Running != nil || book.HasPendingDraft(pv.Key) {
 					pulls = append(pulls, *pv)
 				}
 				continue
 			}
-			if pv.State == "open" || pv.Request != nil || pv.Running != nil || book.HasOpenDraft(pv.Key) || hasRecentFailedAttempt(*pv, book, now) {
+			if pv.State == "open" || pv.Request != nil || pv.Running != nil || book.HasPendingDraft(pv.Key) || hasRecentFailedAttempt(*pv, book, now) {
 				pulls = append(pulls, *pv)
 			}
 		}
-		writeJSON(w, 200, map[string]any{"pulls": pulls})
+		writeJSON(w, 200, map[string]any{"pulls": pulls, "inventory_version": snap.Watch.InventoryVersion})
 	})
 
 	h.mux.HandleFunc("GET /api/pulls/{owner}/{repo}/{number}", func(w http.ResponseWriter, r *http.Request) {
@@ -800,7 +817,7 @@ func NewServer(b Backend) *Handler {
 	snapshotCfg := func(config store.Config, revision string) ConfigSnapshot {
 		path, _ := store.ConfigPath()
 		return ConfigSnapshot{
-			Config: config, Path: path, Revision: revision, ActiveGitHubUser: activeGitHubUser,
+			Config: config, Path: path, Revision: revision, ActiveGitHubUser: activeGitHubUser, Issues: store.ConfigIssues(config), ActiveRevision: revision,
 			RestartRequired: !strings.EqualFold(strings.TrimSpace(config.GitHub.User), activeGitHubUser),
 		}
 	}
@@ -918,12 +935,24 @@ func NewServer(b Backend) *Handler {
 		writeJSON(w, http.StatusOK, map[string]any{"results": results, "selected": selected})
 	})
 	h.mux.HandleFunc("GET /api/config", func(w http.ResponseWriter, r *http.Request) {
-		config, revision, err := configFile.Load()
+		var config store.Config
+		var revision, active string
+		var err error
+		if configFile.LoadSnapshot != nil {
+			config, revision, active, err = configFile.LoadSnapshot()
+		} else {
+			config, revision, err = configFile.Load()
+			if err == nil {
+				active = revision
+			}
+		}
+		snapshot := snapshotCfg(config, revision)
+		snapshot.ActiveRevision = active
 		if revision != "" && errors.Is(err, store.ErrInvalidConfig) {
 			writeJSON(w, http.StatusBadRequest, struct {
 				ConfigSnapshot
 				Error string `json:"error"`
-			}{snapshotCfg(config, revision), llm.SanitizeErrorText(err.Error())})
+			}{snapshot, llm.SanitizeErrorText(err.Error())})
 			return
 		}
 		if err != nil {
@@ -931,7 +960,7 @@ func NewServer(b Backend) *Handler {
 			writeJSON(w, errorStatus(err), map[string]string{"error": llm.SanitizeErrorText(err.Error()), "path": path})
 			return
 		}
-		writeJSON(w, 200, snapshotCfg(config, revision))
+		writeJSON(w, 200, snapshot)
 	})
 	h.mux.HandleFunc("PUT "+configSavePath, func(w http.ResponseWriter, r *http.Request) {
 		var update configUpdate
@@ -955,6 +984,10 @@ func NewServer(b Backend) *Handler {
 					previous = rawCfg
 				}
 			}
+		}
+		if issues := store.ValidateConfigDraft(next); len(issues) > 0 {
+			writeConfigIssues(w, issues)
+			return
 		}
 		if err := store.ValidateModelTransition(previous, next); err != nil {
 			writeError(w, err)
