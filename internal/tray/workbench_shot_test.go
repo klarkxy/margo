@@ -194,4 +194,63 @@ func TestWorkbenchShots(t *testing.T) {
 	m.SetActivePage(PageRepos)
 	m.SetWindowVisible(true)
 	shot("discovery-conflict", 1180, 760)
+	f.cfg.Repos = nil
+	f.cfg.Watch.Owners = []string{"klarkxy"}
+	f.inventory = discoveryF58(false)
+	m = NewModel(f)
+	m.SetActivePage(PageRepos)
+	m.SetWindowVisible(true)
+	shot("discovery-f58", 1180, 760)
+	m.cfgForm.Repos = []store.RepoConfig{{Name: "example/preview", WatchMode: store.RepoWatchExclude}}
+	m.stageConfigEdit()
+	m.inventoryFilter, m.repoQuery = inventoryExcluded, "preview"
+	shot("discovery-staged", 820, 740)
+	m.cfgForm.Repos = nil
+	m.stageConfigEdit()
+	m.SetActivePage(PageWorkbench)
+	m.enqueueAdvOpen, m.selectedEnqRepo, m.enqueuePR = true, "example/preview", "#12"
+	f.status.WatchedRepos = []string{"example/preview", "example/tools"}
+	f.watchErr = &api.Error{Status: 503, Message: "Inventory temporarily unavailable (503)"}
+	shot("discovery-manual-fallback", 820, 740)
+	f.watchErr, f.status.WatchedRepos = nil, nil
+	m.enqueueAdvOpen, m.selectedEnqRepo, m.enqueuePR = false, "", ""
+	m.SetActivePage(PageRepos)
+	m.repoQuery = "DeepSeek"
+	m.inventoryFilter = inventoryAll
+	shot("discovery-fork", 480, 750)
+	m.repoQuery = ""
+	m.inventoryFilter = inventoryWatched
+	f.inventory.Summary.Success = 0
+	f.inventory.Summary.Blocked = 22
+	f.inventory.State = "partial"
+	for i, r := range f.inventory.Repos {
+		if r.InScope {
+			r.Scan = "blocked"
+			r.ReadPulls = "no_access"
+			r.LastOpenCount = r.OpenCount
+			r.OpenCount = nil
+			r.Stale = true
+			f.inventory.Repos[i] = r
+		}
+	}
+	shot("discovery-blocked", 820, 740)
+	f.inventory = discoveryF58(true)
+	f.inventory.Repos = nil
+	f.inventory.Summary = api.WatchSummary{}
+	shot("discovery-empty", 820, 740)
+	f.inventory = discoveryF58(false)
+	f.prs = []engine.PRView{{Key: state.NewPRKey("klarkxy", "dsh-spaces", 61), Title: "Verify discovery status", State: "open", VerificationPending: true}}
+	f.attempts = nil
+	f.drafts = nil
+	m.JumpToPR("klarkxy/dsh-spaces", 61)
+	shot("discovery-verification", 1180, 760)
+	m.SetActivePage(PageConfig)
+	m.SetConfigSubPage(ConfigSubPublish)
+	shot("discovery-settings", 1180, 760)
+	if err := m.prepareAutoPostConfirmation()(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	shot("discovery-confirm", 1180, 760)
+	shot("discovery-confirm-compact", 480, 660)
+
 }

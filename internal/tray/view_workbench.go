@@ -244,12 +244,28 @@ func (m *Model) manualReview(c *ui.Context) {
 					ui.Text(c, m.enqueuePR).FontSize(15).Bold().TextColor(pal.Accent)
 				}
 				raw := strings.TrimSpace(m.enqueuePR)
-				choices := m.manualRepoChoices(cfg.Config.Repos, raw, busy)
-				if len(choices) > 1 {
+				repos, discovery := m.manualRepoChoices(cfg.Config, raw, busy)
+				if discovery.err != nil || discovery.inventory.State != "" && discovery.inventory.State != "complete" && len(discovery.inventory.Repos) == 0 {
+					color := pal.TextMuted
+					if discovery.err != nil && !missingWatchRoute(discovery.err) {
+						color = pal.Danger
+					}
+					ui.Text(c, m.discoveryState(discovery)).FontSize(12).TextColor(color)
+					if !missingWatchRoute(discovery.err) {
+						ui.Text(c, m.Text("discoveryShortcuts")).FontSize(12).TextColor(pal.TextMuted)
+					}
+				}
+				if len(repos) > 0 {
+					if len(repos) > 8 || m.manualRepoQuery != "" {
+						m.searchBox(c, &m.manualRepoQuery, "searchRepos")
+					}
 					ui.Row(c).Wrap().Gap(8).Children(func() {
-						for _, name := range choices {
-							if uiButtonChoice(c, name, name == m.selectedEnqRepo).Disabled(busy).Clicked() {
-								m.selectedEnqRepo = name
+						for _, r := range repos {
+							if r.Name != m.selectedEnqRepo && !strings.Contains(store.RepoKey(r.Name), store.RepoKey(m.manualRepoQuery)) {
+								continue
+							}
+							if uiButtonChoice(c, m.manualChoiceLabel(r), r.Name == m.selectedEnqRepo).Disabled(busy).Clicked() {
+								m.selectedEnqRepo, m.autoRepo, m.requireRepoChoice = r.Name, false, false
 							}
 						}
 					})
@@ -305,7 +321,7 @@ func (m *Model) manualReview(c *ui.Context) {
 							})
 						case enqueueErr != nil:
 							// The error already describes the current input.
-						case len(choices) > 1 && m.selectedEnqRepo == "":
+						case len(repos) > 1 && m.selectedEnqRepo == "":
 							ui.Text(c, m.Text("manualPickRepo")).FontSize(13).TextColor(pal.TextMuted)
 						case raw != "" && err != nil:
 							ui.Text(c, m.Text("refInvalid")).FontSize(13).TextColor(pal.Danger)

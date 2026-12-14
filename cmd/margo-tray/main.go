@@ -46,6 +46,13 @@ func (h *clientHolder) Status(ctx context.Context) (api.Status, error) {
 	}
 	return c.Status(ctx)
 }
+func (h *clientHolder) PRsWithInventory(ctx context.Context) ([]engine.PRView, string, error) {
+	c, err := h.get()
+	if err != nil {
+		return nil, "", err
+	}
+	return c.PRsWithInventory(ctx)
+}
 func (h *clientHolder) PRs(ctx context.Context) ([]engine.PRView, error) {
 	c, e := h.get()
 	if e != nil {
@@ -129,6 +136,27 @@ func (h *clientHolder) Resume(ctx context.Context) error {
 		return e
 	}
 	return c.Resume(ctx)
+}
+func (h *clientHolder) WatchRepos(ctx context.Context) (api.WatchInventory, error) {
+	c, err := h.get()
+	if err != nil {
+		return api.WatchInventory{}, err
+	}
+	return c.WatchRepos(ctx)
+}
+func (h *clientHolder) RefreshWatch(ctx context.Context) (api.WatchRefresh, error) {
+	c, err := h.get()
+	if err != nil {
+		return api.WatchRefresh{}, err
+	}
+	return c.RefreshWatch(ctx)
+}
+func (h *clientHolder) PreviewWatch(ctx context.Context, cfg store.Config, revision string) (api.WatchPreview, error) {
+	c, err := h.get()
+	if err != nil {
+		return api.WatchPreview{}, err
+	}
+	return c.PreviewWatch(ctx, cfg, revision)
 }
 func (h *clientHolder) Config(ctx context.Context) (api.ConfigSnapshot, error) {
 	c, e := h.get()

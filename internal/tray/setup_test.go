@@ -165,8 +165,13 @@ func TestSetupStepsStates(t *testing.T) {
 		}
 		cfg.Config.Watch.Owners = []string{"klarkxy"}
 		step = setupTestStep(t, m.setupSteps(true, cfg, status, nil), "setupRepo")
+		if step.Done {
+			t.Fatal("unsynced owners marked done")
+		}
+		m.discovery.inventory.State = "complete"
+		step = setupTestStep(t, m.setupSteps(true, cfg, status, nil), "setupRepo")
 		if !step.Done {
-			t.Fatal("auto-discovery watch.owners with zero open PRs not marked done")
+			t.Fatal("a confirmed empty listing should complete setup")
 		}
 	})
 }

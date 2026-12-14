@@ -101,16 +101,20 @@ func TestManualOverridesOnlyApplyOnce(t *testing.T) {
 
 func TestManualRepositorySelectionUsesOnlyDistinctNamedRepos(t *testing.T) {
 	m := NewModel(&fakeClient{})
-	repos := []store.RepoConfig{{Path: "local"}, {Name: "o/r"}, {Name: "O/R"}, {Name: "incomplete"}}
-	if options := m.manualRepoChoices(repos, "#17", false); len(options) != 0 || m.selectedEnqRepo != "o/r" {
+	m.discovery.inventory = api.WatchInventory{State: "complete", Repos: []api.WatchRepo{{}, {Name: "o/r", InScope: true}, {Name: "O/R"}, {Name: "incomplete"}}}
+	choices := func(raw string) []api.WatchRepo {
+		repos, _ := m.manualRepoChoices(store.Config{}, raw, false)
+		return repos
+	}
+	if options := choices("#17"); len(options) != 1 || m.selectedEnqRepo != "o/r" || !m.autoRepo {
 		t.Fatalf("single usable repo: %v, %q", options, m.selectedEnqRepo)
 	}
-	repos = append(repos, store.RepoConfig{Name: "other/project"})
-	if options := m.manualRepoChoices(repos, "17", false); len(options) != 2 || m.selectedEnqRepo != "" {
+	m.discovery.inventory.Repos = append(m.discovery.inventory.Repos, api.WatchRepo{Name: "other/project"})
+	if options := choices("17"); len(options) != 2 || m.selectedEnqRepo != "" {
 		t.Fatalf("implicit selection survived new ambiguity: %v, %q", options, m.selectedEnqRepo)
 	}
 	m.selectedEnqRepo = "other/project"
-	if options := m.manualRepoChoices(repos, "o/r#17", false); len(options) != 0 || m.selectedEnqRepo != "" {
+	if options := choices("o/r#17"); len(options) != 0 || m.selectedEnqRepo != "" {
 		t.Fatal("complete reference retained a hidden repository choice")
 	}
 }

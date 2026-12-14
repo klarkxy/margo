@@ -18,6 +18,7 @@ const (
 )
 
 type repoRow struct {
+	Inventory     bool
 	Name          string
 	ConfigIndices []int
 	Observed      int

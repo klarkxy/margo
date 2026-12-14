@@ -165,8 +165,11 @@ func (m *Model) addRepoDraft() error {
 		m.repoQuery = name
 	} else {
 		r := store.RepoConfig{Name: name, Path: strings.TrimSpace(f.NewRepoPath)}
-		if f.NewRepoWatch {
+		switch f.NewRepoMode {
+		case 1:
 			r.SetWatchMode(store.RepoWatchInclude)
+		case 2:
+			r.SetWatchMode(store.RepoWatchExclude)
 		}
 		if f.repoNeedsPath(r) {
 			return fmt.Errorf("watched repository requires a local path")
@@ -231,10 +234,8 @@ func (m *Model) resolveRepoConflict(ids []int, choice repoChoices) {
 	r.SetWatchMode(repos[choice.Mode-1].EffectiveWatchMode())
 	repos[ids[0]] = r
 	for i := len(ids) - 1; i > 0; i-- {
-		repos = append(repos[:ids[i]], repos[ids[i]+1:]...)
+		m.deleteRepoRule(ids[i])
 	}
-	m.cfgForm.Repos = repos
-	m.repoChoices = nil
 	m.stageConfigEdit()
 }
 

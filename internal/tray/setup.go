@@ -9,6 +9,7 @@ import (
 )
 
 type setupStep struct {
+	Detail  string
 	Key     string
 	Done    bool
 	Pending bool
@@ -107,31 +108,14 @@ func (m *Model) setupSteps(online bool, cfgSnap api.ConfigSnapshot, status api.S
 		}
 	}
 
-	watched := false
-	for _, row := range rows {
-		// Setup measures saved configuration, not live discovery success.
-		if row.Watched || row.Mode == store.RepoWatchInclude {
-			watched = true
-			break
-		}
-	}
-	if !watched {
-		owners := cfgSnap.Config.Watch.Owners
-		for _, owner := range owners {
-			if store.ValidOwner(strings.TrimSpace(owner)) {
-				watched = true
-				break
-			}
-		}
-	}
-
+	repoStep := m.discoverySetup(online, cfgSnap, rows)
 	statuses, _ := m.providerStateSnapshot()
 	return []setupStep{
 		{Key: "setupConnect", Done: online, Go: suggestNone},
 		{Key: "setupModel", Done: model != "" && validModelOrPoolSelectionLocal(cfgSnap.Config.Providers, cfgSnap.Config.Pools, statuses, cfgSnap.Config.AllowLocalMagpie, model), Go: suggestModel},
 		{Key: "setupDoctor", Done: doctorDone, Pending: doctorPending, Go: suggestModel},
 		{Key: "setupGitHub", Done: githubDone, Pending: githubPending, Go: suggestPublish},
-		{Key: "setupRepo", Done: watched, Go: suggestRepos},
+		repoStep,
 	}
 }
 
@@ -170,7 +154,7 @@ func (m *Model) setupChecklist(c *ui.Context, steps []setupStep) {
 						stateKey, stateColor = "setupStatePending", pal.TextDim
 					}
 					ui.Text(c, m.Text(stateKey)).FontSize(12).Bold().TextColor(stateColor).Shrink(0).NoWrap()
-					ui.Text(c, m.Text(step.Key)).FontSize(12).TextColor(pal.Text).Grow(1).Shrink(1).MinWidth(0).MaxLines(1).Ellipsis("...")
+					ui.Text(c, orDefault(step.Detail, m.Text(step.Key))).FontSize(12).TextColor(pal.Text).Grow(1).Shrink(1).MinWidth(0).MaxLines(1).Ellipsis("...")
 					if !step.Done && step.Go != suggestNone {
 						if uiButtonSmall(c, m.suggestionLabel(step.Go), btnSecondary).Clicked() {
 							m.runSuggestion(step.Go, "", 0)

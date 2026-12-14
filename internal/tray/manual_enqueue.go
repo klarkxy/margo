@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
@@ -17,7 +18,9 @@ type manualInput struct {
 	enqueuePR, selectedEnqRepo            string
 	enqueueEffortIdx, enqueueIntensityIdx int
 	enqueueFull, enqueueOverridesOpen     bool
-	autoRepo                              bool
+	autoRepo, requireRepoChoice           bool
+	manualRepoLogin, manualRepoQuery      string
+	pendingAutoRepo                       string
 }
 
 func (m *Model) openManualOverrides(item PRItem) {
@@ -177,34 +180,73 @@ func (f manualEnqueueForm) params() state.ReviewParams {
 	}
 }
 
-// Only a bare PR number needs a repository. A previous single-repo default
-// isn't an explicit choice if the set of configured repositories expands.
-func (m *Model) manualRepoChoices(repos []store.RepoConfig, raw string, busy bool) []string {
+// Only bare numbers depend on the selected repository. Keep this selection
+// with the draft, not the temporary row editor or the last visible account.
+func (m *Model) manualRepoChoices(cfg store.Config, raw string, busy bool) ([]api.WatchRepo, discoveryRead) {
 	if !isPositiveDigits(strings.TrimPrefix(raw, "#")) {
-		m.selectedEnqRepo, m.autoRepo = "", false
-		return nil
-	}
-	var choices []string
-	seen := make(map[string]bool, len(repos))
-	for _, repo := range repos {
-		name := strings.TrimSpace(repo.Name)
-		key, err := state.ParsePRKey(name + "#1")
-		if err == nil && !seen[key.FullName()] {
-			seen[key.FullName()] = true
-			choices = append(choices, name)
+		if !busy {
+			m.selectedEnqRepo, m.autoRepo, m.requireRepoChoice = "", false, false
+			m.manualRepoLogin, m.manualRepoQuery, m.pendingAutoRepo = "", "", ""
 		}
+		return nil, discoveryRead{}
+	}
+	repos, d := m.manualChoices(cfg)
+	login := d.inventory.Login
+	changed := login != "" && m.manualRepoLogin != "" && !strings.EqualFold(login, m.manualRepoLogin)
+	if changed || discoveryDenied(d.err) {
+		m.selectedEnqRepo, m.autoRepo, m.manualRepoQuery = "", false, ""
+		m.requireRepoChoice, m.pendingAutoRepo = true, ""
+	}
+	if login != "" {
+		m.manualRepoLogin = login
 	}
 	if busy {
-		return choices
+		return repos, d
 	}
-	if len(choices) == 1 {
-		m.selectedEnqRepo, m.autoRepo = choices[0], true
-		return nil
+	// An unavailable shortcut must not be submittable. Retain the old name
+	// only as a guard: a new unique repository is not the same target.
+	authoritative := d.err == nil && d.inventory.State == "complete" && (login != "" || m.manualRepoLogin == "") ||
+		missingWatchRoute(d.err) && m.manualRepoLogin == ""
+	if m.pendingAutoRepo != "" && m.selectedEnqRepo == "" {
+		if !authoritative {
+			return repos, d
+		}
+		m.selectedEnqRepo, m.autoRepo = m.pendingAutoRepo, true
 	}
-	if m.autoRepo || !seen[strings.ToLower(m.selectedEnqRepo)] {
+	m.pendingAutoRepo = ""
+	if m.selectedEnqRepo != "" && !m.autoRepo {
+		for _, r := range repos {
+			if strings.EqualFold(r.Name, m.selectedEnqRepo) {
+				m.selectedEnqRepo = r.Name
+				return repos, d
+			}
+		}
+		// Never resurrect inventory rows from a previous account. Only keep
+		// the user's explicit draft during a transient inventory failure.
+		if d.err != nil || d.inventory.State != "complete" {
+			return append(repos, api.WatchRepo{Name: m.selectedEnqRepo, Scan: "unknown"}), d
+		}
+	}
+	// A previously unique default becoming ambiguous or being replaced
+	// must not silently retarget the same PR number on the next frame.
+	if len(repos) == 1 && !m.requireRepoChoice {
+		r := repos[0]
+		if (m.selectedEnqRepo == "" || strings.EqualFold(r.Name, m.selectedEnqRepo)) &&
+			(r.InScope || r.Scan == "legacy") && r.Scan != "blocked" && r.Scan != "unknown" &&
+			r.ReadPulls != "no_access" && r.ReadPulls != "pending_invitation" {
+			m.selectedEnqRepo, m.autoRepo = r.Name, true
+			return repos, d
+		}
+	}
+	if m.selectedEnqRepo != "" {
+		if m.autoRepo && !authoritative {
+			m.pendingAutoRepo = m.selectedEnqRepo
+		} else {
+			m.requireRepoChoice = true
+		}
 		m.selectedEnqRepo, m.autoRepo = "", false
 	}
-	return choices
+	return repos, d
 }
 
 // Use only the applied snapshot, never staged settings or another selected

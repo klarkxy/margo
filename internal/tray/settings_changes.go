@@ -281,8 +281,7 @@ func (m *Model) repoChange(key string, before []store.RepoConfig) draftChange {
 	a, z := index(before, name), index(f.Repos, name)
 	if a < 0 && z >= 0 {
 		return draftChange{m.Text("cfgReposSec"), "–", f.Repos[z].Name, func() {
-			delete(m.editingRepoPaths, name)
-			f.Repos = slices.Delete(f.Repos, z, z+1)
+			m.deleteRepoRule(z)
 		}}
 	}
 	if a >= 0 && z < 0 {
