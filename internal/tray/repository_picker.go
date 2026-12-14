@@ -82,7 +82,7 @@ func (m *Model) repoScopeSummary() string {
 		note = fmt.Sprintf(m.Text("pickerRoleUnknown"), strings.Join(unknown, ", "))
 	case len(authors) == 0:
 		roles = m.Text("repoRolesEmpty")
-	case f.UseDefaultAuthors:
+	case f.usesDefaultAuthors():
 		roles = m.Text("pickerRoleDefault") + " · " + roles
 		if whoValues[f.WatchWhoIdx] == "all" && !hasCSVRole(f.WatchAuthors, "CONTRIBUTOR") {
 			note = m.Text("pickerDefaultFilter")

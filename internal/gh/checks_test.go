@@ -61,11 +61,11 @@ func TestHeadChecksStateMapping(t *testing.T) {
 	}
 }
 
-func TestHeadChecksForbiddenIsNone(t *testing.T) {
+func TestHeadChecksUnreadableIsNotAnEmptyResult(t *testing.T) {
 	for _, code := range []int{http.StatusForbidden, http.StatusNotFound} {
 		client := checksServer(t, "", "", code)
 		got, err := client.HeadChecks(context.Background(), "o", "r", "sha1")
-		if err != nil || got != ChecksNone {
+		if err == nil || got != ChecksNone {
 			t.Fatalf("HTTP %d: got %v err %v", code, got, err)
 		}
 	}

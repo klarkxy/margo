@@ -30,27 +30,33 @@ type explanation struct {
 }
 
 var reasonExplanations = map[policy.Reason]explanation{
-	policy.ReasonClosed:           {key: "reason_closed", primary: suggestNone},
-	policy.ReasonAccessBlocked:    {key: "reason_access_blocked", primary: suggestRepos},
-	policy.ReasonHeld:             {key: "reason_held", primary: suggestReviewNow},
-	policy.ReasonNotWatched:       {key: "reason_not_watched", primary: suggestRepos},
-	policy.ReasonIdentityUnknown:  {key: "reason_identity_unknown", primary: suggestNone},
-	policy.ReasonWhoMismatch:      {key: "reason_who_mismatch", primary: suggestReviewNow, secondary: suggestRepos},
-	policy.ReasonDraftPR:          {key: "reason_draft_pr", primary: suggestReviewNow},
-	policy.ReasonAuthorNotAllowed: {key: "reason_author_not_allowed", primary: suggestReviewNow, secondary: suggestRepos},
-	policy.ReasonLockedNoAccess:   {key: "reason_locked_no_access", primary: suggestNone},
-	policy.ReasonAlreadyReviewed:  {key: "reason_already_reviewed", primary: suggestNone},
-	policy.ReasonFailed:           {key: "reason_failed", primary: suggestRetry},
-	policy.ReasonCanceled:         {key: "reason_canceled", primary: suggestReviewNow},
-	policy.ReasonRetryBackoff:     {key: "reason_retry_backoff", primary: suggestNone},
-	policy.ReasonDebounce:         {key: "reason_debounce", primary: suggestNone},
-	policy.ReasonChecksUnknown:    {key: "reason_checks_unknown", primary: suggestNone},
-	policy.ReasonChecksPending:    {key: "reason_checks_pending", primary: suggestNone},
-	policy.ReasonChecksFailed:     {key: "reason_checks_failed", primary: suggestReviewNow},
-	policy.ReasonPaused:           {key: "reason_paused", primary: suggestResume},
-	policy.ReasonBreakerOpen:      {key: "reason_breaker_open", primary: suggestModel},
-	policy.ReasonQuotaHour:        {key: "reason_quota_hour", primary: suggestLimits},
-	policy.ReasonQuotaDay:         {key: "reason_quota_day", primary: suggestLimits},
+	policy.ReasonVerificationPending: {key: "reason_verification_pending", primary: suggestNone},
+
+	policy.ReasonClosed:            {key: "reason_closed", primary: suggestNone},
+	policy.ReasonAccessBlocked:     {key: "reason_access_blocked", primary: suggestRepos},
+	policy.ReasonHeld:              {key: "reason_held", primary: suggestReviewNow},
+	policy.ReasonPartialDiscovery:  {key: "reason_partial_discovery", primary: suggestReviewNow},
+	policy.ReasonPersistenceFailed: {key: "reason_persistence_failed", primary: suggestReviewNow},
+	policy.ReasonScanUnverified:    {key: "reason_scan_unverified", primary: suggestReviewNow},
+	policy.ReasonNotWatched:        {key: "reason_not_watched", primary: suggestRepos},
+	policy.ReasonIdentityUnknown:   {key: "reason_identity_unknown", primary: suggestNone},
+	policy.ReasonReviewersUnknown:  {key: "reason_reviewers_unknown"},
+	policy.ReasonWhoMismatch:       {key: "reason_who_mismatch", primary: suggestReviewNow, secondary: suggestRepos},
+	policy.ReasonDraftPR:           {key: "reason_draft_pr", primary: suggestReviewNow},
+	policy.ReasonAuthorNotAllowed:  {key: "reason_author_not_allowed", primary: suggestReviewNow, secondary: suggestRepos},
+	policy.ReasonLockedNoAccess:    {key: "reason_locked_no_access", primary: suggestNone},
+	policy.ReasonAlreadyReviewed:   {key: "reason_already_reviewed", primary: suggestNone},
+	policy.ReasonFailed:            {key: "reason_failed", primary: suggestRetry},
+	policy.ReasonCanceled:          {key: "reason_canceled", primary: suggestReviewNow},
+	policy.ReasonRetryBackoff:      {key: "reason_retry_backoff", primary: suggestNone},
+	policy.ReasonDebounce:          {key: "reason_debounce", primary: suggestNone},
+	policy.ReasonChecksUnknown:     {key: "reason_checks_unknown", primary: suggestNone},
+	policy.ReasonChecksPending:     {key: "reason_checks_pending", primary: suggestNone},
+	policy.ReasonChecksFailed:      {key: "reason_checks_failed", primary: suggestReviewNow},
+	policy.ReasonPaused:            {key: "reason_paused", primary: suggestResume},
+	policy.ReasonBreakerOpen:       {key: "reason_breaker_open", primary: suggestModel},
+	policy.ReasonQuotaHour:         {key: "reason_quota_hour", primary: suggestLimits},
+	policy.ReasonQuotaDay:          {key: "reason_quota_day", primary: suggestLimits},
 }
 
 var errorExplanations = map[policy.ErrorClass]explanation{
@@ -58,18 +64,18 @@ var errorExplanations = map[policy.ErrorClass]explanation{
 	policy.ErrClassGitHubTransient:   {key: "errClass_github_transient", primary: suggestRetry},
 	policy.ErrClassProviderRejected:  {key: "errClass_provider_rejected", primary: suggestModel, secondary: suggestRetry},
 	policy.ErrClassTimeout:           {key: "errClass_timeout", primary: suggestRetry, secondary: suggestReview, secondaryLabelKey: "suggestTimeout"},
+	policy.ErrClassUnverified:        {key: "errClass_pr_unverified", primary: suggestNone},
 	policy.ErrClassRefused:           {key: "errClass_refused", primary: suggestNone},
 	policy.ErrClassCanceled:          {key: "errClass_canceled", primary: suggestReviewNow},
 	policy.ErrClassInternal:          {key: "errClass_internal", primary: suggestRetry},
 }
 
 func explainPR(view engine.PRView) (explanation, bool) {
-	if view.VerificationPending {
-		return explanation{key: "discoveryVerify"}, true
-	}
-
 	if view.Running != nil {
 		return explanation{}, false
+	}
+	if verifyingPR(view) && view.Reason != policy.ReasonAccessBlocked {
+		return reasonExplanations[policy.ReasonVerificationPending], true
 	}
 	switch view.Reason {
 	case "", policy.ReasonReady, policy.ReasonManualRequest:
@@ -128,7 +134,7 @@ func (m *Model) explanationSuggestionLabel(ex explanation, s suggestion) string 
 func (m *Model) validSuggestion(s suggestion, view engine.PRView) suggestion {
 	switch s {
 	case suggestRetry:
-		if prIsClosed(view) {
+		if prIsClosed(view) || verifyingPR(view) {
 			return suggestNone
 		}
 		if canRetryPR(view) {
@@ -136,7 +142,7 @@ func (m *Model) validSuggestion(s suggestion, view engine.PRView) suggestion {
 		}
 		return suggestReviewNow
 	case suggestReviewNow:
-		if prIsClosed(view) {
+		if prIsClosed(view) || verifyingPR(view) {
 			return suggestNone
 		}
 	case suggestResume:
@@ -162,8 +168,7 @@ func (m *Model) runSuggestion(s suggestion, repo string, number int) {
 	case suggestRetry:
 		m.runRetry(repo, number, "")
 	case suggestReviewNow:
-		intensity := intensityChoice(m.rerunIntensityIdx)
-		m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, repo, number, intensity) })
+		m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, repo, number, "") })
 	case suggestRepos:
 		m.openRepoList("")
 		if m.Redraw != nil {

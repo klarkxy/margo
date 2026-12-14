@@ -542,3 +542,21 @@ func TestPickerBrowseAfterTyping(t *testing.T) {
 		})
 	}
 }
+
+func TestPickerRoleChipProjection(t *testing.T) {
+	m, _ := repoPickerFixture(t, discoveryF58(true))
+	f := &m.cfgForm
+	for _, wantDefault := range []bool{false, true} {
+		f.WatchAuthors = toggleCSVRole(f.WatchAuthors, "CONTRIBUTOR")
+		authors, _, err := f.watchInputs(m.cfgBase)
+		label := m.repoScopeSummary()
+		if err != nil || (authors == nil) != wantDefault || strings.Contains(label, m.Text("pickerRoleDefault")) != wantDefault || strings.Contains(label, m.Text("pickerDefaultFilter")) != wantDefault {
+			t.Fatalf("role summary diverged from staged policy: authors=%v, label=%q, error=%v", authors, label, err)
+		}
+	}
+	f.UseDefaultAuthors = false
+	f.WatchAuthors = strings.Join(store.DefaultWatchAuthors(), ", ")
+	if strings.Contains(m.repoScopeSummary(), m.Text("pickerRoleDefault")) {
+		t.Fatal("explicit roles shown as inherited")
+	}
+}

@@ -26,11 +26,16 @@ func TestExplanationTablesCoverPolicyStatesInAllLanguages(t *testing.T) {
 		reason policy.Reason
 		zh     string
 	}{
+		{policy.ReasonVerificationPending, "等待复核 PR 状态"},
 		{policy.ReasonClosed, "PR 已关闭或合并，不再审查。"},
 		{policy.ReasonAccessBlocked, "审查账号没有这个仓库的权限，已暂停审查。"},
 		{policy.ReasonHeld, "已手动取消，推送新提交或手动触发前不会再审。"},
+		{policy.ReasonPartialDiscovery, "仓库发现尚未完成，暂不自动审查。"},
+		{policy.ReasonPersistenceFailed, "仓库可见性保存失败，暂不自动审查。"},
+		{policy.ReasonScanUnverified, "尚未核实仓库的开放 PR，暂不自动审查。"},
 		{policy.ReasonNotWatched, "这个仓库不在监控范围内，不会自动审查。"},
 		{policy.ReasonIdentityUnknown, "还没查到当前 GitHub 账号，暂时无法判断是否该审。"},
+		{policy.ReasonReviewersUnknown, "正在确认当前账号是否收到审查邀请。"},
 		{policy.ReasonWhoMismatch, "不在监控范围内（例如只审我的 PR），不会自动审查。"},
 		{policy.ReasonDraftPR, "这是草稿 PR，标记为可审阅后才会自动审查。"},
 		{policy.ReasonAuthorNotAllowed, "作者的角色不在允许触发的名单里，不会自动审查。"},
@@ -40,13 +45,13 @@ func TestExplanationTablesCoverPolicyStatesInAllLanguages(t *testing.T) {
 		{policy.ReasonCanceled, "上次审查已取消。"},
 		{policy.ReasonRetryBackoff, "上次审查失败，稍后会自动重试。"},
 		{policy.ReasonDebounce, "刚有新推送，稍等片刻再审，避免重复审查。"},
-		{policy.ReasonChecksUnknown, "正在确认 CI 状态，CI 通过后才开始审查。"},
-		{policy.ReasonChecksPending, "等待 CI 完成后再审查。"},
-		{policy.ReasonChecksFailed, "CI 未通过，按设置不自动审查。"},
+		{policy.ReasonChecksUnknown, "尚未确认 CI 状态，已暂缓自动审查。"},
+		{policy.ReasonChecksPending, "CI 仍在进行中。自发现当前提交起最多等待 30 分钟。"},
+		{policy.ReasonChecksFailed, "CI 未通过，已暂缓自动审查。"},
 		{policy.ReasonPaused, "自动审查已暂停。"},
 		{policy.ReasonBreakerOpen, "模型服务连续出错，自动审查暂停一会儿再试。"},
-		{policy.ReasonQuotaHour, "本小时的自动审查次数已用完，下个小时继续。"},
-		{policy.ReasonQuotaDay, "今天的自动审查次数已用完，明天继续。"},
+		{policy.ReasonQuotaHour, "近 1 小时的自动启动次数已达上限，等待额度释放。"},
+		{policy.ReasonQuotaDay, "近 24 小时的自动启动次数已达上限，等待额度释放。"},
 	}
 	if len(reasonExplanations) != len(reasons) {
 		t.Fatalf("reason explanation count = %d, want %d", len(reasonExplanations), len(reasons))
@@ -78,6 +83,7 @@ func TestExplanationTablesCoverPolicyStatesInAllLanguages(t *testing.T) {
 		{policy.ErrClassGitHubTransient, "GitHub 暂时不可用或限流，通常重试即可。"},
 		{policy.ErrClassProviderRejected, "模型服务拒绝了请求，常见原因是 API Key、模型名或额度有误。"},
 		{policy.ErrClassTimeout, "审查超过了时间上限，没有产出意见。可以重试，或调长时限、换更轻的强度。"},
+		{policy.ErrClassUnverified, "审查时未能核实 PR 状态。"},
 		{policy.ErrClassRefused, "当前无法执行该审查请求（例如 PR 已关闭、无仓库权限或参数无效）。"},
 		{policy.ErrClassCanceled, "审查已取消。"},
 		{policy.ErrClassInternal, "Margo 内部出错。可以重试，反复出现请查看日志。"},
@@ -398,5 +404,44 @@ func TestNavWorkbenchBadgeCountsOnlyActionableWork(t *testing.T) {
 		if text == "1" || text == "2" {
 			t.Fatalf("running or queued work still contributes to the badge: %q", tt.Texts())
 		}
+	}
+}
+
+func TestVerificationPendingHidesRetriesAndKeepsAccessReason(t *testing.T) {
+	v := errorPRView("o/r", 7, "failed")
+	v.Last.ErrorClass = policy.ErrClassUnverified
+	v.VerificationPending = true
+	v.Eligible = false
+	f := &fakeClient{prs: []engine.PRView{v}, attempts: []engine.AttemptView{*v.Last}}
+	m := NewModel(f)
+	if _, err := m.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	m.SetWBMode(wbModePRs)
+	page := ui.NewTester(m.View, 1180, 760)
+	if m.TrayState() == StateError || badgeFor(PRItem{View: v}, nil) != BadgeNone || !page.HasText(m.Text("reason_verification_pending")) || !page.HasText(m.Text("errClass_pr_unverified")) || len(attentionItems(m.Groups(), nil)) != 0 {
+		t.Fatal(page.Texts())
+	}
+	for _, key := range []string{"retry", "retryAll", "manualTrigger", "rerun"} {
+		if _, ok := page.AccessByRole(ui.RoleButton, m.Text(key)); ok {
+			t.Fatal("unsafe action", key)
+		}
+	}
+	if m.Retry(t.Context(), "o/r", 7, "failed") == nil || m.RetryAll(t.Context()) != nil || len(f.reviewRequests) != 0 {
+		t.Fatal("retry bypassed verification")
+	}
+	v.VerificationPending = false
+	if canRetryPR(v) {
+		t.Fatal("unverified result offered retry")
+	}
+	v.Last.ErrorClass = policy.ErrClassTimeout
+	v.Reason = policy.ReasonVerificationPending
+	if canRetryPR(v) || m.validSuggestion(suggestRetry, v) != suggestNone {
+		t.Fatal("old failure overrode verification hold")
+	}
+	v.VerificationPending = true
+	v.Reason = policy.ReasonAccessBlocked
+	if ex, ok := explainPR(v); !ok || ex.key != "reason_access_blocked" {
+		t.Fatal("permission warning masked")
 	}
 }

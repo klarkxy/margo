@@ -295,7 +295,7 @@ func NewPublisher() *Publisher {
 	}
 }
 
-func (p *Publisher) AutoPost(ctx context.Context, draftID string) state.Publication {
+func (p *Publisher) AutoPost(ctx context.Context, draftID string, allow func(gh.PR) bool) state.Publication {
 	p.Mu.Lock()
 	pub := p.Publication
 	gate := p.PostGate

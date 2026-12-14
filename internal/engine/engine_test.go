@@ -596,6 +596,15 @@ func TestVanishedCloseFailureHeld(t *testing.T) {
 	if n == 0 || failed["o/r"] == nil {
 		t.Fatalf("reconcile failed captures: %v", failed)
 	}
+	h.advance(10 * time.Minute)
+	h.releasePoll()
+	h.watcher.mu.Lock()
+	failures := h.watcher.reconcileFailed
+	h.watcher.mu.Unlock()
+	if len(failures) != 2 || failures[1]["o/r"] == nil {
+		t.Fatalf("second cleanup failure lost: %v", failures)
+	}
+
 	if err := os.Remove(files[0]); err != nil {
 		t.Fatal(err)
 	}
@@ -990,7 +999,7 @@ func TestRunnerPublisherAutoPostSkipsWhenDisabledOnDisk(t *testing.T) {
 			return store.Config{Watch: store.WatchConfig{AutoPost: false}}, nil
 		},
 	}
-	res := pub.AutoPost(context.Background(), "draft-1")
+	res := pub.AutoPost(context.Background(), "draft-1", nil)
 	if res.Status != "skipped" {
 		t.Fatalf("AutoPost when disabled on disk = %+v, want skipped", res)
 	}

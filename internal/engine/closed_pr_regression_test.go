@@ -621,3 +621,80 @@ func TestProbeBudgetRotationAndStaleResult(t *testing.T) {
 		t.Fatal("stale close removed request or draft")
 	}
 }
+
+func TestVerificationRequiresACompleteWatchedListOrLocalWork(t *testing.T) {
+	for _, tc := range []string{"excluded", "removed", "blocked", "skipped", "failed"} {
+		t.Run(tc, func(t *testing.T) {
+			h := newHarness(t)
+			key := state.NewPRKey("o", "r", 1)
+			h.cfg.Watch.Debounce = "24h"
+			next := watch.Result{Me: "me", Watched: map[string]bool{"o/r": true}}
+			scope := policy.RepoScope{Watched: true}
+			switch tc {
+			case "excluded", "removed":
+				scope.Watched = tc != "excluded"
+				next.Watched = map[string]bool{}
+				next.Unwatched = []string{"o/r"}
+			case "blocked":
+				scope.Blocked = true
+			case "skipped":
+				next.Repos = []watch.RepoPulls{{Repo: "o/r", Skipped: true}}
+			case "failed":
+				next.Repos = []watch.RepoPulls{{Repo: "o/r", Err: &gh.APIError{Status: 503}}}
+			}
+			h.watcher.results = []watch.Result{pullResult("o/r", "o", "r", openPull(1, "me", "head")), next, next}
+			pw := h.verifyClosed(key)
+			h.start()
+			defer h.stop()
+			h.releasePoll()
+			h.watcher.mu.Lock()
+			h.watcher.scopes["o/r"] = scope
+			h.watcher.mu.Unlock()
+			for range 2 {
+				h.advance(10 * time.Minute)
+				h.releasePoll()
+				pv, ok := findPRView(h.engine.Snapshot(), key)
+				if !ok || pv.VerificationPending || pv.State != "open" || (scope.Blocked && pv.Reason != policy.ReasonAccessBlocked) {
+					t.Fatalf("bad list transition: %+v", pv)
+				}
+			}
+			pw.probeMu.Lock()
+			defer pw.probeMu.Unlock()
+			if len(pw.probeCalls) != 0 {
+				t.Fatalf("probes %v", pw.probeCalls)
+			}
+		})
+	}
+}
+
+func TestVerificationSameHeadListRefreshDoesNotResetAttempts(t *testing.T) {
+	h := newHarness(t)
+	key := state.NewPRKey("o", "r", 1)
+	h.cfg.Watch.Debounce = "1ms"
+	for range policy.MaxRetries + 3 {
+		h.watcher.results = append(h.watcher.results, pullResult("o/r", "o", "r", openPull(1, "me", "head")))
+	}
+	h.start()
+	defer h.stop()
+	h.releasePoll()
+	h.advance(2 * time.Millisecond)
+	for i := 0; i <= policy.MaxRetries; i++ {
+		a := h.awaitStarted()
+		if a.Retry != i || a.Head != "head" {
+			t.Fatalf("run %d: %+v", i, a)
+		}
+		h.finishAndWait(a.ID, ExecResult{Err: &gh.APIError{Status: 404}, PRUnverified: true})
+		pv, _ := findPRView(h.engine.Snapshot(), key)
+		if !pv.VerificationPending || pv.Reason != policy.ReasonVerificationPending {
+			t.Fatalf("before recheck: %+v", pv)
+		}
+		h.advance(10 * time.Minute)
+		h.releasePoll()
+	}
+	h.advance(10 * time.Minute)
+	h.releasePoll()
+	pv, _ := findPRView(h.engine.Snapshot(), key)
+	if pv.VerificationPending || pv.Reason != policy.ReasonFailed || pv.Running != nil || len(h.exec.started) != 0 {
+		t.Fatalf("unbounded same-head retry: %+v", pv)
+	}
+}

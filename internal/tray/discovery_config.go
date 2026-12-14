@@ -2,6 +2,7 @@ package tray
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/egoist/mygo/ui"
@@ -18,11 +19,16 @@ func parseWatchOwners(raw string) (owners, duplicates []string, err error) {
 	seen := map[string]bool{}
 	for i, s := range strings.Split(normalized, ",") {
 		login := strings.TrimSpace(s)
-		if strings.HasPrefix(login, "@") {
-			return nil, nil, fmt.Errorf("watch.owners[%d]: remove the @ prefix", i)
-		}
 		if !store.ValidOwner(login) {
-			return nil, nil, fmt.Errorf("watch.owners[%d]: expected one GitHub login", i)
+			// Retain valid logins on either side of an incomplete token for
+			// the path hint only. watchInputs still rejects the entire write.
+			if err == nil {
+				err = fmt.Errorf("watch.owners[%d]: expected one GitHub login", i)
+				if strings.HasPrefix(login, "@") {
+					err = fmt.Errorf("watch.owners[%d]: remove the @ prefix", i)
+				}
+			}
+			continue
 		}
 		key := strings.ToLower(login)
 		if seen[key] {
@@ -32,7 +38,13 @@ func parseWatchOwners(raw string) (owners, duplicates []string, err error) {
 		seen[key] = true
 		owners = append(owners, login)
 	}
-	return owners, duplicates, nil
+	return owners, duplicates, err
+}
+
+// Chips edit membership, not the explicit mode choice. Restoring all the
+// default roles by chip should inherit again unless Custom was selected.
+func (f configForm) usesDefaultAuthors() bool {
+	return f.UseDefaultAuthors && !watchAuthorsCustomized(f.WatchAuthors)
 }
 
 func (f configForm) watchInputs(base store.Config) ([]string, []string, error) {
@@ -40,7 +52,7 @@ func (f configForm) watchInputs(base store.Config) ([]string, []string, error) {
 		if issue.Code == "invalid_owner" && !f.ConfirmOwnerRepair {
 			return nil, nil, fieldConfigError("watch.owners", fmt.Errorf("%s: %s", issue.Field, issue.Message))
 		}
-		if issue.Code == "invalid_role" && !f.ConfirmRoleRepair && !f.UseDefaultAuthors {
+		if issue.Code == "invalid_role" && !f.ConfirmRoleRepair {
 			return nil, nil, fieldConfigError("watch.authors", fmt.Errorf("%s: %s", issue.Field, issue.Message))
 		}
 	}
@@ -48,17 +60,35 @@ func (f configForm) watchInputs(base store.Config) ([]string, []string, error) {
 	if err != nil {
 		return nil, nil, fieldConfigError("watch.owners", err)
 	}
-	if f.UseDefaultAuthors && f.WatchAuthors == strings.Join(store.DefaultWatchAuthors(), ", ") {
+	// Validate before restoring any original representation, and never
+	// restore malformed literals over an explicitly confirmed repair.
+	if !f.ConfirmOwnerRepair && f.WatchOwners == strings.Join(base.Watch.Owners, ", ") {
+		owners = slices.Clone(base.Watch.Owners)
+	}
+	if f.usesDefaultAuthors() {
 		return nil, owners, nil
 	}
+	authors, invalid := parseAuthorRoles(f.WatchAuthors)
+	if invalid != "" {
+		return nil, nil, fieldConfigError("watch.authors", fmt.Errorf("invalid GitHub role %q", invalid))
+	}
+	if !f.ConfirmRoleRepair && base.Watch.Authors != nil &&
+		normalizeCSVRoles(f.WatchAuthors) == normalizeCSVRoles(strings.Join(base.Watch.Authors, ", ")) {
+		authors = slices.Clone(base.Watch.Authors)
+	}
+	return authors, owners, nil
+}
+
+// A custom empty list is deny-all; nil is reserved for the default roles.
+func parseAuthorRoles(raw string) ([]string, string) {
 	authors := []string{}
-	for _, role := range splitCSV(f.WatchAuthors) {
+	for _, role := range splitCSV(raw) {
 		if !store.IsGitHubAuthorRole(role) {
-			return nil, nil, fieldConfigError("watch.authors", fmt.Errorf("invalid GitHub role %q", role))
+			return nil, role
 		}
 		authors = append(authors, strings.ToUpper(role))
 	}
-	return authors, owners, nil
+	return authors, ""
 }
 
 func (m *Model) ownerField(c *ui.Context, pal palette) {
@@ -66,7 +96,7 @@ func (m *Model) ownerField(c *ui.Context, pal palette) {
 	ui.Text(c, m.Text("cfgOwners")).FontSize(12).Bold().TextColor(pal.TextMuted)
 	if ui.TextAreaBase(c, &f.WatchOwners).FillWidth().Height(52).Padding(8).Background(pal.Surface).Border(1, pal.BorderStrong).Radius(6).Placeholder("org-or-user").FontSize(13).TextColor(pal.Text).Changed() {
 		f.ConfirmOwnerRepair = false
-		m.markConfigEdited()
+		m.stageConfigEdit()
 	}
 	owners, duplicates, err := parseWatchOwners(f.WatchOwners)
 	if err != nil {
@@ -91,22 +121,30 @@ func (m *Model) ownerField(c *ui.Context, pal palette) {
 func (m *Model) roleMode(c *ui.Context, pal palette) {
 	f := &m.cfgForm
 	ui.Row(c).FillWidth().Gap(6).Wrap().Children(func() {
-		if uiButtonChoice(c, m.Text("repoRolesDefault"), f.UseDefaultAuthors).Clicked() {
+		if uiButtonChoice(c, m.Text("repoRolesDefault"), f.usesDefaultAuthors()).Clicked() {
+			f.ConfirmRoleRepair = false
+			m.advRepoRulesOpen = true // Keep any pending repair confirmation visible.
 			f.UseDefaultAuthors = true
 			f.WatchAuthors = strings.Join(store.DefaultWatchAuthors(), ", ")
 			m.stageConfigEdit()
 		}
-		if uiButtonChoice(c, m.Text("repoRolesCustom"), !f.UseDefaultAuthors).Clicked() {
+		if uiButtonChoice(c, m.Text("repoRolesCustom"), !f.usesDefaultAuthors()).Clicked() {
+			f.ConfirmRoleRepair = false
 			f.UseDefaultAuthors = false
 			m.stageConfigEdit()
 		}
 	})
-	if !f.UseDefaultAuthors && len(splitCSV(f.WatchAuthors)) == 0 {
+	roles, invalid := parseAuthorRoles(f.WatchAuthors)
+	if invalid != "" {
+		ui.Text(c, fmt.Sprintf(m.Text("repoInvalidRole"), invalid)).FontSize(12).TextColor(pal.Danger)
+		return
+	}
+	if !f.usesDefaultAuthors() && len(roles) == 0 {
 		ui.Text(c, m.Text("repoRolesEmpty")).FontSize(12).TextColor(pal.Danger)
 	}
 	for _, issue := range store.ConfigIssues(m.cfgBase) {
-		if issue.Code == "invalid_role" && !f.UseDefaultAuthors && !f.ConfirmRoleRepair {
-			ui.Text(c, fmt.Sprintf("%q → %q", m.cfgBase.Watch.Authors, splitCSV(strings.ToUpper(f.WatchAuthors)))).FontSize(12).TextColor(pal.Text)
+		if issue.Code == "invalid_role" && !f.ConfirmRoleRepair {
+			ui.Text(c, fmt.Sprintf("%q → %q", m.cfgBase.Watch.Authors, roles)).FontSize(12).TextColor(pal.Text)
 			if uiButtonSmall(c, m.Text("repoConfirmRoles"), btnSecondary).Clicked() {
 				f.ConfirmRoleRepair = true
 				m.stageConfigEdit()
@@ -149,17 +187,24 @@ func (m *Model) addRepoDraft() error {
 
 // The selected source for each field is explicit; no first/last winner.
 // watch_mode and the legacy watch bit are one logical field.
-type repoChoices struct{ Name, Mode, Path, Model, Effort int }
+type repoChoices struct {
+	Name, Mode, Path, Model, Effort int
+	Rename                          string
+}
 
-func (m *Model) conflictEditor(c *ui.Context, pal palette, name string, ids []int) func() {
-	key := store.RepoKey(name)
+func (m *Model) repositoryChoices(key string) *repoChoices {
 	if m.repoChoices == nil {
 		m.repoChoices = map[string]*repoChoices{}
 	}
 	if m.repoChoices[key] == nil {
 		m.repoChoices[key] = &repoChoices{}
 	}
-	choice := m.repoChoices[key]
+	return m.repoChoices[key]
+}
+
+func (m *Model) conflictEditor(c *ui.Context, pal palette, name string, ids []int) func() {
+	key := store.RepoKey(name)
+	choice := m.repositoryChoices(key)
 	var commit func()
 	ui.Column(c).Key("conflict:" + key).FillWidth().Padding(12).Gap(7).Background(pal.Surface).Children(func() {
 		ui.Text(c, fmt.Sprintf(m.Text("repoDuplicate"), name, ids)).TextColor(pal.Danger).Bold().FontSize(13)
@@ -191,9 +236,46 @@ func (m *Model) resolveRepoConflict(ids []int, choice repoChoices) {
 	r.SetWatchMode(repos[choice.Mode-1].EffectiveWatchMode())
 	repos[ids[0]] = r
 	for i := len(ids) - 1; i > 0; i-- {
-		repos = append(repos[:ids[i]], repos[ids[i]+1:]...)
+		m.deleteRepoRule(ids[i])
 	}
-	m.cfgForm.Repos = repos
-	m.repoChoices = nil
 	m.stageConfigEdit()
+}
+
+// Keep typing separate from the row identity. Mutating its name on each key
+// would remount the field, hide the row, or transiently merge two identities.
+func (m *Model) repoNameRepair(c *ui.Context, pal palette, idx int) func() {
+	f := &m.cfgForm
+	key := store.RepoKey(f.Repos[idx].Name)
+	choice := m.repositoryChoices(key)
+	var stage func()
+	ui.Column(c).Key("rename:" + key).FillWidth().Gap(6).Children(func() {
+		ui.Text(c, m.Text("repoRenameHint")).FontSize(12).TextColor(pal.TextMuted)
+		ui.Row(c).FillWidth().Gap(8).Wrap().AlignItems(ui.Center).Children(func() {
+			if uiField(c, "", &choice.Rename, "owner/repo").Changed() {
+				m.cfgEditRev++
+			}
+			name := strings.TrimSpace(choice.Rename)
+			if !store.ValidRepoName(name) {
+				if name != "" {
+					ui.Text(c, m.Text("repoNameInvalid")).FontSize(12).TextColor(pal.Danger)
+				}
+				return
+			}
+			if len(store.RepoIndices(store.Config{Repos: f.Repos}, name)) > 0 {
+				ui.Text(c, m.Text("repoRenameTaken")).FontSize(12).TextColor(pal.Danger)
+				return
+			}
+			if uiButtonSmall(c, m.Text("repoRename"), btnPrimary).Clicked() {
+				stage = func() {
+					f.Repos[idx].Name = name
+					delete(m.repoChoices, key)
+					delete(m.editingRepoPaths, key)
+					delete(m.cfgActiveFields, "repo.path."+key)
+					m.clearRepoQuery()
+					m.stageConfigEdit()
+				}
+			}
+		})
+	})
+	return stage
 }

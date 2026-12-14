@@ -2064,7 +2064,7 @@ func testConfigReconnectPreservesUnsavedEdits(t *testing.T, connErr error) {
 	}
 }
 
-func TestConfigRecoveryReplacesDirtyFormAndClearsTooltipWarning(t *testing.T) {
+func TestConfigRecoveryKeepsDirtyFormAndClearsTooltipWarning(t *testing.T) {
 	ctx := context.Background()
 	f := &fakeClient{status: api.Status{Language: "en"}, hasCfg: true, cfg: store.DefaultConfig()}
 	f.cfg.Model = "original"
@@ -2075,7 +2075,7 @@ func TestConfigRecoveryReplacesDirtyFormAndClearsTooltipWarning(t *testing.T) {
 	}
 	m.syncConfigFormUI()
 	m.cfgForm.Model = "unsaved"
-	m.cfgDirty = true
+	m.stageConfigEdit()
 	m.cfgForm.NewRepoName = "acme/widget"
 	m.cfgForm.NewRepoPath = "/tmp/widget"
 	m.cfgForm.NewRepoMode = 2
@@ -2096,8 +2096,8 @@ func TestConfigRecoveryReplacesDirtyFormAndClearsTooltipWarning(t *testing.T) {
 		t.Fatalf("config recovery did not clear tooltip warning: err=%v tip=%q", err, m.Tooltip())
 	}
 	m.syncConfigFormUI()
-	if m.cfgDirty || m.cfgForm.Model != "repaired" || m.cfgBase.Model != "repaired" {
-		t.Fatalf("recovery kept stale editor state: dirty=%v form=%q baseline=%q", m.cfgDirty, m.cfgForm.Model, m.cfgBase.Model)
+	if !m.cfgDirty || m.cfgForm.Model != "unsaved" || m.cfgBase.Model != "original" {
+		t.Fatalf("recovery discarded unsaved edits: dirty=%v form=%q baseline=%q", m.cfgDirty, m.cfgForm.Model, m.cfgBase.Model)
 	}
 	fm := m.cfgForm
 	if fm.NewRepoName != "acme/widget" || fm.NewRepoPath != "/tmp/widget" || fm.NewRepoMode != 2 ||
@@ -2121,8 +2121,7 @@ func TestBackgroundRepairDoesNotReplacePendingRecovery(t *testing.T) {
 	}
 	refresh()
 	m.syncConfigFormUI()
-	m.cfgForm.Model = "unsaved"
-	m.markConfigEdited()
+	// With no staged changes the latest healthy recovery should be applied.
 
 	f.snapshot.Revision = ""
 	f.err = errors.New("read failed")
@@ -2305,6 +2304,11 @@ func TestDaemonHealthStatusState(t *testing.T) {
 	want = []string{"Discovery paused", "Could not read open pull requests", "Last poll " + statusLocalTime(now)}
 	if got := m.discoveryHealthLabels(status.Health); !reflect.DeepEqual(got, want) {
 		t.Fatalf("open-pull DB failure labels = %v, want %v", got, want)
+	}
+	status.Health.PollSummary = &api.PollSummary{FailureKind: "timeout"}
+	want = []string{"Discovery paused", "Poll timed out before completion", "Last poll " + statusLocalTime(now)}
+	if got := m.discoveryHealthLabels(status.Health); !reflect.DeepEqual(got, want) {
+		t.Fatalf("poll timeout labels = %v, want %v", got, want)
 	}
 	_ = ui.Render(m.View, 900, 600, 1)
 }

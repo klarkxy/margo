@@ -18,6 +18,24 @@ func draftChoice(original string, choices []string, selected int) string {
 	return choices[max(0, min(selected, len(choices)-1))]
 }
 
+// Returning to the highlighted preset restores an inherited value or the
+// original spelling of an equivalent duration, rather than pinning the label.
+func (m *Model) stagePresetEdit(input *string, original, fallback string) {
+	selected := original
+	if strings.TrimSpace(selected) == "" {
+		selected = fallback
+	}
+	if choiceValuesEqual(*input, selected) {
+		*input = original
+	}
+	m.stageConfigEdit()
+}
+
+func (f *configForm) swapRoutes(i, j int) {
+	f.Routes[i], f.Routes[j] = f.Routes[j], f.Routes[i]
+	f.routeOriginalNames[i], f.routeOriginalNames[j] = f.routeOriginalNames[j], f.routeOriginalNames[i]
+}
+
 func draftText(original, input string) string {
 	if input == original {
 		return original
@@ -25,25 +43,38 @@ func draftText(original, input string) string {
 	return strings.TrimSpace(input)
 }
 
-func repoDraftKey(name string) string {
-	return strings.ToLower(strings.TrimSpace(name))
-}
-
 func draftRepos(base, edited []store.RepoConfig) []store.RepoConfig {
 	out := slices.Clone(edited)
 	if slices.Equal(base, edited) {
 		return out
 	}
-	byName := make(map[string]store.RepoConfig, len(base))
+	// Repair may combine fields from several rows or rename a repository.
+	// Path-only entries have no key at all. Preserve selected literals rather
+	// than choosing an arbitrary source row by name, and trim new input.
+	names, paths := make(map[string]bool, len(base)), make(map[string]bool, len(base))
 	for _, repo := range base {
-		byName[repoDraftKey(repo.Name)] = repo
+		names[repo.Name] = true
+		paths[repo.Path] = true
 	}
 	for i, repo := range out {
-		original := byName[repoDraftKey(repo.Name)]
-		out[i].Name = draftText(original.Name, repo.Name)
-		out[i].Path = draftText(original.Path, repo.Path)
+		if !names[repo.Name] {
+			out[i].Name = strings.TrimSpace(repo.Name)
+		}
+		if !paths[repo.Path] {
+			out[i].Path = strings.TrimSpace(repo.Path)
+		}
 	}
 	return out
+}
+
+// Omitted and empty matchers both mean "all". Compare copies so a draft
+// can return to its saved state without normalizing the original config.
+func equalDraftRoute(a, b store.RouteConfig) bool {
+	if !slices.Equal(a.Repos, b.Repos) || !slices.Equal(a.Authors, b.Authors) {
+		return false
+	}
+	a.Repos, a.Authors = b.Repos, b.Authors
+	return reflect.DeepEqual(a, b)
 }
 
 // Compute the change set from the same candidate that Apply will send. Do not
@@ -71,7 +102,7 @@ func (f configForm) changedFields(base store.Config) ([]string, error) {
 	add("timeout", base.Timeout != next.Timeout)
 	add("models", !maps.Equal(base.Models, next.Models))
 	add("pools", !maps.EqualFunc(base.Pools, next.Pools, func(a, b store.PoolConfig) bool { return reflect.DeepEqual(a, b) }))
-	add("routes", !slices.EqualFunc(base.Routes, next.Routes, func(a, b store.RouteConfig) bool { return reflect.DeepEqual(a, b) }))
+	add("routes", !slices.EqualFunc(base.Routes, next.Routes, equalDraftRoute))
 	add("providers", !slices.Equal(base.Providers, next.Providers))
 	add("people", !slices.Equal(base.People, next.People))
 	if !slices.Equal(base.Repos, next.Repos) {
@@ -80,8 +111,7 @@ func (f configForm) changedFields(base store.Config) ([]string, error) {
 	a, b := base.Watch, next.Watch
 	add("watch.interval", a.Interval != b.Interval)
 	add("watch.who", a.Who != b.Who)
-	// watchInputs canonicalizes roles to uppercase without changing their meaning.
-	add("watch.authors", (a.Authors == nil) != (b.Authors == nil) || !slices.EqualFunc(a.Authors, b.Authors, strings.EqualFold))
+	add("watch.authors", !reflect.DeepEqual(a.Authors, b.Authors))
 	add("watch.owners", !slices.Equal(a.Owners, b.Owners))
 	add("watch.debounce", a.Debounce != b.Debounce)
 	add("watch.job_timeout", a.JobTimeout != b.JobTimeout)
@@ -102,7 +132,7 @@ func (f configForm) changedFields(base store.Config) ([]string, error) {
 func changedRepoFields(before, after []store.RepoConfig) []string {
 	index := make(map[string]int, len(before))
 	for i, repo := range before {
-		key := repoDraftKey(repo.Name)
+		key := store.RepoKey(repo.Name)
 		if _, duplicate := index[key]; duplicate || key == "" {
 			return []string{"repos"} // do not hide an invalid or ambiguous edit
 		}
@@ -111,7 +141,7 @@ func changedRepoFields(before, after []store.RepoConfig) []string {
 	var fields []string
 	last := -1
 	for _, repo := range after {
-		key := repoDraftKey(repo.Name)
+		key := store.RepoKey(repo.Name)
 		prefix := "repos." + key
 		i, exists := index[key]
 		if !exists {

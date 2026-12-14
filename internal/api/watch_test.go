@@ -119,7 +119,11 @@ func TestWatchServiceReadPreviewAndRefresh(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := NewServer(Backend{Engine: eng, Watcher: wt, GitHub: ghClient, Config: func() (store.Config, error) { return cfg, nil }, ConfigFile: &ConfigFile{
+	live := cfg
+	live.Language = "ja"
+	live.Watch.Limits.PerHour = 17
+	var loadErr error
+	h := NewServer(Backend{Engine: eng, Watcher: wt, GitHub: ghClient, Config: func() (store.Config, error) { return live, loadErr }, ConfigFile: &ConfigFile{
 		Load: func() (store.Config, string, error) { t.Error("unexpected file load"); return store.Config{}, "", nil },
 		Save: func(store.Config, string) (string, error) { t.Error("unexpected save"); return "", nil },
 	}})
@@ -137,6 +141,14 @@ func TestWatchServiceReadPreviewAndRefresh(t *testing.T) {
 	}
 	if w := req("POST", "/api/watch/refresh", "{}", ""); w.Code != 503 {
 		t.Fatalf("cold refresh: %d", w.Code)
+	}
+	cold, _ := json.Marshal(configUpdate{Config: &cfg, Revision: "rev-7"})
+	if w := req("POST", "/api/watch/preview", string(cold), ""); w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("cold preview: %d %s", w.Code, w.Body)
+	}
+	var startup Status
+	if w := req("GET", "/api/status", "", ""); w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &startup) != nil || startup.Readiness != "starting" || startup.Language != "ja" || startup.Watch.HourLimit != 17 {
+		t.Fatalf("startup status: %d %s", w.Code, w.Body)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
@@ -162,10 +174,23 @@ func TestWatchServiceReadPreviewAndRefresh(t *testing.T) {
 	if w := req("GET", "/api/watch/repos", "", tag); w.Code != 304 {
 		t.Fatal("no 304")
 	}
+	// Simulate an external edit before the next engine reload.
+	live.Language = "en"
+	live.Watch.Limits.PerHour, live.Watch.Limits.PerDay = 9, 42
+	live.Watch.Owners = []string{"external"}
 	var status Status
 	if json.Unmarshal(req("GET", "/api/status", "", "").Body.Bytes(), &status) != nil || status.InventoryVersion != inv.InventoryVersion || !reflect.DeepEqual(status.WatchedRepos, []string{"klarkxy/margo"}) || status.Health.LastFullCoverageAt == nil {
 		t.Fatalf("status %+v", status)
 	}
+	if status.Language != "en" || status.Watch.HourLimit != 9 || status.Watch.DayLimit != 42 {
+		t.Fatalf("stale display settings: %+v", status)
+	}
+	loadErr = errors.New("invalid config")
+	var fallback Status
+	if json.Unmarshal(req("GET", "/api/status", "", "").Body.Bytes(), &fallback) != nil || fallback.Language != "zh" || fallback.Watch.HourLimit != 3 || fallback.InventoryVersion != inv.InventoryVersion {
+		t.Fatalf("lost committed settings: %+v", fallback)
+	}
+	loadErr = nil
 	pulls := req("GET", "/api/pulls", "", "")
 	if !strings.Contains(pulls.Body.String(), inv.InventoryVersion) {
 		t.Fatal(pulls.Body)
@@ -213,8 +238,18 @@ func TestWatchServiceReadPreviewAndRefresh(t *testing.T) {
 	if req("GET", "/api/watch/repos", "", tag).Code != 200 || req("GET", "/api/pulls", "", pulls.Header().Get("ETag")).Code != 200 {
 		t.Fatal("stale 304")
 	}
+	beforePause := eng.Snapshot().Watch
 	if err := eng.SetPaused(ctx, true); err != nil {
 		t.Fatal(err)
+	}
+	immediate := eng.Snapshot().Watch
+	if immediate.InventoryVersion == beforePause.InventoryVersion || immediate.State != "paused" || immediate.Summary.Success != 0 {
+		t.Fatalf("paused inventory not invalidated: %+v", immediate)
+	}
+	for _, row := range immediate.Repos {
+		if row.OpenCount != nil || (row.InScope && !row.Stale) {
+			t.Fatalf("reused scan count: %+v", row)
+		}
 	}
 	reads := scans.Load()
 	paused, err := eng.RefreshWatch(ctx)

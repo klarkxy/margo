@@ -43,6 +43,7 @@ func (w *Watcher) Poll(ctx context.Context, cfg store.Config, openRepos map[stri
 		outcome.Cancelled = true
 		return Result{Outcome: outcome}, context.Canceled
 	}
+	outcome.recordDeadline(prepare)
 	if prepare.Err() == nil {
 		w.initialAccessProbed = true
 		w.discovery.force = false
@@ -65,7 +66,7 @@ func (w *Watcher) Poll(ctx context.Context, cfg store.Config, openRepos map[stri
 		outcome.Cancelled = true
 		return Result{Outcome: outcome}, context.Canceled
 	}
-	w.recordScans(ctx, cfg, repos, fetched, valid)
+	w.recordScans(ctx, cfg, repos, fetched, valid, outcome)
 	result.Repos = make([]RepoPulls, 0, len(repos))
 	for i := range fetched {
 		if valid[i] {

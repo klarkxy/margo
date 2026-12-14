@@ -211,8 +211,21 @@ func prIsClosed(view engine.PRView) bool {
 	return view.State == "closed" || view.Reason == policy.ReasonClosed
 }
 
+func verifyingPR(view engine.PRView) bool {
+	return view.VerificationPending || view.Reason == policy.ReasonVerificationPending
+}
+
+// A closed PR can still carry an uncertain publish receipt. Keep it in All PRs
+// for reconciliation, but not in the inbox. Require both lifecycle signals:
+// a missing observation, an old error or a stale decision alone is not closure.
+func closedForInbox(view engine.PRView) bool {
+	return view.State == "closed" && view.Reason == policy.ReasonClosed &&
+		!prCanCancel(view) && !prQueuedOrRetrying(view) && !view.Publishing
+}
+
 func relevantError(view engine.PRView, resolved map[string]bool) bool {
-	if prIsClosed(view) || view.Last == nil || view.Running != nil || view.Action == policy.ActionRun || view.Reason == policy.ReasonRetryBackoff {
+	if prIsClosed(view) || verifyingPR(view) || view.Last == nil || view.Last.ErrorClass == policy.ErrClassUnverified ||
+		view.Running != nil || view.Action == policy.ActionRun || view.Reason == policy.ReasonRetryBackoff {
 		return false
 	}
 	last := view.Last
@@ -320,7 +333,7 @@ func (item PRItem) hasPublishWorkAt(head string) bool {
 }
 
 func (item PRItem) canRerunDraft() bool {
-	if prIsClosed(item.View) {
+	if prIsClosed(item.View) || verifyingPR(item.View) {
 		return false
 	}
 	if item.HeadSHA == "" {
@@ -386,12 +399,13 @@ func (s refreshState) offlineLabel(err error) string {
 
 type pendingConfig struct {
 	api.ConfigSnapshot
-	recovery    bool
-	recovered   bool
-	explicit    bool
-	saved       bool
-	matchesSave bool
-	editRev     uint64
+	recovery         bool
+	recovered        bool
+	explicit         bool
+	saved            bool
+	matchesSave      bool
+	disabledAutoPost bool
+	editRev          uint64
 }
 
 type cfgFieldEdit struct {
@@ -463,9 +477,11 @@ type Model struct {
 	configReady      bool
 	configRepair     bool
 	cfgGen           uint64
-	cfgFailDraftRev  uint64 // draft generation when configuration reads first failed
 	cfgSaveSeq       uint64
 	cfgSaveInFlight  int
+	cfgReloads       int
+	stopAutoPostBusy bool
+	stopAutoPostErr  error
 	cfgFormGen       uint64
 	cfgSaveFormGen   uint64
 	cfgSaveTip       string
@@ -505,7 +521,6 @@ type Model struct {
 	searchQuery       string
 	repoQuery         string
 	inventoryFilter   int
-	manualRepoQuery   string
 	removeRepo        *store.RepoConfig
 	repoShortcutQuery bool
 	filterTab         int
@@ -515,30 +530,32 @@ type Model struct {
 	dismissedReceipt  string
 	enqueueSuccess    string
 
-	enqueuePR              string
-	enqueueEffortIdx       int
-	enqueueFull            bool
+	manualInput
+	suspendedInput         *manualInput
 	enqueueAdvOpen         bool
-	enqueueIntensityIdx    int
 	enqueueFormSession     uint64 // Binds form results to one visible form session.
 	enqueueFormRevision    uint64 // Owned by the view; async results are handed back under mu.
 	enqueueFormError       error
 	enqueueEarlierAccepted state.PRKey
+	enqueueRowAccepted     state.PRKey
 	enqueueRepeatAllowed   bool // One explicit retry of the retained draft; owned by the view.
 	enqueueInFlight        bool
 	enqueueResult          *manualEnqueueResult
-	rerunIntensityIdx      int
-	rerunIntensityPR       string
-	selectedEnqRepo        string
 	manualRepoOpen         bool
 	repoChoices            map[string]*repoChoices
 	customProvOpen         bool
 	providerAddAdvanced    bool
+	providerAddTemplate    string
+	providerAddingName     string // guarded by mu
+	providerDetailAdvanced bool
+	providerDetailTarget   store.ProviderConfig
+	providerKeyGeneration  uint64
 	customLabelOpen        bool
 	advRepoRulesOpen       bool
 	poolAddOpen            bool
 	routeAddOpen           bool
 	routeEditing           map[string]bool
+	routeMove              routeReorder
 	runPreviewRepo         string
 	runPreviewAuthor       string
 	runPreviewRoleIdx      int
@@ -550,7 +567,6 @@ type Model struct {
 	cfgSavedKey       string
 	cfgApplyErr       error  // guarded by mu
 	cfgApplyErrRev    uint64 // guarded by mu
-	providerAddDone   bool
 	cfgBase           store.Config
 	cfgRevision       string
 	cfgRecovery       bool
@@ -560,6 +576,9 @@ type Model struct {
 	cfgActiveFields   map[string]*cfgFieldEdit
 	cfgDiscardPressed bool
 	confirmReload     bool
+	executionOpen     bool
+	changesOpen       bool
+	focusConfigKey    string
 	advReviewOpen     bool
 	advPollingOpen    bool
 	confirmAutoPost   *autoPostConfirmation
@@ -591,6 +610,7 @@ type Model struct {
 	providerKeyEditing     map[string]bool
 	providerKeyInputs      map[string]string
 	providerKeySaved       map[string]bool
+	providerKeySaving      map[string]bool   // guarded by mu
 	providerKeyFailures    map[string]string // guarded by mu
 	providerAddErr         error             // guarded by mu
 	providerAddAttempt     uint64            // guarded by mu
@@ -607,7 +627,7 @@ type Model struct {
 	modelProbeRunning      map[string]bool
 	selectedProvider       string
 	providerPaneExpanded   bool
-	providerAddLastName    string
+	providerAddLastName    string // guarded by mu
 	probeDetailsOpen       map[string]bool
 }
 
@@ -623,6 +643,7 @@ func NewModel(client Client) *Model {
 		providerKeyEditing:        map[string]bool{},
 		providerKeyInputs:         map[string]string{},
 		providerKeySaved:          map[string]bool{},
+		providerKeySaving:         map[string]bool{},
 		providerModelCache:        map[string][]llm.ProviderModel{},
 		providerModelErrs:         map[string]error{},
 		providerModelRequested:    map[string]bool{},
@@ -694,6 +715,11 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 	m.mu.Lock()
 	cfgGen := m.cfgGen
 	fetchDetails := m.windowVisible || !m.configReady
+	// A changed generation can also mean a different account. Refresh the
+	// inventory once rather than reusing old private names or blanking the
+	// first frame after the window becomes visible.
+	fetchInventory := fetchDetails || status.InventoryVersion != "" && status.InventoryVersion != m.discovery.inventory.InventoryVersion
+	refreshID := m.rediscovery.RefreshID
 	fetchConfig := fetchDetails || m.configConnectionErr != nil
 	fetchPerf := m.windowVisible && m.activePage == PageTelemetry
 	m.mu.Unlock()
@@ -733,10 +759,12 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 			effSnap, effErr = refreshRead(ctx, m.client.ConfigEffective)
 		})
 	}
-	if fetchDetails {
+	if fetchInventory {
 		reads.Go(func() {
 			discovery.inventory, discovery.err = refreshRead(ctx, m.client.WatchRepos)
 		})
+	}
+	if fetchDetails {
 		reads.Go(func() {
 			metrics, metricsErr = refreshRead(ctx, m.client.Metrics)
 		})
@@ -793,7 +821,8 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 			errorKey := notifyKey{attemptID: attempt.ID, kind: "error"}
 			repo, number := attemptPRParts(attempt)
 			old, seen := oldAttempts[attempt.ID]
-			if attemptError(attempt) && (!seen || attemptRunning(old)) && !notified[errorKey] {
+			if attemptError(attempt) && attempt.ErrorClass != policy.ErrClassUnverified &&
+				(!seen || attemptRunning(old)) && !notified[errorKey] {
 				events = append(events, EventReviewError{Repo: repo, Number: number, AttemptID: attempt.ID, Error: attempt.Error})
 				mark(errorKey)
 			}
@@ -847,11 +876,11 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 		m.notified[key] = true
 	}
 	m.status = status
-	if fetchDetails {
+	if fetchInventory {
 		discovery.updating = prsErr != nil || pullsVersion != "" && pullsVersion != discovery.inventory.InventoryVersion
 		m.discovery = discovery
-		if progress := discovery.inventory.Refresh; progress != nil && progress.RefreshID == m.rediscovery.RefreshID {
-			m.rediscovery = *progress
+		if discovery.err == nil && refreshID == m.rediscovery.RefreshID {
+			m.updateRefreshProgress(discovery.inventory)
 		}
 	} else if m.discovery.inventory.InventoryVersion != status.InventoryVersion {
 		m.discovery = discoveryRead{}
@@ -967,6 +996,7 @@ func (m *Model) setOffline(err error) {
 	defer m.mu.Unlock()
 	m.online = false
 	m.discovery = discoveryRead{err: err}
+	m.rediscovery = api.WatchRefresh{}
 	if !errors.Is(err, api.ErrNotRunning) || m.lastErr == nil {
 		m.lastErr = err
 	}
@@ -1126,14 +1156,18 @@ func (m *Model) TrayState() State {
 		}
 	}
 	resolved := resolvedDrafts(drafts)
+	closed := make(map[state.PRKey]bool)
 	for _, view := range prs {
 		if relevantError(view, resolved) {
 			return StateError
 		}
+		if closedForInbox(view) {
+			closed[view.Key] = true
+		}
 	}
 	publishing := m.publishingDraftIDs(prs, drafts)
 	for _, draft := range drafts {
-		if actionableDraft(draft, publishing) {
+		if actionableDraft(draft, publishing) && !closed[state.NewPRKey(draft.Owner, draft.Repo, draft.Number)] {
 			return StatePending
 		}
 	}
@@ -1267,7 +1301,7 @@ func (m *Model) groupsFor(attempts []engine.AttemptView, prs []engine.PRView, dr
 	const maxTrackedHistoryAttempts = 3
 	for key, item := range items {
 		// Visibility must not promote an observation into tracked work.
-		include := item.View.State == "open" || item.View.VerificationPending || item.View.Running != nil || prQueuedOrRetrying(item.View) || relevantError(item.View, resolved) ||
+		include := item.View.State == "open" || verifyingPR(item.View) || item.View.Running != nil || prQueuedOrRetrying(item.View) || relevantError(item.View, resolved) ||
 			item.hasDraftWork() || len(item.publishingDrafts) != 0
 		if !include {
 			delete(items, key)
@@ -1362,7 +1396,7 @@ func badgeFor(item PRItem, resolved map[string]bool) Badge {
 	if prQueuedOrRetrying(item.View) {
 		return BadgeQueued
 	}
-	if !item.Eligible && !prIsClosed(item.View) {
+	if !item.Eligible && !prIsClosed(item.View) && !verifyingPR(item.View) {
 		return BadgeManual
 	}
 	return BadgeNone

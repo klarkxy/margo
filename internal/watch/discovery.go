@@ -84,7 +84,9 @@ func (w *Watcher) refreshDiscoveredRepos(ctx context.Context, cfg store.Config, 
 		if openReposFn == nil {
 			return map[string][]string{}, nil
 		}
-		return openReposFn()
+		names, err := openReposFn()
+		w.logOnce("read open pulls", err)
+		return names, err
 	})
 	for _, owner := range owners {
 		if ctx.Err() != nil {
@@ -162,20 +164,25 @@ func (w *Watcher) refreshDiscoveredRepos(ctx context.Context, cfg store.Config, 
 			if w.owners != nil {
 				byOwner, err := openRepoNames()
 				if err != nil {
+					// Shared input failed before any write. Keep the inventory
+					// non-authoritative and retry without blaming each owner.
+					row.State, row.Persistence = "partial", ""
+					row.Errors = append(row.Errors, "open_pulls")
+					row.NextDiscoveryAt = w.now()
 					if outcome != nil {
 						outcome.OpenPullsErr = err
 						outcome.Summary.FailureKind = "open_pulls"
 					}
 				} else {
 					err = w.recordOwnerVisibility(check, owner, repos, byOwner[key], wasAuthoritative)
-				}
-				if err != nil {
-					row.Persistence = "failed"
-					if outcome != nil {
-						outcome.OwnerFailure(err, w.now())
+					if err != nil {
+						row.Persistence = "failed"
+						if outcome != nil {
+							outcome.OwnerFailure(err, w.now())
+						}
 					}
+					w.logOnce("save owner visibility for "+owner, err)
 				}
-				w.logOnce("save owner visibility for "+owner, err)
 			}
 		}
 		w.mu.Lock()
