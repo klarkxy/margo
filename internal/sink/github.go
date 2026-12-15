@@ -192,24 +192,37 @@ func sanitizeAssessmentText(raw string, allowBullets bool) string {
 			}
 			continue
 		}
-		if isHorizontalRuleLine(line) {
+		bullet := ""
+		stripLineStructure := func(in string) (string, bool) {
+			in = strings.TrimSpace(in)
+			if in == "" || isHorizontalRuleLine(in) {
+				return "", false
+			}
+			if stripped, isHeading := stripATXHeading(in); isHeading {
+				if isRedundantAssessmentHeading(stripped) {
+					return "", false
+				}
+				in = stripped
+			}
+			if strings.HasPrefix(in, "- ") || strings.HasPrefix(in, "* ") {
+				in = strings.TrimSpace(in[2:])
+				if allowBullets {
+					bullet = "- "
+				}
+			}
+			if in == "" || isHorizontalRuleLine(in) {
+				return "", false
+			}
+			return in, true
+		}
+		var keep bool
+		line, keep = stripLineStructure(line)
+		if !keep {
 			continue
 		}
-		if stripped, isHeading := stripATXHeading(line); isHeading {
-			if isRedundantAssessmentHeading(stripped) {
-				continue
-			}
-			line = stripped
-		}
-		bullet := ""
-		if strings.HasPrefix(line, "- ") || strings.HasPrefix(line, "* ") {
-			line = strings.TrimSpace(line[2:])
-			if allowBullets {
-				bullet = "- "
-			}
-		}
 		line = strings.TrimSpace(sanitizeInlineAssessmentSegment(line))
-		if line == "" {
+		line, keep = stripLineStructure(line)
+		if !keep {
 			continue
 		}
 		lower := strings.ToLower(line)
@@ -296,6 +309,9 @@ func sanitizeInlineAssessmentSegment(line string) string {
 				i += ticks + end + ticks
 				continue
 			}
+			out.WriteString(fence)
+			i += ticks
+			continue
 		}
 		nextTick := strings.IndexByte(line[i:], '`')
 		var plain string
@@ -313,7 +329,7 @@ func sanitizeInlineAssessmentSegment(line string) string {
 
 func sanitizePlainAssessmentProse(s string) string {
 	s = stripMarkdownLinksAndImages(s)
-	s = stripBareHTTPURLs(s)
+	s = stripBareURLs(s)
 	s = strings.ReplaceAll(s, "<", "&lt;")
 	s = strings.ReplaceAll(s, ">", "&gt;")
 	return s
@@ -330,10 +346,21 @@ func stripMarkdownLinksAndImages(s string) string {
 			i++
 		}
 		if s[i] == '[' {
-			closeBracket := strings.IndexByte(s[i+1:], ']')
-			if closeBracket >= 0 {
-				label := s[i+1 : i+1+closeBracket]
-				afterBracket := i + 1 + closeBracket + 1
+			bracketDepth := 1
+			k := i + 1
+			for k < len(s) && bracketDepth > 0 {
+				switch s[k] {
+				case '[':
+					bracketDepth++
+				case ']':
+					bracketDepth--
+				}
+				k++
+			}
+			if bracketDepth == 0 {
+				closeBracketIdx := k - 1
+				label := s[i+1 : closeBracketIdx]
+				afterBracket := k
 				if afterBracket < len(s) && s[afterBracket] == '(' {
 					depth := 1
 					j := afterBracket + 1
@@ -347,7 +374,7 @@ func stripMarkdownLinksAndImages(s string) string {
 						j++
 					}
 					if depth == 0 {
-						trimmedLabel := strings.TrimSpace(label)
+						trimmedLabel := strings.TrimSpace(stripMarkdownLinksAndImages(label))
 						if !bang || trimmedLabel != "" {
 							out.WriteString(trimmedLabel)
 						}
@@ -363,8 +390,24 @@ func stripMarkdownLinksAndImages(s string) string {
 	return out.String()
 }
 
-func stripBareHTTPURLs(s string) string {
-	for _, prefix := range []string{"https://", "http://"} {
+var assessmentURLPrefixes = []string{
+	"https://",
+	"http://",
+	"ftps://",
+	"ftp://",
+	"file://",
+	"mailto:",
+	"javascript:",
+	"vbscript:",
+	"data:",
+}
+
+func isURLBoundary(b byte) bool {
+	return strings.ContainsRune(" \t\n\r([<\"',;:", rune(b))
+}
+
+func stripBareURLs(s string) string {
+	for _, prefix := range assessmentURLPrefixes {
 		for {
 			lower := strings.ToLower(s)
 			idx := strings.Index(lower, prefix)
@@ -379,11 +422,32 @@ func stripBareHTTPURLs(s string) string {
 			s = strings.TrimSpace(s)
 		}
 	}
+	// Also strip bare www.<host> links at token boundaries.
+	searchFrom := 0
+	for {
+		lower := strings.ToLower(s)
+		rel := strings.Index(lower[searchFrom:], "www.")
+		if rel < 0 {
+			break
+		}
+		idx := searchFrom + rel
+		if idx > 0 && !isURLBoundary(s[idx-1]) {
+			searchFrom = idx + 4
+			continue
+		}
+		end := idx + 4
+		for end < len(s) && !strings.ContainsRune(" \t\n\r,;:)\"'>]", rune(s[end])) {
+			end++
+		}
+		s = strings.TrimSpace(s[:idx]) + " " + strings.TrimSpace(s[end:])
+		s = strings.TrimSpace(s)
+		searchFrom = 0
+	}
 	return s
 }
 
 func stripURLSchemes(s string) string {
-	for _, prefix := range []string{"https://", "http://"} {
+	for _, prefix := range assessmentURLPrefixes {
 		for {
 			lower := strings.ToLower(s)
 			idx := strings.Index(lower, prefix)

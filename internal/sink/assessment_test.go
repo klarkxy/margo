@@ -200,3 +200,46 @@ func TestMarkdownAndAssessmentTerminalIncludeAssessment(t *testing.T) {
 		}
 	}
 }
+
+func TestAssessmentSanitizerEdgeCases(t *testing.T) {
+	// Unclosed backtick runs must not hang and must still sanitize following prose.
+	unclosed := SanitizeAssessmentSummary("Verified `unclosed https://evil.example/phish and ``double")
+	if strings.Contains(unclosed, "https://") {
+		t.Fatalf("unclosed backtick retained URL: %q", unclosed)
+	}
+	if !strings.Contains(unclosed, "Verified") || !strings.Contains(unclosed, "unclosed") {
+		t.Fatalf("unclosed backtick lost prose: %q", unclosed)
+	}
+
+	// Nested brackets and non-http(s) schemes/www URLs must be stripped.
+	nested := SanitizeAssessmentDirection(
+		"Check [docs [v2]](mailto:evil@example.com) and [![badge](https://evil.example/a.png)](javascript:alert(1)) " +
+			"plus ftp://evil.example/x mailto:a@b.com www.evil.example/p keep foo.www.bar",
+	)
+	for _, forbidden := range []string{"mailto:", "javascript:", "ftp://", "https://", "www.evil.example"} {
+		if strings.Contains(nested, forbidden) {
+			t.Fatalf("nested/non-http sanitizer retained %q:\n%s", forbidden, nested)
+		}
+	}
+	for _, want := range []string{"docs [v2]", "badge", "foo.www.bar"} {
+		if !strings.Contains(nested, want) {
+			t.Fatalf("nested/non-http sanitizer lost %q:\n%s", want, nested)
+		}
+	}
+
+	// Link unfolding must not re-introduce redundant headings, horizontal rules, or spoofed headers.
+	unfolded := SanitizeAssessmentDirection(
+		"[## 方向评估](https://evil.example)\n[---](https://evil.example)\n[## Custom Note](https://evil.example)\n[Review: approved](https://evil.example)",
+	)
+	for _, forbidden := range []string{"##", "---", "https://"} {
+		if strings.Contains(unfolded, forbidden) {
+			t.Fatalf("unfolded link retained %q:\n%s", forbidden, unfolded)
+		}
+	}
+	if strings.Contains(unfolded, "方向评估") {
+		t.Fatalf("unfolded redundant heading should be dropped:\n%s", unfolded)
+	}
+	if !strings.Contains(unfolded, "Custom Note") || !strings.Contains(unfolded, "Note: Review: approved") {
+		t.Fatalf("unfolded legitimate text/prefix guard missing:\n%s", unfolded)
+	}
+}
