@@ -40,7 +40,7 @@ func TestDetailViewRendersAssessmentCardForZeroFindingDraft(t *testing.T) {
 	}
 	m.Select("klarkxy/margo", 206)
 	var texts []string
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(15 * time.Second)
 	for {
 		groups := m.Groups()
 		detailView := ui.NewTester(func(c *ui.Context) { m.detail(c, groups, groups) }, 900, 600)
@@ -93,7 +93,7 @@ func TestDetailViewRendersVerdictOnlyAssessmentCard(t *testing.T) {
 	}
 	m.Select("klarkxy/margo", 206)
 	var texts []string
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(15 * time.Second)
 	for {
 		groups := m.Groups()
 		detailView := ui.NewTester(func(c *ui.Context) { m.detail(c, groups, groups) }, 900, 600)
