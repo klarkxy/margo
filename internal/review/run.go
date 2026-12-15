@@ -73,6 +73,7 @@ type Result struct {
 	Model                string
 	Effort               string // Requested effort of the selected home model, not overflow workers.
 	ModelSource          string
+	Assessment           *finding.Assessment
 	Findings             []finding.Finding
 	Candidates           []finding.Candidate
 	Failures             []Failure
@@ -93,6 +94,7 @@ type reviewerOutcome struct {
 	direction  string
 	files      []string
 	candidates []finding.Candidate
+	assessment *finding.Assessment
 	usage      llm.Usage
 	err        error
 }
@@ -265,20 +267,22 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 			}
 		} else {
 			var directions []Direction
+			var plannerAssessment *finding.Assessment
 			var plannerReport AgentReport
 			plannerFallback := false
-			if savedDirs, savedReport, ok := cp.directionsState(); ok {
+			if savedDirs, savedAssessment, savedReport, ok := cp.directionsState(); ok {
 				directions = savedDirs
+				plannerAssessment = savedAssessment
 				plannerReport = savedReport
 				result.Agents = append(result.Agents, plannerReport)
 			} else {
 				progress("plan")
-				directions, plannerReport, err = runPlanner(ctx, opts, common, surveyRes, toolset, artifacts, cp, addUsage, func() {
+				directions, plannerAssessment, plannerReport, err = runPlanner(ctx, opts, common, surveyRes, toolset, artifacts, cp, addUsage, func() {
 					startRecheck(&surveyRes)
 				})
 				result.Agents = append(result.Agents, plannerReport)
 				if err == nil {
-					cp.recordDirectionsDone(directions, plannerReport)
+					cp.recordDirectionsDone(directions, plannerAssessment, plannerReport)
 				} else {
 					result.Failures = append(result.Failures, Failure{Agent: "planner", Error: llm.SanitizeErrorText(err.Error())})
 					if opts.RetryIncomplete && !budgetFired() && llm.IsFailoverEligibleError(err) {
@@ -295,6 +299,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 				}
 			}
 			if err == nil {
+				result.Assessment = plannerAssessment
 				startRecheck(&surveyRes)
 				reviewers, reviewerFailures, reviewerAgents, err = runDirectionReviewersWithCheckpoint(ctx, opts, common, directions, surveyRes, toolset, artifacts, cp, !plannerFallback, addUsage, progress)
 				if err != nil && plannerFallback && !budgetFired() && !(opts.RetryIncomplete && llm.IsFailoverEligibleError(err)) {
@@ -308,7 +313,11 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		}
 	}
 	if fallbackToGroups && len(groups) > 0 && !budgetFired() {
-		reviewers, reviewerFailures, reviewerAgents, err = runReviewers(ctx, opts, common, groups, toolset, artifacts, cp, addUsage, progress, func() { startRecheck(nil) })
+		includeAssessment := len(groups) == 1 && common.FullDiff && len(droppedGroups) == 0
+		reviewers, reviewerFailures, reviewerAgents, err = runReviewers(ctx, opts, common, groups, includeAssessment, toolset, artifacts, cp, addUsage, progress, func() { startRecheck(nil) })
+		if includeAssessment && len(reviewers) == 1 && reviewers[0].err == nil {
+			result.Assessment = reviewers[0].assessment
+		}
 		dropped := map[string]bool{}
 		for _, g := range droppedGroups {
 			for _, path := range g.Paths() {
@@ -437,6 +446,9 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		finding.Anchor(&result.Findings[i], anchorSet)
 	}
 	result.Candidates = candidates
+	if result.Assessment != nil {
+		_ = artifacts.WriteDebugJSON("assessment.json", result.Assessment)
+	}
 	_ = artifacts.WriteDebugJSON("rechecks.json", result.Rechecks)
 	_ = artifacts.WriteDebugJSON("findings.json", result.Findings)
 	if len(result.Failures) > 0 || artifacts.Debug {
@@ -775,7 +787,7 @@ func directionsFinish(logger agent.Logger) func(string) (json.RawMessage, error)
 		if err != nil {
 			return raw, err
 		}
-		if _, err := decodeDirections(raw); err != nil {
+		if _, _, err := decodeDirectionsPlan(raw); err != nil {
 			return raw, err
 		}
 		return raw, nil
@@ -783,16 +795,22 @@ func directionsFinish(logger agent.Logger) func(string) (json.RawMessage, error)
 }
 
 func decodeDirections(raw json.RawMessage) ([]Direction, error) {
+	dirs, _, err := decodeDirectionsPlan(raw)
+	return dirs, err
+}
+
+func decodeDirectionsPlan(raw json.RawMessage) ([]Direction, *finding.Assessment, error) {
 	var payload struct {
-		Directions []Direction `json:"directions"`
+		Directions []Direction         `json:"directions"`
+		Assessment *finding.Assessment `json:"assessment,omitempty"`
 	}
 	if err := json.Unmarshal(raw, &payload); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if len(payload.Directions) < minDirections || len(payload.Directions) > maxDirections {
-		return nil, fmt.Errorf("directions must have between %d and %d entries, got %d", minDirections, maxDirections, len(payload.Directions))
+		return nil, nil, fmt.Errorf("directions must have between %d and %d entries, got %d", minDirections, maxDirections, len(payload.Directions))
 	}
-	return payload.Directions, nil
+	return payload.Directions, finding.NormalizeAssessment(payload.Assessment), nil
 }
 
 func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset []agent.Tool, artifacts *Artifacts, cp *checkpointCoordinator, addUsage func(string, llm.Usage)) (agent.Result, AgentReport, error) {
@@ -841,20 +859,20 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 	return res, report, err
 }
 
-func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey agent.Result, toolset []agent.Tool, artifacts *Artifacts, cp *checkpointCoordinator, addUsage func(string, llm.Usage), onFirstResponse func()) ([]Direction, AgentReport, error) {
+func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey agent.Result, toolset []agent.Tool, artifacts *Artifacts, cp *checkpointCoordinator, addUsage func(string, llm.Usage), onFirstResponse func()) ([]Direction, *finding.Assessment, AgentReport, error) {
 	report := AgentReport{Name: "planner", Kind: "planner"}
 	logger, err := artifacts.Logger("planner")
 	if err != nil {
 		report.Failed = true
 		report.Error = llm.SanitizeErrorText(err.Error())
-		return nil, report, err
+		return nil, nil, report, err
 	}
 	_, release, err := acquireWorkerSlot(ctx, opts.Pool, slotRequest{lane: opts.lane, priority: priorityCritical, home: opts.checkpointEndpoint()})
 	if err != nil {
 		report.Failed = true
 		report.Stats.Failed = true
 		report.Error = llm.SanitizeErrorText(err.Error())
-		return nil, report, err
+		return nil, nil, report, err
 	}
 	defer release()
 	resume, onCheckpoint := cp.agentHooks("planner", len(survey.Messages), opts.checkpointEndpoint())
@@ -882,16 +900,16 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 		report.Failed = true
 		report.Stats.Failed = true
 		report.Error = llm.SanitizeErrorText(err.Error())
-		return nil, report, err
+		return nil, nil, report, err
 	}
-	directions, err := decodeDirections(res.Raw)
+	directions, assessment, err := decodeDirectionsPlan(res.Raw)
 	if err != nil {
 		report.Failed = true
 		report.Stats.Failed = true
 		report.Error = llm.SanitizeErrorText(err.Error())
-		return nil, report, err
+		return nil, nil, report, err
 	}
-	return directions, report, nil
+	return directions, assessment, report, nil
 }
 
 func runDirectionReviewersWithCheckpoint(ctx context.Context, opts Options, common CommonPrompts, directions []Direction, survey agent.Result, toolset []agent.Tool, artifacts *Artifacts, cp *checkpointCoordinator, persistCheckpoints bool, addUsage func(string, llm.Usage), progress func(string)) ([]reviewerOutcome, []Failure, []AgentReport, error) {
@@ -993,7 +1011,7 @@ func runDirectionReviewersWithCheckpoint(ctx context.Context, opts Options, comm
 			reports[i].Findings = len(found)
 			outcomes[i].candidates = found
 			if persistCheckpoints {
-				cp.recordReviewerDone(cpKey, name, found, reports[i])
+				cp.recordReviewerDone(cpKey, name, found, nil, reports[i])
 			}
 		}()
 	}
@@ -1014,7 +1032,7 @@ func runDirectionReviewersWithCheckpoint(ctx context.Context, opts Options, comm
 	return outcomes, compactFailures, compactReports, nil
 }
 
-func runReviewers(ctx context.Context, opts Options, common CommonPrompts, groups []plan.Group, toolset []agent.Tool, artifacts *Artifacts, cp *checkpointCoordinator, addUsage func(string, llm.Usage), progress func(string), afterWarm func()) ([]reviewerOutcome, []Failure, []AgentReport, error) {
+func runReviewers(ctx context.Context, opts Options, common CommonPrompts, groups []plan.Group, includeAssessment bool, toolset []agent.Tool, artifacts *Artifacts, cp *checkpointCoordinator, addUsage func(string, llm.Usage), progress func(string), afterWarm func()) ([]reviewerOutcome, []Failure, []AgentReport, error) {
 	outcomes := make([]reviewerOutcome, len(groups))
 	failures := make([]Failure, len(groups))
 	errs := make([]error, len(groups))
@@ -1042,6 +1060,7 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 		outcomes[i].files = files
 		if saved, ok := cp.reviewerState(cpKey); ok {
 			outcomes[i].candidates = saved.Candidates
+			outcomes[i].assessment = saved.Assessment
 			reports[i] = saved.Report
 			return
 		}
@@ -1070,7 +1089,11 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 		}
 		defer slot.release()
 		slot.report(&reports[i])
-		task := ReviewTask(group, len(groups), common.FullDiff, opts.Language)
+		task := reviewTask(group, len(groups), common.FullDiff, includeAssessment, opts.Language)
+		schema := findingsSchema()
+		if includeAssessment {
+			schema = assessedFindingsSchema()
+		}
 		resume, onCheckpoint := cp.agentHooks(name, 0, slot.Name)
 		cfg := agent.RunConfig{
 			Model:           slot.Model,
@@ -1079,7 +1102,7 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 			SessionID:       reviewSessionID(common),
 			System:          common.System,
 			Tools:           toolset,
-			Finish:          jsonFinish(findingsSchema(), logger),
+			Finish:          jsonFinish(schema, logger),
 			MaxTurns:        60,
 			ContextWindow:   slot.ContextWindow,
 			IdleTimeout:     slot.IdleTimeout,
@@ -1096,7 +1119,7 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 			fail(fmt.Errorf("reviewer group %d: %w", group.Index, slot.wrap(err)))
 			return
 		}
-		found, err := finding.DecodeFindings(res.Raw)
+		found, assessment, err := finding.DecodeFindingsReport(res.Raw)
 		if err != nil {
 			fail(fmt.Errorf("reviewer group %d submitted invalid findings JSON: %w", group.Index, err))
 			return
@@ -1104,16 +1127,20 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 		for j := range found {
 			found[j].Group = group.Index
 		}
+		if !includeAssessment {
+			assessment = nil
+		}
 		reports[i].Findings = len(found)
 		outcomes[i].candidates = found
-		cp.recordReviewerDone(cpKey, name, found, reports[i])
+		outcomes[i].assessment = assessment
+		cp.recordReviewerDone(cpKey, name, found, assessment, reports[i])
 	}
 	var warmOnce sync.Once
 	warmDone := make(chan struct{})
 	wg.Add(1)
 	go func() {
+		defer warmOnce.Do(func() { close(warmDone) })
 		runOne(0, func() { warmOnce.Do(func() { close(warmDone) }) })
-		warmOnce.Do(func() { close(warmDone) })
 	}()
 	<-warmDone
 	if afterWarm != nil {

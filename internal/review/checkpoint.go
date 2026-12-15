@@ -47,6 +47,7 @@ func (e *IncompleteRetryableError) Unwrap() error {
 
 type CompletedReviewer struct {
 	Candidates []finding.Candidate `json:"candidates"`
+	Assessment *finding.Assessment `json:"assessment,omitempty"`
 	Report     AgentReport         `json:"report"`
 }
 
@@ -62,8 +63,9 @@ type Checkpoint struct {
 	SurveyCache    [][2]int      `json:"survey_cache,omitempty"`
 	SurveyReport   *AgentReport  `json:"survey_report,omitempty"`
 
-	Directions    []Direction  `json:"directions,omitempty"`
-	PlannerReport *AgentReport `json:"planner_report,omitempty"`
+	Directions    []Direction         `json:"directions,omitempty"`
+	Assessment    *finding.Assessment `json:"assessment,omitempty"`
+	PlannerReport *AgentReport        `json:"planner_report,omitempty"`
 
 	CompletedReviewers map[string]CompletedReviewer `json:"completed_reviewers,omitempty"`
 
@@ -184,7 +186,7 @@ func ComputeInputFingerprint(common CommonPrompts, opts Options, groups []plan.G
 		_, _ = h.Write([]byte{'\n'})
 	}
 	// Version the identity separately from the persisted checkpoint layout.
-	writePart("v2")
+	writePart("v3")
 	if in := opts.Input; in != nil {
 		writePart("input")
 		root := in.MainDir
@@ -217,6 +219,8 @@ func ComputeInputFingerprint(common CommonPrompts, opts Options, groups []plan.G
 	writePart(common.System)
 	writePart(common.Repository)
 	writePart(common.Change)
+	writePart(SurveyTask(opts.Language))
+	writePart(PlanTask(opts.Input, opts.Language))
 	writePart(opts.Language)
 	writePart(opts.Plan)
 	writePart(strconv.Itoa(opts.MaxGroups))
@@ -412,14 +416,14 @@ func (c *checkpointCoordinator) recordSurveyDone(res agent.Result, report AgentR
 	c.persistLocked()
 }
 
-func (c *checkpointCoordinator) directionsState() ([]Direction, AgentReport, bool) {
+func (c *checkpointCoordinator) directionsState() ([]Direction, *finding.Assessment, AgentReport, bool) {
 	if c == nil {
-		return nil, AgentReport{}, false
+		return nil, nil, AgentReport{}, false
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if len(c.cp.Directions) == 0 {
-		return nil, AgentReport{}, false
+		return nil, nil, AgentReport{}, false
 	}
 	dirs := make([]Direction, len(c.cp.Directions))
 	for i, d := range c.cp.Directions {
@@ -433,10 +437,10 @@ func (c *checkpointCoordinator) directionsState() ([]Direction, AgentReport, boo
 	} else {
 		report = AgentReport{Name: "planner", Kind: "planner"}
 	}
-	return dirs, report, true
+	return dirs, finding.CloneAssessment(c.cp.Assessment), report, true
 }
 
-func (c *checkpointCoordinator) recordDirectionsDone(directions []Direction, report AgentReport) {
+func (c *checkpointCoordinator) recordDirectionsDone(directions []Direction, assessment *finding.Assessment, report AgentReport) {
 	if c == nil || len(directions) == 0 {
 		return
 	}
@@ -450,6 +454,7 @@ func (c *checkpointCoordinator) recordDirectionsDone(directions []Direction, rep
 	repCopy := report
 	repCopy.Files = slices.Clone(report.Files)
 	c.cp.Directions = dirs
+	c.cp.Assessment = finding.CloneAssessment(assessment)
 	c.cp.PlannerReport = &repCopy
 	delete(c.cp.InProgressAgents, "planner")
 	c.persistLocked()
@@ -466,11 +471,12 @@ func (c *checkpointCoordinator) reviewerState(key string) (CompletedReviewer, bo
 		return CompletedReviewer{}, false
 	}
 	done.Candidates = slices.Clone(done.Candidates)
+	done.Assessment = finding.CloneAssessment(done.Assessment)
 	done.Report.Files = slices.Clone(done.Report.Files)
 	return done, true
 }
 
-func (c *checkpointCoordinator) recordReviewerDone(key, agentName string, candidates []finding.Candidate, report AgentReport) {
+func (c *checkpointCoordinator) recordReviewerDone(key, agentName string, candidates []finding.Candidate, assessment *finding.Assessment, report AgentReport) {
 	if c == nil {
 		return
 	}
@@ -480,6 +486,7 @@ func (c *checkpointCoordinator) recordReviewerDone(key, agentName string, candid
 	repCopy.Files = slices.Clone(report.Files)
 	c.cp.CompletedReviewers[key] = CompletedReviewer{
 		Candidates: slices.Clone(candidates),
+		Assessment: finding.CloneAssessment(assessment),
 		Report:     repCopy,
 	}
 	delete(c.cp.InProgressAgents, agentName)
