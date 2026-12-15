@@ -538,13 +538,15 @@ func NewServer(b Backend) *Handler {
 				break
 			}
 		}
-		if knownClosed && h.github != nil {
-			prCtx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-			err := eng.RecheckClosed(prCtx, key, h.github)
-			cancel()
-			if err != nil {
-				writeError(w, err)
-				return
+		if knownClosed {
+			if cur := h.currentGitHub(); cur != nil {
+				prCtx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+				err := eng.RecheckClosed(prCtx, key, cur)
+				cancel()
+				if err != nil {
+					writeError(w, err)
+					return
+				}
 			}
 		}
 		params := state.ReviewParams{Model: body.Model, Effort: body.Effort, Plan: body.Plan, Timeout: body.Timeout, Full: body.Full, Fresh: body.Fresh, Intensity: body.Intensity}

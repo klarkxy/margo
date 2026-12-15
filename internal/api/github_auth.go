@@ -290,6 +290,8 @@ func (h *Handler) activateDedicatedAccountLocked(ctx context.Context, configFile
 	return nil
 }
 
+var resolveGitHubTokenForUser = gh.ResolveTokenForUser
+
 func (h *Handler) buildGitHubAuthStatus(ctx context.Context, configFile *ConfigFile, forceVerify, discoverGH bool) (GitHubAuthStatus, error) {
 	cfg, _, err := configFile.Load()
 	if err != nil {
@@ -324,6 +326,12 @@ func (h *Handler) buildGitHubAuthStatus(ctx context.Context, configFile *ConfigF
 			accSource = "keyring"
 		} else if cur != nil && strings.EqualFold(activeUser, name) {
 			accSource = "gh"
+		} else {
+			probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			if _, src, rerr := resolveGitHubTokenForUser(probeCtx, name); rerr == nil && src != "" && src != "none" {
+				accSource = src
+			}
+			cancel()
 		}
 		accounts = append(accounts, GitHubManagedAccount{
 			Login:         name,

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -211,4 +212,93 @@ exit 1
 	if liveChanges < 4 {
 		t.Fatalf("expected OnGitHubChanged hook to fire across live switches, got %d", liveChanges)
 	}
+}
+
+func TestGitHubAuthStatusProbesInactiveGHFallbackAccount(t *testing.T) {
+	secret.UseMemoryForTest(t)
+	cfgDir := t.TempDir()
+	t.Cleanup(store.SetConfigDirForTest(cfgDir))
+	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
+	t.Cleanup(store.SetStateDirForTest(t.TempDir()))
+
+	ghServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/user" {
+			writeJSON(w, http.StatusOK, map[string]string{"login": "default-user"})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer ghServer.Close()
+
+	cfg := store.DefaultConfig()
+	cfg.GitHub.Accounts = []string{"gh-fallback", "no-creds"}
+	if err := store.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	prevResolve := resolveGitHubTokenForUser
+	resolveGitHubTokenForUser = func(_ context.Context, user string) (string, string, error) {
+		if strings.EqualFold(user, "gh-fallback") {
+			return "tok-gh-fallback", "gh", nil
+		}
+		return "", "none", errors.New("no token")
+	}
+	t.Cleanup(func() { resolveGitHubTokenForUser = prevResolve })
+
+	defaultClient := &gh.Client{Token: "tok-default", BaseURL: ghServer.URL, HTTP: ghServer.Client()}
+	harness := enginetest.New(t, enginetest.Options{})
+	h := NewServer(Backend{
+		Engine:        harness.Engine,
+		GitHub:        defaultClient,
+		GitHubBaseURL: ghServer.URL,
+		GitHubHTTP:    ghServer.Client(),
+	})
+	addr, stop, err := Listen(context.Background(), h, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+
+	client := NewClient("http://"+addr, h.token)
+	st, err := client.GitHubAuth(context.Background(), false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sources := map[string]string{}
+	for _, acc := range st.Accounts {
+		sources[acc.Login] = acc.Source
+	}
+	if sources["gh-fallback"] != "gh" {
+		t.Fatalf("gh-fallback source = %q, want gh (accounts=%+v)", sources["gh-fallback"], st.Accounts)
+	}
+	if sources["no-creds"] != "missing" {
+		t.Fatalf("no-creds source = %q, want missing (accounts=%+v)", sources["no-creds"], st.Accounts)
+	}
+}
+
+func TestHandlerCurrentGitHubConcurrentSwapSafe(t *testing.T) {
+	h := &Handler{}
+	c1 := &gh.Client{Token: "tok-1", User: "u1"}
+	c2 := &gh.Client{Token: "tok-2", User: "u2"}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			if i%3 == 0 {
+				h.swapGitHubClient(context.Background(), nil, store.GitHubConfig{}, "")
+			} else if i%2 == 0 {
+				h.swapGitHubClient(context.Background(), c1, store.GitHubConfig{User: "u1"}, "u1")
+			} else {
+				h.swapGitHubClient(context.Background(), c2, store.GitHubConfig{User: "u2"}, "u2")
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			_ = h.currentGitHub()
+		}
+	}()
+	wg.Wait()
 }
