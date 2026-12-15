@@ -539,14 +539,16 @@ func (m *Model) assessmentCard(c *ui.Context, draft store.Draft) {
 	if draft.Assessment == nil {
 		return
 	}
+	verdict := strings.ToLower(strings.TrimSpace(draft.Assessment.Verdict))
+	hasVerdict := verdict == sink.VerdictApproved || verdict == sink.VerdictNeedsDecision || verdict == sink.VerdictChangesRequested
 	summary := sink.SanitizeAssessmentSummary(draft.Assessment.Summary)
 	direction := sink.SanitizeAssessmentDirection(draft.Assessment.Direction)
-	if summary == "" && direction == "" {
+	if summary == "" && direction == "" && !hasVerdict {
 		return
 	}
 	pal := pal(c)
 	heading := m.Text("reviewSummary")
-	if summary == "" {
+	if summary == "" && direction != "" {
 		heading = m.Text("directionAssessment")
 	}
 	ui.Column(c).

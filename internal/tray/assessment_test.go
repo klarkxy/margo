@@ -63,3 +63,45 @@ func TestDetailViewRendersAssessmentCardForZeroFindingDraft(t *testing.T) {
 		}
 	}
 }
+
+func TestDetailViewRendersVerdictOnlyAssessmentCard(t *testing.T) {
+	cfg := store.DefaultConfig()
+	status := api.Status{Language: "zh", APIVersion: api.APIVersion, FormatVersion: state.FormatVersion, Version: "dev"}
+	d := draft("d-verdict-only")
+	d.Owner, d.Repo, d.Number, d.HeadSHA = "klarkxy", "margo", 206, "abcdef123456"
+	d.Findings = nil
+	d.Assessment = &finding.Assessment{
+		Verdict: finding.AssessmentNeedsDecision,
+	}
+	pr := testPRView("klarkxy/margo", 206)
+	pr.Head = d.HeadSHA
+	f := &fakeClient{
+		status: status,
+		cfg:    cfg,
+		hasCfg: true,
+		prs:    []engine.PRView{pr},
+		drafts: []store.Draft{d},
+	}
+	m := NewModel(f)
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	m.Select("klarkxy/margo", 206)
+	var texts []string
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		groups := m.Groups()
+		detailView := ui.NewTester(func(c *ui.Context) { m.detail(c, groups, groups) }, 900, 600)
+		texts = detailView.Texts()
+		if detailView.HasText("需要决定") || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	joined := strings.Join(texts, "\n")
+	for _, want := range []string{"审查摘要", "需要决定"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("verdict-only detail view missing %q in texts:\n%s", want, joined)
+		}
+	}
+}
