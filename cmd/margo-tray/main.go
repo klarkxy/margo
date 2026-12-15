@@ -179,6 +179,55 @@ func (h *clientHolder) GitHubIdentity(ctx context.Context) (string, error) {
 	}
 	return c.GitHubIdentity(ctx)
 }
+func (h *clientHolder) GitHubAuth(ctx context.Context, verify, discoverGH bool) (api.GitHubAuthStatus, error) {
+	c, e := h.get()
+	if e != nil {
+		return api.GitHubAuthStatus{}, e
+	}
+	return c.GitHubAuth(ctx, verify, discoverGH)
+}
+func (h *clientHolder) ImportDefaultGitHub(ctx context.Context, login string) (api.GitHubAuthStatus, error) {
+	c, e := h.get()
+	if e != nil {
+		return api.GitHubAuthStatus{}, e
+	}
+	return c.ImportDefaultGitHub(ctx, login)
+}
+func (h *clientHolder) LoginGitHubToken(ctx context.Context, token string) (api.GitHubAuthStatus, error) {
+	c, e := h.get()
+	if e != nil {
+		return api.GitHubAuthStatus{}, e
+	}
+	return c.LoginGitHubToken(ctx, token)
+}
+func (h *clientHolder) StartGitHubWebLogin(ctx context.Context) (api.GitHubAuthStatus, error) {
+	c, e := h.get()
+	if e != nil {
+		return api.GitHubAuthStatus{}, e
+	}
+	return c.StartGitHubWebLogin(ctx)
+}
+func (h *clientHolder) CancelGitHubWebLogin(ctx context.Context, sessionID string) (api.GitHubAuthStatus, error) {
+	c, e := h.get()
+	if e != nil {
+		return api.GitHubAuthStatus{}, e
+	}
+	return c.CancelGitHubWebLogin(ctx, sessionID)
+}
+func (h *clientHolder) SelectGitHubAccount(ctx context.Context, login string) (api.GitHubAuthStatus, error) {
+	c, e := h.get()
+	if e != nil {
+		return api.GitHubAuthStatus{}, e
+	}
+	return c.SelectGitHubAccount(ctx, login)
+}
+func (h *clientHolder) DeleteGitHubAccount(ctx context.Context, login string) (api.GitHubAuthStatus, error) {
+	c, e := h.get()
+	if e != nil {
+		return api.GitHubAuthStatus{}, e
+	}
+	return c.DeleteGitHubAccount(ctx, login)
+}
 func (h *clientHolder) SaveConfig(ctx context.Context, cfg store.Config, revision string) (api.ConfigSnapshot, error) {
 	c, e := h.get()
 	if e != nil {

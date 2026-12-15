@@ -58,6 +58,13 @@ type Client interface {
 	Config(ctx context.Context) (api.ConfigSnapshot, error)
 	ConfigEffective(ctx context.Context) (api.EffectiveConfig, error)
 	GitHubIdentity(ctx context.Context) (string, error)
+	GitHubAuth(ctx context.Context, verify, discoverGH bool) (api.GitHubAuthStatus, error)
+	ImportDefaultGitHub(ctx context.Context, login string) (api.GitHubAuthStatus, error)
+	LoginGitHubToken(ctx context.Context, token string) (api.GitHubAuthStatus, error)
+	StartGitHubWebLogin(ctx context.Context) (api.GitHubAuthStatus, error)
+	CancelGitHubWebLogin(ctx context.Context, sessionID string) (api.GitHubAuthStatus, error)
+	SelectGitHubAccount(ctx context.Context, login string) (api.GitHubAuthStatus, error)
+	DeleteGitHubAccount(ctx context.Context, login string) (api.GitHubAuthStatus, error)
 	SaveConfig(ctx context.Context, cfg store.Config, revision string) (api.ConfigSnapshot, error)
 	Metrics(ctx context.Context) (api.Metrics, error)
 	Perf(ctx context.Context) (perf.Snapshot, error)
@@ -262,7 +269,8 @@ type Model struct {
 	attemptNotificationsReady bool
 	draftNotificationAttempts map[string]engine.AttemptView
 
-	setup firstRunState
+	setup  firstRunState
+	ghAuth gitHubAuthUIState
 
 	SelectedRepo   string
 	SelectedNumber int
