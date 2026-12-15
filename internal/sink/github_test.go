@@ -640,3 +640,23 @@ func TestGitHubReviewDisclaimerPerLanguage(t *testing.T) {
 		}
 	}
 }
+
+func TestGitHubReviewEscapesResolvedNonInlineRechecks(t *testing.T) {
+	draft := store.Draft{
+		Language: "zh",
+		HeadSHA:  "abcdef1234567890",
+		Rechecks: []finding.Recheck{{
+			ID:        "r1",
+			Status:    finding.RecheckResolved,
+			Title:     "Fix <script> & *title*",
+			Path:      "internal/sink/github.go",
+			StartLine: 42,
+			Note:      "First line.\nSecond line with `code`.",
+		}},
+	}
+	body, _, _, _ := GitHubReview(draft, nil, nil)
+	want := "## 已解决\n\n- **Fix &lt;script> &amp; \\*title\\*** (`internal/sink/github.go:42`) — First line. Second line with \\`code\\`."
+	if !strings.Contains(body, want) {
+		t.Fatalf("escaped resolved section mismatch:\nwant substring: %q\ngot:\n%s", want, body)
+	}
+}
