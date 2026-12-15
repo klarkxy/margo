@@ -11,6 +11,7 @@ import (
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/runner"
+	"github.com/klarkxy/margo/internal/sink"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -512,6 +513,7 @@ func (m *Model) draftView(c *ui.Context, item PRItem) {
 	draft := item.Draft
 	droppedSet := dropSet(m.draftDropList(draft))
 	ui.Column(c).FillWidth().Gap(10).Children(func() {
+		m.assessmentCard(c, draft)
 		for _, f := range draft.Findings {
 			f := f
 			kept := isPostableKind(f.Kind) && !droppedSet[f.ID]
@@ -520,6 +522,68 @@ func (m *Model) draftView(c *ui.Context, item PRItem) {
 
 		m.rechecksAndButtons(c, item)
 	})
+}
+
+func (m *Model) assessmentVerdictBadge(c *ui.Context, verdict string) {
+	switch strings.ToLower(strings.TrimSpace(verdict)) {
+	case sink.VerdictApproved:
+		uiBadge(c, m.Text("publishLabelApproved"), toneSuccess)
+	case sink.VerdictNeedsDecision:
+		uiBadge(c, m.Text("publishLabelDecision"), toneWarning)
+	case sink.VerdictChangesRequested:
+		uiBadge(c, m.Text("publishLabelChanges"), toneDanger)
+	}
+}
+
+func (m *Model) assessmentCard(c *ui.Context, draft store.Draft) {
+	if draft.Assessment == nil {
+		return
+	}
+	verdict := strings.ToLower(strings.TrimSpace(draft.Assessment.Verdict))
+	hasVerdict := verdict == sink.VerdictApproved || verdict == sink.VerdictNeedsDecision || verdict == sink.VerdictChangesRequested
+	summary := sink.SanitizeAssessmentSummaryText(draft.Assessment.Summary)
+	direction := sink.SanitizeAssessmentDirectionText(draft.Assessment.Direction)
+	if summary == "" && direction == "" && !hasVerdict {
+		return
+	}
+	pal := pal(c)
+	heading := m.Text("reviewSummary")
+	if summary == "" && direction != "" {
+		heading = m.Text("directionAssessment")
+	}
+	ui.Column(c).
+		Key("assessment:"+draft.ID).
+		FillWidth().
+		Padding(14, 16, 14, 16).
+		Gap(8).
+		Draw(func(p *ui.Painter, r ui.Rect) {
+			drawPanel(p, r, pal.Surface, pal.Border)
+		}).
+		Children(func() {
+			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
+				ui.Text(c, heading).FontSize(13).Bold().TextColor(pal.Text)
+				m.assessmentVerdictBadge(c, draft.Assessment.Verdict)
+			})
+			if summary != "" {
+				ui.Text(c, summary).FontSize(13).LineHeight(1.45).TextColor(pal.Text)
+			}
+			if direction != "" {
+				if summary == "" {
+					ui.Text(c, direction).FontSize(13).LineHeight(1.45).TextColor(pal.Text)
+				} else {
+					ui.Column(c).
+						FillWidth().
+						Padding(10, 12, 10, 12).
+						Background(pal.SurfaceMuted).
+						Border(1, pal.Border).
+						Gap(4).
+						Children(func() {
+							ui.Text(c, m.Text("directionAssessment")).FontSize(12).Bold().TextColor(pal.Accent)
+							ui.Text(c, direction).FontSize(13).LineHeight(1.45).TextColor(pal.Text)
+						})
+				}
+			}
+		})
 }
 
 func (m *Model) severityText(severity finding.Severity) string {

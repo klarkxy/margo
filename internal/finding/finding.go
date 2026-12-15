@@ -48,6 +48,48 @@ func (s Severity) Rank() int {
 	}
 }
 
+const (
+	AssessmentApproved         = "approved"
+	AssessmentChangesRequested = "changes-requested"
+	AssessmentNeedsDecision    = "needs-decision"
+)
+
+type Assessment struct {
+	Verdict   string `json:"verdict,omitempty"`
+	Summary   string `json:"summary,omitempty"`
+	Direction string `json:"direction,omitempty"`
+}
+
+func CloneAssessment(a *Assessment) *Assessment {
+	if a == nil {
+		return nil
+	}
+	copyVal := *a
+	return &copyVal
+}
+
+func NormalizeAssessment(a *Assessment) *Assessment {
+	if a == nil {
+		return nil
+	}
+	verdict := strings.ToLower(strings.TrimSpace(a.Verdict))
+	switch verdict {
+	case AssessmentApproved, AssessmentChangesRequested, AssessmentNeedsDecision:
+	default:
+		verdict = ""
+	}
+	summary := strings.TrimSpace(strings.ReplaceAll(a.Summary, "\r\n", "\n"))
+	direction := strings.TrimSpace(strings.ReplaceAll(a.Direction, "\r\n", "\n"))
+	if verdict == "" && summary == "" && direction == "" {
+		return nil
+	}
+	return &Assessment{
+		Verdict:   verdict,
+		Summary:   summary,
+		Direction: direction,
+	}
+}
+
 type Ref struct {
 	Path      string `json:"path"`
 	StartLine int    `json:"start_line"`
@@ -201,7 +243,7 @@ func sharedAnchorEvidence(a, b []Ref, anchor Finding) (shared, exact bool) {
 
 func sameCrossFileCause(a, b Finding) bool {
 	aShared, aExact := sharedAnchorEvidence(a.Evidence, b.Evidence, a)
-	bShared, bExact := sharedAnchorEvidence(a.Evidence, b.Evidence, b)
+	bShared, bExact := sharedAnchorEvidence(b.Evidence, a.Evidence, b)
 	return aShared && bShared && (aExact || bExact)
 }
 
@@ -347,6 +389,17 @@ func unionEvidence(a, b []Ref) []Ref {
 		}
 	}
 	return out
+}
+
+func DecodeFindingsReport(raw json.RawMessage) ([]Candidate, *Assessment, error) {
+	var payload struct {
+		Findings   []Candidate `json:"findings"`
+		Assessment *Assessment `json:"assessment,omitempty"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return nil, nil, err
+	}
+	return payload.Findings, NormalizeAssessment(payload.Assessment), nil
 }
 
 func DecodeFindings(raw json.RawMessage) ([]Candidate, error) {

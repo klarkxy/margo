@@ -55,16 +55,24 @@ func run(ctx context.Context, logw io.Writer, newGitHub func(context.Context, st
 	}
 	github, err := newGitHub(ctx, cfg.GitHub.User)
 	if err != nil {
-		return err
-	}
-	if strings.TrimSpace(cfg.GitHub.User) != "" {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		fmt.Fprintf(logw, "warning: GitHub credentials unavailable at startup (%v); sign in from Margo or configure gh\n", err)
+		github = nil
+	} else if strings.TrimSpace(cfg.GitHub.User) != "" {
 		login, err := github.VerifyIdentity(ctx)
 		if err != nil {
-			return err
-		}
-		fmt.Fprintf(logw, "GitHub identity: %s\n", login)
-		if cfg.Watch.Who == "" || cfg.Watch.Who == "mine" {
-			fmt.Fprintf(logw, "warning: github.user is %q, so watch.who=mine compares PR authors against the bot account and matches nothing; set watch.who to \"all\" or \"requested\" in config.json\n", cfg.GitHub.User)
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			fmt.Fprintf(logw, "warning: GitHub identity verification failed at startup (%v); GitHub operations paused until resolved\n", err)
+			github = nil
+		} else {
+			fmt.Fprintf(logw, "GitHub identity: %s\n", login)
+			if cfg.Watch.Who == "" || cfg.Watch.Who == "mine" {
+				fmt.Fprintf(logw, "warning: github.user is %q, so watch.who=mine compares PR authors against the bot account and matches nothing; set watch.who to \"all\" or \"requested\" in config.json\n", cfg.GitHub.User)
+			}
 		}
 	}
 	logf := func(format string, args ...any) {
@@ -82,7 +90,20 @@ func run(ctx context.Context, logw io.Writer, newGitHub func(context.Context, st
 		return err
 	}
 	gitx.SetGitHubUser(cfg.GitHub.User)
-	loadRuntimeConfig, configFile, loadForPost := configLoaders(cfg, startupRevision, logw)
+	var ghStateMu sync.RWMutex
+	currentGitHub := github
+	activeGitHubCfg := cfg.GitHub
+	getGitHub := func() *gh.Client {
+		ghStateMu.RLock()
+		defer ghStateMu.RUnlock()
+		return currentGitHub
+	}
+	getActiveGitHubCfg := func() store.GitHubConfig {
+		ghStateMu.RLock()
+		defer ghStateMu.RUnlock()
+		return activeGitHubCfg
+	}
+	loadRuntimeConfig, configFile, loadForPost := configLoadersWithGitHub(cfg, startupRevision, logw, getActiveGitHubCfg)
 	openReposByOwner := func() (map[string][]string, error) {
 		grouped := map[string][]string{}
 		for _, key := range book.Keys() {
@@ -105,7 +126,7 @@ func run(ctx context.Context, logw io.Writer, newGitHub func(context.Context, st
 		return pool.InUse(), pool.Limit(), eng.Snapshot().Running
 	})
 	if executor == nil {
-		executor = &engine.RunnerExecutor{GitHub: github, Book: book, Pool: pool, Sampler: sampler, Logf: logf, CanWriteReview: w.CanWriteReview}
+		executor = &engine.RunnerExecutor{GitHub: github, GitHubFunc: getGitHub, Book: book, Pool: pool, Sampler: sampler, Logf: logf, CanWriteReview: w.CanWriteReview}
 	}
 	lastPriority := ""
 	eng, err = engine.New(engine.Options{
@@ -114,7 +135,7 @@ func run(ctx context.Context, logw io.Writer, newGitHub func(context.Context, st
 		Watcher:  w,
 		Executor: executor,
 		Publisher: &engine.RunnerPublisher{
-			GitHub: github, Book: book, LoadForPost: loadForPost,
+			GitHub: github, GitHubFunc: getGitHub, Book: book, LoadForPost: loadForPost,
 			CanWriteReview: w.CanWriteReview, WriteReviewAvailable: w.WriteReviewAvailable, Logf: logf,
 		},
 		LoadConfig: loadRuntimeConfig,
@@ -140,7 +161,15 @@ func run(ctx context.Context, logw io.Writer, newGitHub func(context.Context, st
 		return err
 	}
 	handler := api.NewServer(api.Backend{
-		Engine: eng, Watcher: w, GitHub: github,
+		Engine: eng, Watcher: w, GitHub: github, NewGitHub: newGitHub,
+		OnGitHubChanged: func(_ context.Context, client *gh.Client, ghCfg store.GitHubConfig) {
+			ghStateMu.Lock()
+			currentGitHub = client
+			activeGitHubCfg = ghCfg
+			ghStateMu.Unlock()
+			gitx.SetGitHubUser(ghCfg.User)
+			w.SetGitHub(client)
+		},
 		Config: loadRuntimeConfig, ConfigFile: configFile, Sampler: sampler,
 	})
 	addr, stopServer, err := api.Listen(ctx, handler, "")
@@ -380,6 +409,10 @@ func writeFileSync(path string, data []byte) error {
 }
 
 func configLoaders(startup store.Config, startupRevision string, logw io.Writer) (func() (store.Config, error), *api.ConfigFile, func() (store.Config, error)) {
+	return configLoadersWithGitHub(startup, startupRevision, logw, func() store.GitHubConfig { return startup.GitHub })
+}
+
+func configLoadersWithGitHub(startup store.Config, startupRevision string, logw io.Writer, activeGitHub func() store.GitHubConfig) (func() (store.Config, error), *api.ConfigFile, func() (store.Config, error)) {
 	var mu sync.Mutex
 	lastGood := startup
 	lastGoodRevision := startupRevision
@@ -423,7 +456,11 @@ func configLoaders(startup store.Config, startupRevision string, logw io.Writer)
 			}
 		}
 		cfg := lastGood
-		cfg.GitHub = startup.GitHub
+		if activeGitHub != nil {
+			cfg.GitHub = activeGitHub()
+		} else {
+			cfg.GitHub = startup.GitHub
+		}
 		return cfg, lastGoodRevision, nil
 	}
 	snapshot := func() (store.Config, string, string, error) {

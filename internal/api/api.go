@@ -57,24 +57,37 @@ type RepoInfo interface {
 }
 
 type Backend struct {
-	Engine     *engine.Engine
-	Watcher    RepoInfo
-	GitHub     *gh.Client
-	Config     func() (store.Config, error)
-	ConfigFile *ConfigFile
-	Sampler    *perf.Sampler
+	Engine          *engine.Engine
+	Watcher         RepoInfo
+	GitHub          *gh.Client
+	GitHubBaseURL   string
+	GitHubHTTP      *http.Client
+	NewGitHub       func(ctx context.Context, user string) (*gh.Client, error)
+	OnGitHubChanged func(ctx context.Context, client *gh.Client, cfg store.GitHubConfig)
+	WebLogin        *gh.WebLoginManager
+	Config          func() (store.Config, error)
+	ConfigFile      *ConfigFile
+	Sampler         *perf.Sampler
 }
 
 type Handler struct {
-	mux          *http.ServeMux
-	token        string
-	addr         string
-	engine       *engine.Engine
-	watcher      RepoInfo
-	github       *gh.Client
-	cfg          func() (store.Config, error)
-	metricsCache metricsCacheState
-	sampler      *perf.Sampler
+	mux             *http.ServeMux
+	token           string
+	addr            string
+	engine          *engine.Engine
+	watcher         RepoInfo
+	githubMu        sync.RWMutex
+	github          *gh.Client
+	githubBaseURL   string
+	githubHTTP      *http.Client
+	newGitHub       func(ctx context.Context, user string) (*gh.Client, error)
+	onGitHubChanged func(ctx context.Context, client *gh.Client, cfg store.GitHubConfig)
+	webLogin        *gh.WebLoginManager
+	authOpMu        sync.Mutex
+	identityCache   cachedGitHubIdentity
+	cfg             func() (store.Config, error)
+	metricsCache    metricsCacheState
+	sampler         *perf.Sampler
 }
 
 func writeJSON(w http.ResponseWriter, status int, value any) {
@@ -325,9 +338,22 @@ func NewServer(b Backend) *Handler {
 	if cfg == nil {
 		cfg = store.LoadConfig
 	}
-	h := &Handler{mux: http.NewServeMux(), engine: eng, watcher: b.Watcher, github: b.GitHub, cfg: cfg, sampler: b.Sampler}
+	h := &Handler{
+		mux:             http.NewServeMux(),
+		engine:          eng,
+		watcher:         b.Watcher,
+		github:          b.GitHub,
+		githubBaseURL:   b.GitHubBaseURL,
+		githubHTTP:      b.GitHubHTTP,
+		newGitHub:       b.NewGitHub,
+		onGitHubChanged: b.OnGitHubChanged,
+		webLogin:        b.WebLogin,
+		cfg:             cfg,
+		sampler:         b.Sampler,
+	}
 
 	h.registerWatch()
+	h.registerGitHubAuth(configFile)
 	h.mux.HandleFunc("GET /api/status", func(w http.ResponseWriter, r *http.Request) {
 		snap := eng.Snapshot()
 		language, settings, access := snap.WatchStatus()
@@ -512,13 +538,15 @@ func NewServer(b Backend) *Handler {
 				break
 			}
 		}
-		if knownClosed && h.github != nil {
-			prCtx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-			err := eng.RecheckClosed(prCtx, key, h.github)
-			cancel()
-			if err != nil {
-				writeError(w, err)
-				return
+		if knownClosed {
+			if cur := h.currentGitHub(); cur != nil {
+				prCtx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+				err := eng.RecheckClosed(prCtx, key, cur)
+				cancel()
+				if err != nil {
+					writeError(w, err)
+					return
+				}
 			}
 		}
 		params := state.ReviewParams{Model: body.Model, Effort: body.Effort, Plan: body.Plan, Timeout: body.Timeout, Full: body.Full, Fresh: body.Fresh, Intensity: body.Intensity}
@@ -581,7 +609,7 @@ func NewServer(b Backend) *Handler {
 
 	book := eng.Book()
 	deps := func(config store.Config) runner.Deps {
-		out := runner.Deps{Config: config, Ledger: book, GitHub: h.github}
+		out := runner.Deps{Config: config, Ledger: book, GitHub: h.currentGitHub()}
 		if h.watcher != nil {
 			out.CanWriteReview = h.watcher.CanWriteReview
 			out.WriteReviewAvailable = h.watcher.WriteReviewAvailable
@@ -801,8 +829,8 @@ func NewServer(b Backend) *Handler {
 	})
 
 	h.mux.HandleFunc("GET /api/github/identity", func(w http.ResponseWriter, r *http.Request) {
-		if h.github != nil {
-			if login, err := h.github.VerifyIdentity(r.Context()); err == nil && login != "" {
+		if cur := h.currentGitHub(); cur != nil {
+			if login, err := cur.VerifyIdentity(r.Context()); err == nil && login != "" {
 				writeJSON(w, http.StatusOK, map[string]string{"login": login})
 				return
 			}
@@ -810,15 +838,11 @@ func NewServer(b Backend) *Handler {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "could not verify the service's GitHub identity"})
 	})
 
-	activeGitHubUser := ""
-	if h.github != nil {
-		activeGitHubUser = h.github.User
-	}
 	snapshotCfg := func(config store.Config, revision string) ConfigSnapshot {
 		path, _ := store.ConfigPath()
 		return ConfigSnapshot{
-			Config: config, Path: path, Revision: revision, ActiveGitHubUser: activeGitHubUser, Issues: store.ConfigIssues(config), ActiveRevision: revision,
-			RestartRequired: !strings.EqualFold(strings.TrimSpace(config.GitHub.User), activeGitHubUser),
+			Config: config, Path: path, Revision: revision, ActiveGitHubUser: h.activeGitHubUser(), Issues: store.ConfigIssues(config), ActiveRevision: revision,
+			RestartRequired: h.restartRequiredFor(config),
 		}
 	}
 	loadSavedConfig := func(w http.ResponseWriter) (store.Config, bool) {
@@ -993,6 +1017,17 @@ func NewServer(b Backend) *Handler {
 			writeError(w, err)
 			return
 		}
+		if (h.onGitHubChanged != nil || h.newGitHub != nil) && next.Watch.AutoPost {
+			cur := h.currentGitHub()
+			prevUser := strings.TrimSpace(previous.GitHub.User)
+			if cur != nil {
+				prevUser = strings.TrimSpace(cur.User)
+			}
+			nextUser := strings.TrimSpace(next.GitHub.User)
+			if !strings.EqualFold(prevUser, nextUser) || (cur == nil && nextUser != "") {
+				next.Watch.AutoPost = false
+			}
+		}
 		revision, err := configFile.Save(next, update.Revision)
 		if err != nil {
 			writeError(w, err)
@@ -1000,6 +1035,7 @@ func NewServer(b Backend) *Handler {
 		}
 		deleteRemovedProviderKeys(previous, next)
 		llm.ResetMagpieCache()
+		h.tryApplyConfiguredGitHub(r.Context(), next.GitHub)
 		eng.ConfigChanged()
 		writeJSON(w, 200, snapshotCfg(next, revision))
 	})
