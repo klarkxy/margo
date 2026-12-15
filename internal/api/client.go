@@ -544,7 +544,11 @@ func (c *Client) GitHubAuth(ctx context.Context, verify, discoverGH bool) (GitHu
 	if encoded := vals.Encode(); encoded != "" {
 		path += "?" + encoded
 	}
-	return out, c.do(ctx, http.MethodGet, path, nil, &out)
+	data, _, _, err := c.doRawWithReadTimeout(ctx, http.MethodGet, path, nil, "", 20*time.Second)
+	if err != nil {
+		return out, err
+	}
+	return out, json.Unmarshal(data, &out)
 }
 
 func (c *Client) ImportDefaultGitHub(ctx context.Context, login string) (GitHubAuthStatus, error) {

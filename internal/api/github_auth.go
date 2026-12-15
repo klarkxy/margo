@@ -111,7 +111,7 @@ func (h *Handler) swapGitHubClient(ctx context.Context, client *gh.Client, ghCfg
 		h.identityCache = cachedGitHubIdentity{
 			client: client,
 			user:   strings.TrimSpace(client.User),
-			token:  client.Token,
+			token:  client.CurrentToken(),
 			login:  verifiedLogin,
 			ready:  true,
 		}
@@ -166,30 +166,32 @@ func (h *Handler) verifiedIdentity(ctx context.Context, force bool) (string, str
 	h.githubMu.RLock()
 	cached := h.identityCache
 	h.githubMu.RUnlock()
-	if !force && cached.ready && cached.client == cur && cached.token == cur.Token && strings.EqualFold(cached.user, strings.TrimSpace(cur.User)) {
+	curToken := cur.CurrentToken()
+	if !force && cached.ready && cached.client == cur && cached.token == curToken && strings.EqualFold(cached.user, strings.TrimSpace(cur.User)) {
 		return cached.login, cached.err
 	}
 
 	verifyCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	login, err := cur.VerifyIdentity(verifyCtx)
+	trimmedLogin := strings.TrimSpace(login)
 	errText := ""
 	if err != nil {
 		errText = llm.SanitizeErrorText(err.Error())
-	}
-	h.githubMu.Lock()
-	if h.github == cur {
-		h.identityCache = cachedGitHubIdentity{
-			client: cur,
-			user:   strings.TrimSpace(cur.User),
-			token:  cur.Token,
-			login:  strings.TrimSpace(login),
-			err:    errText,
-			ready:  true,
+	} else if trimmedLogin != "" {
+		h.githubMu.Lock()
+		if h.github == cur {
+			h.identityCache = cachedGitHubIdentity{
+				client: cur,
+				user:   strings.TrimSpace(cur.User),
+				token:  cur.CurrentToken(),
+				login:  trimmedLogin,
+				ready:  true,
+			}
 		}
+		h.githubMu.Unlock()
 	}
-	h.githubMu.Unlock()
-	return strings.TrimSpace(login), errText
+	return trimmedLogin, errText
 }
 
 func activeCredentialSource(ctx context.Context, configuredUser string, cur *gh.Client) string {
@@ -211,7 +213,7 @@ func activeCredentialSource(ctx context.Context, configuredUser string, cur *gh.
 	if err == nil && src != "" {
 		return src
 	}
-	if cur != nil && strings.TrimSpace(cur.Token) != "" {
+	if cur != nil && strings.TrimSpace(cur.CurrentToken()) != "" {
 		return "gh"
 	}
 	return "none"
@@ -251,7 +253,26 @@ func (h *Handler) activateDedicatedAccountLocked(ctx context.Context, configFile
 	if login == "" {
 		return errors.New("GitHub login must not be empty")
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var hadPrevSecret bool
+	var prevSecret string
+	rollbackSecret := func() {
+		if !saveSecret {
+			return
+		}
+		if hadPrevSecret {
+			_ = secret.SetGitHub(login, prevSecret)
+		} else {
+			_ = secret.DeleteGitHub(login)
+		}
+	}
 	if saveSecret {
+		if existing, gerr := secret.GetGitHub(login); gerr == nil {
+			hadPrevSecret = true
+			prevSecret = existing
+		}
 		if err := secret.SetGitHub(login, token); err != nil {
 			return fmt.Errorf("could not store the GitHub token in the OS credential store: %s", llm.SanitizeErrorText(err.Error()))
 		}
@@ -260,20 +281,27 @@ func (h *Handler) activateDedicatedAccountLocked(ctx context.Context, configFile
 	defer cancel()
 	client, err := h.buildClientForUser(verifyCtx, login)
 	if err != nil {
+		rollbackSecret()
 		return err
 	}
 	verifiedLogin, err := client.VerifyIdentity(verifyCtx)
 	if err != nil {
+		rollbackSecret()
 		return err
 	}
 	if saveSecret && !strings.EqualFold(verifiedLogin, login) {
-		_ = secret.DeleteGitHub(login)
+		rollbackSecret()
 		return fmt.Errorf("verified GitHub login %q did not match %q", verifiedLogin, login)
 	}
 	if saveSecret && verifiedLogin != login {
 		if err := secret.SetGitHub(verifiedLogin, token); err != nil {
+			rollbackSecret()
 			return fmt.Errorf("could not store the GitHub token in the OS credential store: %s", llm.SanitizeErrorText(err.Error()))
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		rollbackSecret()
+		return err
 	}
 	saved, err := h.saveGitHubConfigLocked(configFile, func(cfg *store.Config) {
 		switching := !strings.EqualFold(strings.TrimSpace(cfg.GitHub.User), verifiedLogin)
@@ -284,6 +312,7 @@ func (h *Handler) activateDedicatedAccountLocked(ctx context.Context, configFile
 		}
 	})
 	if err != nil {
+		rollbackSecret()
 		return err
 	}
 	h.swapGitHubClient(ctx, client, saved.GitHub, verifiedLogin)
@@ -314,6 +343,8 @@ func (h *Handler) buildGitHubAuthStatus(ctx context.Context, configFile *ConfigF
 			identityErr = fmt.Sprintf("no active GitHub credentials for %q", configured)
 		} else if source == "none" {
 			identityErr = "no GitHub credentials configured"
+		} else {
+			identityErr = "GitHub credentials detected after startup; restart margo serve or select an account"
 		}
 	}
 

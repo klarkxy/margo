@@ -147,6 +147,7 @@ func CleanDefaultGHEnv(environ []string) []string {
 		"GH_ENTERPRISE_TOKEN":     true,
 		"GITHUB_ENTERPRISE_TOKEN": true,
 		"GH_CONFIG_DIR":           true,
+		"GH_DEBUG":                true,
 		"GH_PROMPT_DISABLED":      true,
 		"NO_COLOR":                true,
 	}
@@ -164,6 +165,7 @@ func IsolatedWebLoginEnv(environ []string, configDir string) []string {
 		"GH_ENTERPRISE_TOKEN":     true,
 		"GITHUB_ENTERPRISE_TOKEN": true,
 		"GH_CONFIG_DIR":           true,
+		"GH_DEBUG":                true,
 		"GH_HOST":                 true,
 		"GH_PROMPT_DISABLED":      true,
 		"GIT_CONFIG_GLOBAL":       true,
@@ -205,7 +207,16 @@ var runDefaultGHCommand = func(ctx context.Context, args ...string) ([]byte, err
 	cmd := exec.CommandContext(ctx, "gh", args...)
 	cmd.Env = CleanDefaultGHEnv(os.Environ())
 	proc.HideWindow(cmd)
-	return cmd.CombinedOutput()
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		if len(bytes.TrimSpace(out)) == 0 && stderr.Len() > 0 {
+			return stderr.Bytes(), err
+		}
+		return out, err
+	}
+	return out, nil
 }
 
 func DefaultGHAccounts(ctx context.Context, baseURL string, httpClient *http.Client) ([]DefaultGHAccount, error) {
@@ -600,6 +611,13 @@ func (m *WebLoginManager) Start(parent context.Context, waitReady time.Duration)
 			return
 		}
 
+		m.mu.Lock()
+		active := m.snap.SessionID == sessionID && m.snap.State != WebLoginCanceled
+		m.mu.Unlock()
+		if !active || ctx.Err() != nil {
+			return
+		}
+
 		login := ""
 		if verify != nil {
 			login, err = verify(ctx, token)
@@ -613,6 +631,13 @@ func (m *WebLoginManager) Start(parent context.Context, waitReady time.Duration)
 				m.snap.Error = err.Error()
 			}
 			m.mu.Unlock()
+			return
+		}
+
+		m.mu.Lock()
+		active = m.snap.SessionID == sessionID && m.snap.State != WebLoginCanceled
+		m.mu.Unlock()
+		if !active || ctx.Err() != nil {
 			return
 		}
 

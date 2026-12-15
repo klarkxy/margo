@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 
 	"github.com/klarkxy/margo/internal/gh"
@@ -180,8 +181,12 @@ func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow fun
 			return state.Publication{Status: "skipped", Warnings: []string{warn}}
 		}
 	}
+	ghClient := p.githubClient()
+	if ghClient != nil && !strings.EqualFold(strings.TrimSpace(cfg.GitHub.User), strings.TrimSpace(ghClient.User)) {
+		return state.Publication{Status: "skipped"}
+	}
 	posted, err := runner.Post(ctx, runner.Deps{
-		Config: cfg, Ledger: p.Book, GitHub: p.githubClient(), SkipDraft: true, AllowAutoPost: allow,
+		Config: cfg, Ledger: p.Book, GitHub: ghClient, SkipDraft: true, AllowAutoPost: allow,
 		CanWriteReview: p.CanWriteReview, WriteReviewAvailable: p.WriteReviewAvailable,
 	}, draftID, nil, func(store.Draft, string) bool { return true })
 	out := state.Publication{Status: "posted", ReviewID: posted.ReviewID, HTMLURL: posted.HTMLURL, Warnings: posted.Warnings}

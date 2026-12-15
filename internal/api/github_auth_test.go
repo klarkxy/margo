@@ -302,3 +302,24 @@ func TestHandlerCurrentGitHubConcurrentSwapSafe(t *testing.T) {
 	}()
 	wg.Wait()
 }
+
+func TestVerifiedIdentityDoesNotCacheTransientFailure(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if calls == 1 {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"login": "recovered-user"})
+	}))
+	defer srv.Close()
+
+	h := &Handler{github: &gh.Client{Token: "tok-1", BaseURL: srv.URL, HTTP: srv.Client()}}
+	if login, errText := h.verifiedIdentity(context.Background(), false); login != "" || errText == "" {
+		t.Fatalf("first call = (%q, %q), want error", login, errText)
+	}
+	if login, errText := h.verifiedIdentity(context.Background(), false); login != "recovered-user" || errText != "" {
+		t.Fatalf("second call = (%q, %q), want recovered-user", login, errText)
+	}
+}

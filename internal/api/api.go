@@ -1017,6 +1017,11 @@ func NewServer(b Backend) *Handler {
 			writeError(w, err)
 			return
 		}
+		if (h.onGitHubChanged != nil || h.newGitHub != nil) && next.Watch.AutoPost {
+			if cur := h.currentGitHub(); cur != nil && !strings.EqualFold(strings.TrimSpace(cur.User), strings.TrimSpace(next.GitHub.User)) {
+				next.Watch.AutoPost = false
+			}
+		}
 		revision, err := configFile.Save(next, update.Revision)
 		if err != nil {
 			writeError(w, err)

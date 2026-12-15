@@ -289,6 +289,10 @@ func (c *Client) currentToken() string {
 	return c.Token
 }
 
+func (c *Client) CurrentToken() string {
+	return c.currentToken()
+}
+
 func (c *Client) setToken(token string) {
 	c.mu.Lock()
 	if c.Token != token {
