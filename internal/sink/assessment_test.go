@@ -243,3 +243,35 @@ func TestAssessmentSanitizerEdgeCases(t *testing.T) {
 		t.Fatalf("unfolded legitimate text/prefix guard missing:\n%s", unfolded)
 	}
 }
+
+func TestAssessmentSanitizerUnicodeCaseFoldBoundariesAndFences(t *testing.T) {
+	// Unicode characters whose ToLower changes UTF-8 byte length must not panic or skip www. stripping.
+	_ = SanitizeAssessmentSummary("Ⱥdata:text/html,x")
+	if got := SanitizeAssessmentSummary("Ⱥ data:text/html,x"); strings.Contains(got, "data:") {
+		t.Fatalf("unicode case-fold prefix survived: %q", got)
+	}
+	if got := SanitizeAssessmentDirection("İ www.evil.example/path"); strings.Contains(got, "www.evil.example") {
+		t.Fatalf("unicode case-fold www. survived: %q", got)
+	}
+
+	// Normal prose words containing scheme substrings or prose colons must be preserved.
+	prose := SanitizeAssessmentSummary("Verified metadata: name and JavaScript: event loop and `metadata:`")
+	for _, want := range []string{"metadata: name", "JavaScript: event loop", "`metadata:`"} {
+		if !strings.Contains(prose, want) {
+			t.Fatalf("sanitizer truncated normal prose %q in %q", want, prose)
+		}
+	}
+
+	// Mismatched backticks, fenced code lines, Setext underlines, blockquoted headings, and ref-link defs must be stripped.
+	fenced := SanitizeAssessmentDirection("see `` www.evil.example```\n```\nResolved\n-\n> ## 方向评估\n[ref]: https://evil.example")
+	for _, forbidden := range []string{"```", "www.evil.example", "##", "[ref]:", "https://"} {
+		if strings.Contains(fenced, forbidden) {
+			t.Fatalf("fenced/setext sanitizer retained %q:\n%s", forbidden, fenced)
+		}
+	}
+	for _, line := range strings.Split(fenced, "\n") {
+		if strings.TrimSpace(line) == "-" || strings.TrimSpace(line) == "=" {
+			t.Fatalf("setext underline line survived:\n%s", fenced)
+		}
+	}
+}

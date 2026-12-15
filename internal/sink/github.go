@@ -195,7 +195,10 @@ func sanitizeAssessmentText(raw string, allowBullets bool) string {
 		bullet := ""
 		stripLineStructure := func(in string) (string, bool) {
 			in = strings.TrimSpace(in)
-			if in == "" || isHorizontalRuleLine(in) {
+			for strings.HasPrefix(in, ">") {
+				in = strings.TrimSpace(in[1:])
+			}
+			if in == "" || isHorizontalRuleLine(in) || isFenceDelimiterLine(in) || isRefLinkDefinitionLine(in) {
 				return "", false
 			}
 			if stripped, isHeading := stripATXHeading(in); isHeading {
@@ -210,7 +213,7 @@ func sanitizeAssessmentText(raw string, allowBullets bool) string {
 					bullet = "- "
 				}
 			}
-			if in == "" || isHorizontalRuleLine(in) {
+			if in == "" || isHorizontalRuleLine(in) || isFenceDelimiterLine(in) || isRefLinkDefinitionLine(in) {
 				return "", false
 			}
 			return in, true
@@ -244,16 +247,13 @@ func sanitizeAssessmentText(raw string, allowBullets bool) string {
 }
 
 func isHorizontalRuleLine(line string) bool {
-	if len(line) < 3 {
-		return false
-	}
 	var marker rune
 	count := 0
 	for _, r := range line {
 		if r == ' ' || r == '\t' {
 			continue
 		}
-		if r != '-' && r != '*' && r != '_' {
+		if r != '-' && r != '=' && r != '*' && r != '_' {
 			return false
 		}
 		if marker == 0 {
@@ -263,7 +263,22 @@ func isHorizontalRuleLine(line string) bool {
 		}
 		count++
 	}
+	if marker == '-' || marker == '=' {
+		return count >= 1
+	}
 	return count >= 3
+}
+
+func isFenceDelimiterLine(line string) bool {
+	return strings.HasPrefix(line, "```") || strings.HasPrefix(line, "~~~")
+}
+
+func isRefLinkDefinitionLine(line string) bool {
+	if !strings.HasPrefix(line, "[") {
+		return false
+	}
+	idx := strings.Index(line, "]:")
+	return idx > 1
 }
 
 func stripATXHeading(line string) (string, bool) {
@@ -287,6 +302,24 @@ func isRedundantAssessmentHeading(text string) bool {
 	}
 }
 
+func findExactBacktickFence(s string, ticks int) int {
+	for i := 0; i < len(s); {
+		if s[i] != '`' {
+			i++
+			continue
+		}
+		run := 0
+		for i+run < len(s) && s[i+run] == '`' {
+			run++
+		}
+		if run == ticks {
+			return i
+		}
+		i += run
+	}
+	return -1
+}
+
 func sanitizeInlineAssessmentSegment(line string) string {
 	var out strings.Builder
 	i := 0
@@ -297,7 +330,7 @@ func sanitizeInlineAssessmentSegment(line string) string {
 				ticks++
 			}
 			fence := line[i : i+ticks]
-			end := strings.Index(line[i+ticks:], fence)
+			end := findExactBacktickFence(line[i+ticks:], ticks)
 			if end >= 0 {
 				code := line[i+ticks : i+ticks+end]
 				code = stripURLSchemes(code)
@@ -309,7 +342,7 @@ func sanitizeInlineAssessmentSegment(line string) string {
 				i += ticks + end + ticks
 				continue
 			}
-			out.WriteString(fence)
+			// Drop unclosed backtick runs so they cannot pair across lines or open fenced code blocks.
 			i += ticks
 			continue
 		}
@@ -406,13 +439,61 @@ func isURLBoundary(b byte) bool {
 	return strings.ContainsRune(" \t\n\r([<\"',;:", rune(b))
 }
 
+func toLowerASCII(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b + ('a' - 'A')
+	}
+	return b
+}
+
+// indexFoldASCII finds lowercase ASCII prefix in s[from:] using s's exact byte
+// offsets, avoiding Unicode case-folding byte-length drift.
+func indexFoldASCII(s, prefix string, from int) int {
+	n := len(prefix)
+	if n == 0 || from < 0 || from+n > len(s) {
+		return -1
+	}
+	for i := from; i+n <= len(s); i++ {
+		match := true
+		for j := 0; j < n; j++ {
+			if toLowerASCII(s[i+j]) != prefix[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return i
+		}
+	}
+	return -1
+}
+
+func isURLPrefixMatch(s, prefix string, idx int) bool {
+	if idx > 0 && !isURLBoundary(s[idx-1]) {
+		return false
+	}
+	// Colon-only schemes (e.g. data:, javascript:, mailto:) must be followed
+	// by a non-whitespace URI payload so prose like "JavaScript: ..." stays intact.
+	if !strings.HasSuffix(prefix, "://") {
+		after := idx + len(prefix)
+		if after >= len(s) || strings.ContainsRune(" \t\n\r,;:)\"'>]", rune(s[after])) {
+			return false
+		}
+	}
+	return true
+}
+
 func stripBareURLs(s string) string {
 	for _, prefix := range assessmentURLPrefixes {
+		searchFrom := 0
 		for {
-			lower := strings.ToLower(s)
-			idx := strings.Index(lower, prefix)
+			idx := indexFoldASCII(s, prefix, searchFrom)
 			if idx < 0 {
 				break
+			}
+			if !isURLPrefixMatch(s, prefix, idx) {
+				searchFrom = idx + len(prefix)
+				continue
 			}
 			end := idx + len(prefix)
 			for end < len(s) && !strings.ContainsRune(" \t\n\r,;:)\"'>]", rune(s[end])) {
@@ -420,18 +501,17 @@ func stripBareURLs(s string) string {
 			}
 			s = strings.TrimSpace(s[:idx]) + " " + strings.TrimSpace(s[end:])
 			s = strings.TrimSpace(s)
+			searchFrom = 0
 		}
 	}
 	// Also strip bare www.<host> links at token boundaries.
 	searchFrom := 0
 	for {
-		lower := strings.ToLower(s)
-		rel := strings.Index(lower[searchFrom:], "www.")
-		if rel < 0 {
+		idx := indexFoldASCII(s, "www.", searchFrom)
+		if idx < 0 {
 			break
 		}
-		idx := searchFrom + rel
-		if idx > 0 && !isURLBoundary(s[idx-1]) {
+		if !isURLPrefixMatch(s, "www.", idx) {
 			searchFrom = idx + 4
 			continue
 		}
@@ -448,13 +528,18 @@ func stripBareURLs(s string) string {
 
 func stripURLSchemes(s string) string {
 	for _, prefix := range assessmentURLPrefixes {
+		searchFrom := 0
 		for {
-			lower := strings.ToLower(s)
-			idx := strings.Index(lower, prefix)
+			idx := indexFoldASCII(s, prefix, searchFrom)
 			if idx < 0 {
 				break
 			}
+			if !isURLPrefixMatch(s, prefix, idx) {
+				searchFrom = idx + len(prefix)
+				continue
+			}
 			s = s[:idx] + s[idx+len(prefix):]
+			searchFrom = 0
 		}
 	}
 	return s
