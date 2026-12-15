@@ -324,6 +324,9 @@ func (h *Handler) activateDedicatedAccountLocked(ctx context.Context, configFile
 var resolveGitHubTokenForUser = gh.ResolveTokenForUser
 
 func (h *Handler) buildGitHubAuthStatus(ctx context.Context, configFile *ConfigFile, forceVerify, discoverGH bool) (GitHubAuthStatus, error) {
+	// A web login reports success only after it saved its account. Read the
+	// login first so a success never pairs with the config from before it.
+	webLogin := h.webLogin.Snapshot()
 	cfg, _, err := configFile.Load()
 	if err != nil {
 		return GitHubAuthStatus{}, err
@@ -385,7 +388,7 @@ func (h *Handler) buildGitHubAuthStatus(ctx context.Context, configFile *ConfigF
 		GHAvailable:     gh.GHAvailable(),
 		Accounts:        accounts,
 		DefaultGH:       []gh.DefaultGHAccount{},
-		WebLogin:        h.webLogin.Snapshot(),
+		WebLogin:        webLogin,
 	}
 
 	if discoverGH {
