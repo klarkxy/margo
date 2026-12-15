@@ -55,7 +55,7 @@ func TestRunRecordRowsUseThreeLineLayout(t *testing.T) {
 	attempt.Error = "raw failure"
 	const title = "compact row title"
 	view := ui.NewTester(func(c *ui.Context) {
-		m.queueAttempt(c, attempt, title, true, true, false)
+		m.queueAttempt(c, attempt, title, true, false)
 	}, 332, 180)
 
 	statusText := attemptStatusText(m, attempt)
@@ -100,7 +100,7 @@ func TestRunRecordRowsUseThreeLineLayout(t *testing.T) {
 	running.StartedAt = start
 	running.Stage = "review"
 	runningView := ui.NewTester(func(c *ui.Context) {
-		m.queueAttempt(c, running, title, true, false, false)
+		m.queueAttempt(c, running, title, false, false)
 	}, 332, 140)
 	if !runningView.HasText(" · review") {
 		t.Fatalf("running meta does not end with the stage: %q", runningView.Texts())

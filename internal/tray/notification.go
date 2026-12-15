@@ -130,6 +130,16 @@ func (m *Model) showNotificationPR(target *notificationDetail) {
 	}
 }
 
+func draftDisplayDrops(m *Model, draft *store.Draft) []string {
+	if draft.PublishIntent != nil {
+		return draft.PublishIntent.Dropped
+	}
+	if draft.Posted != nil {
+		return draft.Posted.Dropped
+	}
+	return m.draftDropList(*draft)
+}
+
 func (m *Model) notificationObject(c *ui.Context, target *notificationDetail) {
 	pal := pal(c)
 	ui.Column(c).FillWidth().Gap(12).Children(func() {
@@ -143,7 +153,8 @@ func (m *Model) notificationObject(c *ui.Context, target *notificationDetail) {
 		case target.loading:
 			ui.Text(c, m.Text("notificationLoading")).TextColor(pal.TextMuted)
 		case target.attempt != nil:
-			m.attemptRow(c, *target.attempt, false, false)
+			_, _, _, drafts, _, _ := m.Snapshot()
+			m.jobAttemptSections(c, *target.attempt, drafts)
 		case target.draft != nil:
 			draft := target.draft
 			ui.Text(c, fmt.Sprintf("%s: %s", m.Text("notificationDraft"), draft.ID)).FontSize(15).Bold().TextColor(pal.Text)
@@ -152,14 +163,7 @@ func (m *Model) notificationObject(c *ui.Context, target *notificationDetail) {
 				ui.Link(c, m.Text("notificationPostedReview"), draft.Posted.HTMLURL).TextColor(pal.Accent)
 			}
 			if len(draft.Findings) > 0 {
-				var dropped []string
-				if draft.PublishIntent != nil {
-					dropped = draft.PublishIntent.Dropped
-				} else if draft.Posted != nil {
-					dropped = draft.Posted.Dropped
-				} else {
-					dropped = m.draftDropList(*draft)
-				}
+				dropped := draftDisplayDrops(m, draft)
 				uiSectionHeader(c, m.Text("findings"), fmt.Sprint(len(draft.Findings)))
 				for _, f := range draft.Findings {
 					kept := isPostableKind(f.Kind) && !slices.Contains(dropped, f.ID)

@@ -1,0 +1,384 @@
+package tray
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+	"github.com/klarkxy/margo/internal/engine"
+	"github.com/klarkxy/margo/internal/finding"
+	"github.com/klarkxy/margo/internal/state"
+	"github.com/klarkxy/margo/internal/store"
+)
+
+func (m *Model) openJob(attempt engine.AttemptView) {
+	repo, number := attemptPRParts(attempt)
+	if repo != "" {
+		m.Select(repo, number)
+	}
+	m.selectedAttempt = attempt.ID
+	m.compactDetail = true
+	if m.Redraw != nil {
+		m.Redraw()
+	}
+}
+
+type jobDraftData struct {
+	sum    store.DraftSummary
+	full   store.Draft
+	loaded bool
+	err    error
+}
+
+func (m *Model) jobDraftData(attempt engine.AttemptView, drafts []store.DraftSummary) jobDraftData {
+	if attempt.DraftID == "" {
+		return jobDraftData{}
+	}
+	sum := store.DraftSummary{ID: attempt.DraftID}
+	for _, candidate := range drafts {
+		if candidate.ID == attempt.DraftID {
+			sum = candidate
+			break
+		}
+	}
+	full, loaded, err := m.fullDraftFor(sum)
+	return jobDraftData{sum: sum, full: full, loaded: loaded, err: err}
+}
+
+func jobPR(attempt engine.AttemptView, prs []engine.PRView) (engine.PRView, bool) {
+	repo, number := attemptPRParts(attempt)
+	for _, view := range prs {
+		if strings.EqualFold(view.Key.FullName(), repo) && view.Key.Number == number {
+			return view, true
+		}
+	}
+	return engine.PRView{}, false
+}
+
+func jobPRInGroups(repo string, number int, groups []RepoGroup) bool {
+	for _, group := range groups {
+		for _, item := range group.Items {
+			if strings.EqualFold(item.Repo, repo) && item.Number == number {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func shortSHA(sha string) string {
+	if len(sha) > 12 {
+		return sha[:12]
+	}
+	return sha
+}
+
+func jobTime(t time.Time) string {
+	if t.IsZero() {
+		return "--"
+	}
+	return t.Local().Format(time.DateTime)
+}
+
+type jobKVItem struct {
+	label string
+	value string
+	tip   string
+}
+
+func jobKVRow(c *ui.Context, item jobKVItem) {
+	pal := pal(c)
+	if item.value == "" {
+		item.value = "--"
+	}
+	ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
+		ui.Text(c, item.label).Width(112).Shrink(0).FontSize(12).Bold().TextColor(pal.TextMuted)
+		text := ui.Text(c, item.value).Grow(1).Basis(0).MinWidth(0).FontSize(12.5).TextColor(pal.Text)
+		if item.tip != "" {
+			text.Tooltip(item.tip)
+		}
+	})
+}
+
+func (m *Model) jobDetailWide(c *ui.Context) bool {
+	width, _ := c.Size()
+	if width < compactWidth {
+		return false
+	}
+	return width-m.workbenchSidebarWidth(width) >= 640
+}
+
+func (m *Model) jobKVList(c *ui.Context, items []jobKVItem) {
+	if m.jobDetailWide(c) && len(items) > 3 {
+		rows := (len(items) + 1) / 2
+		ui.Row(c).FillWidth().Gap(18).AlignItems(ui.Start).Children(func() {
+			for column := 0; column < 2; column++ {
+				column := column
+				ui.Column(c).Grow(1).Basis(0).MinWidth(0).Gap(8).Children(func() {
+					start := column * rows
+					end := min(start+rows, len(items))
+					for _, item := range items[start:end] {
+						jobKVRow(c, item)
+					}
+				})
+			}
+		})
+		return
+	}
+	ui.Column(c).FillWidth().Gap(8).Children(func() {
+		for _, item := range items {
+			jobKVRow(c, item)
+		}
+	})
+}
+
+func jobPanel(c *ui.Context, title string, body func()) {
+	pal := pal(c)
+	ui.Column(c).FillWidth().Gap(8).Children(func() {
+		uiSectionHeader(c, title, "")
+		ui.Column(c).FillWidth().Padding(14, 16, 14, 16).Gap(8).Draw(func(p *ui.Painter, r ui.Rect) {
+			drawPanel(p, r, pal.Surface, pal.Border)
+		}).Children(body)
+	})
+}
+
+func jobParamsText(m *Model, params *state.ReviewParams) string {
+	if params == nil {
+		return ""
+	}
+	parts := make([]string, 0, 6)
+	add := func(label, value string) {
+		if value != "" {
+			parts = append(parts, fmt.Sprintf("%s %s", label, value))
+		}
+	}
+	add(m.Text("runPreviewEffort"), params.Effort)
+	add(m.Text("runPreviewPlan"), params.Plan)
+	add(m.Text("cfgIntensity"), params.Intensity)
+	add(m.Text("jobTimeout"), params.Timeout)
+	if params.Full {
+		parts = append(parts, m.Text("jobFull"))
+	}
+	if params.Fresh {
+		parts = append(parts, m.Text("jobFresh"))
+	}
+	return strings.Join(parts, " · ")
+}
+
+func (m *Model) jobRuntimePanel(c *ui.Context, attempt engine.AttemptView) {
+	jobPanel(c, m.Text("jobRuntime"), func() {
+		stage := attempt.Stage
+		if stage != "" && !attempt.StageAt.IsZero() {
+			stage = fmt.Sprintf(m.Text("jobStageSince"), stage, attempt.StageAt.Local().Format(time.DateTime))
+		}
+		model := attempt.Model
+		if model == "" {
+			model = shortModelName(model)
+		}
+		if source := m.localizedModelSource(attempt.ModelSource); source != "" {
+			model += " · " + source
+		}
+		items := []jobKVItem{
+			{label: m.Text("jobStage"), value: stage},
+			{label: m.Text("jobStarted"), value: jobTime(attempt.StartedAt)},
+			{label: m.Text("jobFinished"), value: jobTime(attempt.FinishedAt)},
+			{label: m.Text("jobDuration"), value: attemptDurationText(attempt, time.Now())},
+			{label: m.Text("jobTrigger"), value: attemptTriggerText(m, attempt.Trigger)},
+			{label: m.Text("jobRetryCount"), value: fmt.Sprint(attempt.Retry)},
+			{label: m.Text("jobModel"), value: model},
+		}
+		if attempt.Head != "" {
+			items = append(items, jobKVItem{label: m.Text("jobHeadSHA"), value: shortSHA(attempt.Head), tip: attempt.Head})
+		}
+		items = append(items, jobKVItem{label: m.Text("jobAttemptID"), value: attempt.ID})
+		if params := jobParamsText(m, attempt.Params); params != "" {
+			items = append(items, jobKVItem{label: m.Text("jobParams"), value: params})
+		}
+		m.jobKVList(c, items)
+	})
+}
+
+func (m *Model) jobResources(c *ui.Context, attempt engine.AttemptView) {
+	if attempt.Usage == nil && attempt.Perf == nil {
+		if attemptRunning(attempt) {
+			ui.Text(c, m.Text("jobUsagePending")).FontSize(12).TextColor(pal(c).TextMuted)
+		}
+		return
+	}
+	jobPanel(c, m.Text("jobResources"), func() {
+		var items []jobKVItem
+		if usage := attempt.Usage; usage != nil {
+			input := usage.UncachedInput + usage.CacheRead + usage.CacheWrite
+			cacheRate := "--"
+			if input > 0 {
+				cacheRate = formatPercent(float64(usage.CacheRead) / float64(input))
+			}
+			items = append(items,
+				jobKVItem{label: m.Text("uUncachedIn"), value: formatTokens(usage.UncachedInput)},
+				jobKVItem{label: m.Text("uCacheRead"), value: formatTokens(usage.CacheRead)},
+				jobKVItem{label: m.Text("uCacheWrite"), value: formatTokens(usage.CacheWrite)},
+				jobKVItem{label: m.Text("uOutput"), value: formatTokens(usage.Output)},
+				jobKVItem{label: m.Text("uReasoning"), value: formatTokens(usage.Reasoning)},
+				jobKVItem{label: m.Text("uCacheRate"), value: cacheRate},
+			)
+		}
+		if perf := attempt.Perf; perf != nil {
+			items = append(items,
+				jobKVItem{label: m.Text("jobToolCalls"), value: fmt.Sprint(perf.ToolCalls)},
+				jobKVItem{label: m.Text("jobToolTime"), value: fmt.Sprintf("%.1fs", perfToolSec(*perf))},
+				jobKVItem{label: m.Text("jobSubprocesses"), value: fmt.Sprintf(m.Text("jobSubprocessesValue"), perf.Subprocs, perf.PeakSubprocs, perfSubprocCPUSec(*perf))},
+			)
+			if perf.Samples > 0 {
+				items = append(items, jobKVItem{label: m.Text("jobSysCPU"), value: fmt.Sprintf(m.Text("jobSysCPUValue"), perfSysCPUAvg(*perf), perf.SysCPUPeak)})
+			}
+		}
+		m.jobKVList(c, items)
+	})
+}
+
+func jobFindingSummary(m *Model, draft store.Draft) string {
+	counts := map[finding.Severity]int{}
+	for _, item := range draft.Findings {
+		counts[item.Severity]++
+	}
+	var parts []string
+	for _, severity := range []finding.Severity{finding.SeverityCritical, finding.SeverityHigh, finding.SeverityMedium, finding.SeverityLow, finding.SeverityInfo} {
+		if counts[severity] > 0 {
+			parts = append(parts, fmt.Sprintf("%s %d", m.severityText(severity), counts[severity]))
+		}
+	}
+	if len(parts) == 0 {
+		parts = append(parts, m.Text("jobNoFindings"))
+	}
+	if len(draft.Rechecks) > 0 {
+		parts = append(parts, fmt.Sprintf(m.Text("jobRechecksCount"), len(draft.Rechecks)))
+	}
+	return strings.Join(parts, " · ")
+}
+
+func (m *Model) jobResult(c *ui.Context, attempt engine.AttemptView, data jobDraftData) {
+	pal := pal(c)
+	hasResult := attemptError(attempt) || attempt.Publish != nil || attempt.DraftID != ""
+	if !hasResult {
+		return
+	}
+	jobPanel(c, m.Text("jobResult"), func() {
+		if attemptError(attempt) {
+			ex := explainAttemptError(attempt)
+			ui.Text(c, m.Text(ex.key)).FontSize(13).Bold().TextColor(pal.Danger)
+			if attempt.Error != "" {
+				ui.Text(c, attempt.Error).FontSize(12.5).LineHeight(1.4).TextColor(pal.Text)
+			}
+		}
+		m.attemptPublication(c, attempt)
+		if attempt.Publish != nil && attempt.Publish.Status == "posted" && strings.HasPrefix(attempt.Publish.HTMLURL, "https://") {
+			ui.Link(c, m.Text("notificationPostedReview"), attempt.Publish.HTMLURL).TextColor(pal.Accent)
+		}
+		if attempt.DraftID == "" {
+			return
+		}
+		switch {
+		case data.err != nil:
+			ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, m.Text("jobDraftUnavailable")).FontSize(12.5).TextColor(pal.TextMuted)
+				if uiButtonSmall(c, m.Text("retry"), btnSecondary).Clicked() {
+					m.requestFullDraft(data.sum)
+				}
+			})
+		case !data.loaded:
+			ui.Text(c, m.Text("notificationLoading")).FontSize(12).TextColor(pal.TextDim)
+		default:
+			draft := data.full
+			ui.Text(c, jobFindingSummary(m, draft)).FontSize(12.5).Bold().TextColor(pal.Text)
+			if draft.IsIncomplete() {
+				ui.Text(c, fmt.Sprintf(m.Text("jobIncompleteWarning"), strings.Join(draft.IncompleteDirections, "; "))).FontSize(12.5).LineHeight(1.4).TextColor(pal.Warning)
+			}
+			if len(draft.Findings) > 0 {
+				dropped := draftDisplayDrops(m, &draft)
+				ui.Column(c).FillWidth().Gap(10).Children(func() {
+					for _, item := range draft.Findings {
+						item := item
+						kept := isPostableKind(item.Kind) && !slices.Contains(dropped, item.ID)
+						m.findingCard(c, draft.ID, item, kept, false)
+					}
+				})
+			}
+		}
+	})
+}
+
+func (m *Model) jobAttemptSections(c *ui.Context, attempt engine.AttemptView, drafts []store.DraftSummary) {
+	data := m.jobDraftData(attempt, drafts)
+	m.jobRuntimePanel(c, attempt)
+	m.jobResources(c, attempt)
+	m.jobResult(c, attempt, data)
+}
+
+func (m *Model) jobDetail(c *ui.Context, attempt engine.AttemptView, prs []engine.PRView, groups []RepoGroup, drafts []store.DraftSummary) {
+	pal := pal(c)
+	repo, number := attemptPRParts(attempt)
+	pr, _ := jobPR(attempt, prs)
+	data := m.jobDraftData(attempt, drafts)
+	title := pr.Title
+	if title == "" && data.loaded {
+		title = data.full.Title
+	}
+	htmlURL := pr.HTMLURL
+	if htmlURL == "" && repo != "" {
+		htmlURL = fmt.Sprintf("https://github.com/%s/pull/%d", repo, number)
+	}
+	canRetry := canRetryAttempt(attempt, pr)
+
+	ui.Column(c).Fill().MinHeight(0).Children(func() {
+		ui.Scroll(c).Key("job:" + attempt.ID).Grow(1).MinHeight(0).Background(pal.Canvas).Children(func() {
+			ui.Column(c).Padding(20, 24, 24, 24).Gap(14).Children(func() {
+				ui.Column(c).FillWidth().Padding(2, 0, 14, 0).BorderWidth(0, 0, 1, 0).BorderColor(pal.Border).Gap(9).Children(func() {
+					ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
+						if attemptRunning(attempt) && m.WindowVisible() {
+							ui.Spinner(c).Size(13, 13).TextColor(pal.Accent)
+						}
+						uiBadge(c, attemptStatusText(m, attempt), attemptTone(attempt)).Tooltip(attempt.ID)
+						if repo != "" {
+							ui.Text(c, prRef(repo, number)).FontSize(14).Bold().TextColor(pal.Accent)
+						}
+						ui.Spacer(c)
+						if htmlURL != "" {
+							ui.Link(c, m.Text("openGitHub"), htmlURL).TextColor(pal.Accent).Shrink(0)
+						}
+					})
+					if title != "" {
+						ui.Text(c, title).FontSize(18).Bold().TextColor(pal.Text).LineHeight(1.3)
+					}
+					ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
+						if repo != "" && jobPRInGroups(repo, number, groups) && uiButtonSmall(c, m.Text("jobViewPR"), btnSecondary).Clicked() {
+							m.openReview(repo, number)
+						}
+						if attempt.LogDir != "" && m.OpenPath != nil && uiButtonSmall(c, m.Text("openLog"), btnSecondary).Clicked() {
+							if err := m.OpenPath(attempt.LogDir); err != nil {
+								_ = m.record(err)
+							}
+						}
+						if repo != "" && attemptRunning(attempt) {
+							if uiButtonSmall(c, m.Text("cancel"), btnDanger).Clicked() {
+								m.Run(func(ctx context.Context) error { return m.Cancel(ctx, repo, number) })
+							}
+						} else if repo != "" && canRetry {
+							if uiButtonSmall(c, m.Text("retry"), btnPrimary).Clicked() {
+								m.runRetry(repo, number, attempt.ID)
+							}
+							if uiButtonSmall(c, m.Text("rerunCurrentConfig"), btnSecondary).Clicked() {
+								m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, repo, number, "") })
+							}
+						}
+					})
+				})
+				m.jobRuntimePanel(c, attempt)
+				m.jobResources(c, attempt)
+				m.jobResult(c, attempt, data)
+			})
+		})
+	})
+}

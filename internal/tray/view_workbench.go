@@ -41,6 +41,7 @@ func (m *Model) listSelection(groups []RepoGroup) (string, int) {
 }
 
 func (m *Model) openReview(repo string, number int) {
+	m.selectedAttempt = ""
 	if m.suspendedInput != nil && !strings.EqualFold(m.enqueuePR, prRef(repo, number)) {
 		m.setManualReviewOpen(false)
 	}
@@ -108,6 +109,18 @@ func (m *Model) detailGroupsForMode(mode int, groups, filtered []RepoGroup, atte
 	}
 }
 
+func (m *Model) workbenchDetail(c *ui.Context, attempts []engine.AttemptView, prs []engine.PRView, groups, filtered []RepoGroup, drafts []store.DraftSummary) {
+	if m.notificationView() == nil && m.WBMode() == wbModeJobs && m.selectedAttempt != "" {
+		for _, attempt := range attempts {
+			if attempt.ID == m.selectedAttempt {
+				m.jobDetail(c, attempt, prs, groups, drafts)
+				return
+			}
+		}
+	}
+	m.detail(c, groups, filtered)
+}
+
 func (m *Model) workbench(c *ui.Context, attempts []engine.AttemptView, prs []engine.PRView, groups []RepoGroup, drafts []store.DraftSummary, access []gh.RepoAccess) {
 	width, _ := c.Size()
 	if m.notificationView() != nil {
@@ -131,7 +144,7 @@ func (m *Model) workbench(c *ui.Context, attempts []engine.AttemptView, prs []en
 				m.returnToList()
 			}
 			filtered := m.detailGroupsForMode(m.WBMode(), groups, m.filteredGroups(groups), attention)
-			m.detail(c, groups, filtered)
+			m.workbenchDetail(c, attempts, prs, groups, filtered, drafts)
 		})
 		return
 	}
@@ -147,7 +160,7 @@ func (m *Model) workbench(c *ui.Context, attempts []engine.AttemptView, prs []en
 			m.manualReview(c)
 			return
 		}
-		m.detail(c, groups, filtered)
+		m.workbenchDetail(c, attempts, prs, groups, filtered, drafts)
 	}).Grow(1)
 	if split.Changed() {
 		if next := clampWorkbenchSidebarWidth(splitWidth, width); next != shownWidth {

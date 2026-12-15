@@ -517,6 +517,7 @@ type Model struct {
 	telemetryTab      int
 	lastSettingsSub   int
 	historyDraft      string
+	selectedAttempt   string
 	activePage        int
 	cfgSubPage        int
 	themeMode         int

@@ -992,15 +992,15 @@ func (m *Model) jobsQueue(c *ui.Context, attempts []engine.AttemptView, prs []en
 					view := *entry.pr
 					prKey := prKeyForParts(view.Key.FullName(), view.Key.Number)
 					canInspect := reviewable[prKey]
-					m.queuePRCard(c, view, canInspect, prKey == selectedKey)
+					m.queuePRCard(c, view, canInspect, prKey == selectedKey && m.selectedAttempt == "")
 					continue
 				}
 				attempt := *entry.attempt
 				repo, number := attemptPRParts(attempt)
 				prKey := prKeyForParts(repo, number)
-				canInspect := reviewable[prKey]
 				canRetry := canRetryAttempt(attempt, prByKey[prKey])
-				m.queueAttempt(c, attempt, prByKey[prKey].Title, canInspect, canRetry, prKey == selectedKey)
+				selected := m.notificationView() == nil && attempt.ID == m.selectedAttempt
+				m.queueAttempt(c, attempt, prByKey[prKey].Title, canRetry, selected)
 			}
 			if shown == 0 {
 				m.sidebarEmpty(c, m.Text("qNoJobs"))

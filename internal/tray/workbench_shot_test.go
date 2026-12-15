@@ -103,11 +103,16 @@ func TestWorkbenchShots(t *testing.T) {
 	f.drafts = []store.Draft{d, other}
 	a := testAttempt("run-154", repo, 154, state.OutcomeSucceeded)
 	a.Head, a.DraftID = d.HeadSHA, d.ID
+	a.Model, a.ModelSource = cfg.Model, "route external-contributors"
+	a.Params = &state.ReviewParams{Effort: "high", Plan: "groups", Intensity: string(store.IntensityHeavy), Timeout: "20m", Full: true}
+	a.Usage = &state.Usage{UncachedInput: 52000, CacheRead: 148000, CacheWrite: 9000, Output: 38000, Reasoning: 12000}
+	a.Perf = &state.Perf{Subprocs: 18, PeakSubprocs: 5, SubprocCPUMs: 21400, ToolCalls: 43, ToolMs: 9700, Samples: 42, SysCPUSum: 1260, SysCPUPeak: 61}
+	a.Publish = &state.Publication{Status: "posted", ReviewID: 701, HTMLURL: "https://github.com/klarkxy/margo/pull/154#pullrequestreview-701"}
 	b := testRunningAttempt("run-155", repo, 155)
 	b.Stage = "review"
 	failed := errorPRView(repo, 152, "run-152")
 	failed.Title = "fix(api): restore offline state"
-	failed.Last.Error = "context deadline exceeded"
+	failed.Last.Error = "context deadline exceeded\nplanner stream ended before the final response"
 	f.attempts = []engine.AttemptView{b, a, *failed.Last}
 	f.prs = []engine.PRView{testPRView(repo, 154), testPRView(repo, 151), failed, testPRView(repo, 155), testPRView(repo, 156)}
 	f.prs[0].Head, f.prs[0].Title, f.prs[0].Author = d.HeadSHA, "fix(tray): keep draft selection across refreshes", "klarkxy"
@@ -145,6 +150,14 @@ func TestWorkbenchShots(t *testing.T) {
 	m.navigate(navReviews)
 	m.SetWBMode(wbModeJobs)
 	shot("jobs", 1180, 760)
+	m.selectedAttempt = a.ID
+	shot("jobsDetail", 1180, 760)
+	m.compactDetail = true
+	shot("jobsDetailCompact", 480, 750)
+	m.compactDetail = false
+	m.selectedAttempt = failed.Last.ID
+	shot("jobsDetailFailed", 1180, 760)
+	m.selectedAttempt = ""
 	for i, name := range []string{"jobsActive", "jobsFailed", "jobsDone"} {
 		m.queueFilter = i + 1
 		shot(name, 1180, 760)
