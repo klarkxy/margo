@@ -28,6 +28,35 @@ func TestMemoryBackendRoundTrip(t *testing.T) {
 	}
 }
 
+func TestGitHubNamespaceIsolatedFromProvidersAndCaseInsensitive(t *testing.T) {
+	UseMemoryForTest(t)
+	if err := Set("octocat", "provider-secret"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := GetGitHub("octocat"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("provider secret leaked into GitHub namespace: %v", err)
+	}
+	if err := SetGitHub("OctoCat", "gho_dedicated_token"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := GetGitHub("octocat")
+	if err != nil || got != "gho_dedicated_token" {
+		t.Fatalf("GetGitHub(octocat) = %q, %v", got, err)
+	}
+	if provKey, err := Get("octocat"); err != nil || provKey != "provider-secret" {
+		t.Fatalf("provider key overwritten: %q, %v", provKey, err)
+	}
+	if err := DeleteGitHub("OCTOCAT"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := GetGitHub("octocat"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected deleted GitHub token, got %v", err)
+	}
+	if provKey, err := Get("octocat"); err != nil || provKey != "provider-secret" {
+		t.Fatalf("DeleteGitHub touched provider key: %q, %v", provKey, err)
+	}
+}
+
 func TestRealBackendPanicsInTests(t *testing.T) {
 	UseMemoryForTest(t)
 	currentBackend.Lock()

@@ -2,6 +2,7 @@ package secret
 
 import (
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 
@@ -113,6 +114,10 @@ func userName(provider string) string {
 	return "provider:" + provider
 }
 
+func githubUserName(login string) string {
+	return "github:" + strings.ToLower(strings.TrimSpace(login))
+}
+
 func Get(provider string) (string, error) {
 	return activeBackend().Get(serviceName, userName(provider))
 }
@@ -123,4 +128,30 @@ func Set(provider, key string) error {
 
 func Delete(provider string) error {
 	return activeBackend().Delete(serviceName, userName(provider))
+}
+
+func GetGitHub(login string) (string, error) {
+	if strings.TrimSpace(login) == "" {
+		return "", ErrNotFound
+	}
+	return activeBackend().Get(serviceName, githubUserName(login))
+}
+
+func SetGitHub(login, token string) error {
+	login = strings.TrimSpace(login)
+	token = strings.TrimSpace(token)
+	if login == "" {
+		return errors.New("GitHub login must not be empty")
+	}
+	if token == "" {
+		return errors.New("GitHub token must not be empty")
+	}
+	return activeBackend().Set(serviceName, githubUserName(login), token)
+}
+
+func DeleteGitHub(login string) error {
+	if strings.TrimSpace(login) == "" {
+		return nil
+	}
+	return activeBackend().Delete(serviceName, githubUserName(login))
 }
