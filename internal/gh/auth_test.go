@@ -2,6 +2,7 @@ package gh
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -311,5 +312,80 @@ func TestWebLoginManagerLifecycleAndCancel(t *testing.T) {
 	canceled := mgr.Cancel(snap2.SessionID)
 	if canceled.State != WebLoginCanceled {
 		t.Fatalf("Cancel snapshot = %+v", canceled)
+	}
+}
+
+func TestCleanupTempAuthDirRemovesSensitiveFiles(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "ephemeral")
+	if err := os.MkdirAll(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	hostsPath := filepath.Join(target, "hosts.yml")
+	if err := os.WriteFile(hostsPath, []byte("github.com:\n  oauth_token: gho_secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cleanupTempAuthDir(target)
+	if _, err := os.Stat(target); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected temp auth dir removed, stat err = %v", err)
+	}
+}
+
+func TestDefaultWebLoginRunnerWaitDelayAndTempCleanup(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell fixture uses POSIX sh")
+	}
+	binDir := t.TempDir()
+	fakeGH := filepath.Join(binDir, "gh")
+	markerFile := filepath.Join(binDir, "tmp-config-dir.txt")
+	script := `#!/bin/sh
+if [ "$1" = "auth" ] && [ "$2" = "login" ]; then
+  printf '%s' "$GH_CONFIG_DIR" > ` + markerFile + `
+  printf 'github.com:
+  oauth_token: gho_wait_delay_ok
+' > "$GH_CONFIG_DIR/hosts.yml"
+  echo "! First copy your one-time code: 1234-ABCD"
+  echo "Open https://github.com/login/device"
+  (sleep 15) &
+  exit 0
+fi
+if [ "$1" = "auth" ] && [ "$2" = "token" ]; then
+  echo "gho_wait_delay_ok"
+  exit 0
+fi
+exit 1
+`
+	if err := os.WriteFile(fakeGH, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	prevBin, prevDelay := webLoginGHBinary, webLoginWaitDelay
+	webLoginGHBinary = fakeGH
+	webLoginWaitDelay = 150 * time.Millisecond
+	t.Cleanup(func() {
+		webLoginGHBinary = prevBin
+		webLoginWaitDelay = prevDelay
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var gotCode, gotURI string
+	tok, err := DefaultWebLoginRunner(ctx, func(code, uri string) {
+		gotCode, gotURI = code, uri
+	})
+	if err != nil {
+		t.Fatalf("DefaultWebLoginRunner returned error: %v", err)
+	}
+	if tok != "gho_wait_delay_ok" {
+		t.Fatalf("token = %q, want gho_wait_delay_ok", tok)
+	}
+	if gotCode != "1234-ABCD" || gotURI != "https://github.com/login/device" {
+		t.Fatalf("device flow parsed = (%q, %q)", gotCode, gotURI)
+	}
+	rawDir, err := os.ReadFile(markerFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(strings.TrimSpace(string(rawDir))); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected temporary GH_CONFIG_DIR %q removed, stat err = %v", string(rawDir), err)
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"os/exec"
@@ -332,18 +333,65 @@ func firstLine(s string) string {
 
 type WebLoginRunner func(ctx context.Context, onCode func(code, uri string)) (token string, err error)
 
+var (
+	webLoginGHBinary  = "gh"
+	webLoginWaitDelay = 2 * time.Second
+)
+
+func wipeFileBestEffort(path string) {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return
+	}
+	_ = os.Chmod(path, 0o600)
+	if size := info.Size(); size > 0 && size <= 1<<20 {
+		if f, err := os.OpenFile(path, os.O_WRONLY, 0); err == nil {
+			zeros := make([]byte, size)
+			_, _ = f.WriteAt(zeros, 0)
+			_ = f.Sync()
+			_ = f.Close()
+		}
+	}
+	_ = os.Remove(path)
+}
+
+func cleanupTempAuthDir(dir string) {
+	if strings.TrimSpace(dir) == "" {
+		return
+	}
+	_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		wipeFileBestEffort(path)
+		return nil
+	})
+	delay := 20 * time.Millisecond
+	for attempt := 0; attempt < 5; attempt++ {
+		if err := os.RemoveAll(dir); err == nil || errors.Is(err, os.ErrNotExist) {
+			return
+		}
+		time.Sleep(delay)
+		delay *= 2
+	}
+}
+
+func waitDelayTolerated(cmd *exec.Cmd, err error) bool {
+	return errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState != nil && cmd.ProcessState.ExitCode() == 0
+}
+
 func DefaultWebLoginRunner(ctx context.Context, onCode func(code, uri string)) (string, error) {
 	tmpDir, err := os.MkdirTemp("", "margo-gh-login-*")
 	if err != nil {
 		return "", fmt.Errorf("create temporary gh config dir: %w", err)
 	}
-	defer func() { _ = os.RemoveAll(tmpDir) }()
+	defer cleanupTempAuthDir(tmpDir)
 	if err := os.Chmod(tmpDir, 0o700); err != nil {
 		return "", fmt.Errorf("secure temporary gh config dir: %w", err)
 	}
 
 	env := IsolatedWebLoginEnv(os.Environ(), tmpDir)
-	cmd := exec.CommandContext(ctx, "gh", "auth", "login",
+	cmd := exec.CommandContext(ctx, webLoginGHBinary, "auth", "login",
 		"--hostname", "github.com",
 		"--git-protocol", "https",
 		"--web",
@@ -352,6 +400,7 @@ func DefaultWebLoginRunner(ctx context.Context, onCode func(code, uri string)) (
 	)
 	cmd.Env = env
 	cmd.Stdin = nil
+	cmd.WaitDelay = webLoginWaitDelay
 	proc.HideWindow(cmd)
 
 	pr, pw := io.Pipe()
@@ -407,7 +456,7 @@ func DefaultWebLoginRunner(ctx context.Context, onCode func(code, uri string)) (
 	if ctx.Err() != nil {
 		return "", ctx.Err()
 	}
-	if waitErr != nil {
+	if waitErr != nil && !waitDelayTolerated(cmd, waitErr) {
 		for i := len(outputLines) - 1; i >= 0; i-- {
 			line := outputLines[i]
 			if !strings.Contains(strings.ToLower(line), "one-time code") && !strings.Contains(line, "/login/device") {
@@ -417,11 +466,12 @@ func DefaultWebLoginRunner(ctx context.Context, onCode func(code, uri string)) (
 		return "", waitErr
 	}
 
-	tokCmd := exec.CommandContext(ctx, "gh", "auth", "token", "--hostname", "github.com")
+	tokCmd := exec.CommandContext(ctx, webLoginGHBinary, "auth", "token", "--hostname", "github.com")
 	tokCmd.Env = env
+	tokCmd.WaitDelay = webLoginWaitDelay
 	proc.HideWindow(tokCmd)
 	tokOut, err := tokCmd.Output()
-	if err != nil {
+	if err != nil && !waitDelayTolerated(tokCmd, err) {
 		return "", fmt.Errorf("read completed gh login token: %w", err)
 	}
 	token := strings.TrimSpace(string(tokOut))

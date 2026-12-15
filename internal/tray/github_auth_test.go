@@ -2,6 +2,7 @@ package tray
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"image/png"
 	"net/http"
@@ -415,5 +416,53 @@ func TestGitHubAuthVisualShot(t *testing.T) {
 	defer out.Close()
 	if err := png.Encode(out, img); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestSyncConfigAfterGitHubMutationClearsCfgSaveTip(t *testing.T) {
+	ctx := context.Background()
+	cfg := store.DefaultConfig()
+	f := &ghAuthFakeClient{
+		fakeClient: &fakeClient{
+			status: api.Status{Language: "en", Version: "test", APIVersion: api.APIVersion},
+			cfg:    cfg,
+			hasCfg: true,
+		},
+	}
+	m := NewModel(f)
+	if _, err := m.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate an earlier settings save that populated cfgSaveTip and a stale error.
+	m.mu.Lock()
+	m.cfgSaveTip = "stale-rev-1"
+	m.cfgSaveFormGen = m.cfgFormGen
+	m.cfgApplyErr = errors.New("stale apply error")
+	m.stopAutoPostErr = errors.New("stale stop error")
+	m.mu.Unlock()
+
+	// Simulate server-side GitHub account mutation advancing config revision.
+	f.mu.Lock()
+	f.cfg.GitHub.User = "margo-bot"
+	f.mu.Unlock()
+
+	m.syncConfigAfterGitHubMutation(ctx)
+
+	m.mu.Lock()
+	gotTip := m.cfgSaveTip
+	gotApplyErr := m.cfgApplyErr
+	gotStopErr := m.stopAutoPostErr
+	gotSnapRev := m.configSnap.Revision
+	m.mu.Unlock()
+
+	if gotTip != "" {
+		t.Fatalf("cfgSaveTip = %q, want empty after syncConfigAfterGitHubMutation", gotTip)
+	}
+	if gotApplyErr != nil || gotStopErr != nil {
+		t.Fatalf("expected stale save errors cleared, got applyErr=%v stopErr=%v", gotApplyErr, gotStopErr)
+	}
+	if gotSnapRev != "current" {
+		t.Fatalf("configSnap.Revision = %q, want current", gotSnapRev)
 	}
 }
