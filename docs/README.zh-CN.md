@@ -8,7 +8,7 @@
 
 [English](../README.md)
 
-Margo 是一个本地优先的 git diff 与 GitHub PR 代码审查 agent。它通过只读工具检查仓库改动，输出终端文本、JSON、Markdown 或本地 GitHub review 草稿。未验证的假设仅作为 `investigate` 保留在本地，不会发布到 GitHub。
+Margo 是一个本地优先的 git diff 与 GitHub PR 代码审查 agent。它通过只读工具检查仓库改动，输出终端文本、JSON、Markdown 或本地 GitHub review 草稿，在有证据支撑的行内缺陷审查之外提供具体的核验摘要与架构级 `## 方向评估`（`approved`、`needs-decision` 或 `changes-requested`）。未验证的假设仅作为 `investigate` 保留在本地，不会发布到 GitHub。
 
 ## 安装
 
@@ -129,7 +129,7 @@ margo doctor --quick @daily
 margo config explain --repo my-org/service --author guest-dev --role CONTRIBUTOR
 ```
 
-只有 `margo pr` 与 `margo post` 必需预置 GitHub 凭据；`margo serve` 与 `margo-tray` 支持无凭据启动，启动后可在 `margo-tray`（**设置 -> 发布**）或 CLI（`margo github login --web`、`margo github import [login]`、`printf '%s\n' "$TOKEN" | margo github login --token-stdin`）中登录或直接从默认 `gh` 导入专属账号。专属凭据保存在 Margo 独立的系统凭据库命名空间中，不会修改终端默认 `gh` 的当前账号，通过托盘或 `margo github use` 切换账号会实时热生效，无需重启 `margo serve`。未设置 `github.user` 时按 `GH_TOKEN`、`GITHUB_TOKEN`、`gh auth token` 顺序读取；设置 `github.user` 且未写入 Margo 凭据库时回退到 `gh auth token --hostname github.com --user <user>`。
+只有 `margo pr` 与 `margo post` 必需预置 GitHub 凭据；`margo serve` 与 `margo-tray` 支持无凭据启动，启动后可在 `margo-tray`（**设置 -> 发布**）或 CLI（`margo github login --web`、`margo github import [login]`、`printf '%s\n' "$TOKEN" | margo github login --token-stdin`）中登录或直接从默认 `gh` 导入专属账号。专属凭据保存在 Margo 独立的系统凭据库命名空间中，不会修改终端默认 `gh` 的当前账号，通过托盘或 `margo github use` 切换账号会实时热生效，无需重启 `margo serve`。未设置 `github.user` 时按 `GH_TOKEN`、`GITHUB_TOKEN`、`gh auth token` 顺序读取；设置 `github.user` 且未写入 Margo 凭据库时回退到 `gh auth token --hostname github.com --user <user>`.
 
 自动初筛中，省略 `watch.authors` 或设为 `null` 时，默认允许 `OWNER`、`MEMBER` 和 `COLLABORATOR`。`CONTRIBUTOR` 是合法角色，但并非默认值。显式空列表不匹配任何人。角色未知或首尾带空白时，自动初筛暂停，直至修正并确认；托盘不会静默丢弃角色。
 

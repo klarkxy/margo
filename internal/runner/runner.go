@@ -470,6 +470,7 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 		Plan:                 plan,
 		Intensity:            settings.Intensity,
 		Language:             d.Config.Language,
+		Assessment:           finding.CloneAssessment(result.Assessment),
 		Findings:             result.Findings,
 		Excluded:             excluded,
 		LogDir:               result.LogDir,

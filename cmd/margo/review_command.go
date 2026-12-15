@@ -173,7 +173,7 @@ func runReview(args []string) int {
 	if result.Model != "" {
 		actualModel = result.Model
 	}
-	meta := sink.Metadata{Model: actualModel, Effort: result.Effort, Usage: result.Usage, Excluded: result.Excluded, IncompleteDirections: result.IncompleteDirections, LogDir: result.LogDir, LiveInput: input.Mode == source.ModeWorktree}
+	meta := sink.Metadata{Model: actualModel, Effort: result.Effort, Usage: result.Usage, Assessment: finding.CloneAssessment(result.Assessment), Excluded: result.Excluded, IncompleteDirections: result.IncompleteDirections, LogDir: result.LogDir, LiveInput: input.Mode == source.ModeWorktree}
 	return printLocalReview(result, meta, *asJSON, *asMarkdown, *verbose)
 }
 
@@ -195,6 +195,9 @@ func printLocalReview(result review.Result, meta sink.Metadata, asJSON, asMarkdo
 	default:
 		if meta.LiveInput {
 			fmt.Println(source.LiveInputNotice)
+		}
+		if assessed := sink.AssessmentTerminal(result.Assessment); assessed != "" {
+			fmt.Print(assessed)
 		}
 		fmt.Print(sink.Terminal(result.Findings, verbose, result.IncompleteDirections...))
 		printExcluded(result.Excluded)

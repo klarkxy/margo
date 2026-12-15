@@ -53,32 +53,33 @@ type PublishIntent struct {
 }
 
 type Draft struct {
-	ID                   string            `json:"id"`
-	Owner                string            `json:"owner"`
-	Repo                 string            `json:"repo"`
-	Number               int               `json:"number"`
-	Title                string            `json:"title"`
-	HTMLURL              string            `json:"html_url"`
-	BaseSHA              string            `json:"base_sha"`
-	HeadSHA              string            `json:"head_sha"`
-	Model                string            `json:"model"`
-	Effort               string            `json:"effort"`
-	Plan                 string            `json:"plan"`
-	Intensity            string            `json:"intensity,omitempty"`
-	Language             string            `json:"language"`
-	Status               string            `json:"status"`
-	Posting              bool              `json:"-"`
-	CreatedAt            time.Time         `json:"created_at"`
-	Findings             []finding.Finding `json:"findings"`
-	Excluded             []DraftExcluded   `json:"excluded,omitempty"`
-	LogDir               string            `json:"log_dir,omitempty"`
-	IncompleteDirections []string          `json:"incomplete_directions,omitempty"`
-	Posted               *PostRecord       `json:"posted,omitempty"`
-	PublishIntent        *PublishIntent    `json:"publish_intent,omitempty"`
-	RetryDrops           []string          `json:"retry_drops"`
-	Since                string            `json:"since,omitempty"`
-	FullReason           string            `json:"full_reason,omitempty"`
-	Rechecks             []finding.Recheck `json:"rechecks,omitempty"`
+	ID                   string              `json:"id"`
+	Owner                string              `json:"owner"`
+	Repo                 string              `json:"repo"`
+	Number               int                 `json:"number"`
+	Title                string              `json:"title"`
+	HTMLURL              string              `json:"html_url"`
+	BaseSHA              string              `json:"base_sha"`
+	HeadSHA              string              `json:"head_sha"`
+	Model                string              `json:"model"`
+	Effort               string              `json:"effort"`
+	Plan                 string              `json:"plan"`
+	Intensity            string              `json:"intensity,omitempty"`
+	Language             string              `json:"language"`
+	Status               string              `json:"status"`
+	Posting              bool                `json:"-"`
+	CreatedAt            time.Time           `json:"created_at"`
+	Assessment           *finding.Assessment `json:"assessment,omitempty"`
+	Findings             []finding.Finding   `json:"findings"`
+	Excluded             []DraftExcluded     `json:"excluded,omitempty"`
+	LogDir               string              `json:"log_dir,omitempty"`
+	IncompleteDirections []string            `json:"incomplete_directions,omitempty"`
+	Posted               *PostRecord         `json:"posted,omitempty"`
+	PublishIntent        *PublishIntent      `json:"publish_intent,omitempty"`
+	RetryDrops           []string            `json:"retry_drops"`
+	Since                string              `json:"since,omitempty"`
+	FullReason           string              `json:"full_reason,omitempty"`
+	Rechecks             []finding.Recheck   `json:"rechecks,omitempty"`
 }
 
 func (d Draft) IsIncomplete() bool {
