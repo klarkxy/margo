@@ -267,6 +267,8 @@ var stringsEN = map[string]string{
 	"evidence":               "Evidence",
 	"example":                "Example",
 	"fixDirection":           "Fix",
+	"reviewSummary":          "Verification summary",
+	"directionAssessment":    "Direction assessment",
 	"openGitHub":             "Open on GitHub",
 
 	"triggerAuto":               "Automatic",

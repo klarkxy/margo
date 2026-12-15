@@ -267,6 +267,8 @@ var stringsJA = map[string]string{
 	"evidence":               "根拠",
 	"example":                "例",
 	"fixDirection":           "修正方針",
+	"reviewSummary":          "検証概要",
+	"directionAssessment":    "方向評価",
 	"openGitHub":             "GitHub で開く",
 
 	"triggerAuto":               "自動",
