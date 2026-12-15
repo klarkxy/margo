@@ -12,13 +12,14 @@ import (
 )
 
 type Metadata struct {
-	Model                string         `json:"model"`
-	Effort               string         `json:"effort,omitempty"`
-	Usage                llm.Usage      `json:"usage"`
-	Excluded             []ExcludedFile `json:"excluded,omitempty"`
-	IncompleteDirections []string       `json:"incomplete_directions,omitempty"`
-	LogDir               string         `json:"log_dir,omitempty"`
-	LiveInput            bool           `json:"live_input,omitempty"`
+	Model                string              `json:"model"`
+	Effort               string              `json:"effort,omitempty"`
+	Usage                llm.Usage           `json:"usage"`
+	Assessment           *finding.Assessment `json:"assessment,omitempty"`
+	Excluded             []ExcludedFile      `json:"excluded,omitempty"`
+	IncompleteDirections []string            `json:"incomplete_directions,omitempty"`
+	LogDir               string              `json:"log_dir,omitempty"`
+	LiveInput            bool                `json:"live_input,omitempty"`
 }
 
 type ExcludedFile struct {
@@ -44,6 +45,36 @@ func SortFindings(findings []finding.Finding) {
 		}
 		return findings[i].StartLine < findings[j].StartLine
 	})
+}
+
+func AssessmentTerminal(a *finding.Assessment) string {
+	if a == nil {
+		return ""
+	}
+	summary := SanitizeAssessmentSummaryText(a.Summary)
+	direction := SanitizeAssessmentDirectionText(a.Direction)
+	verdict := strings.ToLower(strings.TrimSpace(a.Verdict))
+	if verdict == "" && summary == "" && direction == "" {
+		return ""
+	}
+	var b strings.Builder
+	if verdict != "" {
+		fmt.Fprintf(&b, "Direction verdict: %s\n", verdict)
+	}
+	if summary != "" {
+		fmt.Fprintf(&b, "Summary: %s\n", summary)
+	}
+	if direction != "" {
+		b.WriteString("Direction assessment:\n")
+		for _, line := range strings.Split(direction, "\n") {
+			if line == "" {
+				b.WriteByte('\n')
+				continue
+			}
+			fmt.Fprintf(&b, "  %s\n", line)
+		}
+	}
+	return b.String()
 }
 
 func Terminal(findings []finding.Finding, verbose bool, incompleteDirections ...string) string {
@@ -87,8 +118,19 @@ func Markdown(findings []finding.Finding, meta Metadata) string {
 	var b strings.Builder
 	b.WriteString("# Margo review\n\n")
 	fmt.Fprintf(&b, "Model: `%s`  \n", meta.Model)
+	if meta.Assessment != nil && strings.TrimSpace(meta.Assessment.Verdict) != "" {
+		fmt.Fprintf(&b, "Direction verdict: `%s`  \n", strings.ToLower(strings.TrimSpace(meta.Assessment.Verdict)))
+	}
 	if meta.LiveInput {
 		fmt.Fprintf(&b, "\n%s\n", source.LiveInputNotice)
+	}
+	if meta.Assessment != nil {
+		if summary := SanitizeAssessmentSummary(meta.Assessment.Summary); summary != "" {
+			fmt.Fprintf(&b, "\n%s\n", summary)
+		}
+		if direction := SanitizeAssessmentDirection(meta.Assessment.Direction); direction != "" {
+			fmt.Fprintf(&b, "\n## Direction assessment\n\n%s\n", direction)
+		}
 	}
 	if len(findings) == 0 {
 		b.WriteString("\nNo findings.\n")

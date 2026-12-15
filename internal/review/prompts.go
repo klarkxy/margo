@@ -54,6 +54,10 @@ func languageName(language string) string {
 	}
 }
 
+func assessmentInstructions(language string) string {
+	return strings.TrimSpace(render(template("assessment.md"), map[string]string{"LANGUAGE": languageName(language)}))
+}
+
 func BuildCommon(input *source.ReviewInput, language string) CommonPrompts {
 	system := render(template("system.md"), map[string]string{"LANGUAGE": languageName(language)})
 	repo := render(template("context-repo.md"), map[string]string{"RULE_FILES": renderRuleFiles(input)})
@@ -280,8 +284,9 @@ func SurveyTask(language string) string {
 
 func PlanTask(input *source.ReviewInput, language string) string {
 	return render(template("task-plan.md"), map[string]string{
-		"LANGUAGE":     languageName(language),
-		"CHANGE_SCALE": changeScale(input),
+		"LANGUAGE":                languageName(language),
+		"CHANGE_SCALE":            changeScale(input),
+		"ASSESSMENT_INSTRUCTIONS": assessmentInstructions(language),
 	})
 }
 
@@ -377,6 +382,10 @@ func manifest(set *diff.Set) string {
 }
 
 func ReviewTask(group plan.Group, count int, fullInL2 bool, language string) string {
+	return reviewTask(group, count, fullInL2, count == 1 && fullInL2, language)
+}
+
+func reviewTask(group plan.Group, count int, fullInL2, includeAssessment bool, language string) string {
 	var fileLines []string
 	for _, p := range group.Paths() {
 		fileLines = append(fileLines, "- "+p)
@@ -385,11 +394,21 @@ func ReviewTask(group plan.Group, count int, fullInL2 bool, language string) str
 	if !fullInL2 {
 		groupDiff = "\nDiff for your group:\n\n" + group.Diff() + "\n"
 	}
-	return render(template("task-review.md"), map[string]string{
-		"GROUP_INDEX":     fmt.Sprint(group.Index),
-		"GROUP_COUNT":     fmt.Sprint(count),
-		"GROUP_FILES":     strings.Join(fileLines, "\n"),
-		"GROUP_DIFF":      groupDiff,
-		"FINDINGS_FORMAT": strings.TrimSpace(template("format-findings.md")),
-	})
+	assessmentSection := ""
+	findingsFormat := strings.TrimSpace(template("format-findings.md"))
+	emptyNote := "If you found no problem, reply with `{\"findings\": []}`. This is a normal result."
+	if includeAssessment {
+		assessmentSection = "\n" + assessmentInstructions(language) + "\n"
+		findingsFormat = strings.TrimSpace(template("format-findings-assessed.md"))
+		emptyNote = "If you found no line-level problem, set `\"findings\"` to `[]` and still include `\"assessment\"`. This is a normal result."
+	}
+	return collapseBlankLines(render(template("task-review.md"), map[string]string{
+		"GROUP_INDEX":         fmt.Sprint(group.Index),
+		"GROUP_COUNT":         fmt.Sprint(count),
+		"GROUP_FILES":         strings.Join(fileLines, "\n"),
+		"GROUP_DIFF":          groupDiff,
+		"ASSESSMENT_SECTION":  assessmentSection,
+		"FINDINGS_FORMAT":     findingsFormat,
+		"EMPTY_FINDINGS_NOTE": emptyNote,
+	}))
 }

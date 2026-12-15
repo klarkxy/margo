@@ -2,12 +2,17 @@ package review
 
 import "encoding/json"
 
-func findingsSchema() json.RawMessage {
-	return json.RawMessage(`{
-  "type": "object",
-  "required": ["findings"],
-  "properties": {
-    "findings": {
+const assessmentPropertyJSON = `{
+      "type": "object",
+      "required": ["verdict", "summary"],
+      "properties": {
+        "verdict": { "enum": ["approved", "needs-decision", "changes-requested"] },
+        "summary": { "type": "string" },
+        "direction": { "type": "string" }
+      }
+    }`
+
+const findingsItemsJSON = `{
       "type": "array",
       "items": {
         "type": "object",
@@ -37,7 +42,25 @@ func findingsSchema() json.RawMessage {
           "fix": { "type": "string" }
         }
       }
-    }
+    }`
+
+func findingsSchema() json.RawMessage {
+	return json.RawMessage(`{
+  "type": "object",
+  "required": ["findings"],
+  "properties": {
+    "findings": ` + findingsItemsJSON + `
+  }
+}`)
+}
+
+func assessedFindingsSchema() json.RawMessage {
+	return json.RawMessage(`{
+  "type": "object",
+  "required": ["findings"],
+  "properties": {
+    "assessment": ` + assessmentPropertyJSON + `,
+    "findings": ` + findingsItemsJSON + `
   }
 }`)
 }
@@ -53,6 +76,7 @@ func directionsSchema() json.RawMessage {
   "type": "object",
   "required": ["directions"],
   "properties": {
+    "assessment": ` + assessmentPropertyJSON + `,
     "directions": {
       "type": "array",
       "minItems": 1,

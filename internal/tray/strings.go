@@ -273,6 +273,8 @@ var stringTable = map[string]map[string]string{
 		"evidence":               "证据",
 		"example":                "示例",
 		"fixDirection":           "修复方向",
+		"reviewSummary":          "审查摘要",
+		"directionAssessment":    "方向评估",
 		"openGitHub":             "在 GitHub 打开",
 
 		"triggerAuto":               "自动",

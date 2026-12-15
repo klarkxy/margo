@@ -151,6 +151,7 @@ func (m *Model) notificationObject(c *ui.Context, target *notificationDetail) {
 			if draft.Posted != nil && strings.HasPrefix(draft.Posted.HTMLURL, "https://") {
 				ui.Link(c, m.Text("notificationPostedReview"), draft.Posted.HTMLURL).TextColor(pal.Accent)
 			}
+			m.assessmentCard(c, *draft)
 			if len(draft.Findings) > 0 {
 				var dropped []string
 				if draft.PublishIntent != nil {

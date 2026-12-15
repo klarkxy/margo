@@ -7,6 +7,7 @@ Find out the facts:
 - What the change sets out to do, as stated in the pull request description, linked issues, commit messages, comments, and documentation.
 - For each changed part: its entry points and callers, where its inputs come from, and where its results go. Read the code; do not infer it from names.
 - What the base version did where the change rewrites existing logic. Use `read_base_file`.
+- How the change fits the existing architecture: which module or boundary currently owns this responsibility, whether an existing helper or mechanism already handles similar cases, and what new state, layers, or cross-module coupling the change introduces.
 - Which tests, documentation, and repository rules cover the changed code, and what they assert.
 - Which dependencies or host interfaces the change relies on, and what they actually accept and return.
 
@@ -17,5 +18,5 @@ Give every changed file at least a first look. Batch independent searches and fi
 When you are done, reply without calling a tool. Write the reply in {{LANGUAGE}}, as plain text with these three sections:
 
 1. Purpose: what the change sets out to do, with the sources that state it.
-2. Facts: for each changed area, the entry points, the data flow, and the related code, tests, and rules you found, each with its path and line numbers.
+2. Facts: for each changed area, the entry points, the data flow, the architectural boundary and existing mechanisms, and the related code, tests, and rules you found, each with its path and line numbers.
 3. Open questions: what a reviewer should check, each with the locations involved, phrased as questions.
