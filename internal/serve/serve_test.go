@@ -524,3 +524,86 @@ func TestDiscovery_T06LegacyIssuesStayEditable(t *testing.T) {
 		t.Fatal("fallback revision", disk, version, err)
 	}
 }
+
+func TestDaemonStartsWithoutGitHubCredentialsAndHotSwapsOnLogin(t *testing.T) {
+	configDir := t.TempDir()
+	t.Cleanup(store.SetConfigDirForTest(configDir))
+	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
+	t.Cleanup(store.SetStateDirForTest(t.TempDir()))
+	if err := os.WriteFile(filepath.Join(configDir, "config.json"), []byte(`{"model":"m","watch":{"who":"all"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	github := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/user" && r.Header.Get("Authorization") == "Bearer gho_live_bot" {
+			fmt.Fprint(w, `{"login":"live-bot"}`)
+			return
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+		fmt.Fprint(w, `{"message":"Bad credentials"}`)
+	}))
+	t.Cleanup(github.Close)
+
+	newGitHub := func(ctx context.Context, user string) (*gh.Client, error) {
+		if strings.TrimSpace(user) == "" {
+			return nil, errors.New("no GitHub token found")
+		}
+		tok, _, err := gh.ResolveTokenForUser(ctx, user)
+		if err != nil {
+			return nil, err
+		}
+		return &gh.Client{BaseURL: github.URL, Token: tok, HTTP: github.Client(), User: user}, nil
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	executor := enginetest.NewExecutor()
+	daemonCtx, cancelDaemon := context.WithCancel(context.WithoutCancel(t.Context()))
+	done := make(chan struct{})
+	var runErr error
+	go func() {
+		defer close(done)
+		runErr = run(daemonCtx, io.Discard, newGitHub, executor)
+	}()
+	t.Cleanup(func() {
+		cancelDaemon()
+		<-done
+		if runErr != nil {
+			t.Fatalf("daemon shutdown: %v", runErr)
+		}
+	})
+
+	var client *api.Client
+	for {
+		c, err := api.DiscoverContext(ctx)
+		if err == nil {
+			client = c
+			break
+		}
+		if !errors.Is(err, api.ErrNotRunning) {
+			t.Fatalf("discover daemon: %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if _, err := client.GitHubIdentity(ctx); err == nil {
+		t.Fatal("expected unverified GitHubIdentity before login")
+	}
+	if err := os.WriteFile(filepath.Join(configDir, "config.json"), []byte(`{"model":"m","watch":{"who":"all"},"github":{"user":"live-bot","accounts":["live-bot"]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Store token in Margo's keyring and activate via SelectGitHubAccount without restarting serve.
+	if err := secretSetGitHubForServeTest("live-bot", "gho_live_bot"); err != nil {
+		t.Fatal(err)
+	}
+	st, err := client.SelectGitHubAccount(ctx, "live-bot")
+	if err != nil {
+		t.Fatalf("SelectGitHubAccount: %v", err)
+	}
+	if st.VerifiedLogin != "live-bot" || st.ActiveUser != "live-bot" || st.RestartRequired {
+		t.Fatalf("live-switched status = %+v", st)
+	}
+	login, err := client.GitHubIdentity(ctx)
+	if err != nil || login != "live-bot" {
+		t.Fatalf("GitHubIdentity after hot-swap = %q, %v", login, err)
+	}
+}

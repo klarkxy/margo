@@ -18,6 +18,7 @@ import (
 
 type RunnerExecutor struct {
 	GitHub            *gh.Client
+	GitHubFunc        func() *gh.Client
 	Book              *state.Book
 	Pool              *review.WorkerPool
 	Checkpoints       *review.CheckpointStore
@@ -45,7 +46,7 @@ func (x RunnerExecutor) Run(ctx context.Context, cfg store.Config, a Attempt, pr
 	deps := runner.Deps{
 		Config:            cfg,
 		Ledger:            x.Book,
-		GitHub:            x.GitHub,
+		GitHub:            x.githubClient(),
 		Pool:              x.Pool,
 		Checkpoints:       x.Checkpoints,
 		RetriesRemaining:  retriesRemaining,
@@ -99,6 +100,13 @@ func (x RunnerExecutor) Run(ctx context.Context, cfg store.Config, a Attempt, pr
 	return out
 }
 
+func (x RunnerExecutor) githubClient() *gh.Client {
+	if x.GitHubFunc != nil {
+		return x.GitHubFunc()
+	}
+	return x.GitHub
+}
+
 func hasUsage(u llm.Usage) bool {
 	return u.Total() > 0 || u.Reasoning > 0
 }
@@ -143,6 +151,7 @@ func (w *lineWriter) Write(p []byte) (int, error) {
 
 type RunnerPublisher struct {
 	GitHub               *gh.Client
+	GitHubFunc           func() *gh.Client
 	Book                 *state.Book
 	LoadForPost          func() (store.Config, error)
 	CanWriteReview       func(owner, repo string) error
@@ -172,7 +181,7 @@ func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow fun
 		}
 	}
 	posted, err := runner.Post(ctx, runner.Deps{
-		Config: cfg, Ledger: p.Book, GitHub: p.GitHub, SkipDraft: true, AllowAutoPost: allow,
+		Config: cfg, Ledger: p.Book, GitHub: p.githubClient(), SkipDraft: true, AllowAutoPost: allow,
 		CanWriteReview: p.CanWriteReview, WriteReviewAvailable: p.WriteReviewAvailable,
 	}, draftID, nil, func(store.Draft, string) bool { return true })
 	out := state.Publication{Status: "posted", ReviewID: posted.ReviewID, HTMLURL: posted.HTMLURL, Warnings: posted.Warnings}
@@ -210,7 +219,7 @@ func (p RunnerPublisher) Reconcile(ctx context.Context, draftID, intentID string
 		return err
 	}
 	_, err = runner.Reconcile(ctx, runner.Deps{
-		Config: cfg, Ledger: p.Book, GitHub: p.GitHub,
+		Config: cfg, Ledger: p.Book, GitHub: p.githubClient(),
 		CanWriteReview: p.CanWriteReview, WriteReviewAvailable: p.WriteReviewAvailable,
 	}, draftID, intentID)
 	return err
@@ -221,4 +230,11 @@ func (p RunnerPublisher) loadForPost() (store.Config, error) {
 		return p.LoadForPost()
 	}
 	return store.LoadConfig()
+}
+
+func (p RunnerPublisher) githubClient() *gh.Client {
+	if p.GitHubFunc != nil {
+		return p.GitHubFunc()
+	}
+	return p.GitHub
 }

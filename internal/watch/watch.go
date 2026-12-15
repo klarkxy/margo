@@ -118,6 +118,25 @@ func (w *Watcher) GitHub() *gh.Client {
 	return w.github
 }
 
+func (w *Watcher) SetGitHub(client *gh.Client) {
+	w.mu.Lock()
+	if w.github == client {
+		w.mu.Unlock()
+		return
+	}
+	prev := w.github
+	w.github = client
+	w.clearIdentityLocked()
+	pulls := w.pulls
+	w.mu.Unlock()
+	if prev != nil {
+		prev.InvalidateAffiliatedRepos()
+	}
+	if pruner, ok := pulls.(interface{ Prune(map[string]bool) }); ok {
+		pruner.Prune(nil)
+	}
+}
+
 func splitRepo(name string) (string, string, bool) {
 	owner, repo, ok := strings.Cut(name, "/")
 	return owner, repo, ok && owner != "" && repo != ""
