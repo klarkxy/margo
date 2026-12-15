@@ -138,3 +138,24 @@ exit 1
 		t.Fatalf("expected cli-bot removed from keyring, got %v", kerr)
 	}
 }
+
+func TestGitHubCommandLogoutRejectsEmptyTarget(t *testing.T) {
+	secret.UseMemoryForTest(t)
+	store.IsolateUserDirsForTest(t)
+	cfg := store.DefaultConfig()
+	cfg.Watch.AutoPost = true
+	if err := store.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	var out, errBuf bytes.Buffer
+	if code := runGitHubIO([]string{"logout", "@"}, strings.NewReader(""), &out, &errBuf); code != 2 {
+		t.Fatalf("logout @ exit code = %d, want 2 (stderr=%s)", code, errBuf.String())
+	}
+	after, err := store.LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !after.Watch.AutoPost {
+		t.Fatal("logout @ must not clear watch.auto_post")
+	}
+}

@@ -44,13 +44,17 @@ func (m *Model) clearGitHubAuthSecrets() {
 	m.ghAuth.tokenGen++
 }
 
-func (m *Model) gitHubAuthSnapshot() (api.GitHubAuthStatus, bool, bool, bool, bool, string) {
+func (m *Model) gitHubAuthSnapshot() (api.GitHubAuthStatus, bool, bool, bool, bool, string, string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	st := m.ghAuth.status
 	st.Accounts = append([]api.GitHubManagedAccount(nil), st.Accounts...)
 	st.DefaultGH = append([]gh.DefaultGHAccount(nil), st.DefaultGH...)
-	return st, m.ghAuth.loaded, m.ghAuth.discovering, m.ghAuth.busy, m.ghAuth.legacy, m.ghAuth.actionErr
+	loadErrText := ""
+	if m.ghAuth.loadErr != nil {
+		loadErrText = m.ghAuth.loadErr.Error()
+	}
+	return st, m.ghAuth.loaded, m.ghAuth.discovering, m.ghAuth.busy, m.ghAuth.legacy, m.ghAuth.actionErr, loadErrText
 }
 
 func (m *Model) ensureGitHubAuthStatus() {
@@ -126,8 +130,10 @@ func (m *Model) loadGitHubAuthStatus(force, discoverGH bool) {
 			}
 			return
 		}
+		var pollGen uint64
 		if err != nil {
 			m.ghAuth.loadErr = err
+			m.ghAuth.loaded = true
 		} else {
 			if !discoverGH && len(st.DefaultGH) == 0 && len(m.ghAuth.status.DefaultGH) > 0 && st.DefaultGHError == "" {
 				st.DefaultGH = m.ghAuth.status.DefaultGH
@@ -144,6 +150,7 @@ func (m *Model) loadGitHubAuthStatus(force, discoverGH bool) {
 			m.ghAuth.loaded = true
 			if st.WebLogin.InProgress() && !m.ghAuth.pollingWeb {
 				m.ghAuth.pollingWeb = true
+				pollGen = m.ghAuth.gen
 				startPoll = true
 			}
 		}
@@ -156,7 +163,7 @@ func (m *Model) loadGitHubAuthStatus(force, discoverGH bool) {
 			rcancel()
 		}
 		if startPoll {
-			go m.pollGitHubWebLogin()
+			go m.pollGitHubWebLogin(pollGen)
 		}
 		if m.Redraw != nil {
 			m.Redraw()
@@ -164,22 +171,52 @@ func (m *Model) loadGitHubAuthStatus(force, discoverGH bool) {
 	}()
 }
 
-func (m *Model) pollGitHubWebLogin() {
+func (m *Model) pollGitHubWebLogin(gen uint64) {
 	defer func() {
 		m.mu.Lock()
-		m.ghAuth.pollingWeb = false
+		if m.ghAuth.gen == gen {
+			m.ghAuth.pollingWeb = false
+		}
 		m.mu.Unlock()
 	}()
+	consecutiveErrs := 0
 	for {
 		time.Sleep(800 * time.Millisecond)
-		ctx, cancel := context.WithTimeout(context.Background(), refreshTimeout)
+		m.mu.Lock()
+		stale := m.ghAuth.gen != gen
+		m.mu.Unlock()
+		if stale {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 		st, err := m.client.GitHubAuth(ctx, false, false)
 		cancel()
 		if err != nil {
+			consecutiveErrs++
+			if consecutiveErrs < 3 {
+				continue
+			}
+			m.mu.Lock()
+			if m.ghAuth.gen == gen {
+				m.ghAuth.actionErr = err.Error()
+				if m.ghAuth.status.WebLogin.InProgress() {
+					m.ghAuth.status.WebLogin.State = gh.WebLoginFailed
+					m.ghAuth.status.WebLogin.Error = err.Error()
+				}
+			}
+			m.mu.Unlock()
+			if m.Redraw != nil {
+				m.Redraw()
+			}
 			return
 		}
+		consecutiveErrs = 0
 		completed := false
 		m.mu.Lock()
+		if m.ghAuth.gen != gen {
+			m.mu.Unlock()
+			return
+		}
 		if len(st.DefaultGH) == 0 && len(m.ghAuth.status.DefaultGH) > 0 && st.DefaultGHError == "" {
 			st.DefaultGH = m.ghAuth.status.DefaultGH
 		}
@@ -216,6 +253,8 @@ func (m *Model) runGitHubAuthMutation(clearToken bool, op func(context.Context) 
 		return
 	}
 	m.ghAuth.busy = true
+	m.ghAuth.loading = false
+	m.ghAuth.pollingWeb = false
 	m.ghAuth.actionErr = ""
 	m.ghAuth.gen++
 	m.mu.Unlock()
@@ -230,6 +269,7 @@ func (m *Model) runGitHubAuthMutation(clearToken bool, op func(context.Context) 
 		st, err := op(callCtx)
 
 		startPoll := false
+		var pollGen uint64
 		m.mu.Lock()
 		m.ghAuth.busy = false
 		if err != nil {
@@ -247,13 +287,14 @@ func (m *Model) runGitHubAuthMutation(clearToken bool, op func(context.Context) 
 		m.ghAuth.lastWebState = st.WebLogin.State
 		if st.WebLogin.InProgress() && !m.ghAuth.pollingWeb {
 			m.ghAuth.pollingWeb = true
+			pollGen = m.ghAuth.gen
 			startPoll = true
 		}
 		m.mu.Unlock()
 
 		m.syncConfigAfterGitHubMutation(callCtx)
 		if startPoll {
-			go m.pollGitHubWebLogin()
+			go m.pollGitHubWebLogin(pollGen)
 		}
 		return nil
 	})
@@ -282,7 +323,7 @@ func (m *Model) gitHubSourceBadge(source, mode string) (string, tone) {
 func (m *Model) renderGitHubAccountPanel(c *ui.Context, cfgSnap api.ConfigSnapshot) {
 	pal := pal(c)
 	m.ensureGitHubAuthStatus()
-	auth, loaded, discovering, busy, legacy, actionErr := m.gitHubAuthSnapshot()
+	auth, loaded, discovering, busy, legacy, actionErr, loadErrText := m.gitHubAuthSnapshot()
 
 	activeUser := cfgSnap.ActiveGitHubUser
 	if activeUser == "" {
@@ -329,6 +370,13 @@ func (m *Model) renderGitHubAccountPanel(c *ui.Context, cfgSnap api.ConfigSnapsh
 
 			if actionErr != "" {
 				ui.Text(c, actionErr).FontSize(12).TextColor(pal.Danger).MaxLines(3)
+			} else if loadErrText != "" {
+				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
+					ui.Text(c, loadErrText).FontSize(12).TextColor(pal.Danger).MaxLines(3).Grow(1)
+					if uiButtonSmall(c, m.Text("refresh"), btnSecondary).Disabled(busy).Clicked() {
+						m.loadGitHubAuthStatus(true, false)
+					}
+				})
 			} else if loaded && auth.IdentityError != "" {
 				ui.Text(c, auth.IdentityError).FontSize(12).TextColor(pal.Danger).MaxLines(3)
 			} else if loaded && auth.WebLogin.State == gh.WebLoginFailed && auth.WebLogin.Error != "" {

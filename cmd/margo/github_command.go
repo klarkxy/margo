@@ -172,15 +172,37 @@ func writeGitHubStatusOutput(st api.GitHubAuthStatus, jsonOut bool, stdout io.Wr
 	return 0
 }
 
-func saveOfflineDedicatedAccount(login, token string, writeSecret bool) error {
-	if writeSecret {
-		if err := secret.SetGitHub(login, token); err != nil {
-			return err
-		}
+func isLegacyService404(err error) bool {
+	var apiErr *api.Error
+	return errors.As(err, &apiErr) && apiErr.Status == http.StatusNotFound
+}
+
+func formatServiceAuthError(err error, redactToken string) string {
+	if isLegacyService404(err) {
+		return "running margo serve does not support in-app GitHub auth; restart margo serve and retry"
 	}
+	msg := err.Error()
+	if redactToken != "" {
+		msg = strings.ReplaceAll(msg, redactToken, "[redacted]")
+	}
+	return msg
+}
+
+func saveOfflineDedicatedAccount(login, token string, writeSecret bool) error {
 	cfg, rev, err := store.LoadConfigRevision()
 	if err != nil {
 		return err
+	}
+	var hadPrev bool
+	var prevTok string
+	if writeSecret {
+		if existing, gerr := secret.GetGitHub(login); gerr == nil {
+			hadPrev = true
+			prevTok = existing
+		}
+		if err := secret.SetGitHub(login, token); err != nil {
+			return err
+		}
 	}
 	switching := !strings.EqualFold(strings.TrimSpace(cfg.GitHub.User), login)
 	cfg.GitHub.User = login
@@ -188,8 +210,17 @@ func saveOfflineDedicatedAccount(login, token string, writeSecret bool) error {
 	if switching && cfg.Watch.AutoPost {
 		cfg.Watch.AutoPost = false
 	}
-	_, err = store.SaveConfigAtRevision(cfg, rev)
-	return err
+	if _, err = store.SaveConfigAtRevision(cfg, rev); err != nil {
+		if writeSecret {
+			if hadPrev {
+				_ = secret.SetGitHub(login, prevTok)
+			} else {
+				_ = secret.DeleteGitHub(login)
+			}
+		}
+		return err
+	}
+	return nil
 }
 
 func runGitHubStatus(args []string, stdout, stderr io.Writer) int {
@@ -203,7 +234,7 @@ func runGitHubStatus(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "unexpected argument %q\n", fs.Arg(0))
 		return 2
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
 	if client := discoverRunningService(ctx); client != nil {
@@ -211,7 +242,9 @@ func runGitHubStatus(args []string, stdout, stderr io.Writer) int {
 			return writeGitHubStatusOutput(st, *jsonOut, stdout)
 		}
 	}
-	st, err := offlineGitHubAuthStatus(ctx)
+	offlineCtx, offlineCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer offlineCancel()
+	st, err := offlineGitHubAuthStatus(offlineCtx)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -240,7 +273,7 @@ func runGitHubImport(args []string, stdout, stderr io.Writer) int {
 	if client := discoverRunningService(ctx); client != nil {
 		st, err := client.ImportDefaultGitHub(ctx, target)
 		if err != nil {
-			fmt.Fprintln(stderr, err)
+			fmt.Fprintln(stderr, formatServiceAuthError(err, ""))
 			return exitCode(err)
 		}
 		return writeGitHubStatusOutput(st, *jsonOut, stdout)
@@ -323,7 +356,7 @@ func runGitHubLogin(args []string, stdin io.Reader, stdout, stderr io.Writer) in
 	if client := discoverRunningService(ctx); client != nil {
 		st, err := client.LoginGitHubToken(ctx, token)
 		if err != nil {
-			fmt.Fprintln(stderr, strings.ReplaceAll(err.Error(), token, "[redacted]"))
+			fmt.Fprintln(stderr, formatServiceAuthError(err, token))
 			return exitCode(err)
 		}
 		return writeGitHubStatusOutput(st, *jsonOut, stdout)
@@ -372,7 +405,7 @@ func runGitHubUse(args []string, stdout, stderr io.Writer) int {
 	if client := discoverRunningService(ctx); client != nil {
 		st, err := client.SelectGitHubAccount(ctx, target)
 		if err != nil {
-			fmt.Fprintln(stderr, err)
+			fmt.Fprintln(stderr, formatServiceAuthError(err, ""))
 			return exitCode(err)
 		}
 		return writeGitHubStatusOutput(st, *jsonOut, stdout)
@@ -434,6 +467,10 @@ func runGitHubLogout(args []string, stdout, stderr io.Writer) int {
 	target := ""
 	if fs.NArg() == 1 {
 		target = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(fs.Arg(0)), "@"))
+		if target == "" {
+			fmt.Fprintln(stderr, "GitHub login must not be empty")
+			return 2
+		}
 	} else {
 		cfg, err := store.LoadConfig()
 		if err != nil {
@@ -452,29 +489,38 @@ func runGitHubLogout(args []string, stdout, stderr io.Writer) int {
 	if client := discoverRunningService(ctx); client != nil {
 		st, err := client.DeleteGitHubAccount(ctx, target)
 		if err != nil {
-			fmt.Fprintln(stderr, err)
+			fmt.Fprintln(stderr, formatServiceAuthError(err, ""))
 			return exitCode(err)
 		}
 		return writeGitHubStatusOutput(st, *jsonOut, stdout)
 	}
 
-	if err := secret.DeleteGitHub(target); err != nil && !errors.Is(err, secret.ErrNotFound) {
-		fmt.Fprintln(stderr, err)
-		return 1
-	}
 	cfg, rev, err := store.LoadConfigRevision()
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
+	var hadPrev bool
+	var prevTok string
+	if existing, gerr := secret.GetGitHub(target); gerr == nil {
+		hadPrev = true
+		prevTok = existing
+	}
+	if err := secret.DeleteGitHub(target); err != nil && !errors.Is(err, secret.ErrNotFound) {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
 	cfg.GitHub.Accounts = store.RemoveGitHubAccount(cfg.GitHub.Accounts, target)
-	if strings.EqualFold(strings.TrimSpace(cfg.GitHub.User), target) {
+	if target != "" && strings.EqualFold(strings.TrimSpace(cfg.GitHub.User), target) {
 		cfg.GitHub.User = ""
 		if cfg.Watch.AutoPost {
 			cfg.Watch.AutoPost = false
 		}
 	}
 	if _, err := store.SaveConfigAtRevision(cfg, rev); err != nil {
+		if hadPrev {
+			_ = secret.SetGitHub(target, prevTok)
+		}
 		fmt.Fprintln(stderr, err)
 		return 1
 	}

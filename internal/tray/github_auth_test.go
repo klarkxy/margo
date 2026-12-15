@@ -351,7 +351,7 @@ func TestPublishSettingsGitHubAuthDegradesCleanlyOnLegacyService404(t *testing.T
 	}
 	tester := ui.NewTester(m.View, 1180, 760)
 	waitTrayCondition(t, tester, func() bool {
-		_, loaded, _, _, legacy, _ := m.gitHubAuthSnapshot()
+		_, loaded, _, _, legacy, _, _ := m.gitHubAuthSnapshot()
 		return loaded && legacy
 	})
 	tester.Frame()
@@ -367,6 +367,9 @@ func TestGitHubAuthVisualShot(t *testing.T) {
 	dir := os.Getenv("MARGO_SHOTS")
 	if dir == "" {
 		t.Skip()
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
 	}
 	cfg := store.DefaultConfig()
 	cfg.GitHub = store.GitHubConfig{User: "margo-reviewer", Accounts: []string{"margo-reviewer", "klarkxy"}}
@@ -464,5 +467,31 @@ func TestSyncConfigAfterGitHubMutationClearsCfgSaveTip(t *testing.T) {
 	}
 	if gotSnapRev != "current" {
 		t.Fatalf("configSnap.Revision = %q, want current", gotSnapRev)
+	}
+}
+
+func TestPublishSettingsGitHubAuthLoadErrorStopsRedrawStorm(t *testing.T) {
+	f := &ghAuthFakeClient{
+		fakeClient: &fakeClient{
+			status: api.Status{Language: "en", Version: "test", APIVersion: api.APIVersion},
+			cfg:    store.DefaultConfig(),
+			hasCfg: true,
+		},
+		authErr: errors.New("daemon unavailable"),
+	}
+	m := NewModel(f)
+	m.SetActivePage(PageConfig)
+	m.SetConfigSubPage(ConfigSubPublish)
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	tester := ui.NewTester(m.View, 1180, 760)
+	waitTrayCondition(t, tester, func() bool {
+		_, loaded, _, _, _, _, loadErr := m.gitHubAuthSnapshot()
+		return loaded && strings.Contains(loadErr, "daemon unavailable")
+	})
+	tester.Frame()
+	if !tester.HasText("daemon unavailable") {
+		t.Fatalf("expected load error rendered in panel, texts=%v", tester.Texts())
 	}
 }
