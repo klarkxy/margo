@@ -323,3 +323,95 @@ func TestVerifiedIdentityDoesNotCacheTransientFailure(t *testing.T) {
 		t.Fatalf("second call = (%q, %q), want recovered-user", login, errText)
 	}
 }
+
+func TestDeleteGitHubAccountIgnoresMissingKeyringSecret(t *testing.T) {
+	secret.UseMemoryForTest(t)
+	harness := enginetest.New(t, enginetest.Options{})
+
+	initial := store.DefaultConfig()
+	initial.GitHub = store.GitHubConfig{User: "gh-only", Accounts: []string{"gh-only"}}
+	initial.Watch.AutoPost = true
+	if err := store.SaveConfig(initial); err != nil {
+		t.Fatal(err)
+	}
+	h := NewServer(Backend{
+		Engine: harness.Engine,
+		NewGitHub: func(_ context.Context, user string) (*gh.Client, error) {
+			return &gh.Client{User: user, Token: "tok-default"}, nil
+		},
+	})
+	addr, stop, err := Listen(context.Background(), h, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	client := NewClient("http://"+addr, h.token)
+
+	// gh-only has no keyring entry; DELETE must ignore secret.ErrNotFound and remove it cleanly.
+	st, err := client.DeleteGitHubAccount(context.Background(), "gh-only")
+	if err != nil {
+		t.Fatalf("DeleteGitHubAccount(gh-only) failed: %v", err)
+	}
+	if st.Mode != "default" || len(st.Accounts) != 0 {
+		t.Fatalf("post-delete status = %+v, want default mode with empty accounts", st)
+	}
+	after, err := store.LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.GitHub.User != "" || len(after.GitHub.Accounts) != 0 || after.Watch.AutoPost {
+		t.Fatalf("post-delete config = %+v, want cleared user/accounts and AutoPost=false", after)
+	}
+}
+
+func TestPutConfigResetsAutoPostWhenActivatingFromNilClient(t *testing.T) {
+	secret.UseMemoryForTest(t)
+	harness := enginetest.New(t, enginetest.Options{})
+	if err := secret.SetGitHub("bot-new", "gho_bot_new"); err != nil {
+		t.Fatal(err)
+	}
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/user" {
+			writeJSON(w, http.StatusOK, map[string]string{"login": "bot-new"})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer ghSrv.Close()
+
+	initial := store.DefaultConfig()
+	initial.GitHub.User = "bot-new"
+	initial.Watch.AutoPost = true
+	if err := store.SaveConfig(initial); err != nil {
+		t.Fatal(err)
+	}
+	h := NewServer(Backend{
+		Engine: harness.Engine,
+		GitHub: nil,
+		NewGitHub: func(_ context.Context, user string) (*gh.Client, error) {
+			return &gh.Client{User: user, Token: "gho_bot_new", BaseURL: ghSrv.URL, HTTP: ghSrv.Client()}, nil
+		},
+	})
+	addr, stop, err := Listen(context.Background(), h, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	client := NewClient("http://"+addr, h.token)
+
+	snap, err := client.Config(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap.Config.Language = "en"
+	updated, err := client.SaveConfig(context.Background(), snap.Config, snap.Revision)
+	if err != nil {
+		t.Fatalf("SaveConfig failed: %v", err)
+	}
+	if updated.Config.Watch.AutoPost {
+		t.Fatalf("expected Watch.AutoPost reset to false when activating dedicated user from nil client")
+	}
+	if cur := h.currentGitHub(); cur == nil || cur.User != "bot-new" {
+		t.Fatalf("expected live client swapped to bot-new, got %+v", cur)
+	}
+}

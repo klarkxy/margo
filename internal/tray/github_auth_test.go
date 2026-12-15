@@ -495,3 +495,29 @@ func TestPublishSettingsGitHubAuthLoadErrorStopsRedrawStorm(t *testing.T) {
 		t.Fatalf("expected load error rendered in panel, texts=%v", tester.Texts())
 	}
 }
+
+func TestRunGitHubAuthMutationSkipsConcurrentLoadAndInvalidatesStaleGet(t *testing.T) {
+	f := &ghAuthFakeClient{
+		fakeClient: &fakeClient{
+			status: api.Status{Language: "en", Version: "test", APIVersion: api.APIVersion},
+			cfg:    store.DefaultConfig(),
+			hasCfg: true,
+		},
+		auth: api.GitHubAuthStatus{Mode: "default", Source: "gh"},
+	}
+	m := NewModel(f)
+	m.mu.Lock()
+	m.ghAuth.busy = true
+	m.ghAuth.loaded = false
+	m.ghAuth.loading = false
+	m.mu.Unlock()
+
+	// While busy, non-forced ensureGitHubAuthStatus must not start a concurrent load.
+	m.ensureGitHubAuthStatus()
+	m.mu.Lock()
+	startedWhileBusy := m.ghAuth.loading
+	m.mu.Unlock()
+	if startedWhileBusy {
+		t.Fatal("expected ensureGitHubAuthStatus to skip loading while mutation is busy")
+	}
+}

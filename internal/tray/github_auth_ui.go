@@ -81,7 +81,7 @@ func (m *Model) loadGitHubAuthStatus(force, discoverGH bool) {
 		m.mu.Unlock()
 		return
 	}
-	if !force && !discoverGH && (m.ghAuth.loaded || m.ghAuth.loading) {
+	if !force && !discoverGH && (m.ghAuth.loaded || m.ghAuth.loading || m.ghAuth.busy) {
 		m.mu.Unlock()
 		return
 	}
@@ -280,6 +280,7 @@ func (m *Model) runGitHubAuthMutation(clearToken bool, op func(context.Context) 
 		if len(st.DefaultGH) == 0 && len(m.ghAuth.status.DefaultGH) > 0 && st.DefaultGHError == "" {
 			st.DefaultGH = m.ghAuth.status.DefaultGH
 		}
+		m.ghAuth.gen++
 		m.ghAuth.status = st
 		m.ghAuth.loaded = true
 		m.ghAuth.loadErr = nil

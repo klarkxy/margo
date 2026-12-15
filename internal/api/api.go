@@ -1018,7 +1018,13 @@ func NewServer(b Backend) *Handler {
 			return
 		}
 		if (h.onGitHubChanged != nil || h.newGitHub != nil) && next.Watch.AutoPost {
-			if cur := h.currentGitHub(); cur != nil && !strings.EqualFold(strings.TrimSpace(cur.User), strings.TrimSpace(next.GitHub.User)) {
+			cur := h.currentGitHub()
+			prevUser := strings.TrimSpace(previous.GitHub.User)
+			if cur != nil {
+				prevUser = strings.TrimSpace(cur.User)
+			}
+			nextUser := strings.TrimSpace(next.GitHub.User)
+			if !strings.EqualFold(prevUser, nextUser) || (cur == nil && nextUser != "") {
 				next.Watch.AutoPost = false
 			}
 		}

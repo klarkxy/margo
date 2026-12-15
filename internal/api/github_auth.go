@@ -133,6 +133,8 @@ func (h *Handler) tryApplyConfiguredGitHub(ctx context.Context, ghCfg store.GitH
 	if h.onGitHubChanged == nil && h.newGitHub == nil {
 		return
 	}
+	h.authOpMu.Lock()
+	defer h.authOpMu.Unlock()
 	target := strings.TrimSpace(ghCfg.User)
 	cur := h.currentGitHub()
 	if cur != nil && strings.EqualFold(strings.TrimSpace(cur.User), target) {
@@ -601,7 +603,13 @@ func (h *Handler) registerGitHubAuth(configFile *ConfigFile) {
 			return
 		}
 		h.authOpMu.Lock()
-		if derr := secret.DeleteGitHub(targetLogin); derr != nil {
+		var hadPrevSecret bool
+		var prevSecret string
+		if existing, gerr := secret.GetGitHub(targetLogin); gerr == nil {
+			hadPrevSecret = true
+			prevSecret = existing
+		}
+		if derr := secret.DeleteGitHub(targetLogin); derr != nil && !errors.Is(derr, secret.ErrNotFound) {
 			h.authOpMu.Unlock()
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{
 				"error": "could not delete the GitHub token from the OS credential store: " + llm.SanitizeErrorText(derr.Error()),
@@ -619,6 +627,9 @@ func (h *Handler) registerGitHubAuth(configFile *ConfigFile) {
 				}
 			}
 		})
+		if serr != nil && hadPrevSecret {
+			_ = secret.SetGitHub(targetLogin, prevSecret)
+		}
 		if serr == nil && wasActive {
 			verifyCtx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
 			client, cerr := h.buildClientForUser(verifyCtx, "")
