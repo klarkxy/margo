@@ -27,6 +27,7 @@ type githubLabels struct {
 	recheckOpen          string
 	recheckUnclear       string
 	originalComment      string
+	resolved             string
 	rebutted             string
 	summaryFormat        string
 	summarySinceFormat   string
@@ -48,6 +49,7 @@ func labelsFor(language string) githubLabels {
 			recheckOpen:          "未解决",
 			recheckUnclear:       "待确认",
 			originalComment:      "原评论",
+			resolved:             "已解决",
 			rebutted:             "已核实的反驳",
 			summaryFormat:        "Margo 审查 %s：%d 条意见，其中 %d 条为行内评论；%d 条已解决。",
 			summarySinceFormat:   "Margo 审查 %s（增量复核自 `%s`）：%d 条意见，其中 %d 条为行内评论；%d 条已解决。",
@@ -66,6 +68,7 @@ func labelsFor(language string) githubLabels {
 			recheckOpen:          "未解決",
 			recheckUnclear:       "要確認",
 			originalComment:      "元のコメント",
+			resolved:             "解決済み",
 			rebutted:             "検証済みの反論",
 			summaryFormat:        "Margo による %s のレビュー：%d 件の指摘（うちインライン %d 件）、%d 件解決済み。",
 			summarySinceFormat:   "Margo による %s のレビュー（`%s` からの差分）：%d 件の指摘（うちインライン %d 件）、%d 件解決済み。",
@@ -84,6 +87,7 @@ func labelsFor(language string) githubLabels {
 			recheckOpen:          "Open",
 			recheckUnclear:       "Unclear",
 			originalComment:      "Original comment",
+			resolved:             "Resolved",
 			rebutted:             "Verified rebuttals",
 			summaryFormat:        "Margo review of %s: %d findings, %d inline comments; %d resolved.",
 			summarySinceFormat:   "Margo review of %s (incremental since `%s`): %d findings, %d inline comments; %d resolved.",
@@ -1042,12 +1046,16 @@ func GitHubReview(d store.Draft, drop map[string]bool, commentIDs map[string]int
 		}
 		sections = append(sections, "## "+labels.nonInline+"\n\n"+strings.Join(parts, "\n\n"))
 	}
-	var resolvedBody []string
+	var resolvedBody strings.Builder
 	var rebuttedBody strings.Builder
 	prURL := recheckPRURL(d)
 	for _, recheck := range d.Rechecks {
 		if recheck.Status == finding.RecheckResolved && commentIDs[recheck.ID] == 0 {
-			resolvedBody = append(resolvedBody, fmt.Sprintf("- **%s** (`%s`): %s", recheck.Title, recheck.Path, recheck.Note))
+			if resolvedBody.Len() == 0 {
+				fmt.Fprintf(&resolvedBody, "## %s\n", labels.resolved)
+			}
+			fmt.Fprintf(&resolvedBody, "\n- **%s**", escapeRecheckText(recheck.Title))
+			writeRecheckDetails(&resolvedBody, recheck, 0, prURL, labels)
 		}
 		if recheck.Status == finding.RecheckRebutted {
 			if rebuttedBody.Len() == 0 {
@@ -1057,15 +1065,8 @@ func GitHubReview(d store.Draft, drop map[string]bool, commentIDs map[string]int
 			writeRecheckDetails(&rebuttedBody, recheck, commentIDs[recheck.ID], prURL, labels)
 		}
 	}
-	if len(resolvedBody) > 0 {
-		title := "Resolved"
-		switch d.Language {
-		case "zh":
-			title = "已解决"
-		case "ja":
-			title = "解決済み"
-		}
-		sections = append(sections, "## "+title+"\n\n"+strings.Join(resolvedBody, "\n"))
+	if resolvedBody.Len() > 0 {
+		sections = append(sections, resolvedBody.String())
 	}
 	if rebuttedBody.Len() > 0 {
 		sections = append(sections, rebuttedBody.String())
