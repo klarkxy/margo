@@ -541,8 +541,8 @@ func (m *Model) assessmentCard(c *ui.Context, draft store.Draft) {
 	}
 	verdict := strings.ToLower(strings.TrimSpace(draft.Assessment.Verdict))
 	hasVerdict := verdict == sink.VerdictApproved || verdict == sink.VerdictNeedsDecision || verdict == sink.VerdictChangesRequested
-	summary := sink.SanitizeAssessmentSummary(draft.Assessment.Summary)
-	direction := sink.SanitizeAssessmentDirection(draft.Assessment.Direction)
+	summary := sink.SanitizeAssessmentSummaryText(draft.Assessment.Summary)
+	direction := sink.SanitizeAssessmentDirectionText(draft.Assessment.Direction)
 	if summary == "" && direction == "" && !hasVerdict {
 		return
 	}

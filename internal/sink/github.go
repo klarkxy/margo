@@ -7,6 +7,8 @@ import (
 	"path"
 	"sort"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/gh"
@@ -170,14 +172,22 @@ func Verdict(d store.Draft, drop map[string]bool) string {
 }
 
 func SanitizeAssessmentSummary(raw string) string {
-	return sanitizeAssessmentText(raw, false)
+	return sanitizeAssessmentText(raw, false, true)
 }
 
 func SanitizeAssessmentDirection(raw string) string {
-	return sanitizeAssessmentText(raw, true)
+	return sanitizeAssessmentText(raw, true, true)
 }
 
-func sanitizeAssessmentText(raw string, allowBullets bool) string {
+func SanitizeAssessmentSummaryText(raw string) string {
+	return sanitizeAssessmentText(raw, false, false)
+}
+
+func SanitizeAssessmentDirectionText(raw string) string {
+	return sanitizeAssessmentText(raw, true, false)
+}
+
+func sanitizeAssessmentText(raw string, allowBullets, escapeHTML bool) string {
 	raw = strings.ReplaceAll(strings.ReplaceAll(raw, "\r\n", "\n"), "\r", "\n")
 	if strings.TrimSpace(raw) == "" {
 		return ""
@@ -195,8 +205,16 @@ func sanitizeAssessmentText(raw string, allowBullets bool) string {
 		bullet := ""
 		stripLineStructure := func(in string) (string, bool) {
 			in = strings.TrimSpace(in)
-			for strings.HasPrefix(in, ">") {
-				in = strings.TrimSpace(in[1:])
+			for {
+				if strings.HasPrefix(in, ">") {
+					in = strings.TrimSpace(in[1:])
+					continue
+				}
+				if strings.HasPrefix(in, "&gt;") {
+					in = strings.TrimSpace(in[len("&gt;"):])
+					continue
+				}
+				break
 			}
 			if in == "" || isHorizontalRuleLine(in) || isFenceDelimiterLine(in) || isRefLinkDefinitionLine(in) {
 				return "", false
@@ -223,7 +241,7 @@ func sanitizeAssessmentText(raw string, allowBullets bool) string {
 		if !keep {
 			continue
 		}
-		line = strings.TrimSpace(sanitizeInlineAssessmentSegment(line))
+		line = strings.TrimSpace(sanitizeInlineAssessmentSegment(line, escapeHTML))
 		line, keep = stripLineStructure(line)
 		if !keep {
 			continue
@@ -320,8 +338,35 @@ func findExactBacktickFence(s string, ticks int) int {
 	return -1
 }
 
-func sanitizeInlineAssessmentSegment(line string) string {
+func maxBacktickRun(s string) int {
+	maxRun, run := 0, 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == '`' {
+			run++
+			if run > maxRun {
+				maxRun = run
+			}
+		} else {
+			run = 0
+		}
+	}
+	return maxRun
+}
+
+func writeSanitizedSegment(out *strings.Builder, seg string, lastWasBacktick *bool) {
+	if seg == "" {
+		return
+	}
+	if *lastWasBacktick && seg[0] == '`' {
+		out.WriteByte(' ')
+	}
+	out.WriteString(seg)
+	*lastWasBacktick = seg[len(seg)-1] == '`'
+}
+
+func sanitizeInlineAssessmentSegment(line string, escapeHTML bool) string {
 	var out strings.Builder
+	lastWasBacktick := false
 	i := 0
 	for i < len(line) {
 		if line[i] == '`' {
@@ -329,16 +374,26 @@ func sanitizeInlineAssessmentSegment(line string) string {
 			for i+ticks < len(line) && line[i+ticks] == '`' {
 				ticks++
 			}
-			fence := line[i : i+ticks]
 			end := findExactBacktickFence(line[i+ticks:], ticks)
 			if end >= 0 {
 				code := line[i+ticks : i+ticks+end]
 				code = stripURLSchemes(code)
-				code = strings.ReplaceAll(code, "<!--", "&lt;!--")
-				code = strings.ReplaceAll(code, "-->", "--&gt;")
-				out.WriteString(fence)
-				out.WriteString(code)
-				out.WriteString(fence)
+				if escapeHTML {
+					code = strings.ReplaceAll(code, "<!--", "&lt;!--")
+					code = strings.ReplaceAll(code, "-->", "--&gt;")
+				} else {
+					code = stripHTMLComments(code)
+				}
+				if strings.TrimSpace(code) == "" {
+					i += ticks + end + ticks
+					continue
+				}
+				fenceLen := max(ticks, maxBacktickRun(code)+1)
+				fence := strings.Repeat("`", fenceLen)
+				if strings.HasPrefix(code, "`") || strings.HasSuffix(code, "`") {
+					code = " " + code + " "
+				}
+				writeSanitizedSegment(&out, fence+code+fence, &lastWasBacktick)
 				i += ticks + end + ticks
 				continue
 			}
@@ -355,16 +410,33 @@ func sanitizeInlineAssessmentSegment(line string) string {
 			plain = line[i : i+nextTick]
 			i += nextTick
 		}
-		out.WriteString(sanitizePlainAssessmentProse(plain))
+		writeSanitizedSegment(&out, sanitizePlainAssessmentProse(plain, escapeHTML), &lastWasBacktick)
 	}
 	return out.String()
 }
 
-func sanitizePlainAssessmentProse(s string) string {
+func stripHTMLComments(s string) string {
+	for {
+		start := strings.Index(s, "<!--")
+		if start < 0 {
+			return s
+		}
+		end := strings.Index(s[start+4:], "-->")
+		if end < 0 {
+			return s[:start] + s[start+4:]
+		}
+		s = joinStrippedURLParts(s[:start], s[start+4+end+3:])
+	}
+}
+
+func sanitizePlainAssessmentProse(s string, escapeHTML bool) string {
+	s = stripHTMLComments(s)
 	s = stripMarkdownLinksAndImages(s)
 	s = stripBareURLs(s)
-	s = strings.ReplaceAll(s, "<", "&lt;")
-	s = strings.ReplaceAll(s, ">", "&gt;")
+	if escapeHTML {
+		s = strings.ReplaceAll(s, "<", "&lt;")
+		s = strings.ReplaceAll(s, ">", "&gt;")
+	}
 	return s
 }
 
@@ -435,8 +507,28 @@ var assessmentURLPrefixes = []string{
 	"data:",
 }
 
-func isURLBoundary(b byte) bool {
-	return strings.ContainsRune(" \t\n\r([<\"',;:", rune(b))
+func isCJKRune(r rune) bool {
+	return unicode.In(r, unicode.Han, unicode.Hiragana, unicode.Katakana, unicode.Hangul)
+}
+
+func isURLStartBoundaryRune(r rune) bool {
+	if r == utf8.RuneError {
+		return false
+	}
+	if r < utf8.RuneSelf {
+		return strings.ContainsRune(" \t\n\r([<\"',;:", r)
+	}
+	return unicode.IsSpace(r) || unicode.IsPunct(r) || unicode.IsSymbol(r) || isCJKRune(r)
+}
+
+func isURLEndBoundaryRune(r rune) bool {
+	if r == utf8.RuneError {
+		return false
+	}
+	if r < utf8.RuneSelf {
+		return strings.ContainsRune(" \t\n\r,;:)\"'>]", r)
+	}
+	return unicode.IsSpace(r) || unicode.IsPunct(r) || unicode.IsSymbol(r) || isCJKRune(r)
 }
 
 func toLowerASCII(b byte) byte {
@@ -469,21 +561,61 @@ func indexFoldASCII(s, prefix string, from int) int {
 }
 
 func isURLPrefixMatch(s, prefix string, idx int) bool {
-	if idx > 0 && !isURLBoundary(s[idx-1]) {
-		return false
+	if idx > 0 {
+		prev, _ := utf8.DecodeLastRuneInString(s[:idx])
+		if !isURLStartBoundaryRune(prev) {
+			return false
+		}
 	}
-	// Colon-only schemes (e.g. data:, javascript:, mailto:) must be followed
-	// by a non-whitespace URI payload so prose like "JavaScript: ..." stays intact.
+	// Schemes without "://" (e.g. data:, javascript:, mailto:, www.) must be
+	// followed by a non-boundary URI payload so prose like "JavaScript: ..." stays intact.
 	if !strings.HasSuffix(prefix, "://") {
 		after := idx + len(prefix)
-		if after >= len(s) || strings.ContainsRune(" \t\n\r,;:)\"'>]", rune(s[after])) {
+		if after >= len(s) {
+			return false
+		}
+		next, _ := utf8.DecodeRuneInString(s[after:])
+		if isURLEndBoundaryRune(next) {
 			return false
 		}
 	}
 	return true
 }
 
+func joinStrippedURLParts(left, right string) string {
+	left = strings.TrimRight(left, " \t")
+	right = strings.TrimLeft(right, " \t")
+	if left == "" {
+		return right
+	}
+	if right == "" {
+		return left
+	}
+	lastLeft, _ := utf8.DecodeLastRuneInString(left)
+	firstRight, _ := utf8.DecodeRuneInString(right)
+	if strings.ContainsRune("([（【「『《“", lastLeft) || strings.ContainsRune(",.;:!?)]，。；：！？）】」』》、”", firstRight) {
+		return left + right
+	}
+	return left + " " + right
+}
+
+func scanURLEnd(s string, start int) int {
+	end := start
+	for end < len(s) {
+		r, width := utf8.DecodeRuneInString(s[end:])
+		if isURLEndBoundaryRune(r) {
+			break
+		}
+		end += width
+	}
+	return end
+}
+
 func stripBareURLs(s string) string {
+	hadLeadingSpace := len(s) > 0 && (s[0] == ' ' || s[0] == '\t')
+	hadTrailingSpace := len(s) > 0 && (s[len(s)-1] == ' ' || s[len(s)-1] == '\t')
+	stripped := false
+
 	for _, prefix := range assessmentURLPrefixes {
 		searchFrom := 0
 		for {
@@ -495,12 +627,9 @@ func stripBareURLs(s string) string {
 				searchFrom = idx + len(prefix)
 				continue
 			}
-			end := idx + len(prefix)
-			for end < len(s) && !strings.ContainsRune(" \t\n\r,;:)\"'>]", rune(s[end])) {
-				end++
-			}
-			s = strings.TrimSpace(s[:idx]) + " " + strings.TrimSpace(s[end:])
-			s = strings.TrimSpace(s)
+			end := scanURLEnd(s, idx+len(prefix))
+			s = joinStrippedURLParts(s[:idx], s[end:])
+			stripped = true
 			searchFrom = 0
 		}
 	}
@@ -515,13 +644,25 @@ func stripBareURLs(s string) string {
 			searchFrom = idx + 4
 			continue
 		}
-		end := idx + 4
-		for end < len(s) && !strings.ContainsRune(" \t\n\r,;:)\"'>]", rune(s[end])) {
-			end++
-		}
-		s = strings.TrimSpace(s[:idx]) + " " + strings.TrimSpace(s[end:])
-		s = strings.TrimSpace(s)
+		end := scanURLEnd(s, idx+4)
+		s = joinStrippedURLParts(s[:idx], s[end:])
+		stripped = true
 		searchFrom = 0
+	}
+	if !stripped {
+		return s
+	}
+	if s == "" {
+		if hadLeadingSpace || hadTrailingSpace {
+			return " "
+		}
+		return ""
+	}
+	if hadLeadingSpace && s[0] != ' ' {
+		s = " " + s
+	}
+	if hadTrailingSpace && s[len(s)-1] != ' ' {
+		s += " "
 	}
 	return s
 }

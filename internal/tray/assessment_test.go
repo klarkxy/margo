@@ -22,8 +22,8 @@ func TestDetailViewRendersAssessmentCardForZeroFindingDraft(t *testing.T) {
 	d.Findings = nil
 	d.Assessment = &finding.Assessment{
 		Verdict:   finding.AssessmentNeedsDecision,
-		Summary:   "核验了 `internal/review/run.go` 与 `internal/sink/github.go` 的评估链路。",
-		Direction: "建议确认是否保留单组快速路径上的方向评估输出。",
+		Summary:   "核验了 `internal/review/run.go` (planner -> reviewer) 与 `internal/sink/github.go` 的评估链路。",
+		Direction: "建议确认在分组数 < 上限时是否保留单组快速路径上的方向评估输出。",
 	}
 	pr := testPRView("klarkxy/margo", 206)
 	pr.Head = d.HeadSHA
@@ -40,12 +40,12 @@ func TestDetailViewRendersAssessmentCardForZeroFindingDraft(t *testing.T) {
 	}
 	m.Select("klarkxy/margo", 206)
 	var texts []string
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	for {
 		groups := m.Groups()
 		detailView := ui.NewTester(func(c *ui.Context) { m.detail(c, groups, groups) }, 900, 600)
 		texts = detailView.Texts()
-		if detailView.HasText("方向评估") || time.Now().After(deadline) {
+		if (detailView.HasText("审查摘要") && detailView.HasText("方向评估")) || time.Now().After(deadline) {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
@@ -55,11 +55,16 @@ func TestDetailViewRendersAssessmentCardForZeroFindingDraft(t *testing.T) {
 		"审查摘要",
 		"需要决定",
 		"方向评估",
-		"核验了 `internal/review/run.go` 与 `internal/sink/github.go` 的评估链路。",
-		"建议确认是否保留单组快速路径上的方向评估输出。",
+		"核验了 `internal/review/run.go` (planner -> reviewer) 与 `internal/sink/github.go` 的评估链路。",
+		"建议确认在分组数 < 上限时是否保留单组快速路径上的方向评估输出。",
 	} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("detail view missing %q in texts:\n%s", want, joined)
+		}
+	}
+	for _, entity := range []string{"&lt;", "&gt;"} {
+		if strings.Contains(joined, entity) {
+			t.Fatalf("detail view leaked HTML entity %q in texts:\n%s", entity, joined)
 		}
 	}
 }
@@ -88,12 +93,12 @@ func TestDetailViewRendersVerdictOnlyAssessmentCard(t *testing.T) {
 	}
 	m.Select("klarkxy/margo", 206)
 	var texts []string
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	for {
 		groups := m.Groups()
 		detailView := ui.NewTester(func(c *ui.Context) { m.detail(c, groups, groups) }, 900, 600)
 		texts = detailView.Texts()
-		if detailView.HasText("需要决定") || time.Now().After(deadline) {
+		if (detailView.HasText("审查摘要") && detailView.HasText("需要决定")) || time.Now().After(deadline) {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)

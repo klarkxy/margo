@@ -51,8 +51,8 @@ func AssessmentTerminal(a *finding.Assessment) string {
 	if a == nil {
 		return ""
 	}
-	summary := SanitizeAssessmentSummary(a.Summary)
-	direction := SanitizeAssessmentDirection(a.Direction)
+	summary := SanitizeAssessmentSummaryText(a.Summary)
+	direction := SanitizeAssessmentDirectionText(a.Direction)
 	verdict := strings.ToLower(strings.TrimSpace(a.Verdict))
 	if verdict == "" && summary == "" && direction == "" {
 		return ""

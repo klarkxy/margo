@@ -176,14 +176,14 @@ func TestAssessmentSanitizerStripsUntrustedHTMLURLsHeadersAndRules(t *testing.T)
 func TestMarkdownAndAssessmentTerminalIncludeAssessment(t *testing.T) {
 	a := &finding.Assessment{
 		Verdict:   finding.AssessmentNeedsDecision,
-		Summary:   "Verified `internal/review/run.go` checkpoint wiring.",
-		Direction: "Evaluate whether `MaxGroups` needs a separate knob.",
+		Summary:   "Verified `internal/review/run.go` planner -> reviewer flow (count < maxGroups).",
+		Direction: "Evaluate whether `MaxGroups` (n > 1) needs a separate knob.",
 	}
 	md := Markdown(nil, Metadata{Model: "deepseek-chat", Assessment: a})
 	for _, want := range []string{
 		"Direction verdict: `needs-decision`",
-		"Verified `internal/review/run.go` checkpoint wiring.",
-		"## Direction assessment\n\nEvaluate whether `MaxGroups` needs a separate knob.",
+		"Verified `internal/review/run.go` planner -&gt; reviewer flow (count &lt; maxGroups).",
+		"## Direction assessment\n\nEvaluate whether `MaxGroups` (n &gt; 1) needs a separate knob.",
 	} {
 		if !strings.Contains(md, want) {
 			t.Fatalf("Markdown missing %q:\n%s", want, md)
@@ -192,11 +192,16 @@ func TestMarkdownAndAssessmentTerminalIncludeAssessment(t *testing.T) {
 	term := AssessmentTerminal(a)
 	for _, want := range []string{
 		"Direction verdict: needs-decision",
-		"Summary: Verified `internal/review/run.go` checkpoint wiring.",
-		"Direction assessment:\n  Evaluate whether `MaxGroups` needs a separate knob.",
+		"Summary: Verified `internal/review/run.go` planner -> reviewer flow (count < maxGroups).",
+		"Direction assessment:\n  Evaluate whether `MaxGroups` (n > 1) needs a separate knob.",
 	} {
 		if !strings.Contains(term, want) {
 			t.Fatalf("AssessmentTerminal missing %q:\n%s", want, term)
+		}
+	}
+	for _, entity := range []string{"&lt;", "&gt;"} {
+		if strings.Contains(term, entity) {
+			t.Fatalf("AssessmentTerminal leaked HTML entity %q:\n%s", entity, term)
 		}
 	}
 }
@@ -273,5 +278,32 @@ func TestAssessmentSanitizerUnicodeCaseFoldBoundariesAndFences(t *testing.T) {
 		if strings.TrimSpace(line) == "-" || strings.TrimSpace(line) == "=" {
 			t.Fatalf("setext underline line survived:\n%s", fenced)
 		}
+	}
+}
+
+func TestAssessmentSanitizerCJKBoundariesAndBacktickCoalescing(t *testing.T) {
+	// CJK / fullwidth punctuation before and after bare URLs must strip the URL without truncating trailing CJK prose.
+	cjk := SanitizeAssessmentSummary("请参考https://evil.example/a，以及（www.evil.example/b）和リンク：mailto:a@b.com、后续中文完整保留。")
+	for _, forbidden := range []string{"https://", "evil.example", "www.", "mailto:"} {
+		if strings.Contains(cjk, forbidden) {
+			t.Fatalf("CJK sanitizer retained external link %q:\n%s", forbidden, cjk)
+		}
+	}
+	for _, want := range []string{"请参考", "以及", "后续中文完整保留。"} {
+		if !strings.Contains(cjk, want) {
+			t.Fatalf("CJK sanitizer truncated legitimate text %q:\n%s", want, cjk)
+		}
+	}
+
+	// Empty scheme-only code spans and stripped prose between adjacent code spans must not coalesce backticks or leak raw HTML.
+	coalesced := SanitizeAssessmentSummary("`https://` ``a`` https://evil.example `<img src=//evil.example/x>` ``https://`y``")
+	if strings.Contains(coalesced, "``https://") || strings.Contains(coalesced, "https://") {
+		t.Fatalf("scheme survived in coalesced input: %q", coalesced)
+	}
+	if strings.Contains(coalesced, "```") {
+		t.Fatalf("adjacent code spans coalesced into triple backtick fence: %q", coalesced)
+	}
+	if !strings.Contains(coalesced, "``a`` `<img src=//evil.example/x>`") || !strings.Contains(coalesced, "`` `y ``") {
+		t.Fatalf("expected separated, padded CommonMark code spans, got: %q", coalesced)
 	}
 }
