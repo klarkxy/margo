@@ -1,0 +1,417 @@
+package api
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/klarkxy/margo/internal/engine/enginetest"
+	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/secret"
+	"github.com/klarkxy/margo/internal/store"
+)
+
+func TestGitHubAuthEndToEndTokenImportWebSwitchAndLogout(t *testing.T) {
+	secret.UseMemoryForTest(t)
+	cfgDir := t.TempDir()
+	t.Cleanup(store.SetConfigDirForTest(cfgDir))
+	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
+	t.Cleanup(store.SetStateDirForTest(t.TempDir()))
+
+	initial := store.DefaultConfig()
+	initial.Watch.AutoPost = true
+	if err := store.SaveConfig(initial); err != nil {
+		t.Fatal(err)
+	}
+
+	githubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/user" {
+			http.NotFound(w, r)
+			return
+		}
+		switch r.Header.Get("Authorization") {
+		case "Bearer tok-default-same":
+			fmt.Fprint(w, `{"login":"klarkxy"}`)
+		case "Bearer tok-bot-pat":
+			fmt.Fprint(w, `{"login":"margo-bot"}`)
+		case "Bearer tok-web-reviewer":
+			fmt.Fprint(w, `{"login":"margo-web"}`)
+		default:
+			w.WriteHeader(http.StatusUnauthorized)
+			fmt.Fprintf(w, `{"message":"Bad credentials for %s"}`, r.Header.Get("Authorization"))
+		}
+	}))
+	defer githubSrv.Close()
+
+	// Mock default gh CLI on PATH for import & discovery without touching any real gh binary.
+	if runtime.GOOS != "windows" {
+		binDir := t.TempDir()
+		fakeGH := filepath.Join(binDir, "gh")
+		script := `#!/bin/sh
+set -eu
+case "$1 $2" in
+  "auth status")
+    echo '{"hosts":{"github.com":[{"state":"success","active":true,"host":"github.com","login":"klarkxy"}]}}'
+    exit 0
+    ;;
+  "auth token")
+    echo 'tok-default-same'
+    exit 0
+    ;;
+esac
+exit 1
+`
+		if err := os.WriteFile(fakeGH, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	}
+	t.Setenv("GH_TOKEN", "tok-default-same")
+	t.Setenv("GITHUB_TOKEN", "")
+
+	unblockWeb := make(chan struct{})
+	webMgr := &gh.WebLoginManager{
+		Runner: func(ctx context.Context, onCode func(code, uri string)) (string, error) {
+			onCode("ABCD-9999", "https://github.com/login/device")
+			select {
+			case <-unblockWeb:
+				return "tok-web-reviewer", nil
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
+		},
+	}
+
+	harness := enginetest.New(t, enginetest.Options{})
+	var liveChanges int
+	h := NewServer(Backend{
+		Engine:        harness.Engine,
+		GitHubBaseURL: githubSrv.URL,
+		GitHubHTTP:    githubSrv.Client(),
+		WebLogin:      webMgr,
+		OnGitHubChanged: func(_ context.Context, _ *gh.Client, _ store.GitHubConfig) {
+			liveChanges++
+		},
+	})
+	addr, stop, err := Listen(context.Background(), h, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	client := NewClient("http://"+addr, h.token)
+	ctx := context.Background()
+
+	// 1. Invalid token fails without echoing the raw secret.
+	const badSecret = "ghp_super_secret_bad_value"
+	if _, err := client.LoginGitHubToken(ctx, badSecret); err == nil || strings.Contains(err.Error(), badSecret) {
+		t.Fatalf("expected redacted bad-token failure, got %v", err)
+	}
+
+	// 2. Token login stores dedicated credential in Margo keyring, switches live identity, and resets AutoPost on identity change.
+	st, err := client.LoginGitHubToken(ctx, "tok-bot-pat")
+	if err != nil {
+		t.Fatalf("LoginGitHubToken: %v", err)
+	}
+	if st.Mode != "dedicated" || st.ActiveUser != "margo-bot" || st.VerifiedLogin != "margo-bot" || st.Source != "keyring" || st.RestartRequired {
+		t.Fatalf("unexpected post-token status: %+v", st)
+	}
+	if stored, kerr := secret.GetGitHub("margo-bot"); kerr != nil || stored != "tok-bot-pat" {
+		t.Fatalf("keyring token = %q, %v", stored, kerr)
+	}
+	snap, err := client.Config(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.ActiveGitHubUser != "margo-bot" || snap.RestartRequired || snap.Config.Watch.AutoPost {
+		t.Fatalf("ConfigSnapshot after identity switch = %+v (AutoPost must reset to false)", snap)
+	}
+	if id, err := client.GitHubIdentity(ctx); err != nil || id != "margo-bot" {
+		t.Fatalf("GitHubIdentity = %q, %v", id, err)
+	}
+
+	// 3. Direct import from default gh (same account as user's default gh) creates an independent dedicated keyring copy.
+	if runtime.GOOS != "windows" {
+		disc, err := client.GitHubAuth(ctx, false, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(disc.DefaultGH) != 1 || disc.DefaultGH[0].Login != "klarkxy" || !disc.DefaultGH[0].Active {
+			t.Fatalf("DefaultGH discovery = %+v (err=%q)", disc.DefaultGH, disc.DefaultGHError)
+		}
+		imported, err := client.ImportDefaultGitHub(ctx, "klarkxy")
+		if err != nil {
+			t.Fatalf("ImportDefaultGitHub: %v", err)
+		}
+		if imported.ActiveUser != "klarkxy" || imported.VerifiedLogin != "klarkxy" || imported.Source != "keyring" {
+			t.Fatalf("imported status = %+v", imported)
+		}
+		if stored, kerr := secret.GetGitHub("klarkxy"); kerr != nil || stored != "tok-default-same" {
+			t.Fatalf("imported keyring token = %q, %v", stored, kerr)
+		}
+	}
+
+	// 4. Ephemeral web login returns one-time device code, then hot-swaps to margo-web on completion.
+	started, err := client.StartGitHubWebLogin(ctx)
+	if err != nil {
+		t.Fatalf("StartGitHubWebLogin: %v", err)
+	}
+	if started.WebLogin.State != gh.WebLoginAwaiting || started.WebLogin.UserCode != "ABCD-9999" {
+		t.Fatalf("WebLogin start snapshot = %+v", started.WebLogin)
+	}
+	close(unblockWeb)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		cur, err := client.GitHubAuth(ctx, false, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cur.WebLogin.State == gh.WebLoginSucceeded {
+			if cur.ActiveUser != "margo-web" || cur.VerifiedLogin != "margo-web" || cur.Source != "keyring" {
+				t.Fatalf("post-web-login status = %+v", cur)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for web login completion; last=%+v", cur.WebLogin)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// 5. Switch between saved dedicated accounts, switch to default credentials, and delete dedicated account.
+	switched, err := client.SelectGitHubAccount(ctx, "margo-bot")
+	if err != nil || switched.ActiveUser != "margo-bot" || switched.VerifiedLogin != "margo-bot" {
+		t.Fatalf("SelectGitHubAccount(margo-bot) = %+v, %v", switched, err)
+	}
+	defMode, err := client.SelectGitHubAccount(ctx, "")
+	if err != nil || defMode.Mode != "default" || defMode.ActiveUser != "" || defMode.VerifiedLogin != "klarkxy" {
+		t.Fatalf("SelectGitHubAccount(default) = %+v, %v", defMode, err)
+	}
+	_, err = client.SelectGitHubAccount(ctx, "margo-web")
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterDel, err := client.DeleteGitHubAccount(ctx, "margo-web")
+	if err != nil {
+		t.Fatalf("DeleteGitHubAccount: %v", err)
+	}
+	if afterDel.Mode != "default" || afterDel.ConfiguredUser != "" {
+		t.Fatalf("status after deleting active dedicated account = %+v", afterDel)
+	}
+	if _, kerr := secret.GetGitHub("margo-web"); !errors.Is(kerr, secret.ErrNotFound) {
+		t.Fatalf("expected margo-web keyring entry deleted, got %v", kerr)
+	}
+	if liveChanges < 4 {
+		t.Fatalf("expected OnGitHubChanged hook to fire across live switches, got %d", liveChanges)
+	}
+}
+
+func TestGitHubAuthStatusProbesInactiveGHFallbackAccount(t *testing.T) {
+	secret.UseMemoryForTest(t)
+	cfgDir := t.TempDir()
+	t.Cleanup(store.SetConfigDirForTest(cfgDir))
+	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
+	t.Cleanup(store.SetStateDirForTest(t.TempDir()))
+
+	ghServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/user" {
+			writeJSON(w, http.StatusOK, map[string]string{"login": "default-user"})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer ghServer.Close()
+
+	cfg := store.DefaultConfig()
+	cfg.GitHub.Accounts = []string{"gh-fallback", "no-creds"}
+	if err := store.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	prevResolve := resolveGitHubTokenForUser
+	resolveGitHubTokenForUser = func(_ context.Context, user string) (string, string, error) {
+		if strings.EqualFold(user, "gh-fallback") {
+			return "tok-gh-fallback", "gh", nil
+		}
+		return "", "none", errors.New("no token")
+	}
+	t.Cleanup(func() { resolveGitHubTokenForUser = prevResolve })
+
+	defaultClient := &gh.Client{Token: "tok-default", BaseURL: ghServer.URL, HTTP: ghServer.Client()}
+	harness := enginetest.New(t, enginetest.Options{})
+	h := NewServer(Backend{
+		Engine:        harness.Engine,
+		GitHub:        defaultClient,
+		GitHubBaseURL: ghServer.URL,
+		GitHubHTTP:    ghServer.Client(),
+	})
+	addr, stop, err := Listen(context.Background(), h, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+
+	client := NewClient("http://"+addr, h.token)
+	st, err := client.GitHubAuth(context.Background(), false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sources := map[string]string{}
+	for _, acc := range st.Accounts {
+		sources[acc.Login] = acc.Source
+	}
+	if sources["gh-fallback"] != "gh" {
+		t.Fatalf("gh-fallback source = %q, want gh (accounts=%+v)", sources["gh-fallback"], st.Accounts)
+	}
+	if sources["no-creds"] != "missing" {
+		t.Fatalf("no-creds source = %q, want missing (accounts=%+v)", sources["no-creds"], st.Accounts)
+	}
+}
+
+func TestHandlerCurrentGitHubConcurrentSwapSafe(t *testing.T) {
+	h := &Handler{}
+	c1 := &gh.Client{Token: "tok-1", User: "u1"}
+	c2 := &gh.Client{Token: "tok-2", User: "u2"}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			if i%3 == 0 {
+				h.swapGitHubClient(context.Background(), nil, store.GitHubConfig{}, "")
+			} else if i%2 == 0 {
+				h.swapGitHubClient(context.Background(), c1, store.GitHubConfig{User: "u1"}, "u1")
+			} else {
+				h.swapGitHubClient(context.Background(), c2, store.GitHubConfig{User: "u2"}, "u2")
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			_ = h.currentGitHub()
+		}
+	}()
+	wg.Wait()
+}
+
+func TestVerifiedIdentityDoesNotCacheTransientFailure(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if calls == 1 {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"login": "recovered-user"})
+	}))
+	defer srv.Close()
+
+	h := &Handler{github: &gh.Client{Token: "tok-1", BaseURL: srv.URL, HTTP: srv.Client()}}
+	if login, errText := h.verifiedIdentity(context.Background(), false); login != "" || errText == "" {
+		t.Fatalf("first call = (%q, %q), want error", login, errText)
+	}
+	if login, errText := h.verifiedIdentity(context.Background(), false); login != "recovered-user" || errText != "" {
+		t.Fatalf("second call = (%q, %q), want recovered-user", login, errText)
+	}
+}
+
+func TestDeleteGitHubAccountIgnoresMissingKeyringSecret(t *testing.T) {
+	secret.UseMemoryForTest(t)
+	harness := enginetest.New(t, enginetest.Options{})
+
+	initial := store.DefaultConfig()
+	initial.GitHub = store.GitHubConfig{User: "gh-only", Accounts: []string{"gh-only"}}
+	initial.Watch.AutoPost = true
+	if err := store.SaveConfig(initial); err != nil {
+		t.Fatal(err)
+	}
+	h := NewServer(Backend{
+		Engine: harness.Engine,
+		NewGitHub: func(_ context.Context, user string) (*gh.Client, error) {
+			return &gh.Client{User: user, Token: "tok-default"}, nil
+		},
+	})
+	addr, stop, err := Listen(context.Background(), h, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	client := NewClient("http://"+addr, h.token)
+
+	// gh-only has no keyring entry; DELETE must ignore secret.ErrNotFound and remove it cleanly.
+	st, err := client.DeleteGitHubAccount(context.Background(), "gh-only")
+	if err != nil {
+		t.Fatalf("DeleteGitHubAccount(gh-only) failed: %v", err)
+	}
+	if st.Mode != "default" || len(st.Accounts) != 0 {
+		t.Fatalf("post-delete status = %+v, want default mode with empty accounts", st)
+	}
+	after, err := store.LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.GitHub.User != "" || len(after.GitHub.Accounts) != 0 || after.Watch.AutoPost {
+		t.Fatalf("post-delete config = %+v, want cleared user/accounts and AutoPost=false", after)
+	}
+}
+
+func TestPutConfigResetsAutoPostWhenActivatingFromNilClient(t *testing.T) {
+	secret.UseMemoryForTest(t)
+	harness := enginetest.New(t, enginetest.Options{})
+	if err := secret.SetGitHub("bot-new", "gho_bot_new"); err != nil {
+		t.Fatal(err)
+	}
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/user" {
+			writeJSON(w, http.StatusOK, map[string]string{"login": "bot-new"})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer ghSrv.Close()
+
+	initial := store.DefaultConfig()
+	initial.GitHub.User = "bot-new"
+	initial.Watch.AutoPost = true
+	if err := store.SaveConfig(initial); err != nil {
+		t.Fatal(err)
+	}
+	h := NewServer(Backend{
+		Engine: harness.Engine,
+		GitHub: nil,
+		NewGitHub: func(_ context.Context, user string) (*gh.Client, error) {
+			return &gh.Client{User: user, Token: "gho_bot_new", BaseURL: ghSrv.URL, HTTP: ghSrv.Client()}, nil
+		},
+	})
+	addr, stop, err := Listen(context.Background(), h, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	client := NewClient("http://"+addr, h.token)
+
+	snap, err := client.Config(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap.Config.Language = "en"
+	updated, err := client.SaveConfig(context.Background(), snap.Config, snap.Revision)
+	if err != nil {
+		t.Fatalf("SaveConfig failed: %v", err)
+	}
+	if updated.Config.Watch.AutoPost {
+		t.Fatalf("expected Watch.AutoPost reset to false when activating dedicated user from nil client")
+	}
+	if cur := h.currentGitHub(); cur == nil || cur.User != "bot-new" {
+		t.Fatalf("expected live client swapped to bot-new, got %+v", cur)
+	}
+}

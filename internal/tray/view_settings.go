@@ -978,12 +978,7 @@ func (m *Model) configSubPublish(c *ui.Context, cfgSnap api.ConfigSnapshot) {
 		activeUser = m.Text("cfgGitHubDefault")
 	}
 
-	ui.Column(c).FillWidth().Gap(5).Children(func() {
-		ui.Text(c, fmt.Sprintf(m.Text("cfgGitHubActive"), activeUser)).TextColor(pal.Text)
-		if cfgSnap.RestartRequired {
-			ui.Text(c, m.Text("cfgRestartNeeded")).Bold().TextColor(pal.Danger)
-		}
-	})
+	m.renderGitHubAccountPanel(c, cfgSnap)
 
 	ui.Column(c).
 		FillWidth().

@@ -42,6 +42,8 @@ func run(args []string) int {
 		return runDiscard(args[1:])
 	case "jobs":
 		return runJobs(args[1:])
+	case "github":
+		return runGitHub(args[1:])
 	case "providers":
 		return runProviders(args[1:])
 	case "pools":
@@ -84,6 +86,7 @@ func usage() {
   margo jobs retry <attempt ID> [--fresh] [--json]
   margo serve
   margo serve status
+  margo github [status [--json] | login [--web | --token-stdin] [--json] | import [login] [--json] | use (<login> | --default) [--json] | logout [login] [--json]]
   margo providers [list [--json] | add [name] [--preset NAME] [--url URL] [--protocol PROTO] [--key-stdin | --key-env ENV] [--model ID] | remove <name> | set-key <name> --key-stdin | clear-key <name> | test [name] [--model ID]]
   margo pools [list [--json] | add <name> <model>... [--strategy failover|round_robin] [--set-default] | remove <name>]
   margo models [--filter SUBSTR] [--provider NAME] [--json] [--set ID] [--repo owner/repo|path | --author LOGIN] [--protocol PROTO] [--effort LEVEL]

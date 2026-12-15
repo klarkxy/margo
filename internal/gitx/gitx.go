@@ -15,6 +15,7 @@ import (
 
 	"github.com/klarkxy/margo/internal/perf"
 	"github.com/klarkxy/margo/internal/proc"
+	"github.com/klarkxy/margo/internal/secret"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -333,6 +334,9 @@ func cachedCloneToken(ctx context.Context) string {
 
 var resolveCloneToken = func(ctx context.Context) string {
 	if user := cloneUser(); user != "" {
+		if tok, err := secret.GetGitHub(user); err == nil && strings.TrimSpace(tok) != "" {
+			return strings.TrimSpace(tok)
+		}
 		cmd := exec.CommandContext(ctx, "gh", "auth", "token", "--hostname", "github.com", "--user", user)
 		proc.HideWindow(cmd)
 		if out, err := perf.Output(ctx, cmd); err == nil {

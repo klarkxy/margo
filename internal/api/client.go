@@ -531,6 +531,56 @@ func (c *Client) GitHubIdentity(ctx context.Context) (string, error) {
 	return out.Login, c.do(ctx, "GET", "/api/github/identity", nil, &out)
 }
 
+func (c *Client) GitHubAuth(ctx context.Context, verify, discoverGH bool) (GitHubAuthStatus, error) {
+	var out GitHubAuthStatus
+	vals := url.Values{}
+	if verify {
+		vals.Set("verify", "1")
+	}
+	if discoverGH {
+		vals.Set("discover_gh", "1")
+	}
+	path := "/api/github/auth"
+	if encoded := vals.Encode(); encoded != "" {
+		path += "?" + encoded
+	}
+	data, _, _, err := c.doRawWithReadTimeout(ctx, http.MethodGet, path, nil, "", 20*time.Second)
+	if err != nil {
+		return out, err
+	}
+	return out, json.Unmarshal(data, &out)
+}
+
+func (c *Client) ImportDefaultGitHub(ctx context.Context, login string) (GitHubAuthStatus, error) {
+	var out GitHubAuthStatus
+	return out, c.do(ctx, http.MethodPost, "/api/github/auth/import", map[string]string{"login": login}, &out)
+}
+
+func (c *Client) LoginGitHubToken(ctx context.Context, token string) (GitHubAuthStatus, error) {
+	var out GitHubAuthStatus
+	return out, c.do(ctx, http.MethodPost, "/api/github/auth/token", map[string]string{"token": token}, &out)
+}
+
+func (c *Client) StartGitHubWebLogin(ctx context.Context) (GitHubAuthStatus, error) {
+	var out GitHubAuthStatus
+	return out, c.do(ctx, http.MethodPost, "/api/github/auth/web/start", map[string]any{}, &out)
+}
+
+func (c *Client) CancelGitHubWebLogin(ctx context.Context, sessionID string) (GitHubAuthStatus, error) {
+	var out GitHubAuthStatus
+	return out, c.do(ctx, http.MethodPost, "/api/github/auth/web/cancel", map[string]string{"session_id": sessionID}, &out)
+}
+
+func (c *Client) SelectGitHubAccount(ctx context.Context, login string) (GitHubAuthStatus, error) {
+	var out GitHubAuthStatus
+	return out, c.do(ctx, http.MethodPost, "/api/github/auth/select", map[string]string{"login": login}, &out)
+}
+
+func (c *Client) DeleteGitHubAccount(ctx context.Context, login string) (GitHubAuthStatus, error) {
+	var out GitHubAuthStatus
+	return out, c.do(ctx, http.MethodDelete, "/api/github/auth/accounts/"+url.PathEscape(login), nil, &out)
+}
+
 func (c *Client) SaveConfig(ctx context.Context, cfg store.Config, revision string) (ConfigSnapshot, error) {
 	var out ConfigSnapshot
 	err := c.do(ctx, "PUT", configSavePath, configUpdate{Config: &cfg, Revision: revision}, &out)

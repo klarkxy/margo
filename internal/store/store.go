@@ -171,7 +171,63 @@ func (w WatchConfig) HasOwner(owner string) bool {
 }
 
 type GitHubConfig struct {
-	User string `json:"user,omitempty"`
+	User     string   `json:"user,omitempty"`
+	Accounts []string `json:"accounts,omitempty"`
+}
+
+func AddGitHubAccount(accounts []string, login string) []string {
+	login = strings.TrimSpace(login)
+	var out []string
+	seen := map[string]bool{}
+	replaced := false
+	for _, raw := range accounts {
+		item := strings.TrimSpace(raw)
+		if item == "" {
+			continue
+		}
+		key := strings.ToLower(item)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		if login != "" && strings.EqualFold(item, login) {
+			out = append(out, login)
+			replaced = true
+			continue
+		}
+		out = append(out, item)
+	}
+	if login != "" && !replaced {
+		out = append(out, login)
+	}
+	return out
+}
+
+func RemoveGitHubAccount(accounts []string, login string) []string {
+	login = strings.TrimSpace(login)
+	var out []string
+	seen := map[string]bool{}
+	for _, raw := range accounts {
+		item := strings.TrimSpace(raw)
+		if item == "" || (login != "" && strings.EqualFold(item, login)) {
+			continue
+		}
+		key := strings.ToLower(item)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, item)
+	}
+	return out
+}
+
+func ManagedGitHubAccounts(cfg GitHubConfig) []string {
+	out := AddGitHubAccount(cfg.Accounts, "")
+	if user := strings.TrimSpace(cfg.User); user != "" {
+		out = AddGitHubAccount(out, user)
+	}
+	return out
 }
 
 type LabelsConfig struct {

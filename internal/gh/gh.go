@@ -149,21 +149,8 @@ type PullReview struct {
 }
 
 func resolveToken(ctx context.Context) (string, error) {
-	token := strings.TrimSpace(os.Getenv("GH_TOKEN"))
-	if token == "" {
-		token = strings.TrimSpace(os.Getenv("GITHUB_TOKEN"))
-	}
-	if token == "" {
-		cmd := exec.CommandContext(ctx, "gh", "auth", "token")
-		proc.HideWindow(cmd)
-		if out, err := perf.Output(ctx, cmd); err == nil {
-			token = strings.TrimSpace(string(out))
-		}
-	}
-	if token == "" {
-		return "", fmt.Errorf("no GitHub token found; set GH_TOKEN or GITHUB_TOKEN, or authenticate gh")
-	}
-	return token, nil
+	token, _, err := ResolveDefaultToken(ctx)
+	return token, err
 }
 
 var ghAuthToken = func(ctx context.Context, user string) (string, error) {
@@ -177,11 +164,8 @@ var ghAuthToken = func(ctx context.Context, user string) (string, error) {
 }
 
 func resolveTokenForUser(ctx context.Context, user string) (string, error) {
-	token, err := ghAuthToken(ctx, user)
-	if err != nil || token == "" {
-		return "", fmt.Errorf("no GitHub token for gh user %q; run gh auth login for that account", user)
-	}
-	return token, nil
+	token, _, err := ResolveTokenForUser(ctx, user)
+	return token, err
 }
 
 // GitHub answers requests for renamed users, organizations and repositories
@@ -303,6 +287,10 @@ func (c *Client) currentToken() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.Token
+}
+
+func (c *Client) CurrentToken() string {
+	return c.currentToken()
 }
 
 func (c *Client) setToken(token string) {
