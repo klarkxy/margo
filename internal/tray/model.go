@@ -283,7 +283,7 @@ type Model struct {
 	telemetryTab      int
 	lastSettingsSub   int
 	historyDraft      string
-	selectedAttempt   string
+	selectedAttempt   engine.AttemptView
 	activePage        int
 	cfgSubPage        int
 	themeMode         int

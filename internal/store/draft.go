@@ -83,15 +83,19 @@ type Draft struct {
 }
 
 func (d Draft) IsIncomplete() bool {
-	if len(d.IncompleteDirections) > 0 {
-		return true
-	}
+	return len(d.IncompleteDirections) > 0 || len(d.FailedPaths()) > 0
+}
+
+// FailedPaths lists files left unreviewed because their review agent failed
+// or timed out. Size and group limits are scope choices, not failures.
+func (d Draft) FailedPaths() []string {
+	var paths []string
 	for _, item := range d.Excluded {
 		if item.Reason == diff.ExclusionAgentFailed || item.Reason == diff.ExclusionTimedOut {
-			return true
+			paths = append(paths, item.Path)
 		}
 	}
-	return false
+	return paths
 }
 
 type DraftSummary struct {

@@ -153,8 +153,13 @@ func (m *Model) notificationObject(c *ui.Context, target *notificationDetail) {
 		case target.loading:
 			ui.Text(c, m.Text("notificationLoading")).TextColor(pal.TextMuted)
 		case target.attempt != nil:
+			attempt := *target.attempt
+			ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
+				uiBadge(c, attemptStatusText(m, attempt), attemptTone(attempt)).Tooltip(attempt.ID)
+				m.jobOpenLog(c, attempt)
+			})
 			_, _, _, drafts, _, _ := m.Snapshot()
-			m.jobAttemptSections(c, *target.attempt, drafts)
+			m.jobAttemptSections(c, attempt, drafts)
 		case target.draft != nil:
 			draft := target.draft
 			ui.Text(c, fmt.Sprintf("%s: %s", m.Text("notificationDraft"), draft.ID)).FontSize(15).Bold().TextColor(pal.Text)

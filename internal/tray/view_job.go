@@ -19,7 +19,8 @@ func (m *Model) openJob(attempt engine.AttemptView) {
 	if repo != "" {
 		m.Select(repo, number)
 	}
-	m.selectedAttempt = attempt.ID
+	m.setManualReviewOpen(false)
+	m.selectedAttempt = attempt
 	m.compactDetail = true
 	if m.Redraw != nil {
 		m.Redraw()
@@ -150,15 +151,15 @@ func jobParamsText(m *Model, params *state.ReviewParams) string {
 		return ""
 	}
 	parts := make([]string, 0, 6)
-	add := func(label, value string) {
+	add := func(label, value string, localize func(string) string) {
 		if value != "" {
-			parts = append(parts, fmt.Sprintf("%s %s", label, value))
+			parts = append(parts, fmt.Sprintf("%s %s", label, localize(value)))
 		}
 	}
-	add(m.Text("runPreviewEffort"), params.Effort)
-	add(m.Text("runPreviewPlan"), params.Plan)
-	add(m.Text("cfgIntensity"), params.Intensity)
-	add(m.Text("jobTimeout"), params.Timeout)
+	add(m.Text("runPreviewEffort"), params.Effort, m.effortValueLabel)
+	add(m.Text("runPreviewPlan"), params.Plan, m.planValueLabel)
+	add(m.Text("cfgIntensity"), params.Intensity, m.intensityValueLabel)
+	add(m.Text("jobTimeout"), params.Timeout, strings.TrimSpace)
 	if params.Full {
 		parts = append(parts, m.Text("jobFull"))
 	}
@@ -175,11 +176,11 @@ func (m *Model) jobRuntimePanel(c *ui.Context, attempt engine.AttemptView) {
 			stage = fmt.Sprintf(m.Text("jobStageSince"), stage, attempt.StageAt.Local().Format(time.DateTime))
 		}
 		model := attempt.Model
-		if model == "" {
-			model = shortModelName(model)
-		}
 		if source := m.localizedModelSource(attempt.ModelSource); source != "" {
-			model += " · " + source
+			if model != "" {
+				model += " · "
+			}
+			model += source
 		}
 		items := []jobKVItem{
 			{label: m.Text("jobStage"), value: stage},
@@ -245,12 +246,17 @@ func jobFindingSummary(m *Model, draft store.Draft) string {
 		counts[item.Severity]++
 	}
 	var parts []string
+	unrated := len(draft.Findings)
 	for _, severity := range []finding.Severity{finding.SeverityCritical, finding.SeverityHigh, finding.SeverityMedium, finding.SeverityLow, finding.SeverityInfo} {
 		if counts[severity] > 0 {
 			parts = append(parts, fmt.Sprintf("%s %d", m.severityText(severity), counts[severity]))
+			unrated -= counts[severity]
 		}
 	}
-	if len(parts) == 0 {
+	if unrated > 0 {
+		parts = append(parts, fmt.Sprintf(m.Text("jobUnratedFindings"), unrated))
+	}
+	if len(draft.Findings) == 0 {
 		parts = append(parts, m.Text("jobNoFindings"))
 	}
 	if len(draft.Rechecks) > 0 {
@@ -293,9 +299,13 @@ func (m *Model) jobResult(c *ui.Context, attempt engine.AttemptView, data jobDra
 		default:
 			draft := data.full
 			ui.Text(c, jobFindingSummary(m, draft)).FontSize(12.5).Bold().TextColor(pal.Text)
-			if draft.IsIncomplete() {
+			if len(draft.IncompleteDirections) > 0 {
 				ui.Text(c, fmt.Sprintf(m.Text("jobIncompleteWarning"), strings.Join(draft.IncompleteDirections, "; "))).FontSize(12.5).LineHeight(1.4).TextColor(pal.Warning)
 			}
+			if failed := draft.FailedPaths(); len(failed) > 0 {
+				ui.Text(c, fmt.Sprintf(m.Text("jobIncompleteFiles"), strings.Join(failed, ", "))).FontSize(12.5).LineHeight(1.4).TextColor(pal.Warning)
+			}
+			m.assessmentCard(c, draft)
 			if len(draft.Findings) > 0 {
 				dropped := draftDisplayDrops(m, &draft)
 				ui.Column(c).FillWidth().Gap(10).Children(func() {
@@ -308,6 +318,14 @@ func (m *Model) jobResult(c *ui.Context, attempt engine.AttemptView, data jobDra
 			}
 		}
 	})
+}
+
+func (m *Model) jobOpenLog(c *ui.Context, attempt engine.AttemptView) {
+	if attempt.LogDir != "" && m.OpenPath != nil && uiButtonSmall(c, m.Text("openLog"), btnSecondary).Clicked() {
+		if err := m.OpenPath(attempt.LogDir); err != nil {
+			_ = m.record(err)
+		}
+	}
 }
 
 func (m *Model) jobAttemptSections(c *ui.Context, attempt engine.AttemptView, drafts []store.DraftSummary) {
@@ -356,11 +374,7 @@ func (m *Model) jobDetail(c *ui.Context, attempt engine.AttemptView, prs []engin
 						if repo != "" && jobPRInGroups(repo, number, groups) && uiButtonSmall(c, m.Text("jobViewPR"), btnSecondary).Clicked() {
 							m.openReview(repo, number)
 						}
-						if attempt.LogDir != "" && m.OpenPath != nil && uiButtonSmall(c, m.Text("openLog"), btnSecondary).Clicked() {
-							if err := m.OpenPath(attempt.LogDir); err != nil {
-								_ = m.record(err)
-							}
-						}
+						m.jobOpenLog(c, attempt)
 						if repo != "" && attemptRunning(attempt) {
 							if uiButtonSmall(c, m.Text("cancel"), btnDanger).Clicked() {
 								m.Run(func(ctx context.Context) error { return m.Cancel(ctx, repo, number) })

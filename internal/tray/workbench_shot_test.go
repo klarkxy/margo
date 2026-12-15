@@ -155,14 +155,14 @@ func TestWorkbenchShots(t *testing.T) {
 	m.navigate(navReviews)
 	m.SetWBMode(wbModeJobs)
 	shot("jobs", 1180, 760)
-	m.selectedAttempt = a.ID
+	m.selectedAttempt = a
 	shot("jobsDetail", 1180, 760)
 	m.compactDetail = true
 	shot("jobsDetailCompact", 480, 750)
 	m.compactDetail = false
-	m.selectedAttempt = failed.Last.ID
+	m.selectedAttempt = *failed.Last
 	shot("jobsDetailFailed", 1180, 760)
-	m.selectedAttempt = ""
+	m.selectedAttempt = engine.AttemptView{}
 	for i, name := range []string{"jobsActive", "jobsFailed", "jobsDone"} {
 		m.queueFilter = i + 1
 		shot(name, 1180, 760)

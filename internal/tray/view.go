@@ -992,14 +992,14 @@ func (m *Model) jobsQueue(c *ui.Context, attempts []engine.AttemptView, prs []en
 					view := *entry.pr
 					prKey := prKeyForParts(view.Key.FullName(), view.Key.Number)
 					canInspect := reviewable[prKey]
-					m.queuePRCard(c, view, canInspect, prKey == selectedKey && m.selectedAttempt == "")
+					m.queuePRCard(c, view, canInspect, prKey == selectedKey && m.selectedAttempt.ID == "")
 					continue
 				}
 				attempt := *entry.attempt
 				repo, number := attemptPRParts(attempt)
 				prKey := prKeyForParts(repo, number)
 				canRetry := canRetryAttempt(attempt, prByKey[prKey])
-				selected := m.notificationView() == nil && attempt.ID == m.selectedAttempt
+				selected := m.notificationView() == nil && attempt.ID == m.selectedAttempt.ID
 				m.queueAttempt(c, attempt, prByKey[prKey].Title, canRetry, selected)
 			}
 			if shown == 0 {
