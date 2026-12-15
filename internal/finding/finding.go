@@ -403,8 +403,13 @@ func DecodeFindingsReport(raw json.RawMessage) ([]Candidate, *Assessment, error)
 }
 
 func DecodeFindings(raw json.RawMessage) ([]Candidate, error) {
-	findings, _, err := DecodeFindingsReport(raw)
-	return findings, err
+	var payload struct {
+		Findings []Candidate `json:"findings"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return nil, err
+	}
+	return payload.Findings, nil
 }
 
 const (

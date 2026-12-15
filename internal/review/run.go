@@ -1119,16 +1119,21 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 			fail(fmt.Errorf("reviewer group %d: %w", group.Index, slot.wrap(err)))
 			return
 		}
-		found, assessment, err := finding.DecodeFindingsReport(res.Raw)
+		var (
+			found      []finding.Candidate
+			assessment *finding.Assessment
+		)
+		if includeAssessment {
+			found, assessment, err = finding.DecodeFindingsReport(res.Raw)
+		} else {
+			found, err = finding.DecodeFindings(res.Raw)
+		}
 		if err != nil {
 			fail(fmt.Errorf("reviewer group %d submitted invalid findings JSON: %w", group.Index, err))
 			return
 		}
 		for j := range found {
 			found[j].Group = group.Index
-		}
-		if !includeAssessment {
-			assessment = nil
 		}
 		reports[i].Findings = len(found)
 		outcomes[i].candidates = found

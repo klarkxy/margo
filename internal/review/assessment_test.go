@@ -284,7 +284,7 @@ func TestMultiGroupReviewOmitsAssessment(t *testing.T) {
 				sawAssessmentPrompt = true
 			}
 			mu.Unlock()
-			return terminalEvents("", `{"assessment":{"verdict":"changes-requested","summary":"partial"},"findings":[]}`), nil
+			return terminalEvents("", `{"assessment":"unexpected-non-object","findings":[]}`), nil
 		},
 	}
 	res, err := Run(context.Background(), Options{
