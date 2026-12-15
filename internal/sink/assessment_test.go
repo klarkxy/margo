@@ -307,3 +307,36 @@ func TestAssessmentSanitizerCJKBoundariesAndBacktickCoalescing(t *testing.T) {
 		t.Fatalf("expected separated, padded CommonMark code spans, got: %q", coalesced)
 	}
 }
+
+func TestAssessmentSanitizerFixedPointURLAndProsePreservation(t *testing.T) {
+	// Stripping one scheme must not reassemble another clickable URL (fixed-point rescan).
+	reassembled := SanitizeAssessmentSummary("See https data:xy://evil.example and www data:xy.evil.example/p")
+	for _, forbidden := range []string{"https://", "data:", "evil.example", "www."} {
+		if strings.Contains(reassembled, forbidden) {
+			t.Fatalf("reassembled URL survived fixed-point sanitizer (%q): %q", forbidden, reassembled)
+		}
+	}
+
+	// Comparison prose with leading '>' and numbered prose labels '[1]: ...' must be preserved.
+	dirMD := SanitizeAssessmentDirection("- >2s p99 latency under load\n> 50% of calls skip cache\n[1]: 先确认边界条件")
+	for _, want := range []string{"- &gt;2s p99 latency under load", "&gt; 50% of calls skip cache", "[1]: 先确认边界条件"} {
+		if !strings.Contains(dirMD, want) {
+			t.Fatalf("Markdown sanitizer corrupted prose, missing %q in:\n%s", want, dirMD)
+		}
+	}
+	dirText := SanitizeAssessmentDirectionText("- >2s p99 latency under load\n> 50% of calls skip cache\n[1]: 先确认边界条件")
+	for _, want := range []string{"- >2s p99 latency under load", "> 50% of calls skip cache", "[1]: 先确认边界条件"} {
+		if !strings.Contains(dirText, want) {
+			t.Fatalf("plain-text sanitizer corrupted prose, missing %q in:\n%s", want, dirText)
+		}
+	}
+
+	// Code spans containing HTML comments must not emit literal &lt;!-- inside backticks.
+	codeMD := SanitizeAssessmentDirection("Keep `foo <!-- hidden --> bar` clean.")
+	if strings.Contains(codeMD, "&lt;!--") || strings.Contains(codeMD, "<!--") {
+		t.Fatalf("code span leaked HTML comment or entity: %q", codeMD)
+	}
+	if !strings.Contains(codeMD, "`foo bar`") {
+		t.Fatalf("code span lost surrounding identifier: %q", codeMD)
+	}
+}

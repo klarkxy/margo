@@ -205,18 +205,23 @@ func sanitizeAssessmentText(raw string, allowBullets, escapeHTML bool) string {
 		bullet := ""
 		stripLineStructure := func(in string) (string, bool) {
 			in = strings.TrimSpace(in)
-			for {
-				if strings.HasPrefix(in, ">") {
-					in = strings.TrimSpace(in[1:])
-					continue
+			if bullet == "" && strings.HasPrefix(in, ">") {
+				unquoted := in
+				for strings.HasPrefix(unquoted, ">") {
+					unquoted = strings.TrimSpace(unquoted[1:])
 				}
-				if strings.HasPrefix(in, "&gt;") {
-					in = strings.TrimSpace(in[len("&gt;"):])
-					continue
+				lowerUnquoted := strings.ToLower(unquoted)
+				_, unquotedHeading := stripATXHeading(unquoted)
+				if unquoted == "" || unquotedHeading ||
+					isHorizontalRuleLine(unquoted, escapeHTML) ||
+					isFenceDelimiterLine(unquoted) ||
+					isRefLinkDefinitionLine(unquoted) ||
+					strings.HasPrefix(lowerUnquoted, "review:") ||
+					strings.HasPrefix(lowerUnquoted, "reviewer:") {
+					in = unquoted
 				}
-				break
 			}
-			if in == "" || isHorizontalRuleLine(in) || isFenceDelimiterLine(in) || isRefLinkDefinitionLine(in) {
+			if in == "" || isHorizontalRuleLine(in, escapeHTML) || isFenceDelimiterLine(in) || isRefLinkDefinitionLine(in) {
 				return "", false
 			}
 			if stripped, isHeading := stripATXHeading(in); isHeading {
@@ -231,7 +236,7 @@ func sanitizeAssessmentText(raw string, allowBullets, escapeHTML bool) string {
 					bullet = "- "
 				}
 			}
-			if in == "" || isHorizontalRuleLine(in) || isFenceDelimiterLine(in) || isRefLinkDefinitionLine(in) {
+			if in == "" || isHorizontalRuleLine(in, escapeHTML) || isFenceDelimiterLine(in) || isRefLinkDefinitionLine(in) {
 				return "", false
 			}
 			return in, true
@@ -264,7 +269,7 @@ func sanitizeAssessmentText(raw string, allowBullets, escapeHTML bool) string {
 	return strings.Join(cleaned, "\n")
 }
 
-func isHorizontalRuleLine(line string) bool {
+func isHorizontalRuleLine(line string, markdownMode bool) bool {
 	var marker rune
 	count := 0
 	for _, r := range line {
@@ -281,7 +286,7 @@ func isHorizontalRuleLine(line string) bool {
 		}
 		count++
 	}
-	if marker == '-' || marker == '=' {
+	if markdownMode && (marker == '-' || marker == '=') {
 		return count >= 1
 	}
 	return count >= 3
@@ -296,7 +301,29 @@ func isRefLinkDefinitionLine(line string) bool {
 		return false
 	}
 	idx := strings.Index(line, "]:")
-	return idx > 1
+	if idx <= 1 {
+		return false
+	}
+	label := line[1:idx]
+	if strings.ContainsAny(label, "[]") {
+		return false
+	}
+	dest := strings.TrimSpace(line[idx+2:])
+	if dest == "" {
+		return false
+	}
+	if strings.HasPrefix(dest, "<") || strings.HasPrefix(dest, "/") || strings.HasPrefix(dest, "#") {
+		return true
+	}
+	for _, prefix := range assessmentURLPrefixes {
+		if indexFoldASCII(dest, prefix, 0) == 0 && isURLPrefixMatch(dest, prefix, 0) {
+			return true
+		}
+	}
+	if indexFoldASCII(dest, "www.", 0) == 0 && isURLPrefixMatch(dest, "www.", 0) {
+		return true
+	}
+	return false
 }
 
 func stripATXHeading(line string) (string, bool) {
@@ -378,12 +405,7 @@ func sanitizeInlineAssessmentSegment(line string, escapeHTML bool) string {
 			if end >= 0 {
 				code := line[i+ticks : i+ticks+end]
 				code = stripURLSchemes(code)
-				if escapeHTML {
-					code = strings.ReplaceAll(code, "<!--", "&lt;!--")
-					code = strings.ReplaceAll(code, "-->", "--&gt;")
-				} else {
-					code = stripHTMLComments(code)
-				}
+				code = stripHTMLComments(code)
 				if strings.TrimSpace(code) == "" {
 					i += ticks + end + ticks
 					continue
@@ -616,38 +638,46 @@ func stripBareURLs(s string) string {
 	hadTrailingSpace := len(s) > 0 && (s[len(s)-1] == ' ' || s[len(s)-1] == '\t')
 	stripped := false
 
-	for _, prefix := range assessmentURLPrefixes {
+	for {
+		changed := false
+		for _, prefix := range assessmentURLPrefixes {
+			searchFrom := 0
+			for {
+				idx := indexFoldASCII(s, prefix, searchFrom)
+				if idx < 0 {
+					break
+				}
+				if !isURLPrefixMatch(s, prefix, idx) {
+					searchFrom = idx + len(prefix)
+					continue
+				}
+				end := scanURLEnd(s, idx+len(prefix))
+				s = joinStrippedURLParts(s[:idx], s[end:])
+				stripped = true
+				changed = true
+				searchFrom = 0
+			}
+		}
+		// Also strip bare www.<host> links at token boundaries.
 		searchFrom := 0
 		for {
-			idx := indexFoldASCII(s, prefix, searchFrom)
+			idx := indexFoldASCII(s, "www.", searchFrom)
 			if idx < 0 {
 				break
 			}
-			if !isURLPrefixMatch(s, prefix, idx) {
-				searchFrom = idx + len(prefix)
+			if !isURLPrefixMatch(s, "www.", idx) {
+				searchFrom = idx + 4
 				continue
 			}
-			end := scanURLEnd(s, idx+len(prefix))
+			end := scanURLEnd(s, idx+4)
 			s = joinStrippedURLParts(s[:idx], s[end:])
 			stripped = true
+			changed = true
 			searchFrom = 0
 		}
-	}
-	// Also strip bare www.<host> links at token boundaries.
-	searchFrom := 0
-	for {
-		idx := indexFoldASCII(s, "www.", searchFrom)
-		if idx < 0 {
+		if !changed {
 			break
 		}
-		if !isURLPrefixMatch(s, "www.", idx) {
-			searchFrom = idx + 4
-			continue
-		}
-		end := scanURLEnd(s, idx+4)
-		s = joinStrippedURLParts(s[:idx], s[end:])
-		stripped = true
-		searchFrom = 0
 	}
 	if !stripped {
 		return s
@@ -668,19 +698,26 @@ func stripBareURLs(s string) string {
 }
 
 func stripURLSchemes(s string) string {
-	for _, prefix := range assessmentURLPrefixes {
-		searchFrom := 0
-		for {
-			idx := indexFoldASCII(s, prefix, searchFrom)
-			if idx < 0 {
-				break
+	for {
+		changed := false
+		for _, prefix := range assessmentURLPrefixes {
+			searchFrom := 0
+			for {
+				idx := indexFoldASCII(s, prefix, searchFrom)
+				if idx < 0 {
+					break
+				}
+				if !isURLPrefixMatch(s, prefix, idx) {
+					searchFrom = idx + len(prefix)
+					continue
+				}
+				s = s[:idx] + s[idx+len(prefix):]
+				changed = true
+				searchFrom = 0
 			}
-			if !isURLPrefixMatch(s, prefix, idx) {
-				searchFrom = idx + len(prefix)
-				continue
-			}
-			s = s[:idx] + s[idx+len(prefix):]
-			searchFrom = 0
+		}
+		if !changed {
+			break
 		}
 	}
 	return s
