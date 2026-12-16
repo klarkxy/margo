@@ -129,6 +129,29 @@ margo doctor --quick @daily
 margo config explain --repo my-org/service --author guest-dev --role CONTRIBUTOR
 ```
 
+### 仓库级审查配置与每日 Token 预算
+
+可在 `repos[]` 或通过 `margo repos` CLI 为单个仓库配置覆盖项（`model`、`effort`、`intensity`、`plan`、`timeout`、`idle_timeout`、`language`、`tokens_per_day`）。命中 `routes` 规则时以 `routes` 优先，`repos[]` 覆盖全局默认项：
+
+```sh
+# 为单个仓库配置模型、审查参数与每日 token 预算
+margo repos set my-org/service --model @heavy --effort high --intensity heavy --plan groups --timeout 20m --idle-timeout 3m --language en --tokens-per-day 2M
+
+# 查看已配置仓库、用 default/unlimited 清除单个字段，或清空全部审查覆盖项
+margo repos list
+margo repos set my-org/service --tokens-per-day unlimited
+margo repos clear my-org/service
+```
+
+全局自动轮询限额（`watch.limits.per_hour`、`watch.limits.per_day` 与 `watch.limits.tokens_per_day`）可通过 `margo config limits` 查看或修改。每日 token 预算支持 `k`、`M`、`B` 简写及 `unlimited`/`0`，按本地自然日作用于自动轮询审查（手动审查不受限制），可通过 `margo serve status` 查看当日用量与各仓库明细：
+
+```sh
+margo config limits --per-hour 5 --per-day 30 --tokens-per-day 10M
+margo config limits --tokens-per-day unlimited
+margo config explain --repo my-org/service
+margo serve status
+```
+
 只有 `margo pr` 与 `margo post` 必需预置 GitHub 凭据；`margo serve` 与 `margo-tray` 支持无凭据启动，启动后可在 `margo-tray`（**设置 -> 发布**）或 CLI（`margo github login --web`、`margo github import [login]`、`printf '%s\n' "$TOKEN" | margo github login --token-stdin`）中登录或直接从默认 `gh` 导入专属账号。专属凭据保存在 Margo 独立的系统凭据库命名空间中，不会修改终端默认 `gh` 的当前账号，通过托盘或 `margo github use` 切换账号会实时热生效，无需重启 `margo serve`。未设置 `github.user` 时按 `GH_TOKEN`、`GITHUB_TOKEN`、`gh auth token` 顺序读取；设置 `github.user` 且未写入 Margo 凭据库时回退到 `gh auth token --hostname github.com --user <user>`。
 
 自动初筛中，省略 `watch.authors` 或设为 `null` 时，默认允许 `OWNER`、`MEMBER` 和 `COLLABORATOR`。`CONTRIBUTOR` 是合法角色，但并非默认值。显式空列表不匹配任何人。角色未知或首尾带空白时，自动初筛暂停，直至修正并确认；托盘不会静默丢弃角色。

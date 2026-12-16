@@ -129,6 +129,29 @@ Inspect effective settings and rule attribution for any repository, author, and 
 margo config explain --repo my-org/service --author guest-dev --role CONTRIBUTOR
 ```
 
+### Repository-Level Settings and Daily Token Budgets
+
+Configure per-repository review overrides (`model`, `effort`, `intensity`, `plan`, `timeout`, `idle_timeout`, `language`, and `tokens_per_day`) in `repos[]` or from the CLI with `margo repos`. Matching `routes` entries take precedence over `repos[]`, and `repos[]` overrides global defaults:
+
+```sh
+# Configure per-repository model, review settings, and daily token budget
+margo repos set my-org/service --model @heavy --effort high --intensity heavy --plan groups --timeout 20m --idle-timeout 3m --language en --tokens-per-day 2M
+
+# List configured repositories, clear one field with default/unlimited, or clear all review overrides
+margo repos list
+margo repos set my-org/service --tokens-per-day unlimited
+margo repos clear my-org/service
+```
+
+Set global automatic watch limits (`watch.limits.per_hour`, `watch.limits.per_day`, and `watch.limits.tokens_per_day`) with `margo config limits`. Daily token budgets accept shorthand suffixes (`k`, `M`, `B`) or `unlimited`/`0` and apply to automatic watch reviews across the local calendar day (manual reviews still run). Inspect today's token usage and per-repository totals with `margo serve status`:
+
+```sh
+margo config limits --per-hour 5 --per-day 30 --tokens-per-day 10M
+margo config limits --tokens-per-day unlimited
+margo config explain --repo my-org/service
+margo serve status
+```
+
 GitHub credentials are required for `margo pr` and `margo post`; `margo serve` and `margo-tray` can start without credentials so you can sign in or import a dedicated Margo account from `margo-tray` (**Settings -> Publishing**) or the CLI (`margo github login --web`, `margo github import [login]`, `printf '%s\n' "$TOKEN" | margo github login --token-stdin`). Dedicated credentials are stored in Margo's OS keyring namespace without modifying your terminal's default `gh` login, and switching accounts via `margo-tray` or `margo github use` applies live without restarting `margo serve`. When `github.user` is unset, Margo uses `GH_TOKEN`, `GITHUB_TOKEN`, or `gh auth token`; when `github.user` is set without a Margo keyring entry, Margo falls back to `gh auth token --hostname github.com --user <user>`.
 
 For automatic screening, omitted or null `watch.authors` uses `OWNER`, `MEMBER` and `COLLABORATOR`. `CONTRIBUTOR` is valid but not a default. An explicit empty list matches nobody. An unknown role or surrounding whitespace pauses automatic screening until the list is corrected and confirmed; the tray never silently drops a role.

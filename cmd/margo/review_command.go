@@ -143,6 +143,7 @@ func runReview(args []string) int {
 		Model:        settings.Model,
 		Effort:       settings.Effort,
 		EffortSource: settings.EffortSource,
+		Language:     settings.Language,
 		Plan:         settings.Plan,
 		Intensity:    settings.Intensity,
 		ModelSource:  settings.ModelSource,
