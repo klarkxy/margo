@@ -44,3 +44,34 @@ func TestPollRefreshRediscoversAfterProbeTimeout(t *testing.T) {
 		}
 	}
 }
+
+func TestDispatchNotificationsRespectsToggle(t *testing.T) {
+	events := []trayapp.Event{
+		trayapp.EventDraftReady{Repo: "o/r", Number: 7, DraftID: "d1", Findings: 2},
+	}
+
+	var sent []string
+	dispatchNotifications(t.Context(), func() bool { return false }, func() string { return "en" }, events, func(id, title, body string, _ trayapp.Event) {
+		sent = append(sent, id+"|"+title+"|"+body)
+	})
+	if len(sent) != 0 {
+		t.Fatalf("disabled notifications still sent: %v", sent)
+	}
+
+	dispatchNotifications(t.Context(), func() bool { return true }, func() string { return "en" }, events, func(id, title, body string, _ trayapp.Event) {
+		sent = append(sent, id+"|"+title+"|"+body)
+	})
+	if len(sent) != 1 || sent[0] != "draft:d1|Margo|Margo has 2 comments on o/r#7" {
+		t.Fatalf("enabled notifications sent = %v", sent)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	sent = nil
+	dispatchNotifications(ctx, func() bool { return true }, func() string { return "en" }, events, func(id, title, body string, _ trayapp.Event) {
+		sent = append(sent, id)
+	})
+	if len(sent) != 0 {
+		t.Fatalf("canceled context still sent notifications: %v", sent)
+	}
+}

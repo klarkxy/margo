@@ -524,6 +524,8 @@ var stringsJA = map[string]string{
 	"cfgLanguage":          "UI・レビュー言語",
 	"cfgThemeMode":         "テーマ",
 	"cfgThemeHint":         "このコンピューターのトレイだけに影響し、すぐに反映されます。",
+	"cfgNotifications":     "デスクトップ通知",
+	"cfgNotificationsHint": "新しい下書き、投稿完了、エラー時にシステム通知を表示します。このコンピューターのトレイだけに影響し、すぐに反映されます。",
 	"themeSystem":          "システム",
 	"themeLight":           "ライト",
 	"themeDark":            "ダーク",

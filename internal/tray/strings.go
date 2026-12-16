@@ -530,6 +530,8 @@ var stringTable = map[string]map[string]string{
 		"cfgLanguage":          "界面与审查语言",
 		"cfgThemeMode":         "主题",
 		"cfgThemeHint":         "只影响这台电脑上的托盘，立即生效。",
+		"cfgNotifications":     "桌面通知",
+		"cfgNotificationsHint": "有新草稿、已发布或审查出错时发送系统通知。只影响这台电脑上的托盘，立即生效。",
 		"themeSystem":          "跟随系统",
 		"themeLight":           "浅色",
 		"themeDark":            "深色",

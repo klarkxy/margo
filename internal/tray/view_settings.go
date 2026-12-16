@@ -1067,6 +1067,21 @@ func (m *Model) configSubUI(c *ui.Context, cfgPath string, status api.Status, on
 			})
 	})
 
+	ui.Column(c).
+		FillWidth().
+		Padding(12, 16, 12, 16).
+		Gap(8).
+		Draw(func(p *ui.Painter, r ui.Rect) {
+			drawPanel(p, r, pal.Surface, pal.Border)
+		}).
+		Children(func() {
+			notifications := m.NotificationsEnabled()
+			if uiSwitch(c, &notifications, m.Text("cfgNotifications")).Changed() {
+				m.SetNotificationsEnabled(notifications)
+			}
+			ui.Text(c, m.Text("cfgNotificationsHint")).FontSize(12).TextColor(pal.TextDim).MaxLines(2)
+		})
+
 	ui.Row(c).FillWidth().Gap(14).Wrap().Children(func() {
 		m.limitTile(c, "logs.keep_days", "qKeepDays", &m.cfgForm.LogsKeepDays, intToStr(m.cfgBase.Logs.KeepDays), intToStr(store.DefaultLogKeepDays), m.Text("limitDays"), "",
 			[][2]string{{"7", "7d"}, {"14", "14d"}, {"30", "30d"}, {"90", "90d"}}, nil)

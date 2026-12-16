@@ -284,10 +284,12 @@ type Model struct {
 	lastSettingsSub   int
 	historyDraft      string
 	selectedAttempt   engine.AttemptView
-	activePage        int
-	cfgSubPage        int
-	themeMode         int
-	sidebarWidth      float32
+	activePage           int
+	cfgSubPage           int
+	themeMode            int
+	notificationsSet     bool
+	notificationsEnabled bool
+	sidebarWidth         float32
 	searchQuery       string
 	repoQuery         string
 	inventoryFilter   int
@@ -364,9 +366,10 @@ type Model struct {
 	postFeedbackRepo   string
 	postFeedbackNumber int
 
-	OnEvents          func([]Event)
-	OnThemeChange     func(int)
-	OpenPath          func(string) error
+	OnEvents              func([]Event)
+	OnThemeChange         func(int)
+	OnNotificationsChange func(bool)
+	OpenPath              func(string) error
 	PickRepoDirectory func(string) (string, error)
 	folderResult      <-chan folderSelection
 	pendingEvents     []Event

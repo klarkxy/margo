@@ -420,6 +420,36 @@ func (m *Model) SetThemeMode(mode int) {
 	}
 }
 
+func (m *Model) NotificationsEnabled() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.notificationsSet {
+		return defaultNotificationsEnabled()
+	}
+	return m.notificationsEnabled
+}
+
+func (m *Model) SetNotificationsEnabled(enabled bool) {
+	m.mu.Lock()
+	current := defaultNotificationsEnabled()
+	if m.notificationsSet {
+		current = m.notificationsEnabled
+	}
+	if current == enabled {
+		m.notificationsSet = true
+		m.notificationsEnabled = enabled
+		m.mu.Unlock()
+		return
+	}
+	m.notificationsSet = true
+	m.notificationsEnabled = enabled
+	onChange := m.OnNotificationsChange
+	m.mu.Unlock()
+	if onChange != nil {
+		onChange(enabled)
+	}
+}
+
 func (m *Model) WBMode() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
