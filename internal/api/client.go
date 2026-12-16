@@ -47,7 +47,7 @@ type Status struct {
 	Language         string        `json:"language"`
 	Readiness        string        `json:"readiness"`
 	Health           *DaemonHealth `json:"health,omitempty"`
-	Watch struct {
+	Watch            struct {
 		Hour          int              `json:"hour"`
 		HourLimit     int              `json:"hour_limit"`
 		Day           int              `json:"day"`
