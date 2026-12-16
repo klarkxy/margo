@@ -201,7 +201,7 @@ func newConfigForm(cfg store.Config) configForm {
 		LabelDecision:      cfg.Labels.NeedsDecision,
 		LabelReReview:      cfg.Labels.ReReview,
 		LabelReviewer:      cfg.Labels.Reviewer,
-		Repos:              slices.Clone(cfg.Repos),
+		Repos:              store.CloneRepos(cfg.Repos),
 		Providers:          slices.Clone(cfg.Providers),
 		People:             slices.Clone(cfg.People),
 		Models:             maps.Clone(cfg.Models),
@@ -567,6 +567,11 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 		m.mu.Unlock()
 		m.cfgBase, m.cfgRevision = pending.Config, pending.Revision
 		m.cfgForm.WatchAutoPost = false
+		for i := range m.cfgForm.Repos {
+			if m.cfgForm.Repos[i].AutoPost != nil && *m.cfgForm.Repos[i].AutoPost {
+				m.cfgForm.Repos[i].AutoPost = nil
+			}
+		}
 		m.cfgEditRev++
 		m.cfgSavedKey = ""
 		m.reconcileConfigDirty()
@@ -579,8 +584,12 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 	} else {
 		m.pendingCfg = nil
 	}
-	enabled := pending != nil && pending.saved && pending.Config.Watch.AutoPost &&
+	confirmed := pending != nil && pending.saved && pending.Config.AnyAutoPostEnabled() &&
 		confirmation != nil && (enabling || confirmation.enableDone && confirmation.enableErr == nil)
+	if confirmed {
+		confirmation.applied = true
+	}
+	enabled := confirmed && pending.Config.Watch.AutoPost
 	// A healthy read clears the load error, but is not consent to discard a
 	// draft. Keep the original revision with it so stale saves still conflict.
 	apply := pending != nil && (pending.explicit && pending.editRev == m.cfgEditRev ||
@@ -1140,7 +1149,7 @@ func (m *Model) saveForm() {
 	if m.configSaveInFlight() || m.hasMissingWatchedRepoPath() {
 		return
 	}
-	if state := m.autoPostState(); state.enabling || state.enableDone && state.enableErr == nil && !m.cfgForm.WatchAutoPost {
+	if state := m.autoPostState(); state.enabling || state.enableDone && state.enableErr == nil && !state.applied {
 		return
 	}
 	m.cfgDirty = true

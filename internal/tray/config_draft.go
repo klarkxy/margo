@@ -43,9 +43,24 @@ func draftText(original, input string) string {
 	return strings.TrimSpace(input)
 }
 
+func equalBoolPtr(a, b *bool) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+func cloneBoolPtr(v *bool) *bool {
+	if v == nil {
+		return nil
+	}
+	c := *v
+	return &c
+}
+
 func draftRepos(base, edited []store.RepoConfig) []store.RepoConfig {
-	out := slices.Clone(edited)
-	if slices.Equal(base, edited) {
+	out := store.CloneRepos(edited)
+	if slices.EqualFunc(base, edited, store.EqualRepoConfig) {
 		return out
 	}
 	// Repair may combine fields from several rows or rename a repository.
@@ -114,7 +129,7 @@ func (f configForm) changedFields(base store.Config) ([]string, error) {
 	add("routes", !slices.EqualFunc(base.Routes, next.Routes, equalDraftRoute))
 	add("providers", !slices.Equal(base.Providers, next.Providers))
 	add("people", !slices.Equal(base.People, next.People))
-	if !slices.Equal(base.Repos, next.Repos) {
+	if !slices.EqualFunc(base.Repos, next.Repos, store.EqualRepoConfig) {
 		fields = append(fields, changedRepoFields(base.Repos, next.Repos)...)
 	}
 	a, b := base.Watch, next.Watch
@@ -196,6 +211,9 @@ func changedRepoFields(before, after []store.RepoConfig) []string {
 		}
 		if old.TokensPerDay != repo.TokensPerDay {
 			fields = append(fields, prefix+".tokens_per_day")
+		}
+		if !equalBoolPtr(old.AutoPost, repo.AutoPost) {
+			fields = append(fields, prefix+".auto_post")
 		}
 	}
 	for key := range index {

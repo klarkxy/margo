@@ -248,7 +248,12 @@ var stringsJA = map[string]string{
 	"repoMoreSettings":        "詳細設定",
 	"repoTokenUsage":          "本日の使用量 %s",
 	"repoTokenUsageWithLimit": "本日の使用量 %s / %s",
-	"followDefault":       "全体設定に従う",
+	"repoAutoPostLabel":       "自動投稿",
+	"repoAutoPostOnList":      "個別に自動投稿をオン",
+	"repoAutoPostOffList":     "個別に自動投稿をオフ",
+	"repoAutoPostSummaryOn":   "自動投稿: オン",
+	"repoAutoPostSummaryOff":  "自動投稿: オフ",
+	"followDefault":           "全体設定に従う",
 	"watchActive":         "監視中",
 
 	"repoWatchMode":        "レビュー方式",

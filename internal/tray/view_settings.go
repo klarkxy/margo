@@ -995,7 +995,7 @@ func (m *Model) configSubPublish(c *ui.Context, cfgSnap api.ConfigSnapshot) {
 			drawPanel(p, r, pal.Surface, pal.Border)
 		}).
 		Children(func() {
-			m.autoPostControls(c, cfgSnap.Config.Watch.AutoPost)
+			m.autoPostControls(c, cfgSnap.Config.Watch.AutoPost, cfgSnap.Config.AnyAutoPostEnabled())
 			ui.Text(c, fmt.Sprintf(m.Text("cfgAutoPostDesc"), activeUser)).FontSize(12).TextColor(pal.TextMuted).MaxLines(3)
 		})
 

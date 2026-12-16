@@ -943,6 +943,42 @@ func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
 				}
 			})
 
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(6).Children(func() {
+				ui.Text(c, m.Text("repoAutoPostLabel")).FontSize(12).Bold().TextColor(pal.TextMuted)
+				curAutoPost := 0
+				if repo != nil && repo.AutoPost != nil {
+					if *repo.AutoPost {
+						curAutoPost = 1
+					} else {
+						curAutoPost = 2
+					}
+				}
+				for _, opt := range []struct {
+					idx   int
+					label string
+				}{
+					{0, m.Text("followDefault")},
+					{1, m.Text("cfgOn")},
+					{2, m.Text("cfgOff")},
+				} {
+					selected := curAutoPost == opt.idx
+					if uiButtonChoice(c, opt.label, selected).Clicked() && !selected {
+						target := ensure()
+						switch opt.idx {
+						case 1:
+							v := true
+							target.AutoPost = &v
+						case 2:
+							v := false
+							target.AutoPost = &v
+						default:
+							target.AutoPost = nil
+						}
+						m.stageConfigEdit()
+					}
+				}
+			})
+
 			timeoutFieldKey := "repos." + repoKey + ".timeout"
 			idleFieldKey := "repos." + repoKey + ".idle_timeout"
 			hasMore := repo != nil && (repo.Plan != "" || repo.Timeout != "" || repo.IdleTimeout != "" || repo.Language != "")
@@ -1083,7 +1119,7 @@ func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
 	}
 	if removeIdx >= 0 {
 		return func() {
-			repo := m.cfgForm.Repos[removeIdx]
+			repo := store.CloneRepoConfig(m.cfgForm.Repos[removeIdx])
 			m.removeRepo = &repo
 		}
 	}

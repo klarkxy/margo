@@ -248,7 +248,12 @@ var stringsEN = map[string]string{
 	"repoMoreSettings":        "More settings",
 	"repoTokenUsage":          "Used today: %s",
 	"repoTokenUsageWithLimit": "Used today: %s / %s",
-	"followDefault":       "Global Default",
+	"repoAutoPostLabel":       "Auto-post",
+	"repoAutoPostOnList":      "Repo auto-post enabled",
+	"repoAutoPostOffList":     "Repo auto-post disabled",
+	"repoAutoPostSummaryOn":   "Auto-post: On",
+	"repoAutoPostSummaryOff":  "Auto-post: Off",
+	"followDefault":           "Global Default",
 	"watchActive":         "Watching",
 
 	"repoWatchMode":        "Review mode",

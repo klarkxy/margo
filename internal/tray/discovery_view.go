@@ -246,6 +246,13 @@ func (m *Model) repoOverrideSummary(repo store.RepoConfig) string {
 	if repo.TokensPerDay > 0 {
 		parts = append(parts, store.FormatTokenCount(repo.TokensPerDay)+"/d")
 	}
+	if repo.AutoPost != nil {
+		if *repo.AutoPost {
+			parts = append(parts, m.Text("repoAutoPostSummaryOn"))
+		} else {
+			parts = append(parts, m.Text("repoAutoPostSummaryOff"))
+		}
+	}
 	return strings.Join(parts, " · ")
 }
 
@@ -366,6 +373,13 @@ func (m *Model) removeDialog(c *ui.Context) {
 			if repo.TokensPerDay > 0 {
 				items = append(items, [2]string{"quotaTokensDay", formatEditableTokenBudget(repo.TokensPerDay)})
 			}
+			if repo.AutoPost != nil {
+				val := m.Text("cfgOff")
+				if *repo.AutoPost {
+					val = m.Text("cfgOn")
+				}
+				items = append(items, [2]string{"repoAutoPostLabel", val})
+			}
 			for _, item := range items {
 				ui.Text(c, m.Text(item[0])+": "+orDefault(item[1], "—")).TextColor(pal.Text)
 			}
@@ -375,7 +389,7 @@ func (m *Model) removeDialog(c *ui.Context) {
 					open = false
 				}
 				if uiButton(c, m.Text("cfgDelete"), btnDangerSolid).Clicked() && open {
-					idx := slices.Index(m.cfgForm.Repos, repo)
+					idx := slices.IndexFunc(m.cfgForm.Repos, func(r store.RepoConfig) bool { return store.EqualRepoConfig(r, repo) })
 					if idx >= 0 {
 						m.deleteRepoRule(idx)
 						m.stageConfigEdit()

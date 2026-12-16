@@ -290,3 +290,139 @@ func TestRepoConflictEditorAndResolveNewFields(t *testing.T) {
 		t.Fatalf("merged repo mismatch: %+v", got)
 	}
 }
+
+func boolPtr(v bool) *bool { return &v }
+
+func TestRepoAutoPostDraftCloneUndoAndSummary(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Watch.Owners = []string{"org"}
+	cfg.Repos = []store.RepoConfig{
+		{
+			Name:      "org/app",
+			Path:      "/work/app",
+			Watch:     true,
+			WatchMode: store.RepoWatchInclude,
+			AutoPost:  boolPtr(true),
+		},
+	}
+	m, _ := phaseBFixture(t, cfg)
+
+	// Distinct pointer with equal value must not be treated as a change or alias cfgBase.
+	if m.cfgForm.Repos[0].AutoPost == m.cfgBase.Repos[0].AutoPost {
+		t.Fatal("newConfigForm aliased RepoConfig.AutoPost pointer")
+	}
+	checkDraftFields(t, m)
+
+	// Mutating the form pointer must not mutate cfgBase or outgoing toConfig snapshot.
+	nextBefore, err := m.cfgForm.toConfig(m.cfgBase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nextBefore.Repos[0].AutoPost == m.cfgForm.Repos[0].AutoPost {
+		t.Fatal("toConfig aliased RepoConfig.AutoPost pointer")
+	}
+	*m.cfgForm.Repos[0].AutoPost = false
+	if !*m.cfgBase.Repos[0].AutoPost || !*nextBefore.Repos[0].AutoPost {
+		t.Fatal("mutating form AutoPost leaked into base or toConfig output")
+	}
+	m.stageConfigEdit()
+	checkDraftFields(t, m, "repos.org/app.auto_post")
+
+	// Summary includes repo auto-post state for both on and off.
+	summaryOff := m.configGroupSummary(m.cfgForm.Repos)
+	if !strings.Contains(summaryOff, m.Text("repoAutoPostSummaryOff")) {
+		t.Fatalf("configGroupSummary missing off label: %q", summaryOff)
+	}
+	if got := m.repoOverrideSummary(m.cfgForm.Repos[0]); !strings.Contains(got, m.Text("repoAutoPostSummaryOff")) {
+		t.Fatalf("repoOverrideSummary missing off label: %q", got)
+	}
+	if got := m.repoOverrideSummary(m.cfgBase.Repos[0]); !strings.Contains(got, m.Text("repoAutoPostSummaryOn")) {
+		t.Fatalf("repoOverrideSummary missing on label: %q", got)
+	}
+
+	// Change entry displays localized from/to and undo deep-copies the restored pointer.
+	baseForm := newConfigForm(m.cfgBase)
+	change := m.configChange("repos.org/app.auto_post", &baseForm)
+	if change.from != m.Text("cfgOn") || change.to != m.Text("cfgOff") || change.undo == nil {
+		t.Fatalf("unexpected auto_post change: %+v", change)
+	}
+	change.undo()
+	if m.cfgForm.Repos[0].AutoPost == nil || !*m.cfgForm.Repos[0].AutoPost {
+		t.Fatalf("undo did not restore AutoPost=true: %+v", m.cfgForm.Repos[0].AutoPost)
+	}
+	if m.cfgForm.Repos[0].AutoPost == baseForm.Repos[0].AutoPost {
+		t.Fatal("undo aliased AutoPost pointer with base form")
+	}
+	m.stageConfigEdit()
+	checkDraftFields(t, m)
+
+	// Tri-state editor clicks cycle inherit -> on -> off -> inherit on a discovered repo.
+	row := repoRow{Name: "org/new", Owner: "org", Index: -1, Mode: store.RepoWatchInherit, Watched: true, Status: repoRowWatchedByOwner}
+	v := ui.NewTester(func(c *ui.Context) { m.repoEditor(c, pal(c), row) }, 960, 900)
+	if err := v.Click(m.Text("cfgOn")); err != nil {
+		t.Fatal(err)
+	}
+	v.Frame()
+	if len(m.cfgForm.Repos) != 2 || m.cfgForm.Repos[1].AutoPost == nil || !*m.cfgForm.Repos[1].AutoPost {
+		t.Fatalf("clicking On did not set AutoPost=true: %+v", m.cfgForm.Repos)
+	}
+	if err := v.Click(m.Text("cfgOff")); err != nil {
+		t.Fatal(err)
+	}
+	v.Frame()
+	if m.cfgForm.Repos[1].AutoPost == nil || *m.cfgForm.Repos[1].AutoPost {
+		t.Fatalf("clicking Off did not set AutoPost=false: %+v", m.cfgForm.Repos[1].AutoPost)
+	}
+	// Click followDefault inside the auto-post row (sits horizontally between repoAutoPostLabel and cfgOn).
+	labelRect, ok1 := v.Find(m.Text("repoAutoPostLabel"))
+	onRect, ok2 := v.Find(m.Text("cfgOn"))
+	if !ok1 || !ok2 {
+		t.Fatalf("missing auto-post row bounds: %v", v.Texts())
+	}
+	v.ClickAt((labelRect.X+labelRect.W+onRect.X)/2, onRect.Y+onRect.H/2)
+	v.Frame()
+	if m.cfgForm.Repos[1].AutoPost != nil {
+		t.Fatalf("clicking followDefault did not reset AutoPost to nil: %+v", m.cfgForm.Repos[1].AutoPost)
+	}
+}
+
+func TestRepoConflictEditorAndResolveAutoPost(t *testing.T) {
+	cfg := store.Config{
+		Repos: []store.RepoConfig{
+			{Name: "Org/App", Path: "/a", AutoPost: boolPtr(true), Watch: true, WatchMode: store.RepoWatchInclude},
+			{Name: "org/app", Path: "/b", AutoPost: boolPtr(false), WatchMode: store.RepoWatchExclude},
+		},
+	}
+	m := NewModel(&fakeClient{status: api.Status{Language: "en"}})
+	m.cfgForm = newConfigForm(cfg)
+
+	v := ui.NewTester(func(c *ui.Context) {
+		m.conflictEditor(c, pal(c), "org/app", []int{0, 1})
+	}, 960, 700)
+	if !v.HasText("auto_post") || !v.HasText(`[0] "true"`) || !v.HasText(`[1] "false"`) {
+		t.Fatalf("missing auto_post conflict row: %v", v.Texts())
+	}
+
+	// Explicit selection picks [1] (false) with deep copy.
+	origPtr := m.cfgForm.Repos[1].AutoPost
+	m.resolveRepoConflict([]int{0, 1}, repoChoices{
+		Name: 1, Mode: 1, Path: 1, Model: 1, Effort: 1,
+		Intensity: 1, Plan: 1, Timeout: 1, IdleTimeout: 1, Language: 1, TokensPerDay: 1,
+		AutoPost: 2,
+	})
+	if len(m.cfgForm.Repos) != 1 || m.cfgForm.Repos[0].AutoPost == nil || *m.cfgForm.Repos[0].AutoPost {
+		t.Fatalf("resolved AutoPost mismatch: %+v", m.cfgForm.Repos)
+	}
+	if m.cfgForm.Repos[0].AutoPost == origPtr {
+		t.Fatal("resolveRepoConflict aliased AutoPost pointer")
+	}
+
+	// Fallback when choice.AutoPost == 0 picks ids[0] safely.
+	m.cfgForm = newConfigForm(cfg)
+	m.resolveRepoConflict([]int{0, 1}, repoChoices{
+		Name: 1, Mode: 1, Path: 1, Model: 1, Effort: 1,
+	})
+	if len(m.cfgForm.Repos) != 1 || m.cfgForm.Repos[0].AutoPost == nil || !*m.cfgForm.Repos[0].AutoPost {
+		t.Fatalf("fallback resolved AutoPost mismatch: %+v", m.cfgForm.Repos)
+	}
+}

@@ -59,7 +59,7 @@ func (m *Model) pendingConfigFields() []string {
 			delete(draft.RepoTokenInputs, repoKey)
 			continue
 		case strings.HasPrefix(e.field, "repos["):
-			if !slices.Equal(draft.Repos, base.Repos) {
+			if !slices.EqualFunc(draft.Repos, base.Repos, store.EqualRepoConfig) {
 				invalid = append(invalid, "repos")
 			}
 			base.Repos, draft.Repos = nil, nil
@@ -222,7 +222,7 @@ func (m *Model) configChange(key string, b *configForm) draftChange {
 			clear(m.routeEditing)
 		})
 	case "repos":
-		return group("cfgReposSec", b.Repos, f.Repos, func() { f.Repos = b.Repos; clear(f.RepoTokenInputs); clear(m.editingRepoPaths) })
+		return group("cfgReposSec", b.Repos, f.Repos, func() { f.Repos = store.CloneRepos(b.Repos); clear(f.RepoTokenInputs); clear(m.editingRepoPaths) })
 	}
 	return m.repoChange(key, b.Repos)
 }
@@ -270,6 +270,13 @@ func (m *Model) configGroupSummary(group any) string {
 			if repo.TokensPerDay > 0 {
 				extras = append(extras, store.FormatTokenCount(repo.TokensPerDay)+"/d")
 			}
+			if repo.AutoPost != nil {
+				if *repo.AutoPost {
+					extras = append(extras, m.Text("repoAutoPostSummaryOn"))
+				} else {
+					extras = append(extras, m.Text("repoAutoPostSummaryOff"))
+				}
+			}
 			line := repo.Name + " · " + repo.EffectiveWatchMode()
 			if len(extras) > 0 {
 				line += " " + strings.Join(extras, " ")
@@ -306,7 +313,7 @@ func (m *Model) repoChange(key string, before []store.RepoConfig) draftChange {
 	}
 	if name == "order" {
 		var sorted []store.RepoConfig
-		after := slices.Clone(f.Repos)
+		after := store.CloneRepos(f.Repos)
 		names := func(rows []store.RepoConfig) string {
 			var list []string
 			for _, r := range rows {
@@ -324,7 +331,7 @@ func (m *Model) repoChange(key string, before []store.RepoConfig) draftChange {
 				after[i], sorted = sorted[0], sorted[1:]
 			}
 		}
-		return draftChange{m.Text("cfgRepoOrder"), names(after), names(f.Repos), func() { f.Repos = after }}
+		return draftChange{m.Text("cfgRepoOrder"), names(after), names(f.Repos), func() { f.Repos = store.CloneRepos(after) }}
 	}
 	a, z := index(before, name), index(f.Repos, name)
 	if a < 0 && z >= 0 {
@@ -343,7 +350,7 @@ func (m *Model) repoChange(key string, before []store.RepoConfig) draftChange {
 					break
 				}
 			}
-			f.Repos = slices.Insert(f.Repos, pos, before[a])
+			f.Repos = slices.Insert(f.Repos, pos, store.CloneRepoConfig(before[a]))
 		}}
 	}
 	// A repository name can itself contain dots.
@@ -437,6 +444,24 @@ func (m *Model) repoChange(key string, before []store.RepoConfig) draftChange {
 			undo: func() {
 				r.TokensPerDay = old.TokensPerDay
 				delete(f.RepoTokenInputs, name)
+			},
+		}
+	case "auto_post":
+		format := func(v *bool) string {
+			if v == nil {
+				return m.Text("followDefault")
+			}
+			if *v {
+				return m.Text("cfgOn")
+			}
+			return m.Text("cfgOff")
+		}
+		return draftChange{
+			title: old.Name + " · " + m.Text("repoAutoPostLabel"),
+			from:  format(old.AutoPost),
+			to:    format(r.AutoPost),
+			undo: func() {
+				r.AutoPost = cloneBoolPtr(old.AutoPost)
 			},
 		}
 	case "watch":

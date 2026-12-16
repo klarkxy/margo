@@ -191,6 +191,7 @@ type autoPostConfirmation struct {
 	enabling   bool
 	enableDone bool
 	enableErr  error
+	applied    bool
 }
 
 type publishConfirmation struct {

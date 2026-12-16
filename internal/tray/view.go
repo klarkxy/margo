@@ -432,7 +432,7 @@ func (m *Model) statusBar(c *ui.Context, status api.Status, attempts []engine.At
 		if m.configReadySnapshot() {
 			cfgSnap, _ := m.ConfigAndMetrics()
 			autoPostLabel := m.Text("topAutoPostOff")
-			if cfgSnap.Config.Watch.AutoPost {
+			if cfgSnap.Config.AnyAutoPostEnabled() {
 				autoPostLabel = m.Text("topAutoPostOn")
 			}
 			if statusTextButton(c, autoPostLabel).Clicked() {
