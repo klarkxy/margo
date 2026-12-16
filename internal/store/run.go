@@ -20,6 +20,7 @@ type RunSettings struct {
 	ModelSource string
 	IdleTimeout time.Duration
 	Timeout     time.Duration
+	Language    string
 }
 
 type RunScope struct {
@@ -50,6 +51,8 @@ type ResolvedRun struct {
 	IdleExplicit      string
 	TimeoutSource     string
 	TimeoutExplicit   string
+	LanguageSource    string
+	LanguageExplicit  string
 }
 
 func ResolveRun(cfg Config, repo *RepoConfig, person *PersonConfig, flags RunFlags) (RunSettings, error) {
@@ -189,6 +192,8 @@ func ResolveRunFor(cfg Config, scope RunScope) (ResolvedRun, error) {
 		settings.Plan, settings.PlanSource, settings.PlanExplicit = flags.Plan, "flag", flags.Plan
 	case routePlan != "":
 		settings.Plan, settings.PlanSource, settings.PlanExplicit = routePlan, routePlanExplain, routePlan
+	case repo != nil && repo.Plan != "":
+		settings.Plan, settings.PlanSource, settings.PlanExplicit = repo.Plan, repoExplainLabel, repo.Plan
 	case cfg.Plan != "":
 		settings.Plan, settings.PlanSource, settings.PlanExplicit = cfg.Plan, "config", cfg.Plan
 	default:
@@ -200,6 +205,8 @@ func ResolveRunFor(cfg Config, scope RunScope) (ResolvedRun, error) {
 		settings.Intensity, settings.IntensitySource, settings.IntensityExplicit = flags.Intensity, "flag", flags.Intensity
 	case routeIntensity != "":
 		settings.Intensity, settings.IntensitySource, settings.IntensityExplicit = routeIntensity, routeIntensityExplain, routeIntensity
+	case repo != nil && repo.Intensity != "":
+		settings.Intensity, settings.IntensitySource, settings.IntensityExplicit = repo.Intensity, repoExplainLabel, repo.Intensity
 	case cfg.Intensity != "":
 		settings.Intensity, settings.IntensitySource, settings.IntensityExplicit = cfg.Intensity, "config", cfg.Intensity
 	default:
@@ -225,6 +232,12 @@ func ResolveRunFor(cfg Config, scope RunScope) (ResolvedRun, error) {
 		settings.IdleSource = poolSource
 		settings.IdleExplicit = poolIdle
 	}
+	if repo != nil && repo.IdleTimeout != "" {
+		idleValue = repo.IdleTimeout
+		idleField = repoRunLabel + ".idle_timeout"
+		settings.IdleSource = repoExplainLabel
+		settings.IdleExplicit = repo.IdleTimeout
+	}
 	idle, err := parseRunDuration(idleValue, idleField)
 	if err != nil {
 		return ResolvedRun{}, err
@@ -247,6 +260,11 @@ func ResolveRunFor(cfg Config, scope RunScope) (ResolvedRun, error) {
 		timeoutField = routeTimeoutRun + ".timeout"
 		settings.TimeoutSource = routeTimeoutExplain
 		settings.TimeoutExplicit = routeTimeout
+	case repo != nil && repo.Timeout != "":
+		timeoutValue = repo.Timeout
+		timeoutField = repoRunLabel + ".timeout"
+		settings.TimeoutSource = repoExplainLabel
+		settings.TimeoutExplicit = repo.Timeout
 	case cfg.Timeout != "":
 		timeoutValue = cfg.Timeout
 		settings.TimeoutSource = "config"
@@ -257,6 +275,15 @@ func ResolveRunFor(cfg Config, scope RunScope) (ResolvedRun, error) {
 		return ResolvedRun{}, err
 	}
 	settings.Timeout = timeout
+
+	switch {
+	case repo != nil && repo.Language != "":
+		settings.Language, settings.LanguageSource, settings.LanguageExplicit = repo.Language, repoExplainLabel, repo.Language
+	case cfg.Language != "":
+		settings.Language, settings.LanguageSource, settings.LanguageExplicit = cfg.Language, "config", cfg.Language
+	default:
+		settings.Language, settings.LanguageSource, settings.LanguageExplicit = "zh", "default", ""
+	}
 	return settings, nil
 }
 
@@ -293,6 +320,7 @@ type WatchSettings struct {
 	WaitForChecks bool
 	PerHour       int
 	PerDay        int
+	TokensPerDay  int64
 	KeepDays      int
 	Logs          LogSettings
 }
@@ -369,6 +397,12 @@ func ResolveWatch(cfg Config) (WatchSettings, error) {
 			return settings, fmt.Errorf("invalid watch.limits.per_day %d", cfg.Watch.Limits.PerDay)
 		}
 		settings.PerDay = cfg.Watch.Limits.PerDay
+	}
+	if cfg.Watch.Limits.TokensPerDay != 0 {
+		if cfg.Watch.Limits.TokensPerDay < 0 {
+			return settings, fmt.Errorf("invalid watch.limits.tokens_per_day %d", cfg.Watch.Limits.TokensPerDay)
+		}
+		settings.TokensPerDay = cfg.Watch.Limits.TokensPerDay
 	}
 	logs, err := ResolveLogs(cfg)
 	if err != nil {

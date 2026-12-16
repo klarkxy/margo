@@ -153,6 +153,10 @@ type Usage struct {
 	Reasoning     int `json:"reasoning"`
 }
 
+func (u Usage) Total() int64 {
+	return int64(u.UncachedInput) + int64(u.CacheRead) + int64(u.CacheWrite) + int64(u.Output)
+}
+
 type Perf struct {
 	Subprocs     int64   `json:"subprocs"`
 	SubprocCPUMs int64   `json:"subproc_cpu_ms"`
