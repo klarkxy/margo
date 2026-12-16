@@ -40,8 +40,11 @@ func (m *Model) listSelection(groups []RepoGroup) (string, int) {
 	return item.Repo, item.Number
 }
 
+// Opening a row replaces the manual editor in the detail pane, except the
+// editor that row itself opened.
 func (m *Model) openReview(repo string, number int) {
-	if m.suspendedInput != nil && !strings.EqualFold(m.enqueuePR, prRef(repo, number)) {
+	m.selectedAttempt = engine.AttemptView{}
+	if m.suspendedInput == nil || !strings.EqualFold(m.enqueuePR, prRef(repo, number)) {
 		m.setManualReviewOpen(false)
 	}
 	m.Select(repo, number)
@@ -108,6 +111,22 @@ func (m *Model) detailGroupsForMode(mode int, groups, filtered []RepoGroup, atte
 	}
 }
 
+// The attempts snapshot holds only the newest runs. A selected run that ages
+// out of it keeps showing its last known state.
+func (m *Model) workbenchDetail(c *ui.Context, attempts []engine.AttemptView, prs []engine.PRView, groups, filtered []RepoGroup, drafts []store.DraftSummary) {
+	if m.notificationView() != nil || m.WBMode() != wbModeJobs || m.selectedAttempt.ID == "" {
+		m.detail(c, groups, filtered)
+		return
+	}
+	for _, attempt := range attempts {
+		if attempt.ID == m.selectedAttempt.ID {
+			m.selectedAttempt = attempt
+			break
+		}
+	}
+	m.jobDetail(c, m.selectedAttempt, prs, groups, drafts)
+}
+
 func (m *Model) workbench(c *ui.Context, attempts []engine.AttemptView, prs []engine.PRView, groups []RepoGroup, drafts []store.DraftSummary, access []gh.RepoAccess) {
 	width, _ := c.Size()
 	if m.notificationView() != nil {
@@ -131,7 +150,7 @@ func (m *Model) workbench(c *ui.Context, attempts []engine.AttemptView, prs []en
 				m.returnToList()
 			}
 			filtered := m.detailGroupsForMode(m.WBMode(), groups, m.filteredGroups(groups), attention)
-			m.detail(c, groups, filtered)
+			m.workbenchDetail(c, attempts, prs, groups, filtered, drafts)
 		})
 		return
 	}
@@ -147,7 +166,7 @@ func (m *Model) workbench(c *ui.Context, attempts []engine.AttemptView, prs []en
 			m.manualReview(c)
 			return
 		}
-		m.detail(c, groups, filtered)
+		m.workbenchDetail(c, attempts, prs, groups, filtered, drafts)
 	}).Grow(1)
 	if split.Changed() {
 		if next := clampWorkbenchSidebarWidth(splitWidth, width); next != shownWidth {

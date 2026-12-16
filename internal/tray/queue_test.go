@@ -102,7 +102,7 @@ func TestAttemptRowsMoveRetryFromPRDetailToQueue(t *testing.T) {
 	if _, ok := listView.AccessByRole(ui.RoleButton, m.Text("retry")); ok {
 		t.Error("PR detail attempt history still shows a retry button")
 	}
-	queueView := ui.NewTester(func(c *ui.Context) { m.queueAttempt(c, latestErr, "", false, true, false) }, 640, 140)
+	queueView := ui.NewTester(func(c *ui.Context) { m.queueAttempt(c, latestErr, "", true, false) }, 640, 140)
 	if _, ok := queueView.AccessByRole(ui.RoleButton, m.Text("retry")); !ok {
 		t.Error("queue card lost the retry button for a retryable error attempt")
 	}

@@ -171,7 +171,7 @@ func attemptDurationText(attempt engine.AttemptView, now time.Time) string {
 	return ""
 }
 
-func (m *Model) queueAttempt(c *ui.Context, attempt engine.AttemptView, title string, canInspect, canRetry, selected bool) {
+func (m *Model) queueAttempt(c *ui.Context, attempt engine.AttemptView, title string, canRetry, selected bool) {
 	pal := pal(c)
 	now := time.Now()
 	repo, number := attemptPRParts(attempt)
@@ -210,8 +210,8 @@ func (m *Model) queueAttempt(c *ui.Context, attempt engine.AttemptView, title st
 						ui.Spacer(c)
 					})
 				})
-				if openLine.Clicked() && canInspect && repo != "" {
-					m.openReview(repo, number)
+				if openLine.Clicked() {
+					m.openJob(attempt)
 				}
 				if repo != "" && attemptRunning(attempt) {
 					if uiButtonSmall(c, m.Text("cancel"), btnQuiet).Shrink(0).Clicked() {
@@ -238,8 +238,8 @@ func (m *Model) queueAttempt(c *ui.Context, attempt engine.AttemptView, title st
 						}
 					})
 				})
-				if openBody.Clicked() && canInspect && repo != "" {
-					m.openReview(repo, number)
+				if openBody.Clicked() {
+					m.openJob(attempt)
 				}
 			}
 			if attemptError(attempt) {
