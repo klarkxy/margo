@@ -47,11 +47,14 @@ type Status struct {
 	Language         string        `json:"language"`
 	Readiness        string        `json:"readiness"`
 	Health           *DaemonHealth `json:"health,omitempty"`
-	Watch            struct {
-		Hour      int `json:"hour"`
-		HourLimit int `json:"hour_limit"`
-		Day       int `json:"day"`
-		DayLimit  int `json:"day_limit"`
+	Watch struct {
+		Hour          int              `json:"hour"`
+		HourLimit     int              `json:"hour_limit"`
+		Day           int              `json:"day"`
+		DayLimit      int              `json:"day_limit"`
+		DayTokens     int64            `json:"day_tokens"`
+		DayTokenLimit int64            `json:"day_token_limit"`
+		RepoDayTokens map[string]int64 `json:"repo_day_tokens,omitempty"`
 	} `json:"watch"`
 	RepoAccess       []gh.RepoAccess `json:"repo_access"`
 	WatchedRepos     []string        `json:"watched_repos"`

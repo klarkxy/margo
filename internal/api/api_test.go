@@ -23,6 +23,7 @@ import (
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/secret"
 	"github.com/klarkxy/margo/internal/state"
@@ -1432,5 +1433,118 @@ func TestProviderModelsAndProbeEndpoints(t *testing.T) {
 	_, err = client.ProviderModels(ctx, "missing-provider", false)
 	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusNotFound {
 		t.Fatalf("missing provider models error = %v, want HTTP 404", err)
+	}
+}
+
+func TestStatusReportsDailyTokenUsageAndConfigPersistsRepoSettings(t *testing.T) {
+	f := newAPIFixtureOpts(t, enginetest.Options{
+		NoAutoStart: true,
+		Config: func(c *store.Config) {
+			c.Watch.Limits.TokensPerDay = 2_000_000
+			c.Repos = []store.RepoConfig{{Name: "o/r1", Watch: true}, {Name: "o/r2", Watch: true}}
+		},
+	}, stubRepoInfo{})
+	now := time.Now()
+	dayStart, _ := policy.DayWindow(now)
+	todayAt := dayStart.Add(time.Second)
+	yesterdayAt := dayStart.Add(-time.Hour)
+
+	for _, seed := range []struct {
+		id    string
+		pr    string
+		at    time.Time
+		usage state.Usage
+	}{
+		{"0000000000001yest", "o/r1#1", yesterdayAt, state.Usage{UncachedInput: 99_999}},
+		{"0000000000002r1a", "o/r1#2", todayAt, state.Usage{UncachedInput: 1000, CacheRead: 500, Output: 200, Reasoning: 99}},
+		{"0000000000003r2a", "o/r2#3", todayAt.Add(time.Second), state.Usage{UncachedInput: 300, CacheWrite: 100}},
+	} {
+		if err := f.harness.Store.AppendAttempt(state.AttemptEvent{
+			Ev: state.EvStarted, ID: seed.id, At: seed.at, PR: seed.pr, Head: "h", Trigger: "watch",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		u := seed.usage
+		if err := f.harness.Store.AppendAttempt(state.AttemptEvent{
+			Ev: state.EvFinished, ID: seed.id, At: seed.at, PR: seed.pr, Outcome: state.OutcomeSucceeded, Usage: &u,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.harness.Start()
+	f.harness.Barrier()
+
+	w := f.request(t, "GET", "/api/status", "Bearer "+f.token, f.addr, "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", w.Code, w.Body)
+	}
+	var st Status
+	if err := json.Unmarshal(w.Body.Bytes(), &st); err != nil {
+		t.Fatal(err)
+	}
+	if st.Watch.DayTokens != 2100 || st.Watch.DayTokenLimit != 2_000_000 {
+		t.Fatalf("watch token status = %+v, want day_tokens=2100 limit=2000000", st.Watch)
+	}
+	if st.Watch.RepoDayTokens["o/r1"] != 1700 || st.Watch.RepoDayTokens["o/r2"] != 400 || len(st.Watch.RepoDayTokens) != 2 {
+		t.Fatalf("repo_day_tokens = %v, want o/r1=1700 o/r2=400", st.Watch.RepoDayTokens)
+	}
+
+	client, err := DiscoverIn(f.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	cfg := store.DefaultConfig()
+	cfg.Providers = []store.ProviderConfig{{Name: "p", Protocol: llm.ProtocolOpenAIChat, BaseURL: "https://example.test/v1"}}
+	cfg.Model = "p/m1"
+	if err := store.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := client.Config(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := snap.Config
+	next.Watch.Limits.TokensPerDay = 1_500_000
+	next.Repos = []store.RepoConfig{{
+		Name:         "o/r1",
+		Path:         t.TempDir(),
+		Watch:        true,
+		Model:        "p/m2",
+		Effort:       "high",
+		Intensity:    store.IntensityHeavy,
+		Plan:         "groups",
+		Timeout:      "15m",
+		IdleTimeout:  "4m",
+		Language:     "ja",
+		TokensPerDay: 500_000,
+	}}
+	saved, err := client.SaveConfig(ctx, next, snap.Revision)
+	if err != nil {
+		t.Fatalf("SaveConfig valid repo settings failed: %v", err)
+	}
+	reloaded, err := client.Config(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.Config.Watch.Limits.TokensPerDay != 1_500_000 || len(reloaded.Config.Repos) != 1 {
+		t.Fatalf("reloaded config = %+v", reloaded.Config)
+	}
+	gotRepo := reloaded.Config.Repos[0]
+	if gotRepo.Model != "p/m2" || gotRepo.Effort != "high" || gotRepo.Intensity != store.IntensityHeavy ||
+		gotRepo.Plan != "groups" || gotRepo.Timeout != "15m" || gotRepo.IdleTimeout != "4m" ||
+		gotRepo.Language != "ja" || gotRepo.TokensPerDay != 500_000 {
+		t.Fatalf("persisted repo settings mismatch: %+v", gotRepo)
+	}
+
+	bad := reloaded.Config
+	bad.Repos[0].TokensPerDay = -1
+	if _, err := client.SaveConfig(ctx, bad, saved.Revision); err == nil {
+		t.Fatal("expected SaveConfig to reject negative repo tokens_per_day")
+	} else {
+		var apiErr *Error
+		if !errors.As(err, &apiErr) || apiErr.Status != http.StatusBadRequest {
+			t.Fatalf("expected HTTP 400 for invalid repo tokens_per_day, got %v", err)
+		}
 	}
 }

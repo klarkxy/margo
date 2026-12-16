@@ -205,6 +205,12 @@ type AttemptView struct {
 	Publish     *state.Publication  `json:"publish,omitempty"`
 }
 
+type tokenSpend struct {
+	at     time.Time
+	repo   string
+	tokens int64
+}
+
 type Engine struct {
 	scopeRevision uint64
 	discovery     discoveryCoordinator
@@ -236,6 +242,7 @@ type Engine struct {
 	attemptPositions     map[string]int
 	lastByDraft          map[string]string
 	watchStarts          []time.Time
+	tokenSpends          []tokenSpend
 	polling              bool
 	pollTimer            func() bool
 	loggedOnce           map[string]string

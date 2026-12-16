@@ -397,9 +397,12 @@ func NewServer(b Backend) *Handler {
 		if snap.Readiness != "starting" {
 			attempts = eng.Attempts("", 0)
 		}
+		dayStart, nextDay := policy.DayWindow(now)
 		counts := map[string]int{}
 		publish := map[string]int{}
 		var watchHour, watchDay int
+		var dayTokens int64
+		repoDayTokens := map[string]int64{}
 		for _, a := range attempts {
 			if a.Outcome == "" {
 				counts["running"]++
@@ -417,6 +420,20 @@ func NewServer(b Backend) *Handler {
 					watchDay++
 				}
 			}
+			if a.Usage != nil {
+				ts := a.FinishedAt
+				if ts.IsZero() {
+					ts = a.StartedAt
+				}
+				if !ts.Before(dayStart) && ts.Before(nextDay) {
+					if tok := a.Usage.Total(); tok > 0 {
+						dayTokens += tok
+						if k, err := state.ParsePRKey(a.PR); err == nil {
+							repoDayTokens[k.FullName()] += tok
+						}
+					}
+				}
+			}
 		}
 		ready := 0
 		for _, pv := range snap.PRs {
@@ -431,6 +448,11 @@ func NewServer(b Backend) *Handler {
 		status.Watch.HourLimit = settings.PerHour
 		status.Watch.Day = watchDay
 		status.Watch.DayLimit = settings.PerDay
+		status.Watch.DayTokens = dayTokens
+		status.Watch.DayTokenLimit = settings.TokensPerDay
+		if len(repoDayTokens) > 0 {
+			status.Watch.RepoDayTokens = repoDayTokens
+		}
 		if h.watcher != nil {
 			wh := h.watcher.Health()
 			health := DaemonHealth{
