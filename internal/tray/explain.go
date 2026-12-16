@@ -57,6 +57,8 @@ var reasonExplanations = map[policy.Reason]explanation{
 	policy.ReasonBreakerOpen:       {key: "reason_breaker_open", primary: suggestModel},
 	policy.ReasonQuotaHour:         {key: "reason_quota_hour", primary: suggestLimits},
 	policy.ReasonQuotaDay:          {key: "reason_quota_day", primary: suggestLimits},
+	policy.ReasonTokenBudgetGlobal: {key: "reason_token_budget_global", primary: suggestLimits},
+	policy.ReasonTokenBudgetRepo:   {key: "reason_token_budget_repo", primary: suggestRepos},
 }
 
 var errorExplanations = map[policy.ErrorClass]explanation{

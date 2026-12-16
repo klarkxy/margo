@@ -969,6 +969,13 @@ func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay,
 			[][2]string{{"20", "20"}, {"50", "50"}, {"100", "100"}, {"300", "300"}}, &quotaUsage{usedDay, effDayLimit})
 	})
 
+	status, _, _, _, _, _, _ := m.refreshSnapshot()
+	ui.Row(c).FillWidth().Gap(14).Wrap().Children(func() {
+		m.tokenLimitTile(c, "watch.limits.tokens_per_day", "quotaTokensDay", &m.cfgForm.LimitTokensPerDay, m.cfgBase.Watch.Limits.TokensPerDay, m.Text("quotaTokensDayDesc"),
+			[][2]string{{"0", m.Text("tokenUnlimited")}, {"500K", "500K"}, {"2M", "2M"}, {"5M", "5M"}, {"10M", "10M"}},
+			tokenQuotaUsage{used: status.Watch.DayTokens, current: status.Watch.DayTokenLimit})
+	})
+
 }
 
 func (m *Model) configSubPublish(c *ui.Context, cfgSnap api.ConfigSnapshot) {

@@ -52,6 +52,12 @@ func (m *Model) pendingConfigFields() []string {
 			base.Watch.Owners = nil
 			draft.WatchOwners, draft.ConfirmOwnerRepair = "", false
 			continue
+		case strings.HasPrefix(e.field, "repos.") && strings.HasSuffix(e.field, ".tokens_per_day"):
+			repoKey := strings.TrimSuffix(strings.TrimPrefix(e.field, "repos."), ".tokens_per_day")
+			invalid = append(invalid, e.field)
+			draft.RepoTokenInputs = maps.Clone(draft.RepoTokenInputs)
+			delete(draft.RepoTokenInputs, repoKey)
+			continue
 		case strings.HasPrefix(e.field, "repos["):
 			if !slices.Equal(draft.Repos, base.Repos) {
 				invalid = append(invalid, "repos")
@@ -67,6 +73,8 @@ func (m *Model) pendingConfigFields() []string {
 			draft.LimitPerHour = intToStr(m.cfgBase.Watch.Limits.PerHour)
 		case "watch.limits.per_day":
 			draft.LimitPerDay = intToStr(m.cfgBase.Watch.Limits.PerDay)
+		case "watch.limits.tokens_per_day":
+			draft.LimitTokensPerDay = formatEditableTokenBudget(m.cfgBase.Watch.Limits.TokensPerDay)
 		case "logs.keep_days":
 			draft.LogsKeepDays = intToStr(m.cfgBase.Logs.KeepDays)
 		default:
@@ -141,6 +149,24 @@ func (m *Model) configChange(key string, b *configForm) draftChange {
 		return text("quotaHour", b.LimitPerHour, &f.LimitPerHour)
 	case "watch.limits.per_day":
 		return text("quotaDay", b.LimitPerDay, &f.LimitPerDay)
+	case "watch.limits.tokens_per_day":
+		from := m.Text("tokenUnlimited")
+		if m.cfgBase.Watch.Limits.TokensPerDay > 0 {
+			from = formatEditableTokenBudget(m.cfgBase.Watch.Limits.TokensPerDay)
+		}
+		to := m.Text("tokenUnlimited")
+		if f.emptyLimits[key] {
+			to = m.Text("cfgUnfinished")
+		} else if raw := strings.TrimSpace(f.LimitTokensPerDay); raw != "" {
+			if n, err := store.ParseTokenCount(raw); err == nil {
+				if n > 0 {
+					to = formatEditableTokenBudget(n)
+				}
+			} else {
+				to = raw
+			}
+		}
+		return draftChange{m.Text("quotaTokensDay"), from, to, func() { f.LimitTokensPerDay = b.LimitTokensPerDay }}
 	case "watch.wait_for_checks":
 		return toggle("cfgWaitForChecks", b.WatchWaitForChecks, &f.WatchWaitForChecks)
 	case "watch.auto_post":
@@ -196,7 +222,7 @@ func (m *Model) configChange(key string, b *configForm) draftChange {
 			clear(m.routeEditing)
 		})
 	case "repos":
-		return group("cfgReposSec", b.Repos, f.Repos, func() { f.Repos = b.Repos; clear(m.editingRepoPaths) })
+		return group("cfgReposSec", b.Repos, f.Repos, func() { f.Repos = b.Repos; clear(f.RepoTokenInputs); clear(m.editingRepoPaths) })
 	}
 	return m.repoChange(key, b.Repos)
 }
@@ -226,7 +252,29 @@ func (m *Model) configGroupSummary(group any) string {
 		}
 	case []store.RepoConfig:
 		for _, repo := range v {
-			parts = append(parts, strings.TrimSpace(repo.Name+" · "+repo.EffectiveWatchMode()+" "+repo.Path+" "+repo.Model+" "+repo.Effort))
+			var extras []string
+			for _, s := range []string{
+				repo.Path,
+				repo.Model,
+				repo.Effort,
+				repo.Intensity,
+				repo.Plan,
+				repo.Timeout,
+				repo.IdleTimeout,
+				repo.Language,
+			} {
+				if s != "" {
+					extras = append(extras, s)
+				}
+			}
+			if repo.TokensPerDay > 0 {
+				extras = append(extras, store.FormatTokenCount(repo.TokensPerDay)+"/d")
+			}
+			line := repo.Name + " · " + repo.EffectiveWatchMode()
+			if len(extras) > 0 {
+				line += " " + strings.Join(extras, " ")
+			}
+			parts = append(parts, strings.TrimSpace(line))
 		}
 	}
 	if len(parts) == 0 {
@@ -305,6 +353,24 @@ func (m *Model) repoChange(key string, before []store.RepoConfig) draftChange {
 	}
 	name, part := name[:i], name[i+1:]
 	a, z = index(before, name), index(f.Repos, name)
+	if a < 0 && z >= 0 && part == "tokens_per_day" {
+		r := &f.Repos[z]
+		to := m.Text("tokenUnlimited")
+		if raw, ok := f.RepoTokenInputs[name]; ok {
+			to = raw
+		} else if r.TokensPerDay > 0 {
+			to = formatEditableTokenBudget(r.TokensPerDay)
+		}
+		return draftChange{
+			title: r.Name + " · " + m.Text("quotaTokensDay"),
+			from:  m.Text("tokenUnlimited"),
+			to:    to,
+			undo: func() {
+				r.TokensPerDay = 0
+				delete(f.RepoTokenInputs, name)
+			},
+		}
+	}
 	if a < 0 || z < 0 {
 		return draftChange{title: key}
 	}
@@ -327,6 +393,52 @@ func (m *Model) repoChange(key string, before []store.RepoConfig) draftChange {
 		return change("repoModelLabel", old.Model, r.Model, func() { r.Model = old.Model })
 	case "effort":
 		return change("cfgEffort", old.Effort, r.Effort, func() { r.Effort = old.Effort })
+	case "intensity":
+		format := func(v string) string {
+			if v == "" {
+				return ""
+			}
+			return m.intensityValueLabel(v)
+		}
+		return change("cfgIntensity", format(old.Intensity), format(r.Intensity), func() { r.Intensity = old.Intensity })
+	case "plan":
+		format := func(v string) string {
+			if v == "" {
+				return ""
+			}
+			return m.planValueLabel(v)
+		}
+		return change("cfgPlan", format(old.Plan), format(r.Plan), func() { r.Plan = old.Plan })
+	case "timeout":
+		return change("cfgTimeout", old.Timeout, r.Timeout, func() { r.Timeout = old.Timeout })
+	case "idle_timeout":
+		return change("qIdleTimeout", old.IdleTimeout, r.IdleTimeout, func() { r.IdleTimeout = old.IdleTimeout })
+	case "language":
+		return change("cfgLanguage", old.Language, r.Language, func() { r.Language = old.Language })
+	case "tokens_per_day":
+		from := m.Text("tokenUnlimited")
+		if old.TokensPerDay > 0 {
+			from = formatEditableTokenBudget(old.TokensPerDay)
+		}
+		to := m.Text("tokenUnlimited")
+		if raw, ok := f.RepoTokenInputs[name]; ok {
+			if n, err := store.ParseTokenCount(raw); err != nil {
+				to = raw
+			} else if n > 0 {
+				to = formatEditableTokenBudget(n)
+			}
+		} else if r.TokensPerDay > 0 {
+			to = formatEditableTokenBudget(r.TokensPerDay)
+		}
+		return draftChange{
+			title: old.Name + " · " + m.Text("quotaTokensDay"),
+			from:  from,
+			to:    to,
+			undo: func() {
+				r.TokensPerDay = old.TokensPerDay
+				delete(f.RepoTokenInputs, name)
+			},
+		}
 	case "watch":
 		return change("cfgWho", old.EffectiveWatchMode(), r.EffectiveWatchMode(), func() {
 			r.Watch, r.WatchMode = old.Watch, old.WatchMode

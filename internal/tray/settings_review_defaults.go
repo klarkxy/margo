@@ -118,6 +118,22 @@ func (m *Model) jumpToConfigField(key string) {
 		}
 		m.SetActivePage(PageRepos)
 		return
+	case strings.HasPrefix(key, "repos."):
+		rest := strings.TrimPrefix(key, "repos.")
+		repoName := rest
+		field := ""
+		if dot := strings.LastIndexByte(rest, '.'); dot >= 0 {
+			repoName = rest[:dot]
+			field = rest[dot+1:]
+		}
+		if field == "timeout" || field == "idle_timeout" {
+			if m.repoMoreOpen == nil {
+				m.repoMoreOpen = map[string]bool{}
+			}
+			m.repoMoreOpen[repoName] = true
+		}
+		m.openRepoList(repoName)
+		return
 	case strings.HasPrefix(key, "repos["):
 		m.focusConfigKey = ""
 		m.openRepoList("")

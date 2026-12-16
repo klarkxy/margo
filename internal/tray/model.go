@@ -344,6 +344,7 @@ type Model struct {
 	cfgForm           configForm
 	openRepoPath      string // Visible without an edit; never a draft or auto-post blocker.
 	editingRepoPaths  map[string]bool
+	repoMoreOpen      map[string]bool
 	cfgActiveFields   map[string]*cfgFieldEdit
 	cfgDiscardPressed bool
 	confirmReload     bool

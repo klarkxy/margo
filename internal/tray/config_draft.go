@@ -52,9 +52,12 @@ func draftRepos(base, edited []store.RepoConfig) []store.RepoConfig {
 	// Path-only entries have no key at all. Preserve selected literals rather
 	// than choosing an arbitrary source row by name, and trim new input.
 	names, paths := make(map[string]bool, len(base)), make(map[string]bool, len(base))
+	timeouts, idleTimeouts := make(map[string]bool, len(base)), make(map[string]bool, len(base))
 	for _, repo := range base {
 		names[repo.Name] = true
 		paths[repo.Path] = true
+		timeouts[repo.Timeout] = true
+		idleTimeouts[repo.IdleTimeout] = true
 	}
 	for i, repo := range out {
 		if !names[repo.Name] {
@@ -62,6 +65,12 @@ func draftRepos(base, edited []store.RepoConfig) []store.RepoConfig {
 		}
 		if !paths[repo.Path] {
 			out[i].Path = strings.TrimSpace(repo.Path)
+		}
+		if !timeouts[repo.Timeout] {
+			out[i].Timeout = strings.TrimSpace(repo.Timeout)
+		}
+		if !idleTimeouts[repo.IdleTimeout] {
+			out[i].IdleTimeout = strings.TrimSpace(repo.IdleTimeout)
 		}
 	}
 	return out
@@ -119,6 +128,7 @@ func (f configForm) changedFields(base store.Config) ([]string, error) {
 	add("watch.wait_for_checks", !reflect.DeepEqual(a.WaitForChecks, b.WaitForChecks))
 	add("watch.limits.per_hour", a.Limits.PerHour != b.Limits.PerHour)
 	add("watch.limits.per_day", a.Limits.PerDay != b.Limits.PerDay)
+	add("watch.limits.tokens_per_day", a.Limits.TokensPerDay != b.Limits.TokensPerDay)
 	add("logs.keep_days", base.Logs.KeepDays != next.Logs.KeepDays)
 	add("labels.approved", base.Labels.Approved != next.Labels.Approved)
 	add("labels.changes_requested", base.Labels.ChangesRequested != next.Labels.ChangesRequested)
@@ -168,6 +178,24 @@ func changedRepoFields(before, after []store.RepoConfig) []string {
 		}
 		if old.Effort != repo.Effort {
 			fields = append(fields, prefix+".effort")
+		}
+		if old.Intensity != repo.Intensity {
+			fields = append(fields, prefix+".intensity")
+		}
+		if old.Plan != repo.Plan {
+			fields = append(fields, prefix+".plan")
+		}
+		if old.Timeout != repo.Timeout {
+			fields = append(fields, prefix+".timeout")
+		}
+		if old.IdleTimeout != repo.IdleTimeout {
+			fields = append(fields, prefix+".idle_timeout")
+		}
+		if old.Language != repo.Language {
+			fields = append(fields, prefix+".language")
+		}
+		if old.TokensPerDay != repo.TokensPerDay {
+			fields = append(fields, prefix+".tokens_per_day")
 		}
 	}
 	for key := range index {
