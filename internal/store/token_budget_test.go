@@ -107,6 +107,7 @@ func TestRepoConfigHasReviewOverrides(t *testing.T) {
 	if base.HasReviewOverrides() {
 		t.Fatal("base repo should not report review overrides")
 	}
+	boolPtr := func(v bool) *bool { return &v }
 	cases := []RepoConfig{
 		{Model: "m"},
 		{Effort: "high"},
@@ -116,6 +117,8 @@ func TestRepoConfigHasReviewOverrides(t *testing.T) {
 		{IdleTimeout: "3m"},
 		{Language: "en"},
 		{TokensPerDay: 1000},
+		{AutoPost: boolPtr(true)},
+		{AutoPost: boolPtr(false)},
 	}
 	for i, tc := range cases {
 		if !tc.HasReviewOverrides() {
@@ -226,7 +229,8 @@ func TestUnknownConfigKeysAcceptsRepoReviewSettingsAndTokenBudgets(t *testing.T)
 			"timeout": "15m",
 			"idle_timeout": "3m",
 			"language": "en",
-			"tokens_per_day": 500000
+			"tokens_per_day": 500000,
+			"auto_post": true
 		}]
 	}`)
 	unknown, err := UnknownConfigKeys(raw)
@@ -235,5 +239,113 @@ func TestUnknownConfigKeysAcceptsRepoReviewSettingsAndTokenBudgets(t *testing.T)
 	}
 	if len(unknown) != 0 {
 		t.Fatalf("unexpected unknown keys: %#v", unknown)
+	}
+}
+
+func TestRepoAutoPostHelpers(t *testing.T) {
+	boolPtr := func(v bool) *bool { return &v }
+
+	// EffectiveAutoPost & AnyAutoPostEnabled
+	cfg := DefaultConfig()
+	cfg.Watch.AutoPost = false
+	cfg.Repos = []RepoConfig{
+		{Name: "Org/On", AutoPost: boolPtr(true)},
+		{Name: "Org/Off", AutoPost: boolPtr(false)},
+		{Name: "Org/Inherit"},
+		{Name: "Org/Dup", AutoPost: boolPtr(true)},
+		{Name: "org/dup", AutoPost: boolPtr(false)},
+	}
+	if !cfg.EffectiveAutoPost("org/on") {
+		t.Fatal("expected org/on effective auto_post = true")
+	}
+	if cfg.EffectiveAutoPost("org/off") {
+		t.Fatal("expected org/off effective auto_post = false")
+	}
+	if cfg.EffectiveAutoPost("org/inherit") {
+		t.Fatal("expected org/inherit to inherit global false")
+	}
+	if cfg.EffectiveAutoPost("org/unknown") {
+		t.Fatal("expected org/unknown to inherit global false")
+	}
+	if cfg.EffectiveAutoPost("org/dup") {
+		t.Fatal("expected conflicting duplicate repo to fall back to global false")
+	}
+	if !cfg.AnyAutoPostEnabled() {
+		t.Fatal("expected AnyAutoPostEnabled = true when a repo enables auto_post")
+	}
+
+	cfgGlobalOn := DefaultConfig()
+	cfgGlobalOn.Watch.AutoPost = true
+	cfgGlobalOn.Repos = []RepoConfig{
+		{Name: "Org/Off", AutoPost: boolPtr(false)},
+		{Name: "Org/Inherit"},
+	}
+	if cfgGlobalOn.EffectiveAutoPost("org/off") {
+		t.Fatal("expected org/off override to suppress global true")
+	}
+	if !cfgGlobalOn.EffectiveAutoPost("org/inherit") {
+		t.Fatal("expected org/inherit to inherit global true")
+	}
+	if !cfgGlobalOn.AnyAutoPostEnabled() {
+		t.Fatal("expected AnyAutoPostEnabled = true when global is true")
+	}
+
+	// DisableAllAutoPost clears global + repo true while preserving explicit false and avoiding slice aliasing.
+	origRepos := CloneRepos(cfg.Repos)
+	cfg.Watch.AutoPost = true
+	alias := cfg
+	if !alias.DisableAllAutoPost() {
+		t.Fatal("expected DisableAllAutoPost to report change")
+	}
+	if alias.Watch.AutoPost {
+		t.Fatal("expected global Watch.AutoPost cleared")
+	}
+	if alias.Repos[0].AutoPost != nil {
+		t.Fatalf("expected repo auto_post=true cleared to nil, got %v", *alias.Repos[0].AutoPost)
+	}
+	if alias.Repos[1].AutoPost == nil || *alias.Repos[1].AutoPost {
+		t.Fatalf("expected explicit repo auto_post=false preserved, got %v", alias.Repos[1].AutoPost)
+	}
+	if alias.Repos[3].AutoPost != nil {
+		t.Fatalf("expected duplicate repo auto_post=true cleared to nil, got %v", *alias.Repos[3].AutoPost)
+	}
+	if alias.Repos[4].AutoPost == nil || *alias.Repos[4].AutoPost {
+		t.Fatalf("expected explicit duplicate repo auto_post=false preserved, got %v", alias.Repos[4].AutoPost)
+	}
+	if alias.AnyAutoPostEnabled() {
+		t.Fatal("expected AnyAutoPostEnabled = false after DisableAllAutoPost")
+	}
+	if alias.DisableAllAutoPost() {
+		t.Fatal("second DisableAllAutoPost should report no change")
+	}
+	// Original slice must remain untouched.
+	if !EqualRepoConfig(cfg.Repos[0], origRepos[0]) {
+		t.Fatal("DisableAllAutoPost mutated aliased slice")
+	}
+
+	// CloneRepos nil preservation and deep copy
+	if CloneRepos(nil) != nil {
+		t.Fatal("CloneRepos(nil) should return nil")
+	}
+	cloned := CloneRepos([]RepoConfig{{Name: "o/r", AutoPost: boolPtr(true)}})
+	*cloned[0].AutoPost = false
+	src := RepoConfig{Name: "o/r", AutoPost: boolPtr(true)}
+	dst := CloneRepoConfig(src)
+	*dst.AutoPost = false
+	if !*src.AutoPost {
+		t.Fatal("CloneRepoConfig aliased AutoPost pointer")
+	}
+
+	// EqualRepoConfig compares AutoPost by value, not pointer address
+	a := RepoConfig{Name: "o/r", Model: "m", AutoPost: boolPtr(true)}
+	b := RepoConfig{Name: "o/r", Model: "m", AutoPost: boolPtr(true)}
+	if !EqualRepoConfig(a, b) {
+		t.Fatal("EqualRepoConfig should treat distinct pointers to equal bools as equal")
+	}
+	c := RepoConfig{Name: "o/r", Model: "m", AutoPost: boolPtr(false)}
+	d := RepoConfig{Name: "o/r", Model: "m", AutoPost: nil}
+	e := RepoConfig{Name: "o/r", Model: "other", AutoPost: boolPtr(true)}
+	if EqualRepoConfig(a, c) || EqualRepoConfig(c, d) || EqualRepoConfig(a, e) {
+		t.Fatal("EqualRepoConfig matched unequal RepoConfigs")
 	}
 }

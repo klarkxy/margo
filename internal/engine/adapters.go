@@ -169,17 +169,24 @@ func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow fun
 	if err != nil {
 		return state.Publication{Status: "failed", Error: llm.SanitizeErrorText(err.Error())}
 	}
-	if !cfg.Watch.AutoPost {
+	if !cfg.AnyAutoPostEnabled() {
 		return state.Publication{Status: "skipped"}
 	}
 	if p.Book != nil {
-		if draft, derr := p.Book.LoadDraft(draftID); derr == nil && draft.IsIncomplete() {
-			warn := incompleteAutoPostWarning(draftID)
-			if p.Logf != nil {
-				p.Logf("auto-post draft %s: %s", draftID, warn)
+		if draft, derr := p.Book.LoadDraft(draftID); derr == nil {
+			if !cfg.EffectiveAutoPost(draft.Owner + "/" + draft.Repo) {
+				return state.Publication{Status: "skipped"}
 			}
-			return state.Publication{Status: "skipped", Warnings: []string{warn}}
+			if draft.IsIncomplete() {
+				warn := incompleteAutoPostWarning(draftID)
+				if p.Logf != nil {
+					p.Logf("auto-post draft %s: %s", draftID, warn)
+				}
+				return state.Publication{Status: "skipped", Warnings: []string{warn}}
+			}
 		}
+	} else if !cfg.Watch.AutoPost {
+		return state.Publication{Status: "skipped"}
 	}
 	ghClient := p.githubClient()
 	if ghClient != nil && !strings.EqualFold(strings.TrimSpace(cfg.GitHub.User), strings.TrimSpace(ghClient.User)) {

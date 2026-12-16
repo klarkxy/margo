@@ -86,6 +86,7 @@ type RepoConfig struct {
 	IdleTimeout  string `json:"idle_timeout,omitempty"`
 	Language     string `json:"language,omitempty"`
 	TokensPerDay int64  `json:"tokens_per_day,omitempty"`
+	AutoPost     *bool  `json:"auto_post,omitempty"`
 }
 
 func (r RepoConfig) HasReviewOverrides() bool {
@@ -96,7 +97,43 @@ func (r RepoConfig) HasReviewOverrides() bool {
 		r.Timeout != "" ||
 		r.IdleTimeout != "" ||
 		r.Language != "" ||
-		r.TokensPerDay > 0
+		r.TokensPerDay > 0 ||
+		r.AutoPost != nil
+}
+
+func CloneRepoConfig(r RepoConfig) RepoConfig {
+	if r.AutoPost != nil {
+		v := *r.AutoPost
+		r.AutoPost = &v
+	}
+	return r
+}
+
+func CloneRepos(repos []RepoConfig) []RepoConfig {
+	if repos == nil {
+		return nil
+	}
+	out := make([]RepoConfig, len(repos))
+	for i, r := range repos {
+		out[i] = CloneRepoConfig(r)
+	}
+	return out
+}
+
+func equalBoolPtr(a, b *bool) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+func EqualRepoConfig(a, b RepoConfig) bool {
+	if !equalBoolPtr(a.AutoPost, b.AutoPost) {
+		return false
+	}
+	a.AutoPost = nil
+	b.AutoPost = nil
+	return a == b
 }
 
 func (r RepoConfig) EffectiveWatchMode() string {
@@ -321,6 +358,45 @@ type Config struct {
 	Logs             LogsConfig               `json:"logs,omitempty"`
 	Labels           LabelsConfig             `json:"labels,omitempty"`
 	GitHub           GitHubConfig             `json:"github,omitempty"`
+}
+
+func (c Config) EffectiveAutoPost(repoName string) bool {
+	if r := FindRepo(c, repoName); r != nil && r.AutoPost != nil {
+		return *r.AutoPost
+	}
+	return c.Watch.AutoPost
+}
+
+func (c Config) AnyAutoPostEnabled() bool {
+	if c.Watch.AutoPost {
+		return true
+	}
+	for _, r := range c.Repos {
+		if r.AutoPost != nil && *r.AutoPost {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Config) DisableAllAutoPost() bool {
+	changed := false
+	if c.Watch.AutoPost {
+		c.Watch.AutoPost = false
+		changed = true
+	}
+	cloned := false
+	for i := range c.Repos {
+		if c.Repos[i].AutoPost != nil && *c.Repos[i].AutoPost {
+			if !cloned {
+				c.Repos = CloneRepos(c.Repos)
+				cloned = true
+			}
+			c.Repos[i].AutoPost = nil
+			changed = true
+		}
+	}
+	return changed
 }
 
 func IsolateUserDirsForTest(t testing.TB) {

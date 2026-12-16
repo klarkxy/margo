@@ -131,15 +131,15 @@ margo config explain --repo my-org/service --author guest-dev --role CONTRIBUTOR
 
 ### Repository-Level Settings and Daily Token Budgets
 
-Configure per-repository review overrides (`model`, `effort`, `intensity`, `plan`, `timeout`, `idle_timeout`, `language`, and `tokens_per_day`) in `repos[]` or from the CLI with `margo repos`. Matching `routes` entries take precedence over `repos[]`, and `repos[]` overrides global defaults:
+Configure per-repository review overrides (`model`, `effort`, `intensity`, `plan`, `timeout`, `idle_timeout`, `language`, `tokens_per_day`, and `auto_post`) in `repos[]` or from the CLI with `margo repos`. Matching `routes` entries take precedence over `repos[]`, and `repos[]` overrides global defaults:
 
 ```sh
-# Configure per-repository model, review settings, and daily token budget
-margo repos set my-org/service --model @heavy --effort high --intensity heavy --plan groups --timeout 20m --idle-timeout 3m --language en --tokens-per-day 2M
+# Configure per-repository model, review settings, daily token budget, and auto-post policy
+margo repos set my-org/service --model @heavy --effort high --intensity heavy --plan groups --timeout 20m --idle-timeout 3m --language en --tokens-per-day 2M --auto-post false
 
 # List configured repositories, clear one field with default/unlimited, or clear all review overrides
 margo repos list
-margo repos set my-org/service --tokens-per-day unlimited
+margo repos set my-org/service --tokens-per-day unlimited --auto-post default
 margo repos clear my-org/service
 ```
 
@@ -186,7 +186,7 @@ Key invariants:
 - Reviews persist two-tier checkpoints keyed by input fingerprint (`survey`, `planner`, per-direction or per-group `reviewer`, and `recheck` stages, plus intra-agent turn state on the same model endpoint). Interrupted runs, transient retries, `margo serve` restarts, and `@pool` failovers resume from completed work automatically; pass `--fresh` on `margo review`, `margo pr`, or `margo jobs retry` to start from scratch, and any diff change invalidates old checkpoints automatically.
 - With `watch.wait_for_checks` enabled, automatic reviews distinguish a confirmed empty CI result from an unreadable one (including 403/404). Failed or unreadable checks block the review. The same head is rechecked with exponential backoff for up to 24 hours in the running service, starting at the watch interval and doubling up to an hour. Longer configured intervals and rate-limit delays are respected. Pausing suspends these reads. After retries end, request a manual review or push a new commit. Confirmed pending CI retains its separate 30-minute wait from first seeing the head.
 - `watch.who: requested` tracks individual reviewer requests, not team membership. If eligibility is lost before auto-post, the draft stays local. Restoring the request does not automatically repost an existing draft.
-- Manual reviews save local drafts only. Only watch-triggered reviews auto-post when `watch.auto_post` is enabled, and incomplete drafts (where any scheduled agent failed or timed out after exhausting retries) skip auto-post and stay open locally for manual inspection.
+- Manual reviews save local drafts only. Only watch-triggered reviews auto-post when effective auto-post is enabled (`watch.auto_post` globally, or overridden per repository via `repos[].auto_post`), and incomplete drafts (where any scheduled agent failed or timed out after exhausting retries) skip auto-post and stay open locally for manual inspection.
 - If a draft is marked reconciliation pending after an interrupted publish, run `margo post <draft-id> --reconcile` to look up the original review without posting a duplicate.
 - Stop `margo serve` and `margo-tray` and back up the state directory before upgrading. Verify the running build with `margo serve status`.
 

@@ -112,6 +112,9 @@ func runReposList(args []string, stdout, stderr io.Writer) int {
 		if r.TokensPerDay > 0 {
 			parts = append(parts, "tokens_per_day="+store.FormatTokenCount(r.TokensPerDay))
 		}
+		if r.AutoPost != nil {
+			parts = append(parts, fmt.Sprintf("auto_post=%t", *r.AutoPost))
+		}
 		fmt.Fprintf(stdout, "%-24s  %s\n", label, strings.Join(parts, "  "))
 	}
 	return 0
@@ -130,8 +133,9 @@ func runReposSet(args []string, stdout, stderr io.Writer) int {
 	idleTimeoutFlag := fs.String("idle-timeout", "", "model stream idle timeout (e.g. 3m), or default to clear")
 	languageFlag := fs.String("language", "", "review language: zh, en, ja, or default to clear")
 	tokensPerDayFlag := fs.String("tokens-per-day", "", "daily token budget (e.g. 500k, 2M, 0, unlimited, default)")
+	autoPostFlag := fs.String("auto-post", "", "auto-post policy: true/on, false/off, or default/inherit")
 	fs.Usage = func() {
-		fmt.Fprintln(fs.Output(), "usage: margo repos set <owner/repo|path> [--watch MODE] [--path DIR] [--model ID] [--effort LEVEL] [--intensity LEVEL] [--plan MODE] [--timeout DUR] [--idle-timeout DUR] [--language LANG] [--tokens-per-day N|unlimited]")
+		fmt.Fprintln(fs.Output(), "usage: margo repos set <owner/repo|path> [--watch MODE] [--path DIR] [--model ID] [--effort LEVEL] [--intensity LEVEL] [--plan MODE] [--timeout DUR] [--idle-timeout DUR] [--language LANG] [--tokens-per-day N|unlimited] [--auto-post true|false|default]")
 	}
 	valueFlags := map[string]bool{
 		"watch":          true,
@@ -144,6 +148,7 @@ func runReposSet(args []string, stdout, stderr io.Writer) int {
 		"idle-timeout":   true,
 		"language":       true,
 		"tokens-per-day": true,
+		"auto-post":      true,
 	}
 	if err := fs.Parse(interspersedFlagArgs(args, valueFlags)); err != nil {
 		return flagExitCode(err)
@@ -278,6 +283,22 @@ func runReposSet(args []string, stdout, stderr io.Writer) int {
 		}
 		entry.TokensPerDay = limit
 	}
+	if visited["auto-post"] {
+		v := strings.ToLower(strings.TrimSpace(*autoPostFlag))
+		switch v {
+		case "", "default", "inherit":
+			entry.AutoPost = nil
+		case "true", "on":
+			b := true
+			entry.AutoPost = &b
+		case "false", "off":
+			b := false
+			entry.AutoPost = &b
+		default:
+			fmt.Fprintf(stderr, "invalid --auto-post %q (must be true, false, on, off, default, or inherit)\n", *autoPostFlag)
+			return 2
+		}
+	}
 
 	if _, err := store.SaveConfigAtRevision(cfg, revision); err != nil {
 		fmt.Fprintln(stderr, err)
@@ -326,6 +347,7 @@ func runReposClear(args []string, stdout, stderr io.Writer) int {
 	entry.IdleTimeout = ""
 	entry.Language = ""
 	entry.TokensPerDay = 0
+	entry.AutoPost = nil
 
 	if _, err := store.SaveConfigAtRevision(cfg, revision); err != nil {
 		fmt.Fprintln(stderr, err)

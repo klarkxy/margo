@@ -33,6 +33,32 @@ func scopeRules(cfg store.Config) map[string]string {
 	return rules
 }
 
+func repoAutoPostMap(cfg store.Config) map[string]string {
+	rules := map[string]string{}
+	seen := map[string]int{}
+	for _, r := range cfg.Repos {
+		k := store.RepoKey(r.Name)
+		if k == "" {
+			continue
+		}
+		seen[k]++
+		if seen[k] > 1 {
+			if rules[k] != "" || r.AutoPost != nil {
+				rules[k] = "config_conflict"
+			}
+			continue
+		}
+		if r.AutoPost != nil {
+			if *r.AutoPost {
+				rules[k] = "true"
+			} else {
+				rules[k] = "false"
+			}
+		}
+	}
+	return rules
+}
+
 func watchScopeChanged(a, b store.Config) bool {
 	return !maps.EqualFunc(ownerKeys(a), ownerKeys(b), strings.EqualFold) || !maps.Equal(scopeRules(a), scopeRules(b)) || !strings.EqualFold(a.GitHub.User, b.GitHub.User)
 }
@@ -54,7 +80,8 @@ func (s *Snapshot) PreviewWatch(next store.Config, revision string) (WatchPrevie
 		known[strings.ToLower(owner.Name)] = owner.State == "complete" && owner.Persistence == "ok"
 	}
 	oldOwners, newOwners := ownerKeys(old), ownerKeys(next)
-	expand := !old.Watch.AutoPost || !strings.EqualFold(old.GitHub.User, next.GitHub.User)
+	userChanged := !strings.EqualFold(old.GitHub.User, next.GitHub.User)
+	expand := !old.Watch.AutoPost || userChanged
 	for key, name := range newOwners {
 		if !known[key] {
 			p.UnknownOwners = append(p.UnknownOwners, name)
@@ -83,6 +110,9 @@ func (s *Snapshot) PreviewWatch(next store.Config, revision string) (WatchPrevie
 	if old.Watch.AutoPost != next.Watch.AutoPost {
 		p.PolicyChanges = append(p.PolicyChanges, "watch.auto_post")
 	}
+	if !maps.Equal(repoAutoPostMap(old), repoAutoPostMap(next)) {
+		p.PolicyChanges = append(p.PolicyChanges, "repos.auto_post")
+	}
 	before, err := store.ResolveWatch(old)
 	if err != nil {
 		return WatchPreview{}, err
@@ -91,10 +121,11 @@ func (s *Snapshot) PreviewWatch(next store.Config, revision string) (WatchPrevie
 	if err != nil {
 		return WatchPreview{}, err
 	}
+	whoExpanded := before.Who != after.Who && before.Who != "all"
 	if before.Who != after.Who {
 		p.PolicyChanges = append(p.PolicyChanges, "watch.who")
 		// mine and requested are not subsets of one another.
-		expand = expand || before.Who != "all"
+		expand = expand || whoExpanded
 	}
 	addsRole := func(from, to []string) bool {
 		for _, role := range to {
@@ -109,7 +140,7 @@ func (s *Snapshot) PreviewWatch(next store.Config, revision string) (WatchPrevie
 		p.PolicyChanges = append(p.PolicyChanges, "watch.authors")
 		expand = expand || addedRole
 	}
-	if !strings.EqualFold(old.GitHub.User, next.GitHub.User) {
+	if userChanged {
 		p.PolicyChanges = append(p.PolicyChanges, "github.user")
 	}
 	resolver := watch.NewScopeResolver(next)
@@ -133,6 +164,42 @@ func (s *Snapshot) PreviewWatch(next store.Config, revision string) (WatchPrevie
 	for _, list := range [][]string{p.Added, p.Removed, p.UnknownOwners} {
 		slices.SortFunc(list, func(a, b string) int { return strings.Compare(strings.ToLower(a), strings.ToLower(b)) })
 	}
-	p.RequiresConfirmation = next.Watch.AutoPost && (expand || len(p.Added) > 0)
+	repoAutoPostExpanded := false
+	for _, r := range next.Repos {
+		if r.AutoPost != nil && *r.AutoPost && !old.EffectiveAutoPost(r.Name) {
+			repoAutoPostExpanded = true
+			break
+		}
+	}
+	if !repoAutoPostExpanded && next.Watch.AutoPost {
+		for _, r := range old.Repos {
+			if r.AutoPost != nil && !*r.AutoPost && next.EffectiveAutoPost(r.Name) {
+				repoAutoPostExpanded = true
+				break
+			}
+		}
+	}
+	if !repoAutoPostExpanded && !next.Watch.AutoPost && next.AnyAutoPostEnabled() {
+		if whoExpanded || addedRole || userChanged {
+			repoAutoPostExpanded = true
+		} else {
+			for _, r := range next.Repos {
+				if r.AutoPost == nil || !*r.AutoPost {
+					continue
+				}
+				key := store.RepoKey(r.Name)
+				if key == "" {
+					continue
+				}
+				if slices.ContainsFunc(p.Added, func(name string) bool { return store.RepoKey(name) == key }) ||
+					(b[key] == store.RepoWatchInclude && a[key] != store.RepoWatchInclude) ||
+					(a[key] == store.RepoWatchExclude && b[key] != store.RepoWatchExclude) {
+					repoAutoPostExpanded = true
+					break
+				}
+			}
+		}
+	}
+	p.RequiresConfirmation = next.AnyAutoPostEnabled() && (repoAutoPostExpanded || (next.Watch.AutoPost && (expand || len(p.Added) > 0)))
 	return p, nil
 }

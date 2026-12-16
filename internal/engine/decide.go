@@ -156,7 +156,7 @@ func (e *Engine) input(pr *prState, now time.Time) policy.Input {
 		VerificationPending: pr.verificationPending,
 		Now:                 now,
 		Settings:            e.settings,
-		AutoPost:            e.cfg.Watch.AutoPost,
+		AutoPost:            e.cfg.EffectiveAutoPost(pr.key.FullName()),
 		Me:                  e.me,
 		Paused:              e.paused,
 		Repo:                scope,

@@ -147,6 +147,16 @@ func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
 		} else {
 			add("repo.tokens_per_day", "unlimited", "default", "")
 		}
+		if len(ids) == 1 && cfg.Repos[ids[0]].AutoPost != nil {
+			v := strconv.FormatBool(*cfg.Repos[ids[0]].AutoPost)
+			add("repo.auto_post", v, fmt.Sprintf("repos[%d].auto_post", ids[0]), v)
+		} else {
+			src := "default"
+			if cfg.Watch.AutoPost {
+				src = "watch.auto_post"
+			}
+			add("repo.auto_post", strconv.FormatBool(cfg.Watch.AutoPost), src, "")
+		}
 	}
 	wadd("watch.who", watch.Who, cfg.Watch.Who != "", cfg.Watch.Who)
 	wadd("watch.authors", strings.Join(watch.Authors, ","), cfg.Watch.Authors != nil, strings.Join(cfg.Watch.Authors, ","))

@@ -309,8 +309,8 @@ func (h *Handler) activateDedicatedAccountLocked(ctx context.Context, configFile
 		switching := !strings.EqualFold(strings.TrimSpace(cfg.GitHub.User), verifiedLogin)
 		cfg.GitHub.User = verifiedLogin
 		cfg.GitHub.Accounts = store.AddGitHubAccount(cfg.GitHub.Accounts, verifiedLogin)
-		if switching && cfg.Watch.AutoPost {
-			cfg.Watch.AutoPost = false
+		if switching && cfg.AnyAutoPostEnabled() {
+			cfg.DisableAllAutoPost()
 		}
 	})
 	if err != nil {
@@ -573,8 +573,8 @@ func (h *Handler) registerGitHubAuth(configFile *ConfigFile) {
 			cancel()
 			var saved store.Config
 			saved, err = h.saveGitHubConfigLocked(configFile, func(cfg *store.Config) {
-				if strings.TrimSpace(cfg.GitHub.User) != "" && cfg.Watch.AutoPost {
-					cfg.Watch.AutoPost = false
+				if strings.TrimSpace(cfg.GitHub.User) != "" && cfg.AnyAutoPostEnabled() {
+					cfg.DisableAllAutoPost()
 				}
 				cfg.GitHub.User = ""
 			})
@@ -625,8 +625,8 @@ func (h *Handler) registerGitHubAuth(configFile *ConfigFile) {
 			cfg.GitHub.Accounts = store.RemoveGitHubAccount(cfg.GitHub.Accounts, targetLogin)
 			if wasActive {
 				cfg.GitHub.User = ""
-				if cfg.Watch.AutoPost {
-					cfg.Watch.AutoPost = false
+				if cfg.AnyAutoPostEnabled() {
+					cfg.DisableAllAutoPost()
 				}
 			}
 		})

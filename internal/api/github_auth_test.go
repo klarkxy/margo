@@ -415,3 +415,140 @@ func TestPutConfigResetsAutoPostWhenActivatingFromNilClient(t *testing.T) {
 		t.Fatalf("expected live client swapped to bot-new, got %+v", cur)
 	}
 }
+
+func TestGitHubIdentitySwitchAndLogoutDisableRepoAutoPostTrueOnly(t *testing.T) {
+	secret.UseMemoryForTest(t)
+	boolPtr := func(v bool) *bool { return &v }
+	harness := enginetest.New(t, enginetest.Options{})
+	if err := secret.SetGitHub("bot-a", "tok-a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := secret.SetGitHub("bot-b", "tok-b"); err != nil {
+		t.Fatal(err)
+	}
+
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/user" {
+			http.NotFound(w, r)
+			return
+		}
+		switch r.Header.Get("Authorization") {
+		case "Bearer tok-a":
+			writeJSON(w, http.StatusOK, map[string]string{"login": "bot-a"})
+		case "Bearer tok-b":
+			writeJSON(w, http.StatusOK, map[string]string{"login": "bot-b"})
+		default:
+			writeJSON(w, http.StatusOK, map[string]string{"login": "default-user"})
+		}
+	}))
+	defer ghSrv.Close()
+
+	initial := store.DefaultConfig()
+	initial.GitHub = store.GitHubConfig{User: "bot-a", Accounts: []string{"bot-a", "bot-b"}}
+	initial.Watch.AutoPost = false
+	initial.Repos = []store.RepoConfig{
+		{Name: "o/on", AutoPost: boolPtr(true)},
+		{Name: "o/off", AutoPost: boolPtr(false)},
+	}
+	if err := store.SaveConfig(initial); err != nil {
+		t.Fatal(err)
+	}
+	h := NewServer(Backend{
+		Engine:        harness.Engine,
+		GitHub:        &gh.Client{User: "bot-a", Token: "tok-a", BaseURL: ghSrv.URL, HTTP: ghSrv.Client()},
+		GitHubBaseURL: ghSrv.URL,
+		GitHubHTTP:    ghSrv.Client(),
+		NewGitHub: func(_ context.Context, user string) (*gh.Client, error) {
+			tok := "tok-default"
+			if user == "bot-a" {
+				tok = "tok-a"
+			} else if user == "bot-b" {
+				tok = "tok-b"
+			}
+			return &gh.Client{User: user, Token: tok, BaseURL: ghSrv.URL, HTTP: ghSrv.Client()}, nil
+		},
+	})
+	addr, stop, err := Listen(context.Background(), h, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	client := NewClient("http://"+addr, h.token)
+	ctx := context.Background()
+
+	checkRepoFlags := func(step string, cfg store.Config) {
+		t.Helper()
+		if cfg.Watch.AutoPost {
+			t.Fatalf("%s: expected global Watch.AutoPost=false", step)
+		}
+		on := store.FindRepo(cfg, "o/on")
+		off := store.FindRepo(cfg, "o/off")
+		if on == nil || on.AutoPost != nil {
+			t.Fatalf("%s: expected o/on AutoPost cleared to nil, got %+v", step, on)
+		}
+		if off == nil || off.AutoPost == nil || *off.AutoPost {
+			t.Fatalf("%s: expected o/off explicit AutoPost=false preserved, got %+v", step, off)
+		}
+	}
+
+	reEnable := func(step string) {
+		t.Helper()
+		snap, err := client.Config(ctx)
+		if err != nil {
+			t.Fatalf("%s load: %v", step, err)
+		}
+		snap.Config.Repos = store.CloneRepos(snap.Config.Repos)
+		snap.Config.Repos[0].AutoPost = boolPtr(true)
+		if _, err := client.SaveConfig(ctx, snap.Config, snap.Revision); err != nil {
+			t.Fatalf("%s re-enable: %v", step, err)
+		}
+	}
+
+	// 1. PUT /api/config/v2 changing GitHub.User disables repo auto_post=true while keeping auto_post=false.
+	snap, err := client.Config(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap.Config.GitHub.User = "bot-b"
+	updated, err := client.SaveConfig(ctx, snap.Config, snap.Revision)
+	if err != nil {
+		t.Fatalf("PUT /api/config/v2 switch user: %v", err)
+	}
+	checkRepoFlags("PUT /api/config/v2", updated.Config)
+
+	// 2. SelectGitHubAccount (dedicated -> dedicated)
+	reEnable("before select bot-a")
+	if _, err := client.SelectGitHubAccount(ctx, "bot-a"); err != nil {
+		t.Fatalf("SelectGitHubAccount(bot-a): %v", err)
+	}
+	afterSelect, err := store.LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkRepoFlags("SelectGitHubAccount(bot-a)", afterSelect)
+
+	// 3. SelectGitHubAccount (dedicated -> default)
+	reEnable("before select default")
+	if _, err := client.SelectGitHubAccount(ctx, ""); err != nil {
+		t.Fatalf("SelectGitHubAccount(default): %v", err)
+	}
+	afterDefault, err := store.LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkRepoFlags("SelectGitHubAccount(default)", afterDefault)
+
+	// 4. DeleteGitHubAccount (active dedicated account)
+	if _, err := client.SelectGitHubAccount(ctx, "bot-b"); err != nil {
+		t.Fatalf("SelectGitHubAccount(bot-b): %v", err)
+	}
+	reEnable("before delete bot-b")
+	if _, err := client.DeleteGitHubAccount(ctx, "bot-b"); err != nil {
+		t.Fatalf("DeleteGitHubAccount(bot-b): %v", err)
+	}
+	afterDelete, err := store.LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkRepoFlags("DeleteGitHubAccount(bot-b)", afterDelete)
+}

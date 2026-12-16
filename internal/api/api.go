@@ -1039,7 +1039,7 @@ func NewServer(b Backend) *Handler {
 			writeError(w, err)
 			return
 		}
-		if (h.onGitHubChanged != nil || h.newGitHub != nil) && next.Watch.AutoPost {
+		if (h.onGitHubChanged != nil || h.newGitHub != nil) && next.AnyAutoPostEnabled() {
 			cur := h.currentGitHub()
 			prevUser := strings.TrimSpace(previous.GitHub.User)
 			if cur != nil {
@@ -1047,7 +1047,7 @@ func NewServer(b Backend) *Handler {
 			}
 			nextUser := strings.TrimSpace(next.GitHub.User)
 			if !strings.EqualFold(prevUser, nextUser) || (cur == nil && nextUser != "") {
-				next.Watch.AutoPost = false
+				next.DisableAllAutoPost()
 			}
 		}
 		revision, err := configFile.Save(next, update.Revision)

@@ -189,7 +189,9 @@ func TestUnknownConfigKeysAcceptsOnDiskMarkers(t *testing.T) {
 }
 
 func TestExplainConfigRepoOverridesAndTokenBudgets(t *testing.T) {
+	boolPtr := func(v bool) *bool { return &v }
 	cfg := Config{Model: "m", Language: "en"}
+	cfg.Watch.AutoPost = true
 	cfg.Watch.Limits.TokensPerDay = 2_000_000
 	cfg.Repos = []RepoConfig{
 		{
@@ -200,9 +202,14 @@ func TestExplainConfigRepoOverridesAndTokenBudgets(t *testing.T) {
 			IdleTimeout:  "5m",
 			Language:     "ja",
 			TokensPerDay: 500_000,
+			AutoPost:     boolPtr(false),
 		},
 		{
 			Name: "o/unlimited",
+		},
+		{
+			Name:     "o/on",
+			AutoPost: boolPtr(true),
 		},
 	}
 
@@ -228,6 +235,14 @@ func TestExplainConfigRepoOverridesAndTokenBudgets(t *testing.T) {
 	if got["repo.tokens_per_day"].Value != "500000" || got["repo.tokens_per_day"].Source != "repos[0].tokens_per_day" || got["repo.tokens_per_day"].Explicit != "500000" {
 		t.Errorf("repo.tokens_per_day = %#v", got["repo.tokens_per_day"])
 	}
+	if got["repo.auto_post"].Value != "false" || got["repo.auto_post"].Source != "repos[0].auto_post" || got["repo.auto_post"].Explicit != "false" {
+		t.Errorf("repo.auto_post = %#v", got["repo.auto_post"])
+	}
+
+	gotInheritGlobalOn := explainMap(t, cfg, ExplainScope{Repo: &cfg.Repos[1], RepoIndex: 1, RepoName: "o/unlimited", PersonIndex: -1})
+	if gotInheritGlobalOn["repo.auto_post"].Value != "true" || gotInheritGlobalOn["repo.auto_post"].Source != "watch.auto_post" || gotInheritGlobalOn["repo.auto_post"].Explicit != "" {
+		t.Errorf("inherited watch.auto_post=true repo.auto_post = %#v", gotInheritGlobalOn["repo.auto_post"])
+	}
 
 	gotUnlimited := explainMap(t, Config{Model: "m", Repos: cfg.Repos}, ExplainScope{Repo: &cfg.Repos[1], RepoIndex: 1, RepoName: "o/unlimited", PersonIndex: -1})
 	if gotUnlimited["watch.limits.tokens_per_day"].Value != "unlimited" || gotUnlimited["watch.limits.tokens_per_day"].Source != "default" || gotUnlimited["watch.limits.tokens_per_day"].Explicit != "" {
@@ -235,5 +250,13 @@ func TestExplainConfigRepoOverridesAndTokenBudgets(t *testing.T) {
 	}
 	if gotUnlimited["repo.tokens_per_day"].Value != "unlimited" || gotUnlimited["repo.tokens_per_day"].Source != "default" || gotUnlimited["repo.tokens_per_day"].Explicit != "" {
 		t.Errorf("default repo.tokens_per_day = %#v", gotUnlimited["repo.tokens_per_day"])
+	}
+	if gotUnlimited["repo.auto_post"].Value != "false" || gotUnlimited["repo.auto_post"].Source != "default" || gotUnlimited["repo.auto_post"].Explicit != "" {
+		t.Errorf("default repo.auto_post = %#v", gotUnlimited["repo.auto_post"])
+	}
+
+	gotRepoOn := explainMap(t, Config{Model: "m", Repos: cfg.Repos}, ExplainScope{Repo: &cfg.Repos[2], RepoIndex: 2, RepoName: "o/on", PersonIndex: -1})
+	if gotRepoOn["repo.auto_post"].Value != "true" || gotRepoOn["repo.auto_post"].Source != "repos[2].auto_post" || gotRepoOn["repo.auto_post"].Explicit != "true" {
+		t.Errorf("repo auto_post=true = %#v", gotRepoOn["repo.auto_post"])
 	}
 }

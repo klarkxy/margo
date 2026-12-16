@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"io"
+	"os"
 	"strings"
 	"testing"
 
@@ -38,6 +40,7 @@ func TestReposSetAllFieldsListJSONAndClear(t *testing.T) {
 		"--idle-timeout", "3m",
 		"--language", "en",
 		"--tokens-per-day", "2M",
+		"--auto-post", "true",
 	}, &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("repos set exit %d: %s", code, stderr.String())
@@ -53,7 +56,8 @@ func TestReposSetAllFieldsListJSONAndClear(t *testing.T) {
 	r := cfg.Repos[0]
 	if r.Name != "owner/repo" || r.Path != repoDir || !r.Watch || r.WatchMode != store.RepoWatchInclude ||
 		r.Model != "second/model-b" || r.Effort != "high" || r.Intensity != "heavy" || r.Plan != "groups" ||
-		r.Timeout != "20m" || r.IdleTimeout != "3m" || r.Language != "en" || r.TokensPerDay != 2_000_000 {
+		r.Timeout != "20m" || r.IdleTimeout != "3m" || r.Language != "en" || r.TokensPerDay != 2_000_000 ||
+		r.AutoPost == nil || !*r.AutoPost {
 		t.Fatalf("saved repo = %#v", r)
 	}
 
@@ -66,7 +70,7 @@ func TestReposSetAllFieldsListJSONAndClear(t *testing.T) {
 	for _, want := range []string{
 		"owner/repo", "watch=include", "path=" + repoDir, "model=second/model-b",
 		"effort=high", "intensity=heavy", "plan=groups", "timeout=20m",
-		"idle_timeout=3m", "language=en", "tokens_per_day=2M",
+		"idle_timeout=3m", "language=en", "tokens_per_day=2M", "auto_post=true",
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("repos list output %q missing %q", text, want)
@@ -84,7 +88,7 @@ func TestReposSetAllFieldsListJSONAndClear(t *testing.T) {
 	if err := json.Unmarshal(stdout.Bytes(), &listed); err != nil {
 		t.Fatalf("unmarshal repos list --json: %v (%s)", err, stdout.String())
 	}
-	if len(listed.Repos) != 1 || listed.Repos[0].TokensPerDay != 2_000_000 || listed.Repos[0].Language != "en" {
+	if len(listed.Repos) != 1 || listed.Repos[0].TokensPerDay != 2_000_000 || listed.Repos[0].Language != "en" || listed.Repos[0].AutoPost == nil || !*listed.Repos[0].AutoPost {
 		t.Fatalf("json repos = %#v", listed.Repos)
 	}
 
@@ -100,6 +104,7 @@ func TestReposSetAllFieldsListJSONAndClear(t *testing.T) {
 		"--idle-timeout", "default",
 		"--language", "default",
 		"--tokens-per-day", "unlimited",
+		"--auto-post", "default",
 	}, &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("repos set clear fields exit %d: %s", code, stderr.String())
@@ -128,6 +133,7 @@ func TestReposSetAllFieldsListJSONAndClear(t *testing.T) {
 		"--idle-timeout", "90s",
 		"--language", "ja",
 		"--tokens-per-day", "500k",
+		"--auto-post", "off",
 	}, &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("repos set @pool exit %d: %s", code, stderr.String())
@@ -136,8 +142,54 @@ func TestReposSetAllFieldsListJSONAndClear(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Repos[0].Model != "@daily" || cfg.Repos[0].TokensPerDay != 500_000 || cfg.Repos[0].Timeout != "0s" {
+	if cfg.Repos[0].Model != "@daily" || cfg.Repos[0].TokensPerDay != 500_000 || cfg.Repos[0].Timeout != "0s" || cfg.Repos[0].AutoPost == nil || *cfg.Repos[0].AutoPost {
 		t.Fatalf("unexpected repo after @pool set: %#v", cfg.Repos[0])
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := runReposIO([]string{"list"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("repos list off exit %d: %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "auto_post=false") {
+		t.Fatalf("repos list output %q missing auto_post=false", stdout.String())
+	}
+
+	// Verify margo config explain --repo reports repo.auto_post.
+	origStdout := os.Stdout
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = pw
+	explainCode := runConfigExplain([]string{"--repo", "owner/repo", "--json"})
+	_ = pw.Close()
+	os.Stdout = origStdout
+	explainBytes, err := io.ReadAll(pr)
+	_ = pr.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if explainCode != 0 {
+		t.Fatalf("config explain exit %d: %s", explainCode, string(explainBytes))
+	}
+	var explained struct {
+		Settings []store.EffectiveSetting `json:"settings"`
+	}
+	if err := json.Unmarshal(explainBytes, &explained); err != nil {
+		t.Fatalf("unmarshal config explain json: %v (%s)", err, string(explainBytes))
+	}
+	foundAutoPost := false
+	for _, s := range explained.Settings {
+		if s.Key == "repo.auto_post" {
+			foundAutoPost = true
+			if s.Value != "false" || s.Source != "repos[0].auto_post" || s.Explicit != "false" {
+				t.Fatalf("repo.auto_post explain = %+v", s)
+			}
+		}
+	}
+	if !foundAutoPost {
+		t.Fatalf("config explain --repo missing repo.auto_post: %+v", explained.Settings)
 	}
 
 	stdout.Reset()
@@ -219,6 +271,7 @@ func TestReposValidationErrors(t *testing.T) {
 		{"set", "owner/repo", "--language", "fr"},
 		{"set", "owner/repo", "--tokens-per-day", "-100"},
 		{"set", "owner/repo", "--tokens-per-day", "bogus"},
+		{"set", "owner/repo", "--auto-post", "bogus"},
 		{"set", "owner/repo", "--model", "missing/model"},
 		{"set", "owner/repo", "--model", "@missing-pool"},
 		{"set", "owner/repo", "--watch", "include"},
