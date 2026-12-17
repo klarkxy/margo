@@ -21,8 +21,8 @@ func TestLegacyRepoNameRepair(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := store.DefaultConfig()
-			original := store.RepoConfig{Name: "bad-name", Path: "/repos/service", Model: "custom", Effort: "high", Watch: true}
-			cfg.Repos = []store.RepoConfig{{Name: "other/used"}, original, {Path: "/local"}}
+			original := store.RepoConfig{Name: "bad-name", Model: "custom", Effort: "high", Watch: true}
+			cfg.Repos = []store.RepoConfig{{Name: "other/used"}, original}
 			m, f := phaseBFixture(t, cfg)
 			m.SetActivePage(PageRepos)
 			m.repoQuery = "bad-name"
@@ -58,10 +58,10 @@ func TestLegacyRepoNameRepair(t *testing.T) {
 
 func TestLegacyRepoRepairAfterConflict(t *testing.T) {
 	cfg := store.DefaultConfig()
-	cfg.Repos = []store.RepoConfig{{Name: "bad", Model: "keep", WatchMode: store.RepoWatchExclude}, {Name: "BAD", Path: "/from-second", Effort: "medium"}}
+	cfg.Repos = []store.RepoConfig{{Name: "bad", Model: "keep", WatchMode: store.RepoWatchExclude}, {Name: "BAD", Effort: "medium"}}
 	m, f := phaseBFixture(t, cfg)
 	m.SetActivePage(PageRepos)
-	m.resolveRepoConflict([]int{0, 1}, repoChoices{Name: 1, Model: 1, Path: 2, Effort: 2, Mode: 1})
+	m.resolveRepoConflict([]int{0, 1}, repoChoices{Name: 1, Model: 1, Effort: 2, Mode: 1})
 	if _, err := m.cfgForm.toConfig(cfg); err == nil {
 		t.Fatal("invalid merged name should still block Apply")
 	}
@@ -74,7 +74,7 @@ func TestLegacyRepoRepairAfterConflict(t *testing.T) {
 	}
 	v.Frame()
 	next, err := m.cfgForm.toConfig(cfg)
-	want := store.RepoConfig{Name: "acme/repo", Model: "keep", WatchMode: store.RepoWatchExclude, Path: "/from-second", Effort: "medium"}
+	want := store.RepoConfig{Name: "acme/repo", Model: "keep", WatchMode: store.RepoWatchExclude, Effort: "medium"}
 	if err != nil || len(next.Repos) != 1 || next.Repos[0] != want || f.saveCalls != 0 {
 		t.Fatalf("lost selected fields: %+v, %v", next.Repos, err)
 	}
@@ -160,23 +160,5 @@ func TestLegacyDirtyRevertKeepsStrictSave(t *testing.T) {
 				t.Fatal("clean UI must not mean a valid write")
 			}
 		})
-	}
-}
-
-func TestLegacyPartialOwnersCoverPathsOnly(t *testing.T) {
-	cfg := store.DefaultConfig()
-	cfg.Repos = []store.RepoConfig{{Name: "acme/r", WatchMode: store.RepoWatchInclude}}
-	f := newConfigForm(cfg)
-	for _, raw := range []string{"ACME,", "acme\n", "bad login，acme", "acme,@other"} {
-		f.WatchOwners = raw
-		if f.repoNeedsPath(cfg.Repos[0]) {
-			t.Errorf("lost recognized owner in %q", raw)
-		}
-		if !f.repoNeedsPath(store.RepoConfig{Name: "other/r", Watch: true}) {
-			t.Errorf("invalid token covered another owner in %q", raw)
-		}
-		if _, err := f.toConfig(cfg); err == nil {
-			t.Errorf("partial owner list saved: %q", raw)
-		}
 	}
 }

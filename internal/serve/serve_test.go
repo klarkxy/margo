@@ -509,7 +509,7 @@ func TestDiscovery_T06LegacyIssuesStayEditable(t *testing.T) {
 	if got, err := file.Raw(); err != nil || string(got) != raw {
 		t.Fatal("changed on load or failed save", err)
 	}
-	cfg.Repos = append(cfg.Repos[:2], cfg.Repos[3:]...)
+	cfg.Repos = cfg.Repos[:1]
 	cfg.Watch.Authors = nil
 	cfg.Watch.Owners = []string{"acme"}
 	next, err := file.Save(cfg, rev)
@@ -520,7 +520,7 @@ func TestDiscovery_T06LegacyIssuesStayEditable(t *testing.T) {
 		t.Fatal(err)
 	}
 	fallback, disk, version, err := file.LoadSnapshot()
-	if err == nil || disk == version || version != next || len(fallback.Repos) != 3 {
+	if err == nil || disk == version || version != next || len(fallback.Repos) != 1 {
 		t.Fatal("fallback revision", disk, version, err)
 	}
 }

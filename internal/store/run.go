@@ -77,9 +77,6 @@ func ResolveRunFor(cfg Config, scope RunScope) (ResolvedRun, error) {
 		if repoName == "" {
 			repoName = strings.TrimSpace(repo.Name)
 		}
-		if repoPath == "" {
-			repoPath = strings.TrimSpace(repo.Path)
-		}
 	}
 	author := strings.TrimSpace(scope.Author)
 	if author == "" && person != nil {
@@ -89,9 +86,6 @@ func ResolveRunFor(cfg Config, scope RunScope) (ResolvedRun, error) {
 	repoRunLabel, repoExplainLabel := "", ""
 	if repo != nil {
 		label := repo.Name
-		if label == "" {
-			label = repo.Path
-		}
 		repoRunLabel = "repo " + label
 		if scope.RepoIndex >= 0 {
 			repoExplainLabel = fmt.Sprintf("repos[%d] (%s)", scope.RepoIndex, label)

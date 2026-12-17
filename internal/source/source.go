@@ -386,7 +386,7 @@ func PreparePR(ctx context.Context, opts PROptions) (*ReviewInput, func(), error
 	}
 	if reason != "" {
 		if rebased {
-			if incremental, incErr := interdiffAfterRebase(ctx, abs, remote, opts, input.Diff); incErr == nil && incremental != nil {
+			if incremental, incErr := interdiffAfterRebase(ctx, abs, input.RepoDir, remote, opts, input.Diff); incErr == nil && incremental != nil {
 				propagateSensitiveExclusions(incremental, input.Diff, false)
 				propagateSensitiveExclusions(input.Diff, incremental, true)
 				input.Anchor = input.Diff
@@ -405,7 +405,7 @@ func PreparePR(ctx context.Context, opts PROptions) (*ReviewInput, func(), error
 		return nil, nil, err
 	}
 	set.Sort()
-	if err := applyExclusions(ctx, abs, set); err != nil {
+	if err := applyExclusions(ctx, input.RepoDir, set); err != nil {
 		cleanup()
 		return nil, nil, err
 	}
@@ -443,7 +443,7 @@ func propagateSensitiveExclusions(dst, src *diff.Set, includeMissing bool) {
 	}
 }
 
-func interdiffAfterRebase(ctx context.Context, dir, remote string, opts PROptions, newSet *diff.Set) (*diff.Set, error) {
+func interdiffAfterRebase(ctx context.Context, dir, headWorktree, remote string, opts PROptions, newSet *diff.Set) (*diff.Set, error) {
 	if opts.SinceMergeBase == "" {
 		return nil, fmt.Errorf("last review merge base is not recorded")
 	}
@@ -466,7 +466,7 @@ func interdiffAfterRebase(ctx context.Context, dir, remote string, opts PROption
 		return nil, err
 	}
 	oldSet.Sort()
-	if err := applyExclusions(ctx, dir, oldSet); err != nil {
+	if err := applyExclusions(ctx, headWorktree, oldSet); err != nil {
 		return nil, err
 	}
 	oldByPath := make(map[string]*diff.File, len(oldSet.Files))
@@ -593,7 +593,7 @@ func prepareCommittedRange(ctx context.Context, dir, baseSHA, headSHA string, mo
 		return nil, nil, err
 	}
 	set.Sort()
-	if err := applyExclusions(ctx, dir, set); err != nil {
+	if err := applyExclusions(ctx, path, set); err != nil {
 		cleanup()
 		return nil, nil, err
 	}

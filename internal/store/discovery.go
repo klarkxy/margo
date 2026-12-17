@@ -6,7 +6,7 @@ import (
 	"strings"
 )
 
-// RepoKey is only for named GitHub repositories. Path-only entries have no key.
+// RepoKey is only for named GitHub repositories.
 func RepoKey(name string) string { return strings.ToLower(strings.TrimSpace(name)) }
 
 var (

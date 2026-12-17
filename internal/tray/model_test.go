@@ -538,8 +538,7 @@ func TestBackgroundConfigRepairPreservesDirtyFormUntilReload(t *testing.T) {
 	m.syncConfigFormUI()
 	formGen := m.cfgFormGen
 	m.cfgForm.Repos[0].Watch = true
-	m.editingRepoPaths["acme/widget"] = true
-	m.cfgForm.Repos[0].Path = "/unsaved"
+	m.cfgForm.Repos[0].Model = "unsaved-repo-model"
 	m.cfgDirty = true
 
 	f.snapshot.Revision = "corrupt"
@@ -548,8 +547,8 @@ func TestBackgroundConfigRepairPreservesDirtyFormUntilReload(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.syncConfigFormUI()
-	if !m.cfgDirty || m.cfgForm.Repos[0].Path != "/unsaved" || m.cfgRevision != "original" || m.cfgFormGen != formGen {
-		t.Fatalf("background repair replaced dirty form: dirty=%v path=%q revision=%q generation=%d", m.cfgDirty, m.cfgForm.Repos[0].Path, m.cfgRevision, m.cfgFormGen)
+	if !m.cfgDirty || m.cfgForm.Repos[0].Model != "unsaved-repo-model" || m.cfgRevision != "original" || m.cfgFormGen != formGen {
+		t.Fatalf("background repair replaced dirty form: dirty=%v model=%q revision=%q generation=%d", m.cfgDirty, m.cfgForm.Repos[0].Model, m.cfgRevision, m.cfgFormGen)
 	}
 	if m.configLoadError() != f.err || m.canRepairConfigForm() {
 		t.Fatal("config error should be visible and the old form must not be treated as a repair form")
@@ -559,15 +558,16 @@ func TestBackgroundConfigRepairPreservesDirtyFormUntilReload(t *testing.T) {
 		t.Fatalf("reload: got %v, want %v", err, f.err)
 	}
 	m.syncConfigFormUI()
-	if m.cfgDirty || m.cfgForm.Repos[0].Path != "" || m.cfgRevision != "corrupt" || !m.canRepairConfigForm() {
+	if m.cfgDirty || m.cfgForm.Repos[0].Model != "" || m.cfgRevision != "corrupt" || !m.canRepairConfigForm() {
 		t.Fatal("explicit reload did not install the repair form")
 	}
 }
 
 func TestConfigPagesKeepDirtyFieldsVisibleDuringReadFailures(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	cfg := store.DefaultConfig()
-	cfg.Repos = []store.RepoConfig{{Name: "acme/widget"}}
+	cfg.Watch.Owners = []string{"klarkxy"}
+	cfg.Repos = []store.RepoConfig{{Name: "klarkxy/margo"}}
 	f := &configReadClient{
 		fakeClient: fakeClient{status: api.Status{Language: "en"}},
 		snapshot:   api.ConfigSnapshot{Config: cfg, Revision: "original"},
@@ -579,9 +579,10 @@ func TestConfigPagesKeepDirtyFieldsVisibleDuringReadFailures(t *testing.T) {
 	}
 	m.syncConfigFormUI()
 	m.cfgForm.Model = "unsaved-model"
+	m.cfgForm.WatchOwners = "unsaved-owner"
+	m.repoTab = reposScope
 	m.cfgForm.Repos[0].Watch = true
-	m.editingRepoPaths["acme/widget"] = true
-	m.cfgForm.Repos[0].Path = "/unsaved"
+	m.cfgForm.Repos[0].Model = "unsaved-repo-model"
 	m.cfgDirty = true
 
 	for _, tc := range []struct {
@@ -602,7 +603,7 @@ func TestConfigPagesKeepDirtyFieldsVisibleDuringReadFailures(t *testing.T) {
 			for _, page := range []struct {
 				id    int
 				value string
-			}{{PageRepos, "/unsaved"}} {
+			}{{PageRepos, "unsaved-owner"}} {
 				m.SetActivePage(page.id)
 				view := ui.NewTester(m.View, 1360, 1300)
 				found := false
@@ -643,7 +644,7 @@ func TestFirstConfigRepairShowsReadErrorNotUnavailable(t *testing.T) {
 func TestConfigRepairSnapshotRequiresExplicitSave(t *testing.T) {
 	ctx := context.Background()
 	cfg := store.DefaultConfig()
-	cfg.Repos = []store.RepoConfig{{Name: "acme/widget", Path: "/repo", Watch: true}}
+	cfg.Repos = []store.RepoConfig{{Name: "acme/widget", Watch: true}}
 	f := &configReadClient{
 		snapshot: api.ConfigSnapshot{Config: cfg, Revision: "current"},
 		err:      &api.Error{Status: http.StatusBadRequest, Message: "invalid idle_timeout"},
@@ -686,45 +687,6 @@ func TestConfigRepairSnapshotRequiresExplicitSave(t *testing.T) {
 	}
 	if !f.hasCfg || len(f.cfg.Repos) != 1 || f.cfg.Repos[0].Watch {
 		t.Fatalf("explicit save did not write the edit: %#v", f.cfg.Repos)
-	}
-}
-
-func TestRepoPathDraftInRecoveryForm(t *testing.T) {
-	ctx := context.Background()
-	cfg := store.DefaultConfig()
-	cfg.Repos = []store.RepoConfig{{Name: "acme/widget", Path: "/old", Watch: true}}
-	f := &configReadClient{
-		snapshot: api.ConfigSnapshot{Config: cfg, Revision: "current"},
-		err:      &api.Error{Status: http.StatusBadRequest, Message: "invalid idle_timeout"},
-	}
-	m := NewModel(f)
-	m.SetWindowVisible(true)
-	if _, err := m.Refresh(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if ready, _ := m.syncConfigFormUI(); !ready {
-		t.Fatal("recovery snapshot was not available for editing")
-	}
-
-	m.cfgForm.Repos[0].Path = "/new"
-	m.editingRepoPaths["acme/widget"] = true
-	done := make(chan struct{})
-	m.Redraw = func() { close(done) }
-	m.finishRepoPathEdit(m.cfgForm.Repos[0])
-	if m.cfgSaveSeq != 0 || !m.cfgDirty {
-		t.Fatal("path blur must stage, not save")
-	}
-	m.saveForm()
-	if m.cfgSaveSeq == 0 {
-		t.Fatal("explicit repair did not schedule a save")
-	}
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for explicit repair")
-	}
-	if !f.hasCfg || len(f.cfg.Repos) != 1 || f.cfg.Repos[0].Path != "/new" {
-		t.Fatalf("explicit repair did not write the edited path: %#v", f.cfg.Repos)
 	}
 }
 
@@ -2077,7 +2039,6 @@ func TestConfigRecoveryKeepsDirtyFormAndClearsTooltipWarning(t *testing.T) {
 	m.cfgForm.Model = "unsaved"
 	m.stageConfigEdit()
 	m.cfgForm.NewRepoName = "acme/widget"
-	m.cfgForm.NewRepoPath = "/tmp/widget"
 	m.cfgForm.NewRepoMode = 2
 	m.cfgForm.NewPersonLogin = "octocat"
 	m.cfgForm.NewPersonModel = "custom-model"
@@ -2100,7 +2061,7 @@ func TestConfigRecoveryKeepsDirtyFormAndClearsTooltipWarning(t *testing.T) {
 		t.Fatalf("recovery discarded unsaved edits: dirty=%v form=%q baseline=%q", m.cfgDirty, m.cfgForm.Model, m.cfgBase.Model)
 	}
 	fm := m.cfgForm
-	if fm.NewRepoName != "acme/widget" || fm.NewRepoPath != "/tmp/widget" || fm.NewRepoMode != 2 ||
+	if fm.NewRepoName != "acme/widget" || fm.NewRepoMode != 2 ||
 		fm.NewPersonLogin != "octocat" || fm.NewPersonModel != "custom-model" ||
 		fm.NewProvName != "custom-provider" || fm.NewProvProto != "custom-protocol" ||
 		fm.NewProvURL != "https://example.com/v1" || fm.NewProvKeyEnv != "CUSTOM_API_KEY" {
@@ -2428,7 +2389,7 @@ func TestViewFourStagePagesSubpagesAndThemes(t *testing.T) {
 
 	baseCfg := store.DefaultConfig()
 	baseCfg.Model = "auto/grok-4.7"
-	baseCfg.Repos = []store.RepoConfig{{Name: "o/r", Path: "/tmp/r", Watch: true}}
+	baseCfg.Repos = []store.RepoConfig{{Name: "o/r", Watch: true}}
 	baseCfg.Providers = []store.ProviderConfig{{Name: "magpie", Protocol: "openai-responses", BaseURL: "http://127.0.0.1:3425/v1"}}
 	baseCfg.People = []store.PersonConfig{{Login: "alice", Model: "claude-sonnet-4"}}
 
@@ -2870,7 +2831,7 @@ func TestAutoPostConfirmation(t *testing.T) {
 	cfg.Watch.Who = "requested"
 	cfg.Watch.Owners = []string{"discover-org"}
 	cfg.Repos = []store.RepoConfig{
-		{Name: "team/watched", Path: "/tmp/watched", Watch: true},
+		{Name: "team/watched", Watch: true},
 		{Name: "other/unwatched"},
 		{Name: "discover-org/unchecked"},
 	}
@@ -3020,28 +2981,23 @@ func TestEnableAutoPostKeepsNewerEdits(t *testing.T) {
 	}
 }
 
-func TestEnableAutoPostBlockedByIncompleteConfig(t *testing.T) {
+func TestEnableAutoPostBlockedByUnavailableConfig(t *testing.T) {
 	for _, tt := range []struct {
 		name     string
 		recovery bool
-		path     string
-		pathEdit bool
 		dirty    bool
 		errorKey string
 	}{
-		{name: "recovery", recovery: true, path: "/repo", errorKey: "cfgAutoPostRecovery"},
-		{name: "unsaved path edit", path: "/repo", pathEdit: true, errorKey: "cfgAutoPostRepoPath"},
-		{name: "missing path", errorKey: "cfgAutoPostRepoPath"},
-		{name: "unapplied changes", path: "/repo", dirty: true, errorKey: "cfgAutoPostApplyFirst"},
+		{name: "recovery", recovery: true, errorKey: "cfgAutoPostRecovery"},
+		{name: "unapplied changes", dirty: true, errorKey: "cfgAutoPostApplyFirst"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			f := &fakeClient{githubLogin: "octocat", inventory: &api.WatchInventory{State: "complete", InventoryVersion: "a", ConfigRevision: "current", Login: "octocat"}}
 			m := NewModel(f)
 			m.cfgRevision = "current"
-			m.cfgForm.Repos = []store.RepoConfig{{Name: "acme/app", Watch: true, Path: tt.path}}
+			m.cfgForm.Repos = []store.RepoConfig{{Name: "acme/app", Watch: true}}
 			m.cfgRecovery = tt.recovery
 			m.cfgDirty = tt.dirty
-			m.editingRepoPaths["acme/app"] = tt.pathEdit
 			if err := m.prepareAutoPostConfirmation()(context.Background()); err != nil {
 				t.Fatal(err)
 			}
@@ -3103,14 +3059,13 @@ func TestSaveConfigNoDeadlockAndSync(t *testing.T) {
 	}
 
 	m.cfgForm.NewRepoName = "acme/widget"
-	m.cfgForm.NewRepoPath = "/tmp/widget"
 	m.cfgForm.NewProvName = "openai"
 	m.cfgForm.NewPersonLogin = "octocat"
 	if _, err := m.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	_, _ = m.syncConfigFormUI()
-	if m.cfgForm.NewRepoName != "acme/widget" || m.cfgForm.NewRepoPath != "/tmp/widget" || m.cfgForm.NewProvName != "openai" || m.cfgForm.NewPersonLogin != "octocat" {
+	if m.cfgForm.NewRepoName != "acme/widget" || m.cfgForm.NewProvName != "openai" || m.cfgForm.NewPersonLogin != "octocat" {
 		t.Fatalf("background refresh clobbered draft inputs: %#v", m.cfgForm)
 	}
 }
@@ -3287,61 +3242,6 @@ func TestGroupsMarksReviewedCurrentHead(t *testing.T) {
 	}
 	if !seen[7] || seen[8] {
 		t.Fatalf("ReviewedCurrentHead map = %#v, want 7:true 8:false", seen)
-	}
-}
-
-func TestRepoNeedsPath(t *testing.T) {
-	form := configForm{WatchOwners: "other,  AcMe "}
-	for _, tc := range []struct {
-		repo store.RepoConfig
-		want bool
-	}{
-		{store.RepoConfig{Name: "acme/widget", Watch: true}, false},
-		{store.RepoConfig{Name: "third/widget", Watch: true, Path: " "}, true},
-		{store.RepoConfig{Name: "third/widget", Watch: true, Path: "/repo"}, false},
-		{store.RepoConfig{Name: "third/widget"}, false},
-	} {
-		if got := form.repoNeedsPath(tc.repo); got != tc.want {
-			t.Errorf("repoNeedsPath(%+v) = %t, want %t", tc.repo, got, tc.want)
-		}
-	}
-}
-
-func TestStagedWatchPathsTrackCompletenessWithoutSaving(t *testing.T) {
-	fc := &fakeClient{}
-	m := NewModel(fc)
-	m.cfgFormInit = true
-	m.cfgForm = newConfigForm(store.Config{Model: "old"})
-	m.cfgForm.Repos = []store.RepoConfig{{Name: "o/r", Path: "/", Watch: true}}
-	m.editingRepoPaths["o/r"] = true
-	m.stageConfigEdit()
-	if fc.saveCalls != 0 || m.cfgSaveSeq != 0 {
-		t.Fatal("staging should not persist the configuration")
-	}
-	if !m.cfgDirty {
-		t.Fatal("expected cfgDirty to remain true while repo path is being edited")
-	}
-	if !m.hasIncompleteWatchedRepo() {
-		t.Fatal("expected incomplete watched repo to be detected")
-	}
-	delete(m.editingRepoPaths, "o/r")
-	m.cfgForm.Repos[0].Path = "/tmp/repo"
-	if m.hasIncompleteWatchedRepo() {
-		t.Fatal("expected completed watched repo to pass guard")
-	}
-	m.cfgForm.Repos[0].Path = " "
-	m.cfgForm.WatchOwners = "other, O "
-	if m.hasIncompleteWatchedRepo() {
-		t.Fatal("expected watched repo with a discovered owner to pass without a local path")
-	}
-	m.editingRepoPaths["o/r"] = true
-	if !m.hasIncompleteWatchedRepo() {
-		t.Fatal("expected an in-progress path edit to block auto-post enable even for a discovered owner")
-	}
-	delete(m.editingRepoPaths, "o/r")
-	m.cfgForm.WatchOwners = "other"
-	if !m.hasIncompleteWatchedRepo() {
-		t.Fatal("expected a watched repo without a local path or discovered owner to block auto-post enable")
 	}
 }
 

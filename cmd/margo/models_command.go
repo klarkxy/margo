@@ -6,12 +6,10 @@ import (
 	"flag"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/store"
@@ -147,37 +145,21 @@ func resolveModelTarget(ctx context.Context, cfg *store.Config, repoValue, autho
 	if !isPath {
 		return modelTarget{}, fmt.Errorf("--repo value %q is neither an existing path nor owner/repo", repoValue)
 	}
-	top, err := runner.GitTopLevel(ctx, repoValue)
+	_, repoName, _, err := runner.ResolveLocalRepoIdentity(ctx, *cfg, repoValue)
 	if err != nil {
 		return modelTarget{}, err
 	}
-	top = filepath.Clean(top)
-	for i := range cfg.Repos {
-		if cfg.Repos[i].Path != "" && runner.SameRepoPath(cfg.Repos[i].Path, top) {
-			label := cfg.Repos[i].Name
-			if label == "" {
-				label = cfg.Repos[i].Path
-			}
-			return modelTarget{kind: targetRepo, index: i, label: "repo " + label}, nil
-		}
+	if repoName == "" {
+		return modelTarget{}, fmt.Errorf("--repo path %q has no GitHub remote", repoValue)
 	}
-	remotes, err := runner.GitRemoteEntries(ctx, top)
-	if err != nil {
-		return modelTarget{}, err
+	if matches := store.RepoIndices(*cfg, repoName); len(matches) > 1 {
+		return modelTarget{}, fmt.Errorf("conflicting repository indices %v", matches)
+	} else if len(matches) == 1 {
+		i := matches[0]
+		return modelTarget{kind: targetRepo, index: i, label: "repo " + cfg.Repos[i].Name}, nil
 	}
-	name := ""
-	for _, remote := range remotes {
-		if owner, repo, ok := gh.ParseRemote(remote.URL); ok {
-			name = owner + "/" + repo
-			break
-		}
-	}
-	cfg.Repos = append(cfg.Repos, store.RepoConfig{Path: top, Name: name})
-	label := name
-	if label == "" {
-		label = top
-	}
-	return modelTarget{kind: targetRepo, index: len(cfg.Repos) - 1, label: "repo " + label}, nil
+	cfg.Repos = append(cfg.Repos, store.RepoConfig{Name: repoName})
+	return modelTarget{kind: targetRepo, index: len(cfg.Repos) - 1, label: "repo " + repoName}, nil
 }
 
 func saveModelSelection(cfg store.Config, revision string, target modelTarget, model, protocol, effort string, maxConcurrency *int) error {

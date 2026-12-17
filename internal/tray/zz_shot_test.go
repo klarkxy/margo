@@ -25,7 +25,7 @@ func TestZZShots(t *testing.T) {
 	cfg := store.DefaultConfig()
 	cfg.Model = "magpie/klarkxy/deepseek-v4.1-flash"
 	cfg.Providers = []store.ProviderConfig{{Name: "magpie", Protocol: llm.ProtocolOpenAIResponses, BaseURL: "http://127.0.0.1:3425/v1"}}
-	cfg.Repos = []store.RepoConfig{{Name: "klarkxy/margo", Path: `H:\Code\margo`, WatchMode: store.RepoWatchInclude}}
+	cfg.Repos = []store.RepoConfig{{Name: "klarkxy/margo", WatchMode: store.RepoWatchInclude}}
 	client := &fakeClient{
 		status: api.Status{Language: "zh", Version: "shot", APIVersion: api.APIVersion},
 		cfg:    cfg, hasCfg: true,
@@ -54,7 +54,14 @@ func TestZZShots(t *testing.T) {
 	}
 	shot("1-workbench", func() { m.SetActivePage(PageWorkbench); m.SetWBMode(0) })
 	shot("2-jobs", func() { m.SetWBMode(wbModeJobs) })
-	shot("3-repos", func() { m.SetActivePage(PageRepos) })
+	shot("3-repos", func() {
+		client.effective = api.EffectiveConfig{Notices: []store.ConfigNotice{
+			{Field: "repos[2]", Code: store.NoticeLegacyPathOnlyRepo, Value: "D:/legacy/app"},
+			{Field: "routes[0].repos[1]", Code: store.NoticeRoutePathPattern, Value: "D:/workspace/app"},
+		}}
+		m.SetActivePage(PageRepos)
+		_, _ = m.Refresh(context.Background())
+	})
 	shot("4-telemetry", func() { m.SetActivePage(PageTelemetry) })
 	shot("5-cfg-model", func() { m.SetActivePage(PageConfig); m.SetConfigSubPage(ConfigSubModel) })
 	shot("6-cfg-review", func() { m.SetConfigSubPage(ConfigSubReview) })
@@ -76,6 +83,13 @@ func TestZZShots(t *testing.T) {
 	shot("12-repos-picker-open", func() {
 		m.SetActivePage(PageRepos)
 		m.modelPickerOpen["repo:klarkxy/margo"] = true
+	})
+	shot("13-repos-add-form", func() {
+		client.inventory = discoveryF58(false)
+		m.SetActivePage(PageRepos)
+		m.openRepositoryPicker()
+		m.cfgForm.NewRepoName = "acme/new-repo"
+		m.cfgForm.NewRepoMode = 1
 	})
 	shot("discovery-empty-roles", func() {
 		client.cfg.Watch.Authors = []string{}

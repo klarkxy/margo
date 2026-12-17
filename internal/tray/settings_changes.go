@@ -196,7 +196,7 @@ func (m *Model) configChange(key string, b *configForm) draftChange {
 			clear(m.routeEditing)
 		})
 	case "repos":
-		return group("cfgReposSec", b.Repos, f.Repos, func() { f.Repos = b.Repos; clear(m.editingRepoPaths) })
+		return group("cfgReposSec", b.Repos, f.Repos, func() { f.Repos = b.Repos })
 	}
 	return m.repoChange(key, b.Repos)
 }
@@ -226,7 +226,7 @@ func (m *Model) configGroupSummary(group any) string {
 		}
 	case []store.RepoConfig:
 		for _, repo := range v {
-			parts = append(parts, strings.TrimSpace(repo.Name+" · "+repo.EffectiveWatchMode()+" "+repo.Path+" "+repo.Model+" "+repo.Effort))
+			parts = append(parts, strings.TrimSpace(repo.Name+" · "+repo.EffectiveWatchMode()+" "+repo.Model+" "+repo.Effort))
 		}
 	}
 	if len(parts) == 0 {
@@ -321,8 +321,6 @@ func (m *Model) repoChange(key string, before []store.RepoConfig) draftChange {
 	switch part {
 	case "name":
 		return change("cfgReposSec", old.Name, r.Name, func() { r.Name = old.Name })
-	case "path":
-		return change("cfgRepoPath", old.Path, r.Path, func() { r.Path = old.Path; delete(m.editingRepoPaths, name) })
 	case "model":
 		return change("repoModelLabel", old.Model, r.Model, func() { r.Model = old.Model })
 	case "effort":
@@ -330,7 +328,6 @@ func (m *Model) repoChange(key string, before []store.RepoConfig) draftChange {
 	case "watch":
 		return change("cfgWho", old.EffectiveWatchMode(), r.EffectiveWatchMode(), func() {
 			r.Watch, r.WatchMode = old.Watch, old.WatchMode
-			delete(m.editingRepoPaths, name)
 		})
 	}
 	return draftChange{title: key}

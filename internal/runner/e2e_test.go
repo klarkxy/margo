@@ -82,7 +82,7 @@ func FirstPositive(values []int) int {
 			t.Logf("cleanup: %s: %v", out, err)
 		}
 	})
-	cfg.Repos = append(cfg.Repos, store.RepoConfig{Name: "klarkxy/dot-test", Path: clone})
+	cfg.Repos = append(cfg.Repos, store.RepoConfig{Name: "klarkxy/dot-test"})
 	st, err := state.Open(filepath.Join(t.TempDir(), "state"))
 	if err != nil {
 		t.Fatal(err)

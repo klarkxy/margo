@@ -37,7 +37,7 @@ func TestLogOnlyApplyPreservesInheritance(t *testing.T) {
 				cfg.Intensity, cfg.Watch.Who = store.IntensityLight, "mine"
 				cfg.Watch.Authors = []string{"owner", "Member", "COLLABORATOR"}
 				cfg.Watch.Owners = []string{" AcMe ", "acme"}
-				cfg.Repos = []store.RepoConfig{{Name: "Acme/app", Path: " /repo ", Model: "custom", Effort: "high"}}
+				cfg.Repos = []store.RepoConfig{{Name: "Acme/app", Model: "custom", Effort: "high"}}
 				wait := true
 				cfg.Watch.WaitForChecks = &wait
 			}
@@ -80,7 +80,7 @@ func TestLogOnlyApplyPreservesInheritance(t *testing.T) {
 
 func TestConfigDraftStableKeysAndPartialUndo(t *testing.T) {
 	cfg := store.DefaultConfig()
-	cfg.Repos = []store.RepoConfig{{Name: "Org/A", Path: "/a"}, {Name: "org/B", Path: "/b"}}
+	cfg.Repos = []store.RepoConfig{{Name: "Org/A", Model: "a-model"}, {Name: "org/B", Model: "b-model"}}
 	m, client := phaseBFixture(t, cfg)
 	f := &m.cfgForm
 	f.WatchWaitForChecks = false
@@ -91,14 +91,14 @@ func TestConfigDraftStableKeysAndPartialUndo(t *testing.T) {
 	f.IntensityIdx, f.WatchWhoIdx = 0, 0
 	f.WatchWaitForChecks = true
 	f.Repos[0], f.Repos[1] = f.Repos[1], f.Repos[0]
-	f.Repos[0].Path = "/edited"
+	f.Repos[0].Model = "edited-model"
 	m.stageConfigEdit()
-	checkDraftFields(t, m, "repos.order", "repos.org/b.path", "watch.limits.per_hour")
+	checkDraftFields(t, m, "repos.order", "repos.org/b.model", "watch.limits.per_hour")
 	f.LimitPerHour = ""
 	f.Repos[0], f.Repos[1] = f.Repos[1], f.Repos[0]
 	m.stageConfigEdit()
-	checkDraftFields(t, m, "repos.org/b.path")
-	f.Repos[1].Path = "/b"
+	checkDraftFields(t, m, "repos.org/b.model")
+	f.Repos[1].Model = "b-model"
 	m.stageConfigEdit()
 	checkDraftFields(t, m)
 	got, err := f.toConfig(m.cfgBase)
@@ -116,7 +116,7 @@ func TestConfigDraftCollectionsAreIndependent(t *testing.T) {
 		Routes:    []store.RouteConfig{{Name: " keep ", Repos: []string{"org/*"}, Authors: []string{"MEMBER"}}},
 		Providers: []store.ProviderConfig{{Name: "service"}},
 		People:    []store.PersonConfig{{Login: "person"}},
-		Repos:     []store.RepoConfig{{Name: "org/app", Path: "/app"}},
+		Repos:     []store.RepoConfig{{Name: "org/app"}},
 	}
 	f := newConfigForm(base)
 	next, err := f.toConfig(base)
@@ -127,7 +127,7 @@ func TestConfigDraftCollectionsAreIndependent(t *testing.T) {
 	next.Models["m"] = store.ModelSettings{}
 	next.Pools["p"].Models[0] = "changed"
 	next.Routes[0].Repos[0], next.Routes[0].Authors[0] = "changed", "changed"
-	next.Providers[0].Name, next.People[0].Login, next.Repos[0].Path = "changed", "changed", "changed"
+	next.Providers[0].Name, next.People[0].Login, next.Repos[0].Model = "changed", "changed", "changed"
 	if again, err := f.toConfig(base); err != nil || !reflect.DeepEqual(again, base) || !wait || base.Watch.Authors[0] != "OWNER" || base.Watch.Owners[0] != "org" {
 		t.Fatal("candidate mutated the draft or baseline")
 	}
@@ -361,17 +361,17 @@ func TestRoleModeSelectionAndChipUndo(t *testing.T) {
 
 func TestRepoRepairPreservesSelectedLiterals(t *testing.T) {
 	cfg := store.DefaultConfig()
-	cfg.Repos = []store.RepoConfig{{Name: "bad", Path: " keep this path ", Model: "custom"}, {Name: "BAD", Effort: "high"}, {Path: " local one "}, {Path: " local two "}}
+	cfg.Repos = []store.RepoConfig{{Name: "bad", Model: " custom "}, {Name: "BAD", Effort: "high"}}
 	m, client := phaseBFixture(t, cfg)
-	m.resolveRepoConflict([]int{0, 1}, repoChoices{Name: 1, Mode: 2, Path: 1, Model: 1, Effort: 2})
+	m.resolveRepoConflict([]int{0, 1}, repoChoices{Name: 1, Mode: 2, Model: 1, Effort: 2})
 	if _, err := m.cfgForm.toConfig(cfg); err == nil {
 		t.Fatal("invalid merged name bypassed scope validation")
 	}
 	m.cfgForm.Repos[0].Name = "org/app"
 	m.stageConfigEdit()
 	got, err := m.cfgForm.toConfig(cfg)
-	want := []store.RepoConfig{{Name: "org/app", Path: " keep this path ", Model: "custom", Effort: "high"}, cfg.Repos[2], cfg.Repos[3]}
+	want := []store.RepoConfig{{Name: "org/app", Model: " custom ", Effort: "high"}}
 	if err != nil || !slices.Equal(got.Repos, want) || client.saveCalls != 0 {
-		t.Fatalf("rename rewrote selected or local fields: %#v, %v", got.Repos, err)
+		t.Fatalf("rename rewrote selected fields: %#v, %v", got.Repos, err)
 	}
 }

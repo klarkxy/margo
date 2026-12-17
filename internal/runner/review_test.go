@@ -38,6 +38,7 @@ func runRunnerGit(t *testing.T, dir string, args ...string) string {
 
 func setupReviewPRRepo(t *testing.T) (localDir, baseSHA, headSHA string) {
 	t.Helper()
+	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
 	root := t.TempDir()
 	remote := filepath.Join(root, "remote.git")
 	seed := filepath.Join(root, "seed")
@@ -66,6 +67,9 @@ func setupReviewPRRepo(t *testing.T) (localDir, baseSHA, headSHA string) {
 	runRunnerGit(t, seed, "remote", "add", "origin", remote)
 	runRunnerGit(t, seed, "push", "origin", baseSHA+":refs/heads/main")
 	runRunnerGit(t, seed, "push", "origin", headSHA+":refs/pull/7/head")
+	oldCloneURL := repoCloneURL
+	repoCloneURL = func(owner, repo string) string { return remote }
+	t.Cleanup(func() { repoCloneURL = oldCloneURL })
 	if err := os.MkdirAll(local, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -118,7 +122,7 @@ func TestReviewPRReturnsPartialResultOnReviewError(t *testing.T) {
 }
 
 func testReviewPRReturnsPartialResultOnReviewErrorBody(t *testing.T, lf ledgerFactory) {
-	local, baseSHA, headSHA := setupReviewPRRepo(t)
+	_, baseSHA, headSHA := setupReviewPRRepo(t)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet || r.URL.Path != "/repos/o/r/pulls/7" {
 			http.NotFound(w, r)
@@ -135,7 +139,7 @@ func testReviewPRReturnsPartialResultOnReviewErrorBody(t *testing.T, lf ledgerFa
 		return review.Result{LogDir: logDir}, errors.New("injected review failure")
 	}
 	defer func() { executeReview = oldExecuteReview }()
-	cfg := store.Config{Model: "fake", Repos: []store.RepoConfig{{Name: "o/r", Path: local}}}
+	cfg := store.Config{Model: "fake", Repos: []store.RepoConfig{{Name: "o/r"}}}
 	result, err := reviewPRForTest(context.Background(), Deps{Config: cfg, Ledger: db, GitHub: &gh.Client{BaseURL: ts.URL, HTTP: ts.Client()}}, PRRequest{Owner: "o", Repo: "r", Number: 7})
 	if err == nil || !strings.Contains(err.Error(), "injected review failure") {
 		t.Fatalf("error %v", err)
@@ -166,7 +170,7 @@ func TestReviewPRUsesPostedBaselineAndThreadReplies(t *testing.T) {
 }
 
 func testReviewPRUsesPostedBaselineAndThreadRepliesBody(t *testing.T, lf ledgerFactory) {
-	local, baseSHA, headSHA := setupReviewPRRepo(t)
+	_, baseSHA, headSHA := setupReviewPRRepo(t)
 	longReply := strings.Repeat("x", 2005)
 	extraReplies := false
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -228,7 +232,7 @@ func testReviewPRUsesPostedBaselineAndThreadRepliesBody(t *testing.T, lf ledgerF
 		return review.Run(ctx, review.Options{Input: input, Client: streamer, Model: "fake", Plan: "groups", Language: cfg.Language})
 	}
 	defer func() { executeReview = oldExecuteReview }()
-	cfg := store.Config{Model: "fake", Repos: []store.RepoConfig{{Name: "o/r", Path: local}}}
+	cfg := store.Config{Model: "fake", Repos: []store.RepoConfig{{Name: "o/r"}}}
 	prResult, err := reviewPRForTest(context.Background(), Deps{Config: cfg, Ledger: db, GitHub: &gh.Client{BaseURL: ts.URL, HTTP: ts.Client()}}, PRRequest{Owner: "o", Repo: "r", Number: 7})
 	if err != nil {
 		t.Fatal(err)
@@ -346,7 +350,7 @@ func TestReviewPRForwardsWorkerPool(t *testing.T) {
 }
 
 func testReviewPRForwardsWorkerPoolBody(t *testing.T, lf ledgerFactory) {
-	local, baseSHA, headSHA := setupReviewPRRepo(t)
+	_, baseSHA, headSHA := setupReviewPRRepo(t)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet || r.URL.Path != "/repos/o/r/pulls/7" {
 			http.NotFound(w, r)
@@ -367,7 +371,7 @@ func testReviewPRForwardsWorkerPoolBody(t *testing.T, lf ledgerFactory) {
 		return review.Result{}, nil
 	}
 
-	cfg := store.Config{Model: "m", Concurrency: 5, Repos: []store.RepoConfig{{Name: "o/r", Path: local}}}
+	cfg := store.Config{Model: "m", Concurrency: 5, Repos: []store.RepoConfig{{Name: "o/r"}}}
 	ghClient := &gh.Client{BaseURL: ts.URL, Token: "t", HTTP: ts.Client()}
 	if _, err := reviewPRForTest(context.Background(), Deps{Config: cfg, Ledger: db, GitHub: ghClient, Pool: pool}, PRRequest{Owner: "o", Repo: "r", Number: 7}); err != nil {
 		t.Fatal(err)
@@ -386,7 +390,7 @@ func TestReviewPRRunsFullAfterGroupLimitSkips(t *testing.T) {
 }
 
 func testReviewPRRunsFullAfterGroupLimitSkipsBody(t *testing.T, lf ledgerFactory) {
-	local, baseSHA, headSHA := setupReviewPRRepo(t)
+	_, baseSHA, headSHA := setupReviewPRRepo(t)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
@@ -416,7 +420,7 @@ func testReviewPRRunsFullAfterGroupLimitSkipsBody(t *testing.T, lf ledgerFactory
 		return review.Run(ctx, review.Options{Input: input, Client: streamer, Model: "fake", Plan: "groups", Language: cfg.Language})
 	}
 	defer func() { executeReview = oldExecuteReview }()
-	cfg := store.Config{Model: "fake", Repos: []store.RepoConfig{{Name: "o/r", Path: local}}}
+	cfg := store.Config{Model: "fake", Repos: []store.RepoConfig{{Name: "o/r"}}}
 	prResult, err := reviewPRForTest(context.Background(), Deps{Config: cfg, Ledger: db, GitHub: &gh.Client{BaseURL: ts.URL, HTTP: ts.Client()}}, PRRequest{Owner: "o", Repo: "r", Number: 7})
 	if err != nil {
 		t.Fatal(err)
@@ -438,7 +442,7 @@ func TestReviewPRRunsFullAfterTimedOutSkips(t *testing.T) {
 }
 
 func testReviewPRRunsFullAfterTimedOutSkipsBody(t *testing.T, lf ledgerFactory) {
-	local, baseSHA, headSHA := setupReviewPRRepo(t)
+	_, baseSHA, headSHA := setupReviewPRRepo(t)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
@@ -468,7 +472,7 @@ func testReviewPRRunsFullAfterTimedOutSkipsBody(t *testing.T, lf ledgerFactory) 
 		return review.Run(ctx, review.Options{Input: input, Client: streamer, Model: "fake", Plan: "groups", Language: cfg.Language})
 	}
 	defer func() { executeReview = oldExecuteReview }()
-	cfg := store.Config{Model: "fake", Repos: []store.RepoConfig{{Name: "o/r", Path: local}}}
+	cfg := store.Config{Model: "fake", Repos: []store.RepoConfig{{Name: "o/r"}}}
 	if _, err := reviewPRForTest(context.Background(), Deps{Config: cfg, Ledger: db, GitHub: &gh.Client{BaseURL: ts.URL, HTTP: ts.Client()}}, PRRequest{Owner: "o", Repo: "r", Number: 7}); err != nil {
 		t.Fatal(err)
 	}

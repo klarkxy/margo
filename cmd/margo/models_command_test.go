@@ -13,7 +13,6 @@ import (
 	"testing"
 
 	"github.com/klarkxy/margo/internal/llm"
-	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -180,7 +179,7 @@ func TestModelsSetRepoByNameCreatesAndReusesEntry(t *testing.T) {
 		t.Fatalf("repos %#v", cfg.Repos)
 	}
 	entry := cfg.Repos[0]
-	if entry.Name != "Owner/Repo" || entry.Model != "model-b" || entry.Path != "" {
+	if entry.Name != "Owner/Repo" || entry.Model != "model-b" {
 		t.Fatalf("repo entry %#v", entry)
 	}
 }
@@ -203,7 +202,7 @@ func TestModelsSetRepoByPathCreatesEntryFromRemote(t *testing.T) {
 		t.Fatalf("repos %#v", cfg.Repos)
 	}
 	entry := cfg.Repos[0]
-	if entry.Name != "Owner/Repo" || entry.Model != "model-a" || !runner.SameRepoPath(entry.Path, repoDir) {
+	if entry.Name != "Owner/Repo" || entry.Model != "model-a" {
 		t.Fatalf("repo entry %#v", entry)
 	}
 	if !strings.Contains(out, "model saved: model-a") || !strings.Contains(out, "repo Owner/Repo") {

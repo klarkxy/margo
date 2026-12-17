@@ -262,6 +262,7 @@ type Model struct {
 	configConnectionErr error
 	effectiveSettings   map[string]store.EffectiveSetting
 	unknownConfigKeys   []store.UnknownKey
+	configNotices       []store.ConfigNotice
 	effectiveErr        error
 
 	refresh                   refreshState
@@ -342,8 +343,6 @@ type Model struct {
 	cfgRevision       string
 	cfgRecovery       bool
 	cfgForm           configForm
-	openRepoPath      string // Visible without an edit; never a draft or auto-post blocker.
-	editingRepoPaths  map[string]bool
 	cfgActiveFields   map[string]*cfgFieldEdit
 	cfgDiscardPressed bool
 	confirmReload     bool
@@ -364,12 +363,10 @@ type Model struct {
 	postFeedbackRepo   string
 	postFeedbackNumber int
 
-	OnEvents          func([]Event)
-	OnThemeChange     func(int)
-	OpenPath          func(string) error
-	PickRepoDirectory func(string) (string, error)
-	folderResult      <-chan folderSelection
-	pendingEvents     []Event
+	OnEvents      func([]Event)
+	OnThemeChange func(int)
+	OpenPath      func(string) error
+	pendingEvents []Event
 
 	providerStatuses       []api.ProviderStatus
 	providerStatusesErr    error
@@ -409,7 +406,6 @@ func NewModel(client Client) *Model {
 		draftNotificationAttempts: map[string]engine.AttemptView{},
 		drops:                     map[string]map[string]bool{},
 		draftGenerations:          map[string]uint64{},
-		editingRepoPaths:          map[string]bool{},
 		cfgActiveFields:           map[string]*cfgFieldEdit{},
 		providerKeyEditing:        map[string]bool{},
 		providerKeyInputs:         map[string]string{},
@@ -695,6 +691,7 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 			}
 			m.effectiveSettings = effective
 			m.unknownConfigKeys = effSnap.UnknownKeys
+			m.configNotices = effSnap.Notices
 		}
 	}
 	if fetchDetails {

@@ -154,6 +154,44 @@ func TestConfigEffectiveEndpoint(t *testing.T) {
 	}
 }
 
+func TestConfigEffectiveLegacyNotices(t *testing.T) {
+	f := newAPIFixture(t)
+	path, err := store.ConfigPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(`{"model":"m","repos":[{"path":"D:/x"}],"routes":[{"repos":["D:\\code\\x"]}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w := f.request(t, "GET", "/api/config/effective", "Bearer "+f.token, f.addr, "")
+	if w.Code != 200 {
+		t.Fatalf("status %d: %s", w.Code, w.Body)
+	}
+	var got struct {
+		Notices []store.ConfigNotice `json:"notices"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Notices) != 2 || got.Notices[0].Code != store.NoticeLegacyPathOnlyRepo || got.Notices[0].Field != "repos[0]" || got.Notices[1].Code != store.NoticeRoutePathPattern || got.Notices[1].Field != "routes[0].repos[0]" {
+		t.Fatalf("notices = %#v", got.Notices)
+	}
+	empty := newAPIFixture(t)
+	w = empty.request(t, "GET", "/api/config/effective", "Bearer "+empty.token, empty.addr, "")
+	var emptyGot struct {
+		Notices []store.ConfigNotice `json:"notices"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &emptyGot); err != nil {
+		t.Fatal(err)
+	}
+	if string(w.Body.Bytes()) == "" || emptyGot.Notices == nil || len(emptyGot.Notices) != 0 {
+		t.Fatalf("empty notices = %#v body=%s", emptyGot.Notices, w.Body.String())
+	}
+}
+
 func TestAuthAndHost(t *testing.T) {
 	f := newAPIFixture(t)
 	host := f.addr

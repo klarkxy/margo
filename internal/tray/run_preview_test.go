@@ -14,7 +14,7 @@ import (
 func TestRunPreviewMatchesResolverPerField(t *testing.T) {
 	cfg := store.Config{
 		Model: "global", Effort: "low", Intensity: "medium", Plan: "groups", Timeout: "20m",
-		Repos:  []store.RepoConfig{{Name: "org/app", Path: "/work/app", Model: "repo"}},
+		Repos:  []store.RepoConfig{{Name: "org/app", Model: "repo"}},
 		People: []store.PersonConfig{{Login: "alex", Effort: "low"}},
 		Routes: []store.RouteConfig{
 			{Name: "team", Repos: []string{"org/*"}, Model: "team"},
@@ -81,7 +81,8 @@ func TestRunPreviewMissingContextMasksOnlyAffectedFields(t *testing.T) {
 	}
 	s.Flags = store.RunFlags{}
 	s.AuthorAssociation = "CONTRIBUTOR"
-	cfg.Repos = []store.RepoConfig{{Name: "ORG/APP", Path: "/work/app"}}
+	cfg.Repos = []store.RepoConfig{{Name: "ORG/APP"}}
+	s.RepoPath = "/work/app"
 	got, err = resolveRunPreview(cfg, s)
 	if err != nil || got.Model.Value != "local" || got.Plan.Value != "groups" {
 		t.Fatalf("%+v, %v", got, err)
@@ -210,14 +211,14 @@ func TestRunPreviewExactRepoPatternsWithoutLocalPath(t *testing.T) {
 func TestRunPreviewRebindsPointerIdentitiesAndIndices(t *testing.T) {
 	cfg := store.Config{
 		Model:  "global",
-		Repos:  []store.RepoConfig{{Name: "org/other"}, {Name: " Org/App ", Path: " /new/app ", Model: "repo"}},
+		Repos:  []store.RepoConfig{{Name: "org/other"}, {Name: " Org/App ", Model: "repo"}},
 		People: []store.PersonConfig{{Login: "bob"}, {Login: " @Alex ", Effort: "high"}},
 	}
 	old := store.RunScope{
-		Repo: &store.RepoConfig{Name: " org/app ", Path: "/old/app", Model: "stale"}, RepoIndex: -1,
+		Repo: &store.RepoConfig{Name: " org/app ", Model: "stale"}, RepoIndex: -1, RepoPath: " /new/app ",
 		Person: &store.PersonConfig{Login: " @alex ", Effort: "low"}, PersonIndex: -1,
 	}
-	for _, s := range []store.RunScope{old, {RepoName: " org/app ", Author: " @alex "}} {
+	for _, s := range []store.RunScope{old, {RepoName: " org/app ", RepoPath: " /new/app ", Author: " @alex "}} {
 		actual := previewScope(cfg, s)
 		if actual.Repo != &cfg.Repos[1] || actual.RepoIndex != 1 || actual.Person != &cfg.People[1] || actual.PersonIndex != 1 || actual.RepoPath != "/new/app" || actual.Author != "alex" || actual.RepoName != "org/app" {
 			t.Fatalf("unexpected binding: %+v", actual)

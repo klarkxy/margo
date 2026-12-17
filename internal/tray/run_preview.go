@@ -102,7 +102,7 @@ func resolveRunPreview(cfg store.Config, scope store.RunScope) (runPreview, erro
 
 func previewScope(cfg store.Config, s store.RunScope) store.RunScope {
 	// A caller can hold pointers into an older snapshot. Use those only
-	// for identity; the candidate supplies overrides, paths and indices.
+	// for identity; the candidate supplies overrides and indices.
 	login := func(raw string) string { return strings.TrimPrefix(strings.TrimSpace(raw), "@") }
 	s.RepoName = strings.TrimSpace(s.RepoName)
 	s.RepoPath = strings.TrimSpace(s.RepoPath)
@@ -110,9 +110,6 @@ func previewScope(cfg store.Config, s store.RunScope) store.RunScope {
 	s.AuthorAssociation = strings.TrimSpace(s.AuthorAssociation)
 	if s.RepoName == "" && s.Repo != nil {
 		s.RepoName = strings.TrimSpace(s.Repo.Name)
-		if s.RepoName == "" && s.RepoPath == "" {
-			s.RepoPath = strings.TrimSpace(s.Repo.Path)
-		}
 	}
 	if s.Author == "" && s.Person != nil {
 		s.Author = login(s.Person.Login)
@@ -123,17 +120,6 @@ func previewScope(cfg store.Config, s store.RunScope) store.RunScope {
 		if ids := store.RepoIndices(cfg, s.RepoName); len(ids) == 1 {
 			s.Repo, s.RepoIndex = &cfg.Repos[ids[0]], ids[0]
 		}
-	} else if s.RepoPath != "" {
-		for i := range cfg.Repos {
-			if strings.TrimSpace(cfg.Repos[i].Path) == s.RepoPath {
-				s.Repo, s.RepoIndex = &cfg.Repos[i], i
-				s.RepoName = strings.TrimSpace(s.Repo.Name)
-				break
-			}
-		}
-	}
-	if s.Repo != nil && s.RepoPath == "" {
-		s.RepoPath = strings.TrimSpace(s.Repo.Path)
 	}
 	if s.Author != "" {
 		for i := range cfg.People {

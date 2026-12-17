@@ -481,6 +481,41 @@ func TestPreparePRFetchesPullRefAndUsesRangeWorktree(t *testing.T) {
 	}
 }
 
+func TestPreparePRGeneratedAttrsComeFromReviewedCommit(t *testing.T) {
+	store.IsolateUserDirsForTest(t)
+	origin := initRepo(t)
+	writeFile(t, origin, "other.go", "package main\n\nfunc other() int { return 1 }\n")
+	runGit(t, origin, "add", ".")
+	runGit(t, origin, "commit", "-m", "base")
+	base := gitOutput(t, origin, "rev-parse", "HEAD")
+	writeFile(t, origin, ".gitattributes", "gen.go linguist-generated\n")
+	writeFile(t, origin, "gen.go", "package main\n\nfunc generated() int { return 2 }\n")
+	writeFile(t, origin, "other.go", "package main\n\nfunc other() int { return 3 }\n")
+	runGit(t, origin, "add", ".")
+	runGit(t, origin, "commit", "-m", "head")
+	head := gitOutput(t, origin, "rev-parse", "HEAD")
+	runGit(t, origin, "update-ref", "refs/pull/1/head", head)
+	runGit(t, origin, "reset", "--hard", base)
+	clone := cloneRepo(t, origin)
+	writeFile(t, clone, ".gitattributes", "other.go linguist-generated\n")
+
+	input, cleanup, err := PreparePR(context.Background(), PROptions{RepoDir: clone, Remote: "origin", PR: &PRRef{Owner: "o", Repo: "r", Number: 1}, HeadSHA: head, BaseSHA: base})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	byPath := map[string]*diff.File{}
+	for _, f := range input.Diff.Files {
+		byPath[f.Path] = f
+	}
+	if byPath["gen.go"] == nil || byPath["gen.go"].ExcludedReason != "generated" {
+		t.Fatalf("gen.go was not excluded as generated: %#v", byPath["gen.go"])
+	}
+	if byPath["other.go"] == nil || byPath["other.go"].ExcludedReason != "" {
+		t.Fatalf("other.go inherited the main checkout's uncommitted attributes: %#v", byPath["other.go"])
+	}
+}
+
 func TestPreparePRRejectsChangedHead(t *testing.T) {
 	clone, base, head := prFixture(t)
 	pr := &PRRef{Owner: "o", Repo: "r", Number: 1}

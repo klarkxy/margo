@@ -7,7 +7,7 @@ import (
 )
 
 func TestResolveRunPrecedence(t *testing.T) {
-	repo := &RepoConfig{Name: "owner/repo", Path: "/repo", Model: "repo-model", Effort: "repo-effort"}
+	repo := &RepoConfig{Name: "owner/repo", Model: "repo-model", Effort: "repo-effort"}
 	cfg := Config{
 		Model:       "config-model",
 		Effort:      "config-effort",
@@ -39,12 +39,6 @@ func TestResolveRunPrecedence(t *testing.T) {
 			cfg:  cfg,
 			repo: repo,
 			want: RunSettings{Model: "repo-model", ModelSource: "repo owner/repo", Effort: "repo-effort", IdleTimeout: 4 * time.Minute, Timeout: 20 * time.Minute},
-		},
-		{
-			name: "repo model source uses path when name empty",
-			cfg:  cfg,
-			repo: &RepoConfig{Path: "/repo", Model: "repo-model"},
-			want: RunSettings{Model: "repo-model", ModelSource: "repo /repo", Effort: "model-effort", IdleTimeout: 4 * time.Minute, Timeout: 20 * time.Minute},
 		},
 		{
 			name: "config model fallback",

@@ -23,7 +23,7 @@ func TestDoctorChecksReviewerAccessWithoutModel(t *testing.T) {
 	store.IsolateUserDirsForTest(t)
 	cfg := store.DefaultConfig()
 	cfg.GitHub.User = "reviewer"
-	cfg.Repos = []store.RepoConfig{{Name: "o/r", Path: t.TempDir(), Watch: true}}
+	cfg.Repos = []store.RepoConfig{{Name: "o/r", Watch: true}}
 	if err := store.SaveConfig(cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -96,10 +96,9 @@ func TestDoctorDaemonDiscoveryHonorsCancellation(t *testing.T) {
 }
 
 func TestDoctorUsesCurrentCompleteServiceAccess(t *testing.T) {
-	repoPath := t.TempDir()
 	fixture := newCLIServiceFixture(t, nil, func(cfg *store.Config) {
 		cfg.GitHub.User = "bot"
-		cfg.Repos = []store.RepoConfig{{Name: "o/r", Path: repoPath, Watch: true}}
+		cfg.Repos = []store.RepoConfig{{Name: "o/r", Watch: true}}
 	})
 	_ = fixture
 	local := errors.New("local access check requested")
@@ -126,7 +125,7 @@ func TestDoctorAccessErrorFailsDespiteSuccessfulModelProbe(t *testing.T) {
 	cfg := store.DefaultConfig()
 	cfg.Model = "test/example"
 	cfg.Providers = []store.ProviderConfig{{Name: "test", BaseURL: "https://example.test"}}
-	cfg.Repos = []store.RepoConfig{{Name: "o/r", Path: t.TempDir(), Watch: true}}
+	cfg.Repos = []store.RepoConfig{{Name: "o/r", Watch: true}}
 	if err := store.SaveConfig(cfg); err != nil {
 		t.Fatal(err)
 	}

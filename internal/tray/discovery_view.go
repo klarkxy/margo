@@ -138,11 +138,7 @@ func (m *Model) inventoryList(c *ui.Context, pal palette, d discoveryRead, acces
 		row := editors[key]
 		row.Inventory = true
 		openKey := "inventory:" + key
-		// Keep the editor mounted after cfgField consumes the one-shot focus request.
-		if m.focusConfigKey == "repo.path."+key {
-			m.SetExpanded(openKey, true)
-		}
-		expanded := m.IsExpanded(openKey) || m.editingRepoPaths[key] || len(row.ConfigIndices) > 1
+		expanded := m.IsExpanded(openKey) || len(row.ConfigIndices) > 1
 		ui.Column(c).Key(openKey).FillWidth().Padding(12, 16, 12, 16).Gap(6).Draw(func(p *ui.Painter, r ui.Rect) { drawPanel(p, r, pal.Surface, pal.Border) }).Children(func() {
 			ui.Row(c).FillWidth().Gap(8).Wrap().AlignItems(ui.Center).Children(func() {
 				if uiDisclosure(c, r.Name, expanded).Clicked() {
@@ -215,10 +211,7 @@ func (m *Model) modeLabel(mode string) string {
 func (m *Model) undoMode(row repoRow, mode string) {
 	repo := m.ensureRepoConfig(row)
 	repo.SetWatchMode(mode)
-	key := store.RepoKey(row.Name)
-	delete(m.editingRepoPaths, key)
-	delete(m.cfgActiveFields, "repo.path."+key)
-	if mode == store.RepoWatchInherit && store.FindRepo(m.cfgBase, row.Name) == nil && repo.Path == "" && repo.Model == "" && repo.Effort == "" && row.Index >= 0 {
+	if mode == store.RepoWatchInherit && store.FindRepo(m.cfgBase, row.Name) == nil && repo.Model == "" && repo.Effort == "" && row.Index >= 0 {
 		m.deleteRepoRule(row.Index)
 	}
 	m.stageConfigEdit()
@@ -281,20 +274,9 @@ func (m *Model) ownerPanel(c *ui.Context, pal palette, d discoveryRead) {
 	})
 }
 
-// Path edits hold pointers into Repos. Drop the removed editor and rebind
-// any later editor before flushUnmountedCfgFields observes the shifted slice.
 func (m *Model) deleteRepoRule(idx int) {
-	key := store.RepoKey(m.cfgForm.Repos[idx].Name)
-	delete(m.cfgActiveFields, "repo.path."+key)
-	delete(m.editingRepoPaths, key)
 	m.cfgForm.Repos = slices.Delete(m.cfgForm.Repos, idx, idx+1)
 	m.repoChoices = nil
-	for i := idx; i < len(m.cfgForm.Repos); i++ {
-		r := &m.cfgForm.Repos[i]
-		if field := m.cfgActiveFields["repo.path."+store.RepoKey(r.Name)]; field != nil {
-			field.value = &r.Path
-		}
-	}
 }
 
 func (m *Model) removeDialog(c *ui.Context) {
@@ -308,7 +290,7 @@ func (m *Model) removeDialog(c *ui.Context) {
 		ui.Column(c).FillWidth().Gap(10).Padding(16).Children(func() {
 			ui.Text(c, m.Text("discoveryRemove")+" "+repo.Name).Bold().TextColor(pal.Text)
 			ui.Text(c, m.Text("discoveryLose")).TextColor(pal.Danger)
-			for _, item := range [][2]string{{"cfgRepoPath", repo.Path}, {"subModel", repo.Model}, {"cfgEffort", repo.Effort}} {
+			for _, item := range [][2]string{{"subModel", repo.Model}, {"cfgEffort", repo.Effort}} {
 				ui.Text(c, m.Text(item[0])+": "+orDefault(item[1], "—")).TextColor(pal.Text)
 			}
 			ui.Row(c).FillWidth().Gap(8).Children(func() {

@@ -33,7 +33,7 @@ func TestLoadConfigIgnoresLegacyVerifyField(t *testing.T) {
 	}
 }
 
-func TestConfigAcceptsWatchedRepoWithoutPathForDiscoveredOwner(t *testing.T) {
+func TestConfigAcceptsWatchedRepoWithoutOwner(t *testing.T) {
 	dir := t.TempDir()
 	t.Cleanup(SetConfigDirForTest(dir))
 	data := []byte(`{"watch":{"owners":[" AcMe "]},"repos":[{"name":"acme/widget","watch":true}]}`)
@@ -48,8 +48,34 @@ func TestConfigAcceptsWatchedRepoWithoutPathForDiscoveredOwner(t *testing.T) {
 		t.Fatalf("saving discovered repo without path: %v", err)
 	}
 	cfg.Watch.Owners = []string{"other"}
-	if err := SaveConfig(cfg); err == nil {
-		t.Fatal("saved watched repo with neither a local path nor a configured owner")
+	if err := SaveConfig(cfg); err != nil {
+		t.Fatalf("saving watched repo without a configured owner: %v", err)
+	}
+}
+
+func TestLoadConfigIgnoresLegacyRepoPathAndDropsBlankNames(t *testing.T) {
+	dir := t.TempDir()
+	t.Cleanup(SetConfigDirForTest(dir))
+	data := []byte(`{"repos":[{"name":"acme/r","path":"D:/x","watch_mode":"include"},{"path":"only-path"}]}`)
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Repos) != 1 || cfg.Repos[0].Name != "acme/r" || cfg.Repos[0].EffectiveWatchMode() != RepoWatchInclude {
+		t.Fatalf("legacy repos normalized incorrectly: %#v", cfg.Repos)
+	}
+	if issues := ValidateConfigDraft(cfg); len(issues) != 0 {
+		t.Fatalf("legacy config does not validate: %#v", issues)
+	}
+	keys, err := UnknownConfigKeys(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(keys) != 0 {
+		t.Fatalf("legacy path keys reported unknown: %#v", keys)
 	}
 }
 
@@ -254,7 +280,7 @@ func TestLoadConfigMigratesLegacyModelSelections(t *testing.T) {
 	data := []byte(`{
 		"grok_selection_migrated":true,
 		"model":"vendor/model",
-		"repos":[{"model":"magpie/nested/model"},{"model":"//already/escaped"}],
+		"repos":[{"name":"acme/r","model":"magpie/nested/model"},{"name":"acme/x","model":"//already/escaped"}],
 		"people":[{"model":"other/review"},{"model":"bare"}],
 		"models":{"vendor/model":{"effort":"high"},"other/review":{"idle_timeout":"4m"},"magpie/nested/model":{"effort":"low"}}
 	}`)
@@ -565,7 +591,6 @@ func TestRepoWatchModeCompatibilityAndValidation(t *testing.T) {
 		{Name: "acme/app", Watch: true, WatchMode: RepoWatchInherit},
 		{Name: "acme/app", WatchMode: "bogus"},
 		{Name: "not-a-repo", WatchMode: RepoWatchExclude},
-		{Name: "other/app", WatchMode: RepoWatchInclude},
 	} {
 		c := DefaultConfig()
 		c.Repos = []RepoConfig{bad}

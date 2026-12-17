@@ -99,14 +99,7 @@ func TestConfigBarUndoAndRepairPath(t *testing.T) {
 	}
 	click(m.Text("cfgRevertOne"))
 	checkDraftFields(t, m, "timeout")
-	click(m.Text("cfgGoFillRepo"))
-	if m.ActivePage() != PageRepos || m.repoQuery != "acme/app.v2" {
-		t.Fatal("path jump failed")
-	}
-	v.Type("/repos/app")
-	v.Key(0, ui.KeyEnter)
-	v.Frame()
-	checkDraftFields(t, m, "repos.acme/app.v2.path", "timeout")
+	checkDraftFields(t, m, "timeout")
 	if f.saveCalls != 0 {
 		t.Fatal("editing navigated or saved before Apply")
 	}
@@ -121,10 +114,8 @@ func TestConfigBarUndoAndRepairPath(t *testing.T) {
 	v.Frame()
 	want := cfg
 	want.Timeout = "10m"
-	want.Repos = slices.Clone(cfg.Repos)
-	want.Repos[0].Path = "/repos/app"
 	if f.saveCalls != 1 || !reflect.DeepEqual(f.cfg, want) || m.cfgDirty {
-		t.Fatalf("expected only path and budget to change; got %#v", f.cfg)
+		t.Fatalf("expected only the budget to change; got %#v", f.cfg)
 	}
 }
 
@@ -169,14 +160,14 @@ func TestChangeFieldsInvalidInputAndSecretIsolation(t *testing.T) {
 
 func TestChangeUndoIsScopedByRepositoryAndField(t *testing.T) {
 	cfg := store.DefaultConfig()
-	cfg.Repos = []store.RepoConfig{{Name: "acme/app.one", Path: "/previous"}, {Name: "acme/app.two", Path: "/second"}, {Name: "acme/app.three"}}
+	cfg.Repos = []store.RepoConfig{{Name: "acme/app.one", Effort: "low"}, {Name: "acme/app.two", Effort: "medium"}, {Name: "acme/app.three"}}
 	m, _ := phaseBFixture(t, cfg)
 	m.cfgForm.Repos = slices.Delete(m.cfgForm.Repos, 1, 2)
-	m.cfgForm.Repos[0].Path = "/candidate"
+	m.cfgForm.Repos[0].Effort = "high"
 	m.cfgForm.Repos[0].Model = "vendor/other"
 	m.cfgForm.Repos = append(m.cfgForm.Repos, store.RepoConfig{Name: "acme/new"})
 	m.stageConfigEdit()
-	for _, key := range []string{"repos.acme/app.one.path", "repos.acme/app.two", "repos.acme/new"} {
+	for _, key := range []string{"repos.acme/app.one.effort", "repos.acme/app.two", "repos.acme/new"} {
 		base := newConfigForm(m.cfgBase)
 		change := m.configChange(key, &base)
 		if change.undo == nil {
@@ -237,7 +228,7 @@ func TestChangeUndoRestoresRouteProvenance(t *testing.T) {
 func TestChangeUndoRestoresRoleAndOwnerMode(t *testing.T) {
 	cfg := store.DefaultConfig()
 	cfg.Watch.Owners = []string{" AcMe ", "acme"}
-	cfg.Repos = []store.RepoConfig{{Name: "org/app", Path: " /literal "}}
+	cfg.Repos = []store.RepoConfig{{Name: "org/app"}}
 	m, client := phaseBFixture(t, cfg)
 	base := newConfigForm(cfg)
 	m.cfgForm.UseDefaultAuthors = false
