@@ -161,8 +161,11 @@ margo serve status
 ```sh
 # 本地 diff 审查（传入 --fresh 可忽略已有检查点从头运行）
 margo
+# 工作区（已暂存、未暂存、未跟踪）对比 merge-base(main, HEAD)
 margo review --base main
 margo review --base main --fresh
+# 只审查已提交内容：merge-base(main, HEAD)..HEAD
+margo review --base main --head HEAD
 
 # GitHub PR 草稿流程
 margo pr owner/repo#123

@@ -1034,3 +1034,123 @@ func TestPreparePRRebaseWithoutSinceMergeBaseStaysFull(t *testing.T) {
 		t.Fatalf("missing merge base must stay a full review: full=%q since=%q incremental=%q", input.FullReason, input.Since, input.IncrementalReason)
 	}
 }
+
+func TestPrepareBaseWithoutHeadReviewsWorktreeAgainstMergeBase(t *testing.T) {
+	store.IsolateUserDirsForTest(t)
+	dir := initRepo(t)
+	writeFile(t, dir, "AGENTS.md", "base rules\n")
+	writeFile(t, dir, "a.txt", "one\n")
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-m", "base")
+	base := gitOutput(t, dir, "rev-parse", "HEAD")
+	writeFile(t, dir, "a.txt", "one\ntwo\n")
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-m", "committed")
+	writeFile(t, dir, "b.txt", "staged\n")
+	runGit(t, dir, "add", "b.txt")
+	writeFile(t, dir, "a.txt", "one\ntwo\nunstaged\n")
+	writeFile(t, dir, "new.txt", "untracked\n")
+
+	input, cleanup, err := Prepare(context.Background(), Options{RepoDir: dir, Base: base})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	if input.Mode != ModeWorktree || input.RepoDir != dir || input.MainDir != dir {
+		t.Fatalf("base-only review must stay in the working tree: %#v", input)
+	}
+	if input.Base != base || input.MergeBase != base {
+		t.Fatalf("base %q merge base %q, want %q", input.Base, input.MergeBase, base)
+	}
+	paths := map[string]bool{}
+	for _, f := range input.Diff.Reviewed() {
+		paths[f.Path] = true
+	}
+	if !paths["a.txt"] || !paths["b.txt"] || !paths["new.txt"] {
+		t.Fatalf("committed, staged, unstaged and untracked changes must all be reviewed: %#v", paths)
+	}
+	if patch := diff.Numbered(input.Diff.Reviewed()); !strings.Contains(patch, "unstaged") || !strings.Contains(patch, "untracked") {
+		t.Fatalf("working tree content missing from the diff:\n%s", patch)
+	}
+	if len(input.Rules) != 1 || input.Rules[0].Path != "AGENTS.md" {
+		t.Fatalf("rules must be loaded from the base revision: %#v", input.Rules)
+	}
+}
+
+func TestPrepareBaseWithoutHeadUsesMergeBaseForDivergedBase(t *testing.T) {
+	store.IsolateUserDirsForTest(t)
+	dir := initRepo(t)
+	writeFile(t, dir, "a.txt", "one\n")
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-m", "root")
+	root := gitOutput(t, dir, "rev-parse", "HEAD")
+	runGit(t, dir, "checkout", "-b", "side")
+	writeFile(t, dir, "side.txt", "side\n")
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-m", "side")
+	side := gitOutput(t, dir, "rev-parse", "HEAD")
+	runGit(t, dir, "checkout", "-")
+	writeFile(t, dir, "main.txt", "main\n")
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-m", "mainline")
+	writeFile(t, dir, "dirty.txt", "dirty\n")
+
+	input, cleanup, err := Prepare(context.Background(), Options{RepoDir: dir, Base: side})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	if input.Mode != ModeWorktree || input.Base != root || input.MergeBase != root {
+		t.Fatalf("diverged base must resolve to the merge base: mode=%v base=%q merge base=%q want %q", input.Mode, input.Base, input.MergeBase, root)
+	}
+	paths := map[string]bool{}
+	for _, f := range input.Diff.Reviewed() {
+		paths[f.Path] = true
+	}
+	if !paths["main.txt"] || !paths["dirty.txt"] || paths["side.txt"] {
+		t.Fatalf("unexpected reviewed paths: %#v", paths)
+	}
+}
+
+func TestPrepareRangeWithHeadIgnoresWorkingTreeChanges(t *testing.T) {
+	store.IsolateUserDirsForTest(t)
+	dir := initRepo(t)
+	writeFile(t, dir, "a.txt", "one\n")
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-m", "base")
+	base := gitOutput(t, dir, "rev-parse", "HEAD")
+	writeFile(t, dir, "a.txt", "one\ntwo\n")
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-m", "head")
+	writeFile(t, dir, "a.txt", "one\ntwo\nunstaged\n")
+	writeFile(t, dir, "new.txt", "untracked\n")
+
+	input, cleanup, err := Prepare(context.Background(), Options{RepoDir: dir, Base: base, Head: "HEAD"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	if input.Mode != ModeRange || input.RepoDir == dir {
+		t.Fatalf("range mode must keep using a detached worktree: %#v", input)
+	}
+	reviewed := input.Diff.Reviewed()
+	if len(reviewed) != 1 || reviewed[0].Path != "a.txt" {
+		t.Fatalf("range mode must review committed changes only: %#v", reviewed)
+	}
+	if patch := diff.Numbered(reviewed); strings.Contains(patch, "unstaged") || strings.Contains(patch, "untracked") {
+		t.Fatalf("working tree changes leaked into the range diff:\n%s", patch)
+	}
+}
+
+func TestPrepareBaseWithoutCommitsFails(t *testing.T) {
+	store.IsolateUserDirsForTest(t)
+	dir := initRepo(t)
+	writeFile(t, dir, "a.txt", "one\n")
+	_, cleanup, err := Prepare(context.Background(), Options{RepoDir: dir, Base: "HEAD"})
+	if cleanup != nil {
+		cleanup()
+	}
+	if err == nil || !strings.Contains(err.Error(), "--base") {
+		t.Fatalf("expected an explicit --base error in a repository without commits, got %v", err)
+	}
+}

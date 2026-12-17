@@ -76,8 +76,8 @@ func reviewProgress(w io.Writer, structured bool) func(string) {
 func runReview(args []string) int {
 	fs := flag.NewFlagSet("review", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
-	base := fs.String("base", "", "base revision")
-	head := fs.String("head", "", "head revision")
+	base := fs.String("base", "", "base revision; without --head the working tree is compared against merge-base(REV, HEAD)")
+	head := fs.String("head", "", "head revision; requires --base and reviews committed changes only")
 	asJSON := fs.Bool("json", false, "write JSON")
 	asMarkdown := fs.Bool("md", false, "write Markdown")
 	verbose := fs.Bool("v", false, "verbose output")
