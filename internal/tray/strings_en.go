@@ -676,5 +676,6 @@ var stringsEN = map[string]string{
 	"jobRechecksCount":      "Rechecks %d",
 	"jobIncompleteWarning":  "Incomplete draft: %s",
 	"jobIncompleteFiles":    "Incomplete draft, files not reviewed: %s",
+	"jobIncompleteTimedOut": "Incomplete draft, files not reviewed because the review timed out: %s",
 	"jobUnratedFindings":    "Unrated %d",
 }
