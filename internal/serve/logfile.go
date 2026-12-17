@@ -9,6 +9,7 @@ import (
 	"sync"
 
 	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/state"
 )
 
 // maxServeLogBytes caps <state>/serve.log. One rotation keeps serve.log.1.
@@ -52,6 +53,8 @@ func (l *serveLog) Write(p []byte) (int, error) {
 			l.file.close()
 			l.file = nil
 			fmt.Fprintf(l.primary, "warning: writing %s failed (%v); logging to the current destination only\n", l.path, fileErr)
+		} else if warning := l.file.takeWarning(); warning != "" {
+			fmt.Fprintf(l.primary, "warning: %s\n", warning)
 		}
 	}
 	return n, err
@@ -66,12 +69,18 @@ func (l *serveLog) close() {
 	}
 }
 
-// logFile is an append-only log file that rotates once when it grows past max.
+// logFile is an append-only log file that rotates when it grows past max.
+// Every rotation replaces serve.log.1, so a long-running service rotates as
+// often as it needs. Its mutex serializes the size bookkeeping and the close,
+// rename and reopen sequence against concurrent writers.
 type logFile struct {
-	path string
-	max  int64
-	f    *os.File
-	size int64
+	mu      sync.Mutex
+	path    string
+	max     int64
+	f       *os.File
+	size    int64
+	retryAt int64
+	warning string
 }
 
 func openLogFile(path string, max int64) (*logFile, error) {
@@ -87,8 +96,13 @@ func openLogFile(path string, max int64) (*logFile, error) {
 }
 
 func (l *logFile) Write(p []byte) (int, error) {
-	if l.size+int64(len(p)) > l.max {
-		if err := l.rotate(); err != nil {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.f == nil {
+		return 0, os.ErrClosed
+	}
+	if l.size+int64(len(p)) > l.limitLocked() {
+		if err := l.rotateLocked(); err != nil {
 			return 0, err
 		}
 	}
@@ -97,25 +111,64 @@ func (l *logFile) Write(p []byte) (int, error) {
 	return n, err
 }
 
-// rotate moves the current log to serve.log.1 and starts a fresh file. The
-// previous rotation is replaced, so at most one rotation is kept.
-func (l *logFile) rotate() error {
-	if err := l.f.Close(); err != nil {
-		return err
+// limitLocked is the size that triggers the next rotation. After a rotation
+// that had to keep the current file it waits for another max bytes, so a
+// blocked rename is retried without stalling every write.
+func (l *logFile) limitLocked() int64 {
+	if l.retryAt > 0 {
+		return l.retryAt
 	}
-	if err := os.Rename(l.path, l.path+".1"); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+	return l.max
+}
+
+// rotateLocked moves the current log to serve.log.1 and starts a fresh file.
+// The previous rotation is replaced, so at most one rotation is kept. Closing
+// the handle first lets Windows rename the file and lets a later rotation
+// replace serve.log.1 again. A rotation that fails, for example because a
+// viewer holds a file open, reopens the current log in append mode and keeps
+// recording; the failure is reported once through takeWarning.
+func (l *logFile) rotateLocked() error {
+	// Close releases the handle either way, so the file can be renamed.
+	closeErr := l.f.Close()
+	l.f = nil
+	if closeErr == nil {
+		err := state.RenameFile(l.path, l.path+".1")
+		if err == nil || errors.Is(err, os.ErrNotExist) {
+			f, openErr := os.OpenFile(l.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+			if openErr != nil {
+				return fmt.Errorf("reopen %s after rotation: %w", l.path, openErr)
+			}
+			l.f, l.size, l.retryAt = f, 0, 0
+			return nil
+		}
+		l.warning = fmt.Sprintf("rotating %s failed (%v); keeping the current file", l.path, err)
+	} else {
+		l.warning = fmt.Sprintf("closing %s failed (%v); keeping the current file", l.path, closeErr)
 	}
-	f, err := os.OpenFile(l.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-	if err != nil {
-		return err
+	f, reopenErr := os.OpenFile(l.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if reopenErr != nil {
+		return fmt.Errorf("reopen %s: %w", l.path, reopenErr)
 	}
 	l.f = f
-	l.size = 0
+	if info, statErr := f.Stat(); statErr == nil {
+		l.size = info.Size()
+	}
+	l.retryAt = l.size + l.max
 	return nil
 }
 
+// takeWarning returns and clears the pending rotation warning.
+func (l *logFile) takeWarning() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	warning := l.warning
+	l.warning = ""
+	return warning
+}
+
 func (l *logFile) close() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	if l.f != nil {
 		_ = l.f.Close()
 		l.f = nil
