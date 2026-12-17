@@ -113,7 +113,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	defer cancel(nil)
 	var budget *timeBudget
 	if opts.Timeout > 0 {
-		budget = newTimeBudget(opts.Timeout, cancel)
+		budget = newTimeBudget(parent, opts.Timeout, cancel)
 		defer budget.close()
 		ctx = context.WithValue(ctx, budgetKey{}, budget)
 	}
@@ -333,7 +333,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 				continue
 			}
 			reason := diff.ExclusionAgentFailed
-			if budgetFired() && errors.Is(outcome.err, context.Canceled) {
+			if budgetFired() && (errors.Is(outcome.err, context.Canceled) || errors.Is(outcome.err, ErrReviewTimeout)) {
 				reason = diff.ExclusionTimedOut
 			}
 			for _, path := range outcome.files {
@@ -550,13 +550,14 @@ func runRecheckWithCheckpoint(ctx context.Context, opts Options, common CommonPr
 	out := recheckOutcome{report: report}
 	prior := opts.Input.Prior
 	finish := func(err error) {
+		err = timeoutError(ctx, err, opts.Timeout)
 		out.err = err
 		for _, item := range prior {
 			f := item.Finding
 			out.rechecks = append(out.rechecks, finding.Recheck{ID: f.ID, Status: finding.RecheckUnclear, Kind: f.Kind, Severity: f.Severity, Title: f.Title, Path: f.Path, StartLine: f.StartLine, EndLine: f.EndLine})
 		}
 		if err != nil {
-			text := llm.SanitizeErrorText(failureText(ctx, err, opts.Timeout))
+			text := llm.SanitizeErrorText(err.Error())
 			out.failure = &Failure{Agent: "recheck", Error: text}
 			report.Failed = true
 			report.Stats.Failed = true
@@ -824,6 +825,7 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 	}
 	_, release, err := acquireWorkerSlot(ctx, opts.Pool, slotRequest{lane: opts.lane, priority: priorityCritical, home: opts.checkpointEndpoint()})
 	if err != nil {
+		err = timeoutError(ctx, err, opts.Timeout)
 		report.Failed = true
 		report.Stats.Failed = true
 		report.Error = llm.SanitizeErrorText(err.Error())
@@ -853,6 +855,7 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 	report.Stats = res.Stats
 	addUsage("survey", res.Usage)
 	if err != nil {
+		err = timeoutError(ctx, err, opts.Timeout)
 		report.Failed = true
 		report.Stats.Failed = true
 		report.Error = llm.SanitizeErrorText(err.Error())
@@ -870,6 +873,7 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 	}
 	_, release, err := acquireWorkerSlot(ctx, opts.Pool, slotRequest{lane: opts.lane, priority: priorityCritical, home: opts.checkpointEndpoint()})
 	if err != nil {
+		err = timeoutError(ctx, err, opts.Timeout)
 		report.Failed = true
 		report.Stats.Failed = true
 		report.Error = llm.SanitizeErrorText(err.Error())
@@ -898,6 +902,7 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 	report.Stats = res.Stats
 	addUsage("planner", res.Usage)
 	if err != nil {
+		err = timeoutError(ctx, err, opts.Timeout)
 		report.Failed = true
 		report.Stats.Failed = true
 		report.Error = llm.SanitizeErrorText(err.Error())
@@ -951,7 +956,8 @@ func runDirectionReviewersWithCheckpoint(ctx context.Context, opts Options, comm
 			}
 			reports[i] = AgentReport{Name: name, Kind: "reviewer", Group: k, Direction: directionLabel}
 			fail := func(err error) {
-				text := llm.SanitizeErrorText(failureText(ctx, err, opts.Timeout))
+				err = timeoutError(ctx, err, opts.Timeout)
+				text := llm.SanitizeErrorText(err.Error())
 				reports[i].Failed = true
 				reports[i].Stats.Failed = true
 				reports[i].Error = text
@@ -1068,7 +1074,8 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 		}
 		reports[i] = AgentReport{Name: name, Kind: "reviewer", Group: group.Index, Files: files}
 		fail := func(err error) {
-			text := llm.SanitizeErrorText(failureText(ctx, err, opts.Timeout))
+			err = timeoutError(ctx, err, opts.Timeout)
+			text := llm.SanitizeErrorText(err.Error())
 			reports[i].Failed = true
 			reports[i].Stats.Failed = true
 			reports[i].Error = text

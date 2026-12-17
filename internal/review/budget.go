@@ -10,23 +10,35 @@ import (
 
 var ErrReviewTimeout = errors.New("review timeout")
 
-// failureText renders err for a failure record. A cancellation whose cause is
-// the review time budget is reported as a timeout, because the bare
-// context.Canceled that agents return reads like a manual stop.
-func failureText(ctx context.Context, err error, timeout time.Duration) string {
-	if err == nil {
-		return ""
+// reviewTimeoutError names a cancellation caused by the review time budget. It
+// wraps ErrReviewTimeout without context.Canceled, so failure records and
+// policy.ClassifyError both read it as a timeout instead of a manual stop.
+type reviewTimeoutError struct{ timeout time.Duration }
+
+func (e *reviewTimeoutError) Error() string {
+	return fmt.Sprintf("timed out after %s of active review time", e.timeout)
+}
+
+func (e *reviewTimeoutError) Unwrap() error { return ErrReviewTimeout }
+
+// timeoutError rewrites err when the review time budget stopped the agent that
+// returned it. A cancellation that came from the caller keeps its original
+// error, even when the budget timer fired at the same moment.
+func timeoutError(ctx context.Context, err error, timeout time.Duration) error {
+	if err == nil || !errors.Is(err, context.Canceled) || !errors.Is(context.Cause(ctx), ErrReviewTimeout) {
+		return err
 	}
-	if errors.Is(err, context.Canceled) && errors.Is(context.Cause(ctx), ErrReviewTimeout) {
-		return fmt.Sprintf("timed out after %s of active review time", timeout)
+	if budget, _ := ctx.Value(budgetKey{}).(*timeBudget); budget != nil && budget.parent.Err() != nil {
+		return err
 	}
-	return err.Error()
+	return &reviewTimeoutError{timeout: timeout}
 }
 
 type budgetKey struct{}
 
 type timeBudget struct {
 	mu      sync.Mutex
+	parent  context.Context
 	timeout time.Duration
 	active  int
 	elapsed time.Duration
@@ -37,8 +49,8 @@ type timeBudget struct {
 	cancel  context.CancelCauseFunc
 }
 
-func newTimeBudget(timeout time.Duration, cancel context.CancelCauseFunc) *timeBudget {
-	return &timeBudget{timeout: timeout, cancel: cancel}
+func newTimeBudget(parent context.Context, timeout time.Duration, cancel context.CancelCauseFunc) *timeBudget {
+	return &timeBudget{parent: parent, timeout: timeout, cancel: cancel}
 }
 
 func (b *timeBudget) start() {
