@@ -313,7 +313,6 @@ func (m *Model) configFieldError(c *ui.Context, key string) {
 func (m *Model) renderConfigSaveActions(c *ui.Context, dirty, canSave bool, savedMsg string) {
 	saving := m.configSaveInFlight()
 	repair := m.canRepairConfigForm()
-	missingRepo, incompleteRepo := m.missingWatchedRepoPath()
 	err := m.configApplyError()
 	switch {
 	case saving:
@@ -324,26 +323,17 @@ func (m *Model) renderConfigSaveActions(c *ui.Context, dirty, canSave bool, save
 		if errors.As(err, &field) && uiButtonSmall(c, m.Text("cfgLocate"), btnSecondary).Clicked() {
 			m.jumpToConfigField(field.field)
 		}
-	case dirty && incompleteRepo:
-		ui.Text(c, fmt.Sprintf(m.Text("cfgRepoPathBlocker"), missingRepo.Name)).FontSize(12).TextColor(pal(c).Warning)
 	case dirty:
 		uiBadge(c, m.Text("cfgPendingChanges"), toneWarning)
 	case savedMsg != "":
 		uiBadge(c, savedMsg, toneSuccess)
-	}
-	if dirty && incompleteRepo {
-		if uiButtonSmall(c, m.Text("cfgGoFillRepo"), btnSecondary).Clicked() {
-			m.changesOpen = false
-			m.focusConfigKey = "repo.path." + store.RepoKey(missingRepo.Name)
-			m.openRepoList(missingRepo.Name)
-		}
 	}
 	if repair || dirty {
 		label := m.Text("cfgApplyChanges")
 		if repair {
 			label = m.Text("cfgSaveRepair")
 		}
-		if uiButton(c, label, btnPrimary).Disabled(!canSave || saving || incompleteRepo).Clicked() {
+		if uiButton(c, label, btnPrimary).Disabled(!canSave || saving).Clicked() {
 			m.saveForm()
 		}
 	}
@@ -450,9 +440,6 @@ func (m *Model) reposPage(c *ui.Context) {
 	pal := pal(c)
 	status, _, pulls, _, _, _ := m.Snapshot()
 	ready, savedKey := m.syncConfigFormUI()
-	if ready {
-		m.consumeFolderSelection()
-	}
 	freshness, path := m.configLoadState()
 	canSave := ready && (freshness.err == nil || m.canRepairConfigForm())
 	savedMsg := ""
@@ -478,6 +465,16 @@ func (m *Model) reposPage(c *ui.Context) {
 			}
 			for _, issue := range snap.Issues {
 				ui.Text(c, issue.Field+": "+issue.Message).TextColor(pal.Danger).FontSize(12)
+			}
+			for _, notice := range m.ConfigNotices() {
+				switch notice.Code {
+				case store.NoticeLegacyPathOnlyRepo:
+					ui.Text(c, fmt.Sprintf(m.Text("noticeLegacyPathOnlyRepo"), notice.Field, notice.Value)).TextColor(pal.Warning).FontSize(12)
+				case store.NoticeRoutePathPattern:
+					ui.Text(c, fmt.Sprintf(m.Text("noticeRoutePathPattern"), notice.Field, notice.Value)).TextColor(pal.TextMuted).FontSize(12)
+				case store.NoticeInvalidRepoPattern:
+					ui.Text(c, fmt.Sprintf(m.Text("noticeInvalidRepoPattern"), notice.Field, notice.Value)).TextColor(pal.TextMuted).FontSize(12)
+				}
 			}
 
 			discovery := m.discoverySnapshot()
@@ -706,15 +703,6 @@ func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
 							ui.Text(c, m.Text("repoUnconfirmed")).FontSize(12).TextColor(pal.TextMuted)
 						}
 					}
-					if repo != nil && repo.Path != "" {
-						pathButton := ui.ButtonBase(c).AlignSelf(ui.Start).Cursor(ui.CursorPointer)
-						pathButton.Children(func() {
-							ui.Text(c, repo.Path).FontSize(12).TextColor(pal.TextDim).MaxLines(1).Ellipsis("...")
-						})
-						if pathButton.Clicked() && repo.EffectiveWatchMode() == store.RepoWatchInclude {
-							m.openRepoPath = repoKey
-						}
-					}
 				})
 				modeIdx := 0
 				switch row.Mode {
@@ -748,50 +736,6 @@ func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
 					key = "repoRemovalInherit"
 				}
 				ui.Text(c, m.Text(key)).FontSize(12).TextColor(pal.TextMuted)
-			}
-			if repo != nil && repo.EffectiveWatchMode() == store.RepoWatchInclude && (m.openRepoPath == repoKey || m.cfgForm.repoNeedsPath(*repo) || m.editingRepoPaths[repoKey]) {
-				repoName := row.Name
-				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.End).Wrap().Children(func() {
-					fieldKey := "repo.path." + repoKey
-					wasFocused := m.cfgActiveFields[fieldKey] != nil
-					pathField := m.cfgField(c, fieldKey, "", &repo.Path, m.Text("cfgRepoPath"), func() {
-						if m.editingRepoPaths[repoKey] {
-							m.finishRepoPathEditByName(repoName)
-						} else {
-							m.closeRepoPathEditor(repoKey)
-						}
-					})
-					browsing := m.browseRepository(c, repoName, repo.Path, false)
-					if pathField.Changed() {
-						m.openRepoPath = ""
-						if m.editingRepoPaths == nil {
-							m.editingRepoPaths = map[string]bool{}
-						}
-						m.editingRepoPaths[repoKey] = true
-					}
-					// Blur may have just committed the text. Keep the button
-					// mounted through pointer-up without reopening an edit.
-					if browsing {
-						m.openRepoPath = repoKey
-					}
-					if !m.cfgForm.repoNeedsPath(*repo) {
-						collapse := uiButtonSmall(c, m.Text("pickerCollapse"), btnSecondary).Disabled(m.folderResult != nil)
-						if collapse.Clicked() || wasFocused && !pathField.Focused() && !browsing {
-							m.closeRepoPathEditor(repoKey)
-						}
-					}
-				})
-				m.repoPathNotice(c, pal, row.Name, repo.Path)
-			} else if repo != nil && repo.EffectiveWatchMode() == store.RepoWatchInclude {
-				ui.Row(c).FillWidth().Gap(8).Wrap().AlignItems(ui.Center).Children(func() {
-					if strings.TrimSpace(repo.Path) != "" {
-						ui.Text(c, repo.Path).FontSize(12).TextColor(pal.TextMuted)
-					}
-					if uiButtonSmall(c, m.Text("cfgRepoPath"), btnSecondary).Clicked() {
-						m.openRepoPath = repoKey
-					}
-				})
-				m.repoPathNotice(c, pal, row.Name, repo.Path)
 			}
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(6).Children(func() {
 				ui.Text(c, m.Text("repoModelLabel")).FontSize(12).Bold().TextColor(pal.TextMuted)

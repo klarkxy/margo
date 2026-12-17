@@ -75,7 +75,6 @@ const (
 
 type RepoConfig struct {
 	Name         string `json:"name"`
-	Path         string `json:"path"`
 	Watch        bool   `json:"watch"`
 	WatchMode    string `json:"watch_mode,omitempty"`
 	Model        string `json:"model,omitempty"`
@@ -562,6 +561,13 @@ func readConfigRevision(lastGood *Config, persistMigration bool) (Config, string
 		}
 	}
 	cfg.Providers = normalizeLegacyDeepSeekProviders(cfg.Providers)
+	repos := cfg.Repos[:0]
+	for _, repo := range cfg.Repos {
+		if strings.TrimSpace(repo.Name) != "" {
+			repos = append(repos, repo)
+		}
+	}
+	cfg.Repos = repos
 	if err := validateConfig(cfg); err != nil {
 		return invalid(fmt.Errorf("%w: validate %s: %w", ErrInvalidConfig, path, err))
 	}
@@ -917,7 +923,6 @@ func validateConfig(cfg Config) error {
 	}
 	for i, repo := range cfg.Repos {
 		name := strings.TrimSpace(repo.Name)
-		path := strings.TrimSpace(repo.Path)
 		rawMode := strings.ToLower(strings.TrimSpace(repo.WatchMode))
 		if rawMode != "" && rawMode != RepoWatchInherit && rawMode != RepoWatchInclude && rawMode != RepoWatchExclude {
 			return fmt.Errorf("repo %q has invalid watch_mode %q (must be inherit, include, or exclude)", repo.Name, repo.WatchMode)
@@ -930,9 +935,6 @@ func validateConfig(cfg Config) error {
 			owner, rname, ok := strings.Cut(name, "/")
 			if !ok || owner == "" || rname == "" || strings.Contains(rname, "/") {
 				return fmt.Errorf("watched repo %q must use owner/repo format", repo.Name)
-			}
-			if mode == RepoWatchInclude && path == "" && !cfg.Watch.HasOwner(owner) {
-				return fmt.Errorf("watched repo %q requires a local path", name)
 			}
 		}
 		if strings.TrimSpace(repo.Model) != repo.Model {

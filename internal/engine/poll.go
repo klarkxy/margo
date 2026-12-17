@@ -400,14 +400,13 @@ func (e *Engine) retryCloseCleanup(pr *prState) error {
 		}
 	}
 	if c.ref && c.cancelRef == nil {
-		path := e.configuredRepoPath(key)
 		ctx, cancel := context.WithTimeout(e.bgCtx, 5*time.Second)
 		c.cancelRef = cancel
 		e.bgWG.Add(1)
 		go func() {
 			defer e.bgWG.Done()
 			defer cancel()
-			err := removePullRef(ctx, key, path)
+			err := removePullRef(ctx, key)
 			e.send(func() {
 				if pr.cleanup != c {
 					return
@@ -428,29 +427,19 @@ func (e *Engine) retryCloseCleanup(pr *prState) error {
 	return firstErr
 }
 
-func removePullRef(ctx context.Context, key state.PRKey, path string) error {
-	if path == "" {
-		cached, err := runner.CachedRepoDir(key.Owner, key.Repo)
-		if err != nil {
-			return err
-		}
-		if _, err := os.Stat(filepath.Join(cached, ".git")); os.IsNotExist(err) {
-			return nil
-		} else if err != nil {
-			return err
-		}
-		path = cached
+func removePullRef(ctx context.Context, key state.PRKey) error {
+	path, err := runner.CachedRepoDir(key.Owner, key.Repo)
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(filepath.Join(path, ".git")); os.IsNotExist(err) {
+		return nil
+	} else if err != nil {
+		return err
 	}
 	cmd, err := gitx.Command(ctx, path, "update-ref", "-d", fmt.Sprintf("refs/margo/pull/%d/head", key.Number))
 	if err != nil {
 		return err
 	}
 	return perf.Run(ctx, cmd)
-}
-
-func (e *Engine) configuredRepoPath(key state.PRKey) string {
-	if r := store.FindRepo(e.cfg, key.FullName()); r != nil && strings.TrimSpace(r.Path) != "" {
-		return r.Path
-	}
-	return ""
 }

@@ -154,7 +154,7 @@ func (s prPreviewSnapshot) scopeLabel(cfg store.Config, pr engine.PRView) string
 		return "prUncertain"
 	}
 	// Only listing facts are public. Never infer membership from PR history,
-	// the existence of a local path, or an inherited entry awaiting discovery.
+	// or an inherited entry awaiting discovery.
 	facts := watch.RepoFacts{Listed: slices.Contains(row.Sources, "owner"), Fork: slices.Contains(row.Flags, "fork"),
 		Disabled: slices.Contains(row.Flags, "disabled"), Archived: slices.Contains(row.Flags, "archived")}
 	if observed := watch.ResolveRepoScope(s.config.Config, row.Name, facts); observed.InScope != row.InScope {

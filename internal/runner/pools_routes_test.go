@@ -147,7 +147,7 @@ func TestPreparePRReviewRecordsSelectedMemberEffort(t *testing.T) {
 	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
 	secret.UseMemoryForTest(t)
 	llm.ResetPoolCursorsForTest()
-	local, base, head := setupReviewPRRepo(t)
+	_, base, head := setupReviewPRRepo(t)
 	var primary, backup atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -182,7 +182,7 @@ func TestPreparePRReviewRecordsSelectedMemberEffort(t *testing.T) {
 	}))
 	defer server.Close()
 	cfg := store.DefaultConfig()
-	cfg.Repos = []store.RepoConfig{{Name: "o/r", Path: local}}
+	cfg.Repos = []store.RepoConfig{{Name: "o/r"}}
 	cfg.Providers = []store.ProviderConfig{{Name: "test", Protocol: store.ProtocolOpenAIChat, BaseURL: server.URL + "/v1"}}
 	cfg.Model, cfg.Effort, cfg.Plan = "@daily", "high", "groups"
 	cfg.Pools = map[string]store.PoolConfig{"daily": {Strategy: store.PoolStrategyFailover, Models: []string{"test/primary", "test/backup"}}}

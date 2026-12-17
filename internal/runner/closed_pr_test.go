@@ -6,8 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os/exec"
-	"path/filepath"
+	"sync/atomic"
 	"testing"
 
 	"github.com/klarkxy/margo/internal/gh"
@@ -18,17 +17,6 @@ func TestPreparePRReviewMarksClosedAndMissingPRsRefused(t *testing.T) {
 	restoreCache := store.SetCacheDirForTest(t.TempDir())
 	defer restoreCache()
 	store.IsolateUserDirsForTest(t)
-
-	repoDir := filepath.Join(t.TempDir(), "repo")
-	for _, args := range [][]string{
-		{"init", repoDir},
-		{"-C", repoDir, "remote", "add", "origin", "https://github.com/o/r.git"},
-	} {
-		cmd := exec.Command("git", args...)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v: %s: %v", args, out, err)
-		}
-	}
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -49,6 +37,10 @@ func TestPreparePRReviewMarksClosedAndMissingPRsRefused(t *testing.T) {
 	}))
 	defer server.Close()
 
+	origin := makeBareCloneSource(t)
+	var cloneCalls atomic.Int32
+	stubRepoCloneURL(t, origin, &cloneCalls)
+
 	ledger := openBookLedger(t)
 	defer ledger.Close()
 	cfg := store.Config{
@@ -56,7 +48,7 @@ func TestPreparePRReviewMarksClosedAndMissingPRsRefused(t *testing.T) {
 		Providers: []store.ProviderConfig{
 			{Name: "openai", BaseURL: "https://api.openai.com/v1", Protocol: "openai-responses"},
 		},
-		Repos: []store.RepoConfig{{Name: "o/r", Path: repoDir}},
+		Repos: []store.RepoConfig{{Name: "o/r"}},
 	}
 	deps := Deps{
 		Config: cfg,

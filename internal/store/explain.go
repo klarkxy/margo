@@ -136,8 +136,6 @@ func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
 			source = "repos"
 		}
 		add("repo.watch_mode", mode, source, "")
-		owner, _, _ := strings.Cut(strings.TrimSpace(scope.RepoName), "/")
-		add("repo.path_required", fmt.Sprint(mode == RepoWatchInclude && !cfg.Watch.HasOwner(owner)), "watch.owners + repo.watch_mode", "")
 		if mode == RepoWatchInherit {
 			add("repo.discovery", "须由服务确认发现结果", "offline", "")
 		}
@@ -190,6 +188,70 @@ func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
 	return out, nil
 }
 
+type ConfigNotice struct {
+	Field string `json:"field"`
+	Code  string `json:"code"`
+	Value string `json:"value"`
+}
+
+const (
+	NoticeLegacyPathOnlyRepo = "legacy_path_only_repo"
+	NoticeRoutePathPattern   = "route_path_pattern"
+	NoticeInvalidRepoPattern = "invalid_repo_pattern"
+)
+
+func LegacyConfigNotices(data []byte) ([]ConfigNotice, error) {
+	var raw map[string]any
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return nil, err
+	}
+	out := []ConfigNotice{}
+	for i, item := range configRawArray(raw["repos"]) {
+		entry := configRawObject(item)
+		if entry == nil {
+			continue
+		}
+		name, _ := entry["name"].(string)
+		path, _ := entry["path"].(string)
+		if strings.TrimSpace(name) == "" && strings.TrimSpace(path) != "" {
+			out = append(out, ConfigNotice{Field: fmt.Sprintf("repos[%d]", i), Code: NoticeLegacyPathOnlyRepo, Value: path})
+		}
+	}
+	for i, item := range configRawArray(raw["routes"]) {
+		route := configRawObject(item)
+		if route == nil {
+			continue
+		}
+		for j, patternItem := range configRawArray(route["repos"]) {
+			pattern, ok := patternItem.(string)
+			if !ok {
+				continue
+			}
+			trimmed := strings.TrimSpace(pattern)
+			trimmed = strings.TrimPrefix(trimmed, "!")
+			if trimmed == "" || trimmed == "*" || strings.ContainsAny(trimmed, "*?") || ValidRepoName(trimmed) {
+				continue
+			}
+			code := NoticeInvalidRepoPattern
+			if LooksLikeLocalPath(trimmed) {
+				code = NoticeRoutePathPattern
+			}
+			out = append(out, ConfigNotice{Field: fmt.Sprintf("routes[%d].repos[%d]", i, j), Code: code, Value: pattern})
+		}
+	}
+	return out, nil
+}
+
+func configRawArray(value any) []any {
+	items, _ := value.([]any)
+	return items
+}
+
+func configRawObject(value any) map[string]any {
+	object, _ := value.(map[string]any)
+	return object
+}
+
 type UnknownKey struct {
 	Path       string `json:"path"`
 	Suggestion string `json:"suggestion,omitempty"`
@@ -204,7 +266,30 @@ func UnknownConfigKeys(data []byte) ([]UnknownKey, error) {
 	}
 	var out []UnknownKey
 	walkUnknownKeys(raw, configType, "", &out)
-	return out, nil
+	kept := out[:0]
+	for _, key := range out {
+		if legacyIgnoredConfigKey(key.Path) {
+			continue
+		}
+		kept = append(kept, key)
+	}
+	return kept, nil
+}
+
+func legacyIgnoredConfigKey(path string) bool {
+	if !strings.HasPrefix(path, "repos[") || !strings.HasSuffix(path, "].path") {
+		return false
+	}
+	index := strings.TrimSuffix(strings.TrimPrefix(path, "repos["), "].path")
+	if index == "" {
+		return false
+	}
+	for _, c := range index {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func jsonKeys(t reflect.Type) map[string]reflect.Type {

@@ -3,8 +3,6 @@ package main
 import (
 	"context"
 	"os/exec"
-	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/klarkxy/margo/internal/runner"
@@ -41,32 +39,6 @@ func TestRemoteEntriesAndMatchingRemote(t *testing.T) {
 	}
 	if _, err := runner.MatchingRemote(context.Background(), dir, "owner", "missing"); err == nil {
 		t.Fatal("expected no matching remote")
-	}
-}
-
-func TestResolveRepoDirPrefersConfigThenCwdRemote(t *testing.T) {
-	dir := t.TempDir()
-	runGitCommand(t, dir, "init")
-	runGitCommand(t, dir, "remote", "add", "origin", "https://github.com/Owner/Repo.git")
-	t.Chdir(dir)
-	got, err := runner.ResolveRepoDir(context.Background(), store.Config{}, "owner", "repo")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if filepath.Clean(got) != filepath.Clean(dir) {
-		t.Fatalf("cwd fallback resolved %q want %q", got, dir)
-	}
-	cfg := store.Config{Repos: []store.RepoConfig{{Name: "owner/repo", Path: "configured-path"}}}
-	got, err = runner.ResolveRepoDir(context.Background(), cfg, "OWNER", "REPO")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got != "configured-path" {
-		t.Fatalf("config entry did not take precedence: %q", got)
-	}
-	_, err = runner.ResolveRepoDir(context.Background(), store.Config{}, "owner", "missing")
-	if err == nil || !strings.Contains(err.Error(), "config.json repos") {
-		t.Fatalf("missing repo error does not mention config.json repos: %v", err)
 	}
 }
 

@@ -159,71 +159,6 @@ func TestAutoPostSwitchOnlyOnPublishSubpage(t *testing.T) {
 	}
 }
 
-func TestRepoPathFieldStaysOpenWhileEditingAndStagesOnBlur(t *testing.T) {
-	cfg := store.DefaultConfig()
-	cfg.Repos = []store.RepoConfig{{Name: "acme/app", WatchMode: store.RepoWatchInclude}}
-	f := &fakeClient{status: api.Status{Language: "en", APIVersion: api.APIVersion}, cfg: cfg, hasCfg: true}
-	m := NewModel(f)
-	m.SetActivePage(PageRepos)
-	m.SetWindowVisible(true)
-	if _, err := m.Refresh(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	view := ui.NewTester(m.View, 1180, 760)
-	clickTestFieldPlaceholder(t, view, m.Text("cfgRepoPath"))
-	view.Type("x")
-	view.Frame()
-	fieldFound := false
-	for _, a := range view.AccessAll() {
-		if a.Role == ui.RoleTextField && a.Value == "x" {
-			fieldFound = true
-		}
-	}
-	if !fieldFound || !m.editingRepoPaths["acme/app"] {
-		t.Fatalf("path field disappeared mid-edit: fields=%v editing=%v", view.AccessAll(), m.editingRepoPaths)
-	}
-	if f.saveCalls != 0 {
-		t.Fatalf("path saved before blur: %d", f.saveCalls)
-	}
-
-	redraw := make(chan struct{}, 2)
-	m.Redraw = func() {
-		select {
-		case redraw <- struct{}{}:
-		default:
-		}
-	}
-	if err := view.Click(m.Text("manualAddToggle")); err != nil {
-		t.Fatalf("blur by opening manual-add card: %v", err)
-	}
-	if m.editingRepoPaths["acme/app"] {
-		t.Fatal("blur did not finish editing the repository path before Apply")
-	}
-	if f.saveCalls != 0 || !m.cfgDirty || m.cfgForm.Repos[0].Path != "x" {
-		t.Fatalf("blur did not preserve the draft: calls=%d repos=%#v", f.saveCalls, m.cfgForm.Repos)
-	}
-	if err := view.Click(m.Text("cfgApplyChanges")); err != nil {
-		t.Fatalf("apply draft: %v", err)
-	}
-	select {
-	case <-redraw:
-	case <-time.After(time.Second):
-		t.Fatal("path save did not finish")
-	}
-	view.Frame()
-	if f.saveCalls != 1 || len(f.cfg.Repos) != 1 || f.cfg.Repos[0].Path != "x" {
-		t.Fatalf("apply save calls=%d repos=%#v, want one saved path", f.saveCalls, f.cfg.Repos)
-	}
-	if m.editingRepoPaths["acme/app"] {
-		t.Fatal("editing flag remained after save")
-	}
-	for _, a := range view.AccessAll() {
-		if a.Role == ui.RoleTextField && a.Value == "x" {
-			t.Fatalf("path editor still rendered after save: %#v", a)
-		}
-	}
-}
-
 func TestDiscardChangesWhileEditingTextFieldDoesNotAutoSave(t *testing.T) {
 	cfg := store.DefaultConfig()
 	cfg.Watch.Owners = []string{"alice"}
@@ -490,17 +425,15 @@ func TestRevertingASettingsChoiceClearsDirty(t *testing.T) {
 
 func TestUnchangedFocusedFieldDoesNotClearOtherDraftEdits(t *testing.T) {
 	cfg := store.DefaultConfig()
-	cfg.Repos = []store.RepoConfig{{Name: "acme/existing", Path: "/repos/existing", WatchMode: store.RepoWatchInclude}}
+	cfg.Repos = []store.RepoConfig{{Name: "acme/existing", WatchMode: store.RepoWatchInclude}}
 	m, f := phaseBFixture(t, cfg)
 	m.SetActivePage(PageRepos)
-	m.editingRepoPaths["acme/existing"] = true
 	view := ui.NewTester(m.View, 1180, 1300)
 	if err := view.Click(m.Text("manualAddToggle")); err != nil {
 		t.Fatal(err)
 	}
-	m.cfgForm.NewRepoName, m.cfgForm.NewRepoPath = "acme/added", "/repos/added"
+	m.cfgForm.NewRepoName = "acme/added"
 	view.Frame()
-	clickTestFieldPlaceholder(t, view, m.Text("cfgRepoPath"))
 	clickLowestButton(t, view, m.Text("cfgAddRepo"))
 	view.Frame()
 	if !m.cfgDirty || !view.HasText(m.Text("cfgApplyChanges")) || len(m.cfgForm.Repos) != 2 || f.saveCalls != 0 {

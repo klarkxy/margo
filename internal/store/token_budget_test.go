@@ -103,7 +103,7 @@ func TestFormatTokenCount(t *testing.T) {
 }
 
 func TestRepoConfigHasReviewOverrides(t *testing.T) {
-	base := RepoConfig{Name: "o/r", Path: "/repo", Watch: true, WatchMode: RepoWatchInclude}
+	base := RepoConfig{Name: "o/r", Watch: true, WatchMode: RepoWatchInclude}
 	if base.HasReviewOverrides() {
 		t.Fatal("base repo should not report review overrides")
 	}
@@ -144,10 +144,10 @@ func TestValidateRepoReviewSettingsAndTokenBudgets(t *testing.T) {
 	if err := validateConfig(valid); err != nil {
 		t.Fatalf("valid config rejected: %v", err)
 	}
-	pathOnly := DefaultConfig()
-	pathOnly.Repos = []RepoConfig{{Path: "/work/local", Language: "en", Model: "legacy/unknown-model"}}
-	if err := validateConfig(pathOnly); err != nil {
-		t.Fatalf("path-only review settings rejected: %v", err)
+	unnamed := DefaultConfig()
+	unnamed.Repos = []RepoConfig{{Language: "en", Model: "legacy/unknown-model"}}
+	if err := validateConfig(unnamed); err != nil {
+		t.Fatalf("unnamed review settings rejected: %v", err)
 	}
 	ws, err := ResolveWatch(valid)
 	if err != nil {
@@ -208,32 +208,32 @@ func TestValidateRepoReviewSettingsAndTokenBudgets(t *testing.T) {
 			wantErr: "invalid watch.limits.tokens_per_day",
 		},
 		{
-			name: "unnamed path tokens_per_day",
+			name: "unnamed tokens_per_day",
 			mutate: func(c *Config) {
-				c.Repos = []RepoConfig{{Path: "/work/local", TokensPerDay: 1000}}
+				c.Repos = []RepoConfig{{TokensPerDay: 1000}}
 			},
 			wantErr: "tokens_per_day and auto_post require a GitHub owner/repo name",
 		},
 		{
-			name: "unnamed path auto_post",
+			name: "unnamed auto_post",
 			mutate: func(c *Config) {
 				on := true
-				c.Repos = []RepoConfig{{Path: "/work/local", AutoPost: &on}}
+				c.Repos = []RepoConfig{{AutoPost: &on}}
 			},
 			wantErr: "tokens_per_day and auto_post require a GitHub owner/repo name",
 		},
 		{
-			name: "unnamed path auto_post false",
+			name: "unnamed auto_post false",
 			mutate: func(c *Config) {
 				off := false
-				c.Repos = []RepoConfig{{Path: "/work/local", AutoPost: &off}}
+				c.Repos = []RepoConfig{{AutoPost: &off}}
 			},
 			wantErr: "tokens_per_day and auto_post require a GitHub owner/repo name",
 		},
 		{
 			name: "whitespace name tokens_per_day",
 			mutate: func(c *Config) {
-				c.Repos = []RepoConfig{{Name: "  ", Path: "/work/local", TokensPerDay: 1000}}
+				c.Repos = []RepoConfig{{Name: "  ", TokensPerDay: 1000}}
 			},
 			wantErr: "tokens_per_day and auto_post require a GitHub owner/repo name",
 		},
@@ -311,7 +311,7 @@ func TestRepoAutoPostHelpers(t *testing.T) {
 	unnamed := DefaultConfig()
 	unnamed.Watch.AutoPost = false
 	unnamed.Repos = []RepoConfig{
-		{Path: "/work/local", AutoPost: boolPtr(true)},
+		{AutoPost: boolPtr(true)},
 		{Name: "not a repo", AutoPost: boolPtr(true)},
 	}
 	if unnamed.AnyAutoPostEnabled() {

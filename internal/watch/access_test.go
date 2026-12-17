@@ -122,7 +122,7 @@ func TestUndeterminedBlockedRecheckKeepsInvitationAndReviewer(t *testing.T) {
 }
 
 func TestEffectiveWatchReposExplicitEntryWins(t *testing.T) {
-	cfg := store.Config{Repos: []store.RepoConfig{{Name: "O/a", Path: "/configured", Model: "model-a"}}}
+	cfg := store.Config{Repos: []store.RepoConfig{{Name: "O/a", Model: "model-a"}}}
 	cfg.Watch.Owners = []string{"o"}
 	watcher := New(Options{})
 	watcher.UpdateDebugState(func(st *DebugState) {
@@ -132,10 +132,10 @@ func TestEffectiveWatchReposExplicitEntryWins(t *testing.T) {
 	if len(repos) != 2 {
 		t.Fatalf("repos %#v", repos)
 	}
-	if repos[0].Name != "O/a" || repos[0].Path != "/configured" || repos[0].Model != "model-a" || !repos[0].Watch {
+	if repos[0].Name != "O/a" || repos[0].Model != "model-a" || !repos[0].Watch {
 		t.Fatalf("explicit entry did not win: %#v", repos[0])
 	}
-	if repos[1].Name != "o/b" || repos[1].Path != "" || !repos[1].Watch {
+	if repos[1].Name != "o/b" || !repos[1].Watch {
 		t.Fatalf("discovered entry %#v", repos[1])
 	}
 }

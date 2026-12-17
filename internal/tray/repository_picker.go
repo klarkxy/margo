@@ -157,7 +157,6 @@ func (m *Model) repositoryCandidates(c *ui.Context, pal palette, d discoveryRead
 		for _, repo := range matches[:min(len(matches), maxChoices)] {
 			if uiButtonSmall(c, repo.Name, btnSecondary).Key("candidate:" + store.RepoKey(repo.Name)).Clicked() {
 				f.NewRepoName = repo.Name
-				f.NewRepoPath = ""
 				m.cfgEditRev++
 			}
 		}
@@ -173,11 +172,7 @@ func (m *Model) addRepository(c *ui.Context, pal palette) {
 	}
 	f := &m.cfgForm
 	ui.Column(c).Key("repo-picker").FillWidth().Padding(12, 14, 12, 14).Gap(8).Draw(func(p *ui.Painter, r ui.Rect) { drawPanel(p, r, pal.SurfaceMuted, pal.Border) }).Children(func() {
-		previous := pickerRepoName(f.NewRepoName)
 		if uiField(c, m.Text("pickerInput"), &f.NewRepoName, "owner/repo").Changed() {
-			if !strings.EqualFold(previous, pickerRepoName(f.NewRepoName)) {
-				f.NewRepoPath = ""
-			}
 			m.cfgEditRev++
 		}
 		m.repositoryCandidates(c, pal, m.discoverySnapshot())
@@ -195,30 +190,22 @@ func (m *Model) addRepository(c *ui.Context, pal palette) {
 				m.cfgEditRev++
 			}
 		}
-		needsPath := name != "" && !existing && f.newRepoNeedsPath(name)
-		if needsPath {
-			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.End).Wrap().Children(func() {
-				if uiField(c, m.Text("cfgRepoPath"), &f.NewRepoPath, m.Text("cfgRepoPath")).Changed() {
-					m.cfgEditRev++
-				}
-				m.browseRepository(c, name, f.NewRepoPath, true)
-			})
-			ui.Text(c, m.Text("pickerPathOnly")).FontSize(12).TextColor(pal.TextMuted)
-			m.repoPathNotice(c, pal, name, f.NewRepoPath)
+		if name != "" {
+			ui.Text(c, m.Text("pickerRepoOnly")).FontSize(12).TextColor(pal.TextMuted)
 		}
 		m.pickerScope(c, pal)
 		ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
 			ui.Spacer(c)
 			if uiButtonSmall(c, m.Text("cancel"), btnSecondary).Clicked() {
 				m.manualRepoOpen = false
-				f.NewRepoName, f.NewRepoPath, f.NewRepoMode = "", "", 0
+				f.NewRepoName, f.NewRepoMode = "", 0
 				m.cfgEditRev++
 			}
 			label := m.Text("cfgAddRepo")
 			if existing {
 				label = m.Text("pickerLocate")
 			}
-			disabled := name == "" || needsPath && strings.TrimSpace(f.NewRepoPath) == ""
+			disabled := name == ""
 			variant := btnPrimary
 			if disabled {
 				variant = btnSecondary
@@ -232,8 +219,4 @@ func (m *Model) addRepository(c *ui.Context, pal palette) {
 			}
 		})
 	})
-}
-
-func (f configForm) newRepoNeedsPath(name string) bool {
-	return f.NewRepoMode == 1 && f.repoNeedsPath(store.RepoConfig{Name: name, WatchMode: store.RepoWatchInclude})
 }

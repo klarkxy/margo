@@ -8,7 +8,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -25,13 +24,11 @@ func TestReposSetAllFieldsListJSONAndClear(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	repoDir := t.TempDir()
 	var stdout, stderr bytes.Buffer
 	code := runReposIO([]string{
 		"set",
 		"--watch", "include",
 		"owner/repo",
-		"--path", repoDir,
 		"--model", "second/model-b",
 		"--effort", "high",
 		"--intensity", "heavy",
@@ -54,7 +51,7 @@ func TestReposSetAllFieldsListJSONAndClear(t *testing.T) {
 		t.Fatalf("repos = %#v, want 1 entry", cfg.Repos)
 	}
 	r := cfg.Repos[0]
-	if r.Name != "owner/repo" || r.Path != repoDir || !r.Watch || r.WatchMode != store.RepoWatchInclude ||
+	if r.Name != "owner/repo" || !r.Watch || r.WatchMode != store.RepoWatchInclude ||
 		r.Model != "second/model-b" || r.Effort != "high" || r.Intensity != "heavy" || r.Plan != "groups" ||
 		r.Timeout != "20m" || r.IdleTimeout != "3m" || r.Language != "en" || r.TokensPerDay != 2_000_000 ||
 		r.AutoPost == nil || !*r.AutoPost {
@@ -68,7 +65,7 @@ func TestReposSetAllFieldsListJSONAndClear(t *testing.T) {
 	}
 	text := stdout.String()
 	for _, want := range []string{
-		"owner/repo", "watch=include", "path=" + repoDir, "model=second/model-b",
+		"owner/repo", "watch=include", "model=second/model-b",
 		"effort=high", "intensity=heavy", "plan=groups", "timeout=20m",
 		"idle_timeout=3m", "language=en", "tokens_per_day=2M", "auto_post=true",
 	} {
@@ -117,8 +114,8 @@ func TestReposSetAllFieldsListJSONAndClear(t *testing.T) {
 	if r.HasReviewOverrides() {
 		t.Fatalf("expected all review overrides cleared, got %#v", r)
 	}
-	if !r.Watch || r.WatchMode != store.RepoWatchInclude || r.Path != repoDir {
-		t.Fatalf("watch/path should be preserved, got %#v", r)
+	if !r.Watch || r.WatchMode != store.RepoWatchInclude {
+		t.Fatalf("watch should be preserved, got %#v", r)
 	}
 
 	stdout.Reset()
@@ -205,21 +202,21 @@ func TestReposSetAllFieldsListJSONAndClear(t *testing.T) {
 	if r.HasReviewOverrides() {
 		t.Fatalf("repos clear left overrides: %#v", r)
 	}
-	if !r.Watch || r.WatchMode != store.RepoWatchInclude || r.Path != repoDir {
-		t.Fatalf("repos clear should preserve watch/path: %#v", r)
+	if !r.Watch || r.WatchMode != store.RepoWatchInclude {
+		t.Fatalf("repos clear should preserve watch: %#v", r)
 	}
 
 	stdout.Reset()
 	stderr.Reset()
-	if code := runReposIO([]string{"set", "owner/repo", "--watch", "inherit", "--path", "clear"}, &stdout, &stderr); code != 0 {
-		t.Fatalf("repos set inherit + clear path exit %d: %s", code, stderr.String())
+	if code := runReposIO([]string{"set", "owner/repo", "--watch", "inherit"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("repos set inherit exit %d: %s", code, stderr.String())
 	}
 	cfg, err = store.LoadConfig()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Repos[0].Path != "" || cfg.Repos[0].EffectiveWatchMode() != store.RepoWatchInherit {
-		t.Fatalf("expected cleared path and inherit watch, got %#v", cfg.Repos[0])
+	if cfg.Repos[0].EffectiveWatchMode() != store.RepoWatchInherit {
+		t.Fatalf("expected inherit watch, got %#v", cfg.Repos[0])
 	}
 }
 
@@ -239,7 +236,7 @@ func TestReposSetAndClearByLocalPath(t *testing.T) {
 		t.Fatalf("repos = %#v", cfg.Repos)
 	}
 	r := cfg.Repos[0]
-	if r.Name != "Owner/Local" || !runner.SameRepoPath(r.Path, repoDir) || r.Language != "ja" || r.TokensPerDay != 1_500_000 {
+	if r.Name != "Owner/Local" || r.Language != "ja" || r.TokensPerDay != 1_500_000 {
 		t.Fatalf("repo = %#v", r)
 	}
 
@@ -252,7 +249,7 @@ func TestReposSetAndClearByLocalPath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Repos[0].Language != "" || cfg.Repos[0].TokensPerDay != 0 || !runner.SameRepoPath(cfg.Repos[0].Path, repoDir) {
+	if cfg.Repos[0].Name != "Owner/Local" || cfg.Repos[0].Language != "" || cfg.Repos[0].TokensPerDay != 0 {
 		t.Fatalf("repo after clear = %#v", cfg.Repos[0])
 	}
 }
@@ -274,7 +271,6 @@ func TestReposValidationErrors(t *testing.T) {
 		{"set", "owner/repo", "--auto-post", "bogus"},
 		{"set", "owner/repo", "--model", "missing/model"},
 		{"set", "owner/repo", "--model", "@missing-pool"},
-		{"set", "owner/repo", "--watch", "include"},
 		{"clear", "owner/not-configured"},
 		{"clear"},
 		{"bogus"},
@@ -341,16 +337,10 @@ func TestReposSetLocalPathReusesNamedRepo(t *testing.T) {
 		t.Fatalf("repos = %#v, want one reused entry", cfg.Repos)
 	}
 	r := cfg.Repos[0]
-	if r.Name != "Owner/Repo" || r.Language != "en" || r.TokensPerDay != 2_000_000 || !runner.SameRepoPath(r.Path, repoDir) {
+	if r.Name != "Owner/Repo" || r.Language != "en" || r.TokensPerDay != 2_000_000 {
 		t.Fatalf("reused repo = %#v", r)
 	}
 
-	other := t.TempDir()
-	stdout.Reset()
-	stderr.Reset()
-	if code := runReposIO([]string{"set", "Owner/Repo", "--path", other}, &stdout, &stderr); code != 0 {
-		t.Fatalf("repos set path exit %d: %s", code, stderr.String())
-	}
 	stdout.Reset()
 	stderr.Reset()
 	if code := runReposIO([]string{"set", repoDir, "--effort", "high"}, &stdout, &stderr); code != 0 {
@@ -360,8 +350,8 @@ func TestReposSetLocalPathReusesNamedRepo(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(cfg.Repos) != 1 || cfg.Repos[0].Path != other || cfg.Repos[0].Effort != "high" || cfg.Repos[0].Language != "en" || cfg.Repos[0].TokensPerDay != 2_000_000 {
-		t.Fatalf("existing path was not preserved: %#v", cfg.Repos)
+	if len(cfg.Repos) != 1 || cfg.Repos[0].Name != "Owner/Repo" || cfg.Repos[0].Effort != "high" || cfg.Repos[0].Language != "en" || cfg.Repos[0].TokensPerDay != 2_000_000 {
+		t.Fatalf("named repo was not reused: %#v", cfg.Repos)
 	}
 }
 
@@ -406,37 +396,26 @@ func TestReposSetLocalPathRejectsDuplicateNamedRepo(t *testing.T) {
 	}
 }
 
-func TestReposSetRejectsBudgetOnUnnamedPath(t *testing.T) {
+func TestReposSetRejectsCheckoutWithoutGitHubRemote(t *testing.T) {
 	isolateModelsTest(t)
 	repoDir := initRepoWithRemote(t, "")
-	var stdout, stderr bytes.Buffer
-	if code := runReposIO([]string{"set", repoDir, "--language", "en"}, &stdout, &stderr); code != 0 {
-		t.Fatalf("language set exit %d: %s", code, stderr.String())
+	for _, args := range [][]string{
+		{"set", repoDir, "--language", "en"},
+		{"set", repoDir, "--tokens-per-day", "2M"},
+		{"set", repoDir, "--auto-post", "true"},
+		{"set", repoDir, "--auto-post", "false"},
+	} {
+		var stdout, stderr bytes.Buffer
+		code := runReposIO(args, &stdout, &stderr)
+		if code != 2 || !strings.Contains(stderr.String(), "no GitHub owner/repo remote") {
+			t.Fatalf("repos %v exit %d stderr %q", args, code, stderr.String())
+		}
 	}
 	cfg, err := store.LoadConfig()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(cfg.Repos) != 1 || cfg.Repos[0].Name != "" || cfg.Repos[0].Language != "en" || !runner.SameRepoPath(cfg.Repos[0].Path, repoDir) {
-		t.Fatalf("path-only repo = %#v", cfg.Repos)
-	}
-	for _, args := range [][]string{
-		{"set", repoDir, "--tokens-per-day", "2M"},
-		{"set", repoDir, "--auto-post", "true"},
-		{"set", repoDir, "--auto-post", "false"},
-	} {
-		stdout.Reset()
-		stderr.Reset()
-		code := runReposIO(args, &stdout, &stderr)
-		if code != 2 || !strings.Contains(stderr.String(), "require a GitHub owner/repo name") {
-			t.Fatalf("repos %v exit %d stderr %q", args, code, stderr.String())
-		}
-	}
-	cfg, err = store.LoadConfig()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(cfg.Repos) != 1 || cfg.Repos[0].Language != "en" || cfg.Repos[0].TokensPerDay != 0 || cfg.Repos[0].AutoPost != nil {
-		t.Fatalf("unnamed budget mutated config: %#v", cfg.Repos)
+	if len(cfg.Repos) != 0 {
+		t.Fatalf("checkout without a GitHub remote mutated config: %#v", cfg.Repos)
 	}
 }

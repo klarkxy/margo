@@ -16,7 +16,6 @@ func TestRepoSettingsDraftChangesTrimAndUndo(t *testing.T) {
 	cfg.Repos = []store.RepoConfig{
 		{
 			Name:        "org/app",
-			Path:        "/work/app",
 			Watch:       true,
 			WatchMode:   store.RepoWatchInclude,
 			Timeout:     " 15m ", // untouched literal must stay verbatim
@@ -24,7 +23,6 @@ func TestRepoSettingsDraftChangesTrimAndUndo(t *testing.T) {
 		},
 		{
 			Name:      "org/other",
-			Path:      "/work/other",
 			Watch:     true,
 			WatchMode: store.RepoWatchInclude,
 		},
@@ -242,7 +240,6 @@ func TestUndoInvalidTokenOnDiscoveredRepoDropsEmptyShell(t *testing.T) {
 		repo store.RepoConfig
 	}{
 		{name: "effort", repo: store.RepoConfig{Name: "org/app", Effort: "high"}},
-		{name: "path", repo: store.RepoConfig{Name: "org/app", Path: "/work/app"}},
 		{name: "include", repo: store.RepoConfig{Name: "org/app", Watch: true, WatchMode: store.RepoWatchInclude}},
 		{name: "auto_post false", repo: store.RepoConfig{Name: "org/app", AutoPost: &off}},
 	} {
@@ -327,8 +324,8 @@ func TestRepoCollapsedSummaryMoreAutoOpenAndUndoMode(t *testing.T) {
 func TestRepoConflictEditorAndResolveNewFields(t *testing.T) {
 	cfg := store.Config{
 		Repos: []store.RepoConfig{
-			{Name: "Org/App", Path: "/a", Intensity: store.IntensityLight, Plan: "survey", Language: "zh", TokensPerDay: 500_000, Watch: true, WatchMode: store.RepoWatchInclude},
-			{Name: "org/app", Path: "/b", Intensity: store.IntensityHeavy, Plan: "survey", Language: "en", TokensPerDay: 2_000_000, WatchMode: store.RepoWatchExclude},
+			{Name: "Org/App", Intensity: store.IntensityLight, Plan: "survey", Language: "zh", TokensPerDay: 500_000, Watch: true, WatchMode: store.RepoWatchInclude},
+			{Name: "org/app", Intensity: store.IntensityHeavy, Plan: "survey", Language: "en", TokensPerDay: 2_000_000, WatchMode: store.RepoWatchExclude},
 		},
 	}
 	m := NewModel(&fakeClient{status: api.Status{Language: "en"}})
@@ -349,7 +346,7 @@ func TestRepoConflictEditorAndResolveNewFields(t *testing.T) {
 
 	// Resolving picks explicit new fields and falls back safely to ids[0] when omitted.
 	m.resolveRepoConflict([]int{0, 1}, repoChoices{
-		Name: 2, Mode: 1, Path: 1, Model: 1, Effort: 1,
+		Name: 2, Mode: 1, Model: 1, Effort: 1,
 		Intensity: 2, Language: 2, TokensPerDay: 2,
 		// Plan left 0 -> must safely fall back to ids[0] ("survey")
 	})
@@ -370,7 +367,6 @@ func TestRepoAutoPostDraftCloneUndoAndSummary(t *testing.T) {
 	cfg.Repos = []store.RepoConfig{
 		{
 			Name:      "org/app",
-			Path:      "/work/app",
 			Watch:     true,
 			WatchMode: store.RepoWatchInclude,
 			AutoPost:  boolPtr(true),
@@ -460,8 +456,8 @@ func TestRepoAutoPostDraftCloneUndoAndSummary(t *testing.T) {
 func TestRepoConflictEditorAndResolveAutoPost(t *testing.T) {
 	cfg := store.Config{
 		Repos: []store.RepoConfig{
-			{Name: "Org/App", Path: "/a", AutoPost: boolPtr(true), Watch: true, WatchMode: store.RepoWatchInclude},
-			{Name: "org/app", Path: "/b", AutoPost: boolPtr(false), WatchMode: store.RepoWatchExclude},
+			{Name: "Org/App", AutoPost: boolPtr(true), Watch: true, WatchMode: store.RepoWatchInclude},
+			{Name: "org/app", AutoPost: boolPtr(false), WatchMode: store.RepoWatchExclude},
 		},
 	}
 	m := NewModel(&fakeClient{status: api.Status{Language: "en"}})
@@ -477,7 +473,7 @@ func TestRepoConflictEditorAndResolveAutoPost(t *testing.T) {
 	// Explicit selection picks [1] (false) with deep copy.
 	origPtr := m.cfgForm.Repos[1].AutoPost
 	m.resolveRepoConflict([]int{0, 1}, repoChoices{
-		Name: 1, Mode: 1, Path: 1, Model: 1, Effort: 1,
+		Name: 1, Mode: 1, Model: 1, Effort: 1,
 		Intensity: 1, Plan: 1, Timeout: 1, IdleTimeout: 1, Language: 1, TokensPerDay: 1,
 		AutoPost: 2,
 	})
@@ -491,7 +487,7 @@ func TestRepoConflictEditorAndResolveAutoPost(t *testing.T) {
 	// Fallback when choice.AutoPost == 0 picks ids[0] safely.
 	m.cfgForm = newConfigForm(cfg)
 	m.resolveRepoConflict([]int{0, 1}, repoChoices{
-		Name: 1, Mode: 1, Path: 1, Model: 1, Effort: 1,
+		Name: 1, Mode: 1, Model: 1, Effort: 1,
 	})
 	if len(m.cfgForm.Repos) != 1 || m.cfgForm.Repos[0].AutoPost == nil || !*m.cfgForm.Repos[0].AutoPost {
 		t.Fatalf("fallback resolved AutoPost mismatch: %+v", m.cfgForm.Repos)

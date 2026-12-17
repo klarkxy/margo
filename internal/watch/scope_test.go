@@ -12,11 +12,11 @@ func TestDiscovery_T06ConflictIsNotAWinnerOrRemoval(t *testing.T) {
 	w := New(Options{})
 	w.discovered["acme"] = []gh.Repo{{Name: "r"}, {Name: "good"}}
 	w.discoveryAuthoritative["acme"] = true
-	cfg := store.Config{Repos: []store.RepoConfig{{Name: " Acme/R ", Watch: true}, {Path: "a"}, {Name: "acme/r", WatchMode: "exclude"}, {Path: "b"}}}
+	cfg := store.Config{Repos: []store.RepoConfig{{Name: " Acme/R ", Watch: true}, {Name: "acme/r", WatchMode: "exclude"}}}
 	cfg.Watch.Owners = []string{"acme", "@invalid", "other,third"}
 	for range 2 {
 		d := ResolveRepoScope(cfg, " ACME/r ", RepoFacts{Listed: true})
-		if d.InScope || d.ScopeReason != "config_conflict" || !slices.Equal(d.ConfigIndices, []int{0, 2}) || w.Scope(cfg, "acme/r").Watched {
+		if d.InScope || d.ScopeReason != "config_conflict" || !slices.Equal(d.ConfigIndices, []int{0, 1}) || w.Scope(cfg, "acme/r").Watched {
 			t.Fatalf("scope: %+v", d)
 		}
 		if got := w.WatchedRepoNames(cfg); !slices.Equal(got, []string{"acme/good"}) {
@@ -32,7 +32,7 @@ func TestDiscovery_T06ConflictIsNotAWinnerOrRemoval(t *testing.T) {
 		if len(vanished)+len(unwatched) != 0 {
 			t.Fatal("conflict treated as removal")
 		}
-		cfg.Repos[0], cfg.Repos[2] = cfg.Repos[2], cfg.Repos[0]
+		cfg.Repos[0], cfg.Repos[1] = cfg.Repos[1], cfg.Repos[0]
 	}
 }
 
@@ -41,7 +41,6 @@ func TestDiscovery_T08ScopeAndRoundTrip(t *testing.T) {
 	for _, owner := range []bool{true, false} {
 		for _, r := range []store.RepoConfig{{WatchMode: "include"}, {WatchMode: "exclude"}, {WatchMode: "inherit"}, {Watch: true}, {Watch: false}} {
 			r.Name = " Acme/R "
-			r.Path = "/path"
 			r.Effort = "high"
 			cfg := store.Config{Repos: []store.RepoConfig{r}}
 			if owner {
@@ -64,7 +63,7 @@ func TestDiscovery_T08ScopeAndRoundTrip(t *testing.T) {
 			if w.Scope(cfg, "ACME/R").Watched != want || (len(targets) == 1) != want || len(targets) > 1 {
 				t.Fatalf("owner=%v %+v: %+v", owner, r, targets)
 			}
-			if want && (targets[0].Path != "/path" || targets[0].Effort != "high" || targets[0].Name != "Acme/R") {
+			if want && (targets[0].Effort != "high" || targets[0].Name != "Acme/R") {
 				t.Fatal(targets)
 			}
 		}

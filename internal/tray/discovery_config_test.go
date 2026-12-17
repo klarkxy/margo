@@ -13,39 +13,30 @@ import (
 )
 
 func TestDiscovery_T06ChooseEachField(t *testing.T) {
-	cfg := store.Config{Repos: []store.RepoConfig{{Name: " A/R ", Path: "one", Effort: "high", Watch: true}, {Path: "local"}, {Name: "a/r", Path: "two", Model: "test", WatchMode: "exclude"}}}
+	cfg := store.Config{Repos: []store.RepoConfig{{Name: " A/R ", Effort: "high", Watch: true}, {Name: "a/r", Model: "test", WatchMode: "exclude"}}}
 	m := NewModel(&fakeClient{})
 	m.cfgForm = newConfigForm(cfg)
-	m.resolveRepoConflict([]int{0, 2}, repoChoices{Name: 3, Path: 1, Model: 3, Effort: 1, Mode: 3})
+	m.resolveRepoConflict([]int{0, 1}, repoChoices{Name: 2, Model: 2, Effort: 1, Mode: 2})
 	got := m.cfgForm.Repos
-	if len(got) != 2 || got[1].Path != "local" || got[0] != (store.RepoConfig{Name: "a/r", Path: "one", Model: "test", Effort: "high", WatchMode: "exclude"}) || len(cfg.Repos) != 3 || cfg.Repos[0].Model != "" {
+	if len(got) != 1 || got[0] != (store.RepoConfig{Name: "a/r", Model: "test", Effort: "high", WatchMode: "exclude"}) || len(cfg.Repos) != 2 || cfg.Repos[0].Model != "" {
 		t.Fatal(got)
 	}
 }
 
 func TestDiscovery_T07EditExistingRepo(t *testing.T) {
-	cfg := store.Config{Repos: []store.RepoConfig{{Name: " Acme/R ", Path: "original", Model: "mod", Effort: "high"}}, Watch: store.WatchConfig{Owners: []string{"acme"}}}
+	cfg := store.Config{Repos: []store.RepoConfig{{Name: " Acme/R ", Model: "mod", Effort: "high"}}, Watch: store.WatchConfig{Owners: []string{"acme"}}}
 	m := NewModel(&fakeClient{})
 	m.cfgForm = newConfigForm(cfg)
 	m.cfgForm.NewRepoName = " acme/r "
-	m.cfgForm.NewRepoPath = "other"
 	if err := m.addRepoDraft(); err != nil || len(m.cfgForm.Repos) != 1 || m.repoQuery != "acme/r" || m.cfgDirty {
 		t.Fatal(m.cfgForm, err)
 	}
 	r := &m.cfgForm.Repos[0]
 	for _, mode := range []int{1, 2, 0, 1} {
 		m.applyRepoWatchMode(r, mode)
-		if r.Model != "mod" || r.Path != "original" || r.Effort != "high" || r.Watch != (mode == 1) {
+		if r.Model != "mod" || r.Effort != "high" || r.Watch != (mode == 1) {
 			t.Fatal(*r)
 		}
-	}
-	r.Path = ""
-	if m.hasMissingWatchedRepoPath() {
-		t.Fatal("owner covers repo")
-	}
-	m.cfgForm.WatchOwners = ""
-	if !m.hasMissingWatchedRepoPath() {
-		t.Fatal("owner removal did not require a path")
 	}
 	m.cfgForm = newConfigForm(cfg)
 	if m.cfgForm.Repos[0] != cfg.Repos[0] || cfg.Repos[0].Watch {
@@ -113,7 +104,7 @@ func TestDiscovery_T10LegacyRowsWithoutPREvidence(t *testing.T) {
 	for i := 1; i < 22; i++ {
 		watched = append(watched, fmt.Sprintf("klarkxy/r%d", i))
 	}
-	cfg := store.Config{Repos: []store.RepoConfig{{Name: " Klarkxy/Margo "}, {Path: "local"}}}
+	cfg := store.Config{Repos: []store.RepoConfig{{Name: " Klarkxy/Margo "}}}
 	prs := []engine.PRView{testPRView(watched[1], 1), testPRView(watched[2], 2), testPRView(watched[3], 3)}
 	for _, pulls := range [][]engine.PRView{prs, nil} {
 		rows := legacyRepoRows(cfg, watched, pulls)

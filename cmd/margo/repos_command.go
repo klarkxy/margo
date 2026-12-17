@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -79,15 +78,9 @@ func runReposList(args []string, stdout, stderr io.Writer) int {
 	for _, r := range repos {
 		label := r.Name
 		if label == "" {
-			label = r.Path
-		}
-		if label == "" {
 			label = "(unnamed)"
 		}
 		parts := []string{"watch=" + r.EffectiveWatchMode()}
-		if r.Path != "" {
-			parts = append(parts, "path="+r.Path)
-		}
 		if r.Model != "" {
 			parts = append(parts, "model="+r.Model)
 		}
@@ -124,7 +117,6 @@ func runReposSet(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("repos set", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	watchFlag := fs.String("watch", "", "watch mode: inherit, include, or exclude")
-	pathFlag := fs.String("path", "", "local repository path, or default/clear to empty")
 	modelFlag := fs.String("model", "", "model ID, @pool, or default to clear")
 	effortFlag := fs.String("effort", "", "reasoning effort: low, medium, high, or default to clear")
 	intensityFlag := fs.String("intensity", "", "review intensity: light, medium, heavy, or default to clear")
@@ -135,11 +127,10 @@ func runReposSet(args []string, stdout, stderr io.Writer) int {
 	tokensPerDayFlag := fs.String("tokens-per-day", "", "daily token budget (e.g. 500k, 2M, 0, unlimited, default)")
 	autoPostFlag := fs.String("auto-post", "", "auto-post policy: true/on, false/off, or default/inherit")
 	fs.Usage = func() {
-		fmt.Fprintln(fs.Output(), "usage: margo repos set <owner/repo|path> [--watch MODE] [--path DIR] [--model ID] [--effort LEVEL] [--intensity LEVEL] [--plan MODE] [--timeout DUR] [--idle-timeout DUR] [--language LANG] [--tokens-per-day N|unlimited] [--auto-post true|false|default]")
+		fmt.Fprintln(fs.Output(), "usage: margo repos set <owner/repo|path> [--watch MODE] [--model ID] [--effort LEVEL] [--intensity LEVEL] [--plan MODE] [--timeout DUR] [--idle-timeout DUR] [--language LANG] [--tokens-per-day N|unlimited] [--auto-post true|false|default]")
 	}
 	valueFlags := map[string]bool{
 		"watch":          true,
-		"path":           true,
 		"model":          true,
 		"effort":         true,
 		"intensity":      true,
@@ -187,14 +178,6 @@ func runReposSet(args []string, stdout, stderr io.Writer) int {
 		default:
 			fmt.Fprintf(stderr, "invalid --watch %q (must be inherit, include, or exclude)\n", *watchFlag)
 			return 2
-		}
-	}
-	if visited["path"] {
-		v := strings.TrimSpace(*pathFlag)
-		if v == "" || strings.EqualFold(v, "default") || strings.EqualFold(v, "clear") {
-			entry.Path = ""
-		} else {
-			entry.Path = v
 		}
 	}
 	if visited["model"] {
@@ -385,23 +368,13 @@ func resolveReposSetTarget(ctx context.Context, cfg *store.Config, repoValue str
 	return target, nil
 }
 
-// A local clone whose GitHub remote already has an owner/repo row must reuse
-// that row. Matching only Path would append a second row and fail the
-// duplicate-repository check. An empty Path on the reused row is filled in.
+// A local clone is identified by its GitHub remote. Reviews use the
+// self-managed clone, so the checkout path is not stored. A remote that
+// already has an owner/repo row reuses that row.
 func resolveReposSetPath(ctx context.Context, cfg *store.Config, repoValue string) (modelTarget, error) {
 	top, err := runner.GitTopLevel(ctx, repoValue)
 	if err != nil {
 		return modelTarget{}, err
-	}
-	top = filepath.Clean(top)
-	for i := range cfg.Repos {
-		if cfg.Repos[i].Path != "" && runner.SameRepoPath(cfg.Repos[i].Path, top) {
-			label := cfg.Repos[i].Name
-			if label == "" {
-				label = cfg.Repos[i].Path
-			}
-			return modelTarget{kind: targetRepo, index: i, label: "repo " + label}, nil
-		}
 	}
 	remotes, err := runner.GitRemoteEntries(ctx, top)
 	if err != nil {
@@ -423,22 +396,18 @@ func resolveReposSetPath(ctx context.Context, cfg *store.Config, repoValue strin
 		}
 		if len(matches) == 1 {
 			i := matches[0]
-			if strings.TrimSpace(cfg.Repos[i].Path) == "" {
-				cfg.Repos[i].Path = top
-			}
 			label := cfg.Repos[i].Name
 			if label == "" {
-				label = top
+				label = remoteName
 			}
 			return modelTarget{kind: targetRepo, index: i, label: "repo " + label}, nil
 		}
 	}
-	cfg.Repos = append(cfg.Repos, store.RepoConfig{Path: top, Name: name})
-	label := name
-	if label == "" {
-		label = top
+	if name == "" {
+		return modelTarget{}, fmt.Errorf("repository %q has no GitHub owner/repo remote", repoValue)
 	}
-	return modelTarget{kind: targetRepo, index: len(cfg.Repos) - 1, label: "repo " + label}, nil
+	cfg.Repos = append(cfg.Repos, store.RepoConfig{Name: name})
+	return modelTarget{kind: targetRepo, index: len(cfg.Repos) - 1, label: "repo " + name}, nil
 }
 
 func findConfiguredRepoIndex(ctx context.Context, cfg store.Config, repoValue string) (int, string, error) {
@@ -469,16 +438,6 @@ func findConfiguredRepoIndex(ctx context.Context, cfg store.Config, repoValue st
 	top, err := runner.GitTopLevel(ctx, repoValue)
 	if err != nil {
 		return -1, "", err
-	}
-	top = filepath.Clean(top)
-	for i := range cfg.Repos {
-		if cfg.Repos[i].Path != "" && runner.SameRepoPath(cfg.Repos[i].Path, top) {
-			label := cfg.Repos[i].Name
-			if label == "" {
-				label = cfg.Repos[i].Path
-			}
-			return i, "repo " + label, nil
-		}
 	}
 	remotes, err := runner.GitRemoteEntries(ctx, top)
 	if err == nil {

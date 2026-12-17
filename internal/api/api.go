@@ -837,17 +837,24 @@ func NewServer(b Backend) *Handler {
 			return
 		}
 		var unknown []store.UnknownKey
+		var notices []store.ConfigNotice
 		if configFile.Raw != nil {
 			if data, rerr := configFile.Raw(); rerr == nil {
 				if keys, kerr := store.UnknownConfigKeys(data); kerr == nil {
 					unknown = keys
+				}
+				if found, nerr := store.LegacyConfigNotices(data); nerr == nil {
+					notices = found
 				}
 			}
 		}
 		if unknown == nil {
 			unknown = []store.UnknownKey{}
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"settings": settings, "unknown_keys": unknown})
+		if notices == nil {
+			notices = []store.ConfigNotice{}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"settings": settings, "unknown_keys": unknown, "notices": notices})
 	})
 
 	h.mux.HandleFunc("GET /api/github/identity", func(w http.ResponseWriter, r *http.Request) {
@@ -1020,7 +1027,6 @@ func NewServer(b Backend) *Handler {
 		next := *update.Config
 		for i := range next.Repos {
 			next.Repos[i].Name = strings.TrimSpace(next.Repos[i].Name)
-			next.Repos[i].Path = strings.TrimSpace(next.Repos[i].Path)
 		}
 		previous, _, loadErr := configFile.Load()
 		if loadErr != nil && configFile.Raw != nil {

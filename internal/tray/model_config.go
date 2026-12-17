@@ -61,7 +61,6 @@ type configForm struct {
 	Routes             []store.RouteConfig
 	routeOriginalNames []string // follows each row through moves and deletions
 	NewRepoName        string
-	NewRepoPath        string
 	NewRepoMode        int
 	NewProvName        string
 	NewProvProto       string
@@ -149,7 +148,6 @@ func hasCSVRole(raw, role string) bool {
 // Add-item editors are not part of Apply until the user stages an item.
 func (f *configForm) keepPendingAdditions(prev configForm) {
 	f.NewRepoName = prev.NewRepoName
-	f.NewRepoPath = prev.NewRepoPath
 	f.NewRepoMode = prev.NewRepoMode
 	f.NewProvName = prev.NewProvName
 	f.NewProvProto = prev.NewProvProto
@@ -657,7 +655,6 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 		clear(m.cfgActiveFields)
 		if pending.explicit || pending.recovered {
 			m.cfgDirty = false
-			clear(m.editingRepoPaths)
 		}
 		if pending.explicit && !pending.saved {
 			m.customProvOpen = false
@@ -845,7 +842,7 @@ func (m *Model) requestConfigReload() func(context.Context) error {
 		return nil
 	}
 	f := m.cfgForm
-	if m.cfgDirty || f.NewRepoName != "" || f.NewRepoPath != "" || (m.cfgFormInit && f.NewRepoMode != 0) ||
+	if m.cfgDirty || f.NewRepoName != "" || (m.cfgFormInit && f.NewRepoMode != 0) ||
 		f.NewProvName != "" || f.NewProvURL != "" || f.NewProvKeyEnv != "" || (m.cfgFormInit && f.NewProvProto != "" && f.NewProvProto != "openai-responses") ||
 		f.NewPersonLogin != "" || f.NewPersonModel != "" {
 		m.confirmReload = true
@@ -991,38 +988,6 @@ func (f configForm) repoWatchConfig() store.WatchConfig {
 	return store.WatchConfig{Owners: owners}
 }
 
-func (f configForm) repoNeedsPath(repo store.RepoConfig) bool {
-	owner, _, _ := strings.Cut(strings.TrimSpace(repo.Name), "/")
-	watch := f.repoWatchConfig()
-	return repo.EffectiveWatchMode() == store.RepoWatchInclude && strings.TrimSpace(repo.Path) == "" && !watch.HasOwner(owner)
-}
-
-func (m *Model) missingWatchedRepoPath() (store.RepoConfig, bool) {
-	for _, r := range m.cfgForm.Repos {
-		if m.cfgForm.repoNeedsPath(r) {
-			return r, true
-		}
-	}
-	return store.RepoConfig{}, false
-}
-
-func (m *Model) hasMissingWatchedRepoPath() bool {
-	_, missing := m.missingWatchedRepoPath()
-	return missing
-}
-
-func (m *Model) hasIncompleteWatchedRepo() bool {
-	if m.hasMissingWatchedRepoPath() {
-		return true
-	}
-	for _, r := range m.cfgForm.Repos {
-		if r.EffectiveWatchMode() == store.RepoWatchInclude && m.editingRepoPaths[strings.ToLower(strings.TrimSpace(r.Name))] {
-			return true
-		}
-	}
-	return false
-}
-
 func (m *Model) markConfigEdited() {
 	m.cfgEditRev++
 	m.cfgDirty = true
@@ -1050,28 +1015,7 @@ func (m *Model) reconcileConfigDirty() {
 			m.cfgDirty = !reflect.DeepEqual(m.cfgForm, original)
 			return
 		}
-		if !m.hasIncompleteWatchedRepo() {
-			m.cfgDirty = len(fields) != 0
-		}
-	}
-}
-
-func (m *Model) finishRepoPathEdit(repo store.RepoConfig) {
-	if m.cfgForm.repoNeedsPath(repo) {
-		return
-	}
-	if !m.cfgDirty {
-		m.stageConfigEdit()
-	}
-	m.closeRepoPathEditor(store.RepoKey(repo.Name))
-}
-
-func (m *Model) finishRepoPathEditByName(name string) {
-	for _, repo := range m.cfgForm.Repos {
-		if strings.EqualFold(strings.TrimSpace(repo.Name), strings.TrimSpace(name)) {
-			m.finishRepoPathEdit(repo)
-			return
-		}
+		m.cfgDirty = len(fields) != 0
 	}
 }
 
@@ -1099,7 +1043,7 @@ func (m *Model) finishCfgFieldEdit(entry *cfgFieldEdit, value string) {
 		return
 	}
 	if value == entry.start && !entry.dirtyBefore && entry.lastEditRev != 0 &&
-		entry.lastEditRev == m.cfgEditRev && !m.hasIncompleteWatchedRepo() && !m.cfgRecovery && !m.configSaveInFlight() {
+		entry.lastEditRev == m.cfgEditRev && !m.cfgRecovery && !m.configSaveInFlight() {
 		m.cfgDirty = false
 		m.mu.Lock()
 		m.cfgApplyErr = nil
@@ -1108,9 +1052,6 @@ func (m *Model) finishCfgFieldEdit(entry *cfgFieldEdit, value string) {
 }
 
 func (m *Model) flushUnmountedCfgFields() {
-	if m.openRepoPath != "" && (m.ActivePage() != PageRepos || m.repoTab != reposList) {
-		m.openRepoPath = ""
-	}
 	for key, entry := range m.cfgActiveFields {
 		if entry.seen {
 			continue
@@ -1118,14 +1059,6 @@ func (m *Model) flushUnmountedCfgFields() {
 		delete(m.cfgActiveFields, key)
 		if entry.value != nil {
 			m.finishCfgFieldEdit(entry, *entry.value)
-		}
-		// A reverted edit skips commit, and an unmounted row cannot run
-		// its normal blur cleanup. Keep mandatory missing paths blocked.
-		if name, ok := strings.CutPrefix(key, "repo.path."); ok && m.canCommitCfgField() {
-			repo := store.FindRepo(store.Config{Repos: m.cfgForm.Repos}, name)
-			if repo != nil && !m.cfgForm.repoNeedsPath(*repo) {
-				m.closeRepoPathEditor(name)
-			}
 		}
 	}
 }
@@ -1176,7 +1109,7 @@ func validateConfigDraft(cfg store.Config) error {
 }
 
 func (m *Model) saveForm() {
-	if m.configSaveInFlight() || m.hasMissingWatchedRepoPath() {
+	if m.configSaveInFlight() {
 		return
 	}
 	if state := m.autoPostState(); state.enabling || state.enableDone && state.enableErr == nil && !state.applied {
@@ -1270,4 +1203,10 @@ func (m *Model) UnknownConfigKeys() []store.UnknownKey {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return append([]store.UnknownKey(nil), m.unknownConfigKeys...)
+}
+
+func (m *Model) ConfigNotices() []store.ConfigNotice {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]store.ConfigNotice(nil), m.configNotices...)
 }

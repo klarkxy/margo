@@ -409,25 +409,6 @@ func TestActiveRunCountIncludesRunningAttemptsAndQueuedPRs(t *testing.T) {
 	}
 }
 
-func TestMissingPathApplyBarNamesRepoAndOpensFilteredList(t *testing.T) {
-	m := &Model{status: api.Status{Language: "en"}}
-	m.cfgForm.Repos = []store.RepoConfig{{Name: "acme/app", WatchMode: store.RepoWatchInclude}}
-	m.cfgDirty = true
-	view := ui.NewTester(func(c *ui.Context) {
-		m.renderConfigSaveActions(c, true, true, "")
-	}, 760, 120)
-	want := fmt.Sprintf(m.Text("cfgRepoPathBlocker"), "acme/app")
-	if !view.HasText(want) {
-		t.Fatalf("apply bar does not name the missing-path repo %q: %q", want, view.Texts())
-	}
-	if err := view.Click(m.Text("cfgGoFillRepo")); err != nil {
-		t.Fatalf("click go-fill repo: %v", err)
-	}
-	if m.ActivePage() != PageRepos || m.repoTab != reposList || m.repoQuery != "acme/app" {
-		t.Fatalf("go-fill opened page=%d tab=%d query=%q", m.ActivePage(), m.repoTab, m.repoQuery)
-	}
-}
-
 func TestRepositoryListSearchClearUpdatesHeaderCount(t *testing.T) {
 	m := &Model{status: api.Status{Language: "zh"}, repoQuery: "alpha"}
 	rows := []repoRow{

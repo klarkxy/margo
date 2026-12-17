@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -56,14 +57,25 @@ func stubRepoCloneURL(t *testing.T, url string, calls *atomic.Int32) {
 	t.Cleanup(func() { repoCloneURL = old })
 }
 
-func TestResolveRepoDirCloneFallbackAndConcurrency(t *testing.T) {
+func TestResolveRepoAndRemoteUsesCachedCloneAndConcurrency(t *testing.T) {
 	restore := store.SetCacheDirForTest(t.TempDir())
 	defer restore()
 	origin := makeBareCloneSource(t)
 	var calls atomic.Int32
 	stubRepoCloneURL(t, origin, &calls)
-	cfg := store.Config{Repos: []store.RepoConfig{{Name: "o/r", Model: "metadata-only"}}}
-	cfg.Watch.Owners = []string{"o"}
+	cfg := store.Config{Repos: []store.RepoConfig{{Name: "o/r", WatchMode: store.RepoWatchInclude}}}
+	cwd := filepath.Join(t.TempDir(), "checkout")
+	if err := os.MkdirAll(cwd, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"init"}, {"remote", "add", "upstream", "https://github.com/o/r.git"}} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = cwd
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %s", args, out)
+		}
+	}
+	t.Chdir(cwd)
 	const workers = 6
 	var wg sync.WaitGroup
 	errs := make(chan error, workers)
@@ -71,9 +83,17 @@ func TestResolveRepoDirCloneFallbackAndConcurrency(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			dir, err := ResolveRepoDir(context.Background(), cfg, "o", "r")
+			dir, remote, err := resolveRepoAndRemote(context.Background(), cfg, "o", "r")
 			if err != nil {
 				errs <- err
+				return
+			}
+			if remote != "origin" {
+				errs <- errors.New("remote is not origin")
+				return
+			}
+			if filepath.Clean(dir) == filepath.Clean(cwd) {
+				errs <- errors.New("resolved to cwd instead of cached clone")
 				return
 			}
 			if _, err := os.Stat(filepath.Join(dir, ".git")); err != nil {
@@ -98,14 +118,14 @@ func TestResolveRepoDirCloneFallbackAndConcurrency(t *testing.T) {
 	}
 }
 
-func TestResolveRepoDirFailedCloneLeavesNoDirAndNonOwnerErrors(t *testing.T) {
+func TestResolveRepoAndRemoteFailedCloneLeavesNoDir(t *testing.T) {
 	restore := store.SetCacheDirForTest(t.TempDir())
 	defer restore()
 	var calls atomic.Int32
 	stubRepoCloneURL(t, filepath.Join(t.TempDir(), "missing.git"), &calls)
 	cfg := store.Config{}
 	cfg.Watch.Owners = []string{"o"}
-	_, err := ResolveRepoDir(context.Background(), cfg, "o", "r")
+	_, _, err := resolveRepoAndRemote(context.Background(), cfg, "o", "r")
 	if err == nil {
 		t.Fatal("expected clone failure")
 	}
@@ -124,11 +144,8 @@ func TestResolveRepoDirFailedCloneLeavesNoDirAndNonOwnerErrors(t *testing.T) {
 			}
 		}
 	}
-	if _, err := ResolveRepoDir(context.Background(), store.Config{}, "other", "r"); err == nil || !strings.Contains(err.Error(), "no local clone") {
-		t.Fatalf("non-owner err %v", err)
-	}
 	if calls.Load() != 1 {
-		t.Fatalf("non-owner attempted clone; calls=%d", calls.Load())
+		t.Fatalf("clone calls=%d", calls.Load())
 	}
 }
 

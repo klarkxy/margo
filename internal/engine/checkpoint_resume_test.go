@@ -19,6 +19,7 @@ import (
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/review"
+	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/secret"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
@@ -177,6 +178,17 @@ func setupEngineCheckpointRepo(t *testing.T) (localDir, baseSHA, headSHA string)
 	runTestGit(t, local, "init")
 	runTestGit(t, local, "remote", "add", "origin", "https://github.com/o/r")
 	runTestGit(t, local, "config", "url."+filepath.ToSlash(remote)+".insteadOf", "https://github.com/o/r")
+	cached, err := runner.CachedRepoDir("o", "r")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(cached), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("git", "clone", remote, cached)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git clone cache: %s", out)
+	}
 	return local, baseSHA, headSHA
 }
 
@@ -186,7 +198,7 @@ func TestEngineRunnerExecutorResumesCheckpointAcrossRetryWithDeltaUsage(t *testi
 	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
 	secret.UseMemoryForTest(t)
 
-	localRepo, baseSHA, headSHA := setupEngineCheckpointRepo(t)
+	_, baseSHA, headSHA := setupEngineCheckpointRepo(t)
 	cpStore := review.NewCheckpointStore(t.TempDir())
 
 	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -276,7 +288,7 @@ func TestEngineRunnerExecutorResumesCheckpointAcrossRetryWithDeltaUsage(t *testi
 	cfg.Providers = []store.ProviderConfig{
 		{Name: "up", Protocol: store.ProtocolOpenAIChat, BaseURL: llmSrv.URL + "/v1"},
 	}
-	cfg.Repos = []store.RepoConfig{{Name: "o/r", Path: localRepo}}
+	cfg.Repos = []store.RepoConfig{{Name: "o/r"}}
 
 	ghClient := &gh.Client{
 		BaseURL: ghSrv.URL,

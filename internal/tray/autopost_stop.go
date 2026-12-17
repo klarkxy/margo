@@ -42,7 +42,7 @@ func (m *Model) stopAutoPostBlockerLocked(revision string) error {
 }
 
 // Compare the expected v2 wire representation. The PUT handler trims repository
-// names and paths, and omitempty drops empty optional collections. In particular,
+// names, and omitempty drops empty optional collections. In particular,
 // watch.authors is not optional: [] and null select different policies.
 func confirmsAutoPostStop(snap api.ConfigSnapshot, expected store.Config) bool {
 	if snap.Revision == "" || snap.Config.AnyAutoPostEnabled() || len(snap.Issues) != 0 ||
@@ -52,7 +52,6 @@ func confirmsAutoPostStop(snap api.ConfigSnapshot, expected store.Config) bool {
 	expected.Repos = store.CloneRepos(expected.Repos)
 	for i := range expected.Repos {
 		expected.Repos[i].Name = strings.TrimSpace(expected.Repos[i].Name)
-		expected.Repos[i].Path = strings.TrimSpace(expected.Repos[i].Path)
 	}
 	want, err := json.Marshal(expected)
 	if err != nil {

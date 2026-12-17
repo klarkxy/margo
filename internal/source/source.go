@@ -405,7 +405,7 @@ func PreparePR(ctx context.Context, opts PROptions) (*ReviewInput, func(), error
 		return nil, nil, err
 	}
 	set.Sort()
-	if err := applyExclusions(ctx, abs, set); err != nil {
+	if err := applyExclusions(ctx, input.RepoDir, set); err != nil {
 		cleanup()
 		return nil, nil, err
 	}
@@ -466,7 +466,8 @@ func interdiffAfterRebase(ctx context.Context, dir, remote string, opts PROption
 		return nil, err
 	}
 	oldSet.Sort()
-	if err := applyExclusions(ctx, dir, oldSet); err != nil {
+	// Evaluate linguist-generated against the last reviewed commit, not HeadSHA.
+	if err := applyExclusionsAt(ctx, dir, opts.Since, oldSet); err != nil {
 		return nil, err
 	}
 	oldByPath := make(map[string]*diff.File, len(oldSet.Files))
@@ -593,7 +594,7 @@ func prepareCommittedRange(ctx context.Context, dir, baseSHA, headSHA string, mo
 		return nil, nil, err
 	}
 	set.Sort()
-	if err := applyExclusions(ctx, dir, set); err != nil {
+	if err := applyExclusions(ctx, path, set); err != nil {
 		cleanup()
 		return nil, nil, err
 	}
@@ -817,7 +818,11 @@ var lockfiles = map[string]bool{
 }
 
 func applyExclusions(ctx context.Context, dir string, set *diff.Set) error {
-	generated, err := generatedAttrs(ctx, dir, set.Files)
+	return applyExclusionsAt(ctx, dir, "", set)
+}
+
+func applyExclusionsAt(ctx context.Context, dir, sourceRev string, set *diff.Set) error {
+	generated, err := generatedAttrs(ctx, dir, sourceRev, set.Files)
 	if err != nil {
 		return err
 	}
@@ -844,14 +849,32 @@ func applyExclusions(ctx context.Context, dir string, set *diff.Set) error {
 	return nil
 }
 
-func generatedAttrs(ctx context.Context, dir string, files []*diff.File) (map[string]bool, error) {
+func generatedAttrs(ctx context.Context, dir, sourceRev string, files []*diff.File) (map[string]bool, error) {
+	if sourceRev == "" {
+		return checkGeneratedAttrs(ctx, dir, "", files)
+	}
+	got, err := checkGeneratedAttrs(ctx, dir, sourceRev, files)
+	if err == nil {
+		return got, nil
+	}
+	if !unsupportedCheckAttrSource(err) {
+		return nil, err
+	}
+	return generatedAttrsViaWorktree(ctx, dir, sourceRev, files)
+}
+
+func checkGeneratedAttrs(ctx context.Context, dir, sourceRev string, files []*diff.File) (map[string]bool, error) {
 	out := map[string]bool{}
 	for start := 0; start < len(files); start += 50 {
 		end := start + 50
 		if end > len(files) {
 			end = len(files)
 		}
-		args := []string{"check-attr", "linguist-generated", "--"}
+		args := []string{"check-attr"}
+		if sourceRev != "" {
+			args = append(args, "--source", sourceRev)
+		}
+		args = append(args, "linguist-generated", "--")
 		for _, f := range files[start:end] {
 			args = append(args, f.Path)
 		}
@@ -875,6 +898,61 @@ func generatedAttrs(ctx context.Context, dir string, files []*diff.File) (map[st
 		}
 	}
 	return out, nil
+}
+
+func unsupportedCheckAttrSource(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "unknown option") ||
+		strings.Contains(msg, "unknown switch") ||
+		strings.Contains(msg, "unknown argument")
+}
+
+func generatedAttrsViaWorktree(ctx context.Context, dir, sourceRev string, files []*diff.File) (map[string]bool, error) {
+	cache, err := store.CacheDir()
+	if err != nil {
+		return nil, err
+	}
+	worktrees := filepath.Join(cache, "worktrees")
+	if err := ensurePrivateDir(worktrees); err != nil {
+		return nil, err
+	}
+	label := sourceRev
+	if len(label) > 12 {
+		label = label[:12]
+	}
+	path := filepath.Join(worktrees, fmt.Sprintf("%s-%d-%d-%d", label, time.Now().UnixNano(), os.Getpid(), worktreeSeq.Add(1)))
+	unlock, err := lockRepo(ctx, dir)
+	if err != nil {
+		return nil, err
+	}
+	_, _ = gitRun(ctx, dir, "worktree", "prune")
+	_, wtErr := gitRun(ctx, dir, "worktree", "add", "--detach", path, sourceRev)
+	if wtErr != nil {
+		_ = os.RemoveAll(path)
+		pruneCtx, cancelPrune := context.WithTimeout(context.Background(), 30*time.Second)
+		_, _ = gitRun(pruneCtx, dir, "worktree", "prune")
+		cancelPrune()
+	}
+	unlock()
+	if wtErr != nil {
+		return nil, wtErr
+	}
+	_ = os.Chmod(path, 0o700)
+	defer func() {
+		unlockCleanup, _ := lockRepo(context.Background(), dir)
+		defer unlockCleanup()
+		removeCtx, cancelRemove := context.WithTimeout(context.Background(), 30*time.Second)
+		_, _ = gitRun(removeCtx, dir, "worktree", "remove", "--force", path)
+		cancelRemove()
+		_ = os.RemoveAll(path)
+		pruneCtx, cancelPrune := context.WithTimeout(context.Background(), 30*time.Second)
+		_, _ = gitRun(pruneCtx, dir, "worktree", "prune")
+		cancelPrune()
+	}()
+	return checkGeneratedAttrs(ctx, path, "", files)
 }
 
 func loadRules(ctx context.Context, dir, base string) ([]RuleFile, error) {

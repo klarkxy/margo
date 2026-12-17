@@ -23,7 +23,7 @@ func stopFixture(t *testing.T) (*Model, *fakeClient) {
 	cfg.Watch.Authors = []string{}
 	cfg.Watch.Limits.PerHour = 12
 	cfg.Model = "base"
-	cfg.Repos = []store.RepoConfig{{Name: "example/test", Path: "/saved", WatchMode: store.RepoWatchInclude}}
+	cfg.Repos = []store.RepoConfig{{Name: "example/test", Model: "saved-model", WatchMode: store.RepoWatchInclude}}
 	m, f := phaseBFixture(t, cfg)
 	m.SetConfigSubPage(ConfigSubPublish)
 	return m, f
@@ -36,8 +36,7 @@ func TestStopAutoPostRetainsInvalidAndConcurrentEdits(t *testing.T) {
 	c := &revisionClient{fakeClient: fakeClient{cfg: before, hasCfg: true, status: f.status}, revision: "current", saving: saving, proceed: proceed}
 	m.client = c
 	m.cfgForm.LimitPerHour = "99"
-	m.cfgForm.Repos[0].Path = ""
-	m.editingRepoPaths["example/test"] = true
+	m.cfgForm.Repos[0].Model = ""
 	m.stageConfigEdit()
 	view := ui.NewTester(m.View, 1180, 800)
 	if err := view.Click(m.Text("cfgStopAutoPost")); err != nil {
@@ -64,16 +63,16 @@ func TestStopAutoPostRetainsInvalidAndConcurrentEdits(t *testing.T) {
 	if !reflect.DeepEqual(c.cfgSnapshot(), expected) || m.cfgRevision != "base" || !reflect.DeepEqual(m.cfgBase, expected) {
 		t.Fatal("stop changed something besides watch.auto_post, or failed to adopt the new revision")
 	}
-	if m.cfgForm.WatchAutoPost || !m.cfgDirty || m.cfgForm.LimitPerHour != "99" || m.cfgForm.LimitPerDay != "25" || m.cfgForm.Repos[0].Path != "" || !m.editingRepoPaths["example/test"] || view.HasText(m.Text("cfgApplied")) {
+	if m.cfgForm.WatchAutoPost || !m.cfgDirty || m.cfgForm.LimitPerHour != "99" || m.cfgForm.LimitPerDay != "25" || m.cfgForm.Repos[0].Model != "" || view.HasText(m.Text("cfgApplied")) {
 		t.Fatal("lost draft or implied it had been applied")
 	}
-	m.cfgForm.Repos[0].Path = "/updated"
-	m.finishRepoPathEditByName("example/test")
+	m.cfgForm.Repos[0].Model = "updated-model"
+	m.stageConfigEdit()
 	m.saveForm()
 	waitPhaseB(t, func() bool { return !m.configSaveInFlight() })
 	m.syncConfigFormUI()
 	saved := c.cfgSnapshot()
-	if saved.Watch.AutoPost || saved.Watch.Limits.PerHour != 99 || saved.Watch.Limits.PerDay != 25 || saved.Repos[0].Path != "/updated" || c.postCalls != 0 {
+	if saved.Watch.AutoPost || saved.Watch.Limits.PerHour != 99 || saved.Watch.Limits.PerDay != 25 || saved.Repos[0].Model != "updated-model" || c.postCalls != 0 {
 		t.Fatal("subsequent Apply lost edits, re-enabled auto-post or sent a post")
 	}
 }
@@ -322,7 +321,7 @@ func TestStopAutoPostHTTPNormalization(t *testing.T) {
 	cfg := store.DefaultConfig()
 	cfg.Watch.AutoPost = true
 	cfg.Watch.Authors = []string{}
-	cfg.Repos = []store.RepoConfig{{Name: " Acme/R ", Path: " /saved ", WatchMode: store.RepoWatchInclude}}
+	cfg.Repos = []store.RepoConfig{{Name: " Acme/R ", WatchMode: store.RepoWatchInclude}}
 	if err := store.SaveConfig(cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -358,7 +357,7 @@ func TestStopAutoPostHTTPNormalization(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got.Watch.AutoPost || got.Watch.Authors == nil || got.Watch.Limits.PerHour != cfg.Watch.Limits.PerHour ||
-		len(got.Repos) != 1 || got.Repos[0].Name != "Acme/R" || got.Repos[0].Path != "/saved" {
+		len(got.Repos) != 1 || got.Repos[0].Name != "Acme/R" {
 		t.Fatal("expected only the stop and v2 repository normalization on disk")
 	}
 	if m.cfgRevision != rev || rev == revision || m.cfgBase.Watch.AutoPost || m.cfgForm.WatchAutoPost ||
@@ -410,14 +409,65 @@ func TestStopAutoPostWaitsForExplicitReload(t *testing.T) {
 	}
 }
 
+func TestLegacyConfigNoticesDoNotBlockSaveOrAutoPost(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Model = "base"
+	cfg.Watch.AutoPost = true
+	cfg.Watch.Authors = []string{}
+	cfg.Watch.Limits.PerHour = 12
+	cfg.Repos = []store.RepoConfig{{Name: "example/test", Model: "saved-model", WatchMode: store.RepoWatchInclude}}
+	f := &fakeClient{status: api.Status{Language: "zh", APIVersion: api.APIVersion}, cfg: cfg, hasCfg: true}
+	f.effective = api.EffectiveConfig{Notices: []store.ConfigNotice{
+		{Field: "repos[2]", Code: store.NoticeLegacyPathOnlyRepo, Value: "D:/legacy"},
+		{Field: "routes[0].repos[1]", Code: store.NoticeRoutePathPattern, Value: "D:/workspace/x"},
+	}}
+	m := NewModel(f)
+	m.SetWindowVisible(true)
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.ConfigNotices(); len(got) != 2 || got[0].Code != store.NoticeLegacyPathOnlyRepo || got[1].Code != store.NoticeRoutePathPattern {
+		t.Fatalf("notices = %#v", got)
+	}
+	m.SetActivePage(PageRepos)
+	view := ui.NewTester(m.View, 1180, 900)
+	if !view.HasText(fmt.Sprintf(m.Text("noticeLegacyPathOnlyRepo"), "repos[2]", "D:/legacy")) ||
+		!view.HasText(fmt.Sprintf(m.Text("noticeRoutePathPattern"), "routes[0].repos[1]", "D:/workspace/x")) {
+		t.Fatalf("notices missing from repos page: %q", view.Texts())
+	}
+	// Repos page draft save works with notices present.
+	m.cfgForm.Model = "changed"
+	m.stageConfigEdit()
+	if !m.cfgDirty || len(m.UnknownConfigKeys()) != 0 {
+		t.Fatalf("notices blocked draft: dirty=%t unknown=%v", m.cfgDirty, m.UnknownConfigKeys())
+	}
+	if next, err := m.cfgForm.toConfig(m.cfgBase); err != nil || next.Model != "changed" {
+		t.Fatalf("notices blocked draft save: %+v, %v", next, err)
+	}
+	// Auto-post stop is not blocked by notices.
+	m2, f2 := stopFixture(t)
+	m2.mu.Lock()
+	m2.configNotices = append([]store.ConfigNotice(nil), f.effective.Notices...)
+	m2.mu.Unlock()
+	if m2.ConfigNotices()[0].Code != store.NoticeLegacyPathOnlyRepo {
+		t.Fatal("fixture notices missing")
+	}
+	if err := m2.prepareStopAutoPost()(t.Context()); err != nil {
+		t.Fatalf("notices blocked auto-post stop: %v", err)
+	}
+	if f2.cfgSnapshot().Watch.AutoPost {
+		t.Fatal("stop did not persist")
+	}
+}
+
 func TestBlockedAutoPostSwitchClearsRepoOptIns(t *testing.T) {
 	for _, globalOn := range []bool{false, true} {
 		t.Run(fmt.Sprintf("global=%t", globalOn), func(t *testing.T) {
 			cfg := store.DefaultConfig()
 			cfg.Watch.AutoPost = globalOn
 			cfg.Repos = []store.RepoConfig{
-				{Name: "example/optin", Path: "/optin", WatchMode: store.RepoWatchInclude, AutoPost: boolPtr(true)},
-				{Name: "example/optout", Path: "/optout", WatchMode: store.RepoWatchInclude, AutoPost: boolPtr(false)},
+				{Name: "example/optin", WatchMode: store.RepoWatchInclude, AutoPost: boolPtr(true)},
+				{Name: "example/optout", WatchMode: store.RepoWatchInclude, AutoPost: boolPtr(false)},
 			}
 			m, f := phaseBFixture(t, cfg)
 			m.SetConfigSubPage(ConfigSubPublish)
@@ -456,9 +506,9 @@ func TestStopAutoPostDisablesRepoOptInsAndPreservesOptOuts(t *testing.T) {
 	cfg.Watch.AutoPost = false
 	cfg.Watch.Limits.PerHour = 12
 	cfg.Repos = []store.RepoConfig{
-		{Name: "example/optin", Path: "/optin", WatchMode: store.RepoWatchInclude, AutoPost: boolPtr(true)},
-		{Name: "example/optout", Path: "/optout", WatchMode: store.RepoWatchInclude, AutoPost: boolPtr(false)},
-		{Name: "example/inherit", Path: "/inherit", WatchMode: store.RepoWatchInclude},
+		{Name: "example/optin", WatchMode: store.RepoWatchInclude, AutoPost: boolPtr(true)},
+		{Name: "example/optout", WatchMode: store.RepoWatchInclude, AutoPost: boolPtr(false)},
+		{Name: "example/inherit", WatchMode: store.RepoWatchInclude},
 	}
 	m, f := phaseBFixture(t, cfg)
 	m.SetConfigSubPage(ConfigSubPublish)

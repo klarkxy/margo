@@ -3,7 +3,6 @@ package store
 import (
 	"fmt"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 )
@@ -80,10 +79,7 @@ func validateConcreteModelSelection(cfg Config, model string) error {
 }
 
 func sameRepoConfigSlot(a, b RepoConfig) bool {
-	if RepoKey(a.Name) != "" && RepoKey(b.Name) != "" {
-		return RepoKey(a.Name) == RepoKey(b.Name)
-	}
-	return a.Path != "" && b.Path != "" && filepath.Clean(a.Path) == filepath.Clean(b.Path)
+	return RepoKey(a.Name) != "" && RepoKey(a.Name) == RepoKey(b.Name)
 }
 
 // ValidateModelTransition rejects newly broken references while allowing repair of legacy configurations.

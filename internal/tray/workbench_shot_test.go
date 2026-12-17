@@ -78,6 +78,10 @@ func TestWorkbenchShots(t *testing.T) {
 	}}
 	cfg.Repos = append(cfg.Repos, store.RepoConfig{Name: "klarkxy/ds-dot", WatchMode: store.RepoWatchInclude})
 	f.cfg = cfg
+	f.effective = api.EffectiveConfig{Notices: []store.ConfigNotice{
+		{Field: "repos[2]", Code: store.NoticeLegacyPathOnlyRepo, Value: "D:/legacy/app"},
+		{Field: "routes[0].repos[1]", Code: store.NoticeRoutePathPattern, Value: "D:/workspace/app"},
+	}}
 	f.providerStatuses = []api.ProviderStatus{{Name: "magpie", Protocol: llm.ProtocolOpenAIResponses, BaseURL: cfg.Providers[0].BaseURL, KeySource: "magpie"}}
 	f.providerModels = map[string][]llm.ProviderModel{"magpie": {{ID: "klarkxy/deepseek-v4.1-flash", ContextWindow: 131072}, {ID: "qwen3-coder", ContextWindow: 262144}}}
 	usage := llm.Usage{UncachedInput: 50000, CacheRead: 150000, Output: 40000}
@@ -207,7 +211,7 @@ func TestWorkbenchShots(t *testing.T) {
 	shot("config", 740, 740)
 
 	f.cfg.Watch.Owners = []string{"klarkxy"}
-	f.cfg.Repos = []store.RepoConfig{{Name: "klarkxy/margo", Watch: true, Model: "local", Effort: "high"}, {Name: " Klarkxy/Margo ", WatchMode: store.RepoWatchExclude, Path: "/work/margo"}}
+	f.cfg.Repos = []store.RepoConfig{{Name: "klarkxy/margo", Watch: true, Model: "local", Effort: "high"}, {Name: " Klarkxy/Margo ", WatchMode: store.RepoWatchExclude}}
 	m = NewModel(f)
 	m.SetActivePage(PageRepos)
 	m.SetWindowVisible(true)

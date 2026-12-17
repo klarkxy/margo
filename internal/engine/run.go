@@ -6,6 +6,7 @@ import (
 
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/policy"
+	"github.com/klarkxy/margo/internal/runner"
 	"github.com/klarkxy/margo/internal/source"
 	"github.com/klarkxy/margo/internal/state"
 	"github.com/klarkxy/margo/internal/store"
@@ -240,9 +241,9 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 	}
 
 	if e.haveConfig {
-		for _, repo := range e.cfg.Repos {
-			if repo.Path != "" {
-				source.PruneWorktrees(ctx, repo.Path)
+		if dirs, err := runner.CachedRepoDirs(); err == nil {
+			for _, dir := range dirs {
+				source.PruneWorktrees(ctx, dir)
 			}
 		}
 	}

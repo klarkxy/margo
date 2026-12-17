@@ -81,8 +81,8 @@ func TestEngineTokenBudgetRepoBlocksOnlyTargetRepo(t *testing.T) {
 	h.cfg.Concurrency = 1
 	h.cfg.Watch.Debounce = "1ms"
 	h.cfg.Repos = []store.RepoConfig{
-		{Name: "o/r1", Path: t.TempDir(), Watch: true, TokensPerDay: 1000},
-		{Name: "o/r2", Path: t.TempDir(), Watch: true},
+		{Name: "o/r1", Watch: true, TokensPerDay: 1000},
+		{Name: "o/r2", Watch: true},
 	}
 	h.watcher.results = []watch.Result{
 		{Me: "me", Outcome: &watch.PollOutcome{}, Repos: []watch.RepoPulls{

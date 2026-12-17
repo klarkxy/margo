@@ -67,7 +67,6 @@ func (h *Handler) registerWatch() {
 		next := *update.Config
 		for i := range next.Repos {
 			next.Repos[i].Name = strings.TrimSpace(next.Repos[i].Name)
-			next.Repos[i].Path = strings.TrimSpace(next.Repos[i].Path)
 		}
 		if issues := store.ValidateConfigDraft(next); len(issues) > 0 {
 			writeConfigIssues(w, issues)

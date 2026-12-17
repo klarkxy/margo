@@ -110,28 +110,15 @@ func (m *Model) ensureRepoConfig(row repoRow) *store.RepoConfig {
 }
 
 func (m *Model) applyRepoWatchMode(repo *store.RepoConfig, modeIdx int) {
-	repoKey := strings.ToLower(strings.TrimSpace(repo.Name))
 	switch modeIdx {
 	case 1:
 		repo.SetWatchMode(store.RepoWatchInclude)
-		if !m.cfgForm.repoNeedsPath(*repo) && !m.editingRepoPaths[repoKey] {
-			m.stageConfigEdit()
-		} else {
-			if m.editingRepoPaths == nil {
-				m.editingRepoPaths = map[string]bool{}
-			}
-			m.editingRepoPaths[repoKey] = true
-			m.markConfigEdited()
-		}
 	case 2:
 		repo.SetWatchMode(store.RepoWatchExclude)
-		delete(m.editingRepoPaths, repoKey)
-		m.stageConfigEdit()
 	default:
 		repo.SetWatchMode(store.RepoWatchInherit)
-		delete(m.editingRepoPaths, repoKey)
-		m.stageConfigEdit()
 	}
+	m.stageConfigEdit()
 }
 
 // Keep original config indices so edits on filtered rows target the same repository.

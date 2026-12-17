@@ -481,6 +481,41 @@ func TestPreparePRFetchesPullRefAndUsesRangeWorktree(t *testing.T) {
 	}
 }
 
+func TestPreparePRGeneratedAttrsComeFromReviewedCommit(t *testing.T) {
+	store.IsolateUserDirsForTest(t)
+	origin := initRepo(t)
+	writeFile(t, origin, "other.go", "package main\n\nfunc other() int { return 1 }\n")
+	runGit(t, origin, "add", ".")
+	runGit(t, origin, "commit", "-m", "base")
+	base := gitOutput(t, origin, "rev-parse", "HEAD")
+	writeFile(t, origin, ".gitattributes", "gen.go linguist-generated\n")
+	writeFile(t, origin, "gen.go", "package main\n\nfunc generated() int { return 2 }\n")
+	writeFile(t, origin, "other.go", "package main\n\nfunc other() int { return 3 }\n")
+	runGit(t, origin, "add", ".")
+	runGit(t, origin, "commit", "-m", "head")
+	head := gitOutput(t, origin, "rev-parse", "HEAD")
+	runGit(t, origin, "update-ref", "refs/pull/1/head", head)
+	runGit(t, origin, "reset", "--hard", base)
+	clone := cloneRepo(t, origin)
+	writeFile(t, clone, ".gitattributes", "other.go linguist-generated\n")
+
+	input, cleanup, err := PreparePR(context.Background(), PROptions{RepoDir: clone, Remote: "origin", PR: &PRRef{Owner: "o", Repo: "r", Number: 1}, HeadSHA: head, BaseSHA: base})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	byPath := map[string]*diff.File{}
+	for _, f := range input.Diff.Files {
+		byPath[f.Path] = f
+	}
+	if byPath["gen.go"] == nil || byPath["gen.go"].ExcludedReason != "generated" {
+		t.Fatalf("gen.go was not excluded as generated: %#v", byPath["gen.go"])
+	}
+	if byPath["other.go"] == nil || byPath["other.go"].ExcludedReason != "" {
+		t.Fatalf("other.go inherited the main checkout's uncommitted attributes: %#v", byPath["other.go"])
+	}
+}
+
 func TestPreparePRRejectsChangedHead(t *testing.T) {
 	clone, base, head := prFixture(t)
 	pr := &PRRef{Owner: "o", Repo: "r", Number: 1}
@@ -942,6 +977,51 @@ func TestPreparePRIncrementalAfterMergeOfNewBase(t *testing.T) {
 	reviewed := input.Diff.Reviewed()
 	if len(reviewed) != 1 || reviewed[0].Path != "a.go" {
 		t.Fatalf("changed files %#v, want only a.go", reviewed)
+	}
+}
+
+func TestPreparePRRebaseKeepsPreviouslyGeneratedUnreviewedFile(t *testing.T) {
+	store.IsolateUserDirsForTest(t)
+	origin := initRepo(t)
+	writeFile(t, origin, "keep.go", "package keep\n\nfunc keep() int { return 1 }\n")
+	runGit(t, origin, "add", ".")
+	runGit(t, origin, "commit", "-m", "base")
+	mb1 := gitOutput(t, origin, "rev-parse", "HEAD")
+	writeFile(t, origin, ".gitattributes", "gen.go linguist-generated\n")
+	writeFile(t, origin, "gen.go", "package gen\n\nfunc generated() int { return 1 }\n")
+	writeFile(t, origin, "keep.go", "package keep\n\nfunc keep() int { return 2 }\n")
+	runGit(t, origin, "add", ".")
+	runGit(t, origin, "commit", "-m", "pr with generated file")
+	head1 := gitOutput(t, origin, "rev-parse", "HEAD")
+	runGit(t, origin, "branch", "keep-since", head1)
+	runGit(t, origin, "reset", "--hard", mb1)
+	writeFile(t, origin, "extra.go", "package extra\n\nfunc extra() int { return 1 }\n")
+	runGit(t, origin, "add", ".")
+	runGit(t, origin, "commit", "-m", "base advances")
+	base := gitOutput(t, origin, "rev-parse", "HEAD")
+	writeFile(t, origin, "gen.go", "package gen\n\nfunc generated() int { return 1 }\n")
+	writeFile(t, origin, "keep.go", "package keep\n\nfunc keep() int { return 2 }\n")
+	runGit(t, origin, "add", ".")
+	runGit(t, origin, "commit", "-m", "rebased without generated attr")
+	head2 := gitOutput(t, origin, "rev-parse", "HEAD")
+	runGit(t, origin, "update-ref", "refs/pull/1/head", head2)
+	runGit(t, origin, "reset", "--hard", base)
+	clone := cloneRepo(t, origin)
+
+	input, cleanup := preparePRForTest(t, clone, base, head2, head1, mb1)
+	defer cleanup()
+	if input.FullReason != "" || input.IncrementalReason == "" {
+		t.Fatalf("full=%q incremental=%q", input.FullReason, input.IncrementalReason)
+	}
+	reviewed := map[string]bool{}
+	for _, f := range input.Diff.Reviewed() {
+		reviewed[f.Path] = true
+	}
+	if !reviewed["gen.go"] {
+		t.Fatalf("previously generated unreviewed file was dropped after rebase: %#v", reviewed)
+	}
+	if reviewed["keep.go"] {
+		t.Fatalf("unchanged reviewed file was reopened after rebase: %#v", reviewed)
 	}
 }
 

@@ -81,6 +81,10 @@ func runConfigValidate(args []string) int {
 	if unknownErr != nil {
 		problems = append(problems, problem{Path: "", Message: fmt.Sprintf("invalid JSON: %v", unknownErr)})
 	}
+	notices, noticeErr := store.LegacyConfigNotices(data)
+	if noticeErr != nil {
+		notices = []store.ConfigNotice{}
+	}
 	cfg, err := store.LoadConfig()
 	if err != nil {
 		problems = append(problems, problem{Path: "", Message: err.Error()})
@@ -98,7 +102,7 @@ func runConfigValidate(args []string) int {
 		problems = append(problems, problem{Path: key.Path, Message: message, Suggestion: key.Suggestion})
 	}
 	if *jsonOut {
-		out, _ := json.Marshal(map[string]any{"valid": len(problems) == 0, "problems": problems})
+		out, _ := json.Marshal(map[string]any{"valid": len(problems) == 0, "problems": problems, "notices": notices})
 		fmt.Println(string(out))
 	} else {
 		for _, p := range problems {
@@ -106,6 +110,16 @@ func runConfigValidate(args []string) int {
 				fmt.Printf("%s: %s\n", p.Path, p.Message)
 			} else {
 				fmt.Println(p.Message)
+			}
+		}
+		for _, notice := range notices {
+			switch notice.Code {
+			case store.NoticeLegacyPathOnlyRepo:
+				fmt.Printf("note: %s: repository entry identified only by local path %q is ignored; Margo manages clones by owner/repo, so its model/effort settings no longer apply\n", notice.Field, notice.Value)
+			case store.NoticeRoutePathPattern:
+				fmt.Printf("note: %s: %q is a local path; it matches only local margo review, not PR reviews\n", notice.Field, notice.Value)
+			case store.NoticeInvalidRepoPattern:
+				fmt.Printf("note: %s: %q is not a valid repository pattern; use owner/repo or owner/*\n", notice.Field, notice.Value)
 			}
 		}
 		if len(problems) == 0 {

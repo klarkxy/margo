@@ -222,7 +222,7 @@ func (m *Model) configChange(key string, b *configForm) draftChange {
 			clear(m.routeEditing)
 		})
 	case "repos":
-		return group("cfgReposSec", b.Repos, f.Repos, func() { f.Repos = store.CloneRepos(b.Repos); clear(f.RepoTokenInputs); clear(m.editingRepoPaths) })
+		return group("cfgReposSec", b.Repos, f.Repos, func() { f.Repos = store.CloneRepos(b.Repos); clear(f.RepoTokenInputs) })
 	}
 	return m.repoChange(key, b.Repos)
 }
@@ -254,7 +254,6 @@ func (m *Model) configGroupSummary(group any) string {
 		for _, repo := range v {
 			var extras []string
 			for _, s := range []string{
-				repo.Path,
 				repo.Model,
 				repo.Effort,
 				repo.Intensity,
@@ -375,7 +374,7 @@ func (m *Model) repoChange(key string, before []store.RepoConfig) draftChange {
 			undo: func() {
 				r.TokensPerDay = 0
 				delete(f.RepoTokenInputs, name)
-				if r.EffectiveWatchMode() == store.RepoWatchInherit && strings.TrimSpace(r.Path) == "" && !r.HasReviewOverrides() {
+				if r.EffectiveWatchMode() == store.RepoWatchInherit && !r.HasReviewOverrides() {
 					m.deleteRepoRule(z)
 				}
 			},
@@ -397,8 +396,6 @@ func (m *Model) repoChange(key string, before []store.RepoConfig) draftChange {
 	switch part {
 	case "name":
 		return change("cfgReposSec", old.Name, r.Name, func() { r.Name = old.Name })
-	case "path":
-		return change("cfgRepoPath", old.Path, r.Path, func() { r.Path = old.Path; delete(m.editingRepoPaths, name) })
 	case "model":
 		return change("repoModelLabel", old.Model, r.Model, func() { r.Model = old.Model })
 	case "effort":
@@ -470,7 +467,6 @@ func (m *Model) repoChange(key string, before []store.RepoConfig) draftChange {
 	case "watch":
 		return change("cfgWho", old.EffectiveWatchMode(), r.EffectiveWatchMode(), func() {
 			r.Watch, r.WatchMode = old.Watch, old.WatchMode
-			delete(m.editingRepoPaths, name)
 		})
 	}
 	return draftChange{title: key}

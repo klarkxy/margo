@@ -64,22 +64,18 @@ func draftRepos(base, edited []store.RepoConfig) []store.RepoConfig {
 		return out
 	}
 	// Repair may combine fields from several rows or rename a repository.
-	// Path-only entries have no key at all. Preserve selected literals rather
-	// than choosing an arbitrary source row by name, and trim new input.
-	names, paths := make(map[string]bool, len(base)), make(map[string]bool, len(base))
+	// Preserve selected literals rather than choosing an arbitrary source row
+	// by name, and trim new input.
+	names := make(map[string]bool, len(base))
 	timeouts, idleTimeouts := make(map[string]bool, len(base)), make(map[string]bool, len(base))
 	for _, repo := range base {
 		names[repo.Name] = true
-		paths[repo.Path] = true
 		timeouts[repo.Timeout] = true
 		idleTimeouts[repo.IdleTimeout] = true
 	}
 	for i, repo := range out {
 		if !names[repo.Name] {
 			out[i].Name = strings.TrimSpace(repo.Name)
-		}
-		if !paths[repo.Path] {
-			out[i].Path = strings.TrimSpace(repo.Path)
 		}
 		if !timeouts[repo.Timeout] {
 			out[i].Timeout = strings.TrimSpace(repo.Timeout)
@@ -179,9 +175,6 @@ func changedRepoFields(before, after []store.RepoConfig) []string {
 		}
 		last = i
 		old := before[i]
-		if old.Path != repo.Path {
-			fields = append(fields, prefix+".path")
-		}
 		if old.Name != repo.Name {
 			fields = append(fields, prefix+".name")
 		}

@@ -165,22 +165,16 @@ func (m *Model) addRepoDraft() error {
 		m.repoQuery = name
 	} else {
 		r := store.RepoConfig{Name: name}
-		if f.newRepoNeedsPath(name) {
-			r.Path = strings.TrimSpace(f.NewRepoPath)
-		}
 		switch f.NewRepoMode {
 		case 1:
 			r.SetWatchMode(store.RepoWatchInclude)
 		case 2:
 			r.SetWatchMode(store.RepoWatchExclude)
 		}
-		if f.repoNeedsPath(r) {
-			return fmt.Errorf("%s", m.Text("cfgRepoPathNeeded"))
-		}
 		f.Repos = append(f.Repos, r)
 		m.stageConfigEdit()
 	}
-	f.NewRepoName, f.NewRepoPath, f.NewRepoMode = "", "", 0
+	f.NewRepoName, f.NewRepoMode = "", 0
 	m.manualRepoOpen = false
 	return nil
 }
@@ -188,7 +182,7 @@ func (m *Model) addRepoDraft() error {
 // The selected source for each field is explicit; no first/last winner.
 // watch_mode and the legacy watch bit are one logical field.
 type repoChoices struct {
-	Name, Mode, Path, Model, Effort                                         int
+	Name, Mode, Model, Effort                                               int
 	Intensity, Plan, Timeout, IdleTimeout, Language, TokensPerDay, AutoPost int
 	Rename                                                                  string
 }
@@ -221,7 +215,6 @@ func (m *Model) conflictEditor(c *ui.Context, pal palette, name string, ids []in
 		}
 		column("name", &choice.Name, func(r store.RepoConfig) string { return r.Name })
 		column("watch", &choice.Mode, func(r store.RepoConfig) string { return r.EffectiveWatchMode() })
-		column("path", &choice.Path, func(r store.RepoConfig) string { return r.Path })
 		column("model", &choice.Model, func(r store.RepoConfig) string { return r.Model })
 		column("effort", &choice.Effort, func(r store.RepoConfig) string { return r.Effort })
 		optionalColumn := func(label string, selected *int, value func(store.RepoConfig) string) {
@@ -259,7 +252,7 @@ func (m *Model) conflictEditor(c *ui.Context, pal palette, name string, ids []in
 			}
 			return "false"
 		})
-		ready := choice.Name != 0 && choice.Mode != 0 && choice.Path != 0 && choice.Model != 0 && choice.Effort != 0 &&
+		ready := choice.Name != 0 && choice.Mode != 0 && choice.Model != 0 && choice.Effort != 0 &&
 			choice.Intensity != 0 && choice.Plan != 0 && choice.Timeout != 0 && choice.IdleTimeout != 0 && choice.Language != 0 && choice.TokensPerDay != 0 && choice.AutoPost != 0
 		if ready && uiButtonSmall(c, m.Text("repoResolve"), btnPrimary).Clicked() {
 			commit = func() { m.resolveRepoConflict(ids, *choice) }
@@ -278,7 +271,6 @@ func (m *Model) resolveRepoConflict(ids []int, choice repoChoices) {
 	}
 	r := store.RepoConfig{
 		Name:         repos[pick(choice.Name)].Name,
-		Path:         repos[pick(choice.Path)].Path,
 		Model:        repos[pick(choice.Model)].Model,
 		Effort:       repos[pick(choice.Effort)].Effort,
 		Intensity:    repos[pick(choice.Intensity)].Intensity,
@@ -325,10 +317,8 @@ func (m *Model) repoNameRepair(c *ui.Context, pal palette, idx int) func() {
 				stage = func() {
 					f.Repos[idx].Name = name
 					delete(m.repoChoices, key)
-					delete(m.editingRepoPaths, key)
 					delete(m.repoMoreOpen, key)
 					delete(f.RepoTokenInputs, key)
-					delete(m.cfgActiveFields, "repo.path."+key)
 					m.clearRepoQuery()
 					m.stageConfigEdit()
 				}

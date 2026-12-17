@@ -520,6 +520,7 @@ func (c *Client) Config(ctx context.Context) (ConfigSnapshot, error) {
 type EffectiveConfig struct {
 	Settings    []store.EffectiveSetting `json:"settings"`
 	UnknownKeys []store.UnknownKey       `json:"unknown_keys"`
+	Notices     []store.ConfigNotice     `json:"notices"`
 }
 
 func (c *Client) ConfigEffective(ctx context.Context) (EffectiveConfig, error) {

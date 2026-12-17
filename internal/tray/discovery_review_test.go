@@ -179,31 +179,6 @@ func TestDiscoveryStagedFilterAndKnownTotal(t *testing.T) {
 	}
 }
 
-func TestDiscoveryRemoveFocusedRule(t *testing.T) {
-	for _, undo := range []bool{false, true} {
-		m := NewModel(&fakeClient{})
-		m.cfgForm.Repos = []store.RepoConfig{{Name: "o/first", WatchMode: "include"}, {Name: "o/second", Path: "next"}}
-		for i, r := range m.cfgForm.Repos {
-			m.cfgActiveFields["repo.path."+r.Name] = &cfgFieldEdit{value: &m.cfgForm.Repos[i].Path, start: r.Path, commit: func() { t.Error("shifted path committed") }}
-		}
-		if undo {
-			m.undoMode(repoRows(m.cfgForm, nil)[0], store.RepoWatchInherit)
-		} else {
-			r := m.cfgForm.Repos[0]
-			m.removeRepo = &r
-			v := ui.NewTester(m.configConfirmDialog, 780, 640)
-			if err := v.Click(m.Text("cfgDelete")); err != nil {
-				t.Fatal(err)
-			}
-			v.Frame()
-		}
-		if len(m.cfgForm.Repos) != 1 || m.cfgActiveFields["repo.path.o/first"] != nil || m.cfgActiveFields["repo.path.o/second"].value != &m.cfgForm.Repos[0].Path {
-			t.Fatalf("stale focused field, undo %t", undo)
-		}
-		m.flushUnmountedCfgFields()
-	}
-}
-
 func TestDiscoveryErrorsAndRefreshLifecycle(t *testing.T) {
 	for _, lang := range []string{"zh", "ja", "en"} {
 		m := NewModel(&fakeClient{})

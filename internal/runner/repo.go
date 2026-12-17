@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
 
@@ -194,34 +193,48 @@ func ensureCachedRepoClone(ctx context.Context, owner, repo string) (string, err
 	return dir, nil
 }
 
-func ResolveRepoDir(ctx context.Context, cfg store.Config, owner, repo string) (string, error) {
-	dir, _, err := resolveRepoAndRemote(ctx, cfg, owner, repo)
-	return dir, err
-}
-
 func resolveRepoAndRemote(ctx context.Context, cfg store.Config, owner, repo string) (string, string, error) {
 	if !validGitHubName(owner) || !validGitHubName(repo) {
 		return "", "", fmt.Errorf("invalid GitHub owner or repo name %q", owner+"/"+repo)
 	}
-	name := owner + "/" + repo
-	entry := FindRepoEntryByName(cfg, owner, repo)
-	if entry != nil && strings.TrimSpace(entry.Path) != "" {
-		return entry.Path, "", nil
+	dir, err := ensureCachedRepoClone(ctx, owner, repo)
+	return dir, "origin", err
+}
+
+func CachedRepoDirs() ([]string, error) {
+	cache, err := store.CacheDir()
+	if err != nil {
+		return nil, err
 	}
-	cwd, err := os.Getwd()
-	if err == nil {
-		if remote, err := MatchingRemote(ctx, cwd, owner, repo); err == nil {
-			return cwd, remote, nil
+	root := filepath.Join(cache, "repos")
+	owners, err := os.ReadDir(root)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, owner := range owners {
+		if !owner.IsDir() {
+			continue
+		}
+		ownerDir := filepath.Join(root, owner.Name())
+		repos, err := os.ReadDir(ownerDir)
+		if err != nil {
+			continue
+		}
+		for _, repo := range repos {
+			if !repo.IsDir() {
+				continue
+			}
+			dir := filepath.Join(ownerDir, repo.Name())
+			if st, err := os.Stat(filepath.Join(dir, ".git")); err == nil && st.IsDir() {
+				out = append(out, dir)
+			}
 		}
 	}
-	if cfg.Watch.HasOwner(owner) {
-		dir, err := ensureCachedRepoClone(ctx, owner, repo)
-		return dir, "", err
-	}
-	if entry != nil && strings.TrimSpace(entry.Path) == "" {
-		return "", "", fmt.Errorf("config.json repos entry for %s has an empty path", name)
-	}
-	return "", "", fmt.Errorf("no local clone for %s; add it to config.json repos or run margo pr from that clone", name)
+	return out, nil
 }
 
 func GitTopLevel(ctx context.Context, dir string) (string, error) {
@@ -243,24 +256,6 @@ func GitTopLevel(ctx context.Context, dir string) (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
-func canonicalRepoPath(path string) string {
-	if abs, err := filepath.Abs(path); err == nil {
-		path = abs
-	}
-	path = filepath.Clean(path)
-	if evaluated, err := filepath.EvalSymlinks(path); err == nil {
-		path = filepath.Clean(evaluated)
-	}
-	if runtime.GOOS == "windows" {
-		path = strings.ToLower(path)
-	}
-	return path
-}
-
-func SameRepoPath(a, b string) bool {
-	return canonicalRepoPath(a) == canonicalRepoPath(b)
-}
-
 func SplitRepoName(name string) (string, string, bool) {
 	owner, repo, ok := strings.Cut(strings.TrimSpace(name), "/")
 	if !ok || owner == "" || repo == "" || strings.Contains(repo, "/") {
@@ -279,34 +274,26 @@ func ResolveLocalRepoIdentity(ctx context.Context, cfg store.Config, dir string)
 	usable := func(name string) bool {
 		return store.RepoKey(name) == "" || (store.ValidRepoName(name) && len(index[store.RepoKey(name)]) == 1)
 	}
-	for i := range cfg.Repos {
-		if usable(cfg.Repos[i].Name) && cfg.Repos[i].Path != "" && SameRepoPath(cfg.Repos[i].Path, top) {
-			matched = &cfg.Repos[i]
-			break
-		}
-	}
 	remotes, err := GitRemoteEntries(ctx, top)
 	if err != nil {
 		return nil, "", "", err
 	}
-	if matched == nil {
-		for i := range cfg.Repos {
-			if !usable(cfg.Repos[i].Name) {
-				continue
-			}
-			owner, repo, ok := SplitRepoName(cfg.Repos[i].Name)
-			if !ok {
-				continue
-			}
-			for _, remote := range remotes {
-				if gh.MatchRemote(remote.URL, owner, repo) {
-					matched = &cfg.Repos[i]
-					break
-				}
-			}
-			if matched != nil {
+	for i := range cfg.Repos {
+		if !usable(cfg.Repos[i].Name) {
+			continue
+		}
+		owner, repo, ok := SplitRepoName(cfg.Repos[i].Name)
+		if !ok {
+			continue
+		}
+		for _, remote := range remotes {
+			if gh.MatchRemote(remote.URL, owner, repo) {
+				matched = &cfg.Repos[i]
 				break
 			}
+		}
+		if matched != nil {
+			break
 		}
 	}
 	repoName := ""
