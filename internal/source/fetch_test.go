@@ -2,6 +2,7 @@ package source
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -153,11 +154,33 @@ func TestGitFetchAbortsAStalledTransfer(t *testing.T) {
 	useFetchTimings(t, 30*time.Second, 1000, 1)
 
 	started := time.Now()
-	if _, err := gitFetch(context.Background(), dir, "fetch", "--no-tags", "origin"); err == nil {
+	_, err := gitFetch(context.Background(), dir, "fetch", "--no-tags", "origin")
+	if err == nil {
 		t.Fatal("a transfer that stalls below the low-speed limit must be aborted")
 	}
 	if elapsed := time.Since(started); elapsed >= 30*time.Second {
 		t.Fatalf("the low-speed abort did not stop the transfer before the fetch timeout: %s", elapsed)
+	}
+	if !gitx.IsTransient(err) {
+		t.Fatalf("a low-speed abort must be transient so the policy layer retries it, got %v", err)
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("a transient fetch failure must not carry the context.DeadlineExceeded sentinel: %v", err)
+	}
+}
+
+func TestStalledTransferMatchesOnlyTheLowSpeedAbort(t *testing.T) {
+	if !stalledTransfer("fatal: unable to access 'http://127.0.0.1/repo.git/': Operation too slow. Less than 1000 bytes/sec transferred the last 60 seconds") {
+		t.Fatal("the libcurl low-speed message must be recognized")
+	}
+	for _, message := range []string{
+		"fatal: repository 'https://github.com/o/r.git/' not found",
+		"error: pathspec 'missing' did not match any file",
+		"",
+	} {
+		if stalledTransfer(message) {
+			t.Fatalf("%q must not be read as a stalled transfer", message)
+		}
 	}
 }
 
