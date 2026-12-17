@@ -116,11 +116,25 @@ func IsTransientOutput(output string) bool {
 	if permanentHTTP4xx.MatchString(s) {
 		return false
 	}
+	// Permanent failures that the positive list below would otherwise match.
+	// Certificate errors arrive with a "schannel:", "tls:" or "ssl " prefix,
+	// so they have to be rejected before the transient keywords run.
 	for _, needle := range []string{
 		"repository not found",
 		"permission denied",
 		"access denied",
 		"forbidden",
+		"ssl certificate problem",
+		"certificate verify failed",
+		"certificate has expired",
+		"server certificate verification failed",
+		"failed to verify certificate",
+		"x509: certificate",
+		"no alternative certificate subject name",
+		"sec_e_untrusted_root",
+		"sec_e_cert_expired",
+		"sec_e_wrong_principal",
+		"crypt_e_revoked",
 	} {
 		if strings.Contains(s, needle) {
 			return false
@@ -142,6 +156,18 @@ func IsTransientOutput(output string) bool {
 		"network is unreachable",
 		"connection timed out",
 		"operation timed out",
+		"ssl connection timeout",
+		"connection timeout",
+		"connection time-out",
+		"resolving timed out",
+		"timeout was reached",
+		"operation too slow",
+		"ssl connect error",
+		"tls connect error",
+		"recv failure",
+		"send failure",
+		"empty reply from server",
+		"http/2 stream",
 		"failed to connect",
 		"ssl_",
 		"tls_",
