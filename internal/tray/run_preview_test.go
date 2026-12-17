@@ -45,6 +45,7 @@ func TestRunPreviewMatchesResolverPerField(t *testing.T) {
 			Effort:      previewField{Value: run.Effort, Source: run.EffortSource},
 			Plan:        previewField{Value: run.Plan, Source: run.PlanSource},
 			Intensity:   previewField{Value: run.Intensity, Source: run.IntensitySource},
+			Language:    previewField{Value: run.Language, Source: run.LanguageSource},
 			Timeout:     previewField{Value: run.Timeout.String(), Source: run.TimeoutSource},
 			IdleTimeout: previewField{Value: run.IdleTimeout.String(), Source: run.IdleSource},
 			JobTimeout:  previewField{Value: watch.JobTimeout.String(), Source: "config"},
@@ -231,5 +232,73 @@ func TestRunPreviewRebindsPointerIdentitiesAndIndices(t *testing.T) {
 	got, err := resolveRunPreview(store.Config{Model: "global"}, old)
 	if err != nil || got.Model.Value != "global" || got.Effort.Source != "default" {
 		t.Fatalf("removed overrides survived: %+v, %v", got, err)
+	}
+}
+
+func TestRunPreviewRepoLevelOverridesAndMasking(t *testing.T) {
+	cfg := store.Config{
+		Model:       "global",
+		Effort:      "low",
+		Intensity:   store.IntensityLight,
+		Plan:        "survey",
+		Timeout:     "20m",
+		IdleTimeout: "2m",
+		Language:    "en",
+		Repos: []store.RepoConfig{{
+			Name:        "org/app",
+			Model:       "repo-model",
+			Effort:      "high",
+			Intensity:   store.IntensityHeavy,
+			Plan:        "groups",
+			Timeout:     "10m",
+			IdleTimeout: "5m",
+			Language:    "ja",
+		}},
+	}
+	got, err := resolveRunPreview(cfg, store.RunScope{RepoName: "org/app"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSrc := "repos[0] (org/app)"
+	if got.Model != (previewField{Value: "repo-model", Source: wantSrc}) ||
+		got.Effort != (previewField{Value: "high", Source: wantSrc}) ||
+		got.Intensity != (previewField{Value: store.IntensityHeavy, Source: wantSrc}) ||
+		got.Plan != (previewField{Value: "groups", Source: wantSrc}) ||
+		got.Timeout != (previewField{Value: "10m0s", Source: wantSrc}) ||
+		got.IdleTimeout != (previewField{Value: "5m0s", Source: wantSrc}) ||
+		got.Language != (previewField{Value: "ja", Source: wantSrc}) {
+		t.Fatalf("repo overrides not attributed: %+v", got)
+	}
+
+	// Without repo context, every repo-overridden field must be masked with previewRepo.
+	masked, err := resolveRunPreview(cfg, store.RunScope{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, f := range map[string]previewField{
+		"model":        masked.Model,
+		"effort":       masked.Effort,
+		"intensity":    masked.Intensity,
+		"plan":         masked.Plan,
+		"timeout":      masked.Timeout,
+		"idle_timeout": masked.IdleTimeout,
+		"language":     masked.Language,
+	} {
+		if f.Unknown != "previewRepo" {
+			t.Errorf("%s not masked with previewRepo: %+v", name, f)
+		}
+	}
+
+	// runPreviewRows includes review language.
+	m := &Model{status: api.Status{Language: "en"}}
+	rows := m.runPreviewRows(got)
+	foundLang := false
+	for _, r := range rows {
+		if r.label == m.Text("runPreviewLanguage") && r.value == "ja" {
+			foundLang = true
+		}
+	}
+	if !foundLang {
+		t.Fatalf("runPreviewRows missing language row: %+v", rows)
 	}
 }

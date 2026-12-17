@@ -7,11 +7,13 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"slices"
 	"syscall"
 	"time"
 
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/serve"
+	"github.com/klarkxy/margo/internal/store"
 )
 
 func runServe(args []string) int {
@@ -89,6 +91,23 @@ func runServeStatus(ctx context.Context, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout)
 	}
 	fmt.Fprintf(stdout, "Watch quota: %d/%d this hour, %d/%d today\n", status.Watch.Hour, status.Watch.HourLimit, status.Watch.Day, status.Watch.DayLimit)
+	if status.Watch.DayTokenLimit > 0 || status.Watch.DayTokens > 0 {
+		if status.Watch.DayTokenLimit > 0 {
+			fmt.Fprintf(stdout, "Token budget (today): %s / %s\n", store.FormatTokenCount(status.Watch.DayTokens), store.FormatTokenCount(status.Watch.DayTokenLimit))
+		} else {
+			fmt.Fprintf(stdout, "Token usage (today): %s (unlimited)\n", store.FormatTokenCount(status.Watch.DayTokens))
+		}
+	}
+	if len(status.Watch.RepoDayTokens) > 0 {
+		repos := make([]string, 0, len(status.Watch.RepoDayTokens))
+		for repo := range status.Watch.RepoDayTokens {
+			repos = append(repos, repo)
+		}
+		slices.Sort(repos)
+		for _, repo := range repos {
+			fmt.Fprintf(stdout, "  %s: %s\n", repo, store.FormatTokenCount(status.Watch.RepoDayTokens[repo]))
+		}
+	}
 	if health := status.Health; health != nil {
 		printDaemonHealth(stdout, health)
 	}

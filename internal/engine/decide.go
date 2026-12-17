@@ -73,6 +73,63 @@ func (e *Engine) pruneWatchStarts(now time.Time) {
 	e.watchStarts = kept
 }
 
+func (e *Engine) pruneTokenSpends(now time.Time) {
+	cutoff := now.Add(-48 * time.Hour)
+	kept := e.tokenSpends[:0]
+	for _, s := range e.tokenSpends {
+		if s.at.After(cutoff) {
+			kept = append(kept, s)
+		}
+	}
+	e.tokenSpends = kept
+}
+
+func (e *Engine) recordTokenSpend(at time.Time, repo string, usage *state.Usage, now time.Time) {
+	if usage == nil {
+		return
+	}
+	tokens := usage.Total()
+	if tokens <= 0 {
+		return
+	}
+	e.pruneTokenSpends(now)
+	if !at.After(now.Add(-48 * time.Hour)) {
+		return
+	}
+	e.tokenSpends = append(e.tokenSpends, tokenSpend{
+		at:     at,
+		repo:   store.RepoKey(repo),
+		tokens: tokens,
+	})
+}
+
+func (e *Engine) dailyTokenUsage(now time.Time, repo string) (globalUsed, repoUsed int64) {
+	dayStart, nextDay := policy.DayWindow(now)
+	repoKey := store.RepoKey(repo)
+	for _, s := range e.tokenSpends {
+		if s.at.Before(dayStart) || !s.at.Before(nextDay) {
+			continue
+		}
+		globalUsed += s.tokens
+		if repoKey != "" && s.repo == repoKey {
+			repoUsed += s.tokens
+		}
+	}
+	return globalUsed, repoUsed
+}
+
+func (e *Engine) hasAnyTokenBudget() bool {
+	if e.settings.TokensPerDay > 0 {
+		return true
+	}
+	for _, r := range e.cfg.Repos {
+		if r.TokensPerDay > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func (e *Engine) input(pr *prState, now time.Time) policy.Input {
 	tracked, hasPosted, reviewedHeads := e.book.Facts(pr.key)
 	var watchStarts []time.Time
@@ -90,11 +147,16 @@ func (e *Engine) input(pr *prState, now time.Time) policy.Input {
 	if e.discovery.awaitingCoverage && scope.AutoHoldReason == "" {
 		scope.AutoHoldReason = "scan_unverified"
 	}
+	var repoLimit int64
+	if repoCfg := store.FindRepo(e.cfg, pr.key.FullName()); repoCfg != nil {
+		repoLimit = repoCfg.TokensPerDay
+	}
+	globalUsed, repoUsed := e.dailyTokenUsage(now, pr.key.FullName())
 	in := policy.Input{
 		VerificationPending: pr.verificationPending,
 		Now:                 now,
 		Settings:            e.settings,
-		AutoPost:            e.cfg.Watch.AutoPost,
+		AutoPost:            e.cfg.EffectiveAutoPost(pr.key.FullName()),
 		Me:                  e.me,
 		Paused:              e.paused,
 		Repo:                scope,
@@ -109,6 +171,11 @@ func (e *Engine) input(pr *prState, now time.Time) policy.Input {
 		Request:          e.book.Request(pr.key),
 		WatchStarts:      watchStarts,
 		BreakerOpenUntil: e.breakerOpenUntilForSelection(e.targetSelectionForPR(pr), now),
+		TokenBudget: policy.TokenBudget{
+			GlobalUsed: globalUsed,
+			RepoUsed:   repoUsed,
+			RepoLimit:  repoLimit,
+		},
 	}
 	return in
 }
@@ -116,6 +183,7 @@ func (e *Engine) input(pr *prState, now time.Time) policy.Input {
 func (e *Engine) decideAndDispatch(keys []state.PRKey) {
 	now := e.clock.Now()
 	e.pruneWatchStarts(now)
+	e.pruneTokenSpends(now)
 	if keys == nil {
 		keys = make([]state.PRKey, 0, len(e.prs))
 		for k := range e.prs {

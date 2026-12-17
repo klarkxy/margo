@@ -159,3 +159,98 @@ func TestGitHubCommandLogoutRejectsEmptyTarget(t *testing.T) {
 		t.Fatal("logout @ must not clear watch.auto_post")
 	}
 }
+
+func TestGitHubCommandSwitchAndLogoutClearRepoAutoPostTrueOnly(t *testing.T) {
+	secret.UseMemoryForTest(t)
+	store.IsolateUserDirsForTest(t)
+	boolPtr := func(v bool) *bool { return &v }
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/user" {
+			http.NotFound(w, r)
+			return
+		}
+		switch r.Header.Get("Authorization") {
+		case "Bearer tok-a":
+			fmt.Fprint(w, `{"login":"cli-a"}`)
+		case "Bearer tok-b":
+			fmt.Fprint(w, `{"login":"cli-b"}`)
+		default:
+			fmt.Fprint(w, `{"login":"default-user"}`)
+		}
+	}))
+	defer srv.Close()
+
+	oldBase, oldHTTP := githubVerifyBaseURL, githubVerifyHTTPClient
+	githubVerifyBaseURL = srv.URL
+	githubVerifyHTTPClient = srv.Client()
+	t.Cleanup(func() {
+		githubVerifyBaseURL = oldBase
+		githubVerifyHTTPClient = oldHTTP
+	})
+	t.Setenv("GH_TOKEN", "tok-default")
+	if err := secret.SetGitHub("cli-a", "tok-a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := secret.SetGitHub("cli-b", "tok-b"); err != nil {
+		t.Fatal(err)
+	}
+
+	seed := func(user string) {
+		t.Helper()
+		cfg := store.DefaultConfig()
+		cfg.GitHub = store.GitHubConfig{User: user, Accounts: []string{"cli-a", "cli-b"}}
+		cfg.Watch.AutoPost = false
+		cfg.Repos = []store.RepoConfig{
+			{Name: "o/on", AutoPost: boolPtr(true)},
+			{Name: "o/off", AutoPost: boolPtr(false)},
+		}
+		if err := store.SaveConfig(cfg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	verifyCleared := func(step string) {
+		t.Helper()
+		cfg, err := store.LoadConfig()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Watch.AutoPost {
+			t.Fatalf("%s: expected Watch.AutoPost=false", step)
+		}
+		on := store.FindRepo(cfg, "o/on")
+		off := store.FindRepo(cfg, "o/off")
+		if on == nil || on.AutoPost != nil {
+			t.Fatalf("%s: expected o/on AutoPost cleared to nil, got %+v", step, on)
+		}
+		if off == nil || off.AutoPost == nil || *off.AutoPost {
+			t.Fatalf("%s: expected o/off AutoPost=false preserved, got %+v", step, off)
+		}
+	}
+
+	var out, errBuf bytes.Buffer
+	// 1. github use <other>
+	seed("cli-a")
+	if code := runGitHubIO([]string{"use", "cli-b", "--json"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("github use cli-b code=%d stderr=%s", code, errBuf.String())
+	}
+	verifyCleared("github use cli-b")
+
+	// 2. github use --default
+	seed("cli-b")
+	out.Reset()
+	errBuf.Reset()
+	if code := runGitHubIO([]string{"use", "--default", "--json"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("github use --default code=%d stderr=%s", code, errBuf.String())
+	}
+	verifyCleared("github use --default")
+
+	// 3. github logout
+	seed("cli-b")
+	out.Reset()
+	errBuf.Reset()
+	if code := runGitHubIO([]string{"logout", "--json"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("github logout code=%d stderr=%s", code, errBuf.String())
+	}
+	verifyCleared("github logout")
+}

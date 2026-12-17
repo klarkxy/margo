@@ -509,6 +509,65 @@ func TestDecideQuota(t *testing.T) {
 	}
 }
 
+func TestDayWindow(t *testing.T) {
+	loc := time.FixedZone("UTC+8", 8*3600)
+	now := time.Date(2025, 6, 15, 14, 30, 45, 123, loc)
+	start, next := DayWindow(now)
+	wantStart := time.Date(2025, 6, 15, 0, 0, 0, 0, loc)
+	wantNext := time.Date(2025, 6, 16, 0, 0, 0, 0, loc)
+	if !start.Equal(wantStart) || start.Location() != loc {
+		t.Fatalf("start = %v, want %v", start, wantStart)
+	}
+	if !next.Equal(wantNext) || next.Location() != loc {
+		t.Fatalf("next = %v, want %v", next, wantNext)
+	}
+}
+
+func TestDecideTokenBudget(t *testing.T) {
+	_, nextDay := DayWindow(testNow)
+
+	d := decideCase(t, func(in *Input) {
+		in.Settings.TokensPerDay = 0
+		in.TokenBudget = TokenBudget{GlobalUsed: 9_999_999, RepoUsed: 9_999_999, RepoLimit: 0}
+	})
+	if d.Action != ActionRun || d.Reason != ReasonReady {
+		t.Fatalf("zero limits should be unlimited: %#v", d)
+	}
+
+	d = decideCase(t, func(in *Input) {
+		in.Settings.TokensPerDay = 1000
+		in.TokenBudget = TokenBudget{GlobalUsed: 999, RepoUsed: 499, RepoLimit: 500}
+	})
+	if d.Action != ActionRun || d.Reason != ReasonReady {
+		t.Fatalf("below both limits should run: %#v", d)
+	}
+
+	d = decideCase(t, func(in *Input) {
+		in.Settings.TokensPerDay = 1000
+		in.TokenBudget = TokenBudget{GlobalUsed: 1000, RepoUsed: 500, RepoLimit: 500}
+	})
+	if d.Action != ActionWait || d.Reason != ReasonTokenBudgetGlobal || !d.At.Equal(nextDay) {
+		t.Fatalf("global budget should precede repo budget: %#v want at %v", d, nextDay)
+	}
+
+	d = decideCase(t, func(in *Input) {
+		in.Settings.TokensPerDay = 2000
+		in.TokenBudget = TokenBudget{GlobalUsed: 500, RepoUsed: 500, RepoLimit: 500}
+	})
+	if d.Action != ActionWait || d.Reason != ReasonTokenBudgetRepo || !d.At.Equal(nextDay) {
+		t.Fatalf("repo budget wait = %#v want at %v", d, nextDay)
+	}
+
+	d = decideCase(t, func(in *Input) {
+		in.Settings.TokensPerDay = 1000
+		in.TokenBudget = TokenBudget{GlobalUsed: 5000, RepoUsed: 5000, RepoLimit: 500}
+		in.Request = &state.Request{ID: "req-1", RequestedAt: testNow}
+	})
+	if d.Action != ActionRun || d.Reason != ReasonManualRequest || d.Trigger != TriggerManual {
+		t.Fatalf("manual request must bypass token budgets: %#v", d)
+	}
+}
+
 func TestShouldAutoPost(t *testing.T) {
 	ok, reason := ShouldAutoPost(baseInput(), TriggerWatch)
 	if !ok || reason != ReasonReady {

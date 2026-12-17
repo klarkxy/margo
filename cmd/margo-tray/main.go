@@ -324,6 +324,17 @@ func pollRefresh(ctx context.Context, refresh func(context.Context) ([]trayapp.E
 	return events
 }
 
+func dispatchNotifications(ctx context.Context, enabled func() bool, language func() string, events []trayapp.Event, send func(id, title, body string, event trayapp.Event)) {
+	if ctx.Err() != nil || len(events) == 0 || !enabled() {
+		return
+	}
+	lang := language()
+	for _, event := range events {
+		title, body, id := trayapp.NotificationText(lang, event)
+		send(id, title, body, event)
+	}
+}
+
 func runTrayServe(args []string) int {
 	if len(args) != 0 {
 		fmt.Fprintln(os.Stderr, "usage: margo-tray serve")
@@ -442,6 +453,10 @@ func main() {
 					})
 				}},
 				{Label: model.Text("openAtLogin"), Type: mygo.MenuItemCheckbox, Checked: app.OpenAtLogin(), Click: func(item *mygo.MenuItem, _ *mygo.Window) { _ = app.SetOpenAtLogin(item.IsChecked()) }},
+				{Label: model.Text("cfgNotifications"), Type: mygo.MenuItemCheckbox, Checked: model.NotificationsEnabled(), Click: func(item *mygo.MenuItem, _ *mygo.Window) {
+					model.SetNotificationsEnabled(item.IsChecked())
+					model.Redraw()
+				}},
 				mygo.Separator(),
 				{Label: model.Text("quitTray"), Click: func(*mygo.MenuItem, *mygo.Window) { app.Quit() }},
 			})
@@ -484,17 +499,12 @@ func main() {
 			}
 		}
 		notifyEvents := func(events []trayapp.Event) {
-			if pollCtx.Err() != nil || len(events) == 0 {
-				return
-			}
-			language := model.Language()
-			for _, event := range events {
-				title, body, id := trayapp.NotificationText(language, event)
+			dispatchNotifications(pollCtx, model.NotificationsEnabled, model.Language, events, func(id, title, body string, event trayapp.Event) {
 				targetsMu.Lock()
 				targets[id] = event
 				targetsMu.Unlock()
 				_ = mygo.NewNotification(mygo.NotificationOptions{ID: id, Title: title, Body: body}).Show()
-			}
+			})
 		}
 		model.OnEvents = notifyEvents
 		model.StartService = startService

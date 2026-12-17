@@ -459,3 +459,94 @@ func TestLegacyConfigNoticesDoNotBlockSaveOrAutoPost(t *testing.T) {
 		t.Fatal("stop did not persist")
 	}
 }
+
+func TestBlockedAutoPostSwitchClearsRepoOptIns(t *testing.T) {
+	for _, globalOn := range []bool{false, true} {
+		t.Run(fmt.Sprintf("global=%t", globalOn), func(t *testing.T) {
+			cfg := store.DefaultConfig()
+			cfg.Watch.AutoPost = globalOn
+			cfg.Repos = []store.RepoConfig{
+				{Name: "example/optin", WatchMode: store.RepoWatchInclude, AutoPost: boolPtr(true)},
+				{Name: "example/optout", WatchMode: store.RepoWatchInclude, AutoPost: boolPtr(false)},
+			}
+			m, f := phaseBFixture(t, cfg)
+			m.SetConfigSubPage(ConfigSubPublish)
+			m.configRepair = true
+			m.cfgRecovery = true
+			view := ui.NewTester(m.View, 1040, 1050)
+			if view.HasText(m.Text("cfgStopAutoPost")) || !strings.Contains(strings.Join(view.Texts(), " "), m.Text("cfgStopAutoPostRepair")) {
+				t.Fatalf("blocked switch missing repair hint: %v", view.Texts())
+			}
+			if err := view.Click(m.Text("cfgAutoPost")); err != nil {
+				t.Fatal(err)
+			}
+			view.Frame()
+			if m.confirmAutoPost != nil {
+				t.Fatal("turning the blocked switch off started global auto-post confirmation")
+			}
+			if m.cfgForm.WatchAutoPost || m.cfgForm.anyAutoPostEnabled() || !m.cfgDirty || !view.HasText(m.Text("cfgAutoPostPendingOff")) {
+				t.Fatalf("switch did not stage a full auto-post stop: dirty=%v global=%v any=%v", m.cfgDirty, m.cfgForm.WatchAutoPost, m.cfgForm.anyAutoPostEnabled())
+			}
+			if m.cfgForm.Repos[0].AutoPost != nil {
+				t.Fatalf("repo opt-in was not cleared: %+v", m.cfgForm.Repos[0].AutoPost)
+			}
+			if m.cfgForm.Repos[1].AutoPost == nil || *m.cfgForm.Repos[1].AutoPost {
+				t.Fatalf("explicit opt-out was not preserved: %+v", m.cfgForm.Repos[1].AutoPost)
+			}
+			saved := f.cfgSnapshot()
+			if saved.Watch.AutoPost != globalOn || saved.Repos[0].AutoPost == nil || !*saved.Repos[0].AutoPost || saved.Repos[1].AutoPost == nil || *saved.Repos[1].AutoPost {
+				t.Fatalf("staged edit was written: %+v", saved)
+			}
+		})
+	}
+}
+
+func TestStopAutoPostDisablesRepoOptInsAndPreservesOptOuts(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Watch.AutoPost = false
+	cfg.Watch.Limits.PerHour = 12
+	cfg.Repos = []store.RepoConfig{
+		{Name: "example/optin", WatchMode: store.RepoWatchInclude, AutoPost: boolPtr(true)},
+		{Name: "example/optout", WatchMode: store.RepoWatchInclude, AutoPost: boolPtr(false)},
+		{Name: "example/inherit", WatchMode: store.RepoWatchInclude},
+	}
+	m, f := phaseBFixture(t, cfg)
+	m.SetConfigSubPage(ConfigSubPublish)
+	m.cfgForm.LimitPerHour = "99"
+	m.stageConfigEdit()
+
+	view := ui.NewTester(m.View, 1180, 820)
+	// Global is off, repo opt-in is on: status bar and stop control are shown, AND global switch remains visible.
+	if !view.HasText(m.Text("topAutoPostOn")) || !view.HasText(m.Text("cfgStopAutoPost")) || !view.HasText(m.Text("cfgAutoPost")) {
+		t.Fatalf("expected stop button and global switch when only repo opt-in is active: %v", view.Texts())
+	}
+
+	if err := view.Click(m.Text("cfgStopAutoPost")); err != nil {
+		t.Fatal(err)
+	}
+	waitPhaseB(t, func() bool { view.Frame(); return !m.configSaveInFlight() && !m.cfgBase.AnyAutoPostEnabled() })
+
+	saved := f.cfgSnapshot()
+	if saved.Watch.AutoPost || saved.AnyAutoPostEnabled() || saved.Watch.Limits.PerHour != 12 {
+		t.Fatalf("unexpected saved config after repo stop: %+v", saved)
+	}
+	if saved.Repos[0].AutoPost != nil {
+		t.Fatalf("opt-in repo was not cleared: %+v", saved.Repos[0].AutoPost)
+	}
+	if saved.Repos[1].AutoPost == nil || *saved.Repos[1].AutoPost {
+		t.Fatalf("explicit opt-out repo was not preserved: %+v", saved.Repos[1].AutoPost)
+	}
+	if m.cfgForm.Repos[0].AutoPost != nil || m.cfgForm.Repos[1].AutoPost == nil || *m.cfgForm.Repos[1].AutoPost {
+		t.Fatalf("live form was not rebased properly: %+v", m.cfgForm.Repos)
+	}
+	if m.cfgForm.Repos[1].AutoPost == m.cfgBase.Repos[1].AutoPost {
+		t.Fatal("form and base aliased explicit opt-out pointer")
+	}
+	if m.cfgForm.LimitPerHour != "99" || !m.cfgDirty {
+		t.Fatalf("unrelated dirty edit lost: limit=%q dirty=%v", m.cfgForm.LimitPerHour, m.cfgDirty)
+	}
+	view.Frame()
+	if !view.HasText(m.Text("topAutoPostOff")) || view.HasText(m.Text("cfgStopAutoPost")) {
+		t.Fatalf("UI did not reflect stopped state: %v", view.Texts())
+	}
+}

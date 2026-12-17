@@ -382,3 +382,125 @@ func TestDiscovery_T21ModePreview(t *testing.T) {
 		t.Fatal("staged undo left a rule or saved")
 	}
 }
+
+func TestWatchMayExpandRepoAutoPost(t *testing.T) {
+	baseGlobalOff := store.DefaultConfig()
+	baseGlobalOff.Watch.AutoPost = false
+	baseGlobalOff.Watch.Owners = []string{"org"}
+	baseGlobalOff.Repos = []store.RepoConfig{
+		{Name: "org/a", WatchMode: store.RepoWatchInherit},
+		{Name: "org/b", WatchMode: store.RepoWatchExclude, AutoPost: boolPtr(true)},
+	}
+
+	// Enabling repo auto_post while global is off requires confirmation.
+	next := baseGlobalOff
+	next.Repos = store.CloneRepos(baseGlobalOff.Repos)
+	next.Repos[0].AutoPost = boolPtr(true)
+	if !watchMayExpand(baseGlobalOff, next) {
+		t.Fatal("turning repo auto_post on while global is off must require confirmation")
+	}
+
+	// Turning repo auto_post off while global is off does not require confirmation.
+	next = baseGlobalOff
+	next.Repos = store.CloneRepos(baseGlobalOff.Repos)
+	next.Repos[1].AutoPost = nil
+	if watchMayExpand(baseGlobalOff, next) {
+		t.Fatal("turning repo auto_post off must not require confirmation")
+	}
+
+	// Expanding watch mode on an opt-in repo while global is off requires confirmation.
+	next = baseGlobalOff
+	next.Repos = store.CloneRepos(baseGlobalOff.Repos)
+	next.Repos[1].SetWatchMode(store.RepoWatchInherit)
+	if !watchMayExpand(baseGlobalOff, next) {
+		t.Fatal("un-excluding an auto_post=true repo must require confirmation")
+	}
+
+	// Adding an owner that owns an auto_post=true repo requires confirmation, unrelated owner does not.
+	baseOwner := store.DefaultConfig()
+	baseOwner.Repos = []store.RepoConfig{{Name: "new-org/app", WatchMode: store.RepoWatchInherit, AutoPost: boolPtr(true)}}
+	nextMatch := baseOwner
+	nextMatch.Watch.Owners = []string{"new-org"}
+	if !watchMayExpand(baseOwner, nextMatch) {
+		t.Fatal("adding owner for auto_post=true repo must require confirmation")
+	}
+	nextOther := baseOwner
+	nextOther.Watch.Owners = []string{"other-org"}
+	if watchMayExpand(baseOwner, nextOther) {
+		t.Fatal("adding unrelated owner while global auto_post is off should not require confirmation")
+	}
+
+	// Global on: turning repo auto_post off does not require confirmation, clearing explicit false does.
+	baseGlobalOn := store.DefaultConfig()
+	baseGlobalOn.Watch.AutoPost = true
+	baseGlobalOn.Repos = []store.RepoConfig{
+		{Name: "org/a", WatchMode: store.RepoWatchInclude},
+		{Name: "org/b", WatchMode: store.RepoWatchInclude, AutoPost: boolPtr(false)},
+	}
+	nextOptOut := baseGlobalOn
+	nextOptOut.Repos = store.CloneRepos(baseGlobalOn.Repos)
+	nextOptOut.Repos[0].AutoPost = boolPtr(false)
+	if watchMayExpand(baseGlobalOn, nextOptOut) {
+		t.Fatal("opting repo out of global auto_post must not require confirmation")
+	}
+	nextClearOptOut := baseGlobalOn
+	nextClearOptOut.Repos = store.CloneRepos(baseGlobalOn.Repos)
+	nextClearOptOut.Repos[1].AutoPost = nil
+	if !watchMayExpand(baseGlobalOn, nextClearOptOut) {
+		t.Fatal("clearing repo auto_post=false while global is on must require confirmation")
+	}
+}
+
+func TestRepoAutoPostConfirmationDialogAndScopeDetails(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Watch.AutoPost = false
+	cfg.Watch.Owners = []string{"klarkxy"}
+	f := &fakeClient{
+		githubLogin: "reviewer[bot]",
+		cfg:         cfg,
+		hasCfg:      true,
+		inventory:   discoveryF58(false),
+		preview:     api.WatchPreview{RequiresConfirmation: true},
+	}
+	m := NewModel(f)
+	m.SetActivePage(PageRepos)
+	m.SetWindowVisible(true)
+	if _, err := m.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	m.syncConfigFormUI()
+	m.cfgForm.Repos = []store.RepoConfig{
+		{Name: "klarkxy/margo", WatchMode: store.RepoWatchInherit, AutoPost: boolPtr(true)},
+		{Name: "klarkxy/ds-dot", WatchMode: store.RepoWatchInherit, AutoPost: boolPtr(false)},
+	}
+	m.stageConfigEdit()
+
+	m.saveForm()
+	waitPhaseB(t, func() bool { return m.autoPostState().done })
+	if f.saveCalls != 0 {
+		t.Fatal("repo auto_post opt-in bypassed confirmation preview")
+	}
+
+	v := ui.NewTester(m.View, 900, 760)
+	texts := strings.Join(v.Texts(), "\n")
+	if !strings.Contains(texts, m.Text("repoAutoPostOnList")) || !strings.Contains(texts, "klarkxy/margo") {
+		t.Fatalf("confirmation dialog missing repo opt-in list: %s", texts)
+	}
+	if !strings.Contains(texts, m.Text("repoAutoPostOffList")) || !strings.Contains(texts, "klarkxy/ds-dot") {
+		t.Fatalf("confirmation dialog missing repo opt-out list: %s", texts)
+	}
+
+	m.enableAutoPost()
+	waitPhaseB(t, func() bool { return m.autoPostState().enableDone })
+	if err := m.autoPostState().enableErr; err != nil {
+		t.Fatalf("enableAutoPost failed: %v", err)
+	}
+	v.Frame()
+	if m.confirmAutoPost != nil {
+		t.Fatal("confirmation dialog did not close after saving repo-level auto_post with global off")
+	}
+	saved := f.cfgSnapshot()
+	if saved.Watch.AutoPost || !saved.EffectiveAutoPost("klarkxy/margo") || saved.EffectiveAutoPost("klarkxy/ds-dot") {
+		t.Fatalf("unexpected saved auto_post config: %+v", saved)
+	}
+}

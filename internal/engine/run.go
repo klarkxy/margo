@@ -67,6 +67,11 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 		if err != nil {
 			return
 		}
+		ts := ev.At
+		if ts.IsZero() {
+			ts = view.StartedAt
+		}
+		e.recordTokenSpend(ts, key.FullName(), ev.Usage, now)
 		pr := e.pr(key)
 		e.indexFinishedAttempt(pr, view)
 		pr.summaries = append(pr.summaries, policy.AttemptSummary{

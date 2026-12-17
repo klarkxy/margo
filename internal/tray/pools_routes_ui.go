@@ -659,6 +659,7 @@ func (m *Model) runPreviewRows(p runPreview) []previewRow {
 		row("runPreviewEffort", p.Effort, m.effortValueLabel(p.Effort.Value)),
 		row("runPreviewPlan", p.Plan, m.planValueLabel(p.Plan.Value)),
 		row("previewGroups", p.Intensity, groups),
+		row("runPreviewLanguage", p.Language, p.Language.Value),
 		row("previewBudget", p.Timeout, budget),
 		row("previewIdle", p.IdleTimeout, p.IdleTimeout.Value),
 		row("previewJob", p.JobTimeout, p.JobTimeout.Value),

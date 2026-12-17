@@ -50,6 +50,8 @@ func run(args []string) int {
 		return runPools(args[1:])
 	case "models":
 		return runModels(args[1:])
+	case "repos":
+		return runRepos(args[1:])
 	case "doctor":
 		return runDoctor(args[1:])
 	case "config":
@@ -90,9 +92,11 @@ func usage() {
   margo providers [list [--json] | add [name] [--preset NAME] [--url URL] [--protocol PROTO] [--key-stdin | --key-env ENV] [--model ID] | remove <name> | set-key <name> --key-stdin | clear-key <name> | test [name] [--model ID]]
   margo pools [list [--json] | add <name> <model>... [--strategy failover|round_robin] [--set-default] | remove <name>]
   margo models [--filter SUBSTR] [--provider NAME] [--json] [--set ID] [--repo owner/repo|path | --author LOGIN] [--protocol PROTO] [--effort LEVEL]
+  margo repos [list [--json] | set <owner/repo|path> [--watch MODE] [--model ID] [--effort LEVEL] [--intensity LEVEL] [--plan MODE] [--timeout DUR] [--idle-timeout DUR] [--language LANG] [--tokens-per-day N|unlimited] [--auto-post true|false|default] | clear <owner/repo|path>]
   margo config path
   margo config validate [--json]
   margo config explain [--repo owner/repo | --path DIR] [--author LOGIN] [--role ROLE] [--model ID] [--effort LEVEL] [--timeout DURATION] [--intensity LEVEL] [--json]
+  margo config limits [--per-hour N] [--per-day N] [--tokens-per-day N|0|unlimited] [--json]
   margo doctor [--quick] [model]
 
 With no command, margo review is implied.

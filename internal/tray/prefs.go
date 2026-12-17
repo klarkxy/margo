@@ -6,11 +6,32 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 )
 
 type Prefs struct {
-	Theme string        `json:"theme"`
-	Setup SetupProgress `json:"setup,omitzero"`
+	Theme         string        `json:"theme"`
+	Notifications *bool         `json:"notifications,omitempty"`
+	Setup         SetupProgress `json:"setup,omitzero"`
+}
+
+func defaultNotificationsEnabled() bool {
+	return defaultNotificationsEnabledForOS(runtime.GOOS)
+}
+
+func defaultNotificationsEnabledForOS(goos string) bool {
+	return goos != "windows"
+}
+
+func (p Prefs) NotificationsEnabled() bool {
+	return p.notificationsEnabledForOS(runtime.GOOS)
+}
+
+func (p Prefs) notificationsEnabledForOS(goos string) bool {
+	if p.Notifications != nil {
+		return *p.Notifications
+	}
+	return defaultNotificationsEnabledForOS(goos)
 }
 
 func (p Prefs) ThemeMode() int {
@@ -155,10 +176,18 @@ func (m *Model) BindPrefs(prefs Prefs, save func(Prefs) error) {
 func (m *Model) bindPrefs(load func() (Prefs, error), save func(Prefs) error) {
 	prefs, _ := load()
 	m.SetThemeMode(prefs.ThemeMode())
+	m.SetNotificationsEnabled(prefs.NotificationsEnabled())
 	m.setup.progress = prefs.Setup
 	m.OnThemeChange = func(mode int) {
 		if next, err := load(); err == nil {
 			next.Theme = PrefsForThemeMode(mode).Theme
+			_ = save(next)
+		}
+	}
+	m.OnNotificationsChange = func(enabled bool) {
+		if next, err := load(); err == nil {
+			v := enabled
+			next.Notifications = &v
 			_ = save(next)
 		}
 	}

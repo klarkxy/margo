@@ -153,8 +153,12 @@ func TestResolveRunPrecedence(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got != tc.want {
-				t.Fatalf("got %#v want %#v", got, tc.want)
+			want := tc.want
+			if want.Language == "" {
+				want.Language = "zh"
+			}
+			if got != want {
+				t.Fatalf("got %#v want %#v", got, want)
 			}
 		})
 	}
@@ -207,5 +211,122 @@ func TestResolveRunPersonPrecedence(t *testing.T) {
 	}
 	if FindPerson(cfg, "missing") != nil {
 		t.Fatal("FindPerson matched missing login")
+	}
+}
+
+func TestResolveRunForRepoReviewOverrides(t *testing.T) {
+	cfg := Config{
+		Model:       "@fast",
+		Effort:      "low",
+		Intensity:   IntensityLight,
+		Plan:        "survey",
+		Timeout:     "20m",
+		IdleTimeout: "3m",
+		Language:    "en",
+		Pools: map[string]PoolConfig{
+			"fast": {Models: []string{"m1"}, Effort: "medium", IdleTimeout: "4m"},
+		},
+		Models: map[string]ModelSettings{
+			"m1": {Effort: "high", IdleTimeout: "5m"},
+		},
+		Repos: []RepoConfig{{
+			Name:        "owner/repo",
+			Intensity:   IntensityHeavy,
+			Plan:        "groups",
+			Timeout:     "15m",
+			IdleTimeout: "6m",
+			Language:    "ja",
+		}},
+		Routes: []RouteConfig{{
+			Name:      "urgent",
+			Repos:     []string{"owner/*"},
+			Authors:   []string{"alice"},
+			Intensity: IntensityMedium,
+			Plan:      "survey",
+			Timeout:   "10m",
+		}},
+	}
+
+	got, err := ResolveRunFor(cfg, RunScope{
+		Repo:      &cfg.Repos[0],
+		RepoIndex: 0,
+		RepoName:  "owner/repo",
+		Author:    "bob",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Plan != "groups" || got.PlanSource != "repos[0] (owner/repo)" || got.PlanExplicit != "groups" {
+		t.Errorf("repo plan = %q (%q, %q)", got.Plan, got.PlanSource, got.PlanExplicit)
+	}
+	if got.Intensity != IntensityHeavy || got.IntensitySource != "repos[0] (owner/repo)" || got.IntensityExplicit != IntensityHeavy {
+		t.Errorf("repo intensity = %q (%q, %q)", got.Intensity, got.IntensitySource, got.IntensityExplicit)
+	}
+	if got.Timeout != 15*time.Minute || got.TimeoutSource != "repos[0] (owner/repo)" || got.TimeoutExplicit != "15m" {
+		t.Errorf("repo timeout = %v (%q, %q)", got.Timeout, got.TimeoutSource, got.TimeoutExplicit)
+	}
+	if got.IdleTimeout != 6*time.Minute || got.IdleSource != "repos[0] (owner/repo)" || got.IdleExplicit != "6m" {
+		t.Errorf("repo idle_timeout = %v (%q, %q)", got.IdleTimeout, got.IdleSource, got.IdleExplicit)
+	}
+	if got.Language != "ja" || got.LanguageSource != "repos[0] (owner/repo)" || got.LanguageExplicit != "ja" {
+		t.Errorf("repo language = %q (%q, %q)", got.Language, got.LanguageSource, got.LanguageExplicit)
+	}
+
+	gotRoute, err := ResolveRunFor(cfg, RunScope{
+		Repo:      &cfg.Repos[0],
+		RepoIndex: 0,
+		RepoName:  "owner/repo",
+		Author:    "alice",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotRoute.Plan != "survey" || gotRoute.PlanSource != "routes[0] (urgent)" {
+		t.Errorf("route plan did not beat repo: %q (%q)", gotRoute.Plan, gotRoute.PlanSource)
+	}
+	if gotRoute.Intensity != IntensityMedium || gotRoute.IntensitySource != "routes[0] (urgent)" {
+		t.Errorf("route intensity did not beat repo: %q (%q)", gotRoute.Intensity, gotRoute.IntensitySource)
+	}
+	if gotRoute.Timeout != 10*time.Minute || gotRoute.TimeoutSource != "routes[0] (urgent)" {
+		t.Errorf("route timeout did not beat repo: %v (%q)", gotRoute.Timeout, gotRoute.TimeoutSource)
+	}
+	if gotRoute.IdleTimeout != 6*time.Minute || gotRoute.Language != "ja" {
+		t.Errorf("repo idle/language should still apply when route matches: idle=%v lang=%q", gotRoute.IdleTimeout, gotRoute.Language)
+	}
+
+	gotFlag, err := ResolveRunFor(cfg, RunScope{
+		Repo:      &cfg.Repos[0],
+		RepoIndex: 0,
+		RepoName:  "owner/repo",
+		Author:    "alice",
+		Flags:     RunFlags{Plan: "groups", Intensity: IntensityLight, Timeout: "7m"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotFlag.Plan != "groups" || gotFlag.PlanSource != "flag" ||
+		gotFlag.Intensity != IntensityLight || gotFlag.IntensitySource != "flag" ||
+		gotFlag.Timeout != 7*time.Minute || gotFlag.TimeoutSource != "flag" {
+		t.Errorf("flags did not beat route and repo: %#v", gotFlag)
+	}
+
+	gotConfigLang, err := ResolveRunFor(cfg, RunScope{RepoIndex: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotConfigLang.Language != "en" || gotConfigLang.LanguageSource != "config" || gotConfigLang.LanguageExplicit != "en" {
+		t.Errorf("config language = %q (%q, %q)", gotConfigLang.Language, gotConfigLang.LanguageSource, gotConfigLang.LanguageExplicit)
+	}
+	if gotConfigLang.IdleTimeout != 4*time.Minute || gotConfigLang.IdleSource != `pools["fast"]` {
+		t.Errorf("pool idle_timeout = %v (%q)", gotConfigLang.IdleTimeout, gotConfigLang.IdleSource)
+	}
+
+	badTimeout := &RepoConfig{Name: "owner/repo", Timeout: "-1s"}
+	if _, err := ResolveRunFor(cfg, RunScope{Repo: badTimeout, RepoIndex: -1}); err == nil || !strings.Contains(err.Error(), "repo owner/repo.timeout") {
+		t.Errorf("invalid repo timeout error = %v", err)
+	}
+	badIdle := &RepoConfig{Name: "owner/repo", IdleTimeout: "bad"}
+	if _, err := ResolveRunFor(cfg, RunScope{Repo: badIdle, RepoIndex: -1}); err == nil || !strings.Contains(err.Error(), "repo owner/repo.idle_timeout") {
+		t.Errorf("invalid repo idle_timeout error = %v", err)
 	}
 }

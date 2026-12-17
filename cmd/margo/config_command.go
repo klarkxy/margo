@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
@@ -14,7 +16,7 @@ import (
 
 func runConfig(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprint(os.Stderr, "usage: margo config <path|validate|explain>\n")
+		fmt.Fprint(os.Stderr, "usage: margo config <path|validate|explain|limits>\n")
 		return 2
 	}
 	switch args[0] {
@@ -34,6 +36,8 @@ func runConfig(args []string) int {
 		return runConfigValidate(args[1:])
 	case "explain":
 		return runConfigExplain(args[1:])
+	case "limits":
+		return runConfigLimitsIO(args[1:], os.Stdout, os.Stderr)
 	default:
 		fmt.Fprintf(os.Stderr, "unknown config subcommand %q\n", args[0])
 		return 2
@@ -220,5 +224,100 @@ func runConfigExplain(args []string) int {
 	}
 	fmt.Println()
 	fmt.Println("time limits: timeout = active review time (slot waiting excluded); watch.job_timeout = wall clock per queued job; idle_timeout = max silence on a model stream")
+	return 0
+}
+
+func runConfigLimitsIO(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("config limits", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	perHour := fs.Int("per-hour", 0, "max automatic watch reviews per hour (0 restores default)")
+	perDay := fs.Int("per-day", 0, "max automatic watch reviews per day (0 restores default)")
+	tokensPerDay := fs.String("tokens-per-day", "", "global daily token budget (e.g. 500k, 2M, 0, unlimited)")
+	jsonOut := fs.Bool("json", false, "json output")
+	fs.Usage = func() {
+		fmt.Fprintln(fs.Output(), "usage: margo config limits [--per-hour N] [--per-day N] [--tokens-per-day N|0|unlimited] [--json]")
+	}
+	valueFlags := map[string]bool{"per-hour": true, "per-day": true, "tokens-per-day": true}
+	if err := fs.Parse(interspersedFlagArgs(args, valueFlags)); err != nil {
+		return flagExitCode(err)
+	}
+	if fs.NArg() != 0 {
+		fmt.Fprintf(stderr, "unexpected argument %q\n", fs.Arg(0))
+		return 2
+	}
+	visited := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
+	mutating := visited["per-hour"] || visited["per-day"] || visited["tokens-per-day"]
+
+	cfg, revision, err := store.LoadConfigRevision()
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	if mutating {
+		if visited["per-hour"] {
+			if *perHour < 0 {
+				fmt.Fprintln(stderr, "--per-hour must not be negative")
+				return 2
+			}
+			cfg.Watch.Limits.PerHour = *perHour
+		}
+		if visited["per-day"] {
+			if *perDay < 0 {
+				fmt.Fprintln(stderr, "--per-day must not be negative")
+				return 2
+			}
+			cfg.Watch.Limits.PerDay = *perDay
+		}
+		if visited["tokens-per-day"] {
+			limit, err := parseTokenLimitFlag(*tokensPerDay)
+			if err != nil {
+				fmt.Fprintln(stderr, err)
+				return 2
+			}
+			cfg.Watch.Limits.TokensPerDay = limit
+		}
+		if _, err := store.SaveConfigAtRevision(cfg, revision); err != nil {
+			fmt.Fprintln(stderr, err)
+			if errors.Is(err, store.ErrInvalidConfig) {
+				return 2
+			}
+			return 1
+		}
+	}
+	watch, err := store.ResolveWatch(cfg)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	if *jsonOut {
+		payload := struct {
+			PerHour      int   `json:"per_hour"`
+			PerDay       int   `json:"per_day"`
+			TokensPerDay int64 `json:"tokens_per_day"`
+		}{
+			PerHour:      watch.PerHour,
+			PerDay:       watch.PerDay,
+			TokensPerDay: watch.TokensPerDay,
+		}
+		data, err := json.MarshalIndent(payload, "", "  ")
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		fmt.Fprintln(stdout, string(data))
+		return 0
+	}
+	tokensText := "unlimited"
+	if watch.TokensPerDay > 0 {
+		if watch.TokensPerDay >= 1000 {
+			tokensText = fmt.Sprintf("%s (%d)", store.FormatTokenCount(watch.TokensPerDay), watch.TokensPerDay)
+		} else {
+			tokensText = store.FormatTokenCount(watch.TokensPerDay)
+		}
+	}
+	fmt.Fprintf(stdout, "per_hour:       %d\n", watch.PerHour)
+	fmt.Fprintf(stdout, "per_day:        %d\n", watch.PerDay)
+	fmt.Fprintf(stdout, "tokens_per_day: %s\n", tokensText)
 	return 0
 }

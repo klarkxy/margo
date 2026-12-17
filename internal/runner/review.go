@@ -19,6 +19,7 @@ type ReviewOptions struct {
 	Model             string
 	Effort            string
 	EffortSource      string
+	Language          string
 	Plan              string
 	Intensity         string
 	ModelSource       string
@@ -198,13 +199,17 @@ func ExecuteReview(ctx context.Context, cfg store.Config, opts ReviewOptions, in
 
 			runFresh := freshPending
 			freshPending = false
+			lang := opts.Language
+			if lang == "" {
+				lang = cfg.Language
+			}
 			res, err := review.Run(ctx, review.Options{
 				Input:           input,
 				Client:          resolved.Client,
 				Model:           resolved.Model,
 				EndpointModel:   candidate,
 				Effort:          effort,
-				Language:        cfg.Language,
+				Language:        lang,
 				Plan:            opts.Plan,
 				MaxGroups:       store.IntensityMaxGroups(store.ResolveIntensity(cfg.Intensity, opts.Intensity)),
 				Pool:            pool,
