@@ -80,18 +80,59 @@ func baselineHead(s string) string {
 	return string(r)
 }
 
-// baselineWait frames the view until want holds. Draft details and provider
-// lists load asynchronously; the wait is bounded, so a regression fails
-// instead of hanging.
-func baselineWait(t *testing.T, v *ui.Tester, want func() bool) {
+// baselineLoadsSettled reports whether every asynchronous load the model has
+// started has landed: the discovery read, the full draft, the provider
+// statuses, the requested provider model lists and any model probe.
+func baselineLoadsSettled(m *Model) bool {
+	if m.discoverySnapshot().updating {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.providerStatusLoading {
+		return false
+	}
+	for _, loading := range m.providerModelLoading {
+		if loading {
+			return false
+		}
+	}
+	for name := range m.providerModelRequested {
+		if _, ok := m.providerModelCache[name]; !ok && m.providerModelErrs[name] == nil {
+			return false
+		}
+	}
+	for _, loading := range m.fullDraftLoad {
+		if loading {
+			return false
+		}
+	}
+	for _, running := range m.modelProbeRunning {
+		if running {
+			return false
+		}
+	}
+	return true
+}
+
+// baselineSettle frames the view until nothing asynchronous is in flight and
+// want holds on the rendered frame. A frame is only accepted when the model
+// was already quiet before it was drawn and is still quiet after, so a load
+// that lands mid-frame can reach neither an assertion nor an archived
+// screenshot. The wait is bounded, so a regression fails instead of hanging.
+func baselineSettle(t *testing.T, m *Model, v *ui.Tester, want func(*ui.Tester) bool) {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
-	for !want() {
+	for {
+		quiet := baselineLoadsSettled(m)
+		v.Frame()
+		if quiet && baselineLoadsSettled(m) && (want == nil || want(v)) {
+			return
+		}
 		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for a known state: %q", v.Texts())
+			t.Fatalf("timed out waiting for a settled frame: %q", v.Texts())
 		}
 		time.Sleep(time.Millisecond)
-		v.Frame()
 	}
 }
 
@@ -145,14 +186,13 @@ func baselineShot(t *testing.T, name string, v *ui.Tester) {
 	}
 }
 
-// baselineFrame renders one size of a scenario, waits for the state the
-// scenario needs, then checks overflow and archives the frame.
-func baselineFrame(t *testing.T, m *Model, lang, scenario string, size baselineSize, ready func(*ui.Tester) bool) *ui.Tester {
+// baselineFrame renders one size of a scenario, waits for a settled frame
+// that shows the state the scenario needs, then checks overflow and archives
+// the frame.
+func baselineFrame(t *testing.T, m *Model, lang, scenario string, size baselineSize, want func(*ui.Tester) bool) *ui.Tester {
 	t.Helper()
 	v := ui.NewTester(m.View, size.w, size.h)
-	if ready != nil {
-		baselineWait(t, v, func() bool { return ready(v) })
-	}
+	baselineSettle(t, m, v, want)
 	baselineNoOverflow(t, v, size)
 	baselineShot(t, fmt.Sprintf("baseline-%s-%s-%dx%d", scenario, lang, size.w, size.h), v)
 	return v
@@ -247,7 +287,8 @@ func baselineDiscovery(t *testing.T, lang string) (*Model, *fakeClient) {
 }
 
 // baselineSettings is the settings page, either with a usable model selection
-// or with one that points at an unconfigured provider.
+// or with one that points at an unconfigured provider. The fixture starts the
+// provider status load; the page starts the model list load.
 func baselineSettings(t *testing.T, lang string, broken bool) (*Model, *fakeClient) {
 	t.Helper()
 	long := baselineLongText[lang]
@@ -265,6 +306,12 @@ func baselineSettings(t *testing.T, lang string, broken bool) (*Model, *fakeClie
 	m.refreshProviderStatuses()
 	m.SetConfigSubPage(ConfigSubModel)
 	return m, f
+}
+
+// baselineSettingsReady waits for the provider statuses the settings page
+// renders from, on top of the loads baselineSettle already covers.
+func baselineSettingsReady(m *Model) func(*ui.Tester) bool {
+	return func(*ui.Tester) bool { return m.providerStatusReady() }
 }
 
 func TestUIBaselineFixtures(t *testing.T) {
@@ -324,14 +371,14 @@ func TestUIBaselineFixtures(t *testing.T) {
 		if err := v.Click(fmt.Sprintf("%s 1", m.Text("historyTab"))); err != nil {
 			t.Fatal(err)
 		}
-		v.Frame()
+		baselineSettle(t, m, v, func(v *ui.Tester) bool { return m.historyDraft == d.ID && !v.HasText(m.Text("draftPreviewPublish")) })
 		if m.historyDraft != d.ID || v.HasText(m.Text("draftPreviewPublish")) || v.HasText(m.Text("discardDraft")) {
 			t.Fatalf("history exposed draft actions: %q", v.Texts())
 		}
 		if err := v.Click(fmt.Sprintf("%s 3", m.Text("resultsTab"))); err != nil {
 			t.Fatal(err)
 		}
-		v.Frame()
+		baselineSettle(t, m, v, func(v *ui.Tester) bool { return v.HasText(published) })
 		if !v.HasText(published) || !v.HasText(m.Text("discardDraft")) {
 			t.Fatalf("returning from history lost the draft actions: %q", v.Texts())
 		}
@@ -340,17 +387,16 @@ func TestUIBaselineFixtures(t *testing.T) {
 		if err := v.Click(m.Text("draftPreviewPublish")); err != nil {
 			t.Fatal(err)
 		}
-		baselineWait(t, v, func() bool { return v.HasText(m.Text("confirmPublish")) })
-		if !v.HasText("preview") {
-			t.Fatalf("publish dialog lost its preview: %q", v.Texts())
-		}
+		baselineSettle(t, m, v, func(v *ui.Tester) bool {
+			return v.HasText(m.Text("confirmPublish")) && v.HasText("preview")
+		})
 		visibleLabel(t, v, m.Text("confirmPublish"), float32(wide.w), float32(wide.h))
 		visibleLabel(t, v, m.Text("cancel"), float32(wide.w), float32(wide.h))
 		baselineShot(t, fmt.Sprintf("baseline-review-publish-zh-%dx%d", wide.w, wide.h), v)
 		if err := v.Click(m.Text("cancel")); err != nil {
 			t.Fatal(err)
 		}
-		v.Frame()
+		baselineSettle(t, m, v, func(v *ui.Tester) bool { return !v.HasText(m.Text("confirmPublish")) })
 		if m.publishState() != nil {
 			t.Fatal("cancel left the publish dialog open")
 		}
@@ -364,7 +410,9 @@ func TestUIBaselineFixtures(t *testing.T) {
 		if err := compact.Click(d.Title); err != nil {
 			t.Fatal(err)
 		}
-		compact.Frame()
+		baselineSettle(t, m, compact, func(v *ui.Tester) bool {
+			return v.HasText(m.Text("backToList")) && v.HasText(published)
+		})
 		visibleLabel(t, compact, m.Text("backToList"), float32(detail.w), float32(detail.h))
 		visibleLabel(t, compact, m.Text("draftPreviewPublish"), float32(detail.w), float32(detail.h))
 		baselineNoOverflow(t, compact, detail)
@@ -372,7 +420,7 @@ func TestUIBaselineFixtures(t *testing.T) {
 		if err := compact.Click(m.Text("backToList")); err != nil {
 			t.Fatal(err)
 		}
-		compact.Frame()
+		baselineSettle(t, m, compact, func(v *ui.Tester) bool { return !v.HasText(m.Text("backToList")) })
 		if m.compactDetail || compact.HasText(m.Text("backToList")) {
 			t.Fatalf("back to list did not return to the list: %q", compact.Texts())
 		}
@@ -401,14 +449,16 @@ func TestUIBaselineFixtures(t *testing.T) {
 		if err := v.Click(m.Text("reconcileDraft")); err != nil {
 			t.Fatal(err)
 		}
-		baselineWait(t, v, func() bool { return v.HasText("preview") })
+		baselineSettle(t, m, v, func(v *ui.Tester) bool {
+			return v.HasText("preview") && v.HasText(m.Text("cancel"))
+		})
 		if !v.HasText(m.Text("reconcileDraft")) || !v.HasText(m.Text("cancel")) {
 			t.Fatalf("reconciliation dialog lost its actions: %q", v.Texts())
 		}
 		if err := v.Click(m.Text("cancel")); err != nil {
 			t.Fatal(err)
 		}
-		v.Frame()
+		baselineSettle(t, m, v, func(v *ui.Tester) bool { return !v.HasText(m.Text("cancel")) })
 		if m.publishState() != nil {
 			t.Fatal("cancel left the reconciliation dialog open")
 		}
@@ -422,20 +472,19 @@ func TestUIBaselineFixtures(t *testing.T) {
 	t.Run("config", func(t *testing.T) {
 		for _, lang := range baselineLanguages {
 			clean, _ := baselineSettings(t, lang, false)
-			if notice := clean.invalidModelSelectionNotice(); notice != "" {
-				t.Fatalf("%s clean configuration reported %q", lang, notice)
-			}
 			broken, _ := baselineSettings(t, lang, true)
 			notice := broken.invalidModelSelectionNotice()
 			if notice == "" {
 				t.Fatalf("%s broken configuration reported no invalid model selection", lang)
 			}
 			for _, size := range baselineSizes {
-				v := baselineFrame(t, clean, lang, "settings-clean", size, nil)
-				if v.HasText(notice) {
+				v := baselineFrame(t, clean, lang, "settings-clean", size, baselineSettingsReady(clean))
+				if clean.invalidModelSelectionNotice() != "" || v.HasText(notice) {
 					t.Fatalf("%s %dx%d clean configuration showed %q", lang, size.w, size.h, notice)
 				}
-				brokenView := baselineFrame(t, broken, lang, "settings-broken", size, func(v *ui.Tester) bool { return v.HasText(notice) })
+				brokenView := baselineFrame(t, broken, lang, "settings-broken", size, func(v *ui.Tester) bool {
+					return broken.providerStatusReady() && v.HasText(notice)
+				})
 				if size.w >= 1080 {
 					visibleLabel(t, brokenView, notice, float32(size.w), float32(size.h))
 				}
@@ -445,7 +494,7 @@ func TestUIBaselineFixtures(t *testing.T) {
 			preview, pf := baselineSettings(t, lang, false)
 			preview.SetConfigSubPage(ConfigSubReview)
 			for _, size := range baselineSizes {
-				v := baselineFrame(t, preview, lang, "settings-preview", size, nil)
+				v := baselineFrame(t, preview, lang, "settings-preview", size, baselineSettingsReady(preview))
 				if size.w >= 1080 {
 					if !v.HasText(preview.Text("prApplied")) || !v.HasText(preview.Text("prDraft")) {
 						t.Fatalf("%s wide window hid the preview comparison: %q", lang, v.Texts())
@@ -459,18 +508,14 @@ func TestUIBaselineFixtures(t *testing.T) {
 				if err := v.Click(preview.Text("prCompare")); err != nil {
 					t.Fatal(err)
 				}
-				v.Frame()
-				if !v.HasText(preview.Text("prApplied")) || !v.HasText(preview.Text("prDraft")) {
-					t.Fatalf("%s %dx%d did not expand the preview: %q", lang, size.w, size.h, v.Texts())
-				}
+				baselineSettle(t, preview, v, func(v *ui.Tester) bool {
+					return v.HasText(preview.Text("prApplied")) && v.HasText(preview.Text("prDraft"))
+				})
 				baselineShot(t, fmt.Sprintf("baseline-settings-preview-open-%s-%dx%d", lang, size.w, size.h), v)
 				if err := v.Click(preview.Text("prCompare")); err != nil {
 					t.Fatal(err)
 				}
-				v.Frame()
-				if v.HasText(preview.Text("prApplied")) {
-					t.Fatalf("%s %dx%d did not collapse the preview: %q", lang, size.w, size.h, v.Texts())
-				}
+				baselineSettle(t, preview, v, func(v *ui.Tester) bool { return !v.HasText(preview.Text("prApplied")) })
 			}
 			pf.mu.Lock()
 			saves, posts := pf.saveCalls, pf.postCalls
@@ -488,11 +533,11 @@ func TestUIBaselineFixtures(t *testing.T) {
 			published := fmt.Sprintf(m.Text("draftWillPublish"), 2, 2)
 			for _, size := range baselineSizes {
 				m.compactDetail = size.name == "detail"
-				ready := func(v *ui.Tester) bool { return v.HasText(prRef(baselineRepo, 151)) }
+				want := func(v *ui.Tester) bool { return v.HasText(prRef(baselineRepo, 151)) }
 				if size.name != "list" {
-					ready = func(v *ui.Tester) bool { return v.HasText(published) }
+					want = func(v *ui.Tester) bool { return v.HasText(published) }
 				}
-				v := baselineFrame(t, m, lang, "long-text", size, ready)
+				v := baselineFrame(t, m, lang, "long-text", size, want)
 				if !v.HasText(baselineHead(long.title)) {
 					t.Fatalf("%s %dx%d lost the long title: %q", lang, size.w, size.h, v.Texts())
 				}
@@ -518,7 +563,7 @@ func TestUIBaselineFixtures(t *testing.T) {
 		for _, dark := range []bool{false, true} {
 			var got palette
 			v := ui.NewTesterWith(func(c *ui.Context) { m.View(c); got = pal(c) }, wide.w, wide.h, ui.TesterOptions{Dark: dark})
-			baselineWait(t, v, func() bool { return v.HasText(published) })
+			baselineSettle(t, m, v, func(v *ui.Tester) bool { return v.HasText(published) })
 			palettes = append(palettes, got)
 			texts = append(texts, v.Texts())
 			name := "light"
