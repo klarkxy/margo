@@ -21,6 +21,7 @@ type githubLabels struct {
 	evidence             string
 	directionAssessment  string
 	nonInline            string
+	minorFindings        string
 	notReviewed          string
 	incompleteDirections string
 	recheckBlockers      string
@@ -43,6 +44,7 @@ func labelsFor(language string) githubLabels {
 			evidence:             "证据",
 			directionAssessment:  "方向评估",
 			nonInline:            "未能挂到改动行上的意见",
+			minorFindings:        "%d 条次要意见",
 			notReviewed:          "未审查的文件",
 			incompleteDirections: "未完整审查的方向",
 			recheckBlockers:      "仍未解决 / 待确认",
@@ -62,6 +64,7 @@ func labelsFor(language string) githubLabels {
 			evidence:             "根拠",
 			directionAssessment:  "方向評価",
 			nonInline:            "変更行に紐づけできなかった指摘",
+			minorFindings:        "%d 件の軽微な指摘",
 			notReviewed:          "未レビューのファイル",
 			incompleteDirections: "未完了のレビュー方向",
 			recheckBlockers:      "未解決 / 要確認",
@@ -81,6 +84,7 @@ func labelsFor(language string) githubLabels {
 			evidence:             "Evidence",
 			directionAssessment:  "Direction assessment",
 			nonInline:            "Findings not attachable to changed lines",
+			minorFindings:        "%d minor findings",
 			notReviewed:          "Files not reviewed",
 			incompleteDirections: "Incomplete directions",
 			recheckBlockers:      "Open / unclear rechecks",
@@ -835,6 +839,12 @@ func githubLocationLink(blobBase, filePath string, start, end int) string {
 }
 
 func renderGitHubFinding(f finding.Finding, labels githubLabels, blobBase string) string {
+	return renderFinding(f, labels, blobBase, !postableInline(f))
+}
+
+// renderFinding renders one finding. withLocation adds the file and line link
+// that an inline comment gets for free from its position on the diff.
+func renderFinding(f finding.Finding, labels githubLabels, blobBase string, withLocation bool) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "<!-- margo %s -->\n", findingMetadata(f))
 	if light := severityLight(f.Severity); light != "" {
@@ -846,7 +856,7 @@ func renderGitHubFinding(f finding.Finding, labels githubLabels, blobBase string
 		b.WriteString(" · security")
 	}
 	b.WriteString("\n\n")
-	if !postableInline(f) && f.Path != "" {
+	if withLocation && f.Path != "" {
 		fmt.Fprintf(&b, "%s\n\n", githubLocationLink(blobBase, f.Path, f.StartLine, f.EndLine))
 	}
 	b.WriteString(strings.TrimSpace(f.Scenario))
@@ -880,6 +890,30 @@ func skippedByDropOrKind(f finding.Finding, drop map[string]bool) bool {
 
 func postableInline(f finding.Finding) bool {
 	return f.Inline && f.Path != "" && f.StartLine >= 1 && f.EndLine >= f.StartLine
+}
+
+// inlineMinSeverity is the lowest severity that still earns an inline review
+// comment. Findings below it are folded into the review summary instead.
+const inlineMinSeverity = finding.SeverityLow
+
+// belowInlineThreshold reports a finding whose severity is known and lower
+// than the threshold. An unclassified severity keeps its inline comment so a
+// missing severity never hides a finding.
+func belowInlineThreshold(f finding.Finding) bool {
+	rank := f.Severity.Rank()
+	return rank > 0 && rank < inlineMinSeverity.Rank()
+}
+
+// inlineComment reports whether this review sends the finding as an inline comment.
+func inlineComment(f finding.Finding) bool {
+	return postableInline(f) && !belowInlineThreshold(f)
+}
+
+// foldedBefore reports a finding an earlier review already posted inline and
+// that this review would only fold. Announcing it again would duplicate the
+// earlier comment and overwrite the comment ID the ledger tracks it by.
+func foldedBefore(f finding.Finding, commentIDs map[string]int64) bool {
+	return commentIDs[f.ID] != 0 && belowInlineThreshold(f)
 }
 
 func reviewDrops(d store.Draft, drop map[string]bool) map[string]bool {
@@ -967,15 +1001,19 @@ func GitHubReview(d store.Draft, drop map[string]bool, commentIDs map[string]int
 	blobBase := githubBlobBase(d)
 	ordered := sortedDraftFindings(d.Findings)
 	for _, f := range ordered {
-		if skippedByDropOrKind(f, drop) {
+		if skippedByDropOrKind(f, drop) || foldedBefore(f, commentIDs) {
 			skipped = append(skipped, f)
 			continue
 		}
 		posted = append(posted, f)
 	}
-	var nonInline []finding.Finding
+	var nonInline, folded []finding.Finding
 	inlineCount := 0
 	for _, f := range posted {
+		if belowInlineThreshold(f) {
+			folded = append(folded, f)
+			continue
+		}
 		if !postableInline(f) {
 			nonInline = append(nonInline, f)
 			continue
@@ -1046,6 +1084,13 @@ func GitHubReview(d store.Draft, drop map[string]bool, commentIDs map[string]int
 		}
 		sections = append(sections, "## "+labels.nonInline+"\n\n"+strings.Join(parts, "\n\n"))
 	}
+	if len(folded) > 0 {
+		parts := make([]string, 0, len(folded))
+		for _, f := range folded {
+			parts = append(parts, renderFinding(f, labels, blobBase, true))
+		}
+		sections = append(sections, fmt.Sprintf("<details><summary>%s</summary>\n\n%s\n\n</details>", fmt.Sprintf(labels.minorFindings, len(folded)), strings.Join(parts, "\n\n")))
+	}
 	var resolvedBody strings.Builder
 	var rebuttedBody strings.Builder
 	prURL := recheckPRURL(d)
@@ -1098,12 +1143,15 @@ func GitHubReview(d store.Draft, drop map[string]bool, commentIDs map[string]int
 	return body, comments, posted, skipped
 }
 
-func skipReason(f finding.Finding, drop map[string]bool) string {
+func skipReason(f finding.Finding, drop map[string]bool, commentIDs map[string]int64) string {
 	if drop[f.ID] {
 		return "dropped"
 	}
 	if f.Kind == finding.KindInvestigate {
 		return "investigate"
+	}
+	if foldedBefore(f, commentIDs) {
+		return "already posted inline"
 	}
 	return "not postable"
 }
@@ -1124,7 +1172,7 @@ func DraftPreview(d store.Draft, drop map[string]bool, commentIDs map[string]int
 	} else {
 		commentIndex := 0
 		for _, f := range posted {
-			if !postableInline(f) {
+			if !inlineComment(f) {
 				continue
 			}
 			comment := comments[commentIndex]
@@ -1152,7 +1200,7 @@ func DraftPreview(d store.Draft, drop map[string]bool, commentIDs map[string]int
 		b.WriteString("(none)\n")
 	} else {
 		for _, f := range skipped {
-			fmt.Fprintf(&b, "- %s: %s", f.ID, skipReason(f, drop))
+			fmt.Fprintf(&b, "- %s: %s", f.ID, skipReason(f, drop, commentIDs))
 			if f.Kind == finding.KindInvestigate {
 				fmt.Fprintf(&b, " [%s] %s:%d %s", f.Severity, f.Path, f.StartLine, f.Title)
 			}
