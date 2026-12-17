@@ -279,27 +279,29 @@ type Model struct {
 	drops          map[string]map[string]bool
 	expanded       map[string]bool
 
-	repoTab           int
-	modelTab          int
-	telemetryTab      int
-	lastSettingsSub   int
-	historyDraft      string
-	selectedAttempt   engine.AttemptView
-	activePage        int
-	cfgSubPage        int
-	themeMode         int
-	sidebarWidth      float32
-	searchQuery       string
-	repoQuery         string
-	inventoryFilter   int
-	removeRepo        *store.RepoConfig
-	repoShortcutQuery bool
-	filterTab         int
-	wbMode            int
-	queueFilter       int
-	compactDetail     bool
-	dismissedReceipt  string
-	enqueueSuccess    string
+	repoTab              int
+	modelTab             int
+	telemetryTab         int
+	lastSettingsSub      int
+	historyDraft         string
+	selectedAttempt      engine.AttemptView
+	activePage           int
+	cfgSubPage           int
+	themeMode            int
+	notificationsSet     bool
+	notificationsEnabled bool
+	sidebarWidth         float32
+	searchQuery          string
+	repoQuery            string
+	inventoryFilter      int
+	removeRepo           *store.RepoConfig
+	repoShortcutQuery    bool
+	filterTab            int
+	wbMode               int
+	queueFilter          int
+	compactDetail        bool
+	dismissedReceipt     string
+	enqueueSuccess       string
 
 	manualInput
 	suspendedInput         *manualInput
@@ -366,12 +368,13 @@ type Model struct {
 	postFeedbackRepo   string
 	postFeedbackNumber int
 
-	OnEvents          func([]Event)
-	OnThemeChange     func(int)
-	OpenPath          func(string) error
-	PickRepoDirectory func(string) (string, error)
-	folderResult      <-chan folderSelection
-	pendingEvents     []Event
+	OnEvents              func([]Event)
+	OnThemeChange         func(int)
+	OnNotificationsChange func(bool)
+	OpenPath              func(string) error
+	PickRepoDirectory     func(string) (string, error)
+	folderResult          <-chan folderSelection
+	pendingEvents         []Event
 
 	providerStatuses       []api.ProviderStatus
 	providerStatusesErr    error

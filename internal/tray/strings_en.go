@@ -542,6 +542,8 @@ var stringsEN = map[string]string{
 	"cfgLanguage":          "Language",
 	"cfgThemeMode":         "Theme",
 	"cfgThemeHint":         "Affects only the tray on this computer and applies immediately.",
+	"cfgNotifications":     "Desktop notifications",
+	"cfgNotificationsHint": "Show system notifications for new drafts, posted reviews, and errors. Affects only the tray on this computer and applies immediately.",
 	"themeSystem":          "System",
 	"themeLight":           "Light",
 	"themeDark":            "Dark",
