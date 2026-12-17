@@ -111,51 +111,30 @@ func (m *Model) queuePRCard(c *ui.Context, view engine.PRView, canInspect, selec
 		meta = fmt.Sprintf(m.Text("qNotBefore"), view.At.Local().Format(time.DateTime))
 	}
 
-	row := ui.Column(c).
-		Key("qpr:"+key).
-		FillWidth().
-		Padding(10, 12, 10, 12).
-		Gap(5).
-		Transition(uiColorTransition)
-	row.Draw(func(p *ui.Painter, r ui.Rect) {
-		drawListRow(p, r, pal, row.Hovered(), selected)
-	}).
-		Children(func() {
-			ui.Row(c).FillWidth().Gap(4).AlignItems(ui.Center).Children(func() {
-				openLine := ui.ButtonBase(c).Grow(1).Cursor(ui.CursorPointer)
-				openLine.Children(func() {
-					ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-						uiBadge(c, m.Text("queued"), toneNeutral)
-						ui.Text(c, key).FontSize(12).Bold().TextColor(pal.Accent).Shrink(1).MinWidth(0).MaxLines(1).Ellipsis("...")
-						ui.Spacer(c)
-					})
-				})
-				if openLine.Clicked() && canInspect {
-					m.openReview(view.Key.FullName(), view.Key.Number)
-				}
-				if prCanCancel(view) {
-					if uiButtonSmall(c, m.Text("cancel"), btnQuiet).Shrink(0).Clicked() {
-						m.Run(func(ctx context.Context) error { return m.Cancel(ctx, view.Key.FullName(), view.Key.Number) })
-					}
-				}
-			})
-			if view.Title != "" || meta != "" {
-				openBody := ui.ButtonBase(c).FillWidth().Cursor(ui.CursorPointer)
-				openBody.Children(func() {
-					ui.Column(c).FillWidth().Gap(3).Children(func() {
-						if view.Title != "" {
-							ui.Text(c, view.Title).FontSize(13).Bold().TextColor(pal.Text).MaxLines(1).Ellipsis("...")
-						}
-						if meta != "" {
-							ui.Text(c, meta).FontSize(12).TextColor(pal.TextDim).MaxLines(1).Ellipsis("...")
-						}
-					})
-				})
-				if openBody.Clicked() && canInspect {
-					m.openReview(view.Key.FullName(), view.Key.Number)
-				}
-			}
+	open := func() {
+		if canInspect {
+			m.openReview(view.Key.FullName(), view.Key.Number)
+		}
+	}
+	uiListRow(c, "qpr:"+key, rowState{Selected: selected}, open, func() {
+		ui.Row(c).FillWidth().Gap(layoutRowGap).AlignItems(ui.Center).Children(func() {
+			uiBadge(c, m.Text("queued"), toneNeutral)
+			ui.Text(c, key).FontSize(layoutMetaSize).Bold().TextColor(pal.Accent).Shrink(1).MinWidth(0).MaxLines(1).Ellipsis("...")
 		})
+	}, func() {
+		if view.Title != "" {
+			ui.Text(c, view.Title).FontSize(layoutBodySize).Bold().TextColor(pal.Text).MaxLines(1).Ellipsis("...")
+		}
+		if meta != "" {
+			ui.Text(c, meta).FontSize(layoutMetaSize).TextColor(pal.TextDim).MaxLines(1).Ellipsis("...")
+		}
+	}, func() {
+		if prCanCancel(view) {
+			if uiButtonSmall(c, m.Text("cancel"), btnQuiet).Shrink(0).Clicked() {
+				m.Run(func(ctx context.Context) error { return m.Cancel(ctx, view.Key.FullName(), view.Key.Number) })
+			}
+		}
+	})
 }
 
 func attemptDurationText(attempt engine.AttemptView, now time.Time) string {
@@ -189,68 +168,50 @@ func (m *Model) queueAttempt(c *ui.Context, attempt engine.AttemptView, title st
 	}
 	meta := strings.Join(metaParts, " · ")
 
-	row := ui.Column(c).
-		Key("qattempt:"+attempt.ID).
-		FillWidth().
-		Padding(10, 12, 10, 12).
-		Gap(5).
-		Transition(uiColorTransition)
-	row.Draw(func(p *ui.Painter, r ui.Rect) {
-		drawListRow(p, r, pal, row.Hovered(), selected)
-	}).
-		Children(func() {
-			ui.Row(c).FillWidth().Gap(4).AlignItems(ui.Center).Children(func() {
-				openLine := ui.ButtonBase(c).Grow(1).Cursor(ui.CursorPointer)
-				openLine.Children(func() {
-					ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-						uiBadge(c, attemptStatusText(m, attempt), attemptTone(attempt)).Tooltip(attempt.ID)
-						if repo != "" {
-							ui.Text(c, ref).FontSize(12).Bold().TextColor(pal.Accent).Shrink(1).MinWidth(0).MaxLines(1).Ellipsis("...")
-						}
-						ui.Spacer(c)
-					})
-				})
-				if openLine.Clicked() {
-					m.openJob(attempt)
-				}
-				if repo != "" && attemptRunning(attempt) {
-					if uiButtonSmall(c, m.Text("cancel"), btnQuiet).Shrink(0).Clicked() {
-						m.Run(func(ctx context.Context) error { return m.Cancel(ctx, repo, number) })
-					}
-				} else if repo != "" && canRetry {
-					if uiButtonSmall(c, m.Text("retry"), btnQuiet).Shrink(0).Clicked() {
-						m.runRetry(repo, number, attempt.ID)
-					}
-					if uiButtonSmall(c, m.Text("rerunCurrentConfig"), btnQuiet).Shrink(0).Clicked() {
-						m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, repo, number, "") })
-					}
-				}
-			})
-			if title != "" || meta != "" {
-				openBody := ui.ButtonBase(c).FillWidth().Cursor(ui.CursorPointer)
-				openBody.Children(func() {
-					ui.Column(c).FillWidth().Gap(3).Children(func() {
-						if title != "" {
-							ui.Text(c, title).FontSize(13).Bold().TextColor(pal.Text).MaxLines(1).Ellipsis("...")
-						}
-						if meta != "" {
-							ui.Text(c, meta).FontSize(12).TextColor(pal.TextDim).MaxLines(1).Ellipsis("...")
-						}
-					})
-				})
-				if openBody.Clicked() {
-					m.openJob(attempt)
-				}
+	uiListRow(c, "qattempt:"+attempt.ID, rowState{
+		Selected: selected,
+		Busy:     attemptRunning(attempt),
+		Failed:   attemptError(attempt),
+	}, func() { m.openJob(attempt) }, func() {
+		ui.Row(c).FillWidth().Gap(layoutRowGap).AlignItems(ui.Center).Children(func() {
+			uiBadge(c, attemptStatusText(m, attempt), attemptTone(attempt)).Tooltip(attempt.ID)
+			if repo != "" {
+				ui.Text(c, ref).FontSize(layoutMetaSize).Bold().TextColor(pal.Accent).Shrink(1).MinWidth(0).MaxLines(1).Ellipsis("...")
 			}
-			if attemptError(attempt) {
-				ex := explainAttemptError(attempt)
-				ui.Text(c, m.Text(ex.key)).FontSize(12).Bold().TextColor(pal.Danger).MaxLines(2).Ellipsis("...")
-				if attempt.Error != "" {
-					ui.Text(c, firstLine(attempt.Error)).FontSize(12).TextColor(pal.TextMuted).MaxLines(1).Ellipsis("...")
-				}
-			}
-			m.attemptPublication(c, attempt)
 		})
+	}, func() {
+		if title != "" {
+			ui.Text(c, title).FontSize(layoutBodySize).Bold().TextColor(pal.Text).MaxLines(1).Ellipsis("...")
+		}
+		if meta != "" {
+			ui.Text(c, meta).FontSize(layoutMetaSize).TextColor(pal.TextDim).MaxLines(1).Ellipsis("...")
+		}
+		if attemptError(attempt) {
+			ex := explainAttemptError(attempt)
+			ui.Text(c, m.Text(ex.key)).FontSize(layoutMetaSize).Bold().TextColor(pal.Danger).MaxLines(2).Ellipsis("...")
+			if attempt.Error != "" {
+				ui.Text(c, firstLine(attempt.Error)).FontSize(layoutMetaSize).TextColor(pal.TextMuted).MaxLines(1).Ellipsis("...")
+			}
+		}
+		m.attemptPublication(c, attempt)
+	}, func() {
+		if repo == "" {
+			return
+		}
+		switch {
+		case attemptRunning(attempt):
+			if uiButtonSmall(c, m.Text("cancel"), btnQuiet).Shrink(0).Clicked() {
+				m.Run(func(ctx context.Context) error { return m.Cancel(ctx, repo, number) })
+			}
+		case canRetry:
+			if uiButtonSmall(c, m.Text("retry"), btnQuiet).Shrink(0).Clicked() {
+				m.runRetry(repo, number, attempt.ID)
+			}
+			if uiButtonSmall(c, m.Text("rerunCurrentConfig"), btnQuiet).Shrink(0).Clicked() {
+				m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, repo, number, "") })
+			}
+		}
+	})
 }
 
 func (m *Model) cfgField(c *ui.Context, key, label string, value *string, placeholder string, commit func()) ui.Element {
@@ -260,12 +221,15 @@ func (m *Model) cfgField(c *ui.Context, key, label string, value *string, placeh
 	if m.cfgActiveFields == nil {
 		m.cfgActiveFields = map[string]*cfgFieldEdit{}
 	}
-	field := uiField(c, label, value, placeholder).OnSubmit(func() {
-		if entry := m.cfgActiveFields[key]; entry != nil {
-			entry.start = *value
-			entry.dirtyBefore = true
-		}
-		commit()
+	var field ui.Element
+	uiFormRow(c, label, func() {
+		field = uiField(c, "", value, placeholder).OnSubmit(func() {
+			if entry := m.cfgActiveFields[key]; entry != nil {
+				entry.start = *value
+				entry.dirtyBefore = true
+			}
+			commit()
+		})
 	})
 	m.focusConfigEditor(key, field)
 	changed := field.Changed()
