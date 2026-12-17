@@ -556,10 +556,11 @@ func runRecheckWithCheckpoint(ctx context.Context, opts Options, common CommonPr
 			out.rechecks = append(out.rechecks, finding.Recheck{ID: f.ID, Status: finding.RecheckUnclear, Kind: f.Kind, Severity: f.Severity, Title: f.Title, Path: f.Path, StartLine: f.StartLine, EndLine: f.EndLine})
 		}
 		if err != nil {
-			out.failure = &Failure{Agent: "recheck", Error: llm.SanitizeErrorText(err.Error())}
+			text := llm.SanitizeErrorText(failureText(ctx, err, opts.Timeout))
+			out.failure = &Failure{Agent: "recheck", Error: text}
 			report.Failed = true
 			report.Stats.Failed = true
-			report.Error = llm.SanitizeErrorText(err.Error())
+			report.Error = text
 		}
 		out.report = report
 	}
@@ -950,10 +951,11 @@ func runDirectionReviewersWithCheckpoint(ctx context.Context, opts Options, comm
 			}
 			reports[i] = AgentReport{Name: name, Kind: "reviewer", Group: k, Direction: directionLabel}
 			fail := func(err error) {
+				text := llm.SanitizeErrorText(failureText(ctx, err, opts.Timeout))
 				reports[i].Failed = true
 				reports[i].Stats.Failed = true
-				reports[i].Error = llm.SanitizeErrorText(err.Error())
-				failures[i] = Failure{Agent: name, Group: k, Direction: directionLabel, Error: llm.SanitizeErrorText(err.Error())}
+				reports[i].Error = text
+				failures[i] = Failure{Agent: name, Group: k, Direction: directionLabel, Error: text}
 				errs[i] = err
 				outcomes[i].err = err
 			}
@@ -1066,10 +1068,11 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 		}
 		reports[i] = AgentReport{Name: name, Kind: "reviewer", Group: group.Index, Files: files}
 		fail := func(err error) {
+			text := llm.SanitizeErrorText(failureText(ctx, err, opts.Timeout))
 			reports[i].Failed = true
 			reports[i].Stats.Failed = true
-			reports[i].Error = llm.SanitizeErrorText(err.Error())
-			failures[i] = Failure{Agent: name, Group: group.Index, Files: files, Error: llm.SanitizeErrorText(err.Error())}
+			reports[i].Error = text
+			failures[i] = Failure{Agent: name, Group: group.Index, Files: files, Error: text}
 			errs[i] = err
 			outcomes[i].err = err
 		}

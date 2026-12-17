@@ -3,11 +3,25 @@ package review
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"time"
 )
 
 var ErrReviewTimeout = errors.New("review timeout")
+
+// failureText renders err for a failure record. A cancellation whose cause is
+// the review time budget is reported as a timeout, because the bare
+// context.Canceled that agents return reads like a manual stop.
+func failureText(ctx context.Context, err error, timeout time.Duration) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, context.Canceled) && errors.Is(context.Cause(ctx), ErrReviewTimeout) {
+		return fmt.Sprintf("timed out after %s of active review time", timeout)
+	}
+	return err.Error()
+}
 
 type budgetKey struct{}
 
