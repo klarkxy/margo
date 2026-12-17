@@ -129,6 +129,29 @@ margo doctor --quick @daily
 margo config explain --repo my-org/service --author guest-dev --role CONTRIBUTOR
 ```
 
+### 仓库级审查配置与每日 Token 预算
+
+可在 `repos[]` 或通过 `margo repos` CLI 为单个仓库配置覆盖项（`model`、`effort`、`intensity`、`plan`、`timeout`、`idle_timeout`、`language`、`tokens_per_day`、`auto_post`）。命中 `routes` 规则时以 `routes` 优先，`repos[]` 覆盖全局默认项：
+
+```sh
+# 为单个仓库配置模型、审查参数、每日 token 预算与自动发布策略
+margo repos set my-org/service --model @heavy --effort high --intensity heavy --plan groups --timeout 20m --idle-timeout 3m --language en --tokens-per-day 2M --auto-post false
+
+# 查看已配置仓库、用 default/unlimited 清除单个字段，或清空全部审查覆盖项
+margo repos list
+margo repos set my-org/service --tokens-per-day unlimited --auto-post default
+margo repos clear my-org/service
+```
+
+全局自动轮询限额（`watch.limits.per_hour`、`watch.limits.per_day` 与 `watch.limits.tokens_per_day`）可通过 `margo config limits` 查看或修改。每日 token 预算支持 `k`、`M`、`B` 简写及 `unlimited`/`0`，按本地自然日作用于自动轮询审查（手动审查不受限制），可通过 `margo serve status` 查看当日用量与各仓库明细：
+
+```sh
+margo config limits --per-hour 5 --per-day 30 --tokens-per-day 10M
+margo config limits --tokens-per-day unlimited
+margo config explain --repo my-org/service
+margo serve status
+```
+
 只有 `margo pr` 与 `margo post` 必需预置 GitHub 凭据；`margo serve` 与 `margo-tray` 支持无凭据启动，启动后可在 `margo-tray`（**设置 -> 发布**）或 CLI（`margo github login --web`、`margo github import [login]`、`printf '%s\n' "$TOKEN" | margo github login --token-stdin`）中登录或直接从默认 `gh` 导入专属账号。专属凭据保存在 Margo 独立的系统凭据库命名空间中，不会修改终端默认 `gh` 的当前账号，通过托盘或 `margo github use` 切换账号会实时热生效，无需重启 `margo serve`。未设置 `github.user` 时按 `GH_TOKEN`、`GITHUB_TOKEN`、`gh auth token` 顺序读取；设置 `github.user` 且未写入 Margo 凭据库时回退到 `gh auth token --hostname github.com --user <user>`。
 
 自动初筛中，省略 `watch.authors` 或设为 `null` 时，默认允许 `OWNER`、`MEMBER` 和 `COLLABORATOR`。`CONTRIBUTOR` 是合法角色，但并非默认值。显式空列表不匹配任何人。角色未知或首尾带空白时，自动初筛暂停，直至修正并确认；托盘不会静默丢弃角色。
@@ -163,7 +186,7 @@ margo jobs retry <attempt-id>
 - 审查过程按输入指纹持久化双层检查点（包含 `survey`、`planner`、各方向或各分组 `reviewer` 与 `recheck` 阶段结果，以及同一模型端点下的多轮工具调用进度）。任务中断、瞬时报错重试、`margo serve` 重启或 `@pool` 跨模型容灾切换时会自动断点续接；在 `margo review`、`margo pr` 或 `margo jobs retry` 中传入 `--fresh` 可强制从头重跑，代码 diff 一旦变化也会自动使旧检查点失效。
 - 启用 `watch.wait_for_checks` 后，自动审查会区分「确认没有 CI」和「无法读取 CI」（含 403/404）。CI 失败或无法读取时不会放行。服务运行期间，同一提交从轮询间隔开始按倍数退避重查，间隔最长一小时，最多重查 24 小时；若配置的间隔或限流等待时间更长，则以更长者为准。暂停时停止重查。重查结束后，可手动发起审查或推送新提交。已确认仍在运行的 CI 则沿用原有规则，自首次发现提交起最多等 30 分钟。
 - `watch.who: requested` 只识别对个人的审查请求，不推断团队成员身份。自动发布前若不再符合条件，草稿会保留在本地；重新请求审查不会自动补发已有草稿。
-- 手动审查只生成本地草稿；只有开启 `watch.auto_post` 后的自动轮询审查才会自动发布。若重试耗尽后仍存在失败或超时的子 agent（不完整草稿），系统会自动跳过自动发布并将草稿保留为本地 `open` 状态供人工核查。
+- 手动审查只生成本地草稿；只有当最终生效的自动发布已开启（全局 `watch.auto_post` 或通过 `repos[].auto_post` 按仓库覆盖）时，自动轮询审查才会自动发布。若重试耗尽后仍存在失败或超时的子 agent（不完整草稿），系统会自动跳过自动发布并将草稿保留为本地 `open` 状态供人工核查。
 - 发布中断后若草稿标记为待核对，运行 `margo post <draft-id> --reconcile` 核对原审查结果，不会重复提交。
 - 升级前先停止 `margo serve` 与 `margo-tray` 并备份状态目录，重启后用 `margo serve status` 核对运行版本。
 

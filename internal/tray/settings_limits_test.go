@@ -246,3 +246,112 @@ func TestLimitUndoKeepsLegacyRoleGate(t *testing.T) {
 		t.Fatal("undo bypassed the legacy role repair gate")
 	}
 }
+
+func TestGlobalDailyTokenBudgetRoundTripAndValidation(t *testing.T) {
+	if got := formatEditableTokenBudget(0); got != "" {
+		t.Fatalf("formatEditableTokenBudget(0) = %q, want empty", got)
+	}
+	if got := formatEditableTokenBudget(500_000); got != "500K" {
+		t.Fatalf("formatEditableTokenBudget(500000) = %q, want 500K", got)
+	}
+	if got := formatEditableTokenBudget(2_000_000); got != "2M" {
+		t.Fatalf("formatEditableTokenBudget(2000000) = %q, want 2M", got)
+	}
+	if got := formatEditableTokenBudget(1_234_567); got != "1234567" {
+		t.Fatalf("formatEditableTokenBudget(1234567) = %q, want exact 1234567", got)
+	}
+
+	t.Cleanup(store.SetConfigDirForTest(t.TempDir()))
+	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
+	cfg := store.DefaultConfig()
+	cfg.Watch.Limits.TokensPerDay = 5_000_000
+	if err := store.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	start := func() (*Model, *ui.Tester) {
+		f := &fakeClient{status: api.Status{Language: "en", APIVersion: api.APIVersion}}
+		f.status.Watch.DayTokens = 2_500_000
+		f.status.Watch.DayTokenLimit = 5_000_000
+		m := NewModel(limitDiskClient{f})
+		m.SetWindowVisible(true)
+		m.SetActivePage(PageConfig)
+		m.SetConfigSubPage(ConfigSubPolling)
+		if _, err := m.Refresh(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		return m, ui.NewTester(m.View, 1164, 1200)
+	}
+
+	m, v := start()
+	done := make(chan struct{}, 2)
+	m.Redraw = func() { done <- struct{}{} }
+	apply := func(wantTokens int64) {
+		t.Helper()
+		checkDraftFields(t, m, "watch.limits.tokens_per_day")
+		clickConfigApply(t, m, v)
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("Apply did not finish: %v", m.configApplyError())
+		}
+		v.Frame()
+		checkDraftFields(t, m)
+		if m.cfgBase.Watch.Limits.TokensPerDay != wantTokens {
+			t.Fatalf("TokensPerDay = %d, want %d", m.cfgBase.Watch.Limits.TokensPerDay, wantTokens)
+		}
+	}
+
+	if err := v.Click("2M"); err != nil {
+		t.Fatal(err)
+	}
+	v.Frame()
+	for _, want := range []string{
+		fmt.Sprintf(m.Text("tokenUsage"), "2.5M", "5M"),
+		fmt.Sprintf(m.Text("tokenCandidate"), "2M"),
+		m.Text("tokenWait"),
+	} {
+		if !v.HasText(want) {
+			t.Fatalf("missing %q in %v", want, v.Texts())
+		}
+	}
+	// Undo via configChange restores baseline 5M.
+	base := newConfigForm(m.cfgBase)
+	change := m.configChange("watch.limits.tokens_per_day", &base)
+	if change.from != "5M" || change.to != "2M" || change.undo == nil {
+		t.Fatalf("unexpected change = %+v", change)
+	}
+	change.undo()
+	m.stageConfigEdit()
+	checkDraftFields(t, m)
+
+	// Edit shorthand "500k", apply, then exact "1234567", apply and verify lossless reload.
+	editLimit(t, v, m.Text("quotaTokensDay"), "500k")
+	apply(500_000)
+	editLimit(t, v, m.Text("quotaTokensDay"), "1234567")
+	apply(1_234_567)
+
+	restarted, _ := start()
+	if restarted.cfgBase.Watch.Limits.TokensPerDay != 1_234_567 || restarted.cfgForm.LimitTokensPerDay != "1234567" {
+		t.Fatalf("lossless round-trip failed: base=%d form=%q", restarted.cfgBase.Watch.Limits.TokensPerDay, restarted.cfgForm.LimitTokensPerDay)
+	}
+
+	// Invalid values block Apply cleanly.
+	for _, bad := range []string{"", "-5", "abc", "1.5"} {
+		t.Run("invalid/"+bad, func(t *testing.T) {
+			cfg2 := store.DefaultConfig()
+			cfg2.Watch.Limits.TokensPerDay = 500_000
+			m2, f2 := phaseBFixture(t, cfg2)
+			m2.SetConfigSubPage(ConfigSubPolling)
+			v2 := ui.NewTester(m2.View, 1164, 1200)
+			editLimit(t, v2, m2.Text("quotaTokensDay"), bad)
+			if !m2.cfgDirty {
+				t.Fatalf("invalid input %q not staged", bad)
+			}
+			clickConfigApply(t, m2, v2)
+			v2.Frame()
+			if !m2.hasConfigFieldError("watch.limits.tokens_per_day") || f2.saveCalls != 0 {
+				t.Fatalf("invalid token budget %q was not blocked: err=%v saves=%d", bad, m2.configApplyError(), f2.saveCalls)
+			}
+		})
+	}
+}

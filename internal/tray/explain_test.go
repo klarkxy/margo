@@ -52,6 +52,8 @@ func TestExplanationTablesCoverPolicyStatesInAllLanguages(t *testing.T) {
 		{policy.ReasonBreakerOpen, "模型服务连续出错，自动审查暂停一会儿再试。"},
 		{policy.ReasonQuotaHour, "近 1 小时的自动启动次数已达上限，等待额度释放。"},
 		{policy.ReasonQuotaDay, "近 24 小时的自动启动次数已达上限，等待额度释放。"},
+		{policy.ReasonTokenBudgetGlobal, "今日全局 Token 预算已用完，等待次日重置。"},
+		{policy.ReasonTokenBudgetRepo, "今日该仓库的 Token 预算已用完，等待次日重置。"},
 	}
 	if len(reasonExplanations) != len(reasons) {
 		t.Fatalf("reason explanation count = %d, want %d", len(reasonExplanations), len(reasons))
@@ -443,5 +445,31 @@ func TestVerificationPendingHidesRetriesAndKeepsAccessReason(t *testing.T) {
 	v.Reason = policy.ReasonAccessBlocked
 	if ex, ok := explainPR(v); !ok || ex.key != "reason_access_blocked" {
 		t.Fatal("permission warning masked")
+	}
+}
+
+func TestExplainTokenBudgetReasons(t *testing.T) {
+	m := &Model{status: api.Status{Language: "en"}}
+
+	globalView := testPRView("o/r", 11)
+	globalView.Reason = policy.ReasonTokenBudgetGlobal
+	ex, ok := explainPR(globalView)
+	if !ok || ex.key != "reason_token_budget_global" || ex.primary != suggestLimits {
+		t.Fatalf("global token budget explainPR = %#v, %v", ex, ok)
+	}
+	m.runSuggestion(ex.primary, "o/r", 11)
+	if m.ActivePage() != PageConfig || m.ConfigSubPage() != ConfigSubPolling {
+		t.Fatalf("global token budget suggestion opened page=%d sub=%d, want config/polling", m.ActivePage(), m.ConfigSubPage())
+	}
+
+	repoView := testPRView("o/r", 12)
+	repoView.Reason = policy.ReasonTokenBudgetRepo
+	ex, ok = explainPR(repoView)
+	if !ok || ex.key != "reason_token_budget_repo" || ex.primary != suggestRepos {
+		t.Fatalf("repo token budget explainPR = %#v, %v", ex, ok)
+	}
+	m.runSuggestion(ex.primary, "o/r", 12)
+	if m.ActivePage() != PageRepos {
+		t.Fatalf("repo token budget suggestion opened page=%d, want repos", m.ActivePage())
 	}
 }

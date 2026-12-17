@@ -485,3 +485,82 @@ func reviewPRForTest(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 	err = d.Ledger.SaveDraft(&out.Draft)
 	return out, err
 }
+
+func TestReviewPRRepoSettingsFlowToReviewAndDraft(t *testing.T) {
+	t.Cleanup(store.SetConfigDirForTest(t.TempDir()))
+	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
+	local, baseSHA, headSHA := setupReviewPRRepo(t)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/repos/o/r/pulls/7" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"number":7,"title":"title","body":"body","state":"open","draft":false,"html_url":"https://example.test/o/r/pull/7","user":{"login":"alice"},"head":{"sha":%q},"base":{"repo":{"full_name":"o/r"},"sha":%q,"ref":"main"}}`, headSHA, baseSHA)
+	}))
+	defer ts.Close()
+
+	var llmBody string
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		if data, err := json.Marshal(payload); err == nil {
+			llmBody = string(data)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"findings\\\":[]}\"}}]}\n\ndata: [DONE]\n\n"))
+	}))
+	defer llmSrv.Close()
+
+	t.Setenv("TEST_REPO_SETTINGS_KEY", "sk-test")
+	cfg := store.DefaultConfig()
+	cfg.Language = "en"
+	cfg.Intensity = store.IntensityLight
+	cfg.Plan = "survey"
+	cfg.Timeout = "20m"
+	cfg.IdleTimeout = "2m"
+	cfg.Providers = []store.ProviderConfig{{
+		Name:      "stub",
+		Protocol:  store.ProtocolOpenAIChat,
+		BaseURL:   llmSrv.URL + "/v1",
+		APIKeyEnv: "TEST_REPO_SETTINGS_KEY",
+	}}
+	cfg.Model = "stub/default-model"
+	cfg.Repos = []store.RepoConfig{{
+		Name:        "o/r",
+		Path:        local,
+		Intensity:   store.IntensityHeavy,
+		Plan:        "groups",
+		Timeout:     "12m",
+		IdleTimeout: "4m",
+		Language:    "ja",
+	}}
+
+	var gotOpts ReviewOptions
+	origExecute := executeReview
+	executeReview = func(ctx context.Context, cfg store.Config, opts ReviewOptions, input *source.ReviewInput) (review.Result, error) {
+		gotOpts = opts
+		return origExecute(ctx, cfg, opts, input)
+	}
+	defer func() { executeReview = origExecute }()
+
+	db := ledgerFactories[0].open(t)
+	res, err := reviewPRForTest(context.Background(), Deps{
+		Config: cfg,
+		Ledger: db,
+		GitHub: &gh.Client{BaseURL: ts.URL, HTTP: ts.Client()},
+	}, PRRequest{Owner: "o", Repo: "r", Number: 7})
+	if err != nil {
+		t.Fatalf("reviewPRForTest failed: %v", err)
+	}
+	if gotOpts.Language != "ja" || gotOpts.Intensity != store.IntensityHeavy || gotOpts.Plan != "groups" ||
+		gotOpts.Timeout != 12*time.Minute || gotOpts.IdleTimeout != 4*time.Minute {
+		t.Fatalf("unexpected ReviewOptions: %+v", gotOpts)
+	}
+	if res.Draft.Language != "ja" || res.Draft.Intensity != store.IntensityHeavy || res.Draft.Plan != "groups" {
+		t.Fatalf("unexpected Draft settings: lang=%q intensity=%q plan=%q", res.Draft.Language, res.Draft.Intensity, res.Draft.Plan)
+	}
+	if !strings.Contains(llmBody, "Japanese") && !strings.Contains(llmBody, "日本語") {
+		t.Fatalf("expected Japanese language instruction in LLM request, got: %s", llmBody)
+	}
+}

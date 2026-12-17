@@ -188,8 +188,9 @@ func (m *Model) addRepoDraft() error {
 // The selected source for each field is explicit; no first/last winner.
 // watch_mode and the legacy watch bit are one logical field.
 type repoChoices struct {
-	Name, Mode, Path, Model, Effort int
-	Rename                          string
+	Name, Mode, Path, Model, Effort                                         int
+	Intensity, Plan, Timeout, IdleTimeout, Language, TokensPerDay, AutoPost int
+	Rename                                                                  string
 }
 
 func (m *Model) repositoryChoices(key string) *repoChoices {
@@ -223,7 +224,44 @@ func (m *Model) conflictEditor(c *ui.Context, pal palette, name string, ids []in
 		column("path", &choice.Path, func(r store.RepoConfig) string { return r.Path })
 		column("model", &choice.Model, func(r store.RepoConfig) string { return r.Model })
 		column("effort", &choice.Effort, func(r store.RepoConfig) string { return r.Effort })
-		if choice.Name != 0 && choice.Mode != 0 && choice.Path != 0 && choice.Model != 0 && choice.Effort != 0 && uiButtonSmall(c, m.Text("repoResolve"), btnPrimary).Clicked() {
+		optionalColumn := func(label string, selected *int, value func(store.RepoConfig) string) {
+			first := value(m.cfgForm.Repos[ids[0]])
+			differs := false
+			for _, id := range ids[1:] {
+				if value(m.cfgForm.Repos[id]) != first {
+					differs = true
+					break
+				}
+			}
+			if !differs {
+				*selected = ids[0] + 1
+				return
+			}
+			column(label, selected, value)
+		}
+		optionalColumn("intensity", &choice.Intensity, func(r store.RepoConfig) string { return r.Intensity })
+		optionalColumn("plan", &choice.Plan, func(r store.RepoConfig) string { return r.Plan })
+		optionalColumn("timeout", &choice.Timeout, func(r store.RepoConfig) string { return r.Timeout })
+		optionalColumn("idle_timeout", &choice.IdleTimeout, func(r store.RepoConfig) string { return r.IdleTimeout })
+		optionalColumn("language", &choice.Language, func(r store.RepoConfig) string { return r.Language })
+		optionalColumn("tokens_per_day", &choice.TokensPerDay, func(r store.RepoConfig) string {
+			if r.TokensPerDay <= 0 {
+				return "0"
+			}
+			return formatEditableTokenBudget(r.TokensPerDay)
+		})
+		optionalColumn("auto_post", &choice.AutoPost, func(r store.RepoConfig) string {
+			if r.AutoPost == nil {
+				return "inherit"
+			}
+			if *r.AutoPost {
+				return "true"
+			}
+			return "false"
+		})
+		ready := choice.Name != 0 && choice.Mode != 0 && choice.Path != 0 && choice.Model != 0 && choice.Effort != 0 &&
+			choice.Intensity != 0 && choice.Plan != 0 && choice.Timeout != 0 && choice.IdleTimeout != 0 && choice.Language != 0 && choice.TokensPerDay != 0 && choice.AutoPost != 0
+		if ready && uiButtonSmall(c, m.Text("repoResolve"), btnPrimary).Clicked() {
 			commit = func() { m.resolveRepoConflict(ids, *choice) }
 		}
 	})
@@ -232,8 +270,26 @@ func (m *Model) conflictEditor(c *ui.Context, pal palette, name string, ids []in
 
 func (m *Model) resolveRepoConflict(ids []int, choice repoChoices) {
 	repos := m.cfgForm.Repos
-	r := store.RepoConfig{Name: repos[choice.Name-1].Name, Path: repos[choice.Path-1].Path, Model: repos[choice.Model-1].Model, Effort: repos[choice.Effort-1].Effort}
-	r.SetWatchMode(repos[choice.Mode-1].EffectiveWatchMode())
+	pick := func(sel int) int {
+		if sel <= 0 || sel > len(repos) {
+			return ids[0]
+		}
+		return sel - 1
+	}
+	r := store.RepoConfig{
+		Name:         repos[pick(choice.Name)].Name,
+		Path:         repos[pick(choice.Path)].Path,
+		Model:        repos[pick(choice.Model)].Model,
+		Effort:       repos[pick(choice.Effort)].Effort,
+		Intensity:    repos[pick(choice.Intensity)].Intensity,
+		Plan:         repos[pick(choice.Plan)].Plan,
+		Timeout:      repos[pick(choice.Timeout)].Timeout,
+		IdleTimeout:  repos[pick(choice.IdleTimeout)].IdleTimeout,
+		Language:     repos[pick(choice.Language)].Language,
+		TokensPerDay: repos[pick(choice.TokensPerDay)].TokensPerDay,
+		AutoPost:     cloneBoolPtr(repos[pick(choice.AutoPost)].AutoPost),
+	}
+	r.SetWatchMode(repos[pick(choice.Mode)].EffectiveWatchMode())
 	repos[ids[0]] = r
 	for i := len(ids) - 1; i > 0; i-- {
 		m.deleteRepoRule(ids[i])
@@ -270,6 +326,8 @@ func (m *Model) repoNameRepair(c *ui.Context, pal palette, idx int) func() {
 					f.Repos[idx].Name = name
 					delete(m.repoChoices, key)
 					delete(m.editingRepoPaths, key)
+					delete(m.repoMoreOpen, key)
+					delete(f.RepoTokenInputs, key)
 					delete(m.cfgActiveFields, "repo.path."+key)
 					m.clearRepoQuery()
 					m.stageConfigEdit()

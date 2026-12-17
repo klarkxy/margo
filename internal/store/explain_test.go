@@ -187,3 +187,76 @@ func TestUnknownConfigKeysAcceptsOnDiskMarkers(t *testing.T) {
 		t.Fatalf("unknown keys = %#v, want none", keys)
 	}
 }
+
+func TestExplainConfigRepoOverridesAndTokenBudgets(t *testing.T) {
+	boolPtr := func(v bool) *bool { return &v }
+	cfg := Config{Model: "m", Language: "en"}
+	cfg.Watch.AutoPost = true
+	cfg.Watch.Limits.TokensPerDay = 2_000_000
+	cfg.Repos = []RepoConfig{
+		{
+			Name:         "o/r",
+			Intensity:    IntensityHeavy,
+			Plan:         "groups",
+			Timeout:      "12m",
+			IdleTimeout:  "5m",
+			Language:     "ja",
+			TokensPerDay: 500_000,
+			AutoPost:     boolPtr(false),
+		},
+		{
+			Name: "o/unlimited",
+		},
+		{
+			Name:     "o/on",
+			AutoPost: boolPtr(true),
+		},
+	}
+
+	got := explainMap(t, cfg, ExplainScope{Repo: &cfg.Repos[0], RepoIndex: 0, RepoName: "o/r", PersonIndex: -1})
+	if got["language"].Value != "ja" || got["language"].Source != "repos[0] (o/r)" || got["language"].Explicit != "ja" {
+		t.Errorf("language = %#v", got["language"])
+	}
+	if got["intensity"].Value != IntensityHeavy || got["intensity"].Source != "repos[0] (o/r)" {
+		t.Errorf("intensity = %#v", got["intensity"])
+	}
+	if got["plan"].Value != "groups" || got["plan"].Source != "repos[0] (o/r)" {
+		t.Errorf("plan = %#v", got["plan"])
+	}
+	if got["timeout"].Value != "12m0s" || got["timeout"].Source != "repos[0] (o/r)" {
+		t.Errorf("timeout = %#v", got["timeout"])
+	}
+	if got["idle_timeout"].Value != "5m0s" || got["idle_timeout"].Source != "repos[0] (o/r)" {
+		t.Errorf("idle_timeout = %#v", got["idle_timeout"])
+	}
+	if got["watch.limits.tokens_per_day"].Value != "2000000" || got["watch.limits.tokens_per_day"].Source != "config" || got["watch.limits.tokens_per_day"].Explicit != "2000000" {
+		t.Errorf("watch.limits.tokens_per_day = %#v", got["watch.limits.tokens_per_day"])
+	}
+	if got["repo.tokens_per_day"].Value != "500000" || got["repo.tokens_per_day"].Source != "repos[0].tokens_per_day" || got["repo.tokens_per_day"].Explicit != "500000" {
+		t.Errorf("repo.tokens_per_day = %#v", got["repo.tokens_per_day"])
+	}
+	if got["repo.auto_post"].Value != "false" || got["repo.auto_post"].Source != "repos[0].auto_post" || got["repo.auto_post"].Explicit != "false" {
+		t.Errorf("repo.auto_post = %#v", got["repo.auto_post"])
+	}
+
+	gotInheritGlobalOn := explainMap(t, cfg, ExplainScope{Repo: &cfg.Repos[1], RepoIndex: 1, RepoName: "o/unlimited", PersonIndex: -1})
+	if gotInheritGlobalOn["repo.auto_post"].Value != "true" || gotInheritGlobalOn["repo.auto_post"].Source != "watch.auto_post" || gotInheritGlobalOn["repo.auto_post"].Explicit != "" {
+		t.Errorf("inherited watch.auto_post=true repo.auto_post = %#v", gotInheritGlobalOn["repo.auto_post"])
+	}
+
+	gotUnlimited := explainMap(t, Config{Model: "m", Repos: cfg.Repos}, ExplainScope{Repo: &cfg.Repos[1], RepoIndex: 1, RepoName: "o/unlimited", PersonIndex: -1})
+	if gotUnlimited["watch.limits.tokens_per_day"].Value != "unlimited" || gotUnlimited["watch.limits.tokens_per_day"].Source != "default" || gotUnlimited["watch.limits.tokens_per_day"].Explicit != "" {
+		t.Errorf("default watch.limits.tokens_per_day = %#v", gotUnlimited["watch.limits.tokens_per_day"])
+	}
+	if gotUnlimited["repo.tokens_per_day"].Value != "unlimited" || gotUnlimited["repo.tokens_per_day"].Source != "default" || gotUnlimited["repo.tokens_per_day"].Explicit != "" {
+		t.Errorf("default repo.tokens_per_day = %#v", gotUnlimited["repo.tokens_per_day"])
+	}
+	if gotUnlimited["repo.auto_post"].Value != "false" || gotUnlimited["repo.auto_post"].Source != "default" || gotUnlimited["repo.auto_post"].Explicit != "" {
+		t.Errorf("default repo.auto_post = %#v", gotUnlimited["repo.auto_post"])
+	}
+
+	gotRepoOn := explainMap(t, Config{Model: "m", Repos: cfg.Repos}, ExplainScope{Repo: &cfg.Repos[2], RepoIndex: 2, RepoName: "o/on", PersonIndex: -1})
+	if gotRepoOn["repo.auto_post"].Value != "true" || gotRepoOn["repo.auto_post"].Source != "repos[2].auto_post" || gotRepoOn["repo.auto_post"].Explicit != "true" {
+		t.Errorf("repo auto_post=true = %#v", gotRepoOn["repo.auto_post"])
+	}
+}

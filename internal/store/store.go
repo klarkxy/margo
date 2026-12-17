@@ -74,12 +74,66 @@ const (
 )
 
 type RepoConfig struct {
-	Name      string `json:"name"`
-	Path      string `json:"path"`
-	Watch     bool   `json:"watch"`
-	WatchMode string `json:"watch_mode,omitempty"`
-	Model     string `json:"model,omitempty"`
-	Effort    string `json:"effort,omitempty"`
+	Name         string `json:"name"`
+	Path         string `json:"path"`
+	Watch        bool   `json:"watch"`
+	WatchMode    string `json:"watch_mode,omitempty"`
+	Model        string `json:"model,omitempty"`
+	Effort       string `json:"effort,omitempty"`
+	Intensity    string `json:"intensity,omitempty"`
+	Plan         string `json:"plan,omitempty"`
+	Timeout      string `json:"timeout,omitempty"`
+	IdleTimeout  string `json:"idle_timeout,omitempty"`
+	Language     string `json:"language,omitempty"`
+	TokensPerDay int64  `json:"tokens_per_day,omitempty"`
+	AutoPost     *bool  `json:"auto_post,omitempty"`
+}
+
+func (r RepoConfig) HasReviewOverrides() bool {
+	return r.Model != "" ||
+		r.Effort != "" ||
+		r.Intensity != "" ||
+		r.Plan != "" ||
+		r.Timeout != "" ||
+		r.IdleTimeout != "" ||
+		r.Language != "" ||
+		r.TokensPerDay > 0 ||
+		r.AutoPost != nil
+}
+
+func CloneRepoConfig(r RepoConfig) RepoConfig {
+	if r.AutoPost != nil {
+		v := *r.AutoPost
+		r.AutoPost = &v
+	}
+	return r
+}
+
+func CloneRepos(repos []RepoConfig) []RepoConfig {
+	if repos == nil {
+		return nil
+	}
+	out := make([]RepoConfig, len(repos))
+	for i, r := range repos {
+		out[i] = CloneRepoConfig(r)
+	}
+	return out
+}
+
+func equalBoolPtr(a, b *bool) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+func EqualRepoConfig(a, b RepoConfig) bool {
+	if !equalBoolPtr(a.AutoPost, b.AutoPost) {
+		return false
+	}
+	a.AutoPost = nil
+	b.AutoPost = nil
+	return a == b
 }
 
 func (r RepoConfig) EffectiveWatchMode() string {
@@ -139,20 +193,23 @@ func FindPerson(cfg Config, login string) *PersonConfig {
 	return nil
 }
 
+type WatchLimitsConfig struct {
+	PerHour      int   `json:"per_hour"`
+	PerDay       int   `json:"per_day"`
+	TokensPerDay int64 `json:"tokens_per_day,omitempty"`
+}
+
 type WatchConfig struct {
-	Interval      string   `json:"interval"`
-	Who           string   `json:"who"`
-	Authors       []string `json:"authors"`
-	Debounce      string   `json:"debounce"`
-	MaxJobs       int      `json:"max_jobs"`
-	JobTimeout    string   `json:"job_timeout"`
-	AutoPost      bool     `json:"auto_post"`
-	WaitForChecks *bool    `json:"wait_for_checks,omitempty"`
-	Owners        []string `json:"owners,omitempty"`
-	Limits        struct {
-		PerHour int `json:"per_hour"`
-		PerDay  int `json:"per_day"`
-	} `json:"limits"`
+	Interval      string            `json:"interval"`
+	Who           string            `json:"who"`
+	Authors       []string          `json:"authors"`
+	Debounce      string            `json:"debounce"`
+	MaxJobs       int               `json:"max_jobs"`
+	JobTimeout    string            `json:"job_timeout"`
+	AutoPost      bool              `json:"auto_post"`
+	WaitForChecks *bool             `json:"wait_for_checks,omitempty"`
+	Owners        []string          `json:"owners,omitempty"`
+	Limits        WatchLimitsConfig `json:"limits"`
 }
 
 type LogsConfig struct {
@@ -301,6 +358,45 @@ type Config struct {
 	Logs             LogsConfig               `json:"logs,omitempty"`
 	Labels           LabelsConfig             `json:"labels,omitempty"`
 	GitHub           GitHubConfig             `json:"github,omitempty"`
+}
+
+func (c Config) EffectiveAutoPost(repoName string) bool {
+	if r := FindRepo(c, repoName); r != nil && r.AutoPost != nil {
+		return *r.AutoPost
+	}
+	return c.Watch.AutoPost
+}
+
+func (c Config) AnyAutoPostEnabled() bool {
+	if c.Watch.AutoPost {
+		return true
+	}
+	for _, r := range c.Repos {
+		if r.AutoPost != nil && *r.AutoPost && ValidRepoName(r.Name) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Config) DisableAllAutoPost() bool {
+	changed := false
+	if c.Watch.AutoPost {
+		c.Watch.AutoPost = false
+		changed = true
+	}
+	cloned := false
+	for i := range c.Repos {
+		if c.Repos[i].AutoPost != nil && *c.Repos[i].AutoPost {
+			if !cloned {
+				c.Repos = CloneRepos(c.Repos)
+				cloned = true
+			}
+			c.Repos[i].AutoPost = nil
+			changed = true
+		}
+	}
+	return changed
 }
 
 func IsolateUserDirsForTest(t testing.TB) {
@@ -819,7 +915,7 @@ func validateConfig(cfg Config) error {
 	if !ValidIntensity(cfg.Intensity) {
 		return fmt.Errorf("invalid intensity %q (must be light, medium, or heavy)", cfg.Intensity)
 	}
-	for _, repo := range cfg.Repos {
+	for i, repo := range cfg.Repos {
 		name := strings.TrimSpace(repo.Name)
 		path := strings.TrimSpace(repo.Path)
 		rawMode := strings.ToLower(strings.TrimSpace(repo.WatchMode))
@@ -838,6 +934,33 @@ func validateConfig(cfg Config) error {
 			if mode == RepoWatchInclude && path == "" && !cfg.Watch.HasOwner(owner) {
 				return fmt.Errorf("watched repo %q requires a local path", name)
 			}
+		}
+		if strings.TrimSpace(repo.Model) != repo.Model {
+			return fmt.Errorf("repos[%d].model: must not have surrounding whitespace", i)
+		}
+		if repo.Effort != "" && repo.Effort != "low" && repo.Effort != "medium" && repo.Effort != "high" {
+			return fmt.Errorf("repos[%d]: invalid effort %q (must be low, medium, or high)", i, repo.Effort)
+		}
+		if !ValidIntensity(repo.Intensity) {
+			return fmt.Errorf("repos[%d]: invalid intensity %q (must be light, medium, or heavy)", i, repo.Intensity)
+		}
+		if repo.Plan != "" && repo.Plan != "survey" && repo.Plan != "groups" {
+			return fmt.Errorf("repos[%d]: invalid plan %q (must be survey or groups)", i, repo.Plan)
+		}
+		if _, err := parseRunDuration(repo.Timeout, fmt.Sprintf("repos[%d].timeout", i)); err != nil {
+			return err
+		}
+		if _, err := parseRunDuration(repo.IdleTimeout, fmt.Sprintf("repos[%d].idle_timeout", i)); err != nil {
+			return err
+		}
+		if repo.Language != "" && repo.Language != "zh" && repo.Language != "en" && repo.Language != "ja" {
+			return fmt.Errorf("repos[%d]: invalid language %q (must be zh, ja, or en)", i, repo.Language)
+		}
+		if repo.TokensPerDay < 0 {
+			return fmt.Errorf("repos[%d]: invalid tokens_per_day %d", i, repo.TokensPerDay)
+		}
+		if name == "" && (repo.TokensPerDay > 0 || repo.AutoPost != nil) {
+			return fmt.Errorf("repos[%d]: tokens_per_day and auto_post require a GitHub owner/repo name", i)
 		}
 	}
 	if cfg.IdleTimeout != "" {

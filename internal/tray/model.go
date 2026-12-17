@@ -191,6 +191,7 @@ type autoPostConfirmation struct {
 	enabling   bool
 	enableDone bool
 	enableErr  error
+	applied    bool
 }
 
 type publishConfirmation struct {
@@ -344,6 +345,7 @@ type Model struct {
 	cfgForm           configForm
 	openRepoPath      string // Visible without an edit; never a draft or auto-post blocker.
 	editingRepoPaths  map[string]bool
+	repoMoreOpen      map[string]bool
 	cfgActiveFields   map[string]*cfgFieldEdit
 	cfgDiscardPressed bool
 	confirmReload     bool

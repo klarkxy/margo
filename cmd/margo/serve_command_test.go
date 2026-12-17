@@ -134,3 +134,46 @@ func TestServeStatusDistinguishesLegacyAndUnreportedBuilds(t *testing.T) {
 		})
 	}
 }
+
+func TestServeStatusPrintsDailyTokenBudgetAndRepoBreakdown(t *testing.T) {
+	t.Run("with budget and per-repo breakdown", func(t *testing.T) {
+		serveStatusResponseFixture(t, fmt.Sprintf(`{
+			"version":"v2.0.0","api_version":%d,"format_version":%d,
+			"watch":{
+				"hour":1,"hour_limit":3,"day":4,"day_limit":20,
+				"day_tokens":1500000,"day_token_limit":5000000,
+				"repo_day_tokens":{"z/repo":1000000,"a/repo":500000}
+			}
+		}`, api.APIVersion, state.FormatVersion))
+		var stdout, stderr bytes.Buffer
+		if code := runServeStatus(context.Background(), &stdout, &stderr); code != 0 {
+			t.Fatalf("serve status exit = %d: %s", code, stderr.String())
+		}
+		wantBlock := "Watch quota: 1/3 this hour, 4/20 today\n" +
+			"Token budget (today): 1.5M / 5M\n" +
+			"  a/repo: 500K\n" +
+			"  z/repo: 1M\n"
+		if !strings.Contains(stdout.String(), wantBlock) {
+			t.Fatalf("serve status output = %q, want block %q", stdout.String(), wantBlock)
+		}
+	})
+
+	t.Run("unlimited with usage", func(t *testing.T) {
+		serveStatusResponseFixture(t, fmt.Sprintf(`{
+			"version":"v2.0.0","api_version":%d,"format_version":%d,
+			"watch":{
+				"hour":0,"hour_limit":3,"day":1,"day_limit":20,
+				"day_tokens":250000,"day_token_limit":0
+			}
+		}`, api.APIVersion, state.FormatVersion))
+		var stdout, stderr bytes.Buffer
+		if code := runServeStatus(context.Background(), &stdout, &stderr); code != 0 {
+			t.Fatalf("serve status exit = %d: %s", code, stderr.String())
+		}
+		wantBlock := "Watch quota: 0/3 this hour, 1/20 today\n" +
+			"Token usage (today): 250K (unlimited)\n"
+		if !strings.Contains(stdout.String(), wantBlock) {
+			t.Fatalf("serve status output = %q, want block %q", stdout.String(), wantBlock)
+		}
+	})
+}

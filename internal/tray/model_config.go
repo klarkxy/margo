@@ -45,6 +45,7 @@ type configForm struct {
 	WatchWaitForChecks bool
 	LimitPerHour       string
 	LimitPerDay        string
+	LimitTokensPerDay  string
 	LogsKeepDays       string
 	LabelApproved      string
 	LabelChanges       string
@@ -52,6 +53,7 @@ type configForm struct {
 	LabelReReview      string
 	LabelReviewer      string
 	Repos              []store.RepoConfig
+	RepoTokenInputs    map[string]string
 	Providers          []store.ProviderConfig
 	People             []store.PersonConfig
 	Models             map[string]store.ModelSettings
@@ -192,13 +194,14 @@ func newConfigForm(cfg store.Config) configForm {
 		WatchWaitForChecks: cfg.Watch.WaitForChecks == nil || *cfg.Watch.WaitForChecks,
 		LimitPerHour:       intToStr(cfg.Watch.Limits.PerHour),
 		LimitPerDay:        intToStr(cfg.Watch.Limits.PerDay),
+		LimitTokensPerDay:  formatEditableTokenBudget(cfg.Watch.Limits.TokensPerDay),
 		LogsKeepDays:       intToStr(cfg.Logs.KeepDays),
 		LabelApproved:      cfg.Labels.Approved,
 		LabelChanges:       cfg.Labels.ChangesRequested,
 		LabelDecision:      cfg.Labels.NeedsDecision,
 		LabelReReview:      cfg.Labels.ReReview,
 		LabelReviewer:      cfg.Labels.Reviewer,
-		Repos:              slices.Clone(cfg.Repos),
+		Repos:              store.CloneRepos(cfg.Repos),
 		Providers:          slices.Clone(cfg.Providers),
 		People:             slices.Clone(cfg.People),
 		Models:             maps.Clone(cfg.Models),
@@ -219,6 +222,25 @@ func intToStr(n int) string {
 		return ""
 	}
 	return strconv.Itoa(n)
+}
+
+func formatEditableTokenBudget(n int64) string {
+	if n <= 0 {
+		return ""
+	}
+	formatted := store.FormatTokenCount(n)
+	if parsed, err := store.ParseTokenCount(formatted); err == nil && parsed == n {
+		return formatted
+	}
+	return strconv.FormatInt(n, 10)
+}
+
+func parseOptTokenBudget(s, field string) (int64, error) {
+	n, err := store.ParseTokenCount(s)
+	if err != nil {
+		return 0, fieldConfigError(field, fmt.Errorf("invalid %s %q: %w", field, strings.TrimSpace(s), err))
+	}
+	return n, nil
 }
 
 type configFieldError struct {
@@ -262,6 +284,10 @@ func (f configForm) toConfig(base store.Config) (store.Config, error) {
 	if err != nil {
 		return store.Config{}, err
 	}
+	tokensPerDay, err := parseOptTokenBudget(f.LimitTokensPerDay, "watch.limits.tokens_per_day")
+	if err != nil {
+		return store.Config{}, err
+	}
 	keepDays, err := parseOptInt(f.LogsKeepDays, "logs.keep_days")
 	if err != nil {
 		return store.Config{}, err
@@ -300,6 +326,21 @@ func (f configForm) toConfig(base store.Config) (store.Config, error) {
 	}
 	cfg.Providers = slices.Clone(f.Providers)
 	cfg.Repos = draftRepos(base.Repos, f.Repos)
+	if len(f.RepoTokenInputs) > 0 {
+		for _, key := range slices.Sorted(maps.Keys(f.RepoTokenInputs)) {
+			ids := store.RepoIndices(store.Config{Repos: cfg.Repos}, key)
+			if len(ids) == 0 {
+				continue
+			}
+			n, err := parseOptTokenBudget(f.RepoTokenInputs[key], "repos."+key+".tokens_per_day")
+			if err != nil {
+				return store.Config{}, err
+			}
+			if len(ids) == 1 {
+				cfg.Repos[ids[0]].TokensPerDay = n
+			}
+		}
+	}
 	cfg.People = slices.Clone(f.People)
 	cfg.Watch.Interval = draftText(base.Watch.Interval, f.WatchInterval)
 	cfg.Watch.Who = draftChoice(base.Watch.Who, whoValues, f.WatchWhoIdx)
@@ -314,6 +355,7 @@ func (f configForm) toConfig(base store.Config) (store.Config, error) {
 	}
 	cfg.Watch.Limits.PerHour = perHour
 	cfg.Watch.Limits.PerDay = perDay
+	cfg.Watch.Limits.TokensPerDay = tokensPerDay
 	cfg.Logs.KeepDays = keepDays
 	cfg.Labels = store.LabelsConfig{
 		Approved:         draftText(base.Labels.Approved, f.LabelApproved),
@@ -525,6 +567,11 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 		m.mu.Unlock()
 		m.cfgBase, m.cfgRevision = pending.Config, pending.Revision
 		m.cfgForm.WatchAutoPost = false
+		for i := range m.cfgForm.Repos {
+			if m.cfgForm.Repos[i].AutoPost != nil && *m.cfgForm.Repos[i].AutoPost {
+				m.cfgForm.Repos[i].AutoPost = nil
+			}
+		}
 		m.cfgEditRev++
 		m.cfgSavedKey = ""
 		m.reconcileConfigDirty()
@@ -537,8 +584,12 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 	} else {
 		m.pendingCfg = nil
 	}
-	enabled := pending != nil && pending.saved && pending.Config.Watch.AutoPost &&
+	confirmed := pending != nil && pending.saved && pending.Config.AnyAutoPostEnabled() &&
 		confirmation != nil && (enabling || confirmation.enableDone && confirmation.enableErr == nil)
+	if confirmed {
+		confirmation.applied = true
+	}
+	enabled := confirmed && pending.Config.Watch.AutoPost
 	// A healthy read clears the load error, but is not consent to discard a
 	// draft. Keep the original revision with it so stale saves still conflict.
 	apply := pending != nil && (pending.explicit && pending.editRev == m.cfgEditRev ||
@@ -587,6 +638,7 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 			clear(m.providerKeyEditing)
 			clear(m.providerKeyInputs)
 			clear(m.routeEditing)
+			clear(m.repoMoreOpen)
 		}
 		if pending.saved {
 			m.cfgSavedKey = "configSaved"
@@ -1066,6 +1118,25 @@ func validateConfigDraft(cfg store.Config) error {
 			return fieldConfigError(entry.field, fmt.Errorf("invalid %s duration %q", entry.field, entry.value))
 		}
 	}
+	for _, repo := range cfg.Repos {
+		repoKey := store.RepoKey(repo.Name)
+		if repoKey == "" {
+			continue
+		}
+		if repo.Timeout != "" {
+			if d, err := time.ParseDuration(repo.Timeout); err != nil || d < 0 {
+				return fieldConfigError("repos."+repoKey+".timeout", fmt.Errorf("invalid repos.%s.timeout duration %q", repoKey, repo.Timeout))
+			}
+		}
+		if repo.IdleTimeout != "" {
+			if d, err := time.ParseDuration(repo.IdleTimeout); err != nil || d < 0 {
+				return fieldConfigError("repos."+repoKey+".idle_timeout", fmt.Errorf("invalid repos.%s.idle_timeout duration %q", repoKey, repo.IdleTimeout))
+			}
+		}
+		if repo.TokensPerDay < 0 {
+			return fieldConfigError("repos."+repoKey+".tokens_per_day", fmt.Errorf("invalid repos.%s.tokens_per_day %d", repoKey, repo.TokensPerDay))
+		}
+	}
 	for _, provider := range cfg.Providers {
 		if _, err := providerurl.Validate(provider.BaseURL); err != nil {
 			return fieldConfigError("provider.url."+provider.Name, fmt.Errorf("provider %q: %w", provider.Name, err))
@@ -1078,7 +1149,7 @@ func (m *Model) saveForm() {
 	if m.configSaveInFlight() || m.hasMissingWatchedRepoPath() {
 		return
 	}
-	if state := m.autoPostState(); state.enabling || state.enableDone && state.enableErr == nil && !m.cfgForm.WatchAutoPost {
+	if state := m.autoPostState(); state.enabling || state.enableDone && state.enableErr == nil && !state.applied {
 		return
 	}
 	m.cfgDirty = true

@@ -207,8 +207,8 @@ func saveOfflineDedicatedAccount(login, token string, writeSecret bool) error {
 	switching := !strings.EqualFold(strings.TrimSpace(cfg.GitHub.User), login)
 	cfg.GitHub.User = login
 	cfg.GitHub.Accounts = store.AddGitHubAccount(cfg.GitHub.Accounts, login)
-	if switching && cfg.Watch.AutoPost {
-		cfg.Watch.AutoPost = false
+	if switching && cfg.AnyAutoPostEnabled() {
+		cfg.DisableAllAutoPost()
 	}
 	if _, err = store.SaveConfigAtRevision(cfg, rev); err != nil {
 		if writeSecret {
@@ -436,8 +436,8 @@ func runGitHubUse(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
-		if strings.TrimSpace(cfg.GitHub.User) != "" && cfg.Watch.AutoPost {
-			cfg.Watch.AutoPost = false
+		if strings.TrimSpace(cfg.GitHub.User) != "" && cfg.AnyAutoPostEnabled() {
+			cfg.DisableAllAutoPost()
 		}
 		cfg.GitHub.User = ""
 		if _, err := store.SaveConfigAtRevision(cfg, rev); err != nil {
@@ -513,8 +513,8 @@ func runGitHubLogout(args []string, stdout, stderr io.Writer) int {
 	cfg.GitHub.Accounts = store.RemoveGitHubAccount(cfg.GitHub.Accounts, target)
 	if target != "" && strings.EqualFold(strings.TrimSpace(cfg.GitHub.User), target) {
 		cfg.GitHub.User = ""
-		if cfg.Watch.AutoPost {
-			cfg.Watch.AutoPost = false
+		if cfg.AnyAutoPostEnabled() {
+			cfg.DisableAllAutoPost()
 		}
 	}
 	if _, err := store.SaveConfigAtRevision(cfg, rev); err != nil {

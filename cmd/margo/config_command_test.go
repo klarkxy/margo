@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"strings"
@@ -173,6 +174,148 @@ func TestDiscovery_T06ValidateAndExplain(t *testing.T) {
 	for _, want := range []string{"watch.owners", "repo.indices", "[0]", "inherit", "repos[0].watch", "repo.path_required", "watch.who", "watch.authors", "须由服务确认发现结果", "high"} {
 		if code != 0 || !strings.Contains(out, want) {
 			t.Fatalf("missing %s: %s", want, out)
+		}
+	}
+}
+
+func TestConfigLimitsViewSetAndRejectInvalid(t *testing.T) {
+	isolateConfigTest(t)
+
+	var stdout, stderr bytes.Buffer
+	if code := runConfigLimitsIO(nil, &stdout, &stderr); code != 0 {
+		t.Fatalf("config limits exit %d: %s", code, stderr.String())
+	}
+	for _, want := range []string{"per_hour:", "3", "per_day:", "20", "tokens_per_day:", "unlimited"} {
+		if !strings.Contains(stdout.String(), want) {
+			t.Errorf("limits output %q missing %q", stdout.String(), want)
+		}
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := runConfigLimitsIO([]string{"--json"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("config limits --json exit %d: %s", code, stderr.String())
+	}
+	var got struct {
+		PerHour      int   `json:"per_hour"`
+		PerDay       int   `json:"per_day"`
+		TokensPerDay int64 `json:"tokens_per_day"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+		t.Fatalf("unmarshal limits json: %v (%s)", err, stdout.String())
+	}
+	if got.PerHour != 3 || got.PerDay != 20 || got.TokensPerDay != 0 {
+		t.Fatalf("default limits = %#v", got)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := runConfigLimitsIO([]string{"--per-hour", "5", "--per-day", "40", "--tokens-per-day", "5M"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("config limits set exit %d: %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "5M") || !strings.Contains(stdout.String(), "5000000") {
+		t.Errorf("updated limits output = %q", stdout.String())
+	}
+	cfg, err := store.LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Watch.Limits.PerHour != 5 || cfg.Watch.Limits.PerDay != 40 || cfg.Watch.Limits.TokensPerDay != 5_000_000 {
+		t.Fatalf("saved limits = %#v", cfg.Watch.Limits)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := runConfigLimitsIO([]string{"--tokens-per-day", "unlimited", "--json"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("config limits unlimited exit %d: %s", code, stderr.String())
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.PerHour != 5 || got.PerDay != 40 || got.TokensPerDay != 0 {
+		t.Fatalf("limits after unlimited = %#v", got)
+	}
+
+	for _, bad := range [][]string{
+		{"--per-hour", "-1"},
+		{"--per-day", "-5"},
+		{"--tokens-per-day", "-100"},
+		{"--tokens-per-day", "not-a-number"},
+		{"extra"},
+	} {
+		stdout.Reset()
+		stderr.Reset()
+		if code := runConfigLimitsIO(bad, &stdout, &stderr); code != 2 {
+			t.Errorf("config limits %v exit %d, want 2", bad, code)
+		}
+	}
+	cfg, err = store.LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Watch.Limits.PerHour != 5 || cfg.Watch.Limits.PerDay != 40 || cfg.Watch.Limits.TokensPerDay != 0 {
+		t.Fatalf("invalid calls mutated limits: %#v", cfg.Watch.Limits)
+	}
+}
+
+func TestConfigExplainShowsRepoSettingsAndTokenBudgets(t *testing.T) {
+	isolateConfigTest(t)
+	writeTestConfig(t, `{
+		"model": "global-model",
+		"watch": {
+			"limits": {
+				"tokens_per_day": 10000000
+			}
+		},
+		"repos": [{
+			"name": "o/r",
+			"model": "repo-model",
+			"effort": "high",
+			"intensity": "heavy",
+			"plan": "groups",
+			"timeout": "20m",
+			"idle_timeout": "3m",
+			"language": "en",
+			"tokens_per_day": 2000000
+		}]
+	}`)
+	var code int
+	out := captureStdout(t, func() {
+		code = runConfig([]string{"explain", "--repo", "o/r", "--json"})
+	})
+	if code != 0 {
+		t.Fatalf("explain exit %d: %s", code, out)
+	}
+	var got struct {
+		Settings []store.EffectiveSetting `json:"settings"`
+	}
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatalf("json %q: %v", out, err)
+	}
+	byKey := map[string]store.EffectiveSetting{}
+	for _, s := range got.Settings {
+		byKey[s.Key] = s
+	}
+	wants := map[string]struct {
+		value  string
+		source string
+	}{
+		"intensity":                   {value: "heavy", source: "repos[0] (o/r)"},
+		"plan":                        {value: "groups", source: "repos[0] (o/r)"},
+		"timeout":                     {value: "20m0s", source: "repos[0] (o/r)"},
+		"idle_timeout":                {value: "3m0s", source: "repos[0] (o/r)"},
+		"language":                    {value: "en", source: "repos[0] (o/r)"},
+		"repo.tokens_per_day":         {value: "2000000", source: "repos[0].tokens_per_day"},
+		"watch.limits.tokens_per_day": {value: "10000000", source: "config"},
+	}
+	for key, want := range wants {
+		gotSetting, ok := byKey[key]
+		if !ok {
+			t.Errorf("missing setting %q in %#v", key, byKey)
+			continue
+		}
+		if gotSetting.Value != want.value || gotSetting.Source != want.source {
+			t.Errorf("%s = {value:%q source:%q}, want {value:%q source:%q}", key, gotSetting.Value, gotSetting.Source, want.value, want.source)
 		}
 	}
 }

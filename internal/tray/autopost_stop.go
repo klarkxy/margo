@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"slices"
 	"strings"
 	"time"
 
@@ -36,7 +35,7 @@ func (m *Model) stopAutoPostBlockerLocked(revision string) error {
 	if m.configRepair || m.status.APIVersion < 2 || !m.configReady {
 		return store.ErrInvalidConfig
 	}
-	if !m.configSnap.Config.Watch.AutoPost || revision == "" || revision != m.configSnap.Revision {
+	if !m.configSnap.Config.AnyAutoPostEnabled() || revision == "" || revision != m.configSnap.Revision {
 		return store.ErrConfigConflict
 	}
 	return nil
@@ -46,11 +45,11 @@ func (m *Model) stopAutoPostBlockerLocked(revision string) error {
 // names and paths, and omitempty drops empty optional collections. In particular,
 // watch.authors is not optional: [] and null select different policies.
 func confirmsAutoPostStop(snap api.ConfigSnapshot, expected store.Config) bool {
-	if snap.Revision == "" || snap.Config.Watch.AutoPost || len(snap.Issues) != 0 ||
+	if snap.Revision == "" || snap.Config.AnyAutoPostEnabled() || len(snap.Issues) != 0 ||
 		snap.ActiveRevision != "" && snap.ActiveRevision != snap.Revision {
 		return false
 	}
-	expected.Repos = slices.Clone(expected.Repos)
+	expected.Repos = store.CloneRepos(expected.Repos)
 	for i := range expected.Repos {
 		expected.Repos[i].Name = strings.TrimSpace(expected.Repos[i].Name)
 		expected.Repos[i].Path = strings.TrimSpace(expected.Repos[i].Path)
@@ -74,14 +73,15 @@ func (m *Model) prepareStopAutoPost() func(context.Context) error {
 		m.mu.Unlock()
 		return nil
 	}
-	if !m.cfgBase.Watch.AutoPost || m.cfgRecovery || m.pendingCfg != nil && m.pendingCfg.explicit {
+	if !m.cfgBase.AnyAutoPostEnabled() || m.cfgRecovery || m.pendingCfg != nil && m.pendingCfg.explicit {
 		m.stopAutoPostErr = store.ErrConfigConflict
 		m.mu.Unlock()
 		return nil
 	}
 	m.mu.Unlock()
 	next := m.cfgBase
-	next.Watch.AutoPost = false
+	next.Repos = store.CloneRepos(m.cfgBase.Repos)
+	next.DisableAllAutoPost()
 	save := m.prepareConfigWrite(next, m.cfgRevision, configWrite{stopAutoPost: true})
 	return func(ctx context.Context) error {
 		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -90,7 +90,7 @@ func (m *Model) prepareStopAutoPost() func(context.Context) error {
 	}
 }
 
-func (m *Model) autoPostControls(c *ui.Context, on bool) {
+func (m *Model) autoPostControls(c *ui.Context, globalOn, anyOn bool) {
 	colors := pal(c)
 	m.mu.Lock()
 	err := m.stopAutoPostErr
@@ -104,7 +104,8 @@ func (m *Model) autoPostControls(c *ui.Context, on bool) {
 	if errors.As(err, &apiErr) && (apiErr.Status == http.StatusNotFound || apiErr.Status == http.StatusMethodNotAllowed) {
 		legacy = true
 	}
-	if on && !legacy && !repair && len(issues) == 0 && len(unknown) == 0 {
+	blocked := legacy || repair || len(issues) > 0 || len(unknown) > 0
+	if anyOn && !blocked {
 		ui.Row(c).FillWidth().Gap(8).Wrap().AlignItems(ui.Center).Children(func() {
 			uiBadge(c, m.Text("topAutoPostOn"), toneWarning)
 			ui.Spacer(c)
@@ -127,13 +128,15 @@ func (m *Model) autoPostControls(c *ui.Context, on bool) {
 				}
 			}
 		}
-		return
+		if globalOn {
+			return
+		}
 	}
 	// A typed stop cannot safely overwrite a broken or unknown configuration.
 	// Keep a staged off switch so a repair need not save auto-post as enabled.
-	value := on
-	if on {
-		value = m.cfgForm.WatchAutoPost
+	value := globalOn
+	if anyOn && blocked {
+		value = m.cfgForm.anyAutoPostEnabled()
 		hint := m.Text("cfgStopAutoPostLegacy")
 		switch {
 		case len(unknown) > 0:
@@ -146,16 +149,37 @@ func (m *Model) autoPostControls(c *ui.Context, on bool) {
 		ui.Text(c, hint).FontSize(12).TextColor(colors.TextMuted)
 	}
 	if uiSwitch(c, &value, m.Text("cfgAutoPost")).Changed() && !m.configSaveInFlight() {
-		if value && !on {
+		if value && !globalOn {
 			if action := m.prepareAutoPostConfirmation(); action != nil {
 				m.Run(action)
 			}
 		} else {
-			m.cfgForm.WatchAutoPost = value
+			if anyOn && blocked && !value {
+				m.cfgForm.WatchAutoPost = false
+				for i := range m.cfgForm.Repos {
+					if m.cfgForm.Repos[i].AutoPost != nil && *m.cfgForm.Repos[i].AutoPost {
+						m.cfgForm.Repos[i].AutoPost = nil
+					}
+				}
+			} else {
+				m.cfgForm.WatchAutoPost = value
+			}
 			m.stageConfigEdit()
 		}
 	}
-	if on && !m.cfgForm.WatchAutoPost {
+	if (globalOn && !m.cfgForm.WatchAutoPost) || (anyOn && blocked && !m.cfgForm.anyAutoPostEnabled()) {
 		ui.Text(c, m.Text("cfgAutoPostPendingOff")).FontSize(12).Bold().TextColor(colors.Danger).MaxLines(3)
 	}
+}
+
+func (f configForm) anyAutoPostEnabled() bool {
+	if f.WatchAutoPost {
+		return true
+	}
+	for _, r := range f.Repos {
+		if r.AutoPost != nil && *r.AutoPost && store.ValidRepoName(r.Name) {
+			return true
+		}
+	}
+	return false
 }

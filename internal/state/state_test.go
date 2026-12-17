@@ -105,6 +105,22 @@ func TestPRFileName(t *testing.T) {
 	}
 }
 
+func TestUsageTotal(t *testing.T) {
+	u := Usage{
+		UncachedInput: 1000,
+		CacheRead:     2000,
+		CacheWrite:    300,
+		Output:        400,
+		Reasoning:     999,
+	}
+	if got := u.Total(); got != 3700 {
+		t.Fatalf("Total() = %d, want 3700", got)
+	}
+	if got := (Usage{}).Total(); got != 0 {
+		t.Fatalf("zero Total() = %d, want 0", got)
+	}
+}
+
 func openTestStore(t *testing.T) *Store {
 	t.Helper()
 	s, err := Open(t.TempDir())

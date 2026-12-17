@@ -232,6 +232,7 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	view.LogDir = result.LogDir
 	view.Usage = result.Usage
 	view.Perf = result.Perf
+	e.recordTokenSpend(now, key.FullName(), ev.Usage, now)
 	e.indexFinishedAttempt(pr, view)
 	pr.summaries = append(pr.summaries, policy.AttemptSummary{
 		ID: id, Head: head, Trigger: ra.attempt.Trigger, Retry: ra.attempt.Retry,
@@ -347,7 +348,7 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 			}
 		}
 	}
-	if breakerChanged {
+	if breakerChanged || (ev.Usage != nil && ev.Usage.Total() > 0 && e.hasAnyTokenBudget()) {
 		e.decideAndDispatch(nil)
 	} else {
 		e.decideAndDispatch([]state.PRKey{key})

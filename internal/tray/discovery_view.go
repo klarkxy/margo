@@ -139,7 +139,7 @@ func (m *Model) inventoryList(c *ui.Context, pal palette, d discoveryRead, acces
 		row.Inventory = true
 		openKey := "inventory:" + key
 		// Keep the editor mounted after cfgField consumes the one-shot focus request.
-		if m.focusConfigKey == "repo.path."+key {
+		if m.focusConfigKey == "repo.path."+key || strings.HasPrefix(m.focusConfigKey, "repos."+key+".") {
 			m.SetExpanded(openKey, true)
 		}
 		expanded := m.IsExpanded(openKey) || m.editingRepoPaths[key] || len(row.ConfigIndices) > 1
@@ -170,6 +170,11 @@ func (m *Model) inventoryList(c *ui.Context, pal palette, d discoveryRead, acces
 				})
 			}
 			if !expanded {
+				if row.Index >= 0 && row.Index < len(m.cfgForm.Repos) {
+					if summary := m.repoOverrideSummary(m.cfgForm.Repos[row.Index]); summary != "" {
+						ui.Text(c, summary).FontSize(12).TextColor(pal.TextDim).MaxLines(1).Ellipsis("...")
+					}
+				}
 				return
 			}
 			m.inventoryDetails(c, pal, r)
@@ -212,13 +217,52 @@ func (m *Model) modeLabel(mode string) string {
 	}
 }
 
+func (m *Model) repoOverrideSummary(repo store.RepoConfig) string {
+	if !repo.HasReviewOverrides() {
+		return ""
+	}
+	var parts []string
+	if repo.Model != "" {
+		parts = append(parts, repo.Model)
+	}
+	if repo.Effort != "" {
+		parts = append(parts, m.effortValueLabel(repo.Effort))
+	}
+	if repo.Intensity != "" {
+		parts = append(parts, m.intensityValueLabel(repo.Intensity))
+	}
+	if repo.Plan != "" {
+		parts = append(parts, m.planValueLabel(repo.Plan))
+	}
+	if repo.Language != "" {
+		parts = append(parts, repo.Language)
+	}
+	if repo.Timeout != "" {
+		parts = append(parts, repo.Timeout)
+	}
+	if repo.IdleTimeout != "" {
+		parts = append(parts, repo.IdleTimeout)
+	}
+	if repo.TokensPerDay > 0 {
+		parts = append(parts, store.FormatTokenCount(repo.TokensPerDay)+"/d")
+	}
+	if repo.AutoPost != nil {
+		if *repo.AutoPost {
+			parts = append(parts, m.Text("repoAutoPostSummaryOn"))
+		} else {
+			parts = append(parts, m.Text("repoAutoPostSummaryOff"))
+		}
+	}
+	return strings.Join(parts, " · ")
+}
+
 func (m *Model) undoMode(row repoRow, mode string) {
 	repo := m.ensureRepoConfig(row)
 	repo.SetWatchMode(mode)
 	key := store.RepoKey(row.Name)
 	delete(m.editingRepoPaths, key)
 	delete(m.cfgActiveFields, "repo.path."+key)
-	if mode == store.RepoWatchInherit && store.FindRepo(m.cfgBase, row.Name) == nil && repo.Path == "" && repo.Model == "" && repo.Effort == "" && row.Index >= 0 {
+	if mode == store.RepoWatchInherit && store.FindRepo(m.cfgBase, row.Name) == nil && repo.Path == "" && !repo.HasReviewOverrides() && row.Index >= 0 {
 		m.deleteRepoRule(row.Index)
 	}
 	m.stageConfigEdit()
@@ -287,6 +331,8 @@ func (m *Model) deleteRepoRule(idx int) {
 	key := store.RepoKey(m.cfgForm.Repos[idx].Name)
 	delete(m.cfgActiveFields, "repo.path."+key)
 	delete(m.editingRepoPaths, key)
+	delete(m.repoMoreOpen, key)
+	delete(m.cfgForm.RepoTokenInputs, key)
 	m.cfgForm.Repos = slices.Delete(m.cfgForm.Repos, idx, idx+1)
 	m.repoChoices = nil
 	for i := idx; i < len(m.cfgForm.Repos); i++ {
@@ -308,7 +354,33 @@ func (m *Model) removeDialog(c *ui.Context) {
 		ui.Column(c).FillWidth().Gap(10).Padding(16).Children(func() {
 			ui.Text(c, m.Text("discoveryRemove")+" "+repo.Name).Bold().TextColor(pal.Text)
 			ui.Text(c, m.Text("discoveryLose")).TextColor(pal.Danger)
-			for _, item := range [][2]string{{"cfgRepoPath", repo.Path}, {"subModel", repo.Model}, {"cfgEffort", repo.Effort}} {
+			items := [][2]string{{"cfgRepoPath", repo.Path}, {"subModel", repo.Model}, {"cfgEffort", repo.Effort}}
+			if repo.Intensity != "" {
+				items = append(items, [2]string{"cfgIntensity", m.intensityValueLabel(repo.Intensity)})
+			}
+			if repo.Plan != "" {
+				items = append(items, [2]string{"cfgPlan", m.planValueLabel(repo.Plan)})
+			}
+			if repo.Language != "" {
+				items = append(items, [2]string{"cfgLanguage", repo.Language})
+			}
+			if repo.Timeout != "" {
+				items = append(items, [2]string{"cfgTimeout", repo.Timeout})
+			}
+			if repo.IdleTimeout != "" {
+				items = append(items, [2]string{"qIdleTimeout", repo.IdleTimeout})
+			}
+			if repo.TokensPerDay > 0 {
+				items = append(items, [2]string{"quotaTokensDay", formatEditableTokenBudget(repo.TokensPerDay)})
+			}
+			if repo.AutoPost != nil {
+				val := m.Text("cfgOff")
+				if *repo.AutoPost {
+					val = m.Text("cfgOn")
+				}
+				items = append(items, [2]string{"repoAutoPostLabel", val})
+			}
+			for _, item := range items {
 				ui.Text(c, m.Text(item[0])+": "+orDefault(item[1], "—")).TextColor(pal.Text)
 			}
 			ui.Row(c).FillWidth().Gap(8).Children(func() {
@@ -317,7 +389,7 @@ func (m *Model) removeDialog(c *ui.Context) {
 					open = false
 				}
 				if uiButton(c, m.Text("cfgDelete"), btnDangerSolid).Clicked() && open {
-					idx := slices.Index(m.cfgForm.Repos, repo)
+					idx := slices.IndexFunc(m.cfgForm.Repos, func(r store.RepoConfig) bool { return store.EqualRepoConfig(r, repo) })
 					if idx >= 0 {
 						m.deleteRepoRule(idx)
 						m.stageConfigEdit()

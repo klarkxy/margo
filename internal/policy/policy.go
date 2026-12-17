@@ -60,6 +60,8 @@ const (
 	ReasonBreakerOpen         Reason = "breaker_open"
 	ReasonQuotaHour           Reason = "quota_hour"
 	ReasonQuotaDay            Reason = "quota_day"
+	ReasonTokenBudgetGlobal   Reason = "token_budget_global"
+	ReasonTokenBudgetRepo     Reason = "token_budget_repo"
 	ReasonReady               Reason = "ready"
 	ReasonManualRequest       Reason = "manual_request"
 )
@@ -131,6 +133,12 @@ type AttemptSummary struct {
 	FinishedAt   time.Time
 }
 
+type TokenBudget struct {
+	GlobalUsed int64
+	RepoUsed   int64
+	RepoLimit  int64
+}
+
 type Input struct {
 	VerificationPending bool
 	Now                 time.Time
@@ -147,6 +155,7 @@ type Input struct {
 
 	WatchStarts      []time.Time
 	BreakerOpenUntil time.Time
+	TokenBudget      TokenBudget
 }
 
 type Decision struct {
@@ -559,11 +568,28 @@ func Decide(in Input) Decision {
 		d.At = at
 		return d
 	}
+	_, nextDay := DayWindow(in.Now)
+	if in.Settings.TokensPerDay > 0 && in.TokenBudget.GlobalUsed >= in.Settings.TokensPerDay {
+		d.Action, d.Reason = ActionWait, ReasonTokenBudgetGlobal
+		d.At = nextDay
+		return d
+	}
+	if in.TokenBudget.RepoLimit > 0 && in.TokenBudget.RepoUsed >= in.TokenBudget.RepoLimit {
+		d.Action, d.Reason = ActionWait, ReasonTokenBudgetRepo
+		d.At = nextDay
+		return d
+	}
 	d.Action, d.Reason = ActionRun, ReasonReady
 	d.Trigger = TriggerWatch
 	d.Head = head
 	d.Retry = retry
 	return d
+}
+
+func DayWindow(now time.Time) (start, next time.Time) {
+	start = time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	next = start.AddDate(0, 0, 1)
+	return start, next
 }
 
 func quotaWait(starts []time.Time, now time.Time, window time.Duration, limit int) (time.Time, bool) {

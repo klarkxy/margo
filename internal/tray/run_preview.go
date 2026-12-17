@@ -15,8 +15,8 @@ type previewField struct {
 }
 
 type runPreview struct {
-	Model, Effort, Plan, Intensity   previewField
-	Timeout, IdleTimeout, JobTimeout previewField
+	Model, Effort, Plan, Intensity, Language previewField
+	Timeout, IdleTimeout, JobTimeout         previewField
 }
 
 // resolveRunPreview is read-only. Use the same config for lookups and
@@ -71,6 +71,7 @@ func resolveRunPreview(cfg store.Config, scope store.RunScope) (runPreview, erro
 		Effort:      previewField{Value: run.Effort, Source: run.EffortSource},
 		Plan:        previewField{Value: run.Plan, Source: run.PlanSource},
 		Intensity:   previewField{Value: run.Intensity, Source: run.IntensitySource},
+		Language:    previewField{Value: run.Language, Source: run.LanguageSource},
 		Timeout:     previewField{Value: run.Timeout.String(), Source: run.TimeoutSource},
 		IdleTimeout: previewField{Value: run.IdleTimeout.String(), Source: run.IdleSource},
 		JobTimeout:  previewField{Value: watch.JobTimeout.String(), Source: jobSource},
@@ -83,7 +84,7 @@ func resolveRunPreview(cfg store.Config, scope store.RunScope) (runPreview, erro
 			if effort != "" && p.Effort.Unknown == "" && !explicitPreviewSetting(p.Effort.Source) {
 				p.Effort = previewField{Unknown: p.Model.Unknown}
 			}
-			if idle != "" {
+			if idle != "" && p.IdleTimeout.Unknown == "" && !strings.HasPrefix(p.IdleTimeout.Source, "repos[") {
 				p.IdleTimeout = previewField{Unknown: p.Model.Unknown}
 			}
 		}
@@ -199,6 +200,11 @@ func (p *runPreview) maskMissingContext(cfg store.Config, s store.RunScope) {
 		for _, repo := range cfg.Repos {
 			mask(&p.Model, repo.Model, "previewRepo")
 			mask(&p.Effort, repo.Effort, "previewRepo")
+			mask(&p.Intensity, repo.Intensity, "previewRepo")
+			mask(&p.Plan, repo.Plan, "previewRepo")
+			mask(&p.Timeout, repo.Timeout, "previewRepo")
+			mask(&p.IdleTimeout, repo.IdleTimeout, "previewRepo")
+			mask(&p.Language, repo.Language, "previewRepo")
 		}
 	}
 	if s.Author == "" && s.Person == nil {

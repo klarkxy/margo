@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -99,11 +100,7 @@ func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
 	add("timeout", duration(run.Timeout, "no limit"), run.TimeoutSource, run.TimeoutExplicit)
 	add("idle_timeout", duration(run.IdleTimeout, "no limit"), run.IdleSource, run.IdleExplicit)
 
-	language, langSource, langExplicit := "zh", "default", ""
-	if cfg.Language != "" {
-		language, langSource, langExplicit = cfg.Language, "config", cfg.Language
-	}
-	add("language", language, langSource, langExplicit)
+	add("language", run.Language, run.LanguageSource, run.LanguageExplicit)
 
 	watch, err := ResolveWatch(cfg)
 	if err != nil {
@@ -144,6 +141,22 @@ func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
 		if mode == RepoWatchInherit {
 			add("repo.discovery", "须由服务确认发现结果", "offline", "")
 		}
+		if len(ids) == 1 && cfg.Repos[ids[0]].TokensPerDay > 0 {
+			limit := strconv.FormatInt(cfg.Repos[ids[0]].TokensPerDay, 10)
+			add("repo.tokens_per_day", limit, fmt.Sprintf("repos[%d].tokens_per_day", ids[0]), limit)
+		} else {
+			add("repo.tokens_per_day", "unlimited", "default", "")
+		}
+		if len(ids) == 1 && cfg.Repos[ids[0]].AutoPost != nil {
+			v := strconv.FormatBool(*cfg.Repos[ids[0]].AutoPost)
+			add("repo.auto_post", v, fmt.Sprintf("repos[%d].auto_post", ids[0]), v)
+		} else {
+			src := "default"
+			if cfg.Watch.AutoPost {
+				src = "watch.auto_post"
+			}
+			add("repo.auto_post", strconv.FormatBool(cfg.Watch.AutoPost), src, "")
+		}
 	}
 	wadd("watch.who", watch.Who, cfg.Watch.Who != "", cfg.Watch.Who)
 	wadd("watch.authors", strings.Join(watch.Authors, ","), cfg.Watch.Authors != nil, strings.Join(cfg.Watch.Authors, ","))
@@ -166,6 +179,13 @@ func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
 	wadd("watch.auto_post", fmt.Sprintf("%t", cfg.Watch.AutoPost), cfg.Watch.AutoPost, fmt.Sprintf("%t", cfg.Watch.AutoPost))
 	wadd("watch.limits.per_hour", fmt.Sprintf("%d", watch.PerHour), cfg.Watch.Limits.PerHour != 0, fmt.Sprintf("%d", cfg.Watch.Limits.PerHour))
 	wadd("watch.limits.per_day", fmt.Sprintf("%d", watch.PerDay), cfg.Watch.Limits.PerDay != 0, fmt.Sprintf("%d", cfg.Watch.Limits.PerDay))
+	tokensPerDayValue := "unlimited"
+	tokensPerDayExplicit := ""
+	if watch.TokensPerDay > 0 {
+		tokensPerDayValue = strconv.FormatInt(watch.TokensPerDay, 10)
+		tokensPerDayExplicit = tokensPerDayValue
+	}
+	wadd("watch.limits.tokens_per_day", tokensPerDayValue, cfg.Watch.Limits.TokensPerDay != 0, tokensPerDayExplicit)
 	wadd("logs.keep_days", fmt.Sprintf("%d", watch.KeepDays), cfg.Logs.KeepDays != 0, fmt.Sprintf("%d", cfg.Logs.KeepDays))
 	return out, nil
 }

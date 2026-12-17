@@ -932,7 +932,7 @@ func (m *Model) configConfirmDialog(c *ui.Context) {
 		return
 	}
 	identity := m.autoPostState()
-	if !reload && identity.enableDone && identity.enableErr == nil && m.cfgForm.WatchAutoPost {
+	if !reload && identity.enableDone && identity.enableErr == nil && identity.applied {
 		m.confirmAutoPost = nil
 		return
 	}
