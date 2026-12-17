@@ -78,13 +78,6 @@ var repoCloneURL = func(owner, repo string) string {
 	return "https://github.com/" + owner + "/" + repo + ".git"
 }
 
-// stalledTransfer reports the libcurl message git prints when the low-speed
-// settings abort a transfer. gitx does not classify that message as transient
-// yet. Drop this once gitx owns the keyword.
-func stalledTransfer(message string) bool {
-	return strings.Contains(strings.ToLower(message), "operation too slow")
-}
-
 // A first full clone of a large repository legitimately takes longer than a
 // single fetch, so it gets a wider bound of its own instead of the job timeout.
 // The low-speed settings stop a dead connection well before this deadline.
@@ -215,7 +208,7 @@ func ensureCachedRepoClone(ctx context.Context, owner, repo string) (string, err
 			return "", &gitx.TransientError{Err: fmt.Errorf("git clone %s/%s: timed out after %s (credentials come from gh; run gh auth login or gh auth setup-git for private repositories)", owner, repo, cloneTimeout)}
 		}
 		cloneErr := fmt.Errorf("git clone %s/%s: %s (credentials come from gh; run gh auth login or gh auth setup-git for private repositories)", owner, repo, message)
-		if ctx.Err() == nil && (gitx.IsTransientOutput(message) || stalledTransfer(message)) {
+		if ctx.Err() == nil && gitx.IsTransientOutput(message) {
 			return "", &gitx.TransientError{Err: cloneErr}
 		}
 		return "", cloneErr

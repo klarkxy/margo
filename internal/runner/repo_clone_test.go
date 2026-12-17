@@ -160,18 +160,3 @@ func TestEnsureCachedRepoCloneStillRetriesAuthFailure(t *testing.T) {
 	}
 	assertNoCloneLeftovers(t)
 }
-
-func TestStalledTransferMatchesOnlyTheLowSpeedAbort(t *testing.T) {
-	if !stalledTransfer("fatal: unable to access 'http://127.0.0.1/repo.git/': Operation too slow. Less than 1000 bytes/sec transferred the last 60 seconds") {
-		t.Fatal("the libcurl low-speed message must be recognized")
-	}
-	for _, message := range []string{
-		"fatal: repository 'https://github.com/o/r.git/' not found",
-		"remote: Invalid username or password.",
-		"",
-	} {
-		if stalledTransfer(message) {
-			t.Fatalf("%q must not be read as a stalled transfer", message)
-		}
-	}
-}

@@ -169,21 +169,6 @@ func TestGitFetchAbortsAStalledTransfer(t *testing.T) {
 	}
 }
 
-func TestStalledTransferMatchesOnlyTheLowSpeedAbort(t *testing.T) {
-	if !stalledTransfer("fatal: unable to access 'http://127.0.0.1/repo.git/': Operation too slow. Less than 1000 bytes/sec transferred the last 60 seconds") {
-		t.Fatal("the libcurl low-speed message must be recognized")
-	}
-	for _, message := range []string{
-		"fatal: repository 'https://github.com/o/r.git/' not found",
-		"error: pathspec 'missing' did not match any file",
-		"",
-	} {
-		if stalledTransfer(message) {
-			t.Fatalf("%q must not be read as a stalled transfer", message)
-		}
-	}
-}
-
 func TestCleanupSkipsWhenRepositoryLockIsBusy(t *testing.T) {
 	store.IsolateUserDirsForTest(t)
 	dir := initRepo(t)

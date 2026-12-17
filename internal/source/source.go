@@ -159,7 +159,7 @@ func gitRun(ctx context.Context, dir string, args ...string) (string, error) {
 			msg = err.Error()
 		}
 		runErr := fmt.Errorf("git %s: %s", strings.Join(args, " "), msg)
-		if ctx.Err() == nil && gitx.IsNetworkSubcommand(args) && (gitx.IsTransientOutput(msg) || stalledTransfer(msg)) {
+		if ctx.Err() == nil && gitx.IsNetworkSubcommand(args) && gitx.IsTransientOutput(msg) {
 			return stdout.String(), &gitx.TransientError{Err: runErr}
 		}
 		return stdout.String(), runErr
@@ -180,14 +180,6 @@ var (
 
 var logf = func(format string, args ...any) {
 	fmt.Fprintf(os.Stderr, "margo: "+format+"\n", args...)
-}
-
-// stalledTransfer reports the libcurl message git prints when the low-speed
-// settings abort a transfer. gitx does not classify that message as transient
-// yet, and a stalled transfer must not be read as a remote that rejects the
-// combined refspec. Drop this once gitx owns the keyword.
-func stalledTransfer(message string) bool {
-	return strings.Contains(strings.ToLower(message), "operation too slow")
 }
 
 // gitFetch runs one network fetch under its own deadline. A fetch that runs out
