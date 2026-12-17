@@ -177,6 +177,7 @@ type ConfigNotice struct {
 const (
 	NoticeLegacyPathOnlyRepo = "legacy_path_only_repo"
 	NoticeRoutePathPattern   = "route_path_pattern"
+	NoticeInvalidRepoPattern = "invalid_repo_pattern"
 )
 
 func LegacyConfigNotices(data []byte) ([]ConfigNotice, error) {
@@ -211,7 +212,11 @@ func LegacyConfigNotices(data []byte) ([]ConfigNotice, error) {
 			if trimmed == "" || trimmed == "*" || strings.ContainsAny(trimmed, "*?") || ValidRepoName(trimmed) {
 				continue
 			}
-			out = append(out, ConfigNotice{Field: fmt.Sprintf("routes[%d].repos[%d]", i, j), Code: NoticeRoutePathPattern, Value: pattern})
+			code := NoticeInvalidRepoPattern
+			if LooksLikeLocalPath(trimmed) {
+				code = NoticeRoutePathPattern
+			}
+			out = append(out, ConfigNotice{Field: fmt.Sprintf("routes[%d].repos[%d]", i, j), Code: code, Value: pattern})
 		}
 	}
 	return out, nil

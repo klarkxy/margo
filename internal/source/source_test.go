@@ -980,6 +980,51 @@ func TestPreparePRIncrementalAfterMergeOfNewBase(t *testing.T) {
 	}
 }
 
+func TestPreparePRRebaseKeepsPreviouslyGeneratedUnreviewedFile(t *testing.T) {
+	store.IsolateUserDirsForTest(t)
+	origin := initRepo(t)
+	writeFile(t, origin, "keep.go", "package keep\n\nfunc keep() int { return 1 }\n")
+	runGit(t, origin, "add", ".")
+	runGit(t, origin, "commit", "-m", "base")
+	mb1 := gitOutput(t, origin, "rev-parse", "HEAD")
+	writeFile(t, origin, ".gitattributes", "gen.go linguist-generated\n")
+	writeFile(t, origin, "gen.go", "package gen\n\nfunc generated() int { return 1 }\n")
+	writeFile(t, origin, "keep.go", "package keep\n\nfunc keep() int { return 2 }\n")
+	runGit(t, origin, "add", ".")
+	runGit(t, origin, "commit", "-m", "pr with generated file")
+	head1 := gitOutput(t, origin, "rev-parse", "HEAD")
+	runGit(t, origin, "branch", "keep-since", head1)
+	runGit(t, origin, "reset", "--hard", mb1)
+	writeFile(t, origin, "extra.go", "package extra\n\nfunc extra() int { return 1 }\n")
+	runGit(t, origin, "add", ".")
+	runGit(t, origin, "commit", "-m", "base advances")
+	base := gitOutput(t, origin, "rev-parse", "HEAD")
+	writeFile(t, origin, "gen.go", "package gen\n\nfunc generated() int { return 1 }\n")
+	writeFile(t, origin, "keep.go", "package keep\n\nfunc keep() int { return 2 }\n")
+	runGit(t, origin, "add", ".")
+	runGit(t, origin, "commit", "-m", "rebased without generated attr")
+	head2 := gitOutput(t, origin, "rev-parse", "HEAD")
+	runGit(t, origin, "update-ref", "refs/pull/1/head", head2)
+	runGit(t, origin, "reset", "--hard", base)
+	clone := cloneRepo(t, origin)
+
+	input, cleanup := preparePRForTest(t, clone, base, head2, head1, mb1)
+	defer cleanup()
+	if input.FullReason != "" || input.IncrementalReason == "" {
+		t.Fatalf("full=%q incremental=%q", input.FullReason, input.IncrementalReason)
+	}
+	reviewed := map[string]bool{}
+	for _, f := range input.Diff.Reviewed() {
+		reviewed[f.Path] = true
+	}
+	if !reviewed["gen.go"] {
+		t.Fatalf("previously generated unreviewed file was dropped after rebase: %#v", reviewed)
+	}
+	if reviewed["keep.go"] {
+		t.Fatalf("unchanged reviewed file was reopened after rebase: %#v", reviewed)
+	}
+}
+
 func TestPreparePRRebaseWithoutSinceMergeBaseStaysFull(t *testing.T) {
 	clone, base, head1, head2, mb1 := rebaseFixture(t, true)
 	_ = mb1

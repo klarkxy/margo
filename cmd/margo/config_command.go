@@ -114,6 +114,8 @@ func runConfigValidate(args []string) int {
 				fmt.Printf("note: %s: repository entry identified only by local path %q is ignored; Margo manages clones by owner/repo, so its model/effort settings no longer apply\n", notice.Field, notice.Value)
 			case store.NoticeRoutePathPattern:
 				fmt.Printf("note: %s: %q is a local path; it matches only local margo review, not PR reviews\n", notice.Field, notice.Value)
+			case store.NoticeInvalidRepoPattern:
+				fmt.Printf("note: %s: %q is not a valid repository pattern; use owner/repo or owner/*\n", notice.Field, notice.Value)
 			}
 		}
 		if len(problems) == 0 {

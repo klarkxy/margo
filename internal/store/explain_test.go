@@ -189,7 +189,7 @@ func TestUnknownConfigKeysAcceptsOnDiskMarkers(t *testing.T) {
 }
 
 func TestLegacyConfigNotices(t *testing.T) {
-	raw := []byte(`{"repos":[{"path":"D:/a"},{"name":"  ","path":"D:/b"},{"name":"acme/r","path":"D:/c"},{"name":"acme/s"}],"routes":[{"repos":["acme/*","D:\\code\\x","!/home/u/x","acme/r","*","!acme/q"]}]}`)
+	raw := []byte(`{"repos":[{"path":"D:/a"},{"name":"  ","path":"D:/b"},{"name":"acme/r","path":"D:/c"},{"name":"acme/s"}],"routes":[{"repos":["acme/*","D:\\code\\x","!/home/u/x","acme/r","*","!acme/q","klarkxy","org/repo/sub","https://github.com/acme/r","./local","~/src/app"]}]}`)
 	got, err := LegacyConfigNotices(raw)
 	if err != nil {
 		t.Fatal(err)
@@ -199,6 +199,11 @@ func TestLegacyConfigNotices(t *testing.T) {
 		{Field: "repos[1]", Code: NoticeLegacyPathOnlyRepo, Value: "D:/b"},
 		{Field: "routes[0].repos[1]", Code: NoticeRoutePathPattern, Value: "D:\\code\\x"},
 		{Field: "routes[0].repos[2]", Code: NoticeRoutePathPattern, Value: "!/home/u/x"},
+		{Field: "routes[0].repos[6]", Code: NoticeInvalidRepoPattern, Value: "klarkxy"},
+		{Field: "routes[0].repos[7]", Code: NoticeInvalidRepoPattern, Value: "org/repo/sub"},
+		{Field: "routes[0].repos[8]", Code: NoticeInvalidRepoPattern, Value: "https://github.com/acme/r"},
+		{Field: "routes[0].repos[9]", Code: NoticeRoutePathPattern, Value: "./local"},
+		{Field: "routes[0].repos[10]", Code: NoticeRoutePathPattern, Value: "~/src/app"},
 	}
 	if len(got) != len(want) {
 		t.Fatalf("notices = %#v, want %#v", got, want)

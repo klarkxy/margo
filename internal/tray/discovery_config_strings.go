@@ -37,6 +37,7 @@ func init() {
 		"repoRemovalInherit":       {"移除后恢复账号规则，是否纳入须由服务确认发现结果。", "Removing restores account rules. Discovery must be confirmed by the service.", "削除後はアカウント規則を継承します。検出結果はサービスの確認が必要です。"},
 		"noticeLegacyPathOnlyRepo": {"%s 只按本地路径 %s 配置，已不再生效，其中的模型和力度设置也不会应用。请用 owner/repo 重新添加。", "%s was identified only by the local path %s and no longer applies; its model and effort settings are ignored. Add the repository again as owner/repo.", "%s はローカルパス %s のみで設定されているため無効になり、モデルと推論量の設定も適用されません。owner/repo で追加し直してください。"},
 		"noticeRoutePathPattern":   {"路由规则 %s 中的 %s 是本地路径，只对命令行本地审查生效，不会匹配 PR 审查。", "Route pattern %s (%s) is a local path. It applies only to local CLI reviews, not PR reviews.", "ルート %s のパターン %s はローカルパスのため、CLI のローカルレビューにのみ適用され、PR レビューには一致しません。"},
+		"noticeInvalidRepoPattern": {"路由规则 %s 中的 %s 不是有效的仓库模式。请改为 owner/repo 或 owner/*。", "Route pattern %s (%s) is not a valid repository pattern. Use owner/repo or owner/*.", "ルート %s のパターン %s は有効なリポジトリパターンではありません。owner/repo または owner/* を指定してください。"},
 	} {
 		for i, lang := range []string{"zh", "en", "ja"} {
 			stringTable[lang][key] = labels[i]

@@ -195,15 +195,8 @@ func (p *runPreview) maskMissingContext(cfg store.Config, s store.RunScope) {
 	}
 }
 
-// Only explicit filesystem literals can make a named repo's match uncertain.
-// Recognize Windows drives and UNC names even when previewing on another OS.
 func previewLocalPath(pat string) bool {
-	if pat == "" || strings.ContainsAny(pat, "*?") {
-		return false
-	}
-	return strings.Contains(pat, "\\") || strings.HasPrefix(pat, "/") ||
-		strings.HasPrefix(pat, "./") || strings.HasPrefix(pat, "../") ||
-		strings.HasPrefix(pat, "~") || len(pat) > 1 && pat[1] == ':'
+	return store.LooksLikeLocalPath(pat)
 }
 
 func uncertainRoute(r store.RouteConfig, s store.RunScope) string {

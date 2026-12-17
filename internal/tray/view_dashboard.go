@@ -472,6 +472,8 @@ func (m *Model) reposPage(c *ui.Context) {
 					ui.Text(c, fmt.Sprintf(m.Text("noticeLegacyPathOnlyRepo"), notice.Field, notice.Value)).TextColor(pal.Warning).FontSize(12)
 				case store.NoticeRoutePathPattern:
 					ui.Text(c, fmt.Sprintf(m.Text("noticeRoutePathPattern"), notice.Field, notice.Value)).TextColor(pal.TextMuted).FontSize(12)
+				case store.NoticeInvalidRepoPattern:
+					ui.Text(c, fmt.Sprintf(m.Text("noticeInvalidRepoPattern"), notice.Field, notice.Value)).TextColor(pal.TextMuted).FontSize(12)
 				}
 			}
 

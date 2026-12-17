@@ -260,6 +260,17 @@ func matchRouteRepos(patterns []string, repoName, repoPath string) bool {
 	return positiveMatched
 }
 
+// LooksLikeLocalPath reports explicit filesystem literals. Wildcards are not
+// paths. Recognize Windows drives and UNC names even when matching on another OS.
+func LooksLikeLocalPath(pat string) bool {
+	if pat == "" || strings.ContainsAny(pat, "*?") {
+		return false
+	}
+	return strings.Contains(pat, "\\") || strings.HasPrefix(pat, "/") ||
+		strings.HasPrefix(pat, "./") || strings.HasPrefix(pat, "../") ||
+		strings.HasPrefix(pat, "~") || len(pat) > 1 && pat[1] == ':'
+}
+
 func MatchRepoPattern(pattern, repoName, repoPath string) bool {
 	if pattern == "*" {
 		return repoName != "" || repoPath != ""
