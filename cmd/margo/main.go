@@ -100,6 +100,7 @@ func usage() {
   margo doctor [--quick] [model]
 
 With no command, margo review is implied.
+Without --head, margo review compares the working tree (staged, unstaged and untracked changes) against HEAD, or against merge-base(--base, HEAD) when --base is given. Pass --base REV --head REV to review committed changes only.
 `)
 }
 

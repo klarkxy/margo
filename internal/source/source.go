@@ -206,16 +206,36 @@ func Prepare(ctx context.Context, opts Options) (*ReviewInput, func(), error) {
 			abs = top
 		}
 	}
-	if opts.Base != "" || opts.Head != "" {
+	if opts.Head != "" {
 		return prepareRange(ctx, abs, opts)
 	}
-	return prepareWorktree(ctx, abs)
+	return prepareWorktree(ctx, abs, opts.Base)
 }
 
-func prepareWorktree(ctx context.Context, dir string) (*ReviewInput, func(), error) {
+func prepareWorktree(ctx context.Context, dir, baseRev string) (*ReviewInput, func(), error) {
+	head, hasHead := headCommit(ctx, dir)
 	base := emptyTree
-	if head, ok := headCommit(ctx, dir); ok {
+	if hasHead {
 		base = head
+	}
+	if baseRev != "" {
+		// An explicit --base compares the working tree against
+		// merge-base(base, HEAD), the same revision git diff <base> uses.
+		if !hasHead {
+			return nil, nil, fmt.Errorf("--base %s requires a repository with at least one commit", baseRev)
+		}
+		baseSHA, err := resolveCommit(ctx, dir, baseRev)
+		if err != nil {
+			return nil, nil, err
+		}
+		out, err := gitRun(ctx, dir, "merge-base", baseSHA, head)
+		if err != nil {
+			return nil, nil, err
+		}
+		base = strings.TrimSpace(out)
+		if base == "" {
+			return nil, nil, fmt.Errorf("--base %s and HEAD have no common ancestor", baseRev)
+		}
 	}
 	set, err := readDiff(ctx, dir, base)
 	if err != nil {

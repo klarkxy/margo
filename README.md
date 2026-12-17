@@ -161,8 +161,11 @@ For automatic screening, omitted or null `watch.authors` uses `OWNER`, `MEMBER` 
 ```sh
 # Local diff review (pass --fresh to ignore saved checkpoints)
 margo
+# Working tree (staged, unstaged and untracked changes) against merge-base(main, HEAD)
 margo review --base main
 margo review --base main --fresh
+# Committed changes only: merge-base(main, HEAD)..HEAD
+margo review --base main --head HEAD
 
 # GitHub PR draft workflow
 margo pr owner/repo#123
