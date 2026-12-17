@@ -721,6 +721,7 @@ func TestGitHubReviewKeepsInlineCommentForUnclassifiedSeverity(t *testing.T) {
 		t.Fatalf("comments=%d skipped=%d body:\n%s", len(comments), len(skipped), body)
 	}
 }
+
 func TestGitHubReviewFoldedSectionTitlePerLanguage(t *testing.T) {
 	for language, want := range map[string]string{
 		"zh": "<details><summary>2 条次要意见</summary>",
