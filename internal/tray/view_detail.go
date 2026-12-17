@@ -499,6 +499,10 @@ func (m *Model) attemptPublication(c *ui.Context, attempt engine.AttemptView) {
 		}
 	case "skipped":
 		ui.Text(c, m.Text("autoPostSkipped")).FontSize(12).TextColor(pal.TextMuted)
+	case "deferred":
+		ui.Text(c, m.Text("autoPostDeferred")).FontSize(12).Bold().TextColor(pal.Warning)
+	case "abandoned":
+		ui.Text(c, m.Text("autoPostAbandoned")).FontSize(12).TextColor(pal.TextMuted)
 	}
 	for _, warning := range attempt.Publish.Warnings {
 		ui.Text(c, warning).FontSize(12).TextColor(pal.Text)

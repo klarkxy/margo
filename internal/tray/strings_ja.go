@@ -456,6 +456,7 @@ var stringsJA = map[string]string{
 	"draftOriginAutoFailed":   "自動投稿に失敗",
 	"draftOriginIncomplete":   "下書きが不完全なため自動投稿なし",
 	"draftOriginNotPosted":    "自動投稿なし",
+	"draftOriginDeferred":     "自動投稿を保留",
 	"attnAccess":              "権限の問題",
 	"attnPublishLine":         "公開は完了した可能性があります。結果を確認してください。",
 	"attnDraftLine":           "%d 件の指摘が確認待ちです",
@@ -633,6 +634,8 @@ var stringsJA = map[string]string{
 	"autoPostPosted":       "自動投稿済み",
 	"autoPostFailed":       "自動投稿に失敗",
 	"autoPostSkipped":      "自動投稿をスキップ",
+	"autoPostDeferred":     "自動投稿を保留",
+	"autoPostAbandoned":    "自動投稿を取り下げ",
 
 	"repoAccessTitle":               "レビューアカウントのリポジトリアクセス",
 	"repoAccessOperations":          "PR の読み取り：%s · レビューの送信：%s",

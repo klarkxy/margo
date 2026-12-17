@@ -456,6 +456,7 @@ var stringsEN = map[string]string{
 	"draftOriginAutoFailed":   "Auto-post failed",
 	"draftOriginIncomplete":   "Incomplete draft, not auto-posted",
 	"draftOriginNotPosted":    "Not auto-posted",
+	"draftOriginDeferred":     "Auto-post deferred",
 	"attnAccess":              "Access issues",
 	"attnPublishLine":         "Publishing may have completed; check the result.",
 	"attnDraftLine":           "%d findings awaiting confirmation",
@@ -633,6 +634,8 @@ var stringsEN = map[string]string{
 	"autoPostPosted":       "Auto-posted",
 	"autoPostFailed":       "Auto-post failed",
 	"autoPostSkipped":      "Auto-post skipped",
+	"autoPostDeferred":     "Auto-post deferred",
+	"autoPostAbandoned":    "Auto-post abandoned",
 
 	"repoAccessTitle":               "Reviewer repository access",
 	"repoAccessOperations":          "Read PRs: %s · Submit reviews: %s",

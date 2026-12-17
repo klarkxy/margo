@@ -203,6 +203,8 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 		readiness = "recovery_failed"
 	}
 
+	e.restoreDeferredPublications()
+
 	settings, err := e.store.LoadSettings()
 	if err != nil {
 		e.logf("load settings: %v", err)
