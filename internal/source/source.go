@@ -140,6 +140,9 @@ func gitRun(ctx context.Context, dir string, args ...string) (string, error) {
 		if err != nil {
 			return "", err
 		}
+		// A killed git can leave its transport child holding the output pipes,
+		// so without a wait delay a finished context would still block here.
+		cmd.WaitDelay = gitWaitDelay
 		var stdout, stderr bytes.Buffer
 		cmd.Stdout = &stdout
 		cmd.Stderr = &stderr
@@ -162,6 +165,38 @@ func gitRun(ctx context.Context, dir string, args ...string) (string, error) {
 		return stdout.String(), runErr
 	}
 	return "", fmt.Errorf("git %s: failed", strings.Join(args, " "))
+}
+
+// A review must not sit on the whole job timeout behind a stalled remote or a
+// busy repository lock, so fetch, cleanup and process waits each get a bound.
+var (
+	fetchTimeout       = 5 * time.Minute
+	fetchLowSpeedLimit = 1000
+	fetchLowSpeedTime  = 60
+	cleanupLockTimeout = 2 * time.Minute
+	cleanupSlowAfter   = time.Minute
+	gitWaitDelay       = 5 * time.Second
+)
+
+var logf = func(format string, args ...any) {
+	fmt.Fprintf(os.Stderr, "margo: "+format+"\n", args...)
+}
+
+// gitFetch runs one network fetch under its own deadline. A fetch that runs out
+// of its own time is reported as transient, so the policy layer retries it
+// instead of the caller waiting again; a cancelled parent context is not.
+func gitFetch(ctx context.Context, dir string, args ...string) (string, error) {
+	fetchCtx, cancel := context.WithTimeout(ctx, fetchTimeout)
+	defer cancel()
+	full := append([]string{
+		"-c", fmt.Sprintf("http.lowSpeedLimit=%d", fetchLowSpeedLimit),
+		"-c", fmt.Sprintf("http.lowSpeedTime=%d", fetchLowSpeedTime),
+	}, args...)
+	out, err := gitRun(fetchCtx, dir, full...)
+	if err != nil && ctx.Err() == nil && fetchCtx.Err() != nil {
+		return out, &gitx.TransientError{Err: fmt.Errorf("git %s: timed out after %s", strings.Join(args, " "), fetchTimeout)}
+	}
+	return out, err
 }
 
 func resolveCommit(ctx context.Context, dir, rev string) (string, error) {
@@ -341,13 +376,15 @@ func PreparePR(ctx context.Context, opts PROptions) (*ReviewInput, func(), error
 	if needBase {
 		fetchArgs = append(fetchArgs, opts.BaseSHA)
 	}
-	_, fetchErr := gitRun(ctx, abs, fetchArgs...)
-	if fetchErr != nil && needBase && ctx.Err() == nil {
+	_, fetchErr := gitFetch(ctx, abs, fetchArgs...)
+	if fetchErr != nil && needBase && ctx.Err() == nil && !gitx.IsTransient(fetchErr) {
 		// Fall back to fetching PR head and base separately if the remote
-		// rejects combined refspec + raw SHA fetch.
-		_, fetchErr = gitRun(ctx, abs, "fetch", "--no-tags", "--no-write-fetch-head", remote, fetchSpec)
+		// rejects combined refspec + raw SHA fetch. A transient network
+		// failure is not that rejection, and fetching again here would only
+		// multiply the wait, so it goes back to the policy retry instead.
+		_, fetchErr = gitFetch(ctx, abs, "fetch", "--no-tags", "--no-write-fetch-head", remote, fetchSpec)
 		if fetchErr == nil && ctx.Err() == nil && !commitExists(ctx, abs, opts.BaseSHA) {
-			_, fetchErr = gitRun(ctx, abs, "fetch", "--no-tags", "--no-write-fetch-head", remote, opts.BaseSHA)
+			_, fetchErr = gitFetch(ctx, abs, "fetch", "--no-tags", "--no-write-fetch-head", remote, opts.BaseSHA)
 		}
 	}
 	if fetchErr != nil {
@@ -377,7 +414,7 @@ func PreparePR(ctx context.Context, opts PROptions) (*ReviewInput, func(), error
 			cleanup()
 			return nil, nil, lockErr
 		}
-		_, fetchErr := gitRun(ctx, abs, "fetch", "--no-tags", "--no-write-fetch-head", remote, opts.Since)
+		_, fetchErr := gitFetch(ctx, abs, "fetch", "--no-tags", "--no-write-fetch-head", remote, opts.Since)
 		unlockSince()
 		if fetchErr != nil || !commitExists(ctx, abs, opts.Since) {
 			reason = "last reviewed head is not available"
@@ -475,7 +512,7 @@ func interdiffAfterRebase(ctx context.Context, dir, remote string, opts PROption
 		if lockErr != nil {
 			return nil, lockErr
 		}
-		_, fetchErr := gitRun(ctx, dir, "fetch", "--no-tags", "--no-write-fetch-head", remote, opts.SinceMergeBase)
+		_, fetchErr := gitFetch(ctx, dir, "fetch", "--no-tags", "--no-write-fetch-head", remote, opts.SinceMergeBase)
 		unlock()
 		if fetchErr != nil || !commitExists(ctx, dir, opts.SinceMergeBase) {
 			return nil, fmt.Errorf("last review merge base is not available")
@@ -597,17 +634,7 @@ func prepareCommittedRange(ctx context.Context, dir, baseSHA, headSHA string, mo
 		return nil, nil, wtErr
 	}
 	_ = os.Chmod(path, 0o700)
-	cleanup := func() {
-		unlockCleanup, _ := lockRepo(context.Background(), dir)
-		defer unlockCleanup()
-		removeCtx, cancelRemove := context.WithTimeout(context.Background(), 30*time.Second)
-		_, _ = gitRun(removeCtx, dir, "worktree", "remove", "--force", path)
-		cancelRemove()
-		_ = os.RemoveAll(path)
-		pruneCtx, cancelPrune := context.WithTimeout(context.Background(), 30*time.Second)
-		_, _ = gitRun(pruneCtx, dir, "worktree", "prune")
-		cancelPrune()
-	}
+	cleanup := func() { removeWorktree(dir, path) }
 	set, err := readDiff(ctx, dir, mergeBase, headSHA)
 	if err != nil {
 		cleanup()
@@ -629,6 +656,31 @@ func prepareCommittedRange(ctx context.Context, dir, baseSHA, headSHA string, mo
 		input.PR = &prCopy
 	}
 	return input, cleanup, nil
+}
+
+// removeWorktree drops a temporary worktree. The repository lock is waited for
+// only briefly: a finished review must not sit behind a long fetch, and
+// cleanStaleWorktrees removes whatever this leaves behind.
+func removeWorktree(dir, path string) {
+	started := time.Now()
+	lockCtx, cancelLock := context.WithTimeout(context.Background(), cleanupLockTimeout)
+	unlock, err := lockRepo(lockCtx, dir)
+	cancelLock()
+	if err != nil {
+		logf("cleanup of %s skipped: repository lock is busy (%v); cleanStaleWorktrees will remove it", path, err)
+		return
+	}
+	defer unlock()
+	removeCtx, cancelRemove := context.WithTimeout(context.Background(), 30*time.Second)
+	_, _ = gitRun(removeCtx, dir, "worktree", "remove", "--force", path)
+	cancelRemove()
+	_ = os.RemoveAll(path)
+	pruneCtx, cancelPrune := context.WithTimeout(context.Background(), 30*time.Second)
+	_, _ = gitRun(pruneCtx, dir, "worktree", "prune")
+	cancelPrune()
+	if elapsed := time.Since(started); elapsed > cleanupSlowAfter {
+		logf("cleanup of %s took %s", path, elapsed)
+	}
 }
 
 func cleanStaleWorktrees(dir string, age time.Duration) {
@@ -961,17 +1013,7 @@ func generatedAttrsViaWorktree(ctx context.Context, dir, sourceRev string, files
 		return nil, wtErr
 	}
 	_ = os.Chmod(path, 0o700)
-	defer func() {
-		unlockCleanup, _ := lockRepo(context.Background(), dir)
-		defer unlockCleanup()
-		removeCtx, cancelRemove := context.WithTimeout(context.Background(), 30*time.Second)
-		_, _ = gitRun(removeCtx, dir, "worktree", "remove", "--force", path)
-		cancelRemove()
-		_ = os.RemoveAll(path)
-		pruneCtx, cancelPrune := context.WithTimeout(context.Background(), 30*time.Second)
-		_, _ = gitRun(pruneCtx, dir, "worktree", "prune")
-		cancelPrune()
-	}()
+	defer removeWorktree(dir, path)
 	return checkGeneratedAttrs(ctx, path, "", files)
 }
 
