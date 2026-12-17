@@ -172,7 +172,7 @@ func runReposSet(args []string, stdout, stderr io.Writer) int {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	target, err := resolveModelTarget(ctx, &cfg, strings.TrimSpace(fs.Arg(0)), "")
+	target, err := resolveReposSetTarget(ctx, &cfg, fs.Arg(0))
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 2
@@ -299,6 +299,10 @@ func runReposSet(args []string, stdout, stderr io.Writer) int {
 			return 2
 		}
 	}
+	if strings.TrimSpace(entry.Name) == "" && (entry.TokensPerDay > 0 || entry.AutoPost != nil) {
+		fmt.Fprintln(stderr, "tokens_per_day and auto_post require a GitHub owner/repo name")
+		return 2
+	}
 
 	if _, err := store.SaveConfigAtRevision(cfg, revision); err != nil {
 		fmt.Fprintln(stderr, err)
@@ -358,6 +362,83 @@ func runReposClear(args []string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintf(stdout, "repository overrides cleared: %s\n", label)
 	return 0
+}
+
+// resolveReposSetTarget refuses a blank positional argument. resolveModelTarget
+// treats that as the global default and returns index -1, which would panic
+// when indexing cfg.Repos.
+func resolveReposSetTarget(ctx context.Context, cfg *store.Config, repoValue string) (modelTarget, error) {
+	repoValue = strings.TrimSpace(repoValue)
+	if repoValue == "" {
+		return modelTarget{}, fmt.Errorf("repository target is required")
+	}
+	if repoValue == "." || pathExists(repoValue) {
+		return resolveReposSetPath(ctx, cfg, repoValue)
+	}
+	target, err := resolveModelTarget(ctx, cfg, repoValue, "")
+	if err != nil {
+		return modelTarget{}, err
+	}
+	if target.kind != targetRepo || target.index < 0 || target.index >= len(cfg.Repos) {
+		return modelTarget{}, fmt.Errorf("repository target is required")
+	}
+	return target, nil
+}
+
+// A local clone whose GitHub remote already has an owner/repo row must reuse
+// that row. Matching only Path would append a second row and fail the
+// duplicate-repository check. An empty Path on the reused row is filled in.
+func resolveReposSetPath(ctx context.Context, cfg *store.Config, repoValue string) (modelTarget, error) {
+	top, err := runner.GitTopLevel(ctx, repoValue)
+	if err != nil {
+		return modelTarget{}, err
+	}
+	top = filepath.Clean(top)
+	for i := range cfg.Repos {
+		if cfg.Repos[i].Path != "" && runner.SameRepoPath(cfg.Repos[i].Path, top) {
+			label := cfg.Repos[i].Name
+			if label == "" {
+				label = cfg.Repos[i].Path
+			}
+			return modelTarget{kind: targetRepo, index: i, label: "repo " + label}, nil
+		}
+	}
+	remotes, err := runner.GitRemoteEntries(ctx, top)
+	if err != nil {
+		return modelTarget{}, err
+	}
+	name := ""
+	for _, remote := range remotes {
+		owner, repo, ok := gh.ParseRemote(remote.URL)
+		if !ok {
+			continue
+		}
+		remoteName := owner + "/" + repo
+		if name == "" {
+			name = remoteName
+		}
+		matches := store.RepoIndices(*cfg, remoteName)
+		if len(matches) > 1 {
+			return modelTarget{}, fmt.Errorf("conflicting repository indices %v", matches)
+		}
+		if len(matches) == 1 {
+			i := matches[0]
+			if strings.TrimSpace(cfg.Repos[i].Path) == "" {
+				cfg.Repos[i].Path = top
+			}
+			label := cfg.Repos[i].Name
+			if label == "" {
+				label = top
+			}
+			return modelTarget{kind: targetRepo, index: i, label: "repo " + label}, nil
+		}
+	}
+	cfg.Repos = append(cfg.Repos, store.RepoConfig{Path: top, Name: name})
+	label := name
+	if label == "" {
+		label = top
+	}
+	return modelTarget{kind: targetRepo, index: len(cfg.Repos) - 1, label: "repo " + label}, nil
 }
 
 func findConfiguredRepoIndex(ctx context.Context, cfg store.Config, repoValue string) (int, string, error) {

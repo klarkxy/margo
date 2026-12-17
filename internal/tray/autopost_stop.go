@@ -136,7 +136,7 @@ func (m *Model) autoPostControls(c *ui.Context, globalOn, anyOn bool) {
 	// Keep a staged off switch so a repair need not save auto-post as enabled.
 	value := globalOn
 	if anyOn && blocked {
-		value = m.cfgForm.WatchAutoPost
+		value = m.cfgForm.anyAutoPostEnabled()
 		hint := m.Text("cfgStopAutoPostLegacy")
 		switch {
 		case len(unknown) > 0:
@@ -154,7 +154,16 @@ func (m *Model) autoPostControls(c *ui.Context, globalOn, anyOn bool) {
 				m.Run(action)
 			}
 		} else {
-			m.cfgForm.WatchAutoPost = value
+			if anyOn && blocked && !value {
+				m.cfgForm.WatchAutoPost = false
+				for i := range m.cfgForm.Repos {
+					if m.cfgForm.Repos[i].AutoPost != nil && *m.cfgForm.Repos[i].AutoPost {
+						m.cfgForm.Repos[i].AutoPost = nil
+					}
+				}
+			} else {
+				m.cfgForm.WatchAutoPost = value
+			}
 			m.stageConfigEdit()
 		}
 	}
@@ -168,7 +177,7 @@ func (f configForm) anyAutoPostEnabled() bool {
 		return true
 	}
 	for _, r := range f.Repos {
-		if r.AutoPost != nil && *r.AutoPost {
+		if r.AutoPost != nil && *r.AutoPost && store.ValidRepoName(r.Name) {
 			return true
 		}
 	}

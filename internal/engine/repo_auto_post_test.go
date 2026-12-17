@@ -319,4 +319,40 @@ func TestWatchPreviewRepoAutoPost(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("adding owner of inherit auto_post repo requires confirmation before discovery", func(t *testing.T) {
+		cfg := store.DefaultConfig()
+		cfg.Watch.AutoPost = false
+		cfg.Repos = []store.RepoConfig{{
+			Name:      "new-org/service",
+			WatchMode: store.RepoWatchInherit,
+			AutoPost:  boolPtr(true),
+		}}
+		snap := Snapshot{
+			config: cfg,
+			Watch:  WatchInventory{ConfigRevision: "v"},
+		}
+		next := cfg
+		next.Watch.Owners = []string{"new-org"}
+		p, err := snap.PreviewWatch(next, "v")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(p.Added) != 0 {
+			t.Fatalf("pending discovery must not list the repo as added: %+v", p)
+		}
+		if !p.RequiresConfirmation || !slices.Contains(p.PolicyChanges, "watch.owners") {
+			t.Fatalf("preview = %+v, want RequiresConfirmation for the new owner", p)
+		}
+
+		unrelated := cfg
+		unrelated.Watch.Owners = []string{"other-org"}
+		p, err = snap.PreviewWatch(unrelated, "v")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.RequiresConfirmation {
+			t.Fatalf("unrelated owner should not require confirmation: %+v", p)
+		}
+	})
 }

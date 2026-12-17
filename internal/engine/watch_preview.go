@@ -191,9 +191,13 @@ func (s *Snapshot) PreviewWatch(next store.Config, revision string) (WatchPrevie
 				if key == "" {
 					continue
 				}
+				// A new owner can bring an inherit auto_post repo into scope before
+				// discovery lists it, so the repo never appears in p.Added.
+				owner, _, ownerOK := strings.Cut(strings.TrimSpace(r.Name), "/")
 				if slices.ContainsFunc(p.Added, func(name string) bool { return store.RepoKey(name) == key }) ||
 					(b[key] == store.RepoWatchInclude && a[key] != store.RepoWatchInclude) ||
-					(a[key] == store.RepoWatchExclude && b[key] != store.RepoWatchExclude) {
+					(a[key] == store.RepoWatchExclude && b[key] != store.RepoWatchExclude) ||
+					(ownerOK && next.Watch.HasOwner(owner) && !old.Watch.HasOwner(owner)) {
 					repoAutoPostExpanded = true
 					break
 				}

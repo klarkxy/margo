@@ -375,6 +375,9 @@ func (m *Model) repoChange(key string, before []store.RepoConfig) draftChange {
 			undo: func() {
 				r.TokensPerDay = 0
 				delete(f.RepoTokenInputs, name)
+				if r.EffectiveWatchMode() == store.RepoWatchInherit && strings.TrimSpace(r.Path) == "" && !r.HasReviewOverrides() {
+					m.deleteRepoRule(z)
+				}
 			},
 		}
 	}

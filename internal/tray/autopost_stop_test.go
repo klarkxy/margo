@@ -3,6 +3,7 @@ package tray
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"reflect"
 	"strings"
@@ -406,6 +407,47 @@ func TestStopAutoPostWaitsForExplicitReload(t *testing.T) {
 	}
 	if f.cfgSnapshot().Watch.AutoPost {
 		t.Fatal("stop still blocked after reload")
+	}
+}
+
+func TestBlockedAutoPostSwitchClearsRepoOptIns(t *testing.T) {
+	for _, globalOn := range []bool{false, true} {
+		t.Run(fmt.Sprintf("global=%t", globalOn), func(t *testing.T) {
+			cfg := store.DefaultConfig()
+			cfg.Watch.AutoPost = globalOn
+			cfg.Repos = []store.RepoConfig{
+				{Name: "example/optin", Path: "/optin", WatchMode: store.RepoWatchInclude, AutoPost: boolPtr(true)},
+				{Name: "example/optout", Path: "/optout", WatchMode: store.RepoWatchInclude, AutoPost: boolPtr(false)},
+			}
+			m, f := phaseBFixture(t, cfg)
+			m.SetConfigSubPage(ConfigSubPublish)
+			m.configRepair = true
+			m.cfgRecovery = true
+			view := ui.NewTester(m.View, 1040, 1050)
+			if view.HasText(m.Text("cfgStopAutoPost")) || !strings.Contains(strings.Join(view.Texts(), " "), m.Text("cfgStopAutoPostRepair")) {
+				t.Fatalf("blocked switch missing repair hint: %v", view.Texts())
+			}
+			if err := view.Click(m.Text("cfgAutoPost")); err != nil {
+				t.Fatal(err)
+			}
+			view.Frame()
+			if m.confirmAutoPost != nil {
+				t.Fatal("turning the blocked switch off started global auto-post confirmation")
+			}
+			if m.cfgForm.WatchAutoPost || m.cfgForm.anyAutoPostEnabled() || !m.cfgDirty || !view.HasText(m.Text("cfgAutoPostPendingOff")) {
+				t.Fatalf("switch did not stage a full auto-post stop: dirty=%v global=%v any=%v", m.cfgDirty, m.cfgForm.WatchAutoPost, m.cfgForm.anyAutoPostEnabled())
+			}
+			if m.cfgForm.Repos[0].AutoPost != nil {
+				t.Fatalf("repo opt-in was not cleared: %+v", m.cfgForm.Repos[0].AutoPost)
+			}
+			if m.cfgForm.Repos[1].AutoPost == nil || *m.cfgForm.Repos[1].AutoPost {
+				t.Fatalf("explicit opt-out was not preserved: %+v", m.cfgForm.Repos[1].AutoPost)
+			}
+			saved := f.cfgSnapshot()
+			if saved.Watch.AutoPost != globalOn || saved.Repos[0].AutoPost == nil || !*saved.Repos[0].AutoPost || saved.Repos[1].AutoPost == nil || *saved.Repos[1].AutoPost {
+				t.Fatalf("staged edit was written: %+v", saved)
+			}
+		})
 	}
 }
 

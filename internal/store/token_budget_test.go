@@ -144,6 +144,11 @@ func TestValidateRepoReviewSettingsAndTokenBudgets(t *testing.T) {
 	if err := validateConfig(valid); err != nil {
 		t.Fatalf("valid config rejected: %v", err)
 	}
+	pathOnly := DefaultConfig()
+	pathOnly.Repos = []RepoConfig{{Path: "/work/local", Language: "en", Model: "legacy/unknown-model"}}
+	if err := validateConfig(pathOnly); err != nil {
+		t.Fatalf("path-only review settings rejected: %v", err)
+	}
 	ws, err := ResolveWatch(valid)
 	if err != nil {
 		t.Fatalf("ResolveWatch valid failed: %v", err)
@@ -201,6 +206,36 @@ func TestValidateRepoReviewSettingsAndTokenBudgets(t *testing.T) {
 			name:    "negative global tokens_per_day",
 			mutate:  func(c *Config) { c.Watch.Limits.TokensPerDay = -1 },
 			wantErr: "invalid watch.limits.tokens_per_day",
+		},
+		{
+			name: "unnamed path tokens_per_day",
+			mutate: func(c *Config) {
+				c.Repos = []RepoConfig{{Path: "/work/local", TokensPerDay: 1000}}
+			},
+			wantErr: "tokens_per_day and auto_post require a GitHub owner/repo name",
+		},
+		{
+			name: "unnamed path auto_post",
+			mutate: func(c *Config) {
+				on := true
+				c.Repos = []RepoConfig{{Path: "/work/local", AutoPost: &on}}
+			},
+			wantErr: "tokens_per_day and auto_post require a GitHub owner/repo name",
+		},
+		{
+			name: "unnamed path auto_post false",
+			mutate: func(c *Config) {
+				off := false
+				c.Repos = []RepoConfig{{Path: "/work/local", AutoPost: &off}}
+			},
+			wantErr: "tokens_per_day and auto_post require a GitHub owner/repo name",
+		},
+		{
+			name: "whitespace name tokens_per_day",
+			mutate: func(c *Config) {
+				c.Repos = []RepoConfig{{Name: "  ", Path: "/work/local", TokensPerDay: 1000}}
+			},
+			wantErr: "tokens_per_day and auto_post require a GitHub owner/repo name",
 		},
 	}
 	for _, tc := range tests {
@@ -272,6 +307,15 @@ func TestRepoAutoPostHelpers(t *testing.T) {
 	}
 	if !cfg.AnyAutoPostEnabled() {
 		t.Fatal("expected AnyAutoPostEnabled = true when a repo enables auto_post")
+	}
+	unnamed := DefaultConfig()
+	unnamed.Watch.AutoPost = false
+	unnamed.Repos = []RepoConfig{
+		{Path: "/work/local", AutoPost: boolPtr(true)},
+		{Name: "not a repo", AutoPost: boolPtr(true)},
+	}
+	if unnamed.AnyAutoPostEnabled() {
+		t.Fatal("unnamed or invalid repository auto_post must not count as enabled")
 	}
 
 	cfgGlobalOn := DefaultConfig()

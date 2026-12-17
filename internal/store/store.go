@@ -372,7 +372,7 @@ func (c Config) AnyAutoPostEnabled() bool {
 		return true
 	}
 	for _, r := range c.Repos {
-		if r.AutoPost != nil && *r.AutoPost {
+		if r.AutoPost != nil && *r.AutoPost && ValidRepoName(r.Name) {
 			return true
 		}
 	}
@@ -958,6 +958,9 @@ func validateConfig(cfg Config) error {
 		}
 		if repo.TokensPerDay < 0 {
 			return fmt.Errorf("repos[%d]: invalid tokens_per_day %d", i, repo.TokensPerDay)
+		}
+		if name == "" && (repo.TokensPerDay > 0 || repo.AutoPost != nil) {
+			return fmt.Errorf("repos[%d]: tokens_per_day and auto_post require a GitHub owner/repo name", i)
 		}
 	}
 	if cfg.IdleTimeout != "" {

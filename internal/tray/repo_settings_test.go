@@ -199,6 +199,77 @@ func TestRepoSettingsEditorControlsValidationAndUsage(t *testing.T) {
 	}
 }
 
+func TestUndoInvalidTokenOnDiscoveredRepoDropsEmptyShell(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Watch.Owners = []string{"org"}
+	m, _ := phaseBFixture(t, cfg)
+	row := repoRow{Name: "org/app", Owner: "org", Index: -1, Mode: store.RepoWatchInherit, Watched: true, Status: repoRowWatchedByOwner}
+	v := ui.NewTester(func(c *ui.Context) { m.repoEditor(c, pal(c), row) }, 960, 900)
+	editLimit(t, v, "org/app · "+m.Text("quotaTokensDay"), "bad-tok")
+	if len(m.cfgForm.Repos) != 1 || m.cfgForm.Repos[0].EffectiveWatchMode() != store.RepoWatchInherit {
+		t.Fatalf("expected inherit shell, got %#v", m.cfgForm.Repos)
+	}
+	if !m.cfgDirty {
+		t.Fatal("invalid token input should mark the draft dirty")
+	}
+	fields := m.pendingConfigFields()
+	if !slices.Contains(fields, "repos.org/app") || !slices.Contains(fields, "repos.org/app.tokens_per_day") {
+		t.Fatalf("pending fields = %v", fields)
+	}
+	base := newConfigForm(m.cfgBase)
+	change := m.configChange("repos.org/app.tokens_per_day", &base)
+	if change.undo == nil {
+		t.Fatalf("missing undo: %+v", change)
+	}
+	change.undo()
+	m.stageConfigEdit()
+	if len(m.cfgForm.Repos) != 0 {
+		t.Fatalf("undo left empty shell: %#v", m.cfgForm.Repos)
+	}
+	if _, ok := m.cfgForm.RepoTokenInputs["org/app"]; ok {
+		t.Fatal("undo left token input")
+	}
+	if m.cfgDirty {
+		t.Fatal("undo left cfgDirty")
+	}
+	if fields := m.pendingConfigFields(); len(fields) != 0 {
+		t.Fatalf("pending fields after undo = %v", fields)
+	}
+
+	off := false
+	for _, tc := range []struct {
+		name string
+		repo store.RepoConfig
+	}{
+		{name: "effort", repo: store.RepoConfig{Name: "org/app", Effort: "high"}},
+		{name: "path", repo: store.RepoConfig{Name: "org/app", Path: "/work/app"}},
+		{name: "include", repo: store.RepoConfig{Name: "org/app", Watch: true, WatchMode: store.RepoWatchInclude}},
+		{name: "auto_post false", repo: store.RepoConfig{Name: "org/app", AutoPost: &off}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m.cfgForm.Repos = []store.RepoConfig{tc.repo}
+			m.cfgForm.RepoTokenInputs = map[string]string{"org/app": "bad-tok"}
+			m.stageConfigEdit()
+			base := newConfigForm(m.cfgBase)
+			change := m.configChange("repos.org/app.tokens_per_day", &base)
+			if change.undo == nil {
+				t.Fatalf("missing undo: %+v", change)
+			}
+			change.undo()
+			m.stageConfigEdit()
+			if len(m.cfgForm.Repos) != 1 || !store.EqualRepoConfig(m.cfgForm.Repos[0], tc.repo) {
+				t.Fatalf("undo removed override %#v, left %#v", tc.repo, m.cfgForm.Repos)
+			}
+			if _, ok := m.cfgForm.RepoTokenInputs["org/app"]; ok {
+				t.Fatal("undo left token input")
+			}
+			if !m.cfgDirty {
+				t.Fatal("remaining override should stay dirty")
+			}
+		})
+	}
+}
+
 func TestRepoCollapsedSummaryMoreAutoOpenAndUndoMode(t *testing.T) {
 	cfg := store.DefaultConfig()
 	cfg.Watch.Owners = []string{"org"}
