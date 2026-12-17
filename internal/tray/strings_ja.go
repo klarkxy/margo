@@ -676,5 +676,6 @@ var stringsJA = map[string]string{
 	"jobRechecksCount":      "再チェック %d 件",
 	"jobIncompleteWarning":  "不完全な下書き：%s",
 	"jobIncompleteFiles":    "不完全な下書き、レビュー未完了のファイル：%s",
+	"jobIncompleteTimedOut": "不完全な下書き、レビューがタイムアウトして未完了のファイル：%s",
 	"jobUnratedFindings":    "重大度なし %d",
 }

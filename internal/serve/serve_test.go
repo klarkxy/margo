@@ -117,6 +117,47 @@ func TestDaemonSmoke(t *testing.T) {
 	}
 }
 
+func TestRunMirrorsServiceLogsIntoStateDirServeLog(t *testing.T) {
+	configDir := t.TempDir()
+	t.Cleanup(store.SetConfigDirForTest(configDir))
+	t.Cleanup(store.SetCacheDirForTest(t.TempDir()))
+	stateDir := t.TempDir()
+	t.Cleanup(store.SetStateDirForTest(stateDir))
+	if err := os.WriteFile(filepath.Join(configDir, "config.json"), []byte(`{"model":"m","watch":{"who":"all"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	newGitHub := func(context.Context, string) (*gh.Client, error) {
+		return nil, errors.New("no GitHub token")
+	}
+	daemonCtx, cancelDaemon := context.WithCancel(context.WithoutCancel(t.Context()))
+	done := make(chan error, 1)
+	go func() { done <- run(daemonCtx, io.Discard, newGitHub, enginetest.NewExecutor()) }()
+	t.Cleanup(func() {
+		cancelDaemon()
+		<-done
+	})
+
+	logPath := filepath.Join(stateDir, "serve.log")
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		data, err := os.ReadFile(logPath)
+		if err == nil && strings.Contains(string(data), "Margo service listening on") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("serve.log never recorded the listening line; last read error: %v", err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(string(data), "Margo service listening on"); n != 1 {
+		t.Fatalf("serve.log holds %d listening lines, want 1:\n%s", n, data)
+	}
+}
+
 func ms(t time.Time) int64 { return t.UnixMilli() }
 
 func buildLegacyDB(t *testing.T, stateDir string) {

@@ -660,3 +660,127 @@ func TestGitHubReviewEscapesResolvedNonInlineRechecks(t *testing.T) {
 		t.Fatalf("escaped resolved section mismatch:\nwant substring: %q\ngot:\n%s", want, body)
 	}
 }
+
+func foldedDraft(language string) store.Draft {
+	return store.Draft{
+		ID:       "repo-7-abcdef1-1",
+		Owner:    "owner",
+		Repo:     "repo",
+		Number:   7,
+		HTMLURL:  "https://github.com/owner/repo/pull/7",
+		HeadSHA:  "abcdef1234567890",
+		Language: language,
+		Findings: []finding.Finding{
+			{ID: "fhigh", Kind: finding.KindBug, Severity: finding.SeverityHigh, Path: "x.go", StartLine: 10, EndLine: 10, Title: "high bug", Scenario: "high scenario", Inline: true},
+			{ID: "flow", Kind: finding.KindBug, Severity: finding.SeverityLow, Path: "y.go", StartLine: 20, EndLine: 20, Title: "low bug", Scenario: "low scenario", Inline: true},
+			{ID: "fbodylow", Kind: finding.KindBug, Severity: finding.SeverityLow, Path: "v.go", StartLine: 25, EndLine: 25, Title: "off-diff low bug", Scenario: "off-diff low scenario", Inline: false},
+			{ID: "finfobody", Kind: finding.KindSecurity, Severity: finding.SeverityInfo, Path: "w.go", StartLine: 40, EndLine: 40, Title: "info off-diff", Scenario: "info off-diff scenario", Inline: false},
+			{ID: "finfo", Kind: finding.KindBug, Severity: finding.SeverityInfo, Path: "z.go", StartLine: 30, EndLine: 31, Title: "info nit", Scenario: "info scenario", Inline: true},
+		},
+	}
+}
+
+func TestGitHubReviewFoldsFindingsBelowInlineThreshold(t *testing.T) {
+	d := foldedDraft("en")
+	body, comments, posted, skipped := GitHubReview(d, nil, nil)
+	if len(comments) != 2 || len(posted) != 5 || len(skipped) != 0 {
+		t.Fatalf("comments=%d posted=%d skipped=%d", len(comments), len(posted), len(skipped))
+	}
+	for _, comment := range comments {
+		if strings.Contains(comment.Body, "info nit") || strings.Contains(comment.Body, "info off-diff") {
+			t.Fatalf("folded finding sent as an inline comment:\n%s", comment.Body)
+		}
+	}
+	for _, part := range []string{
+		"Margo review of abcdef1: 5 findings, 2 inline comments; 0 resolved.",
+		"## Findings not attachable to changed lines",
+		"<details><summary>2 minor findings</summary>\n\n" +
+			`<!-- margo {"id":"finfobody","kind":"security"} -->` + "\n🔵 [info] **info off-diff** · security\n\n" +
+			"[`w.go:40`](https://github.com/owner/repo/blob/abcdef1234567890/w.go#L40)\n\ninfo off-diff scenario",
+		`<!-- margo {"id":"finfo","kind":"bug"} -->` + "\n🔵 [info] **info nit**\n\n" +
+			"[`z.go:30-31`](https://github.com/owner/repo/blob/abcdef1234567890/z.go#L30-L31)\n\ninfo scenario",
+		"\n\n</details>",
+	} {
+		if !strings.Contains(body, part) {
+			t.Errorf("body missing %q:\n%s", part, body)
+		}
+	}
+	if at, foldedAt := strings.Index(body, "## Findings not attachable to changed lines"), strings.Index(body, "<details><summary>2 minor findings</summary>"); at < 0 || foldedAt < at {
+		t.Fatalf("folded block is not after the non-inline section:\n%s", body)
+	}
+}
+
+func TestGitHubReviewKeepsInlineCommentForUnclassifiedSeverity(t *testing.T) {
+	d := store.Draft{
+		HeadSHA:  "abcdef1234567890",
+		Language: "en",
+		Findings: []finding.Finding{{ID: "funknown", Kind: finding.KindBug, Path: "x.go", StartLine: 1, EndLine: 1, Title: "unclassified bug", Scenario: "scenario", Inline: true}},
+	}
+	body, comments, _, skipped := GitHubReview(d, nil, nil)
+	if len(comments) != 1 || len(skipped) != 0 || strings.Contains(body, "minor findings") {
+		t.Fatalf("comments=%d skipped=%d body:\n%s", len(comments), len(skipped), body)
+	}
+}
+
+func TestGitHubReviewFoldedSectionTitlePerLanguage(t *testing.T) {
+	for language, want := range map[string]string{
+		"zh": "<details><summary>2 条次要意见</summary>",
+		"ja": "<details><summary>2 件の軽微な指摘</summary>",
+		"en": "<details><summary>2 minor findings</summary>",
+	} {
+		body, _, _, _ := GitHubReview(foldedDraft(language), nil, nil)
+		if !strings.Contains(body, want) {
+			t.Errorf("%s body missing %q:\n%s", language, want, body)
+		}
+	}
+}
+
+func TestGitHubReviewKeepsEarlierInlineCommentWhenFolding(t *testing.T) {
+	d := foldedDraft("en")
+	commentIDs := map[string]int64{"finfo": 42}
+	body, comments, posted, skipped := GitHubReview(d, nil, commentIDs)
+	if len(comments) != 2 || len(posted) != 4 || len(skipped) != 1 || skipped[0].ID != "finfo" {
+		t.Fatalf("comments=%d posted=%d skipped=%#v", len(comments), len(posted), skipped)
+	}
+	if strings.Contains(body, "info nit") {
+		t.Fatalf("already posted finding announced again:\n%s", body)
+	}
+	if !strings.Contains(body, "<details><summary>1 minor findings</summary>") {
+		t.Fatalf("folded block does not count the remaining finding:\n%s", body)
+	}
+	if !strings.Contains(body, "Margo review of abcdef1: 4 findings, 2 inline comments; 0 resolved.") {
+		t.Fatalf("summary counts changed:\n%s", body)
+	}
+	preview := DraftPreview(d, nil, commentIDs)
+	if !strings.Contains(preview, "- finfo: already posted inline") {
+		t.Fatalf("preview does not explain the skip:\n%s", preview)
+	}
+	d.Rechecks = []finding.Recheck{{ID: "finfo", Status: finding.RecheckResolved, Severity: finding.SeverityInfo, Title: "info nit", Path: "z.go", StartLine: 30}}
+	body, _, _, _ = GitHubReview(d, nil, commentIDs)
+	if strings.Contains(body, "## Resolved") {
+		t.Fatalf("resolved recheck with a comment ID duplicated in the body:\n%s", body)
+	}
+	body, _, _, _ = GitHubReview(d, nil, nil)
+	if !strings.Contains(body, "## Resolved") || !strings.Contains(body, "info nit") {
+		t.Fatalf("resolved recheck without a comment ID missing from the body:\n%s", body)
+	}
+}
+
+func TestDraftPreviewListsOnlyInlineCommentsWhenFolding(t *testing.T) {
+	d := foldedDraft("en")
+	body, _, _, _ := GitHubReview(d, nil, nil)
+	preview := DraftPreview(d, nil, nil)
+	if !strings.Contains(preview, body) {
+		t.Fatalf("preview does not contain the exact review body:\n%s", preview)
+	}
+	for _, part := range []string{"\nx.go:10\n<!-- margo", "\ny.go:20\n<!-- margo"} {
+		if !strings.Contains(preview, part) {
+			t.Errorf("preview missing %q:\n%s", part, preview)
+		}
+	}
+	for _, part := range []string{"\nz.go:30-31\n<!-- margo", "\nw.go:40\n<!-- margo", "\nv.go:25\n<!-- margo"} {
+		if strings.Contains(preview, part) {
+			t.Errorf("preview lists %q as an inline comment:\n%s", part, preview)
+		}
+	}
+}

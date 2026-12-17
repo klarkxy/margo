@@ -13,6 +13,18 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
+// ServeLogName is the service log file inside the state directory.
+const ServeLogName = "serve.log"
+
+// ServeLogPath returns the path of the service log file.
+func ServeLogPath() (string, error) {
+	dir, err := store.StateDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, ServeLogName), nil
+}
+
 func StartService(exe string) error {
 	cmd, err := startServiceProcess(exe)
 	if err != nil {
@@ -32,7 +44,7 @@ func startServiceProcess(exe string) (*exec.Cmd, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	logFile, err := os.OpenFile(filepath.Join(dir, "serve.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	logFile, err := os.OpenFile(filepath.Join(dir, ServeLogName), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return nil, err
 	}

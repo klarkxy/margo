@@ -682,6 +682,7 @@ var stringTable = map[string]map[string]string{
 		"jobRechecksCount":      "%d 条复查结果",
 		"jobIncompleteWarning":  "草稿不完整：%s",
 		"jobIncompleteFiles":    "草稿不完整，以下文件未审完：%s",
+		"jobIncompleteTimedOut": "草稿不完整，以下文件因审查超时未审完：%s",
 		"jobUnratedFindings":    "未分级 %d",
 	},
 	"ja": stringsJA,
