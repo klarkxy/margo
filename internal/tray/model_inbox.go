@@ -50,7 +50,7 @@ func publishPosted(a engine.AttemptView) bool {
 }
 
 func publishDeferred(a engine.AttemptView) bool {
-	return a.Publish != nil && a.Publish.Status == "deferred"
+	return a.Publish != nil && a.Publish.Status == engine.PublicationDeferred
 }
 
 func draftOriginFor(attempt engine.AttemptView, summary store.DraftSummary) draftOrigin {

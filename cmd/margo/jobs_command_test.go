@@ -81,6 +81,47 @@ func TestJobsLegacyIDRachesServiceAndShowsPublicationSeparately(t *testing.T) {
 	}
 }
 
+func TestJobsShowsStructuredPublicationReason(t *testing.T) {
+	deferred := engine.AttemptView{
+		ID: "0000000000005aaaaaaaa", PR: "o/r#1", Head: "abc", Trigger: "watch",
+		StartedAt: time.Now().Add(-time.Minute), FinishedAt: time.Now(), Outcome: state.OutcomeSucceeded,
+		DraftID: "o-r-1-abc-1",
+		Publish: &state.Publication{Status: engine.PublicationDeferred, Reason: "scan_unverified"},
+	}
+	abandoned := deferred
+	abandoned.ID = "0000000000006aaaaaaaa"
+	abandoned.Publish = &state.Publication{Status: "skipped", Reason: engine.ReasonHeadChanged}
+	seeded := newCLIServiceFixtureSeeded(t, nil, nil, func(h *enginetest.Harness) {
+		seedAttemptEvents(t, h, deferred)
+		seedAttemptEvents(t, h, abandoned)
+	})
+	_ = seeded
+	var code int
+	out, _ := captureOutput(t, func() { code = runJobs([]string{deferred.ID}) })
+	if code != 0 {
+		t.Fatalf("deferred detail exit=%d out=%q", code, out)
+	}
+	for _, want := range []string{"Publish status: deferred", "Publish reason: scan_unverified"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("deferred detail missing %q in %q", want, out)
+		}
+	}
+	out, _ = captureOutput(t, func() { code = runJobs([]string{abandoned.ID}) })
+	if code != 0 {
+		t.Fatalf("abandoned detail exit=%d out=%q", code, out)
+	}
+	for _, want := range []string{"Publish status: skipped", "Publish reason: head_changed"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("abandoned detail missing %q in %q", want, out)
+		}
+	}
+	out, _ = captureOutput(t, func() { code = runJobs([]string{deferred.ID, "--json"}) })
+	var detail engine.AttemptView
+	if err := json.Unmarshal([]byte(out), &detail); err != nil || detail.Publish == nil || detail.Publish.Reason != "scan_unverified" {
+		t.Fatalf("deferred json lost the reason: %q err=%v", out, err)
+	}
+}
+
 func TestJobsFormatsAttemptTimesInLocalZone(t *testing.T) {
 	oldLoc := jobsLocation
 	jobsLocation = time.FixedZone("MARGO-TEST+8", 8*60*60)

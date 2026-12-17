@@ -268,14 +268,18 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		case !ok:
 			// A hold that can clear later keeps the draft queued for a retry.
 			if deferrableAutoPostReason(reason) && !incomplete {
-				e.deferAutoPost(pr, id, draftID, head, ra.attempt.Trigger, reason)
+				e.deferAutoPost(pr, id, draftID, head, ra.attempt.Trigger, string(reason))
 			}
 		case incomplete:
 			warn := incompleteAutoPostWarning(draftID)
 			e.logf("attempt %s: %s", id, warn)
 			e.recordPublication(pr, id, draftID, state.Publication{Status: "skipped", Warnings: []string{warn}})
-		case !e.shutdown:
-			e.startAutoPost(pr, id, draftID, ra.attempt.Trigger)
+		case e.shutdown:
+			// A review that only finishes during graceful shutdown is queued
+			// for the next start, which confirms the scope before publishing.
+			e.deferAutoPost(pr, id, draftID, head, ra.attempt.Trigger, ReasonShutdown)
+		default:
+			e.startAutoPost(pr, id, draftID, head, ra.attempt.Trigger)
 		}
 	}
 	if breakerChanged || (ev.Usage != nil && ev.Usage.Total() > 0 && e.hasAnyTokenBudget()) {
@@ -288,7 +292,7 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 // startAutoPost publishes a completed draft through the publisher. Eligibility
 // is checked before dispatch and again with the runner's live GetPR before a
 // new publish intent starts.
-func (e *Engine) startAutoPost(pr *prState, attemptID, draftID string, trigger policy.Trigger) {
+func (e *Engine) startAutoPost(pr *prState, attemptID, draftID, head string, trigger policy.Trigger) {
 	key := pr.key
 	pr.publishing = true
 	pr.dirty = true
@@ -299,25 +303,29 @@ func (e *Engine) startAutoPost(pr *prState, attemptID, draftID string, trigger p
 		defer e.pubWG.Done()
 		ctx, cancel := context.WithTimeout(e.pubCtx, 2*time.Minute)
 		publication := state.Publication{Status: "skipped"}
+		// A refused gate is settled on the actor: a hold that can still clear
+		// keeps the draft deferred instead of recording a terminal skip.
+		var refused *autoPostGate
 		// Check before dispatch and again with the runner's live GetPR
 		// before starting a new publish intent. No extra network read.
 		allow := func(live *gh.PR) bool {
-			ok, err := callActorDuringDrain(e, ctx, live != nil, func() (bool, error) {
-				if version != e.pullVersion(key) || e.prs[key] != pr {
-					return false, nil
-				}
-				if live != nil {
-					if !live.Matches(key.Owner, key.Repo, key.Number) || live.State != "open" ||
-						pr.obs == nil || !strings.EqualFold(live.HeadSHA, pr.obs.HeadSHA) {
-						return false, nil
-					}
-					e.observeOpenPull(key, live.Pull(), e.clock.Now())
-					version = e.pullVersion(key)
-				}
-				ok, _ := policy.ShouldAutoPost(e.input(pr, e.clock.Now()), trigger)
-				return ok, nil
+			gate, err := callActorDuringDrain(e, ctx, live != nil, func() (autoPostGate, error) {
+				return e.autoPostGate(pr, key, version, trigger, head, live), nil
 			})
-			return err == nil && ok
+			if err != nil {
+				if g := gateRefusal(err); g != nil {
+					refused = g
+				}
+				return false
+			}
+			if gate.observed {
+				version = gate.version
+			}
+			if !gate.ok {
+				refused = &gate
+				return false
+			}
+			return true
 		}
 		if allow(nil) {
 			publication = e.publisher.AutoPost(ctx, draftID, func(live gh.PR) bool { return allow(&live) })
@@ -329,9 +337,14 @@ func (e *Engine) startAutoPost(pr *prState, attemptID, draftID string, trigger p
 				p.publishing = false
 				p.dirty = true
 			}
-			e.recordPublication(pr, attemptID, draftID, publication)
-			if publication.Status == "failed" && version == e.pullVersion(key) && needsVerification(publication.Error) {
-				pr.awaitVerification("publication_unverified")
+			switch {
+			case refused != nil:
+				e.settleAutoPost(pr, attemptID, draftID, head, trigger, *refused, publication)
+			default:
+				e.recordPublication(pr, attemptID, draftID, publication)
+				if publication.Status == "failed" && version == e.pullVersion(key) && needsVerification(publication.Error) {
+					pr.awaitVerification("publication_unverified")
+				}
 			}
 			if e.shutdown {
 				e.publishSnapshot("")
