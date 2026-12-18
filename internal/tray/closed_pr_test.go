@@ -104,6 +104,7 @@ func checkClosedPRReceipt(t *testing.T, status string) {
 		t.Fatalf("closed PR left in attention: %+v, tooltip %q", attn, m.Tooltip())
 	}
 
+	m.setup.escaped = true // existing installation, not first-run onboarding
 	inbox := ui.NewTester(m.View, 1180, 760)
 	if !inbox.HasText(fmt.Sprintf(m.Text("wbModeInbox"), 0)) || !inbox.HasText(m.Text("inboxEmpty")) || inbox.HasText(reconcileDraft.ID) {
 		t.Fatalf("closed receipt leaked into the inbox: %q", inbox.Texts())
