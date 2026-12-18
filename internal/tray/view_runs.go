@@ -25,7 +25,12 @@ func (m *Model) runsPage(c *ui.Context, attempts []engine.AttemptView, prs []eng
 				m.manualReview(c)
 				return
 			}
-			if !m.compactDetail && m.notificationView() == nil {
+			if !m.compactDetail {
+				if m.notificationView() != nil {
+					m.mu.Lock()
+					m.notification = nil
+					m.mu.Unlock()
+				}
 				m.runsSidebar(c, attempts, prs, groups, drafts, active)
 				return
 			}

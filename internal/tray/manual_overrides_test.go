@@ -103,7 +103,7 @@ func TestManualRepositorySelectionUsesOnlyDistinctNamedRepos(t *testing.T) {
 	m := NewModel(&fakeClient{})
 	m.discovery.inventory = api.WatchInventory{State: "complete", Repos: []api.WatchRepo{{}, {Name: "o/r", InScope: true}, {Name: "O/R"}, {Name: "incomplete"}}}
 	choices := func(raw string) []api.WatchRepo {
-		repos, _ := m.manualRepoChoices(store.Config{}, raw, false)
+		repos, _ := m.manualRepoChoices(store.Config{}, raw)
 		return repos
 	}
 	if options := choices("#17"); len(options) != 1 || m.selectedEnqRepo != "o/r" || !m.autoRepo {

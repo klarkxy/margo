@@ -231,7 +231,7 @@ func (m *Model) queueAttempt(c *ui.Context, attempt engine.AttemptView, title st
 	uiListRow(c, "qattempt:"+attempt.ID, rowState{
 		Selected: selected,
 		Busy:     attemptRunning(attempt),
-		Failed:   attemptError(attempt),
+		Failed:   failure != "",
 	}, func() { m.openJob(attempt) }, func() {
 		ui.Row(c).FillWidth().Gap(layoutRowGap).AlignItems(ui.Center).Children(func() {
 			uiBadge(c, attemptStatusText(m, attempt), attemptTone(attempt)).Tooltip(attempt.ID)

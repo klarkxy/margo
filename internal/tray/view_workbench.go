@@ -300,11 +300,11 @@ func (m *Model) manualReview(c *ui.Context) {
 	pal := pal(c)
 	cfg, _ := m.ConfigAndMetrics()
 	before := m.manualEnqueueForm()
-	busy := m.manualEnqueueBusy()
 	pad, gap, cardPad, cardGap := float32(20), float32(16), float32(18), float32(10)
 	if _, height := c.Size(); height < 600 {
-		// Short windows keep the note, target and primary actions within reach.
-		pad, gap, cardPad, cardGap = 10, 8, 12, 6
+		// Short windows keep the note, target and primary actions within reach,
+		// including the shell warning banner above the page.
+		pad, gap, cardPad, cardGap = 6, 6, 10, 4
 	}
 	ui.Scroll(c).Grow(1).Key("manual-review").Children(func() {
 		ui.Column(c).FillWidth().MaxWidth(820).AlignSelf(ui.Center).Padding(pad).Gap(gap).Children(func() {
@@ -327,7 +327,7 @@ func (m *Model) manualReview(c *ui.Context) {
 					ui.Text(c, m.enqueuePR).FontSize(15).Bold().TextColor(pal.Accent)
 				}
 				raw := strings.TrimSpace(m.enqueuePR)
-				repos, discovery := m.manualRepoChoices(cfg.Config, raw, busy)
+				repos, discovery := m.manualRepoChoices(cfg.Config, raw)
 				if discovery.err != nil || discovery.inventory.State != "" && discovery.inventory.State != "complete" && len(discovery.inventory.Repos) == 0 {
 					color := pal.TextMuted
 					if discovery.err != nil && !missingWatchRoute(discovery.err) {
@@ -347,7 +347,7 @@ func (m *Model) manualReview(c *ui.Context) {
 							if r.Name != m.selectedEnqRepo && !strings.Contains(store.RepoKey(r.Name), store.RepoKey(m.manualRepoQuery)) {
 								continue
 							}
-							if uiButtonChoice(c, m.manualChoiceLabel(r), r.Name == m.selectedEnqRepo).Disabled(busy).Clicked() {
+							if uiButtonChoice(c, m.manualChoiceLabel(r), r.Name == m.selectedEnqRepo).Clicked() {
 								m.selectedEnqRepo, m.autoRepo, m.requireRepoChoice = r.Name, false, false
 							}
 						}

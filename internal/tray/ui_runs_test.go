@@ -310,4 +310,244 @@ func TestUIRunsAndManualIsolation(t *testing.T) {
 			t.Fatal("compact stacked detail should not use two-column params")
 		}
 	})
+
+	t.Run("notification focus never closes manual editors", func(t *testing.T) {
+		m, _ := manualTestModel(t)
+		m.SetWBMode(wbModePRs)
+		m.Select("o/r", 7)
+		m.mu.Lock()
+		m.notification = &notificationDetail{repo: "o/r", number: 7, loading: true}
+		m.mu.Unlock()
+		v := ui.NewTester(m.View, 1180, 760)
+		v.Frame()
+		if err := v.Click(m.Text("customLinkToggle")); err != nil {
+			t.Fatalf("open manual review from notification focus: %v; texts=%q", err, v.Texts())
+		}
+		v.Frame()
+		v.Frame()
+		if !m.enqueueAdvOpen || m.notificationView() != nil || !v.HasText(m.Text("qManualDraft")) {
+			t.Fatalf("notification focus closed the manual editor: open=%v target=%+v texts=%q", m.enqueueAdvOpen, m.notificationView(), v.Texts())
+		}
+	})
+
+	t.Run("row adjustment survives notification focus", func(t *testing.T) {
+		m, _ := manualTestModel(t)
+		m.SetWBMode(wbModePRs)
+		m.Select("o/r", 7)
+		m.mu.Lock()
+		m.notification = (&notificationDetail{repo: "o/r", number: 7}).prOnly()
+		m.mu.Unlock()
+		v := ui.NewTester(m.View, 1180, 760)
+		v.Frame()
+		if err := v.Click(m.Text("manualAdjust")); err != nil {
+			t.Fatalf("open row adjustment from notification focus: %v; texts=%q", err, v.Texts())
+		}
+		v.Frame()
+		v.Frame()
+		if !m.enqueueAdvOpen || m.ActivePage() != PageRuns || m.notificationView() != nil ||
+			m.enqueuePR != "o/r#7" || !m.enqueueOverridesOpen || !v.HasText(m.Text("manualFinalTarget")) {
+			t.Fatalf("notification focus discarded the row adjustment: open=%v page=%d target=%+v input=%q overrides=%v texts=%q",
+				m.enqueueAdvOpen, m.ActivePage(), m.notificationView(), m.enqueuePR, m.enqueueOverridesOpen, v.Texts())
+		}
+	})
+
+	t.Run("narrow manual adjustment cancel returns to runs queue", func(t *testing.T) {
+		for _, action := range []string{"cancel", "escape"} {
+			t.Run(action, func(t *testing.T) {
+				m, _ := manualTestModel(t)
+				m.SetWBMode(wbModePRs)
+				m.Select("o/r", 7)
+				m.openReview("o/r", 7)
+				v := ui.NewTester(m.View, 480, 750)
+				v.Frame()
+				if !m.compactDetail {
+					t.Fatal("narrow PR detail did not open")
+				}
+				if err := v.Click(m.Text("manualAdjust")); err != nil {
+					t.Fatalf("open manual adjustment: %v; texts=%q", err, v.Texts())
+				}
+				v.Frame()
+				v.Frame()
+				if !m.enqueueAdvOpen || m.ActivePage() != PageRuns || m.compactDetail || m.notificationView() != nil || !v.HasText(m.Text("manualFinalTarget")) {
+					t.Fatalf("narrow adjustment did not open on the run queue: open=%v page=%d compactDetail=%v target=%+v texts=%q",
+						m.enqueueAdvOpen, m.ActivePage(), m.compactDetail, m.notificationView(), v.Texts())
+				}
+				if action == "cancel" {
+					if err := v.Click(m.Text("cancel")); err != nil {
+						t.Fatalf("cancel adjustment: %v", err)
+					}
+				} else {
+					v.Key(0, ui.KeyEscape)
+				}
+				v.Frame()
+				v.Frame()
+				if m.enqueueAdvOpen || m.compactDetail || v.HasText(m.Text("backToList")) || !v.HasText(m.Text("qAllJobs")) {
+					t.Fatalf("narrow cancel did not return to the runs queue: open=%v compactDetail=%v texts=%q", m.enqueueAdvOpen, m.compactDetail, v.Texts())
+				}
+			})
+		}
+	})
+
+	t.Run("narrow runs navigation from notification shows the queue", func(t *testing.T) {
+		m, _ := manualTestModel(t)
+		m.SetWBMode(wbModePRs)
+		m.Select("o/r", 7)
+		m.mu.Lock()
+		m.notification = &notificationDetail{repo: "o/r", number: 7, loading: true}
+		m.mu.Unlock()
+		v := ui.NewTester(m.View, 480, 750)
+		v.Frame()
+		if err := v.Click(m.Text("navRuns")); err != nil {
+			t.Fatalf("navigate to runs from notification focus: %v; texts=%q", err, v.Texts())
+		}
+		v.Frame()
+		v.Frame()
+		if m.compactDetail || m.notificationView() != nil || v.HasText(m.Text("backToList")) {
+			t.Fatalf("narrow runs navigation kept notification detail: compactDetail=%v target=%+v texts=%q", m.compactDetail, m.notificationView(), v.Texts())
+		}
+		for _, key := range []string{"qAllJobs", "filterActive", "filterError", "qDone"} {
+			if !v.HasText(m.Text(key)) {
+				t.Fatalf("narrow runs navigation skipped the queue: missing %q in %q", key, v.Texts())
+			}
+		}
+		if repo, n := m.Selection(); repo != "o/r" || n != 7 {
+			t.Fatalf("narrow runs navigation changed selection to %s#%d", repo, n)
+		}
+	})
+
+	t.Run("orphan run detail clears residual notification focus", func(t *testing.T) {
+		orphan := engine.AttemptView{
+			ID: "run-orphan", Head: "head", Trigger: policy.TriggerWatch,
+			StartedAt: time.Now().Add(-time.Minute), Outcome: state.OutcomeSucceeded,
+			Model: "provider/orphan-model", ModelSource: "route orphan",
+		}
+		f := &fakeClient{status: status, prs: []engine.PRView{testPRView("o/r", 7)}, attempts: []engine.AttemptView{orphan}}
+		m := NewModel(f)
+		if _, err := m.Refresh(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		m.navigate(navRuns)
+		m.mu.Lock()
+		m.notification = (&notificationDetail{repo: "o/r", number: 7}).prOnly()
+		m.mu.Unlock()
+		m.compactDetail = true
+		v := ui.NewTester(m.View, 1180, 760)
+		v.Frame()
+		if m.notificationView() == nil {
+			t.Fatal("notification focus fixture was not active")
+		}
+		m.openJob(orphan)
+		v.Frame()
+		if m.notificationView() != nil || m.selectedAttempt.ID != orphan.ID || !v.HasText(m.Text("jobRuntime")) {
+			t.Fatalf("orphan run detail stayed on PR overview: target=%+v selected=%q texts=%q", m.notificationView(), m.selectedAttempt.ID, v.Texts())
+		}
+	})
+
+	t.Run("in-flight bare number binds the single repository", func(t *testing.T) {
+		cfg := store.DefaultConfig()
+		cfg.Model, cfg.Effort, cfg.Intensity = "base", "high", store.IntensityLight
+		cfg.Repos = []store.RepoConfig{{Name: "o/r"}}
+		base := &fakeClient{
+			status: status, cfg: cfg, hasCfg: true,
+			inventory: &api.WatchInventory{State: "complete", Login: "one", Repos: []api.WatchRepo{{Name: "o/r", InScope: true, Scan: "success"}}},
+			prs:       []engine.PRView{testPRView("o/r", 7)},
+		}
+		gate := &gatedEnqueueClient{fakeClient: base, started: make(chan struct{}), release: make(chan struct{})}
+		m := NewModel(gate)
+		m.SetWindowVisible(true)
+		if _, err := m.Refresh(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		m.syncConfigFormUI()
+		m.setManualReviewOpen(true)
+		v := ui.NewTester(m.View, 1180, 760)
+		v.Type("o/r#7")
+		v.Frame()
+		if m.selectedEnqRepo != "" {
+			t.Fatalf("complete reference kept a hidden repository choice: %q", m.selectedEnqRepo)
+		}
+		if err := v.Click(m.Text("qEnqueueBtn")); err != nil {
+			t.Fatalf("submit complete reference: %v; texts=%q", err, v.Texts())
+		}
+		select {
+		case <-gate.started:
+		case <-time.After(3 * time.Second):
+			t.Fatal("request A did not start")
+		}
+		v.Frame()
+		focusTextField(t, v)
+		v.Key(ui.Cmd, ui.KeyA)
+		v.Type("#9")
+		v.Frame()
+		if m.enqueuePR != "#9" || m.selectedEnqRepo != "o/r" || !m.autoRepo {
+			t.Fatalf("in-flight bare number did not bind the unique repository: input=%q repo=%q auto=%v", m.enqueuePR, m.selectedEnqRepo, m.autoRepo)
+		}
+		if !v.HasText(m.Text("manualFinalTarget")) || !v.HasText("o/r#9") || v.HasText(m.Text("refInvalid")) {
+			t.Fatalf("in-flight bare number lost its target or reported invalid: %q", v.Texts())
+		}
+		if submit, ok := v.AccessByRole(ui.RoleButton, m.Text("qEnqueueBtn")); !ok || !submit.Disabled {
+			t.Fatalf("submit must stay disabled while the earlier request is in flight: %+v found=%t", submit, ok)
+		}
+		close(gate.release)
+		waitPhaseB(t, func() bool { v.Frame(); return !m.manualEnqueueBusy() })
+		v.Frame()
+		if m.enqueuePR != "#9" || m.enqueueSuccess != "" {
+			t.Fatalf("late success A changed newer bare draft C: input=%q success=%q", m.enqueuePR, m.enqueueSuccess)
+		}
+	})
+
+	t.Run("in-flight bare number still allows choosing among repositories", func(t *testing.T) {
+		cfg := store.DefaultConfig()
+		cfg.Model, cfg.Effort, cfg.Intensity = "base", "high", store.IntensityLight
+		cfg.Repos = []store.RepoConfig{{Name: "o/r"}, {Name: "o/s"}}
+		repos := []api.WatchRepo{
+			{Name: "o/r", InScope: true, Scan: "success"},
+			{Name: "o/s", InScope: true, Scan: "success"},
+		}
+		base := &fakeClient{
+			status: status, cfg: cfg, hasCfg: true,
+			inventory: &api.WatchInventory{State: "complete", Login: "one", Repos: repos},
+			prs:       []engine.PRView{testPRView("o/r", 7)},
+		}
+		gate := &gatedEnqueueClient{fakeClient: base, started: make(chan struct{}), release: make(chan struct{})}
+		m := NewModel(gate)
+		m.SetWindowVisible(true)
+		if _, err := m.Refresh(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		m.syncConfigFormUI()
+		m.setManualReviewOpen(true)
+		v := ui.NewTester(m.View, 1180, 760)
+		v.Type("o/r#7")
+		v.Frame()
+		if err := v.Click(m.Text("qEnqueueBtn")); err != nil {
+			t.Fatalf("submit complete reference: %v; texts=%q", err, v.Texts())
+		}
+		select {
+		case <-gate.started:
+		case <-time.After(3 * time.Second):
+			t.Fatal("request A did not start")
+		}
+		v.Frame()
+		focusTextField(t, v)
+		v.Key(ui.Cmd, ui.KeyA)
+		v.Type("#9")
+		v.Frame()
+		if m.enqueuePR != "#9" || m.selectedEnqRepo != "" {
+			t.Fatalf("multi-repo bare draft bound or lost input unexpectedly: input=%q repo=%q", m.enqueuePR, m.selectedEnqRepo)
+		}
+		if err := v.Click("o/s"); err != nil {
+			t.Fatalf("choose repository during in-flight request: %v; texts=%q", err, v.Texts())
+		}
+		v.Frame()
+		if m.selectedEnqRepo != "o/s" || m.autoRepo || !v.HasText(m.Text("manualFinalTarget")) || !v.HasText("o/s#9") || v.HasText(m.Text("refInvalid")) {
+			t.Fatalf("in-flight repository choice did not reach the target: repo=%q auto=%v texts=%q", m.selectedEnqRepo, m.autoRepo, v.Texts())
+		}
+		close(gate.release)
+		waitPhaseB(t, func() bool { v.Frame(); return !m.manualEnqueueBusy() })
+		v.Frame()
+		if m.enqueuePR != "#9" || m.selectedEnqRepo != "o/s" || m.enqueueSuccess != "" {
+			t.Fatalf("late success A changed newer chosen draft C: input=%q repo=%q success=%q", m.enqueuePR, m.selectedEnqRepo, m.enqueueSuccess)
+		}
+	})
 }

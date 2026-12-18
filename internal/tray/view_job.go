@@ -19,6 +19,10 @@ func (m *Model) openJob(attempt engine.AttemptView) {
 	repo, number := attemptPRParts(attempt)
 	if repo != "" {
 		m.Select(repo, number)
+	} else {
+		m.mu.Lock()
+		m.notification = nil
+		m.mu.Unlock()
 	}
 	m.setManualReviewOpen(false)
 	m.selectedAttempt = attempt

@@ -377,7 +377,7 @@ var stringsJA = map[string]string{
 
 	"navWorkbench":            "レビュー",
 	"navRuns":                 "実行",
-	"runsActiveCount":         "実行中 %d",
+	"runsActiveCount":         "進行中 %d",
 	"navRepos":                "リポジトリ",
 	"navTelemetry":            "使用量",
 	"navConfig":               "設定",
