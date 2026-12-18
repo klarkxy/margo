@@ -52,13 +52,13 @@ func (m *Model) destination() int {
 func (m *Model) navigate(dest int) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.repoShortcutQuery {
+		m.clearRepoQuery()
+	}
 	switch dest {
 	case navReviews:
 		m.activePage = PageWorkbench
 	case navRepositories:
-		if m.repoShortcutQuery {
-			m.clearRepoQuery()
-		}
 		m.activePage = PageRepos
 	case navModels:
 		m.activePage = PageConfig
@@ -77,14 +77,19 @@ func (m *Model) navigate(dest int) {
 }
 
 func (m *Model) openRepoList(query string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.repoTab = reposList
 	m.repoQuery = query
 	if query != "" {
 		m.inventoryFilter = inventoryAll
-		m.SetExpanded("inventory:"+strings.ToLower(strings.TrimSpace(query)), true)
+		if m.expanded == nil {
+			m.expanded = make(map[string]bool)
+		}
+		m.expanded["inventory:"+strings.ToLower(strings.TrimSpace(query))] = true
 	}
 	m.repoShortcutQuery = query != ""
-	m.SetActivePage(PageRepos)
+	m.activePage = PageRepos
 }
 
 func (m *Model) clearRepoQuery() {
