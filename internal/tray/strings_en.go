@@ -347,6 +347,8 @@ var stringsEN = map[string]string{
 	"errClass_refused":            "This review request cannot run (for example, the PR is closed, repository access is blocked, or options are invalid).",
 	"errClass_canceled":           "The review was canceled.",
 	"errClass_internal":           "Margo hit an internal error. Retry, and check the logs if it keeps happening.",
+	"errClass_too_large":          "The review scope exceeds the line limit, so this automatic review was skipped.",
+	"errTooLargeDetail":           "%d lines, over the %d line limit",
 	"errOutcome_interrupted":      "The review was interrupted (the service restarted or exited); retry it.",
 	"errPublish_failed":           "Auto-post failed; check the error in details and post manually.",
 
@@ -472,6 +474,9 @@ var stringsEN = map[string]string{
 	"qJobTimeout":             "Total job time (including model slot waits)",
 	"qIdleTimeout":            "Model stream idle timeout",
 	"qIdleTimeoutDesc":        "Interrupts a request if the stream sends no data for this long.",
+	"qMaxLines":               "Review scope line limit",
+	"qMaxLinesDesc":           "An automatic review skips a PR above this many changed lines without calling the model. Leave it empty or use 0 for no limit. Manual reviews ignore it.",
+	"cfgMaxLinesNone":         "No limit",
 	"qDebounce":               "Wait after pushes",
 	"qDebounceDesc":           "How long to wait after new pushes before reviewing, avoiding repeated reviews during rapid pushes.",
 	"qIntervalDesc":           "How often to check GitHub for PR changes.",

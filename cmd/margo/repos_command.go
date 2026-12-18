@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -105,6 +106,9 @@ func runReposList(args []string, stdout, stderr io.Writer) int {
 		if r.TokensPerDay > 0 {
 			parts = append(parts, "tokens_per_day="+store.FormatTokenCount(r.TokensPerDay))
 		}
+		if r.MaxLines > 0 {
+			parts = append(parts, "max_lines="+strconv.Itoa(r.MaxLines))
+		}
 		if r.AutoPost != nil {
 			parts = append(parts, fmt.Sprintf("auto_post=%t", *r.AutoPost))
 		}
@@ -126,8 +130,9 @@ func runReposSet(args []string, stdout, stderr io.Writer) int {
 	languageFlag := fs.String("language", "", "review language: zh, en, ja, or default to clear")
 	tokensPerDayFlag := fs.String("tokens-per-day", "", "daily token budget (e.g. 500k, 2M, 0, unlimited, default)")
 	autoPostFlag := fs.String("auto-post", "", "auto-post policy: true/on, false/off, or default/inherit")
+	maxLinesFlag := fs.String("max-lines", "", "review-scope line limit for automatic reviews (N), or unlimited to clear")
 	fs.Usage = func() {
-		fmt.Fprintln(fs.Output(), "usage: margo repos set <owner/repo|path> [--watch MODE] [--model ID] [--effort LEVEL] [--intensity LEVEL] [--plan MODE] [--timeout DUR] [--idle-timeout DUR] [--language LANG] [--tokens-per-day N|unlimited] [--auto-post true|false|default]")
+		fmt.Fprintln(fs.Output(), "usage: margo repos set <owner/repo|path> [--watch MODE] [--model ID] [--effort LEVEL] [--intensity LEVEL] [--plan MODE] [--timeout DUR] [--idle-timeout DUR] [--language LANG] [--tokens-per-day N|unlimited] [--max-lines N|unlimited] [--auto-post true|false|default]")
 	}
 	valueFlags := map[string]bool{
 		"watch":          true,
@@ -139,6 +144,7 @@ func runReposSet(args []string, stdout, stderr io.Writer) int {
 		"idle-timeout":   true,
 		"language":       true,
 		"tokens-per-day": true,
+		"max-lines":      true,
 		"auto-post":      true,
 	}
 	if err := fs.Parse(interspersedFlagArgs(args, valueFlags)); err != nil {
@@ -266,6 +272,17 @@ func runReposSet(args []string, stdout, stderr io.Writer) int {
 		}
 		entry.TokensPerDay = limit
 	}
+	if visited["max-lines"] {
+		v := strings.TrimSpace(*maxLinesFlag)
+		if v == "" || strings.EqualFold(v, "unlimited") || strings.EqualFold(v, "default") {
+			entry.MaxLines = 0
+		} else if n, err := strconv.Atoi(v); err != nil || n < 0 {
+			fmt.Fprintf(stderr, "invalid --max-lines %q (use a non-negative integer, or unlimited)\n", *maxLinesFlag)
+			return 2
+		} else {
+			entry.MaxLines = n
+		}
+	}
 	if visited["auto-post"] {
 		v := strings.ToLower(strings.TrimSpace(*autoPostFlag))
 		switch v {
@@ -334,6 +351,7 @@ func runReposClear(args []string, stdout, stderr io.Writer) int {
 	entry.IdleTimeout = ""
 	entry.Language = ""
 	entry.TokensPerDay = 0
+	entry.MaxLines = 0
 	entry.AutoPost = nil
 
 	if _, err := store.SaveConfigAtRevision(cfg, revision); err != nil {

@@ -139,6 +139,8 @@ func (m *Model) configChange(key string, b *configForm) draftChange {
 		return text("cfgTimeout", b.Timeout, &f.Timeout)
 	case "idle_timeout":
 		return text("qIdleTimeout", b.IdleTimeout, &f.IdleTimeout)
+	case "max_lines":
+		return text("qMaxLines", b.MaxLines, &f.MaxLines)
 	case "watch.interval":
 		return text("qInterval", b.WatchInterval, &f.WatchInterval)
 	case "watch.debounce":
@@ -420,6 +422,11 @@ func (m *Model) repoChange(key string, before []store.RepoConfig) draftChange {
 		return change("cfgTimeout", old.Timeout, r.Timeout, func() { r.Timeout = old.Timeout })
 	case "idle_timeout":
 		return change("qIdleTimeout", old.IdleTimeout, r.IdleTimeout, func() { r.IdleTimeout = old.IdleTimeout })
+	case "max_lines":
+		return change("qMaxLines", intToStr(old.MaxLines), intToStr(r.MaxLines), func() {
+			r.MaxLines = old.MaxLines
+			delete(f.RepoMaxLinesInputs, name)
+		})
 	case "language":
 		return change("cfgLanguage", old.Language, r.Language, func() { r.Language = old.Language })
 	case "tokens_per_day":

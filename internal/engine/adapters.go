@@ -63,6 +63,7 @@ func (x RunnerExecutor) Run(ctx context.Context, cfg store.Config, a Attempt, pr
 		Timeout: a.Params.Timeout, Full: a.Params.Full,
 		Fresh: a.Params.Fresh && a.Retry == 0, Intensity: a.Params.Intensity,
 	}
+	req.MaxLines = requestMaxLines(cfg, a)
 	result, err := runner.PreparePRReview(perf.WithJob(ctx, pj), deps, req)
 	out := ExecResult{
 		Model:        result.Model,
@@ -99,6 +100,16 @@ func (x RunnerExecutor) Run(ctx context.Context, cfg store.Config, a Attempt, pr
 		MargoCPUPeak: summary.MargoCPUPeak,
 	}
 	return out
+}
+
+// requestMaxLines resolves the review-scope line limit for one attempt. Only
+// automatic reviews carry a limit; the runner never decides how a review was
+// triggered.
+func requestMaxLines(cfg store.Config, a Attempt) int {
+	if a.Trigger != policy.TriggerWatch {
+		return 0
+	}
+	return store.MaxLinesFor(cfg, store.FindRepo(cfg, a.PR.FullName()))
 }
 
 func (x RunnerExecutor) githubClient() *gh.Client {

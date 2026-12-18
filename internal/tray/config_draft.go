@@ -120,6 +120,7 @@ func (f configForm) changedFields(base store.Config) ([]string, error) {
 	add("concurrency", base.Concurrency != next.Concurrency)
 	add("idle_timeout", base.IdleTimeout != next.IdleTimeout)
 	add("timeout", base.Timeout != next.Timeout)
+	add("max_lines", base.MaxLines != next.MaxLines)
 	add("models", !maps.Equal(base.Models, next.Models))
 	add("pools", !maps.EqualFunc(base.Pools, next.Pools, func(a, b store.PoolConfig) bool { return reflect.DeepEqual(a, b) }))
 	add("routes", !slices.EqualFunc(base.Routes, next.Routes, equalDraftRoute))
@@ -198,6 +199,9 @@ func changedRepoFields(before, after []store.RepoConfig) []string {
 		}
 		if old.IdleTimeout != repo.IdleTimeout {
 			fields = append(fields, prefix+".idle_timeout")
+		}
+		if old.MaxLines != repo.MaxLines {
+			fields = append(fields, prefix+".max_lines")
 		}
 		if old.Language != repo.Language {
 			fields = append(fields, prefix+".language")

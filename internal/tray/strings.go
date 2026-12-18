@@ -353,6 +353,8 @@ var stringTable = map[string]map[string]string{
 		"errClass_refused":            "当前无法执行该审查请求（例如 PR 已关闭、无仓库权限或参数无效）。",
 		"errClass_canceled":           "审查已取消。",
 		"errClass_internal":           "Margo 内部出错。可以重试，反复出现请查看日志。",
+		"errClass_too_large":          "审查范围超过行数上限，本次自动审查已跳过。",
+		"errTooLargeDetail":           "%d 行，超过 %d 行上限",
 		"errOutcome_interrupted":      "审查被中断（服务重启或退出），可以重试。",
 		"errPublish_failed":           "自动发布失败，可在详情中查看错误并手动发布。",
 
@@ -478,6 +480,9 @@ var stringTable = map[string]map[string]string{
 		"qJobTimeout":             "后台任务总时限（含等待模型名额）",
 		"qIdleTimeout":            "模型流式空闲保护",
 		"qIdleTimeoutDesc":        "模型流连续无数据达到此时长时，中断该请求。",
+		"qMaxLines":               "审查范围行数上限",
+		"qMaxLinesDesc":           "自动审查的 PR 超过该行数时直接跳过，不调用模型；留空或 0 表示不限。手动触发的审查不受此限制。",
+		"cfgMaxLinesNone":         "不限",
 		"qDebounce":               "推送后等待",
 		"qDebounceDesc":           "PR 有新推送后等待多久再审查，避免连续推送时重复审查。",
 		"qIntervalDesc":           "多久检查一次 GitHub 上的 PR 变化。",

@@ -32,6 +32,7 @@ type configForm struct {
 	Concurrency        string
 	IdleTimeout        string
 	Timeout            string
+	MaxLines           string
 	WatchInterval      string
 	WatchWhoIdx        int
 	WatchAuthors       string
@@ -54,6 +55,7 @@ type configForm struct {
 	LabelReviewer      string
 	Repos              []store.RepoConfig
 	RepoTokenInputs    map[string]string
+	RepoMaxLinesInputs map[string]string
 	Providers          []store.ProviderConfig
 	People             []store.PersonConfig
 	Models             map[string]store.ModelSettings
@@ -181,6 +183,7 @@ func newConfigForm(cfg store.Config) configForm {
 		Concurrency:        intToStr(cfg.Concurrency),
 		IdleTimeout:        cfg.IdleTimeout,
 		Timeout:            cfg.Timeout,
+		MaxLines:           intToStr(cfg.MaxLines),
 		WatchInterval:      cfg.Watch.Interval,
 		WatchWhoIdx:        indexOfStr(whoValues, cfg.Watch.Who),
 		WatchAuthors:       strings.Join(authors, ", "),
@@ -286,6 +289,10 @@ func (f configForm) toConfig(base store.Config) (store.Config, error) {
 	if err != nil {
 		return store.Config{}, err
 	}
+	maxLines, err := parseOptInt(f.MaxLines, "max_lines")
+	if err != nil {
+		return store.Config{}, err
+	}
 	keepDays, err := parseOptInt(f.LogsKeepDays, "logs.keep_days")
 	if err != nil {
 		return store.Config{}, err
@@ -312,6 +319,7 @@ func (f configForm) toConfig(base store.Config) (store.Config, error) {
 	cfg.Concurrency = concurrency
 	cfg.IdleTimeout = draftText(base.IdleTimeout, f.IdleTimeout)
 	cfg.Timeout = draftText(base.Timeout, f.Timeout)
+	cfg.MaxLines = maxLines
 	cfg.Models = maps.Clone(f.Models)
 	cfg.Pools = clonePoolsMap(f.Pools)
 	cfg.Routes = cloneRoutesSlice(f.Routes)
@@ -337,6 +345,19 @@ func (f configForm) toConfig(base store.Config) (store.Config, error) {
 			if len(ids) == 1 {
 				cfg.Repos[ids[0]].TokensPerDay = n
 			}
+		}
+	}
+	if len(f.RepoMaxLinesInputs) > 0 {
+		for _, key := range slices.Sorted(maps.Keys(f.RepoMaxLinesInputs)) {
+			ids := store.RepoIndices(store.Config{Repos: cfg.Repos}, key)
+			if len(ids) != 1 {
+				continue
+			}
+			n, err := parseOptInt(f.RepoMaxLinesInputs[key], "repos."+key+".max_lines")
+			if err != nil {
+				return store.Config{}, err
+			}
+			cfg.Repos[ids[0]].MaxLines = n
 		}
 	}
 	cfg.People = slices.Clone(f.People)

@@ -906,6 +906,11 @@ func (m *Model) configSubReview(c *ui.Context) {
 			m.limitTile(c, "idle_timeout", "qIdleTimeout", &m.cfgForm.IdleTimeout, m.cfgBase.IdleTimeout, "2m", durationUnits, m.Text("qIdleTimeoutDesc"),
 				[][2]string{{"1m", "1m"}, {"2m", "2m"}, {"5m", "5m"}}, nil)
 		}
+		ui.Column(c).FillWidth().Gap(4).Children(func() {
+			m.cfgField(c, "max_lines", m.Text("qMaxLines"), &m.cfgForm.MaxLines, m.Text("cfgMaxLinesNone"), nil)
+			ui.Text(c, m.Text("qMaxLinesDesc")).FontSize(12).TextColor(pal.TextMuted)
+			m.configFieldError(c, "max_lines")
+		})
 	})
 }
 

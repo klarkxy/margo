@@ -246,7 +246,7 @@ func (m *Model) queueAttempt(c *ui.Context, attempt engine.AttemptView, title st
 				ex := explainAttemptError(attempt)
 				ui.Text(c, m.Text(ex.key)).FontSize(12).Bold().TextColor(pal.Danger).MaxLines(2).Ellipsis("...")
 				if attempt.Error != "" {
-					ui.Text(c, firstLine(attempt.Error)).FontSize(12).TextColor(pal.TextMuted).MaxLines(1).Ellipsis("...")
+					ui.Text(c, firstLine(m.attemptErrorText(attempt))).FontSize(12).TextColor(pal.TextMuted).MaxLines(1).Ellipsis("...")
 				}
 			}
 			m.attemptPublication(c, attempt)
@@ -925,9 +925,11 @@ func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
 
 			timeoutFieldKey := "repos." + repoKey + ".timeout"
 			idleFieldKey := "repos." + repoKey + ".idle_timeout"
-			hasMore := repo != nil && (repo.Plan != "" || repo.Timeout != "" || repo.IdleTimeout != "" || repo.Language != "")
+			maxLinesFieldKey := "repos." + repoKey + ".max_lines"
+			hasMore := repo != nil && (repo.Plan != "" || repo.Timeout != "" || repo.IdleTimeout != "" || repo.Language != "" || repo.MaxLines > 0)
 			hasMoreErr := m.hasConfigFieldError(timeoutFieldKey) || m.hasConfigFieldError(idleFieldKey) ||
-				m.focusConfigKey == timeoutFieldKey || m.focusConfigKey == idleFieldKey
+				m.hasConfigFieldError(maxLinesFieldKey) ||
+				m.focusConfigKey == timeoutFieldKey || m.focusConfigKey == idleFieldKey || m.focusConfigKey == maxLinesFieldKey
 			moreOpen, toggled := m.repoMoreOpen[repoKey]
 			if !toggled {
 				moreOpen = hasMore
@@ -1054,6 +1056,38 @@ func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
 							ui.Text(c, durationUnits).FontSize(12).TextColor(pal.TextMuted)
 						})
 						m.configFieldError(c, idleFieldKey)
+					})
+
+					maxLinesRaw := ""
+					if raw, ok := m.cfgForm.RepoMaxLinesInputs[repoKey]; ok {
+						maxLinesRaw = raw
+					} else if repo != nil && repo.MaxLines > 0 {
+						maxLinesRaw = intToStr(repo.MaxLines)
+					}
+					maxLinesParsed, maxLinesParseErr := parseOptInt(maxLinesRaw, maxLinesFieldKey)
+					ui.Column(c).FillWidth().Gap(4).Children(func() {
+						ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(6).Children(func() {
+							ui.Text(c, m.Text("qMaxLines")).FontSize(12).Bold().TextColor(pal.TextMuted)
+							maxLinesEdit := maxLinesRaw
+							maxLinesInput := uiField(c, "", &maxLinesEdit, m.Text("followDefault")).Label(row.Name + " · " + m.Text("qMaxLines"))
+							m.focusConfigEditor(maxLinesFieldKey, maxLinesInput)
+							if maxLinesInput.Changed() {
+								target := ensure()
+								if m.cfgForm.RepoMaxLinesInputs == nil {
+									m.cfgForm.RepoMaxLinesInputs = map[string]string{}
+								}
+								m.cfgForm.RepoMaxLinesInputs[repoKey] = maxLinesEdit
+								if maxLinesParseErr == nil {
+									target.MaxLines = maxLinesParsed
+								}
+								m.stageConfigEdit()
+							}
+						})
+						if maxLinesParseErr != nil {
+							ui.Text(c, maxLinesParseErr.Error()).FontSize(12).TextColor(pal.Danger).MaxLines(3)
+						} else {
+							m.configFieldError(c, maxLinesFieldKey)
+						}
 					})
 				})
 			}

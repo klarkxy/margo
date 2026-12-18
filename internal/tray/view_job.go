@@ -300,7 +300,7 @@ func (m *Model) jobResult(c *ui.Context, attempt engine.AttemptView, data jobDra
 			ex := explainAttemptError(attempt)
 			ui.Text(c, m.Text(ex.key)).FontSize(13).Bold().TextColor(pal.Danger)
 			if attempt.Error != "" {
-				ui.Text(c, attempt.Error).FontSize(12.5).LineHeight(1.4).TextColor(pal.Text)
+				ui.Text(c, m.attemptErrorText(attempt)).FontSize(12.5).LineHeight(1.4).TextColor(pal.Text)
 			}
 		}
 		m.attemptPublication(c, attempt)

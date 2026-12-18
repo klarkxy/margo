@@ -347,6 +347,8 @@ var stringsJA = map[string]string{
 	"errClass_refused":            "このレビュー要求を実行できません（PR がクローズ済み、権限不足、または設定が無効です）。",
 	"errClass_canceled":           "レビューはキャンセルされました。",
 	"errClass_internal":           "Margo の内部エラーです。再試行でき、繰り返す場合はログを確認してください。",
+	"errClass_too_large":          "レビュー範囲が行数上限を超えたため、この自動レビューはスキップされました。",
+	"errTooLargeDetail":           "%d 行、%d 行の上限を超過",
 	"errOutcome_interrupted":      "レビューが中断されました（サービスの再起動または終了）。再試行できます。",
 	"errPublish_failed":           "自動投稿に失敗しました。詳細でエラーを確認し、手動で投稿してください。",
 
@@ -472,6 +474,9 @@ var stringsJA = map[string]string{
 	"qJobTimeout":             "タスク全体の制限時間（モデル枠待ちを含む）",
 	"qIdleTimeout":            "モデルのストリーム無通信タイムアウト",
 	"qIdleTimeoutDesc":        "ストリームからデータが届かない状態が続くと、そのリクエストを中断します。",
+	"qMaxLines":               "レビュー範囲の行数上限",
+	"qMaxLinesDesc":           "自動レビューは、変更行数がこの上限を超える PR をモデル呼び出しなしでスキップします。空欄または 0 で上限なし。手動レビューには適用されません。",
+	"cfgMaxLinesNone":         "上限なし",
 	"qDebounce":               "プッシュ後の待機",
 	"qDebounceDesc":           "PR に新しいプッシュがあった後、連続プッシュでの重複レビューを避けるために待つ時間です。",
 	"qIntervalDesc":           "GitHub 上の PR の変化をどのくらいの間隔で確認するかです。",
