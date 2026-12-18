@@ -38,25 +38,28 @@ type RunScope struct {
 
 type ResolvedRun struct {
 	RunSettings
-	ModelExplain      string
-	ModelExplicit     string
-	EffortSource      string
-	EffortExplicit    string
-	Plan              string
-	PlanSource        string
-	PlanExplicit      string
-	Intensity         string
-	IntensitySource   string
-	IntensityExplicit string
-	IdleSource        string
-	IdleExplicit      string
-	TimeoutSource     string
-	TimeoutExplicit   string
-	MaxLines          int
-	MaxLinesSource    string
-	MaxLinesExplicit  string
-	LanguageSource    string
-	LanguageExplicit  string
+	ModelExplain              string
+	ModelExplicit             string
+	EffortSource              string
+	EffortExplicit            string
+	Plan                      string
+	PlanSource                string
+	PlanExplicit              string
+	Intensity                 string
+	IntensitySource           string
+	IntensityExplicit         string
+	IdleSource                string
+	IdleExplicit              string
+	TimeoutSource             string
+	TimeoutExplicit           string
+	MaxLines                  int
+	MaxLinesSource            string
+	MaxLinesExplicit          string
+	InlineMinSeverity         string
+	InlineMinSeveritySource   string
+	InlineMinSeverityExplicit string
+	LanguageSource            string
+	LanguageExplicit          string
 }
 
 func ResolveRun(cfg Config, repo *RepoConfig, person *PersonConfig, flags RunFlags) (RunSettings, error) {
@@ -275,6 +278,7 @@ func ResolveRunFor(cfg Config, scope RunScope) (ResolvedRun, error) {
 	settings.Timeout = timeout
 
 	settings.MaxLines, settings.MaxLinesSource, settings.MaxLinesExplicit = resolveMaxLines(cfg, repo, repoExplainLabel)
+	settings.InlineMinSeverity, settings.InlineMinSeveritySource, settings.InlineMinSeverityExplicit = resolveInlineMinSeverity(cfg, repo, repoExplainLabel)
 
 	switch {
 	case repo != nil && repo.Language != "":

@@ -173,7 +173,7 @@ func (m *Model) notificationObject(c *ui.Context, target *notificationDetail) {
 				uiSectionHeader(c, m.Text("findings"), fmt.Sprint(len(draft.Findings)))
 				for _, f := range draft.Findings {
 					kept := isPostableKind(f.Kind) && !slices.Contains(dropped, f.ID)
-					m.findingCard(c, draft.ID, f, kept, false)
+					m.findingCardForDraft(c, *draft, f, kept, false)
 				}
 			}
 			ui.Text(c, target.preview).FontSize(13).LineHeight(1.45).TextColor(pal.Text)

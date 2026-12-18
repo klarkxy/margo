@@ -1027,6 +1027,31 @@ func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
 				}
 			})
 
+			curInline := ""
+			if repo != nil {
+				curInline = repo.InlineMinSeverity
+			}
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(6).Children(func() {
+				ui.Text(c, m.Text("inlineMinSeverityLabel")).FontSize(12).Bold().TextColor(pal.TextMuted)
+				for _, opt := range []struct {
+					value, label string
+				}{
+					{"", m.Text("followDefault")},
+					{store.InlineMinSeverityCritical, m.Text("severityCritical")},
+					{store.InlineMinSeverityHigh, m.Text("severityHigh")},
+					{store.InlineMinSeverityMedium, m.Text("severityMedium")},
+					{store.InlineMinSeverityLow, m.Text("severityLow")},
+					{store.InlineMinSeverityInfo, m.Text("severityInfo")},
+				} {
+					selected := curInline == opt.value
+					if uiButtonChoice(c, opt.label, selected).Clicked() && !selected {
+						target := ensure()
+						target.InlineMinSeverity = opt.value
+						m.stageConfigEdit()
+					}
+				}
+			})
+
 			timeoutFieldKey := "repos." + repoKey + ".timeout"
 			idleFieldKey := "repos." + repoKey + ".idle_timeout"
 			maxLinesFieldKey := "repos." + repoKey + ".max_lines"
