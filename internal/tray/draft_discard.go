@@ -98,18 +98,19 @@ func (m *Model) discardDialog(c *ui.Context) {
 	}
 	pal := pal(c)
 	open := true
+	width, _ := c.Size()
 	ui.DialogBase(c, &open, func(backdrop, panel ui.Element) {
 		applyDialogChrome(backdrop, panel, pal)
-		panel.Width(460)
+		panel.Width(min(460, max(1, width-32)))
 		ui.Column(c).FillWidth().Padding(18).Gap(12).Children(func() {
 			ui.Text(c, m.Text("discardDraftQuestion")).FontSize(15).Bold().TextColor(pal.Text)
-			ui.Text(c, fmt.Sprintf(m.Text("discardDraftTarget"), prompt.draftID, prompt.target)).TextColor(pal.Text)
+			ui.Text(c, fmt.Sprintf(m.Text("discardDraftTarget"), prompt.draftID, prompt.target)).LineHeight(1.45).TextColor(pal.Text)
 			if working {
 				ui.Text(c, m.Text("discardDraftWorking")).TextColor(pal.Text)
 			} else if err := m.ActionError(); err != nil {
-				ui.Text(c, firstLine(err.Error())).TextColor(pal.Danger)
+				ui.Text(c, firstLine(err.Error())).TextColor(pal.Danger).MaxLines(2).Ellipsis("...")
 			}
-			ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
+			ui.Row(c).FillWidth().Wrap().Gap(10).AlignItems(ui.Center).Children(func() {
 				ui.Spacer(c)
 				if uiButton(c, m.Text("cancel"), btnSecondary).Disabled(working).Clicked() {
 					open = false
