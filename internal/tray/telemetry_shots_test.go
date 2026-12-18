@@ -19,7 +19,7 @@ import (
 func telemetryShotMetrics(rows int, partial bool, long bool) api.Metrics {
 	usage := llm.Usage{UncachedInput: 50000, CacheRead: 150000, CacheWrite: 10000, Output: 40000, Reasoning: 12000}
 	metrics := api.Metrics{
-		TotalJobs:         16,
+		TotalJobs:         15,
 		DoneJobs:          13,
 		ErrorJobs:         1,
 		RunningJobs:       1,

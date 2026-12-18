@@ -98,7 +98,7 @@ func TestUIUsageCoverageAndJump(t *testing.T) {
 	)
 	usage := llm.Usage{UncachedInput: 50000, CacheRead: 150000, CacheWrite: 10000, Output: 40000, Reasoning: 12000}
 	metrics := api.Metrics{
-		TotalJobs:         8,
+		TotalJobs:         6,
 		DoneJobs:          3,
 		ErrorJobs:         1,
 		RunningJobs:       1,
@@ -232,8 +232,9 @@ func TestUIUsageCoverageAndJump(t *testing.T) {
 	}
 	_, usageFreshness := m.metricsSnapshot()
 	meta := m.telemetryUsageMetaLine(metrics, usageFreshness)
-	if !strings.Contains(meta, "Scope: all 8 attempts") || !strings.Contains(meta, "finished 3") {
-		t.Fatalf("usage scope meta line = %q", meta)
+	wantScope := "Scope: all 6 attempts (finished 4 = succeeded 3 + failed 1; canceled 1, running 1) · queued 2"
+	if !strings.Contains(meta, wantScope) {
+		t.Fatalf("usage scope meta line = %q, want %q", meta, wantScope)
 	}
 	if !view.HasText(meta) {
 		t.Fatalf("usage page missing scope meta line %q", meta)
@@ -477,6 +478,46 @@ func TestUIUsageCoverageAndJump(t *testing.T) {
 	}
 	if strings.Contains(errorTexts, "0%") {
 		t.Fatalf("first perf error rendered fake zero: %q", errorTexts)
+	}
+}
+
+func TestTelemetrySystemCPUSamplingStates(t *testing.T) {
+	base := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name        string
+		unsupported bool
+		wantSub     string
+	}{
+		{name: "platform unsupported", unsupported: true, wantSub: "uPerfSystemUnsupportedShort"},
+		{name: "supported warmup", unsupported: false, wantSub: "uNoSamples"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			snap := telemetryTestPerfSnapshot(base)
+			snap.SystemSupported = !tc.unsupported
+			snap.Live.SystemCPU = -1
+			client := &fakeClient{status: api.Status{Language: "en"}, cfg: store.DefaultConfig(), hasCfg: true, perfSnap: snap}
+			m := NewModel(client)
+			m.SetWindowVisible(true)
+			m.SetActivePage(PageTelemetry)
+			m.telemetryTab = telemetryResources
+			if _, err := m.Refresh(context.Background()); err != nil {
+				t.Fatalf("refresh: %v", err)
+			}
+			view := ui.NewTester(m.View, 1180, 760)
+			view.Frame()
+			if !view.HasText(m.Text(tc.wantSub)) {
+				t.Fatalf("resources missing %q: %q", m.Text(tc.wantSub), view.Texts())
+			}
+			header := m.Text("uPerfSystemUnsupported")
+			if tc.unsupported {
+				if !view.HasText(header) {
+					t.Fatalf("resources missing unsupported header %q: %q", header, view.Texts())
+				}
+			} else if view.HasText(header) || view.HasText(m.Text("uPerfSystemUnsupportedShort")) {
+				t.Fatalf("supported warmup reported unsupported: %q", view.Texts())
+			}
+		})
 	}
 }
 

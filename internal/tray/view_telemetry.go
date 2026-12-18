@@ -17,6 +17,13 @@ func hasLegacyUsage(u llm.Usage) bool {
 	return u.Total() > 0 || u.Reasoning > 0
 }
 
+// telemetryFinishedAttempts is the single definition of a finished attempt
+// shared by the scope line, the success KPI, and usage coverage: succeeded and
+// failed attempts count, while canceled and running attempts do not.
+func telemetryFinishedAttempts(metrics api.Metrics) int {
+	return metrics.DoneJobs + metrics.ErrorJobs
+}
+
 func (m *Model) telemetryFreshnessLine(freshness panelFreshness) (string, bool) {
 	return m.telemetryFreshnessLineFor("navTelemetry", freshness)
 }
@@ -35,14 +42,22 @@ func (m *Model) telemetryUsageGapLine(metrics api.Metrics) string {
 	if metrics.MissingUsageJobs <= 0 {
 		return ""
 	}
-	return fmt.Sprintf(m.Text("uUsageGap"), metrics.FinishedUsageJobs, metrics.FinishedUsageJobs+metrics.MissingUsageJobs, metrics.MissingUsageJobs)
+	return fmt.Sprintf(m.Text("uUsageGap"), metrics.FinishedUsageJobs, telemetryFinishedAttempts(metrics), metrics.MissingUsageJobs)
 }
 
 func (m *Model) telemetryUsageMetaLine(metrics api.Metrics, freshness panelFreshness) string {
 	if freshness.lastSuccess.IsZero() {
 		return ""
 	}
-	line := fmt.Sprintf(m.Text("uUsageScope"), metrics.TotalJobs, metrics.DoneJobs, metrics.RunningJobs, metrics.QueuedJobs)
+	line := fmt.Sprintf(m.Text("uUsageScope"),
+		metrics.TotalJobs,
+		telemetryFinishedAttempts(metrics),
+		metrics.DoneJobs,
+		metrics.ErrorJobs,
+		metrics.CanceledJobs,
+		metrics.RunningJobs,
+	)
+	line += fmt.Sprintf(m.Text("uUsageQueued"), metrics.QueuedJobs)
 	if freshness.err == nil {
 		line += " · " + fmt.Sprintf(m.Text("uRefreshedAt"), freshness.lastSuccess.Local().Format("15:04:05"))
 	}
@@ -56,8 +71,8 @@ func (m *Model) telemetryUsageCoverageLine(metrics api.Metrics, freshness panelF
 	if gap := m.telemetryUsageGapLine(metrics); gap != "" {
 		return gap
 	}
-	if metrics.FinishedUsageJobs+metrics.MissingUsageJobs > 0 {
-		return fmt.Sprintf(m.Text("uUsageCoverageFull"), metrics.FinishedUsageJobs, metrics.FinishedUsageJobs+metrics.MissingUsageJobs)
+	if finished := telemetryFinishedAttempts(metrics); finished > 0 {
+		return fmt.Sprintf(m.Text("uUsageCoverageFull"), metrics.FinishedUsageJobs, finished)
 	}
 	return m.Text("uNoFinishedSamples")
 }
@@ -184,7 +199,7 @@ func (m *Model) telemetrySuccessKPI(metrics api.Metrics, freshness panelFreshnes
 	if sub, pending := m.telemetryPendingSub(freshness); pending {
 		return "--", sub
 	}
-	finished := metrics.DoneJobs + metrics.ErrorJobs
+	finished := telemetryFinishedAttempts(metrics)
 	val := "--"
 	if finished > 0 {
 		rate := metrics.SuccessRate
@@ -404,8 +419,11 @@ func (m *Model) telemetryLocalResources(c *ui.Context, pal palette) {
 	if hasLive {
 		sysVal = perfPercentText(snap.Live.SystemCPU)
 		sysSub = ""
-		if !snap.SystemSupported || snap.Live.SystemCPU < 0 {
+		switch {
+		case !snap.SystemSupported:
 			sysSub = m.Text("uPerfSystemUnsupportedShort")
+		case snap.Live.SystemCPU < 0:
+			sysSub = m.Text("uNoSamples")
 		}
 	}
 	margoVal, margoSub := "--", placeholderSub

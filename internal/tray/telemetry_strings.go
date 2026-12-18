@@ -2,7 +2,8 @@ package tray
 
 func init() {
 	for key, labels := range map[string][3]string{
-		"uUsageScope":                 {"数据范围：全部审查 %d 次（已完成 %d · 运行中 %d · 排队 %d）", "Scope: all %d attempts (finished %d, running %d, queued %d)", "対象範囲：全レビュー %d 件（完了 %d・実行中 %d・待機 %d）"},
+		"uUsageScope":                 {"数据范围：全部审查 %d 次（已结束 %d = 成功 %d + 失败 %d；取消 %d · 运行中 %d）", "Scope: all %d attempts (finished %d = succeeded %d + failed %d; canceled %d, running %d)", "対象範囲：全レビュー %d 件（完了 %d = 成功 %d + 失敗 %d；キャンセル %d・実行中 %d）"},
+		"uUsageQueued":                {" · 排队 %d", " · queued %d", "・待機 %d"},
 		"uRefreshedAt":                {"更新于 %s", "Updated %s", "%s に更新"},
 		"uUsageCoverageFull":          {"已结束审查用量覆盖 %d/%d（无缺失）", "Usage coverage for finished attempts: %d/%d (none missing)", "完了レビューの使用量カバー %d/%d（欠損なし）"},
 		"uNoFinishedSamples":          {"暂无已结束审查样本", "No finished attempt samples yet", "完了したレビューのサンプルはまだありません"},
