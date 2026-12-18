@@ -164,8 +164,8 @@ func TestNotificationDraftShowsUnpublishedFindingDetails(t *testing.T) {
 		{ID: "i", Kind: finding.KindInvestigate, Title: "Investigation", Evidence: []finding.Ref{{Note: "Investigation evidence"}}},
 		{ID: "k", Kind: finding.KindBug, Title: "Kept bug"},
 	}
-	m.SetExpanded("b", true)
-	m.SetExpanded("i", true)
+	m.SetExpanded(findingExpandKey(d.ID, "b"), true)
+	m.SetExpanded(findingExpandKey(d.ID, "i"), true)
 	m.SetDropped(d.ID, "k", true)
 	tt := ui.NewTester(func(c *ui.Context) {
 		m.notificationObject(c, &notificationDetail{repo: "o/r", number: 7, draft: &d, preview: "Not posted:\n- b: dropped\n- i: investigate"})
