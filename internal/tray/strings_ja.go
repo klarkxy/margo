@@ -207,6 +207,8 @@ var stringsJA = map[string]string{
 	"filterPending":           "確認待ち",
 	"filterActive":            "進行中",
 	"filterError":             "失敗",
+	"prFilterCount":           "一致 %d / %d 件",
+	"clearSearch":             "検索をクリア",
 	"noMatches":               "一致なし",
 	"online":                  "オンライン",
 	"paused":                  "一時停止",
