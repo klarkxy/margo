@@ -18,6 +18,7 @@ func TestModelSettingsProviderPaneRespondsToWindowWidth(t *testing.T) {
 	}
 	m := NewModel(&fakeClient{cfg: cfg, hasCfg: true})
 	m.SetActivePage(PageConfig)
+	m.modelTab = modelsProviders
 	if _, err := m.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -97,6 +98,7 @@ func TestWideProviderCardKeepsLongNameAndDefaultBadgeInside(t *testing.T) {
 	cfg.Model = llm.FormatModelSelection(name, "test-model")
 	m := NewModel(&fakeClient{cfg: cfg, hasCfg: true})
 	m.SetActivePage(PageConfig)
+	m.modelTab = modelsProviders
 	if _, err := m.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}

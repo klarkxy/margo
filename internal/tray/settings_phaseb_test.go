@@ -32,6 +32,7 @@ func phaseBFixture(t *testing.T, cfg store.Config) (*Model, *fakeClient) {
 	f := &fakeClient{status: api.Status{Language: "zh", APIVersion: api.APIVersion}, cfg: cfg, hasCfg: true}
 	m := NewModel(f)
 	m.SetActivePage(PageConfig)
+	m.modelTab = modelsProviders
 	m.SetWindowVisible(true)
 	if _, err := m.Refresh(context.Background()); err != nil {
 		t.Fatal(err)

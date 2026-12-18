@@ -398,6 +398,7 @@ type Model struct {
 	providerModelLoading   map[string]bool
 	modelPickerOpen        map[string]bool
 	modelPickerText        map[string]string
+	modelEditors           map[string]*modelEditorState
 	modelProbeResults      map[string][]store.DoctorResult
 	modelProbeSelected     map[string]string
 	modelProbeErrs         map[string]error
@@ -428,6 +429,7 @@ func NewModel(client Client) *Model {
 		modelProbeGen:             map[string]uint64{},
 		modelPickerOpen:           map[string]bool{},
 		modelPickerText:           map[string]string{},
+		modelEditors:              map[string]*modelEditorState{},
 		modelProbeResults:         map[string][]store.DoctorResult{},
 		modelProbeSelected:        map[string]string{},
 		modelProbeErrs:            map[string]error{},
@@ -437,6 +439,7 @@ func NewModel(client Client) *Model {
 		expanded:                  map[string]bool{},
 		activePage:                PageWorkbench,
 		cfgSubPage:                ConfigSubModel,
+		modelTab:                  modelsDefault,
 		themeMode:                 0,
 		sidebarWidth:              380,
 	}

@@ -26,7 +26,29 @@ const (
 const (
 	modelsProviders = iota
 	modelsPools
+	modelsDefault
 )
+
+// modelSectionOrder maps the visual tab index to the model section constants.
+// Provider and pool keep their original values; the default-model view is new.
+var modelSectionOrder = [...]int{modelsDefault, modelsProviders, modelsPools}
+
+func modelSectionIndex(tab int) int {
+	for i, candidate := range modelSectionOrder {
+		if candidate == tab {
+			return i
+		}
+	}
+	return 0
+}
+
+func modelSectionTab(index int) int {
+	if index < 0 || index >= len(modelSectionOrder) {
+		return modelsDefault
+	}
+	return modelSectionOrder[index]
+}
+
 const (
 	telemetryUsage = iota
 	telemetryResources
@@ -52,7 +74,6 @@ func (m *Model) destination() int {
 
 func (m *Model) navigate(dest int) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	switch dest {
 	case navReviews:
 		m.activePage = PageWorkbench
@@ -74,6 +95,10 @@ func (m *Model) navigate(dest int) {
 		if m.cfgSubPage == ConfigSubModel {
 			m.cfgSubPage = m.clampSettingsSubLocked(m.lastSettingsSub)
 		}
+	}
+	m.mu.Unlock()
+	if dest == navModels {
+		m.resetModelEditors()
 	}
 }
 
@@ -147,15 +172,23 @@ const (
 func (m *Model) modelSettingsSectionNav() (sectionNav, bool) {
 	switch m.destination() {
 	case navModels:
-		selected := m.modelTab
+		labels := make([]string, len(modelSectionOrder))
+		for i, tab := range modelSectionOrder {
+			switch tab {
+			case modelsDefault:
+				labels[i] = m.Text("defaultModelSec")
+			case modelsPools:
+				labels[i] = m.Text("poolQuickPick")
+			default:
+				labels[i] = m.Text("cfgProvSec")
+			}
+		}
 		return sectionNav{
 			key:      "model-sections",
-			labels:   []string{m.Text("cfgProvSec"), m.Text("poolQuickPick")},
-			selected: selected,
+			labels:   labels,
+			selected: modelSectionIndex(m.modelTab),
 			set: func(i int) {
-				m.mu.Lock()
-				m.modelTab = max(modelsProviders, min(modelsPools, i))
-				m.mu.Unlock()
+				m.setModelSection(modelSectionTab(i))
 			},
 		}, true
 	case navSettings:

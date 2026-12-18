@@ -416,7 +416,7 @@ func (m *Model) setupGuideStatusAndSteps(c *ui.Context, g *firstRunGuide) {
 				m.selectedProvider = g.modelProvider
 				m.providerPaneExpanded = true
 			} else if snap, _ := m.ConfigAndMetrics(); store.IsPoolSyntax(snap.Config.Model) {
-				m.modelTab = modelsPools
+				m.setModelSection(modelsPools)
 			}
 		}
 	})

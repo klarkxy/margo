@@ -561,8 +561,12 @@ func (m *Model) JumpToModelSettings() {
 		m.lastSettingsSub = m.clampSettingsSubLocked(m.cfgSubPage)
 	}
 	m.cfgSubPage = ConfigSubModel
+	changed := m.modelTab != modelsProviders
 	m.modelTab = modelsProviders
 	m.mu.Unlock()
+	if changed {
+		m.resetModelEditors()
+	}
 	if m.Redraw != nil {
 		m.Redraw()
 	}

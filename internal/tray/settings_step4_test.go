@@ -352,6 +352,7 @@ func TestProviderOnboardingFailureStaysInItsForm(t *testing.T) {
 	m, f := settingsStep4Fixture(t, false)
 	m.SetActivePage(PageConfig)
 	m.SetConfigSubPage(ConfigSubModel)
+	m.modelTab = modelsProviders
 	_ = ui.Render(m.View, 1180, 1050, 1)
 	waitPhaseB(t, func() bool {
 		return m.providerStatusReady()

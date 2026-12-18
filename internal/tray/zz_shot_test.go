@@ -63,7 +63,8 @@ func TestZZShots(t *testing.T) {
 		_, _ = m.Refresh(context.Background())
 	})
 	shot("4-telemetry", func() { m.SetActivePage(PageTelemetry) })
-	shot("5-cfg-model", func() { m.SetActivePage(PageConfig); m.SetConfigSubPage(ConfigSubModel) })
+	shot("5-cfg-model", func() { m.SetActivePage(PageConfig); m.SetConfigSubPage(ConfigSubModel); m.modelTab = modelsDefault })
+	shot("5b-cfg-providers", func() { m.modelTab = modelsProviders })
 	shot("6-cfg-review", func() { m.SetConfigSubPage(ConfigSubReview) })
 	shot("7-cfg-polling", func() { m.SetConfigSubPage(ConfigSubPolling) })
 	shot("8-cfg-publish", func() { m.SetConfigSubPage(ConfigSubPublish) })
@@ -76,8 +77,10 @@ func TestZZShots(t *testing.T) {
 		m.providerStatusLoaded = false
 		m.SetActivePage(PageConfig)
 		m.SetConfigSubPage(ConfigSubModel)
+		m.modelTab = modelsProviders
 	})
 	shot("11-cfg-provider-add-openai", func() {
+		m.modelTab = modelsProviders
 		m.toggleProviderTemplate(providerTemplates[1])
 	})
 	shot("12-repos-picker-open", func() {

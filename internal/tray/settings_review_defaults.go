@@ -148,7 +148,7 @@ func (m *Model) jumpToConfigField(key string) {
 			m.closeProviderAdd()
 		}
 		m.selectedProvider = name
-		m.modelTab = modelsProviders
+		m.setModelSection(modelsProviders)
 		m.providerPaneExpanded = false
 		m.providerDetailAdvanced = true
 		if hasProv {
