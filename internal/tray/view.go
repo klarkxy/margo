@@ -712,15 +712,36 @@ func (m *Model) sidebar(c *ui.Context, attempts []engine.AttemptView, prs []engi
 				return
 			}
 			query, filter := m.searchQuery, m.filterTab
-			m.searchBox(c, &m.searchQuery, "searchPR")
+			m.searchBox(c, &m.searchQuery, "searchPR", "clearSearch")
 			m.filterTabs(c)
 			if query != m.searchQuery || filter != m.filterTab {
 				m.mu.Lock()
 				m.notification = m.notification.prOnly()
 				m.mu.Unlock()
 			}
-
 			filtered = m.filteredGroups(allGroups)
+			cleared := false
+			ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, fmt.Sprintf(m.Text("prFilterCount"), countGroupItems(filtered), countGroupItems(allGroups))).
+					FontSize(12).
+					TextColor(pal.TextMuted).
+					NoWrap()
+				if m.searchQuery != "" || m.filterTab != 0 {
+					if uiButtonStyled(c, m.Text("clearFilters"), btnSecondary, 8, 2.5, 12).Clicked() {
+						cleared = true
+					}
+				}
+			})
+			if cleared {
+				m.searchQuery, m.filterTab = "", 0
+				if query != m.searchQuery || filter != m.filterTab {
+					m.mu.Lock()
+					m.notification = m.notification.prOnly()
+					m.mu.Unlock()
+				}
+				filtered = m.filteredGroups(allGroups)
+				c.Invalidate()
+			}
 			selRepo, selNum := m.listSelection(filtered)
 
 			if len(allGroups) == 0 {
@@ -738,8 +759,8 @@ func (m *Model) sidebar(c *ui.Context, attempts []engine.AttemptView, prs []engi
 			ui.Scroll(c).Grow(1).Children(func() {
 				ui.Column(c).Gap(8).Padding(0, 4, 8, 0).Children(func() {
 					for _, group := range filtered {
-						ui.Row(c).Gap(6).AlignItems(ui.Center).Padding(4, 0, 0, 0).Children(func() {
-							ui.Text(c, group.Repo).FontSize(12).Bold().TextColor(pal.TextMuted)
+						ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Padding(4, 0, 0, 0).Children(func() {
+							ui.Text(c, group.Repo).FontSize(12).Bold().TextColor(pal.TextMuted).Grow(1).Shrink(1).MinWidth(0).MaxLines(1).Ellipsis("...")
 						})
 						for _, item := range group.Items {
 							item := item
@@ -751,6 +772,14 @@ func (m *Model) sidebar(c *ui.Context, attempts []engine.AttemptView, prs []engi
 			})
 		})
 	return filtered
+}
+
+func countGroupItems(groups []RepoGroup) int {
+	total := 0
+	for _, group := range groups {
+		total += len(group.Items)
+	}
+	return total
 }
 
 func attentionKindKey(kind AttentionKind) string {
@@ -828,17 +857,23 @@ func (m *Model) openAttentionCard(attention Attention) {
 	}
 }
 
-func attentionKindTone(kind AttentionKind) tone {
-	switch kind {
-	case AttentionFailed:
-		return toneDanger
-	case AttentionPublish:
-		return toneWarning
-	case AttentionDraft:
-		return toneAccent
-	default:
-		return toneNeutral
+// Secondary attention kinds belong to the one-line summary; the primary reason stays first.
+func (m *Model) attentionSummary(attention Attention) string {
+	line := m.attentionLine(attention)
+	if len(attention.Secondary) == 0 {
+		return line
 	}
+	labels := make([]string, 0, len(attention.Secondary))
+	for _, kind := range attention.Secondary {
+		if label := m.Text(attentionKindKey(kind)); label != "" {
+			labels = append(labels, label)
+		}
+	}
+	extra := strings.Join(labels, " · ")
+	if line == "" {
+		return extra
+	}
+	return line + " · " + extra
 }
 
 func (m *Model) attentionCard(c *ui.Context, attention Attention, selected bool) {
@@ -872,11 +907,15 @@ func (m *Model) attentionCard(c *ui.Context, attention Attention, selected bool)
 								MaxLines(1).
 								Ellipsis("...")
 						} else {
-							ui.Text(c, prRef(attention.Repo, attention.Number)).FontSize(12).Bold().TextColor(pal.Accent).Shrink(0).MaxLines(1).Ellipsis("...")
-							for _, kind := range attention.Secondary {
-								uiBadge(c, m.Text(attentionKindKey(kind)), attentionKindTone(kind))
-							}
-							ui.Spacer(c)
+							ui.Text(c, prRef(attention.Repo, attention.Number)).
+								FontSize(12).
+								Bold().
+								TextColor(pal.Accent).
+								Grow(1).
+								Shrink(1).
+								MinWidth(0).
+								MaxLines(1).
+								Ellipsis("...")
 							if author := attention.Item.Author; author != "" {
 								ui.Text(c, "@"+author).FontSize(12).TextColor(pal.TextMuted).MaxWidthPercent(40).MaxLines(1).Ellipsis("...")
 							}
@@ -885,7 +924,7 @@ func (m *Model) attentionCard(c *ui.Context, attention Attention, selected bool)
 					if attention.Item.Title != "" {
 						ui.Text(c, attention.Item.Title).FontSize(14).Bold().TextColor(pal.Text).MaxLines(2).Ellipsis("...")
 					}
-					if line := m.attentionLine(attention); line != "" {
+					if line := m.attentionSummary(attention); line != "" {
 						color := pal.TextMuted
 						if attention.Kind == AttentionFailed {
 							color = pal.Danger
@@ -1012,8 +1051,12 @@ func (m *Model) jobsQueue(c *ui.Context, attempts []engine.AttemptView, prs []en
 	})
 }
 
-func (m *Model) searchBox(c *ui.Context, query *string, hint string) {
+func (m *Model) searchBox(c *ui.Context, query *string, hint string, clearLabel ...string) {
 	pal := pal(c)
+	clearKey := "clearFilters"
+	if len(clearLabel) > 0 && clearLabel[0] != "" {
+		clearKey = clearLabel[0]
+	}
 	ui.Row(c).
 		FillWidth().
 		PaddingX(10).
@@ -1031,7 +1074,7 @@ func (m *Model) searchBox(c *ui.Context, query *string, hint string) {
 				FontSize(13).
 				TextColor(pal.Text)
 			if *query != "" {
-				if uiButtonStyled(c, "X", btnSecondary, 9, 3.5, 12.5).Label(m.Text("clearFilters")).Clicked() {
+				if uiButtonStyled(c, "X", btnSecondary, 9, 3.5, 12.5).Label(m.Text(clearKey)).Tooltip(m.Text(clearKey)).Clicked() {
 					*query = ""
 					c.Invalidate()
 				}
@@ -1040,12 +1083,12 @@ func (m *Model) searchBox(c *ui.Context, query *string, hint string) {
 }
 
 func (m *Model) filterTabs(c *ui.Context) {
-	uiSegmented(c, &m.filterTab, []string{
+	uiSegmentedStyled(c, &m.filterTab, []string{
 		m.Text("filterAll"),
 		m.Text("filterPending"),
 		m.Text("filterActive"),
 		m.Text("filterError"),
-	}, "sidebar-filter-active")
+	}, "sidebar-filter-active", 7, 3.5, 12)
 }
 
 func (m *Model) sidebarEmpty(c *ui.Context, msg string) {
@@ -1061,6 +1104,35 @@ func (m *Model) sidebarEmpty(c *ui.Context, msg string) {
 		Children(func() {
 			ui.Text(c, msg).FontSize(13).Bold().TextColor(pal.TextMuted)
 		})
+}
+
+// The repository heading above the row already names the owner, so the row
+// keeps the compact "#number" form and adds the author on its identity line.
+func (m *Model) sidebarItemReason(item PRItem) string {
+	if len(item.PendingDrafts) > 0 {
+		return m.Text("attnPublishLine")
+	}
+	if len(item.publishingDrafts) > 0 {
+		return m.Text("running")
+	}
+	if item.HasDraft {
+		if kept, postable := m.postableCountsSummary(item.Summary); postable > 0 {
+			return fmt.Sprintf(m.Text("keptCount"), kept, postable)
+		}
+		return m.Text("attnDraft")
+	}
+	if ex, ok := explainPR(item.View); ok {
+		return m.Text(ex.key)
+	}
+	switch item.Badge {
+	case BadgeRunning:
+		return m.Text("running")
+	case BadgeQueued:
+		return m.Text("queued")
+	case BadgeManual:
+		return m.Text("manual")
+	}
+	return ""
 }
 
 func (m *Model) sidebarItemCard(c *ui.Context, item PRItem, selected bool) {
@@ -1083,17 +1155,26 @@ func (m *Model) sidebarItemCard(c *ui.Context, item PRItem, selected bool) {
 				FillWidth().
 				Cursor(ui.CursorPointer)
 			selBtn.Children(func() {
-				ui.Column(c).FillWidth().Gap(6).Children(func() {
+				ui.Column(c).FillWidth().Gap(5).Children(func() {
 					ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
 						ui.Text(c, fmt.Sprintf("#%d", item.Number)).
 							FontSize(12).
 							Bold().
 							TextColor(pal.Accent).
-							Grow(1).
-							Shrink(1).
-							MinWidth(0).
-							MaxLines(1).
-							Ellipsis("...")
+							Shrink(0).
+							MaxLines(1)
+						if author := item.Author; author != "" {
+							ui.Text(c, "@"+author).
+								FontSize(12).
+								TextColor(pal.TextMuted).
+								Grow(1).
+								Shrink(1).
+								MinWidth(0).
+								MaxLines(1).
+								Ellipsis("...")
+						} else {
+							ui.Spacer(c)
+						}
 						if text := badgeText(m, item.Badge); text != "" {
 							uiBadge(c, text, badgeTone(item.Badge))
 						}
@@ -1106,9 +1187,13 @@ func (m *Model) sidebarItemCard(c *ui.Context, item PRItem, selected bool) {
 							MaxLines(2).
 							Ellipsis("...")
 					}
-					if !hasError && item.HasDraft {
-						if kept, postable := m.postableCountsSummary(item.Summary); postable > 0 {
-							ui.Text(c, fmt.Sprintf(m.Text("keptCount"), kept, postable)).FontSize(12).Bold().TextColor(pal.TextDim)
+					if !hasError {
+						if reason := m.sidebarItemReason(item); reason != "" {
+							ui.Text(c, reason).
+								FontSize(12).
+								TextColor(pal.TextMuted).
+								MaxLines(2).
+								Ellipsis("...")
 						}
 					}
 				})
@@ -1134,14 +1219,6 @@ func (m *Model) sidebarItemCard(c *ui.Context, item PRItem, selected bool) {
 						m.runSuggestion(primary, item.Repo, item.Number)
 					}
 				})
-			} else if item.Badge != BadgeRunning && item.Badge != BadgeQueued && item.Badge != BadgePending {
-				if ex, ok := explainPR(item.View); ok {
-					ui.Text(c, m.Text(ex.key)).
-						FontSize(12).
-						TextColor(pal.TextMuted).
-						MaxLines(2).
-						Ellipsis("...")
-				}
 			}
 		})
 

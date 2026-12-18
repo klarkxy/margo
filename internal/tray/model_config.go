@@ -671,6 +671,7 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 		hadInit := m.cfgFormInit
 		m.cfgForm = newConfigForm(pending.Config)
 		m.repoChoices = nil
+		m.repoResolutions = nil
 		if hadInit && (!pending.explicit || pending.saved) {
 			m.cfgForm.keepPendingAdditions(prev)
 		}
@@ -1004,6 +1005,16 @@ func (m *Model) SetAllDroppedExceptBugs(draftID string, findings []finding.Findi
 
 func isPostableKind(k finding.Kind) bool {
 	return k == finding.KindBug || k == finding.KindSecurity
+}
+
+func findingPostableCount(findings []finding.Finding) int {
+	total := 0
+	for _, f := range findings {
+		if isPostableKind(f.Kind) {
+			total++
+		}
+	}
+	return total
 }
 
 func (f configForm) repoWatchConfig() store.WatchConfig {

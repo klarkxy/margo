@@ -111,9 +111,9 @@ func (m *Model) jumpToConfigField(key string) {
 	sub := ConfigSubPolling
 	switch {
 	case key == "watch.authors" || key == "watch.owners":
-		m.focusConfigKey = ""
 		m.repoTab = reposScope
 		if key == "watch.authors" {
+			m.focusConfigKey = ""
 			m.advRepoRulesOpen = true
 		}
 		m.SetActivePage(PageRepos)
@@ -140,14 +140,22 @@ func (m *Model) jumpToConfigField(key string) {
 		return
 	case strings.HasPrefix(key, "provider.url."):
 		name := strings.TrimPrefix(key, "provider.url.")
+		provCfg, hasProv := m.providerConfigFor(name)
+		targetChanged := hasProv && m.providerDetailTarget != provCfg
 		// Match a sidebar selection even when returning to the same detail
 		// target: the dismissed add form can still own a pending key.
-		if m.customProvOpen || m.selectedProvider != name {
+		if m.customProvOpen || m.providerAddKey != "" || m.selectedProvider != name || targetChanged {
 			m.closeProviderAdd()
 		}
 		m.selectedProvider = name
 		m.modelTab = modelsProviders
 		m.providerPaneExpanded = false
+		m.providerDetailAdvanced = true
+		if hasProv {
+			// Align the detail target so the first frame does not reset the
+			// advanced disclosure before the URL editor mounts.
+			m.providerDetailTarget = provCfg
+		}
 		sub = ConfigSubModel
 	case key == "idle_timeout" || key == "timeout" || key == "max_lines":
 		sub = ConfigSubReview
@@ -181,9 +189,27 @@ func (m *Model) configActionBarSlot(c *ui.Context, ready, dirty, canSave bool, s
 			m.configChangeList(c, fields, canSave && !m.configSaveInFlight())
 		}
 		ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
+			if width, _ := c.Size(); width < 420 {
+				ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
+					if len(fields) > 0 && uiDisclosure(c, fmt.Sprintf(m.Text("cfgChangeCount"), len(fields)), m.changesOpen).Clicked() {
+						m.changesOpen = !m.changesOpen
+					}
+					ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Center).Children(func() {
+						m.renderConfigSaveStatus(c, dirty, savedMsg)
+					})
+				})
+				ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
+					ui.Spacer(c)
+					m.renderConfigSaveActions(c, dirty, canSave, savedMsg)
+				})
+				return
+			}
 			if len(fields) > 0 && uiDisclosure(c, fmt.Sprintf(m.Text("cfgChangeCount"), len(fields)), m.changesOpen).Clicked() {
 				m.changesOpen = !m.changesOpen
 			}
+			ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Center).Children(func() {
+				m.renderConfigSaveStatus(c, dirty, savedMsg)
+			})
 			m.renderConfigSaveActions(c, dirty, canSave, savedMsg)
 		})
 	})
@@ -201,10 +227,10 @@ func (m *Model) configChangeList(c *ui.Context, fields []string, editable bool) 
 				change := m.configChange(field, &base)
 				ui.Row(c).Key("change:"+field).FillWidth().Padding(6, 10).Gap(8).AlignItems(ui.Center).Background(colors.SurfaceMuted).Radius(6).Children(func() {
 					ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-						ui.Text(c, change.title).FontSize(12).Bold().TextColor(colors.Text)
+						ui.Text(c, change.label()).FontSize(12).Bold().TextColor(colors.Text)
 						ui.Text(c, change.from+" → "+change.to).FontSize(12).TextColor(colors.TextMuted)
 					})
-					if uiButtonSmall(c, m.Text("cfgRevertOne"), btnSecondary).Label(m.Text("cfgRevertOne") + " · " + change.title).Disabled(!editable || change.undo == nil).Clicked() {
+					if uiButtonSmall(c, m.Text("cfgRevertOne"), btnSecondary).Label(m.Text("cfgRevertOne") + " · " + change.label()).Disabled(!editable || change.undo == nil).Clicked() {
 						undo, key = change.undo, field
 					}
 				})

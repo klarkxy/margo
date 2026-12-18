@@ -92,12 +92,53 @@ func (m *Model) pendingConfigFields() []string {
 }
 
 type draftChange struct {
-	title, from, to string
-	undo            func()
+	object, title, from, to string
+	undo                    func()
+}
+
+func (d draftChange) label() string {
+	if d.object != "" && d.object != d.title {
+		return d.object + " · " + d.title
+	}
+	return d.title
+}
+
+func (m *Model) configChangeObject(key string) string {
+	switch key {
+	case "model", "models":
+		return m.Text("cfgObjectModel")
+	case "effort", "plan", "intensity", "timeout", "idle_timeout", "max_lines":
+		return m.Text("cfgObjectReview")
+	case "concurrency", "watch.interval", "watch.debounce", "watch.job_timeout",
+		"watch.limits.per_hour", "watch.limits.per_day", "watch.limits.tokens_per_day", "watch.wait_for_checks":
+		return m.Text("subPolling")
+	case "watch.auto_post":
+		return m.Text("cfgObjectPublish")
+	case "watch.owners", "watch.authors", "watch.who":
+		return m.Text("cfgReposSec")
+	case "providers":
+		return m.Text("cfgProvSec")
+	case "people":
+		return m.Text("cfgPeopleSec")
+	case "pools":
+		return m.Text("poolsSectionTitle")
+	case "routes":
+		return m.Text("routesTab")
+	case "repos":
+		return m.Text("cfgReposSec")
+	case "language", "logs.keep_days":
+		return m.Text("cfgObjectGeneral")
+	default:
+		if strings.HasPrefix(key, "labels.") {
+			return m.Text("cfgObjectPublish")
+		}
+		return m.Text("cfgObjectReview")
+	}
 }
 
 func (m *Model) configChange(key string, b *configForm) draftChange {
 	f := &m.cfgForm
+	object := m.configChangeObject(key)
 	unset := m.Text("cfgMissing")
 	value := func(s string) string {
 		if s == "" {
@@ -110,10 +151,10 @@ func (m *Model) configChange(key string, b *configForm) draftChange {
 		if f.emptyLimits[key] {
 			to = m.Text("cfgUnfinished")
 		}
-		return draftChange{m.Text(label), value(old), to, func() { *now = old }}
+		return draftChange{object: object, title: m.Text(label), from: value(old), to: to, undo: func() { *now = old }}
 	}
 	choice := func(label string, old int, now *int, labels []string) draftChange {
-		return draftChange{m.Text(label), labels[old], labels[*now], func() { *now = old }}
+		return draftChange{object: object, title: m.Text(label), from: labels[old], to: labels[*now], undo: func() { *now = old }}
 	}
 	toggle := func(label string, old bool, now *bool) draftChange {
 		show := func(on bool) string {
@@ -122,13 +163,13 @@ func (m *Model) configChange(key string, b *configForm) draftChange {
 			}
 			return m.Text("cfgOff")
 		}
-		return draftChange{m.Text(label), show(old), show(*now), func() { *now = old }}
+		return draftChange{object: object, title: m.Text(label), from: show(old), to: show(*now), undo: func() { *now = old }}
 	}
 	// Only allowlisted, non-credential configuration values reach this view.
 	// Provider URLs are projected separately; never stringify the whole form.
 	group := func(label string, old, now any, undo func()) draftChange {
 		render := m.configGroupSummary
-		return draftChange{m.Text(label), render(old), render(now), undo}
+		return draftChange{object: object, title: m.Text(label), from: render(old), to: render(now), undo: undo}
 	}
 	switch key {
 	case "model":
@@ -176,7 +217,7 @@ func (m *Model) configChange(key string, b *configForm) draftChange {
 				to = raw
 			}
 		}
-		return draftChange{m.Text("quotaTokensDay"), from, to, func() { f.LimitTokensPerDay = b.LimitTokensPerDay }}
+		return draftChange{object: object, title: m.Text("quotaTokensDay"), from: from, to: to, undo: func() { f.LimitTokensPerDay = b.LimitTokensPerDay }}
 	case "watch.wait_for_checks":
 		return toggle("cfgWaitForChecks", b.WatchWaitForChecks, &f.WatchWaitForChecks)
 	case "watch.auto_post":
@@ -218,7 +259,7 @@ func (m *Model) configChange(key string, b *configForm) draftChange {
 		if old == next {
 			next += " · " + m.Text("cfgProviderHidden")
 		}
-		return draftChange{m.Text("cfgProvSec"), old, next, func() { f.Providers = b.Providers }}
+		return draftChange{object: object, title: m.Text("cfgProvSec"), from: old, to: next, undo: func() { f.Providers = b.Providers }}
 	case "people":
 		return group("cfgPeopleSec", b.People, f.People, func() { f.People = b.People })
 	case "pools":
@@ -347,16 +388,18 @@ func (m *Model) repoChange(key string, before []store.RepoConfig) draftChange {
 				after[i], sorted = sorted[0], sorted[1:]
 			}
 		}
-		return draftChange{m.Text("cfgRepoOrder"), names(after), names(f.Repos), func() { f.Repos = store.CloneRepos(after) }}
+		return draftChange{object: m.Text("cfgReposSec"), title: m.Text("cfgRepoOrder"), from: names(after), to: names(f.Repos), undo: func() { f.Repos = store.CloneRepos(after) }}
 	}
 	a, z := index(before, name), index(f.Repos, name)
 	if a < 0 && z >= 0 {
-		return draftChange{m.Text("cfgReposSec"), "–", f.Repos[z].Name, func() {
+		row := f.Repos[z].Name
+		return draftChange{object: row, title: m.Text("cfgReposSec"), from: "–", to: row, undo: func() {
 			m.deleteRepoRule(z)
 		}}
 	}
 	if a >= 0 && z < 0 {
-		return draftChange{m.Text("cfgReposSec"), before[a].Name, "–", func() {
+		row := before[a].Name
+		return draftChange{object: row, title: m.Text("cfgReposSec"), from: row, to: "–", undo: func() {
 			// Keep the relative position of the restored row even when earlier
 			// rows have also been deleted.
 			pos := len(f.Repos)
@@ -372,7 +415,7 @@ func (m *Model) repoChange(key string, before []store.RepoConfig) draftChange {
 	// A repository name can itself contain dots.
 	i := strings.LastIndexByte(name, '.')
 	if i < 0 {
-		return draftChange{title: key}
+		return draftChange{object: m.Text("cfgReposSec"), title: key}
 	}
 	name, part := name[:i], name[i+1:]
 	a, z = index(before, name), index(f.Repos, name)
@@ -385,9 +428,10 @@ func (m *Model) repoChange(key string, before []store.RepoConfig) draftChange {
 			to = formatEditableTokenBudget(r.TokensPerDay)
 		}
 		return draftChange{
-			title: r.Name + " · " + m.Text("quotaTokensDay"),
-			from:  m.Text("tokenUnlimited"),
-			to:    to,
+			object: r.Name,
+			title:  m.Text("quotaTokensDay"),
+			from:   m.Text("tokenUnlimited"),
+			to:     to,
 			undo: func() {
 				r.TokensPerDay = 0
 				delete(f.RepoTokenInputs, name)
@@ -406,9 +450,10 @@ func (m *Model) repoChange(key string, before []store.RepoConfig) draftChange {
 			to = intToStr(r.MaxLines)
 		}
 		return draftChange{
-			title: r.Name + " · " + m.Text("qMaxLines"),
-			from:  m.Text("followDefault"),
-			to:    to,
+			object: r.Name,
+			title:  m.Text("qMaxLines"),
+			from:   m.Text("followDefault"),
+			to:     to,
 			undo: func() {
 				r.MaxLines = 0
 				delete(f.RepoMaxLinesInputs, name)
@@ -419,7 +464,7 @@ func (m *Model) repoChange(key string, before []store.RepoConfig) draftChange {
 		}
 	}
 	if a < 0 || z < 0 {
-		return draftChange{title: key}
+		return draftChange{object: m.Text("cfgReposSec"), title: key}
 	}
 	old, r := before[a], &f.Repos[z]
 	show := func(value string) string {
@@ -429,7 +474,7 @@ func (m *Model) repoChange(key string, before []store.RepoConfig) draftChange {
 		return value
 	}
 	change := func(label, from, to string, undo func()) draftChange {
-		return draftChange{old.Name + " · " + m.Text(label), show(from), show(to), undo}
+		return draftChange{object: old.Name, title: m.Text(label), from: show(from), to: show(to), undo: undo}
 	}
 	switch part {
 	case "name":
@@ -481,9 +526,10 @@ func (m *Model) repoChange(key string, before []store.RepoConfig) draftChange {
 			to = formatEditableTokenBudget(r.TokensPerDay)
 		}
 		return draftChange{
-			title: old.Name + " · " + m.Text("quotaTokensDay"),
-			from:  from,
-			to:    to,
+			object: old.Name,
+			title:  m.Text("quotaTokensDay"),
+			from:   from,
+			to:     to,
 			undo: func() {
 				r.TokensPerDay = old.TokensPerDay
 				delete(f.RepoTokenInputs, name)
@@ -500,9 +546,10 @@ func (m *Model) repoChange(key string, before []store.RepoConfig) draftChange {
 			return m.Text("cfgOff")
 		}
 		return draftChange{
-			title: old.Name + " · " + m.Text("repoAutoPostLabel"),
-			from:  format(old.AutoPost),
-			to:    format(r.AutoPost),
+			object: old.Name,
+			title:  m.Text("repoAutoPostLabel"),
+			from:   format(old.AutoPost),
+			to:     format(r.AutoPost),
 			undo: func() {
 				r.AutoPost = cloneBoolPtr(old.AutoPost)
 			},
@@ -512,5 +559,5 @@ func (m *Model) repoChange(key string, before []store.RepoConfig) draftChange {
 			r.Watch, r.WatchMode = old.Watch, old.WatchMode
 		})
 	}
-	return draftChange{title: key}
+	return draftChange{object: m.Text("cfgReposSec"), title: key}
 }

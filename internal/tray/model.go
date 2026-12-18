@@ -318,6 +318,8 @@ type Model struct {
 	enqueueResult          *manualEnqueueResult
 	manualRepoOpen         bool
 	repoChoices            map[string]*repoChoices
+	repoCopyOpen           bool
+	repoResolutions        map[string]repoResolution
 	customProvOpen         bool
 	providerAddAdvanced    bool
 	providerAddTemplate    string

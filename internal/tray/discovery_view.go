@@ -515,14 +515,12 @@ func (m *Model) ownerPanel(c *ui.Context, pal palette, d discoveryRead) {
 		return
 	}
 	inv := d.inventory
-	settings, _ := store.ResolveWatch(m.cfgBase)
 	user := m.Text("serviceUnknownVersion")
 	if inv.Login != "" {
 		user = "@" + inv.Login
 	}
 	ui.Column(c).FillWidth().Gap(6).Children(func() {
 		ui.Text(c, fmt.Sprintf(m.Text("cfgGitHubActive"), user)).FontSize(14).Bold().TextColor(pal.Text)
-		ui.Text(c, m.Text("cfgAuthors")+": "+orDefault(strings.Join(settings.Authors, ", "), m.Text("cfgScopeNone"))).FontSize(12).TextColor(pal.TextMuted)
 		if m.cfgForm.WatchWhoIdx == 0 && strings.HasSuffix(strings.ToLower(inv.Login), "[bot]") {
 			ui.Text(c, m.Text("discoveryBot")).TextColor(pal.Danger)
 		}
@@ -543,6 +541,7 @@ func (m *Model) deleteRepoRule(idx int) {
 	delete(m.repoMoreOpen, key)
 	delete(m.cfgForm.RepoTokenInputs, key)
 	delete(m.cfgForm.RepoMaxLinesInputs, key)
+	delete(m.repoResolutions, key)
 	m.cfgForm.Repos = slices.Delete(m.cfgForm.Repos, idx, idx+1)
 	m.repoChoices = nil
 }
@@ -558,12 +557,13 @@ func (m *Model) removeDialog(c *ui.Context) {
 		ui.Column(c).FillWidth().Gap(10).Padding(16).Children(func() {
 			ui.Text(c, m.Text("discoveryRemove")+" "+repo.Name).Bold().TextColor(pal.Text)
 			ui.Text(c, m.Text("discoveryLose")).TextColor(pal.Danger)
-			owner, _, _ := strings.Cut(repo.Name, "/")
-			effect := m.Text("repoRemovalOutside")
-			if m.cfgForm.repoWatchConfig().HasOwner(owner) {
-				effect = m.Text("repoRemovalInherit")
+			if owner, _, ok := strings.Cut(strings.TrimSpace(repo.Name), "/"); ok && m.cfgForm.repoWatchConfig().HasOwner(owner) {
+				ui.Text(c, m.Text("repoRemovalInherit")).FontSize(12).TextColor(pal.TextMuted)
+			} else {
+				ui.Text(c, m.Text("repoRemovalOutside")).FontSize(12).TextColor(pal.TextMuted)
 			}
-			ui.Text(c, effect).TextColor(pal.TextMuted)
+			ui.Text(c, m.Text("discoveryKeep")).FontSize(12).TextColor(pal.TextMuted)
+			ui.Text(c, m.Text("discoveryRemoveStaged")).FontSize(12).TextColor(pal.TextMuted)
 			items := [][2]string{{"subModel", repo.Model}, {"cfgEffort", repo.Effort}}
 			if repo.Intensity != "" {
 				items = append(items, [2]string{"cfgIntensity", m.intensityValueLabel(repo.Intensity)})
