@@ -276,26 +276,12 @@ func TestWorkbenchShots(t *testing.T) {
 	shot("discovery-confirm", 1180, 760)
 	shot("discovery-confirm-compact", 480, 660)
 
-	// Shell states for window, navigation, status and warnings.
-	shellStatus := func(lang, version string) api.Status {
-		st := api.Status{Language: lang, Version: version, APIVersion: api.APIVersion, FormatVersion: state.FormatVersion}
-		st.Watch.Hour, st.Watch.HourLimit = 7, 20
-		st.Watch.Day, st.Watch.DayLimit = 32, 100
-		return st
-	}
-	shellCfg := store.DefaultConfig()
-	shellCfg.Model = "magpie/klarkxy/deepseek-v4.1-flash"
-	shellCfg.Providers = []store.ProviderConfig{{Name: "magpie", Protocol: llm.ProtocolOpenAIResponses, BaseURL: "http://127.0.0.1:3425/v1"}}
-	shellCfg.Watch.AutoPost = false
-	shellCfg.Repos = []store.RepoConfig{{Name: repo, WatchMode: store.RepoWatchInclude, AutoPost: boolPtr(true)}}
-	shellShot := func(name string, sm *Model, w, h int, refresh bool) {
+	// Unified configuration draft and cross-page action bar states.
+	saveState := func(name string, w, h int) {
 		t.Helper()
-		if refresh {
-			_, _ = sm.Refresh(context.Background())
-		}
-		_ = ui.Render(sm.View, w, h, 1)
+		_ = ui.Render(m.View, w, h, 1)
 		time.Sleep(90 * time.Millisecond)
-		img := ui.Render(sm.View, w, h, 1)
+		img := ui.Render(m.View, w, h, 1)
 		file, err := os.Create(filepath.Join(dir, name+".png"))
 		if err != nil {
 			t.Fatal(err)
@@ -305,45 +291,219 @@ func TestWorkbenchShots(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	sf := &fakeClient{status: shellStatus("zh", "v2.0.0"), cfg: shellCfg, hasCfg: true}
-	sm := NewModel(sf)
-	sm.SetWindowVisible(true)
-	sm.WindowControls = &WindowControls{Close: func() {}, Minimize: func() {}, ToggleMaximize: func() {}}
-	shellShot("shell-online", sm, 1180, 760, true)
-	sf.status.Paused = true
-	shellShot("shell-paused-1180x760", sm, 1180, 760, true)
-	sf.status.Paused = false
-	sm.SetActivePage(PageConfig)
-	sm.SetConfigSubPage(ConfigSubPublish)
-	shellShot("shell-settings-publish-1180x760", sm, 1180, 760, true)
-	sm.SetActivePage(PageWorkbench)
-	sf.status.Version = "0.1.0"
-	sf.attemptsErr = errors.New("jobs unavailable")
-	sf.effective = api.EffectiveConfig{Notices: []store.ConfigNotice{
-		{Field: "repos[2]", Code: store.NoticeLegacyPathOnlyRepo, Value: "D:/legacy/app"},
-		{Field: "routes[0].repos[1]", Code: store.NoticeRoutePathPattern, Value: "D:/workspace/app"},
-	}}
-	shellShot("shell-warnings-1180x760", sm, 1180, 760, true)
-	sm.warningsOpen = true
-	shellShot("shell-warnings-expanded-1180x760", sm, 1180, 760, true)
-	sm.warningsOpen = false
-	shellShot("shell-warnings-480x750", sm, 480, 750, true)
-	sfWarning := &fakeClient{status: sf.status, cfg: shellCfg, hasCfg: true, statusErr: errors.New("service unreachable")}
-	smOff := NewModel(sfWarning)
-	smOff.SetWindowVisible(true)
-	smOff.WindowControls = sm.WindowControls
-	smOff.StartService = func() {}
-	shellShot("shell-offline-1180x760", smOff, 1180, 760, true)
-	shellShot("shell-offline-360x550", smOff, 360, 550, true)
-	now := time.Now()
-	healthStatus := shellStatus("zh", "v2.0.0")
-	healthStatus.Health = &api.DaemonHealth{Readiness: api.DaemonReady, DiscoveryPaused: true, LastSuccessfulPollAt: &now}
-	sfHealth := &fakeClient{status: healthStatus, cfg: shellCfg, hasCfg: true}
-	smHealth := NewModel(sfHealth)
-	smHealth.SetWindowVisible(true)
-	smHealth.WindowControls = sm.WindowControls
-	shellShot("shell-status-details-480x750", smHealth, 480, 750, true)
-	smHealth.statusHealthOpen = true
-	shellShot("shell-status-details-open-480x750", smHealth, 480, 750, false)
-	shellShot("shell-status-details-360x550", smHealth, 360, 550, false)
+	draftCfg := store.DefaultConfig()
+	draftCfg.Model = "magpie/klarkxy/deepseek-v4.1-flash"
+	draftCfg.Providers = []store.ProviderConfig{{Name: "magpie", Protocol: llm.ProtocolOpenAIResponses, BaseURL: "http://127.0.0.1:3425/v1"}}
+	draftCfg.Repos = []store.RepoConfig{{Name: "klarkxy/margo", WatchMode: store.RepoWatchInclude}, {Name: "klarkxy/ds-dot", WatchMode: store.RepoWatchInclude}}
+	draftCfg.Watch.Owners = []string{"klarkxy"}
+	draftClient := &crossPageClient{
+		fakeClient: fakeClient{
+			status: status,
+			cfg:    draftCfg,
+			hasCfg: true,
+			effective: api.EffectiveConfig{Notices: []store.ConfigNotice{
+				{Field: "repos[2]", Code: store.NoticeLegacyPathOnlyRepo, Value: "D:/legacy/app"},
+			}},
+			providerStatuses: []api.ProviderStatus{{Name: "magpie", Protocol: llm.ProtocolOpenAIResponses, BaseURL: draftCfg.Providers[0].BaseURL, KeySource: "magpie"}},
+			providerModels: map[string][]llm.ProviderModel{"magpie": {
+				{ID: "klarkxy/deepseek-v4.1-flash", ContextWindow: 131072},
+				{ID: "qwen3-coder", ContextWindow: 262144},
+			}},
+		},
+		revision: "r1",
+	}
+	m = NewModel(draftClient)
+	m.SetWindowVisible(true)
+	m.WindowControls = &WindowControls{Close: func() {}, Minimize: func() {}, ToggleMaximize: func() {}}
+	m.SetActivePage(PageRepos)
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	m.syncConfigFormUI()
+	m.cfgForm.Repos[0].Effort = "high"
+	m.stageConfigEdit()
+	m.cfgForm.Model = "magpie/qwen3-coder"
+	m.stageConfigEdit()
+	m.cfgForm.Concurrency = "3"
+	m.stageConfigEdit()
+	m.cfgForm.LogsKeepDays = "30"
+	m.stageConfigEdit()
+	m.SetActivePage(PageConfig)
+	m.SetConfigSubPage(ConfigSubPolling)
+	saveState("draft-pending-wide", 1180, 760)
+	saveState("draft-pending-compact", 480, 750)
+	saveState("draft-pending-narrow", 360, 550)
+	m.changesOpen = true
+	saveState("draft-changes-wide", 1180, 760)
+	saveState("draft-changes-compact", 480, 750)
+	saveState("draft-changes-narrow", 360, 550)
+	m.changesOpen = false
+	m.cfgForm.Concurrency = "-2"
+	m.stageConfigEdit()
+	m.saveForm()
+	saveState("draft-validation-wide", 1180, 760)
+	saveState("draft-validation-compact", 480, 750)
+	saveState("draft-validation-narrow", 360, 550)
+	draftClient.mu.Lock()
+	draftClient.revision = "r2"
+	draftClient.mu.Unlock()
+	m.cfgForm.Concurrency = "3"
+	m.stageConfigEdit()
+	m.saveForm()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		_, conflicts := draftClient.counts()
+		if conflicts > 0 && m.configApplyError() != nil {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	saveState("draft-conflict-wide", 1180, 760)
+	saveState("draft-conflict-compact", 480, 750)
+	saveState("draft-conflict-narrow", 360, 550)
+
+	partialCfg := store.DefaultConfig()
+	partialCfg.Repos = append([]store.RepoConfig(nil), draftCfg.Repos...)
+	pf := &fakeClient{
+		status:  status,
+		cfg:     partialCfg,
+		hasCfg:  true,
+		saveErr: errors.New("configuration write failed"),
+	}
+	m = NewModel(pf)
+	m.SetWindowVisible(true)
+	m.WindowControls = &WindowControls{Close: func() {}, Minimize: func() {}, ToggleMaximize: func() {}}
+	m.SetActivePage(PageConfig)
+	m.SetConfigSubPage(ConfigSubReview)
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	m.syncConfigFormUI()
+	m.cfgForm.LogsKeepDays = "30"
+	m.stageConfigEdit()
+	m.Redraw = func() {}
+	m.saveForm()
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && m.configApplyError() == nil {
+		time.Sleep(5 * time.Millisecond)
+	}
+	saveState("draft-partial-wide", 1180, 760)
+
+	repairCfg := store.DefaultConfig()
+	repairCfg.Repos = append([]store.RepoConfig(nil), draftCfg.Repos...)
+	rf := &configReadClient{
+		fakeClient: fakeClient{status: status, cfg: repairCfg, hasCfg: true},
+		snapshot:   api.ConfigSnapshot{Config: repairCfg, Path: "/tmp/margo/config.json", Revision: "corrupt"},
+		err:        &api.Error{Status: 400, Message: "invalid idle_timeout"},
+	}
+	m = NewModel(rf)
+	m.SetWindowVisible(true)
+	m.WindowControls = &WindowControls{Close: func() {}, Minimize: func() {}, ToggleMaximize: func() {}}
+	m.SetActivePage(PageConfig)
+	m.SetConfigSubPage(ConfigSubReview)
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	m.syncConfigFormUI()
+	saveState("draft-repair-wide", 1180, 760)
+	saveState("draft-repair-compact", 480, 750)
+
+	saving, proceed := make(chan struct{}), make(chan struct{})
+	initialCfg := store.DefaultConfig()
+	initialCfg.Repos = append([]store.RepoConfig(nil), draftCfg.Repos...)
+	sf := &revisionClient{fakeClient: fakeClient{status: status, cfg: initialCfg, hasCfg: true}, revision: "initial", saving: saving, proceed: proceed}
+	m = NewModel(sf)
+	m.SetWindowVisible(true)
+	m.WindowControls = &WindowControls{Close: func() {}, Minimize: func() {}, ToggleMaximize: func() {}}
+	m.SetActivePage(PageConfig)
+	m.SetConfigSubPage(ConfigSubReview)
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	m.syncConfigFormUI()
+	m.cfgForm.LogsKeepDays = "30"
+	m.stageConfigEdit()
+	m.Redraw = func() {}
+	m.saveForm()
+	<-saving
+	saveState("draft-saving-wide", 1180, 760)
+	close(proceed)
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && m.configSaveInFlight() {
+		time.Sleep(5 * time.Millisecond)
+	}
+	saveState("draft-applied-wide", 1180, 760)
+
+	// Shell states for window, navigation, status and warnings.
+	{
+		shellStatus := func(lang, version string) api.Status {
+			st := api.Status{Language: lang, Version: version, APIVersion: api.APIVersion, FormatVersion: state.FormatVersion}
+			st.Watch.Hour, st.Watch.HourLimit = 7, 20
+			st.Watch.Day, st.Watch.DayLimit = 32, 100
+			return st
+		}
+		shellCfg := store.DefaultConfig()
+		shellCfg.Model = "magpie/klarkxy/deepseek-v4.1-flash"
+		shellCfg.Providers = []store.ProviderConfig{{Name: "magpie", Protocol: llm.ProtocolOpenAIResponses, BaseURL: "http://127.0.0.1:3425/v1"}}
+		shellCfg.Watch.AutoPost = false
+		shellCfg.Repos = []store.RepoConfig{{Name: repo, WatchMode: store.RepoWatchInclude, AutoPost: boolPtr(true)}}
+		shellShot := func(name string, sm *Model, w, h int, refresh bool) {
+			t.Helper()
+			if refresh {
+				_, _ = sm.Refresh(context.Background())
+			}
+			_ = ui.Render(sm.View, w, h, 1)
+			time.Sleep(90 * time.Millisecond)
+			img := ui.Render(sm.View, w, h, 1)
+			file, err := os.Create(filepath.Join(dir, name+".png"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer file.Close()
+			if err = png.Encode(file, img); err != nil {
+				t.Fatal(err)
+			}
+		}
+		sf := &fakeClient{status: shellStatus("zh", "v2.0.0"), cfg: shellCfg, hasCfg: true}
+		sm := NewModel(sf)
+		sm.SetWindowVisible(true)
+		sm.WindowControls = &WindowControls{Close: func() {}, Minimize: func() {}, ToggleMaximize: func() {}}
+		shellShot("shell-online", sm, 1180, 760, true)
+		sf.status.Paused = true
+		shellShot("shell-paused-1180x760", sm, 1180, 760, true)
+		sf.status.Paused = false
+		sm.SetActivePage(PageConfig)
+		sm.SetConfigSubPage(ConfigSubPublish)
+		shellShot("shell-settings-publish-1180x760", sm, 1180, 760, true)
+		sm.SetActivePage(PageWorkbench)
+		sf.status.Version = "0.1.0"
+		sf.attemptsErr = errors.New("jobs unavailable")
+		sf.effective = api.EffectiveConfig{Notices: []store.ConfigNotice{
+			{Field: "repos[2]", Code: store.NoticeLegacyPathOnlyRepo, Value: "D:/legacy/app"},
+			{Field: "routes[0].repos[1]", Code: store.NoticeRoutePathPattern, Value: "D:/workspace/app"},
+		}}
+		shellShot("shell-warnings-1180x760", sm, 1180, 760, true)
+		sm.warningsOpen = true
+		shellShot("shell-warnings-expanded-1180x760", sm, 1180, 760, true)
+		sm.warningsOpen = false
+		shellShot("shell-warnings-480x750", sm, 480, 750, true)
+		sfWarning := &fakeClient{status: sf.status, cfg: shellCfg, hasCfg: true, statusErr: errors.New("service unreachable")}
+		smOff := NewModel(sfWarning)
+		smOff.SetWindowVisible(true)
+		smOff.WindowControls = sm.WindowControls
+		smOff.StartService = func() {}
+		shellShot("shell-offline-1180x760", smOff, 1180, 760, true)
+		shellShot("shell-offline-360x550", smOff, 360, 550, true)
+		now := time.Now()
+		healthStatus := shellStatus("zh", "v2.0.0")
+		healthStatus.Health = &api.DaemonHealth{Readiness: api.DaemonReady, DiscoveryPaused: true, LastSuccessfulPollAt: &now}
+		sfHealth := &fakeClient{status: healthStatus, cfg: shellCfg, hasCfg: true}
+		smHealth := NewModel(sfHealth)
+		smHealth.SetWindowVisible(true)
+		smHealth.WindowControls = sm.WindowControls
+		shellShot("shell-status-details-480x750", smHealth, 480, 750, true)
+		smHealth.statusHealthOpen = true
+		shellShot("shell-status-details-open-480x750", smHealth, 480, 750, false)
+		shellShot("shell-status-details-360x550", smHealth, 360, 550, false)
+	}
 }

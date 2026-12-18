@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/store"
@@ -111,51 +113,37 @@ func (m *Model) queuePRCard(c *ui.Context, view engine.PRView, canInspect, selec
 		meta = fmt.Sprintf(m.Text("qNotBefore"), view.At.Local().Format(time.DateTime))
 	}
 
-	row := ui.Column(c).
-		Key("qpr:"+key).
-		FillWidth().
-		Padding(10, 12, 10, 12).
-		Gap(5).
-		Transition(uiColorTransition)
-	row.Draw(func(p *ui.Painter, r ui.Rect) {
-		drawListRow(p, r, pal, row.Hovered(), selected)
-	}).
-		Children(func() {
-			ui.Row(c).FillWidth().Gap(4).AlignItems(ui.Center).Children(func() {
-				openLine := ui.ButtonBase(c).Grow(1).Cursor(ui.CursorPointer)
-				openLine.Children(func() {
-					ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-						uiBadge(c, m.Text("queued"), toneNeutral)
-						ui.Text(c, key).FontSize(12).Bold().TextColor(pal.Accent).Shrink(1).MinWidth(0).MaxLines(1).Ellipsis("...")
-						ui.Spacer(c)
-					})
-				})
-				if openLine.Clicked() && canInspect {
-					m.openReview(view.Key.FullName(), view.Key.Number)
-				}
-				if prCanCancel(view) {
-					if uiButtonSmall(c, m.Text("cancel"), btnQuiet).Shrink(0).Clicked() {
-						m.Run(func(ctx context.Context) error { return m.Cancel(ctx, view.Key.FullName(), view.Key.Number) })
-					}
-				}
-			})
-			if view.Title != "" || meta != "" {
-				openBody := ui.ButtonBase(c).FillWidth().Cursor(ui.CursorPointer)
-				openBody.Children(func() {
-					ui.Column(c).FillWidth().Gap(3).Children(func() {
-						if view.Title != "" {
-							ui.Text(c, view.Title).FontSize(13).Bold().TextColor(pal.Text).MaxLines(1).Ellipsis("...")
-						}
-						if meta != "" {
-							ui.Text(c, meta).FontSize(12).TextColor(pal.TextDim).MaxLines(1).Ellipsis("...")
-						}
-					})
-				})
-				if openBody.Clicked() && canInspect {
-					m.openReview(view.Key.FullName(), view.Key.Number)
-				}
+	// Every slot is nil when it has nothing to show or nothing to do, so
+	// the row mounts no empty focus target and no empty action row.
+	var open func()
+	if canInspect {
+		open = func() { m.openReview(view.Key.FullName(), view.Key.Number) }
+	}
+	var rest func()
+	if view.Title != "" || meta != "" {
+		rest = func() {
+			if view.Title != "" {
+				ui.Text(c, view.Title).FontSize(layoutBodySize).Bold().TextColor(pal.Text).MaxLines(1).Ellipsis("...")
 			}
+			if meta != "" {
+				ui.Text(c, meta).FontSize(layoutMetaSize).TextColor(pal.TextDim).MaxLines(1).Ellipsis("...")
+			}
+		}
+	}
+	var actions func()
+	if prCanCancel(view) {
+		actions = func() {
+			if uiButtonSmall(c, m.Text("cancel"), btnQuiet).Shrink(0).Clicked() {
+				m.Run(func(ctx context.Context) error { return m.Cancel(ctx, view.Key.FullName(), view.Key.Number) })
+			}
+		}
+	}
+	uiListRow(c, "qpr:"+key, rowState{Selected: selected}, open, func() {
+		ui.Row(c).FillWidth().Gap(layoutRowGap).AlignItems(ui.Center).Children(func() {
+			uiBadge(c, m.Text("queued"), toneNeutral)
+			ui.Text(c, key).FontSize(layoutMetaSize).Bold().TextColor(pal.Accent).Shrink(1).MinWidth(0).MaxLines(1).Ellipsis("...")
 		})
+	}, rest, actions)
 }
 
 func attemptDurationText(attempt engine.AttemptView, now time.Time) string {
@@ -189,68 +177,59 @@ func (m *Model) queueAttempt(c *ui.Context, attempt engine.AttemptView, title st
 	}
 	meta := strings.Join(metaParts, " · ")
 
-	row := ui.Column(c).
-		Key("qattempt:"+attempt.ID).
-		FillWidth().
-		Padding(10, 12, 10, 12).
-		Gap(5).
-		Transition(uiColorTransition)
-	row.Draw(func(p *ui.Painter, r ui.Rect) {
-		drawListRow(p, r, pal, row.Hovered(), selected)
-	}).
-		Children(func() {
-			ui.Row(c).FillWidth().Gap(4).AlignItems(ui.Center).Children(func() {
-				openLine := ui.ButtonBase(c).Grow(1).Cursor(ui.CursorPointer)
-				openLine.Children(func() {
-					ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-						uiBadge(c, attemptStatusText(m, attempt), attemptTone(attempt)).Tooltip(attempt.ID)
-						if repo != "" {
-							ui.Text(c, ref).FontSize(12).Bold().TextColor(pal.Accent).Shrink(1).MinWidth(0).MaxLines(1).Ellipsis("...")
-						}
-						ui.Spacer(c)
-					})
-				})
-				if openLine.Clicked() {
-					m.openJob(attempt)
-				}
-				if repo != "" && attemptRunning(attempt) {
-					if uiButtonSmall(c, m.Text("cancel"), btnQuiet).Shrink(0).Clicked() {
-						m.Run(func(ctx context.Context) error { return m.Cancel(ctx, repo, number) })
-					}
-				} else if repo != "" && canRetry {
-					if uiButtonSmall(c, m.Text("retry"), btnQuiet).Shrink(0).Clicked() {
-						m.runRetry(repo, number, attempt.ID)
-					}
-					if uiButtonSmall(c, m.Text("rerunCurrentConfig"), btnQuiet).Shrink(0).Clicked() {
-						m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, repo, number, "") })
-					}
-				}
-			})
-			if title != "" || meta != "" {
-				openBody := ui.ButtonBase(c).FillWidth().Cursor(ui.CursorPointer)
-				openBody.Children(func() {
-					ui.Column(c).FillWidth().Gap(3).Children(func() {
-						if title != "" {
-							ui.Text(c, title).FontSize(13).Bold().TextColor(pal.Text).MaxLines(1).Ellipsis("...")
-						}
-						if meta != "" {
-							ui.Text(c, meta).FontSize(12).TextColor(pal.TextDim).MaxLines(1).Ellipsis("...")
-						}
-					})
-				})
-				if openBody.Clicked() {
-					m.openJob(attempt)
-				}
+	// The extra lines and the action slot are nil when this attempt has
+	// neither, so the row mounts no empty focus target and no empty action
+	// row.
+	hasExtra := title != "" || meta != "" || attemptError(attempt) || attemptPublicationVisible(attempt)
+	var rest func()
+	if hasExtra {
+		rest = func() {
+			if title != "" {
+				ui.Text(c, title).FontSize(layoutBodySize).Bold().TextColor(pal.Text).MaxLines(1).Ellipsis("...")
+			}
+			if meta != "" {
+				ui.Text(c, meta).FontSize(layoutMetaSize).TextColor(pal.TextDim).MaxLines(1).Ellipsis("...")
 			}
 			if attemptError(attempt) {
 				ex := explainAttemptError(attempt)
-				ui.Text(c, m.Text(ex.key)).FontSize(12).Bold().TextColor(pal.Danger).MaxLines(2).Ellipsis("...")
+				ui.Text(c, m.Text(ex.key)).FontSize(layoutMetaSize).Bold().TextColor(pal.Danger).MaxLines(2).Ellipsis("...")
 				if attempt.Error != "" {
-					ui.Text(c, firstLine(m.attemptErrorText(attempt))).FontSize(12).TextColor(pal.TextMuted).MaxLines(1).Ellipsis("...")
+					ui.Text(c, firstLine(m.attemptErrorText(attempt))).FontSize(layoutMetaSize).TextColor(pal.TextMuted).MaxLines(1).Ellipsis("...")
 				}
 			}
 			m.attemptPublication(c, attempt)
+		}
+	}
+	var actions func()
+	if repo != "" && (attemptRunning(attempt) || canRetry) {
+		actions = func() {
+			switch {
+			case attemptRunning(attempt):
+				if uiButtonSmall(c, m.Text("cancel"), btnQuiet).Shrink(0).Clicked() {
+					m.Run(func(ctx context.Context) error { return m.Cancel(ctx, repo, number) })
+				}
+			case canRetry:
+				if uiButtonSmall(c, m.Text("retry"), btnQuiet).Shrink(0).Clicked() {
+					m.runRetry(repo, number, attempt.ID)
+				}
+				if uiButtonSmall(c, m.Text("rerunCurrentConfig"), btnQuiet).Shrink(0).Clicked() {
+					m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, repo, number, "") })
+				}
+			}
+		}
+	}
+	uiListRow(c, "qattempt:"+attempt.ID, rowState{
+		Selected: selected,
+		Busy:     attemptRunning(attempt),
+		Failed:   attemptError(attempt),
+	}, func() { m.openJob(attempt) }, func() {
+		ui.Row(c).FillWidth().Gap(layoutRowGap).AlignItems(ui.Center).Children(func() {
+			uiBadge(c, attemptStatusText(m, attempt), attemptTone(attempt)).Tooltip(attempt.ID)
+			if repo != "" {
+				ui.Text(c, ref).FontSize(layoutMetaSize).Bold().TextColor(pal.Accent).Shrink(1).MinWidth(0).MaxLines(1).Ellipsis("...")
+			}
 		})
+	}, rest, actions)
 }
 
 func (m *Model) cfgField(c *ui.Context, key, label string, value *string, placeholder string, commit func()) ui.Element {
@@ -260,12 +239,22 @@ func (m *Model) cfgField(c *ui.Context, key, label string, value *string, placeh
 	if m.cfgActiveFields == nil {
 		m.cfgActiveFields = map[string]*cfgFieldEdit{}
 	}
-	field := uiField(c, label, value, placeholder).OnSubmit(func() {
-		if entry := m.cfgActiveFields[key]; entry != nil {
-			entry.start = *value
-			entry.dirtyBefore = true
+	var field ui.Element
+	uiFormRow(c, label, func() {
+		field = uiField(c, "", value, placeholder)
+		if label != "" {
+			// The visible label sits in the row, so the input carries the
+			// same text as its accessible name: a screen reader and
+			// AccessByRole can still tell several fields of one page apart.
+			field = field.Label(label)
 		}
-		commit()
+		field = field.OnSubmit(func() {
+			if entry := m.cfgActiveFields[key]; entry != nil {
+				entry.start = *value
+				entry.dirtyBefore = true
+			}
+			commit()
+		})
 	})
 	m.focusConfigEditor(key, field)
 	changed := field.Changed()
@@ -310,34 +299,63 @@ func (m *Model) configFieldError(c *ui.Context, key string) {
 	}
 }
 
-func (m *Model) renderConfigSaveActions(c *ui.Context, dirty, canSave bool, savedMsg string) {
+func (m *Model) renderConfigSaveStatus(c *ui.Context, dirty bool, savedMsg string) {
+	colors := pal(c)
 	saving := m.configSaveInFlight()
 	repair := m.canRepairConfigForm()
 	err := m.configApplyError()
 	switch {
 	case saving:
-		uiBadge(c, m.Text("cfgApplying"), toneInfo)
+		ui.Row(c).Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
+			if m.WindowVisible() {
+				ui.Spinner(c).Size(14, 14).TextColor(colors.Info)
+			}
+			uiBadge(c, m.Text("cfgApplying"), toneInfo)
+		})
 	case err != nil:
-		ui.Text(c, fmt.Sprintf(m.Text("cfgApplyFailed"), firstLine(err.Error()))).FontSize(12).TextColor(pal(c).Danger).MaxLines(3).Ellipsis("...")
+		conflict := watchConflict(err)
 		var field *configFieldError
-		if errors.As(err, &field) && uiButtonSmall(c, m.Text("cfgLocate"), btnSecondary).Clicked() {
-			m.jumpToConfigField(field.field)
+		var apiErr *api.Error
+		validation := errors.As(err, &field) || errors.Is(err, store.ErrInvalidConfig) ||
+			errors.As(err, &apiErr) && apiErr.Status == http.StatusBadRequest
+		badge := m.Text("cfgStatePartial")
+		if conflict {
+			badge = m.Text("cfgStateConflict")
+		} else if validation {
+			badge = m.Text("cfgStateValidation")
 		}
+		ui.Column(c).Gap(4).Children(func() {
+			ui.Row(c).Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
+				uiBadge(c, badge, toneDanger)
+				if conflict {
+					if uiButtonSmall(c, m.Text("cfgReload"), btnSecondary).Disabled(saving).Clicked() {
+						if action := m.requestConfigReload(); action != nil {
+							m.Run(action)
+						}
+					}
+				} else if field != nil && uiButtonSmall(c, m.Text("cfgLocate"), btnSecondary).Clicked() {
+					m.jumpToConfigField(field.field)
+				}
+			})
+			if conflict {
+				ui.Text(c, m.Text("cfgApplyConflict")).FontSize(12).TextColor(colors.Danger).MaxLines(3).Ellipsis("...")
+			} else {
+				ui.Text(c, fmt.Sprintf(m.Text("cfgApplyFailed"), firstLine(err.Error()))).FontSize(12).TextColor(colors.Danger).MaxLines(3).Ellipsis("...")
+			}
+		})
+	case repair:
+		uiBadge(c, m.Text("cfgStateRepair"), toneWarning)
 	case dirty:
 		uiBadge(c, m.Text("cfgPendingChanges"), toneWarning)
 	case savedMsg != "":
 		uiBadge(c, savedMsg, toneSuccess)
 	}
-	if repair || dirty {
-		label := m.Text("cfgApplyChanges")
-		if repair {
-			label = m.Text("cfgSaveRepair")
-		}
-		if uiButton(c, label, btnPrimary).Disabled(!canSave || saving).Clicked() {
-			m.saveForm()
-		}
-	}
+}
 
+func (m *Model) renderConfigSaveActions(c *ui.Context, dirty, canSave bool, savedMsg string) {
+	_ = savedMsg
+	saving := m.configSaveInFlight()
+	repair := m.canRepairConfigForm()
 	if dirty {
 		discardBtn := uiButton(c, m.Text("cfgDiscardReload"), btnSecondary)
 		if discardBtn.Pressed() {
@@ -347,6 +365,15 @@ func (m *Model) renderConfigSaveActions(c *ui.Context, dirty, canSave bool, save
 			if action := m.requestConfigReload(); action != nil {
 				m.Run(action)
 			}
+		}
+	}
+	if repair || dirty {
+		label := m.Text("cfgApplyChanges")
+		if repair {
+			label = m.Text("cfgSaveRepair")
+		}
+		if uiButton(c, label, btnPrimary).Disabled(!canSave || saving).Clicked() {
+			m.saveForm()
 		}
 	}
 }
@@ -519,7 +546,16 @@ func (m *Model) repoWatchScope(c *ui.Context, pal palette, roleLabelMap map[stri
 			drawPanel(p, r, pal.Surface, pal.Border)
 		}).
 		Children(func() {
-			ui.Column(c).FillWidth().Gap(7).Children(func() {
+			// 1. Which accounts or organizations are scanned.
+			ui.Column(c).FillWidth().Gap(5).Children(func() {
+				m.ownerField(c, pal)
+				ui.Text(c, m.Text("cfgOwnersHint")).FontSize(12).TextColor(pal.TextMuted).MaxLines(3)
+			})
+
+			ui.Box(c).FillWidth().Height(1).Background(pal.Border)
+
+			// 2. Which pull requests enter the initial filter.
+			ui.Column(c).FillWidth().Gap(6).Children(func() {
 				ui.Text(c, m.Text("cfgWho")).FontSize(12).Bold().TextColor(pal.TextMuted)
 				prevWho := m.cfgForm.WatchWhoIdx
 				uiSegmented(c, &m.cfgForm.WatchWhoIdx, []string{
@@ -530,19 +566,13 @@ func (m *Model) repoWatchScope(c *ui.Context, pal palette, roleLabelMap map[stri
 				if m.cfgForm.WatchWhoIdx != prevWho {
 					m.stageConfigEdit()
 				}
-			})
-
-			ui.Text(c, m.repoScopeSummary()).FontSize(12).TextColor(pal.TextMuted)
-			ui.Box(c).FillWidth().Height(1).Background(pal.Border)
-
-			ui.Column(c).FillWidth().Gap(5).Children(func() {
-				m.ownerField(c, pal)
-				ui.Text(c, m.Text("cfgOwnersHint")).FontSize(12).TextColor(pal.TextMuted).MaxLines(3)
+				m.whoRoleNote(c, pal)
 			})
 
 			ui.Box(c).FillWidth().Height(1).Background(pal.Border)
 
-			showAdvRules := m.advRepoRulesOpen || !m.cfgForm.usesDefaultAuthors()
+			// 3. Which author roles qualify.
+			showAdvRules := m.advRepoRulesOpen || !m.cfgForm.usesDefaultAuthors() || m.roleRepairPending()
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
 				if uiDisclosure(c, m.Text("advancedToggle"), showAdvRules).Clicked() {
 					m.advRepoRulesOpen = !m.advRepoRulesOpen
@@ -574,6 +604,14 @@ func (m *Model) repoWatchScope(c *ui.Context, pal palette, roleLabelMap map[stri
 					})
 				})
 			}
+
+			ui.Box(c).FillWidth().Height(1).Background(pal.Border)
+
+			// 4. Effective scope summary.
+			ui.Column(c).FillWidth().Gap(4).Children(func() {
+				ui.Text(c, m.Text("repoScopeSummaryLabel")).FontSize(12).Bold().TextColor(pal.TextMuted)
+				ui.Text(c, m.repoScopeSummary()).FontSize(12).TextColor(pal.TextMuted)
+			})
 		})
 
 	if len(m.cfgForm.People) > 0 {
@@ -588,6 +626,12 @@ func (m *Model) repoWatchScope(c *ui.Context, pal palette, roleLabelMap map[stri
 				m.configPeopleSection(c, pal)
 			})
 	}
+}
+
+func (m *Model) whoRoleNote(c *ui.Context, pal palette) {
+	keys := []string{"whoMineHint", "whoReqHint", "whoAllHint"}
+	idx := max(0, min(m.cfgForm.WatchWhoIdx, len(keys)-1))
+	ui.Text(c, m.Text(keys[idx])).FontSize(12).TextColor(pal.TextMuted)
 }
 
 func (m *Model) repositoryList(c *ui.Context, pal palette, rows []repoRow) {
@@ -727,6 +771,16 @@ func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
 				}
 			})
 
+			if repo != nil {
+				if res, ok := m.repoResolutions[repoKey]; ok && store.EqualRepoConfig(res.Config, *repo) {
+					if summary := m.repoResolutionSummary(res); summary != "" {
+						ui.Text(c, summary).FontSize(12).Bold().TextColor(pal.Accent)
+					}
+				}
+				if name := strings.TrimSpace(repo.Name); !store.ValidRepoName(name) && (store.LooksLikeLocalPath(name) || strings.ContainsAny(name, "/\\:")) {
+					ui.Text(c, m.Text("repoLocalPathNotice")).FontSize(12).TextColor(pal.Warning)
+				}
+			}
 			if invalidName {
 				rename = m.repoNameRepair(c, pal, row.Index)
 			}
