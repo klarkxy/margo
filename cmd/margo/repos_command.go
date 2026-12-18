@@ -130,9 +130,10 @@ func runReposSet(args []string, stdout, stderr io.Writer) int {
 	languageFlag := fs.String("language", "", "review language: zh, en, ja, or default to clear")
 	tokensPerDayFlag := fs.String("tokens-per-day", "", "daily token budget (e.g. 500k, 2M, 0, unlimited, default)")
 	autoPostFlag := fs.String("auto-post", "", "auto-post policy: true/on, false/off, or default/inherit")
-	maxLinesFlag := fs.String("max-lines", "", "review-scope line limit for automatic reviews (N), or unlimited to clear")
+	maxLinesFlag := fs.String("max-lines", "", "review-scope line limit for automatic reviews (N), or unlimited/default to clear the override and follow the global limit")
 	fs.Usage = func() {
 		fmt.Fprintln(fs.Output(), "usage: margo repos set <owner/repo|path> [--watch MODE] [--model ID] [--effort LEVEL] [--intensity LEVEL] [--plan MODE] [--timeout DUR] [--idle-timeout DUR] [--language LANG] [--tokens-per-day N|unlimited] [--max-lines N|unlimited] [--auto-post true|false|default]")
+		fs.PrintDefaults()
 	}
 	valueFlags := map[string]bool{
 		"watch":          true,
@@ -277,7 +278,7 @@ func runReposSet(args []string, stdout, stderr io.Writer) int {
 		if v == "" || strings.EqualFold(v, "unlimited") || strings.EqualFold(v, "default") {
 			entry.MaxLines = 0
 		} else if n, err := strconv.Atoi(v); err != nil || n < 0 {
-			fmt.Fprintf(stderr, "invalid --max-lines %q (use a non-negative integer, or unlimited)\n", *maxLinesFlag)
+			fmt.Fprintf(stderr, "invalid --max-lines %q (use a non-negative integer, or unlimited to clear the override and follow the global limit)\n", *maxLinesFlag)
 			return 2
 		} else {
 			entry.MaxLines = n

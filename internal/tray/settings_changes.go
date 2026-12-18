@@ -58,6 +58,12 @@ func (m *Model) pendingConfigFields() []string {
 			draft.RepoTokenInputs = maps.Clone(draft.RepoTokenInputs)
 			delete(draft.RepoTokenInputs, repoKey)
 			continue
+		case strings.HasPrefix(e.field, "repos.") && strings.HasSuffix(e.field, ".max_lines"):
+			repoKey := strings.TrimSuffix(strings.TrimPrefix(e.field, "repos."), ".max_lines")
+			invalid = append(invalid, e.field)
+			draft.RepoMaxLinesInputs = maps.Clone(draft.RepoMaxLinesInputs)
+			delete(draft.RepoMaxLinesInputs, repoKey)
+			continue
 		case strings.HasPrefix(e.field, "repos["):
 			if !slices.EqualFunc(draft.Repos, base.Repos, store.EqualRepoConfig) {
 				invalid = append(invalid, "repos")
@@ -77,6 +83,8 @@ func (m *Model) pendingConfigFields() []string {
 			draft.LimitTokensPerDay = formatEditableTokenBudget(m.cfgBase.Watch.Limits.TokensPerDay)
 		case "logs.keep_days":
 			draft.LogsKeepDays = intToStr(m.cfgBase.Logs.KeepDays)
+		case "max_lines":
+			draft.MaxLines = intToStr(m.cfgBase.MaxLines)
 		default:
 			return invalid
 		}
@@ -224,7 +232,11 @@ func (m *Model) configChange(key string, b *configForm) draftChange {
 			clear(m.routeEditing)
 		})
 	case "repos":
-		return group("cfgReposSec", b.Repos, f.Repos, func() { f.Repos = store.CloneRepos(b.Repos); clear(f.RepoTokenInputs) })
+		return group("cfgReposSec", b.Repos, f.Repos, func() {
+			f.Repos = store.CloneRepos(b.Repos)
+			clear(f.RepoTokenInputs)
+			clear(f.RepoMaxLinesInputs)
+		})
 	}
 	return m.repoChange(key, b.Repos)
 }
@@ -270,6 +282,9 @@ func (m *Model) configGroupSummary(group any) string {
 			}
 			if repo.TokensPerDay > 0 {
 				extras = append(extras, store.FormatTokenCount(repo.TokensPerDay)+"/d")
+			}
+			if repo.MaxLines > 0 {
+				extras = append(extras, m.Text("qMaxLines")+" "+intToStr(repo.MaxLines))
 			}
 			if repo.AutoPost != nil {
 				if *repo.AutoPost {
@@ -376,6 +391,27 @@ func (m *Model) repoChange(key string, before []store.RepoConfig) draftChange {
 			undo: func() {
 				r.TokensPerDay = 0
 				delete(f.RepoTokenInputs, name)
+				if r.EffectiveWatchMode() == store.RepoWatchInherit && !r.HasReviewOverrides() {
+					m.deleteRepoRule(z)
+				}
+			},
+		}
+	}
+	if a < 0 && z >= 0 && part == "max_lines" {
+		r := &f.Repos[z]
+		to := m.Text("followDefault")
+		if raw, ok := f.RepoMaxLinesInputs[name]; ok {
+			to = raw
+		} else if r.MaxLines > 0 {
+			to = intToStr(r.MaxLines)
+		}
+		return draftChange{
+			title: r.Name + " · " + m.Text("qMaxLines"),
+			from:  m.Text("followDefault"),
+			to:    to,
+			undo: func() {
+				r.MaxLines = 0
+				delete(f.RepoMaxLinesInputs, name)
 				if r.EffectiveWatchMode() == store.RepoWatchInherit && !r.HasReviewOverrides() {
 					m.deleteRepoRule(z)
 				}

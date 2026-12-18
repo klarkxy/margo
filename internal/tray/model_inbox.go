@@ -131,6 +131,7 @@ func closedForInbox(view engine.PRView) bool {
 
 func relevantError(view engine.PRView, resolved map[string]bool) bool {
 	if prIsClosed(view) || verifyingPR(view) || view.Last == nil || view.Last.ErrorClass == policy.ErrClassUnverified ||
+		view.Last.ErrorClass == policy.ErrClassTooLarge ||
 		view.Running != nil || view.Action == policy.ActionRun || view.Reason == policy.ReasonRetryBackoff {
 		return false
 	}
@@ -145,11 +146,13 @@ func relevantError(view engine.PRView, resolved map[string]bool) bool {
 }
 
 // A failure can need attention without another model run being appropriate.
-// Publishing recovery works on the existing draft; a refusal needs its cause fixed.
+// Publishing recovery works on the existing draft; a refusal needs its cause fixed;
+// a too_large skip is a policy decision, and a manual retry must not undo it.
 func canRetryPR(view engine.PRView) bool {
 	last := view.Last
 	return last != nil && attemptError(*last) && !publishFailed(*last) &&
-		last.ErrorClass != policy.ErrClassRefused && !prQueuedOrRetrying(view) && relevantError(view, nil)
+		last.ErrorClass != policy.ErrClassRefused && last.ErrorClass != policy.ErrClassTooLarge &&
+		!prQueuedOrRetrying(view) && relevantError(view, nil)
 }
 
 func canRetryAttempt(attempt engine.AttemptView, view engine.PRView) bool {

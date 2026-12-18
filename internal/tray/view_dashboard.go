@@ -1064,7 +1064,7 @@ func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
 					} else if repo != nil && repo.MaxLines > 0 {
 						maxLinesRaw = intToStr(repo.MaxLines)
 					}
-					maxLinesParsed, maxLinesParseErr := parseOptInt(maxLinesRaw, maxLinesFieldKey)
+					_, maxLinesParseErr := parseOptInt(maxLinesRaw, maxLinesFieldKey)
 					ui.Column(c).FillWidth().Gap(4).Children(func() {
 						ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(6).Children(func() {
 							ui.Text(c, m.Text("qMaxLines")).FontSize(12).Bold().TextColor(pal.TextMuted)
@@ -1077,8 +1077,12 @@ func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
 									m.cfgForm.RepoMaxLinesInputs = map[string]string{}
 								}
 								m.cfgForm.RepoMaxLinesInputs[repoKey] = maxLinesEdit
-								if maxLinesParseErr == nil {
-									target.MaxLines = maxLinesParsed
+								// Parse the text this frame produced. The value above
+								// belongs to the previous frame, so it would lag one
+								// frame and keep an old value after clearing an
+								// invalid entry.
+								if n, err := parseOptInt(maxLinesEdit, maxLinesFieldKey); err == nil {
+									target.MaxLines = n
 								}
 								m.stageConfigEdit()
 							}

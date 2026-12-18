@@ -131,7 +131,7 @@ margo config explain --repo my-org/service --author guest-dev --role CONTRIBUTOR
 
 ### Repository-Level Settings and Daily Token Budgets
 
-Configure per-repository review overrides (`model`, `effort`, `intensity`, `plan`, `timeout`, `idle_timeout`, `language`, `tokens_per_day`, and `auto_post`) in `repos[]` or from the CLI with `margo repos`. Matching `routes` entries take precedence over `repos[]`, and `repos[]` overrides global defaults:
+Configure per-repository review overrides (`model`, `effort`, `intensity`, `plan`, `timeout`, `idle_timeout`, `language`, `tokens_per_day`, `max_lines`, and `auto_post`) in `repos[]` or from the CLI with `margo repos`. Matching `routes` entries take precedence over `repos[]`, and `repos[]` overrides global defaults:
 
 ```sh
 # Configure per-repository model, review settings, daily token budget, and auto-post policy
@@ -151,6 +151,19 @@ margo config limits --tokens-per-day unlimited
 margo config explain --repo my-org/service
 margo serve status
 ```
+
+`max_lines` caps the review scope by changed lines. Set it globally in `config.json` or per repository in `repos[]`; the repository value overrides the global one, and `0` or an omitted value means no limit. A negative value is rejected. The limit applies to automatic watch reviews only, so a manual review from the tray or the CLI is never limited. The count comes from the diff Margo will actually review (added plus deleted lines), so lockfiles, generated files, binaries and other excluded files do not count. An oversized pull request is skipped before any model call and recorded as `too_large`, which is not retried on the same head and is judged again after a new commit:
+
+```sh
+# Skip automatic reviews of pull requests above 5000 changed lines
+margo repos set my-org/service --max-lines 5000
+
+# Clear the repository override so it follows the global limit again
+margo repos set my-org/service --max-lines unlimited
+margo config explain --repo my-org/service
+```
+
+`--max-lines unlimited` clears the repository override so the repository follows the global `max_lines`; it does not exempt the repository from a global limit.
 
 GitHub credentials are required for `margo pr` and `margo post`; `margo serve` and `margo-tray` can start without credentials so you can sign in or import a dedicated Margo account from `margo-tray` (**Settings -> Publishing**) or the CLI (`margo github login --web`, `margo github import [login]`, `printf '%s\n' "$TOKEN" | margo github login --token-stdin`). Dedicated credentials are stored in Margo's OS keyring namespace without modifying your terminal's default `gh` login, and switching accounts via `margo-tray` or `margo github use` applies live without restarting `margo serve`. When `github.user` is unset, Margo uses `GH_TOKEN`, `GITHUB_TOKEN`, or `gh auth token`; when `github.user` is set without a Margo keyring entry, Margo falls back to `gh auth token --hostname github.com --user <user>`.
 

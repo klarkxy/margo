@@ -131,7 +131,7 @@ margo config explain --repo my-org/service --author guest-dev --role CONTRIBUTOR
 
 ### 仓库级审查配置与每日 Token 预算
 
-可在 `repos[]` 或通过 `margo repos` CLI 为单个仓库配置覆盖项（`model`、`effort`、`intensity`、`plan`、`timeout`、`idle_timeout`、`language`、`tokens_per_day`、`auto_post`）。命中 `routes` 规则时以 `routes` 优先，`repos[]` 覆盖全局默认项：
+可在 `repos[]` 或通过 `margo repos` CLI 为单个仓库配置覆盖项（`model`、`effort`、`intensity`、`plan`、`timeout`、`idle_timeout`、`language`、`tokens_per_day`、`max_lines`、`auto_post`）。命中 `routes` 规则时以 `routes` 优先，`repos[]` 覆盖全局默认项：
 
 ```sh
 # 为单个仓库配置模型、审查参数、每日 token 预算与自动发布策略
@@ -151,6 +151,19 @@ margo config limits --tokens-per-day unlimited
 margo config explain --repo my-org/service
 margo serve status
 ```
+
+`max_lines` 按变更行数限制审查范围。可在 `config.json` 中全局设置，也可在 `repos[]` 为单个仓库覆盖；仓库级覆盖全局，`0` 或不填表示不限，负数会被判为非法配置。该上限只作用于自动轮询审查，托盘或 CLI 手动触发的审查不受限制。行数只统计 Margo 实际会审查的 diff（新增 + 删除行），lockfile、生成文件、二进制等已排除的文件不计入。超限的 PR 在调用模型之前就被跳过并记为 `too_large`，同一 head 不再重试，PR 有新提交后重新判断：
+
+```sh
+# 自动审查跳过变更超过 5000 行的 PR
+margo repos set my-org/service --max-lines 5000
+
+# 清除单仓覆盖，重新跟随全局上限
+margo repos set my-org/service --max-lines unlimited
+margo config explain --repo my-org/service
+```
+
+`--max-lines unlimited` 是清除单仓覆盖、让该仓库跟随全局 `max_lines`，不是让该仓库豁免全局上限。
 
 只有 `margo pr` 与 `margo post` 必需预置 GitHub 凭据；`margo serve` 与 `margo-tray` 支持无凭据启动，启动后可在 `margo-tray`（**设置 -> 发布**）或 CLI（`margo github login --web`、`margo github import [login]`、`printf '%s\n' "$TOKEN" | margo github login --token-stdin`）中登录或直接从默认 `gh` 导入专属账号。专属凭据保存在 Margo 独立的系统凭据库命名空间中，不会修改终端默认 `gh` 的当前账号，通过托盘或 `margo github use` 切换账号会实时热生效，无需重启 `margo serve`。未设置 `github.user` 时按 `GH_TOKEN`、`GITHUB_TOKEN`、`gh auth token` 顺序读取；设置 `github.user` 且未写入 Margo 凭据库时回退到 `gh auth token --hostname github.com --user <user>`。
 

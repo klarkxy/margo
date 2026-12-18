@@ -56,3 +56,15 @@ func TestReposSetMaxLines(t *testing.T) {
 		t.Fatalf("an invalid value mutated the config: %#v", cfg.Repos[0])
 	}
 }
+
+func TestUsageAndReposSetHelpDescribeMaxLines(t *testing.T) {
+	_, stderr := captureOutput(t, func() { usage() })
+	if !strings.Contains(stderr, "[--max-lines N|unlimited]") {
+		t.Fatalf("top-level usage does not list --max-lines: %q", stderr)
+	}
+	var stdout, help bytes.Buffer
+	runReposIO([]string{"set", "-h"}, &stdout, &help)
+	if !strings.Contains(help.String(), "--max-lines") || !strings.Contains(help.String(), "follow the global limit") {
+		t.Fatalf("repos set help = %q", help.String())
+	}
+}

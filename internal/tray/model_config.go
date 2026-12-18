@@ -350,14 +350,16 @@ func (f configForm) toConfig(base store.Config) (store.Config, error) {
 	if len(f.RepoMaxLinesInputs) > 0 {
 		for _, key := range slices.Sorted(maps.Keys(f.RepoMaxLinesInputs)) {
 			ids := store.RepoIndices(store.Config{Repos: cfg.Repos}, key)
-			if len(ids) != 1 {
+			if len(ids) == 0 {
 				continue
 			}
 			n, err := parseOptInt(f.RepoMaxLinesInputs[key], "repos."+key+".max_lines")
 			if err != nil {
 				return store.Config{}, err
 			}
-			cfg.Repos[ids[0]].MaxLines = n
+			if len(ids) == 1 {
+				cfg.Repos[ids[0]].MaxLines = n
+			}
 		}
 	}
 	cfg.People = slices.Clone(f.People)
