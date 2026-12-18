@@ -524,6 +524,26 @@ func (m *Model) attemptPublication(c *ui.Context, attempt engine.AttemptView) {
 	}
 }
 
+// attemptPublicationVisible reports whether attemptPublication renders any
+// line for this attempt. A caller that only mounts the block when it has
+// content uses this to avoid an empty focus target.
+//
+// Every branch of attemptPublication has a counterpart here: the deferred
+// status carries only a structured reason and no warnings, so a record held
+// back by a temporary hold still counts as visible. publicationReasonText
+// returns a localized line for every non-empty reason, including a code
+// neither layer knows, so a non-empty reason always renders.
+func attemptPublicationVisible(attempt engine.AttemptView) bool {
+	if attempt.Publish == nil {
+		return showNoAutoPost(attempt)
+	}
+	switch attempt.Publish.Status {
+	case "posted", "failed", "skipped", engine.PublicationDeferred:
+		return true
+	}
+	return attempt.Publish.Reason != "" || len(attempt.Publish.Warnings) > 0
+}
+
 func showNoAutoPost(attempt engine.AttemptView) bool {
 	return attempt.Trigger == policy.TriggerWatch && attemptDone(attempt) && attempt.Publish == nil
 }
