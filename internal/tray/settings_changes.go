@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -112,7 +113,7 @@ func (m *Model) configChangeObject(key string) string {
 	case "concurrency", "watch.interval", "watch.debounce", "watch.job_timeout",
 		"watch.limits.per_hour", "watch.limits.per_day", "watch.limits.tokens_per_day", "watch.wait_for_checks":
 		return m.Text("subPolling")
-	case "watch.auto_post":
+	case "inline_min_severity", "watch.auto_post":
 		return m.Text("cfgObjectPublish")
 	case "watch.owners", "watch.authors", "watch.who":
 		return m.Text("cfgReposSec")
@@ -190,6 +191,8 @@ func (m *Model) configChange(key string, b *configForm) draftChange {
 		return text("qIdleTimeout", b.IdleTimeout, &f.IdleTimeout)
 	case "max_lines":
 		return text("qMaxLines", b.MaxLines, &f.MaxLines)
+	case "inline_min_severity":
+		return choice("inlineMinSeverityLabel", b.InlineMinSeverityIdx, &f.InlineMinSeverityIdx, m.inlineMinSeverityChoiceLabels())
 	case "watch.interval":
 		return text("qInterval", b.WatchInterval, &f.WatchInterval)
 	case "watch.debounce":
@@ -326,6 +329,9 @@ func (m *Model) configGroupSummary(group any) string {
 			}
 			if repo.MaxLines > 0 {
 				extras = append(extras, m.Text("qMaxLines")+" "+intToStr(repo.MaxLines))
+			}
+			if repo.InlineMinSeverity != "" {
+				extras = append(extras, m.Text("inlineMinSeverityLabel")+" "+m.inlineMinSeverityLabel(repo.InlineMinSeverity))
 			}
 			if repo.AutoPost != nil {
 				if *repo.AutoPost {
@@ -508,6 +514,14 @@ func (m *Model) repoChange(key string, before []store.RepoConfig) draftChange {
 			r.MaxLines = old.MaxLines
 			delete(f.RepoMaxLinesInputs, name)
 		})
+	case "inline_min_severity":
+		format := func(v string) string {
+			if v == "" {
+				return ""
+			}
+			return m.severityText(finding.Severity(v))
+		}
+		return change("inlineMinSeverityLabel", format(old.InlineMinSeverity), format(r.InlineMinSeverity), func() { r.InlineMinSeverity = old.InlineMinSeverity })
 	case "language":
 		return change("cfgLanguage", old.Language, r.Language, func() { r.Language = old.Language })
 	case "tokens_per_day":

@@ -892,28 +892,33 @@ func postableInline(f finding.Finding) bool {
 	return f.Inline && f.Path != "" && f.StartLine >= 1 && f.EndLine >= f.StartLine
 }
 
-// inlineMinSeverity is the lowest severity that still earns an inline review
-// comment. Findings below it are folded into the review summary instead.
-const inlineMinSeverity = finding.SeverityLow
+// inlineThreshold is the lowest severity that still earns an inline review
+// comment for this draft. Findings below it are folded into the review summary.
+func inlineThreshold(d store.Draft) finding.Severity {
+	threshold := finding.Severity(d.RenderedInlineMinSeverity())
+	if !threshold.Valid() {
+		return finding.SeverityLow
+	}
+	return threshold
+}
 
 // belowInlineThreshold reports a finding whose severity is known and lower
 // than the threshold. An unclassified severity keeps its inline comment so a
 // missing severity never hides a finding.
-func belowInlineThreshold(f finding.Finding) bool {
-	rank := f.Severity.Rank()
-	return rank > 0 && rank < inlineMinSeverity.Rank()
+func belowInlineThreshold(f finding.Finding, threshold finding.Severity) bool {
+	return f.Severity.Below(threshold)
 }
 
 // inlineComment reports whether this review sends the finding as an inline comment.
-func inlineComment(f finding.Finding) bool {
-	return postableInline(f) && !belowInlineThreshold(f)
+func inlineComment(f finding.Finding, threshold finding.Severity) bool {
+	return postableInline(f) && !belowInlineThreshold(f, threshold)
 }
 
 // foldedBefore reports a finding an earlier review already posted inline and
 // that this review would only fold. Announcing it again would duplicate the
 // earlier comment and overwrite the comment ID the ledger tracks it by.
-func foldedBefore(f finding.Finding, commentIDs map[string]int64) bool {
-	return commentIDs[f.ID] != 0 && belowInlineThreshold(f)
+func foldedBefore(f finding.Finding, commentIDs map[string]int64, threshold finding.Severity) bool {
+	return commentIDs[f.ID] != 0 && belowInlineThreshold(f, threshold)
 }
 
 func reviewDrops(d store.Draft, drop map[string]bool) map[string]bool {
@@ -999,9 +1004,10 @@ func GitHubReview(d store.Draft, drop map[string]bool, commentIDs map[string]int
 	drop = reviewDrops(d, drop)
 	labels := labelsFor(d.Language)
 	blobBase := githubBlobBase(d)
+	threshold := inlineThreshold(d)
 	ordered := sortedDraftFindings(d.Findings)
 	for _, f := range ordered {
-		if skippedByDropOrKind(f, drop) || foldedBefore(f, commentIDs) {
+		if skippedByDropOrKind(f, drop) || foldedBefore(f, commentIDs, threshold) {
 			skipped = append(skipped, f)
 			continue
 		}
@@ -1010,7 +1016,7 @@ func GitHubReview(d store.Draft, drop map[string]bool, commentIDs map[string]int
 	var nonInline, folded []finding.Finding
 	inlineCount := 0
 	for _, f := range posted {
-		if belowInlineThreshold(f) {
+		if belowInlineThreshold(f, threshold) {
 			folded = append(folded, f)
 			continue
 		}
@@ -1143,14 +1149,14 @@ func GitHubReview(d store.Draft, drop map[string]bool, commentIDs map[string]int
 	return body, comments, posted, skipped
 }
 
-func skipReason(f finding.Finding, drop map[string]bool, commentIDs map[string]int64) string {
+func skipReason(f finding.Finding, drop map[string]bool, commentIDs map[string]int64, threshold finding.Severity) string {
 	if drop[f.ID] {
 		return "dropped"
 	}
 	if f.Kind == finding.KindInvestigate {
 		return "investigate"
 	}
-	if foldedBefore(f, commentIDs) {
+	if foldedBefore(f, commentIDs, threshold) {
 		return "already posted inline"
 	}
 	return "not postable"
@@ -1159,6 +1165,7 @@ func skipReason(f finding.Finding, drop map[string]bool, commentIDs map[string]i
 func DraftPreview(d store.Draft, drop map[string]bool, commentIDs map[string]int64) string {
 	drop = reviewDrops(d, drop)
 	body, comments, posted, skipped := GitHubReview(d, drop, commentIDs)
+	threshold := inlineThreshold(d)
 	var b strings.Builder
 	fmt.Fprintf(&b, "Target: %s/%s#%d (head %s)\n", d.Owner, d.Repo, d.Number, shortSHA(d.HeadSHA))
 	if d.HTMLURL != "" {
@@ -1172,7 +1179,7 @@ func DraftPreview(d store.Draft, drop map[string]bool, commentIDs map[string]int
 	} else {
 		commentIndex := 0
 		for _, f := range posted {
-			if !inlineComment(f) {
+			if !inlineComment(f, threshold) {
 				continue
 			}
 			comment := comments[commentIndex]
@@ -1180,6 +1187,18 @@ func DraftPreview(d store.Draft, drop map[string]bool, commentIDs map[string]int
 			fmt.Fprintf(&b, "\n%s\n", githubLocation(f.Path, f.StartLine, f.EndLine))
 			b.WriteString(comment.Body)
 			b.WriteByte('\n')
+		}
+	}
+	var folded []finding.Finding
+	for _, f := range posted {
+		if belowInlineThreshold(f, threshold) {
+			folded = append(folded, f)
+		}
+	}
+	if len(folded) > 0 {
+		b.WriteString("\nFolded into the review summary:\n")
+		for _, f := range folded {
+			fmt.Fprintf(&b, "- %s [%s] %s %s\n", f.ID, f.Severity, githubLocation(f.Path, f.StartLine, f.EndLine), f.Title)
 		}
 	}
 	if len(d.Rechecks) > 0 {
@@ -1200,7 +1219,7 @@ func DraftPreview(d store.Draft, drop map[string]bool, commentIDs map[string]int
 		b.WriteString("(none)\n")
 	} else {
 		for _, f := range skipped {
-			fmt.Fprintf(&b, "- %s: %s", f.ID, skipReason(f, drop, commentIDs))
+			fmt.Fprintf(&b, "- %s: %s", f.ID, skipReason(f, drop, commentIDs, threshold))
 			if f.Kind == finding.KindInvestigate {
 				fmt.Fprintf(&b, " [%s] %s:%d %s", f.Severity, f.Path, f.StartLine, f.Title)
 			}

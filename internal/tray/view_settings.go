@@ -1078,6 +1078,27 @@ func (m *Model) configSubPublish(c *ui.Context, cfgSnap api.ConfigSnapshot) {
 	ui.Column(c).
 		FillWidth().
 		Padding(12, 16, 12, 16).
+		Gap(8).
+		Draw(func(p *ui.Painter, r ui.Rect) {
+			drawPanel(p, r, pal.Surface, pal.Border)
+		}).
+		Children(func() {
+			ui.Text(c, m.Text("inlineMinSeverityLabel")).FontSize(12).Bold().TextColor(pal.TextMuted)
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(6).Children(func() {
+				for idx, label := range m.inlineMinSeverityChoiceLabels() {
+					selected := m.cfgForm.InlineMinSeverityIdx == idx
+					if uiButtonChoice(c, label, selected).Clicked() && !selected {
+						m.cfgForm.InlineMinSeverityIdx = idx
+						m.stageConfigEdit()
+					}
+				}
+			})
+			ui.Text(c, m.Text("inlineMinSeverityDesc")).FontSize(12).TextColor(pal.TextMuted).MaxLines(3)
+		})
+
+	ui.Column(c).
+		FillWidth().
+		Padding(12, 16, 12, 16).
 		Gap(10).
 		Draw(func(p *ui.Painter, r ui.Rect) {
 			drawPanel(p, r, pal.Surface, pal.Border)

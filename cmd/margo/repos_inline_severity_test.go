@@ -1,0 +1,84 @@
+package main
+
+import (
+	"bytes"
+	"strings"
+	"testing"
+
+	"github.com/klarkxy/margo/internal/store"
+)
+
+func TestReposSetInlineMinSeverity(t *testing.T) {
+	isolateModelsTest(t)
+	var stdout, stderr bytes.Buffer
+	if code := runReposIO([]string{"set", "owner/repo", "--inline-min-severity", "medium"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("repos set --inline-min-severity exit %d: %s", code, stderr.String())
+	}
+	cfg, err := store.LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Repos) != 1 || cfg.Repos[0].InlineMinSeverity != "medium" {
+		t.Fatalf("saved repo = %#v", cfg.Repos)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := runReposIO([]string{"list"}, &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), "inline_min_severity=medium") {
+		t.Fatalf("repos list exit %d output %q", code, stdout.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := runReposIO([]string{"set", "owner/repo", "--inline-min-severity", "default"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("repos set --inline-min-severity default exit %d: %s", code, stderr.String())
+	}
+	cfg, err = store.LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Repos[0].InlineMinSeverity != "" || cfg.Repos[0].HasReviewOverrides() {
+		t.Fatalf("default did not clear the override: %#v", cfg.Repos[0])
+	}
+	for _, bad := range []string{"severe", "warning", "3"} {
+		stdout.Reset()
+		stderr.Reset()
+		if code := runReposIO([]string{"set", "owner/repo", "--inline-min-severity", bad}, &stdout, &stderr); code != 2 {
+			t.Fatalf("repos set --inline-min-severity %q exit %d, want 2", bad, code)
+		}
+	}
+	cfg, err = store.LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Repos[0].InlineMinSeverity != "" {
+		t.Fatalf("an invalid value mutated the config: %#v", cfg.Repos[0])
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := runReposIO([]string{"set", "owner/repo", "--inline-min-severity", "low"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("repos set low exit %d: %s", code, stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := runReposIO([]string{"clear", "owner/repo"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("repos clear exit %d: %s", code, stderr.String())
+	}
+	cfg, err = store.LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Repos[0].InlineMinSeverity != "" {
+		t.Fatalf("repos clear did not reset inline_min_severity: %#v", cfg.Repos[0])
+	}
+}
+
+func TestUsageAndReposSetHelpDescribeInlineMinSeverity(t *testing.T) {
+	_, stderr := captureOutput(t, func() { usage() })
+	if !strings.Contains(stderr, "[--inline-min-severity LEVEL|default]") {
+		t.Fatalf("top-level usage does not list --inline-min-severity: %q", stderr)
+	}
+	var stdout, help bytes.Buffer
+	runReposIO([]string{"set", "-h"}, &stdout, &help)
+	if !strings.Contains(help.String(), "--inline-min-severity") || !strings.Contains(help.String(), "inline review comment") {
+		t.Fatalf("repos set help = %q", help.String())
+	}
+}

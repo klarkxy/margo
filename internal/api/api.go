@@ -133,6 +133,22 @@ func draftForAPI(draft store.Draft) draftResponse {
 	return draftResponse{Draft: draft, Posting: draft.Posting}
 }
 
+// inlineMinSeverityForPreview resolves the live threshold for an open draft.
+// Published and pending drafts keep their snapshot and do not depend on the
+// current config being readable.
+func inlineMinSeverityForPreview(draft *store.Draft, cfg func() (store.Config, error)) error {
+	if draft.Posted != nil || draft.PublishIntent != nil {
+		draft.InlineMinSeverity = store.DraftInlineMinSeverity(*draft, store.Config{})
+		return nil
+	}
+	config, err := cfg()
+	if err != nil {
+		return err
+	}
+	draft.InlineMinSeverity = store.DraftInlineMinSeverity(*draft, config)
+	return nil
+}
+
 func (d draftResponse) toDraft() store.Draft {
 	draft := d.Draft
 	draft.Posting = d.Posting
@@ -714,6 +730,10 @@ func NewServer(b Backend) *Handler {
 				return
 			}
 		}
+		if err := inlineMinSeverityForPreview(&draft, cfg); err != nil {
+			writeError(w, err)
+			return
+		}
 		preview, err := runner.PreviewDraft(book, draft, drop)
 		if err != nil {
 			writeError(w, err)
@@ -736,6 +756,10 @@ func NewServer(b Backend) *Handler {
 				writeError(w, fmt.Errorf("%w: unknown drop ids: %s", runner.ErrUsage, strings.Join(unknown, ", ")))
 				return
 			}
+		}
+		if err := inlineMinSeverityForPreview(&draft, cfg); err != nil {
+			writeError(w, err)
+			return
 		}
 		review, err := runner.PreviewDraftReview(book, draft, drop)
 		if err != nil {

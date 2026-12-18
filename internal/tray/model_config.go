@@ -24,72 +24,74 @@ type configForm struct {
 	// Deleting text is an unfinished edit, not a request to restore defaults.
 	emptyLimits map[string]bool
 
-	Model              string
-	EffortIdx          int
-	LangIdx            int
-	PlanIdx            int
-	IntensityIdx       int
-	Concurrency        string
-	IdleTimeout        string
-	Timeout            string
-	MaxLines           string
-	WatchInterval      string
-	WatchWhoIdx        int
-	WatchAuthors       string
-	UseDefaultAuthors  bool // explicit mode choice, independent of reversible chip edits
-	ConfirmRoleRepair  bool
-	ConfirmOwnerRepair bool
-	WatchOwners        string
-	WatchDebounce      string
-	WatchTimeout       string
-	WatchAutoPost      bool
-	WatchWaitForChecks bool
-	LimitPerHour       string
-	LimitPerDay        string
-	LimitTokensPerDay  string
-	LogsKeepDays       string
-	LabelApproved      string
-	LabelChanges       string
-	LabelDecision      string
-	LabelReReview      string
-	LabelReviewer      string
-	Repos              []store.RepoConfig
-	RepoTokenInputs    map[string]string
-	RepoMaxLinesInputs map[string]string
-	Providers          []store.ProviderConfig
-	People             []store.PersonConfig
-	Models             map[string]store.ModelSettings
-	Pools              map[string]store.PoolConfig
-	Routes             []store.RouteConfig
-	routeOriginalNames []string // follows each row through moves and deletions
-	NewRepoName        string
-	NewRepoMode        int
-	NewProvName        string
-	NewProvProto       string
-	NewProvURL         string
-	NewProvKeyEnv      string
-	NewPersonLogin     string
-	NewPersonModel     string
-	NewPoolName        string
-	NewPoolStrategy    string
-	NewPoolMember      string
-	NewPoolMembers     []string
-	NewRouteName       string
-	NewRouteRepos      string
-	NewRouteAuthors    string
-	NewRouteModel      string
-	NewRouteIntensity  string
-	NewRouteEffort     string
+	Model                string
+	EffortIdx            int
+	LangIdx              int
+	PlanIdx              int
+	IntensityIdx         int
+	InlineMinSeverityIdx int
+	Concurrency          string
+	IdleTimeout          string
+	Timeout              string
+	MaxLines             string
+	WatchInterval        string
+	WatchWhoIdx          int
+	WatchAuthors         string
+	UseDefaultAuthors    bool // explicit mode choice, independent of reversible chip edits
+	ConfirmRoleRepair    bool
+	ConfirmOwnerRepair   bool
+	WatchOwners          string
+	WatchDebounce        string
+	WatchTimeout         string
+	WatchAutoPost        bool
+	WatchWaitForChecks   bool
+	LimitPerHour         string
+	LimitPerDay          string
+	LimitTokensPerDay    string
+	LogsKeepDays         string
+	LabelApproved        string
+	LabelChanges         string
+	LabelDecision        string
+	LabelReReview        string
+	LabelReviewer        string
+	Repos                []store.RepoConfig
+	RepoTokenInputs      map[string]string
+	RepoMaxLinesInputs   map[string]string
+	Providers            []store.ProviderConfig
+	People               []store.PersonConfig
+	Models               map[string]store.ModelSettings
+	Pools                map[string]store.PoolConfig
+	Routes               []store.RouteConfig
+	routeOriginalNames   []string // follows each row through moves and deletions
+	NewRepoName          string
+	NewRepoMode          int
+	NewProvName          string
+	NewProvProto         string
+	NewProvURL           string
+	NewProvKeyEnv        string
+	NewPersonLogin       string
+	NewPersonModel       string
+	NewPoolName          string
+	NewPoolStrategy      string
+	NewPoolMember        string
+	NewPoolMembers       []string
+	NewRouteName         string
+	NewRouteRepos        string
+	NewRouteAuthors      string
+	NewRouteModel        string
+	NewRouteIntensity    string
+	NewRouteEffort       string
 }
 
 var (
-	effortValues     = []string{"", "low", "medium", "high"}
-	langValues       = []string{"zh", "ja", "en"}
-	planValues       = []string{"survey", "groups"}
-	intensityValues  = []string{store.IntensityLight, store.IntensityMedium, store.IntensityHeavy}
-	intensityChoices = []string{"", store.IntensityLight, store.IntensityMedium, store.IntensityHeavy}
-	whoValues        = []string{"mine", "requested", "all"}
-	knownRoles       = []string{"OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR", "FIRST_TIMER", "NONE"}
+	effortValues         = []string{"", "low", "medium", "high"}
+	langValues           = []string{"zh", "ja", "en"}
+	planValues           = []string{"survey", "groups"}
+	intensityValues      = []string{store.IntensityLight, store.IntensityMedium, store.IntensityHeavy}
+	intensityChoices     = []string{"", store.IntensityLight, store.IntensityMedium, store.IntensityHeavy}
+	inlineSeverityValues = []string{"", store.InlineMinSeverityCritical, store.InlineMinSeverityHigh, store.InlineMinSeverityMedium, store.InlineMinSeverityLow, store.InlineMinSeverityInfo}
+	whoValues            = []string{"mine", "requested", "all"}
+	knownRoles           = []string{"OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR", "FIRST_TIMER", "NONE"}
 )
 
 func intensityChoice(idx int) string {
@@ -98,6 +100,17 @@ func intensityChoice(idx int) string {
 
 func (m *Model) intensityChoiceLabels() []string {
 	return []string{m.Text("intensityDefault"), m.Text("intensityLight"), m.Text("intensityMedium"), m.Text("intensityHeavy")}
+}
+
+func (m *Model) inlineMinSeverityChoiceLabels() []string {
+	return []string{m.Text("inlineMinSeverityDefault"), m.Text("severityCritical"), m.Text("severityHigh"), m.Text("severityMedium"), m.Text("severityLow"), m.Text("severityInfo")}
+}
+
+func (m *Model) inlineMinSeverityLabel(value string) string {
+	if value == "" {
+		return m.Text("followDefault")
+	}
+	return m.severityText(finding.Severity(value))
 }
 
 func indexOfStr(list []string, val string) int {
@@ -175,39 +188,40 @@ func newConfigForm(cfg store.Config) configForm {
 		authors = store.DefaultWatchAuthors()
 	}
 	f := configForm{
-		Model:              cfg.Model,
-		EffortIdx:          indexOfStr(effortValues, cfg.Effort),
-		LangIdx:            indexOfStr(langValues, cfg.Language),
-		PlanIdx:            indexOfStr(planValues, cfg.Plan),
-		IntensityIdx:       indexOfStr(intensityValues, cfg.Intensity),
-		Concurrency:        intToStr(cfg.Concurrency),
-		IdleTimeout:        cfg.IdleTimeout,
-		Timeout:            cfg.Timeout,
-		MaxLines:           intToStr(cfg.MaxLines),
-		WatchInterval:      cfg.Watch.Interval,
-		WatchWhoIdx:        indexOfStr(whoValues, cfg.Watch.Who),
-		WatchAuthors:       strings.Join(authors, ", "),
-		UseDefaultAuthors:  cfg.Watch.Authors == nil,
-		WatchOwners:        strings.Join(cfg.Watch.Owners, ", "),
-		WatchDebounce:      cfg.Watch.Debounce,
-		WatchTimeout:       cfg.Watch.JobTimeout,
-		WatchAutoPost:      cfg.Watch.AutoPost,
-		WatchWaitForChecks: cfg.Watch.WaitForChecks == nil || *cfg.Watch.WaitForChecks,
-		LimitPerHour:       intToStr(cfg.Watch.Limits.PerHour),
-		LimitPerDay:        intToStr(cfg.Watch.Limits.PerDay),
-		LimitTokensPerDay:  formatEditableTokenBudget(cfg.Watch.Limits.TokensPerDay),
-		LogsKeepDays:       intToStr(cfg.Logs.KeepDays),
-		LabelApproved:      cfg.Labels.Approved,
-		LabelChanges:       cfg.Labels.ChangesRequested,
-		LabelDecision:      cfg.Labels.NeedsDecision,
-		LabelReReview:      cfg.Labels.ReReview,
-		LabelReviewer:      cfg.Labels.Reviewer,
-		Repos:              store.CloneRepos(cfg.Repos),
-		Providers:          slices.Clone(cfg.Providers),
-		People:             slices.Clone(cfg.People),
-		Models:             maps.Clone(cfg.Models),
-		Pools:              clonePoolsMap(cfg.Pools),
-		Routes:             cloneRoutesSlice(cfg.Routes),
+		Model:                cfg.Model,
+		EffortIdx:            indexOfStr(effortValues, cfg.Effort),
+		LangIdx:              indexOfStr(langValues, cfg.Language),
+		PlanIdx:              indexOfStr(planValues, cfg.Plan),
+		IntensityIdx:         indexOfStr(intensityValues, cfg.Intensity),
+		InlineMinSeverityIdx: indexOfStr(inlineSeverityValues, cfg.InlineMinSeverity),
+		Concurrency:          intToStr(cfg.Concurrency),
+		IdleTimeout:          cfg.IdleTimeout,
+		Timeout:              cfg.Timeout,
+		MaxLines:             intToStr(cfg.MaxLines),
+		WatchInterval:        cfg.Watch.Interval,
+		WatchWhoIdx:          indexOfStr(whoValues, cfg.Watch.Who),
+		WatchAuthors:         strings.Join(authors, ", "),
+		UseDefaultAuthors:    cfg.Watch.Authors == nil,
+		WatchOwners:          strings.Join(cfg.Watch.Owners, ", "),
+		WatchDebounce:        cfg.Watch.Debounce,
+		WatchTimeout:         cfg.Watch.JobTimeout,
+		WatchAutoPost:        cfg.Watch.AutoPost,
+		WatchWaitForChecks:   cfg.Watch.WaitForChecks == nil || *cfg.Watch.WaitForChecks,
+		LimitPerHour:         intToStr(cfg.Watch.Limits.PerHour),
+		LimitPerDay:          intToStr(cfg.Watch.Limits.PerDay),
+		LimitTokensPerDay:    formatEditableTokenBudget(cfg.Watch.Limits.TokensPerDay),
+		LogsKeepDays:         intToStr(cfg.Logs.KeepDays),
+		LabelApproved:        cfg.Labels.Approved,
+		LabelChanges:         cfg.Labels.ChangesRequested,
+		LabelDecision:        cfg.Labels.NeedsDecision,
+		LabelReReview:        cfg.Labels.ReReview,
+		LabelReviewer:        cfg.Labels.Reviewer,
+		Repos:                store.CloneRepos(cfg.Repos),
+		Providers:            slices.Clone(cfg.Providers),
+		People:               slices.Clone(cfg.People),
+		Models:               maps.Clone(cfg.Models),
+		Pools:                clonePoolsMap(cfg.Pools),
+		Routes:               cloneRoutesSlice(cfg.Routes),
 
 		NewProvProto:    "openai-responses",
 		NewPoolStrategy: store.PoolStrategyFailover,
@@ -316,6 +330,7 @@ func (f configForm) toConfig(base store.Config) (store.Config, error) {
 	cfg.Language = draftChoice(base.Language, langValues, f.LangIdx)
 	cfg.Plan = draftChoice(base.Plan, planValues, f.PlanIdx)
 	cfg.Intensity = draftChoice(base.Intensity, intensityValues, f.IntensityIdx)
+	cfg.InlineMinSeverity = draftChoice(base.InlineMinSeverity, inlineSeverityValues, f.InlineMinSeverityIdx)
 	cfg.Concurrency = concurrency
 	cfg.IdleTimeout = draftText(base.IdleTimeout, f.IdleTimeout)
 	cfg.Timeout = draftText(base.Timeout, f.Timeout)

@@ -37,6 +37,7 @@ type PostRecord struct {
 	Rechecks          []finding.Recheck `json:"rechecks,omitempty"`
 	RecheckCommentIDs map[string]int64  `json:"recheck_comment_ids,omitempty"`
 	PublishID         string            `json:"publish_id,omitempty"`
+	InlineMinSeverity string            `json:"inline_min_severity,omitempty"`
 }
 
 type PublishIntent struct {
@@ -50,6 +51,7 @@ type PublishIntent struct {
 	Rejected422           bool              `json:"rejected_422,omitempty"`
 	RejectedWithoutReview bool              `json:"rejected_without_review,omitempty"`
 	RateLimited           bool              `json:"rate_limited,omitempty"`
+	InlineMinSeverity     string            `json:"inline_min_severity,omitempty"`
 }
 
 type Draft struct {
@@ -80,6 +82,9 @@ type Draft struct {
 	Since                string              `json:"since,omitempty"`
 	FullReason           string              `json:"full_reason,omitempty"`
 	Rechecks             []finding.Recheck   `json:"rechecks,omitempty"`
+	// InlineMinSeverity is the resolved threshold used when rendering this
+	// draft. It is derived per read and is not persisted on the draft itself.
+	InlineMinSeverity string `json:"-"`
 }
 
 func (d Draft) IsIncomplete() bool {
