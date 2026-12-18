@@ -806,27 +806,34 @@ func (m *Model) runPreviewPanel(c *ui.Context, pal palette) {
 	})
 }
 
-// Route notices belong on the rule row that carries the bad pattern so a
-// user can find and repair it without scanning the page-level list.
-func (m *Model) routeNoticesFor(idx int) []store.ConfigNotice {
-	prefix := fmt.Sprintf("routes[%d]", idx)
-	var out []store.ConfigNotice
-	for _, notice := range m.ConfigNotices() {
-		if notice.Field == prefix || strings.HasPrefix(notice.Field, prefix+".") || strings.HasPrefix(notice.Field, prefix+"[") {
-			out = append(out, notice)
-		}
+// routeRepoNotice mirrors store.LegacyConfigNotices for a draft route. Rule
+// notices are derived from the current rows so moving or deleting a rule can
+// never attach a snapshot index to a different rule.
+func routeRepoNotice(pattern string) (code, value string, ok bool) {
+	trimmed := strings.TrimSpace(pattern)
+	trimmed = strings.TrimPrefix(trimmed, "!")
+	if trimmed == "" || trimmed == "*" || strings.ContainsAny(trimmed, "*?") || store.ValidRepoName(trimmed) {
+		return "", "", false
 	}
-	return out
+	if store.LooksLikeLocalPath(trimmed) {
+		return store.NoticeRoutePathPattern, pattern, true
+	}
+	return store.NoticeInvalidRepoPattern, pattern, true
 }
 
-func (m *Model) routeNotices(c *ui.Context, pal palette, idx int) {
-	for _, notice := range m.routeNoticesFor(idx) {
+func (m *Model) routeNotices(c *ui.Context, pal palette, idx int, route store.RouteConfig) {
+	for j, pattern := range route.Repos {
+		code, value, ok := routeRepoNotice(pattern)
+		if !ok {
+			continue
+		}
+		field := fmt.Sprintf("routes[%d].repos[%d]", idx, j)
 		var text string
-		switch notice.Code {
+		switch code {
 		case store.NoticeRoutePathPattern:
-			text = fmt.Sprintf(m.Text("noticeRoutePathPattern"), notice.Field, notice.Value)
+			text = fmt.Sprintf(m.Text("noticeRoutePathPattern"), field, value)
 		case store.NoticeInvalidRepoPattern:
-			text = fmt.Sprintf(m.Text("noticeInvalidRepoPattern"), notice.Field, notice.Value)
+			text = fmt.Sprintf(m.Text("noticeInvalidRepoPattern"), field, value)
 		default:
 			continue
 		}
@@ -1002,7 +1009,7 @@ func (m *Model) configRoutesSection(c *ui.Context, pal palette) {
 					ui.Text(c, m.routeSummary(*route)).FontSize(12).TextColor(pal.Text)
 
 					m.routeWarning(c, pal, *route)
-					m.routeNotices(c, pal, idx)
+					m.routeNotices(c, pal, idx, *route)
 					if editing {
 						if uiField(c, m.Text("routeNameLabel"), &route.Name, "external-contributors").Changed() {
 							m.stageConfigEdit()

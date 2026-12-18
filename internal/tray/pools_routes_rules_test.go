@@ -419,6 +419,99 @@ func TestUIRulesInspectSamplesAndInvalidDraft(t *testing.T) {
 	}
 }
 
+func TestUIRulesNoticesFollowMovedAndDeletedRules(t *testing.T) {
+	t.Run("reorder keeps notices on the rule that owns the pattern", func(t *testing.T) {
+		cfg := store.Config{
+			Model:     "p/global",
+			Providers: []store.ProviderConfig{{Name: "p", BaseURL: "https://p.example/v1"}},
+			Routes: []store.RouteConfig{
+				{Name: "bad-pattern", Repos: []string{"org/*", "/work/app", "org/["}, Model: "p/model"},
+				{Name: "clean", Repos: []string{"org/app"}, Model: "p/other"},
+			},
+		}
+		m := NewModel(&fakeClient{})
+		m.cfgBase, m.cfgForm, m.cfgFormInit = cfg, newConfigForm(cfg), true
+		m.status.Language = "en"
+		m.configNotices = []store.ConfigNotice{
+			{Field: "routes[0].repos[1]", Code: store.NoticeRoutePathPattern, Value: "/work/app"},
+			{Field: "routes[0].repos[2]", Code: store.NoticeInvalidRepoPattern, Value: "org/["},
+		}
+		v := ui.NewTester(func(c *ui.Context) {
+			ui.Column(c).FillWidth().Padding(12, 12).Children(func() { m.configRoutesSection(c, lightPalette) })
+		}, 900, 1300)
+		pathBefore := fmt.Sprintf(m.Text("noticeRoutePathPattern"), "routes[0].repos[1]", "/work/app")
+		invalidBefore := fmt.Sprintf(m.Text("noticeInvalidRepoPattern"), "routes[0].repos[2]", "org/[")
+		if !v.HasText(pathBefore) || !v.HasText(invalidBefore) {
+			t.Fatalf("initial notices missing: %q", v.Texts())
+		}
+
+		clickAccessByName(t, v, fmt.Sprintf("%s #%d", m.Text("poolMoveUp"), 2))
+		if got := []string{m.cfgForm.Routes[0].Name, m.cfgForm.Routes[1].Name}; !slices.Equal(got, []string{"clean", "bad-pattern"}) {
+			t.Fatalf("order after move: %v", got)
+		}
+		texts := v.Texts()
+		pathMoved := fmt.Sprintf(m.Text("noticeRoutePathPattern"), "routes[1].repos[1]", "/work/app")
+		invalidMoved := fmt.Sprintf(m.Text("noticeInvalidRepoPattern"), "routes[1].repos[2]", "org/[")
+		pos := func(s string) int { return slices.Index(texts, s) }
+		if pos(pathMoved) < 0 || pos(invalidMoved) < 0 {
+			t.Fatalf("moved notices missing: %q", texts)
+		}
+		if pos(pathBefore) >= 0 || pos(invalidBefore) >= 0 {
+			t.Fatalf("old index notice remained after move: %q", texts)
+		}
+		title2 := "#2 bad-pattern"
+		if pos(title2) < 0 || pos(title2) > pos(pathMoved) || pos(pathMoved) > pos(invalidMoved) {
+			t.Fatalf("moved notices not attached under rule 2: title=%d path=%d invalid=%d texts=%q", pos(title2), pos(pathMoved), pos(invalidMoved), texts)
+		}
+
+		// Moving it back restores the original index and still follows the rule.
+		clickAccessByName(t, v, fmt.Sprintf("%s #%d", m.Text("poolMoveDown"), 1))
+		texts = v.Texts()
+		if !v.HasText(pathBefore) || !v.HasText(invalidBefore) || slices.Contains(texts, pathMoved) || slices.Contains(texts, invalidMoved) {
+			t.Fatalf("notices after reverting order: %q", texts)
+		}
+		if pos := func(s string) int { return slices.Index(texts, s) }; pos(pathBefore) < pos("#1 bad-pattern") || pos(pathBefore) > pos("#2 clean") {
+			t.Fatalf("reverted notice not inside rule 1: %q", texts)
+		}
+	})
+
+	t.Run("deleting a preceding rule keeps the notice on its original rule", func(t *testing.T) {
+		cfg := store.Config{
+			Model:     "p/global",
+			Providers: []store.ProviderConfig{{Name: "p", BaseURL: "https://p.example/v1"}},
+			Routes: []store.RouteConfig{
+				{Name: "clean", Repos: []string{"org/app"}, Model: "p/model"},
+				{Name: "bad-pattern", Repos: []string{"org/*", "/work/app"}, Model: "p/other"},
+			},
+		}
+		m := NewModel(&fakeClient{})
+		m.cfgBase, m.cfgForm, m.cfgFormInit = cfg, newConfigForm(cfg), true
+		m.status.Language = "en"
+		m.configNotices = []store.ConfigNotice{
+			{Field: "routes[1].repos[1]", Code: store.NoticeRoutePathPattern, Value: "/work/app"},
+		}
+		v := ui.NewTester(func(c *ui.Context) {
+			ui.Column(c).FillWidth().Padding(12, 12).Children(func() { m.configRoutesSection(c, lightPalette) })
+		}, 900, 1300)
+		before := fmt.Sprintf(m.Text("noticeRoutePathPattern"), "routes[1].repos[1]", "/work/app")
+		if !v.HasText(before) {
+			t.Fatalf("initial notice missing: %q", v.Texts())
+		}
+		clickAccessByName(t, v, fmt.Sprintf("%s #%d", m.Text("cfgDelete"), 1))
+		if len(m.cfgForm.Routes) != 1 || m.cfgForm.Routes[0].Name != "bad-pattern" || !slices.Equal(m.cfgForm.Routes[0].Repos, []string{"org/*", "/work/app"}) {
+			t.Fatalf("draft after deleting rule 1: %+v", m.cfgForm.Routes)
+		}
+		texts := v.Texts()
+		after := fmt.Sprintf(m.Text("noticeRoutePathPattern"), "routes[0].repos[1]", "/work/app")
+		if slices.Contains(texts, before) || !v.HasText(after) {
+			t.Fatalf("notice kept old index after deletion: %q", texts)
+		}
+		if title := "#1 bad-pattern"; slices.Index(texts, title) < 0 || slices.Index(texts, title) > slices.Index(texts, after) {
+			t.Fatalf("notice not attached to the surviving bad rule: %q", texts)
+		}
+	})
+}
+
 func TestUIRulesInlineNoticesAndPeopleDraftPreservation(t *testing.T) {
 	cfg := store.Config{
 		Model:     "p/global",
