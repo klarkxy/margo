@@ -217,7 +217,16 @@ func TestUIInventoryNoticesAndEditorRoundTrip(t *testing.T) {
 	if m.repoTab != reposRoutes {
 		t.Fatalf("route repair path did not open the routes tab: %d", m.repoTab)
 	}
-	m.repoTab = reposList
+	// The add form lives on the repository list, so repairing from another
+	// tab must switch back before opening it.
+	if err := v.Click(m.Text("noticeRepairAdd")); err != nil {
+		t.Fatal(err)
+	}
+	v.Frame()
+	if m.repoTab != reposList || !m.manualRepoOpen || !v.HasText(m.Text("pickerInput")) {
+		t.Fatalf("notice repair add did not return to the list with the form open: tab=%d open=%v", m.repoTab, m.manualRepoOpen)
+	}
+	m.manualRepoOpen = false
 	v.Frame()
 
 	if err := v.Click("klarkxy/ds-dot"); err != nil {

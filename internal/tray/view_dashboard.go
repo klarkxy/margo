@@ -496,6 +496,7 @@ func (m *Model) renderConfigNotices(c *ui.Context, pal palette, notices []store.
 					ui.Text(c, fmt.Sprintf(m.Text("noticeLegacyPathOnlyRepo"), notice.Field, notice.Value)).FontSize(12).TextColor(pal.Warning)
 					ui.Row(c).Children(func() {
 						if uiButtonSmall(c, m.Text("noticeRepairAdd"), btnSecondary).Clicked() {
+							m.repoTab = reposList
 							m.manualRepoOpen = true
 						}
 					})
