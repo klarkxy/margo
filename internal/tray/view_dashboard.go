@@ -436,6 +436,55 @@ func (m *Model) repoAccessPanel(c *ui.Context, statuses []gh.RepoAccess) {
 	})
 }
 
+// Legacy local-path notices collapse into one counted entry. Expanding it
+// keeps each field name, the original explanation and a repair action.
+func (m *Model) renderConfigNotices(c *ui.Context, pal palette, notices []store.ConfigNotice) {
+	var legacy []store.ConfigNotice
+	for _, notice := range notices {
+		switch notice.Code {
+		case store.NoticeLegacyPathOnlyRepo, store.NoticeRoutePathPattern:
+			legacy = append(legacy, notice)
+		case store.NoticeInvalidRepoPattern:
+			ui.Text(c, fmt.Sprintf(m.Text("noticeInvalidRepoPattern"), notice.Field, notice.Value)).TextColor(pal.TextMuted).FontSize(12)
+		}
+	}
+	if len(legacy) == 0 {
+		return
+	}
+	open := m.legacyNoticesOpen
+	ui.Row(c).FillWidth().Children(func() {
+		if uiDisclosure(c, fmt.Sprintf(m.Text("legacyNoticesFold"), len(legacy)), open).Clicked() {
+			m.legacyNoticesOpen = !open
+		}
+	})
+	if !open {
+		return
+	}
+	ui.Column(c).FillWidth().Gap(6).Padding(2, 0, 4, 8).Children(func() {
+		for _, notice := range legacy {
+			ui.Column(c).FillWidth().Gap(2).Children(func() {
+				ui.Text(c, notice.Field).FontSize(12).Bold().TextColor(pal.TextMuted)
+				switch notice.Code {
+				case store.NoticeLegacyPathOnlyRepo:
+					ui.Text(c, fmt.Sprintf(m.Text("noticeLegacyPathOnlyRepo"), notice.Field, notice.Value)).FontSize(12).TextColor(pal.Warning)
+					ui.Row(c).Children(func() {
+						if uiButtonSmall(c, m.Text("noticeRepairAdd"), btnSecondary).Clicked() {
+							m.manualRepoOpen = true
+						}
+					})
+				case store.NoticeRoutePathPattern:
+					ui.Text(c, fmt.Sprintf(m.Text("noticeRoutePathPattern"), notice.Field, notice.Value)).FontSize(12).TextColor(pal.TextMuted)
+					ui.Row(c).Children(func() {
+						if uiButtonSmall(c, m.Text("noticeRepairRoutes"), btnSecondary).Clicked() {
+							m.repoTab = reposRoutes
+						}
+					})
+				}
+			})
+		}
+	})
+}
+
 func (m *Model) reposPage(c *ui.Context) {
 	pal := pal(c)
 	status, _, pulls, _, _, _ := m.Snapshot()
@@ -458,23 +507,20 @@ func (m *Model) reposPage(c *ui.Context) {
 	}
 
 	ui.Scroll(c).Key(fmt.Sprintf("repos:%d", m.repoTab)).Fill().Grow(1).Background(pal.Canvas).Children(func() {
-		ui.Column(c).Key("page:repos").Padding(16, 24, 24, 24).Gap(16).Transition(uiPanelTransition).Children(func() {
+		ui.Column(c).Key("page:repos").Padding(24, 24, 24, 24).Gap(10).Transition(uiPanelTransition).Children(func() {
 			snap, _ := m.ConfigAndMetrics()
-			if snap.ActiveRevision != "" && (snap.ActiveRevision != snap.Revision || len(snap.Issues) > 0) {
-				ui.Text(c, fmt.Sprintf(m.Text("repoActiveRevision"), snap.ActiveRevision)).TextColor(pal.TextMuted).FontSize(12)
-			}
-			for _, issue := range snap.Issues {
-				ui.Text(c, issue.Field+": "+issue.Message).TextColor(pal.Danger).FontSize(12)
-			}
-			for _, notice := range m.ConfigNotices() {
-				switch notice.Code {
-				case store.NoticeLegacyPathOnlyRepo:
-					ui.Text(c, fmt.Sprintf(m.Text("noticeLegacyPathOnlyRepo"), notice.Field, notice.Value)).TextColor(pal.Warning).FontSize(12)
-				case store.NoticeRoutePathPattern:
-					ui.Text(c, fmt.Sprintf(m.Text("noticeRoutePathPattern"), notice.Field, notice.Value)).TextColor(pal.TextMuted).FontSize(12)
-				case store.NoticeInvalidRepoPattern:
-					ui.Text(c, fmt.Sprintf(m.Text("noticeInvalidRepoPattern"), notice.Field, notice.Value)).TextColor(pal.TextMuted).FontSize(12)
-				}
+			notices := m.ConfigNotices()
+			activeRevision := snap.ActiveRevision != "" && (snap.ActiveRevision != snap.Revision || len(snap.Issues) > 0)
+			if activeRevision || len(snap.Issues) > 0 || len(notices) > 0 {
+				ui.Column(c).FillWidth().Gap(4).Children(func() {
+					if activeRevision {
+						ui.Text(c, fmt.Sprintf(m.Text("repoActiveRevision"), snap.ActiveRevision)).TextColor(pal.TextMuted).FontSize(12)
+					}
+					for _, issue := range snap.Issues {
+						ui.Text(c, issue.Field+": "+issue.Message).TextColor(pal.Danger).FontSize(12)
+					}
+					m.renderConfigNotices(c, pal, notices)
+				})
 			}
 
 			discovery := m.discoverySnapshot()
@@ -690,8 +736,8 @@ func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
 		}).
 		Children(func() {
 			ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Wrap().Children(func() {
-				ui.Column(c).Grow(1).Gap(2).Children(func() {
-					if !row.Inventory {
+				if !row.Inventory {
+					ui.Column(c).Grow(1).Gap(2).Children(func() {
 						ui.Text(c, row.Name).FontSize(14).Bold().TextColor(pal.Text)
 						ui.Text(c, statusText).FontSize(12).TextColor(pal.TextMuted)
 						if row.Preview || m.cfgDirty {
@@ -702,8 +748,8 @@ func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
 						} else if statusKey != "repoUnconfirmed" {
 							ui.Text(c, m.Text("repoUnconfirmed")).FontSize(12).TextColor(pal.TextMuted)
 						}
-					}
-				})
+					})
+				}
 				modeIdx := 0
 				switch row.Mode {
 				case store.RepoWatchInclude:
@@ -721,6 +767,9 @@ func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
 				if modeIdx != prevModeIdx {
 					repo = m.ensureRepoConfig(row)
 					m.applyRepoWatchMode(repo, modeIdx)
+				}
+				if row.Inventory {
+					ui.Spacer(c)
 				}
 				if row.Index >= 0 && uiButtonSmall(c, m.Text("repoRemoveSettings"), btnDanger).Tooltip(m.Text("repoRemoveSettingsHint")).Clicked() {
 					removeIdx = row.Index
@@ -776,27 +825,6 @@ func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
 				return target
 			}
 
-			curEffort := ""
-			if repo != nil {
-				curEffort = strings.TrimSpace(repo.Effort)
-			}
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(6).Children(func() {
-				ui.Text(c, m.Text("cfgEffort")).FontSize(12).Bold().TextColor(pal.TextMuted)
-				for _, opt := range [][2]string{
-					{"", m.Text("followDefault")},
-					{"low", m.Text("effortLow")},
-					{"medium", m.Text("effortMed")},
-					{"high", m.Text("effortHigh")},
-				} {
-					selected := curEffort == opt[0]
-					if uiButtonChoice(c, opt[1], selected).Clicked() && !selected {
-						target := ensure()
-						target.Effort = opt[0]
-						m.stageConfigEdit()
-					}
-				}
-			})
-
 			curIntensity := ""
 			if repo != nil {
 				curIntensity = strings.TrimSpace(repo.Intensity)
@@ -813,6 +841,27 @@ func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
 					if uiButtonChoice(c, opt[1], selected).Clicked() && !selected {
 						target := ensure()
 						target.Intensity = opt[0]
+						m.stageConfigEdit()
+					}
+				}
+			})
+
+			curEffort := ""
+			if repo != nil {
+				curEffort = strings.TrimSpace(repo.Effort)
+			}
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(6).Children(func() {
+				ui.Text(c, m.Text("cfgEffort")).FontSize(12).Bold().TextColor(pal.TextMuted)
+				for _, opt := range [][2]string{
+					{"", m.Text("followDefault")},
+					{"low", m.Text("effortLow")},
+					{"medium", m.Text("effortMed")},
+					{"high", m.Text("effortHigh")},
+				} {
+					selected := curEffort == opt[0]
+					if uiButtonChoice(c, opt[1], selected).Clicked() && !selected {
+						target := ensure()
+						target.Effort = opt[0]
 						m.stageConfigEdit()
 					}
 				}
@@ -1024,40 +1073,6 @@ func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
 						m.configFieldError(c, timeoutFieldKey)
 					})
 
-					curIdle := ""
-					if repo != nil {
-						curIdle = repo.IdleTimeout
-					}
-					ui.Column(c).FillWidth().Gap(4).Children(func() {
-						ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(6).Children(func() {
-							ui.Text(c, m.Text("qIdleTimeout")).FontSize(12).Bold().TextColor(pal.TextMuted)
-							for _, opt := range [][2]string{
-								{"", m.Text("followDefault")},
-								{"1m", "1m"},
-								{"2m", "2m"},
-								{"5m", "5m"},
-							} {
-								selected := strings.TrimSpace(curIdle) == "" && opt[0] == "" ||
-									strings.TrimSpace(curIdle) != "" && opt[0] != "" && choiceValuesEqual(curIdle, opt[0])
-								if uiButtonChoice(c, opt[1], selected).Clicked() && !selected {
-									target := ensure()
-									target.IdleTimeout = opt[0]
-									m.stageConfigEdit()
-								}
-							}
-							idleEdit := curIdle
-							idleInput := uiField(c, "", &idleEdit, m.Text("followDefault")).Label(row.Name + " · " + m.Text("qIdleTimeout"))
-							m.focusConfigEditor(idleFieldKey, idleInput)
-							if idleInput.Changed() {
-								target := ensure()
-								target.IdleTimeout = idleEdit
-								m.stageConfigEdit()
-							}
-							ui.Text(c, durationUnits).FontSize(12).TextColor(pal.TextMuted)
-						})
-						m.configFieldError(c, idleFieldKey)
-					})
-
 					maxLinesRaw := ""
 					if raw, ok := m.cfgForm.RepoMaxLinesInputs[repoKey]; ok {
 						maxLinesRaw = raw
@@ -1093,6 +1108,40 @@ func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
 							m.configFieldError(c, maxLinesFieldKey)
 						}
 					})
+					curIdle := ""
+					if repo != nil {
+						curIdle = repo.IdleTimeout
+					}
+					ui.Column(c).FillWidth().Gap(4).Children(func() {
+						ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(6).Children(func() {
+							ui.Text(c, m.Text("qIdleTimeout")).FontSize(12).Bold().TextColor(pal.TextMuted)
+							for _, opt := range [][2]string{
+								{"", m.Text("followDefault")},
+								{"1m", "1m"},
+								{"2m", "2m"},
+								{"5m", "5m"},
+							} {
+								selected := strings.TrimSpace(curIdle) == "" && opt[0] == "" ||
+									strings.TrimSpace(curIdle) != "" && opt[0] != "" && choiceValuesEqual(curIdle, opt[0])
+								if uiButtonChoice(c, opt[1], selected).Clicked() && !selected {
+									target := ensure()
+									target.IdleTimeout = opt[0]
+									m.stageConfigEdit()
+								}
+							}
+							idleEdit := curIdle
+							idleInput := uiField(c, "", &idleEdit, m.Text("followDefault")).Label(row.Name + " · " + m.Text("qIdleTimeout"))
+							m.focusConfigEditor(idleFieldKey, idleInput)
+							if idleInput.Changed() {
+								target := ensure()
+								target.IdleTimeout = idleEdit
+								m.stageConfigEdit()
+							}
+							ui.Text(c, durationUnits).FontSize(12).TextColor(pal.TextMuted)
+						})
+						m.configFieldError(c, idleFieldKey)
+					})
+
 				})
 			}
 		})
