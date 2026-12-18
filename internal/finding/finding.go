@@ -48,6 +48,21 @@ func (s Severity) Rank() int {
 	}
 }
 
+// Valid reports whether s is one of the five known severity levels.
+func (s Severity) Valid() bool {
+	return s.Rank() > 0
+}
+
+// Below reports a known severity ranked lower than threshold. An unknown
+// severity or threshold never counts as below, so a missing classification
+// keeps its inline comment and a missing threshold falls back to the default.
+func (s Severity) Below(threshold Severity) bool {
+	if !s.Valid() || !threshold.Valid() {
+		return false
+	}
+	return s.Rank() < threshold.Rank()
+}
+
 const (
 	AssessmentApproved         = "approved"
 	AssessmentChangesRequested = "changes-requested"

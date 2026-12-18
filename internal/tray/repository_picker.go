@@ -69,7 +69,7 @@ func (m *Model) openRepositoryPicker() {
 func hasCopyableReviewSettings(r store.RepoConfig) bool {
 	return r.Model != "" || r.Effort != "" || r.Intensity != "" || r.Plan != "" ||
 		r.Language != "" || r.Timeout != "" || r.IdleTimeout != "" ||
-		r.TokensPerDay > 0 || r.MaxLines > 0
+		r.TokensPerDay > 0 || r.MaxLines > 0 || r.InlineMinSeverity != ""
 }
 
 // Explicit copy keeps review parameters only. Auto-post always returns to the
@@ -84,6 +84,7 @@ func copyRepoReviewSettings(dst *store.RepoConfig, src store.RepoConfig) {
 	dst.IdleTimeout = src.IdleTimeout
 	dst.TokensPerDay = src.TokensPerDay
 	dst.MaxLines = src.MaxLines
+	dst.InlineMinSeverity = src.InlineMinSeverity
 	dst.AutoPost = nil
 }
 
@@ -164,9 +165,11 @@ func (m *Model) repoScopeSummary() string {
 
 func (m *Model) pickerScope(c *ui.Context, pal palette) {
 	ui.Text(c, m.repoScopeSummary()).FontSize(12).TextColor(pal.TextMuted)
-	if uiButtonSmall(c, m.Text("pickerEditScope"), btnSecondary).Clicked() {
-		m.repoTab = reposScope
-	}
+	ui.Row(c).Children(func() {
+		if uiButtonSmall(c, m.Text("pickerEditScope"), btnSecondary).Clicked() {
+			m.repoTab = reposScope
+		}
+	})
 }
 
 func (m *Model) repositoryCandidates(c *ui.Context, pal palette, d discoveryRead) {

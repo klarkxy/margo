@@ -131,7 +131,7 @@ margo config explain --repo my-org/service --author guest-dev --role CONTRIBUTOR
 
 ### Repository-Level Settings and Daily Token Budgets
 
-Configure per-repository review overrides (`model`, `effort`, `intensity`, `plan`, `timeout`, `idle_timeout`, `language`, `tokens_per_day`, `max_lines`, and `auto_post`) in `repos[]` or from the CLI with `margo repos`. Matching `routes` entries take precedence over `repos[]`, and `repos[]` overrides global defaults:
+Configure per-repository review overrides (`model`, `effort`, `intensity`, `plan`, `timeout`, `idle_timeout`, `language`, `tokens_per_day`, `max_lines`, `inline_min_severity`, and `auto_post`) in `repos[]` or from the CLI with `margo repos`. Matching `routes` entries take precedence over `repos[]`, and `repos[]` overrides global defaults:
 
 ```sh
 # Configure per-repository model, review settings, daily token budget, and auto-post policy
@@ -164,6 +164,17 @@ margo config explain --repo my-org/service
 ```
 
 `--max-lines unlimited`, `--max-lines default` and `--max-lines 0` all clear the repository override so the repository follows the global `max_lines`; none of them exempts the repository from a global limit. With a global limit of 100 and a repository override of 5000, clearing the override brings that repository back to 100, and `margo config explain --repo` reports `source=config`.
+
+`inline_min_severity` sets the lowest severity that still gets an inline review comment: `critical`, `high`, `medium`, `low` or `info`. The default is `low`, so `info` findings go into a collapsible `<details>` block in the review summary instead of inline comments and notifications; `info` restores the previous behavior where every finding is an inline comment. Set it globally in `config.json` or per repository in `repos[]`; the repository value overrides the global one, and `margo config explain --repo` reports the value and its source. The verdict still counts every finding, while local drafts, the tray detail view and `margo drafts preview` mark findings that will be folded. A published review keeps the threshold that was active when it was posted, so changing the setting later leaves existing history and reconciliation previews unchanged. The tray exposes the global value under **Settings -> Publishing** and the per-repository value in the repository editor. Copying review settings to a new repository carries `inline_min_severity` with the other review overrides while `auto_post` returns to the global default, resolving duplicate `repos[]` entries shows the threshold in the pending-result summary, and a staged global threshold change is listed under **Publishing**:
+
+```sh
+# Fold low and info findings for one noisy repository
+margo repos set my-org/service --inline-min-severity medium
+
+# Clear the repository override so it follows the global value again
+margo repos set my-org/service --inline-min-severity default
+margo config explain --repo my-org/service
+```
 
 GitHub credentials are required for `margo pr` and `margo post`; `margo serve` and `margo-tray` can start without credentials so you can sign in or import a dedicated Margo account from `margo-tray` (**Settings -> Publishing**) or the CLI (`margo github login --web`, `margo github import [login]`, `printf '%s\n' "$TOKEN" | margo github login --token-stdin`). Dedicated credentials are stored in Margo's OS keyring namespace without modifying your terminal's default `gh` login, and switching accounts via `margo-tray` or `margo github use` applies live without restarting `margo serve`. When `github.user` is unset, Margo uses `GH_TOKEN`, `GITHUB_TOKEN`, or `gh auth token`; when `github.user` is set without a Margo keyring entry, Margo falls back to `gh auth token --hostname github.com --user <user>`.
 

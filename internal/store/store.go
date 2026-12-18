@@ -74,19 +74,20 @@ const (
 )
 
 type RepoConfig struct {
-	Name         string `json:"name"`
-	Watch        bool   `json:"watch"`
-	WatchMode    string `json:"watch_mode,omitempty"`
-	Model        string `json:"model,omitempty"`
-	Effort       string `json:"effort,omitempty"`
-	Intensity    string `json:"intensity,omitempty"`
-	Plan         string `json:"plan,omitempty"`
-	Timeout      string `json:"timeout,omitempty"`
-	IdleTimeout  string `json:"idle_timeout,omitempty"`
-	MaxLines     int    `json:"max_lines,omitempty"`
-	Language     string `json:"language,omitempty"`
-	TokensPerDay int64  `json:"tokens_per_day,omitempty"`
-	AutoPost     *bool  `json:"auto_post,omitempty"`
+	Name              string `json:"name"`
+	Watch             bool   `json:"watch"`
+	WatchMode         string `json:"watch_mode,omitempty"`
+	Model             string `json:"model,omitempty"`
+	Effort            string `json:"effort,omitempty"`
+	Intensity         string `json:"intensity,omitempty"`
+	Plan              string `json:"plan,omitempty"`
+	Timeout           string `json:"timeout,omitempty"`
+	IdleTimeout       string `json:"idle_timeout,omitempty"`
+	MaxLines          int    `json:"max_lines,omitempty"`
+	InlineMinSeverity string `json:"inline_min_severity,omitempty"`
+	Language          string `json:"language,omitempty"`
+	TokensPerDay      int64  `json:"tokens_per_day,omitempty"`
+	AutoPost          *bool  `json:"auto_post,omitempty"`
 }
 
 func (r RepoConfig) HasReviewOverrides() bool {
@@ -97,6 +98,7 @@ func (r RepoConfig) HasReviewOverrides() bool {
 		r.Timeout != "" ||
 		r.IdleTimeout != "" ||
 		r.MaxLines > 0 ||
+		r.InlineMinSeverity != "" ||
 		r.Language != "" ||
 		r.TokensPerDay > 0 ||
 		r.AutoPost != nil
@@ -339,27 +341,28 @@ func LookupModelSettings(models map[string]ModelSettings, selection, bareModelID
 }
 
 type Config struct {
-	Model            string                   `json:"model"`
-	Effort           string                   `json:"effort"`
-	Language         string                   `json:"language"`
-	Concurrency      int                      `json:"concurrency"`
-	Plan             string                   `json:"plan"`
-	ProcessPriority  string                   `json:"process_priority,omitempty"`
-	Intensity        string                   `json:"intensity,omitempty"`
-	IdleTimeout      string                   `json:"idle_timeout,omitempty"`
-	Timeout          string                   `json:"timeout,omitempty"`
-	MaxLines         int                      `json:"max_lines,omitempty"`
-	Models           map[string]ModelSettings `json:"models,omitempty"`
-	Pools            map[string]PoolConfig    `json:"pools,omitempty"`
-	Providers        []ProviderConfig         `json:"providers,omitempty"`
-	AllowLocalMagpie bool                     `json:"allow_local_magpie,omitempty"`
-	Routes           []RouteConfig            `json:"routes,omitempty"`
-	Repos            []RepoConfig             `json:"repos,omitempty"`
-	People           []PersonConfig           `json:"people,omitempty"`
-	Watch            WatchConfig              `json:"watch,omitempty"`
-	Logs             LogsConfig               `json:"logs,omitempty"`
-	Labels           LabelsConfig             `json:"labels,omitempty"`
-	GitHub           GitHubConfig             `json:"github,omitempty"`
+	Model             string                   `json:"model"`
+	Effort            string                   `json:"effort"`
+	Language          string                   `json:"language"`
+	Concurrency       int                      `json:"concurrency"`
+	Plan              string                   `json:"plan"`
+	ProcessPriority   string                   `json:"process_priority,omitempty"`
+	Intensity         string                   `json:"intensity,omitempty"`
+	IdleTimeout       string                   `json:"idle_timeout,omitempty"`
+	Timeout           string                   `json:"timeout,omitempty"`
+	MaxLines          int                      `json:"max_lines,omitempty"`
+	InlineMinSeverity string                   `json:"inline_min_severity,omitempty"`
+	Models            map[string]ModelSettings `json:"models,omitempty"`
+	Pools             map[string]PoolConfig    `json:"pools,omitempty"`
+	Providers         []ProviderConfig         `json:"providers,omitempty"`
+	AllowLocalMagpie  bool                     `json:"allow_local_magpie,omitempty"`
+	Routes            []RouteConfig            `json:"routes,omitempty"`
+	Repos             []RepoConfig             `json:"repos,omitempty"`
+	People            []PersonConfig           `json:"people,omitempty"`
+	Watch             WatchConfig              `json:"watch,omitempty"`
+	Logs              LogsConfig               `json:"logs,omitempty"`
+	Labels            LabelsConfig             `json:"labels,omitempty"`
+	GitHub            GitHubConfig             `json:"github,omitempty"`
 }
 
 func (c Config) EffectiveAutoPost(repoName string) bool {
@@ -961,6 +964,9 @@ func validateConfig(cfg Config) error {
 		if repo.MaxLines < 0 {
 			return fmt.Errorf("repos[%d]: invalid max_lines %d", i, repo.MaxLines)
 		}
+		if err := validateInlineMinSeverity(repo.InlineMinSeverity, fmt.Sprintf("repos[%d]", i)); err != nil {
+			return err
+		}
 		if repo.Language != "" && repo.Language != "zh" && repo.Language != "en" && repo.Language != "ja" {
 			return fmt.Errorf("repos[%d]: invalid language %q (must be zh, ja, or en)", i, repo.Language)
 		}
@@ -1002,6 +1008,9 @@ func validateConfig(cfg Config) error {
 	}
 	if cfg.MaxLines < 0 {
 		return fmt.Errorf("invalid max_lines %d", cfg.MaxLines)
+	}
+	if err := validateInlineMinSeverity(cfg.InlineMinSeverity, "inline_min_severity"); err != nil {
+		return err
 	}
 	if err := ValidatePools(cfg.Pools); err != nil {
 		return err

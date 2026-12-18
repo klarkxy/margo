@@ -296,6 +296,7 @@ type Model struct {
 	repoQuery            string
 	inventoryFilter      int
 	removeRepo           *store.RepoConfig
+	legacyNoticesOpen    bool
 	repoShortcutQuery    bool
 	filterTab            int
 	wbMode               int

@@ -326,7 +326,7 @@ func (m *Model) jobResult(c *ui.Context, attempt engine.AttemptView, data jobDra
 					for _, item := range draft.Findings {
 						item := item
 						kept := isPostableKind(item.Kind) && !slices.Contains(dropped, item.ID)
-						m.findingCard(c, draft.ID, item, kept, false)
+						m.findingCardForDraft(c, draft, item, kept, false)
 					}
 				})
 			}

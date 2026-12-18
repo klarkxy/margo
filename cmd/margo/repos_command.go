@@ -109,6 +109,9 @@ func runReposList(args []string, stdout, stderr io.Writer) int {
 		if r.MaxLines > 0 {
 			parts = append(parts, "max_lines="+strconv.Itoa(r.MaxLines))
 		}
+		if r.InlineMinSeverity != "" {
+			parts = append(parts, "inline_min_severity="+r.InlineMinSeverity)
+		}
 		if r.AutoPost != nil {
 			parts = append(parts, fmt.Sprintf("auto_post=%t", *r.AutoPost))
 		}
@@ -131,22 +134,24 @@ func runReposSet(args []string, stdout, stderr io.Writer) int {
 	tokensPerDayFlag := fs.String("tokens-per-day", "", "daily token budget (e.g. 500k, 2M, 0, unlimited, default)")
 	autoPostFlag := fs.String("auto-post", "", "auto-post policy: true/on, false/off, or default/inherit")
 	maxLinesFlag := fs.String("max-lines", "", "review-scope line limit for automatic reviews (N), or unlimited/default to clear the override and follow the global limit")
+	inlineMinSeverityFlag := fs.String("inline-min-severity", "", "lowest severity that still gets an inline review comment: critical, high, medium, low, info, or default to clear the override")
 	fs.Usage = func() {
-		fmt.Fprintln(fs.Output(), "usage: margo repos set <owner/repo|path> [--watch MODE] [--model ID] [--effort LEVEL] [--intensity LEVEL] [--plan MODE] [--timeout DUR] [--idle-timeout DUR] [--language LANG] [--tokens-per-day N|unlimited] [--max-lines N|unlimited] [--auto-post true|false|default]")
+		fmt.Fprintln(fs.Output(), "usage: margo repos set <owner/repo|path> [--watch MODE] [--model ID] [--effort LEVEL] [--intensity LEVEL] [--plan MODE] [--timeout DUR] [--idle-timeout DUR] [--language LANG] [--tokens-per-day N|unlimited] [--max-lines N|unlimited] [--inline-min-severity LEVEL|default] [--auto-post true|false|default]")
 		fs.PrintDefaults()
 	}
 	valueFlags := map[string]bool{
-		"watch":          true,
-		"model":          true,
-		"effort":         true,
-		"intensity":      true,
-		"plan":           true,
-		"timeout":        true,
-		"idle-timeout":   true,
-		"language":       true,
-		"tokens-per-day": true,
-		"max-lines":      true,
-		"auto-post":      true,
+		"watch":               true,
+		"model":               true,
+		"effort":              true,
+		"intensity":           true,
+		"plan":                true,
+		"timeout":             true,
+		"idle-timeout":        true,
+		"language":            true,
+		"tokens-per-day":      true,
+		"max-lines":           true,
+		"inline-min-severity": true,
+		"auto-post":           true,
 	}
 	if err := fs.Parse(interspersedFlagArgs(args, valueFlags)); err != nil {
 		return flagExitCode(err)
@@ -284,6 +289,17 @@ func runReposSet(args []string, stdout, stderr io.Writer) int {
 			entry.MaxLines = n
 		}
 	}
+	if visited["inline-min-severity"] {
+		v := strings.ToLower(strings.TrimSpace(*inlineMinSeverityFlag))
+		if v == "" || v == "default" {
+			entry.InlineMinSeverity = ""
+		} else if !store.ValidInlineMinSeverity(v) {
+			fmt.Fprintf(stderr, "invalid --inline-min-severity %q (must be critical, high, medium, low, info, or default)\n", *inlineMinSeverityFlag)
+			return 2
+		} else {
+			entry.InlineMinSeverity = v
+		}
+	}
 	if visited["auto-post"] {
 		v := strings.ToLower(strings.TrimSpace(*autoPostFlag))
 		switch v {
@@ -353,6 +369,7 @@ func runReposClear(args []string, stdout, stderr io.Writer) int {
 	entry.Language = ""
 	entry.TokensPerDay = 0
 	entry.MaxLines = 0
+	entry.InlineMinSeverity = ""
 	entry.AutoPost = nil
 
 	if _, err := store.SaveConfigAtRevision(cfg, revision); err != nil {
