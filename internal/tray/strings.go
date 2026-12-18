@@ -213,6 +213,8 @@ var stringTable = map[string]map[string]string{
 		"filterPending":           "待确认",
 		"filterActive":            "进行中",
 		"filterError":             "失败",
+		"prFilterCount":           "匹配 %d / %d 个 PR",
+		"clearSearch":             "清空搜索",
 		"noMatches":               "无匹配项",
 		"online":                  "在线",
 		"paused":                  "已暂停",

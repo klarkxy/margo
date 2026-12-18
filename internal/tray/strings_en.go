@@ -207,6 +207,8 @@ var stringsEN = map[string]string{
 	"filterPending":           "Needs confirmation",
 	"filterActive":            "Active",
 	"filterError":             "Failed",
+	"prFilterCount":           "Matches %d / %d",
+	"clearSearch":             "Clear search",
 	"noMatches":               "No matches",
 	"online":                  "ONLINE",
 	"paused":                  "PAUSED",
