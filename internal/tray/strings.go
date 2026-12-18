@@ -699,6 +699,8 @@ var stringTable = map[string]map[string]string{
 		"jobIncompleteFiles":    "草稿不完整，以下文件未审完：%s",
 		"jobIncompleteTimedOut": "草稿不完整，以下文件因审查超时未审完：%s",
 		"jobUnratedFindings":    "未分级 %d",
+		"warningsMore":          "展开其余 %d 条",
+		"statusHealthDetails":   "健康详情 (%d)",
 	},
 	"ja": stringsJA,
 	"en": stringsEN,

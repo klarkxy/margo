@@ -31,67 +31,94 @@ func (m *Model) settingsPage(c *ui.Context) {
 	preview := sub == ConfigSubReview || sub == ConfigSubPolling
 	width, _ := c.Size()
 	wide := preview && width >= 1080
+	nav, hasNav := m.modelSettingsSectionNav()
+	// The shared model/settings directory is a left rail from the 960
+	// breakpoint on. While the existing wide PR preview claims space, keep the
+	// wrapping row of tabs so the editor and preview still fit side by side.
+	verticalNav := hasNav && width >= subNavRailBreakpoint && !wide
 	maxWidth := float32(960)
 	if wide {
 		maxWidth = 1370
 	}
-	ui.Scroll(c).Key(fmt.Sprintf("settings:%d:%d", sub, m.modelTab)).Fill().Grow(1).Background(pal.Canvas).Children(func() {
-		ui.Column(c).Key("page:settings").FillWidth().MaxWidth(maxWidth).Padding(16, 24, 24, 24).Gap(16).Transition(uiPanelTransition).Children(func() {
+	body := func() {
+		scroll := ui.Scroll(c).Key(fmt.Sprintf("settings:%d:%d", sub, m.modelTab)).Grow(1).MinHeight(0).Background(pal.Canvas)
+		if verticalNav {
+			scroll.FillWidth()
+		} else {
+			scroll.Fill()
+		}
+		scroll.Children(func() {
+			ui.Column(c).Key("page:settings").FillWidth().MaxWidth(maxWidth).Padding(16, 24, 24, 24).Gap(16).Transition(uiPanelTransition).Children(func() {
 
-			if !ready || freshness.err != nil {
-				m.renderConfigLoadState(c, freshness, path, ready)
-			}
-			if !ready {
-				return
-			}
-			editor := func() {
-				body := ui.Column(c).Key("settings:body").Gap(16).IgnoreInput(!canSave).AccessDisabled(!canSave)
-				if wide {
-					body.Grow(1).MinWidth(0)
-				} else {
-					body.FillWidth()
+				if !ready || freshness.err != nil {
+					m.renderConfigLoadState(c, freshness, path, ready)
 				}
-				body.Children(func() {
-					switch sub {
-					case ConfigSubReview:
-						m.configSubReview(c)
-					case ConfigSubPolling:
-						m.configSubPolling(c, status.Watch.Hour, status.Watch.HourLimit, status.Watch.Day, status.Watch.DayLimit)
-					case ConfigSubPublish:
-						m.configSubPublish(c, cfgSnap)
-					case ConfigSubUI:
-						m.configSubUI(c, path, status, online, offlineLabel)
-					default:
-						if m.modelTab == modelsPools {
-							m.ensureProviderStatuses()
-							if notice := m.invalidModelSelectionNotice(); notice != "" {
-								ui.Text(c, notice).FontSize(12).Bold().TextColor(pal.Danger).MaxLines(3)
+				if !ready {
+					return
+				}
+				editor := func() {
+					body := ui.Column(c).Key("settings:body").Gap(16).IgnoreInput(!canSave).AccessDisabled(!canSave)
+					if wide {
+						body.Grow(1).MinWidth(0)
+					} else {
+						body.FillWidth()
+					}
+					body.Children(func() {
+						switch sub {
+						case ConfigSubReview:
+							m.configSubReview(c)
+						case ConfigSubPolling:
+							m.configSubPolling(c, status.Watch.Hour, status.Watch.HourLimit, status.Watch.Day, status.Watch.DayLimit)
+						case ConfigSubPublish:
+							m.configSubPublish(c, cfgSnap)
+						case ConfigSubUI:
+							m.configSubUI(c, path, status, online, offlineLabel)
+						default:
+							if m.modelTab == modelsPools {
+								m.ensureProviderStatuses()
+								if notice := m.invalidModelSelectionNotice(); notice != "" {
+									ui.Text(c, notice).FontSize(12).Bold().TextColor(pal.Danger).MaxLines(3)
+								}
+								m.configModelPoolsSection(c, pal)
+							} else {
+								m.configSubModel(c)
 							}
-							m.configModelPoolsSection(c, pal)
-						} else {
-							m.configSubModel(c)
+						}
+					})
+				}
+				if wide {
+					ui.Row(c).FillWidth().Gap(16).AlignItems(ui.Start).Children(func() {
+						editor()
+						ui.Column(c).Width(364).Shrink(0).Children(func() { m.prPreviewPanel(c) })
+					})
+				} else {
+					editor()
+					if preview {
+						if uiDisclosure(c, m.Text("prCompare"), m.prPreview.open).Clicked() {
+							m.prPreview.open = !m.prPreview.open
+						}
+						if m.prPreview.open {
+							m.prPreviewPanel(c)
 						}
 					}
-				})
-			}
-			if wide {
-				ui.Row(c).FillWidth().Gap(16).AlignItems(ui.Start).Children(func() {
-					editor()
-					ui.Column(c).Width(364).Shrink(0).Children(func() { m.prPreviewPanel(c) })
-				})
-			} else {
-				editor()
-				if preview {
-					if uiDisclosure(c, m.Text("prCompare"), m.prPreview.open).Clicked() {
-						m.prPreview.open = !m.prPreview.open
-					}
-					if m.prPreview.open {
-						m.prPreviewPanel(c)
-					}
 				}
-			}
+			})
 		})
-	})
+	}
+	if verticalNav {
+		ui.Row(c).FillWidth().Grow(1).MinHeight(0).Children(func() {
+			m.sectionNavVertical(c, nav)
+			ui.Column(c).Key("settings:main").Grow(1).MinWidth(0).FillHeight().MinHeight(0).Children(func() {
+				body()
+				m.configActionBarSlot(c, ready, m.cfgDirty, canSave, savedMsg)
+			})
+		})
+		return
+	}
+	if hasNav {
+		m.sectionNavHorizontal(c, nav)
+	}
+	body()
 	m.configActionBarSlot(c, ready, m.cfgDirty, canSave, savedMsg)
 }
 

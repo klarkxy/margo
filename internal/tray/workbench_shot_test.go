@@ -2,6 +2,7 @@ package tray
 
 import (
 	"context"
+	"errors"
 	"image/png"
 	"os"
 	"path/filepath"
@@ -275,4 +276,74 @@ func TestWorkbenchShots(t *testing.T) {
 	shot("discovery-confirm", 1180, 760)
 	shot("discovery-confirm-compact", 480, 660)
 
+	// Shell states for window, navigation, status and warnings.
+	shellStatus := func(lang, version string) api.Status {
+		st := api.Status{Language: lang, Version: version, APIVersion: api.APIVersion, FormatVersion: state.FormatVersion}
+		st.Watch.Hour, st.Watch.HourLimit = 7, 20
+		st.Watch.Day, st.Watch.DayLimit = 32, 100
+		return st
+	}
+	shellCfg := store.DefaultConfig()
+	shellCfg.Model = "magpie/klarkxy/deepseek-v4.1-flash"
+	shellCfg.Providers = []store.ProviderConfig{{Name: "magpie", Protocol: llm.ProtocolOpenAIResponses, BaseURL: "http://127.0.0.1:3425/v1"}}
+	shellCfg.Watch.AutoPost = false
+	shellCfg.Repos = []store.RepoConfig{{Name: repo, WatchMode: store.RepoWatchInclude, AutoPost: boolPtr(true)}}
+	shellShot := func(name string, sm *Model, w, h int, refresh bool) {
+		t.Helper()
+		if refresh {
+			_, _ = sm.Refresh(context.Background())
+		}
+		_ = ui.Render(sm.View, w, h, 1)
+		time.Sleep(90 * time.Millisecond)
+		img := ui.Render(sm.View, w, h, 1)
+		file, err := os.Create(filepath.Join(dir, name+".png"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer file.Close()
+		if err = png.Encode(file, img); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sf := &fakeClient{status: shellStatus("zh", "v2.0.0"), cfg: shellCfg, hasCfg: true}
+	sm := NewModel(sf)
+	sm.SetWindowVisible(true)
+	sm.WindowControls = &WindowControls{Close: func() {}, Minimize: func() {}, ToggleMaximize: func() {}}
+	shellShot("shell-online", sm, 1180, 760, true)
+	sf.status.Paused = true
+	shellShot("shell-paused-1180x760", sm, 1180, 760, true)
+	sf.status.Paused = false
+	sm.SetActivePage(PageConfig)
+	sm.SetConfigSubPage(ConfigSubPublish)
+	shellShot("shell-settings-publish-1180x760", sm, 1180, 760, true)
+	sm.SetActivePage(PageWorkbench)
+	sf.status.Version = "0.1.0"
+	sf.attemptsErr = errors.New("jobs unavailable")
+	sf.effective = api.EffectiveConfig{Notices: []store.ConfigNotice{
+		{Field: "repos[2]", Code: store.NoticeLegacyPathOnlyRepo, Value: "D:/legacy/app"},
+		{Field: "routes[0].repos[1]", Code: store.NoticeRoutePathPattern, Value: "D:/workspace/app"},
+	}}
+	shellShot("shell-warnings-1180x760", sm, 1180, 760, true)
+	sm.warningsOpen = true
+	shellShot("shell-warnings-expanded-1180x760", sm, 1180, 760, true)
+	sm.warningsOpen = false
+	shellShot("shell-warnings-480x750", sm, 480, 750, true)
+	sfWarning := &fakeClient{status: sf.status, cfg: shellCfg, hasCfg: true, statusErr: errors.New("service unreachable")}
+	smOff := NewModel(sfWarning)
+	smOff.SetWindowVisible(true)
+	smOff.WindowControls = sm.WindowControls
+	smOff.StartService = func() {}
+	shellShot("shell-offline-1180x760", smOff, 1180, 760, true)
+	shellShot("shell-offline-360x550", smOff, 360, 550, true)
+	now := time.Now()
+	healthStatus := shellStatus("zh", "v2.0.0")
+	healthStatus.Health = &api.DaemonHealth{Readiness: api.DaemonReady, DiscoveryPaused: true, LastSuccessfulPollAt: &now}
+	sfHealth := &fakeClient{status: healthStatus, cfg: shellCfg, hasCfg: true}
+	smHealth := NewModel(sfHealth)
+	smHealth.SetWindowVisible(true)
+	smHealth.WindowControls = sm.WindowControls
+	shellShot("shell-status-details-480x750", smHealth, 480, 750, true)
+	smHealth.statusHealthOpen = true
+	shellShot("shell-status-details-open-480x750", smHealth, 480, 750, false)
+	shellShot("shell-status-details-360x550", smHealth, 360, 550, false)
 }

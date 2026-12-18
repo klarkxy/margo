@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/klarkxy/margo/internal/store"
 )
 
 // Top-level destinations project the existing data owners. Runs and reviews
@@ -63,7 +64,7 @@ func (m *Model) navigate(dest int) {
 	case navModels:
 		m.activePage = PageConfig
 		if m.cfgSubPage != ConfigSubModel {
-			m.lastSettingsSub = m.cfgSubPage
+			m.lastSettingsSub = m.clampSettingsSubLocked(m.cfgSubPage)
 		}
 		m.cfgSubPage = ConfigSubModel
 	case navTelemetry:
@@ -71,8 +72,39 @@ func (m *Model) navigate(dest int) {
 	case navSettings:
 		m.activePage = PageConfig
 		if m.cfgSubPage == ConfigSubModel {
-			m.cfgSubPage = max(ConfigSubReview, m.lastSettingsSub)
+			m.cfgSubPage = m.clampSettingsSubLocked(m.lastSettingsSub)
 		}
+	}
+}
+
+// Settings tabs remember their own page even while the shared settings page
+// shows the model directory. ConfigSubModel is a model destination, never a
+// remembered settings subpage.
+func (m *Model) clampSettingsSubLocked(sub int) int {
+	return max(ConfigSubReview, min(ConfigSubUI, sub))
+}
+
+func (m *Model) selectSettingsSub(sub int) {
+	m.mu.Lock()
+	m.activePage = PageConfig
+	m.cfgSubPage = max(ConfigSubModel, min(ConfigSubUI, sub))
+	if m.cfgSubPage != ConfigSubModel {
+		m.lastSettingsSub = m.cfgSubPage
+	}
+	m.mu.Unlock()
+}
+
+func (m *Model) jumpToConfigNotice(notice store.ConfigNotice) {
+	if strings.HasPrefix(strings.TrimSpace(notice.Field), "routes[") {
+		m.mu.Lock()
+		m.activePage = PageRepos
+		m.repoTab = reposRoutes
+		m.mu.Unlock()
+	} else {
+		m.openRepoList("")
+	}
+	if m.Redraw != nil {
+		m.Redraw()
 	}
 }
 
@@ -91,23 +123,117 @@ func (m *Model) clearRepoQuery() {
 	m.repoQuery, m.repoShortcutQuery = "", false
 }
 
+// Shared navigation data for the model and settings directories. The wide
+// settings container renders it as a left rail and the compact container as
+// wrapping tabs; only one focusable set is rendered at a time.
+type sectionNav struct {
+	key      string
+	labels   []string
+	selected int
+	set      func(int)
+}
+
+const subNavRailBreakpoint = 960
+
+func (m *Model) modelSettingsSectionNav() (sectionNav, bool) {
+	switch m.destination() {
+	case navModels:
+		selected := m.modelTab
+		return sectionNav{
+			key:      "model-sections",
+			labels:   []string{m.Text("cfgProvSec"), m.Text("poolQuickPick")},
+			selected: selected,
+			set: func(i int) {
+				m.mu.Lock()
+				m.modelTab = max(modelsProviders, min(modelsPools, i))
+				m.mu.Unlock()
+			},
+		}, true
+	case navSettings:
+		selected := m.ConfigSubPage() - ConfigSubReview
+		return sectionNav{
+			key:      "setting-sections",
+			labels:   []string{m.Text("subReview"), m.Text("subPolling"), m.Text("subPublish"), m.Text("subUI")},
+			selected: selected,
+			set: func(i int) {
+				m.selectSettingsSub(ConfigSubReview + i)
+			},
+		}, true
+	}
+	return sectionNav{}, false
+}
+
 // Keep page navigation outside scrollable content. Content has its own key
 // per section so switching tabs cannot inherit another tab's scroll offset.
+// Model and settings tabs live inside settingsPage so the same definition can
+// switch between a left directory and wrapping tabs.
 func (m *Model) sectionTabs(c *ui.Context) {
 	switch m.destination() {
 	case navRepositories:
 		m.secondaryTabs(c, "repo-sections", &m.repoTab, []string{m.Text("repoListTab"), m.Text("repoDiscoveryTab"), m.Text("routesTab")})
-	case navModels:
-		m.secondaryTabs(c, "model-sections", &m.modelTab, []string{m.Text("cfgProvSec"), m.Text("poolQuickPick")})
 	case navTelemetry:
 		m.secondaryTabs(c, "metrics-sections", &m.telemetryTab, []string{m.Text("usageTab"), m.Text("uLocalResources")})
-	case navSettings:
-		sub := m.ConfigSubPage() - ConfigSubReview
-		old := sub
-		m.secondaryTabs(c, "setting-sections", &sub, []string{m.Text("subReview"), m.Text("subPolling"), m.Text("subPublish"), m.Text("subUI")})
-		if old != sub {
-			m.SetConfigSubPage(ConfigSubReview + sub)
-		}
+	}
+}
+
+func (m *Model) sectionNavHorizontal(c *ui.Context, nav sectionNav) {
+	selected := nav.selected
+	m.secondaryTabs(c, nav.key, &selected, nav.labels)
+	if selected != nav.selected {
+		nav.set(selected)
+	}
+}
+
+func (m *Model) sectionNavVertical(c *ui.Context, nav sectionNav) {
+	colors := pal(c)
+	selected := nav.selected
+	ui.Column(c).
+		Key(nav.key).
+		Width(216).
+		Shrink(0).
+		FillHeight().
+		Background(colors.Canvas).
+		BorderWidth(0, 1, 0, 0).
+		BorderColor(colors.Border).
+		Padding(12, 12, 12, 12).
+		Gap(2).
+		Role(ui.RoleTabList).
+		Children(func() {
+			for i, label := range nav.labels {
+				active := i == selected
+				row := ui.ButtonBase(c).
+					Key(fmt.Sprintf("%s:%d", nav.key, i)).
+					Role(ui.RoleTab).
+					Label(label).
+					AccessSelected(active).
+					FillWidth().
+					Padding(10, 10, 10, 10).
+					Gap(6).
+					AlignItems(ui.Center).
+					Cursor(ui.CursorPointer).
+					FocusRing(true)
+				row.Draw(func(p *ui.Painter, r ui.Rect) {
+					switch {
+					case active:
+						p.Fill(r, colors.AccentSoft, 6)
+						p.Fill(ui.Rect{X: r.X, Y: r.Y + r.H - 18, W: 2, H: 18}, colors.Accent, 1)
+					case row.Hovered():
+						p.Fill(r, colors.SurfaceHover, 6)
+					}
+				})
+				row.Children(func() {
+					text := ui.Text(c, label).FontSize(13).TextColor(colors.TextMuted).NoWrap()
+					if active {
+						text.Bold().TextColor(colors.Text)
+					}
+				})
+				if row.Clicked() && !active {
+					selected = i
+				}
+			}
+		})
+	if selected != nav.selected {
+		nav.set(selected)
 	}
 }
 

@@ -355,6 +355,8 @@ type Model struct {
 	focusConfigKey    string
 	advReviewOpen     bool
 	advPollingOpen    bool
+	warningsOpen      bool
+	statusHealthOpen  bool
 	confirmAutoPost   *autoPostConfirmation
 
 	confirmation       *publishConfirmation
