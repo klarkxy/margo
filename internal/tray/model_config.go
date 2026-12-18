@@ -576,12 +576,9 @@ func (m *Model) JumpToModelSettings() {
 		m.lastSettingsSub = m.clampSettingsSubLocked(m.cfgSubPage)
 	}
 	m.cfgSubPage = ConfigSubModel
-	changed := m.modelTab != modelsProviders
 	m.modelTab = modelsProviders
+	m.modelEditorGen++
 	m.mu.Unlock()
-	if changed {
-		m.resetModelEditors()
-	}
 	if m.Redraw != nil {
 		m.Redraw()
 	}
@@ -669,6 +666,11 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 		!pending.explicit && (!m.cfgFormInit || !m.cfgDirty))
 	if apply {
 		m.cfgFormGen++
+		// Healthy config reads also bump cfgFormGen; only explicit discards,
+		// reloads, saved responses or recovery replace the draft under them.
+		if pending.explicit || pending.recovered || !m.cfgFormInit {
+			m.modelEditorGen++
+		}
 		m.cfgApplyErr = nil
 	}
 	m.mu.Unlock()

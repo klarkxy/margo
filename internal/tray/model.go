@@ -250,6 +250,7 @@ type Model struct {
 	stopAutoPostBusy bool
 	stopAutoPostErr  error
 	cfgFormGen       uint64
+	modelEditorGen   uint64 // guarded by mu; resets model editor temp inputs
 	cfgSaveFormGen   uint64
 	cfgSaveTip       string
 	pendingCfg       *pendingConfig

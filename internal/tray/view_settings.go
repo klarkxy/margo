@@ -411,7 +411,7 @@ func (m *Model) configModelProviderDetail(c *ui.Context, pal palette, selectedNa
 	if m.providerDetailTarget != provCfg {
 		if m.providerDetailTarget.Name != selectedName {
 			m.providerDetailAdvanced = false
-			m.resetModelEditors()
+			m.invalidateModelEditors()
 		}
 		m.clearProviderSecrets()
 		m.providerDetailTarget = provCfg
@@ -455,16 +455,20 @@ func (m *Model) configModelProviderDetail(c *ui.Context, pal palette, selectedNa
 		// opens the editor automatically.
 		failure := m.providerKeyFailure(selectedName)
 		keyUsable := status.KeySource == "keyring" || status.KeySource == "env"
+		statusReady := m.providerStatusReady()
 		connectionReady := status.KeySource == "keyring" || status.KeySource == "env" || status.KeySource == "magpie"
 		targetApplied := provIdx < 0 || m.providerTargetApplied(provCfg)
-		connectionError := !connectionReady || failure != "" || status.KeyStoreError != "" || !targetApplied ||
-			m.providerKeyEditing[selectedName] || (status.KeySource == "none" && status.APIKeyEnv != "" && !status.EnvSet)
+		connectionError := (statusReady && !connectionReady) || failure != "" || status.KeyStoreError != "" || !targetApplied ||
+			m.providerKeyEditing[selectedName] || (status.KeySource == "none" && status.APIKeyEnv != "" && !status.EnvSet) ||
+			m.hasConfigFieldError(urlFieldKey)
 		connectionExpanded := connectionError || m.providerDetailAdvanced
 		ui.Column(c).FillWidth().Padding(10, 12, 10, 12).Gap(8).Background(pal.SurfaceMuted).Radius(6).Children(func() {
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
 				ui.Text(c, m.Text("providerStepGateway")).FontSize(12).Bold().TextColor(pal.TextMuted)
 				ui.Spacer(c)
-				if uiDisclosure(c, m.Text("advancedToggle"), connectionExpanded).Clicked() {
+				// Errors own the expanded state; only a ready connection exposes
+				// the collapse toggle, so clicking it can never wedge it open.
+				if !connectionError && uiDisclosure(c, m.Text("advancedToggle"), connectionExpanded).Clicked() {
 					m.providerDetailAdvanced = !m.providerDetailAdvanced
 				}
 			})

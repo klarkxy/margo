@@ -2,6 +2,7 @@ package tray
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -603,4 +604,356 @@ func TestUIModelsSingleEditor(t *testing.T) {
 			t.Fatalf("cleared model protocol override = %q, want empty", got)
 		}
 	})
+}
+
+func TestUIModelsProviderConnectionDisclosure(t *testing.T) {
+	openAICfg := func() store.Config {
+		cfg := store.DefaultConfig()
+		cfg.Language = "en"
+		cfg.Providers = []store.ProviderConfig{providerTemplates[1]}
+		cfg.Model = "openai/model-a"
+		return cfg
+	}
+	statusBody := func() api.Status { return api.Status{Language: "en", APIVersion: api.APIVersion} }
+	providerClient := func(cfg store.Config, status api.ProviderStatus) *fakeClient {
+		return &fakeClient{
+			status: statusBody(), cfg: cfg, hasCfg: true,
+			providerStatuses: []api.ProviderStatus{status},
+			providerModels:   map[string][]llm.ProviderModel{"openai": {{ID: "model-a"}}},
+		}
+	}
+	openProviderPage := func(t *testing.T, f *fakeClient) (*Model, *ui.Tester) {
+		t.Helper()
+		m := NewModel(f)
+		m.WindowControls = &WindowControls{Close: func() {}, Minimize: func() {}, ToggleMaximize: func() {}}
+		m.SetWindowVisible(true)
+		m.SetActivePage(PageConfig)
+		m.SetConfigSubPage(ConfigSubModel)
+		if _, err := m.Refresh(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		m.syncConfigFormUI()
+		m.JumpToModelSettings()
+		view := ui.NewTester(m.View, 1180, 1300)
+		waitModelReady(t, m, view, "openai")
+		view.Frame()
+		return m, view
+	}
+
+	t.Run("first status load does not flash the credential form", func(t *testing.T) {
+		cfg := openAICfg()
+		f := &fakeClient{status: statusBody(), cfg: cfg, hasCfg: true}
+		m := NewModel(f)
+		m.WindowControls = &WindowControls{Close: func() {}, Minimize: func() {}, ToggleMaximize: func() {}}
+		m.SetWindowVisible(true)
+		m.SetActivePage(PageConfig)
+		m.SetConfigSubPage(ConfigSubModel)
+		m.modelTab = modelsProviders
+		if _, err := m.Refresh(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		m.syncConfigFormUI()
+		m.mu.Lock()
+		m.providerStatusLoading = true
+		m.providerStatusLoaded = false
+		m.providerStatusGen++
+		m.mu.Unlock()
+		view := ui.NewTester(m.View, 1180, 1200)
+		view.Frame()
+		if m.providerStatusReady() {
+			t.Fatal("fixture should still be waiting for the first provider status")
+		}
+		if view.HasText(m.Text("providerAPIKey")) || view.HasText("Base URL") {
+			t.Fatalf("loading status flashed the connection form: %q", view.Texts())
+		}
+		m.mu.Lock()
+		m.providerStatusLoading = false
+		m.providerStatusLoaded = true
+		m.providerStatuses = []api.ProviderStatus{{
+			Name: "openai", Protocol: llm.ProtocolOpenAIResponses, BaseURL: cfg.Providers[0].BaseURL,
+			KeySource: "none", APIKeyEnv: "OPENAI_API_KEY",
+		}}
+		m.providerStatusGen++
+		m.mu.Unlock()
+		view.Frame()
+		if !view.HasText(m.Text("providerAPIKey")) {
+			t.Fatalf("missing credential did not expand after status loaded: %q", view.Texts())
+		}
+		if _, ok := view.AccessByRole(ui.RoleDisclosure, m.Text("advancedToggle")); ok {
+			t.Fatal("error expansion must not show a collapse toggle")
+		}
+	})
+
+	t.Run("ready connection expands and collapses through the toggle", func(t *testing.T) {
+		cfg := openAICfg()
+		status := api.ProviderStatus{
+			Name: "openai", Protocol: llm.ProtocolOpenAIResponses, BaseURL: cfg.Providers[0].BaseURL,
+			KeySource: "keyring", APIKeyEnv: "OPENAI_API_KEY", EnvSet: true,
+		}
+		m, view := openProviderPage(t, providerClient(cfg, status))
+		if view.HasText(m.Text("providerClearKey")) || view.HasText("Base URL") {
+			t.Fatalf("ready connection should start folded: %q", view.Texts())
+		}
+		button, ok := view.AccessByRole(ui.RoleDisclosure, m.Text("advancedToggle"))
+		if !ok || button.Expanded {
+			t.Fatalf("collapsed toggle state = %+v ok=%v", button, ok)
+		}
+		if err := view.Click(m.Text("advancedToggle")); err != nil {
+			t.Fatalf("expand connection: %v", err)
+		}
+		view.Frame()
+		button, ok = view.AccessByRole(ui.RoleDisclosure, m.Text("advancedToggle"))
+		if !ok || !button.Expanded || !view.HasText(m.Text("providerClearKey")) {
+			t.Fatalf("expanded connection missing details or state: %+v ok=%v texts=%q", button, ok, view.Texts())
+		}
+		if err := view.Click(m.Text("advancedToggle")); err != nil {
+			t.Fatalf("collapse connection: %v", err)
+		}
+		view.Frame()
+		button, ok = view.AccessByRole(ui.RoleDisclosure, m.Text("advancedToggle"))
+		if !ok || button.Expanded || view.HasText(m.Text("providerClearKey")) || m.providerDetailAdvanced {
+			t.Fatalf("connection did not collapse: %+v ok=%v advanced=%v texts=%q", button, ok, m.providerDetailAdvanced, view.Texts())
+		}
+	})
+
+	t.Run("key edit cancel unlocks collapse and missing key has no toggle", func(t *testing.T) {
+		cfg := openAICfg()
+		status := api.ProviderStatus{
+			Name: "openai", Protocol: llm.ProtocolOpenAIResponses, BaseURL: cfg.Providers[0].BaseURL,
+			KeySource: "keyring", APIKeyEnv: "OPENAI_API_KEY", EnvSet: true,
+		}
+		m, view := openProviderPage(t, providerClient(cfg, status))
+		if err := view.Click(m.Text("advancedToggle")); err != nil {
+			t.Fatalf("expand connection: %v", err)
+		}
+		view.Frame()
+		if err := view.Click(m.Text("providerChangeKey")); err != nil {
+			t.Fatalf("start key edit: %v", err)
+		}
+		view.Frame()
+		if _, ok := view.AccessByRole(ui.RoleDisclosure, m.Text("advancedToggle")); ok {
+			t.Fatal("key edit error must hide the collapse toggle")
+		}
+		if err := view.Click(m.Text("cancel")); err != nil {
+			t.Fatalf("cancel key edit: %v", err)
+		}
+		view.Frame()
+		button, ok := view.AccessByRole(ui.RoleDisclosure, m.Text("advancedToggle"))
+		if !ok || !button.Expanded {
+			t.Fatalf("cancel should restore the ready toggle: %+v ok=%v", button, ok)
+		}
+		if err := view.Click(m.Text("advancedToggle")); err != nil {
+			t.Fatalf("collapse after cancel: %v", err)
+		}
+		view.Frame()
+		button, ok = view.AccessByRole(ui.RoleDisclosure, m.Text("advancedToggle"))
+		if !ok || button.Expanded || view.HasText(m.Text("providerClearKey")) || m.providerDetailAdvanced {
+			t.Fatalf("connection stayed locked open after cancel: %+v ok=%v advanced=%v", button, ok, m.providerDetailAdvanced)
+		}
+
+		missing := status
+		missing.KeySource, missing.EnvSet = "none", false
+		missingModel, missingView := openProviderPage(t, providerClient(openAICfg(), missing))
+		if !missingView.HasText(missingModel.Text("providerAPIKey")) {
+			t.Fatalf("missing key should auto-expand: %q", missingView.Texts())
+		}
+		if _, ok := missingView.AccessByRole(ui.RoleDisclosure, missingModel.Text("advancedToggle")); ok {
+			t.Fatal("missing key state must not expose a collapse toggle")
+		}
+	})
+
+	t.Run("persisted invalid Base URL error expands the editor", func(t *testing.T) {
+		cfg := openAICfg()
+		status := api.ProviderStatus{
+			Name: "openai", Protocol: llm.ProtocolOpenAIResponses, BaseURL: cfg.Providers[0].BaseURL,
+			KeySource: "env", APIKeyEnv: "OPENAI_API_KEY", EnvSet: true,
+		}
+		m, view := openProviderPage(t, providerClient(cfg, status))
+		if view.HasText("Base URL") {
+			t.Fatalf("ready provider should start folded: %q", view.Texts())
+		}
+		m.recordConfigApplyError(fieldConfigError("provider.url.openai", errors.New("invalid base_url: missing host")), m.cfgDraftRev)
+		view.Frame()
+		if !view.HasText("Base URL") || !view.HasText("invalid base_url: missing host") {
+			t.Fatalf("persisted Base URL error stayed folded: %q", view.Texts())
+		}
+		if _, ok := view.AccessByRole(ui.RoleDisclosure, m.Text("advancedToggle")); ok {
+			t.Fatal("field error expansion must not expose a collapse toggle")
+		}
+	})
+}
+
+func TestUIModelsEditorResetsOnConfigLifecycle(t *testing.T) {
+	t.Run("discard changes resets unconfirmed editor input", func(t *testing.T) {
+		cfg := store.DefaultConfig()
+		cfg.Language = "en"
+		cfg.Providers = []store.ProviderConfig{
+			{Name: "alpha", Protocol: llm.ProtocolOpenAIChat, BaseURL: "https://alpha.example/v1"},
+			{Name: "beta", Protocol: llm.ProtocolOpenAIChat, BaseURL: "https://beta.example/v1"},
+		}
+		cfg.Model = "alpha/alpha-1"
+		f := &fakeClient{
+			status: api.Status{Language: "en", APIVersion: api.APIVersion},
+			cfg:    cfg, hasCfg: true,
+			providerStatuses: []api.ProviderStatus{
+				{Name: "alpha", Protocol: llm.ProtocolOpenAIChat, BaseURL: "https://alpha.example/v1", KeySource: "keyring"},
+				{Name: "beta", Protocol: llm.ProtocolOpenAIChat, BaseURL: "https://beta.example/v1", KeySource: "keyring"},
+			},
+			providerModels: map[string][]llm.ProviderModel{
+				"alpha": {{ID: "alpha-1"}},
+				"beta":  {{ID: "beta-1"}},
+			},
+		}
+		m, view := newModelsModel(t, cfg, f)
+		waitModelReady(t, m, view, "alpha", "beta")
+		view.Frame()
+		chooseModelSource(t, view, m.Text("modelProvider"), "beta")
+		view.Frame()
+		waitModelReady(t, m, view, "beta")
+		view.Frame()
+		clickTestFieldPlaceholder(t, view, "model-id")
+		view.Type("draft-filter")
+		view.Frame()
+		if field, _ := fieldAccess(view, "model-id"); field.Value != "draft-filter" {
+			t.Fatalf("fixture input = %q", field.Value)
+		}
+		m.cfgForm.Concurrency = "3"
+		m.stageConfigEdit()
+		view.Frame()
+		genBefore := m.modelEditorGen
+		if err := view.Click(m.Text("cfgDiscardReload")); err != nil {
+			t.Fatalf("click discard changes: %v", err)
+		}
+		view.Frame()
+		if !m.confirmReload {
+			t.Fatal("discard confirmation did not open")
+		}
+		if err := view.Click(m.Text("cfgReloadDiscard")); err != nil {
+			t.Fatalf("confirm discard reload: %v", err)
+		}
+		waitPhaseB(t, func() bool {
+			view.Frame()
+			return m.modelEditorGen > genBefore && !m.cfgDirty && !m.confirmReload
+		})
+		view.Frame()
+		if field, _ := fieldAccess(view, "model-id"); field.Value != "alpha-1" {
+			t.Fatalf("discard left unconfirmed input: %q", field.Value)
+		}
+		if view.HasText("draft-filter") {
+			t.Fatalf("discard kept unconfirmed text: %q", view.Texts())
+		}
+		if m.cfgForm.Model != "alpha/alpha-1" || m.modelEditors[modelsDefaultEditorTarget].source != "alpha" {
+			t.Fatalf("discard did not restore the committed source/model: %q %+v", m.cfgForm.Model, m.modelEditors[modelsDefaultEditorTarget])
+		}
+	})
+
+	t.Run("same-tab JumpToModelSettings resets provider editor text", func(t *testing.T) {
+		cfg := store.DefaultConfig()
+		cfg.Language = "en"
+		cfg.Providers = []store.ProviderConfig{providerTemplates[1]}
+		cfg.Model = "openai/model-a"
+		f := &fakeClient{
+			status: api.Status{Language: "en", APIVersion: api.APIVersion},
+			cfg:    cfg, hasCfg: true,
+			providerStatuses: []api.ProviderStatus{{
+				Name: "openai", Protocol: llm.ProtocolOpenAIResponses, BaseURL: cfg.Providers[0].BaseURL,
+				KeySource: "keyring", APIKeyEnv: "OPENAI_API_KEY", EnvSet: true,
+			}},
+			providerModels: map[string][]llm.ProviderModel{"openai": {{ID: "model-a"}}},
+		}
+		m := NewModel(f)
+		m.WindowControls = &WindowControls{Close: func() {}, Minimize: func() {}, ToggleMaximize: func() {}}
+		m.SetWindowVisible(true)
+		m.SetActivePage(PageConfig)
+		m.SetConfigSubPage(ConfigSubModel)
+		if _, err := m.Refresh(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		m.syncConfigFormUI()
+		m.JumpToModelSettings()
+		view := ui.NewTester(m.View, 1180, 1300)
+		waitModelReady(t, m, view, "openai")
+		view.Frame()
+		if m.modelTab != modelsProviders {
+			t.Fatalf("provider tab = %d", m.modelTab)
+		}
+		clickTestFieldPlaceholder(t, view, "model-id")
+		view.Key(ui.Cmd, ui.KeyA)
+		view.Type("unconfirmed-provider-model")
+		view.Frame()
+		if field, _ := fieldAccess(view, "model-id"); field.Value != "unconfirmed-provider-model" {
+			t.Fatalf("fixture input = %q", field.Value)
+		}
+		m.navigate(navReviews)
+		view.Frame()
+		m.JumpToModelSettings()
+		view.Frame()
+		if field, _ := fieldAccess(view, "model-id"); field.Value != "model-a" {
+			t.Fatalf("same-tab JumpToModelSettings kept unconfirmed input: %q", field.Value)
+		}
+		if view.HasText("unconfirmed-provider-model") {
+			t.Fatalf("same-tab JumpToModelSettings leaked unconfirmed text: %q", view.Texts())
+		}
+	})
+
+	t.Run("switching model tabs resets default editor text", func(t *testing.T) {
+		cfg := store.DefaultConfig()
+		cfg.Language = "en"
+		cfg.Providers = []store.ProviderConfig{{Name: "alpha", Protocol: llm.ProtocolOpenAIChat, BaseURL: "https://alpha.example/v1"}}
+		cfg.Model = "alpha/alpha-1"
+		f := &fakeClient{
+			status: api.Status{Language: "en", APIVersion: api.APIVersion},
+			cfg:    cfg, hasCfg: true,
+			providerStatuses: []api.ProviderStatus{{Name: "alpha", Protocol: llm.ProtocolOpenAIChat, BaseURL: "https://alpha.example/v1", KeySource: "keyring"}},
+			providerModels:   map[string][]llm.ProviderModel{"alpha": {{ID: "alpha-1"}}},
+		}
+		m, view := newModelsModel(t, cfg, f)
+		waitModelReady(t, m, view, "alpha")
+		view.Frame()
+		clickTestFieldPlaceholder(t, view, "model-id")
+		view.Key(ui.Cmd, ui.KeyA)
+		view.Type("tab-draft")
+		view.Frame()
+		if err := view.Click(m.Text("cfgProvSec")); err != nil {
+			t.Fatalf("open provider tab: %v", err)
+		}
+		view.Frame()
+		if err := view.Click(m.Text("defaultModelSec")); err != nil {
+			t.Fatalf("return to default tab: %v", err)
+		}
+		view.Frame()
+		if field, _ := fieldAccess(view, "model-id"); field.Value != "alpha-1" {
+			t.Fatalf("tab round trip kept unconfirmed input: %q", field.Value)
+		}
+		if view.HasText("tab-draft") {
+			t.Fatalf("tab round trip leaked unconfirmed text: %q", view.Texts())
+		}
+	})
+}
+
+func TestUIModelsLocalMagpieInvalidCandidateFix(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Language = "en"
+	cfg.AllowLocalMagpie = true
+	cfg.Model = "legacy/team/model-v1"
+	f := &fakeClient{
+		status: api.Status{Language: "en", APIVersion: api.APIVersion},
+		cfg:    cfg, hasCfg: true,
+		providerStatuses: []api.ProviderStatus{{
+			Name: "magpie", Protocol: llm.ProtocolOpenAIResponses, BaseURL: "http://127.0.0.1:3425/v1", KeySource: "magpie",
+		}},
+		providerModels: map[string][]llm.ProviderModel{"magpie": {{ID: "legacy/team/model-v1"}}},
+	}
+	m, view := newModelsModel(t, cfg, f)
+	waitModelReady(t, m, view, "magpie")
+	view.Frame()
+	fixed := "magpie/legacy/team/model-v1"
+	label := strings.Replace(m.Text("fixModelSelection"), "%s", fixed, 1)
+	if err := view.Click(label); err != nil {
+		t.Fatalf("click local magpie fix %q: %v; texts=%q", label, err, view.Texts())
+	}
+	view.Frame()
+	if m.cfgForm.Model != fixed {
+		t.Fatalf("local magpie fix = %q, want %q", m.cfgForm.Model, fixed)
+	}
 }

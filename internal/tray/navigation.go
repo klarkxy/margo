@@ -88,6 +88,7 @@ func (m *Model) navigate(dest int) {
 			m.lastSettingsSub = m.clampSettingsSubLocked(m.cfgSubPage)
 		}
 		m.cfgSubPage = ConfigSubModel
+		m.modelEditorGen++
 	case navTelemetry:
 		m.activePage = PageTelemetry
 	case navSettings:
@@ -97,9 +98,6 @@ func (m *Model) navigate(dest int) {
 		}
 	}
 	m.mu.Unlock()
-	if dest == navModels {
-		m.resetModelEditors()
-	}
 }
 
 // Settings tabs remember their own page even while the shared settings page

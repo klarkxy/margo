@@ -30,18 +30,29 @@ func (m *Model) modelEditor(target string) *modelEditorState {
 	return st
 }
 
-func (m *Model) resetModelEditors() {
-	clear(m.modelEditors)
+func (m *Model) invalidateModelEditors() {
+	m.mu.Lock()
+	m.modelEditorGen++
+	m.mu.Unlock()
+}
+
+// modelEditorSyncKey uses the reset generation rather than cfgFormGen:
+// cfgFormGen also advances on healthy config reads, which must not wipe a
+// source change that is waiting for its model list.
+func (m *Model) modelEditorSyncKey(fixedSource, current string) string {
+	m.mu.Lock()
+	editorGen := m.modelEditorGen
+	m.mu.Unlock()
+	return fmt.Sprintf("%d\x00%s\x00%s", editorGen, fixedSource, current)
 }
 
 func (m *Model) setModelSection(tab int) {
 	m.mu.Lock()
-	changed := m.modelTab != tab
-	m.modelTab = tab
-	m.mu.Unlock()
-	if changed {
-		m.resetModelEditors()
+	if m.modelTab != tab {
+		m.modelTab = tab
+		m.modelEditorGen++
 	}
+	m.mu.Unlock()
 }
 
 func orderProviderNames(providers []string) []string {
@@ -113,10 +124,7 @@ func (m *Model) modelSelectionEditor(c *ui.Context, pal palette, target, fixedSo
 			committedText = ""
 		}
 	}
-	syncKey := current
-	if fixedSource != "" {
-		syncKey = fixedSource + "\x00" + current
-	}
+	syncKey := m.modelEditorSyncKey(fixedSource, current)
 	st := m.modelEditor(target)
 	if st.synced != syncKey {
 		st.synced = syncKey
@@ -278,12 +286,12 @@ func (m *Model) renderInvalidModelSelection(c *ui.Context, pal palette, selectio
 	ui.Column(c).FillWidth().Padding(8, 10, 8, 10).Gap(6).Background(pal.SurfaceMuted).Radius(6).Children(func() {
 		ui.Text(c, fmt.Sprintf(m.Text("invalidModelSelection"), selection, badProvider)).FontSize(12).Bold().TextColor(pal.Danger).MaxLines(3)
 		var fixCandidates []string
-		for _, provider := range m.cfgForm.Providers {
-			m.ensureProviderModels(provider.Name, false)
-			models, _, _ := m.providerModelsSnapshot(provider.Name)
+		for _, provider := range m.orderedProviderNames() {
+			m.ensureProviderModels(provider, false)
+			models, _, _ := m.providerModelsSnapshot(provider)
 			for _, model := range models {
 				if model.ID == selection {
-					fixCandidates = append(fixCandidates, llm.FormatModelSelection(provider.Name, selection))
+					fixCandidates = append(fixCandidates, llm.FormatModelSelection(provider, selection))
 				}
 			}
 		}
