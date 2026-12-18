@@ -1,0 +1,210 @@
+package source
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/klarkxy/margo/internal/gitx"
+	"github.com/klarkxy/margo/internal/store"
+)
+
+func useFetchTimings(t *testing.T, timeout time.Duration, lowSpeedLimit, lowSpeedTime int) {
+	t.Helper()
+	oldTimeout, oldLimit, oldTime := fetchTimeout, fetchLowSpeedLimit, fetchLowSpeedTime
+	fetchTimeout, fetchLowSpeedLimit, fetchLowSpeedTime = timeout, lowSpeedLimit, lowSpeedTime
+	t.Cleanup(func() {
+		fetchTimeout, fetchLowSpeedLimit, fetchLowSpeedTime = oldTimeout, oldLimit, oldTime
+	})
+}
+
+func captureLogs(t *testing.T) func() []string {
+	t.Helper()
+	var mu sync.Mutex
+	var lines []string
+	old := logf
+	logf = func(format string, args ...any) {
+		mu.Lock()
+		lines = append(lines, fmt.Sprintf(format, args...))
+		mu.Unlock()
+	}
+	t.Cleanup(func() { logf = old })
+	return func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), lines...)
+	}
+}
+
+// A remote that accepts the connection and never answers stands in for the
+// network stalls behind the reported half-hour waits.
+func stalledRemote(t *testing.T) (*httptest.Server, *atomic.Int32) {
+	t.Helper()
+	var hits atomic.Int32
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	// The killed git leaves its transport child connected for a moment; drop
+	// those connections so the server does not wait for them on close.
+	t.Cleanup(func() {
+		srv.CloseClientConnections()
+		srv.Close()
+	})
+	return srv, &hits
+}
+
+func TestPreparePRFetchTimeoutIsTransientAndNotRetried(t *testing.T) {
+	store.IsolateUserDirsForTest(t)
+	srv, hits := stalledRemote(t)
+	clone, _, head := prFixture(t)
+	runGit(t, clone, "remote", "set-url", "origin", srv.URL+"/repo.git")
+	useFetchTimings(t, 500*time.Millisecond, 1000, 60)
+
+	started := time.Now()
+	_, cleanup, err := PreparePR(context.Background(), PROptions{
+		RepoDir: clone,
+		Remote:  "origin",
+		PR:      &PRRef{Owner: "o", Repo: "r", Number: 1},
+		HeadSHA: head,
+		BaseSHA: strings.Repeat("a", 40),
+	})
+	if cleanup != nil {
+		cleanup()
+	}
+	if err == nil {
+		t.Fatal("a fetch against a remote that never answers must fail")
+	}
+	if !gitx.IsTransient(err) {
+		t.Fatalf("a stalled fetch must stay transient for the policy retry, got %v", err)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("a transient failure must not trigger the fallback fetch, got %d requests", got)
+	}
+	if elapsed := time.Since(started); elapsed > 30*time.Second {
+		t.Fatalf("the fetch was not bounded by its own timeout: %s", elapsed)
+	}
+}
+
+func TestPreparePRPermanentFetchFailureStillFallsBack(t *testing.T) {
+	store.IsolateUserDirsForTest(t)
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		http.Error(w, "no such repository", http.StatusNotFound)
+	}))
+	t.Cleanup(srv.Close)
+	clone, _, head := prFixture(t)
+	runGit(t, clone, "remote", "set-url", "origin", srv.URL+"/repo.git")
+	useFetchTimings(t, time.Minute, 1000, 60)
+
+	_, cleanup, err := PreparePR(context.Background(), PROptions{
+		RepoDir: clone,
+		Remote:  "origin",
+		PR:      &PRRef{Owner: "o", Repo: "r", Number: 1},
+		HeadSHA: head,
+		BaseSHA: strings.Repeat("a", 40),
+	})
+	if cleanup != nil {
+		cleanup()
+	}
+	if err == nil {
+		t.Fatal("a missing remote must fail")
+	}
+	if gitx.IsTransient(err) {
+		t.Fatalf("a missing remote must stay a permanent failure, got %v", err)
+	}
+	if got := hits.Load(); got < 2 {
+		t.Fatalf("a permanent failure must still retry head and base separately, got %d requests", got)
+	}
+}
+
+func TestGitFetchAbortsAStalledTransfer(t *testing.T) {
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/x-git-upload-pack-advertisement")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("001e# service=git-upload-pack\n"))
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	dir := initRepo(t)
+	runGit(t, dir, "remote", "add", "origin", srv.URL+"/repo.git")
+	useFetchTimings(t, 30*time.Second, 1000, 1)
+
+	started := time.Now()
+	_, err := gitFetch(context.Background(), dir, "fetch", "--no-tags", "origin")
+	if err == nil {
+		t.Fatal("a transfer that stalls below the low-speed limit must be aborted")
+	}
+	if elapsed := time.Since(started); elapsed >= 30*time.Second {
+		t.Fatalf("the low-speed abort did not stop the transfer before the fetch timeout: %s", elapsed)
+	}
+	if !gitx.IsTransient(err) {
+		t.Fatalf("a low-speed abort must be transient so the policy layer retries it, got %v", err)
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("a transient fetch failure must not carry the context.DeadlineExceeded sentinel: %v", err)
+	}
+}
+
+func TestCleanupSkipsWhenRepositoryLockIsBusy(t *testing.T) {
+	store.IsolateUserDirsForTest(t)
+	dir := initRepo(t)
+	writeFile(t, dir, "a.txt", "one\n")
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-m", "base")
+	base := gitOutput(t, dir, "rev-parse", "HEAD")
+	writeFile(t, dir, "a.txt", "one\ntwo\n")
+	runGit(t, dir, "commit", "-am", "head")
+
+	input, cleanup, err := Prepare(context.Background(), Options{RepoDir: dir, Base: base, Head: "HEAD"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	worktree := input.RepoDir
+
+	unlock, err := lockRepo(context.Background(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+
+	old := cleanupLockTimeout
+	cleanupLockTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { cleanupLockTimeout = old })
+	logs := captureLogs(t)
+
+	started := time.Now()
+	cleanup()
+	if elapsed := time.Since(started); elapsed > 10*time.Second {
+		t.Fatalf("cleanup blocked on the repository lock for %s", elapsed)
+	}
+	if lines := logs(); len(lines) != 1 || !strings.Contains(lines[0], "repository lock is busy") {
+		t.Fatalf("cleanup must log why it skipped, got %v", lines)
+	}
+	if _, err := os.Stat(worktree); err != nil {
+		t.Fatalf("a skipped cleanup must leave the worktree for cleanStaleWorktrees: %v", err)
+	}
+}

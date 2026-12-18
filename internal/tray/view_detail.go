@@ -474,7 +474,7 @@ func (m *Model) attemptRow(c *ui.Context, attempt engine.AttemptView, canCancel,
 				ex := explainAttemptError(attempt)
 				ui.Text(c, m.Text(ex.key)).FontSize(12).Bold().TextColor(pal.Danger).MaxLines(2).Ellipsis("...")
 				if attempt.Error != "" {
-					ui.Text(c, firstLine(attempt.Error)).FontSize(12).TextColor(pal.TextMuted).MaxLines(1).Ellipsis("...")
+					ui.Text(c, firstLine(m.attemptErrorText(attempt))).FontSize(12).TextColor(pal.TextMuted).MaxLines(1).Ellipsis("...")
 				}
 			}
 			m.attemptPublication(c, attempt)
@@ -499,6 +499,11 @@ func (m *Model) attemptPublication(c *ui.Context, attempt engine.AttemptView) {
 		}
 	case "skipped":
 		ui.Text(c, m.Text("autoPostSkipped")).FontSize(12).TextColor(pal.TextMuted)
+	case engine.PublicationDeferred:
+		ui.Text(c, m.Text("autoPostDeferred")).FontSize(12).Bold().TextColor(pal.Warning)
+	}
+	if reason := m.publicationReasonText(attempt.Publish.Reason); reason != "" {
+		ui.Text(c, reason).FontSize(12).TextColor(pal.TextMuted)
 	}
 	for _, warning := range attempt.Publish.Warnings {
 		ui.Text(c, warning).FontSize(12).TextColor(pal.Text)

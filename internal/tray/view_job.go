@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/state"
@@ -252,6 +253,29 @@ func jobFindingSummary(m *Model, draft store.Draft) string {
 	return strings.Join(parts, " · ")
 }
 
+// draftTimedOutPaths lists files left unreviewed because the review time
+// budget ran out, so the detail view can name the timeout instead of the
+// generic incomplete-draft line.
+func draftTimedOutPaths(d store.Draft) []string {
+	var paths []string
+	for _, item := range d.Excluded {
+		if item.Reason == diff.ExclusionTimedOut {
+			paths = append(paths, item.Path)
+		}
+	}
+	return paths
+}
+
+func draftFailedPaths(d store.Draft) []string {
+	var paths []string
+	for _, item := range d.Excluded {
+		if item.Reason == diff.ExclusionAgentFailed {
+			paths = append(paths, item.Path)
+		}
+	}
+	return paths
+}
+
 func (m *Model) jobResult(c *ui.Context, attempt engine.AttemptView, data jobDraftData) {
 	pal := pal(c)
 	hasResult := attemptError(attempt) || attempt.Publish != nil || attempt.DraftID != ""
@@ -263,7 +287,7 @@ func (m *Model) jobResult(c *ui.Context, attempt engine.AttemptView, data jobDra
 			ex := explainAttemptError(attempt)
 			ui.Text(c, m.Text(ex.key)).FontSize(13).Bold().TextColor(pal.Danger)
 			if attempt.Error != "" {
-				ui.Text(c, attempt.Error).FontSize(12.5).LineHeight(1.4).TextColor(pal.Text)
+				ui.Text(c, m.attemptErrorText(attempt)).FontSize(12.5).LineHeight(1.4).TextColor(pal.Text)
 			}
 		}
 		m.attemptPublication(c, attempt)
@@ -289,8 +313,11 @@ func (m *Model) jobResult(c *ui.Context, attempt engine.AttemptView, data jobDra
 			if len(draft.IncompleteDirections) > 0 {
 				ui.Text(c, fmt.Sprintf(m.Text("jobIncompleteWarning"), strings.Join(draft.IncompleteDirections, "; "))).FontSize(12.5).LineHeight(1.4).TextColor(pal.Warning)
 			}
-			if failed := draft.FailedPaths(); len(failed) > 0 {
+			if failed := draftFailedPaths(draft); len(failed) > 0 {
 				ui.Text(c, fmt.Sprintf(m.Text("jobIncompleteFiles"), strings.Join(failed, ", "))).FontSize(12.5).LineHeight(1.4).TextColor(pal.Warning)
+			}
+			if timedOut := draftTimedOutPaths(draft); len(timedOut) > 0 {
+				ui.Text(c, fmt.Sprintf(m.Text("jobIncompleteTimedOut"), strings.Join(timedOut, ", "))).FontSize(12.5).LineHeight(1.4).TextColor(pal.Warning)
 			}
 			m.assessmentCard(c, draft)
 			if len(draft.Findings) > 0 {

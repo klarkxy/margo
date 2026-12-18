@@ -63,6 +63,7 @@ func (x RunnerExecutor) Run(ctx context.Context, cfg store.Config, a Attempt, pr
 		Timeout: a.Params.Timeout, Full: a.Params.Full,
 		Fresh: a.Params.Fresh && a.Retry == 0, Intensity: a.Params.Intensity,
 	}
+	req.MaxLines = requestMaxLines(cfg, a)
 	result, err := runner.PreparePRReview(perf.WithJob(ctx, pj), deps, req)
 	out := ExecResult{
 		Model:        result.Model,
@@ -99,6 +100,16 @@ func (x RunnerExecutor) Run(ctx context.Context, cfg store.Config, a Attempt, pr
 		MargoCPUPeak: summary.MargoCPUPeak,
 	}
 	return out
+}
+
+// requestMaxLines resolves the review-scope line limit for one attempt. Only
+// automatic reviews carry a limit; the runner never decides how a review was
+// triggered.
+func requestMaxLines(cfg store.Config, a Attempt) int {
+	if a.Trigger != policy.TriggerWatch {
+		return 0
+	}
+	return store.MaxLinesFor(cfg, store.FindRepo(cfg, a.PR.FullName()))
 }
 
 func (x RunnerExecutor) githubClient() *gh.Client {
@@ -201,7 +212,19 @@ func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow fun
 		return state.Publication{Status: "skipped", Warnings: []string{"Auto-post skipped: review eligibility could not be confirmed. The draft remains local."}}
 	}
 	if errors.Is(err, runner.ErrDraftPR) {
-		return state.Publication{Status: "skipped"}
+		// runner.Post reads the live pull before it calls AllowAutoPost, so a
+		// pull that turned draft never reaches the gate. Map it to the same
+		// reason the gate reports.
+		return state.Publication{Status: "skipped", Reason: string(policy.ReasonDraftPR)}
+	}
+	if errors.Is(err, runner.ErrRefused) {
+		text := err.Error()
+		switch {
+		case strings.Contains(text, "only open PRs can be reviewed"):
+			return state.Publication{Status: "skipped", Reason: string(policy.ReasonClosed)}
+		case strings.Contains(text, "draft is stale"):
+			return state.Publication{Status: "skipped", Reason: ReasonHeadChanged}
+		}
 	}
 	if err != nil {
 		out.Status = "failed"

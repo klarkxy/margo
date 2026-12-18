@@ -3,6 +3,9 @@ package policy
 import (
 	"context"
 	"errors"
+	"fmt"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -82,6 +85,7 @@ const (
 	ErrClassTimeout           ErrorClass = "timeout"
 	ErrClassUnverified        ErrorClass = "pr_unverified"
 	ErrClassRefused           ErrorClass = "refused"
+	ErrClassTooLarge          ErrorClass = "too_large"
 	ErrClassCanceled          ErrorClass = "canceled"
 	ErrClassInternal          ErrorClass = "internal"
 )
@@ -306,6 +310,8 @@ func analyzeSequence(seq []AttemptSummary) seqAnalysis {
 	case state.OutcomeFailed:
 		// While verification is pending Decide holds the request. A later
 		// open observation must not reset the same head/request's retry budget.
+		// too_large and refused are settled per head: the same head is not
+		// retried, and a new head is judged again.
 		if (Transient(last.ErrorClass) || last.ErrorClass == ErrClassUnverified) && last.Retry < MaxRetries {
 			next := last.Retry + 1
 			return seqAnalysis{retryPending: true, nextRetry: next, due: last.FinishedAt.Add(Backoff(next))}
@@ -672,6 +678,9 @@ func ClassifyError(err error) ErrorClass {
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, review.ErrReviewTimeout) {
 		return ErrClassTimeout
 	}
+	if errors.Is(err, runner.ErrTooLarge) {
+		return ErrClassTooLarge
+	}
 	if errors.Is(err, runner.ErrRefused) || errors.Is(err, runner.ErrUsage) {
 		return ErrClassRefused
 	}
@@ -701,6 +710,49 @@ func ClassifyError(err error) ErrorClass {
 		return ErrClassGitHubTransient
 	}
 	return ErrClassInternal
+}
+
+var tooLargeText = regexp.MustCompile(`^too_large: (\d+) lines, over the (\d+) line limit`)
+
+// ParseTooLarge reads the review-scope line count and the configured limit
+// from a too_large attempt error.
+func ParseTooLarge(text string) (lines, limit int, ok bool) {
+	m := tooLargeText.FindStringSubmatch(strings.TrimSpace(text))
+	if m == nil {
+		return 0, 0, false
+	}
+	lines, err := strconv.Atoi(m[1])
+	if err != nil {
+		return 0, 0, false
+	}
+	limit, err = strconv.Atoi(m[2])
+	if err != nil {
+		return 0, 0, false
+	}
+	return lines, limit, true
+}
+
+// tooLargeDetails holds the localized copy for a too_large result. It mirrors
+// the tray copy for the same message.
+var tooLargeDetails = map[string]string{
+	"zh": "%d 行，超过 %d 行上限",
+	"en": "%d lines, over the %d line limit",
+	"ja": "%d 行、%d 行の上限を超過",
+}
+
+// TooLargeDetail renders a too_large attempt error in lang. It reports false
+// when text is not a too_large error. An unknown language falls back to zh,
+// the default review language.
+func TooLargeDetail(text, lang string) (string, bool) {
+	lines, limit, ok := ParseTooLarge(text)
+	if !ok {
+		return "", false
+	}
+	format, known := tooLargeDetails[strings.ToLower(strings.TrimSpace(lang))]
+	if !known {
+		format = tooLargeDetails["zh"]
+	}
+	return fmt.Sprintf(format, lines, limit), true
 }
 
 func Transient(c ErrorClass) bool {

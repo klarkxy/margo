@@ -2,6 +2,7 @@ package tray
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/policy"
@@ -68,6 +69,7 @@ var errorExplanations = map[policy.ErrorClass]explanation{
 	policy.ErrClassTimeout:           {key: "errClass_timeout", primary: suggestRetry, secondary: suggestReview, secondaryLabelKey: "suggestTimeout"},
 	policy.ErrClassUnverified:        {key: "errClass_pr_unverified", primary: suggestNone},
 	policy.ErrClassRefused:           {key: "errClass_refused", primary: suggestNone},
+	policy.ErrClassTooLarge:          {key: "errClass_too_large", primary: suggestNone},
 	policy.ErrClassCanceled:          {key: "errClass_canceled", primary: suggestReviewNow},
 	policy.ErrClassInternal:          {key: "errClass_internal", primary: suggestRetry},
 }
@@ -85,6 +87,45 @@ func explainPR(view engine.PRView) (explanation, bool) {
 	}
 	ex, ok := reasonExplanations[view.Reason]
 	return ex, ok
+}
+
+// attemptErrorText renders the raw attempt error. A too_large error keeps its
+// numbers and is localized, so the UI reads "N lines, over the M line limit".
+func (m *Model) attemptErrorText(a engine.AttemptView) string {
+	if a.ErrorClass == policy.ErrClassTooLarge {
+		if lines, limit, ok := policy.ParseTooLarge(a.Error); ok {
+			return fmt.Sprintf(m.Text("errTooLargeDetail"), lines, limit)
+		}
+	}
+	return a.Error
+}
+
+// publicationReasonKeys maps the engine-side publication reason codes that
+// policy does not name to their localized keys.
+var publicationReasonKeys = map[string]string{
+	engine.ReasonShutdown:         "pubReason_shutdown",
+	engine.ReasonHeadChanged:      "pubReason_head_changed",
+	engine.ReasonDraftHandled:     "pubReason_draft_handled",
+	engine.ReasonDraftUnavailable: "pubReason_draft_unavailable",
+	engine.ReasonDraftIncomplete:  "pubReason_draft_incomplete",
+	engine.ReasonAutoPostDisabled: "pubReason_auto_post_disabled",
+	engine.ReasonScopeChanged:     "pubReason_scope_changed",
+}
+
+// publicationReasonText renders the structured reason of a deferred or
+// skipped automatic publication. A code unknown to both layers stays
+// localized as unknown instead of leaking the raw code.
+func (m *Model) publicationReasonText(reason string) string {
+	if reason == "" {
+		return ""
+	}
+	if ex, ok := reasonExplanations[policy.Reason(reason)]; ok && ex.key != "" {
+		return m.Text(ex.key)
+	}
+	if key, ok := publicationReasonKeys[reason]; ok {
+		return m.Text(key)
+	}
+	return m.Text("serviceUnknownVersion")
 }
 
 func explainAttemptError(a engine.AttemptView) explanation {

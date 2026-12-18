@@ -49,6 +49,10 @@ func publishPosted(a engine.AttemptView) bool {
 	return a.Publish != nil && a.Publish.Status == "posted"
 }
 
+func publishDeferred(a engine.AttemptView) bool {
+	return a.Publish != nil && a.Publish.Status == engine.PublicationDeferred
+}
+
 func draftOriginFor(attempt engine.AttemptView, summary store.DraftSummary) draftOrigin {
 	if publishPosted(attempt) {
 		return draftOriginUnknown
@@ -58,6 +62,9 @@ func draftOriginFor(attempt engine.AttemptView, summary store.DraftSummary) draf
 	}
 	if publishFailed(attempt) {
 		return draftOriginAutoFailed
+	}
+	if publishDeferred(attempt) {
+		return draftOriginDeferred
 	}
 	if summary.Incomplete {
 		return draftOriginIncomplete
@@ -75,6 +82,8 @@ func (m *Model) draftOriginLabel(origin draftOrigin) string {
 		return m.Text("draftOriginIncomplete")
 	case draftOriginNotPosted:
 		return m.Text("draftOriginNotPosted")
+	case draftOriginDeferred:
+		return m.Text("draftOriginDeferred")
 	}
 	return ""
 }
@@ -84,6 +93,8 @@ func draftOriginTone(origin draftOrigin) tone {
 	case draftOriginAutoFailed:
 		return toneDanger
 	case draftOriginIncomplete:
+		return toneWarning
+	case draftOriginDeferred:
 		return toneWarning
 	}
 	return toneNeutral
@@ -131,6 +142,7 @@ func closedForInbox(view engine.PRView) bool {
 
 func relevantError(view engine.PRView, resolved map[string]bool) bool {
 	if prIsClosed(view) || verifyingPR(view) || view.Last == nil || view.Last.ErrorClass == policy.ErrClassUnverified ||
+		view.Last.ErrorClass == policy.ErrClassTooLarge ||
 		view.Running != nil || view.Action == policy.ActionRun || view.Reason == policy.ReasonRetryBackoff {
 		return false
 	}
@@ -145,11 +157,13 @@ func relevantError(view engine.PRView, resolved map[string]bool) bool {
 }
 
 // A failure can need attention without another model run being appropriate.
-// Publishing recovery works on the existing draft; a refusal needs its cause fixed.
+// Publishing recovery works on the existing draft; a refusal needs its cause fixed;
+// a too_large skip is a policy decision, and a manual retry must not undo it.
 func canRetryPR(view engine.PRView) bool {
 	last := view.Last
 	return last != nil && attemptError(*last) && !publishFailed(*last) &&
-		last.ErrorClass != policy.ErrClassRefused && !prQueuedOrRetrying(view) && relevantError(view, nil)
+		last.ErrorClass != policy.ErrClassRefused && last.ErrorClass != policy.ErrClassTooLarge &&
+		!prQueuedOrRetrying(view) && relevantError(view, nil)
 }
 
 func canRetryAttempt(attempt engine.AttemptView, view engine.PRView) bool {
@@ -189,6 +203,7 @@ const (
 	draftOriginAutoFailed             // watch, Publish != nil && Status == "failed"
 	draftOriginIncomplete             // watch, not failed, summary.Incomplete
 	draftOriginNotPosted              // watch, anything else (Publish nil or "skipped" for other reasons)
+	draftOriginDeferred               // watch, Publish != nil && Status == "deferred"
 )
 
 type PRItem struct {

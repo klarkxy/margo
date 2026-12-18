@@ -126,7 +126,7 @@ func (m *Model) jumpToConfigField(key string) {
 			repoName = rest[:dot]
 			field = rest[dot+1:]
 		}
-		if field == "timeout" || field == "idle_timeout" {
+		if field == "timeout" || field == "idle_timeout" || field == "max_lines" {
 			if m.repoMoreOpen == nil {
 				m.repoMoreOpen = map[string]bool{}
 			}
@@ -149,7 +149,7 @@ func (m *Model) jumpToConfigField(key string) {
 		m.modelTab = modelsProviders
 		m.providerPaneExpanded = false
 		sub = ConfigSubModel
-	case key == "idle_timeout" || key == "timeout":
+	case key == "idle_timeout" || key == "timeout" || key == "max_lines":
 		sub = ConfigSubReview
 		if key == "idle_timeout" {
 			m.advReviewOpen = true

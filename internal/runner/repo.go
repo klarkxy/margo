@@ -78,6 +78,16 @@ var repoCloneURL = func(owner, repo string) string {
 	return "https://github.com/" + owner + "/" + repo + ".git"
 }
 
+// A first full clone of a large repository legitimately takes longer than a
+// single fetch, so it gets a wider bound of its own instead of the job timeout.
+// The low-speed settings stop a dead connection well before this deadline.
+var (
+	cloneTimeout       = 20 * time.Minute
+	cloneLowSpeedLimit = 1000
+	cloneLowSpeedTime  = 60
+	cloneWaitDelay     = 5 * time.Second
+)
+
 func CachedRepoDir(owner, repo string) (string, error) {
 	cache, err := store.CacheDir()
 	if err != nil {
@@ -161,24 +171,41 @@ func ensureCachedRepoClone(ctx context.Context, owner, repo string) (string, err
 		if err != nil {
 			return "", err
 		}
-		args := []string{"clone", repoCloneURL(owner, repo), tmp}
-		cmd, cmdErr := gitx.Command(ctx, parent, args...)
+		args := []string{
+			"-c", fmt.Sprintf("http.lowSpeedLimit=%d", cloneLowSpeedLimit),
+			"-c", fmt.Sprintf("http.lowSpeedTime=%d", cloneLowSpeedTime),
+			"clone", repoCloneURL(owner, repo), tmp,
+		}
+		cloneCtx, cancel := context.WithTimeout(ctx, cloneTimeout)
+		cmd, cmdErr := gitx.Command(cloneCtx, parent, args...)
 		if cmdErr != nil {
+			cancel()
 			_ = os.RemoveAll(tmp)
 			return "", cmdErr
 		}
-		out, runErr := perf.CombinedOutput(ctx, cmd)
+		// A killed git can leave its transport child holding the output pipes,
+		// so without a wait delay a finished context would still block here.
+		cmd.WaitDelay = cloneWaitDelay
+		out, runErr := perf.CombinedOutput(cloneCtx, cmd)
+		timedOut := ctx.Err() == nil && cloneCtx.Err() != nil
+		cancel()
 		if runErr == nil {
 			break
 		}
 		_ = os.RemoveAll(tmp)
 		message := strings.TrimSpace(string(out))
-		if attempt == 0 && ctx.Err() == nil && gitx.IsAuthFailure(message) {
+		if attempt == 0 && !timedOut && gitx.IsAuthFailure(message) {
 			gitx.InvalidateCloneTokenCache()
 			continue
 		}
 		if message == "" {
 			message = runErr.Error()
+		}
+		if timedOut {
+			// Report the clone's own deadline as transient without carrying the
+			// context.DeadlineExceeded sentinel, which the policy layer treats
+			// as a job timeout that must not be retried.
+			return "", &gitx.TransientError{Err: fmt.Errorf("git clone %s/%s: timed out after %s (credentials come from gh; run gh auth login or gh auth setup-git for private repositories)", owner, repo, cloneTimeout)}
 		}
 		cloneErr := fmt.Errorf("git clone %s/%s: %s (credentials come from gh; run gh auth login or gh auth setup-git for private repositories)", owner, repo, message)
 		if ctx.Err() == nil && gitx.IsTransientOutput(message) {

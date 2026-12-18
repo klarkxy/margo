@@ -75,7 +75,7 @@ func runJobs(args []string) int {
 		if *asJSON {
 			return writeJobJSON(attempt, 0)
 		}
-		printAttemptDetail(attempt)
+		printAttemptDetail(attempt, cliLanguage())
 		return 0
 	}
 	attempts, err := client.Attempts(ctx, 50, "")
@@ -123,9 +123,9 @@ func emptyDash(s string) string {
 	return s
 }
 
-func printAttemptDetail(a engine.AttemptView) {
+func printAttemptDetail(a engine.AttemptView, lang string) {
 	fmt.Printf("ID: %s\nPR: %s\nHead: %s\nTrigger: %s\nRetry: %d\nOutcome: %s\nStage: %s\nModel: %s\nModel source: %s\nDraft: %s\nLog dir: %s\nError: %s\n",
-		a.ID, a.PR, emptyDash(a.Head), a.Trigger, a.Retry, emptyDash(a.Outcome), emptyDash(a.Stage), emptyDash(a.Model), emptyDash(a.ModelSource), emptyDash(a.DraftID), emptyDash(a.LogDir), emptyDash(a.Error))
+		a.ID, a.PR, emptyDash(a.Head), a.Trigger, a.Retry, emptyDash(a.Outcome), emptyDash(a.Stage), emptyDash(a.Model), emptyDash(a.ModelSource), emptyDash(a.DraftID), emptyDash(a.LogDir), emptyDash(attemptErrorText(a, lang)))
 	if !a.StartedAt.IsZero() {
 		fmt.Printf("Started: %s\n", formatAttemptTime(a.StartedAt, attemptTimeLocation()))
 	}
@@ -140,14 +140,24 @@ func printAttemptDetail(a engine.AttemptView) {
 		fmt.Printf("Local CPU: subprocesses %.1fs (%d started, peak %d), tools %.1fs (%d calls)\n",
 			float64(a.Perf.SubprocCPUMs)/1000, a.Perf.Subprocs, a.Perf.PeakSubprocs, float64(a.Perf.ToolMs)/1000, a.Perf.ToolCalls)
 	}
-	if a.Publish != nil {
-		fmt.Printf("Publish status: %s\n", a.Publish.Status)
-		if a.Publish.Error != "" {
-			fmt.Printf("Publish error: %s\n", a.Publish.Error)
-		}
-		for _, warning := range a.Publish.Warnings {
-			fmt.Printf("Publish warning: %s\n", warning)
-		}
+	printPublication(a)
+}
+
+// printPublication writes the publication outcome, including the structured
+// reason that decided a deferred or skipped automatic publication.
+func printPublication(a engine.AttemptView) {
+	if a.Publish == nil {
+		return
+	}
+	fmt.Printf("Publish status: %s\n", a.Publish.Status)
+	if a.Publish.Reason != "" {
+		fmt.Printf("Publish reason: %s\n", a.Publish.Reason)
+	}
+	if a.Publish.Error != "" {
+		fmt.Printf("Publish error: %s\n", a.Publish.Error)
+	}
+	for _, warning := range a.Publish.Warnings {
+		fmt.Printf("Publish warning: %s\n", warning)
 	}
 }
 
@@ -278,17 +288,9 @@ func runJobsActionContext(ctx context.Context, action string, args []string) int
 		}{attempt, nextStep}, code)
 	}
 	fmt.Printf("Attempt %s %s\n", id, emptyDash(attempt.Outcome))
-	if attempt.Publish != nil {
-		fmt.Printf("Publish status: %s\n", attempt.Publish.Status)
-		if attempt.Publish.Error != "" {
-			fmt.Printf("Publish error: %s\n", attempt.Publish.Error)
-		}
-		for _, warning := range attempt.Publish.Warnings {
-			fmt.Printf("Publish warning: %s\n", warning)
-		}
-	}
+	printPublication(attempt)
 	if attempt.Error != "" {
-		fmt.Fprintf(os.Stderr, "Error: %s\n", attempt.Error)
+		fmt.Fprintf(os.Stderr, "Error: %s\n", attemptErrorText(attempt, cliLanguage()))
 	}
 	if nextStep != "" {
 		fmt.Printf("Draft: %s\nNext: %s\n", attempt.DraftID, nextStep)

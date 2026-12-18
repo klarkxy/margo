@@ -89,6 +89,7 @@ func TestExplanationTablesCoverPolicyStatesInAllLanguages(t *testing.T) {
 		{policy.ErrClassRefused, "当前无法执行该审查请求（例如 PR 已关闭、无仓库权限或参数无效）。"},
 		{policy.ErrClassCanceled, "审查已取消。"},
 		{policy.ErrClassInternal, "Margo 内部出错。可以重试，反复出现请查看日志。"},
+		{policy.ErrClassTooLarge, "审查范围超过行数上限，本次自动审查已跳过。"},
 	}
 	if len(errorExplanations) != len(classes) {
 		t.Fatalf("error explanation count = %d, want %d", len(errorExplanations), len(classes))

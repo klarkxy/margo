@@ -49,6 +49,8 @@ func run(ctx context.Context, logw io.Writer, newGitHub func(context.Context, st
 		return ErrAlreadyRunning
 	}
 	defer lock.Unlock()
+	logw, closeLog := openServeLog(logw, serveLogPath(stateDir), maxServeLogBytes)
+	defer closeLog()
 	cfg, startupRevision, err := store.LoadConfigRevision()
 	if err != nil {
 		return fmt.Errorf("load startup config: %w", err)

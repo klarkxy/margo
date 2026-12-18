@@ -1,6 +1,7 @@
 package tray
 
 import (
+	"fmt"
 	"slices"
 	"testing"
 
@@ -267,11 +268,28 @@ func TestJobDetailNamesFilesThatMadeDraftIncomplete(t *testing.T) {
 		{Path: "big.bin", Reason: diff.ExclusionSizeLimit},
 	}
 	_, v := openDraftJobDetail(t, "en", testAttempt("job-excluded", "o/r", 7, state.OutcomeSucceeded), d)
-	if want := "Incomplete draft, files not reviewed: pkg/a.go, pkg/b.go"; !slices.Contains(v.Texts(), want) {
+	if want := "Incomplete draft, files not reviewed: pkg/a.go"; !slices.Contains(v.Texts(), want) {
 		t.Fatalf("incomplete warning is not %q: %q", want, v.Texts())
+	}
+	if want := "Incomplete draft, files not reviewed because the review timed out: pkg/b.go"; !slices.Contains(v.Texts(), want) {
+		t.Fatalf("timeout warning is not %q: %q", want, v.Texts())
 	}
 	if v.HasText("Incomplete draft: ") {
 		t.Fatalf("empty directions warning shown: %q", v.Texts())
+	}
+}
+
+func TestJobDetailTimeoutWarningInEveryLanguage(t *testing.T) {
+	d := draft("draft-timed-out")
+	d.Excluded = []store.DraftExcluded{{Path: "pkg/b.go", Reason: diff.ExclusionTimedOut}}
+	for _, language := range []string{"zh", "en", "ja"} {
+		m, v := openDraftJobDetail(t, language, testAttempt("job-timed-out-"+language, "o/r", 7, state.OutcomeSucceeded), d)
+		if want := fmt.Sprintf(m.Text("jobIncompleteTimedOut"), "pkg/b.go"); !slices.Contains(v.Texts(), want) {
+			t.Fatalf("%s: timeout warning is not %q: %q", language, want, v.Texts())
+		}
+		if v.HasText(fmt.Sprintf(m.Text("jobIncompleteFiles"), "pkg/b.go")) {
+			t.Fatalf("%s: timed-out file also listed as a plain failure: %q", language, v.Texts())
+		}
 	}
 }
 

@@ -100,6 +100,12 @@ func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
 	add("timeout", duration(run.Timeout, "no limit"), run.TimeoutSource, run.TimeoutExplicit)
 	add("idle_timeout", duration(run.IdleTimeout, "no limit"), run.IdleSource, run.IdleExplicit)
 
+	maxLines := "unlimited"
+	if run.MaxLines > 0 {
+		maxLines = strconv.Itoa(run.MaxLines)
+	}
+	add("max_lines", maxLines, run.MaxLinesSource, run.MaxLinesExplicit)
+
 	add("language", run.Language, run.LanguageSource, run.LanguageExplicit)
 
 	watch, err := ResolveWatch(cfg)
