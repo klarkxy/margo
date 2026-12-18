@@ -170,6 +170,7 @@ func TestManualRowEditorRestoresPastedDraftOnNavigation(t *testing.T) {
 		t.Run(action, func(t *testing.T) {
 			m, client := manualTestModel(t)
 			other := testPRView("o/r", 8)
+			other.Request = &state.Request{Via: "tray"}
 			client.prs = append(client.prs, other)
 			if _, err := m.Refresh(t.Context()); err != nil {
 				t.Fatal(err)

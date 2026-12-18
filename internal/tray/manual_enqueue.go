@@ -24,13 +24,25 @@ type manualInput struct {
 }
 
 func (m *Model) openManualOverrides(item PRItem) {
-	if m.enqueueAdvOpen || m.manualEnqueueBusy() {
+	if m.manualEnqueueBusy() {
 		return
 	}
-	m.setManualReviewOpen(true)
-	draft := m.manualInput
-	m.suspendedInput = &draft
+	// Keep the user's own draft aside while a row editor temporarily uses the
+	// same panel, even when the link editor was already open.
+	if m.suspendedInput == nil {
+		draft := m.manualInput
+		m.suspendedInput = &draft
+	}
+	m.enqueueAdvOpen = true
+	m.enqueueFormSession++
+	m.enqueueFormError = nil
+	m.enqueueSuccess = ""
+	m.enqueueRepeatAllowed = false
+	m.enqueueOverridesOpen = true
 	m.manualInput = manualInput{enqueuePR: prRef(item.Repo, item.Number), enqueueOverridesOpen: true}
+	m.mu.Lock()
+	m.activePage = PageRuns
+	m.mu.Unlock()
 }
 
 type manualEnqueueForm struct {
@@ -73,6 +85,11 @@ func (m *Model) setManualReviewOpen(open bool) {
 	m.enqueueFormError = nil
 	m.enqueueSuccess = ""
 	m.enqueueRepeatAllowed = false
+	if open {
+		m.mu.Lock()
+		m.activePage = PageRuns
+		m.mu.Unlock()
+	}
 }
 
 func (m *Model) manualEnqueueEdited() {

@@ -31,13 +31,13 @@ func TestSectionNavigationRestoresTabsAndHonorsShortcuts(t *testing.T) {
 	click("uLocalResources")
 	click("navWorkbench")
 	click("wbModePRs")
-	click("wbModeJobs")
-	if m.destination() != navReviews || m.WBMode() != wbModeJobs || !v.HasText(m.Text("wbModePRs")) {
-		t.Fatal("runs should stay inside the review workspace")
+	click("navRuns")
+	if m.destination() != navRuns || m.ActivePage() != PageRuns {
+		t.Fatal("runs should be their own primary destination")
 	}
 	click("navWorkbench")
-	if m.destination() != navReviews || m.WBMode() != wbModeJobs {
-		t.Fatal("review navigation lost the runs mode")
+	if m.destination() != navReviews || m.WBMode() != wbModePRs || !v.HasText(m.Text("wbModePRs")) {
+		t.Fatal("review navigation lost the selected PR mode")
 	}
 	click("navTelemetry")
 	if m.telemetryTab != telemetryResources {

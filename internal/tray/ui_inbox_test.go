@@ -189,7 +189,7 @@ func TestUIInboxMixedStates(t *testing.T) {
 		t.Fatalf("tray tooltip count does not match the inbox set: %q", got)
 	}
 	status, _, _, _, _, _ := m.Snapshot()
-	nav := ui.NewTester(func(c *ui.Context) { m.primaryNav(c, m.Groups(), status.RepoAccess, 44) }, 800, 90)
+	nav := ui.NewTester(func(c *ui.Context) { m.primaryNav(c, m.Groups(), status.RepoAccess, 0, 44) }, 800, 90)
 	if got := exactTextCount(nav.Texts(), "3"); got != 1 {
 		t.Fatalf("title-bar attention count 3 appears %d times: %q", got, nav.Texts())
 	}

@@ -135,10 +135,11 @@ func (m *Model) View(c *ui.Context) {
 	}
 	colors := paletteFor(dark)
 
+	activeRuns := activeRunCount(attempts, prs)
 	ui.Themed(c, uiTheme(dark)).Fill().Background(colors.Canvas).Children(func() {
 		ui.Column(c).Fill().Children(func() {
-			m.topBar(c, status, online, offlineLabel, allGroups)
-			m.compactNavRow(c, allGroups, status.RepoAccess)
+			m.topBar(c, status, online, offlineLabel, allGroups, activeRuns)
+			m.compactNavRow(c, allGroups, status.RepoAccess, activeRuns)
 			warnings := m.refreshWarningMessages(online, refresh)
 			if online {
 				if warning := m.serviceVersionWarning(status); warning != "" {
@@ -149,10 +150,12 @@ func (m *Model) View(c *ui.Context) {
 			m.sectionTabs(c)
 			m.beginCfgFieldsFrame()
 			page := m.ActivePage()
-			if page != PageWorkbench {
+			if page != PageRuns {
 				m.setManualReviewOpen(false)
 			}
 			switch page {
+			case PageRuns:
+				m.runsPage(c, attempts, prs, allGroups, drafts)
 			case PageRepos:
 				m.reposPage(c)
 			case PageTelemetry:
@@ -171,7 +174,7 @@ func (m *Model) View(c *ui.Context) {
 	})
 }
 
-func (m *Model) topBar(c *ui.Context, status api.Status, online bool, offlineLabel string, groups []RepoGroup) {
+func (m *Model) topBar(c *ui.Context, status api.Status, online bool, offlineLabel string, groups []RepoGroup, activeRuns int) {
 	colors := pal(c)
 	width, _ := c.Size()
 	compact := width < compactWidth
@@ -200,7 +203,7 @@ func (m *Model) topBar(c *ui.Context, status api.Status, online bool, offlineLab
 
 			if !compact {
 				ui.Box(c).Width(10).Shrink(0)
-				m.primaryNav(c, groups, status.RepoAccess, 44)
+				m.primaryNav(c, groups, status.RepoAccess, activeRuns, 44)
 			}
 
 			ui.Spacer(c)
@@ -224,7 +227,7 @@ func (m *Model) topBar(c *ui.Context, status api.Status, online bool, offlineLab
 		})
 }
 
-func (m *Model) compactNavRow(c *ui.Context, groups []RepoGroup, access []gh.RepoAccess) {
+func (m *Model) compactNavRow(c *ui.Context, groups []RepoGroup, access []gh.RepoAccess, activeRuns int) {
 	width, _ := c.Size()
 	if width >= compactWidth {
 		return
@@ -235,11 +238,11 @@ func (m *Model) compactNavRow(c *ui.Context, groups []RepoGroup, access []gh.Rep
 		PaddingX(8).
 		Shrink(0).
 		Children(func() {
-			m.primaryNav(c, groups, access, 38)
+			m.primaryNav(c, groups, access, activeRuns, 38)
 		})
 }
 
-func (m *Model) primaryNav(c *ui.Context, groups []RepoGroup, access []gh.RepoAccess, barHeight float32) {
+func (m *Model) primaryNav(c *ui.Context, groups []RepoGroup, access []gh.RepoAccess, activeRuns int, barHeight float32) {
 	colors := pal(c)
 	wbBadge := len(attentionItems(groups, access))
 	items := []struct {
@@ -247,6 +250,7 @@ func (m *Model) primaryNav(c *ui.Context, groups []RepoGroup, access []gh.RepoAc
 		badge int
 	}{
 		{m.Text("navWorkbench"), wbBadge},
+		{m.Text("navRuns"), activeRuns},
 		{m.Text("navRepos"), 0},
 		{m.Text("subModel"), 0},
 		{m.Text("navTelemetry"), 0},
@@ -701,14 +705,9 @@ func (m *Model) sidebar(c *ui.Context, attempts []engine.AttemptView, prs []engi
 		Padding(20, 24).
 		Gap(10).
 		Children(func() {
-			m.workbenchTabs(c, len(attention), activeRunCount(attempts, prs))
+			m.workbenchTabs(c, len(attention))
 			if m.WBMode() == wbModeInbox {
 				filtered = m.sidebarInbox(c, attention, prs, guide)
-				return
-			}
-			if m.WBMode() == wbModeJobs {
-				filtered = allGroups
-				m.jobsQueue(c, attempts, prs, allGroups, resolvedDrafts(drafts))
 				return
 			}
 			query, filter := m.searchQuery, m.filterTab

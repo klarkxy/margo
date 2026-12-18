@@ -60,6 +60,9 @@ func (m *Model) detail(c *ui.Context, allGroups, filtered []RepoGroup) {
 					}
 				}
 
+				if target == nil && m.ActivePage() == PageRuns && item.Repo != "" {
+					ui.Text(c, m.Text("jobPROverview")).FontSize(layoutMetaSize).Bold().TextColor(pal.TextMuted)
+				}
 				if target == nil && m.WBMode() == wbModeInbox {
 					m.previousReceipt(c, item)
 				}
@@ -300,6 +303,7 @@ func (m *Model) manualActions(c *ui.Context, item PRItem, label string) {
 		}
 		if uiButtonSmall(c, m.Text("manualAdjust"), btnQuiet).Disabled(m.manualEnqueueBusy()).Clicked() {
 			m.openManualOverrides(item)
+			c.Invalidate()
 		}
 	})
 }

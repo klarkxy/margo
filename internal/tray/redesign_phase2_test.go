@@ -20,7 +20,7 @@ func TestWorkbenchTabsKeepManualReviewOnHeaderRow(t *testing.T) {
 	m := &Model{status: api.Status{Language: "zh"}}
 	view := ui.NewTester(func(c *ui.Context) {
 		ui.Column(c).Fill().Padding(20, 24).Children(func() {
-			m.workbenchTabs(c, 3, 2)
+			m.workbenchTabs(c, 3)
 		})
 	}, 380, 90)
 	firstTab := fmt.Sprintf(m.Text("wbModeInbox"), 3)
@@ -71,19 +71,18 @@ func TestRunRecordRowsUseThreeLineLayout(t *testing.T) {
 	if !ok {
 		t.Fatalf("title line missing: %q", view.Texts())
 	}
-	meta := start.Local().Format("01-02 15:04") + " · 1m30s"
-	metaRect, ok := view.Find(meta)
+	summary := m.Text(explainAttemptError(attempt).key) + " · raw failure"
+	summaryRect, ok := view.Find(summary)
 	if !ok {
-		t.Fatalf("joined meta line %q missing: %q", meta, view.Texts())
+		t.Fatalf("failure summary line %q missing: %q", summary, view.Texts())
 	}
-	rawRect, ok := view.Find("raw failure")
-	if !ok {
-		t.Fatalf("raw error line missing: %q", view.Texts())
+	if view.HasText(" · 1m30s") || strings.Contains(strings.Join(view.Texts(), "\n"), "1m30s") {
+		t.Fatalf("failed run row mixed timing meta with its failure summary: %q", view.Texts())
 	}
-	if titleRect.Y <= statusRect.Y || metaRect.Y <= titleRect.Y || rawRect.Y <= metaRect.Y {
-		t.Fatalf("run record lines out of order: status=%+v title=%+v meta=%+v raw=%+v", statusRect, titleRect, metaRect, rawRect)
+	if titleRect.Y <= statusRect.Y || summaryRect.Y <= titleRect.Y {
+		t.Fatalf("run record lines out of order: status=%+v title=%+v summary=%+v", statusRect, titleRect, summaryRect)
 	}
-	retry, ok := view.AccessByRole(ui.RoleButton, m.Text("retry"))
+	retry, ok := view.AccessByRole(ui.RoleButton, m.Text("jobRetryShort"))
 	if !ok {
 		t.Fatalf("retry action missing: %q", view.Texts())
 	}

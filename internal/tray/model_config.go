@@ -521,10 +521,7 @@ func (m *Model) WBMode() int {
 
 func (m *Model) SetWBMode(mode int) {
 	m.mu.Lock()
-	m.wbMode = max(0, min(wbModeJobs, mode))
-	if m.wbMode == wbModeJobs {
-		m.notification = m.notification.prOnly()
-	}
+	m.wbMode = max(0, min(wbModePRs, mode))
 	m.mu.Unlock()
 }
 
