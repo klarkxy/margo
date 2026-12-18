@@ -113,7 +113,7 @@ func (m *Model) configChangeObject(key string) string {
 	case "concurrency", "watch.interval", "watch.debounce", "watch.job_timeout",
 		"watch.limits.per_hour", "watch.limits.per_day", "watch.limits.tokens_per_day", "watch.wait_for_checks":
 		return m.Text("subPolling")
-	case "watch.auto_post":
+	case "inline_min_severity", "watch.auto_post":
 		return m.Text("cfgObjectPublish")
 	case "watch.owners", "watch.authors", "watch.who":
 		return m.Text("cfgReposSec")

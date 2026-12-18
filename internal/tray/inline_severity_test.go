@@ -1,10 +1,12 @@
 package tray
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/finding"
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -121,4 +123,109 @@ func TestFindingCardMarksFoldedFindings(t *testing.T) {
 	if got := exactTextCount(render(draft, false), m.Text("findingFolded")); got != 0 {
 		t.Fatalf("published snapshot with info threshold showed %d folded badges", got)
 	}
+}
+
+func TestInlineMinSeverityRepositoryCopyAndPendingObject(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Model = "m"
+	cfg.Repos = []store.RepoConfig{{
+		Name: "org/source", Watch: true, WatchMode: store.RepoWatchInclude,
+		InlineMinSeverity: store.InlineMinSeverityHigh, AutoPost: boolPtr(true),
+	}}
+	m, _ := phaseBFixture(t, cfg)
+
+	if !hasCopyableReviewSettings(m.cfgForm.Repos[0]) {
+		t.Fatal("repository with only inline_min_severity is not copyable")
+	}
+	sources := m.copyableRepoSources("org/new")
+	if len(sources) != 1 || sources[0].Name != "org/source" || sources[0].InlineMinSeverity != store.InlineMinSeverityHigh {
+		t.Fatalf("copyable sources = %+v", sources)
+	}
+	m.cfgForm.NewRepoName = "org/new"
+	m.cfgForm.NewRepoMode = 1
+	if err := m.addRepoFromSource(sources[0]); err != nil {
+		t.Fatal(err)
+	}
+	copied := findRepoConfig(m.cfgForm.Repos, "org/new")
+	if copied == nil || copied.InlineMinSeverity != store.InlineMinSeverityHigh {
+		t.Fatalf("copied repository dropped inline_min_severity: %+v", copied)
+	}
+	if copied.AutoPost != nil {
+		t.Fatalf("copied repository kept auto_post override: %+v", *copied.AutoPost)
+	}
+
+	base := newConfigForm(m.cfgBase)
+	if got := m.configChange("inline_min_severity", &base).object; got != m.Text("cfgObjectPublish") {
+		t.Fatalf("global inline_min_severity pending object = %q, want Publish", got)
+	}
+}
+
+func TestInlineMinSeverityConflictResolutionSummary(t *testing.T) {
+	t.Run("selected threshold keeps source and diff", func(t *testing.T) {
+		cfg := store.Config{Repos: []store.RepoConfig{
+			{Name: "Org/App", Model: "model-a", Effort: "high", InlineMinSeverity: store.InlineMinSeverityHigh, WatchMode: store.RepoWatchInclude},
+			{Name: "org/app", Model: "model-b", Effort: "low", InlineMinSeverity: store.InlineMinSeverityMedium, WatchMode: store.RepoWatchExclude},
+		}}
+		m := NewModel(&fakeClient{status: api.Status{Language: "en"}})
+		m.cfgForm = newConfigForm(cfg)
+		var action func()
+		v := ui.NewTester(func(c *ui.Context) {
+			if next := m.conflictEditor(c, pal(c), "org/app", []int{0, 1}); next != nil {
+				action = next
+			}
+		}, 980, 800)
+		texts := strings.Join(v.Texts(), " | ")
+		if !strings.Contains(texts, "inline_min_severity") || !strings.Contains(texts, `[0] "high"`) || !strings.Contains(texts, `[1] "medium"`) {
+			t.Fatalf("conflict editor missing inline_min_severity candidates: %q", texts)
+		}
+		for _, label := range []string{`[1] "org/app"`, `[1] "exclude"`, `[1] "model-b"`, `[1] "low"`, `[1] "medium"`} {
+			if err := v.Click(label); err != nil {
+				t.Fatalf("select %q: %v", label, err)
+			}
+			v.Frame()
+		}
+		if choice := m.repositoryChoices("org/app"); choice.InlineMinSeverity != 2 {
+			t.Fatalf("inline_min_severity selection = %d, want 2 (%+v)", choice.InlineMinSeverity, *choice)
+		}
+		if err := v.Click(m.Text("repoResolve")); err != nil {
+			t.Fatal(err)
+		}
+		v.Frame()
+		if action == nil {
+			t.Fatal("resolve action missing")
+		}
+		action()
+		if len(m.cfgForm.Repos) != 1 || m.cfgForm.Repos[0].InlineMinSeverity != store.InlineMinSeverityMedium {
+			t.Fatalf("resolved threshold = %+v", m.cfgForm.Repos)
+		}
+		res, ok := m.repoResolutions["org/app"]
+		if !ok || res.Sources["inline_min_severity"] != 1 || !res.Diffs["inline_min_severity"] {
+			t.Fatalf("resolution sources=%v diffs=%v, want source [1] and diff", res.Sources, res.Diffs)
+		}
+		summary := m.repoResolutionSummary(res)
+		if !strings.Contains(summary, m.Text("inlineMinSeverityLabel")) || !strings.Contains(summary, m.severityText(finding.SeverityMedium)) ||
+			!strings.Contains(summary, fmt.Sprintf(m.Text("repoSourceLabel"), 1)) {
+			t.Fatalf("pending summary missing inline_min_severity: %q", summary)
+		}
+	})
+	t.Run("selected inherit still listed in pending summary", func(t *testing.T) {
+		cfg := store.Config{Repos: []store.RepoConfig{
+			{Name: "org/app", InlineMinSeverity: store.InlineMinSeverityHigh},
+			{Name: "org/app"},
+		}}
+		m := NewModel(&fakeClient{status: api.Status{Language: "en"}})
+		m.cfgForm = newConfigForm(cfg)
+		m.resolveRepoConflict([]int{0, 1}, repoChoices{Name: 1, Mode: 1, Model: 1, Effort: 1, InlineMinSeverity: 2})
+		if len(m.cfgForm.Repos) != 1 || m.cfgForm.Repos[0].InlineMinSeverity != "" {
+			t.Fatalf("resolved threshold = %+v", m.cfgForm.Repos)
+		}
+		res := m.repoResolutions["org/app"]
+		if res.Sources["inline_min_severity"] != 1 || !res.Diffs["inline_min_severity"] {
+			t.Fatalf("resolution sources=%v diffs=%v, want source [1] and diff", res.Sources, res.Diffs)
+		}
+		summary := m.repoResolutionSummary(res)
+		if !strings.Contains(summary, m.Text("inlineMinSeverityLabel")+"=—") || !strings.Contains(summary, fmt.Sprintf(m.Text("repoSourceLabel"), 1)) {
+			t.Fatalf("pending summary missing cleared threshold: %q", summary)
+		}
+	})
 }

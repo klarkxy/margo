@@ -349,6 +349,11 @@ func (m *Model) repoResolutionSummary(res repoResolution) string {
 	if cfg.MaxLines > 0 {
 		add("max_lines", m.Text("qMaxLines"), intToStr(cfg.MaxLines))
 	}
+	inlineSeverity := cfg.InlineMinSeverity
+	if inlineSeverity != "" {
+		inlineSeverity = m.inlineMinSeverityLabel(inlineSeverity)
+	}
+	add("inline_min_severity", m.Text("inlineMinSeverityLabel"), inlineSeverity)
 	if cfg.AutoPost != nil {
 		val := m.Text("followDefault")
 		if *cfg.AutoPost {
@@ -391,7 +396,8 @@ func (m *Model) resolveRepoConflict(ids []int, choice repoChoices) {
 		"name": pick(choice.Name), "watch": pick(choice.Mode), "model": pick(choice.Model), "effort": pick(choice.Effort),
 		"intensity": pick(choice.Intensity), "plan": pick(choice.Plan), "timeout": pick(choice.Timeout),
 		"idle_timeout": pick(choice.IdleTimeout), "language": pick(choice.Language), "tokens_per_day": pick(choice.TokensPerDay),
-		"max_lines": pick(choice.MaxLines), "auto_post": pick(choice.AutoPost),
+		"max_lines": pick(choice.MaxLines), "inline_min_severity": pick(choice.InlineMinSeverity),
+		"auto_post": pick(choice.AutoPost),
 	}
 	fieldValue := func(id int, key string) string {
 		rr := repos[id]
@@ -418,6 +424,8 @@ func (m *Model) resolveRepoConflict(ids []int, choice repoChoices) {
 			return fmt.Sprintf("%d", rr.TokensPerDay)
 		case "max_lines":
 			return intToStr(rr.MaxLines)
+		case "inline_min_severity":
+			return rr.InlineMinSeverity
 		case "auto_post":
 			if rr.AutoPost == nil {
 				return "inherit"
