@@ -296,6 +296,7 @@ type Model struct {
 	repoQuery            string
 	inventoryFilter      int
 	removeRepo           *store.RepoConfig
+	legacyNoticesOpen    bool
 	repoShortcutQuery    bool
 	filterTab            int
 	wbMode               int
@@ -357,6 +358,8 @@ type Model struct {
 	focusConfigKey    string
 	advReviewOpen     bool
 	advPollingOpen    bool
+	warningsOpen      bool
+	statusHealthOpen  bool
 	confirmAutoPost   *autoPostConfirmation
 
 	confirmation       *publishConfirmation

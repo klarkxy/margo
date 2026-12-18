@@ -562,6 +562,7 @@ func (m *Model) JumpToLimits() {
 	m.mu.Lock()
 	m.activePage = PageConfig
 	m.cfgSubPage = ConfigSubPolling
+	m.lastSettingsSub = ConfigSubPolling
 	m.mu.Unlock()
 	if m.Redraw != nil {
 		m.Redraw()
@@ -572,7 +573,7 @@ func (m *Model) JumpToModelSettings() {
 	m.mu.Lock()
 	m.activePage = PageConfig
 	if m.cfgSubPage != ConfigSubModel {
-		m.lastSettingsSub = m.cfgSubPage
+		m.lastSettingsSub = m.clampSettingsSubLocked(m.cfgSubPage)
 	}
 	m.cfgSubPage = ConfigSubModel
 	m.modelTab = modelsProviders
@@ -586,6 +587,7 @@ func (m *Model) JumpToReviewSettings() {
 	m.mu.Lock()
 	m.activePage = PageConfig
 	m.cfgSubPage = ConfigSubReview
+	m.lastSettingsSub = ConfigSubReview
 	m.mu.Unlock()
 	if m.Redraw != nil {
 		m.Redraw()
@@ -596,6 +598,7 @@ func (m *Model) JumpToPublishSettings() {
 	m.mu.Lock()
 	m.activePage = PageConfig
 	m.cfgSubPage = ConfigSubPublish
+	m.lastSettingsSub = ConfigSubPublish
 	m.mu.Unlock()
 	if m.Redraw != nil {
 		m.Redraw()

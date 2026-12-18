@@ -56,6 +56,19 @@ func init() {
 		"noticeLegacyPathOnlyRepo": {"%s 只按本地路径 %s 配置，已不再生效，其中的模型和力度设置也不会应用。请用 owner/repo 重新添加。", "%s was identified only by the local path %s and no longer applies; its model and effort settings are ignored. Add the repository again as owner/repo.", "%s はローカルパス %s のみで設定されているため無効になり、モデルと推論量の設定も適用されません。owner/repo で追加し直してください。"},
 		"noticeRoutePathPattern":   {"路由规则 %s 中的 %s 是本地路径，只对命令行本地审查生效，不会匹配 PR 审查。", "Route pattern %s (%s) is a local path. It applies only to local CLI reviews, not PR reviews.", "ルート %s のパターン %s はローカルパスのため、CLI のローカルレビューにのみ適用され、PR レビューには一致しません。"},
 		"noticeInvalidRepoPattern": {"路由规则 %s 中的 %s 不是有效的仓库模式。请改为 owner/repo 或 owner/*。", "Route pattern %s (%s) is not a valid repository pattern. Use owner/repo or owner/*.", "ルート %s のパターン %s は有効なリポジトリパターンではありません。owner/repo または owner/* を指定してください。"},
+		"legacyNoticesFold":        {"%d 条旧本地路径提示", "%d legacy local-path notices", "旧ローカルパスの通知 %d 件"},
+		"noticeRepairAdd":          {"用 owner/repo 重新添加", "Add again as owner/repo", "owner/repo で追加し直す"},
+		"noticeRepairRoutes":       {"编辑路由规则", "Edit routing rules", "ルート設定を編集"},
+
+		"discoveryColRepo":        {"仓库", "Repository", "リポジトリ"},
+		"discoveryColSource":      {"来源", "Source", "取得元"},
+		"discoveryColScan":        {"扫描", "Scan", "スキャン"},
+		"discoveryColOpen":        {"开放 PR", "Open PRs", "オープン PR"},
+		"discoveryScanSuccess":    {"本轮成功", "Scanned", "今回成功"},
+		"discoveryScanOutOfScope": {"范围外", "Out of scope", "範囲外"},
+		"discoveryPreviewRows":    {"预览行 %d（尚未同步到服务）", "%d preview rows (not yet saved to the service)", "プレビュー行 %d 件（まだサービスに同期されていません）"},
+		"discoveryPreviewTag":     {"预览", "Preview", "プレビュー"},
+		"discoveryExpand":         {"展开", "Expand", "展開"},
 	} {
 		for i, lang := range []string{"zh", "en", "ja"} {
 			stringTable[lang][key] = labels[i]

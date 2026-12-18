@@ -164,9 +164,11 @@ func (m *Model) repoScopeSummary() string {
 
 func (m *Model) pickerScope(c *ui.Context, pal palette) {
 	ui.Text(c, m.repoScopeSummary()).FontSize(12).TextColor(pal.TextMuted)
-	if uiButtonSmall(c, m.Text("pickerEditScope"), btnSecondary).Clicked() {
-		m.repoTab = reposScope
-	}
+	ui.Row(c).Children(func() {
+		if uiButtonSmall(c, m.Text("pickerEditScope"), btnSecondary).Clicked() {
+			m.repoTab = reposScope
+		}
+	})
 }
 
 func (m *Model) repositoryCandidates(c *ui.Context, pal palette, d discoveryRead) {

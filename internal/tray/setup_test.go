@@ -189,7 +189,7 @@ func TestSetupChecklistHiddenWhenAllDone(t *testing.T) {
 	m.configSnap.ActiveGitHubUser = "octocat"
 	m.metrics = api.Metrics{Doctor: passingDoctorResults()}
 
-	tester := ui.NewTester(func(c *ui.Context) { m.sidebarInbox(c, nil, nil) }, 420, 360)
+	tester := ui.NewTester(func(c *ui.Context) { m.sidebarInbox(c, nil, nil, m.setupGuide()) }, 420, 360)
 	if tester.HasText("初始配置") {
 		t.Fatal("setup checklist visible when every step is done")
 	}
@@ -205,10 +205,11 @@ func TestSetupChecklistRendersAndNavigates(t *testing.T) {
 	if _, err := m.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	tester := ui.NewTester(func(c *ui.Context) { m.sidebarInbox(c, nil, nil) }, 420, 520)
+	m.SetActivePage(PageWorkbench)
+	tester := ui.NewTester(m.View, 480, 750)
 	for _, text := range []string{"初始配置", "1  默认模型", "2  审查范围", "3  发布方式", "仅手动", "选择仓库", "保留草稿", "待确认", "未完成"} {
 		if !tester.HasText(text) {
-			t.Fatalf("setup checklist missing %q", text)
+			t.Fatalf("setup guide missing %q", text)
 		}
 	}
 	if err := tester.Click("检查模型设置"); err != nil {
@@ -235,7 +236,8 @@ func TestSetupChecklistPublishAndRepoNavigation(t *testing.T) {
 			if _, err := m.Refresh(t.Context()); err != nil {
 				t.Fatal(err)
 			}
-			tester := ui.NewTester(func(c *ui.Context) { m.sidebarInbox(c, nil, nil) }, 420, 700)
+			m.SetActivePage(PageWorkbench)
+			tester := ui.NewTester(m.View, 480, 750)
 			if err := tester.Click(tc.want); err != nil {
 				t.Fatalf("click %q: %v", tc.want, err)
 			}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -182,6 +183,54 @@ func (m *Model) scanLabel(r api.WatchRepo) string {
 		label += " · " + fmt.Sprintf(m.Text("discoveryHistorical"), *r.LastOpenCount)
 	}
 	return label
+}
+
+func scanDenied(r api.WatchRepo) bool {
+	denied := func(state string) bool { return state == "no_access" || state == "pending_invitation" }
+	return r.Scan == "blocked" || denied(r.ReadPulls)
+}
+
+// scanStatusLabel is the status column: whether this row was scanned this
+// round, is waiting for a scan, was denied, shows an earlier result, or sits
+// outside the monitored scope. Only openPRCountLabel reports a count.
+func (m *Model) scanStatusLabel(r api.WatchRepo) string {
+	if !r.InScope {
+		label := m.Text("discoveryScanOutOfScope")
+		if reason := m.discoveryLabel(r.ScopeReason); reason != "" && reason != m.Text("serviceUnknownVersion") {
+			label += " · " + reason
+		}
+		return label
+	}
+	if scanDenied(r) {
+		return m.Text("discovery_blocked")
+	}
+	if r.Scan == "success" && !r.Stale && r.OpenCount != nil {
+		return m.Text("discoveryScanSuccess")
+	}
+	if r.Scan == "success" {
+		label := m.Text("discovery_stale")
+		if r.LastOpenCount != nil {
+			label += " · " + fmt.Sprintf(m.Text("discoveryHistorical"), *r.LastOpenCount)
+		}
+		return label
+	}
+	label := m.discoveryLabel(r.Scan)
+	if r.LastOpenCount != nil {
+		label += " · " + fmt.Sprintf(m.Text("discoveryHistorical"), *r.LastOpenCount)
+	}
+	return label
+}
+
+// openPRCountLabel shows a confirmed current count, including zero, and a
+// dash whenever the service has no current result to show.
+func (m *Model) openPRCountLabel(r api.WatchRepo) string {
+	if !r.InScope || scanDenied(r) {
+		return "—"
+	}
+	if r.Scan == "success" && !r.Stale && r.OpenCount != nil {
+		return strconv.Itoa(*r.OpenCount)
+	}
+	return "—"
 }
 
 func (m *Model) decisionLabel(view engine.PRView) string {

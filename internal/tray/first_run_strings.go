@@ -2,8 +2,14 @@ package tray
 
 func init() {
 	for key, labels := range map[string][3]string{
-		"setupReopen":          {"重新打开初始配置", "Reopen setup", "初期設定を再表示"},
-		"setupHide":            {"隐藏引导", "Hide guide", "非表示"},
+		"setupReopen":          {"重新打开引导", "Reopen guide", "ガイドを再表示"},
+		"setupHide":            {"稍后设置", "Set up later", "後で設定"},
+		"setupIntro":           {"完成下面三步即可开始审查，也可以稍后再设置。", "Finish these three steps to start reviewing, or set them up later.", "次の3項目を完了するとレビューを開始できます。後で設定することもできます。"},
+		"setupCollapsed":       {"初始配置 · 已完成 %d/%d", "Initial setup · %d/%d done", "初期設定 · %d/%d 完了"},
+		"offlineHint":          {"无法连接本地服务。启动或重启 Margo 服务后即可继续。", "The local service is not reachable. Start or restart the Margo service to continue.", "ローカルサービスに接続できません。Margo サービスを起動または再起動すると続行できます。"},
+		"inboxEmptyHint":       {"待处理事项已全部处理完，可以在全部 PR 中查看已有记录。", "Everything pending is handled. Open All PRs to browse existing pull requests.", "対応待ちの項目はすべて処理済みです。すべての PR で既存の項目を確認できます。"},
+		"accessBlockedHint":    {"仓库访问受阻。打开对应仓库检查拉取和发布权限。", "Repository access is blocked. Open this repository to check fetch and publish permissions.", "リポジトリへのアクセスが遮断されています。該当リポジトリを開いて取得と公開の権限を確認してください。"},
+		"openRepoAction":       {"打开仓库", "Open repository", "リポジトリを開く"},
 		"setupSaveFailed":      {"无法保存本地进度，请检查 tray.json 后重试", "Could not save progress. Check tray.json and retry.", "進行状況を保存できません。tray.json を確認して再試行してください。"},
 		"setupReadFailed":      {"无法确认当前配置", "Unable to verify settings", "現在の設定を確認できません"},
 		"setupSkip":            {"跳过", "Skip", "スキップ"},

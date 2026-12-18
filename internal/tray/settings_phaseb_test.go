@@ -262,6 +262,7 @@ func TestWorkbenchEmptyHeroQuickActionsNavigate(t *testing.T) {
 	if _, err := m.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	m.setup.progress.Hidden = true // ordinary empty state after dismissing onboarding
 	view := ui.NewTester(m.View, 1180, 900)
 	if !view.HasText(m.Text("emptyHint")) {
 		t.Fatalf("empty workbench hint missing: %q", view.Texts())

@@ -64,22 +64,8 @@ func (m *Model) detail(c *ui.Context, allGroups, filtered []RepoGroup) {
 					m.previousReceipt(c, item)
 				}
 				if item.Repo == "" {
-					msg := "empty"
-					if m.WBMode() == wbModeInbox {
-						status, _, _, _, _, _ := m.Snapshot()
-						if len(allGroups) > 0 {
-							msg = "inboxEmpty"
-						}
-						for _, access := range status.RepoAccess {
-							if repoAccessActionable(access) {
-								msg = "attnAccess"
-								break
-							}
-						}
-					} else if len(allGroups) > 0 {
-						msg = "noMatches"
-					}
-					m.emptyReview(c, msg)
+					msg, state := m.emptyReviewMessage(allGroups)
+					m.emptyReview(c, msg, state)
 					return
 				}
 

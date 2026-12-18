@@ -168,7 +168,7 @@ func TestTooltipUsesSingleAttentionCount(t *testing.T) {
 func TestSidebarInboxRendersGroupsLinesAndEmptyState(t *testing.T) {
 	m := &Model{status: api.Status{Language: "en"}}
 	m.SetWindowVisible(true)
-	tt := ui.NewTester(func(c *ui.Context) { m.sidebarInbox(c, attentionInboxFixture(), nil) }, 420, 700)
+	tt := ui.NewTester(func(c *ui.Context) { m.sidebarInbox(c, attentionInboxFixture(), nil, nil) }, 420, 700)
 	for _, key := range []string{"attnFailed", "attnPublish", "attnDraft", "attnAccess", "attnPublishLine"} {
 		if !tt.HasText(m.Text(key)) {
 			t.Fatalf("inbox missing %s (%q): %q", key, m.Text(key), tt.Texts())
@@ -189,7 +189,7 @@ func TestSidebarInboxRendersGroupsLinesAndEmptyState(t *testing.T) {
 		t.Fatalf("manual draft line = %q, want %q", got, wantManual)
 	}
 
-	empty := ui.NewTester(func(c *ui.Context) { m.sidebarInbox(c, nil, nil) }, 420, 240)
+	empty := ui.NewTester(func(c *ui.Context) { m.sidebarInbox(c, nil, nil, nil) }, 420, 240)
 	if !empty.HasText(m.Text("inboxEmpty")) {
 		t.Fatalf("empty inbox missing message: %q", empty.Texts())
 	}
@@ -199,7 +199,7 @@ func TestInboxOmitsActiveStrip(t *testing.T) {
 	m := &Model{status: api.Status{Language: "en"}}
 	queued := testPRView("o/r", 8)
 	queued.Action = policy.ActionRun
-	tt := ui.NewTester(func(c *ui.Context) { m.sidebarInbox(c, nil, []engine.PRView{queued}) }, 420, 240)
+	tt := ui.NewTester(func(c *ui.Context) { m.sidebarInbox(c, nil, []engine.PRView{queued}, nil) }, 420, 240)
 	if tt.HasText(fmt.Sprintf(m.Text("inboxActive"), 0, 1)) {
 		t.Fatalf("inbox still renders the removed active strip: %q", tt.Texts())
 	}

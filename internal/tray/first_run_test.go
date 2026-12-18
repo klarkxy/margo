@@ -417,3 +417,65 @@ func TestGuideOfflineSkipsProviderRead(t *testing.T) {
 	}
 	assertSetupReadOnly(t, m, f)
 }
+
+func TestGuideOutageDoesNotReenrollCompletedInstallations(t *testing.T) {
+	cases := []struct {
+		name     string
+		tweak    func(*store.Config)
+		progress SetupProgress
+	}{
+		{"watching keep-local", func(cfg *store.Config) {
+			cfg.Model = "auto/grok-4.7"
+			cfg.Providers = []store.ProviderConfig{{Name: "auto"}}
+			cfg.Repos = []store.RepoConfig{{Name: "org/repo", WatchMode: store.RepoWatchInclude}}
+		}, SetupProgress{KeepLocal: true}},
+		{"manual-only auto-post", func(cfg *store.Config) {
+			cfg.Model = "auto/grok-4.7"
+			cfg.Providers = []store.ProviderConfig{{Name: "auto"}}
+			cfg.Watch.AutoPost = true
+		}, SetupProgress{ManualOnly: true}},
+		{"manual-only keep-local", func(cfg *store.Config) {
+			cfg.Model = "auto/grok-4.7"
+			cfg.Providers = []store.ProviderConfig{{Name: "auto"}}
+		}, SetupProgress{ManualOnly: true, KeepLocal: true}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := store.DefaultConfig()
+			tc.tweak(&cfg)
+			m, _ := phaseBFixture(t, cfg)
+			m.SetActivePage(PageWorkbench)
+			m.setup.progress = tc.progress
+			m.setOffline(api.ErrNotRunning)
+			if g := m.setupGuide(); g != nil {
+				t.Fatalf("completed installation re-enrolled during outage: %+v", g)
+			}
+			m.openSetupGuide()
+			if g := m.setupGuide(); g == nil || g.warning != "serviceOffline" {
+				t.Fatalf("explicit reopen lost the outage warning: %+v", g)
+			}
+		})
+	}
+}
+
+func TestGuideServiceNotReadyShowsNoRestartAction(t *testing.T) {
+	m, _ := phaseBFixture(t, store.DefaultConfig())
+	m.SetActivePage(PageWorkbench)
+	m.openSetupGuide()
+	m.mu.Lock()
+	m.configReady = false
+	m.mu.Unlock()
+	started := false
+	m.StartService = func() { started = true }
+	v := ui.NewTester(m.View, 480, 750)
+	v.Frame()
+	if g := m.setupGuide(); g == nil || g.warning != "serviceNotReady" {
+		t.Fatalf("config read not-ready warning missing: %+v", g)
+	}
+	if !v.HasText(m.Text("serviceNotReady")) || v.HasText(m.Text("offlineHint")) {
+		t.Fatalf("online not-ready guide looked offline: %q", v.Texts())
+	}
+	if _, ok := v.AccessByRole(ui.RoleButton, m.Text("startService")); ok || started {
+		t.Fatalf("online not-ready guide offered Start service: %q", v.Texts())
+	}
+}

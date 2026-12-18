@@ -703,4 +703,6 @@ var stringsJA = map[string]string{
 	"jobIncompleteFiles":    "不完全な下書き、レビュー未完了のファイル：%s",
 	"jobIncompleteTimedOut": "不完全な下書き、レビューがタイムアウトして未完了のファイル：%s",
 	"jobUnratedFindings":    "重大度なし %d",
+	"warningsMore":          "残り %d 件を表示",
+	"statusHealthDetails":   "ヘルス詳細 (%d)",
 }
