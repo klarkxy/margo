@@ -110,10 +110,12 @@ func (m *Model) setupGuide() *firstRunGuide {
 		g.warning = "serviceOffline"
 	}
 	if g.warning != "" {
-		// A returning manual-only installation that already saved its choices
-		// keeps its normal empty state during a temporary outage instead of
-		// being enrolled again.
-		if !m.setup.opened && !m.setup.started && p.ManualOnly && p.KeepLocal && strings.TrimSpace(cfg.Model) != "" {
+		// A returning installation that already saved completed choices keeps
+		// its normal empty state during a temporary outage instead of being
+		// enrolled again: scope is settled by watching or manual-only, and
+		// publishing by auto-post or keep-local.
+		if !m.setup.opened && !m.setup.started && strings.TrimSpace(cfg.Model) != "" &&
+			(watching || p.ManualOnly) && (cfg.Watch.AutoPost || p.KeepLocal) {
 			return nil
 		}
 		return g
@@ -289,15 +291,26 @@ func (m *Model) setupScopeDecision(snap api.ConfigSnapshot, watching bool, repo 
 	return setupDecision{"setupStateDone", repo.Detail}, ""
 }
 
+// workbenchPriorityTarget reports whether a notification target or the
+// manual editor owns Escape and the workbench surface.
+func (m *Model) workbenchPriorityTarget() bool {
+	return m.notificationView() != nil || m.enqueueAdvOpen
+}
+
 // workbenchGuideSurface reports whether the guide owns the whole workbench.
 // Notification targets, the manual editor, explicit selected content and
-// pending items always keep their surface.
-func (m *Model) workbenchGuideSurface(g *firstRunGuide, attention []Attention, groups []RepoGroup) bool {
+// pending items always keep their surface. An explicit reopen owns the full
+// guide even when an older selection is still remembered, and a compact list
+// does not display a selection at all.
+func (m *Model) workbenchGuideSurface(g *firstRunGuide, attention []Attention, groups []RepoGroup, compact bool) bool {
 	if g == nil || m.WBMode() != wbModeInbox || len(attention) != 0 {
 		return false
 	}
-	if m.notificationView() != nil || m.enqueueAdvOpen {
+	if m.workbenchPriorityTarget() {
 		return false
+	}
+	if m.setup.opened || compact && !m.compactDetail {
+		return true
 	}
 	if repo, number := m.Selection(); repo != "" && number > 0 {
 		if _, ok := findPRItem(groups, repo, number); ok {
@@ -341,7 +354,7 @@ func (m *Model) setupGuideStatusAndSteps(c *ui.Context, g *firstRunGuide) {
 			label = m.Text(g.offline)
 		}
 		ui.Text(c, label).FontSize(13).Bold().TextColor(colors.TextMuted)
-		if g.warning == "serviceOffline" || g.warning == "serviceNotReady" {
+		if g.warning == "serviceOffline" {
 			ui.Text(c, m.Text("offlineHint")).FontSize(12).TextColor(colors.TextMuted).FillWidth()
 			if m.StartService != nil && g.offline != "serviceStarting" {
 				if uiButtonSmall(c, m.Text("startService"), btnPrimary).AlignSelf(ui.Start).Clicked() {
@@ -489,7 +502,7 @@ func (m *Model) setupGuidePrompt(c *ui.Context, g *firstRunGuide) {
 		}
 		return
 	}
-	if c.Shortcut(0, ui.KeyEscape) {
+	if !m.workbenchPriorityTarget() && c.Shortcut(0, ui.KeyEscape) {
 		m.dismissSetupGuide()
 		return
 	}

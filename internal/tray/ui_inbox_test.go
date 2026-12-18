@@ -97,7 +97,7 @@ func TestUIInboxMixedStates(t *testing.T) {
 	_, _, prs, _, _, _, _ := m.refreshSnapshot()
 	sidebar := ui.NewTester(func(c *ui.Context) {
 		ui.Column(c).Fill().Padding(20, 24).Children(func() {
-			m.sidebarInbox(c, attention, prs)
+			m.sidebarInbox(c, attention, prs, nil)
 		})
 	}, 420, 1000)
 	if got := exactTextCount(sidebar.Texts(), "klarkxy/margo#7"); got != 1 {

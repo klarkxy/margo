@@ -400,9 +400,128 @@ func TestUIOnboardingSingleSurface(t *testing.T) {
 		})
 	})
 
+	t.Run("reopen over an idle selection shows the full guide", func(t *testing.T) {
+		m, _ := onboardingModel(t, "zh", func(f *fakeClient) {
+			f.prs = []engine.PRView{testPRView("klarkxy/margo", 151)}
+			f.prs[0].Title = "Idle pull request"
+		})
+		m.BindPrefs(Prefs{Setup: SetupProgress{Hidden: true}}, func(Prefs) error { return nil })
+		m.setup.progress.Hidden = true
+		m.SetWBMode(wbModePRs)
+		m.Select("klarkxy/margo", 151)
+		v := ui.NewTester(m.View, 1180, 760)
+		v.Frame()
+		m.SetActivePage(PageConfig)
+		m.SetConfigSubPage(ConfigSubUI)
+		v.Frame()
+		clickSetup(t, m, v, "setupReopen")
+		if m.WBMode() != wbModeInbox || m.setupGuide() == nil || !v.HasText(m.Text("setupIntro")) ||
+			exactTextCount(v.Texts(), m.Text("setupTitle")) != 1 || v.HasText(m.Text("inboxEmpty")) {
+			t.Fatalf("explicit reopen over an idle PR did not show the full guide: mode=%d %q", m.WBMode(), v.Texts())
+		}
+		if repo, number := m.Selection(); repo != "klarkxy/margo" || number != 151 {
+			t.Fatalf("reopen changed the remembered selection: %s#%d", repo, number)
+		}
+		v.Key(0, ui.KeyEscape)
+		v.Frame()
+		if m.setupGuide() != nil || v.HasText(m.Text("setupModelTitle")) {
+			t.Fatal("escape did not dismiss the reopened guide")
+		}
+		if repo, number := m.Selection(); repo != "klarkxy/margo" || number != 151 {
+			t.Fatalf("dismissing the guide lost the selection: %s#%d", repo, number)
+		}
+	})
+
+	t.Run("compact list ignores an older selection", func(t *testing.T) {
+		m, _ := onboardingModel(t, "zh", func(f *fakeClient) {
+			f.prs = []engine.PRView{testPRView("klarkxy/margo", 151)}
+			f.prs[0].Title = "Idle pull request"
+		})
+		m.Select("klarkxy/margo", 151)
+		v := ui.NewTester(m.View, 480, 750)
+		v.Frame()
+		if m.compactDetail || !v.HasText(m.Text("setupIntro")) || !v.HasText(m.Text("setupModelTitle")) ||
+			exactTextCount(v.Texts(), m.Text("setupTitle")) != 1 || v.HasText(m.Text("inboxEmpty")) {
+			t.Fatalf("compact list with an older selection did not show the full guide: %q", v.Texts())
+		}
+	})
+
+	t.Run("compact empty inbox keeps tabs and jobs reachable", func(t *testing.T) {
+		m, _ := onboardingModel(t, "zh", func(f *fakeClient) {
+			f.attempts = []engine.AttemptView{testAttempt("job-1", "o/r", 7, state.OutcomeSucceeded)}
+		})
+		m.BindPrefs(Prefs{Setup: SetupProgress{Hidden: true}}, func(Prefs) error { return nil })
+		m.setup.progress.Hidden = true
+		v := ui.NewTester(m.View, 480, 750)
+		v.Frame()
+		inbox := fmt.Sprintf(m.Text("wbModeInbox"), 0)
+		if !v.HasText(inbox) || !v.HasText(m.Text("wbModePRs")) || !v.HasText(m.Text("wbModeJobs")) {
+			t.Fatalf("compact empty inbox dropped the mode tabs: %q", v.Texts())
+		}
+		if err := v.Click(m.Text("wbModeJobs")); err != nil {
+			t.Fatal(err)
+		}
+		v.Frame()
+		if m.WBMode() != wbModeJobs || !v.HasText("o/r#7") {
+			t.Fatalf("jobs unreachable from compact empty inbox: mode=%d %q", m.WBMode(), v.Texts())
+		}
+		v.Advance(300 * time.Millisecond)
+		if err := v.Click(inbox); err != nil {
+			t.Fatal(err)
+		}
+		v.Frame()
+		if m.WBMode() != wbModeInbox || !v.HasText(inbox) || !v.HasText(m.Text("wbModePRs")) ||
+			!v.HasText(m.Text("wbModeJobs")) || !v.HasText(m.Text("emptyHint")) {
+			t.Fatalf("returning to empty inbox lost the mode tabs: %q", v.Texts())
+		}
+	})
+
+	t.Run("priority overlay keeps escape from dismissing the guide", func(t *testing.T) {
+		t.Run("manual editor", func(t *testing.T) {
+			m, _ := onboardingModel(t, "zh", func(f *fakeClient) {
+				f.prs = []engine.PRView{errorPRView("o/r", 7, "failed-run")}
+				f.prs[0].Title = "Broken pull request"
+			})
+			m.BindPrefs(Prefs{}, func(Prefs) error { return nil })
+			m.Select("o/r", 7)
+			m.setup.expanded = true
+			m.setManualReviewOpen(true)
+			v := ui.NewTester(m.View, 1180, 760)
+			v.Frame()
+			if !v.HasText(m.Text("setupTitle")) || !v.HasText(m.Text("qEnqueueBtn")) {
+				t.Fatalf("expanded guide or editor missing: %q", v.Texts())
+			}
+			v.Key(0, ui.KeyEscape)
+			v.Frame()
+			if m.setupGuide() == nil || !v.HasText(m.Text("setupTitle")) || m.enqueueAdvOpen {
+				t.Fatalf("escape dismissed the guide or left the editor open: %q", v.Texts())
+			}
+		})
+		t.Run("notification target", func(t *testing.T) {
+			m, _ := onboardingModel(t, "zh", nil)
+			m.setup.expanded = true
+			m.mu.Lock()
+			m.notification = &notificationDetail{repo: "o/r", number: 7, loading: true}
+			m.mu.Unlock()
+			v := ui.NewTester(m.View, 1180, 760)
+			v.Frame()
+			if !v.HasText(m.Text("setupTitle")) || !v.HasText(m.Text("notificationLoading")) {
+				t.Fatalf("expanded guide or notification target missing: %q", v.Texts())
+			}
+			v.Key(0, ui.KeyEscape)
+			v.Frame()
+			if m.setupGuide() == nil || !v.HasText(m.Text("setupTitle")) || !v.HasText(m.Text("notificationLoading")) {
+				t.Fatalf("escape dismissed the guide or notification target: %q", v.Texts())
+			}
+		})
+	})
+
 	t.Run("localized strings stay complete", func(t *testing.T) {
-		if strings.TrimSpace(mTextForTest(t, "setupIntro")) == "" {
-			t.Fatal("missing setup intro")
+		for _, key := range []string{"setupReopen", "setupHide", "setupIntro", "setupCollapsed", "offlineHint", "inboxEmptyHint", "accessBlockedHint", "openRepoAction"} {
+			if strings.TrimSpace(mTextForTest(t, key)) != "" {
+				continue
+			}
+			t.Fatalf("missing %q text", key)
 		}
 	})
 }

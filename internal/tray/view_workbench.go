@@ -140,7 +140,7 @@ func (m *Model) workbench(c *ui.Context, attempts []engine.AttemptView, prs []en
 	}
 	attention := attentionItems(groups, access)
 	guide := m.setupGuide()
-	if m.workbenchGuideSurface(guide, attention, groups) {
+	if m.workbenchGuideSurface(guide, attention, groups, width < compactWidth) {
 		m.setupGuideSurface(c, guide)
 		return
 	}
@@ -156,9 +156,16 @@ func (m *Model) workbench(c *ui.Context, attempts []engine.AttemptView, prs []en
 			if !m.compactDetail && m.notificationView() == nil {
 				if m.WBMode() == wbModeInbox && len(attention) == 0 && guide == nil {
 					msg, state := m.emptyReviewMessage(groups)
-					ui.Scroll(c).Grow(1).MinHeight(0).Key("empty-review").Children(func() {
-						ui.Column(c).FillWidth().Padding(14).Children(func() {
-							m.emptyReview(c, msg, state)
+					mode := m.WBMode()
+					ui.Column(c).FillWidth().Padding(20, 24).Gap(10).Children(func() {
+						m.workbenchTabs(c, len(attention), activeRunCount(attempts, prs))
+						if m.WBMode() != mode {
+							return
+						}
+						ui.Scroll(c).Grow(1).MinHeight(0).Key("empty-review").Children(func() {
+							ui.Column(c).FillWidth().Children(func() {
+								m.emptyReview(c, msg, state)
+							})
 						})
 					})
 					return
@@ -246,8 +253,11 @@ func (m *Model) emptyReview(c *ui.Context, msg string, state emptyReviewState) {
 	pal := pal(c)
 	width, _ := c.Size()
 	title := m.Text(msg)
-	if msg == "offline" && state.offlineLabel != "" {
-		title = m.Text(state.offlineLabel)
+	if msg == "offline" {
+		title = m.Text("serviceOffline")
+		if state.offlineLabel != "" {
+			title = m.Text(state.offlineLabel)
+		}
 	}
 	ui.Row(c).FillWidth().AlignItems(ui.Center).Padding(22).Gap(18).
 		Draw(func(p *ui.Painter, r ui.Rect) {
