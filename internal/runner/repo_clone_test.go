@@ -84,7 +84,7 @@ func TestEnsureCachedRepoCloneTimeoutIsTransientAndNotRetried(t *testing.T) {
 	defer restore()
 	srv, hits := cloneRemote(t, nil)
 	stubCloneURL(t, srv.URL+"/repo.git")
-	useCloneTimings(t, 500*time.Millisecond, 1000, 60)
+	useCloneTimings(t, 5*time.Second, 1000, 60)
 
 	started := time.Now()
 	_, err := ensureCachedRepoClone(context.Background(), "o", "r")
