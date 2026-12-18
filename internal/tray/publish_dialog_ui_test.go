@@ -581,6 +581,35 @@ func TestUIPublishPartialFailureKeepsReceiptWarningsAndRetry(t *testing.T) {
 	}
 }
 
+// rectsOverlap reports whether two 2D rectangles intersect beyond a
+// half-pixel tolerance. Both axes must overlap for the rectangles to collide.
+func rectsOverlap(a, b ui.Rect) bool {
+	return a.X < b.X+b.W-0.5 && a.X+a.W > b.X+0.5 &&
+		a.Y < b.Y+b.H-0.5 && a.Y+a.H > b.Y+0.5
+}
+
+func assertDiscardActionsLayout(t *testing.T, view *ui.Tester, width, height float32, m *Model, wantWrap bool) (cancelRect, confirmRect ui.Rect) {
+	t.Helper()
+	cancelLabel, confirmLabel := m.Text("cancel"), m.Text("discardDraftConfirm")
+	visibleLabel(t, view, cancelLabel, width, height)
+	visibleLabel(t, view, confirmLabel, width, height)
+	cancelRect = roleButton(t, view, cancelLabel)
+	confirmRect = roleButton(t, view, confirmLabel)
+	if rectsOverlap(cancelRect, confirmRect) {
+		t.Fatalf("discard actions overlap: cancel=%+v confirm=%+v", cancelRect, confirmRect)
+	}
+	for _, r := range []ui.Rect{cancelRect, confirmRect} {
+		if r.X < 0 || r.Y < 0 || r.X+r.W > width+0.5 || r.Y+r.H > height+0.5 {
+			t.Fatalf("discard action leaves the %gx%g window: cancel=%+v confirm=%+v", width, height, cancelRect, confirmRect)
+		}
+	}
+	wrapped := confirmRect.Y >= cancelRect.Y+cancelRect.H-0.5 || cancelRect.Y >= confirmRect.Y+confirmRect.H-0.5
+	if wrapped != wantWrap {
+		t.Fatalf("discard actions wrapped=%t; want %t (cancel=%+v confirm=%+v)", wrapped, wantWrap, cancelRect, confirmRect)
+	}
+	return cancelRect, confirmRect
+}
+
 func TestUIDiscardDialogFitsCompactWindow(t *testing.T) {
 	f := &discardRecordingClient{fakeClient: &fakeClient{status: api.Status{Language: "ja", APIVersion: api.APIVersion}}, discards: make(chan string, 4)}
 	m := NewModel(f)
@@ -594,11 +623,7 @@ func TestUIDiscardDialogFitsCompactWindow(t *testing.T) {
 	if targetRect.X < 0 || targetRect.X+targetRect.W > 360 {
 		t.Fatalf("discard target leaves the compact window: %+v", targetRect)
 	}
-	confirmRect := visibleLabel(t, view, m.Text("discardDraftConfirm"), 360, 550)
-	cancelRect := visibleLabel(t, view, m.Text("cancel"), 360, 550)
-	if confirmRect.X < cancelRect.X+cancelRect.W-0.5 && confirmRect.Y >= cancelRect.Y+cancelRect.H {
-		t.Fatalf("discard actions overlap: cancel=%+v confirm=%+v", cancelRect, confirmRect)
-	}
+	assertDiscardActionsLayout(t, view, 360, 550, m, false)
 	if dupe := m.publishState(); dupe != nil {
 		t.Fatalf("discard confirmation reopened a publish dialog: %+v", dupe)
 	}
@@ -626,6 +651,49 @@ func TestUIDiscardDialogFitsCompactWindow(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("confirm did not discard the bound draft")
+	}
+}
+
+func TestUIDiscardDialogWrapsActionsAtNarrowWidth(t *testing.T) {
+	f := &discardRecordingClient{fakeClient: &fakeClient{status: api.Status{Language: "ja", APIVersion: api.APIVersion}}, discards: make(chan string, 4)}
+	m := NewModel(f)
+	d := publishTestDraft("draft-7f3a2c9e", "alpha", 11, "aaaaaaa111")
+	m.requestDiscard(d)
+	const width, height = 190, 520
+	view := ui.NewTester(m.discardDialog, width, height)
+	visibleLabel(t, view, m.Text("discardDraftQuestion"), width, height)
+	target := fmt.Sprintf(m.Text("discardDraftTarget"), d.ID, "owner/alpha#11")
+	visibleLabel(t, view, target, width, height)
+	cancelRect, confirmRect := assertDiscardActionsLayout(t, view, width, height, m, true)
+	if confirmRect.Y < cancelRect.Y {
+		t.Fatalf("wrapped confirm action moved above cancel: cancel=%+v confirm=%+v", cancelRect, confirmRect)
+	}
+	if dupe := m.publishState(); dupe != nil {
+		t.Fatalf("discard confirmation reopened a publish dialog: %+v", dupe)
+	}
+	// The wrapped actions stay reachable: cancel closes without discarding and
+	// confirm still discards the bound draft.
+	view.ClickAt(cancelRect.X+cancelRect.W/2, cancelRect.Y+cancelRect.H/2)
+	view.Frame()
+	if prompt, _ := m.discardState(); prompt != nil {
+		t.Fatal("cancel did not close the wrapped discard confirmation")
+	}
+	select {
+	case id := <-f.discards:
+		t.Fatalf("cancel discarded draft %q", id)
+	default:
+	}
+	m.requestDiscard(d)
+	view.Frame()
+	_, confirmRect = assertDiscardActionsLayout(t, view, width, height, m, true)
+	view.ClickAt(confirmRect.X+confirmRect.W/2, confirmRect.Y+confirmRect.H/2)
+	select {
+	case id := <-f.discards:
+		if id != d.ID {
+			t.Fatalf("discarded %q; want %q", id, d.ID)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("confirm did not discard the bound draft at narrow width")
 	}
 }
 

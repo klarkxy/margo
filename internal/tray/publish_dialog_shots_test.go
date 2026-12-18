@@ -217,6 +217,15 @@ func TestZZShotsPublishDialog(t *testing.T) {
 					return v.HasText(question)
 				})
 			}
+			// A narrower window forces the wrapped action row branch.
+			wrapped := ui.NewTester(m.discardDialog, 190, 520)
+			baselineSettle(t, m, wrapped, func(v *ui.Tester) bool { return v.HasText(question) })
+			cancelRect := roleButton(t, wrapped, m.Text("cancel"))
+			confirmRect := roleButton(t, wrapped, m.Text("discardDraftConfirm"))
+			if rectsOverlap(cancelRect, confirmRect) || confirmRect.Y < cancelRect.Y+cancelRect.H-0.5 {
+				t.Fatalf("wrapped discard actions did not stack cleanly: cancel=%+v confirm=%+v", cancelRect, confirmRect)
+			}
+			baselineShot(t, fmt.Sprintf("discard-confirm-wrap-%s-190x520", lang), wrapped)
 		})
 	}
 }
