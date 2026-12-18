@@ -6,6 +6,10 @@ import (
 	"testing"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/klarkxy/margo/internal/api"
+	"github.com/klarkxy/margo/internal/engine"
+	"github.com/klarkxy/margo/internal/policy"
+	"github.com/klarkxy/margo/internal/state"
 )
 
 // Long identifiers with slashes, the shapes that break a fixed two-column
@@ -394,5 +398,71 @@ func TestCfgFieldKeepsAccessibleLabel(t *testing.T) {
 		if label == "" {
 			t.Fatalf("unlabelled cfgField rendered an empty text node: %q", v.Texts())
 		}
+	}
+}
+
+// TestAttemptPublicationVisibleMatchesRenderedLines checks the predicate a
+// list row uses to decide whether the publication block has any content. A
+// deferred publication carries only a structured reason and no warnings, so
+// the predicate has to see it, or a queue row with no title and no meta
+// silently drops the "held back" line and its reason.
+func TestAttemptPublicationVisibleMatchesRenderedLines(t *testing.T) {
+	deferred := engine.AttemptView{
+		Trigger: policy.TriggerWatch,
+		Publish: &state.Publication{Status: engine.PublicationDeferred, Reason: string(policy.ReasonScanUnverified)},
+	}
+	reasonOnly := engine.AttemptView{
+		Trigger: policy.TriggerWatch,
+		Publish: &state.Publication{Status: "unknown-status", Reason: engine.ReasonShutdown},
+	}
+	empty := engine.AttemptView{
+		Trigger: policy.TriggerWatch,
+		Publish: &state.Publication{Status: "unknown-status"},
+	}
+	for name, tc := range map[string]struct {
+		attempt engine.AttemptView
+		want    bool
+	}{
+		"deferred with a reason":        {attempt: deferred, want: true},
+		"reason without a known status": {attempt: reasonOnly, want: true},
+		"nothing to render":             {attempt: empty, want: false},
+	} {
+		if got := attemptPublicationVisible(tc.attempt); got != tc.want {
+			t.Fatalf("%s: attemptPublicationVisible = %t, want %t", name, got, tc.want)
+		}
+	}
+
+	// The predicate must agree with what the block actually renders.
+	m := &Model{status: api.Status{Language: "en"}}
+	for name, attempt := range map[string]engine.AttemptView{
+		"deferred": deferred,
+		"reason":   reasonOnly,
+		"empty":    empty,
+	} {
+		v := ui.NewTester(func(c *ui.Context) { m.attemptPublication(c, attempt) }, 600, 200)
+		rendered := len(v.Texts()) > 0
+		if rendered != attemptPublicationVisible(attempt) {
+			t.Fatalf("%s: block rendered %d lines but the predicate says %t: %q", name, len(v.Texts()), attemptPublicationVisible(attempt), v.Texts())
+		}
+	}
+}
+
+// TestQueueRowShowsDeferredPublicationWithoutExtraLines checks the visible
+// outcome of that predicate: a deferred run record with no title and no meta
+// still shows the deferred line and its reason.
+func TestQueueRowShowsDeferredPublicationWithoutExtraLines(t *testing.T) {
+	m := &Model{status: api.Status{Language: "en"}}
+	m.SetWindowVisible(true)
+	attempt := testAttempt("run-deferred", "o/r", 7, state.OutcomeSucceeded)
+	attempt.Trigger = policy.TriggerWatch
+	attempt.Publish = &state.Publication{Status: engine.PublicationDeferred, Reason: string(policy.ReasonScanUnverified)}
+	v := ui.NewTester(func(c *ui.Context) {
+		m.queueAttempt(c, attempt, "", false, false)
+	}, 640, 300)
+	if !v.HasText(m.Text("autoPostDeferred")) {
+		t.Fatalf("queue row dropped the deferred publication: %q", v.Texts())
+	}
+	if want := m.publicationReasonText(attempt.Publish.Reason); want == "" || !v.HasText(want) {
+		t.Fatalf("queue row dropped the deferred reason %q: %q", want, v.Texts())
 	}
 }
