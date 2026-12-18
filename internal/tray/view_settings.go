@@ -37,14 +37,15 @@ func (m *Model) settingsPage(c *ui.Context) {
 	// Width only decides whether an open preview sits beside the editor or
 	// directly above it. The preview is always opt-in from the page header.
 	verticalNav := hasNav && width >= subNavRailBreakpoint
-	openPreview := preview && m.prPreview.open
+	openPreview := ready && preview && m.prPreview.open
+	sideBySide := openPreview && wide
 	maxWidth := float32(960)
-	if wide && openPreview {
+	if sideBySide {
 		maxWidth = 1370
 	}
 	renderHeader := func() {
 		if preview {
-			m.settingsPreviewHeader(c, sub)
+			m.settingsPreviewHeader(c, sub, ready, openPreview)
 		}
 	}
 	body := func() {
@@ -65,7 +66,7 @@ func (m *Model) settingsPage(c *ui.Context) {
 				}
 				editor := func() {
 					body := ui.Column(c).Key("settings:body").Gap(16).IgnoreInput(!canSave).AccessDisabled(!canSave)
-					if wide {
+					if sideBySide {
 						body.Grow(1).MinWidth(0)
 					} else {
 						body.FillWidth()
@@ -94,7 +95,7 @@ func (m *Model) settingsPage(c *ui.Context) {
 					})
 				}
 				switch {
-				case openPreview && wide:
+				case sideBySide:
 					ui.Row(c).FillWidth().Gap(16).AlignItems(ui.Start).Children(func() {
 						editor()
 						ui.Column(c).Width(364).Shrink(0).Children(func() { m.prPreviewPanel(c) })

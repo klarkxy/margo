@@ -445,7 +445,7 @@ func TestUIDefaultsPreviewOptIn(t *testing.T) {
 
 	t.Run("preview opt-in across breakpoints", func(t *testing.T) {
 		m, _ := prPreviewFixture(t, "en")
-		for _, width := range []int{1079, 1080} {
+		for _, width := range []int{1079, 1080, 1163, 1164} {
 			m.prPreview = prPreviewPicker{}
 			v := ui.NewTester(m.View, width, 900)
 			v.Frame()
@@ -453,6 +453,11 @@ func TestUIDefaultsPreviewOptIn(t *testing.T) {
 				t.Fatalf("width %d opened the preview before the toggle: %v", width, v.Texts())
 			}
 			visibleLabel(t, v, m.Text("prPreviewToggle"), float32(width), 900)
+			if width >= settingsPreviewWideBreakpoint {
+				if r, ok := v.Find(m.Text("cfgTimeout")); !ok || r.X <= float32(width)/2 {
+					t.Fatalf("width %d closed editor did not fill the wide content area: %+v (found %t)", width, r, ok)
+				}
+			}
 			if err := v.Click(m.Text("prPreviewToggle")); err != nil {
 				t.Fatal(err)
 			}
@@ -461,8 +466,17 @@ func TestUIDefaultsPreviewOptIn(t *testing.T) {
 				t.Fatalf("width %d toggle did not open the preview: %v", width, v.Texts())
 			}
 			visibleLabel(t, v, m.Text("prPreviewClose"), float32(width), 900)
-			if texts := v.Texts(); exactTextIndex(texts, m.Text("prApplied")) > exactTextIndex(texts, m.Text("cfgEffort")) {
-				t.Fatalf("width %d stacked preview did not follow the header: %v", width, texts)
+			panel, pok := v.Find(m.Text("prCompare"))
+			editor, eok := v.Find(m.Text("cfgEffort"))
+			if !pok || !eok {
+				t.Fatalf("width %d missing preview or editor bounds: panel=%t editor=%t texts=%v", width, pok, eok, v.Texts())
+			}
+			if width >= settingsPreviewWideBreakpoint {
+				if panel.X <= editor.X {
+					t.Fatalf("width %d preview did not sit beside the editor: panel=%+v editor=%+v", width, panel, editor)
+				}
+			} else if exactTextIndex(v.Texts(), m.Text("prApplied")) > exactTextIndex(v.Texts(), m.Text("cfgEffort")) || panel.Y >= editor.Y {
+				t.Fatalf("width %d stacked preview did not follow the header: panel=%+v editor=%+v texts=%v", width, panel, editor, v.Texts())
 			}
 			if err := v.Click(m.Text("prPreviewClose")); err != nil {
 				t.Fatal(err)
@@ -470,6 +484,63 @@ func TestUIDefaultsPreviewOptIn(t *testing.T) {
 			v.Frame()
 			if m.prPreview.open || v.HasText(m.Text("prApplied")) || !v.HasText(m.Text("prPreviewToggle")) {
 				t.Fatalf("width %d close did not hide the preview: %v", width, v.Texts())
+			}
+		}
+	})
+
+	t.Run("cold start preview toggle waits for config readiness", func(t *testing.T) {
+		m, _ := prPreviewFixture(t, "en")
+		m.configReady = false
+		m.prPreview = prPreviewPicker{open: true}
+		v := ui.NewTester(m.View, 1164, 900)
+		v.Frame()
+		if v.HasText(m.Text("prPreviewClose")) || v.HasText(m.Text("prApplied")) {
+			t.Fatalf("unready config mounted an open preview: %v", v.Texts())
+		}
+		toggle, ok := v.AccessByRole(ui.RoleDisclosure, m.Text("prPreviewToggle"))
+		if !ok || !toggle.Disabled || toggle.Expanded {
+			t.Fatalf("unready toggle should be disabled and collapsed: %+v found=%t", toggle, ok)
+		}
+		_ = v.Click(m.Text("prPreviewToggle"))
+		v.Frame()
+		if !m.prPreview.open || v.HasText(m.Text("prPreviewClose")) {
+			t.Fatalf("disabled toggle changed the preview state: open=%v texts=%v", m.prPreview.open, v.Texts())
+		}
+		m.configReady = true
+		v.Frame()
+		if !v.HasText(m.Text("prPreviewClose")) || !v.HasText(m.Text("prApplied")) {
+			t.Fatalf("ready config did not mount the retained open preview: %v", v.Texts())
+		}
+		toggle, ok = v.AccessByRole(ui.RoleDisclosure, m.Text("prPreviewClose"))
+		if !ok || toggle.Disabled || !toggle.Expanded {
+			t.Fatalf("ready toggle should be enabled and expanded: %+v found=%t", toggle, ok)
+		}
+	})
+
+	t.Run("decision labels survive long explanations at compact width", func(t *testing.T) {
+		for _, lang := range []string{"zh", "en", "ja"} {
+			m, f := prPreviewFixture(t, lang)
+			pr := f.prs[0]
+			measure := func(reason policy.Reason) map[string]ui.Rect {
+				pr.Reason = reason
+				v := ui.NewTester(func(c *ui.Context) { m.prCurrentDecision(c, pr) }, 284, 500)
+				out := map[string]ui.Rect{}
+				for _, key := range []string{"prCurrent", "prExplanation"} {
+					label := m.Text(key) + ":"
+					r, ok := v.Find(label)
+					if !ok {
+						t.Fatalf("%s missing label %q: %v", lang, label, v.Texts())
+					}
+					out[key] = r
+				}
+				return out
+			}
+			short := measure(policy.ReasonClosed)
+			long := measure(policy.ReasonHeld)
+			for _, key := range []string{"prCurrent", "prExplanation"} {
+				if long[key].H > short[key].H+0.5 || long[key].W < short[key].W-0.5 {
+					t.Fatalf("%s %s label squeezed by long explanation: short=%+v long=%+v", lang, key, short[key], long[key])
+				}
 			}
 		}
 	})
@@ -521,7 +592,7 @@ func TestUIDefaultsPreviewOptIn(t *testing.T) {
 		if m.prPreview.sample || !v.HasText("@bob") {
 			t.Fatalf("returning to the selected PR failed: %v", v.Texts())
 		}
-		for _, size := range [][2]int{{1079, 760}, {480, 750}, {360, 550}, {1080, 900}, {1180, 760}} {
+		for _, size := range [][2]int{{1079, 760}, {480, 750}, {360, 550}, {1080, 900}, {1163, 900}, {1164, 900}, {1180, 760}} {
 			v.SetSize(size[0], size[1])
 			v.Frame()
 			if !m.prPreview.open || m.prPreview.picked != "org/app#2" || !m.prPreview.showAll || !m.executionOpen {
@@ -532,11 +603,17 @@ func TestUIDefaultsPreviewOptIn(t *testing.T) {
 				t.Fatalf("%dx%d lost preview content: %v", size[0], size[1], v.Texts())
 			}
 			visibleLabel(t, v, m.Text("prPreviewClose"), float32(size[0]), float32(size[1]))
-			texts := v.Texts()
-			if size[0] < settingsPreviewWideBreakpoint {
-				if exactTextIndex(texts, m.Text("prApplied")) > exactTextIndex(texts, m.Text("cfgEffort")) {
-					t.Fatalf("%dx%d preview did not follow the header: %v", size[0], size[1], texts)
+			panel, pok := v.Find(m.Text("prCompare"))
+			editor, eok := v.Find(m.Text("cfgEffort"))
+			if !pok || !eok {
+				t.Fatalf("%dx%d missing preview or editor bounds: panel=%t editor=%t", size[0], size[1], pok, eok)
+			}
+			if size[0] >= settingsPreviewWideBreakpoint {
+				if panel.X <= editor.X {
+					t.Fatalf("%dx%d preview did not sit beside the editor: panel=%+v editor=%+v", size[0], size[1], panel, editor)
 				}
+			} else if exactTextIndex(v.Texts(), m.Text("prApplied")) > exactTextIndex(v.Texts(), m.Text("cfgEffort")) || panel.Y >= editor.Y {
+				t.Fatalf("%dx%d preview did not stack above the editor: panel=%+v editor=%+v", size[0], size[1], panel, editor)
 			}
 		}
 		if err := v.Click(m.Text("prPreviewClose")); err != nil {

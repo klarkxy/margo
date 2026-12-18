@@ -47,14 +47,14 @@ func init() {
 
 // The preview toggle stays in the page header at every width; the window width
 // only decides whether an open preview sits beside the editor or above it.
-func (m *Model) settingsPreviewHeader(c *ui.Context, sub int) {
+func (m *Model) settingsPreviewHeader(c *ui.Context, sub int, enabled, open bool) {
 	colors := pal(c)
 	title := m.Text("subReview")
 	if sub == ConfigSubPolling {
 		title = m.Text("subPolling")
 	}
 	labelKey := "prPreviewToggle"
-	if m.prPreview.open {
+	if open {
 		labelKey = "prPreviewClose"
 	}
 	label := m.Text(labelKey)
@@ -62,7 +62,9 @@ func (m *Model) settingsPreviewHeader(c *ui.Context, sub int) {
 		Background(colors.Surface).BorderWidth(0, 0, 1, 0).BorderColor(colors.Border).Children(func() {
 		ui.Text(c, title).FontSize(15).Bold().TextColor(colors.Text).Shrink(1).MinWidth(0)
 		ui.Spacer(c)
-		if uiButtonSmall(c, label, btnSecondary).Key("settings:preview-toggle").Role(ui.RoleDisclosure).Label(label).Expanded(m.prPreview.open).FocusRing(true).Clicked() {
+		button := uiButtonSmall(c, label, btnSecondary).Key("settings:preview-toggle").Role(ui.RoleDisclosure).Label(label).
+			Expanded(open).Disabled(!enabled).FocusRing(enabled)
+		if enabled && button.Clicked() {
 			m.prPreview.open = !m.prPreview.open
 		}
 	})
@@ -139,8 +141,8 @@ func (m *Model) prCurrentDecision(c *ui.Context, pr engine.PRView) {
 	colors := pal(c)
 	field := func(label, value string, bold bool, color ui.Color) {
 		ui.Row(c).FillWidth().AlignItems(ui.Start).Gap(8).Children(func() {
-			ui.Text(c, label).Width(64).Shrink(0).FontSize(11.5).Bold().TextColor(colors.TextMuted)
-			text := ui.Text(c, value).Grow(1).MinWidth(0).FontSize(12).TextColor(color).MaxLines(2).Ellipsis("...")
+			ui.Text(c, label).Width(64).Shrink(0).NoWrap().FontSize(11.5).Bold().TextColor(colors.TextMuted)
+			text := ui.Text(c, value).Grow(1).Basis(0).MinWidth(0).FontSize(12).TextColor(color).MaxLines(2).Ellipsis("...")
 			if bold {
 				text.Bold()
 			}
@@ -169,8 +171,8 @@ func (m *Model) prCurrentDecision(c *ui.Context, pr engine.PRView) {
 	}
 	if len(decision) > 0 {
 		ui.Row(c).FillWidth().AlignItems(ui.Start).Gap(8).Children(func() {
-			ui.Text(c, m.Text("prCurrent")+":").FontSize(12).Bold().TextColor(colors.TextMuted)
-			ui.Text(c, strings.Join(decision, " · ")).FontSize(12).Bold().TextColor(colors.Text).Grow(1).MinWidth(0).MaxLines(2).Ellipsis("...")
+			ui.Text(c, m.Text("prCurrent")+":").Shrink(0).NoWrap().FontSize(12).Bold().TextColor(colors.TextMuted)
+			ui.Text(c, strings.Join(decision, " · ")).Grow(1).Basis(0).MinWidth(0).FontSize(12).Bold().TextColor(colors.Text).MaxLines(2).Ellipsis("...")
 		})
 	}
 	if pr.Reason != "" {
@@ -179,8 +181,8 @@ func (m *Model) prCurrentDecision(c *ui.Context, pr engine.PRView) {
 			reason = m.Text(ex.key)
 		}
 		ui.Row(c).FillWidth().AlignItems(ui.Start).Gap(8).Children(func() {
-			ui.Text(c, m.Text("prExplanation")+":").FontSize(12).Bold().TextColor(colors.TextMuted)
-			ui.Text(c, reason).FontSize(12).TextColor(colors.Text).Grow(1).MinWidth(0).MaxLines(3).Ellipsis("...")
+			ui.Text(c, m.Text("prExplanation")+":").Shrink(0).NoWrap().FontSize(12).Bold().TextColor(colors.TextMuted)
+			ui.Text(c, reason).Grow(1).Basis(0).MinWidth(0).FontSize(12).TextColor(colors.Text).MaxLines(3).Ellipsis("...")
 		})
 	}
 }
