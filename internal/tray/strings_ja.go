@@ -456,6 +456,7 @@ var stringsJA = map[string]string{
 	"draftOriginAutoFailed":   "自動投稿に失敗",
 	"draftOriginIncomplete":   "下書きが不完全なため自動投稿なし",
 	"draftOriginNotPosted":    "自動投稿なし",
+	"draftOriginDeferred":     "自動投稿を保留",
 	"attnAccess":              "権限の問題",
 	"attnPublishLine":         "公開は完了した可能性があります。結果を確認してください。",
 	"attnDraftLine":           "%d 件の指摘が確認待ちです",
@@ -633,6 +634,15 @@ var stringsJA = map[string]string{
 	"autoPostPosted":       "自動投稿済み",
 	"autoPostFailed":       "自動投稿に失敗",
 	"autoPostSkipped":      "自動投稿をスキップ",
+	"autoPostDeferred":     "自動投稿を保留",
+
+	"pubReason_shutdown":           "サービスを終了中です。次回起動時に確認してから自動投稿します。",
+	"pubReason_head_changed":       "PR に新しいコミットがあるため、古い下書きは自動投稿しません。",
+	"pubReason_draft_handled":      "下書きは手動で処理済みのため、自動投稿しません。",
+	"pubReason_draft_unavailable":  "下書きが存在しないため、自動投稿しません。",
+	"pubReason_draft_incomplete":   "下書きが不完全なため、自動投稿しません。",
+	"pubReason_auto_post_disabled": "自動投稿が無効なため、自動投稿しません。",
+	"pubReason_scope_changed":      "監視範囲が変更されました。確認後に自動投稿します。",
 
 	"repoAccessTitle":               "レビューアカウントのリポジトリアクセス",
 	"repoAccessOperations":          "PR の読み取り：%s · レビューの送信：%s",

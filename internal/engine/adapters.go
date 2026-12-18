@@ -201,7 +201,19 @@ func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow fun
 		return state.Publication{Status: "skipped", Warnings: []string{"Auto-post skipped: review eligibility could not be confirmed. The draft remains local."}}
 	}
 	if errors.Is(err, runner.ErrDraftPR) {
-		return state.Publication{Status: "skipped"}
+		// runner.Post reads the live pull before it calls AllowAutoPost, so a
+		// pull that turned draft never reaches the gate. Map it to the same
+		// reason the gate reports.
+		return state.Publication{Status: "skipped", Reason: string(policy.ReasonDraftPR)}
+	}
+	if errors.Is(err, runner.ErrRefused) {
+		text := err.Error()
+		switch {
+		case strings.Contains(text, "only open PRs can be reviewed"):
+			return state.Publication{Status: "skipped", Reason: string(policy.ReasonClosed)}
+		case strings.Contains(text, "draft is stale"):
+			return state.Publication{Status: "skipped", Reason: ReasonHeadChanged}
+		}
 	}
 	if err != nil {
 		out.Status = "failed"

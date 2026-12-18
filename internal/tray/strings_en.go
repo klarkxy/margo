@@ -456,6 +456,7 @@ var stringsEN = map[string]string{
 	"draftOriginAutoFailed":   "Auto-post failed",
 	"draftOriginIncomplete":   "Incomplete draft, not auto-posted",
 	"draftOriginNotPosted":    "Not auto-posted",
+	"draftOriginDeferred":     "Auto-post deferred",
 	"attnAccess":              "Access issues",
 	"attnPublishLine":         "Publishing may have completed; check the result.",
 	"attnDraftLine":           "%d findings awaiting confirmation",
@@ -633,6 +634,15 @@ var stringsEN = map[string]string{
 	"autoPostPosted":       "Auto-posted",
 	"autoPostFailed":       "Auto-post failed",
 	"autoPostSkipped":      "Auto-post skipped",
+	"autoPostDeferred":     "Auto-post deferred",
+
+	"pubReason_shutdown":           "The service is shutting down; it will auto-post after the next start confirms the scope.",
+	"pubReason_head_changed":       "The pull request has a new commit, so the old draft is no longer auto-posted.",
+	"pubReason_draft_handled":      "The draft was handled manually, so it is no longer auto-posted.",
+	"pubReason_draft_unavailable":  "The draft no longer exists, so it is no longer auto-posted.",
+	"pubReason_draft_incomplete":   "The draft is incomplete, so it is no longer auto-posted.",
+	"pubReason_auto_post_disabled": "Auto-post is disabled, so the draft is no longer auto-posted.",
+	"pubReason_scope_changed":      "The watch scope changed; it will auto-post once the new scope is confirmed.",
 
 	"repoAccessTitle":               "Reviewer repository access",
 	"repoAccessOperations":          "Read PRs: %s · Submit reviews: %s",

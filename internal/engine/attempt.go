@@ -261,91 +261,25 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		}()
 	}
 
-	if !e.shutdown && outcome == state.OutcomeSucceeded && draftID != "" {
-		in := e.input(pr, now)
-		if ok, _ := policy.ShouldAutoPost(in, ra.attempt.Trigger); ok {
-			if result.Draft != nil && result.Draft.IsIncomplete() {
-				warn := incompleteAutoPostWarning(draftID)
-				e.logf("attempt %s: %s", id, warn)
-				publication := state.Publication{
-					Status:   "skipped",
-					Warnings: []string{warn},
-				}
-				pev := state.AttemptEvent{
-					Ev: state.EvPublished, ID: id, At: now,
-					DraftID: draftID, Publish: &publication,
-				}
-				if err := e.store.AppendAttempt(pev); err != nil {
-					e.logf("publish event %s: %v", id, err)
-				}
-				if view != nil {
-					pub := publication
-					view.Publish = &pub
-				}
-			} else {
-				pr.publishing = true
-				pr.dirty = true
-				draftIDC := draftID
-				attemptID := id
-				version := e.pullVersion(key)
-				e.inFlightPubs++
-				e.pubWG.Add(1)
-				go func() {
-					defer e.pubWG.Done()
-					ctx, cancel := context.WithTimeout(e.pubCtx, 2*time.Minute)
-					publication := state.Publication{Status: "skipped"}
-					// Check before dispatch and again with the runner's live GetPR
-					// before starting a new publish intent. No extra network read.
-					allow := func(live *gh.PR) bool {
-						ok, err := callActorDuringDrain(e, ctx, live != nil, func() (bool, error) {
-							if version != e.pullVersion(key) || e.prs[key] != pr {
-								return false, nil
-							}
-							if live != nil {
-								if !live.Matches(key.Owner, key.Repo, key.Number) || live.State != "open" ||
-									pr.obs == nil || !strings.EqualFold(live.HeadSHA, pr.obs.HeadSHA) {
-									return false, nil
-								}
-								e.observeOpenPull(key, live.Pull(), e.clock.Now())
-								version = e.pullVersion(key)
-							}
-							ok, _ := policy.ShouldAutoPost(e.input(pr, e.clock.Now()), ra.attempt.Trigger)
-							return ok, nil
-						})
-						return err == nil && ok
-					}
-					if allow(nil) {
-						publication = e.publisher.AutoPost(ctx, draftIDC, func(live gh.PR) bool { return allow(&live) })
-					}
-					cancel()
-					e.send(func() {
-						e.inFlightPubs--
-						if p, ok := e.prs[key]; ok {
-							p.publishing = false
-							p.dirty = true
-						}
-						pev := state.AttemptEvent{
-							Ev: state.EvPublished, ID: attemptID, At: e.clock.Now(),
-							DraftID: draftIDC, Publish: &publication,
-						}
-						if err := e.store.AppendAttempt(pev); err != nil {
-							e.logf("publish event %s: %v", attemptID, err)
-						}
-						if v, ok := e.attempts[attemptID]; ok {
-							pub := publication
-							v.Publish = &pub
-						}
-						if publication.Status == "failed" && version == e.pullVersion(key) && needsVerification(publication.Error) {
-							pr.awaitVerification("publication_unverified")
-						}
-						if e.shutdown {
-							e.publishSnapshot("")
-							return
-						}
-						e.decideAndDispatch([]state.PRKey{key})
-					})
-				}()
+	if outcome == state.OutcomeSucceeded && draftID != "" {
+		incomplete := result.Draft != nil && result.Draft.IsIncomplete()
+		ok, reason := policy.ShouldAutoPost(e.input(pr, now), ra.attempt.Trigger)
+		switch {
+		case !ok:
+			// A hold that can clear later keeps the draft queued for a retry.
+			if deferrableAutoPostReason(reason) && !incomplete {
+				e.deferAutoPost(pr, id, draftID, head, ra.attempt.Trigger, string(reason))
 			}
+		case incomplete:
+			warn := incompleteAutoPostWarning(draftID)
+			e.logf("attempt %s: %s", id, warn)
+			e.recordPublication(pr, id, draftID, state.Publication{Status: "skipped", Warnings: []string{warn}})
+		case e.shutdown:
+			// A review that only finishes during graceful shutdown is queued
+			// for the next start, which confirms the scope before publishing.
+			e.deferAutoPost(pr, id, draftID, head, ra.attempt.Trigger, ReasonShutdown)
+		default:
+			e.startAutoPost(pr, id, draftID, head, ra.attempt.Trigger)
 		}
 	}
 	if breakerChanged || (ev.Usage != nil && ev.Usage.Total() > 0 && e.hasAnyTokenBudget()) {
@@ -353,4 +287,70 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	} else {
 		e.decideAndDispatch([]state.PRKey{key})
 	}
+}
+
+// startAutoPost publishes a completed draft through the publisher. Eligibility
+// is checked before dispatch and again with the runner's live GetPR before a
+// new publish intent starts.
+func (e *Engine) startAutoPost(pr *prState, attemptID, draftID, head string, trigger policy.Trigger) {
+	key := pr.key
+	pr.publishing = true
+	pr.dirty = true
+	version := e.pullVersion(key)
+	e.inFlightPubs++
+	e.pubWG.Add(1)
+	go func() {
+		defer e.pubWG.Done()
+		ctx, cancel := context.WithTimeout(e.pubCtx, 2*time.Minute)
+		publication := state.Publication{Status: "skipped"}
+		// A refused gate is settled on the actor: a hold that can still clear
+		// keeps the draft deferred instead of recording a terminal skip.
+		var refused *autoPostGate
+		// Check before dispatch and again with the runner's live GetPR
+		// before starting a new publish intent. No extra network read.
+		allow := func(live *gh.PR) bool {
+			gate, err := callActorDuringDrain(e, ctx, live != nil, func() (autoPostGate, error) {
+				return e.autoPostGate(pr, key, version, trigger, head, live), nil
+			})
+			if err != nil {
+				if g := gateRefusal(err); g != nil {
+					refused = g
+				}
+				return false
+			}
+			if gate.observed {
+				version = gate.version
+			}
+			if !gate.ok {
+				refused = &gate
+				return false
+			}
+			return true
+		}
+		if allow(nil) {
+			publication = e.publisher.AutoPost(ctx, draftID, func(live gh.PR) bool { return allow(&live) })
+		}
+		cancel()
+		e.send(func() {
+			e.inFlightPubs--
+			if p, ok := e.prs[key]; ok {
+				p.publishing = false
+				p.dirty = true
+			}
+			switch {
+			case refused != nil:
+				e.settleAutoPost(pr, attemptID, draftID, head, trigger, *refused, publication)
+			default:
+				e.recordPublication(pr, attemptID, draftID, publication)
+				if publication.Status == "failed" && version == e.pullVersion(key) && needsVerification(publication.Error) {
+					pr.awaitVerification("publication_unverified")
+				}
+			}
+			if e.shutdown {
+				e.publishSnapshot("")
+				return
+			}
+			e.decideAndDispatch([]state.PRKey{key})
+		})
+	}()
 }

@@ -49,6 +49,10 @@ func publishPosted(a engine.AttemptView) bool {
 	return a.Publish != nil && a.Publish.Status == "posted"
 }
 
+func publishDeferred(a engine.AttemptView) bool {
+	return a.Publish != nil && a.Publish.Status == engine.PublicationDeferred
+}
+
 func draftOriginFor(attempt engine.AttemptView, summary store.DraftSummary) draftOrigin {
 	if publishPosted(attempt) {
 		return draftOriginUnknown
@@ -58,6 +62,9 @@ func draftOriginFor(attempt engine.AttemptView, summary store.DraftSummary) draf
 	}
 	if publishFailed(attempt) {
 		return draftOriginAutoFailed
+	}
+	if publishDeferred(attempt) {
+		return draftOriginDeferred
 	}
 	if summary.Incomplete {
 		return draftOriginIncomplete
@@ -75,6 +82,8 @@ func (m *Model) draftOriginLabel(origin draftOrigin) string {
 		return m.Text("draftOriginIncomplete")
 	case draftOriginNotPosted:
 		return m.Text("draftOriginNotPosted")
+	case draftOriginDeferred:
+		return m.Text("draftOriginDeferred")
 	}
 	return ""
 }
@@ -84,6 +93,8 @@ func draftOriginTone(origin draftOrigin) tone {
 	case draftOriginAutoFailed:
 		return toneDanger
 	case draftOriginIncomplete:
+		return toneWarning
+	case draftOriginDeferred:
 		return toneWarning
 	}
 	return toneNeutral
@@ -189,6 +200,7 @@ const (
 	draftOriginAutoFailed             // watch, Publish != nil && Status == "failed"
 	draftOriginIncomplete             // watch, not failed, summary.Incomplete
 	draftOriginNotPosted              // watch, anything else (Publish nil or "skipped" for other reasons)
+	draftOriginDeferred               // watch, Publish != nil && Status == "deferred"
 )
 
 type PRItem struct {
