@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/store"
@@ -297,34 +299,63 @@ func (m *Model) configFieldError(c *ui.Context, key string) {
 	}
 }
 
-func (m *Model) renderConfigSaveActions(c *ui.Context, dirty, canSave bool, savedMsg string) {
+func (m *Model) renderConfigSaveStatus(c *ui.Context, dirty bool, savedMsg string) {
+	colors := pal(c)
 	saving := m.configSaveInFlight()
 	repair := m.canRepairConfigForm()
 	err := m.configApplyError()
 	switch {
 	case saving:
-		uiBadge(c, m.Text("cfgApplying"), toneInfo)
+		ui.Row(c).Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
+			if m.WindowVisible() {
+				ui.Spinner(c).Size(14, 14).TextColor(colors.Info)
+			}
+			uiBadge(c, m.Text("cfgApplying"), toneInfo)
+		})
 	case err != nil:
-		ui.Text(c, fmt.Sprintf(m.Text("cfgApplyFailed"), firstLine(err.Error()))).FontSize(12).TextColor(pal(c).Danger).MaxLines(3).Ellipsis("...")
+		conflict := watchConflict(err)
 		var field *configFieldError
-		if errors.As(err, &field) && uiButtonSmall(c, m.Text("cfgLocate"), btnSecondary).Clicked() {
-			m.jumpToConfigField(field.field)
+		var apiErr *api.Error
+		validation := errors.As(err, &field) || errors.Is(err, store.ErrInvalidConfig) ||
+			errors.As(err, &apiErr) && apiErr.Status == http.StatusBadRequest
+		badge := m.Text("cfgStatePartial")
+		if conflict {
+			badge = m.Text("cfgStateConflict")
+		} else if validation {
+			badge = m.Text("cfgStateValidation")
 		}
+		ui.Column(c).Gap(4).Children(func() {
+			ui.Row(c).Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
+				uiBadge(c, badge, toneDanger)
+				if conflict {
+					if uiButtonSmall(c, m.Text("cfgReload"), btnSecondary).Disabled(saving).Clicked() {
+						if action := m.requestConfigReload(); action != nil {
+							m.Run(action)
+						}
+					}
+				} else if field != nil && uiButtonSmall(c, m.Text("cfgLocate"), btnSecondary).Clicked() {
+					m.jumpToConfigField(field.field)
+				}
+			})
+			if conflict {
+				ui.Text(c, m.Text("cfgApplyConflict")).FontSize(12).TextColor(colors.Danger).MaxLines(3).Ellipsis("...")
+			} else {
+				ui.Text(c, fmt.Sprintf(m.Text("cfgApplyFailed"), firstLine(err.Error()))).FontSize(12).TextColor(colors.Danger).MaxLines(3).Ellipsis("...")
+			}
+		})
+	case repair:
+		uiBadge(c, m.Text("cfgStateRepair"), toneWarning)
 	case dirty:
 		uiBadge(c, m.Text("cfgPendingChanges"), toneWarning)
 	case savedMsg != "":
 		uiBadge(c, savedMsg, toneSuccess)
 	}
-	if repair || dirty {
-		label := m.Text("cfgApplyChanges")
-		if repair {
-			label = m.Text("cfgSaveRepair")
-		}
-		if uiButton(c, label, btnPrimary).Disabled(!canSave || saving).Clicked() {
-			m.saveForm()
-		}
-	}
+}
 
+func (m *Model) renderConfigSaveActions(c *ui.Context, dirty, canSave bool, savedMsg string) {
+	_ = savedMsg
+	saving := m.configSaveInFlight()
+	repair := m.canRepairConfigForm()
 	if dirty {
 		discardBtn := uiButton(c, m.Text("cfgDiscardReload"), btnSecondary)
 		if discardBtn.Pressed() {
@@ -334,6 +365,15 @@ func (m *Model) renderConfigSaveActions(c *ui.Context, dirty, canSave bool, save
 			if action := m.requestConfigReload(); action != nil {
 				m.Run(action)
 			}
+		}
+	}
+	if repair || dirty {
+		label := m.Text("cfgApplyChanges")
+		if repair {
+			label = m.Text("cfgSaveRepair")
+		}
+		if uiButton(c, label, btnPrimary).Disabled(!canSave || saving).Clicked() {
+			m.saveForm()
 		}
 	}
 }

@@ -396,6 +396,12 @@ func (m *Model) configModelProviderDetail(c *ui.Context, pal palette, selectedNa
 		m.providerDetailTarget = provCfg
 	}
 	builtin := isProviderTemplate(provCfg)
+	urlFieldKey := "provider.url." + selectedName
+	clearURLFocus := func() {
+		if m.focusConfigKey == urlFieldKey {
+			m.focusConfigKey = ""
+		}
+	}
 
 	ui.Column(c).FillWidth().Padding(14, 16, 14, 16).Gap(12).Draw(func(p *ui.Painter, r ui.Rect) {
 		drawPanel(p, r, pal.Surface, pal.Border)
@@ -465,6 +471,7 @@ func (m *Model) configModelProviderDetail(c *ui.Context, pal palette, selectedNa
 				}
 			})
 			if builtin && !m.providerDetailAdvanced {
+				clearURLFocus()
 				ui.Text(c, provCfg.BaseURL).FontSize(13).TextColor(pal.Text)
 			} else if provIdx >= 0 {
 				urlPlaceholder := "https://api.openai.com/v1"
@@ -472,10 +479,10 @@ func (m *Model) configModelProviderDetail(c *ui.Context, pal palette, selectedNa
 					urlPlaceholder = orDefault(status.BaseURL, "http://127.0.0.1:3425")
 				}
 				p := &m.cfgForm.Providers[provIdx]
-				urlFieldKey := "provider.url." + selectedName
 				// Stored keys are scoped by provider name, not by URL. Never
 				// silently reuse one at a new destination or delete it on edit.
 				if !m.providerAddressEditable(selectedName) {
+					clearURLFocus()
 					ui.Text(c, p.BaseURL).FontSize(13).TextColor(pal.Text)
 					if status.KeySource == "keyring" {
 						ui.Text(c, m.Text("providerClearBeforeURL")).FontSize(12).TextColor(pal.TextMuted)
@@ -495,6 +502,7 @@ func (m *Model) configModelProviderDetail(c *ui.Context, pal palette, selectedNa
 					m.clearProviderSecrets()
 				}
 			} else {
+				clearURLFocus()
 				baseURL := status.BaseURL
 				if strings.TrimSpace(baseURL) == "" {
 					baseURL = "http://127.0.0.1:3425/v1"
