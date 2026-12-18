@@ -715,12 +715,13 @@ func (m *Model) sampleScope() store.RunScope {
 
 type previewRow struct {
 	label, value, source string
+	unknown              bool
 }
 
 func (m *Model) runPreviewRows(p runPreview) []previewRow {
 	row := func(key string, f previewField, value string) previewRow {
 		if f.Unknown != "" {
-			return previewRow{label: m.Text(key), value: m.Text(f.Unknown)}
+			return previewRow{label: m.Text(key), value: m.Text(f.Unknown), unknown: true}
 		}
 		return previewRow{label: m.Text(key), value: value, source: m.localizedResolutionSource(f.Source)}
 	}

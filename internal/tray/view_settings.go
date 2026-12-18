@@ -34,12 +34,18 @@ func (m *Model) settingsPage(c *ui.Context) {
 	nav, hasNav := m.modelSettingsSectionNav()
 	// The directory layout depends only on the window width, so switching
 	// between settings subpages keeps the rail and its focused tab in place.
-	// Below the wide-preview breakpoint the preview stays behind its inline
-	// disclosure so the editor keeps at least 520px beside the rail.
+	// Width only decides whether an open preview sits beside the editor or
+	// directly above it. The preview is always opt-in from the page header.
 	verticalNav := hasNav && width >= subNavRailBreakpoint
+	openPreview := preview && m.prPreview.open
 	maxWidth := float32(960)
-	if wide {
+	if wide && openPreview {
 		maxWidth = 1370
+	}
+	renderHeader := func() {
+		if preview {
+			m.settingsPreviewHeader(c, sub)
+		}
 	}
 	body := func() {
 		scroll := ui.Scroll(c).Key(fmt.Sprintf("settings:%d:%d", sub, m.modelTab)).Grow(1).MinHeight(0).Background(pal.Canvas)
@@ -87,21 +93,17 @@ func (m *Model) settingsPage(c *ui.Context) {
 						}
 					})
 				}
-				if wide {
+				switch {
+				case openPreview && wide:
 					ui.Row(c).FillWidth().Gap(16).AlignItems(ui.Start).Children(func() {
 						editor()
 						ui.Column(c).Width(364).Shrink(0).Children(func() { m.prPreviewPanel(c) })
 					})
-				} else {
+				case openPreview:
+					m.prPreviewPanel(c)
 					editor()
-					if preview {
-						if uiDisclosure(c, m.Text("prCompare"), m.prPreview.open).Clicked() {
-							m.prPreview.open = !m.prPreview.open
-						}
-						if m.prPreview.open {
-							m.prPreviewPanel(c)
-						}
-					}
+				default:
+					editor()
 				}
 			})
 		})
@@ -110,6 +112,7 @@ func (m *Model) settingsPage(c *ui.Context) {
 		ui.Row(c).FillWidth().Grow(1).MinHeight(0).Children(func() {
 			m.sectionNavVertical(c, nav)
 			ui.Column(c).Key("settings:main").Grow(1).MinWidth(0).FillHeight().MinHeight(0).Children(func() {
+				renderHeader()
 				body()
 				m.configActionBarSlot(c, ready, m.cfgDirty, canSave, savedMsg)
 			})
@@ -119,6 +122,7 @@ func (m *Model) settingsPage(c *ui.Context) {
 	if hasNav {
 		m.sectionNavHorizontal(c, nav)
 	}
+	renderHeader()
 	body()
 	m.configActionBarSlot(c, ready, m.cfgDirty, canSave, savedMsg)
 }

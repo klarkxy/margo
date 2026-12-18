@@ -18,6 +18,7 @@ import (
 // workbench, edits config, or changes the PR used by a manual review.
 type prPreviewPicker struct {
 	open, choosing, sample   bool
+	showAll                  bool
 	workbench, picked, query string
 }
 
@@ -195,6 +196,24 @@ type prCompareResult struct {
 	applied, draft           runPreview
 	appliedScope, draftScope string
 	appliedErr, draftErr     error
+}
+
+// Unknown rows stay visible as uncertain conditions even when both sides show
+// the same placeholder text. Comparable rows only report a difference when
+// both sides resolved and their visible content differs.
+func splitPRRows(applied, draft []previewRow) (changed, uncertain, unchanged []int) {
+	for i := range applied {
+		a, b := applied[i], draft[i]
+		switch {
+		case a.unknown || b.unknown:
+			uncertain = append(uncertain, i)
+		case a != b:
+			changed = append(changed, i)
+		default:
+			unchanged = append(unchanged, i)
+		}
+	}
+	return changed, uncertain, unchanged
 }
 
 func (m *Model) comparePR(s prPreviewSnapshot, pr engine.PRView, sample bool) prCompareResult {

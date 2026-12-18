@@ -11,20 +11,31 @@ import (
 func init() {
 	for k, v := range map[string][3]string{
 		"prCompare":        {"预览对 PR 的影响", "Preview PR impact", "PR への影響を確認"},
+		"prPreviewToggle":  {"PR 预览", "PR preview", "PR プレビュー"},
+		"prPreviewClose":   {"关闭预览", "Close preview", "プレビューを閉じる"},
 		"prSwitch":         {"切换 PR", "Switch PR", "PR を変更"},
 		"prSample":         {"手填样例", "Try a sample", "手入力"},
 		"prReturn":         {"返回所选 PR", "Use selected PR", "選択した PR に戻る"},
 		"prEmpty":          {"当前 PR 不可用。可以手填样例。", "No current PR. Try a sample instead.", "現在の PR がありません。手入力で確認できます。"},
 		"prPickSearch":     {"搜索仓库、编号、标题或作者", "Search by repo, number, title or author", "リポジトリ、番号、タイトル、作成者で検索"},
+		"prFieldPR":        {"PR", "PR", "PR"},
+		"prFieldHead":      {"HEAD", "HEAD", "HEAD"},
 		"prCurrent":        {"当前决策", "Current decision", "現在の判定"},
-		"prFilters":        {"自动初筛", "Auto filters", "自動選別"},
+		"prExplanation":    {"说明", "Explanation", "説明"},
 		"prUncertain":      {"未知，需服务重新判断", "Unknown · service must recheck", "不明・サービスの再判定が必要"},
 		"prRepoExcluded":   {"仓库不在范围内", "Repo out of scope", "リポジトリが対象外"},
 		"prRoleExcluded":   {"作者角色不符", "Author role excluded", "作成者の役割が対象外"},
 		"prAuthorExcluded": {"作者账号不符", "Author account excluded", "作成者が対象外"},
 		"prScopeMatch":     {"仓库和作者条件匹配", "Repo and author match", "リポジトリと作成者が一致"},
+		"prFilters":        {"自动初筛", "Auto filters", "自動選別"},
 		"prApplied":        {"已应用", "Applied", "適用中"},
 		"prDraft":          {"修改后", "After edits", "変更後"},
+		"prChangedGroup":   {"有变化的值", "Changed values", "変更された値"},
+		"prUncertainGroup": {"尚未确定的条件", "Not yet determined", "未確定の条件"},
+		"prUnchangedGroup": {"未变化的值", "Unchanged values", "変更のない値"},
+		"prShowAll":        {"展示全部", "Show all", "すべて表示"},
+		"prShowLess":       {"收起", "Show less", "折りたたむ"},
+		"prNoChanges":      {"没有可比较的变化。", "No comparable differences.", "比較できる差分はありません。"},
 		"prConfigChanged":  {"配置版本不一致或服务不可用，无法对比。", "Config versions differ or the service is unavailable.", "設定の版が異なるか、サービスを利用できません。"},
 		"prCaution":        {"仅对比参数和初筛条件。是否启动或发布由服务重新判断。", "Settings and filters only. The service decides whether to run or publish.", "設定と選別条件のみを比較します。開始と公開はサービスが再判定します。"},
 	} {
@@ -32,6 +43,29 @@ func init() {
 			stringTable[lang][k] = v[i]
 		}
 	}
+}
+
+// The preview toggle stays in the page header at every width; the window width
+// only decides whether an open preview sits beside the editor or above it.
+func (m *Model) settingsPreviewHeader(c *ui.Context, sub int) {
+	colors := pal(c)
+	title := m.Text("subReview")
+	if sub == ConfigSubPolling {
+		title = m.Text("subPolling")
+	}
+	labelKey := "prPreviewToggle"
+	if m.prPreview.open {
+		labelKey = "prPreviewClose"
+	}
+	label := m.Text(labelKey)
+	ui.Row(c).Key("settings:preview-header").FillWidth().Shrink(0).Padding(8, 24, 8, 24).Gap(8).AlignItems(ui.Center).Wrap().
+		Background(colors.Surface).BorderWidth(0, 0, 1, 0).BorderColor(colors.Border).Children(func() {
+		ui.Text(c, title).FontSize(15).Bold().TextColor(colors.Text).Shrink(1).MinWidth(0)
+		ui.Spacer(c)
+		if uiButtonSmall(c, label, btnSecondary).Key("settings:preview-toggle").Role(ui.RoleDisclosure).Label(label).Expanded(m.prPreview.open).FocusRing(true).Clicked() {
+			m.prPreview.open = !m.prPreview.open
+		}
+	})
 }
 
 func (m *Model) prPreviewPanel(c *ui.Context) {
@@ -103,7 +137,20 @@ func uiButtonBasePR(c *ui.Context, id, title string, colors palette) ui.Element 
 
 func (m *Model) prCurrentDecision(c *ui.Context, pr engine.PRView) {
 	colors := pal(c)
-	ui.Text(c, pr.Key.String()+" · "+pr.Title).FontSize(13).Bold().TextColor(colors.Text).MaxLines(2).Ellipsis("...")
+	field := func(label, value string, bold bool, color ui.Color) {
+		ui.Row(c).FillWidth().AlignItems(ui.Start).Gap(8).Children(func() {
+			ui.Text(c, label).Width(64).Shrink(0).FontSize(11.5).Bold().TextColor(colors.TextMuted)
+			text := ui.Text(c, value).Grow(1).MinWidth(0).FontSize(12).TextColor(color).MaxLines(2).Ellipsis("...")
+			if bold {
+				text.Bold()
+			}
+		})
+	}
+	field(m.Text("prFieldPR"), pr.Key.String()+" · "+pr.Title, true, colors.Text)
+	head := pr.Head
+	if len(head) > 8 {
+		head = head[:8]
+	}
 	author := m.Text("previewAuthor")
 	if pr.Author != "" {
 		author = "@" + pr.Author
@@ -112,23 +159,29 @@ func (m *Model) prCurrentDecision(c *ui.Context, pr engine.PRView) {
 	if a := exampleScope(pr).AuthorAssociation; a != "" {
 		role = m.roleLabel(a)
 	}
-	ui.Text(c, author+" · "+role+" · "+pr.Head[:min(len(pr.Head), 8)]).FontSize(12).TextColor(colors.TextMuted)
-	var status []string
+	field(m.Text("prFieldHead"), head+" · "+author+" · "+role, false, colors.TextMuted)
+	var decision []string
 	if pr.Action != "" {
-		status = append(status, m.discoveryLabel(string(pr.Action)))
+		decision = append(decision, m.discoveryLabel(string(pr.Action)))
+	}
+	if !pr.At.IsZero() {
+		decision = append(decision, pr.At.Local().Format(time.DateTime))
+	}
+	if len(decision) > 0 {
+		ui.Row(c).FillWidth().AlignItems(ui.Start).Gap(8).Children(func() {
+			ui.Text(c, m.Text("prCurrent")+":").FontSize(12).Bold().TextColor(colors.TextMuted)
+			ui.Text(c, strings.Join(decision, " · ")).FontSize(12).Bold().TextColor(colors.Text).Grow(1).MinWidth(0).MaxLines(2).Ellipsis("...")
+		})
 	}
 	if pr.Reason != "" {
 		reason := m.discoveryLabel(string(pr.Reason))
 		if ex, ok := reasonExplanations[pr.Reason]; ok {
 			reason = m.Text(ex.key)
 		}
-		status = append(status, reason)
-	}
-	if !pr.At.IsZero() {
-		status = append(status, pr.At.Local().Format(time.DateTime))
-	}
-	if len(status) > 0 {
-		ui.Text(c, m.Text("prCurrent")+": "+strings.Join(status, " · ")).FontSize(12).TextColor(colors.Text)
+		ui.Row(c).FillWidth().AlignItems(ui.Start).Gap(8).Children(func() {
+			ui.Text(c, m.Text("prExplanation")+":").FontSize(12).Bold().TextColor(colors.TextMuted)
+			ui.Text(c, reason).FontSize(12).TextColor(colors.Text).Grow(1).MinWidth(0).MaxLines(3).Ellipsis("...")
+		})
 	}
 }
 
@@ -146,8 +199,8 @@ func (m *Model) renderPRComparison(c *ui.Context, result prCompareResult) {
 		}
 		applied, draft := m.runPreviewRows(result.applied), m.runPreviewRows(result.draft)
 		if result.appliedScope != "" {
-			applied = append([]previewRow{{label: m.Text("prFilters"), value: m.Text(result.appliedScope)}}, applied...)
-			draft = append([]previewRow{{label: m.Text("prFilters"), value: m.Text(result.draftScope)}}, draft...)
+			applied = append([]previewRow{{label: m.Text("prFilters"), value: m.Text(result.appliedScope), unknown: result.appliedScope == "prUncertain"}}, applied...)
+			draft = append([]previewRow{{label: m.Text("prFilters"), value: m.Text(result.draftScope), unknown: result.draftScope == "prUncertain"}}, draft...)
 		}
 		cell := func(row previewRow, changed bool) {
 			ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
@@ -161,21 +214,56 @@ func (m *Model) renderPRComparison(c *ui.Context, result prCompareResult) {
 				}
 			})
 		}
-		line := func(a, b previewRow, compare bool) {
+		line := func(a, b previewRow, highlight bool) {
 			ui.Row(c).FillWidth().AlignItems(ui.Start).Gap(8).Children(func() {
 				ui.Text(c, a.label).Width(82).FontSize(12).TextColor(colors.TextMuted)
 				if result.appliedErr == nil {
 					cell(a, false)
 				}
 				if result.draftErr == nil {
-					cell(b, compare && a != b)
+					cell(b, highlight)
 				}
 			})
 		}
-		line(previewRow{value: m.Text("prApplied")}, previewRow{value: m.Text("prDraft")}, false)
-		for i, a := range applied {
+		divider := func() {
 			ui.Box(c).FillWidth().Height(1).Background(colors.Border)
-			line(a, draft[i], result.appliedErr == nil && result.draftErr == nil)
+		}
+		if result.appliedErr != nil || result.draftErr != nil {
+			line(previewRow{value: m.Text("prApplied")}, previewRow{value: m.Text("prDraft")}, false)
+			for i := range applied {
+				divider()
+				line(applied[i], draft[i], false)
+			}
+			return
+		}
+		changed, uncertain, unchanged := splitPRRows(applied, draft)
+		group := func(key string, indices []int, highlight bool) {
+			if len(indices) == 0 {
+				return
+			}
+			divider()
+			ui.Text(c, m.Text(key)).FontSize(11.5).Bold().TextColor(colors.TextMuted)
+			for _, i := range indices {
+				line(applied[i], draft[i], highlight)
+			}
+		}
+		line(previewRow{value: m.Text("prApplied")}, previewRow{value: m.Text("prDraft")}, false)
+		group("prChangedGroup", changed, true)
+		group("prUncertainGroup", uncertain, false)
+		if m.prPreview.showAll {
+			group("prUnchangedGroup", unchanged, false)
+		}
+		if len(changed) == 0 && len(uncertain) == 0 && !m.prPreview.showAll {
+			ui.Text(c, m.Text("prNoChanges")).FontSize(12).TextColor(colors.TextMuted)
+		}
+		if len(unchanged) > 0 || m.prPreview.showAll {
+			label := "prShowAll"
+			if m.prPreview.showAll {
+				label = "prShowLess"
+			}
+			if uiButtonSmall(c, m.Text(label), btnQuiet).Key("pr-show-all").Clicked() {
+				m.prPreview.showAll = !m.prPreview.showAll
+			}
 		}
 	})
 }

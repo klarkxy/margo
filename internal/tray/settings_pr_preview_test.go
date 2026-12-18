@@ -3,6 +3,7 @@ package tray
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -69,10 +70,22 @@ func TestPRPreviewLiveSelectionAndLateRefresh(t *testing.T) {
 			t.Fatalf("%q missing: %v", want, v.Texts())
 		}
 	}
+	// The wide breakpoint no longer opens the preview on its own: enter first.
+	if v.HasText(m.Text("prApplied")) {
+		t.Fatal("preview opened without the header toggle")
+	}
+	if err := v.Click(m.Text("prPreviewToggle")); err != nil {
+		t.Fatal(err)
+	}
+	v.Frame()
 	check("org/app#1")
 	check("aaaa1111")
 	check(f.prs[0].At.Local().Format(time.DateTime))
 	check(m.Text("reason_debounce"))
+	if err := v.Click(m.Text("prShowAll")); err != nil {
+		t.Fatal(err)
+	}
+	v.Frame()
 	check(m.Text("prScopeMatch"))
 	s := m.prPreviewSnapshot()
 	applied := m.comparePR(s, f.prs[0], false)
@@ -190,7 +203,7 @@ func TestPRPreviewLegacyManualAndHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	v := ui.NewTester(m.View, 480, 1660)
-	if err := v.Click(m.Text("prCompare")); err != nil {
+	if err := v.Click(m.Text("prPreviewToggle")); err != nil {
 		t.Fatal(err)
 	}
 	v.Frame()
@@ -248,8 +261,11 @@ func TestPRPreviewDecisionUsesPolicyAndDiscoveryLabels(t *testing.T) {
 		m, f := prPreviewFixture(t, lang)
 		pr := f.prs[1]
 		v := ui.NewTester(func(c *ui.Context) { m.prCurrentDecision(c, pr) }, 480, 320)
-		if v.HasText(m.Text("prCurrent")+":") || v.HasText(m.Text("serviceUnknownVersion")) {
+		if v.HasText(m.Text("prCurrent")+":") || v.HasText(m.Text("prExplanation")) || v.HasText(m.Text("serviceUnknownVersion")) {
 			t.Errorf("%s empty action: %q", lang, v.Texts())
+		}
+		if !v.HasText(m.Text("prFieldPR")) || !v.HasText("org/app#2 · Owner rule") || !v.HasText("bbbb3333") {
+			t.Errorf("%s target header missing: %q", lang, v.Texts())
 		}
 		// Policy explanations take precedence over inventory labels. Codes
 		// unknown to both layers must remain localized, never shown raw.
@@ -263,7 +279,7 @@ func TestPRPreviewDecisionUsesPolicyAndDiscoveryLabels(t *testing.T) {
 			pr.Reason = reason
 			v.Frame()
 			want := m.Text(key)
-			if want == "" || !v.HasText(m.Text("prCurrent")+": "+want) || strings.Contains(strings.Join(v.Texts(), " "), string(reason)) {
+			if want == "" || !v.HasText(m.Text("prExplanation")+":") || !v.HasText(want) || strings.Contains(strings.Join(v.Texts(), " "), string(reason)) {
 				t.Errorf("%s %s: %q", lang, reason, v.Texts())
 			}
 		}
@@ -299,4 +315,284 @@ func TestPRPreviewHighlightsOnlyComparableValues(t *testing.T) {
 	check(true)
 	result.applied, result.appliedErr = runPreview{}, errors.New("bad config")
 	check(false)
+}
+
+func jobTimeoutEditors(v *ui.Tester, label string) int {
+	n := 0
+	for _, a := range v.AccessAll() {
+		if a.Role == ui.RoleTextField && a.Name == label {
+			n++
+		}
+	}
+	return n
+}
+
+func exactTextIndex(list []string, want string) int {
+	for i, text := range list {
+		if text == want {
+			return i
+		}
+	}
+	return -1
+}
+
+func TestUIDefaultsPreviewOptIn(t *testing.T) {
+	t.Run("review defaults and single job timeout editor", func(t *testing.T) {
+		cfg := store.DefaultConfig()
+		cfg.Effort, cfg.Intensity, cfg.Plan, cfg.Timeout = "high", "light", "survey", "20m"
+		cfg.Watch.JobTimeout = "45m"
+		m, f := phaseBFixture(t, cfg)
+		m.SetConfigSubPage(ConfigSubReview)
+		v := ui.NewTester(m.View, 1164, 900)
+		v.Frame()
+		for _, label := range []string{m.Text("cfgEffort"), m.Text("cfgTimeout"), fmt.Sprintf(m.Text("cfgTotalLimit"), "45m"), m.Text("cfgEditTotal")} {
+			visibleLabel(t, v, label, 1164, 900)
+		}
+		if v.HasText(m.Text("cfgTotalWarning")) || m.cfgDirty || f.saveCalls != 0 {
+			t.Fatal("unexpected initial review defaults or writes")
+		}
+		if n := jobTimeoutEditors(v, m.Text("qJobTimeout")); n != 0 {
+			t.Fatalf("review page rendered %d job timeout editors", n)
+		}
+		if err := v.Click(m.Text("cfgExecution")); err != nil {
+			t.Fatal(err)
+		}
+		v.Frame()
+		if !m.executionOpen || !v.HasText(m.Text("cfgPlanDesc")) || !v.HasText(m.Text("cfgIntensityDesc")) {
+			t.Fatal("execution details missing intensity or plan")
+		}
+		if err := v.Click(m.Text("cfgAdvancedLimits")); err != nil {
+			t.Fatal(err)
+		}
+		v.Frame()
+		if !m.advReviewOpen || !v.HasText(m.Text("qIdleTimeout")) || !v.HasText(m.Text("qIdleTimeoutDesc")) {
+			t.Fatal("advanced limits missing stream idle protection")
+		}
+		editLimit(t, v, m.Text("cfgTimeout"), "45m")
+		if m.cfgForm.Timeout != "45m" || !m.cfgDirty || !v.HasText(m.Text("cfgTotalWarning")) {
+			t.Fatalf("budget warning missing when budget reaches total: timeout=%q texts=%v", m.cfgForm.Timeout, v.Texts())
+		}
+		if err := v.Click(m.Text("cfgEditTotal")); err != nil {
+			t.Fatal(err)
+		}
+		v.Frame()
+		if m.ConfigSubPage() != ConfigSubPolling || !m.advPollingOpen || m.cfgForm.WatchTimeout != "45m" || m.cfgForm.Timeout != "45m" {
+			t.Fatalf("unexpected job timeout navigation: sub=%d adv=%v watch=%q budget=%q", m.ConfigSubPage(), m.advPollingOpen, m.cfgForm.WatchTimeout, m.cfgForm.Timeout)
+		}
+		if n := jobTimeoutEditors(v, m.Text("qJobTimeout")); n != 1 {
+			t.Fatalf("job timeout editors after jump = %d, want 1", n)
+		}
+		focused := false
+		for _, a := range v.AccessAll() {
+			if a.Role == ui.RoleTextField && a.Focused && a.Name == m.Text("qJobTimeout") {
+				focused = true
+				break
+			}
+		}
+		if !focused {
+			t.Fatal("job timeout editor did not receive focus")
+		}
+		if f.saveCalls != 0 {
+			t.Fatal("navigation saved the draft")
+		}
+	})
+
+	t.Run("scheduling order usage effective value and unit", func(t *testing.T) {
+		cfg := store.DefaultConfig()
+		cfg.Watch.Limits.PerHour = 10
+		cfg.Watch.Limits.PerDay = 50
+		cfg.Watch.Limits.TokensPerDay = 2_000_000
+		m, f := phaseBFixture(t, cfg)
+		f.status.Watch.Hour, f.status.Watch.HourLimit = 5, 20
+		f.status.Watch.Day, f.status.Watch.DayLimit = 32, 100
+		f.status.Watch.DayTokens, f.status.Watch.DayTokenLimit = 2_500_000, 5_000_000
+		if _, err := m.Refresh(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		m.SetConfigSubPage(ConfigSubPolling)
+		m.advPollingOpen = true
+		v := ui.NewTester(m.View, 1164, 2200)
+		v.Frame()
+		texts := v.Texts()
+		order := []string{"cfgConcurrency", "cfgWaitForChecks", "qInterval", "qDebounce", "qJobTimeout", "quotaHour", "quotaDay", "quotaTokensDay"}
+		prev := -1
+		for _, key := range order {
+			idx := exactTextIndex(texts, m.Text(key))
+			if idx < 0 {
+				t.Fatalf("%s (%q) missing: %v", key, m.Text(key), texts)
+			}
+			if idx <= prev {
+				t.Fatalf("%s out of scheduling order: idx=%d prev=%d", key, idx, prev)
+			}
+			prev = idx
+		}
+		for _, want := range []string{
+			fmt.Sprintf(m.Text("limitUsage"), 5, "20"),
+			fmt.Sprintf(m.Text("limitUsage"), 32, "100"),
+			fmt.Sprintf(m.Text("limitCandidate"), 10),
+			fmt.Sprintf(m.Text("limitCandidate"), 50),
+			fmt.Sprintf(m.Text("tokenUsage"), "2.5M", "5M"),
+			fmt.Sprintf(m.Text("tokenCandidate"), "2M"),
+			m.Text("limitStarts"),
+			m.Text("limitTokensUnit"),
+			durationUnits,
+		} {
+			if exactTextIndex(texts, want) < 0 {
+				t.Fatalf("missing %q in scheduling rows: %v", want, texts)
+			}
+		}
+	})
+
+	t.Run("preview opt-in across breakpoints", func(t *testing.T) {
+		m, _ := prPreviewFixture(t, "en")
+		for _, width := range []int{1079, 1080} {
+			m.prPreview = prPreviewPicker{}
+			v := ui.NewTester(m.View, width, 900)
+			v.Frame()
+			if m.prPreview.open || v.HasText(m.Text("prApplied")) || v.HasText(m.Text("prPreviewClose")) {
+				t.Fatalf("width %d opened the preview before the toggle: %v", width, v.Texts())
+			}
+			visibleLabel(t, v, m.Text("prPreviewToggle"), float32(width), 900)
+			if err := v.Click(m.Text("prPreviewToggle")); err != nil {
+				t.Fatal(err)
+			}
+			v.Frame()
+			if !m.prPreview.open || !v.HasText(m.Text("prApplied")) || !v.HasText(m.Text("prDraft")) || !v.HasText(m.Text("prCaution")) {
+				t.Fatalf("width %d toggle did not open the preview: %v", width, v.Texts())
+			}
+			visibleLabel(t, v, m.Text("prPreviewClose"), float32(width), 900)
+			if texts := v.Texts(); exactTextIndex(texts, m.Text("prApplied")) > exactTextIndex(texts, m.Text("cfgEffort")) {
+				t.Fatalf("width %d stacked preview did not follow the header: %v", width, texts)
+			}
+			if err := v.Click(m.Text("prPreviewClose")); err != nil {
+				t.Fatal(err)
+			}
+			v.Frame()
+			if m.prPreview.open || v.HasText(m.Text("prApplied")) || !v.HasText(m.Text("prPreviewToggle")) {
+				t.Fatalf("width %d close did not hide the preview: %v", width, v.Texts())
+			}
+		}
+	})
+
+	t.Run("preview selection and expanded state survive resize", func(t *testing.T) {
+		m, _ := prPreviewFixture(t, "en")
+		v := ui.NewTester(m.View, 1180, 760)
+		v.Frame()
+		if err := v.Click(m.Text("prPreviewToggle")); err != nil {
+			t.Fatal(err)
+		}
+		v.Frame()
+		if err := v.Click(m.Text("prSwitch")); err != nil {
+			t.Fatal(err)
+		}
+		v.Frame()
+		if err := v.Click("org/app#2"); err != nil {
+			t.Fatal(err)
+		}
+		v.Frame()
+		if m.prPreview.picked != "org/app#2" || !v.HasText("@bob") || !v.HasText("bbbb3333") {
+			t.Fatalf("failed to select another PR: picked=%q texts=%v", m.prPreview.picked, v.Texts())
+		}
+		if err := v.Click(m.Text("prShowAll")); err != nil {
+			t.Fatal(err)
+		}
+		v.Frame()
+		if !m.prPreview.showAll || !v.HasText(m.Text("prShowLess")) || !v.HasText(m.Text("previewJob")) {
+			t.Fatalf("show all did not expand unchanged values: showAll=%v texts=%v", m.prPreview.showAll, v.Texts())
+		}
+		if err := v.Click(m.Text("cfgExecution")); err != nil {
+			t.Fatal(err)
+		}
+		v.Frame()
+		if !m.executionOpen || !v.HasText(m.Text("cfgIntensityDesc")) {
+			t.Fatal("execution details did not open on the same page")
+		}
+		if err := v.Click(m.Text("prSample")); err != nil {
+			t.Fatal(err)
+		}
+		v.Frame()
+		if !m.prPreview.sample || !v.HasText(m.Text("prSwitch")) || !v.HasText(m.Text("prPreviewClose")) {
+			t.Fatalf("sample mode lost the switch entry: %v", v.Texts())
+		}
+		if err := v.Click(m.Text("prReturn")); err != nil {
+			t.Fatal(err)
+		}
+		v.Frame()
+		if m.prPreview.sample || !v.HasText("@bob") {
+			t.Fatalf("returning to the selected PR failed: %v", v.Texts())
+		}
+		for _, size := range [][2]int{{1079, 760}, {480, 750}, {360, 550}, {1080, 900}, {1180, 760}} {
+			v.SetSize(size[0], size[1])
+			v.Frame()
+			if !m.prPreview.open || m.prPreview.picked != "org/app#2" || !m.prPreview.showAll || !m.executionOpen {
+				t.Fatalf("%dx%d dropped state: open=%v picked=%q showAll=%v execution=%v",
+					size[0], size[1], m.prPreview.open, m.prPreview.picked, m.prPreview.showAll, m.executionOpen)
+			}
+			if !v.HasText("@bob") || !v.HasText("bbbb3333") || !v.HasText(m.Text("prPreviewClose")) || !v.HasText(m.Text("prShowLess")) {
+				t.Fatalf("%dx%d lost preview content: %v", size[0], size[1], v.Texts())
+			}
+			visibleLabel(t, v, m.Text("prPreviewClose"), float32(size[0]), float32(size[1]))
+			texts := v.Texts()
+			if size[0] < settingsPreviewWideBreakpoint {
+				if exactTextIndex(texts, m.Text("prApplied")) > exactTextIndex(texts, m.Text("cfgEffort")) {
+					t.Fatalf("%dx%d preview did not follow the header: %v", size[0], size[1], texts)
+				}
+			}
+		}
+		if err := v.Click(m.Text("prPreviewClose")); err != nil {
+			t.Fatal(err)
+		}
+		v.Frame()
+		if m.prPreview.open || v.HasText(m.Text("prApplied")) || !v.HasText(m.Text("prPreviewToggle")) {
+			t.Fatalf("closing the preview failed: %v", v.Texts())
+		}
+		if m.prPreview.picked != "org/app#2" || !m.executionOpen {
+			t.Fatal("closing the preview dropped the selection or page state")
+		}
+	})
+
+	t.Run("comparison groups changed uncertain and show all", func(t *testing.T) {
+		m, f := prPreviewFixture(t, "en")
+		a := f.prs[0]
+		a.AuthorAssociation = ""
+		m.cfgForm.LangIdx = 2
+		m.stageConfigEdit()
+		result := m.comparePR(m.prPreviewSnapshot(), a, false)
+		if result.appliedErr != nil || result.draftErr != nil {
+			t.Fatalf("unexpected comparison error: %v / %v", result.appliedErr, result.draftErr)
+		}
+		m.prPreview.showAll = false
+		v := ui.NewTester(func(c *ui.Context) { m.renderPRComparison(c, result) }, 540, 1400)
+		texts := v.Texts()
+		if !v.HasText(m.Text("prChangedGroup")) || !v.HasText(m.Text("prUncertainGroup")) {
+			t.Fatalf("missing changed or uncertain group: %v", texts)
+		}
+		if exactTextIndex(texts, m.Text("previewJob")) >= 0 {
+			t.Fatalf("unchanged row shown before show all: %v", texts)
+		}
+		if exactTextIndex(texts, m.Text("previewRole")) < 0 || exactTextIndex(texts, m.Text("prFilters")) < 0 {
+			t.Fatalf("unknown values treated as equal and hidden: %v", texts)
+		}
+		if err := v.Click(m.Text("prShowAll")); err != nil {
+			t.Fatal(err)
+		}
+		v.Frame()
+		texts = v.Texts()
+		if !m.prPreview.showAll || !v.HasText(m.Text("prUnchangedGroup")) || exactTextIndex(texts, m.Text("previewJob")) < 0 {
+			t.Fatalf("show all did not reveal unchanged rows: %v", texts)
+		}
+		s := m.prPreviewSnapshot()
+		s.config.Revision = "mismatch"
+		m.prPreview.showAll = false
+		m.stageConfigEdit()
+		mismatch := m.comparePR(s, a, false)
+		if mismatch.appliedErr == nil || mismatch.draftErr == nil {
+			t.Fatal("version mismatch remained comparable")
+		}
+		mv := ui.NewTester(func(c *ui.Context) { m.renderPRComparison(c, mismatch) }, 540, 400)
+		mt := mv.Texts()
+		if !mv.HasText(m.Text("prConfigChanged")) || mv.HasText(m.Text("prShowAll")) || mv.HasText(m.Text("prChangedGroup")) {
+			t.Fatalf("version mismatch rendered a comparison: %v", mt)
+		}
+	})
 }
