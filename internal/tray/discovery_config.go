@@ -94,7 +94,9 @@ func parseAuthorRoles(raw string) ([]string, string) {
 func (m *Model) ownerField(c *ui.Context, pal palette) {
 	f := &m.cfgForm
 	ui.Text(c, m.Text("cfgOwners")).FontSize(12).Bold().TextColor(pal.TextMuted)
-	if ui.TextAreaBase(c, &f.WatchOwners).FillWidth().Height(52).Padding(8).Background(pal.Surface).Border(1, pal.BorderStrong).Radius(6).Placeholder("org-or-user").FontSize(13).TextColor(pal.Text).Changed() {
+	ownersInput := ui.TextAreaBase(c, &f.WatchOwners).FillWidth().Height(52).Padding(8).Background(pal.Surface).Border(1, pal.BorderStrong).Radius(6).Placeholder("org-or-user").FontSize(13).TextColor(pal.Text)
+	m.focusConfigEditor("watch.owners", ownersInput)
+	if ownersInput.Changed() {
 		f.ConfirmOwnerRepair = false
 		m.stageConfigEdit()
 	}
