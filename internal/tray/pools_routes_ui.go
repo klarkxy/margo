@@ -135,22 +135,60 @@ func (m *Model) choosePool(target, poolRef string, apply func(string)) {
 	m.modelPickerText[target+":current"] = poolRef
 }
 
-func (m *Model) poolReferenceUsed(poolRef string) bool {
+// poolReferences lists every draft slot that currently points at poolRef so
+// deletion can explain the dependency instead of only refusing it.
+func (m *Model) poolReferences(poolRef string) []string {
+	poolRef = strings.TrimSpace(poolRef)
+	if poolRef == "" {
+		return nil
+	}
+	var refs []string
 	if strings.EqualFold(strings.TrimSpace(m.cfgForm.Model), poolRef) {
-		return true
+		refs = append(refs, m.Text("poolRefDefault"))
 	}
 	for _, r := range m.cfgForm.Repos {
 		if strings.EqualFold(strings.TrimSpace(r.Model), poolRef) {
-			return true
+			name := strings.TrimSpace(r.Name)
+			if name == "" {
+				name = "?"
+			}
+			refs = append(refs, fmt.Sprintf(m.Text("poolRefRepo"), name))
 		}
 	}
 	for _, p := range m.cfgForm.People {
 		if strings.EqualFold(strings.TrimSpace(p.Model), poolRef) {
-			return true
+			refs = append(refs, fmt.Sprintf(m.Text("poolRefPerson"), p.Login))
 		}
 	}
-	for _, r := range m.cfgForm.Routes {
-		if strings.EqualFold(strings.TrimSpace(r.Model), poolRef) {
+	for i, r := range m.cfgForm.Routes {
+		if !strings.EqualFold(strings.TrimSpace(r.Model), poolRef) {
+			continue
+		}
+		label := strings.TrimSpace(r.Name)
+		if label == "" {
+			label = fmt.Sprintf("#%d", i+1)
+		}
+		refs = append(refs, fmt.Sprintf(m.Text("poolRefRoute"), label))
+	}
+	return refs
+}
+
+func (m *Model) poolReferenceUsed(poolRef string) bool {
+	return len(m.poolReferences(poolRef)) > 0
+}
+
+func (m *Model) poolStrategyLabel(pool store.PoolConfig) string {
+	if pool.EffectiveStrategy() == store.PoolStrategyRoundRobin {
+		return m.Text("poolStrategyRoundRobin")
+	}
+	return m.Text("poolStrategyFailover")
+}
+
+func (m *Model) poolDuplicateMember(members []string, member string) bool {
+	canonCfg := store.Config{Providers: m.cfgForm.Providers, AllowLocalMagpie: m.cfgBase.AllowLocalMagpie}
+	canon := store.CanonicalModelEndpoint(canonCfg, member)
+	for _, existing := range members {
+		if existing == member || store.CanonicalModelEndpoint(canonCfg, existing) == canon {
 			return true
 		}
 	}
@@ -160,21 +198,37 @@ func (m *Model) poolReferenceUsed(poolRef string) bool {
 func (m *Model) saveNewPoolDraft() bool {
 	name := strings.TrimPrefix(strings.TrimSpace(m.cfgForm.NewPoolName), "@")
 	if !store.ValidPoolName(name) {
-		_ = m.record(fmt.Errorf("invalid pool name %q", name))
+		_ = m.record(fmt.Errorf(m.Text("poolInvalidNameErr"), name))
 		return false
 	}
-	members := make([]string, 0, len(m.cfgForm.NewPoolMembers)+1)
+	var members []string
+	appendMember := func(raw string) bool {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return true
+		}
+		if slices.Contains(members, trimmed) {
+			return true
+		}
+		if m.poolDuplicateMember(members, trimmed) {
+			_ = m.record(fmt.Errorf(m.Text("poolDuplicateMemberErr"), trimmed, "@"+name))
+			return false
+		}
+		members = append(members, trimmed)
+		return true
+	}
 	for _, item := range m.cfgForm.NewPoolMembers {
-		trimmed := strings.TrimSpace(item)
-		if trimmed != "" && !slices.Contains(members, trimmed) {
-			members = append(members, trimmed)
+		if !appendMember(item) {
+			return false
 		}
 	}
-	if pending := strings.TrimSpace(m.cfgForm.NewPoolMember); pending != "" && !slices.Contains(members, pending) {
-		members = append(members, pending)
+	if pending := strings.TrimSpace(m.cfgForm.NewPoolMember); pending != "" {
+		if !appendMember(pending) {
+			return false
+		}
 	}
 	if len(members) == 0 {
-		_ = m.record(fmt.Errorf("model pool @%s requires at least one member model", name))
+		_ = m.record(fmt.Errorf(m.Text("poolEmptyErr"), name))
 		return false
 	}
 	strategy := strings.TrimSpace(m.cfgForm.NewPoolStrategy)
@@ -197,6 +251,7 @@ func (m *Model) saveNewPoolDraft() bool {
 	m.cfgForm.NewPoolMember = ""
 	m.cfgForm.NewPoolMembers = nil
 	m.poolAddOpen = false
+	m.SetExpanded("pool:"+name, true)
 	m.stageConfigEdit()
 	return true
 }
@@ -239,38 +294,58 @@ func (m *Model) configModelPoolsSection(c *ui.Context, pal palette) {
 			pool := m.cfgForm.Pools[name]
 			ref := "@" + name
 			isDefault := strings.EqualFold(currentDefault, ref)
+			refs := m.poolReferences(ref)
+			expandKey := "pool:" + name
+			expanded := m.IsExpanded(expandKey)
 			ui.Column(c).FillWidth().Padding(10, 12, 10, 12).Gap(8).Draw(func(p *ui.Painter, r ui.Rect) {
 				drawPanel(p, r, pal.SurfaceMuted, pal.Border)
 			}).Children(func() {
-				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
+				ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
+					if uiDisclosure(c, fmt.Sprintf(m.Text("poolMembersCount"), len(pool.Models)), expanded).Clicked() {
+						m.SetExpanded(expandKey, !expanded)
+					}
 					uiCodeChip(c, ref)
 					if isDefault {
 						uiBadge(c, m.Text("providerDefaultTag"), toneSuccess)
 					}
-					stratIdx := 0
-					if pool.EffectiveStrategy() == store.PoolStrategyRoundRobin {
-						stratIdx = 1
-					}
-					prevStrat := stratIdx
-					uiSegmented(c, &stratIdx, []string{m.Text("poolStrategyFailover"), m.Text("poolStrategyRoundRobin")}, "pool-strat:"+name)
-					if stratIdx != prevStrat {
-						if stratIdx == 1 {
-							pool.Strategy = store.PoolStrategyRoundRobin
-						} else {
-							pool.Strategy = store.PoolStrategyFailover
-						}
-						m.cfgForm.Pools[name] = pool
-						m.stageConfigEdit()
+					uiBadge(c, m.poolStrategyLabel(pool), toneNeutral)
+					if len(refs) > 0 {
+						uiBadge(c, fmt.Sprintf(m.Text("poolRefCount"), len(refs)), toneInfo)
+					} else {
+						uiBadge(c, m.Text("poolUnused"), toneNeutral)
 					}
 					ui.Spacer(c)
 					if !isDefault && uiButtonSmall(c, m.Text("poolSetDefaultBtn"), btnSecondary).Clicked() {
 						m.cfgForm.Model = ref
 						m.stageConfigEdit()
 					}
-					if uiButtonSmall(c, m.Text("cfgDelete"), btnDanger).Clicked() {
+					if uiButtonSmall(c, m.Text("cfgDelete"), btnDanger).Label(fmt.Sprintf("%s %s", m.Text("cfgDelete"), ref)).Clicked() {
 						deleteKey = name
 					}
 				})
+				ui.Text(c, m.Text("poolStrategyHint")).FontSize(12).TextColor(pal.TextMuted).MaxLines(3)
+				if !expanded {
+					return
+				}
+
+				stratIdx := 0
+				if pool.EffectiveStrategy() == store.PoolStrategyRoundRobin {
+					stratIdx = 1
+				}
+				prevStrat := stratIdx
+				ui.Column(c).Gap(4).Children(func() {
+					ui.Text(c, m.Text("poolStrategyLabel")).FontSize(12).Bold().TextColor(pal.TextMuted)
+					uiSegmented(c, &stratIdx, []string{m.Text("poolStrategyFailover"), m.Text("poolStrategyRoundRobin")}, "pool-strat:"+name)
+				})
+				if stratIdx != prevStrat {
+					if stratIdx == 1 {
+						pool.Strategy = store.PoolStrategyRoundRobin
+					} else {
+						pool.Strategy = store.PoolStrategyFailover
+					}
+					m.cfgForm.Pools[name] = pool
+					m.stageConfigEdit()
+				}
 
 				moveFrom, moveTo := -1, -1
 				removeMember := -1
@@ -279,13 +354,13 @@ func (m *Model) configModelPoolsSection(c *ui.Context, pal palette) {
 					ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
 						ui.Text(c, fmt.Sprintf("%d.", idx+1)).FontSize(12).TextColor(pal.TextMuted)
 						ui.Text(c, member).FontSize(12).TextColor(pal.Text).Grow(1).MaxLines(1).Ellipsis("...")
-						if idx > 0 && uiButtonStyled(c, m.Text("poolMoveUp"), btnSecondary, 9, 3.5, 12.5).Clicked() {
+						if idx > 0 && uiButtonStyled(c, m.Text("poolMoveUp"), btnSecondary, 9, 3.5, 12.5).Label(fmt.Sprintf("%s %s", m.Text("poolMoveUp"), member)).Clicked() {
 							moveFrom, moveTo = idx, idx-1
 						}
-						if idx+1 < len(pool.Models) && uiButtonStyled(c, m.Text("poolMoveDown"), btnSecondary, 9, 3.5, 12.5).Clicked() {
+						if idx+1 < len(pool.Models) && uiButtonStyled(c, m.Text("poolMoveDown"), btnSecondary, 9, 3.5, 12.5).Label(fmt.Sprintf("%s %s", m.Text("poolMoveDown"), member)).Clicked() {
 							moveFrom, moveTo = idx, idx+1
 						}
-						if len(pool.Models) > 1 && uiButtonStyled(c, m.Text("cfgDelete"), btnDanger, 9, 3.5, 12.5).Clicked() {
+						if len(pool.Models) > 1 && uiButtonStyled(c, m.Text("cfgDelete"), btnDanger, 9, 3.5, 12.5).Label(fmt.Sprintf("%s %s", m.Text("cfgDelete"), member)).Clicked() {
 							removeMember = idx
 						}
 					})
@@ -307,11 +382,16 @@ func (m *Model) configModelPoolsSection(c *ui.Context, pal palette) {
 					}
 					if m.modelPickerOpen[addMemberKey] {
 						m.modelPickerWithoutPools(c, addMemberKey, "", true, func(next string) {
-							if next != "" && !slices.Contains(pool.Models, next) {
-								pool.Models = append(pool.Models, next)
-								m.cfgForm.Pools[name] = pool
-								m.stageConfigEdit()
+							if next == "" {
+								return
 							}
+							if m.poolDuplicateMember(pool.Models, next) {
+								_ = m.record(fmt.Errorf(m.Text("poolDuplicateMemberErr"), next, ref))
+								return
+							}
+							pool.Models = append(pool.Models, next)
+							m.cfgForm.Pools[name] = pool
+							m.stageConfigEdit()
 						})
 					}
 				})
@@ -320,10 +400,11 @@ func (m *Model) configModelPoolsSection(c *ui.Context, pal palette) {
 
 		if deleteKey != "" {
 			ref := "@" + deleteKey
-			if m.poolReferenceUsed(ref) {
-				_ = m.record(fmt.Errorf(m.Text("poolInUseErr"), ref))
+			if refs := m.poolReferences(ref); len(refs) > 0 {
+				_ = m.record(fmt.Errorf(m.Text("poolInUseDepsErr"), ref, strings.Join(refs, m.Text("poolRefSeparator"))))
 			} else {
 				delete(m.cfgForm.Pools, deleteKey)
+				m.SetExpanded("pool:"+deleteKey, false)
 				m.stageConfigEdit()
 			}
 		}
@@ -444,6 +525,7 @@ func (m *Model) saveNewRouteDraft() bool {
 	m.cfgForm.NewRouteEffort = ""
 	m.routeAddOpen = false
 	delete(m.routeEditing, "route-new:advanced")
+	delete(m.routeEditing, "route-new:inspect")
 	m.stageConfigEdit()
 	return true
 }
@@ -724,6 +806,125 @@ func (m *Model) runPreviewPanel(c *ui.Context, pal palette) {
 	})
 }
 
+// Route notices belong on the rule row that carries the bad pattern so a
+// user can find and repair it without scanning the page-level list.
+func (m *Model) routeNoticesFor(idx int) []store.ConfigNotice {
+	prefix := fmt.Sprintf("routes[%d]", idx)
+	var out []store.ConfigNotice
+	for _, notice := range m.ConfigNotices() {
+		if notice.Field == prefix || strings.HasPrefix(notice.Field, prefix+".") || strings.HasPrefix(notice.Field, prefix+"[") {
+			out = append(out, notice)
+		}
+	}
+	return out
+}
+
+func (m *Model) routeNotices(c *ui.Context, pal palette, idx int) {
+	for _, notice := range m.routeNoticesFor(idx) {
+		var text string
+		switch notice.Code {
+		case store.NoticeRoutePathPattern:
+			text = fmt.Sprintf(m.Text("noticeRoutePathPattern"), notice.Field, notice.Value)
+		case store.NoticeInvalidRepoPattern:
+			text = fmt.Sprintf(m.Text("noticeInvalidRepoPattern"), notice.Field, notice.Value)
+		default:
+			continue
+		}
+		ui.Text(c, text).FontSize(12).Bold().TextColor(pal.Warning).MaxLines(3)
+	}
+}
+
+func (m *Model) routeInspectOpen(c *ui.Context, key, label string) bool {
+	if m.routeEditing == nil {
+		m.routeEditing = map[string]bool{}
+	}
+	openKey := key + ":inspect"
+	open := m.routeEditing[openKey]
+	if uiButtonChoice(c, label, open).Clicked() {
+		open = !open
+		m.routeEditing[openKey] = open
+	}
+	return open
+}
+
+// Samples come from the current inventory and observed authors. Selecting one
+// only fills the preview scope; drafts and watch lists stay untouched.
+func (m *Model) routeInspectSamples(c *ui.Context, pal palette, choices routeChoices) {
+	ui.Text(c, m.Text("routeInspectSample")).FontSize(12).Bold().TextColor(pal.TextMuted).MaxLines(2)
+	if len(choices.repos) == 0 && len(choices.authors) == 0 {
+		ui.Text(c, m.Text("routeInspectNoSamples")).FontSize(12).TextColor(pal.TextMuted).MaxLines(3)
+	}
+	ui.Row(c).FillWidth().Gap(5).AlignItems(ui.Center).Wrap().Children(func() {
+		ui.Text(c, m.Text("routeSampleRepos")).FontSize(12).TextColor(pal.TextMuted)
+		if uiButtonChoice(c, m.Text("routeSampleNone"), strings.TrimSpace(m.runPreviewRepo) == "").Clicked() {
+			m.runPreviewRepo = ""
+		}
+		for _, repo := range choices.repos {
+			repo := repo
+			if uiButtonChoice(c, repo, strings.EqualFold(strings.TrimSpace(m.runPreviewRepo), repo)).Clicked() {
+				m.runPreviewRepo = repo
+			}
+		}
+	})
+	ui.Row(c).FillWidth().Gap(5).AlignItems(ui.Center).Wrap().Children(func() {
+		ui.Text(c, m.Text("routeSampleAuthors")).FontSize(12).TextColor(pal.TextMuted)
+		cur := strings.TrimPrefix(strings.TrimSpace(m.runPreviewAuthor), "@")
+		if uiButtonChoice(c, m.Text("routeSampleNone"), cur == "").Clicked() {
+			m.runPreviewAuthor = ""
+		}
+		for _, author := range choices.authors {
+			author := author
+			login := strings.TrimPrefix(author, "@")
+			if uiButtonChoice(c, author, cur != "" && strings.EqualFold(cur, login)).Clicked() {
+				m.runPreviewAuthor = login
+			}
+		}
+	})
+	if m.runPreviewRoleIdx < 0 || m.runPreviewRoleIdx > len(knownRoles) {
+		m.runPreviewRoleIdx = 0
+	}
+	ui.Row(c).FillWidth().Gap(5).AlignItems(ui.Center).Wrap().Children(func() {
+		ui.Text(c, m.Text("routeSampleRoles")).FontSize(12).TextColor(pal.TextMuted)
+		if uiButtonChoice(c, m.Text("routeSampleNone"), m.runPreviewRoleIdx == 0).Clicked() {
+			m.runPreviewRoleIdx = 0
+		}
+		for i, role := range knownRoles {
+			idx := i + 1
+			if uiButtonChoice(c, m.roleLabel(role), m.runPreviewRoleIdx == idx).Clicked() {
+				m.runPreviewRoleIdx = idx
+			}
+		}
+	})
+}
+
+// routeInspectPanel shows the shared sample and the resolver's per-field
+// result with its source. Invalid drafts show the error instead of old rows.
+func (m *Model) routeInspectPanel(c *ui.Context, pal palette, choices routeChoices) {
+	m.routeInspectSamples(c, pal, choices)
+	if m.routeAddOpen && routeHasOverrides(m.cfgForm.newRouteDraft()) {
+		ui.Text(c, m.Text("routePendingPreview")).FontSize(12).TextColor(pal.Warning)
+	}
+	resolved, err := m.resolveRunPreview()
+	if err != nil {
+		ui.Text(c, fmt.Sprintf(m.Text("routeInspectInvalid"), firstLine(err.Error()))).FontSize(12).TextColor(pal.Danger).MaxLines(3)
+		return
+	}
+	ui.Row(c).FillWidth().Gap(8).Children(func() {
+		ui.Text(c, m.Text("routeFieldColumn")).FontSize(12).Bold().TextColor(pal.TextDim).Width(96)
+		ui.Text(c, m.Text("routeResultColumn")).FontSize(12).Bold().TextColor(pal.TextDim).Grow(1)
+		ui.Text(c, m.Text("routeSourceColumn")).FontSize(12).Bold().TextColor(pal.TextDim).MaxWidthPercent(38)
+	})
+	for _, row := range m.runPreviewRows(resolved) {
+		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, row.label).FontSize(12).Bold().TextColor(pal.TextMuted).Width(96).MaxLines(2)
+			ui.Text(c, row.value).FontSize(12).Bold().TextColor(pal.Text).Grow(1).MinWidth(0).MaxLines(2).Ellipsis("...")
+			if row.source != "" {
+				ui.Text(c, row.source).FontSize(12).TextColor(pal.TextDim).MaxWidthPercent(38).MaxLines(2).Ellipsis("...")
+			}
+		})
+	}
+}
+
 func (m *Model) configRoutesSection(c *ui.Context, pal palette) {
 	ui.Column(c).
 		FillWidth().
@@ -740,6 +941,7 @@ func (m *Model) configRoutesSection(c *ui.Context, pal palette) {
 					m.routeAddOpen = !m.routeAddOpen
 					if !m.routeAddOpen {
 						delete(m.routeEditing, "route-new:advanced")
+						delete(m.routeEditing, "route-new:inspect")
 					}
 				}
 			})
@@ -769,17 +971,17 @@ func (m *Model) configRoutesSection(c *ui.Context, pal palette) {
 					ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
 						ui.Text(c, fmt.Sprintf("#%d %s", idx+1, title)).FontSize(12).Bold().TextColor(pal.Text).MaxWidthPercent(100).MaxLines(2).Ellipsis("...")
 						ui.Spacer(c)
-						if idx > 0 && uiButtonStyled(c, m.Text("poolMoveUp"), btnSecondary, 9, 3.5, 12.5).Clicked() {
+						if idx > 0 && uiButtonStyled(c, m.Text("poolMoveUp"), btnSecondary, 9, 3.5, 12.5).Label(fmt.Sprintf("%s #%d", m.Text("poolMoveUp"), idx+1)).Clicked() {
 							moveFrom, moveTo = idx, idx-1
 						}
-						if idx+1 < len(m.cfgForm.Routes) && uiButtonStyled(c, m.Text("poolMoveDown"), btnSecondary, 9, 3.5, 12.5).Clicked() {
+						if idx+1 < len(m.cfgForm.Routes) && uiButtonStyled(c, m.Text("poolMoveDown"), btnSecondary, 9, 3.5, 12.5).Label(fmt.Sprintf("%s #%d", m.Text("poolMoveDown"), idx+1)).Clicked() {
 							moveFrom, moveTo = idx, idx+1
 						}
 						editLabel := m.Text("routeEditBtn")
 						if editing {
 							editLabel = m.Text("routeDoneBtn")
 						}
-						if uiButtonStyled(c, editLabel, btnSecondary, 9, 3.5, 12.5).Clicked() {
+						if uiButtonStyled(c, editLabel, btnSecondary, 9, 3.5, 12.5).Label(fmt.Sprintf("%s #%d", editLabel, idx+1)).Clicked() {
 							if m.routeEditing == nil {
 								m.routeEditing = map[string]bool{}
 							}
@@ -787,11 +989,12 @@ func (m *Model) configRoutesSection(c *ui.Context, pal palette) {
 								editing = false
 								delete(m.routeEditing, editKey)
 								delete(m.routeEditing, editKey+":advanced")
+								delete(m.routeEditing, editKey+":inspect")
 							} else {
 								m.routeEditing[editKey] = true
 							}
 						}
-						if uiButtonStyled(c, m.Text("cfgDelete"), btnDanger, 9, 3.5, 12.5).Clicked() {
+						if uiButtonStyled(c, m.Text("cfgDelete"), btnDanger, 9, 3.5, 12.5).Label(fmt.Sprintf("%s #%d", m.Text("cfgDelete"), idx+1)).Clicked() {
 							removeIdx = idx
 						}
 					})
@@ -799,12 +1002,19 @@ func (m *Model) configRoutesSection(c *ui.Context, pal palette) {
 					ui.Text(c, m.routeSummary(*route)).FontSize(12).TextColor(pal.Text)
 
 					m.routeWarning(c, pal, *route)
+					m.routeNotices(c, pal, idx)
 					if editing {
 						if uiField(c, m.Text("routeNameLabel"), &route.Name, "external-contributors").Changed() {
 							m.stageConfigEdit()
 						}
+						ui.Text(c, m.Text("routeEditMatchSection")).FontSize(12).Bold().TextColor(pal.TextMuted)
 						m.routeConditions(c, editKey, route, false, choices)
+						ui.Text(c, m.Text("routeEditOverrideSection")).FontSize(12).Bold().TextColor(pal.TextMuted)
 						m.routeOverridesEditor(c, pal, fmt.Sprintf("route:%d", idx), &route.Model, &route.Intensity, &route.Effort, true)
+						ui.Text(c, m.Text("routeEditImpactSection")).FontSize(12).Bold().TextColor(pal.TextMuted)
+						if m.routeInspectOpen(c, editKey, fmt.Sprintf("%s #%d", m.Text("routeInspectToggle"), idx+1)) {
+							m.routeInspectPanel(c, pal, choices)
+						}
 					}
 				})
 			}
@@ -824,14 +1034,21 @@ func (m *Model) configRoutesSection(c *ui.Context, pal palette) {
 					if uiField(c, m.Text("routeNameLabel"), &m.cfgForm.NewRouteName, r.Name).Changed() {
 						m.cfgEditRev++
 					}
+					ui.Text(c, m.Text("routeEditMatchSection")).FontSize(12).Bold().TextColor(pal.TextMuted)
 					m.routeConditions(c, "route-new", &r, true, choices)
 					m.routeWarning(c, pal, r)
+					ui.Text(c, m.Text("routeEditOverrideSection")).FontSize(12).Bold().TextColor(pal.TextMuted)
 					m.routeOverridesEditor(c, pal, "route-new", &m.cfgForm.NewRouteModel, &m.cfgForm.NewRouteIntensity, &m.cfgForm.NewRouteEffort, false)
+					ui.Text(c, m.Text("routeEditImpactSection")).FontSize(12).Bold().TextColor(pal.TextMuted)
+					if m.routeInspectOpen(c, "route-new", m.Text("routeInspectToggle")) {
+						m.routeInspectPanel(c, pal, choices)
+					}
 					ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
 						ui.Spacer(c)
 						if uiButtonSmall(c, m.Text("cancel"), btnSecondary).Clicked() {
 							m.routeAddOpen = false
 							delete(m.routeEditing, "route-new:advanced")
+							delete(m.routeEditing, "route-new:inspect")
 							m.cfgForm.NewRouteName = ""
 							m.cfgForm.NewRouteRepos = ""
 							m.cfgForm.NewRouteAuthors = ""
