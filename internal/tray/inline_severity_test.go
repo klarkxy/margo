@@ -63,6 +63,7 @@ func TestInlineMinSeverityPublishSelectorAndRepoEditor(t *testing.T) {
 	m, _ := phaseBFixture(t, cfg)
 	m.SetConfigSubPage(ConfigSubPublish)
 	v := ui.NewTester(m.View, 1180, 2600)
+	v.Frame()
 	if !v.HasText(m.Text("inlineMinSeverityLabel")) || !v.HasText(m.Text("inlineMinSeverityDefault")) {
 		t.Fatalf("publish settings missing inline severity selector: %v", v.Texts())
 	}

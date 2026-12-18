@@ -396,6 +396,12 @@ func (m *Model) configModelProviderDetail(c *ui.Context, pal palette, selectedNa
 		m.providerDetailTarget = provCfg
 	}
 	builtin := isProviderTemplate(provCfg)
+	urlFieldKey := "provider.url." + selectedName
+	clearURLFocus := func() {
+		if m.focusConfigKey == urlFieldKey {
+			m.focusConfigKey = ""
+		}
+	}
 
 	ui.Column(c).FillWidth().Padding(14, 16, 14, 16).Gap(12).Draw(func(p *ui.Painter, r ui.Rect) {
 		drawPanel(p, r, pal.Surface, pal.Border)
@@ -465,6 +471,7 @@ func (m *Model) configModelProviderDetail(c *ui.Context, pal palette, selectedNa
 				}
 			})
 			if builtin && !m.providerDetailAdvanced {
+				clearURLFocus()
 				ui.Text(c, provCfg.BaseURL).FontSize(13).TextColor(pal.Text)
 			} else if provIdx >= 0 {
 				urlPlaceholder := "https://api.openai.com/v1"
@@ -472,10 +479,10 @@ func (m *Model) configModelProviderDetail(c *ui.Context, pal palette, selectedNa
 					urlPlaceholder = orDefault(status.BaseURL, "http://127.0.0.1:3425")
 				}
 				p := &m.cfgForm.Providers[provIdx]
-				urlFieldKey := "provider.url." + selectedName
 				// Stored keys are scoped by provider name, not by URL. Never
 				// silently reuse one at a new destination or delete it on edit.
 				if !m.providerAddressEditable(selectedName) {
+					clearURLFocus()
 					ui.Text(c, p.BaseURL).FontSize(13).TextColor(pal.Text)
 					if status.KeySource == "keyring" {
 						ui.Text(c, m.Text("providerClearBeforeURL")).FontSize(12).TextColor(pal.TextMuted)
@@ -495,6 +502,7 @@ func (m *Model) configModelProviderDetail(c *ui.Context, pal palette, selectedNa
 					m.clearProviderSecrets()
 				}
 			} else {
+				clearURLFocus()
 				baseURL := status.BaseURL
 				if strings.TrimSpace(baseURL) == "" {
 					baseURL = "http://127.0.0.1:3425/v1"
@@ -983,14 +991,40 @@ func (m *Model) configSubPolling(c *ui.Context, usedHour, effHourLimit, usedDay,
 
 }
 
+func (m *Model) autoPostScopeLines(c *ui.Context, cfg store.Config) {
+	colors := pal(c)
+	var optIn, optOut []string
+	for _, r := range cfg.Repos {
+		name := strings.TrimSpace(r.Name)
+		if name == "" || r.AutoPost == nil {
+			continue
+		}
+		if *r.AutoPost {
+			optIn = append(optIn, name)
+		} else {
+			optOut = append(optOut, name)
+		}
+	}
+	if cfg.Watch.AutoPost {
+		ui.Text(c, m.Text("cfgAutoPostScopeGlobal")).FontSize(12).TextColor(colors.Text).MaxLines(3)
+		if len(optOut) > 0 {
+			ui.Text(c, fmt.Sprintf(m.Text("cfgAutoPostScopeOptOut"), strings.Join(optOut, ", "))).FontSize(12).TextColor(colors.TextMuted).MaxLines(2)
+		}
+		return
+	}
+	if len(optIn) > 0 {
+		ui.Text(c, fmt.Sprintf(m.Text("cfgAutoPostScopeRepoOn"), strings.Join(optIn, ", "))).FontSize(12).TextColor(colors.Text).MaxLines(3)
+		return
+	}
+	ui.Text(c, m.Text("cfgAutoPostScopeOff")).FontSize(12).TextColor(colors.TextMuted).MaxLines(3)
+}
+
 func (m *Model) configSubPublish(c *ui.Context, cfgSnap api.ConfigSnapshot) {
 	pal := pal(c)
 	activeUser := cfgSnap.ActiveGitHubUser
 	if activeUser == "" {
 		activeUser = m.Text("cfgGitHubDefault")
 	}
-
-	m.renderGitHubAccountPanel(c, cfgSnap)
 
 	ui.Column(c).
 		FillWidth().
@@ -1000,9 +1034,14 @@ func (m *Model) configSubPublish(c *ui.Context, cfgSnap api.ConfigSnapshot) {
 			drawPanel(p, r, pal.Surface, pal.Border)
 		}).
 		Children(func() {
+			ui.Text(c, m.Text("cfgPublishSummaryTitle")).FontSize(12).Bold().TextColor(pal.TextMuted)
+			ui.Text(c, fmt.Sprintf(m.Text("cfgPublishIdentity"), activeUser)).FontSize(13).Bold().TextColor(pal.Text)
+			m.autoPostScopeLines(c, cfgSnap.Config)
 			m.autoPostControls(c, cfgSnap.Config.Watch.AutoPost, cfgSnap.Config.AnyAutoPostEnabled())
 			ui.Text(c, fmt.Sprintf(m.Text("cfgAutoPostDesc"), activeUser)).FontSize(12).TextColor(pal.TextMuted).MaxLines(3)
 		})
+
+	m.renderGitHubAccountPanel(c, cfgSnap)
 
 	ui.Column(c).
 		FillWidth().
@@ -1054,9 +1093,6 @@ func (m *Model) configSubPublish(c *ui.Context, cfgSnap api.ConfigSnapshot) {
 
 func (m *Model) configSubUI(c *ui.Context, cfgPath string, status api.Status, online bool, offlineLabel string) {
 	pal := pal(c)
-	if uiButtonSmall(c, m.Text("setupReopen"), btnSecondary).AlignSelf(ui.Start).Clicked() {
-		m.openSetupGuide()
-	}
 
 	ui.Row(c).FillWidth().Gap(14).Wrap().AlignItems(ui.Start).Children(func() {
 		ui.Column(c).
@@ -1068,7 +1104,10 @@ func (m *Model) configSubUI(c *ui.Context, cfgPath string, status api.Status, on
 				drawPanel(p, r, pal.Surface, pal.Border)
 			}).
 			Children(func() {
-				ui.Text(c, m.Text("cfgThemeMode")).FontSize(12).Bold().TextColor(pal.TextMuted)
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(8).Children(func() {
+					ui.Text(c, m.Text("cfgThemeMode")).FontSize(12).Bold().TextColor(pal.TextMuted)
+					uiBadge(c, m.Text("cfgLocalPrefTag"), toneNeutral)
+				})
 				currentTheme := m.ThemeMode()
 				themeMode := currentTheme
 				uiSegmented(c, &themeMode, []string{
@@ -1091,12 +1130,16 @@ func (m *Model) configSubUI(c *ui.Context, cfgPath string, status api.Status, on
 				drawPanel(p, r, pal.Surface, pal.Border)
 			}).
 			Children(func() {
-				ui.Text(c, m.Text("cfgLanguage")).FontSize(12).Bold().TextColor(pal.TextMuted)
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(8).Children(func() {
+					ui.Text(c, m.Text("cfgLanguage")).FontSize(12).Bold().TextColor(pal.TextMuted)
+					uiBadge(c, m.Text("cfgPendingConfigTag"), toneNeutral)
+				})
 				prev := m.cfgForm.LangIdx
 				uiSegmented(c, &m.cfgForm.LangIdx, []string{"简体中文", "日本語", "English"}, "cfg-lang")
 				if m.cfgForm.LangIdx != prev {
 					m.stageConfigEdit()
 				}
+				ui.Text(c, m.Text("cfgPendingConfigHint")).FontSize(12).TextColor(pal.TextDim).MaxLines(2)
 			})
 	})
 
@@ -1112,8 +1155,15 @@ func (m *Model) configSubUI(c *ui.Context, cfgPath string, status api.Status, on
 			if uiSwitch(c, &notifications, m.Text("cfgNotifications")).Changed() {
 				m.SetNotificationsEnabled(notifications)
 			}
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(8).Children(func() {
+				uiBadge(c, m.Text("cfgLocalPrefTag"), toneNeutral)
+			})
 			ui.Text(c, m.Text("cfgNotificationsHint")).FontSize(12).TextColor(pal.TextDim).MaxLines(2)
 		})
+
+	if uiButtonSmall(c, m.Text("setupReopen"), btnSecondary).AlignSelf(ui.Start).Clicked() {
+		m.openSetupGuide()
+	}
 
 	ui.Row(c).FillWidth().Gap(14).Wrap().Children(func() {
 		m.limitTile(c, "logs.keep_days", "qKeepDays", &m.cfgForm.LogsKeepDays, intToStr(m.cfgBase.Logs.KeepDays), intToStr(store.DefaultLogKeepDays), m.Text("limitDays"), "",
@@ -1160,7 +1210,7 @@ func (m *Model) configSubUI(c *ui.Context, cfgPath string, status api.Status, on
 		paths := make([]string, 0, len(keys))
 		for _, key := range keys {
 			if key.Suggestion != "" {
-				paths = append(paths, key.Path+" (did you mean "+key.Suggestion+"?)")
+				paths = append(paths, fmt.Sprintf(m.Text("unknownKeysSuggest"), key.Path, key.Suggestion))
 			} else {
 				paths = append(paths, key.Path)
 			}

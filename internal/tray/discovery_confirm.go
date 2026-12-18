@@ -31,7 +31,9 @@ func watchMayExpand(base, next store.Config) bool {
 	}
 	a, ae := store.ResolveWatch(base)
 	b, be := store.ResolveWatch(next)
-	if ae != nil || be != nil || a.Who != b.Who || !strings.EqualFold(base.GitHub.User, next.GitHub.User) {
+	// Narrowing from all to mine/requested is not an expansion; the server
+	// PreviewWatch uses the same monotonic rule.
+	if ae != nil || be != nil || a.Who != b.Who && a.Who != "all" || !strings.EqualFold(base.GitHub.User, next.GitHub.User) {
 		return true
 	}
 	for _, role := range b.Authors {

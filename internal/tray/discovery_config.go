@@ -94,7 +94,9 @@ func parseAuthorRoles(raw string) ([]string, string) {
 func (m *Model) ownerField(c *ui.Context, pal palette) {
 	f := &m.cfgForm
 	ui.Text(c, m.Text("cfgOwners")).FontSize(12).Bold().TextColor(pal.TextMuted)
-	if ui.TextAreaBase(c, &f.WatchOwners).FillWidth().Height(52).Padding(8).Background(pal.Surface).Border(1, pal.BorderStrong).Radius(6).Placeholder("org-or-user").FontSize(13).TextColor(pal.Text).Changed() {
+	ownersInput := ui.TextAreaBase(c, &f.WatchOwners).FillWidth().Height(52).Padding(8).Background(pal.Surface).Border(1, pal.BorderStrong).Radius(6).Placeholder("org-or-user").FontSize(13).TextColor(pal.Text)
+	m.focusConfigEditor("watch.owners", ownersInput)
+	if ownersInput.Changed() {
 		f.ConfirmOwnerRepair = false
 		m.stageConfigEdit()
 	}
@@ -120,26 +122,40 @@ func (m *Model) ownerField(c *ui.Context, pal palette) {
 
 func (m *Model) roleMode(c *ui.Context, pal palette) {
 	f := &m.cfgForm
+	roles, invalid := parseAuthorRoles(f.WatchAuthors)
+	isDefault := f.usesDefaultAuthors()
+	isNone := !isDefault && invalid == "" && len(roles) == 0
+	isCustom := !isDefault && !isNone
 	ui.Row(c).FillWidth().Gap(6).Wrap().Children(func() {
-		if uiButtonChoice(c, m.Text("repoRolesDefault"), f.usesDefaultAuthors()).Clicked() {
+		if uiButtonChoice(c, m.Text("repoRolesDefault"), isDefault).Clicked() && !isDefault {
 			f.ConfirmRoleRepair = false
 			m.advRepoRulesOpen = true // Keep any pending repair confirmation visible.
 			f.UseDefaultAuthors = true
 			f.WatchAuthors = strings.Join(store.DefaultWatchAuthors(), ", ")
 			m.stageConfigEdit()
 		}
-		if uiButtonChoice(c, m.Text("repoRolesCustom"), !f.usesDefaultAuthors()).Clicked() {
+		if uiButtonChoice(c, m.Text("repoRolesNone"), isNone).Clicked() && !isNone {
 			f.ConfirmRoleRepair = false
+			m.advRepoRulesOpen = true
 			f.UseDefaultAuthors = false
+			f.WatchAuthors = ""
+			m.stageConfigEdit()
+		}
+		if uiButtonChoice(c, m.Text("repoRolesCustom"), isCustom).Clicked() && !isCustom {
+			f.ConfirmRoleRepair = false
+			m.advRepoRulesOpen = true
+			f.UseDefaultAuthors = false
+			if strings.TrimSpace(f.WatchAuthors) == "" {
+				f.WatchAuthors = strings.Join(store.DefaultWatchAuthors(), ", ")
+			}
 			m.stageConfigEdit()
 		}
 	})
-	roles, invalid := parseAuthorRoles(f.WatchAuthors)
 	if invalid != "" {
 		ui.Text(c, fmt.Sprintf(m.Text("repoInvalidRole"), invalid)).FontSize(12).TextColor(pal.Danger)
 		return
 	}
-	if !f.usesDefaultAuthors() && len(roles) == 0 {
+	if isNone {
 		ui.Text(c, m.Text("repoRolesEmpty")).FontSize(12).TextColor(pal.Danger)
 	}
 	for _, issue := range store.ConfigIssues(m.cfgBase) {
@@ -176,6 +192,7 @@ func (m *Model) addRepoDraft() error {
 	}
 	f.NewRepoName, f.NewRepoMode = "", 0
 	m.manualRepoOpen = false
+	m.repoCopyOpen = false
 	return nil
 }
 
@@ -203,6 +220,14 @@ func (m *Model) conflictEditor(c *ui.Context, pal palette, name string, ids []in
 	var commit func()
 	ui.Column(c).Key("conflict:" + key).FillWidth().Padding(12).Gap(7).Background(pal.Surface).Children(func() {
 		ui.Text(c, fmt.Sprintf(m.Text("repoDuplicate"), name, ids)).TextColor(pal.Danger).Bold().FontSize(13)
+		ui.Text(c, m.Text("repoConflictSources")).FontSize(12).TextColor(pal.TextMuted)
+		for _, id := range ids {
+			candidate := strings.TrimSpace(m.cfgForm.Repos[id].Name)
+			if store.LooksLikeLocalPath(candidate) || !store.ValidRepoName(candidate) && strings.ContainsAny(candidate, "/\\:") {
+				ui.Text(c, m.Text("repoConflictLocalPath")).FontSize(12).TextColor(pal.Warning)
+				break
+			}
+		}
 		column := func(label string, selected *int, value func(store.RepoConfig) string) {
 			ui.Row(c).FillWidth().Gap(6).Wrap().Children(func() {
 				ui.Text(c, label).FontSize(12).TextColor(pal.TextMuted)
@@ -263,6 +288,82 @@ func (m *Model) conflictEditor(c *ui.Context, pal palette, name string, ids []in
 	return commit
 }
 
+type repoResolution struct {
+	Config  store.RepoConfig
+	Sources map[string]int  // field key -> source entry index selected by the user
+	Diffs   map[string]bool // fields where conflicting entries differed
+}
+
+func (m *Model) roleRepairPending() bool {
+	if m.cfgForm.ConfirmRoleRepair {
+		return false
+	}
+	for _, issue := range store.ConfigIssues(m.cfgBase) {
+		if issue.Code == "invalid_role" {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Model) repoResolutionSummary(res repoResolution) string {
+	cfg := res.Config
+	pick := func(key string) string {
+		if id, ok := res.Sources[key]; ok {
+			return fmt.Sprintf(m.Text("repoSourceLabel"), id)
+		}
+		return ""
+	}
+	var parts []string
+	add := func(key, label, value string) {
+		if value == "" {
+			if !res.Diffs[key] {
+				return
+			}
+			value = "—"
+		}
+		if src := pick(key); src != "" {
+			parts = append(parts, fmt.Sprintf("%s=%s (%s)", label, value, src))
+		} else {
+			parts = append(parts, fmt.Sprintf("%s=%s", label, value))
+		}
+	}
+	add("name", m.Text("repoNameLabel"), cfg.Name)
+	add("watch", m.Text("repoWatchMode"), m.modeLabel(cfg.EffectiveWatchMode()))
+	add("model", m.Text("repoModelLabel"), cfg.Model)
+	if cfg.Effort != "" {
+		add("effort", m.Text("cfgEffort"), m.effortValueLabel(cfg.Effort))
+	}
+	if cfg.Intensity != "" {
+		add("intensity", m.Text("cfgIntensity"), m.intensityValueLabel(cfg.Intensity))
+	}
+	if cfg.Plan != "" {
+		add("plan", m.Text("cfgPlan"), m.planValueLabel(cfg.Plan))
+	}
+	add("language", m.Text("cfgLanguage"), cfg.Language)
+	add("timeout", m.Text("cfgTimeout"), cfg.Timeout)
+	add("idle_timeout", m.Text("qIdleTimeout"), cfg.IdleTimeout)
+	if cfg.TokensPerDay > 0 {
+		add("tokens_per_day", m.Text("quotaTokensDay"), formatEditableTokenBudget(cfg.TokensPerDay))
+	}
+	if cfg.MaxLines > 0 {
+		add("max_lines", m.Text("qMaxLines"), intToStr(cfg.MaxLines))
+	}
+	if cfg.AutoPost != nil {
+		val := m.Text("followDefault")
+		if *cfg.AutoPost {
+			val = m.Text("cfgOn")
+		} else {
+			val = m.Text("cfgOff")
+		}
+		add("auto_post", m.Text("repoAutoPostLabel"), val)
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return m.Text("repoResolvedPending") + ": " + strings.Join(parts, " · ")
+}
+
 func (m *Model) resolveRepoConflict(ids []int, choice repoChoices) {
 	repos := m.cfgForm.Repos
 	pick := func(sel int) int {
@@ -286,6 +387,58 @@ func (m *Model) resolveRepoConflict(ids []int, choice repoChoices) {
 		AutoPost:          cloneBoolPtr(repos[pick(choice.AutoPost)].AutoPost),
 	}
 	r.SetWatchMode(repos[pick(choice.Mode)].EffectiveWatchMode())
+	sources := map[string]int{
+		"name": pick(choice.Name), "watch": pick(choice.Mode), "model": pick(choice.Model), "effort": pick(choice.Effort),
+		"intensity": pick(choice.Intensity), "plan": pick(choice.Plan), "timeout": pick(choice.Timeout),
+		"idle_timeout": pick(choice.IdleTimeout), "language": pick(choice.Language), "tokens_per_day": pick(choice.TokensPerDay),
+		"max_lines": pick(choice.MaxLines), "auto_post": pick(choice.AutoPost),
+	}
+	fieldValue := func(id int, key string) string {
+		rr := repos[id]
+		switch key {
+		case "name":
+			return rr.Name
+		case "watch":
+			return rr.EffectiveWatchMode()
+		case "model":
+			return rr.Model
+		case "effort":
+			return rr.Effort
+		case "intensity":
+			return rr.Intensity
+		case "plan":
+			return rr.Plan
+		case "timeout":
+			return rr.Timeout
+		case "idle_timeout":
+			return rr.IdleTimeout
+		case "language":
+			return rr.Language
+		case "tokens_per_day":
+			return fmt.Sprintf("%d", rr.TokensPerDay)
+		case "max_lines":
+			return intToStr(rr.MaxLines)
+		case "auto_post":
+			if rr.AutoPost == nil {
+				return "inherit"
+			}
+			if *rr.AutoPost {
+				return "true"
+			}
+			return "false"
+		}
+		return ""
+	}
+	diffs := map[string]bool{}
+	for key := range sources {
+		first := fieldValue(ids[0], key)
+		for _, id := range ids[1:] {
+			if fieldValue(id, key) != first {
+				diffs[key] = true
+				break
+			}
+		}
+	}
 	repos[ids[0]] = r
 	// The merged row carries the picked value; a pending input for the same
 	// repository would otherwise overwrite it on the next projection.
@@ -293,6 +446,10 @@ func (m *Model) resolveRepoConflict(ids []int, choice repoChoices) {
 	for i := len(ids) - 1; i > 0; i-- {
 		m.deleteRepoRule(ids[i])
 	}
+	if m.repoResolutions == nil {
+		m.repoResolutions = map[string]repoResolution{}
+	}
+	m.repoResolutions[store.RepoKey(r.Name)] = repoResolution{Config: store.CloneRepoConfig(r), Sources: sources, Diffs: diffs}
 	m.stageConfigEdit()
 }
 

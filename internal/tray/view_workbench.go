@@ -81,14 +81,20 @@ func (m *Model) workbenchTabs(c *ui.Context, count, activeCount int) {
 	if activeCount > 0 {
 		runsLabel = fmt.Sprintf("%s %d", runsLabel, activeCount)
 	}
-	ui.Row(c).FillWidth().Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
+	width, _ := c.Size()
+	gap, buttonPadX := float32(6), float32(7.5)
+	if width < 340 {
+		// Tighten spacing before letting the manual entry wrap to its own row.
+		gap, buttonPadX = 2.5, 5.5
+	}
+	ui.Row(c).FillWidth().Wrap().Gap(gap).AlignItems(ui.Center).Children(func() {
 		uiSegmentedCompact(c, &next, []string{
 			fmt.Sprintf(m.Text("wbModeInbox"), count),
 			m.Text("wbModePRs"),
 			runsLabel,
 		}, "inbox-sections")
 		ui.Spacer(c)
-		if uiButtonStyled(c, m.Text("customLinkToggle"), btnSecondary, 7.5, 3.5, 12).Shrink(0).
+		if uiButtonStyled(c, m.Text("customLinkToggle"), btnSecondary, buttonPadX, 3.5, 12).Shrink(0).
 			Disabled(m.suspendedInput != nil && m.manualEnqueueBusy()).Clicked() {
 			m.setManualReviewOpen(true)
 		}

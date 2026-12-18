@@ -92,17 +92,7 @@ type jobKVItem struct {
 }
 
 func jobKVRow(c *ui.Context, item jobKVItem) {
-	pal := pal(c)
-	if item.value == "" {
-		item.value = "--"
-	}
-	ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
-		ui.Text(c, item.label).Width(112).Shrink(0).FontSize(12).Bold().TextColor(pal.TextMuted)
-		text := ui.Text(c, item.value).Grow(1).Basis(0).MinWidth(0).FontSize(12.5).TextColor(pal.Text)
-		if item.tip != "" {
-			text.Tooltip(item.tip)
-		}
-	})
+	uiDataRow(c, item.label, item.value, item.tip)
 }
 
 func (m *Model) jobDetailWide(c *ui.Context) bool {
@@ -138,12 +128,9 @@ func (m *Model) jobKVList(c *ui.Context, items []jobKVItem) {
 }
 
 func jobPanel(c *ui.Context, title string, body func()) {
-	pal := pal(c)
-	ui.Column(c).FillWidth().Gap(8).Children(func() {
-		uiSectionHeader(c, title, "")
-		ui.Column(c).FillWidth().Padding(14, 16, 14, 16).Gap(8).Draw(func(p *ui.Painter, r ui.Rect) {
-			drawPanel(p, r, pal.Surface, pal.Border)
-		}).Children(body)
+	ui.Column(c).FillWidth().Gap(layoutControlGap).Children(func() {
+		uiPageHeader(c, title, "", nil)
+		uiGroup(c, "", false, body)
 	})
 }
 
