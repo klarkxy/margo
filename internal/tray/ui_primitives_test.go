@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
@@ -450,12 +451,29 @@ func TestAttemptPublicationVisibleMatchesRenderedLines(t *testing.T) {
 // TestQueueRowShowsDeferredPublicationWithoutExtraLines checks the visible
 // outcome of that predicate: a deferred run record with no title and no meta
 // still shows the deferred line and its reason.
+//
+// The row builds its meta line from the attempt timestamps, so the fixture
+// zeroes them. With a timestamp left in place the row has extra lines
+// anyway and mounts the publication block whatever the predicate answers,
+// which hides the defect this test exists for.
 func TestQueueRowShowsDeferredPublicationWithoutExtraLines(t *testing.T) {
 	m := &Model{status: api.Status{Language: "en"}}
 	m.SetWindowVisible(true)
 	attempt := testAttempt("run-deferred", "o/r", 7, state.OutcomeSucceeded)
 	attempt.Trigger = policy.TriggerWatch
+	attempt.StartedAt, attempt.FinishedAt = time.Time{}, time.Time{}
 	attempt.Publish = &state.Publication{Status: engine.PublicationDeferred, Reason: string(policy.ReasonScanUnverified)}
+
+	// Guard the scenario itself: with no title, no meta and no error, the
+	// publication block is the only thing that can make the row mount extra
+	// lines, so the row below fails whenever the predicate misses it.
+	if meta := attemptDurationText(attempt, time.Now()); meta != "" {
+		t.Fatalf("fixture still yields a meta line %q", meta)
+	}
+	if attemptError(attempt) {
+		t.Fatalf("fixture is an error record, which mounts extra lines anyway")
+	}
+
 	v := ui.NewTester(func(c *ui.Context) {
 		m.queueAttempt(c, attempt, "", false, false)
 	}, 640, 300)
