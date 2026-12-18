@@ -121,7 +121,7 @@ func (m *Model) autoPostControls(c *ui.Context, globalOn, anyOn bool) {
 		ui.Text(c, m.Text("cfgStopAutoPostHint")).FontSize(12).TextColor(colors.TextMuted)
 		if err != nil {
 			ui.Text(c, fmt.Sprintf(m.Text("cfgStopAutoPostFailed"), firstLine(err.Error()))).FontSize(12).Bold().TextColor(colors.Danger)
-			if uiButtonSmall(c, m.Text("cfgReload"), btnSecondary).Disabled(m.configSaveInFlight() || reloading).Clicked() {
+			if uiButtonSmall(c, m.Text("cfgReload"), btnSecondary).AlignSelf(ui.Start).Disabled(m.configSaveInFlight() || reloading).Clicked() {
 				if action := m.requestConfigReload(); action != nil {
 					m.Run(action)
 				}
