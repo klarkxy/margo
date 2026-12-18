@@ -241,6 +241,7 @@ type Engine struct {
 	order                []string
 	attemptPositions     map[string]int
 	lastByDraft          map[string]string
+	deferred             map[string]deferredPublication
 	watchStarts          []time.Time
 	tokenSpends          []tokenSpend
 	polling              bool

@@ -140,14 +140,24 @@ func printAttemptDetail(a engine.AttemptView, lang string) {
 		fmt.Printf("Local CPU: subprocesses %.1fs (%d started, peak %d), tools %.1fs (%d calls)\n",
 			float64(a.Perf.SubprocCPUMs)/1000, a.Perf.Subprocs, a.Perf.PeakSubprocs, float64(a.Perf.ToolMs)/1000, a.Perf.ToolCalls)
 	}
-	if a.Publish != nil {
-		fmt.Printf("Publish status: %s\n", a.Publish.Status)
-		if a.Publish.Error != "" {
-			fmt.Printf("Publish error: %s\n", a.Publish.Error)
-		}
-		for _, warning := range a.Publish.Warnings {
-			fmt.Printf("Publish warning: %s\n", warning)
-		}
+	printPublication(a)
+}
+
+// printPublication writes the publication outcome, including the structured
+// reason that decided a deferred or skipped automatic publication.
+func printPublication(a engine.AttemptView) {
+	if a.Publish == nil {
+		return
+	}
+	fmt.Printf("Publish status: %s\n", a.Publish.Status)
+	if a.Publish.Reason != "" {
+		fmt.Printf("Publish reason: %s\n", a.Publish.Reason)
+	}
+	if a.Publish.Error != "" {
+		fmt.Printf("Publish error: %s\n", a.Publish.Error)
+	}
+	for _, warning := range a.Publish.Warnings {
+		fmt.Printf("Publish warning: %s\n", warning)
 	}
 }
 
@@ -278,15 +288,7 @@ func runJobsActionContext(ctx context.Context, action string, args []string) int
 		}{attempt, nextStep}, code)
 	}
 	fmt.Printf("Attempt %s %s\n", id, emptyDash(attempt.Outcome))
-	if attempt.Publish != nil {
-		fmt.Printf("Publish status: %s\n", attempt.Publish.Status)
-		if attempt.Publish.Error != "" {
-			fmt.Printf("Publish error: %s\n", attempt.Publish.Error)
-		}
-		for _, warning := range attempt.Publish.Warnings {
-			fmt.Printf("Publish warning: %s\n", warning)
-		}
-	}
+	printPublication(attempt)
 	if attempt.Error != "" {
 		fmt.Fprintf(os.Stderr, "Error: %s\n", attemptErrorText(attempt, cliLanguage()))
 	}

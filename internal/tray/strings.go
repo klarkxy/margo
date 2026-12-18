@@ -464,6 +464,7 @@ var stringTable = map[string]map[string]string{
 		"draftOriginAutoFailed":   "自动发布失败",
 		"draftOriginIncomplete":   "草稿不完整，未自动发布",
 		"draftOriginNotPosted":    "未自动发布",
+		"draftOriginDeferred":     "自动发布已暂缓",
 		"attnAccess":              "权限问题",
 		"attnPublishLine":         "发布可能已完成，需要核对结果。",
 		"attnDraftLine":           "%d 条意见待确认",
@@ -644,6 +645,15 @@ var stringTable = map[string]map[string]string{
 		"autoPostPosted":       "已自动发布",
 		"autoPostFailed":       "自动发布失败",
 		"autoPostSkipped":      "已跳过自动发布",
+		"autoPostDeferred":     "自动发布已暂缓",
+
+		"pubReason_shutdown":           "服务正在退出，下次启动确认后自动补发。",
+		"pubReason_head_changed":       "PR 已有新提交，旧草稿不再自动发布。",
+		"pubReason_draft_handled":      "草稿已被手动处理，不再自动发布。",
+		"pubReason_draft_unavailable":  "草稿已不存在，不再自动发布。",
+		"pubReason_draft_incomplete":   "草稿不完整，不再自动发布。",
+		"pubReason_auto_post_disabled": "自动发布已关闭，不再自动发布。",
+		"pubReason_scope_changed":      "观察范围已变化，确认后自动补发。",
 
 		"repoAccessTitle":               "审查账号的仓库访问权限",
 		"repoAccessOperations":          "读取 PR：%s · 提交审查：%s",

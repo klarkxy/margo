@@ -100,6 +100,34 @@ func (m *Model) attemptErrorText(a engine.AttemptView) string {
 	return a.Error
 }
 
+// publicationReasonKeys maps the engine-side publication reason codes that
+// policy does not name to their localized keys.
+var publicationReasonKeys = map[string]string{
+	engine.ReasonShutdown:         "pubReason_shutdown",
+	engine.ReasonHeadChanged:      "pubReason_head_changed",
+	engine.ReasonDraftHandled:     "pubReason_draft_handled",
+	engine.ReasonDraftUnavailable: "pubReason_draft_unavailable",
+	engine.ReasonDraftIncomplete:  "pubReason_draft_incomplete",
+	engine.ReasonAutoPostDisabled: "pubReason_auto_post_disabled",
+	engine.ReasonScopeChanged:     "pubReason_scope_changed",
+}
+
+// publicationReasonText renders the structured reason of a deferred or
+// skipped automatic publication. A code unknown to both layers stays
+// localized as unknown instead of leaking the raw code.
+func (m *Model) publicationReasonText(reason string) string {
+	if reason == "" {
+		return ""
+	}
+	if ex, ok := reasonExplanations[policy.Reason(reason)]; ok && ex.key != "" {
+		return m.Text(ex.key)
+	}
+	if key, ok := publicationReasonKeys[reason]; ok {
+		return m.Text(key)
+	}
+	return m.Text("serviceUnknownVersion")
+}
+
 func explainAttemptError(a engine.AttemptView) explanation {
 	if !attemptError(a) && publishFailed(a) {
 		return explanation{key: "errPublish_failed", primary: suggestNone}

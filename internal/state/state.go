@@ -187,7 +187,10 @@ const (
 )
 
 type Publication struct {
-	Status   string   `json:"status"`
+	Status string `json:"status"`
+	// Reason carries the policy.Reason code (or an engine-side code) that
+	// decided a deferred or skipped automatic publication.
+	Reason   string   `json:"reason,omitempty"`
 	ReviewID int64    `json:"review_id,omitempty"`
 	HTMLURL  string   `json:"html_url,omitempty"`
 	Error    string   `json:"error,omitempty"`
