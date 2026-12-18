@@ -221,18 +221,23 @@ func uiGroup(c *ui.Context, title string, filled bool, body func()) {
 // minimum the control moves to its own line and takes the whole width
 // instead of keeping a narrow fixed column. That keeps the hit area of an
 // input usable at the narrowest window.
+//
+// An empty label mounts no label column at all, so an unlabelled control
+// takes the whole row instead of sitting behind 188 units of blank space.
 func uiFormRow(c *ui.Context, label string, control func()) {
 	colors := pal(c)
 	ui.Row(c).FillWidth().Gap(layoutControlGap).AlignItems(ui.Center).Wrap().Children(func() {
-		ui.Text(c, label).
-			Width(layoutLabelWidth).
-			Shrink(0).
-			MinWidth(0).
-			FontSize(layoutLabelSize).
-			Bold().
-			TextColor(colors.TextMuted).
-			MaxLines(layoutTitleLines).
-			Ellipsis("...")
+		if label != "" {
+			ui.Text(c, label).
+				Width(layoutLabelWidth).
+				Shrink(0).
+				MinWidth(0).
+				FontSize(layoutLabelSize).
+				Bold().
+				TextColor(colors.TextMuted).
+				MaxLines(layoutTitleLines).
+				Ellipsis("...")
+		}
 		if control != nil {
 			ui.Column(c).Grow(1).Basis(0).MinWidth(layoutControlMin).Children(control)
 		}

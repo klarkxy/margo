@@ -25,6 +25,7 @@ type primitivesText struct {
 	headerTitle, headerCount, headerAction string
 	groupTitle                             string
 	formLabel, formValue                   string
+	formBareValue                          string
 	dataLabel, dataValue                   string
 	rowHead, rowRest, rowAction            string
 	inertHead, inertRest, inertAction      string
@@ -32,52 +33,55 @@ type primitivesText struct {
 
 var primitivesTexts = map[string]primitivesText{
 	"zh": {
-		headerTitle:  primitivesHeading + " [页头]",
-		headerCount:  "12 [页头计数]",
-		headerAction: "用当前配置重新运行一次 [页头动作]",
-		groupTitle:   "仓库范围与自动发现 [分组标题]",
-		formLabel:    "仓库范围与自动发现 [表单标签]",
-		formValue:    "公司内部推理网关/生产环境/备用区域 [表单值]",
-		dataLabel:    "仓库范围与自动发现 [数据标签]",
-		dataValue:    primitivesRepo + " [数据值]",
-		rowHead:      primitivesRepo + " [行首]",
-		rowRest:      "公司内部推理网关/生产环境/备用区域 [行正文]",
-		rowAction:    "用当前配置重新运行一次 [行动作]",
-		inertHead:    primitivesRepo + " [惰性行首]",
-		inertRest:    "公司内部推理网关/生产环境/备用区域 [惰性行正文]",
-		inertAction:  "用当前配置重新运行一次 [惰性行动作]",
+		headerTitle:   primitivesHeading + " [页头]",
+		headerCount:   "12 [页头计数]",
+		headerAction:  "用当前配置重新运行一次 [页头动作]",
+		groupTitle:    "仓库范围与自动发现 [分组标题]",
+		formLabel:     "仓库范围与自动发现 [表单标签]",
+		formValue:     "公司内部推理网关/生产环境/备用区域 [表单值]",
+		formBareValue: "公司内部推理网关/生产环境/备用区域 [无标签表单值]",
+		dataLabel:     "仓库范围与自动发现 [数据标签]",
+		dataValue:     primitivesRepo + " [数据值]",
+		rowHead:       primitivesRepo + " [行首]",
+		rowRest:       "公司内部推理网关/生产环境/备用区域 [行正文]",
+		rowAction:     "用当前配置重新运行一次 [行动作]",
+		inertHead:     primitivesRepo + " [惰性行首]",
+		inertRest:     "公司内部推理网关/生产环境/备用区域 [惰性行正文]",
+		inertAction:   "用当前配置重新运行一次 [惰性行动作]",
 	},
 	"en": {
-		headerTitle:  primitivesHeading + " [header]",
-		headerCount:  "12 [header-count]",
-		headerAction: "Rerun with the current configuration [header-action]",
-		groupTitle:   "Repository scope and discovery [group-title]",
-		formLabel:    "Repository scope and discovery [form-label]",
-		formValue:    "company-internal-inference-gateway/production/secondary-region [form-value]",
-		dataLabel:    "Repository scope and discovery [data-label]",
-		dataValue:    primitivesRepo + " [data-value]",
-		rowHead:      primitivesRepo + " [row-head]",
-		rowRest:      "company-internal-inference-gateway/production/secondary-region [row-rest]",
-		rowAction:    "Rerun with the current configuration [row-action]",
-		inertHead:    primitivesRepo + " [inert-head]",
-		inertRest:    "company-internal-inference-gateway/production/secondary-region [inert-rest]",
-		inertAction:  "Rerun with the current configuration [inert-action]",
+		headerTitle:   primitivesHeading + " [header]",
+		headerCount:   "12 [header-count]",
+		headerAction:  "Rerun with the current configuration [header-action]",
+		groupTitle:    "Repository scope and discovery [group-title]",
+		formLabel:     "Repository scope and discovery [form-label]",
+		formValue:     "company-internal-inference-gateway/production/secondary-region [form-value]",
+		formBareValue: "company-internal-inference-gateway/production/secondary-region [bare-form-value]",
+		dataLabel:     "Repository scope and discovery [data-label]",
+		dataValue:     primitivesRepo + " [data-value]",
+		rowHead:       primitivesRepo + " [row-head]",
+		rowRest:       "company-internal-inference-gateway/production/secondary-region [row-rest]",
+		rowAction:     "Rerun with the current configuration [row-action]",
+		inertHead:     primitivesRepo + " [inert-head]",
+		inertRest:     "company-internal-inference-gateway/production/secondary-region [inert-rest]",
+		inertAction:   "Rerun with the current configuration [inert-action]",
 	},
 	"ja": {
-		headerTitle:  primitivesHeading + " [ヘッダー]",
-		headerCount:  "12 [ヘッダー件数]",
-		headerAction: "現在の設定でもう一度実行 [ヘッダー操作]",
-		groupTitle:   "リポジトリ範囲と自動検出 [グループ見出し]",
-		formLabel:    "リポジトリ範囲と自動検出 [フォームラベル]",
-		formValue:    "社内推論ゲートウェイ/本番環境/予備リージョン [フォーム値]",
-		dataLabel:    "リポジトリ範囲と自動検出 [データラベル]",
-		dataValue:    primitivesRepo + " [データ値]",
-		rowHead:      primitivesRepo + " [行頭]",
-		rowRest:      "社内推論ゲートウェイ/本番環境/予備リージョン [行本文]",
-		rowAction:    "現在の設定でもう一度実行 [行操作]",
-		inertHead:    primitivesRepo + " [不活性行頭]",
-		inertRest:    "社内推論ゲートウェイ/本番環境/予備リージョン [不活性行本文]",
-		inertAction:  "現在の設定でもう一度実行 [不活性行操作]",
+		headerTitle:   primitivesHeading + " [ヘッダー]",
+		headerCount:   "12 [ヘッダー件数]",
+		headerAction:  "現在の設定でもう一度実行 [ヘッダー操作]",
+		groupTitle:    "リポジトリ範囲と自動検出 [グループ見出し]",
+		formLabel:     "リポジトリ範囲と自動検出 [フォームラベル]",
+		formValue:     "社内推論ゲートウェイ/本番環境/予備リージョン [フォーム値]",
+		formBareValue: "社内推論ゲートウェイ/本番環境/予備リージョン [ラベルなしフォーム値]",
+		dataLabel:     "リポジトリ範囲と自動検出 [データラベル]",
+		dataValue:     primitivesRepo + " [データ値]",
+		rowHead:       primitivesRepo + " [行頭]",
+		rowRest:       "社内推論ゲートウェイ/本番環境/予備リージョン [行本文]",
+		rowAction:     "現在の設定でもう一度実行 [行操作]",
+		inertHead:     primitivesRepo + " [不活性行頭]",
+		inertRest:     "社内推論ゲートウェイ/本番環境/予備リージョン [不活性行本文]",
+		inertAction:   "現在の設定でもう一度実行 [不活性行操作]",
 	},
 }
 
@@ -100,8 +104,15 @@ func (h *primitivesHarness) view(text primitivesText, state rowState, headerDisa
 				}
 			})
 			uiGroup(c, text.groupTitle, true, func() {
+				// A labelled field carries its label as its accessible name,
+				// the way cfgField wires it.
 				uiFormRow(c, text.formLabel, func() {
 					value := text.formValue
+					uiField(c, "", &value, primitivesModel).Label(text.formLabel)
+				})
+				// An unlabelled row mounts no label column at all.
+				uiFormRow(c, "", func() {
+					value := text.formBareValue
 					uiField(c, "", &value, primitivesModel)
 				})
 				uiDataRow(c, text.dataLabel, text.dataValue, primitivesPath)
@@ -231,18 +242,35 @@ func TestUIPrimitivesLongText(t *testing.T) {
 					t.Fatalf("%s %d: inert row action %+v left the %d window", lang, width, inertAction.Bounds, width)
 				}
 
+				// A labelled field answers to its label, so several fields
+				// on one page stay distinguishable to a screen reader.
+				field, ok := v.AccessByRole(ui.RoleTextField, text.formLabel)
+				if !ok {
+					t.Fatalf("%s %d: labelled input lost its accessible name: %+v", lang, width, v.AccessAll())
+				}
 				// The form control keeps a usable hit area at the narrow
 				// width instead of a narrow fixed column.
-				field, ok := v.AccessByRole(ui.RoleTextField, "")
-				if !ok {
-					t.Fatalf("%s %d: form row lost its input: %q", lang, width, v.Texts())
-				}
 				if field.Bounds.W < layoutControlMin {
 					t.Fatalf("%s %d: input hit area %v is narrower than %v", lang, width, field.Bounds, layoutControlMin)
 				}
 				formLabel := primitivesRectOf(t, v, text.formLabel)
 				if primitivesIntersect(formLabel, field.Bounds) {
 					t.Fatalf("%s %d: form label %+v overlaps its control %+v", lang, width, formLabel, field.Bounds)
+				}
+
+				// An unlabelled row mounts no blank label column: it leaves
+				// no empty text node, and its control takes the whole row.
+				for _, label := range v.Texts() {
+					if label == "" {
+						t.Fatalf("%s %d: an empty text node is rendered: %q", lang, width, v.Texts())
+					}
+				}
+				bare, ok := v.AccessByRole(ui.RoleTextField, "")
+				if !ok {
+					t.Fatalf("%s %d: unlabelled row lost its input: %+v", lang, width, v.AccessAll())
+				}
+				if bare.Bounds.W < field.Bounds.W {
+					t.Fatalf("%s %d: unlabelled control %+v is narrower than the labelled one %+v", lang, width, bare.Bounds, field.Bounds)
 				}
 
 				// The data row keeps its label and value on one line.
@@ -337,6 +365,34 @@ func TestUIPrimitivesLongText(t *testing.T) {
 					t.Fatalf("%s %d: disabled header action fired %d times", lang, width, hv.headerClicks)
 				}
 			})
+		}
+	}
+}
+
+// TestCfgFieldKeepsAccessibleLabel checks the settings field that every
+// configuration page renders through: the visible label sits in the form
+// row, and the input itself still answers to that label so several fields
+// on one page stay distinguishable. An unlabelled field mounts no label
+// column, so it leaves no empty text node behind.
+func TestCfgFieldKeepsAccessibleLabel(t *testing.T) {
+	m := NewModel(&fakeClient{})
+	value := "alice"
+	v := ui.NewTester(func(c *ui.Context) {
+		ui.Column(c).Padding(20).Gap(10).Children(func() {
+			m.cfgField(c, "test.field", "Repository scope", &value, "owner/repo", nil)
+			m.cfgField(c, "test.bare", "", &value, "owner/repo", nil)
+		})
+	}, 900, 300)
+
+	if _, ok := v.AccessByRole(ui.RoleTextField, "Repository scope"); !ok {
+		t.Fatalf("labelled cfgField lost its accessible name: %+v", v.AccessAll())
+	}
+	if _, ok := v.AccessByRole(ui.RoleTextField, ""); !ok {
+		t.Fatalf("unlabelled cfgField lost its input: %+v", v.AccessAll())
+	}
+	for _, label := range v.Texts() {
+		if label == "" {
+			t.Fatalf("unlabelled cfgField rendered an empty text node: %q", v.Texts())
 		}
 	}
 }

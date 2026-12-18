@@ -239,7 +239,14 @@ func (m *Model) cfgField(c *ui.Context, key, label string, value *string, placeh
 	}
 	var field ui.Element
 	uiFormRow(c, label, func() {
-		field = uiField(c, "", value, placeholder).OnSubmit(func() {
+		field = uiField(c, "", value, placeholder)
+		if label != "" {
+			// The visible label sits in the row, so the input carries the
+			// same text as its accessible name: a screen reader and
+			// AccessByRole can still tell several fields of one page apart.
+			field = field.Label(label)
+		}
+		field = field.OnSubmit(func() {
 			if entry := m.cfgActiveFields[key]; entry != nil {
 				entry.start = *value
 				entry.dirtyBefore = true
