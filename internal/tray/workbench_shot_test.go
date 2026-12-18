@@ -343,6 +343,7 @@ func TestWorkbenchShots(t *testing.T) {
 	m.saveForm()
 	saveState("draft-validation-wide", 1180, 760)
 	saveState("draft-validation-compact", 480, 750)
+	saveState("draft-validation-narrow", 360, 550)
 	draftClient.mu.Lock()
 	draftClient.revision = "r2"
 	draftClient.mu.Unlock()
@@ -359,6 +360,7 @@ func TestWorkbenchShots(t *testing.T) {
 	}
 	saveState("draft-conflict-wide", 1180, 760)
 	saveState("draft-conflict-compact", 480, 750)
+	saveState("draft-conflict-narrow", 360, 550)
 
 	partialCfg := store.DefaultConfig()
 	partialCfg.Repos = append([]store.RepoConfig(nil), draftCfg.Repos...)

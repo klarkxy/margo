@@ -140,15 +140,22 @@ func (m *Model) jumpToConfigField(key string) {
 		return
 	case strings.HasPrefix(key, "provider.url."):
 		name := strings.TrimPrefix(key, "provider.url.")
+		provCfg, hasProv := m.providerConfigFor(name)
+		targetChanged := hasProv && m.providerDetailTarget != provCfg
 		// Match a sidebar selection even when returning to the same detail
 		// target: the dismissed add form can still own a pending key.
-		if m.customProvOpen || m.providerAddKey != "" || m.selectedProvider != name {
+		if m.customProvOpen || m.providerAddKey != "" || m.selectedProvider != name || targetChanged {
 			m.closeProviderAdd()
 		}
 		m.selectedProvider = name
 		m.modelTab = modelsProviders
 		m.providerPaneExpanded = false
 		m.providerDetailAdvanced = true
+		if hasProv {
+			// Align the detail target so the first frame does not reset the
+			// advanced disclosure before the URL editor mounts.
+			m.providerDetailTarget = provCfg
+		}
 		sub = ConfigSubModel
 	case key == "idle_timeout" || key == "timeout" || key == "max_lines":
 		sub = ConfigSubReview

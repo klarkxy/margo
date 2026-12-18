@@ -386,6 +386,151 @@ func TestUIConfigStatusPrompts(t *testing.T) {
 		view.HasText(m.Text("cfgStateValidation")) || !view.HasText(m.Text("cfgApplyChanges")) {
 		t.Fatalf("partial failure status wrong: %q", view.Texts())
 	}
+
+	// A daemon HTTP 400 validation rejection is still a validation error.
+	m, f = phaseBFixture(t, store.DefaultConfig())
+	m.SetActivePage(PageConfig)
+	m.SetConfigSubPage(ConfigSubPolling)
+	f.saveErr = &api.Error{Status: http.StatusBadRequest, Message: "invalid concurrency"}
+	view = ui.NewTester(m.View, 1180, 900)
+	m.cfgForm.Concurrency = "3"
+	m.stageConfigEdit()
+	m.Redraw = func() {
+		select {
+		case done <- struct{}{}:
+		default:
+		}
+	}
+	clickConfigApply(t, m, view)
+	waitPhaseB(t, func() bool { return m.configApplyError() != nil })
+	view.Frame()
+	if !view.HasText(m.Text("cfgStateValidation")) || view.HasText(m.Text("cfgStatePartial")) ||
+		view.HasText(m.Text("cfgStateConflict")) ||
+		!view.HasText(fmt.Sprintf(m.Text("cfgApplyFailed"), "invalid concurrency")) {
+		t.Fatalf("HTTP 400 validation status wrong: %q", view.Texts())
+	}
+}
+
+func TestUIConfigChangeObjectMapping(t *testing.T) {
+	m, _ := phaseBFixture(t, store.DefaultConfig())
+	cases := map[string]string{
+		"model": m.Text("cfgObjectModel"), "models": m.Text("cfgObjectModel"),
+		"effort": m.Text("cfgObjectReview"), "plan": m.Text("cfgObjectReview"), "intensity": m.Text("cfgObjectReview"),
+		"timeout": m.Text("cfgObjectReview"), "idle_timeout": m.Text("cfgObjectReview"), "max_lines": m.Text("cfgObjectReview"),
+		"concurrency": m.Text("subPolling"), "watch.interval": m.Text("subPolling"), "watch.debounce": m.Text("subPolling"),
+		"watch.job_timeout": m.Text("subPolling"), "watch.limits.per_hour": m.Text("subPolling"),
+		"watch.limits.per_day": m.Text("subPolling"), "watch.limits.tokens_per_day": m.Text("subPolling"),
+		"watch.wait_for_checks": m.Text("subPolling"),
+		"watch.auto_post":       m.Text("cfgObjectPublish"), "labels.approved": m.Text("cfgObjectPublish"),
+		"watch.owners": m.Text("cfgReposSec"), "watch.authors": m.Text("cfgReposSec"), "watch.who": m.Text("cfgReposSec"),
+		"language": m.Text("cfgObjectGeneral"), "logs.keep_days": m.Text("cfgObjectGeneral"),
+		"providers": m.Text("cfgProvSec"), "people": m.Text("cfgPeopleSec"), "pools": m.Text("poolsSectionTitle"),
+		"routes": m.Text("routesTab"), "repos": m.Text("cfgReposSec"),
+	}
+	for key, want := range cases {
+		if got := m.configChangeObject(key); got != want {
+			t.Errorf("configChangeObject(%q) = %q, want %q", key, got, want)
+		}
+	}
+}
+
+func TestUIConfigLocateBuiltinProviderAdvanced(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		keySource string
+		wantFocus bool
+	}{
+		{"editable", "env", true},
+		{"keyring read-only", "keyring", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := store.DefaultConfig()
+			cfg.Providers = []store.ProviderConfig{providerTemplates[1]}
+			cfg.Model = "openai/gpt-5"
+			m, f := phaseBFixture(t, cfg)
+			f.providerStatuses = []api.ProviderStatus{{
+				Name: "openai", Protocol: llm.ProtocolOpenAIResponses, BaseURL: cfg.Providers[0].BaseURL,
+				KeySource: tc.keySource, APIKeyEnv: "OPENAI_API_KEY", EnvSet: true,
+			}}
+			m.ensureProviderStatuses()
+			waitPhaseB(t, func() bool { return m.providerStatusReady() })
+			m.SetActivePage(PageRepos)
+			view := ui.NewTester(m.View, 1180, 900)
+			view.Frame()
+			if m.providerDetailTarget.Name != "" {
+				t.Fatal("builtin detail panel should not be mounted before locate")
+			}
+			m.jumpToConfigField("provider.url.openai")
+			view.Frame()
+			if m.ActivePage() != PageConfig || m.ConfigSubPage() != ConfigSubModel ||
+				m.selectedProvider != "openai" || !m.providerDetailAdvanced ||
+				m.providerDetailTarget != cfg.Providers[0] || m.focusConfigKey != "" {
+				t.Fatalf("builtin locate state: page=%d sub=%d selected=%q advanced=%v target=%+v focus=%q",
+					m.ActivePage(), m.ConfigSubPage(), m.selectedProvider, m.providerDetailAdvanced, m.providerDetailTarget, m.focusConfigKey)
+			}
+			if tc.wantFocus && !focusedTextField(view) {
+				t.Fatalf("editable builtin provider URL did not receive focus: %q", view.Texts())
+			}
+			if !tc.wantFocus && focusedTextField(view) {
+				t.Fatalf("read-only builtin provider kept focus: %q", view.Texts())
+			}
+		})
+	}
+}
+
+func TestUIConfigNarrowErrorStatesReachable(t *testing.T) {
+	size := baselineSize{name: "narrow", w: 360, h: 550}
+	t.Run("validation", func(t *testing.T) {
+		m, f := phaseBFixture(t, store.DefaultConfig())
+		m.SetActivePage(PageConfig)
+		m.SetConfigSubPage(ConfigSubPolling)
+		m.cfgForm.Concurrency = "-2"
+		m.stageConfigEdit()
+		view := ui.NewTester(m.View, size.w, size.h)
+		view.Frame()
+		clickConfigApply(t, m, view)
+		view.Frame()
+		if f.saveCalls != 0 || !view.HasText(m.Text("cfgStateValidation")) ||
+			!view.HasText(fmt.Sprintf(m.Text("cfgApplyFailed"), "invalid concurrency \"-2\": expected a non-negative integer")) ||
+			!view.HasText(m.Text("cfgLocate")) {
+			t.Fatalf("narrow validation state wrong: %q", view.Texts())
+		}
+		baselineNoOverflow(t, view, size)
+		if err := view.Click(m.Text("cfgLocate")); err != nil {
+			t.Fatalf("narrow locate action unreachable: %v", err)
+		}
+		view.Frame()
+	})
+	t.Run("conflict", func(t *testing.T) {
+		m, f, _ := newCrossPageModel(t)
+		m.SetActivePage(PageConfig)
+		m.SetConfigSubPage(ConfigSubPolling)
+		m.cfgForm.Concurrency = "3"
+		m.stageConfigEdit()
+		f.setServer("r2", nil, nil)
+		view := ui.NewTester(m.View, size.w, size.h)
+		view.Frame()
+		if err := view.Click(m.Text("cfgApplyChanges")); err != nil {
+			t.Fatalf("narrow apply action unreachable: %v", err)
+		}
+		waitPhaseB(t, func() bool {
+			_, conflicts := f.counts()
+			return conflicts == 1 && m.configApplyError() != nil
+		})
+		view.Frame()
+		if !view.HasText(m.Text("cfgStateConflict")) || !view.HasText(m.Text("cfgApplyConflict")) ||
+			!view.HasText(m.Text("cfgReload")) {
+			t.Fatalf("narrow conflict state wrong: %q", view.Texts())
+		}
+		baselineNoOverflow(t, view, size)
+		if err := view.Click(m.Text("cfgReload")); err != nil {
+			t.Fatalf("narrow reload action unreachable: %v", err)
+		}
+		view.Frame()
+		if !m.confirmReload {
+			t.Fatal("narrow reload action did not open the controlled reload confirmation")
+		}
+	})
 }
 
 func TestUIConfigLocateJumpsByFieldType(t *testing.T) {

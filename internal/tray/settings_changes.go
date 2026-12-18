@@ -104,24 +104,34 @@ func (d draftChange) label() string {
 }
 
 func (m *Model) configChangeObject(key string) string {
-	switch {
-	case key == "model" || key == "effort" || key == "models":
+	switch key {
+	case "model", "models":
 		return m.Text("cfgObjectModel")
-	case key == "providers":
-		return m.Text("cfgProvSec")
-	case key == "people":
-		return m.Text("cfgPeopleSec")
-	case key == "pools":
-		return m.Text("poolsSectionTitle")
-	case key == "routes":
-		return m.Text("routesTab")
-	case key == "repos":
-		return m.Text("cfgReposSec")
-	case strings.HasPrefix(key, "labels."):
+	case "effort", "plan", "intensity", "timeout", "idle_timeout", "max_lines":
+		return m.Text("cfgObjectReview")
+	case "concurrency", "watch.interval", "watch.debounce", "watch.job_timeout",
+		"watch.limits.per_hour", "watch.limits.per_day", "watch.limits.tokens_per_day", "watch.wait_for_checks":
+		return m.Text("subPolling")
+	case "watch.auto_post":
 		return m.Text("cfgObjectPublish")
-	case key == "language" || key == "logs.keep_days":
+	case "watch.owners", "watch.authors", "watch.who":
+		return m.Text("cfgReposSec")
+	case "providers":
+		return m.Text("cfgProvSec")
+	case "people":
+		return m.Text("cfgPeopleSec")
+	case "pools":
+		return m.Text("poolsSectionTitle")
+	case "routes":
+		return m.Text("routesTab")
+	case "repos":
+		return m.Text("cfgReposSec")
+	case "language", "logs.keep_days":
 		return m.Text("cfgObjectGeneral")
 	default:
+		if strings.HasPrefix(key, "labels.") {
+			return m.Text("cfgObjectPublish")
+		}
 		return m.Text("cfgObjectReview")
 	}
 }

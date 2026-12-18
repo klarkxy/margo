@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/store"
@@ -326,7 +328,9 @@ func (m *Model) renderConfigSaveStatus(c *ui.Context, dirty bool, savedMsg strin
 	case err != nil:
 		conflict := watchConflict(err)
 		var field *configFieldError
-		validation := errors.As(err, &field) || errors.Is(err, store.ErrInvalidConfig)
+		var apiErr *api.Error
+		validation := errors.As(err, &field) || errors.Is(err, store.ErrInvalidConfig) ||
+			errors.As(err, &apiErr) && apiErr.Status == http.StatusBadRequest
 		badge := m.Text("cfgStatePartial")
 		if conflict {
 			badge = m.Text("cfgStateConflict")
