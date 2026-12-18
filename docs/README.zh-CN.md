@@ -131,7 +131,7 @@ margo config explain --repo my-org/service --author guest-dev --role CONTRIBUTOR
 
 ### 仓库级审查配置与每日 Token 预算
 
-可在 `repos[]` 或通过 `margo repos` CLI 为单个仓库配置覆盖项（`model`、`effort`、`intensity`、`plan`、`timeout`、`idle_timeout`、`language`、`tokens_per_day`、`max_lines`、`auto_post`）。命中 `routes` 规则时以 `routes` 优先，`repos[]` 覆盖全局默认项：
+可在 `repos[]` 或通过 `margo repos` CLI 为单个仓库配置覆盖项（`model`、`effort`、`intensity`、`plan`、`timeout`、`idle_timeout`、`language`、`tokens_per_day`、`max_lines`、`inline_min_severity`、`auto_post`）。命中 `routes` 规则时以 `routes` 优先，`repos[]` 覆盖全局默认项：
 
 ```sh
 # 为单个仓库配置模型、审查参数、每日 token 预算与自动发布策略
@@ -164,6 +164,17 @@ margo config explain --repo my-org/service
 ```
 
 `--max-lines unlimited`、`--max-lines default` 与 `--max-lines 0` 都是清除单仓覆盖、让该仓库跟随全局 `max_lines`，都不是让该仓库豁免全局上限。全局为 100、单仓覆盖为 5000 时，清除覆盖后该仓库回到 100，`margo config explain --repo` 显示 `source=config`。
+
+`inline_min_severity` 设置仍会发行内评论的最低严重程度，取值为 `critical`、`high`、`medium`、`low` 或 `info`，默认 `low`：低于门槛的 `info` 意见不再产生行内评论和通知，而是统一放进评审总结里的 `<details>` 折叠区块；设为 `info` 可恢复所有意见都发行内评论的行为。可在 `config.json` 中全局设置，也可在 `repos[]` 为单个仓库覆盖，仓库级覆盖全局，`margo config explain --repo` 会显示生效值及其来源。评审结论仍会计入全部意见；本地草稿、托盘详情和 `margo drafts preview` 会标明哪些意见将放入折叠区块。已发布的审查会保留发布当时生效的门槛，之后修改配置不会改变历史记录的展示与对账预览。托盘的 **设置 -> 发布** 提供全局选择框，单仓编辑器提供按仓库覆盖的选择框。
+
+```sh
+# 对噪音较多的仓库，把 low 与 info 意见都收入折叠区块
+margo repos set my-org/service --inline-min-severity medium
+
+# 清除单仓覆盖，重新跟随全局值
+margo repos set my-org/service --inline-min-severity default
+margo config explain --repo my-org/service
+```
 
 只有 `margo pr` 与 `margo post` 必需预置 GitHub 凭据；`margo serve` 与 `margo-tray` 支持无凭据启动，启动后可在 `margo-tray`（**设置 -> 发布**）或 CLI（`margo github login --web`、`margo github import [login]`、`printf '%s\n' "$TOKEN" | margo github login --token-stdin`）中登录或直接从默认 `gh` 导入专属账号。专属凭据保存在 Margo 独立的系统凭据库命名空间中，不会修改终端默认 `gh` 的当前账号，通过托盘或 `margo github use` 切换账号会实时热生效，无需重启 `margo serve`。未设置 `github.user` 时按 `GH_TOKEN`、`GITHUB_TOKEN`、`gh auth token` 顺序读取；设置 `github.user` 且未写入 Margo 凭据库时回退到 `gh auth token --hostname github.com --user <user>`。
 

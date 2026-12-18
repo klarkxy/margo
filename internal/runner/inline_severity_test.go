@@ -1,0 +1,181 @@
+package runner
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/klarkxy/margo/internal/finding"
+	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/store"
+)
+
+func inlineSeverityFindings() []finding.Finding {
+	high := postTestFinding()
+	info := finding.Finding{ID: "finfo", Kind: finding.KindBug, Severity: finding.SeverityInfo, Path: "z.go", StartLine: 20, EndLine: 20, Title: "info nit", Scenario: "info scenario", Inline: true}
+	return []finding.Finding{high, info}
+}
+
+func reviewPayload(t *testing.T, ts *postTestServer) (string, []gh.ReviewComment) {
+	t.Helper()
+	var payload struct {
+		Body     string             `json:"body"`
+		Comments []gh.ReviewComment `json:"comments"`
+	}
+	if err := json.Unmarshal(ts.requestPayload(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	return payload.Body, payload.Comments
+}
+
+func TestPostSnapshotsInlineMinSeverity(t *testing.T) {
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name, func(t *testing.T) {
+			ctx := context.Background()
+			db := lf.open(t)
+			ts := newPostTestServer(t, strings.Repeat("a", 40), "open")
+			d := savePostTestDraft(t, db, inlineSeverityFindings())
+			deps := postDeps(db, ts)
+			deps.Config.Repos = []store.RepoConfig{{Name: "o/r", InlineMinSeverity: store.InlineMinSeverityLow}}
+			if _, err := Post(ctx, deps, d.ID, nil, confirmYes); err != nil {
+				t.Fatal(err)
+			}
+			body, comments := reviewPayload(t, ts)
+			if len(comments) != 1 || !strings.Contains(body, "1 minor findings") {
+				t.Fatalf("comments=%d body:\n%s", len(comments), body)
+			}
+			loaded, err := db.LoadDraft(d.ID)
+			if err != nil || loaded.Posted == nil {
+				t.Fatalf("loaded %#v, %v", loaded, err)
+			}
+			if loaded.Posted.InlineMinSeverity != store.InlineMinSeverityLow {
+				t.Fatalf("posted snapshot = %q, want low", loaded.Posted.InlineMinSeverity)
+			}
+			deps.Config.Repos = []store.RepoConfig{{Name: "o/r", InlineMinSeverity: store.InlineMinSeverityInfo}}
+			if got := store.DraftInlineMinSeverity(loaded, deps.Config); got != store.InlineMinSeverityLow {
+				t.Fatalf("published draft followed live config: %q", got)
+			}
+			preview, err := PreviewDraft(db, loaded, nil)
+			if err != nil || !strings.Contains(preview, "1 minor findings") {
+				t.Fatalf("published preview changed after config edit: %v\n%s", err, preview)
+			}
+		})
+	}
+}
+
+func TestPendingIntentKeepsInlineMinSeveritySnapshotAcrossReconcile(t *testing.T) {
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name, func(t *testing.T) {
+			ctx := context.Background()
+			db := lf.open(t)
+			ts := newPostTestServer(t, strings.Repeat("a", 40), "open")
+			ts.loseReviewResponse = true
+			findings := inlineSeverityFindings()
+			low := finding.Finding{ID: "flow", Kind: finding.KindBug, Severity: finding.SeverityLow, Path: "y.go", StartLine: 15, EndLine: 15, Title: "low nit", Scenario: "low scenario", Inline: true}
+			findings = append(findings, low)
+			d := savePostTestDraft(t, db, findings)
+			deps := postDeps(db, ts)
+			deps.Config.Repos = []store.RepoConfig{{Name: "o/r", InlineMinSeverity: store.InlineMinSeverityMedium}}
+			if _, err := Post(ctx, deps, d.ID, nil, confirmYes); !errors.Is(err, store.ErrPublishPending) {
+				t.Fatalf("lost response: %v", err)
+			}
+			pending, err := db.LoadDraft(d.ID)
+			if err != nil || pending.PublishIntent == nil {
+				t.Fatalf("pending draft: %#v, %v", pending, err)
+			}
+			if pending.PublishIntent.InlineMinSeverity != store.InlineMinSeverityMedium {
+				t.Fatalf("intent snapshot = %q, want medium", pending.PublishIntent.InlineMinSeverity)
+			}
+			deps.Config.Repos = []store.RepoConfig{{Name: "o/r", InlineMinSeverity: store.InlineMinSeverityInfo}}
+			preview, err := PreviewDraft(db, pending, nil)
+			if err != nil || !strings.Contains(preview, "2 minor findings") {
+				t.Fatalf("pending preview did not keep snapshot: %v\n%s", err, preview)
+			}
+			result, err := Reconcile(ctx, deps, d.ID, pending.PublishIntent.ID)
+			if err != nil || !result.Reconciled {
+				t.Fatalf("reconcile: %#v, %v", result, err)
+			}
+			loaded, err := db.LoadDraft(d.ID)
+			if err != nil || loaded.Posted == nil {
+				t.Fatalf("reconciled draft: %#v, %v", loaded, err)
+			}
+			if loaded.Posted.InlineMinSeverity != store.InlineMinSeverityMedium {
+				t.Fatalf("reconciled snapshot = %q, want medium", loaded.Posted.InlineMinSeverity)
+			}
+			review, err := PreviewDraftReview(db, loaded, nil)
+			if err != nil || !strings.Contains(review.Body, "2 minor findings") || len(review.Comments) != 1 {
+				t.Fatalf("reconciled review: %#v, %v", review, err)
+			}
+			if _, posts := ts.counts(); posts != 1 {
+				t.Fatalf("review POSTs: %d", posts)
+			}
+		})
+	}
+}
+
+func TestFoldedFindingsRecheckAndResolution(t *testing.T) {
+	for _, lf := range ledgerFactories {
+		t.Run(lf.name, func(t *testing.T) {
+			ctx := context.Background()
+			db := lf.open(t)
+			ts := newPostTestServer(t, strings.Repeat("a", 40), "open")
+			d := savePostTestDraft(t, db, []finding.Finding{postTestFinding()})
+			deps := postDeps(db, ts)
+			deps.Config.Repos = []store.RepoConfig{{Name: "o/r", InlineMinSeverity: store.InlineMinSeverityCritical}}
+			if _, err := Post(ctx, deps, d.ID, nil, confirmYes); err != nil {
+				t.Fatal(err)
+			}
+			body, comments := reviewPayload(t, ts)
+			if len(comments) != 0 || !strings.Contains(body, "1 minor findings") {
+				t.Fatalf("comments=%d body:\n%s", len(comments), body)
+			}
+			rows, err := db.PRFindings("o/r", 7)
+			if err != nil || len(rows) != 1 || rows[0].CommentID != 0 || rows[0].Status != store.PRFindingOpen {
+				t.Fatalf("folded ledger rows: %#v, %v", rows, err)
+			}
+			// The next round carries the folded finding as a recheck without
+			// an original inline comment link.
+			second := savePostTestDraft(t, db, nil)
+			preview, err := PreviewDraft(db, second, nil)
+			if err != nil || !strings.Contains(preview, "**Open:** bug title (`x.go:10`)") || strings.Contains(preview, "#discussion_r") {
+				t.Fatalf("folded recheck preview: %v\n%s", err, preview)
+			}
+			if _, err := Post(ctx, deps, second.ID, nil, confirmYes); err != nil {
+				t.Fatal(err)
+			}
+			body, comments = reviewPayload(t, ts)
+			if len(comments) != 0 || !strings.Contains(body, "**Open:** bug title (`x.go:10`)") || strings.Contains(body, "#discussion_r") {
+				t.Fatalf("folded recheck posted: comments=%d body:\n%s", len(comments), body)
+			}
+			// A resolved folded finding goes into the body and touches no thread.
+			if err := db.SetPRFindingStatus("o/r", 7, "f1", finding.RecheckResolved, second.HeadSHA); err != nil {
+				t.Fatal(err)
+			}
+			third := second
+			third.ID = ""
+			third.Rechecks = []finding.Recheck{{ID: "f1", Status: finding.RecheckResolved, Severity: finding.SeverityHigh, Title: "bug title", Path: "x.go", StartLine: 10, EndLine: 12, Note: "fixed"}}
+			if err := db.SaveDraft(&third); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Post(ctx, deps, third.ID, nil, confirmYes); err != nil {
+				t.Fatal(err)
+			}
+			body, comments = reviewPayload(t, ts)
+			if len(comments) != 0 || !strings.Contains(body, "## Resolved") || !strings.Contains(body, "bug title") || strings.Contains(body, "#discussion_r") {
+				t.Fatalf("resolved folded finding posted: comments=%d body:\n%s", len(comments), body)
+			}
+			ts.mu.Lock()
+			replies := ts.replyPosts
+			ts.mu.Unlock()
+			if replies != 0 {
+				t.Fatalf("folded finding created %d thread replies", replies)
+			}
+			rows, err = db.PRFindings("o/r", 7)
+			if err != nil || len(rows) != 1 || rows[0].Status != finding.RecheckResolved || rows[0].CommentID != 0 {
+				t.Fatalf("resolved ledger rows: %#v, %v", rows, err)
+			}
+		})
+	}
+}

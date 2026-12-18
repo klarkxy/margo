@@ -249,6 +249,9 @@ func (m *Model) repoOverrideSummary(repo store.RepoConfig) string {
 	if repo.MaxLines > 0 {
 		parts = append(parts, m.Text("qMaxLines")+" "+intToStr(repo.MaxLines))
 	}
+	if repo.InlineMinSeverity != "" {
+		parts = append(parts, m.Text("inlineMinSeverityLabel")+" "+m.inlineMinSeverityLabel(repo.InlineMinSeverity))
+	}
 	if repo.AutoPost != nil {
 		if *repo.AutoPost {
 			parts = append(parts, m.Text("repoAutoPostSummaryOn"))
@@ -366,6 +369,9 @@ func (m *Model) removeDialog(c *ui.Context) {
 			}
 			if repo.MaxLines > 0 {
 				items = append(items, [2]string{"qMaxLines", intToStr(repo.MaxLines)})
+			}
+			if repo.InlineMinSeverity != "" {
+				items = append(items, [2]string{"inlineMinSeverityLabel", m.inlineMinSeverityLabel(repo.InlineMinSeverity)})
 			}
 			if repo.AutoPost != nil {
 				val := m.Text("cfgOff")

@@ -754,7 +754,7 @@ func previewDraftInputs(ledger Ledger, d store.Draft, drop map[string]bool) (sto
 		return store.Draft{}, nil, nil, fmt.Errorf("could not read prior findings: %w", err)
 	}
 	if d.Posted == nil && d.PublishIntent != nil && d.PublishIntent.Verdict != "" {
-		publication.Posted = &store.PostRecord{Dropped: d.PublishIntent.Dropped, Verdict: d.PublishIntent.Verdict}
+		publication.Posted = &store.PostRecord{Dropped: d.PublishIntent.Dropped, Verdict: d.PublishIntent.Verdict, InlineMinSeverity: d.PublishIntent.InlineMinSeverity}
 	}
 	return publication, drop, commentIDs, nil
 }
@@ -898,7 +898,7 @@ func reconcileReview(ctx context.Context, ledger Ledger, client *gh.Client, draf
 		return store.PostRecord{}, err
 	}
 	if review.ID > 0 && review.State != "PENDING" && !review.SubmittedAt.IsZero() {
-		return store.PostRecord{ReviewID: review.ID, HTMLURL: review.HTMLURL, PostedAt: review.SubmittedAt, Dropped: intent.Dropped, PublishID: intent.ID, Verdict: intent.Verdict}, nil
+		return store.PostRecord{ReviewID: review.ID, HTMLURL: review.HTMLURL, PostedAt: review.SubmittedAt, Dropped: intent.Dropped, PublishID: intent.ID, Verdict: intent.Verdict, InlineMinSeverity: intent.InlineMinSeverity}, nil
 	}
 	if intent.RateLimited {
 		if review.ID != 0 {
@@ -978,6 +978,8 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 	if err != nil {
 		return PostResult{}, fmt.Errorf("could not read prior findings: %w", err)
 	}
+	inlineMinSeverity := store.DraftInlineMinSeverity(draft, d.Config)
+	publication.InlineMinSeverity = inlineMinSeverity
 	body, comments, postedFindings, skippedFindings := sink.GitHubReview(publication, drop, commentIDs)
 	recheckCommentIDs := make(map[string]int64)
 	for _, recheck := range publication.Rechecks {
@@ -1053,6 +1055,7 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 		intent, err := d.Ledger.BeginPublish(draftID, token, store.PublishIntent{
 			Dropped: drops, Verdict: sink.Verdict(publication, drop), ResolutionCommentIDs: resolutionCommentIDs,
 			Rechecks: append([]finding.Recheck{}, publication.Rechecks...), RecheckCommentIDs: recheckCommentIDs,
+			InlineMinSeverity: inlineMinSeverity,
 		})
 		if err != nil {
 			return PostResult{}, claimPostError(draftID, err)
@@ -1107,11 +1110,14 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 			if posted.SubmittedAt.IsZero() {
 				return result, reconciliationError(draftID, errors.New("GitHub did not return a review submission time"))
 			}
-			record = store.PostRecord{ReviewID: posted.ID, HTMLURL: posted.HTMLURL, PostedAt: posted.SubmittedAt, Dropped: intent.Dropped, PublishID: intent.ID, Verdict: intent.Verdict}
+			record = store.PostRecord{ReviewID: posted.ID, HTMLURL: posted.HTMLURL, PostedAt: posted.SubmittedAt, Dropped: intent.Dropped, PublishID: intent.ID, Verdict: intent.Verdict, InlineMinSeverity: intent.InlineMinSeverity}
 		}
 	}
 	if record.Verdict == "" {
 		record.Verdict = sink.Verdict(publication, drop)
+	}
+	if record.InlineMinSeverity == "" {
+		record.InlineMinSeverity = inlineMinSeverity
 	}
 	if draft.Posted == nil {
 		record.Rechecks = publication.Rechecks

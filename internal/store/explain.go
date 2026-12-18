@@ -105,6 +105,7 @@ func ExplainConfig(cfg Config, scope ExplainScope) ([]EffectiveSetting, error) {
 		maxLines = strconv.Itoa(run.MaxLines)
 	}
 	add("max_lines", maxLines, run.MaxLinesSource, run.MaxLinesExplicit)
+	add("inline_min_severity", run.InlineMinSeverity, run.InlineMinSeveritySource, run.InlineMinSeverityExplicit)
 
 	add("language", run.Language, run.LanguageSource, run.LanguageExplicit)
 

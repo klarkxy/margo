@@ -522,7 +522,7 @@ func (m *Model) draftView(c *ui.Context, item PRItem) {
 		for _, f := range draft.Findings {
 			f := f
 			kept := isPostableKind(f.Kind) && !droppedSet[f.ID]
-			m.findingCard(c, draft.ID, f, kept, true)
+			m.findingCardForDraft(c, draft, f, kept, true)
 		}
 
 		m.rechecksAndButtons(c, item)
@@ -631,7 +631,17 @@ func findingKindTone(kind finding.Kind) tone {
 }
 
 func (m *Model) findingCard(c *ui.Context, draftID string, f finding.Finding, kept, canManage bool) {
+	draft, ok := m.fullDrafts[draftID]
+	if !ok {
+		draft = store.Draft{ID: draftID}
+	}
+	m.findingCardForDraft(c, draft, f, kept, canManage)
+}
+
+func (m *Model) findingCardForDraft(c *ui.Context, draft store.Draft, f finding.Finding, kept, canManage bool) {
 	pal := pal(c)
+	threshold := store.DraftInlineMinSeverity(draft, m.cfgBase)
+	folded := kept && isPostableKind(f.Kind) && f.Severity.Below(finding.Severity(threshold))
 	cardBg := pal.Surface
 	if !kept && isPostableKind(f.Kind) {
 		cardBg = pal.SurfaceMuted
@@ -656,6 +666,9 @@ func (m *Model) findingCard(c *ui.Context, draftID string, f finding.Finding, ke
 				if f.Severity != "" {
 					ui.Text(c, m.severityText(f.Severity)).FontSize(12).Bold().TextColor(pal.TextMuted)
 				}
+				if folded {
+					uiBadge(c, m.Text("findingFolded"), toneNeutral)
+				}
 				if f.Path != "" {
 					ref := fmt.Sprintf("%s:%d-%d", f.Path, f.StartLine, f.EndLine)
 					ui.Text(c, ref).FontSize(12).Bold().TextColor(pal.Accent).
@@ -667,7 +680,7 @@ func (m *Model) findingCard(c *ui.Context, draftID string, f finding.Finding, ke
 					uiBadge(c, m.Text("localOnly"), toneNeutral)
 				} else if canManage {
 					if ui.Checkbox(c, &kept, m.Text("publish")).Changed() {
-						m.SetDropped(draftID, f.ID, !kept)
+						m.SetDropped(draft.ID, f.ID, !kept)
 					}
 				} else if !kept {
 					uiBadge(c, m.Text("skippedBtn"), toneNeutral)
