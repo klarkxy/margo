@@ -165,11 +165,13 @@ func (m *Model) View(c *ui.Context) {
 	})
 }
 
+const topBarHeight = 52
+
 func (m *Model) topBar(c *ui.Context, status api.Status, online bool, offlineLabel string, groups []RepoGroup) {
 	colors := pal(c)
 	width, _ := c.Size()
 	compact := width < compactWidth
-	ui.Row(c).FillWidth().Height(52).Background(colors.Surface).
+	ui.Row(c).FillWidth().Height(topBarHeight).Background(colors.Surface).
 		BorderWidth(0, 0, 1, 0).BorderColor(colors.Border).
 		DragWindow().
 		PaddingX(12).
@@ -194,7 +196,7 @@ func (m *Model) topBar(c *ui.Context, status api.Status, online bool, offlineLab
 
 			if !compact {
 				ui.Box(c).Width(10).Shrink(0)
-				m.primaryNav(c, groups, status.RepoAccess, 44)
+				m.primaryNav(c, groups, status.RepoAccess, topBarHeight)
 			}
 
 			ui.Spacer(c)

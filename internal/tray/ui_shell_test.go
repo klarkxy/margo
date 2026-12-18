@@ -104,6 +104,14 @@ func TestUIShellSingleNavigation(t *testing.T) {
 		for _, key := range []string{"pause", "minimizeWindow", "maximizeWindow", "hideWindow"} {
 			shellVisible(t, view, m.Text(key), width, 760)
 		}
+		wantBarHeight := float32(52)
+		if width < compactWidth {
+			wantBarHeight = 38
+		}
+		topTab, topOK := view.AccessByRole(ui.RoleTab, m.Text("navWorkbench"))
+		if !topOK || topTab.Bounds.H < wantBarHeight-0.5 || topTab.Bounds.H > wantBarHeight+0.5 {
+			t.Fatalf("width %d: top bar tab height = %v, want %v (bounds=%+v found=%t)", width, topTab.Bounds.H, wantBarHeight, topTab.Bounds, topOK)
+		}
 		for _, info := range view.AccessAll() {
 			if info.Role == ui.RoleTab && containsString(append(append([]string{}, topLabels...), settingsLabels...), info.Name) && !info.Focusable {
 				t.Fatalf("width %d: tab %q is not focusable", width, info.Name)
@@ -121,20 +129,63 @@ func TestUIShellSingleNavigation(t *testing.T) {
 		}
 	}
 
-	// Without the temporary wide preview layout the directory stays vertical
-	// at 1180 as well.
+	// At 1180 the directory keeps its vertical shape and the focused tab across
+	// preview and non-preview subpages; Down moves selection with the focus.
 	view.SetSize(1180, 760)
-	if err := view.Click(m.Text("subPublish")); err != nil {
-		t.Fatalf("open publish settings: %v", err)
-	}
 	view.Frame()
-	if m.ConfigSubPage() != ConfigSubPublish {
-		t.Fatalf("publish tab landed on sub=%d", m.ConfigSubPage())
-	}
 	review, ok := view.AccessByRole(ui.RoleTab, m.Text("subReview"))
 	polling, pok := view.AccessByRole(ui.RoleTab, m.Text("subPolling"))
 	if !ok || !pok || review.Bounds.X != polling.Bounds.X || polling.Bounds.Y <= review.Bounds.Y {
 		t.Fatalf("1180 settings directory did not stack vertically: review=%+v polling=%+v", review, polling)
+	}
+	if !shellFocusByTab(t, view, m.Text("subReview")) {
+		t.Fatalf("Tab never focused the review settings tab: %q", view.Texts())
+	}
+	view.Key(0, ui.KeyDown)
+	view.Frame()
+	if m.ConfigSubPage() != ConfigSubPolling || !view.Focused(m.Text("subPolling")) {
+		t.Fatalf("Down did not move to scheduling with focus: sub=%d focused=%v", m.ConfigSubPage(), view.Focused(m.Text("subPolling")))
+	}
+	view.Key(0, ui.KeyDown)
+	view.Frame()
+	if m.ConfigSubPage() != ConfigSubPublish || !view.Focused(m.Text("subPublish")) {
+		t.Fatalf("Down did not move from preview to publish with focus: sub=%d focused=%v", m.ConfigSubPage(), view.Focused(m.Text("subPublish")))
+	}
+	reviewAfter, ok := view.AccessByRole(ui.RoleTab, m.Text("subReview"))
+	if !ok || reviewAfter.Bounds.X != review.Bounds.X || reviewAfter.Bounds.Y != review.Bounds.Y {
+		t.Fatalf("settings directory jumped after switching subpage: before=%+v after=%+v", review.Bounds, reviewAfter.Bounds)
+	}
+	// Tab leaves the directory as one stop instead of walking every tab.
+	view.Key(0, ui.KeyTab)
+	view.Frame()
+	for _, label := range settingsLabels {
+		if view.Focused(label) {
+			t.Fatalf("Tab walked inside the settings tab list to %q", label)
+		}
+	}
+
+	// Between 1080 and 1163 the preview stays inline and the directory keeps
+	// the same vertical shape on both preview and publish subpages.
+	view.SetSize(1100, 760)
+	if err := view.Click(m.Text("subReview")); err != nil {
+		t.Fatalf("open review settings at 1100: %v", err)
+	}
+	view.Frame()
+	if view.HasText(m.Text("prApplied")) {
+		t.Fatalf("1100 preview opened beside the rail without room for the editor: %q", view.Texts())
+	}
+	reviewMid, ok := view.AccessByRole(ui.RoleTab, m.Text("subReview"))
+	pollingMid, pok := view.AccessByRole(ui.RoleTab, m.Text("subPolling"))
+	if !ok || !pok || reviewMid.Bounds.X != pollingMid.Bounds.X || pollingMid.Bounds.Y <= reviewMid.Bounds.Y {
+		t.Fatalf("1100 preview settings did not keep the vertical directory: review=%+v polling=%+v", reviewMid, pollingMid)
+	}
+	if err := view.Click(m.Text("subPublish")); err != nil {
+		t.Fatalf("open publish settings at 1100: %v", err)
+	}
+	view.Frame()
+	reviewMidAfter, ok := view.AccessByRole(ui.RoleTab, m.Text("subReview"))
+	if !ok || reviewMidAfter.Bounds.X != reviewMid.Bounds.X || reviewMidAfter.Bounds.Y != reviewMid.Bounds.Y {
+		t.Fatalf("1100 directory jumped from preview to publish: before=%+v after=%+v", reviewMid.Bounds, reviewMidAfter.Bounds)
 	}
 
 	// Keyboard focus reaches the primary tabs and arrows switch destinations.
@@ -150,17 +201,24 @@ func TestUIShellSingleNavigation(t *testing.T) {
 		t.Fatalf("arrow key did not move to repositories: destination=%d focused=%v", m.destination(), view.Focused(m.Text("navRepos")))
 	}
 
-	// Vertical directory tabs are reachable and activate from the keyboard.
+	// At 960 the vertical directory keeps the same arrow-key navigation.
 	view.SetSize(960, 760)
-	view.Click(m.Text("navConfig"))
-	view.Frame()
-	if !shellFocusByTab(t, view, m.Text("subPolling")) {
-		t.Fatalf("Tab never focused scheduling in the vertical directory: %q", view.Texts())
+	if err := view.Click(m.Text("navConfig")); err != nil {
+		t.Fatalf("return to settings: %v", err)
 	}
-	view.Key(0, ui.KeyEnter)
 	view.Frame()
-	if m.ConfigSubPage() != ConfigSubPolling {
-		t.Fatalf("Enter on scheduling tab landed on sub=%d", m.ConfigSubPage())
+	if !shellFocusByTab(t, view, m.Text("subPublish")) {
+		t.Fatalf("Tab never focused publish in the vertical directory: %q", view.Texts())
+	}
+	view.Key(0, ui.KeyDown)
+	view.Frame()
+	if m.ConfigSubPage() != ConfigSubUI || !view.Focused(m.Text("subUI")) {
+		t.Fatalf("Down at 960 did not select general settings: sub=%d focused=%v", m.ConfigSubPage(), view.Focused(m.Text("subUI")))
+	}
+	view.Key(0, ui.KeyUp)
+	view.Frame()
+	if m.ConfigSubPage() != ConfigSubPublish || !view.Focused(m.Text("subPublish")) {
+		t.Fatalf("Up at 960 did not return to publish: sub=%d focused=%v", m.ConfigSubPage(), view.Focused(m.Text("subPublish")))
 	}
 
 	// Model directory is rendered from the same navigation definition.
@@ -213,6 +271,19 @@ func TestUIShellSingleNavigation(t *testing.T) {
 	m.jumpToConfigNotice(store.ConfigNotice{Field: "repos[2]", Code: store.NoticeLegacyPathOnlyRepo})
 	if m.destination() != navRepositories || m.repoTab != reposList {
 		t.Fatalf("legacy notice landed on destination=%d repoTab=%d", m.destination(), m.repoTab)
+	}
+	m.openRepoList("o/historical")
+	if !m.repoShortcutQuery || m.repoQuery != "o/historical" {
+		t.Fatalf("shortcut fixture did not set a temporary query: shortcut=%v query=%q", m.repoShortcutQuery, m.repoQuery)
+	}
+	m.jumpToConfigNotice(store.ConfigNotice{Field: "routes[0].repos[1]", Code: store.NoticeRoutePathPattern, Value: "D:/workspace/app"})
+	if m.destination() != navRepositories || m.repoTab != reposRoutes || m.repoQuery != "" || m.repoShortcutQuery {
+		t.Fatalf("route notice kept the shortcut query: destination=%d tab=%d query=%q shortcut=%v", m.destination(), m.repoTab, m.repoQuery, m.repoShortcutQuery)
+	}
+	m.navigate(navReviews)
+	m.navigate(navRepositories)
+	if m.repoQuery != "" || m.repoShortcutQuery {
+		t.Fatalf("route notice shortcut filter came back: query=%q shortcut=%v", m.repoQuery, m.repoShortcutQuery)
 	}
 
 	// Explicit shortcuts override ordinary memory and keep the chosen tab.

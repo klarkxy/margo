@@ -30,12 +30,13 @@ func (m *Model) settingsPage(c *ui.Context) {
 	sub := m.ConfigSubPage()
 	preview := sub == ConfigSubReview || sub == ConfigSubPolling
 	width, _ := c.Size()
-	wide := preview && width >= 1080
+	wide := preview && width >= settingsPreviewWideBreakpoint
 	nav, hasNav := m.modelSettingsSectionNav()
-	// The shared model/settings directory is a left rail from the 960
-	// breakpoint on. While the existing wide PR preview claims space, keep the
-	// wrapping row of tabs so the editor and preview still fit side by side.
-	verticalNav := hasNav && width >= subNavRailBreakpoint && !wide
+	// The directory layout depends only on the window width, so switching
+	// between settings subpages keeps the rail and its focused tab in place.
+	// Below the wide-preview breakpoint the preview stays behind its inline
+	// disclosure so the editor keeps at least 520px beside the rail.
+	verticalNav := hasNav && width >= subNavRailBreakpoint
 	maxWidth := float32(960)
 	if wide {
 		maxWidth = 1370

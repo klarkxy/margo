@@ -97,6 +97,9 @@ func (m *Model) selectSettingsSub(sub int) {
 func (m *Model) jumpToConfigNotice(notice store.ConfigNotice) {
 	if strings.HasPrefix(strings.TrimSpace(notice.Field), "routes[") {
 		m.mu.Lock()
+		if m.repoShortcutQuery {
+			m.clearRepoQuery()
+		}
 		m.activePage = PageRepos
 		m.repoTab = reposRoutes
 		m.mu.Unlock()
@@ -133,7 +136,13 @@ type sectionNav struct {
 	set      func(int)
 }
 
-const subNavRailBreakpoint = 960
+const (
+	subNavRailBreakpoint = 960
+	subNavRailWidth      = 216
+	// A wide preview stays side by side only when the rail, page padding,
+	// gap, 364px preview and 520px editor still fit in the window.
+	settingsPreviewWideBreakpoint = subNavRailWidth + 48 + 16 + 364 + 520
+)
 
 func (m *Model) modelSettingsSectionNav() (sectionNav, bool) {
 	switch m.destination() {
@@ -187,9 +196,10 @@ func (m *Model) sectionNavHorizontal(c *ui.Context, nav sectionNav) {
 func (m *Model) sectionNavVertical(c *ui.Context, nav sectionNav) {
 	colors := pal(c)
 	selected := nav.selected
-	ui.Column(c).
-		Key(nav.key).
-		Width(216).
+	tabs := ui.TabsBase(c.Key(nav.key), &selected, len(nav.labels))
+	tabs.List.Column().
+		FocusGroup(ui.Vertical).
+		Width(subNavRailWidth).
 		Shrink(0).
 		FillHeight().
 		Background(colors.Canvas).
@@ -197,39 +207,32 @@ func (m *Model) sectionNavVertical(c *ui.Context, nav sectionNav) {
 		BorderColor(colors.Border).
 		Padding(12, 12, 12, 12).
 		Gap(2).
-		Role(ui.RoleTabList).
 		Children(func() {
 			for i, label := range nav.labels {
 				active := i == selected
-				row := ui.ButtonBase(c).
-					Key(fmt.Sprintf("%s:%d", nav.key, i)).
-					Role(ui.RoleTab).
-					Label(label).
-					AccessSelected(active).
+				tab := tabs.Tab(i).
 					FillWidth().
 					Padding(10, 10, 10, 10).
 					Gap(6).
 					AlignItems(ui.Center).
 					Cursor(ui.CursorPointer).
 					FocusRing(true)
-				row.Draw(func(p *ui.Painter, r ui.Rect) {
+				tab.Draw(func(p *ui.Painter, r ui.Rect) {
 					switch {
 					case active:
 						p.Fill(r, colors.AccentSoft, 6)
-						p.Fill(ui.Rect{X: r.X, Y: r.Y + r.H - 18, W: 2, H: 18}, colors.Accent, 1)
-					case row.Hovered():
+						barH := float32(18)
+						p.Fill(ui.Rect{X: r.X, Y: r.Y + (r.H-barH)/2, W: 2, H: barH}, colors.Accent, 1)
+					case tab.Hovered():
 						p.Fill(r, colors.SurfaceHover, 6)
 					}
 				})
-				row.Children(func() {
+				tab.Children(func() {
 					text := ui.Text(c, label).FontSize(13).TextColor(colors.TextMuted).NoWrap()
 					if active {
 						text.Bold().TextColor(colors.Text)
 					}
 				})
-				if row.Clicked() && !active {
-					selected = i
-				}
 			}
 		})
 	if selected != nav.selected {
