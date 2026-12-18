@@ -23,6 +23,7 @@ const (
 	layoutGroupPadY      float32 = 12
 	layoutGroupPadX      float32 = 16
 	layoutGroupRadius    float32 = 8
+	layoutRowContentMin  float32 = 120
 	layoutLabelWidth     float32 = 180
 	layoutDataLabelWidth float32 = 112
 	layoutControlMin     float32 = 200
@@ -86,9 +87,12 @@ func drawRow(p *ui.Painter, r ui.Rect, colors palette, state rowState) {
 
 // uiListRow is the borderless list row. head is the first line, which
 // shares its row with the trailing actions; rest holds the lines below it.
-// The content is Grow(1) Basis(0) MinWidth(0), so a long title wraps or
-// truncates instead of pushing the actions out of the window, and the
-// actions are Shrink(0) so they never lose their hit area.
+// The content is Grow(1) Basis(0) with a minimum width, and the head line
+// wraps: when a long action label no longer leaves the content that
+// minimum, the action moves to its own line instead of squeezing the
+// content to nothing. A content block with no minimum collapses to a zero
+// box once the action is wide enough, which leaves the row showing no title
+// at all. The actions are Shrink(0) so they never lose their hit area.
 //
 // Only the content is a click target, so an inline action never triggers
 // the row and the row never swallows an action's input. Nothing overlays
@@ -124,8 +128,12 @@ func uiListRow(c *ui.Context, key string, state rowState, onClick func(), head, 
 		if lines == nil {
 			return
 		}
+		minWidth := float32(0)
+		if stretch {
+			minWidth = layoutRowContentMin
+		}
 		if !interactive {
-			block := ui.Column(c).MinWidth(0).Gap(layoutRowGap)
+			block := ui.Column(c).MinWidth(minWidth).Gap(layoutRowGap)
 			if stretch {
 				block.Grow(1).Basis(0)
 			} else {
@@ -135,7 +143,7 @@ func uiListRow(c *ui.Context, key string, state rowState, onClick func(), head, 
 			return
 		}
 		btn := ui.ButtonBase(c).
-			MinWidth(0).
+			MinWidth(minWidth).
 			Cursor(ui.CursorPointer).
 			FocusRing(true)
 		if stretch {
@@ -151,10 +159,10 @@ func uiListRow(c *ui.Context, key string, state rowState, onClick func(), head, 
 		}
 	}
 	row.Children(func() {
-		ui.Row(c).FillWidth().Gap(layoutControlGap).AlignItems(ui.Center).Children(func() {
+		ui.Row(c).FillWidth().Gap(layoutControlGap).AlignItems(ui.Center).Wrap().Children(func() {
 			content(head, true)
 			if actions != nil {
-				ui.Row(c).Shrink(0).Gap(layoutControlGap).AlignItems(ui.Center).Children(actions)
+				ui.Row(c).Shrink(0).Gap(layoutControlGap).AlignItems(ui.Center).Wrap().Children(actions)
 			}
 		})
 		content(rest, false)
