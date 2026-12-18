@@ -505,6 +505,20 @@ func (m *Model) attemptPublication(c *ui.Context, attempt engine.AttemptView) {
 	}
 }
 
+// attemptPublicationVisible reports whether attemptPublication renders any
+// line for this attempt. A caller that only mounts the block when it has
+// content uses this to avoid an empty focus target.
+func attemptPublicationVisible(attempt engine.AttemptView) bool {
+	if attempt.Publish == nil {
+		return showNoAutoPost(attempt)
+	}
+	switch attempt.Publish.Status {
+	case "posted", "failed", "skipped":
+		return true
+	}
+	return len(attempt.Publish.Warnings) > 0
+}
+
 func showNoAutoPost(attempt engine.AttemptView) bool {
 	return attempt.Trigger == policy.TriggerWatch && attemptDone(attempt) && attempt.Publish == nil
 }

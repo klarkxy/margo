@@ -111,9 +111,29 @@ func (m *Model) queuePRCard(c *ui.Context, view engine.PRView, canInspect, selec
 		meta = fmt.Sprintf(m.Text("qNotBefore"), view.At.Local().Format(time.DateTime))
 	}
 
-	open := func() {
-		if canInspect {
-			m.openReview(view.Key.FullName(), view.Key.Number)
+	// Every slot is nil when it has nothing to show or nothing to do, so
+	// the row mounts no empty focus target and no empty action row.
+	var open func()
+	if canInspect {
+		open = func() { m.openReview(view.Key.FullName(), view.Key.Number) }
+	}
+	var rest func()
+	if view.Title != "" || meta != "" {
+		rest = func() {
+			if view.Title != "" {
+				ui.Text(c, view.Title).FontSize(layoutBodySize).Bold().TextColor(pal.Text).MaxLines(1).Ellipsis("...")
+			}
+			if meta != "" {
+				ui.Text(c, meta).FontSize(layoutMetaSize).TextColor(pal.TextDim).MaxLines(1).Ellipsis("...")
+			}
+		}
+	}
+	var actions func()
+	if prCanCancel(view) {
+		actions = func() {
+			if uiButtonSmall(c, m.Text("cancel"), btnQuiet).Shrink(0).Clicked() {
+				m.Run(func(ctx context.Context) error { return m.Cancel(ctx, view.Key.FullName(), view.Key.Number) })
+			}
 		}
 	}
 	uiListRow(c, "qpr:"+key, rowState{Selected: selected}, open, func() {
@@ -121,20 +141,7 @@ func (m *Model) queuePRCard(c *ui.Context, view engine.PRView, canInspect, selec
 			uiBadge(c, m.Text("queued"), toneNeutral)
 			ui.Text(c, key).FontSize(layoutMetaSize).Bold().TextColor(pal.Accent).Shrink(1).MinWidth(0).MaxLines(1).Ellipsis("...")
 		})
-	}, func() {
-		if view.Title != "" {
-			ui.Text(c, view.Title).FontSize(layoutBodySize).Bold().TextColor(pal.Text).MaxLines(1).Ellipsis("...")
-		}
-		if meta != "" {
-			ui.Text(c, meta).FontSize(layoutMetaSize).TextColor(pal.TextDim).MaxLines(1).Ellipsis("...")
-		}
-	}, func() {
-		if prCanCancel(view) {
-			if uiButtonSmall(c, m.Text("cancel"), btnQuiet).Shrink(0).Clicked() {
-				m.Run(func(ctx context.Context) error { return m.Cancel(ctx, view.Key.FullName(), view.Key.Number) })
-			}
-		}
-	})
+	}, rest, actions)
 }
 
 func attemptDurationText(attempt engine.AttemptView, now time.Time) string {
@@ -168,6 +175,47 @@ func (m *Model) queueAttempt(c *ui.Context, attempt engine.AttemptView, title st
 	}
 	meta := strings.Join(metaParts, " · ")
 
+	// The extra lines and the action slot are nil when this attempt has
+	// neither, so the row mounts no empty focus target and no empty action
+	// row.
+	hasExtra := title != "" || meta != "" || attemptError(attempt) || attemptPublicationVisible(attempt)
+	var rest func()
+	if hasExtra {
+		rest = func() {
+			if title != "" {
+				ui.Text(c, title).FontSize(layoutBodySize).Bold().TextColor(pal.Text).MaxLines(1).Ellipsis("...")
+			}
+			if meta != "" {
+				ui.Text(c, meta).FontSize(layoutMetaSize).TextColor(pal.TextDim).MaxLines(1).Ellipsis("...")
+			}
+			if attemptError(attempt) {
+				ex := explainAttemptError(attempt)
+				ui.Text(c, m.Text(ex.key)).FontSize(layoutMetaSize).Bold().TextColor(pal.Danger).MaxLines(2).Ellipsis("...")
+				if attempt.Error != "" {
+					ui.Text(c, firstLine(attempt.Error)).FontSize(layoutMetaSize).TextColor(pal.TextMuted).MaxLines(1).Ellipsis("...")
+				}
+			}
+			m.attemptPublication(c, attempt)
+		}
+	}
+	var actions func()
+	if repo != "" && (attemptRunning(attempt) || canRetry) {
+		actions = func() {
+			switch {
+			case attemptRunning(attempt):
+				if uiButtonSmall(c, m.Text("cancel"), btnQuiet).Shrink(0).Clicked() {
+					m.Run(func(ctx context.Context) error { return m.Cancel(ctx, repo, number) })
+				}
+			case canRetry:
+				if uiButtonSmall(c, m.Text("retry"), btnQuiet).Shrink(0).Clicked() {
+					m.runRetry(repo, number, attempt.ID)
+				}
+				if uiButtonSmall(c, m.Text("rerunCurrentConfig"), btnQuiet).Shrink(0).Clicked() {
+					m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, repo, number, "") })
+				}
+			}
+		}
+	}
 	uiListRow(c, "qattempt:"+attempt.ID, rowState{
 		Selected: selected,
 		Busy:     attemptRunning(attempt),
@@ -179,39 +227,7 @@ func (m *Model) queueAttempt(c *ui.Context, attempt engine.AttemptView, title st
 				ui.Text(c, ref).FontSize(layoutMetaSize).Bold().TextColor(pal.Accent).Shrink(1).MinWidth(0).MaxLines(1).Ellipsis("...")
 			}
 		})
-	}, func() {
-		if title != "" {
-			ui.Text(c, title).FontSize(layoutBodySize).Bold().TextColor(pal.Text).MaxLines(1).Ellipsis("...")
-		}
-		if meta != "" {
-			ui.Text(c, meta).FontSize(layoutMetaSize).TextColor(pal.TextDim).MaxLines(1).Ellipsis("...")
-		}
-		if attemptError(attempt) {
-			ex := explainAttemptError(attempt)
-			ui.Text(c, m.Text(ex.key)).FontSize(layoutMetaSize).Bold().TextColor(pal.Danger).MaxLines(2).Ellipsis("...")
-			if attempt.Error != "" {
-				ui.Text(c, firstLine(attempt.Error)).FontSize(layoutMetaSize).TextColor(pal.TextMuted).MaxLines(1).Ellipsis("...")
-			}
-		}
-		m.attemptPublication(c, attempt)
-	}, func() {
-		if repo == "" {
-			return
-		}
-		switch {
-		case attemptRunning(attempt):
-			if uiButtonSmall(c, m.Text("cancel"), btnQuiet).Shrink(0).Clicked() {
-				m.Run(func(ctx context.Context) error { return m.Cancel(ctx, repo, number) })
-			}
-		case canRetry:
-			if uiButtonSmall(c, m.Text("retry"), btnQuiet).Shrink(0).Clicked() {
-				m.runRetry(repo, number, attempt.ID)
-			}
-			if uiButtonSmall(c, m.Text("rerunCurrentConfig"), btnQuiet).Shrink(0).Clicked() {
-				m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, repo, number, "") })
-			}
-		}
-	})
+	}, rest, actions)
 }
 
 func (m *Model) cfgField(c *ui.Context, key, label string, value *string, placeholder string, commit func()) ui.Element {

@@ -11,20 +11,21 @@ import (
 
 // Row, group and control metrics.
 const (
-	layoutRowPadY     float32 = 8
-	layoutRowPadX     float32 = 12
-	layoutRowGap      float32 = 4
-	layoutRowRadius   float32 = 6
-	layoutRowLineH    float32 = 2
-	layoutRowMarkW    float32 = 3
-	layoutRowMarkIn   float32 = 6
-	layoutControlGap  float32 = 8
-	layoutFieldGap    float32 = 4
-	layoutGroupPadY   float32 = 12
-	layoutGroupPadX   float32 = 16
-	layoutGroupRadius float32 = 8
-	layoutLabelWidth  float32 = 180
-	layoutControlMin  float32 = 200
+	layoutRowPadY        float32 = 8
+	layoutRowPadX        float32 = 12
+	layoutRowGap         float32 = 4
+	layoutRowRadius      float32 = 6
+	layoutRowLineH       float32 = 2
+	layoutRowMarkW       float32 = 3
+	layoutRowMarkIn      float32 = 6
+	layoutControlGap     float32 = 8
+	layoutFieldGap       float32 = 4
+	layoutGroupPadY      float32 = 12
+	layoutGroupPadX      float32 = 16
+	layoutGroupRadius    float32 = 8
+	layoutLabelWidth     float32 = 180
+	layoutDataLabelWidth float32 = 112
+	layoutControlMin     float32 = 200
 )
 
 // Text metrics.
@@ -94,27 +95,43 @@ func drawRow(p *ui.Painter, r ui.Rect, colors palette, state rowState) {
 // the whole row: a caller that wants a clickable row passes onClick and
 // gets one focus target per content block, never a transparent control
 // covering the actions.
+//
+// A row without onClick, and a disabled row, mount no button at all: the
+// content stays a plain block that stretches the same way a button would,
+// so a non-interactive row with actions still leaves them their space. A
+// disabled row takes no pointer or keyboard input, which covers its inline
+// actions too.
 func uiListRow(c *ui.Context, key string, state rowState, onClick func(), head, rest, actions func()) ui.Element {
 	colors := pal(c)
+	interactive := onClick != nil && !state.Disabled
 	row := ui.Column(c).
 		Key(key).
 		FillWidth().
 		Padding(layoutRowPadY, layoutRowPadX, layoutRowPadY, layoutRowPadX).
 		Gap(layoutRowGap).
 		Transition(uiColorTransition)
+	if state.Disabled {
+		row.IgnoreInput(true).AccessDisabled(true)
+	}
 	row.Draw(func(p *ui.Painter, r ui.Rect) {
 		state.Hovered = row.Hovered()
 		drawRow(p, r, colors, state)
 	})
-	// content makes a block of lines clickable when the row has an action,
-	// and leaves it inert otherwise. In the head line the block stretches
-	// against the actions; below the head it spans the full width.
+	// content mounts a block of lines: a button when the row is
+	// interactive, a plain column otherwise. Both stretch the same way, so
+	// the action slot keeps its width either way.
 	content := func(lines func(), stretch bool) {
 		if lines == nil {
 			return
 		}
-		if onClick == nil {
-			ui.Column(c).FillWidth().Gap(layoutRowGap).Children(lines)
+		if !interactive {
+			block := ui.Column(c).MinWidth(0).Gap(layoutRowGap)
+			if stretch {
+				block.Grow(1).Basis(0)
+			} else {
+				block.FillWidth()
+			}
+			block.Children(lines)
 			return
 		}
 		btn := ui.ButtonBase(c).
@@ -175,7 +192,15 @@ func uiGroup(c *ui.Context, title string, filled bool, body func()) {
 	}
 	group.Children(func() {
 		if title != "" {
-			ui.Text(c, title).FontSize(layoutLabelSize).Bold().TextColor(colors.TextMuted).NoWrap()
+			// A group title wraps and then truncates, so a long translated
+			// title or one carrying a repository name cannot push the group
+			// past a narrow window.
+			ui.Text(c, title).
+				FontSize(layoutLabelSize).
+				Bold().
+				TextColor(colors.TextMuted).
+				MaxLines(layoutTitleLines).
+				Ellipsis("...")
 		}
 		if body != nil {
 			body()
@@ -206,16 +231,34 @@ func uiFormRow(c *ui.Context, label string, control func()) {
 	})
 }
 
-// uiDataRow is the compact key-value row: a fixed label column and a value
-// that takes the rest of the line and truncates rather than overflowing.
+// uiDataRow is the compact key-value row: a narrow fixed label column and a
+// value that takes the rest of the line. Both sides stay on one line and
+// truncate instead of wrapping into a narrow strip, which keeps a two-column
+// detail panel readable at its 640 breakpoint. The label column is narrower
+// than a form row's because a data row carries short labels.
 func uiDataRow(c *ui.Context, label, value, tip string) {
 	colors := pal(c)
 	if value == "" {
 		value = "--"
 	}
-	ui.Row(c).FillWidth().Gap(layoutControlGap).AlignItems(ui.Center).Wrap().Children(func() {
-		ui.Text(c, label).Width(layoutLabelWidth).Shrink(0).FontSize(layoutLabelSize).Bold().TextColor(colors.TextMuted)
-		text := ui.Text(c, value).Grow(1).Basis(0).MinWidth(0).FontSize(layoutBodySize).TextColor(colors.Text)
+	ui.Row(c).FillWidth().Gap(layoutControlGap).AlignItems(ui.Center).Children(func() {
+		ui.Text(c, label).
+			Width(layoutDataLabelWidth).
+			Shrink(0).
+			MinWidth(0).
+			FontSize(layoutLabelSize).
+			Bold().
+			TextColor(colors.TextMuted).
+			MaxLines(1).
+			Ellipsis("...")
+		text := ui.Text(c, value).
+			Grow(1).
+			Basis(0).
+			MinWidth(0).
+			FontSize(layoutBodySize).
+			TextColor(colors.Text).
+			MaxLines(1).
+			Ellipsis("...")
 		if tip != "" {
 			text.Tooltip(tip)
 		}
