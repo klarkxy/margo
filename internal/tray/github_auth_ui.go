@@ -42,6 +42,7 @@ func (m *Model) clearGitHubAuthSecrets() {
 	m.ghAuth.tokenInput = ""
 	m.ghAuth.tokenPanelOpen = false
 	m.ghAuth.tokenGen++
+	m.ghAuth.copiedCode = ""
 }
 
 func (m *Model) gitHubAuthSnapshot() (api.GitHubAuthStatus, bool, bool, bool, bool, string, string) {
@@ -246,7 +247,7 @@ func (m *Model) pollGitHubWebLogin(gen uint64) {
 	}
 }
 
-func (m *Model) runGitHubAuthMutation(clearToken bool, op func(context.Context) (api.GitHubAuthStatus, error)) {
+func (m *Model) runGitHubAuthMutation(op func(context.Context) (api.GitHubAuthStatus, error)) {
 	m.mu.Lock()
 	if m.ghAuth.busy {
 		m.mu.Unlock()
@@ -259,9 +260,9 @@ func (m *Model) runGitHubAuthMutation(clearToken bool, op func(context.Context) 
 	m.ghAuth.gen++
 	m.mu.Unlock()
 
-	if clearToken {
-		m.clearGitHubAuthSecrets()
-	}
+	// Cancel, sign-in and account switches all discard any typed token or
+	// one-time code so a later frame or account never exposes stale secrets.
+	m.clearGitHubAuthSecrets()
 
 	m.Run(func(ctx context.Context) error {
 		callCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
@@ -355,11 +356,15 @@ func (m *Model) renderGitHubAccountPanel(c *ui.Context, cfgSnap api.ConfigSnapsh
 				}
 			})
 
-			if cfgSnap.RestartRequired {
+			if cfgSnap.RestartRequired || loaded && !legacy && auth.RestartRequired {
 				ui.Text(c, m.Text("cfgRestartNeeded")).Bold().TextColor(pal.Danger)
 			}
 			if legacy {
+				ui.Text(c, m.Text("cfgAuthLegacyHint")).FontSize(12).TextColor(pal.TextMuted).MaxLines(3)
 				return
+			}
+			if !loaded {
+				ui.Text(c, m.Text("cfgCheckingIdentity")).FontSize(12).TextColor(pal.TextMuted).MaxLines(2)
 			}
 
 			ui.Text(c, m.Text("ghAuthIsolationHint")).FontSize(12).TextColor(pal.TextMuted).MaxLines(2)
@@ -384,7 +389,7 @@ func (m *Model) renderGitHubAccountPanel(c *ui.Context, cfgSnap api.ConfigSnapsh
 				ui.Text(c, auth.WebLogin.Error).FontSize(12).TextColor(pal.Danger).MaxLines(3)
 			}
 
-			disabled := busy || blockedByDraft
+			disabled := busy || blockedByDraft || !loaded
 
 			if loaded && (len(auth.Accounts) > 0 || auth.Mode == "dedicated") {
 				ui.Column(c).
@@ -399,7 +404,7 @@ func (m *Model) renderGitHubAccountPanel(c *ui.Context, cfgSnap api.ConfigSnapsh
 							ui.Text(c, m.Text("ghAuthSavedAccounts")).FontSize(12).Bold().TextColor(pal.TextMuted).Grow(1)
 							if auth.Mode == "dedicated" {
 								if uiButtonSmall(c, m.Text("ghAuthUseDefault"), btnSecondary).Disabled(disabled).Clicked() {
-									m.runGitHubAuthMutation(false, func(ctx context.Context) (api.GitHubAuthStatus, error) {
+									m.runGitHubAuthMutation(func(ctx context.Context) (api.GitHubAuthStatus, error) {
 										return m.client.SelectGitHubAccount(ctx, "")
 									})
 								}
@@ -409,24 +414,26 @@ func (m *Model) renderGitHubAccountPanel(c *ui.Context, cfgSnap api.ConfigSnapsh
 							account := acc
 							ui.Row(c).Key("gh-acc:" + account.Login).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
 								ui.Text(c, "@"+account.Login).FontSize(13).Bold().TextColor(pal.Text)
-								srcLabel, srcTone := m.gitHubSourceBadge(account.Source, "dedicated")
-								if account.Source == "missing" {
-									srcLabel, srcTone = m.Text("ghAuthBadgeMissing"), toneDanger
+								if account.Source == "missing" || auth.Source != account.Source {
+									srcLabel, srcTone := m.gitHubSourceBadge(account.Source, "dedicated")
+									if account.Source == "missing" {
+										srcLabel, srcTone = m.Text("ghAuthBadgeMissing"), toneDanger
+									}
+									uiBadge(c, srcLabel, srcTone)
 								}
-								uiBadge(c, srcLabel, srcTone)
 								if account.Active {
 									uiBadge(c, m.Text("ghAuthCurrentBadge"), toneSuccess)
 								}
 								ui.Spacer(c)
 								if !account.Active {
 									if uiButtonSmall(c, m.Text("ghAuthSwitchUse"), btnSecondary).Disabled(disabled || account.Source == "missing").Clicked() {
-										m.runGitHubAuthMutation(false, func(ctx context.Context) (api.GitHubAuthStatus, error) {
+										m.runGitHubAuthMutation(func(ctx context.Context) (api.GitHubAuthStatus, error) {
 											return m.client.SelectGitHubAccount(ctx, account.Login)
 										})
 									}
 								}
 								if uiButtonSmall(c, m.Text("ghAuthRemoveAccount"), btnDanger).Disabled(disabled).Clicked() {
-									m.runGitHubAuthMutation(false, func(ctx context.Context) (api.GitHubAuthStatus, error) {
+									m.runGitHubAuthMutation(func(ctx context.Context) (api.GitHubAuthStatus, error) {
 										return m.client.DeleteGitHubAccount(ctx, account.Login)
 									})
 								}
@@ -471,7 +478,7 @@ func (m *Model) renderGitHubAccountPanel(c *ui.Context, cfgSnap api.ConfigSnapsh
 						ui.Row(c).FillWidth().Children(func() {
 							if uiButtonSmall(c, m.Text("cancel"), btnSecondary).Disabled(busy).Clicked() {
 								sessionID := web.SessionID
-								m.runGitHubAuthMutation(false, func(ctx context.Context) (api.GitHubAuthStatus, error) {
+								m.runGitHubAuthMutation(func(ctx context.Context) (api.GitHubAuthStatus, error) {
 									return m.client.CancelGitHubWebLogin(ctx, sessionID)
 								})
 							}
@@ -487,7 +494,7 @@ func (m *Model) renderGitHubAccountPanel(c *ui.Context, cfgSnap api.ConfigSnapsh
 				}
 				if uiButtonSmall(c, m.Text("ghAuthBrowserSignIn"), browserVar).Disabled(browserDis).Clicked() {
 					m.ghAuth.copiedCode = ""
-					m.runGitHubAuthMutation(false, func(ctx context.Context) (api.GitHubAuthStatus, error) {
+					m.runGitHubAuthMutation(func(ctx context.Context) (api.GitHubAuthStatus, error) {
 						return m.client.StartGitHubWebLogin(ctx)
 					})
 				}
@@ -550,7 +557,7 @@ func (m *Model) renderGitHubAccountPanel(c *ui.Context, cfgSnap api.ConfigSnapsh
 									}
 									if uiButtonSmall(c, fmt.Sprintf(m.Text(actionKey), cand.Login), btnPrimary).Disabled(disabled).Clicked() {
 										login := cand.Login
-										m.runGitHubAuthMutation(false, func(ctx context.Context) (api.GitHubAuthStatus, error) {
+										m.runGitHubAuthMutation(func(ctx context.Context) (api.GitHubAuthStatus, error) {
 											return m.client.ImportDefaultGitHub(ctx, login)
 										})
 									}
@@ -575,7 +582,7 @@ func (m *Model) renderGitHubAccountPanel(c *ui.Context, cfgSnap api.ConfigSnapsh
 					}
 					if uiButtonSmall(c, m.Text("ghAuthSaveAndUse"), saveVar).Disabled(saveDis).Clicked() {
 						submitted := trimmed
-						m.runGitHubAuthMutation(true, func(ctx context.Context) (api.GitHubAuthStatus, error) {
+						m.runGitHubAuthMutation(func(ctx context.Context) (api.GitHubAuthStatus, error) {
 							return m.client.LoginGitHubToken(ctx, submitted)
 						})
 					}
