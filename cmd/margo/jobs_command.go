@@ -75,7 +75,7 @@ func runJobs(args []string) int {
 		if *asJSON {
 			return writeJobJSON(attempt, 0)
 		}
-		printAttemptDetail(attempt)
+		printAttemptDetail(attempt, cliLanguage())
 		return 0
 	}
 	attempts, err := client.Attempts(ctx, 50, "")
@@ -123,9 +123,9 @@ func emptyDash(s string) string {
 	return s
 }
 
-func printAttemptDetail(a engine.AttemptView) {
+func printAttemptDetail(a engine.AttemptView, lang string) {
 	fmt.Printf("ID: %s\nPR: %s\nHead: %s\nTrigger: %s\nRetry: %d\nOutcome: %s\nStage: %s\nModel: %s\nModel source: %s\nDraft: %s\nLog dir: %s\nError: %s\n",
-		a.ID, a.PR, emptyDash(a.Head), a.Trigger, a.Retry, emptyDash(a.Outcome), emptyDash(a.Stage), emptyDash(a.Model), emptyDash(a.ModelSource), emptyDash(a.DraftID), emptyDash(a.LogDir), emptyDash(a.Error))
+		a.ID, a.PR, emptyDash(a.Head), a.Trigger, a.Retry, emptyDash(a.Outcome), emptyDash(a.Stage), emptyDash(a.Model), emptyDash(a.ModelSource), emptyDash(a.DraftID), emptyDash(a.LogDir), emptyDash(attemptErrorText(a, lang)))
 	if !a.StartedAt.IsZero() {
 		fmt.Printf("Started: %s\n", formatAttemptTime(a.StartedAt, attemptTimeLocation()))
 	}
@@ -288,7 +288,7 @@ func runJobsActionContext(ctx context.Context, action string, args []string) int
 		}
 	}
 	if attempt.Error != "" {
-		fmt.Fprintf(os.Stderr, "Error: %s\n", attempt.Error)
+		fmt.Fprintf(os.Stderr, "Error: %s\n", attemptErrorText(attempt, cliLanguage()))
 	}
 	if nextStep != "" {
 		fmt.Printf("Draft: %s\nNext: %s\n", attempt.DraftID, nextStep)

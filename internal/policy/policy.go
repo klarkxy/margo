@@ -3,6 +3,7 @@ package policy
 import (
 	"context"
 	"errors"
+	"fmt"
 	"regexp"
 	"strconv"
 	"strings"
@@ -729,6 +730,29 @@ func ParseTooLarge(text string) (lines, limit int, ok bool) {
 		return 0, 0, false
 	}
 	return lines, limit, true
+}
+
+// tooLargeDetails holds the localized copy for a too_large result. It mirrors
+// the tray copy for the same message.
+var tooLargeDetails = map[string]string{
+	"zh": "%d 行，超过 %d 行上限",
+	"en": "%d lines, over the %d line limit",
+	"ja": "%d 行、%d 行の上限を超過",
+}
+
+// TooLargeDetail renders a too_large attempt error in lang. It reports false
+// when text is not a too_large error. An unknown language falls back to zh,
+// the default review language.
+func TooLargeDetail(text, lang string) (string, bool) {
+	lines, limit, ok := ParseTooLarge(text)
+	if !ok {
+		return "", false
+	}
+	format, known := tooLargeDetails[strings.ToLower(strings.TrimSpace(lang))]
+	if !known {
+		format = tooLargeDetails["zh"]
+	}
+	return fmt.Sprintf(format, lines, limit), true
 }
 
 func Transient(c ErrorClass) bool {

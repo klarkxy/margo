@@ -196,7 +196,7 @@ func runPRContext(parent context.Context, args []string) int {
 						fmt.Fprintf(os.Stderr, "Review attempt %s (%s).\n", attempt.Outcome, attemptID)
 						return 3
 					default:
-						message := llm.SanitizeErrorText(attempt.Error)
+						message := attemptErrorText(attempt, cfg.Language)
 						if message != "" {
 							fmt.Fprintln(os.Stderr, message)
 						}
