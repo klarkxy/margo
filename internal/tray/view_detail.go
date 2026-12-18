@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/engine"
@@ -120,6 +121,7 @@ func (m *Model) detail(c *ui.Context, allGroups, filtered []RepoGroup) {
 					if item.HasDraft {
 						switch {
 						case fullErr != nil:
+							m.draftBriefSummary(c, item)
 							ui.Text(c, fullErr.Error()).FontSize(12).TextColor(pal.Danger)
 							if uiButtonSmall(c, m.Text("retry"), btnSecondary).AlignSelf(ui.Start).Clicked() {
 								m.requestFullDraft(item.Summary)
@@ -127,7 +129,7 @@ func (m *Model) detail(c *ui.Context, allGroups, filtered []RepoGroup) {
 						case fullLoaded:
 							m.draftView(c, item)
 						default:
-							ui.Text(c, m.Text("notificationLoading")).FontSize(12).TextColor(pal.TextDim)
+							m.draftLoadingView(c, item)
 						}
 					}
 					if recentID != "" {
@@ -223,33 +225,12 @@ func (m *Model) heroPRCard(c *ui.Context, item PRItem) {
 		Padding(2, 0, 14, 0).
 		BorderWidth(0, 0, 1, 0).
 		BorderColor(colors.Border).
-		Gap(10).
+		Gap(8).
 		Children(func() {
+			// First line: repository and number, with the external link.
 			ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
 				ui.Text(c, fmt.Sprintf("%s#%d", item.Repo, item.Number)).FontSize(13).TextColor(colors.TextMuted)
-				if text := badgeText(m, item.Badge); text != "" {
-					uiBadge(c, text, badgeTone(item.Badge))
-				}
-				if item.HasDraft {
-					if label := m.draftOriginLabel(item.DraftOrigin); label != "" {
-						uiBadge(c, label, draftOriginTone(item.DraftOrigin))
-					}
-				}
-				if item.Author != "" {
-					ui.Text(c, "@"+item.Author).FontSize(12).TextColor(colors.TextMuted).MaxLines(1).Ellipsis("...")
-				}
-				fullReason := item.Summary.FullReason
-				if fullReason == "" {
-					fullReason = item.Draft.FullReason
-				}
-				if item.HasDraft && fullReason != "" {
-					uiBadge(c, m.Text("fullReview"), toneAccent)
-					ui.Text(c, fullReason).FontSize(12).TextColor(colors.TextMuted)
-				}
 				ui.Spacer(c)
-				if item.HeadSHA != "" {
-					ui.Text(c, item.HeadSHA[:min(7, len(item.HeadSHA))]).FontSize(12).TextColor(colors.TextDim).Tooltip(item.HeadSHA)
-				}
 				if prCanCancel(item.View) {
 					if uiButtonSmall(c, m.Text("cancel"), btnDanger).Clicked() {
 						m.Run(func(ctx context.Context) error { return m.Cancel(ctx, item.Repo, item.Number) })
@@ -262,12 +243,45 @@ func (m *Model) heroPRCard(c *ui.Context, item PRItem) {
 				}
 			})
 
+			// Second line: the full title.
 			if item.Title != "" {
 				ui.Text(c, item.Title).
 					FontSize(19).
 					Bold().
 					TextColor(colors.Text).
 					ContentTransition(ui.ContentTransition{Morph: true})
+			}
+
+			// Third line: draft status, origin, author, short SHA and full-review reason.
+			fullReason := item.Summary.FullReason
+			if fullReason == "" {
+				fullReason = item.Draft.FullReason
+			}
+			showFullReason := item.HasDraft && fullReason != ""
+			statusText := badgeText(m, item.Badge)
+			originLabel := ""
+			if item.HasDraft {
+				originLabel = m.draftOriginLabel(item.DraftOrigin)
+			}
+			if statusText != "" || originLabel != "" || item.Author != "" || item.HeadSHA != "" || showFullReason {
+				ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
+					if statusText != "" {
+						uiBadge(c, statusText, badgeTone(item.Badge))
+					}
+					if originLabel != "" {
+						uiBadge(c, originLabel, draftOriginTone(item.DraftOrigin))
+					}
+					if item.Author != "" {
+						ui.Text(c, "@"+item.Author).FontSize(12).TextColor(colors.TextMuted).MaxLines(1).Ellipsis("...")
+					}
+					if item.HeadSHA != "" {
+						ui.Text(c, item.HeadSHA[:min(7, len(item.HeadSHA))]).FontSize(12).TextColor(colors.TextDim).Tooltip(item.HeadSHA)
+					}
+					if showFullReason {
+						uiBadge(c, m.Text("fullReview"), toneAccent)
+						ui.Text(c, fullReason).FontSize(12).TextColor(colors.TextMuted)
+					}
+				})
 			}
 
 			if decision := m.decisionLabel(item.View); decision != "" {
@@ -518,6 +532,7 @@ func (m *Model) draftView(c *ui.Context, item PRItem) {
 	draft := item.Draft
 	droppedSet := dropSet(m.draftDropList(draft))
 	ui.Column(c).FillWidth().Gap(10).Children(func() {
+		m.findingsComposition(c, item)
 		m.assessmentCard(c, draft)
 		for _, f := range draft.Findings {
 			f := f
@@ -526,6 +541,40 @@ func (m *Model) draftView(c *ui.Context, item PRItem) {
 		}
 
 		m.rechecksAndButtons(c, item)
+	})
+}
+
+func (m *Model) findingsComposition(c *ui.Context, item PRItem) {
+	pal := pal(c)
+	draft := item.Draft
+	total := reviewFindingsCount(item)
+	postable := findingPostableCount(draft.Findings)
+	localOnly := total - postable
+	if localOnly < 0 {
+		localOnly = 0
+	}
+	ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
+		ui.Text(c, m.Text("findingsComposition")).FontSize(12).Bold().TextColor(pal.TextMuted)
+		ui.Text(c, fmt.Sprintf(m.Text("findingsScope"), total, postable, localOnly)).FontSize(12).TextColor(pal.TextMuted)
+	})
+}
+
+func (m *Model) draftBriefSummary(c *ui.Context, item PRItem) {
+	pal := pal(c)
+	ui.Text(c, fmt.Sprintf(m.Text("draftSummaryBrief"), reviewFindingsCount(item), item.Summary.PostableCount)).
+		FontSize(12).TextColor(pal.TextMuted)
+}
+
+func (m *Model) draftLoadingView(c *ui.Context, item PRItem) {
+	pal := pal(c)
+	ui.Column(c).FillWidth().Gap(6).Children(func() {
+		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+			if m.WindowVisible() {
+				ui.Spinner(c).Size(11, 11).TextColor(pal.Accent)
+			}
+			ui.Text(c, m.Text("draftLoading")).FontSize(12).TextColor(pal.TextDim)
+		})
+		m.draftBriefSummary(c, item)
 	})
 }
 
@@ -538,6 +587,21 @@ func (m *Model) assessmentVerdictBadge(c *ui.Context, verdict string) {
 	case sink.VerdictChangesRequested:
 		uiBadge(c, m.Text("publishLabelChanges"), toneDanger)
 	}
+}
+
+func directionExpandKey(draftID string) string {
+	return "direction:" + draftID
+}
+
+func isLongAssessmentText(s string, width float32) bool {
+	if strings.Contains(s, "\n") {
+		return true
+	}
+	runes := utf8.RuneCountInString(s)
+	if width < 1020 {
+		return runes > 36
+	}
+	return runes > 60
 }
 
 func (m *Model) assessmentCard(c *ui.Context, draft store.Draft) {
@@ -556,6 +620,35 @@ func (m *Model) assessmentCard(c *ui.Context, draft store.Draft) {
 	if summary == "" && direction != "" {
 		heading = m.Text("directionAssessment")
 	}
+	conflictCount := 0
+	if verdict == sink.VerdictApproved {
+		conflictCount = findingPostableCount(draft.Findings)
+	}
+	width, _ := c.Size()
+	directionKey := directionExpandKey(draft.ID)
+	directionLong := direction != "" && isLongAssessmentText(direction, width)
+	open := m.IsExpanded(directionKey)
+	if !directionLong {
+		open = true
+	}
+	toggleDirection := func() {
+		if !directionLong {
+			return
+		}
+		label := "expand"
+		if open {
+			label = "collapse"
+		}
+		if uiButtonSmall(c, m.Text(label), btnQuiet).Clicked() {
+			open = !open
+		}
+	}
+	directionText := func() {
+		text := ui.Text(c, direction).FontSize(13).LineHeight(1.45).TextColor(pal.Text)
+		if directionLong && !open {
+			text = text.MaxLines(1).Ellipsis("...").Tooltip(direction)
+		}
+	}
 	ui.Column(c).
 		Key("assessment:"+draft.ID).
 		FillWidth().
@@ -567,14 +660,31 @@ func (m *Model) assessmentCard(c *ui.Context, draft store.Draft) {
 		Children(func() {
 			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
 				ui.Text(c, heading).FontSize(13).Bold().TextColor(pal.Text)
+				ui.Text(c, m.Text("modelSuggestion")).FontSize(12).TextColor(pal.TextMuted)
 				m.assessmentVerdictBadge(c, draft.Assessment.Verdict)
+				if summary == "" && direction != "" && directionLong {
+					ui.Spacer(c)
+					toggleDirection()
+				}
 			})
+			if conflictCount > 0 {
+				ui.Text(c, fmt.Sprintf(m.Text("verdictConflictApproved"), conflictCount)).
+					FontSize(12).
+					Bold().
+					TextColor(pal.Warning)
+			}
 			if summary != "" {
-				ui.Text(c, summary).FontSize(13).LineHeight(1.45).TextColor(pal.Text)
+				ui.Text(c, summary).
+					FontSize(13).
+					LineHeight(1.45).
+					TextColor(pal.Text).
+					MaxLines(1).
+					Ellipsis("...").
+					Tooltip(summary)
 			}
 			if direction != "" {
 				if summary == "" {
-					ui.Text(c, direction).FontSize(13).LineHeight(1.45).TextColor(pal.Text)
+					directionText()
 				} else {
 					ui.Column(c).
 						FillWidth().
@@ -583,12 +693,21 @@ func (m *Model) assessmentCard(c *ui.Context, draft store.Draft) {
 						Border(1, pal.Border).
 						Gap(4).
 						Children(func() {
-							ui.Text(c, m.Text("directionAssessment")).FontSize(12).Bold().TextColor(pal.Accent)
-							ui.Text(c, direction).FontSize(13).LineHeight(1.45).TextColor(pal.Text)
+							ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+								ui.Text(c, m.Text("directionAssessment")).FontSize(12).Bold().TextColor(pal.Accent)
+								if directionLong {
+									ui.Spacer(c)
+									toggleDirection()
+								}
+							})
+							directionText()
 						})
 				}
 			}
 		})
+	if directionLong && open != m.IsExpanded(directionKey) {
+		m.SetExpanded(directionKey, open)
+	}
 }
 
 func (m *Model) severityText(severity finding.Severity) string {
@@ -630,15 +749,62 @@ func findingKindTone(kind finding.Kind) tone {
 	return toneWarning
 }
 
+func findingExpandKey(draftID, findingID string) string {
+	return "finding:" + draftID + ":" + findingID
+}
+
+// findingNarrowWidth moves the publish toggle onto the path row, keeping the
+// two visible together inside the card. The split detail pane is already
+// below 640 content width when the window is narrower than 1020.
+func findingNarrowLayout(width float32) bool {
+	return width < 1020
+}
+
 func (m *Model) findingCard(c *ui.Context, draftID string, f finding.Finding, kept, canManage bool) {
 	pal := pal(c)
+	postable := isPostableKind(f.Kind)
 	cardBg := pal.Surface
-	if !kept && isPostableKind(f.Kind) {
+	if !kept && postable {
 		cardBg = pal.SurfaceMuted
+	}
+	key := findingExpandKey(draftID, f.ID)
+	width, _ := c.Size()
+	narrow := findingNarrowLayout(width)
+	kindLabel := m.Text("investigate")
+	if f.Kind == finding.KindBug || f.Kind == finding.KindSecurity {
+		kindLabel = m.Text("kindDefect")
+	}
+	action := func() {
+		if !postable {
+			uiBadge(c, m.Text("localOnly"), toneNeutral)
+		} else if canManage {
+			if ui.Checkbox(c, &kept, m.Text("publish")).Changed() {
+				m.SetDropped(draftID, f.ID, !kept)
+			}
+		} else if !kept {
+			uiBadge(c, m.Text("skippedBtn"), toneNeutral)
+		}
+	}
+	title := func() {
+		titleCol := pal.Text
+		if !kept && postable {
+			titleCol = pal.TextMuted
+		}
+		ui.Text(c, f.Title).FontSize(14).Bold().TextColor(titleCol).
+			Grow(1).Shrink(1).Basis(0).MinWidth(0).MaxLines(2).Ellipsis("...").Tooltip(f.Title)
+	}
+	path := func() {
+		if f.Path == "" {
+			ui.Spacer(c)
+			return
+		}
+		ref := fmt.Sprintf("%s:%d-%d", f.Path, f.StartLine, f.EndLine)
+		ui.Text(c, ref).FontSize(12).Bold().TextColor(pal.Accent).
+			Grow(1).Shrink(1).Basis(0).MinWidth(0).MaxLines(1).Ellipsis("...").Tooltip(ref)
 	}
 
 	ui.Column(c).
-		Key("finding:"+f.ID).
+		Key(key).
 		FillWidth().
 		Padding(14, 16, 14, 16).
 		Gap(8).
@@ -647,43 +813,38 @@ func (m *Model) findingCard(c *ui.Context, draftID string, f finding.Finding, ke
 			drawPanel(p, r, cardBg, pal.Border)
 		}).
 		Children(func() {
-			kindLabel := m.Text("investigate")
-			if f.Kind == finding.KindBug || f.Kind == finding.KindSecurity {
-				kindLabel = m.Text("kindDefect")
-			}
-			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
-				uiBadge(c, kindLabel, findingKindTone(f.Kind))
-				if f.Severity != "" {
-					ui.Text(c, m.severityText(f.Severity)).FontSize(12).Bold().TextColor(pal.TextMuted)
-				}
-				if f.Path != "" {
-					ref := fmt.Sprintf("%s:%d-%d", f.Path, f.StartLine, f.EndLine)
-					ui.Text(c, ref).FontSize(12).Bold().TextColor(pal.Accent).
-						Grow(1).Shrink(1).Basis(0).MinWidth(0).MaxLines(1).Ellipsis("...").Tooltip(ref)
-				} else {
-					ui.Spacer(c)
-				}
-				if !isPostableKind(f.Kind) {
-					uiBadge(c, m.Text("localOnly"), toneNeutral)
-				} else if canManage {
-					if ui.Checkbox(c, &kept, m.Text("publish")).Changed() {
-						m.SetDropped(draftID, f.ID, !kept)
+			if narrow {
+				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+					uiBadge(c, kindLabel, findingKindTone(f.Kind))
+					if f.Severity != "" {
+						ui.Text(c, m.severityText(f.Severity)).FontSize(12).Bold().TextColor(pal.TextMuted)
 					}
-				} else if !kept {
-					uiBadge(c, m.Text("skippedBtn"), toneNeutral)
+					title()
+				})
+				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+					path()
+					action()
+				})
+			} else {
+				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+					uiBadge(c, kindLabel, findingKindTone(f.Kind))
+					if f.Severity != "" {
+						ui.Text(c, m.severityText(f.Severity)).FontSize(12).Bold().TextColor(pal.TextMuted)
+					}
+					title()
+					action()
+				})
+				if f.Path != "" {
+					ui.Row(c).FillWidth().Children(func() {
+						path()
+					})
 				}
-			})
-
-			titleCol := pal.Text
-			if !kept && isPostableKind(f.Kind) {
-				titleCol = pal.TextMuted
 			}
-			ui.Text(c, f.Title).FontSize(14).Bold().TextColor(titleCol)
 
 			if f.Scenario == "" && len(f.Evidence) == 0 && f.Example == "" && f.Fix == "" {
 				return
 			}
-			open := m.IsExpanded(f.ID)
+			open := m.IsExpanded(key)
 			cp := ui.CollapsibleBase(c, &open)
 			cp.Trigger.
 				AlignSelf(ui.Start).
@@ -733,8 +894,8 @@ func (m *Model) findingCard(c *ui.Context, draftID string, f finding.Finding, ke
 					})
 			}).FillWidth()
 
-			if open != m.IsExpanded(f.ID) {
-				m.SetExpanded(f.ID, open)
+			if open != m.IsExpanded(key) {
+				m.SetExpanded(key, open)
 			}
 		})
 }

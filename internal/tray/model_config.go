@@ -1006,6 +1006,16 @@ func isPostableKind(k finding.Kind) bool {
 	return k == finding.KindBug || k == finding.KindSecurity
 }
 
+func findingPostableCount(findings []finding.Finding) int {
+	total := 0
+	for _, f := range findings {
+		if isPostableKind(f.Kind) {
+			total++
+		}
+	}
+	return total
+}
+
 func (f configForm) repoWatchConfig() store.WatchConfig {
 	owners, _, _ := parseWatchOwners(f.WatchOwners)
 	return store.WatchConfig{Owners: owners}
