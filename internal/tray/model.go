@@ -593,7 +593,7 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 			errorKey := notifyKey{attemptID: attempt.ID, kind: "error"}
 			repo, number := attemptPRParts(attempt)
 			old, seen := oldAttempts[attempt.ID]
-			if attemptError(attempt) && attempt.ErrorClass != policy.ErrClassUnverified &&
+			if attemptError(attempt) && attempt.ErrorClass != policy.ErrClassUnverified && attempt.ErrorClass != policy.ErrClassTooLarge &&
 				(!seen || attemptRunning(old)) && !notified[errorKey] {
 				events = append(events, EventReviewError{Repo: repo, Number: number, AttemptID: attempt.ID, Error: attempt.Error})
 				mark(errorKey)

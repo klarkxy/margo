@@ -2,6 +2,7 @@ package tray
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/policy"
@@ -68,6 +69,7 @@ var errorExplanations = map[policy.ErrorClass]explanation{
 	policy.ErrClassTimeout:           {key: "errClass_timeout", primary: suggestRetry, secondary: suggestReview, secondaryLabelKey: "suggestTimeout"},
 	policy.ErrClassUnverified:        {key: "errClass_pr_unverified", primary: suggestNone},
 	policy.ErrClassRefused:           {key: "errClass_refused", primary: suggestNone},
+	policy.ErrClassTooLarge:          {key: "errClass_too_large", primary: suggestNone},
 	policy.ErrClassCanceled:          {key: "errClass_canceled", primary: suggestReviewNow},
 	policy.ErrClassInternal:          {key: "errClass_internal", primary: suggestRetry},
 }
@@ -85,6 +87,17 @@ func explainPR(view engine.PRView) (explanation, bool) {
 	}
 	ex, ok := reasonExplanations[view.Reason]
 	return ex, ok
+}
+
+// attemptErrorText renders the raw attempt error. A too_large error keeps its
+// numbers and is localized, so the UI reads "N lines, over the M line limit".
+func (m *Model) attemptErrorText(a engine.AttemptView) string {
+	if a.ErrorClass == policy.ErrClassTooLarge {
+		if lines, limit, ok := policy.ParseTooLarge(a.Error); ok {
+			return fmt.Sprintf(m.Text("errTooLargeDetail"), lines, limit)
+		}
+	}
+	return a.Error
 }
 
 // publicationReasonKeys maps the engine-side publication reason codes that

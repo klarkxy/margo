@@ -83,6 +83,7 @@ type RepoConfig struct {
 	Plan         string `json:"plan,omitempty"`
 	Timeout      string `json:"timeout,omitempty"`
 	IdleTimeout  string `json:"idle_timeout,omitempty"`
+	MaxLines     int    `json:"max_lines,omitempty"`
 	Language     string `json:"language,omitempty"`
 	TokensPerDay int64  `json:"tokens_per_day,omitempty"`
 	AutoPost     *bool  `json:"auto_post,omitempty"`
@@ -95,6 +96,7 @@ func (r RepoConfig) HasReviewOverrides() bool {
 		r.Plan != "" ||
 		r.Timeout != "" ||
 		r.IdleTimeout != "" ||
+		r.MaxLines > 0 ||
 		r.Language != "" ||
 		r.TokensPerDay > 0 ||
 		r.AutoPost != nil
@@ -346,6 +348,7 @@ type Config struct {
 	Intensity        string                   `json:"intensity,omitempty"`
 	IdleTimeout      string                   `json:"idle_timeout,omitempty"`
 	Timeout          string                   `json:"timeout,omitempty"`
+	MaxLines         int                      `json:"max_lines,omitempty"`
 	Models           map[string]ModelSettings `json:"models,omitempty"`
 	Pools            map[string]PoolConfig    `json:"pools,omitempty"`
 	Providers        []ProviderConfig         `json:"providers,omitempty"`
@@ -955,6 +958,9 @@ func validateConfig(cfg Config) error {
 		if _, err := parseRunDuration(repo.IdleTimeout, fmt.Sprintf("repos[%d].idle_timeout", i)); err != nil {
 			return err
 		}
+		if repo.MaxLines < 0 {
+			return fmt.Errorf("repos[%d]: invalid max_lines %d", i, repo.MaxLines)
+		}
 		if repo.Language != "" && repo.Language != "zh" && repo.Language != "en" && repo.Language != "ja" {
 			return fmt.Errorf("repos[%d]: invalid language %q (must be zh, ja, or en)", i, repo.Language)
 		}
@@ -993,6 +999,9 @@ func validateConfig(cfg Config) error {
 		if d, err := time.ParseDuration(cfg.Timeout); err != nil || d < 0 {
 			return fmt.Errorf("invalid timeout %q", cfg.Timeout)
 		}
+	}
+	if cfg.MaxLines < 0 {
+		return fmt.Errorf("invalid max_lines %d", cfg.MaxLines)
 	}
 	if err := ValidatePools(cfg.Pools); err != nil {
 		return err

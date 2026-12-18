@@ -246,6 +246,9 @@ func (m *Model) repoOverrideSummary(repo store.RepoConfig) string {
 	if repo.TokensPerDay > 0 {
 		parts = append(parts, store.FormatTokenCount(repo.TokensPerDay)+"/d")
 	}
+	if repo.MaxLines > 0 {
+		parts = append(parts, m.Text("qMaxLines")+" "+intToStr(repo.MaxLines))
+	}
 	if repo.AutoPost != nil {
 		if *repo.AutoPost {
 			parts = append(parts, m.Text("repoAutoPostSummaryOn"))
@@ -326,6 +329,7 @@ func (m *Model) deleteRepoRule(idx int) {
 	key := store.RepoKey(m.cfgForm.Repos[idx].Name)
 	delete(m.repoMoreOpen, key)
 	delete(m.cfgForm.RepoTokenInputs, key)
+	delete(m.cfgForm.RepoMaxLinesInputs, key)
 	m.cfgForm.Repos = slices.Delete(m.cfgForm.Repos, idx, idx+1)
 	m.repoChoices = nil
 }
@@ -359,6 +363,9 @@ func (m *Model) removeDialog(c *ui.Context) {
 			}
 			if repo.TokensPerDay > 0 {
 				items = append(items, [2]string{"quotaTokensDay", formatEditableTokenBudget(repo.TokensPerDay)})
+			}
+			if repo.MaxLines > 0 {
+				items = append(items, [2]string{"qMaxLines", intToStr(repo.MaxLines)})
 			}
 			if repo.AutoPost != nil {
 				val := m.Text("cfgOff")

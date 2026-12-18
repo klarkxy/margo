@@ -182,9 +182,9 @@ func (m *Model) addRepoDraft() error {
 // The selected source for each field is explicit; no first/last winner.
 // watch_mode and the legacy watch bit are one logical field.
 type repoChoices struct {
-	Name, Mode, Model, Effort                                               int
-	Intensity, Plan, Timeout, IdleTimeout, Language, TokensPerDay, AutoPost int
-	Rename                                                                  string
+	Name, Mode, Model, Effort                                                         int
+	Intensity, Plan, Timeout, IdleTimeout, Language, TokensPerDay, MaxLines, AutoPost int
+	Rename                                                                            string
 }
 
 func (m *Model) repositoryChoices(key string) *repoChoices {
@@ -243,6 +243,7 @@ func (m *Model) conflictEditor(c *ui.Context, pal palette, name string, ids []in
 			}
 			return formatEditableTokenBudget(r.TokensPerDay)
 		})
+		optionalColumn("max_lines", &choice.MaxLines, func(r store.RepoConfig) string { return intToStr(r.MaxLines) })
 		optionalColumn("auto_post", &choice.AutoPost, func(r store.RepoConfig) string {
 			if r.AutoPost == nil {
 				return "inherit"
@@ -253,7 +254,7 @@ func (m *Model) conflictEditor(c *ui.Context, pal palette, name string, ids []in
 			return "false"
 		})
 		ready := choice.Name != 0 && choice.Mode != 0 && choice.Model != 0 && choice.Effort != 0 &&
-			choice.Intensity != 0 && choice.Plan != 0 && choice.Timeout != 0 && choice.IdleTimeout != 0 && choice.Language != 0 && choice.TokensPerDay != 0 && choice.AutoPost != 0
+			choice.Intensity != 0 && choice.Plan != 0 && choice.Timeout != 0 && choice.IdleTimeout != 0 && choice.Language != 0 && choice.TokensPerDay != 0 && choice.MaxLines != 0 && choice.AutoPost != 0
 		if ready && uiButtonSmall(c, m.Text("repoResolve"), btnPrimary).Clicked() {
 			commit = func() { m.resolveRepoConflict(ids, *choice) }
 		}
@@ -279,10 +280,14 @@ func (m *Model) resolveRepoConflict(ids []int, choice repoChoices) {
 		IdleTimeout:  repos[pick(choice.IdleTimeout)].IdleTimeout,
 		Language:     repos[pick(choice.Language)].Language,
 		TokensPerDay: repos[pick(choice.TokensPerDay)].TokensPerDay,
+		MaxLines:     repos[pick(choice.MaxLines)].MaxLines,
 		AutoPost:     cloneBoolPtr(repos[pick(choice.AutoPost)].AutoPost),
 	}
 	r.SetWatchMode(repos[pick(choice.Mode)].EffectiveWatchMode())
 	repos[ids[0]] = r
+	// The merged row carries the picked value; a pending input for the same
+	// repository would otherwise overwrite it on the next projection.
+	delete(m.cfgForm.RepoMaxLinesInputs, store.RepoKey(r.Name))
 	for i := len(ids) - 1; i > 0; i-- {
 		m.deleteRepoRule(ids[i])
 	}
@@ -319,6 +324,7 @@ func (m *Model) repoNameRepair(c *ui.Context, pal palette, idx int) func() {
 					delete(m.repoChoices, key)
 					delete(m.repoMoreOpen, key)
 					delete(f.RepoTokenInputs, key)
+					delete(f.RepoMaxLinesInputs, key)
 					m.clearRepoQuery()
 					m.stageConfigEdit()
 				}

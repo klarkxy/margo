@@ -474,7 +474,7 @@ func (m *Model) attemptRow(c *ui.Context, attempt engine.AttemptView, canCancel,
 				ex := explainAttemptError(attempt)
 				ui.Text(c, m.Text(ex.key)).FontSize(12).Bold().TextColor(pal.Danger).MaxLines(2).Ellipsis("...")
 				if attempt.Error != "" {
-					ui.Text(c, firstLine(attempt.Error)).FontSize(12).TextColor(pal.TextMuted).MaxLines(1).Ellipsis("...")
+					ui.Text(c, firstLine(m.attemptErrorText(attempt))).FontSize(12).TextColor(pal.TextMuted).MaxLines(1).Ellipsis("...")
 				}
 			}
 			m.attemptPublication(c, attempt)

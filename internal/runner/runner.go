@@ -65,13 +65,16 @@ type Deps struct {
 }
 
 type PRRequest struct {
-	Owner     string
-	Repo      string
-	Number    int
-	Model     string
-	Effort    string
-	Plan      string
-	Timeout   string
+	Owner   string
+	Repo    string
+	Number  int
+	Model   string
+	Effort  string
+	Plan    string
+	Timeout string
+	// MaxLines caps the review scope by changed lines. The caller decides
+	// whether a limit applies; zero means no limit.
+	MaxLines  int
 	Full      bool
 	Fresh     bool
 	Intensity string
@@ -97,6 +100,7 @@ type PostResult struct {
 }
 
 var ErrRefused = errors.New("refused")
+var ErrTooLarge = errors.New("too_large")
 var ErrUsage = errors.New("usage")
 var ErrAutoPostSkipped = errors.New("automatic review no longer eligible")
 var ErrDraftPR = errors.New("pull request is draft")
@@ -107,6 +111,24 @@ func usageErrorf(format string, args ...any) error {
 
 func refusedErrorf(format string, args ...any) error {
 	return fmt.Errorf("%w: %s", ErrRefused, fmt.Sprintf(format, args...))
+}
+
+func tooLargeErrorf(format string, args ...any) error {
+	return fmt.Errorf("%w: %s", ErrTooLarge, fmt.Sprintf(format, args...))
+}
+
+// reviewedLines counts added and deleted lines in the files this review will
+// read. Excluded files (lockfiles, generated files, binaries, size limits) are
+// not part of the review scope and do not count.
+func reviewedLines(set *diff.Set) int {
+	if set == nil {
+		return 0
+	}
+	total := 0
+	for _, f := range set.Reviewed() {
+		total += f.ChangedLines()
+	}
+	return total
 }
 
 func validatePlanAndTimeout(cfg store.Config, planFlag, timeoutFlag string) error {
@@ -390,6 +412,13 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 	}
 	defer cleanup()
 	metaWG.Wait()
+	if req.MaxLines > 0 {
+		if lines := reviewedLines(input.Diff); lines > req.MaxLines {
+			// Skip before any model call: an oversized PR would only burn the
+			// job timeout and the token budget.
+			return out, tooLargeErrorf("%d lines, over the %d line limit", lines, req.MaxLines)
+		}
+	}
 	if skippedFiles {
 		reasons := skippedUnreviewedReasons(baseline)
 		if len(reasons) == 1 && reasons[0] == diff.ExclusionGroupLimit {

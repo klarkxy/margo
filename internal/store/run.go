@@ -2,6 +2,7 @@ package store
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -51,6 +52,9 @@ type ResolvedRun struct {
 	IdleExplicit      string
 	TimeoutSource     string
 	TimeoutExplicit   string
+	MaxLines          int
+	MaxLinesSource    string
+	MaxLinesExplicit  string
 	LanguageSource    string
 	LanguageExplicit  string
 }
@@ -270,6 +274,8 @@ func ResolveRunFor(cfg Config, scope RunScope) (ResolvedRun, error) {
 	}
 	settings.Timeout = timeout
 
+	settings.MaxLines, settings.MaxLinesSource, settings.MaxLinesExplicit = resolveMaxLines(cfg, repo, repoExplainLabel)
+
 	switch {
 	case repo != nil && repo.Language != "":
 		settings.Language, settings.LanguageSource, settings.LanguageExplicit = repo.Language, repoExplainLabel, repo.Language
@@ -279,6 +285,44 @@ func ResolveRunFor(cfg Config, scope RunScope) (ResolvedRun, error) {
 		settings.Language, settings.LanguageSource, settings.LanguageExplicit = "zh", "default", ""
 	}
 	return settings, nil
+}
+
+// maxLinesLayer is one candidate source for max_lines, in precedence order.
+// A layer that does not set the field (zero) is skipped, so a repository can
+// inherit the global value and the global value can stay unlimited.
+type maxLinesLayer struct {
+	value    int
+	source   string
+	explicit string
+}
+
+// maxLinesLayers lists the layers that can set max_lines, most specific first.
+// The rule layer for #226 plugs in at the front: the first matched rule that
+// sets max_lines wins, exactly like the other fields, and it stays independent
+// of the first rule that carries an action.
+func maxLinesLayers(cfg Config, repo *RepoConfig, repoExplainLabel string) []maxLinesLayer {
+	var layers []maxLinesLayer
+	if repo != nil && repo.MaxLines > 0 {
+		layers = append(layers, maxLinesLayer{repo.MaxLines, repoExplainLabel, strconv.Itoa(repo.MaxLines)})
+	}
+	if cfg.MaxLines > 0 {
+		layers = append(layers, maxLinesLayer{cfg.MaxLines, "config", strconv.Itoa(cfg.MaxLines)})
+	}
+	return layers
+}
+
+func resolveMaxLines(cfg Config, repo *RepoConfig, repoExplainLabel string) (int, string, string) {
+	for _, layer := range maxLinesLayers(cfg, repo, repoExplainLabel) {
+		return layer.value, layer.source, layer.explicit
+	}
+	return 0, "default", ""
+}
+
+// MaxLinesFor returns the effective review-scope line limit for a repository.
+// Zero means no limit.
+func MaxLinesFor(cfg Config, repo *RepoConfig) int {
+	lines, _, _ := resolveMaxLines(cfg, repo, "")
+	return lines
 }
 
 func firstRouteField(routes []MatchedRoute, pick func(RouteConfig) string) (value, runSource, explainSource string) {
