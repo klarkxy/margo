@@ -13,6 +13,7 @@ import (
 
 func TestSectionNavigationRestoresTabsAndHonorsShortcuts(t *testing.T) {
 	m, _ := phaseBFixture(t, store.DefaultConfig())
+	m.setup.escaped = true // navigation test uses an existing installation
 	v := ui.NewTester(m.View, 1180, 760)
 	click := func(key string) {
 		t.Helper()

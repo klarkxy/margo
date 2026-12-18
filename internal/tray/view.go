@@ -690,7 +690,7 @@ func (m *Model) warningsBanner(c *ui.Context, messages []string) {
 		})
 }
 
-func (m *Model) sidebar(c *ui.Context, attempts []engine.AttemptView, prs []engine.PRView, allGroups []RepoGroup, attention []Attention, drafts []store.DraftSummary) []RepoGroup {
+func (m *Model) sidebar(c *ui.Context, attempts []engine.AttemptView, prs []engine.PRView, allGroups []RepoGroup, attention []Attention, drafts []store.DraftSummary, guide *firstRunGuide) []RepoGroup {
 	pal := pal(c)
 	var filtered []RepoGroup
 
@@ -703,7 +703,7 @@ func (m *Model) sidebar(c *ui.Context, attempts []engine.AttemptView, prs []engi
 		Children(func() {
 			m.workbenchTabs(c, len(attention), activeRunCount(attempts, prs))
 			if m.WBMode() == wbModeInbox {
-				filtered = m.sidebarInbox(c, attention, prs)
+				filtered = m.sidebarInbox(c, attention, prs, guide)
 				return
 			}
 			if m.WBMode() == wbModeJobs {
@@ -900,7 +900,7 @@ func (m *Model) attentionCard(c *ui.Context, attention Attention, selected bool)
 		})
 }
 
-func (m *Model) sidebarInbox(c *ui.Context, attention []Attention, prs []engine.PRView) []RepoGroup {
+func (m *Model) sidebarInbox(c *ui.Context, attention []Attention, prs []engine.PRView, guide *firstRunGuide) []RepoGroup {
 	filtered := inboxGroups(attention)
 	selRepo, selNum := m.listSelection(filtered)
 	canRetryAll := slices.ContainsFunc(prs, canRetryPR)
@@ -916,13 +916,17 @@ func (m *Model) sidebarInbox(c *ui.Context, attention []Attention, prs []engine.
 	}
 	ui.Scroll(c).Grow(1).Children(func() {
 		ui.Column(c).Gap(10).Padding(0, 4, 8, 0).Children(func() {
-			guideFirst := len(attention) == 0 || m.setup.opened
-			if guideFirst {
-				m.setupChecklist(c)
+			if guide != nil {
+				m.setupGuidePrompt(c, guide)
 			}
 			if len(attention) == 0 {
 				m.sidebarEmpty(c, m.Text("inboxEmpty"))
 				return
+			}
+			if guide == nil && (m.setup.progress.Hidden || m.setup.escaped) {
+				if uiButtonSmall(c, m.Text("setupReopen"), btnQuiet).AlignSelf(ui.Start).Clicked() {
+					m.openSetupGuide()
+				}
 			}
 			lastKind := AttentionKind("")
 			failedGroup := false
@@ -947,9 +951,6 @@ func (m *Model) sidebarInbox(c *ui.Context, attention []Attention, prs []engine.
 				m.attentionCard(c, attention, selected)
 			}
 			retryHeader()
-			if !guideFirst {
-				m.setupChecklist(c)
-			}
 		})
 	})
 	return filtered

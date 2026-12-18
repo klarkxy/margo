@@ -133,6 +133,11 @@ func (m *Model) workbench(c *ui.Context, attempts []engine.AttemptView, prs []en
 		m.setManualReviewOpen(false)
 	}
 	attention := attentionItems(groups, access)
+	guide := m.setupGuide()
+	if m.workbenchGuideSurface(guide, attention, groups) {
+		m.setupGuideSurface(c, guide)
+		return
+	}
 	if width < compactWidth {
 		ui.Column(c).Grow(1).MinHeight(0).Children(func() {
 			if m.enqueueAdvOpen {
@@ -143,7 +148,16 @@ func (m *Model) workbench(c *ui.Context, attempts []engine.AttemptView, prs []en
 				return
 			}
 			if !m.compactDetail && m.notificationView() == nil {
-				m.sidebar(c, attempts, prs, groups, attention, drafts)
+				if m.WBMode() == wbModeInbox && len(attention) == 0 && guide == nil {
+					msg, state := m.emptyReviewMessage(groups)
+					ui.Scroll(c).Grow(1).MinHeight(0).Key("empty-review").Children(func() {
+						ui.Column(c).FillWidth().Padding(14).Children(func() {
+							m.emptyReview(c, msg, state)
+						})
+					})
+					return
+				}
+				m.sidebar(c, attempts, prs, groups, attention, drafts, guide)
 				return
 			}
 			if uiButtonSmall(c, m.Text("backToList"), btnSecondary).AlignSelf(ui.Start).Margin(8, 12, 0, 12).Clicked() {
@@ -160,7 +174,7 @@ func (m *Model) workbench(c *ui.Context, attempts []engine.AttemptView, prs []en
 	splitWidth := shownWidth
 	var filtered []RepoGroup
 	split := ui.Split(c, &splitWidth, func() {
-		filtered = m.sidebar(c, attempts, prs, groups, attention, drafts)
+		filtered = m.sidebar(c, attempts, prs, groups, attention, drafts, guide)
 	}, func() {
 		if m.enqueueAdvOpen {
 			m.manualReview(c)
@@ -188,33 +202,92 @@ var margoArtwork = sync.OnceValue(func() ui.ImageSource {
 	return img
 })
 
-func (m *Model) emptyReview(c *ui.Context, msg string) {
+type emptyReviewState struct {
+	accessRepo   string
+	offlineLabel string
+}
+
+// emptyReviewMessage distinguishes a temporarily offline service, no pull
+// requests, a cleared inbox, blocked repository access and an empty filter.
+// With no selected item the review pane never pretends a pull request is open.
+func (m *Model) emptyReviewMessage(allGroups []RepoGroup) (string, emptyReviewState) {
+	msg := "empty"
+	var state emptyReviewState
+	status, _, _, _, lastErr, online, refresh := m.refreshSnapshot()
+	if len(allGroups) == 0 && !online {
+		state.offlineLabel = refresh.offlineLabel(lastErr)
+		return "offline", state
+	}
+	if m.WBMode() == wbModeInbox {
+		if len(allGroups) > 0 {
+			msg = "inboxEmpty"
+		}
+		for _, access := range status.RepoAccess {
+			if repoAccessActionable(access) {
+				state.accessRepo = access.Repo
+				return "attnAccess", state
+			}
+		}
+		return msg, state
+	}
+	if len(allGroups) > 0 {
+		msg = "noMatches"
+	}
+	return msg, state
+}
+
+func (m *Model) emptyReview(c *ui.Context, msg string, state emptyReviewState) {
 	pal := pal(c)
 	width, _ := c.Size()
+	title := m.Text(msg)
+	if msg == "offline" && state.offlineLabel != "" {
+		title = m.Text(state.offlineLabel)
+	}
 	ui.Row(c).FillWidth().AlignItems(ui.Center).Padding(22).Gap(18).
 		Draw(func(p *ui.Painter, r ui.Rect) {
 			drawPanel(p, r, pal.Surface, pal.Border)
 		}).Children(func() {
 		ui.Column(c).Grow(1).Basis(0).MinWidth(0).Gap(14).Children(func() {
-			ui.Text(c, m.Text(msg)).FontSize(15).Bold().TextColor(pal.Text)
+			ui.Text(c, title).FontSize(15).Bold().TextColor(pal.Text)
 			switch msg {
 			case "empty":
 				ui.Text(c, m.Text("emptyHint")).FontSize(13).TextColor(pal.TextMuted)
-				m.setupLinks(c)
+				ui.Row(c).Wrap().Gap(10).AlignItems(ui.Center).Children(func() {
+					if uiButton(c, m.Text("customLinkToggle"), btnPrimary).Clicked() {
+						m.setManualReviewOpen(true)
+					}
+					m.setupLinks(c)
+					m.setupReopenLink(c)
+				})
 			case "noMatches":
 				ui.Text(c, m.Text("noMatchesHint")).FontSize(13).TextColor(pal.TextMuted)
 				if uiButton(c, m.Text("clearFilters"), btnSecondary).AlignSelf(ui.Start).Clicked() {
 					m.searchQuery, m.filterTab = "", 0
 				}
 			case "attnAccess":
-				if uiButton(c, m.Text("navRepos"), btnSecondary).AlignSelf(ui.Start).Clicked() {
-					m.openRepoList("")
+				if state.accessRepo != "" {
+					ui.Text(c, state.accessRepo).FontSize(13).Bold().TextColor(pal.Text)
+				}
+				ui.Text(c, m.Text("accessBlockedHint")).FontSize(13).TextColor(pal.TextMuted)
+				if uiButton(c, m.Text("openRepoAction"), btnSecondary).AlignSelf(ui.Start).Clicked() {
+					m.openRepoList(state.accessRepo)
 				}
 			case "inboxEmpty":
-				if uiButton(c, m.Text("wbModePRs"), btnSecondary).AlignSelf(ui.Start).Clicked() {
-					m.searchQuery, m.filterTab = "", 0
-					m.returnToList()
-					m.SetWBMode(wbModePRs)
+				ui.Text(c, m.Text("inboxEmptyHint")).FontSize(13).TextColor(pal.TextMuted)
+				ui.Row(c).Wrap().Gap(10).AlignItems(ui.Center).Children(func() {
+					if uiButton(c, m.Text("wbModePRs"), btnPrimary).Clicked() {
+						m.searchQuery, m.filterTab = "", 0
+						m.returnToList()
+						m.SetWBMode(wbModePRs)
+					}
+					m.setupReopenLink(c)
+				})
+			case "offline":
+				ui.Text(c, m.Text("offlineHint")).FontSize(13).TextColor(pal.TextMuted)
+				if state.offlineLabel != "serviceStarting" && m.StartService != nil {
+					if uiButton(c, m.Text("startService"), btnPrimary).AlignSelf(ui.Start).Clicked() {
+						go m.StartService()
+					}
 				}
 			}
 		})
@@ -227,14 +300,18 @@ func (m *Model) emptyReview(c *ui.Context, msg string) {
 }
 
 func (m *Model) setupLinks(c *ui.Context) {
-	ui.Row(c).Wrap().Gap(10).Children(func() {
-		if uiButtonSmall(c, m.Text("navRepos"), btnSecondary).Clicked() {
-			m.openRepoList("")
-		}
-		if uiButtonSmall(c, m.Text("subModel"), btnSecondary).Clicked() {
-			m.JumpToModelSettings()
-		}
-	})
+	if uiButtonSmall(c, m.Text("navRepos"), btnSecondary).Clicked() {
+		m.openRepoList("")
+	}
+	if uiButtonSmall(c, m.Text("subModel"), btnSecondary).Clicked() {
+		m.JumpToModelSettings()
+	}
+}
+
+func (m *Model) setupReopenLink(c *ui.Context) {
+	if uiButtonSmall(c, m.Text("setupReopen"), btnSecondary).Clicked() {
+		m.openSetupGuide()
+	}
 }
 
 func (m *Model) manualReview(c *ui.Context) {

@@ -67,6 +67,7 @@ func TestManualReviewValidateRetryAndSubmit(t *testing.T) {
 	if _, err := m.Refresh(t.Context()); err != nil {
 		t.Fatal(err)
 	}
+	m.setup.escaped = true // existing installation with its own manual review entry
 	redraw := make(chan struct{}, 4)
 	m.Redraw = func() { redraw <- struct{}{} }
 	v := ui.NewTester(m.View, 1180, 760)
@@ -299,6 +300,7 @@ func TestPendingFilterCountsSamePRsAsDestination(t *testing.T) {
 			if _, err := m.Refresh(t.Context()); err != nil {
 				t.Fatal(err)
 			}
+			m.setup.escaped = true // existing installation with its own PR lists
 			v := ui.NewTester(m.View, 690, 760)
 			if err := v.Click(m.Text("wbModePRs")); err != nil {
 				t.Fatalf("open compact PR list: %v", err)
@@ -327,6 +329,7 @@ func TestManualReviewOldSuccessIsNotShownAfterReopening(t *testing.T) {
 		t.Run(route, func(t *testing.T) {
 			f := &fakeClient{}
 			m := NewModel(f)
+			m.setup.escaped = true // existing installation with its own manual review entry
 			v := ui.NewTester(m.View, 1180, 760)
 			click := func(key string) {
 				t.Helper()
@@ -364,6 +367,7 @@ func TestManualReviewFailureIsDismissedWhenFormReopens(t *testing.T) {
 	const reason = "daemon refused the request"
 	f := &fakeClient{reviewErr: errors.New(reason)}
 	m := NewModel(f)
+	m.setup.escaped = true // existing installation with its own manual review entry
 	v := ui.NewTester(m.View, 1180, 760)
 	click := func(key string) {
 		t.Helper()
@@ -486,6 +490,7 @@ func TestManualReviewCancelWinsOverUnrenderedSuccess(t *testing.T) {
 		fakeClient: &fakeClient{}, started: make(chan struct{}), release: make(chan struct{}),
 	}
 	m := NewModel(f)
+	m.setup.escaped = true // existing installation with its own manual review entry
 	v := ui.NewTester(m.View, 1180, 760)
 	if err := v.Click(m.Text("customLinkToggle")); err != nil {
 		t.Fatal(err)
@@ -523,6 +528,7 @@ func TestManualReviewCanIntentionallyRequestSamePRAgain(t *testing.T) {
 	if _, err := m.Refresh(t.Context()); err != nil {
 		t.Fatal(err)
 	}
+	m.setup.escaped = true // existing installation with its own manual review entry
 	v := ui.NewTester(m.View, 1180, 760)
 	click := func(label string) {
 		t.Helper()
