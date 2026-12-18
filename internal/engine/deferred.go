@@ -123,30 +123,39 @@ func (e *Engine) retryDeferredPublications(now time.Time) {
 		if pr == nil || pr.publishing || pr.running != nil {
 			continue
 		}
-		// A cold start has no observation yet. Wait for the first poll
-		// instead of reading the missing observation as a lost scope.
-		if pr.obs == nil {
-			continue
+		// Remote facts come first, so a confirmed closure is recorded as such
+		// instead of being masked by the stale-draft cleanup it triggers.
+		if pr.obs != nil {
+			if pr.obs.State == "closed" {
+				e.abandonDeferred(pr, id, d, string(policy.ReasonClosed))
+				continue
+			}
+			if d.head != "" && !strings.EqualFold(pr.obs.HeadSHA, d.head) {
+				e.abandonDeferred(pr, id, d, ReasonHeadChanged)
+				continue
+			}
+			if pr.obs.Draft {
+				e.abandonDeferred(pr, id, d, string(policy.ReasonDraftPR))
+				continue
+			}
 		}
-		if pr.obs.State == "closed" {
-			e.abandonDeferred(pr, id, d, string(policy.ReasonClosed))
-			continue
-		}
-		if d.head != "" && !strings.EqualFold(pr.obs.HeadSHA, d.head) {
-			e.abandonDeferred(pr, id, d, ReasonHeadChanged)
-			continue
-		}
-		if pr.obs.Draft {
-			e.abandonDeferred(pr, id, d, string(policy.ReasonDraftPR))
-			continue
-		}
+		// Local facts need no observation: a manually handled draft or a
+		// disabled auto-post switch must end the deferral even while paused or
+		// before the first poll, or the draft could be published later.
 		draft, err := e.book.LoadDraft(d.draftID)
 		switch {
 		case err != nil:
 			e.abandonDeferred(pr, id, d, ReasonDraftUnavailable)
 			continue
+		case draft.Posted != nil:
+			// A receipt is final: record it instead of letting a later retry
+			// read the non-open draft as manually handled.
+			e.recordPostedDeferred(pr, id, d.draftID, *draft.Posted)
+			continue
 		case draft.PublishIntent != nil:
-			e.abandonDeferred(pr, id, d, ReasonDraftHandled)
+			// A crash-recovery reconciliation or a manual publish owns this
+			// draft. Neither its receipt nor a failed intent may be decided
+			// here.
 			continue
 		case draft.Status != store.DraftOpen:
 			e.abandonDeferred(pr, id, d, ReasonDraftHandled)
@@ -161,6 +170,11 @@ func (e *Engine) retryDeferredPublications(now time.Time) {
 			e.abandonDeferred(pr, id, d, ReasonAutoPostDisabled)
 			continue
 		}
+		// A cold start has no observation yet. Wait for the first poll
+		// instead of reading the missing observation as a lost scope.
+		if pr.obs == nil {
+			continue
+		}
 		ok, reason := policy.ShouldAutoPost(e.input(pr, now), d.trigger)
 		if !ok {
 			if deferrableAutoPostReason(reason) {
@@ -172,6 +186,22 @@ func (e *Engine) retryDeferredPublications(now time.Time) {
 		delete(e.deferred, id)
 		e.startAutoPost(pr, id, d.draftID, d.head, d.trigger)
 	}
+}
+
+// recordPostedDeferred completes a deferral whose draft already carries a
+// posted receipt. The receipt must never be overwritten by a later retry that
+// only sees a non-open draft.
+func (e *Engine) recordPostedDeferred(pr *prState, id, draftID string, rec store.PostRecord) {
+	delete(e.deferred, id)
+	if view, ok := e.attempts[id]; ok && view.Publish != nil && view.Publish.Status == "posted" {
+		return
+	}
+	e.recordPublication(pr, id, draftID, state.Publication{
+		Status:   "posted",
+		ReviewID: rec.ReviewID,
+		HTMLURL:  rec.HTMLURL,
+	})
+	e.logf("attempt %s: deferred auto-post already posted (%d)", id, rec.ReviewID)
 }
 
 // abandonDeferred ends a deferral with a terminal skipped publication that

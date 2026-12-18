@@ -1,6 +1,10 @@
 package engine
 
 import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -210,6 +214,153 @@ func TestDeferredAutoPostWaitsForFirstObservationAfterRestart(t *testing.T) {
 	v := h.waitFinish(id)
 	if v.Publish == nil || v.Publish.Status != "posted" {
 		t.Fatalf("publication after restart = %+v, want posted", v.Publish)
+	}
+}
+
+// A deferred draft must be abandoned on local facts alone, before any remote
+// observation exists. Otherwise a draft handled or disabled while paused or
+// before the first poll could still be published later.
+func TestDeferredAutoPostAbandonedWithoutObservation(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(h *harness, draftID string)
+		reason string
+	}{
+		{
+			name:   "manual discard",
+			reason: ReasonDraftHandled,
+			mutate: func(h *harness, draftID string) {
+				if err := h.book.DiscardDraft(draftID); err != nil {
+					h.t.Fatal(err)
+				}
+			},
+		},
+		{
+			name:   "auto-post disabled",
+			reason: ReasonAutoPostDisabled,
+			mutate: func(h *harness, draftID string) {
+				h.cfg.Watch.AutoPost = false
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.cfg.Watch.AutoPost = true
+			draft := store.Draft{Owner: "o", Repo: "r", Number: 1, HeadSHA: "aaa111", Title: "review"}
+			if err := h.book.SaveDraft(&draft); err != nil {
+				t.Fatal(err)
+			}
+			id := "0000000000001eeee"
+			at := h.clock.Now()
+			for _, ev := range []state.AttemptEvent{
+				{Ev: state.EvStarted, ID: id, At: at.Add(-2 * time.Minute), PR: "o/r#1", Head: "aaa111", Trigger: "watch"},
+				{Ev: state.EvFinished, ID: id, At: at.Add(-time.Minute), Head: "aaa111", Outcome: state.OutcomeSucceeded, DraftID: draft.ID},
+				{Ev: state.EvPublished, ID: id, At: at.Add(-time.Minute), DraftID: draft.ID, Publish: &state.Publication{
+					Status: PublicationDeferred, Reason: ReasonShutdown,
+				}},
+			} {
+				if err := h.store.AppendAttempt(ev); err != nil {
+					t.Fatal(err)
+				}
+			}
+			h.watcher.results = []watch.Result{pullResult("o/r", "o", "r", openPull(1, "me", "aaa111"))}
+			h.start()
+			defer h.stop()
+			// No poll result yet: the observation is still missing.
+			tc.mutate(h, draft.ID)
+			decideAll(h)
+			assertAbandoned(t, h, id, tc.reason)
+		})
+	}
+}
+
+// A draft that already carries a posted receipt must keep it. A later retry
+// must not read the non-open draft as manually handled.
+func TestDeferredAutoPostKeepsReconciledPostedReceipt(t *testing.T) {
+	h := deferredAttempt(t)
+	id := lastAttemptID(h)
+	draftID := h.engine.Snapshot().PRs[0].Last.DraftID
+	setAutoHold(h, "")
+	if err := h.engine.call(h.ctx, func() error {
+		h.engine.recordReconciledPublish(draftID, store.PostRecord{ReviewID: 77, HTMLURL: "https://x/77"})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	decideAll(h)
+	v, _ := h.engine.Attempt(id)
+	if v.Publish == nil || v.Publish.Status != "posted" || v.Publish.ReviewID != 77 {
+		t.Fatalf("publication = %+v, want posted receipt 77", v.Publish)
+	}
+	expectNoPost(h)
+}
+
+// A draft that still carries an unconfirmed publish intent belongs to
+// reconciliation. The deferral must wait instead of abandoning it.
+func TestDeferredAutoPostWaitsForPendingIntent(t *testing.T) {
+	h := deferredAttempt(t)
+	id := lastAttemptID(h)
+	draftID := h.engine.Snapshot().PRs[0].Last.DraftID
+	setAutoHold(h, "")
+	claimed, token, err := h.book.ClaimDraft(draftID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.book.BeginPublish(claimed.ID, token, store.PublishIntent{}); err != nil {
+		t.Fatal(err)
+	}
+	_ = h.book.ReleaseDraft(claimed.ID, token)
+	decideAll(h)
+	v, _ := h.engine.Attempt(id)
+	if v.Publish == nil || v.Publish.Status != PublicationDeferred {
+		t.Fatalf("publication = %+v, want still deferred", v.Publish)
+	}
+	expectNoPost(h)
+}
+
+// The production publisher reads the live pull before it calls the gate, so
+// its remote refusals must carry the same reasons the gate reports.
+func TestRunnerPublisherMapsRemoteRefusalsToGateReasons(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		state      string
+		head       string
+		draft      bool
+		wantReason string
+	}{
+		{name: "closed", state: "closed", head: "aaa111", wantReason: string(policy.ReasonClosed)},
+		{name: "head moved", state: "open", head: "bbb222", wantReason: ReasonHeadChanged},
+		{name: "draft pull", state: "open", head: "aaa111", draft: true, wantReason: string(policy.ReasonDraftPR)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.Path != "/repos/o/r/pulls/1" {
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+					http.NotFound(w, r)
+					return
+				}
+				fmt.Fprintf(w, `{"number":1,"state":%q,"draft":%t,"base":{"repo":{"full_name":"o/r"}},"head":{"sha":%q},"user":{"login":"author"},"author_association":"MEMBER","requested_reviewers":[]}`,
+					tc.state, tc.draft, tc.head)
+			}))
+			defer server.Close()
+			h := newHarness(t)
+			draft := draftFor("o", "r", 1, "aaa111")
+			if err := h.book.SaveDraft(draft); err != nil {
+				t.Fatal(err)
+			}
+			cfg := store.DefaultConfig()
+			cfg.GitHub.User = "me"
+			cfg.Watch.AutoPost = true
+			pub := RunnerPublisher{
+				GitHub:      &gh.Client{User: "me", BaseURL: server.URL, HTTP: server.Client()},
+				Book:        h.book,
+				LoadForPost: func() (store.Config, error) { return cfg, nil },
+			}
+			res := pub.AutoPost(context.Background(), draft.ID, func(gh.PR) bool { return true })
+			if res.Status != "skipped" || res.Reason != tc.wantReason {
+				t.Fatalf("AutoPost = %+v, want skipped with reason %q", res, tc.wantReason)
+			}
+		})
 	}
 }
 

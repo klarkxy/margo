@@ -307,6 +307,9 @@ func (e *Engine) recordReconciledPublish(draftID string, rec store.PostRecord) {
 	if v == nil {
 		return
 	}
+	// A reconciled receipt ends any deferred retry for the same attempt, even
+	// when the posted event was already journaled.
+	delete(e.deferred, v.ID)
 	if v.Publish != nil && v.Publish.Status == "posted" {
 		return
 	}
