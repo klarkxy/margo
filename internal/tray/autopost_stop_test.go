@@ -431,9 +431,19 @@ func TestLegacyConfigNoticesDoNotBlockSaveOrAutoPost(t *testing.T) {
 	}
 	m.SetActivePage(PageRepos)
 	view := ui.NewTester(m.View, 1180, 900)
+	folded := fmt.Sprintf(m.Text("legacyNoticesFold"), 2)
+	if !view.HasText(folded) || view.HasText(fmt.Sprintf(m.Text("noticeLegacyPathOnlyRepo"), "repos[2]", "D:/legacy")) {
+		t.Fatalf("legacy notices should collapse into one counted entry: %q", view.Texts())
+	}
+	if err := view.Click(folded); err != nil {
+		t.Fatal(err)
+	}
+	view.Frame()
 	if !view.HasText(fmt.Sprintf(m.Text("noticeLegacyPathOnlyRepo"), "repos[2]", "D:/legacy")) ||
-		!view.HasText(fmt.Sprintf(m.Text("noticeRoutePathPattern"), "routes[0].repos[1]", "D:/workspace/x")) {
-		t.Fatalf("notices missing from repos page: %q", view.Texts())
+		!view.HasText(fmt.Sprintf(m.Text("noticeRoutePathPattern"), "routes[0].repos[1]", "D:/workspace/x")) ||
+		!view.HasText("repos[2]") || !view.HasText("routes[0].repos[1]") ||
+		!view.HasText(m.Text("noticeRepairAdd")) || !view.HasText(m.Text("noticeRepairRoutes")) {
+		t.Fatalf("expanded legacy notices lost fields, explanations or repair actions: %q", view.Texts())
 	}
 	// Repos page draft save works with notices present.
 	m.cfgForm.Model = "changed"

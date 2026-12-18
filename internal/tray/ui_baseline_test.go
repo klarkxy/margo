@@ -335,8 +335,7 @@ func TestUIBaselineFixtures(t *testing.T) {
 				for _, want := range []string{
 					fmt.Sprintf(m.Text("discoverySummary"), 58, 22, 22, 0),
 					fmt.Sprintf(m.Text("discoverySkipSummary"), 36, 16, 20),
-					fmt.Sprintf(m.Text("noticeLegacyPathOnlyRepo"), "repos[2]", "D:/legacy/app"),
-					fmt.Sprintf(m.Text("noticeRoutePathPattern"), "routes[0].repos[1]", "D:/workspace/app"),
+					fmt.Sprintf(m.Text("legacyNoticesFold"), 2),
 					overrides,
 				} {
 					if !v.HasText(want) {
