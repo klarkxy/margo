@@ -973,6 +973,10 @@ func (m *Model) configConfirmDialog(c *ui.Context) {
 					default:
 						ui.Text(c, m.Text("cfgAutoPostWarning")).TextColor(pal.Text)
 						ui.Text(c, fmt.Sprintf(m.Text("cfgGitHubActive"), "@"+identity.login)).Bold().TextColor(pal.Text)
+						if identity.scope.cfg.AnyAutoPostEnabled() {
+							ui.Text(c, fmt.Sprintf(m.Text("discoveryPublishIdentity"), "@"+identity.login)).Bold().TextColor(pal.Warning)
+							ui.Text(c, m.Text("discoveryScopeImpact")).FontSize(12).TextColor(pal.TextMuted)
+						}
 						m.scopeDetails(c, identity.scope)
 						ui.Text(c, m.Text("cfgAutoPostExisting")).TextColor(pal.Text)
 						switch {

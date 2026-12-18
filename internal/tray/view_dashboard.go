@@ -519,7 +519,16 @@ func (m *Model) repoWatchScope(c *ui.Context, pal palette, roleLabelMap map[stri
 			drawPanel(p, r, pal.Surface, pal.Border)
 		}).
 		Children(func() {
-			ui.Column(c).FillWidth().Gap(7).Children(func() {
+			// 1. Which accounts or organizations are scanned.
+			ui.Column(c).FillWidth().Gap(5).Children(func() {
+				m.ownerField(c, pal)
+				ui.Text(c, m.Text("cfgOwnersHint")).FontSize(12).TextColor(pal.TextMuted).MaxLines(3)
+			})
+
+			ui.Box(c).FillWidth().Height(1).Background(pal.Border)
+
+			// 2. Which pull requests enter the initial filter.
+			ui.Column(c).FillWidth().Gap(6).Children(func() {
 				ui.Text(c, m.Text("cfgWho")).FontSize(12).Bold().TextColor(pal.TextMuted)
 				prevWho := m.cfgForm.WatchWhoIdx
 				uiSegmented(c, &m.cfgForm.WatchWhoIdx, []string{
@@ -530,19 +539,13 @@ func (m *Model) repoWatchScope(c *ui.Context, pal palette, roleLabelMap map[stri
 				if m.cfgForm.WatchWhoIdx != prevWho {
 					m.stageConfigEdit()
 				}
-			})
-
-			ui.Text(c, m.repoScopeSummary()).FontSize(12).TextColor(pal.TextMuted)
-			ui.Box(c).FillWidth().Height(1).Background(pal.Border)
-
-			ui.Column(c).FillWidth().Gap(5).Children(func() {
-				m.ownerField(c, pal)
-				ui.Text(c, m.Text("cfgOwnersHint")).FontSize(12).TextColor(pal.TextMuted).MaxLines(3)
+				m.whoRoleNote(c, pal)
 			})
 
 			ui.Box(c).FillWidth().Height(1).Background(pal.Border)
 
-			showAdvRules := m.advRepoRulesOpen || !m.cfgForm.usesDefaultAuthors()
+			// 3. Which author roles qualify.
+			showAdvRules := m.advRepoRulesOpen || !m.cfgForm.usesDefaultAuthors() || m.roleRepairPending()
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
 				if uiDisclosure(c, m.Text("advancedToggle"), showAdvRules).Clicked() {
 					m.advRepoRulesOpen = !m.advRepoRulesOpen
@@ -574,6 +577,14 @@ func (m *Model) repoWatchScope(c *ui.Context, pal palette, roleLabelMap map[stri
 					})
 				})
 			}
+
+			ui.Box(c).FillWidth().Height(1).Background(pal.Border)
+
+			// 4. Effective scope summary.
+			ui.Column(c).FillWidth().Gap(4).Children(func() {
+				ui.Text(c, m.Text("repoScopeSummaryLabel")).FontSize(12).Bold().TextColor(pal.TextMuted)
+				ui.Text(c, m.repoScopeSummary()).FontSize(12).TextColor(pal.TextMuted)
+			})
 		})
 
 	if len(m.cfgForm.People) > 0 {
@@ -588,6 +599,12 @@ func (m *Model) repoWatchScope(c *ui.Context, pal palette, roleLabelMap map[stri
 				m.configPeopleSection(c, pal)
 			})
 	}
+}
+
+func (m *Model) whoRoleNote(c *ui.Context, pal palette) {
+	keys := []string{"whoMineHint", "whoReqHint", "whoAllHint"}
+	idx := max(0, min(m.cfgForm.WatchWhoIdx, len(keys)-1))
+	ui.Text(c, m.Text(keys[idx])).FontSize(12).TextColor(pal.TextMuted)
 }
 
 func (m *Model) repositoryList(c *ui.Context, pal palette, rows []repoRow) {
@@ -727,6 +744,16 @@ func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
 				}
 			})
 
+			if repo != nil {
+				if res, ok := m.repoResolutions[repoKey]; ok && store.EqualRepoConfig(res.Config, *repo) {
+					if summary := m.repoResolutionSummary(res); summary != "" {
+						ui.Text(c, summary).FontSize(12).Bold().TextColor(pal.Accent)
+					}
+				}
+				if name := strings.TrimSpace(repo.Name); !store.ValidRepoName(name) && (store.LooksLikeLocalPath(name) || strings.ContainsAny(name, "/\\:")) {
+					ui.Text(c, m.Text("repoLocalPathNotice")).FontSize(12).TextColor(pal.Warning)
+				}
+			}
 			if invalidName {
 				rename = m.repoNameRepair(c, pal, row.Index)
 			}

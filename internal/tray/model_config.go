@@ -671,6 +671,7 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 		hadInit := m.cfgFormInit
 		m.cfgForm = newConfigForm(pending.Config)
 		m.repoChoices = nil
+		m.repoResolutions = nil
 		if hadInit && (!pending.explicit || pending.saved) {
 			m.cfgForm.keepPendingAdditions(prev)
 		}
