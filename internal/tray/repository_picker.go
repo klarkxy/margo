@@ -63,6 +63,73 @@ func pickerRepoName(input string) string {
 func (m *Model) openRepositoryPicker() {
 	m.openRepoList("")
 	m.manualRepoOpen = true
+	m.repoCopyOpen = false
+}
+
+func hasCopyableReviewSettings(r store.RepoConfig) bool {
+	return r.Model != "" || r.Effort != "" || r.Intensity != "" || r.Plan != "" ||
+		r.Language != "" || r.Timeout != "" || r.IdleTimeout != "" ||
+		r.TokensPerDay > 0 || r.MaxLines > 0
+}
+
+// Explicit copy keeps review parameters only. Auto-post always returns to the
+// global default so copying settings cannot silently widen publishing.
+func copyRepoReviewSettings(dst *store.RepoConfig, src store.RepoConfig) {
+	dst.Model = src.Model
+	dst.Effort = src.Effort
+	dst.Intensity = src.Intensity
+	dst.Plan = src.Plan
+	dst.Language = src.Language
+	dst.Timeout = src.Timeout
+	dst.IdleTimeout = src.IdleTimeout
+	dst.TokensPerDay = src.TokensPerDay
+	dst.MaxLines = src.MaxLines
+	dst.AutoPost = nil
+}
+
+func (m *Model) copyableRepoSources(target string) []store.RepoConfig {
+	seen := map[string]bool{}
+	var out []store.RepoConfig
+	for _, r := range m.cfgForm.Repos {
+		if !store.ValidRepoName(r.Name) || !hasCopyableReviewSettings(r) {
+			continue
+		}
+		key := store.RepoKey(r.Name)
+		if key == store.RepoKey(target) || seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, store.CloneRepoConfig(r))
+	}
+	return out
+}
+
+func (m *Model) addRepoFromSource(src store.RepoConfig) error {
+	f := &m.cfgForm
+	name := pickerRepoName(f.NewRepoName)
+	if !store.ValidRepoName(name) {
+		return fmt.Errorf("%s", m.Text("pickerInvalid"))
+	}
+	m.clearRepoQuery()
+	if len(store.RepoIndices(store.Config{Repos: f.Repos}, name)) > 0 {
+		m.repoQuery = name
+	} else {
+		r := store.RepoConfig{Name: name}
+		copyRepoReviewSettings(&r, src)
+		switch f.NewRepoMode {
+		case 1:
+			r.SetWatchMode(store.RepoWatchInclude)
+		case 2:
+			r.SetWatchMode(store.RepoWatchExclude)
+		}
+		f.Repos = append(f.Repos, r)
+		m.stageConfigEdit()
+	}
+	f.NewRepoName, f.NewRepoMode = "", 0
+	m.manualRepoOpen = false
+	m.repoCopyOpen = false
+	m.openRepoList(name)
+	return nil
 }
 
 func (m *Model) repoScopeSummary() string {
@@ -180,7 +247,7 @@ func (m *Model) addRepository(c *ui.Context, pal palette) {
 		existing := name != "" && len(store.RepoIndices(store.Config{Repos: f.Repos}, name)) > 0
 		if name != "" {
 			ui.Text(c, name+" · "+m.Text("discoveryAfter")+": "+m.newRepoEffect(name)).FontSize(12).Bold().TextColor(pal.Accent)
-		} else if strings.ContainsAny(f.NewRepoName, "/:#") {
+		} else if strings.TrimSpace(f.NewRepoName) != "" {
 			ui.Text(c, m.Text("pickerInvalid")).FontSize(12).TextColor(pal.Danger)
 		}
 		if !existing {
@@ -194,10 +261,37 @@ func (m *Model) addRepository(c *ui.Context, pal palette) {
 			ui.Text(c, m.Text("pickerRepoOnly")).FontSize(12).TextColor(pal.TextMuted)
 		}
 		m.pickerScope(c, pal)
+		if name != "" && !existing {
+			sources := m.copyableRepoSources(name)
+			ui.Column(c).FillWidth().Gap(5).Children(func() {
+				if uiButtonSmall(c, m.Text("pickerCopyToggle"), btnSecondary).Clicked() {
+					m.repoCopyOpen = !m.repoCopyOpen
+				}
+				if !m.repoCopyOpen {
+					return
+				}
+				if len(sources) == 0 {
+					ui.Text(c, m.Text("pickerCopyEmpty")).FontSize(12).TextColor(pal.TextMuted)
+					return
+				}
+				ui.Text(c, m.Text("pickerCopyHint")).FontSize(12).TextColor(pal.TextMuted)
+				ui.Row(c).FillWidth().Wrap().Gap(5).Children(func() {
+					for _, src := range sources {
+						src := src
+						if uiButtonSmall(c, src.Name, btnSecondary).Key("copy-src:" + store.RepoKey(src.Name)).Clicked() {
+							if err := m.addRepoFromSource(src); err != nil {
+								_ = m.record(err)
+							}
+						}
+					}
+				})
+			})
+		}
 		ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
 			ui.Spacer(c)
 			if uiButtonSmall(c, m.Text("cancel"), btnSecondary).Clicked() {
 				m.manualRepoOpen = false
+				m.repoCopyOpen = false
 				f.NewRepoName, f.NewRepoMode = "", 0
 				m.cfgEditRev++
 			}
