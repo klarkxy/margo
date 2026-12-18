@@ -703,4 +703,6 @@ var stringsEN = map[string]string{
 	"jobIncompleteFiles":    "Incomplete draft, files not reviewed: %s",
 	"jobIncompleteTimedOut": "Incomplete draft, files not reviewed because the review timed out: %s",
 	"jobUnratedFindings":    "Unrated %d",
+	"warningsMore":          "Show %d more",
+	"statusHealthDetails":   "Health details (%d)",
 }

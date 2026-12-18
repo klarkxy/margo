@@ -139,13 +139,7 @@ func (m *Model) View(c *ui.Context) {
 		ui.Column(c).Fill().Children(func() {
 			m.topBar(c, status, online, offlineLabel, allGroups)
 			m.compactNavRow(c, allGroups, status.RepoAccess)
-			warnings := m.refreshWarningMessages(online, refresh)
-			if online {
-				if warning := m.serviceVersionWarning(status); warning != "" {
-					warnings = append([]string{warning}, warnings...)
-				}
-			}
-			m.warningsBanner(c, warnings)
+			m.warningsBanner(c, m.shellWarnings(status, online, refresh))
 			m.sectionTabs(c)
 			m.beginCfgFieldsFrame()
 			page := m.ActivePage()
@@ -171,11 +165,13 @@ func (m *Model) View(c *ui.Context) {
 	})
 }
 
+const topBarHeight = 52
+
 func (m *Model) topBar(c *ui.Context, status api.Status, online bool, offlineLabel string, groups []RepoGroup) {
 	colors := pal(c)
 	width, _ := c.Size()
 	compact := width < compactWidth
-	ui.Row(c).FillWidth().Height(44).Background(colors.Surface).
+	ui.Row(c).FillWidth().Height(topBarHeight).Background(colors.Surface).
 		BorderWidth(0, 0, 1, 0).BorderColor(colors.Border).
 		DragWindow().
 		PaddingX(12).
@@ -200,7 +196,7 @@ func (m *Model) topBar(c *ui.Context, status api.Status, online bool, offlineLab
 
 			if !compact {
 				ui.Box(c).Width(10).Shrink(0)
-				m.primaryNav(c, groups, status.RepoAccess, 44)
+				m.primaryNav(c, groups, status.RepoAccess, topBarHeight)
 			}
 
 			ui.Spacer(c)
@@ -422,6 +418,11 @@ func (m *Model) statusBar(c *ui.Context, status api.Status, attempts []engine.At
 
 	showHealth := online && status.Health != nil
 	width, _ := c.Size()
+	narrow := width < 560
+	var healthLabels []string
+	if showHealth {
+		healthLabels = m.discoveryHealthLabels(status.Health)
+	}
 	actions := func() {
 		if statusTextButton(c, fmt.Sprintf("%s %d/%d", m.Text("statusQuotaHour"), status.Watch.Hour, status.Watch.HourLimit)).Clicked() {
 			m.JumpToLimits()
@@ -479,32 +480,47 @@ func (m *Model) statusBar(c *ui.Context, status api.Status, attempts []engine.At
 			}
 		}
 	}
-	ui.Row(c).
+	ui.Column(c).
 		FillWidth().
 		Background(colors.SurfaceMuted).
 		BorderWidth(1, 0, 0, 0).
 		BorderColor(colors.Border).
 		PaddingX(14).
 		PaddingY(4).
-		Gap(8).
-		AlignItems(ui.Center).
-		Wrap().
+		Gap(4).
 		Shrink(0).
 		Children(func() {
-			uiStatusDot(c, dotColor, pulse)
-			ui.Text(c, m.Text(statusKey)).FontSize(12).TextColor(colors.Text).NoWrap()
-
-			if showHealth {
-				for _, text := range m.discoveryHealthLabels(status.Health) {
-					ui.Text(c, text).FontSize(12).TextColor(colors.TextMuted).NoWrap()
+			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
+				uiStatusDot(c, dotColor, pulse)
+				ui.Text(c, m.Text(statusKey)).FontSize(12).TextColor(colors.Text).NoWrap()
+				if narrow {
+					if len(healthLabels) > 0 {
+						label := fmt.Sprintf(m.Text("statusHealthDetails"), len(healthLabels))
+						btn := uiButtonSmall(c, label, btnQuiet).
+							Role(ui.RoleDisclosure).
+							Label(label).
+							Expanded(m.statusHealthOpen).
+							Tooltip(strings.Join(healthLabels, "\n")).
+							FocusRing(true)
+						if btn.Clicked() {
+							m.statusHealthOpen = !m.statusHealthOpen
+						}
+					}
+					actions()
+				} else {
+					for _, text := range healthLabels {
+						ui.Text(c, text).FontSize(12).TextColor(colors.TextMuted).NoWrap()
+					}
+					ui.Spacer(c)
+					ui.Row(c).Gap(3).AlignItems(ui.Center).Wrap().Shrink(0).Children(actions)
 				}
-			}
-
-			if width < 560 {
-				actions()
-			} else {
-				ui.Spacer(c)
-				ui.Row(c).Gap(3).AlignItems(ui.Center).Wrap().Shrink(0).Children(actions)
+			})
+			if narrow && m.statusHealthOpen && len(healthLabels) > 0 {
+				ui.Row(c).FillWidth().Wrap().Gap(8).Children(func() {
+					for _, text := range healthLabels {
+						ui.Text(c, text).FontSize(12).TextColor(colors.TextMuted).MaxLines(1).Ellipsis("...")
+					}
+				})
 			}
 		})
 }
@@ -669,23 +685,132 @@ func (m *Model) refreshWarningMessages(online bool, refresh refreshState) []stri
 	return messages
 }
 
-func (m *Model) warningsBanner(c *ui.Context, messages []string) {
-	if len(messages) == 0 {
+type shellWarning struct {
+	Message  string
+	Blocking bool
+	Action   func()
+}
+
+func (m *Model) shellWarnings(status api.Status, online bool, refresh refreshState) []shellWarning {
+	if !online {
+		return nil
+	}
+	var warnings []shellWarning
+	if warning := m.serviceVersionWarning(status); warning != "" {
+		warnings = append(warnings, shellWarning{Message: warning, Blocking: true})
+	}
+	for _, message := range m.refreshWarningMessages(online, refresh) {
+		warnings = append(warnings, shellWarning{Message: message})
+	}
+	if m.ActivePage() != PageRepos {
+		for _, notice := range m.ConfigNotices() {
+			message, ok := m.configNoticeMessage(notice)
+			if !ok {
+				continue
+			}
+			notice := notice
+			warnings = append(warnings, shellWarning{Message: message, Action: func() { m.jumpToConfigNotice(notice) }})
+		}
+	}
+	if len(warnings) > 1 {
+		// The warning that blocks the current action stays visible; the rest
+		// fold behind the count toggle in their original order.
+		ordered := make([]shellWarning, 0, len(warnings))
+		for _, warning := range warnings {
+			if warning.Blocking {
+				ordered = append(ordered, warning)
+			}
+		}
+		for _, warning := range warnings {
+			if !warning.Blocking {
+				ordered = append(ordered, warning)
+			}
+		}
+		warnings = ordered
+	}
+	return warnings
+}
+
+func (m *Model) configNoticeMessage(notice store.ConfigNotice) (string, bool) {
+	switch notice.Code {
+	case store.NoticeLegacyPathOnlyRepo:
+		return fmt.Sprintf(m.Text("noticeLegacyPathOnlyRepo"), notice.Field, notice.Value), true
+	case store.NoticeRoutePathPattern:
+		return fmt.Sprintf(m.Text("noticeRoutePathPattern"), notice.Field, notice.Value), true
+	case store.NoticeInvalidRepoPattern:
+		return fmt.Sprintf(m.Text("noticeInvalidRepoPattern"), notice.Field, notice.Value), true
+	}
+	return "", false
+}
+
+func (m *Model) warningRow(c *ui.Context, warning shellWarning, blocking bool) {
+	colors := pal(c)
+	dotColor := colors.Warning
+	if blocking {
+		dotColor = colors.Danger
+	}
+	renderText := func() {
+		ui.Text(c, warning.Message).FontSize(12).TextColor(colors.Text).MaxLines(2).Ellipsis("...")
+	}
+	ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
+		uiStatusDot(c, dotColor, false)
+		if warning.Action == nil {
+			renderText()
+			return
+		}
+		btn := ui.ButtonBase(c).
+			Role(ui.RoleButton).
+			Label(warning.Message).
+			PaddingX(6).
+			PaddingY(2).
+			Cursor(ui.CursorPointer).
+			Radius(5).
+			FocusRing(true).
+			Shrink(1).
+			MinWidth(0)
+		if btn.Hovered() {
+			btn.Background(colors.SurfaceHover)
+		}
+		btn.Children(renderText)
+		if btn.Clicked() {
+			warning.Action()
+		}
+	})
+}
+
+func (m *Model) warningsBanner(c *ui.Context, warnings []shellWarning) {
+	if len(warnings) == 0 {
 		return
 	}
 	colors := pal(c)
+	first := warnings[0]
+	bg := tinted(colors.Warning, colors.Dark)
+	border := colors.Warning.Alpha(0.35)
+	if first.Blocking {
+		bg = tinted(colors.Danger, colors.Dark)
+		border = colors.Danger.Alpha(0.35)
+	}
 	ui.Column(c).
 		FillWidth().
-		Background(tinted(colors.Warning, colors.Dark)).
+		Background(bg).
 		BorderWidth(0, 0, 1, 0).
-		BorderColor(colors.Warning.Alpha(0.35)).
+		BorderColor(border).
 		PaddingX(20).
-		PaddingY(3).
-		Gap(1).
+		PaddingY(4).
+		Gap(3).
 		Shrink(0).
 		Children(func() {
-			for _, message := range messages {
-				ui.Text(c, message).FontSize(12).TextColor(colors.Text).MaxLines(1).Ellipsis("...")
+			m.warningRow(c, first, first.Blocking)
+			if len(warnings) > 1 {
+				label := fmt.Sprintf(m.Text("warningsMore"), len(warnings)-1)
+				if uiDisclosure(c, label, m.warningsOpen).Clicked() {
+					m.warningsOpen = !m.warningsOpen
+				}
+				if m.warningsOpen {
+					for _, warning := range warnings[1:] {
+						m.warningRow(c, warning, false)
+					}
+				}
 			}
 		})
 }
