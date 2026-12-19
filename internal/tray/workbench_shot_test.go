@@ -212,6 +212,22 @@ func TestWorkbenchShots(t *testing.T) {
 		m.SetConfigSubPage(ConfigSubReview + i)
 		shot(name, 1180, 760)
 	}
+	// T13 preview opt-in states for wide, compact and narrow windows.
+	m.SetConfigSubPage(ConfigSubReview)
+	m.prPreview = prPreviewPicker{}
+	shot("settings-preview-closed-1180x760", 1180, 760)
+	m.prPreview.open = true
+	shot("settings-preview-open-1180x760", 1180, 760)
+	m.executionOpen = true
+	shot("settings-preview-open-480x750", 480, 750)
+	shot("settings-preview-open-360x550", 360, 550)
+	m.SetConfigSubPage(ConfigSubPolling)
+	m.executionOpen = false
+	m.advPollingOpen = true
+	m.prPreview.showAll = true
+	shot("polling-preview-open-1180x760", 1180, 760)
+	m.prPreview = prPreviewPicker{}
+	m.advPollingOpen = false
 
 	shot("config", 740, 740)
 
