@@ -20,7 +20,7 @@ func TestTelemetryKPIScopeAndLabels(t *testing.T) {
 	}
 
 	metrics := api.Metrics{
-		TotalJobs:         8,
+		TotalJobs:         6,
 		DoneJobs:          3,
 		ErrorJobs:         1,
 		RunningJobs:       1,
@@ -199,5 +199,83 @@ func TestTelemetryTabsOmitModelProbes(t *testing.T) {
 	}
 	if view.HasText(m.Text("ovDoctorHealth")) {
 		t.Fatalf("usage page still exposes the removed probes tab: %q", view.Texts())
+	}
+}
+
+func TestTelemetryUsageScopeMixedOutcomes(t *testing.T) {
+	metrics := api.Metrics{
+		TotalJobs:         9,
+		DoneJobs:          4,
+		ErrorJobs:         2,
+		CanceledJobs:      1,
+		RunningJobs:       2,
+		QueuedJobs:        3,
+		UsageJobs:         5,
+		FinishedUsageJobs: 4,
+		MissingUsageJobs:  2,
+	}
+	if finished, coverageDenom := telemetryFinishedAttempts(metrics), metrics.FinishedUsageJobs+metrics.MissingUsageJobs; finished != 6 || coverageDenom != 6 {
+		t.Fatalf("fixture finished = %d, coverage denominator = %d, want 6 and 6", finished, coverageDenom)
+	}
+	if sum := metrics.DoneJobs + metrics.ErrorJobs + metrics.CanceledJobs + metrics.RunningJobs; sum != metrics.TotalJobs {
+		t.Fatalf("fixture status sum = %d, TotalJobs = %d", sum, metrics.TotalJobs)
+	}
+	loaded := panelFreshness{lastSuccess: time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)}
+	cases := []struct {
+		lang  string
+		scope string
+		gap   string
+		full  string
+		none  string
+	}{
+		{
+			lang:  "en",
+			scope: "Scope: all 9 attempts (finished 6 = succeeded 4 + failed 2; canceled 1, running 2) · queued 3",
+			gap:   "Finished attempts with usage: 4/6 (2 missing usage)",
+			full:  "Usage coverage for finished attempts: 6/6 (none missing)",
+			none:  "No finished attempt samples yet",
+		},
+		{
+			lang:  "zh",
+			scope: "数据范围：全部审查 9 次（已结束 6 = 成功 4 + 失败 2；取消 1 · 运行中 2） · 排队 3",
+			gap:   "已结束审查用量覆盖 4/6（2 次缺少用量记录）",
+			full:  "已结束审查用量覆盖 6/6（无缺失）",
+			none:  "暂无已结束审查样本",
+		},
+		{
+			lang:  "ja",
+			scope: "対象範囲：全レビュー 9 件（完了 6 = 成功 4 + 失敗 2；キャンセル 1・実行中 2）・待機 3",
+			gap:   "完了レビューの使用量カバー 4/6（2 件で使用量データなし）",
+			full:  "完了レビューの使用量カバー 6/6（欠損なし）",
+			none:  "完了したレビューのサンプルはまだありません",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.lang, func(t *testing.T) {
+			m := NewModel(&fakeClient{status: api.Status{Language: tc.lang}})
+			if _, err := m.Refresh(context.Background()); err != nil {
+				t.Fatalf("refresh: %v", err)
+			}
+			if meta := m.telemetryUsageMetaLine(metrics, loaded); !strings.Contains(meta, tc.scope) {
+				t.Fatalf("meta = %q, want %q", meta, tc.scope)
+			}
+			if got := m.telemetryUsageGapLine(metrics); got != tc.gap {
+				t.Fatalf("gap = %q, want %q", got, tc.gap)
+			}
+			if got := m.telemetryUsageCoverageLine(metrics, loaded); got != tc.gap {
+				t.Fatalf("coverage = %q, want %q", got, tc.gap)
+			}
+			full := metrics
+			full.MissingUsageJobs = 0
+			full.FinishedUsageJobs = 6
+			full.UsageJobs = 6
+			if got := m.telemetryUsageCoverageLine(full, loaded); got != tc.full {
+				t.Fatalf("full coverage = %q, want %q", got, tc.full)
+			}
+			unfinished := api.Metrics{TotalJobs: 2, CanceledJobs: 1, RunningJobs: 1, QueuedJobs: 1}
+			if got := m.telemetryUsageCoverageLine(unfinished, loaded); got != tc.none {
+				t.Fatalf("unfinished coverage = %q, want %q", got, tc.none)
+			}
+		})
 	}
 }

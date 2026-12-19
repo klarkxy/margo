@@ -103,7 +103,7 @@ func TestManualRepositorySelectionUsesOnlyDistinctNamedRepos(t *testing.T) {
 	m := NewModel(&fakeClient{})
 	m.discovery.inventory = api.WatchInventory{State: "complete", Repos: []api.WatchRepo{{}, {Name: "o/r", InScope: true}, {Name: "O/R"}, {Name: "incomplete"}}}
 	choices := func(raw string) []api.WatchRepo {
-		repos, _ := m.manualRepoChoices(store.Config{}, raw, false)
+		repos, _ := m.manualRepoChoices(store.Config{}, raw)
 		return repos
 	}
 	if options := choices("#17"); len(options) != 1 || m.selectedEnqRepo != "o/r" || !m.autoRepo {
@@ -170,6 +170,7 @@ func TestManualRowEditorRestoresPastedDraftOnNavigation(t *testing.T) {
 		t.Run(action, func(t *testing.T) {
 			m, client := manualTestModel(t)
 			other := testPRView("o/r", 8)
+			other.Request = &state.Request{Via: "tray"}
 			client.prs = append(client.prs, other)
 			if _, err := m.Refresh(t.Context()); err != nil {
 				t.Fatal(err)

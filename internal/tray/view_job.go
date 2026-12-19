@@ -19,6 +19,10 @@ func (m *Model) openJob(attempt engine.AttemptView) {
 	repo, number := attemptPRParts(attempt)
 	if repo != "" {
 		m.Select(repo, number)
+	} else {
+		m.mu.Lock()
+		m.notification = nil
+		m.mu.Unlock()
 	}
 	m.setManualReviewOpen(false)
 	m.selectedAttempt = attempt
@@ -97,6 +101,12 @@ func jobKVRow(c *ui.Context, item jobKVItem) {
 
 func (m *Model) jobDetailWide(c *ui.Context) bool {
 	width, _ := c.Size()
+	return m.jobDetailWideAt(width)
+}
+
+// jobDetailWideAt decides from the width left for the detail pane, not the
+// window width alone, so dragging the sidebar across 639/640 switches columns.
+func (m *Model) jobDetailWideAt(width float32) bool {
 	if width < compactWidth {
 		return false
 	}
@@ -163,13 +173,6 @@ func (m *Model) jobRuntimePanel(c *ui.Context, attempt engine.AttemptView) {
 		if stage != "" && !attempt.StageAt.IsZero() {
 			stage = fmt.Sprintf(m.Text("jobStageSince"), stage, attempt.StageAt.Local().Format(time.DateTime))
 		}
-		model := attempt.Model
-		if source := m.localizedModelSource(attempt.ModelSource); source != "" {
-			if model != "" {
-				model += " · "
-			}
-			model += source
-		}
 		items := []jobKVItem{
 			{label: m.Text("jobStage"), value: stage},
 			{label: m.Text("jobStarted"), value: jobTime(attempt.StartedAt)},
@@ -177,7 +180,10 @@ func (m *Model) jobRuntimePanel(c *ui.Context, attempt engine.AttemptView) {
 			{label: m.Text("jobDuration"), value: attemptDurationText(attempt, time.Now())},
 			{label: m.Text("jobTrigger"), value: attemptTriggerText(m, attempt.Trigger)},
 			{label: m.Text("jobRetryCount"), value: fmt.Sprint(attempt.Retry)},
-			{label: m.Text("jobModel"), value: model},
+			{label: m.Text("jobModel"), value: attempt.Model},
+		}
+		if source := m.localizedModelSource(attempt.ModelSource); source != "" {
+			items = append(items, jobKVItem{label: m.Text("jobModelSource"), value: source})
 		}
 		if attempt.Head != "" {
 			items = append(items, jobKVItem{label: m.Text("jobHeadSHA"), value: shortSHA(attempt.Head), tip: attempt.Head})
@@ -342,6 +348,50 @@ func (m *Model) jobOpenLog(c *ui.Context, attempt engine.AttemptView) {
 	}
 }
 
+func (m *Model) jobLogs(c *ui.Context, attempt engine.AttemptView) {
+	pal := pal(c)
+	jobPanel(c, m.Text("jobLogs"), func() {
+		if attempt.LogDir == "" {
+			ui.Text(c, m.Text("jobNoLog")).FontSize(12.5).TextColor(pal.TextMuted)
+			return
+		}
+		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
+			ui.Text(c, attempt.LogDir).FontSize(12.5).TextColor(pal.Text).
+				Grow(1).Shrink(1).Basis(0).MinWidth(120).MaxLines(1).Ellipsis("...").Tooltip(attempt.LogDir)
+			m.jobOpenLog(c, attempt)
+		})
+	})
+}
+
+func (m *Model) jobActions(c *ui.Context, attempt engine.AttemptView, repo string, number int, pr engine.PRView, groups []RepoGroup) {
+	if repo == "" {
+		return
+	}
+	canRetry := canRetryAttempt(attempt, pr)
+	showPR := jobPRInGroups(repo, number, groups)
+	showCancel := attemptRunning(attempt)
+	if !showPR && !showCancel && !canRetry {
+		return
+	}
+	jobPanel(c, m.Text("jobActions"), func() {
+		ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
+			if showPR && uiButtonSmall(c, m.Text("jobViewPR"), btnSecondary).Clicked() {
+				m.openReview(repo, number)
+			}
+			if showCancel && uiButtonSmall(c, m.Text("cancel"), btnDanger).Clicked() {
+				m.Run(func(ctx context.Context) error { return m.Cancel(ctx, repo, number) })
+			} else if canRetry {
+				if uiButtonSmall(c, m.Text("jobRetryOriginal"), btnPrimary).Clicked() {
+					m.runRetry(repo, number, attempt.ID)
+				}
+				if uiButtonSmall(c, m.Text("jobRerunCurrent"), btnSecondary).Clicked() {
+					m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, repo, number, "") })
+				}
+			}
+		})
+	})
+}
+
 func (m *Model) jobAttemptSections(c *ui.Context, attempt engine.AttemptView, drafts []store.DraftSummary) {
 	data := m.jobDraftData(attempt, drafts)
 	m.jobRuntimePanel(c, attempt)
@@ -362,8 +412,6 @@ func (m *Model) jobDetail(c *ui.Context, attempt engine.AttemptView, prs []engin
 	if htmlURL == "" && repo != "" {
 		htmlURL = fmt.Sprintf("https://github.com/%s/pull/%d", repo, number)
 	}
-	canRetry := canRetryAttempt(attempt, pr)
-
 	ui.Column(c).Fill().MinHeight(0).Children(func() {
 		ui.Scroll(c).Key("job:" + attempt.ID).Grow(1).MinHeight(0).Background(pal.Canvas).Children(func() {
 			ui.Column(c).Padding(20, 24, 24, 24).Gap(14).Children(func() {
@@ -384,28 +432,12 @@ func (m *Model) jobDetail(c *ui.Context, attempt engine.AttemptView, prs []engin
 					if title != "" {
 						ui.Text(c, title).FontSize(18).Bold().TextColor(pal.Text).LineHeight(1.3)
 					}
-					ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
-						if repo != "" && jobPRInGroups(repo, number, groups) && uiButtonSmall(c, m.Text("jobViewPR"), btnSecondary).Clicked() {
-							m.openReview(repo, number)
-						}
-						m.jobOpenLog(c, attempt)
-						if repo != "" && attemptRunning(attempt) {
-							if uiButtonSmall(c, m.Text("cancel"), btnDanger).Clicked() {
-								m.Run(func(ctx context.Context) error { return m.Cancel(ctx, repo, number) })
-							}
-						} else if repo != "" && canRetry {
-							if uiButtonSmall(c, m.Text("retry"), btnPrimary).Clicked() {
-								m.runRetry(repo, number, attempt.ID)
-							}
-							if uiButtonSmall(c, m.Text("rerunCurrentConfig"), btnSecondary).Clicked() {
-								m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, repo, number, "") })
-							}
-						}
-					})
 				})
+				m.jobResult(c, attempt, data)
+				m.jobActions(c, attempt, repo, number, pr, groups)
 				m.jobRuntimePanel(c, attempt)
 				m.jobResources(c, attempt)
-				m.jobResult(c, attempt, data)
+				m.jobLogs(c, attempt)
 			})
 		})
 	})

@@ -12,6 +12,7 @@ import (
 // share a snapshot, and models and settings share a single editable config.
 const (
 	navReviews = iota
+	navRuns
 	navRepositories
 	navModels
 	navTelemetry
@@ -58,6 +59,8 @@ func (m *Model) destination() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	switch m.activePage {
+	case PageRuns:
+		return navRuns
 	case PageRepos:
 		return navRepositories
 	case PageTelemetry:
@@ -74,13 +77,20 @@ func (m *Model) destination() int {
 
 func (m *Model) navigate(dest int) {
 	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.repoShortcutQuery {
+		m.clearRepoQuery()
+	}
 	switch dest {
 	case navReviews:
 		m.activePage = PageWorkbench
-	case navRepositories:
-		if m.repoShortcutQuery {
-			m.clearRepoQuery()
+	case navRuns:
+		if m.notification != nil {
+			m.notification = m.notification.prOnly()
 		}
+		m.activePage = PageRuns
+		m.compactDetail = false
+	case navRepositories:
 		m.activePage = PageRepos
 	case navModels:
 		m.activePage = PageConfig
@@ -97,7 +107,6 @@ func (m *Model) navigate(dest int) {
 			m.cfgSubPage = m.clampSettingsSubLocked(m.lastSettingsSub)
 		}
 	}
-	m.mu.Unlock()
 }
 
 // Settings tabs remember their own page even while the shared settings page
@@ -135,14 +144,19 @@ func (m *Model) jumpToConfigNotice(notice store.ConfigNotice) {
 }
 
 func (m *Model) openRepoList(query string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.repoTab = reposList
 	m.repoQuery = query
 	if query != "" {
 		m.inventoryFilter = inventoryAll
-		m.SetExpanded("inventory:"+strings.ToLower(strings.TrimSpace(query)), true)
+		if m.expanded == nil {
+			m.expanded = make(map[string]bool)
+		}
+		m.expanded["inventory:"+strings.ToLower(strings.TrimSpace(query))] = true
 	}
 	m.repoShortcutQuery = query != ""
-	m.SetActivePage(PageRepos)
+	m.activePage = PageRepos
 }
 
 func (m *Model) clearRepoQuery() {

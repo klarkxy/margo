@@ -157,8 +157,7 @@ func TestWorkbenchShots(t *testing.T) {
 	}
 	m.filterTab = 0
 	m.Select(repo, 154)
-	m.navigate(navReviews)
-	m.SetWBMode(wbModeJobs)
+	m.navigate(navRuns)
 	shot("jobs", 1180, 760)
 	m.selectedAttempt = a
 	shot("jobsDetail", 1180, 760)
@@ -167,20 +166,25 @@ func TestWorkbenchShots(t *testing.T) {
 	m.compactDetail = false
 	m.selectedAttempt = *failed.Last
 	shot("jobsDetailFailed", 1180, 760)
+	m.compactDetail = true
+	shot("jobsDetailNarrow", 360, 550)
+	m.compactDetail = false
 	m.selectedAttempt = engine.AttemptView{}
 	for i, name := range []string{"jobsActive", "jobsFailed", "jobsDone"} {
 		m.queueFilter = i + 1
 		shot(name, 1180, 760)
 	}
 	m.queueFilter = 0
-	m.navigate(navReviews)
-	m.SetWBMode(wbModeInbox)
-	m.enqueueAdvOpen = true
+	shot("jobsCompact", 480, 750)
+	shot("jobsNarrow", 360, 550)
+	m.navigate(navRuns)
+	m.setManualReviewOpen(true)
 	m.enqueuePR = "#154"
 	m.selectedEnqRepo = repo
 	shot("manual", 1180, 760)
 	shot("manualCompact", 480, 750)
-	m.enqueueAdvOpen = false
+	shot("manualNarrow", 360, 550)
+	m.setManualReviewOpen(false)
 	m.SetActivePage(PageRepos)
 	shot("repos", 1180, 760)
 	m.repoTab = reposScope
@@ -216,6 +220,22 @@ func TestWorkbenchShots(t *testing.T) {
 		m.SetConfigSubPage(ConfigSubReview + i)
 		shot(name, 1180, 760)
 	}
+	// T13 preview opt-in states for wide, compact and narrow windows.
+	m.SetConfigSubPage(ConfigSubReview)
+	m.prPreview = prPreviewPicker{}
+	shot("settings-preview-closed-1180x760", 1180, 760)
+	m.prPreview.open = true
+	shot("settings-preview-open-1180x760", 1180, 760)
+	m.executionOpen = true
+	shot("settings-preview-open-480x750", 480, 750)
+	shot("settings-preview-open-360x550", 360, 550)
+	m.SetConfigSubPage(ConfigSubPolling)
+	m.executionOpen = false
+	m.advPollingOpen = true
+	m.prPreview.showAll = true
+	shot("polling-preview-open-1180x760", 1180, 760)
+	m.prPreview = prPreviewPicker{}
+	m.advPollingOpen = false
 
 	shot("config", 740, 740)
 
@@ -238,7 +258,7 @@ func TestWorkbenchShots(t *testing.T) {
 	shot("discovery-staged", 820, 740)
 	m.cfgForm.Repos = nil
 	m.stageConfigEdit()
-	m.SetActivePage(PageWorkbench)
+	m.SetActivePage(PageRuns)
 	m.enqueueAdvOpen, m.selectedEnqRepo, m.enqueuePR = true, "example/preview", "#12"
 	f.status.WatchedRepos = []string{"example/preview", "example/tools"}
 	f.watchErr = &api.Error{Status: 503, Message: "Inventory temporarily unavailable (503)"}

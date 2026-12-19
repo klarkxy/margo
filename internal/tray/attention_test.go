@@ -77,13 +77,13 @@ func TestNavWorkbenchBadgeEqualsAttentionCount(t *testing.T) {
 		{Repo: "o/r", Number: 8, Badge: BadgePending, HasDraft: true},
 		{Repo: "o/r", Number: 9, Badge: BadgeRunning},
 	}}}
-	tt := ui.NewTester(func(c *ui.Context) { m.primaryNav(c, groups, nil, 44) }, 800, 90)
+	tt := ui.NewTester(func(c *ui.Context) { m.primaryNav(c, groups, nil, 0, 44) }, 800, 90)
 	if got := exactTextCount(tt.Texts(), "2"); got != 1 {
 		t.Fatalf("attention count 2 appears %d times: %q", got, tt.Texts())
 	}
 
 	runningOnly := []RepoGroup{{Repo: "o/r", Items: []PRItem{{Repo: "o/r", Number: 9, Badge: BadgeRunning}}}}
-	tt = ui.NewTester(func(c *ui.Context) { m.primaryNav(c, runningOnly, nil, 44) }, 800, 90)
+	tt = ui.NewTester(func(c *ui.Context) { m.primaryNav(c, runningOnly, nil, 0, 44) }, 800, 90)
 	for _, text := range tt.Texts() {
 		if text == "1" || text == "2" {
 			t.Fatalf("running work contributes to the attention badge: %q", tt.Texts())
@@ -120,7 +120,7 @@ func TestWorkbenchSidebarDefaultsToAttentionInbox(t *testing.T) {
 		t.Fatalf("default workbench mode = %d, want inbox", m.WBMode())
 	}
 	tt := ui.NewTester(m.View, 1180, 760)
-	for _, text := range []string{fmt.Sprintf(m.Text("wbModeInbox"), 2), m.Text("wbModePRs"), m.Text("wbModeJobs"), m.Text("attnFailed"), m.Text("attnDraft")} {
+	for _, text := range []string{fmt.Sprintf(m.Text("wbModeInbox"), 2), m.Text("wbModePRs"), m.Text("navRuns"), m.Text("attnFailed"), m.Text("attnDraft")} {
 		if !tt.HasText(text) {
 			t.Fatalf("default inbox missing %q: %q", text, tt.Texts())
 		}
@@ -241,7 +241,7 @@ func TestRetryAllMovedFromTopBarToFailedGroupHeader(t *testing.T) {
 	if _, ok := header.AccessByRole(ui.RoleButton, m.Text("retryAll")); !ok {
 		t.Fatalf("failed group header does not offer retryAll: %q", header.Texts())
 	}
-	top := ui.NewTester(func(c *ui.Context) { m.topBar(c, api.Status{Language: "en"}, true, "", nil) }, 900, 80)
+	top := ui.NewTester(func(c *ui.Context) { m.topBar(c, api.Status{Language: "en"}, true, "", nil, 0) }, 900, 80)
 	if top.HasText(m.Text("retryAll")) {
 		t.Fatalf("top bar still offers retryAll: %q", top.Texts())
 	}

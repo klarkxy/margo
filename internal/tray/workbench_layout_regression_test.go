@@ -41,6 +41,7 @@ func TestJumpToPRDismissesManualReviewWithoutDroppingInput(t *testing.T) {
 		t.Fatal(err)
 	}
 	const input = "another/repo#89"
+	m.SetActivePage(PageRuns)
 	m.enqueueAdvOpen, m.enqueuePR = true, input
 	v := ui.NewTester(m.View, 650, 640)
 	if !v.HasText(m.Text("qEnqueueBtn")) {

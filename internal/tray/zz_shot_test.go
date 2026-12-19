@@ -53,7 +53,7 @@ func TestZZShots(t *testing.T) {
 		_ = f.Close()
 	}
 	shot("1-workbench", func() { m.SetActivePage(PageWorkbench); m.SetWBMode(0) })
-	shot("2-jobs", func() { m.SetWBMode(wbModeJobs) })
+	shot("2-jobs", func() { m.navigate(navRuns) })
 	shot("3-repos", func() {
 		client.effective = api.EffectiveConfig{Notices: []store.ConfigNotice{
 			{Field: "repos[2]", Code: store.NoticeLegacyPathOnlyRepo, Value: "D:/legacy/app"},

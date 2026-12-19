@@ -446,7 +446,7 @@ func TestUIOnboardingSingleSurface(t *testing.T) {
 		}
 	})
 
-	t.Run("compact empty inbox keeps tabs and jobs reachable", func(t *testing.T) {
+	t.Run("compact empty inbox keeps tabs and runs reachable", func(t *testing.T) {
 		m, _ := onboardingModel(t, "zh", func(f *fakeClient) {
 			f.attempts = []engine.AttemptView{testAttempt("job-1", "o/r", 7, state.OutcomeSucceeded)}
 		})
@@ -455,24 +455,24 @@ func TestUIOnboardingSingleSurface(t *testing.T) {
 		v := ui.NewTester(m.View, 480, 750)
 		v.Frame()
 		inbox := fmt.Sprintf(m.Text("wbModeInbox"), 0)
-		if !v.HasText(inbox) || !v.HasText(m.Text("wbModePRs")) || !v.HasText(m.Text("wbModeJobs")) {
-			t.Fatalf("compact empty inbox dropped the mode tabs: %q", v.Texts())
+		if !v.HasText(inbox) || !v.HasText(m.Text("wbModePRs")) || !v.HasText(m.Text("navRuns")) {
+			t.Fatalf("compact empty inbox dropped the mode tabs or runs entry: %q", v.Texts())
 		}
-		if err := v.Click(m.Text("wbModeJobs")); err != nil {
+		if err := v.Click(m.Text("navRuns")); err != nil {
 			t.Fatal(err)
 		}
 		v.Frame()
-		if m.WBMode() != wbModeJobs || !v.HasText("o/r#7") {
-			t.Fatalf("jobs unreachable from compact empty inbox: mode=%d %q", m.WBMode(), v.Texts())
+		if m.ActivePage() != PageRuns || !v.HasText("o/r#7") {
+			t.Fatalf("runs unreachable from compact empty inbox: page=%d %q", m.ActivePage(), v.Texts())
 		}
 		v.Advance(300 * time.Millisecond)
-		if err := v.Click(inbox); err != nil {
+		if err := v.Click(m.Text("navWorkbench")); err != nil {
 			t.Fatal(err)
 		}
 		v.Frame()
-		if m.WBMode() != wbModeInbox || !v.HasText(inbox) || !v.HasText(m.Text("wbModePRs")) ||
-			!v.HasText(m.Text("wbModeJobs")) || !v.HasText(m.Text("emptyHint")) {
-			t.Fatalf("returning to empty inbox lost the mode tabs: %q", v.Texts())
+		if m.ActivePage() != PageWorkbench || m.WBMode() != wbModeInbox || !v.HasText(inbox) || !v.HasText(m.Text("wbModePRs")) ||
+			!v.HasText(m.Text("navRuns")) || !v.HasText(m.Text("emptyHint")) {
+			t.Fatalf("returning to empty inbox lost the mode tabs or runs entry: %q", v.Texts())
 		}
 	})
 
@@ -488,13 +488,20 @@ func TestUIOnboardingSingleSurface(t *testing.T) {
 			m.setManualReviewOpen(true)
 			v := ui.NewTester(m.View, 1180, 760)
 			v.Frame()
-			if !v.HasText(m.Text("setupTitle")) || !v.HasText(m.Text("qEnqueueBtn")) {
-				t.Fatalf("expanded guide or editor missing: %q", v.Texts())
+			if m.setupGuide() == nil || m.ActivePage() != PageRuns || !v.HasText(m.Text("qEnqueueBtn")) {
+				t.Fatalf("guide state or runs editor missing: %q", v.Texts())
 			}
 			v.Key(0, ui.KeyEscape)
 			v.Frame()
-			if m.setupGuide() == nil || !v.HasText(m.Text("setupTitle")) || m.enqueueAdvOpen {
+			if m.setupGuide() == nil || m.enqueueAdvOpen {
 				t.Fatalf("escape dismissed the guide or left the editor open: %q", v.Texts())
+			}
+			if err := v.Click(m.Text("navWorkbench")); err != nil {
+				t.Fatal(err)
+			}
+			v.Frame()
+			if !v.HasText(m.Text("setupTitle")) {
+				t.Fatalf("expanded inbox guide disappeared after the editor closed: %q", v.Texts())
 			}
 		})
 		t.Run("notification target", func(t *testing.T) {

@@ -107,7 +107,7 @@ func TestManualNumberNeverRetargetAfterOutage(t *testing.T) {
 			m.enqueuePR = "#7"
 			read := func(login string, rows []api.WatchRepo, err error) {
 				m.discovery = discoveryRead{inventory: api.WatchInventory{State: "complete", Login: login, Repos: rows}, err: err}
-				m.manualRepoChoices(store.Config{}, m.enqueuePR, false)
+				m.manualRepoChoices(store.Config{}, m.enqueuePR)
 			}
 			read("one", []api.WatchRepo{initial}, nil)
 			if !m.autoRepo || m.selectedEnqRepo != initial.Name {

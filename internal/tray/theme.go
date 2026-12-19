@@ -680,6 +680,7 @@ type uiBarItem struct {
 	Value   float64
 	Tooltip string
 	Color   ui.Color
+	Missing bool
 }
 
 func uiBarChart(c *ui.Context, items []uiBarItem, maxVal float64, height float32) ui.Element {
@@ -715,11 +716,19 @@ func uiBarChart(c *ui.Context, items []uiBarItem, maxVal float64, height float32
 				}
 				barH := col.AnimateTo("h", availH*frac, ui.Snappy)
 				col.Children(func() {
-					ui.Box(c).
-						FillWidth().
-						Height(barH).
-						Background(it.Color).
-						Radius(2)
+					if it.Missing {
+						ui.Box(c).
+							FillWidth().
+							Height(2).
+							Background(colors.BorderStrong).
+							Radius(1)
+					} else {
+						ui.Box(c).
+							FillWidth().
+							Height(barH).
+							Background(it.Color).
+							Radius(2)
+					}
 					ui.Text(c, it.Label).FontSize(12).TextColor(colors.TextDim).MaxLines(1).Ellipsis("")
 				})
 			}

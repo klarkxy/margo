@@ -489,29 +489,23 @@ func TestUIBaselineFixtures(t *testing.T) {
 				}
 			}
 
-			// The PR preview is open by default only in a wide window.
+			// The PR preview is opt-in from the page header at every width.
 			preview, pf := baselineSettings(t, lang, false)
 			preview.SetConfigSubPage(ConfigSubReview)
 			for _, size := range baselineSizes {
 				v := baselineFrame(t, preview, lang, "settings-preview", size, baselineSettingsReady(preview))
-				if size.w >= 1080 {
-					if !v.HasText(preview.Text("prApplied")) || !v.HasText(preview.Text("prDraft")) {
-						t.Fatalf("%s wide window hid the preview comparison: %q", lang, v.Texts())
-					}
-					continue
-				}
 				if v.HasText(preview.Text("prApplied")) {
 					t.Fatalf("%s %dx%d opened the preview without being asked: %q", lang, size.w, size.h, v.Texts())
 				}
-				baselineReveal(t, v, preview.Text("prCompare"), size)
-				if err := v.Click(preview.Text("prCompare")); err != nil {
+				baselineReveal(t, v, preview.Text("prPreviewToggle"), size)
+				if err := v.Click(preview.Text("prPreviewToggle")); err != nil {
 					t.Fatal(err)
 				}
 				baselineSettle(t, preview, v, func(v *ui.Tester) bool {
 					return v.HasText(preview.Text("prApplied")) && v.HasText(preview.Text("prDraft"))
 				})
 				baselineShot(t, fmt.Sprintf("baseline-settings-preview-open-%s-%dx%d", lang, size.w, size.h), v)
-				if err := v.Click(preview.Text("prCompare")); err != nil {
+				if err := v.Click(preview.Text("prPreviewClose")); err != nil {
 					t.Fatal(err)
 				}
 				baselineSettle(t, preview, v, func(v *ui.Tester) bool { return !v.HasText(preview.Text("prApplied")) })

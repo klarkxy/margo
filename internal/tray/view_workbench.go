@@ -74,13 +74,9 @@ func activeRunCount(attempts []engine.AttemptView, prs []engine.PRView) int {
 	return count
 }
 
-func (m *Model) workbenchTabs(c *ui.Context, count, activeCount int) {
+func (m *Model) workbenchTabs(c *ui.Context, count int) {
 	mode := m.WBMode()
 	next := mode
-	runsLabel := m.Text("wbModeJobs")
-	if activeCount > 0 {
-		runsLabel = fmt.Sprintf("%s %d", runsLabel, activeCount)
-	}
 	width, _ := c.Size()
 	gap, buttonPadX := float32(6), float32(7.5)
 	if width < 340 {
@@ -91,17 +87,16 @@ func (m *Model) workbenchTabs(c *ui.Context, count, activeCount int) {
 		uiSegmentedCompact(c, &next, []string{
 			fmt.Sprintf(m.Text("wbModeInbox"), count),
 			m.Text("wbModePRs"),
-			runsLabel,
 		}, "inbox-sections")
 		ui.Spacer(c)
 		if uiButtonStyled(c, m.Text("customLinkToggle"), btnSecondary, buttonPadX, 3.5, 12).Shrink(0).
 			Disabled(m.suspendedInput != nil && m.manualEnqueueBusy()).Clicked() {
 			m.setManualReviewOpen(true)
+			c.Invalidate()
 		}
 	})
 	if next != mode {
 		m.compactDetail = false
-		m.setManualReviewOpen(false)
 		m.SetWBMode(next)
 	}
 }
@@ -110,27 +105,9 @@ func (m *Model) detailGroupsForMode(mode int, groups, filtered []RepoGroup, atte
 	switch mode {
 	case wbModeInbox:
 		return inboxGroups(attention)
-	case wbModeJobs:
-		return groups
 	default:
 		return filtered
 	}
-}
-
-// The attempts snapshot holds only the newest runs. A selected run that ages
-// out of it keeps showing its last known state.
-func (m *Model) workbenchDetail(c *ui.Context, attempts []engine.AttemptView, prs []engine.PRView, groups, filtered []RepoGroup, drafts []store.DraftSummary) {
-	if m.notificationView() != nil || m.WBMode() != wbModeJobs || m.selectedAttempt.ID == "" {
-		m.detail(c, groups, filtered)
-		return
-	}
-	for _, attempt := range attempts {
-		if attempt.ID == m.selectedAttempt.ID {
-			m.selectedAttempt = attempt
-			break
-		}
-	}
-	m.jobDetail(c, m.selectedAttempt, prs, groups, drafts)
 }
 
 func (m *Model) workbench(c *ui.Context, attempts []engine.AttemptView, prs []engine.PRView, groups []RepoGroup, drafts []store.DraftSummary, access []gh.RepoAccess) {
@@ -146,19 +123,12 @@ func (m *Model) workbench(c *ui.Context, attempts []engine.AttemptView, prs []en
 	}
 	if width < compactWidth {
 		ui.Column(c).Grow(1).MinHeight(0).Children(func() {
-			if m.enqueueAdvOpen {
-				if uiButtonSmall(c, m.Text("backToList"), btnSecondary).AlignSelf(ui.Start).Margin(8, 12, 0, 12).Clicked() {
-					m.returnToList()
-				}
-				m.manualReview(c)
-				return
-			}
 			if !m.compactDetail && m.notificationView() == nil {
 				if m.WBMode() == wbModeInbox && len(attention) == 0 && guide == nil {
 					msg, state := m.emptyReviewMessage(groups)
 					mode := m.WBMode()
 					ui.Column(c).FillWidth().Padding(20, 24).Gap(10).Children(func() {
-						m.workbenchTabs(c, len(attention), activeRunCount(attempts, prs))
+						m.workbenchTabs(c, len(attention))
 						if m.WBMode() != mode {
 							return
 						}
@@ -177,7 +147,7 @@ func (m *Model) workbench(c *ui.Context, attempts []engine.AttemptView, prs []en
 				m.returnToList()
 			}
 			filtered := m.detailGroupsForMode(m.WBMode(), groups, m.filteredGroups(groups), attention)
-			m.workbenchDetail(c, attempts, prs, groups, filtered, drafts)
+			m.detail(c, groups, filtered)
 		})
 		return
 	}
@@ -189,11 +159,7 @@ func (m *Model) workbench(c *ui.Context, attempts []engine.AttemptView, prs []en
 	split := ui.Split(c, &splitWidth, func() {
 		filtered = m.sidebar(c, attempts, prs, groups, attention, drafts, guide)
 	}, func() {
-		if m.enqueueAdvOpen {
-			m.manualReview(c)
-			return
-		}
-		m.workbenchDetail(c, attempts, prs, groups, filtered, drafts)
+		m.detail(c, groups, filtered)
 	}).Grow(1)
 	if split.Changed() {
 		if next := clampWorkbenchSidebarWidth(splitWidth, width); next != shownWidth {
@@ -334,19 +300,24 @@ func (m *Model) manualReview(c *ui.Context) {
 	pal := pal(c)
 	cfg, _ := m.ConfigAndMetrics()
 	before := m.manualEnqueueForm()
-	busy := m.manualEnqueueBusy()
+	pad, gap, cardPad, cardGap := float32(20), float32(16), float32(18), float32(10)
+	if _, height := c.Size(); height < 600 {
+		// Short windows keep the note, target and primary actions within reach,
+		// including the shell warning banner above the page.
+		pad, gap, cardPad, cardGap = 6, 6, 10, 4
+	}
 	ui.Scroll(c).Grow(1).Key("manual-review").Children(func() {
-		ui.Column(c).FillWidth().MaxWidth(820).AlignSelf(ui.Center).Padding(20).Gap(16).Children(func() {
+		ui.Column(c).FillWidth().MaxWidth(820).AlignSelf(ui.Center).Padding(pad).Gap(gap).Children(func() {
 			uiSectionHeader(c, m.Text("qEnqueueTitle"), "")
 			ui.Text(c, m.Text("qManualDraft")).FontSize(12).TextColor(pal.TextMuted)
-			ui.Column(c).FillWidth().Padding(18).Gap(10).Draw(func(p *ui.Painter, r ui.Rect) {
+			ui.Column(c).FillWidth().Padding(cardPad).Gap(cardGap).Draw(func(p *ui.Painter, r ui.Rect) {
 				drawPanel(p, r, pal.Surface, pal.Border)
 			}).Children(func() {
 				submitted := false
 				if m.suspendedInput == nil {
 					ui.Text(c, m.Text("refHint")).FontSize(13).Bold().TextColor(pal.Text)
 					input := ui.TextInputBase(c, &m.enqueuePR).
-						AutoFocus().ReadOnly(busy).FillWidth().Padding(12).
+						AutoFocus().FillWidth().Padding(12).
 						Placeholder(m.Text("qPRPlaceholder")).Background(pal.SurfaceMuted).Radius(6).
 						Border(1, pal.BorderStrong).FontSize(13).TextColor(pal.Text)
 					// Consume typing and option edits before applying a completed request.
@@ -356,7 +327,7 @@ func (m *Model) manualReview(c *ui.Context) {
 					ui.Text(c, m.enqueuePR).FontSize(15).Bold().TextColor(pal.Accent)
 				}
 				raw := strings.TrimSpace(m.enqueuePR)
-				repos, discovery := m.manualRepoChoices(cfg.Config, raw, busy)
+				repos, discovery := m.manualRepoChoices(cfg.Config, raw)
 				if discovery.err != nil || discovery.inventory.State != "" && discovery.inventory.State != "complete" && len(discovery.inventory.Repos) == 0 {
 					color := pal.TextMuted
 					if discovery.err != nil && !missingWatchRoute(discovery.err) {
@@ -376,14 +347,15 @@ func (m *Model) manualReview(c *ui.Context) {
 							if r.Name != m.selectedEnqRepo && !strings.Contains(store.RepoKey(r.Name), store.RepoKey(m.manualRepoQuery)) {
 								continue
 							}
-							if uiButtonChoice(c, m.manualChoiceLabel(r), r.Name == m.selectedEnqRepo).Disabled(busy).Clicked() {
+							if uiButtonChoice(c, m.manualChoiceLabel(r), r.Name == m.selectedEnqRepo).Clicked() {
 								m.selectedEnqRepo, m.autoRepo, m.requireRepoChoice = r.Name, false, false
 							}
 						}
 					})
 				}
 				if m.suspendedInput == nil || m.enqueuePR != "" {
-					m.manualOverridePanel(c, raw, busy)
+					m.manualTargetLine(c, raw)
+					m.manualOverridePanel(c, raw)
 				}
 				if m.manualEnqueueForm() != before {
 					m.manualEnqueueEdited()
@@ -395,6 +367,7 @@ func (m *Model) manualReview(c *ui.Context) {
 				ui.Row(c).FillWidth().Wrap().Gap(12).AlignItems(ui.Center).Children(func() {
 					if uiButton(c, m.Text("cancel"), btnSecondary).Pressed() || c.Shortcut(0, ui.KeyEscape) {
 						m.setManualReviewOpen(false)
+						c.Invalidate()
 					}
 					busy, enqueueErr := m.applyManualEnqueueResult()
 					raw = strings.TrimSpace(m.enqueuePR)
@@ -425,10 +398,11 @@ func (m *Model) manualReview(c *ui.Context) {
 									m.enqueueFormError = nil
 									armedNow = true
 								}
-								if uiButtonSmall(c, m.Text("wbModeJobs"), btnSecondary).Clicked() {
+								if uiButtonSmall(c, m.Text("navRuns"), btnSecondary).Clicked() {
 									m.queueFilter = 0
-									m.SetWBMode(wbModeJobs)
 									m.setManualReviewOpen(false)
+									m.navigate(navRuns)
+									c.Invalidate()
 								}
 							})
 						case enqueueErr != nil:
@@ -437,8 +411,6 @@ func (m *Model) manualReview(c *ui.Context) {
 							ui.Text(c, m.Text("manualPickRepo")).FontSize(13).TextColor(pal.TextMuted)
 						case raw != "" && err != nil:
 							ui.Text(c, m.Text("refInvalid")).FontSize(13).TextColor(pal.Danger)
-						case raw != "" && m.suspendedInput == nil:
-							ui.Text(c, ref).FontSize(13).Bold().TextColor(pal.Accent)
 						}
 					})
 					ui.Spacer(c)
@@ -461,19 +433,37 @@ func (m *Model) manualReview(c *ui.Context) {
 	})
 }
 
-func (m *Model) manualOverridePanel(c *ui.Context, raw string, busy bool) {
+func (m *Model) manualTargetLine(c *ui.Context, raw string) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return
+	}
+	pal := pal(c)
+	ref := normalizePRRef(raw, m.selectedEnqRepo)
+	owner, repo, number, err := gh.ParseRef(ref)
+	if err != nil {
+		return
+	}
+	target := state.NewPRKey(owner, repo, number).String()
+	ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+		ui.Text(c, m.Text("manualFinalTarget")).FontSize(12).Bold().TextColor(pal.TextMuted).Shrink(0)
+		ui.Text(c, target).FontSize(13).Bold().TextColor(pal.Accent).Grow(1).Shrink(1).MinWidth(0).MaxLines(1).Ellipsis("...")
+	})
+}
+
+func (m *Model) manualOverridePanel(c *ui.Context, raw string) {
 	pal := pal(c)
 	ui.Box(c).FillWidth().Height(1).Background(pal.Border)
 	ui.Row(c).FillWidth().Wrap().AlignItems(ui.Center).Gap(10).Children(func() {
-		if uiButtonChoice(c, m.Text("manualAdjust"), m.enqueueOverridesOpen).Disabled(busy).Clicked() {
+		if uiButtonChoice(c, m.Text("manualAdjust"), m.enqueueOverridesOpen).Clicked() {
 			m.enqueueOverridesOpen = !m.enqueueOverridesOpen
 		}
-		if m.manualEnqueueForm().params() != (state.ReviewParams{}) && uiButtonSmall(c, m.Text("manualReset"), btnQuiet).Disabled(busy).Clicked() {
+		if m.manualEnqueueForm().params() != (state.ReviewParams{}) && uiButtonSmall(c, m.Text("manualReset"), btnQuiet).Clicked() {
 			m.enqueueEffortIdx, m.enqueueIntensityIdx, m.enqueueFull = 0, 0, false
 		}
 	})
 	if m.enqueueOverridesOpen {
-		ui.Column(c).FillWidth().Gap(6).IgnoreInput(busy).AccessDisabled(busy).Children(func() {
+		ui.Column(c).FillWidth().Gap(6).Children(func() {
 			ui.Text(c, m.Text("runPreviewEffort")).FontSize(12).Bold().TextColor(pal.TextMuted)
 			uiSegmented(c, &m.enqueueEffortIdx, m.effortChoiceLabels(), "wb-enq-effort")
 			ui.Text(c, m.Text("cfgIntensity")).FontSize(12).Bold().TextColor(pal.TextMuted)
@@ -482,5 +472,8 @@ func (m *Model) manualOverridePanel(c *ui.Context, raw string, busy bool) {
 			ui.Text(c, m.Text("manualFullHint")).FontSize(12).TextColor(pal.TextMuted)
 		})
 	}
-	ui.Text(c, m.manualSummary(raw)).FillWidth().FontSize(13).TextColor(pal.Text)
+	ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
+		ui.Text(c, m.Text("manualResolved")).FontSize(12).Bold().TextColor(pal.TextMuted)
+		ui.Text(c, m.manualSummary(raw)).FontSize(13).TextColor(pal.Text)
+	})
 }
