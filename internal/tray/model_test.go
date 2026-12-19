@@ -2475,13 +2475,14 @@ func TestViewFourStagePagesSubpagesAndThemes(t *testing.T) {
 		t.Fatalf("JumpToPR landed on page=%d mode=%d", m.ActivePage(), m.WBMode())
 	}
 
-	m.wbMode = wbModeJobs
+	m.SetActivePage(PageRuns)
 	m.enqueueAdvOpen = true
 	for qf := 0; qf < 5; qf++ {
 		m.queueFilter = qf
 		_ = ui.Render(m.View, 1180, 760, 1)
 	}
-	m.wbMode = wbModePRs
+	m.SetActivePage(PageWorkbench)
+	m.SetWBMode(wbModePRs)
 	m.enqueueAdvOpen = false
 
 	m.sidebarWidth = 180

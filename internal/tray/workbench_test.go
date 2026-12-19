@@ -43,19 +43,22 @@ func TestQueuedRunRecordOpensPRDetail(t *testing.T) {
 	if _, err := m.Refresh(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	m.SetWBMode(wbModeJobs)
+	m.navigate(navRuns)
 	m.queueFilter = 1
 	m.Select("o/r", 7)
 	v := ui.NewTester(m.View, 1180, 760)
 	if !v.HasText(pr.Title) {
-		t.Fatalf("active run records missing queued PR: %q", v.Texts())
+		t.Fatalf("active runs missing queued PR: %q", v.Texts())
 	}
 	if err := v.Click(pr.Title); err != nil {
 		t.Fatal(err)
 	}
 	v.Frame()
-	if repo, n := m.Selection(); repo != "o/r" || n != 8 || m.WBMode() != wbModeJobs {
-		t.Fatalf("run record did not reveal its PR without leaving records: %s#%d mode=%d", repo, n, m.WBMode())
+	if repo, n := m.Selection(); repo != "o/r" || n != 8 || m.ActivePage() != PageRuns {
+		t.Fatalf("run record did not reveal its PR without leaving records: %s#%d page=%d", repo, n, m.ActivePage())
+	}
+	if !v.HasText(m.Text("jobPROverview")) {
+		t.Fatalf("runs detail without a selected run is not labeled PR overview: %q", v.Texts())
 	}
 }
 
@@ -510,11 +513,17 @@ func TestManualReviewCancelWinsOverUnrenderedSuccess(t *testing.T) {
 	close(f.release)
 	waitPhaseB(t, func() bool { return !m.manualEnqueueBusy() })
 	v.Release(x, y)
+	// The old request also triggers the background refresh that turns the
+	// service warning banner on; wait for that layout to settle before the
+	// next click so its coordinates match the frame being clicked.
+	m.refreshMu.Lock()
+	m.refreshMu.Unlock()
+	v.Frame()
 	if err := v.Click(m.Text("customLinkToggle")); err != nil {
 		t.Fatal(err)
 	}
 	if m.enqueuePR != ref || !v.HasText(fmt.Sprintf(m.Text("reviewAlreadyRequested"), ref)) {
-		t.Fatalf("Cancel lost to an unrendered success: %q", v.Texts())
+		t.Fatalf("Cancel lost to an unrendered success: open=%v busy=%v page=%d raw=%q texts=%q", m.enqueueAdvOpen, m.manualEnqueueBusy(), m.ActivePage(), m.enqueuePR, v.Texts())
 	}
 }
 

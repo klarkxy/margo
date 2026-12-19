@@ -47,7 +47,7 @@ func (c *notificationClient) Attempt(_ context.Context, id string) (engine.Attem
 func openTestNotification(t *testing.T, m *Model, event Event) *notificationDetail {
 	t.Helper()
 	m.SetActivePage(PageConfig)
-	m.SetWBMode(wbModeJobs)
+	m.SetActivePage(PageRuns)
 	done := make(chan struct{}, 1)
 	// The inbox may redraw independently as provider status arrives. Coalesce
 	// those requests just like the application; never block the UI goroutine.
@@ -309,7 +309,7 @@ func TestNotificationAttemptPRShowsGitHubLinkWithoutPullRecord(t *testing.T) {
 }
 
 func TestLeavingNotificationFocusRetainsPR(t *testing.T) {
-	for _, control := range []string{"filterPending", "wbModeJobs"} {
+	for _, control := range []string{"filterPending", "navRuns"} {
 		t.Run(control, func(t *testing.T) {
 			other := draft("different-pr")
 			other.Number = 8

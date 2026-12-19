@@ -197,6 +197,11 @@ func TestUIShellSingleNavigation(t *testing.T) {
 	}
 	view.Key(0, ui.KeyRight)
 	view.Frame()
+	if m.destination() != navRuns || !view.Focused(m.Text("navRuns")) {
+		t.Fatalf("arrow key did not move to runs: destination=%d focused=%v", m.destination(), view.Focused(m.Text("navRuns")))
+	}
+	view.Key(0, ui.KeyRight)
+	view.Frame()
 	if m.destination() != navRepositories || !view.Focused(m.Text("navRepos")) {
 		t.Fatalf("arrow key did not move to repositories: destination=%d focused=%v", m.destination(), view.Focused(m.Text("navRepos")))
 	}
@@ -306,7 +311,7 @@ func TestUIShellSingleNavigation(t *testing.T) {
 	}
 	m.navigate(navReviews)
 	m.searchQuery, m.filterTab = "fix", 2
-	m.SetWBMode(wbModeJobs)
+	m.navigate(navRuns)
 	m.JumpToPR("klarkxy/margo", 7)
 	if m.ActivePage() != PageWorkbench || m.WBMode() != wbModePRs || m.searchQuery != "" || m.filterTab != 0 {
 		t.Fatalf("JumpToPR did not override ordinary review state: page=%d mode=%d query=%q filter=%d", m.ActivePage(), m.WBMode(), m.searchQuery, m.filterTab)

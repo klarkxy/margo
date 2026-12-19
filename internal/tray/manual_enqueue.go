@@ -24,13 +24,27 @@ type manualInput struct {
 }
 
 func (m *Model) openManualOverrides(item PRItem) {
-	if m.enqueueAdvOpen || m.manualEnqueueBusy() {
+	if m.manualEnqueueBusy() {
 		return
 	}
-	m.setManualReviewOpen(true)
-	draft := m.manualInput
-	m.suspendedInput = &draft
+	// Keep the user's own draft aside while a row editor temporarily uses the
+	// same panel, even when the link editor was already open.
+	if m.suspendedInput == nil {
+		draft := m.manualInput
+		m.suspendedInput = &draft
+	}
+	m.enqueueAdvOpen = true
+	m.enqueueFormSession++
+	m.enqueueFormError = nil
+	m.enqueueSuccess = ""
+	m.enqueueRepeatAllowed = false
+	m.enqueueOverridesOpen = true
 	m.manualInput = manualInput{enqueuePR: prRef(item.Repo, item.Number), enqueueOverridesOpen: true}
+	m.mu.Lock()
+	m.activePage = PageRuns
+	m.notification = nil
+	m.compactDetail = false
+	m.mu.Unlock()
 }
 
 type manualEnqueueForm struct {
@@ -73,6 +87,13 @@ func (m *Model) setManualReviewOpen(open bool) {
 	m.enqueueFormError = nil
 	m.enqueueSuccess = ""
 	m.enqueueRepeatAllowed = false
+	if open {
+		m.mu.Lock()
+		m.activePage = PageRuns
+		m.notification = nil
+		m.compactDetail = false
+		m.mu.Unlock()
+	}
 }
 
 func (m *Model) manualEnqueueEdited() {
@@ -182,12 +203,10 @@ func (f manualEnqueueForm) params() state.ReviewParams {
 
 // Only bare numbers depend on the selected repository. Keep this selection
 // with the draft, not the temporary row editor or the last visible account.
-func (m *Model) manualRepoChoices(cfg store.Config, raw string, busy bool) ([]api.WatchRepo, discoveryRead) {
+func (m *Model) manualRepoChoices(cfg store.Config, raw string) ([]api.WatchRepo, discoveryRead) {
 	if !isPositiveDigits(strings.TrimPrefix(raw, "#")) {
-		if !busy {
-			m.selectedEnqRepo, m.autoRepo, m.requireRepoChoice = "", false, false
-			m.manualRepoLogin, m.manualRepoQuery, m.pendingAutoRepo = "", "", ""
-		}
+		m.selectedEnqRepo, m.autoRepo, m.requireRepoChoice = "", false, false
+		m.manualRepoLogin, m.manualRepoQuery, m.pendingAutoRepo = "", "", ""
 		return nil, discoveryRead{}
 	}
 	repos, d := m.manualChoices(cfg)
@@ -199,9 +218,6 @@ func (m *Model) manualRepoChoices(cfg store.Config, raw string, busy bool) ([]ap
 	}
 	if login != "" {
 		m.manualRepoLogin = login
-	}
-	if busy {
-		return repos, d
 	}
 	// An unavailable shortcut must not be submittable. Retain the old name
 	// only as a guard: a new unique repository is not the same target.

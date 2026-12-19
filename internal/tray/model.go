@@ -23,9 +23,10 @@ import (
 
 const (
 	PageWorkbench = 0
-	PageRepos     = 1
-	PageTelemetry = 2
-	PageConfig    = 3
+	PageRuns      = 1
+	PageRepos     = 2
+	PageTelemetry = 3
+	PageConfig    = 4
 
 	ConfigSubModel   = 0
 	ConfigSubReview  = 1
@@ -35,7 +36,6 @@ const (
 
 	wbModeInbox = 0
 	wbModePRs   = 1
-	wbModeJobs  = 2
 )
 
 type Client interface {

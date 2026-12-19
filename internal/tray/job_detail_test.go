@@ -40,7 +40,7 @@ func jobsModel(t *testing.T, f *fakeClient) *Model {
 		m.fullDrafts[d.ID] = d
 		m.fullDraftKeys[d.ID] = fullDraftVersion(store.SummarizeDraft(d, false))
 	}
-	m.SetWBMode(wbModeJobs)
+	m.SetActivePage(PageRuns)
 	return m
 }
 
@@ -214,6 +214,10 @@ func TestPRRowClickReplacesPastedLinkEditor(t *testing.T) {
 	}
 	const pasted = "https://github.com/o/other/pull/9"
 	m.enqueuePR = pasted
+	v.Frame()
+	if err := v.Click(m.Text("navWorkbench")); err != nil {
+		t.Fatal(err)
+	}
 	v.Frame()
 	if err := v.Click(target.Title); err != nil {
 		t.Fatal(err)

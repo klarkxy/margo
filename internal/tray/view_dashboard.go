@@ -177,27 +177,37 @@ func (m *Model) queueAttempt(c *ui.Context, attempt engine.AttemptView, title st
 	}
 	meta := strings.Join(metaParts, " · ")
 
-	// The extra lines and the action slot are nil when this attempt has
-	// neither, so the row mounts no empty focus target and no empty action
-	// row.
-	hasExtra := title != "" || meta != "" || attemptError(attempt) || attemptPublicationVisible(attempt)
+	// Each run row carries three lines: status and number, title, then either
+	// the timing meta or a one-line failure summary.
+	failure := ""
+	if attemptError(attempt) {
+		ex := explainAttemptError(attempt)
+		failure = m.Text(ex.key)
+		if attempt.Error != "" {
+			failure += " · " + firstLine(m.attemptErrorText(attempt))
+		}
+	} else if publishFailed(attempt) {
+		failure = m.Text("autoPostFailed")
+		if attempt.Publish.Error != "" {
+			failure += " · " + firstLine(attempt.Publish.Error)
+		}
+	}
+	publicationOnly := failure == "" && meta == "" && attemptPublicationVisible(attempt)
+	hasExtra := title != "" || failure != "" || meta != "" || publicationOnly
 	var rest func()
 	if hasExtra {
 		rest = func() {
 			if title != "" {
 				ui.Text(c, title).FontSize(layoutBodySize).Bold().TextColor(pal.Text).MaxLines(1).Ellipsis("...")
 			}
-			if meta != "" {
+			switch {
+			case failure != "":
+				ui.Text(c, failure).FontSize(layoutMetaSize).Bold().TextColor(pal.Danger).MaxLines(1).Ellipsis("...")
+			case meta != "":
 				ui.Text(c, meta).FontSize(layoutMetaSize).TextColor(pal.TextDim).MaxLines(1).Ellipsis("...")
+			case publicationOnly:
+				m.attemptPublication(c, attempt)
 			}
-			if attemptError(attempt) {
-				ex := explainAttemptError(attempt)
-				ui.Text(c, m.Text(ex.key)).FontSize(layoutMetaSize).Bold().TextColor(pal.Danger).MaxLines(2).Ellipsis("...")
-				if attempt.Error != "" {
-					ui.Text(c, firstLine(m.attemptErrorText(attempt))).FontSize(layoutMetaSize).TextColor(pal.TextMuted).MaxLines(1).Ellipsis("...")
-				}
-			}
-			m.attemptPublication(c, attempt)
 		}
 	}
 	var actions func()
@@ -209,10 +219,10 @@ func (m *Model) queueAttempt(c *ui.Context, attempt engine.AttemptView, title st
 					m.Run(func(ctx context.Context) error { return m.Cancel(ctx, repo, number) })
 				}
 			case canRetry:
-				if uiButtonSmall(c, m.Text("retry"), btnQuiet).Shrink(0).Clicked() {
+				if uiButtonSmall(c, m.Text("jobRetryShort"), btnQuiet).Tooltip(m.Text("jobRetryOriginal")).Shrink(0).Clicked() {
 					m.runRetry(repo, number, attempt.ID)
 				}
-				if uiButtonSmall(c, m.Text("rerunCurrentConfig"), btnQuiet).Shrink(0).Clicked() {
+				if uiButtonSmall(c, m.Text("jobRerunShort"), btnQuiet).Tooltip(m.Text("jobRerunCurrent")).Shrink(0).Clicked() {
 					m.Run(func(ctx context.Context) error { return m.Enqueue(ctx, repo, number, "") })
 				}
 			}
@@ -221,7 +231,7 @@ func (m *Model) queueAttempt(c *ui.Context, attempt engine.AttemptView, title st
 	uiListRow(c, "qattempt:"+attempt.ID, rowState{
 		Selected: selected,
 		Busy:     attemptRunning(attempt),
-		Failed:   attemptError(attempt),
+		Failed:   failure != "",
 	}, func() { m.openJob(attempt) }, func() {
 		ui.Row(c).FillWidth().Gap(layoutRowGap).AlignItems(ui.Center).Children(func() {
 			uiBadge(c, attemptStatusText(m, attempt), attemptTone(attempt)).Tooltip(attempt.ID)
