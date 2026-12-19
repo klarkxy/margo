@@ -24,7 +24,7 @@
 | T13 审查默认值、调度额度与 PR 预览 | #227 | #260 | `6965bc5e` | `TestPRPreviewLiveSelectionAndLateRefresh`、`TestUIDefaultsPreviewOptIn`、`TestReviewLimitsAcrossTray` |
 | T14 发布身份、自动发布与通用偏好 | #228 | #252 | `1a1ae34c` | `TestStopAutoPostReenableRequiresFreshConfirmation`、`TestUIAccountTruthfulStop`、`TestPrefsLoadSaveRoundTripAndDefaultSystem` |
 | T15 用量概览与本机资源 | #229 | #255 | `b2aac884` | `TestUIUsageCoverageAndJump`、`TestTelemetryUsageScopeMixedOutcomes`、`TestTelemetryFreshnessStaleAndRecovery` |
-| T16 跨页回归、三语与最终交付 | #230 | 本 PR | 见本 PR 头提交 | `TestUIEndToEndNavigation`、`TestUIEndToEndAcceptance`、`TestUIEndToEndLocalesAndThemes`、`TestUIEndToEndNoSecretInLocalizedText` |
+| T16 跨页回归、三语与最终交付 | #230 | #262 | 本 PR 头提交 | `TestUIEndToEndNavigation`、`TestUIEndToEndAcceptance`、`TestUIEndToEndLocalesAndThemes`、`TestUIEndToEndNoSecretInLocalizedText` |
 
 ## 跨页验收脚本结果
 
