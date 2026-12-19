@@ -152,13 +152,21 @@ func (m *Model) publishFeedbackLocked(draftID string, posted *store.PostRecord) 
 }
 
 func (m *Model) publishDialogReceipt(confirm *publishConfirmation) (int64, string) {
+	id, url, _ := m.publishDialogFeedback(confirm)
+	return id, url
+}
+
+// publishDialogFeedback returns the receipt and warnings bound to one dialog
+// generation, so a partial failure keeps all three visible with its retry
+// action instead of leaking another draft's feedback into the panel.
+func (m *Model) publishDialogFeedback(confirm *publishConfirmation) (int64, string, []string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if confirm == nil || (confirm != m.confirmation && confirm != m.posting) {
-		return 0, ""
+		return 0, "", nil
 	}
 	result := m.publishFeedbackLocked(confirm.draftID, confirm.posted)
-	return result.ReviewID, result.HTMLURL
+	return result.ReviewID, result.HTMLURL, append([]string(nil), result.Warnings...)
 }
 
 func (m *Model) CancelPublish() {

@@ -53,6 +53,9 @@ func (m *Model) detail(c *ui.Context, allGroups, filtered []RepoGroup) {
 					if target.notice != "" {
 						ui.Text(c, m.Text(target.notice)).Bold().TextColor(pal.Text)
 					}
+					if target.errText != "" {
+						ui.Text(c, target.errText).FontSize(12).TextColor(pal.Danger).MaxLines(2).Ellipsis("...")
+					}
 					if item.Repo == "" {
 						ui.Text(c, prRef(target.repo, target.number)).FontSize(15).Bold().TextColor(pal.Text)
 						ui.Link(c, m.Text("openGitHub"), item.HTMLURL).TextColor(pal.Accent)
@@ -1043,7 +1046,11 @@ func (m *Model) publishDialog(c *ui.Context) {
 	}
 	title := m.Text(label)
 	if posting {
-		title = m.Text("publishingDraft")
+		if confirm.intentID != "" {
+			title = m.Text("reconcilingDraft")
+		} else {
+			title = m.Text("publishingDraft")
+		}
 	}
 	// The preview gets the remaining space; keep the panel and its actions
 	// inside the usable window at both normal and scaled display sizes.
@@ -1066,20 +1073,36 @@ func (m *Model) publishDialog(c *ui.Context) {
 				Gap(10).
 				Shrink(0).
 				Children(func() {
-					ui.Text(c, title).FontSize(15).Bold().TextColor(pal.Text)
+					ui.Text(c, title).FontSize(15).Bold().TextColor(pal.Text).Grow(1).Shrink(1).MinWidth(0).MaxLines(1).Ellipsis("...")
 				})
 
 			ui.Column(c).Grow(1).MinHeight(0).Padding(16).Gap(12).Children(func() {
-				ui.Row(c).Gap(10).AlignItems(ui.Center).Wrap().Shrink(0).Children(func() {
-					uiCodeChip(c, fmt.Sprintf("%s#%d", confirm.repo, confirm.number))
-					uiCodeChip(c, fmt.Sprintf(m.Text("publishHead"), head))
-					ui.Text(c, fmt.Sprintf(m.Text("keptCount"), confirm.kept, confirm.total)).FontSize(13).Bold().TextColor(pal.Text)
-				})
-				if confirm.login == "" {
-					ui.Text(c, m.Text("publishIdentityUnavailable")).FontSize(13).TextColor(pal.Danger)
-				} else {
-					ui.Text(c, fmt.Sprintf(m.Text("publishVerifiedAccount"), "@"+confirm.login)).FontSize(13).Bold().TextColor(pal.Text)
-				}
+				// The identity block binds the visible preview to one draft,
+				// head, account and selection before anything is posted.
+				ui.Column(c).
+					FillWidth().
+					Padding(10, 12).
+					Gap(6).
+					Background(pal.SurfaceMuted).
+					Border(1, pal.Border).
+					Shrink(0).
+					Children(func() {
+						ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Wrap().Children(func() {
+							uiCodeChip(c, fmt.Sprintf("%s#%d", confirm.repo, confirm.number))
+							uiCodeChip(c, fmt.Sprintf(m.Text("publishHead"), head))
+							ui.Text(c, fmt.Sprintf(m.Text("keptCount"), confirm.kept, confirm.total)).FontSize(13).Bold().TextColor(pal.Text)
+						})
+						if confirm.login == "" {
+							ui.Text(c, m.Text("publishIdentityUnavailable")).FontSize(13).TextColor(pal.Danger)
+						} else {
+							ui.Text(c, fmt.Sprintf(m.Text("publishVerifiedAccount"), "@"+confirm.login)).FontSize(13).Bold().TextColor(pal.Text)
+						}
+						idLine := fmt.Sprintf(m.Text("publishDraftID"), confirm.draftID)
+						if confirm.intentID != "" {
+							idLine += " · " + fmt.Sprintf(m.Text("publishIntentID"), confirm.intentID)
+						}
+						ui.Text(c, idLine).FontSize(12).TextColor(pal.TextDim).MaxLines(2).Ellipsis("...")
+					})
 				ui.Scroll(c).
 					Grow(1).
 					MinHeight(0).
@@ -1092,10 +1115,18 @@ func (m *Model) publishDialog(c *ui.Context) {
 					})
 
 				if err := m.ActionError(); err != nil {
-					ui.Text(c, firstLine(err.Error())).FontSize(13).Bold().TextColor(pal.Danger)
+					ui.Text(c, firstLine(err.Error())).FontSize(13).Bold().TextColor(pal.Danger).MaxLines(2).Ellipsis("...")
 				}
-				id, url := m.publishDialogReceipt(confirm)
+				id, url, warnings := m.publishDialogFeedback(confirm)
 				m.reviewReceiptLink(c, id, url)
+				if len(warnings) != 0 {
+					ui.Column(c).FillWidth().Gap(4).Shrink(0).Children(func() {
+						ui.Text(c, m.Text("warnings")).FontSize(12).Bold().TextColor(pal.Danger)
+						for _, warning := range warnings {
+							ui.Text(c, warning).FontSize(12).TextColor(pal.Text).MaxLines(2).Ellipsis("...")
+						}
+					})
+				}
 
 				ui.Row(c).Gap(10).AlignItems(ui.Center).Wrap().Shrink(0).Children(func() {
 					ui.Spacer(c)

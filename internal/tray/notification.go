@@ -20,6 +20,7 @@ type notificationDetail struct {
 	number  int
 	loading bool
 	notice  string
+	errText string
 	draft   *store.Draft
 	preview string
 	attempt *engine.AttemptView
@@ -98,6 +99,7 @@ func (m *Model) OpenNotification(ctx context.Context, event Event) {
 			if err != nil && !(errors.As(err, &apiErr) && apiErr.Status == http.StatusNotFound) &&
 				!errors.Is(err, store.ErrDraftNotFound) {
 				result.notice = "notificationLoadFailed"
+				result.errText = firstLine(err.Error())
 			}
 		}
 		m.mu.Lock()
