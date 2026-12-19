@@ -573,6 +573,9 @@ func (m *Model) reposPage(c *ui.Context) {
 				return
 			}
 
+			if m.repoShortcutQuery && m.repoTab != reposList {
+				m.clearRepoQuery()
+			}
 			ui.Column(c).Key("repos:body").FillWidth().Gap(16).IgnoreInput(!canSave).AccessDisabled(!canSave).Children(func() {
 				switch m.repoTab {
 				case reposScope:
