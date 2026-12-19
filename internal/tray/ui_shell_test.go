@@ -80,7 +80,7 @@ func TestUIShellSingleNavigation(t *testing.T) {
 
 	topLabels := []string{m.Text("navWorkbench"), m.Text("navRepos"), m.Text("subModel"), m.Text("navTelemetry"), m.Text("navConfig")}
 	settingsLabels := []string{m.Text("subReview"), m.Text("subPolling"), m.Text("subPublish"), m.Text("subUI")}
-	modelLabels := []string{m.Text("cfgProvSec"), m.Text("poolQuickPick")}
+	modelLabels := []string{m.Text("defaultModelSec"), m.Text("cfgProvSec"), m.Text("poolQuickPick")}
 
 	if err := view.Click(m.Text("navConfig")); err != nil {
 		t.Fatalf("open settings: %v", err)

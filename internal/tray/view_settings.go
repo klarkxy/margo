@@ -82,13 +82,16 @@ func (m *Model) settingsPage(c *ui.Context) {
 						case ConfigSubUI:
 							m.configSubUI(c, path, status, online, offlineLabel)
 						default:
-							if m.modelTab == modelsPools {
+							switch m.modelTab {
+							case modelsPools:
 								m.ensureProviderStatuses()
 								if notice := m.invalidModelSelectionNotice(); notice != "" {
 									ui.Text(c, notice).FontSize(12).Bold().TextColor(pal.Danger).MaxLines(3)
 								}
 								m.configModelPoolsSection(c, pal)
-							} else {
+							case modelsDefault:
+								m.configModelDefaultSection(c, pal)
+							default:
 								m.configSubModel(c)
 							}
 						}
@@ -175,19 +178,8 @@ func (m *Model) configSubModel(c *ui.Context) {
 		m.providerKeyGeneration++
 	}
 	statuses, statusErr := m.providerStateSnapshot()
-	providers := m.providerNames()
 	// Keep magpie first when present so it acts as the default gateway.
-	orderedProviders := make([]string, 0, len(providers))
-	for _, name := range providers {
-		if name == store.LocalMagpieProviderName {
-			orderedProviders = append(orderedProviders, name)
-		}
-	}
-	for _, name := range providers {
-		if name != store.LocalMagpieProviderName {
-			orderedProviders = append(orderedProviders, name)
-		}
-	}
+	orderedProviders := m.orderedProviderNames()
 
 	selection := strings.TrimSpace(m.cfgForm.Model)
 	selectionValid := selection != "" && validModelOrPoolSelectionLocal(m.cfgForm.Providers, m.cfgForm.Pools, statuses, m.cfgBase.AllowLocalMagpie, selection)
@@ -424,6 +416,7 @@ func (m *Model) configModelProviderDetail(c *ui.Context, pal palette, selectedNa
 	if m.providerDetailTarget != provCfg {
 		if m.providerDetailTarget.Name != selectedName {
 			m.providerDetailAdvanced = false
+			m.invalidateModelEditors()
 		}
 		m.clearProviderSecrets()
 		m.providerDetailTarget = provCfg
@@ -460,53 +453,42 @@ func (m *Model) configModelProviderDetail(c *ui.Context, pal palette, selectedNa
 			return
 		}
 
-		// Invalid legacy model notice (if current default model points to an unconfigured provider)
-		if selection != "" && !validModelOrPoolSelectionLocal(m.cfgForm.Providers, m.cfgForm.Pools, statuses, m.cfgBase.AllowLocalMagpie, selection) {
-			badProvider, _, err := llm.ParseModelSelection(selection)
-			if err != nil || badProvider == "" {
-				badProvider = "(invalid)"
-			}
-			ui.Column(c).FillWidth().Padding(8, 10, 8, 10).Gap(6).Background(pal.SurfaceMuted).Radius(6).Children(func() {
-				ui.Text(c, fmt.Sprintf(m.Text("invalidModelSelection"), selection, badProvider)).FontSize(12).Bold().TextColor(pal.Danger).MaxLines(3)
-				var fixCandidates []string
-				for _, provider := range m.cfgForm.Providers {
-					m.ensureProviderModels(provider.Name, false)
-					models, _, _ := m.providerModelsSnapshot(provider.Name)
-					for _, model := range models {
-						if model.ID == selection {
-							fixCandidates = append(fixCandidates, llm.FormatModelSelection(provider.Name, selection))
-						}
-					}
-				}
-				if len(fixCandidates) > 0 {
-					ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(8).Children(func() {
-						for _, fixed := range fixCandidates {
-							fixed := fixed
-							if uiButtonSmall(c, fmt.Sprintf(m.Text("fixModelSelection"), fixed), btnPrimary).Clicked() {
-								m.cfgForm.Model = fixed
-								m.stageConfigEdit()
-							}
-						}
-					})
-				}
-			})
-		}
+		m.renderInvalidModelSelection(c, pal, selection, statuses)
 
-		// Step 1: Gateway & API Key
+		// Step 1: Gateway & API Key. Ready connections stay folded to one
+		// summary line; a missing credential, key failure or pending target
+		// opens the editor automatically.
+		failure := m.providerKeyFailure(selectedName)
+		keyUsable := status.KeySource == "keyring" || status.KeySource == "env"
+		statusReady := m.providerStatusReady()
+		connectionReady := status.KeySource == "keyring" || status.KeySource == "env" || status.KeySource == "magpie"
+		targetApplied := provIdx < 0 || m.providerTargetApplied(provCfg)
+		connectionError := (statusReady && !connectionReady) || failure != "" || status.KeyStoreError != "" || !targetApplied ||
+			m.providerKeyEditing[selectedName] || (status.KeySource == "none" && status.APIKeyEnv != "" && !status.EnvSet) ||
+			m.hasConfigFieldError(urlFieldKey)
+		connectionExpanded := connectionError || m.providerDetailAdvanced
 		ui.Column(c).FillWidth().Padding(10, 12, 10, 12).Gap(8).Background(pal.SurfaceMuted).Radius(6).Children(func() {
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
 				ui.Text(c, m.Text("providerStepGateway")).FontSize(12).Bold().TextColor(pal.TextMuted)
-				if builtin {
-					ui.Spacer(c)
-					if uiDisclosure(c, m.Text("advancedToggle"), m.providerDetailAdvanced).Clicked() {
-						m.providerDetailAdvanced = !m.providerDetailAdvanced
-					}
+				ui.Spacer(c)
+				// Errors own the expanded state; only a ready connection exposes
+				// the collapse toggle, so clicking it can never wedge it open.
+				if !connectionError && uiDisclosure(c, m.Text("advancedToggle"), connectionExpanded).Clicked() {
+					m.providerDetailAdvanced = !m.providerDetailAdvanced
 				}
 			})
-			if builtin && !m.providerDetailAdvanced {
+			if !connectionExpanded {
 				clearURLFocus()
-				ui.Text(c, provCfg.BaseURL).FontSize(13).TextColor(pal.Text)
-			} else if provIdx >= 0 {
+				baseURL := strings.TrimSpace(provCfg.BaseURL)
+				if baseURL == "" {
+					baseURL = strings.TrimSpace(status.BaseURL)
+				}
+				if baseURL != "" {
+					ui.Text(c, baseURL).FontSize(13).TextColor(pal.Text).MaxLines(1).Ellipsis("...")
+				}
+				return
+			}
+			if provIdx >= 0 {
 				urlPlaceholder := "https://api.openai.com/v1"
 				if selectedName == store.LocalMagpieProviderName {
 					urlPlaceholder = orDefault(status.BaseURL, "http://127.0.0.1:3425")
@@ -546,12 +528,10 @@ func (m *Model) configModelProviderDetail(c *ui.Context, pal palette, selectedNa
 				})
 			}
 
-			failure := m.providerKeyFailure(selectedName)
 			if provIdx >= 0 && (status.KeySource != "magpie" || failure != "") {
-				usable := status.KeySource == "keyring" || status.KeySource == "env"
-				if !m.providerTargetApplied(m.cfgForm.Providers[provIdx]) {
+				if !targetApplied {
 					ui.Text(c, m.Text("providerApplyTarget")).FontSize(12).TextColor(pal.TextMuted)
-				} else if usable && !m.providerKeyEditing[selectedName] && failure == "" {
+				} else if keyUsable && !m.providerKeyEditing[selectedName] && failure == "" {
 					ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
 						if status.KeySource == "keyring" {
 							ui.Text(c, m.Text("providerAPIKey")).FontSize(12).Bold().TextColor(pal.TextMuted)
@@ -575,7 +555,7 @@ func (m *Model) configModelProviderDetail(c *ui.Context, pal palette, selectedNa
 						if uiButtonSmall(c, m.Text("save"), btnPrimary).Disabled(strings.TrimSpace(keyValue) == "").Clicked() {
 							m.saveProviderKey(selectedName, keyValue)
 						}
-						if usable && uiButtonSmall(c, m.Text("cancel"), btnSecondary).Clicked() {
+						if keyUsable && uiButtonSmall(c, m.Text("cancel"), btnSecondary).Clicked() {
 							m.clearProviderSecrets()
 							m.recordProviderKeyFailure(selectedName, "")
 						}
@@ -591,97 +571,35 @@ func (m *Model) configModelProviderDetail(c *ui.Context, pal palette, selectedNa
 			}
 		})
 
-		// Step 2: Fetch Models, Choose Model & Protocol
-		m.ensureProviderModels(selectedName, false)
-		models, modelsErr, loading := m.providerModelsSnapshot(selectedName)
-		options := make([]string, 0, len(models))
-		for _, model := range models {
-			options = append(options, model.ID)
-		}
+		// Step 2: The shared single model editor, scoped to this provider.
 		target := "provider-detail:" + selectedName
-		currentForProvider := ""
-		currentSelectionForProvider := ""
-		if isDefaultProvider {
-			currentForProvider = defaultModelID
-			if currentForProvider != "" {
-				currentSelectionForProvider = llm.FormatModelSelection(selectedName, currentForProvider)
-			}
-		}
-		if prev, ok := m.modelPickerText[target+":current"]; !ok || prev != currentSelectionForProvider {
-			m.modelPickerText[target+":current"] = currentSelectionForProvider
-			m.modelPickerText[target] = currentForProvider
-			m.modelPickerText[target+":manual"] = currentForProvider
-		}
-		choice := m.modelPickerText[target]
 		applyDefault := func(next string) {
 			m.cfgForm.Model = next
 			m.stageConfigEdit()
 		}
-
+		showDefault := isDefaultProvider && !store.IsPoolSyntax(selection)
+		var editor *modelEditorState
 		ui.Column(c).FillWidth().Padding(10, 12, 10, 12).Gap(8).Background(pal.SurfaceMuted).Radius(6).Children(func() {
-			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
 				ui.Text(c, m.Text("providerStepModel")).FontSize(12).Bold().TextColor(pal.TextMuted)
-				ui.Spacer(c)
-				if uiButtonSmall(c, m.Text("providerFetchModels"), btnSecondary).Clicked() {
-					m.ensureProviderModels(selectedName, true)
-				}
-			})
-
-			if len(options) > 0 {
-				box := ui.Combobox(c, &choice, options).FillWidth().Label(m.Text("modelID"))
-				m.modelPickerText[target] = choice
-				if box.Changed() && strings.TrimSpace(choice) != "" {
-					m.chooseModel(target, selectedName, choice, applyDefault)
-				}
-			} else if loading {
-				ui.Text(c, m.Text("modelLoading")).FontSize(12).TextColor(pal.TextMuted)
-			}
-			if !loading && modelsErr != nil {
-				ui.Text(c, m.friendlyModelsError(modelsErr)).FontSize(12).TextColor(pal.Danger).MaxLines(2)
-			}
-			if len(options) > 0 {
-				ui.Text(c, m.Text("manualModelInputHint")).FontSize(12).TextColor(pal.TextMuted)
-			}
-			manualKey := target + ":manual"
-			manual := m.modelPickerText[manualKey]
-			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-				field := uiField(c, "", &manual, "model-id")
-				if field.Changed() {
-					m.modelPickerText[manualKey] = manual
-				}
-				btnVar := btnPrimary
-				if len(options) > 0 {
-					btnVar = btnSecondary
-				}
-				if uiButtonSmall(c, m.Text("providerSetDefaultModel"), btnVar).Clicked() && strings.TrimSpace(manual) != "" {
-					m.chooseModel(target, selectedName, manual, applyDefault)
-				}
-			})
-
-			if isDefaultProvider && defaultModelID != "" {
-				label := "providerActiveModel"
-				if m.cfgForm.Model != m.cfgBase.Model {
-					label = "cfgPendingDefault"
-				}
-				info := fmt.Sprintf(m.Text(label), selectedName+" / "+defaultModelID)
-				for _, model := range models {
-					if model.ID == defaultModelID && model.ContextWindow > 0 {
-						info += " · " + fmt.Sprintf(m.Text("modelContextWindow"), model.ContextWindow)
-						break
+				if showDefault {
+					if m.cfgForm.Model != m.cfgBase.Model {
+						uiBadge(c, m.Text("cfgPendingConfigTag"), toneWarning)
+					} else {
+						uiBadge(c, m.Text("providerDefaultTag"), toneAccent)
 					}
 				}
-				ui.Text(c, info).FontSize(12).Bold().TextColor(pal.Success)
-			}
-
+			})
+			editor = m.modelSelectionEditor(c, pal, target, selectedName, selection, false, applyDefault)
 		})
 
 		// Step 3: Protocol Overrides
-		activeModelForOverride := currentForProvider
-		if activeModelForOverride == "" {
-			activeModelForOverride = strings.TrimSpace(choice)
+		activeModelForOverride := ""
+		if editor != nil {
+			activeModelForOverride = strings.TrimSpace(editor.text)
 		}
-		if activeModelForOverride == "" {
-			activeModelForOverride = strings.TrimSpace(m.modelPickerText[target+":manual"])
+		if activeModelForOverride == "" && showDefault {
+			activeModelForOverride = defaultModelID
 		}
 		override := m.getModelProtocolOverride(llm.FormatModelSelection(selectedName, activeModelForOverride), activeModelForOverride)
 		var otherOverrides []string
@@ -721,13 +639,7 @@ func (m *Model) configModelProviderDetail(c *ui.Context, pal palette, selectedNa
 		}
 
 		// Step 4: Compact Connectivity Probe
-		probeModelID := currentForProvider
-		if probeModelID == "" {
-			probeModelID = strings.TrimSpace(choice)
-		}
-		if probeModelID == "" {
-			probeModelID = strings.TrimSpace(m.modelPickerText[target+":manual"])
-		}
+		probeModelID := activeModelForOverride
 		if probeModelID != "" {
 			effectiveProto := provCfg.Protocol
 			if override := m.getModelProtocolOverride(llm.FormatModelSelection(selectedName, probeModelID), probeModelID); override != "" {

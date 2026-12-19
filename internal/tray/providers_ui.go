@@ -627,6 +627,10 @@ func (m *Model) chooseModel(target, provider, modelID string, apply func(string)
 	delete(m.modelPickerText, target+":manual")
 	m.modelPickerText[target+":provider"] = provider
 	m.modelPickerText[target+":current"] = selection
+	if st := m.modelEditors[target]; st != nil {
+		st.source = provider
+		st.text = modelID
+	}
 }
 
 func (m *Model) modelPicker(c *ui.Context, target, current string, compact bool, apply func(string)) {

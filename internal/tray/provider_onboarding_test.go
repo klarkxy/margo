@@ -231,9 +231,12 @@ func TestProviderOnboardingEditSavedAddress(t *testing.T) {
 	view := ui.NewTester(m.View, 1180, 1100)
 	view.Frame()
 	waitPhaseB(t, m.providerStatusReady)
-	clickOnboarding(t, view, m.Text("advancedToggle"))
+	view.Frame()
 	if !view.HasText(m.Text("providerKeyEnvName")) {
-		t.Fatal("expected editable environment reference")
+		t.Fatal("missing credential should auto-expand the editable environment reference")
+	}
+	if _, ok := view.AccessByRole(ui.RoleDisclosure, m.Text("advancedToggle")); ok {
+		t.Fatal("automatic error expansion must not expose a collapse toggle")
 	}
 	clickTestFieldPlaceholder(t, view, "https://api.openai.com/v1")
 	view.Key(ui.Cmd, ui.KeyA)

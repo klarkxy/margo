@@ -199,9 +199,17 @@ func TestWorkbenchShots(t *testing.T) {
 	}
 	shot("routes", 1180, 760)
 	m.navigate(navModels)
+	shot("default-model", 1180, 760)
+	shot("default-model-compact", 480, 750)
+	shot("default-model-narrow", 360, 550)
+	m.modelTab = modelsProviders
 	shot("providers", 1180, 760)
+	shot("providers-compact", 480, 750)
+	shot("providers-narrow", 360, 550)
 	m.modelTab = modelsPools
 	shot("pools", 1180, 760)
+	shot("pools-compact", 480, 750)
+	shot("pools-narrow", 360, 550)
 	m.navigate(navTelemetry)
 
 	shot("usage", 1180, 760)
@@ -526,4 +534,41 @@ func TestWorkbenchShots(t *testing.T) {
 		shellShot("shell-status-details-open-480x750", smHealth, 480, 750, false)
 		shellShot("shell-status-details-360x550", smHealth, 360, 550, false)
 	}
+
+	// Default-model empty and pool states at wide and narrow sizes.
+	emptyClient := &fakeClient{status: status, cfg: store.DefaultConfig(), hasCfg: true}
+	m = NewModel(emptyClient)
+	m.SetWindowVisible(true)
+	m.WindowControls = &WindowControls{Close: func() {}, Minimize: func() {}, ToggleMaximize: func() {}}
+	m.SetActivePage(PageConfig)
+	m.SetConfigSubPage(ConfigSubModel)
+	m.modelTab = modelsDefault
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	m.syncConfigFormUI()
+	saveState("default-model-empty-1180x760", 1180, 760)
+	saveState("default-model-empty-360x550", 360, 550)
+	poolCfg := store.DefaultConfig()
+	poolCfg.Providers = []store.ProviderConfig{{Name: "magpie", Protocol: llm.ProtocolOpenAIResponses, BaseURL: "http://127.0.0.1:3425/v1"}}
+	poolCfg.Pools = map[string]store.PoolConfig{"daily": {Strategy: store.PoolStrategyFailover, Models: []string{"magpie/model-a"}}}
+	poolCfg.Model = "@daily"
+	poolClient := &fakeClient{
+		status: status, cfg: poolCfg, hasCfg: true,
+		providerStatuses: []api.ProviderStatus{{Name: "magpie", Protocol: llm.ProtocolOpenAIResponses, BaseURL: "http://127.0.0.1:3425/v1", KeySource: "magpie"}},
+		providerModels:   map[string][]llm.ProviderModel{"magpie": {{ID: "model-a"}}},
+	}
+	m = NewModel(poolClient)
+	m.SetWindowVisible(true)
+	m.WindowControls = &WindowControls{Close: func() {}, Minimize: func() {}, ToggleMaximize: func() {}}
+	m.SetActivePage(PageConfig)
+	m.SetConfigSubPage(ConfigSubModel)
+	m.modelTab = modelsDefault
+	if _, err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	m.syncConfigFormUI()
+	saveState("default-model-pool-1180x760", 1180, 760)
+	saveState("default-model-pool-480x750", 480, 750)
+	saveState("default-model-pool-360x550", 360, 550)
 }
