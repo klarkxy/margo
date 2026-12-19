@@ -225,10 +225,25 @@ func TestNavigatingAwayFromFocusedCfgFieldKeepsDraft(t *testing.T) {
 	if err := view.Click(m.Text("cfgApplyChanges")); err != nil {
 		t.Fatalf("apply draft: %v", err)
 	}
-	select {
-	case <-redraw:
-	case <-time.After(time.Second):
-		t.Fatal("explicit Apply did not finish")
+	// Provider status can redraw the repositories page while the save is
+	// still running, so wait until the explicit Apply has finished.
+	deadline := time.After(time.Second)
+	for {
+		select {
+		case <-redraw:
+			if m.configSaveInFlight() {
+				continue
+			}
+			f.mu.Lock()
+			calls := f.saveCalls
+			f.mu.Unlock()
+			if calls != 1 {
+				t.Fatalf("explicit Apply saveCalls=%d, want 1", calls)
+			}
+		case <-deadline:
+			t.Fatal("explicit Apply did not finish")
+		}
+		break
 	}
 	view.Frame()
 	if !view.HasText(m.Text("cfgApplied")) {
