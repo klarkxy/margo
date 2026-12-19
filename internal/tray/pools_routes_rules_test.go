@@ -523,7 +523,9 @@ func TestUIRulesInlineNoticesAndPeopleDraftPreservation(t *testing.T) {
 			Name: "bad-pattern", Repos: []string{"/work/app", "org/["}, Authors: []string{"MEMBER"}, Model: "p/route",
 		}},
 	}
-	m := NewModel(&fakeClient{})
+	// Keep the async provider-model refresh on the same status and config so
+	// opening the person model picker cannot relabel or reset the fixture.
+	m := NewModel(&fakeClient{status: api.Status{Language: "en", APIVersion: api.APIVersion}, cfg: cfg, hasCfg: true})
 	m.cfgBase, m.cfgForm, m.cfgFormInit = cfg, newConfigForm(cfg), true
 	m.status.Language = "en"
 	m.providerStatusLoaded = true

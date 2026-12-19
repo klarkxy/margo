@@ -71,6 +71,15 @@
 
 人工抽查了 `review.png`、`list.png`、`compact.png`、`discovery-ja.png`、`inventory-narrow-360x550.png`、`publish.png`、`usage.png`、`start.png`：导航、操作按钮与底栏均在窗口内，日文和英文文案显示完整，窄窗没有横向截断。其余截图由基线用例的边界断言（`baselineNoOverflow`、各响应式测试）覆盖。
 
+## 远端 Windows 失败复现与稳定化
+
+首轮 PR 的 Windows CI 在 `internal/tray` 报出 3 个失败，均已在本地定向复现并修复：
+
+- `TestUIEndToEndLocalesAndThemes/zh/usage`：用量页“更新于 %s”来自 `panelFreshness.lastSuccess` 的 `time.Now()`，浅色与深色两次独立渲染跨秒时文本不同。现在测试把指标与性能面板的刷新时间固定到确定值，并显式断言该本地化时间文本可见，保留时间内容断言而不依赖运行时刻。同时 `TestUIEndToEndNoSecretInLocalizedText` 在创建模型前预置模拟密钥，避免初始化后写入共享 map 的时序问题。
+- `TestUIRulesInlineNoticesAndPeopleDraftPreservation`：夹具用空 `fakeClient` 手工注入配置并把状态语言设为英文，打开人员模型选择器会触发 `ensureProviderModels` 的异步 `Refresh`，把状态语言重置为空并排入默认配置，导致点击过程中页面文案与布局变化、`@heavy` 按钮点击落空。现在夹具的模拟客户端返回同一语言与配置，异步刷新保持幂等。修复前在 `GOMAXPROCS=1` 下重复 200 次可复现失败，修复后重复 250 次通过。
+- `TestNavigatingAwayFromFocusedCfgFieldKeepsDraft`：测试点击应用后等待首个 Redraw，仓库页的 provider 状态加载也会触发 Redraw，可能在保存完成前提前唤醒，渲染时尚未显示“更改已应用”。现在等待 `configSaveInFlight` 结束且保存调用计数为 1 后再检查状态（沿用 `7709a99` 对修复保存用例的稳定化方式）。修复前在 `GOMAXPROCS=1` 下重复 400 次出现大量失败，修复后重复 250 次通过。
+- `TestUIEndToEndNavigation` 中“全部 PR”倒序列表首行的注释已明确为目标 PR #13。
+
 ## 验证命令与结果
 
 在 Windows 原生环境、当前分支基于 `ef9e3388` 执行：
@@ -79,8 +88,11 @@
 | --- | --- |
 | `go test -count=1 ./internal/tray -run '^(TestViewRenderStates|TestSectionNavigationRestoresTabsAndHonorsShortcuts|TestWorkbenchSidebarRestoresDraggedWidthAfterResize|TestPublishPreviewActionsFitAtWideAndScaledCompactSizes|TestModelSettingsProviderPaneRespondsToWindowWidth|TestRunPreviewKeyboardAndLocales|TestUIEndToEnd.*)$'` | 通过 |
 | `go test -count=1 ./internal/tray -list 'TestUIEndToEnd'` | 输出 `TestUIEndToEndNavigation`、`TestUIEndToEndAcceptance`、`TestUIEndToEndLocalesAndThemes`、`TestUIEndToEndNoSecretInLocalizedText` |
-| `go test -count=1 ./internal/tray ./cmd/margo-tray` | 通过（14.2s、1.0s） |
-| `go test -count=1 ./internal`（仓库规范检查） | 通过 |
+| `go test -count=3 ./internal/tray` | 通过（53.5s） |
+| `GOMAXPROCS=1 go test -count=250 ./internal/tray -run '^TestUIRulesInlineNoticesAndPeopleDraftPreservation$'` | 通过 |
+| `GOMAXPROCS=1 go test -count=250 ./internal/tray -run '^TestNavigatingAwayFromFocusedCfgFieldKeepsDraft$'` | 通过 |
+| `GOMAXPROCS=1 go test -count=10 ./internal/tray -run '^TestUIEndToEndLocalesAndThemes$'` | 通过 |
+| `go test -count=1 ./...` | 除 `internal/tools` 一个权限用例外全部包通过，`internal/tray` 通过（26.7s）；`internal/tools` 的 `TestSecureJoinBlocksSymlinkUnderUnicodeLowByteDir` 因本机 Windows 无创建符号链接权限失败（`A required privilege is not held by the client`），与本次改动无关 |
 | `go vet ./internal/... ./cmd/margo/...` | 通过 |
 | `GOOS=windows GOARCH=amd64 go vet ./internal/source/... ./cmd/margo-tray/...` | 通过 |
 | `gofmt -l internal cmd` | 无输出 |
@@ -91,6 +103,6 @@
 
 - 真实 Windows 系统级交互：100%、125%、150%、200% DPI 缩放，窗口拖动与 Snap、最小化、隐藏后重新打开、系统菜单、托盘图标与通知、系统凭据库读写均未在真实桌面上验证；本次证据来自原生 MyGo 渲染的离屏测试与截图，不能替代系统级验证。
 - Linux GTK 托盘相关行为未在本机验证。
-- `go test -race` 未在本机执行：当前 Windows 环境 `CGO_ENABLED=0` 且未安装 gcc，Go 报 `-race requires cgo`；本次改动只新增测试文件，未改动并发实现。项目 CI 的 Linux `check` 作业会执行 `go test -race -count=1 -covermode=atomic -coverprofile=coverage.out ./...`。
-- 未在本机运行全量 `go test -count=1 ./...`：按任务约定验证范围限定为改动的 `internal/tray`、`cmd/margo-tray` 与 `internal`，完整全量矩阵由 CI 的 Windows 作业执行。
+- `go test -race` 未在本机执行：当前 Windows 环境 `CGO_ENABLED=0` 且未安装 gcc，Go 报 `-race requires cgo`；本次改动只涉及测试文件，未改动并发实现。项目 CI 的 Linux `check` 作业会执行 `go test -race -count=1 -covermode=atomic -coverprofile=coverage.out ./...`。
+- 本机完整 `go test -count=1 ./...` 的 `internal/tools` 符号链接用例受本机权限限制失败，需由远端 Windows CI 复核完整矩阵。
 - 所有验证使用模拟客户端与模拟数据，未向真实 GitHub 发起审查或发布。

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
@@ -19,6 +20,11 @@ import (
 // Tests reuse it to walk the whole navigation and publishing surface without
 // touching a real service.
 func uiEndToEndFixture(t *testing.T, lang string, withDraft bool) (*Model, *fakeClient, *ui.Tester) {
+	t.Helper()
+	return uiEndToEndFixtureWithKeys(t, lang, withDraft, nil)
+}
+
+func uiEndToEndFixtureWithKeys(t *testing.T, lang string, withDraft bool, storedKeys map[string]string) (*Model, *fakeClient, *ui.Tester) {
 	t.Helper()
 	cfg := store.DefaultConfig()
 	cfg.Model = "svc/m1"
@@ -42,8 +48,9 @@ func uiEndToEndFixture(t *testing.T, lang string, withDraft bool) (*Model, *fake
 	}
 	f := &fakeClient{
 		status: status, cfg: cfg, hasCfg: true,
-		prs:    []engine.PRView{a, b},
-		drafts: drafts,
+		prs:          []engine.PRView{a, b},
+		drafts:       drafts,
+		providerKeys: storedKeys,
 		providerStatuses: []api.ProviderStatus{{
 			Name: "svc", Protocol: llm.ProtocolOpenAIResponses, BaseURL: cfg.Providers[0].BaseURL, KeySource: "keyring",
 		}},
@@ -134,9 +141,9 @@ func TestUIEndToEndNavigation(t *testing.T) {
 				t.Fatalf("staged edit lost across pages: concurrency=%q dirty=%v", m.cfgForm.Concurrency, m.cfgDirty)
 			}
 
-			// Reviews: select the first PR in the All PRs list, then return to
-			// the remembered scheduling subpage and open PR preview on the
-			// review defaults subpage.
+			// Reviews: select PR #13 (b, the first row under the reversed All PRs
+			// order), then return to the remembered scheduling subpage and open
+			// PR preview on the review defaults subpage.
 			click(m.Text("navWorkbench"))
 			if m.destination() != navReviews {
 				t.Fatalf("reviews destination = %d", m.destination())
@@ -336,6 +343,13 @@ func TestUIEndToEndLocalesAndThemes(t *testing.T) {
 				var texts [2][]string
 				for i, dark := range []bool{false, true} {
 					m, _, _ := uiEndToEndFixture(t, lang, false)
+					// Pin the panel freshness clock so the usage timestamp is exact
+					// and comparable across the two theme renders.
+					fixed := time.Date(2026, 12, 19, 12, 0, 0, 0, time.Local)
+					m.mu.Lock()
+					m.refresh.metrics.lastSuccess = fixed
+					m.refresh.perf.lastSuccess = fixed
+					m.mu.Unlock()
 					m.navigate(d.dest)
 					var got palette
 					v := ui.NewTesterWith(func(c *ui.Context) {
@@ -346,6 +360,11 @@ func TestUIEndToEndLocalesAndThemes(t *testing.T) {
 					for _, key := range d.marks {
 						if !v.HasText(m.Text(key)) {
 							t.Fatalf("%s %s dark=%v missing %q (%q): %q", lang, d.name, dark, key, m.Text(key), v.Texts())
+						}
+					}
+					if d.dest == navTelemetry {
+						if want := fmt.Sprintf(m.Text("uRefreshedAt"), fixed.Local().Format("15:04:05")); !v.HasText(want) {
+							t.Fatalf("%s %s dark=%v missing pinned freshness %q: %q", lang, d.name, dark, want, v.Texts())
 						}
 					}
 					palettes[i] = got
@@ -367,8 +386,7 @@ func TestUIEndToEndLocalesAndThemes(t *testing.T) {
 func TestUIEndToEndNoSecretInLocalizedText(t *testing.T) {
 	const secret = "test-placeholder-credential-7f3a9c"
 	for _, lang := range baselineLanguages {
-		m, f, v := uiEndToEndFixture(t, lang, true)
-		f.providerKeys = map[string]string{"svc": secret}
+		m, _, v := uiEndToEndFixtureWithKeys(t, lang, true, map[string]string{"svc": secret})
 		for _, dest := range []int{navReviews, navRuns, navRepositories, navModels, navTelemetry, navSettings} {
 			m.navigate(dest)
 			v.Frame()
