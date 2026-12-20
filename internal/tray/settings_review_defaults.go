@@ -201,7 +201,7 @@ func (m *Model) configActionBarSlot(c *ui.Context, ready, dirty, canSave bool, s
 			m.configChangeList(c, fields, canSave && !m.configSaveInFlight())
 		}
 		ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
-			if width, _ := c.Size(); width < 420 {
+			if width, _ := c.Size(); width < 600 {
 				ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
 					if len(fields) > 0 && uiDisclosure(c, fmt.Sprintf(m.Text("cfgChangeCount"), len(fields)), m.changesOpen).Clicked() {
 						m.changesOpen = !m.changesOpen
@@ -228,30 +228,9 @@ func (m *Model) configActionBarSlot(c *ui.Context, ready, dirty, canSave bool, s
 }
 
 func (m *Model) configChangeList(c *ui.Context, fields []string, editable bool) {
-	colors := pal(c)
 	_, height := c.Size()
-	base := newConfigForm(m.cfgBase)
-	var undo func()
-	var key string
-	ui.Scroll(c).Key("settings:change-list").FillWidth().Height(min(height/4, float32(min(len(fields), 3))*56)).Children(func() {
-		ui.Column(c).FillWidth().Gap(6).Children(func() {
-			for _, field := range fields {
-				change := m.configChange(field, &base)
-				ui.Row(c).Key("change:"+field).FillWidth().Padding(6, 10).Gap(8).AlignItems(ui.Center).Background(colors.SurfaceMuted).Radius(6).Children(func() {
-					ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-						ui.Text(c, change.label()).FontSize(12).Bold().TextColor(colors.Text)
-						ui.Text(c, change.from+" → "+change.to).FontSize(12).TextColor(colors.TextMuted)
-					})
-					if uiButtonSmall(c, m.Text("cfgRevertOne"), btnSecondary).Label(m.Text("cfgRevertOne") + " · " + change.label()).Disabled(!editable || change.undo == nil).Clicked() {
-						undo, key = change.undo, field
-					}
-				})
-			}
-		})
+	groups := m.changeImpact(fields)
+	ui.Scroll(c).Key("settings:change-list").FillWidth().Height(min(height/4, float32(min(len(fields), 3))*56+60)).Children(func() {
+		ui.Column(c).FillWidth().Padding(0, 12, 0, 0).Gap(6).Children(func() { m.renderImpact(c, groups, editable) })
 	})
-	if undo != nil {
-		undo()
-		m.cfgForm.clearEmptyLimit(key)
-		m.stageConfigEdit()
-	}
 }
