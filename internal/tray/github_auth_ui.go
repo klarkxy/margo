@@ -68,6 +68,7 @@ func (m *Model) syncConfigAfterGitHubMutation(ctx context.Context) {
 	snap, err := m.client.Config(ctx)
 	m.mu.Lock()
 	m.cfgGen++
+	m.clearDiscoveryLocked()
 	if m.applyConfigReadLocked(snap, err, nil) {
 		m.cfgSaveTip = ""
 		m.cfgApplyErr = nil

@@ -30,6 +30,13 @@ func (m *Model) discoverySnapshot() discoveryRead {
 	return m.discovery
 }
 
+func (m *Model) clearDiscoveryLocked() {
+	m.discovery = discoveryRead{updating: true, inventory: api.WatchInventory{State: "loading"}}
+	m.rediscovery = api.WatchRefresh{}
+	m.status.RepoAccess = nil
+	m.status.WatchedRepos = nil
+}
+
 func missingWatchRoute(err error) bool {
 	var e *api.Error
 	return errors.As(err, &e) && e.Status == http.StatusNotFound

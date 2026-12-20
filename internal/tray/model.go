@@ -712,6 +712,11 @@ func (m *Model) Refresh(ctx context.Context) ([]Event, error) {
 			m.configNotices = effSnap.Notices
 		}
 	}
+	// Config and inventory reads can straddle an account switch.
+	active, login := m.configSnap.ActiveGitHubUser, m.discovery.inventory.Login
+	if fetchInventory && (cfgGen != m.cfgGen || active != "" && login != "" && !strings.EqualFold(active, login)) {
+		m.clearDiscoveryLocked()
+	}
 	if fetchDetails {
 		m.refresh.metrics.record(metricsErr)
 		if metricsErr == nil {

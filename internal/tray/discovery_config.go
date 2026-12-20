@@ -9,6 +9,18 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
+type ownerInputError struct {
+	index int
+	login string
+}
+
+func (e ownerInputError) Error() string {
+	if strings.HasPrefix(e.login, "@") {
+		return fmt.Sprintf("watch.owners[%d]: remove the @ prefix", e.index)
+	}
+	return fmt.Sprintf("watch.owners[%d]: expected one GitHub login", e.index)
+}
+
 // Owner separators belong to this editor only. Config files contain one
 // login per element; generic route and author CSV syntax is not changed.
 func parseWatchOwners(raw string) (owners, duplicates []string, err error) {
@@ -21,12 +33,9 @@ func parseWatchOwners(raw string) (owners, duplicates []string, err error) {
 		login := strings.TrimSpace(s)
 		if !store.ValidOwner(login) {
 			// Retain valid logins on either side of an incomplete token for
-			// the path hint only. watchInputs still rejects the entire write.
+			// display. watchInputs still rejects the entire write.
 			if err == nil {
-				err = fmt.Errorf("watch.owners[%d]: expected one GitHub login", i)
-				if strings.HasPrefix(login, "@") {
-					err = fmt.Errorf("watch.owners[%d]: remove the @ prefix", i)
-				}
+				err = ownerInputError{i, login}
 			}
 			continue
 		}
@@ -93,7 +102,8 @@ func parseAuthorRoles(raw string) ([]string, string) {
 
 func (m *Model) ownerField(c *ui.Context, pal palette) {
 	f := &m.cfgForm
-	ui.Text(c, m.Text("cfgOwners")).FontSize(12).Bold().TextColor(pal.TextMuted)
+	ui.Text(c, m.Text("cfgOwners")).FontSize(14).Bold().TextColor(pal.Text)
+	ui.Text(c, m.Text("cfgOwnersHint")).FontSize(12).TextColor(pal.TextMuted)
 	ownersInput := ui.TextAreaBase(c, &f.WatchOwners).FillWidth().Height(52).Padding(8).Background(pal.Surface).Border(1, pal.BorderStrong).Radius(6).Placeholder("org-or-user").FontSize(13).TextColor(pal.Text)
 	m.focusConfigEditor("watch.owners", ownersInput)
 	if ownersInput.Changed() {
@@ -101,8 +111,12 @@ func (m *Model) ownerField(c *ui.Context, pal palette) {
 		m.stageConfigEdit()
 	}
 	owners, duplicates, err := parseWatchOwners(f.WatchOwners)
-	if err != nil {
-		ui.Text(c, err.Error()).FontSize(12).TextColor(pal.Danger)
+	if invalid, ok := err.(ownerInputError); ok {
+		key := "sourceInvalid"
+		if strings.HasPrefix(invalid.login, "@") {
+			key = "sourcePrefix"
+		}
+		ui.Text(c, fmt.Sprintf(m.Text(key), invalid.index+1, invalid.login)).FontSize(12).TextColor(pal.Danger)
 		return
 	}
 	if len(duplicates) > 0 {

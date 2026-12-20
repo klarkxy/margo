@@ -2,6 +2,17 @@ package tray
 
 func init() {
 	for key, labels := range map[string][3]string{
+		"sourceIdentity":      {"使用该账号访问 GitHub", "Margo uses this account to access GitHub.", "このアカウントで GitHub にアクセスします。"},
+		"sourceLogin":         {"无法确认登录身份，请在设置中检查 GitHub 登录后重试。", "Check your GitHub sign-in in Settings and retry.", "設定で GitHub のログインを確認してから再試行してください。"},
+		"sourceApply":         {"“应用更改”保存名单和其他草稿。立即重新发现只扫描已生效的名单。", "Apply changes saves the list and other edits. Rediscovery uses only the applied list.", "変更を適用すると一覧と他の編集内容を保存します。再検出は適用済みの一覧のみを使用します。"},
+		"sourceInvalid":       {"第 %d 项 %q 需要填写一个 GitHub 用户名或组织名。", "Entry %d %q needs a GitHub username or organization name.", "%d 番目の項目 %q に GitHub ユーザー名または組織名を入力してください。"},
+		"sourcePrefix":        {"第 %d 项 %q 请去掉开头的 @。", "Entry %d %q must omit the leading @.", "%d 番目の項目 %q の先頭の @ を削除してください。"},
+		"sourceEmpty":         {"名单为空，仍可单独添加仓库。", "The list is empty. You can still add individual repositories.", "一覧は空です。リポジトリを個別に追加できます。"},
+		"sourceImpact":        {"移除后，只有跟随该来源的仓库会停止跟踪。单独包含或排除的设置及 GitHub 仓库本身都会保留。", "Removing a source stops tracking only repositories that follow it. Explicit inclusions, exclusions and GitHub repositories stay intact.", "削除すると、この取得元に従うリポジトリのみ追跡を停止します。個別の対象・除外設定と GitHub 上のリポジトリは保持されます。"},
+		"sourceCount":         {"移除将影响 %d 个仓库", "Repositories affected by removal: %d", "削除の影響を受けるリポジトリは %d 件です"},
+		"sourceRemove":        {"移除来源", "Remove source", "取得元を削除"},
+		"sourceLast":          {"最近成功时间 %s", "Last successful discovery at %s", "前回の検出成功日時 %s"},
+		"sourceDraft":         {"尚未应用", "Not applied", "未適用"},
 		"repoScopeTab":        {"自动审查范围", "Auto-review scope", "自動レビュー範囲"},
 		"pickerEditRoutes":    {"查看例外规则", "View exceptions", "例外ルールを確認"},
 		"repoBackToList":      {"返回仓库列表", "Back to list", "一覧に戻る"},
