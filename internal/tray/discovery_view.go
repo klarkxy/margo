@@ -673,18 +673,31 @@ func (m *Model) inheritedRepoReason(name string) string {
 	inv := d.inventory
 	var facts watch.RepoFacts
 	if d.err == nil && !d.updating && (inv.State == "complete" || inv.State == "partial") && inv.ConfigRevision != "" && inv.ConfigRevision == m.cfgRevision {
+		owner, _, _ := strings.Cut(name, "/")
+		complete := false
+		for _, source := range inv.Owners {
+			if strings.EqualFold(source.Name, owner) {
+				complete = source.State == "complete"
+				break
+			}
+		}
 		for _, row := range inv.Repos {
-			if !strings.EqualFold(row.Name, name) || row.Stale {
+			if !strings.EqualFold(row.Name, name) {
 				continue
 			}
+			if row.Stale {
+				complete = false
+				break
+			}
 			facts = listingFacts(row)
+			facts.History = slices.Contains(row.Sources, "open_work") || row.ScopeReason == "not_listed"
 			facts.Invitation = slices.Contains(row.Sources, "invitation")
-			facts.Authoritative = row.ScopeReason == "not_listed"
 			if row.ScopeReason == "retained_blocked" {
 				facts.Blocked, facts.PreviouslyInScope = true, true
 			}
 			break
 		}
+		facts.Authoritative = complete
 	}
 	return watch.ResolveRepoScope(store.Config{Watch: m.cfgForm.repoWatchConfig()}, name, facts).ScopeReason
 }

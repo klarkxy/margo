@@ -267,7 +267,7 @@ func (m *Model) addRepository(c *ui.Context, pal palette) {
 				if reason == "owner_unconfigured" && f.NewRepoMode != 1 && uiButtonSmall(c, m.Text("discoverySetAlways"), btnSecondary).Clicked() {
 					f.NewRepoMode = 1
 				}
-				mode := repoWatchModes[f.NewRepoMode]
+				mode := repoWatchModeAt(f.NewRepoMode)
 				m.showRepoWatchImpact(c, pal, name, mode, reason)
 				ui.Text(c, m.Text("pickerRepoOnly")).FontSize(12).TextColor(pal.TextMuted)
 			}

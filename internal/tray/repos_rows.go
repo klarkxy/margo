@@ -111,8 +111,15 @@ func (m *Model) ensureRepoConfig(row repoRow) *store.RepoConfig {
 
 var repoWatchModes = []string{store.RepoWatchInherit, store.RepoWatchInclude, store.RepoWatchExclude}
 
+func repoWatchModeAt(index int) string {
+	if index < 0 || index >= len(repoWatchModes) {
+		return store.RepoWatchInherit
+	}
+	return repoWatchModes[index]
+}
+
 func (m *Model) applyRepoWatchMode(repo *store.RepoConfig, modeIdx int) {
-	repo.SetWatchMode(repoWatchModes[modeIdx])
+	repo.SetWatchMode(repoWatchModeAt(modeIdx))
 	m.stageConfigEdit()
 }
 

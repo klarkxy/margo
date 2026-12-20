@@ -230,7 +230,7 @@ func TestRepoWatchModeImpact(t *testing.T) {
 		{"klarkxy/DeepSeek-Bot", "Owner rule skips forks"},
 		{"klarkxy/archive-01", "Archived"},
 		{"klarkxy/disabled", "Disabled"},
-		{"klarkxy/unlisted", "Pending rediscovery"},
+		{"klarkxy/unlisted", "Not in owner inventory"},
 		{"klarkxy/stale", "Pending rediscovery"},
 		{"outside/project", "Automatic discovery excludes outside"},
 	} {
@@ -290,6 +290,23 @@ func TestRepoWatchModeImpact(t *testing.T) {
 	v.Frame()
 	if !v.HasText(m.Text("repoConflictSources")) || v.HasText(m.Text("repoWatchInherit")) {
 		t.Fatal("conflicting entries offered a normal watch selector")
+	}
+}
+
+func TestRepoWatchCoverage(t *testing.T) {
+	const name = "Team/project"
+	cfg := store.DefaultConfig()
+	cfg.Watch.Owners = []string{"team"}
+	cfg.Repos = []store.RepoConfig{{Name: name, WatchMode: store.RepoWatchInclude}}
+	for _, tc := range []struct{ state, want string }{{"complete", "not_listed"}, {"partial", "pending_discovery"}, {"failed", "pending_discovery"}} {
+		t.Run(tc.state, func(t *testing.T) {
+			inv := &api.WatchInventory{ConfigRevision: "current", InventoryVersion: "sample.1", State: "partial", Login: "reviewer[bot]", Owners: []api.WatchOwner{{Name: "other", State: "complete"}, {Name: "team", State: tc.state}}, Repos: []api.WatchRepo{{Name: name, WatchMode: store.RepoWatchInclude, ScopeReason: "explicit_include", Sources: []string{"config"}, InScope: true}}}
+			m, _ := discoveryT10Fixture(t, cfg, inv)
+			m.applyRepoWatchMode(&m.cfgForm.Repos[0], 0)
+			if got := m.inheritedRepoReason(name); got != tc.want {
+				t.Fatalf("follow discovery: got %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 
