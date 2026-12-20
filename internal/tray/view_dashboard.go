@@ -524,15 +524,55 @@ func (m *Model) renderConfigNotices(c *ui.Context, pal palette, notices []store.
 	})
 }
 
-func (m *Model) restoreRepoList(back *repoReturnState, d discoveryRead, legacy []repoRow) {
-	m.repoReturn = nil
-	m.repoQuery, m.repoShortcutQuery = back.query, back.shortcut
-	m.inventoryFilter, m.repoScroll.Y = back.filter, back.scrollY
-	key := store.RepoKey(back.name)
-	found := len(store.RepoIndices(store.Config{Repos: m.cfgForm.Repos}, key)) > 0 ||
-		slices.ContainsFunc(d.inventory.Repos, func(r api.WatchRepo) bool { return store.RepoKey(r.Name) == key }) ||
-		slices.ContainsFunc(legacy, func(r repoRow) bool { return store.RepoKey(r.Name) == key })
-	m.SetExpanded("inventory:"+key, found)
+func (m *Model) repoTarget(name string, d discoveryRead, legacy []repoRow) (found, visible bool) {
+	key := store.RepoKey(name)
+	if missingWatchRoute(d.err) {
+		found = slices.ContainsFunc(legacy, func(r repoRow) bool { return store.RepoKey(r.Name) == key })
+		return found, found
+	}
+	for _, r := range d.inventory.Repos {
+		if store.RepoKey(r.Name) == key {
+			return true, len(selectInventory([]api.WatchRepo{r}, m.inventoryFilter, m.repoQuery).rows) > 0
+		}
+	}
+	for _, r := range repoRows(m.cfgForm, nil) {
+		if store.RepoKey(r.Name) == key {
+			return true, stagedMatches(r, m.inventoryFilter) && strings.Contains(key, store.RepoKey(m.repoQuery))
+		}
+	}
+	return false, false
+}
+
+func (m *Model) resumeRepoList(c *ui.Context, pal palette, d discoveryRead, legacy []repoRow) {
+	if m.repoMissing != "" {
+		if found, _ := m.repoTarget(m.repoMissing, d, legacy); found {
+			m.repoMissing = ""
+		}
+	}
+	back := m.repoResume
+	if back == nil {
+		return
+	}
+	if m.repoQuery != back.query || m.inventoryFilter != back.filter {
+		m.repoResume = nil
+		return
+	}
+	found, visible := m.repoTarget(back.name, d, legacy)
+	if !missingWatchRoute(d.err) && (d.err != nil || !found && (d.inventory.State != "complete" || d.updating)) {
+		return
+	}
+	m.SetExpanded("inventory:"+store.RepoKey(back.name), found)
+	if found && !visible {
+		ui.Row(c).FillWidth().Wrap().Padding(6, 12, 6, 12).Gap(6).Children(func() {
+			ui.Text(c, fmt.Sprintf(m.Text("repoFilteredTarget"), back.name)).FontSize(12).TextColor(pal.TextMuted)
+			if uiButtonSmall(c, m.Text("repoShowTarget"), btnSecondary).Clicked() {
+				m.openRepoList(back.name)
+			}
+		})
+		return
+	}
+	m.repoResume = nil
+	m.repoScroll.Y = back.scrollY
 	if !found {
 		m.repoMissing = back.name
 		m.repoScroll.Y = 0
@@ -578,8 +618,12 @@ func (m *Model) reposPage(c *ui.Context) {
 			})
 		}
 		if m.repoTab == reposList {
-			m.restoreRepoList(back, discovery, legacy)
+			m.repoReturn, m.repoResume = nil, back
+			m.repoQuery, m.repoShortcutQuery, m.inventoryFilter = back.query, back.shortcut, back.filter
 		}
+	}
+	if m.repoTab == reposList && ready {
+		m.resumeRepoList(c, pal, discovery, legacy)
 	}
 	scroll := ui.Scroll(c).Key(fmt.Sprintf("repos:%d", m.repoTab)).Fill().Grow(1).MinHeight(0).Background(pal.Canvas)
 	if m.repoTab == reposList {
