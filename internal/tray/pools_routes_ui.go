@@ -842,10 +842,10 @@ func (m *Model) runPreviewPanel(c *ui.Context, pal palette) {
 				continue
 			}
 			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, row.label).FontSize(12).Bold().TextColor(pal.TextMuted).Width(106).MaxLines(2)
-				ui.Text(c, row.value).FontSize(12).Bold().TextColor(pal.Text).Grow(1).MinWidth(0).MaxLines(2).Ellipsis("...")
+				ui.Text(c, row.label).FontSize(12).Bold().TextColor(pal.TextMuted).Width(106)
+				ui.Text(c, row.value).FontSize(12).Bold().TextColor(pal.Text).Grow(1).MinWidth(0)
 				if row.source != "" {
-					ui.Text(c, row.source).FontSize(12).TextColor(pal.TextDim).MaxWidthPercent(38).MaxLines(2).Ellipsis("...")
+					ui.Text(c, row.source).FontSize(12).TextColor(pal.TextDim).MaxWidthPercent(38)
 				}
 			})
 		}
