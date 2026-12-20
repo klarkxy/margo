@@ -5,6 +5,8 @@ func init() {
 		"repoScopeTab":        {"自动审查范围", "Auto-review scope", "自動レビュー範囲"},
 		"pickerEditRoutes":    {"查看例外规则", "View exceptions", "例外ルールを確認"},
 		"repoBackToList":      {"返回仓库列表", "Back to list", "一覧に戻る"},
+		"repoShowTarget":      {"显示该仓库", "Show repository", "リポジトリを表示"},
+		"repoFilteredTarget":  {"当前筛选隐藏了 %s。", "Current filters hide %s.", "現在のフィルターで %s は非表示です。"},
 		"repoReturnMissing":   {"仓库 %s 已从列表中移除。", "%s is no longer in the repository list.", "%s はリポジトリ一覧から削除されました。"},
 		"pickerInput":         {"从清单选择，或粘贴 GitHub 仓库 / PR 链接", "Choose from discovery or paste a GitHub repository or PR link", "一覧から選択、または GitHub のリポジトリ・PR リンクを貼り付け"},
 		"pickerInvalid":       {"请输入 owner/repo 或有效的 GitHub 仓库、PR 链接。", "Enter owner/repo or a valid GitHub repository or PR link.", "owner/repo または有効な GitHub リポジトリ・PR リンクを入力してください。"},
