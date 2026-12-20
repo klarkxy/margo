@@ -203,10 +203,7 @@ func RecordChecks(previous *Checks, result gh.ChecksState, err error, now time.T
 	}
 	var api *gh.APIError
 	if errors.As(err, &api) {
-		c.RetryNotBefore = now.Add(api.RetryAfter)
-		if api.RateLimited && api.ResetAt.After(c.RetryNotBefore) {
-			c.RetryNotBefore = api.ResetAt
-		}
+		c.RetryNotBefore = api.RetryNotBefore(now)
 	}
 	return c
 }
@@ -674,6 +671,9 @@ func ShouldAutoPost(in Input, trigger Trigger) (bool, Reason) {
 func ClassifyError(err error) ErrorClass {
 	if errors.Is(err, context.Canceled) {
 		return ErrClassCanceled
+	}
+	if failure, ok := gh.ReadFailureOf(err); ok && failure.Kind == gh.ReadTimeout {
+		return ErrClassGitHubTransient
 	}
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, review.ErrReviewTimeout) {
 		return ErrClassTimeout

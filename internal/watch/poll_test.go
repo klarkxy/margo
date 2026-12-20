@@ -15,6 +15,21 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
+func TestRecordRateErrorKeepsLaterReset(t *testing.T) {
+	now := time.Unix(1800000000, 0)
+	var outcome PollOutcome
+	outcome.RecordRateError(&gh.APIError{Status: 403, Message: "missing access to rate limit settings"}, now)
+	if outcome.Summary.RateLimited {
+		t.Fatal("permission error counted as a rate limit")
+	}
+	reset := now.Add(time.Hour)
+	api := &gh.APIError{Status: 429, RateLimited: true, ResetAt: reset, RetryAfter: time.Minute}
+	outcome.RecordRateError(fmt.Errorf("poll: %w", api), now)
+	if at := outcome.Summary.RateLimitResetAt; at == nil || !at.Equal(reset) {
+		t.Fatalf("reset=%v want %v", at, reset)
+	}
+}
+
 func TestPollFetchesReposAndSkipsOnRateLimit(t *testing.T) {
 	reset := time.Now().Add(time.Hour).Unix()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
