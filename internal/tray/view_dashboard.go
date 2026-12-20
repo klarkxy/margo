@@ -662,7 +662,7 @@ func (m *Model) reposPage(c *ui.Context) {
 						drawPanel(p, r, pal.Surface, pal.Border)
 					}).Children(func() {
 						m.ownerField(c, pal)
-						ui.Text(c, m.Text("cfgOwnersHint")).FontSize(12).TextColor(pal.TextMuted).MaxLines(3)
+						m.sourceList(c, pal, discovery)
 					})
 				case reposScope:
 					m.repoWatchScope(c, pal, discovery)

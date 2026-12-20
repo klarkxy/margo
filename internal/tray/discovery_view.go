@@ -483,10 +483,6 @@ func (m *Model) inventoryTags(tokens []string) string {
 			labels = append(labels, "Fork")
 			continue
 		}
-		if token == "owner" {
-			labels = append(labels, m.Text("cfgOwners"))
-			continue
-		}
 		labels = append(labels, m.discoveryLabel(token))
 	}
 	return orDefault(strings.Join(labels, ", "), "—")
@@ -510,34 +506,6 @@ func (m *Model) inventoryDetails(c *ui.Context, pal palette, r api.WatchRepo) {
 	if r.AutoHoldReason != "" {
 		ui.Text(c, m.Text("discoveryHeld")+": "+m.discoveryLabel(r.AutoHoldReason)).FontSize(12).TextColor(pal.Danger)
 	}
-}
-
-func (m *Model) ownerPanel(c *ui.Context, pal palette, d discoveryRead) {
-	if d.err != nil {
-		ui.Text(c, m.discoveryState(d)).TextColor(pal.Danger)
-		return
-	}
-	inv := d.inventory
-	user := m.Text("serviceUnknownVersion")
-	if inv.Login != "" {
-		user = "@" + inv.Login
-	}
-	ui.Column(c).FillWidth().Gap(6).Children(func() {
-		ui.Text(c, fmt.Sprintf(m.Text("cfgGitHubActive"), user)).FontSize(14).Bold().TextColor(pal.Text)
-		ui.Text(c, m.discoveryState(d)).FontSize(12).TextColor(pal.TextMuted)
-		if m.cfgForm.WatchWhoIdx == 0 && strings.HasSuffix(strings.ToLower(inv.Login), "[bot]") {
-			ui.Text(c, m.Text("discoveryBot")).TextColor(pal.Danger)
-		}
-		for _, o := range inv.Owners {
-			ui.Text(c, fmt.Sprintf(m.Text("discoveryOwner"), o.Name, m.discoveryLabel(o.State), watchTime(o.LastCompleteAt))).FontSize(13).TextColor(pal.Text)
-			if o.Persistence == "failed" {
-				ui.Text(c, m.Text("discovery_persistence_failed")).TextColor(pal.Danger)
-			}
-			for _, code := range o.Errors {
-				ui.Text(c, m.discoveryReadError(code)).FontSize(12).TextColor(pal.Danger)
-			}
-		}
-	})
 }
 
 func (m *Model) deleteRepoRule(idx int) {
