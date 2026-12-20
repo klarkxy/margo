@@ -537,7 +537,7 @@ func (m *Model) repoTarget(name string, d discoveryRead, legacy []repoRow) (foun
 	}
 	for _, r := range repoRows(m.cfgForm, nil) {
 		if store.RepoKey(r.Name) == key {
-			return true, d.err != nil || stagedMatches(r, m.inventoryFilter)
+			return true, stagedMatches(r, m.inventoryFilter) && strings.Contains(key, store.RepoKey(m.repoQuery))
 		}
 	}
 	return false, false
