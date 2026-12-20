@@ -343,3 +343,74 @@ func TestGitHubReadOverlap(t *testing.T) {
 		t.Fatal("superseded probe confirmed recovery")
 	}
 }
+
+func TestGitHubReadPromotedProbeDeadline(t *testing.T) {
+	f := newReadFixture(t, 503, "")
+	delayed := newReadFixture(t, 503, "1800")
+	f.take(t, readA).Record(f.failure(t, readA))
+	f.seconds.Store(60)
+	delayed.seconds.Store(60)
+	probe := f.take(t, readA)
+	b1, b2 := f.take(t, readB), f.take(t, readB)
+	b1.Record(f.failure(t, readB))
+	b2.Record(f.failure(t, readB))
+	before := f.Check(readB)
+	if before.Scope != "shared" {
+		t.Fatalf("promotion: %+v", before)
+	}
+	probe.Record(delayed.failure(t, readA))
+	if got := f.Check(readB).Until.Sub(f.now()); got != 1800*time.Second {
+		t.Fatalf("late Retry-After: %s", got)
+	}
+	select {
+	case <-before.Changed:
+	default:
+		t.Fatal("deadline extension did not wake readers")
+	}
+	f.seconds.Store(1860)
+	f.take(t, readB).Record(f.failure(t, readB))
+	if got := f.Check(readB).Until.Sub(f.now()); got != 2*time.Minute {
+		t.Fatalf("stale probe multiplied backoff: %s", got)
+	}
+}
+
+func TestGitHubReadPathCapacity(t *testing.T) {
+	f := newReadFixture(t, 503, "")
+	first := f.take(t, readA)
+	for i := 1; i < maxReadPaths; i++ {
+		k := readA
+		k.Repo = fmt.Sprintf("org/r%d", i)
+		f.take(t, k)
+	}
+	wait := f.Check(readB)
+	if wait.Allowed || wait.Reason != "permit" {
+		t.Fatalf("capacity: %+v", wait)
+	}
+	first.Record(nil)
+	select {
+	case <-wait.Changed:
+	default:
+		t.Fatal("capacity release did not wake readers")
+	}
+	f.take(t, readB).Record(nil)
+}
+
+func TestGitHubReadOperationDeadlines(t *testing.T) {
+	f := newReadFixture(t, 503, "")
+	delayed := newReadFixture(t, 503, "1800")
+	list := readA
+	list.Operation = "list_pulls"
+	_, _, err := delayed.client.ListOpenPulls(gh.WithReadLimits(t.Context(), 5*time.Second, f.now), "org", "a", gh.PullsCache{})
+	f.take(t, list).Record(err)
+	f.take(t, readA).Record(f.failure(t, readA))
+	f.take(t, readB).Record(f.failure(t, readB))
+	if s := f.Check(readB); s.Scope != "shared" || s.Until.Sub(f.now()) != time.Minute {
+		t.Fatalf("detail deadline: %+v", s)
+	}
+	f.seconds.Store(60)
+	f.take(t, readB).Record(nil)
+	f.take(t, readB).Record(nil)
+	if s := f.Check(list); s.Scope != "repo" || s.Until.Sub(f.now()) != 1740*time.Second {
+		t.Fatalf("list deadline: %+v", s)
+	}
+}

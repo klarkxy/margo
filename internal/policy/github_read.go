@@ -199,10 +199,13 @@ func (p *GitHubReadPermit) Record(err error) {
 	}
 	group.inFlight--
 	local, shared := group.local[key], group.shared
-	if p.probe {
-		if !shared.owns(p) && !local.owns(p) {
-			return
-		}
+	ownsProbe := p.probe && (shared.owns(p) || local.owns(p))
+	// Promotion revokes recovery authority, but a later server deadline
+	// still applies to this account. Treat it as ordinary evidence.
+	if p.probe && !ownsProbe && !failure.RetryAt.After(g.now()) {
+		return
+	}
+	if ownsProbe {
 		defer g.notify()
 		success := !p.superseded && err == nil && p.ctx.Err() == nil
 		if shared.release(p, success) {
@@ -220,10 +223,10 @@ func (p *GitHubReadPermit) Record(err error) {
 		}
 		return
 	}
-	if !p.probe {
+	if !ownsProbe {
 		defer g.notify()
 	}
-	g.recordFailure(group, key, failure, p.probe)
+	g.recordFailure(group, key, failure, ownsProbe)
 }
 
 func (g *GitHubReadGate) recordFailure(group *readGroup, key GitHubReadKey, failure gh.ReadFailure, probe bool) {
@@ -247,15 +250,16 @@ func (g *GitHubReadGate) recordFailure(group *readGroup, key GitHubReadKey, fail
 				prior.probe = nil
 			}
 			// A shared server incident subsumes the affected operation.
-			// Carry forward every outstanding server deadline.
+			// Other operations retain their own deadlines.
 			if failure.Kind == gh.ReadServer {
 				for k, prior := range group.local {
+					if k.Operation != key.Operation {
+						continue
+					}
 					if prior.until.After(c.until) {
 						c.until = prior.until
 					}
-					if k.Operation == key.Operation {
-						delete(group.local, k)
-					}
+					delete(group.local, k)
 				}
 			}
 		}
