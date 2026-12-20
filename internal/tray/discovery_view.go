@@ -9,6 +9,7 @@ import (
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/store"
+	"github.com/klarkxy/margo/internal/watch"
 )
 
 const (
@@ -660,30 +661,56 @@ func (m *Model) discoverySetup(online bool, snap api.ConfigSnapshot, rows []repo
 	return step
 }
 
-// Adding an existing rule focuses it; an unlisted owner candidate is
-// deliberately pending rather than assumed to be in scope.
-func (m *Model) newRepoEffect(name string) string {
-	if len(store.RepoIndices(store.Config{Repos: m.cfgForm.Repos}, name)) > 0 {
-		return m.Text("discoveryExisting")
-	}
-	switch m.cfgForm.NewRepoMode {
-	case 1:
-		return m.Text("discovery_explicit_include")
-	case 2:
-		return m.Text("discovery_explicit_exclude")
-	}
-	owner, _, _ := strings.Cut(name, "/")
-	if !m.cfgForm.repoWatchConfig().HasOwner(owner) {
-		return m.Text("discovery_owner_unconfigured")
-	}
+// Only the owner source on this repository proves listing.
+func listingFacts(row api.WatchRepo) watch.RepoFacts {
+	return watch.RepoFacts{Listed: slices.Contains(row.Sources, "owner"), Fork: slices.Contains(row.Flags, "fork"),
+		Disabled: slices.Contains(row.Flags, "disabled"), Archived: slices.Contains(row.Flags, "archived")}
+}
+
+// Resolve inheritance even for explicit rules so switching back is predictable.
+func (m *Model) inheritedRepoReason(name string) string {
 	d := m.discoverySnapshot()
-	if d.err != nil || d.inventory.State == "failed" || d.inventory.ConfigRevision != "" && d.inventory.ConfigRevision != m.cfgRevision {
-		return m.Text("discovery_pending_discovery")
-	}
-	for _, r := range d.inventory.Repos {
-		if strings.EqualFold(name, r.Name) && r.WatchMode == store.RepoWatchInherit && slices.Contains(r.Sources, "owner") {
-			return m.discoveryLabel(r.ScopeReason)
+	inv := d.inventory
+	var facts watch.RepoFacts
+	if d.err == nil && !d.updating && (inv.State == "complete" || inv.State == "partial") && inv.ConfigRevision != "" && inv.ConfigRevision == m.cfgRevision {
+		for _, row := range inv.Repos {
+			if !strings.EqualFold(row.Name, name) || row.Stale {
+				continue
+			}
+			facts = listingFacts(row)
+			facts.Invitation = slices.Contains(row.Sources, "invitation")
+			facts.Authoritative = row.ScopeReason == "not_listed"
+			if row.ScopeReason == "retained_blocked" {
+				facts.Blocked, facts.PreviouslyInScope = true, true
+			}
+			break
 		}
 	}
-	return m.Text("discovery_pending_discovery")
+	return watch.ResolveRepoScope(store.Config{Watch: m.cfgForm.repoWatchConfig()}, name, facts).ScopeReason
+}
+
+func (m *Model) repoWatchImpact(name, mode, reason string) string {
+	owner, _, _ := strings.Cut(name, "/")
+	switch mode {
+	case store.RepoWatchInclude:
+		text := m.Text("watchPoll")
+		if reason == "owner_unconfigured" {
+			text += "\n" + fmt.Sprintf(m.Text("watchStop"), owner)
+		}
+		return text
+	case store.RepoWatchExclude:
+		return m.Text("watchKeep")
+	}
+	switch reason {
+	case "owner":
+		return fmt.Sprintf(m.Text("watchVia"), owner)
+	case "owner_unconfigured":
+		return fmt.Sprintf(m.Text("watchOutside"), owner)
+	case "fork", "archived", "disabled", "not_listed", "invitation_only":
+		return fmt.Sprintf(m.Text("watchSkipped"), m.discoveryLabel(reason))
+	case "retained_blocked", "config_conflict":
+		return m.discoveryLabel(reason)
+	default:
+		return m.Text("watchPending")
+	}
 }

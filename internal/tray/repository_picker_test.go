@@ -221,3 +221,111 @@ func TestPickerRoleChipProjection(t *testing.T) {
 		t.Fatal("explicit roles shown as inherited")
 	}
 }
+
+func TestRepoWatchModeImpact(t *testing.T) {
+	for _, tc := range []struct {
+		name, want string
+	}{
+		{"klarkxy/margo", "automatic discovery for klarkxy"},
+		{"klarkxy/DeepSeek-Bot", "Owner rule skips forks"},
+		{"klarkxy/archive-01", "Archived"},
+		{"klarkxy/disabled", "Disabled"},
+		{"klarkxy/unlisted", "Pending rediscovery"},
+		{"klarkxy/stale", "Pending rediscovery"},
+		{"outside/project", "Automatic discovery excludes outside"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inv := discoveryF58(true)
+			inv.Repos = append(inv.Repos,
+				api.WatchRepo{Name: "klarkxy/disabled", Sources: []string{"owner"}, Flags: []string{"disabled"}, ScopeReason: "explicit_include", WatchMode: "include", InScope: true},
+				api.WatchRepo{Name: "klarkxy/stale", Sources: []string{"owner"}, Stale: true})
+			m, f := repoPickerFixture(t, inv)
+			m.cfgForm.NewRepoName = tc.name
+			add := ui.NewTester(func(c *ui.Context) { m.addRepository(c, pal(c)) }, 1100, 900)
+			edit := ui.NewTester(func(c *ui.Context) { m.repoEditor(c, pal(c), repoRow{Name: tc.name, Inventory: true}) }, 1100, 900)
+			var impact string
+			for _, line := range add.Texts() {
+				if strings.Contains(line, tc.want) {
+					impact = line
+				}
+			}
+			if impact == "" || !edit.HasText(impact) || len(m.cfgForm.Repos) != 0 || f.saveCalls != 0 {
+				t.Fatalf("add %q, edit %q", add.Texts(), edit.Texts())
+			}
+		})
+	}
+
+	const name = "outside/project"
+	cfg := store.DefaultConfig()
+	cfg.Watch.Owners = []string{"team"}
+	cfg.Repos = []store.RepoConfig{{Name: name, Watch: true, Model: "keep", TokensPerDay: 500000, AutoPost: boolPtr(true)}}
+	m, f := discoveryT10Fixture(t, cfg, nil)
+	row := repoRow{Name: name, Owner: "outside", Index: 0}
+	v := ui.NewTester(func(c *ui.Context) { m.repoEditor(c, pal(c), row) }, 1100, 900)
+	check := func(want string) {
+		t.Helper()
+		v.Frame()
+		if !strings.Contains(strings.Join(v.Texts(), " "), want) {
+			t.Fatalf("missing %q in %q", want, v.Texts())
+		}
+	}
+	check("permissions and PR filters")
+	check("Following discovery will stop monitoring")
+	m.applyRepoWatchMode(&m.cfgForm.Repos[0], 0)
+	check("This repository will not be watched")
+	m.undoMode(row, store.RepoWatchInclude)
+	check("Following discovery will stop monitoring")
+	m.applyRepoWatchMode(&m.cfgForm.Repos[0], 2)
+	check("Review settings are kept")
+	m.applyRepoWatchMode(&m.cfgForm.Repos[0], 1)
+	want := cfg.Repos[0]
+	want.SetWatchMode(store.RepoWatchInclude)
+	if !store.EqualRepoConfig(m.cfgForm.Repos[0], want) || f.saveCalls != 0 {
+		t.Fatalf("mode change lost overrides or saved: %+v", m.cfgForm.Repos)
+	}
+	m.cfgForm.WatchOwners = "team, outside"
+	m.applyRepoWatchMode(&m.cfgForm.Repos[0], 0)
+	check("Pending rediscovery")
+	m.cfgForm.Repos = append(m.cfgForm.Repos, store.RepoConfig{Name: "OUTSIDE/project", Watch: true})
+	v.Frame()
+	if !v.HasText(m.Text("repoConflictSources")) || v.HasText(m.Text("repoWatchInherit")) {
+		t.Fatal("conflicting entries offered a normal watch selector")
+	}
+}
+
+func TestRepoWatchModeReopen(t *testing.T) {
+	t.Cleanup(store.SetConfigDirForTest(t.TempDir()))
+	cfg := store.DefaultConfig()
+	cfg.Watch.Owners = []string{"team"}
+	const name = "outside/project"
+	cfg.Repos = []store.RepoConfig{{Name: name, Watch: true, TokensPerDay: 500000, AutoPost: boolPtr(false)}}
+	for _, tc := range []struct{ key, mode string }{
+		{"repoWatchInherit", store.RepoWatchInherit},
+		{"repoWatchExclude", store.RepoWatchExclude},
+		{"repoWatchInclude", store.RepoWatchInclude},
+	} {
+		m, f := discoveryT10Fixture(t, cfg, nil)
+		v := ui.NewTester(m.View, 480, 750)
+		v.Frame()
+		if err := v.Click(m.Text(tc.key)); err != nil {
+			t.Fatal(err)
+		}
+		v.Frame()
+		if !m.cfgDirty || f.saveCalls != 0 {
+			t.Fatalf("%s did not stay in draft", tc.mode)
+		}
+		cfg.Repos = m.cfgForm.Repos
+		if err := store.SaveConfig(cfg); err != nil {
+			t.Fatal(err)
+		}
+		reopened, _, err := store.LoadConfigRevision()
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := store.FindRepo(reopened, name)
+		if r == nil || r.EffectiveWatchMode() != tc.mode || r.TokensPerDay != 500000 || r.AutoPost == nil || *r.AutoPost {
+			t.Fatalf("reopened %s: %+v", tc.mode, r)
+		}
+		cfg = reopened
+	}
+}
