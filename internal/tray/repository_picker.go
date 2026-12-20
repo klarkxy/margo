@@ -117,14 +117,8 @@ func (m *Model) addRepoFromSource(src store.RepoConfig) error {
 	} else {
 		r := store.RepoConfig{Name: name}
 		copyRepoReviewSettings(&r, src)
-		switch f.NewRepoMode {
-		case 1:
-			r.SetWatchMode(store.RepoWatchInclude)
-		case 2:
-			r.SetWatchMode(store.RepoWatchExclude)
-		}
 		f.Repos = append(f.Repos, r)
-		m.stageConfigEdit()
+		m.applyRepoWatchMode(&f.Repos[len(f.Repos)-1], f.NewRepoMode)
 	}
 	f.NewRepoName, f.NewRepoMode = "", 0
 	m.manualRepoOpen = false
@@ -250,21 +244,36 @@ func (m *Model) addRepository(c *ui.Context, pal palette) {
 		}
 		m.repositoryCandidates(c, pal, m.discoverySnapshot())
 		name := pickerRepoName(f.NewRepoName)
-		existing := name != "" && len(store.RepoIndices(store.Config{Repos: f.Repos}, name)) > 0
+		ids := store.RepoIndices(store.Config{Repos: f.Repos}, name)
+		existing := name != "" && len(ids) > 0
 		if name != "" {
-			ui.Text(c, name+" · "+m.Text("discoveryAfter")+": "+m.newRepoEffect(name)).FontSize(12).Bold().TextColor(pal.Accent)
+			label := name
+			if len(ids) > 1 {
+				label += " · " + m.Text("discovery_config_conflict")
+			} else if existing {
+				label += " · " + m.Text("discoveryExisting")
+			}
+			ui.Text(c, label).FontSize(12).Bold().TextColor(pal.Accent)
 		} else if strings.TrimSpace(f.NewRepoName) != "" {
 			ui.Text(c, m.Text("pickerInvalid")).FontSize(12).TextColor(pal.Danger)
 		}
 		if !existing {
 			before := f.NewRepoMode
-			uiSegmented(c, &f.NewRepoMode, []string{m.Text("repoWatchInherit"), m.Text("repoWatchInclude"), m.Text("repoWatchExclude")}, "repo-add-mode")
+			ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
+				m.repoWatchSelector(c, pal, &f.NewRepoMode, "repo-add-mode")
+			})
+			if name != "" {
+				reason := m.inheritedRepoReason(name)
+				if reason == "owner_unconfigured" && f.NewRepoMode != 1 && uiButtonSmall(c, m.Text("discoverySetAlways"), btnSecondary).Clicked() {
+					f.NewRepoMode = 1
+				}
+				mode := repoWatchModeAt(f.NewRepoMode)
+				m.showRepoWatchImpact(c, pal, name, mode, reason)
+				ui.Text(c, m.Text("pickerRepoOnly")).FontSize(12).TextColor(pal.TextMuted)
+			}
 			if before != f.NewRepoMode {
 				m.cfgEditRev++
 			}
-		}
-		if name != "" {
-			ui.Text(c, m.Text("pickerRepoOnly")).FontSize(12).TextColor(pal.TextMuted)
 		}
 		m.pickerScope(c, pal, "")
 		if name != "" && !existing {

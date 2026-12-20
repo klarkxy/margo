@@ -181,14 +181,8 @@ func (m *Model) addRepoDraft() error {
 		m.repoQuery = name
 	} else {
 		r := store.RepoConfig{Name: name}
-		switch f.NewRepoMode {
-		case 1:
-			r.SetWatchMode(store.RepoWatchInclude)
-		case 2:
-			r.SetWatchMode(store.RepoWatchExclude)
-		}
 		f.Repos = append(f.Repos, r)
-		m.stageConfigEdit()
+		m.applyRepoWatchMode(&f.Repos[len(f.Repos)-1], f.NewRepoMode)
 	}
 	f.NewRepoName, f.NewRepoMode = "", 0
 	m.manualRepoOpen = false
