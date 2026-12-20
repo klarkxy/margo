@@ -251,3 +251,28 @@ func TestScopeCustomSelectionAndOfflineAccount(t *testing.T) {
 		}
 	}
 }
+
+func TestScopeReloadRestoresAllRolesPreset(t *testing.T) {
+	cfg := store.DefaultConfig()
+	cfg.Watch.Authors = knownRoles
+	m, client := discoveryT10Fixture(t, cfg, discoveryF58(false))
+	m.repoTab = reposScope
+	v := ui.NewTester(m.View, 1164, 1000)
+	v.Frame()
+	for _, key := range []string{"repoRolesCustom", "whoReq"} {
+		if err := v.Click(m.Text(key)); err != nil {
+			t.Fatal(err)
+		}
+		v.Frame()
+	}
+	if !m.customAuthorSelection || !m.cfgDirty {
+		t.Fatal("expected a custom selection and a pending relationship change")
+	}
+	if err := m.prepareConfigReload()(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	v.Frame()
+	if m.customAuthorSelection || m.cfgDirty || !m.cfgForm.allAuthorsSelected() || client.saveCalls != 0 {
+		t.Fatal("discard should restore the saved seven-role preset without saving")
+	}
+}
