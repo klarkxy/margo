@@ -105,18 +105,33 @@ func (m *Model) focusConfigEditor(key string, editor ui.Element) {
 	}
 }
 
+func (m *Model) locateRepoTab(tab int) {
+	if m.ActivePage() != PageRepos {
+		m.repoReturn, m.repoResume = nil, nil
+	}
+	m.repoTab = tab
+	m.SetActivePage(PageRepos)
+}
+
 func (m *Model) jumpToConfigField(key string) {
 	m.changesOpen = false
 	m.focusConfigKey = key
 	sub := ConfigSubPolling
 	switch {
-	case key == "watch.authors" || key == "watch.owners":
-		m.repoTab = reposScope
-		if key == "watch.authors" {
-			m.focusConfigKey = ""
+	case key == "watch.owners" || strings.HasPrefix(key, "watch.owners["):
+		m.focusConfigKey = "watch.owners"
+		m.locateRepoTab(reposDiscovery)
+		return
+	case key == "routes" || strings.HasPrefix(key, "routes[") || strings.HasPrefix(key, "routes.") || key == "people" || strings.HasPrefix(key, "people["):
+		m.focusConfigKey = ""
+		m.locateRepoTab(reposRoutes)
+		return
+	case key == "watch.who" || key == "watch.authors" || strings.HasPrefix(key, "watch.authors["):
+		m.locateRepoTab(reposScope)
+		m.focusConfigKey = ""
+		if key != "watch.who" {
 			m.advRepoRulesOpen = true
 		}
-		m.SetActivePage(PageRepos)
 		return
 	case strings.HasPrefix(key, "repos."):
 		rest := strings.TrimPrefix(key, "repos.")

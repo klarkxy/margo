@@ -2,6 +2,12 @@ package tray
 
 func init() {
 	for key, labels := range map[string][3]string{
+		"repoScopeTab":        {"自动审查范围", "Auto-review scope", "自動レビュー範囲"},
+		"pickerEditRoutes":    {"查看例外规则", "View exceptions", "例外ルールを確認"},
+		"repoBackToList":      {"返回仓库列表", "Back to list", "一覧に戻る"},
+		"repoShowTarget":      {"显示该仓库", "Show repository", "リポジトリを表示"},
+		"repoFilteredTarget":  {"当前筛选隐藏了 %s。", "Current filters hide %s.", "現在のフィルターで %s は非表示です。"},
+		"repoReturnMissing":   {"仓库 %s 已从列表中移除。", "%s is no longer in the repository list.", "%s はリポジトリ一覧から削除されました。"},
 		"pickerInput":         {"从清单选择，或粘贴 GitHub 仓库 / PR 链接", "Choose from discovery or paste a GitHub repository or PR link", "一覧から選択、または GitHub のリポジトリ・PR リンクを貼り付け"},
 		"pickerInvalid":       {"请输入 owner/repo 或有效的 GitHub 仓库、PR 链接。", "Enter owner/repo or a valid GitHub repository or PR link.", "owner/repo または有効な GitHub リポジトリ・PR リンクを入力してください。"},
 		"pickerLimit":         {"显示前 %d 个匹配项，输入名称可缩小范围。", "Showing the first %d matches. Type to narrow the list.", "先頭 %d 件を表示中。名前を入力して絞り込めます。"},
@@ -10,7 +16,7 @@ func init() {
 		"pickerManual":        {"仍可手动输入仓库。", "You can still enter a repository manually.", "手入力もできます。"},
 		"pickerIntersection":  {"自动初筛：生效仓库 ∩ %s ∩ 作者角色（%s）", "Automatic screening: in-scope repositories ∩ %s ∩ author roles (%s)", "自動選別：対象リポジトリ ∩ %s ∩ 作成者の役割（%s）"},
 		"pickerDefaultFilter": {"即使选了全部 PR，默认角色也不含普通贡献者（CONTRIBUTOR）。", "Even with all PRs selected, the default roles exclude ordinary contributors (CONTRIBUTOR).", "すべての PR を選んでも、既定の役割には一般の貢献者（CONTRIBUTOR）が含まれません。"},
-		"pickerRoleUnknown":   {"存在未知角色，请在发现范围中检查：%s", "Unknown roles. Check discovery scope: %s", "不明な役割があります。検出範囲を確認してください：%s"},
+		"pickerRoleUnknown":   {"请在自动审查范围中检查未知角色 %s", "Check unknown roles in Auto-review scope: %s", "自動レビュー範囲で不明な役割を確認してください：%s"},
 		"pickerRoleDefault":   {"默认", "Default", "既定"},
 		"pickerEditScope":     {"查看筛选条件", "View filters", "条件を確認"},
 		"pickerRepoOnly":      {"只添加这个仓库，不会添加整个账号。", "Adds only this repository, not the whole owner.", "このリポジトリのみ追加します。所有者全体は追加しません。"},

@@ -187,6 +187,8 @@ func TestWorkbenchShots(t *testing.T) {
 	m.setManualReviewOpen(false)
 	m.SetActivePage(PageRepos)
 	shot("repos", 1180, 760)
+	m.repoTab = reposDiscovery
+	shot("discovery", 1180, 760)
 	m.repoTab = reposScope
 	shot("scope", 1180, 760)
 	m.repoTab = reposRoutes

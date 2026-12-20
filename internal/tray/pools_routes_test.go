@@ -201,7 +201,7 @@ func TestDeclarativeRoutesAndEditablePeopleModelsOnReposPage(t *testing.T) {
 	f := &fakeClient{status: api.Status{Language: "en", APIVersion: api.APIVersion}, cfg: cfg, hasCfg: true}
 	m := NewModel(f)
 	m.SetActivePage(PageRepos)
-	m.repoTab = reposScope
+	m.repoTab = reposRoutes
 	m.SetWindowVisible(true)
 	if _, err := m.Refresh(t.Context()); err != nil {
 		t.Fatal(err)

@@ -381,7 +381,6 @@ func (m *Model) inventoryList(c *ui.Context, pal palette, d discoveryRead, acces
 						})
 					}
 					m.inventoryDetails(c, pal, r)
-					m.pickerScope(c, pal)
 					if a, ok := accessByKey[key]; ok {
 						m.repoAccessPanel(c, []gh.RepoAccess{a})
 					}
@@ -524,6 +523,7 @@ func (m *Model) ownerPanel(c *ui.Context, pal palette, d discoveryRead) {
 	}
 	ui.Column(c).FillWidth().Gap(6).Children(func() {
 		ui.Text(c, fmt.Sprintf(m.Text("cfgGitHubActive"), user)).FontSize(14).Bold().TextColor(pal.Text)
+		ui.Text(c, m.discoveryState(d)).FontSize(12).TextColor(pal.TextMuted)
 		if m.cfgForm.WatchWhoIdx == 0 && strings.HasSuffix(strings.ToLower(inv.Login), "[bot]") {
 			ui.Text(c, m.Text("discoveryBot")).TextColor(pal.Danger)
 		}
