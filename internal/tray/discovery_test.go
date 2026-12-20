@@ -367,7 +367,7 @@ func TestDiscovery_T21ModePreview(t *testing.T) {
 	}
 	m.syncConfigFormUI()
 	m.cfgForm.NewRepoName = "klarkxy/DeepSeek-Bot"
-	if m.cfgForm.NewRepoMode != 0 || m.newRepoEffect(m.cfgForm.NewRepoName) != m.Text("discovery_fork") {
+	if m.cfgForm.NewRepoMode != 0 || m.inheritedRepoReason(m.cfgForm.NewRepoName) != "fork" {
 		t.Fatal("inherit preview must respect fork filtering")
 	}
 	m.cfgForm.NewRepoMode = 2

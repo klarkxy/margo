@@ -832,6 +832,19 @@ func (m *Model) repositoryList(c *ui.Context, pal palette, rows []repoRow) {
 	m.repoListRows(c, pal, rows)
 }
 
+func (m *Model) repoWatchSelector(c *ui.Context, pal palette, index *int, key string) {
+	ui.Text(c, m.Text("repoWatchMode")).FontSize(12).Bold().TextColor(pal.TextMuted).NoWrap()
+	labels := make([]string, len(repoWatchModes))
+	for i, mode := range repoWatchModes {
+		labels[i] = m.modeLabel(mode)
+	}
+	uiSegmentedCompact(c, index, labels, key)
+}
+
+func (m *Model) showRepoWatchImpact(c *ui.Context, pal palette, name, mode, reason string) {
+	ui.Text(c, m.Text("discoveryAfter")+": "+m.repoWatchImpact(name, mode, reason)).FontSize(12).TextColor(pal.Accent)
+}
+
 func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
 	removeIdx := -1
 	ids := store.RepoIndices(store.Config{Repos: m.cfgForm.Repos}, row.Name)
@@ -890,23 +903,13 @@ func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
 						}
 					})
 				}
-				modeIdx := 0
-				switch row.Mode {
-				case store.RepoWatchInclude:
-					modeIdx = 1
-				case store.RepoWatchExclude:
-					modeIdx = 2
-				}
+				modeIdx := slices.Index(repoWatchModes, row.Mode)
 				prevModeIdx := modeIdx
-				ui.Text(c, m.Text("repoWatchMode")).FontSize(12).Bold().TextColor(pal.TextMuted).NoWrap()
-				uiSegmented(c, &modeIdx, []string{
-					m.Text("repoWatchInherit"),
-					m.Text("repoWatchInclude"),
-					m.Text("repoWatchExclude"),
-				}, "repo-watch-mode:"+row.Name)
+				m.repoWatchSelector(c, pal, &modeIdx, "repo-watch-mode:"+row.Name)
 				if modeIdx != prevModeIdx {
 					repo = m.ensureRepoConfig(row)
 					m.applyRepoWatchMode(repo, modeIdx)
+					row.Mode = repo.EffectiveWatchMode()
 				}
 				if row.Inventory {
 					ui.Spacer(c)
@@ -928,8 +931,11 @@ func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
 			}
 			if invalidName {
 				rename = m.repoNameRepair(c, pal, row.Index)
-			} else if !row.Inventory {
-				m.pickerScope(c, pal, row.Name)
+			} else {
+				m.showRepoWatchImpact(c, pal, row.Name, row.Mode, m.inheritedRepoReason(row.Name))
+				if !row.Inventory {
+					m.pickerScope(c, pal, row.Name)
+				}
 			}
 			if repo != nil && repo.EffectiveWatchMode() == store.RepoWatchExclude {
 				key := "repoRemovalOutside"
