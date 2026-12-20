@@ -175,14 +175,13 @@ func (w *Watcher) ProbeRepoAccess(ctx context.Context, repos []store.RepoConfig,
 	if ghClient == nil {
 		return false
 	}
-	ctx = w.readContext(ctx)
+	ctx, cancel := context.WithTimeout(w.readContext(ctx), w.roundBudget)
+	defer cancel()
 	accessCheck := sync.OnceValue(func() *gh.AccessCheck {
 		if check := checkFor(ctx); check != nil {
 			return check
 		}
-		identityCtx, cancel := context.WithTimeout(ctx, w.readTimeout)
-		defer cancel()
-		return ghClient.NewAccessCheck(identityCtx)
+		return ghClient.NewAccessCheck(ctx)
 	})
 	var next atomic.Int64
 	var discoveryInvalidated atomic.Bool
@@ -238,14 +237,13 @@ func (w *Watcher) ProbeRepoAccess(ctx context.Context, repos []store.RepoConfig,
 					}
 					continue
 				}
-				probeCtx, cancel := context.WithTimeout(ctx, w.readTimeout)
+
 				unknownOwnerRepo := unknownVisibility && !explicitWatch[key]
 				confirm := explicitWatch[key] || confirmMissing[key]
 				if wasBlocked {
 					confirm = !unknownOwnerRepo
 				}
-				status := check.Repo(probeCtx, owner, repo, now, confirm)
-				cancel()
+				status := check.Repo(ctx, owner, repo, now, confirm)
 				// A rename is not authorization to read or publish at the target.
 				if status.RenamedTo != "" {
 					status.Blocked = true
