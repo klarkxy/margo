@@ -33,7 +33,17 @@ func TestDaemonSmoke(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(configDir, "config.json"), []byte(`{"github":{"user":"smoke-bot"},"model":"m","watch":{"who":"all"}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	verified := make(chan struct{})
 	github := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/repos/o/r/pulls/1" {
+			select {
+			case <-verified:
+			case <-r.Context().Done():
+				return
+			}
+			fmt.Fprint(w, `{"number":1,"state":"open","head":{"sha":"abc"},"base":{"repo":{"full_name":"o/r"}}}`)
+			return
+		}
 		if r.URL.Path == "/user" {
 			fmt.Fprint(w, `{"login":"smoke-bot"}`)
 			return
@@ -112,8 +122,17 @@ func TestDaemonSmoke(t *testing.T) {
 	if key.Number != 1 {
 		t.Fatalf("review key: %v", key)
 	}
-	if id == "" {
-		t.Error("manual review did not start an attempt immediately")
+	if id != "" {
+		t.Fatal("manual review started before verification")
+	}
+	close(verified)
+	select {
+	case a := <-executor.Started:
+		if a.ID == "" || a.PR != key || a.Head != "abc" {
+			t.Fatalf("unexpected attempt %+v", a)
+		}
+	case <-ctx.Done():
+		t.Fatal("verified manual review did not start")
 	}
 }
 

@@ -30,6 +30,10 @@ func (e *Engine) reloadConfig() {
 	delete(e.loggedOnce, "config")
 	changed := !e.haveConfig || !reflect.DeepEqual(cfg, e.cfg)
 	if changed {
+		for _, pr := range e.prs {
+			pr.cancelChecks()
+			pr.cancelDetail()
+		}
 		e.scopeRevision++
 	}
 	e.discovery.revision = revision
@@ -204,6 +208,12 @@ func (e *Engine) decideAndDispatch(keys []state.PRKey) {
 }
 
 func (e *Engine) applyDecision(pr *prState, d policy.Decision, now time.Time) {
+	d = e.nextAction(pr, pr.recoveredDecision(d, now), now)
+	if d.Reason == policy.ReasonVerificationPending && !pr.lastProbe.IsZero() && pr.detail == nil && !e.probeActive(pr.key) && !e.paused && d.At.IsZero() {
+		if at := pr.lastProbe.Add(e.settings.Interval); at.After(now) {
+			d.At = at
+		}
+	}
 	if pr.decision != d {
 		pr.dirty = true
 	}
@@ -235,19 +245,22 @@ func (e *Engine) applyDecision(pr *prState, d policy.Decision, now time.Time) {
 		pr.running.cause = causeSuperseded
 		pr.running.cancel()
 	}
+	pr.timerEpoch++
 	if pr.timerStop != nil {
 		pr.timerStop()
 		pr.timerStop = nil
 	}
-	if !e.shutdown && d.Action == policy.ActionWait && d.At.After(now) {
+	if !e.shutdown && d.Action == policy.ActionWait && d.At.After(now) && !isReadWait(d.Reason) {
+		epoch, version := pr.timerEpoch, e.pullVersion(pr.key)
 		key := pr.key
 		delay := d.At.Sub(now)
 		pr.timerStop = e.clock.AfterFunc(delay, func() {
 			e.send(func() {
-				if p, ok := e.prs[key]; ok {
-					p.timerStop = nil
+				if e.shutdown || e.prs[key] != pr || pr.timerEpoch != epoch || version != e.pullVersion(key) {
+					return
 				}
-				e.decideAndDispatch([]state.PRKey{key})
+				pr.timerStop = nil
+				e.decideAndDispatch(nil)
 			})
 		})
 	}
@@ -283,7 +296,9 @@ func (pr *prState) cancelChecks() {
 func (e *Engine) fetchChecks(pr *prState) {
 	key, sha, me := pr.key, pr.obs.HeadSHA, e.me
 	epoch, interval := pr.checksEpoch, policy.CheckInterval(e.settings.Interval)
-	ctx, cancel := context.WithCancel(e.bgCtx)
+	version, gen := e.pullVersion(key), pr.gen
+	client := e.readClient()
+	ctx, cancel := context.WithCancel(e.readContext(e.bgCtx))
 	pr.checksCancel = cancel
 	e.bgWG.Add(1)
 	go func() {
@@ -292,11 +307,20 @@ func (e *Engine) fetchChecks(pr *prState) {
 		result, err := e.watcher.HeadChecks(ctx, interval, key.Owner, key.Repo, sha)
 		e.send(func() {
 			p := e.prs[key]
+			if e.readProbe == pr && p == pr && p.checksEpoch == epoch {
+				e.readProbe = nil
+				defer e.wakeReads()
+			}
 			if e.shutdown || p != pr || p.checksEpoch != epoch {
 				return
 			}
 			p.checksCancel = nil
-			if !strings.EqualFold(me, e.me) || p.obs == nil || !strings.EqualFold(p.obs.HeadSHA, sha) {
+			current := e.pullVersion(key)
+			if client != e.readClient() || gen != p.gen || version.scope != current.scope || version.requestID != current.requestID || !strings.EqualFold(me, e.me) || p.obs == nil || !strings.EqualFold(p.obs.HeadSHA, sha) {
+				e.decideAndDispatch([]state.PRKey{key})
+				return
+			}
+			if errors.Is(err, errReadHeld) {
 				e.decideAndDispatch([]state.PRKey{key})
 				return
 			}
@@ -346,7 +370,7 @@ func (e *Engine) dispatch(now time.Time) {
 		}
 		d := policy.Decide(e.input(pick, now))
 		e.applyDecision(pick, d, now)
-		if d.Action != policy.ActionRun {
+		if pick.decision.Action != policy.ActionRun {
 			continue
 		}
 		if !e.startAttempt(pick, now) {

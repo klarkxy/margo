@@ -47,6 +47,12 @@ func (e *Engine) startAttempt(pr *prState, now time.Time) bool {
 		e.logf("start attempt %s: %v", attempt.ID, err)
 		return false
 	}
+	if pr.recovery != nil {
+		if pr.isRecoveredAttempt(d) {
+			*pr.recovery.next = now.Add(time.Second)
+		}
+		pr.recovery = nil
+	}
 	if attempt.Trigger == policy.TriggerWatch {
 		e.pruneWatchStarts(now)
 		e.watchStarts = append(e.watchStarts, now)
@@ -75,8 +81,9 @@ func (e *Engine) startAttempt(pr *prState, now time.Time) bool {
 	}
 	e.indexStartedAttempt(view)
 	cfg := e.cfg
+	execCtx := e.readContext(attemptCtx)
 	go func() {
-		result := e.executor.Run(attemptCtx, cfg, attempt, func(p Progress) {
+		result := e.executor.Run(execCtx, cfg, attempt, func(p Progress) {
 			e.send(func() {
 				current, ok := e.prs[pr.key]
 				if !ok || current.running == nil || current.running.attempt.ID != attempt.ID {
@@ -301,7 +308,7 @@ func (e *Engine) startAutoPost(pr *prState, attemptID, draftID, head string, tri
 	e.pubWG.Add(1)
 	go func() {
 		defer e.pubWG.Done()
-		ctx, cancel := context.WithTimeout(e.pubCtx, 2*time.Minute)
+		ctx, cancel := context.WithTimeout(e.readContext(e.pubCtx), 2*time.Minute)
 		publication := state.Publication{Status: "skipped"}
 		// A refused gate is settled on the actor: a hold that can still clear
 		// keeps the draft deferred instead of recording a terminal skip.

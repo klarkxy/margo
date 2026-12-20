@@ -185,19 +185,7 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 			recoverFailed = true
 			continue
 		}
-		view.Outcome = state.OutcomeInterrupted
-		view.FinishedAt = now
-		key, err := state.ParsePRKey(view.PR)
-		if err == nil {
-			pr := e.pr(key)
-			e.indexFinishedAttempt(pr, view)
-			pr.summaries = append(pr.summaries, policy.AttemptSummary{
-				ID: view.ID, Head: view.Head, Trigger: view.Trigger, Retry: view.Retry,
-				RequestID: requestIDs[view.ID],
-				Outcome:   state.OutcomeInterrupted,
-				StartedAt: view.StartedAt, FinishedAt: now,
-			})
-		}
+		applyFinish(view, ev)
 	}
 	if recoverFailed {
 		readiness = "recovery_failed"
@@ -214,7 +202,13 @@ func (e *Engine) recoverStartup(ctx context.Context) string {
 	for _, key := range e.book.Keys() {
 		e.pr(key)
 	}
+	var nextRecovery time.Time
 	for _, pr := range e.prs {
+		if req := e.book.Request(pr.key); req != nil {
+			pr.recovery = &recoveryPlan{next: &nextRecovery, requestID: req.ID, manual: true}
+		} else if len(pr.summaries) > 0 {
+			pr.recovery = &recoveryPlan{next: &nextRecovery}
+		}
 		if pr.obs != nil || len(pr.summaries) == 0 {
 			continue
 		}
@@ -375,6 +369,8 @@ func (e *Engine) loop(ctx context.Context) {
 			return
 		}
 		select {
+		case <-e.readChanged:
+			e.wakeReads()
 		case fn := <-e.events:
 			fn()
 		case <-done:
@@ -396,6 +392,9 @@ func (e *Engine) runningAttempts() []*runningAttempt {
 
 func (e *Engine) beginShutdown() {
 	e.shutdown = true
+	if e.readStop != nil {
+		e.readStop()
+	}
 	e.bgCancel()
 	if e.pollTimer != nil {
 		e.pollTimer()

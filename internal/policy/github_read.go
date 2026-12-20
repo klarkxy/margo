@@ -2,6 +2,7 @@ package policy
 
 import (
 	"context"
+	"errors"
 	"math/rand/v2"
 	"sync"
 	"time"
@@ -140,7 +141,9 @@ func (g *GitHubReadGate) status(key GitHubReadKey, now time.Time) GitHubReadStat
 	s.Allowed = false
 	if c.probe != nil || local != nil && local.probe != nil {
 		s.Reason = "permit"
-	} else if !now.Before(s.Until) && c.operation == key.Operation {
+	} else if !now.Before(s.Until) && (c.operation == key.Operation || c.reason == string(gh.ReadRateLimit)) {
+		// Quota is account-wide. Its original caller may have been canceled.
+		// Server incidents still require the failing operation.
 		s.Allowed, s.Probe = true, true
 	}
 	return s
@@ -208,6 +211,14 @@ func (p *GitHubReadPermit) Record(err error) {
 	if ownsProbe {
 		defer g.notify()
 		success := !p.superseded && err == nil && p.ctx.Err() == nil
+		if !success && !p.superseded && p.ctx.Err() == nil && !errors.Is(err, context.Canceled) && (!attributed || failure.Kind != gh.ReadRateLimit && failure.Kind != gh.ReadServer && failure.Kind != gh.ReadCanceled) {
+			for _, cooldown := range []*readCooldown{local, shared} {
+				if cooldown.owns(p) {
+					cooldown.until = g.now().Add(time.Minute)
+					cooldown.confirmed = false
+				}
+			}
+		}
 		if shared.release(p, success) {
 			group.shared = nil
 			group.recent = [2]readIncident{}

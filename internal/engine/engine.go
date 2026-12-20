@@ -120,6 +120,7 @@ type runningAttempt struct {
 }
 
 type prState struct {
+	recovery            *recoveryPlan
 	observationSeq      uint64
 	verificationPending bool
 	verificationReason  string
@@ -143,6 +144,8 @@ type prState struct {
 	ready          bool
 	readyAt        time.Time
 	timerStop      func() bool
+	timerEpoch     uint64
+	detail         *detailRead
 	view           *PRView
 	dirty          bool
 }
@@ -246,6 +249,12 @@ type Engine struct {
 	tokenSpends          []tokenSpend
 	polling              bool
 	pollTimer            func() bool
+	readProbe            *prState
+	reads                *policy.GitHubReadGate
+	readChanged          <-chan struct{}
+	readStop             func() bool
+	readAt               time.Time
+	readEpoch            uint64
 	loggedOnce           map[string]string
 	recoveryFailed       bool
 	shutdown             bool
@@ -295,6 +304,7 @@ func New(opts Options) (*Engine, error) {
 		loadActive:    opts.LoadActive,
 		pool:          opts.Pool,
 		clock:         opts.Clock,
+		reads:         policy.NewGitHubReadGate(opts.Clock.Now, nil),
 		logf:          opts.Logf,
 		onPriority:    opts.OnPriority,
 		shutdownGrace: shutdownGrace,

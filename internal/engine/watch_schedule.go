@@ -21,6 +21,8 @@ type discoveryCoordinator struct {
 	inventory          WatchInventory
 	refresh            WatchRefresh
 	force              bool
+	wakePending        bool
+	probing            []state.PRKey
 	pausedGeneration   uint64
 	awaitingCoverage   bool
 }
@@ -48,7 +50,18 @@ func (e *Engine) setPollTimer(ctx context.Context, delay time.Duration) {
 	})
 }
 
-func (e *Engine) kickPoll(ctx context.Context) { e.setPollTimer(ctx, 0) }
+func (e *Engine) kickPoll(ctx context.Context) {
+	if e.polling {
+		e.discovery.wakePending = true
+		return
+	}
+	e.setPollTimer(ctx, 0)
+}
+
+func (e *Engine) probeActive(key state.PRKey) bool {
+	return slices.Contains(e.discovery.probing, key)
+}
+
 func (e *Engine) pollInterval() time.Duration {
 	interval := e.settings.Interval
 	if interval <= 0 {
@@ -63,7 +76,7 @@ func (e *Engine) pollInterval() time.Duration {
 func (e *Engine) schedulePoll(ctx context.Context) {
 	d := &e.discovery
 	d.lastFinished = e.clock.Now()
-	if d.force {
+	if d.force || d.wakePending {
 		e.kickPoll(ctx)
 	} else {
 		e.setPollTimer(ctx, e.pollInterval())
@@ -159,6 +172,7 @@ func (e *Engine) startPoll(ctx context.Context) {
 	d := &e.discovery
 	force := d.force
 	d.force = false
+	d.wakePending = false
 	if d.refresh.State == "queued" {
 		d.refresh.State = "running"
 		d.refresh.Mode = e.refreshMode()
@@ -175,13 +189,14 @@ func (e *Engine) startPoll(ctx context.Context) {
 	}
 	cfg, paused, revision := e.cfg, e.paused, e.scopeRevision
 	pauseGeneration := d.pausedGeneration
-	pollCtx, commitAffiliated := gh.StageAffiliatedRepos(e.bgCtx)
+	pollCtx, commitAffiliated := gh.StageAffiliatedRepos(e.readContext(e.bgCtx))
 	e.polling = true
 	e.publishSnapshot("")
 	// Accept only a result for the config and pause generation that requested
 	// it. The callback is never run from the network goroutine.
 	accept := func(outcome *watch.PollOutcome, err error, login string) bool {
 		e.polling = false
+		d.probing = nil
 		if e.shutdown || pollCtx.Err() != nil {
 			return false
 		}
@@ -283,21 +298,15 @@ func (e *Engine) startPoll(ctx context.Context) {
 		if err == nil {
 			missing := missingPulls(result, candidates)
 			if len(missing) > 0 {
-				// Check the observation generation before and after the network read.
-				current, callErr := callActor(e, pollCtx, func() (bool, error) {
-					if e.scopeRevision != revision || e.paused || pauseGeneration != e.discovery.pausedGeneration {
-						return false, nil
+				approved, callErr := callActor(e, pollCtx, func() ([]state.PRKey, error) {
+					if e.paused || pauseGeneration != d.pausedGeneration || revision != e.scopeRevision ||
+						(result.Me != "" && e.me != "" && !strings.EqualFold(result.Me, e.me)) {
+						return nil, nil
 					}
-					for _, key := range missing {
-						if e.pullVersion(key) == versions[key] {
-							e.pr(key).awaitVerification("awaiting_probe")
-						}
-					}
-					e.publishSnapshot("")
-					return true, nil
+					return e.planProbes(missing, versions), nil
 				})
-				if prober, ok := poller.(PRProber); ok && current && callErr == nil {
-					probed = prober.ProbePRs(pollCtx, missing)
+				if prober, ok := poller.(PRProber); ok && callErr == nil && len(approved) != 0 {
+					probed = prober.ProbePRs(pollCtx, approved)
 				}
 			}
 		}

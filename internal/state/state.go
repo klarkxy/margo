@@ -122,6 +122,7 @@ type ReviewParams struct {
 }
 
 type Request struct {
+	Head        string       `json:"head,omitempty"`
 	ID          string       `json:"id,omitempty"`
 	Params      ReviewParams `json:"params"`
 	RequestedAt time.Time    `json:"requested_at"`
@@ -135,6 +136,7 @@ type FindingEntry struct {
 }
 
 type PRDoc struct {
+	CanceledHead           string                  `json:"canceled_head,omitempty"`
 	Key                    PRKey                   `json:"-"`
 	Repo                   string                  `json:"repo"`
 	Number                 int                     `json:"number"`

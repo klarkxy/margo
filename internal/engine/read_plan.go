@@ -1,0 +1,209 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"time"
+
+	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/policy"
+	"github.com/klarkxy/margo/internal/state"
+)
+
+var errReadHeld = errors.New("GitHub read waiting for permission")
+
+// Check on the actor for planning, acquire again after rate scheduling on the wire.
+func (e *Engine) readContext(ctx context.Context) context.Context {
+	return gh.WithReadAdmission(ctx, func(ctx context.Context, host, identity, repo, operation string) (func(error), error) {
+		key := policy.GitHubReadKey{Host: host, Identity: identity, Repo: repo, Operation: operation}
+		permit, status := e.reads.Acquire(ctx, key)
+		if permit == nil {
+			return nil, errReadHeld
+		}
+		return func(err error) {
+			permit.Record(err)
+			if failure, ok := gh.ReadFailureOf(err); ok && (failure.Kind == gh.ReadRateLimit || failure.Kind == gh.ReadServer) || status.Probe {
+				e.send(func() {
+					if !e.shutdown {
+						e.watchRead(e.reads.Check(key))
+						e.decideAndDispatch(nil)
+					}
+				})
+			}
+		}, nil
+	})
+}
+
+func (e *Engine) readClient() *gh.Client {
+	if w, ok := e.watcher.(interface{ GitHub() *gh.Client }); ok {
+		return w.GitHub()
+	}
+	return nil
+}
+
+func (e *Engine) readStatus(repo, operation string) policy.GitHubReadStatus {
+	c := e.readClient()
+	if c == nil {
+		return policy.GitHubReadStatus{Allowed: true}
+	}
+	host, id := c.ReadIdentity()
+	s := e.reads.Check(policy.GitHubReadKey{Host: host, Identity: id, Repo: strings.ToLower(repo), Operation: operation})
+	if reset := c.ReadBlockedUntil("core"); reset.After(e.clock.Now()) && reset.After(s.Until) {
+		s.Allowed, s.Probe, s.Reason, s.Until = false, false, "rate_limit", reset
+	}
+	return s
+}
+
+// One clock wake for all blocked reads. Gate changes release waiters after a probe.
+func (e *Engine) watchRead(s policy.GitHubReadStatus) {
+	if s.Allowed || e.shutdown {
+		return
+	}
+	e.readChanged = s.Changed
+	if !s.Until.After(e.clock.Now()) || e.readStop != nil && !s.Until.Before(e.readAt) {
+		return
+	}
+	if e.readStop != nil {
+		e.readStop()
+	}
+	e.readEpoch++
+	epoch := e.readEpoch
+	e.readAt = s.Until
+	e.readStop = e.clock.AfterFunc(s.Until.Sub(e.clock.Now()), func() {
+		e.send(func() {
+			if epoch != e.readEpoch || e.shutdown {
+				return
+			}
+			e.readStop = nil
+			e.wakeReads()
+			if !e.paused && e.readProbe == nil {
+				e.kickPoll(e.bgCtx)
+			}
+		})
+	})
+}
+
+func (e *Engine) wakeReads() {
+	e.readChanged = nil
+	if !e.shutdown {
+		e.decideAndDispatch(nil)
+	}
+}
+
+func isReadWait(r policy.Reason) bool { return strings.HasPrefix(string(r), "github_read_") }
+
+func (e *Engine) nextAction(pr *prState, d policy.Decision, now time.Time) policy.Decision {
+	if e.shutdown || e.recoveryFailed || d.Reason == policy.ReasonClosed {
+		return d
+	}
+	if pr.obs != nil && pr.obs.HeadSHA != "" && strings.EqualFold(e.book.CanceledHead(pr.key), pr.obs.HeadSHA) {
+		d.Action, d.Reason, d.At, d.NeedChecks = policy.ActionIdle, policy.ReasonCanceled, time.Time{}, false
+		return d
+	}
+	if pr.running != nil || d.Action == policy.ActionIdle || d.Action == policy.ActionWait && !d.NeedChecks && d.At.IsZero() && d.Reason != policy.ReasonVerificationPending {
+		return d
+	}
+	if w, ok := e.watcher.(interface{ GitHub() *gh.Client }); ok && w.GitHub() == nil {
+		d.Action, d.Reason, d.At, d.NeedChecks = policy.ActionWait, policy.ReasonIdentityUnknown, time.Time{}, false
+		return d
+	}
+	op := "get_pr"
+	if d.NeedChecks || d.Reason == policy.ReasonChecksPending || d.Reason == policy.ReasonChecksFailed {
+		op = "get"
+	}
+	status := e.readStatus(pr.key.FullName(), op)
+	if e.readProbe != nil && e.readProbe.detail == nil && e.readProbe.checksCancel == nil {
+		e.readProbe = nil
+	}
+	if status.Probe && e.readProbe != nil {
+		d.Action, d.Reason, d.At, d.NeedChecks = policy.ActionWait, "github_read_permit", time.Time{}, false
+		return d
+	}
+	if !status.Allowed {
+		e.watchRead(status)
+		if d.NeedChecks || !d.At.After(status.Until) || !status.Until.After(now) {
+			d.Action, d.Reason, d.At, d.NeedChecks = policy.ActionWait, policy.Reason("github_read_"+status.Reason), status.Until, false
+			if !d.At.After(now) {
+				d.At = time.Time{}
+			}
+		}
+		return d
+	}
+	if status.Probe && d.NeedChecks && pr.checksCancel == nil && !e.paused {
+		e.readProbe = pr
+	}
+	if d.Action != policy.ActionRun && !(status.Probe && d.Reason == policy.ReasonVerificationPending && !e.paused) {
+		return d
+	}
+	if pr.detail != nil || e.probeActive(pr.key) || status.Probe || (pr.obs == nil || pr.verificationPending) && e.readClient() != nil {
+		d.Action, d.Reason = policy.ActionWait, policy.ReasonVerificationPending
+		if pr.detail == nil && !e.probeActive(pr.key) && e.readClient() != nil {
+			if due := pr.lastProbe.Add(e.settings.Interval); pr.verificationPending && due.After(now) && !status.Probe {
+				d.At = due
+				return d
+			}
+			if status.Probe {
+				e.readProbe = pr
+			}
+			e.startDetail(pr, e.readClient(), false)
+		}
+	}
+	return d
+}
+
+type detailRead struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+	err    error
+}
+
+func (pr *prState) cancelDetail() {
+	if pr.detail != nil {
+		pr.detail.cancel()
+	}
+}
+
+func (e *Engine) startDetail(pr *prState, client *gh.Client, reopen bool) *detailRead {
+	if pr.detail != nil {
+		return pr.detail
+	}
+	key := pr.key
+	version := e.pullVersion(key)
+	active := e.readClient()
+	ctx, cancel := context.WithTimeout(gh.WithReadLimits(e.readContext(e.bgCtx), time.Minute, e.clock.Now), time.Minute)
+	r := &detailRead{cancel: cancel, done: make(chan struct{})}
+	pr.detail = r
+	e.bgWG.Add(1)
+	go func() {
+		defer e.bgWG.Done()
+		live, err := client.GetPR(gh.WithReadClass(ctx, gh.ReadInteractive), key.Owner, key.Repo, key.Number)
+		e.send(func() {
+			defer close(r.done)
+			defer cancel()
+			pr.detail = nil
+			if e.readProbe == pr {
+				e.readProbe = nil
+				defer e.wakeReads()
+			}
+			r.err = errReadHeld
+			if !e.shutdown && !errors.Is(ctx.Err(), context.Canceled) && active == e.readClient() && version == e.pullVersion(key) && pr == e.prs[key] {
+				if err == nil && live.Matches(key.Owner, key.Repo, key.Number) && live.State == "open" && live.HeadSHA != "" {
+					e.observeOpenPull(key, live.Pull(), e.clock.Now())
+					r.err = nil
+				} else if !reopen {
+					if err == nil && live.Matches(key.Owner, key.Repo, key.Number) && live.State == "closed" {
+						_ = e.closePull(key)
+					} else {
+						pr.lastProbe = e.clock.Now()
+						pr.awaitVerification("detail_unavailable")
+					}
+				}
+			}
+			if !e.shutdown {
+				e.decideAndDispatch([]state.PRKey{key})
+			}
+		})
+	}()
+	return r
+}

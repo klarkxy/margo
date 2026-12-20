@@ -27,6 +27,7 @@ func needsVerification(text string) bool {
 
 type pullVersion struct {
 	scope, seq uint64
+	head       string
 	requestID  string
 	requested  bool
 }
@@ -35,6 +36,9 @@ func (e *Engine) pullVersion(key state.PRKey) pullVersion {
 	v := pullVersion{scope: e.scopeRevision}
 	if pr := e.prs[key]; pr != nil {
 		v.seq = pr.observationSeq
+		if pr.obs != nil {
+			v.head = pr.obs.HeadSHA
+		}
 	}
 	if req := e.book.Request(key); req != nil {
 		v.requestID = req.ID
@@ -96,7 +100,7 @@ func (e *Engine) probeSnapshot(now time.Time) ([]probeCandidate, map[state.PRKey
 			scope = e.watcher.Scope(e.cfg, repo)
 			scopes[repo] = scope
 		}
-		if scope.Blocked {
+		if scope.Blocked || pr.detail != nil {
 			continue
 		}
 		local := pr.running != nil || pr.verificationPending || e.hasOpenWork(key) || e.hasRecentFailure(pr, now)
@@ -150,6 +154,36 @@ func missingPulls(result watch.Result, candidates []probeCandidate) []state.PRKe
 	return missing
 }
 
+// The list may have been in flight while the actor observed a new head or
+// replaced a request. Only spend probe budget on the surviving candidates.
+func (e *Engine) planProbes(missing []state.PRKey, versions map[state.PRKey]pullVersion) []state.PRKey {
+	var approved []state.PRKey
+	probeSelected := e.readProbe != nil
+	for _, key := range missing {
+		version, ok := versions[key]
+		pr := e.prs[key]
+		if !ok || pr == nil || pr.detail != nil || version != e.pullVersion(key) || (pr.obs != nil && pr.obs.State == "closed") {
+			continue
+		}
+		pr.awaitVerification("awaiting_probe")
+		if s := e.readStatus(key.FullName(), "get_pr"); !s.Allowed {
+			e.watchRead(s)
+			continue
+		} else if s.Probe {
+			if probeSelected {
+				continue
+			}
+			probeSelected = true
+		}
+		approved = append(approved, key)
+	}
+	if len(approved) != 0 {
+		e.discovery.probing = approved
+		e.publishSnapshot("")
+	}
+	return approved
+}
+
 func (e *Engine) openRepos(now time.Time) map[string]bool {
 	open := map[string]bool{}
 	for key, pr := range e.prs {
@@ -177,6 +211,7 @@ func (e *Engine) openRepos(now time.Time) map[string]bool {
 func (e *Engine) clearReviewerFacts() {
 	for _, pr := range e.prs {
 		pr.invalidateChecks()
+		pr.cancelDetail()
 		if pr.obs != nil {
 			pr.obs.ReviewersKnown = false
 			pr.obs.RequestedReviewers = nil
@@ -315,6 +350,7 @@ func (e *Engine) observeOpenPull(key state.PRKey, pull gh.Pull, now time.Time) {
 		}
 	} else {
 		pr.invalidateChecks()
+		pr.cancelDetail()
 		pr.gen++
 	}
 	pr.obs = &policy.Observation{
@@ -368,6 +404,7 @@ func (e *Engine) closePull(key state.PRKey) error {
 	pr.obs = &policy.Observation{State: "closed"}
 	pr.decision = policy.Decision{Action: policy.ActionIdle, Reason: policy.ReasonClosed}
 	pr.invalidateChecks()
+	pr.cancelDetail()
 	pr.dirty = true
 	if pr.running != nil && (pr.running.cause == "" || pr.running.cause == causeSuperseded) {
 		pr.running.cause = causeStopped

@@ -71,29 +71,39 @@ func (e *Engine) call(ctx context.Context, fn func() error) error {
 // RecheckClosed issues a live read outside the actor; an old open response
 // must not reopen a subsequently closed PR or supersede a new request.
 func (e *Engine) RecheckClosed(ctx context.Context, k state.PRKey, client *gh.Client) error {
-	version, err := callActor(e, ctx, func() (pullVersion, error) { return e.pullVersion(k), nil })
+	r, err := callActor(e, ctx, func() (*detailRead, error) {
+		pr := e.prs[k]
+		if pr == nil || pr.obs == nil || pr.obs.State != "closed" {
+			return nil, runner.ErrRefused
+		}
+		return e.startDetail(pr, client, true), nil
+	})
 	if err != nil {
 		return err
 	}
-	live, err := client.GetPR(ctx, k.Owner, k.Repo, k.Number)
-	if err != nil || !live.Matches(k.Owner, k.Repo, k.Number) || live.State != "open" || live.HeadSHA == "" {
-		return fmt.Errorf("%w: cannot verify that PR %s is open", runner.ErrRefused, k)
-	}
-	return e.call(ctx, func() error {
-		pr := e.prs[k]
-		if pr == nil || pr.obs == nil || pr.obs.State != "closed" || e.pullVersion(k) != version {
-			return fmt.Errorf("%w: PR %s changed while checking it; retry", runner.ErrRefused, k)
+	select {
+	case <-r.done:
+		if r.err != nil {
+			return fmt.Errorf("%w: cannot verify that PR %s is open", runner.ErrRefused, k)
 		}
-		e.observeOpenPull(k, live.Pull(), e.clock.Now())
-		e.publishSnapshot("")
 		return nil
-	})
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-e.loopDone:
+		return ErrStopped
+	}
 }
 
 func (e *Engine) Request(ctx context.Context, k state.PRKey, p state.ReviewParams, via string) (string, error) {
 	return callActor(e, ctx, func() (string, error) {
 		if existing, ok := e.prs[k]; ok && existing.obs != nil && existing.obs.State == "closed" {
 			return "", fmt.Errorf("%w: PR %s is closed; only open PRs can be reviewed", runner.ErrRefused, k)
+		}
+		if pending := e.book.Request(k); pending != nil && pending.Params == p && pending.Via == via {
+			if pr := e.prs[k]; pr != nil && pr.running != nil && pr.running.attempt.RequestID == pending.ID {
+				return pr.running.attempt.ID, nil
+			}
+			return "", nil
 		}
 		now := e.clock.Now()
 		req := state.Request{ID: newRequestID(now), Params: p, RequestedAt: now, Via: via}
@@ -102,6 +112,8 @@ func (e *Engine) Request(ctx context.Context, k state.PRKey, p state.ReviewParam
 			return "", err
 		}
 		pr := e.pr(k)
+		pr.cancelChecks()
+		pr.cancelDetail()
 		pr.dirty = true
 		prevRunning := pr.running
 		if pr.running != nil && pr.running.cause == "" {
@@ -116,14 +128,67 @@ func (e *Engine) Request(ctx context.Context, k state.PRKey, p state.ReviewParam
 	})
 }
 
+// RetryIntent identifies the exact failed attempt selected from a snapshot.
+// A repeated selection cannot replace a pending request or reset its backoff.
+type RetryIntent struct {
+	Key             state.PRKey
+	Head, AttemptID string
+}
+
+func (e *Engine) RegisterRetries(ctx context.Context, intents []RetryIntent) (int, error) {
+	return callActor(e, ctx, func() (int, error) {
+		var keys []state.PRKey
+		defer func() {
+			if len(keys) > 0 {
+				e.decideAndDispatch(keys)
+			}
+		}()
+		for _, intent := range intents {
+			k := intent.Key
+			pr := e.prs[k]
+			if pr == nil || pr.running != nil || pr.publishing || pr.obs == nil || pr.obs.State != "open" || pr.obs.HeadSHA != intent.Head || pr.lastFinishedID != intent.AttemptID || e.book.Request(k) != nil || e.book.CanceledHead(k) == intent.Head {
+				continue
+			}
+			last := e.attempts[intent.AttemptID]
+			if last == nil || last.Head != intent.Head || (last.Outcome != state.OutcomeFailed && last.Outcome != state.OutcomeTimedOut) {
+				continue
+			}
+			// A scheduled retry already represents this intent.
+			d := policy.Decide(e.input(pr, e.clock.Now()))
+			if d.Reason != policy.ReasonFailed {
+				continue
+			}
+			now := e.clock.Now()
+			req := state.Request{ID: newRequestID(now), Head: intent.Head, RequestedAt: now, Via: "batch"}
+			if last.Params != nil {
+				req.Params = *last.Params
+				req.Params.Fresh = false
+			}
+			if err := e.book.SetRequest(k, req); err != nil {
+				return len(keys), err
+			}
+			pr.dirty = true
+			keys = append(keys, k)
+		}
+		return len(keys), nil
+	})
+}
+
 func (e *Engine) Cancel(ctx context.Context, k state.PRKey) error {
 	return e.call(ctx, func() error {
-		if err := e.book.ClearRequest(k); err != nil {
+		head := ""
+		if pr := e.prs[k]; pr != nil && pr.obs != nil {
+			head = pr.obs.HeadSHA
+		}
+		if err := e.book.CancelRequest(k, head); err != nil {
 			e.logf("cancel %s: %v", k, err)
 			return err
 		}
 		if pr, ok := e.prs[k]; ok {
 			pr.dirty = true
+			pr.observationSeq++
+			pr.cancelChecks()
+			pr.cancelDetail()
 			if pr.running != nil && pr.running.cause != causeShutdown {
 				pr.running.cause = causeUserCanceled
 				pr.running.cancel()
@@ -155,6 +220,7 @@ func (e *Engine) SetPaused(ctx context.Context, paused bool) error {
 			} else {
 				for _, pr := range e.prs {
 					pr.cancelChecks()
+					pr.cancelDetail()
 				}
 				e.rebuildInventory(true, false)
 				// An in-flight generation already schedules its replacement.
