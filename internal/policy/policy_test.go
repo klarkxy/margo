@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -606,6 +608,24 @@ func TestShouldAutoPost(t *testing.T) {
 	in.Pull.Draft = true
 	if ok, reason := ShouldAutoPost(in, TriggerWatch); ok || reason != ReasonDraftPR {
 		t.Fatalf("draft %v %v", ok, reason)
+	}
+}
+
+func TestClassifyGitHubReadTimeout(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	client := &gh.Client{BaseURL: server.URL, HTTP: server.Client()}
+	ctx := gh.WithReadLimits(t.Context(), 100*time.Millisecond, time.Now)
+	_, err := client.GetPR(ctx, "o", "r", 1)
+	if !errors.Is(err, context.DeadlineExceeded) || ClassifyError(fmt.Errorf("prepare: %w", err)) != ErrClassGitHubTransient {
+		t.Fatalf("child read: %v", err)
+	}
+	for _, other := range []error{&gitx.TransientError{Err: io.ErrUnexpectedEOF}, &llm.TransportError{Err: context.DeadlineExceeded}, review.ErrReviewTimeout} {
+		if _, ok := gh.ReadFailureOf(other); ok {
+			t.Fatalf("misclassified %T as a GitHub read", other)
+		}
 	}
 }
 
