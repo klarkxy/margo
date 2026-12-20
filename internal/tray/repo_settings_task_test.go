@@ -111,7 +111,6 @@ func TestRepoSettingsTaskNavigation(t *testing.T) {
 		cfg := store.DefaultConfig()
 		cfg.People = []store.PersonConfig{{Login: "alice", Effort: "high"}}
 		m, _ := discoveryT10Fixture(t, cfg, discoveryF58(false))
-		m.advRepoRulesOpen = true
 		v := ui.NewTester(m.View, 1164, 2100)
 		for _, tc := range []struct {
 			field string

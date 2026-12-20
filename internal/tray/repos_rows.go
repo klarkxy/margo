@@ -109,15 +109,17 @@ func (m *Model) ensureRepoConfig(row repoRow) *store.RepoConfig {
 	return &m.cfgForm.Repos[len(m.cfgForm.Repos)-1]
 }
 
-func (m *Model) applyRepoWatchMode(repo *store.RepoConfig, modeIdx int) {
-	switch modeIdx {
-	case 1:
-		repo.SetWatchMode(store.RepoWatchInclude)
-	case 2:
-		repo.SetWatchMode(store.RepoWatchExclude)
-	default:
-		repo.SetWatchMode(store.RepoWatchInherit)
+var repoWatchModes = []string{store.RepoWatchInherit, store.RepoWatchInclude, store.RepoWatchExclude}
+
+func repoWatchModeAt(index int) string {
+	if index < 0 || index >= len(repoWatchModes) {
+		return store.RepoWatchInherit
 	}
+	return repoWatchModes[index]
+}
+
+func (m *Model) applyRepoWatchMode(repo *store.RepoConfig, modeIdx int) {
+	repo.SetWatchMode(repoWatchModeAt(modeIdx))
 	m.stageConfigEdit()
 }
 
