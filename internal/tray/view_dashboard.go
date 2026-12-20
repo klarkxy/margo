@@ -552,16 +552,6 @@ func (m *Model) reposPage(c *ui.Context) {
 		savedMsg = m.Text("cfgApplied")
 	}
 
-	roleLabelMap := map[string]string{
-		"OWNER":                  m.Text("roleOwner"),
-		"MEMBER":                 m.Text("roleMember"),
-		"COLLABORATOR":           m.Text("roleCollab"),
-		"CONTRIBUTOR":            m.Text("roleContrib"),
-		"FIRST_TIME_CONTRIBUTOR": m.Text("roleFirstContrib"),
-		"FIRST_TIMER":            m.Text("roleFirstTimer"),
-		"NONE":                   m.Text("roleNone"),
-	}
-
 	discovery := m.discoverySnapshot()
 	snap, _ := m.ConfigAndMetrics()
 	var legacy []repoRow
@@ -631,7 +621,7 @@ func (m *Model) reposPage(c *ui.Context) {
 						ui.Text(c, m.Text("cfgOwnersHint")).FontSize(12).TextColor(pal.TextMuted).MaxLines(3)
 					})
 				case reposScope:
-					m.repoWatchScope(c, pal, roleLabelMap)
+					m.repoWatchScope(c, pal, discovery)
 				case reposRoutes:
 					m.configRepoExceptions(c, pal)
 					m.runPreviewPanel(c, pal)
@@ -648,7 +638,7 @@ func (m *Model) reposPage(c *ui.Context) {
 	m.configActionBarSlot(c, ready, m.cfgDirty, canSave, savedMsg)
 }
 
-func (m *Model) repoWatchScope(c *ui.Context, pal palette, roleLabelMap map[string]string) {
+func (m *Model) repoWatchScope(c *ui.Context, pal palette, discovery discoveryRead) {
 	ui.Column(c).
 		FillWidth().
 		Padding(14, 16, 14, 16).
@@ -657,62 +647,48 @@ func (m *Model) repoWatchScope(c *ui.Context, pal palette, roleLabelMap map[stri
 			drawPanel(p, r, pal.Surface, pal.Border)
 		}).
 		Children(func() {
+			ui.Text(c, m.Text("repoScopeGlobal")).FillWidth().FontSize(14).Bold().TextColor(pal.Accent)
 			ui.Column(c).FillWidth().Gap(6).Children(func() {
-				ui.Text(c, m.Text("cfgWho")).FontSize(12).Bold().TextColor(pal.TextMuted)
-				prevWho := m.cfgForm.WatchWhoIdx
-				uiSegmented(c, &m.cfgForm.WatchWhoIdx, []string{
-					m.Text("whoMine"),
-					m.Text("whoReq"),
-					m.Text("discoveryAllAuthors"),
-				}, "repos-who-seg")
-				if m.cfgForm.WatchWhoIdx != prevWho {
-					m.stageConfigEdit()
+				ui.Text(c, m.Text("cfgWho")).FillWidth().FontSize(14).Bold().TextColor(pal.Text)
+				account := m.Text("repoScopePending")
+				if login := strings.TrimSpace(discovery.inventory.Login); discovery.err == nil && login != "" {
+					account = "@" + login
 				}
+				ui.Text(c, fmt.Sprintf(m.Text("cfgGitHubActive"), account)).FillWidth().FontSize(12).TextColor(pal.TextMuted)
+				ui.Row(c).FillWidth().Wrap().Gap(6).Children(func() {
+					for i, key := range []string{"whoMine", "whoReq", "discoveryAllAuthors"} {
+						active := m.cfgForm.WatchWhoIdx == i
+						if uiButtonChoice(c, m.Text(key), active).Clicked() && !active {
+							m.cfgForm.WatchWhoIdx = i
+							m.stageConfigEdit()
+						}
+					}
+				})
 				m.whoRoleNote(c, pal)
 			})
-
 			ui.Box(c).FillWidth().Height(1).Background(pal.Border)
-
-			// Which author roles qualify.
-			showAdvRules := m.advRepoRulesOpen || !m.cfgForm.usesDefaultAuthors() || m.roleRepairPending()
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-				if uiDisclosure(c, m.Text("advancedToggle"), showAdvRules).Clicked() {
-					m.advRepoRulesOpen = !m.advRepoRulesOpen
-				}
-				ui.Spacer(c)
-			})
-
-			if showAdvRules {
-				ui.Column(c).FillWidth().Gap(7).Children(func() {
-					ui.Text(c, m.Text("cfgAuthors")).FontSize(12).Bold().TextColor(pal.TextMuted)
-					m.roleMode(c, pal)
-					ui.Row(c).FillWidth().Wrap().Gap(6).Children(func() {
-						for _, role := range allDisplayRoles(m.cfgForm.WatchAuthors) {
-							role := role
-							lbl := roleLabelMap[role]
-							if lbl == "" {
-								lbl = role
+			ui.Column(c).FillWidth().Gap(7).Children(func() {
+				ui.Text(c, m.Text("cfgAuthors")).FillWidth().FontSize(14).Bold().TextColor(pal.Text)
+				m.roleMode(c, pal)
+				ui.Row(c).FillWidth().Wrap().Gap(6).Children(func() {
+					for _, role := range allDisplayRoles(m.cfgForm.WatchAuthors) {
+						active := hasCSVRole(m.cfgForm.WatchAuthors, role)
+						if uiButtonChoice(c, m.roleLabel(role), active).Clicked() {
+							m.cfgForm.ConfirmRoleRepair = false
+							m.cfgForm.WatchAuthors = toggleCSVRole(m.cfgForm.WatchAuthors, role)
+							if m.cfgForm.usesDefaultAuthors() {
+								m.cfgForm.WatchAuthors = strings.Join(store.DefaultWatchAuthors(), ", ")
 							}
-							active := hasCSVRole(m.cfgForm.WatchAuthors, role)
-							if uiButtonChoice(c, lbl, active).Clicked() {
-								m.cfgForm.ConfirmRoleRepair = false
-								m.cfgForm.WatchAuthors = toggleCSVRole(m.cfgForm.WatchAuthors, role)
-								if m.cfgForm.usesDefaultAuthors() {
-									m.cfgForm.WatchAuthors = strings.Join(store.DefaultWatchAuthors(), ", ")
-								}
-								m.stageConfigEdit()
-							}
+							m.stageConfigEdit()
 						}
-					})
+					}
 				})
-			}
-
+			})
 			ui.Box(c).FillWidth().Height(1).Background(pal.Border)
-
 			// Effective scope summary.
 			ui.Column(c).FillWidth().Gap(4).Children(func() {
 				ui.Text(c, m.Text("repoScopeSummaryLabel")).FontSize(12).Bold().TextColor(pal.TextMuted)
-				ui.Text(c, m.repoScopeSummary()).FontSize(12).TextColor(pal.TextMuted)
+				ui.Text(c, m.repoScopeSummary()).FillWidth().FontSize(12).TextColor(pal.TextMuted)
 			})
 		})
 }
@@ -736,7 +712,7 @@ func (m *Model) configRepoExceptions(c *ui.Context, pal palette) {
 func (m *Model) whoRoleNote(c *ui.Context, pal palette) {
 	keys := []string{"whoMineHint", "whoReqHint", "whoAllHint"}
 	idx := max(0, min(m.cfgForm.WatchWhoIdx, len(keys)-1))
-	ui.Text(c, m.Text(keys[idx])).FontSize(12).TextColor(pal.TextMuted)
+	ui.Text(c, m.Text(keys[idx])).FillWidth().FontSize(12).TextColor(pal.TextMuted)
 }
 
 func (m *Model) repositoryList(c *ui.Context, pal palette, rows []repoRow) {

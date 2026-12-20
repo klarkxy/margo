@@ -123,9 +123,6 @@ func (m *Model) jumpToConfigField(key string) {
 	case key == "watch.who" || key == "watch.authors" || strings.HasPrefix(key, "watch.authors["):
 		m.repoTab = reposScope
 		m.focusConfigKey = ""
-		if key != "watch.who" {
-			m.advRepoRulesOpen = true
-		}
 		m.SetActivePage(PageRepos)
 		return
 	case strings.HasPrefix(key, "repos."):

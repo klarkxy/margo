@@ -230,7 +230,6 @@ func TestAuthorChipRoundTripRestoresOriginal(t *testing.T) {
 		m, client := phaseBFixture(t, cfg)
 		m.SetActivePage(PageRepos)
 		m.repoTab = reposScope
-		m.advRepoRulesOpen = true
 		view := ui.NewTester(m.View, 1180, 1300)
 		for i := 0; i < 2; i++ {
 			if err := view.Click(m.Text("roleMember")); err != nil {
@@ -325,7 +324,6 @@ func TestRoleModeSelectionAndChipUndo(t *testing.T) {
 	m, client := phaseBFixture(t, store.DefaultConfig())
 	m.SetActivePage(PageRepos)
 	m.repoTab = reposScope
-	m.advRepoRulesOpen = true
 	v := ui.NewTester(m.View, 1180, 1300)
 	click := func(key string) {
 		t.Helper()

@@ -333,7 +333,6 @@ type Model struct {
 	providerDetailTarget   store.ProviderConfig
 	providerKeyGeneration  uint64
 	customLabelOpen        bool
-	advRepoRulesOpen       bool
 	poolAddOpen            bool
 	routeAddOpen           bool
 	routeEditing           map[string]bool
