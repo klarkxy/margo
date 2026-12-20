@@ -524,8 +524,8 @@ func TestDetachedRepoFormDoesNotHideConfigApplyFailure(t *testing.T) {
 			if err := view.Click(m.Text("repoDiscoveryTab")); err != nil {
 				t.Fatal(err)
 			}
-			if m.repoTab != reposScope || m.cfgForm.NewRepoName != "acme" || !view.HasText(message) {
-				t.Fatal("switching to Scope lost the detached repo input or Apply failure")
+			if m.repoTab != reposDiscovery || m.cfgForm.NewRepoName != "acme" || !view.HasText(message) {
+				t.Fatal("switching to Discovery lost the detached repo input or Apply failure")
 			}
 			clickTestFieldPlaceholder(t, view, "org-or-user")
 			view.Type("acme")

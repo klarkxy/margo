@@ -110,10 +110,20 @@ func (m *Model) jumpToConfigField(key string) {
 	m.focusConfigKey = key
 	sub := ConfigSubPolling
 	switch {
-	case key == "watch.authors" || key == "watch.owners":
+	case key == "watch.owners" || strings.HasPrefix(key, "watch.owners["):
+		m.focusConfigKey = "watch.owners"
+		m.repoTab = reposDiscovery
+		m.SetActivePage(PageRepos)
+		return
+	case key == "routes" || strings.HasPrefix(key, "routes[") || strings.HasPrefix(key, "routes.") || key == "people" || strings.HasPrefix(key, "people["):
+		m.focusConfigKey = ""
+		m.repoTab = reposRoutes
+		m.SetActivePage(PageRepos)
+		return
+	case key == "watch.who" || key == "watch.authors" || strings.HasPrefix(key, "watch.authors["):
 		m.repoTab = reposScope
-		if key == "watch.authors" {
-			m.focusConfigKey = ""
+		m.focusConfigKey = ""
+		if key != "watch.who" {
 			m.advRepoRulesOpen = true
 		}
 		m.SetActivePage(PageRepos)

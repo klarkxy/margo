@@ -52,15 +52,15 @@ func TestUIDiscoveryScopeAndRepair(t *testing.T) {
 		v := ui.NewTester(m.View, 1180, 1400)
 		v.Frame()
 
-		owner, okOwner := v.Find(m.Text("cfgOwners"))
+		_, okOwner := v.Find(m.Text("cfgOwners"))
 		who, okWho := v.Find(m.Text("cfgWho"))
 		authors, okAuthors := v.Find(m.Text("cfgAuthors"))
 		summary, okSummary := v.Find(m.Text("repoScopeSummaryLabel"))
-		if !okOwner || !okWho || !okAuthors || !okSummary {
+		if okOwner || !okWho || !okAuthors || !okSummary {
 			t.Fatalf("missing scope sections: %q", v.Texts())
 		}
-		if !(owner.Y < who.Y && who.Y < authors.Y && authors.Y < summary.Y) {
-			t.Fatalf("scope sections out of order: owners=%v who=%v authors=%v summary=%v", owner.Y, who.Y, authors.Y, summary.Y)
+		if !(who.Y < authors.Y && authors.Y < summary.Y) {
+			t.Fatalf("scope sections out of order: who=%v authors=%v summary=%v", who.Y, authors.Y, summary.Y)
 		}
 
 		for _, tc := range []struct{ button, hint string }{
@@ -165,8 +165,13 @@ func TestUIDiscoveryScopeAndRepair(t *testing.T) {
 		sm, _ := discoveryT10Fixture(t, special, discoveryF58(false))
 		sm.repoTab = reposScope
 		sv := ui.NewTester(sm.View, 1180, 1300)
-		if !sv.HasText(sm.Text("cfgAuthors")) || !sv.HasText(sm.Text("repoRolesNone")) || !sv.HasText(sm.Text("repoRolesEmpty")) || !sv.HasText(sm.Text("repoConfirmOwners")) {
+		if !sv.HasText(sm.Text("cfgAuthors")) || !sv.HasText(sm.Text("repoRolesNone")) || !sv.HasText(sm.Text("repoRolesEmpty")) {
 			t.Fatalf("special scope config not expanded or repair entry missing: %q", sv.Texts())
+		}
+		sm.repoTab = reposDiscovery
+		sv.Frame()
+		if !sv.HasText(sm.Text("repoConfirmOwners")) || !sv.HasText(sm.Text("cfgOwners")) {
+			t.Fatalf("owner repair missing from discovery: %q", sv.Texts())
 		}
 		legacy := store.DefaultConfig()
 		legacy.Watch.Authors = []string{"FUTURE_ROLE", "CONTRIBUTOR"}

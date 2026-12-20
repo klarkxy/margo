@@ -21,6 +21,7 @@ const (
 
 const (
 	reposList = iota
+	reposDiscovery
 	reposScope
 	reposRoutes
 )
@@ -127,7 +128,7 @@ func (m *Model) selectSettingsSub(sub int) {
 }
 
 func (m *Model) jumpToConfigNotice(notice store.ConfigNotice) {
-	if strings.HasPrefix(strings.TrimSpace(notice.Field), "routes[") {
+	if notice.Code == store.NoticeRoutePathPattern || strings.HasPrefix(strings.TrimSpace(notice.Field), "routes[") {
 		m.mu.Lock()
 		if m.repoShortcutQuery {
 			m.clearRepoQuery()
@@ -147,6 +148,8 @@ func (m *Model) openRepoList(query string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.repoTab = reposList
+	m.repoReturn, m.repoMissing = nil, ""
+	m.repoScroll.Y = 0
 	m.repoQuery = query
 	if query != "" {
 		m.inventoryFilter = inventoryAll
@@ -157,6 +160,24 @@ func (m *Model) openRepoList(query string) {
 	}
 	m.repoShortcutQuery = query != ""
 	m.activePage = PageRepos
+}
+
+type repoReturnState struct {
+	name, query string
+	filter      int
+	shortcut    bool
+	scrollY     float32
+}
+
+func (m *Model) openRepoSettings(name string, tab int) {
+	if name != "" {
+		m.repoReturn = &repoReturnState{
+			name: name, query: m.repoQuery, filter: m.inventoryFilter,
+			shortcut: m.repoShortcutQuery, scrollY: m.repoScroll.Y,
+		}
+	}
+	m.repoTab = tab
+	m.repoMissing = ""
 }
 
 func (m *Model) clearRepoQuery() {
@@ -224,7 +245,7 @@ func (m *Model) modelSettingsSectionNav() (sectionNav, bool) {
 func (m *Model) sectionTabs(c *ui.Context) {
 	switch m.destination() {
 	case navRepositories:
-		m.secondaryTabs(c, "repo-sections", &m.repoTab, []string{m.Text("repoListTab"), m.Text("repoDiscoveryTab"), m.Text("routesTab")})
+		m.secondaryTabs(c, "repo-sections", &m.repoTab, []string{m.Text("repoListTab"), m.Text("repoDiscoveryTab"), m.Text("repoScopeTab"), m.Text("routesTab")})
 	case navTelemetry:
 		m.secondaryTabs(c, "metrics-sections", &m.telemetryTab, []string{m.Text("usageTab"), m.Text("uLocalResources")})
 	}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -506,7 +507,7 @@ func (m *Model) renderConfigNotices(c *ui.Context, pal palette, notices []store.
 					ui.Text(c, fmt.Sprintf(m.Text("noticeLegacyPathOnlyRepo"), notice.Field, notice.Value)).FontSize(12).TextColor(pal.Warning)
 					ui.Row(c).Children(func() {
 						if uiButtonSmall(c, m.Text("noticeRepairAdd"), btnSecondary).Clicked() {
-							m.repoTab = reposList
+							m.openRepoList("")
 							m.manualRepoOpen = true
 						}
 					})
@@ -521,6 +522,23 @@ func (m *Model) renderConfigNotices(c *ui.Context, pal palette, notices []store.
 			})
 		}
 	})
+}
+
+func (m *Model) restoreRepoList(back *repoReturnState, d discoveryRead, legacy []repoRow) {
+	m.repoReturn = nil
+	m.repoQuery, m.repoShortcutQuery = back.query, back.shortcut
+	m.inventoryFilter, m.repoScroll.Y = back.filter, back.scrollY
+	key := store.RepoKey(back.name)
+	found := len(store.RepoIndices(store.Config{Repos: m.cfgForm.Repos}, key)) > 0 ||
+		slices.ContainsFunc(d.inventory.Repos, func(r api.WatchRepo) bool { return store.RepoKey(r.Name) == key }) ||
+		slices.ContainsFunc(legacy, func(r repoRow) bool { return store.RepoKey(r.Name) == key })
+	m.SetExpanded("inventory:"+key, found)
+	if !found {
+		m.repoMissing = back.name
+		m.repoScroll.Y = 0
+		m.clearRepoQuery()
+		m.inventoryFilter = inventoryAll
+	}
 }
 
 func (m *Model) reposPage(c *ui.Context) {
@@ -544,9 +562,36 @@ func (m *Model) reposPage(c *ui.Context) {
 		"NONE":                   m.Text("roleNone"),
 	}
 
-	ui.Scroll(c).Key(fmt.Sprintf("repos:%d", m.repoTab)).Fill().Grow(1).Background(pal.Canvas).Children(func() {
+	discovery := m.discoverySnapshot()
+	snap, _ := m.ConfigAndMetrics()
+	var legacy []repoRow
+	if missingWatchRoute(discovery.err) && (m.repoTab == reposList || m.repoReturn != nil) {
+		legacy = m.previewRows(legacyRepoRows(snap.Config, status.WatchedRepos, pulls))
+	}
+	if back := m.repoReturn; back != nil {
+		if m.repoTab != reposList {
+			ui.Row(c).FillWidth().Padding(6, 12, 0, 12).Gap(8).AlignItems(ui.Center).Children(func() {
+				if uiButtonSmall(c, m.Text("repoBackToList"), btnSecondary).Clicked() {
+					m.repoTab = reposList
+				}
+				ui.Text(c, back.name).MinWidth(0).MaxLines(1).Ellipsis("...").FontSize(12).TextColor(pal.TextMuted)
+			})
+		}
+		if m.repoTab == reposList {
+			m.restoreRepoList(back, discovery, legacy)
+		}
+	}
+	scroll := ui.Scroll(c).Key(fmt.Sprintf("repos:%d", m.repoTab)).Fill().Grow(1).MinHeight(0).Background(pal.Canvas)
+	if m.repoTab == reposList {
+		scroll.TrackScroll(&m.repoScroll)
+	} else {
+		m.repoMissing = ""
+	}
+	scroll.Children(func() {
 		ui.Column(c).Key("page:repos").Padding(24, 24, 24, 24).Gap(10).Transition(uiPanelTransition).Children(func() {
-			snap, _ := m.ConfigAndMetrics()
+			if m.repoMissing != "" {
+				ui.Text(c, fmt.Sprintf(m.Text("repoReturnMissing"), m.repoMissing)).FontSize(13).TextColor(pal.Warning)
+			}
 			notices := m.ConfigNotices()
 			activeRevision := snap.ActiveRevision != "" && (snap.ActiveRevision != snap.Revision || len(snap.Issues) > 0)
 			if activeRevision || len(snap.Issues) > 0 || len(notices) > 0 {
@@ -561,7 +606,6 @@ func (m *Model) reposPage(c *ui.Context) {
 				})
 			}
 
-			discovery := m.discoverySnapshot()
 			if m.repoTab == reposList && missingWatchRoute(discovery.err) {
 				ui.Text(c, m.discoveryState(discovery)).FontSize(12).TextColor(pal.TextMuted)
 				m.repoAccessPanel(c, status.RepoAccess)
@@ -578,15 +622,22 @@ func (m *Model) reposPage(c *ui.Context) {
 			}
 			ui.Column(c).Key("repos:body").FillWidth().Gap(16).IgnoreInput(!canSave).AccessDisabled(!canSave).Children(func() {
 				switch m.repoTab {
-				case reposScope:
+				case reposDiscovery:
 					m.ownerPanel(c, pal, discovery)
+					ui.Column(c).FillWidth().Padding(14, 16, 14, 16).Gap(5).Draw(func(p *ui.Painter, r ui.Rect) {
+						drawPanel(p, r, pal.Surface, pal.Border)
+					}).Children(func() {
+						m.ownerField(c, pal)
+						ui.Text(c, m.Text("cfgOwnersHint")).FontSize(12).TextColor(pal.TextMuted).MaxLines(3)
+					})
+				case reposScope:
 					m.repoWatchScope(c, pal, roleLabelMap)
 				case reposRoutes:
-					m.configRoutesSection(c, pal)
+					m.configRepoExceptions(c, pal)
 					m.runPreviewPanel(c, pal)
 				default:
 					if missingWatchRoute(discovery.err) {
-						m.repositoryList(c, pal, m.previewRows(legacyRepoRows(snap.Config, status.WatchedRepos, pulls)))
+						m.repositoryList(c, pal, legacy)
 					} else {
 						m.inventoryList(c, pal, discovery, status.RepoAccess)
 					}
@@ -606,15 +657,6 @@ func (m *Model) repoWatchScope(c *ui.Context, pal palette, roleLabelMap map[stri
 			drawPanel(p, r, pal.Surface, pal.Border)
 		}).
 		Children(func() {
-			// 1. Which accounts or organizations are scanned.
-			ui.Column(c).FillWidth().Gap(5).Children(func() {
-				m.ownerField(c, pal)
-				ui.Text(c, m.Text("cfgOwnersHint")).FontSize(12).TextColor(pal.TextMuted).MaxLines(3)
-			})
-
-			ui.Box(c).FillWidth().Height(1).Background(pal.Border)
-
-			// 2. Which pull requests enter the initial filter.
 			ui.Column(c).FillWidth().Gap(6).Children(func() {
 				ui.Text(c, m.Text("cfgWho")).FontSize(12).Bold().TextColor(pal.TextMuted)
 				prevWho := m.cfgForm.WatchWhoIdx
@@ -631,7 +673,7 @@ func (m *Model) repoWatchScope(c *ui.Context, pal palette, roleLabelMap map[stri
 
 			ui.Box(c).FillWidth().Height(1).Background(pal.Border)
 
-			// 3. Which author roles qualify.
+			// Which author roles qualify.
 			showAdvRules := m.advRepoRulesOpen || !m.cfgForm.usesDefaultAuthors() || m.roleRepairPending()
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
 				if uiDisclosure(c, m.Text("advancedToggle"), showAdvRules).Clicked() {
@@ -667,13 +709,16 @@ func (m *Model) repoWatchScope(c *ui.Context, pal palette, roleLabelMap map[stri
 
 			ui.Box(c).FillWidth().Height(1).Background(pal.Border)
 
-			// 4. Effective scope summary.
+			// Effective scope summary.
 			ui.Column(c).FillWidth().Gap(4).Children(func() {
 				ui.Text(c, m.Text("repoScopeSummaryLabel")).FontSize(12).Bold().TextColor(pal.TextMuted)
 				ui.Text(c, m.repoScopeSummary()).FontSize(12).TextColor(pal.TextMuted)
 			})
 		})
+}
 
+func (m *Model) configRepoExceptions(c *ui.Context, pal palette) {
+	m.configRoutesSection(c, pal)
 	if len(m.cfgForm.People) > 0 {
 		ui.Column(c).
 			FillWidth().
@@ -846,6 +891,8 @@ func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
 			}
 			if invalidName {
 				rename = m.repoNameRepair(c, pal, row.Index)
+			} else {
+				m.pickerScope(c, pal, row.Name)
 			}
 			if repo != nil && repo.EffectiveWatchMode() == store.RepoWatchExclude {
 				key := "repoRemovalOutside"

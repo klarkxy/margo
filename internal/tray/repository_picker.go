@@ -163,11 +163,14 @@ func (m *Model) repoScopeSummary() string {
 	return result
 }
 
-func (m *Model) pickerScope(c *ui.Context, pal palette) {
+func (m *Model) pickerScope(c *ui.Context, pal palette, name string) {
 	ui.Text(c, m.repoScopeSummary()).FontSize(12).TextColor(pal.TextMuted)
-	ui.Row(c).Children(func() {
+	ui.Row(c).FillWidth().Wrap().Gap(6).Children(func() {
 		if uiButtonSmall(c, m.Text("pickerEditScope"), btnSecondary).Clicked() {
-			m.repoTab = reposScope
+			m.openRepoSettings(name, reposScope)
+		}
+		if name != "" && uiButtonSmall(c, m.Text("pickerEditRoutes"), btnSecondary).Clicked() {
+			m.openRepoSettings(name, reposRoutes)
 		}
 	})
 }
@@ -263,7 +266,7 @@ func (m *Model) addRepository(c *ui.Context, pal palette) {
 		if name != "" {
 			ui.Text(c, m.Text("pickerRepoOnly")).FontSize(12).TextColor(pal.TextMuted)
 		}
-		m.pickerScope(c, pal)
+		m.pickerScope(c, pal, "")
 		if name != "" && !existing {
 			sources := m.copyableRepoSources(name)
 			ui.Column(c).FillWidth().Gap(5).Children(func() {

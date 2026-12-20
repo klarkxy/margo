@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/engine"
 	"github.com/klarkxy/margo/internal/finding"
@@ -282,6 +283,9 @@ type Model struct {
 	expanded       map[string]bool
 
 	repoTab              int
+	repoScroll           ui.ScrollState
+	repoReturn           *repoReturnState
+	repoMissing          string
 	modelTab             int
 	telemetryTab         int
 	lastSettingsSub      int

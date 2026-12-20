@@ -580,7 +580,7 @@ func TestConfigPagesKeepDirtyFieldsVisibleDuringReadFailures(t *testing.T) {
 	m.syncConfigFormUI()
 	m.cfgForm.Model = "unsaved-model"
 	m.cfgForm.WatchOwners = "unsaved-owner"
-	m.repoTab = reposScope
+	m.repoTab = reposDiscovery
 	m.cfgForm.Repos[0].Watch = true
 	m.cfgForm.Repos[0].Model = "unsaved-repo-model"
 	m.cfgDirty = true

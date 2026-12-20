@@ -322,6 +322,9 @@ func (m *Model) configModelDefaultSection(c *ui.Context, pal palette) {
 	}).Children(func() {
 		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
 			ui.Text(c, m.Text("defaultModelSec")).FontSize(13.5).Bold().TextColor(pal.Text)
+			if uiButtonSmall(c, m.Text("noticeRepairRoutes"), btnSecondary).Clicked() {
+				m.jumpToConfigField("routes")
+			}
 			if m.cfgForm.Model != m.cfgBase.Model {
 				uiBadge(c, m.Text("cfgPendingConfigTag"), toneWarning)
 			}
