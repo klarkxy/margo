@@ -44,16 +44,13 @@ const accessQuery = `query($owner:String!,$name:String!){
 }`
 
 type AccessCheck struct {
-	client          *Client
-	token           string
-	login           string
-	affiliatedOnce  sync.Once
-	listed          atomic.Bool
-	affiliated      RepoSource
-	inviteMu        sync.Mutex
-	invitations     map[string]accessInvite
-	invitesComplete bool
-	rateLimited     atomic.Bool
+	client      *Client
+	token       string
+	login       string
+	listed      atomic.Bool
+	affiliated  roundRead[RepoSource]
+	invites     roundRead[invitePage]
+	rateLimited atomic.Bool
 }
 
 func (a *AccessCheck) Valid() bool { return a.login != "" && a.token == a.client.currentToken() }
@@ -64,17 +61,12 @@ func (a *AccessCheck) Invitations(ctx context.Context) ([]string, bool) {
 	if !a.Valid() {
 		return nil, false
 	}
-	a.invitation(ctx, "")
-	a.inviteMu.Lock()
-	defer a.inviteMu.Unlock()
-	if a.invitations == nil {
-		a.invitations = map[string]accessInvite{}
-	}
+	page := a.loadInvitations(ctx, true)
 	var names []string
-	for name := range a.invitations {
+	for name := range page.items {
 		names = append(names, name)
 	}
-	return names, a.invitesComplete
+	return names, page.complete
 }
 
 func (a *AccessCheck) RateLimited() bool { return a.rateLimited.Load() }
@@ -215,24 +207,75 @@ func (a *AccessCheck) Repo(ctx context.Context, owner, repo string, now time.Tim
 	return status
 }
 
-func (a *AccessCheck) invitation(ctx context.Context, fullName string) (accessInvite, bool, bool) {
-	if ctx.Err() != nil {
-		return accessInvite{}, false, false
-	}
-	a.inviteMu.Lock()
-	defer a.inviteMu.Unlock()
-	if a.invitations == nil && ctx.Err() == nil && a.client.currentToken() == a.token {
-		invitations, complete := readAccessPages(ctx, a.client, "/user/repository_invitations?per_page=100",
-			func(item accessInvite) (string, accessInvite) {
-				return item.Repository.FullName, item
-			})
-		if ctx.Err() == nil && a.client.currentToken() == a.token {
-			a.invitations = invitations
-			a.invitesComplete = complete
+// Only the first caller performs I/O. Others may abandon the wait without
+// canceling the round's shared result or waiting on a mutex held across HTTP.
+type roundRead[T any] struct {
+	mu     sync.Mutex
+	ready  chan struct{}
+	value  T
+	cached bool
+}
+
+func (r *roundRead[T]) get(ctx context.Context, load func() (T, bool)) T {
+	for ctx.Err() == nil {
+		r.mu.Lock()
+		if r.cached {
+			v := r.value
+			r.mu.Unlock()
+			return v
+		}
+		ready := r.ready
+		if ready == nil {
+			r.ready = make(chan struct{})
+			r.mu.Unlock()
+			var v T
+			var keep bool
+			defer func() {
+				r.mu.Lock()
+				if keep {
+					r.value = v
+					r.cached = true
+				}
+				close(r.ready)
+				r.ready = nil
+				r.mu.Unlock()
+			}()
+			v, keep = load()
+			return v
+		}
+		r.mu.Unlock()
+		select {
+		case <-ready:
+		case <-ctx.Done():
 		}
 	}
-	invite, ok := a.invitations[strings.ToLower(fullName)]
-	return invite, ok, a.invitesComplete
+	var zero T
+	return zero
+}
+
+type invitePage struct {
+	items    map[string]accessInvite
+	complete bool
+}
+
+func (a *AccessCheck) loadInvitations(ctx context.Context, final bool) invitePage {
+	if !a.Valid() {
+		return invitePage{}
+	}
+	page := a.invites.get(ctx, func() (invitePage, bool) {
+		invitations, complete := readAccessPages(ctx, a.client, "/user/repository_invitations?per_page=100", func(item accessInvite) (string, accessInvite) { return item.Repository.FullName, item })
+		return invitePage{invitations, complete}, final || (invitations != nil && ctx.Err() == nil && a.Valid())
+	})
+	if !a.Valid() || ctx.Err() != nil {
+		return invitePage{}
+	}
+	return page
+}
+
+func (a *AccessCheck) invitation(ctx context.Context, fullName string) (accessInvite, bool, bool) {
+	page := a.loadInvitations(ctx, false)
+	invite, ok := page.items[strings.ToLower(fullName)]
+	return invite, ok, page.complete
 }
 
 type accessRepo struct {

@@ -97,7 +97,7 @@ func classifyRead(parent context.Context, path string, err error) error {
 	case errors.Is(err, context.DeadlineExceeded) || errors.As(err, &network) && network.Timeout():
 		f.Kind = ReadTimeout
 	case errors.As(err, &api):
-		if api.localReserve {
+		if api.localReserve && api.retryAt.IsZero() {
 			return err
 		}
 		f.RetryAt = api.RetryNotBefore(readTime(parent))

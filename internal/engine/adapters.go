@@ -20,6 +20,7 @@ import (
 type RunnerExecutor struct {
 	GitHub            *gh.Client
 	GitHubFunc        func() *gh.Client
+	NewGitHub         func(context.Context, string) (*gh.Client, error)
 	Book              *state.Book
 	Pool              *review.WorkerPool
 	Checkpoints       *review.CheckpointStore
@@ -48,6 +49,7 @@ func (x RunnerExecutor) Run(ctx context.Context, cfg store.Config, a Attempt, pr
 		Config:            cfg,
 		Ledger:            x.Book,
 		GitHub:            x.githubClient(),
+		NewGitHub:         x.NewGitHub,
 		Pool:              x.Pool,
 		Checkpoints:       x.Checkpoints,
 		RetriesRemaining:  retriesRemaining,
@@ -164,6 +166,7 @@ func (w *lineWriter) Write(p []byte) (int, error) {
 type RunnerPublisher struct {
 	GitHub               *gh.Client
 	GitHubFunc           func() *gh.Client
+	NewGitHub            func(context.Context, string) (*gh.Client, error)
 	Book                 *state.Book
 	LoadForPost          func() (store.Config, error)
 	CanWriteReview       func(owner, repo string) error
@@ -204,7 +207,7 @@ func (p RunnerPublisher) AutoPost(ctx context.Context, draftID string, allow fun
 		return state.Publication{Status: "skipped"}
 	}
 	posted, err := runner.Post(ctx, runner.Deps{
-		Config: cfg, Ledger: p.Book, GitHub: ghClient, SkipDraft: true, AllowAutoPost: allow,
+		Config: cfg, Ledger: p.Book, GitHub: ghClient, NewGitHub: p.NewGitHub, SkipDraft: true, AllowAutoPost: allow,
 		CanWriteReview: p.CanWriteReview, WriteReviewAvailable: p.WriteReviewAvailable,
 	}, draftID, nil, func(store.Draft, string) bool { return true })
 	out := state.Publication{Status: "posted", ReviewID: posted.ReviewID, HTMLURL: posted.HTMLURL, Warnings: posted.Warnings}
@@ -254,7 +257,7 @@ func (p RunnerPublisher) Reconcile(ctx context.Context, draftID, intentID string
 		return err
 	}
 	_, err = runner.Reconcile(ctx, runner.Deps{
-		Config: cfg, Ledger: p.Book, GitHub: p.githubClient(),
+		Config: cfg, Ledger: p.Book, GitHub: p.githubClient(), NewGitHub: p.NewGitHub,
 		CanWriteReview: p.CanWriteReview, WriteReviewAvailable: p.WriteReviewAvailable,
 	}, draftID, intentID)
 	return err
