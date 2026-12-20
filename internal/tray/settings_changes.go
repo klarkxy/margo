@@ -271,9 +271,13 @@ func (m *Model) configChange(key string, b *configForm) draftChange {
 		return group("cfgModelOverrides", b.Models, f.Models, func() { f.Models = b.Models })
 	case "routes":
 		return group("routesTab", b.Routes, f.Routes, func() {
+			if m.canUndoRouteMove() {
+				m.routePreviewState = m.routeMove.before
+			}
 			f.Routes = b.Routes
 			f.routeOriginalNames = b.routeOriginalNames
-			clear(m.routeEditing)
+			m.clearIndexedRouteEditors()
+			m.routeMove = routeReorder{}
 		})
 	case "repos":
 		return group("cfgReposSec", b.Repos, f.Repos, func() {

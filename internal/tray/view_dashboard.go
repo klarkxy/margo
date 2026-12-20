@@ -526,6 +526,8 @@ func (m *Model) renderConfigNotices(c *ui.Context, pal palette, notices []store.
 
 func (m *Model) restoreRepoList(back *repoReturnState, d discoveryRead, legacy []repoRow) {
 	m.repoReturn = nil
+	m.routePreviewState = back.preview
+	m.routeMove = routeReorder{}
 	m.repoQuery, m.repoShortcutQuery = back.query, back.shortcut
 	m.inventoryFilter, m.repoDetailScroll.Y = back.filter, back.scrollY
 	key := store.RepoKey(back.name)
@@ -631,7 +633,6 @@ func (m *Model) reposPage(c *ui.Context) {
 					m.repoWatchScope(c, pal, roleLabelMap)
 				case reposRoutes:
 					m.configRepoExceptions(c, pal)
-					m.runPreviewPanel(c, pal)
 				default:
 					if missingWatchRoute(discovery.err) {
 						m.repositoryList(c, pal, legacy)
@@ -720,6 +721,9 @@ func (m *Model) repoWatchScope(c *ui.Context, pal palette, roleLabelMap map[stri
 }
 
 func (m *Model) configRepoExceptions(c *ui.Context, pal palette) {
+	if m.previewOpen {
+		m.runPreviewPanel(c, pal)
+	}
 	m.configRoutesSection(c, pal)
 	if len(m.cfgForm.People) > 0 {
 		ui.Column(c).

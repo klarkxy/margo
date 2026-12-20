@@ -159,7 +159,14 @@ func (m *Model) openRepoList(query string) {
 	m.activePage = PageRepos
 }
 
+type routePreviewState struct {
+	runPreviewRepo, runPreviewAuthor string
+	runPreviewRoleIdx                int
+	previewOpen, previewDetails      bool
+}
+
 type repoReturnState struct {
+	preview     routePreviewState
 	name, query string
 	filter      int
 	shortcut    bool
@@ -169,9 +176,14 @@ type repoReturnState struct {
 func (m *Model) openRepoSettings(name string, tab int) {
 	if name != "" {
 		m.repoReturn = &repoReturnState{
-			name: name, query: m.repoQuery, filter: m.inventoryFilter,
+			preview: m.routePreviewState,
+			name:    name, query: m.repoQuery, filter: m.inventoryFilter,
 			shortcut: m.repoShortcutQuery, scrollY: m.repoDetailScroll.Y,
 		}
+	}
+	if tab == reposRoutes && name != "" {
+		m.routeMove = routeReorder{}
+		m.routePreviewState = routePreviewState{runPreviewRepo: name, previewOpen: true}
 	}
 	m.repoTab = tab
 	m.repoMissing = ""
