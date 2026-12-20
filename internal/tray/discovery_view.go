@@ -476,7 +476,6 @@ func (m *Model) ownerPanel(c *ui.Context, pal palette, d discoveryRead) {
 
 func (m *Model) deleteRepoRule(idx int) {
 	key := store.RepoKey(m.cfgForm.Repos[idx].Name)
-	delete(m.repoMoreOpen, key)
 	delete(m.cfgForm.RepoTokenInputs, key)
 	delete(m.cfgForm.RepoMaxLinesInputs, key)
 	delete(m.repoResolutions, key)

@@ -128,6 +128,7 @@ func TestRepoOverviewAndScanFacts(t *testing.T) {
 					click("atlas/core")
 				}
 				click("orbit/core")
+				m.SetExpanded("repo-advanced:orbit/core:resources", true)
 				f.mu.Lock()
 				rows := f.inventory.Repos
 				rows[0], rows[1] = rows[1], rows[0]

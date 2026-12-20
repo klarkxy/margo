@@ -136,11 +136,9 @@ func (m *Model) jumpToConfigField(key string) {
 			repoName = rest[:dot]
 			field = rest[dot+1:]
 		}
-		if field == "timeout" || field == "idle_timeout" || field == "max_lines" {
-			if m.repoMoreOpen == nil {
-				m.repoMoreOpen = map[string]bool{}
-			}
-			m.repoMoreOpen[repoName] = true
+		switch field {
+		case "timeout", "idle_timeout", "max_lines", "tokens_per_day":
+			m.SetExpanded("repo-advanced:"+store.RepoKey(repoName)+":resources", true)
 		}
 		m.openRepoList(repoName)
 		return

@@ -490,7 +490,6 @@ func (m *Model) repoNameRepair(c *ui.Context, pal palette, idx int) func() {
 					f.Repos[idx].Name = name
 					m.SetExpanded("inventory:"+store.RepoKey(name), true)
 					delete(m.repoChoices, key)
-					delete(m.repoMoreOpen, key)
 					delete(f.RepoTokenInputs, key)
 					delete(f.RepoMaxLinesInputs, key)
 					m.clearRepoQuery()

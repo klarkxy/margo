@@ -752,7 +752,8 @@ func (m *Model) runPreviewRows(p runPreview) []previewRow {
 func (m *Model) runPreviewInputs(c *ui.Context, pal palette, roleKey string) {
 	ui.Row(c).FillWidth().Gap(8).Wrap().Children(func() {
 		uiField(c, m.Text("runPreviewRepo"), &m.runPreviewRepo, "owner/repo")
-		uiField(c, m.Text("runPreviewAuthor"), &m.runPreviewAuthor, "@login")
+		author := uiField(c, m.Text("runPreviewAuthor"), &m.runPreviewAuthor, "@login")
+		m.focusConfigEditor("repo-preview-author", author)
 	})
 
 	roles := append([]string{""}, knownRoles...)

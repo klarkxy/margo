@@ -427,7 +427,7 @@ func (m *Model) repoChange(key string, before []store.RepoConfig) draftChange {
 	a, z = index(before, name), index(f.Repos, name)
 	if a < 0 && z >= 0 && part == "tokens_per_day" {
 		r := &f.Repos[z]
-		to := m.Text("tokenUnlimited")
+		to := m.Text("repoAdvNoBudget")
 		if raw, ok := f.RepoTokenInputs[name]; ok {
 			to = raw
 		} else if r.TokensPerDay > 0 {
@@ -436,7 +436,7 @@ func (m *Model) repoChange(key string, before []store.RepoConfig) draftChange {
 		return draftChange{
 			object: r.Name,
 			title:  m.Text("quotaTokensDay"),
-			from:   m.Text("tokenUnlimited"),
+			from:   m.Text("repoAdvNoBudget"),
 			to:     to,
 			undo: func() {
 				r.TokensPerDay = 0
@@ -510,7 +510,11 @@ func (m *Model) repoChange(key string, before []store.RepoConfig) draftChange {
 	case "idle_timeout":
 		return change("qIdleTimeout", old.IdleTimeout, r.IdleTimeout, func() { r.IdleTimeout = old.IdleTimeout })
 	case "max_lines":
-		return change("qMaxLines", intToStr(old.MaxLines), intToStr(r.MaxLines), func() {
+		to := intToStr(r.MaxLines)
+		if raw, ok := f.RepoMaxLinesInputs[name]; ok {
+			to = raw
+		}
+		return change("qMaxLines", orDefault(intToStr(old.MaxLines), m.Text("followDefault")), orDefault(to, m.Text("followDefault")), func() {
 			r.MaxLines = old.MaxLines
 			delete(f.RepoMaxLinesInputs, name)
 		})
@@ -525,11 +529,11 @@ func (m *Model) repoChange(key string, before []store.RepoConfig) draftChange {
 	case "language":
 		return change("cfgLanguage", old.Language, r.Language, func() { r.Language = old.Language })
 	case "tokens_per_day":
-		from := m.Text("tokenUnlimited")
+		from := m.Text("repoAdvNoBudget")
 		if old.TokensPerDay > 0 {
 			from = formatEditableTokenBudget(old.TokensPerDay)
 		}
-		to := m.Text("tokenUnlimited")
+		to := m.Text("repoAdvNoBudget")
 		if raw, ok := f.RepoTokenInputs[name]; ok {
 			if n, err := store.ParseTokenCount(raw); err != nil {
 				to = raw

@@ -137,6 +137,7 @@ func testRepoTaskDraft(t *testing.T) {
 	m, f := repoTaskFixture(t, "en")
 	m.repoQuery, m.inventoryFilter = "margo", inventoryAll
 	m.SetExpanded("inventory:"+repo, true)
+	m.SetExpanded("repo-advanced:"+repo+":resources", true)
 	v := ui.NewTester(m.View, 1164, 1500)
 	v.Frame()
 	field, ok := v.AccessByRole(ui.RoleTextField, repo+" · "+m.Text("quotaTokensDay"))
@@ -199,7 +200,7 @@ func testRepoTaskReturn(t *testing.T) {
 	const name = "klarkxy/margo"
 	m, _ := repoTaskFixture(t, "zh")
 	m.inventoryFilter, m.repoQuery = inventoryAll, "margo"
-	m.repoMoreOpen = map[string]bool{name: true}
+	m.SetExpanded("repo-advanced:"+name+":resources", true)
 	m.SetExpanded("inventory:"+name, true)
 	v := ui.NewTester(m.View, 1164, 751)
 	v.Frame()

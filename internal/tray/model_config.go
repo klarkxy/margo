@@ -710,7 +710,6 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 			clear(m.providerKeyEditing)
 			clear(m.providerKeyInputs)
 			clear(m.routeEditing)
-			clear(m.repoMoreOpen)
 		}
 		if pending.saved {
 			m.cfgSavedKey = "configSaved"
@@ -1177,6 +1176,10 @@ func (m *Model) saveForm() {
 	}
 	if err != nil {
 		m.recordConfigApplyError(err, m.cfgDraftRev)
+		var field *configFieldError
+		if errors.As(err, &field) && strings.HasPrefix(field.field, "repos.") {
+			m.jumpToConfigField(field.field)
+		}
 		return
 	}
 	if watchMayExpand(m.cfgBase, cfg) {

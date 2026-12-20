@@ -46,9 +46,9 @@ func TestUIInventoryShots(t *testing.T) {
 	shot(m, "inventory-compact-480x750", 480, 750, nil)
 	shot(m, "inventory-narrow-360x550", 360, 550, nil)
 	m.SetExpanded("inventory:klarkxy/ds-dot", true)
-	m.repoMoreOpen = map[string]bool{"klarkxy/ds-dot": true}
+	m.SetExpanded("repo-advanced:klarkxy/ds-dot:model", true)
 	shot(m, "inventory-expanded-1180x760", 1180, 760, nil)
-	m.repoMoreOpen = nil
+	m.SetExpanded("repo-advanced:klarkxy/ds-dot:model", false)
 	m.SetExpanded("inventory:klarkxy/ds-dot", false)
 	m.legacyNoticesOpen = true
 	shot(m, "inventory-notices-open-1180x760", 1180, 760, nil)
