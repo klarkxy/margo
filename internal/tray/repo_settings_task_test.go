@@ -253,6 +253,31 @@ func testRepoTaskReturn(t *testing.T) {
 	}
 }
 
+func TestRepoReturnHiddenDraft(t *testing.T) {
+	const name = "team/draft"
+	m, _ := repoTaskFixture(t, "en")
+	m.cfgForm.Repos = append(m.cfgForm.Repos, store.RepoConfig{Name: name, WatchMode: store.RepoWatchInclude})
+	m.stageConfigEdit()
+	m.repoQuery, m.inventoryFilter = "other", inventoryAll
+	m.openRepoSettings(name, reposRoutes)
+	v := ui.NewTester(m.View, 360, 550)
+	v.Frame()
+	if err := v.Click(m.Text("repoBackToList")); err != nil {
+		t.Fatal(err)
+	}
+	v.Frame()
+	if m.repoQuery != "other" || v.HasText(m.Text("pickerEditRoutes")) {
+		t.Fatal("return ignored the saved search")
+	}
+	if err := v.Click(m.Text("repoShowTarget")); err != nil {
+		t.Fatal(err)
+	}
+	v.Frame()
+	if !v.HasText(name) || !v.HasText(m.Text("pickerEditRoutes")) {
+		t.Fatal("draft editor did not reopen")
+	}
+}
+
 func TestRepoReturnRefresh(t *testing.T) {
 	const name = "team/project"
 	for _, offline := range []bool{true, false} {
