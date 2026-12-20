@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/klarkxy/margo/internal/api"
 	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/store"
 )
@@ -215,5 +216,38 @@ func TestAutoReviewScopeExplanation(t *testing.T) {
 				t.Fatalf("reopened roles=%#v err=%v", next.Watch.Authors, err)
 			}
 		})
+	}
+}
+
+func TestScopeCustomSelectionAndOfflineAccount(t *testing.T) {
+	for _, extra := range []bool{false, true} {
+		cfg := store.DefaultConfig()
+		if extra {
+			cfg.Watch.Authors = []string{"MANNEQUIN"}
+		}
+		m, _ := discoveryT10Fixture(t, cfg, discoveryF58(false))
+		m.repoTab = reposScope
+		m.mu.Lock()
+		m.discovery.err = api.ErrNotRunning
+		m.mu.Unlock()
+		v := ui.NewTester(m.View, 1164, 1000)
+		v.Frame()
+		if !v.HasText(fmt.Sprintf(m.Text("cfgGitHubActive"), m.Text("serviceUnknownVersion")+" · "+m.Text("serviceOffline"))) {
+			t.Fatal(v.Texts())
+		}
+		for _, key := range []string{"repoRolesAll", "repoRolesCustom"} {
+			if err := v.Click(m.Text(key)); err != nil {
+				t.Fatal(err)
+			}
+			v.Frame()
+			next, err := m.cfgForm.toConfig(cfg)
+			want := append([]string{}, knownRoles...)
+			if extra {
+				want = append(want, "MANNEQUIN")
+			}
+			if err != nil || !reflect.DeepEqual(next.Watch.Authors, want) {
+				t.Fatalf("%s: got %v want %v, err=%v", key, next.Watch.Authors, want, err)
+			}
+		}
 	}
 }

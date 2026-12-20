@@ -129,9 +129,13 @@ func (m *Model) roleMode(c *ui.Context, pal palette) {
 	roles, invalid := parseAuthorRoles(f.WatchAuthors)
 	isDefault := f.usesDefaultAuthors()
 	isNone := !isDefault && invalid == "" && len(roles) == 0
-	isAll := f.allAuthorsSelected()
+	isAll := !m.customAuthorSelection && invalid == "" && len(roles) >= len(knownRoles)
+	for _, role := range knownRoles {
+		isAll = isAll && slices.Contains(roles, role)
+	}
 	isCustom := !isDefault && !isNone && !isAll
 	selectRoles := func(raw string, inherit bool) {
+		m.customAuthorSelection = false
 		f.ConfirmRoleRepair = false
 		f.UseDefaultAuthors = inherit
 		f.WatchAuthors = raw
@@ -142,10 +146,15 @@ func (m *Model) roleMode(c *ui.Context, pal palette) {
 			selectRoles(strings.Join(store.DefaultWatchAuthors(), ", "), true)
 		}
 		if uiButtonChoice(c, m.Text("repoRolesAll"), isAll).Clicked() && !isAll {
-			selectRoles(strings.Join(knownRoles, ", "), false)
+			selected := slices.DeleteFunc(allDisplayRoles(f.WatchAuthors), func(role string) bool { return !store.IsGitHubAuthorRole(role) })
+			selectRoles(strings.Join(selected, ", "), false)
 		}
 		if uiButtonChoice(c, m.Text("repoRolesCustom"), isCustom).Clicked() && !isCustom {
-			selectRoles(strings.Join(store.DefaultWatchAuthors(), ", "), false)
+			if isAll {
+				m.customAuthorSelection = true
+			} else {
+				selectRoles(strings.Join(store.DefaultWatchAuthors(), ", "), false)
+			}
 		}
 		if uiButtonChoice(c, m.Text("repoRolesNone"), isNone).Clicked() && !isNone {
 			selectRoles("", false)

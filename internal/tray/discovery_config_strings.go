@@ -27,7 +27,7 @@ func init() {
 		"pickerRoleUnknown":   {"作者角色 %s 无效，请在自动审查范围中修复。", "Correct invalid roles %s in Auto-review scope.", "自動レビュー範囲で無効な役割 %s を修正してください。"},
 		"pickerRepair":        {"请确认角色修复。修复生效前，所有仓库都将跳过自动初筛。", "Confirm the role correction. All repositories skip screening until the fix takes effect.", "役割の修正を確認してください。修正の適用まで全リポジトリで自動選別をスキップします。"},
 		"pickerRuntime":       {"草稿 PR 会跳过，检查状态和额度仍会影响实际运行。", "Draft PRs are skipped. Checks and quotas can still delay or prevent a run.", "下書き PR は対象外です。チェック状況と利用枠も実行に影響します。"},
-		"pickerRoleDefault":   {"默认", "Default", "既定"},
+		"roleMannequin":       {"迁移占位账号", "Migrated placeholder account", "移行時の仮アカウント"},
 		"pickerEditScope":     {"查看筛选条件", "View filters", "条件を確認"},
 		"pickerRepoOnly":      {"只添加这个仓库，不会添加整个账号。", "Adds only this repository, not the whole owner.", "このリポジトリのみ追加します。所有者全体は追加しません。"},
 		"pickerReadFailed":    {"清单读取失败，扫描结果未知。", "Inventory read failed. Scan results are unknown.", "一覧の取得に失敗しました。スキャン結果は不明です。"},

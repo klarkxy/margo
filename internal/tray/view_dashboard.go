@@ -695,7 +695,9 @@ func (m *Model) repoWatchScope(c *ui.Context, pal palette, discovery discoveryRe
 			ui.Column(c).FillWidth().Gap(6).Children(func() {
 				ui.Text(c, m.Text("cfgWho")).FillWidth().FontSize(14).Bold().TextColor(pal.Text)
 				account := m.Text("repoScopePending")
-				if login := strings.TrimSpace(discovery.inventory.Login); discovery.err == nil && login != "" {
+				if discovery.err != nil {
+					account = m.Text("serviceUnknownVersion") + " · " + m.discoveryState(discovery)
+				} else if login := strings.TrimSpace(discovery.inventory.Login); login != "" {
 					account = "@" + login
 				}
 				ui.Text(c, fmt.Sprintf(m.Text("cfgGitHubActive"), account)).FillWidth().FontSize(12).TextColor(pal.TextMuted)
@@ -718,6 +720,7 @@ func (m *Model) repoWatchScope(c *ui.Context, pal palette, discovery discoveryRe
 					for _, role := range allDisplayRoles(m.cfgForm.WatchAuthors) {
 						active := hasCSVRole(m.cfgForm.WatchAuthors, role)
 						if uiButtonChoice(c, m.roleLabel(role), active).Clicked() {
+							m.customAuthorSelection = false
 							m.cfgForm.ConfirmRoleRepair = false
 							m.cfgForm.WatchAuthors = toggleCSVRole(m.cfgForm.WatchAuthors, role)
 							if m.cfgForm.usesDefaultAuthors() {
