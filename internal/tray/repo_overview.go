@@ -10,18 +10,20 @@ import (
 )
 
 type repoOverviewPolicy struct {
-	mode, scope, destination string
-	roles                    string
-	empty, excluded          bool
+	mode, scope, destination             string
+	roles                                string
+	empty, excluded, autoPost, inherited bool
 }
 
 func (m *Model) overviewPolicy(name string, cfg store.Config) repoOverviewPolicy {
 	mode := store.RepoWatchInherit
-	if repo := store.FindRepo(cfg, name); repo != nil {
+	repo := store.FindRepo(cfg, name)
+	if repo != nil {
 		mode = repo.EffectiveWatchMode()
 	}
 	destination := m.Text("overviewLocal")
-	if cfg.EffectiveAutoPost(name) {
+	autoPost := cfg.EffectiveAutoPost(name)
+	if autoPost {
 		destination = m.Text("overviewGitHub")
 	}
 	roles := cfg.Watch.Authors
@@ -51,7 +53,11 @@ func (m *Model) overviewPolicy(name string, cfg store.Config) repoOverviewPolicy
 			scope = m.Text(who) + " · " + labels[0]
 		}
 	}
-	return repoOverviewPolicy{empty: len(labels) == 0, excluded: mode == store.RepoWatchExclude, mode: m.modeLabel(mode), scope: scope, destination: destination, roles: strings.Join(labels, ", ")}
+	return repoOverviewPolicy{
+		empty: len(labels) == 0, excluded: mode == store.RepoWatchExclude,
+		mode: m.modeLabel(mode), scope: scope, roles: strings.Join(labels, ", "),
+		destination: destination, autoPost: autoPost, inherited: repo == nil || repo.AutoPost == nil,
+	}
 }
 
 func (m *Model) legacyOverview(c *ui.Context, pal palette, row repoRow) {
@@ -63,10 +69,10 @@ func (m *Model) legacyOverview(c *ui.Context, pal palette, row repoRow) {
 		r.Scan = "pending_discovery"
 		r.InScope = false
 	}
-	m.repoOverview(c, pal, r, row, api.WatchInventory{})
+	m.repoOverview(c, pal, r, row, api.WatchInventory{}, false)
 }
 
-func (m *Model) repoOverview(c *ui.Context, pal palette, r api.WatchRepo, row repoRow, inv api.WatchInventory) {
+func (m *Model) repoOverview(c *ui.Context, pal palette, r api.WatchRepo, row repoRow, inv api.WatchInventory, accessBlocked bool) {
 	current := m.overviewPolicy(r.Name, m.cfgBase)
 	if r.WatchMode != "" {
 		current.mode = m.modeLabel(r.WatchMode)
@@ -89,8 +95,15 @@ func (m *Model) repoOverview(c *ui.Context, pal palette, r api.WatchRepo, row re
 			after.mode = m.Text("discovery_config_conflict")
 		}
 	}
-	blocked := scanDenied(r) || inv.Paused || inv.State == "paused" || r.AutoHoldReason != "" || r.WriteReview == "no_access" || r.WriteReview == "pending_invitation"
+	if inv.Login == "" {
+		r.ReadPulls, r.WriteReview = "", ""
+	}
+	writeDenied := r.WriteReview == "no_access" || r.WriteReview == "pending_invitation"
+	blocked := accessBlocked || inv.Login == "" || scanDenied(r) || inv.Paused || inv.State == "paused" || r.AutoHoldReason != "" || writeDenied
 	qualify := func(p *repoOverviewPolicy, excluded bool) {
+		if current.inherited != after.inherited && p.inherited {
+			p.destination = fmt.Sprintf(m.Text("repoPostGlobal"), p.destination)
+		}
 		if blocked || excluded || p.empty {
 			p.destination = m.Text("overviewInactive") + " · " + p.destination
 		}
@@ -117,7 +130,7 @@ func (m *Model) repoOverview(c *ui.Context, pal palette, r api.WatchRepo, row re
 	} else if r.AutoHoldReason != "" {
 		warn(m.Text("discoveryHeld") + " · " + m.discoveryLabel(r.AutoHoldReason))
 	}
-	if r.WriteReview == "no_access" || r.WriteReview == "pending_invitation" {
+	if writeDenied {
 		warn(m.Text("overviewWriteDenied"))
 	}
 	if r.ErrorCode != nil {
@@ -141,6 +154,25 @@ func (m *Model) repoOverview(c *ui.Context, pal palette, r api.WatchRepo, row re
 		ui.Column(c).Grow(1).MinWidth(0).Children(func() { fact("overviewDestination", current.destination, after.destination) })
 		if uiButtonSmall(c, m.Text("pickerEditRoutes"), btnSecondary).Clicked() {
 			m.openRepoSettings(r.Name, reposRoutes)
+		}
+	})
+	if !r.InScope && r.Scan != "pending_discovery" {
+		ui.Text(c, m.Text("repoPostRetained")).FontSize(12).TextColor(pal.TextMuted)
+	}
+	ui.Row(c).FillWidth().Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
+		permission := m.Text("setupIdentityPending")
+		if inv.Login != "" {
+			permission = fmt.Sprintf(m.Text("repoAccessOperations"), m.Text("repoAccess_"+orDefault(r.ReadPulls, "undetermined")), m.Text("repoAccess_"+orDefault(r.WriteReview, "undetermined")))
+			if current.autoPost && r.ReadPulls == "available" && !writeDenied && r.WriteReview != "available" {
+				permission = m.Text("repoPostUnknown")
+			}
+			permission = "@" + inv.Login + " · " + permission
+		}
+		ui.Text(c, permission).FontSize(12).TextColor(pal.TextMuted)
+		if inv.Login == "" || scanDenied(r) || writeDenied {
+			if uiButtonSmall(c, m.Text("repoPostAccount"), btnSecondary).Clicked() {
+				m.JumpToPublishSettings()
+			}
 		}
 	})
 	if r.Scan == "legacy" || r.Scan == "pending_discovery" {

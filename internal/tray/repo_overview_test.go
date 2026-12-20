@@ -29,6 +29,12 @@ func overviewFixture(t *testing.T, lang, scenario string) (*Model, *fakeClient) 
 	}
 	r := &inv.Repos[1]
 	switch scenario {
+	case "post-unknown", "post-denied", "post-paused":
+		cfg.Repos[0].AutoPost = new(true)
+		if scenario == "post-denied" {
+			r.WriteReview = "no_access"
+		}
+		inv.Paused = scenario == "post-paused"
 	case "zero":
 		*r.OpenCount = 0
 	case "old":
@@ -83,7 +89,7 @@ func TestRepoOverviewShots(t *testing.T) {
 	}
 	for _, lang := range []string{"zh", "en", "ja"} {
 		for _, size := range [][2]int{{1164, 751}, {480, 750}} {
-			for _, scenario := range []string{"list", "current", "zero", "old", "denied", "pending", "legacy", "paused", "empty", "draft"} {
+			for _, scenario := range []string{"list", "current", "zero", "old", "denied", "pending", "legacy", "paused", "empty", "draft", "post-unknown", "post-denied", "post-paused"} {
 				m, _ := overviewFixture(t, lang, scenario)
 				w, h := size[0], size[1]
 				img := ui.Render(m.View, w, h, 1)

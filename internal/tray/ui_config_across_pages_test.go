@@ -178,7 +178,8 @@ func TestUIConfigAcrossPages(t *testing.T) {
 	}
 	checkDraftFields(t, m, "concurrency", "model")
 
-	// Restore the repository edit through the UI to continue with three changes.
+	// Collapse the summary to expose the effort control below the destination.
+	click(fmt.Sprintf(m.Text("cfgChangeCount"), 2))
 	m.SetActivePage(PageRepos)
 	view.Frame()
 	click(m.Text("effortHigh"))

@@ -236,7 +236,7 @@ func TestUIInventoryNoticesAndEditorRoundTrip(t *testing.T) {
 	if !m.IsExpanded("inventory:klarkxy/ds-dot") {
 		t.Fatal("clicking the row did not expand its facts and editor")
 	}
-	order := []string{"repoWatchMode", "repoModelLabel", "cfgIntensity", "cfgEffort", "quotaTokensDay", "repoAutoPostLabel"}
+	order := []string{"repoWatchMode", "repoAutoPostLabel", "repoModelLabel", "cfgIntensity", "cfgEffort", "quotaTokensDay"}
 	var lastY float32 = -1
 	for _, key := range order {
 		r, ok := v.Find(m.Text(key))

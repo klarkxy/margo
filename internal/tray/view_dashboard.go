@@ -439,10 +439,12 @@ func repoAccessHeading(status gh.RepoAccess) string {
 	return heading
 }
 
+func noAccessOrPending(access gh.AccessState) bool {
+	return access == gh.AccessNoAccess || access == gh.AccessPending
+}
+
 func repoAccessActionable(status gh.RepoAccess) bool {
-	noAccessOrPending := func(access gh.AccessState) bool {
-		return access == gh.AccessNoAccess || access == gh.AccessPending
-	}
+
 	return status.Blocked || noAccessOrPending(status.ReadPulls) || noAccessOrPending(status.WriteReview)
 }
 
@@ -643,6 +645,15 @@ func (m *Model) reposPage(c *ui.Context) {
 		})
 	}
 	if m.repoTab == reposList && ready {
+		auth, loaded, _, busy, legacyAuth, _, _ := m.gitHubAuthSnapshot()
+		login := discovery.inventory.Login
+		if busy || snap.RestartRequired || freshness.err != nil ||
+			status.Health != nil && status.Health.PollSummary != nil && status.Health.PollSummary.FailureKind == "identity" ||
+			snap.ActiveGitHubUser != "" && !strings.EqualFold(snap.ActiveGitHubUser, login) ||
+			loaded && !legacyAuth && (auth.IdentityError != "" || auth.RestartRequired || auth.VerifiedLogin == "" || !strings.EqualFold(auth.VerifiedLogin, login)) {
+			discovery.inventory.Login = ""
+			status.RepoAccess = nil
+		}
 		m.repoPanes(c, pal, discovery, legacy, status.RepoAccess, canSave, content)
 	} else {
 		ui.Scroll(c).Key(fmt.Sprintf("repos:%d", m.repoTab)).Fill().Grow(1).MinHeight(0).Background(pal.Canvas).Children(content)
@@ -895,6 +906,57 @@ func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
 				}
 				ui.Text(c, m.Text(key)).FontSize(12).TextColor(pal.TextMuted)
 			}
+			ensure := func() *store.RepoConfig {
+				existed := len(store.RepoIndices(store.Config{Repos: m.cfgForm.Repos}, row.Name)) == 1
+				target := m.ensureRepoConfig(row)
+				if !existed {
+					target.SetWatchMode(store.RepoWatchInherit)
+				}
+				return target
+			}
+
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(6).Children(func() {
+				ui.Text(c, m.Text("repoAutoPostLabel")).FontSize(12).Bold().TextColor(pal.TextMuted)
+				global := m.Text("overviewLocal")
+				if m.cfgForm.WatchAutoPost {
+					global = m.Text("repoPostGitHub")
+				}
+				curAutoPost := 0
+				if repo != nil && repo.AutoPost != nil {
+					if *repo.AutoPost {
+						curAutoPost = 1
+					} else {
+						curAutoPost = 2
+					}
+				}
+				for _, opt := range []struct {
+					idx   int
+					label string
+				}{
+					{0, fmt.Sprintf(m.Text("repoPostGlobal"), global)},
+					{2, m.Text("overviewLocal")},
+					{1, m.Text("repoPostGitHub")},
+				} {
+					selected := curAutoPost == opt.idx
+					if uiButtonChoice(c, opt.label, selected).Clicked() && !selected {
+						target := ensure()
+						switch opt.idx {
+						case 1:
+							v := true
+							target.AutoPost = &v
+						case 2:
+							v := false
+							target.AutoPost = &v
+						default:
+							target.AutoPost = nil
+						}
+						m.stageConfigEdit()
+					}
+				}
+			})
+
+			ui.Text(c, m.Text("repoPostConditions")).FillWidth().FontSize(12).TextColor(pal.TextMuted)
+
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(6).Children(func() {
 				ui.Text(c, m.Text("repoModelLabel")).FontSize(12).Bold().TextColor(pal.TextMuted)
 				currentModel := ""
@@ -924,15 +986,6 @@ func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
 					})
 				}
 			})
-
-			ensure := func() *store.RepoConfig {
-				existed := len(store.RepoIndices(store.Config{Repos: m.cfgForm.Repos}, row.Name)) == 1
-				target := m.ensureRepoConfig(row)
-				if !existed {
-					target.SetWatchMode(store.RepoWatchInherit)
-				}
-				return target
-			}
 
 			curIntensity := ""
 			if repo != nil {
@@ -1041,42 +1094,6 @@ func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
 						})
 					} else {
 						ui.Text(c, fmt.Sprintf(m.Text("repoTokenUsage"), store.FormatTokenCount(usedTokens))).FontSize(12).TextColor(pal.TextMuted)
-					}
-				}
-			})
-
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(6).Children(func() {
-				ui.Text(c, m.Text("repoAutoPostLabel")).FontSize(12).Bold().TextColor(pal.TextMuted)
-				curAutoPost := 0
-				if repo != nil && repo.AutoPost != nil {
-					if *repo.AutoPost {
-						curAutoPost = 1
-					} else {
-						curAutoPost = 2
-					}
-				}
-				for _, opt := range []struct {
-					idx   int
-					label string
-				}{
-					{0, m.Text("followDefault")},
-					{1, m.Text("cfgOn")},
-					{2, m.Text("cfgOff")},
-				} {
-					selected := curAutoPost == opt.idx
-					if uiButtonChoice(c, opt.label, selected).Clicked() && !selected {
-						target := ensure()
-						switch opt.idx {
-						case 1:
-							v := true
-							target.AutoPost = &v
-						case 2:
-							v := false
-							target.AutoPost = &v
-						default:
-							target.AutoPost = nil
-						}
-						m.stageConfigEdit()
 					}
 				}
 			})

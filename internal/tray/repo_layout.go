@@ -128,12 +128,25 @@ func (m *Model) repoPanes(c *ui.Context, pal palette, d discoveryRead, legacy []
 					if d.err != nil {
 						ui.Text(c, m.discoveryState(d)).FontSize(12).TextColor(pal.Warning)
 					}
+					i := slices.IndexFunc(access, func(a gh.RepoAccess) bool {
+						return store.RepoKey(a.Repo) == key && repoAccessActionable(a) &&
+							(a.Reviewer == "" || strings.EqualFold(a.Reviewer, d.inventory.Login))
+					})
 					if live == nil {
 						m.legacyOverview(c, pal, row)
 					} else {
-						m.repoOverview(c, pal, *live, row, d.inventory)
+						r := *live
+						if i >= 0 {
+							if noAccessOrPending(access[i].ReadPulls) {
+								r.ReadPulls = string(access[i].ReadPulls)
+							}
+							if noAccessOrPending(access[i].WriteReview) {
+								r.WriteReview = string(access[i].WriteReview)
+							}
+						}
+						m.repoOverview(c, pal, r, row, d.inventory, i >= 0 && access[i].Blocked)
 					}
-					if i := slices.IndexFunc(access, func(a gh.RepoAccess) bool { return store.RepoKey(a.Repo) == key && repoAccessActionable(a) }); i >= 0 {
+					if i >= 0 {
 						m.repoAccessPanel(c, access[i:i+1])
 					}
 					if live != nil && len(row.ConfigIndices) < 2 {
