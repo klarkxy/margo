@@ -287,6 +287,7 @@ type Model struct {
 	repoDetailScroll     ui.ScrollState
 	repoSelection        string
 	repoReturn           *repoReturnState
+	repoResume           *repoReturnState
 	repoMissing          string
 	modelTab             int
 	telemetryTab         int
