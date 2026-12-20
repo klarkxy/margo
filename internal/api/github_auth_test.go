@@ -215,6 +215,8 @@ exit 1
 }
 
 func TestGitHubAuthStatusProbesInactiveGHFallbackAccount(t *testing.T) {
+	// Keep the active account independent of the host's gh auth token command.
+	t.Setenv("GH_TOKEN", "tok-default")
 	secret.UseMemoryForTest(t)
 	cfgDir := t.TempDir()
 	t.Cleanup(store.SetConfigDirForTest(cfgDir))
