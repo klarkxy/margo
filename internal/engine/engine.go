@@ -261,6 +261,8 @@ type Engine struct {
 	shutdownGraceExpired bool
 	shutdownGraceTimer   *time.Timer
 	inFlightPubs         int
+	reconciles           []pendingReconcile
+	reconciling          bool
 	loopDone             chan struct{}
 
 	bgCtx        context.Context

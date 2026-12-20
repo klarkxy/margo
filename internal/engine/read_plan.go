@@ -13,13 +13,18 @@ import (
 
 var errReadHeld = errors.New("GitHub read waiting for permission")
 
+type heldRead struct{ key policy.GitHubReadKey }
+
+func (*heldRead) Error() string { return errReadHeld.Error() }
+func (*heldRead) Unwrap() error { return errReadHeld }
+
 // Check on the actor for planning, acquire again after rate scheduling on the wire.
 func (e *Engine) readContext(ctx context.Context) context.Context {
 	return gh.WithReadAdmission(ctx, func(ctx context.Context, host, identity, repo, operation string) (func(error), error) {
 		key := policy.GitHubReadKey{Host: host, Identity: identity, Repo: repo, Operation: operation}
 		permit, status := e.reads.Acquire(ctx, key)
 		if permit == nil {
-			return nil, errReadHeld
+			return nil, &heldRead{key: key}
 		}
 		return func(err error) {
 			permit.Record(err)
@@ -60,7 +65,9 @@ func (e *Engine) watchRead(s policy.GitHubReadStatus) {
 	if s.Allowed || e.shutdown {
 		return
 	}
-	e.readChanged = s.Changed
+	if s.Changed != nil {
+		e.readChanged = s.Changed
+	}
 	if !s.Until.After(e.clock.Now()) || e.readStop != nil && !s.Until.Before(e.readAt) {
 		return
 	}

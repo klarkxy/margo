@@ -202,6 +202,7 @@ func (e *Engine) decideAndDispatch(keys []state.PRKey) {
 		}
 		e.applyDecision(pr, policy.Decide(e.input(pr, now)), now)
 	}
+	e.resumeReconciles()
 	e.retryDeferredPublications(now)
 	e.dispatch(now)
 	e.publishSnapshot("")
