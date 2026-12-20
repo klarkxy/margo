@@ -55,7 +55,7 @@ func TestDiscoveryT10Shots(t *testing.T) {
 	scopeCfg.Watch.Who = "requested"
 	scopeCfg.Repos = []store.RepoConfig{{Name: "klarkxy/margo", WatchMode: store.RepoWatchInclude, Model: "magpie/klarkxy/deepseek-v4.1-flash", Effort: "high"}}
 	scope, _ := newModel(scopeCfg, discoveryF58(false))
-	scope.repoTab, scope.advRepoRulesOpen = reposScope, true
+	scope.repoTab = reposScope
 	render(scope, "t10-scope-1180x760", 1180, 760)
 	render(scope, "t10-scope-480x750", 480, 750)
 	render(scope, "t10-scope-360x550", 360, 550)
