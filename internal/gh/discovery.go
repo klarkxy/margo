@@ -153,7 +153,7 @@ func (a *AccessCheck) ListOwnerRepos(ctx context.Context, owner string) OwnerRep
 	result.Affiliated = a.affiliated.get(ctx, func() (RepoSource, bool) {
 		source := a.client.affiliatedRepos(ctx, a.login)
 		a.listed.Store(true)
-		return source, true
+		return source, ctx.Err() == nil && a.Valid()
 	})
 	if ctx.Err() != nil {
 		result.Affiliated.failed(ctx, ctx.Err())

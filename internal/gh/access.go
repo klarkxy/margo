@@ -228,15 +228,19 @@ func (r *roundRead[T]) get(ctx context.Context, load func() (T, bool)) T {
 		if ready == nil {
 			r.ready = make(chan struct{})
 			r.mu.Unlock()
-			v, keep := load()
-			r.mu.Lock()
-			if keep {
-				r.value = v
-				r.cached = true
-			}
-			close(r.ready)
-			r.ready = nil
-			r.mu.Unlock()
+			var v T
+			var keep bool
+			defer func() {
+				r.mu.Lock()
+				if keep {
+					r.value = v
+					r.cached = true
+				}
+				close(r.ready)
+				r.ready = nil
+				r.mu.Unlock()
+			}()
+			v, keep = load()
 			return v
 		}
 		r.mu.Unlock()
