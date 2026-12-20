@@ -667,6 +667,7 @@ func (m *Model) syncConfigFormUI() (ready bool, savedKey string) {
 		// reloads, saved responses or recovery replace the draft under them.
 		if pending.explicit || pending.recovered || !m.cfgFormInit {
 			m.modelEditorGen++
+			m.customAuthorSelection = false
 		}
 		m.cfgApplyErr = nil
 	}

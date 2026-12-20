@@ -282,36 +282,37 @@ type Model struct {
 	drops          map[string]map[string]bool
 	expanded       map[string]bool
 
-	repoTab              int
-	repoScroll           ui.ScrollState
-	repoDetailScroll     ui.ScrollState
-	repoSelection        string
-	repoReturn           *repoReturnState
-	repoResume           *repoReturnState
-	repoMissing          string
-	modelTab             int
-	telemetryTab         int
-	lastSettingsSub      int
-	historyDraft         string
-	selectedAttempt      engine.AttemptView
-	activePage           int
-	cfgSubPage           int
-	themeMode            int
-	notificationsSet     bool
-	notificationsEnabled bool
-	sidebarWidth         float32
-	searchQuery          string
-	repoQuery            string
-	inventoryFilter      int
-	removeRepo           *store.RepoConfig
-	legacyNoticesOpen    bool
-	repoShortcutQuery    bool
-	filterTab            int
-	wbMode               int
-	queueFilter          int
-	compactDetail        bool
-	dismissedReceipt     string
-	enqueueSuccess       string
+	customAuthorSelection bool
+	repoTab               int
+	repoScroll            ui.ScrollState
+	repoDetailScroll      ui.ScrollState
+	repoSelection         string
+	repoReturn            *repoReturnState
+	repoResume            *repoReturnState
+	repoMissing           string
+	modelTab              int
+	telemetryTab          int
+	lastSettingsSub       int
+	historyDraft          string
+	selectedAttempt       engine.AttemptView
+	activePage            int
+	cfgSubPage            int
+	themeMode             int
+	notificationsSet      bool
+	notificationsEnabled  bool
+	sidebarWidth          float32
+	searchQuery           string
+	repoQuery             string
+	inventoryFilter       int
+	removeRepo            *store.RepoConfig
+	legacyNoticesOpen     bool
+	repoShortcutQuery     bool
+	filterTab             int
+	wbMode                int
+	queueFilter           int
+	compactDetail         bool
+	dismissedReceipt      string
+	enqueueSuccess        string
 
 	manualInput
 	suspendedInput         *manualInput
@@ -336,7 +337,6 @@ type Model struct {
 	providerDetailTarget   store.ProviderConfig
 	providerKeyGeneration  uint64
 	customLabelOpen        bool
-	advRepoRulesOpen       bool
 	poolAddOpen            bool
 	routeAddOpen           bool
 	routeEditing           map[string]bool

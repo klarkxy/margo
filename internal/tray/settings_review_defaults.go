@@ -129,9 +129,6 @@ func (m *Model) jumpToConfigField(key string) {
 	case key == "watch.who" || key == "watch.authors" || strings.HasPrefix(key, "watch.authors["):
 		m.locateRepoTab(reposScope)
 		m.focusConfigKey = ""
-		if key != "watch.who" {
-			m.advRepoRulesOpen = true
-		}
 		return
 	case strings.HasPrefix(key, "repos."):
 		rest := strings.TrimPrefix(key, "repos.")
