@@ -647,7 +647,7 @@ func NewServer(b Backend) *Handler {
 
 	book := eng.Book()
 	deps := func(config store.Config) runner.Deps {
-		out := runner.Deps{Config: config, Ledger: book, GitHub: h.currentGitHub()}
+		out := runner.Deps{Config: config, Ledger: book, GitHub: h.currentGitHub(), NewGitHub: h.newGitHub}
 		if h.watcher != nil {
 			out.CanWriteReview = h.watcher.CanWriteReview
 			out.WriteReviewAvailable = h.watcher.WriteReviewAvailable
@@ -1189,7 +1189,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 401, map[string]string{"error": "unauthorized"})
 		return
 	}
-	h.mux.ServeHTTP(w, r)
+	h.mux.ServeHTTP(w, r.WithContext(gh.WithReadClass(r.Context(), gh.ReadInteractive)))
 }
 
 type serveInfo struct {
