@@ -349,7 +349,7 @@ func TestUIDiscoveryScopeAndRepair(t *testing.T) {
 						t.Fatal(err)
 					}
 					v.Frame()
-					if m.manualRepoOpen || !m.IsExpanded("inventory:klarkxy/margo") || !v.HasText(m.Text("repoAccess_no_access")) {
+					if m.manualRepoOpen || !m.IsExpanded("inventory:klarkxy/margo") || !v.HasText(m.Text("overviewReadDenied")) {
 						t.Fatalf("blocked repository did not expose permission reason: %q", v.Texts())
 					}
 					m.openRepositoryPicker()
@@ -500,9 +500,12 @@ func TestUIDiscoveryScopeAndRepair(t *testing.T) {
 		if m.confirmAutoPost != nil || f.saveCalls != 0 || !m.cfgDirty || m.cfgForm.WatchOwners != "klarkxy,new-org" {
 			t.Fatalf("cancel lost draft or saved: confirm=%v saves=%d dirty=%v owners=%q", m.confirmAutoPost != nil, f.saveCalls, m.cfgDirty, m.cfgForm.WatchOwners)
 		}
+		if !v.HasText(m.Text("discoveryExcluded") + " 36") {
+			t.Fatal(v.Texts())
+		}
 		m.SetExpanded("inventory:klarkxy/margo", true)
 		v.Frame()
-		if !v.HasText(fmt.Sprintf(m.Text("discoverySkipSummary"), 36, 16, 20)) || !v.HasText(m.Text("repoAccess_no_access")) {
+		if !v.HasText(m.Text("overviewReadDenied")) {
 			t.Fatalf("cancel altered exclusion categories or permission distinction: %q", v.Texts())
 		}
 	})

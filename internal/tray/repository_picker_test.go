@@ -139,7 +139,7 @@ func TestPickerScanAndBlocker(t *testing.T) {
 		t.Fatal(err)
 	}
 	v.Frame()
-	if m.manualRepoOpen || m.repoQuery != "klarkxy/restricted" || !m.IsExpanded("inventory:klarkxy/restricted") || !strings.Contains(strings.Join(v.Texts(), " "), m.Text("repoAccess_no_access")) {
+	if m.manualRepoOpen || m.repoQuery != "klarkxy/restricted" || !m.IsExpanded("inventory:klarkxy/restricted") || !strings.Contains(strings.Join(v.Texts(), " "), m.Text("overviewReadDenied")) {
 		t.Fatal("did not locate denied repository")
 	}
 }

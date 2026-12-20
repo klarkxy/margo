@@ -310,7 +310,7 @@ func TestUIInventoryNoticesAndEditorRoundTrip(t *testing.T) {
 	m.stageConfigEdit()
 	v.Frame()
 	if !v.HasText(fmt.Sprintf(m.Text("discoveryPreviewRows"), 1)) || !v.HasText("klarkxy/preview-only") ||
-		!v.HasText(fmt.Sprintf(m.Text("discoverySummary"), 58, 22, 22, 0)) {
+		!v.HasText(m.Text("discoveryKnown")+" 58") {
 		t.Fatalf("preview row was not labelled apart from server totals: %q", v.Texts())
 	}
 }

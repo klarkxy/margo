@@ -179,10 +179,14 @@ func (m *Model) scanLabel(r api.WatchRepo) string {
 	if r.Scan == "success" {
 		label = m.Text("discovery_stale")
 	}
-	if r.LastOpenCount != nil {
-		label += " · " + fmt.Sprintf(m.Text("discoveryHistorical"), *r.LastOpenCount)
+	return label + m.historicalOpenPRs(r)
+}
+
+func (m *Model) historicalOpenPRs(r api.WatchRepo) string {
+	if r.LastOpenCount == nil {
+		return ""
 	}
-	return label
+	return " · " + fmt.Sprintf(m.Text("discoveryHistorical"), *r.LastOpenCount) + " · " + watchTime(r.LastSuccessAt)
 }
 
 func scanDenied(r api.WatchRepo) bool {
@@ -207,18 +211,11 @@ func (m *Model) scanStatusLabel(r api.WatchRepo) string {
 	if r.Scan == "success" && !r.Stale && r.OpenCount != nil {
 		return m.Text("discoveryScanSuccess")
 	}
-	if r.Scan == "success" {
-		label := m.Text("discovery_stale")
-		if r.LastOpenCount != nil {
-			label += " · " + fmt.Sprintf(m.Text("discoveryHistorical"), *r.LastOpenCount)
-		}
-		return label
-	}
 	label := m.discoveryLabel(r.Scan)
-	if r.LastOpenCount != nil {
-		label += " · " + fmt.Sprintf(m.Text("discoveryHistorical"), *r.LastOpenCount)
+	if r.Scan == "success" {
+		label = m.Text("discovery_stale")
 	}
-	return label
+	return label + m.historicalOpenPRs(r)
 }
 
 // openPRCountLabel shows a confirmed current count, including zero, and a

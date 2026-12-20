@@ -527,7 +527,7 @@ func (m *Model) renderConfigNotices(c *ui.Context, pal palette, notices []store.
 func (m *Model) restoreRepoList(back *repoReturnState, d discoveryRead, legacy []repoRow) {
 	m.repoReturn = nil
 	m.repoQuery, m.repoShortcutQuery = back.query, back.shortcut
-	m.inventoryFilter, m.repoScroll.Y = back.filter, back.scrollY
+	m.inventoryFilter, m.repoDetailScroll.Y = back.filter, back.scrollY
 	key := store.RepoKey(back.name)
 	found := len(store.RepoIndices(store.Config{Repos: m.cfgForm.Repos}, key)) > 0 ||
 		slices.ContainsFunc(d.inventory.Repos, func(r api.WatchRepo) bool { return store.RepoKey(r.Name) == key }) ||
@@ -581,13 +581,10 @@ func (m *Model) reposPage(c *ui.Context) {
 			m.restoreRepoList(back, discovery, legacy)
 		}
 	}
-	scroll := ui.Scroll(c).Key(fmt.Sprintf("repos:%d", m.repoTab)).Fill().Grow(1).MinHeight(0).Background(pal.Canvas)
-	if m.repoTab == reposList {
-		scroll.TrackScroll(&m.repoScroll)
-	} else {
+	if m.repoTab != reposList {
 		m.repoMissing = ""
 	}
-	scroll.Children(func() {
+	content := func() {
 		ui.Column(c).Key("page:repos").Padding(24, 24, 24, 24).Gap(10).Transition(uiPanelTransition).Children(func() {
 			if m.repoMissing != "" {
 				ui.Text(c, fmt.Sprintf(m.Text("repoReturnMissing"), m.repoMissing)).FontSize(13).TextColor(pal.Warning)
@@ -644,7 +641,12 @@ func (m *Model) reposPage(c *ui.Context) {
 				}
 			})
 		})
-	})
+	}
+	if m.repoTab == reposList && ready {
+		m.repoPanes(c, pal, discovery, legacy, status.RepoAccess, canSave, content)
+	} else {
+		ui.Scroll(c).Key(fmt.Sprintf("repos:%d", m.repoTab)).Fill().Grow(1).MinHeight(0).Background(pal.Canvas).Children(content)
+	}
 	m.configActionBarSlot(c, ready, m.cfgDirty, canSave, savedMsg)
 }
 
@@ -755,7 +757,7 @@ func (m *Model) repositoryList(c *ui.Context, pal palette, rows []repoRow) {
 			watchedCount++
 		}
 	}
-	ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+	ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
 		ui.Text(c, m.Text("cfgReposSec")).FontSize(13.5).Bold().TextColor(pal.Text)
 		ui.Text(c, fmt.Sprintf(m.Text("repoListCount"), savedCount, watchedCount)).FontSize(12).TextColor(pal.TextMuted)
 		ui.Spacer(c)
@@ -784,15 +786,7 @@ func (m *Model) repositoryList(c *ui.Context, pal palette, rows []repoRow) {
 		}
 		return
 	}
-	var change func()
-	for _, row := range rows {
-		if next := m.repoEditor(c, pal, row); next != nil {
-			change = next
-		}
-	}
-	if change != nil {
-		change()
-	}
+	m.repoListRows(c, pal, rows)
 }
 
 func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
@@ -891,7 +885,7 @@ func (m *Model) repoEditor(c *ui.Context, pal palette, row repoRow) func() {
 			}
 			if invalidName {
 				rename = m.repoNameRepair(c, pal, row.Index)
-			} else {
+			} else if !row.Inventory {
 				m.pickerScope(c, pal, row.Name)
 			}
 			if repo != nil && repo.EffectiveWatchMode() == store.RepoWatchExclude {

@@ -150,13 +150,10 @@ func (m *Model) openRepoList(query string) {
 	m.repoTab = reposList
 	m.repoReturn, m.repoMissing = nil, ""
 	m.repoScroll.Y = 0
+	m.selectRepoLocked(store.RepoKey(query))
 	m.repoQuery = query
 	if query != "" {
 		m.inventoryFilter = inventoryAll
-		if m.expanded == nil {
-			m.expanded = make(map[string]bool)
-		}
-		m.expanded["inventory:"+strings.ToLower(strings.TrimSpace(query))] = true
 	}
 	m.repoShortcutQuery = query != ""
 	m.activePage = PageRepos
@@ -173,7 +170,7 @@ func (m *Model) openRepoSettings(name string, tab int) {
 	if name != "" {
 		m.repoReturn = &repoReturnState{
 			name: name, query: m.repoQuery, filter: m.inventoryFilter,
-			shortcut: m.repoShortcutQuery, scrollY: m.repoScroll.Y,
+			shortcut: m.repoShortcutQuery, scrollY: m.repoDetailScroll.Y,
 		}
 	}
 	m.repoTab = tab

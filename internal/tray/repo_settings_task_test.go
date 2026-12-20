@@ -199,13 +199,14 @@ func testRepoTaskReturn(t *testing.T) {
 	const name = "klarkxy/margo"
 	m, _ := repoTaskFixture(t, "zh")
 	m.inventoryFilter, m.repoQuery = inventoryAll, "margo"
+	m.repoMoreOpen = map[string]bool{name: true}
 	m.SetExpanded("inventory:"+name, true)
 	v := ui.NewTester(m.View, 1164, 751)
 	v.Frame()
 	v.Scroll(600, 480, 0, 90)
 	v.Frame()
 	pos := visibleLabel(t, v, m.Text("pickerEditRoutes"), 1164, 751)
-	if m.repoScroll.Y <= 0 {
+	if m.repoDetailScroll.Y <= 0 {
 		t.Fatal("list did not scroll")
 	}
 	click := func(key string) {

@@ -305,7 +305,7 @@ func TestDiscovery_T25(t *testing.T) {
 				t.Fatal(err)
 			}
 			v.Frame()
-			if !v.HasText("klarkxy/DeepSeek-Bot") || !v.HasText(fmt.Sprintf(m.Text("discoverySummary"), 58, 22, 22, 0)) {
+			if !v.HasText("klarkxy/DeepSeek-Bot") || !v.HasText(m.Text("discoveryKnown")+" 58") {
 				t.Fatal(v.Texts())
 			}
 			if err := m.rediscover(t.Context()); err != nil {

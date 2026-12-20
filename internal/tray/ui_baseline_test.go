@@ -332,9 +332,15 @@ func TestUIBaselineFixtures(t *testing.T) {
 			}
 			for _, size := range baselineSizes {
 				v := baselineFrame(t, m, lang, "discovery", size, nil)
+				excluded := fmt.Sprintf(m.Text("discoverySkipSummary"), 36, 16, 20)
+				if size.w < inventoryCompactWidth {
+					excluded = fmt.Sprintf("Fork 16 · %s 20", m.Text("discovery_archived"))
+				}
 				for _, want := range []string{
-					fmt.Sprintf(m.Text("discoverySummary"), 58, 22, 22, 0),
-					fmt.Sprintf(m.Text("discoverySkipSummary"), 36, 16, 20),
+					m.Text("discoveryKnown") + " 58",
+					m.Text("discoveryWatched") + " 22",
+					m.Text("discoveryIssues") + " 0",
+					excluded,
 					fmt.Sprintf(m.Text("legacyNoticesFold"), 2),
 					overrides,
 				} {

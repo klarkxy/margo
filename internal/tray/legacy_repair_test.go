@@ -26,6 +26,7 @@ func TestLegacyRepoNameRepair(t *testing.T) {
 			m, f := phaseBFixture(t, cfg)
 			m.SetActivePage(PageRepos)
 			m.repoQuery = "bad-name"
+			m.SetExpanded("inventory:bad-name", true)
 			v := ui.NewTester(m.View, 1164, 1050)
 			clickTestFieldPlaceholder(t, v, "owner/repo")
 			v.Type(tc.target)
@@ -65,6 +66,7 @@ func TestLegacyRepoRepairAfterConflict(t *testing.T) {
 	if _, err := m.cfgForm.toConfig(cfg); err == nil {
 		t.Fatal("invalid merged name should still block Apply")
 	}
+	m.SetExpanded("inventory:bad", true)
 	v := ui.NewTester(m.View, 1040, 940)
 	clickTestFieldPlaceholder(t, v, "owner/repo")
 	v.Type("acme/repo")

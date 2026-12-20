@@ -173,7 +173,7 @@ func TestDiscoveryStagedFilterAndKnownTotal(t *testing.T) {
 	for _, tc := range []struct{ filter, n, total int }{{inventoryWatched, 1, 2}, {inventoryAll, 1, 4}, {inventoryExcluded, 0, 1}, {inventoryIssues, 0, 0}} {
 		m.inventoryFilter = tc.filter
 		v := ui.NewTester(func(c *ui.Context) { m.inventoryList(c, pal(c), discoveryRead{inventory: inv}, nil) }, 920, 740)
-		if !v.HasText(fmt.Sprintf(m.Text("discoverySummary"), 1, 1, 1, 0)) || !v.HasText(fmt.Sprintf(m.Text("discoveryMatches"), tc.n, tc.total)) || v.HasText(m.Text("noMatches")) != (tc.n == 0) || v.HasText("o/new") != (tc.n == 1) {
+		if !v.HasText(m.Text("discoveryKnown")+" 1") || !v.HasText(fmt.Sprintf(m.Text("discoveryMatches"), tc.n, tc.total)) || v.HasText(m.Text("noMatches")) != (tc.n == 0) || v.HasText("o/new") != (tc.n == 1) {
 			t.Fatalf("filter %d: %q", tc.filter, v.Texts())
 		}
 	}
