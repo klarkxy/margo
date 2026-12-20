@@ -136,15 +136,9 @@ func (a *AccessCheck) Repo(ctx context.Context, owner, repo string, now time.Tim
 	}
 	code, header, data, err := a.client.doRaw(ctx, http.MethodPost, "/graphql", payload, nil)
 	if err == nil {
-		if code >= 200 && code < 300 {
-			err = json.Unmarshal(data, &response)
-		} else {
-			apiErr := parseAPIError(http.MethodPost, "/graphql", code, header, data, a.token)
-			if apiErr.RateLimited {
-				a.rateLimited.Store(true)
-			}
-			err = apiErr
-		}
+		err = json.Unmarshal(data, &response)
+	} else if f, ok := ReadFailureOf(err); ok && f.Kind == ReadRateLimit {
+		a.rateLimited.Store(true)
 	}
 	for _, failure := range response.Errors {
 		if failure.Type == "RATE_LIMITED" {
@@ -269,6 +263,9 @@ func readAccessPages[T any, V any](ctx context.Context, c *Client, path string, 
 		seen[path] = true
 		status, header, data, err := c.doRaw(ctx, http.MethodGet, path, nil, nil)
 		if err != nil {
+			if isAPIError(err) && !IsTransient(err) {
+				return map[string]V{}, false
+			}
 			return nil, false
 		}
 		if status != http.StatusOK {

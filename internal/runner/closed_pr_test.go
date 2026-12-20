@@ -58,6 +58,13 @@ func TestPreparePRReviewMarksClosedAndMissingPRsRefused(t *testing.T) {
 
 	for _, num := range []int{401, 403, 410, 429, 503, 4003} {
 		res, err := PreparePRReview(t.Context(), deps, PRRequest{Owner: "o", Repo: "r", Number: num})
+		if num == 503 {
+			var api *gh.APIError
+			failure, ok := gh.ReadFailureOf(err)
+			if !ok || failure.Kind != gh.ReadServer || failure.Operation != "get_pr" || !errors.As(err, &api) || api.Status != 503 {
+				t.Fatalf("prepare lost GitHub failure: %+v, %v", failure, err)
+			}
+		}
 		ambiguous := num == 401 || num == 403 || num == 410
 		if err == nil || res.PRUnverified != ambiguous || res.ClosedPR != nil || gh.IsTransient(err) == ambiguous {
 			t.Errorf("case %d: unverified=%v closed=%v err=%v", num, res.PRUnverified, res.ClosedPR, err)
