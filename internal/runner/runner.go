@@ -45,7 +45,16 @@ type Ledger interface {
 	SavePublishEffects(id, token, publishID string, labelsSynced bool, pendingReplies map[string]int64, complete bool) error
 }
 
+func (d Deps) newGitHub(ctx context.Context) (*gh.Client, error) {
+	factory := d.NewGitHub
+	if factory == nil {
+		factory = gh.NewClientFor
+	}
+	return factory(ctx, d.Config.GitHub.User)
+}
+
 type Deps struct {
+	NewGitHub        func(context.Context, string) (*gh.Client, error)
 	Config           store.Config
 	Ledger           Ledger
 	GitHub           *gh.Client
@@ -200,6 +209,7 @@ func validatePRModel(cfg store.Config, model string) error {
 var executeReview = ExecuteReview
 
 func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, error) {
+	ctx = gh.WithReadClass(ctx, gh.ReadPrepare)
 	out := PRResult{}
 	if err := ValidatePRRequest(d.Config, req); err != nil {
 		return out, err
@@ -223,7 +233,7 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 	}
 	client := d.GitHub
 	if client == nil {
-		client, err = gh.NewClientFor(ctx, d.Config.GitHub.User)
+		client, err = d.newGitHub(ctx)
 		if err != nil {
 			return out, err
 		}
@@ -969,7 +979,7 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 	client := d.GitHub
 	if client == nil {
 		var err error
-		client, err = gh.NewClientFor(ctx, d.Config.GitHub.User)
+		client, err = d.newGitHub(ctx)
 		if err != nil {
 			return PostResult{}, err
 		}

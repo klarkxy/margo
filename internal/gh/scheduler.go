@@ -1,0 +1,303 @@
+package gh
+
+import (
+	"container/list"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// ReadClass selects a FIFO queue in the round-robin read schedule.
+type ReadClass uint8
+
+const (
+	ReadPoll ReadClass = iota
+	ReadInteractive
+	ReadPrepare
+	ReadCI
+	readClassCount
+)
+
+type readClassKey struct{}
+
+func WithReadClass(ctx context.Context, class ReadClass) context.Context {
+	if class >= readClassCount {
+		class = ReadPoll
+	}
+	return context.WithValue(ctx, readClassKey{}, class)
+}
+
+type readKey struct{ host, identity string }
+
+// ReadScheduler serializes reads per host and identity. Waiting callers drive
+// the schedule, so an idle scheduler needs no background goroutine.
+type ReadScheduler struct {
+	mu     sync.Mutex
+	groups map[readKey]*readGroup
+	done   chan struct{}
+	now    func() time.Time
+	after  func(time.Duration) <-chan time.Time
+}
+
+type readGroup struct {
+	queues  [readClassCount]list.List
+	next    ReadClass
+	busy    bool
+	startAt time.Time
+	tick    <-chan time.Time
+	changed chan struct{}
+
+	reserve   map[string]time.Time
+	secondary time.Time
+	backoff   time.Duration
+}
+
+func NewReadScheduler() *ReadScheduler {
+	return &ReadScheduler{
+		groups: make(map[readKey]*readGroup),
+		done:   make(chan struct{}),
+		now:    time.Now,
+		after:  time.After,
+	}
+}
+
+// Close cancels queued and future reads. In-flight reads retain their context.
+func (s *ReadScheduler) Close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.groups != nil {
+		s.groups = nil
+		close(s.done)
+	}
+}
+
+func (g *readGroup) notify() {
+	close(g.changed)
+	g.changed = make(chan struct{})
+}
+
+func (g *readGroup) first() *list.Element {
+	for i := range readClassCount {
+		if e := g.queues[(g.next+i)%readClassCount].Front(); e != nil {
+			return e
+		}
+	}
+	return nil
+}
+
+// Caller holds s.mu and has checked for shutdown.
+func (s *ReadScheduler) group(key readKey) *readGroup {
+	g := s.groups[key]
+	if g == nil {
+		g = &readGroup{changed: make(chan struct{}), reserve: make(map[string]time.Time)}
+		s.groups[key] = g
+	}
+	return g
+}
+
+// Writes bypass admission. Their quota headers can extend a read cooldown,
+// but an older successful write must never reset read backoff.
+func (s *ReadScheduler) observeWrite(host, identity, resource string, status int, h http.Header, data []byte) {
+	if status != 403 && status != 429 && h.Get("X-RateLimit-Remaining") == "" {
+		return
+	}
+	limited := (status == 403 || status == 429) && parseAPIErrorAt("", "", status, h, data, "", s.now()).RateLimited
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.groups == nil {
+		return
+	}
+	g := s.group(readKey{strings.ToLower(host), identity})
+	g.observe(resource, status, h, limited, s.now())
+	g.notify()
+}
+
+func (s *ReadScheduler) acquire(ctx, life context.Context, host, identity, resource string) (func(status int, header http.Header, data []byte) *APIError, error) {
+	class, _ := ctx.Value(readClassKey{}).(ReadClass)
+	key := readKey{strings.ToLower(host), identity}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.groups == nil {
+		return nil, context.Canceled
+	}
+	g := s.group(key)
+	queue := &g.queues[class]
+	entry := queue.PushBack(nil)
+	defer func() {
+		queue.Remove(entry)
+		if !g.busy {
+			g.notify()
+		}
+	}()
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if s.groups == nil || life.Err() != nil {
+			return nil, context.Canceled
+		}
+		now := s.now()
+		if until := g.blockedUntil(resource); until.After(now) {
+			api := readLimitError(http.StatusTooManyRequests, now, until)
+			api.localReserve = !g.secondary.After(now)
+			return nil, api
+		}
+		var tick <-chan time.Time
+		if !g.busy && g.first() == entry {
+			if !now.Before(g.startAt) {
+				g.busy = true
+				g.next = (class + 1) % readClassCount
+				g.startAt = now.Add(time.Second)
+				g.tick = nil
+				return func(status int, header http.Header, data []byte) *APIError {
+					limited := resource == "graphql" && status == http.StatusOK && graphqlRateLimited(data)
+					if status == http.StatusForbidden || status == http.StatusTooManyRequests {
+						limited = parseAPIErrorAt("", "", status, header, data, "", s.now()).RateLimited
+					}
+					s.mu.Lock()
+					defer s.mu.Unlock()
+					g.busy = false
+					g.notify()
+					now := s.now()
+					if !limited && status >= 200 && status < 300 && !now.Before(g.secondary) {
+						g.backoff = 0
+					}
+					return g.observe(resource, status, header, limited, now)
+				}, nil
+			}
+			if g.tick == nil {
+				g.tick = s.after(g.startAt.Sub(now))
+			}
+			tick = g.tick
+		}
+		changed := g.changed
+		s.mu.Unlock()
+		select {
+		case <-ctx.Done():
+		case <-life.Done():
+		case <-s.done:
+		case <-changed:
+		case <-tick:
+			// A newly queued class may now be first. Wake it too.
+			s.mu.Lock()
+			g.notify()
+			s.mu.Unlock()
+		}
+		s.mu.Lock()
+	}
+}
+
+func (g *readGroup) blockedUntil(resource string) time.Time {
+	if reset := g.reserve[resource]; reset.After(g.secondary) {
+		return reset
+	}
+	return g.secondary
+}
+
+func readLimitError(status int, now, until time.Time) *APIError {
+	return &APIError{
+		Status: status, Message: "GitHub read rate limit reached", RateLimited: true,
+		retryAt: until, RetryAfter: until.Sub(now),
+	}
+}
+
+func graphqlRateLimited(data []byte) bool {
+	var response struct {
+		Errors []struct{ Type string }
+	}
+	if json.Unmarshal(data, &response) == nil {
+		for _, e := range response.Errors {
+			if e.Type == "RATE_LIMITED" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (g *readGroup) observe(resource string, status int, header http.Header, limited bool, now time.Time) *APIError {
+	if status == 0 {
+		return nil
+	}
+	remaining, err := strconv.ParseUint(strings.TrimSpace(header.Get("X-RateLimit-Remaining")), 10, 64)
+	reset := quotaReset(header.Get("X-RateLimit-Reset"))
+	if err == nil && remaining <= 10 && reset.After(g.reserve[resource]) {
+		g.reserve[resource] = reset
+	}
+	if !limited {
+		return nil
+	}
+
+	// An exhausted primary quota has its own reset. Secondary limits apply
+	// across resources even when plenty of primary quota remains.
+	delay := retryDelay(header.Get("Retry-After"), now)
+	if delay > 0 || err != nil || remaining != 0 || !reset.After(now) {
+		if delay == 0 {
+			g.backoff = min(15*time.Minute, max(time.Minute, 2*g.backoff))
+			delay = g.backoff
+		}
+		if until := now.Add(delay); until.After(g.secondary) {
+			g.secondary = until
+		}
+	}
+	return readLimitError(status, now, g.blockedUntil(resource))
+}
+
+// A service may switch between the default credential and a named account.
+// Bind both keys before admission so verification uses the existing queue.
+func (s *ReadScheduler) identity(host, user, token string) string {
+	login := strings.ToLower(strings.TrimSpace(user))
+	fingerprint := sha256.Sum256([]byte(token))
+	credential := "credential:" + string(fingerprint[:])
+	if login == "" {
+		return credential
+	}
+	named := "login:" + login
+	if token == "" {
+		return named
+	}
+	host = strings.ToLower(host)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.groups == nil {
+		return named
+	}
+	byLogin, byToken := readKey{host, named}, readKey{host, credential}
+	if g := s.groups[byToken]; g != nil {
+		if s.groups[byLogin] == nil {
+			s.groups[byLogin] = g
+		}
+		return credential
+	}
+	s.groups[byToken] = s.group(byLogin)
+	return named
+}
+
+// RetireReads revokes queued and future reads when the service replaces a client.
+func (c *Client) RetireReads() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.readLife == nil {
+		c.readLife, c.cancelReads = context.WithCancel(context.Background())
+	}
+	c.cancelReads()
+}
+
+func (c *Client) readLifetime(token string) context.Context {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.Token != token {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		return ctx
+	}
+	if c.readLife == nil {
+		c.readLife, c.cancelReads = context.WithCancel(context.Background())
+	}
+	return c.readLife
+}

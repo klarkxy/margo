@@ -26,11 +26,14 @@ import (
 )
 
 type Client struct {
-	BaseURL   string
-	Token     string
-	HTTP      *http.Client
-	TokenFunc func(ctx context.Context) (string, error)
-	User      string
+	Scheduler   *ReadScheduler
+	readLife    context.Context
+	cancelReads context.CancelFunc
+	BaseURL     string
+	Token       string
+	HTTP        *http.Client
+	TokenFunc   func(ctx context.Context) (string, error)
+	User        string
 
 	identityMu       sync.Mutex
 	verifiedLogin    string
@@ -298,6 +301,10 @@ func (c *Client) setToken(token string) {
 	c.mu.Lock()
 	if c.Token != token {
 		c.rateOK = false
+		if c.cancelReads != nil && c.readLife.Err() == nil {
+			c.cancelReads()
+			c.readLife, c.cancelReads = context.WithCancel(context.Background())
+		}
 	}
 	c.Token = token
 	c.mu.Unlock()
@@ -504,16 +511,13 @@ func (c *Client) doRawTracked(ctx context.Context, method, path string, payload 
 		if err := ctx.Err(); err != nil {
 			return 0, nil, nil, err
 		}
-		if limited {
+		if limited && c.Scheduler == nil {
 			if method == http.MethodGet {
 				if err := c.reserveRead(limits.now()); err != nil {
 					return 0, nil, nil, err
 				}
 				defer c.finishRead()
 			}
-			var cancel context.CancelFunc
-			ctx, cancel = context.WithTimeout(ctx, limits.timeout)
-			defer cancel()
 		}
 	}
 	if err := c.verifyWriteIdentity(ctx, method, displayPath, body); err != nil {
@@ -572,8 +576,32 @@ func (c *Client) doRawTracked(ctx context.Context, method, path string, payload 
 			GotConn: func(httptrace.GotConnInfo) { gotConn.Store(true) },
 		}))
 	}
+	var release func(int, http.Header, []byte) *APIError
+	resource := "core"
+	if method == http.MethodPost && strings.EqualFold(displayPath, "/graphql") {
+		resource = "graphql"
+	}
+	if read && c.Scheduler != nil {
+		release, err = c.Scheduler.acquire(ctx, c.readLifetime(token), req.URL.Host, c.Scheduler.identity(req.URL.Host, c.User, token), resource)
+		if err != nil {
+			var api *APIError
+			if errors.As(err, &api) {
+				api.Method, api.Path = method, readOperation(displayPath)
+			}
+			return 0, nil, nil, err
+		}
+	}
+	if read && limited {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, limits.timeout)
+		defer cancel()
+		req = req.WithContext(ctx)
+	}
 	resp, err := c.httpClient().Do(req)
 	if err != nil {
+		if release != nil {
+			release(0, nil, nil)
+		}
 		var opErr *net.OpError
 		var dnsErr *net.DNSError
 		if attempted != nil && !gotConn.Load() && ((errors.As(err, &opErr) && opErr.Op == "dial") || errors.As(err, &dnsErr)) {
@@ -585,18 +613,29 @@ func (c *Client) doRawTracked(ctx context.Context, method, path string, payload 
 	header = resp.Header.Clone()
 	status = resp.StatusCode
 	_ = resp.Body.Close()
+	if !read && c.Scheduler != nil {
+		c.Scheduler.observeWrite(req.URL.Host, c.Scheduler.identity(req.URL.Host, c.User, token), resource, status, header, data)
+	}
+	if release != nil {
+		if rate := release(status, header, data); rate != nil {
+			rate.Method, rate.Path = method, readOperation(displayPath)
+			return status, header, data, rate
+		}
+	}
 	if readErr != nil {
 		return status, header, data, readErr
 	}
 	if len(data) > 4<<20 {
 		return status, header, nil, fmt.Errorf("GitHub %s %s: response larger than 4 MiB", method, path)
 	}
-	c.recordRateLimit(header)
+	if resource == "core" {
+		c.recordRateLimit(header)
+	}
 	if (read && status >= 300 && !(method == http.MethodGet && status == http.StatusNotModified)) || status == http.StatusUnauthorized {
 		now := readTime(ctx)
 		api := parseAPIErrorAt(method, path, status, header, data, token, now)
 		err = api
-		if limited && method == http.MethodGet && api.RateLimited && api.RetryAfter > 0 {
+		if c.Scheduler == nil && limited && method == http.MethodGet && api.RateLimited && api.RetryAfter > 0 {
 			reset := api.RetryNotBefore(now)
 			c.mu.Lock()
 			if !c.rateOK || c.rateRemaining > 10 || reset.After(c.rateReset) {

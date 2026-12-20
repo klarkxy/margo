@@ -150,11 +150,17 @@ func (a *AccessCheck) ListOwnerRepos(ctx context.Context, owner string) OwnerRep
 	} else {
 		result.Primary = a.client.listReposAt(ctx, path)
 	}
-	a.affiliatedOnce.Do(func() { a.affiliated = a.client.affiliatedRepos(ctx, a.login); a.listed.Store(true) })
+	result.Affiliated = a.affiliated.get(ctx, func() (RepoSource, bool) {
+		source := a.client.affiliatedRepos(ctx, a.login)
+		a.listed.Store(true)
+		return source, true
+	})
+	if ctx.Err() != nil {
+		result.Affiliated.failed(ctx, ctx.Err())
+	}
 	if !a.Valid() {
 		return invalid()
 	}
-	result.Affiliated = a.affiliated
 	for _, s := range []*RepoSource{&result.Primary, &result.Affiliated} {
 		var filtered []Repo
 		for _, repo := range s.Repos {
