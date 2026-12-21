@@ -701,9 +701,13 @@ func TestTargetClosedGroupRetry(t *testing.T) {
 }
 
 func TestReplyExpandedPush(t *testing.T) {
-	for _, include := range []bool{false, true} {
-		t.Run(map[bool]string{false: "missing", true: "covered"}[include], func(t *testing.T) {
-			h, _, actor, scan := setupRecheckInbox(t)
+	for _, tc := range []struct {
+		name             string
+		advance, include bool
+	}{{"missing", false, false}, {"covered", false, true}, {"advanced_missing", true, false}, {"advanced_covered", true, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			include := tc.include
+			h, c, actor, scan := setupRecheckInbox(t)
 			e := h.engine
 			k := state.NewPRKey("o", "r", 7)
 			scan(0)
@@ -712,8 +716,25 @@ func TestReplyExpandedPush(t *testing.T) {
 			scan(11)
 			first := h.awaitStarted()
 			h.finishAndWait(first.ID, ExecResult{Rechecks: []finding.Recheck{{ID: "f2", Status: finding.RecheckRebutted}}, Usage: &state.Usage{Output: 7}})
-			actor(func() { e.executor = h.exec })
-			scan(11)
+			b, err := followup.LoadInbox(h.store, c.BaseURL, 9, k.FullName())
+			if err != nil || len(b.Pending[29]) != 1 {
+				t.Fatal("A not pending before push", err)
+			}
+			if tc.advance {
+				actor(func() {
+					e.prs[k].obs.HeadSHA = "next"
+					e.prs[k].decision = policy.Decision{Action: policy.ActionWait, Reason: policy.ReasonDebounce}
+				})
+				scan(13)
+			} else {
+				actor(func() { e.executor = h.exec })
+				scan(11)
+			}
+			b, err = followup.LoadInbox(h.store, c.BaseURL, 9, k.FullName())
+			q, found := b.Request(29)
+			if err != nil || !found || q.Head != "same" || q.ID != 25 || len(q.Triggers) != 2 || len(b.Pending[29]) != 0 {
+				t.Fatalf("A_found=%t head=%s triggers=%d pending=%d err=%v", found, q.Head, len(q.Triggers), len(b.Pending[29]), err)
+			}
 			actor(func() {
 				e.executor = targetExecutor{h.exec}
 				pr := e.prs[k]
@@ -722,11 +743,11 @@ func TestReplyExpandedPush(t *testing.T) {
 				e.decideAndDispatch([]state.PRKey{k})
 			})
 			a := h.awaitStarted()
-			if a.Trigger != policy.TriggerWatch || a.Head != "next" || len(a.Pending) != 1 || a.Pending[0].Key().CommentID != 29 {
+			if a.Trigger != policy.TriggerWatch || a.Head != "next" || len(a.Pending) != 1 || a.Pending[0].Head != "same" || a.Pending[0].ID != 25 || a.Pending[0].Key().CommentID != 29 {
 				t.Fatal(a)
 			}
 			pending, err := a.RefreshPending(t.Context())
-			if err != nil || len(pending) != 1 || len(pending[0].Triggers) != 2 {
+			if err != nil || len(pending) != 1 || len(pending[0].Triggers) != 2 || pending[0].Triggers[1].Reason != "A" {
 				t.Fatal(pending, err)
 			}
 			d := draftFor("o", "r", 7, "next")
@@ -748,6 +769,30 @@ func TestReplyExpandedPush(t *testing.T) {
 			}
 			assertSingleFinishedEvent(t, h.store, first.ID)
 			assertSingleFinishedEvent(t, h.store, a.ID)
+			h.expectNoStart()
+		})
+	}
+}
+
+func TestReplyClosedRetryRejectedAfterPush(t *testing.T) {
+	for i, name := range []string{"denied", "deleted", "forbidden"} {
+		t.Run(name, func(t *testing.T) {
+			h, c, actor, scan := setupRecheckInbox(t)
+			e := h.engine
+			k := state.NewPRKey("o", "r", 7)
+			scan(0)
+			actor(func() { e.executor = targetExecutor{h.exec} })
+			scan(11)
+			a := h.awaitStarted()
+			h.finishAndWait(a.ID, ExecResult{Rechecks: []finding.Recheck{{ID: "f2", Status: finding.RecheckRebutted}}})
+			before := e.book.PublishedPR(k)
+			actor(func() { e.prs[k].obs.HeadSHA = "next" })
+			scan(int32(14 + i))
+			b, err := followup.LoadInbox(h.store, c.BaseURL, 9, k.FullName())
+			_, found := b.Request(29)
+			if err != nil || found || len(b.Pending[29]) != 0 || len(b.Rechecks) != 1 || len(b.Rechecks[0].Triggers) != 1 || !reflect.DeepEqual(before, e.book.PublishedPR(k)) {
+				t.Fatal("invalid retry changed inbox or ledger", err)
+			}
 			h.expectNoStart()
 		})
 	}

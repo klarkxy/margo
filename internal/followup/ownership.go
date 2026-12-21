@@ -26,6 +26,8 @@ type Snapshot struct {
 }
 
 type Thread struct {
+	closedGroup                   int64
+	closedHead                    string
 	PR                            state.PRKey
 	PublisherID, ReviewID, RootID int64
 	DraftID                       string
@@ -166,7 +168,12 @@ func Build(doc state.PRDoc, s Snapshot) Index {
 			case c.AuthorID != s.ViewerID || (p.PublisherID != 0 && p.PublisherID != c.AuthorID):
 				idx.Skipped[id] = "publisher mismatch"
 			default:
-				idx.roots[root] = Thread{PR: k, PublisherID: c.AuthorID, ReviewID: p.ReviewID, RootID: root, DraftID: d.ID, Finding: f, TechnicalStatus: row.Status, DiscussionClosed: s.ClosedThreads[root]}
+				thread := Thread{PR: k, PublisherID: c.AuthorID, ReviewID: p.ReviewID, RootID: root, DraftID: d.ID, Finding: f, TechnicalStatus: row.Status, DiscussionClosed: s.ClosedThreads[root]}
+				if row.ClosedByRecheck() {
+					thread.closedGroup = row.Recheck.Applied.GroupID
+					thread.closedHead = row.Recheck.Applied.Head
+				}
+				idx.roots[root] = thread
 			}
 		}
 	}

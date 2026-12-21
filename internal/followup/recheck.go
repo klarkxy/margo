@@ -163,8 +163,17 @@ func QueueRechecks(ctx context.Context, st *state.Store, book *state.Book, c *gh
 				continue
 			}
 			t := Trigger{CommentID: r.ID, AuthorID: r.AuthorID, UpdatedAt: row.UpdatedAt, Body: r.Body, Reason: reason}
+			var group *Recheck
 			if thread.retryOnly() {
-				group := b.mergeGroup(thread, pr.HeadSHA, t)
+				// The live PR determines authorization, but the pending reply belongs
+				// to the exact group that closed this thread, even after a push.
+				for i := range b.Rechecks {
+					q := &b.Rechecks[i]
+					if q.ID == thread.closedGroup && q.Head == thread.closedHead && q.PR == k && q.RootID == thread.RootID && q.DraftID == thread.DraftID && q.FindingID == thread.Finding.ID {
+						group = q
+						break
+					}
+				}
 				if group == nil {
 					continue
 				}
@@ -181,7 +190,11 @@ func QueueRechecks(ctx context.Context, st *state.Store, book *state.Book, c *gh
 				continue
 			}
 			if allowed {
-				b.enqueue(thread, pr.HeadSHA, t)
+				if group != nil {
+					group.Triggers = append(group.Triggers, t)
+				} else {
+					b.enqueue(thread, pr.HeadSHA, t)
+				}
 			}
 		}
 	}

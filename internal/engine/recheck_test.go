@@ -55,6 +55,15 @@ func setupRecheckInbox(t *testing.T, permissionBarrier ...func()) (*harness, *gh
 				fmt.Fprint(w, `{`)
 				return
 			}
+			if n == 14 {
+				fmt.Fprint(w, `{"role_name":"read","user":{"id":43,"login":"alice"}}`)
+				return
+			}
+			if n == 16 {
+				w.WriteHeader(http.StatusForbidden)
+				fmt.Fprint(w, `{}`)
+				return
+			}
 			if n == 6 || n == 7 || n == 9 || n == 10 || n >= 11 {
 				if n == 7 {
 					permissionBarrier[0]()
@@ -68,8 +77,11 @@ func setupRecheckInbox(t *testing.T, permissionBarrier ...func()) (*harness, *gh
 			w.WriteHeader(http.StatusServiceUnavailable)
 			fmt.Fprint(w, `{}`)
 			return
+		case "/repos/o/r/pulls/comments/29":
+			http.NotFound(w, r)
+			return
 		case "/repos/o/r/pulls/7":
-			if n == 10 {
+			if n == 10 || n >= 13 {
 				fmt.Fprint(w, `{"number":7,"state":"open","user":{"id":42,"login":"alice"},"base":{"repo":{"full_name":"o/r"}},"head":{"sha":"next"}}`)
 				return
 			}
@@ -101,8 +113,11 @@ func setupRecheckInbox(t *testing.T, permissionBarrier ...func()) (*harness, *gh
 			rows[len(rows)-1]["updated_at"] = now.Add(time.Minute)
 			add(29, 2, 43, cmd+"\nA")
 			rows[len(rows)-1]["updated_at"] = now.Add(time.Minute)
-			if n == 11 {
+			if n == 11 || n >= 13 {
 				rows[len(rows)-1]["updated_at"] = now.Add(2 * time.Minute)
+			}
+			if n == 15 {
+				rows = rows[:len(rows)-1]
 			}
 			if retry.Load() {
 				add(50, 2, 42, cmd+"\nafter closure")
