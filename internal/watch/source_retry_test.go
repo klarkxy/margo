@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -189,7 +190,7 @@ func TestSlowOwnerPages(t *testing.T) {
 				}
 				time.Sleep(2 * time.Minute)
 				roundPoll(t, w, cfg)
-				if mode == "retry" && (first.Load() != 2 || second.Load() != 1 || w.DiscoverySnapshot().LastFullCoverageAt.IsZero()) {
+				if mode == "retry" && (first.Load() != 1 || second.Load() != 1 || w.DiscoverySnapshot().LastFullCoverageAt.IsZero()) {
 					t.Fatal("first due retry did not complete coverage")
 				}
 				if mode != "retry" && (first.Load() != 2 || second.Load() != 0) {
@@ -201,6 +202,119 @@ func TestSlowOwnerPages(t *testing.T) {
 				t.Logf("first=%d second=%d owner=%s", first.Load(), second.Load(), s.Owners["owner"].State)
 				if second.Load() != 1 || s.Repositories["owner/second"].FullName == "" || s.Scans["owner/second"].State != "success" || s.LastFullCoverageAt.IsZero() || s.Access["owner/second"].WriteReview != gh.AccessAvailable {
 					t.Fatal("slow owner never covered")
+				}
+			})
+		})
+	}
+}
+
+func TestOwnerCursor(t *testing.T) {
+	for _, mode := range []string{"long", "boundary", "force", "identity", "config", "cancel", "affiliated", "server"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				login := "viewer"
+				var pages []int
+				delay := 8 * time.Second
+				if mode == "boundary" {
+					delay = 10 * time.Second
+				}
+				count := 4
+				if mode == "force" {
+					count = 5
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				stop := false
+				unavailable := mode == "server"
+				started := time.Now()
+				client := &gh.Client{BaseURL: "http://localhost", HTTP: &http.Client{Transport: accessTransport(func(r *http.Request) (*http.Response, error) {
+					body := "[]"
+					header := http.Header{}
+					switch r.URL.Path {
+					case "/user":
+						body = fmt.Sprintf(`{"login":%q}`, login)
+					case "/users/owner":
+						body = `{"type":"User"}`
+					case "/users/owner/repos", "/user/repos":
+						if (mode == "affiliated") != (r.URL.Path == "/user/repos") {
+							break
+						}
+						page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+						page = max(1, page)
+						if unavailable && page == 3 && len(pages) == 2 && time.Now().Sub(started) > time.Minute {
+							unavailable = false
+							return &http.Response{StatusCode: 503, Header: header, Body: http.NoBody}, nil
+						}
+						if stop && page == 4 {
+							cancel()
+						}
+						select {
+						case <-r.Context().Done():
+							return nil, r.Context().Err()
+						case <-time.After(delay):
+						}
+						pages = append(pages, page)
+						if page < count {
+							header.Set("Link", fmt.Sprintf(`<%s?page=%d>; rel="next"`, r.URL.Path, page+1))
+						}
+						body = fmt.Sprintf(`[{"full_name":"owner/r%d"}]`, page)
+					case "/graphql":
+						var q struct{ Variables map[string]string }
+						_ = json.NewDecoder(r.Body).Decode(&q)
+						body = fmt.Sprintf(`{"data":{"viewer":{"login":%q},"repository":{"nameWithOwner":"owner/%s","isPrivate":false,"viewerPermission":"WRITE","pullRequests":{"totalCount":0}}}}`, login, q.Variables["name"])
+					}
+					return &http.Response{StatusCode: 200, Header: header, Body: io.NopCloser(strings.NewReader(body))}, nil
+				})}}
+				w := New(Options{GitHub: client})
+				cfg := store.Config{Watch: store.WatchConfig{Owners: []string{"owner"}}}
+				roundPoll(t, w, cfg)
+				before := len(pages)
+				if before == 0 || !w.DiscoverySnapshot().LastFullCoverageAt.IsZero() {
+					t.Fatalf("initial pages=%v", pages)
+				}
+				if mode == "force" {
+					w.InvalidateDiscovery()
+				} else {
+					time.Sleep(2 * time.Minute)
+				}
+				switch mode {
+				case "identity":
+					login = "other"
+				case "config":
+					cfg.Watch.Owners = append(cfg.Watch.Owners, "extra")
+				case "cancel":
+					stop = true
+					if _, err := w.Poll(ctx, cfg, nil); err != context.Canceled {
+						t.Fatalf("cancel=%v", err)
+					}
+					stop = false
+					before = len(pages)
+					time.Sleep(2 * time.Minute)
+				}
+				roundPoll(t, w, cfg)
+				s := w.DiscoverySnapshot()
+				t.Logf("completed pages %v", pages)
+				if mode == "identity" || mode == "config" || mode == "cancel" {
+					if len(pages) <= before || pages[before] != 1 {
+						t.Fatalf("old cursor reused: %v", pages)
+					}
+					return
+				}
+				if mode == "server" && (unavailable || !s.LastFullCoverageAt.IsZero()) {
+					t.Fatal("503 incorrectly accepted")
+				}
+				if (mode == "boundary" || mode == "server") && s.LastFullCoverageAt.IsZero() {
+					time.Sleep(2 * time.Minute)
+					roundPoll(t, w, cfg)
+					s = w.DiscoverySnapshot()
+				}
+				if len(pages) != count || len(s.Repositories) != count || s.LastFullCoverageAt.IsZero() || s.Scans[fmt.Sprintf("owner/r%d", count)].State != "success" {
+					t.Fatalf("incomplete: pages=%v owner=%s", pages, s.Owners["owner"].State)
+				}
+				for i, n := range pages {
+					if n != i+1 {
+						t.Fatalf("restarted: %v", pages)
+					}
 				}
 			})
 		})

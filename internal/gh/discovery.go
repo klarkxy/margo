@@ -133,7 +133,7 @@ func (c *Client) ListOwnerRepos(ctx context.Context, owner string) OwnerRepos {
 }
 
 // One AccessCheck belongs to one round. Even a partial affiliated response
-// is shared by all owners, but only complete responses may cross rounds.
+// is shared by all owners. Only a complete listing enters the client cache.
 func (a *AccessCheck) ListOwnerRepos(ctx context.Context, owner string) OwnerRepos {
 	invalid := func() OwnerRepos {
 		var source RepoSource
@@ -160,6 +160,11 @@ func (a *AccessCheck) ListOwnerRepos(ctx context.Context, owner string) OwnerRep
 	}
 	if !a.Valid() {
 		return invalid()
+	}
+	// A primary listing can finish exactly as the shared listing runs out
+	// of time. Keep it only until the other half of this refresh finishes.
+	if progress, _ := ctx.Value(repoProgressKey{}).(RepoProgress); progress != nil && result.Primary.Complete && result.Affiliated.ErrorCode == "timeout" {
+		progress[path] = repoCursor{source: result.Primary}
 	}
 	for _, s := range []*RepoSource{&result.Primary, &result.Affiliated} {
 		var filtered []Repo
@@ -250,11 +255,41 @@ func nextPage(path string, page int) bool {
 	return err == nil && u.Query().Get("page") == strconv.Itoa(page)
 }
 
+// RepoProgress is owned by one poll. Keys include the initial query so that
+// the reviewer's own repositories and the shared affiliation list stay separate.
+type RepoProgress map[string]repoCursor
+type repoCursor struct {
+	source RepoSource
+	next   string
+}
+type repoProgressKey struct{}
+
+func WithRepoProgress(ctx context.Context, progress RepoProgress) context.Context {
+	return context.WithValue(ctx, repoProgressKey{}, progress)
+}
+
 func (c *Client) listReposAt(ctx context.Context, path string) RepoSource {
+	first := path
+	progress, _ := ctx.Value(repoProgressKey{}).(RepoProgress)
 	var src RepoSource
+	cursor, resumed := progress[first]
+	if resumed {
+		delete(progress, first)
+		src, path = cursor.source, cursor.next
+		if src.Complete {
+			return src
+		}
+		// A superseded poll must never append into its parent's saved prefix.
+		src.Repos = slices.Clone(src.Repos)
+	}
 	for path != "" {
 		status, header, data, err := c.doRaw(ctx, http.MethodGet, path, nil, nil)
 		if err != nil {
+			failure, _ := ReadFailureOf(err)
+			retryable := errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrReadHeld) || IsLocalRateReserve(err) || resumed && (failure.Kind == ReadServer || failure.Kind == ReadRateLimit)
+			if progress != nil && src.Pages > 0 && retryable {
+				progress[first] = repoCursor{src, path}
+			}
 			src.failed(ctx, err)
 			return src
 		}

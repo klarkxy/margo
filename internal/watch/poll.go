@@ -3,9 +3,11 @@ package watch
 import (
 	"context"
 	"errors"
+	"maps"
 	"strings"
 	"time"
 
+	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/store"
 )
 
@@ -34,15 +36,27 @@ func (w *Watcher) Poll(ctx context.Context, cfg store.Config, openRepos map[stri
 	// Bound preparatory work as well, so repeatedly slow enumeration or
 	// permission checks cannot consume every chance to read known PR lists.
 	prepare, done := context.WithTimeout(ctx, (w.roundBudget-w.probeReserve)/2)
-	// Retry a timed-out multi-page listing from page one. Leave at least
+	// Resume timed-out listings with a larger bounded budget. Leave at least
 	// one fifth of preparation for permissions and keep the scan reserve intact.
 	budget := w.roundBudget - w.probeReserve
 	sourceBudget := budget / 4
 	w.mu.Lock()
+	if !w.currentLocked(checkFor(ctx)) {
+		w.mu.Unlock()
+		done()
+		outcome.Cancelled = true
+		return Result{Outcome: outcome}, context.Canceled
+	}
+	progress := maps.Clone(w.discovery.progress)
+	if progress == nil {
+		progress = make(gh.RepoProgress)
+	}
+	w.discovery.progress = nil // Only a current, uncanceled poll can return these cursors.
+	prepare = gh.WithRepoProgress(prepare, progress)
 	now := w.now()
 	for _, owner := range WatchedOwners(cfg) {
 		row := w.discovery.owners[strings.ToLower(owner)]
-		if row.State == "partial" && !now.Before(row.NextDiscoveryAt) &&
+		if row.State == "partial" && (w.discovery.force || !now.Before(row.NextDiscoveryAt)) &&
 			(row.Primary.ErrorCode == "timeout" || row.Affiliated.ErrorCode == "timeout") {
 			sourceBudget = budget * 2 / 5
 			break
@@ -81,6 +95,10 @@ func (w *Watcher) Poll(ctx context.Context, cfg store.Config, openRepos map[stri
 	fetched, valid := w.FetchAllPulls(ctx, repos, outcome)
 	w.mu.Lock()
 	current := w.currentLocked(check)
+	if current && !errors.Is(ctx.Err(), context.Canceled) && len(progress) > 0 {
+		w.discovery.progress = progress
+		w.discovery.progressIdentity = check
+	}
 	w.mu.Unlock()
 	if !current || errors.Is(ctx.Err(), context.Canceled) {
 		outcome.Cancelled = true

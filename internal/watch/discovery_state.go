@@ -48,6 +48,9 @@ type DiscoverySnapshot struct {
 }
 
 type discoveryState struct {
+	progress                                    gh.RepoProgress
+	progressScope                               []string
+	progressIdentity                            *gh.AccessCheck
 	scanRound                                   uint64
 	owners                                      map[string]OwnerDiscovery
 	confirmed, invited, explicit                map[string]bool
@@ -210,6 +213,14 @@ func (w *Watcher) startRound(ctx context.Context, cfg store.Config) (context.Con
 		w.clearIdentityLocked()
 		client.InvalidateAffiliatedRepos()
 	}
+	scope := append(WatchedOwners(cfg), "/"+cfg.GitHub.User)
+	for _, r := range cfg.Repos {
+		scope = append(scope, r.Name, string(r.EffectiveWatchMode()))
+	}
+	if !slices.Equal(scope, w.discovery.progressScope) || w.discovery.progressIdentity != nil && !w.discovery.progressIdentity.Valid() {
+		w.discovery.progress = nil
+	}
+	w.discovery.progressScope = scope
 	w.user = check.Reviewer()
 	w.discovery.round = check
 	w.discovery.explicit = explicitlyWatchedRepos(cfg)
