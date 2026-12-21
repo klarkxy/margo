@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/klarkxy/margo/internal/store"
@@ -36,6 +37,8 @@ type Client struct {
 	HTTPClient  *http.Client
 	UserAgent   string
 	IdleTimeout time.Duration
+
+	chatCacheKeyRejected atomic.Bool
 }
 
 var defaultHTTPTransport = newSharedTransport()
@@ -188,7 +191,11 @@ func (c *Client) post(ctx context.Context, protocol string, payload any, session
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		defer resp.Body.Close()
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		return nil, &HTTPError{StatusCode: resp.StatusCode, Body: SanitizeErrorBodyWithSecrets(string(b), apiKey(c.Provider))}
+		e := &HTTPError{StatusCode: resp.StatusCode, Body: SanitizeErrorBodyWithSecrets(string(b), apiKey(c.Provider))}
+		if protocol == ProtocolOpenAIChat && (resp.StatusCode == 400 || resp.StatusCode == 422) {
+			e.chatCacheKeyRejected = strings.Contains(strings.ToLower(e.Body), "prompt_cache_key") || chatCacheKeyFieldError(b)
+		}
+		return nil, e
 	}
 	return resp, nil
 }

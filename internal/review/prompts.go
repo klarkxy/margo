@@ -92,6 +92,41 @@ func BuildCommon(input *source.ReviewInput, language string) CommonPrompts {
 	return CommonPrompts{System: system, Repository: repo, Change: change, FullDiff: fullInL2, DiffBytes: len(full)}
 }
 
+// Use structured hunks only. A PR description or source line can imitate
+// a numbered diff header, and a split file can span multiple agents.
+func visibleDiffLines(files []*diff.File, items []plan.Item) map[string]map[int]string {
+	visible := make(map[string]map[int]string)
+	add := func(f *diff.File, h *diff.Hunk) {
+		if f.Status == diff.StatusDeleted || f.ExcludedReason != "" {
+			return
+		}
+		for _, line := range h.Lines {
+			if line.Kind != diff.LineContext && line.Kind != diff.LineAdded {
+				continue
+			}
+			if visible[f.Path] == nil {
+				visible[f.Path] = make(map[int]string)
+			}
+			visible[f.Path][line.HeadLine] = line.Text
+		}
+	}
+	for _, item := range items {
+		if item.Hunks == nil {
+			files = append(files, item.File)
+			continue
+		}
+		for _, i := range item.Hunks {
+			add(item.File, item.File.Hunks[i])
+		}
+	}
+	for _, f := range files {
+		for _, h := range f.Hunks {
+			add(f, h)
+		}
+	}
+	return visible
+}
+
 func renderKnownFindings(known []finding.Finding) string {
 	if len(known) == 0 {
 		return ""

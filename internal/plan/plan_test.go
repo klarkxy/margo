@@ -98,6 +98,28 @@ func TestCappedDropsLargestWhenBudgetCannotGrow(t *testing.T) {
 	}
 }
 
+func TestCappedPacksAdjacentDirectoriesWithinBudget(t *testing.T) {
+	files := manyDirs(6, 200)
+	budget := len(diff.Numbered(files[:2]))
+	if got := len(Groups(files, budget)); got != 6 {
+		t.Fatalf("unpacked groups = %d", got)
+	}
+	for _, limit := range []int{0, 6, 12} {
+		groups, dropped := Capped(files, budget, budget, limit)
+		if len(groups) != 3 || len(dropped) != 0 {
+			t.Fatalf("limit %d: got %d groups and %d dropped", limit, len(groups), len(dropped))
+		}
+		for i, g := range groups {
+			if g.Index != i+1 || g.Size() > budget || g.Diff() != diff.Numbered(files[2*i:2*i+2]) {
+				t.Fatalf("group %d changed coverage or exceeded %d bytes", i+1, budget)
+			}
+		}
+	}
+	if groups, _ := Capped(files, budget-1, budget, 0); len(groups) != 6 {
+		t.Fatal("packing ignored the separator byte")
+	}
+}
+
 func TestCappedNoLimit(t *testing.T) {
 	files := manyDirs(10, 200)
 	budget := len(diff.NumberedFile(files[0], nil)) + 10

@@ -1,0 +1,69 @@
+package tools
+
+import (
+	"fmt"
+	"strconv"
+	"strings"
+)
+
+// Compact only after selecting a page. The next offset and the set of
+// matches stay stable even if the same file spans multiple pages.
+func compactGrepPage(page []grepUnit) string {
+	var out strings.Builder
+	for len(page) > 0 {
+		path := page[0].path
+		n, lines := 0, 0
+		for n < len(page) && page[n].path == path {
+			lines += len(page[n].entries)
+			n++
+		}
+		group := page[:n]
+		page = page[n:]
+		header := "File " + strconv.Quote(path) + "\n"
+		if lines*len(path)-len(header) >= 64 {
+			out.WriteString(header)
+			path = ""
+		}
+		for _, unit := range group {
+			for _, e := range unit.entries {
+				sep := '-'
+				if e.match {
+					sep = ':'
+				}
+				fmt.Fprintf(&out, "%s%c%d%c%s\n", path, sep, e.line, sep, e.text)
+			}
+		}
+	}
+	return out.String()
+}
+
+// Compare original lines before clipping. Only fold contiguous runs that
+// are already visible in this agent's diff. Headers, range boundaries and
+// continuation hints are independent of the compact representation.
+func (p preparedRead) compactBody(body string) string {
+	if len(p.visible) == 0 || len(body) < 256 {
+		return body
+	}
+	var out strings.Builder
+	start, offset, keep := p.lo, 0, 0
+	flush := func(end int) {
+		if offset-keep >= 256 {
+			fmt.Fprintf(&out, "[Same as diff: head lines %d-%d]\n", start, end)
+		} else {
+			out.WriteString(body[keep:offset])
+		}
+	}
+	no := p.lo
+	for line := range strings.Lines(body) {
+		if text, ok := p.visible[no]; !ok || text != p.lines[no-1] {
+			flush(no - 1)
+			out.WriteString(line)
+			keep = offset + len(line)
+			start = no + 1
+		}
+		offset += len(line)
+		no++
+	}
+	flush(no - 1)
+	return out.String()
+}

@@ -181,7 +181,9 @@ func splitBatchReadSections(content string, count int) ([]string, bool) {
 }
 
 func extractReadWindow(toolName, rawPath string, outline bool, body string) (contextReadWindow, bool) {
-	if outline || len(body) < readDedupMinBytes {
+	// A folded range references a role-specific diff. A later recheck
+	// must be able to request the actual numbered evidence independently.
+	if outline || len(body) < readDedupMinBytes || strings.Contains(body, "\n[Same as diff:") {
 		return contextReadWindow{}, false
 	}
 	prefix, first, last, total, ok := parseReadHeader(body)

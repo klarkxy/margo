@@ -155,6 +155,14 @@ func TestExecuteCallsDeduplicatesIntraTurnAndReadFilesBidirectionally(t *testing
 	}
 }
 
+func TestFoldedDiffReadDoesNotShadowEvidence(t *testing.T) {
+	body := makeBodyRead("pkg/foo.go", 1, 30, 100)
+	body = strings.Replace(body, "    1  "+strings.Repeat("x", 30), "[Same as diff: head lines 1-1]", 1)
+	if _, ok := extractReadWindow("read_file", "pkg/foo.go", false, body); ok {
+		t.Fatal("folded diff treated as a full evidence window")
+	}
+}
+
 func TestExecuteCallsBoundsParallelToolConcurrency(t *testing.T) {
 	var inFlight atomic.Int32
 	var peak atomic.Int32

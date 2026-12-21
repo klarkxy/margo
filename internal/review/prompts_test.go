@@ -10,6 +10,7 @@ import (
 
 	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/finding"
+	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/plan"
 	"github.com/klarkxy/margo/internal/source"
 	"github.com/klarkxy/margo/internal/tools"
@@ -58,6 +59,69 @@ func TestReviewerAndSurveyPrefixesAreByteIdentical(t *testing.T) {
 		t.Fatal("task placeholder was not rendered")
 	}
 }
+func TestVisibleDiffLinesRespectGroupBoundaries(t *testing.T) {
+	input := testInput()
+	f := input.Diff.Files[0]
+	f.Hunks = append(f.Hunks, &diff.Hunk{Lines: []diff.Line{
+		{Kind: diff.LineRemoved, BaseLine: 10, Text: "removed"},
+		{Kind: diff.LineContext, HeadLine: 10, Text: "context"},
+		{Kind: diff.LineAdded, HeadLine: 11, Text: "added"},
+	}})
+	other := &diff.File{Path: "private", ExcludedReason: "sensitive path", Hunks: f.Hunks}
+	deleted := &diff.File{Path: "gone", Status: diff.StatusDeleted, Hunks: f.Hunks}
+	partial := visibleDiffLines(nil, []plan.Item{{File: f, Hunks: []int{1}}, {File: other}, {File: deleted}})
+	if len(partial) != 1 || len(partial[f.Path]) != 2 || partial[f.Path][10] != "context" || partial[f.Path][11] != "added" {
+		t.Fatalf("visible lines: %v", partial)
+	}
+	full := visibleDiffLines(input.Diff.Reviewed(), nil)
+	if len(full[f.Path]) != 3 || full[f.Path][1] != "fmt.Println(1)" {
+		t.Fatalf("full diff: %v", full)
+	}
+}
+
+func TestReviewFoldsDiffButRecheckReadsNumberedEvidence(t *testing.T) {
+	input := testInput()
+	input.RepoDir = t.TempDir()
+	input.MainDir = input.RepoDir
+	line := "if ok { call() } // " + strings.Repeat("guard", 100)
+	input.Diff.Files[0].Hunks[0].Lines[0].Text = line
+	if err := os.WriteFile(filepath.Join(input.RepoDir, "x.go"), []byte(line+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	input.Prior = []source.PriorFinding{{Finding: findingForTest("f1"), Replies: []source.ThreadReply{{Body: "The caller checks ok."}}}}
+	stream := &routeStreamer{handler: func(req llm.Request) []llm.Event {
+		recheck := strings.Contains(req.Messages[0].Parts[2].Text, "rechecker")
+		if len(req.Messages) == 1 {
+			return []llm.Event{
+				{Kind: llm.EventToolCallStart, ToolCall: &llm.ToolCallDelta{ID: "read", Name: "read_file"}},
+				{Kind: llm.EventToolCallArgsDelta, ToolCall: &llm.ToolCallDelta{Args: `{"path":"x.go"}`}},
+				{Kind: llm.EventToolCallEnd, ToolCall: &llm.ToolCallDelta{}},
+				{Kind: llm.EventDone, StopReason: "tool_use"},
+			}
+		}
+		last := req.Messages[len(req.Messages)-1].Parts[0]
+		if last.ToolResult == nil {
+			t.Error("expected read result")
+			return terminalEvents("", "{}")
+		}
+		body := last.ToolResult.Content
+		if recheck {
+			if !strings.Contains(body, "    1  "+line) {
+				t.Errorf("recheck missing original evidence: %s", body)
+			}
+			return terminalEvents("", `{"rechecks":[{"id":"f1","status":"rebutted","note":"Guarded at x.go:1.","evidence":{"path":"x.go","line":1}}]}`)
+		}
+		if !strings.Contains(body, "[Same as diff: head lines 1-1]") || strings.Contains(body, line) {
+			t.Errorf("group repeated diff: %s", body)
+		}
+		return terminalEvents("", `{"findings":[],"assessment":{"verdict":"approved","summary":"guard present","direction":""}}`)
+	}}
+	res, err := Run(t.Context(), Options{Input: input, Plan: "groups", Client: stream, Model: "fake"})
+	if err != nil || len(res.Failures) != 0 || len(res.Rechecks) != 1 || res.Rechecks[0].Status != finding.RecheckRebutted {
+		t.Fatalf("err=%v failures=%v rechecks=%v", err, res.Failures, res.Rechecks)
+	}
+}
+
 func TestRuleFileAppliesToSpecialDirectories(t *testing.T) {
 	cases := map[string]string{
 		"AGENTS.md":                "/",
