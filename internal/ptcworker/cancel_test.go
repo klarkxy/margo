@@ -72,9 +72,13 @@ func TestBlockedHost(t *testing.T) {
 				},
 			}
 			result := make(chan error, 1)
-			go func() { _, err := run(ctx, cmd, json.RawMessage(`{}`), host); result <- err }()
+			go func() { _, err := new(Review).run(ctx, cmd, json.RawMessage(`{}`), host, defaults); result <- err }()
 			select {
 			case <-entered:
+			case err := <-result:
+				close(release)
+				requireIsolation(t, err)
+				t.Fatalf("worker returned before callback: %v", err)
 			case <-ctx.Done():
 				close(release)
 				t.Fatal("callback never started")
