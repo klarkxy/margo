@@ -172,7 +172,11 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	opts.sessionID = fingerprint[:32]
 	cp := newCheckpointCoordinator(opts.Checkpoints, fingerprint, opts.checkpointEndpoint(), opts.Fresh)
 
-	toolset := tools.All(tools.Env{RepoDir: opts.Input.RepoDir, MainDir: opts.Input.MainDir, Base: opts.Input.Base, Worktree: opts.Input.Mode == source.ModeWorktree, SensitivePaths: opts.Input.SensitivePaths()})
+	env := tools.Env{RepoDir: opts.Input.RepoDir, MainDir: opts.Input.MainDir, Base: opts.Input.Base, Worktree: opts.Input.Mode == source.ModeWorktree, SensitivePaths: opts.Input.SensitivePaths()}.WithReadCache()
+	if common.FullDiff {
+		env.VisibleHead = visibleDiffLines(opts.Input.Diff.Reviewed(), nil)
+	}
+	toolset := tools.All(env)
 	usageByAgent := map[string]llm.Usage{}
 	var usageMu sync.Mutex
 	addUsage := func(name string, usage llm.Usage) {
@@ -202,7 +206,10 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 			historyFor = func(ep Endpoint) []llm.Message { return surveyHistoryFor(opts, common, s, ep) }
 		}
 		go func() {
-			recheckCh <- runRecheckWithCheckpoint(recheckCtx, opts, common, toolset, artifacts, cp, addUsage, historyFor)
+			// Rebuttals require a direct numbered read of the current head.
+			recheckEnv := env
+			recheckEnv.VisibleHead = nil
+			recheckCh <- runRecheckWithCheckpoint(recheckCtx, opts, common, tools.All(recheckEnv), artifacts, cp, addUsage, historyFor)
 		}()
 	}
 	var finalizeOnce sync.Once
@@ -318,7 +325,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	}
 	if fallbackToGroups && len(groups) > 0 && !budgetFired() {
 		includeAssessment := len(groups) == 1 && common.FullDiff && len(droppedGroups) == 0
-		reviewers, reviewerFailures, reviewerAgents, err = runReviewers(ctx, opts, common, groups, includeAssessment, toolset, artifacts, cp, addUsage, progress, func() { startRecheck(nil) })
+		reviewers, reviewerFailures, reviewerAgents, err = runReviewers(ctx, opts, common, groups, includeAssessment, env, artifacts, cp, addUsage, progress, func() { startRecheck(nil) })
 		if includeAssessment && len(reviewers) == 1 && reviewers[0].err == nil {
 			result.Assessment = reviewers[0].assessment
 		}
@@ -1044,7 +1051,7 @@ func runDirectionReviewersWithCheckpoint(ctx context.Context, opts Options, comm
 	return outcomes, compactFailures, compactReports, nil
 }
 
-func runReviewers(ctx context.Context, opts Options, common CommonPrompts, groups []plan.Group, includeAssessment bool, toolset []agent.Tool, artifacts *Artifacts, cp *checkpointCoordinator, addUsage func(string, llm.Usage), progress func(string), afterWarm func()) ([]reviewerOutcome, []Failure, []AgentReport, error) {
+func runReviewers(ctx context.Context, opts Options, common CommonPrompts, groups []plan.Group, includeAssessment bool, env tools.Env, artifacts *Artifacts, cp *checkpointCoordinator, addUsage func(string, llm.Usage), progress func(string), afterWarm func()) ([]reviewerOutcome, []Failure, []AgentReport, error) {
 	outcomes := make([]reviewerOutcome, len(groups))
 	failures := make([]Failure, len(groups))
 	errs := make([]error, len(groups))
@@ -1103,6 +1110,11 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 		}
 		defer slot.release()
 		slot.report(&reports[i])
+		groupEnv := env
+		if !common.FullDiff {
+			groupEnv.VisibleHead = visibleDiffLines(nil, group.Items)
+		}
+		toolset := tools.All(groupEnv)
 		task := reviewTask(group, len(groups), common.FullDiff, includeAssessment, opts.Language)
 		schema := findingsSchema()
 		if includeAssessment {

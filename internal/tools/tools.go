@@ -14,6 +14,7 @@ type Env struct {
 	Worktree       bool
 	OutputCap      int
 	SensitivePaths []string
+	VisibleHead    map[string]map[int]string // Head lines present in this agent's numbered diff.
 	sensitive      map[string]bool
 	cache          *fileReadCache
 }
@@ -39,6 +40,14 @@ func (t simpleTool) Call(ctx context.Context, args json.RawMessage) (string, err
 	return t.call(ctx, args)
 }
 
+// WithReadCache allows different views of one review to share file reads.
+func (env Env) WithReadCache() Env {
+	if env.cache == nil {
+		env.cache = newFileReadCache()
+	}
+	return env
+}
+
 func All(env Env) []agent.Tool {
 	if len(env.SensitivePaths) != 0 {
 		env.sensitive = make(map[string]bool, len(env.SensitivePaths))
@@ -49,18 +58,16 @@ func All(env Env) []agent.Tool {
 	if env.OutputCap == 0 {
 		env.OutputCap = 20000
 	}
-	if env.cache == nil {
-		env.cache = newFileReadCache()
-	}
+	env = env.WithReadCache()
 	return []agent.Tool{
-		simpleTool{"read_file", "Read a file from the head version of the repository. The first line names the path and the window that is shown, the body keeps numbered lines. Optional start_line and end_line select a range: a range without start_line starts at line 1, and without end_line (or with end_line=0) returns at most 2000 lines starting at start_line. Optional outline=true returns only top-level declarations and headings with line numbers. Lines longer than 2000 characters are cut.", rangeSchema(), env.readFile},
-		simpleTool{"read_base_file", "Read a file as it was in the base version, before the change. The first line names the path and the window that is shown, the body keeps numbered lines. Optional start_line and end_line select a range: a range without start_line starts at line 1, and without end_line (or with end_line=0) returns at most 2000 lines starting at start_line. Optional outline=true returns only top-level declarations and headings with line numbers. Lines longer than 2000 characters are cut.", rangeSchema(), env.readBaseFile},
-		simpleTool{"grep", "Search files in the head version with an extended regular expression. Optional context adds that many lines around every match (0 by default, 10 at most), ignore_case matches case-insensitively, mode selects content (default), files or count, offset skips the first results and max_results caps one page (100 by default, 500 at most). Optionally restrict to files matching a glob such as src/**/*.ts. Searches tracked files, or installed dependencies when the glob passes through a node_modules/ or vendor/ directory.", grepSchema(), env.grep},
+		simpleTool{"read_file", "Read numbered head lines. Use start_line and end_line for the relevant range. Defaults to line 1 and up to 2000 lines (also for end_line=0). Lines clip at 2000 characters. Use outline=true to locate declarations or headings. Ranges identical to the supplied diff may refer to its head line numbers.", rangeSchema(), env.readFile},
+		simpleTool{"read_base_file", "Read numbered lines before the change. Same range, outline and clipping options as read_file. Use the old path for a rename.", rangeSchema(), env.readBaseFile},
+		simpleTool{"grep", "Search head files by extended regex. Narrow with glob. Set ignore_case for case-insensitive matching. For broad searches use mode=files or count. Default content mode shows matches (:line:) and context (-line-, 0 by default, max 10), sometimes grouped under a File header. Use max_results (default 100, max 500) and offset for pages. Dependency searches need a glob through node_modules/ or vendor/.", grepSchema(), env.grep},
 		simpleTool{"find_files", "List files in the head version that match a glob such as **/*_test.go. Lists tracked files, or installed dependencies when the glob passes through a node_modules/ or vendor/ directory.", findSchema(), env.findFiles},
 		simpleTool{"git_log", "Show recent commits that touched a path, one line each. Optional max caps the number of commits (20 by default).", logSchema(), env.gitLog},
 		simpleTool{"blame", "Show which commit last changed each line in a range of the head version. An end_line of 0 reads to the end of the file.", blameSchema(), env.blame},
 		simpleTool{"file_stats", "Report the size of a file. Use this tool instead of counting characters with a regular expression. The result is \"path: N lines, C characters, B bytes, longest line L chars\"; with a line range the character count of every line of that range follows as \"line:chars\". Characters and bytes cover the whole file including the line endings.", statsSchema(), env.fileStats},
-		simpleTool{"read_files", "Read up to 16 files or line ranges concurrently in one call. Each item in files takes path and optional start_line, end_line, outline, and base (true reads the base version before the change; false reads the head version). Sections are returned in request order under \"=== [i/N] ===\" headers and share one output size cap.", batchRangeSchema(), env.readFiles},
+		simpleTool{"read_files", "Read up to 16 independent ranges concurrently, in request order. Each item accepts path, start_line, end_line, outline and base (default false). Prefer small ranges since all sections share one output cap.", batchRangeSchema(), env.readFiles},
 	}
 }
 

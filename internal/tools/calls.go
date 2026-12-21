@@ -110,30 +110,30 @@ func clipLine(text string) string {
 	return text[:i] + fmt.Sprintf("... (line truncated to %d chars)", maxLineChars)
 }
 
-func renderRead(prefix string, lines []string, lo, hi, limit int, atEOF, limited bool, notes, extra []string) string {
-	total := len(lines)
+func (p preparedRead) renderBody(limit int) string {
+	total := len(p.lines)
 	var out strings.Builder
-	out.WriteString(notesText(notes))
+	out.WriteString(notesText(p.notes))
 	if total == 0 {
-		out.WriteString(prefix + " (0 lines)\n")
-		for _, n := range extra {
+		out.WriteString(p.prefix + " (0 lines)\n")
+		for _, n := range p.extra {
 			out.WriteString(n + "\n")
 		}
 		out.WriteString("(End of file - total 0 lines)\n")
 		return out.String()
 	}
-	first := lo
-	last := hi
-	header := fmt.Sprintf("%s (lines %d-%d of %d)", prefix, first, last, total)
+	first := p.lo
+	last := p.hi
+	header := fmt.Sprintf("%s (lines %d-%d of %d)", p.prefix, first, last, total)
 	used := out.Len() + len(header) + 1
-	for _, n := range extra {
+	for _, n := range p.extra {
 		used += len(n) + 1
 	}
 	var body strings.Builder
 	shown := 0
 	truncated := false
-	for no := lo; no <= hi; no++ {
-		line := fmt.Sprintf("%5d  %s\n", no, clipLine(lines[no-1]))
+	for no := p.lo; no <= p.hi; no++ {
+		line := fmt.Sprintf("%5d  %s\n", no, clipLine(p.lines[no-1]))
 		if shown > 0 && used+len(line)+readFooterReserve > limit {
 			truncated = true
 			break
@@ -143,18 +143,18 @@ func renderRead(prefix string, lines []string, lo, hi, limit int, atEOF, limited
 		shown++
 	}
 	if truncated {
-		limited = true
+		p.limited = true
 		last = first + shown - 1
 	}
-	out.WriteString(fmt.Sprintf("%s (lines %d-%d of %d)\n", prefix, first, last, total))
-	for _, n := range extra {
+	out.WriteString(fmt.Sprintf("%s (lines %d-%d of %d)\n", p.prefix, first, last, total))
+	for _, n := range p.extra {
 		out.WriteString(n + "\n")
 	}
-	out.WriteString(body.String())
+	out.WriteString(p.compactBody(body.String()))
 	switch {
-	case limited:
+	case p.limited:
 		out.WriteString(fmt.Sprintf("Output capped. Showing lines %d-%d of %d. Use start_line=%d to continue.\n", first, last, total, last+1))
-	case atEOF:
+	case p.atEOF:
 		out.WriteString(fmt.Sprintf("(End of file - total %d lines)\n", total))
 	}
 	return out.String()
@@ -168,6 +168,7 @@ func notesText(notes []string) string {
 }
 
 type preparedRead struct {
+	visible map[int]string
 	prefix  string
 	lines   []string
 	lo      int
@@ -183,7 +184,7 @@ func (p preparedRead) render(limit int) string {
 	if p.outline {
 		return renderOutline(p.prefix, p.lines, p.lo, p.hi, limit, p.notes, p.extra)
 	}
-	return renderRead(p.prefix, p.lines, p.lo, p.hi, limit, p.atEOF, p.limited, p.notes, p.extra)
+	return p.renderBody(limit)
 }
 
 func buildPreparedRead(prefix, content, pathNote string, a rangeArgs, extra []string) (preparedRead, error) {
@@ -222,7 +223,11 @@ func (env Env) prepareHeadRead(ctx context.Context, rel, pathNote string, a rang
 	if fromBase {
 		extra = append(extra, env.dependencyFallbackNote())
 	}
-	return buildPreparedRead(rel, content, pathNote, a, extra)
+	p, err := buildPreparedRead(rel, content, pathNote, a, extra)
+	if err == nil && !fromBase && !p.outline {
+		p.visible = env.VisibleHead[rel]
+	}
+	return p, err
 }
 
 func (env Env) prepareBaseRead(ctx context.Context, rel, pathNote string, a rangeArgs) (preparedRead, error) {
@@ -935,7 +940,9 @@ func renderGrepContent(o grepOptions, units []grepUnit, notes []string, limit in
 	}
 	sizes := make([]int, len(page))
 	for i := range page {
-		sizes[i] = len(renderGrepUnits(page[i : i+1]))
+		for _, e := range page[i].entries {
+			sizes[i] += len(e.path) + len(strconv.Itoa(e.line)) + len(e.text) + 3 // two separators and a newline
+		}
 	}
 	shown := fitItems(sizes, head,
 		func(n int) string { return grepContentHeader(total, len(files), n, offset) },
@@ -950,7 +957,7 @@ func renderGrepContent(o grepOptions, units []grepUnit, notes []string, limit in
 	}
 	header := grepContentHeader(total, len(files), shown, offset)
 	hint := grepContentHint(offset, offset+shown, total)
-	return head + header + "\n" + renderGrepUnits(page[:shown]) + hint
+	return head + header + "\n" + compactGrepPage(page[:shown]) + hint
 }
 
 func renderOversizeGrepUnit(u grepUnit, offset, total, budget int) string {
@@ -1039,20 +1046,6 @@ func cutText(text string, budget int) string {
 	room := budget - len(mark)
 	end := trimIncompleteUTF8(text, room)
 	return text[:end] + mark
-}
-
-func renderGrepUnits(page []grepUnit) string {
-	var b strings.Builder
-	for _, u := range page {
-		for _, e := range u.entries {
-			if e.match {
-				fmt.Fprintf(&b, "%s:%d:%s\n", e.path, e.line, e.text)
-			} else {
-				fmt.Fprintf(&b, "%s-%d-%s\n", e.path, e.line, e.text)
-			}
-		}
-	}
-	return b.String()
 }
 
 func grepFilesHeader(total, shown, offset int) string {
