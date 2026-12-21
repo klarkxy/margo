@@ -447,3 +447,23 @@ func TestRepoOverviewBlockers(t *testing.T) {
 		})
 	}
 }
+
+func TestRepoOverviewLegacyBlockedRecheck(t *testing.T) {
+	for _, blocked := range []bool{false, true} {
+		m, f := overviewFixture(t, "en", "legacy")
+		f.mu.Lock()
+		f.status.RepoAccess = []gh.RepoAccess{{Repo: "orbit/core", ReadPulls: gh.AccessUndetermined, WriteReview: gh.AccessUndetermined, Blocked: blocked}}
+		f.mu.Unlock()
+		if _, err := m.Refresh(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		m.cfgForm.WatchAutoPost = true
+		m.stageConfigEdit()
+		v := ui.NewTester(m.View, 480, 750)
+		v.Frame()
+		text := strings.Join(v.Texts(), " ")
+		if !strings.Contains(text, m.Text("overviewGitHub")) || strings.Contains(text, m.Text("overviewInactive")+" · "+m.Text("overviewGitHub")) != blocked || v.HasText(m.Text("overviewReadDenied")) {
+			t.Fatalf("blocked=%t: %s", blocked, text)
+		}
+	}
+}

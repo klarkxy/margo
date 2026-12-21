@@ -61,7 +61,7 @@ func fallbackOverviewRow(row repoRow, legacy bool) api.WatchRepo {
 	return r
 }
 
-func (m *Model) repoOverview(c *ui.Context, pal palette, r api.WatchRepo, row repoRow, inv api.WatchInventory) {
+func (m *Model) repoOverview(c *ui.Context, pal palette, r api.WatchRepo, row repoRow, inv api.WatchInventory, accessBlocked bool) {
 	current := m.overviewPolicy(r.Name, m.cfgBase)
 	if r.WatchMode != "" || r.ScopeReason == "config_conflict" {
 		current.mode = r.WatchMode
@@ -94,7 +94,7 @@ func (m *Model) repoOverview(c *ui.Context, pal palette, r api.WatchRepo, row re
 	writeLimited := r.WriteReview == "no_access" || r.WriteReview == "pending_invitation"
 	blocked := (inv.ConfigRevision != "" && inv.ConfigRevision != m.cfgRevision) || scanDenied(r) || inv.Paused || inv.State == "paused" || r.AutoHoldReason != ""
 	qualify := func(p *repoOverviewPolicy, excluded bool) {
-		if blocked || excluded || p.empty || (p.autoPost && writeLimited) {
+		if blocked || excluded || p.empty || (p.autoPost && (accessBlocked || writeLimited)) {
 			p.destination = m.Text("overviewInactive") + " · " + p.destination
 		}
 	}
