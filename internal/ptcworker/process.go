@@ -229,13 +229,13 @@ func (h Host) invoke(ctx context.Context, f frame) (data json.RawMessage, err er
 func exchange(parent context.Context, w io.WriteCloser, r io.Reader, request frame, host Host, m *meter, clock *phaseClock) (data json.RawMessage, err error) {
 	ctx, cancel := context.WithCancel(parent)
 	var pending chan message
-	var last, active uint64
+	var last, cancelCall uint64
 	defer func() {
 		cancel()
 		if err != nil {
 			// Arm escalation before writing to a potentially full pipe.
 			clock.cancel(err)
-			f := frame{Version: version, Request: request.Request, Kind: "cancel", Call: active}
+			f := frame{Version: version, Request: request.Request, Kind: "cancel", Call: cancelCall}
 			// Each admitted exchange reserves one payload-free cancel (4 + header
 			// bytes) outside both IPC quotas. Preserve the original failure.
 			_ = writeFrame(w, f)
@@ -274,7 +274,7 @@ func exchange(parent context.Context, w io.WriteCloser, r io.Reader, request fra
 			if err := writeFrame(w, reply.f); err != nil {
 				return nil, err
 			}
-			active = 0
+			cancelCall = 0
 		case msg := <-incoming:
 			if msg.err == io.EOF && done != nil {
 				return done, nil
@@ -283,11 +283,18 @@ func exchange(parent context.Context, w io.WriteCloser, r io.Reader, request fra
 				return nil, msg.err
 			}
 			f := msg.f
-			if done != nil || f.Request != request.Request || active != 0 {
+			if done != nil || f.Request != request.Request || pending != nil {
 				return nil, errProtocol
 			}
 			if err := ctx.Err(); err != nil {
 				return nil, err
+			}
+			if f.Kind == "call" {
+				if f.Call != last+1 {
+					return nil, errProtocol
+				}
+				// The peer is waiting for this ID even if admission fails.
+				cancelCall = f.Call
 			}
 			if err := m.frame(f); err != nil {
 				return nil, err
@@ -302,13 +309,10 @@ func exchange(parent context.Context, w io.WriteCloser, r io.Reader, request fra
 			case "script_error":
 				return nil, ErrScript
 			case "call":
-				if f.Call != last+1 {
-					return nil, errProtocol
-				}
 				if err := clock.switchTo(ctx, true); err != nil {
 					return nil, err
 				}
-				last, active = f.Call, f.Call
+				last = f.Call
 				results := make(chan message, 1)
 				pending = results
 				go func() {

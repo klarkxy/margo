@@ -283,3 +283,47 @@ func TestCancelWithExhaustedIPC(t *testing.T) {
 		})
 	}
 }
+
+func TestRejectedCallCancellation(t *testing.T) {
+	for _, scope := range []string{"invocation", "review"} {
+		for _, field := range []string{"calls", "IPC"} {
+			t.Run(scope+"/"+field, func(t *testing.T) {
+				l := defaults
+				limit := &l.call
+				if scope == "review" {
+					limit = &l.review
+				}
+				input := json.RawMessage(`{}`)
+				runOnly := Usage{Data: int64(len(input)), IPC: int64(4 + header + len(input))}
+				if field == "calls" {
+					limit.Calls = 0
+				} else {
+					limit.IPC = runOnly.IPC
+				}
+				host := Host{
+					Validate: func(context.Context, string, json.RawMessage) error { t.Error("validated rejected call"); return nil },
+					Call: func(context.Context, string, json.RawMessage) (json.RawMessage, error) {
+						t.Error("executed rejected call")
+						return nil, nil
+					},
+				}
+				r := new(Review)
+				cmd := peer(t, "cooperate")
+				out, err := r.run(t.Context(), cmd, input, host, l)
+				requireIsolation(t, err)
+				if out != nil || !errors.Is(err, ErrBudget) || !strings.Contains(err.Error(), scope+" "+field) {
+					t.Fatalf("got %s, %v", out, err)
+				}
+				if s := r.Stats(); s.Usage != runOnly || s.Exhausted != 1 {
+					t.Fatal(s)
+				}
+				if len(workers) != 0 || len(callbacks) != 0 {
+					t.Fatal("permit leak")
+				}
+				if _, err := os.Stat(cmd[4] + ".cancel"); err != nil {
+					t.Fatalf("peer did not receive cancellation for call 1: %v", err)
+				}
+			})
+		}
+	}
+}
