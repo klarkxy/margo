@@ -226,7 +226,7 @@ func TestPendingDraftIndexPreservesPaginationAndTransitions(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertReceipt(reopened, false)
-	if err := book.SavePublishEffects(a.ID, token, intent.ID, true, nil, true); err != nil {
+	if err := book.SavePublishEffects(a.ID, token, intent.ID, true, nil, nil, true); err != nil {
 		t.Fatal(err)
 	}
 	wantPage(book, 0, 0, "", 0, "")

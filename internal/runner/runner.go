@@ -43,7 +43,7 @@ type Ledger interface {
 	MarkPublishRateLimited(id, token, publishID string) error
 	CancelPublish(id, token, publishID string) error
 	FinishPublish(id, token string, record store.PostRecord, entries []store.PRFinding, keepIntent bool) error
-	SavePublishEffects(id, token, publishID string, labelsSynced bool, pendingReplies map[string]int64, complete bool) error
+	SavePublishEffects(id, token, publishID string, labelsSynced bool, pendingReplies map[string]int64, replies map[int64]int64, complete bool) error
 }
 
 func (d Deps) newGitHub(ctx context.Context) (*gh.Client, error) {
@@ -804,7 +804,7 @@ func PreviewDraft(ledger Ledger, d store.Draft, drop map[string]bool) (string, e
 }
 
 func publishMarker(id string) string {
-	return "<!-- margo-publish:" + id + " -->"
+	return sink.PublishMarker(id)
 }
 
 func reconciliationError(id string, err error) error {
@@ -1155,10 +1155,33 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 	if len(comments) != 0 {
 		var reviewComments []gh.PullComment
 		reviewComments, commentsErr = client.ListReviewComments(ctx, draft.Owner, draft.Repo, draft.Number, record.ReviewID)
-		for _, comment := range reviewComments {
-			if id, ok := sink.ParseFindingMetadata(comment.Body); ok && comment.ID > 0 {
-				postedCommentIDs[id] = comment.ID
+		expectedIDs := make(map[string]bool, len(comments))
+		for _, expected := range comments {
+			if id, ok := sink.ParseFindingMetadata(expected.Body); ok {
+				expectedIDs[id] = true
 			}
+		}
+		publisherID := record.PublisherID
+		for _, comment := range reviewComments {
+			if comment.ID <= 0 || comment.InReplyToID != 0 || (comment.ReviewID != 0 && comment.ReviewID != record.ReviewID) {
+				continue
+			}
+			id, ok := sink.ParseFindingMetadata(comment.Body)
+			if !ok || !expectedIDs[id] {
+				continue
+			}
+			if _, seen := postedCommentIDs[id]; seen || (record.RootCommentIDs[id] != 0 && record.RootCommentIDs[id] != comment.ID) {
+				postedCommentIDs[id] = 0
+				continue
+			}
+			if comment.AuthorID > 0 {
+				if publisherID != 0 && publisherID != comment.AuthorID {
+					clear(postedCommentIDs)
+					break
+				}
+				publisherID = comment.AuthorID
+			}
+			postedCommentIDs[id] = comment.ID
 		}
 		if commentsErr == nil {
 			for _, expected := range comments {
@@ -1171,6 +1194,9 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 		}
 		if commentsErr != nil {
 			warn("could not read posted review comments: %v", commentsErr)
+		} else {
+			record.PublisherID = publisherID
+			record.RootCommentIDs = postedCommentIDs
 		}
 	}
 	entries := make([]store.PRFinding, 0, len(postedFindings)+len(skippedFindings))
@@ -1209,13 +1235,16 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 		}
 		saveEffects := func(complete bool) error {
 			return retryPublishWrite(func() error {
-				return d.Ledger.SavePublishEffects(draftID, token, record.PublishID, labelsSynced, resolutionCommentIDs, complete)
+				return d.Ledger.SavePublishEffects(draftID, token, record.PublishID, labelsSynced, resolutionCommentIDs, record.ReplyIDs, complete)
 			})
 		}
 		if !labelsSynced {
 			labelsSynced = syncReviewLabels(effectsCtx, client, d.Config.Labels, draft, record.Verdict, permanentWriteError, warn)
 		}
-		effectsErr := finishResolutionReplies(effectsCtx, client, draft, record.PublishID, resolutionCommentIDs, func() error { return saveEffects(false) }, permanentWriteError, warn)
+		if record.ReplyIDs == nil {
+			record.ReplyIDs = make(map[int64]int64)
+		}
+		effectsErr := finishResolutionReplies(effectsCtx, client, draft, record.PublishID, resolutionCommentIDs, record.ReplyIDs, func() error { return saveEffects(false) }, permanentWriteError, warn)
 		if effectsErr == nil {
 			complete := commentsErr == nil && labelsSynced && len(resolutionCommentIDs) == 0
 			effectsErr = saveEffects(complete)
@@ -1235,7 +1264,7 @@ func post(ctx context.Context, d Deps, draftID string, drops []string, confirm f
 	return result, nil
 }
 
-func finishResolutionReplies(ctx context.Context, client *gh.Client, draft store.Draft, publishID string, pending map[string]int64, save func() error, permanentWriteError func(error) bool, warn func(string, ...any)) error {
+func finishResolutionReplies(ctx context.Context, client *gh.Client, draft store.Draft, publishID string, pending map[string]int64, replies map[int64]int64, save func() error, permanentWriteError func(error) bool, warn func(string, ...any)) error {
 	if len(pending) == 0 {
 		return nil
 	}
@@ -1255,8 +1284,9 @@ func finishResolutionReplies(ctx context.Context, client *gh.Client, draft store
 			return nil
 		}
 	}
-	normalize := func(body string) string {
-		return strings.TrimSpace(strings.ReplaceAll(body, "\r\n", "\n"))
+	var publisher int64
+	if draft.Posted != nil {
+		publisher = draft.Posted.PublisherID
 	}
 	for _, recheck := range draft.Rechecks {
 		commentID := pending[recheck.ID]
@@ -1265,16 +1295,19 @@ func finishResolutionReplies(ctx context.Context, client *gh.Client, draft store
 		}
 		body := sink.ResolvedReply(draft.Language, recheck.ID, draft.HeadSHA, recheck.Note)
 		marked := body + "\n\n" + publishMarker(publishID)
-		wantMarked, wantBody := normalize(marked), normalize(body)
-		found := slices.ContainsFunc(existing, func(comment gh.PullComment) bool {
-			if comment.InReplyToID != commentID {
-				return false
+		matched, found := sink.MatchResolution(existing, commentID, publisher, body, publishID)
+		if found {
+			if matched == 0 {
+				warn("cannot uniquely identify existing reply to finding %s", recheck.ID)
+				continue
 			}
-			existingBody := normalize(comment.Body)
-			return existingBody == wantMarked || existingBody == wantBody
-		})
+			replies[matched] = commentID
+		}
 		if !found && !resolvedThreads[commentID] {
 			id, err := client.ReplyToComment(ctx, draft.Owner, draft.Repo, draft.Number, commentID, marked)
+			if err == nil && id > 0 {
+				replies[id] = commentID
+			}
 			if err == nil && id <= 0 {
 				err = errors.New("GitHub did not return a reply ID")
 			}

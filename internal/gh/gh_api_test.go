@@ -101,6 +101,20 @@ func TestAPIErrorMetadata(t *testing.T) {
 	}
 }
 
+func TestCurrentIdentity(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/user" {
+			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+		fmt.Fprint(w, `{"login":"alice","id":12345}`)
+	}))
+	defer server.Close()
+	user, err := testClient(server).CurrentIdentity(context.Background())
+	if err != nil || user.ID != 12345 || user.Login != "alice" {
+		t.Fatalf("identity %+v, %v", user, err)
+	}
+}
+
 func TestRateLimitRecordsLastResponse(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-RateLimit-Remaining", "42")
