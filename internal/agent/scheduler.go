@@ -12,7 +12,7 @@ func scheduleCalls(tools []Tool, calls []*llm.ToolUse, run func(int)) {
 		end := start
 		for end < len(calls) {
 			tool, ok := findTool(tools, calls[end].Name).(interface{ ReadOnly() bool })
-			if !ok || !tool.ReadOnly() {
+			if calls[end].Name == "run_code" || !ok || !tool.ReadOnly() {
 				break
 			}
 			end++

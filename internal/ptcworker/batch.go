@@ -113,9 +113,11 @@ func (r *Review) execute(ctx context.Context, h Host, f frame) (json.RawMessage,
 				cancel(ErrBudget)
 				return
 			}
-			if json.Valid(data) {
-				out[i].Data = data
+			if !json.Valid(data) {
+				cancel(errProtocol)
+				return
 			}
+			out[i].Data = data
 		})
 	}
 	wg.Wait()

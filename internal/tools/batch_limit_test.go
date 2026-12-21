@@ -58,3 +58,12 @@ func TestBatchPreloadSharesInflight(t *testing.T) {
 		}
 	})
 }
+
+func TestBatchReserveWithoutCache(t *testing.T) {
+	var c *fileReadCache
+	paths, finish := c.reserveBase([]string{"file"})
+	defer finish()
+	if len(paths) != 1 || paths[0] != "file" {
+		t.Fatal(paths)
+	}
+}

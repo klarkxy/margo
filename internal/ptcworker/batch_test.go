@@ -148,3 +148,13 @@ func TestDirectReadPipe(t *testing.T) {
 		})
 	}
 }
+
+func TestBatchInvalidSuccess(t *testing.T) {
+	for _, raw := range []string{"", "{"} {
+		h := Host{Validate: func(context.Context, string, json.RawMessage) error { return nil }, Call: func(context.Context, string, json.RawMessage) (json.RawMessage, error) { return []byte(raw), nil }}
+		req, _ := json.Marshal(ptc.Request{Code: `emit(batch([{tool:'grep',args:{}}]))`})
+		if data, err := pipeBatch(t, new(Review), req, h, defaults); !errors.Is(err, errProtocol) || data != nil {
+			t.Fatalf("%q: %s %v", raw, data, err)
+		}
+	}
+}

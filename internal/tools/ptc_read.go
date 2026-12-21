@@ -7,6 +7,8 @@ import (
 	"iter"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/klarkxy/margo/internal/agent"
 )
 
 // ReadJSON returns items in request or search order. An empty items array is
@@ -129,7 +131,7 @@ func (env Env) filesJSON(ctx context.Context, name string, raw json.RawMessage) 
 	}
 	data, err := json.Marshal(page)
 	if len(data) > env.cap() {
-		return nil, errors.New("read output cap too small")
+		return nil, agent.ErrReadBudget
 	}
 	return data, err
 }

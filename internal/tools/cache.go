@@ -194,6 +194,9 @@ func loadFlight[T any](
 // Reserve only misses not already being loaded. The caller holds a leaf permit
 // through completion, so waiting readers never block the preload from starting.
 func (c *fileReadCache) reserveBase(paths []string) ([]string, func()) {
+	if c == nil {
+		return paths, func() {}
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	done := make(chan struct{})
