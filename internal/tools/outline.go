@@ -158,57 +158,8 @@ func isOutlineLine(line string, allowMarkdownHeading bool) bool {
 	return false
 }
 
-func outlineLines(relPath string, lines []string, lo, hi int) iter.Seq[int] {
-	return func(yield func(int) bool) {
-		total := len(lines)
-		isMD := isMarkdownPath(relPath)
-		inFence := false
-		fenceChar := byte(0)
-		if isMD {
-			for no := 1; no < lo && no <= total; no++ {
-				t := strings.TrimSpace(lines[no-1])
-				if strings.HasPrefix(t, "```") || strings.HasPrefix(t, "~~~") {
-					ch := t[0]
-					if !inFence {
-						inFence = true
-						fenceChar = ch
-					} else if ch == fenceChar {
-						inFence = false
-						fenceChar = 0
-					}
-				}
-			}
-		}
-
-		for no := lo; no <= hi; no++ {
-			line := lines[no-1]
-			if isMD {
-				t := strings.TrimSpace(line)
-				if strings.HasPrefix(t, "```") || strings.HasPrefix(t, "~~~") {
-					ch := t[0]
-					if !inFence {
-						inFence = true
-						fenceChar = ch
-					} else if ch == fenceChar {
-						inFence = false
-						fenceChar = 0
-					}
-					continue
-				}
-			}
-			if !isOutlineLine(line, isMD && !inFence) {
-				continue
-			}
-			if !yield(no) {
-				return
-			}
-		}
-	}
-}
-
-func renderOutline(prefix string, lines []string, lo, hi, limit int, notes, extra []string) string {
+func renderOutline(prefix string, lines []string, lo, hi, limit int, notes, extra []string, complete bool) string {
 	total := len(lines)
-	relPath := strings.TrimPrefix(prefix, "base version of ")
 	limited := hi < total && hi-lo+1 >= defaultReadLines
 	if total == 0 {
 		var out strings.Builder
@@ -227,17 +178,18 @@ func renderOutline(prefix string, lines []string, lo, hi, limit int, notes, extr
 		extraBuf.WriteString(n + "\n")
 	}
 	extraStr := extraBuf.String()
-	headerReserve := len(notesStr) + len(fmt.Sprintf("%s [outline] (lines %d-%d of %d)\n", prefix, lo, hi, total)) + len(extraStr)
+	header := func(last int) string {
+		return fmt.Sprintf("%s [outline] (lines %d-%d of %d)\n", prefix, lo, last, total)
+	}
 
 	var body strings.Builder
-	used := headerReserve
+	used := len(notesStr) + len(extraStr)
 	matched := 0
 	truncated := false
 	lastShown := lo - 1
-	for no := range outlineLines(relPath, lines, lo, hi) {
-		line := lines[no-1]
-		entry := fmt.Sprintf("%5d  %s\n", no, clipLine(line))
-		if matched > 0 && used+len(entry)+readFooterReserve > limit {
+	for no, line := range outlineLines(prefix, lines, lo, hi) {
+		entry := fmt.Sprintf("%5d  %s\n", no, line)
+		if !complete && matched > 0 && used+len(entry)+len(header(no))+len(outlineFooter(lo, hi, total, matched+1, no, limited, true)) > limit {
 			truncated = true
 			break
 		}
@@ -254,21 +206,53 @@ func renderOutline(prefix string, lines []string, lo, hi, limit int, notes, extr
 
 	var out strings.Builder
 	out.WriteString(notesStr)
-	out.WriteString(fmt.Sprintf("%s [outline] (lines %d-%d of %d)\n", prefix, lo, headerEnd, total))
+	out.WriteString(header(headerEnd))
 	out.WriteString(extraStr)
 	out.WriteString(body.String())
 
+	out.WriteString(outlineFooter(lo, hi, total, matched, lastShown, limited, truncated))
+	return out.String()
+}
+
+func outlineLines(prefix string, lines []string, lo, hi int) iter.Seq2[int, string] {
+	return func(yield func(int, string) bool) {
+		isMD := isMarkdownPath(strings.TrimPrefix(prefix, "base version of "))
+		start := lo
+		if isMD {
+			start = 1
+		} // A fence can begin before the requested range.
+		var fence byte
+		for no := start; no <= hi; no++ {
+			line := lines[no-1]
+			if isMD {
+				t := strings.TrimSpace(line)
+				if strings.HasPrefix(t, "```") || strings.HasPrefix(t, "~~~") {
+					if fence == 0 {
+						fence = t[0]
+					} else if fence == t[0] {
+						fence = 0
+					}
+					continue
+				}
+			}
+			if no >= lo && isOutlineLine(line, isMD && fence == 0) && !yield(no, clipLine(line)) {
+				return
+			}
+		}
+	}
+}
+
+func outlineFooter(lo, hi, total, matched, lastShown int, limited, truncated bool) string {
 	switch {
 	case truncated:
-		out.WriteString(fmt.Sprintf("Output capped. Outline shown through line %d of %d. Use start_line=%d to continue.\n", lastShown, total, lastShown+1))
+		return fmt.Sprintf("Output capped. Outline shown through line %d of %d. Use start_line=%d to continue.\n", lastShown, total, lastShown+1)
 	case limited && matched == 0:
-		out.WriteString(fmt.Sprintf("(No matching outline declarations in lines %d-%d of %d. Use start_line=%d to continue.)\n", lo, hi, total, hi+1))
+		return fmt.Sprintf("(No matching outline declarations in lines %d-%d of %d. Use start_line=%d to continue.)\n", lo, hi, total, hi+1)
 	case limited:
-		out.WriteString(fmt.Sprintf("(Outline: %d entries in lines %d-%d of %d. Use start_line=%d to continue.)\n", matched, lo, hi, total, hi+1))
+		return fmt.Sprintf("(Outline: %d entries in lines %d-%d of %d. Use start_line=%d to continue.)\n", matched, lo, hi, total, hi+1)
 	case matched == 0:
-		out.WriteString(fmt.Sprintf("(No matching outline declarations in lines %d-%d of %d)\n", lo, hi, total))
+		return fmt.Sprintf("(No matching outline declarations in lines %d-%d of %d)\n", lo, hi, total)
 	default:
-		out.WriteString(fmt.Sprintf("(Outline: %d entries in lines %d-%d of %d)\n", matched, lo, hi, total))
+		return fmt.Sprintf("(Outline: %d entries in lines %d-%d of %d)\n", matched, lo, hi, total)
 	}
-	return out.String()
 }

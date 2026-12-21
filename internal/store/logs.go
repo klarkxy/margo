@@ -1,6 +1,7 @@
 package store
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -129,6 +130,7 @@ func cleanupCheckpoints(cache string, cutoff time.Time) {
 	if err != nil {
 		return
 	}
+	live := make(map[string]map[string]struct{})
 	for _, entry := range entries {
 		if entry.IsDir() {
 			continue
@@ -141,10 +143,50 @@ func cleanupCheckpoints(cache string, cutoff time.Time) {
 		if err != nil {
 			continue
 		}
-		if info.ModTime().Before(cutoff) {
-			_ = os.Remove(filepath.Join(cpRoot, name))
+		if !info.ModTime().Before(cutoff) {
+			continue
 		}
+		key, rest, ok := strings.Cut(name, ".")
+		if ok && len(key) == 64 && strings.HasSuffix(rest, ".tmp") {
+			ids, seen := live[key]
+			if !seen {
+				ids, err = checkpointOutputs(filepath.Join(cpRoot, key+".json"), cutoff)
+				if err != nil {
+					continue
+				}
+				live[key] = ids
+			}
+			if _, ok := ids[strings.TrimSuffix(rest, ".tmp")]; ok {
+				continue
+			}
+		}
+		_ = os.Remove(filepath.Join(cpRoot, name))
 	}
+}
+
+// A saved result can predate the latest checkpoint that still refers to it.
+func checkpointOutputs(path string, cutoff time.Time) (map[string]struct{}, error) {
+	stamp, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !stamp.Mode().IsRegular() || stamp.ModTime().Before(cutoff) {
+		return nil, nil
+	}
+	var cp struct {
+		Outputs map[string]struct{} `json:"outputs"`
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(data, &cp); err != nil {
+		return nil, err
+	}
+	return cp.Outputs, nil
 }
 
 func CleanupLogs(now time.Time, settings LogSettings) {

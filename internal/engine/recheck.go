@@ -1,0 +1,79 @@
+package engine
+
+import (
+	"context"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/klarkxy/margo/internal/followup"
+	"github.com/klarkxy/margo/internal/gh"
+	"github.com/klarkxy/margo/internal/policy"
+	"github.com/klarkxy/margo/internal/state"
+)
+
+// RecheckStatus is a snapshot, not a reservation. The actor must check the
+// gate again when taking a worker slot. No whole-PR attempt is created here.
+type RecheckStatus struct {
+	Request followup.Recheck
+	Reason  policy.Reason
+	RetryAt time.Time
+}
+
+// RecheckByComment resolves every merged trigger to the same durable request.
+func (e *Engine) RecheckByComment(ctx context.Context, key state.PRKey, id int64) (RecheckStatus, error) {
+	return callActor(e, ctx, func() (RecheckStatus, error) {
+		c := e.readClient()
+		if c == nil || c.ViewerID(e.me) <= 0 {
+			return RecheckStatus{}, os.ErrNotExist
+		}
+		viewer := c.ViewerID(e.me)
+		b, err := followup.LoadInbox(e.store, c.BaseURL, viewer, key.FullName())
+		if err != nil {
+			return RecheckStatus{}, err
+		}
+		q, ok := b.Request(id)
+		if !ok || q.PR != key {
+			return RecheckStatus{}, os.ErrNotExist
+		}
+		return e.recheckStatus(q, viewer), nil
+	})
+}
+
+func (e *Engine) recheckStatus(q followup.Recheck, viewer int64) RecheckStatus {
+	status := RecheckStatus{Request: q, Reason: policy.ReasonNotWatched}
+	pr := e.prs[q.PR]
+	if e.shutdown || e.recoveryFailed || pr == nil || pr.obs == nil || pr.obs.State != "open" {
+		return status
+	}
+	if e.paused {
+		status.Reason = policy.ReasonPaused
+		return status
+	}
+	c := e.readClient()
+	if c == nil || viewer <= 0 || c.ViewerID(e.me) != viewer {
+		status.Reason = policy.ReasonIdentityUnknown
+		return status
+	}
+	if !e.monitorsReplies(q.PR.FullName()) {
+		return status
+	}
+	if !strings.EqualFold(pr.obs.HeadSHA, q.Head) {
+		status.Reason = policy.ReasonVerificationPending
+		return status
+	}
+	status.Reason, status.RetryAt = policy.RecheckGate(e.input(pr, e.clock.Now()))
+	if status.Reason == policy.ReasonReady && (pr.running != nil || pr.publishing || e.runningCount() >= e.concurrency()) {
+		status.Reason = "busy"
+	}
+	return status
+}
+
+func (e *Engine) monitorsReplies(name string) bool {
+	for _, repo := range e.discovery.inventory.Repos {
+		if strings.EqualFold(repo.Name, name) {
+			return repo.InScope && repo.Scan != "blocked" && repo.ReadPulls == string(gh.AccessAvailable)
+		}
+	}
+	return false
+}

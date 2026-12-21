@@ -3,11 +3,14 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/klarkxy/margo/internal/agent"
 )
 
 const (
@@ -17,7 +20,6 @@ const (
 	hardMaxContext    = 10
 	defaultReadLines  = 2000
 	maxLineChars      = 2000
-	readFooterReserve = 128
 	binaryMatchPrefix = "Binary file "
 	binaryMatchSuffix = " matches"
 )
@@ -120,42 +122,84 @@ func (p preparedRead) renderBody(limit int) string {
 		out.WriteString("(End of file - total 0 lines)\n")
 		return out.String()
 	}
-	first := p.lo
-	last := p.hi
-	header := fmt.Sprintf("%s (lines %d-%d of %d)", p.prefix, first, last, total)
-	used := out.Len() + len(header) + 1
-	for _, n := range p.extra {
-		used += len(n) + 1
-	}
+	extra := notesText(p.extra)
+	fixed := out.Len() + len(extra)
 	var body strings.Builder
-	shown := 0
-	truncated := false
+	var shortFooter string
+	last := p.lo - 1
 	for no := p.lo; no <= p.hi; no++ {
-		line := fmt.Sprintf("%5d  %s\n", no, clipLine(p.lines[no-1]))
-		if shown > 0 && used+len(line)+readFooterReserve > limit {
-			truncated = true
+		end, marker := p.foldAt(no)
+		text := marker
+		width := len(marker)
+		if marker == "" {
+			text = p.lines[no-1]
+			if !p.wide {
+				text = clipLine(text)
+			}
+			width = len(text) + max(5, len(strconv.Itoa(no))) + 3
+		}
+		if !p.complete {
+			candidate := p
+			candidate.limited = end < p.hi || p.limited
+			room := limit - fixed - body.Len() - width - len(p.header(end))
+			if room < len(candidate.footer(end)) {
+				if last >= p.lo {
+					p.limited = true
+					break
+				}
+				// Keep the numbered first line when only the verbose continuation is too long.
+				shortFooter = fmt.Sprintf("Use start_line=%d to continue.\n", end+1)
+				if !candidate.limited || len(shortFooter) > room {
+					fmt.Fprintf(&out, "%s [line %d exceeds output limit; use start_line=%d to continue]\n", p.prefix, no, end+1)
+					out.WriteString(extra)
+					fmt.Fprintf(&out, "%5d  ", no)
+					out.WriteString(text[:min(len(text), max(0, limit-out.Len()))])
+					out.WriteByte('\n')
+					return fitBudget(out.String(), limit)
+				}
+			}
+		}
+		if marker != "" {
+			body.WriteString(marker)
+		} else {
+			fmt.Fprintf(&body, "%5d  ", no)
+			body.WriteString(text)
+			body.WriteByte('\n')
+		}
+		last = end
+		if shortFooter != "" {
 			break
 		}
-		body.WriteString(line)
-		used += len(line)
-		shown++
+		no = end
 	}
-	if truncated {
-		p.limited = true
-		last = first + shown - 1
+	out.WriteString(p.header(last))
+	out.WriteString(extra)
+	if p.wide || p.batch {
+		out.WriteString(body.String())
+	} else {
+		out.WriteString(p.compactBody(body.String()))
 	}
-	out.WriteString(fmt.Sprintf("%s (lines %d-%d of %d)\n", p.prefix, first, last, total))
-	for _, n := range p.extra {
-		out.WriteString(n + "\n")
-	}
-	out.WriteString(p.compactBody(body.String()))
-	switch {
-	case p.limited:
-		out.WriteString(fmt.Sprintf("Output capped. Showing lines %d-%d of %d. Use start_line=%d to continue.\n", first, last, total, last+1))
-	case p.atEOF:
-		out.WriteString(fmt.Sprintf("(End of file - total %d lines)\n", total))
+	if shortFooter != "" {
+		out.WriteString(shortFooter)
+	} else {
+		out.WriteString(p.footer(last))
 	}
 	return out.String()
+}
+
+func (p preparedRead) footer(last int) string {
+	first, total := p.lo, len(p.lines)
+	switch {
+	case p.limited:
+		return fmt.Sprintf("Output capped. Showing lines %d-%d of %d. Use start_line=%d to continue.\n", first, last, total, last+1)
+	case p.atEOF:
+		return fmt.Sprintf("(End of file - total %d lines)\n", total)
+	}
+	return ""
+}
+
+func (p preparedRead) header(last int) string {
+	return fmt.Sprintf("%s (lines %d-%d of %d)\n", p.prefix, p.lo, last, len(p.lines))
 }
 
 func notesText(notes []string) string {
@@ -166,21 +210,29 @@ func notesText(notes []string) string {
 }
 
 type preparedRead struct {
-	visible map[int]string
-	prefix  string
-	lines   []string
-	lo      int
-	hi      int
-	atEOF   bool
-	limited bool
-	outline bool
-	notes   []string
-	extra   []string
+	batch, complete bool
+	wide            bool
+	visible         map[int]string
+	prefix          string
+	lines           []string
+	lo              int
+	hi              int
+	atEOF           bool
+	limited         bool
+	outline         bool
+	notes           []string
+	extra           []string
+}
+
+func (p preparedRead) renderSingle(limit int) string {
+	// The counter saturates at its argument. Probe one byte beyond an exact fit.
+	p.complete = p.renderBudget(limit+1) <= limit
+	return fitBudget(p.render(limit), limit)
 }
 
 func (p preparedRead) render(limit int) string {
 	if p.outline {
-		return renderOutline(p.prefix, p.lines, p.lo, p.hi, limit, p.notes, p.extra)
+		return renderOutline(p.prefix, p.lines, p.lo, p.hi, limit, p.notes, p.extra, p.complete)
 	}
 	return p.renderBody(limit)
 }
@@ -189,6 +241,9 @@ func buildPreparedRead(prefix, content, pathNote string, a rangeArgs, extra []st
 	var notes []string
 	if pathNote != "" {
 		notes = append(notes, pathNote)
+	}
+	if strings.ContainsRune(content, 0) {
+		return preparedRead{}, errors.New("binary file omitted")
 	}
 	start, end, rangeNotes := repairRange(a.StartLine, a.EndLine)
 	notes = append(notes, rangeNotes...)
@@ -222,6 +277,7 @@ func (env Env) prepareHeadRead(ctx context.Context, rel, pathNote string, a rang
 		extra = append(extra, origin)
 	}
 	p, err := buildPreparedRead(rel, content, pathNote, a, extra)
+	p.wide = env.cap() == agent.ProgramOutputCap
 	if err == nil && origin == "" && !p.outline {
 		p.visible = env.VisibleHead[rel]
 	}
@@ -236,7 +292,9 @@ func (env Env) prepareBaseRead(ctx context.Context, rel, pathNote string, a rang
 	if err != nil {
 		return preparedRead{}, err
 	}
-	return buildPreparedRead("base version of "+rel, content, pathNote, a, nil)
+	p, err := buildPreparedRead("base version of "+rel, content, pathNote, a, nil)
+	p.wide = env.cap() == agent.ProgramOutputCap
+	return p, err
 }
 
 func (env Env) readFile(ctx context.Context, raw json.RawMessage) (string, error) {
@@ -252,7 +310,7 @@ func (env Env) readFile(ctx context.Context, raw json.RawMessage) (string, error
 	if err != nil {
 		return "", err
 	}
-	return p.render(env.cap()), nil
+	return p.renderSingle(env.cap()), nil
 }
 
 func (env Env) readBaseFile(ctx context.Context, raw json.RawMessage) (string, error) {
@@ -268,7 +326,7 @@ func (env Env) readBaseFile(ctx context.Context, raw json.RawMessage) (string, e
 	if err != nil {
 		return "", err
 	}
-	return p.render(env.cap()), nil
+	return p.renderSingle(env.cap()), nil
 }
 
 func (env Env) readBaseContent(ctx context.Context, rel string) (string, error) {

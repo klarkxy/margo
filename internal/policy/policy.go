@@ -563,6 +563,17 @@ func Decide(in Input) Decision {
 	} else {
 		waitUntil(in.Pull.HeadSeenAt.Add(in.Settings.Debounce), ReasonDebounce)
 	}
+	watchLimits(in, waitUntil)
+	if d.Action == ActionWait {
+		return d
+	}
+	d.Action, d.Reason = ActionRun, ReasonReady
+	d.Trigger = TriggerWatch
+	d.Head = head
+	return d
+}
+
+func watchLimits(in Input, waitUntil func(time.Time, Reason)) {
 	waitUntil(in.BreakerOpenUntil, ReasonBreakerOpen)
 	if at, ok := quotaWait(in.WatchStarts, in.Now, time.Hour, in.Settings.PerHour); ok {
 		waitUntil(at, ReasonQuotaHour)
@@ -577,13 +588,24 @@ func Decide(in Input) Decision {
 	if in.TokenBudget.RepoLimit > 0 && in.TokenBudget.RepoUsed >= in.TokenBudget.RepoLimit {
 		waitUntil(nextDay, ReasonTokenBudgetRepo)
 	}
-	if d.Action == ActionWait {
-		return d
+}
+
+// RecheckGate shares watch limits, but a previous review of this head does
+// not consume an explicit request for one finding.
+func RecheckGate(in Input) (Reason, time.Time) {
+	if in.VerificationPending {
+		return ReasonVerificationPending, time.Time{}
 	}
-	d.Action, d.Reason = ActionRun, ReasonReady
-	d.Trigger = TriggerWatch
-	d.Head = head
-	return d
+	if ok, reason := watchAccess(in); !ok {
+		return reason, time.Time{}
+	}
+	reason, at := ReasonReady, time.Time{}
+	watchLimits(in, func(until time.Time, why Reason) {
+		if until.After(in.Now) && until.After(at) {
+			reason, at = why, until
+		}
+	})
+	return reason, at
 }
 
 func DayWindow(now time.Time) (start, next time.Time) {
@@ -634,6 +656,10 @@ func ShouldAutoPost(in Input, trigger Trigger) (bool, Reason) {
 	if !in.AutoPost {
 		return false, ""
 	}
+	return watchAccess(in)
+}
+
+func watchAccess(in Input) (bool, Reason) {
 	if in.Pull == nil {
 		return false, ReasonNotWatched
 	}

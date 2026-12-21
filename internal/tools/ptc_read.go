@@ -143,7 +143,13 @@ func (b *readBlock) fill(ctx context.Context, p preparedRead, budget int) {
 		}
 	}
 	if p.outline {
-		numbers = outlineLines(b.Path, p.lines, p.lo, p.hi)
+		numbers = func(yield func(int) bool) {
+			for n := range outlineLines(p.prefix, p.lines, p.lo, p.hi) {
+				if !yield(n) {
+					return
+				}
+			}
+		}
 	}
 	var text strings.Builder
 	shown := 0

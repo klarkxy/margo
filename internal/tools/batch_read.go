@@ -20,7 +20,7 @@ import (
 
 const (
 	maxBatchReadFiles   = 16
-	maxBatchReadWorkers = 8
+	maxBatchReadWorkers = 4
 )
 
 var maxBatchBlobBytes int64 = 64 << 20
@@ -105,6 +105,10 @@ func (env Env) prepareFiles(ctx context.Context, a batchRangeArgs) ([]validatedB
 				outcomes[i] = batchItemOutcome{err: ctx.Err()}
 				return
 			}
+			if err := ctx.Err(); err != nil {
+				outcomes[i] = batchItemOutcome{err: err}
+				return
+			}
 			rArgs := rangeArgs{
 				Path:      item.raw.Path,
 				StartLine: item.raw.StartLine,
@@ -164,7 +168,7 @@ func (env Env) readFiles(ctx context.Context, raw json.RawMessage) (string, erro
 	totalBudget := env.cap()
 	n := len(items)
 	headers := make([]string, n)
-	sections := make([]string, n)
+	failures := make([]string, n)
 	sizes := make([]int, n)
 	for i, o := range outcomes {
 		headers[i] = fmt.Sprintf("=== [%d/%d] ===\n", i+1, n)
@@ -179,43 +183,86 @@ func (env Env) readFiles(ctx context.Context, raw json.RawMessage) (string, erro
 			}
 			errText := strings.NewReplacer("\r", " ", "\n", " ").Replace(o.err.Error())
 			body += fmt.Sprintf("%s [error: %s]\n", label, errText)
-			sections[i] = headers[i] + body
-			sizes[i] = len(sections[i])
+			failures[i] = body
+			sizes[i] = len(headers[i]) + len(body)
 			continue
 		}
-		bodyLimit := max(1, totalBudget-len(headers[i]))
-		sections[i] = headers[i] + o.prepared.render(bodyLimit)
-		sizes[i] = len(sections[i])
+		outcomes[i].prepared.batch = true
+		sizes[i] = len(headers[i]) + outcomes[i].prepared.renderBudget(totalBudget)
 	}
-
-	totalSize := 0
-	for _, sz := range sizes {
-		totalSize += sz
-	}
-	if totalSize > totalBudget {
-		budgets := waterFillBudgets(sizes, totalBudget)
-		for i, o := range outcomes {
-			if sizes[i] <= budgets[i] {
-				continue
-			}
-			if o.err != nil {
-				sections[i] = fitBudget(sections[i], budgets[i])
-				continue
-			}
-			bodyLimit := max(1, budgets[i]-len(headers[i]))
-			rendered := headers[i] + o.prepared.render(bodyLimit)
-			if len(rendered) > budgets[i] {
-				rendered = fitBudget(rendered, budgets[i])
-			}
-			sections[i] = rendered
-		}
-	}
-
+	budgets := waterFillBudgets(sizes, totalBudget)
 	var out strings.Builder
-	for _, sec := range sections {
-		out.WriteString(sec)
+	out.Grow(min(totalBudget, sumBudgets(budgets)))
+	for i, o := range outcomes {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		header := headers[i]
+		if budgets[i] <= len(header) {
+			out.WriteString(fitBudget(header, budgets[i]))
+			continue
+		}
+		out.WriteString(header)
+		limit := budgets[i] - len(header)
+		body := failures[i]
+		if o.err == nil {
+			o.prepared.complete = sizes[i] <= budgets[i]
+			body = o.prepared.render(limit)
+		}
+		out.WriteString(fitBudget(body, limit))
 	}
-	return fitBudget(out.String(), totalBudget), nil
+	return out.String(), nil
+}
+
+func sumBudgets(budgets []int) int {
+	total := 0
+	for _, n := range budgets {
+		total += n
+	}
+	return total
+}
+
+// Count the complete section before water filling. A continuation footer is
+// needed only when the allocated share cannot hold that section.
+func (p preparedRead) renderBudget(limit int) int {
+	size := len(notesText(p.notes))
+	for _, note := range p.extra {
+		size += len(note) + 1
+	}
+	prefix := p.prefix
+	if p.outline {
+		prefix += " [outline]"
+	}
+	total := len(p.lines)
+	if total == 0 {
+		return size + len(prefix) + len(" (0 lines)\n(End of file - total 0 lines)\n")
+	}
+	size += len(fmt.Sprintf("%s (lines %d-%d of %d)\n", prefix, p.lo, p.hi, total))
+	if p.outline {
+		matched := 0
+		for no, line := range outlineLines(p.prefix, p.lines, p.lo, p.hi) {
+			size += max(5, len(strconv.Itoa(no))) + 3 + len(line)
+			matched++
+			if size >= limit {
+				return limit
+			}
+		}
+		return size + len(outlineFooter(p.lo, p.hi, total, matched, p.hi, p.hi < total && p.hi-p.lo+1 >= defaultReadLines, false))
+	}
+	size += len(p.footer(p.hi))
+	for no := p.lo; no <= p.hi && size < limit; no++ {
+		if end, marker := p.foldAt(no); marker != "" {
+			size += len(marker)
+			no = end
+			continue
+		}
+		text := p.lines[no-1]
+		if !p.wide {
+			text = clipLine(text)
+		}
+		size += len(text) + max(5, len(strconv.Itoa(no))) + 3
+	}
+	return min(size, limit)
 }
 
 func waterFillBudgets(sizes []int, budget int) []int {

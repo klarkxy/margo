@@ -206,7 +206,19 @@ func runReview(ctx context.Context, opts Options) (Result, error) {
 		}
 	}
 
-	env := tools.Env{Discussions: opts.Discussions, Snapshot: opts.Input.Snapshot, RepoDir: opts.Input.RepoDir, MainDir: opts.Input.MainDir, Base: opts.Input.Base, Worktree: opts.Input.Mode == source.ModeWorktree, SensitivePaths: opts.Input.SensitivePaths()}.WithReadCache()
+	outputs := &agent.OutputStore{Dir: artifacts.Dir, Head: opts.Input.Head}
+	if cp != nil {
+		outputs = agent.ResumeOutputs(cp.store.dir, fingerprint, opts.Input.Head, cp.cp.Outputs)
+		cp.outputs = outputs
+	}
+	defer func() {
+		if cp != nil {
+			outputs.CloseKeeping(cp.retained)
+		} else {
+			outputs.Close()
+		}
+	}()
+	env := tools.Env{Discussions: opts.Discussions, Outputs: outputs, OutputCap: agent.ProgramOutputCap, Snapshot: opts.Input.Snapshot, RepoDir: opts.Input.RepoDir, MainDir: opts.Input.MainDir, Base: opts.Input.Base, Worktree: opts.Input.Mode == source.ModeWorktree, SensitivePaths: opts.Input.SensitivePaths()}.WithReadCache()
 	if common.FullDiff {
 		env.VisibleHead = visibleDiffLines(opts.Input.Diff.Reviewed(), nil)
 	}
@@ -634,6 +646,7 @@ func runRecheckWithCheckpoint(ctx context.Context, opts Options, common CommonPr
 	}
 	toolset, fileReader := trackRecheckReads(toolset)
 	resume, onCheckpoint := cp.agentHooks("recheck", len(history), slot.Name)
+	fileReader.head = opts.Input.Head
 	fileReader.seedFromResumedTurnCheckpoint(ctx, resume)
 	cfg := agent.RunConfig{
 		Model:           slot.Model,
@@ -644,6 +657,7 @@ func runRecheckWithCheckpoint(ctx context.Context, opts Options, common CommonPr
 		Tools:           toolset,
 		Finish:          jsonFinish(rechecksSchema(), logger),
 		RetryFinish:     validateRebuttals,
+		OnReadPage:      fileReader.recordPage,
 		MaxTurns:        60,
 		ContextWindow:   slot.ContextWindow,
 		IdleTimeout:     slot.IdleTimeout,
