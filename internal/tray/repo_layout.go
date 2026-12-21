@@ -91,10 +91,10 @@ func (m *Model) selectedRepoRow(d discoveryRead, legacy []repoRow) (repoRow, *ap
 	return repoRow{}, nil
 }
 
-func (m *Model) repoPanes(c *ui.Context, pal palette, d discoveryRead, legacy []repoRow, access []gh.RepoAccess, canSave bool, list func()) {
+func (m *Model) repoPanes(c *ui.Context, pal palette, d discoveryRead, legacy []repoRow, access []gh.RepoAccess, canSave bool, list func(bool), showConfigState func()) {
 	row, live := m.selectedRepoRow(d, legacy)
 	key := m.repoSelection
-	if key != "" && row.Name == "" && (d.err != nil || d.inventory.State == "complete") {
+	if key != "" && row.Name == "" && (missingWatchRoute(d.err) || d.err == nil && !d.updating && d.inventory.State == "complete") {
 		m.SetExpanded("inventory:"+key, false)
 	}
 	width, _ := c.Size()
@@ -108,7 +108,7 @@ func (m *Model) repoPanes(c *ui.Context, pal palette, d discoveryRead, legacy []
 			} else {
 				pane.Width(380).Shrink(0).BorderWidth(0, 1, 0, 0).BorderColor(pal.Border)
 			}
-			pane.Children(list)
+			pane.Children(func() { list(row.Name != "") })
 		}
 		if row.Name == "" || key != m.repoSelection {
 			return
@@ -124,8 +124,11 @@ func (m *Model) repoPanes(c *ui.Context, pal palette, d discoveryRead, legacy []
 			scroll := ui.Scroll(c).Key("repos:detail:" + key).Fill().Grow(1).MinHeight(0)
 			scroll.TrackScroll(&m.repoDetailScroll)
 			scroll.Children(func() {
+				if !wide {
+					showConfigState()
+				}
 				ui.Column(c).FillWidth().Padding(14, 16, 24, 16).Gap(10).IgnoreInput(!canSave).AccessDisabled(!canSave).Children(func() {
-					if d.err != nil {
+					if !wide && d.err != nil {
 						ui.Text(c, m.discoveryState(d)).FontSize(12).TextColor(pal.Warning)
 					}
 					if live == nil {

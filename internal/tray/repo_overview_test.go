@@ -1,6 +1,7 @@
 package tray
 
 import (
+	"errors"
 	"fmt"
 	"image/png"
 	"os"
@@ -29,6 +30,9 @@ func overviewFixture(t *testing.T, lang, scenario string) (*Model, *fakeClient) 
 	}
 	r := &inv.Repos[1]
 	switch scenario {
+	case "migrated":
+		cfg.Watch.Authors = []string{"MANNEQUIN"}
+		cfg.Repos[0].SetWatchMode(store.RepoWatchInherit)
 	case "zero":
 		*r.OpenCount = 0
 	case "old":
@@ -245,5 +249,114 @@ func TestRepoOverviewStates(t *testing.T) {
 				t.Fatal("overview saved configuration")
 			}
 		})
+	}
+}
+
+func TestRepoOverviewRecovery(t *testing.T) {
+	m, _ := discoveryT10Fixture(t, store.DefaultConfig(), discoveryF58(false))
+	m.SetExpanded("inventory:klarkxy/margo", true)
+	v := ui.NewTester(m.View, 1180, 760)
+	v.Frame()
+	saved := m.discoverySnapshot()
+	m.mu.Lock()
+	m.discovery = discoveryRead{err: errors.New("offline")}
+	m.mu.Unlock()
+	v.Frame()
+	if v.HasText(m.Text("pickerEditScope")) {
+		t.Fatal("stale editor")
+	}
+	m.mu.Lock()
+	m.discovery = saved
+	m.mu.Unlock()
+	v.Frame()
+	v.Frame()
+	if !v.HasText(m.Text("pickerEditScope")) {
+		t.Fatal("lost selection after refresh")
+	}
+}
+func TestRepoOverviewDraftScope(t *testing.T) {
+	for _, tc := range []struct {
+		mode, owners, after string
+		active, willWatch   bool
+	}{
+		{store.RepoWatchExclude, "atlas", store.RepoWatchInherit, false, false},
+		{store.RepoWatchInherit, "atlas", store.RepoWatchInherit, true, false},
+		{store.RepoWatchInherit, "atlas,orbit", store.RepoWatchInherit, false, true},
+	} {
+		m, _ := overviewFixture(t, "en", "current")
+		m.inventoryFilter = inventoryAll
+		m.cfgBase.Repos[0].SetWatchMode(tc.mode)
+		m.cfgBase.Watch.AutoPost = true
+		m.cfgForm.WatchAutoPost = true
+		if !tc.active {
+			m.cfgBase.Watch.Owners = []string{"atlas"}
+		}
+		m.cfgForm.WatchOwners = tc.owners
+		m.cfgForm.Repos[0].SetWatchMode(tc.after)
+		m.cfgDirty = true
+		m.mu.Lock()
+		r := &m.discovery.inventory.Repos[1]
+		r.WatchMode = tc.mode
+		r.InScope = tc.active
+		m.discovery.inventory.ConfigRevision = m.cfgRevision
+		m.mu.Unlock()
+		v := ui.NewTester(m.View, 480, 750)
+		v.Frame()
+		text := strings.Join(v.Texts(), " ")
+		want := m.Text("overviewGitHub")
+		if !tc.willWatch {
+			want = m.Text("overviewInactive") + " · " + want
+		}
+		if tc.active != tc.willWatch {
+			want = m.Text("discoveryAfter") + " · " + want
+		}
+		if !strings.Contains(text, want) {
+			t.Fatalf("%+v missing %q: %s", tc, want, text)
+		}
+	}
+}
+
+func TestRepoOverviewScopeReasons(t *testing.T) {
+	for _, lang := range []string{"zh", "en", "ja"} {
+		m, _ := overviewFixture(t, lang, "migrated")
+		m.inventoryFilter = inventoryAll
+
+		for _, reason := range []string{"pending_discovery", "config_conflict"} {
+			m.mu.Lock()
+			r := &m.discovery.inventory.Repos[1]
+			r.InScope = false
+			r.ScopeReason = reason
+			r.WatchMode = store.RepoWatchInherit
+			if reason == "config_conflict" {
+				r.WatchMode = ""
+			}
+			m.mu.Unlock()
+			v := ui.NewTester(m.View, 480, 750)
+			v.Frame()
+			text := strings.Join(v.Texts(), " ")
+			want := m.Text("overviewUnknown")
+			if reason == "config_conflict" {
+				want = m.Text("overviewMode") + "   " + m.Text("discovery_config_conflict")
+			}
+			if !strings.Contains(text, want) || !strings.Contains(text, m.Text("roleMannequin")) {
+				t.Fatalf("%s %s: %s", lang, reason, text)
+			}
+		}
+	}
+}
+
+func TestRepoOverviewActiveRevision(t *testing.T) {
+	m, _ := overviewFixture(t, "en", "current")
+	m.mu.Lock()
+	m.configSnap.ActiveRevision = "previous"
+	m.mu.Unlock()
+	for _, w := range []int{480, 1164} {
+		v := ui.NewTester(m.View, w, 750)
+		v.Frame()
+		label := fmt.Sprintf(m.Text("repoActiveRevision"), "previous")
+		visibleLabel(t, v, label, float32(w), 722)
+		if exactTextCount(v.Texts(), label) != 1 || !v.HasText(m.Text("pickerEditScope")) {
+			t.Fatalf("missing or repeated revision on %d: %q", w, v.Texts())
+		}
 	}
 }

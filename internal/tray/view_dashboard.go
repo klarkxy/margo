@@ -617,31 +617,36 @@ func (m *Model) reposPage(c *ui.Context) {
 	} else if m.repoTab != reposList {
 		m.repoMissing = ""
 	}
-	content := func() {
+	showConfigState := func() {
+		notices := m.ConfigNotices()
+		activeRevision := snap.ActiveRevision != "" && (snap.ActiveRevision != snap.Revision || len(snap.Issues) > 0)
+		if activeRevision || len(snap.Issues) > 0 || len(notices) > 0 {
+			ui.Column(c).FillWidth().Gap(4).Children(func() {
+				if activeRevision {
+					ui.Text(c, fmt.Sprintf(m.Text("repoActiveRevision"), snap.ActiveRevision)).TextColor(pal.TextMuted).FontSize(12)
+				}
+				for _, issue := range snap.Issues {
+					ui.Text(c, issue.Field+": "+issue.Message).TextColor(pal.Danger).FontSize(12)
+				}
+				m.renderConfigNotices(c, pal, notices)
+			})
+		}
+
+		if !ready || freshness.err != nil {
+			m.renderConfigLoadState(c, freshness, path, ready)
+		}
+	}
+	content := func(split bool) {
 		ui.Column(c).Key("page:repos").Padding(24, 24, 24, 24).Gap(10).Transition(uiPanelTransition).Children(func() {
 			if m.repoMissing != "" {
 				ui.Text(c, fmt.Sprintf(m.Text("repoReturnMissing"), m.repoMissing)).FontSize(13).TextColor(pal.Warning)
 			}
-			notices := m.ConfigNotices()
-			activeRevision := snap.ActiveRevision != "" && (snap.ActiveRevision != snap.Revision || len(snap.Issues) > 0)
-			if activeRevision || len(snap.Issues) > 0 || len(notices) > 0 {
-				ui.Column(c).FillWidth().Gap(4).Children(func() {
-					if activeRevision {
-						ui.Text(c, fmt.Sprintf(m.Text("repoActiveRevision"), snap.ActiveRevision)).TextColor(pal.TextMuted).FontSize(12)
-					}
-					for _, issue := range snap.Issues {
-						ui.Text(c, issue.Field+": "+issue.Message).TextColor(pal.Danger).FontSize(12)
-					}
-					m.renderConfigNotices(c, pal, notices)
-				})
-			}
-
+			showConfigState()
 			if m.repoTab == reposList && missingWatchRoute(discovery.err) {
 				ui.Text(c, m.discoveryState(discovery)).FontSize(12).TextColor(pal.TextMuted)
-				m.repoAccessPanel(c, status.RepoAccess)
-			}
-			if !ready || freshness.err != nil {
-				m.renderConfigLoadState(c, freshness, path, ready)
+				if !split {
+					m.repoAccessPanel(c, status.RepoAccess)
+				}
 			}
 			if !ready {
 				return
@@ -669,16 +674,16 @@ func (m *Model) reposPage(c *ui.Context) {
 					if missingWatchRoute(discovery.err) {
 						m.repositoryList(c, pal, legacy)
 					} else {
-						m.inventoryList(c, pal, discovery, status.RepoAccess)
+						m.inventoryList(c, pal, discovery, status.RepoAccess, split)
 					}
 				}
 			})
 		})
 	}
 	if m.repoTab == reposList && ready {
-		m.repoPanes(c, pal, discovery, legacy, status.RepoAccess, canSave, content)
+		m.repoPanes(c, pal, discovery, legacy, status.RepoAccess, canSave, content, showConfigState)
 	} else {
-		ui.Scroll(c).Key(fmt.Sprintf("repos:%d", m.repoTab)).Fill().Grow(1).MinHeight(0).Background(pal.Canvas).Children(content)
+		ui.Scroll(c).Key(fmt.Sprintf("repos:%d", m.repoTab)).Fill().Grow(1).MinHeight(0).Background(pal.Canvas).Children(func() { content(false) })
 	}
 	m.configActionBarSlot(c, ready, m.cfgDirty, canSave, savedMsg)
 }

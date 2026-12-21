@@ -180,11 +180,10 @@ func (m *Model) inventoryTableHeader(c *ui.Context, pal palette, full bool) {
 	})
 }
 
-func (m *Model) inventoryList(c *ui.Context, pal palette, d discoveryRead, access []gh.RepoAccess) {
+func (m *Model) inventoryList(c *ui.Context, pal palette, d discoveryRead, access []gh.RepoAccess, split bool) {
 	inv := d.inventory
 	progress := m.refreshProgress()
 	width, _ := c.Size()
-	split := width >= inventoryFullWidth && m.repoSelection != ""
 	fullColumns := !split && width >= inventoryFullWidth
 	singleLine := !split && width >= inventoryCompactWidth
 	totals := selectInventory(inv.Repos, inventoryAll, "")
@@ -270,7 +269,7 @@ func (m *Model) inventoryList(c *ui.Context, pal palette, d discoveryRead, acces
 				}
 			})
 			if !singleLine && totals.excluded > 0 {
-				ui.Text(c, fmt.Sprintf("Fork %d · %s %d", totals.forks, m.Text("discovery_archived"), totals.archived)).FontSize(12).TextColor(pal.TextMuted)
+				ui.Text(c, fmt.Sprintf(m.Text("overviewSkipped"), totals.forks, totals.archived)).FontSize(12).TextColor(pal.TextMuted)
 			}
 		}
 		filter := m.inventoryFilter
