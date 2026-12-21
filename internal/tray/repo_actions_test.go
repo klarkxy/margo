@@ -184,6 +184,16 @@ func TestRepoResetExclusionAndRemoval(t *testing.T) {
 				t.Fatal(err)
 			}
 			v.Frame()
+			if scenario != "cancel" {
+				v.Frame()
+				if !v.HasText(m.Text("repoActionChanged")) || v.HasText(m.Text("cfgDelete")) {
+					t.Fatal(v.Texts())
+				}
+				if err := v.Click(m.Text("repoActionDismiss")); err != nil {
+					t.Fatal(err)
+				}
+				v.Frame()
+			}
 			if !slices.EqualFunc(before, m.cfgForm.Repos, store.EqualRepoConfig) || m.repoAction != nil || f.saveCalls != 0 {
 				t.Fatalf("unexpected mutation: %+v", m.cfgForm.Repos)
 			}

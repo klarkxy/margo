@@ -86,6 +86,8 @@ func init() {
 		"repoRemovalOutside":       {"移除后恢复继承：账号未配置，不会自动纳入。", "Removing restores inheritance. This account is not configured.", "削除後は継承します。アカウントが未設定です。"},
 		"repoRemovalInherit":       {"移除后可能恢复自动监控，待服务确认发现结果。", "Automatic monitoring may resume. Discovery is pending confirmation.", "自動監視が再開される可能性があります。検出結果の確認待ちです。"},
 		"discoveryKeep":            {"GitHub 仓库和历史审查都会保留。", "The GitHub repository and review history are kept.", "GitHub のリポジトリとレビュー履歴は保持されます。"},
+		"repoActionChanged":        {"仓库配置已变更，本次操作未写入草稿。请重新查看仓库配置后再确认。", "Repository settings changed. This action was not applied to the draft. Review the settings again before confirming.", "リポジトリ設定が変更されたため、今回の操作は下書きに反映されていません。設定を再確認してください。"},
+		"repoActionDismiss":        {"返回仓库设置", "Back to repository settings", "リポジトリ設定に戻る"},
 		"repoResetSettings":        {"恢复默认审查参数", "Reset review settings", "レビュー設定を既定に戻す"},
 		"repoResetConfirm":         {"恢复默认", "Reset", "既定に戻す"},
 		"repoResetKeep":            {"保留监控和发布选择：%s · %s", "Keeping watch and publishing choices: %s · %s", "監視と投稿の選択を保持します：%s · %s"},

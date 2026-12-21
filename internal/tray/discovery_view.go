@@ -461,6 +461,7 @@ type repoActionKind uint8
 const (
 	repoReset repoActionKind = iota + 1
 	repoRemove
+	repoActionStale
 )
 
 type pendingRepoAction struct {
@@ -483,13 +484,13 @@ func (m *Model) openRepoAction(kind repoActionKind, repo store.RepoConfig) {
 	}
 }
 
-func (m *Model) applyRepoAction(a *pendingRepoAction) {
+func (m *Model) applyRepoAction(a *pendingRepoAction) bool {
 	f := &m.cfgForm
 	r := a.repo
 	key := store.RepoKey(r.Name)
 	ids := store.RepoIndices(store.Config{Repos: f.Repos}, key)
 	if len(ids) != 1 || !store.EqualRepoConfig(f.Repos[ids[0]], r) || f.RepoTokenInputs[key] != a.tokens || f.RepoMaxLinesInputs[key] != a.lines {
-		return
+		return false
 	}
 	switch a.kind {
 	case repoReset:
@@ -498,9 +499,10 @@ func (m *Model) applyRepoAction(a *pendingRepoAction) {
 	case repoRemove:
 		m.deleteRepoRule(ids[0])
 	default:
-		return
+		return false
 	}
 	m.stageConfigEdit()
+	return true
 }
 
 func (m *Model) repoActionDialog(c *ui.Context) {
@@ -513,6 +515,14 @@ func (m *Model) repoActionDialog(c *ui.Context) {
 		width, _ := c.Size()
 		panel.Width(min(465, max(1, width-32)))
 		ui.Column(c).FillWidth().Gap(10).Padding(16).Children(func() {
+			if a.kind == repoActionStale {
+				ui.Text(c, repo.Name).Bold().TextColor(pal.Text)
+				ui.Text(c, m.Text("repoActionChanged")).FillWidth().TextColor(pal.Warning)
+				if uiButton(c, m.Text("repoActionDismiss"), btnSecondary).Clicked() {
+					open = false
+				}
+				return
+			}
 			title, confirm, style := "discoveryRemove", "cfgDelete", btnDangerSolid
 			if a.kind == repoReset {
 				title, confirm, style = "repoResetSettings", "repoResetConfirm", btnSecondary
@@ -590,8 +600,12 @@ func (m *Model) repoActionDialog(c *ui.Context) {
 					open = false
 				}
 				if uiButton(c, m.Text(confirm), style).Clicked() && open {
-					m.applyRepoAction(a)
-					open = false
+					if m.applyRepoAction(a) {
+						open = false
+					} else {
+						a.kind = repoActionStale
+						c.Invalidate()
+					}
 				}
 			})
 		})

@@ -22,7 +22,7 @@ func TestRepoActionShots(t *testing.T) {
 
 	for _, lang := range []string{"zh", "en", "ja"} {
 		for _, size := range [][2]int{{1164, 751}, {480, 750}} {
-			for _, state := range []string{"edit", "remove", "reset"} {
+			for _, state := range []string{"edit", "remove", "reset", "stale"} {
 				cfg := store.DefaultConfig()
 				cfg.Watch.Owners = []string{"team"}
 				name, mode := "team/project", store.RepoWatchExclude
@@ -46,6 +46,8 @@ func TestRepoActionShots(t *testing.T) {
 				}
 				m.repoTab = reposList
 				switch state {
+				case "stale":
+					m.openRepoAction(repoActionStale, m.cfgForm.Repos[0])
 				case "remove":
 					m.openRepoAction(repoRemove, m.cfgForm.Repos[0])
 				case "reset":
