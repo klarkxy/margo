@@ -50,6 +50,13 @@ func setupRecheckInbox(t *testing.T, permissionBarrier ...func()) (*harness, *gh
 		case "/user":
 			fmt.Fprint(w, `{"id":9,"login":"me"}`)
 			return
+		case "/repos/o/r/collaborators/bob/permission":
+			if n < 19 {
+				fmt.Fprint(w, `{`)
+			} else {
+				fmt.Fprint(w, `{"role_name":"maintain","user":{"id":44,"login":"bob"}}`)
+			}
+			return
 		case "/repos/o/r/collaborators/alice/permission":
 			if n == 5 || n == 8 || (n >= 11 && !retry.Swap(true)) {
 				fmt.Fprint(w, `{`)
@@ -81,7 +88,7 @@ func setupRecheckInbox(t *testing.T, permissionBarrier ...func()) (*harness, *gh
 			http.NotFound(w, r)
 			return
 		case "/repos/o/r/pulls/7":
-			if n == 10 || n >= 13 {
+			if n == 10 || (n >= 13 && n != 17) {
 				fmt.Fprint(w, `{"number":7,"state":"open","user":{"id":42,"login":"alice"},"base":{"repo":{"full_name":"o/r"}},"head":{"sha":"next"}}`)
 				return
 			}
@@ -115,6 +122,12 @@ func setupRecheckInbox(t *testing.T, permissionBarrier ...func()) (*harness, *gh
 			rows[len(rows)-1]["updated_at"] = now.Add(time.Minute)
 			if n == 11 || n >= 13 {
 				rows[len(rows)-1]["updated_at"] = now.Add(2 * time.Minute)
+			}
+			if n >= 17 {
+				add(31, 2, 44, cmd+"\nA2")
+				last := rows[len(rows)-1]
+				last["updated_at"] = now.Add(3 * time.Minute)
+				last["user"] = map[string]any{"id": 44, "login": "bob", "type": "User"}
 			}
 			if n == 15 {
 				rows = rows[:len(rows)-1]

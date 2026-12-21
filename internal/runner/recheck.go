@@ -15,6 +15,10 @@ import (
 	"github.com/klarkxy/margo/internal/store"
 )
 
+type targetLedger interface {
+	RecheckTarget(state.PRKey, state.RecheckKey) (state.FindingEntry, bool)
+}
+
 func recheckTarget(ledger Ledger, rows []store.PRFinding, req PRRequest) (store.PRFinding, string, error) {
 	q := req.Target
 	key := state.NewPRKey(req.Owner, req.Repo, req.Number)
@@ -34,9 +38,7 @@ func recheckTarget(ledger Ledger, rows []store.PRFinding, req PRRequest) (store.
 			continue
 		}
 		if row.Status != store.PRFindingOpen && row.Status != store.PRFindingUnclear {
-			book, ok := ledger.(interface {
-				RecheckTarget(state.PRKey, state.RecheckKey) (state.FindingEntry, bool)
-			})
+			book, ok := ledger.(targetLedger)
 			if !ok {
 				continue
 			}

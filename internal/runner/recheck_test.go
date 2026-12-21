@@ -185,4 +185,26 @@ func TestPushClosedExpansion(t *testing.T) {
 			t.Fatal(err, res.Draft.Rechecks)
 		}
 	}
+
+	q.Triggers = append(q.Triggers, followup.Trigger{CommentID: 31, UpdatedAt: at.Add(2 * time.Minute), Body: "A2 after refresh"})
+	req := PRRequest{Owner: "o", Repo: "r", Number: 7, Target: &q, ExpectedHead: head}
+	if _, err := PreparePRReview(t.Context(), deps, req); !errors.Is(err, ErrRefused) {
+		t.Fatalf("unapproved head override: %v", err)
+	}
+	push := store.Draft{Owner: "o", Repo: "r", Number: 7, BaseSHA: base, HeadSHA: head, Model: "fake"}
+	finish := state.AttemptEvent{Ev: state.EvFinished, ID: "push", At: at, Head: head, PR: k.String(), Outcome: state.OutcomeSucceeded}
+	if err := book.SaveDraftWithRecheckHandoff(&push, finish, nil, []state.RecheckKey{q.Key()}); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	executeReview = func(_ context.Context, _ store.Config, opts ReviewOptions, in *source.ReviewInput) (review.Result, error) {
+		calls++
+		if !opts.TargetOnly || opts.OriginalHead != base || in.Head != head || len(in.Prior) != 1 || in.Prior[0].Finding.Title != f.Title || !strings.Contains(fmt.Sprint(in.Prior[0].Replies), "A2 after refresh") {
+			t.Fatal("incorrect H2 target input", in.Prior)
+		}
+		return review.Result{Rechecks: []finding.Recheck{{ID: f.ID, Status: finding.RecheckOpen}}}, nil
+	}
+	if res, err := PreparePRReview(t.Context(), deps, req); err != nil || calls != 1 || len(res.Review.Rechecks) != 1 || res.Draft.HeadSHA != "" {
+		t.Fatal(err, calls)
+	}
 }

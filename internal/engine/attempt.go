@@ -19,7 +19,7 @@ import (
 func (e *Engine) startAttempt(pr *prState, now time.Time, target *targetJob) bool {
 	d := pr.decision
 	if target != nil {
-		d = policy.Decision{Trigger: triggerRecheck, Head: target.request.Head}
+		d = policy.Decision{Trigger: triggerRecheck, Head: target.before.RecheckHead(target.request.Key())}
 	}
 	head := d.Head
 	if head == "" && pr.obs != nil {
@@ -167,6 +167,7 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	var outcome, errText string
 	var errClass policy.ErrorClass
 	var draftID string
+	var pendingHandoff bool
 	saveDraft := false
 
 	if result.Err == nil {
@@ -226,8 +227,9 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	}
 	if outcome == state.OutcomeSucceeded && result.Draft != nil {
 		draft := *result.Draft
-		e.protectUnread(pr, ra.attempt, &draft)
-		if err := e.book.SaveDraftWithAttemptFinish(&draft, ev, consumedRechecks(ra.attempt, draft)...); err != nil {
+		unread := e.protectUnread(pr, ra.attempt, &draft)
+		pendingHandoff = len(unread) > 0
+		if err := e.book.SaveDraftWithRecheckHandoff(&draft, ev, consumedRechecks(ra.attempt, draft), unread); err != nil {
 			outcome = state.OutcomeFailed
 			errClass = policy.ErrClassInternal
 			errText = fmt.Sprintf("save draft: %v", err)
@@ -322,6 +324,8 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 		incomplete := result.Draft != nil && result.Draft.IsIncomplete()
 		ok, reason := policy.ShouldAutoPost(e.input(pr, now), ra.attempt.Trigger)
 		switch {
+		case pendingHandoff:
+			e.recordPublication(pr, id, draftID, state.Publication{Status: "skipped", Warnings: []string{"New reply evidence awaits targeted recheck on this head."}})
 		case !ok:
 			// A hold that can clear later keeps the draft queued for a retry.
 			if deferrableAutoPostReason(reason) && !incomplete {

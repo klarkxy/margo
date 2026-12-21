@@ -252,10 +252,17 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 		}
 	}
 	if q := req.Target; q != nil {
-		if q.Head == "" || (req.ExpectedHead != "" && !strings.EqualFold(req.ExpectedHead, q.Head)) {
+		head := q.Head
+		if book, ok := d.Ledger.(targetLedger); ok {
+			key := q.Key()
+			if row, eligible := book.RecheckTarget(q.PR, key); eligible {
+				head = row.RecheckHead(key)
+			}
+		}
+		if head == "" || (req.ExpectedHead != "" && !strings.EqualFold(req.ExpectedHead, head)) {
 			return out, refusedErrorf("invalid recheck head")
 		}
-		req.ExpectedHead = q.Head
+		req.ExpectedHead = head
 	}
 	pr, err := preparePR(ctx, client, req, time.Now())
 	if err != nil {

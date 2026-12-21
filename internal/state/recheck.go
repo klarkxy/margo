@@ -76,7 +76,7 @@ func (row FindingEntry) ClosedByRecheck() bool {
 	r := row.Recheck
 	return (row.Status == store.PRFindingResolved || row.Status == store.PRFindingRebutted) &&
 		r != nil && r.Result.Status == row.Status && r.Applied.Members != "" &&
-		r.Applied.Head == row.LastCheckedHead && r.Applied.DraftID == row.PostedDraftID && r.Applied == r.Consumed
+		cmp.Or(r.AppliedHead, r.Applied.Head) == row.LastCheckedHead && r.Applied.DraftID == row.PostedDraftID && r.Applied == r.Consumed
 }
 
 // CompareVersion orders replies independently of authorization and polling order.
@@ -89,9 +89,42 @@ func (k RecheckKey) CompareVersion(other RecheckKey) int {
 
 // A push can consume a newer trigger without producing a standalone result.
 type recheckState struct {
-	Consumed RecheckKey      `json:"consumed"`
-	Applied  RecheckKey      `json:"applied,omitzero"`
-	Result   finding.Recheck `json:"result,omitzero"`
+	Handoff     recheckHandoff  `json:"handoff,omitzero"`
+	AppliedHead string          `json:"applied_head,omitempty"`
+	Consumed    RecheckKey      `json:"consumed"`
+	Applied     RecheckKey      `json:"applied,omitzero"`
+	Result      finding.Recheck `json:"result,omitzero"`
+}
+
+type recheckHandoff struct {
+	Key  RecheckKey `json:"key"`
+	Head string     `json:"head"`
+}
+
+// RecheckHead keeps the inbox key stable when a push advances execution.
+func (row FindingEntry) RecheckHead(key RecheckKey) string {
+	if r := row.Recheck; r != nil {
+		if h := r.Handoff; h.Head != "" && (key == h.Key || key.expands(h.Key)) {
+			return h.Head
+		}
+		if r.AppliedHead != "" && r.Applied == r.Consumed && key.expands(r.Applied) {
+			return r.AppliedHead
+		}
+	}
+	return key.Head
+}
+
+func (doc *PRDoc) handoffRechecks(d *store.Draft, unread []RecheckKey) {
+	for _, key := range unread {
+		i := doc.recheckIndex(key)
+		if i < 0 || !doc.Findings[i].ClosedByRecheck() || d.HeadSHA == "" || d.HeadSHA == key.Head {
+			continue
+		}
+		if slices.ContainsFunc(d.Rechecks, func(r finding.Recheck) bool { return r.ID == key.FindingID }) {
+			continue
+		}
+		doc.Findings[i].Recheck.Handoff = recheckHandoff{Key: key, Head: d.HeadSHA}
+	}
 }
 
 func (doc *PRDoc) recheckIndex(key RecheckKey) int {
@@ -172,18 +205,21 @@ func (b *Book) ApplyRecheck(k PRKey, key RecheckKey, before FindingEntry, result
 	default:
 		return false, fmt.Errorf("invalid recheck status %q", result.Status)
 	}
-	if !finish.isSuccessfulFinish() || finish.PR != k.String() || finish.Head != key.Head || finish.DraftID != "" {
+	if !finish.isSuccessfulFinish() || finish.PR != k.String() || finish.Head != before.RecheckHead(key) || finish.DraftID != "" {
 		return false, fmt.Errorf("invalid recheck completion event")
 	}
 	tx := b.tx()
 	doc = tx.doc(k)
 	row := &doc.Findings[i]
 	row.Status = result.Status
-	row.LastCheckedHead = key.Head
+	row.LastCheckedHead = finish.Head
 	if now := b.now().UTC(); now.After(row.UpdatedAt) {
 		row.UpdatedAt = now
 	}
 	row.Recheck = &recheckState{Consumed: key, Applied: key, Result: result}
+	if finish.Head != key.Head {
+		row.Recheck.AppliedHead = finish.Head
+	}
 	doc.stageAttemptFinish(finish)
 	tx.dirty[k] = true
 	err := tx.commit()
@@ -231,5 +267,6 @@ func (doc *PRDoc) consumeRechecks(keys []RecheckKey) {
 			row.Recheck = &recheckState{}
 		}
 		row.Recheck.Consumed = key
+		row.Recheck.Handoff = recheckHandoff{}
 	}
 }

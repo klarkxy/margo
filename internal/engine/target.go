@@ -95,12 +95,9 @@ func (e *Engine) dispatchRechecks(keys []state.PRKey, now time.Time) {
 		for len(pr.rechecks) > 0 {
 			i := len(pr.rechecks) - 1
 			q := pr.rechecks[i]
-			if pr.obs == nil || !strings.EqualFold(pr.obs.HeadSHA, q.Head) {
-				pr.rechecks = pr.rechecks[:i]
-				continue
-			}
-			before, ok := e.book.RecheckTarget(k, targetKey(q))
-			if !ok {
+			key := targetKey(q)
+			before, ok := e.book.RecheckTarget(k, key)
+			if !ok || pr.obs == nil || !strings.EqualFold(pr.obs.HeadSHA, before.RecheckHead(key)) {
 				pr.rechecks = pr.rechecks[:i]
 				continue
 			}
@@ -204,14 +201,19 @@ func (e *Engine) refreshPending(ctx context.Context, pr *prState, ra *runningAtt
 
 // Evidence arriving after the model's final input belongs to the next target.
 // A draft based on an older snapshot must not close that thread.
-func (e *Engine) protectUnread(pr *prState, a Attempt, d *store.Draft) {
-	if len(pr.rechecks) == 0 {
-		return
-	}
+func (e *Engine) protectUnread(pr *prState, a Attempt, d *store.Draft) []state.RecheckKey {
+	var unread []state.RecheckKey
 	for _, q := range latestTargets(e.pendingRechecks(pr.key)) {
 		key := q.Key()
-		if !strings.EqualFold(q.Head, d.HeadSHA) || slices.ContainsFunc(a.Pending, func(p followup.Recheck) bool { return p.Key() == key }) {
+		if slices.ContainsFunc(a.Pending, func(p followup.Recheck) bool { return p.Key() == key }) {
 			continue
+		}
+		if !strings.EqualFold(q.Head, d.HeadSHA) {
+			row, ok := e.book.RecheckTarget(pr.key, key)
+			if !ok || !row.ClosedByRecheck() {
+				continue
+			}
+			unread = append(unread, key)
 		}
 		// Publication will project the current ledger status instead of replaying
 		// a stale decision over the subsequent targeted result.
@@ -222,6 +224,7 @@ func (e *Engine) protectUnread(pr *prState, a Attempt, d *store.Draft) {
 			}
 		}
 	}
+	return unread
 }
 
 func consumedRechecks(a Attempt, draft store.Draft) []state.RecheckKey {

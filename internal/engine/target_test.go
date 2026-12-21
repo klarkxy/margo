@@ -797,3 +797,113 @@ func TestReplyClosedRetryRejectedAfterPush(t *testing.T) {
 		})
 	}
 }
+
+func TestReplyLateClosedExpansion(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		t.Run(map[bool]string{true: "restart", false: "live"}[restart], func(t *testing.T) {
+			h, c, actor, scan := setupRecheckInbox(t)
+			e := h.engine
+			k := state.NewPRKey("o", "r", 7)
+			scan(0)
+			before := e.book.PublishedPR(k)
+			actor(func() { e.executor = targetExecutor{h.exec}; e.cfg.Watch.AutoPost = true })
+			scan(17)
+			first := h.awaitStarted()
+			h.finishAndWait(first.ID, ExecResult{Rechecks: []finding.Recheck{{ID: "f2", Status: finding.RecheckRebutted}}, Usage: &state.Usage{Output: 7}})
+			actor(func() {
+				pr := e.prs[k]
+				pr.obs.HeadSHA = "next"
+				pr.decision = policy.Decision{Action: policy.ActionWait, Reason: policy.ReasonDebounce}
+			})
+			scan(18)
+			actor(func() { e.prs[k].obs.HeadSeenAt = h.clock.Now().Add(-time.Hour); e.decideAndDispatch([]state.PRKey{k}) })
+			push := h.awaitStarted()
+			pending, err := push.RefreshPending(t.Context())
+			if err != nil || push.Head != "next" || len(pending) != 1 || len(pending[0].Triggers) != 2 || pending[0].Key().CommentID != 29 {
+				t.Fatal("wrong H2 snapshot", pending, err)
+			}
+			d := draftFor("o", "r", 7, "next")
+			d.Rechecks = []finding.Recheck{{ID: "f2", Status: finding.RecheckResolved, Note: "stale"}, {ID: "f1", Status: finding.RecheckOpen}}
+			scan(19)
+			b, err := followup.LoadInbox(h.store, c.BaseURL, 9, k.FullName())
+			q, ok := b.Request(31)
+			if err != nil || !ok || q.Head != "same" || len(q.Triggers) != 3 {
+				t.Fatal("A2 missing", b.Rechecks, err)
+			}
+			if restart {
+				actor(func() { e.settings.PerHour = 2 })
+			}
+			v := h.finishAndWait(push.ID, ExecResult{Draft: d, Usage: &state.Usage{Output: 11}})
+			if v.Publish == nil || v.Publish.Status != "skipped" || len(h.publisher.posts) != 0 {
+				t.Fatal("published before handoff", v.Publish)
+			}
+			saved, err := e.book.LoadDraft(v.DraftID)
+			if err != nil || len(saved.Rechecks) != 1 || saved.Rechecks[0].ID != "f1" {
+				t.Fatalf("stale draft %+v %v", saved.Rechecks, err)
+			}
+			if restart {
+				h.cancel()
+				<-e.loopDone
+				e.bgWG.Wait()
+				r, _ := recoverFinishForTest(t, h)
+				r.watcher = e.watcher
+				r.executor = e.executor
+				r.me = "me"
+				r.discovery.inventory = e.discovery.inventory
+				r.pr(k).obs = e.prs[k].obs
+				r.settings = e.settings
+				r.settings.PerHour = 10
+				e = r
+				h.engine = r
+				ctx, cancel := context.WithCancel(t.Context())
+				go r.loop(ctx)
+				defer func() { cancel(); <-r.loopDone; r.bgWG.Wait() }()
+				if err := r.call(ctx, func() error { r.startReplies(); return nil }); err != nil {
+					t.Fatal(err)
+				}
+				r.bgWG.Wait()
+				h.barrier()
+			}
+			next := h.awaitStarted()
+			if next.Head != "next" || next.ExpectedHead != "next" || next.Trigger != triggerRecheck || next.RequestID != "f2" {
+				t.Fatal(next)
+			}
+			if err := e.call(t.Context(), func() error {
+				job := e.prs[k].running.target
+				if job.request.Key() != q.Key() || job.request.Triggers[2].Reason != "A2" {
+					t.Error("wrong evidence")
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			final := finding.Recheck{ID: "f2", Status: finding.RecheckOpen, Note: "checked A2 on H2"}
+			v = h.finishAndWait(next.ID, ExecResult{Rechecks: []finding.Recheck{final}, Usage: &state.Usage{Output: 13}})
+			if v.Outcome != state.OutcomeSucceeded {
+				t.Fatal(v)
+			}
+			if got, ok := e.book.RecheckResult(k, q.Key()); !ok || got != final {
+				t.Fatal(got)
+			}
+			after := e.book.PublishedPR(k)
+			if !reflect.DeepEqual(before.Drafts, after.Drafts) || !reflect.DeepEqual(before.Findings[0], after.Findings[0]) || after.Findings[1].LastCheckedHead != "next" {
+				t.Fatal("wrong attribution")
+			}
+			if err := e.call(t.Context(), func() error {
+				if g, r := e.dailyTokenUsage(h.clock.Now(), k.FullName()); g != 31 || r != 31 {
+					t.Error(g, r)
+				}
+				if len(e.pendingRechecks(k)) != 0 {
+					t.Error("unconsumed A2")
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			for _, a := range []Attempt{first, push, next} {
+				assertSingleFinishedEvent(t, h.store, a.ID)
+			}
+			h.expectNoStart()
+		})
+	}
+}

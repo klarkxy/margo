@@ -67,7 +67,14 @@ func (e *Engine) recheckStatus(q followup.Recheck, viewer int64) RecheckStatus {
 	if !e.monitorsReplies(q.PR.FullName()) {
 		return status
 	}
-	if !strings.EqualFold(pr.obs.HeadSHA, q.Head) {
+	head := q.Head
+	if !strings.EqualFold(pr.obs.HeadSHA, head) {
+		key := q.Key()
+		if row, ok := e.book.RecheckTarget(q.PR, key); ok {
+			head = row.RecheckHead(key)
+		}
+	}
+	if !strings.EqualFold(pr.obs.HeadSHA, head) {
 		status.Reason = policy.ReasonVerificationPending
 		return status
 	}

@@ -278,7 +278,7 @@ func (b *Book) LatestPostedDraft(owner, repo string, number int) (store.Draft, b
 }
 
 func (b *Book) SaveDraft(d *store.Draft) error {
-	return b.saveDraftWithFinish(d, nil)
+	return b.saveDraftWithFinish(d, nil, nil, nil)
 }
 
 func (e AttemptEvent) isSuccessfulFinish() bool {
@@ -288,27 +288,32 @@ func (e AttemptEvent) isSuccessfulFinish() bool {
 // SaveDraftWithAttemptFinish commits a successful draft and its journal handoff
 // in the same PR document. Recovery can replay an unacknowledged handoff.
 func (b *Book) SaveDraftWithAttemptFinish(d *store.Draft, finish AttemptEvent, consumed ...RecheckKey) error {
+	return b.SaveDraftWithRecheckHandoff(d, finish, consumed, nil)
+}
+
+// SaveDraftWithRecheckHandoff records unread closed-group expansions alongside the draft.
+func (b *Book) SaveDraftWithRecheckHandoff(d *store.Draft, finish AttemptEvent, consumed, unread []RecheckKey) error {
 	if !finish.isSuccessfulFinish() {
 		return fmt.Errorf("invalid draft completion event")
 	}
-	return b.saveDraftWithFinish(d, &finish, consumed...)
+	return b.saveDraftWithFinish(d, &finish, consumed, unread)
 }
 
-func (b *Book) saveDraftWithFinish(d *store.Draft, finish *AttemptEvent, consumed ...RecheckKey) error {
+func (b *Book) saveDraftWithFinish(d *store.Draft, finish *AttemptEvent, consumed, unread []RecheckKey) error {
 	if d == nil {
 		return fmt.Errorf("draft is nil")
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	saved := cloneDraft(*d)
-	if err := b.saveDraft(&saved, finish, consumed); err != nil {
+	if err := b.saveDraft(&saved, finish, consumed, unread); err != nil {
 		return err
 	}
 	*d = saved
 	return nil
 }
 
-func (b *Book) saveDraft(d *store.Draft, finish *AttemptEvent, consumed []RecheckKey) error {
+func (b *Book) saveDraft(d *store.Draft, finish *AttemptEvent, consumed, unread []RecheckKey) error {
 	if d.CreatedAt.IsZero() {
 		d.CreatedAt = b.now()
 	}
@@ -387,6 +392,7 @@ func (b *Book) saveDraft(d *store.Draft, finish *AttemptEvent, consumed []Rechec
 		finish.DraftID = d.ID
 		doc.stageAttemptFinish(*finish)
 		doc.consumeRechecks(consumed)
+		doc.handoffRechecks(d, unread)
 	}
 	tx.dirty[key] = true
 	if err := tx.commit(); err != nil {

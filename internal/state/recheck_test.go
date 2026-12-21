@@ -174,3 +174,86 @@ func TestBookRecheckPushWatermark(t *testing.T) {
 		t.Fatalf("push changed finding: %+v", after)
 	}
 }
+
+func TestBookRecheckHandoff(t *testing.T) {
+	for _, mode := range []string{"apply", "cancel", "draft decision", "other group", "open"} {
+		t.Run(mode, func(t *testing.T) {
+			b, k, key := recheckBook(t)
+			key.GroupID = 10
+			members := []RecheckTrigger{{CommentID: 3, UpdatedAt: key.UpdatedAt}, {CommentID: 4, UpdatedAt: key.UpdatedAt}, {CommentID: 5, UpdatedAt: key.UpdatedAt}}
+			first, second, third := key.WithTriggers(members[:1]), key.WithTriggers(members[:2]), key.WithTriggers(members)
+			result := finding.Recheck{ID: key.FindingID, Status: finding.RecheckResolved}
+			if mode == "open" {
+				result.Status = finding.RecheckOpen
+			}
+			before, _ := b.RecheckTarget(k, first)
+			if ok, err := b.ApplyRecheck(k, first, before, result, recheckFinish(k, first)); !ok || err != nil {
+				t.Fatalf("first apply = %v, %v", ok, err)
+			}
+			d := bookTestDraft()
+			d.HeadSHA = "H2"
+			unread := second
+			switch mode {
+			case "draft decision":
+				d.Rechecks = []finding.Recheck{result}
+			case "other group":
+				unread.GroupID++
+			}
+			finish := recheckFinish(k, second)
+			finish.ID, finish.Head = "push", d.HeadSHA
+			if err := b.SaveDraftWithRecheckHandoff(&d, finish, nil, []RecheckKey{unread}); err != nil {
+				t.Fatal(err)
+			}
+			b, err := OpenBook(b.store, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			row, ok := b.RecheckTarget(k, second)
+			if !ok || row.LastCheckedHead != key.Head {
+				t.Fatalf("unread target = %+v, %v", row, ok)
+			}
+			if mode == "draft decision" || mode == "other group" || mode == "open" {
+				if row.RecheckHead(unread) != key.Head {
+					t.Fatal("ineligible handoff")
+				}
+				return
+			}
+			if row.RecheckHead(second) != "H2" || row.RecheckHead(third) != "H2" || row.RecheckHead(first) != key.Head {
+				t.Fatal("wrong execution head after restart")
+			}
+			if mode == "cancel" {
+				if err := b.CancelRecheck(k, second); err != nil {
+					t.Fatal(err)
+				}
+				if _, ok := b.RecheckTarget(k, third); ok {
+					t.Fatal("canceled group still eligible")
+				}
+				return
+			}
+			finish = recheckFinish(k, second)
+			finish.ID = "second"
+			if ok, err := b.ApplyRecheck(k, second, row, result, finish); ok || err == nil {
+				t.Fatal("accepted original head")
+			}
+			finish.Head = "H2"
+			if ok, err := b.ApplyRecheck(k, second, row, result, finish); !ok || err != nil {
+				t.Fatalf("second apply = %v, %v", ok, err)
+			}
+			b, err = OpenBook(b.store, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, ok := b.RecheckResult(k, second); !ok || got != result {
+				t.Fatalf("original key lookup = %+v, %v", got, ok)
+			}
+			row, ok = b.RecheckTarget(k, third)
+			if !ok || !row.ClosedByRecheck() || row.LastCheckedHead != "H2" || row.RecheckHead(third) != "H2" || row.RecheckHead(second) != key.Head {
+				t.Fatalf("third target = %+v, %v", row, ok)
+			}
+			third.GroupID++
+			if _, ok := b.RecheckTarget(k, third); ok {
+				t.Fatal("unrelated closed group eligible")
+			}
+		})
+	}
+}
