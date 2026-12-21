@@ -26,6 +26,7 @@ type PullsCache interface {
 }
 
 type Options struct {
+	RepoPageTimeout                        time.Duration
 	ReadTimeout, RoundBudget, ProbeReserve time.Duration
 	GitHub                                 *gh.Client
 	Owners                                 OwnerSnapshots
@@ -37,6 +38,7 @@ type Options struct {
 }
 
 type Watcher struct {
+	repoPageTimeout                                     time.Duration
 	staged                                              bool
 	launchVerification                                  func()
 	discovery                                           discoveryState
@@ -76,6 +78,12 @@ func New(opts Options) *Watcher {
 	if opts.Wake == nil {
 		opts.Wake = func() {}
 	}
+	if opts.RepoPageTimeout <= 0 {
+		opts.RepoPageTimeout = opts.ReadTimeout
+	}
+	if opts.RepoPageTimeout <= 0 || opts.RepoPageTimeout > 30*time.Second {
+		opts.RepoPageTimeout = 30 * time.Second
+	}
 	pullTimeout := opts.ReadTimeout
 	if opts.ReadTimeout <= 0 {
 		pullTimeout = 30 * time.Second
@@ -88,7 +96,8 @@ func New(opts Options) *Watcher {
 		opts.ProbeReserve = opts.RoundBudget / 6
 	}
 	return &Watcher{
-		discovery: newDiscoveryState(), readTimeout: opts.ReadTimeout, pullTimeout: pullTimeout, roundBudget: opts.RoundBudget, probeReserve: opts.ProbeReserve,
+		repoPageTimeout: opts.RepoPageTimeout,
+		discovery:       newDiscoveryState(), readTimeout: opts.ReadTimeout, pullTimeout: pullTimeout, roundBudget: opts.RoundBudget, probeReserve: opts.ProbeReserve,
 		github: opts.GitHub, owners: opts.Owners, pulls: opts.Pulls,
 		now: opts.Now, logf: opts.Logf, wake: opts.Wake, openRepos: opts.OpenRepos,
 		discovered: map[string][]gh.Repo{}, discoveryAt: map[string]time.Time{}, discoveryAuthoritative: map[string]bool{},

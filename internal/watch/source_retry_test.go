@@ -209,7 +209,7 @@ func TestSlowOwnerPages(t *testing.T) {
 }
 
 func TestOwnerCursor(t *testing.T) {
-	for _, mode := range []string{"long", "five", "seven", "longer", "changed", "between", "nonanchor", "slowtail", "boundary", "force", "identity", "config", "cancel", "affiliated", "server"} {
+	for _, mode := range []string{"long", "five", "seven", "eighteen", "scheduled18", "longer", "changed", "between", "nonanchor", "slowtail", "boundary", "force", "identity", "config", "cancel", "affiliated", "server"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				login := "viewer"
@@ -219,7 +219,7 @@ func TestOwnerCursor(t *testing.T) {
 					delay = 10 * time.Second
 				}
 				count := 4
-				wide := mode == "seven" || mode == "longer" || mode == "changed" || mode == "between" || mode == "nonanchor" || mode == "slowtail"
+				wide := mode == "scheduled18" || mode == "eighteen" || mode == "seven" || mode == "longer" || mode == "changed" || mode == "between" || mode == "nonanchor" || mode == "slowtail"
 				var replace atomic.Bool
 				target := 4
 				if mode == "nonanchor" {
@@ -228,6 +228,9 @@ func TestOwnerCursor(t *testing.T) {
 				if wide {
 					count = 7
 					delay = 9 * time.Second
+					if mode == "eighteen" || mode == "scheduled18" {
+						delay = 18 * time.Second
+					}
 					if mode == "longer" {
 						count = 16
 					}
@@ -292,11 +295,15 @@ func TestOwnerCursor(t *testing.T) {
 					}
 					return &http.Response{StatusCode: 200, Header: header, Body: io.NopCloser(strings.NewReader(body))}, nil
 				})}}
+				if mode == "scheduled18" {
+					client.Scheduler = gh.NewReadScheduler()
+					defer client.Scheduler.Close()
+				}
 				w := New(Options{GitHub: client})
 				cfg := store.Config{Watch: store.WatchConfig{Owners: []string{"owner"}}}
 				roundPoll(t, w, cfg)
 				before := len(pages)
-				if before == 0 || !w.DiscoverySnapshot().LastFullCoverageAt.IsZero() {
+				if (before == 0) != (mode == "scheduled18") || !w.DiscoverySnapshot().LastFullCoverageAt.IsZero() {
 					t.Fatalf("initial pages=%v", pages)
 				}
 				if mode == "force" {
@@ -356,13 +363,17 @@ func TestOwnerCursor(t *testing.T) {
 						elapsed := time.Since(start)
 						s = w.DiscoverySnapshot()
 						t.Logf("round=%d time=%v state=%s", rounds+1, elapsed, s.Owners["owner"].State)
-						if elapsed > 60*time.Second {
+						maxElapsed := 60 * time.Second
+						if mode == "scheduled18" {
+							maxElapsed = 75 * time.Second
+						}
+						if elapsed > maxElapsed {
 							t.Fatal("source budget exceeded")
 						}
 						if replace.Load() && s.Owners["owner"].Primary.ErrorCode == "read_failed" {
 							rejected = true
 						}
-						if elapsed == 60*time.Second {
+						if elapsed >= 60*time.Second {
 							extended = true
 							if mode == "changed" {
 								replace.Store(true)
@@ -424,4 +435,34 @@ func TestOwnerCursor(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestRepoPageDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, tc := range []struct{ option, want time.Duration }{{0, 30 * time.Second}, {4 * time.Second, 4 * time.Second}, {time.Hour, 30 * time.Second}} {
+			var listed bool
+			c := &gh.Client{BaseURL: "http://localhost", HTTP: &http.Client{Transport: accessTransport(func(r *http.Request) (*http.Response, error) {
+				want := 15 * time.Second
+				body := "[]"
+				switch r.URL.Path {
+				case "/user":
+					body = `{"login":"owner"}`
+				case "/user/repos":
+					want = tc.want
+					listed = true
+				}
+				deadline, ok := r.Context().Deadline()
+				if !ok || time.Until(deadline) != want {
+					t.Errorf("%s deadline %v want %v", r.URL, time.Until(deadline), want)
+				}
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+			})}}
+			w := New(Options{GitHub: c, RepoPageTimeout: tc.option})
+			staged, _ := w.StageDiscovery()
+			staged.RefreshDiscoveredRepos(t.Context(), store.Config{Watch: store.WatchConfig{Owners: []string{"owner"}}}, nil)
+			if !listed {
+				t.Fatal("no listing")
+			}
+		}
+	})
 }

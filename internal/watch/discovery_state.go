@@ -154,7 +154,7 @@ func (w *Watcher) InvalidateDiscovery() {
 }
 
 func (w *Watcher) readContext(ctx context.Context) context.Context {
-	return gh.WithReadLimits(ctx, w.readTimeout, w.now)
+	return gh.WithRepoPageTimeout(gh.WithReadLimits(ctx, w.readTimeout, w.now), w.repoPageTimeout)
 }
 
 type roundKey struct{}

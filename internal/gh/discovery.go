@@ -20,6 +20,12 @@ type readLimits struct {
 }
 
 type limitsKey struct{}
+type repoPageTimeoutKey struct{}
+
+// WithRepoPageTimeout applies only to repository enumeration, including verification.
+func WithRepoPageTimeout(ctx context.Context, timeout time.Duration) context.Context {
+	return context.WithValue(ctx, repoPageTimeoutKey{}, timeout)
+}
 
 // WithReadLimits applies only to the watcher's GitHub reads. Each page has
 // its own deadline, including reading the response body.
@@ -377,6 +383,13 @@ func WithRepoProgress(ctx context.Context, progress RepoProgress) context.Contex
 }
 
 func (c *Client) listReposAt(ctx context.Context, path string) RepoSource {
+	if timeout, ok := ctx.Value(repoPageTimeoutKey{}).(time.Duration); ok && timeout > 0 {
+		limits, _ := ctx.Value(limitsKey{}).(readLimits)
+		if limits.now == nil {
+			limits.now = time.Now
+		}
+		ctx = WithReadLimits(ctx, timeout, limits.now)
+	}
 	first := path
 	progress, _ := ctx.Value(repoProgressKey{}).(RepoProgress)
 	var src RepoSource

@@ -54,7 +54,7 @@ func (w *Watcher) Poll(ctx context.Context, cfg store.Config, openRepos map[stri
 	now := w.now()
 	for _, owner := range WatchedOwners(cfg) {
 		row := w.discovery.owners[strings.ToLower(owner)]
-		if row.State == "partial" && (w.discovery.force || !now.Before(row.NextDiscoveryAt)) &&
+		if row.State != "complete" && (w.discovery.force || !now.Before(row.NextDiscoveryAt)) &&
 			(row.Primary.ErrorCode == "timeout" || row.Affiliated.ErrorCode == "timeout") {
 			sourceBudget = progress.VerificationBudget(budget)
 			break
