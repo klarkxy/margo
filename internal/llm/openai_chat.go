@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"iter"
+	"strings"
 )
 
 func openAIChatPayload(req Request) map[string]any {
@@ -126,7 +127,22 @@ func openAIChatMessages(req Request) []any {
 
 func (c *Client) streamOpenAIChat(ctx context.Context, req Request) iter.Seq2[Event, error] {
 	payload := openAIChatPayload(req)
-	resp, err := c.post(ctx, ProtocolOpenAIChat, payload, effectiveSessionID(req))
+	session := effectiveSessionID(req)
+	// Grok supports the routing key on Chat Completions. Other compatible
+	// endpoints can reject unknown fields, so keep their request shape intact.
+	model := req.Model[strings.LastIndexByte(req.Model, '/')+1:]
+	withKey := strings.HasPrefix(strings.ToLower(model), "grok-") && !c.chatCacheKeyRejected.Load()
+	if withKey {
+		payload["prompt_cache_key"] = session
+	}
+	resp, err := c.post(ctx, ProtocolOpenAIChat, payload, session)
+	if e, ok := err.(*HTTPError); withKey && ok && (e.StatusCode == 400 || e.StatusCode == 422) && strings.Contains(strings.ToLower(e.Body), "prompt_cache_key") {
+		// A strict gateway rejected the field before streaming. Remember
+		// this on the shared client, including for other agents in this run.
+		c.chatCacheKeyRejected.Store(true)
+		delete(payload, "prompt_cache_key")
+		resp, err = c.post(ctx, ProtocolOpenAIChat, payload, session)
+	}
 	if err != nil {
 		return func(yield func(Event, error) bool) { yield(Event{}, err) }
 	}

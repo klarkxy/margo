@@ -45,7 +45,8 @@ type Options struct {
 	RetryIncomplete bool
 	DebugLogs       bool
 
-	lane *poolLane
+	lane      *poolLane
+	sessionID string
 }
 
 type Failure struct {
@@ -166,6 +167,9 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		groups = []plan.Group{{Index: 1, Items: items}}
 	}
 	fingerprint := ComputeInputFingerprint(common, opts, groups, fastPath)
+	// Parallel changes often have identical repository rules. Route the
+	// whole review (including resumed turns) by its stable input identity.
+	opts.sessionID = fingerprint[:32]
 	cp := newCheckpointCoordinator(opts.Checkpoints, fingerprint, opts.checkpointEndpoint(), opts.Fresh)
 
 	toolset := tools.All(tools.Env{RepoDir: opts.Input.RepoDir, MainDir: opts.Input.MainDir, Base: opts.Input.Base, Worktree: opts.Input.Mode == source.ModeWorktree, SensitivePaths: opts.Input.SensitivePaths()})
@@ -259,7 +263,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		}
 		if err != nil {
 			result.Failures = append(result.Failures, Failure{Agent: "survey", Error: llm.SanitizeErrorText(err.Error())})
-			if opts.RetryIncomplete && !budgetFired() && llm.IsFailoverEligibleError(err) {
+			if missingModelEndpoint(err) || (opts.RetryIncomplete && !budgetFired() && llm.IsFailoverEligibleError(err)) {
 				// Preserve survey turn checkpoint on disk so a backup model or backoff retry can resume cleanly.
 			} else if !budgetFired() {
 				err = nil
@@ -285,7 +289,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 					cp.recordDirectionsDone(directions, plannerAssessment, plannerReport)
 				} else {
 					result.Failures = append(result.Failures, Failure{Agent: "planner", Error: llm.SanitizeErrorText(err.Error())})
-					if opts.RetryIncomplete && !budgetFired() && llm.IsFailoverEligibleError(err) {
+					if missingModelEndpoint(err) || (opts.RetryIncomplete && !budgetFired() && llm.IsFailoverEligibleError(err)) {
 						// Return retryable planner error while preserving completed survey checkpoint.
 					} else if !budgetFired() {
 						err = nil
@@ -302,7 +306,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 				result.Assessment = plannerAssessment
 				startRecheck(&surveyRes)
 				reviewers, reviewerFailures, reviewerAgents, err = runDirectionReviewersWithCheckpoint(ctx, opts, common, directions, surveyRes, toolset, artifacts, cp, !plannerFallback, addUsage, progress)
-				if err != nil && plannerFallback && !budgetFired() && !(opts.RetryIncomplete && llm.IsFailoverEligibleError(err)) {
+				if err != nil && plannerFallback && !missingModelEndpoint(err) && !budgetFired() && !(opts.RetryIncomplete && llm.IsFailoverEligibleError(err)) {
 					result.Failures = append(result.Failures, reviewerFailures...)
 					result.Agents = append(result.Agents, reviewerAgents...)
 					reviewers, reviewerFailures, reviewerAgents = nil, nil, nil
@@ -588,7 +592,7 @@ func runRecheckWithCheckpoint(ctx context.Context, opts Options, common CommonPr
 		Model:           slot.Model,
 		CheckpointModel: slot.Name,
 		Effort:          slot.Effort,
-		SessionID:       reviewSessionID(common),
+		SessionID:       opts.sessionID,
 		System:          common.System,
 		Tools:           toolset,
 		Finish:          jsonFinish(rechecksSchema(), logger),
@@ -841,7 +845,7 @@ func runSurvey(ctx context.Context, opts Options, common CommonPrompts, toolset 
 		Model:           opts.Model,
 		CheckpointModel: opts.checkpointEndpoint(),
 		Effort:          opts.Effort,
-		SessionID:       reviewSessionID(common),
+		SessionID:       opts.sessionID,
 		System:          common.System,
 		Tools:           toolset,
 		MaxTurns:        60,
@@ -885,7 +889,7 @@ func runPlanner(ctx context.Context, opts Options, common CommonPrompts, survey 
 		Model:           opts.Model,
 		CheckpointModel: opts.checkpointEndpoint(),
 		Effort:          opts.Effort,
-		SessionID:       reviewSessionID(common),
+		SessionID:       opts.sessionID,
 		System:          common.System,
 		Tools:           toolset,
 		MaxTurns:        3,
@@ -987,7 +991,7 @@ func runDirectionReviewersWithCheckpoint(ctx context.Context, opts Options, comm
 				Model:           slot.Model,
 				CheckpointModel: slot.Name,
 				Effort:          slot.Effort,
-				SessionID:       reviewSessionID(common),
+				SessionID:       opts.sessionID,
 				System:          common.System,
 				Tools:           toolset,
 				Finish:          jsonFinish(findingsSchema(), logger),
@@ -1089,7 +1093,7 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 			return
 		}
 		priority, spill := priorityFanout, true
-		if firstResponse != nil {
+		if pinned := cp.inProgressEndpoint(name); firstResponse != nil && (pinned == "" || pinned == opts.checkpointEndpoint()) {
 			priority, spill = priorityCritical, false
 		}
 		slot, err := acquireAgentSlot(ctx, opts, cp, name, priority, spill)
@@ -1109,7 +1113,7 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 			Model:           slot.Model,
 			CheckpointModel: slot.Name,
 			Effort:          slot.Effort,
-			SessionID:       reviewSessionID(common),
+			SessionID:       opts.sessionID,
 			System:          common.System,
 			Tools:           toolset,
 			Finish:          jsonFinish(schema, logger),
@@ -1150,18 +1154,33 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 		outcomes[i].assessment = assessment
 		cp.recordReviewerDone(cpKey, name, found, assessment, reports[i])
 	}
-	var warmOnce sync.Once
-	warmDone := make(chan struct{})
-	wg.Add(1)
-	go func() {
-		defer warmOnce.Do(func() { close(warmDone) })
-		runOne(0, func() { warmOnce.Do(func() { close(warmDone) }) })
-	}()
-	<-warmDone
+	// A completed checkpoint doesn't warm the current endpoint. Wait for
+	// the first live stream before launching the remaining groups.
+	first := 0
+	for first < len(groups) {
+		if _, saved := cp.reviewerState(fmt.Sprintf("g:%d", groups[first].Index)); !saved {
+			break
+		}
+		wg.Add(1)
+		runOne(first, nil)
+		first++
+	}
+	if first < len(groups) {
+		warm := make(chan error, 1)
+		var once sync.Once
+		wg.Add(1)
+		go func() {
+			runOne(first, func() { once.Do(func() { warm <- nil }) })
+			once.Do(func() { warm <- errs[first] })
+		}()
+		if err := <-warm; missingModelEndpoint(err) {
+			return outcomes[:first+1], failures[first : first+1], reports[:first+1], fmt.Errorf("review endpoint unavailable: %w", err)
+		}
+	}
 	if afterWarm != nil {
 		afterWarm()
 	}
-	for i := 1; i < len(groups); i++ {
+	for i := first + 1; i < len(groups); i++ {
 		wg.Add(1)
 		go runOne(i, nil)
 	}
@@ -1180,8 +1199,4 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 		return outcomes, compactFailures, compactReports, fmt.Errorf("every reviewer failed: %w", errors.Join(errs...))
 	}
 	return outcomes, compactFailures, compactReports, nil
-}
-
-func reviewSessionID(common CommonPrompts) string {
-	return llm.PromptCacheKey(common.System, common.Repository)
 }

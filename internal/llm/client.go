@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/klarkxy/margo/internal/store"
@@ -36,6 +37,8 @@ type Client struct {
 	HTTPClient  *http.Client
 	UserAgent   string
 	IdleTimeout time.Duration
+
+	chatCacheKeyRejected atomic.Bool
 }
 
 var defaultHTTPTransport = newSharedTransport()

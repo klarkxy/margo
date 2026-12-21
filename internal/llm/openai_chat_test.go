@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -157,6 +158,57 @@ func TestStickySessionIDHeaderWithoutChatPromptCacheKey(t *testing.T) {
 	}
 	if _, ok := gotBody["prompt_cache_key"]; ok {
 		t.Fatalf("openai-chat must not send prompt_cache_key, got %#v", gotBody["prompt_cache_key"])
+	}
+}
+
+func TestGrokChatCacheRouting(t *testing.T) {
+	for _, tc := range []struct {
+		model  string
+		reject bool
+	}{
+		{"auto/grok-4.6", false},
+		{"grok-4.6", true},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := calls.Add(1)
+				var body map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Error(err)
+				}
+				if got := r.Header.Get("session_id"); got != "review-id" {
+					t.Errorf("session header = %q", got)
+				}
+				if !tc.reject || n == 1 {
+					if got := body["prompt_cache_key"]; got != "review-id" {
+						t.Errorf("cache key = %v", got)
+					}
+				} else if _, ok := body["prompt_cache_key"]; ok {
+					t.Error("retried rejected field")
+				}
+				if tc.reject && n == 1 {
+					w.WriteHeader(400)
+					fmt.Fprint(w, `{"error":{"message":"unknown parameter prompt_cache_key"}}`)
+					return
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprint(w, "data: [DONE]\n\n")
+			}))
+			defer srv.Close()
+			c := &Client{Provider: Provider{Protocol: ProtocolOpenAIChat, BaseURL: srv.URL}, HTTPClient: srv.Client()}
+			req := Request{Model: tc.model, SessionID: "review-id", Messages: []Message{TextMessage("user", "shared")}}
+			collectEvents(t, c, req)
+			req.Messages = append(req.Messages, TextMessage("assistant", "response"), TextMessage("user", "follow up"))
+			collectEvents(t, c, req)
+			want := int32(2)
+			if tc.reject {
+				want++
+			}
+			if calls.Load() != want {
+				t.Fatalf("requests = %d, want %d", calls.Load(), want)
+			}
+		})
 	}
 }
 
