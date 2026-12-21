@@ -177,7 +177,8 @@ func (env Env) readFiles(ctx context.Context, raw json.RawMessage) (string, erro
 			sizes[i] = len(headers[i]) + len(body)
 			continue
 		}
-		sizes[i] = len(headers[i]) + o.prepared.renderBudget(totalBudget)
+		outcomes[i].prepared.batch = true
+		sizes[i] = len(headers[i]) + outcomes[i].prepared.renderBudget(totalBudget)
 	}
 	budgets := waterFillBudgets(sizes, totalBudget)
 	var out strings.Builder
@@ -195,6 +196,7 @@ func (env Env) readFiles(ctx context.Context, raw json.RawMessage) (string, erro
 		limit := budgets[i] - len(header)
 		body := failures[i]
 		if o.err == nil {
+			o.prepared.complete = sizes[i] <= budgets[i]
 			body = o.prepared.render(limit)
 		}
 		out.WriteString(fitBudget(body, limit))
@@ -210,34 +212,45 @@ func sumBudgets(budgets []int) int {
 	return total
 }
 
-// Estimate an upper bound from source lengths, without building numbered sections.
+// Count the complete section before water filling. A continuation footer is
+// needed only when the allocated share cannot hold that section.
 func (p preparedRead) renderBudget(limit int) int {
-	size := len(p.prefix) + readFooterReserve + 64
-	for _, note := range p.notes {
-		size += len(note) + 1
-	}
+	size := len(notesText(p.notes))
 	for _, note := range p.extra {
 		size += len(note) + 1
 	}
+	prefix := p.prefix
 	if p.outline {
+		prefix += " [outline]"
+	}
+	total := len(p.lines)
+	if total == 0 {
+		return size + len(prefix) + len(" (0 lines)\n(End of file - total 0 lines)\n")
+	}
+	size += len(fmt.Sprintf("%s (lines %d-%d of %d)\n", prefix, p.lo, p.hi, total))
+	if p.outline {
+		matched := 0
 		for no, line := range outlineLines(p.prefix, p.lines, p.lo, p.hi) {
 			size += max(5, len(strconv.Itoa(no))) + 3 + len(line)
+			matched++
 			if size >= limit {
 				return limit
 			}
 		}
-		return min(size, limit)
+		return size + len(outlineFooter(p.lo, p.hi, total, matched, p.hi, p.hi < total && p.hi-p.lo+1 >= defaultReadLines, false))
 	}
+	size += len(p.footer(p.hi))
 	for no := p.lo; no <= p.hi && size < limit; no++ {
 		if end, marker := p.foldAt(no); marker != "" {
 			size += len(marker)
 			no = end
 			continue
 		}
-		size += len(p.lines[no-1]) + 8
-		if no >= 100000 {
-			size += len(strconv.Itoa(no)) - 5
+		text := p.lines[no-1]
+		if !p.wide {
+			text = clipLine(text)
 		}
+		size += len(text) + max(5, len(strconv.Itoa(no))) + 3
 	}
 	return min(size, limit)
 }

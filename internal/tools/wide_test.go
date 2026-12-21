@@ -2,9 +2,11 @@ package tools
 
 import (
 	"encoding/json"
+	"fmt"
 	"runtime"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/klarkxy/margo/internal/agent"
 )
@@ -91,7 +93,75 @@ func TestReadFilesOversizeBoundary(t *testing.T) {
 	args := `{"files":[{"path":"first"}` + strings.Repeat(`,{"path":"other"}`, 15) + `]}`
 	out := callTool(t, Env{RepoDir: dir, Worktree: true, OutputCap: agent.ProgramOutputCap}, "read_files", args)
 	windows := agent.BatchHeadReadWindows(json.RawMessage(args), out)
-	if len(out) > 8<<20 || len(windows) != 15 || !strings.Contains(out, "\n=== [2/16] ===\n") {
+	if len(windows) != 16 || strings.Contains(out, "exceeds output limit") {
+		t.Fatalf("fitting first line lost: %d windows", len(windows))
+	}
+	writeFile(t, dir, "first", strings.Repeat("界", 180000))
+	out = callTool(t, Env{RepoDir: dir, Worktree: true, OutputCap: agent.ProgramOutputCap}, "read_files", args)
+	windows = agent.BatchHeadReadWindows(json.RawMessage(args), out)
+	if !utf8.ValidString(out) || len(out) > 8<<20 || len(windows) != 15 || !strings.Contains(out, "\n=== [2/16] ===\n") {
 		t.Fatalf("%d windows, %d bytes", len(windows), len(out))
+	}
+}
+
+func TestReadFilesExactBatchBoundary(t *testing.T) {
+	dir := t.TempDir()
+	line := strings.Repeat("f", 8191)
+	writeFile(t, dir, "fold", strings.Repeat(line+"\n", 24))
+	visible := map[int]string{}
+	for i := 1; i <= 24; i++ {
+		visible[i] = line
+	}
+	env := Env{RepoDir: dir, Worktree: true, OutputCap: agent.ProgramOutputCap, VisibleHead: map[string]map[int]string{"fold": visible}}
+	for _, folds := range []int{1, 3} {
+		args := `{"files":[` + strings.Repeat(`{"path":"fold"},`, folds) + `{"path":"body"}]}`
+		var prefix strings.Builder
+		for i := 1; i <= folds; i++ {
+			fmt.Fprintf(&prefix, "=== [%d/%d] ===\nfold (lines 1-24 of 24)\n[Same as diff: head lines 1-24]\n(End of file - total 24 lines)\n", i, folds+1)
+		}
+		fmt.Fprintf(&prefix, "=== [%d/%d] ===\nbody (lines 1-10 of 10)\n", folds+1, folds+1)
+		const footer = "(End of file - total 10 lines)\n"
+		for _, delta := range []int{-8, 0, 1, 2} {
+			target := (8 << 20) + delta
+			bytes := target - prefix.Len() - len(footer) - 10*8
+			body := strings.Repeat(strings.Repeat("x", bytes/10)+"\n", 9) + strings.Repeat("y", bytes/10+bytes%10) + "\n"
+			writeFile(t, dir, "body", body)
+			out := callTool(t, env, "read_files", args)
+			if !strings.HasPrefix(out, prefix.String()[:strings.LastIndex(prefix.String(), "body (")]) || len(out) > 8<<20 || (delta <= 0 && (len(out) != target || !strings.HasSuffix(out, footer))) || strings.Contains(out, "Output capped") != (delta > 0) {
+				t.Errorf("folds=%d delta=%d got %d bytes, tail %q", folds, delta, len(out), out[max(0, len(out)-90):])
+			}
+		}
+	}
+}
+
+func TestReadFilesExactPartialError(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, "a", strings.Repeat("界", 200000))
+	writeFile(t, dir, "b", "ok\n")
+	args := `{"files":[{"path":"a"},{"path":"missing"},{"path":"b"}]}`
+	out := callTool(t, Env{RepoDir: dir, Worktree: true, OutputCap: agent.ProgramOutputCap}, "read_files", args)
+	windows := agent.BatchHeadReadWindows(json.RawMessage(args), out)
+	if !utf8.ValidString(out) || !strings.Contains(out, "[error:") || len(windows) != 2 || windows[0].Path != "a" || windows[1].Path != "b" {
+		t.Fatal("partial failure lost successful windows")
+	}
+}
+
+func TestReadFilesExactWaterFill(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, "one.go", "package demo\nfunc F() {}\n")
+	writeFile(t, dir, "empty", "")
+	writeFile(t, dir, "large", strings.Repeat(strings.Repeat("z", 120)+"\n", 80))
+	args := `{"files":[{"path":"large"},{"path":"one.go","outline":true},{"path":"empty"},{"path":"large"}]}`
+	env := Env{RepoDir: dir, Worktree: true, OutputCap: 100000}
+	full := callTool(t, env, "read_files", args)
+	env.OutputCap = len(full)
+	if got := callTool(t, env, "read_files", args); got != full {
+		t.Fatalf("exact fit lost bytes: %d vs %d", len(got), len(full))
+	}
+	env.OutputCap = 4096
+	got := callTool(t, env, "read_files", args)
+	windows := agent.BatchHeadReadWindows(json.RawMessage(args), got)
+	if len(got) > 4096 || len(windows) != 2 || windows[0].Last != windows[1].Last || strings.Count(got, "Use start_line=") != 2 || !strings.Contains(got, "func F() {}") || !strings.Contains(got, "empty (0 lines)") {
+		t.Fatalf("unfair split: %d windows, %d bytes", len(windows), len(got))
 	}
 }

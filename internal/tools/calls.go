@@ -138,7 +138,7 @@ func (p preparedRead) renderBody(limit int) string {
 	truncated := false
 	for no := p.lo; no <= p.hi; no++ {
 		if end, marker := p.foldAt(no); marker != "" {
-			if shown > 0 && used+len(marker)+readFooterReserve > limit {
+			if shown > 0 && used+len(marker)+p.reserve() > limit {
 				truncated = true
 				break
 			}
@@ -151,7 +151,7 @@ func (p preparedRead) renderBody(limit int) string {
 		text := p.lines[no-1]
 		if !p.wide {
 			text = clipLine(text)
-		} else if len(text) > limit-readFooterReserve-used {
+		} else if len(text) > limit-p.reserve()-used {
 			if shown > 0 {
 				truncated = true
 				break
@@ -160,7 +160,7 @@ func (p preparedRead) renderBody(limit int) string {
 			return fitBudget(header+fmt.Sprintf("%5d  ", no)+text[:min(len(text), limit)]+"\n", limit)
 		}
 		line := fmt.Sprintf("%5d  %s\n", no, text)
-		if shown > 0 && used+len(line)+readFooterReserve > limit {
+		if shown > 0 && used+len(line)+p.reserve() > limit {
 			truncated = true
 			break
 		}
@@ -176,18 +176,31 @@ func (p preparedRead) renderBody(limit int) string {
 	for _, n := range p.extra {
 		out.WriteString(n + "\n")
 	}
-	if p.wide {
+	if p.wide || p.batch {
 		out.WriteString(body.String())
 	} else {
 		out.WriteString(p.compactBody(body.String()))
 	}
+	out.WriteString(p.footer(last))
+	return out.String()
+}
+
+func (p preparedRead) footer(last int) string {
+	first, total := p.lo, len(p.lines)
 	switch {
 	case p.limited:
-		out.WriteString(fmt.Sprintf("Output capped. Showing lines %d-%d of %d. Use start_line=%d to continue.\n", first, last, total, last+1))
+		return fmt.Sprintf("Output capped. Showing lines %d-%d of %d. Use start_line=%d to continue.\n", first, last, total, last+1)
 	case p.atEOF:
-		out.WriteString(fmt.Sprintf("(End of file - total %d lines)\n", total))
+		return fmt.Sprintf("(End of file - total %d lines)\n", total)
 	}
-	return out.String()
+	return ""
+}
+
+func (p preparedRead) reserve() int {
+	if p.complete {
+		return 0
+	}
+	return readFooterReserve
 }
 
 func notesText(notes []string) string {
@@ -198,22 +211,23 @@ func notesText(notes []string) string {
 }
 
 type preparedRead struct {
-	wide    bool
-	visible map[int]string
-	prefix  string
-	lines   []string
-	lo      int
-	hi      int
-	atEOF   bool
-	limited bool
-	outline bool
-	notes   []string
-	extra   []string
+	batch, complete bool
+	wide            bool
+	visible         map[int]string
+	prefix          string
+	lines           []string
+	lo              int
+	hi              int
+	atEOF           bool
+	limited         bool
+	outline         bool
+	notes           []string
+	extra           []string
 }
 
 func (p preparedRead) render(limit int) string {
 	if p.outline {
-		return renderOutline(p.prefix, p.lines, p.lo, p.hi, limit, p.notes, p.extra)
+		return renderOutline(p.prefix, p.lines, p.lo, p.hi, limit, p.notes, p.extra, p.reserve())
 	}
 	return p.renderBody(limit)
 }

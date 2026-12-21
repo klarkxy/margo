@@ -70,7 +70,7 @@ func (p preparedRead) compactBody(body string) string {
 
 // Wide reads charge a visible run once, at its rendered size, before pagination.
 func (p preparedRead) foldAt(first int) (int, string) {
-	if !p.wide || len(p.visible) == 0 {
+	if (!p.wide && !p.batch) || len(p.visible) == 0 {
 		return first, ""
 	}
 	end, size := first-1, 0
@@ -80,6 +80,9 @@ func (p preparedRead) foldAt(first int) (int, string) {
 			break
 		}
 		end = no
+		if !p.wide {
+			text = clipLine(text)
+		}
 		size += len(text) + max(5, len(strconv.Itoa(no))) + 3
 	}
 	if size < 256 {

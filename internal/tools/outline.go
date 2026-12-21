@@ -158,7 +158,7 @@ func isOutlineLine(line string, allowMarkdownHeading bool) bool {
 	return false
 }
 
-func renderOutline(prefix string, lines []string, lo, hi, limit int, notes, extra []string) string {
+func renderOutline(prefix string, lines []string, lo, hi, limit int, notes, extra []string, reserve int) string {
 	total := len(lines)
 	limited := hi < total && hi-lo+1 >= defaultReadLines
 	if total == 0 {
@@ -187,7 +187,7 @@ func renderOutline(prefix string, lines []string, lo, hi, limit int, notes, extr
 	lastShown := lo - 1
 	for no, line := range outlineLines(prefix, lines, lo, hi) {
 		entry := fmt.Sprintf("%5d  %s\n", no, line)
-		if matched > 0 && used+len(entry)+readFooterReserve > limit {
+		if matched > 0 && used+len(entry)+reserve > limit {
 			truncated = true
 			break
 		}
@@ -208,18 +208,7 @@ func renderOutline(prefix string, lines []string, lo, hi, limit int, notes, extr
 	out.WriteString(extraStr)
 	out.WriteString(body.String())
 
-	switch {
-	case truncated:
-		out.WriteString(fmt.Sprintf("Output capped. Outline shown through line %d of %d. Use start_line=%d to continue.\n", lastShown, total, lastShown+1))
-	case limited && matched == 0:
-		out.WriteString(fmt.Sprintf("(No matching outline declarations in lines %d-%d of %d. Use start_line=%d to continue.)\n", lo, hi, total, hi+1))
-	case limited:
-		out.WriteString(fmt.Sprintf("(Outline: %d entries in lines %d-%d of %d. Use start_line=%d to continue.)\n", matched, lo, hi, total, hi+1))
-	case matched == 0:
-		out.WriteString(fmt.Sprintf("(No matching outline declarations in lines %d-%d of %d)\n", lo, hi, total))
-	default:
-		out.WriteString(fmt.Sprintf("(Outline: %d entries in lines %d-%d of %d)\n", matched, lo, hi, total))
-	}
+	out.WriteString(outlineFooter(lo, hi, total, matched, lastShown, limited, truncated))
 	return out.String()
 }
 
@@ -248,5 +237,20 @@ func outlineLines(prefix string, lines []string, lo, hi int) iter.Seq2[int, stri
 				return
 			}
 		}
+	}
+}
+
+func outlineFooter(lo, hi, total, matched, lastShown int, limited, truncated bool) string {
+	switch {
+	case truncated:
+		return fmt.Sprintf("Output capped. Outline shown through line %d of %d. Use start_line=%d to continue.\n", lastShown, total, lastShown+1)
+	case limited && matched == 0:
+		return fmt.Sprintf("(No matching outline declarations in lines %d-%d of %d. Use start_line=%d to continue.)\n", lo, hi, total, hi+1)
+	case limited:
+		return fmt.Sprintf("(Outline: %d entries in lines %d-%d of %d. Use start_line=%d to continue.)\n", matched, lo, hi, total, hi+1)
+	case matched == 0:
+		return fmt.Sprintf("(No matching outline declarations in lines %d-%d of %d)\n", lo, hi, total)
+	default:
+		return fmt.Sprintf("(Outline: %d entries in lines %d-%d of %d)\n", matched, lo, hi, total)
 	}
 }
