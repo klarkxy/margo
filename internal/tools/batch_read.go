@@ -107,6 +107,7 @@ func (env Env) prepareFiles(ctx context.Context, a batchRangeArgs) ([]validatedB
 					outcomes[i] = batchItemOutcome{err: fmt.Errorf("read_files worker panic: %v", r)}
 				}
 			}()
+			ctx, release := readlimit.Bind(ctx, release)
 			defer release()
 			if err := ctx.Err(); err != nil {
 				outcomes[i].err = err

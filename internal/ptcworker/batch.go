@@ -68,6 +68,7 @@ func (r *Review) execute(ctx context.Context, h Host, f frame) (json.RawMessage,
 		if err != nil {
 			return nil, err
 		}
+		ctx, release := readlimit.Bind(ctx, release)
 		defer release()
 		return r.invoke(ctx, h, f.Tool, f.Data)
 	}
@@ -101,6 +102,7 @@ func (r *Review) execute(ctx context.Context, h Host, f frame) (json.RawMessage,
 			break
 		}
 		wg.Go(func() {
+			ctx, release := readlimit.Bind(ctx, release)
 			defer release()
 			data, e := r.invoke(ctx, h, item.Tool, item.Args)
 			if e != nil {

@@ -67,3 +67,83 @@ func TestBatchReserveWithoutCache(t *testing.T) {
 		t.Fatal(paths)
 	}
 }
+
+func TestCacheCanceledPhysicalRead(t *testing.T) {
+	for _, tc := range []struct {
+		limit int
+		bound bool
+		loads int
+	}{{1, true, 2}, {2, true, 1}, {1, false, 2}} {
+		limit := tc.limit
+		synctest.Test(t, func(t *testing.T) {
+			c := newFileReadCache()
+			ctx := readlimit.WithLimit(t.Context(), limit)
+			first, cancel := context.WithCancel(ctx)
+			defer cancel()
+			blocked := make(chan struct{})
+			started := make(chan string, 5)
+			results := make(chan string, 5)
+			run := func(ctx context.Context, key string, slow bool) {
+				release, err := readlimit.Acquire(ctx)
+				if err != nil {
+					results <- err.Error()
+					return
+				}
+				if tc.bound {
+					ctx, release = readlimit.Bind(ctx, release)
+				}
+				defer release()
+				value, err := c.loadBase(ctx, key, func(context.Context) (string, error) {
+					started <- key
+					if slow {
+						<-blocked
+						return "stale", nil
+					}
+					return "fresh", nil
+				})
+				if err != nil {
+					results <- err.Error()
+					return
+				}
+				results <- value
+			}
+			go run(first, "a", true)
+			<-started
+			cancel()
+			synctest.Wait()
+			if tc.bound && len(results) != 1 {
+				t.Error("canceled waiter blocked on I/O")
+			}
+			go run(ctx, "a", false)
+			if limit == 1 {
+				go run(ctx, "b", false)
+			}
+			synctest.Wait()
+			if len(started) != 0 {
+				t.Errorf("limit %d: new physical read started while canceled loader still blocked", limit)
+			}
+			close(blocked)
+			synctest.Wait()
+			go run(ctx, "a", false)
+			synctest.Wait()
+			if len(started) != tc.loads {
+				t.Errorf("limit %d: fresh loads %d", limit, len(started))
+			}
+			canceled, fresh := 0, 0
+			close(results)
+			for v := range results {
+				switch v {
+				case context.Canceled.Error():
+					canceled++
+				case "fresh":
+					fresh++
+				default:
+					t.Errorf("unexpected result %q", v)
+				}
+			}
+			if canceled != 1 || fresh != tc.loads+1 {
+				t.Fatalf("canceled=%d fresh=%d", canceled, fresh)
+			}
+		})
+	}
+}

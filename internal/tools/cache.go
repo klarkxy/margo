@@ -14,6 +14,7 @@ type cachedHeadFile = FileBlob
 type cacheFlight[T any] struct {
 	done     chan struct{}
 	cancel   context.CancelFunc
+	retained bool
 	waiters  int
 	canceled bool
 	val      T
@@ -115,7 +116,15 @@ func loadFlight[T any](
 		readlimit.Record(ctx, true)
 		return v, nil
 	}
-	for pending := preloading[key]; pending != nil; pending = preloading[key] {
+	for {
+		pending := preloading[key]
+		// A canceled load may still be inside a non-interruptible file read.
+		if old := inflight[key]; old != nil && old.canceled {
+			pending = old.done
+		}
+		if pending == nil {
+			break
+		}
 		mu.Unlock()
 		select {
 		case <-pending:
@@ -134,7 +143,7 @@ func loadFlight[T any](
 		}
 	}
 	f := inflight[key]
-	if f != nil && !f.canceled {
+	if f != nil {
 		f.waiters++
 		mu.Unlock()
 		readlimit.Record(ctx, true)
@@ -145,10 +154,14 @@ func loadFlight[T any](
 			cancel:  cancel,
 			waiters: 1,
 		}
+		drop := readlimit.Retain(ctx)
+		f.retained = drop != nil
 		inflight[key] = f
 		mu.Unlock()
-
 		go func(flight *cacheFlight[T], lctx context.Context) {
+			if drop != nil {
+				defer drop()
+			}
 			var val T
 			var err error
 			defer func() {
@@ -179,14 +192,16 @@ func loadFlight[T any](
 	case <-ctx.Done():
 		mu.Lock()
 		f.waiters--
-		if f.waiters == 0 && !f.canceled {
+		last := f.waiters == 0 && !f.canceled
+		if last {
 			f.canceled = true
-			if inflight[key] == f {
-				delete(inflight, key)
-			}
 			f.cancel()
 		}
 		mu.Unlock()
+		// A caller with a bare permit must keep it until the physical read exits.
+		if last && !f.retained {
+			<-f.done
+		}
 		return zero, ctx.Err()
 	}
 }

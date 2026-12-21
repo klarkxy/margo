@@ -358,6 +358,7 @@ func executeOne(ctx context.Context, cfg RunConfig, call *llm.ToolUse) (part llm
 		if err != nil {
 			return toolResultPart(*call, err.Error(), true)
 		}
+		ctx, release = readlimit.Bind(ctx, release)
 		defer release()
 	}
 	started := time.Now()

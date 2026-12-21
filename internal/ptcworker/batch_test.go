@@ -72,10 +72,15 @@ func TestBatchWorkerOrderAndBudget(t *testing.T) {
 }
 
 func TestBatchSharedCapacity(t *testing.T) {
+	testSharedCapacity(t, false)
+}
+func TestBatchSharedCancellation(t *testing.T) { testSharedCapacity(t, true) }
+func testSharedCapacity(t *testing.T, timeout bool) {
 	for _, limit := range []int{1, 3} {
 		synctest.Test(t, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(readlimit.WithLimit(t.Context(), limit), time.Second)
 			defer cancel()
+			gate := make(chan struct{})
 			var active, peak, starts atomic.Int32
 			leaf := func(ctx context.Context) error {
 				starts.Add(1)
@@ -83,8 +88,12 @@ func TestBatchSharedCapacity(t *testing.T) {
 				defer active.Add(-1)
 				for old := peak.Load(); old < n && !peak.CompareAndSwap(old, n); old = peak.Load() {
 				}
-				<-ctx.Done()
-				return ctx.Err()
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-gate:
+					return nil
+				}
 			}
 			h := Host{Validate: func(context.Context, string, json.RawMessage) error { return nil }, Call: func(ctx context.Context, name string, args json.RawMessage) (json.RawMessage, error) {
 				if name == "read_files" {
@@ -94,7 +103,7 @@ func TestBatchSharedCapacity(t *testing.T) {
 					}
 					defer release()
 				}
-				return nil, leaf(ctx)
+				return []byte(`null`), leaf(ctx)
 			}}
 			var r Review
 			f := frame{Tool: "batch", Data: []byte(`[{"tool":"read_files","args":{"files":[{"path":"a"}]}},{"tool":"read_files","args":{"files":[{"path":"b"}]}},{"tool":"grep","args":{}}]`)}
@@ -110,12 +119,23 @@ func TestBatchSharedCapacity(t *testing.T) {
 				}
 				done <- err
 			}()
+			synctest.Wait()
+			if active.Load() != int32(limit) || peak.Load() != int32(limit) {
+				t.Errorf("before release: active=%d peak=%d limit=%d", active.Load(), peak.Load(), limit)
+			}
+			var want error
+			if timeout {
+				want = context.DeadlineExceeded
+				time.Sleep(time.Second)
+			} else {
+				close(gate)
+			}
 			for range 3 {
-				if err := <-done; !errors.Is(err, context.DeadlineExceeded) {
+				if err := <-done; !errors.Is(err, want) {
 					t.Fatal(err)
 				}
 			}
-			if peak.Load() != int32(limit) || starts.Load() != int32(limit) || active.Load() != 0 {
+			if peak.Load() != int32(limit) || (!timeout && starts.Load() != 7) || active.Load() != 0 {
 				t.Fatalf("peak %d starts %d active %d", peak.Load(), starts.Load(), active.Load())
 			}
 		})
