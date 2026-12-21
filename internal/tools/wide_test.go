@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/klarkxy/margo/internal/agent"
+	"github.com/klarkxy/margo/internal/layerfs"
 )
 
 func TestWideReadRetainsLongLinesAndRespectsProgramCap(t *testing.T) {
@@ -220,7 +221,7 @@ func TestSingleReadPageBoundary(t *testing.T) {
 		if tool == "read_base_file" {
 			prefix = "base version of "
 		}
-		for _, room := range []int{100, len(footer), -10} {
+		for _, room := range []int{100, len(footer), 68, -10} {
 			name := fmt.Sprintf("page%d.txt", room)
 			header := prefix + name + " (lines 1-1 of 2)\n    1  "
 			line := strings.Repeat("x", limit-room-len(header)-1-len("界")) + "界"
@@ -239,18 +240,58 @@ func TestSingleReadPageBoundary(t *testing.T) {
 				if got != header+line+"\n"+footer {
 					t.Errorf("%s room %d lost numbered first line (%d bytes)", tool, room, len(got))
 				}
+			} else if room == 68 {
+				if got != header+line+"\nUse start_line=2 to continue.\n" {
+					t.Errorf("%s lost complete line with short hint", tool)
+				}
 			} else if !strings.Contains(got, "exceeds output limit; use start_line=2") {
 				t.Errorf("%s missing oversized continuation", tool)
 			}
 			if tool == "read_file" {
 				path, lo, hi, ok := agent.HeadReadWindow(json.RawMessage(args), got)
-				if ok != (room >= len(footer)) || ok && (path != name || lo != 1 || hi != 1) {
+				if ok != (room >= 68) || ok && (path != name || lo != 1 || hi != 1) {
 					t.Errorf("room %d: wrong evidence window", room)
 				}
 			}
 			next := callTool(t, env, tool, fmt.Sprintf(`{"path":%q,"start_line":2}`, name))
 			if next != prefix+name+" (lines 2-2 of 2)\n    2  "+tail+"\n(End of file - total 2 lines)\n" {
 				t.Errorf("%s room %d lost second page", tool, room)
+			}
+		}
+	}
+}
+
+func TestOversizeDependencyProvenance(t *testing.T) {
+	dir := initRepo(t)
+	main := t.TempDir()
+	const rel = "node_modules/pkg/index.js"
+	text := strings.Repeat("x", (8<<20)+512) + "\ntail\n"
+	writeFile(t, dir, rel, text)
+	gitRun(t, dir, "add", "-f", rel)
+	gitRun(t, dir, "commit", "-m", "dependency")
+	base := strings.TrimSpace(gitRun(t, dir, "rev-parse", "HEAD"))
+	gitRun(t, dir, "rm", "-f", rel)
+	gitRun(t, dir, "commit", "-m", "remove dependency")
+	head := strings.TrimSpace(gitRun(t, dir, "rev-parse", "HEAD"))
+	writeFile(t, main, rel, text)
+	for _, local := range []bool{false, true} {
+		env := Env{RepoDir: dir, MainDir: main, Base: base, OutputCap: agent.ProgramOutputCap}.WithReadCache()
+		origin := "[dependency fallback: committed base " + base + "]"
+		if local {
+			origin = "[dependency fallback: local installation]"
+			env.Snapshot = &layerfs.Snapshot{Backend: "layerfs-strict", GitDir: dir, BaseSHA: base, HeadSHA: head, Base: "base", Head: "head", Client: layerStub(func([]string) (string, error) { return "", &layerfs.Error{Code: "NotFound"} })}
+		}
+		for _, name := range []string{"read_file", "read_files"} {
+			args := `{"path":"node_modules/pkg/index.js","start_line":0}`
+			if name == "read_files" {
+				args = `{"files":[` + args + `]}`
+			}
+			out := callTool(t, env, name, args)
+			if len(out) > 8<<20 || !utf8.ValidString(out) || !strings.Contains(out, "[adjusted: start_line 0 -> 1]\n") || !strings.Contains(out, origin+"\n    1  x") || !strings.Contains(out, "exceeds output limit; use start_line=2") {
+				t.Errorf("%s local=%t: %q", name, local, out[:min(240, len(out))])
+			}
+			if _, _, _, ok := agent.HeadReadWindow(json.RawMessage(args), out); ok || len(agent.BatchHeadReadWindows(json.RawMessage(args), out)) != 0 {
+				t.Fatal("fragment recorded as evidence")
 			}
 		}
 	}

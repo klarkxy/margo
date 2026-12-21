@@ -122,11 +122,10 @@ func (p preparedRead) renderBody(limit int) string {
 		out.WriteString("(End of file - total 0 lines)\n")
 		return out.String()
 	}
-	fixed := out.Len()
-	for _, n := range p.extra {
-		fixed += len(n) + 1
-	}
+	extra := notesText(p.extra)
+	fixed := out.Len() + len(extra)
 	var body strings.Builder
+	var shortFooter string
 	last := p.lo - 1
 	for no := p.lo; no <= p.hi; no++ {
 		end, marker := p.foldAt(no)
@@ -142,13 +141,22 @@ func (p preparedRead) renderBody(limit int) string {
 		if !p.complete {
 			candidate := p
 			candidate.limited = end < p.hi || p.limited
-			if fixed+body.Len()+width+len(p.header(end))+len(candidate.footer(end)) > limit {
-				if last < p.lo {
-					header := fmt.Sprintf("%s [line %d exceeds output limit; use start_line=%d to continue]\n", p.prefix, no, end+1)
-					return fitBudget(header+fmt.Sprintf("%5d  ", no)+text[:min(len(text), limit)]+"\n", limit)
+			room := limit - fixed - body.Len() - width - len(p.header(end))
+			if room < len(candidate.footer(end)) {
+				if last >= p.lo {
+					p.limited = true
+					break
 				}
-				p.limited = true
-				break
+				// Keep the numbered first line when only the verbose continuation is too long.
+				shortFooter = fmt.Sprintf("Use start_line=%d to continue.\n", end+1)
+				if !candidate.limited || len(shortFooter) > room {
+					fmt.Fprintf(&out, "%s [line %d exceeds output limit; use start_line=%d to continue]\n", p.prefix, no, end+1)
+					out.WriteString(extra)
+					fmt.Fprintf(&out, "%5d  ", no)
+					out.WriteString(text[:min(len(text), max(0, limit-out.Len()))])
+					out.WriteByte('\n')
+					return fitBudget(out.String(), limit)
+				}
 			}
 		}
 		if marker != "" {
@@ -159,18 +167,23 @@ func (p preparedRead) renderBody(limit int) string {
 			body.WriteByte('\n')
 		}
 		last = end
+		if shortFooter != "" {
+			break
+		}
 		no = end
 	}
 	out.WriteString(p.header(last))
-	for _, n := range p.extra {
-		out.WriteString(n + "\n")
-	}
+	out.WriteString(extra)
 	if p.wide || p.batch {
 		out.WriteString(body.String())
 	} else {
 		out.WriteString(p.compactBody(body.String()))
 	}
-	out.WriteString(p.footer(last))
+	if shortFooter != "" {
+		out.WriteString(shortFooter)
+	} else {
+		out.WriteString(p.footer(last))
+	}
 	return out.String()
 }
 
