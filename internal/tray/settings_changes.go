@@ -271,7 +271,7 @@ func (m *Model) configChange(key string, b *configForm) draftChange {
 		return group("cfgModelOverrides", b.Models, f.Models, func() { f.Models = b.Models })
 	case "routes":
 		return group("routesTab", b.Routes, f.Routes, func() {
-			if m.canUndoRouteMove() {
+			if m.canUndoRouteMove() && m.routeMove.origin == m.routePreviewOrigin() {
 				m.routePreviewState = m.routeMove.before
 			}
 			f.Routes = b.Routes

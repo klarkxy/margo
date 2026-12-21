@@ -141,3 +141,80 @@ func TestRepoExceptionsContextAndPreview(t *testing.T) {
 		}
 	})
 }
+
+func TestRouteMoveAcrossRepositoryVisits(t *testing.T) {
+	for _, action := range []string{"undo", "different repository", "edit", "discard", "new generation"} {
+		t.Run(action, func(t *testing.T) {
+			const repo = "klarkxy/margo"
+			cfg := store.DefaultConfig()
+			cfg.Model = "global"
+			cfg.Routes = []store.RouteConfig{{Name: "first", Model: "first"}, {Name: "second", Model: "second"}}
+			m, _ := discoveryT10Fixture(t, cfg, discoveryF58(false))
+			m.repoQuery = "margo"
+			m.SetExpanded("inventory:"+repo, true)
+			v := ui.NewTester(m.View, 1164, 1700)
+			v.Frame()
+			click := func(key string) {
+				t.Helper()
+				if err := v.Click(m.Text(key)); err != nil {
+					t.Fatal(err)
+				}
+				v.Frame()
+			}
+			click("pickerEditRoutes")
+			m.runPreviewAuthor = "alice"
+			v.Frame()
+			clickAccessByName(t, v, m.Text("poolMoveUp")+" #2")
+			if !v.HasText(m.Text("routeUndoMove")) {
+				t.Fatal("move missing")
+			}
+			click("repoBackToList")
+			switch action {
+			case "different repository":
+				m.openRepoList("klarkxy/archive-01")
+				m.inventoryFilter = inventoryAll
+				m.SetExpanded("inventory:klarkxy/archive-01", true)
+			case "edit":
+				m.cfgForm.Routes[0].Effort = "high"
+				m.stageConfigEdit()
+			case "discard":
+				if err := m.prepareConfigReload()(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				m.syncConfigFormUI()
+				if m.cfgDirty || !reflect.DeepEqual(m.cfgForm.Routes, cfg.Routes) {
+					t.Fatal("discard failed")
+				}
+			case "new generation":
+				m.cfgFormGen++
+			}
+			v.Frame()
+			click("pickerEditRoutes")
+			if action == "different repository" {
+				click("routeUndoMove")
+				if m.runPreviewRepo != "klarkxy/archive-01" || m.runPreviewAuthor != "" || !reflect.DeepEqual(m.cfgForm.Routes, cfg.Routes) {
+					t.Fatal("undo replaced another repository's sample")
+				}
+				return
+			}
+			if action != "undo" {
+				if v.HasText(m.Text("routeUndoMove")) || m.canUndoRouteMove() {
+					t.Fatal("expired move revived")
+				}
+				return
+			}
+			if m.cfgForm.Routes[0].Name != "second" || !v.HasText(m.Text("routeUndoMove")) {
+				t.Fatal("return lost pending move")
+			}
+			click("routeUndoMove")
+			if m.cfgDirty || !reflect.DeepEqual(m.cfgForm.Routes, cfg.Routes) || m.runPreviewAuthor != "alice" {
+				t.Fatal("undo lost order or sample")
+			}
+			click("repoBackToList")
+			click("pickerEditRoutes")
+			if v.HasText(m.Text("routeUndoMove")) {
+				t.Fatal("consumed move revived")
+			}
+		})
+	}
+}

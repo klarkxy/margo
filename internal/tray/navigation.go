@@ -185,7 +185,6 @@ func (m *Model) openRepoSettings(name string, tab int) {
 		}
 	}
 	if tab == reposRoutes && name != "" {
-		m.routeMove = routeReorder{}
 		m.routePreviewState = routePreviewState{runPreviewRepo: name, previewOpen: true}
 	}
 	m.repoTab = tab

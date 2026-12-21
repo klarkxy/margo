@@ -620,7 +620,6 @@ func (m *Model) reposPage(c *ui.Context) {
 		if m.repoTab == reposList {
 			m.repoReturn, m.repoResume = nil, back
 			m.routePreviewState = back.preview
-			m.routeMove = routeReorder{}
 			m.repoQuery, m.repoShortcutQuery, m.inventoryFilter = back.query, back.shortcut, back.filter
 		}
 	}

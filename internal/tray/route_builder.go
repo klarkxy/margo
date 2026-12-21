@@ -231,6 +231,7 @@ func (m *Model) routeConditions(c *ui.Context, key string, r *store.RouteConfig,
 
 type routeReorder struct {
 	before           routePreviewState
+	origin           string
 	from, to         int
 	generation, edit uint64
 }
@@ -248,7 +249,7 @@ func (m *Model) moveRoute(from, to int) {
 	m.cfgForm.swapRoutes(from, to)
 	m.clearIndexedRouteEditors()
 	m.stageConfigEdit()
-	m.routeMove = routeReorder{before: m.routePreviewState, from: from, to: to, generation: m.cfgFormGen, edit: m.cfgEditRev}
+	m.routeMove = routeReorder{origin: m.routePreviewOrigin(), before: m.routePreviewState, from: from, to: to, generation: m.cfgFormGen, edit: m.cfgEditRev}
 	m.previewOpen = true
 	// Seed only an empty simulator. Never replace a manually entered sample.
 	if m.runPreviewRepo == "" && m.runPreviewAuthor == "" && m.runPreviewRoleIdx == 0 {
@@ -270,6 +271,13 @@ func (m *Model) moveRoute(from, to int) {
 	}
 }
 
+func (m *Model) routePreviewOrigin() string {
+	if m.repoReturn != nil {
+		return store.RepoKey(m.repoReturn.name)
+	}
+	return ""
+}
+
 func (m *Model) canUndoRouteMove() bool {
 	move := m.routeMove
 	return move.from != move.to && move.generation == m.cfgFormGen && move.edit == m.cfgEditRev && max(move.from, move.to) < len(m.cfgForm.Routes)
@@ -285,7 +293,9 @@ func (m *Model) routeMoveControls(c *ui.Context, colors palette) {
 		if uiButtonSmall(c, m.Text("routeUndoMove"), btnSecondary).Clicked() {
 			m.cfgForm.swapRoutes(move.from, move.to)
 			m.clearIndexedRouteEditors()
-			m.routePreviewState = move.before
+			if move.origin == m.routePreviewOrigin() {
+				m.routePreviewState = move.before
+			}
 			m.routeMove = routeReorder{}
 			m.stageConfigEdit()
 		}
