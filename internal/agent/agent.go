@@ -327,7 +327,13 @@ func executeOne(ctx context.Context, cfg RunConfig, call *llm.ToolUse) (part llm
 		return toolResultPart(*call, fmt.Sprintf("invalid arguments: %v", err), true)
 	}
 	started := time.Now()
-	out, err := tool.Call(ctx, call.Args)
+	var out string
+	var err error
+	if store, ok := tool.(*OutputStore); ok {
+		out, err = store.readPage(ctx, call.Args, cfg.outputLimit())
+	} else {
+		out, err = tool.Call(ctx, call.Args)
+	}
 	perf.JobFrom(ctx).AddTool(time.Since(started))
 	if err != nil {
 		return toolResultPart(*call, err.Error(), true)

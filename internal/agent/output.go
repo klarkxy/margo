@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"strings"
@@ -20,7 +19,6 @@ const (
 	ProgramOutputCap = 8 << 20
 	ModelOutputCap   = 64 << 10
 	maxToolResult    = 16 << 20
-	pageBytes        = ModelOutputCap - 128
 )
 
 // OutputStore owns only results produced by this review. Model input never becomes a path.
@@ -32,7 +30,7 @@ type OutputStore struct {
 func (*OutputStore) Name() string   { return "read_result" }
 func (*OutputStore) ReadOnly() bool { return true }
 func (*OutputStore) Description() string {
-	return "Read a saved tool result from this review. Start at byte offset 0 and follow next_offset for further pages."
+	return "Read a saved tool result from this review. Start at byte offset 0. Returns JSON with body and next_offset (byte offset or null at EOF)."
 }
 func (*OutputStore) Schema() json.RawMessage {
 	return json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string"},"offset":{"type":"integer","minimum":0}}}`)
@@ -65,6 +63,10 @@ func (s *OutputStore) save(ctx context.Context, text string) string {
 }
 
 func (s *OutputStore) Call(ctx context.Context, raw json.RawMessage) (string, error) {
+	return s.readPage(ctx, raw, ModelOutputCap)
+}
+
+func (s *OutputStore) readPage(ctx context.Context, raw json.RawMessage, limit int) (string, error) {
 	var a struct {
 		ID     string `json:"id"`
 		Offset int64  `json:"offset"`
@@ -88,7 +90,7 @@ func (s *OutputStore) Call(ctx context.Context, raw json.RawMessage) (string, er
 	if a.Offset < 0 || a.Offset >= maxToolResult {
 		return "", errors.New("invalid byte offset")
 	}
-	buf := make([]byte, pageBytes+1)
+	buf := make([]byte, limit+1)
 	n, err := f.ReadAt(buf, a.Offset)
 	if err != nil && err != io.EOF {
 		return "", unavailable
@@ -100,11 +102,34 @@ func (s *OutputStore) Call(ctx context.Context, raw json.RawMessage) (string, er
 		return "", err
 	}
 	text := string(buf[:n])
-	if n <= pageBytes {
-		return text, nil
+	// JSON escaping can expand the body. Fit the serialized envelope before advancing the source cursor.
+	const envelope = len(`{"body":"","next_offset":16777216}`)
+	size := max(1, limit-envelope)
+	for end := trimIncompleteUTF8(text, min(size, n)); end > 0; end = trimIncompleteUTF8(text, end/2) {
+		page := struct {
+			Body string `json:"body"`
+			Next *int64 `json:"next_offset"`
+		}{Body: text[:end]}
+		if end < n {
+			next := a.Offset + int64(end)
+			page.Next = &next
+		}
+		encoded, err := json.Marshal(page)
+		if err != nil {
+			return "", err
+		}
+		if len(encoded) <= limit {
+			return string(encoded), nil
+		}
 	}
-	end := trimIncompleteUTF8(text, pageBytes)
-	return text[:end] + fmt.Sprintf("\n[next_offset=%d]", a.Offset+int64(end)), nil
+	return "", errors.New("output budget too small for a result page")
+}
+
+func (cfg RunConfig) outputLimit() int {
+	if cfg.ToolOutputCap <= 0 {
+		return ModelOutputCap
+	}
+	return min(cfg.ToolOutputCap, ModelOutputCap)
 }
 
 func modelOutput(ctx context.Context, cfg RunConfig, call *llm.ToolUse, out string) llm.Part {
@@ -124,10 +149,7 @@ func modelOutput(ctx context.Context, cfg RunConfig, call *llm.ToolUse, out stri
 	if len(out) > ProgramOutputCap {
 		out = compactText(out, ProgramOutputCap)
 	}
-	limit := cfg.ToolOutputCap
-	if limit <= 0 || limit > ModelOutputCap {
-		limit = ModelOutputCap
-	}
+	limit := cfg.outputLimit()
 	if len(out) <= limit {
 		return toolResultPart(*call, out, false)
 	}

@@ -15,7 +15,8 @@ import (
 func TestOutputHistoryAndReadback(t *testing.T) {
 	store := &OutputStore{Dir: t.TempDir()}
 	defer store.Close()
-	full := "first" + strings.Repeat("界", 50000) + "last"
+	const marker = "\n[next_offset=123]"
+	full := "first界" + strings.Repeat("界\"\n<\\"+marker, 6500) + marker
 	stream := &fakeStreamer{responses: [][]llm.Event{toolEvents("large", "{}"), textEvents("done", "stop")}}
 	cfg := runCfg()
 	cfg.Tools = []Tool{stubTool{"large", full}, store}
@@ -25,28 +26,44 @@ func TestOutputHistoryAndReadback(t *testing.T) {
 	}
 	history := result.Messages[2].Parts[0].ToolResult.Content
 	preview, hint, ok := strings.Cut(history, "\n[read_result id=")
-	if !ok || len(history) > 65536 || !strings.HasPrefix(preview, "first") || !strings.HasSuffix(preview, "last") {
+	if !ok || len(history) > 65536 || !strings.HasPrefix(preview, "first") || !strings.HasSuffix(preview, marker) {
 		t.Fatalf("invalid preview (%d bytes)", len(history))
 	}
 	id, _, _ := strings.Cut(hint, " ")
-	var got strings.Builder
-	for offset := 0; ; {
-		raw, _ := json.Marshal(map[string]any{"id": id, "offset": offset})
-		page := executeOne(t.Context(), cfg, &llm.ToolUse{ID: "page", Name: "read_result", Args: raw}).ToolResult
-		if page.IsError || len(page.Content) > 65536 || !utf8.ValidString(page.Content) {
-			t.Fatal("invalid result page")
+	for _, limit := range []int{65536, 2048} {
+		cfg.ToolOutputCap = limit
+		var got strings.Builder
+		middleMarker := false
+		for offset := 0; ; {
+			raw, _ := json.Marshal(map[string]any{"id": id, "offset": offset})
+			page := executeOne(t.Context(), cfg, &llm.ToolUse{ID: "page", Name: "read_result", Args: raw}).ToolResult
+			if page.IsError || len(page.Content) > limit || !utf8.ValidString(page.Content) {
+				t.Fatal("invalid result page")
+			}
+			var frame struct {
+				Body string          `json:"body"`
+				Next json.RawMessage `json:"next_offset"`
+			}
+			if err := json.Unmarshal([]byte(page.Content), &frame); err != nil || len(frame.Body) == 0 {
+				t.Fatalf("invalid page envelope: %v", err)
+			}
+			got.WriteString(frame.Body)
+			if string(frame.Next) == "null" {
+				if !strings.HasSuffix(frame.Body, marker) {
+					t.Fatal("missing literal cursor at EOF")
+				}
+				break
+			}
+			if offset > 0 && strings.Contains(frame.Body, marker) {
+				middleMarker = true
+			}
+			if err := json.Unmarshal(frame.Next, &offset); err != nil || offset != got.Len() || offset >= len(full) {
+				t.Fatal("invalid byte cursor")
+			}
 		}
-		body, next, more := strings.Cut(page.Content, "\n[next_offset=")
-		got.WriteString(body)
-		if !more {
-			break
+		if !middleMarker || got.String() != full {
+			t.Fatal("readback lost data")
 		}
-		if _, err := fmt.Sscanf(next, "%d]", &offset); err != nil || offset != got.Len() || len(body) == 0 {
-			t.Fatal("page did not advance")
-		}
-	}
-	if got.String() != full {
-		t.Fatal("readback lost data")
 	}
 	for _, args := range []string{fmt.Sprintf(`{"id":%q,"offset":6}`, id), `{"id":"../../anything"}`, fmt.Sprintf(`{"id":%q,"offset":-1}`, id)} {
 		if _, err := store.Call(t.Context(), json.RawMessage(args)); err == nil {
