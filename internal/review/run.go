@@ -380,6 +380,12 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		if recheck.failure != nil {
 			result.Failures = append(result.Failures, *recheck.failure)
 		}
+	} else if missingModelEndpoint(err) && len(opts.Input.Prior) > 0 {
+		// Warmup can stop before afterWarm. Restore completed work without starting a new recheck.
+		if saved, report, ok := cp.recheckState(); ok {
+			result.Rechecks = saved
+			result.Agents = append(result.Agents, report)
+		}
 	}
 	writeFailures := func() {
 		if len(result.Failures) > 0 || artifacts.Debug {
