@@ -1,0 +1,213 @@
+package agent
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/ptc"
+	"github.com/klarkxy/margo/internal/ptcworker"
+	"github.com/klarkxy/margo/internal/structured"
+)
+
+const (
+	ptcReadLimit  = 1 << 20
+	ptcEmitLimit  = 1 << 20
+	ptcRoundLimit = 8 << 20
+)
+
+// A registered worker must return snapshots, never pre-rendered tool text.
+type ptcExecutor interface {
+	Tool
+	ExecutePTC(context.Context, json.RawMessage, ptcworker.Host) (ptc.Result, error)
+}
+
+func (cfg RunConfig) executePTC(ctx context.Context, call *llm.ToolUse, remaining *int) (part llm.Part) {
+	defer func() {
+		if recover() != nil {
+			part = toolResultPart(*call, "PTC execution failed", true)
+		}
+	}()
+	executor, ok := findTool(cfg.Tools, call.Name).(ptcExecutor)
+	if !ok || structured.Validate(call.Args, executor.Schema()) != nil {
+		return toolResultPart(*call, "PTC unavailable or invalid arguments", true)
+	}
+	if *remaining <= 0 {
+		return toolResultPart(*call, "PTC round budget exceeded", true)
+	}
+	d := cfg.NewPTCDelivery()
+	d.remaining = remaining
+	result, err := executor.ExecutePTC(ctx, call.Args, d.Host())
+	return d.Finish(ctx, call.ID, result, err)
+}
+
+// PTCDelivery belongs to one synchronous worker invocation. Only snapshots
+// returned by its own host can supply provenance for an explicit emit.
+type PTCDelivery struct {
+	cfg                          RunConfig
+	sources                      map[string][]ReadWindow
+	remaining                    *int
+	reads, incomplete, truncated int
+	finished                     bool
+}
+
+func (cfg RunConfig) NewPTCDelivery() *PTCDelivery {
+	budget := ptcRoundLimit
+	return &PTCDelivery{cfg: cfg, remaining: &budget, sources: make(map[string][]ReadWindow)}
+}
+
+func (d *PTCDelivery) Host() ptcworker.Host {
+	cfg := d.cfg
+	cfg.ToolOutputCap = ptcReadLimit
+	host := cfg.PTCHost()
+	read := host.Call
+	host.Call = func(ctx context.Context, name string, args json.RawMessage) (json.RawMessage, error) {
+		if d.finished || *d.remaining <= 0 {
+			d.incomplete++
+			return nil, errors.New("PTC read budget exhausted")
+		}
+		data, err := read(ctx, name, args)
+		if err != nil {
+			d.incomplete++
+			return nil, err
+		}
+		if len(data) > *d.remaining || !ptcText(data) {
+			d.incomplete++
+			return nil, errors.New("PTC read unavailable")
+		}
+		*d.remaining -= len(data)
+		d.observe(name, data)
+		return data, nil
+	}
+	return host
+}
+
+// Skip escaped backslashes so source containing a literal \u0000 remains readable.
+func ptcText(raw []byte) bool {
+	if !utf8.Valid(raw) || !json.Valid(raw) {
+		return false
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == '\\' {
+			if bytes.HasPrefix(raw[i:], []byte(`\u0000`)) {
+				return false
+			}
+			i++
+		}
+	}
+	return true
+}
+
+type ptcBlock struct {
+	OK                        bool
+	Version, Path, Kind, Text string
+	First                     int  `json:"start_line"`
+	Last                      int  `json:"end_line"`
+	Clipped                   bool `json:"text_clipped"`
+}
+
+func (d *PTCDelivery) observe(name string, data json.RawMessage) {
+	var page struct {
+		Items     []json.RawMessage
+		Truncated bool
+	}
+	if json.Unmarshal(data, &page) != nil {
+		d.incomplete++
+		return
+	}
+	if page.Truncated {
+		d.truncated++
+	}
+	if name != "read_file" && name != "read_files" && name != "read_base_file" {
+		d.reads++
+		return
+	}
+	var windows []ReadWindow
+	pos := 0
+	for _, raw := range page.Items {
+		var b ptcBlock
+		if json.Unmarshal(raw, &b) != nil || !b.OK {
+			d.incomplete++
+			continue
+		}
+		d.reads++
+		start := bytes.Index(data[pos:], raw) + pos
+		pos = start + len(raw)
+		if name == "read_base_file" || b.Version != "head" || b.Kind != "source" || b.Clipped || b.Path == "" || b.First < 1 || b.Last-b.First != strings.Count(b.Text, "\n") {
+			continue
+		}
+		// Use encoded byte offsets, including escapes. A page seam inside a
+		// multibyte line or JSON escape must not complete that line early.
+		const key = `"text":"`
+		at := bytes.Index(raw, []byte(key))
+		if at < 0 {
+			continue
+		}
+		offset := start + at + len(key)
+		bounds := []int{offset}
+		for line := range strings.SplitSeq(b.Text, "\n") {
+			encoded, _ := json.Marshal(line)
+			offset += len(encoded) // Two quotes cost the same as the escaped LF or final quote and comma.
+			bounds = append(bounds, offset)
+		}
+		windows = append(windows, ReadWindow{Path: b.Path, First: b.First, Bounds: bounds})
+	}
+	if len(windows) > 0 {
+		d.sources[string(data)] = windows
+	}
+}
+
+// Finish accepts only a worker result, never the script, store or debug log.
+func (d *PTCDelivery) Finish(ctx context.Context, id string, result ptc.Result, runErr error) llm.Part {
+	call := llm.ToolUse{Name: "run_code", ID: id}
+	coverage := fmt.Sprintf("[host reads=%d incomplete=%d truncated=%d partial=%t]", d.reads, d.incomplete, d.truncated, result.Partial || d.incomplete > 0 || d.truncated > 0 || runErr != nil)
+	fail := func(reason string) llm.Part { return toolResultPart(call, coverage+" "+reason, true) }
+	if d.finished {
+		return fail("PTC result already delivered")
+	}
+	d.finished = true
+	if runErr != nil || ctx.Err() != nil {
+		return fail("PTC execution failed; retry with a smaller read")
+	}
+	if len(result.Emits) == 0 {
+		return fail("PTC requires an explicit emit")
+	}
+	var out strings.Builder
+	out.WriteString(coverage + " Use native read_file for unverified evidence.\n")
+	var windows []ReadWindow
+	emitted := 0
+	for _, raw := range result.Emits {
+		if len(raw) > ptcEmitLimit-emitted || len(raw)+1 > *d.remaining-out.Len() {
+			return fail("PTC output budget exceeded")
+		}
+		if !ptcText(raw) {
+			return fail("invalid or binary PTC output omitted")
+		}
+		emitted += len(raw)
+		for _, w := range d.sources[string(raw)] {
+			bounds := make([]int, len(w.Bounds))
+			for i, n := range w.Bounds {
+				bounds[i] = out.Len() + n
+			}
+			w.Bounds = bounds
+			windows = append(windows, w)
+		}
+		out.Write(raw)
+		out.WriteByte('\n')
+	}
+	*d.remaining -= out.Len()
+	text := out.String()
+	part := modelOutputWithWindows(ctx, d.cfg, &call, text, windows)
+	if len(windows) > 0 && d.cfg.OnReadPage != nil && !part.ToolResult.IsError && part.ToolResult.Content == text {
+		if store, ok := findTool(d.cfg.Tools, "read_result").(*OutputStore); ok && store.Head != "" {
+			d.cfg.OnReadPage(ReadPage{ID: rand.Text(), Head: store.Head, End: len(text), Windows: windows})
+		}
+	}
+	return part
+}

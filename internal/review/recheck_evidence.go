@@ -138,6 +138,14 @@ func (r *recheckFileReader) seedFromResumedTurnCheckpoint(ctx context.Context, c
 	}
 }
 
+func (r *recheckFileReader) ReadJSON(ctx context.Context, raw json.RawMessage, cap int) (json.RawMessage, error) {
+	return agent.StructuredRead(ctx, r.Tool, raw, cap)
+}
+
+func (r *recheckBatchFileReader) ReadJSON(ctx context.Context, raw json.RawMessage, cap int) (json.RawMessage, error) {
+	return agent.StructuredRead(ctx, r.Tool, raw, cap)
+}
+
 func (r *recheckFileReader) ReadOnly() bool {
 	t, ok := r.Tool.(interface{ ReadOnly() bool })
 	return ok && t.ReadOnly()

@@ -201,12 +201,19 @@ func Run(ctx context.Context, client Streamer, cfg RunConfig, initial []llm.Part
 		assistant, usage, stopReason := assembleAssistant(events)
 		deltaUsage.Add(usage)
 		lastPromptTokens := usage.UncachedInput + usage.CacheRead + usage.CacheWrite
+		calls := toolUses(assistant)
+		for i, call := range calls {
+			if call.Name == "run_code" {
+				original := *call
+				calls[i] = &original
+				call.Args = json.RawMessage(`{}`)
+			}
+		}
 		log(cfg.Logger, "stream_result", map[string]any{"turn": turn, "assistant": assistant, "usage": usage})
 		messages = append(messages, assistant)
 		if limitReminderActive {
 			limitReminderActive = false
 		}
-		calls := toolUses(assistant)
 		if len(calls) == 0 {
 			text := strings.TrimSpace(assistantText(assistant))
 			log(cfg.Logger, "final", map[string]any{"turn": turn, "text": text})
@@ -297,11 +304,16 @@ func toolUses(m llm.Message) []*llm.ToolUse {
 const maxParallelToolCalls = 4
 
 func executeCalls(ctx context.Context, cfg RunConfig, messages []llm.Message, calls []*llm.ToolUse) []llm.Part {
+	remaining := ptcRoundLimit
 	priorReads := collectContextReads(messages)
 	results := make([]llm.Part, len(calls))
 	scheduleCalls(cfg.Tools, calls, func(i int) {
 		if err := ctx.Err(); err != nil {
 			results[i] = toolResultPart(*calls[i], err.Error(), true)
+			return
+		}
+		if calls[i].Name == "run_code" {
+			results[i] = cfg.executePTC(ctx, calls[i], &remaining)
 			return
 		}
 		results[i] = executeOne(ctx, cfg, calls[i])

@@ -18,6 +18,15 @@ type structuredReadTool interface {
 	ReadJSON(context.Context, json.RawMessage, int) (json.RawMessage, error)
 }
 
+// StructuredRead forwards a wrapped tool without invoking its native evidence tracker.
+func StructuredRead(ctx context.Context, tool Tool, raw json.RawMessage, limit int) (json.RawMessage, error) {
+	t, ok := tool.(structuredReadTool)
+	if !ok {
+		return nil, errors.New("read tool unavailable")
+	}
+	return t.ReadJSON(ctx, raw, limit)
+}
+
 // PTCHost binds only the read capabilities of this invocation. Call also
 // validates independently so a caller cannot skip the worker's preflight.
 func (cfg RunConfig) PTCHost() ptcworker.Host {

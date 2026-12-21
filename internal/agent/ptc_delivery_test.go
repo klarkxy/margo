@@ -1,0 +1,153 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+	"unicode/utf8"
+
+	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/ptc"
+	"github.com/klarkxy/margo/internal/ptcworker"
+)
+
+type deliveryRead struct{ stubTool }
+
+func (r deliveryRead) ReadJSON(context.Context, json.RawMessage, int) (json.RawMessage, error) {
+	return json.RawMessage(r.out), nil
+}
+
+type deliveryWorker struct{ stubTool }
+
+func (w deliveryWorker) ExecutePTC(ctx context.Context, args json.RawMessage, h ptcworker.Host) (ptc.Result, error) {
+	var req ptc.Request
+	if err := json.Unmarshal(args, &req); err != nil {
+		return ptc.Result{}, err
+	}
+	if req.Code == "panic" {
+		panic("private stack")
+	}
+	if req.Code == "error" {
+		return ptc.Result{}, errors.New("private stack")
+	}
+	result, err := ptc.Run(req, func(name string, a json.RawMessage) (json.RawMessage, error) { return h.Call(ctx, name, a) })
+	if err != nil {
+		return ptc.Result{}, err
+	}
+	return result, nil
+}
+
+func TestPTCHistory(t *testing.T) {
+	cfg := runCfg()
+	cfg.Tools = []Tool{deliveryWorker{stubTool{"run_code", "private bypass"}}, deliveryRead{stubTool{"grep", `{"items":["private child"],"truncated":true}`}}}
+	for _, script := range []string{`store("x","private store");emit(grep({}).items.length)`, "error", "panic"} {
+		args, _ := json.Marshal(ptc.Request{Code: script})
+		stream := &fakeStreamer{responses: [][]llm.Event{toolEvents("run_code", string(args)), textEvents("done", "stop")}}
+		var cp TurnCheckpoint
+		cfg.OnCheckpoint = func(c TurnCheckpoint) { cp = c }
+		res, err := Run(t.Context(), stream, cfg, []llm.Part{{Kind: llm.PartText, Text: "task"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, messages := range [][]llm.Message{res.Messages, cp.Messages, stream.requests[1].Messages} {
+			data, err := json.Marshal(messages)
+			if err != nil || strings.Contains(string(data), "private") || strings.Contains(string(data), `"code"`) {
+				t.Fatalf("leaked history %s %v", data, err)
+			}
+		}
+		got := res.Messages[2].Parts[0].ToolResult
+		if script == "error" || script == "panic" {
+			if !got.IsError {
+				t.Fatal(got)
+			}
+			continue
+		}
+		if got.IsError || !strings.Contains(got.Content, "reads=1 incomplete=0 truncated=1") || !strings.HasSuffix(got.Content, "\n1\n") {
+			t.Fatal(got)
+		}
+	}
+}
+
+func TestPTCOutputLimits(t *testing.T) {
+	store := &OutputStore{Dir: t.TempDir(), Head: "head"}
+	defer store.Close()
+	cfg := RunConfig{Tools: []Tool{store}, ToolOutputCap: 256}
+	literal := cfg.NewPTCDelivery().Finish(t.Context(), "literal", ptc.Result{Emits: []json.RawMessage{json.RawMessage(`"\\u0000"`)}}, nil).ToolResult
+	if literal.IsError || !strings.Contains(literal.Content, "reads=0 ") || len(store.Sources()) != 0 {
+		t.Fatal(literal)
+	}
+	large, _ := json.Marshal(strings.Repeat("界", 180000))
+	for _, emits := range [][]json.RawMessage{nil, {large, large}, {json.RawMessage(`"a\u0000b"`)}, {{'"', 0xff, '"'}}, {json.RawMessage(`{`)}} {
+		got := cfg.NewPTCDelivery().Finish(t.Context(), "id", ptc.Result{Emits: emits}, nil).ToolResult
+		if !got.IsError || len(store.Sources()) != 0 {
+			t.Fatal(got)
+		}
+	}
+	payload := ptc.Result{Emits: []json.RawMessage{large}}
+	for _, tools := range [][]Tool{nil, {&OutputStore{}}, {store}} {
+		cfg.Tools = tools
+		got := cfg.NewPTCDelivery().Finish(t.Context(), "id", payload, nil).ToolResult
+		if got.IsError || !utf8.ValidString(got.Content) || len(got.Content) > 256 || !strings.Contains(got.Content, "[compacted]") {
+			t.Fatal(got)
+		}
+		if len(tools) == 0 && strings.Contains(got.Content, "read_result id=") {
+			t.Fatal(got)
+		}
+		if len(tools) > 0 && tools[0] != store && !strings.Contains(got.Content, "save failed") {
+			t.Fatal(got)
+		}
+	}
+	if len(store.Sources()) != 1 {
+		t.Fatal(store.Sources())
+	}
+	for id := range store.Sources() {
+		store.Close()
+		if _, err := store.Call(t.Context(), json.RawMessage(`{"id":"`+id+`"}`)); err == nil {
+			t.Fatal("expired page")
+		}
+	}
+}
+
+func TestPTCRoundBudget(t *testing.T) {
+	cfg := RunConfig{Tools: []Tool{deliveryWorker{stubTool{name: "run_code"}}, deliveryRead{stubTool{"grep", `{"items":["` + strings.Repeat("a", ptcReadLimit-30) + `"]}`}}}}
+	calls := make([]*llm.ToolUse, 9)
+	for i := range calls {
+		calls[i] = &llm.ToolUse{Name: "run_code", Args: json.RawMessage(`{"code":"grep({});emit(1)"}`)}
+	}
+	results := executeCalls(t.Context(), cfg, nil, calls)
+	if results[0].ToolResult.IsError || !strings.Contains(results[0].ToolResult.Content, "reads=1 ") || strings.Contains(results[8].ToolResult.Content, "reads=1 ") {
+		t.Fatalf("first %+v last %+v", results[0].ToolResult, results[8].ToolResult)
+	}
+}
+
+func TestPTCSourceScope(t *testing.T) {
+	const page = `{"items":[{"ok":true,"path":"x","version":"head","kind":"source","start_line":4,"end_line":5,"text":"界\n\\x","truncated":false},{"ok":false}],"truncated":false}`
+	for _, s := range []string{page, strings.Replace(page, "head", "base", 1), strings.Replace(page, "source", "outline", 1), strings.Replace(page, `"truncated":false`, `"text_clipped":true`, 1)} {
+		var pages []ReadPage
+		cfg := RunConfig{Tools: []Tool{deliveryRead{stubTool{"read_files", s}}, &OutputStore{Head: "h"}}, OnReadPage: func(p ReadPage) { pages = append(pages, p) }}
+		run := cfg.NewPTCDelivery()
+		data, err := run.Host().Call(t.Context(), "read_files", json.RawMessage(`{}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := run.Finish(t.Context(), "id", ptc.Result{Emits: []json.RawMessage{json.RawMessage(`0`), data}}, nil).ToolResult
+		if !strings.Contains(got.Content, "reads=1 incomplete=1") {
+			t.Fatal(got)
+		}
+		if s != page {
+			if len(pages) != 0 {
+				t.Fatal(pages)
+			}
+			continue
+		}
+		if len(pages) != 1 || pages[0].Head != "h" || len(pages[0].Windows) != 1 {
+			t.Fatal(pages)
+		}
+		w := pages[0].Windows[0]
+		if w.First != 4 || got.Content[w.Bounds[0]:w.Bounds[1]] != `界\n` || got.Content[w.Bounds[1]:w.Bounds[2]] != `\\x",` {
+			t.Fatal(w)
+		}
+	}
+}
