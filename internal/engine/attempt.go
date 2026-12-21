@@ -364,7 +364,14 @@ func (e *Engine) startAutoPost(pr *prState, attemptID, draftID, head string, tri
 			}
 			switch {
 			case publication.Status == PublicationDeferred:
-				e.deferAutoPost(pr, attemptID, draftID, head, trigger, publication.Reason)
+				status := e.readStatus(key.FullName(), "get_pr")
+				if status.Until.After(publication.RetryAt) {
+					publication.RetryAt = status.Until
+				}
+				if !publication.RetryAt.After(e.clock.Now()) && publication.Reason != "github_read_permit" {
+					publication.RetryAt = e.clock.Now().Add(time.Minute)
+				}
+				e.queueDeferred(pr, attemptID, draftID, head, trigger, publication)
 			case refused != nil:
 				e.settleAutoPost(pr, attemptID, draftID, head, trigger, *refused, publication)
 			default:

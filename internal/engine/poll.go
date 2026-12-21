@@ -165,6 +165,9 @@ func (e *Engine) planProbes(missing []state.PRKey, versions map[state.PRKey]pull
 		if !ok || pr == nil || pr.detail != nil || version != e.pullVersion(key) || (pr.obs != nil && pr.obs.State == "closed") {
 			continue
 		}
+		if version.head != "" && strings.EqualFold(version.head, e.book.CanceledHead(key)) {
+			continue
+		}
 		pr.awaitVerification("awaiting_probe")
 		if s := e.readStatus(key.FullName(), "get_pr"); !s.Allowed {
 			e.watchRead(s)

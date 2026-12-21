@@ -21,6 +21,10 @@ type recoveryWatcher struct {
 	completed chan error
 }
 
+func (w recoveryWatcher) ProbePRs(ctx context.Context, keys []state.PRKey) map[state.PRKey]watch.ProbedPR {
+	return watch.New(watch.Options{GitHub: w.client}).ProbePRs(ctx, keys)
+}
+
 func (w recoveryWatcher) Poll(ctx context.Context, cfg store.Config, open map[string]bool) (watch.Result, error) {
 	if _, err := w.client.VerifyIdentity(ctx); err != nil {
 		w.completed <- err
@@ -34,7 +38,7 @@ func (w recoveryWatcher) Poll(ctx context.Context, cfg store.Config, open map[st
 func TestDiscoveryAfterAllProbeCandidatesCanceled(t *testing.T) {
 	h := newHarness(t)
 	h.cfg.Watch.Debounce = "1ms"
-	var lists, details atomic.Int32
+	var lists, details, old atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/user":
@@ -46,6 +50,9 @@ func TestDiscoveryAfterAllProbeCandidatesCanceled(t *testing.T) {
 			details.Add(1)
 			fmt.Fprint(w, `{"number":2,"state":"open","user":{"login":"me"},"head":{"sha":"new"},"base":{"repo":{"full_name":"o/r"}},"author_association":"MEMBER"}`)
 		default:
+			if old.Add(1) > 3 {
+				w.Header().Set("Retry-After", "3600")
+			}
 			http.Error(w, "down", 503)
 		}
 	}))
@@ -97,6 +104,14 @@ func TestDiscoveryAfterAllProbeCandidatesCanceled(t *testing.T) {
 		t.Fatal("list not applied")
 	}
 	h.barrier()
+	if old.Load() != 3 {
+		t.Fatalf("canceled probes=%d", old.Load()-3)
+	}
+	for _, v := range e.Snapshot().PRs {
+		if v.Key.Number == 1 && (v.VerificationPending || v.Reason != policy.ReasonCanceled) {
+			t.Fatalf("canceled PR changed: %+v", v)
+		}
+	}
 	h.advance(time.Millisecond)
 	a := h.awaitStarted()
 	if a.PR.Number != 2 || a.Head != "new" || lists.Load() != 1 || details.Load() != 2 || len(e.Attempts("", 10)) != 1 {
