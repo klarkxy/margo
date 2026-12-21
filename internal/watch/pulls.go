@@ -29,9 +29,11 @@ const (
 
 // ProbedPR is a direct GET result. Absence from the map means not attempted.
 type ProbedPR struct {
-	State  ProbeState
-	Reason string
-	Pull   gh.Pull
+	Detail  *gh.PR
+	Started time.Time
+	State   ProbeState
+	Reason  string
+	Pull    gh.Pull
 }
 
 func ClassifyPR(key state.PRKey, pr gh.PR, err error) ProbedPR {
@@ -395,11 +397,15 @@ func (w *Watcher) ProbePRs(ctx context.Context, keys []state.PRKey) map[state.PR
 					return
 				}
 				key := batch[i]
-				pr, err := ghClient.GetPR(ctx, key.Owner, key.Repo, key.Number)
-				if errors.Is(err, gh.ErrReadHeld) {
+				started := time.Now()
+				pr, err, sent := ghClient.ProbePR(ctx, key.Owner, key.Repo, key.Number)
+				if !sent {
 					continue
 				}
 				probed := ClassifyPR(key, pr, err)
+				if probed.State == ProbeOpen {
+					probed.Detail, probed.Started = &pr, started
+				}
 				outMu.Lock()
 				out[key] = probed
 				outMu.Unlock()

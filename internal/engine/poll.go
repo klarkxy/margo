@@ -26,14 +26,18 @@ func needsVerification(text string) bool {
 }
 
 type pullVersion struct {
-	scope, seq uint64
-	head       string
-	requestID  string
-	requested  bool
+	scope, seq     uint64
+	host, identity string
+	head           string
+	requestID      string
+	requested      bool
 }
 
 func (e *Engine) pullVersion(key state.PRKey) pullVersion {
 	v := pullVersion{scope: e.scopeRevision}
+	if c := e.readClient(); c != nil {
+		v.host, v.identity = c.ReadIdentity()
+	}
 	if pr := e.prs[key]; pr != nil {
 		v.seq = pr.observationSeq
 		if pr.obs != nil {
@@ -45,6 +49,12 @@ func (e *Engine) pullVersion(key state.PRKey) pullVersion {
 		v.requested = true
 	}
 	return v
+}
+
+// A list already in flight cannot resolve a newer execution refusal.
+func (pr *prState) requireVerification(reason string) {
+	pr.observationSeq++
+	pr.awaitVerification(reason)
 }
 
 func (pr *prState) awaitVerification(reason string) {
@@ -69,6 +79,32 @@ func (e *Engine) hasRecentFailure(pr *prState, now time.Time) bool {
 	}
 	view := e.attempts[last.ID]
 	return view != nil && view.Publish != nil && view.Publish.Status == "failed"
+}
+
+type probeRetry struct {
+	version  pullVersion
+	failures int
+	until    time.Time
+}
+
+func (e *Engine) probeDue(pr *prState) time.Time {
+	if pr.probeRetry.failures != 0 && pr.probeRetry.version != e.pullVersion(pr.key) {
+		return time.Time{}
+	}
+	return pr.probeRetry.until
+}
+
+func (e *Engine) probeFailed(pr *prState, reason string, now time.Time) {
+	r := &pr.probeRetry
+	if v := e.pullVersion(pr.key); r.version != v {
+		*r = probeRetry{version: v}
+	}
+	r.failures++
+	r.until = now.Add(policy.Backoff(r.failures))
+	if s := e.readStatus(pr.key.FullName(), "get_pr"); s.Until.After(r.until) {
+		r.until = s.Until
+	}
+	pr.awaitVerification(reason)
 }
 
 type probeCandidate struct {
@@ -103,8 +139,8 @@ func (e *Engine) probeSnapshot(now time.Time) ([]probeCandidate, map[state.PRKey
 		if scope.Blocked || pr.detail != nil {
 			continue
 		}
-		local := pr.running != nil || pr.verificationPending || e.hasOpenWork(key) || e.hasRecentFailure(pr, now)
-		if local || (pr.obs != nil && scope.Watched) {
+		local := pr.running != nil || e.hasOpenWork(key) || e.hasRecentFailure(pr, now)
+		if local || (scope.Watched && (pr.obs != nil || pr.verificationPending)) {
 			keys = append(keys, probeCandidate{key: key, localWork: local})
 		}
 	}
@@ -121,19 +157,26 @@ func (e *Engine) probeSnapshot(now time.Time) ([]probeCandidate, map[state.PRKey
 	return keys, versions
 }
 
+func completeList(res watch.RepoPulls, login string) bool {
+	return !res.Skipped && res.Err == nil && strings.EqualFold(res.Repo, res.Owner+"/"+res.RepoName) &&
+		(res.Reviewer == "" || login == "" || strings.EqualFold(res.Reviewer, login))
+}
+
 func missingPulls(result watch.Result, candidates []probeCandidate) []state.PRKey {
 	listed := make(map[string]bool, len(result.Repos))
 	seen := make(map[state.PRKey]bool)
 	for _, res := range result.Repos {
 		repo := store.RepoKey(res.Repo)
-		listed[repo] = !res.Skipped && res.Err == nil
+		listed[repo] = completeList(res, result.Me)
 		if !listed[repo] {
 			continue
 		}
 		for _, p := range res.Pulls {
-			if p.State == "open" && p.HeadSHA != "" {
-				seen[state.NewPRKey(res.Owner, res.RepoName, p.Number)] = true
+			if p.Number <= 0 || p.State != "open" || p.HeadSHA == "" {
+				listed[repo] = false
+				break
 			}
+			seen[state.NewPRKey(res.Owner, res.RepoName, p.Number)] = true
 		}
 	}
 	var missing []state.PRKey
@@ -173,6 +216,9 @@ func (e *Engine) planProbes(missing []state.PRKey, versions map[state.PRKey]pull
 		if !ok || pr == nil || pr.detail != nil || version != e.pullVersion(key) || (pr.obs != nil && pr.obs.State == "closed") {
 			continue
 		}
+		if e.probeDue(pr).After(e.clock.Now()) {
+			continue
+		}
 		s := e.readStatus(key.FullName(), "get_pr")
 		// Keep one closure candidate in reserve until active work has had first choice.
 		if version.head != "" && strings.EqualFold(version.head, e.book.CanceledHead(key)) && s.Scope == "shared" {
@@ -182,7 +228,9 @@ func (e *Engine) planProbes(missing []state.PRKey, versions map[state.PRKey]pull
 			e.watchRead(s)
 			continue
 		}
-		pr.awaitVerification("awaiting_probe")
+		if !pr.verificationPending {
+			pr.awaitVerification("awaiting_probe")
+		}
 		if !s.Allowed {
 			e.watchRead(s)
 			continue
@@ -337,6 +385,9 @@ func (e *Engine) handlePollResult(ctx context.Context, result watch.Result, prob
 			outcome.RepoFailure(res.Repo, res.Err, now)
 			continue
 		}
+		if !completeList(res, e.me) {
+			continue
+		}
 		delete(e.loggedOnce, "pulls:"+res.Repo)
 		e.applyRepoPulls(res, now, versions)
 		if err := e.watcher.SavePullsCache(res); err != nil {
@@ -364,8 +415,10 @@ func (e *Engine) handlePollResult(ctx context.Context, result watch.Result, prob
 			}
 		case p.State == watch.ProbeOpen && p.Pull.State == "open" && p.Pull.Number == key.Number && p.Pull.HeadSHA != "":
 			e.observeOpenPull(key, p.Pull, now)
+			pr.probeFact = &p
+			defer func() { pr.probeFact = nil }()
 		default:
-			pr.awaitVerification(p.Reason)
+			e.probeFailed(pr, p.Reason, now)
 		}
 	}
 	unwatchedSet := map[string]bool{}
@@ -395,6 +448,7 @@ func (e *Engine) observeOpenPull(key state.PRKey, pull gh.Pull, now time.Time) {
 	pr.observationSeq++
 	pr.verificationPending = false
 	pr.verificationReason = ""
+	pr.probeRetry = probeRetry{}
 	if pr.cleanup != nil && pr.cleanup.cancelRef != nil {
 		pr.cleanup.cancelRef()
 	}
@@ -466,6 +520,7 @@ func (e *Engine) closePull(key state.PRKey) error {
 	pr.observationSeq++
 	pr.verificationPending = false
 	pr.verificationReason = ""
+	pr.probeRetry = probeRetry{}
 	pr.obs = &policy.Observation{State: "closed"}
 	pr.decision = policy.Decision{Action: policy.ActionIdle, Reason: policy.ReasonClosed}
 	pr.invalidateChecks()

@@ -620,6 +620,15 @@ func (c *Client) doRawTracked(ctx context.Context, method, path string, payload 
 		defer cancel()
 		req = req.WithContext(ctx)
 	}
+	if probe, _ := ctx.Value(prAttemptKey{}).(*bool); probe != nil {
+		if err := ctx.Err(); err != nil {
+			if release != nil {
+				release(0, nil, nil)
+			}
+			return 0, nil, nil, err
+		}
+		*probe = true
+	}
 	resp, err := c.httpClient().Do(req)
 	if err != nil {
 		if release != nil {
@@ -703,6 +712,16 @@ func (c *Client) do(ctx context.Context, method, path string, payload any, out a
 		return fmt.Errorf("decode GitHub response: %w", err)
 	}
 	return nil
+}
+
+type prAttemptKey struct{}
+
+// ProbePR reports whether GetPR reached HTTP dispatch. In-flight timeouts
+// count as attempts, but explicit cancellation does not.
+func (c *Client) ProbePR(ctx context.Context, owner, repo string, number int) (PR, error, bool) {
+	var attempted bool
+	pr, err := c.GetPR(context.WithValue(ctx, prAttemptKey{}, &attempted), owner, repo, number)
+	return pr, err, attempted && !errors.Is(err, context.Canceled)
 }
 
 func (c *Client) GetPR(ctx context.Context, owner, repo string, number int) (PR, error) {
