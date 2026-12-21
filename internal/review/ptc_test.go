@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -239,4 +240,78 @@ func TestPTCWorkerReview(t *testing.T) {
 	if !strings.Contains(got, `["alpha.go","beta.go"]`) || !strings.Contains(got, agent.PTCRequery) {
 		t.Fatalf("read=%s load=%s", ms[2].Parts[0].ToolResult.Content, got)
 	}
+}
+
+type recoveryExecutor struct {
+	fakeExecutor
+	seen []string
+}
+
+func (e *recoveryExecutor) Execute(_ context.Context, _ json.RawMessage, _ ptcworker.Host, state map[string]json.RawMessage) (ptc.Result, error) {
+	e.seen = append(e.seen, string(state["k"]))
+	value := json.RawMessage(fmt.Sprint(len(e.seen)))
+	return ptc.Result{Stores: map[string]json.RawMessage{"k": value}, Emits: []json.RawMessage{json.RawMessage(`true`)}}, nil
+}
+
+func TestPTCTransientSaveRecovery(t *testing.T) {
+	dir := t.TempDir()
+	key := strings.Repeat("c", 64)
+	store := NewCheckpointStore(dir)
+	open := func() *checkpointCoordinator { return openCheckpoint(store, key, "a", false) }
+	c := open()
+	worker := &recoveryExecutor{}
+	opts := Options{executor: worker}
+	check := func(turn int, want string) {
+		t.Helper()
+		saved, err := store.Load(key)
+		if err != nil || saved == nil {
+			t.Fatalf("load: %v", err)
+		}
+		cp := saved.InProgressAgents["one"]
+		if cp.Model != "a" || cp.CompletedTurns != turn || cp.PTC == nil || cp.PTC.Turn != turn || string(cp.PTC.Values["k"]) != want || cp.ToolCalls["run_code"] != turn || cp.PriorUsage.Output != turn {
+			t.Fatalf("unexpected checkpoint at turn %d: %+v", turn, cp)
+		}
+	}
+	run := func(n int) {
+		t.Helper()
+		resume, save := c.agentHooks("one", 0, "a")
+		cfg := agent.RunConfig{Model: "a", CheckpointModel: "a", Resume: resume, OnCheckpoint: save}
+		count := 0
+		client := &routeStreamer{handler: func(req llm.Request) []llm.Event {
+			count++
+			if len(req.Tools) != 1 || req.Tools[0].Name != "run_code" {
+				t.Fatal("catalog changed")
+			}
+			if n == 3 {
+				switch count {
+				case 2:
+					check(1, "1")
+					c.store = NewCheckpointStore(filepath.Join(dir, key+".json"))
+				case 3:
+					check(1, "1")
+					c.store = store
+				}
+			}
+			if count > n {
+				return terminalEvents("", "done")
+			}
+			events := ptcCall(fmt.Sprint(len(req.Messages)), "run_code", `{"code":"emit(true)"}`)
+			return append([]llm.Event{{Kind: llm.EventUsage, Usage: &llm.Usage{Output: 1}}}, events...)
+		}}
+		_, err := opts.runAgent(t.Context(), c, "one", client, cfg, []llm.Part{{Kind: llm.PartText, Text: "task"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	run(3)
+	if !reflect.DeepEqual(worker.seen, []string{"", "1", "1"}) {
+		t.Fatalf("worker snapshots after failed save: %q", worker.seen)
+	}
+	check(3, "3")
+	c = open()
+	run(1)
+	if !reflect.DeepEqual(worker.seen, []string{"", "1", "1", "3"}) {
+		t.Fatalf("worker snapshots after restart: %q", worker.seen)
+	}
+	check(4, "4")
 }

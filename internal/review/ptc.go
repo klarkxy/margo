@@ -126,32 +126,28 @@ func (o Options) runAgent(ctx context.Context, cp *checkpointCoordinator, name s
 	tool := &scriptTool{ptcExecutor: o.executor}
 	cfg.Tools = append(slices.Clip(cfg.Tools), tool)
 	var accept func(context.Context, agent.TurnCheckpoint) error
-	begin := func() {
+	begin := func(turn int) {
 		tool.call = 0
-		tool.tx, accept, _ = cp.beginPTC(name, len(cfg.History), cfg.CheckpointModel, ptcworker.ExecutionVersion)
+		tool.tx, accept, _ = cp.beginPTC(name, len(cfg.History), cfg.CheckpointModel, ptcworker.ExecutionVersion, turn)
 	}
-	begin()
+	begin(0)
 	cfg.OnCheckpoint = func(next agent.TurnCheckpoint) {
 		// Discard the failed turn's staged writes, retaining the last accepted state.
 		if tool.tx == nil {
-			begin()
+			begin(next.CompletedTurns)
 		}
 		if accept == nil {
 			return
 		}
 		err := accept(ctx, next)
 		if errors.Is(err, agent.ErrPTCQuota) {
-			begin()
+			begin(next.CompletedTurns)
 			if accept != nil {
-				err = accept(ctx, next)
+				_ = accept(ctx, next)
 			}
 		}
-		if err != nil {
-			tool.tx = nil
-			accept = nil
-			return
-		}
-		begin()
+		// A failed save leaves the durable snapshot unchanged, but the agent advances.
+		begin(next.CompletedTurns + 1)
 	}
 	return agent.Run(ctx, client, cfg, initial)
 }

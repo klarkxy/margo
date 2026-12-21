@@ -82,7 +82,7 @@ func BeginPTCTurn(input, branch, endpoint, permissions string, turn int, resume 
 	}
 	id, _ := json.Marshal([4]string{input, branch, endpoint, permissions})
 	t := &PTCTurn{next: 1, state: PTCSnapshot{Version: 1, Turn: turn, Scope: sha256.Sum256(id), Values: make(map[string]json.RawMessage)}}
-	if resume != nil && resume.Model == endpoint && resume.CompletedTurns == turn-1 {
+	if resume != nil && resume.Model == endpoint && resume.CompletedTurns > 0 && resume.CompletedTurns < turn {
 		s := resume.PTC
 		if s != nil && s.Version == 1 && s.Turn == resume.CompletedTurns && s.Scope == t.state.Scope && s.valid() {
 			t.state.Values = cloneValues(s.Values)

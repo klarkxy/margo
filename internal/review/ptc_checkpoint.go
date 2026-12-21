@@ -11,7 +11,7 @@ import (
 // beginPTC is the opt-in companion to agentHooks. Use the returned accept
 // function instead of the ordinary checkpoint callback for this turn.
 // Permissions is a stable host identity for the effective read scope.
-func (c *checkpointCoordinator) beginPTC(name string, base int, endpoint, permissions string) (*agent.PTCTurn, func(context.Context, agent.TurnCheckpoint) error, error) {
+func (c *checkpointCoordinator) beginPTC(name string, base int, endpoint, permissions string, turn int) (*agent.PTCTurn, func(context.Context, agent.TurnCheckpoint) error, error) {
 	if c == nil {
 		return nil, nil, agent.ErrPTCTurn
 	}
@@ -23,10 +23,16 @@ func (c *checkpointCoordinator) beginPTC(name string, base int, endpoint, permis
 	endpoint = strings.TrimSpace(endpoint)
 	prior := c.cp.InProgressAgents[name]
 	var resume *agent.TurnCheckpoint
-	turn := 1
+	// Only the initial turn follows the durable cursor. A live agent may be ahead.
+	next := 1
 	if prior.ValidFor(endpoint, base) {
 		resume = &prior
-		turn = prior.CompletedTurns + 1
+		next = prior.CompletedTurns + 1
+	}
+	if turn == 0 {
+		turn = next
+	} else if turn < next {
+		return nil, nil, agent.ErrPTCTurn
 	}
 	tx, err := agent.BeginPTCTurn(c.cp.Key, name, endpoint, permissions, turn, resume)
 	if err != nil {

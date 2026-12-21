@@ -22,7 +22,7 @@ func ptcCP(turn int) agent.TurnCheckpoint {
 
 func startPTC(t *testing.T, c *checkpointCoordinator, name string) (*agent.PTCTurn, func(context.Context, agent.TurnCheckpoint) error) {
 	t.Helper()
-	tx, accept, err := c.beginPTC(name, 0, "a", "read")
+	tx, accept, err := c.beginPTC(name, 0, "a", "read", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -174,7 +174,7 @@ func TestPTCScope(t *testing.T) {
 	}
 	missing := func(c *checkpointCoordinator, name, endpoint, scope string) {
 		t.Helper()
-		tx, _, err := c.beginPTC(name, 0, endpoint, scope)
+		tx, _, err := c.beginPTC(name, 0, endpoint, scope, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
