@@ -501,12 +501,16 @@ func (c *Client) doRawTracked(ctx context.Context, method, path string, payload 
 		return 0, nil, nil, err
 	}
 	var record func(error)
+	var admitted bool
 	read := !writeRequest(method, displayPath, body)
 	limits, limited := ctx.Value(limitsKey{}).(readLimits)
 	if read {
 		parent := ctx
 		defer func() {
 			if err != nil {
+				if !admitted && parent.Value(checksBudgetKey{}) != nil && errors.Is(err, context.DeadlineExceeded) {
+					err = errors.Join(ErrReadHeld, err)
+				}
 				err = classifyRead(parent, displayPath, err)
 			}
 			if record != nil {
@@ -598,7 +602,7 @@ func (c *Client) doRawTracked(ctx context.Context, method, path string, payload 
 			var api *APIError
 			if errors.As(err, &api) {
 				api.Method, api.Path = method, readOperation(displayPath)
-				if admit != nil && api.RateLimited {
+				if (admit != nil || ctx.Value(checksBudgetKey{}) != nil) && api.RateLimited {
 					err = errors.Join(ErrReadHeld, err)
 				}
 			}
@@ -614,6 +618,15 @@ func (c *Client) doRawTracked(ctx context.Context, method, path string, payload 
 			return 0, nil, nil, denied
 		}
 		record = finish
+	}
+	admitted = true
+	if budget, ok := ctx.Value(checksBudgetKey{}).(*checksBudget); read && ok && budget.ctx == nil {
+		budget.ctx, budget.cancel = context.WithTimeout(ctx, budget.timeout)
+		if budget.started != nil {
+			budget.started()
+		}
+		ctx = budget.ctx
+		req = req.WithContext(ctx)
 	}
 	if read && limited {
 		var cancel context.CancelFunc

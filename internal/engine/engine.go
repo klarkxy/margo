@@ -137,7 +137,7 @@ type prState struct {
 	gen                 uint64
 	checks              *policy.Checks
 	checksSha           string
-	checksEpoch         uint64
+	checksHeldUntil     time.Time
 	checksCancel        context.CancelFunc
 
 	summaries      []policy.AttemptSummary
@@ -253,6 +253,7 @@ type Engine struct {
 	tokenSpends          []tokenSpend
 	polling              bool
 	pollTimer            func() bool
+	checkWindow          checkWindow
 	readProbe            *prState
 	reads                *policy.GitHubReadGate
 	readChanged          <-chan struct{}
