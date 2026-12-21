@@ -1,0 +1,180 @@
+package ptc
+
+import (
+	"encoding/json"
+	"errors"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+func checkJSON(t *testing.T, got json.RawMessage, want string) {
+	t.Helper()
+	var a, b any
+	if json.Unmarshal(got, &a) != nil || json.Unmarshal([]byte(want), &b) != nil || !reflect.DeepEqual(a, b) {
+		t.Fatalf("got %s, want %s", got, want)
+	}
+}
+
+func TestRunExample321(t *testing.T) {
+	const code = `const hits = grep({pattern: "NewClient[(]", glob: "**/*.go"}).items;
+const ranges = hits.filter(h => !h.path.endsWith("_test.go"))
+  .slice(0, 16).map(h => ({
+    path: h.path, start_line: Math.max(1, h.line - 4), end_line: h.line + 6
+  }));
+if (ranges.length) {
+  const blocks = read_files({files: ranges}).items;
+  emit(blocks.filter(b => b.ok && b.text.includes("timeout")));
+} else {
+  emit([]);
+}`
+	host := func(name string, args json.RawMessage) (json.RawMessage, error) {
+		switch name {
+		case "grep":
+			checkJSON(t, args, `{"pattern":"NewClient[(]","glob":"**/*.go"}`)
+			return json.RawMessage(`{"items":[{"path":"a.go","line":2},{"path":"a_test.go","line":5},{"path":"b.go","line":10}]}`), nil
+		case "read_files":
+			checkJSON(t, args, `{"files":[{"path":"a.go","start_line":1,"end_line":8},{"path":"b.go","start_line":6,"end_line":16}]}`)
+			return json.RawMessage(`{"items":[{"ok":true,"text":"timeout"},{"ok":true,"text":"other"}]}`), nil
+		default:
+			t.Fatalf("unexpected tool %q", name)
+			return nil, nil
+		}
+	}
+	got, err := Run(Request{Code: code}, host)
+	if err != nil || got.Partial || len(got.Emits) != 1 {
+		t.Fatalf("result %+v, error %v", got, err)
+	}
+	checkJSON(t, got.Emits[0], `[{"ok":true,"text":"timeout"}]`)
+}
+
+func TestRunIsolation(t *testing.T) {
+	got, err := Run(Request{
+		Inputs: json.RawMessage(`{"files":["a.go","b.txt"]}`),
+		Code: `const {files} = inputs;
+		globalThis.marker = 1; Array.prototype.marker = 2;
+		store("paths", files.filter(p => /\.go$/.test(p)));
+		emit(load("paths")); emit([]);`,
+	}, nil)
+	if err != nil || len(got.Emits) != 2 {
+		t.Fatalf("result %+v, error %v", got, err)
+	}
+	checkJSON(t, got.Stores["paths"], `["a.go"]`)
+	checkJSON(t, got.Emits[0], `["a.go"]`)
+	checkJSON(t, got.Emits[1], `[]`)
+
+	got, err = Run(Request{Code: `emit([typeof marker, typeof [].marker, typeof require, typeof process, typeof fetch])`}, nil)
+	if err != nil || len(got.Emits) != 1 || len(got.Stores) != 0 {
+		t.Fatalf("result %+v, error %v", got, err)
+	}
+	checkJSON(t, got.Emits[0], `["undefined","undefined","undefined","undefined","undefined"]`)
+}
+
+func TestRunErrors(t *testing.T) {
+	for _, tc := range []struct{ code, kind string }{
+		{`const x = 1`, "no_output"},
+		{`const x = ;`, "syntax"},
+		{`throw new Error("private detail")`, "runtime"},
+		{`new Promise(() => {})`, "async"},
+		{`const a = {}; a.self = a; emit(a)`, "value"},
+		{`emit(() => 1)`, "value"},
+		{`emit("x".repeat(1048576))`, "limit"},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			got, err := Run(Request{Code: "store('draft', 1);\n" + tc.code}, nil)
+			if err == nil || err.Kind != tc.kind || len(got.Stores) != 0 {
+				t.Fatalf("result %+v, error %+v", got, err)
+			}
+			if (tc.kind == "syntax" || tc.kind == "runtime") && (err.Line != 2 || err.Column < 1) {
+				t.Fatalf("missing location on line 2: %+v", err)
+			}
+		})
+	}
+}
+
+func TestRunSizeLimits(t *testing.T) {
+	const script = `emit(1)`
+	code := script + strings.Repeat(" ", (64<<10)-len(script))
+	if _, err := Run(Request{Code: code}, nil); err != nil {
+		t.Fatalf("64 KiB script: %v", err)
+	}
+	for _, req := range []Request{
+		{Code: code + " "},
+		{Code: script, Inputs: json.RawMessage(`{"x":"` + strings.Repeat("x", 1<<20) + `"}`)},
+	} {
+		if _, err := Run(req, nil); err == nil || err.Kind != "limit" {
+			t.Fatalf("oversize request: %v", err)
+		}
+	}
+}
+
+func TestRunPartialAndRollback(t *testing.T) {
+	host := func(name string, args json.RawMessage) (json.RawMessage, error) {
+		if name == "grep" {
+			return nil, errors.New("private host detail")
+		}
+		return json.RawMessage(`{"items":[7]}`), nil
+	}
+	const code = `const [a,b] = batch([{tool:'grep',args:{}},{tool:'read_files',args:{}}]);
+	store('count', b.items.length); emit([a.ok,b.items]);`
+	got, err := Run(Request{Code: code}, host)
+	if err != nil || !got.Partial || len(got.Failed) != 1 || got.Failed[0] != "grep" || len(got.Emits) != 1 {
+		t.Fatalf("result %+v, error %v", got, err)
+	}
+	checkJSON(t, got.Emits[0], `[false,[7]]`)
+	checkJSON(t, got.Stores["count"], `1`)
+	got, err = Run(Request{Code: code + `throw new Error()`}, host)
+	if err == nil || err.Kind != "runtime" || len(got.Emits) != 0 || len(got.Stores) != 0 {
+		t.Fatalf("failed script leaked result %+v, error %v", got, err)
+	}
+}
+
+func TestBoundary(t *testing.T) {
+	for _, tc := range []struct{ code, kind string }{
+		{`function recurse(){recurse()} recurse()`, "limit"},
+		{`let a=1; for(let i=0;i<33;i++) a=[a]; emit(a)`, "limit"},
+		{`let a='x'.repeat(600000); emit(a);emit(a)`, "limit"},
+		{`emit(1); new Promise(()=>{})`, "async"},
+		{`emit(1); Promise.reject('private')`, "runtime"},
+		{`emit(1);throw {toString(){throw 'private'}}`, "runtime"},
+		{`emit([undefined])`, "value"}, {`emit(Symbol('private'))`, "value"}, {`emit(1n)`, "value"}, {`emit(Infinity)`, "value"}, {`emit(/private/)`, "value"},
+		{`batch([{tool:'private',args:{}}])`, "value"},
+		{`batch([{tool:'grep',args:{}},{tool:'grep',args:{}}])`, "limit"},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			got, e := Run(Request{Code: tc.code}, func(name string, _ json.RawMessage) (json.RawMessage, error) {
+				if name != "grep" {
+					t.Fatal(name)
+				}
+				return json.RawMessage(`"` + strings.Repeat("a", 600000) + `"`), nil
+			})
+			if e == nil || e.Kind != tc.kind || strings.Contains(e.Error(), "private") || len(got.Emits) != 0 {
+				t.Fatalf("err=%v, emits=%d", e, len(got.Emits))
+			}
+		})
+	}
+	for _, raw := range []string{strings.Repeat("[", 33) + strings.Repeat("]", 33), `{"n":1e999}`, `{`} {
+		if _, e := Run(Request{Inputs: json.RawMessage(raw), Code: `emit(1)`}, nil); e == nil {
+			t.Fatal("accepted invalid input")
+		}
+	}
+}
+
+func TestSnapshots(t *testing.T) {
+	for _, name := range []string{"a", "b", "c"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			got, e := Run(Request{Inputs: json.RawMessage(`{"key":"` + name + `"}`), Code: `
+ const a={k:inputs.key}; store('a',a); emit([a,a]); a.k='changed';
+ JSON.parse=()=>null; load('a').k='changed'; emit(load('a'));emit(null);
+ //# sourceMappingURL=missing.map`}, nil)
+			if e != nil || len(got.Emits) != 3 {
+				t.Fatal(e)
+			}
+			obj := `{"k":"` + name + `"}`
+			checkJSON(t, got.Emits[0], `[`+obj+`,`+obj+`]`)
+			checkJSON(t, got.Emits[1], obj)
+			checkJSON(t, got.Emits[2], `null`)
+		})
+	}
+}
