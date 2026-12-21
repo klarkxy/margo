@@ -109,7 +109,9 @@ func (r *Review) run(parent context.Context, command []string, input json.RawMes
 		select {
 		case <-exited:
 		case <-timer.C:
-			cmd.Process.Kill()
+			if box.Kill() != nil {
+				cmd.Process.Kill()
+			}
 		}
 	})
 	defer func() {
@@ -200,7 +202,7 @@ func receive(ctx context.Context, r io.Reader) <-chan message {
 	return ch
 }
 
-func (h Host) invoke(ctx context.Context, f frame) (json.RawMessage, error) {
+func (h Host) invoke(ctx context.Context, f frame) (data json.RawMessage, err error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -210,6 +212,11 @@ func (h Host) invoke(ctx context.Context, f frame) (json.RawMessage, error) {
 	default:
 		return nil, ErrBusy
 	}
+	defer func() {
+		if recover() != nil {
+			data, err = nil, ErrHostPanic
+		}
+	}()
 	if err := h.Validate(ctx, f.Tool, f.Data); err != nil {
 		return nil, err
 	}

@@ -14,6 +14,8 @@ type workerJob struct {
 	job, port windows.Handle
 }
 
+func (j workerJob) Kill() error { return windows.TerminateJobObject(j.job, 1) }
+
 func (j workerJob) Close() error {
 	return errors.Join(windows.CloseHandle(j.job), windows.CloseHandle(j.port))
 }

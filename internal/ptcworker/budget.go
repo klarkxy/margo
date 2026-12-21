@@ -13,11 +13,13 @@ const (
 )
 
 type isolation interface {
+	Kill() error
 	Close() error
 	Exhausted() bool
 }
 
 var (
+	ErrHostPanic = errors.New("PTC host callback panicked")
 	ErrIsolation = errors.New("PTC isolation unavailable; use native tools")
 	ErrBusy      = errors.New("PTC capacity full; use native tools")
 	ErrBudget    = errors.New("PTC budget exhausted")
@@ -76,6 +78,9 @@ func (r *Review) record(err error, canceled bool) {
 	case errors.Is(err, ErrIsolation):
 		s.Unavailable++
 		s.LastError = ErrIsolation.Error()
+	case errors.Is(err, ErrHostPanic):
+		s.HostErrors++
+		s.LastError = ErrHostPanic.Error()
 	case errors.Is(err, ErrScript):
 		s.ScriptErrors++
 		s.LastError = ErrScript.Error()

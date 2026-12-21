@@ -167,3 +167,31 @@ func TestCallbackPermit(t *testing.T) {
 		}
 	}
 }
+
+func TestHostPanic(t *testing.T) {
+	for _, phase := range []string{"validate", "call"} {
+		t.Run(phase, func(t *testing.T) {
+			h := echo()
+			if phase == "validate" {
+				h.Validate = func(context.Context, string, json.RawMessage) error { panic("private") }
+			} else {
+				h.Call = func(context.Context, string, json.RawMessage) (json.RawMessage, error) { panic("private") }
+			}
+			r := new(Review)
+			out, err := r.run(t.Context(), peer(t, "success"), json.RawMessage(`{}`), h, defaults)
+			requireIsolation(t, err)
+			if out != nil || !errors.Is(err, ErrHostPanic) || err.Error() != ErrHostPanic.Error() {
+				t.Fatalf("panic result %s, %v", out, err)
+			}
+			if s := r.Stats(); s.HostErrors != 1 || s.LastError != ErrHostPanic.Error() {
+				t.Fatal(s)
+			}
+			if len(callbacks) != 0 || len(workers) != 0 {
+				t.Fatal("permit leak")
+			}
+			if _, err := new(Review).run(t.Context(), peer(t, "success"), json.RawMessage(`{}`), echo(), defaults); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}

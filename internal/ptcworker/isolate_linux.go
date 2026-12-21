@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -34,11 +35,11 @@ func startLimited(cmd *exec.Cmd) (isolation, error) {
 	group := workerCgroup(dir)
 	dirFD, err := os.Open(dir)
 	if err != nil {
-		return nil, errors.Join(fmt.Errorf("%w: %w", ErrIsolation, err), group.Close())
+		return nil, errors.Join(fmt.Errorf("%w: %w", ErrIsolation, err), os.Remove(dir))
 	}
 	defer dirFD.Close()
 	if err := group.configure(); err != nil {
-		return nil, errors.Join(fmt.Errorf("%w: %w", ErrIsolation, err), group.Close())
+		return nil, errors.Join(fmt.Errorf("%w: %w", ErrIsolation, err), os.Remove(dir))
 	}
 	if cmd.SysProcAttr == nil {
 		cmd.SysProcAttr = &syscall.SysProcAttr{}
@@ -49,7 +50,7 @@ func startLimited(cmd *exec.Cmd) (isolation, error) {
 		if !errors.Is(err, os.ErrNotExist) {
 			err = fmt.Errorf("%w: %w", ErrIsolation, err)
 		}
-		return nil, errors.Join(err, group.Close())
+		return nil, errors.Join(err, os.Remove(dir))
 	}
 	return group, nil
 }
@@ -71,7 +72,12 @@ func (g workerCgroup) configure() error {
 			return fmt.Errorf("%s: got %q, want %s", path, data, limit.value)
 		}
 	}
-	return nil
+	// Writing before clone can kill the incoming child. Check write access only.
+	f, err := os.OpenFile(filepath.Join(string(g), "cgroup.kill"), os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	return f.Close()
 }
 
 func (g workerCgroup) Exhausted() bool {
@@ -90,6 +96,19 @@ func (g workerCgroup) Exhausted() bool {
 	return false
 }
 
+func (g workerCgroup) Kill() error {
+	return os.WriteFile(filepath.Join(string(g), "cgroup.kill"), []byte("1"), 0)
+}
+
 func (g workerCgroup) Close() error {
-	return os.Remove(string(g))
+	// Wait reaps the direct child only. SIGKILL delivery to descendants is asynchronous.
+	killErr := g.Kill()
+	deadline := time.Now().Add(time.Second)
+	for {
+		err := os.Remove(string(g))
+		if !errors.Is(err, unix.EBUSY) || time.Now().After(deadline) {
+			return errors.Join(killErr, err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }
