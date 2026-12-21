@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/policy"
@@ -146,11 +147,11 @@ func (e *Engine) RegisterRetries(ctx context.Context, intents []RetryIntent) (in
 		for _, intent := range intents {
 			k := intent.Key
 			pr := e.prs[k]
-			if pr == nil || pr.running != nil || pr.publishing || pr.obs == nil || pr.obs.State != "open" || pr.obs.HeadSHA != intent.Head || pr.lastFinishedID != intent.AttemptID || e.book.Request(k) != nil || e.book.CanceledHead(k) == intent.Head {
+			if pr == nil || pr.running != nil || pr.publishing || pr.obs == nil || pr.obs.State != "open" || !strings.EqualFold(pr.obs.HeadSHA, intent.Head) || pr.lastFinishedID != intent.AttemptID || e.book.Request(k) != nil || strings.EqualFold(e.book.CanceledHead(k), intent.Head) {
 				continue
 			}
 			last := e.attempts[intent.AttemptID]
-			if last == nil || last.Head != intent.Head || (last.Outcome != state.OutcomeFailed && last.Outcome != state.OutcomeTimedOut) {
+			if last == nil || !strings.EqualFold(last.Head, intent.Head) || (last.Outcome != state.OutcomeFailed && last.Outcome != state.OutcomeTimedOut) {
 				continue
 			}
 			// A scheduled retry already represents this intent.
@@ -159,7 +160,7 @@ func (e *Engine) RegisterRetries(ctx context.Context, intents []RetryIntent) (in
 				continue
 			}
 			now := e.clock.Now()
-			req := state.Request{ID: newRequestID(now), Head: intent.Head, RequestedAt: now, Via: "batch"}
+			req := state.Request{ID: newRequestID(now), Head: pr.obs.HeadSHA, RequestedAt: now, Via: "batch"}
 			if last.Params != nil {
 				req.Params = *last.Params
 				req.Params.Fresh = false

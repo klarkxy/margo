@@ -187,7 +187,7 @@ func TestUnifiedPullNextAction(t *testing.T) {
 		h.advance(time.Millisecond)
 		first := h.awaitStarted()
 		h.finishAndWait(first.ID, tooLargeResult())
-		sel := RetryIntent{Key: first.PR, Head: first.Head, AttemptID: first.ID}
+		sel := RetryIntent{Key: first.PR, Head: "ABC", AttemptID: first.ID}
 		if n, err := h.engine.RegisterRetries(h.ctx, []RetryIntent{sel, sel}); err != nil || n != 1 {
 			t.Fatalf("accepted=%d err=%v", n, err)
 		}
@@ -207,6 +207,76 @@ func TestUnifiedPullNextAction(t *testing.T) {
 	t.Run("restart", TestRestartPreservesRetryDeadline)
 	t.Run("stagger", TestRestartStaggersInterruptedRetries)
 }
+
+func TestDetailAdmissionAndCancellation(t *testing.T) {
+	h := newHarness(t)
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.Header().Set("Retry-After", "3600")
+			http.Error(w, "slow down", 429)
+			return
+		}
+		fmt.Fprint(w, `{"number":1,"state":"open","head":{"sha":"abc"},"base":{"repo":{"full_name":"o/r"}}}`)
+	}))
+	defer server.Close()
+	c := &gh.Client{BaseURL: server.URL, HTTP: server.Client()}
+	seed := &gh.Client{BaseURL: server.URL, HTTP: server.Client()}
+	h.engine.watcher = localReads{h.watcher, c}
+	h.start()
+	defer h.stop()
+	h.awaitPollStarted()
+	e := h.engine
+	key := state.NewPRKey("o", "r", 1)
+	if _, err := seed.GetPR(gh.WithReadLimits(e.readContext(h.ctx), time.Minute, h.clock.Now), "o", "r", 2); err == nil {
+		t.Fatal("expected 429")
+	}
+	read, err := callActor(e, h.ctx, func() (*detailRead, error) {
+		pr := e.pr(key)
+		pr.awaitVerification("missing")
+		return e.startDetail(pr, c, false), nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-read.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("held read stuck")
+	}
+	v := e.Snapshot().PRs[0]
+	if calls.Load() != 1 || v.VerificationReason != "missing" || v.Reason != "github_read_rate_limit" || !v.At.Equal(h.clock.Now().Add(time.Hour)) {
+		t.Fatalf("held: calls=%d view=%+v", calls.Load(), v)
+	}
+	host, id := c.ReadIdentity()
+	next, err := callActor(e, h.ctx, func() (*detailRead, error) {
+		pr := e.prs[key]
+		if !pr.lastProbe.IsZero() {
+			return nil, fmt.Errorf("denial counted as probe")
+		}
+		old := e.startDetail(pr, c, false)
+		pr.cancelDetail()
+		pr.obs = &policy.Observation{State: "closed"}
+		e.reads.Reset(host, id)
+		fresh := e.startDetail(pr, c, true)
+		if fresh == old {
+			return nil, fmt.Errorf("reused canceled read")
+		}
+		return fresh, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-next.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("recheck stuck")
+	}
+	if next.err != nil || e.Snapshot().PRs[0].Head != "abc" {
+		t.Fatalf("reopen: %v", next.err)
+	}
+}
+
 func assertNoClaim(t *testing.T, h *harness) {
 	t.Helper()
 	if err := h.engine.call(h.ctx, func() error {

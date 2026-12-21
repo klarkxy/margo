@@ -160,19 +160,21 @@ func (e *Engine) nextAction(pr *prState, d policy.Decision, now time.Time) polic
 }
 
 type detailRead struct {
-	cancel context.CancelFunc
-	done   chan struct{}
-	err    error
+	cancel   context.CancelFunc
+	canceled bool
+	done     chan struct{}
+	err      error
 }
 
 func (pr *prState) cancelDetail() {
 	if pr.detail != nil {
+		pr.detail.canceled = true
 		pr.detail.cancel()
 	}
 }
 
 func (e *Engine) startDetail(pr *prState, client *gh.Client, reopen bool) *detailRead {
-	if pr.detail != nil {
+	if pr.detail != nil && !pr.detail.canceled {
 		return pr.detail
 	}
 	key := pr.key
@@ -188,6 +190,10 @@ func (e *Engine) startDetail(pr *prState, client *gh.Client, reopen bool) *detai
 		e.send(func() {
 			defer close(r.done)
 			defer cancel()
+			if pr.detail != r {
+				r.err = context.Canceled
+				return
+			}
 			pr.detail = nil
 			if e.readProbe == pr {
 				e.readProbe = nil
@@ -198,7 +204,7 @@ func (e *Engine) startDetail(pr *prState, client *gh.Client, reopen bool) *detai
 				if err == nil && live.Matches(key.Owner, key.Repo, key.Number) && live.State == "open" && live.HeadSHA != "" {
 					e.observeOpenPull(key, live.Pull(), e.clock.Now())
 					r.err = nil
-				} else if !reopen {
+				} else if !reopen && !errors.Is(err, errReadHeld) {
 					if err == nil && live.Matches(key.Owner, key.Repo, key.Number) && live.State == "closed" {
 						_ = e.closePull(key)
 					} else {
