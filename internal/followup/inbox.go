@@ -21,7 +21,7 @@ import (
 type Inbox struct {
 	Enabled time.Time
 	Since   time.Time
-	ETag    string
+	ETag    string `json:"empty_page_etag,omitempty"` // Older validators may cover skipped rows.
 	Pending map[int64][]gh.ReplyComment
 }
 
@@ -48,7 +48,7 @@ const overlap = time.Minute
 
 // Poll stages every matching page before moving Since. A failed or interrupted
 // pass starts again at page one, since page numbers are not stable cursors.
-func Poll(ctx context.Context, st *state.Store, c *gh.Client, login, repo string, idx Index, enabled, now time.Time) error {
+func Poll(ctx context.Context, st *state.Store, c *gh.Client, login, repo string, idx Index, enabled time.Time) error {
 	viewer := c.ViewerID(login)
 	if viewer <= 0 || len(idx.roots) == 0 {
 		return nil
@@ -65,7 +65,7 @@ func Poll(ctx context.Context, st *state.Store, c *gh.Client, login, repo string
 		}
 		return st.WriteFileAtomic(inboxName(host, viewer, repo), data)
 	}
-	now = now.UTC().Truncate(time.Second)
+	var cutoff time.Time
 	if errors.Is(err, os.ErrNotExist) {
 		enabled = enabled.UTC().Truncate(time.Second)
 		b = Inbox{Enabled: enabled, Since: enabled.Add(-overlap), Pending: make(map[int64][]gh.ReplyComment)}
@@ -91,6 +91,9 @@ func Poll(ctx context.Context, st *state.Store, c *gh.Client, login, repo string
 			page, err := c.ReplyPage(ctx, repo, b.Since, next, tag)
 			if err != nil {
 				return err
+			}
+			if pass == 0 && next == "" {
+				cutoff = page.Date.Add(-overlap)
 			}
 			if page.NotModified {
 				return nil
@@ -118,9 +121,9 @@ func Poll(ctx context.Context, st *state.Store, c *gh.Client, login, repo string
 				single := next == "" && pass == 0
 				if single || slices.Equal(previous, current) {
 					b.ETag = ""
-					if len(current) > 0 && now.Add(-overlap).After(b.Since) {
-						b.Since = now.Add(-overlap)
-					} else if single && len(current) < 100 {
+					if len(current) > 0 && cutoff.After(b.Since) {
+						b.Since = cutoff
+					} else if single && len(current) == 0 {
 						b.ETag = page.ETag
 					}
 					return save()

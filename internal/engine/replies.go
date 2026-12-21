@@ -48,7 +48,11 @@ func (e *Engine) startReplies() {
 		return
 	}
 	if r.viewer != viewer {
-		r.viewer, r.enabled = viewer, e.clock.Now()
+		enabled := c.ViewerTime(login)
+		if enabled.IsZero() {
+			return
+		}
+		r.viewer, r.enabled = viewer, enabled
 	}
 	enabled := r.enabled
 	epoch := r.epoch
@@ -66,13 +70,15 @@ func (e *Engine) startReplies() {
 			monitored[strings.ToLower(repo.Name)] = true
 		}
 	}
-	open := map[state.PRKey]bool{}
+	// A repository cursor covers every registered root, including PRs still
+	// awaiting verification. Only a known closure excludes a PR from discovery.
+	closed := map[state.PRKey]bool{}
 	for key, pr := range e.prs {
-		if monitored[key.FullName()] && pr.obs != nil && pr.obs.State == "open" && !pr.verificationPending {
-			open[key] = true
+		if pr.obs != nil && pr.obs.State == "closed" {
+			closed[key] = true
 		}
 	}
-	if len(open) == 0 {
+	if len(monitored) == 0 {
 		return
 	}
 	ctx, cancel := context.WithCancel(gh.WithReadLimits(e.readContext(e.bgCtx), 30*time.Second, e.clock.Now))
@@ -81,13 +87,17 @@ func (e *Engine) startReplies() {
 	go func() {
 		defer e.bgWG.Done()
 		defer cancel()
-		repos := followup.Registered(e.book, viewer, func(k state.PRKey) bool { return open[k] })
+		repos := followup.Registered(e.book, viewer, func(k state.PRKey) bool { return monitored[k.FullName()] && !closed[k] })
 		for repo, idx := range repos {
 			if ctx.Err() != nil || c.ViewerID(login) != viewer {
 				break
 			}
-			if err := followup.Poll(ctx, e.store, c, login, repo, idx, enabled, e.clock.Now()); err != nil && ctx.Err() == nil {
-				e.send(func() { e.logf("reply discovery %s: %s", repo, gh.ReadErrorCode(err)) })
+			if err := followup.Poll(ctx, e.store, c, login, repo, idx, enabled); err != nil && ctx.Err() == nil {
+				code := gh.ReadErrorCode(err)
+				e.send(func() { e.logf("reply discovery %s: %s", repo, code) })
+				if code == "rate_limited" || c.ReadBlockedUntil("core").After(e.clock.Now()) {
+					break
+				}
 			}
 		}
 		e.send(func() {

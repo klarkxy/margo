@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/margo/internal/finding"
+	"github.com/klarkxy/margo/internal/followup"
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/policy"
 	"github.com/klarkxy/margo/internal/state"
@@ -80,19 +81,7 @@ func TestReplyScheduleRequests(t *testing.T) {
 			if i == 10 {
 				continue
 			}
-			d := store.Draft{ID: fmt.Sprintf("d-%d-%d", i, n), Owner: "o", Repo: name, Number: n, Status: store.DraftPosted, Posted: &store.PostRecord{ReviewID: int64(n), PublisherID: 9, RootCommentIDs: map[string]int64{}}}
-			doc := state.PRDoc{Key: k, Repo: repo, Number: n, Tracked: true}
-			for j := range 2 {
-				f := finding.Finding{ID: fmt.Sprintf("f%d", j), Inline: true, Path: "a.go", StartLine: 1, EndLine: 1, Severity: finding.SeverityHigh, Kind: finding.KindBug}
-				root := int64(n*2 + j)
-				d.Posted.RootCommentIDs[f.ID] = root
-				d.Findings = append(d.Findings, f)
-				doc.Findings = append(doc.Findings, state.FindingEntry{PRFinding: store.PRFinding{Repo: repo, Number: n, PostedDraftID: d.ID, Finding: f, CommentID: root, Status: store.PRFindingOpen}})
-			}
-			doc.Drafts = []store.Draft{d}
-			if err := h.store.SavePR(doc); err != nil {
-				t.Fatal(err)
-			}
+			seedReplyPR(t, h, i, n)
 		}
 	}
 	book, err := state.OpenBook(h.store, h.clock.Now)
@@ -162,5 +151,182 @@ func TestReplyScheduleRequests(t *testing.T) {
 	drain()
 	if calls.Load() != 131 {
 		t.Fatal("polled after shutdown")
+	}
+}
+
+func seedReplyPR(t *testing.T, h *harness, i, n int) {
+	name := fmt.Sprintf("r%d", i)
+	repo := "o/" + name
+	k := state.NewPRKey("o", name, n)
+	d := store.Draft{ID: fmt.Sprintf("d-%d-%d", i, n), Owner: "o", Repo: name, Number: n, Status: store.DraftPosted, Posted: &store.PostRecord{ReviewID: int64(n), PublisherID: 9, RootCommentIDs: map[string]int64{}}}
+	doc := state.PRDoc{Key: k, Repo: repo, Number: n, Tracked: true}
+	for j := range 2 {
+		f := finding.Finding{ID: fmt.Sprintf("f%d", j), Inline: true, Path: "a.go", StartLine: 1, EndLine: 1, Severity: finding.SeverityHigh, Kind: finding.KindBug}
+		root := int64(n*2 + j)
+		d.Posted.RootCommentIDs[f.ID] = root
+		d.Findings = append(d.Findings, f)
+		doc.Findings = append(doc.Findings, state.FindingEntry{PRFinding: store.PRFinding{Repo: repo, Number: n, PostedDraftID: d.ID, Finding: f, CommentID: root, Status: store.PRFindingOpen}})
+	}
+	doc.Drafts = []store.Draft{d}
+	if err := h.store.SavePR(doc); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReplyPending(t *testing.T) {
+	for _, mode := range []string{"open", "waiting", "unknown", "absent", "fast", "slow"} {
+		t.Run(mode, func(t *testing.T) {
+			h := newHarness(t)
+			e := h.engine
+			defer h.cancel()
+			defer e.bgCancel()
+			defer e.pubCancel()
+			var offset time.Duration
+			if mode == "fast" {
+				offset = -2 * time.Hour
+			} else if mode == "slow" {
+				offset = 2 * time.Hour
+			}
+			serverNow := func() time.Time { return h.clock.Now().Add(offset) }
+			start := serverNow()
+			var calls, identity, permissions atomic.Int32
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Date", serverNow().Format(http.TimeFormat))
+				switch r.URL.Path {
+				case "/user":
+					identity.Add(1)
+					fmt.Fprint(w, `{"id":9,"login":"me"}`)
+					return
+				case "/repos/o/r0/pulls/comments":
+					calls.Add(1)
+				default:
+					permissions.Add(1)
+					t.Errorf("unexpected %s", r.URL)
+					http.NotFound(w, r)
+					return
+				}
+				since, err := time.Parse(time.RFC3339, r.URL.Query().Get("since"))
+				if err != nil {
+					t.Error(err)
+				}
+				at := start.Add(time.Minute)
+				if serverNow().Before(at) || !since.Before(at) {
+					fmt.Fprint(w, "[]")
+					return
+				}
+				fmt.Fprintf(w, `[{"id":5000,"in_reply_to_id":2,"body":"old","created_at":%q,"updated_at":%q,"pull_request_url":"http://%s/repos/o/r0/pulls/1"},{"id":5001,"in_reply_to_id":2,"body":"reply","created_at":%q,"updated_at":%q,"pull_request_url":"http://%s/repos/o/r0/pulls/1"}]`, start.Add(-2*time.Minute).Format(time.RFC3339), at.Format(time.RFC3339), r.Host, at.Format(time.RFC3339), at.Format(time.RFC3339), r.Host)
+			}))
+			defer s.Close()
+			c := &gh.Client{BaseURL: s.URL, HTTP: s.Client()}
+			if _, err := c.CurrentUser(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			e.watcher = localReads{h.watcher, c}
+			e.me = "me"
+			for i, access := range []gh.AccessState{gh.AccessAvailable, gh.AccessNoAccess, gh.AccessUndetermined, gh.AccessAvailable, gh.AccessAvailable, gh.AccessAvailable} {
+				name := fmt.Sprintf("r%d", i)
+				repo := WatchRepo{Name: "o/" + name, InScope: i != 4, ReadPulls: string(access)}
+				if i == 3 {
+					repo.Scan = "blocked"
+				}
+				e.discovery.inventory.Repos = append(e.discovery.inventory.Repos, repo)
+				seedReplyPR(t, h, i, 1)
+				stateName := "open"
+				if i == 5 {
+					stateName = "closed"
+				}
+				e.pr(state.NewPRKey("o", name, 1)).obs = &policy.Observation{State: stateName}
+			}
+			seedReplyPR(t, h, 0, 2)
+			e.pr(state.NewPRKey("o", "r0", 2)).obs = &policy.Observation{State: "open"}
+			book, err := state.OpenBook(h.store, h.clock.Now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			e.book = book
+			drain := func() {
+				for {
+					e.bgWG.Wait()
+					select {
+					case f := <-e.events:
+						f()
+					default:
+						return
+					}
+				}
+			}
+			e.startReplies()
+			drain()
+			k := state.NewPRKey("o", "r0", 1)
+			a := e.pr(k)
+			switch mode {
+			case "waiting":
+				a.verificationPending = true
+			case "unknown":
+				a.obs = nil
+			case "absent":
+				delete(e.prs, k)
+			}
+			h.clock.Advance(5 * time.Minute)
+			drain()
+			a = e.pr(k)
+			a.obs = &policy.Observation{State: "open"}
+			a.verificationPending = false
+			h.clock.Advance(5 * time.Minute)
+			drain()
+			b, err := followup.LoadInbox(h.store, c.BaseURL, 9, "o/r0")
+			t.Logf("list=%d identity=%d permission probes=%d versions=%d since=%s", calls.Load(), identity.Load(), permissions.Load(), len(b.Pending[5001]), b.Since)
+			if err != nil || len(b.Pending[5001]) != 1 || calls.Load() != 3 || identity.Load() != 1 || permissions.Load() != 0 || len(b.Pending) != 1 || !b.Since.Equal(start.Add(4*time.Minute)) {
+				t.Fatal("lost or duplicated reply", err)
+			}
+		})
+	}
+}
+
+func TestReplyRateStopsRound(t *testing.T) {
+	h := newHarness(t)
+	e := h.engine
+	defer h.cancel()
+	defer e.bgCancel()
+	defer e.pubCancel()
+	var reads atomic.Int32
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/user" {
+			fmt.Fprint(w, `{"id":9,"login":"me"}`)
+			return
+		}
+		reads.Add(1)
+		w.Header().Set("Retry-After", "300")
+		w.WriteHeader(429)
+	}))
+	defer s.Close()
+	c := &gh.Client{BaseURL: s.URL, HTTP: s.Client()}
+	if _, err := c.CurrentUser(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	e.watcher = localReads{h.watcher, c}
+	e.me = "me"
+	for i := range 3 {
+		seedReplyPR(t, h, i, 1)
+		e.discovery.inventory.Repos = append(e.discovery.inventory.Repos, WatchRepo{Name: fmt.Sprintf("o/r%d", i), InScope: true, ReadPulls: string(gh.AccessAvailable)})
+	}
+	book, err := state.OpenBook(h.store, h.clock.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.book = book
+	logs := 0
+	e.logf = func(format string, args ...any) {
+		if strings.HasPrefix(format, "reply discovery") {
+			logs++
+		}
+	}
+	e.startReplies()
+	e.bgWG.Wait()
+	for len(e.events) > 0 {
+		(<-e.events)()
+	}
+	if reads.Load() != 1 || logs != 1 {
+		t.Fatal(reads.Load(), logs)
 	}
 }

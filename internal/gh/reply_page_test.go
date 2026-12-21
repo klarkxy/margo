@@ -146,3 +146,23 @@ func TestReplyPageRateRecovery(t *testing.T) {
 		t.Fatal(err, requests.Load())
 	}
 }
+
+func TestReplyIdentityClock(t *testing.T) {
+	date := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Date", date.Format(http.TimeFormat))
+		fmt.Fprint(w, `{"id":9,"login":"me"}`)
+	}))
+	defer s.Close()
+	c := testClient(s)
+	if _, err := c.CurrentIdentity(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if c.ViewerID("me") != 9 || c.ViewerTime("me").Before(date) || !c.ViewerTime("other").IsZero() {
+		t.Fatal("invalid identity clock")
+	}
+	c.setToken("another-test-credential")
+	if c.ViewerID("me") != 0 || !c.ViewerTime("me").IsZero() {
+		t.Fatal("identity leaked across account switch")
+	}
+}

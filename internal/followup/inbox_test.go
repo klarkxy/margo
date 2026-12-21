@@ -42,6 +42,7 @@ func TestReplyRestartAndMovingPages(t *testing.T) {
 	var requests atomic.Int32
 	c := replyClient(t, func(w http.ResponseWriter, r *http.Request) {
 		n := requests.Add(1)
+		w.Header().Set("Date", at.Format(http.TimeFormat))
 		if n == 1 {
 			fmt.Fprint(w, "[]")
 			return
@@ -93,11 +94,11 @@ func TestReplyRestartAndMovingPages(t *testing.T) {
 	db := open()
 	doc, _ := fixture()
 	idx := Registered(registeredBook(t, doc), 9, func(state.PRKey) bool { return true })["o/r"]
-	poll := func(now time.Time) error { return Poll(t.Context(), db, c, "me", "o/r", idx, start, now) }
-	if err := poll(start); err != nil {
+	poll := func() error { return Poll(t.Context(), db, c, "me", "o/r", idx, start) }
+	if err := poll(); err != nil {
 		t.Fatal(err)
 	}
-	if err := poll(at); gh.ReadErrorCode(err) != "http_503" {
+	if err := poll(); gh.ReadErrorCode(err) != "http_503" {
 		t.Fatalf("page 2: %v", err)
 	}
 	db = open()
@@ -105,7 +106,7 @@ func TestReplyRestartAndMovingPages(t *testing.T) {
 	if err != nil || len(b.Pending) != 100 || !b.Since.Equal(start.Add(-time.Minute)) {
 		t.Fatal(err, len(b.Pending), b.Since)
 	}
-	if err := poll(at.Add(5 * time.Minute)); err != nil {
+	if err := poll(); err != nil {
 		t.Fatal(err)
 	}
 	b, err = LoadInbox(open(), c.BaseURL, 9, "o/r")
@@ -117,7 +118,7 @@ func TestReplyRestartAndMovingPages(t *testing.T) {
 			t.Errorf("id %d repeated", id)
 		}
 	}
-	t.Logf("GETs %d: initial 1, interrupted 2 (one 503), restart 2 + moving-page verification 4", requests.Load())
+	t.Logf("GETs %d: initial 1, interrupted 2 (one 503), restart 2 (one page-two retry) + moving-page verification 4", requests.Load())
 }
 
 func TestReplyFilterAndETag(t *testing.T) {
@@ -125,15 +126,9 @@ func TestReplyFilterAndETag(t *testing.T) {
 	var calls atomic.Int32
 	c := replyClient(t, func(w http.ResponseWriter, r *http.Request) {
 		n := calls.Add(1)
-		if n == 2 {
-			if r.Header.Get("If-None-Match") != `"tag"` {
-				t.Error("missing validator")
-			}
-			w.WriteHeader(304)
-			return
-		}
-		if n == 4 && r.Header.Get("If-None-Match") != "" {
-			t.Error("reused validator across since change")
+		w.Header().Set("Date", start.Add(time.Duration(n-1)*time.Minute).Format(http.TimeFormat))
+		if r.Header.Get("If-None-Match") != "" {
+			t.Error("cached a page containing skipped rows")
 		}
 		w.Header().Set("ETag", `"tag"`)
 		var rows []map[string]any
@@ -163,8 +158,8 @@ func TestReplyFilterAndETag(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i := range 4 {
-		if err := Poll(t.Context(), db, c, "me", "o/r", idx, start, start.Add(time.Duration(i)*5*time.Minute)); err != nil {
+	for range 4 {
+		if err := Poll(t.Context(), db, c, "me", "o/r", idx, start); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -177,5 +172,36 @@ func TestReplyFilterAndETag(t *testing.T) {
 	}
 	if _, err := LoadInbox(db, c.BaseURL, 9, "o/s"); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal(err)
+	}
+}
+
+func TestReplyDelayedRegistration(t *testing.T) {
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	c := replyClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Date", start.Format(http.TimeFormat))
+		w.Header().Set("ETag", `"same"`)
+		if r.Header.Get("If-None-Match") != "" {
+			w.WriteHeader(304)
+			return
+		}
+		fmt.Fprintf(w, `[{"id":5001,"in_reply_to_id":77,"created_at":%q,"updated_at":%q,"pull_request_url":"http://%s/repos/o/r/pulls/7"}]`, start.Format(time.RFC3339), start.Format(time.RFC3339), r.Host)
+	})
+	doc, _ := fixture()
+	idx := Registered(registeredBook(t, doc), 9, func(state.PRKey) bool { return true })["o/r"]
+	db, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		if err := Poll(t.Context(), db, c, "me", "o/r", idx, start); err != nil {
+			t.Fatal(err)
+		}
+		thread := idx.roots[11]
+		thread.RootID = 77
+		idx.roots[77] = thread
+	}
+	b, err := LoadInbox(db, c.BaseURL, 9, "o/r")
+	if err != nil || len(b.Pending[5001]) != 1 {
+		t.Fatal(err, b)
 	}
 }

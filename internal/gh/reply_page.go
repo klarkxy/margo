@@ -13,6 +13,7 @@ import (
 )
 
 type ReplyPage struct {
+	Date        time.Time
 	Comments    []ReplyComment
 	Next, ETag  string
 	NotModified bool
@@ -52,6 +53,7 @@ func (c *Client) ReplyPage(ctx context.Context, repo string, since time.Time, ne
 		return ReplyPage{}, err
 	}
 	result := ReplyPage{ETag: h.Get("ETag")}
+	result.Date, _ = http.ParseTime(h.Get("Date"))
 	if status == http.StatusNotModified && etag != "" {
 		result.NotModified = true
 		if result.ETag == "" {
