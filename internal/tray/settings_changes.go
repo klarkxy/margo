@@ -404,12 +404,17 @@ func (m *Model) repoChange(key string, before []store.RepoConfig) draftChange {
 			}
 		}
 	}
+	dot := strings.LastIndexByte(name, '.')
+	rowKey := dot < 0 || !isRepoField(name[dot+1:])
+	if strings.HasSuffix(name, ".") && repoRowChangeKey(strings.TrimSuffix(name, ".")) == key {
+		name = strings.TrimSuffix(name, ".")
+	}
 	a, z := index(before, name), index(f.Repos, name)
-	if a < 0 && z >= 0 {
+	if rowKey && a < 0 && z >= 0 {
 		row := f.Repos[z].Name
 		return draftChange{object: row, title: m.Text("cfgReposSec"), from: "–", to: row, undo: undoRow(m.deleteRepoRule)}
 	}
-	if a >= 0 && z < 0 {
+	if rowKey && a >= 0 && z < 0 {
 		row := before[a].Name
 		return draftChange{object: row, title: m.Text("cfgReposSec"), from: row, to: "–", undo: func() {
 			if index(f.Repos, name) >= 0 {

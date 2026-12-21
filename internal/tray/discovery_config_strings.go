@@ -89,7 +89,7 @@ func init() {
 		"repoResetSettings":        {"恢复默认审查参数", "Reset review settings", "レビュー設定を既定に戻す"},
 		"repoResetConfirm":         {"恢复默认", "Reset", "既定に戻す"},
 		"repoResetKeep":            {"保留监控和发布选择：%s · %s", "Keeping watch and publishing choices: %s · %s", "監視と投稿の選択を保持します：%s · %s"},
-		"repoResetSource":          {"以下参数恢复为全局审查默认值，仓库每日预算恢复为不限。", "These settings return to global review defaults. The daily repository budget becomes unlimited.", "以下は全体のレビュー既定値に戻り、リポジトリの日次予算は無制限になります。"},
+		"repoResetSource":          {"清除以下仓库覆盖，按适用的路由、作者、模型和全局设置继承。仓库每日预算恢复为不限。", "These overrides are cleared. Applicable routes, author, model and global settings apply. The daily repository budget becomes unlimited.", "以下の上書きを解除し、該当するルート、作成者、モデル、全体の設定を継承します。リポジトリの日次予算は無制限になります。"},
 		"repoRemovalPost":          {"改用全局发布策略：%s", "Global publishing policy will apply: %s", "全体の投稿設定を適用します：%s"},
 		"discoveryRemoveStaged":    {"应用更改后生效；当前草稿会保留其余修改。", "Takes effect after Apply changes; other draft edits remain.", "変更を適用すると有効になります。他の未保存の変更は保持されます。"},
 		"discoveryPublishIdentity": {"自动发布身份：%s。该账号将代表自己发布自动审查。", "Auto-post identity: %s. This account publishes automatic reviews.", "自動投稿の ID：%s。このアカウントが自動レビューを投稿します。"},

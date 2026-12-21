@@ -445,6 +445,7 @@ func (m *Model) inventoryDetails(c *ui.Context, pal palette, r api.WatchRepo) {
 func (m *Model) deleteRepoRule(idx int) {
 	key := store.RepoKey(m.cfgForm.Repos[idx].Name)
 	delete(m.repoMoreOpen, key)
+	delete(m.repoChoices, key)
 	m.clearRepoOverrides(key)
 	m.cfgForm.Repos = slices.Delete(m.cfgForm.Repos, idx, idx+1)
 }
@@ -453,7 +454,6 @@ func (m *Model) clearRepoOverrides(key string) {
 	delete(m.cfgForm.RepoTokenInputs, key)
 	delete(m.cfgForm.RepoMaxLinesInputs, key)
 	delete(m.repoResolutions, key)
-	delete(m.repoChoices, key)
 }
 
 type repoActionKind uint8

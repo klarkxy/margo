@@ -20,6 +20,33 @@ func TestRepoResetExclusionAndRemoval(t *testing.T) {
 	}
 	const key = "external/app.v2"
 	const other = "klarkxy/ds-dot"
+	t.Run("reset preserves pending name repair", func(t *testing.T) {
+		m, _ := discoveryT10Fixture(t, cfg, nil)
+		m.cfgForm.Repos[0].Name = "bad-name"
+		m.repositoryChoices("bad-name").Rename = "acme/service"
+		m.openRepoAction(repoReset, m.cfgForm.Repos[0])
+		m.applyRepoAction(m.repoAction)
+		if m.cfgForm.Repos[0].Model != "" || m.repositoryChoices("bad-name").Rename != "acme/service" {
+			t.Fatal("reset lost pending rename or retained model")
+		}
+	})
+	t.Run("dotted row and field undo separately", func(t *testing.T) {
+		m, _ := discoveryT10Fixture(t, cfg, nil)
+		before := []store.RepoConfig{{Name: "org/app", Model: "a"}, {Name: "org/app.model", Model: "b"}}
+		m.cfgForm.Repos = []store.RepoConfig{{Name: "org/app"}}
+		fields := changedRepoFields(before, m.cfgForm.Repos)
+		if len(fields) != 2 || fields[0] == fields[1] {
+			t.Fatal(fields)
+		}
+		m.repoChange(fields[0], before).undo()
+		if len(m.cfgForm.Repos) != 1 || m.cfgForm.Repos[0].Model != "a" {
+			t.Fatal(m.cfgForm.Repos)
+		}
+		m.repoChange(fields[1], before).undo()
+		if !slices.EqualFunc(before, m.cfgForm.Repos, store.EqualRepoConfig) {
+			t.Fatal(m.cfgForm.Repos)
+		}
+	})
 	t.Run("reset then exclude and undo", func(t *testing.T) {
 		m, f := discoveryT10Fixture(t, cfg, nil)
 		form := &m.cfgForm
