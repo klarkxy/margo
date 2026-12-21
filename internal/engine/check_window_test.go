@@ -3,6 +3,8 @@ package engine
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"testing"
 	"time"
@@ -319,5 +321,81 @@ func TestChecksWindowMixedMembers(t *testing.T) {
 				t.Fatalf("reads=%v", calls)
 			}
 		})
+	}
+}
+
+func TestChecksWindowCanceledProbeWakesEarlierWaiter(t *testing.T) {
+	h := newHarness(t)
+	h.cfg.Watch.WaitForChecks = new(true)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(503) }))
+	defer srv.Close()
+	c := &gh.Client{BaseURL: srv.URL, HTTP: srv.Client()}
+	e := h.engine
+	e.watcher = localReads{h.watcher, c}
+	host, id := c.ReadIdentity()
+	k := policy.GitHubReadKey{Host: host, Identity: id, Repo: "o/r", Operation: "get"}
+	permit, _ := e.reads.Acquire(h.ctx, k)
+	_, err := c.HeadChecks(gh.WithReadLimits(h.ctx, time.Minute, h.clock.Now), "o", "r", "seed")
+	if err == nil {
+		t.Fatal("expected server failure")
+	}
+	permit.Record(err)
+	h.clock.Advance(e.reads.Check(k).Until.Sub(h.clock.Now()))
+	if !e.reads.Check(k).Probe {
+		t.Fatal("expected probe after cooldown")
+	}
+	h.watcher.checksGate = make(chan struct{})
+	h.watcher.checksState = gh.ChecksPassed
+	h.start()
+	defer h.stop()
+	defer close(h.watcher.checksGate)
+	h.awaitPollStarted()
+	waiter, owner := state.NewPRKey("o", "r", 1), state.NewPRKey("o", "r", 2)
+	at := h.clock.Now().Add(-10 * time.Minute)
+	if err := e.call(h.ctx, func() error {
+		e.observeOpenPull(owner, openPull(2, "me", "old"), at)
+		e.decideAndDispatch(nil)
+		e.observeOpenPull(waiter, openPull(1, "me", "next"), at)
+		e.decideAndDispatch(nil)
+		if e.readProbe != e.prs[owner] || e.prs[waiter].decision.Reason != "github_read_permit" {
+			return fmt.Errorf("expected earlier waiter: %+v", e.prs[waiter].decision)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	awaitRead := func() {
+		t.Helper()
+		select {
+		case <-h.watcher.checksStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("no read, waiter=%+v", e.Snapshot().PRs[0])
+		}
+	}
+	awaitRead()
+	if err := e.call(h.ctx, func() error {
+		pull := openPull(2, "me", "old")
+		pull.Draft = true
+		e.observeOpenPull(owner, pull, at)
+		e.decideAndDispatch(nil)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	awaitRead()
+	h.barrier()
+	assertNoClaim(t, h)
+	if err := e.call(h.ctx, func() error {
+		if e.readProbe != e.prs[waiter] || len(e.checkWindow.active) != 1 || e.prs[owner].checks != nil || e.prs[waiter].checksCancel == nil {
+			return fmt.Errorf("unexpected probe handoff, active=%d", len(e.checkWindow.active))
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.watcher.mu.Lock()
+	defer h.watcher.mu.Unlock()
+	if !slices.Equal(h.watcher.checksKeys, []string{"o/r@old", "o/r@next"}) {
+		t.Fatalf("reads=%v", h.watcher.checksKeys)
 	}
 }
