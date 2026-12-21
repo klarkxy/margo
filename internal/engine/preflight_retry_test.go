@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -67,5 +68,88 @@ func TestPreflightFailureStopsAndReplays(t *testing.T) {
 	in.Pull.HeadSHA = "new"
 	if d := policy.Decide(in); d.Reason == policy.ReasonFailed || d.Retry != 0 {
 		t.Fatalf("new head: %+v", d)
+	}
+}
+
+func TestPreflightUnverifiedManualWaitsForConfirmation(t *testing.T) {
+	for _, status := range []int{404, 410} {
+		for _, confirmed := range []string{"open", "closed"} {
+			t.Run(fmt.Sprintf("%d/%s", status, confirmed), func(t *testing.T) {
+				h := newHarness(t)
+				key := state.NewPRKey("o", "r", 1)
+				var available atomic.Bool
+				var gets atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Method != "GET" || r.URL.Path != "/repos/o/r/pulls/1" {
+						t.Errorf("unexpected %s %s", r.Method, r.URL)
+						http.NotFound(w, r)
+						return
+					}
+					gets.Add(1)
+					if !available.Load() {
+						http.Error(w, "unavailable", status)
+						return
+					}
+					fmt.Fprintf(w, `{"number":1,"base":{"repo":{"full_name":"o/r"}},"head":{"sha":"abc"},"state":%q}`, confirmed)
+				}))
+				defer srv.Close()
+				client := &gh.Client{HTTP: srv.Client(), BaseURL: srv.URL}
+				h.engine.executor = queueExecutor{h.exec, client}
+				h.engine.watcher = &httpProbeWatcher{fakeWatcher: h.watcher, probe: watch.New(watch.Options{GitHub: client, Now: h.clock.Now})}
+				h.watcher.results = []watch.Result{pullResult("o/r", "o", "r", openPull(1, "me", "abc"))}
+				h.start()
+				defer h.stop()
+				h.releasePoll()
+				if _, err := h.engine.Request(h.ctx, key, state.ReviewParams{}, "tray"); err != nil {
+					t.Fatal(err)
+				}
+				req := h.book.Request(key)
+				deadline := time.Now().Add(5 * time.Second)
+				for len(h.engine.Attempts("", 10)) == 0 {
+					if time.Now().After(deadline) {
+						t.Fatal("missing failure history")
+					}
+					time.Sleep(time.Millisecond)
+				}
+				checkHeld := func() {
+					t.Helper()
+					v, _ := findPRView(h.engine.Snapshot(), key)
+					got := h.book.Request(key)
+					history := h.engine.Attempts("", 10)
+					if got == nil || got.ID != req.ID || !v.VerificationPending || v.Reason != policy.ReasonVerificationPending || v.State == "closed" || v.Running != nil || len(history) != 1 || history[0].ErrorClass != policy.ErrClassUnverified || history[0].Retry != 0 {
+						t.Fatalf("request=%+v PR=%+v history=%+v", got, v, history)
+					}
+				}
+				checkHeld()
+				for retry := 1; retry <= policy.MaxRetries; retry++ {
+					h.advance(policy.Backoff(retry))
+					checkHeld()
+				}
+				if gets.Load() != 1 {
+					t.Fatalf("GETs during backoff=%d", gets.Load())
+				}
+				h.advance(3 * time.Minute)
+				h.releasePoll()
+				checkHeld()
+				if gets.Load() != 2 {
+					t.Fatalf("missing verification probe, GETs=%d", gets.Load())
+				}
+				available.Store(true)
+				h.advance(10 * time.Minute)
+				h.releasePoll()
+				if confirmed == "closed" {
+					v, _ := findPRView(h.engine.Snapshot(), key)
+					if v.State != "closed" || h.book.Request(key) != nil || len(h.engine.Attempts("", 10)) != 1 {
+						t.Fatalf("closed PR=%+v request=%+v", v, h.book.Request(key))
+					}
+					return
+				}
+				a := h.awaitStarted()
+				if a.Trigger != policy.TriggerManual || a.RequestID != req.ID || a.Head != "abc" || a.Retry != 1 {
+					t.Fatalf("resumed attempt=%+v", a)
+				}
+				h.finishAndWait(a.ID, successResult("abc"))
+			})
+		}
 	}
 }

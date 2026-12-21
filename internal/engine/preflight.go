@@ -63,6 +63,9 @@ func (e *Engine) failPreflight(pr *prState, d policy.Decision, err error) {
 		return
 	}
 	e.indexPreflightFailure(pr, ev)
+	if class == policy.ErrClassUnverified {
+		pr.awaitVerification("execution_unverified")
+	}
 }
 
 // A single durable event preserves retry history across restarts without
