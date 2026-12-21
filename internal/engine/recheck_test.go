@@ -77,7 +77,7 @@ func TestRecheckInbox(t *testing.T) {
 		add(17, 0, 42, cmd)
 		add(18, 1, 42, "/margo unknown")
 		if n > 0 {
-			add(20, 1, 42, cmd+"\nmore")
+			add(20, 1, 42, "\\<blockquote>\n\n"+cmd+"\nmore")
 			add(21, 2, 42, cmd)
 		}
 		if n == 3 {
@@ -149,7 +149,7 @@ func TestRecheckInbox(t *testing.T) {
 		return s
 	}
 	q := check(11, policy.ReasonReady).Request
-	if q.ID != 11 || q.Head != "same" || len(q.Triggers) != 2 || q.Triggers[0].Reason != "check lock" || q.Triggers[1].Reason != "more" || check(20, policy.ReasonReady).Request.ID != 11 || check(21, policy.ReasonReady).Request.ID == 11 {
+	if q.ID != 11 || q.Head != "same" || len(q.Triggers) != 2 || q.Triggers[0].Reason != "check lock" || q.Triggers[1].Reason != "\\<blockquote>\nmore" || check(20, policy.ReasonReady).Request.ID != 11 || check(21, policy.ReasonReady).Request.ID == 11 {
 		t.Fatal(q)
 	}
 	actor(func() { pr.running = &runningAttempt{} })

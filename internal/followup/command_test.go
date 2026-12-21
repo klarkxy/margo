@@ -15,6 +15,8 @@ func TestParseRecheck(t *testing.T) {
 		{"fence ended", "~~~go\nexample\n~~~~\n" + cmd, "", true},
 		{"comment ended", "<!-- hidden -->\n" + cmd + "\nDone <!-- note -->", "Done", true},
 		{"empty", "", "", false},
+		{"escaped quote", "示例 \\<blockquote>\n\n" + cmd + "\n检查锁", "示例 \\<blockquote>\n检查锁", true},
+		{"escaped close inside quote", "<blockquote>\n\n\\</blockquote>\n\n" + cmd + "\n\n</blockquote>", "", false},
 		{"html quote paragraphs", "<blockquote>\n\n" + cmd + "\n\n</blockquote>", "", false},
 		{"html inline code", "foo <code>\n" + cmd + "\n</code>", "", false},
 		{"literal comment", "`<!--`\n\n" + cmd, "`<!--`", true},

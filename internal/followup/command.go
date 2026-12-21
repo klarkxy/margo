@@ -59,29 +59,64 @@ func ParseRecheck(body string) (string, bool) {
 	return strings.TrimSpace(strings.Join(prose, "\n")), true
 }
 
-// HTML quotes can span several Markdown blocks. Tokenize only prose and raw
-// HTML, masking code literals first so example tags never affect later lines.
+// Keep source offsets intact across paragraphs. Only Markdown HTML nodes
+// can open or close an HTML quote, including its separate closing line.
 func outsideHTML(src []byte, doc ast.Node) []byte {
 	if !bytes.Contains(src, []byte("<")) {
 		return src
 	}
+	out := bytes.Clone(src)
+	prose := bytes.Repeat([]byte{' '}, len(src))
 	input := bytes.Repeat([]byte{' '}, len(src))
-	for b := doc.FirstChild(); b != nil; b = b.NextSibling() {
-		if b.Kind() != ast.KindParagraph && b.Kind() != ast.KindHTMLBlock {
-			continue
+	include := func(s text.Segment) { copy(input[s.Start:s.Stop], src[s.Start:s.Stop]) }
+	_ = ast.Walk(doc, func(n ast.Node, entering bool) (ast.WalkStatus, error) {
+		if !entering {
+			return ast.WalkContinue, nil
 		}
-		for i := 0; i < b.Lines().Len(); i++ {
-			s := b.Lines().At(i)
-			copy(input[s.Start:s.Stop], src[s.Start:s.Stop])
-		}
-		_ = ast.Walk(b, func(n ast.Node, entering bool) (ast.WalkStatus, error) {
-			if t, ok := n.(*ast.Text); ok && entering && n.Parent().Kind() == ast.KindCodeSpan {
-				clear(input[t.Segment.Start:t.Segment.Stop])
+		var segments *text.Segments
+		switch node := n.(type) {
+		case *ast.Text:
+			if n.Parent().Kind() == ast.KindParagraph {
+				s := node.Segment
+				copy(prose[s.Start:s.Stop], src[s.Start:s.Stop])
 			}
 			return ast.WalkContinue, nil
-		})
+		case *ast.HTMLBlock:
+			segments = node.Lines()
+			if node.HasClosure() {
+				include(node.ClosureLine)
+			}
+		case *ast.RawHTML:
+			segments = node.Segments
+		default:
+			return ast.WalkContinue, nil
+		}
+		for i := 0; i < segments.Len(); i++ {
+			include(segments.At(i))
+		}
+		return ast.WalkContinue, nil
+	})
+	// A blank line splits an inline comment into multiple Markdown text nodes.
+	// Mask paired delimiters separately, never using prose to change HTML depth.
+	for start := 0; start < len(prose); {
+		i := bytes.Index(prose[start:], []byte("<!--"))
+		if i < 0 {
+			break
+		}
+		i += start
+		start = i + 4
+		if i > 0 && prose[i-1] == '\\' {
+			continue
+		}
+		end := bytes.Index(prose[start:], []byte("-->"))
+		if end < 0 {
+			break
+		}
+		start += end + 3
+		for j := i; j < start; j++ {
+			out[j] = ' '
+		}
 	}
-	out := bytes.Clone(src)
 	z := html.NewTokenizer(bytes.NewReader(input))
 	depth, pos := 0, 0
 	for {
