@@ -47,6 +47,7 @@ type RunConfig struct {
 	OnCheckpoint    func(TurnCheckpoint)
 	Logger          Logger
 	OnFirstResponse func()
+	OnReadPage      func(ReadPage)
 }
 
 const maxFormatRetries = 2
@@ -327,10 +328,11 @@ func executeOne(ctx context.Context, cfg RunConfig, call *llm.ToolUse) (part llm
 		return toolResultPart(*call, fmt.Sprintf("invalid arguments: %v", err), true)
 	}
 	started := time.Now()
+	var page ReadPage
 	var out string
 	var err error
 	if store, ok := tool.(*OutputStore); ok {
-		out, err = store.readPage(ctx, call.Args, cfg.outputLimit())
+		out, err = store.readPage(ctx, call.Args, cfg.outputLimit(), &page)
 	} else {
 		out, err = tool.Call(ctx, call.Args)
 	}
@@ -340,6 +342,9 @@ func executeOne(ctx context.Context, cfg RunConfig, call *llm.ToolUse) (part llm
 	}
 	if err := ctx.Err(); err != nil {
 		return toolResultPart(*call, err.Error(), true)
+	}
+	if cfg.OnReadPage != nil && len(page.Windows) > 0 {
+		cfg.OnReadPage(page)
 	}
 	return modelOutput(ctx, cfg, call, out)
 }

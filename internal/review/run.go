@@ -185,7 +185,7 @@ func runReview(ctx context.Context, opts Options) (Result, error) {
 	opts.sessionID = fingerprint[:32]
 	cp := newCheckpointCoordinator(opts.Checkpoints, fingerprint, opts.checkpointEndpoint(), opts.Fresh)
 
-	outputs := &agent.OutputStore{Dir: artifacts.Dir}
+	outputs := &agent.OutputStore{Dir: artifacts.Dir, Head: opts.Input.Head}
 	defer outputs.Close()
 	env := tools.Env{Outputs: outputs, OutputCap: agent.ProgramOutputCap, Snapshot: opts.Input.Snapshot, RepoDir: opts.Input.RepoDir, MainDir: opts.Input.MainDir, Base: opts.Input.Base, Worktree: opts.Input.Mode == source.ModeWorktree, SensitivePaths: opts.Input.SensitivePaths()}.WithReadCache()
 	if common.FullDiff {
@@ -616,6 +616,7 @@ func runRecheckWithCheckpoint(ctx context.Context, opts Options, common CommonPr
 	toolset, fileReader := trackRecheckReads(toolset)
 	resume, onCheckpoint := cp.agentHooks("recheck", len(history), slot.Name)
 	fileReader.seedFromResumedTurnCheckpoint(ctx, resume)
+	fileReader.head = opts.Input.Head
 	cfg := agent.RunConfig{
 		Model:           slot.Model,
 		CheckpointModel: slot.Name,
@@ -625,6 +626,7 @@ func runRecheckWithCheckpoint(ctx context.Context, opts Options, common CommonPr
 		Tools:           toolset,
 		Finish:          jsonFinish(rechecksSchema(), logger),
 		RetryFinish:     validateRebuttals,
+		OnReadPage:      fileReader.recordPage,
 		MaxTurns:        60,
 		ContextWindow:   slot.ContextWindow,
 		IdleTimeout:     slot.IdleTimeout,

@@ -158,7 +158,7 @@ func (env Env) readFiles(ctx context.Context, raw json.RawMessage) (string, erro
 	totalBudget := env.cap()
 	n := len(items)
 	headers := make([]string, n)
-	sections := make([]string, n)
+	failures := make([]string, n)
 	sizes := make([]int, n)
 	for i, o := range outcomes {
 		headers[i] = fmt.Sprintf("=== [%d/%d] ===\n", i+1, n)
@@ -173,43 +173,59 @@ func (env Env) readFiles(ctx context.Context, raw json.RawMessage) (string, erro
 			}
 			errText := strings.NewReplacer("\r", " ", "\n", " ").Replace(o.err.Error())
 			body += fmt.Sprintf("%s [error: %s]\n", label, errText)
-			sections[i] = headers[i] + body
-			sizes[i] = len(sections[i])
+			failures[i] = body
+			sizes[i] = len(headers[i]) + len(body)
 			continue
 		}
-		bodyLimit := max(1, totalBudget-len(headers[i]))
-		sections[i] = headers[i] + o.prepared.render(bodyLimit)
-		sizes[i] = len(sections[i])
+		sizes[i] = len(headers[i]) + o.prepared.renderBudget(totalBudget)
 	}
+	budgets := waterFillBudgets(sizes, totalBudget)
+	var out strings.Builder
+	out.Grow(min(totalBudget, sumBudgets(budgets)))
+	for i, o := range outcomes {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		header := headers[i]
+		if budgets[i] <= len(header) {
+			out.WriteString(fitBudget(header, budgets[i]))
+			continue
+		}
+		out.WriteString(header)
+		limit := budgets[i] - len(header)
+		body := failures[i]
+		if o.err == nil {
+			body = o.prepared.render(limit)
+		}
+		out.WriteString(fitBudget(body, limit))
+	}
+	return out.String(), nil
+}
 
-	totalSize := 0
-	for _, sz := range sizes {
-		totalSize += sz
+func sumBudgets(budgets []int) int {
+	total := 0
+	for _, n := range budgets {
+		total += n
 	}
-	if totalSize > totalBudget {
-		budgets := waterFillBudgets(sizes, totalBudget)
-		for i, o := range outcomes {
-			if sizes[i] <= budgets[i] {
-				continue
-			}
-			if o.err != nil {
-				sections[i] = fitBudget(sections[i], budgets[i])
-				continue
-			}
-			bodyLimit := max(1, budgets[i]-len(headers[i]))
-			rendered := headers[i] + o.prepared.render(bodyLimit)
-			if len(rendered) > budgets[i] {
-				rendered = fitBudget(rendered, budgets[i])
-			}
-			sections[i] = rendered
+	return total
+}
+
+// Estimate an upper bound from source lengths, without building numbered sections.
+func (p preparedRead) renderBudget(limit int) int {
+	size := len(p.prefix) + readFooterReserve + 64
+	for _, note := range p.notes {
+		size += len(note) + 1
+	}
+	for _, note := range p.extra {
+		size += len(note) + 1
+	}
+	for no := p.lo; no <= p.hi && size < limit; no++ {
+		size += len(p.lines[no-1]) + 8
+		if no >= 100000 {
+			size += len(strconv.Itoa(no)) - 5
 		}
 	}
-
-	var out strings.Builder
-	for _, sec := range sections {
-		out.WriteString(sec)
-	}
-	return fitBudget(out.String(), totalBudget), nil
+	return min(size, limit)
 }
 
 func waterFillBudgets(sizes []int, budget int) []int {

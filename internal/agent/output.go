@@ -24,7 +24,8 @@ const (
 // OutputStore owns only results produced by this review. Model input never becomes a path.
 type OutputStore struct {
 	Dir   string
-	files sync.Map // opaque ID -> host-generated file name
+	Head  string
+	files sync.Map // opaque ID -> savedResult
 }
 
 func (*OutputStore) Name() string   { return "read_result" }
@@ -39,12 +40,12 @@ func (*OutputStore) Schema() json.RawMessage {
 func (s *OutputStore) Close() {
 	s.files.Range(func(key, value any) bool {
 		s.files.Delete(key)
-		os.Remove(value.(string))
+		os.Remove(value.(savedResult).name)
 		return true
 	})
 }
 
-func (s *OutputStore) save(ctx context.Context, text string) string {
+func (s *OutputStore) save(ctx context.Context, call *llm.ToolUse, text string) string {
 	if s.Dir == "" || ctx.Err() != nil {
 		return ""
 	}
@@ -58,15 +59,15 @@ func (s *OutputStore) save(ctx context.Context, text string) string {
 		return ""
 	}
 	id := rand.Text()
-	s.files.Store(id, f.Name())
+	s.files.Store(id, savedResult{f.Name(), s.Head, sourceWindows(call, text)})
 	return id
 }
 
 func (s *OutputStore) Call(ctx context.Context, raw json.RawMessage) (string, error) {
-	return s.readPage(ctx, raw, ModelOutputCap)
+	return s.readPage(ctx, raw, ModelOutputCap, nil)
 }
 
-func (s *OutputStore) readPage(ctx context.Context, raw json.RawMessage, limit int) (string, error) {
+func (s *OutputStore) readPage(ctx context.Context, raw json.RawMessage, limit int, delivered *ReadPage) (string, error) {
 	var a struct {
 		ID     string `json:"id"`
 		Offset int64  `json:"offset"`
@@ -82,7 +83,8 @@ func (s *OutputStore) readPage(ctx context.Context, raw json.RawMessage, limit i
 	if !ok {
 		return "", unavailable
 	}
-	f, err := os.Open(name.(string))
+	saved := name.(savedResult)
+	f, err := os.Open(saved.name)
 	if err != nil {
 		return "", unavailable
 	}
@@ -119,6 +121,9 @@ func (s *OutputStore) readPage(ctx context.Context, raw json.RawMessage, limit i
 			return "", err
 		}
 		if len(encoded) <= limit {
+			if delivered != nil {
+				*delivered = ReadPage{a.ID, saved.head, int(a.Offset), int(a.Offset) + end, saved.windows}
+			}
 			return string(encoded), nil
 		}
 	}
@@ -158,7 +163,7 @@ func modelOutput(ctx context.Context, cfg RunConfig, call *llm.ToolUse, out stri
 	}
 	hint := compactedSuffix
 	if store, ok := findTool(cfg.Tools, "read_result").(*OutputStore); ok && limit > 128 {
-		if id := store.save(ctx, full); id != "" {
+		if id := store.save(ctx, call, full); id != "" {
 			hint = "\n[read_result id=" + id + " offset=0]" + compactedSuffix
 		} else {
 			hint = "\n[save failed; request a smaller range]" + compactedSuffix

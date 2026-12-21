@@ -34,6 +34,7 @@ func hasRebuttalReply(replies []source.ThreadReply) bool {
 type recheckRead struct {
 	path, output string
 	first, last  int
+	paged        bool
 }
 
 type recheckFileReader struct {
@@ -41,6 +42,8 @@ type recheckFileReader struct {
 	batchTool agent.Tool
 	mu        sync.Mutex
 	reads     []recheckRead
+	head      string
+	pages     map[string][]byteSpan
 }
 
 type recheckBatchFileReader struct {
@@ -190,6 +193,9 @@ func (e rebuttalEvidence) readPath(reads []recheckRead) string {
 }
 
 func (r recheckRead) containsLine(number int) bool {
+	if r.paged {
+		return true
+	}
 	numbered := fmt.Sprintf("%5d  ", number)
 	for line := range strings.Lines(r.output) {
 		if strings.HasPrefix(line, "[dependency fallback:") {
@@ -199,4 +205,42 @@ func (r recheckRead) containsLine(number int) bool {
 		}
 	}
 	return false
+}
+
+type byteSpan struct{ start, end int }
+
+func (r *recheckFileReader) recordPage(page agent.ReadPage) {
+	if page.Head != r.head {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.pages == nil {
+		r.pages = make(map[string][]byteSpan)
+	}
+	spans := r.pages[page.ID]
+	merged := byteSpan{page.Start, page.End}
+	keep := spans[:0]
+	for _, s := range spans {
+		if s.start <= page.Start && s.end >= page.End {
+			return
+		}
+		if s.end < page.Start || s.start > page.End {
+			keep = append(keep, s)
+			continue
+		}
+		merged.start = min(merged.start, s.start)
+		merged.end = max(merged.end, s.end)
+	}
+	r.pages[page.ID] = append(keep, merged)
+	for _, w := range page.Windows {
+		lo, _ := slices.BinarySearch(w.Bounds, merged.start)
+		hi, exact := slices.BinarySearch(w.Bounds, merged.end)
+		if !exact {
+			hi--
+		}
+		if lo < hi {
+			r.reads = append(r.reads, recheckRead{path: w.Path, first: w.First + lo, last: w.First + hi - 1, paged: true})
+		}
+	}
 }

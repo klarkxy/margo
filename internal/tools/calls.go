@@ -131,6 +131,9 @@ func (p preparedRead) renderBody(limit int) string {
 		used += len(n) + 1
 	}
 	var body strings.Builder
+	if p.wide && p.hi >= p.lo {
+		body.Grow(min(limit, len(p.lines[p.lo-1])+8))
+	}
 	shown := 0
 	truncated := false
 	for no := p.lo; no <= p.hi; no++ {
@@ -142,7 +145,8 @@ func (p preparedRead) renderBody(limit int) string {
 				truncated = true
 				break
 			}
-			return capOutput(fmt.Sprintf("%s [line %d exceeds output limit; use start_line=%d to continue]\n", p.prefix, no, no+1)+text, limit)
+			header := fmt.Sprintf("%s [line %d exceeds output limit; use start_line=%d to continue]\n", p.prefix, no, no+1)
+			return capOutput(header+text[:min(len(text), limit+1)], limit)
 		}
 		line := fmt.Sprintf("%5d  %s\n", no, text)
 		if shown > 0 && used+len(line)+readFooterReserve > limit {
