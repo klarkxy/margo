@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/margo/internal/api"
@@ -628,9 +629,27 @@ func TestRepoRecoversTemporaryIdentityError(t *testing.T) {
 		st, loaded, _, _, _, _, err := m.gitHubAuthSnapshot()
 		return loaded && err == "" && st.IdentityError != "" && st.VerifiedLogin == ""
 	})
-	c.mu.Lock()
-	// Hold the fake response until the pending frame has rendered.
 	v := ui.NewTester(m.View, 480, 750)
+	v.Frame()
+	waitPhaseB(t, func() bool {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return !m.ghAuth.loading && m.ghAuth.repoRefreshLogin == "reviewer[bot]"
+	})
+	m.mu.Lock()
+	gen := m.ghAuth.gen
+	m.mu.Unlock()
+	for range 5 {
+		v.Frame()
+	}
+	m.mu.Lock()
+	retried := m.ghAuth.gen != gen
+	m.ghAuth.repoRetryAt = time.Now().Add(-time.Second)
+	m.mu.Unlock()
+	if retried {
+		t.Fatal("redraw retried during cooldown")
+	}
+	c.mu.Lock()
 	v.Frame()
 	c.auth = api.GitHubAuthStatus{VerifiedLogin: "reviewer[bot]"}
 	c.mu.Unlock()

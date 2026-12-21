@@ -15,6 +15,7 @@ import (
 
 type gitHubAuthUIState struct {
 	repoRefreshLogin string
+	repoRetryAt      time.Time
 
 	loaded          bool
 	loading         bool
@@ -60,14 +61,16 @@ func (m *Model) gitHubAuthSnapshot() (api.GitHubAuthStatus, bool, bool, bool, bo
 	return st, m.ghAuth.loaded, m.ghAuth.discovering, m.ghAuth.busy, m.ghAuth.legacy, m.ghAuth.actionErr, loadErrText
 }
 
-// Retry once per changed inventory identity, never once per frame.
+// A changed inventory login can retry immediately. Throttle redraws for the same login.
 func (m *Model) refreshRepoIdentity(login string) {
 	m.mu.Lock()
-	if m.ghAuth.pollingWeb || m.ghAuth.loading || strings.EqualFold(m.ghAuth.repoRefreshLogin, login) {
+	cooling := strings.EqualFold(m.ghAuth.repoRefreshLogin, login) && time.Now().Before(m.ghAuth.repoRetryAt)
+	if m.ghAuth.pollingWeb || m.ghAuth.loading || m.ghAuth.busy || cooling {
 		m.mu.Unlock()
 		return
 	}
 	m.ghAuth.repoRefreshLogin = login
+	m.ghAuth.repoRetryAt = time.Now().Add(30 * time.Second)
 	m.mu.Unlock()
 	m.loadGitHubAuthStatus(true, false)
 }
@@ -134,7 +137,7 @@ func (m *Model) loadGitHubAuthStatus(force, discoverGH bool) {
 			return
 		}
 		m.ghAuth.loading = false
-		if err == nil && strings.EqualFold(st.VerifiedLogin, m.ghAuth.repoRefreshLogin) {
+		if err == nil && st.IdentityError == "" && strings.EqualFold(st.VerifiedLogin, m.ghAuth.repoRefreshLogin) {
 			m.ghAuth.repoRefreshLogin = ""
 		}
 		if discoverGH {
