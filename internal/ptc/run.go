@@ -4,7 +4,7 @@ package ptc
 
 import (
 	"encoding/json"
-	jsonv2 "encoding/json/v2"
+
 	"fmt"
 	"reflect"
 	"slices"
@@ -86,12 +86,22 @@ func failure(kind string, frames []goja.StackFrame) *Error {
 // Each runtime belongs to the calling goroutine. Interrupt alone cannot stop
 // native functions. Hard time and memory limits require worker supervision.
 func Run(req Request, host Host) (Result, *Error) {
-	return RunWithState(req, host, nil)
+	return RunWithBatch(req, host, nil)
+}
+
+// RunWithBatch sends validated arrays to batch as a single call named "batch".
+// A nil batch uses host sequentially. Results must follow request order.
+func RunWithBatch(req Request, host Host, batch Host) (Result, *Error) {
+	return run(req, host, batch, nil)
 }
 
 // RunWithState reads a host snapshot after checking this run's writes.
 // The caller keeps state immutable during execution. Only writes are returned in Stores.
-func RunWithState(req Request, host Host, state map[string]json.RawMessage) (result Result, runErr *Error) {
+func RunWithState(req Request, host Host, state map[string]json.RawMessage) (Result, *Error) {
+	return run(req, host, nil, state)
+}
+
+func run(req Request, host, batch Host, state map[string]json.RawMessage) (result Result, runErr *Error) {
 	if len(req.Code) > maxCode || len(req.Inputs) > maxBytes {
 		return Result{}, failure("limit", nil)
 	}
@@ -116,7 +126,7 @@ func RunWithState(req Request, host Host, state map[string]json.RawMessage) (res
 	vm := goja.New()
 	vm.SetParserOptions(parser.WithDisableSourceMaps)
 	vm.SetMaxCallStackSize(maxStack)
-	s := &execution{vm: vm, host: host, state: state, remaining: maxBytes, readBytes: maxBytes, result: Result{Stores: make(map[string]json.RawMessage)}}
+	s := &execution{vm: vm, host: host, batch: batch, state: state, remaining: maxBytes, readBytes: maxBytes, result: Result{Stores: make(map[string]json.RawMessage)}}
 	s.parse, _ = goja.AssertFunction(vm.Get("JSON").ToObject(vm).Get("parse"))
 	s.keys, _ = goja.AssertFunction(vm.Get("Object").ToObject(vm).Get("keys"))
 	s.objectProto = vm.NewObject().Prototype()
@@ -175,7 +185,8 @@ func RunWithState(req Request, host Host, state map[string]json.RawMessage) (res
 
 type execution struct {
 	vm                      *goja.Runtime
-	host                    Host
+	host, batch             Host
+	inBatch                 bool
 	parse, keys             goja.Callable
 	state                   map[string]json.RawMessage
 	objectProto, arrayProto *goja.Object
@@ -192,6 +203,13 @@ func (s *execution) abort(kind, tool string) goja.Value {
 }
 
 func (s *execution) call(name string, c goja.FunctionCall) goja.Value {
+	if s.inBatch && (name == "batch" || IsReadTool(name)) {
+		return s.abort("value", "batch")
+	}
+	if name == "batch" {
+		s.inBatch = true
+		defer func() { s.inBatch = false }()
+	}
 	v := c.Argument(0)
 	limit := maxBytes
 	var key string
@@ -257,16 +275,29 @@ func (s *execution) call(name string, c goja.FunctionCall) goja.Value {
 		}
 		return goja.Undefined()
 	case "batch":
-		var calls []struct {
-			Tool string          `json:"tool"`
-			Args json.RawMessage `json:"args"`
+		calls, err := ParseBatch(raw)
+		if err != nil {
+			return s.abort(batchKind(err), name)
 		}
-		if raw[0] != '[' || jsonv2.Unmarshal(raw, &calls, jsonv2.RejectUnknownMembers(true)) != nil {
-			return s.abort("value", name)
+		var results []BatchResult
+		if s.batch != nil {
+			reply, err := s.batch(name, raw)
+			if err != nil {
+				return s.abort(batchKind(err), name)
+			}
+			results, err = parseResults(reply, len(calls))
+			if err != nil {
+				return s.abort(batchKind(err), name)
+			}
 		}
 		out := s.vm.NewArray()
 		for i, item := range calls {
-			value := s.read(item.Tool, item.Args)
+			var value goja.Value
+			if s.batch == nil {
+				value = s.read(item.Tool, item.Args)
+			} else {
+				value = s.readResult(item.Tool, results[i].Data)
+			}
 			if s.err != nil {
 				return goja.Undefined()
 			}
@@ -281,20 +312,27 @@ func (s *execution) call(name string, c goja.FunctionCall) goja.Value {
 }
 
 func (s *execution) read(name string, args json.RawMessage) goja.Value {
-	if !IsReadTool(name) {
-		return s.abort("value", "batch")
-	}
 	if len(args) == 0 || args[0] != '{' {
 		return s.abort("value", name)
 	}
 	if s.host != nil {
 		if data, err := s.host(name, args); err == nil {
-			s.readBytes -= len(data)
-			if s.readBytes < 0 {
-				return s.abort("limit", name)
+			if len(data) == 0 {
+				return s.abort("value", name)
 			}
-			return s.fromJSON(data, name)
+			return s.readResult(name, data)
 		}
+	}
+	return s.readResult(name, nil)
+}
+
+func (s *execution) readResult(name string, data json.RawMessage) goja.Value {
+	if data != nil {
+		s.readBytes -= len(data)
+		if s.readBytes < 0 {
+			return s.abort("limit", name)
+		}
+		return s.fromJSON(data, name)
 	}
 	s.remaining -= len(name) + 3
 	if s.remaining < 0 {

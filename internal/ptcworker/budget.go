@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"sync"
 	"time"
+
+	"github.com/klarkxy/margo/internal/ptc"
 )
 
 const (
@@ -41,6 +43,7 @@ var defaults = limits{
 
 type Usage struct{ Calls, Data, IPC, State, Results int64 }
 type Stats struct {
+	FileReads, CacheHits, HostReads, Coalesced uint64
 	Usage
 	Success, ScriptErrors, Canceled, Exhausted, HostErrors, Unavailable, Busy uint64
 	LastError                                                                 string
@@ -137,6 +140,16 @@ func (m *meter) frame(f frame) error {
 	switch f.Kind {
 	case "call":
 		d.Calls = 1
+		if f.Tool == "batch" {
+			items, err := ptc.ParseBatch(f.Data)
+			if errors.Is(err, ptc.ErrBudget) {
+				return ErrBudget
+			}
+			if err != nil {
+				return errProtocol
+			}
+			d.Calls = int64(len(items))
+		}
 		d.Data = n
 	case "result", "run":
 		d.Data = n

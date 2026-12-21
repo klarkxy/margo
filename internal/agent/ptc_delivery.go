@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/klarkxy/margo/internal/llm"
@@ -30,6 +31,7 @@ type ptcExecutor interface {
 
 // Reads share a round budget. A failed render must not consume bytes reserved for emits.
 type ptcBudget struct {
+	mu        sync.Mutex
 	remaining int
 	overrun   bool
 	// Keep one failed request so repeated retries cannot grow the cache.
@@ -41,7 +43,7 @@ type rejectedRead struct {
 	limit      int
 }
 
-var errRoundExhausted = errors.New("PTC round budget exhausted")
+var errRoundExhausted = fmt.Errorf("%w: PTC round budget exhausted", ptcworker.ErrBudget)
 
 func (cfg RunConfig) executePTC(ctx context.Context, call *llm.ToolUse, index int, budget *ptcBudget) (part llm.Part) {
 	defer func() {
@@ -53,7 +55,10 @@ func (cfg RunConfig) executePTC(ctx context.Context, call *llm.ToolUse, index in
 	if !ok || structured.Validate(call.Args, executor.Schema()) != nil {
 		return toolResultPart(*call, "PTC unavailable or invalid arguments", true)
 	}
-	if budget.remaining <= 0 {
+	budget.mu.Lock()
+	exhausted := budget.remaining <= 0
+	budget.mu.Unlock()
+	if exhausted {
 		return toolResultPart(*call, "PTC round budget exceeded", true)
 	}
 	d := cfg.NewPTCDelivery()
@@ -79,23 +84,37 @@ func (cfg RunConfig) NewPTCDelivery() *PTCDelivery {
 }
 
 func (d *PTCDelivery) Host() ptcworker.Host {
-	host := d.cfg.ptcHost(func() int { return min(ptcReadLimit, d.budget.remaining) })
-	read := host.Call
+	host := d.cfg.PTCHost()
 	host.Call = func(ctx context.Context, name string, args json.RawMessage) (json.RawMessage, error) {
+		d.budget.mu.Lock()
 		if d.finished || d.budget.remaining <= 0 {
 			d.incomplete++
+			d.budget.mu.Unlock()
+			return nil, errRoundExhausted
+		}
+		if d.budget.overrun {
+			d.incomplete++
+			d.budget.mu.Unlock()
+			return nil, errReadOverrun
+		}
+		limit := min(ptcReadLimit, d.budget.remaining)
+		if prev := d.budget.rejected; prev != nil && prev.limit == limit && prev.name == name && prev.args == string(args) {
+			d.incomplete++
+			d.budget.mu.Unlock()
+			return nil, ErrReadBudget
+		}
+		d.budget.mu.Unlock()
+		// Read concurrently, then charge against the balance left by completed siblings.
+		data, err := d.cfg.ptcHost(func() int { return limit }).Call(ctx, name, args)
+		d.budget.mu.Lock()
+		defer d.budget.mu.Unlock()
+		if d.finished {
 			return nil, errRoundExhausted
 		}
 		if d.budget.overrun {
 			d.incomplete++
 			return nil, errReadOverrun
 		}
-		limit := min(ptcReadLimit, d.budget.remaining)
-		if prev := d.budget.rejected; prev != nil && prev.limit == limit && prev.name == name && prev.args == string(args) {
-			d.incomplete++
-			return nil, ErrReadBudget
-		}
-		data, err := read(ctx, name, args)
 		if errors.Is(err, errReadOverrun) || len(data) > limit {
 			d.budget.overrun = true
 			d.incomplete++
@@ -111,6 +130,10 @@ func (d *PTCDelivery) Host() ptcworker.Host {
 		if !ptcText(data) {
 			d.incomplete++
 			return nil, errors.New("PTC read unavailable")
+		}
+		if len(data) > d.budget.remaining {
+			d.incomplete++
+			return nil, errRoundExhausted
 		}
 		d.budget.remaining -= len(data)
 		d.observe(name, data)
@@ -196,12 +219,16 @@ func (d *PTCDelivery) observe(name string, data json.RawMessage) {
 
 // Finish accepts only a worker result, never the script, store or debug log.
 func (d *PTCDelivery) Finish(ctx context.Context, id string, result ptc.Result, runErr error) llm.Part {
+	d.budget.mu.Lock()
 	call := llm.ToolUse{Name: "run_code", ID: id}
 	coverage := fmt.Sprintf("[host reads=%d incomplete=%d truncated=%d partial=%t]", d.reads, d.incomplete, d.truncated, result.Partial || d.incomplete > 0 || d.truncated > 0 || runErr != nil)
 	if d.budget.overrun {
 		coverage += " [read backend exceeded its output limit]"
 	}
-	fail := func(reason string) llm.Part { return toolResultPart(call, coverage+" "+reason, true) }
+	fail := func(reason string) llm.Part {
+		d.budget.mu.Unlock()
+		return toolResultPart(call, coverage+" "+reason, true)
+	}
 	if d.finished {
 		return fail("PTC result already delivered")
 	}
@@ -235,6 +262,7 @@ func (d *PTCDelivery) Finish(ctx context.Context, id string, result ptc.Result, 
 		out.WriteByte('\n')
 	}
 	d.budget.remaining -= out.Len()
+	d.budget.mu.Unlock()
 	text := out.String()
 	part := modelOutputWithWindows(ctx, d.cfg, &call, text, windows)
 	if len(windows) > 0 && d.cfg.OnReadPage != nil && !part.ToolResult.IsError && part.ToolResult.Content == text {

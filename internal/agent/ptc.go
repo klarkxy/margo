@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 
 	"github.com/klarkxy/margo/internal/ptc"
@@ -11,7 +12,7 @@ import (
 	"github.com/klarkxy/margo/internal/structured"
 )
 
-var errReadOverrun = errors.New("read backend exceeded its output limit")
+var errReadOverrun = fmt.Errorf("%w: read backend exceeded its output limit", ptcworker.ErrBudget)
 var ErrReadBudget = errors.New("read budget too small for required metadata; increase budget before retrying")
 
 type structuredReadTool interface {

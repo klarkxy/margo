@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"unicode/utf8"
 
 	"github.com/klarkxy/margo/internal/llm"
@@ -276,4 +277,44 @@ func TestPTCNarrowAfterWideRead(t *testing.T) {
 	if data, err := call(t.Context(), "read_files", narrow); !errors.Is(err, errRoundExhausted) || data != nil || len(reader.limits) != 2 {
 		t.Fatal("read after exhaustion")
 	}
+}
+
+type concurrentPTCRead struct {
+	stubTool
+	started chan struct{}
+	release chan struct{}
+}
+
+func (p concurrentPTCRead) ReadJSON(ctx context.Context, _ json.RawMessage, _ int) (json.RawMessage, error) {
+	p.started <- struct{}{}
+	select {
+	case <-p.release:
+		return []byte(`{"items":[]}`), nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+func TestPTCConcurrentDeliveryBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := concurrentPTCRead{stubTool{name: "grep"}, make(chan struct{}, 2), make(chan struct{})}
+		d := RunConfig{Tools: []Tool{p}}.NewPTCDelivery()
+		d.budget.remaining = len(`{"items":[]}`)
+		h := d.Host()
+		done := make(chan error, 2)
+		for range 2 {
+			go func() { _, err := h.Call(t.Context(), "grep", []byte(`{}`)); done <- err }()
+		}
+		synctest.Wait()
+		close(p.release)
+		if len(p.started) != 2 {
+			t.Errorf("only %d concurrent reads", len(p.started))
+		}
+		a, b := <-done, <-done
+		if a != nil {
+			a, b = b, a
+		}
+		if a != nil || !errors.Is(b, ptcworker.ErrBudget) || d.budget.remaining != 0 || d.reads != 1 {
+			t.Fatalf("%v %v balance=%d reads=%d", a, b, d.budget.remaining, d.reads)
+		}
+	})
 }

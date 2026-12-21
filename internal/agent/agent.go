@@ -15,6 +15,7 @@ import (
 
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/perf"
+	"github.com/klarkxy/margo/internal/readlimit"
 	"github.com/klarkxy/margo/internal/structured"
 )
 
@@ -313,12 +314,13 @@ func toolUses(m llm.Message) []*llm.ToolUse {
 	return out
 }
 
-const maxParallelToolCalls = 4
+const maxParallelToolCalls = readlimit.RoundLimit
 
 func executeCalls(ctx context.Context, cfg RunConfig, messages []llm.Message, calls []*llm.ToolUse) []llm.Part {
 	budget := ptcBudget{remaining: ptcRoundLimit}
 	priorReads := collectContextReads(messages)
 	results := make([]llm.Part, len(calls))
+	ctx = readlimit.WithLimit(ctx, maxParallelToolCalls)
 	scheduleCalls(cfg.Tools, calls, func(i int) {
 		if err := ctx.Err(); err != nil {
 			results[i] = toolResultPart(*calls[i], err.Error(), true)
@@ -350,6 +352,14 @@ func executeOne(ctx context.Context, cfg RunConfig, call *llm.ToolUse) (part llm
 	}()
 	if err := structured.Validate(call.Args, tool.Schema()); err != nil {
 		return toolResultPart(*call, fmt.Sprintf("invalid arguments: %v", err), true)
+	}
+	if call.Name != "read_files" && call.Name != "run_code" {
+		release, err := readlimit.Acquire(ctx)
+		if err != nil {
+			return toolResultPart(*call, err.Error(), true)
+		}
+		ctx, release = readlimit.Bind(ctx, release)
+		defer release()
 	}
 	started := time.Now()
 	var page ReadPage
