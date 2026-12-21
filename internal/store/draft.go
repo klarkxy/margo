@@ -29,6 +29,9 @@ type DraftExcluded struct {
 }
 
 type PostRecord struct {
+	ReplyIDs          map[int64]int64   `json:"reply_ids,omitempty"` // reply ID to root comment ID
+	PublisherID       int64             `json:"publisher_id,omitempty"`
+	RootCommentIDs    map[string]int64  `json:"root_comment_ids,omitempty"`
 	ReviewID          int64             `json:"review_id"`
 	HTMLURL           string            `json:"html_url"`
 	PostedAt          time.Time         `json:"posted_at"`

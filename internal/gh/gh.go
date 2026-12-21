@@ -1273,18 +1273,28 @@ func (c *Client) ownerReposPath(ctx context.Context, owner, login string) (strin
 	return fmt.Sprintf("/users/%s/repos?type=owner&per_page=100", escaped), nil
 }
 
+type Identity struct {
+	ID    int64  `json:"id"`
+	Login string `json:"login"`
+}
+
+func (c *Client) CurrentIdentity(ctx context.Context) (Identity, error) {
+	var user Identity
+	if err := c.do(ctx, http.MethodGet, "/user", nil, &user); err != nil {
+		return Identity{}, err
+	}
+	return user, nil
+}
+
 func (c *Client) CurrentUser(ctx context.Context) (string, error) {
-	var payload struct {
-		Login string `json:"login"`
-	}
-	if err := c.do(ctx, http.MethodGet, "/user", nil, &payload); err != nil {
-		return "", err
-	}
-	return payload.Login, nil
+	user, err := c.CurrentIdentity(ctx)
+	return user.Login, err
 }
 
 type PullComment struct {
 	ID          int64
+	ReviewID    int64
+	AuthorID    int64
 	InReplyToID int64
 	Author      string
 	Body        string
@@ -1295,18 +1305,20 @@ type PullComment struct {
 
 type pullCommentPayload struct {
 	ID          int64     `json:"id"`
+	ReviewID    int64     `json:"pull_request_review_id"`
 	InReplyToID int64     `json:"in_reply_to_id"`
 	Body        string    `json:"body"`
 	Path        string    `json:"path"`
 	Line        int       `json:"line"`
 	CreatedAt   time.Time `json:"created_at"`
 	User        struct {
+		ID    int64  `json:"id"`
 		Login string `json:"login"`
 	} `json:"user"`
 }
 
 func pullCommentFromPayload(payload pullCommentPayload) PullComment {
-	return PullComment{ID: payload.ID, InReplyToID: payload.InReplyToID, Author: payload.User.Login, Body: payload.Body, Path: payload.Path, Line: payload.Line, CreatedAt: payload.CreatedAt}
+	return PullComment{ID: payload.ID, ReviewID: payload.ReviewID, AuthorID: payload.User.ID, InReplyToID: payload.InReplyToID, Author: payload.User.Login, Body: payload.Body, Path: payload.Path, Line: payload.Line, CreatedAt: payload.CreatedAt}
 }
 
 func (c *Client) listPullComments(ctx context.Context, path string) ([]PullComment, error) {

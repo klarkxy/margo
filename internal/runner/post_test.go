@@ -674,6 +674,10 @@ func testPostWritesPRFindingsAndRepliesResolvedBody(t *testing.T, lf ledgerFacto
 	if byID["f1"].CommentID != 501 || byID["f1"].Status != store.PRFindingOpen || byID["f1"].PostedDraftID != d.ID {
 		t.Fatalf("new row %#v", byID["f1"])
 	}
+	loaded, err := db.LoadDraft(d.ID)
+	if err != nil || loaded.Posted == nil || loaded.Posted.ReplyIDs[88] != 42 {
+		t.Fatalf("missing local reply receipt: %#v, %v", loaded.Posted, err)
+	}
 	if byID["old"].Status != store.PRFindingResolved || byID["old"].LastCheckedHead != head {
 		t.Fatalf("old row %#v", byID["old"])
 	}
