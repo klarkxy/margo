@@ -190,6 +190,14 @@ margo config explain --repo my-org/service
 
 自动初筛中，省略 `watch.authors` 或设为 `null` 时，默认允许 `OWNER`、`MEMBER` 和 `COLLABORATOR`。`CONTRIBUTOR` 是合法角色，但并非默认值。显式空列表不匹配任何人。角色未知或首尾带空白时，自动初筛暂停，直至修正并确认；托盘不会静默丢弃角色。
 
+### 实验性只读 JavaScript（PTC）
+
+默认关闭。单次试用可运行 `margo review --ptc=true`，也可在 `margo config path` 指向的配置文件顶层合并 `{"ptc":true}`。支持工具调用的模型可以用 `run_code` 合并只读查询。简单读取、补读和原文行号核对仍可使用原生工具。
+
+每个脚本使用独立的临时 Worker，内存上限为 256 MiB。Windows 需要允许创建和分配单进程 Job Object。Linux 需要在审查进程环境中将 `MARGO_PTC_CGROUP` 指向已委派的 cgroup v2 目录，为子组启用 memory 控制器，允许写入 `memory.max` 和 `memory.swap.max`，并支持直接在目标 cgroup 中创建进程。其他平台使用原生工具。
+
+在运行目录的 `ptc.json` 查看 `requested`、`enabled` 和 `reason`。隔离探测失败时自动使用原生工具，可检查 Job 限制或 cgroup 委派。立即关闭可运行 `margo review --ptc=false --fresh`，后续将 `ptc` 设为 `false` 并重启仍在使用旧配置的服务。退回旧版前移除配置键和命令行开关。详见[对照数据与离线复现](../eval/ptc/README.md)。
+
 ## 使用
 
 ```sh

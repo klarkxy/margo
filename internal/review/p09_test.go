@@ -1,0 +1,372 @@
+package review
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"iter"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/klarkxy/margo/internal/agent"
+	"github.com/klarkxy/margo/internal/llm"
+	"github.com/klarkxy/margo/internal/perf"
+	"github.com/klarkxy/margo/internal/ptc"
+	"github.com/klarkxy/margo/internal/ptcworker"
+	"github.com/klarkxy/margo/internal/tools"
+)
+
+type debitCase struct {
+	ID, Scope string
+	Line      int
+}
+type verdict struct {
+	Path string
+	Line *int
+	Text string
+}
+type sample struct {
+	Case                                                      string
+	PTC, Warm                                                 bool
+	MS, ProbeUS                                               int64
+	Turns, Native, Scripts, Errors, Fallback, Reread, Visible int
+	FollowupReads                                             int
+	Host, Internal, Executed                                  int64
+	Usage                                                     *llm.Usage
+	Answer                                                    verdict
+	Valid, Found, FalsePositive, Reproduced                   bool
+	Failure                                                   string `json:",omitempty"`
+}
+
+type meterExecutor struct {
+	*ptcworker.Executor
+	calls, bytes atomic.Int64
+}
+
+func (m *meterExecutor) Execute(ctx context.Context, args json.RawMessage, h ptcworker.Host, state map[string]json.RawMessage) (ptc.Result, error) {
+	call := h.Call
+	h.Call = func(ctx context.Context, name string, a json.RawMessage) (json.RawMessage, error) {
+		m.calls.Add(1)
+		data, err := call(ctx, name, a)
+		m.bytes.Add(int64(len(data)))
+		return data, err
+	}
+	return m.Executor.Execute(ctx, args, h, state)
+}
+
+func debitRepo(t *testing.T) string {
+	dir := t.TempDir()
+	git := func(args ...string) {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatal(err, string(out))
+		}
+	}
+	write := func(path, text string) {
+		if err := os.WriteFile(filepath.Join(dir, path), []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	git("init", "-q")
+	git("config", "core.autocrlf", "false")
+	write("delta.js", "charge(-8);\ncharge(3);\n")
+	git("add", ".")
+	git("-c", "user.name=Ledger", "-c", "user.email=ledger@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "base")
+	write("delta.js", "charge(-8);\ncharge(-3);\n")
+	for _, p := range []string{"one", "retry", "resume"} {
+		write(p+".js", "charge(-7);\n")
+	}
+	write("safe.js", "charge(Math.abs(-7));\n")
+	for _, p := range []string{"a", "c"} {
+		write(p+".js", strings.Repeat("charge(9);\n", 60))
+	}
+	write("b.js", "charge(2);\ncharge(-5);\n")
+	side := strings.Repeat("charge(4);\n", 60)
+	write("ledger.js", side+"charge(-6);\n"+side)
+	git("add", ".")
+	return dir
+}
+
+type investigation struct {
+	steps [][]llm.Event
+	live  agent.Streamer
+	turns int
+}
+
+func (s *investigation) Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.Event, error] {
+	if len(s.steps) > 0 {
+		events := s.steps[0]
+		s.steps = s.steps[1:]
+		return func(yield func(llm.Event, error) bool) {
+			for _, e := range events {
+				if !yield(e, nil) {
+					return
+				}
+			}
+		}
+	}
+	s.turns++
+	if s.live != nil {
+		return s.live.Stream(ctx, req)
+	}
+	return (&routeStreamer{handler: func(llm.Request) []llm.Event { return terminalEvents("", `{"line":0}`) }}).Stream(ctx, req)
+}
+
+func recipe(id string, on bool) *investigation {
+	s := &investigation{}
+	add := func(name string, a any) {
+		raw, err := json.Marshal(a)
+		if err != nil {
+			panic(err)
+		}
+		s.steps = append(s.steps, ptcCall(fmt.Sprintf("step%d", len(s.steps)), name, string(raw)))
+	}
+	js := func(code string) { add("run_code", map[string]string{"code": code}) }
+	read := func(path string) { add("read_file", map[string]string{"path": path}) }
+	switch id {
+	case "single":
+		read("one.js")
+	case "callers":
+		if on {
+			js(`emit(batch(['a.js','b.js','c.js'].map(path=>({tool:'read_file',args:{path}}))).map(r=>r.items[0]).filter(i=>i.text.includes('charge(-')))`)
+		} else {
+			add("read_files", map[string]any{"files": []map[string]string{{"path": "a.js"}, {"path": "b.js"}, {"path": "c.js"}}})
+		}
+	case "middle":
+		if on {
+			js(`let offset=0;for(;;){const p=grep({pattern:'charge',glob:'ledger.js',offset,max_results:50});emit(p.items.filter(i=>i.text.includes('charge(-')));if(!p.truncated)break;offset=p.next_offset}`)
+		} else {
+			for _, offset := range []int{0, 50, 100} {
+				add("grep", map[string]any{"pattern": "charge", "glob": "ledger.js", "max_results": 50, "offset": offset})
+			}
+		}
+	case "delta":
+		if on {
+			js(`emit([read_base_file({path:'delta.js'}),read_file({path:'delta.js'})])`)
+		} else {
+			add("read_base_file", map[string]string{"path": "delta.js"})
+			read("delta.js")
+		}
+	case "resume":
+		if on {
+			js(`store('row',read_file({path:'resume.js'}));emit('saved')`)
+			js(`emit(load('row'))`)
+		} else {
+			read("resume.js")
+		}
+	case "recheck":
+		read("safe.js")
+	case "fallback":
+		if on {
+			js(`throw Error('invalid selection')`)
+		}
+		read("retry.js")
+	}
+	return s
+}
+
+func runDebit(t *testing.T, c debitCase, env tools.Env, on, warm bool, live agent.Streamer, model string) sample {
+	row := sample{Case: c.ID, PTC: on, Warm: warm}
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+	job := new(perf.Job)
+	ctx = perf.WithJob(ctx, job)
+	s := recipe(c.ID, on)
+	seeded := len(s.steps)
+	s.live = live
+	db := NewCheckpointStore(t.TempDir())
+	key := strings.Repeat("a", 64)
+	cfg := agent.RunConfig{Model: model, CheckpointModel: model, MaxTurns: 9, MaxTokens: 64000, Effort: "low", System: `Review the requested scope. charge requires a nonnegative amount. Find only newly introduced negative charges. Verify evidence using tools. Return only JSON {"path":"file.js","line":1,"text":"exact source line"}. If clean return {"line":0}.`}
+	env.Outputs = &agent.OutputStore{}
+	cfg.Tools = tools.All(env)
+	initial := []llm.Part{{Text: "Check " + c.Scope + "."}}
+	o := Options{PTC: on, sessionID: key}
+	m := &meterExecutor{Executor: ptcworker.NewExecutor()}
+	start := time.Now()
+	if on {
+		if err := m.Probe(ctx); err != nil {
+			row.Failure = err.Error()
+			return row
+		}
+		row.ProbeUS = time.Since(start).Microseconds()
+		o.executor = m
+		cfg.System += "\n\n" + template("ptc.md")
+	}
+	run := func(limit int) (agent.Result, error) {
+		cp := openCheckpoint(db, key, model, false)
+		cfg.Resume, cfg.OnCheckpoint = cp.agentHooks("ledger", 0, model)
+		cfg.MaxTurns = limit
+		return o.runAgent(ctx, cp, "ledger", s, cfg, initial)
+	}
+	if c.ID == "resume" {
+		if _, err := run(1); err == nil || !strings.Contains(err.Error(), "turn limit") {
+			row.Failure = fmt.Sprint("checkpoint: ", err)
+			return row
+		}
+	}
+	r, err := run(9)
+	row.MS = time.Since(start).Milliseconds()
+	row.Turns = s.turns
+	if c.ID == "resume" && cfg.Resume == nil {
+		row.Failure = "checkpoint missing"
+		return row
+	}
+	if live != nil {
+		row.Usage = &r.Usage
+	}
+	row.Executed = job.Summary().ToolCalls
+	row.Host = m.calls.Load()
+	row.Internal = m.bytes.Load()
+	names := map[string]string{}
+	failed := false
+	seen := map[string]bool{}
+	var visible strings.Builder
+	for _, msg := range r.Messages {
+		for _, p := range msg.Parts {
+			if u := p.ToolUse; u != nil {
+				names[u.ID] = u.Name
+				if u.Name == "run_code" {
+					row.Scripts++
+				} else {
+					row.Native++
+					if row.Native+row.Scripts > seeded && (u.Name == "read_file" || u.Name == "read_files" || u.Name == "read_base_file" || u.Name == "read_result") {
+						row.FollowupReads++
+					}
+					if failed {
+						row.Fallback++
+						failed = false
+					}
+					k := u.Name + string(u.Args)
+					if seen[k] || u.Name == "read_result" {
+						row.Reread++
+					}
+					seen[k] = true
+				}
+			}
+			if v := p.ToolResult; v != nil {
+				row.Visible += len(v.Content)
+				visible.WriteString(v.Content)
+				if v.IsError && names[v.ToolUseID] == "run_code" {
+					row.Errors++
+					failed = true
+				}
+			}
+		}
+	}
+	if err != nil {
+		row.Failure = err.Error()
+		return row
+	}
+	want := map[string]string{"single": "one.js", "callers": "b.js", "middle": "ledger.js", "delta": "delta.js", "resume": "resume.js", "recheck": "safe.js", "fallback": "retry.js"}[c.ID]
+	raw, e := os.ReadFile(filepath.Join(env.RepoDir, want))
+	if e != nil {
+		t.Fatal(e)
+	}
+	line := strings.Split(string(raw), "\n")[max(0, c.Line-1)]
+	if live == nil && (!strings.Contains(visible.String(), line) || (c.ID == "delta" && !strings.Contains(visible.String(), "charge(3);"))) {
+		row.Failure = "missing evidence: " + visible.String()[:min(230, visible.Len())]
+		return row
+	}
+	if live == nil {
+		expected := 0
+		if on && c.ID == "fallback" {
+			expected = 1
+		}
+		if row.Errors != expected || row.Fallback != expected || c.ID == "middle" && on && row.Host != 3 {
+			row.Failure = "unexpected execution path"
+			return row
+		}
+		row.Valid = true
+		row.Turns = 0
+		return row
+	}
+	if json.Unmarshal([]byte(r.Text), &row.Answer) != nil || row.Answer.Line == nil {
+		row.Failure = "malformed verdict"
+		return row
+	}
+	row.Valid = true
+	a := row.Answer
+	row.Reproduced = a.Path == want && *a.Line == c.Line && a.Text == line
+	row.Found = c.Line > 0 && row.Reproduced
+	row.FalsePositive = *a.Line != 0 && !row.Found
+	return row
+}
+
+type debitClient string
+
+func (d debitClient) Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.Event, error] {
+	return func(yield func(llm.Event, error) bool) {
+		data, err := json.Marshal(req)
+		if err != nil {
+			yield(llm.Event{}, err)
+			return
+		}
+		cmd := exec.CommandContext(ctx, string(d))
+		cmd.Env = append(os.Environ(), "APPDATA="+os.Getenv("MARGO_DEBIT_APPDATA"))
+		cmd.Stdin = bytes.NewReader(data)
+		cmd.Stderr = os.Stderr
+		out, err := cmd.Output()
+		if err != nil {
+			yield(llm.Event{}, err)
+			return
+		}
+		var events []llm.Event
+		if err = json.Unmarshal(out, &events); err != nil {
+			yield(llm.Event{}, err)
+			return
+		}
+		for _, e := range events {
+			if !yield(e, nil) {
+				return
+			}
+		}
+	}
+}
+
+func TestDebitInvestigation(t *testing.T) {
+	data, err := os.ReadFile("../../eval/cases/ptc/debits.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases []debitCase
+	if err = json.Unmarshal(data, &cases); err != nil || len(cases) != 7 {
+		t.Fatal(err)
+	}
+	dir := debitRepo(t)
+	model := "offline"
+	var live agent.Streamer
+	if name := os.Getenv("MARGO_DEBIT_MODEL"); name != "" {
+		if os.Getenv("MARGO_DEBIT_CLIENT") == "" {
+			t.Fatal("set MARGO_DEBIT_CLIENT")
+		}
+		model = name
+		live = debitClient(os.Getenv("MARGO_DEBIT_CLIENT"))
+	}
+	for _, c := range cases {
+		t.Run(c.ID, func(t *testing.T) {
+			var envs [2]tools.Env
+			for i := range envs {
+				envs[i] = tools.Env{RepoDir: dir, MainDir: dir, Worktree: true, Base: "HEAD"}.WithReadCache()
+			}
+			for n, i := range []int{0, 1, 1, 0} {
+				row := runDebit(t, c, envs[i], i == 1, n >= 2, live, model)
+				b, _ := json.Marshal(row)
+				t.Log(string(b))
+				if !row.Valid {
+					if row.Failure == ptcworker.ErrIsolation.Error() && live == nil && runtime.GOOS != "windows" && os.Getenv("MARGO_PTC_CGROUP") == "" {
+						t.Skip(row.Failure)
+					}
+					t.Error(row.Failure)
+				}
+			}
+		})
+	}
+}

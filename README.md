@@ -190,6 +190,14 @@ GitHub credentials are required for `margo pr` and `margo post`; `margo serve` a
 
 For automatic screening, omitted or null `watch.authors` uses `OWNER`, `MEMBER` and `COLLABORATOR`. `CONTRIBUTOR` is valid but not a default. An explicit empty list matches nobody. An unknown role or surrounding whitespace pauses automatic screening until the list is corrected and confirmed; the tray never silently drops a role.
 
+### Experimental read-only JavaScript (PTC)
+
+PTC defaults to off. Try `margo review --ptc=true` for one review, or merge `{"ptc":true}` into the top level of the file shown by `margo config path`. A tool-capable model can combine read-only queries in `run_code`. Native tools remain available for simple reads, incomplete results and exact line checks.
+
+Each script runs in a disposable worker with a 256 MiB limit. Windows needs permission to create and assign a single-process Job Object. Linux needs a delegated cgroup v2 directory in `MARGO_PTC_CGROUP` in the review process environment, the memory controller enabled for children, writable `memory.max` and `memory.swap.max`, and support for starting a process directly in a cgroup. Other platforms use native tools.
+
+Check the run's `ptc.json` for `requested`, `enabled` and `reason`. A failed isolation probe selects native tools. Check job restrictions or cgroup delegation before retrying. For immediate rollback use `margo review --ptc=false --fresh`, set `ptc` to `false` for subsequent runs and restart any service using the old configuration. Remove the key and omit the flag before reverting to a pre-PTC binary. See [paired measurements and offline checks](eval/ptc/README.md).
+
 ## Usage
 
 ```sh
