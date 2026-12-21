@@ -114,3 +114,75 @@ func TestPreparePRReviewThreadRecheck(t *testing.T) {
 		t.Fatalf("push result %+v, err %v", res, err)
 	}
 }
+
+func TestPushClosedExpansion(t *testing.T) {
+	_, base, head := setupReviewPRRepo(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/o/r/pulls/7":
+			fmt.Fprintf(w, `{"number":7,"state":"open","head":{"sha":%q},"base":{"repo":{"full_name":"o/r"},"sha":%q,"ref":"main"}}`, head, base)
+		case "/repos/o/r/pulls/7/comments":
+			fmt.Fprint(w, `[]`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	book := openBookLedger(t).(bookLedger).Book
+	k := state.NewPRKey("o", "r", 7)
+	at := time.Now().UTC()
+	f := postTestFinding()
+	f.Title = "published original"
+	d := store.Draft{Owner: "o", Repo: "r", Number: 7, BaseSHA: base, HeadSHA: base, Model: "fake", Findings: []finding.Finding{f}}
+	if err := book.SaveDraft(&d); err != nil {
+		t.Fatal(err)
+	}
+	if err := book.MarkDraftPosted(d.ID, store.PostRecord{ReviewID: 1, PostedAt: at, RootCommentIDs: map[string]int64{f.ID: 42}}); err != nil {
+		t.Fatal(err)
+	}
+	row := store.PRFinding{Repo: "o/r", Number: 7, Finding: f, CommentID: 42, PostedDraftID: d.ID, Status: store.PRFindingOpen, LastCheckedHead: base}
+	row.Finding.Title = "projected row"
+	other := row
+	other.Finding.ID = "other"
+	other.Status = store.PRFindingResolved
+	other.CommentID = 43
+	if err := book.UpsertPRFindings([]store.PRFinding{row, other}); err != nil {
+		t.Fatal(err)
+	}
+	q := followup.Recheck{ID: 25, PR: k, RootID: 42, DraftID: d.ID, FindingID: f.ID, Head: base, Triggers: []followup.Trigger{{CommentID: 25, UpdatedAt: at, Body: "first B"}}}
+	before, _ := book.RecheckTarget(k, q.Key())
+	if ok, err := book.ApplyRecheck(k, q.Key(), before, finding.Recheck{ID: f.ID, Status: finding.RecheckRebutted}, state.AttemptEvent{Ev: state.EvFinished, ID: "first", At: at, Head: base, PR: k.String(), Outcome: state.OutcomeSucceeded}); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	q.Triggers = append(q.Triggers, followup.Trigger{CommentID: 29, UpdatedAt: at.Add(time.Minute), Body: "late A"})
+	invalid := q
+	invalid.ID = 99
+	invalid.Triggers = []followup.Trigger{{CommentID: 99, UpdatedAt: at, Body: "unrelated"}}
+	deps := Deps{Config: store.Config{Model: "fake", Repos: []store.RepoConfig{{Name: "o/r"}}}, Ledger: book, GitHub: &gh.Client{BaseURL: server.URL, HTTP: server.Client()}}
+	old := executeReview
+	defer func() { executeReview = old }()
+	for _, initial := range []bool{true, false} {
+		req := PRRequest{Owner: "o", Repo: "r", Number: 7, RefreshPending: func(context.Context) ([]followup.Recheck, error) { return []followup.Recheck{invalid, q, q}, nil }}
+		if initial {
+			req.Pending = []followup.Recheck{q, invalid}
+		}
+		executeReview = func(ctx context.Context, _ store.Config, opts ReviewOptions, in *source.ReviewInput) (review.Result, error) {
+			if opts.RefreshPrior == nil || (initial && len(in.Prior) != 1) || (!initial && len(in.Prior) != 0) {
+				t.Fatalf("initial=%v priors=%d refresh=%v", initial, len(in.Prior), opts.RefreshPrior != nil)
+			}
+			refreshed, err := opts.RefreshPrior(ctx)
+			if err != nil || len(refreshed) != 1 || refreshed[0].Finding.Title != f.Title {
+				t.Fatal(refreshed, err)
+			}
+			text := fmt.Sprint(refreshed[0].Replies)
+			if !strings.Contains(text, "late A") || !strings.Contains(text, "first B") || strings.Contains(text, "unrelated") {
+				t.Fatal(text)
+			}
+			return review.Result{Rechecks: []finding.Recheck{{ID: f.ID, Status: finding.RecheckOpen}}}, nil
+		}
+		res, err := PreparePRReview(t.Context(), deps, req)
+		if err != nil || len(res.Draft.Rechecks) != 1 || res.Draft.HeadSHA != head {
+			t.Fatal(err, res.Draft.Rechecks)
+		}
+	}
+}

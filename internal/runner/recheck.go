@@ -1,11 +1,13 @@
 package runner
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
 
 	"github.com/klarkxy/margo/internal/finding"
+	"github.com/klarkxy/margo/internal/followup"
 	"github.com/klarkxy/margo/internal/gh"
 	"github.com/klarkxy/margo/internal/sink"
 	"github.com/klarkxy/margo/internal/source"
@@ -120,4 +122,43 @@ func linkResolvedHistory(found []finding.Finding, rows []store.PRFinding, req PR
 			}
 		}
 	}
+}
+
+// A closed finding can join a push only through a ledger-approved extension.
+// Keep the accepted requests alongside their originals so rejected evidence
+// cannot leak into another request for the same finding.
+func pushRecheckRows(ledger Ledger, rows, regular []store.PRFinding, req PRRequest) ([]store.PRFinding, []followup.Recheck, error) {
+	if len(req.Pending) == 0 {
+		return regular, nil, nil
+	}
+	byID := make(map[string]store.PRFinding, len(rows))
+	for _, row := range rows {
+		byID[row.Finding.ID] = row
+	}
+	selected := slices.Clone(regular)
+	var accepted []followup.Recheck
+	for _, q := range req.Pending {
+		row, ok := byID[q.FindingID]
+		if !ok || row.PostedDraftID != q.DraftID {
+			continue
+		}
+		switch row.Status {
+		case store.PRFindingOpen, store.PRFindingUnclear:
+			accepted = append(accepted, q)
+		case store.PRFindingResolved, store.PRFindingRebutted:
+			target := req
+			target.Target = &q
+			original, _, err := recheckTarget(ledger, []store.PRFinding{row}, target)
+			if errors.Is(err, ErrRefused) {
+				continue
+			}
+			if err != nil {
+				return nil, nil, err
+			}
+			selected = append(selected, original)
+			accepted = append(accepted, q)
+			delete(byID, q.FindingID)
+		}
+	}
+	return selected, accepted, nil
 }

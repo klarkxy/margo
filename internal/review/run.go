@@ -316,7 +316,7 @@ func runReview(ctx context.Context, opts Options) (Result, error) {
 		})
 	}
 	defer finalize()
-	if len(groups) == 0 && len(opts.Input.Prior) == 0 {
+	if len(groups) == 0 && len(opts.Input.Prior) == 0 && opts.RefreshPrior == nil {
 		empty := []finding.Finding{}
 		_ = artifacts.WriteDebugJSON("candidates.json", []finding.Candidate{})
 		_ = artifacts.WriteDebugJSON("findings.json", empty)

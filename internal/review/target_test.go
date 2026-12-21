@@ -103,7 +103,7 @@ func TestTargetOnlyRequiresOnePrior(t *testing.T) {
 
 func TestRecheckFreshPrior(t *testing.T) {
 	prior := source.PriorFinding{Finding: findingForTest("target")}
-	input := &source.ReviewInput{Mode: source.ModePR, Diff: &diff.Set{}, Prior: []source.PriorFinding{prior}}
+	input := &source.ReviewInput{Mode: source.ModePR, Diff: &diff.Set{}}
 	client := &sequenceStreamer{responses: [][]llm.Event{terminalEvents("submit_rechecks", `{"rechecks":[{"id":"target","status":"open","note":"checked"}]}`)}}
 	res, err := Run(t.Context(), Options{Input: input, Client: client, Model: "fake", Artifacts: &Artifacts{Dir: t.TempDir()}, RefreshPrior: func(context.Context) ([]source.PriorFinding, error) {
 		prior.Replies = []source.ThreadReply{{Body: "late evidence in caller.go:42"}}

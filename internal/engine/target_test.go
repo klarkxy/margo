@@ -699,3 +699,56 @@ func TestTargetClosedGroupRetry(t *testing.T) {
 		})
 	}
 }
+
+func TestReplyExpandedPush(t *testing.T) {
+	for _, include := range []bool{false, true} {
+		t.Run(map[bool]string{false: "missing", true: "covered"}[include], func(t *testing.T) {
+			h, _, actor, scan := setupRecheckInbox(t)
+			e := h.engine
+			k := state.NewPRKey("o", "r", 7)
+			scan(0)
+			before := e.book.PublishedPR(k)
+			actor(func() { e.executor = targetExecutor{h.exec} })
+			scan(11)
+			first := h.awaitStarted()
+			h.finishAndWait(first.ID, ExecResult{Rechecks: []finding.Recheck{{ID: "f2", Status: finding.RecheckRebutted}}, Usage: &state.Usage{Output: 7}})
+			actor(func() { e.executor = h.exec })
+			scan(11)
+			actor(func() {
+				e.executor = targetExecutor{h.exec}
+				pr := e.prs[k]
+				pr.obs.HeadSHA = "next"
+				pr.obs.HeadSeenAt = h.clock.Now().Add(-time.Hour)
+				e.decideAndDispatch([]state.PRKey{k})
+			})
+			a := h.awaitStarted()
+			if a.Trigger != policy.TriggerWatch || a.Head != "next" || len(a.Pending) != 1 || a.Pending[0].Key().CommentID != 29 {
+				t.Fatal(a)
+			}
+			pending, err := a.RefreshPending(t.Context())
+			if err != nil || len(pending) != 1 || len(pending[0].Triggers) != 2 {
+				t.Fatal(pending, err)
+			}
+			d := draftFor("o", "r", 7, "next")
+			if include {
+				d.Rechecks = []finding.Recheck{{ID: "f2", Status: finding.RecheckOpen}}
+			}
+			h.finishAndWait(a.ID, ExecResult{Draft: d, Usage: &state.Usage{Output: 11}})
+			actor(func() {
+				if (len(e.pendingRechecks(k)) == 0) != include || len(e.watchStarts) != 2 {
+					t.Error("consumption did not match draft")
+				}
+				if g, r := e.dailyTokenUsage(h.clock.Now(), k.FullName()); g != 18 || r != 18 {
+					t.Error(g, r)
+				}
+			})
+			after := e.book.PublishedPR(k)
+			if !reflect.DeepEqual(before.Findings[0], after.Findings[0]) || !reflect.DeepEqual(before.Drafts, after.Drafts) {
+				t.Error("other blocker or baseline changed")
+			}
+			assertSingleFinishedEvent(t, h.store, first.ID)
+			assertSingleFinishedEvent(t, h.store, a.ID)
+			h.expectNoStart()
+		})
+	}
+}

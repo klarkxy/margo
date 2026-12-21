@@ -370,6 +370,13 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 	var discussionErr error
 	var discussion []gh.PullComment
 	newHead := baselineOK && !strings.EqualFold(pr.HeadSHA, baseline.HeadSHA)
+	regularRows := priorRows
+	if req.Target == nil {
+		priorRows, req.Pending, err = pushRecheckRows(d.Ledger, rows, regularRows, req)
+		if err != nil {
+			return out, err
+		}
+	}
 	if len(priorRows) > 0 && (newHead || len(req.Pending) > 0) {
 		metaWG.Add(1)
 		go func() {
@@ -465,7 +472,7 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 		progress = d.Tracker.Stage
 	}
 	var refresh func(context.Context) ([]source.PriorFinding, error)
-	if req.Target == nil && req.RefreshPending != nil && len(priorRows) > 0 && newHead {
+	if req.Target == nil && req.RefreshPending != nil && len(rows) > 0 && newHead {
 		refresh = func(ctx context.Context) ([]source.PriorFinding, error) {
 			pending, err := req.RefreshPending(ctx)
 			if err != nil {
@@ -473,8 +480,13 @@ func PreparePRReview(ctx context.Context, d Deps, req PRRequest) (PRResult, erro
 			}
 			fresh := req
 			fresh.Pending = pending
-			updated := make([]source.PriorFinding, 0, len(priorRows))
-			for _, row := range priorRows {
+			candidates, accepted, err := pushRecheckRows(d.Ledger, rows, regularRows, fresh)
+			if err != nil {
+				return nil, err
+			}
+			fresh.Pending = accepted
+			updated := make([]source.PriorFinding, 0, len(candidates))
+			for _, row := range candidates {
 				prior, _ := threadPrior(fresh, pr.HTMLURL, row, discussion)
 				updated = append(updated, prior)
 			}
