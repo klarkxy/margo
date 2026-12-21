@@ -30,6 +30,9 @@ func (e *Engine) startAttempt(pr *prState, now time.Time) bool {
 		Params:    d.Params,
 		Gen:       pr.gen,
 	}
+	if req := e.book.Request(pr.key); req != nil && req.ID == d.RequestID {
+		attempt.ExpectedHead = req.Head
+	}
 	ev := state.AttemptEvent{
 		Ev: state.EvStarted, ID: attempt.ID, At: now,
 		PR: pr.key.String(), Head: head, Gen: pr.gen,
@@ -160,6 +163,8 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 			outcome = state.OutcomeSuperseded
 		case ra.cause == causeShutdown:
 			outcome = state.OutcomeInterrupted
+		case errors.Is(result.Err, gh.ErrReadHeld):
+			outcome, errClass = state.OutcomeInterrupted, readHeldClass
 		case errors.Is(ra.causeCtx.Err(), context.DeadlineExceeded):
 			outcome = state.OutcomeTimedOut
 			errClass = policy.ErrClassTimeout
@@ -240,6 +245,11 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 	view.Usage = result.Usage
 	view.Perf = result.Perf
 	e.recordTokenSpend(now, key.FullName(), ev.Usage, now)
+	if errClass == readHeldClass {
+		e.refundHeldStart(view)
+		e.decideAndDispatch(nil)
+		return
+	}
 	e.indexFinishedAttempt(pr, view)
 	pr.summaries = append(pr.summaries, policy.AttemptSummary{
 		ID: id, Head: head, Trigger: ra.attempt.Trigger, Retry: ra.attempt.Retry,
@@ -301,6 +311,14 @@ func (e *Engine) finishAttempt(key state.PRKey, id string, result ExecResult) {
 // new publish intent starts.
 func (e *Engine) startAutoPost(pr *prState, attemptID, draftID, head string, trigger policy.Trigger) {
 	key := pr.key
+	if status := e.readStatus(key.FullName(), "get_pr"); !status.Allowed {
+		e.watchRead(status)
+		if _, waiting := e.deferred[attemptID]; !waiting {
+			e.deferAutoPost(pr, attemptID, draftID, head, trigger, "github_read_"+status.Reason)
+		}
+		return
+	}
+	delete(e.deferred, attemptID)
 	pr.publishing = true
 	pr.dirty = true
 	version := e.pullVersion(key)
@@ -345,6 +363,8 @@ func (e *Engine) startAutoPost(pr *prState, attemptID, draftID, head string, tri
 				p.dirty = true
 			}
 			switch {
+			case publication.Status == PublicationDeferred:
+				e.deferAutoPost(pr, attemptID, draftID, head, trigger, publication.Reason)
 			case refused != nil:
 				e.settleAutoPost(pr, attemptID, draftID, head, trigger, *refused, publication)
 			default:

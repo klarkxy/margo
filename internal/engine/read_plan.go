@@ -11,7 +11,7 @@ import (
 	"github.com/klarkxy/margo/internal/state"
 )
 
-var errReadHeld = errors.New("GitHub read waiting for permission")
+var errReadHeld = gh.ErrReadHeld
 
 type heldRead struct{ key policy.GitHubReadKey }
 
@@ -160,10 +160,21 @@ func (e *Engine) nextAction(pr *prState, d policy.Decision, now time.Time) polic
 }
 
 type detailRead struct {
+	waiters  []context.Context
+	stops    []func() bool
 	cancel   context.CancelFunc
 	canceled bool
 	done     chan struct{}
 	err      error
+}
+
+func (r *detailRead) wanted() bool {
+	for _, ctx := range r.waiters {
+		if ctx.Err() == nil {
+			return true
+		}
+	}
+	return len(r.waiters) == 0
 }
 
 func (pr *prState) cancelDetail() {
@@ -174,6 +185,9 @@ func (pr *prState) cancelDetail() {
 }
 
 func (e *Engine) startDetail(pr *prState, client *gh.Client, reopen bool) *detailRead {
+	if pr.detail != nil && !pr.detail.wanted() {
+		pr.cancelDetail()
+	}
 	if pr.detail != nil && !pr.detail.canceled {
 		return pr.detail
 	}
@@ -188,6 +202,9 @@ func (e *Engine) startDetail(pr *prState, client *gh.Client, reopen bool) *detai
 		defer e.bgWG.Done()
 		live, err := client.GetPR(gh.WithReadClass(ctx, gh.ReadInteractive), key.Owner, key.Repo, key.Number)
 		e.send(func() {
+			for _, stop := range r.stops {
+				stop()
+			}
 			defer close(r.done)
 			defer cancel()
 			if pr.detail != r {
@@ -200,7 +217,7 @@ func (e *Engine) startDetail(pr *prState, client *gh.Client, reopen bool) *detai
 				defer e.wakeReads()
 			}
 			r.err = errReadHeld
-			if !e.shutdown && !errors.Is(ctx.Err(), context.Canceled) && active == e.readClient() && version == e.pullVersion(key) && pr == e.prs[key] {
+			if !e.shutdown && r.wanted() && !errors.Is(ctx.Err(), context.Canceled) && active == e.readClient() && version == e.pullVersion(key) && pr == e.prs[key] {
 				if err == nil && live.Matches(key.Owner, key.Repo, key.Number) && live.State == "open" && live.HeadSHA != "" {
 					e.observeOpenPull(key, live.Pull(), e.clock.Now())
 					r.err = nil

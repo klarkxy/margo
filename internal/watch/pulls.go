@@ -393,6 +393,9 @@ func (w *Watcher) ProbePRs(ctx context.Context, keys []state.PRKey) map[state.PR
 				}
 				key := batch[i]
 				pr, err := ghClient.GetPR(ctx, key.Owner, key.Repo, key.Number)
+				if errors.Is(err, gh.ErrReadHeld) {
+					continue
+				}
 				probed := ClassifyPR(key, pr, err)
 				outMu.Lock()
 				out[key] = probed

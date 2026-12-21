@@ -183,7 +183,6 @@ func (e *Engine) retryDeferredPublications(now time.Time) {
 			e.abandonDeferred(pr, id, d, string(reason))
 			continue
 		}
-		delete(e.deferred, id)
 		e.startAutoPost(pr, id, d.draftID, d.head, d.trigger)
 	}
 }

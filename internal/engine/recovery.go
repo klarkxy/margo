@@ -8,6 +8,21 @@ import (
 	"github.com/klarkxy/margo/internal/state"
 )
 
+const readHeldClass policy.ErrorClass = "github_read_held"
+
+// A wire-time denial finishes the journal entry but leaves the previous retry sequence intact.
+func (e *Engine) refundHeldStart(v *AttemptView) {
+	if v.Trigger != policy.TriggerWatch {
+		return
+	}
+	for i, at := range e.watchStarts {
+		if at.Equal(v.StartedAt) {
+			e.watchStarts = append(e.watchStarts[:i], e.watchStarts[i+1:]...)
+			return
+		}
+	}
+}
+
 // All startup candidates share one admission time, owned by the event loop.
 // A new request or head bypasses the startup backlog.
 type recoveryPlan struct {

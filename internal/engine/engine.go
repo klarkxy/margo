@@ -37,14 +37,15 @@ type PRProber interface {
 var ErrStopped = errors.New("engine stopped")
 
 type Attempt struct {
-	ID        string
-	PR        state.PRKey
-	Head      string
-	Trigger   policy.Trigger
-	Retry     int
-	RequestID string
-	Params    state.ReviewParams
-	Gen       uint64
+	ExpectedHead string
+	ID           string
+	PR           state.PRKey
+	Head         string
+	Trigger      policy.Trigger
+	Retry        int
+	RequestID    string
+	Params       state.ReviewParams
+	Gen          uint64
 }
 
 type Progress struct{ Stage, Head string }

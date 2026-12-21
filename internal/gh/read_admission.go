@@ -3,10 +3,13 @@ package gh
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/url"
 	"strings"
 	"time"
 )
+
+var ErrReadHeld = errors.New("GitHub read waiting for permission")
 
 type readAdmissionKey struct{}
 type readAdmission func(ctx context.Context, host, identity, repo, operation string) (record func(error), err error)

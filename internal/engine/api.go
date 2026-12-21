@@ -77,7 +77,17 @@ func (e *Engine) RecheckClosed(ctx context.Context, k state.PRKey, client *gh.Cl
 		if pr == nil || pr.obs == nil || pr.obs.State != "closed" {
 			return nil, runner.ErrRefused
 		}
-		return e.startDetail(pr, client, true), nil
+		r := e.startDetail(pr, client, true)
+		r.waiters = append(r.waiters, ctx)
+		stop := context.AfterFunc(ctx, func() {
+			e.send(func() {
+				if pr.detail == r && !r.wanted() {
+					pr.cancelDetail()
+				}
+			})
+		})
+		r.stops = append(r.stops, stop)
+		return r, nil
 	})
 	if err != nil {
 		return err

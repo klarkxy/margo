@@ -597,6 +597,9 @@ func (c *Client) doRawTracked(ctx context.Context, method, path string, payload 
 			var api *APIError
 			if errors.As(err, &api) {
 				api.Method, api.Path = method, readOperation(displayPath)
+				if admit != nil && api.RateLimited {
+					err = errors.Join(ErrReadHeld, err)
+				}
 			}
 			return 0, nil, nil, err
 		}

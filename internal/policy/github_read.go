@@ -141,12 +141,17 @@ func (g *GitHubReadGate) status(key GitHubReadKey, now time.Time) GitHubReadStat
 	s.Allowed = false
 	if c.probe != nil || local != nil && local.probe != nil {
 		s.Reason = "permit"
-	} else if !now.Before(s.Until) && (c.operation == key.Operation || c.reason == string(gh.ReadRateLimit)) {
-		// Quota is account-wide. Its original caller may have been canceled.
-		// Server incidents still require the failing operation.
+	} else if !now.Before(s.Until) && (c.canConfirm(key) ||
+		c.operation == "list_pulls" && key.Repo == "" && (key.Operation == "current_user" || key.Operation == "list_repos" || key.Operation == "get")) {
+		// Discovery must verify identity and enumerate owners before listing pulls.
+		// These reads share the probe slot but cannot confirm list recovery.
 		s.Allowed, s.Probe = true, true
 	}
 	return s
+}
+
+func (c *readCooldown) canConfirm(key GitHubReadKey) bool {
+	return c.operation == key.Operation || c.reason == string(gh.ReadRateLimit)
 }
 
 func (g *GitHubReadGate) Acquire(ctx context.Context, key GitHubReadKey) (*GitHubReadPermit, GitHubReadStatus) {
@@ -212,6 +217,17 @@ func (p *GitHubReadPermit) Record(err error) {
 		defer g.notify()
 		success := !p.superseded && err == nil && p.ctx.Err() == nil
 		if !success && !p.superseded && p.ctx.Err() == nil && !errors.Is(err, context.Canceled) && (!attributed || failure.Kind != gh.ReadRateLimit && failure.Kind != gh.ReadServer && failure.Kind != gh.ReadCanceled) {
+			var api *gh.APIError
+			if shared.owns(p) && shared.reason == string(gh.ReadRateLimit) && key.Repo != "" &&
+				errors.As(err, &api) && (api.Status == 403 || api.Status == 404) {
+				// A repository denial says nothing about the account quota. Leave
+				// the shared probe available to another path immediately.
+				if local == nil && len(group.local)+group.inFlight < maxReadPaths {
+					local = &readCooldown{operation: key.Operation, reason: string(failure.Kind), probe: p.readReservation}
+					group.local[key] = local
+				}
+				shared.probe = nil
+			}
 			for _, cooldown := range []*readCooldown{local, shared} {
 				if cooldown.owns(p) {
 					cooldown.until = g.now().Add(time.Minute)
@@ -219,7 +235,7 @@ func (p *GitHubReadPermit) Record(err error) {
 				}
 			}
 		}
-		if shared.release(p, success) {
+		if shared != nil && shared.release(p, success && shared.canConfirm(key)) {
 			group.shared = nil
 			group.recent = [2]readIncident{}
 		}
