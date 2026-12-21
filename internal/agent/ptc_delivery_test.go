@@ -224,15 +224,56 @@ func TestPTCRemainingReadBudget(t *testing.T) {
 	failed := RunConfig{Tools: []Tool{bad}}.NewPTCDelivery()
 	host := failed.Host()
 	for range 2 {
-		if data, err := host.Call(t.Context(), "grep", json.RawMessage(`{}`)); err == nil || data != nil {
+		if data, err := host.Call(t.Context(), "grep", json.RawMessage(`{}`)); !errors.Is(err, errReadOverrun) || data != nil {
 			t.Fatal("accepted oversized response")
 		}
 	}
 	out := failed.Finish(t.Context(), "id", ptc.Result{Emits: []json.RawMessage{json.RawMessage("0")}}, nil).ToolResult
-	if out.IsError || !strings.Contains(out.Content, "read budget exhausted") {
+	if out.IsError || !strings.Contains(out.Content, "read backend exceeded its output limit") {
 		t.Fatal(out)
 	}
 	if len(bad.limits) != 1 {
 		t.Fatal("repeated oversized render")
+	}
+}
+
+type manifestReader struct {
+	stubTool
+	limits []int
+}
+
+func (r *manifestReader) ReadJSON(_ context.Context, args json.RawMessage, limit int) (json.RawMessage, error) {
+	r.limits = append(r.limits, limit)
+	var req struct{ Files []struct{ Path string } }
+	if err := json.Unmarshal(args, &req); err != nil {
+		return nil, err
+	}
+	if len(req.Files)*128 > limit {
+		return nil, ErrReadBudget
+	}
+	return json.RawMessage(`{"items":[{"ok":true,"path":"x.go","text":"guard"}],"truncated":false}`), nil
+}
+func TestPTCNarrowAfterWideRead(t *testing.T) {
+	reader := &manifestReader{stubTool: stubTool{name: "read_files"}}
+	run := RunConfig{Tools: []Tool{reader}}.NewPTCDelivery()
+	run.budget.remaining = 224
+	call := run.Host().Call
+	wide := json.RawMessage(`{"files":[{"path":"x.go"},{"path":"y.go"}]}`)
+	narrow := json.RawMessage(`{"files":[{"path":"x.go"}]}`)
+	for range 2 {
+		if data, err := call(t.Context(), "read_files", wide); !errors.Is(err, ErrReadBudget) || data != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(reader.limits) != 1 || run.budget.remaining != 224 {
+		t.Fatal(reader.limits, run.budget.remaining)
+	}
+	data, err := call(t.Context(), "read_files", narrow)
+	if err != nil || !strings.Contains(string(data), "guard") || len(reader.limits) != 2 || reader.limits[1] != 224 || run.budget.remaining != 224-len(data) {
+		t.Fatalf("narrow page %s err %v limits %v remaining %d", data, err, reader.limits, run.budget.remaining)
+	}
+	run.budget.remaining = 0
+	if data, err := call(t.Context(), "read_files", narrow); !errors.Is(err, errRoundExhausted) || data != nil || len(reader.limits) != 2 {
+		t.Fatal("read after exhaustion")
 	}
 }

@@ -30,9 +30,18 @@ type ptcExecutor interface {
 
 // Reads share a round budget. A failed render must not consume bytes reserved for emits.
 type ptcBudget struct {
-	remaining      int
-	readsExhausted bool
+	remaining int
+	overrun   bool
+	// Keep one failed request so repeated retries cannot grow the cache.
+	rejected *rejectedRead
 }
+
+type rejectedRead struct {
+	name, args string
+	limit      int
+}
+
+var errRoundExhausted = errors.New("PTC round budget exhausted")
 
 func (cfg RunConfig) executePTC(ctx context.Context, call *llm.ToolUse, index int, budget *ptcBudget) (part llm.Part) {
 	defer func() {
@@ -73,15 +82,27 @@ func (d *PTCDelivery) Host() ptcworker.Host {
 	host := d.cfg.ptcHost(func() int { return min(ptcReadLimit, d.budget.remaining) })
 	read := host.Call
 	host.Call = func(ctx context.Context, name string, args json.RawMessage) (json.RawMessage, error) {
-		if d.finished || d.budget.readsExhausted || d.budget.remaining <= 0 {
+		if d.finished || d.budget.remaining <= 0 {
+			d.incomplete++
+			return nil, errRoundExhausted
+		}
+		if d.budget.overrun {
+			d.incomplete++
+			return nil, errReadOverrun
+		}
+		limit := min(ptcReadLimit, d.budget.remaining)
+		if prev := d.budget.rejected; prev != nil && prev.limit == limit && prev.name == name && prev.args == string(args) {
 			d.incomplete++
 			return nil, ErrReadBudget
 		}
 		data, err := read(ctx, name, args)
-		if errors.Is(err, ErrReadBudget) || len(data) > d.budget.remaining {
-			d.budget.readsExhausted = true
+		if errors.Is(err, errReadOverrun) || len(data) > limit {
+			d.budget.overrun = true
 			d.incomplete++
-			return nil, ErrReadBudget
+			return nil, errReadOverrun
+		}
+		if errors.Is(err, ErrReadBudget) {
+			d.budget.rejected = &rejectedRead{name: name, args: string(args), limit: limit}
 		}
 		if err != nil {
 			d.incomplete++
@@ -177,8 +198,8 @@ func (d *PTCDelivery) observe(name string, data json.RawMessage) {
 func (d *PTCDelivery) Finish(ctx context.Context, id string, result ptc.Result, runErr error) llm.Part {
 	call := llm.ToolUse{Name: "run_code", ID: id}
 	coverage := fmt.Sprintf("[host reads=%d incomplete=%d truncated=%d partial=%t]", d.reads, d.incomplete, d.truncated, result.Partial || d.incomplete > 0 || d.truncated > 0 || runErr != nil)
-	if d.budget.readsExhausted {
-		coverage += " [PTC read budget exhausted]"
+	if d.budget.overrun {
+		coverage += " [read backend exceeded its output limit]"
 	}
 	fail := func(reason string) llm.Part { return toolResultPart(call, coverage+" "+reason, true) }
 	if d.finished {

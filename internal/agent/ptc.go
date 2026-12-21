@@ -11,6 +11,7 @@ import (
 	"github.com/klarkxy/margo/internal/structured"
 )
 
+var errReadOverrun = errors.New("read backend exceeded its output limit")
 var ErrReadBudget = errors.New("read budget too small for required metadata; increase budget before retrying")
 
 type structuredReadTool interface {
@@ -71,10 +72,10 @@ func (cfg RunConfig) ptcHost(readLimit func() int) ptcworker.Host {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			if errors.Is(err, ErrReadBudget) {
-				return nil, ErrReadBudget
-			}
 			if limit > 0 && len(data) > limit {
+				return nil, errReadOverrun
+			}
+			if errors.Is(err, ErrReadBudget) {
 				return nil, ErrReadBudget
 			}
 			if err != nil {
