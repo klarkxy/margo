@@ -2,6 +2,7 @@ package tray
 
 func init() {
 	for key, labels := range map[string][3]string{
+		"ghAuthWaitToImport":  {"请先完成或取消浏览器登录，再导入或刷新账号。", "Finish or cancel browser sign-in to import or refresh accounts.", "アカウントのインポートや更新は、ブラウザでのログインを完了またはキャンセルしてから行えます。"},
 		"overviewSkipped":     {"Fork %d · 已归档 %d", "Forks %d · Archived %d", "フォーク %d · アーカイブ済み %d"},
 		"overviewInactive":    {"仅配置去向", "Configured destination only", "設定上の送信先のみ"},
 		"overviewRoles":       {"已选 %d 种作者角色", "%d selected author roles", "選択した作成者の役割 %d 件"},

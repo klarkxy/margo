@@ -573,3 +573,48 @@ func TestRepoIdentityDuringWebLogin(t *testing.T) {
 		return !m.ghAuth.pollingWeb && m.ghAuth.gen == gen && m.ghAuth.status.VerifiedLogin == "new-login" && m.configSnap.ActiveGitHubUser == "new-login"
 	})
 }
+
+func TestRepoLoginDiscoveryControls(t *testing.T) {
+	for _, end := range []gh.WebLoginState{gh.WebLoginSucceeded, gh.WebLoginCanceled} {
+		m, _ := overviewFixture(t, "en", "current")
+		m.ghAuth = gitHubAuthUIState{loaded: true, importPanelOpen: true, pollingWeb: true}
+		m.ghAuth.status.WebLogin.State = gh.WebLoginAwaiting
+		v := ui.NewTester(func(c *ui.Context) { m.renderGitHubAccountPanel(c, api.ConfigSnapshot{}) }, 900, 1400)
+		for _, pending := range []bool{true, false} {
+			if !pending {
+				m.ghAuth.status.WebLogin.State = end
+				m.ghAuth.pollingWeb = false
+			}
+			v.Frame()
+			if v.HasText(m.Text("ghAuthWaitToImport")) != pending {
+				t.Fatal(v.Texts())
+			}
+			for _, key := range []string{"ghAuthImportDefault", "refresh"} {
+				b, ok := v.AccessByRole(ui.RoleButton, m.Text(key))
+				if !ok || b.Disabled != pending {
+					t.Fatalf("%s pending=%t: %+v", key, pending, b)
+				}
+			}
+		}
+	}
+}
+func TestRepoExcludedPreferencePendingIdentity(t *testing.T) {
+	m, _ := overviewFixture(t, "en", "denied")
+	m.inventoryFilter = inventoryAll
+	r := &m.discovery.inventory.Repos[1]
+	r.InScope = false
+	r.ScopeReason = "explicit_exclude"
+	r.WatchMode = store.RepoWatchExclude
+	m.cfgBase.Repos[0].SetWatchMode(store.RepoWatchExclude)
+	m.cfgForm.Repos[0].SetWatchMode(store.RepoWatchExclude)
+	v := ui.NewTester(m.View, 480, 750)
+	v.Frame()
+	if !v.HasText(m.Text("overviewReadDenied")) {
+		t.Fatal(v.Texts())
+	}
+	m.configSnap.ActiveGitHubUser = "other"
+	v.Frame()
+	if !v.HasText(m.Text("repoPostRetained")) || !v.HasText(m.Text("setupIdentityPending")) || v.HasText(m.Text("overviewReadDenied")) {
+		t.Fatal(v.Texts())
+	}
+}

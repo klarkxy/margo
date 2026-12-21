@@ -152,7 +152,7 @@ func (m *Model) repoOverview(c *ui.Context, pal palette, r api.WatchRepo, row re
 			m.openRepoSettings(r.Name, reposRoutes)
 		}
 	})
-	if !r.InScope && r.Scan != "pending_discovery" {
+	if !r.InScope && (r.Scan != "pending_discovery" || current.mode == store.RepoWatchExclude || r.ScopeReason == "explicit_exclude") {
 		ui.Text(c, m.Text("repoPostRetained")).FontSize(12).TextColor(pal.TextMuted)
 	}
 	ui.Row(c).FillWidth().Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
