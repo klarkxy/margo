@@ -1067,22 +1067,29 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 		progress(fmt.Sprintf("groups %d/%d", done, len(groups)))
 	}
 	progress(fmt.Sprintf("groups %d/%d", 0, len(groups)))
-	runOne := func(i int, firstResponse func()) {
-		defer wg.Done()
-		defer finished()
+	restore := func(i int) bool {
 		group := groups[i]
-		name := fmt.Sprintf("reviewer-g%d", group.Index)
-		cpKey := fmt.Sprintf("g:%d", group.Index)
-		files := group.Paths()
-		outcomes[i].agentName = name
+		outcomes[i].agentName = fmt.Sprintf("reviewer-g%d", group.Index)
 		outcomes[i].group = group.Index
-		outcomes[i].files = files
-		if saved, ok := cp.reviewerState(cpKey); ok {
+		outcomes[i].files = group.Paths()
+		saved, ok := cp.reviewerState(fmt.Sprintf("g:%d", group.Index))
+		if ok {
 			outcomes[i].candidates = saved.Candidates
 			outcomes[i].assessment = saved.Assessment
 			reports[i] = saved.Report
+		}
+		return ok
+	}
+	runOne := func(i int, firstResponse func()) {
+		defer wg.Done()
+		defer finished()
+		if restore(i) {
 			return
 		}
+		group := groups[i]
+		name := outcomes[i].agentName
+		cpKey := fmt.Sprintf("g:%d", group.Index)
+		files := outcomes[i].files
 		reports[i] = AgentReport{Name: name, Kind: "reviewer", Group: group.Index, Files: files}
 		fail := func(err error) {
 			err = timeoutError(ctx, err, opts.Timeout)
@@ -1169,12 +1176,8 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 	// A completed checkpoint doesn't warm the current endpoint. Wait for
 	// the first live stream before launching the remaining groups.
 	first := 0
-	for first < len(groups) {
-		if _, saved := cp.reviewerState(fmt.Sprintf("g:%d", groups[first].Index)); !saved {
-			break
-		}
-		wg.Add(1)
-		runOne(first, nil)
+	for first < len(groups) && restore(first) {
+		finished()
 		first++
 	}
 	if first < len(groups) {
@@ -1186,7 +1189,16 @@ func runReviewers(ctx context.Context, opts Options, common CommonPrompts, group
 			once.Do(func() { warm <- errs[first] })
 		}()
 		if err := <-warm; missingModelEndpoint(err) {
-			return outcomes[:first+1], failures[first : first+1], reports[:first+1], fmt.Errorf("review endpoint unavailable: %w", err)
+			// A concurrent budget expiry can turn this error into a partial review.
+			completed := reports[:first+1]
+			for i := first + 1; i < len(groups); i++ {
+				if restore(i) {
+					completed = append(completed, reports[i])
+					continue
+				}
+				outcomes[i].err = context.Canceled
+			}
+			return outcomes, failures[first : first+1], completed, fmt.Errorf("review endpoint unavailable: %w", err)
 		}
 	}
 	if afterWarm != nil {

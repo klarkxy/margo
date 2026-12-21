@@ -6,8 +6,10 @@ import (
 	"iter"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/klarkxy/margo/internal/agent"
+	"github.com/klarkxy/margo/internal/diff"
 	"github.com/klarkxy/margo/internal/llm"
 	"github.com/klarkxy/margo/internal/plan"
 )
@@ -42,15 +44,21 @@ func TestReviewSessionScopedToChange(t *testing.T) {
 }
 
 type missingEndpointStreamer struct {
-	calls       atomic.Int32
-	allowSurvey bool
+	calls        atomic.Int32
+	allowSurvey  bool
+	expireBudget bool
 }
 
 func (s *missingEndpointStreamer) Stream(ctx context.Context, req llm.Request) iter.Seq2[llm.Event, error] {
 	if s.calls.Add(1) == 1 && s.allowSurvey {
 		return (&surveyRoleStreamer{}).Stream(ctx, req)
 	}
-	return func(yield func(llm.Event, error) bool) { yield(llm.Event{}, &llm.HTTPError{StatusCode: 404}) }
+	return func(yield func(llm.Event, error) bool) {
+		if s.expireBudget {
+			ctx.Value(budgetKey{}).(*timeBudget).fire()
+		}
+		yield(llm.Event{}, &llm.HTTPError{StatusCode: 404})
+	}
 }
 
 func TestMissingModelStopsBeforeFanout(t *testing.T) {
@@ -90,5 +98,36 @@ func TestMissingModelStopsBeforeFanout(t *testing.T) {
 				t.Fatalf("resume reports: %+v", res.Agents)
 			}
 		})
+	}
+}
+
+func TestWarm404AtBudgetExpiryKeepsGroupCoverage(t *testing.T) {
+	client := &missingEndpointStreamer{expireBudget: true}
+	opts := Options{Input: timeoutTestInput(t), Client: client, Model: "fake", Plan: "groups", Language: "zh", Timeout: time.Minute, Checkpoints: NewCheckpointStore(t.TempDir())}
+	for _, path := range []string{"zz/third.go", "zzz/fourth.go"} {
+		f := *opts.Input.Diff.Files[1]
+		f.Path = path
+		opts.Input.Diff.Files = append(opts.Input.Diff.Files, &f)
+	}
+	groups := plan.Groups(opts.Input.Diff.Reviewed(), plan.DefaultGroupDiffBudget)
+	if len(groups) != 4 || groups[2].Paths()[0] != "zz/third.go" {
+		t.Fatalf("unexpected grouping: %d groups", len(groups))
+	}
+	key := ComputeInputFingerprint(BuildCommon(opts.Input, opts.Language), opts, groups, false)
+	cp := newCheckpointCoordinator(opts.Checkpoints, key, opts.Model, false)
+	cp.recordReviewerDone("g:1", "reviewer-g1", nil, nil, AgentReport{Name: "reviewer-g1"})
+	cp.recordReviewerDone("g:4", "reviewer-g4", nil, nil, AgentReport{Name: "reviewer-g4"})
+	res, err := Run(t.Context(), opts)
+	if err != nil || !res.TimedOut || client.calls.Load() != 1 {
+		t.Fatalf("timedOut=%v calls=%d err=%v", res.TimedOut, client.calls.Load(), err)
+	}
+	if len(res.Excluded) != 2 ||
+		res.Excluded[0].Path != "z/z.go" || res.Excluded[0].Reason != diff.ExclusionAgentFailed ||
+		res.Excluded[1].Path != "zz/third.go" || res.Excluded[1].Reason != diff.ExclusionTimedOut {
+		t.Fatalf("unreviewed files: %+v", res.Excluded)
+	}
+	if len(res.Agents) != 3 ||
+		res.Agents[0].Name != "reviewer-g1" || res.Agents[1].Name != "reviewer-g2" || res.Agents[2].Name != "reviewer-g4" {
+		t.Fatalf("reports: %+v", res.Agents)
 	}
 }
