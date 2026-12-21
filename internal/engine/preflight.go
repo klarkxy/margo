@@ -24,11 +24,14 @@ func (pr *prState) preparedDetail() *gh.PR {
 	return pr.probeFact.Detail
 }
 
-// Rotate through repositories within a priority class. A completed read is
-// usable only in this dispatch, before another observation can supersede it.
+// Consume completed reads before allocating their vacancies to new preflights.
+// Within each group keep the usual priority and repository rotation.
 func (e *Engine) beforeCandidate(a, b *prState) bool {
 	if (a.preparedDetail() != nil) != (b.preparedDetail() != nil) {
 		return a.preparedDetail() != nil
+	}
+	if x, y := e.attemptClass(a.decision), e.attemptClass(b.decision); x != y {
+		return x < y
 	}
 	x, y := a.key.FullName(), b.key.FullName()
 	if x == y {

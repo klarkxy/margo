@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -138,4 +139,98 @@ func TestPreflightSecondaryLimit403(t *testing.T) {
 		t.Fatalf("PR=%+v GETs=%d", v, calls.Load())
 	}
 	q.checkStarts(0)
+}
+
+func TestPreflightPriorityRefill(t *testing.T) {
+	for _, priority := range []string{"fresh", "manual"} {
+		t.Run(priority, func(t *testing.T) {
+			h := newHarness(t)
+			h.cfg.Concurrency = 2
+			h.cfg.Watch.Debounce = "1ms"
+			var calls [3]atomic.Int32
+			gates := map[string]chan struct{}{"b": make(chan struct{}), "e": make(chan struct{}), "d": make(chan struct{})}
+			started := make(chan string, 8)
+			mux := http.NewServeMux()
+			mux.HandleFunc("GET /repos/o/{repo}/pulls/1", func(w http.ResponseWriter, r *http.Request) {
+				repo := r.PathValue("repo")
+				calls[strings.Index("bed", repo)].Add(1)
+				started <- repo
+				select {
+				case <-gates[repo]:
+				case <-r.Context().Done():
+					return
+				}
+				fmt.Fprintf(w, `{"number":1,"state":"open","head":{"sha":"abc"},"user":{"login":"me"},"author_association":"MEMBER","base":{"repo":{"full_name":"o/%s"}}}`, repo)
+			})
+			srv := httptest.NewServer(mux)
+			defer srv.Close()
+			client := &gh.Client{BaseURL: srv.URL, HTTP: srv.Client()}
+			e := h.engine
+			e.executor = queueExecutor{h.exec, client}
+			e.watcher = localReads{h.watcher, client}
+			h.start()
+			defer h.stop()
+			h.releasePoll()
+			d := state.NewPRKey("o", "d", 1)
+			if err := e.call(h.ctx, func() error {
+				now := h.clock.Now().Add(-time.Hour)
+				for _, repo := range []string{"b", "e"} {
+					k := state.NewPRKey("o", repo, 1)
+					e.observeOpenPull(k, openPull(1, "me", "abc"), now)
+					if repo == "b" && priority == "fresh" {
+						e.prs[k].summaries = []policy.AttemptSummary{{Head: "abc", Trigger: policy.TriggerWatch, Outcome: state.OutcomeFailed, ErrorClass: policy.ErrClassGitHubTransient, FinishedAt: now}}
+					}
+				}
+				e.preferFresh = true
+				e.decideAndDispatch(nil)
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				select {
+				case <-started:
+				case <-time.After(3 * time.Second):
+					t.Fatal("missing initial preflight")
+				}
+			}
+			if priority == "manual" {
+				if _, err := e.Request(h.ctx, d, state.ReviewParams{}, "tray"); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := h.injectOpenPull(d, openPull(1, "me", "abc")); err != nil {
+					t.Fatal(err)
+				}
+				h.advance(time.Millisecond)
+			}
+			for _, repo := range []string{"b", "e", "d"} {
+				close(gates[repo])
+				a := h.awaitStarted()
+				if a.PR.Repo != repo || repo == "b" && priority == "fresh" && a.Retry != 1 || repo == "d" && priority == "manual" && a.Trigger != policy.TriggerManual {
+					t.Fatalf("want %s, got %+v", repo, a)
+				}
+				if repo != "d" {
+					if err := e.call(h.ctx, func() error {
+						if e.prs[d].detail != nil || calls[2].Load() != 0 {
+							return fmt.Errorf("D preflight started before vacancy after %s", repo)
+						}
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if repo == "b" {
+					defer h.finishAndWait(a.ID, successResult("abc"))
+				} else {
+					h.finishAndWait(a.ID, successResult("abc"))
+				}
+			}
+			for i := range calls {
+				if calls[i].Load() != 1 {
+					t.Fatalf("GETs B/E/D=%d/%d/%d", calls[0].Load(), calls[1].Load(), calls[2].Load())
+				}
+			}
+		})
+	}
 }

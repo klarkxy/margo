@@ -320,26 +320,16 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 	watchStarted := false
 	for slots := e.concurrency() - e.runningCount(); slots > 0; {
 		var pick *prState
-		classes := [3]int{0, 1, 2}
-		if e.preferFresh {
-			classes[1], classes[2] = 2, 1
-		}
-		for _, class := range classes {
-			if pick != nil {
-				break
+		for _, k := range keys {
+			pr := e.prs[k]
+			if !pr.ready || pr.running != nil || pr.publishing {
+				continue
 			}
-			for _, k := range keys {
-				pr := e.prs[k]
-				if !pr.ready || pr.running != nil || pr.publishing || attemptClass(pr.decision) != class {
-					continue
-				}
-				// Each pending preflight can fill one vacancy. Completed reads can still start immediately.
-				if pr.preparedDetail() == nil && e.preflightClient() != nil && (len(e.preparing) >= slots || e.preparing[k.FullName()] != nil) {
-					continue
-				}
-				if pick == nil || e.beforeCandidate(pr, pick) {
-					pick = pr
-				}
+			if pr.preparedDetail() == nil && e.preflightClient() != nil && (len(e.preparing) >= slots || e.preparing[k.FullName()] != nil) {
+				continue
+			}
+			if pick == nil || e.beforeCandidate(pr, pick) {
+				pick = pr
 			}
 		}
 		if pick == nil {
@@ -394,11 +384,11 @@ func (e *Engine) dispatchReady(keys []state.PRKey, now time.Time) {
 	}
 }
 
-func attemptClass(d policy.Decision) int {
+func (e *Engine) attemptClass(d policy.Decision) int {
 	if d.Trigger == policy.TriggerManual {
 		return 0
 	}
-	if d.Retry > 0 {
+	if (d.Retry == 0) == e.preferFresh {
 		return 1
 	}
 	return 2
